@@ -6,14 +6,12 @@ on:
 permissions:
   contents: read
 jobs:
-  geometry:
-    runs-on: windows-latest
+  motion:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Compile and test motion geometry
-        shell: pwsh
-        run: |
-          rustc --edition=2021 --test crates/motion-graphics/src/geometry.rs -o motion-tests.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\motion-tests.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: cargo test -p douno-motion-graphics
+      - run: cargo build --release -p douno-motion-graphics
