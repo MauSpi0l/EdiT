@@ -1,0 +1,19 @@
+name: Motion core validation
+on:
+  push:
+    branches: ['development/0.8.5']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  geometry:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and test motion geometry
+        shell: pwsh
+        run: |
+          rustc --edition=2021 --test crates/motion-graphics/src/geometry.rs -o motion-tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\motion-tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
