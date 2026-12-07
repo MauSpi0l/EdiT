@@ -1,7 +1,7 @@
-name: Complete workspace consolidation 0.9.0
+name: Integrated native production 0.9.1
 on:
   push:
-    branches: ['development/0.9.0']
+    branches: ['development/0.9.1']
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,24 +11,28 @@ jobs:
     defaults:
       run:
         shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: Expand-Archive -LiteralPath workspace/0.9.0-source.zip -DestinationPath full-workspace
-      - run: choco install ffmpeg -y --no-progress
-      - name: Compile and test complete workspace
+      - run: |
+          Expand-Archive -LiteralPath workspace/0.9.0-source.zip -DestinationPath full-workspace
+          Expand-Archive -LiteralPath workspace/0.9.1-overlay.zip -DestinationPath full-workspace -Force
+      - name: Compile and test workspace
         working-directory: full-workspace
         run: cargo test --workspace
-      - name: Production acceptance both providers
+      - run: choco install ffmpeg -y --no-progress
+      - name: Production acceptance including native graphics and DSP
         working-directory: full-workspace
         run: cargo test -p douno-studio --test production -- --ignored --nocapture
-      - name: Build integrated native desktop
+      - name: Build native desktop
         working-directory: full-workspace
         run: cargo build --release -p douno-studio --features desktop
       - uses: actions/upload-artifact@v4
         with:
-          name: native-studio-windows-090
+          name: native-studio-windows-091
           path: full-workspace/target/release/douno-studio.exe
-      - name: Check optional GPU and native audio features
+      - name: Compile optional GPU and audio
         working-directory: full-workspace
         run: cargo check -p douno -p douno-studio --features douno/gpu,douno/native-audio,douno-studio/gpu,douno-studio/native-audio,douno-studio/desktop
