@@ -1,0 +1,73 @@
+name: Time 2 operational verification (R2 frozen)
+on:
+  push:
+    branches: ['closure/time-2']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capabilities:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Reconstruct the validated R2 source
+        run: |
+          Expand-Archive -LiteralPath workspace/0.9.0-source.zip -DestinationPath full-workspace
+          foreach ($version in @('0.9.1','0.9.2','0.9.3','0.9.3-r2')) {
+            Expand-Archive -LiteralPath "workspace/$version-overlay.zip" -DestinationPath full-workspace -Force
+          }
+      - name: Resolve direct multimedia provider
+        run: |
+          choco install ffmpeg -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg installation failed' }
+          $bin = Get-ChildItem "$env:ProgramData/chocolatey/lib/ffmpeg/tools" -Filter ffmpeg.exe -Recurse | Select-Object -First 1
+          if (-not $bin) { throw 'FFmpeg binary unavailable' }
+          "DOUNO_FFMPEG=$($bin.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DOUNO_FFPROBE=$(Join-Path $bin.DirectoryName 'ffprobe.exe')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build native optional executable and CLI
+        working-directory: full-workspace
+        run: cargo build --release -p douno -p douno-studio --features douno/gpu,douno/native-audio,douno-studio/gpu,douno-studio/native-audio,douno-studio/desktop
+      - name: Strict GPU execution (not CPU fallback)
+        id: gpu
+        working-directory: full-workspace
+        timeout-minutes: 4
+        continue-on-error: true
+        run: |
+          & target/release/douno.exe gpu-check --gpu gpu
+          if ($LASTEXITCODE -ne 0) { throw 'Strict GPU execution unavailable or failed; NOT certified' }
+      - name: Verify one-source HDR delivery in the integrated Studio CLI
+        id: hdr
+        working-directory: full-workspace
+        timeout-minutes: 4
+        continue-on-error: true
+        run: |
+          & $env:DOUNO_FFMPEG -v error -n -f lavfi -i 'testsrc2=s=160x90:r=30:d=1' -c:v libx264 -pix_fmt yuv420p -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv hdr-fixture.mp4
+          if ($LASTEXITCODE -ne 0) { throw 'HDR fixture creation failed' }
+          & target/release/douno-studio.exe hdr-conform hdr-fixture.mp4 examples/hdr-delivery.json hdr-delivered.mp4
+          if ($LASTEXITCODE -ne 0) { throw 'HDR conform failed' }
+          $probe = & $env:DOUNO_FFPROBE -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames,pix_fmt,color_space,color_primaries,color_transfer -of json hdr-delivered.mp4 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Probe failed' }
+          $s = $probe.streams[0]
+          if ($s.nb_read_frames -ne '30' -or $s.pix_fmt -ne 'yuv420p10le' -or $s.color_transfer -ne 'smpte2084' -or $s.color_primaries -ne 'bt2020' -or $s.color_space -ne 'bt2020nc') { throw 'Unexpected output' }
+          $s | ConvertTo-Json
+      - name: Record acceptance scope
+        if: always()
+        run: |
+          @{ strict_gpu = '${{ steps.gpu.outcome }}'; hdr_single_source = '${{ steps.hdr.outcome }}'; physical_audio = 'not_tested'; full_hdr_timeline = 'not_implemented'; full_gpu_residency = 'not_implemented'; neural_inference = 'not_tested' } | ConvertTo-Json | Set-Content -Encoding utf8 capability-report.json
+          Get-Content capability-report.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: time2-r2-optional-windows
+          if-no-files-found: error
+          path: |
+            full-workspace/target/release/douno.exe
+            full-workspace/target/release/douno-studio.exe
+            full-workspace/Cargo.lock
+            capability-report.json
