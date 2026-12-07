@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/motion-graphics"]
+[workspace.package]
+version = "0.8.5"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+[workspace.dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
