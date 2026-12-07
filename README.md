@@ -1,3 +1,3 @@
-# BY MAUCHRYS — Native Studio 0.8.9
+# BY MAUCHRYS — 0.9.0 stage 1
 
-Native Rust application migration: compatible Studio JSON, planning, incremental render, approval publishing and persistent batch jobs. FFmpeg remains a replaceable runtime provider. Build: `cargo build --release -p douno-studio --features desktop`. Headless acceptance: `cargo test -p douno-studio --test production -- --ignored --nocapture`. This branch contains the complete new Studio executable source and previously staged modules, not all historical crates or media from the cumulative ZIP. Full integrated workspace validation is separate. No private media uploaded.
+The authoritative accumulated source for this branch is `workspace/0.9.0-source.zip` (all 15 Rust crates, manifests, examples and documentation; synthetic demo media omitted). The legacy top-level staged crate files are retained from 0.8.9, not the 0.9.0 build root. CI expands the archive and builds the entire workspace, executes both Studio render providers, and checks optional features. This is a development branch; no hardware GPU/HDR certification. No private media uploaded.
