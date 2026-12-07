@@ -1,12 +1,12 @@
-name: Audio sync lab
+name: Audio and VFX core validation
 on:
   push:
-    branches: ['development/0.8.6']
+    branches: ['development/0.8.7']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  sync:
+  core:
     strategy:
       matrix:
         os: [windows-latest, ubuntu-latest]

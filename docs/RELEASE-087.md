@@ -1,0 +1,1 @@
+0.8.7 staged core: native calibrated spectral subtraction and known-echo inversion; source-coordinate chroma key and animated polygon roto. This branch stages the kernels only, not the full accumulated workspace. Optional local audio and graphics providers and HDR stack are distributed separately. No models or private assets are uploaded.
