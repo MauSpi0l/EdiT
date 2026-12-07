@@ -1,4 +1,4 @@
-name: Integrated native production 0.9.3
+name: Integrated native production 0.9.3 R2
 on:
   push:
     branches: ['development/0.9.3']
@@ -21,13 +21,23 @@ jobs:
           Expand-Archive -LiteralPath workspace/0.9.1-overlay.zip -DestinationPath full-workspace -Force
           Expand-Archive -LiteralPath workspace/0.9.2-overlay.zip -DestinationPath full-workspace -Force
           Expand-Archive -LiteralPath workspace/0.9.3-overlay.zip -DestinationPath full-workspace -Force
+          Expand-Archive -LiteralPath workspace/0.9.3-r2-overlay.zip -DestinationPath full-workspace -Force
       - name: Compile and test workspace
         working-directory: full-workspace
         run: cargo test --workspace
       - run: choco install ffmpeg -y --no-progress
+      - name: Resolve direct FFmpeg executables
+        run: |
+          $bin = Get-ChildItem "$env:ProgramData/chocolatey/lib/ffmpeg/tools" -Filter ffmpeg.exe -Recurse | Select-Object -First 1
+          if (-not $bin) { throw 'Direct ffmpeg executable unavailable' }
+          $probe = Join-Path $bin.DirectoryName 'ffprobe.exe'
+          if (-not (Test-Path $probe)) { throw 'Direct ffprobe executable unavailable' }
+          "DOUNO_FFMPEG=$($bin.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DOUNO_FFPROBE=$probe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Production acceptance including native graphics and DSP
         working-directory: full-workspace
-        run: cargo test -p douno-studio --test production -- --ignored --nocapture
+        timeout-minutes: 10
+        run: cargo test -p douno-studio --test production -- --ignored --nocapture --test-threads=1
       - name: Native audio state tests
         working-directory: full-workspace
         run: cargo test -p douno-studio --features native-audio --lib
@@ -36,7 +46,7 @@ jobs:
         run: cargo build --release -p douno-studio --features desktop,native-audio
       - uses: actions/upload-artifact@v4
         with:
-          name: native-studio-windows-093
+          name: native-studio-windows-093-r2
           path: full-workspace/target/release/douno-studio.exe
       - name: Compile optional GPU and audio
         working-directory: full-workspace
