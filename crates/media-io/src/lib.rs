@@ -1,0 +1,14 @@
+pub mod native;
+pub mod preview;
+use douno_core::*;
+use std::{io::Read,path::Path,process::{Command,Output}};
+use sha2::{Digest,Sha256};
+pub fn hash(p:&Path)->Result<String>{let mut f=std::fs::File::open(p)?;let mut h=Sha256::new();let mut b=[0;65536];loop{let n=f.read(&mut b)?;if n==0{break}h.update(&b[..n]);}Ok(format!("{:x}",h.finalize()))}
+pub fn ffmpeg()->Command{Command::new(std::env::var_os("DOUNO_FFMPEG").unwrap_or_else(||"ffmpeg".into()))}
+pub fn checked(c:&mut Command)->Result<Output>{let o=c.output()?;if !o.status.success(){return Err(format!("process failed: {}",String::from_utf8_lossy(&o.stderr)).into());}Ok(o)}
+pub fn probe(p:&Path)->Result<(u64,bool)>{if native::is_y4m(p){return Ok((native::Y4m::open(p)?.duration(),false))}let o=checked(Command::new(std::env::var_os("DOUNO_FFPROBE").unwrap_or_else(||"ffprobe".into())).args(["-v","error","-show_streams","-show_format","-of","json"]).arg(p))?;let v:serde_json::Value=serde_json::from_slice(&o.stdout)?;let streams=v["streams"].as_array().ok_or("no streams")?;let video=streams.iter().find(|s|s["codec_type"]=="video").ok_or("no video stream")?;let d=video["duration"].as_str().or_else(||v["format"]["duration"].as_str()).ok_or("no duration")?.parse::<f64>()?;if !d.is_finite() || d<=0.0{return Err("invalid duration".into());}Ok(((d*SR as f64).floor() as u64,streams.iter().any(|s|s["codec_type"]=="audio")))}
+pub fn audio(p:&Path)->Result<Vec<f32>>{audio_with(p,true)}
+pub fn audio_with(p:&Path,allow_external:bool)->Result<Vec<f32>>{if native::is_wav(p){match native::read_wav(p){Ok(pcm)=>return Ok(pcm.mono()),Err(e) if !allow_external=>return Err(e),Err(_)=>{}}}if !allow_external{return Err("native audio requires supported WAV".into())}let o=checked(ffmpeg().args(["-v","error","-nostdin","-i"]).arg(p).args(["-map","0:a:0","-vn","-ac","1","-ar","48000","-t","1800","-f","f32le","pipe:1"]))?;Ok(o.stdout.chunks_exact(4).map(|b|f32::from_le_bytes([b[0],b[1],b[2],b[3]])).collect())}
+pub fn gray_frames(p:&Path)->Result<Vec<u8>>{if native::is_y4m(p){return native::gray(p)}let o=checked(ffmpeg().args(["-v","error","-nostdin","-i"]).arg(p).args(["-an","-t","1800","-vf","fps=5,scale=96:54,format=gray","-f","rawvideo","-threads","1","pipe:1"]))?;Ok(o.stdout)}
+pub fn natural_cmp(a:&str,b:&str)->std::cmp::Ordering{fn parts(s:&str)->Vec<(bool,String)>{let mut out:Vec<(bool,String)>=vec![];for c in s.to_lowercase().chars(){let digit=c.is_ascii_digit();if let Some((d,t))=out.last_mut(){if *d==digit{t.push(c);continue}}out.push((digit,c.to_string()));}out}let aa=parts(a);let bb=parts(b);for ((ad,av),(bd,bv)) in aa.iter().zip(&bb){let cmp=if *ad&&*bd{let x=av.trim_start_matches('0');let y=bv.trim_start_matches('0');x.len().cmp(&y.len()).then_with(||x.cmp(y)).then_with(||av.len().cmp(&bv.len()))}else{av.cmp(bv)};if !cmp.is_eq(){return cmp;}}aa.len().cmp(&bb.len()).then_with(||a.cmp(b))}
+pub mod vfr;

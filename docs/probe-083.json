@@ -1,0 +1,68 @@
+{
+  "scope": "Independent Python/FFmpeg; Rust and GPU NOT executed",
+  "audio": {
+    "input_lufs_after_cleanup": "-29.75",
+    "output_lufs": "-15.97",
+    "output_true_peak_dbtp": "-11.24",
+    "relative_rumble_before_db": -7.958800315856934,
+    "relative_rumble_after_db": -22.52880859375
+  },
+  "gop": {
+    "frames": 180,
+    "keyframes": [
+      0,
+      30,
+      60,
+      90,
+      120,
+      150
+    ],
+    "seeks": [
+      {
+        "anchor_ordinal": 30,
+        "decoded_first_ordinal": 30,
+        "matched_frames": 150,
+        "byte_equal": true
+      },
+      {
+        "anchor_ordinal": 60,
+        "decoded_first_ordinal": 60,
+        "matched_frames": 120,
+        "byte_equal": true
+      },
+      {
+        "anchor_ordinal": 90,
+        "decoded_first_ordinal": 90,
+        "matched_frames": 90,
+        "byte_equal": true
+      },
+      {
+        "anchor_ordinal": 120,
+        "decoded_first_ordinal": 120,
+        "matched_frames": 60,
+        "byte_equal": true
+      },
+      {
+        "anchor_ordinal": 150,
+        "decoded_first_ordinal": 150,
+        "matched_frames": 30,
+        "byte_equal": true
+      }
+    ]
+  },
+  "pq": {
+    "samples": 10001,
+    "max_roundtrip_nits": 1.9572325982153416e-09
+  },
+  "tracking": {
+    "translation_px": [
+      4,
+      2
+    ],
+    "recovered_center": [
+      24,
+      22
+    ],
+    "score": 1.0
+  }
+}

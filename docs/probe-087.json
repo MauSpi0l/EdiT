@@ -1,0 +1,53 @@
+{
+  "dsp_independent": {
+    "frames": 144137,
+    "unity_max_error": 1.6653345369377348e-16,
+    "snr_input_db": 11.374962148030942,
+    "snr_output_db": 16.410356707253797
+  },
+  "echo_known": {
+    "max_error": 5.551115123125783e-17
+  },
+  "wpe_actual": {
+    "frames": 96000,
+    "finite": true,
+    "input_error_rms": 0.016414037838169613,
+    "output_error_rms": 0.012853657561109408
+  },
+  "alignment": {
+    "identity_lags": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "five_ms_rejected": true
+  },
+  "flow_actual": {
+    "vertices": 4,
+    "max_error_px": 0.04209406340903822
+  },
+  "kinetic_actual": {
+    "templates": 3,
+    "layers_each": [
+      12,
+      12,
+      12
+    ],
+    "contours": 21
+  },
+  "hdr_actual": {
+    "frames": 30,
+    "layers": 2,
+    "peak_before_tone_map_nits": 500.18194580078125,
+    "output": "Rec.2020 PQ 10-bit",
+    "limits": "aligned CFR only, constant opacity, video only, display-referred common absolute nits; no HDR timeline graphs, metadata mastering or display calibration"
+  },
+  "hpss_actual": {
+    "frames": 48000,
+    "reconstruction_max_error": 7.450580596923828e-08,
+    "harmonic_rms": 0.14124713838100433,
+    "percussive_rms": 0.01224421989172697
+  }
+}

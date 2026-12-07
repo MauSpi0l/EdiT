@@ -1,0 +1,7 @@
+name = "hype"
+min_shot_ms = 650
+beats_per_cut = 2
+fallback_ms = 1800
+motion_weight = 0.8
+pre_roll_beats = 2
+seed = 42

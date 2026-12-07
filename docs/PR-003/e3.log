@@ -1,0 +1,25 @@
+   Compiling douno-motion-graphics v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/motion-graphics)
+   Compiling douno-color v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/color)
+   Compiling douno-performance v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/performance)
+   Compiling douno-audio-analysis v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/audio-analysis)
+   Compiling douno-media-io v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/media-io)
+   Compiling douno-linear-render v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/linear-render)
+   Compiling douno-studio v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/studio-runtime)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.42s
+     Running tests/production.rs (target/debug/deps/production-e14dbc68d90f1b48)
+
+running 6 tests
+test dependency_failure_isolation ... ok
+PERSISTENT_PREVIEW_ACCEPTANCE {"decoder_reused":true,"last_ms":221,"latest_frame":25,"proof_equal":true}
+test persistent_preview_roundtrip ... ok
+NATIVE_ACCEPTANCE {"approved_sha":"adbf2aa3ef42c9fd44e8424e46207802f8a26bfe72495fab9658d54411644d15","audio_hits_after_title":3,"batch_resumed":true,"frames":360,"normalization":{"output_dbtp":-12.55,"output_lufs":-16.01,"status":"verified"},"video_hits_after_title":2}
+test production_roundtrip ... ok
+NATIVE_CONNECTOR_ACCEPTANCE {"cache_audio_hits":1,"frames":30,"proof_green":true,"style_hash_invalidates_video":true}
+test native_connector_roundtrip ... ok
+NATIVE_TITLE_DSP_ACCEPTANCE {"audio_cache_reused":1,"frames":90,"title_proof":true,"video_cache_reused":1}
+test native_title_and_dsp_roundtrip ... ok
+SHARED_AUDIO_ADAPTIVE_ACCEPTANCE {"adaptive_lut":true,"audio_cache_shared":true,"pcm_unchanged_by_color":true,"samples":144000}
+test shared_audio_adaptive_roundtrip ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 50.77s
+

@@ -1,0 +1,173 @@
+{
+  "drift_render": {
+    "effective_rate": 192038,
+    "post_offset_samples_8khz": -0.016050829232588548,
+    "post_ppm": 1.7283913895382519,
+    "post_residual_samples": 0.0026496810654505487,
+    "output_samples_8khz": 192000
+  },
+  "independent_only": true,
+  "constant": {
+    "offset_samples": 1733.0015104653808,
+    "expected": 1733,
+    "ppm": -0.02451814184701284,
+    "residual_samples": 0.0029525384493206846,
+    "anchors": [
+      {
+        "reference_sample": 4000,
+        "offset": 1733.0020234457286,
+        "score": 0.8906045567333993,
+        "margin": 0.8405799298449196,
+        "accepted": true
+      },
+      {
+        "reference_sample": 34666,
+        "offset": 1733.0002545082134,
+        "score": 0.9021984386531683,
+        "margin": 0.8549253905825219,
+        "accepted": true
+      },
+      {
+        "reference_sample": 65333,
+        "offset": 1732.9999086216194,
+        "score": 0.8980885642703648,
+        "margin": 0.8465428867122812,
+        "accepted": true
+      },
+      {
+        "reference_sample": 96000,
+        "offset": 1732.9962041853141,
+        "score": 0.898046825552591,
+        "margin": 0.8460713893103586,
+        "accepted": true
+      },
+      {
+        "reference_sample": 126666,
+        "offset": 1733.0012984605855,
+        "score": 0.9039074429312646,
+        "margin": 0.8490788014835953,
+        "accepted": true
+      },
+      {
+        "reference_sample": 157333,
+        "offset": 1732.9988063834608,
+        "score": 0.8945143541588803,
+        "margin": 0.845379035835443,
+        "accepted": true
+      },
+      {
+        "reference_sample": 188000,
+        "offset": 1732.9964950434514,
+        "score": 0.8983704582801337,
+        "margin": 0.8468246419903669,
+        "accepted": true
+      }
+    ]
+  },
+  "drift": {
+    "offset_samples": 1733.0470178734618,
+    "expected": 1733,
+    "ppm": 199.28386476559382,
+    "expected_ppm": 200,
+    "residual_samples": 0.027582028337253206,
+    "anchors": [
+      {
+        "reference_sample": 4000,
+        "offset": 1733.8441533325242,
+        "score": 0.7844380462150499,
+        "margin": 0.727347608233153,
+        "accepted": true
+      },
+      {
+        "reference_sample": 34666,
+        "offset": 1739.9564675227157,
+        "score": 0.8156452711633665,
+        "margin": 0.7605642317780464,
+        "accepted": true
+      },
+      {
+        "reference_sample": 65333,
+        "offset": 1746.0661988183492,
+        "score": 0.7979593650815131,
+        "margin": 0.7488094796288562,
+        "accepted": true
+      },
+      {
+        "reference_sample": 96000,
+        "offset": 1752.1782688909589,
+        "score": 0.7815718673127462,
+        "margin": 0.7272021858065606,
+        "accepted": true
+      },
+      {
+        "reference_sample": 126666,
+        "offset": 1758.2848705566284,
+        "score": 0.7263043691092715,
+        "margin": 0.6687531435924831,
+        "accepted": true
+      },
+      {
+        "reference_sample": 157333,
+        "offset": 1764.4285281969642,
+        "score": 0.6724559057449425,
+        "margin": 0.6244116308544985,
+        "accepted": true
+      },
+      {
+        "reference_sample": 188000,
+        "offset": 1771.0,
+        "score": 0.6983306121038085,
+        "margin": 0.6435226790563559,
+        "accepted": false
+      }
+    ]
+  },
+  "profiles": {
+    "natural": {
+      "lufs": -17.26,
+      "true_peak_dbtp": -1.42,
+      "input_samples": 464599,
+      "output_samples": 464599,
+      "accepted": false,
+      "impulse_delay_samples": 0
+    },
+    "balanced": {
+      "lufs": -16.99,
+      "true_peak_dbtp": -1.41,
+      "input_samples": 464599,
+      "output_samples": 464599,
+      "accepted": true,
+      "impulse_delay_samples": 0
+    },
+    "wind": {
+      "lufs": -16.9,
+      "true_peak_dbtp": -1.41,
+      "input_samples": 464599,
+      "output_samples": 464599,
+      "accepted": true,
+      "impulse_delay_samples": 0
+    },
+    "broadcast": {
+      "lufs": -16.62,
+      "true_peak_dbtp": -1.44,
+      "input_samples": 464599,
+      "output_samples": 464599,
+      "accepted": true,
+      "impulse_delay_samples": 0
+    }
+  },
+  "alignment_provider": [
+    {
+      "input_offset_samples_8khz": 1733,
+      "post_offset_samples_8khz": 7.121483514172818e-05,
+      "post_residual_samples": 4.534455482932912e-05,
+      "output_samples_8khz": 192000
+    },
+    {
+      "input_offset_samples_8khz": -1733,
+      "post_offset_samples_8khz": 7.121483514172818e-05,
+      "post_residual_samples": 4.534455482932912e-05,
+      "output_samples_8khz": 192000
+    }
+  ]
+}

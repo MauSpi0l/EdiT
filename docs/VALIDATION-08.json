@@ -1,0 +1,12 @@
+{
+  "version":"0.8.0",
+  "rust_toolchain_available":false,
+  "cargo_test_executed":false,
+  "compiled_integration_executed":false,
+  "gpu_executed":false,
+  "independent_probe":"passed; scripts/probe_08.py, docs/probe-08.json",
+  "independent_samples_per_look":20000,
+  "looks":12,
+  "cache_roundtrip_cases":304,
+  "limitations":"Python independently reproduces equations and byte-run encoding; does not execute Rust. FFmpeg range probe checks external contract only. Native GPU and tiled render are not integrated."
+}

@@ -1,0 +1,96 @@
+//! The Studio schema is an editorial adapter, not a second compositor.
+//! Connect to the original Rust timeline and PTS-driven compositor in process.
+use super::*;
+use douno_core as core;
+use douno_linear_render::{self as linear, compositor::Style};
+
+/// Explicit provider selection; legacy projects remain readable without changing their look.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum VideoBackend { #[default] Compatible, Native }
+
+pub fn style_hash(s:&Shot)->Result<String>{
+    if s.native_style.is_empty(){return Ok(String::new())}
+    let (style,digest)=read_style(s)?;
+    style.validate()?;
+    Ok(digest)
+}
+fn read_style(s:&Shot)->Result<(Style,String)>{
+    if s.native_style.is_empty(){return Ok((Style::default(),String::new()))}
+    let path=Path::new(&s.native_style);
+    if fs::metadata(path)?.len()>4*MIB{return Err(err("Style exceeds 4 MiB"))}
+    let bytes=fs::read(path)?;
+    let mut st:Style=serde_json::from_slice(&bytes)?;
+    if st.render.provider!=linear::tiles::Provider::Cpu{return Err(err("Native Studio cache uses verified CPU route; GPU acceptance is separate"))}
+    if st.render.proxy_dir.is_some(){return Err(err("Studio export uses originals, not proxy paths"))}
+    if st.retime.keys().any(|id|*id!=1)||(!st.retime.is_empty()&&s.dialogue){return Err(err("Studio retime is supported for clip 1 without retained dialogue; retime audio separately"))}
+    if st.audio.enabled{return Err(err("Studio owns audio mixing; remove audio processing from native shot style"))}
+    if st.layers.keys().any(|id|*id!=1)||st.clip_groups.keys().any(|id|*id!=1){return Err(err("Per-shot native styles use clip ID 1"))}
+    let lut=if let Some(l)=&mut st.lut_cube{*l=resolve(parent(path),l)?;hash(l)?}else{String::new()};
+    let digest=key(&(bytes,lut))?;
+    Ok((st,digest))
+}
+
+fn prepare_base(p:&Project,s:&Shot,w:u32,h:u32)->Result<(core::Project,Style)>{
+    
+    let id=s.sha256.clone();
+    let timeline=core::Project{schema:core::SCHEMA,seed:0,tone:p.tone.clone(),profile:core::OutputProfile{width:w,height:h,fps:core::Rational{num:30,den:1}},music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"studio-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:vec![core::Asset{id:id.clone(),path:PathBuf::from(&s.path),map:core::ClipMap{schema:core::SCHEMA,hash:id.clone(),analyzer:"studio-adapter".into(),duration:s.available*SPF,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:s.has_audio}}],tracks:vec![core::Track{id:1,kind:core::TrackKind::Video,clips:vec![core::Clip{id:1,asset_id:id,start_frame:0,frames:s.frames,source_start:s.start*SPF,locked:s.locked}]}],commands:vec![],notes:vec![]};
+    let (mut style,_)=read_style(s)?;
+    // User style overrides geometry; default cover is a dimensionless scale.
+    if p.fit=="cover"&&!style.layers.contains_key(&1){
+        let info=Runner::default().probe(Path::new(&s.path),false)?;let v=stream(&info,"video")?;let sw=v["width"].as_u64().filter(|v|*v>0).ok_or_else(||err("Source width unavailable"))? as usize;let sh=v["height"].as_u64().filter(|v|*v>0).ok_or_else(||err("Source height unavailable"))? as usize;let (zoom,position)=linear::framing::cover([sw,sh],[w,h],[0.5,0.5]);
+        style.layers.insert(1,linear::compositor::Layer{zoom,position,..Default::default()});
+    }
+    Ok((timeline,style))
+}
+pub fn prepare(p:&Project,s:&Shot,w:u32,h:u32)->Result<(core::Project,Style)>{
+    let (timeline,mut style)=prepare_base(p,s,w,h)?;
+    // Built-in look precedes the user's global chromatic stack. No double application.
+    let name=match p.look.as_str(){"neutral"=>None,"editorial"=>Some("editorial"),"vivid"=>Some("vivid"),"mono"=>Some("noir"),"warm"=>Some("golden"),_=>return Err(err("Unknown look"))};
+    if let Some(name)=name{let preset=linear::looks::catalog()?.into_iter().find(|v|v.id==name).ok_or_else(||err("Native look missing"))?;let mut layers=preset.layers;layers.append(&mut style.color_layers);style.color_layers=layers;}
+    typography::append(p,s,w,h,&mut style.motion)?;
+    style.validate()?;
+    Ok((timeline,style))
+}
+
+/// Same native compositor can supply an exact PPM proof and the RGB48 encoder stream.
+pub fn proof(p:&Project,index:usize,frame:u64,side:u32,out:&Path)->Result<Value>{
+    validate(p)?;
+    if p.video_backend!=VideoBackend::Native{return Err(err("Select Rust / PTS compositor"))}
+    let s=p.shots.get(index).ok_or_else(||err("Shot index out of range"))?;
+    if frame>=s.frames{return Err(err("Frame outside shot"))}
+    let (w,h)=dimensions(&p.profile)?;let (t,st)=prepare(p,s,w,h)?;
+    linear::proof::frame(&t,&st,frame,side,linear::budget_default(),p.assume_sdr,out)
+}
+
+struct Encoder(Option<std::process::Child>);
+impl Drop for Encoder{fn drop(&mut self){if let Some(c)=&mut self.0{let _=c.kill();let _=c.wait();}}}
+
+/// Bounded RGB48 streaming. The original Engine owns source decoding and tile rendering.
+pub fn render_video(p:&Project,s:&Shot,w:u32,h:u32,dir:&Path,r:&Runner)->Result<()> {
+    let (timeline,style)=prepare(p,s,w,h)?;
+    let mut engine=linear::Engine::new_tiled(&timeline,&style,None,linear::budget_default(),p.assume_sdr)?;
+    let filter="scale=in_range=pc:out_color_matrix=bt709:out_range=tv:flags=accurate_rnd,format=yuv420p".to_string();
+    let log=dir.join("native-encoder.log");
+    let mut cmd=Command::new(env::var("DOUNO_FFMPEG").unwrap_or_else(|_|"ffmpeg".into()));
+    cmd.current_dir(dir).args(["-hide_banner","-nostdin","-loglevel","error","-n","-filter_threads","1","-f","rawvideo","-pixel_format","rgb48le","-video_size",&format!("{w}x{h}"),"-framerate","30","-i","pipe:0","-an","-vf",&filter,"-c:v","libx264","-preset","veryfast","-crf","18","-threads","2","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv","video.mp4"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(File::create(&log)?);
+    #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
+    let mut child=Encoder(Some(cmd.spawn()?));
+    let mut pipe=child.0.as_mut().unwrap().stdin.take().ok_or_else(||err("Encoder stdin unavailable"))?;
+    let mut rgb=Vec::new();
+    for f in 0..s.frames{r.check()?;engine.frame_bytes(f,false,&mut rgb,&||r.cancel.load(Ordering::Relaxed))?;pipe.write_all(&rgb)?;}
+    drop(pipe);let status=loop{r.check()?;if let Some(s)=child.0.as_mut().unwrap().try_wait()?{break s}std::thread::sleep(Duration::from_millis(25));};
+    child.0.take();
+    if !status.success(){return Err(err(format!("Native encoding failed: {}",fs::read_to_string(log).unwrap_or_default())))}
+    engine.verify_sources()?;
+    Ok(())
+}
+
+/// Apply the existing adaptive master to editable per-shot sidecars. No duplicate LUT/grade.
+/// Store the final sidecars and diagnostic project in a new persistent directory.
+pub fn adaptive_project(p:&Project,dir:&Path,strength:f32,r:&Runner)->Result<Project>{
+    validate(p)?;if dir.exists()||p.video_backend!=VideoBackend::Native||!(0.0..=1.).contains(&strength){return Err(err("Select native SDR compositor and a new adaptive output directory"))}
+    let before=fingerprint(p)?;let (w,h)=dimensions(&p.profile)?;let root=Temp::new(parent(dir))?;let stage=root.0.join("styles");fs::create_dir(&stage)?;let final_dir=fs::canonicalize(parent(dir))?.join(dir.file_name().ok_or_else(||err("Invalid style directory"))?);let mut next=p.clone();let mut count=0;
+    for (i,shot) in p.shots.iter().enumerate(){r.check()?;if shot.locked{continue}let (timeline,mut style)=prepare_base(p,shot,w,h)?;let cfg=linear::adaptive_master::Settings{strength,..Default::default()};let folder=format!("shot-{i:04}");let report=linear::adaptive_master::project(&timeline,&mut style,&cfg,p.assume_sdr,&stage.join(&folder))?;if report["clips"].as_array().is_some_and(|a|a.iter().any(|v|v.get("diagnostic").is_some())){next.shots[i].native_style=strpath(&final_dir.join(folder).join("style.json"))?;count+=1;}}
+    if count==0{return Err(err("No unlocked shots with sufficient color evidence"))}r.check()?;if fingerprint(p)?!=before{return Err(err("Source changed during adaptive correction"))}let next=edit(p,next)?;save_new(&stage.join("production.studio.json"),&next)?;if final_dir.exists(){return Err(err("Adaptive destination appeared"))}fs::rename(&stage,&final_dir)?;Ok(next)
+}

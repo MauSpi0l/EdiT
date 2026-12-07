@@ -1,0 +1,15 @@
+    Blocking waiting for file lock on build directory
+   Compiling douno-color v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/color)
+   Compiling douno-performance v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/performance)
+   Compiling douno-motion-graphics v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/motion-graphics)
+   Compiling douno-audio-analysis v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/audio-analysis)
+   Compiling douno-motion-analysis v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/motion-analysis)
+   Compiling douno-voice-detect v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/voice-detect)
+   Compiling douno-media-io v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/media-io)
+   Compiling douno-rules v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/rules)
+   Compiling douno-session v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/session)
+   Compiling douno-linear-render v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/linear-render)
+   Compiling douno-export v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/export)
+   Compiling douno-studio v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/studio-runtime)
+   Compiling douno v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/cli)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.46s

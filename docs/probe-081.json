@@ -1,0 +1,147 @@
+{
+  "scope": "independent Python/NumPy equations and actual FFmpeg synthetic frames; no Rust or GPU execution",
+  "looks": 36,
+  "layer_templates": 16,
+  "colors_per_look": 10000,
+  "looks_stats": {
+    "neutral": {
+      "mean_delta_oklab": 0.0
+    },
+    "vivid": {
+      "mean_delta_oklab": 0.033010896659144605
+    },
+    "electric": {
+      "mean_delta_oklab": 0.047072140899452414
+    },
+    "amber-teal": {
+      "mean_delta_oklab": 0.031215956191875477
+    },
+    "golden": {
+      "mean_delta_oklab": 0.03178653559700308
+    },
+    "noir": {
+      "mean_delta_oklab": 0.12900605481608826
+    },
+    "editorial": {
+      "mean_delta_oklab": 0.0215018151107807
+    },
+    "pastel": {
+      "mean_delta_oklab": 0.042545675601619044
+    },
+    "night": {
+      "mean_delta_oklab": 0.014798409276083637
+    },
+    "forest": {
+      "mean_delta_oklab": 0.024062466616066498
+    },
+    "film": {
+      "mean_delta_oklab": 0.019396702989612737
+    },
+    "crimson": {
+      "mean_delta_oklab": 0.03811830953666378
+    },
+    "clean-product": {
+      "mean_delta_oklab": 0.03478966651387472
+    },
+    "luxury-metal": {
+      "mean_delta_oklab": 0.02966643679897283
+    },
+    "beauty-soft": {
+      "mean_delta_oklab": 0.012878580045414282
+    },
+    "beauty-editorial": {
+      "mean_delta_oklab": 0.0331041718123081
+    },
+    "food-rich": {
+      "mean_delta_oklab": 0.038546212910019875
+    },
+    "food-fresh": {
+      "mean_delta_oklab": 0.03444783433675477
+    },
+    "sports-impact": {
+      "mean_delta_oklab": 0.049657067322414226
+    },
+    "street-neon": {
+      "mean_delta_oklab": 0.023393766058348975
+    },
+    "urban-grit": {
+      "mean_delta_oklab": 0.03748535490001719
+    },
+    "desert-sand": {
+      "mean_delta_oklab": 0.029475388798902623
+    },
+    "coastal-air": {
+      "mean_delta_oklab": 0.024965009181199233
+    },
+    "alpine-blue": {
+      "mean_delta_oklab": 0.02400562626558525
+    },
+    "tropical": {
+      "mean_delta_oklab": 0.03448617419875095
+    },
+    "autumn": {
+      "mean_delta_oklab": 0.021993041607752253
+    },
+    "documentary": {
+      "mean_delta_oklab": 0.005465135319564312
+    },
+    "commercial-pop": {
+      "mean_delta_oklab": 0.06334644567430775
+    },
+    "fashion-cool": {
+      "mean_delta_oklab": 0.030592464744523262
+    },
+    "fashion-warm": {
+      "mean_delta_oklab": 0.030397212697499367
+    },
+    "music-magenta": {
+      "mean_delta_oklab": 0.029452040070565857
+    },
+    "music-chrome": {
+      "mean_delta_oklab": 0.04050800634618524
+    },
+    "cinema-lowkey": {
+      "mean_delta_oklab": 0.027737535596935283
+    },
+    "cinema-highkey": {
+      "mean_delta_oklab": 0.023179677511507027
+    },
+    "mono-silver": {
+      "mean_delta_oklab": 0.12410261038156847
+    },
+    "archive-fade": {
+      "mean_delta_oklab": 0.04941748334115173
+    }
+  },
+  "oklab_roundtrip_max": 3.795814774720796e-07,
+  "proxy": {
+    "flat": {
+      "frames": 30,
+      "raw_bytes": 13824000,
+      "stored_payload_bytes": 216480,
+      "saving_pct": 98.43402777777777,
+      "python_encode_s": 2.0738570260000415
+    },
+    "moving": {
+      "frames": 30,
+      "raw_bytes": 13824000,
+      "stored_payload_bytes": 2078916,
+      "saving_pct": 84.9615451388889,
+      "python_encode_s": 2.2458599139999933
+    },
+    "pattern": {
+      "frames": 30,
+      "raw_bytes": 13824000,
+      "stored_payload_bytes": 1791807,
+      "saving_pct": 87.03843315972222,
+      "python_encode_s": 2.139377881999735
+    }
+  },
+  "random_proxy_roundtrips": 256,
+  "tile_halo_max_abs_linear_error": {
+    "16": 0.0,
+    "32": 0.0,
+    "64": 0.0,
+    "128": 0.0
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "version": "0.9.1",
+  "stage": "2 started; acceptance incomplete",
+  "stage1_090_ci": {
+    "run_id": 47882396435,
+    "result": "failed",
+    "cause": "4 ambiguous inclusive-range tokens in douno-performance; fixed"
+  },
+  "initial_091_ci": {
+    "run_id": 47884714154,
+    "result": "failed",
+    "cause": "E0515 in automation closure; fixed"
+  },
+  "current_091_ci": {
+    "run_id": 47885098744,
+    "commit": "5b36fdd812b8026335b2582c11282d19e3d96791",
+    "overlay_git_blob": "80d82865a89cc1fa5ad3411e3fc70f822343f11e",
+    "cargo_test_workspace_windows": "success",
+    "ffmpeg_install": "success",
+    "production_acceptance": "in progress at observation",
+    "desktop_release": "pending at observation",
+    "gpu_native_audio_compile": "pending at observation"
+  },
+  "local_rust_toolchain": false,
+  "physical_gpu_audio_hdr_validation": false,
+  "windows_gui_runtime": "not tested",
+  "prior_paths_retained": 214,
+  "crates": 15,
+  "checks": [
+    "JSON/TOML parsed",
+    "overlay bytes match local source",
+    "previous archive paths preserved",
+    "ZIP CRC integrity checked"
+  ],
+  "ci_url": "https://github.com/MauSpi0l/EdiT/actions/runs/47885098744"
+}

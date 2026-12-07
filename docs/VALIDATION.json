@@ -1,0 +1,104 @@
+{
+  "version": "0.4.0",
+  "rust_toolchain_available": false,
+  "cargo_tests_executed": false,
+  "cargo_lock_present": false,
+  "workspace_crates": 11,
+  "direct_registry_dependencies": 4,
+  "external_proxy_probe": {
+    "scope": "external FFmpeg commands and Python direct-seek oracle only; Rust not executed",
+    "ffmpeg": "ffmpeg version 7.1.5-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+    "source_unchanged": true,
+    "header": "YUV4MPEG2 W320 H180 F30:1 Ip A1:1 C420jpeg XYSCSS=420JPEG XCOLORRANGE=LIMITED",
+    "frames": 120,
+    "duration_seconds": 4,
+    "proxy_bytes": 10368798,
+    "source_bytes": 1245443,
+    "generation_seconds": 0.1364,
+    "seek_samples": [
+      {
+        "frame": 0,
+        "sha256": "bff7ea2cd0ad6fe3f05131a972d79006715ac8c533b175d309bab8a42cc168b9",
+        "read_us": 20.8
+      },
+      {
+        "frame": 75,
+        "sha256": "620e1edd5247a3f93c15f2873c56e73ec0dc6d961966d8436ff55b2f7b1a469f",
+        "read_us": 26.2
+      },
+      {
+        "frame": 20,
+        "sha256": "952b9bc245f4749019c59a5e5e01999dcc2d0387799abc6a2ec35433e27d9b2f",
+        "read_us": 21.0
+      },
+      {
+        "frame": 75,
+        "sha256": "620e1edd5247a3f93c15f2873c56e73ec0dc6d961966d8436ff55b2f7b1a469f",
+        "read_us": 6.5
+      },
+      {
+        "frame": 119,
+        "sha256": "db00ab799ddad2a950afc7e3e536f185992b4560f69513139f917d91856fceec",
+        "read_us": 13.0
+      }
+    ],
+    "direct_preview_rgb_bytes": 172800,
+    "status": "passed"
+  },
+  "historical_0_3_0": {
+    "version": "0.3.0",
+    "rust_toolchain_available": false,
+    "cargo_tests_executed": false,
+    "cargo_lock_present": false,
+    "static_checks": {
+      "toml_json_parse": "passed",
+      "previous_file_paths_preserved": "passed",
+      "workspace_dependency_paths": "passed"
+    },
+    "external_probe": {
+      "scope": "external FFmpeg graph only; not Rust integration",
+      "duration_s": 4.0,
+      "frames": 120,
+      "resolution": [
+        320,
+        180
+      ],
+      "colors_rgb": [
+        [
+          0,
+          0,
+          1
+        ],
+        [
+          252,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          253
+        ],
+        [
+          252,
+          0,
+          0
+        ]
+      ],
+      "audio_rms": [
+        0.023235129143141717,
+        0.09620242375921481,
+        0.023230489232444113
+      ],
+      "render_seconds": 0.357,
+      "status": "passed"
+    },
+    "direct_registry_dependencies": 4,
+    "workspace_crates": 10
+  },
+  "static_checks": {
+    "toml_json_parse": "passed",
+    "previous_file_paths_preserved": "passed",
+    "local_dependency_paths": "passed"
+  }
+}

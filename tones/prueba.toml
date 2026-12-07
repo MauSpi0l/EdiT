@@ -1,0 +1,7 @@
+name = "prueba"
+min_shot_ms = 900
+beats_per_cut = 4
+fallback_ms = 3000
+motion_weight = 0.3
+pre_roll_beats = 1
+seed = 42

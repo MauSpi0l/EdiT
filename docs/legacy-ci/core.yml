@@ -1,0 +1,72 @@
+name: Native engine
+on: [push, pull_request]
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo generate-lockfile
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+      - run: cargo run --release --locked -p douno -- fixture --out fixtures/native
+      - run: cargo run --release --locked -p douno -- autocut --music fixtures/native/music.wav --clips fixtures/native/media --tone hype --seed 42 --size test --out fixtures/native/out.y4m
+      - run: cargo run --release --locked -p douno -- verify --project fixtures/native/out.project.json --out fixtures/native/out.y4m
+      - run: cargo run --release --locked -p douno -- session-create --project fixtures/native/out.project.json --session fixtures/native/edit.session
+      - run: cargo run --release --locked -p douno -- session-status --session fixtures/native/edit.session
+      - run: cargo run --release --locked -p douno -- preview --project fixtures/native/out.project.json --frames 0,1,0 --out fixtures/native/preview
+  hybrid:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: cargo generate-lockfile
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+      - run: target/release/douno fixture --out fixtures/hybrid
+      - run: target/release/douno autocut --music fixtures/hybrid/music.wav --clips fixtures/hybrid/media --tone hype --size test --out fixtures/hybrid/out.mp4
+      - run: target/release/douno verify --project fixtures/hybrid/out.project.json --out fixtures/hybrid/out.mp4
+      - run: python3 scripts/probe_layers.py
+      - run: python3 scripts/probe_proxy.py
+      - run: target/release/douno proxy --project fixtures/hybrid/out.project.json --cache fixtures/hybrid/proxies --max-side 160
+      - run: target/release/douno preview --project fixtures/hybrid/out.project.json --proxy-dir fixtures/hybrid/proxies --max-side 160 --frames 0,1,0 --out fixtures/hybrid/preview
+      - run: python3 scripts/probe_05.py
+      - run: target/release/douno music-compare --music fixtures/hybrid/music.wav --out fixtures/hybrid/music-compare.json
+      - run: target/release/douno editorial --project fixtures/hybrid/out.project.json --out fixtures/hybrid/editorial-check.json
+      - run: target/release/douno autocut --music fixtures/hybrid/music.wav --clips fixtures/hybrid/media --tone hype --planner adaptive --size test --plan-only true --out fixtures/hybrid/adaptive.mp4
+      - run: target/release/douno editorial-sfx --project fixtures/hybrid/adaptive.project.json --editorial fixtures/hybrid/adaptive.editorial.json --out fixtures/hybrid/cues.wav
+      - run: target/release/douno managed-preview --project fixtures/hybrid/adaptive.project.json --frame 0 --grade examples/grade.json --assume-sdr true --out fixtures/hybrid/graded.ppm
+      - run: target/release/douno playback --project fixtures/hybrid/adaptive.project.json --editorial fixtures/hybrid/adaptive.editorial.json --sfx fixtures/hybrid/cues.wav --out fixtures/hybrid/playback.mp4
+      - run: target/release/douno verify --project fixtures/hybrid/adaptive.project.json --out fixtures/hybrid/playback.mp4
+      - run: mkdir -p fixtures/vfr/media && ffmpeg -v error -f lavfi -i testsrc2=s=160x90:r=30:d=8 -vf "select='not(mod(n,3))+not(mod(n,7))'" -fps_mode vfr -c:v mpeg4 -bf 2 -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv fixtures/vfr/media/variable.mp4
+      - run: target/release/douno autocut --music fixtures/hybrid/music.wav --clips fixtures/vfr/media --exact-vfr true --tone hype --planner adaptive --size test --plan-only true --out fixtures/vfr/project.mp4
+      - run: target/release/douno vfr-proxy --project fixtures/vfr/project.project.json --cache fixtures/vfr/proxy --max-side 320
+      - run: target/release/douno managed-preview --project fixtures/vfr/project.project.json --vfr-dir fixtures/vfr/proxy --frame 30 --grade examples/grade.json --out fixtures/vfr/frame.ppm
+      - run: target/release/douno playback --project fixtures/vfr/project.project.json --vfr-dir fixtures/vfr/proxy --out fixtures/vfr/playback.mp4
+      - run: target/release/douno music-recognition --music fixtures/hybrid/music.wav --out fixtures/hybrid/recognition-detail.json
+      - run: target/release/douno sfx-library --out fixtures/hybrid/sfx-library
+      - run: target/release/douno grade-cube --grade examples/grade.json --out fixtures/hybrid/grade.cube
+      - run: target/release/douno studio-render --project fixtures/hybrid/out.project.json --style examples/studio-style.json --assume-sdr true --gpu cpu --out fixtures/hybrid/studio.mp4
+      - run: target/release/douno verify --project fixtures/hybrid/out.project.json --out fixtures/hybrid/studio.mp4
+      - run: python3 scripts/probe_06.py
+      - run: python3 scripts/probe_07.py
+      - run: python3 scripts/validate_07.py target/release/douno
+      - run: python3 scripts/validate_08.py target/release/douno
+      - run: python3 scripts/validate_081.py target/release/douno
+      - run: python3 scripts/probe_083.py
+      - run: python3 scripts/validate_083.py target/release/douno
+      - run: python3 scripts/validate_084.py target/release/douno
+      - run: python3 scripts/validate_085.py target/release/douno
+      - run: python3 scripts/validate_086.py target/release/douno
+      - run: python3 scripts/validate_087.py target/release/douno
+  gpu_compile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo generate-lockfile
+      - run: cargo check --workspace --all-features --locked

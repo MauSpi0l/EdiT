@@ -1,0 +1,13 @@
+{
+  "motion": {
+    "shutter": 0.5,
+    "temporal_samples": 4,
+    "layers": [
+      {"id":"intro-panel","start":0,"end":75,"shape":{"kind":"rounded_rect","radius":0.09},"paint":{"kind":"linear","from":[0.015,0.02,0.06],"to":[0.08,0.13,0.24],"angle":15},"x":[{"frame":0,"value":-1.0,"bezier":[0.22,0.61,0.36,1]},{"frame":18,"value":-0.35},{"frame":57,"value":-0.35},{"frame":74,"value":-1}],"y":0.28,"width":0.78,"height":0.19,"rotation":0,"opacity":0.88},
+      {"id":"accent-line","start":8,"end":75,"shape":{"kind":"rounded_rect","radius":0.16},"paint":{"kind":"linear","from":[0.1,0.08,0.7],"to":[0.32,0.75,0.8],"angle":0},"x":-0.35,"y":0.204,"width":[{"frame":0,"value":0.001},{"frame":15,"value":0.64,"bezier":[0.22,0.61,0.36,1]}],"height":0.011,"rotation":0,"opacity":[{"frame":0,"value":0},{"frame":10,"value":1},{"frame":50,"value":1},{"frame":66,"value":0}]},
+      {"id":"motion-orbit","start":0,"end":75,"shape":{"kind":"ellipse"},"paint":{"kind":"linear","from":[0.26,0.07,0.55],"to":[0.05,0.65,0.58],"angle":70},"x":[{"frame":0,"value":0.7},{"frame":35,"value":0.48},{"frame":74,"value":0.7}],"y":-0.24,"width":0.14,"height":0.14,"rotation":[{"frame":0,"value":0},{"frame":74,"value":180}],"opacity":0.8},
+      {"id":"triangle","start":20,"end":60,"shape":{"kind":"polygon","points":[[-0.5,0.5],[0,-0.5],[0.5,0.5]]},"paint":{"kind":"solid","rgb":[0.7,0.46,0.12]},"x":0.48,"y":-0.24,"width":0.065,"height":0.065,"rotation":[{"frame":0,"value":0},{"frame":39,"value":180}],"opacity":0.9}
+    ]
+  },
+  "render":{"tile_size":128,"provider":"cpu"}
+}

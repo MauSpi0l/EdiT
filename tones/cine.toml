@@ -1,0 +1,7 @@
+name = "cine"
+min_shot_ms = 1600
+beats_per_cut = 4
+fallback_ms = 3500
+motion_weight = 0.7
+pre_roll_beats = 4
+seed = 42

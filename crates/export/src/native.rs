@@ -1,0 +1,16 @@
+//! CPU reference compositor, deliberately independent of codecs and external processes.
+use douno_core::*;
+use douno_media_io::native::{self,Y4m};
+use std::{collections::BTreeMap,fs::OpenOptions,io::{BufWriter,Write},path::Path};
+fn fit(sw:usize,sh:usize,dw:usize,dh:usize)->(usize,usize){if sw*dh>sh*dw{(dw,(sh*dw/sw).max(2)&!1)}else{((sw*dh/sh).max(2)&!1,dh)}}
+fn plane(src:&[u8],dst:&mut[u8],sw:usize,sh:usize,dw:usize,dh:usize,fw:usize,fh:usize,black:u8){dst.fill(black);let ox=(dw-fw)/2;let oy=(dh-fh)/2;for y in 0..fh{let sy=y*sh/fh;let row=(y+oy)*dw+ox;for x in 0..fw{dst[row+x]=src[sy*sw+x*sw/fw]}}}
+fn scale(src:&[u8],dst:&mut[u8],sw:usize,sh:usize,dw:usize,dh:usize){let(sp,dp)=(sw*sh,dw*dh);let(fw,fh)=fit(sw,sh,dw,dh);plane(&src[..sp],&mut dst[..dp],sw,sh,dw,dh,fw,fh,16);for i in 0..2{let a=sp+i*sp/4;let b=dp+i*dp/4;plane(&src[a..a+sp/4],&mut dst[b..b+dp/4],sw/2,sh/2,dw/2,dh/2,fw/2,fh/2,128);}}
+pub fn render(p:&Project,out:&Path,draft:bool)->Result<()> {
+ douno_timeline::validate(p)?;
+ if p.tracks.iter().any(|t|t.kind==TrackKind::Audio&&!t.clips.is_empty()){return Err("native audio-track mixing is not implemented; use external backend".into())}
+ let segments=douno_timeline::video_schedule(p)?;let last=segments.last().ok_or("empty timeline")?;let end=last.start+last.frames;
+ let mut readers=BTreeMap::new();for s in &segments{if let Some(c)=&s.clip{if !readers.contains_key(&c.asset_id){let a=p.assets.iter().find(|a|a.id==c.asset_id).ok_or("asset missing")?;if !native::is_y4m(&a.path){return Err("native export requires Y4M assets".into())}let v=Y4m::open(&a.path)?;if v.duration()!=a.map.duration{return Err("source duration changed".into())}readers.insert(c.asset_id.clone(),v);}}}
+ let pcm=native::read_wav(&p.music)?;let samples=usize::try_from(p.profile.samples_at(end))?;if samples>SR as usize*1800{return Err("native export duration limit".into())}let(mut w,mut h)=(p.profile.width as usize,p.profile.height as usize);if draft{while w.max(h)>640{w=(w/2).max(2)&!1;h=(h/2).max(2)&!1;}}
+ let audio=out.with_extension("wav");if out.exists()||audio.exists(){return Err("output or WAV sidecar already exists; choose a new path".into())}let mut f=BufWriter::new(OpenOptions::new().write(true).create_new(true).open(out)?);let mut a=BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&audio)?);writeln!(f,"YUV4MPEG2 W{w} H{h} F{}:1 Ip A1:1 C420jpeg",p.profile.fps.num)?;let mut src=Vec::new();let mut dst=vec![0;w*h*3/2];for seg in segments{for i in 0..seg.frames{if let Some(c)=&seg.clip{let r=readers.get_mut(&c.asset_id).ok_or("reader missing")?;let s=c.source_start.checked_add(p.profile.samples_at(i)).ok_or("source overflow")?;r.frame_at(s,&mut src)?;scale(&src,&mut dst,r.width,r.height,w,h);}else{dst[..w*h].fill(16);dst[w*h..].fill(128);}f.write_all(b"FRAME\n")?;f.write_all(&dst)?;}}f.flush()?;native::write_wav(&mut a,&pcm,samples)?;a.flush()?;println!("Native audio sidecar: {}",audio.display());Ok(())
+}
+#[cfg(test)]mod tests{use super::*;#[test]fn scale_identity(){let x=vec![16,20,30,40,110,140];let mut y=vec![0;6];scale(&x,&mut y,2,2,2,2);assert_eq!(x,y);}#[test]fn letterbox(){let x=vec![200;8*2*3/2];let mut y=vec![0;8*8*3/2];scale(&x,&mut y,8,2,8,8);assert!(y[..16].iter().all(|&v|v==16));assert!(y[24..40].iter().all(|&v|v==200));}}

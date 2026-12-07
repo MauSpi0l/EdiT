@@ -1,0 +1,4 @@
+360 frames, 576000 samples. ["Compatible projection only. Global mix, fit, look and backend remain Studio settings.", "Preserved unmodeled project field: fixture_note"]
+360 frames; SHA256 916ff5eb1bd150f4f636bce367571e9b134ea9b02dae9a394db947ad43228849
+212e1662293ae823398d16a3a902d3e84095b137a342c00094e6bead86d31c7a  demo/production.studio.json
+212e1662293ae823398d16a3a902d3e84095b137a342c00094e6bead86d31c7a  demo/restored.json

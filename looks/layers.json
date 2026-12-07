@@ -1,0 +1,442 @@
+[
+  {
+    "id": "exposure",
+    "label": "Exposure trim",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Exposure trim",
+        "look": {
+          "exposure_ev": 0.25
+        }
+      }
+    ]
+  },
+  {
+    "id": "contrast-pivot",
+    "label": "Contrast pivot",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Contrast pivot",
+        "look": {
+          "contrast": 1.18,
+          "shoulder": 0.18
+        }
+      }
+    ]
+  },
+  {
+    "id": "shadow-recovery",
+    "label": "Shadow recovery",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Shadow recovery",
+        "pro": {
+          "zone_ev": [
+            0.32,
+            0.24,
+            0.12,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "highlight-rolloff",
+    "label": "Highlight rolloff",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Highlight rolloff",
+        "look": {
+          "shoulder": 0.65
+        }
+      }
+    ]
+  },
+  {
+    "id": "black-density",
+    "label": "Black density",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Black density",
+        "pro": {
+          "zone_ev": [
+            -0.3,
+            -0.24,
+            -0.12,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "rgb-curves",
+    "label": "RGB curves",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "RGB curves",
+        "pro": {
+          "channels": [
+            [
+              [
+                0,
+                0
+              ],
+              [
+                0.5,
+                0.53
+              ],
+              [
+                1,
+                1
+              ]
+            ],
+            [
+              [
+                0,
+                0
+              ],
+              [
+                0.5,
+                0.5
+              ],
+              [
+                1,
+                1
+              ]
+            ],
+            [
+              [
+                0,
+                0
+              ],
+              [
+                0.5,
+                0.47
+              ],
+              [
+                1,
+                1
+              ]
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "split-tone",
+    "label": "Split tone",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Split tone",
+        "look": {
+          "shadow_tint": [
+            -0.02,
+            0,
+            0.03
+          ],
+          "highlight_tint": [
+            0.03,
+            0.015,
+            -0.01
+          ],
+          "warm_protection": 0.6
+        }
+      }
+    ]
+  },
+  {
+    "id": "color-pop",
+    "label": "Perceptual color boost",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Perceptual color boost",
+        "pro": {
+          "chroma_vs_chroma": [
+            [
+              0,
+              1
+            ],
+            [
+              0.2,
+              1.25
+            ],
+            [
+              0.75,
+              1.08
+            ],
+            [
+              1,
+              1
+            ]
+          ],
+          "preserve_warm": 0.8
+        }
+      }
+    ]
+  },
+  {
+    "id": "sky-control",
+    "label": "Blue/cyan control",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Blue/cyan control",
+        "qualifier": {
+          "hue_deg": 210,
+          "hue_width": 42
+        },
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.55,
+              1
+            ],
+            [
+              0.68,
+              1.25
+            ],
+            [
+              0.8,
+              1
+            ]
+          ],
+          "hue_vs_light": [
+            [
+              0.5,
+              0
+            ],
+            [
+              0.68,
+              -0.03
+            ],
+            [
+              0.85,
+              0
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "green-control",
+    "label": "Foliage control",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Foliage control",
+        "qualifier": {
+          "hue_deg": 120,
+          "hue_width": 50
+        },
+        "pro": {
+          "hue_vs_hue": [
+            [
+              0.25,
+              0
+            ],
+            [
+              0.4,
+              -7
+            ],
+            [
+              0.55,
+              0
+            ]
+          ],
+          "hue_vs_chroma": [
+            [
+              0.25,
+              1
+            ],
+            [
+              0.4,
+              1.14
+            ],
+            [
+              0.55,
+              1
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "warm-protect",
+    "label": "Warm-region treatment",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Warm-region treatment",
+        "qualifier": {
+          "hue_deg": 35,
+          "hue_width": 40
+        },
+        "look": {
+          "saturation": 0.94,
+          "exposure_ev": 0.06,
+          "warm_protection": 0.5
+        }
+      }
+    ]
+  },
+  {
+    "id": "shadow-desat",
+    "label": "Shadow desaturation",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Shadow desaturation",
+        "pro": {
+          "light_vs_chroma": [
+            [
+              0,
+              0.6
+            ],
+            [
+              0.3,
+              0.85
+            ],
+            [
+              0.5,
+              1
+            ],
+            [
+              1,
+              1
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "highlight-desat",
+    "label": "Highlight desaturation",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Highlight desaturation",
+        "pro": {
+          "light_vs_chroma": [
+            [
+              0,
+              1
+            ],
+            [
+              0.65,
+              1
+            ],
+            [
+              0.9,
+              0.7
+            ],
+            [
+              1,
+              0.5
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "window-light",
+    "label": "Soft light window",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Soft light window",
+        "mask": {
+          "shape": "ellipse",
+          "center": [
+            0.5,
+            0.45
+          ],
+          "size": [
+            0.65,
+            0.75
+          ],
+          "feather": 0.65
+        },
+        "look": {
+          "exposure_ev": 0.45,
+          "shoulder": 0.3
+        }
+      }
+    ]
+  },
+  {
+    "id": "edge-darken",
+    "label": "Edge shaping",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Edge shaping",
+        "mask": {
+          "shape": "ellipse",
+          "center": [
+            0.5,
+            0.5
+          ],
+          "size": [
+            0.92,
+            0.92
+          ],
+          "feather": 0.55,
+          "invert": true
+        },
+        "look": {
+          "exposure_ev": -0.45
+        }
+      }
+    ]
+  },
+  {
+    "id": "neutral-mixer",
+    "label": "Channel mixer",
+    "description": "Editable starting point; tune for source media.",
+    "layers": [
+      {
+        "name": "Channel mixer",
+        "pro": {
+          "matrix": [
+            [
+              0.9,
+              0.07,
+              0.03
+            ],
+            [
+              0.03,
+              0.94,
+              0.03
+            ],
+            [
+              0.03,
+              0.07,
+              0.9
+            ]
+          ]
+        }
+      }
+    ]
+  }
+]

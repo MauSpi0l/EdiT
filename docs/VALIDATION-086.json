@@ -1,0 +1,28 @@
+{
+  "version": "0.8.6",
+  "prior_paths_preserved": 166,
+  "source_files": 174,
+  "crates": 14,
+  "checks": {
+    "static_toml_json_python": "passed",
+    "independent_sync_and_ffmpeg": "passed for synthetic offset/drift correction, four profiles sample count and impulse latency; natural rejected by LUFS tolerance",
+    "compiled_sync_kernel": "passed Windows and Ubuntu GitHub isolated lab",
+    "full_workspace_compile": "not run",
+    "compiled_integration": "added, not run",
+    "physical_gpu_and_audio_device": "not run",
+    "speech_separation_dereverb": "not implemented"
+  },
+  "github_ci": {
+    "repository": "MauSpi0l/EdiT",
+    "branch": "development/0.8.6",
+    "run_url": "https://github.com/MauSpi0l/EdiT/actions/runs/47865594740",
+    "head_sha": "27688e8af3ea24c1762a72bc4f463199461e72d3",
+    "windows": "7 unit tests passed, release build success",
+    "ubuntu": "cargo test and release build success",
+    "source_crosscheck": {
+      "sync.rs": "5326 chars, FNV-1a 66a01eb7",
+      "fft.rs": "1665 chars, FNV-1a b484818c"
+    },
+    "scope": "isolated audio sync lab only; not the whole workspace"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "version": "0.9.3",
+  "frames": 360,
+  "dimensions": [
+    320,
+    180
+  ],
+  "duration": 12.0,
+  "video_hits": 0,
+  "audio_hits": 0,
+  "sha256": "528d4de51a57016e485deb8f7b567aefaf58b0a200524ea36817f2845cf1769e",
+  "input_fingerprint": "916ff5eb1bd150f4f636bce367571e9b134ea9b02dae9a394db947ad43228849",
+  "project_key": "5ce4b7ebda9465ce99ad46b7de3a249ac147feaf428633e4a2ae328ce73648a2",
+  "normalization": {
+    "output_dbtp": -12.57,
+    "output_lufs": -16.03,
+    "status": "verified"
+  }
+}

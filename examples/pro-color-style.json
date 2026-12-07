@@ -1,0 +1,16 @@
+{
+  "render": {"tile_size": 256, "provider": "cpu"},
+  "groups": {
+    "camera-a": [
+      {"name":"Camera balance","look":{"exposure_ev":0.12,"contrast":1.07,"warm_protection":0.7}},
+      {"name":"RGB channel curves","pro":{"channels":[[[0,0],[0.5,0.52],[1,1]],[],[[0,0],[0.5,0.48],[1,1]]]}}
+    ]
+  },
+  "clip_groups": {"1":"camera-a"},
+  "layers": {"1":{"color_layers":[{"name":"Soft subject light","mask":{"shape":"ellipse","center":[0.5,0.45],"size":[0.65,0.75],"feather":0.65},"look":{"exposure_ev":0.3,"shoulder":0.25}}]}},
+  "color_layers": [
+    {"name":"Tone separation","pro":{"zone_ev":[-0.12,-0.06,0,0.05,0.04,0,-0.08],"hue_vs_chroma":[[0.1,1],[0.6,1.18],[0.8,1]],"preserve_warm":0.75}},
+    {"name":"Creative palette","strength":0.75,"look":{"contrast":1.15,"vibrance":0.14,"shadow_tint":[-0.012,0.004,0.02],"highlight_tint":[0.025,0.008,-0.008],"warm_protection":0.65,"shoulder":0.32}}
+  ],
+  "spatial":{"radius":12,"detail":0.2,"bloom":0.16,"halation":0.12,"threshold":0.65}
+}

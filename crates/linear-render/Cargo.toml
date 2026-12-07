@@ -1,0 +1,21 @@
+[package]
+name = "douno-linear-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[dependencies]
+douno-core.workspace = true
+douno-media-io.workspace = true
+douno-timeline.workspace = true
+douno-color = { path = "../color" }
+douno-performance = { path = "../performance" }
+douno-motion-graphics = { path = "../motion-graphics" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+wgpu = { version = "=0.19.4", optional = true }
+cpal = { version = "=0.15.3", optional = true }
+[features]
+gpu = ["dep:wgpu"]
+native-audio = ["dep:cpal"]

@@ -1,0 +1,11 @@
+//! HDR calibration research primitives. No implicit HDR conversion in SDR renderer.
+use serde::{Serialize,Deserialize};use douno_core::Result;
+pub fn pq_encode(nits:f64)->f64{let x=(nits.clamp(0.,10000.)/10000.).powf(2610./16384.);((3424./4096.+2413./128.*x)/(1.+2392./128.*x)).powf(2523./32.)}
+pub fn pq_decode(v:f64)->f64{let p=v.clamp(0.,1.).powf(32./2523.);10000.*((p-3424./4096.).max(0.)/(2413./128.-2392./128.*p)).powf(16384./2610.)}
+pub fn chart()->Vec<(f64,f64)>{[0.,0.1,1.,10.,100.,203.,400.,1000.,4000.,10000.].into_iter().map(|n|(n,pq_encode(n))).collect()}
+#[derive(Clone,Debug,Default,Serialize,Deserialize)]#[serde(default)]pub struct Optical{pub grain:f32,pub seed:u64}
+impl Optical{pub fn validate(&self)->Result<()>{if !(0.0..=0.2).contains(&self.grain){return Err("optical grain must be 0..0.2".into())}Ok(())}pub fn apply(&self,x:[f32;3],u:f32,v:f32,f:u64)->[f32;3]{let mut n=(u*4096.).floor()as u64^((v*4096.).floor()as u64).rotate_left(21)^f.wrapping_mul(0x9e3779b97f4a7c15)^self.seed;n^=n>>30;n=n.wrapping_mul(0xbf58476d1ce4e5b9);n^=n>>27;let z=(n as u32 as f32/u32::MAX as f32-0.5)*2.;let y=crate::looks::luma(x).clamp(0.,1.);let amp=self.grain*(4.*y*(1.-y)).sqrt();crate::looks::gamut(x.map(|c|c+z*amp))}}
+#[cfg(test)]mod tests{use super::*;#[test]fn pq_roundtrip(){for(n,v)in chart(){assert!((pq_decode(v)-n).abs()<1e-6);}}}
+#[derive(Clone,Debug,Serialize,Deserialize)]pub struct Measurement{pub code:f64,pub measured_nits:f64}
+/// Evaluate physical readings from an external meter; never assumes display response from file metadata.
+pub fn calibration(samples:&[Measurement])->Result<serde_json::Value>{if samples.len()<5||samples.len()>1024||samples.windows(2).any(|w|w[0].code>=w[1].code)||samples.iter().any(|s|!(0.0..=1.).contains(&s.code)||!(0.0..=10000.).contains(&s.measured_nits)){return Err("need ordered meter readings: 5..1024 valid samples".into())}let mut sum=0.;let mut max:f64=0.;let mut rows=Vec::new();for s in samples{let expected=pq_decode(s.code);let error=s.measured_nits-expected;sum+=error*error;max=max.max(error.abs());rows.push(serde_json::json!({"code":s.code,"target_nits":expected,"measured_nits":s.measured_nits,"error_nits":error}));}Ok(serde_json::json!({"scope":"PQ luminance response only; not gamut, ICC or display calibration","rmse_nits":(sum/samples.len()as f64).sqrt(),"max_abs_nits":max,"rows":rows}))}

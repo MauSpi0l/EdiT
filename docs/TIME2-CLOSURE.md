@@ -1,3 +1,0 @@
-# Time 2 — frozen R2 acceptance
-The tested integrated baseline is commit 06d7432339b814b7517cf518df8cd01329b4d2c0. Production CI: https://github.com/MauSpi0l/EdiT/actions/runs/47898446038 . Optional compilation: https://github.com/MauSpi0l/EdiT/actions/runs/47898446422 .
-This branch does not change the runtime code or claim a new release. It attempts actual strict GPU dispatch and integrated single-source HDR delivery, and packages the optional-feature executable. Report step outcomes individually; GPU or HDR test failure is not a success. Physical audio synchronization, full GPU residency, HDR timeline, and neural inference remain open. The CPU SDR production path is the supported baseline. No credentials or media from users are included.
