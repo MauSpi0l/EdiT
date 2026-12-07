@@ -1,7 +1,3 @@
-# BY MAUCHRYS
+# BY MAUCHRYS — Native Studio 0.8.9
 
-Production studio — development initialization, 0.8.5.
-
-This repository is public. Initial upload is a limited development snapshot; it is not the complete accumulated workspace or a certified executable. The complete workspace is delivered separately. Motion graphics, editorial, color, audio, media and delivery share a production-oriented architecture. Do not publish private media, credentials or unpublished production assets.
-
-Validation: pending Rust compilation and hardware tests.
+Native Rust application migration: compatible Studio JSON, planning, incremental render, approval publishing and persistent batch jobs. FFmpeg remains a replaceable runtime provider. Build: `cargo build --release -p douno-studio --features desktop`. Headless acceptance: `cargo test -p douno-studio --test production -- --ignored --nocapture`. This branch contains the complete new Studio executable source and previously staged modules, not all historical crates or media from the cumulative ZIP. Full integrated workspace validation is separate. No private media uploaded.

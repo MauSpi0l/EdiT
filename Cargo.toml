@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/motion-graphics"]
+members = ["crates/motion-graphics", "crates/studio-runtime"]
 [workspace.package]
-version = "0.8.5"
+version = "0.8.9"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
