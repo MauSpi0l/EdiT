@@ -1,0 +1,17 @@
+name: Audio sync lab
+on:
+  push:
+    branches: ['development/0.8.6']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sync:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --manifest-path labs/audio-sync/Cargo.toml
+      - run: cargo build --release --manifest-path labs/audio-sync/Cargo.toml

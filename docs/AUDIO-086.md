@@ -1,0 +1,3 @@
+# BY MAUCHRYS 0.8.6 — Audio intelligence
+This branch is a limited source staging branch derived from the published Motion Graphics module. The lab copies the audio-analysis synchronization kernel and FFT from the accumulated workspace. The CLI, restoration provider, timeline and complete workspace are distributed separately. No private assets or models are uploaded.
+Normalized correlation uses 8 kHz analysis, several windows, a confidence margin and robust linear clock-drift fit. Uncertain or discontinuous recordings must not be automatically aligned. Independent FFmpeg tests additionally found a 25 ms spectral-denoise delay at 48 kHz; the full workspace compensates and checks this latency before processing.
