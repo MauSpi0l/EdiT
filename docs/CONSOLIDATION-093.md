@@ -1,0 +1,1 @@
+0.9.3 is the complete prior workspace plus the verified overlay. Native Studio shares the PCM master with final encoding, includes optional CPAL playback and integrates the adaptive master. Physical hardware verification and HDR timeline remain outstanding. Run full-consolidation CI.

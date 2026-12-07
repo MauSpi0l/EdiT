@@ -1,7 +1,7 @@
-name: Integrated native production 0.9.2
+name: Integrated native production 0.9.3
 on:
   push:
-    branches: ['development/0.9.2']
+    branches: ['development/0.9.3']
   workflow_dispatch:
 permissions:
   contents: read
@@ -20,6 +20,7 @@ jobs:
           Expand-Archive -LiteralPath workspace/0.9.0-source.zip -DestinationPath full-workspace
           Expand-Archive -LiteralPath workspace/0.9.1-overlay.zip -DestinationPath full-workspace -Force
           Expand-Archive -LiteralPath workspace/0.9.2-overlay.zip -DestinationPath full-workspace -Force
+          Expand-Archive -LiteralPath workspace/0.9.3-overlay.zip -DestinationPath full-workspace -Force
       - name: Compile and test workspace
         working-directory: full-workspace
         run: cargo test --workspace
@@ -27,12 +28,15 @@ jobs:
       - name: Production acceptance including native graphics and DSP
         working-directory: full-workspace
         run: cargo test -p douno-studio --test production -- --ignored --nocapture
+      - name: Native audio state tests
+        working-directory: full-workspace
+        run: cargo test -p douno-studio --features native-audio --lib
       - name: Build native desktop
         working-directory: full-workspace
-        run: cargo build --release -p douno-studio --features desktop
+        run: cargo build --release -p douno-studio --features desktop,native-audio
       - uses: actions/upload-artifact@v4
         with:
-          name: native-studio-windows-092
+          name: native-studio-windows-093
           path: full-workspace/target/release/douno-studio.exe
       - name: Compile optional GPU and audio
         working-directory: full-workspace
