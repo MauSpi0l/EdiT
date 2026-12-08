@@ -16,12 +16,15 @@ fn bounds(frame:u64,total:u64)->(u64,u64){let a=frame/WINDOW*WINDOW;(a,(a+WINDOW
 fn micros(t:Instant)->u64{t.elapsed().as_micros().min(u64::MAX as u128)as u64}
 impl Audio{
  pub fn clear(&mut self){self.windows.clear();}
- pub(crate) fn analyze(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32,mut mix:sequence_audio::Mix,voice:bool)->Result<audio_intelligence::Advice>{
+ pub(crate) fn analyze(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32,mut mix:sequence_audio::Mix,voice:bool,track:Option<String>)->Result<audio_intelligence::Advice>{
   if !(2..=900).contains(&count){return Err(err("Analysis requires 2–900 video frames"))}
   if mix.expected_revision.is_some_and(|v|v!=rev)||mix.expected_document_sha256.as_ref().is_some_and(|v|v!=digest){return Err(err("Stale analysis profile"))}
   mix.expected_revision=Some(rev);mix.expected_document_sha256=Some(digest.into());let at=start.checked_mul(SPF).ok_or("Analysis offset overflow")?;
   if self.cache.is_none(){self.cache=Some(Temp::new(&env::temp_dir())?)}let root=&self.cache.as_ref().unwrap().0;
-  audio_intelligence::recommend_sequence_budgeted(j,&root.join("sources"),&root.join("blocks"),at,count as u64*SPF,&mix,voice,&Runner::default(),256,32)
+  let scoped=if let Some(id)=track.as_deref(){sequence_audio::isolate_diagnostic(j,&mix,id)?}else{mix};
+  let mut advice=audio_intelligence::recommend_sequence_budgeted(j,&root.join("sources"),&root.join("blocks"),at,count as u64*SPF,&scoped,voice,&Runner::default(),256,32)?;
+  if track.is_some(){advice.warnings.push("Isolated track diagnostic; proposal is not a master-mix correction and cannot be applied to monitor master".into());}
+  advice.diagnostic_track=track;Ok(advice)
  }
  pub fn stats(&self)->Value{json!({"requests":self.stats.requests,"window_hits":self.stats.window_hits,"window_renders":self.stats.window_renders,"render_us":self.stats.render_us,"last_batch_us":self.stats.last_batch_us,"last_video_us":self.stats.last_video_us,"last_audio_us":self.stats.last_audio_us,"resident_windows":self.windows.len(),"resident_pcm_bytes":self.windows.iter().map(|w|w.pcm.len()).sum::<usize>(),"window_frames":WINDOW,"max_windows":MAX_WINDOWS})}
  fn ensure(&mut self,j:&Path,identity:&str,a:u64,z:u64,mix:&sequence_audio::Mix)->Result<()>{

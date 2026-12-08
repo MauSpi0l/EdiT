@@ -12,11 +12,11 @@ pub struct Peak{pub hz:f64,pub prominence_db:f64,pub persistence:f64}
 #[derive(Clone,Debug,Serialize)]
 pub struct NoiseEvidence{pub quiet_windows:usize,pub quiet_flatness:Option<f64>,pub quiet_to_active_db:Option<f64>,pub broadband_quiet_candidate:bool}
 #[derive(Clone,Debug,Serialize)]
-pub struct Analysis{pub frames:u64,pub windows:usize,pub rms_dbfs:f64,pub peak_dbfs:f64,pub crest_db:f64,pub quiet_window_rms_dbfs:f64,pub active_p90_rms_dbfs:Option<f64>,pub active_p50_rms_dbfs:Option<f64>,pub spectral_flatness:f64,pub centroid_hz:f64,pub energy_fraction:[f64;6],pub band_centroid_hz:[f64;6],pub noise_evidence:NoiseEvidence,pub tonal_candidates:Vec<Peak>,pub clipped_samples:u64,pub loudness:audio_loudness::Meter}
+pub struct Analysis{pub frames:u64,pub windows:usize,pub rms_dbfs:f64,pub peak_dbfs:f64,pub crest_db:f64,pub quiet_window_rms_dbfs:f64,pub active_p90_rms_dbfs:Option<f64>,pub active_p50_rms_dbfs:Option<f64>,pub spectral_flatness:f64,pub centroid_hz:f64,pub energy_fraction:[f64;6],pub band_centroid_hz:[f64;6],pub noise_evidence:NoiseEvidence,pub tonal_candidates:Vec<Peak>,pub clipped_samples:u64,pub loudness:audio_loudness::Meter,pub mains_tone:audio_hum::Diagnosis}
 #[derive(Debug,Serialize)]
 pub struct Comparison{pub rms_matching_gain_db:f64,pub matched_residual_db:f64,pub matched_peak_dbfs:f64,pub crest_change_db:f64,pub band_fraction_change:[f64;6],pub correlation:f64,pub matched_would_clip:bool,pub loudness_delta_lu:Option<f64>,pub loudness_matching_gain_db:Option<f64>,pub mono_fold_change_db:Option<f64>}
 #[derive(Debug,Serialize)]
-pub struct Advice{pub baseline:Analysis,pub candidate:Option<Settings>,pub processed:Option<Analysis>,pub comparison:Option<Comparison>,pub rationale:Vec<String>,pub warnings:Vec<String>,pub revision:u64,pub document_sha256:String,pub start:u64,pub frames:u64,pub voice_intent:bool}
+pub struct Advice{pub baseline:Analysis,pub candidate:Option<Settings>,pub processed:Option<Analysis>,pub comparison:Option<Comparison>,pub rationale:Vec<String>,pub warnings:Vec<String>,pub revision:u64,pub document_sha256:String,pub start:u64,pub frames:u64,pub voice_intent:bool,pub diagnostic_track:Option<String>}
 fn fft(re:&mut[f64;N],im:&mut[f64;N]){
     let mut j=0;for i in 1..N{let mut bit=N>>1;while j&bit!=0{j^=bit;bit>>=1;}j^=bit;if i<j{re.swap(i,j);im.swap(i,j);}}
     let mut len=2;while len<=N{let a=-2.*std::f64::consts::PI/len as f64;let (si,co)=a.sin_cos();
@@ -89,7 +89,7 @@ pub fn analyze(x:&[[f32;2]],r:&Runner)->Result<Analysis>{
         }
     }}
     peaks.sort_by(|a,b|b.prominence_db.total_cmp(&a.prominence_db));peaks.truncate(8);
-    Ok(Analysis{frames:x.len()as u64,windows:levels.len(),rms_dbfs:db(rms),peak_dbfs:db(peak),crest_db:if peak>0.{db(peak)-db(rms)}else{0.},quiet_window_rms_dbfs:quiet,active_p90_rms_dbfs:p90,active_p50_rms_dbfs:p50,spectral_flatness:flatness,centroid_hz:centroid,energy_fraction:fractions,band_centroid_hz:band_centroid,noise_evidence,tonal_candidates:peaks,clipped_samples:clipped,loudness:audio_loudness::measure(x,r)?})
+    Ok(Analysis{frames:x.len()as u64,windows:levels.len(),rms_dbfs:db(rms),peak_dbfs:db(peak),crest_db:if peak>0.{db(peak)-db(rms)}else{0.},quiet_window_rms_dbfs:quiet,active_p90_rms_dbfs:p90,active_p50_rms_dbfs:p50,spectral_flatness:flatness,centroid_hz:centroid,energy_fraction:fractions,band_centroid_hz:band_centroid,noise_evidence,tonal_candidates:peaks,clipped_samples:clipped,loudness:audio_loudness::measure(x,r)?,mains_tone:audio_hum::diagnose(x,r)?})
 }
 fn recommend(a:&Analysis,voice:bool)->(Option<Settings>,Vec<String>){
     let mut why=vec![];let mut s=Settings::default();
@@ -102,6 +102,7 @@ fn recommend(a:&Analysis,voice:bool)->(Option<Settings>,Vec<String>){
         s.eq_enabled=true;s.highpass_hz=Some(hz);why.push(format!("Voice intent and low-band energy {:.1}%: tentative {:.1} Hz highpass derived from band centroid; may remove intended bass",a.energy_fraction[0]*100.,hz));
     }
     if a.noise_evidence.broadband_quiet_candidate{why.push("Separated quiet windows show broadband energy: review possible background noise; no automatic denoising".into());}
+    for e in &a.mains_tone.candidates{why.push(format!("Persistent {:.0} Hz tone in separated quiet and active windows; review mains hum or intended bass. Manual trial: -3 dB, Q 8; not applied automatically",e.hz));}
     // A persistent tone is not proof of a resonance. Never auto-notch it.
     if !a.tonal_candidates.is_empty(){why.push("Persistent narrow peaks are review candidates only; no automatic notch".into());}
     if voice&&a.energy_fraction[1]>0.55&&a.energy_fraction[3]<0.12{
@@ -153,7 +154,7 @@ pub fn recommend_sequence(journal:&Path,cache:&Path,blocks:&Path,start:u64,count
         }
     }
     let current=commands::status(journal)?;if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during analysis"))}
-    Ok(Advice{baseline,candidate,processed,comparison,rationale,warnings:vec!["Quiet-window percentile is not an isolated noise floor or SNR".into(),"Spectral peaks may be intentional harmonics; no classification of noise or defects".into(),"RMS matching and gated excerpt LUFS are separate metrics; neither establishes quality; no true peak or broadcast certification".into(),"Analyzes selected mixed output, not an isolated dialogue track unless other tracks are muted".into()],revision:status.revision,document_sha256:status.document_sha256,start,frames:count,voice_intent:voice})
+    Ok(Advice{baseline,candidate,processed,comparison,rationale,warnings:vec!["Quiet-window percentile is not an isolated noise floor or SNR".into(),"Spectral peaks may be intentional harmonics; no classification of noise or defects".into(),"RMS matching and gated excerpt LUFS are separate metrics; neither establishes quality; no true peak or broadcast certification".into(),"Analyzes selected mixed output, not an isolated dialogue track unless other tracks are muted".into()],revision:status.revision,document_sha256:status.document_sha256,start,frames:count,voice_intent:voice,diagnostic_track:None})
 }
 /// Sequential listening comparison: A, 0.5 s silence, B, at matched
 /// RMS and a shared sample-peak ceiling. This is not a blind ABX test.

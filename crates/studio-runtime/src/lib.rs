@@ -17,6 +17,7 @@ pub mod audio_graph;
 pub mod audio_dsp;
 pub mod audio_intelligence;
 pub mod audio_loudness;
+mod audio_hum;
 mod dsp_checkpoint;
 pub use dsp_checkpoint::Stats as DspCheckpointStats;
 mod audio_block_cache;

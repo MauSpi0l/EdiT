@@ -63,3 +63,5 @@ H R1: native acoustic diagnostics now report gated excerpt LUFS, stereo phase, m
 G R6 corrects the MF helper for older SDKs. DXGI surfaces are verified, but hardware-only decoding is not established by the helper. FFmpeg D3D11VA remains the explicit hardware preview route.
 
 H R2: native Audio workspace includes bounded analysis from playhead, LUFS and stereo diagnostics, explicit proposal apply to monitor. Does not modify journal or save profile. Analysis reuses session disk caches. Independent FFmpeg ebur128 parity tests and real journal LUFS A/B tests added. G R6 ancestor reconciled.
+
+H R3: optional isolated audio-track diagnostics plus 50/60/100/120 Hz mains-tone evidence from separated quiet/active intervals. Suggested narrow EQ is for review only, not automatic; no isolated-track proposal applied to the master. No new dependency.

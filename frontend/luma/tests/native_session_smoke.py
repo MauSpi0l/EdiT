@@ -29,7 +29,8 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     page.locator('#analysisCount').fill('30');page.locator('#analyzeAudio').click();expect(page.locator('#status')).to_contain_text('Análisis acústico terminado',timeout=120000)
     report=page.locator('#analysisReport').inner_text();assert 'LUFS integrado:' in report and 'LUFS integrado: N/D' not in report,report
     assert json.loads(cmd('edit-status',journal))['revision']==0
-    page.locator('#editWs').click();expect(page.locator('#split')).to_be_visible()
+    page.locator('#analysisTrack').select_option('A2');page.locator('#analyzeAudio').click();expect(page.locator('#status')).to_contain_text('Análisis acústico terminado',timeout=120000);expect(page.locator('#analysisReport')).to_contain_text('Pista aislada: A2');assert page.locator('#applyAudio').is_disabled()
+    page.locator('#analysisTrack').select_option('');page.locator('#editWs').click();expect(page.locator('#split')).to_be_visible()
     page.locator('#seek').fill('12');assert page.locator('#frame').input_value()=='12'
     expect(page.locator('#timecode')).to_have_text('00:00:00:12')
     assert page.evaluate("location.hash")=='' and token not in page.url
