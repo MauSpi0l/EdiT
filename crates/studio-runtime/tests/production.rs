@@ -216,7 +216,13 @@ fn luma_session_http_roundtrip(){
  assert!(request(&origin,&token,&json!({"method":"commit","request":edit})).0);assert_eq!(commands::status(&j).unwrap().revision,1);
  assert!(!request(&origin,&token,&json!({"method":"commit","request":{"expected_revision":0,"request_id":"stale","change":{"action":"undo"}}})).0);
  let s=commands::status(&j).unwrap();let (ok,pix)=request(&origin,&token,&json!({"method":"proof","revision":s.revision,"document_sha256":s.document_sha256,"frame":15}));assert!(ok,"{}",String::from_utf8_lossy(&pix));assert!(pix.starts_with(b"P6\n"));
- assert!(request(&origin,&token,&json!({"method":"commit","request":{"expected_revision":1,"request_id":"undo-1","change":{"action":"undo"}}})).0);assert_eq!(commands::status(&j).unwrap().revision,2);
+ let preview=json!({"method":"preview_batch","revision":s.revision,"document_sha256":s.document_sha256,"start":14,"count":3});
+ let (ok,first)=request(&origin,&token,&preview);assert!(ok,"{}",String::from_utf8_lossy(&first));assert_eq!(&first[..4],b"LMB1");assert_eq!(u32::from_le_bytes(first[12..16].try_into().unwrap()),3);assert_eq!(u32::from_le_bytes(first[24..28].try_into().unwrap()),0);
+ let (ok,again)=request(&origin,&token,&preview);assert!(ok);assert_eq!(u32::from_le_bytes(again[24..28].try_into().unwrap()),3);assert_eq!(&first[32..],&again[32..]);
+ let source=dir.join("red.mp4");let original=fs::read(&source).unwrap();let mut altered=original.clone();altered.push(0);fs::write(&source,&altered).unwrap();assert!(!request(&origin,&token,&preview).0);fs::write(&source,&original).unwrap();let (ok,recovered)=request(&origin,&token,&preview);assert!(ok);assert_eq!(u32::from_le_bytes(recovered[24..28].try_into().unwrap()),0);assert_eq!(&first[32..],&recovered[32..]);
+ assert!(!request(&origin,&token,&json!({"method":"preview_batch","revision":s.revision,"document_sha256":s.document_sha256,"start":0,"count":9})).0);
+ assert!(request(&origin,&token,&json!({"method":"commit","request":{"expected_revision":1,"request_id":"undo-1","change":{"action":"undo"}}})).0);
+ assert!(!request(&origin,&token,&preview).0);assert_eq!(commands::status(&j).unwrap().revision,2);
  assert!(request(&origin,&token,&json!({"method":"close"})).0);worker.join().unwrap();
  println!("LUMA_NATIVE_SESSION_ACCEPTANCE revision=2 preview_nonmutating=true token_origin_rejected=true native_proof=true");
 }

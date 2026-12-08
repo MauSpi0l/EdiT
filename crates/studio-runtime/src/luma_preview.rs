@@ -1,0 +1,71 @@
+//! Bounded per-session preview cache, using the existing persistent compositor.
+//! Preview pixels are not reference proof. Full dependency fingerprints are
+//! checked before and after every batch, including all-cache-hit batches.
+#![forbid(unsafe_code)]
+use super::*;
+use std::{collections::VecDeque,time::Instant};
+const MAX_COUNT:u32=8;
+const MAX_BYTES:usize=12*1024*1024;
+const MAX_ENTRIES:usize=16;
+const HEADER:usize=32;
+struct Entry{frame:u64,width:u32,height:u32,rgb:Vec<u8>}
+#[derive(Default)]
+pub struct Batch{
+ key:Option<(u64,String)>,worker:preview::Session,frames:VecDeque<Entry>,bytes:usize,
+}
+fn verified(j:&Path,rev:u64,digest:&str)->Result<u64>{
+ let (doc,original,status)=commands::render_snapshot(j)?;
+ if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale preview revision"))}
+ if doc.sequence.profile.fps!=douno_core::Rational::FPS_30{return Err(err("Preview requires 30 fps"))}
+ if fingerprint(&original)?!=doc.dependencies_sha256{return Err(err("Preview source dependencies changed"))}
+ let frames:u64=doc.sequence.frames.try_into()?;
+ if !(1..=MAX_FRAMES).contains(&frames){return Err(err("Preview duration exceeds native limit"))}
+ Ok(frames)
+}
+impl Batch{
+ pub fn clear(&mut self){self.worker.clear();self.frames.clear();self.bytes=0;self.key=None;}
+ fn get(&mut self,frame:u64)->Option<(u32,u32,Vec<u8>)>{
+  let i=self.frames.iter().position(|e|e.frame==frame)?;let e=self.frames.remove(i)?;
+  let out=(e.width,e.height,e.rgb.clone());self.frames.push_back(e);Some(out)
+ }
+ fn insert(&mut self,e:Entry){
+  if e.rgb.len()>MAX_BYTES{return}
+  while self.frames.len()>=MAX_ENTRIES||self.bytes+e.rgb.len()>MAX_BYTES{if let Some(old)=self.frames.pop_front(){self.bytes-=old.rgb.len()}else{break}}
+  self.bytes+=e.rgb.len();self.frames.push_back(e);
+ }
+ fn run(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32)->Result<Vec<u8>>{
+  if !(1..=MAX_COUNT).contains(&count){return Err(err("Preview batch must contain 1–8 frames"))}
+  let duration=verified(j,rev,digest)?;
+  if start.checked_add(count as u64).is_none_or(|end|end>duration){return Err(err("Preview batch outside sequence"))}
+  if self.key.as_ref().is_none_or(|(r,h)|*r!=rev||h!=digest){self.clear();self.key=Some((rev,digest.into()));}
+  let deadline=Instant::now()+Duration::from_secs(90);
+  let mut out=vec![0u8;HEADER];let mut geometry=None;let mut hits=0u32;let mut opens=0u32;
+  for frame in start..start+count as u64{
+   if Instant::now()>=deadline{return Err(err("Preview batch deadline"))}
+   let (w,h,rgb)=if let Some(v)=self.get(frame){hits+=1;v}else{
+    self.worker.request_sequence(j.to_path_buf(),rev,digest.into(),frame,preview::Mode::Fast);
+    let f=loop{
+     if let Some(f)=self.worker.take(){break f?}
+     if Instant::now()>=deadline{return Err(err("Preview worker deadline"))}
+     std::thread::sleep(Duration::from_millis(2));
+    };
+    if f.frame!=frame||f.mode!=preview::Mode::Fast||!(1..=480).contains(&f.width)||!(1..=480).contains(&f.height)||f.rgb.len()!=f.width*f.height*3{return Err(err("Unexpected preview frame geometry"))}
+    let w=f.width as u32;let h=f.height as u32;opens=f.decoder_opens.min(u32::MAX as u64)as u32;
+    self.insert(Entry{frame,width:w,height:h,rgb:f.rgb.clone()});(w,h,f.rgb)
+   };
+   if geometry.is_some_and(|v|v!=(w,h)){return Err(err("Preview geometry changed"))}geometry=Some((w,h));
+   out.extend_from_slice(&rgb);
+  }
+  if verified(j,rev,digest)?!=duration{return Err(err("Sequence changed during batch"))}
+  let (w,h)=geometry.ok_or("Empty batch")?;
+  // LMB1 + width/height/count + first frame u64 + cache hits + last decoder opens.
+  out[..4].copy_from_slice(b"LMB1");out[4..8].copy_from_slice(&w.to_le_bytes());out[8..12].copy_from_slice(&h.to_le_bytes());out[12..16].copy_from_slice(&count.to_le_bytes());out[16..24].copy_from_slice(&start.to_le_bytes());out[24..28].copy_from_slice(&hits.to_le_bytes());out[28..32].copy_from_slice(&opens.to_le_bytes());Ok(out)
+ }
+ pub fn render(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32)->Result<Vec<u8>>{
+  let out=self.run(j,rev,digest,start,count);if out.is_err(){self.clear()}out
+ }
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ #[test]fn bounded_lru(){let mut b=Batch::default();for frame in 0..20{b.insert(Entry{frame,width:480,height:270,rgb:vec![frame as u8;480*270*3]});}assert_eq!(b.frames.len(),16);assert!(b.get(0).is_none());assert_eq!(b.get(4).unwrap().2[0],4);b.insert(Entry{frame:20,width:480,height:270,rgb:vec![0;480*270*3]});assert!(b.get(5).is_none());assert!(b.get(4).is_some());assert!(b.bytes<=MAX_BYTES);b.clear();assert_eq!(b.bytes,0);}
+}

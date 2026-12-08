@@ -40,6 +40,10 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     actual=page.locator('#proof').evaluate("""async c=>{const rgba=c.getContext('2d').getImageData(0,0,c.width,c.height).data;const rgb=new Uint8Array(c.width*c.height*3);for(let i=0,j=0;i<rgba.length;i+=4,j+=3){rgb[j]=rgba[i];rgb[j+1]=rgba[i+1];rgb[j+2]=rgba[i+2]}return {width:c.width,height:c.height,sha:Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',rgb)),b=>b.toString(16).padStart(2,'0')).join('')}}""")
     assert actual=={'width':width,'height':height,'sha':hashlib.sha256(pixels).hexdigest()},actual
     assert rgb[0]>180 and rgb[0]>rgb[1]+100 and rgb[0]>rgb[2]+100 and rgb[3]==255,rgb
+    page.locator('#frame').fill('56');page.locator('#play').click()
+    expect(page.locator('#status')).to_contain_text('Monitor · 59',timeout=120000)
+    expect(page.locator('#play')).to_be_enabled(timeout=15000)
+    assert page.locator('#frame').input_value()=='59'
     (root/'preview').mkdir(exist_ok=True);page.screenshot(path=str(root/'preview/native-session.png'))
     page.locator('#undo').click();expect(page.locator('#status')).to_contain_text('revisión 2',timeout=15000);assert page.locator('.clip').count()==1
     page.locator('#close').click();expect(page.locator('#status')).to_contain_text('Sesión cerrada',timeout=15000);assert not errors,errors
