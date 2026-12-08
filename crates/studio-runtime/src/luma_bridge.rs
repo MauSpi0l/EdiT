@@ -106,7 +106,7 @@ pub fn import(project:&Path,bindings:&Path,out:&Path,r:&Runner)->Result<Value>{
     if audio_count>1||(req.kind=="video"&&video_count!=1)||(req.kind=="audio"&&(video_count!=0||audio_count!=1)){return Err(err("Ambiguous stream selection; conform explicitly"))}
     let shot=if req.kind=="video"{
       let v=stream(&info,"video")?;
-      if v["disposition"]["attached_pic"].as_i64()==Some(1)||v["color_transfer"].as_str()!=Some("bt709")||v["color_primaries"].as_str()!=Some("bt709")||v["color_space"].as_str()!=Some("bt709")||!matches!(v["color_range"].as_str(),Some("tv"|"pc")){return Err(err("Handoff requires explicit BT.709 SDR signal and range"))}
+      if v["disposition"]["attached_pic"].as_i64()==Some(1)||v["color_transfer"].as_str()!=Some("bt709")||v["color_primaries"].as_str()!=Some("bt709")||v["color_space"].as_str()!=Some("bt709")||!matches!(v["color_range"].as_str(),Some("tv"|"pc")){return Err(err(format!("Handoff requires explicit BT.709 SDR signal and range; observed primaries={}, transfer={}, matrix={}, range={}",v["color_primaries"],v["color_transfer"],v["color_space"],v["color_range"])))}
       if v["width"].as_u64()!=Some(l.width as u64)||v["height"].as_u64()!=Some(l.height as u64)||v["tags"]["rotate"].as_str().is_some_and(|x|x!="0")||v["side_data_list"].as_array().is_some_and(|a|a.iter().any(|x|x["rotation"].as_i64().is_some_and(|v|v!=0)))||v["sample_aspect_ratio"].as_str().is_some_and(|x|x!="1:1"&&x!="0:1"){return Err(err("Geometry/rotation differs or needs conform"))}
       let idx=douno_media_io::vfr::inspect(&path)?;
       if !exact_cfr(&idx)||idx.pts.len()as u64!=s.duration{return Err(err(format!("{}: exact zero-origin 30 fps required; conform source explicitly",s.name)))}
