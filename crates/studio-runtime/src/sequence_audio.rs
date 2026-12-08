@@ -20,12 +20,13 @@ pub struct Mix{
     pub expected_revision:Option<u64>,
     pub expected_document_sha256:Option<String>,
     pub master_gain:f64,
+    pub dsp:super::audio_dsp::Settings,
     pub dialogue_bus_gain:f64,
     pub music_bus_gain:Option<f64>,
     pub tracks:BTreeMap<String,TrackMix>,
     pub dialogue_envelopes:BTreeMap<String,Envelope>,
 }
-impl Default for Mix{fn default()->Self{Self{expected_revision:None,expected_document_sha256:None,master_gain:1.,dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
+impl Default for Mix{fn default()->Self{Self{expected_revision:None,expected_document_sha256:None,master_gain:1.,dsp:Default::default(),dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
 pub fn read_mix(path:&Path)->Result<Mix>{
     const LIMIT:u64=1024*1024;
     let f=File::open(path)?;let m=f.metadata()?;
@@ -52,6 +53,7 @@ pub fn save_profile(journal:&Path,path:&Path,mix:&Mix)->Result<()>{
 fn gain(v:f64)->bool{v.is_finite()&&(0.0..=4.0).contains(&v)}
 fn check_mix(m:&Mix,seq:&douno_core::project_v2::Sequence,status:&commands::Status,music_gain:f64)->Result<()>{
     if m.expected_revision.is_some_and(|x|x!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|x|x!=&status.document_sha256){return Err(err("Stale mix controls"))}
+    m.dsp.validate()?;
     if !gain(m.master_gain)||!gain(m.dialogue_bus_gain)||!gain(m.music_bus_gain.unwrap_or(music_gain)){return Err(err("Invalid bus/master gain"))}
     if m.tracks.len()>32||m.dialogue_envelopes.len()>128{return Err(err("Mix controls exceed limits"))}
     for (id,t) in &m.tracks{
@@ -97,6 +99,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     if seq.profile.fps!=douno_core::Rational::FPS_30||seq.frames<=0||seq.frames as u64>MAX_FRAMES{return Err(err("Sequence audio currently supports 30 fps and 30 minutes"))}
     let total:u64=seq.samples.try_into()?;let end=start.checked_add(count).ok_or("range overflow")?;
     if count==0||end>total{return Err(err("Audio range outside sequence"))}
+    let preparation_start=if mix.dsp.active(){0}else{start};
     let input=fingerprint(&original)?;
     if input!=doc.dependencies_sha256{return Err(err("Sequence dependencies changed"))}
     check_mix(mix,seq,&status,original.music_gain)?;
@@ -124,7 +127,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
                 let Source::Loop(asset)=&i.source else{return Err(err("Expected music loop"))};
                 if music_id.as_ref()!=Some(asset)||a!=0||z!=total{return Err(err("Music must be the verified full-span loop"))}
             }
-            if ctl.mute||(solo&&!ctl.solo)||!intersects(a,z,start,end){continue}
+            if ctl.mute||(solo&&!ctl.solo)||!intersects(a,z,preparation_start,end){continue}
             let file=format!("source-{prepared}.raw");let target=dir.join(&file);
             if t.role==Role::Dialogue{
                 let Source::Media(asset)=&i.source else{return Err(err("Expected dialogue media"))};
@@ -148,7 +151,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
             }else{
                 // Decode from the loop origin, then trim in the output sample domain.
                 // This retains the same loop phase for partial exports; no legacy fade/ducking.
-                let a=a.max(start);let z=z.min(end);let bytes=charge(&mut used,z-a)?;
+                let a=a.max(preparation_start);let z=z.min(end);let bytes=charge(&mut used,z-a)?;
                 let filter=format!("aresample=48000,aformat=channel_layouts=stereo,atrim=start_sample={a}:end_sample={z},asetpts=PTS-STARTPTS");
                 r.ff(ss(&["-stream_loop","-1","-i",&original.music,"-map","0:a:0","-vn","-af",&filter,"-ac","2","-ar","48000","-f","f32le",&strpath(&target)?]),None,false)?;
                 if fs::metadata(&target)?.len()!=bytes{return Err(err("Music loop range length mismatch"))}
@@ -161,13 +164,13 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     if music_items!=usize::from(music_id.is_some()){return Err(err("Music loop differs from verified original"))}
     if manifest.tracks.is_empty(){manifest.tracks.push(audio_graph::Track{id:"silence".into(),bus:"dialogue".into(),gain:1.,balance:0.,mute:false,solo:false,clips:vec![]});}
     let mp=dir.join("graph.json");save_new(&mp,&manifest)?;
-    let pcm=dir.join("result.raw");let receipt=if let Some((path,budget))=blocks{audio_graph::render_cached(&mp,&pcm,start,count,r,path,budget)?}else{audio_graph::render(&mp,&pcm,start,count,r)?};
+    let pcm=dir.join("result.raw");let receipt=if mix.dsp.active(){audio_graph::render_dsp(&mp,&pcm,start,count,r,&mix.dsp)?}else if let Some((path,budget))=blocks{audio_graph::render_cached(&mp,&pcm,start,count,r,path,budget)?}else{audio_graph::render(&mp,&pcm,start,count,r)?};
     r.check()?;
     if fingerprint(&original)?!=input{return Err(err("Sequence dependencies changed during audio export"))}
     let current=commands::status(journal)?;
     if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audio export"))}
     let controls_sha256=key(mix)?;
-    let result=json!({"provider":"journal_v2_native_range_audio","revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
+    let result=json!({"provider":"journal_v2_native_range_audio","revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.dsp.active(){Some("stateful_dsp_requires_history")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
     r.check()?;fs::hard_link(pcm,out)?;Ok(result)
 }
 
