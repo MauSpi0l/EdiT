@@ -57,3 +57,10 @@ fn move_red()->Action {Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()}
     let f=Fixture::new();let input=f.0.join("request.json");fs::write(&input,serde_json::to_vec(&Request{expected_revision:0,request_id:"cli".into(),change:move_red()}).unwrap()).unwrap();
     let out=std::process::Command::new(env!("CARGO_BIN_EXE_douno-studio")).arg("edit-commit").arg(f.journal()).arg(input).output().unwrap();assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));let r:commands::Receipt=serde_json::from_slice(&out.stdout).unwrap();assert_eq!(r.revision,1);assert_eq!(f.status().revision,1);
 }
+
+#[test] fn preflight_matches_commit_and_limits_input(){
+    let f=Fixture::new(); let req=Request{expected_revision:0,request_id:"preview".into(),change:move_red()};
+    let receipt=commands::preview(&f.journal(),&req).unwrap();assert_eq!(f.status().revision,0);assert!(!f.journal().join("event-000001.json").exists());
+    assert_eq!(commands::commit(&f.journal(),req).unwrap(),receipt);
+    let path=f.0.join("oversize.json");fs::write(&path,vec![b' ';65537]).unwrap();assert!(commands::read_request(&path).is_err());
+}

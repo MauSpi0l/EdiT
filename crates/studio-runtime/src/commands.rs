@@ -9,6 +9,8 @@ const MAX_EVENTS: usize = 256;
 const MAX_OPS: usize = 64;
 const MAX_DOCUMENT: u64 = 2 * 1024 * 1024;
 const MAX_HISTORY: usize = 32 * 1024 * 1024;
+const MAX_RECORD: u64 = 256 * 1024;
+const MAX_REQUEST: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -44,12 +46,20 @@ pub struct Status { pub revision: u64, pub document_sha256: String, pub undo_dep
 fn valid_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_: .".contains(&b))
 }
-fn read_limited<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<T> {
+fn bytes_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut data = Vec::new();
     fs::File::open(path)?.take(limit + 1).read_to_end(&mut data)?;
     if data.len() as u64 > limit { return Err(err("Journal record exceeds budget")); }
-    Ok(serde_json::from_slice(&data)?)
+    Ok(data)
+}
+fn read_limited<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<T> {
+    Ok(serde_json::from_slice(&bytes_limited(path,limit)?)?)
+}
+pub fn read_request(path: &Path) -> Result<Request> { read_limited(path, MAX_REQUEST) }
+fn bounded_write(path: &Path, value: &impl Serialize, limit: u64) -> Result<()> {
+    if serde_json::to_vec_pretty(value)?.len() as u64 > limit { return Err(err("Serialized record exceeds journal budget")); }
+    save_new(path,value)
 }
 fn locate(d: &migration::Document, id: &str) -> Result<(usize, usize)> {
     d.sequence.tracks.iter().enumerate().find_map(|(t, track)| {
@@ -130,41 +140,54 @@ impl WriterLock {
     }
 }
 impl Drop for WriterLock { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
-struct State { baseline: migration::Document, undo: Vec<migration::Document>, redo: Vec<migration::Document>, events: Vec<Event>, previous: String, current: migration::Document }
+struct Entry { doc: migration::Document, bytes: usize }
+impl Entry {
+    fn new(doc: migration::Document) -> Result<Self> {
+        let bytes = serde_json::to_vec(&doc)?.len();
+        if bytes as u64 > MAX_DOCUMENT { return Err(err("Document exceeds 2 MiB editing budget")); }
+        Ok(Self { doc, bytes })
+    }
+}
+struct State { baseline: migration::Document, undo: Vec<Entry>, redo: Vec<Entry>, events: Vec<Event>, previous: String, current: Entry }
 impl State {
     fn step(&mut self, request: &Request) -> Result<Receipt> {
         let revision = self.events.len() as u64;
         if request.expected_revision != revision { return Err(err(format!("Stale revision: expected {}, current {revision}",request.expected_revision))); }
         if !valid_id(&request.request_id) { return Err(err("Invalid request ID")); }
-        let old = self.current.clone();
+        if serde_json::to_vec(request)?.len() as u64 > MAX_REQUEST { return Err(err("Request exceeds budget")); }
+        let old_hash = key(&self.current.doc)?;
+        let (next, clear_redo) = match &request.change {
+            Action::Edit { ops } => (Entry::new(apply(&self.current.doc, ops)?)?, true),
+            Action::Undo => (self.undo.pop().ok_or("Nothing to undo")?, false),
+            Action::Redo => (self.redo.pop().ok_or("Nothing to redo")?, false),
+        };
+        let changes = affected(&self.current.doc, &next.doc);
+        let next_hash = key(&next.doc)?;
+        if old_hash == next_hash { return Err(err("No change")); }
+        let old = std::mem::replace(&mut self.current, next);
         match &request.change {
-            Action::Edit { ops } => { self.current = apply(&old, ops)?; self.undo.push(old.clone()); self.redo.clear(); }
-            Action::Undo => { self.current = self.undo.pop().ok_or("Nothing to undo")?; self.redo.push(old.clone()); }
-            Action::Redo => { self.current = self.redo.pop().ok_or("Nothing to redo")?; self.undo.push(old.clone()); }
+            Action::Undo => self.redo.push(old),
+            _ => self.undo.push(old),
         }
-        let mut budget = 0usize;
-        for d in self.undo.iter().chain(&self.redo).chain(std::iter::once(&self.current)) {
-            let n = serde_json::to_vec(d)?.len();
-            if n as u64 > MAX_DOCUMENT { return Err(err("Document exceeds 2 MiB editing budget")); }
-            budget = budget.checked_add(n).ok_or("History overflow")?;
-            if budget > MAX_HISTORY { return Err(err("History exceeds budget; export a checkpoint before extending this journal")); }
-        }
-        Ok(Receipt { revision: revision+1, request_id: request.request_id.clone(), previous_sha256: self.previous.clone(), document_sha256: key(&self.current)?, affected_items: affected(&old,&self.current) })
+        if clear_redo { self.redo.clear(); }
+        let budget = self.undo.iter().chain(&self.redo).chain(std::iter::once(&self.current)).try_fold(0usize, |sum,e| sum.checked_add(e.bytes).ok_or("History overflow"))?;
+        if budget > MAX_HISTORY { return Err(err("History exceeds budget; checkpoint support is planned")); }
+        Ok(Receipt { revision: revision+1, request_id: request.request_id.clone(), previous_sha256: self.previous.clone(), document_sha256: next_hash, affected_items: changes })
     }
-    fn status(&self) -> Result<Status> { Ok(Status { revision:self.events.len() as u64, document_sha256:key(&self.current)?, undo_depth:self.undo.len(), redo_depth:self.redo.len(), compatible_projection:self.current==self.baseline }) }
+    fn status(&self) -> Result<Status> { Ok(Status { revision:self.events.len() as u64, document_sha256:key(&self.current.doc)?, undo_depth:self.undo.len(), redo_depth:self.redo.len(), compatible_projection:self.current.doc==self.baseline }) }
 }
 fn replay(dir: &Path) -> Result<State> {
     let b: Baseline = read_limited(&dir.join("baseline.json"), MAX_DOCUMENT * 2)?;
     if b.document.schema != 2 || key(&b.document)? != b.sha256 { return Err(err("Baseline integrity failure")); }
     b.document.sequence.validate()?;
-    let mut s = State { baseline:b.document.clone(), undo:vec![], redo:vec![], events:vec![], previous:b.sha256, current:b.document };
+    let mut s = State { baseline:b.document.clone(), undo:vec![], redo:vec![], events:vec![], previous:b.sha256, current:Entry::new(b.document)? };
     let mut paths = vec![];
     for ent in fs::read_dir(dir)? { let p = ent?.path(); if let Some(name)=p.file_name().and_then(|v| v.to_str()) { if name.starts_with("event-") { paths.push(p); } } }
     paths.sort();
     if paths.len() > MAX_EVENTS { return Err(err("Journal event limit")); }
     for p in paths {
         if p.file_name().and_then(|v|v.to_str()) != Some(format!("event-{:06}.json",s.events.len()+1).as_str()) { return Err(err("Journal sequence gap")); }
-        let e:Event = read_limited(&p, 256*1024)?;
+        let e:Event = read_limited(&p, MAX_RECORD)?;
         if s.events.iter().any(|x| x.request.request_id == e.request.request_id) { return Err(err("Duplicate request in journal")); }
         let receipt = s.step(&e.request)?;
         if receipt != e.receipt || key(&(&e.request,&e.receipt))? != e.event_sha256 { return Err(err("Journal chain mismatch")); }
@@ -177,28 +200,40 @@ pub fn init(input:&Path, dir:&Path) -> Result<Status> {
     let input=fs::canonicalize(input)?;
     let base=fs::canonicalize(parent(&input))?;
     if fs::canonicalize(parent(dir))? != base { return Err(err("Journal must be a sibling of its migrated project")); }
-    let raw = fs::read_to_string(&input)?;
-    if raw.len() as u64 > MAX_DOCUMENT { return Err(err("Input exceeds document budget")); }
+    let raw = String::from_utf8(bytes_limited(&input, MAX_DOCUMENT)?)?;
     let (document,_) = migration::verified(&raw,&base)?;
     let b = Baseline { sha256:key(&document)?, document };
     fs::create_dir(dir)?;
-    if let Err(e)=save_new(&dir.join("baseline.json"),&b) { let _=fs::remove_dir(dir); return Err(e); }
+    if let Err(e)=bounded_write(&dir.join("baseline.json"),&b,MAX_DOCUMENT*2) { let _=fs::remove_dir(dir); return Err(e); }
     replay(dir)?.status()
 }
 pub fn status(dir:&Path)->Result<Status>{ let _lock=WriterLock::acquire(dir)?; replay(dir)?.status() }
 /// Atomic append: publish an immutable event file only after validation. A repeated ID
 /// with identical request returns its original receipt, even if the head advanced.
+fn propose(s: &mut State, request: &Request) -> Result<(Receipt, bool)> {
+    if let Some(e)=s.events.iter().find(|e|e.request.request_id==request.request_id) {
+        if &e.request==request { return Ok((e.receipt.clone(),false)); }
+        return Err(err("Idempotency key already used for a different request"));
+    }
+    if s.events.len()>=MAX_EVENTS { return Err(err("Journal full; preserve it until checkpoint support")); }
+    let receipt=s.step(request)?;
+    let event=Event { event_sha256:key(&(request,&receipt))?, request:request.clone(), receipt:receipt.clone() };
+    if serde_json::to_vec_pretty(&event)?.len() as u64 > MAX_RECORD { return Err(err("Event exceeds journal budget")); }
+    Ok((receipt,true))
+}
+/// Preflight executes the same validation as commit without publishing an event.
+pub fn preview(dir:&Path, request:&Request)->Result<Receipt>{
+    let _lock=WriterLock::acquire(dir)?;
+    Ok(propose(&mut replay(dir)?,request)?.0)
+}
 pub fn commit(dir:&Path, request:Request)->Result<Receipt>{
     let _lock=WriterLock::acquire(dir)?;
     let mut s=replay(dir)?;
-    if let Some(e)=s.events.iter().find(|e|e.request.request_id==request.request_id) {
-        if e.request==request { return Ok(e.receipt.clone()); }
-        return Err(err("Idempotency key already used for a different request"));
+    let (receipt,fresh)=propose(&mut s,&request)?;
+    if fresh {
+        let event=Event { event_sha256:key(&(&request,&receipt))?, request, receipt:receipt.clone() };
+        bounded_write(&dir.join(format!("event-{:06}.json",receipt.revision)),&event,MAX_RECORD)?;
     }
-    if s.events.len()>=MAX_EVENTS { return Err(err("Journal full; preserve it and create a checkpoint in a future revision")); }
-    let receipt=s.step(&request)?;
-    let event=Event { event_sha256:key(&(&request,&receipt))?, request, receipt:receipt.clone() };
-    save_new(&dir.join(format!("event-{:06}.json",receipt.revision)),&event)?;
     Ok(receipt)
 }
 pub fn snapshot(dir:&Path,out:&Path)->Result<Status>{
@@ -209,6 +244,6 @@ pub fn snapshot(dir:&Path,out:&Path)->Result<Status>{
     let s=replay(&dir)?;
     // Recheck original dependencies before exporting an authored snapshot.
     migration::verified(&serde_json::to_string(&s.baseline)?, &base)?;
-    save_new(out,&s.current)?;
+    save_new(out,&s.current.doc)?;
     s.status()
 }
