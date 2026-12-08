@@ -135,6 +135,14 @@ fn authored_sequence_roundtrip() {
  assert_eq!(advice.revision,1);assert_eq!(advice.baseline.frames,3200);assert!(advice.voice_intent);
  assert!(advice.baseline.rms_dbfs.is_finite());assert_eq!(advice.candidate.is_some(),advice.comparison.is_some());
  println!("NATIVE_AUDIO_INTELLIGENCE_ACCEPTANCE {}",serde_json::to_string(&advice).unwrap());
+ let ab=dir.join("sequence-ab.wav");
+ let abrep=audio_intelligence::audition_sequence(&j,&ab,&dir.join("cache"),&blocks,16000,3200,&dsp_mix,&r).unwrap();
+ assert_eq!(abrep.revision,1);assert_eq!(abrep.frames_each,3200);assert_eq!(abrep.total_frames,30400);
+ assert!((abrep.matched_rms_a_dbfs-abrep.matched_rms_b_dbfs).abs()<0.001);assert!(abrep.peak_dbfs<= -0.9999);
+ assert_eq!(abrep.sha256,hash(&ab).unwrap());let bytes=fs::read(&ab).unwrap();
+ assert_eq!(bytes.len(),56+30400*8);assert!(bytes[56+3200*8..56+27200*8].iter().all(|x|*x==0));
+ assert!(audio_intelligence::audition_sequence(&j,&ab,&dir.join("cache"),&blocks,16000,3200,&dsp_mix,&r).is_err());
+ println!("NATIVE_AUDITION_ACCEPTANCE {}",serde_json::to_string(&abrep).unwrap());
  let out=dir.join("sequence.mp4");let rep=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(rep["frames"],120);assert_eq!(rep["samples_per_channel"],192000);assert_eq!(rep["revision"],1);assert_eq!(rep["video_tracks"],2);assert_eq!(rep["sha256"],hash(&out).unwrap());
  assert!(sequence::render(&j,&out,&dir.join("cache"),&r,128).is_err());
  commands::commit(&j,Request{expected_revision:1,request_id:"undo".into(),change:Action::Undo}).unwrap();let undone=dir.join("undone.ppm");sequence::proof(&j,95,320,&undone,&r).unwrap();assert_eq!(read(&undone),c);

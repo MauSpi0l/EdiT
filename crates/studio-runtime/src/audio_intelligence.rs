@@ -152,6 +152,73 @@ pub fn recommend_sequence(journal:&Path,cache:&Path,blocks:&Path,start:u64,count
     let current=commands::status(journal)?;if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during analysis"))}
     Ok(Advice{baseline,candidate,processed,comparison,rationale,warnings:vec!["Quiet-window percentile is not an isolated noise floor or SNR".into(),"Spectral peaks may be intentional harmonics; no classification of noise or defects".into(),"RMS matching is not perceptual LUFS or a quality score; residual and correlation describe change only".into(),"Analyzes selected mixed output, not an isolated dialogue track unless other tracks are muted".into()],revision:status.revision,document_sha256:status.document_sha256,start,frames:count,voice_intent:voice})
 }
+/// Sequential listening comparison: A, 0.5 s silence, B, at matched
+/// RMS and a shared sample-peak ceiling. This is not a blind ABX test.
+#[derive(Debug,Serialize)]
+pub struct Audition {
+    pub revision:u64,pub document_sha256:String,pub input_sha256:String,
+    pub controls_sha256:String,pub frames_each:u64,pub gap_frames:u64,pub total_frames:u64,
+    pub gain_a:f64,pub gain_b:f64,pub matched_rms_a_dbfs:f64,pub matched_rms_b_dbfs:f64,
+    pub peak_dbfs:f64,pub sha256:String,pub comparison:Comparison,
+}
+const GAP:u64=24000;
+fn audition_gains(a:&Analysis,b:&Analysis)->Result<(f64,f64)>{
+    if a.rms_dbfs< -65.||b.rms_dbfs< -65.||a.clipped_samples>0||b.clipped_samples>0{return Err(err("Audition requires active nonclipped signals"))}
+    let rms_a=10f64.powf(a.rms_dbfs/20.);let rms_b=10f64.powf(b.rms_dbfs/20.);
+    let target=rms_a.min(rms_b);
+    let ga=target/rms_a;let gb=target/rms_b;
+    let peak=(10f64.powf(a.peak_dbfs/20.)*ga).max(10f64.powf(b.peak_dbfs/20.)*gb);
+    let common=(10f64.powf(-1./20.)/peak.max(1e-15)).min(1.);
+    Ok((ga*common,gb*common))
+}
+fn audition_wav(path:&Path,a:&[[f32;2]],b:&[[f32;2]],ga:f64,gb:f64,r:&Runner)->Result<(f64,f64,f64)>{
+    if a.len()!=b.len()||!(N..=MAX as usize).contains(&a.len())||![ga,gb].iter().all(|g|g.is_finite()&&*g>0.&&*g<=1.){return Err(err("Invalid audition input"))}
+    let frames=(a.len()as u64*2+GAP)as u32;let bytes=frames*8;
+    let mut w=std::io::BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
+    w.write_all(b"RIFF")?;w.write_all(&(bytes+48).to_le_bytes())?;w.write_all(b"WAVEfmt ")?;
+    w.write_all(&16u32.to_le_bytes())?;w.write_all(&3u16.to_le_bytes())?;w.write_all(&2u16.to_le_bytes())?;
+    w.write_all(&48000u32.to_le_bytes())?;w.write_all(&384000u32.to_le_bytes())?;
+    w.write_all(&8u16.to_le_bytes())?;w.write_all(&32u16.to_le_bytes())?;
+    w.write_all(b"fact")?;w.write_all(&4u32.to_le_bytes())?;w.write_all(&frames.to_le_bytes())?;
+    w.write_all(b"data")?;w.write_all(&bytes.to_le_bytes())?;
+    let mut sums=[0f64;2];let mut peak=0f64;
+    for (i,(samples,gain)) in [(a,ga),(b,gb)].into_iter().enumerate(){
+        if i==1{let zero=[0u8;8192];let mut left=GAP*8;while left>0{r.check()?;let n=left.min(zero.len()as u64)as usize;w.write_all(&zero[..n])?;left-=n as u64;}}
+        for (j,p) in samples.iter().enumerate(){
+            if j%8192==0{r.check()?;}
+            for &x in p{
+                let v=(x as f64*gain)as f32;
+                if !v.is_finite()||v.abs()>1.{return Err(err("Audition would clip"))}
+                let v64=v as f64;peak=peak.max(v64.abs());sums[i]+=v64*v64;w.write_all(&v.to_le_bytes())?;
+            }
+        }
+    }
+    w.flush()?;w.get_ref().sync_all()?;
+    Ok((db((sums[0]/(2*a.len())as f64).sqrt()),db((sums[1]/(2*b.len())as f64).sqrt()),db(peak)))
+}
+/// Render the actual journal twice, with master DSP bypassed/enabled.
+/// Does not modify the mix, project or export settings.
+pub fn audition_sequence(journal:&Path,out:&Path,cache:&Path,blocks:&Path,start:u64,count:u64,mix:&sequence_audio::Mix,r:&Runner)->Result<Audition>{
+    if !(N as u64..=MAX).contains(&count)||!mix.dsp.active()||out.exists()||out.extension().and_then(|s|s.to_str()).is_none_or(|s|!s.eq_ignore_ascii_case("wav")){return Err(err("Audition requires active DSP, new WAV and 2048 samples to 30 seconds"))}
+    let status=commands::status(journal)?;let mut m=mix.clone();
+    if m.expected_revision.is_some_and(|v|v!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|v|v!=&status.document_sha256){return Err(err("Stale audition request"))}
+    m.expected_revision=Some(status.revision);m.expected_document_sha256=Some(status.document_sha256.clone());
+    let settings=m.dsp.clone();m.dsp=Default::default();
+    let t=Temp::new(parent(out))?;let ap=t.0.join("a.raw");let bp=t.0.join("b.raw");let wav=t.0.join("audition.wav");
+    let ar=sequence_audio::render_cached(journal,&ap,cache,start,count,&m,r,2048,blocks,256)?;
+    m.dsp=settings;let br=sequence_audio::render_cached(journal,&bp,cache,start,count,&m,r,2048,blocks,256)?;
+    if ar["input_sha256"]!=br["input_sha256"]||ar["mix"]["clipped_samples"].as_u64()!=Some(0)||br["mix"]["clipped_samples"].as_u64()!=Some(0){return Err(err("Sources changed or mix clipped; no audition published"))}
+    let a=load_pcm(&ap,r)?;let b=load_pcm(&bp,r)?;
+    if a.len()as u64!=count||b.len()as u64!=count||ar["mix"]["output_sha256"].as_str()!=Some(hash(&ap)?.as_str())||br["mix"]["output_sha256"].as_str()!=Some(hash(&bp)?.as_str()){return Err(err("Audition PCM identity mismatch"))}
+    let aa=analyze(&a,r)?;let bb=analyze(&b,r)?;
+    let comparison=compare(&a,&b,&aa,&bb,r)?;let (ga,gb)=audition_gains(&aa,&bb)?;
+    let (ra,rb,peak)=audition_wav(&wav,&a,&b,ga,gb,r)?;
+    if (ra-rb).abs()>0.001||peak> -0.9999||fs::metadata(&wav)?.len()!=56+(count*2+GAP)*8{return Err(err("Audition level/size acceptance failed"))}
+    let current=commands::status(journal)?;if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audition"))}
+    let report=Audition{revision:status.revision,document_sha256:status.document_sha256,input_sha256:ar["input_sha256"].as_str().ok_or("Missing input identity")?.to_owned(),controls_sha256:key(&m)?,frames_each:count,gap_frames:GAP,total_frames:count*2+GAP,gain_a:ga,gain_b:gb,matched_rms_a_dbfs:ra,matched_rms_b_dbfs:rb,peak_dbfs:peak,sha256:hash(&wav)?,comparison};
+    r.check()?;fs::hard_link(wav,out)?;Ok(report)
+}
+
 #[cfg(test)]mod tests{
     use super::*;
     #[test]fn spectrum_stereo_antiphase_and_level_match(){
@@ -169,6 +236,18 @@ pub fn recommend_sequence(journal:&Path,cache:&Path,blocks:&Path,start:u64,count
         let mut state=123456789u32;
         let z:Vec<_>=(0..96000).map(|i|{if i<48000{let mut next=||{state=state.wrapping_mul(1664525).wrapping_add(1013904223);((state>>8)as f32/16777216.-0.5)*0.01};[next(),next()]}else{let v=(0.2*(2.*std::f64::consts::PI*1000.*i as f64/FS).sin())as f32;[v,v]}}).collect();
         let a=analyze(&z,&r).unwrap();assert!(a.noise_evidence.broadband_quiet_candidate);assert!(a.noise_evidence.quiet_windows>=5);
+    }
+    #[test]fn audition_wav_equal_rms_and_shared_headroom(){
+        let r=Runner::default();let a=vec![[0.5f32,-0.5];N];let b=vec![[0.95f32,0.95];N];
+        let aa=analyze(&a,&r).unwrap();let bb=analyze(&b,&r).unwrap();
+        let (ga,gb)=audition_gains(&aa,&bb).unwrap();assert_eq!(ga,1.);assert!(gb<1.);
+        let t=Temp::new(&env::temp_dir()).unwrap();let p=t.0.join("ab.wav");
+        let (ra,rb,peak)=audition_wav(&p,&a,&b,ga,gb,&r).unwrap();assert!((ra-rb).abs()<0.001);assert!(peak<= -1.);
+        let bytes=fs::read(&p).unwrap();assert_eq!(&bytes[..4],b"RIFF");assert_eq!(&bytes[48..52],b"data");
+        assert_eq!(bytes.len(),56+(2*N+GAP as usize)*8);
+        assert!(bytes[56+N*8..56+(N+GAP as usize)*8].iter().all(|x|*x==0));
+        assert!(audition_wav(&p,&a,&b,ga,gb,&r).is_err());
+        let loud=vec![[0.99f32,0.99];N];let la=analyze(&loud,&r).unwrap();let (ga,gb)=audition_gains(&la,&la).unwrap();assert!(ga<1.&&gb==ga);
     }
     #[test]fn silence_and_overload_abstain(){
         let r=Runner::default();let a=analyze(&vec![[0.;2];N],&r).unwrap();assert!(recommend(&a,true).0.is_none());
