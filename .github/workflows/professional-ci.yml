@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
   push:
     branches: ['integration/**','development/**','feature/**']
-    paths: ['crates/**','Cargo.toml','Cargo.lock','demo/**','examples/**']
+    paths: ['crates/**','Cargo.toml','Cargo.lock','demo/**','examples/**','scripts/**','.github/workflows/professional-ci.yml','.github/workflows/luma-ci.yml','docs/PR-012-EXECUTABILITY.md','docs/INSTALL-WINDOWS.md']
   pull_request:
     branches: ['main','integration/**']
 permissions:
@@ -116,7 +116,7 @@ jobs:
             hdr_execution = 'not tested'
           }
           $receipt | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 BUILD-RECEIPT.json
-      - name: Portable install acceptance (no GUI launch)
+      - name: Portable install and installed runtime acceptance (no physical GUI)
         run: |
           $receipt = Get-Content BUILD-RECEIPT.json -Raw | ConvertFrom-Json
           $root = Join-Path $env:RUNNER_TEMP ('studio-install-' + [Guid]::NewGuid().ToString('N'))
@@ -125,7 +125,11 @@ jobs:
           $rejected = $false
           try { & ./scripts/Install-Studio.ps1 -ExpectedCommit $receipt.source_commit -ExpectedExecutableSha256 ('0' * 64) -BundleRoot $PWD.Path -InstallRoot $root -Ffmpeg $env:DOUNO_FFMPEG -Ffprobe $env:DOUNO_FFPROBE } catch { $rejected = $true }
           if (-not $rejected) { throw 'Wrong hash was accepted' }
-          Remove-Item -LiteralPath $root -Recurse -Force
+          try {
+            & ./scripts/Test-InstalledStudio.ps1 -InstallDirectory $dest -Report (Join-Path $PWD.Path 'INSTALLED-SMOKE.json')
+          } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: native-studio-windows-x64
@@ -142,6 +146,9 @@ jobs:
             docs/INSTALL-WINDOWS.md
             scripts/Install-Studio.ps1
             scripts/Launch-Studio.ps1
+            scripts/Test-InstalledStudio.ps1
+            INSTALLED-SMOKE.json
+            docs/PR-012-EXECUTABILITY.md
   optional-compile:
     name: GPU and audio feature compilation only
     runs-on: windows-latest
