@@ -39,3 +39,16 @@ pub fn render(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,lut:Optio
   for f in [0,18,35,60,75] {canvas.clear();canvas.effects(&s,None,f);canvas.motion(&s.motion,f);canvas.rgb48(&mut a);render(w,h,32,&[],&s,None,f,&mut Backend::cpu(),false,&mut b,&||false).unwrap();assert_eq!(a,b);}
  }
 }
+
+/// HDR delivery transform after the same geometry/alpha compositor. No SDR grades.
+pub(crate) fn render_hdr(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{
+ let stride=if display{3}else{6};out.resize(w.checked_mul(h).and_then(|n|n.checked_mul(stride)).ok_or("HDR output overflow")?,0);
+ let mut canvas=Canvas::new(t.min(w),t.min(h))?;let motion=style.motion.prepare(frame);
+ for r in regions(w,h,t,0){if cancel(){return Err("HDR cancelled".into())}canvas.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
+ for i in inputs{canvas.layer_group(image(i),i.layer,i.local_frame,i.group);}
+ let graphics=motion.intersects(r.ox,r.oy,r.tw,r.th,w,h);
+ for y in 0..r.h{for x in 0..r.w{let mut p=canvas.pixels[y*r.tw+x];if graphics{let q=motion.pixel(r.x+x,r.y+y,w,h,[0.;4]);let g=crate::compositor::Pixel{rgb:crate::hdr_pipeline::graphic([q[0],q[1],q[2]],cfg.white_nits),a:q[3]};p=g.over(p,crate::compositor::Blend::Normal);}let o=((r.y+y)*w+r.x+x)*stride;
+ if display{out[o..o+3].copy_from_slice(&crate::hdr_pipeline::proof_rgb(p.rgb,cfg));}else{let v=crate::hdr_pipeline::pq_rgb(p.rgb,cfg);for c in 0..3{out[o+2*c..o+2*c+2].copy_from_slice(&v[c].to_le_bytes());}}
+ }}
+ }Ok(())
+}

@@ -19,7 +19,8 @@ fn span(item: &Item) -> Result<(u64,u64)> {
     Ok((item.timeline.start.ticks.try_into()?,
         (item.timeline.end_exclusive.ticks-item.timeline.start.ticks).try_into()?))
 }
-fn prepare(journal: &Path, r: &Runner) -> Result<Prepared> {
+fn prepare(journal: &Path, r: &Runner) -> Result<Prepared> {prepare_mode(journal,r,None)}
+fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>)->Result<Prepared>{
     let (doc, original, status)=commands::render_snapshot(journal)?;
     let seq=&doc.sequence;
     seq.validate()?;
@@ -60,10 +61,7 @@ fn prepare(journal: &Path, r: &Runner) -> Result<Prepared> {
                     let duration=s.available.checked_mul(SPF).ok_or_else(||err("Source duration overflow"))?;
                     assets.entry(id.clone()).or_insert_with(||core::Asset{id:id.clone(),path:PathBuf::from(&s.path),map:core::ClipMap{schema:core::SCHEMA,hash:id.clone(),analyzer:"sequence-adapter".into(),duration,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:s.has_audio}});
                     if original.fit=="cover" {
-                        let info=r.probe(Path::new(&s.path),false)?;
-                        let stream=stream(&info,"video")?;
-                        let sw=stream["width"].as_u64().filter(|v|*v>0).ok_or_else(||err("Missing width"))? as usize;
-                        let sh=stream["height"].as_u64().filter(|v|*v>0).ok_or_else(||err("Missing height"))? as usize;
+                        let [sw,sh]=source_geometry(r,Path::new(&s.path),hdr.is_none()&&original.assume_sdr)?;
                         let (zoom,position)=linear::framing::cover([sw,sh],[w,h],[0.5,0.5]);
                         style.layers.insert(next,Layer{zoom,position,..Default::default()});
                     }
@@ -119,11 +117,11 @@ fn prepare(journal: &Path, r: &Runner) -> Result<Prepared> {
     // The native look is a sequence-wide transform, not a per-shot transcode.
     let name=match original.look.as_str() {"neutral"=>None,"editorial"=>Some("editorial"),"vivid"=>Some("vivid"),"mono"=>Some("noir"),"warm"=>Some("golden"),_=>return Err(err("Unknown look"))};
     if let Some(name)=name {style.color_layers=linear::looks::catalog()?.into_iter().find(|p|p.id==name).ok_or_else(||err("Native look missing"))?.layers;}
-    style.validate()?;
+    style.validate()?;if let Some(cfg)=hdr{linear::hdr_pipeline::check_style(cfg,&style)?;}
     let timeline=core::Project{schema:core::SCHEMA,seed:0,tone:original.tone.clone(),profile:seq.profile.clone(),music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"sequence-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:assets.into_values().collect(),tracks,commands:vec![],notes:vec![]};
     // Reject ambiguous audio start timestamps rather than quietly shifting dialogue.
     if !dialogue.is_empty() {
-        let e=linear::Engine::new_tiled(&timeline,&style,None,linear::budget_default(),original.assume_sdr)?;
+        let e=if let Some(cfg)=hdr{linear::Engine::new_hdr(&timeline,&style,linear::budget_default(),cfg)?}else{linear::Engine::new_tiled(&timeline,&style,None,linear::budget_default(),original.assume_sdr)?};
         for (_,s) in &dialogue {if e.audio_aligned(&s.sha256)!=Some(true){return Err(err("Dialogue source A/V origins differ or are unknown; conform or sync explicitly"))}}
     }
     Ok(Prepared{timeline,style,original,dialogue,status,frames,input_hash})
@@ -142,16 +140,19 @@ pub fn render(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64)->Res
     if out.exists()||out.extension().and_then(|v|v.to_str())!=Some("mp4")||!(64..=32768).contains(&budget_mib){return Err(err("New MP4 and valid cache budget required"))}
     render_checked(journal,out,cache,r,budget_mib,None)
 }
-pub fn render_checked(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>)->Result<Value>{
+pub fn render_checked(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>)->Result<Value>{render_mode(journal,out,cache,r,budget_mib,expected,None)}
+pub fn render_hdr(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,cfg:&linear::hdr_delivery::Settings)->Result<Value>{render_mode(journal,out,cache,r,budget_mib,None,Some(cfg))}
+pub fn render_hdr_checked(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,cfg:&linear::hdr_delivery::Settings,expected:(u64,String))->Result<Value>{render_mode(journal,out,cache,r,budget_mib,Some(expected),Some(cfg))}
+fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>,hdr:Option<&linear::hdr_delivery::Settings>)->Result<Value>{
     if out.exists()||out.extension().and_then(|v|v.to_str())!=Some("mp4")||!(64..=32768).contains(&budget_mib){return Err(err("New MP4 and valid cache budget required"))}
-    let p=prepare(journal,r)?;
+    let p=prepare_mode(journal,r,hdr)?;
     if expected.is_some_and(|(rev,hash)|rev!=p.status.revision||hash!=p.status.document_sha256){return Err(err("Journal changed; reload before delivery"))}
     let _lock=Lock::new(cache)?;
     let cache=fs::canonicalize(cache)?;
     let scratch=Temp::new(parent(out))?;let t=&scratch.0;
     let (w,h)=(p.timeline.profile.width,p.timeline.profile.height);
     // Keep a single compositor and encoder for the entire authored timeline.
-    connector::encode_timeline(&p.timeline,&p.style,p.original.assume_sdr,p.frames,t,r)?;
+    if let Some(cfg)=hdr{connector::encode_hdr_timeline(&p.timeline,&p.style,p.frames,t,r,cfg)?;}else{connector::encode_timeline(&p.timeline,&p.style,p.original.assume_sdr,p.frames,t,r)?;}
     verify(r,&t.join("video.mp4"),p.frames,w,h)?;
     let samples=p.frames*SPF;
     let mut pcm=File::create(t.join("dialogue.raw"))?;
@@ -174,6 +175,7 @@ pub fn render_checked(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u
     r.ff(ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac","2","-i","master.raw","-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a","192k","-movflags","+faststart","final.mp4"]),Some(t),false)?;
     let finalp=t.join("final.mp4");
     let info=verify(r,&finalp,p.frames,w,h)?;
+    if hdr.is_some(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt2020"||v["color_space"]!="bt2020nc"||v["color_transfer"]!="smpte2084"||v["pix_fmt"]!="yuv420p10le"||v["color_range"]!="tv"{return Err(err(format!("HDR final tags invalid: {v}")))}}
     let dur=p.frames as f64/30.;
     let vd=num(&stream(&info,"video")?["duration"]).ok_or_else(||err("Missing video duration"))?;
     let ad=num(&stream(&info,"audio")?["duration"]).ok_or_else(||err("Missing audio duration"))?;
@@ -187,7 +189,7 @@ pub fn render_checked(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u
     let sha=hash(&finalp)?;
     let pcm_sha=hash(&t.join("master.raw"))?;
     fs::hard_link(finalp,out)?;
-    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"provider":"native_sdr_sequence_cpu"}))
+    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr}))
 }
 
 /// Prepare exactly the revision requested by the monitor; never display a newer revision under an old label.
@@ -195,4 +197,12 @@ pub(crate) fn prepare_preview(journal:&Path, revision:u64, document_hash:&str)->
  let p=prepare(journal,&Runner::default())?;
  if p.status.revision!=revision||p.status.document_sha256!=document_hash{return Err(err("Journal changed; reload the timeline"))}
  Ok((p.timeline,p.style,p.original.assume_sdr))
+}
+
+pub fn proof_hdr(journal:&Path,frame:u64,out:&Path,r:&Runner,cfg:&linear::hdr_delivery::Settings)->Result<Value>{
+ let p=prepare_mode(journal,r,Some(cfg))?;if out.exists()||frame>=p.frames{return Err(err("New proof and valid frame required"))}
+ let mut e=linear::Engine::new_hdr(&p.timeline,&p.style,linear::budget_default(),cfg)?;
+ let stage=Temp::new(parent(out))?;let path=stage.0.join("proof.ppm");e.frame_file(frame,&path)?;
+ e.verify_sources()?;if fingerprint(&p.original)?!=p.input_hash{return Err(err("Dependencies changed"))}fs::hard_link(&path,out)?;
+ Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"frame":frame,"view":"SDR tone-mapped proof of PQ master, not calibrated HDR display","hdr_settings":cfg}))
 }

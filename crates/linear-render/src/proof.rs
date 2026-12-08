@@ -21,8 +21,9 @@ impl<'a> Reference<'a>{
    for x in 0..dw{let xa=x as f64*w as f64/dw as f64;let xb=(x+1)as f64*w as f64/dw as f64;let x0=xa.floor()as usize;let x1=(xb.ceil()as usize).min(w);let mut sum=[0f64;3];for yy in y0..y1{for xx in x0..x1{let weight=(yb.min((yy+1)as f64)-ya.max(yy as f64))*(xb.min((xx+1)as f64)-xa.max(xx as f64));let j=(yy*w+xx)*6;for c in 0..3{let q=u16::from_le_bytes([self.raw[j+2*c],self.raw[j+2*c+1]])as usize;sum[c]+=self.table[q]as f64*weight;}}}let n=(yb-ya)*(xb-xa);for c in 0..3{out[(y*dw+x)*3+c]=(encode_srgb((sum[c]/n)as f32)*255.).round()as u8;}}
   }Ok(())
  }
+ pub fn media_providers(&self)->Vec<&'static str>{self.engine.media_providers()}
  pub fn decoder_opens(&self)->u64{self.engine.opens}
  pub fn reset_decoders(&mut self){self.engine.reset_decoders();}
  pub fn verify_sources(&self)->Result<()>{self.engine.verify_sources()}
 }
-pub fn frame(p:&Project,s:&Style,f:u64,side:u32,budget:u64,assume:bool,path:&Path)->Result<serde_json::Value>{let mut e=Reference::new(p,s,side,budget,assume)?;let mut out=vec![];e.frame(f,&mut out,&||false)?;e.verify_sources()?;let (w,h)=(p.profile.width,p.profile.height);let(dw,dh)=(e.width,e.height);let mut file=std::fs::OpenOptions::new().create_new(true).write(true).open(path)?;write!(file,"P6\n{dw} {dh}\n255\n")?;file.write_all(&out)?;Ok(serde_json::json!({"frame":f,"reference":[w,h],"preview":[dw,dh],"policy":"same render before encode; linear-light area resampling; no proxy; display ICC not applied"}))}
+pub fn frame(p:&Project,s:&Style,f:u64,side:u32,budget:u64,assume:bool,path:&Path)->Result<serde_json::Value>{let mut e=Reference::new(p,s,side,budget,assume)?;let mut out=vec![];e.frame(f,&mut out,&||false)?;e.verify_sources()?;let (w,h)=(p.profile.width,p.profile.height);let(dw,dh)=(e.width,e.height);let mut file=std::fs::OpenOptions::new().create_new(true).write(true).open(path)?;write!(file,"P6\n{dw} {dh}\n255\n")?;file.write_all(&out)?;Ok(serde_json::json!({"frame":f,"reference":[w,h],"preview":[dw,dh],"media_providers":e.media_providers(),"policy":"same render before encode; linear-light area resampling; no proxy; display ICC not applied"}))}

@@ -12,3 +12,5 @@ pub fn audio_with(p:&Path,allow_external:bool)->Result<Vec<f32>>{if native::is_w
 pub fn gray_frames(p:&Path)->Result<Vec<u8>>{if native::is_y4m(p){return native::gray(p)}let o=checked(ffmpeg().args(["-v","error","-nostdin","-i"]).arg(p).args(["-an","-t","1800","-vf","fps=5,scale=96:54,format=gray","-f","rawvideo","-threads","1","pipe:1"]))?;Ok(o.stdout)}
 pub fn natural_cmp(a:&str,b:&str)->std::cmp::Ordering{fn parts(s:&str)->Vec<(bool,String)>{let mut out:Vec<(bool,String)>=vec![];for c in s.to_lowercase().chars(){let digit=c.is_ascii_digit();if let Some((d,t))=out.last_mut(){if *d==digit{t.push(c);continue}}out.push((digit,c.to_string()));}out}let aa=parts(a);let bb=parts(b);for ((ad,av),(bd,bv)) in aa.iter().zip(&bb){let cmp=if *ad&&*bd{let x=av.trim_start_matches('0');let y=bv.trim_start_matches('0');x.len().cmp(&y.len()).then_with(||x.cmp(y)).then_with(||av.len().cmp(&bv.len()))}else{av.cmp(bv)};if !cmp.is_eq(){return cmp;}}aa.len().cmp(&bb.len()).then_with(||a.cmp(b))}
 pub mod vfr;
+
+pub mod provider;
