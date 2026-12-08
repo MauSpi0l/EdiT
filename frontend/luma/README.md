@@ -24,3 +24,5 @@ C R2 adds new video-track preflight and disarms an in-flight edit preview if ins
 C R3 adds browser-to-real-Rust integration acceptance on Linux, including authentication rejection, preflight without mutation, stale form invalidation, native split/undo, actual red-frame pixel check and screenshot. The developer-only browser job compiles the locked Rust executable. Runtime still has no Python dependency. Windows native HTTP acceptance remains part of production CI.
 
 C R4 explicitly rejects nondecimal Content-Length and flushes the session URL to stdout for the actual browser integration launcher/test. Both Rust and frontend workflows must pass on this exact revision.
+
+C R5: B R3 accepted (7/7, exact merged tree). R4 failed strict unit-variant RPC parsing because Serde ignored extra fields on unit variants; use empty struct variants and assert both View and Close reject extras. Browser failure was Playwright wait_for_function attempting string eval under CSP, not a rejected edit. Use locator assertions without weakening CSP. Re-run both workflows; keep all prior tests.

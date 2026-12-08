@@ -11,7 +11,7 @@ const HEAD_LIMIT:usize=8192;
 const BODY_LIMIT:usize=65536;
 #[derive(Deserialize)]
 #[serde(tag="method",rename_all="snake_case",deny_unknown_fields)]
-enum Rpc{View,Preview{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},Close}
+enum Rpc{View{},Preview{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},Close{}}
 struct Http{method:String,path:String,headers:BTreeMap<String,String>,body:Vec<u8>}
 fn read_http(r:&mut impl BufRead)->Result<Http>{
  let mut head=vec![];
@@ -64,11 +64,11 @@ fn proof(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Vec<u8>>{
 }
 fn dispatch(j:&Path,req:Rpc)->Result<(Vec<u8>,&'static str,bool)>{
  let value=match req{
- Rpc::View=>public_view(j)?,
+ Rpc::View{}=>public_view(j)?,
  Rpc::Preview{request}=>serde_json::to_value(commands::preview(j,&request)?)?,
  Rpc::Commit{request}=>serde_json::to_value(commands::commit(j,request)?)?,
  Rpc::Proof{revision,document_sha256,frame}=>return Ok((proof(j,revision,&document_sha256,frame)?,"application/octet-stream",false)),
- Rpc::Close=>return Ok((b"{\"closed\":true}".to_vec(),"application/json",true))
+ Rpc::Close{}=>return Ok((b"{\"closed\":true}".to_vec(),"application/json",true))
  };
  let bytes=serde_json::to_vec(&value)?;if bytes.len()>4*MIB as usize{return Err(err("Response limit"))}
  Ok((bytes,"application/json",false))
@@ -112,5 +112,5 @@ pub fn launch(journal:&Path)->Result<()>{
 #[cfg(test)]mod tests{
  use super::*;use std::io::Cursor;
  #[test]fn strict_http_framing(){let h=read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:123\r\nContent-Length: 2\r\n\r\n{}")).unwrap();assert_eq!(h.body,b"{}");assert!(read_http(&mut Cursor::new(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nContent-Length: 65537\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}")).is_err());}
- #[test]fn token_and_rpc_are_restricted(){assert!(token_ok("abcd",Some(&"abcd".into())));assert!(!token_ok("abcd",Some(&"abce".into())));assert!(serde_json::from_str::<Rpc>(r#"{"method":"view","path":"C:/secret"}"#).is_err());assert!(serde_json::from_str::<Rpc>(r#"{"method":"shell"}"#).is_err());}
+ #[test]fn token_and_rpc_are_restricted(){assert!(token_ok("abcd",Some(&"abcd".into())));assert!(!token_ok("abcd",Some(&"abce".into())));assert!(serde_json::from_str::<Rpc>(r#"{"method":"view","path":"C:/secret"}"#).is_err());assert!(serde_json::from_str::<Rpc>(r#"{"method":"shell"}"#).is_err());assert!(serde_json::from_str::<Rpc>(r#"{"method":"close","extra":true}"#).is_err());assert!(serde_json::from_str::<Rpc>(r#"{"method":"view"}"#).is_ok());}
 }
