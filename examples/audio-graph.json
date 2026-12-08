@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "sample_rate": 48000,
+  "frames": 48000,
+  "master_gain": 1,
+  "buses": [
+    {
+      "id": "dialogue",
+      "gain": 1
+    },
+    {
+      "id": "music",
+      "gain": 0.25
+    }
+  ],
+  "tracks": [
+    {
+      "id": "voice",
+      "bus": "dialogue",
+      "gain": 1,
+      "balance": 0,
+      "mute": false,
+      "solo": false,
+      "clips": [
+        {
+          "path": "voice.raw",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "at": 0,
+          "source_start": 0,
+          "frames": 48000,
+          "gain_start": 1,
+          "gain_end": 1
+        }
+      ]
+    },
+    {
+      "id": "music",
+      "bus": "music",
+      "gain": 1,
+      "balance": 0,
+      "mute": false,
+      "solo": false,
+      "clips": []
+    }
+  ]
+}
