@@ -101,19 +101,24 @@ pub fn import(project:&Path,bindings:&Path,out:&Path,r:&Runner)->Result<Value>{
     r.check()?;let s=p.assets.iter().find(|x|x.id==req.asset_id).ok_or("Missing source")?;let l=s.local.as_ref().ok_or("Missing metadata")?;
     let b=bindings.get(req.asset_id.as_str()).ok_or("Missing binding")?;let path=verified_binding(b,l)?;
     let info=r.probe(&path,false)?;let sha=b.sha256.to_ascii_lowercase();
+    let streams=info["streams"].as_array().ok_or("Missing stream table")?;
+    let video_count=streams.iter().filter(|s|s["codec_type"]=="video").count();let audio_count=streams.iter().filter(|s|s["codec_type"]=="audio").count();
+    if audio_count>1||(req.kind=="video"&&video_count!=1)||(req.kind=="audio"&&(video_count!=0||audio_count!=1)){return Err(err("Ambiguous stream selection; conform explicitly"))}
     let shot=if req.kind=="video"{
       let v=stream(&info,"video")?;
+      if v["disposition"]["attached_pic"].as_i64()==Some(1)||v["color_transfer"].as_str()!=Some("bt709")||v["color_primaries"].as_str()!=Some("bt709")||v["color_space"].as_str()!=Some("bt709")||!matches!(v["color_range"].as_str(),Some("tv"|"pc")){return Err(err("Handoff requires explicit BT.709 SDR signal and range"))}
       if v["width"].as_u64()!=Some(l.width as u64)||v["height"].as_u64()!=Some(l.height as u64)||v["tags"]["rotate"].as_str().is_some_and(|x|x!="0")||v["side_data_list"].as_array().is_some_and(|a|a.iter().any(|x|x["rotation"].as_i64().is_some_and(|v|v!=0)))||v["sample_aspect_ratio"].as_str().is_some_and(|x|x!="1:1"&&x!="0:1"){return Err(err("Geometry/rotation differs or needs conform"))}
       let idx=douno_media_io::vfr::inspect(&path)?;
       if !exact_cfr(&idx)||idx.pts.len()as u64!=s.duration{return Err(err(format!("{}: exact zero-origin 30 fps required; conform source explicitly",s.name)))}
       let shot=inspect(r,&path)?;
       if shot.sha256!=sha||shot.available!=s.duration{return Err(err("Native source identity/duration differs"))}
-      if shot.has_audio&&!douno_linear_render::audio_origin_matches(&idx,stream(&info,"audio")?){return Err(err("Linked audio origin differs; explicit conform required"))}
+      if shot.has_audio{let a=stream(&info,"audio")?;if !douno_linear_render::audio_origin_matches(&idx,a){return Err(err("Linked audio origin differs; explicit conform required"))}if a["channels"].as_u64().is_none_or(|n|n==0||n>2){return Err(err("Only mono/stereo linked audio is supported"))}}
       Some(shot)
     }else{
       let a=stream(&info,"audio")?;
+      if a["channels"].as_u64().is_none_or(|n|n==0||n>2){return Err(err("Only mono/stereo independent audio is supported"))}
       let seconds=num(&a["duration"]).or_else(||num(&info["format"]["duration"])).ok_or("Missing audio duration")?;
-      if num(&a["start_time"]).is_some_and(|v|v.abs()>1./48000.)||(seconds*30.+1e-6).floor()as u64<s.duration{return Err(err("Independent audio duration/origin differs"))}
+      if num(&a["start_time"]).is_some_and(|v|v.abs()>1./48000.)||((seconds*30.+1e-6).floor()as u64)<s.duration{return Err(err("Independent audio duration/origin differs"))}
       None
     };
     if hash(&path)?!=sha{return Err(err("Source changed while inspecting"))}
