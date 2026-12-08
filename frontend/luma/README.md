@@ -58,4 +58,10 @@ G R4: after qualifying your proxy with Test-WindowsMedia.ps1, optionally start `
 
 G R5: optional `mf-dxgi-probe.exe SOURCE FRAMES` qualifies native MF Source Reader NV12 DXGI surfaces. Build from repo root using `crates/media-io/providers/windows-mf/Build-MfProbe.ps1 -Output <new exe>`. Windows SDK/MSVC needed; CI compiles, actual GPU run local. Separate from FFmpeg D3D11VA monitor.
 
+H R1: native acoustic diagnostics now report gated excerpt LUFS, stereo phase, mono fold loss and DC; desktop analysis displays these. Optional `sequence-audition-loudness JOURNAL OUT CACHE BLOCK_CACHE START COUNT MIX_JSON` produces gated-loudness-matched A/B WAV (>=400 ms active audio, no amplification), while legacy RMS audition remains. No true-peak or listening-quality certification.
+
 G R6 corrects the MF helper for older SDKs. DXGI surfaces are verified, but hardware-only decoding is not established by the helper. FFmpeg D3D11VA remains the explicit hardware preview route.
+
+H R2: native Audio workspace includes bounded analysis from playhead, LUFS and stereo diagnostics, explicit proposal apply to monitor. Does not modify journal or save profile. Analysis reuses session disk caches. Independent FFmpeg ebur128 parity tests and real journal LUFS A/B tests added. G R6 ancestor reconciled.
+
+H R3: optional isolated audio-track diagnostics plus 50/60/100/120 Hz mains-tone evidence from separated quiet/active intervals. Suggested narrow EQ is for review only, not automatic; no isolated-track proposal applied to the master. No new dependency.

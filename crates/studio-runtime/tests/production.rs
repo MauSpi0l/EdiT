@@ -143,6 +143,7 @@ fn authored_sequence_roundtrip() {
  assert_eq!(bytes.len(),56+30400*8);assert!(bytes[56+3200*8..56+27200*8].iter().all(|x|*x==0));
  assert!(audio_intelligence::audition_sequence(&j,&ab,&dir.join("cache"),&blocks,16000,3200,&dsp_mix,&r).is_err());
  println!("NATIVE_AUDITION_ACCEPTANCE {}",serde_json::to_string(&abrep).unwrap());
+ let lab=dir.join("sequence-lufs-ab.wav");let lr=audio_intelligence::audition_sequence_loudness(&j,&lab,&dir.join("cache"),&blocks,16000,48000,&dsp_mix,&r).unwrap();assert_eq!(lr.matching_mode,"gated_lufs");assert!((lr.matched_lufs_a.unwrap()-lr.matched_lufs_b.unwrap()).abs()<=0.15);assert!(lr.peak_dbfs<= -0.9999);assert_eq!(hash(&lab).unwrap(),lr.sha256);println!("NATIVE_LOUDNESS_AUDITION_ACCEPTANCE {}",serde_json::to_string(&lr).unwrap());
  let out=dir.join("sequence.mp4");let rep=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(rep["frames"],120);assert_eq!(rep["samples_per_channel"],192000);assert_eq!(rep["revision"],1);assert_eq!(rep["video_tracks"],2);assert_eq!(rep["sha256"],hash(&out).unwrap());
  assert!(sequence::render(&j,&out,&dir.join("cache"),&r,128).is_err());
  commands::commit(&j,Request{expected_revision:1,request_id:"undo".into(),change:Action::Undo}).unwrap();let undone=dir.join("undone.ppm");sequence::proof(&j,95,320,&undone,&r).unwrap();assert_eq!(read(&undone),c);
@@ -251,4 +252,17 @@ fn luma_proxy_session_preview(){
  let req=json!({"method":"preview_batch","revision":status.revision,"document_sha256":status.document_sha256,"start":10,"count":2});let (ok,bytes)=request(req.clone());assert!(ok,"{}",String::from_utf8_lossy(&bytes));assert_eq!(&bytes[..4],b"LMB1");
  let (_,warm)=request(req.clone());assert_eq!(&warm[32..],&bytes[32..]);let proxy=dest.join("proxy.mp4");let mut corrupt=fs::read(&proxy).unwrap();corrupt.push(0);fs::write(&proxy,corrupt).unwrap();assert!(!request(req).0);
  let (ok,proof)=request(json!({"method":"proof","revision":status.revision,"document_sha256":status.document_sha256,"frame":10}));assert!(ok,"{}",String::from_utf8_lossy(&proof));assert!(proof.starts_with(b"P6\n"));assert!(request(json!({"method":"close"})).0);worker.join().unwrap();
+}
+
+#[test]#[ignore="requires FFmpeg ebur128 reference"]
+fn native_loudness_reference_parity(){
+ let dir=std::env::temp_dir().join(format!("luma-loudness-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ for hz in [50.,997.,3000.]{
+  let x:Vec<[f32;2]>=(0..192000).map(|i|{let a=if i<96000{0.1}else{0.0001};let v=(a*(2.*std::f64::consts::PI*hz*i as f64/48000.).sin())as f32;[v,v]}).collect();
+  let path=dir.join(format!("tone-{hz}.raw"));let raw:Vec<u8>=x.iter().flat_map(|p|p.iter().flat_map(|v|v.to_le_bytes())).collect();fs::write(&path,raw).unwrap();
+  let own=audio_loudness::measure(&x,&r).unwrap().integrated_lufs.unwrap();
+  let (_,log)=r.run(&std::env::var("DOUNO_FFMPEG").unwrap_or_else(|_|"ffmpeg".into()),&args(&["-hide_banner","-nostdin","-f","f32le","-ar","48000","-ac","2","-i",path.to_str().unwrap(),"-af","ebur128","-f","null","-"]),None).unwrap();
+  let reference:f64=log.lines().rev().find_map(|v|{let s=v.trim().strip_prefix("I:")?;s.split_whitespace().next()?.parse().ok()}).expect("FFmpeg integrated loudness summary");
+  assert!((own-reference).abs()<=0.2,"hz={hz}, native={own}, ffmpeg={reference}");println!("NATIVE_LOUDNESS_PARITY hz={hz} native={own:.4} reference={reference:.2}");
+ }
 }

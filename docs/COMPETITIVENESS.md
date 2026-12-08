@@ -58,3 +58,5 @@ PR-012 C candidate: native journal session with revision-aware preflight/commit,
 PR-012 D candidate: persistent native preview worker connected to Studio via bounded contiguous binary frame batches and revision-scoped LRU, video-only monitor playback. No score increase until accepted real A/V workflow; no physical 30 fps proof or audio clock. Existing dependency counts unchanged.
 
 PR-012 E candidate: exact frame/sample A/V batch, native mix and optional DSP checkpoints, Web Audio clock and bounded lookahead. No score change until CI and broader A/V workflow evidence; not physical sync validation.
+
+PR-012 H candidate: native gated stereo loudness metrics and attenuation-only loudness-matched A/B, conservative mono compatibility guard. Audio remains 3/4 until broader workflows validated; no score change or certified standard compliance yet.

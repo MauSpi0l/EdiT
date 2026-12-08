@@ -65,6 +65,16 @@ fn check_mix(m:&Mix,seq:&douno_core::project_v2::Sequence,status:&commands::Stat
     }
     Ok(())
 }
+/// Explicit isolated diagnostic projection; never mutates the original mix.
+pub(crate) fn isolate_diagnostic(j:&Path,m:&Mix,id:&str)->Result<Mix>{
+ let (doc,original,status)=commands::render_snapshot(j)?;
+ check_mix(m,&doc.sequence,&status,original.music_gain)?;
+ let audio:Vec<_>=doc.sequence.tracks.iter().filter(|t|matches!(t.role,Role::Dialogue|Role::Music)).collect();
+ if audio.len()>32||!audio.iter().any(|t|t.id==id){return Err(err("Unknown diagnostic audio track"))}
+ let mut out=m.clone();
+ for t in audio{let ctl=out.tracks.entry(t.id.clone()).or_default();ctl.mute=t.id!=id;ctl.solo=t.id==id;}
+ Ok(out)
+}
 fn charge(used:&mut u64,frames:u64)->Result<u64>{
     let bytes=frames.checked_mul(8).ok_or("PCM byte overflow")?;
     if bytes==0||bytes>MAX_SOURCE{return Err(err("PCM stage exceeds individual source limit"))}
