@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id);const token=location.hash.slice(1);
-history.replaceState(null,'',location.pathname);let state=null,prepared=null,busy=false,closed=false,formEpoch=0;
+history.replaceState(null,'',location.pathname);let state=null,prepared=null,busy=false,closed=false,formEpoch=0,playing=false,playEpoch=0;
 const say=s=>{$('status').textContent=s};
 async function rpc(value,binary=false){const r=await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Luma-Token':token},body:JSON.stringify(value),cache:'no-store',credentials:'omit'});if(!r.ok){let detail=await r.text();try{detail=JSON.parse(detail).error}catch{}throw Error(detail||r.statusText)}return binary?r.arrayBuffer():r.json()}
 function invalidate(){formEpoch++;prepared=null;$('commit').disabled=true}
@@ -11,12 +11,12 @@ function draw(){const old=$('clip').value;$('clip').replaceChildren();$('track')
  for(const t of state.tracks){if(t.role==='video')$('track').append(option(t.id,t.id));const row=document.createElement('div');row.className='track';const label=document.createElement('label');label.textContent=t.id+' · '+t.role;const rail=document.createElement('div');rail.className='rail';for(const i of t.items){if(t.role==='video')$('clip').append(option(i.id,i.name+' · '+i.id));const b=document.createElement('button');b.className='clip';b.dataset.id=i.id;b.dataset.role=t.role;b.style.left=(100*i.start/state.frames)+'%';b.style.width=(100*(i.end-i.start)/state.frames)+'%';b.textContent=i.name+(i.locked?' 🔒':'');b.title=i.id+' '+i.start+'–'+i.end;b.disabled=t.role!=='video';b.onclick=()=>select(i.id);rail.append(b)}row.append(label,rail);$('tracks').append(row)}
  select(Array.from($('clip').options).some(o=>o.value===old)?old:$('clip').value);$('undo').disabled=!state.status.undo_depth;$('redo').disabled=!state.status.redo_depth;}
 async function refresh(){state=await rpc({method:'view'});invalidate();draw();say('Journal conectado · revisión '+state.status.revision)}
-async function work(fn){if(busy||closed)return;busy=true;try{await fn()}catch(e){invalidate();say(e.message)}finally{busy=false}}
+async function work(fn){if(busy||closed||playing)return;busy=true;try{await fn()}catch(e){invalidate();say(e.message)}finally{busy=false}}
 function integer(id){const n=Number($(id).value);if(!Number.isSafeInteger(n)||n<0)throw Error('Fotograma inválido');return n}
 function req(change){return {expected_revision:state.status.revision,request_id:crypto.randomUUID(),change}}
 async function preview(op){const epoch=formEpoch,request=req({action:'edit',ops:[op]});const result=await rpc({method:'preview',request});if(epoch!==formEpoch){say('Controles modificados; vuelve a validar.');return}prepared=request;$('receipt').textContent=JSON.stringify(result,null,2);$('commit').disabled=false;say('Edición validada; aún no aplicada')}
 function clip(){const i=selected();if(!i||i.locked)throw Error('Selecciona un clip desbloqueado');return i.id}
-$('reload').onclick=()=>work(refresh);$('clip').onchange=()=>select($('clip').value);for(const id of ['track','start','end','frame'])$(id).oninput=invalidate;
+$('reload').onclick=()=>work(refresh);$('clip').onchange=()=>select($('clip').value);for(const id of ['track','start','end','frame'])$(id).oninput=()=>{if(playing)stopPlayback();invalidate()};
 $('move').onclick=()=>work(()=>preview({op:'move_video',id:clip(),track:$('track').value,start_frame:integer('start')}));
 $('trim').onclick=()=>work(()=>preview({op:'trim_video',id:clip(),start_frame:integer('start'),end_frame:integer('end')}));
 $('split').onclick=()=>work(()=>preview({op:'split_video',id:clip(),at_frame:integer('frame'),new_id:'v:'+crypto.randomUUID()}));
@@ -24,6 +24,27 @@ $('addTrack').onclick=()=>work(()=>preview({op:'add_video_track',id:'V-'+crypto.
 $('commit').onclick=()=>work(async()=>{if(!prepared)return;const request=prepared;invalidate();const r=await rpc({method:'commit',request});$('receipt').textContent=JSON.stringify(r,null,2);await refresh()});
 for(const action of ['undo','redo'])$(action).onclick=()=>work(async()=>{const r=await rpc({method:'commit',request:req({action})});$('receipt').textContent=JSON.stringify(r,null,2);await refresh()});
 function ppm(buffer){const a=new Uint8Array(buffer);let p=0;function word(){while(p<a.length&&a[p]<=32)p++;let s=p;while(p<a.length&&a[p]>32)p++;return new TextDecoder().decode(a.subarray(s,p))}const magic=word(),w=Number(word()),h=Number(word()),max=word();p++;if(magic!=='P6'||max!=='255'||!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1||w>480||h>480||a.length-p!==w*h*3)throw Error('Cuadro PPM inválido');const c=$('proof');c.width=w;c.height=h;const ctx=c.getContext('2d'),im=ctx.createImageData(w,h);for(let i=0,j=p;i<im.data.length;i+=4,j+=3){im.data[i]=a[j];im.data[i+1]=a[j+1];im.data[i+2]=a[j+2];im.data[i+3]=255}ctx.putImageData(im,0,0)}
+function batchDecode(buffer,first,count){const d=new DataView(buffer);if(d.byteLength<32||d.getUint32(0,false)!==0x4c4d4231)throw Error('Formato de lote inválido');const w=d.getUint32(4,true),h=d.getUint32(8,true),n=d.getUint32(12,true),at=d.getBigUint64(16,true);if(w<1||h<1||w>480||h>480||n!==count||at!==BigInt(first)||buffer.byteLength!==32+w*h*3*n)throw Error('Geometría de lote inválida');return {w,h,n,hits:d.getUint32(24,true),opens:d.getUint32(28,true),pixels:new Uint8Array(buffer,32)}}
+function paintBatch(b,i){const c=$('proof');if(c.width!==b.w||c.height!==b.h){c.width=b.w;c.height=b.h}const ctx=c.getContext('2d'),im=ctx.createImageData(b.w,b.h);for(let p=0,j=i*b.w*b.h*3;p<im.data.length;p+=4,j+=3){im.data[p]=b.pixels[j];im.data[p+1]=b.pixels[j+1];im.data[p+2]=b.pixels[j+2];im.data[p+3]=255}ctx.putImageData(im,0,0)}
+function stopPlayback(){playEpoch++;playing=false;$('play').disabled=false;$('pause').disabled=true}
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function play(){if(playing||busy||closed||!state)return;playing=true;const epoch=++playEpoch;$('play').disabled=true;$('pause').disabled=false;invalidate();
+ let frame=integer('frame'),stamp=state.status,alive=()=>playing&&epoch===playEpoch&&!document.hidden;
+ const active=()=>epoch===playEpoch;
+ try{
+  while(alive()&&frame<state.frames){
+   const count=Math.min(8,state.frames-frame);say('Preparando cuadros '+frame+'–'+(frame+count-1));
+   const buffer=await rpc({method:'preview_batch',revision:stamp.revision,document_sha256:stamp.document_sha256,start:frame,count},true);
+   if(!alive())break;const b=batchDecode(buffer,frame,count);const anchor=performance.now();
+   for(let i=0;i<count&&alive();i++){await delay(Math.max(0,anchor+i*1000/30-performance.now()));if(!alive())break;paintBatch(b,i);$('frame').value=frame+i;say('Monitor · '+(frame+i)+' · caché '+b.hits+'/'+count+' · sin audio');}
+   if(alive())frame+=count;
+  }
+ }catch(e){if(active())say(e.message)}finally{if(active())stopPlayback()}
+}
+$('play').onclick=()=>{if(!state||closed)return;play().catch(e=>{stopPlayback();say(e.message)})};
+$('pause').onclick=()=>{stopPlayback();say('Monitor pausado; el lote en curso puede terminar en el motor')};
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&playing)stopPlayback()});
+
 $('show').onclick=()=>work(async()=>{const frame=integer('frame');if(frame>=state.frames)throw Error('Fuera de secuencia');say('Generando cuadro nativo…');ppm(await rpc({method:'proof',revision:state.status.revision,document_sha256:state.status.document_sha256,frame},true));say('Cuadro nativo · '+frame)});
 $('close').onclick=()=>work(async()=>{await rpc({method:'close'});closed=true;say('Sesión cerrada');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)});
 if(!/^[0-9a-f]{64}$/i.test(token)){say('Abre el enlace de sesión impreso por el motor Rust.');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)}else work(refresh);

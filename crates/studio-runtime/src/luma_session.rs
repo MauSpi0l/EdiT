@@ -11,7 +11,7 @@ const HEAD_LIMIT:usize=8192;
 const BODY_LIMIT:usize=65536;
 #[derive(Deserialize)]
 #[serde(tag="method",rename_all="snake_case",deny_unknown_fields)]
-enum Rpc{View{},Preview{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},Close{}}
+enum Rpc{View{},Preview{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},Close{}}
 struct Http{method:String,path:String,headers:BTreeMap<String,String>,body:Vec<u8>}
 fn read_http(r:&mut impl BufRead)->Result<Http>{
  let mut head=vec![];
@@ -62,18 +62,19 @@ fn proof(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Vec<u8>>{
  if fs::metadata(&path)?.len()>2*MIB{return Err(err("Proof exceeds byte limit"))}
  Ok(fs::read(path)?)
 }
-fn dispatch(j:&Path,req:Rpc)->Result<(Vec<u8>,&'static str,bool)>{
+fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch)->Result<(Vec<u8>,&'static str,bool)>{
  let value=match req{
  Rpc::View{}=>public_view(j)?,
  Rpc::Preview{request}=>serde_json::to_value(commands::preview(j,&request)?)?,
- Rpc::Commit{request}=>serde_json::to_value(commands::commit(j,request)?)?,
+ Rpc::Commit{request}=>{let receipt=commands::commit(j,request)?;batch.clear();serde_json::to_value(receipt)?},
  Rpc::Proof{revision,document_sha256,frame}=>return Ok((proof(j,revision,&document_sha256,frame)?,"application/octet-stream",false)),
+ Rpc::PreviewBatch{revision,document_sha256,start,count}=>return Ok((batch.render(j,revision,&document_sha256,start,count)?,"application/octet-stream",false)),
  Rpc::Close{}=>return Ok((b"{\"closed\":true}".to_vec(),"application/json",true))
  };
  let bytes=serde_json::to_vec(&value)?;if bytes.len()>4*MIB as usize{return Err(err("Response limit"))}
  Ok((bytes,"application/json",false))
 }
-fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str)->Result<bool>{
+fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_preview::Batch)->Result<bool>{
  s.set_read_timeout(Some(Duration::from_secs(5)))?;s.set_write_timeout(Some(Duration::from_secs(5)))?;
  let h=match read_http(&mut BufReader::new(&mut *s)){Ok(h)=>h,Err(_)=>{reply(s,"400 Bad Request","text/plain",b"Invalid request")?;return Ok(false)}};
  if h.headers.get("host").map(String::as_str)!=Some(host){reply(s,"403 Forbidden","text/plain",b"Host rejected")?;return Ok(false)}
@@ -85,7 +86,7 @@ fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str)->Result<bool>{
  if h.path!="/rpc"||h.headers.get("origin").map(String::as_str)!=Some(origin.as_str())||!token_ok(token,h.headers.get("x-luma-token"))||h.headers.get("content-type").map(String::as_str)!=Some("application/json"){
    reply(s,"403 Forbidden","text/plain",b"Session credentials rejected")?;return Ok(false)
  }
- match serde_json::from_slice::<Rpc>(&h.body).map_err(|e|->Box<dyn std::error::Error+Send+Sync>{Box::new(e)}).and_then(|req|dispatch(j,req)){
+ match serde_json::from_slice::<Rpc>(&h.body).map_err(|e|->Box<dyn std::error::Error+Send+Sync>{Box::new(e)}).and_then(|req|dispatch(j,req,batch)){
  Ok((body,mime,close))=>{reply(s,"200 OK",mime,&body)?;Ok(close)},
  Err(e)=>{let mut msg=e.to_string();if msg.len()>8192{msg=msg.chars().take(2000).collect()}reply(s,"409 Conflict","application/json",&serde_json::to_vec(&json!({"error":msg}))?)?;Ok(false)}
  }
@@ -93,10 +94,10 @@ fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str)->Result<bool>{
 pub fn serve(listener:TcpListener,journal:&Path,token:&str)->Result<()>{
  if token.len()!=64||!token.bytes().all(|b|b.is_ascii_hexdigit())||!listener.local_addr()?.ip().is_loopback(){return Err(err("Loopback listener and fresh 256-bit hex token required"))}
  let journal=fs::canonicalize(journal)?;commands::status(&journal)?;
- let host=listener.local_addr()?.to_string();
+ let host=listener.local_addr()?.to_string();let mut batch=super::luma_preview::Batch::default();
  for incoming in listener.incoming(){
    let mut s=incoming?;if !s.peer_addr()?.ip().is_loopback(){continue}
-   if matches!(handle(&mut s,&journal,&host,token),Ok(true)){break}
+   if matches!(handle(&mut s,&journal,&host,token,&mut batch),Ok(true)){break}
  }
  Ok(())
 }

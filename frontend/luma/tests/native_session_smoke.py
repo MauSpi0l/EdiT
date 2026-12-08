@@ -35,6 +35,10 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     page.locator('#frame').fill('15');page.locator('#show').click();expect(page.locator('#status')).to_contain_text('Cuadro nativo · 15',timeout=90000)
     rgb=page.locator('#proof').evaluate("c=>Array.from(c.getContext('2d').getImageData(c.width/2|0,c.height/2|0,1,1).data)")
     assert rgb[0]>180 and rgb[1]<50 and rgb[2]<50,rgb
+    page.locator('#frame').fill('56');page.locator('#play').click()
+    expect(page.locator('#status')).to_contain_text('Monitor · 59',timeout=120000)
+    expect(page.locator('#play')).to_be_enabled(timeout=15000)
+    assert page.locator('#frame').input_value()=='59'
     (root/'preview').mkdir(exist_ok=True);page.screenshot(path=str(root/'preview/native-session.png'))
     page.locator('#undo').click();expect(page.locator('#status')).to_contain_text('revisión 2',timeout=15000);assert page.locator('.clip').count()==1
     page.locator('#close').click();expect(page.locator('#status')).to_contain_text('Sesión cerrada',timeout=15000);assert not errors,errors
