@@ -52,3 +52,5 @@ Real audible comparison of actual journal mix, matched RMS and shared peak headr
 
 ## PR-012 B candidate
 Explicit native handoff, audit, actual native journal/WAV/MP4 delivery for a bounded browser sequence, raw dialogue option. Keep accepted index 18/40 (45%) pending CI and integrated workflow acceptance; this is not general interchange with external NLEs. No new runtime dependencies; external FFmpeg retained.
+
+PR-012 C candidate: native journal session with revision-aware preflight/commit, undo/redo, read-only track projection and native frame proof, restricted loopback RPC. Separate native control surface, not general Studio parity or continuous A/V. No score change until accepted and broad workflow evidence.

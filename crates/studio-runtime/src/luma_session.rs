@@ -1,0 +1,115 @@
+//! Local native journal session. The caller chooses exactly one journal and
+//! provides a fresh 256-bit token. No arbitrary paths, shell, CORS or remote bind.
+#![forbid(unsafe_code)]
+use super::*;
+use std::{collections::BTreeMap,io::{BufRead,BufReader},net::{TcpListener,TcpStream}};
+use douno_core::project_v2::{Role,Source};
+const HTML:&str=include_str!("../../../frontend/luma/studio/native-session/index.html");
+const JS:&str=include_str!("../../../frontend/luma/studio/native-session/app.js");
+const CSS:&str=include_str!("../../../frontend/luma/studio/native-session/style.css");
+const HEAD_LIMIT:usize=8192;
+const BODY_LIMIT:usize=65536;
+#[derive(Deserialize)]
+#[serde(tag="method",rename_all="snake_case",deny_unknown_fields)]
+enum Rpc{View,Preview{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},Close}
+struct Http{method:String,path:String,headers:BTreeMap<String,String>,body:Vec<u8>}
+fn read_http(r:&mut impl BufRead)->Result<Http>{
+ let mut head=vec![];
+ while head.len()<HEAD_LIMIT{
+  let mut b=[0];r.read_exact(&mut b)?;head.push(b[0]);
+  if head.ends_with(b"\r\n\r\n"){break}
+ }
+ if !head.ends_with(b"\r\n\r\n"){return Err(err("Header limit"))}
+ let raw=std::str::from_utf8(&head)?;let mut lines=raw[..raw.len()-4].split("\r\n");
+ let mut first=lines.next().ok_or("Missing request")?.split(' ');
+ let method=first.next().ok_or("Missing method")?.to_string();let path=first.next().ok_or("Missing path")?.to_string();
+ if first.next()!=Some("HTTP/1.1")||first.next().is_some()||!matches!(method.as_str(),"GET"|"POST"){return Err(err("Unsupported request"))}
+ let mut headers=BTreeMap::new();
+ for line in lines{
+  let (k,v)=line.split_once(':').ok_or("Invalid header")?;
+  if k.is_empty()||!k.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')||v.bytes().any(|b|b<32&&b!=9||b==127)||headers.insert(k.to_ascii_lowercase(),v.trim().to_owned()).is_some(){return Err(err("Invalid or duplicate header"))}
+ }
+ if headers.contains_key("transfer-encoding")||headers.contains_key("expect"){return Err(err("Unsupported request framing"))}
+ let len=headers.get("content-length").map(|v|v.parse::<usize>()).transpose()?.unwrap_or(0);
+ if len>BODY_LIMIT||(method=="GET"&&len!=0)||(method=="POST"&&!headers.contains_key("content-length")){return Err(err("Body limit/framing"))}
+ let mut body=vec![0;len];r.read_exact(&mut body)?;Ok(Http{method,path,headers,body})
+}
+fn token_ok(expected:&str,provided:Option<&String>)->bool{
+ let Some(p)=provided else{return false};if p.len()!=expected.len(){return false}
+ p.bytes().zip(expected.bytes()).fold(0u8,|x,(a,b)|x|(a^b))==0
+}
+fn reply(s:&mut impl Write,status:&str,mime:&str,body:&[u8])->Result<()>{
+ write!(s,"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\r\n",body.len())?;
+ s.write_all(body)?;s.flush()?;Ok(())
+}
+fn public_view(j:&Path)->Result<Value>{
+ let v=commands::view(j)?;let seq=&v.document.sequence;
+ let tracks:Vec<_>=seq.tracks.iter().map(|t|{
+  let items:Vec<_>=t.items.iter().map(|i|{
+    let name=match &i.source{Source::Media(id)|Source::Loop(id)=>seq.assets.get(id).and_then(|a|Path::new(&a.path).file_name()).map(|s|s.to_string_lossy().into_owned()).unwrap_or_default(),Source::Composition(id)=>seq.compositions.get(id).map(|c|c.text.clone()).unwrap_or_default()};
+    json!({"id":i.id,"name":name,"start":i.timeline.start.ticks,"end":i.timeline.end_exclusive.ticks,"source_start":i.source_range.start.ticks,"locked":i.locked,"linked_group":i.linked_group})
+  }).collect();json!({"id":t.id,"role":t.role,"items":items})
+ }).collect();
+ Ok(json!({"status":v.status,"frames":seq.frames,"profile":seq.profile,"tracks":tracks,"editable_video":seq.tracks.iter().any(|t|t.role==Role::Video)}))
+}
+fn proof(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Vec<u8>>{
+ let before=commands::status(j)?;
+ if before.revision!=rev||before.document_sha256!=digest{return Err(err("Stale proof request; reload"))}
+ let tmp=Temp::new(&env::temp_dir())?;let path=tmp.0.join("proof.ppm");
+ let rep=sequence::proof(j,frame,480,&path,&Runner::default())?;
+ let after=commands::status(j)?;
+ if after.revision!=rev||after.document_sha256!=digest||rep["revision"].as_u64()!=Some(rev)||rep["document_sha256"].as_str()!=Some(digest){return Err(err("Journal changed during proof"))}
+ if fs::metadata(&path)?.len()>2*MIB{return Err(err("Proof exceeds byte limit"))}
+ Ok(fs::read(path)?)
+}
+fn dispatch(j:&Path,req:Rpc)->Result<(Vec<u8>,&'static str,bool)>{
+ let value=match req{
+ Rpc::View=>public_view(j)?,
+ Rpc::Preview{request}=>serde_json::to_value(commands::preview(j,&request)?)?,
+ Rpc::Commit{request}=>serde_json::to_value(commands::commit(j,request)?)?,
+ Rpc::Proof{revision,document_sha256,frame}=>return Ok((proof(j,revision,&document_sha256,frame)?,"application/octet-stream",false)),
+ Rpc::Close=>return Ok((b"{\"closed\":true}".to_vec(),"application/json",true))
+ };
+ let bytes=serde_json::to_vec(&value)?;if bytes.len()>4*MIB as usize{return Err(err("Response limit"))}
+ Ok((bytes,"application/json",false))
+}
+fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str)->Result<bool>{
+ s.set_read_timeout(Some(Duration::from_secs(5)))?;s.set_write_timeout(Some(Duration::from_secs(5)))?;
+ let h=match read_http(&mut BufReader::new(&mut *s)){Ok(h)=>h,Err(_)=>{reply(s,"400 Bad Request","text/plain",b"Invalid request")?;return Ok(false)}};
+ if h.headers.get("host").map(String::as_str)!=Some(host){reply(s,"403 Forbidden","text/plain",b"Host rejected")?;return Ok(false)}
+ if h.method=="GET"{
+  let (mime,body)=match h.path.as_str(){"/"=>("text/html; charset=utf-8",HTML),"/app.js"=>("text/javascript; charset=utf-8",JS),"/style.css"=>("text/css; charset=utf-8",CSS),_=>{reply(s,"404 Not Found","text/plain",b"Not found")?;return Ok(false)}};
+  reply(s,"200 OK",mime,body.as_bytes())?;return Ok(false)
+ }
+ let origin=format!("http://{host}");
+ if h.path!="/rpc"||h.headers.get("origin").map(String::as_str)!=Some(origin.as_str())||!token_ok(token,h.headers.get("x-luma-token"))||h.headers.get("content-type").map(String::as_str)!=Some("application/json"){
+   reply(s,"403 Forbidden","text/plain",b"Session credentials rejected")?;return Ok(false)
+ }
+ match serde_json::from_slice::<Rpc>(&h.body).map_err(|e|->Box<dyn std::error::Error+Send+Sync>{Box::new(e)}).and_then(|req|dispatch(j,req)){
+ Ok((body,mime,close))=>{reply(s,"200 OK",mime,&body)?;Ok(close)},
+ Err(e)=>{let mut msg=e.to_string();if msg.len()>8192{msg=msg.chars().take(2000).collect()}reply(s,"409 Conflict","application/json",&serde_json::to_vec(&json!({"error":msg}))?)?;Ok(false)}
+ }
+}
+pub fn serve(listener:TcpListener,journal:&Path,token:&str)->Result<()>{
+ if token.len()!=64||!token.bytes().all(|b|b.is_ascii_hexdigit())||!listener.local_addr()?.ip().is_loopback(){return Err(err("Loopback listener and fresh 256-bit hex token required"))}
+ let journal=fs::canonicalize(journal)?;commands::status(&journal)?;
+ let host=listener.local_addr()?.to_string();
+ for incoming in listener.incoming(){
+   let mut s=incoming?;if !s.peer_addr()?.ip().is_loopback(){continue}
+   if matches!(handle(&mut s,&journal,&host,token),Ok(true)){break}
+ }
+ Ok(())
+}
+pub fn launch(journal:&Path)->Result<()>{
+ let token=env::var("DOUNO_LUMA_TOKEN").map_err(|_|err("Use Start-NativeSession.ps1 to generate a fresh token"))?;
+ if token.len()!=64||!token.bytes().all(|b|b.is_ascii_hexdigit()){return Err(err("Invalid session token"))}
+ commands::status(journal)?;let listener=TcpListener::bind(("127.0.0.1",0))?;
+ // Correct canonical path; the fragment never reaches the HTTP server.
+ println!("Open http://{}/#{} in your browser. Ctrl+C stops the session.",listener.local_addr()?,token);
+ serve(listener,journal,&token)
+}
+#[cfg(test)]mod tests{
+ use super::*;use std::io::Cursor;
+ #[test]fn strict_http_framing(){let h=read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:123\r\nContent-Length: 2\r\n\r\n{}")).unwrap();assert_eq!(h.body,b"{}");assert!(read_http(&mut Cursor::new(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nContent-Length: 65537\r\n\r\n")).is_err());}
+ #[test]fn token_and_rpc_are_restricted(){assert!(token_ok("abcd",Some(&"abcd".into())));assert!(!token_ok("abcd",Some(&"abce".into())));assert!(serde_json::from_str::<Rpc>(r#"{"method":"view","path":"C:/secret"}"#).is_err());assert!(serde_json::from_str::<Rpc>(r#"{"method":"shell"}"#).is_err());}
+}
