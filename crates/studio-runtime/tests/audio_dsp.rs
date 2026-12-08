@@ -26,7 +26,7 @@ struct Scratch(PathBuf);impl Drop for Scratch{fn drop(&mut self){let _=fs::remov
  let part=p.0.join("part.raw");let b=audio_graph::render_dsp_checkpointed(&path,&part,132000,8000,&r,&d,&cache).unwrap();assert_eq!(b.dsp_checkpoints.unwrap().restored_frames,131072);assert_eq!(b.dsp.unwrap().preroll_frames,928);assert_eq!(fs::read(part).unwrap(),fs::read(full).unwrap()[132000*8..]);
  m["tracks"][0]["clips"][1]["gain_end"]=json!(0.5);save(&m);
  let edit=p.0.join("edit.raw");let c=audio_graph::render_dsp_checkpointed(&path,&edit,132000,8000,&r,&d,&cache).unwrap();assert_eq!(c.dsp_checkpoints.unwrap().restored_frames,65536);
- let reference=p.0.join("ref.raw");audio_graph::render_dsp(&path,&reference,132000,8000,&r,&d).unwrap();assert_eq!(fs::read(edit).unwrap(),fs::read(reference).unwrap());
+ let reference=p.0.join("ref.raw");audio_graph::render_dsp(&path,&reference,132000,8000,&r,&d).unwrap();assert_eq!(fs::read(edit).unwrap(),fs::read(&reference).unwrap());
  for e in fs::read_dir(&cache).unwrap(){let e=e.unwrap();if e.path().extension().and_then(|x|x.to_str())==Some("bin"){let mut b=fs::read(e.path()).unwrap();let n=b.len();b[n-1]^=1;fs::write(e.path(),b).unwrap();}}
- let recovered=p.0.join("recover.raw");let c=audio_graph::render_dsp_checkpointed(&path,&recovered,132000,8000,&r,&d,&cache).unwrap();assert_eq!(c.dsp_checkpoints.unwrap().restored_frames,0);assert_eq!(fs::read(recovered).unwrap(),fs::read(reference).unwrap());
+ let recovered=p.0.join("recover.raw");let c=audio_graph::render_dsp_checkpointed(&path,&recovered,132000,8000,&r,&d,&cache).unwrap();assert_eq!(c.dsp_checkpoints.unwrap().restored_frames,0);assert_eq!(fs::read(recovered).unwrap(),fs::read(&reference).unwrap());
 }

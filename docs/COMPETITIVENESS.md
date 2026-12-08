@@ -43,3 +43,6 @@ Master EQ, compressor, limiter, GUI/profile integration and WAV/MP4 processing a
 
 ## PR-011 F candidate
 Local spectral analysis, evidence-bounded recommendations, real matched comparison, explicit UI approval and persistent DSP prefix recovery. No additional score until predecessor and candidate CI plus user workflow acceptance. 17/40 accepted baseline at creation, 18/40 conditional DSP goal; 15 internal crates, 8 direct external, 401/416 external lock entries unchanged. No external implementation imported. No quality or speed superiority claim.
+
+## Accepted D R3 / E R2
+Both four-job workflows succeeded and PRs #16/#17 merged with trees identical to tested heads. Audio 3/4, total 18/40 (45%), 18/29 (62.1% of estimated FilmCraft index). F4 is not accepted: E0382 in checkpoint integration test on both OS. No score change for F until accepted; no physical or subjective performance evidence.
