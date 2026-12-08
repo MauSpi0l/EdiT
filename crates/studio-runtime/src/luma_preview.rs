@@ -18,7 +18,9 @@ fn verified(j:&Path,rev:u64,digest:&str)->Result<u64>{
  if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale preview revision"))}
  if doc.sequence.profile.fps!=douno_core::Rational::FPS_30{return Err(err("Preview requires 30 fps"))}
  if fingerprint(&original)?!=doc.dependencies_sha256{return Err(err("Preview source dependencies changed"))}
- Ok(doc.sequence.frames.try_into()?)
+ let frames:u64=doc.sequence.frames.try_into()?;
+ if !(1..=MAX_FRAMES).contains(&frames){return Err(err("Preview duration exceeds native limit"))}
+ Ok(frames)
 }
 impl Batch{
  pub fn clear(&mut self){self.worker.clear();self.frames.clear();self.bytes=0;self.key=None;}
