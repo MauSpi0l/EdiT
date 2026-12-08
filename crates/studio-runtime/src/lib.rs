@@ -108,13 +108,14 @@ fn features(r:&Runner,music:&str)->Result<(Vec<f64>,Vec<u64>)>{
  let identity=hash(Path::new(music))?;let raw=t.0.join("analysis.raw");
  r.ff(ss(&["-i",music,"-vn","-ac","1","-ar","48000","-t","1800","-f","f32le",&strpath(&raw)?]),None,false)?;
  if fs::metadata(&raw)?.len()>48000*1800*4{return Err(err("PCM analysis budget exceeded"))}
- let mut reader=BufReader::new(File::open(raw)?);let mut pcm=Vec::new();let mut buf=[0u8;4];
- loop{r.check()?;if reader.read(&mut buf[..1])?==0{break}reader.read_exact(&mut buf[1..])?;let x=f32::from_le_bytes(buf);if !x.is_finite(){return Err(err("Invalid PCM"))}pcm.push(x);}
+ let bytes=fs::metadata(&raw)?.len();if bytes%4!=0{return Err(err("Partial PCM"))}
+ let mut reader=BufReader::new(File::open(raw)?);let mut pcm=Vec::new();pcm.try_reserve_exact((bytes/4) as usize)?;let mut buf=[0u8;65536];let mut remaining=bytes;
+ while remaining>0{r.check()?;let n=remaining.min(buf.len() as u64) as usize;reader.read_exact(&mut buf[..n])?;for b in buf[..n].chunks_exact(4){let x=f32::from_le_bytes(b.try_into()?);if !x.is_finite(){return Err(err("Invalid PCM"))}pcm.push(x);}remaining-=n as u64;}if reader.read(&mut buf[..1])?!=0{return Err(err("PCM grew during analysis"))}
  let map=douno_audio_analysis::analyze_adaptive(&pcm,identity.clone());r.check()?;
  if hash(Path::new(music))?!=identity{return Err(err("Music changed during analysis"))}
  let mut e:Vec<f64>=pcm.chunks(2400).map(|w|(w.iter().map(|x|(*x as f64).powi(2)).sum::<f64>()/w.len() as f64).sqrt()).collect();
  if !e.is_empty(){let mut sorted=e.clone();sorted.sort_by(f64::total_cmp);let peak=sorted[(sorted.len()-1)*9/10].max(0.001);for x in &mut e{*x=(*x/peak).min(1.);}}
- let mut accents:Vec<u64>=map.beats.iter().filter(|b|b.confidence>=0.35).map(|b|(b.sample+800)/1600).collect();accents.sort_unstable();accents.dedup();Ok((e,accents))
+ let mut accents:Vec<u64>=douno_audio_analysis::editorial::candidates(&map).into_iter().filter(|c|c.rhythm>=0.35 && c.accent>=0.35).map(|c|(c.sample+800)/1600).collect();accents.sort_unstable();accents.dedup();Ok((e,accents))
 }
 
 pub fn plan(r:&Runner,paths:&[PathBuf],music:&str,style:&str,title:&str,protect:bool)->Result<Project>{plan_mode(r,paths,music,style,title,protect,false)}
