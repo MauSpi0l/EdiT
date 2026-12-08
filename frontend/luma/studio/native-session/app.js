@@ -20,7 +20,7 @@ document.addEventListener('keydown',e=>{if(closed||!state||e.target.matches('inp
 function resize(id,property,target,sign,min,max){const el=$(id),parent=$(target),axis=id==='bottomSplit'?'clientY':'clientX';let drag=null;function apply(n){parent.style.setProperty(property,Math.max(min,Math.min(max,n))+'px')}function current(){return parseFloat(getComputedStyle(parent).getPropertyValue(property))||min}el.addEventListener('pointerdown',e=>{if(e.button!==0)return;let n=id==='bottomSplit'?$('upper').getBoundingClientRect().height:current();drag={at:e[axis],size:n};el.setPointerCapture(e.pointerId)});el.addEventListener('pointermove',e=>{if(drag)apply(drag.size+(e[axis]-drag.at)*sign)});for(const event of ['pointerup','pointercancel','lostpointercapture'])el.addEventListener(event,()=>drag=null);el.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key))return;e.preventDefault();apply((id==='bottomSplit'?$('upper').getBoundingClientRect().height:current())+(['ArrowLeft','ArrowUp'].includes(e.key)?-12:12)*sign)})}
 resize('leftSplit','--left','upper',1,160,380);resize('rightSplit','--right','upper',-1,240,420);resize('bottomSplit','--upper','workspace',1,190,620);
 
-async function refresh(){state=await rpc({method:'view'});invalidate();draw();say('Journal conectado · revisión '+state.status.revision+' · '+(state.preview_provider==='verified_h264_proxy'?'Proxy H.264':'Original'))}
+async function refresh(){state=await rpc({method:'view'});invalidate();draw();say('Journal conectado · revisión '+state.status.revision+' · '+(state.preview_provider==='verified_h264_proxy_d3d11va'?'Proxy H.264 · D3D11VA (experimental)':state.preview_provider==='verified_h264_proxy'?'Proxy H.264':'Original'))}
 async function work(fn){if(busy||closed||playing)return;busy=true;try{await fn()}catch(e){invalidate();say(e.message)}finally{busy=false}}
 function integer(id){const n=Number($(id).value);if(!Number.isSafeInteger(n)||n<0)throw Error('Fotograma inválido');return n}
 function req(change){return {expected_revision:state.status.revision,request_id:crypto.randomUUID(),change}}
@@ -72,7 +72,8 @@ async function playAv(){
  const epoch=++playEpoch,controller=new AbortController(),ctx=new AudioContext({latencyHint:'interactive'});
  audioContext=ctx;playAbort=controller;playing=true;invalidate();$('play').disabled=true;$('playAv').disabled=true;$('pause').disabled=false;
  const alive=()=>playing&&epoch===playEpoch&&!document.hidden,active=()=>epoch===playEpoch;
- let endTime=0,dropped=0,stalls=0;const timings=[];
+ let endTime=0,dropped=0,stalls=0,rebufferMs=0,presented=0,firstPaint=null,maxLogicalLatenessMs=0;const timings=[],started=performance.now(),initialFrame=frame;delete $('perf').dataset.metrics;
+ const display=(b,i,at,anchor)=>{paintBatch(b,i);setMonitorFrame(at);presented++;if(firstPaint===null)firstPaint=performance.now();maxLogicalLatenessMs=Math.max(maxLogicalLatenessMs,Math.max(0,(ctx.currentTime-anchor-i/30)*1000));};
  const fetchBatch=first=>{const count=Math.min(8,state.frames-first),t=performance.now();return rpc({method:'av_batch',revision:stamp.revision,document_sha256:stamp.document_sha256,start:first,count,mix},true,controller.signal).then(buffer=>({b:avDecode(buffer,first,count,ctx),ms:performance.now()-t})).catch(error=>({error}))};
  try{
   await ctx.resume();if(!alive())return;if(ctx.state!=='running')throw Error('Reloj de audio no disponible');
@@ -81,19 +82,20 @@ async function playAv(){
    say('Preparando A/V desde '+frame);const result=await pending;if(!alive())break;if(result.error)throw result.error;
    const b=result.b,next=frame+b.n;timings.push(result.ms);if(timings.length>128)timings.shift();const sorted=[...timings].sort((a,b)=>a-b);$('perf').textContent='Preparación '+result.ms.toFixed(1)+' ms · p95 '+sorted[Math.ceil(sorted.length*.95)-1].toFixed(1)+' ms · '+timings.length+' lotes';pending=next<state.frames?fetchBatch(next):null;
    const now=ctx.currentTime;if(endTime&&endTime<now+.015)stalls++;
-   const anchor=endTime>=now+.015?endTime:now+.05;endTime=anchor+b.n/30;
+   const anchor=endTime>=now+.015?endTime:now+.05;if(endTime)rebufferMs+=Math.max(0,anchor-endTime)*1000;endTime=anchor+b.n/30;
    const node=ctx.createBufferSource();node.buffer=b.audio;node.connect(ctx.destination);audioNodes.add(node);node.onended=()=>{audioNodes.delete(node);node.disconnect()};node.start(anchor);
    let shown=-1;
    while(alive()&&ctx.currentTime<endTime){
     if(ctx.state!=='running')throw Error('Reloj de audio suspendido');
     const i=Math.min(b.n-1,Math.floor((ctx.currentTime-anchor)*30));
-    if(i>=0&&i>shown){dropped+=Math.max(0,i-shown-1);shown=i;paintBatch(b,i);setMonitorFrame(frame+i);say('A/V · '+(frame+i)+' · pico '+b.peak.toFixed(3)+' · saltos '+dropped+' · pausas '+stalls)}
+    if(i>=0&&i>shown){dropped+=Math.max(0,i-shown-1);shown=i;display(b,i,frame+i,anchor);say('A/V · '+(frame+i)+' · pico '+b.peak.toFixed(3)+' · saltos '+dropped+' · pausas '+stalls)}
     if(shown===b.n-1)break;await delay(5);
    }
-   if(alive()&&shown<b.n-1){dropped+=b.n-1-shown;paintBatch(b,b.n-1);setMonitorFrame(next-1);say('A/V · '+(next-1)+' · pico '+b.peak.toFixed(3)+' · saltos '+dropped+' · pausas '+stalls)}
+   if(alive()&&shown<b.n-1){dropped+=Math.max(0,b.n-2-shown);display(b,b.n-1,next-1,anchor);say('A/V · '+(next-1)+' · pico '+b.peak.toFixed(3)+' · saltos '+dropped+' · pausas '+stalls)}
    frame=next;
   }
   while(alive()&&ctx.currentTime<endTime){if(ctx.state!=='running')throw Error('Reloj de audio suspendido');await delay(5)}
+  if(alive()&&firstPaint!==null){const elapsed=Math.max(1,performance.now()-firstPaint),metrics={scope:'logical_canvas_updates_not_physical',first_frame_ms:firstPaint-started,elapsed_ms:elapsed,requested_frames:frame-initialFrame,presented_frames:presented,dropped_frames:dropped,rebuffer_events:stalls,rebuffer_ms:rebufferMs,effective_canvas_fps:presented*1000/elapsed,max_logical_lateness_ms:maxLogicalLatenessMs};$('perf').dataset.metrics=JSON.stringify(metrics);$('perf').textContent+=' · '+metrics.effective_canvas_fps.toFixed(1)+' FPS lógicos · '+dropped+' saltos · '+rebufferMs.toFixed(0)+' ms buffer';}
  }catch(e){if(active())say(e.message)}finally{if(active())stopPlayback()}
 }
 $('playAv').onclick=()=>playAv().catch(e=>{stopPlayback();say(e.message)});

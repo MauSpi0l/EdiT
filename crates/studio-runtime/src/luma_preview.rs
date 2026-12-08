@@ -24,7 +24,7 @@ pub(crate) fn verified(j:&Path,rev:u64,digest:&str)->Result<u64>{
 }
 impl Batch{
  pub(crate) fn with_proxies(proxies:Option<Arc<luma_proxy::Set>>)->Self{Self{proxies,..Default::default()}}
- pub(crate) fn provider(&self)->&'static str{if self.proxies.is_some(){"verified_h264_proxy"}else{"original"}}
+ pub(crate) fn provider(&self)->&'static str{match &self.proxies{Some(p) if p.hardware()=>"verified_h264_proxy_d3d11va",Some(_)=>"verified_h264_proxy",None=>"original"}}
  pub(crate) fn check_proxies(&self)->Result<()>{if let Some(p)=&self.proxies{p.check()?}Ok(())}
  pub fn clear(&mut self){self.worker.clear();self.frames.clear();self.bytes=0;self.key=None;}
  fn get(&mut self,frame:u64)->Option<(u32,u32,Vec<u8>)>{

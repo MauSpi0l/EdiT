@@ -38,7 +38,7 @@ pub fn verify(source:&Path,dir:&Path,r:&Runner)->Result<Receipt>{
  if rec.schema!=1||!side_ok(rec.side)||rec.codec!="h264_intra_video_only"||rec.range!="tv"||hash(source)?!=rec.source_sha256||hash(&video)?!=rec.proxy_sha256{return Err(err("Proxy identity mismatch"))}
  let (w,h,n,_,_)=inspect_proxy_source(source,r)?;let (pw,ph,pn,range,intra)=inspect_proxy_source(&video,r)?;
  let info=r.probe(&video,false)?;let v=stream(&info,"video")?;
- if !intra||(w,h,n)!=(rec.source_width,rec.source_height,rec.frames)||(pw,ph,pn)!=(rec.proxy_width,rec.proxy_height,rec.frames)||(pw,ph)!=dimensions(w,h,rec.side)||range!="tv"||v["codec_name"]!="h264"||info["streams"].as_array().is_none_or(|a|a.len()!=1)||hash(source)?!=rec.source_sha256||hash(&video)?!=rec.proxy_sha256{return Err(err("Proxy correspondence failed"))}
+ if !intra||(w,h,n)!=(rec.source_width,rec.source_height,rec.frames)||(pw,ph,pn)!=(rec.proxy_width,rec.proxy_height,rec.frames)||(pw,ph)!=dimensions(w,h,rec.side)||range!="tv"||v["codec_name"]!="h264"||v["pix_fmt"]!="yuv420p"||info["streams"].as_array().is_none_or(|a|a.len()!=1)||hash(source)?!=rec.source_sha256||hash(&video)?!=rec.proxy_sha256{return Err(err("Proxy correspondence failed"))}
  Ok(rec)
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn dimensions_never_upscale(){assert_eq!(dimensions(3840,2160,960),(960,540));assert_eq!(dimensions(90,160,480),(90,160));assert_eq!(dimensions(2160,3840,720),(404,720));}}
@@ -46,7 +46,7 @@ pub fn verify(source:&Path,dir:&Path,r:&Runner)->Result<Receipt>{
 // Explicit session binding: all original video sources must have a verified
 // proxy in ROOT/<original SHA256>/ . Never used by reference or delivery.
 #[derive(Clone,PartialEq,Eq)]
-pub(crate) struct Set{entries:std::collections::BTreeMap<String,(PathBuf,Receipt)>}
+pub(crate) struct Set{hardware:bool,entries:std::collections::BTreeMap<String,(PathBuf,Receipt)>}
 impl Set{
  pub(crate) fn open(j:&Path,root:&Path,r:&Runner)->Result<Self>{
   let (doc,original,_)=commands::render_snapshot(j)?;
@@ -59,8 +59,10 @@ impl Set{
    entries.insert(shot.sha256.clone(),(fs::canonicalize(dir.join("proxy.mp4"))?,rec));
   }
   if entries.is_empty(){return Err(err("No proxy sources"))}
-  Ok(Self{entries})
+  Ok(Self{hardware:false,entries})
  }
+ pub(crate) fn enable_hardware(mut self)->Result<Self>{if !cfg!(windows){return Err(err("D3D11VA is Windows only"))}self.hardware=true;Ok(self)}
+ pub(crate) fn hardware(&self)->bool{self.hardware}
  pub(crate) fn check(&self)->Result<()>{
   for (path,rec) in self.entries.values(){if !regular(path)||hash(path)?!=rec.proxy_sha256{return Err(err("Attached proxy changed; restart session"))}}
   Ok(())

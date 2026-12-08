@@ -108,10 +108,12 @@ pub fn serve(listener:TcpListener,journal:&Path,token:&str)->Result<()>{serve_in
  Ok(())
 }
 pub fn launch(journal:&Path)->Result<()>{launch_mode(journal,None)}
- pub fn launch_mode(journal:&Path,root:Option<&Path>)->Result<()>{
+ pub fn launch_mode(journal:&Path,root:Option<&Path>)->Result<()>{launch_config(journal,root,false)}
+ pub fn launch_hardware(journal:&Path,root:&Path)->Result<()>{launch_config(journal,Some(root),true)}
+ fn launch_config(journal:&Path,root:Option<&Path>,hardware:bool)->Result<()>{
  let token=env::var("DOUNO_LUMA_TOKEN").map_err(|_|err("Use Start-NativeSession.ps1 to generate a fresh token"))?;
  if token.len()!=64||!token.bytes().all(|b|b.is_ascii_hexdigit()){return Err(err("Invalid session token"))}
- commands::status(journal)?;let proxies=root.map(|p|luma_proxy::Set::open(journal,p,&Runner::default()).map(Arc::new)).transpose()?;let listener=TcpListener::bind(("127.0.0.1",0))?;
+ commands::status(journal)?;let proxies=root.map(|p|->Result<Arc<luma_proxy::Set>>{let set=luma_proxy::Set::open(journal,p,&Runner::default())?;Ok(Arc::new(if hardware{set.enable_hardware()?}else{set}))}).transpose()?;let listener=TcpListener::bind(("127.0.0.1",0))?;
  // Correct canonical path; the fragment never reaches the HTTP server.
  println!("Open http://{}/#{} in your browser. Ctrl+C stops the session.",listener.local_addr()?,token);
  io::stdout().flush()?;
