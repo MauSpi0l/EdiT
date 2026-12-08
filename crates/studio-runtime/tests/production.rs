@@ -86,5 +86,13 @@ fn authored_sequence_roundtrip() {
  let out=dir.join("sequence.mp4");let rep=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(rep["frames"],120);assert_eq!(rep["samples_per_channel"],192000);assert_eq!(rep["revision"],1);assert_eq!(rep["video_tracks"],2);assert_eq!(rep["sha256"],hash(&out).unwrap());
  assert!(sequence::render(&j,&out,&dir.join("cache"),&r,128).is_err());
  commands::commit(&j,Request{expected_revision:1,request_id:"undo".into(),change:Action::Undo}).unwrap();let undone=dir.join("undone.ppm");sequence::proof(&j,95,320,&undone,&r).unwrap();assert_eq!(read(&undone),c);
+ // R3: split the unlinked blue shot, then shorten its right portion with global ripple.
+ let blue_id=format!("v:{}",p.shots[1].id);
+ commands::commit(&j,Request{expected_revision:2,request_id:"razor".into(),change:Action::Edit{ops:vec![Edit::SplitVideo{id:blue_id,at_frame:105,new_id:"v:tail".into()}]}}).unwrap();
+ commands::commit(&j,Request{expected_revision:3,request_id:"ripple-tail".into(),change:Action::Edit{ops:vec![Edit::RippleVideo{id:"v:tail".into(),delta_frames:-5}]}}).unwrap();
+ let trimmed=dir.join("trimmed.mp4");let rep2=sequence::render(&j,&trimmed,&dir.join("cache"),&r,128).unwrap();
+ assert_eq!(rep2["frames"],115);assert_eq!(rep2["samples_per_channel"],184000);assert_eq!(rep2["revision"],4);assert_eq!(rep2["sha256"],hash(&trimmed).unwrap());
+ assert!(sequence::proof(&j,115,320,&dir.join("outside.ppm"),&r).is_err());
+ println!("ADVANCED_EDIT_DELIVERY {}",rep2);
  println!("SEQUENCE_ACCEPTANCE {}",rep);
 }

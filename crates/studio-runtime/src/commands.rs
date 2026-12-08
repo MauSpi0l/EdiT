@@ -88,6 +88,7 @@ fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
 pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::Document> {
     if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
     if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. })) { return Err(err("Lock/unlock must be its own transaction")); }
+    if ops.len()!=1 && ops.iter().any(|op|matches!(op,Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.sequence.validate()?;
     let mut d = document.clone();
     for op in ops {mutate(&mut d,op)?;}
@@ -270,7 +271,12 @@ fn affected(a: &migration::Document, b: &migration::Document) -> Vec<String> {
     }
     let old = index(a); let new = index(b);
     let ids: std::collections::BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
-    ids.into_iter().filter(|id| old.get(id) != new.get(id)).map(str::to_string).collect()
+    ids.into_iter().filter(|id| {
+        if old.get(id)!=new.get(id){return true}
+        // Ownership changes matter for an intact graphic moved by Split, even when its interval is unchanged.
+        if let Some((_,item))=new.get(id){if let Source::Composition(c)=&item.source{return a.sequence.compositions.get(c)!=b.sequence.compositions.get(c)}}
+        false
+    }).map(str::to_string).collect()
 }
 struct WriterLock(PathBuf);
 impl WriterLock {
