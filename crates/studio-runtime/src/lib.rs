@@ -8,6 +8,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 pub const VERSION: &str = "0.9.3";
 pub mod connector;
 pub mod migration;
+pub mod commands;
 pub mod automation;
 pub mod preview;
 pub mod audio_mix;
