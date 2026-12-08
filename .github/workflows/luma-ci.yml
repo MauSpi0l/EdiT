@@ -33,6 +33,7 @@ jobs:
           node --check studio/src/config.js
           node --check studio/src/model.js
           node --check studio/src/studio.js
+          node --check studio/native-session/app.js
           node --check multimedia/browser/media.js
           node --check glass-suite/src/config.js
           node --check glass-suite/src/app.js

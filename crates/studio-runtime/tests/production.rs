@@ -215,7 +215,7 @@ fn luma_session_http_roundtrip(){
  assert!(request(&origin,&token,&json!({"method":"preview","request":edit})).0);assert_eq!(commands::status(&j).unwrap().revision,0);
  assert!(request(&origin,&token,&json!({"method":"commit","request":edit})).0);assert_eq!(commands::status(&j).unwrap().revision,1);
  assert!(!request(&origin,&token,&json!({"method":"commit","request":{"expected_revision":0,"request_id":"stale","change":{"action":"undo"}}})).0);
- let s=commands::status(&j).unwrap();let (ok,pix)=request(&origin,&token,&json!({"method":"proof","revision":s.revision,"document_sha256":s.document_sha256,"frame":15}));assert!(ok,String::from_utf8_lossy(&pix));assert!(pix.starts_with(b"P6\n"));
+ let s=commands::status(&j).unwrap();let (ok,pix)=request(&origin,&token,&json!({"method":"proof","revision":s.revision,"document_sha256":s.document_sha256,"frame":15}));assert!(ok,"{}",String::from_utf8_lossy(&pix));assert!(pix.starts_with(b"P6\n"));
  assert!(request(&origin,&token,&json!({"method":"commit","request":{"expected_revision":1,"request_id":"undo-1","change":{"action":"undo"}}})).0);assert_eq!(commands::status(&j).unwrap().revision,2);
  assert!(request(&origin,&token,&json!({"method":"close"})).0);worker.join().unwrap();
  println!("LUMA_NATIVE_SESSION_ACCEPTANCE revision=2 preview_nonmutating=true token_origin_rejected=true native_proof=true");

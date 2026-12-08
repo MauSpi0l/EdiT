@@ -2,7 +2,7 @@
 //! provides a fresh 256-bit token. No arbitrary paths, shell, CORS or remote bind.
 #![forbid(unsafe_code)]
 use super::*;
-use std::{collections::BTreeMap,io::{BufRead,BufReader},net::{TcpListener,TcpStream}};
+use std::{collections::BTreeMap,io::BufRead,net::{TcpListener,TcpStream}};
 use douno_core::project_v2::{Role,Source};
 const HTML:&str=include_str!("../../../frontend/luma/studio/native-session/index.html");
 const JS:&str=include_str!("../../../frontend/luma/studio/native-session/app.js");

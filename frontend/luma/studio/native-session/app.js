@@ -1,9 +1,9 @@
 'use strict';
 const $=id=>document.getElementById(id);const token=location.hash.slice(1);
-history.replaceState(null,'',location.pathname);let state=null,prepared=null,busy=false,closed=false;
+history.replaceState(null,'',location.pathname);let state=null,prepared=null,busy=false,closed=false,formEpoch=0;
 const say=s=>{$('status').textContent=s};
 async function rpc(value,binary=false){const r=await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Luma-Token':token},body:JSON.stringify(value),cache:'no-store',credentials:'omit'});if(!r.ok){let detail=await r.text();try{detail=JSON.parse(detail).error}catch{}throw Error(detail||r.statusText)}return binary?r.arrayBuffer():r.json()}
-function invalidate(){prepared=null;$('commit').disabled=true}
+function invalidate(){formEpoch++;prepared=null;$('commit').disabled=true}
 function selected(){return state?.tracks.flatMap(t=>t.items.map(i=>({...i,track:t.id,role:t.role}))).find(i=>i.id===$('clip').value)}
 function select(id){$('clip').value=id;const i=selected();if(i){$('track').value=i.track;$('start').value=i.start;$('end').value=i.end}invalidate();document.querySelectorAll('.clip').forEach(b=>b.classList.toggle('selected',b.dataset.id===id))}
 function option(value,text){const o=document.createElement('option');o.value=value;o.textContent=text;return o}
@@ -14,12 +14,13 @@ async function refresh(){state=await rpc({method:'view'});invalidate();draw();sa
 async function work(fn){if(busy||closed)return;busy=true;try{await fn()}catch(e){invalidate();say(e.message)}finally{busy=false}}
 function integer(id){const n=Number($(id).value);if(!Number.isSafeInteger(n)||n<0)throw Error('Fotograma inválido');return n}
 function req(change){return {expected_revision:state.status.revision,request_id:crypto.randomUUID(),change}}
-async function preview(op){const request=req({action:'edit',ops:[op]});const result=await rpc({method:'preview',request});prepared=request;$('receipt').textContent=JSON.stringify(result,null,2);$('commit').disabled=false;say('Edición validada; aún no aplicada')}
+async function preview(op){const epoch=formEpoch,request=req({action:'edit',ops:[op]});const result=await rpc({method:'preview',request});if(epoch!==formEpoch){say('Controles modificados; vuelve a validar.');return}prepared=request;$('receipt').textContent=JSON.stringify(result,null,2);$('commit').disabled=false;say('Edición validada; aún no aplicada')}
 function clip(){const i=selected();if(!i||i.locked)throw Error('Selecciona un clip desbloqueado');return i.id}
 $('reload').onclick=()=>work(refresh);$('clip').onchange=()=>select($('clip').value);for(const id of ['track','start','end','frame'])$(id).oninput=invalidate;
 $('move').onclick=()=>work(()=>preview({op:'move_video',id:clip(),track:$('track').value,start_frame:integer('start')}));
 $('trim').onclick=()=>work(()=>preview({op:'trim_video',id:clip(),start_frame:integer('start'),end_frame:integer('end')}));
 $('split').onclick=()=>work(()=>preview({op:'split_video',id:clip(),at_frame:integer('frame'),new_id:'v:'+crypto.randomUUID()}));
+$('addTrack').onclick=()=>work(()=>preview({op:'add_video_track',id:'V-'+crypto.randomUUID()}));
 $('commit').onclick=()=>work(async()=>{if(!prepared)return;const request=prepared;invalidate();const r=await rpc({method:'commit',request});$('receipt').textContent=JSON.stringify(r,null,2);await refresh()});
 for(const action of ['undo','redo'])$(action).onclick=()=>work(async()=>{const r=await rpc({method:'commit',request:req({action})});$('receipt').textContent=JSON.stringify(r,null,2);await refresh()});
 function ppm(buffer){const a=new Uint8Array(buffer);let p=0;function word(){while(p<a.length&&a[p]<=32)p++;let s=p;while(p<a.length&&a[p]>32)p++;return new TextDecoder().decode(a.subarray(s,p))}const magic=word(),w=Number(word()),h=Number(word()),max=word();p++;if(magic!=='P6'||max!=='255'||!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1||w>480||h>480||a.length-p!==w*h*3)throw Error('Cuadro PPM inválido');const c=$('proof');c.width=w;c.height=h;const ctx=c.getContext('2d'),im=ctx.createImageData(w,h);for(let i=0,j=p;i<im.data.length;i+=4,j+=3){im.data[i]=a[j];im.data[i+1]=a[j+1];im.data[i+2]=a[j+2];im.data[i+3]=255}ctx.putImageData(im,0,0)}
