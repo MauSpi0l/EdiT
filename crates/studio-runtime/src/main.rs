@@ -1,6 +1,7 @@
 use douno_studio::*;
 use std::{env,fs::File,io::BufReader,path::{Path,PathBuf}};
 #[cfg(feature="desktop")] mod desktop;
+#[cfg(feature="desktop")] mod desktop_sequence;
 fn main(){if let Err(e)=run(){eprintln!("BY MAUCHRYS: {e}");std::process::exit(1);}}
 fn run()->Result<()>{let a:Vec<String>=env::args().skip(1).collect();let usage="douno-studio: sequence-proof JOURNAL FRAME SIDE OUT | sequence-render JOURNAL OUT CACHE | edit-init V2 JOURNAL | edit-status JOURNAL | edit-preview JOURNAL REQUEST_JSON | edit-commit JOURNAL REQUEST_JSON | edit-snapshot JOURNAL NEW_V2 | migrate INPUT NEW_V2 | restore INPUT NEW_V1 | gui | plan OUT MUSIC_OR_- TONE TITLE CLIP... | render PROJECT OUT CACHE REPORT | publish PROJECT REVIEW REPORT OUT | batch JOBS JOURNAL | check PROJECT | adaptive PROJECT DIR STRENGTH | premix PROJECT PCM CACHE | hdr-conform INPUT SETTINGS OUT | proof PROJECT SHOT_INDEX FRAME SIDE OUT";let r=Runner::default();let cmd=a.first().map(String::as_str).unwrap_or("gui");match cmd{
  "sequence-proof" if a.len()==5=>{println!("{}",sequence::proof(Path::new(&a[1]),a[2].parse()?,a[3].parse()?,Path::new(&a[4]),&r)?);},

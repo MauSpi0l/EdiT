@@ -140,7 +140,12 @@ pub fn proof(journal:&Path,frame:u64,side:u32,out:&Path,r:&Runner)->Result<Value
 }
 pub fn render(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64)->Result<Value>{
     if out.exists()||out.extension().and_then(|v|v.to_str())!=Some("mp4")||!(64..=32768).contains(&budget_mib){return Err(err("New MP4 and valid cache budget required"))}
+    render_checked(journal,out,cache,r,budget_mib,None)
+}
+pub fn render_checked(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>)->Result<Value>{
+    if out.exists()||out.extension().and_then(|v|v.to_str())!=Some("mp4")||!(64..=32768).contains(&budget_mib){return Err(err("New MP4 and valid cache budget required"))}
     let p=prepare(journal,r)?;
+    if expected.is_some_and(|(rev,hash)|rev!=p.status.revision||hash!=p.status.document_sha256){return Err(err("Journal changed; reload before delivery"))}
     let _lock=Lock::new(cache)?;
     let cache=fs::canonicalize(cache)?;
     let scratch=Temp::new(parent(out))?;let t=&scratch.0;
@@ -183,4 +188,11 @@ pub fn render(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64)->Res
     let pcm_sha=hash(&t.join("master.raw"))?;
     fs::hard_link(finalp,out)?;
     Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"provider":"native_sdr_sequence_cpu"}))
+}
+
+/// Prepare exactly the revision requested by the monitor; never display a newer revision under an old label.
+pub(crate) fn prepare_preview(journal:&Path, revision:u64, document_hash:&str)->Result<(core::Project,Style,bool)>{
+ let p=prepare(journal,&Runner::default())?;
+ if p.status.revision!=revision||p.status.document_sha256!=document_hash{return Err(err("Journal changed; reload the timeline"))}
+ Ok((p.timeline,p.style,p.original.assume_sdr))
 }

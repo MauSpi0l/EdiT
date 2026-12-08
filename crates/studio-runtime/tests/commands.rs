@@ -64,3 +64,21 @@ fn move_red()->Action {Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()}
     assert_eq!(commands::commit(&f.journal(),req).unwrap(),receipt);
     let path=f.0.join("oversize.json");fs::write(&path,vec![b' ';65537]).unwrap();assert!(commands::read_request(&path).is_err());
 }
+
+#[test] fn trim_linked_group_and_preserve_title(){
+ let f=Fixture::new();
+ let initial=commands::view(&f.journal()).unwrap();
+ let red=initial.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==RED).unwrap();
+ let end=red.timeline.end_exclusive.ticks;
+ let old_src=red.source_range.start.ticks;
+ let g=initial.document.sequence.tracks.iter().find(|t|t.role==douno_core::project_v2::Role::Graphics).unwrap().items.iter().find(|i|i.id==format!("g:{}", &RED[2..])).unwrap();
+ let title_end=g.timeline.end_exclusive.ticks;
+ assert!(f.request(0,"bad-title",Action::Edit{ops:vec![Edit::TrimVideo{id:RED.into(),start_frame:1,end_frame:end}]}).is_err());
+ assert_eq!(f.status().revision,0);
+ assert!(title_end<end);
+ let action=Action::Edit{ops:vec![Edit::TrimVideo{id:RED.into(),start_frame:0,end_frame:end-1}]};
+ f.request(0,"trim",action).unwrap();
+ let after=commands::view(&f.journal()).unwrap();
+ for prefix in ["v:","a:"]{let i=after.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==format!("{}{}",prefix,&RED[2..])).unwrap();assert_eq!(i.timeline.end_exclusive.ticks,end-1);assert_eq!(i.source_range.start.ticks,old_src);assert_eq!(i.source_range.end_exclusive.ticks,old_src+(end-1)*1600);}
+ f.request(1,"undo-trim",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,initial.document);
+}

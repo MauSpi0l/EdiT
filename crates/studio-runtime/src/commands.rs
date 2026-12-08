@@ -18,6 +18,7 @@ pub enum Edit {
     AddVideoTrack { id: String },
     MoveVideo { id: String, track: String, start_frame: i64 },
     SetLocked { id: String, locked: bool },
+    TrimVideo { id: String, start_frame: i64, end_frame: i64 },
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -95,6 +96,34 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
             Edit::SetLocked { id, locked } => {
                 let ids = related(&d,id)?;
                 for t in &mut d.sequence.tracks { for item in &mut t.items { if ids.contains(&item.id) { item.locked = *locked; } }}
+            }
+            Edit::TrimVideo { id, start_frame, end_frame } => {
+                let (t,i) = locate(&d,id)?;
+                let ids = related(&d,id)?;
+                let original = &d.sequence.tracks[t].items[i];
+                if *start_frame < 0 || *end_frame <= *start_frame || *end_frame > d.sequence.frames {
+                    return Err(err("Invalid trim interval"));
+                }
+                let sample = |f:i64| -> Result<i64> { Ok(d.sequence.profile.checked_samples_at(f.try_into()?)?) };
+                let a=sample(*start_frame)?; let b=sample(*end_frame)?;
+                let old=sample(original.timeline.start.ticks)?;
+                let src=original.source_range.start.ticks.checked_add(a.checked_sub(old).ok_or("Trim overflow")?).ok_or("Trim overflow")?;
+                let end=src.checked_add(b.checked_sub(a).ok_or("Trim overflow")?).ok_or("Trim overflow")?;
+                for t in &mut d.sequence.tracks { for item in &mut t.items {
+                    if ids.contains(&item.id) {
+                        if item.locked { return Err(err("Locked video, dialogue or title")); }
+                        if matches!(&item.source, Source::Composition(_)) {
+                            if item.timeline.start.ticks < *start_frame || item.timeline.end_exclusive.ticks > *end_frame {
+                                return Err(err("Trim would remove an owned title; edit title separately first"));
+                            }
+                        } else {
+                            item.timeline.start.ticks=*start_frame;
+                            item.timeline.end_exclusive.ticks=*end_frame;
+                            item.source_range.start.ticks=src;
+                            item.source_range.end_exclusive.ticks=end;
+                        }
+                    }
+                }}
             }
             Edit::MoveVideo { id, track, start_frame } => {
                 let (from, idx) = locate(&d,id)?;
@@ -257,3 +286,8 @@ pub(crate) fn render_snapshot(dir: &Path) -> Result<(migration::Document, super:
     let status = state.status()?;
     Ok((state.current.doc, original, status))
 }
+
+/// Read-only projection of the hash-verified journal. Media is verified separately by render preparation.
+#[derive(Clone, Debug)]
+pub struct View { pub document: migration::Document, pub status: Status }
+pub fn view(dir:&Path)->Result<View>{let _lock=WriterLock::acquire(dir)?;let s=replay(dir)?;let status=s.status()?;Ok(View{document:s.current.doc,status})}
