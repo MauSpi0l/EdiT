@@ -105,6 +105,18 @@ fn authored_sequence_roundtrip() {
  let yrep=sequence_audio::render_cached(&j,&y,&dir.join("cache"),16000,3200,&mix,&r,128,&blocks,4).unwrap();
  assert_eq!(xrep["mix"]["block_cache"]["misses"],2);assert_eq!(yrep["mix"]["block_cache"]["hits"],2);
  assert_eq!(fs::read(x).unwrap(),fs::read(&a).unwrap());assert_eq!(fs::read(y).unwrap(),fs::read(&a).unwrap());
+ // Actual delivery paths, not only standalone diagnostics.
+ let wav=dir.join("sequence-native.wav");let wr=sequence_audio::render_wav(&j,&wav,&dir.join("cache"),16000,3200,&mix,&r,128,&blocks,4).unwrap();
+ let wb=fs::read(&wav).unwrap();assert_eq!(&wb[..4],b"RIFF");assert_eq!(&wb[8..12],b"WAVE");assert_eq!(&wb[36..40],b"fact");assert_eq!(&wb[48..52],b"data");
+ assert_eq!(&wb[56..],fs::read(&a).unwrap().as_slice());assert_eq!(wr["file_sha256"],hash(&wav).unwrap());assert_eq!(wr["mix"]["block_cache"]["hits"],2);
+ let wi=r.probe(&wav,false).unwrap();assert_eq!(wi["streams"][0]["codec_name"],"pcm_f32le");assert_eq!(wi["streams"][0]["sample_rate"],"48000");
+ assert!(sequence_audio::render_wav(&j,&wav,&dir.join("cache"),0,1600,&mix,&r,128,&blocks,4).is_err());
+ let full=dir.join("sequence-native-full.raw");let fr=sequence_audio::render_cached(&j,&full,&dir.join("cache"),0,192000,&mix,&r,128,&blocks,4).unwrap();
+ let mixed=dir.join("sequence-native-mix.mp4");let mr=sequence::render_mixed(&j,&mixed,&dir.join("cache"),&r,128,&mix,&blocks,4).unwrap();
+ assert_eq!(mr["audio_provider"],"native_range_graph");assert_eq!(mr["master_pcm_sha256"],fr["mix"]["output_sha256"]);assert_eq!(mr["frames"],120);assert_eq!(mr["sha256"],hash(&mixed).unwrap());
+ assert_eq!(mr["normalization"]["status"],"native_mix_no_legacy_normalization");
+ assert_eq!(mr["native_mix"]["mix"]["block_cache"]["misses"],0);
+ println!("NATIVE_MIX_DELIVERY_ACCEPTANCE {}",mr);
  let out=dir.join("sequence.mp4");let rep=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(rep["frames"],120);assert_eq!(rep["samples_per_channel"],192000);assert_eq!(rep["revision"],1);assert_eq!(rep["video_tracks"],2);assert_eq!(rep["sha256"],hash(&out).unwrap());
  assert!(sequence::render(&j,&out,&dir.join("cache"),&r,128).is_err());
  commands::commit(&j,Request{expected_revision:1,request_id:"undo".into(),change:Action::Undo}).unwrap();let undone=dir.join("undone.ppm");sequence::proof(&j,95,320,&undone,&r).unwrap();assert_eq!(read(&undone),c);
