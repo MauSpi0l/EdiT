@@ -15,6 +15,8 @@ pub mod preview;
 pub mod audio_mix;
 pub mod audio_graph;
 pub mod audio_dsp;
+mod dsp_checkpoint;
+pub use dsp_checkpoint::Stats as DspCheckpointStats;
 mod audio_block_cache;
 pub use audio_block_cache::Stats as AudioBlockCacheStats;
 pub mod sequence_audio;
