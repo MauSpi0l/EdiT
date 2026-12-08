@@ -66,12 +66,13 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     assert first['sha']==hashlib.sha256(reference_audio.read_bytes()).hexdigest(),first
     assert stats2['resident_pcm_bytes']<=819200
     perf=page.locator('#perf').inner_text();assert 'p95' in perf
+    metrics=json.loads(page.locator('#perf').get_attribute('data-metrics'));assert metrics['requested_frames']==10 and metrics['presented_frames']+metrics['dropped_frames']==10 and metrics['first_frame_ms']>=0 and metrics['scope']=='logical_canvas_updates_not_physical',metrics
     (root/'preview').mkdir(exist_ok=True);page.screenshot(path=str(root/'preview/native-session.png'))
     page.locator('#undo').click();expect(page.locator('#status')).to_contain_text('revisión 2',timeout=15000);assert page.locator('.clip[data-role=video]').count()==1
     page.locator('#close').click();expect(page.locator('#status')).to_contain_text('Sesión cerrada',timeout=15000);assert not errors,errors
     browser.close()
    assert proc.wait(timeout=15)==0
    (root/'validation').mkdir(exist_ok=True)
-   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'page_errors':errors},indent=2))
+   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'av_logical_presentation':metrics,'page_errors':errors},indent=2))
   finally:
    if proc.poll() is None:proc.terminate();proc.wait(timeout=10)

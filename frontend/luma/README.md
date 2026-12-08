@@ -47,3 +47,15 @@ F R2: compressed editing proxy CLI `luma-proxy SOURCE NEW_DIR SIDE` (480/720/960
 F R3: native session uses the actual shared professional Studio stylesheet and shell patterns (library, program monitor, inspector, timeline, workspaces, resizable panels), with real journal source IDs, asset search, frame ruler, timecode and shortcuts. Audio workspace exposes existing mix profile; unsupported Color/Export disabled. Browser Studio schema/history remains untouched; native mode has one authority. This is a visual/interaction convergence, not full Canvas editor parity or all features. Tests verify shared shell, media bin, audio workspace and timecode seek plus prior native editing and A/V.
 
 F R4: use the already-verified video duration rather than duplicate the full fingerprint pass immediately before PCM. Final source check remains. Proxy requires bounded regular input before hashing and confirms every output frame is a keyframe. Isolated 4K proxy command measurement recorded in pipeline ledger, not editor benchmark.
+
+G candidate: `luma-session-proxy JOURNAL ROOT` with fresh DOUNO_LUMA_TOKEN; build each proxy under ROOT/<source SHA256> using luma-proxy. Exact aspect ratio required. Preview only, original proof and export unchanged. Restart session without proxy argument for originals. See ledger. No hardware acceleration claim.
+
+G R2 tools: `Start-NativeSession.ps1 -ProxyRoot ROOT` selects verified proxy preview. `Test-WindowsMedia.ps1 -Source file.mp4 -Report new.json` initializes Windows MF/D3D11 and tests FFmpeg D3D11VA against CPU frame hashes (NV12 8-bit). `python tools/physical_av.py generate flash.mp4` and `python tools/physical_av.py measure captured.mp4 --physical-capture` provide physical test stimulus and analysis; capture calibration required. No hardware or physical certification yet.
+
+G R3: `python multimedia/tools/bench_session.py 'http://127.0.0.1:PORT/#TOKEN' --batches 24 --mode av` records transport latency/throughput and warm parity. Use separate fresh original/proxy sessions for fair cold comparisons. This measures RPC, not display FPS or acoustic latency. Digital fixture verified locally and added to CI.
+
+G R4: after qualifying your proxy with Test-WindowsMedia.ps1, optionally start `Start-NativeSession.ps1 -StudioExe ... -Journal ... -ProxyRoot ... -D3D11` on Windows. Explicit experimental hardware-only FFmpeg D3D11VA decode; no implicit CPU fallback, no zero-copy or MF Source Reader yet. The A/V monitor now reports logical FPS, first-frame delay, dropped frames and rebuffer time (not physical display or speaker latency).
+
+G R5: optional `mf-dxgi-probe.exe SOURCE FRAMES` qualifies native MF Source Reader NV12 DXGI surfaces. Build from repo root using `crates/media-io/providers/windows-mf/Build-MfProbe.ps1 -Output <new exe>`. Windows SDK/MSVC needed; CI compiles, actual GPU run local. Separate from FFmpeg D3D11VA monitor.
+
+G R6 corrects the MF helper for older SDKs. DXGI surfaces are verified, but hardware-only decoding is not established by the helper. FFmpeg D3D11VA remains the explicit hardware preview route.

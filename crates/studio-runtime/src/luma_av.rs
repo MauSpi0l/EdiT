@@ -35,9 +35,9 @@ impl Audio{
   if mix.expected_revision.is_some_and(|v|v!=rev)||mix.expected_document_sha256.as_ref().is_some_and(|v|v!=digest){return Err(err("Stale A/V mix profile"))}
   mix.expected_revision=Some(rev);mix.expected_document_sha256=Some(digest.into());
   let identity=key(&mix)?;
-  let timer=Instant::now();let (mut video,total)=batch.render_with_duration(j,rev,digest,start,count)?;self.stats.last_video_us=micros(timer);
-  // Reuse the duration from the just-verified video batch, rather than hash
-  // the identical sources a third time before PCM. Final verification remains.
+  let timer=Instant::now();let (mut video,total)=batch.render_for_av(j,rev,digest,start,count)?;self.stats.last_video_us=micros(timer);
+  // Paired request verifies once before video and once after PCM. No video
+  // bytes escape until final source/proxy verification; error clears both caches.
   let end=start.checked_add(count as u64).ok_or("A/V range overflow")?;
   if end>total{return Err(err("A/V range outside sequence"))}
   let timer=Instant::now();let mut at=start;
@@ -47,7 +47,7 @@ impl Audio{
    video.extend_from_slice(&w.pcm[(at-a)as usize*FRAME_BYTES..(next-a)as usize*FRAME_BYTES]);at=next;
   }
   self.stats.last_audio_us=micros(timer);
-  if luma_preview::verified(j,rev,digest)?!=total{return Err(err("A/V source or revision changed"))}
+  batch.check_proxies()?;if luma_preview::verified(j,rev,digest)?!=total{return Err(err("A/V source or revision changed"))}
   video[..4].copy_from_slice(b"LAV1");Ok(video)
  }
  pub fn render(&mut self,j:&Path,batch:&mut luma_preview::Batch,rev:u64,digest:&str,start:u64,count:u32,mix:sequence_audio::Mix)->Result<Vec<u8>>{

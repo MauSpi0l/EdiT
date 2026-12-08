@@ -63,6 +63,11 @@ jobs:
           sudo apt-get install -y ffmpeg
           test -x "$CHROMIUM"
       - run: python tests/generate_fixtures.py
+      - name: Digital calibration fixture (not physical)
+        run: |
+          python multimedia/tools/physical_av.py generate tests/fixtures/flash.mp4
+          python multimedia/tools/physical_av.py measure tests/fixtures/flash.mp4 > tests/fixtures/flash-report.json
+          python -c "import json; x=json.load(open('tests/fixtures/flash-report.json')); assert x['events']==6 and x['max_abs_offset_ms']<2 and not x['physical_certified'], x"
       - run: python tests/browser_smoke.py
       - run: python tests/media_smoke.py
       - name: Build actual native bridge for browser acceptance
