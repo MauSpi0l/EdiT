@@ -24,7 +24,7 @@ pub struct Clip{pub path:PathBuf,pub sha256:String,pub at:u64,pub source_start:u
 #[derive(Serialize,Debug)]
 pub struct Meter{pub id:String,pub peak:f64,pub rms:f64}
 #[derive(Serialize,Debug)]
-pub struct Receipt{pub provider:&'static str,pub manifest_sha256:String,pub output_sha256:String,pub start:u64,pub frames:u64,pub sample_rate:u32,pub channels:u32,pub tracks:usize,pub buses:usize,pub unique_sources:usize,pub peak:f64,pub rms:f64,pub clipped_samples:u64,pub track_meters:Vec<Meter>,pub bus_meters:Vec<Meter>,pub hardware_tested:bool}
+pub struct Receipt{pub block_cache:Option<super::AudioBlockCacheStats>,pub provider:&'static str,pub manifest_sha256:String,pub output_sha256:String,pub start:u64,pub frames:u64,pub sample_rate:u32,pub channels:u32,pub tracks:usize,pub buses:usize,pub unique_sources:usize,pub peak:f64,pub rms:f64,pub clipped_samples:u64,pub track_meters:Vec<Meter>,pub bus_meters:Vec<Meter>,pub hardware_tested:bool}
 struct SourceFile{file:File,bytes:u64,expected:String,path:PathBuf}
 fn gain(x:f64)->bool{x.is_finite()&&(0.0..=4.0).contains(&x)}
 fn identifier(x:&str)->bool{!x.is_empty()&&x.len()<=64&&x.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')}
@@ -53,10 +53,36 @@ fn validate(m:&Manifest,start:u64,count:u64)->Result<()>{
     }
     Ok(())
 }
+// Version this domain whenever sample arithmetic or cache semantics change.
+// Paths, journal revision and non-overlapping clips are deliberately excluded.
+// IEEE bit patterns retain exact control values; order preserves accumulation.
+fn block_key(m:&Manifest,at:u64,n:usize,solo:bool,bus_idx:&[usize])->Result<String>{
+    let end=at+n as u64;
+    let tracks:Vec<_>=m.tracks.iter().enumerate().map(|(ti,t)|{
+        let clips:Vec<_>=if t.mute||(solo&&!t.solo){vec![]}else{t.clips.iter().filter(|c|c.at<end&&c.at+c.frames>at)
+          .map(|c|json!([c.sha256,c.at,c.source_start,c.frames,c.gain_start.to_bits(),c.gain_end.to_bits()])).collect()};
+        if clips.is_empty(){json!([t.id])}else{json!([t.id,bus_idx[ti],t.gain.to_bits(),t.balance.to_bits(),m.buses[bus_idx[ti]].gain.to_bits(),clips])}
+    }).collect();
+    let buses:Vec<_>=m.buses.iter().map(|b|&b.id).collect();
+    key(&json!(["native_pcm_block_v1",std::env::consts::ARCH,std::env::consts::OS,at,n,m.sample_rate,m.master_gain.to_bits(),buses,tracks]))
+}
+fn combine(dst:&mut [(f64,f64)],src:&[(f64,f64)]){
+    for (d,s) in dst.iter_mut().zip(src){d.0=d.0.max(s.0);d.1+=s.1;}
+}
 /// Explicit range render. Does not mutate existing masters or maintain a cache.
 /// Source inputs are local, predecoded stereo f32le PCM; relative paths resolve
 /// to the manifest directory and canonicalized sources must remain inside it.
-pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Receipt>{
+pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Receipt>{render_impl(manifest,out,start,count,r,None)}
+pub fn render_cached(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,cache:&Path,budget_mib:u64)->Result<Receipt>{
+    r.check()?;
+    if out.exists(){return Err(err("Audio graph output already exists"))}
+    let mut cache=super::audio_block_cache::Cache::open(cache,budget_mib)?;
+    if cache.contains(&fs::canonicalize(manifest)?){return Err(err("Manifest must be outside the mix cache"))}
+    fs::create_dir_all(parent(out))?;
+    if cache.contains(&fs::canonicalize(parent(out))?){return Err(err("Output must be outside the mix cache"))}
+    render_impl(manifest,out,start,count,r,Some(&mut cache))
+}
+fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:Option<&mut super::audio_block_cache::Cache>)->Result<Receipt>{
     if out.exists(){return Err(err("Audio graph output already exists"))}
     let meta=fs::metadata(manifest)?;if !meta.is_file()||meta.len()>MAX_MANIFEST{return Err(err("Invalid graph manifest size/type"))}
     let mut bytes=Vec::new();File::open(manifest)?.take(MAX_MANIFEST+1).read_to_end(&mut bytes)?;
@@ -70,6 +96,7 @@ pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Re
             r.check()?;
             if c.path.is_absolute(){return Err(err("PCM path must be relative to manifest"))}
             let path=fs::canonicalize(root.join(&c.path))?;
+            if cache.as_deref().is_some_and(|c|c.contains(&path)){return Err(err("PCM source must be outside the mix cache"))}
             if !path.starts_with(&root)||!fs::metadata(&path)?.is_file(){return Err(err("PCM path outside graph directory or not a regular file"))}
             let index=if let Some(&i)=paths.get(&path){i}else{
                 let file=File::open(&path)?;let meta=file.metadata()?;let n=meta.len();
@@ -84,15 +111,26 @@ pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Re
         }
         mapped.push(row);
     }
+    if let Some(c)=cache.as_deref_mut(){c.enforce_budget()?;}
     let bus_idx:Vec<usize>=m.tracks.iter().map(|t|m.buses.iter().position(|b|b.id==t.bus).unwrap()).collect();
     let solo=m.tracks.iter().any(|t|t.solo&&!t.mute);
     let scratch=Temp::new(parent(out))?;let target=scratch.0.join("mix.raw");
     let mut writer=BufWriter::new(File::create(&target)?);
-    let mut buses=vec![vec![[0f64;2];BLOCK];m.buses.len()];let mut track=vec![[0f64;2];BLOCK];let mut raw=vec![0u8;BLOCK*8];let mut encoded=vec![0u8;BLOCK*8];
+    let block_size=if cache.is_some(){super::audio_block_cache::BLOCK}else{BLOCK};
+    let mut buses=vec![vec![[0f64;2];block_size];m.buses.len()];let mut track=vec![[0f64;2];block_size];let mut raw=vec![0u8;block_size*8];let mut encoded=vec![0u8;block_size*8];
     let mut track_stats=vec![(0f64,0f64);m.tracks.len()];let mut bus_stats=vec![(0f64,0f64);m.buses.len()];
     let mut hash=Sha256::new();let mut peak=0f64;let mut sum=0f64;let mut clipped=0u64;let end=start+count;let mut at=start;
     while at<end{
-        r.check()?;let n=(end-at).min(BLOCK as u64)as usize;let block_end=at+n as u64;
+        r.check()?;let n=(end-at).min(block_size as u64-at%block_size as u64)as usize;let block_end=at+n as u64;
+        let k=if cache.is_some(){Some(block_key(&m,at,n,solo,&bus_idx)?)}else{None};
+        if let (Some(c),Some(k))=(cache.as_deref_mut(),k.as_deref()){
+            if let Some(b)=c.get(k,n,m.tracks.len(),m.buses.len())?{
+                writer.write_all(&b.pcm)?;hash.update(&b.pcm);peak=peak.max(b.peak);sum+=b.sum;clipped+=b.clipped;
+                combine(&mut track_stats,&b.tracks);combine(&mut bus_stats,&b.buses);at=block_end;continue;
+            }
+        }
+        let mut block_tracks=vec![(0f64,0f64);m.tracks.len()];let mut block_buses=vec![(0f64,0f64);m.buses.len()];
+        let mut block_peak=0f64;let mut block_sum=0f64;let mut block_clipped=0u64;
         for b in &mut buses{b[..n].fill([0.;2]);}
         for (ti,t) in m.tracks.iter().enumerate(){
             if t.mute||(solo&&!t.solo){continue}
@@ -111,15 +149,21 @@ pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Re
                 }
             }
             let left=1.-t.balance.max(0.);let right=1.+t.balance.min(0.);
-            for (dst,src) in buses[bus_idx[ti]][..n].iter_mut().zip(&track[..n]){let l=src[0]*t.gain*left;let rr=src[1]*t.gain*right;track_stats[ti].0=track_stats[ti].0.max(l.abs()).max(rr.abs());track_stats[ti].1+=l*l+rr*rr;dst[0]+=l;dst[1]+=rr;}
+            for (dst,src) in buses[bus_idx[ti]][..n].iter_mut().zip(&track[..n]){let l=src[0]*t.gain*left;let rr=src[1]*t.gain*right;block_tracks[ti].0=block_tracks[ti].0.max(l.abs()).max(rr.abs());block_tracks[ti].1+=l*l+rr*rr;dst[0]+=l;dst[1]+=rr;}
         }
         for i in 0..n{
-            let mut frame=[0f64;2];for (bi,b) in buses.iter().enumerate(){let l=b[i][0]*m.buses[bi].gain;let rr=b[i][1]*m.buses[bi].gain;bus_stats[bi].0=bus_stats[bi].0.max(l.abs()).max(rr.abs());bus_stats[bi].1+=l*l+rr*rr;frame[0]+=l;frame[1]+=rr;}
-            for ch in 0..2{let v=frame[ch]*m.master_gain;peak=peak.max(v.abs());if v.abs()>1.{clipped+=1;}
-                let output=v.clamp(-1.,1.)as f32;sum+=(output as f64)*(output as f64);
+            let mut frame=[0f64;2];for (bi,b) in buses.iter().enumerate(){let l=b[i][0]*m.buses[bi].gain;let rr=b[i][1]*m.buses[bi].gain;block_buses[bi].0=block_buses[bi].0.max(l.abs()).max(rr.abs());block_buses[bi].1+=l*l+rr*rr;frame[0]+=l;frame[1]+=rr;}
+            for ch in 0..2{let v=frame[ch]*m.master_gain;block_peak=block_peak.max(v.abs());if v.abs()>1.{block_clipped+=1;}
+                let output=v.clamp(-1.,1.)as f32;block_sum+=(output as f64)*(output as f64);
                 let offset=i*8+ch*4;encoded[offset..offset+4].copy_from_slice(&output.to_le_bytes());
             }
         }
+        if let (Some(c),Some(k))=(cache.as_deref_mut(),k.as_deref()){
+            r.check()?;
+            c.put(k,&super::audio_block_cache::Block{pcm:encoded[..n*8].to_vec(),peak:block_peak,sum:block_sum,clipped:block_clipped,tracks:block_tracks.clone(),buses:block_buses.clone()})?;
+        }
+        peak=peak.max(block_peak);sum+=block_sum;clipped+=block_clipped;
+        combine(&mut track_stats,&block_tracks);combine(&mut bus_stats,&block_buses);
         writer.write_all(&encoded[..n*8])?;hash.update(&encoded[..n*8]);at=block_end;
     }
     writer.flush()?;writer.get_ref().sync_all()?;drop(writer);
@@ -134,7 +178,9 @@ pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Re
         verify_source(&mut reopened,r)?;
     }
     r.check()?;if fs::metadata(&target)?.len()!=count*8{return Err(err("Graph output length mismatch"))}
-    let receipt=Receipt{provider:"native_pcm_range_graph_v1",manifest_sha256:format!("{:x}",Sha256::digest(&bytes)),output_sha256:format!("{:x}",hash.finalize()),start,frames:count,sample_rate:48000,channels:2,tracks:m.tracks.len(),buses:m.buses.len(),unique_sources:sources.len(),peak,rms:(sum/(count*2)as f64).sqrt(),clipped_samples:clipped,track_meters:m.tracks.iter().zip(track_stats).map(|(t,(peak,sum))|Meter{id:t.id.clone(),peak,rms:(sum/(count*2)as f64).sqrt()}).collect(),bus_meters:m.buses.iter().zip(bus_stats).map(|(b,(peak,sum))|Meter{id:b.id.clone(),peak,rms:(sum/(count*2)as f64).sqrt()}).collect(),hardware_tested:false};
+    if let Some(c)=cache.as_deref_mut(){r.check()?;c.commit()?;}
+    let block_cache=cache.map(|c|std::mem::take(&mut c.stats));
+    let receipt=Receipt{block_cache,provider:"native_pcm_range_graph_v1",manifest_sha256:format!("{:x}",Sha256::digest(&bytes)),output_sha256:format!("{:x}",hash.finalize()),start,frames:count,sample_rate:48000,channels:2,tracks:m.tracks.len(),buses:m.buses.len(),unique_sources:sources.len(),peak,rms:(sum/(count*2)as f64).sqrt(),clipped_samples:clipped,track_meters:m.tracks.iter().zip(track_stats).map(|(t,(peak,sum))|Meter{id:t.id.clone(),peak,rms:(sum/(count*2)as f64).sqrt()}).collect(),bus_meters:m.buses.iter().zip(bus_stats).map(|(b,(peak,sum))|Meter{id:b.id.clone(),peak,rms:(sum/(count*2)as f64).sqrt()}).collect(),hardware_tested:false};
     fs::hard_link(target,out)?;Ok(receipt)
 }
 #[cfg(test)]mod tests{
