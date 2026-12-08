@@ -18,6 +18,12 @@ pub enum Edit {
     AddVideoTrack { id: String },
     MoveVideo { id: String, track: String, start_frame: i64 },
     SetLocked { id: String, locked: bool },
+    TrimVideo { id: String, start_frame: i64, end_frame: i64 },
+    SplitVideo { id: String, at_frame: i64, new_id: String },
+    SlipVideo { id: String, delta_frames: i64 },
+    RollVideo { left: String, right: String, delta_frames: i64 },
+    SlideVideo { id: String, delta_frames: i64 },
+    RippleVideo { id: String, delta_frames: i64 },
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -82,10 +88,23 @@ fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
 pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::Document> {
     if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
     if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. })) { return Err(err("Lock/unlock must be its own transaction")); }
+    if ops.len()!=1 && ops.iter().any(|op|matches!(op,Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.sequence.validate()?;
     let mut d = document.clone();
-    for op in ops {
-        match op {
+    for op in ops {mutate(&mut d,op)?;}
+    for t in &mut d.sequence.tracks { t.items.sort_by_key(|i| i.timeline.start.ticks); }
+    // Reject any move that changes exact source-sample duration at fractional rates.
+    // A future resampling/retime command must handle that explicitly.
+    d.sequence.validate()?;
+    if &d == document { return Err(err("No change")); }
+    Ok(d)
+}
+fn advanced_rate(d:&migration::Document)->Result<()> {
+    if d.sequence.profile.fps!=douno_core::Rational::FPS_30{return Err(err("Advanced trims currently require the validated 30fps sequence clock"))}
+    Ok(())
+}
+fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
+    match op {
             Edit::AddVideoTrack { id } => {
                 if !valid_id(id) || d.sequence.tracks.len() >= 64 || d.sequence.tracks.iter().any(|t| &t.id == id) { return Err(err("Invalid or duplicate track, or track budget exceeded")); }
                 // Append above existing video tracks (other roles retain their relative order).
@@ -93,12 +112,41 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
                 d.sequence.tracks.insert(at, Track { id: id.clone(), role: Role::Video, items: vec![] });
             }
             Edit::SetLocked { id, locked } => {
-                let ids = related(&d,id)?;
+                let ids = related(d,id)?;
                 for t in &mut d.sequence.tracks { for item in &mut t.items { if ids.contains(&item.id) { item.locked = *locked; } }}
             }
+            Edit::TrimVideo { id, start_frame, end_frame } => {
+                let (t,i) = locate(d,id)?;
+                let ids = related(d,id)?;
+                let original = &d.sequence.tracks[t].items[i];
+                if !original.effects.is_empty(){return Err(err("Trim of clip-local effects needs an explicit timing adapter"))}
+                if *start_frame < 0 || *end_frame <= *start_frame || *end_frame > d.sequence.frames {
+                    return Err(err("Invalid trim interval"));
+                }
+                let sample = |f:i64| -> Result<i64> { Ok(d.sequence.profile.checked_samples_at(f.try_into()?)?) };
+                let a=sample(*start_frame)?; let b=sample(*end_frame)?;
+                let old=sample(original.timeline.start.ticks)?;
+                let src=original.source_range.start.ticks.checked_add(a.checked_sub(old).ok_or("Trim overflow")?).ok_or("Trim overflow")?;
+                let end=src.checked_add(b.checked_sub(a).ok_or("Trim overflow")?).ok_or("Trim overflow")?;
+                for t in &mut d.sequence.tracks { for item in &mut t.items {
+                    if ids.contains(&item.id) {
+                        if item.locked { return Err(err("Locked video, dialogue or title")); }
+                        if matches!(&item.source, Source::Composition(_)) {
+                            if item.timeline.start.ticks < *start_frame || item.timeline.end_exclusive.ticks > *end_frame {
+                                return Err(err("Trim would remove an owned title; edit title separately first"));
+                            }
+                        } else {
+                            item.timeline.start.ticks=*start_frame;
+                            item.timeline.end_exclusive.ticks=*end_frame;
+                            item.source_range.start.ticks=src;
+                            item.source_range.end_exclusive.ticks=end;
+                        }
+                    }
+                }}
+            }
             Edit::MoveVideo { id, track, start_frame } => {
-                let (from, idx) = locate(&d,id)?;
-                let ids = related(&d,id)?;
+                let (from, idx) = locate(d,id)?;
+                let ids = related(d,id)?;
                 let to = d.sequence.tracks.iter().position(|t| t.id == *track && t.role == Role::Video).ok_or("Destination must be a video track")?;
                 let delta = start_frame.checked_sub(d.sequence.tracks[from].items[idx].timeline.start.ticks).ok_or("Move overflow")?;
                 for t in &mut d.sequence.tracks { for item in &mut t.items {
@@ -110,14 +158,111 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
                 }}
                 if from != to { let item = d.sequence.tracks[from].items.remove(idx); d.sequence.tracks[to].items.push(item); }
             }
-        }
+
+            Edit::SplitVideo { id, at_frame, new_id } => {
+                advanced_rate(d)?;
+                let (t,i)=locate(d,id)?;
+                let old=d.sequence.tracks[t].items[i].clone();
+                if !valid_id(new_id)||new_id.len()>110||d.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.id==*new_id||i.id==format!("a:{new_id}")) {
+                    return Err(err("Split requires a fresh stable ID"));
+                }
+                if *at_frame<=old.timeline.start.ticks||*at_frame>=old.timeline.end_exclusive.ticks{return Err(err("Split must be inside clip"))}
+                let ids=related(d,id)?;
+                let group=format!("split:{new_id}");
+                if d.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.linked_group.as_deref()==Some(group.as_str())){return Err(err("Split group already exists"))}
+                let cut=old.source_range.start.ticks.checked_add((*at_frame-old.timeline.start.ticks)*1600).ok_or("Split overflow")?;
+                let mut reown=Vec::new();
+                for t in &mut d.sequence.tracks {
+                    let mut added=Vec::new();
+                    for item in &mut t.items {
+                        if !ids.contains(&item.id){continue}
+                        if item.locked||!item.effects.is_empty(){return Err(err("Split of locked or effect-bearing group is unsupported"))}
+                        if let Source::Composition(c)=&item.source {
+                            if item.timeline.start.ticks<*at_frame && item.timeline.end_exclusive.ticks>*at_frame{return Err(err("Split would cut an owned graphic"))}
+                            if item.timeline.start.ticks>=*at_frame{reown.push(c.clone());}
+                            continue
+                        }
+                        let mut right=item.clone();
+                        right.id=if t.role==Role::Video{new_id.clone()}else{format!("a:{new_id}")};
+                        right.timeline.start.ticks=*at_frame;right.source_range.start.ticks=cut;
+                        if right.linked_group.is_some(){right.linked_group=Some(group.clone());}
+                        item.timeline.end_exclusive.ticks=*at_frame;item.source_range.end_exclusive.ticks=cut;
+                        added.push(right);
+                    }
+                    t.items.extend(added);
+                }
+                for c in reown {d.sequence.compositions.get_mut(&c).ok_or("Missing composition")?.owner=new_id.clone();}
+            }
+            Edit::SlipVideo { id, delta_frames } => {
+                advanced_rate(d)?;
+                let shift=delta_frames.checked_mul(1600).ok_or("Slip overflow")?;
+                let ids=related(d,id)?;
+                for t in &mut d.sequence.tracks {for item in &mut t.items {
+                    if !ids.contains(&item.id){continue}
+                    if item.locked||!item.effects.is_empty(){return Err(err("Slip of locked or effect-bearing group is unsupported"))}
+                    if matches!(&item.source,Source::Media(_)){
+                        item.source_range.start.ticks=item.source_range.start.ticks.checked_add(shift).ok_or("Slip overflow")?;
+                        item.source_range.end_exclusive.ticks=item.source_range.end_exclusive.ticks.checked_add(shift).ok_or("Slip overflow")?;
+                    }
+                }}
+            }
+            Edit::RollVideo { left, right, delta_frames } => {
+                advanced_rate(d)?;
+                let (lt,li)=locate(d,left)?;let (rt,ri)=locate(d,right)?;
+                let l=d.sequence.tracks[lt].items[li].clone();let r=d.sequence.tracks[rt].items[ri].clone();
+                if lt!=rt||left==right||l.timeline.end_exclusive.ticks!=r.timeline.start.ticks{return Err(err("Roll requires adjacent clips on the same track"))}
+                let cut=r.timeline.start.ticks.checked_add(*delta_frames).ok_or("Roll overflow")?;
+                mutate(d,&Edit::TrimVideo{id:left.clone(),start_frame:l.timeline.start.ticks,end_frame:cut})?;
+                mutate(d,&Edit::TrimVideo{id:right.clone(),start_frame:cut,end_frame:r.timeline.end_exclusive.ticks})?;
+            }
+            Edit::SlideVideo { id, delta_frames } => {
+                advanced_rate(d)?;
+                let (t,i)=locate(d,id)?;
+                let track=&d.sequence.tracks[t];
+                let mut ordered=track.items.iter().collect::<Vec<_>>();ordered.sort_by_key(|c|c.timeline.start.ticks);
+                let pos=ordered.iter().position(|c|c.id==*id).ok_or("Unknown slide clip")?;
+                if pos==0||pos+1>=ordered.len(){return Err(err("Slide requires two adjacent neighbors"))}
+                let l=ordered[pos-1].clone();let m=track.items[i].clone();let r=ordered[pos+1].clone();let track_id=track.id.clone();
+                if l.timeline.end_exclusive.ticks!=m.timeline.start.ticks||m.timeline.end_exclusive.ticks!=r.timeline.start.ticks{return Err(err("Slide requires three adjacent clips"))}
+                if !m.effects.is_empty(){return Err(err("Slide of effect-bearing group is unsupported"))}
+                let start=m.timeline.start.ticks.checked_add(*delta_frames).ok_or("Slide overflow")?;
+                let end=m.timeline.end_exclusive.ticks.checked_add(*delta_frames).ok_or("Slide overflow")?;
+                if start<=l.timeline.start.ticks||end>=r.timeline.end_exclusive.ticks{return Err(err("Slide would consume a neighbor"))}
+                mutate(d,&Edit::TrimVideo{id:l.id.clone(),start_frame:l.timeline.start.ticks,end_frame:start})?;
+                mutate(d,&Edit::TrimVideo{id:r.id.clone(),start_frame:end,end_frame:r.timeline.end_exclusive.ticks})?;
+                mutate(d,&Edit::MoveVideo{id:id.clone(),track:track_id,start_frame:start})?;
+            }
+            Edit::RippleVideo { id, delta_frames } => {
+                advanced_rate(d)?;
+                let (t,i)=locate(d,id)?;
+                let old=d.sequence.tracks[t].items[i].clone();
+                let ids=related(d,id)?;
+                let boundary=old.timeline.end_exclusive.ticks;
+                let end=boundary.checked_add(*delta_frames).ok_or("Ripple overflow")?;
+                let frames=d.sequence.frames.checked_add(*delta_frames).ok_or("Ripple overflow")?;
+                if !(1..=54000).contains(&frames)||end<=old.timeline.start.ticks||end>frames{return Err(err("Ripple duration outside limits"))}
+                let old_frames=d.sequence.frames;let samples=d.sequence.profile.checked_samples_at(frames.try_into()?)?;
+                // Global ripple: all subsequent items follow, except the full-span music bed.
+                for track in &mut d.sequence.tracks {for item in &mut track.items {
+                    if ids.contains(&item.id){continue}
+                    if track.role==Role::Music{
+                        if item.locked||item.timeline.start.ticks!=0||item.timeline.end_exclusive.ticks!=old_frames||!matches!(&item.source,Source::Loop(_)){return Err(err("Ripple requires an unlocked full-span music bed"))}
+                        item.timeline.end_exclusive.ticks=frames;item.source_range.end_exclusive.ticks=samples;continue
+                    }
+                    if item.timeline.start.ticks<boundary&&item.timeline.end_exclusive.ticks>boundary{return Err(err("Ripple boundary crosses another item"))}
+                    if item.timeline.start.ticks>=boundary{
+                        if item.locked||!item.effects.is_empty(){return Err(err("Ripple would move locked or effect-bearing item"))}
+                        item.timeline.start.ticks=item.timeline.start.ticks.checked_add(*delta_frames).ok_or("Ripple overflow")?;
+                        item.timeline.end_exclusive.ticks=item.timeline.end_exclusive.ticks.checked_add(*delta_frames).ok_or("Ripple overflow")?;
+                    }
+                }}
+                // Permit extension at the old sequence end; shrink only after trimming.
+                d.sequence.frames=old_frames.max(frames);
+                mutate(d,&Edit::TrimVideo{id:id.clone(),start_frame:old.timeline.start.ticks,end_frame:end})?;
+                d.sequence.frames=frames;d.sequence.samples=samples;
+            }
     }
-    for t in &mut d.sequence.tracks { t.items.sort_by_key(|i| i.timeline.start.ticks); }
-    // Reject any move that changes exact source-sample duration at fractional rates.
-    // A future resampling/retime command must handle that explicitly.
-    d.sequence.validate()?;
-    if &d == document { return Err(err("No change")); }
-    Ok(d)
+    Ok(())
 }
 fn affected(a: &migration::Document, b: &migration::Document) -> Vec<String> {
     use std::collections::BTreeMap;
@@ -126,7 +271,12 @@ fn affected(a: &migration::Document, b: &migration::Document) -> Vec<String> {
     }
     let old = index(a); let new = index(b);
     let ids: std::collections::BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
-    ids.into_iter().filter(|id| old.get(id) != new.get(id)).map(str::to_string).collect()
+    ids.into_iter().filter(|id| {
+        if old.get(id)!=new.get(id){return true}
+        // Ownership changes matter for an intact graphic moved by Split, even when its interval is unchanged.
+        if let Some((_,item))=new.get(id){if let Source::Composition(c)=&item.source{return a.sequence.compositions.get(c)!=b.sequence.compositions.get(c)}}
+        false
+    }).map(str::to_string).collect()
 }
 struct WriterLock(PathBuf);
 impl WriterLock {
@@ -257,3 +407,8 @@ pub(crate) fn render_snapshot(dir: &Path) -> Result<(migration::Document, super:
     let status = state.status()?;
     Ok((state.current.doc, original, status))
 }
+
+/// Read-only projection of the hash-verified journal. Media is verified separately by render preparation.
+#[derive(Clone, Debug)]
+pub struct View { pub document: migration::Document, pub status: Status }
+pub fn view(dir:&Path)->Result<View>{let _lock=WriterLock::acquire(dir)?;let s=replay(dir)?;let status=s.status()?;Ok(View{document:s.current.doc,status})}

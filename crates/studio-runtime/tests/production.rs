@@ -73,8 +73,26 @@ fn authored_sequence_roundtrip() {
  sequence::proof(&j,0,320,&before,&r).unwrap();sequence::proof(&j,95,320,&over,&r).unwrap();sequence::proof(&j,100,320,&after,&r).unwrap();
  let read=|f:&std::path::Path|{let b=fs::read(f).unwrap();let h=b"P6\n320 180\n255\n";assert!(b.starts_with(h));let i=h.len()+(30*320+160)*3;[b[i],b[i+1],b[i+2]]};
  let a=read(&before);let b=read(&over);let c=read(&after);assert!(a.iter().all(|v|*v<8));assert!(b[0]>180&&b[2]<30);assert!(c[2]>180&&c[0]<30);
+ // Exercise the same persistent monitor used by the V2 desktop. Compare its pixels to proof.
+ let session=preview::Session::new();let status=commands::status(&j).unwrap();
+ let wait=||{let deadline=std::time::Instant::now()+std::time::Duration::from_secs(90);loop{if let Some(v)=session.take(){break v}assert!(std::time::Instant::now()<deadline,"sequence monitor timeout");std::thread::sleep(std::time::Duration::from_millis(10));}};
+ session.request_sequence(j.clone(),status.revision,status.document_sha256.clone(),94,preview::Mode::Proof);let first=wait().unwrap();
+ session.request_sequence(j.clone(),status.revision,status.document_sha256.clone(),95,preview::Mode::Proof);let second=wait().unwrap();
+ assert_eq!(first.decoder_opens,second.decoder_opens);assert_eq!(second.frame,95);
+ let ppm=fs::read(&over).unwrap();assert_eq!(second.rgb,&ppm[b"P6\n320 180\n255\n".len()..]);
+ session.clear();
+ let stale=dir.join("stale.mp4");assert!(sequence::render_checked(&j,&stale,&dir.join("cache"),&r,128,Some((0,status.document_sha256.clone()))).is_err());assert!(!stale.exists());
+ println!("SEQUENCE_MONITOR_ACCEPTANCE {}",json!({"proof_equal":true,"decoder_reused":true,"stale_render_rejected":true,"last_ms":second.elapsed_ms}));
  let out=dir.join("sequence.mp4");let rep=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(rep["frames"],120);assert_eq!(rep["samples_per_channel"],192000);assert_eq!(rep["revision"],1);assert_eq!(rep["video_tracks"],2);assert_eq!(rep["sha256"],hash(&out).unwrap());
  assert!(sequence::render(&j,&out,&dir.join("cache"),&r,128).is_err());
  commands::commit(&j,Request{expected_revision:1,request_id:"undo".into(),change:Action::Undo}).unwrap();let undone=dir.join("undone.ppm");sequence::proof(&j,95,320,&undone,&r).unwrap();assert_eq!(read(&undone),c);
+ // R3: split the unlinked blue shot, then shorten its right portion with global ripple.
+ let blue_id=format!("v:{}",p.shots[1].id);
+ commands::commit(&j,Request{expected_revision:2,request_id:"razor".into(),change:Action::Edit{ops:vec![Edit::SplitVideo{id:blue_id,at_frame:105,new_id:"v:tail".into()}]}}).unwrap();
+ commands::commit(&j,Request{expected_revision:3,request_id:"ripple-tail".into(),change:Action::Edit{ops:vec![Edit::RippleVideo{id:"v:tail".into(),delta_frames:-5}]}}).unwrap();
+ let trimmed=dir.join("trimmed.mp4");let rep2=sequence::render(&j,&trimmed,&dir.join("cache"),&r,128).unwrap();
+ assert_eq!(rep2["frames"],115);assert_eq!(rep2["samples_per_channel"],184000);assert_eq!(rep2["revision"],4);assert_eq!(rep2["sha256"],hash(&trimmed).unwrap());
+ assert!(sequence::proof(&j,115,320,&dir.join("outside.ppm"),&r).is_err());
+ println!("ADVANCED_EDIT_DELIVERY {}",rep2);
  println!("SEQUENCE_ACCEPTANCE {}",rep);
 }
