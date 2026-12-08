@@ -31,3 +31,23 @@ fn graph_overlap_range_hash_and_transport_roundtrip(){
 fn concurrent_transport_cli(){
     let out=Command::new(env!("CARGO_BIN_EXE_douno-studio")).args(["transport-concurrent","64","10003"]).output().unwrap();assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));let j:serde_json::Value=serde_json::from_slice(&out.stdout).unwrap();assert_eq!(j["reference"]["sha256"],j["atomic"]["sha256"]);
 }
+
+#[test]
+fn graph_fade_bus_solo_clip_and_cancellation_across_blocks(){
+    let p=Scratch(std::env::temp_dir().join(format!("douno-graph-fade-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())));
+    fs::create_dir(&p.0).unwrap();
+    let samples:Vec<u8>=(0..2050).flat_map(|_|[0.5f32,-0.5f32].into_iter().flat_map(f32::to_le_bytes)).collect();
+    let hash=format!("{:x}",Sha256::digest(&samples));fs::write(p.0.join("voice.raw"),&samples).unwrap();
+    let clip=json!({"path":"voice.raw","sha256":hash,"at":0,"source_start":0,"frames":2050,"gain_start":0.0,"gain_end":2.0});
+    let m=json!({"schema":1,"sample_rate":48000,"frames":2050,"master_gain":2.0,"buses":[{"id":"a","gain":1.0},{"id":"b","gain":1.0}],"tracks":[
+      {"id":"voice","bus":"a","gain":1.0,"balance":0.0,"mute":false,"solo":true,"clips":[clip.clone()]},
+      {"id":"other","bus":"b","gain":4.0,"balance":0.0,"mute":false,"solo":false,"clips":[clip]}]});
+    let path=p.0.join("graph.json");fs::write(&path,serde_json::to_vec(&m).unwrap()).unwrap();
+    let full=p.0.join("full.raw");let receipt=audio_graph::render(&path,&full,0,2050,&Runner::default()).unwrap();
+    let raw=fs::read(&full).unwrap();assert_eq!(raw.len(),2050*8);assert_eq!(receipt.peak,2.0);assert_eq!(receipt.clipped_samples,2050);
+    let v=|i:usize|f32::from_le_bytes(raw[i*4..i*4+4].try_into().unwrap());
+    assert_eq!((v(0),v(1),v(4098),v(4099)),(0.0,0.0,1.0,-1.0));
+    let part=p.0.join("part.raw");audio_graph::render(&path,&part,1000,100,&Runner::default()).unwrap();assert_eq!(fs::read(part).unwrap(),raw[8000..8800]);
+    let r=Runner::default();r.cancel.store(true,std::sync::atomic::Ordering::Release);
+    let cancelled=p.0.join("cancelled.raw");assert!(audio_graph::render(&path,&cancelled,0,2050,&r).is_err());assert!(!cancelled.exists());
+}

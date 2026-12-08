@@ -120,7 +120,16 @@ pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Re
         writer.write_all(&encoded[..n*8])?;hash.update(&encoded[..n*8]);at=block_end;
     }
     writer.flush()?;writer.get_ref().sync_all()?;drop(writer);
-    for s in &mut sources{verify_source(s,r)?;if super::hash(&s.path)?!=s.expected{return Err(err("PCM pathname content changed"))}}
+    for s in &mut sources{
+        verify_source(s,r)?;
+        let resolved=fs::canonicalize(&s.path)?;
+        if resolved!=s.path||!resolved.starts_with(&root)||!fs::metadata(&resolved)?.is_file(){return Err(err("PCM pathname changed"))}
+        let file=File::open(&resolved)?;
+        let meta=file.metadata()?;
+        if !meta.is_file()||meta.len()!=s.bytes{return Err(err("PCM pathname size/type changed"))}
+        let mut reopened=SourceFile{file,bytes:s.bytes,expected:s.expected.clone(),path:resolved};
+        verify_source(&mut reopened,r)?;
+    }
     r.check()?;if fs::metadata(&target)?.len()!=count*8{return Err(err("Graph output length mismatch"))}
     let receipt=Receipt{provider:"native_pcm_range_graph_v1",manifest_sha256:format!("{:x}",Sha256::digest(&bytes)),output_sha256:format!("{:x}",hash.finalize()),start,frames:count,sample_rate:48000,channels:2,tracks:m.tracks.len(),buses:m.buses.len(),unique_sources:sources.len(),peak,rms:(sum/(count*2)as f64).sqrt(),clipped_samples:clipped,hardware_tested:false};
     fs::hard_link(target,out)?;Ok(receipt)
