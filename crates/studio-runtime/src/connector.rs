@@ -73,14 +73,18 @@ pub fn render_video(p:&Project,s:&Shot,w:u32,h:u32,dir:&Path,r:&Runner)->Result<
 }
 
 /// One persistent encoder and compositor, shared by the legacy and V2 routes.
-pub(crate) fn encode_timeline(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner)->Result<()> {
+pub(crate) fn encode_timeline(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner)->Result<()> {encode_mode(timeline,style,assume_sdr,frames,dir,r,None)}
+pub(crate) fn encode_hdr_timeline(timeline:&core::Project,style:&Style,frames:u64,dir:&Path,r:&Runner,cfg:&linear::hdr_delivery::Settings)->Result<()>{encode_mode(timeline,style,false,frames,dir,r,Some(cfg))}
+fn encode_mode(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>)->Result<()> {
     let (w,h)=(timeline.profile.width,timeline.profile.height);
-    let mut engine=linear::Engine::new_tiled(timeline,style,None,linear::budget_default(),assume_sdr)?;
+    let mut engine=if let Some(cfg)=hdr{linear::Engine::new_hdr(timeline,style,linear::budget_default(),cfg)?}else{linear::Engine::new_tiled(timeline,style,None,linear::budget_default(),assume_sdr)?};
     if engine.end!=frames{return Err(err("Timeline and delivery duration differ"))}
-    let filter="scale=in_range=pc:out_color_matrix=bt709:out_range=tv:flags=accurate_rnd,format=yuv420p".to_string();
+    let filter=if hdr.is_some(){"format=gbrp16le,zscale=pin=2020:tin=smpte2084:min=gbr:rin=full:p=2020:t=smpte2084:m=2020_ncl:r=limited,format=yuv420p10le,setparams=range=limited:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc".to_string()}else{"scale=in_range=pc:out_color_matrix=bt709:out_range=tv:flags=accurate_rnd,format=yuv420p".to_string()};
     let log=dir.join("native-encoder.log");
     let mut cmd=Command::new(env::var("DOUNO_FFMPEG").unwrap_or_else(|_|"ffmpeg".into()));
-    cmd.current_dir(dir).args(["-hide_banner","-nostdin","-loglevel","error","-n","-filter_threads","1","-f","rawvideo","-pixel_format","rgb48le","-video_size",&format!("{w}x{h}"),"-framerate","30","-i","pipe:0","-an","-vf",&filter,"-c:v","libx264","-preset","veryfast","-crf","18","-threads","2","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv","video.mp4"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(File::create(&log)?);
+    cmd.current_dir(dir).args(["-hide_banner","-nostdin","-loglevel","error","-n","-filter_threads","1","-f","rawvideo","-pixel_format","rgb48le","-video_size",&format!("{w}x{h}"),"-framerate","30","-i","pipe:0","-an","-vf",&filter]);
+    if hdr.is_some(){cmd.args(["-c:v","libx265","-preset","fast","-crf","16","-threads","2","-x265-params","pools=2:frame-threads=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:log-level=error","-pix_fmt","yuv420p10le","-color_primaries","bt2020","-color_trc","smpte2084","-colorspace","bt2020nc","-color_range","tv","-tag:v","hvc1","-movflags","+faststart+write_colr"]);}else{cmd.args(["-c:v","libx264","-preset","veryfast","-crf","18","-threads","2","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv"]);}
+    cmd.arg("video.mp4").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(File::create(&log)?);
     #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
     let mut child=Encoder(Some(cmd.spawn()?));
     let mut pipe=child.0.as_mut().unwrap().stdin.take().ok_or_else(||err("Encoder stdin unavailable"))?;

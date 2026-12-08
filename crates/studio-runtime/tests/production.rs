@@ -96,3 +96,26 @@ fn authored_sequence_roundtrip() {
  println!("ADVANCED_EDIT_DELIVERY {}",rep2);
  println!("SEQUENCE_ACCEPTANCE {}",rep);
 }
+
+#[test]
+#[ignore="requires FFmpeg with zscale and 10-bit x265"]
+fn mixed_hdr_sequence_delivery(){
+ let dir=std::env::temp_dir().join(format!("bym-pr008-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+ fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let sdr=dir.join("sdr.mp4");let pq=dir.join("pq.mp4");
+ r.ff(args(&["-f","lavfi","-i","color=white:s=160x90:r=30:d=1","-vf","format=yuv444p,geq=lum=235:cb=128:cr=128,setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709","-c:v","libx264","-threads","2","-x264-params","colorprim=bt709:transfer=bt709:colormatrix=bt709","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv","-movflags","+write_colr",sdr.to_str().unwrap()]),None,false).unwrap();
+ r.ff(args(&["-f","lavfi","-i","color=white:s=160x90:r=30:d=1","-vf","format=yuv444p10le,geq=lum=646:cb=512:cr=512,setparams=range=limited:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc","-c:v","libx265","-x265-params","pools=2:frame-threads=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:log-level=error","-pix_fmt","yuv420p10le","-color_primaries","bt2020","-color_trc","smpte2084","-colorspace","bt2020nc","-color_range","tv","-movflags","+write_colr",pq.to_str().unwrap()]),None,false).unwrap();
+ let cfg=douno_linear_render::hdr_delivery::Settings::default();
+ let conform=dir.join("conformed.mp4");douno_linear_render::hdr_delivery::conform(&sdr,&conform,&cfg).unwrap();
+ assert!(plan(&r,&[pq.clone()],"","cine","",false).is_err());
+ let mut p=plan_hdr(&r,&[sdr,pq],"","cine","",false).unwrap();p.profile="test".into();p.normalize=false;
+ assert_eq!(validate(&p).unwrap(),60);
+ let v1=dir.join("mixed.json");save_new(&v1,&p).unwrap();let v2=dir.join("mixed.v2.json");migration::migrate(&v1,&v2).unwrap();let journal=dir.join("journal");commands::init(&v2,&journal).unwrap();
+ let cache=dir.join("cache");let out=dir.join("mixed-pq.mp4");assert!(sequence::render(&journal,&dir.join("invalid-sdr.mp4"),&cache,&r,128).is_err());
+ let rep=sequence::render_hdr(&journal,&out,&cache,&r,128,&cfg).unwrap();assert_eq!(rep["frames"],60);assert_eq!(rep["samples_per_channel"],96000);assert_eq!(rep["provider"],"native_pq_sequence_cpu");
+ let inspect=r.probe(&out,true).unwrap();let stream=inspect["streams"].as_array().unwrap().iter().find(|s|s["codec_type"]=="video").unwrap();assert_eq!(stream["color_transfer"],"smpte2084");assert_eq!(stream["pix_fmt"],"yuv420p10le");
+ let get=|frame:u32|{let raw=dir.join(format!("patch-{frame}.raw"));let filter=format!("select=eq(n\\,{frame}),zscale=pin=2020:tin=smpte2084:min=2020_ncl:rin=limited:p=2020:t=smpte2084:m=gbr:r=full,format=gbrp16le,format=rgb48le");r.ff(args(&["-i",out.to_str().unwrap(),"-vf",&filter,"-frames:v","1","-f","rawvideo",raw.to_str().unwrap()]),None,false).unwrap();let bytes=fs::read(raw).unwrap();assert_eq!(bytes.len(),320*180*6);let i=(90*320+160)*6;douno_linear_render::hdr::pq_decode(u16::from_le_bytes([bytes[i],bytes[i+1]])as f64/65535.)};
+ let a=get(10);let b=get(40);assert!((a-203.).abs()<15.,"SDR white={a}");assert!(b>400.&&b<800.,"HDR patch={b}");
+ let proof=dir.join("proof.ppm");sequence::proof_hdr(&journal,40,&proof,&r,&cfg).unwrap();assert!(fs::read(proof).unwrap().starts_with(b"P6\n320 180\n255\n"));
+ println!("HDR_SEQUENCE_ACCEPTANCE {}",json!({"frames":60,"samples_per_channel":96000,"sdr_white_nits":a,"hdr_patch_nits":b,"receipt":rep,"proof":"sdr approximation"}));
+}
