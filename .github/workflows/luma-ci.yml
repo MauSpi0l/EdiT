@@ -42,3 +42,32 @@ jobs:
         with:
           name: luma-web-0.3.0
           path: frontend/luma/dist/
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend/luma
+    env:
+      CHROMIUM: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test-only dependencies
+        run: |
+          python -m pip install playwright==1.57.0
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          test -x "$CHROMIUM"
+      - run: python tests/generate_fixtures.py
+      - run: python tests/browser_smoke.py
+      - run: python tests/media_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: luma-browser-acceptance
+          path: |
+            frontend/luma/validation/
+            frontend/luma/preview/
