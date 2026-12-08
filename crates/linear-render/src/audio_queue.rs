@@ -9,6 +9,16 @@ pub struct FillPlan {
     pub count: usize,
 }
 
+/// Decode on the producer thread before taking the shared state lock.
+pub fn decode_pcm(bytes: &[u8], out: &mut [[f32; 2]]) -> bool {
+    if out.len().checked_mul(8) != Some(bytes.len()) { return false; }
+    for (b, frame) in bytes.chunks_exact(8).zip(out.iter_mut()) {
+        *frame = [f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                  f32::from_le_bytes([b[4], b[5], b[6], b[7]])];
+    }
+    true
+}
+
 pub struct AudioQueue {
     slots: Box<[[f32; 2]]>,
     head: usize,
@@ -53,6 +63,39 @@ impl AudioQueue {
         }
         self.len += plan.count;
         true
+    }
+
+    /// Publish predecoded frames in at most two contiguous copies.
+    /// Reject outdated producer work even when a seek returns to the same sample.
+    pub fn commit_frames(&mut self, plan: FillPlan, epoch: u64, cursor: u64, frames: &[[f32; 2]]) -> bool {
+        if plan.epoch != epoch || cursor.checked_add(self.len as u64) != Some(plan.at)
+            || plan.count == 0 || plan.count != frames.len() || plan.count > self.slots.len() - self.len {
+            return false;
+        }
+        let cap = self.slots.len();
+        let tail = (self.head + self.len) % cap;
+        let first = plan.count.min(cap - tail);
+        self.slots[tail..tail + first].copy_from_slice(&frames[..first]);
+        self.slots[..plan.count - first].copy_from_slice(&frames[first..]);
+        self.len += plan.count;
+        true
+    }
+
+    /// Consume a bounded interleaved block. Caller owns silence initialization.
+    /// Return actual stereo frames consumed, leaving untouched tail samples.
+    pub fn drain_interleaved(&mut self, out: &mut [f32], max_frames: usize) -> usize {
+        let n = self.len.min(out.len() / 2).min(max_frames);
+        let cap = self.slots.len();
+        let first = n.min(cap - self.head);
+        for (pair, frame) in out[..first * 2].chunks_exact_mut(2).zip(&self.slots[self.head..self.head + first]) {
+            pair.copy_from_slice(frame);
+        }
+        for (pair, frame) in out[first * 2..n * 2].chunks_exact_mut(2).zip(&self.slots[..n - first]) {
+            pair.copy_from_slice(frame);
+        }
+        self.head = (self.head + n) % cap;
+        self.len -= n;
+        n
     }
 
     pub fn pop(&mut self) -> Option<[f32; 2]> {
@@ -118,6 +161,39 @@ mod tests {
         assert!(q.commit(new, 5, 10, &data));
         assert!(!q.commit(new, 5, 10, &data));
         assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn predecoded_wrap_and_interleaved_drain() {
+        let mut q = AudioQueue::new(3);
+        let p = q.plan(7, 0, 5, 3).unwrap();
+        let mut block = [[0.; 2]; 3];
+        assert!(!decode_pcm(&[0; 7], &mut block));
+        assert!(decode_pcm(&pcm(&[[1., 2.], [3., 4.], [5., 6.]]), &mut block));
+        assert!(q.commit_frames(p, 7, 0, &block));
+        let mut out = [0.; 5];
+        assert_eq!(q.drain_interleaved(&mut out, 2), 2);
+        assert_eq!(out, [1., 2., 3., 4., 0.]);
+        let p = q.plan(7, 2, 5, 2).unwrap();
+        assert!(q.commit_frames(p, 7, 2, &[[7., 8.], [9., 10.]]));
+        let mut out = [0.; 8];
+        assert_eq!(q.drain_interleaved(&mut out, 10), 3);
+        assert_eq!(out, [5., 6., 7., 8., 9., 10., 0., 0.]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn prepared_block_survives_consumption_not_seek() {
+        let mut q = AudioQueue::new(4);
+        let p = q.plan(1, 0, 4, 2).unwrap();
+        assert!(q.commit_frames(p, 1, 0, &[[1., 1.]; 2]));
+        let p = q.plan(1, 0, 4, 2).unwrap();
+        let mut out = [0.; 2];
+        assert_eq!(q.drain_interleaved(&mut out, 1), 1);
+        assert!(q.commit_frames(p, 1, 1, &[[2., 2.]; 2]));
+        q.clear();
+        assert!(!q.commit_frames(p, 2, 2, &[[2., 2.]; 2]));
+        assert!(q.is_empty());
     }
 
     #[test]
