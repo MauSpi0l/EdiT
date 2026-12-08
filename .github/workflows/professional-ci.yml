@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
   push:
     branches: ['integration/**','development/**','feature/**']
-    paths: ['crates/**','Cargo.toml','Cargo.lock','demo/**','examples/**','scripts/**','.github/workflows/professional-ci.yml','.github/workflows/luma-ci.yml','docs/PR-012-EXECUTABILITY.md','docs/INSTALL-WINDOWS.md']
+    paths: ['crates/**','Cargo.toml','Cargo.lock','demo/**','examples/**','scripts/**','.github/workflows/professional-ci.yml','.github/workflows/luma-ci.yml','docs/PR-012-EXECUTABILITY.md','docs/INSTALL-WINDOWS.md','docs/LUMA-PIPELINE-LEDGER.md']
   pull_request:
     branches: ['main','integration/**']
 permissions:
