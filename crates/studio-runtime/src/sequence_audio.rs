@@ -95,23 +95,31 @@ fn span(i:&douno_core::project_v2::Item)->Result<(u64,u64)>{
     Ok((a.checked_mul(SPF).ok_or("timeline overflow")?,z.checked_mul(SPF).ok_or("timeline overflow")?))
 }
 fn intersects(a:u64,z:u64,start:u64,end:u64)->bool{a<end&&z>start}
-pub fn render(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64)->Result<Value>{render_impl(journal,out,cache,start,count,mix,r,budget_mib,None)}
+pub fn render(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64)->Result<Value>{render_impl(journal,out,cache,start,count,mix,r,budget_mib,None,None)}
 pub fn render_cached(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:&Path,block_budget_mib:u64)->Result<Value>{
     fs::create_dir_all(cache)?;fs::create_dir_all(blocks)?;
     let a=fs::canonicalize(cache)?;let b=fs::canonicalize(blocks)?;
     if a.starts_with(&b)||b.starts_with(&a){return Err(err("Source and mix caches must be separate directories"))}
-    render_impl(journal,out,&a,start,count,mix,r,budget_mib,Some((&b,block_budget_mib)))
+    render_impl(journal,out,&a,start,count,mix,r,budget_mib,Some((&b,block_budget_mib)),None)
 }
-fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:Option<(&Path,u64)>)->Result<Value>{
+/// Only for a private per-batch scratch output. Caller must finish the lease before publication.
+pub(crate) fn render_cached_leased(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:&Path,block_budget_mib:u64,lease:&execution::MediaLease)->Result<Value>{
+    fs::create_dir_all(cache)?;fs::create_dir_all(blocks)?;
+    let a=fs::canonicalize(cache)?;let b=fs::canonicalize(blocks)?;
+    if a.starts_with(&b)||b.starts_with(&a){return Err(err("Source and mix caches must be separate directories"))}
+    render_impl(journal,out,&a,start,count,mix,r,budget_mib,Some((&b,block_budget_mib)),Some(lease))
+}
+fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:Option<(&Path,u64)>,lease:Option<&execution::MediaLease>)->Result<Value>{
     if out.exists()||!(64..=32768).contains(&budget_mib){return Err(err("New output and valid cache budget required"))}
     r.check()?;
-    let (doc,original,status)=commands::render_snapshot(journal)?;
+    let owned;
+    let (doc,original,status)=if let Some(l)=lease{(&l.doc,&l.original,&l.status)}else{owned=commands::render_snapshot(journal)?;(&owned.0,&owned.1,&owned.2)};
     let seq=&doc.sequence;seq.validate()?;
     if seq.profile.fps!=douno_core::Rational::FPS_30||seq.frames<=0||seq.frames as u64>MAX_FRAMES{return Err(err("Sequence audio currently supports 30 fps and 30 minutes"))}
     let total:u64=seq.samples.try_into()?;let end=start.checked_add(count).ok_or("range overflow")?;
     if count==0||end>total{return Err(err("Audio range outside sequence"))}
     let preparation_start=if mix.dsp.active(){0}else{start};
-    let input=fingerprint(&original)?;
+    let input=if let Some(l)=lease{l.input.clone()}else{fingerprint(original)?};
     if input!=doc.dependencies_sha256{return Err(err("Sequence dependencies changed"))}
     check_mix(mix,seq,&status,original.music_gain)?;
     let tracks:Vec<_>=seq.tracks.iter().filter(|t|matches!(t.role,Role::Dialogue|Role::Music)).collect();
@@ -184,9 +192,11 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
         }else{audio_graph::render_dsp(&mp,&pcm,start,count,r,&mix.dsp)?}
     }else if let Some((path,budget))=blocks{audio_graph::render_cached(&mp,&pcm,start,count,r,path,budget)?}else{audio_graph::render(&mp,&pcm,start,count,r)?};
     r.check()?;
-    if fingerprint(&original)?!=input{return Err(err("Sequence dependencies changed during audio export"))}
-    let current=commands::status(journal)?;
-    if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audio export"))}
+    if lease.is_none(){
+        if fingerprint(original)?!=input{return Err(err("Sequence dependencies changed during audio export"))}
+        let current=commands::status(journal)?;
+        if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audio export"))}
+    }
     let controls_sha256=key(mix)?;
     let result=json!({"provider":"journal_v2_native_range_audio","revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.dsp.active(){Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
     r.check()?;fs::hard_link(pcm,out)?;Ok(result)
