@@ -55,3 +55,5 @@ G R2 tools: `Start-NativeSession.ps1 -ProxyRoot ROOT` selects verified proxy pre
 G R3: `python multimedia/tools/bench_session.py 'http://127.0.0.1:PORT/#TOKEN' --batches 24 --mode av` records transport latency/throughput and warm parity. Use separate fresh original/proxy sessions for fair cold comparisons. This measures RPC, not display FPS or acoustic latency. Digital fixture verified locally and added to CI.
 
 G R4: after qualifying your proxy with Test-WindowsMedia.ps1, optionally start `Start-NativeSession.ps1 -StudioExe ... -Journal ... -ProxyRoot ... -D3D11` on Windows. Explicit experimental hardware-only FFmpeg D3D11VA decode; no implicit CPU fallback, no zero-copy or MF Source Reader yet. The A/V monitor now reports logical FPS, first-frame delay, dropped frames and rebuffer time (not physical display or speaker latency).
+
+G R5: optional `mf-dxgi-probe.exe SOURCE FRAMES` qualifies native MF Source Reader NV12 DXGI surfaces. Build from repo root using `crates/media-io/providers/windows-mf/Build-MfProbe.ps1 -Output <new exe>`. Windows SDK/MSVC needed; CI compiles, actual GPU run local. Separate from FFmpeg D3D11VA monitor.

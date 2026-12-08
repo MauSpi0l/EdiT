@@ -70,6 +70,8 @@ jobs:
           & $bin.FullName -version
       - name: Production E2E (all ignored media cases)
         run: cargo test --locked -p douno-studio --test production -- --ignored --nocapture --test-threads=1
+      - name: Compile Windows Media Foundation DXGI prototype (no GPU run)
+        run: ./crates/media-io/providers/windows-mf/Build-MfProbe.ps1 -Output target/mf-dxgi-probe.exe
       - name: Native audio state tests
         run: cargo test --locked -p douno-studio --features native-audio --lib
       - name: Release build
@@ -130,6 +132,7 @@ jobs:
           if-no-files-found: error
           path: |
             target/release/douno-studio.exe
+            target/mf-dxgi-probe.exe
             BUILD-RECEIPT.json
             LICENSE-INVENTORY.json
             Cargo.lock
