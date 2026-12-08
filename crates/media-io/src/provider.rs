@@ -1,7 +1,7 @@
 //! Provider contract for exact indexed frames. No process or network in NativeY4m.
 //! 8-bit progressive centered 4:2:0, limited-range Rec.709 explicitly assumed.
 use crate::{native::Y4m,vfr::Index};
-use douno_core::{Result,SR};
+use douno_core::Result;
 use std::{path::Path,fs::File,io::{BufRead,BufReader}};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Kind{External,NativeY4m}
@@ -15,14 +15,16 @@ pub fn native_header(path:&Path)->Result<()>{
  let h=std::str::from_utf8(&b)?;
  if !h.starts_with("YUV4MPEG2 ")||!h.split_whitespace().any(|t|t=="C420jpeg"){return Err("Native decode requires C420jpeg centered chroma".into())}
  // Do not reinterpret full range, unknown color extensions or other chroma siting.
+ let mut tags=std::collections::BTreeSet::new();
  for t in h.split_whitespace().skip(1){
+  let k=t.as_bytes()[0];if !matches!(k,b'W'|b'H'|b'F'|b'I'|b'A'|b'C'|b'X')||!tags.insert(k){return Err("Unsupported or repeated Y4M header tag".into())}
   if t.starts_with('X')&&t!="XCOLORRANGE=LIMITED"{return Err(format!("Unsupported Y4M extension {t}").into())}
   if t.starts_with('C')&&t!="C420jpeg"{return Err("Conflicting Y4M chroma".into())}
  }
  Ok(())
 }
 pub fn inspect(path:&Path)->Result<(Index,usize,usize)>{
- native_header(path)?;let v=Y4m::open(path)?;
+ native_header(path)?;let v=Y4m::open_strict(path)?;
  let num:u32=v.fps_den.try_into()?;let den:u32=v.fps_num.try_into()?;
  let n=v.frame_count();if n>216000{return Err("Native presentation index frame limit".into())}
  let idx=Index{version:1,source:String::new(),width:2,height:2,num,den,pts:(0..n as i64).collect(),key_ordinals:(0..n).collect(),end:n as i64,rgb_hash:String::new(),transfer:"bt709".into(),primaries:"bt709".into(),matrix:"bt709".into(),range:"tv".into()};
@@ -30,7 +32,7 @@ pub fn inspect(path:&Path)->Result<(Index,usize,usize)>{
 }
 pub struct NativeReader{video:Y4m,planes:Vec<u8>}
 impl NativeReader{
- pub fn open(path:&Path)->Result<Self>{native_header(path)?;Ok(Self{video:Y4m::open(path)?,planes:Vec::new()})}
+ pub fn open(path:&Path)->Result<Self>{native_header(path)?;Ok(Self{video:Y4m::open_strict(path)?,planes:Vec::new()})}
  pub fn read(&mut self,ordinal:usize,w:usize,h:usize,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{
   let (sw,sh)=(self.video.width,self.video.height);
   if w==0||h==0||w>sw||h>sh{return Err("Invalid native output geometry".into())}

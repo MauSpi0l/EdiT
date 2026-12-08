@@ -61,10 +61,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                     let duration=s.available.checked_mul(SPF).ok_or_else(||err("Source duration overflow"))?;
                     assets.entry(id.clone()).or_insert_with(||core::Asset{id:id.clone(),path:PathBuf::from(&s.path),map:core::ClipMap{schema:core::SCHEMA,hash:id.clone(),analyzer:"sequence-adapter".into(),duration,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:s.has_audio}});
                     if original.fit=="cover" {
-                        let info=r.probe(Path::new(&s.path),false)?;
-                        let stream=stream(&info,"video")?;
-                        let sw=stream["width"].as_u64().filter(|v|*v>0).ok_or_else(||err("Missing width"))? as usize;
-                        let sh=stream["height"].as_u64().filter(|v|*v>0).ok_or_else(||err("Missing height"))? as usize;
+                        let [sw,sh]=source_geometry(r,Path::new(&s.path),hdr.is_none()&&original.assume_sdr)?;
                         let (zoom,position)=linear::framing::cover([sw,sh],[w,h],[0.5,0.5]);
                         style.layers.insert(next,Layer{zoom,position,..Default::default()});
                     }

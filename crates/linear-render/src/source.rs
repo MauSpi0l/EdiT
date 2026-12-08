@@ -73,7 +73,7 @@ impl Decoder{
   if self.loaded==Some(target){return Ok(())}self.loaded=None;
   match &mut self.inner{
    DecodeInner::Native(d)=>d.read(target,s.w,s.h,&mut self.raw,cancel)?,
-   DecodeInner::External(d)=>{std::mem::swap(&mut self.raw,&mut d.raw);let result=d.load(s,target,cancel);std::mem::swap(&mut self.raw,&mut d.raw);result?;}
+   DecodeInner::External(d)=>{std::mem::swap(&mut self.raw,&mut d.raw);d.raw.resize(s.bytes(),0);let result=d.load(s,target,cancel);std::mem::swap(&mut self.raw,&mut d.raw);result?;}
   }
   self.loaded=Some(target);self.next=target+1;Ok(())
  }

@@ -38,7 +38,7 @@ fn prepare_base(p:&Project,s:&Shot,w:u32,h:u32)->Result<(core::Project,Style)>{
     let (mut style,_)=read_style(s)?;
     // User style overrides geometry; default cover is a dimensionless scale.
     if p.fit=="cover"&&!style.layers.contains_key(&1){
-        let info=Runner::default().probe(Path::new(&s.path),false)?;let v=stream(&info,"video")?;let sw=v["width"].as_u64().filter(|v|*v>0).ok_or_else(||err("Source width unavailable"))? as usize;let sh=v["height"].as_u64().filter(|v|*v>0).ok_or_else(||err("Source height unavailable"))? as usize;let (zoom,position)=linear::framing::cover([sw,sh],[w,h],[0.5,0.5]);
+        let [sw,sh]=source_geometry(&Runner::default(),Path::new(&s.path),p.assume_sdr)?;let (zoom,position)=linear::framing::cover([sw,sh],[w,h],[0.5,0.5]);
         style.layers.insert(1,linear::compositor::Layer{zoom,position,..Default::default()});
     }
     Ok((timeline,style))
