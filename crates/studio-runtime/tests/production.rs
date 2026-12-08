@@ -52,3 +52,29 @@ fn shared_audio_adaptive_roundtrip(){
  let cache=dir.join("cache");let pcm=dir.join("mix.raw");let samples=audio_mix::premix(&p,&pcm,&cache,&r,128).unwrap();assert_eq!(samples,144000);assert_eq!(fs::metadata(&pcm).unwrap().len(),samples*8);let raw=fs::read(&pcm).unwrap();assert!(raw.chunks_exact(4).any(|b|f32::from_le_bytes(b.try_into().unwrap()).abs()>0.001));
  let a=render(&p,&dir.join("original.mp4"),&cache,&r,128).unwrap();assert_eq!(a.audio_hits,1);let styles=dir.join("adaptive");let q=connector::adaptive_project(&p,&styles,0.65,&r).unwrap();assert!(styles.join("shot-0000/clip-1.cube").is_file());assert!(!q.shots[0].native_style.is_empty());let q2=load(&styles.join("production.studio.json")).unwrap();assert_eq!(q,q2);let b=render(&q,&dir.join("graded.mp4"),&cache,&r,128).unwrap();assert_eq!(b.frames,90);assert_eq!(b.audio_hits,1);assert_eq!(b.video_hits,0);let second=dir.join("mix2.raw");audio_mix::premix(&q,&second,&cache,&r,128).unwrap();assert_eq!(hash(&pcm).unwrap(),hash(&second).unwrap());println!("SHARED_AUDIO_ADAPTIVE_ACCEPTANCE {}",json!({"samples":samples,"audio_cache_shared":true,"pcm_unchanged_by_color":true,"adaptive_lut":true}));
 }
+
+#[test]
+#[ignore="requires FFmpeg, ffprobe and a local vector font"]
+fn authored_sequence_roundtrip() {
+ use douno_studio::commands::{Action,Edit,Request};
+ let dir=std::env::temp_dir().join(format!("bym-pr005-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+ fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let red=dir.join("red.mp4");let blue=dir.join("blue.mp4");let music=dir.join("music.wav");
+ for (path,color,duration) in [(&red,"red",3),(&blue,"blue",1)] {
+   r.ff(args(&["-f","lavfi","-i",&format!("color=c={color}:s=160x90:r=30:d={duration}"),"-f","lavfi","-i",&format!("sine=f=440:r=48000:d={duration}"),"-shortest","-c:v","libx264","-threads","2","-c:a","aac","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709",path.to_str().unwrap()]),None,false).unwrap();
+ }
+ r.ff(args(&["-f","lavfi","-i","sine=f=160:r=48000:d=4",music.to_str().unwrap()]),None,false).unwrap();
+ let mut p=plan(&r,&[red,blue],music.to_str().unwrap(),"cine","CUT",true).unwrap();p.profile="test".into();p.assume_sdr=true;p.normalize=false;p.clean_dialogue=false;p.shots[1].dialogue=false;
+ let total=validate(&p).unwrap();assert_eq!(total,120);
+ let id=format!("v:{}",p.shots[0].id);
+ let original=dir.join("original.json");save_new(&original,&p).unwrap();let v2=dir.join("v2.json");migration::migrate(&original,&v2).unwrap();let j=dir.join("journal");commands::init(&v2,&j).unwrap();
+ commands::commit(&j,Request{expected_revision:0,request_id:"overlay".into(),change:Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::MoveVideo{id,track:"V2".into(),start_frame:10}]}}).unwrap();
+ let before=dir.join("gap.ppm");let over=dir.join("over.ppm");let after=dir.join("after.ppm");
+ sequence::proof(&j,0,320,&before,&r).unwrap();sequence::proof(&j,95,320,&over,&r).unwrap();sequence::proof(&j,100,320,&after,&r).unwrap();
+ let read=|f:&std::path::Path|{let b=fs::read(f).unwrap();let h=b"P6\n320 180\n255\n";assert!(b.starts_with(h));let i=h.len()+(30*320+160)*3;[b[i],b[i+1],b[i+2]]};
+ let a=read(&before);let b=read(&over);let c=read(&after);assert!(a.iter().all(|v|*v<8));assert!(b[0]>180&&b[2]<30);assert!(c[2]>180&&c[0]<30);
+ let out=dir.join("sequence.mp4");let rep=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(rep["frames"],120);assert_eq!(rep["samples_per_channel"],192000);assert_eq!(rep["revision"],1);assert_eq!(rep["video_tracks"],2);assert_eq!(rep["sha256"],hash(&out).unwrap());
+ assert!(sequence::render(&j,&out,&dir.join("cache"),&r,128).is_err());
+ commands::commit(&j,Request{expected_revision:1,request_id:"undo".into(),change:Action::Undo}).unwrap();let undone=dir.join("undone.ppm");sequence::proof(&j,95,320,&undone,&r).unwrap();assert_eq!(read(&undone),c);
+ println!("SEQUENCE_ACCEPTANCE {}",rep);
+}
