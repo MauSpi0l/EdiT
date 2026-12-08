@@ -70,7 +70,7 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     assert first['sha']==hashlib.sha256(reference_audio.read_bytes()).hexdigest(),first
     assert stats2['resident_pcm_bytes']<=819200
     perf=page.locator('#perf').inner_text();assert 'p95' in perf
-    metrics=json.loads(page.locator('#perf').get_attribute('data-metrics'));assert metrics['requested_frames']==10 and metrics['presented_frames']+metrics['dropped_frames']==10 and metrics['first_frame_ms']>=0 and metrics['scope']=='logical_canvas_updates_not_physical',metrics
+    metrics=json.loads(page.locator('#perf').get_attribute('data-metrics'));assert metrics['requested_frames']==10 and metrics['presented_frames']+metrics['dropped_frames']==10 and metrics['first_frame_ms']>=0 and metrics['scope']=='logical_canvas_updates_not_physical' and metrics['batch_policy']=='adaptive_2_to_8' and 1<=metrics['min_batch_frames']<=metrics['max_batch_frames']<=8,metrics
     (root/'preview').mkdir(exist_ok=True);page.screenshot(path=str(root/'preview/native-session.png'))
     page.locator('#undo').click();expect(page.locator('#status')).to_contain_text('revisión 2',timeout=15000);assert page.locator('.clip[data-role=video]').count()==1
     page.locator('#close').click();expect(page.locator('#status')).to_contain_text('Sesión cerrada',timeout=15000);assert not errors,errors
