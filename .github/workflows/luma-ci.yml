@@ -1,0 +1,73 @@
+name: LUMA frontend CI
+on:
+  push:
+    branches: ['feature/**','integration/**','development/**']
+    paths: ['frontend/luma/**','.github/workflows/luma-ci.yml']
+  pull_request:
+    paths: ['frontend/luma/**','.github/workflows/luma-ci.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: frontend/luma
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python build.py --check
+      - run: node tests/model.test.cjs
+      - name: JavaScript syntax
+        run: |
+          node --check studio/src/config.js
+          node --check studio/src/model.js
+          node --check studio/src/studio.js
+          node --check multimedia/browser/media.js
+          node --check glass-suite/src/config.js
+          node --check glass-suite/src/app.js
+          node --check glass-suite/src/renderer.js
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'windows-latest'
+        with:
+          name: luma-web-0.3.0
+          path: frontend/luma/dist/
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend/luma
+    env:
+      CHROMIUM: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test-only dependencies
+        run: |
+          python -m pip install playwright==1.57.0
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          test -x "$CHROMIUM"
+      - run: python tests/generate_fixtures.py
+      - run: python tests/browser_smoke.py
+      - run: python tests/media_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: luma-browser-acceptance
+          path: |
+            frontend/luma/validation/
+            frontend/luma/preview/
