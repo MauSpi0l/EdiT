@@ -114,7 +114,7 @@ impl Session {
 mod tests {
  use super::*;
  use douno_core::*;
- fn root()->PathBuf{std::env::temp_dir().join(format!("session-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()))}
+ fn root()->PathBuf{static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);std::env::temp_dir().join(format!("session-{}-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)))}
  fn base()->Project{Project{schema:SCHEMA,seed:7,tone:"test".into(),profile:OutputProfile{width:320,height:180,fps:Rational{num:30,den:1}},music:"music.wav".into(),music_map:MusicMap{schema:SCHEMA,hash:"m".into(),analyzer:"test".into(),sample_rate:SR,duration:SR,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:vec![],tracks:vec![],commands:vec![],notes:vec![]}}
  fn add(id:u64)->Command{Command::AddTrack{id,kind:TrackKind::Video}}
  #[test]fn reopen_branch_and_recovery(){let root=root();{let mut s=Session::create(&root,base()).unwrap();s.edit(vec![add(1),add(2)]).unwrap();s.edit(vec![add(3)]).unwrap();s.undo().unwrap();assert_eq!(s.project().tracks.len(),2);assert!(Session::open(&root).is_err());}fs::write(root.join("revision.pending"),b"truncated").unwrap();{let mut s=Session::open(&root).unwrap();assert_eq!(s.status().redo,1);s.redo().unwrap();assert_eq!(s.project().tracks.len(),3);s.undo().unwrap();s.edit(vec![add(4)]).unwrap();assert!(s.redo().is_err());assert_eq!(s.project().tracks[2].id,4);assert_eq!(s.status().revision,6);}let s=Session::open(&root).unwrap();assert_eq!(s.project().tracks[2].id,4);drop(s);fs::remove_dir_all(root).unwrap();}

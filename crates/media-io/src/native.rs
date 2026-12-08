@@ -12,7 +12,9 @@ impl Y4m {
   if offsets.is_empty(){return Err("empty Y4M".into())}Ok(Self{reader,width:w,height:h,fps_num:rate.0,fps_den:rate.1,offsets,size})
  }
  pub fn duration(&self)->u64{((self.offsets.len() as u128*SR as u128*self.fps_den as u128)/self.fps_num as u128)as u64}
- pub fn frame_at(&mut self,sample:u64,buf:&mut Vec<u8>)->Result<()>{let i=((sample as u128*self.fps_num as u128)/(SR as u128*self.fps_den as u128))as usize;let start=*self.offsets.get(i).ok_or("sample outside Y4M")?;self.reader.seek(SeekFrom::Start(start))?;buf.resize(self.size,0);self.reader.read_exact(buf)?;Ok(())}
+ pub fn frame_count(&self)->usize{self.offsets.len()}
+ pub fn frame_at(&mut self,sample:u64,buf:&mut Vec<u8>)->Result<()>{let i=((sample as u128*self.fps_num as u128)/(SR as u128*self.fps_den as u128))as usize;self.read_ordinal(i,buf)}
+ pub fn read_ordinal(&mut self,i:usize,buf:&mut Vec<u8>)->Result<()>{let start=*self.offsets.get(i).ok_or("sample outside Y4M")?;self.reader.seek(SeekFrom::Start(start))?;buf.resize(self.size,0);self.reader.read_exact(buf)?;Ok(())}
 }
 pub fn is_y4m(p:&Path)->bool{p.extension().is_some_and(|s|s.eq_ignore_ascii_case("y4m"))}
 pub fn is_wav(p:&Path)->bool{p.extension().is_some_and(|s|s.eq_ignore_ascii_case("wav"))}
