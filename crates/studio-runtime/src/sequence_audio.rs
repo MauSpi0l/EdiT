@@ -67,7 +67,14 @@ fn span(i:&douno_core::project_v2::Item)->Result<(u64,u64)>{
     Ok((a.checked_mul(SPF).ok_or("timeline overflow")?,z.checked_mul(SPF).ok_or("timeline overflow")?))
 }
 fn intersects(a:u64,z:u64,start:u64,end:u64)->bool{a<end&&z>start}
-pub fn render(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64)->Result<Value>{
+pub fn render(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64)->Result<Value>{render_impl(journal,out,cache,start,count,mix,r,budget_mib,None)}
+pub fn render_cached(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:&Path,block_budget_mib:u64)->Result<Value>{
+    fs::create_dir_all(cache)?;fs::create_dir_all(blocks)?;
+    let a=fs::canonicalize(cache)?;let b=fs::canonicalize(blocks)?;
+    if a.starts_with(&b)||b.starts_with(&a){return Err(err("Source and mix caches must be separate directories"))}
+    render_impl(journal,out,&a,start,count,mix,r,budget_mib,Some((&b,block_budget_mib)))
+}
+fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:Option<(&Path,u64)>)->Result<Value>{
     if out.exists()||!(64..=32768).contains(&budget_mib){return Err(err("New output and valid cache budget required"))}
     r.check()?;
     let (doc,original,status)=commands::render_snapshot(journal)?;
@@ -139,7 +146,7 @@ pub fn render(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r
     if music_items!=usize::from(music_id.is_some()){return Err(err("Music loop differs from verified original"))}
     if manifest.tracks.is_empty(){manifest.tracks.push(audio_graph::Track{id:"silence".into(),bus:"dialogue".into(),gain:1.,balance:0.,mute:false,solo:false,clips:vec![]});}
     let mp=dir.join("graph.json");save_new(&mp,&manifest)?;
-    let pcm=dir.join("result.raw");let receipt=audio_graph::render(&mp,&pcm,start,count,r)?;
+    let pcm=dir.join("result.raw");let receipt=if let Some((path,budget))=blocks{audio_graph::render_cached(&mp,&pcm,start,count,r,path,budget)?}else{audio_graph::render(&mp,&pcm,start,count,r)?};
     r.check()?;
     if fingerprint(&original)?!=input{return Err(err("Sequence dependencies changed during audio export"))}
     let current=commands::status(journal)?;

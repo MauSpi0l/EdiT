@@ -14,6 +14,8 @@ pub mod automation;
 pub mod preview;
 pub mod audio_mix;
 pub mod audio_graph;
+mod audio_block_cache;
+pub use audio_block_cache::Stats as AudioBlockCacheStats;
 pub mod sequence_audio;
 #[cfg(feature="native-audio")] pub mod playback;
 mod typography;

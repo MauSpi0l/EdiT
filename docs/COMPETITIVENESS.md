@@ -31,3 +31,6 @@ Base R5 exact 78c12a8, R5 production gate pending. New standalone native sample-
 
 ## PR-011 B candidate
 New audio-only V2 journal adapter, per-track gain/balance/mute/solo, dialogue envelopes, group meters, exact selected range and existing dialogue cache reuse. Candidate audio score remains 2/4 until real-media CI evidence and live/editor integration; total 17/40 (42.5%), 17/29 (58.6% FilmCraft estimate). No dependency changes. 15 workspace crates, 8 external direct names, 401/416 external lock entries; no external implementation imported. Next score gate is verified real journal audio workflow, broader production mastering and user-visible controls, not LOC.
+
+## PR-011 C candidate
+A/B passed 4/4 and merged. Optional native mix block cache integrated into graph and journal export. Reuses unchanged exact blocks across revisions/clip gain edits, with checksum and bounded storage. No broader mastering or device capability; maintain audio 2/4, total 17/40 (42.5% Premiere reference), 17/29 (58.6% FilmCraft estimate). No dependency changes: 15 internal, 8 direct external, 401/416 external lock entries. No third-party implementation imported. Cache hit ratios and timings must be measured, not extrapolated from block counts.

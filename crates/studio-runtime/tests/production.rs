@@ -100,6 +100,11 @@ fn authored_sequence_roundtrip() {
  let music_only=sequence_audio::Mix{tracks:[("A1".into(),sequence_audio::TrackMix{mute:true,..Default::default()})].into_iter().collect(),..Default::default()};
  let music_pcm=dir.join("audio-music.raw");let mr=sequence_audio::render(&j,&music_pcm,&dir.join("cache"),1600,1600,&music_only,&r,128).unwrap();assert_eq!(mr["prepared_sources"],1);assert_eq!(fs::metadata(music_pcm).unwrap().len(),12800);
  println!("SEQUENCE_AUDIO_GRAPH_ACCEPTANCE {}",br);
+ let blocks=dir.join("mix-blocks");let x=dir.join("audio-cached-first.raw");let y=dir.join("audio-cached-second.raw");
+ let xrep=sequence_audio::render_cached(&j,&x,&dir.join("cache"),16000,3200,&mix,&r,128,&blocks,4).unwrap();
+ let yrep=sequence_audio::render_cached(&j,&y,&dir.join("cache"),16000,3200,&mix,&r,128,&blocks,4).unwrap();
+ assert_eq!(xrep["mix"]["block_cache"]["misses"],2);assert_eq!(yrep["mix"]["block_cache"]["hits"],2);
+ assert_eq!(fs::read(x).unwrap(),fs::read(&a).unwrap());assert_eq!(fs::read(y).unwrap(),fs::read(&a).unwrap());
  let out=dir.join("sequence.mp4");let rep=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(rep["frames"],120);assert_eq!(rep["samples_per_channel"],192000);assert_eq!(rep["revision"],1);assert_eq!(rep["video_tracks"],2);assert_eq!(rep["sha256"],hash(&out).unwrap());
  assert!(sequence::render(&j,&out,&dir.join("cache"),&r,128).is_err());
  commands::commit(&j,Request{expected_revision:1,request_id:"undo".into(),change:Action::Undo}).unwrap();let undone=dir.join("undone.ppm");sequence::proof(&j,95,320,&undone,&r).unwrap();assert_eq!(read(&undone),c);
