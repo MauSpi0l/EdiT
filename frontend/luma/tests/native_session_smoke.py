@@ -24,6 +24,11 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     page=browser.new_page(viewport={'width':1440,'height':900});errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     page.goto(url);expect(page.locator('#status')).to_contain_text('revisión 0',timeout=15000)
     assert page.locator('.clip[data-role=video]').count()==1
+    assert page.locator('#assetBin .native-asset').count()>=2
+    page.locator('#audioWs').click();expect(page.locator('#mixFile')).to_be_visible()
+    page.locator('#editWs').click();expect(page.locator('#split')).to_be_visible()
+    page.locator('#seek').fill('12');assert page.locator('#frame').input_value()=='12'
+    expect(page.locator('#timecode')).to_have_text('00:00:00:12')
     assert page.evaluate("location.hash")=='' and token not in page.url
     assert page.evaluate("""async()=> (await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Luma-Token':'bad'},body:'{"method":"view"}'})).status""")==403
     page.locator('#frame').fill('30');page.locator('#split').click();expect(page.locator('#commit')).to_be_enabled(timeout=15000)
