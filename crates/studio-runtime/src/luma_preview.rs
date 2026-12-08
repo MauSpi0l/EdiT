@@ -33,7 +33,7 @@ impl Batch{
   while self.frames.len()>=MAX_ENTRIES||self.bytes+e.rgb.len()>MAX_BYTES{if let Some(old)=self.frames.pop_front(){self.bytes-=old.rgb.len()}else{break}}
   self.bytes+=e.rgb.len();self.frames.push_back(e);
  }
- fn run(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32)->Result<Vec<u8>>{
+ fn run(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32)->Result<(Vec<u8>,u64)>{
   if !(1..=MAX_COUNT).contains(&count){return Err(err("Preview batch must contain 1–8 frames"))}
   let duration=verified(j,rev,digest)?;
   if start.checked_add(count as u64).is_none_or(|end|end>duration){return Err(err("Preview batch outside sequence"))}
@@ -59,10 +59,12 @@ impl Batch{
   if verified(j,rev,digest)?!=duration{return Err(err("Sequence changed during batch"))}
   let (w,h)=geometry.ok_or("Empty batch")?;
   // LMB1 + width/height/count + first frame u64 + cache hits + last decoder opens.
-  out[..4].copy_from_slice(b"LMB1");out[4..8].copy_from_slice(&w.to_le_bytes());out[8..12].copy_from_slice(&h.to_le_bytes());out[12..16].copy_from_slice(&count.to_le_bytes());out[16..24].copy_from_slice(&start.to_le_bytes());out[24..28].copy_from_slice(&hits.to_le_bytes());out[28..32].copy_from_slice(&opens.to_le_bytes());Ok(out)
+  out[..4].copy_from_slice(b"LMB1");out[4..8].copy_from_slice(&w.to_le_bytes());out[8..12].copy_from_slice(&h.to_le_bytes());out[12..16].copy_from_slice(&count.to_le_bytes());out[16..24].copy_from_slice(&start.to_le_bytes());out[24..28].copy_from_slice(&hits.to_le_bytes());out[28..32].copy_from_slice(&opens.to_le_bytes());Ok((out,duration))
  }
  pub fn render(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32)->Result<Vec<u8>>{
-  let out=self.run(j,rev,digest,start,count);if out.is_err(){self.clear()}out
+  self.render_with_duration(j,rev,digest,start,count).map(|(bytes,_)|bytes)
+ }
+ pub(crate) fn render_with_duration(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32)->Result<(Vec<u8>,u64)>{let out=self.run(j,rev,digest,start,count);if out.is_err(){self.clear()}out
  }
 }
 #[cfg(test)]mod tests{

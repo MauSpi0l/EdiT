@@ -35,10 +35,9 @@ impl Audio{
   if mix.expected_revision.is_some_and(|v|v!=rev)||mix.expected_document_sha256.as_ref().is_some_and(|v|v!=digest){return Err(err("Stale A/V mix profile"))}
   mix.expected_revision=Some(rev);mix.expected_document_sha256=Some(digest.into());
   let identity=key(&mix)?;
-  let timer=Instant::now();let mut video=batch.render(j,rev,digest,start,count)?;self.stats.last_video_us=micros(timer);
-  // The video worker has verified all dependency hashes before/after its batch.
-  // Recheck journal range and source identity after PCM as well, even on hits.
-  let total=luma_preview::verified(j,rev,digest)?;
+  let timer=Instant::now();let (mut video,total)=batch.render_with_duration(j,rev,digest,start,count)?;self.stats.last_video_us=micros(timer);
+  // Reuse the duration from the just-verified video batch, rather than hash
+  // the identical sources a third time before PCM. Final verification remains.
   let end=start.checked_add(count as u64).ok_or("A/V range overflow")?;
   if end>total{return Err(err("A/V range outside sequence"))}
   let timer=Instant::now();let mut at=start;
