@@ -1,7 +1,7 @@
 """Real browser <-> Rust loopback acceptance, no mock server or external URL."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import os,subprocess,secrets,select,json
+import os,subprocess,secrets,select,json,hashlib
 from playwright.sync_api import sync_playwright, expect
 root=Path(__file__).resolve().parents[1]
 exe=root.parents[1]/'target/debug/douno-studio'
@@ -34,7 +34,12 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     assert bounds[1]['x']>bounds[0]['x']+bounds[0]['w']-2,bounds
     page.locator('#frame').fill('15');page.locator('#show').click();expect(page.locator('#status')).to_contain_text('Cuadro nativo · 15',timeout=90000)
     rgb=page.locator('#proof').evaluate("c=>Array.from(c.getContext('2d').getImageData(c.width/2|0,c.height/2|0,1,1).data)")
-    assert rgb[0]>180 and rgb[1]<50 and rgb[2]<50,rgb
+    reference=p/'reference.ppm';cmd('sequence-proof',journal,15,480,reference)
+    magic,dimensions,maximum,pixels=reference.read_bytes().split(b'\n',3)
+    width,height=map(int,dimensions.split());assert magic==b'P6' and maximum==b'255' and len(pixels)==width*height*3
+    actual=page.locator('#proof').evaluate("""async c=>{const rgba=c.getContext('2d').getImageData(0,0,c.width,c.height).data;const rgb=new Uint8Array(c.width*c.height*3);for(let i=0,j=0;i<rgba.length;i+=4,j+=3){rgb[j]=rgba[i];rgb[j+1]=rgba[i+1];rgb[j+2]=rgba[i+2]}return {width:c.width,height:c.height,sha:Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',rgb)),b=>b.toString(16).padStart(2,'0')).join('')}}""")
+    assert actual=={'width':width,'height':height,'sha':hashlib.sha256(pixels).hexdigest()},actual
+    assert rgb[0]>180 and rgb[0]>rgb[1]+100 and rgb[0]>rgb[2]+100 and rgb[3]==255,rgb
     (root/'preview').mkdir(exist_ok=True);page.screenshot(path=str(root/'preview/native-session.png'))
     page.locator('#undo').click();expect(page.locator('#status')).to_contain_text('revisión 2',timeout=15000);assert page.locator('.clip').count()==1
     page.locator('#close').click();expect(page.locator('#status')).to_contain_text('Sesión cerrada',timeout=15000);assert not errors,errors
