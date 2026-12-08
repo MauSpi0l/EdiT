@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id);const token=location.hash.slice(1);
-history.replaceState(null,'',location.pathname);let state=null,prepared=null,busy=false,closed=false,formEpoch=0,playing=false,playEpoch=0,playAbort=null,audioContext=null,audioNodes=new Set();
+history.replaceState(null,'',location.pathname);let state=null,prepared=null,busy=false,closed=false,formEpoch=0,playing=false,playEpoch=0,playAbort=null,audioContext=null,audioNodes=new Set(),selectedMix=null,mixEpoch=0;
 const say=s=>{$('status').textContent=s};
 async function rpc(value,binary=false,signal=undefined){const r=await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Luma-Token':token},body:JSON.stringify(value),cache:'no-store',credentials:'omit',signal});if(!r.ok){let detail=await r.text();try{detail=JSON.parse(detail).error}catch{}throw Error(detail||r.statusText)}return binary?r.arrayBuffer():r.json()}
 function invalidate(){formEpoch++;prepared=null;$('commit').disabled=true}
@@ -53,14 +53,17 @@ function avDecode(buffer,first,count,ctx){
  for(let c=0;c<2;c++){const ch=audio.getChannelData(c);for(let i=0;i<samples;i++){const v=d.getFloat32(end+(i*2+c)*4,true);if(!Number.isFinite(v)||Math.abs(v)>1)throw Error('PCM inválido');ch[i]=v;peak=Math.max(peak,Math.abs(v))}}
  return {w,h,n,pixels:new Uint8Array(buffer,32,end-32),audio,peak};
 }
+$('mixFile').onchange=async()=>{const epoch=++mixEpoch;stopPlayback();selectedMix=null;const f=$('mixFile').files[0];if(!f){$('mixState').textContent='Mezcla neutra';return}try{if(f.size>48000)throw Error('Perfil supera 48 KiB');const stamp=state?.status;if(!stamp)throw Error('Journal no conectado');const v=JSON.parse(await f.text());if(epoch!==mixEpoch)return;if(!v||typeof v!=='object'||Array.isArray(v))throw Error('Perfil inválido');selectedMix={value:v,revision:stamp.revision,digest:stamp.document_sha256};$('mixState').textContent='Perfil seleccionado; validación nativa al reproducir'}catch(e){if(epoch===mixEpoch)$('mixState').textContent='Perfil rechazado: '+e.message+'; vuelve a seleccionar o restablece'}};
+$('resetMix').onclick=()=>{mixEpoch++;stopPlayback();selectedMix=null;$('mixFile').value='';$('mixState').textContent='Mezcla neutra de monitor'};
 async function playAv(){
  if(playing||busy||closed||!state)return;
  const stamp=state.status;let frame=integer('frame');if(frame>=state.frames)throw Error('Fuera de secuencia');
+ if($('mixFile').files.length&&!selectedMix)throw Error('Perfil no validado');if(selectedMix&&(selectedMix.revision!==stamp.revision||selectedMix.digest!==stamp.document_sha256))throw Error('Perfil de mezcla obsoleto: vuelve a seleccionarlo o restablece');const mix=selectedMix?.value||{raw_dialogue:true,master_gain:.65};
  const epoch=++playEpoch,controller=new AbortController(),ctx=new AudioContext({latencyHint:'interactive'});
  audioContext=ctx;playAbort=controller;playing=true;invalidate();$('play').disabled=true;$('playAv').disabled=true;$('pause').disabled=false;
  const alive=()=>playing&&epoch===playEpoch&&!document.hidden,active=()=>epoch===playEpoch;
  let endTime=0,dropped=0,stalls=0;
- const fetchBatch=first=>{const count=Math.min(8,state.frames-first);return rpc({method:'av_batch',revision:stamp.revision,document_sha256:stamp.document_sha256,start:first,count,mix:{raw_dialogue:true,master_gain:.65}},true,controller.signal).then(buffer=>({b:avDecode(buffer,first,count,ctx)})).catch(error=>({error}))};
+ const fetchBatch=first=>{const count=Math.min(8,state.frames-first);return rpc({method:'av_batch',revision:stamp.revision,document_sha256:stamp.document_sha256,start:first,count,mix},true,controller.signal).then(buffer=>({b:avDecode(buffer,first,count,ctx)})).catch(error=>({error}))};
  try{
   await ctx.resume();if(!alive())return;if(ctx.state!=='running')throw Error('Reloj de audio no disponible');
   let pending=fetchBatch(frame);

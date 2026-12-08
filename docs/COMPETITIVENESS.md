@@ -56,3 +56,5 @@ Explicit native handoff, audit, actual native journal/WAV/MP4 delivery for a bou
 PR-012 C candidate: native journal session with revision-aware preflight/commit, undo/redo, read-only track projection and native frame proof, restricted loopback RPC. Separate native control surface, not general Studio parity or continuous A/V. No score change until accepted and broad workflow evidence.
 
 PR-012 D candidate: persistent native preview worker connected to Studio via bounded contiguous binary frame batches and revision-scoped LRU, video-only monitor playback. No score increase until accepted real A/V workflow; no physical 30 fps proof or audio clock. Existing dependency counts unchanged.
+
+PR-012 E candidate: exact frame/sample A/V batch, native mix and optional DSP checkpoints, Web Audio clock and bounded lookahead. No score change until CI and broader A/V workflow evidence; not physical sync validation.

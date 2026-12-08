@@ -10,7 +10,8 @@ def cmd(*args):return subprocess.run([str(exe),*map(str,args)],check=True,captur
 with TemporaryDirectory(prefix='luma-native-') as tmp:
  p=Path(tmp);source=p/'red.mp4';v1=p/'v1.json';v2=p/'v2.json';journal=p/'journal'
  subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-nostdin','-n','-f','lavfi','-i','color=c=red:s=160x90:r=30:d=2','-c:v','libx264','-pix_fmt','yuv420p','-color_primaries','bt709','-color_trc','bt709','-colorspace','bt709','-color_range','tv','-x264-params','colorprim=bt709:transfer=bt709:colormatrix=bt709:range=tv',str(source)],check=True,timeout=30)
- cmd('plan',v1,'-','cine','',source)
+ tone=p/'tone.wav';subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-nostdin','-n','-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=2','-c:a','pcm_s16le',str(tone)],check=True,timeout=30)
+ cmd('plan',v1,tone,'cine','',source)
  data=json.loads(v1.read_text());data['profile']='test';data['assume_sdr']=True;data['shots'][0]['frames']=60;v1.write_text(json.dumps(data))
  cmd('migrate',v1,v2);cmd('edit-init',v2,journal)
  token=secrets.token_hex(32);env={**os.environ,'DOUNO_LUMA_TOKEN':token}
@@ -22,15 +23,15 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     browser=pw.chromium.launch(executable_path=os.environ['CHROMIUM'],args=['--no-sandbox','--disable-dev-shm-usage'])
     page=browser.new_page(viewport={'width':1440,'height':900});errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     page.goto(url);expect(page.locator('#status')).to_contain_text('revisión 0',timeout=15000)
-    assert page.locator('.clip').count()==1
+    assert page.locator('.clip[data-role=video]').count()==1
     assert page.evaluate("location.hash")=='' and token not in page.url
     assert page.evaluate("""async()=> (await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Luma-Token':'bad'},body:'{"method":"view"}'})).status""")==403
     page.locator('#frame').fill('30');page.locator('#split').click();expect(page.locator('#commit')).to_be_enabled(timeout=15000)
     assert json.loads(cmd('edit-status',journal))['revision']==0
     page.locator('#frame').fill('25');assert page.locator('#commit').is_disabled()
     page.locator('#frame').fill('30');page.locator('#split').click();expect(page.locator('#commit')).to_be_enabled(timeout=15000);page.locator('#commit').click();expect(page.locator('#status')).to_contain_text('revisión 1',timeout=15000)
-    assert page.locator('.clip').count()==2
-    bounds=page.locator('.clip').evaluate_all("(els)=>els.map(e=>({x:e.getBoundingClientRect().x,w:e.getBoundingClientRect().width}))")
+    assert page.locator('.clip[data-role=video]').count()==2
+    bounds=page.locator('.clip[data-role=video]').evaluate_all("(els)=>els.map(e=>({x:e.getBoundingClientRect().x,w:e.getBoundingClientRect().width}))")
     assert bounds[1]['x']>bounds[0]['x']+bounds[0]['w']-2,bounds
     page.locator('#frame').fill('15');page.locator('#show').click();expect(page.locator('#status')).to_contain_text('Cuadro nativo · 15',timeout=90000)
     rgb=page.locator('#proof').evaluate("c=>Array.from(c.getContext('2d').getImageData(c.width/2|0,c.height/2|0,1,1).data)")
@@ -44,12 +45,17 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     expect(page.locator('#status')).to_contain_text('Monitor · 59',timeout=120000)
     expect(page.locator('#play')).to_be_enabled(timeout=15000)
     assert page.locator('#frame').input_value()=='59'
+    page.locator('#frame').fill('50');page.locator('#playAv').click()
+    expect(page.locator('#status')).to_contain_text('A/V · 59',timeout=120000)
+    expect(page.locator('#playAv')).to_be_enabled(timeout=15000)
+    status=page.locator('#status').inner_text();peak=float(status.split('pico ')[1].split(' ·')[0]);assert peak>0,status
+    assert page.locator('#frame').input_value()=='59'
     (root/'preview').mkdir(exist_ok=True);page.screenshot(path=str(root/'preview/native-session.png'))
-    page.locator('#undo').click();expect(page.locator('#status')).to_contain_text('revisión 2',timeout=15000);assert page.locator('.clip').count()==1
+    page.locator('#undo').click();expect(page.locator('#status')).to_contain_text('revisión 2',timeout=15000);assert page.locator('.clip[data-role=video]').count()==1
     page.locator('#close').click();expect(page.locator('#status')).to_contain_text('Sesión cerrada',timeout=15000);assert not errors,errors
     browser.close()
    assert proc.wait(timeout=15)==0
    (root/'validation').mkdir(exist_ok=True)
-   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'page_errors':errors},indent=2))
+   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'page_errors':errors},indent=2))
   finally:
    if proc.poll() is None:proc.terminate();proc.wait(timeout=10)
