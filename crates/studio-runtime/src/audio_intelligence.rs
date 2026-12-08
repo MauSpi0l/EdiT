@@ -12,9 +12,9 @@ pub struct Peak{pub hz:f64,pub prominence_db:f64,pub persistence:f64}
 #[derive(Clone,Debug,Serialize)]
 pub struct NoiseEvidence{pub quiet_windows:usize,pub quiet_flatness:Option<f64>,pub quiet_to_active_db:Option<f64>,pub broadband_quiet_candidate:bool}
 #[derive(Clone,Debug,Serialize)]
-pub struct Analysis{pub frames:u64,pub windows:usize,pub rms_dbfs:f64,pub peak_dbfs:f64,pub crest_db:f64,pub quiet_window_rms_dbfs:f64,pub active_p90_rms_dbfs:Option<f64>,pub active_p50_rms_dbfs:Option<f64>,pub spectral_flatness:f64,pub centroid_hz:f64,pub energy_fraction:[f64;6],pub band_centroid_hz:[f64;6],pub noise_evidence:NoiseEvidence,pub tonal_candidates:Vec<Peak>,pub clipped_samples:u64}
+pub struct Analysis{pub frames:u64,pub windows:usize,pub rms_dbfs:f64,pub peak_dbfs:f64,pub crest_db:f64,pub quiet_window_rms_dbfs:f64,pub active_p90_rms_dbfs:Option<f64>,pub active_p50_rms_dbfs:Option<f64>,pub spectral_flatness:f64,pub centroid_hz:f64,pub energy_fraction:[f64;6],pub band_centroid_hz:[f64;6],pub noise_evidence:NoiseEvidence,pub tonal_candidates:Vec<Peak>,pub clipped_samples:u64,pub loudness:audio_loudness::Meter}
 #[derive(Debug,Serialize)]
-pub struct Comparison{pub rms_matching_gain_db:f64,pub matched_residual_db:f64,pub matched_peak_dbfs:f64,pub crest_change_db:f64,pub band_fraction_change:[f64;6],pub correlation:f64,pub matched_would_clip:bool}
+pub struct Comparison{pub rms_matching_gain_db:f64,pub matched_residual_db:f64,pub matched_peak_dbfs:f64,pub crest_change_db:f64,pub band_fraction_change:[f64;6],pub correlation:f64,pub matched_would_clip:bool,pub loudness_delta_lu:Option<f64>,pub loudness_matching_gain_db:Option<f64>,pub mono_fold_change_db:Option<f64>}
 #[derive(Debug,Serialize)]
 pub struct Advice{pub baseline:Analysis,pub candidate:Option<Settings>,pub processed:Option<Analysis>,pub comparison:Option<Comparison>,pub rationale:Vec<String>,pub warnings:Vec<String>,pub revision:u64,pub document_sha256:String,pub start:u64,pub frames:u64,pub voice_intent:bool}
 fn fft(re:&mut[f64;N],im:&mut[f64;N]){
@@ -89,10 +89,12 @@ pub fn analyze(x:&[[f32;2]],r:&Runner)->Result<Analysis>{
         }
     }}
     peaks.sort_by(|a,b|b.prominence_db.total_cmp(&a.prominence_db));peaks.truncate(8);
-    Ok(Analysis{frames:x.len()as u64,windows:levels.len(),rms_dbfs:db(rms),peak_dbfs:db(peak),crest_db:if peak>0.{db(peak)-db(rms)}else{0.},quiet_window_rms_dbfs:quiet,active_p90_rms_dbfs:p90,active_p50_rms_dbfs:p50,spectral_flatness:flatness,centroid_hz:centroid,energy_fraction:fractions,band_centroid_hz:band_centroid,noise_evidence,tonal_candidates:peaks,clipped_samples:clipped})
+    Ok(Analysis{frames:x.len()as u64,windows:levels.len(),rms_dbfs:db(rms),peak_dbfs:db(peak),crest_db:if peak>0.{db(peak)-db(rms)}else{0.},quiet_window_rms_dbfs:quiet,active_p90_rms_dbfs:p90,active_p50_rms_dbfs:p50,spectral_flatness:flatness,centroid_hz:centroid,energy_fraction:fractions,band_centroid_hz:band_centroid,noise_evidence,tonal_candidates:peaks,clipped_samples:clipped,loudness:audio_loudness::measure(x,r)?})
 }
 fn recommend(a:&Analysis,voice:bool)->(Option<Settings>,Vec<String>){
     let mut why=vec![];let mut s=Settings::default();
+    if a.loudness.mono_fold_loss_db.is_some_and(|v|v< -6.){why.push("Mono fold loses more than 6 dB: review stereo phase; no automatic channel inversion".into());}
+    if a.loudness.left_dc.abs().max(a.loudness.right_dc.abs())>0.01{why.push("DC component above 1% of full scale: inspect capture chain".into());}
     if a.rms_dbfs< -65.||a.active_p90_rms_dbfs.is_none(){why.push("Insufficient active signal; no automatic adjustment".into());return(None,why)}
     if a.clipped_samples>0{why.push("Baseline reaches full scale; reduce master gain and repeat before recommending".into());return(None,why)}
     if voice&&a.energy_fraction[0]>0.08{
@@ -122,7 +124,7 @@ pub fn compare(a:&[[f32;2]],b:&[[f32;2]],aa:&Analysis,bb:&Analysis,r:&Runner)->R
     if x2<=1e-20||y2<=1e-20{return Err(err("Insufficient energy for level-matched comparison"))}
     let gain=(x2/y2).sqrt();
     for (i,(a,b)) in a.iter().zip(b).enumerate(){if i%8192==0{r.check()?;}for ch in 0..2{let y=b[ch]as f64*gain;peak=peak.max(y.abs());err2+=(a[ch]as f64-y).powi(2);}}
-    Ok(Comparison{rms_matching_gain_db:db(gain),matched_residual_db:power_db(err2/x2),matched_peak_dbfs:db(peak),crest_change_db:bb.crest_db-aa.crest_db,band_fraction_change:std::array::from_fn(|i|bb.energy_fraction[i]-aa.energy_fraction[i]),correlation:(xy/(x2*y2).sqrt()).clamp(-1.,1.),matched_would_clip:peak>1.})
+    Ok(Comparison{rms_matching_gain_db:db(gain),matched_residual_db:power_db(err2/x2),matched_peak_dbfs:db(peak),crest_change_db:bb.crest_db-aa.crest_db,band_fraction_change:std::array::from_fn(|i|bb.energy_fraction[i]-aa.energy_fraction[i]),correlation:(xy/(x2*y2).sqrt()).clamp(-1.,1.),matched_would_clip:peak>1.,loudness_delta_lu:aa.loudness.integrated_lufs.zip(bb.loudness.integrated_lufs).map(|(a,b)|b-a),loudness_matching_gain_db:aa.loudness.integrated_lufs.zip(bb.loudness.integrated_lufs).map(|(a,b)|a-b),mono_fold_change_db:aa.loudness.mono_fold_loss_db.zip(bb.loudness.mono_fold_loss_db).map(|(a,b)|b-a)})
 }
 /// Actual journal render twice, no permanent output, same revision and sources.
 /// Recommendation is returned for human approval, never mutates the project.
@@ -133,24 +135,24 @@ pub fn recommend_sequence(journal:&Path,cache:&Path,blocks:&Path,start:u64,count
     m.expected_revision=Some(status.revision);m.expected_document_sha256=Some(status.document_sha256.clone());m.dsp=Default::default();
     let t=Temp::new(&env::temp_dir())?;let before=t.0.join("before.raw");let after=t.0.join("after.raw");
     let baseline_report=sequence_audio::render_cached(journal,&before,cache,start,count,&m,r,2048,blocks,256)?;
-    let x=load_pcm(&before,r)?;let baseline=analyze(&x,r)?;
+    let x=load_pcm(&before,r)?;if x.len()as u64!=count||baseline_report["mix"]["output_sha256"].as_str()!=Some(hash(&before)?.as_str()){return Err(err("Baseline PCM identity mismatch"))}let baseline=analyze(&x,r)?;
     let (mut candidate,mut rationale)=recommend(&baseline,voice);
     if baseline_report["mix"]["clipped_samples"].as_u64().unwrap_or(0)>0{candidate=None;rationale.push("Pre-clamp graph overload detected; lower gain first".into());}
     let mut processed=None;let mut comparison=None;
     if let Some(s)=&candidate{
         m.dsp=s.clone();let report=sequence_audio::render_cached(journal,&after,cache,start,count,&m,r,2048,blocks,256)?;
         if report["input_sha256"]!=baseline_report["input_sha256"]{return Err(err("Sources changed between comparisons"))}
-        let y=load_pcm(&after,r)?;let a=analyze(&y,r)?;
+        let y=load_pcm(&after,r)?;if y.len()as u64!=count||report["mix"]["output_sha256"].as_str()!=Some(hash(&after)?.as_str()){return Err(err("Candidate PCM identity mismatch"))}let a=analyze(&y,r)?;
         if a.clipped_samples>0||report["mix"]["clipped_samples"].as_u64().unwrap_or(0)>0||a.rms_dbfs< -65.{
             candidate=None;rationale.push("Candidate rejected: overload or insufficient output signal; original mix preserved".into());processed=Some(a);
         }else{
             let measured=compare(&x,&y,&baseline,&a,r)?;
             if measured.matched_would_clip{rationale.push("RMS-matched audition would exceed full scale; attenuate both sides equally for listening".into());}
-            comparison=Some(measured);processed=Some(a);
+            if measured.mono_fold_change_db.is_some_and(|v|v< -3.){candidate=None;rationale.push("Candidate rejected: mono fold compatibility deteriorated by more than 3 dB".into());}else{comparison=Some(measured);}processed=Some(a);
         }
     }
     let current=commands::status(journal)?;if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during analysis"))}
-    Ok(Advice{baseline,candidate,processed,comparison,rationale,warnings:vec!["Quiet-window percentile is not an isolated noise floor or SNR".into(),"Spectral peaks may be intentional harmonics; no classification of noise or defects".into(),"RMS matching is not perceptual LUFS or a quality score; residual and correlation describe change only".into(),"Analyzes selected mixed output, not an isolated dialogue track unless other tracks are muted".into()],revision:status.revision,document_sha256:status.document_sha256,start,frames:count,voice_intent:voice})
+    Ok(Advice{baseline,candidate,processed,comparison,rationale,warnings:vec!["Quiet-window percentile is not an isolated noise floor or SNR".into(),"Spectral peaks may be intentional harmonics; no classification of noise or defects".into(),"RMS matching and gated excerpt LUFS are separate metrics; neither establishes quality; no true peak or broadcast certification".into(),"Analyzes selected mixed output, not an isolated dialogue track unless other tracks are muted".into()],revision:status.revision,document_sha256:status.document_sha256,start,frames:count,voice_intent:voice})
 }
 /// Sequential listening comparison: A, 0.5 s silence, B, at matched
 /// RMS and a shared sample-peak ceiling. This is not a blind ABX test.
@@ -159,7 +161,7 @@ pub struct Audition {
     pub revision:u64,pub document_sha256:String,pub input_sha256:String,
     pub controls_sha256:String,pub frames_each:u64,pub gap_frames:u64,pub total_frames:u64,
     pub gain_a:f64,pub gain_b:f64,pub matched_rms_a_dbfs:f64,pub matched_rms_b_dbfs:f64,
-    pub peak_dbfs:f64,pub sha256:String,pub comparison:Comparison,
+    pub peak_dbfs:f64,pub sha256:String,pub comparison:Comparison,pub matching_mode:String,pub matched_lufs_a:Option<f64>,pub matched_lufs_b:Option<f64>,
 }
 const GAP:u64=24000;
 fn audition_gains(a:&Analysis,b:&Analysis)->Result<(f64,f64)>{
@@ -167,6 +169,14 @@ fn audition_gains(a:&Analysis,b:&Analysis)->Result<(f64,f64)>{
     let rms_a=10f64.powf(a.rms_dbfs/20.);let rms_b=10f64.powf(b.rms_dbfs/20.);
     let target=rms_a.min(rms_b);
     let ga=target/rms_a;let gb=target/rms_b;
+    let peak=(10f64.powf(a.peak_dbfs/20.)*ga).max(10f64.powf(b.peak_dbfs/20.)*gb);
+    let common=(10f64.powf(-1./20.)/peak.max(1e-15)).min(1.);
+    Ok((ga*common,gb*common))
+}
+fn loudness_gains(a:&Analysis,b:&Analysis)->Result<(f64,f64)>{
+    if a.clipped_samples>0||b.clipped_samples>0{return Err(err("Audition requires nonclipped inputs"))}
+    let (a_l,b_l)=a.loudness.integrated_lufs.zip(b.loudness.integrated_lufs).ok_or("Need at least 400 ms of measurable gated loudness")?;
+    let target=a_l.min(b_l);let ga=10f64.powf((target-a_l)/20.);let gb=10f64.powf((target-b_l)/20.);
     let peak=(10f64.powf(a.peak_dbfs/20.)*ga).max(10f64.powf(b.peak_dbfs/20.)*gb);
     let common=(10f64.powf(-1./20.)/peak.max(1e-15)).min(1.);
     Ok((ga*common,gb*common))
@@ -198,7 +208,9 @@ fn audition_wav(path:&Path,a:&[[f32;2]],b:&[[f32;2]],ga:f64,gb:f64,r:&Runner)->R
 }
 /// Render the actual journal twice, with master DSP bypassed/enabled.
 /// Does not modify the mix, project or export settings.
-pub fn audition_sequence(journal:&Path,out:&Path,cache:&Path,blocks:&Path,start:u64,count:u64,mix:&sequence_audio::Mix,r:&Runner)->Result<Audition>{
+pub fn audition_sequence(journal:&Path,out:&Path,cache:&Path,blocks:&Path,start:u64,count:u64,mix:&sequence_audio::Mix,r:&Runner)->Result<Audition>{audition_mode(journal,out,cache,blocks,start,count,mix,r,false)}
+pub fn audition_sequence_loudness(journal:&Path,out:&Path,cache:&Path,blocks:&Path,start:u64,count:u64,mix:&sequence_audio::Mix,r:&Runner)->Result<Audition>{audition_mode(journal,out,cache,blocks,start,count,mix,r,true)}
+fn audition_mode(journal:&Path,out:&Path,cache:&Path,blocks:&Path,start:u64,count:u64,mix:&sequence_audio::Mix,r:&Runner,lufs:bool)->Result<Audition>{
     if !(N as u64..=MAX).contains(&count)||!mix.dsp.active()||out.exists()||out.extension().and_then(|s|s.to_str()).is_none_or(|s|!s.eq_ignore_ascii_case("wav")){return Err(err("Audition requires active DSP, new WAV and 2048 samples to 30 seconds"))}
     let status=commands::status(journal)?;let mut m=mix.clone();
     if m.expected_revision.is_some_and(|v|v!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|v|v!=&status.document_sha256){return Err(err("Stale audition request"))}
@@ -211,11 +223,13 @@ pub fn audition_sequence(journal:&Path,out:&Path,cache:&Path,blocks:&Path,start:
     let a=load_pcm(&ap,r)?;let b=load_pcm(&bp,r)?;
     if a.len()as u64!=count||b.len()as u64!=count||ar["mix"]["output_sha256"].as_str()!=Some(hash(&ap)?.as_str())||br["mix"]["output_sha256"].as_str()!=Some(hash(&bp)?.as_str()){return Err(err("Audition PCM identity mismatch"))}
     let aa=analyze(&a,r)?;let bb=analyze(&b,r)?;
-    let comparison=compare(&a,&b,&aa,&bb,r)?;let (ga,gb)=audition_gains(&aa,&bb)?;
+    let comparison=compare(&a,&b,&aa,&bb,r)?;let (ga,gb)=if lufs{loudness_gains(&aa,&bb)?}else{audition_gains(&aa,&bb)?};
     let (ra,rb,peak)=audition_wav(&wav,&a,&b,ga,gb,r)?;
-    if (ra-rb).abs()>0.001||peak> -0.9999||fs::metadata(&wav)?.len()!=56+(count*2+GAP)*8{return Err(err("Audition level/size acceptance failed"))}
+    let la=audio_loudness::measure_scaled(&a,ga,r)?.integrated_lufs;let lb=audio_loudness::measure_scaled(&b,gb,r)?.integrated_lufs;
+    if lufs&&la.zip(lb).is_none_or(|(a,b)|(a-b).abs()>0.15){return Err(err("Loudness gate changed after attenuation; no matched audition published"))}
+    if (!lufs&&(ra-rb).abs()>0.001)||peak> -0.9999||fs::metadata(&wav)?.len()!=56+(count*2+GAP)*8{return Err(err("Audition level/size acceptance failed"))}
     let current=commands::status(journal)?;if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audition"))}
-    let report=Audition{revision:status.revision,document_sha256:status.document_sha256,input_sha256:ar["input_sha256"].as_str().ok_or("Missing input identity")?.to_owned(),controls_sha256:key(&m)?,frames_each:count,gap_frames:GAP,total_frames:count*2+GAP,gain_a:ga,gain_b:gb,matched_rms_a_dbfs:ra,matched_rms_b_dbfs:rb,peak_dbfs:peak,sha256:hash(&wav)?,comparison};
+    let report=Audition{revision:status.revision,document_sha256:status.document_sha256,input_sha256:ar["input_sha256"].as_str().ok_or("Missing input identity")?.to_owned(),controls_sha256:key(&m)?,frames_each:count,gap_frames:GAP,total_frames:count*2+GAP,gain_a:ga,gain_b:gb,matched_rms_a_dbfs:ra,matched_rms_b_dbfs:rb,peak_dbfs:peak,sha256:hash(&wav)?,comparison,matching_mode:if lufs{"gated_lufs"}else{"rms"}.into(),matched_lufs_a:la,matched_lufs_b:lb};
     r.check()?;fs::hard_link(wav,out)?;Ok(report)
 }
 
@@ -248,6 +262,11 @@ pub fn audition_sequence(journal:&Path,out:&Path,cache:&Path,blocks:&Path,start:
         assert!(bytes[56+N*8..56+(N+GAP as usize)*8].iter().all(|x|*x==0));
         assert!(audition_wav(&p,&a,&b,ga,gb,&r).is_err());
         let loud=vec![[0.99f32,0.99];N];let la=analyze(&loud,&r).unwrap();let (ga,gb)=audition_gains(&la,&la).unwrap();assert!(ga<1.&&gb==ga);
+    }
+    #[test]fn loudness_match_frequency_sensitive(){
+        let r=Runner::default();let x:Vec<_>=(0..48000).map(|i|{let v=(0.1*(2.*std::f64::consts::PI*50.*i as f64/FS).sin())as f32;[v,v]}).collect();let y:Vec<_>=(0..48000).map(|i|{let v=(0.1*(2.*std::f64::consts::PI*3000.*i as f64/FS).sin())as f32;[v,v]}).collect();
+        let a=analyze(&x,&r).unwrap();let b=analyze(&y,&r).unwrap();let (ga,gb)=loudness_gains(&a,&b).unwrap();assert!(ga==1.&&gb<0.8);
+        let la=audio_loudness::measure_scaled(&x,ga,&r).unwrap().integrated_lufs.unwrap();let lb=audio_loudness::measure_scaled(&y,gb,&r).unwrap().integrated_lufs.unwrap();assert!((la-lb).abs()<0.01);
     }
     #[test]fn silence_and_overload_abstain(){
         let r=Runner::default();let a=analyze(&vec![[0.;2];N],&r).unwrap();assert!(recommend(&a,true).0.is_none());
