@@ -9,6 +9,7 @@ pub mod hdr_delivery;
 pub mod hdr_pipeline;
 pub mod native_transport;
 pub mod audio_queue;
+pub mod transport_control;
 pub mod graph;
 pub mod enhance;
 pub mod tracking;

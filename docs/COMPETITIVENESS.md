@@ -1,0 +1,21 @@
+# Competitive capability baseline — PR-010 R3 candidate
+Date: 2026-12-07 (Mexico City). Baseline source a50835ebeceee43449d05507768d0084cb954229; R3 candidate does not yet change the ordinal breadth score. R2 CI at assessment: Windows/Linux domain and optional feature compilation passed, Windows production pending. Scores are engineering assessments of documented scope, not measured speed, market share, percentage of lines, or release readiness. Equal weights; 0 absent, 1 experimental/limited subsystem, 2 integrated with material restrictions, 3 broad documented workflow with gaps, 4 selected professional reference scope. Premiere is normalized to 4 in the selected categories, not asserted flawless. FilmCraft estimates are based on its public README, not independent execution. Use the same rubric at each increment; record evidence and changed scores, never award points solely for lines of code.
+ 
+| Dimension | douno | FilmCraft | Premiere reference | Evidence / gap |
+|---|---:|---:|---:|---|
+| Timeline and project | 2 | 3 | 4 | PR-005/006: journal, multi-track, advanced trim; V2 limits, no multicam |
+| Media formats | 2 | 3 | 4 | PR-009: native Y4M, external FFmpeg for compressed formats; FilmCraft native compressed codecs |
+| GPU and playback | 1 | 2 | 4 | PR-007: experimental GPU preview; PR-010 bounded audio; physical GPU/audio not measured |
+| Color and HDR | 2 | 3 | 4 | PR-008: PQ composition with external provider; missing scopes/calibration and HLG timeline |
+| Audio | 2 | 3 | 4 | PR-010: PCM transport, DSP; no general live buses or V2 audio |
+| Effects and motion | 2 | 3 | 4 | Existing native effects/vector/retime, restricted V2 authoring |
+| Titles and captions | 2 | 3 | 4 | Vector titles; no documented general caption workflow |
+| Export | 2 | 3 | 4 | MP4 and HDR external encoding, exact receipts; broad interchange/export formats absent |
+| Interchange | 0 | 3 | 4 | No verified OTIO/AAF/FCPXML workflow |
+| Automation and UI | 2 | 3 | 4 | Command journal and headless jobs; desktop limited; no verified unified MCP control |
+| Total | 17/40 (42.5%) | 29/40 (72.5%) | 40/40 (100%) | douno 58.6% of FilmCraft score, not measured feature-count parity |
+ 
+Sources: https://github.com/storytold/filmcraft (public README; its own reported breadth ~86% and readiness ~56% use different methodology); https://www.adobe.com/products/premiere/features.html ; https://www.adobe.com/products/premiere/editing-and-trimming.html ; https://helpx.adobe.com/premiere/desktop/whats-new/release-notes.html ; local docs/PR-005.md through PR-010.md. FilmCraft/Premiere are external references; no code imported.
+ 
+## Dependency-count baseline
+Inspect all 16 Cargo.toml manifests and Cargo.lock at a50835e. 15 workspace crates, 8 unique direct external crate names (serde, serde_json, sha2, toml, wgpu, cpal, ttf-parser, eframe). Direct unique count: internal 15/23 = 65.2%, external 8/23 = 34.8%. Lockfile: 416 package entries, 15 workspace, 401 with external source (96.4%); includes optional, platform, build and dev dependencies, not actual executable contents. 86 .rs files before R3; R3 adds one, no new dependencies. FFmpeg and optional historical tools are outside Cargo counts. This is not an ownership audit, LOC share or binary composition metric. Historical register claims no copied editor code; not independently proven. Commercial release requires provenance and transitive notices audit, exact feature/platform inventory, external codec patent review and applicable license compliance. Do not misrepresent third-party ownership. MIT OR Apache-2.0 applies to our published code; previously granted rights are retained.
