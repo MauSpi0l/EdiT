@@ -8,6 +8,7 @@ pub mod proof;
 pub mod hdr_delivery;
 pub mod hdr_pipeline;
 pub mod native_transport;
+pub mod audio_queue;
 pub mod graph;
 pub mod enhance;
 pub mod tracking;
