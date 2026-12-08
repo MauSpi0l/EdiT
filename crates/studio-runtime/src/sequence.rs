@@ -1,0 +1,186 @@
+//! PR-005: authored V2 sequence delivery through the existing linear compositor.
+//! Initial scope: SDR/30fps, hard cuts, ordered opaque video tracks, linked dialogue,
+//! one full-span music loop, existing vector titles. Unsupported styles fail closed.
+use super::*;
+use douno_core::{self as core, project_v2::{Role, Source, Item}};
+use douno_linear_render::{self as linear, compositor::{Style, Layer}};
+use std::collections::BTreeMap;
+
+struct Prepared {
+    timeline: core::Project,
+    style: Style,
+    original: Project,
+    dialogue: Vec<(u64, Shot)>,
+    status: commands::Status,
+    frames: u64,
+    input_hash: String,
+}
+fn span(item: &Item) -> Result<(u64,u64)> {
+    Ok((item.timeline.start.ticks.try_into()?,
+        (item.timeline.end_exclusive.ticks-item.timeline.start.ticks).try_into()?))
+}
+fn prepare(journal: &Path, r: &Runner) -> Result<Prepared> {
+    let (doc, original, status)=commands::render_snapshot(journal)?;
+    let seq=&doc.sequence;
+    seq.validate()?;
+    if seq.profile.fps!=core::Rational::FPS_30 || seq.frames as u64>MAX_FRAMES {
+        return Err(err("Sequence delivery initially supports 30 fps and 30 minutes"));
+    }
+    if !doc.effects.is_empty() || seq.tracks.iter().flat_map(|t| &t.items).any(|i|!i.effects.is_empty()) {
+        return Err(err("Clip-specific styles require a sequence-local effects adapter; no style is silently dropped"));
+    }
+    let frames=seq.frames as u64;
+    let (w,h)=(seq.profile.width,seq.profile.height);
+    if dimensions(&original.profile)? != (w,h) {return Err(err("Profile differs from verified source project"))}
+    let input_hash=fingerprint(&original)?;
+    if input_hash!=doc.dependencies_sha256 {return Err(err("Input dependencies changed"))}
+    // Map identities to the verified original sources, not to arbitrary paths in a journal.
+    let mut sources=BTreeMap::<String,&Shot>::new();
+    for s in &original.shots {sources.entry(s.sha256.clone()).or_insert(s);}
+    let mut assets=BTreeMap::new();
+    let mut tracks=Vec::new();
+    let mut dialogue=Vec::new();
+    let mut style=Style::default();
+    let mut next=1u64;
+    let mut music_count=0;
+    let mut dialogue_tracks=0;
+    let mut latest=0;
+    let mut video_count=0;
+    for track in &seq.tracks {
+        r.check()?;
+        match track.role {
+            Role::Video => {
+                let mut clips=Vec::new();
+                for i in &track.items {
+                    let Source::Media(id)=&i.source else{return Err(err("Expected video media"))};
+                    let s=sources.get(id).ok_or_else(||err("Unverified video source"))?;
+                    let (at,n)=span(i)?;
+                    let start:u64=i.source_range.start.ticks.try_into()?;
+                    if start%SPF!=0 {return Err(err("Non-frame-aligned video trim"))}
+                    let duration=s.available.checked_mul(SPF).ok_or_else(||err("Source duration overflow"))?;
+                    assets.entry(id.clone()).or_insert_with(||core::Asset{id:id.clone(),path:PathBuf::from(&s.path),map:core::ClipMap{schema:core::SCHEMA,hash:id.clone(),analyzer:"sequence-adapter".into(),duration,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:s.has_audio}});
+                    if original.fit=="cover" {
+                        let info=r.probe(Path::new(&s.path),false)?;
+                        let stream=stream(&info,"video")?;
+                        let sw=stream["width"].as_u64().filter(|v|*v>0).ok_or_else(||err("Missing width"))? as usize;
+                        let sh=stream["height"].as_u64().filter(|v|*v>0).ok_or_else(||err("Missing height"))? as usize;
+                        let (zoom,position)=linear::framing::cover([sw,sh],[w,h],[0.5,0.5]);
+                        style.layers.insert(next,Layer{zoom,position,..Default::default()});
+                    }
+                    clips.push(core::Clip{id:next,asset_id:id.clone(),start_frame:at,frames:n,source_start:start,locked:i.locked});
+                    next+=1; video_count+=1; latest=latest.max(at+n);
+                }
+                tracks.push(core::Track{id:tracks.len() as u64+1,kind:core::TrackKind::Video,clips});
+            }
+            Role::Dialogue => {
+                dialogue_tracks+=1;
+                if dialogue_tracks>1 {return Err(err("Multiple dialogue tracks require the audio graph"))}
+                for i in &track.items {
+                    let Source::Media(id)=&i.source else{return Err(err("Expected dialogue media"))};
+                    let mut s=(**sources.get(id).ok_or_else(||err("Unverified dialogue source"))?).clone();
+                    let (at,n)=span(i)?;
+                    let start:u64=i.source_range.start.ticks.try_into()?;
+                    if start%SPF!=0 {return Err(err("Non-frame-aligned dialogue trim"))}
+                    s.start=start/SPF; s.frames=n; s.dialogue=true; s.title.clear();s.template="none".into();
+                    dialogue.push((at,s));
+                }
+            }
+            Role::Music => {
+                for i in &track.items {
+                    music_count+=1;
+                    let Source::Loop(id)=&i.source else{return Err(err("Expected music loop"))};
+                    if original.music.is_empty() || hash(Path::new(&original.music))?!=*id || span(i)?!=(0,frames) {
+                        return Err(err("Music must be the verified original full-span loop"));
+                    }
+                }
+            }
+            Role::Graphics => {
+                for i in &track.items {
+                    let Source::Composition(id)=&i.source else{return Err(err("Expected vector title"))};
+                    let comp=&seq.compositions[id];
+                    let owner=seq.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|v|v.id==comp.owner).ok_or_else(||err("Missing title owner"))?;
+                    let Source::Media(asset)=&owner.source else{return Err(err("Missing title source"))};
+                    let mut s=(**sources.get(asset).ok_or_else(||err("Unverified title source"))?).clone();
+                    let (at,n)=span(i)?;
+                    s.id=i.id.clone();s.frames=n;s.title=comp.text.clone();s.template=comp.template.clone();
+                    if n<read_frames(&s.title)||s.title.chars().count()>80||s.title.chars().any(char::is_control)||!matches!(s.template.as_str(),"rise"|"slide"|"center") {return Err(err("Unsupported title interval or template"))}
+                    let before=style.motion.layers.len();
+                    typography::append(&original,&s,w,h,&mut style.motion)?;
+                    for layer in &mut style.motion.layers[before..] {
+                        if layer.end!=n {return Err(err("Title duration differs from its explicit range"))}
+                        layer.start+=at; layer.end+=at;
+                    }
+                }
+            }
+        }
+    }
+    if video_count==0 || latest!=frames {return Err(err("Trailing video gap not yet supported by sequence delivery"))}
+    if music_count!=usize::from(!original.music.is_empty()) {return Err(err("Music track differs from verified project"))}
+    // The native look is a sequence-wide transform, not a per-shot transcode.
+    let name=match original.look.as_str() {"neutral"=>None,"editorial"=>Some("editorial"),"vivid"=>Some("vivid"),"mono"=>Some("noir"),"warm"=>Some("golden"),_=>return Err(err("Unknown look"))};
+    if let Some(name)=name {style.color_layers=linear::looks::catalog()?.into_iter().find(|p|p.id==name).ok_or_else(||err("Native look missing"))?.layers;}
+    style.validate()?;
+    let timeline=core::Project{schema:core::SCHEMA,seed:0,tone:original.tone.clone(),profile:seq.profile.clone(),music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"sequence-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:assets.into_values().collect(),tracks,commands:vec![],notes:vec![]};
+    // Reject ambiguous audio start timestamps rather than quietly shifting dialogue.
+    if !dialogue.is_empty() {
+        let e=linear::Engine::new_tiled(&timeline,&style,None,linear::budget_default(),original.assume_sdr)?;
+        for (_,s) in &dialogue {if e.audio_aligned(&s.sha256)!=Some(true){return Err(err("Dialogue source A/V origins differ or are unknown; conform or sync explicitly"))}}
+    }
+    Ok(Prepared{timeline,style,original,dialogue,status,frames,input_hash})
+}
+pub fn proof(journal:&Path,frame:u64,side:u32,out:&Path,r:&Runner)->Result<Value>{
+    let p=prepare(journal,r)?;
+    if out.exists()||frame>=p.frames{return Err(err("New proof path and frame inside sequence required"))}
+    let stage=Temp::new(parent(out))?;
+    let path=stage.0.join("proof.ppm");
+    let report=linear::proof::frame(&p.timeline,&p.style,frame,side,linear::budget_default(),p.original.assume_sdr,&path)?;
+    if fingerprint(&p.original)?!=p.input_hash{return Err(err("Dependencies changed during proof"))}
+    fs::hard_link(path,out)?;
+    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"proof":report}))
+}
+pub fn render(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64)->Result<Value>{
+    if out.exists()||out.extension().and_then(|v|v.to_str())!=Some("mp4")||!(64..=32768).contains(&budget_mib){return Err(err("New MP4 and valid cache budget required"))}
+    let p=prepare(journal,r)?;
+    let _lock=Lock::new(cache)?;
+    let cache=fs::canonicalize(cache)?;
+    let scratch=Temp::new(parent(out))?;let t=&scratch.0;
+    let (w,h)=(p.timeline.profile.width,p.timeline.profile.height);
+    // Keep a single compositor and encoder for the entire authored timeline.
+    connector::encode_timeline(&p.timeline,&p.style,p.original.assume_sdr,p.frames,t,r)?;
+    verify(r,&t.join("video.mp4"),p.frames,w,h)?;
+    let samples=p.frames*SPF;
+    let mut pcm=File::create(t.join("dialogue.raw"))?;
+    pcm.set_len(samples*8)?; // zero-filled gaps, no unbounded RAM buffer
+    let provider=key(&r.run(&env::var("DOUNO_FFMPEG").unwrap_or_else(|_|"ffmpeg".into()),&ss(&["-version"]),None)?.0)?;
+    let noise_hash=if p.original.room_tone.is_empty(){String::new()}else{hash(Path::new(&p.original.room_tone))?};
+    let mut dly=None;let mut hits=0;
+    for (at,s) in &p.dialogue {
+        r.check()?;
+        let unit=Temp::new(t)?;
+        let (raw,hit)=audio_mix::cached_shot(&p.original,s,&cache,budget_mib*MIB,&provider,&noise_hash,&unit.0,r,&mut dly)?;
+        pcm.seek(SeekFrom::Start(at*SPF*8))?;
+        let n=io::copy(&mut File::open(raw)?,&mut pcm)?;
+        if n!=s.frames*SPF*8{return Err(err("Dialogue sample count differs"))}
+        hits+=usize::from(hit);
+    }
+    if pcm.metadata()?.len()!=samples*8{return Err(err("Dialogue timeline exceeds duration"))}
+    drop(pcm);
+    let mut norm=audio_mix::master(&p.original,p.frames,t,r)?;
+    r.ff(ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac","2","-i","master.raw","-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a","192k","-movflags","+faststart","final.mp4"]),Some(t),false)?;
+    let finalp=t.join("final.mp4");
+    let info=verify(r,&finalp,p.frames,w,h)?;
+    let dur=p.frames as f64/30.;
+    let vd=num(&stream(&info,"video")?["duration"]).ok_or_else(||err("Missing video duration"))?;
+    let ad=num(&stream(&info,"audio")?["duration"]).ok_or_else(||err("Missing audio duration"))?;
+    if (vd-dur).abs()>1./30.+0.002||(ad-dur).abs()>0.04{return Err(err("Audio/video duration mismatch"))}
+    if norm["status"]=="applied" {
+        let m=loud(r,&finalp)?;let l=num(&m["input_i"]);let tp=num(&m["input_tp"]);
+        norm=json!({"status":if l.is_some_and(|x|(x+16.).abs()<=1.)&&tp.is_some_and(|x|x<=-1.3){"verified"}else{"outside_target"},"output_lufs":l,"output_dbtp":tp});
+    }
+    r.check()?;
+    if fingerprint(&p.original)?!=p.input_hash{return Err(err("Dependencies changed during delivery"))}
+    let sha=hash(&finalp)?;
+    let pcm_sha=hash(&t.join("master.raw"))?;
+    fs::hard_link(finalp,out)?;
+    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"provider":"native_sdr_sequence_cpu"}))
+}

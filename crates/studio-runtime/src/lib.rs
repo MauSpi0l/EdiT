@@ -9,6 +9,7 @@ pub const VERSION: &str = "0.9.3";
 pub mod connector;
 pub mod migration;
 pub mod commands;
+pub mod sequence;
 pub mod automation;
 pub mod preview;
 pub mod audio_mix;

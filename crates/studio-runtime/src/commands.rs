@@ -247,3 +247,13 @@ pub fn snapshot(dir:&Path,out:&Path)->Result<Status>{
     save_new(out,&s.current.doc)?;
     s.status()
 }
+
+/// Read a verified immutable authored revision. Never project edited V2 back to V1.
+pub(crate) fn render_snapshot(dir: &Path) -> Result<(migration::Document, super::Project, Status)> {
+    let dir = fs::canonicalize(dir)?;
+    let _lock = WriterLock::acquire(&dir)?;
+    let state = replay(&dir)?;
+    let (_, original) = migration::verified(&serde_json::to_string(&state.baseline)?, parent(&dir))?;
+    let status = state.status()?;
+    Ok((state.current.doc, original, status))
+}

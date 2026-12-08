@@ -69,7 +69,14 @@ impl Drop for Encoder{fn drop(&mut self){if let Some(c)=&mut self.0{let _=c.kill
 /// Bounded RGB48 streaming. The original Engine owns source decoding and tile rendering.
 pub fn render_video(p:&Project,s:&Shot,w:u32,h:u32,dir:&Path,r:&Runner)->Result<()> {
     let (timeline,style)=prepare(p,s,w,h)?;
-    let mut engine=linear::Engine::new_tiled(&timeline,&style,None,linear::budget_default(),p.assume_sdr)?;
+    encode_timeline(&timeline,&style,p.assume_sdr,s.frames,dir,r)
+}
+
+/// One persistent encoder and compositor, shared by the legacy and V2 routes.
+pub(crate) fn encode_timeline(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner)->Result<()> {
+    let (w,h)=(timeline.profile.width,timeline.profile.height);
+    let mut engine=linear::Engine::new_tiled(timeline,style,None,linear::budget_default(),assume_sdr)?;
+    if engine.end!=frames{return Err(err("Timeline and delivery duration differ"))}
     let filter="scale=in_range=pc:out_color_matrix=bt709:out_range=tv:flags=accurate_rnd,format=yuv420p".to_string();
     let log=dir.join("native-encoder.log");
     let mut cmd=Command::new(env::var("DOUNO_FFMPEG").unwrap_or_else(|_|"ffmpeg".into()));
@@ -78,7 +85,7 @@ pub fn render_video(p:&Project,s:&Shot,w:u32,h:u32,dir:&Path,r:&Runner)->Result<
     let mut child=Encoder(Some(cmd.spawn()?));
     let mut pipe=child.0.as_mut().unwrap().stdin.take().ok_or_else(||err("Encoder stdin unavailable"))?;
     let mut rgb=Vec::new();
-    for f in 0..s.frames{r.check()?;engine.frame_bytes(f,false,&mut rgb,&||r.cancel.load(Ordering::Relaxed))?;pipe.write_all(&rgb)?;}
+    for f in 0..frames{r.check()?;engine.frame_bytes(f,false,&mut rgb,&||r.cancel.load(Ordering::Relaxed))?;pipe.write_all(&rgb)?;}
     drop(pipe);let status=loop{r.check()?;if let Some(s)=child.0.as_mut().unwrap().try_wait()?{break s}std::thread::sleep(Duration::from_millis(25));};
     child.0.take();
     if !status.success(){return Err(err(format!("Native encoding failed: {}",fs::read_to_string(log).unwrap_or_default())))}
