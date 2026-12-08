@@ -32,6 +32,7 @@ pub(crate) fn verified(j:&Path,rev:u64,digest:&str)->Result<u64>{
 impl Batch{
  pub(crate) fn with_proxies(proxies:Option<Arc<luma_proxy::Set>>)->Self{Self{proxies,..Default::default()}}
  pub(crate) fn provider(&self)->&'static str{match &self.proxies{Some(p) if p.hardware()=>"verified_h264_proxy_d3d11va",Some(_)=>"verified_h264_proxy",None=>"original"}}
+ pub(crate) fn lease_paths(&self)->Vec<PathBuf>{self.proxies.as_ref().map_or_else(Vec::new,|p|p.lease_paths())}
  pub(crate) fn check_proxies(&self)->Result<()>{if let Some(p)=&self.proxies{p.check()?}Ok(())}
  pub fn clear(&mut self){self.worker.clear();self.frames.clear();self.bytes=0;self.key=None;}
  pub(crate) fn stats(&self)->Value{json!({"completed_video_stages":self.stats.completed,"failed_video_stages":self.stats.failed,"cache_hits":self.stats.cache_hits,"worker_frames":self.stats.worker_frames,"worker_wait_us":self.stats.worker_wait_us,"rgb_clone_bytes_avoided":self.stats.clone_bytes_avoided,"resident_rgb_bytes":self.bytes,"resident_rgb_entries":self.frames.len(),"max_rgb_bytes":MAX_BYTES,"max_rgb_entries":MAX_ENTRIES,"wait_strategy":"generation_condvar","scope":"video stage only; counters persist across cache invalidation"})}
