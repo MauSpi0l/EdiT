@@ -88,7 +88,7 @@ impl Audio{
  }
  pub(crate) fn render(&mut self,j:&Path,batch:&mut luma_preview::Batch,rev:u64,digest:&str,start:u64,count:u32,mix:sequence_audio::Mix,policy:execution::Policy)->Result<Vec<u8>>{
   let t=Instant::now();let out=self.run(j,batch,rev,digest,start,count,mix,policy);self.stats.last_batch_us=micros(t);
-  if out.is_ok(){self.stats.requests=self.stats.requests.saturating_add(1)}else{self.scheduler.failed=self.scheduler.failed.saturating_add(1);self.clear();batch.clear()}out
+  if out.is_ok(){self.stats.requests=self.stats.requests.saturating_add(1)}else{self.scheduler.failed=self.scheduler.failed.saturating_add(1);self.clear();self.cache.take();batch.clear()}out
  }
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn exact_ratio_and_window_bounds(){assert_eq!(SPF*30,48000);assert_eq!(8*SPF*8,102400);assert_eq!(bounds(31,60),(0,32));assert_eq!(bounds(32,60),(32,60));assert_eq!(MAX_WINDOWS*WINDOW as usize*FRAME_BYTES,819200);}}
