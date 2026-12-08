@@ -12,6 +12,7 @@ pub mod audio_queue;
 pub mod transport_control;
 pub mod spsc_pcm;
 pub mod seek_transport;
+pub mod transport_bench;
 pub mod graph;
 pub mod enhance;
 pub mod tracking;

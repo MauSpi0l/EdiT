@@ -1,0 +1,143 @@
+//! Native deterministic range mixer. Separate from the legacy production master.
+//! PCM source -> clip envelope -> track -> one subgroup bus -> master.
+#![forbid(unsafe_code)]
+use super::*;
+use std::io::BufWriter;
+const BLOCK:usize=1024;
+const MAX_MANIFEST:u64=1024*1024;
+const MAX_SOURCE:u64=512*1024*1024;
+const MAX_TOTAL_SOURCE:u64=2*1024*1024*1024;
+const MAX_SAMPLES:u64=48_000*60*30;
+
+#[derive(Deserialize,Serialize,Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest{pub schema:u32,pub sample_rate:u32,pub frames:u64,pub master_gain:f64,pub buses:Vec<Bus>,pub tracks:Vec<Track>}
+#[derive(Deserialize,Serialize,Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Bus{pub id:String,pub gain:f64}
+#[derive(Deserialize,Serialize,Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Track{pub id:String,pub bus:String,pub gain:f64,pub balance:f64,pub mute:bool,pub solo:bool,pub clips:Vec<Clip>}
+#[derive(Deserialize,Serialize,Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Clip{pub path:PathBuf,pub sha256:String,pub at:u64,pub source_start:u64,pub frames:u64,pub gain_start:f64,pub gain_end:f64}
+#[derive(Serialize,Debug)]
+pub struct Receipt{pub provider:&'static str,pub manifest_sha256:String,pub output_sha256:String,pub start:u64,pub frames:u64,pub sample_rate:u32,pub channels:u32,pub tracks:usize,pub buses:usize,pub unique_sources:usize,pub peak:f64,pub rms:f64,pub clipped_samples:u64,pub hardware_tested:bool}
+struct SourceFile{file:File,bytes:u64,expected:String,path:PathBuf}
+fn gain(x:f64)->bool{x.is_finite()&&(0.0..=4.0).contains(&x)}
+fn identifier(x:&str)->bool{!x.is_empty()&&x.len()<=64&&x.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')}
+fn valid_hash(x:&str)->bool{x.len()==64&&x.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+fn verify_source(s:&mut SourceFile,r:&Runner)->Result<()>{
+    if s.file.metadata()?.len()!=s.bytes{return Err(err("PCM size changed"))}
+    s.file.seek(SeekFrom::Start(0))?;let mut remaining=s.bytes;let mut hash=Sha256::new();let mut b=[0u8;32768];
+    while remaining>0{r.check()?;let n=remaining.min(b.len() as u64)as usize;s.file.read_exact(&mut b[..n])?;hash.update(&b[..n]);remaining-=n as u64;}
+    let mut extra=[0u8;1];if s.file.read(&mut extra)?!=0||format!("{:x}",hash.finalize())!=s.expected{return Err(err("PCM SHA-256 mismatch"))}
+    // Verify pathname still resolves to the same contents before publication.
+    if fs::metadata(&s.path)?.len()!=s.bytes{return Err(err("PCM path changed"))}
+    Ok(())
+}
+fn validate(m:&Manifest,start:u64,count:u64)->Result<()>{
+    if m.schema!=1||m.sample_rate!=48000||m.frames==0||m.frames>MAX_SAMPLES||!gain(m.master_gain)||count==0||start.checked_add(count).is_none_or(|v|v>m.frames){return Err(err("Invalid graph profile or render range"))}
+    if m.buses.is_empty()||m.buses.len()>16||m.tracks.is_empty()||m.tracks.len()>32{return Err(err("Graph supports 1..16 buses and 1..32 tracks"))}
+    let mut ids=HashSet::new();for b in &m.buses{if !identifier(&b.id)||!gain(b.gain)||!ids.insert(b.id.as_str()){return Err(err("Invalid or duplicate bus"))}}
+    let mut tracks=HashSet::new();let mut clips=0usize;
+    for t in &m.tracks{
+        if !identifier(&t.id)||!tracks.insert(t.id.as_str())||!ids.contains(t.bus.as_str())||!gain(t.gain)||!t.balance.is_finite()||!(-1.0..=1.0).contains(&t.balance){return Err(err("Invalid track or bus route"))}
+        clips=clips.checked_add(t.clips.len()).ok_or("clip count overflow")?;
+        if clips>128{return Err(err("Graph supports at most 128 clips"))}
+        for c in &t.clips{
+            if c.frames==0||c.at.checked_add(c.frames).is_none_or(|v|v>m.frames)||c.source_start.checked_add(c.frames).is_none()||!gain(c.gain_start)||!gain(c.gain_end)||!valid_hash(&c.sha256){return Err(err("Invalid clip range, gain or SHA-256"))}
+        }
+    }
+    Ok(())
+}
+/// Explicit range render. Does not mutate existing masters or maintain a cache.
+/// Source inputs are local, predecoded stereo f32le PCM; relative paths resolve
+/// to the manifest directory and canonicalized sources must remain inside it.
+pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Receipt>{
+    if out.exists(){return Err(err("Audio graph output already exists"))}
+    let meta=fs::metadata(manifest)?;if !meta.is_file()||meta.len()>MAX_MANIFEST{return Err(err("Invalid graph manifest size/type"))}
+    let mut bytes=Vec::new();File::open(manifest)?.take(MAX_MANIFEST+1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64>MAX_MANIFEST{return Err(err("Manifest too large"))}
+    let m:Manifest=serde_json::from_slice(&bytes)?;validate(&m,start,count)?;
+    let root=fs::canonicalize(parent(manifest))?;
+    let mut sources=Vec::<SourceFile>::new();let mut paths=HashMap::<PathBuf,usize>::new();let mut mapped=Vec::<Vec<usize>>::new();let mut total_bytes=0u64;
+    for t in &m.tracks{
+        let mut row=Vec::new();
+        for c in &t.clips{
+            r.check()?;
+            if c.path.is_absolute(){return Err(err("PCM path must be relative to manifest"))}
+            let path=fs::canonicalize(root.join(&c.path))?;
+            if !path.starts_with(&root)||!fs::metadata(&path)?.is_file(){return Err(err("PCM path outside graph directory or not a regular file"))}
+            let index=if let Some(&i)=paths.get(&path){i}else{
+                let file=File::open(&path)?;let meta=file.metadata()?;let n=meta.len();
+                if !meta.is_file()||n==0||n>MAX_SOURCE||n%8!=0{return Err(err("Invalid PCM source size/type"))}
+                total_bytes=total_bytes.checked_add(n).ok_or("source bytes overflow")?;
+                if total_bytes>MAX_TOTAL_SOURCE{return Err(err("Aggregate PCM source budget exceeded"))}
+                let i=sources.len();let mut s=SourceFile{file,bytes:n,expected:c.sha256.clone(),path:path.clone()};verify_source(&mut s,r)?;
+                sources.push(s);paths.insert(path,i);i
+            };
+            if sources[index].expected!=c.sha256||c.source_start+c.frames>sources[index].bytes/8{return Err(err("Clip source hash or bounds mismatch"))}
+            row.push(index);
+        }
+        mapped.push(row);
+    }
+    let bus_idx:Vec<usize>=m.tracks.iter().map(|t|m.buses.iter().position(|b|b.id==t.bus).unwrap()).collect();
+    let solo=m.tracks.iter().any(|t|t.solo&&!t.mute);
+    let scratch=Temp::new(parent(out))?;let target=scratch.0.join("mix.raw");
+    let mut writer=BufWriter::new(File::create(&target)?);
+    let mut buses=vec![vec![[0f64;2];BLOCK];m.buses.len()];let mut track=vec![[0f64;2];BLOCK];let mut raw=vec![0u8;BLOCK*8];let mut encoded=vec![0u8;BLOCK*8];
+    let mut hash=Sha256::new();let mut peak=0f64;let mut sum=0f64;let mut clipped=0u64;let end=start+count;let mut at=start;
+    while at<end{
+        r.check()?;let n=(end-at).min(BLOCK as u64)as usize;let block_end=at+n as u64;
+        for b in &mut buses{b[..n].fill([0.;2]);}
+        for (ti,t) in m.tracks.iter().enumerate(){
+            if t.mute||(solo&&!t.solo){continue}
+            track[..n].fill([0.;2]);
+            for (ci,c) in t.clips.iter().enumerate(){
+                let a=at.max(c.at);let z=block_end.min(c.at+c.frames);if a>=z{continue}
+                let len=(z-a)as usize;let s=&mut sources[mapped[ti][ci]];
+                s.file.seek(SeekFrom::Start((c.source_start+a-c.at)*8))?;s.file.read_exact(&mut raw[..len*8])?;
+                for (i,pair) in raw[..len*8].chunks_exact(8).enumerate(){
+                    let l=f32::from_le_bytes(pair[..4].try_into().unwrap())as f64;let rr=f32::from_le_bytes(pair[4..].try_into().unwrap())as f64;
+                    if !l.is_finite()||!rr.is_finite()||l.abs()>16.||rr.abs()>16.{return Err(err("Nonfinite or out-of-range PCM sample"))}
+                    let pos=a-c.at+i as u64;
+                    let f=if c.frames==1{0.}else{pos as f64/(c.frames-1)as f64};
+                    let g=c.gain_start+(c.gain_end-c.gain_start)*f;
+                    let dst=&mut track[(a-at)as usize+i];dst[0]+=l*g;dst[1]+=rr*g;
+                }
+            }
+            let left=1.-t.balance.max(0.);let right=1.+t.balance.min(0.);
+            for (dst,src) in buses[bus_idx[ti]][..n].iter_mut().zip(&track[..n]){dst[0]+=src[0]*t.gain*left;dst[1]+=src[1]*t.gain*right;}
+        }
+        for i in 0..n{
+            let mut frame=[0f64;2];for (bi,b) in buses.iter().enumerate(){frame[0]+=b[i][0]*m.buses[bi].gain;frame[1]+=b[i][1]*m.buses[bi].gain;}
+            for ch in 0..2{let v=frame[ch]*m.master_gain;peak=peak.max(v.abs());if v.abs()>1.{clipped+=1;}
+                let output=v.clamp(-1.,1.)as f32;sum+=(output as f64)*(output as f64);
+                let offset=i*8+ch*4;encoded[offset..offset+4].copy_from_slice(&output.to_le_bytes());
+            }
+        }
+        writer.write_all(&encoded[..n*8])?;hash.update(&encoded[..n*8]);at=block_end;
+    }
+    writer.flush()?;writer.get_ref().sync_all()?;drop(writer);
+    for s in &mut sources{
+        verify_source(s,r)?;
+        let resolved=fs::canonicalize(&s.path)?;
+        if resolved!=s.path||!resolved.starts_with(&root)||!fs::metadata(&resolved)?.is_file(){return Err(err("PCM pathname changed"))}
+        let file=File::open(&resolved)?;
+        let meta=file.metadata()?;
+        if !meta.is_file()||meta.len()!=s.bytes{return Err(err("PCM pathname size/type changed"))}
+        let mut reopened=SourceFile{file,bytes:s.bytes,expected:s.expected.clone(),path:resolved};
+        verify_source(&mut reopened,r)?;
+    }
+    r.check()?;if fs::metadata(&target)?.len()!=count*8{return Err(err("Graph output length mismatch"))}
+    let receipt=Receipt{provider:"native_pcm_range_graph_v1",manifest_sha256:format!("{:x}",Sha256::digest(&bytes)),output_sha256:format!("{:x}",hash.finalize()),start,frames:count,sample_rate:48000,channels:2,tracks:m.tracks.len(),buses:m.buses.len(),unique_sources:sources.len(),peak,rms:(sum/(count*2)as f64).sqrt(),clipped_samples:clipped,hardware_tested:false};
+    fs::hard_link(target,out)?;Ok(receipt)
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    fn graph()->Manifest{Manifest{schema:1,sample_rate:48000,frames:8,master_gain:1.,buses:vec![Bus{id:"main".into(),gain:1.}],tracks:vec![Track{id:"voice".into(),bus:"main".into(),gain:1.,balance:0.,mute:false,solo:false,clips:vec![]}]}}
+    #[test]fn bounds_routes_and_nonfinite_rejected(){
+        let mut m=graph();assert!(validate(&m,0,8).is_ok());assert!(validate(&m,u64::MAX,2).is_err());m.tracks[0].bus="missing".into();assert!(validate(&m,0,8).is_err());m.tracks[0].bus="main".into();m.tracks[0].gain=f64::NAN;assert!(validate(&m,0,8).is_err());
+    }
+}
