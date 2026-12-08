@@ -2,7 +2,12 @@ use douno_studio::*;
 use std::{env,fs::File,io::BufReader,path::{Path,PathBuf}};
 #[cfg(feature="desktop")] mod desktop;
 fn main(){if let Err(e)=run(){eprintln!("BY MAUCHRYS: {e}");std::process::exit(1);}}
-fn run()->Result<()>{let a:Vec<String>=env::args().skip(1).collect();let usage="douno-studio: migrate INPUT NEW_V2 | restore INPUT NEW_V1 | gui | plan OUT MUSIC_OR_- TONE TITLE CLIP... | render PROJECT OUT CACHE REPORT | publish PROJECT REVIEW REPORT OUT | batch JOBS JOURNAL | check PROJECT | adaptive PROJECT DIR STRENGTH | premix PROJECT PCM CACHE | hdr-conform INPUT SETTINGS OUT | proof PROJECT SHOT_INDEX FRAME SIDE OUT";let r=Runner::default();let cmd=a.first().map(String::as_str).unwrap_or("gui");match cmd{
+fn run()->Result<()>{let a:Vec<String>=env::args().skip(1).collect();let usage="douno-studio: edit-init V2 JOURNAL | edit-status JOURNAL | edit-preview JOURNAL REQUEST_JSON | edit-commit JOURNAL REQUEST_JSON | edit-snapshot JOURNAL NEW_V2 | migrate INPUT NEW_V2 | restore INPUT NEW_V1 | gui | plan OUT MUSIC_OR_- TONE TITLE CLIP... | render PROJECT OUT CACHE REPORT | publish PROJECT REVIEW REPORT OUT | batch JOBS JOURNAL | check PROJECT | adaptive PROJECT DIR STRENGTH | premix PROJECT PCM CACHE | hdr-conform INPUT SETTINGS OUT | proof PROJECT SHOT_INDEX FRAME SIDE OUT";let r=Runner::default();let cmd=a.first().map(String::as_str).unwrap_or("gui");match cmd{
+ "edit-init" if a.len()==3=>{println!("{}",serde_json::to_string_pretty(&commands::init(Path::new(&a[1]),Path::new(&a[2]))?)?);},
+ "edit-status" if a.len()==2=>{println!("{}",serde_json::to_string_pretty(&commands::status(Path::new(&a[1]))?)?);},
+ "edit-preview" if a.len()==3=>{let request=commands::read_request(Path::new(&a[2]))?;println!("{}",serde_json::to_string_pretty(&commands::preview(Path::new(&a[1]),&request)?)?);},
+ "edit-commit" if a.len()==3=>{let request=commands::read_request(Path::new(&a[2]))?;println!("{}",serde_json::to_string_pretty(&commands::commit(Path::new(&a[1]),request)?)?);},
+ "edit-snapshot" if a.len()==3=>{println!("{}",serde_json::to_string_pretty(&commands::snapshot(Path::new(&a[1]),Path::new(&a[2]))?)?);},
  "migrate" if a.len()==3=>{let d=migration::migrate(Path::new(&a[1]),Path::new(&a[2]))?;println!("{} frames, {} samples. {:?}",d.sequence.frames,d.sequence.samples,d.warnings);},
  "restore" if a.len()==3=>migration::restore(Path::new(&a[1]),Path::new(&a[2]))?,
  "gui"=>{#[cfg(feature="desktop")]{desktop::run()?;}#[cfg(not(feature="desktop"))]{return Err("Build with --features desktop".into());}},
