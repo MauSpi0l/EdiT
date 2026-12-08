@@ -106,7 +106,21 @@ mod native{
    let bg=(0..4096).map(|i|Pixel{rgb:[(i%17)as f32/16.,(i/17%17)as f32/16.,(i/289%17)as f32/16.],a:1.}).collect::<Vec<_>>();
    let want=bg.iter().map(|p|Pixel{rgb:l.sample(p.rgb.map(crate::compositor::encode709)).map(|v|douno_color::Transfer::Bt709.decode(v.clamp(0.,1.))),a:p.a}).collect::<Vec<_>>();
    g.begin(&bg).unwrap();g.lut(&l).unwrap();let mut got=bg.clone();g.finish(&mut got).unwrap();let lut_error=compare(&got,&want,1e-4);
-   println!("GPU_OPERATIONAL_ACCEPTANCE {}",serde_json::json!({"adapter":g.adapter_report(),"blend_max_abs_error":max,"lut_max_abs_error":lut_error,"resident_passes":[1,2,3,4,9],"tile_sizes":[1,63,64,65,257,4096],"invalid_shader_rejected":true,"physical_gpu":false}));
+   // Exercise the actual tiled compositor (not just an isolated blend kernel).
+   let info=g.adapter_report();
+   let mut backend=Backend{device:Some(g),requested:Provider::Gpu,fallbacks:0,dispatches:0};
+   use crate::compositor::{Image,Layer,Style,transfer_table};
+   let (w,h)=(97usize,69usize);let table=transfer_table(douno_color::Transfer::Bt709);
+   let mut raw=Vec::new();for i in 0..w*h{for v in [(i*17%65536)as u16,(i*29%65536)as u16,(i*61%65536)as u16,65535]{raw.extend(v.to_le_bytes());}}
+   let l1=Layer::default();let l2=Layer{blend:Blend::Screen,rotation_deg:13.,..Default::default()};
+   let inputs=[crate::tiles::Input{image:Image{raw:&raw,width:w,height:h,transfer:&table},layer:&l1,local_frame:0,group:&[]},crate::tiles::Input{image:Image{raw:&raw,width:w,height:h,transfer:&table},layer:&l2,local_frame:0,group:&[]}];
+   let style=Style{vignette:true,..Default::default()};
+   let mut cpu=Vec::new();let mut actual=Vec::new();
+   crate::tiles::render(w,h,32,&inputs,&style,Some(&l),0,&mut Backend::cpu(),false,&mut cpu,&||false).unwrap();
+   crate::tiles::render(w,h,32,&inputs,&style,Some(&l),0,&mut backend,false,&mut actual,&||false).unwrap();
+   let max_code=cpu.chunks_exact(2).zip(actual.chunks_exact(2)).map(|(a,b)|u16::from_le_bytes([a[0],a[1]]).abs_diff(u16::from_le_bytes([b[0],b[1]]))).max().unwrap();
+   assert_eq!(cpu.len(),actual.len());assert!(max_code<=12,"RGB48 code parity: {max_code}");assert!(backend.dispatches>0);assert_eq!(backend.fallbacks,0);
+   println!("GPU_OPERATIONAL_ACCEPTANCE {}",serde_json::json!({"adapter":info,"rgb48_max_code_error":max_code,"dispatches":backend.dispatches,"blend_max_abs_error":max,"lut_max_abs_error":lut_error,"resident_passes":[1,2,3,4,9],"tile_sizes":[1,63,64,65,257,4096],"invalid_shader_rejected":true,"physical_gpu":false}));
  }
  }
 
