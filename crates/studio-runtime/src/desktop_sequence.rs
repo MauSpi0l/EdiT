@@ -5,9 +5,8 @@ use douno_core::project_v2::{Role,Source};
 use eframe::egui::{self,Color32,RichText,Stroke,Vec2,Rect,Pos2};
 use std::{path::PathBuf,sync::{mpsc,atomic::Ordering},time::{Duration,SystemTime,UNIX_EPOCH}};
 const IRIS:Color32=Color32::from_rgb(166,160,244);
-const INK:Color32=Color32::from_rgb(16,17,20);
 enum Done { Open(PathBuf,View), Edited(View), Rendered(serde_json::Value) }
-struct Drag { id:String, start:i64, track:String, destination:String, candidate:i64 }
+struct Drag { id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 pub struct Workspace {
  source:String,v2:String,journal:String,output:String,cache:PathBuf,
  opened:Option<PathBuf>,view:Option<View>,selection:Option<String>,
@@ -44,7 +43,7 @@ impl Workspace {
   if self.work.is_some(){return}
   if let (Some(j),Some(v))=(&self.opened,&self.view){
    self.monitor.request_sequence(j.clone(),v.status.revision,v.status.document_sha256.clone(),self.frame,self.mode);
-   self.waiting=true;self.texture=None;self.shown=None;ctx.request_repaint_after(Duration::from_millis(16));
+   self.waiting=true;ctx.request_repaint_after(Duration::from_millis(16));
   }
  }
  fn edit(&mut self,ctx:&egui::Context,change:Action){
@@ -138,7 +137,7 @@ impl Workspace {
   });
   egui::CentralPanel::default().show(ctx,|ui|{
    ui.horizontal(|ui|{
-    ui.heading("Monitor de secuencia");
+    ui.heading("Monitor de secuencia");if let Some(shown)=self.shown{if shown!=self.frame{ui.small(format!("Mostrando {shown}; solicitado {}",self.frame));}}
     ui.add_enabled_ui(!busy,|ui|{
      let before=self.mode;
      ui.selectable_value(&mut self.mode,preview::Mode::Fast,"Rápido");
@@ -197,33 +196,35 @@ impl Workspace {
        if t.role==Role::Video&&!busy{
         let res=ui.interact(r,ui.id().with(&i.id),egui::Sense::click_and_drag());
         if res.clicked(){picked=Some(i.id.clone());self.frame=a as u64;seek=true;}
-        if res.drag_started()&&!i.locked{picked=Some(i.id.clone());self.drag=Some(Drag{id:i.id.clone(),start:a,track:t.id.clone(),destination:t.id.clone(),candidate:a});}
+        if res.drag_started_by(egui::PointerButton::Primary)&&!i.locked{
+         if let Some(origin)=ctx.input(|i|i.pointer.press_origin()){picked=Some(i.id.clone());self.drag=Some(Drag{id:i.id.clone(),start:a,track:t.id.clone(),destination:t.id.clone(),candidate:a,origin_x:origin.x,valid:true});}
+        }
        }
       }
      }
      if let Some(d)=&mut self.drag{
       if let Some(p)=ctx.input(|i|i.pointer.interact_pos()){
        let index=((p.y-y0)/rh).floor() as isize;
-       if index>=0 {if let Some(t)=rows.get(index as usize){if t.role==Role::Video{d.destination=t.id.clone();}}}
-       let delta=ctx.input(|i|i.pointer.delta()).x;
-       // Absolute drag displacement is derived from the press origin; no accumulated rounding.
-       if let Some(origin)=ctx.input(|i|i.pointer.press_origin()){
-        let mut at=(d.start+((p.x-origin.x)/scale).round() as i64).clamp(0,seq.frames-1);
+       d.valid=false;
+       if clip.contains(p)&&p.x>=x0&&index>=0 {if let Some(t)=rows.get(index as usize){if t.role==Role::Video{d.destination=t.id.clone();d.valid=true;}}}
+       // Absolute displacement is derived from the captured press origin, including release.
+       {
+        let mut at=(d.start+((p.x-d.origin_x)/scale).round() as i64).clamp(0,seq.frames-1);
         if self.snap{
          let threshold=(7./scale).ceil().clamp(1.,60.) as i64;
          if let Some(s)=seq.tracks.iter().flat_map(|t|&t.items).filter(|i|i.id!=d.id).flat_map(|i|[i.timeline.start.ticks,i.timeline.end_exclusive.ticks]).chain(std::iter::once(0)).filter(|f|(*f-at).abs()<=threshold).min_by_key(|f|(*f-at).abs()){at=s.min(seq.frames-1);}
         }
         d.candidate=at;
-       }else if delta!=0. {d.candidate=d.candidate.clamp(0,seq.frames-1);}
+       }
        if let Some(row)=rows.iter().position(|t|t.id==d.destination){
         let duration=seq.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==d.id).map(|i|i.timeline.end_exclusive.ticks-i.timeline.start.ticks).unwrap_or(1);
         let r=Rect::from_min_size(egui::pos2(x0+d.candidate as f32*scale,y0+row as f32*rh+3.),Vec2::new(duration as f32*scale,rh-8.));
-        painter.rect_filled(r,2.,IRIS.linear_multiply(0.55));
+        painter.rect_filled(r,2.,if d.valid{IRIS.linear_multiply(0.55)}else{Color32::from_rgb(118,55,62)});
        }
       }
       if ctx.input(|i|i.key_pressed(egui::Key::Escape)){self.drag=None;}
-      else if ctx.input(|i|i.pointer.any_released()){
-       if let Some(d)=self.drag.take(){if d.start!=d.candidate||d.track!=d.destination{action=Some(Action::Edit{ops:vec![Edit::MoveVideo{id:d.id,track:d.destination,start_frame:d.candidate}]});}}
+      else if ctx.input(|i|i.pointer.button_released(egui::PointerButton::Primary)){
+       if let Some(d)=self.drag.take(){if d.valid&&(d.start!=d.candidate||d.track!=d.destination){action=Some(Action::Edit{ops:vec![Edit::MoveVideo{id:d.id,track:d.destination,start_frame:d.candidate}]});}}
       }
      }
      let x=x0+self.frame as f32*scale;painter.line_segment([egui::pos2(x,canvas.top()),egui::pos2(x,canvas.bottom())],Stroke::new(1.5,Color32::from_rgb(227,185,117)));

@@ -101,6 +101,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
                 let (t,i) = locate(&d,id)?;
                 let ids = related(&d,id)?;
                 let original = &d.sequence.tracks[t].items[i];
+                if !original.effects.is_empty(){return Err(err("Trim of clip-local effects needs an explicit timing adapter"))}
                 if *start_frame < 0 || *end_frame <= *start_frame || *end_frame > d.sequence.frames {
                     return Err(err("Invalid trim interval"));
                 }
