@@ -57,7 +57,7 @@ impl Audio{
   if mix.expected_revision.is_some_and(|v|v!=rev)||mix.expected_document_sha256.as_ref().is_some_and(|v|v!=digest){return Err(err("Stale A/V mix profile"))}
   mix.expected_revision=Some(rev);mix.expected_document_sha256=Some(digest.into());
   let identity=key(&mix)?;
-  let t=Instant::now();let lease=execution::MediaLease::acquire(j,rev,digest,start,count)?;batch.check_proxies()?;
+  let t=Instant::now();let lease=execution::MediaLease::acquire(j,rev,digest,start,count,&batch.lease_paths())?;batch.check_proxies()?;
   let pre=micros(t);
   let end=start+count as u64;
   let parallel=policy.parallel(self.cold(&identity,start,end,lease.frames),std::thread::available_parallelism().map_or(1,|n|n.get()));
