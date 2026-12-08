@@ -65,6 +65,17 @@ impl Drop for Producer {
     fn drop(&mut self) { self.shared.producer_closed.store(true, Ordering::Release); }
 }
 impl Consumer {
+    /// Discard the currently published prefix. Only the consumer advances read.
+    /// Seek protocol calls this after producer quiescence has been acknowledged.
+    pub(crate) fn discard_published(&mut self) -> usize {
+        let cap = self.shared.slots.len();
+        let write = self.shared.write.0.load(Ordering::Acquire);
+        let n = write.wrapping_sub(self.pos);
+        if n > cap { return 0; }
+        self.pos = write;
+        self.shared.read.0.store(write, Ordering::Release);
+        n
+    }
     pub fn peer_closed(&self) -> bool { self.shared.producer_closed.load(Ordering::Acquire) }
     /// Returns delivered prefix. Caller initializes any silence; odd tails untouched.
     pub fn pop_interleaved(&mut self, out: &mut [f32]) -> usize {
