@@ -72,7 +72,7 @@ fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut sup
  Rpc::Proof{revision,document_sha256,frame}=>return Ok((proof(j,revision,&document_sha256,frame)?,"application/octet-stream",false)),
  Rpc::PreviewBatch{revision,document_sha256,start,count}=>return Ok((batch.render(j,revision,&document_sha256,start,count)?,"application/octet-stream",false)),
  Rpc::AvBatch{revision,document_sha256,start,count,mix}=>return Ok((audio.render(j,batch,revision,&document_sha256,start,count,mix)?,"application/octet-stream",false)),
- Rpc::AvStats{}=>audio.stats(),
+ Rpc::AvStats{}=>{let mut v=audio.stats();v["preview"]=batch.stats();v},
  Rpc::AudioAnalyze{revision,document_sha256,start,count,mix,voice,track}=>serde_json::to_value(audio.analyze(j,revision,&document_sha256,start,count,mix,voice,track)?)?,
  Rpc::Close{}=>return Ok((b"{\"closed\":true}".to_vec(),"application/json",true))
  };
