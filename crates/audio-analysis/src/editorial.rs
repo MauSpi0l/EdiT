@@ -27,3 +27,20 @@ pub fn candidates(map:&MusicMap)->Vec<Context>{map.beats.iter().map(|b|{let i=ma
  Some(VisualEvidence{luminance_change,motion_proxy,histogram_change,scene:unit(0.5*histogram_change+0.3*motion_proxy+0.2*luminance_change)})
  }
  #[cfg(test)]mod visual_tests{use super::*;#[test]fn static_scene(){assert_eq!(visual(&[20,30,40],&[20,30,40]).unwrap().scene,0.);}#[test]fn hard_change(){assert!(visual(&[0,0,0],&[255,255,255]).unwrap().scene>0.95);}#[test]fn malformed(){assert!(visual(&[0],&[0]).is_none());}}
+
+ /// Autonomous proposal contract. Unknown protection state fails closed.
+ #[derive(Clone,Copy,Debug,PartialEq)]pub enum Protection{Unknown,Protected,Clear}
+ #[derive(Clone,Copy,Debug,PartialEq)]pub enum Material{None,HardCut,Dissolve,DirectionalSlide,ColorPulse,LowerThird}
+ #[derive(Clone,Copy,Debug,PartialEq)]pub struct Proposal{pub decision:Decision,pub material:Material,pub duration_samples:u64,pub sound_accent:bool}
+ pub fn propose(mut c:Context,style:Style,last:Option<u64>,protection:Protection,available_overlap:u64)->Proposal{
+ c.speech|=protection!=Protection::Clear;
+ let mut d=decide(c,style,last);
+ let (material,duration)=match d.action{
+ Action::Hold=>(Material::None,0),Action::Cut=>(Material::HardCut,0),
+ Action::Dissolve if available_overlap>=SR/4=>(Material::Dissolve,available_overlap.min(SR/2)),
+ Action::Slide if available_overlap>=SR/8=>(Material::DirectionalSlide,available_overlap.min(SR/4)),
+ Action::Dissolve|Action::Slide=>{d.action=Action::Cut;d.reason="insufficient transition overlap";(Material::HardCut,0)},
+ Action::ColorPulse=>(Material::ColorPulse,SR/8),Action::GraphicAccent=>(Material::LowerThird,SR*3)};
+ Proposal{decision:d,material,duration_samples:duration,sound_accent:style==Style::MusicVideo&&d.action!=Action::Hold&&unit(c.accent)>=0.85}
+ }
+ #[cfg(test)]mod proposal_tests{use super::*;fn context()->Context{Context{sample:SR*4,rhythm:1.,accent:1.,scene:1.,motion:0.,speech:false,locked:false}}#[test]fn unknown_is_safe(){assert_eq!(propose(context(),Style::MusicVideo,None,Protection::Unknown,SR).material,Material::None);}#[test]fn overlap_fallback(){assert_eq!(propose(context(),Style::Cinematic,None,Protection::Clear,0).material,Material::HardCut);}#[test]fn overlap_bounded(){assert_eq!(propose(context(),Style::Cinematic,None,Protection::Clear,SR).duration_samples,SR/2);}}
