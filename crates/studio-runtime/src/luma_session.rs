@@ -30,7 +30,7 @@ fn read_http(r:&mut impl BufRead)->Result<Http>{
   if k.is_empty()||!k.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')||v.bytes().any(|b|b<32&&b!=9||b==127)||headers.insert(k.to_ascii_lowercase(),v.trim().to_owned()).is_some(){return Err(err("Invalid or duplicate header"))}
  }
  if headers.contains_key("transfer-encoding")||headers.contains_key("expect"){return Err(err("Unsupported request framing"))}
- let len=headers.get("content-length").map(|v|v.parse::<usize>()).transpose()?.unwrap_or(0);
+ let len=match headers.get("content-length"){Some(v) if !v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit())=>v.parse::<usize>()?,Some(_)=>return Err(err("Invalid content length")),None=>0};
  if len>BODY_LIMIT||(method=="GET"&&len!=0)||(method=="POST"&&!headers.contains_key("content-length")){return Err(err("Body limit/framing"))}
  let mut body=vec![0;len];r.read_exact(&mut body)?;Ok(Http{method,path,headers,body})
 }
@@ -106,10 +106,11 @@ pub fn launch(journal:&Path)->Result<()>{
  commands::status(journal)?;let listener=TcpListener::bind(("127.0.0.1",0))?;
  // Correct canonical path; the fragment never reaches the HTTP server.
  println!("Open http://{}/#{} in your browser. Ctrl+C stops the session.",listener.local_addr()?,token);
+ io::stdout().flush()?;
  serve(listener,journal,&token)
 }
 #[cfg(test)]mod tests{
  use super::*;use std::io::Cursor;
- #[test]fn strict_http_framing(){let h=read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:123\r\nContent-Length: 2\r\n\r\n{}")).unwrap();assert_eq!(h.body,b"{}");assert!(read_http(&mut Cursor::new(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nContent-Length: 65537\r\n\r\n")).is_err());}
+ #[test]fn strict_http_framing(){let h=read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:123\r\nContent-Length: 2\r\n\r\n{}")).unwrap();assert_eq!(h.body,b"{}");assert!(read_http(&mut Cursor::new(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nContent-Length: 65537\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}")).is_err());}
  #[test]fn token_and_rpc_are_restricted(){assert!(token_ok("abcd",Some(&"abcd".into())));assert!(!token_ok("abcd",Some(&"abce".into())));assert!(serde_json::from_str::<Rpc>(r#"{"method":"view","path":"C:/secret"}"#).is_err());assert!(serde_json::from_str::<Rpc>(r#"{"method":"shell"}"#).is_err());}
 }

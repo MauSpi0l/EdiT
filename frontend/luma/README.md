@@ -22,3 +22,5 @@ Run `multimedia/tools/Start-NativeSession.ps1 -StudioExe <trusted executable> -J
 C R2 adds new video-track preflight and disarms an in-flight edit preview if inspector controls change. A pinned mix is deliberately not rewritten after journal edits: split/move/trim may require updated envelopes and revision pins. This session does not export with stale controls. Native session JS syntax is now part of frontend CI.
 
 C R3 adds browser-to-real-Rust integration acceptance on Linux, including authentication rejection, preflight without mutation, stale form invalidation, native split/undo, actual red-frame pixel check and screenshot. The developer-only browser job compiles the locked Rust executable. Runtime still has no Python dependency. Windows native HTTP acceptance remains part of production CI.
+
+C R4 explicitly rejects nondecimal Content-Length and flushes the session URL to stdout for the actual browser integration launcher/test. Both Rust and frontend workflows must pass on this exact revision.
