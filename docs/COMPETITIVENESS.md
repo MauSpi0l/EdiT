@@ -49,3 +49,6 @@ Both four-job workflows succeeded and PRs #16/#17 merged with trees identical to
 
 ## PR-011 G candidate
 Real audible comparison of actual journal mix, matched RMS and shared peak headroom. No additional ordinal score: audio remains 3/4, total 18/40 (45% reference; 62.1% of FilmCraft estimate) pending broader workflow validation. No new dependency or external source imported. Next scoring gate is integrated synchronized playback and/or broader media or interchange capabilities.
+
+## PR-012 B candidate
+Explicit native handoff, audit, actual native journal/WAV/MP4 delivery for a bounded browser sequence, raw dialogue option. Keep accepted index 18/40 (45%) pending CI and integrated workflow acceptance; this is not general interchange with external NLEs. No new runtime dependencies; external FFmpeg retained.
