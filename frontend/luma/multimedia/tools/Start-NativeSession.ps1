@@ -1,6 +1,6 @@
 # Launch an explicitly selected journal on a private loopback session.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$StudioExe,[Parameter(Mandatory)][string]$Journal)
+param([Parameter(Mandatory)][string]$StudioExe,[Parameter(Mandatory)][string]$Journal,[string]$ProxyRoot)
 $ErrorActionPreference='Stop'
 $exe=(Resolve-Path -LiteralPath $StudioExe).Path
 $j=(Resolve-Path -LiteralPath $Journal).Path
@@ -10,6 +10,6 @@ try{$rng.GetBytes($bytes)}finally{$rng.Dispose()}
 $old=$env:DOUNO_LUMA_TOKEN
 try{
  $env:DOUNO_LUMA_TOKEN=([BitConverter]::ToString($bytes)).Replace('-','').ToLowerInvariant()
- & $exe luma-session $j
+ if($ProxyRoot){$root=(Resolve-Path -LiteralPath $ProxyRoot).Path;& $exe luma-session-proxy $j $root}else{& $exe luma-session $j}
  if($LASTEXITCODE -ne 0){throw 'Native session failed'}
 }finally{$env:DOUNO_LUMA_TOKEN=$old}

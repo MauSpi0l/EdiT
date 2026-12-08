@@ -47,7 +47,7 @@ impl Audio{
    video.extend_from_slice(&w.pcm[(at-a)as usize*FRAME_BYTES..(next-a)as usize*FRAME_BYTES]);at=next;
   }
   self.stats.last_audio_us=micros(timer);
-  if luma_preview::verified(j,rev,digest)?!=total{return Err(err("A/V source or revision changed"))}
+  batch.check_proxies()?;if luma_preview::verified(j,rev,digest)?!=total{return Err(err("A/V source or revision changed"))}
   video[..4].copy_from_slice(b"LAV1");Ok(video)
  }
  pub fn render(&mut self,j:&Path,batch:&mut luma_preview::Batch,rev:u64,digest:&str,start:u64,count:u32,mix:sequence_audio::Mix)->Result<Vec<u8>>{
