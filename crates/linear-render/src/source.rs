@@ -5,23 +5,27 @@ use douno_media_io::vfr::Index;
 use serde_json::Value;
 use std::{io::{BufRead,BufReader,Read},path::{Path,PathBuf},process::{Child,ChildStdout,Command,Stdio},sync::mpsc::{self,Receiver},thread::{self,JoinHandle},time::Duration};
 
-#[derive(Clone)]pub struct Source {pub path:PathBuf,pub index:Index,pub w:usize,pub h:usize,original_w:usize,original_h:usize,pub transfer:Transfer,pub audio_aligned:bool,pub hash:String,pub allow_seek:bool}
+#[derive(Clone)]pub struct Source {pub path:PathBuf,pub index:Index,pub w:usize,pub h:usize,original_w:usize,original_h:usize,pub transfer:Transfer,pub audio_aligned:bool,pub hash:String,pub allow_seek:bool,pub hdr_signal:Option<crate::hdr_pipeline::Signal>,hdr_filter:Option<String>}
 fn integer(v:&Value)->Option<i64>{v.as_i64().or_else(||v.as_str()?.parse().ok())}
 fn time(v:&Value)->Option<(i128,i128)>{let(n,d)=v["time_base"].as_str()?.split_once('/')?;let n=n.parse::<i128>().ok()?;let d=d.parse::<i128>().ok()?;if n<=0||d<=0||n>1_000_000_000||d>1_000_000_000{return None}Some((n.checked_mul(integer(&v["start_pts"])? as i128)?,d))}
 fn aligned(n:i128,d:i128,vn:i128,vd:i128)->bool{n.checked_mul(vd).and_then(|a|vn.checked_mul(d).and_then(|b|a.checked_sub(b))).and_then(|x|x.checked_abs()).and_then(|x|x.checked_mul(SR as i128)).zip(d.checked_mul(vd)).is_some_and(|(a,b)|a<=b)}
 impl Source {
- pub fn inspect(a:&Asset,assume:bool,preview_side:Option<u32>)->Result<Self>{
+ pub fn inspect(a:&Asset,assume:bool,preview_side:Option<u32>)->Result<Self>{Self::inspect_mode(a,assume,preview_side,false)}
+ pub(crate) fn inspect_mode(a:&Asset,assume:bool,preview_side:Option<u32>,hdr:bool)->Result<Self>{
   if douno_media_io::hash(&a.path)?!=a.id{return Err("source hash changed".into())}let index=douno_media_io::vfr::inspect(&a.path)?;
   let o=douno_media_io::checked(Command::new(std::env::var_os("DOUNO_FFPROBE").unwrap_or_else(||"ffprobe".into())).args(["-v","error","-show_streams","-of","json"]).arg(&a.path))?;let j:Value=serde_json::from_slice(&o.stdout)?;let ss=j["streams"].as_array().ok_or("missing streams")?;let v=ss.iter().find(|v|v["codec_type"]=="video").ok_or("missing video")?;
   let w=v["width"].as_u64().ok_or("missing width")?;let h=v["height"].as_u64().ok_or("missing height")?;if w==0||h==0||w>7680||h>7680{return Err("unsupported source dimensions".into())}
   if !matches!(v["sample_aspect_ratio"].as_str(),None|Some("1:1")|Some("0:1")|Some("N/A")){return Err("non-square sample aspect ratio requires explicit conform before exact rendering".into())}
   if v["tags"]["rotate"].as_str().is_some_and(|s|s!="0")||v["side_data_list"].as_array().is_some_and(|a|a.iter().any(|s|s["side_data_type"].as_str()==Some("Display Matrix"))){return Err("display matrix or rotation requires explicit conform".into())}
   if !matches!(v["field_order"].as_str(),None|Some("progressive")|Some("unknown")){return Err("interlaced video requires explicit conform".into())}
+  let hdr_signal=if hdr{Some(crate::hdr_pipeline::signal(v)?)}else{None};
+  let hdr_filter=hdr_signal.map(|s|crate::hdr_pipeline::input_filter(s,v["color_range"]=="pc"));
+  let transfer=if hdr{Transfer::Bt709}else{
   let unknown=|s:&str|matches!(s,"unknown"|"unspecified"|"reserved");
   for k in ["color_primaries","color_space"]{let s=v[k].as_str().unwrap_or("unknown");if !(s=="bt709"||(k=="color_space"&&s=="gbr")||(assume&&unknown(s))){return Err(format!("unsupported {k}={s}; conform source to SDR Rec.709 first").into())}}
-  let t=v["color_transfer"].as_str().unwrap_or("unknown");let transfer=if t=="bt709"||(assume&&unknown(t)){Transfer::Bt709}else if t=="iec61966-2-1"{Transfer::Srgb}else{return Err(format!("unsupported color transfer {t}").into())};
+  let t=v["color_transfer"].as_str().unwrap_or("unknown");let transfer=if t=="bt709"||(assume&&unknown(t)){Transfer::Bt709}else if t=="iec61966-2-1"{Transfer::Srgb}else{return Err(format!("unsupported color transfer {t}").into())};transfer};
   let mut audio_aligned=!a.map.has_audio;if let Some(audio)=ss.iter().find(|s|s["codec_type"]=="audio"){if let Some((n,d))=time(audio){let vn=index.pts[0] as i128*index.num as i128;let vd=index.den as i128;audio_aligned=aligned(n,d,vn,vd);}}
-  let side=preview_side.map(|x|x as u64).unwrap_or(w.max(h)).min(w.max(h));let sw=(w*side/w.max(h)).max(1);let sh=(h*side/w.max(h)).max(1);Ok(Self{path:a.path.clone(),index,w:sw as usize,h:sh as usize,original_w:w as usize,original_h:h as usize,transfer,audio_aligned,hash:a.id.clone(),allow_seek:preview_side.is_some()})
+  let side=preview_side.map(|x|x as u64).unwrap_or(w.max(h)).min(w.max(h));let sw=(w*side/w.max(h)).max(1);let sh=(h*side/w.max(h)).max(1);Ok(Self{path:a.path.clone(),index,w:sw as usize,h:sh as usize,original_w:w as usize,original_h:h as usize,transfer,audio_aligned,hash:a.id.clone(),allow_seek:preview_side.is_some(),hdr_signal,hdr_filter})
  }
  pub fn ordinal(&self,sample:u64)->Result<usize>{let i=&self.index;let origin=i.pts[0]as i128;let scale=i.num as i128*SR as i128;let t=sample as i128*i.den as i128;if (i.end as i128-origin)*scale<=t{return Err("source time outside indexed presentation".into())}Ok(i.pts.partition_point(|&p|(p as i128-origin)*scale<=t).saturating_sub(1))}
  pub fn bytes(&self)->usize{self.w*self.h*8}
@@ -32,7 +36,7 @@ pub struct Decoder{child:Guard,stdout:Option<ChildStdout>,events:Receiver<Event>
 impl Decoder{
  pub fn start(s:&Source)->Result<Self>{Self::start_at(s,0)}
  pub fn start_at(s:&Source,anchor:usize)->Result<Self>{
-  let vf=format!("showinfo,scale={}:{}:in_color_matrix=bt709:out_range=pc:flags=bilinear,format=rgba64le",s.w,s.h);
+  let vf=s.hdr_filter.clone().unwrap_or_else(||format!("showinfo,scale={}:{}:in_color_matrix=bt709:out_range=pc:flags=bilinear,format=rgba64le",s.w,s.h));
   let mut cmd=douno_media_io::ffmpeg();cmd.args(["-hide_banner","-loglevel","info","-nostdin","-copyts","-noautorotate","-threads","1"]);if anchor>0{let ts=s.index.pts[anchor] as i128*s.index.num as i128*1_000_000;let us=ts.div_euclid(s.index.den as i128);if us<0{return Err("negative seek timestamp unsupported".into())}let ss=format!("{}.{:06}",us/1_000_000,us%1_000_000);cmd.args(["-seek_timestamp","1","-noaccurate_seek","-ss",&ss]);}let mut child=Guard(cmd.arg("-i").arg(&s.path).args(["-map","0:v:0","-an","-sn","-dn","-filter_threads","1","-vf",&vf,"-fps_mode","passthrough","-threads","1","-f","rawvideo","pipe:1"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?);
   let stdout=child.0.stdout.take().ok_or("decoder stdout unavailable")?;let stderr=child.0.stderr.take().ok_or("decoder stderr unavailable")?;let(tx,rx)=mpsc::sync_channel(32);let logger=thread::spawn(move||{for l in BufReader::new(stderr).lines(){let Ok(l)=l else{break};if !l.contains("Parsed_showinfo"){continue}if let Some((_,r))=l.split_once("config in time_base: "){let base=r.split(',').next().unwrap_or("").trim().to_string();if tx.send(Event::Base(base)).is_err(){break}}else if l.contains(" n:"){if let Some((_,r))=l.split_once("pts:"){if let Some(p)=r.split_whitespace().next().and_then(|s|s.parse::<i64>().ok()){let geom=l.split_once(" s:").and_then(|(_,r)|r.split_whitespace().next()).and_then(|v|v.split_once('x')).and_then(|(w,h)|Some((w.parse::<usize>().ok()?,h.parse::<usize>().ok()?)));let(w,h)=geom.unwrap_or((0,0));let sar=l.split_once(" sar:").and_then(|(_,r)|r.split_whitespace().next()).unwrap_or("");let progressive=l.contains(" i:P ")&&matches!(sar,"1/1"|"0/1");if tx.send(Event::Pts(p,w,h,progressive)).is_err(){break}}}}}});
   Ok(Self{child,stdout:Some(stdout),events:rx,logger:Some(logger),next:0,loaded:None,base:false,seek_pending:anchor>0,raw:vec![0;s.bytes()]})
