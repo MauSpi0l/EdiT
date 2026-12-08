@@ -34,8 +34,8 @@ function Decode($mode){
  if($mode -eq 'd3d11va'){$opt=@('-hwaccel','d3d11va','-hwaccel_output_format','d3d11');$filter='hwdownload,format=nv12'}
  $sw=[Diagnostics.Stopwatch]::StartNew()
  # Explicit hardware surfaces + hwdownload prevent silent software qualification.
- & $Ffmpeg -hide_banner -nostdin -loglevel error @opt -i $src -map '0:v:0' -an -sn -dn -frames:v $Frames -vf $filter -f framehash -hash sha256 -n $out 2> $log
- $exit=$LASTEXITCODE
+ $previous=$ErrorActionPreference
+ try{$ErrorActionPreference='Continue';& $Ffmpeg -hide_banner -nostdin -loglevel error @opt -i $src -map '0:v:0' -an -sn -dn -frames:v $Frames -vf $filter -f framehash -hash sha256 -n $out 2> $log;$exit=$LASTEXITCODE}finally{$ErrorActionPreference=$previous}
  $sw.Stop()
  $rows=@()
  if($exit -eq 0 -and (Test-Path -LiteralPath $out)){$rows=@(Get-Content -LiteralPath $out|Where-Object{$_ -match '^\s*\d+,'})}

@@ -1,7 +1,7 @@
 """Generate known flash/click signals and measure a supplied real capture.
 No synthetic measurement is labeled physical. Python stdlib + external FFmpeg.
 """
-import argparse, json, math, statistics, subprocess, wave, struct
+import argparse, json, statistics, subprocess, struct
 from pathlib import Path
 def run(args):return subprocess.run(args,check=True,capture_output=True,timeout=180).stdout
 def generate(out,seconds):
@@ -9,7 +9,7 @@ def generate(out,seconds):
  # White frame and 10 ms pulse every 2s, first at 1s.
  video="color=c=black:s=640x360:r=30:d="+str(seconds)
  vf="drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='eq(mod(n,60),30)'"
- audio="aevalsrc=0.65*sin(2*PI*1000*t)*between(mod(t,2),1,1.0099):s=48000:d="+str(seconds)
+ audio="aevalsrc='0.65*sin(2*PI*1000*t)*between(mod(t,2),1,1.0099)':s=48000:d="+str(seconds)
  run(["ffmpeg","-hide_banner","-loglevel","error","-nostdin","-n","-f","lavfi","-i",video,"-f","lavfi","-i",audio,"-vf",vf,"-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-b:a","192k","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv","-x264-params","colorprim=bt709:transfer=bt709:colormatrix=bt709:range=tv",str(out)])
 def measure(src,physical):
  # Preserve actual decoded frame PTS using ffprobe rather than assume CFR.
