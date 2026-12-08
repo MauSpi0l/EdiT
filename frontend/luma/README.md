@@ -15,3 +15,14 @@ Browser/media acceptance: install developer-only Playwright 1.57.0, Chromium/Chr
 
 ## Native handoff (PR-012 B candidate)
 Download project JSON from Studio, then run `multimedia/tools/Transfer-ToNative.ps1` with the Rust executable, project JSON and new output directory; optional `-Render` creates MP4 through native sequence renderer. No browser server or Tauri yet. See multimedia README for supported geometry and audit constraints. The original web bundles remain unchanged.
+
+## Native journal session (PR-012 C candidate)
+Run `multimedia/tools/Start-NativeSession.ps1 -StudioExe <trusted executable> -Journal <native journal directory>` and open the printed http://127.0.0.1 URL including its fragment. The Rust executable serves an embedded, separate Studio native-session workspace with actual journal state, move/trim/split preflight, commit, undo/redo and on-demand native frame proof. It is not yet the full browser timeline or continuous playback. Only one selected journal, one loopback session, a fresh cryptographic token, exact Host/Origin and no arbitrary filesystem/shell RPC. Close from the UI or Ctrl+C; refresh requires reopening the printed URL because the token is removed from the location. Same-user processes are trusted, not a hardened multi-user sandbox. Requests are serial, proof can block other commands, and no upload or file browsing is available. No runtime dependencies added.
+
+C R2 adds new video-track preflight and disarms an in-flight edit preview if inspector controls change. A pinned mix is deliberately not rewritten after journal edits: split/move/trim may require updated envelopes and revision pins. This session does not export with stale controls. Native session JS syntax is now part of frontend CI.
+
+C R3 adds browser-to-real-Rust integration acceptance on Linux, including authentication rejection, preflight without mutation, stale form invalidation, native split/undo, actual red-frame pixel check and screenshot. The developer-only browser job compiles the locked Rust executable. Runtime still has no Python dependency. Windows native HTTP acceptance remains part of production CI.
+
+C R4 explicitly rejects nondecimal Content-Length and flushes the session URL to stdout for the actual browser integration launcher/test. Both Rust and frontend workflows must pass on this exact revision.
+
+C R5: B R3 accepted (7/7, exact merged tree). R4 failed strict unit-variant RPC parsing because Serde ignored extra fields on unit variants; use empty struct variants and assert both View and Close reject extras. Browser failure was Playwright wait_for_function attempting string eval under CSP, not a rejected edit. Use locator assertions without weakening CSP. Re-run both workflows; keep all prior tests.

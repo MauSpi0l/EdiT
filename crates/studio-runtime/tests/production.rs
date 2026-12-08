@@ -199,3 +199,24 @@ fn luma_native_handoff_roundtrip(){
  assert!(luma_bridge::import(&project,&bind,&out,&r).is_err());let wrong=dir.join("wrong-bindings.json");let mut bindings:serde_json::Value=serde_json::from_slice(&fs::read(&bind).unwrap()).unwrap();bindings["sources"][0]["sha256"]=json!("0".repeat(64));save_new(&wrong,&bindings).unwrap();assert!(luma_bridge::import(&project,&wrong,&dir.join("wrong"),&r).is_err());assert!(!dir.join("wrong").exists());p["clips"][0]["effects"]["scale"]=json!(125);fs::write(&project,serde_json::to_vec(&p).unwrap()).unwrap();assert!(!luma_bridge::audit(&project).unwrap().ready);assert!(luma_bridge::import(&project,&bind,&dir.join("reject"),&r).is_err());assert!(!dir.join("reject").exists());
  println!("LUMA_NATIVE_HANDOFF_ACCEPTANCE {}",mr);
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn luma_session_http_roundtrip(){
+ use std::{net::{TcpListener,TcpStream},io::{Read,Write}};
+ let dir=std::env::temp_dir().join(format!("luma-http-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let src=dir.join("red.mp4");r.ff(args(&["-f","lavfi","-i","color=c=red:s=160x90:r=30:d=2","-c:v","libx264","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709",src.to_str().unwrap()]),None,false).unwrap();
+ let mut p=plan(&r,&[src],"","cine","",false).unwrap();p.profile="test".into();p.assume_sdr=true;p.shots[0].frames=60;
+ let id=format!("v:{}",p.shots[0].id);let v1=dir.join("v1.json");let v2=dir.join("v2.json");let j=dir.join("journal");save_new(&v1,&p).unwrap();migration::migrate(&v1,&v2).unwrap();commands::init(&v2,&j).unwrap();
+ let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();let addr=listener.local_addr().unwrap();let token="a".repeat(64);let t=token.clone();let journal=j.clone();let worker=std::thread::spawn(move||luma_session::serve(listener,&journal,&t).unwrap());
+ let request=|origin:&str,secret:&str,payload:&serde_json::Value|{let mut s=TcpStream::connect(addr).unwrap();s.set_read_timeout(Some(std::time::Duration::from_secs(90))).unwrap();let body=serde_json::to_vec(payload).unwrap();write!(s,"POST /rpc HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nX-Luma-Token: {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",body.len()).unwrap();s.write_all(&body).unwrap();let mut out=vec![];s.read_to_end(&mut out).unwrap();let pos=out.windows(4).position(|w|w==b"\r\n\r\n").unwrap()+4;let ok=out.starts_with(b"HTTP/1.1 200");(ok,out[pos..].to_vec())};
+ let origin=format!("http://{addr}");assert!(!request("http://evil.invalid",&token,&json!({"method":"view"})).0);assert!(!request(&origin,"wrong",&json!({"method":"view"})).0);
+ let (ok,body)=request(&origin,&token,&json!({"method":"view"}));assert!(ok);let v:serde_json::Value=serde_json::from_slice(&body).unwrap();assert_eq!(v["status"]["revision"],0);assert!(!String::from_utf8(body).unwrap().contains("original_v1"));
+ let edit=json!({"expected_revision":0,"request_id":"split-1","change":{"action":"edit","ops":[{"op":"split_video","id":id,"at_frame":30,"new_id":"v:new"}]}});
+ assert!(request(&origin,&token,&json!({"method":"preview","request":edit})).0);assert_eq!(commands::status(&j).unwrap().revision,0);
+ assert!(request(&origin,&token,&json!({"method":"commit","request":edit})).0);assert_eq!(commands::status(&j).unwrap().revision,1);
+ assert!(!request(&origin,&token,&json!({"method":"commit","request":{"expected_revision":0,"request_id":"stale","change":{"action":"undo"}}})).0);
+ let s=commands::status(&j).unwrap();let (ok,pix)=request(&origin,&token,&json!({"method":"proof","revision":s.revision,"document_sha256":s.document_sha256,"frame":15}));assert!(ok,"{}",String::from_utf8_lossy(&pix));assert!(pix.starts_with(b"P6\n"));
+ assert!(request(&origin,&token,&json!({"method":"commit","request":{"expected_revision":1,"request_id":"undo-1","change":{"action":"undo"}}})).0);assert_eq!(commands::status(&j).unwrap().revision,2);
+ assert!(request(&origin,&token,&json!({"method":"close"})).0);worker.join().unwrap();
+ println!("LUMA_NATIVE_SESSION_ACCEPTANCE revision=2 preview_nonmutating=true token_origin_rejected=true native_proof=true");
+}
