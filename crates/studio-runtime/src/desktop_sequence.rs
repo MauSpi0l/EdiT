@@ -173,6 +173,8 @@ impl Workspace {
       if let Some((k,a))=&self.advice{
         ui.label(format!("RMS {:.1} dBFS · pico {:.1} · centroide {:.0} Hz",a.baseline.rms_dbfs,a.baseline.peak_dbfs,a.baseline.centroid_hz));
         ui.small(format!("Percentil silencioso {:.1} dBFS (no piso de ruido aislado)",a.baseline.quiet_window_rms_dbfs));
+        if a.baseline.noise_evidence.broadband_quiet_candidate{ui.small("Posible fondo de banda ancha en ventanas silenciosas; requiere revisión.");}
+        for (i,f) in a.baseline.energy_fraction.iter().enumerate(){ui.small(format!("{}: {:.1}%",["0–80 Hz","80–250 Hz","250–1000 Hz","1–4 kHz","4–8 kHz","8–24 kHz"][i],f*100.));}
         for p in &a.baseline.tonal_candidates{ui.small(format!("Revisar tono {:.0} Hz · {:.1} dB · {:.0}% persistencia",p.hz,p.prominence_db,p.persistence*100.));}
         for why in &a.rationale{ui.small(why);}
         if let Some(c)=&a.comparison{ui.label(format!("Compensación RMS {:.2} dB · residual {:.2} dB · correlación {:.3}",c.rms_matching_gain_db,c.matched_residual_db,c.correlation));}
