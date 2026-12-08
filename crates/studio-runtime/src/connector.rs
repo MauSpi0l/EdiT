@@ -49,6 +49,11 @@ pub fn prepare(p:&Project,s:&Shot,w:u32,h:u32)->Result<(core::Project,Style)>{
     let name=match p.look.as_str(){"neutral"=>None,"editorial"=>Some("editorial"),"vivid"=>Some("vivid"),"mono"=>Some("noir"),"warm"=>Some("golden"),_=>return Err(err("Unknown look"))};
     if let Some(name)=name{let preset=linear::looks::catalog()?.into_iter().find(|v|v.id==name).ok_or_else(||err("Native look missing"))?;let mut layers=preset.layers;layers.append(&mut style.color_layers);style.color_layers=layers;}
     typography::append(p,s,w,h,&mut style.motion)?;
+    // Kinetic graphic for the existing slide-title contract; never alter locked shots
+    // or explicitly authored sidecars. Same preparation path for proof and export.
+    if !s.locked && s.native_style.is_empty() && !s.title.is_empty() && s.template=="slide" {
+        douno_motion_graphics::append_accent(&mut style.motion,"studio-kinetic-accent",0,s.frames.min(24),[0.12,0.65,0.85]).map_err(err)?;
+    }
     style.validate()?;
     Ok((timeline,style))
 }
