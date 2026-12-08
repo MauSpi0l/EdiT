@@ -47,6 +47,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     let mut dialogue_tracks=0;
     let mut latest=0;
     let mut video_count=0;
+    let mut geometry_cache=BTreeMap::new();
     for track in &seq.tracks {
         r.check()?;
         match track.role {
@@ -61,7 +62,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                     let duration=s.available.checked_mul(SPF).ok_or_else(||err("Source duration overflow"))?;
                     assets.entry(id.clone()).or_insert_with(||core::Asset{id:id.clone(),path:PathBuf::from(&s.path),map:core::ClipMap{schema:core::SCHEMA,hash:id.clone(),analyzer:"sequence-adapter".into(),duration,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:s.has_audio}});
                     if original.fit=="cover" {
-                        let [sw,sh]=source_geometry(r,Path::new(&s.path),hdr.is_none()&&original.assume_sdr)?;
+                        let [sw,sh]=if let Some(v)=geometry_cache.get(id){*v}else{let v=source_geometry(r,Path::new(&s.path),hdr.is_none()&&original.assume_sdr)?;geometry_cache.insert(id.clone(),v);v};
                         let (zoom,position)=linear::framing::cover([sw,sh],[w,h],[0.5,0.5]);
                         style.layers.insert(next,Layer{zoom,position,..Default::default()});
                     }

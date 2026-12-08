@@ -2,7 +2,7 @@
 //! Original media remains authoritative; not used by final render or proof.
 #![forbid(unsafe_code)]
 use super::*;
-#[derive(Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt{schema:u32,source_sha256:String,proxy_sha256:String,frames:u64,source_width:u32,source_height:u32,proxy_width:u32,proxy_height:u32,side:u32,range:String,ffmpeg_sha256:String,codec:String}
 fn source_limit(p:&Path)->Result<()>{if !regular(p)||!(1..=16*1024*MIB).contains(&fs::metadata(p)?.len()){return Err(err("Proxy requires regular source <=16 GiB"))}Ok(())}
@@ -42,3 +42,33 @@ pub fn verify(source:&Path,dir:&Path,r:&Runner)->Result<Receipt>{
  Ok(rec)
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn dimensions_never_upscale(){assert_eq!(dimensions(3840,2160,960),(960,540));assert_eq!(dimensions(90,160,480),(90,160));assert_eq!(dimensions(2160,3840,720),(404,720));}}
+
+// Explicit session binding: all original video sources must have a verified
+// proxy in ROOT/<original SHA256>/ . Never used by reference or delivery.
+#[derive(Clone,PartialEq,Eq)]
+pub(crate) struct Set{entries:std::collections::BTreeMap<String,(PathBuf,Receipt)>}
+impl Set{
+ pub(crate) fn open(j:&Path,root:&Path,r:&Runner)->Result<Self>{
+  let (doc,original,_)=commands::render_snapshot(j)?;
+  if fingerprint(&original)?!=doc.dependencies_sha256{return Err(err("Original dependencies changed"))}
+  let mut entries=std::collections::BTreeMap::new();let mut seen=HashSet::new();
+  for shot in &original.shots{
+   if entries.contains_key(&shot.sha256){continue}
+   let dir=root.join(&shot.sha256);let rec=verify(Path::new(&shot.path),&dir,r)?;
+   if rec.source_sha256!=shot.sha256||rec.source_width as u64*rec.proxy_height as u64!=rec.source_height as u64*rec.proxy_width as u64||!seen.insert(rec.proxy_sha256.clone()){return Err(err("Proxy must preserve exact aspect ratio and distinct identity"))}
+   entries.insert(shot.sha256.clone(),(fs::canonicalize(dir.join("proxy.mp4"))?,rec));
+  }
+  if entries.is_empty(){return Err(err("No proxy sources"))}
+  Ok(Self{entries})
+ }
+ pub(crate) fn check(&self)->Result<()>{
+  for (path,rec) in self.entries.values(){if !regular(path)||hash(path)?!=rec.proxy_sha256{return Err(err("Attached proxy changed; restart session"))}}
+  Ok(())
+ }
+ pub(crate) fn apply(&self,p:&mut douno_core::Project)->Result<()>{
+  self.check()?;
+  for a in &mut p.assets{let (path,r)=self.entries.get(&a.id).ok_or("Missing verified proxy")?;a.id=r.proxy_sha256.clone();a.path=path.clone();a.map.hash=a.id.clone();a.map.has_audio=false;}
+  for c in p.tracks.iter_mut().flat_map(|t|&mut t.clips){c.asset_id=self.entries.get(&c.asset_id).ok_or("Missing clip proxy")?.1.proxy_sha256.clone();}
+  Ok(())
+ }
+}

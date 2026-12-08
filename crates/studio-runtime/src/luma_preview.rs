@@ -11,7 +11,7 @@ const HEADER:usize=32;
 struct Entry{frame:u64,width:u32,height:u32,rgb:Vec<u8>}
 #[derive(Default)]
 pub struct Batch{
- key:Option<(u64,String)>,worker:preview::Session,frames:VecDeque<Entry>,bytes:usize,
+ key:Option<(u64,String)>,worker:preview::Session,frames:VecDeque<Entry>,bytes:usize,proxies:Option<Arc<luma_proxy::Set>>,
 }
 pub(crate) fn verified(j:&Path,rev:u64,digest:&str)->Result<u64>{
  let (doc,original,status)=commands::render_snapshot(j)?;
@@ -23,6 +23,9 @@ pub(crate) fn verified(j:&Path,rev:u64,digest:&str)->Result<u64>{
  Ok(frames)
 }
 impl Batch{
+ pub(crate) fn with_proxies(proxies:Option<Arc<luma_proxy::Set>>)->Self{Self{proxies,..Default::default()}}
+ pub(crate) fn provider(&self)->&'static str{if self.proxies.is_some(){"verified_h264_proxy"}else{"original"}}
+ pub(crate) fn check_proxies(&self)->Result<()>{if let Some(p)=&self.proxies{p.check()?}Ok(())}
  pub fn clear(&mut self){self.worker.clear();self.frames.clear();self.bytes=0;self.key=None;}
  fn get(&mut self,frame:u64)->Option<(u32,u32,Vec<u8>)>{
   let i=self.frames.iter().position(|e|e.frame==frame)?;let e=self.frames.remove(i)?;
@@ -35,7 +38,7 @@ impl Batch{
  }
  fn run(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32)->Result<(Vec<u8>,u64)>{
   if !(1..=MAX_COUNT).contains(&count){return Err(err("Preview batch must contain 1–8 frames"))}
-  let duration=verified(j,rev,digest)?;
+  let duration=verified(j,rev,digest)?;self.check_proxies()?;
   if start.checked_add(count as u64).is_none_or(|end|end>duration){return Err(err("Preview batch outside sequence"))}
   if self.key.as_ref().is_none_or(|(r,h)|*r!=rev||h!=digest){self.clear();self.key=Some((rev,digest.into()));}
   let deadline=Instant::now()+Duration::from_secs(90);
@@ -43,7 +46,7 @@ impl Batch{
   for frame in start..start+count as u64{
    if Instant::now()>=deadline{return Err(err("Preview batch deadline"))}
    let (w,h,rgb)=if let Some(v)=self.get(frame){hits+=1;v}else{
-    self.worker.request_sequence(j.to_path_buf(),rev,digest.into(),frame,preview::Mode::Fast);
+    self.worker.request_sequence_proxy(j.to_path_buf(),rev,digest.into(),frame,preview::Mode::Fast,self.proxies.clone());
     let f=loop{
      if let Some(f)=self.worker.take(){break f?}
      if Instant::now()>=deadline{return Err(err("Preview worker deadline"))}
@@ -56,7 +59,7 @@ impl Batch{
    if geometry.is_some_and(|v|v!=(w,h)){return Err(err("Preview geometry changed"))}geometry=Some((w,h));
    out.extend_from_slice(&rgb);
   }
-  if verified(j,rev,digest)?!=duration{return Err(err("Sequence changed during batch"))}
+  self.check_proxies()?;if verified(j,rev,digest)?!=duration{return Err(err("Sequence changed during batch"))}
   let (w,h)=geometry.ok_or("Empty batch")?;
   // LMB1 + width/height/count + first frame u64 + cache hits + last decoder opens.
   out[..4].copy_from_slice(b"LMB1");out[4..8].copy_from_slice(&w.to_le_bytes());out[8..12].copy_from_slice(&h.to_le_bytes());out[12..16].copy_from_slice(&count.to_le_bytes());out[16..24].copy_from_slice(&start.to_le_bytes());out[24..28].copy_from_slice(&hits.to_le_bytes());out[28..32].copy_from_slice(&opens.to_le_bytes());Ok((out,duration))

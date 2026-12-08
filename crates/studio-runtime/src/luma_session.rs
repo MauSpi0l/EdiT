@@ -66,7 +66,7 @@ fn proof(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Vec<u8>>{
 }
 fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio)->Result<(Vec<u8>,&'static str,bool)>{
  let value=match req{
- Rpc::View{}=>public_view(j)?,
+ Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v},
  Rpc::Preview{request}=>serde_json::to_value(commands::preview(j,&request)?)?,
  Rpc::Commit{request}=>{let receipt=commands::commit(j,request)?;batch.clear();audio.clear();serde_json::to_value(receipt)?},
  Rpc::Proof{revision,document_sha256,frame}=>return Ok((proof(j,revision,&document_sha256,frame)?,"application/octet-stream",false)),
@@ -95,24 +95,27 @@ fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_p
  Err(e)=>{let mut msg=e.to_string();if msg.len()>8192{msg=msg.chars().take(2000).collect()}reply(s,"409 Conflict","application/json",&serde_json::to_vec(&json!({"error":msg}))?)?;Ok(false)}
  }
 }
-pub fn serve(listener:TcpListener,journal:&Path,token:&str)->Result<()>{
+pub fn serve(listener:TcpListener,journal:&Path,token:&str)->Result<()>{serve_inner(listener,journal,token,None)}
+ pub fn serve_proxies(listener:TcpListener,journal:&Path,token:&str,root:&Path)->Result<()>{let set=Arc::new(luma_proxy::Set::open(journal,root,&Runner::default())?);serve_inner(listener,journal,token,Some(set))}
+ fn serve_inner(listener:TcpListener,journal:&Path,token:&str,proxies:Option<Arc<luma_proxy::Set>>)->Result<()>{
  if token.len()!=64||!token.bytes().all(|b|b.is_ascii_hexdigit())||!listener.local_addr()?.ip().is_loopback(){return Err(err("Loopback listener and fresh 256-bit hex token required"))}
  let journal=fs::canonicalize(journal)?;commands::status(&journal)?;
- let host=listener.local_addr()?.to_string();let mut batch=super::luma_preview::Batch::default();let mut audio=super::luma_av::Audio::default();
+ let host=listener.local_addr()?.to_string();let mut batch=super::luma_preview::Batch::with_proxies(proxies);let mut audio=super::luma_av::Audio::default();
  for incoming in listener.incoming(){
    let mut s=incoming?;if !s.peer_addr()?.ip().is_loopback(){continue}
    if matches!(handle(&mut s,&journal,&host,token,&mut batch,&mut audio),Ok(true)){break}
  }
  Ok(())
 }
-pub fn launch(journal:&Path)->Result<()>{
+pub fn launch(journal:&Path)->Result<()>{launch_mode(journal,None)}
+ pub fn launch_mode(journal:&Path,root:Option<&Path>)->Result<()>{
  let token=env::var("DOUNO_LUMA_TOKEN").map_err(|_|err("Use Start-NativeSession.ps1 to generate a fresh token"))?;
  if token.len()!=64||!token.bytes().all(|b|b.is_ascii_hexdigit()){return Err(err("Invalid session token"))}
- commands::status(journal)?;let listener=TcpListener::bind(("127.0.0.1",0))?;
+ commands::status(journal)?;let proxies=root.map(|p|luma_proxy::Set::open(journal,p,&Runner::default()).map(Arc::new)).transpose()?;let listener=TcpListener::bind(("127.0.0.1",0))?;
  // Correct canonical path; the fragment never reaches the HTTP server.
  println!("Open http://{}/#{} in your browser. Ctrl+C stops the session.",listener.local_addr()?,token);
  io::stdout().flush()?;
- serve(listener,journal,&token)
+ serve_inner(listener,journal,&token,proxies)
 }
 #[cfg(test)]mod tests{
  use super::*;use std::io::Cursor;
