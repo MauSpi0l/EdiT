@@ -44,9 +44,9 @@ impl Batch{
   while self.frames.len()>=MAX_ENTRIES||self.bytes+e.rgb.len()>MAX_BYTES{if let Some(old)=self.frames.pop_front(){self.bytes-=old.rgb.len()}else{break}}
   self.bytes+=e.rgb.len();self.frames.push_back(e);
  }
- fn run(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32,verify_end:bool)->Result<(Vec<u8>,u64)>{
+ fn run(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32,verify_end:bool,leased_duration:Option<u64>)->Result<(Vec<u8>,u64)>{
   if !(1..=MAX_COUNT).contains(&count){return Err(err("Preview batch must contain 1–8 frames"))}
-  let duration=verified(j,rev,digest)?;self.check_proxies()?;
+  let duration=if let Some(n)=leased_duration{n}else{let n=verified(j,rev,digest)?;self.check_proxies()?;n};
   if start.checked_add(count as u64).is_none_or(|end|end>duration){return Err(err("Preview batch outside sequence"))}
   if self.key.as_ref().is_none_or(|(r,h)|*r!=rev||h!=digest){self.clear();self.key=Some((rev,digest.into()));}
   let deadline=Instant::now()+Duration::from_secs(90);
@@ -80,10 +80,10 @@ impl Batch{
  pub fn render(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32)->Result<Vec<u8>>{
   self.render_with_duration(j,rev,digest,start,count).map(|(bytes,_)|bytes)
  }
- pub(crate) fn render_with_duration(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32)->Result<(Vec<u8>,u64)>{let out=self.run(j,rev,digest,start,count,true);self.record(&out);out
+ pub(crate) fn render_with_duration(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32)->Result<(Vec<u8>,u64)>{let out=self.run(j,rev,digest,start,count,true,None);self.record(&out);out
  }
  /// Internal A/V path: caller MUST verify original and proxy after PCM before publishing.
- pub(crate) fn render_for_av(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32)->Result<(Vec<u8>,u64)>{let out=self.run(j,rev,digest,start,count,false);self.record(&out);out
+ pub(crate) fn render_for_av(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32,lease:&execution::MediaLease)->Result<(Vec<u8>,u64)>{let out=self.run(j,rev,digest,start,count,false,Some(lease.frames));self.record(&out);out
  }
  fn record(&mut self,out:&Result<(Vec<u8>,u64)>){if out.is_err(){self.stats.failed=self.stats.failed.saturating_add(1);self.clear()}else{self.stats.completed=self.stats.completed.saturating_add(1)}}
 }
