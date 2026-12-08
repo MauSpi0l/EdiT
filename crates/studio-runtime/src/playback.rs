@@ -3,36 +3,36 @@
 use super::*;
 use cpal::traits::{DeviceTrait,HostTrait,StreamTrait};
 use std::{sync::Mutex,time::Instant};
-use douno_linear_render::audio_queue::AudioQueue;
+use douno_linear_render::audio_queue::{AudioQueue,decode_pcm};
 const CAP:usize=16_384;
 const RATE:u64=48_000;
-#[derive(Clone,Debug)]pub struct Clock{pub ready:bool,pub playing:bool,pub ended:bool,pub frame:u64,pub underruns:u64,pub error:Option<String>}
+#[derive(Clone,Debug)]pub struct Clock{pub ready:bool,pub playing:bool,pub ended:bool,pub frame:u64,pub underruns:u64,pub callback_lock_misses:u64,pub rejected_blocks:u64,pub error:Option<String>}
 struct State{queue:AudioQueue,cursor:u64,anchor:u64,audible:u64,epoch:u64,ready:bool,playing:bool,ended:bool,started:bool,deadline:Option<Instant>,error:Option<String>}
 impl State{fn seek(&mut self,sample:u64,play:bool){self.queue.clear();self.cursor=sample;self.anchor=sample;self.audible=sample;self.epoch=self.epoch.wrapping_add(1);self.playing=play;self.ended=false;self.started=false;self.deadline=None;}}
-pub struct Session{state:Arc<Mutex<State>>,runner:Runner,total:u64,underruns:Arc<AtomicU64>,handle:Option<std::thread::JoinHandle<()>>}
+pub struct Session{state:Arc<Mutex<State>>,runner:Runner,total:u64,underruns:Arc<AtomicU64>,contention:Arc<AtomicU64>,rejected:Arc<AtomicU64>,handle:Option<std::thread::JoinHandle<()>>}
 impl Session{
- pub fn start(p:Arc<Project>,cache:PathBuf,frame:u64)->Result<Self>{let total=validate(&p)?*SPF;if frame>=total/SPF{return Err(err("Playback position outside sequence"))}let anchor=frame*SPF;let state=Arc::new(Mutex::new(State{queue:AudioQueue::new(CAP),cursor:anchor,anchor,audible:anchor,epoch:0,ready:false,playing:true,ended:false,started:false,deadline:None,error:None}));let runner=Runner::default();let underruns=Arc::new(AtomicU64::new(0));let st=state.clone();let r=runner.clone();let u=underruns.clone();let handle=std::thread::spawn(move||{if let Err(e)=work(p,&cache,&r,st.clone(),u,total){if !r.cancel.load(Ordering::Acquire){let mut q=st.lock().unwrap();q.error=Some(e.to_string());q.playing=false;}}});Ok(Self{state,runner,total,underruns,handle:Some(handle)})}
+ pub fn start(p:Arc<Project>,cache:PathBuf,frame:u64)->Result<Self>{let total=validate(&p)?*SPF;if frame>=total/SPF{return Err(err("Playback position outside sequence"))}let anchor=frame*SPF;let state=Arc::new(Mutex::new(State{queue:AudioQueue::new(CAP),cursor:anchor,anchor,audible:anchor,epoch:0,ready:false,playing:true,ended:false,started:false,deadline:None,error:None}));let runner=Runner::default();let underruns=Arc::new(AtomicU64::new(0));let contention=Arc::new(AtomicU64::new(0));let rejected=Arc::new(AtomicU64::new(0));let misses=contention.clone();let reject=rejected.clone();let st=state.clone();let r=runner.clone();let u=underruns.clone();let handle=std::thread::spawn(move||{if let Err(e)=work(p,&cache,&r,st.clone(),u,misses,reject,total){if !r.cancel.load(Ordering::Acquire){let mut q=st.lock().unwrap();q.error=Some(e.to_string());q.playing=false;}}});Ok(Self{state,runner,total,underruns,contention,rejected,handle:Some(handle)})}
  pub fn play_at(&self,frame:u64)->Result<()>{if frame>=self.total/SPF{return Err(err("Playback position outside sequence"))}let mut q=self.state.lock().unwrap();if let Some(e)=&q.error{return Err(err(e.clone()))}q.seek(frame*SPF,true);Ok(())}
  pub fn pause(&self){let mut q=self.state.lock().unwrap();q.playing=false;let at=q.audible;q.seek(at,false);}
  pub fn shutdown(mut self){self.runner.cancel.store(true,Ordering::Release);if let Some(j)=self.handle.take(){let _=j.join();}}
- pub fn clock(&self)->Clock{let q=self.state.lock().unwrap();Clock{ready:q.ready,playing:q.playing,ended:q.ended,frame:(q.audible/SPF).min(self.total/SPF-1),underruns:self.underruns.load(Ordering::Relaxed),error:q.error.clone()}}
+ pub fn clock(&self)->Clock{let q=self.state.lock().unwrap();Clock{ready:q.ready,playing:q.playing,ended:q.ended,frame:(q.audible/SPF).min(self.total/SPF-1),underruns:self.underruns.load(Ordering::Relaxed),callback_lock_misses:self.contention.load(Ordering::Relaxed),rejected_blocks:self.rejected.load(Ordering::Relaxed),error:q.error.clone()}}
 }
 impl Drop for Session{fn drop(&mut self){self.runner.cancel.store(true,Ordering::Release);}}
-fn work(p:Arc<Project>,cache:&Path,r:&Runner,state:Arc<Mutex<State>>,drops:Arc<AtomicU64>,total:u64)->Result<()> {
+fn work(p:Arc<Project>,cache:&Path,r:&Runner,state:Arc<Mutex<State>>,drops:Arc<AtomicU64>,misses:Arc<AtomicU64>,reject:Arc<AtomicU64>,total:u64)->Result<()> {
  let device=cpal::default_host().default_output_device().ok_or_else(||err("No audio device"))?;
  let cfg=device.supported_output_configs()?.find(|c|c.channels()==2&&c.sample_format()==cpal::SampleFormat::F32&&c.min_sample_rate().0<=RATE as u32&&c.max_sample_rate().0>=RATE as u32).ok_or_else(||err("Audio device needs 48 kHz stereo f32 support"))?.with_sample_rate(cpal::SampleRate(RATE as u32)).config();
  let scratch=Temp::new(&env::temp_dir())?;let pcm=scratch.0.join("playback.raw");if audio_mix::premix(&p,&pcm,cache,r,2048)?!=total{return Err(err("Playback master duration mismatch"))}let mut file=File::open(pcm)?;
  let st=state.clone();let fail=state.clone();let cancel=r.cancel.clone();let stream=device.build_output_stream(&cfg,move|data:&mut[f32],info:&cpal::OutputCallbackInfo|{
-  data.fill(0.);if cancel.load(Ordering::Acquire){return}let Ok(mut q)=st.try_lock()else{drops.fetch_add(1,Ordering::Relaxed);return};if !q.playing{return}
+  data.fill(0.);if cancel.load(Ordering::Acquire){return}let Ok(mut q)=st.try_lock()else{misses.fetch_add(1,Ordering::Relaxed);return};if !q.playing{return}
   let now=Instant::now();if let Some(end)=q.deadline{if now>=end{q.audible=total;q.playing=false;q.ended=true;}else{q.audible=q.audible.max(total.saturating_sub((end.saturating_duration_since(now).as_secs_f64()*RATE as f64).ceil()as u64));}return}
   if !q.started{if q.queue.len()<(4096usize.min((total-q.cursor)as usize)){return}q.started=true;}
   let lag=info.timestamp().playback.duration_since(&info.timestamp().callback).unwrap_or_default();let lag_samples=(lag.as_secs_f64()*RATE as f64).round() as u64;
   q.audible=q.audible.max(q.cursor.saturating_sub(lag_samples).max(q.anchor));let before=q.cursor;
-  for pair in data.chunks_exact_mut(2){if q.cursor>=total{break}if let Some(v)=q.queue.pop(){pair.copy_from_slice(&v);q.cursor+=1;}else{drops.fetch_add(1,Ordering::Relaxed);break}}
+  let want=(data.len()/2).min(usize::try_from(total.saturating_sub(q.cursor)).unwrap_or(usize::MAX));let got=q.queue.drain_interleaved(data,want);q.cursor+=got as u64;if got<want{drops.fetch_add(1,Ordering::Relaxed);}
   if q.cursor==total{q.deadline=Some(now+lag+Duration::from_secs_f64((q.cursor-before)as f64/RATE as f64));}
  },move|e|{let mut q=fail.lock().unwrap();q.error=Some(format!("Native audio device: {e}"));q.playing=false;},None)?;
- stream.play()?;state.lock().unwrap().ready=true;let mut bytes=vec![0u8;4096*8];
- while !r.cancel.load(Ordering::Acquire){let plan={let q=state.lock().unwrap();if q.error.is_some(){break}q.queue.plan(q.epoch,q.cursor,total,4096)};let Some(plan)=plan else{std::thread::sleep(Duration::from_millis(4));continue};let count=plan.count;file.seek(SeekFrom::Start(plan.at*8))?;file.read_exact(&mut bytes[..count*8])?;let mut q=state.lock().unwrap();let(epoch,cursor)=(q.epoch,q.cursor);let _=q.queue.commit(plan,epoch,cursor,&bytes[..count*8]);}
+ stream.play()?;state.lock().unwrap().ready=true;let mut bytes=vec![0u8;4096*8];let mut decoded=vec![[0.0;2];4096];
+ while !r.cancel.load(Ordering::Acquire){let plan={let q=state.lock().unwrap();if q.error.is_some(){break}q.queue.plan(q.epoch,q.cursor,total,4096)};let Some(plan)=plan else{std::thread::sleep(Duration::from_millis(4));continue};let count=plan.count;file.seek(SeekFrom::Start(plan.at*8))?;file.read_exact(&mut bytes[..count*8])?;if !decode_pcm(&bytes[..count*8],&mut decoded[..count]){return Err(err("Invalid PCM block"))}let mut q=state.lock().unwrap();let(epoch,cursor)=(q.epoch,q.cursor);if !q.queue.commit_frames(plan,epoch,cursor,&decoded[..count]){reject.fetch_add(1,Ordering::Relaxed);}}
  drop(stream);Ok(())
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn seek_flushes_and_reanchors(){let mut queue=AudioQueue::new(CAP);let plan=queue.plan(9,1,2,1).unwrap();let mut bytes=[0u8;8];bytes[..4].copy_from_slice(&0.2f32.to_le_bytes());bytes[4..].copy_from_slice(&0.3f32.to_le_bytes());assert!(queue.commit(plan,9,1,&bytes));let mut s=State{queue,cursor:1,anchor:0,audible:0,epoch:9,ready:true,playing:false,ended:true,started:true,deadline:Some(Instant::now()),error:None};s.seek(3200,true);assert!(s.queue.is_empty());assert_eq!((s.cursor,s.audible,s.anchor,s.epoch),(3200,3200,3200,10));assert!(s.playing&&!s.ended&&!s.started&&s.deadline.is_none());}}

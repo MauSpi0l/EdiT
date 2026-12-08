@@ -74,6 +74,30 @@ jobs:
         run: cargo test --locked -p douno-studio --features native-audio --lib
       - name: Release build
         run: cargo build --release --locked -p douno-studio --features desktop,native-audio
+      - name: Resolved license metadata inventory
+        run: |
+          $raw = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc --features douno-studio/desktop,douno-studio/native-audio
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed' }
+          $metadata = ($raw -join "`n") | ConvertFrom-Json
+          $inventory = @($metadata.packages | ForEach-Object {
+            [ordered]@{
+              name = $_.name
+              version = $_.version
+              source = $_.source
+              repository = $_.repository
+              license = $_.license
+              license_file = $_.license_file
+            }
+          } | Sort-Object { $_.name }, { $_.version })
+          $report = [ordered]@{
+            source_commit = (git rev-parse HEAD)
+            scope = 'Cargo metadata packages; includes workspace, build and dev; not a linked-binary SBOM'
+            platform = 'x86_64-pc-windows-msvc'
+            features = @('douno-studio/desktop','douno-studio/native-audio')
+            packages = $inventory
+            review_required = @($inventory | Where-Object { -not $_.license -or $_.license -match 'GPL|MPL|LicenseRef' } | ForEach-Object { "$($_.name)@$($_.version)" })
+          }
+          $report | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 LICENSE-INVENTORY.json
       - name: Build receipt
         run: |
           $exe = Get-Item target/release/douno-studio.exe
@@ -97,6 +121,7 @@ jobs:
           path: |
             target/release/douno-studio.exe
             BUILD-RECEIPT.json
+            LICENSE-INVENTORY.json
             Cargo.lock
   optional-compile:
     name: GPU and audio feature compilation only
