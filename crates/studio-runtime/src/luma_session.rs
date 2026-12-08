@@ -7,11 +7,12 @@ use douno_core::project_v2::{Role,Source};
 const HTML:&str=include_str!("../../../frontend/luma/studio/native-session/index.html");
 const JS:&str=include_str!("../../../frontend/luma/studio/native-session/app.js");
 const CSS:&str=include_str!("../../../frontend/luma/studio/native-session/style.css");
+const STUDIO_CSS:&str=include_str!("../../../frontend/luma/studio/src/studio.css");
 const HEAD_LIMIT:usize=8192;
 const BODY_LIMIT:usize=65536;
 #[derive(Deserialize)]
 #[serde(tag="method",rename_all="snake_case",deny_unknown_fields)]
-enum Rpc{View{},Preview{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},Close{}}
+enum Rpc{View{},Preview{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},Close{}}
 struct Http{method:String,path:String,headers:BTreeMap<String,String>,body:Vec<u8>}
 fn read_http(r:&mut impl BufRead)->Result<Http>{
  let mut head=vec![];
@@ -47,7 +48,8 @@ fn public_view(j:&Path)->Result<Value>{
  let tracks:Vec<_>=seq.tracks.iter().map(|t|{
   let items:Vec<_>=t.items.iter().map(|i|{
     let name=match &i.source{Source::Media(id)|Source::Loop(id)=>seq.assets.get(id).and_then(|a|Path::new(&a.path).file_name()).map(|s|s.to_string_lossy().into_owned()).unwrap_or_default(),Source::Composition(id)=>seq.compositions.get(id).map(|c|c.text.clone()).unwrap_or_default()};
-    json!({"id":i.id,"name":name,"start":i.timeline.start.ticks,"end":i.timeline.end_exclusive.ticks,"source_start":i.source_range.start.ticks,"locked":i.locked,"linked_group":i.linked_group})
+    let source_id=match &i.source{Source::Media(id)|Source::Loop(id)|Source::Composition(id)=>id};
+    json!({"id":i.id,"source_id":source_id,"name":name,"start":i.timeline.start.ticks,"end":i.timeline.end_exclusive.ticks,"source_start":i.source_range.start.ticks,"locked":i.locked,"linked_group":i.linked_group})
   }).collect();json!({"id":t.id,"role":t.role,"items":items})
  }).collect();
  Ok(json!({"status":v.status,"frames":seq.frames,"profile":seq.profile,"tracks":tracks,"editable_video":seq.tracks.iter().any(|t|t.role==Role::Video)}))
@@ -66,10 +68,11 @@ fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut sup
  let value=match req{
  Rpc::View{}=>public_view(j)?,
  Rpc::Preview{request}=>serde_json::to_value(commands::preview(j,&request)?)?,
- Rpc::Commit{request}=>{let receipt=commands::commit(j,request)?;batch.clear();serde_json::to_value(receipt)?},
+ Rpc::Commit{request}=>{let receipt=commands::commit(j,request)?;batch.clear();audio.clear();serde_json::to_value(receipt)?},
  Rpc::Proof{revision,document_sha256,frame}=>return Ok((proof(j,revision,&document_sha256,frame)?,"application/octet-stream",false)),
  Rpc::PreviewBatch{revision,document_sha256,start,count}=>return Ok((batch.render(j,revision,&document_sha256,start,count)?,"application/octet-stream",false)),
  Rpc::AvBatch{revision,document_sha256,start,count,mix}=>return Ok((audio.render(j,batch,revision,&document_sha256,start,count,mix)?,"application/octet-stream",false)),
+ Rpc::AvStats{}=>audio.stats(),
  Rpc::Close{}=>return Ok((b"{\"closed\":true}".to_vec(),"application/json",true))
  };
  let bytes=serde_json::to_vec(&value)?;if bytes.len()>4*MIB as usize{return Err(err("Response limit"))}
@@ -80,7 +83,7 @@ fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_p
  let h=match read_http(&mut BufReader::new(&mut *s)){Ok(h)=>h,Err(_)=>{reply(s,"400 Bad Request","text/plain",b"Invalid request")?;return Ok(false)}};
  if h.headers.get("host").map(String::as_str)!=Some(host){reply(s,"403 Forbidden","text/plain",b"Host rejected")?;return Ok(false)}
  if h.method=="GET"{
-  let (mime,body)=match h.path.as_str(){"/"=>("text/html; charset=utf-8",HTML),"/app.js"=>("text/javascript; charset=utf-8",JS),"/style.css"=>("text/css; charset=utf-8",CSS),_=>{reply(s,"404 Not Found","text/plain",b"Not found")?;return Ok(false)}};
+  let (mime,body)=match h.path.as_str(){"/"=>("text/html; charset=utf-8",HTML),"/app.js"=>("text/javascript; charset=utf-8",JS),"/style.css"=>("text/css; charset=utf-8",CSS),"/studio.css"=>("text/css; charset=utf-8",STUDIO_CSS),_=>{reply(s,"404 Not Found","text/plain",b"Not found")?;return Ok(false)}};
   reply(s,"200 OK",mime,body.as_bytes())?;return Ok(false)
  }
  let origin=format!("http://{host}");

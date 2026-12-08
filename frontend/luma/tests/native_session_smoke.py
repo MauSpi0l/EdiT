@@ -24,6 +24,11 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     page=browser.new_page(viewport={'width':1440,'height':900});errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     page.goto(url);expect(page.locator('#status')).to_contain_text('revisión 0',timeout=15000)
     assert page.locator('.clip[data-role=video]').count()==1
+    assert page.locator('#assetBin .native-asset').count()>=2
+    page.locator('#audioWs').click();expect(page.locator('#mixFile')).to_be_visible()
+    page.locator('#editWs').click();expect(page.locator('#split')).to_be_visible()
+    page.locator('#seek').fill('12');assert page.locator('#frame').input_value()=='12'
+    expect(page.locator('#timecode')).to_have_text('00:00:00:12')
     assert page.evaluate("location.hash")=='' and token not in page.url
     assert page.evaluate("""async()=> (await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Luma-Token':'bad'},body:'{"method":"view"}'})).status""")==403
     page.locator('#frame').fill('30');page.locator('#split').click();expect(page.locator('#commit')).to_be_enabled(timeout=15000)
@@ -50,12 +55,23 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     expect(page.locator('#playAv')).to_be_enabled(timeout=15000)
     status=page.locator('#status').inner_text();peak=float(status.split('pico ')[1].split(' ·')[0]);assert peak>0,status
     assert page.locator('#frame').input_value()=='59'
+    def rpc(payload,binary=False):
+     return page.evaluate("""async ({token,payload,binary})=>{const r=await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Luma-Token':token},body:JSON.stringify(payload)});if(!r.ok)throw Error(await r.text());if(!binary)return r.json();const a=await r.arrayBuffer(),d=new DataView(a),at=32+d.getUint32(4,true)*d.getUint32(8,true)*3*d.getUint32(12,true);const pcm=a.slice(at);return {bytes:pcm.byteLength,sha:Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',pcm)),b=>b.toString(16).padStart(2,'0')).join('')}}""",{'token':token,'payload':payload,'binary':binary})
+    stamp=rpc({'method':'view'})['status'];req={'method':'av_batch','revision':stamp['revision'],'document_sha256':stamp['document_sha256'],'start':30,'count':8,'mix':{'raw_dialogue':True,'master_gain':.65}}
+    first=rpc(req,True);stats1=rpc({'method':'av_stats'});second=rpc(req,True);stats2=rpc({'method':'av_stats'})
+    assert first==second and first['bytes']==8*1600*8
+    assert stats2['window_renders']==stats1['window_renders'] and stats2['window_hits']==stats1['window_hits']+2
+    mix=p/'mix.json';mix.write_text(json.dumps(req['mix']));reference_audio=p/'reference.raw'
+    cmd('sequence-audio-cached',journal,reference_audio,p/'ref-cache',p/'ref-blocks',30*1600,8*1600,mix)
+    assert first['sha']==hashlib.sha256(reference_audio.read_bytes()).hexdigest(),first
+    assert stats2['resident_pcm_bytes']<=819200
+    perf=page.locator('#perf').inner_text();assert 'p95' in perf
     (root/'preview').mkdir(exist_ok=True);page.screenshot(path=str(root/'preview/native-session.png'))
     page.locator('#undo').click();expect(page.locator('#status')).to_contain_text('revisión 2',timeout=15000);assert page.locator('.clip[data-role=video]').count()==1
     page.locator('#close').click();expect(page.locator('#status')).to_contain_text('Sesión cerrada',timeout=15000);assert not errors,errors
     browser.close()
    assert proc.wait(timeout=15)==0
    (root/'validation').mkdir(exist_ok=True)
-   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'page_errors':errors},indent=2))
+   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'page_errors':errors},indent=2))
   finally:
    if proc.poll() is None:proc.terminate();proc.wait(timeout=10)
