@@ -12,3 +12,6 @@ Open `dist/LUMA-Landing.html` or `dist/LUMA-Studio.html` in Chrome/Edge. Keep th
 No new Cargo/npm dependencies. FFmpeg is external and not redistributed. Original stills and particle assets are kept. Do not commit user media. The native engine and accepted Rust tests are unchanged. PR-012 A is repository consolidation, not Tauri integration.
 
 Browser/media acceptance: install developer-only Playwright 1.57.0, Chromium/Chrome and FFmpeg, set CHROMIUM to the executable, then run `python tests/generate_fixtures.py`, `python tests/browser_smoke.py`, `python tests/media_smoke.py`. The synthetic fixtures are generated, not committed. Browser tests use an explicit storage double and compare logical time, not physical device latency. CI runs source/model checks on Windows and Linux and browser/media checks on Linux. Earlier shader/GPU and actual hardware gates remain open.
+
+## Native handoff (PR-012 B candidate)
+Download project JSON from Studio, then run `multimedia/tools/Transfer-ToNative.ps1` with the Rust executable, project JSON and new output directory; optional `-Render` creates MP4 through native sequence renderer. No browser server or Tauri yet. See multimedia README for supported geometry and audit constraints. The original web bundles remain unchanged.

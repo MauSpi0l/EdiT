@@ -21,6 +21,7 @@ pub use dsp_checkpoint::Stats as DspCheckpointStats;
 mod audio_block_cache;
 pub use audio_block_cache::Stats as AudioBlockCacheStats;
 pub mod sequence_audio;
+pub mod luma_bridge;
 #[cfg(feature="native-audio")] pub mod playback;
 mod typography;
 mod audio_native;

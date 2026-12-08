@@ -2,9 +2,14 @@
 use super::*;
 fn audio_key(p:&Project,s:&Shot,provider:&str,noise_hash:&str)->Result<String>{key(&json!([VERSION,provider,s.sha256,s.start,s.frames,s.dialogue,p.clean_dialogue,noise_hash,p.noise_db]))}
 pub(crate) fn cached_shot(p:&Project,s:&Shot,cache:&Path,budget:u64,provider:&str,noise_hash:&str,dir:&Path,r:&Runner,dly:&mut Option<u64>)->Result<(PathBuf,bool)>{
- let af=cache.join(format!("a-{}",audio_key(p,s,provider,noise_hash)?));let af=&af;let samples=s.frames*SPF;let start=format!("{:.9}",s.start as f64/30.);
+ cached_shot_mode(p,s,cache,budget,provider,noise_hash,dir,r,dly,false)
+}
+pub(crate) fn cached_shot_mode(p:&Project,s:&Shot,cache:&Path,budget:u64,provider:&str,noise_hash:&str,dir:&Path,r:&Runner,dly:&mut Option<u64>,raw_dialogue:bool)->Result<(PathBuf,bool)>{
+ let identity=audio_key(p,s,provider,noise_hash)?;
+ let identity=if raw_dialogue{key(&("raw_dialogue_v1",identity))?}else{identity};
+ let af=cache.join(format!("a-{identity}"));let af=&af;let samples=s.frames*SPF;let start=format!("{:.9}",s.start as f64/30.);
  if valid_cache(af,"audio.raw")&&fs::metadata(af.join("audio.raw"))?.len()==samples*8{return Ok((af.join("audio.raw"),true))}
- let raw=dir.join("audio.raw");if s.dialogue&&p.clean_dialogue&&!p.room_tone.is_empty(){audio_native::restore(p,s,dir,r,&raw)?;}else if s.dialogue{let mut f="aresample=48000,highpass=f=80".to_string();if p.clean_dialogue{let d=match *dly{Some(d)=>d,None=>{let d=delay(r)?;*dly=Some(d);d}};f+=&format!(",apad=pad_len={},afftdn=nr=10:nf=-45,atrim=start_sample={d},asetpts=PTS-STARTPTS",d+4800);}f+=&format!(",equalizer=f=250:t=q:w=1:g=-2,acompressor=threshold=0.125:ratio=2:attack=10:release=120,apad,atrim=end_sample={samples}");r.ff(ss(&["-ss",&start,"-i",&s.path,"-map","0:a:0","-vn","-af",&f,"-ac","2","-ar","48000","-f","f32le",&strpath(&raw)?]),None,false)?;}else{File::create(&raw)?.set_len(samples*8)?;}if fs::metadata(&raw)?.len()!=samples*8{return Err(err("PCM sample count mismatch"))}store(af,"audio.raw",&raw,budget,cache)?;
+ let raw=dir.join("audio.raw");if s.dialogue&&raw_dialogue{let f=format!("aresample=48000,apad,atrim=end_sample={samples}");r.ff(ss(&["-ss",&start,"-i",&s.path,"-map","0:a:0","-vn","-af",&f,"-ac","2","-ar","48000","-f","f32le",&strpath(&raw)?]),None,false)?;}else if s.dialogue&&p.clean_dialogue&&!p.room_tone.is_empty(){audio_native::restore(p,s,dir,r,&raw)?;}else if s.dialogue{let mut f="aresample=48000,highpass=f=80".to_string();if p.clean_dialogue{let d=match *dly{Some(d)=>d,None=>{let d=delay(r)?;*dly=Some(d);d}};f+=&format!(",apad=pad_len={},afftdn=nr=10:nf=-45,atrim=start_sample={d},asetpts=PTS-STARTPTS",d+4800);}f+=&format!(",equalizer=f=250:t=q:w=1:g=-2,acompressor=threshold=0.125:ratio=2:attack=10:release=120,apad,atrim=end_sample={samples}");r.ff(ss(&["-ss",&start,"-i",&s.path,"-map","0:a:0","-vn","-af",&f,"-ac","2","-ar","48000","-f","f32le",&strpath(&raw)?]),None,false)?;}else{File::create(&raw)?.set_len(samples*8)?;}if fs::metadata(&raw)?.len()!=samples*8{return Err(err("PCM sample count mismatch"))}store(af,"audio.raw",&raw,budget,cache)?;
  Ok((af.join("audio.raw"),false))
 }
 /// Build exactly the PCM master used for AAC encoding. Files in `t` must be private scratch.
