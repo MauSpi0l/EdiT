@@ -26,6 +26,8 @@ pub mod proxy;
 pub mod gpu;
 mod frame_cache;
 mod source;
+/// Exact rational A/V origin check shared with audio-only sequence preparation.
+pub fn audio_origin_matches(index:&douno_media_io::vfr::Index,audio:&serde_json::Value)->bool{source::audio_origin_matches(index,audio)}
 pub mod transport;
 pub mod scrub;
 use compositor::{Canvas,Image,Style,Layer};

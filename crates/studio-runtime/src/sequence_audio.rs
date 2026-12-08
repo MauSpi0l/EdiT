@@ -1,0 +1,164 @@
+//! Journal V2 -> bounded PCM graph. Explicit alternate audio-only export;
+//! never substitutes the legacy video/audio master, normalization or ducking.
+#![forbid(unsafe_code)]
+use super::*;
+use douno_core::project_v2::{Role,Source};
+use std::collections::BTreeMap;
+
+const MAX_SOURCE:u64=512*1024*1024;
+const MAX_STAGE:u64=2*1024*1024*1024;
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(default,deny_unknown_fields)]
+pub struct TrackMix{pub gain:f64,pub balance:f64,pub mute:bool,pub solo:bool}
+impl Default for TrackMix{fn default()->Self{Self{gain:1.,balance:0.,mute:false,solo:false}}}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Envelope{pub start:f64,pub end:f64}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(default,deny_unknown_fields)]
+pub struct Mix{
+    pub expected_revision:Option<u64>,
+    pub expected_document_sha256:Option<String>,
+    pub master_gain:f64,
+    pub dialogue_bus_gain:f64,
+    pub music_bus_gain:Option<f64>,
+    pub tracks:BTreeMap<String,TrackMix>,
+    pub dialogue_envelopes:BTreeMap<String,Envelope>,
+}
+impl Default for Mix{fn default()->Self{Self{expected_revision:None,expected_document_sha256:None,master_gain:1.,dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
+pub fn read_mix(path:&Path)->Result<Mix>{
+    const LIMIT:u64=1024*1024;
+    let f=File::open(path)?;let m=f.metadata()?;
+    if !m.is_file()||m.len()>LIMIT{return Err(err("Invalid mix controls size/type"))}
+    let mut b=Vec::new();f.take(LIMIT+1).read_to_end(&mut b)?;
+    if b.len() as u64>LIMIT{return Err(err("Mix controls too large"))}
+    Ok(serde_json::from_slice(&b)?)
+}
+fn gain(v:f64)->bool{v.is_finite()&&(0.0..=4.0).contains(&v)}
+fn check_mix(m:&Mix,seq:&douno_core::project_v2::Sequence,status:&commands::Status,music_gain:f64)->Result<()>{
+    if m.expected_revision.is_some_and(|x|x!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|x|x!=&status.document_sha256){return Err(err("Stale mix controls"))}
+    if !gain(m.master_gain)||!gain(m.dialogue_bus_gain)||!gain(m.music_bus_gain.unwrap_or(music_gain)){return Err(err("Invalid bus/master gain"))}
+    if m.tracks.len()>32||m.dialogue_envelopes.len()>128{return Err(err("Mix controls exceed limits"))}
+    for (id,t) in &m.tracks{
+        if !seq.tracks.iter().any(|x|&x.id==id&&matches!(x.role,Role::Dialogue|Role::Music))||!gain(t.gain)||!t.balance.is_finite()||!(-1.0..=1.0).contains(&t.balance){return Err(err("Unknown audio track or invalid mix controls"))}
+    }
+    for (id,e) in &m.dialogue_envelopes{
+        if !seq.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id)||!gain(e.start)||!gain(e.end){return Err(err("Unknown dialogue clip or invalid envelope"))}
+    }
+    Ok(())
+}
+fn charge(used:&mut u64,frames:u64)->Result<u64>{
+    let bytes=frames.checked_mul(8).ok_or("PCM byte overflow")?;
+    if bytes==0||bytes>MAX_SOURCE{return Err(err("PCM stage exceeds individual source limit"))}
+    *used=used.checked_add(bytes).ok_or("PCM stage overflow")?;
+    if *used>MAX_STAGE{return Err(err("PCM staging budget exceeded"))}Ok(bytes)
+}
+fn stage_copy(path:&Path,target:&Path,bytes:u64,r:&Runner)->Result<String>{
+    let mut f=File::open(path)?;let m=f.metadata()?;
+    if !m.is_file()||m.len()!=bytes{return Err(err("Invalid cached PCM source"))}
+    let mut dst=OpenOptions::new().create_new(true).write(true).open(target)?;
+    let mut left=bytes;let mut b=[0u8;32768];let mut h=Sha256::new();
+    while left>0{r.check()?;let n=left.min(b.len() as u64)as usize;f.read_exact(&mut b[..n])?;dst.write_all(&b[..n])?;h.update(&b[..n]);left-=n as u64;}
+    let mut extra=[0;1];if f.read(&mut extra)?!=0{return Err(err("Cached PCM grew during staging"))}
+    dst.sync_all()?;Ok(format!("{:x}",h.finalize()))
+}
+fn span(i:&douno_core::project_v2::Item)->Result<(u64,u64)>{
+    let a:u64=i.timeline.start.ticks.try_into()?;let z:u64=i.timeline.end_exclusive.ticks.try_into()?;
+    Ok((a.checked_mul(SPF).ok_or("timeline overflow")?,z.checked_mul(SPF).ok_or("timeline overflow")?))
+}
+fn intersects(a:u64,z:u64,start:u64,end:u64)->bool{a<end&&z>start}
+pub fn render(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64)->Result<Value>{
+    if out.exists()||!(64..=32768).contains(&budget_mib){return Err(err("New output and valid cache budget required"))}
+    r.check()?;
+    let (doc,original,status)=commands::render_snapshot(journal)?;
+    let seq=&doc.sequence;seq.validate()?;
+    if seq.profile.fps!=douno_core::Rational::FPS_30||seq.frames<=0||seq.frames as u64>MAX_FRAMES{return Err(err("Sequence audio currently supports 30 fps and 30 minutes"))}
+    let total:u64=seq.samples.try_into()?;let end=start.checked_add(count).ok_or("range overflow")?;
+    if count==0||end>total{return Err(err("Audio range outside sequence"))}
+    let input=fingerprint(&original)?;
+    if input!=doc.dependencies_sha256{return Err(err("Sequence dependencies changed"))}
+    check_mix(mix,seq,&status,original.music_gain)?;
+    let tracks:Vec<_>=seq.tracks.iter().filter(|t|matches!(t.role,Role::Dialogue|Role::Music)).collect();
+    if tracks.len()>32||tracks.iter().map(|t|t.items.len()).sum::<usize>()>128{return Err(err("Audio graph track/clip limit"))}
+    if tracks.iter().flat_map(|t|&t.items).any(|i|!i.effects.is_empty()){return Err(err("Audio effects not adapted; cannot silently omit"))}
+    let _lock=Lock::new(cache)?;let cache=fs::canonicalize(cache)?;
+    let scratch=Temp::new(parent(out))?;let dir=&scratch.0;
+    let mut manifest=audio_graph::Manifest{schema:1,sample_rate:48000,frames:total,master_gain:mix.master_gain,
+        buses:vec![audio_graph::Bus{id:"dialogue".into(),gain:mix.dialogue_bus_gain},audio_graph::Bus{id:"music".into(),gain:mix.music_bus_gain.unwrap_or(original.music_gain)}],tracks:vec![]};
+    let mut map=Vec::new();let mut hits=0usize;let mut prepared=0usize;let mut used=0u64;let mut dly=None;
+    let mut source_alignment=HashSet::new();let mut provider=None;let mut noise_hash=None;
+    let music_id=if original.music.is_empty(){None}else{Some(hash(Path::new(&original.music))?)};
+    let mut music_items=0usize;
+    let solo=tracks.iter().any(|t|mix.tracks.get(&t.id).is_some_and(|v|v.solo&&!v.mute));
+    for (ti,t) in tracks.iter().enumerate(){
+        r.check()?;
+        let ctl=mix.tracks.get(&t.id).cloned().unwrap_or_default();
+        let id=format!("track_{ti}");map.push(json!({"graph_id":id,"journal_track":t.id,"role":t.role}));
+        let mut track=audio_graph::Track{id,bus:if t.role==Role::Music{"music".into()}else{"dialogue".into()},gain:ctl.gain,balance:ctl.balance,mute:ctl.mute,solo:ctl.solo,clips:vec![]};
+        for i in &t.items{
+            let (a,z)=span(i)?;
+            if t.role==Role::Music{
+                music_items+=1;
+                let Source::Loop(asset)=&i.source else{return Err(err("Expected music loop"))};
+                if music_id.as_ref()!=Some(asset)||a!=0||z!=total{return Err(err("Music must be the verified full-span loop"))}
+            }
+            if ctl.mute||(solo&&!ctl.solo)||!intersects(a,z,start,end){continue}
+            let file=format!("source-{prepared}.raw");let target=dir.join(&file);
+            if t.role==Role::Dialogue{
+                let Source::Media(asset)=&i.source else{return Err(err("Expected dialogue media"))};
+                let mut s=original.shots.iter().find(|s|&s.sha256==asset).ok_or("Unverified dialogue source")?.clone();
+                let offset:u64=i.source_range.start.ticks.try_into()?;
+                if !s.has_audio||offset%SPF!=0||z<=a{return Err(err("Dialogue requires aligned source with audio"))}
+                s.start=offset/SPF;s.frames=(z-a)/SPF;s.dialogue=true;s.title.clear();s.template="none".into();
+                let bytes=charge(&mut used,z-a)?;
+                if !source_alignment.contains(asset){
+                    r.check()?;let index=douno_media_io::vfr::inspect(Path::new(&s.path))?;let info=r.probe(Path::new(&s.path),false)?;
+                    if !douno_linear_render::audio_origin_matches(&index,stream(&info,"audio")?){return Err(err("Dialogue A/V origins differ or are unknown"))}
+                    source_alignment.insert(asset.clone());
+                }
+                if provider.is_none(){provider=Some(key(&r.run(&env::var("DOUNO_FFMPEG").unwrap_or_else(|_|"ffmpeg".into()),&ss(&["-version"]),None)?.0)?);}
+                if noise_hash.is_none(){noise_hash=Some(if original.room_tone.is_empty(){String::new()}else{hash(Path::new(&original.room_tone))?});}
+                let unit=Temp::new(dir)?;
+                let (raw,hit)=audio_mix::cached_shot(&original,&s,&cache,budget_mib*MIB,provider.as_deref().ok_or("missing provider")?,noise_hash.as_deref().ok_or("missing noise hash")?,&unit.0,r,&mut dly)?;
+                hits+=usize::from(hit);let sha=stage_copy(&raw,&target,bytes,r)?;
+                let envelope=mix.dialogue_envelopes.get(&i.id);
+                track.clips.push(audio_graph::Clip{path:file.into(),sha256:sha,at:a,source_start:0,frames:z-a,gain_start:envelope.map_or(1.,|e|e.start),gain_end:envelope.map_or(1.,|e|e.end)});
+            }else{
+                // Decode from the loop origin, then trim in the output sample domain.
+                // This retains the same loop phase for partial exports; no legacy fade/ducking.
+                let a=a.max(start);let z=z.min(end);let bytes=charge(&mut used,z-a)?;
+                let filter=format!("aresample=48000,aformat=channel_layouts=stereo,atrim=start_sample={a}:end_sample={z},asetpts=PTS-STARTPTS");
+                r.ff(ss(&["-stream_loop","-1","-i",&original.music,"-map","0:a:0","-vn","-af",&filter,"-ac","2","-ar","48000","-f","f32le",&strpath(&target)?]),None,false)?;
+                if fs::metadata(&target)?.len()!=bytes{return Err(err("Music loop range length mismatch"))}
+                track.clips.push(audio_graph::Clip{path:file.into(),sha256:hash(&target)?,at:a,source_start:0,frames:z-a,gain_start:1.,gain_end:1.});
+            }
+            prepared+=1;
+        }
+        manifest.tracks.push(track);
+    }
+    if music_items!=usize::from(music_id.is_some()){return Err(err("Music loop differs from verified original"))}
+    if manifest.tracks.is_empty(){manifest.tracks.push(audio_graph::Track{id:"silence".into(),bus:"dialogue".into(),gain:1.,balance:0.,mute:false,solo:false,clips:vec![]});}
+    let mp=dir.join("graph.json");save_new(&mp,&manifest)?;
+    let pcm=dir.join("result.raw");let receipt=audio_graph::render(&mp,&pcm,start,count,r)?;
+    r.check()?;
+    if fingerprint(&original)?!=input{return Err(err("Sequence dependencies changed during audio export"))}
+    let current=commands::status(journal)?;
+    if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audio export"))}
+    let controls_sha256=key(mix)?;
+    let result=json!({"provider":"journal_v2_native_range_audio","revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
+    r.check()?;fs::hard_link(pcm,out)?;Ok(result)
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    #[test]fn stage_limits_and_overlap(){
+        let mut n=0;assert_eq!(charge(&mut n,1).unwrap(),8);assert!(charge(&mut n,u64::MAX).is_err());
+        assert!(!intersects(0,10,10,20));assert!(intersects(0,11,10,20));
+        assert!(charge(&mut n,MAX_SOURCE/8+1).is_err());
+        let mut n=MAX_STAGE;assert!(charge(&mut n,1).is_err());
+    }
+    #[test]fn controls_defaults_and_unknown_fields(){
+        let m:Mix=serde_json::from_str("{}").unwrap();assert_eq!(m.master_gain,1.);assert!(m.music_bus_gain.is_none());
+        assert!(serde_json::from_str::<Mix>("{\"unexpected\":1}").is_err());
+        assert!(serde_json::from_str::<TrackMix>("{\"gain\":1,\"typo\":2}").is_err());
+    }
+}

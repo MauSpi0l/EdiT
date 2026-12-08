@@ -28,3 +28,6 @@ R4 CI passed 4/4, merged in feature integration, Windows artifact 16131736855. A
 
 ## PR-011 A candidate
 Base R5 exact 78c12a8, R5 production gate pending. New standalone native sample-range audio graph and concurrent queue benchmark; no production V2/physical integration, so retain ordinal scope score 17/40 (42.5%), 17/29 (58.6% FilmCraft estimate) until acceptance and journal integration. Audio 2/4 remains integrated restricted workflow; new subgroup/clip envelope diagnostic is candidate evidence, not a score increase. No new dependency, 15 internal crates, 8 direct external, 401/416 external lock entries. No third-party source imported in this increment. Neither dependency counts nor benchmark is a LOC ownership or physical performance measure.
+
+## PR-011 B candidate
+New audio-only V2 journal adapter, per-track gain/balance/mute/solo, dialogue envelopes, group meters, exact selected range and existing dialogue cache reuse. Candidate audio score remains 2/4 until real-media CI evidence and live/editor integration; total 17/40 (42.5%), 17/29 (58.6% FilmCraft estimate). No dependency changes. 15 workspace crates, 8 external direct names, 401/416 external lock entries; no external implementation imported. Next score gate is verified real journal audio workflow, broader production mastering and user-visible controls, not LOC.
