@@ -83,6 +83,23 @@ fn authored_sequence_roundtrip() {
  session.clear();
  let stale=dir.join("stale.mp4");assert!(sequence::render_checked(&j,&stale,&dir.join("cache"),&r,128,Some((0,status.document_sha256.clone()))).is_err());assert!(!stale.exists());
  println!("SEQUENCE_MONITOR_ACCEPTANCE {}",json!({"proof_equal":true,"decoder_reused":true,"stale_render_rejected":true,"last_ms":second.elapsed_ms}));
+ // Audio-only graph follows the current journal, including the moved linked dialogue.
+ let mix=sequence_audio::Mix{expected_revision:Some(1),expected_document_sha256:Some(status.document_sha256.clone()),music_bus_gain:Some(0.),tracks:[("A2".into(),sequence_audio::TrackMix{mute:true,..Default::default()})].into_iter().collect(),..Default::default()};
+ let pcm=dir.join("audio-gap.raw");let ar=sequence_audio::render(&j,&pcm,&dir.join("cache"),0,1600,&mix,&r,128).unwrap();
+ assert_eq!(ar["revision"],1);assert_eq!(ar["prepared_sources"],0);assert_eq!(ar["mix"]["frames"],1600);assert!(fs::read(&pcm).unwrap().iter().all(|&b|b==0));
+ let a=dir.join("audio-a.raw");let b=dir.join("audio-b.raw");
+ let ar=sequence_audio::render(&j,&a,&dir.join("cache"),16000,3200,&mix,&r,128).unwrap();
+ let br=sequence_audio::render(&j,&b,&dir.join("cache"),17600,1600,&mix,&r,128).unwrap();
+ assert_eq!(ar["prepared_sources"],1);assert_eq!(br["source_cache_hits"],1);
+ assert_eq!(fs::read(&b).unwrap(),fs::read(&a).unwrap()[12800..]);
+ assert!(fs::read(&a).unwrap().iter().any(|&v|v!=0));
+ assert!(ar["mix"]["track_meters"][0]["peak"].as_f64().unwrap()>0.);
+ let stale_audio=dir.join("audio-stale.raw");
+ let stale_mix=sequence_audio::Mix{expected_revision:Some(0),..Default::default()};
+ assert!(sequence_audio::render(&j,&stale_audio,&dir.join("cache"),0,1600,&stale_mix,&r,128).is_err());assert!(!stale_audio.exists());
+ let music_only=sequence_audio::Mix{tracks:[("A1".into(),sequence_audio::TrackMix{mute:true,..Default::default()})].into_iter().collect(),..Default::default()};
+ let music_pcm=dir.join("audio-music.raw");let mr=sequence_audio::render(&j,&music_pcm,&dir.join("cache"),1600,1600,&music_only,&r,128).unwrap();assert_eq!(mr["prepared_sources"],1);assert_eq!(fs::metadata(music_pcm).unwrap().len(),12800);
+ println!("SEQUENCE_AUDIO_GRAPH_ACCEPTANCE {}",br);
  let out=dir.join("sequence.mp4");let rep=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(rep["frames"],120);assert_eq!(rep["samples_per_channel"],192000);assert_eq!(rep["revision"],1);assert_eq!(rep["video_tracks"],2);assert_eq!(rep["sha256"],hash(&out).unwrap());
  assert!(sequence::render(&j,&out,&dir.join("cache"),&r,128).is_err());
  commands::commit(&j,Request{expected_revision:1,request_id:"undo".into(),change:Action::Undo}).unwrap();let undone=dir.join("undone.ppm");sequence::proof(&j,95,320,&undone,&r).unwrap();assert_eq!(read(&undone),c);

@@ -14,6 +14,7 @@ pub mod automation;
 pub mod preview;
 pub mod audio_mix;
 pub mod audio_graph;
+pub mod sequence_audio;
 #[cfg(feature="native-audio")] pub mod playback;
 mod typography;
 mod audio_native;

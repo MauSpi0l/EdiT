@@ -1,0 +1,22 @@
+{
+  "expected_revision": null,
+  "expected_document_sha256": null,
+  "master_gain": 1,
+  "dialogue_bus_gain": 1,
+  "music_bus_gain": 0.22,
+  "tracks": {
+    "A1": {
+      "gain": 1,
+      "balance": 0,
+      "mute": false,
+      "solo": false
+    },
+    "A2": {
+      "gain": 0.8,
+      "balance": 0,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "dialogue_envelopes": {}
+}

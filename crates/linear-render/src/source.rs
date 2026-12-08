@@ -9,6 +9,11 @@ use std::{io::{BufRead,BufReader,Read},path::{Path,PathBuf},process::{Child,Chil
 fn integer(v:&Value)->Option<i64>{v.as_i64().or_else(||v.as_str()?.parse().ok())}
 fn time(v:&Value)->Option<(i128,i128)>{let(n,d)=v["time_base"].as_str()?.split_once('/')?;let n=n.parse::<i128>().ok()?;let d=d.parse::<i128>().ok()?;if n<=0||d<=0||n>1_000_000_000||d>1_000_000_000{return None}Some((n.checked_mul(integer(&v["start_pts"])? as i128)?,d))}
 fn aligned(n:i128,d:i128,vn:i128,vd:i128)->bool{n.checked_mul(vd).and_then(|a|vn.checked_mul(d).and_then(|b|a.checked_sub(b))).and_then(|x|x.checked_abs()).and_then(|x|x.checked_mul(SR as i128)).zip(d.checked_mul(vd)).is_some_and(|(a,b)|a<=b)}
+pub(crate) fn audio_origin_matches(index:&Index,audio:&Value)->bool{
+    let Some(&first)=index.pts.first() else{return false};
+    if index.num==0||index.den==0{return false}
+    time(audio).is_some_and(|(n,d)|aligned(n,d,first as i128*index.num as i128,index.den as i128))
+}
 impl Source {
  pub fn inspect(a:&Asset,assume:bool,preview_side:Option<u32>)->Result<Self>{Self::inspect_mode(a,assume,preview_side,false)}
  pub(crate) fn inspect_mode(a:&Asset,assume:bool,preview_side:Option<u32>,hdr:bool)->Result<Self>{
@@ -31,7 +36,7 @@ impl Source {
   let unknown=|s:&str|matches!(s,"unknown"|"unspecified"|"reserved");
   for k in ["color_primaries","color_space"]{let s=v[k].as_str().unwrap_or("unknown");if !(s=="bt709"||(k=="color_space"&&s=="gbr")||(assume&&unknown(s))){return Err(format!("unsupported {k}={s}; conform source to SDR Rec.709 first").into())}}
   let t=v["color_transfer"].as_str().unwrap_or("unknown");let transfer=if t=="bt709"||(assume&&unknown(t)){Transfer::Bt709}else if t=="iec61966-2-1"{Transfer::Srgb}else{return Err(format!("unsupported color transfer {t}").into())};transfer};
-  let mut audio_aligned=!a.map.has_audio;if let Some(audio)=ss.iter().find(|s|s["codec_type"]=="audio"){if let Some((n,d))=time(audio){let vn=index.pts[0] as i128*index.num as i128;let vd=index.den as i128;audio_aligned=aligned(n,d,vn,vd);}}
+  let mut audio_aligned=!a.map.has_audio;if let Some(audio)=ss.iter().find(|s|s["codec_type"]=="audio"){audio_aligned=audio_origin_matches(&index,audio);}
   let side=preview_side.map(|x|x as u64).unwrap_or(w.max(h)).min(w.max(h));let sw=(w*side/w.max(h)).max(1);let sh=(h*side/w.max(h)).max(1);Ok(Self{path:a.path.clone(),index,w:sw as usize,h:sh as usize,original_w:w as usize,original_h:h as usize,transfer,audio_aligned,hash:a.id.clone(),allow_seek:preview_side.is_some(),hdr_signal,hdr_filter,provider:Kind::External})
  }
  pub fn ordinal(&self,sample:u64)->Result<usize>{let i=&self.index;let origin=i.pts[0]as i128;let scale=i.num as i128*SR as i128;let t=sample as i128*i.den as i128;if (i.end as i128-origin)*scale<=t{return Err("source time outside indexed presentation".into())}Ok(i.pts.partition_point(|&p|(p as i128-origin)*scale<=t).saturating_sub(1))}

@@ -22,7 +22,9 @@ pub struct Track{pub id:String,pub bus:String,pub gain:f64,pub balance:f64,pub m
 #[serde(deny_unknown_fields)]
 pub struct Clip{pub path:PathBuf,pub sha256:String,pub at:u64,pub source_start:u64,pub frames:u64,pub gain_start:f64,pub gain_end:f64}
 #[derive(Serialize,Debug)]
-pub struct Receipt{pub provider:&'static str,pub manifest_sha256:String,pub output_sha256:String,pub start:u64,pub frames:u64,pub sample_rate:u32,pub channels:u32,pub tracks:usize,pub buses:usize,pub unique_sources:usize,pub peak:f64,pub rms:f64,pub clipped_samples:u64,pub hardware_tested:bool}
+pub struct Meter{pub id:String,pub peak:f64,pub rms:f64}
+#[derive(Serialize,Debug)]
+pub struct Receipt{pub provider:&'static str,pub manifest_sha256:String,pub output_sha256:String,pub start:u64,pub frames:u64,pub sample_rate:u32,pub channels:u32,pub tracks:usize,pub buses:usize,pub unique_sources:usize,pub peak:f64,pub rms:f64,pub clipped_samples:u64,pub track_meters:Vec<Meter>,pub bus_meters:Vec<Meter>,pub hardware_tested:bool}
 struct SourceFile{file:File,bytes:u64,expected:String,path:PathBuf}
 fn gain(x:f64)->bool{x.is_finite()&&(0.0..=4.0).contains(&x)}
 fn identifier(x:&str)->bool{!x.is_empty()&&x.len()<=64&&x.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')}
@@ -87,6 +89,7 @@ pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Re
     let scratch=Temp::new(parent(out))?;let target=scratch.0.join("mix.raw");
     let mut writer=BufWriter::new(File::create(&target)?);
     let mut buses=vec![vec![[0f64;2];BLOCK];m.buses.len()];let mut track=vec![[0f64;2];BLOCK];let mut raw=vec![0u8;BLOCK*8];let mut encoded=vec![0u8;BLOCK*8];
+    let mut track_stats=vec![(0f64,0f64);m.tracks.len()];let mut bus_stats=vec![(0f64,0f64);m.buses.len()];
     let mut hash=Sha256::new();let mut peak=0f64;let mut sum=0f64;let mut clipped=0u64;let end=start+count;let mut at=start;
     while at<end{
         r.check()?;let n=(end-at).min(BLOCK as u64)as usize;let block_end=at+n as u64;
@@ -108,10 +111,10 @@ pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Re
                 }
             }
             let left=1.-t.balance.max(0.);let right=1.+t.balance.min(0.);
-            for (dst,src) in buses[bus_idx[ti]][..n].iter_mut().zip(&track[..n]){dst[0]+=src[0]*t.gain*left;dst[1]+=src[1]*t.gain*right;}
+            for (dst,src) in buses[bus_idx[ti]][..n].iter_mut().zip(&track[..n]){let l=src[0]*t.gain*left;let rr=src[1]*t.gain*right;track_stats[ti].0=track_stats[ti].0.max(l.abs()).max(rr.abs());track_stats[ti].1+=l*l+rr*rr;dst[0]+=l;dst[1]+=rr;}
         }
         for i in 0..n{
-            let mut frame=[0f64;2];for (bi,b) in buses.iter().enumerate(){frame[0]+=b[i][0]*m.buses[bi].gain;frame[1]+=b[i][1]*m.buses[bi].gain;}
+            let mut frame=[0f64;2];for (bi,b) in buses.iter().enumerate(){let l=b[i][0]*m.buses[bi].gain;let rr=b[i][1]*m.buses[bi].gain;bus_stats[bi].0=bus_stats[bi].0.max(l.abs()).max(rr.abs());bus_stats[bi].1+=l*l+rr*rr;frame[0]+=l;frame[1]+=rr;}
             for ch in 0..2{let v=frame[ch]*m.master_gain;peak=peak.max(v.abs());if v.abs()>1.{clipped+=1;}
                 let output=v.clamp(-1.,1.)as f32;sum+=(output as f64)*(output as f64);
                 let offset=i*8+ch*4;encoded[offset..offset+4].copy_from_slice(&output.to_le_bytes());
@@ -131,7 +134,7 @@ pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Re
         verify_source(&mut reopened,r)?;
     }
     r.check()?;if fs::metadata(&target)?.len()!=count*8{return Err(err("Graph output length mismatch"))}
-    let receipt=Receipt{provider:"native_pcm_range_graph_v1",manifest_sha256:format!("{:x}",Sha256::digest(&bytes)),output_sha256:format!("{:x}",hash.finalize()),start,frames:count,sample_rate:48000,channels:2,tracks:m.tracks.len(),buses:m.buses.len(),unique_sources:sources.len(),peak,rms:(sum/(count*2)as f64).sqrt(),clipped_samples:clipped,hardware_tested:false};
+    let receipt=Receipt{provider:"native_pcm_range_graph_v1",manifest_sha256:format!("{:x}",Sha256::digest(&bytes)),output_sha256:format!("{:x}",hash.finalize()),start,frames:count,sample_rate:48000,channels:2,tracks:m.tracks.len(),buses:m.buses.len(),unique_sources:sources.len(),peak,rms:(sum/(count*2)as f64).sqrt(),clipped_samples:clipped,track_meters:m.tracks.iter().zip(track_stats).map(|(t,(peak,sum))|Meter{id:t.id.clone(),peak,rms:(sum/(count*2)as f64).sqrt()}).collect(),bus_meters:m.buses.iter().zip(bus_stats).map(|(b,(peak,sum))|Meter{id:b.id.clone(),peak,rms:(sum/(count*2)as f64).sqrt()}).collect(),hardware_tested:false};
     fs::hard_link(target,out)?;Ok(receipt)
 }
 #[cfg(test)]mod tests{
