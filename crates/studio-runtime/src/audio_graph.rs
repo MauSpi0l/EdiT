@@ -74,7 +74,12 @@ fn combine(dst:&mut [(f64,f64)],src:&[(f64,f64)]){
 /// to the manifest directory and canonicalized sources must remain inside it.
 pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Receipt>{render_impl(manifest,out,start,count,r,None)}
 pub fn render_cached(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,cache:&Path,budget_mib:u64)->Result<Receipt>{
+    r.check()?;
+    if out.exists(){return Err(err("Audio graph output already exists"))}
     let mut cache=super::audio_block_cache::Cache::open(cache,budget_mib)?;
+    if cache.contains(&fs::canonicalize(manifest)?){return Err(err("Manifest must be outside the mix cache"))}
+    fs::create_dir_all(parent(out))?;
+    if cache.contains(&fs::canonicalize(parent(out))?){return Err(err("Output must be outside the mix cache"))}
     render_impl(manifest,out,start,count,r,Some(&mut cache))
 }
 fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:Option<&mut super::audio_block_cache::Cache>)->Result<Receipt>{
@@ -91,6 +96,7 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
             r.check()?;
             if c.path.is_absolute(){return Err(err("PCM path must be relative to manifest"))}
             let path=fs::canonicalize(root.join(&c.path))?;
+            if cache.as_deref().is_some_and(|c|c.contains(&path)){return Err(err("PCM source must be outside the mix cache"))}
             if !path.starts_with(&root)||!fs::metadata(&path)?.is_file(){return Err(err("PCM path outside graph directory or not a regular file"))}
             let index=if let Some(&i)=paths.get(&path){i}else{
                 let file=File::open(&path)?;let meta=file.metadata()?;let n=meta.len();
@@ -105,6 +111,7 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
         }
         mapped.push(row);
     }
+    if let Some(c)=cache.as_deref_mut(){c.enforce_budget()?;}
     let bus_idx:Vec<usize>=m.tracks.iter().map(|t|m.buses.iter().position(|b|b.id==t.bus).unwrap()).collect();
     let solo=m.tracks.iter().any(|t|t.solo&&!t.mute);
     let scratch=Temp::new(parent(out))?;let target=scratch.0.join("mix.raw");

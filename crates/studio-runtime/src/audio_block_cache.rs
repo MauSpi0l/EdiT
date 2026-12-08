@@ -40,9 +40,10 @@ impl Cache{
         initial.sort_by(|a,b|a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         let mut tick=0;for (_,k,bytes) in initial{tick+=1;entries.insert(k,Entry{bytes,age:tick});}
         let pending=Temp::new(&root)?;
-        let mut c=Self{root,_lock:lock,budget:budget_mib*MIB,used,tick,entries,pending,pending_entries:BTreeMap::new(),pending_bytes:0,stats:Stats::default()};
-        c.make_room(0,0)?;Ok(c)
+        Ok(Self{root,_lock:lock,budget:budget_mib*MIB,used,tick,entries,pending,pending_entries:BTreeMap::new(),pending_bytes:0,stats:Stats::default()})
     }
+    pub fn contains(&self,path:&Path)->bool{path.starts_with(&self.root)}
+    pub fn enforce_budget(&mut self)->Result<()> {self.make_room(0,0)?;Ok(())}
     fn path(&self,key:&str)->PathBuf{self.root.join(format!("{PREFIX}{key}.bin"))}
     fn remove(&mut self,key:&str)->Result<bool>{
         let Some(e)=self.entries.get(key)else{return Ok(false)};
