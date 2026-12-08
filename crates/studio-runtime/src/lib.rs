@@ -25,6 +25,7 @@ pub mod luma_bridge;
 pub mod luma_session;
 mod luma_preview;
 mod luma_av;
+pub mod luma_proxy;
 #[cfg(feature="native-audio")] pub mod playback;
 mod typography;
 mod audio_native;

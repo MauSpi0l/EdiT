@@ -77,7 +77,7 @@ fn audit_doc(p:&Browser)->Audit{
  a.frames=end;a.sources=used.into_values().collect();a.ready=a.blockers.is_empty();a
 }
 pub fn audit(path:&Path)->Result<Audit>{let p:Browser=serde_json::from_slice(&bounded(path)?)?;Ok(audit_doc(&p))}
-fn exact_cfr(i:&douno_media_io::vfr::Index)->bool{
+pub(crate) fn exact_cfr(i:&douno_media_io::vfr::Index)->bool{
  if i.pts.first()!=Some(&0)||i.num==0||i.den==0{return false}
  let scale=i.num as i128*30;
  i.pts.iter().enumerate().all(|(n,p)|*p as i128*scale==n as i128*i.den as i128)&&i.end as i128*scale==i.pts.len()as i128*i.den as i128
