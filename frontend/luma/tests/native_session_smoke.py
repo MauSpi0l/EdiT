@@ -1,0 +1,46 @@
+"""Real browser <-> Rust loopback acceptance, no mock server or external URL."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import os,subprocess,secrets,select,json
+from playwright.sync_api import sync_playwright
+root=Path(__file__).resolve().parents[1]
+exe=root.parents[1]/'target/debug/douno-studio'
+assert exe.is_file(),exe
+def cmd(*args):return subprocess.run([str(exe),*map(str,args)],check=True,capture_output=True,text=True,timeout=90).stdout
+with TemporaryDirectory(prefix='luma-native-') as tmp:
+ p=Path(tmp);source=p/'red.mp4';v1=p/'v1.json';v2=p/'v2.json';journal=p/'journal'
+ subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-nostdin','-n','-f','lavfi','-i','color=c=red:s=160x90:r=30:d=2','-c:v','libx264','-pix_fmt','yuv420p','-color_primaries','bt709','-color_trc','bt709','-colorspace','bt709','-color_range','tv','-x264-params','colorprim=bt709:transfer=bt709:colormatrix=bt709:range=tv',str(source)],check=True,timeout=30)
+ cmd('plan',v1,'-','cine','',source)
+ data=json.loads(v1.read_text());data['profile']='test';data['assume_sdr']=True;data['shots'][0]['frames']=60;v1.write_text(json.dumps(data))
+ cmd('migrate',v1,v2);cmd('edit-init',v2,journal)
+ token=secrets.token_hex(32);env={**os.environ,'DOUNO_LUMA_TOKEN':token}
+ with subprocess.Popen([str(exe),'luma-session',str(journal)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env) as proc:
+  try:
+   assert select.select([proc.stdout],[],[],15)[0],'Session did not start'
+   line=proc.stdout.readline();url=line.split('Open ',1)[1].split(' in your browser',1)[0];assert url.startswith('http://127.0.0.1:') and url.endswith('#'+token)
+   with sync_playwright() as pw:
+    browser=pw.chromium.launch(executable_path=os.environ['CHROMIUM'],args=['--no-sandbox','--disable-dev-shm-usage'])
+    page=browser.new_page(viewport={'width':1440,'height':900});errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
+    page.goto(url);page.wait_for_function("document.querySelector('#status').textContent.includes('revisión 0')")
+    assert page.locator('.clip').count()==1
+    assert page.evaluate("location.hash")=='' and token not in page.url
+    assert page.evaluate("""async()=> (await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Luma-Token':'bad'},body:'{"method":"view"}'})).status""")==403
+    page.locator('#frame').fill('30');page.locator('#split').click();page.wait_for_function("!document.querySelector('#commit').disabled")
+    assert json.loads(cmd('edit-status',journal))['revision']==0
+    page.locator('#frame').fill('25');assert page.locator('#commit').is_disabled()
+    page.locator('#frame').fill('30');page.locator('#split').click();page.wait_for_function("!document.querySelector('#commit').disabled");page.locator('#commit').click();page.wait_for_function("document.querySelector('#status').textContent.includes('revisión 1')")
+    assert page.locator('.clip').count()==2
+    bounds=page.locator('.clip').evaluate_all("(els)=>els.map(e=>({x:e.getBoundingClientRect().x,w:e.getBoundingClientRect().width}))")
+    assert bounds[1]['x']>bounds[0]['x']+bounds[0]['w']-2,bounds
+    page.locator('#frame').fill('15');page.locator('#show').click();page.wait_for_function("document.querySelector('#status').textContent.includes('Cuadro nativo · 15')",timeout=90000)
+    rgb=page.locator('#proof').evaluate("c=>Array.from(c.getContext('2d').getImageData(c.width/2|0,c.height/2|0,1,1).data)")
+    assert rgb[0]>180 and rgb[1]<50 and rgb[2]<50,rgb
+    (root/'preview').mkdir(exist_ok=True);page.screenshot(path=str(root/'preview/native-session.png'))
+    page.locator('#undo').click();page.wait_for_function("document.querySelector('#status').textContent.includes('revisión 2')");assert page.locator('.clip').count()==1
+    page.locator('#close').click();page.wait_for_function("document.querySelector('#status').textContent.includes('Sesión cerrada')");assert not errors,errors
+    browser.close()
+   assert proc.wait(timeout=15)==0
+   (root/'validation').mkdir(exist_ok=True)
+   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'page_errors':errors},indent=2))
+  finally:
+   if proc.poll() is None:proc.terminate();proc.wait(timeout=10)

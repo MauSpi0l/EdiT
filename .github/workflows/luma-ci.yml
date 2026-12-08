@@ -45,7 +45,7 @@ jobs:
           path: frontend/luma/dist/
   browser:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: frontend/luma
@@ -65,6 +65,11 @@ jobs:
       - run: python tests/generate_fixtures.py
       - run: python tests/browser_smoke.py
       - run: python tests/media_smoke.py
+      - name: Build actual native bridge for browser acceptance
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 build --locked -p douno-studio
+      - run: python tests/native_session_smoke.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
