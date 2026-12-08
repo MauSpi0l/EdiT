@@ -121,6 +121,16 @@ fn authored_sequence_roundtrip() {
  assert_eq!(mr["normalization"]["status"],"native_mix_no_legacy_normalization");
  assert_eq!(mr["native_mix"]["mix"]["block_cache"]["misses"],0);
  println!("NATIVE_MIX_DELIVERY_ACCEPTANCE {}",mr);
+ let mut dsp_mix=mix.clone();dsp_mix.dsp=audio_dsp::Settings::dialogue_preset();dsp_mix.dsp.limiter.ceiling_db=-12.;
+ let dsp_full=dir.join("dsp-full.raw");let df=sequence_audio::render_cached(&j,&dsp_full,&dir.join("cache"),0,192000,&dsp_mix,&r,128,&blocks,4).unwrap();
+ let dsp_wav=dir.join("dsp-range.wav");let dw=sequence_audio::render_wav(&j,&dsp_wav,&dir.join("cache"),16000,3200,&dsp_mix,&r,128,&blocks,4).unwrap();
+ let data=fs::read(&dsp_full).unwrap();let w=fs::read(&dsp_wav).unwrap();assert_eq!(&w[56..],&data[16000*8..19200*8]);
+ assert_eq!(dw["mix"]["dsp"]["preroll_frames"],16000);assert!(dw["mix"]["block_cache"].is_null());
+ assert!(df["mix"]["dsp"]["output_peak"].as_f64().unwrap()<=10f64.powf(-12./20.)+1e-10);
+ let dsp_mp4=dir.join("dsp-native.mp4");let dm=sequence::render_mixed(&j,&dsp_mp4,&dir.join("cache"),&r,128,&dsp_mix,&blocks,4).unwrap();
+ assert_eq!(dm["master_pcm_sha256"],df["mix"]["output_sha256"]);assert_eq!(dm["native_mix"]["mix"]["dsp"]["processed_frames"],192000);
+ assert_ne!(dm["master_pcm_sha256"],mr["master_pcm_sha256"]);
+ println!("NATIVE_DSP_DELIVERY_ACCEPTANCE {}",dm);
  let out=dir.join("sequence.mp4");let rep=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(rep["frames"],120);assert_eq!(rep["samples_per_channel"],192000);assert_eq!(rep["revision"],1);assert_eq!(rep["video_tracks"],2);assert_eq!(rep["sha256"],hash(&out).unwrap());
  assert!(sequence::render(&j,&out,&dir.join("cache"),&r,128).is_err());
  commands::commit(&j,Request{expected_revision:1,request_id:"undo".into(),change:Action::Undo}).unwrap();let undone=dir.join("undone.ppm");sequence::proof(&j,95,320,&undone,&r).unwrap();assert_eq!(read(&undone),c);

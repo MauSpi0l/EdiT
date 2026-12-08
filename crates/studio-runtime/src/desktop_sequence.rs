@@ -131,6 +131,39 @@ impl Workspace {
      ui.add(egui::Slider::new(&mut e.end,0.0..=2.0).text("Final"));
      ui.small("Interpolación lineal durante el clip.");
     }
+    ui.separator();
+    ui.collapsing("DSP de máster",|ui|{
+     if ui.button("Preset voz clara").clicked(){self.mix.dsp=studio::audio_dsp::Settings::dialogue_preset();}
+     if ui.button("Desactivar DSP").clicked(){self.mix.dsp=Default::default();}
+     let d=&mut self.mix.dsp;
+     ui.checkbox(&mut d.eq_enabled,"Ecualizador paramétrico");
+     ui.add_enabled_ui(d.eq_enabled,|ui|{
+      let mut hp=d.highpass_hz.is_some();
+      if ui.checkbox(&mut hp,"Pasa-altos").changed(){d.highpass_hz=hp.then_some(75.);}
+      if let Some(hz)=&mut d.highpass_hz{ui.add(egui::Slider::new(hz,20.0..=500.0).logarithmic(true).suffix(" Hz"));}
+      for (i,b) in d.bands.iter_mut().enumerate(){
+       ui.label(format!("Banda {}",i+1));
+       ui.add(egui::Slider::new(&mut b.hz,20.0..=20000.0).logarithmic(true).suffix(" Hz"));
+       ui.add(egui::Slider::new(&mut b.q,0.25..=12.0).logarithmic(true).text("Q"));
+       ui.add(egui::Slider::new(&mut b.db,-18.0..=18.0).suffix(" dB"));
+      }
+     });
+     let c=&mut d.compressor;ui.checkbox(&mut c.enabled,"Compresor estéreo");
+     ui.add_enabled_ui(c.enabled,|ui|{
+      ui.add(egui::Slider::new(&mut c.threshold_db,-60.0..=0.0).text("Umbral dB"));
+      ui.add(egui::Slider::new(&mut c.ratio,1.0..=20.0).text("Ratio"));
+      ui.add(egui::Slider::new(&mut c.knee_db,0.0..=24.0).text("Knee dB"));
+      ui.add(egui::Slider::new(&mut c.attack_ms,0.1..=200.0).logarithmic(true).text("Ataque ms"));
+      ui.add(egui::Slider::new(&mut c.release_ms,5.0..=2000.0).logarithmic(true).text("Release ms"));
+      ui.add(egui::Slider::new(&mut c.makeup_db,-12.0..=18.0).text("Makeup dB"));
+     });
+     let l=&mut d.limiter;ui.checkbox(&mut l.enabled,"Limitador de picos");
+     ui.add_enabled_ui(l.enabled,|ui|{
+      ui.add(egui::Slider::new(&mut l.ceiling_db,-24.0..=0.0).text("Techo dBFS"));
+      ui.add(egui::Slider::new(&mut l.release_ms,5.0..=2000.0).logarithmic(true).text("Release ms"));
+     });
+     ui.small("DSP aplicado a WAV y MP4 nativos. No es limitación true peak; la caché de fuentes permanece, la mezcla final se recalcula.");
+    });
     ui.separator();ui.label("Perfil de mezcla JSON");
     ui.text_edit_singleline(&mut self.mix_path);
     ui.horizontal(|ui|{if ui.button("Guardar nuevo").clicked(){action=Some(MixAction::Save);}if ui.button("Cargar").clicked(){action=Some(MixAction::Load);}});
@@ -147,7 +180,9 @@ impl Workspace {
    if let Some(r)=&self.mix_report{
     ui.separator();ui.label(format!("Última entrega de mezcla · rev {}",r["revision"]));
     let m=&r["mix"];ui.label(format!("Peak {:.3} · RMS {:.3}",m["peak"].as_f64().unwrap_or(0.),m["rms"].as_f64().unwrap_or(0.)));
-    ui.small(format!("Clipping: {} · caché: {} aciertos / {} fallos",m["clipped_samples"],m["block_cache"]["hits"],m["block_cache"]["misses"]));
+    ui.small(format!("Clipping: {}",m["clipped_samples"]));
+    if let Some(d)=m["dsp"].as_object(){ui.small(format!("DSP · compresión {:.2} dB · limitación {:.2} dB",d["max_compressor_reduction_db"].as_f64().unwrap_or(0.),d["max_limiter_reduction_db"].as_f64().unwrap_or(0.)));ui.small("Mezcla recalculada con historial DSP.");}
+    else{ui.small(format!("Caché: {} aciertos / {} fallos",m["block_cache"]["hits"],m["block_cache"]["misses"]));}
     if let Some(meters)=m["track_meters"].as_array(){for meter in meters{
       let id=meter["id"].as_str().unwrap_or("");let label=r["track_map"].as_array().and_then(|a|a.iter().find(|v|v["graph_id"].as_str()==Some(id))).and_then(|v|v["journal_track"].as_str()).unwrap_or(id);
       let peak=meter["peak"].as_f64().unwrap_or(0.);ui.add(egui::ProgressBar::new(peak.clamp(0.,1.)as f32).text(format!("{label} · {:.3}",peak)));

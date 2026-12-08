@@ -37,3 +37,6 @@ A/B passed 4/4 and merged. Optional native mix block cache integrated into graph
 
 ## PR-011 D candidate — user-facing mixer and delivery
 C R2 accepted 4/4. New actual native graph WAV and SDR MP4 delivery; Studio controls wired to both. Candidate score unchanged 17/40 (42.5%) until exact CI accepts, then evaluate audio and export scope with rubric; no physical preview, persisted automation, LUFS/ducking in graph or broad interchange. 15 internal crates, 8 direct external, 401/416 external lock entries; no new external dependency or source imported. No measured performance claim.
+
+## PR-011 E candidate — actual DSP delivery
+Master EQ, compressor, limiter, GUI/profile integration and WAV/MP4 processing are candidate capabilities. Maintain validated baseline 17/40 (42.5%), 17/29 (58.6% FilmCraft estimate) pending D/E gates; proposed audio domain 3/4 if real delivery and controls pass, corresponding 18/40=45% if other scores unchanged. No measured performance or parity claim. 15 internal crates, 8 external direct, 401/416 external lock entries; no new dependency or upstream implementation imported. Stateful DSP disables final mix cache until checkpoint design is accepted.
