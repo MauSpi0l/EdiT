@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id);const token=location.hash.slice(1);
-history.replaceState(null,'',location.pathname);let state=null,prepared=null,busy=false,closed=false,formEpoch=0,playing=false,playEpoch=0,playAbort=null;
+history.replaceState(null,'',location.pathname);let state=null,prepared=null,busy=false,closed=false,formEpoch=0,playing=false,playEpoch=0,playAbort=null,audioContext=null,audioNodes=new Set(),selectedMix=null,mixEpoch=0;
 const say=s=>{$('status').textContent=s};
 async function rpc(value,binary=false,signal=undefined){const r=await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Luma-Token':token},body:JSON.stringify(value),cache:'no-store',credentials:'omit',signal});if(!r.ok){let detail=await r.text();try{detail=JSON.parse(detail).error}catch{}throw Error(detail||r.statusText)}return binary?r.arrayBuffer():r.json()}
 function invalidate(){formEpoch++;prepared=null;$('commit').disabled=true}
@@ -26,9 +26,9 @@ for(const action of ['undo','redo'])$(action).onclick=()=>work(async()=>{const r
 function ppm(buffer){const a=new Uint8Array(buffer);let p=0;function word(){while(p<a.length&&a[p]<=32)p++;let s=p;while(p<a.length&&a[p]>32)p++;return new TextDecoder().decode(a.subarray(s,p))}const magic=word(),w=Number(word()),h=Number(word()),max=word();p++;if(magic!=='P6'||max!=='255'||!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1||w>480||h>480||a.length-p!==w*h*3)throw Error('Cuadro PPM inválido');const c=$('proof');c.width=w;c.height=h;const ctx=c.getContext('2d'),im=ctx.createImageData(w,h);for(let i=0,j=p;i<im.data.length;i+=4,j+=3){im.data[i]=a[j];im.data[i+1]=a[j+1];im.data[i+2]=a[j+2];im.data[i+3]=255}ctx.putImageData(im,0,0)}
 function batchDecode(buffer,first,count){const d=new DataView(buffer);if(d.byteLength<32||d.getUint32(0,false)!==0x4c4d4231)throw Error('Formato de lote inválido');const w=d.getUint32(4,true),h=d.getUint32(8,true),n=d.getUint32(12,true),at=d.getBigUint64(16,true);if(w<1||h<1||w>480||h>480||n!==count||at!==BigInt(first)||buffer.byteLength!==32+w*h*3*n)throw Error('Geometría de lote inválida');return {w,h,n,hits:d.getUint32(24,true),opens:d.getUint32(28,true),pixels:new Uint8Array(buffer,32)}}
 function paintBatch(b,i){const c=$('proof');if(c.width!==b.w||c.height!==b.h){c.width=b.w;c.height=b.h}const ctx=c.getContext('2d'),im=ctx.createImageData(b.w,b.h);for(let p=0,j=i*b.w*b.h*3;p<im.data.length;p+=4,j+=3){im.data[p]=b.pixels[j];im.data[p+1]=b.pixels[j+1];im.data[p+2]=b.pixels[j+2];im.data[p+3]=255}ctx.putImageData(im,0,0)}
-function stopPlayback(){playEpoch++;playAbort?.abort();playAbort=null;playing=false;$('play').disabled=false;$('pause').disabled=true}
+function stopPlayback(){playEpoch++;for(const n of audioNodes){try{n.stop()}catch{}}audioNodes.clear();if(audioContext){audioContext.close().catch(()=>{});audioContext=null}$('playAv').disabled=false;playAbort?.abort();playAbort=null;playing=false;$('play').disabled=false;$('pause').disabled=true}
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-async function play(){if(playing||busy||closed||!state)return;playing=true;const epoch=++playEpoch;$('play').disabled=true;$('pause').disabled=false;invalidate();
+async function play(){if(playing||busy||closed||!state)return;playing=true;const epoch=++playEpoch;$('play').disabled=true;$('playAv').disabled=true;$('pause').disabled=false;invalidate();
  let frame=integer('frame'),stamp=state.status,alive=()=>playing&&epoch===playEpoch&&!document.hidden;
  const active=()=>epoch===playEpoch;const controller=new AbortController();playAbort=controller;
  const fetchBatch=(first)=>{const count=Math.min(8,state.frames-first);return rpc({method:'preview_batch',revision:stamp.revision,document_sha256:stamp.document_sha256,start:first,count},true,controller.signal).then(buffer=>({b:batchDecode(buffer,first,count)})).catch(error=>({error}))};
@@ -44,6 +44,50 @@ async function play(){if(playing||busy||closed||!state)return;playing=true;const
   }
  }catch(e){if(active())say(e.message)}finally{if(active())stopPlayback()}
 }
+function avDecode(buffer,first,count,ctx){
+ const d=new DataView(buffer);if(d.byteLength<32||d.getUint32(0,false)!==0x4c415631)throw Error('Lote A/V inválido');
+ const w=d.getUint32(4,true),h=d.getUint32(8,true),n=d.getUint32(12,true);
+ if(w<1||h<1||w>480||h>480||n!==count||d.getBigUint64(16,true)!==BigInt(first))throw Error('Geometría A/V inválida');
+ const end=32+w*h*3*n,samples=n*1600;if(buffer.byteLength!==end+samples*8)throw Error('Tamaño PCM inválido');
+ const audio=ctx.createBuffer(2,samples,48000);let peak=0;
+ for(let c=0;c<2;c++){const ch=audio.getChannelData(c);for(let i=0;i<samples;i++){const v=d.getFloat32(end+(i*2+c)*4,true);if(!Number.isFinite(v)||Math.abs(v)>1)throw Error('PCM inválido');ch[i]=v;peak=Math.max(peak,Math.abs(v))}}
+ return {w,h,n,pixels:new Uint8Array(buffer,32,end-32),audio,peak};
+}
+$('mixFile').onchange=async()=>{const epoch=++mixEpoch;stopPlayback();selectedMix=null;const f=$('mixFile').files[0];if(!f){$('mixState').textContent='Mezcla neutra';return}try{if(f.size>48000)throw Error('Perfil supera 48 KiB');const stamp=state?.status;if(!stamp)throw Error('Journal no conectado');const v=JSON.parse(await f.text());if(epoch!==mixEpoch)return;if(!v||typeof v!=='object'||Array.isArray(v))throw Error('Perfil inválido');selectedMix={value:v,revision:stamp.revision,digest:stamp.document_sha256};$('mixState').textContent='Perfil seleccionado; validación nativa al reproducir'}catch(e){if(epoch===mixEpoch)$('mixState').textContent='Perfil rechazado: '+e.message+'; vuelve a seleccionar o restablece'}};
+$('resetMix').onclick=()=>{mixEpoch++;stopPlayback();selectedMix=null;$('mixFile').value='';$('mixState').textContent='Mezcla neutra de monitor'};
+async function playAv(){
+ if(playing||busy||closed||!state)return;
+ const stamp=state.status;let frame=integer('frame');if(frame>=state.frames)throw Error('Fuera de secuencia');
+ if($('mixFile').files.length&&!selectedMix)throw Error('Perfil no validado');if(selectedMix&&(selectedMix.revision!==stamp.revision||selectedMix.digest!==stamp.document_sha256))throw Error('Perfil de mezcla obsoleto: vuelve a seleccionarlo o restablece');const mix=selectedMix?.value||{raw_dialogue:true,master_gain:.65};
+ const epoch=++playEpoch,controller=new AbortController(),ctx=new AudioContext({latencyHint:'interactive'});
+ audioContext=ctx;playAbort=controller;playing=true;invalidate();$('play').disabled=true;$('playAv').disabled=true;$('pause').disabled=false;
+ const alive=()=>playing&&epoch===playEpoch&&!document.hidden,active=()=>epoch===playEpoch;
+ let endTime=0,dropped=0,stalls=0;
+ const fetchBatch=first=>{const count=Math.min(8,state.frames-first);return rpc({method:'av_batch',revision:stamp.revision,document_sha256:stamp.document_sha256,start:first,count,mix},true,controller.signal).then(buffer=>({b:avDecode(buffer,first,count,ctx)})).catch(error=>({error}))};
+ try{
+  await ctx.resume();if(!alive())return;if(ctx.state!=='running')throw Error('Reloj de audio no disponible');
+  let pending=fetchBatch(frame);
+  while(alive()&&pending){
+   say('Preparando A/V desde '+frame);const result=await pending;if(!alive())break;if(result.error)throw result.error;
+   const b=result.b,next=frame+b.n;pending=next<state.frames?fetchBatch(next):null;
+   const now=ctx.currentTime;if(endTime&&endTime<now+.015)stalls++;
+   const anchor=endTime>=now+.015?endTime:now+.05;endTime=anchor+b.n/30;
+   const node=ctx.createBufferSource();node.buffer=b.audio;node.connect(ctx.destination);audioNodes.add(node);node.onended=()=>{audioNodes.delete(node);node.disconnect()};node.start(anchor);
+   let shown=-1;
+   while(alive()&&ctx.currentTime<endTime){
+    if(ctx.state!=='running')throw Error('Reloj de audio suspendido');
+    const i=Math.min(b.n-1,Math.floor((ctx.currentTime-anchor)*30));
+    if(i>=0&&i>shown){dropped+=Math.max(0,i-shown-1);shown=i;paintBatch(b,i);$('frame').value=frame+i;say('A/V · '+(frame+i)+' · pico '+b.peak.toFixed(3)+' · saltos '+dropped+' · pausas '+stalls)}
+    if(shown===b.n-1)break;await delay(5);
+   }
+   if(alive()&&shown<b.n-1){dropped+=b.n-1-shown;paintBatch(b,b.n-1);$('frame').value=next-1;say('A/V · '+(next-1)+' · pico '+b.peak.toFixed(3)+' · saltos '+dropped+' · pausas '+stalls)}
+   frame=next;
+  }
+  while(alive()&&ctx.currentTime<endTime){if(ctx.state!=='running')throw Error('Reloj de audio suspendido');await delay(5)}
+ }catch(e){if(active())say(e.message)}finally{if(active())stopPlayback()}
+}
+$('playAv').onclick=()=>playAv().catch(e=>{stopPlayback();say(e.message)});
+
 $('play').onclick=()=>{if(!state||closed)return;play().catch(e=>{stopPlayback();say(e.message)})};
 $('pause').onclick=()=>{stopPlayback();say('Monitor pausado; el lote en curso puede terminar en el motor')};
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&playing)stopPlayback()});
