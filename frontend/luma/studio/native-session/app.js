@@ -1,8 +1,8 @@
 'use strict';
 const $=id=>document.getElementById(id);const token=location.hash.slice(1);
-history.replaceState(null,'',location.pathname);let state=null,prepared=null,busy=false,closed=false,formEpoch=0,playing=false,playEpoch=0;
+history.replaceState(null,'',location.pathname);let state=null,prepared=null,busy=false,closed=false,formEpoch=0,playing=false,playEpoch=0,playAbort=null;
 const say=s=>{$('status').textContent=s};
-async function rpc(value,binary=false){const r=await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Luma-Token':token},body:JSON.stringify(value),cache:'no-store',credentials:'omit'});if(!r.ok){let detail=await r.text();try{detail=JSON.parse(detail).error}catch{}throw Error(detail||r.statusText)}return binary?r.arrayBuffer():r.json()}
+async function rpc(value,binary=false,signal=undefined){const r=await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Luma-Token':token},body:JSON.stringify(value),cache:'no-store',credentials:'omit',signal});if(!r.ok){let detail=await r.text();try{detail=JSON.parse(detail).error}catch{}throw Error(detail||r.statusText)}return binary?r.arrayBuffer():r.json()}
 function invalidate(){formEpoch++;prepared=null;$('commit').disabled=true}
 function selected(){return state?.tracks.flatMap(t=>t.items.map(i=>({...i,track:t.id,role:t.role}))).find(i=>i.id===$('clip').value)}
 function select(id){$('clip').value=id;const i=selected();if(i){$('track').value=i.track;$('start').value=i.start;$('end').value=i.end}invalidate();document.querySelectorAll('.clip').forEach(b=>b.classList.toggle('selected',b.dataset.id===id))}
@@ -26,18 +26,21 @@ for(const action of ['undo','redo'])$(action).onclick=()=>work(async()=>{const r
 function ppm(buffer){const a=new Uint8Array(buffer);let p=0;function word(){while(p<a.length&&a[p]<=32)p++;let s=p;while(p<a.length&&a[p]>32)p++;return new TextDecoder().decode(a.subarray(s,p))}const magic=word(),w=Number(word()),h=Number(word()),max=word();p++;if(magic!=='P6'||max!=='255'||!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1||w>480||h>480||a.length-p!==w*h*3)throw Error('Cuadro PPM inválido');const c=$('proof');c.width=w;c.height=h;const ctx=c.getContext('2d'),im=ctx.createImageData(w,h);for(let i=0,j=p;i<im.data.length;i+=4,j+=3){im.data[i]=a[j];im.data[i+1]=a[j+1];im.data[i+2]=a[j+2];im.data[i+3]=255}ctx.putImageData(im,0,0)}
 function batchDecode(buffer,first,count){const d=new DataView(buffer);if(d.byteLength<32||d.getUint32(0,false)!==0x4c4d4231)throw Error('Formato de lote inválido');const w=d.getUint32(4,true),h=d.getUint32(8,true),n=d.getUint32(12,true),at=d.getBigUint64(16,true);if(w<1||h<1||w>480||h>480||n!==count||at!==BigInt(first)||buffer.byteLength!==32+w*h*3*n)throw Error('Geometría de lote inválida');return {w,h,n,hits:d.getUint32(24,true),opens:d.getUint32(28,true),pixels:new Uint8Array(buffer,32)}}
 function paintBatch(b,i){const c=$('proof');if(c.width!==b.w||c.height!==b.h){c.width=b.w;c.height=b.h}const ctx=c.getContext('2d'),im=ctx.createImageData(b.w,b.h);for(let p=0,j=i*b.w*b.h*3;p<im.data.length;p+=4,j+=3){im.data[p]=b.pixels[j];im.data[p+1]=b.pixels[j+1];im.data[p+2]=b.pixels[j+2];im.data[p+3]=255}ctx.putImageData(im,0,0)}
-function stopPlayback(){playEpoch++;playing=false;$('play').disabled=false;$('pause').disabled=true}
+function stopPlayback(){playEpoch++;playAbort?.abort();playAbort=null;playing=false;$('play').disabled=false;$('pause').disabled=true}
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function play(){if(playing||busy||closed||!state)return;playing=true;const epoch=++playEpoch;$('play').disabled=true;$('pause').disabled=false;invalidate();
  let frame=integer('frame'),stamp=state.status,alive=()=>playing&&epoch===playEpoch&&!document.hidden;
- const active=()=>epoch===playEpoch;
+ const active=()=>epoch===playEpoch;const controller=new AbortController();playAbort=controller;
+ const fetchBatch=(first)=>{const count=Math.min(8,state.frames-first);return rpc({method:'preview_batch',revision:stamp.revision,document_sha256:stamp.document_sha256,start:first,count},true,controller.signal).then(buffer=>({b:batchDecode(buffer,first,count)})).catch(error=>({error}))};
+ let pending=frame<state.frames?fetchBatch(frame):null;
  try{
-  while(alive()&&frame<state.frames){
-   const count=Math.min(8,state.frames-frame);say('Preparando cuadros '+frame+'–'+(frame+count-1));
-   const buffer=await rpc({method:'preview_batch',revision:stamp.revision,document_sha256:stamp.document_sha256,start:frame,count},true);
-   if(!alive())break;const b=batchDecode(buffer,frame,count);const anchor=performance.now();
+  while(alive()&&pending){
+   say('Preparando cuadros desde '+frame);const result=await pending;if(!alive())break;if(result.error)throw result.error;
+   const b=result.b,count=b.n,anchor=performance.now(),next=frame+count;
+   // One lookahead only: never queue more than current display + one next batch.
+   pending=next<state.frames?fetchBatch(next):null;
    for(let i=0;i<count&&alive();i++){await delay(Math.max(0,anchor+i*1000/30-performance.now()));if(!alive())break;paintBatch(b,i);$('frame').value=frame+i;say('Monitor · '+(frame+i)+' · caché '+b.hits+'/'+count+' · sin audio');}
-   if(alive())frame+=count;
+   frame=next;
   }
  }catch(e){if(active())say(e.message)}finally{if(active())stopPlayback()}
 }
