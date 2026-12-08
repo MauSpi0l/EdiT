@@ -46,3 +46,6 @@ Local spectral analysis, evidence-bounded recommendations, real matched comparis
 
 ## Accepted D R3 / E R2
 Both four-job workflows succeeded and PRs #16/#17 merged with trees identical to tested heads. Audio 3/4, total 18/40 (45%), 18/29 (62.1% of estimated FilmCraft index). F4 is not accepted: E0382 in checkpoint integration test on both OS. No score change for F until accepted; no physical or subjective performance evidence.
+
+## PR-011 G candidate
+Real audible comparison of actual journal mix, matched RMS and shared peak headroom. No additional ordinal score: audio remains 3/4, total 18/40 (45% reference; 62.1% of FilmCraft estimate) pending broader workflow validation. No new dependency or external source imported. Next scoring gate is integrated synchronized playback and/or broader media or interchange capabilities.
