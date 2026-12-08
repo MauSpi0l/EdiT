@@ -63,6 +63,7 @@ impl Set{
  }
  pub(crate) fn enable_hardware(mut self)->Result<Self>{if !cfg!(windows){return Err(err("D3D11VA is Windows only"))}self.hardware=true;Ok(self)}
  pub(crate) fn hardware(&self)->bool{self.hardware}
+ pub(crate) fn lease_paths(&self)->Vec<PathBuf>{self.entries.values().map(|(path,_)|path.clone()).collect()}
  pub(crate) fn check(&self)->Result<()>{
   for (path,rec) in self.entries.values(){if !regular(path)||hash(path)?!=rec.proxy_sha256{return Err(err("Attached proxy changed; restart session"))}}
   Ok(())
