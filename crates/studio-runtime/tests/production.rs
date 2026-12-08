@@ -131,6 +131,10 @@ fn authored_sequence_roundtrip() {
  assert_eq!(dm["master_pcm_sha256"],df["mix"]["output_sha256"]);assert_eq!(dm["native_mix"]["mix"]["dsp"]["processed_frames"],192000);
  assert_ne!(dm["master_pcm_sha256"],mr["master_pcm_sha256"]);
  println!("NATIVE_DSP_DELIVERY_ACCEPTANCE {}",dm);
+ let advice=audio_intelligence::recommend_sequence(&j,&dir.join("cache"),&blocks,16000,3200,&mix,true,&r).unwrap();
+ assert_eq!(advice.revision,1);assert_eq!(advice.baseline.frames,3200);assert!(advice.voice_intent);
+ assert!(advice.baseline.rms_dbfs.is_finite());assert_eq!(advice.candidate.is_some(),advice.comparison.is_some());
+ println!("NATIVE_AUDIO_INTELLIGENCE_ACCEPTANCE {}",serde_json::to_string(&advice).unwrap());
  let out=dir.join("sequence.mp4");let rep=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(rep["frames"],120);assert_eq!(rep["samples_per_channel"],192000);assert_eq!(rep["revision"],1);assert_eq!(rep["video_tracks"],2);assert_eq!(rep["sha256"],hash(&out).unwrap());
  assert!(sequence::render(&j,&out,&dir.join("cache"),&r,128).is_err());
  commands::commit(&j,Request{expected_revision:1,request_id:"undo".into(),change:Action::Undo}).unwrap();let undone=dir.join("undone.ppm");sequence::proof(&j,95,320,&undone,&r).unwrap();assert_eq!(read(&undone),c);

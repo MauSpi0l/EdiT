@@ -14,7 +14,7 @@ pub struct Analysis{pub frames:u64,pub windows:usize,pub rms_dbfs:f64,pub peak_d
 #[derive(Debug,Serialize)]
 pub struct Comparison{pub rms_matching_gain_db:f64,pub matched_residual_db:f64,pub matched_peak_dbfs:f64,pub crest_change_db:f64,pub band_fraction_change:[f64;6],pub correlation:f64,pub matched_would_clip:bool}
 #[derive(Debug,Serialize)]
-pub struct Advice{pub baseline:Analysis,pub candidate:Option<Settings>,pub processed:Option<Analysis>,pub comparison:Option<Comparison>,pub rationale:Vec<String>,pub warnings:Vec<String>,pub revision:u64,pub document_sha256:String,pub start:u64,pub frames:u64}
+pub struct Advice{pub baseline:Analysis,pub candidate:Option<Settings>,pub processed:Option<Analysis>,pub comparison:Option<Comparison>,pub rationale:Vec<String>,pub warnings:Vec<String>,pub revision:u64,pub document_sha256:String,pub start:u64,pub frames:u64,pub voice_intent:bool}
 fn fft(re:&mut[f64;N],im:&mut[f64;N]){
     let mut j=0;for i in 1..N{let mut bit=N>>1;while j&bit!=0{j^=bit;bit>>=1;}j^=bit;if i<j{re.swap(i,j);im.swap(i,j);}}
     let mut len=2;while len<=N{let a=-2.*std::f64::consts::PI/len as f64;let (si,co)=a.sin_cos();
@@ -127,7 +127,7 @@ pub fn recommend_sequence(journal:&Path,cache:&Path,blocks:&Path,start:u64,count
         let y=load_pcm(&after,r)?;let a=analyze(&y,r)?;comparison=Some(compare(&x,&y,&baseline,&a,r)?);processed=Some(a);
     }
     let current=commands::status(journal)?;if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during analysis"))}
-    Ok(Advice{baseline,candidate,processed,comparison,rationale,warnings:vec!["Quiet-window percentile is not an isolated noise floor or SNR".into(),"Spectral peaks may be intentional harmonics; no classification of noise or defects".into(),"RMS matching is not perceptual LUFS or a quality score; residual and correlation describe change only".into(),"Analyzes selected mixed output, not an isolated dialogue track unless other tracks are muted".into()],revision:status.revision,document_sha256:status.document_sha256,start,frames:count})
+    Ok(Advice{baseline,candidate,processed,comparison,rationale,warnings:vec!["Quiet-window percentile is not an isolated noise floor or SNR".into(),"Spectral peaks may be intentional harmonics; no classification of noise or defects".into(),"RMS matching is not perceptual LUFS or a quality score; residual and correlation describe change only".into(),"Analyzes selected mixed output, not an isolated dialogue track unless other tracks are muted".into()],revision:status.revision,document_sha256:status.document_sha256,start,frames:count,voice_intent:voice})
 }
 #[cfg(test)]mod tests{
     use super::*;

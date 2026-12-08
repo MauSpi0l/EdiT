@@ -177,7 +177,7 @@ impl Workspace {
         for why in &a.rationale{ui.small(why);}
         if let Some(c)=&a.comparison{ui.label(format!("Compensación RMS {:.2} dB · residual {:.2} dB · correlación {:.3}",c.rms_matching_gain_db,c.matched_residual_db,c.correlation));}
         ui.small("Las métricas describen cambios; no certifican calidad perceptual.");
-        let fresh=studio::key(&self.mix).ok().as_ref()==Some(k)&&a.revision==v.status.revision&&a.document_sha256==v.status.document_sha256&&a.start==self.audio_start*1600&&a.frames==(self.audio_end-self.audio_start)*1600;
+        let fresh=studio::key(&self.mix).ok().as_ref()==Some(k)&&a.revision==v.status.revision&&a.document_sha256==v.status.document_sha256&&a.voice_intent==self.voice_intent&&a.start==self.audio_start*1600&&a.frames==(self.audio_end-self.audio_start)*1600;
         if ui.add_enabled(fresh&&a.candidate.is_some(),egui::Button::new("Aplicar propuesta DSP")).clicked(){if let Some(s)=&a.candidate{self.mix.dsp=s.clone();}}
         if !fresh{ui.small("Controles o rango cambiaron: vuelve a analizar.");}
       }
