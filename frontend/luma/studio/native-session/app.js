@@ -62,14 +62,14 @@ async function playAv(){
  const epoch=++playEpoch,controller=new AbortController(),ctx=new AudioContext({latencyHint:'interactive'});
  audioContext=ctx;playAbort=controller;playing=true;invalidate();$('play').disabled=true;$('playAv').disabled=true;$('pause').disabled=false;
  const alive=()=>playing&&epoch===playEpoch&&!document.hidden,active=()=>epoch===playEpoch;
- let endTime=0,dropped=0,stalls=0;
- const fetchBatch=first=>{const count=Math.min(8,state.frames-first);return rpc({method:'av_batch',revision:stamp.revision,document_sha256:stamp.document_sha256,start:first,count,mix},true,controller.signal).then(buffer=>({b:avDecode(buffer,first,count,ctx)})).catch(error=>({error}))};
+ let endTime=0,dropped=0,stalls=0;const timings=[];
+ const fetchBatch=first=>{const count=Math.min(8,state.frames-first),t=performance.now();return rpc({method:'av_batch',revision:stamp.revision,document_sha256:stamp.document_sha256,start:first,count,mix},true,controller.signal).then(buffer=>({b:avDecode(buffer,first,count,ctx),ms:performance.now()-t})).catch(error=>({error}))};
  try{
   await ctx.resume();if(!alive())return;if(ctx.state!=='running')throw Error('Reloj de audio no disponible');
   let pending=fetchBatch(frame);
   while(alive()&&pending){
    say('Preparando A/V desde '+frame);const result=await pending;if(!alive())break;if(result.error)throw result.error;
-   const b=result.b,next=frame+b.n;pending=next<state.frames?fetchBatch(next):null;
+   const b=result.b,next=frame+b.n;timings.push(result.ms);if(timings.length>128)timings.shift();const sorted=[...timings].sort((a,b)=>a-b);$('perf').textContent='Preparación '+result.ms.toFixed(1)+' ms · p95 '+sorted[Math.ceil(sorted.length*.95)-1].toFixed(1)+' ms · '+timings.length+' lotes';pending=next<state.frames?fetchBatch(next):null;
    const now=ctx.currentTime;if(endTime&&endTime<now+.015)stalls++;
    const anchor=endTime>=now+.015?endTime:now+.05;endTime=anchor+b.n/30;
    const node=ctx.createBufferSource();node.buffer=b.audio;node.connect(ctx.destination);audioNodes.add(node);node.onended=()=>{audioNodes.delete(node);node.disconnect()};node.start(anchor);

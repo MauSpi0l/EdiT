@@ -13,7 +13,7 @@ struct Entry{frame:u64,width:u32,height:u32,rgb:Vec<u8>}
 pub struct Batch{
  key:Option<(u64,String)>,worker:preview::Session,frames:VecDeque<Entry>,bytes:usize,
 }
-fn verified(j:&Path,rev:u64,digest:&str)->Result<u64>{
+pub(crate) fn verified(j:&Path,rev:u64,digest:&str)->Result<u64>{
  let (doc,original,status)=commands::render_snapshot(j)?;
  if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale preview revision"))}
  if doc.sequence.profile.fps!=douno_core::Rational::FPS_30{return Err(err("Preview requires 30 fps"))}
