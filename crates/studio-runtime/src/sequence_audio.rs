@@ -34,6 +34,21 @@ pub fn read_mix(path:&Path)->Result<Mix>{
     if b.len() as u64>LIMIT{return Err(err("Mix controls too large"))}
     Ok(serde_json::from_slice(&b)?)
 }
+/// Load a mix profile and verify its controls against the current journal.
+pub fn load_profile(journal:&Path,path:&Path)->Result<Mix>{
+    let mix=read_mix(path)?;
+    let (doc,original,status)=commands::render_snapshot(journal)?;
+    check_mix(&mix,&doc.sequence,&status,original.music_gain)?;
+    Ok(mix)
+}
+/// Save a reusable profile, never overwrite an existing file. Revision pins are
+/// validated now and removed from the saved copy; exports pin them again.
+pub fn save_profile(journal:&Path,path:&Path,mix:&Mix)->Result<()>{
+    let (doc,original,status)=commands::render_snapshot(journal)?;
+    check_mix(mix,&doc.sequence,&status,original.music_gain)?;
+    let mut saved=mix.clone();saved.expected_revision=None;saved.expected_document_sha256=None;
+    save_new(path,&saved)
+}
 fn gain(v:f64)->bool{v.is_finite()&&(0.0..=4.0).contains(&v)}
 fn check_mix(m:&Mix,seq:&douno_core::project_v2::Sequence,status:&commands::Status,music_gain:f64)->Result<()>{
     if m.expected_revision.is_some_and(|x|x!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|x|x!=&status.document_sha256){return Err(err("Stale mix controls"))}
@@ -155,6 +170,37 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     let result=json!({"provider":"journal_v2_native_range_audio","revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
     r.check()?;fs::hard_link(pcm,out)?;Ok(result)
 }
+
+/// Export a standards-compatible IEEE float stereo WAV from the actual cached
+/// journal mixer. No transcoder is used for the WAV container.
+pub fn render_wav(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:&Path,block_budget_mib:u64)->Result<Value>{
+    if out.exists()||out.extension().and_then(|s|s.to_str()).is_none_or(|s|!s.eq_ignore_ascii_case("wav")){return Err(err("New WAV output required"))}
+    let bytes=count.checked_mul(8).ok_or("WAV size overflow")?;
+    let data:u32=bytes.try_into()?;let riff=data.checked_add(48).ok_or("RIFF size overflow")?;
+    let frames:u32=count.try_into()?;
+    if count==0||count>48_000*60*30{return Err(err("WAV range outside supported duration"))}
+    let scratch=Temp::new(parent(out))?;let raw=scratch.0.join("audio.raw");let path=scratch.0.join("audio.wav");
+    let mut report=render_cached(journal,&raw,cache,start,count,mix,r,budget_mib,blocks,block_budget_mib)?;
+    if fs::metadata(&raw)?.len()!=bytes{return Err(err("WAV PCM length mismatch"))}
+    let mut f=File::open(&raw)?;let mut w=std::io::BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&path)?);
+    w.write_all(b"RIFF")?;w.write_all(&riff.to_le_bytes())?;w.write_all(b"WAVEfmt ")?;
+    w.write_all(&16u32.to_le_bytes())?;w.write_all(&3u16.to_le_bytes())?;w.write_all(&2u16.to_le_bytes())?;
+    w.write_all(&48000u32.to_le_bytes())?;w.write_all(&384000u32.to_le_bytes())?;
+    w.write_all(&8u16.to_le_bytes())?;w.write_all(&32u16.to_le_bytes())?;
+    w.write_all(b"fact")?;w.write_all(&4u32.to_le_bytes())?;w.write_all(&frames.to_le_bytes())?;
+    w.write_all(b"data")?;w.write_all(&data.to_le_bytes())?;
+    let mut remaining=bytes;let mut buf=[0u8;32768];let mut digest=Sha256::new();
+    while remaining>0{r.check()?;let n=remaining.min(buf.len()as u64)as usize;f.read_exact(&mut buf[..n])?;digest.update(&buf[..n]);w.write_all(&buf[..n])?;remaining-=n as u64;}
+    let mut extra=[0u8;1];
+    let pcm_sha=format!("{:x}",digest.finalize());
+    if f.read(&mut extra)?!=0||report["mix"]["output_sha256"].as_str()!=Some(pcm_sha.as_str()){return Err(err("WAV PCM integrity mismatch"))}
+    w.flush()?;w.get_ref().sync_all()?;drop(w);
+    let sha=hash(&path)?;let current=commands::status(journal)?;
+    if report["revision"].as_u64()!=Some(current.revision)||report["document_sha256"].as_str()!=Some(current.document_sha256.as_str()){return Err(err("Journal changed during WAV export"))}
+    report["container"]=json!("wav_ieee_float32_stereo");report["file_sha256"]=json!(sha);
+    r.check()?;fs::hard_link(path,out)?;Ok(report)
+}
+
 #[cfg(test)]mod tests{
     use super::*;
     #[test]fn stage_limits_and_overlap(){

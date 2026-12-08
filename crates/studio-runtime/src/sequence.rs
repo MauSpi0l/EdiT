@@ -140,26 +140,45 @@ pub fn render(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64)->Res
     if out.exists()||out.extension().and_then(|v|v.to_str())!=Some("mp4")||!(64..=32768).contains(&budget_mib){return Err(err("New MP4 and valid cache budget required"))}
     render_checked(journal,out,cache,r,budget_mib,None)
 }
-pub fn render_checked(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>)->Result<Value>{render_mode(journal,out,cache,r,budget_mib,expected,None)}
-pub fn render_hdr(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,cfg:&linear::hdr_delivery::Settings)->Result<Value>{render_mode(journal,out,cache,r,budget_mib,None,Some(cfg))}
-pub fn render_hdr_checked(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,cfg:&linear::hdr_delivery::Settings,expected:(u64,String))->Result<Value>{render_mode(journal,out,cache,r,budget_mib,Some(expected),Some(cfg))}
-fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>,hdr:Option<&linear::hdr_delivery::Settings>)->Result<Value>{
+pub fn render_checked(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>)->Result<Value>{render_mode(journal,out,cache,r,budget_mib,expected,None,None)}
+pub fn render_hdr(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,cfg:&linear::hdr_delivery::Settings)->Result<Value>{render_mode(journal,out,cache,r,budget_mib,None,Some(cfg),None)}
+pub fn render_hdr_checked(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,cfg:&linear::hdr_delivery::Settings,expected:(u64,String))->Result<Value>{render_mode(journal,out,cache,r,budget_mib,Some(expected),Some(cfg),None)}
+/// Opt-in SDR MP4 delivery using the real native graph; legacy export remains available.
+pub fn render_mixed(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,mix:&sequence_audio::Mix,blocks:&Path,block_budget_mib:u64)->Result<Value>{
+    render_mode(journal,out,cache,r,budget_mib,None,None,Some((mix,blocks,block_budget_mib)))
+}
+fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>,hdr:Option<&linear::hdr_delivery::Settings>,native:Option<(&sequence_audio::Mix,&Path,u64)>)->Result<Value>{
     if out.exists()||out.extension().and_then(|v|v.to_str())!=Some("mp4")||!(64..=32768).contains(&budget_mib){return Err(err("New MP4 and valid cache budget required"))}
     let p=prepare_mode(journal,r,hdr)?;
     if expected.is_some_and(|(rev,hash)|rev!=p.status.revision||hash!=p.status.document_sha256){return Err(err("Journal changed; reload before delivery"))}
+    let scratch=Temp::new(parent(out))?;let t=&scratch.0;
+    let mut native_report=None;
+    if let Some((mix,blocks,budget))=native{
+        let mut mix=mix.clone();
+        if mix.expected_revision.is_some_and(|v|v!=p.status.revision)||mix.expected_document_sha256.as_ref().is_some_and(|v|v!=&p.status.document_sha256){return Err(err("Stale native mix controls"))}
+        mix.expected_revision=Some(p.status.revision);mix.expected_document_sha256=Some(p.status.document_sha256.clone());
+        let rep=sequence_audio::render_cached(journal,&t.join("master.raw"),cache,0,p.frames*SPF,&mix,r,budget_mib,blocks,budget)?;
+        if rep["input_sha256"].as_str()!=Some(p.input_hash.as_str()){return Err(err("Native mix source identity differs from video"))}
+        native_report=Some(rep);
+    }
+    // The native mixer owns its cache lock only during audio preparation.
     let _lock=Lock::new(cache)?;
     let cache=fs::canonicalize(cache)?;
-    let scratch=Temp::new(parent(out))?;let t=&scratch.0;
     let (w,h)=(p.timeline.profile.width,p.timeline.profile.height);
     // Keep a single compositor and encoder for the entire authored timeline.
     if let Some(cfg)=hdr{connector::encode_hdr_timeline(&p.timeline,&p.style,p.frames,t,r,cfg)?;}else{connector::encode_timeline(&p.timeline,&p.style,p.original.assume_sdr,p.frames,t,r)?;}
     verify(r,&t.join("video.mp4"),p.frames,w,h)?;
     let samples=p.frames*SPF;
+    let mut hits=0usize;
+    let mut norm=if let Some(rep)=&native_report{
+        hits=rep["source_cache_hits"].as_u64().unwrap_or(0) as usize;
+        json!({"status":"native_mix_no_legacy_normalization"})
+    }else{
     let mut pcm=File::create(t.join("dialogue.raw"))?;
     pcm.set_len(samples*8)?; // zero-filled gaps, no unbounded RAM buffer
     let provider=key(&r.run(&env::var("DOUNO_FFMPEG").unwrap_or_else(|_|"ffmpeg".into()),&ss(&["-version"]),None)?.0)?;
     let noise_hash=if p.original.room_tone.is_empty(){String::new()}else{hash(Path::new(&p.original.room_tone))?};
-    let mut dly=None;let mut hits=0;
+    let mut dly=None;
     for (at,s) in &p.dialogue {
         r.check()?;
         let unit=Temp::new(t)?;
@@ -171,7 +190,8 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     }
     if pcm.metadata()?.len()!=samples*8{return Err(err("Dialogue timeline exceeds duration"))}
     drop(pcm);
-    let mut norm=audio_mix::master(&p.original,p.frames,t,r)?;
+    audio_mix::master(&p.original,p.frames,t,r)?};
+    if fs::metadata(t.join("master.raw"))?.len()!=samples*8{return Err(err("Master PCM length mismatch"))}
     r.ff(ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac","2","-i","master.raw","-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a","192k","-movflags","+faststart","final.mp4"]),Some(t),false)?;
     let finalp=t.join("final.mp4");
     let info=verify(r,&finalp,p.frames,w,h)?;
@@ -188,8 +208,13 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     if fingerprint(&p.original)?!=p.input_hash{return Err(err("Dependencies changed during delivery"))}
     let sha=hash(&finalp)?;
     let pcm_sha=hash(&t.join("master.raw"))?;
-    fs::hard_link(finalp,out)?;
-    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr}))
+    if let Some(rep)=&native_report{
+        if rep["mix"]["output_sha256"].as_str()!=Some(pcm_sha.as_str()){return Err(err("Native PCM master hash mismatch"))}
+        let current=commands::status(journal)?;
+        if current.revision!=p.status.revision||current.document_sha256!=p.status.document_sha256{return Err(err("Journal changed during native MP4 export"))}
+    }
+    r.check()?;fs::hard_link(finalp,out)?;
+    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"legacy_master"},"native_mix":native_report,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr}))
 }
 
 /// Prepare exactly the revision requested by the monitor; never display a newer revision under an old label.

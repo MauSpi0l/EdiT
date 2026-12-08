@@ -5,10 +5,13 @@ use douno_core::project_v2::{Role,Source};
 use eframe::egui::{self,Color32,RichText,Stroke,Vec2,Rect,Pos2};
 use std::{path::PathBuf,sync::{mpsc,atomic::Ordering},time::{Duration,SystemTime,UNIX_EPOCH}};
 const IRIS:Color32=Color32::from_rgb(166,160,244);
-enum Done { Open(PathBuf,View), Edited(View), Rendered(serde_json::Value) }
+enum Done { Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved }
+#[derive(Clone,Copy)]
+enum MixAction { Wav, Video, Save, Load }
 struct Drag { id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 pub struct Workspace {
  source:String,v2:String,journal:String,output:String,cache:PathBuf,
+ audio_output:String,mix_path:String,audio_start:u64,audio_end:u64,mix:studio::sequence_audio::Mix,mix_report:Option<serde_json::Value>,
  opened:Option<PathBuf>,view:Option<View>,selection:Option<String>,
  frame:u64,zoom:f32,snap:bool,destination:String,start:i64,end:i64,new_track:String,delta:i64,
  mode:preview::Mode,monitor:preview::Session,texture:Option<egui::TextureHandle>,waiting:bool,shown:Option<u64>,
@@ -18,7 +21,7 @@ impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
   Self{source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
-  output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),cache,opened:None,view:None,selection:None,frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
+  output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mix.json").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,cache,opened:None,view:None,selection:None,frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,monitor:preview::Session::new(),texture:None,waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
  fn task(&mut self,ctx:&egui::Context,f:impl FnOnce(Runner)->Result<Done>+Send+'static){
@@ -28,6 +31,8 @@ impl Workspace {
  }
  fn set_view(&mut self,v:View){
   self.frame=self.frame.min(v.document.sequence.frames.saturating_sub(1) as u64);
+  let total=v.document.sequence.frames.max(1) as u64;self.audio_start=self.audio_start.min(total-1);self.audio_end=self.audio_end.clamp(self.audio_start+1,total);
+  self.mix.tracks.retain(|id,_|v.document.sequence.tracks.iter().any(|t|&t.id==id&&matches!(t.role,Role::Dialogue|Role::Music)));self.mix.dialogue_envelopes.retain(|id,_|v.document.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id));self.mix_report=None;
   self.view=Some(v);let previous=self.selection.clone();self.selection=None;
   if let Some(id)=previous{self.select(id);}
  }
@@ -56,9 +61,12 @@ impl Workspace {
   if let Some(res)=self.work.as_ref().map(|r|r.try_recv()){
    match res{
     Ok(v)=>{self.work=None;match v{
-     Ok(Done::Open(path,v))=>{self.opened=Some(path);self.selection=None;self.frame=0;self.set_view(v);self.status="Journal abierto".into();self.request(ctx);}
+     Ok(Done::Open(path,v))=>{self.audio_start=0;self.audio_end=v.document.sequence.frames.max(1) as u64;self.mix=Default::default();self.audio_output=path.with_extension("sequence.wav").to_string_lossy().into_owned();self.mix_path=path.with_extension("mix.json").to_string_lossy().into_owned();self.opened=Some(path);self.selection=None;self.frame=0;self.set_view(v);self.status="Journal abierto".into();self.request(ctx);}
      Ok(Done::Edited(v))=>{self.set_view(v);self.status="Transacción persistida".into();self.request(ctx);}
-     Ok(Done::Rendered(v))=>{self.status=format!("Entrega rev {} · {} frames · SHA {}",v["revision"],v["frames"],v["sha256"]);self.request(ctx);}
+     Ok(Done::Rendered(v))=>{if v["audio_provider"]=="native_range_graph"{self.mix_report=Some(v["native_mix"].clone());}self.status=format!("Entrega rev {} · {} frames · SHA {}",v["revision"],v["frames"],v["sha256"]);self.request(ctx);}
+     Ok(Done::AudioExported(v))=>{self.status=format!("WAV exportado · revisión {} · {} muestras",v["revision"],v["mix"]["frames"]);self.mix_report=Some(v);self.request(ctx);}
+     Ok(Done::MixLoaded(m))=>{self.mix=m;self.mix_report=None;self.status="Perfil de mezcla cargado".into();self.request(ctx);}
+     Ok(Done::MixSaved)=>{self.status="Perfil de mezcla guardado".into();self.request(ctx);}
      Err(e)=>self.status=e.to_string(),
     }}
     Err(mpsc::TryRecvError::Disconnected)=>{self.work=None;self.status="Worker detenido".into();}
@@ -81,9 +89,77 @@ impl Workspace {
   let source=PathBuf::from(&self.source);let v2=PathBuf::from(&self.v2);let j=PathBuf::from(&self.journal);
   self.task(ctx,move|r|{if r.cancel.load(Ordering::Relaxed){return Err("Cancelled".into())}if create{studio::migration::migrate(&source,&v2)?;commands::init(&v2,&j)?;}let j=std::fs::canonicalize(j)?;let v=commands::view(&j)?;Ok(Done::Open(j,v))});
  }
+ fn export_mix(&mut self,ctx:&egui::Context,video:bool){
+  let (Some(j),Some(v))=(&self.opened,&self.view) else{return};
+  let mut mix=self.mix.clone();mix.expected_revision=Some(v.status.revision);mix.expected_document_sha256=Some(v.status.document_sha256.clone());
+  let j=j.clone();let cache=self.cache.clone();let blocks=cache.with_extension("mix-blocks");
+  if video{
+   let out=PathBuf::from(&self.output);
+   self.task(ctx,move|r|Ok(Done::Rendered(studio::sequence::render_mixed(&j,&out,&cache,&r,2048,&mix,&blocks,256)?)));
+  }else{
+   let total=v.document.sequence.frames.max(1) as u64;let start=self.audio_start.min(total-1);let end=self.audio_end.clamp(start+1,total);
+   let out=PathBuf::from(&self.audio_output);
+   self.task(ctx,move|r|Ok(Done::AudioExported(studio::sequence_audio::render_wav(&j,&out,&cache,start*1600,(end-start)*1600,&mix,&r,2048,&blocks,256)?)));
+  }
+ }
+ fn mixer(&mut self,ui:&mut egui::Ui,busy:bool)->Option<MixAction>{
+  let Some(v)=&self.view else{return None};
+  let total=v.document.sequence.frames.max(1) as u64;
+  let ids:Vec<_>=v.document.sequence.tracks.iter().filter(|t|matches!(t.role,Role::Dialogue|Role::Music)).map(|t|(t.id.clone(),t.role==Role::Music)).collect();
+  let linked=self.selection.as_ref().and_then(|id|v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|&i.id==id))
+    .and_then(|item|item.linked_group.as_ref()).and_then(|group|v.document.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).find(|i|i.linked_group.as_ref()==Some(group))).map(|i|i.id.clone());
+  let mut action=None;
+  ui.collapsing("Mezclador nativo",|ui|{
+   ui.add_enabled_ui(!busy,|ui|{
+    if ui.button("Restablecer mezcla").clicked(){self.mix=Default::default();self.mix_report=None;}
+    ui.add(egui::Slider::new(&mut self.mix.master_gain,0.0..=2.0).text("Master"));
+    ui.add(egui::Slider::new(&mut self.mix.dialogue_bus_gain,0.0..=2.0).text("Bus diálogo"));
+    let default_music=v.document.settings["music_gain"].as_f64().unwrap_or(0.22);
+    let mut music=self.mix.music_bus_gain.unwrap_or(default_music);
+    if ui.add(egui::Slider::new(&mut music,0.0..=2.0).text("Bus música")).changed(){self.mix.music_bus_gain=Some(music);}
+    for (id,is_music) in &ids{
+     ui.separator();ui.label(RichText::new(format!("{} · {}",id,if *is_music{"Música"}else{"Diálogo"})).strong());
+     let t=self.mix.tracks.entry(id.clone()).or_default();
+     ui.add(egui::Slider::new(&mut t.gain,0.0..=2.0).text("Ganancia"));
+     ui.add(egui::Slider::new(&mut t.balance,-1.0..=1.0).text("Balance"));
+     ui.horizontal(|ui|{ui.checkbox(&mut t.mute,"Mute");ui.checkbox(&mut t.solo,"Solo");});
+    }
+    if let Some(id)=&linked{
+     ui.separator();ui.label("Ganancia del diálogo vinculado");
+     let e=self.mix.dialogue_envelopes.entry(id.clone()).or_insert(studio::sequence_audio::Envelope{start:1.,end:1.});
+     ui.add(egui::Slider::new(&mut e.start,0.0..=2.0).text("Inicio"));
+     ui.add(egui::Slider::new(&mut e.end,0.0..=2.0).text("Final"));
+     ui.small("Interpolación lineal durante el clip.");
+    }
+    ui.separator();ui.label("Perfil de mezcla JSON");
+    ui.text_edit_singleline(&mut self.mix_path);
+    ui.horizontal(|ui|{if ui.button("Guardar nuevo").clicked(){action=Some(MixAction::Save);}if ui.button("Cargar").clicked(){action=Some(MixAction::Load);}});
+    ui.separator();ui.label("Exportación WAV · rango en cuadros");
+    ui.horizontal(|ui|{if ui.button("Desde cursor").clicked(){self.audio_start=self.frame.min(total-1);self.audio_end=self.audio_end.max(self.audio_start+1);}if ui.button("Todo").clicked(){self.audio_start=0;self.audio_end=total;}});
+    ui.add(egui::DragValue::new(&mut self.audio_start).range(0..=total-1).prefix("Inicio "));
+    self.audio_end=self.audio_end.clamp(self.audio_start+1,total);
+    ui.add(egui::DragValue::new(&mut self.audio_end).range(self.audio_start+1..=total).prefix("Fin "));
+    ui.text_edit_singleline(&mut self.audio_output);
+    if ui.button("Exportar WAV 32-bit").clicked(){action=Some(MixAction::Wav);}
+    if ui.button("Exportar MP4 con esta mezcla").clicked(){action=Some(MixAction::Video);}
+    ui.small("MP4 usa la ruta indicada en Entrega. Mezcla nativa sin normalización LUFS, ducking ni fade de música del máster anterior.");
+   });
+   if let Some(r)=&self.mix_report{
+    ui.separator();ui.label(format!("Última entrega de mezcla · rev {}",r["revision"]));
+    let m=&r["mix"];ui.label(format!("Peak {:.3} · RMS {:.3}",m["peak"].as_f64().unwrap_or(0.),m["rms"].as_f64().unwrap_or(0.)));
+    ui.small(format!("Clipping: {} · caché: {} aciertos / {} fallos",m["clipped_samples"],m["block_cache"]["hits"],m["block_cache"]["misses"]));
+    if let Some(meters)=m["track_meters"].as_array(){for meter in meters{
+      let id=meter["id"].as_str().unwrap_or("");let label=r["track_map"].as_array().and_then(|a|a.iter().find(|v|v["graph_id"].as_str()==Some(id))).and_then(|v|v["journal_track"].as_str()).unwrap_or(id);
+      let peak=meter["peak"].as_f64().unwrap_or(0.);ui.add(egui::ProgressBar::new(peak.clamp(0.,1.)as f32).text(format!("{label} · {:.3}",peak)));
+    }}
+    ui.small("Medidores de la última exportación, no monitor en vivo.");
+   }
+  });
+  action
+ }
  pub fn update(&mut self,ctx:&egui::Context)->bool{
   self.poll(ctx);let busy=self.work.is_some();let mut back=false;
-  let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;
+  let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
   egui::TopBottomPanel::top("v2-header").show(ctx,|ui|ui.horizontal(|ui|{
    ui.label(RichText::new("douno").small());ui.heading("BY MAUCHRYS");ui.separator();ui.label(RichText::new("SEQUENCE STUDIO").color(IRIS));
    if ui.add_enabled(!busy,egui::Button::new("Volver a Compatible")).clicked(){back=true;}
@@ -145,6 +221,7 @@ impl Workspace {
      });
     }
    }else{ui.label("Selecciona un clip de video.");}
+   ui.separator();mix_action=self.mixer(ui,busy);
    ui.separator();ui.label("Mover: arrastra un clip a otra pista o posición. Recortar: usa inicio/fin. Los cambios son transacciones y se rechazan si se solapan o rompen un grupo.");
   });});
   egui::CentralPanel::default().show(ctx,|ui|{
@@ -249,6 +326,7 @@ impl Workspace {
    if reload{if let Some(dir)=self.opened.clone(){self.task(ctx,move|_|Ok(Done::Edited(commands::view(&dir)?)));}}
    else if let Some(a)=action{self.edit(ctx,a);}
    else if render{if let (Some(j),Some(v))=(&self.opened,&self.view){let j=j.clone();let expected=(v.status.revision,v.status.document_sha256.clone());let out=PathBuf::from(&self.output);let cache=self.cache.clone();self.task(ctx,move|r|Ok(Done::Rendered(studio::sequence::render_checked(&j,&out,&cache,&r,2048,Some(expected))?)));}}
+   else if let Some(m)=mix_action{match m{MixAction::Wav=>self.export_mix(ctx,false),MixAction::Video=>self.export_mix(ctx,true),MixAction::Save|MixAction::Load=>{if let Some(j)=self.opened.clone(){let path=PathBuf::from(&self.mix_path);let mix=self.mix.clone();self.task(ctx,move|r|{r.check()?;match m{MixAction::Save=>{studio::sequence_audio::save_profile(&j,&path,&mix)?;Ok(Done::MixSaved)},MixAction::Load=>Ok(Done::MixLoaded(studio::sequence_audio::load_profile(&j,&path)?)),_=>unreachable!()}});}}}}
    else if seek{self.request(ctx);}
   }
   back&&!busy

@@ -2,7 +2,16 @@ use douno_studio::{audio_graph,Runner};
 use std::{fs,path::PathBuf,process::Command,time::{SystemTime,UNIX_EPOCH}};
 use sha2::{Digest,Sha256};use serde_json::json;
 struct Scratch(PathBuf);impl Drop for Scratch{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
-fn scratch()->Scratch{let p=std::env::temp_dir().join(format!("douno-block-cache-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&p).unwrap();Scratch(p)}
+fn scratch()->Scratch{
+    static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+    let now=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    for _ in 0..64{
+        let n=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        let p=std::env::temp_dir().join(format!("douno-block-cache-{}-{now}-{n}",std::process::id()));
+        match fs::create_dir(&p){Ok(())=>return Scratch(p),Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>continue,Err(e)=>panic!("create scratch: {e}")}
+    }
+    panic!("could not allocate unique scratch directory")
+}
 #[test]
 fn selective_edit_reuses_unaffected_blocks_and_rejects_corruption(){
     let p=scratch();let root=&p.0;let cache=root.join("blocks");

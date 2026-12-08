@@ -34,3 +34,6 @@ New audio-only V2 journal adapter, per-track gain/balance/mute/solo, dialogue en
 
 ## PR-011 C candidate
 A/B passed 4/4 and merged. Optional native mix block cache integrated into graph and journal export. Reuses unchanged exact blocks across revisions/clip gain edits, with checksum and bounded storage. No broader mastering or device capability; maintain audio 2/4, total 17/40 (42.5% Premiere reference), 17/29 (58.6% FilmCraft estimate). No dependency changes: 15 internal, 8 direct external, 401/416 external lock entries. No third-party implementation imported. Cache hit ratios and timings must be measured, not extrapolated from block counts.
+
+## PR-011 D candidate — user-facing mixer and delivery
+C R2 accepted 4/4. New actual native graph WAV and SDR MP4 delivery; Studio controls wired to both. Candidate score unchanged 17/40 (42.5%) until exact CI accepts, then evaluate audio and export scope with rubric; no physical preview, persisted automation, LUFS/ducking in graph or broad interchange. 15 internal crates, 8 direct external, 401/416 external lock entries; no new external dependency or source imported. No measured performance claim.
