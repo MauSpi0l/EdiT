@@ -2,7 +2,7 @@ name: LUMA frontend CI
 on:
   push:
     branches: ['feature/**','integration/**','development/**']
-    paths: ['frontend/luma/**','.github/workflows/luma-ci.yml','scripts/**','crates/**','Cargo.toml','Cargo.lock','.github/workflows/professional-ci.yml']
+    paths: ['frontend/luma/**','.github/workflows/luma-ci.yml','scripts/**','crates/**','Cargo.toml','Cargo.lock','docs/LUMA-PIPELINE-LEDGER.md','.github/workflows/professional-ci.yml']
   pull_request:
     paths: ['frontend/luma/**','.github/workflows/luma-ci.yml']
   workflow_dispatch:
