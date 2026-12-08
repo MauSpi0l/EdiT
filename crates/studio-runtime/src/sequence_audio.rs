@@ -34,6 +34,21 @@ pub fn read_mix(path:&Path)->Result<Mix>{
     if b.len() as u64>LIMIT{return Err(err("Mix controls too large"))}
     Ok(serde_json::from_slice(&b)?)
 }
+/// Load a mix profile and verify its controls against the current journal.
+pub fn load_profile(journal:&Path,path:&Path)->Result<Mix>{
+    let mix=read_mix(path)?;
+    let (doc,original,status)=commands::render_snapshot(journal)?;
+    check_mix(&mix,&doc.sequence,&status,original.music_gain)?;
+    Ok(mix)
+}
+/// Save a reusable profile, never overwrite an existing file. Revision pins are
+/// validated now and removed from the saved copy; exports pin them again.
+pub fn save_profile(journal:&Path,path:&Path,mix:&Mix)->Result<()>{
+    let (doc,original,status)=commands::render_snapshot(journal)?;
+    check_mix(mix,&doc.sequence,&status,original.music_gain)?;
+    let mut saved=mix.clone();saved.expected_revision=None;saved.expected_document_sha256=None;
+    save_new(path,&saved)
+}
 fn gain(v:f64)->bool{v.is_finite()&&(0.0..=4.0).contains(&v)}
 fn check_mix(m:&Mix,seq:&douno_core::project_v2::Sequence,status:&commands::Status,music_gain:f64)->Result<()>{
     if m.expected_revision.is_some_and(|x|x!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|x|x!=&status.document_sha256){return Err(err("Stale mix controls"))}

@@ -106,6 +106,10 @@ fn authored_sequence_roundtrip() {
  assert_eq!(xrep["mix"]["block_cache"]["misses"],2);assert_eq!(yrep["mix"]["block_cache"]["hits"],2);
  assert_eq!(fs::read(x).unwrap(),fs::read(&a).unwrap());assert_eq!(fs::read(y).unwrap(),fs::read(&a).unwrap());
  // Actual delivery paths, not only standalone diagnostics.
+ let profile=dir.join("native-mix.json");sequence_audio::save_profile(&j,&profile,&mix).unwrap();
+ let loaded=sequence_audio::load_profile(&j,&profile).unwrap();assert!(loaded.expected_revision.is_none());assert!(loaded.tracks["A2"].mute);
+ assert!(sequence_audio::save_profile(&j,&profile,&mix).is_err());
+ let mut invalid_mix=loaded.clone();invalid_mix.tracks.insert("unknown".into(),Default::default());assert!(sequence_audio::save_profile(&j,&dir.join("invalid-mix.json"),&invalid_mix).is_err());
  let wav=dir.join("sequence-native.wav");let wr=sequence_audio::render_wav(&j,&wav,&dir.join("cache"),16000,3200,&mix,&r,128,&blocks,4).unwrap();
  let wb=fs::read(&wav).unwrap();assert_eq!(&wb[..4],b"RIFF");assert_eq!(&wb[8..12],b"WAVE");assert_eq!(&wb[36..40],b"fact");assert_eq!(&wb[48..52],b"data");
  assert_eq!(&wb[56..],fs::read(&a).unwrap().as_slice());assert_eq!(wr["file_sha256"],hash(&wav).unwrap());assert_eq!(wr["mix"]["block_cache"]["hits"],2);
