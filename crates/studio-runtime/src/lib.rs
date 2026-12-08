@@ -11,6 +11,7 @@ pub mod migration;
 pub mod commands;
 pub mod sequence;
 pub mod automation;
+pub mod agent_contract;
 pub mod preview;
 pub mod audio_mix;
 pub mod audio_graph;
