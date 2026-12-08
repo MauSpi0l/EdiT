@@ -114,6 +114,16 @@ jobs:
             hdr_execution = 'not tested'
           }
           $receipt | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 BUILD-RECEIPT.json
+      - name: Portable install acceptance (no GUI launch)
+        run: |
+          $receipt = Get-Content BUILD-RECEIPT.json -Raw | ConvertFrom-Json
+          $root = Join-Path $env:RUNNER_TEMP ('studio-install-' + [Guid]::NewGuid().ToString('N'))
+          $dest = & ./scripts/Install-Studio.ps1 -ExpectedCommit $receipt.source_commit -ExpectedExecutableSha256 $receipt.executable_sha256 -BundleRoot $PWD.Path -InstallRoot $root -Ffmpeg $env:DOUNO_FFMPEG -Ffprobe $env:DOUNO_FFPROBE
+          if ((Get-FileHash (Join-Path $dest 'douno-studio.exe') -Algorithm SHA256).Hash -ne $receipt.executable_sha256) { throw 'Installed hash mismatch' }
+          $rejected = $false
+          try { & ./scripts/Install-Studio.ps1 -ExpectedCommit $receipt.source_commit -ExpectedExecutableSha256 ('0' * 64) -BundleRoot $PWD.Path -InstallRoot $root -Ffmpeg $env:DOUNO_FFMPEG -Ffprobe $env:DOUNO_FFPROBE } catch { $rejected = $true }
+          if (-not $rejected) { throw 'Wrong hash was accepted' }
+          Remove-Item -LiteralPath $root -Recurse -Force
       - uses: actions/upload-artifact@v4
         with:
           name: native-studio-windows-x64
@@ -123,6 +133,12 @@ jobs:
             BUILD-RECEIPT.json
             LICENSE-INVENTORY.json
             Cargo.lock
+            LICENSE-MIT
+            LICENSE-APACHE
+            THIRD_PARTY.md
+            docs/INSTALL-WINDOWS.md
+            scripts/Install-Studio.ps1
+            scripts/Launch-Studio.ps1
   optional-compile:
     name: GPU and audio feature compilation only
     runs-on: windows-latest

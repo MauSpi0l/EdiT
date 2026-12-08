@@ -75,6 +75,18 @@ impl Chain{
         s.validate()?;
         Ok(Self{settings:s.clone(),filters:[s.highpass_hz.map_or_else(Biquad::identity,Biquad::highpass),Biquad::peak(s.bands[0]),Biquad::peak(s.bands[1]),Biquad::peak(s.bands[2])],comp_gain_db:0.,limit_gain:1.,attack:smoothing(s.compressor.attack_ms),release:smoothing(s.compressor.release_ms),limit_release:smoothing(s.limiter.release_ms),ceiling:amp(s.limiter.ceiling_db),makeup:amp(s.compressor.makeup_db)})
     }
+    /// Exact IEEE state bits; coefficients are reconstructed from validated settings.
+    pub(crate) fn snapshot(&self)->[u64;18]{
+        let mut bits=[0u64;18];let mut n=0;
+        for f in &self.filters{for channel in &f.z{for v in channel{bits[n]=v.to_bits();n+=1;}}}
+        bits[16]=self.comp_gain_db.to_bits();bits[17]=self.limit_gain.to_bits();bits
+    }
+    pub(crate) fn restore(&mut self,bits:[u64;18])->Result<()>{
+        let v=bits.map(f64::from_bits);
+        if v.iter().any(|x|!x.is_finite()||x.abs()>1e15)||!(-1000.0..=0.).contains(&v[16])||!(0.0..=1.).contains(&v[17]){return Err(err("Invalid DSP checkpoint state"))}
+        let mut n=0;for f in &mut self.filters{for channel in &mut f.z{for z in channel{*z=v[n];n+=1;}}}
+        self.comp_gain_db=v[16];self.limit_gain=v[17];Ok(())
+    }
     /// Shared gain for both channels preserves their relative balance.
     /// Limiter has instantaneous downward gain and smoothed recovery; bounds
     /// sample peaks, not reconstructed intersample/true peaks or AAC output.

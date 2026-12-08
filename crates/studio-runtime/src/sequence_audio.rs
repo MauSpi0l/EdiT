@@ -164,13 +164,20 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     if music_items!=usize::from(music_id.is_some()){return Err(err("Music loop differs from verified original"))}
     if manifest.tracks.is_empty(){manifest.tracks.push(audio_graph::Track{id:"silence".into(),bus:"dialogue".into(),gain:1.,balance:0.,mute:false,solo:false,clips:vec![]});}
     let mp=dir.join("graph.json");save_new(&mp,&manifest)?;
-    let pcm=dir.join("result.raw");let receipt=if mix.dsp.active(){audio_graph::render_dsp(&mp,&pcm,start,count,r,&mix.dsp)?}else if let Some((path,budget))=blocks{audio_graph::render_cached(&mp,&pcm,start,count,r,path,budget)?}else{audio_graph::render(&mp,&pcm,start,count,r)?};
+    let pcm=dir.join("result.raw");let receipt=if mix.dsp.active(){
+        if let Some((path,_))=blocks{
+            let mut name=path.as_os_str().to_os_string();name.push(".dsp-state");let state=PathBuf::from(name);
+            fs::create_dir_all(&state)?;let state=fs::canonicalize(state)?;
+            if state.starts_with(&cache)||cache.starts_with(&state)||state.starts_with(path)||path.starts_with(&state){return Err(err("DSP state cache must be separate"))}
+            audio_graph::render_dsp_checkpointed(&mp,&pcm,start,count,r,&mix.dsp,&state)?
+        }else{audio_graph::render_dsp(&mp,&pcm,start,count,r,&mix.dsp)?}
+    }else if let Some((path,budget))=blocks{audio_graph::render_cached(&mp,&pcm,start,count,r,path,budget)?}else{audio_graph::render(&mp,&pcm,start,count,r)?};
     r.check()?;
     if fingerprint(&original)?!=input{return Err(err("Sequence dependencies changed during audio export"))}
     let current=commands::status(journal)?;
     if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audio export"))}
     let controls_sha256=key(mix)?;
-    let result=json!({"provider":"journal_v2_native_range_audio","revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.dsp.active(){Some("stateful_dsp_requires_history")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
+    let result=json!({"provider":"journal_v2_native_range_audio","revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.dsp.active(){Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
     r.check()?;fs::hard_link(pcm,out)?;Ok(result)
 }
 

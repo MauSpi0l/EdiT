@@ -40,3 +40,9 @@ C R2 accepted 4/4. New actual native graph WAV and SDR MP4 delivery; Studio cont
 
 ## PR-011 E candidate — actual DSP delivery
 Master EQ, compressor, limiter, GUI/profile integration and WAV/MP4 processing are candidate capabilities. Maintain validated baseline 17/40 (42.5%), 17/29 (58.6% FilmCraft estimate) pending D/E gates; proposed audio domain 3/4 if real delivery and controls pass, corresponding 18/40=45% if other scores unchanged. No measured performance or parity claim. 15 internal crates, 8 external direct, 401/416 external lock entries; no new dependency or upstream implementation imported. Stateful DSP disables final mix cache until checkpoint design is accepted.
+
+## PR-011 F candidate
+Local spectral analysis, evidence-bounded recommendations, real matched comparison, explicit UI approval and persistent DSP prefix recovery. No additional score until predecessor and candidate CI plus user workflow acceptance. 17/40 accepted baseline at creation, 18/40 conditional DSP goal; 15 internal crates, 8 direct external, 401/416 external lock entries unchanged. No external implementation imported. No quality or speed superiority claim.
+
+## Accepted D R3 / E R2
+Both four-job workflows succeeded and PRs #16/#17 merged with trees identical to tested heads. Audio 3/4, total 18/40 (45%), 18/29 (62.1% of estimated FilmCraft index). F4 is not accepted: E0382 in checkpoint integration test on both OS. No score change for F until accepted; no physical or subjective performance evidence.

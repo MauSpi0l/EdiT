@@ -24,7 +24,7 @@ pub struct Clip{pub path:PathBuf,pub sha256:String,pub at:u64,pub source_start:u
 #[derive(Serialize,Debug)]
 pub struct Meter{pub id:String,pub peak:f64,pub rms:f64}
 #[derive(Serialize,Debug)]
-pub struct Receipt{pub dsp:Option<super::audio_dsp::Report>,pub block_cache:Option<super::AudioBlockCacheStats>,pub provider:&'static str,pub manifest_sha256:String,pub output_sha256:String,pub start:u64,pub frames:u64,pub sample_rate:u32,pub channels:u32,pub tracks:usize,pub buses:usize,pub unique_sources:usize,pub peak:f64,pub rms:f64,pub clipped_samples:u64,pub track_meters:Vec<Meter>,pub bus_meters:Vec<Meter>,pub hardware_tested:bool}
+pub struct Receipt{pub dsp_checkpoints:Option<super::DspCheckpointStats>,pub dsp:Option<super::audio_dsp::Report>,pub block_cache:Option<super::AudioBlockCacheStats>,pub provider:&'static str,pub manifest_sha256:String,pub output_sha256:String,pub start:u64,pub frames:u64,pub sample_rate:u32,pub channels:u32,pub tracks:usize,pub buses:usize,pub unique_sources:usize,pub peak:f64,pub rms:f64,pub clipped_samples:u64,pub track_meters:Vec<Meter>,pub bus_meters:Vec<Meter>,pub hardware_tested:bool}
 struct SourceFile{file:File,bytes:u64,expected:String,path:PathBuf}
 fn gain(x:f64)->bool{x.is_finite()&&(0.0..=4.0).contains(&x)}
 fn identifier(x:&str)->bool{!x.is_empty()&&x.len()<=64&&x.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')}
@@ -72,10 +72,10 @@ fn combine(dst:&mut [(f64,f64)],src:&[(f64,f64)]){
 /// Explicit range render. Does not mutate existing masters or maintain a cache.
 /// Source inputs are local, predecoded stereo f32le PCM; relative paths resolve
 /// to the manifest directory and canonicalized sources must remain inside it.
-pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Receipt>{render_impl(manifest,out,start,count,r,None,None)}
+pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Receipt>{render_impl(manifest,out,start,count,r,None,None,None)}
 pub fn render_dsp(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,settings:&super::audio_dsp::Settings)->Result<Receipt>{
     settings.validate()?;if !settings.active(){return render(manifest,out,start,count,r)}
-    render_impl(manifest,out,start,count,r,None,Some(settings))
+    render_impl(manifest,out,start,count,r,None,Some(settings),None)
 }
 pub fn render_cached(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,cache:&Path,budget_mib:u64)->Result<Receipt>{
     r.check()?;
@@ -84,9 +84,17 @@ pub fn render_cached(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,cach
     if cache.contains(&fs::canonicalize(manifest)?){return Err(err("Manifest must be outside the mix cache"))}
     fs::create_dir_all(parent(out))?;
     if cache.contains(&fs::canonicalize(parent(out))?){return Err(err("Output must be outside the mix cache"))}
-    render_impl(manifest,out,start,count,r,Some(&mut cache),None)
+    render_impl(manifest,out,start,count,r,Some(&mut cache),None,None)
 }
-fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:Option<&mut super::audio_block_cache::Cache>,settings:Option<&super::audio_dsp::Settings>)->Result<Receipt>{
+pub fn render_dsp_checkpointed(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,settings:&super::audio_dsp::Settings,root:&Path)->Result<Receipt>{
+    settings.validate()?;if !settings.active(){return render(manifest,out,start,count,r)}
+    r.check()?;if out.exists(){return Err(err("Audio graph output already exists"))}
+    let mut states=super::dsp_checkpoint::Cache::open(root)?;
+    fs::create_dir_all(parent(out))?;
+    if states.contains(&fs::canonicalize(manifest)?)||states.contains(&fs::canonicalize(parent(out))?){return Err(err("Manifest/output inside DSP checkpoint cache"))}
+    render_impl(manifest,out,start,count,r,None,Some(settings),Some(&mut states))
+}
+fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:Option<&mut super::audio_block_cache::Cache>,settings:Option<&super::audio_dsp::Settings>,mut checkpoints:Option<&mut super::dsp_checkpoint::Cache>)->Result<Receipt>{
     let mut dsp=settings.map(super::audio_dsp::Chain::new).transpose()?;
     let mut dsp_report=super::audio_dsp::Report::default();
     if out.exists(){return Err(err("Audio graph output already exists"))}
@@ -102,7 +110,7 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
             r.check()?;
             if c.path.is_absolute(){return Err(err("PCM path must be relative to manifest"))}
             let path=fs::canonicalize(root.join(&c.path))?;
-            if cache.as_deref().is_some_and(|c|c.contains(&path)){return Err(err("PCM source must be outside the mix cache"))}
+            if cache.as_deref().is_some_and(|c|c.contains(&path))||checkpoints.as_deref().is_some_and(|c|c.contains(&path)){return Err(err("PCM source must be outside the mix cache"))}
             if !path.starts_with(&root)||!fs::metadata(&path)?.is_file(){return Err(err("PCM path outside graph directory or not a regular file"))}
             let index=if let Some(&i)=paths.get(&path){i}else{
                 let file=File::open(&path)?;let meta=file.metadata()?;let n=meta.len();
@@ -126,6 +134,21 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
     let mut buses=vec![vec![[0f64;2];block_size];m.buses.len()];let mut track=vec![[0f64;2];block_size];let mut raw=vec![0u8;block_size*8];let mut encoded=vec![0u8;block_size*8];
     let mut track_stats=vec![(0f64,0f64);m.tracks.len()];let mut bus_stats=vec![(0f64,0f64);m.buses.len()];
     let mut hash=Sha256::new();let mut peak=0f64;let mut sum=0f64;let mut clipped=0u64;let end=start+count;let mut at=if dsp.is_some(){0}else{start};
+    // Canonical prefix boundaries are independent of the requested output range.
+    // A late edit preserves earlier keys; an early edit invalidates the suffix.
+    let mut prefix=Vec::<(u64,String)>::new();
+    if let (Some(c),Some(chain),Some(s))=(checkpoints.as_deref_mut(),dsp.as_mut(),settings){
+        let mut k=super::dsp_checkpoint::initial(s)?;
+        let step=super::dsp_checkpoint::STEP;
+        let mut pos=0;
+        while pos+step<=end{
+            r.check()?;let b=block_key(&m,pos,step as usize,solo,&bus_idx)?;
+            k=key(&(&k,b))?;pos+=step;prefix.push((pos,k.clone()));
+        }
+        for (pos,k) in prefix.iter().rev().filter(|(p,_)|*p<=start){
+            r.check()?;if c.restore(k,chain){at=*pos;c.stats.restored_frames=*pos;break}
+        }
+    }
     while at<end{
         r.check()?;let boundary=if at<start{start}else{end};let n=(boundary-at).min(block_size as u64-at%block_size as u64)as usize;let block_end=at+n as u64;
         let measure=at>=start;
@@ -167,6 +190,9 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
                 let offset=i*8+ch*4;encoded[offset..offset+4].copy_from_slice(&output.to_le_bytes());
             }
         }
+        if let (Some(c),Some(chain))=(checkpoints.as_deref_mut(),dsp.as_ref()){
+            if let Ok(i)=prefix.binary_search_by_key(&block_end,|v|v.0){c.stage(&prefix[i].1,chain);}
+        }
         if !measure{at=block_end;continue;}
         if let (Some(c),Some(k))=(cache.as_deref_mut(),k.as_deref()){
             r.check()?;
@@ -190,7 +216,9 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
     r.check()?;if fs::metadata(&target)?.len()!=count*8{return Err(err("Graph output length mismatch"))}
     if let Some(c)=cache.as_deref_mut(){r.check()?;c.commit()?;}
     let block_cache=cache.map(|c|std::mem::take(&mut c.stats));
-    let receipt=Receipt{dsp:dsp.map(|_|dsp_report),block_cache,provider:"native_pcm_range_graph_v1",manifest_sha256:format!("{:x}",Sha256::digest(&bytes)),output_sha256:format!("{:x}",hash.finalize()),start,frames:count,sample_rate:48000,channels:2,tracks:m.tracks.len(),buses:m.buses.len(),unique_sources:sources.len(),peak,rms:(sum/(count*2)as f64).sqrt(),clipped_samples:clipped,track_meters:m.tracks.iter().zip(track_stats).map(|(t,(peak,sum))|Meter{id:t.id.clone(),peak,rms:(sum/(count*2)as f64).sqrt()}).collect(),bus_meters:m.buses.iter().zip(bus_stats).map(|(b,(peak,sum))|Meter{id:b.id.clone(),peak,rms:(sum/(count*2)as f64).sqrt()}).collect(),hardware_tested:false};
+    if let Some(c)=checkpoints.as_deref_mut(){c.commit(r)?;}
+    let dsp_checkpoints=checkpoints.map(|c|std::mem::take(&mut c.stats));
+    let receipt=Receipt{dsp_checkpoints,dsp:dsp.map(|_|dsp_report),block_cache,provider:"native_pcm_range_graph_v1",manifest_sha256:format!("{:x}",Sha256::digest(&bytes)),output_sha256:format!("{:x}",hash.finalize()),start,frames:count,sample_rate:48000,channels:2,tracks:m.tracks.len(),buses:m.buses.len(),unique_sources:sources.len(),peak,rms:(sum/(count*2)as f64).sqrt(),clipped_samples:clipped,track_meters:m.tracks.iter().zip(track_stats).map(|(t,(peak,sum))|Meter{id:t.id.clone(),peak,rms:(sum/(count*2)as f64).sqrt()}).collect(),bus_meters:m.buses.iter().zip(bus_stats).map(|(b,(peak,sum))|Meter{id:b.id.clone(),peak,rms:(sum/(count*2)as f64).sqrt()}).collect(),hardware_tested:false};
     fs::hard_link(target,out)?;Ok(receipt)
 }
 #[cfg(test)]mod tests{
