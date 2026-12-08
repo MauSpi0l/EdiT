@@ -82,3 +82,54 @@ fn move_red()->Action {Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()}
  for prefix in ["v:","a:"]{let i=after.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==format!("{}{}",prefix,&RED[2..])).unwrap();assert_eq!(i.timeline.end_exclusive.ticks,end-1);assert_eq!(i.source_range.start.ticks,old_src);assert_eq!(i.source_range.end_exclusive.ticks,old_src+(end-1)*1600);}
  f.request(1,"undo-trim",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,initial.document);
 }
+
+const GREEN:&str="v:605b595a3206b2286a79cca7";
+fn edit_op(f:&Fixture,rev:u64,name:&str,op:Edit)->douno_studio::Result<commands::Receipt>{f.request(rev,name,Action::Edit{ops:vec![op]})}
+fn item(d:&migration::Document,id:&str)->douno_core::project_v2::Item{d.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==id).unwrap().clone()}
+#[test] fn split_linked_and_graphics_protected(){
+ let f=Fixture::new();let initial=commands::view(&f.journal()).unwrap();
+ assert!(edit_op(&f,0,"cross",Edit::SplitVideo{id:RED.into(),at_frame:50,new_id:"v:part".into()}).is_err());
+ assert_eq!(f.status().revision,0);
+ edit_op(&f,0,"split",Edit::SplitVideo{id:RED.into(),at_frame:140,new_id:"v:part".into()}).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;
+ assert_eq!(item(&d,RED).timeline.end_exclusive.ticks,140);
+ let right=item(&d,"v:part");let audio=item(&d,"a:v:part");assert_eq!(right.timeline,audio.timeline);assert_eq!(right.source_range,audio.source_range);assert_eq!(right.linked_group,audio.linked_group);
+ assert_eq!(right.source_range.start.ticks,224000);assert_eq!(right.timeline.end_exclusive.ticks,150);
+ assert_eq!(d.sequence.compositions,initial.document.sequence.compositions);
+ f.request(1,"undo",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,initial.document);
+ f.request(2,"redo",Action::Redo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,d);
+}
+#[test] fn slip_preserves_timeline_and_bounds(){
+ let f=Fixture::new();let initial=commands::view(&f.journal()).unwrap().document;
+ assert!(edit_op(&f,0,"bad",Edit::SlipVideo{id:RED.into(),delta_frames:-1}).is_err());
+ edit_op(&f,0,"slip",Edit::SlipVideo{id:RED.into(),delta_frames:3}).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;let a=item(&d,RED);let b=item(&initial,RED);
+ assert_eq!(a.timeline,b.timeline);assert_eq!(a.source_range.start.ticks,b.source_range.start.ticks+4800);
+ assert_eq!(item(&d,&format!("a:{}", &RED[2..])).source_range,a.source_range);
+ assert_eq!(d.sequence.compositions,initial.sequence.compositions);
+}
+#[test] fn roll_and_slide_atomic(){
+ let f=Fixture::new();
+ assert!(edit_op(&f,0,"locked-roll",Edit::RollVideo{left:RED.into(),right:BLUE.into(),delta_frames:-2}).is_err());
+ edit_op(&f,0,"unlock",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
+ let initial=commands::view(&f.journal()).unwrap().document;
+ edit_op(&f,1,"roll",Edit::RollVideo{left:RED.into(),right:BLUE.into(),delta_frames:-2}).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;assert_eq!(item(&d,RED).timeline.end_exclusive.ticks,148);assert_eq!(item(&d,BLUE).timeline.start.ticks,148);assert_eq!(item(&d,BLUE).source_range.start.ticks,4800);assert_eq!(d.sequence.frames,360);
+ f.request(2,"undo",Action::Undo).unwrap();
+ edit_op(&f,3,"slide",Edit::SlideVideo{id:BLUE.into(),delta_frames:-2}).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;
+ assert_eq!(item(&d,BLUE).source_range,item(&initial,BLUE).source_range);assert_eq!(item(&d,BLUE).timeline.start.ticks,148);assert_eq!(item(&d,GREEN).timeline.start.ticks,238);
+ assert_eq!(d.sequence.frames,360);assert_eq!(d.sequence.samples,576000);
+ assert!(edit_op(&f,4,"impossible",Edit::SlideVideo{id:BLUE.into(),delta_frames:999}).is_err());assert_eq!(f.status().revision,4);
+}
+#[test] fn global_ripple_moves_linked_tracks_and_music(){
+ let f=Fixture::new();let before=commands::view(&f.journal()).unwrap().document;
+ assert!(edit_op(&f,0,"locked-ripple",Edit::RippleVideo{id:RED.into(),delta_frames:-2}).is_err());
+ edit_op(&f,0,"unlock",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
+ edit_op(&f,1,"ripple",Edit::RippleVideo{id:BLUE.into(),delta_frames:-5}).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;assert_eq!(d.sequence.frames,355);assert_eq!(d.sequence.samples,568000);
+ assert_eq!(item(&d,GREEN).timeline.start.ticks,235);assert_eq!(item(&d,&format!("a:{}", &GREEN[2..])).timeline.start.ticks,235);
+ assert_eq!(item(&d,&format!("g:{}", &GREEN[2..])).timeline.start.ticks,235);assert_eq!(item(&d,"music:1").timeline.end_exclusive.ticks,355);
+ assert_eq!(item(&d,GREEN).source_range,item(&before,GREEN).source_range);
+ f.request(2,"undo",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document.sequence.frames,360);
+}

@@ -10,7 +10,7 @@ struct Drag { id:String, start:i64, track:String, destination:String, candidate:
 pub struct Workspace {
  source:String,v2:String,journal:String,output:String,cache:PathBuf,
  opened:Option<PathBuf>,view:Option<View>,selection:Option<String>,
- frame:u64,zoom:f32,snap:bool,destination:String,start:i64,end:i64,new_track:String,
+ frame:u64,zoom:f32,snap:bool,destination:String,start:i64,end:i64,new_track:String,delta:i64,
  mode:preview::Mode,monitor:preview::Session,texture:Option<egui::TextureHandle>,waiting:bool,shown:Option<u64>,
  work:Option<mpsc::Receiver<Result<Done>>>,runner:Runner,status:String,drag:Option<Drag>,
 }
@@ -18,7 +18,7 @@ impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
   Self{source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
-  output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),cache,opened:None,view:None,selection:None,frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),
+  output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),cache,opened:None,view:None,selection:None,frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,monitor:preview::Session::new(),texture:None,waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
  fn task(&mut self,ctx:&egui::Context,f:impl FnOnce(Runner)->Result<Done>+Send+'static){
@@ -115,7 +115,7 @@ impl Workspace {
     }
    });
   });
-  egui::SidePanel::right("v2-inspector").default_width(245.).resizable(true).show(ctx,|ui|{
+  egui::SidePanel::right("v2-inspector").default_width(245.).resizable(true).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{
    ui.heading("Inspector");
    if let (Some(v),Some(id))=(&self.view,&self.selection){
     if let Some(item)=v.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|&i.id==id){
@@ -129,12 +129,24 @@ impl Workspace {
       ui.add(egui::DragValue::new(&mut self.end).range(1..=v.document.sequence.frames).prefix("Fin "));
       if ui.add_enabled(!item.locked,egui::Button::new("Mover grupo A/V")).clicked(){action=Some(Action::Edit{ops:vec![Edit::MoveVideo{id:id.clone(),track:self.destination.clone(),start_frame:self.start}]});}
       if ui.add_enabled(!item.locked,egui::Button::new("Recortar grupo A/V")).clicked(){action=Some(Action::Edit{ops:vec![Edit::TrimVideo{id:id.clone(),start_frame:self.start,end_frame:self.end}]});}
+      ui.separator();
+      ui.label("Edición avanzada · cuadros");
+      ui.add(egui::DragValue::new(&mut self.delta).range(-54000..=54000).prefix("Δ "));
+      if ui.add_enabled(!item.locked&&self.frame as i64>item.timeline.start.ticks&&(self.frame as i64)<item.timeline.end_exclusive.ticks,egui::Button::new("Cortar en cursor")).clicked(){
+       let new_id=format!("v:split-{}-{}",v.status.revision,self.frame);
+       action=Some(Action::Edit{ops:vec![Edit::SplitVideo{id:id.clone(),at_frame:self.frame as i64,new_id}]});
+      }
+      if ui.add_enabled(!item.locked,egui::Button::new("Slip · deslizar origen")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SlipVideo{id:id.clone(),delta_frames:self.delta}]});}
+      if ui.add_enabled(!item.locked,egui::Button::new("Ripple · desplazar secuencia")).clicked(){action=Some(Action::Edit{ops:vec![Edit::RippleVideo{id:id.clone(),delta_frames:self.delta}]});}
+      if ui.add_enabled(!item.locked,egui::Button::new("Slide · mover entre vecinos")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SlideVideo{id:id.clone(),delta_frames:self.delta}]});}
+      let right=v.document.sequence.tracks.iter().find(|t|t.role==Role::Video&&t.items.iter().any(|i|i.id==*id)).and_then(|t|t.items.iter().find(|i|i.timeline.start.ticks==item.timeline.end_exclusive.ticks));
+      if ui.add_enabled(!item.locked&&right.is_some_and(|i|!i.locked),egui::Button::new("Roll · corte siguiente")).clicked(){if let Some(right)=right{action=Some(Action::Edit{ops:vec![Edit::RollVideo{left:id.clone(),right:right.id.clone(),delta_frames:self.delta}]});}}
       if ui.button(if item.locked{"Desbloquear grupo"}else{"Bloquear grupo"}).clicked(){action=Some(Action::Edit{ops:vec![Edit::SetLocked{id:id.clone(),locked:!item.locked}]});}
      });
     }
    }else{ui.label("Selecciona un clip de video.");}
    ui.separator();ui.label("Mover: arrastra un clip a otra pista o posición. Recortar: usa inicio/fin. Los cambios son transacciones y se rechazan si se solapan o rompen un grupo.");
-  });
+  });});
   egui::CentralPanel::default().show(ctx,|ui|{
    ui.horizontal(|ui|{
     ui.heading("Monitor de secuencia");if let Some(shown)=self.shown{if shown!=self.frame{ui.small(format!("Mostrando {shown}; solicitado {}",self.frame));}}
