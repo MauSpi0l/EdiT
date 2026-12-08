@@ -25,19 +25,21 @@ static void probe(const wchar_t* path,unsigned count){
  ComPtr<IMFAttributes> attr;check(MFCreateAttributes(attr.GetAddressOf(),5),"attributes");
  check(attr->SetUnknown(MF_SOURCE_READER_D3D_MANAGER,manager.Get()),"bind DXGI manager");
  check(attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,TRUE),"hardware MFT");
- check(attr->SetUINT32(MF_READWRITE_USE_ONLY_HARDWARE_TRANSFORMS,TRUE),"hardware-only policy");
+ // Hardware MFT enablement is portable; the hardware-only policy requires Windows 11 25H2 SDK/runtime.
+ // A DXGI surface by itself does NOT prove hardware decode.
  check(attr->SetUINT32(MF_SOURCE_READER_DISABLE_DXVA,FALSE),"enable DXVA");
+ check(attr->SetUINT32(MF_READWRITE_D3D_OPTIONAL,FALSE),"require D3D manager");
  ComPtr<IMFSourceReader> reader;check(MFCreateSourceReaderFromURL(path,attr.Get(),reader.GetAddressOf()),"SourceReader");
- check(reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS,FALSE),"deselect");
- check(reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM,TRUE),"video");
+ check(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS),FALSE),"deselect");
+ check(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),TRUE),"video");
  ComPtr<IMFMediaType> type;check(MFCreateMediaType(type.GetAddressOf()),"type");
  check(type->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video),"major");
  check(type->SetGUID(MF_MT_SUBTYPE,MFVideoFormat_NV12),"NV12");
- check(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM,nullptr,type.Get()),"negotiate");
+ check(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),nullptr,type.Get()),"negotiate");
  unsigned got=0;LONGLONG previous=0;UINT width=0,height=0;std::string rows;
  for(unsigned tries=0;tries<count*4+32&&got<count;++tries){
   DWORD stream=0,flags=0;LONGLONG pts=0;ComPtr<IMFSample> sample;
-  check(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM,0,&stream,&flags,&pts,sample.GetAddressOf()),"ReadSample");
+  check(reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),0,&stream,&flags,&pts,sample.GetAddressOf()),"ReadSample");
   if(flags&(MF_SOURCE_READERF_ERROR|MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED|MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED))throw Failure{"stream changed",E_FAIL};
   if(flags&MF_SOURCE_READERF_ENDOFSTREAM)break;
   if(!sample)continue;
@@ -53,7 +55,7 @@ static void probe(const wchar_t* path,unsigned count){
   if(got)rows+=',';rows+="{\"pts_100ns\":"+std::to_string(pts)+",\"subresource\":"+std::to_string(index)+"}";++got;
  }
  if(got!=count)throw Failure{"insufficient frames",E_FAIL};
- std::cout<<"{\"schema\":1,\"provider\":\"mf_source_reader_d3d11_nv12\",\"dxgi_surface_verified\":true,\"physical_certified\":false,\"frames\":"<<got<<",\"surface_width\":"<<width<<",\"surface_height\":"<<height<<",\"feature_level\":"<<static_cast<unsigned>(feature)<<",\"samples\":["<<rows<<"]}\n";
+ std::cout<<"{\"schema\":1,\"provider\":\"mf_source_reader_d3d11_nv12\",\"dxgi_surface_verified\":true,\"hardware_decode_proven\":false,\"physical_certified\":false,\"frames\":"<<got<<",\"surface_width\":"<<width<<",\"surface_height\":"<<height<<",\"feature_level\":"<<static_cast<unsigned>(feature)<<",\"samples\":["<<rows<<"]}\n";
 }
 int wmain(int argc,wchar_t** argv){
  if(argc==2&&std::wstring(argv[1])==L"--help"){std::cout<<"mf-dxgi-probe SOURCE FRAMES (1..300)\n";return 0;}

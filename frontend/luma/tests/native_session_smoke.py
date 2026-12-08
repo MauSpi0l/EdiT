@@ -26,6 +26,9 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     assert page.locator('.clip[data-role=video]').count()==1
     assert page.locator('#assetBin .native-asset').count()>=2
     page.locator('#audioWs').click();expect(page.locator('#mixFile')).to_be_visible()
+    page.locator('#analysisCount').fill('30');page.locator('#analyzeAudio').click();expect(page.locator('#status')).to_contain_text('Análisis acústico terminado',timeout=120000)
+    report=page.locator('#analysisReport').inner_text();assert 'LUFS integrado:' in report and 'LUFS integrado: N/D' not in report,report
+    assert json.loads(cmd('edit-status',journal))['revision']==0
     page.locator('#editWs').click();expect(page.locator('#split')).to_be_visible()
     page.locator('#seek').fill('12');assert page.locator('#frame').input_value()=='12'
     expect(page.locator('#timecode')).to_have_text('00:00:00:12')
@@ -73,6 +76,6 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     browser.close()
    assert proc.wait(timeout=15)==0
    (root/'validation').mkdir(exist_ok=True)
-   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'av_logical_presentation':metrics,'page_errors':errors},indent=2))
+   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'av_logical_presentation':metrics,'acoustic_analysis':report,'page_errors':errors},indent=2))
   finally:
    if proc.poll() is None:proc.terminate();proc.wait(timeout=10)

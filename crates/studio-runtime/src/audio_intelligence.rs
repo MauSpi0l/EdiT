@@ -128,19 +128,20 @@ pub fn compare(a:&[[f32;2]],b:&[[f32;2]],aa:&Analysis,bb:&Analysis,r:&Runner)->R
 }
 /// Actual journal render twice, no permanent output, same revision and sources.
 /// Recommendation is returned for human approval, never mutates the project.
-pub fn recommend_sequence(journal:&Path,cache:&Path,blocks:&Path,start:u64,count:u64,mix:&sequence_audio::Mix,voice:bool,r:&Runner)->Result<Advice>{
+pub fn recommend_sequence(journal:&Path,cache:&Path,blocks:&Path,start:u64,count:u64,mix:&sequence_audio::Mix,voice:bool,r:&Runner)->Result<Advice>{recommend_sequence_budgeted(journal,cache,blocks,start,count,mix,voice,r,2048,256)}
+ pub(crate) fn recommend_sequence_budgeted(journal:&Path,cache:&Path,blocks:&Path,start:u64,count:u64,mix:&sequence_audio::Mix,voice:bool,r:&Runner,budget:u64,block_budget:u64)->Result<Advice>{
     if !(N as u64..=MAX).contains(&count){return Err(err("Select 2048 samples to 30 seconds for analysis"))}
     let status=commands::status(journal)?;let mut m=mix.clone();
     if m.expected_revision.is_some_and(|v|v!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|v|v!=&status.document_sha256){return Err(err("Stale analysis request"))}
     m.expected_revision=Some(status.revision);m.expected_document_sha256=Some(status.document_sha256.clone());m.dsp=Default::default();
     let t=Temp::new(&env::temp_dir())?;let before=t.0.join("before.raw");let after=t.0.join("after.raw");
-    let baseline_report=sequence_audio::render_cached(journal,&before,cache,start,count,&m,r,2048,blocks,256)?;
+    let baseline_report=sequence_audio::render_cached(journal,&before,cache,start,count,&m,r,budget,blocks,block_budget)?;
     let x=load_pcm(&before,r)?;if x.len()as u64!=count||baseline_report["mix"]["output_sha256"].as_str()!=Some(hash(&before)?.as_str()){return Err(err("Baseline PCM identity mismatch"))}let baseline=analyze(&x,r)?;
     let (mut candidate,mut rationale)=recommend(&baseline,voice);
     if baseline_report["mix"]["clipped_samples"].as_u64().unwrap_or(0)>0{candidate=None;rationale.push("Pre-clamp graph overload detected; lower gain first".into());}
     let mut processed=None;let mut comparison=None;
     if let Some(s)=&candidate{
-        m.dsp=s.clone();let report=sequence_audio::render_cached(journal,&after,cache,start,count,&m,r,2048,blocks,256)?;
+        m.dsp=s.clone();let report=sequence_audio::render_cached(journal,&after,cache,start,count,&m,r,budget,blocks,block_budget)?;
         if report["input_sha256"]!=baseline_report["input_sha256"]{return Err(err("Sources changed between comparisons"))}
         let y=load_pcm(&after,r)?;if y.len()as u64!=count||report["mix"]["output_sha256"].as_str()!=Some(hash(&after)?.as_str()){return Err(err("Candidate PCM identity mismatch"))}let a=analyze(&y,r)?;
         if a.clipped_samples>0||report["mix"]["clipped_samples"].as_u64().unwrap_or(0)>0||a.rms_dbfs< -65.{
