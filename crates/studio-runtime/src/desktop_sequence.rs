@@ -70,7 +70,7 @@ impl Workspace {
    match result{
     Ok(f) if f.frame==self.frame && f.rgb.len()==f.width*f.height*3=>{
      self.texture=Some(ctx.load_texture("sequence-monitor",egui::ColorImage::from_rgb([f.width,f.height],&f.rgb),egui::TextureOptions::LINEAR));
-     self.shown=Some(f.frame);self.status=format!("Monitor {:?} · cuadro {} · {} ms · {} aperturas",f.mode,f.frame,f.elapsed_ms,f.decoder_opens);
+     self.shown=Some(f.frame);self.status=format!("Monitor {:?} · {} · cuadro {} · {} ms · {} aperturas",f.mode,f.backend,f.frame,f.elapsed_ms,f.decoder_opens);
     }
     Ok(_)=>{},Err(e)=>{self.texture=None;self.shown=None;self.status=e.to_string();}
    }
@@ -91,7 +91,7 @@ impl Workspace {
   }));
   egui::TopBottomPanel::bottom("v2-status").show(ctx,|ui|{
    ui.label(&self.status);
-   ui.label("SDR 30 fps · preview sin audio · el journal es la fuente de verdad. Sin transiciones, estilos por clip ni GPU/HDR en V2.");
+   ui.label("SDR 30 fps · preview sin audio · el journal es la fuente de verdad. GPU Auto opcional; Proof y entrega V2 CPU. Sin transiciones, estilos por clip ni HDR.");
   });
   egui::SidePanel::left("v2-project").default_width(235.).resizable(true).show(ctx,|ui|{
    ui.add_enabled_ui(!busy,|ui|{
@@ -154,6 +154,7 @@ impl Workspace {
      let before=self.mode;
      ui.selectable_value(&mut self.mode,preview::Mode::Fast,"Rápido");
      ui.selectable_value(&mut self.mode,preview::Mode::Proof,"Proof");
+     if cfg!(feature="gpu"){ui.selectable_value(&mut self.mode,preview::Mode::GpuPreview,"GPU Auto · experimental");}
      if before!=self.mode{seek=true;}
      if ui.button("Actualizar").clicked(){seek=true;}
     });
