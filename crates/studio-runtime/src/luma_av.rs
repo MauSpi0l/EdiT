@@ -45,18 +45,30 @@ impl Audio{
   if mix.expected_revision.is_some_and(|v|v!=rev)||mix.expected_document_sha256.as_ref().is_some_and(|v|v!=digest){return Err(err("Stale A/V mix profile"))}
   mix.expected_revision=Some(rev);mix.expected_document_sha256=Some(digest.into());
   let identity=key(&mix)?;
-  let timer=Instant::now();let (mut video,total)=batch.render_for_av(j,rev,digest,start,count)?;self.stats.last_video_us=micros(timer);
-  // Paired request verifies once before video and once after PCM. No video
-  // bytes escape until final source/proxy verification; error clears both caches.
+  let total=luma_preview::verified(j,rev,digest)?;
   let end=start.checked_add(count as u64).ok_or("A/V range overflow")?;
   if end>total{return Err(err("A/V range outside sequence"))}
-  let timer=Instant::now();let mut at=start;
-  while at<end{
-   let (a,z)=bounds(at,total);self.ensure(j,&identity,a,z,&mix)?;
-   let w=self.windows.back().ok_or("Missing PCM window")?;let next=z.min(end);
-   video.extend_from_slice(&w.pcm[(at-a)as usize*FRAME_BYTES..(next-a)as usize*FRAME_BYTES]);at=next;
-  }
-  self.stats.last_audio_us=micros(timer);
+  // Separate ownership: PCM cache stays on caller; video cache on scoped worker.
+  // Both complete before publication, including on error.
+  let ((mut video,video_total),pcm)=std::thread::scope(|scope|->Result<_>{
+   let worker=scope.spawn(||{let t=Instant::now();let v=batch.render_for_av(j,rev,digest,start,count);(v,micros(t))});
+   let t=Instant::now();
+   let pcm=(||->Result<Vec<u8>>{
+    let mut out=Vec::with_capacity(count as usize*FRAME_BYTES);let mut at=start;
+    while at<end{
+     let(a,z)=bounds(at,total);self.ensure(j,&identity,a,z,&mix)?;
+     let w=self.windows.back().ok_or("Missing PCM window")?;let next=z.min(end);
+     out.extend_from_slice(&w.pcm[(at-a)as usize*FRAME_BYTES..(next-a)as usize*FRAME_BYTES]);at=next;
+    }
+    Ok(out)
+   })();
+   self.stats.last_audio_us=micros(t);
+   let(v,us)=worker.join().map_err(|_|err("A/V video worker panicked"))?;
+   self.stats.last_video_us=us;
+   Ok((v?,pcm?))
+  })?;
+  if video_total!=total||pcm.len()!=count as usize*FRAME_BYTES{return Err(err("A/V parallel result mismatch"))}
+  video.extend_from_slice(&pcm);
   batch.check_proxies()?;if luma_preview::verified(j,rev,digest)?!=total{return Err(err("A/V source or revision changed"))}
   video[..4].copy_from_slice(b"LAV1");Ok(video)
  }
