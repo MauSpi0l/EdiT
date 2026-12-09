@@ -21,6 +21,8 @@ pub mod tracking;
 pub mod object_tracking;
 pub mod multi_tracking;
 pub mod detector_native;
+pub mod temporal_motion;
+pub mod surface_tracking;
 pub mod mastering;
 pub mod hdr;
 pub mod interactive;
