@@ -47,7 +47,7 @@ def camera(prev,current,boxes):
     if max(abs(x) for x in d)>.25:return None,dict(state='shift_budget',points=int(inliers.sum()))
     return d,dict(state='supported_translation',points=int(inliers.sum()))
 
-def run(exe,source,first,count,det,target=None,cuts=()):
+def run(exe,source,first,count,det,target=None,cuts=(),directional=False):
     if not 1<=count<=600 or first<0 or target is not None and not 0<=target<80:raise ValueError('frame/class budget')
     rows=[];telemetry=[];identity=None;prev=None;boxes=[];cache_hits=0;calls=0;input_ms=0.;model_ms=0.
     for offset in range(0,count,32):
@@ -70,7 +70,7 @@ def run(exe,source,first,count,det,target=None,cuts=()):
             rows.append(dict(frame=r['frame'],detections=ds,camera_shift=shift,cut=cut))
             telemetry.append(dict(frame=r['frame'],pixel_sha256=r['analysis_raster_sha256'],exact_detector_cache_hit=hit,camera=e))
             prev=gray;boxes=[p['bbox'] for p in ds]
-    request=dict(source_sha256=identity,frames=rows)
+    request=dict(source_sha256=identity,frames=rows,directional=directional)
     with tempfile.TemporaryDirectory() as td:
         q=Path(td)/'request.json';o=Path(td)/'out.json';q.write_text(json.dumps(request,allow_nan=False,separators=(',',':')))
         start=time.perf_counter();p=subprocess.run([str(exe),'multi-track',str(q),str(o)],check=True,capture_output=True,text=True,timeout=120)
@@ -80,7 +80,7 @@ def run(exe,source,first,count,det,target=None,cuts=()):
     return out
 def main():
     p=argparse.ArgumentParser();p.add_argument('--exe',type=Path,required=True);p.add_argument('--source',type=Path,required=True);p.add_argument('--first',type=int,default=0);p.add_argument('--count',type=int,required=True);p.add_argument('--class-id',type=int);p.add_argument('--cuts',type=int,nargs='*',default=[])
-    p.add_argument('--nano',type=Path,required=True);p.add_argument('--nano-sha',required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
-    out=run(a.exe.resolve(),a.source,a.first,a.count,Detector(a.nano,a.nano_sha,'nano'),a.class_id,a.cuts)
+    p.add_argument('--directional',action='store_true');p.add_argument('--nano',type=Path,required=True);p.add_argument('--nano-sha',required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
+    out=run(a.exe.resolve(),a.source,a.first,a.count,Detector(a.nano,a.nano_sha,'nano'),a.class_id,a.cuts,a.directional)
     with a.output.open('x') as f:json.dump(out,f,indent=2,allow_nan=False)
 if __name__=='__main__':main()
