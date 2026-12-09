@@ -85,13 +85,12 @@ pub fn run(req:&Request)->Result<Report,String>{
  let di:Vec<_>=f.detections.iter().enumerate().filter(|(j,d)|!used[*j]&&!blocked[*j]&&if weak{d.confidence>=0.10&&d.confidence<0.50}else{d.confidence>=0.50}).map(|(j,_)|j).collect();
  let mut matrix=vec![];
  for &i in &ti{let mut row=vec![];for &j in &di{let c=cost(&tracks[i],&f.detections[j],f.frame,weak,req.geometry_only);edges+=1;if c==BAD{pruned+=1}row.push(c)}row.extend(std::iter::repeat(UNMATCHED).take(ti.len()));matrix.push(row)}
- for (r,c) in assign(&matrix).into_iter().enumerate(){
+ let solution=assign(&matrix);
+ // Resolve ambiguous pairs before mutating any track or assignment.
+ if !req.geometry_only{for (r,&c) in solution.iter().enumerate(){if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;for(k,&v)in matrix[r][..di.len()].iter().enumerate(){if v<UNMATCHED{blocked[di[k]]=true}}}}}
+ for (r,c) in solution.into_iter().enumerate(){
  if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}
- let(i,j)=(ti[r],di[c]);let score=matrix[r][c];
- // Near ties in either direction are unresolved, never confident identity.
- if !req.geometry_only&&(matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035)){
- ambiguous+=1;for(k,&v)in matrix[r][..di.len()].iter().enumerate(){if v<UNMATCHED{blocked[di[k]]=true}}continue
- }
+ let(i,j)=(ti[r],di[c]);
  if blocked[j]{continue}
  used[j]=true;matched[i]=true;weak_matches+=usize::from(weak);obs.push(observe(&mut tracks[i],&f.detections[j],f.frame,j,weak,req.geometry_only));
  }
