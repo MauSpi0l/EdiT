@@ -113,13 +113,54 @@ fn interpolate(q:&m::Request,base:&[Row])->Profile{
  audit.ms=elapsed(start);Profile{frames:rows,audit}
 }
 fn combine(a:&Audit,b:&Audit)->Audit{Audit{recovered:a.recovered+b.recovered,chains:a.chains+b.chains,linked:a.linked+b.linked,estimated:a.estimated+b.estimated,pairs:a.pairs+b.pairs,gated:a.gated+b.gated,ambiguous:a.ambiguous+b.ambiguous,candidate_edges:a.candidate_edges+b.candidate_edges,ms:a.ms+b.ms}}
-fn baseline(q:&m::Request)->Result<(Vec<Row>,f64),String>{
- let t=Instant::now();let r=m::run(q)?;let baseline_ms=elapsed(t);
+fn baseline(q:&m::Request)->Result<(Vec<Row>,f64),String>{baseline_policy(q,m::Policy::Baseline)}
+fn baseline_policy(q:&m::Request,policy:m::Policy)->Result<(Vec<Row>,f64),String>{
+ let t=Instant::now();let r=m::run_policy(q,policy)?;let baseline_ms=elapsed(t);
  let base:Vec<_>=r.frames.iter().map(|f|Row{frame:f.frame,observations:f.observations.iter().filter_map(|o|Some(Obs{id:o.id,class_id:o.class_id,bbox:o.bbox?,confidence:o.confidence,detection_index:o.detection_index,state:o.state,evidence:"detector"})).collect()}).collect();
  Ok((base,baseline_ms))
 }
 fn verify(q:&m::Request,p:&Profile)->Result<(),String>{
  for (i,r)in p.frames.iter().enumerate(){let mut ids=BTreeSet::new();let mut det=BTreeSet::new();for o in &r.observations{if !ids.insert(o.id){return Err("overlapping identity".into())}if let Some(j)=o.detection_index{if !det.insert(j)||q.frames[i].detections.get(j).is_none_or(|d|d.bbox!=o.bbox){return Err("measurement changed or reused".into())}}else if o.evidence!="offline_estimate"{return Err("unlabelled prediction".into())}}}Ok(())
+}
+/// Recover measurements inside an already identified temporal interval.
+fn anchored(q:&m::Request,base:&[Row])->Profile{
+ let start=Instant::now();let mut rows=base.to_vec();let mut audit=Audit::default();
+ let mut proposals:Vec<Vec<(u64,u8,usize,f64)>>=vec![vec![];rows.len()];
+ for s in segments(base){for w in s.points.windows(2){let(a,x)=&w[0];let(b,y)=&w[1];let gap=b-a;
+ if !(2..=9).contains(&gap)||!contiguous(q,*a,*b){continue}
+ let c=camera(q,*a,*b);
+ for k in *a+1..*b{let t=(k-a)as f64/gap as f64;let cam=camera(q,*a,k);
+ let mut z:Box4=std::array::from_fn(|l|x.bbox[l]*(1.-t)+y.bbox[l]*t);z[0]+=cam[0]-c[0]*t;z[1]+=cam[1]-c[1]*t;
+ for(j,d)in q.frames[k].detections.iter().enumerate(){audit.pairs+=1;
+ if d.class_id!=s.class_id||!clean(q,base,k,j){audit.gated+=1;continue}
+ let v=iou(z,d.bbox);
+ if v<0.45{audit.gated+=1;continue}
+ let visual=measured(q,*a,x).and_then(|p|app(p,d));if visual.is_some_and(|p|p<0.65){audit.gated+=1;continue}
+ proposals[k].push((s.id,s.class_id,j,v));
+ }
+ }
+ }}
+ for(k,ps)in proposals.into_iter().enumerate(){let ids:BTreeSet<_>=ps.iter().map(|p|p.0).collect();let ids:Vec<_>=ids.into_iter().collect();
+ let edges:Vec<_>=ps.iter().map(|p|(ids.binary_search(&p.0).unwrap(),p.2,p.3)).collect();audit.candidate_edges+=edges.len();
+ let (pairs,amb)=mutual(&edges,ids.len(),q.frames[k].detections.len(),0.08);audit.ambiguous+=amb;
+ for(i,j)in pairs{let d=&q.frames[k].detections[j];if !clean(q,&rows,k,j){continue}
+ rows[k].observations.push(Obs{id:ids[i],class_id:d.class_id,bbox:d.bbox,confidence:Some(d.confidence),detection_index:Some(j),state:"anchored_measurement",evidence:"detector"});audit.recovered+=1;
+ }
+ rows[k].observations.sort_by_key(|o|o.id);
+ }
+ audit.ms=elapsed(start);Profile{frames:rows,audit}
+}
+pub fn run_t08(q:&m::Request)->Result<Report,String>{
+ let(base,baseline_ms)=baseline(q)?;
+ let(capacity,cap_ms)=baseline_policy(q,m::Policy::Capacity)?;
+ let(cooperative,coop_ms)=baseline_policy(q,m::Policy::Cooperate)?;
+ let mut anchor=anchored(q,&cooperative);
+ let mut estimates=interpolate(q,&anchor.frames);
+ estimates.audit=combine(&anchor.audit,&estimates.audit);estimates.audit.ms+=coop_ms;
+ anchor.audit.ms+=coop_ms;
+ let profiles=BTreeMap::from([("baseline",Profile{frames:base,audit:Audit{ms:baseline_ms,..Audit::default()}}),("capacity",Profile{frames:capacity,audit:Audit{ms:cap_ms,..Audit::default()}}),("cooperative",Profile{frames:cooperative,audit:Audit{ms:coop_ms,..Audit::default()}}),("anchored",anchor),("estimated",estimates)]);
+ for p in profiles.values(){verify(q,p)?;}
+ Ok(Report{source_sha256:q.source_sha256.clone(),profiles,baseline_ms,applied:false,scope:"T08 capacity, track-centric assignment, endpoint-anchored measurement recovery and explicit estimates; profile audit ms includes own online pass"})
 }
 /// Production candidate route: compute only explicitly requested shelves.
 pub fn run_selected(q:&m::Request,mode:&str)->Result<Report,String>{
