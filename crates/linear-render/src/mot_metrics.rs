@@ -28,7 +28,7 @@ pub fn evaluate(q:&Request)->Result<Metrics,String>{
  for &i in &a{gc[i]+=1}for &j in &b{pc[j]+=1}
  let sim:Vec<Vec<f64>>=f.truth.iter().map(|x|f.predicted.iter().map(|y|iou(x.bbox,y.bbox)).collect()).collect();
  let rs:Vec<f64>=sim.iter().map(|v|v.iter().sum()).collect();let cs:Vec<f64>=(0..b.len()).map(|j|sim.iter().map(|v|v[j]).sum()).collect();
- for(i,&ii)in a.iter().enumerate(){for(j,&jj)in b.iter().enumerate(){let s=sim[i][j];let d=rs[i]+cs[j]-s;if d>f64::EPSILON{potential[ii][jj]+=s/d}if s>=0.5-f64::EPSILON{idpotential[ii][jj]+=1.}}}
+ for(i,&ii)in a.iter().enumerate(){for(j,&jj)in b.iter().enumerate(){let s=sim[i][j];let d=rs[i]+cs[j]-s;if d>f64::EPSILON{potential[ii][jj]+=s/d}if s>=0.5{idpotential[ii][jj]+=1.}}}
  cache.push((a,b,sim));
  }
  let mut alignment=potential;for i in 0..n{for j in 0..m{let v=alignment[i][j];alignment[i][j]=v/(gc[i]as f64+pc[j]as f64-v).max(f64::EPSILON)}}
