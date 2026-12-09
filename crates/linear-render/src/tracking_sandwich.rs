@@ -244,12 +244,82 @@ fn spatial_panel(q:&m::Request,primary:&Profile,reference:&Profile)->Profile{
  }
  audit.ms=reference.audit.ms+elapsed(start);out.audit=combine(&primary.audit,&audit);out
 }
+/// R3: reconcile missing measured observations with local shared identity
+/// witnesses, including one-sided entry/exit and low-confidence observations.
+/// No ground truth, no sequence-specific routing, no ID rewrite.
+fn witness_panel(q:&m::Request,primary:&Profile,reference:&Profile)->Profile{
+ let start=Instant::now();let mut out=primary.clone();let mut audit=Audit::default();
+ let n=primary.frames.len();
+ for k in 0..n{
+  let base=&primary.frames[k].observations;
+  let mut proposals=Vec::<(u64,usize,f64)>::new();
+  if q.frames[k].flow_supported||q.frames[k].cut{continue}
+  for x in &reference.frames[k].observations{
+   let Some(j)=x.detection_index else{continue};
+   let d=&q.frames[k].detections[j];
+   if d.confidence<0.10||base.iter().any(|o|o.detection_index==Some(j)){continue}
+   audit.pairs+=1;
+   let mut witnesses=Vec::new();
+   for t in k.saturating_sub(12)..=(k+12).min(n-1){
+    if t==k||!(if t<k{contiguous(q,t,k)}else{contiguous(q,k,t)}){continue}
+    let Some(a)=reference.frames[t].observations.iter().find(|o|o.id==x.id&&o.class_id==x.class_id)else{continue};
+    let Some(jt)=a.detection_index else{continue};
+    let Some(b)=primary.frames[t].observations.iter().find(|o|o.detection_index==Some(jt)&&o.class_id==x.class_id)else{continue};
+    witnesses.push((t,b,jt));
+   }
+   let Some((_,first,_))=witnesses.first()else{audit.gated+=1;continue};
+   let id=first.id;
+   if witnesses.iter().any(|(_,o,_)|o.id!=id)||base.iter().any(|o|o.id==id||o.class_id==d.class_id&&iou(o.bbox,d.bbox)>=0.85){audit.ambiguous+=1;continue}
+   let left=witnesses.iter().filter(|(t,_,_)|*t<k).next_back();
+   let right=witnesses.iter().find(|(t,_,_)|*t>k);
+   let mut pred=d.bbox;
+   let mut anchor_scores=Vec::new();
+   let supported=match(left,right){
+    (Some((a,pa,ja)),Some((b,pb,jb)))=>{
+     let f=(k-a)as f64/(b-a)as f64;let ca=camera(q,*a,k);let cb=camera(q,*a,*b);
+     pred=std::array::from_fn(|i|pa.bbox[i]*(1.-f)+pb.bbox[i]*f);
+     pred[0]+=ca[0]-f*cb[0];pred[1]+=ca[1]-f*cb[1];
+     anchor_scores.extend([app(&q.frames[*a].detections[*ja],d),app(&q.frames[*b].detections[*jb],d)].into_iter().flatten());true
+    },
+    _=>{
+     // At least three matching observations on one side; nearest within two frames.
+     let mut ordered=witnesses.clone();ordered.sort_by_key(|(t,_,_)|t.abs_diff(k));
+     if ordered.len()<3||ordered[0].0.abs_diff(k)>2{false}else{
+      let(a,pa,ja)=ordered[0];let(b,pb,jb)=ordered[1];
+      let ca=if a<k{camera(q,a,k)}else{let c=camera(q,k,a);[-c[0],-c[1]]};
+      let cb=if b<a{camera(q,b,a)}else{let c=camera(q,a,b);[-c[0],-c[1]]};
+      let x=ctr(pa.bbox);let y=ctr(pb.bbox);let dt=a as f64-b as f64;let gap=k as f64-a as f64;
+      pred=shift(pa.bbox,[ca[0]+(x[0]-y[0]-cb[0])*gap/dt,ca[1]+(x[1]-y[1]-cb[1])*gap/dt]);
+      anchor_scores.extend([app(&q.frames[a].detections[ja],d),app(&q.frames[b].detections[jb],d)].into_iter().flatten());true
+     }
+    }
+   };
+   let ov=iou(pred,d.bbox);
+   let floor=if left.is_some()&&right.is_some(){0.55}else{0.65};
+   if !supported||ov<floor||anchor_scores.iter().any(|v|*v<0.75){audit.gated+=1;continue}
+   if q.frames[k].detections.iter().enumerate().any(|(l,z)|l!=j&&z.class_id==d.class_id&&z.confidence>=0.10&&!base.iter().any(|o|o.detection_index==Some(l))&&iou(pred,z.bbox)>=ov-0.08){audit.ambiguous+=1;continue}
+   proposals.push((id,j,ov));
+  }
+  let ids:Vec<_>=proposals.iter().map(|p|p.0).collect::<BTreeSet<_>>().into_iter().collect();
+  let edges:Vec<_>=proposals.iter().map(|p|(ids.binary_search(&p.0).unwrap(),p.1,p.2)).collect();
+  audit.candidate_edges+=edges.len();let(pairs,amb)=mutual(&edges,ids.len(),q.frames[k].detections.len(),0.08);audit.ambiguous+=amb;
+  for(i,j)in pairs{
+   let d=&q.frames[k].detections[j];
+   if out.frames[k].observations.iter().any(|o|o.id==ids[i]||o.detection_index==Some(j)||o.class_id==d.class_id&&iou(o.bbox,d.bbox)>=0.85){continue}
+   out.frames[k].observations.push(Obs{id:ids[i],class_id:d.class_id,bbox:d.bbox,confidence:Some(d.confidence),detection_index:Some(j),state:"witness_measurement",evidence:"detector"});audit.recovered+=1;
+  }
+  out.frames[k].observations.sort_by_key(|o|o.id);
+ }
+ // Primary already includes the T08 cost if it is the spatial panel.
+ audit.ms=elapsed(start);out.audit=combine(&primary.audit,&audit);out
+}
 pub fn run_editor_association_audit(q:&m::Request)->Result<Report,String>{
  let mut r=run_t13(q)?;
  let p=consensus_holes(q,&r.profiles["history"],&r.profiles["t08"]);verify(q,&p)?;
  r.profiles.insert("history_consensus",p);
  let candidate=spatial_panel(q,&r.profiles["history"],&r.profiles["t08"]);verify(q,&candidate)?;
- r.profiles.insert("spatial_panel",candidate);Ok(r)
+ let witness=witness_panel(q,&candidate,&r.profiles["t08"]);verify(q,&witness)?;
+ r.profiles.insert("spatial_panel",candidate);r.profiles.insert("witness_panel",witness);Ok(r)
 }
 pub fn run_t13(q:&m::Request)->Result<Report,String>{
  let(base,baseline_ms)=baseline(q)?;
@@ -352,6 +422,15 @@ fn req(ds:Vec<Vec<m::Detection>>)->m::Request{m::Request{source_sha256:"a".repea
  let p=spatial_panel(&q,&primary,&reference);verify(&q,&p).unwrap();
  assert_eq!(p.audit.recovered,2);assert!(p.frames.iter().all(|f|f.observations[0].id==7));
  let mut cut=req((0..4).map(|i|vec![d(0.1+i as f64*0.01,0.9)]).collect());cut.frames[2].cut=true;assert_eq!(spatial_panel(&cut,&primary,&reference).audit.recovered,0);
+}
+#[test]fn witness_panel_recovers_weak_entry_without_rewriting(){
+ let q=req((0..5).map(|i|vec![d(0.1+i as f64*0.01,if i==0{0.3}else{0.9})]).collect());
+ let rows:Vec<_>=q.frames.iter().enumerate().map(|(i,f)|Row{frame:i as u64,observations:vec![Obs{id:7,class_id:0,bbox:f.detections[0].bbox,confidence:Some(f.detections[0].confidence),detection_index:Some(0),state:"tracked",evidence:"detector"}]}).collect();
+ let reference=Profile{frames:rows.clone(),audit:Audit::default()};
+ let mut primary=Profile{frames:rows,audit:Audit::default()};primary.frames[0].observations.clear();
+ let p=witness_panel(&q,&primary,&reference);verify(&q,&p).unwrap();assert_eq!(p.audit.recovered,1);assert_eq!(p.frames[0].observations[0].id,7);
+ let mut bad=req((0..5).map(|i|vec![d(0.1+i as f64*0.01,0.9)]).collect());bad.frames[1].cut=true;
+ assert_eq!(witness_panel(&bad,&primary,&reference).audit.recovered,0);
 }
 #[test]fn mutual_rejects_ties(){assert!(mutual(&[(0,0,0.8),(0,1,0.79)],1,2,0.08).0.is_empty())}
 }
