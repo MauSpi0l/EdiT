@@ -38,7 +38,7 @@ fn hist(rgb:&[u8],w:usize,h:usize,b:[f64;4])->Option<Vec<f64>>{
  }}Some(out)
 }
 fn regional(rgb:&[u8],w:usize,h:usize,b:[f64;4])->Option<Vec<Vec<f64>>>{
- if b[2]*w as f64<4.||b[3]*h as f64<4.{return None}
+ if b[2]*(w as f64)<4.||b[3]*(h as f64)<4.{return None}
  (0..4).map(|k|hist(rgb,w,h,[b[0]+(k%2)as f64*b[2]/2.,b[1]+(k/2)as f64*b[3]/2.,b[2]/2.,b[3]/2.])).collect()
 }
 fn run()->R<()>{
@@ -54,7 +54,7 @@ fn run()->R<()>{
  let session=Session(unsafe{edit_ort_open(model.as_ptr(),model.len(),q.threads,tensor.as_mut_ptr(),raw.as_mut_ptr(),err.as_mut_ptr(),err.len())});
  if session.0.is_null(){return Err(err_string(&err).into())}let init_ms=ms(init);
  // Warm one inference with the first verified input, excluded from stage timings.
- let mut rows=vec![];let mut frames=vec![];let total=Instant::now();let mut previous=None;
+ let mut rows=vec![];let mut frames=vec![];let total=Instant::now();let mut previous:Option<u64>=None;
  for (i,f) in q.frames.iter().enumerate(){
  if previous.is_some_and(|p|f.frame<=p){return Err("frame order".into())}previous=Some(f.frame);
  file.read_exact(&mut rgb)?;if hex(&rgb)!=f.sha256{return Err("pixel identity".into())}
