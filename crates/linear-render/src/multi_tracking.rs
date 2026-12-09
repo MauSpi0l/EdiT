@@ -164,10 +164,10 @@ fn observe_flow(t:&mut Track,d:&Detection,f:u64)->Observation{
  Observation{id:t.id,class_id:t.class_id,bbox:None,prediction:Some(d.bbox),detection_index:None,state:"flow_supported",confidence:None,appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None}
 }
 /// Experimental track-centric policies. Historical run remains unchanged.
-#[derive(Clone,Copy,PartialEq,Eq)]pub enum Policy{Baseline,Capacity,Cooperate}
+#[derive(Clone,Copy,PartialEq,Eq)]pub enum Policy{Baseline,Capacity,Cooperate,Protected,Direction}
 pub fn run(req:&Request)->Result<Report,String>{run_policy(req,Policy::Baseline)}
 pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
- let cooperative=policy==Policy::Cooperate;let expanded=policy!=Policy::Baseline;
+ let protected=matches!(policy,Policy::Protected|Policy::Direction);let cooperative=policy==Policy::Cooperate||protected;let expanded=policy!=Policy::Baseline;
  if req.source_sha256.len()!=64||!req.source_sha256.bytes().all(|c|c.is_ascii_hexdigit())||req.frames.is_empty()||req.frames.len()>600{return Err("source/frame budget".into())}
  let mut tracks=Vec::<Track>::new();let mut next=1u64;let mut previous=None;let mut out=vec![];
  for f in &req.frames{
@@ -191,7 +191,7 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  for &i in &ti{let mut row=vec![];let mut hs=vec![];for &j in &di{let t=&tracks[i];let d=&f.detections[j];let mut c=cost(t,d,f.frame,weak,req.geometry_only);
  // Strong overlap in measured or predicted coordinates is a second
  // geometric shelf, not a new measurement. Retain class/appearance gates.
- if cooperative&&t.class_id==d.class_id&&!f.flow_supported{
+ if cooperative&&(!protected||c>=UNMATCHED)&&t.class_id==d.class_id&&!f.flow_supported{
  let gap=f.frame-t.last;let p=predict(t,f.frame);let a=iou(p,d.bbox);let b=iou(t.b,d.bbox);
  let visual=t.anchor.as_ref().zip(d.appearance.as_ref()).map(|(x,y)|sim(x,y));
  if !visual.is_some_and(|v|v<0.55)&&(!weak||gap==1&&t.hits>=2){
@@ -201,7 +201,14 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  }}
 
  let h=if !f.flow_supported&&!req.geometry_only&&req.multidirectional{multi_extent(&tracks[i],&f.detections[j],f.frame,j,&f.detections)}else if !f.flow_supported&&req.directional&&!req.geometry_only{partial_extent(&tracks[i],&f.detections[j],f.frame,j,&f.detections)}else{None};
- let c=if let Some((_,_,v))=h{c.min(v)}else{c};edges+=1;if c==BAD{pruned+=1}row.push(c);hs.push(h)}row.extend(std::iter::repeat(UNMATCHED).take(ti.len()));matrix.push(row);hypotheses.push(hs)}
+ let c=if let Some((_,_,v))=h{c.min(v)}else{c};
+ // Observation-direction evidence only when displacement is resolved.
+ // Do not veto a turn; add bounded cost for a contrary direction.
+ let c=if policy==Policy::Direction&&c<UNMATCHED&&h.is_none()&&t.hits>=3{
+ let a=center(t.b);let b=center(d.bbox);let u=[b[0]-a[0],b[1]-a[1]];
+ let v=t.v;let n=u[0].hypot(u[1])*v[0].hypot(v[1]);
+ if n>1e-5{(c+0.12*(1.-((u[0]*v[0]+u[1]*v[1])/n).clamp(-1.,1.))*0.5).min(UNMATCHED-1e-8)}else{c}
+ }else{c};edges+=1;if c==BAD{pruned+=1}row.push(c);hs.push(h)}row.extend(std::iter::repeat(UNMATCHED).take(ti.len()));matrix.push(row);hypotheses.push(hs)}
  let solution=if cooperative{sparse_assign(&matrix,di.len())}else{assign(&matrix)};
  // Resolve ambiguous pairs before mutating any track or assignment.
  if !req.geometry_only&&!cooperative{for (r,&c) in solution.iter().enumerate(){if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;for(k,&v)in matrix[r][..di.len()].iter().enumerate(){if v<UNMATCHED{blocked[di[k]]=true}}}}}
