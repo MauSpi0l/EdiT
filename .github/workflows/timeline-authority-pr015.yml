@@ -3,6 +3,9 @@ on:
   push:
     branches: ['feature/pr015-timeline-authority']
   workflow_dispatch:
+concurrency:
+  group: pr015-timeline-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -24,3 +27,4 @@ jobs:
         run: |
           command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
           cargo +1.85.0 test --locked -p douno-studio --test production mixed_hdr_sequence_delivery -- --ignored --nocapture
+          cargo +1.85.0 test --locked -p douno-studio --test production luma_session_http_roundtrip -- --ignored --nocapture
