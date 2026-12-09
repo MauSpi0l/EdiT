@@ -78,11 +78,11 @@ def refine_boundary(rgb,q):
     return dict(q,mask=new,bbox=box,box_iou=float(iou(box,q['prompt_bbox'])),refined=True)
 
 def choose(rows,rgb,profile='strict_retry'):
-    if profile not in ('r15','strict_retry','relaxed_retry','guided_retry'):raise ValueError('profile')
+    if profile not in ('r15','strict_dedup','retry_only','strict_retry','relaxed_retry','guided_retry'):raise ValueError('profile')
     selected=[];audit=[]
     for row in rows:
         q=best(row['raw'],strict);reason='strict_multi'
-        if q is None and profile!='r15':
+        if q is None and profile not in ('r15','strict_dedup'):
             q=best(row['retry'],strict);reason='strict_single'
         if q is None and profile in ('relaxed_retry','guided_retry'):
             q=best(row['raw']+row['retry'],relaxed);reason='relaxed_geometry'
@@ -91,7 +91,7 @@ def choose(rows,rgb,profile='strict_retry'):
         if profile=='guided_retry' and reason=='relaxed_geometry':q=refine_boundary(rgb,q)
         selected.append(dict(q,accept_reason=reason))
         audit.append(dict(prompt=row['prompt'],state=reason))
-    if profile=='r15':return selected,audit
+    if profile in ('r15','retry_only'):return selected,audit
     # Preserve strict original selections. For near-identical masks only,
     # suppress lower-priority additions; overlapping people are not bbox-NMSed.
     ordered=sorted(selected,key=lambda q:(q['accept_reason']!='strict_multi',-q['score'],q['prompt']))
@@ -110,7 +110,7 @@ def encode(q):
     return dict({k:v for k,v in q.items() if k!='mask'},mask_png_hex=png.tobytes().hex(),mask_sha256=hashlib.sha256(png.tobytes()).hexdigest(),area=int(q['mask'].sum()))
 
 def segment(rgb,selection,model,profile='strict_retry'):
-    rows,stats=gather(rgb,selection,model,retry=profile!='r15')
+    rows,stats=gather(rgb,selection,model,retry=profile not in ('r15','strict_dedup'))
     t=time.perf_counter();m,audit=choose(rows,rgb,profile)
     stats['select_ms']=(time.perf_counter()-t)*1000
     return dict(masks=[encode(q) for q in m],image_embeddings=stats['image_embeddings'],profile=profile,telemetry=stats,audit=audit,applied=False,scope='experimental prompt-proven masks, not export alpha or calibrated certainty')
