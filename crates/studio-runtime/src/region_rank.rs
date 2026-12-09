@@ -27,13 +27,15 @@ fn components(map:&[f32],w:usize,h:usize,t:f32)->Vec<([usize;4],Vec<usize>,f32)>
  }out.sort_by(|a,b|b.2.total_cmp(&a.2));out.truncate(48);out
 }
 pub fn rank(rgb:&[u8],w:usize,h:usize)->Option<Vec<Candidate>>{rank_limit(rgb,w,h,8)}
-fn rank_limit(rgb:&[u8],w:usize,h:usize,limit:usize)->Option<Vec<Candidate>>{
+fn rank_limit(rgb:&[u8],w:usize,h:usize,limit:usize)->Option<Vec<Candidate>>{rank_impl(rgb,w,h,limit,false)}
+fn rank_impl(rgb:&[u8],w:usize,h:usize,limit:usize,morph:bool)->Option<Vec<Candidate>>{
  let n=w.checked_mul(h)?;if w<3||h<3||w.max(h)>384||n.checked_mul(3)?!=rgb.len(){return None}
  // Approximate display-code RGB to linear BT.709; source transfer is separately reported.
  let lut:Vec<f32>=(0..256).map(|x|{let v=x as f32/255.;if v<0.081{v/4.5}else{((v+0.099)/1.099).powf(1./0.45)}}).collect();
  let pix:Vec<_>=rgb.chunks_exact(3).map(|p|{let r=lut[p[0]as usize];let g=lut[p[1]as usize];let b=lut[p[2]as usize];
  let l=(0.41222147*r+0.53633254*g+0.05144599*b).cbrt();let m=(0.2119035*r+0.6806995*g+0.10739696*b).cbrt();let ss=(0.08830246*r+0.28171884*g+0.6299787*b).cbrt();
  [0.21045426*l+0.7936178*m-0.004072047*ss,1.9779985*l-2.4285922*m+0.4505937*ss,0.025904037*l+0.78277177*m-0.80867577*ss]}).collect();
+ let pix=if morph{smooth5(&pix,w,h)}else{pix};
  let s=sat(&pix,w,h);let mean=rect(&s,w,0,0,w,h);let m=w.min(h);let band=(m/12).max(1);let mut bins=[(0usize,[0f64;3]);512];
  for y in 0..h{for x in 0..w{if x>=band&&x<w-band&&y>=band&&y<h-band{continue}let p=pix[y*w+x];let k=|v:f32|((v.clamp(0.,0.9999)*8.)as usize).min(7);let i=k(p[0])*64+k(p[1]+0.5)*8+k(p[2]+0.5);bins[i].0+=1;for k in 0..3{bins[i].1[k]+=p[k]as f64}}}
  let mut centers:Vec<_>=bins.into_iter().filter(|v|v.0>0).collect();centers.sort_by_key(|v|std::cmp::Reverse(v.0));centers.truncate(8);
@@ -43,6 +45,7 @@ fn rank_limit(rgb:&[u8],w:usize,h:usize,limit:usize)->Option<Vec<Candidate>>{
  let p1=quantile(&background,0.95).max(0.02);let p2=quantile(&global,0.95).max(0.02);
  let norm:Vec<_>=background.iter().zip(&global).map(|(b,g)|0.65*(b/p1).min(1.)+0.35*(g/p2).min(1.)).collect();
  let sal_pixels:Vec<_>=norm.iter().map(|&v|[v,0.,0.]).collect();let sal_sat=sat(&sal_pixels,w,h);let total=rect(&sal_sat,w,0,0,w,h)[0]*n as f32;
+ let edges=if morph{edge_groups(&pix,w,h)}else{vec![]};
  let mut all=vec![];
  let mut add=|bbox:[usize;4],support:Vec<usize>,c:f32,scale:usize,source:&'static str|{
  let count=support.len();
@@ -50,11 +53,13 @@ fn rank_limit(rgb:&[u8],w:usize,h:usize,limit:usize)->Option<Vec<Candidate>>{
  let pad=(bw.min(bh)/5).max(3);let x0=x.saturating_sub(pad);let y0=y.saturating_sub(pad);let x1=(x+bw+pad).min(w);let y1=(y+bh+pad).min(h);
  let inside=rect(&sal_sat,w,x,y,x+bw,y+bh)[0];let outer=rect(&sal_sat,w,x0,y0,x1,y1)[0];let inner_area=(bw*bh)as f32;let outer_area=((x1-x0)*(y1-y0))as f32;
  let ring=(outer*outer_area-inside*inner_area)/(outer_area-inner_area).max(1.);let coverage=inside*inner_area/total.max(1e-6);
- let score=if source=="local_contrast"{0.28*c+0.17*density+0.25*(inside-ring).max(0.)+0.30*coverage}else{0.42*inside+0.28*coverage+0.30*(inside-ring).max(0.)};
+ let mut score=if source=="local_contrast"{0.28*c+0.17*density+0.25*(inside-ring).max(0.)+0.30*coverage}else{0.42*inside+0.28*coverage+0.30*(inside-ring).max(0.)};
+ if morph{score=(score+0.08*edge_evidence(bbox,&edges)).clamp(0.,1.);}
  let bbox=[x as f32/w as f32,y as f32/h as f32,bw as f32/w as f32,bh as f32/h as f32];all.push((Candidate{bbox,score,scale_support:1,contrast:c,source,geometry:None},scale,support));};
  for (k,t) in [0.38,0.52,0.66].into_iter().enumerate(){
- let groups=components(&norm,w,h,t);let mut union=[w,h,0,0];let mut support=vec![];let mut weight=0.;
- for (b,indices,c) in groups{let nc=indices.len();if nc*125>=n{union[0]=union[0].min(b[0]);union[1]=union[1].min(b[1]);union[2]=union[2].max(b[0]+b[2]);union[3]=union[3].max(b[1]+b[3]);support.extend_from_slice(&indices);weight+=nc as f32*c;}add(b,indices,c,k,"border_rarity")}
+ let closed=if morph{Some(close(&norm,w,h,t,2))}else{None};
+ let groups=components(closed.as_deref().unwrap_or(&norm),w,h,if morph{0.5}else{t});let mut union=[w,h,0,0];let mut support=vec![];let mut weight=0.;
+ for (b,indices,c) in groups{let indices:Vec<_>=if morph{indices.into_iter().filter(|&i|norm[i]>=t).collect()}else{indices};if indices.len()<6{continue}let c=if morph{indices.iter().map(|&i|norm[i]).sum::<f32>()/indices.len()as f32}else{c};let nc=indices.len();if nc*125>=n{union[0]=union[0].min(b[0]);union[1]=union[1].min(b[1]);union[2]=union[2].max(b[0]+b[2]);union[3]=union[3].max(b[1]+b[3]);support.extend_from_slice(&indices);weight+=nc as f32*c;}add(b,indices,c,k,"border_rarity")}
  if !support.is_empty(){let count=support.len();add([union[0],union[1],union[2]-union[0],union[3]-union[1]],support,weight/count as f32,k,"region_union");}}
  for (k,r) in [(m/48).max(2),(m/24).max(3),(m/12).max(4),(m/6).max(6)].into_iter().enumerate(){
  let mut map=vec![0.;n];for y in 0..h{for x in 0..w{let p=pix[y*w+x];let b=rect(&s,w,x.saturating_sub(r),y.saturating_sub(r),(x+r+1).min(w),(y+r+1).min(h));map[y*w+x]=dist(p,b)}}
@@ -64,6 +69,7 @@ fn rank_limit(rgb:&[u8],w:usize,h:usize,limit:usize)->Option<Vec<Candidate>>{
  let mut core=[w,h,0,0];let mut selected=vec![];for &i in &indices{if map[i]>=threshold.max(peak*0.60){let(xx,yy)=(i%w,i/w);core[0]=core[0].min(xx);core[1]=core[1].min(yy);core[2]=core[2].max(xx+1);core[3]=core[3].max(yy+1);selected.push(i)}}
  if selected.len()>=6&&core[2]-core[0]>=3&&core[3]-core[1]>=3{add([core[0],core[1],core[2]-core[0],core[3]-core[1]],selected,(c/threshold/3.).min(1.),k+3,"local_contrast")}else{add(b,indices,(c/threshold/3.).min(1.),k+3,"local_contrast")}
  }}
+ if morph{for (b,ids,_) in edges.iter().take(24){let [x,y,bw,bh]=*b;let support:Vec<_>=(y..y+bh).flat_map(|yy|(x..x+bw).map(move|xx|yy*w+xx)).filter(|&i|norm[i]>=0.38).collect();if support.len()>=6&&ids.len()>=6{let c=support.iter().map(|&i|norm[i]).sum::<f32>()/support.len()as f32;add(*b,support,c,7,"contour_proposal");}}}
  all.sort_by(|a,b|b.0.score.total_cmp(&a.0.score));
  let mut kept:Vec<(Candidate,u8,Vec<usize>)>=vec![];
  for (c,k,indices) in all{if let Some((a,bits,_))=kept.iter_mut().find(|(a,_,_)|iou(a.bbox,c.bbox)>=0.55){*bits|=1<<k;a.scale_support=bits.count_ones()as usize;}else{kept.push((c,1<<k,indices));}}
@@ -156,3 +162,52 @@ pub fn selective(rgb:&[u8],w:usize,h:usize,low:&[u8],lw:usize,lh:usize)->Option<
  Some((candidates,tiles))
 }
 
+
+// Separable binomial smoothing; evidence-only, never modifies an applied mask.
+fn smooth5(p:&[[f32;3]],w:usize,h:usize)->Vec<[f32;3]>{
+ let kernel=[1.,4.,6.,4.,1.];let mut tmp=vec![[0.;3];p.len()];let mut out=tmp.clone();
+ for y in 0..h{for x in 0..w{for k in 0..5{let xx=(x as isize+k as isize-2).clamp(0,w as isize-1)as usize;for c in 0..3{tmp[y*w+x][c]+=p[y*w+xx][c]*kernel[k]/16.;}}}}
+ for y in 0..h{for x in 0..w{for k in 0..5{let yy=(y as isize+k as isize-2).clamp(0,h as isize-1)as usize;for c in 0..3{out[y*w+x][c]+=tmp[yy*w+x][c]*kernel[k]/16.;}}}}out
+}
+fn close(map:&[f32],w:usize,h:usize,t:f32,r:usize)->Vec<f32>{
+ fn pass(v:&[f32],w:usize,h:usize,r:usize,dilate:bool)->Vec<f32>{
+  let mut s=vec![0u32;(w+1)*(h+1)];let stride=w+1;
+  for y in 0..h{let mut row=0;for x in 0..w{row+=u32::from(v[y*w+x]>=0.5);s[(y+1)*stride+x+1]=s[y*stride+x+1]+row;}}
+  let mut out=vec![0.;w*h];for y in 0..h{for x in 0..w{let x0=x.saturating_sub(r);let y0=y.saturating_sub(r);let x1=(x+r+1).min(w);let y1=(y+r+1).min(h);
+   let n=s[y1*stride+x1]+s[y0*stride+x0]-s[y0*stride+x1]-s[y1*stride+x0];let area=((x1-x0)*(y1-y0))as u32;
+   out[y*w+x]=if (dilate&&n>0)||(!dilate&&n==area){1.}else{0.};}}out
+ }
+ let binary:Vec<_>=map.iter().map(|&x|if x>=t{1.}else{0.}).collect();pass(&pass(&binary,w,h,r,true),w,h,r,false)
+}
+fn edge_groups(p:&[[f32;3]],w:usize,h:usize)->Vec<([usize;4],Vec<usize>,f32)>{
+ let mut g=vec![0.;w*h];for y in 1..h-1{for x in 1..w-1{let i=y*w+x;g[i]=(dist2(p[i-1],p[i+1])+dist2(p[i-w],p[i+w])).sqrt();}}
+ let t=quantile(&g,0.85).max(0.035);let closed=close(&g,w,h,t,1);
+ components(&closed,w,h,0.5).into_iter().filter_map(|(b,ids,_)|{let q:Vec<_>=ids.into_iter().filter(|&i|g[i]>=t).collect();if q.len()<6{return None}let strength=q.iter().map(|&i|g[i]).sum::<f32>();Some((b,q,strength))}).collect()
+}
+// Edge Boxes-inspired containment evidence; not the full published algorithm.
+fn edge_evidence(b:[usize;4],groups:&[([usize;4],Vec<usize>,f32)])->f32{
+ let [x,y,w,h]=b;let mut good=0.;let mut bad=0.;
+ for (g,_,s) in groups{let [a,b,c,d]=*g;let intersection=(x+w).min(a+c).saturating_sub(x.max(a))*(y+h).min(b+d).saturating_sub(y.max(b));if intersection==0{continue}
+  if a>=x&&b>=y&&a+c<=x+w&&b+d<=y+h{good+=s}else{bad+=s*(intersection as f32/(c*d).max(1)as f32)}
+ }(good-bad)/(good+bad+1e-6)
+}
+/// Research route: contrast and morphology propose independently; geometry
+/// arbitrates without ground truth. Baseline and alternate scores not conflated.
+pub fn selective_sandwich(rgb:&[u8],w:usize,h:usize,low:&[u8],lw:usize,lh:usize)->Option<(Vec<Candidate>,usize)>{
+ let (base,tiles)=selective(rgb,w,h,low,lw,lh)?;let morph=rank_impl(low,lw,lh,16,true)?;
+ if base.is_empty(){return Some((morph.into_iter().take(8).collect(),tiles))}
+ let mut out=base.clone();
+ if let Some(m)=morph.first(){if iou(m.bbox,base[0].bbox)<0.5{
+  if let Some((i,_))=base.iter().enumerate().skip(1).filter(|(_,p)|iou(m.bbox,p.bbox)>=0.5).max_by(|(_,a),(_,b)|iou(m.bbox,a.bbox).total_cmp(&iou(m.bbox,b.bbox))){
+   let mut c=out.remove(i);c.source="sandwich_agreement";out.insert(0,c);
+  }
+ }}
+ let mut selected=Vec::with_capacity(8);for i in 0..out.len().max(morph.len()){
+  for c in [out.get(i),morph.get(i)].into_iter().flatten(){if selected.iter().all(|p:&Candidate|iou(c.bbox,p.bbox)<0.75){selected.push(c.clone());if selected.len()==8{return Some((selected,tiles))}}}
+ }Some((selected,tiles))
+}
+#[cfg(test)]mod sandwich_tests{use super::*;
+ #[test]fn closure_connects_without_erasing_original_support(){let(w,h)=(20,20);let mut m=vec![0.;w*h];for y in 5..15{for x in 5..15{if x!=10{m[y*w+x]=1.;}}}let c=close(&m,w,h,0.5,1);assert_eq!(c[10*w+10],1.);assert_eq!(m[10*w+10],0.);assert_eq!(c[0],0.);}
+ #[test]fn edge_containment_prefers_enclosed(){let e=vec![([5,5,5,5],vec![0;6],2.)];assert!(edge_evidence([4,4,8,8],&e)>0.9);assert!(edge_evidence([7,7,8,8],&e)<0.);}
+ #[test]fn flat_and_bounded(){let a=vec![90;64*48*3];let b=vec![90;32*24*3];assert!(selective_sandwich(&a,64,48,&b,32,24).unwrap().0.is_empty());}
+}
