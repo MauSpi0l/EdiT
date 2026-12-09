@@ -15,7 +15,7 @@ pub struct Request{pub source_sha256:String,pub frames:Vec<Frame>,#[serde(defaul
 #[derive(Clone,Debug,Serialize)]
 pub struct Observation{pub id:u64,pub class_id:u8,pub bbox:Option<Box4>,pub prediction:Option<Box4>,pub detection_index:Option<usize>,pub state:&'static str,pub confidence:Option<f64>,pub appearance_updated:bool,#[serde(skip_serializing_if="Option::is_none")]pub extent_estimate:Option<Box4>,#[serde(skip_serializing_if="Option::is_none")]pub visible_fraction:Option<f64>,#[serde(skip_serializing_if="Option::is_none")]pub occlusion_direction:Option<&'static str>}
 #[derive(Clone,Debug,Serialize)]
-pub struct OutputFrame{pub frame:u64,pub observations:Vec<Observation>,pub edges_evaluated:usize,pub edges_pruned:usize,pub weak_matches:usize,pub ambiguous:usize,pub partial_matches:usize,pub flow_matches:usize}
+pub struct OutputFrame{pub frame:u64,pub observations:Vec<Observation>,pub edges_evaluated:usize,pub edges_pruned:usize,pub weak_matches:usize,pub ambiguous:usize,pub partial_matches:usize,pub flow_matches:usize,#[serde(skip_serializing_if="is_zero")]pub certified_passes:usize}
 #[derive(Serialize)]
 pub struct Report{pub source_sha256:String,pub frames:Vec<OutputFrame>,pub applied:bool,pub scope:&'static str}
 #[derive(Clone)]
@@ -126,6 +126,7 @@ pub(crate) fn assign(a:&[Vec<f64>])->Vec<usize>{
 /// Exact objective, tie ordering may differ from dense Hungarian.
 /// Exact lower-bound certificate: the sum of row minima is attainable
 /// if all unique real minima have distinct columns. Unmatched is private.
+fn is_zero(n:&usize)->bool{*n==0}
 fn certified_rows(a:&[Vec<f64>],m:usize)->Option<Vec<usize>>{
  let mut used=vec![false;m];let mut out=Vec::with_capacity(a.len());
  for row in a{let mut best=UNMATCHED;let mut j=m;let mut tied=false;
@@ -192,6 +193,7 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  let inter=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.)*((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);
  inter/(a[2]*a[3]).max(1e-12)>=0.30})).collect();
  let mut obs=vec![];let mut used=vec![false;f.detections.len()];let mut blocked=used.clone();let mut matched=vec![false;tracks.len()];let(mut edges,mut pruned,mut weak_matches,mut ambiguous,mut partial_matches,mut flow_matches)=(0,0,0,0,0,0);
+ let mut certified_passes=0usize;
  let passes: &[(bool,u8)]=if staged{&[(false,1),(false,2),(true,1)]}else{&[(false,0),(true,0)]};
  for &(weak,shelf) in passes{
  if weak&&(req.geometry_only||f.flow_supported){continue}
@@ -220,7 +222,7 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  if n>1e-5{(c+0.12*(1.-((u[0]*v[0]+u[1]*v[1])/n).clamp(-1.,1.))*0.5).min(UNMATCHED-1e-8)}else{c}
  }else{c};
  let c=if policy==Policy::AgeWeighted&&c<UNMATCHED{(c+0.025*(f.frame-t.last-1).min(8)as f64+if t.hits<2{0.035}else{0.}).min(UNMATCHED-1e-8)}else{c};edges+=1;if c==BAD{pruned+=1}row.push(c);hs.push(h)}row.extend(std::iter::repeat(UNMATCHED).take(ti.len()));matrix.push(row);hypotheses.push(hs)}
- let solution=if sandwich{certified_rows(&matrix,di.len()).unwrap_or_else(||sparse_assign(&matrix,di.len()))}else if cooperative{sparse_assign(&matrix,di.len())}else{assign(&matrix)};
+ let solution=if sandwich{if let Some(x)=certified_rows(&matrix,di.len()){if !matrix.is_empty()&&!di.is_empty(){certified_passes+=1}x}else{sparse_assign(&matrix,di.len())}}else if cooperative{sparse_assign(&matrix,di.len())}else{assign(&matrix)};
  // Resolve ambiguous pairs before mutating any track or assignment.
  if !req.geometry_only&&!cooperative{for (r,&c) in solution.iter().enumerate(){if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;for(k,&v)in matrix[r][..di.len()].iter().enumerate(){if v<UNMATCHED{blocked[di[k]]=true}}}}}
  for (r,c) in solution.into_iter().enumerate(){
@@ -249,7 +251,7 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  let id=next;next+=1;tracks.push(Track{id,class_id:d.class_id,b:d.bbox,v:[0.;2],last:f.frame,hits:1,anchor:d.appearance.clone(),learned:d.appearance.clone(),hold:2,partial:false,regions:d.regions.clone(),last_detector:f.frame,motion:crate::temporal_motion::Motion::new(req.adaptive_motion&&!req.geometry_only)});
  obs.push(Observation{id,class_id:d.class_id,bbox:Some(d.bbox),prediction:None,detection_index:Some(j),state:"tentative",confidence:Some(d.confidence),appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None});
  }
- obs.sort_by_key(|q|q.id);out.push(OutputFrame{frame:f.frame,observations:obs,edges_evaluated:edges,edges_pruned:pruned,weak_matches,ambiguous,partial_matches,flow_matches});
+ obs.sort_by_key(|q|q.id);out.push(OutputFrame{frame:f.frame,observations:obs,edges_evaluated:edges,edges_pruned:pruned,weak_matches,ambiguous,partial_matches,flow_matches,certified_passes});
  }
  Ok(Report{source_sha256:req.source_sha256.clone(),frames:out,applied:false,scope:"online box association; predicted occluded boxes separate from observations; no export mask or identity guarantee"})
 }
