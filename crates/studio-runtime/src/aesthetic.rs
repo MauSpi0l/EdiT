@@ -224,13 +224,14 @@ pub fn composition_frame_mode(r:&Runner,path:&Path,frame:u64,selective:bool)->Re
  let report=composition_batch(r,path,&[frame],selective,false)?;
  Ok(report["frames"][0].clone())
 }
-pub fn composition_frame_experimental(r:&Runner,path:&Path,frame:u64)->Result<Value>{let report=composition_batch_mode(r,path,&[frame],true,false,1)?;Ok(report["frames"][0].clone())}
-pub fn composition_frame_sandwich(r:&Runner,path:&Path,frame:u64)->Result<Value>{let report=composition_batch_mode(r,path,&[frame],true,false,2)?;Ok(report["frames"][0].clone())}
+pub fn composition_frame_experimental(r:&Runner,path:&Path,frame:u64)->Result<Value>{let report=composition_batch_mode(r,path,&[frame],true,false,1,None)?;Ok(report["frames"][0].clone())}
+pub fn composition_frame_sandwich(r:&Runner,path:&Path,frame:u64)->Result<Value>{let report=composition_batch_mode(r,path,&[frame],true,false,2,None)?;Ok(report["frames"][0].clone())}
 /// Same CFR clock and filter as the single-frame analysis. One source lease
 /// per bounded batch, exact byte equality for result reuse, no near-match reuse.
-pub fn composition_batch(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank_only:bool)->Result<Value>{composition_batch_mode(r,path,frames,selective,rank_only,0)}
-pub fn composition_batch_sandwich(r:&Runner,path:&Path,frames:&[u64],rank_only:bool)->Result<Value>{composition_batch_mode(r,path,frames,true,rank_only,2)}
-fn composition_batch_mode(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank_only:bool,experimental:u8)->Result<Value>{
+pub fn composition_batch(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank_only:bool)->Result<Value>{composition_batch_mode(r,path,frames,selective,rank_only,0,None)}
+pub fn composition_batch_sandwich(r:&Runner,path:&Path,frames:&[u64],rank_only:bool)->Result<Value>{composition_batch_mode(r,path,frames,true,rank_only,2,None)}
+pub fn composition_batch_shared(r:&Runner,path:&Path,frames:&[u64],output:&Path)->Result<Value>{composition_batch_mode(r,path,frames,true,true,2,Some(output))}
+fn composition_batch_mode(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank_only:bool,experimental:u8,shared:Option<&Path>)->Result<Value>{
  if frames.is_empty()||frames.len()>32||frames.windows(2).any(|p|p[0]>=p[1]){return Err(err("Composition batch requires 1–32 increasing unique frames"))}
  if frames.last().unwrap()-frames[0]>900{return Err(err("Composition batch span exceeds 30 seconds"))}
  let started=std::time::Instant::now();let source=inspect_mode(r,path,false)?;
@@ -246,21 +247,24 @@ fn composition_batch_mode(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank
  r.ff(ss(&["-noautorotate","-i",&source.path,"-map","0:v:0","-an","-sn","-dn","-vf",&filter,"-fps_mode","passthrough","-frames:v",&count,"-threads","1","-f","rawvideo",&strpath(&raw)?]),None,false)?;
  let size=rw*rh*3;if fs::metadata(&raw)?.len()!=(size*frames.len())as u64{return Err(err("Composition batch frame count mismatch"))}
  let bytes=fs::read(raw)?;r.check()?;if hash(Path::new(&source.path))?!=source.sha256{return Err(err("Composition source changed"))}
- let input_ms=started.elapsed().as_secs_f64()*1000.;let mut out:Vec<Value>=vec![];let mut origins:Vec<usize>=vec![];let mut hits=0;
+ let input_ms=started.elapsed().as_secs_f64()*1000.;let mut out:Vec<Value>=vec![];let mut origins:Vec<usize>=vec![];let mut hits=0;let mut planes=Vec::<u8>::new();
  for (i,(&frame,data)) in frames.iter().zip(bytes.chunks_exact(size)).enumerate(){
   r.check()?;if let Some(j)=origins.iter().copied().find(|&j|&bytes[j*size..(j+1)*size]==data){
    let mut report=out[j].clone();report["frame"]=json!(frame);report["timings_ms"]=json!({"input_verify_decode":0.,"rank":0.,"atlas":0.});report["reused_from_frame"]=json!(frames[j]);out.push(report);hits+=1;
-  }else{out.push(composition_pixels(data,w,h,&source.sha256,frame,selective,rank_only,experimental,input_ms/frames.len()as f64)?);origins.push(i);}
+  }else{out.push(composition_pixels(data,w,h,&source.sha256,frame,selective,rank_only,experimental,input_ms/frames.len()as f64,if shared.is_some(){Some(&mut planes)}else{None})?);origins.push(i);}
  }
  r.check()?;if hash(Path::new(&source.path))?!=source.sha256{return Err(err("Composition source changed during analysis"))}
- Ok(json!({"schema":1,"source_sha256":source.sha256,"frames":out,"decoded_frames":frames.len(),"analysis_cache_hits":hits,"input_verify_decode_ms":input_ms,"total_ms":started.elapsed().as_secs_f64()*1000.,"cache_scope":"exact RGB byte equality within one verified source batch; no temporal approximation","rank_only":rank_only}))
+ let mut result=json!({"schema":1,"source_sha256":source.sha256,"frames":out,"decoded_frames":frames.len(),"analysis_cache_hits":hits,"input_verify_decode_ms":input_ms,"total_ms":started.elapsed().as_secs_f64()*1000.,"cache_scope":"exact RGB byte equality within one verified source batch; no temporal approximation","rank_only":rank_only});
+ if let Some(output)=shared{use std::io::Write;use sha2::{Digest,Sha256};r.check()?;let mut file=fs::OpenOptions::new().write(true).create_new(true).open(output)?;file.write_all(&planes)?;file.sync_all()?;result["shared_raster"]=json!({"format":"rgb24-packed-low-v1","bytes":planes.len(),"sha256":format!("{:x}",Sha256::digest(&planes)),"unique_planes":origins.len()});result["total_ms"]=json!(started.elapsed().as_secs_f64()*1000.);}
+ Ok(result)
 }
-fn composition_pixels(bytes:&[u8],w:usize,h:usize,sha:&str,frame:u64,selective:bool,rank_only:bool,experimental:u8,input_ms:f64)->Result<Value>{
+fn composition_pixels(bytes:&[u8],w:usize,h:usize,sha:&str,frame:u64,selective:bool,rank_only:bool,experimental:u8,input_ms:f64,shared:Option<&mut Vec<u8>>)->Result<Value>{
  let(rw,rh)=(w*2,h*2);let timer=std::time::Instant::now();
  let mut low=vec![0u8;w*h*3];for y in 0..h{for x in 0..w{for k in 0..3{let i=((y*2)*rw+x*2)*3+k;low[(y*w+x)*3+k]=((bytes[i]as u16+bytes[i+3]as u16+bytes[i+rw*3]as u16+bytes[i+rw*3+3]as u16+2)/4)as u8;}}}
  let (ranked,tiles)=if experimental==2{region_rank::selective_sandwich(&bytes,rw,rh,&low,w,h).ok_or("Invalid sandwich grid")?}else if experimental==1{region_rank::selective_experimental(&bytes,rw,rh,&low,w,h).ok_or("Invalid experimental grid")?}else if selective{region_rank::selective(&bytes,rw,rh,&low,w,h).ok_or("Invalid selective grid")?}else{(region_rank::rank(&bytes,rw,rh).ok_or("Invalid ranking grid")?,0)};let rank_ms=timer.elapsed().as_secs_f64()*1000.;let atlas_timer=std::time::Instant::now();let detail=if rank_only{None}else{Some(spatial_evidence::detailed(&low,w,h).ok_or("Invalid composition grid")?)};
  use sha2::{Digest,Sha256};let analysis_raster_sha256=format!("{:x}",Sha256::digest(&low));
  let mut report=json!({"schema":2,"analysis_raster_sha256":analysis_raster_sha256,"source_sha256":sha,"frame":frame,"clock":"CFR30 analysis, not source PTS","grid":[w,h],"ranking_grid":if selective{[w,h]}else{[rw,rh]},"rank_mode":if experimental==2{"sandwich_r13"}else if experimental==1{"experimental_r12"}else if selective{"selective"}else{"full"},"refined_tiles":tiles,"ranked_regions":ranked,"timings_ms":{"input_verify_decode":input_ms,"rank":rank_ms,"atlas":atlas_timer.elapsed().as_secs_f64()*1000.},"region_geometry_scope":"exact threshold support on analysis raster; covariance ellipse is extrapolation, not silhouette or identity","ranking_scope":"approximate BT709 linear opponent contrast; not identity or calibrated confidence","scope":"RGB code-value evidence, not semantic object segmentation"});
+ if let Some(planes)=shared{let offset=planes.len();planes.extend_from_slice(&low);report["shared_offset"]=json!(offset);report["shared_length"]=json!(low.len());}
  if let Some(d)=detail{report["analysis"]=json!(d.base);report["geometry"]=json!({"lines":d.lines,"convergence":d.convergence});report["scales"]=json!(d.scales);report["hierarchy"]=json!(d.hierarchy);report["atlas"]=json!(d.atlas);}
  Ok(report)
 }
