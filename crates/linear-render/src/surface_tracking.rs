@@ -151,6 +151,10 @@ pub fn track(a:&[u8],b:&[u8],mask:&[u8],w:usize,h:usize,radius:usize)->Result<Su
 #[cfg(test)]mod tests{use super::*;
  fn fixture()->(Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>){let(w,h)=(96,80);let(mut a,mut b,mut m,mut n)=(vec![0;w*h],vec![0;w*h],vec![0;w*h],vec![0;w*h]);let mut s=123u32;for y in 12..65{for x in 12..80{s=s.wrapping_mul(1664525).wrapping_add(1013904223);let p=(s>>24)as u8;a[y*w+x]=p;b[(y+3)*w+x+2]=p;m[y*w+x]=1;n[(y+3)*w+x+2]=1;}}(a,b,m,n)}
  #[test]fn translation_mask(){let(a,b,m,n)=fixture();let q=track(&a,&b,&m,96,80,5).unwrap();assert_eq!(q.mask.unwrap(),n);assert!(q.inliers>=6)}
+ #[test]fn local_density_small_object(){let(w,h)=(192,144);let(mut a,mut b,mut m)=(vec![0;w*h],vec![0;w*h],vec![0;w*h]);let mut s=123u32;
+ for y in 40..75{for x in 70..84{s=s.wrapping_mul(1664525).wrapping_add(1013904223);let p=(s>>24)as u8;a[y*w+x]=p;b[(y+1)*w+x+2]=p;m[y*w+x]=1;}}
+ let old=Anchor::prepare(&a,&m,w,h).unwrap();let new=Anchor::prepare_dense(&a,&m,w,h).unwrap();assert!(new.points.len()>=6&&new.points.len()>old.points.len());
+ let (r,_)=new.propagate_adaptive(&b,5).unwrap();assert!(r.mask.is_some());}
  #[test]fn textureless_requires_refresh(){let a=vec![0;96*80];let m=vec![1;96*80];assert!(track(&a,&a,&m,96,80,5).unwrap().mask.is_none())}
  #[test]fn invalid_mask(){let a=vec![0;96*80];let m=vec![2;96*80];assert!(track(&a,&a,&m,96,80,5).is_err())}
  #[test]fn similarity_fit(){let t=Transform{a:1.02,b:0.1,tx:2.,ty:-1.};let ps:Vec<_>=(0..12).map(|i|{let p=[(i%4)as f64*10.,(i/4)as f64*12.];Point{before:p,after:t.map(p),error:0.}}).collect();let(q,n)=fit(&ps).unwrap();assert_eq!(n,12);assert!((q.b-t.b).abs()<1e-9);}
