@@ -1,0 +1,23 @@
+# R16 — Bounded Spatial Engine
+Scope: Branch and Bound, ARM Mali-inspired tile locality, MSER, Guided Filter only. No new neural model, Halide or active feature acquisition. Existing R13 Rust native selector, R15 rank objective and default CLI path preserved. Base R15 fixed commit b1e75277b208e7bdaca035fc07feef8cdc3e268a.
+
+## R15 certified reference
+Run 48258931545 editorial + class_masks succeeded. Same-source editorial 100 derived variants: R13 63/75, OpenCV 67/79, R15 geometry 66/85, adaptive Nano 72/85, adaptive Tiny 71/85, always Tiny 71/86, both + signed local 71/87 (Top1/Top8). Nano adaptive 52 calls vs Tiny always 100; median additional selection+inference 52.647 vs 92.233 ms; not end-to-end. R15 class-masks 29/63 matches, 34 emitted, 85.29% precision, 46.03% recall. R15 Brier .256608 rejected vs constant. No general 100% claim.
+
+## Exact bounded ranking
+For family rank j starting at 1, contribution IoU/j <=1/j. After evaluating rank 1, remaining family score <= max(rank1_iou, 1/2), or exact for singleton. Sum of family bounds (extra family weight .25) bounds original R15 objective. Heap best-first candidate evaluation, stable original index tie order. Stop after exact top-k nonmaximum suppression; per-family skip when remaining rank cap cannot beat current maximum. Intent route delegated to original R15 explicit class/click rules. No pruning of pixel connectivity or unmeasured proposals. Count rank IoU only (exclude dedup/NMS), compare elapsed rank time independently. Does not improve accuracy by itself; exact equivalence required.
+## Global MSER
+OpenCV MSER on whole low raster <=192, true connected pixel mask; candidates contrast-verified against neighboring ring, bounded output 8. It is never tiled or cut by spatial pruning. Recovery is optional and activated on uncertain selection, or mask request. No semantic classification. Existing Nano preferred; Tiny only if configured, separate ablation; no new mandatory dependency.
+## Local guided filter
+Grayscale guide and seed mask, local linear model with two radius-r box-filter stages. Core tiles require 2r halo on each side; replicate only true frame boundary, no synthetic tile-edge evidence. Global when estimated scratch <= budget, otherwise choose tile size, fail when budget cannot be met. Default scratch estimate 1 MiB, 16 float32 planes; not actual RSS, memory traffic, or an absolute allocator limit. Tiling can increase processed pixels and elapsed time. Compare global/tile max absolute error <=2e-5. Refine MSER actual mask only when bbox agreement >=.5 and structural acceptance (mask agreement, area ratio, uncertainty band). No mask hallucination: failure emits needs_sam, successful output is preview_candidate, not export alpha or certified semantics. Optional explicit SAM request still executes SAM for final-quality masks. No automatic SAM bypass or quality claim.
+## Compatibility manager
+Stage audit records exact pruning counts, global MSER, and guided filter plan, preserves original ranking for strong consensus. Never prune MSER tree based on tile-local score; never run guided filter without seed or halo; no automatic journal application. Existing high/low hash cache and temporal verification retained in optional --r16 CLI. Preview and SAM evidence separated.
+Usage: python providers/spatial/intent_composition.py --r16 --preview-masks --exe target/release/douno-studio --nano nano.onnx --nano-sha VERIFIED_SHA --output out.json frame.ppm
+Optional --tiny and --tiny-sha, --intent, --sam and --sam-sha. Default no --r16 preserves R15. No native Rust port of new Python research provider or GPU tile execution yet.
+## Validation
+Intermediate R16 workflow 48259506874 unit step passed five tests: 120 random proposal pools x four k budgets, exact equality including scores and margins, tie and intent behavior, tile halo parity on 3 radii, cross-tile MSER, manager audit. Full current-head benchmark pending at document creation. Editorial benchmark compares exhaustive vs exact bounded rank, MSER ablation, Nano-only manager and optional Tiny escalation on verified same decoded pixels. Independent 24 photos benchmark measures one-to-one mask IoU .5, number of preview candidates and fallback requests, not executed SAM savings. No source redistribution. Final benchmark must pass before promotion. No 2D closure claim.
+## Sources
+ARM Mali tile locality: https://arm-software.github.io/magog/docs/03_mobile_gpus/03_tile_based_renderers/
+MSER: https://www.vlfeat.org/api/mser-fundamentals.html
+Guided filter: https://people.csail.mit.edu/kaiming/eccv10/index.html
+Original independent implementations of rank bound and guided arithmetic; existing OpenCV APIs for MSER/box filter. No third-party code copied, no weights bundled.
