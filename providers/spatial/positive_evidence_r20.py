@@ -51,7 +51,7 @@ def extra_prompts(low,high,target,limit=4):
         if len(out)>=limit:break
     return out
 
-def collect(rgb,high_rgb,selection,low_dets,detector,model,target,high_mode=True,union_mode=True):
+def collect(rgb,high_rgb,selection,low_dets,detector,model,target,high_mode=True,union_mode=True,audit_pool=None):
     """All candidates use the same low SAM embedding; true higher-res Nano is optional."""
     t=time.perf_counter();high=[];high_ms=0.
     if high_mode:
@@ -60,6 +60,7 @@ def collect(rgb,high_rgb,selection,low_dets,detector,model,target,high_mode=True
     base=selection['regions'][:8];extra=extra_prompts(base,high,target) if high_mode else []
     sel=dict(selection,regions=base+extra)
     rows,stats=gather(rgb,sel,model,'lazy',max_prompts=12)
+    if audit_pool is not None:audit_pool.extend(rows)
     qs=[]
     for row in rows:
         q=raw_choice(row)
@@ -68,7 +69,7 @@ def collect(rgb,high_rgb,selection,low_dets,detector,model,target,high_mode=True
     if union_mode:u,union_ms=verify_masked(rgb,qs,detector,target)
     lab=cv.cvtColor(rgb,cv.COLOR_RGB2LAB).astype(np.float32)/255. if qs else None
     for q,e in zip(qs,u):q['positive_features']=features(rgb,q,low_dets,high,e,target,lab).tolist()
-    stats.update(high_ms=high_ms,union_ms=union_ms,extra_prompts=len(extra),low_prompts=len(base),total_ms=(time.perf_counter()-t)*1000)
+    stats.update(high_ms=high_ms,union_ms=union_ms,extra_prompts=len(extra),low_prompts=len(base),prompt_boxes=[p['bbox'] for p in sel['regions']],total_ms=(time.perf_counter()-t)*1000)
     return qs,stats
 
 def classify(qs,model=None,threshold=None):
