@@ -392,3 +392,29 @@ fn manual_mask_layers_native_pixels(){
  println!("MANUAL_RECOVERY_ACCEPTANCE {}",json!({"occluded_frame":5,"correction_frame":8,"later_observations_retained":true,"gap_publication_refused":true}));
  println!("MANUAL_MASK_ACCEPTANCE {}",json!({"frames":12,"point_final_x":end,"base_pixel_unchanged":true,"outside_pixel_unchanged":true,"overlay_pixel":overlay,"original_unchanged":true,"locked_rejected":true}));
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn timeline_tracking_mask_roundtrip(){
+ use std::io::Cursor;
+ use sha2::{Sha256,Digest};
+ let dir=std::env::temp_dir().join(format!("pr015-track-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let src=dir.join("red.mp4");r.ff(args(&["-f","lavfi","-i","color=c=red:s=192x108:r=30:d=1","-c:v","libx264","-threads","2","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",src.to_str().unwrap()]),None,false).unwrap();
+ let mut p=plan(&r,&[src],"","cine","",false).unwrap();p.profile="test".into();p.assume_sdr=true;p.shots[0].frames=3;p.normalize=false;
+ let item=format!("v:{}",p.shots[0].id);let v1=dir.join("v1.json");let v2=dir.join("v2.json");let j=dir.join("journal");save_new(&v1,&p).unwrap();migration::migrate(&v1,&v2).unwrap();commands::init(&v2,&j).unwrap();
+ let bundle=dir.join("bundle");timeline_tracking::source(&j,&item,&bundle,&r).unwrap();let m:serde_json::Value=serde_json::from_slice(&fs::read(bundle.join("manifest.json")).unwrap()).unwrap();let w=m["width"].as_u64().unwrap()as usize;let h=m["height"].as_u64().unwrap()as usize;
+ let hashes=m["raster_sha256"].as_array().unwrap();assert!(hashes.windows(2).all(|z|z[0]==z[1]));
+ let frames:Vec<_>=(0..3).map(|i|json!({"frame":i,"pixel_sha256":hashes[i],"proposals":[]})).collect();
+ let rows:Vec<_>=(0..3).map(|i|json!({"frame":i,"detections":[{"bbox":[0.,0.,0.5,1.],"class_id":0,"confidence":0.99}]})).collect();
+ let req:douno_linear_render::tracking_adaptive_masks::Request=serde_json::from_value(json!({"tracking":{"source_sha256":m["source_sha256"],"frames":rows},"width":w,"height":h,"frames":frames,"exact_reuse":true,"exact_hold":true,"association":"history"})).unwrap();
+ let mut mask=vec![0u8;w*h];for y in 0..h{mask[y*w..y*w+w/2].fill(1);}
+ let mut replies=serde_json::to_vec(&json!({"frame":0,"masks":[{"detection_index":0,"mask_sha256":format!("{:x}",Sha256::digest(&mask))}]})).unwrap();replies.push(b'\n');replies.extend_from_slice(&mask);
+ let mut prompts=vec![];let rep=douno_linear_render::tracking_adaptive_masks::run(&req,Cursor::new(fs::read(bundle.join("frames.rgb")).unwrap()),Cursor::new(replies),&mut prompts).unwrap();assert_eq!(rep.audit.provider_calls,1);assert_eq!(rep.audit.propagated,2);
+ let track=rep.frames[0].items[0].id;let report=dir.join("report.json");save_new(&report,&rep).unwrap();
+ let request=dir.join("edit.json");timeline_tracking::request(&j,&item,track,&report,&request,&r).unwrap();
+ commands::commit(&j,commands::read_request(&request).unwrap()).unwrap();
+ let proof=dir.join("tracked.ppm");let receipt=sequence::proof(&j,2,320,&proof,&r).unwrap();assert_eq!(receipt["revision"],1);let bytes=fs::read(&proof).unwrap();let data=bytes.splitn(4,|&x|x==b'\n').nth(3).unwrap();assert_eq!(data.len(),320*180*3);assert!(data[(90*320+70)*3]>180);assert!(data[(90*320+250)*3]<10);
+ let scopes=timeline_scopes::read(&j,2,&dir.join("scopes.json"),&r).unwrap();assert_eq!(scopes["revision"],1);assert!(scopes["channels"]["r"]["max"].as_f64().unwrap()>70.);
+ let out=dir.join("tracked.mp4");let result=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(result["frames"],3);assert_eq!(result["samples_per_channel"],4800);
+ let mut bad=serde_json::to_value(&rep).unwrap();bad["raster_sha256"][1]=json!("0".repeat(64));let wrong=dir.join("wrong.json");save_new(&wrong,&bad).unwrap();assert!(timeline_tracking::request(&j,&item,track,&wrong,&dir.join("bad-edit.json"),&r).is_err());
+ println!("PR015_TRACKING_EDITOR_ACCEPTANCE frames=3 association=history provider_calls=1 propagated=2 export_frames=3 samples=4800 source_mismatch_rejected=true scopes=true");
+}
