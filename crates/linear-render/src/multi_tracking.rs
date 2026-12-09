@@ -15,7 +15,7 @@ pub struct Request{pub source_sha256:String,pub frames:Vec<Frame>,#[serde(defaul
 #[derive(Clone,Debug,Serialize)]
 pub struct Observation{pub id:u64,pub class_id:u8,pub bbox:Option<Box4>,pub prediction:Option<Box4>,pub detection_index:Option<usize>,pub state:&'static str,pub confidence:Option<f64>,pub appearance_updated:bool,#[serde(skip_serializing_if="Option::is_none")]pub extent_estimate:Option<Box4>,#[serde(skip_serializing_if="Option::is_none")]pub visible_fraction:Option<f64>,#[serde(skip_serializing_if="Option::is_none")]pub occlusion_direction:Option<&'static str>}
 #[derive(Clone,Debug,Serialize)]
-pub struct OutputFrame{pub frame:u64,pub observations:Vec<Observation>,pub edges_evaluated:usize,pub edges_pruned:usize,pub weak_matches:usize,pub ambiguous:usize,pub partial_matches:usize,pub flow_matches:usize,#[serde(skip_serializing_if="is_zero")]pub certified_passes:usize}
+pub struct OutputFrame{pub frame:u64,pub observations:Vec<Observation>,pub edges_evaluated:usize,pub edges_pruned:usize,pub weak_matches:usize,pub ambiguous:usize,pub partial_matches:usize,pub flow_matches:usize,#[serde(skip_serializing_if="is_zero")]pub certified_passes:usize,#[serde(skip_serializing_if="is_zero")]pub dual_certified:usize,#[serde(skip_serializing_if="is_zero")]pub dual_attempts:usize,#[serde(skip_serializing_if="is_zero")]pub dual_rounds:usize}
 #[derive(Serialize)]
 pub struct Report{pub source_sha256:String,pub frames:Vec<OutputFrame>,pub applied:bool,pub scope:&'static str}
 #[derive(Clone)]
@@ -174,10 +174,10 @@ fn observe_flow(t:&mut Track,d:&Detection,f:u64)->Observation{
  Observation{id:t.id,class_id:t.class_id,bbox:None,prediction:Some(d.bbox),detection_index:None,state:"flow_supported",confidence:None,appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None}
 }
 /// Experimental track-centric policies. Historical run remains unchanged.
-#[derive(Clone,Copy,PartialEq,Eq)]pub enum Policy{Baseline,Capacity,Cooperate,Protected,Direction,ActiveFirst,AgeWeighted,Conservative,TemporalSandwich,LocalSandwich,GlobalSandwich}
+#[derive(Clone,Copy,PartialEq,Eq)]pub enum Policy{Baseline,Capacity,Cooperate,Protected,Direction,ActiveFirst,AgeWeighted,Conservative,TemporalSandwich,LocalSandwich,GlobalSandwich,DualLocal,HistoryLocal,ConflictLocal}
 pub fn run(req:&Request)->Result<Report,String>{run_policy(req,Policy::Baseline)}
 pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
- let sandwich=matches!(policy,Policy::TemporalSandwich|Policy::LocalSandwich|Policy::GlobalSandwich);let protected=matches!(policy,Policy::Protected|Policy::Direction);let staged=matches!(policy,Policy::ActiveFirst|Policy::Conservative|Policy::TemporalSandwich|Policy::LocalSandwich);let cooperative=policy==Policy::Cooperate||protected||staged||policy==Policy::AgeWeighted||sandwich;let expanded=policy!=Policy::Baseline;
+ let sandwich=matches!(policy,Policy::TemporalSandwich|Policy::LocalSandwich|Policy::GlobalSandwich|Policy::DualLocal|Policy::HistoryLocal|Policy::ConflictLocal);let dual=matches!(policy,Policy::DualLocal|Policy::HistoryLocal|Policy::ConflictLocal);let protected=matches!(policy,Policy::Protected|Policy::Direction);let staged=matches!(policy,Policy::ActiveFirst|Policy::Conservative|Policy::TemporalSandwich|Policy::LocalSandwich|Policy::DualLocal|Policy::HistoryLocal|Policy::ConflictLocal);let cooperative=policy==Policy::Cooperate||protected||staged||policy==Policy::AgeWeighted||sandwich;let expanded=policy!=Policy::Baseline;
  if req.source_sha256.len()!=64||!req.source_sha256.bytes().all(|c|c.is_ascii_hexdigit())||req.frames.is_empty()||req.frames.len()>600{return Err("source/frame budget".into())}
  let mut tracks=Vec::<Track>::new();let mut next=1u64;let mut previous=None;let mut out=vec![];
  for f in &req.frames{
@@ -193,7 +193,7 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  let inter=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.)*((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);
  inter/(a[2]*a[3]).max(1e-12)>=0.30})).collect();
  let mut obs=vec![];let mut used=vec![false;f.detections.len()];let mut blocked=used.clone();let mut matched=vec![false;tracks.len()];let(mut edges,mut pruned,mut weak_matches,mut ambiguous,mut partial_matches,mut flow_matches)=(0,0,0,0,0,0);
- let mut certified_passes=0usize;
+ let mut certified_passes=0usize;let mut dual_stats=crate::assignment_dual::Stats::default();
  let passes: &[(bool,u8)]=if staged{&[(false,1),(false,2),(true,1)]}else{&[(false,0),(true,0)]};
  for &(weak,shelf) in passes{
  if weak&&(req.geometry_only||f.flow_supported){continue}
@@ -222,7 +222,7 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  if n>1e-5{(c+0.12*(1.-((u[0]*v[0]+u[1]*v[1])/n).clamp(-1.,1.))*0.5).min(UNMATCHED-1e-8)}else{c}
  }else{c};
  let c=if policy==Policy::AgeWeighted&&c<UNMATCHED{(c+0.025*(f.frame-t.last-1).min(8)as f64+if t.hits<2{0.035}else{0.}).min(UNMATCHED-1e-8)}else{c};edges+=1;if c==BAD{pruned+=1}row.push(c);hs.push(h)}row.extend(std::iter::repeat(UNMATCHED).take(ti.len()));matrix.push(row);hypotheses.push(hs)}
- let solution=if sandwich{if let Some(x)=certified_rows(&matrix,di.len()){if !matrix.is_empty()&&!di.is_empty(){certified_passes+=1}x}else{sparse_assign(&matrix,di.len())}}else if cooperative{sparse_assign(&matrix,di.len())}else{assign(&matrix)};
+ let solution=if sandwich{if let Some(x)=certified_rows(&matrix,di.len()){if !matrix.is_empty()&&!di.is_empty(){certified_passes+=1}x}else if dual{if let Some(x)=crate::assignment_dual::certify(&matrix,di.len(),UNMATCHED,&mut dual_stats){x}else{sparse_assign(&matrix,di.len())}}else{sparse_assign(&matrix,di.len())}}else if cooperative{sparse_assign(&matrix,di.len())}else{assign(&matrix)};
  // Resolve ambiguous pairs before mutating any track or assignment.
  if !req.geometry_only&&!cooperative{for (r,&c) in solution.iter().enumerate(){if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;for(k,&v)in matrix[r][..di.len()].iter().enumerate(){if v<UNMATCHED{blocked[di[k]]=true}}}}}
  for (r,c) in solution.into_iter().enumerate(){
@@ -237,7 +237,19 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  let competing_col=matrix.iter().enumerate().any(|(k,row)|k!=r&&(!sandwich||row[c]<UNMATCHED)&&(row[c]-score).abs()<margin);
  // Local variant intervenes only when a detection has competing identities,
  // or when a recovered/weak track has competing observations.
- let veto=if policy==Policy::LocalSandwich{competing_col||(competing_row&&(shelf==2||weak||tracks[i].hits<2))}else{competing_row||competing_col};
+ let veto=if matches!(policy,Policy::LocalSandwich|Policy::DualLocal|Policy::HistoryLocal|Policy::ConflictLocal){
+ // HistoryLocal uses an age-weighted margin only for competing identities.
+ // ConflictLocal restricts mature active ambiguity to competing rows
+ // whose alternative is also feasible for another trajectory.
+ let extra=if policy==Policy::HistoryLocal{
+ let age=f.frame-tracks[i].last;let hits=tracks[i].hits;
+ let margin=(0.035+0.004*(age-1).min(5)as f64-0.002*hits.saturating_sub(2).min(5)as f64).clamp(0.025,0.055);
+ matrix.iter().enumerate().any(|(k,row)|k!=r&&row[c]<UNMATCHED&&(row[c]-score).abs()<margin)
+ }else{competing_col};
+ let row_risk=competing_row&&(shelf==2||weak||tracks[i].hits<2);
+ let coupled=policy==Policy::ConflictLocal&&competing_row&&matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&*v<UNMATCHED&&(*v-score).abs()<0.035&&matrix.iter().enumerate().any(|(rr,z)|rr!=r&&z[k]<UNMATCHED));
+ extra||row_risk||coupled
+ }else{competing_row||competing_col};
  if veto{ambiguous+=1;blocked[j]=true;continue}
  }
  used[j]=true;matched[i]=true;weak_matches+=usize::from(weak);if f.flow_supported{flow_matches+=1;obs.push(observe_flow(&mut tracks[i],&f.detections[j],f.frame));}else if let Some((p,v,_))=hypotheses[r][c]{partial_matches+=1;obs.push(observe_partial(&mut tracks[i],&f.detections[j],f.frame,j,p,v));}else{obs.push(observe(&mut tracks[i],&f.detections[j],f.frame,j,weak,req.geometry_only,overlap_risk[j]));}
@@ -251,7 +263,7 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  let id=next;next+=1;tracks.push(Track{id,class_id:d.class_id,b:d.bbox,v:[0.;2],last:f.frame,hits:1,anchor:d.appearance.clone(),learned:d.appearance.clone(),hold:2,partial:false,regions:d.regions.clone(),last_detector:f.frame,motion:crate::temporal_motion::Motion::new(req.adaptive_motion&&!req.geometry_only)});
  obs.push(Observation{id,class_id:d.class_id,bbox:Some(d.bbox),prediction:None,detection_index:Some(j),state:"tentative",confidence:Some(d.confidence),appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None});
  }
- obs.sort_by_key(|q|q.id);out.push(OutputFrame{frame:f.frame,observations:obs,edges_evaluated:edges,edges_pruned:pruned,weak_matches,ambiguous,partial_matches,flow_matches,certified_passes});
+ obs.sort_by_key(|q|q.id);out.push(OutputFrame{frame:f.frame,observations:obs,edges_evaluated:edges,edges_pruned:pruned,weak_matches,ambiguous,partial_matches,flow_matches,certified_passes,dual_certified:dual_stats.certified,dual_attempts:dual_stats.passes,dual_rounds:dual_stats.rounds});
  }
  Ok(Report{source_sha256:req.source_sha256.clone(),frames:out,applied:false,scope:"online box association; predicted occluded boxes separate from observations; no export mask or identity guarantee"})
 }
