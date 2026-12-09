@@ -20,6 +20,7 @@ jobs:
           python-version: '3.11'
       - run: python -m pip install -r providers/spatial/requirements-opencv.txt scikit-image==0.25.2
       - run: python providers/spatial/spatial_r16_test.py
+      - run: python providers/spatial/shared_r17_test.py
       - run: python -m py_compile providers/spatial/selective_r17.py providers/spatial/shared_composition_r17.py providers/spatial/shared_r17_bench.py
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: rustup toolchain install 1.85.0 --profile minimal
