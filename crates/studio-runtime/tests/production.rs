@@ -349,7 +349,7 @@ fn manual_mask_layers_native_pixels(){
  let dir=std::env::temp_dir().join(format!("bym-manual-mask-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
  let raw=dir.join("rgb.raw");let src=dir.join("source.mp4");let(w,h)=(160usize,90usize);let mut data=vec![];
  for f in 0..12{let mut frame=vec![24;w*h*3];for y in 28..52{for x in 32..56{let z=((x*67+y*103+x*y*29)%131)as u8;let k=(y*w+x+f)*3;frame[k..k+3].copy_from_slice(&[230,20+z,16]);}}data.extend(frame)}
- fs::write(&raw,data).unwrap();r.ff(args(&["-f","rawvideo","-pixel_format","rgb24","-video_size","160x90","-framerate","30","-i",raw.to_str().unwrap(),"-c:v","libx264","-crf","8","-threads","1","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",src.to_str().unwrap()]),None,false).unwrap();
+ fs::write(&raw,&data).unwrap();r.ff(args(&["-f","rawvideo","-pixel_format","rgb24","-video_size","160x90","-framerate","30","-i",raw.to_str().unwrap(),"-c:v","libx264","-crf","8","-threads","1","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",src.to_str().unwrap()]),None,false).unwrap();
  let mut p=plan(&r,&[src],"","cine","",false).unwrap();p.video_backend=VideoBackend::Native;p.assume_sdr=true;p.profile="test".into();p.shots[0].frames=12;p.shots[0].title.clear();p.shots[0].template="none".into();
  let original=dir.join("original.json");save_new(&original,&p).unwrap();let original_hash=hash(&original).unwrap();
  let poly=json!([[0.2,28./90.],[0.35,28./90.],[0.35,52./90.],[0.2,52./90.]]);
@@ -364,5 +364,13 @@ fn manual_mask_layers_native_pixels(){
  assert_eq!(pixel(&a,aa,145,10),pixel(&b,bb,145,10),"outside overlay must remain unchanged");
  let prior=pixel(&a,aa,100,40);let overlay=pixel(&b,bb,100,40);assert!(overlay[0]>prior[0].saturating_add(80),"overlay {overlay:?}, base {prior:?}");
  let mut locked=p.clone();locked.shots[0].locked=true;assert!(connector::mask_layers(&locked,0,&cfg,&dir.join("locked"),&r).is_err());
+ // An actual missing object must leave a gap even when a later keyframe restores identity.
+ let missing=dir.join("missing.mp4");data[5*w*h*3..6*w*h*3].fill(24);fs::write(&raw,&data).unwrap();
+ r.ff(args(&["-f","rawvideo","-pixel_format","rgb24","-video_size","160x90","-framerate","30","-i",raw.to_str().unwrap(),"-c:v","libx264","-crf","8","-threads","1","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",missing.to_str().unwrap()]),None,false).unwrap();
+ let mut gap=plan(&r,&[missing],"","cine","",false).unwrap();gap.video_backend=VideoBackend::Native;gap.assume_sdr=true;gap.profile="test".into();gap.shots[0].frames=12;gap.shots[0].title.clear();gap.shots[0].template="none".into();
+ let mut corrected=cfg.clone();let tr=corrected.layers[0].track.as_mut().unwrap();let mut k=tr.keys[0].clone();k.frame=8;for p in k.points.iter_mut().chain(k.polygon.iter_mut()){p[0]+=8./160.;}tr.keys.push(k);
+ let rejected=dir.join("gap-review");let diagnostic=connector::mask_layers(&gap,0,&corrected,&rejected,&r).unwrap();
+ assert_eq!(diagnostic["applied"],false);assert!(!rejected.join("project.json").exists());let tracked=&diagnostic["tracking"][0]["tracking"];assert_eq!(tracked["stopped_at"],5);assert_eq!(tracked["evidence"][5]["state"],"unresolved");assert_eq!(tracked["evidence"][8]["state"],"manual");assert!(tracked["points"].as_array().unwrap().iter().any(|p|p["frame"]==11));assert_eq!(tracked["roto"]["keys"].as_array().unwrap().len(),5);
+ println!("MANUAL_RECOVERY_ACCEPTANCE {}",json!({"occluded_frame":5,"correction_frame":8,"later_observations_retained":true,"gap_publication_refused":true}));
  println!("MANUAL_MASK_ACCEPTANCE {}",json!({"frames":12,"point_final_x":end,"base_pixel_unchanged":true,"outside_pixel_unchanged":true,"overlay_pixel":overlay,"original_unchanged":true,"locked_rejected":true}));
 }
