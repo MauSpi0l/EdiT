@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np,cv2 as cv
 from PIL import Image
 from learned_provider import sam_model,sam_masks,sha
-from fusion import fuse,fuse_wide
+from fusion import fuse,fuse_wide,fuse_sandwich
 from small_regions import iou
 def match(truth,pred):
     owners={}
@@ -55,6 +55,8 @@ def run(exe,root,checkpoint,expected,wide=False,split='regression'):
                 wide_fusion=fuse_wide(native,dict(sam,masks=wide_masks))
                 bboxes['sam2_wide']=[[q['bbox_px'][0]/rw,q['bbox_px'][1]/rh,q['bbox_px'][2]/rw,q['bbox_px'][3]/rh] for q in wide_masks]
                 bboxes['fusion_wide']=[q['bbox'] for q in wide_fusion['regions']]
+                layered=fuse_sandwich(native,sam,dict(sam,masks=wide_masks))
+                bboxes['fusion_sandwich_wide']=[q['bbox'] for q in layered['regions']]
             counts={}
             for name,b in bboxes.items():
                 for k in ((1,2,4,8,16,32) if name.endswith('_wide') else (1,2,4,8)):
