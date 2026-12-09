@@ -25,6 +25,7 @@ pub mod temporal_motion;
 pub mod surface_tracking;
 pub mod mot_metrics;
 pub mod tracking_sandwich;
+pub mod tracking_spatial;
 pub mod surface_sequence;
 pub mod mastering;
 pub mod hdr;
