@@ -74,7 +74,7 @@ pub fn pulses(m:&MusicMap)->Vec<Pulse>{
  let baseline=bins[i-2].1.max(bins[i-1].1);if e<baseline*1.25||e-baseline<0.005{continue}
  if peaks.last().is_some_and(|x|t-x.0<SR/10){continue}
  let sum=b.iter().sum::<f32>();let bands=if sum>1e-9{b.map(|v|v/sum)}else{[0.;3]};
- let trough=bins[i.saturating_sub(8)..i].iter().any(|x|x.1<scale*0.12);
+ let trough=bins[i.saturating_sub(8)..i].iter().any(|x|x.1<(e*0.12).max(0.002));
  peaks.push((t,unit(e/scale),bands,trough));
  }
  let mut out=vec![];
