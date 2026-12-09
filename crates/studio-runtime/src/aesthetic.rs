@@ -52,12 +52,25 @@ fn boundaries(v:&Visual,p:&Aesthetic,cues:&[Cue])->(Vec<u64>,Vec<Value>){
  }
  out.push(end);(out,report)
 }
+/// Add bounded accent-driven cuts only for fast music-led profiles. Reference
+/// statistics are mapped proportionally into each resulting subshot.
+fn expand_bursts(base:&[u64],reference:&[u64],pulses:&[semantic::Pulse],p:&Aesthetic,strength:f32)->(Vec<u64>,Vec<(u64,u64)>,Vec<u64>){
+ let mut cuts=vec![base[0]];let mut spans=vec![];let mut added=vec![];
+ let min=(p.min_ms*30/1000).max(9);
+ for (i,w) in base.windows(2).enumerate(){let a=w[0];let b=w[1];let ra=reference[i];let rb=reference[i+1];let mut local=vec![a];
+ if strength>=0.6&&p.audio>=0.4&&!p.dialogue_first&&b-a>=min*2{
+ for pulse in pulses{let f=(pulse.sample+SPF/2)/SPF;if pulse.recurrence>=0.8&&pulse.strength>=0.65&&f>=*local.last().unwrap()+min&&f+min<=b&&local.len()<=2{local.push(f);added.push(f)}}
+ }
+ local.push(b);for pair in local.windows(2){let x=ra+(pair[0]-a)*(rb-ra)/(b-a);let y=ra+(pair[1]-a)*(rb-ra)/(b-a);spans.push((x.min(rb-1),y.max(x+1).min(rb)));cuts.push(pair[1]);}
+ }(cuts,spans,added)
+}
 fn profile_summary(v:&Visual)->Value{
  let mut lengths:Vec<_>=v.cuts.windows(2).map(|w|w[1]-w[0]).collect();lengths.sort_unstable();let frames=v.scene.len()as u64;let (l,m)=stats(v,0,frames);
  json!({"frames":frames,"shots":lengths.len(),"mean_shot_seconds":frames as f64/(30.*lengths.len()as f64),"median_shot_seconds":lengths[lengths.len()/2]as f64/30.,"mean_luma_code":l,"mean_pixel_motion":m,"spatial":space(v,0,frames),"cut_frames":v.cuts})
 }
 pub fn describe(r:&Runner,reference:&Path)->Result<Value>{let s=inspect_mode(r,reference,false)?;let v=decode(r,&s)?;Ok(json!({"reference_sha256":s.sha256,"visual":profile_summary(&v),"clock":"CFR30 analysis; not source PTS","profiles":semantic::PROFILES}))}
-pub fn plan(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str)->Result<(Project,Value)>{
+pub fn plan(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str)->Result<(Project,Value)>{plan_mode(r,reference,paths,music,style,0.)}
+fn plan_mode(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str,burst:f32)->Result<(Project,Value)>{
  let p=semantic::profile(style).ok_or_else(||err("Unknown aesthetic profile"))?;
  if p.dialogue_first{return Err(err("Reference montage R1 requires a visual-first profile; dialogue-first requires protected narrative analysis"))}
  if paths.is_empty()||paths.len()>24{return Err(err("Provide 1–24 candidate sources"))}
@@ -65,7 +78,11 @@ pub fn plan(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str)->R
  if rv.cuts.len()>501{return Err(err("Reference cut count exceeds project budget"))}
  let music=if music.is_empty(){String::new()}else{strpath(&fs::canonicalize(music)?)?};
  let (_,map)=music_features(r,&music)?;let cues=map.as_ref().map(semantic::music_cues).unwrap_or_default();
- let (cuts,snaps)=boundaries(&rv,p,&cues);let mut assets=vec![];let mut excluded=vec![];let mut budget=0u64;
+ let (base_cuts,snaps)=boundaries(&rv,p,&cues);
+ let pulses=map.as_ref().map(semantic::pulses).unwrap_or_default();
+ let (cuts,reference_spans,burst_cuts)=expand_bursts(&base_cuts,&rv.cuts,&pulses,p,burst);
+ if cuts.len()>501{return Err(err("Dynamic cut count exceeds project budget"))}
+ let mut assets=vec![];let mut excluded=vec![];let mut budget=0u64;
  let mut seen=HashSet::new();
  for path in paths{r.check()?;let s=inspect_mode(r,path,false)?;if !seen.insert(s.sha256.clone()){continue}
  if s.has_audio{excluded.push(json!({"sha256":s.sha256,"reason":"audio present; speech protection unknown"}));continue}
@@ -75,10 +92,10 @@ pub fn plan(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str)->R
  }
  if assets.is_empty(){return Err(err("No eligible silent candidate sources; extract authorized B-roll without audio first"))}
  let mut project=Project{tone:p.tone.into(),music,..Default::default()};let mut used=vec![Vec::<(u64,u64)>::new();assets.len()];let mut choices=vec![];let mut last=None;
- for (i,w) in cuts.windows(2).enumerate(){r.check()?;let n=w[1]-w[0];let (rl,rm)=stats(&rv,rv.cuts[i],rv.cuts[i+1]);let rs=space(&rv,rv.cuts[i],rv.cuts[i+1]);let mut best:Option<(f32,usize,u64)>=None;
+ for (i,w) in cuts.windows(2).enumerate(){r.check()?;let n=w[1]-w[0];let (ra,rb)=reference_spans[i];let (rl,rm)=stats(&rv,ra,rb);let rs=space(&rv,ra,rb);let mut best:Option<(f32,usize,u64)>=None;
  for (j,(s,v)) in assets.iter().enumerate(){let available=(v.scene.len()as u64).min(s.available);if n>available{continue}let max=available-n;let step=(max/64).max(1);let starts=(0..=max).step_by(step as usize).chain(std::iter::once(max)).chain(v.cuts.iter().copied().filter(|x|*x<=max));
  for a in starts{let b=a+n;if used[j].iter().any(|(x,y)|a<*y&&b>*x)||v.cuts.iter().any(|c|a<*c&&*c<b){continue}
- let(l,m)=stats(v,a,b);let score=1.-p.visual*(0.55*(l-rl).abs()+0.45*spatial_evidence::distance(rs,space(v,a,b)))-p.motion*((m-rm).abs()*5.).min(1.)-if last==Some(j){0.05}else{0.};
+ let(l,m)=stats(v,a,b);let score=1.-p.visual*(0.55*(l-rl).abs()+0.45*spatial_evidence::distance(rs,space(v,a,b)))-p.motion*((m-rm).abs()*5.).min(1.)-if last==Some(j){if burst_cuts.contains(&w[0]){0.25}else{0.05}}else{0.};
  if best.as_ref().is_none_or(|x|score>x.0){best=Some((score,j,a))}
  }}
  let (score,j,a)=best.ok_or_else(||err(format!("Insufficient nonrepeating footage for reference shot {}; no project published",i+1)))?;
@@ -86,7 +103,7 @@ pub fn plan(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str)->R
  choices.push(json!({"shot":i+1,"timeline":[w[0],w[1]],"source_sha256":s.sha256,"source":[a,a+n],"score":score,"reference_luma":rl,"reference_motion":rm,"reference_spatial":rs,"candidate_spatial":space(&assets[j].1,a,a+n)}));project.shots.push(s);
  }
  let frames=validate(&project)?;r.check()?;if hash(Path::new(&refshot.path))?!=refshot.sha256{return Err(err("Reference changed before publication"))}fingerprint(&project)?;
- Ok((project,json!({"profile":p,"reference_sha256":refshot.sha256,"reference":profile_summary(&rv),"frames":frames,"snapping":snaps,"matches":choices,"excluded":excluded,"music_bpm":map.as_ref().and_then(|m|m.bpm),"music_confidence":map.as_ref().map(|m|m.confidence),"audio_pulses":map.as_ref().map(semantic::pulses).unwrap_or_default(),"clock":"CFR30 analysis; no source PTS claim","review_required":true,"limitations":"luma, motion, color and 2D contrast distribution proxies; no semantic object, narrative, color grade, effect or lip sync matching"})))
+ Ok((project,json!({"profile":p,"reference_sha256":refshot.sha256,"reference":profile_summary(&rv),"frames":frames,"snapping":snaps,"matches":choices,"excluded":excluded,"music_bpm":map.as_ref().and_then(|m|m.bpm),"music_confidence":map.as_ref().map(|m|m.confidence),"audio_pulses":pulses,"burst_cut_frames":burst_cuts,"clock":"CFR30 analysis; no source PTS claim","review_required":true,"limitations":"luma, motion, color and 2D contrast distribution proxies; no semantic object, narrative, color grade, effect or lip sync matching"})))
 }
 #[cfg(test)]mod tests{use super::*;
  #[test]fn reference_boundaries(){let mut b=vec![0;RGB*30];b.extend(vec![255;RGB*30]);let v=analyze_rgb(&b).unwrap();assert_eq!(v.cuts,vec![0,30,60]);let (w,_)=boundaries(&v,semantic::profile("music_video").unwrap(),&[]);assert_eq!(w,vec![0,30,60]);}
@@ -149,7 +166,7 @@ fn dynamic_ramp(n:u64,anchor:u64,action:&str)->Result<douno_linear_render::retim
 pub fn dynamic(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str,cfg:&DynamicConfig,out:&Path)->Result<Value>{
  let delivery=DELIVERY.iter().find(|p|p.id==cfg.delivery).ok_or("Unknown delivery policy")?;
  if !cfg.intensity.is_finite()||!(0.0..=1.).contains(&cfg.intensity)||cfg.overrides.len()>500||out.exists(){return Err(err("Invalid dynamic config or destination exists"))}
- let (mut p,mut report)=plan(r,reference,paths,music,style)?;
+ let (mut p,mut report)=plan_mode(r,reference,paths,music,style,cfg.intensity*delivery.dynamic)?;
  let base_fingerprint=fingerprint(&p)?;
  let aesthetic=semantic::profile(style).ok_or("Unknown aesthetic")?;
  let mut overrides=HashMap::new();for o in &cfg.overrides{if o.shot>=p.shots.len()||!matches!(o.action.as_str(),"hold"|"freeze"|"burst")||overrides.insert(o.shot,o).is_some(){return Err(err("Invalid or duplicate override"))}}
@@ -175,10 +192,12 @@ pub fn dynamic(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str,
  }
  validate(&p)?;let mut check=p.clone();for s in &mut check.shots{s.native_style.clear();}if fingerprint(&check)?!=base_fingerprint{return Err(err("Media changed before dynamic publication"))}
  report["delivery"]=json!(delivery);report["dynamic_actions"]=json!(decisions);report["output_aspect"]=json!(p.profile);report["target_duration_met"]=json!(pos<=delivery.target_seconds*30);
- report["reframe_policy"]=json!("contain; no inferred subject crop");report["dynamic_scope"]=json!("native retime sidecars; no automatic angle identity or object recognition; review required");
+ report["reframe_policy"]=json!("contain; no inferred subject crop");report["dynamic_scope"]=json!("native retime sidecars; burst cuts use distinct-source preference, not verified object identity or camera angle; review required");
  save_new(&stage.join("project.json"),&p)?;save_new(&stage.join("report.json"),&report)?;
  r.check()?;if dir.exists(){return Err(err("Destination appeared"))}fs::rename(&stage,&dir)?;Ok(report)
 }
 #[cfg(test)]mod dynamic_tests{use super::*;
  #[test]fn freeze_and_burst_preserve_span(){for action in ["freeze","burst"]{let r=dynamic_ramp(60,30,action).unwrap();assert!((r.integral(59.)-59.).abs()<1e-6);let(a,b)=r.bounds(59);assert_eq!(a,0.);assert!((b-59.).abs()<1e-6);if action=="freeze"{assert_eq!(r.integral(28.),r.integral(32.));}else{assert!(r.integral(32.)-r.integral(28.)>4.);}}assert!(dynamic_ramp(10,5,"freeze").is_err());}
 }
+
+#[cfg(test)]mod burst_tests{use super::*;#[test]fn style_and_min_spacing(){let p=semantic::profile("music_video").unwrap();let pulses=vec![semantic::Pulse{sample:30*SPF,strength:1.,recurrence:1.,trough_before:true,interval_samples:Some(24000)},semantic::Pulse{sample:31*SPF,strength:1.,recurrence:1.,trough_before:true,interval_samples:Some(24000)}];let(c,spans,added)=expand_bursts(&[0,60],&[0,60],&pulses,p,1.);assert_eq!(c,vec![0,30,60]);assert_eq!(spans,vec![(0,30),(30,60)]);assert_eq!(added,vec![30]);assert_eq!(expand_bursts(&[0,60],&[0,60],&pulses,p,0.).0,vec![0,60]);}}

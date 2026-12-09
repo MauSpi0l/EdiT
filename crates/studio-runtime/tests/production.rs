@@ -309,3 +309,16 @@ fn aesthetic_montage_roundtrip(){
  assert!(aesthetic::plan(&r,&reference,&[black],"","music_video").is_err());
  println!("AESTHETIC_MONTAGE_ACCEPTANCE {}",report);
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn dynamic_montage_native_freeze(){
+ let dir=std::env::temp_dir().join(format!("bym-dynamic-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let reference=dir.join("reference.mp4");let candidate=dir.join("candidate.mp4");
+ for (source,path) in [("color=black:s=160x90:r=30:d=2",&reference),("testsrc2=s=160x90:r=30:d=2",&candidate)]{r.ff(args(&["-f","lavfi","-i",source,"-c:v","libx264","-threads","1","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",path.to_str().unwrap()]),None,false).unwrap();}
+ let cfg:aesthetic::DynamicConfig=serde_json::from_value(json!({"delivery":"youtube","intensity":0.8,"overrides":[{"shot":0,"frame":30,"action":"freeze"}]})).unwrap();
+ let out=dir.join("package");let report=aesthetic::dynamic(&r,&reference,&[candidate],"","music_video",&cfg,&out).unwrap();assert_eq!(report["dynamic_actions"][0]["local_frame"],30);assert_eq!(report["frames"],60);
+ let mut p=load(&out.join("project.json")).unwrap();p.profile="test".into();assert_eq!(p.video_backend,VideoBackend::Native);assert_eq!(validate(&p).unwrap(),60);
+ let a=dir.join("a.ppm");let b=dir.join("b.ppm");connector::proof(&p,0,29,160,&a).unwrap();connector::proof(&p,0,31,160,&b).unwrap();assert_eq!(hash(&a).unwrap(),hash(&b).unwrap());
+ let v=dir.join("outside.ppm");connector::proof(&p,0,45,160,&v).unwrap();assert_ne!(hash(&a).unwrap(),hash(&v).unwrap());
+ println!("DYNAMIC_MONTAGE_ACCEPTANCE {}",json!({"frozen_pixels_equal":true,"outside_differs":true,"duration_preserved":true,"report":report["dynamic_actions"]}));
+}
