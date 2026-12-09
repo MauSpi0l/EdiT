@@ -73,9 +73,9 @@ def solve(edges,n,m,sparse):
         out.extend((a[i],b[j]) for i,j in zip(rr,cc) if j<len(b) and c[i,j]<0)
     return sorted(out),len(groups)
 
-def run(rows,rich=True,sparse=True,spatial=False,track_focused=False):
+def run(rows,rich=True,sparse=True,spatial=False,track_focused=False,staged=False):
     tracks={};next_id=1;output=[];cam=np.zeros(2)
-    audit=dict(reobserved=0,components=0,edges=0,possible_edges=0,low_conf_matches=0,iterative_matches=0,birth_veto=0)
+    audit=dict(reobserved=0,components=0,edges=0,possible_edges=0,low_conf_matches=0,iterative_matches=0,birth_veto=0,spatial_scores=0,spatial_skipped=0,certified_singletons=0)
     for row in rows:
         f=row['frame'];ds=row['detections']
         if row.get('cut'):tracks.clear();cam=np.zeros(2)
@@ -90,9 +90,29 @@ def run(rows,rich=True,sparse=True,spatial=False,track_focused=False):
                 for b,j in enumerate(jj):
                     k=ids[i];d=ds[j]
                     if d['class_id']!=tracks[k][-1][2]['class_id']:continue
-                    v=score(tracks[k],d,f,cam,rich,spatial)
+                    v=score(tracks[k],d,f,cam,rich,spatial and not staged)
                     if v is not None and v>=(.55 if weak else .35):edges[a,b]=v
+            if staged and spatial:
+                # Spatial comparison is a selective experimental refinement:
+                # keep isolated, strong edges, enrich competing or borderline ones.
+                rc={};cc={}
+                for a,b in edges:rc[a]=rc.get(a,0)+1;cc[b]=cc.get(b,0)+1
+                for (a,b),v in list(edges.items()):
+                    if rc[a]==cc[b]==1 and v>=.75:
+                        audit['spatial_skipped']+=1;continue
+                    audit['spatial_scores']+=1
+                    z=score(tracks[ids[ii[a]]],ds[jj[b]],f,cam,rich,True)
+                    if z is None or z<(.55 if weak else .35):del edges[a,b]
+                    else:edges[a,b]=z
             fixed=[]
+            if staged:
+                # Exact reduction of isolated positive edges for this objective.
+                rc={};cc={}
+                for a,b in edges:rc[a]=rc.get(a,0)+1;cc[b]=cc.get(b,0)+1
+                fixed=[(a,b) for a,b in edges if rc[a]==cc[b]==1]
+                for k in fixed:del edges[k]
+                audit['certified_singletons']+=len(fixed)
+            audit_fixed=len(fixed)
             if track_focused:
                 # Unique mutually preferred matches with a margin, then solve remaining graph.
                 while edges:
@@ -104,7 +124,7 @@ def run(rows,rich=True,sparse=True,spatial=False,track_focused=False):
                     if not best:break
                     fixed.extend(best);used_a={a for a,b in best};used_b={b for a,b in best}
                     edges={k:v for k,v in edges.items() if k[0] not in used_a and k[1] not in used_b}
-                audit['iterative_matches']+=len(fixed)
+                audit['iterative_matches']+=len(fixed)-(audit_fixed if staged else 0)
             pairs,groups=solve(edges,len(ii),len(jj),sparse)
             pairs=sorted(fixed+pairs)
             audit['components']+=groups;audit['edges']+=len(edges)
@@ -136,6 +156,8 @@ def selftest():
     r=run(rows)
     assert r['audit']['reobserved']==1 and not r['frames'][2]['observations']
     assert len({o['id'] for f in r['frames'] for o in f['observations']})==1
+    staged=run(rows,spatial=True,staged=True)
+    assert staged['frames']==r['frames'] and staged['audit']['certified_singletons']>0
     rows[-1]['cut']=True
     assert run(rows)['frames'][-1]['observations'][0]['id']==2
 if __name__=='__main__':selftest();print('SANDWICH observation, sparse assignment and cut invariants passed')
