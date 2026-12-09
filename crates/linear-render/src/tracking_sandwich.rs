@@ -150,6 +150,7 @@ fn anchored(q:&m::Request,base:&[Row])->Profile{
  }
  audit.ms=elapsed(start);Profile{frames:rows,audit}
 }
+pub fn run_t08_anchored(q:&m::Request)->Result<Profile,String>{let(base,ms)=baseline_policy(q,m::Policy::Cooperate)?;let mut p=anchored(q,&base);p.audit.ms+=ms;verify(q,&p)?;Ok(p)}
 pub fn run_t08(q:&m::Request)->Result<Report,String>{
  let(base,baseline_ms)=baseline(q)?;
  let(capacity,cap_ms)=baseline_policy(q,m::Policy::Capacity)?;
