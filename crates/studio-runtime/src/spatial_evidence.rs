@@ -103,3 +103,69 @@ pub fn compare(a:&Composition,b:&Composition)->Differences{
  #[test]fn directional_texture(){let (w,h)=(24,24);let stripes=|vertical:bool|{let mut a=vec![0;w*h*3];for y in 0..h{for x in 0..w{let k=if vertical{x}else{y};a[(y*w+x)*3..(y*w+x)*3+3].fill(if k/4%2==0{20}else{230});}}composition(&a,w,h).unwrap().descriptor};let a=stripes(true);let b=stripes(false);assert!(a.orientation[0]>0.99&&b.orientation[2]>0.99);assert!(compare(&a,&b).texture>0.5);}
  #[test]fn mirror_and_quiet(){let(w,h)=(24,24);let mut a=vec![20;w*h*3];for y in 8..16{for x in 8..16{a[(y*w+x)*3..(y*w+x)*3+3].fill(180);}}let c=composition(&a,w,h).unwrap().descriptor;assert!(c.mirror_similarity.iter().all(|x|*x>0.999));assert!(c.quiet[0]>c.quiet[4]);}
 }
+
+/// Detailed image-plane geometry. Line endpoints are normalized, not camera calibration.
+#[derive(Clone,Debug,Serialize)]
+pub struct Line{pub endpoints:[[f32;2];2],pub normal_rad:f32,pub rho_pixels:f32,pub support:u32}
+#[derive(Clone,Debug,Serialize)]
+pub struct Convergence{pub point:[f32;2],pub supporting_lines:usize,pub mean_residual_pixels:f32}
+#[derive(Clone,Debug,Serialize)]
+pub struct ScaleEvidence{pub radius:usize,pub attention:[f32;9],pub contrast_mean:f32,pub regions:Vec<Region>}
+#[derive(Clone,Debug,Serialize)]
+pub struct Detailed{pub base:Analysis,pub lines:Vec<Line>,pub convergence:Option<Convergence>,pub scales:Vec<ScaleEvidence>}
+fn components(map:&[f32],w:usize,h:usize,threshold:f32)->Vec<Region>{
+ let n=w*h;let mut visited=vec![false;n];let mut out=vec![];
+ for i in 0..n{if visited[i]||map[i]<threshold{continue}visited[i]=true;let mut q=vec![i];let mut k=0;let(mut x0,mut y0,mut x1,mut y1)=(w,h,0,0);let mut strength=0.;
+ while k<q.len(){let j=q[k];k+=1;let x=j%w;let y=j/w;x0=x0.min(x);x1=x1.max(x);y0=y0.min(y);y1=y1.max(y);strength+=map[j];
+ for next in [x.checked_sub(1).map(|_|j-1),(x+1<w).then_some(j+1),y.checked_sub(1).map(|_|j-w),(y+1<h).then_some(j+w)].into_iter().flatten(){if !visited[next]&&map[next]>=threshold{visited[next]=true;q.push(next)}}
+ }
+ if k>=4&&k*500>=n{out.push(Region{bbox:[x0 as f32/w as f32,y0 as f32/h as f32,(x1-x0+1)as f32/w as f32,(y1-y0+1)as f32/h as f32],area:k as f32/n as f32,strength:strength/k as f32});}
+ }out.sort_by(|a,b|(b.area*b.strength).total_cmp(&(a.area*a.strength)));out.truncate(8);out
+}
+fn scales(rgb:&[u8],w:usize,h:usize)->Vec<ScaleEvidence>{
+ // Integral images give exact box means in O(1) per pixel per scale.
+ let stride=w+1;let mut sat=vec![[0f64;3];stride*(h+1)];
+ for y in 0..h{let mut row=[0.;3];for x in 0..w{let p=&rgb[(y*w+x)*3..][..3];for k in 0..3{row[k]+=p[k]as f64/255.;sat[(y+1)*stride+x+1][k]=sat[y*stride+x+1][k]+row[k];}}}
+ let mean=|x:usize,y:usize,r:usize|{let x0=x.saturating_sub(r);let y0=y.saturating_sub(r);let x1=(x+r+1).min(w);let y1=(y+r+1).min(h);let mut m=[0.;3];for k in 0..3{m[k]=(sat[y1*stride+x1][k]-sat[y0*stride+x1][k]-sat[y1*stride+x0][k]+sat[y0*stride+x0][k])/((x1-x0)*(y1-y0))as f64;}m};
+ let m=w.min(h);let mut radii=vec![(m/16).max(1),(m/6).max(2),(m/3).max(3)];radii.sort_unstable();radii.dedup();
+ radii.into_iter().map(|r|{let mut map=vec![0.;w*h];let mut attention=[0.;9];let mut sum=0.;
+ for y in 0..h{for x in 0..w{let a=mean(x,y,(r/4).max(1));let b=mean(x,y,r);let v=(a.iter().zip(b).map(|(a,b)|(a-b).abs()).sum::<f64>()/3.)as f32;map[y*w+x]=v;sum+=v;attention[zone(x,y,w,h)]+=v;}}
+ let avg=sum/(w*h)as f32;if avg>=0.002{for a in &mut attention{*a/=sum}}else{attention=[0.;9]}
+ ScaleEvidence{radius:r,attention,contrast_mean:avg,regions:components(&map,w,h,(avg*2.).max(0.055))}
+ }).collect()
+}
+fn lines(rgb:&[u8],w:usize,h:usize)->(Vec<Line>,Option<Convergence>){
+ // Bounded Hough voting. Pixel coordinates centered at origin, 36 angles.
+ const A:usize=36;const R:usize=257;let span=((w*w+h*h)as f32).sqrt()/2.;let dr=2.*span/(R-1)as f32;
+ let trig:Vec<_>=(0..A).map(|i|{let a=i as f32*std::f32::consts::PI/A as f32;(a.cos(),a.sin())}).collect();
+ let yv:Vec<_>=rgb.chunks_exact(3).map(|p|{let p=p.map_rgb();0.2126*p[0]+0.7152*p[1]+0.0722*p[2]}).collect();
+ let mut votes=vec![0u32;A*R];let mut points=vec![];
+ for y in 1..h-1{for x in 1..w-1{let gx=(yv[y*w+x+1]-yv[y*w+x-1])/2.;let gy=(yv[(y+1)*w+x]-yv[(y-1)*w+x])/2.;if gx*gx+gy*gy<0.0036{continue}
+ let px=x as f32-(w-1)as f32/2.;let py=y as f32-(h-1)as f32/2.;let a=gy.atan2(gx).rem_euclid(std::f32::consts::PI);points.push((px,py,a));
+ for (i,(c,s)) in trig.iter().enumerate(){let theta=i as f32*std::f32::consts::PI/A as f32;if (theta-a).abs().min(std::f32::consts::PI-(theta-a).abs())>0.20{continue}let r=((px*c+py*s+span)/dr).round()as usize;if r<R{votes[i*R+r]+=1;}}
+ }}
+ let min_support=(w.min(h)/4).max(6)as u32;let mut ranked:Vec<_>=votes.iter().enumerate().filter(|(_,v)|**v>=min_support).map(|(i,v)|(i,*v)).collect();ranked.sort_by(|a,b|b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+ let mut chosen:Vec<(usize,f32,Line)>=vec![];
+ for (idx,_) in ranked.into_iter().take(256){let i=idx/R;let rho=(idx%R)as f32*dr-span;let(c,s)=trig[i];if chosen.iter().any(|(j,r,_)|{let d=i.abs_diff(*j);if d<=2{(rho-r).abs()<4.*dr}else if A-d<=2{(rho+r).abs()<4.*dr}else{false}}){continue}
+ let theta=i as f32*std::f32::consts::PI/A as f32;let mut lo=f32::INFINITY;let mut hi=f32::NEG_INFINITY;let mut count=0;
+ for &(x,y,a) in &points{let diff=(theta-a).abs();if diff.min(std::f32::consts::PI-diff)>0.20||(x*c+y*s-rho).abs()>dr.max(1.25){continue}let t=-x*s+y*c;lo=lo.min(t);hi=hi.max(t);count+=1;}
+ if count<min_support||hi-lo<w.min(h)as f32*0.25{continue}
+ let norm=|t:f32|[((rho*c-t*s+(w-1)as f32/2.)/(w-1)as f32).clamp(0.,1.),((rho*s+t*c+(h-1)as f32/2.)/(h-1)as f32).clamp(0.,1.)];
+ chosen.push((i,rho,Line{endpoints:[norm(lo),norm(hi)],normal_rad:theta,rho_pixels:rho,support:count}));if chosen.len()==12{break}
+ }
+ // Require at least three line families agreeing; pair intersections alone are not evidence.
+ let mut best:Option<(usize,f32,[f32;2])>=None;
+ for a in 0..chosen.len(){for b in a+1..chosen.len(){let(i,r,_)=chosen[a];let(j,q,_)=chosen[b];let(c,s)=trig[i];let(d,t)=trig[j];let det=c*t-s*d;if det.abs()<0.35{continue}let x=(r*t-s*q)/det;let y=(c*q-r*d)/det;if x.abs()>w as f32||y.abs()>h as f32{continue}
+ let mut support=0;let mut residual=0.;let mut families=Vec::<usize>::new();for(k,r,_)in &chosen{let(c,s)=trig[*k];let e=(x*c+y*s-r).abs();if e<=dr.max(2.)&&families.iter().all(|j|{let d=j.abs_diff(*k);d.min(A-d)>2}){families.push(*k);support+=1;residual+=e}}
+ if support>=3{let avg=residual/support as f32;if best.as_ref().is_none_or(|b|support>b.0||support==b.0&&avg<b.1){best=Some((support,avg,[x/(w-1)as f32+0.5,y/(h-1)as f32+0.5]))}}
+ }}
+ let convergence=best.map(|(supporting_lines,mean_residual_pixels,point)|Convergence{point,supporting_lines,mean_residual_pixels});
+ (chosen.into_iter().map(|(_,_,l)|l).collect(),convergence)
+}
+pub fn detailed(rgb:&[u8],w:usize,h:usize)->Option<Detailed>{
+ let base=composition(rgb,w,h)?;let(lines,convergence)=lines(rgb,w,h);Some(Detailed{base,lines,convergence,scales:scales(rgb,w,h)})
+}
+#[cfg(test)]mod detail_tests{use super::*;
+ #[test]fn straight_boundary_and_flat_rejection(){let(w,h)=(96,64);let mut rgb=vec![20;w*h*3];for y in 0..h{for x in 48..w{rgb[(y*w+x)*3..(y*w+x)*3+3].fill(230)}}let d=detailed(&rgb,w,h).unwrap();assert!(d.lines.iter().any(|l|(l.endpoints[0][0]-0.5).abs()<0.05&&(l.endpoints[1][0]-0.5).abs()<0.05));assert!(d.convergence.is_none());let f=detailed(&vec![128;w*h*3],w,h).unwrap();assert!(f.lines.is_empty()&&f.convergence.is_none());assert!(f.scales.iter().all(|s|s.regions.is_empty()&&s.contrast_mean<1e-5));}
+ #[test]fn multiple_scales_and_bounds(){let(w,h)=(96,64);let mut rgb=vec![20;w*h*3];for y in 10..18{for x in 8..16{rgb[(y*w+x)*3..(y*w+x)*3+3].fill(255)}}for y in 28..52{for x in 48..82{rgb[(y*w+x)*3..(y*w+x)*3+3].fill(200)}}let a=detailed(&rgb,w,h).unwrap();assert_eq!(a.scales.len(),3);assert!(a.scales.iter().all(|s|s.contrast_mean>0.&&s.regions.len()<=8));assert!(a.scales.iter().any(|s|s.regions.iter().any(|r|r.bbox[0]<0.25)));assert!(a.scales.iter().any(|s|s.regions.iter().any(|r|r.bbox[0]>0.3))); }
+}
