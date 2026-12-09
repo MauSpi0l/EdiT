@@ -53,12 +53,16 @@ def run(exe,root):
                 x=[(v['id'],v['bbox'],v['detection_index']) for v in a['observations'] if v['bbox'] is not None]
                 y=[(v['id'],v['bbox'],v['detection_index']) for v in b['observations']]
                 assert x==y
+            max_serialization_delta=0.
             for mode in ('coverage','identity','combined','estimated'):
                 for i,row in enumerate(profiles[mode]['frames']):
                     for p in row['observations']:
                         j=p['detection_index']
                         if j is None:assert mode=='estimated' and p['evidence']=='offline_estimate'
-                        else:assert p['bbox']==rows[i]['detections'][j]['bbox']
+                        else:
+                            delta=max(abs(x-y) for x,y in zip(p['bbox'],rows[i]['detections'][j]['bbox']))
+                            max_serialization_delta=max(max_serialization_delta,delta)
+                            assert delta<=1e-14,(name,mode,i,j,delta)
             # External baseline uses same supplied measurements; no annotations.
             bt,bt_ms=external(rows,w,h);profiles['bytetrack']=bt
             raw=dict(frames=[dict(frame=v['frame'],observations=[dict(id=j+1,bbox=x['bbox'],confidence=x['confidence']) for j,x in enumerate(v['detections'])]) for v in rows])
@@ -77,7 +81,7 @@ def run(exe,root):
                 a=native_eval(exe,data,d,mode);a['gt_observations']=int(data['num_gt_dets']);a['predicted_observations']=int(data['num_tracker_dets'])
                 a['audit']=p.get('audit',{});a['compute_ms']=bt_ms if mode=='bytetrack' else r['baseline_ms']+p['audit']['ms']
                 metrics[mode]=a
-            result[name]=dict(split=split,frames=count,det_sha256=sha(det),gt_sha256=sha(gt),input_audit=audit,capacity=cap,profiles=metrics,shared_baseline_ms=r['baseline_ms'],total_ablation_ms=timing['total_compute_ms'])
+            result[name]=dict(split=split,frames=count,det_sha256=sha(det),gt_sha256=sha(gt),input_audit=audit,max_serialization_delta=max_serialization_delta,capacity=cap,profiles=metrics,shared_baseline_ms=r['baseline_ms'],total_ablation_ms=timing['total_compute_ms'])
     parity=all(v['trackeval_parity'] for r in result.values() for v in r['profiles'].values())
     # Report comparison against baseline; do not select per-sequence winners.
     gates={mode:all(r['profiles'][mode]['hota']>=r['profiles']['baseline']['hota']-1e-9 and r['profiles'][mode]['idf1']>=r['profiles']['baseline']['idf1']-1e-9 for r in result.values()) for mode in ('coverage','identity','combined','estimated')}
