@@ -218,7 +218,7 @@ pub struct ShapeEvidence{pub region:usize,pub aspect:f32,pub foreground_fraction
 #[derive(Clone,Debug,Serialize)]
 pub struct ColorEvidence{pub hue_hist:[f32;12],pub chromatic_fraction:f32,pub dark_fraction:f32,pub highlight_fraction:f32,pub tone_quantiles:[f32;3]}
 #[derive(Clone,Debug,Serialize)]
-pub struct Atlas{pub version:u32,pub grid:[usize;2],pub shapes:Vec<ShapeEvidence>,pub color:ColorEvidence,pub alignments:Vec<[usize;3]>,pub spacing:Option<f32>,pub occupied_box_union:f32,pub quiet_fraction:f32,pub orientation_strength:Option<f32>,pub evidence:Vec<Family>,pub editorial_candidates:Vec<EditorialCandidate>}
+pub struct Atlas{pub version:u32,pub grid:[usize;2],pub shapes:Vec<ShapeEvidence>,pub color:ColorEvidence,pub alignments:Vec<[usize;3]>,pub spacing:Option<f32>,pub occupied_box_union:f32,pub area_grid:[f32;9],pub contrast_support_union:f32,pub contrast_area_grid:[f32;9],pub quiet_fraction:f32,pub orientation_strength:Option<f32>,pub evidence:Vec<Family>,pub editorial_candidates:Vec<EditorialCandidate>}
 #[derive(Clone,Debug,Serialize)]
 pub struct Family{pub id:&'static str,pub state:&'static str,pub measured:&'static str,pub missing:&'static str}
 #[derive(Clone,Debug,Serialize)]
@@ -231,11 +231,11 @@ fn atlas(rgb:&[u8],w:usize,h:usize,base:&Analysis,layout:&Hierarchy,lines:&[Line
  }
  tone.sort_by(f32::total_cmp);if chromatic>0{for x in &mut hue{*x/=chromatic as f32}}
  let color=ColorEvidence{hue_hist:hue,chromatic_fraction:chromatic as f32/n as f32,dark_fraction:dark as f32/n as f32,highlight_fraction:high as f32/n as f32,tone_quantiles:[tone[(n-1)/10],tone[(n-1)/2],tone[(n-1)*9/10]]};
- let mut occupied=vec![false;n];let mut shapes=vec![];
+ let mut occupied=vec![false;n];let mut contrast=vec![false;n];let mut shapes=vec![];
  // Contrast support within each proposal; not a pixel-accurate object silhouette.
  for (i,r) in layout.regions.iter().enumerate(){let b=r.bbox;let x0=(b[0]*w as f32).floor()as usize;let y0=(b[1]*h as f32).floor()as usize;let x1=(((b[0]+b[2])*w as f32).ceil()as usize).min(w);let y1=(((b[1]+b[3])*h as f32).ceil()as usize).min(h);
  if x1<=x0||y1<=y0{continue}let rw=x1-x0;let rh=y1-y0;let mut mask=vec![false;rw*rh];let mut count=0usize;let(mut sx,mut sy,mut xx,mut xy,mut yy)=(0f64,0f64,0f64,0f64,0f64);let mut touches=false;
- for y in y0..y1{for x in x0..x1{occupied[y*w+x]=true;let p=rgb[(y*w+x)*3..][..3].map_rgb();let delta=p.iter().zip(mean).map(|(a,b)|(*a as f64-b).abs()).sum::<f64>()/3.;if delta<0.12{continue}let j=(y-y0)*rw+x-x0;mask[j]=true;count+=1;let(a,b)=(x as f64+0.5,y as f64+0.5);sx+=a;sy+=b;xx+=a*a;xy+=a*b;yy+=b*b;touches|=x==x0||x+1==x1||y==y0||y+1==y1;}}
+ for y in y0..y1{for x in x0..x1{occupied[y*w+x]=true;let p=rgb[(y*w+x)*3..][..3].map_rgb();let delta=p.iter().zip(mean).map(|(a,b)|(*a as f64-b).abs()).sum::<f64>()/3.;if delta<0.12{continue}contrast[y*w+x]=true;let j=(y-y0)*rw+x-x0;mask[j]=true;count+=1;let(a,b)=(x as f64+0.5,y as f64+0.5);sx+=a;sy+=b;xx+=a*a;xy+=a*b;yy+=b*b;touches|=x==x0||x+1==x1||y==y0||y+1==y1;}}
  let(mut centroid,mut circularity,mut elongation,mut axis)=(None,None,None,None);
  if count>=8{let f=count as f64;let mx=sx/f;let my=sy/f;let a=(xx/f-mx*mx).max(0.);let b=xy/f-mx*my;let d=(yy/f-my*my).max(0.);let disc=(a-d).hypot(2.*b);let hi=(a+d+disc)/2.;let lo=((a+d-disc)/2.).max(0.);centroid=Some([(mx/w as f64)as f32,(my/h as f64)as f32]);
  if hi>1e-6{elongation=Some((1.-lo/hi).clamp(0.,1.)as f32);if disc/hi>0.12{axis=Some((0.5*(2.*b).atan2(a-d)).to_degrees()as f32);}}
@@ -268,9 +268,14 @@ fn atlas(rgb:&[u8],w:usize,h:usize,base:&Analysis,layout:&Hierarchy,lines:&[Line
  family("uncertainty","explicit","support count, missing state and clipped proposals","calibrated confidence probabilities"),
  ];
  let editorial_candidates=layout.quiet_rectangles.iter().map(|b|EditorialCandidate{action:"inspect_graphic_placement",bbox:Some(*b),reason:"low contrast and attention in coarse grid",requires:"legibility, subject exclusion, platform safe zone and editorial review"}).collect();
- Atlas{version:1,grid:[w,h],shapes,color,alignments,spacing,occupied_box_union:occupied.iter().filter(|v|**v).count()as f32/n as f32,quiet_fraction:base.descriptor.quiet.iter().sum::<f32>()/9.,orientation_strength,evidence,editorial_candidates}
+ let grid=|mask:&[bool]|{let mut total=[0usize;9];let mut hits=[0usize;9];for y in 0..h{for x in 0..w{let k=zone(x,y,w,h);total[k]+=1;hits[k]+=usize::from(mask[y*w+x]);}}std::array::from_fn(|i|hits[i]as f32/total[i].max(1)as f32)};
+ Atlas{version:2,grid:[w,h],shapes,color,alignments,spacing,occupied_box_union:occupied.iter().filter(|v|**v).count()as f32/n as f32,area_grid:grid(&occupied),contrast_support_union:contrast.iter().filter(|v|**v).count()as f32/n as f32,contrast_area_grid:grid(&contrast),quiet_fraction:base.descriptor.quiet.iter().sum::<f32>()/9.,orientation_strength,evidence,editorial_candidates}
 }
 #[cfg(test)]mod atlas_tests{use super::*;
- #[test]fn evidence_not_absence(){let a=detailed(&vec![128;96*64*3],96,64).unwrap();assert!(a.atlas.shapes.is_empty());assert_eq!(a.atlas.color.chromatic_fraction,0.);assert!(a.atlas.evidence.iter().any(|x|x.id=="semantic"&&x.state=="not_observed"));assert_eq!(a.atlas.occupied_box_union,0.);assert!(a.atlas.orientation_strength.is_none());assert_eq!(a.atlas.evidence.len(),15);assert!(a.atlas.evidence.iter().any(|x|x.id=="temporal"&&x.state=="not_observed"));assert!(a.atlas.editorial_candidates.iter().all(|x|x.action=="inspect_graphic_placement"));}
+ #[test]fn evidence_not_absence(){let a=detailed(&vec![128;96*64*3],96,64).unwrap();assert!(a.atlas.shapes.is_empty());assert_eq!(a.atlas.color.chromatic_fraction,0.);assert!(a.atlas.evidence.iter().any(|x|x.id=="semantic"&&x.state=="not_observed"));assert_eq!(a.atlas.occupied_box_union,0.);assert_eq!(a.atlas.area_grid,[0.;9]);assert_eq!(a.atlas.contrast_area_grid,[0.;9]);assert!(a.atlas.orientation_strength.is_none());assert_eq!(a.atlas.evidence.len(),15);assert!(a.atlas.evidence.iter().any(|x|x.id=="temporal"&&x.state=="not_observed"));assert!(a.atlas.editorial_candidates.iter().all(|x|x.action=="inspect_graphic_placement"));}
  #[test]fn colored_region_and_hue(){let mut rgb=vec![20;96*64*3];for y in 12..40{for x in 12..30{rgb[(y*96+x)*3..(y*96+x)*3+3].copy_from_slice(&[240,20,20]);}}let a=detailed(&rgb,96,64).unwrap();assert!(a.atlas.color.hue_hist[0]>0.99);assert!(a.atlas.color.chromatic_fraction>0.05);assert!(a.atlas.shapes.iter().any(|s|s.support_pixels>=8&&s.elongation.is_some()));assert!((0.0..=1.).contains(&a.atlas.occupied_box_union));}
+}
+
+#[cfg(test)]mod area_atlas_tests{use super::*;
+ #[test]fn occupancy_is_bounded_and_support_is_subset(){let(w,h)=(96,64);let mut rgb=vec![20;w*h*3];for y in 10..26{for x in 8..24{rgb[(y*w+x)*3..(y*w+x)*3+3].fill(240);}}let a=detailed(&rgb,w,h).unwrap().atlas;assert_eq!(a.version,2);assert!(a.contrast_support_union>0.);assert!(a.contrast_support_union<=a.occupied_box_union);assert!(a.area_grid.iter().zip(a.contrast_area_grid).all(|(b,c)|c>=0.&&c<=*b&&*b<=1.));}
 }

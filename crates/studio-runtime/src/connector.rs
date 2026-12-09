@@ -149,7 +149,7 @@ pub fn object_track(p:&Project,index:usize,seed:[f32;4],out:&Path,apply:bool,r:&
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaskOverlay{
- pub mask:Option<linear::vfx::Roto>,pub track:Option<linear::tracking::ManualTrack>,
+ pub mask:Option<linear::vfx::Roto>,pub track:Option<linear::tracking::ManualTrack>,#[serde(default)]pub bezier:Option<linear::vfx::BezierMask>,
  pub scale:f32,pub offset:[f32;2],pub rotation_deg:f32,pub opacity:f32,
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -169,10 +169,11 @@ pub fn mask_layers(p:&Project,index:usize,cfg:&MaskPackage,out:&Path,r:&Runner)-
  let mut reports=vec![];let mut all_complete=true;
  for (i,o) in cfg.layers.iter().enumerate(){
  r.check()?;if !o.scale.is_finite()||!(0.25..=4.).contains(&o.scale)||!o.offset.iter().all(|v|v.is_finite()&&v.abs()<=1.)||!o.rotation_deg.is_finite()||o.rotation_deg.abs()>360.||!(0.0..=1.).contains(&o.opacity){return Err(err("Invalid overlay transform"))}
- let roto=match (&o.mask,&o.track){
- (Some(mask),None)=>{if !mask.valid()||mask.keys[0].frame!=0||mask.keys.last().unwrap().frame>=s.frames||mask.invert||mask.keys.iter().flat_map(|k|k.points.iter().flatten()).any(|v|!(0.0..=1.).contains(v)){return Err(err("Invalid manual mask keys"))}mask.clone()},
- (None,Some(track))=>{let result=linear::tracking::manual_clip(&timeline,&style,1,track,p.assume_sdr,&||r.check().is_err())?;all_complete&=result.complete;reports.push(json!({"layer":i+2,"tracking":result}));result.roto},
- _=>return Err(err("Select exactly one polygon or point-tracking specification"))
+ let roto=match (&o.mask,&o.track,&o.bezier){
+ (Some(mask),None,None)=>{if !mask.valid()||mask.keys[0].frame!=0||mask.keys.last().unwrap().frame>=s.frames||mask.invert||mask.keys.iter().flat_map(|k|k.points.iter().flatten()).any(|v|!(0.0..=1.).contains(v)){return Err(err("Invalid manual mask keys"))}mask.clone()},
+ (None,Some(track),None)=>{let result=linear::tracking::manual_clip(&timeline,&style,1,track,p.assume_sdr,&||r.check().is_err())?;all_complete&=result.complete;reports.push(json!({"layer":i+2,"tracking":result}));result.roto},
+ (None,None,Some(bezier))=>{let mask=bezier.to_roto().ok_or("Invalid Bezier mask")?;if mask.keys.last().unwrap().frame>=s.frames{return Err(err("Bezier mask key outside shot"))}mask},
+ _=>return Err(err("Select exactly one polygon, Bezier or point-tracking specification"))
  };
  let zoom=base.zoom*o.scale;let (sin,cos)=o.rotation_deg.to_radians().sin_cos();
  let mut overlay=Layer{roto:Some(roto.clone()),zoom,rotation_deg:o.rotation_deg,opacity:o.opacity,..base.clone()};

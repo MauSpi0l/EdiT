@@ -220,7 +220,9 @@ pub fn dynamic(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str,
 /// Inspect one normalized source frame on the existing CFR30 analysis clock.
 /// Preserve source raster aspect for directional evidence; no display rotation/SAR inference.
 pub fn composition_frame(r:&Runner,path:&Path,frame:u64)->Result<Value>{
- let source=inspect_mode(r,path,false)?;if frame>=source.available{return Err(err("Composition frame outside source"))}
+ // Rounded container duration can undercount the last CFR frame by one.
+ // The decoder must prove that the boundary frame actually exists; never synthesize one.
+ let source=inspect_mode(r,path,false)?;if frame>source.available||frame>=MAX_FRAMES{return Err(err("Composition frame outside source"))}
  let info=r.probe(Path::new(&source.path),false)?;let video=stream(&info,"video")?;
  if !matches!(video["sample_aspect_ratio"].as_str(),None|Some("1:1"|"0:1"|"N/A"))||video["tags"]["rotate"].as_str().is_some_and(|x|x!="0")||video["side_data_list"].as_array().is_some_and(|a|a.iter().any(|x|x["side_data_type"]=="Display Matrix")){return Err(err("Composition requires square pixels and no display rotation"))}
  let [sw,sh]=source_geometry(r,Path::new(&source.path),false)?;let max=sw.max(sh);if max==0||max>7680{return Err(err("Unsupported composition source dimensions"))}

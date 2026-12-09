@@ -75,16 +75,17 @@ def run(exe,manifest):
                 counts[name]={"tp":tp,"fp":len(p)-tp,"fn":len(truth)-tp,"mean_best_iou":statistics.mean(max((iou(t,q) for q in p),default=0) for t in truth) if truth else None}
             rows.append({"id":c["id"],"sha256":digest,"frame":c["frame"],"ms":(time.perf_counter()-start)*1000,"counts":counts})
         except (subprocess.SubprocessError,ValueError,KeyError) as e:
-            rows.append({"id":c["id"],"error":str(e)[:500]})
+            rows.append({"id":c["id"],"truth_count":len(truth),"error":str(e)[:500],"stderr":str(getattr(e,"stderr","") or "")[:1000]})
     valid=[r for r in rows if "counts" in r]
     metrics={}
     for name in ("global","multiscale"):
         counts=[r["counts"][name] for r in valid]
         tp,fp,fn=(sum(c[k] for c in counts) for k in ("tp","fp","fn"))
+        fn+=sum(r["truth_count"] for r in rows if "error" in r)
         vals=[c["mean_best_iou"] for c in counts if c["mean_best_iou"] is not None]
         metrics[name]={"tp":tp,"fp":fp,"fn":fn,"precision":tp/(tp+fp) if tp+fp else None,"recall":tp/(tp+fn) if tp+fn else None,"mean_best_iou_per_positive_frame":statistics.mean(vals) if vals else None}
     times=sorted(r["ms"] for r in valid)
-    return {"scope":"annotated contrast boxes, IoU >= 0.5; end-to-end wall time includes process/FFmpeg; no semantic segmentation claim","cases":len(rows),"valid":len(valid),"failures":len(rows)-len(valid),"metrics":metrics,"median_ms":statistics.median(times) if times else None,"p95_ms":times[math.ceil(.95*len(times))-1] if times else None,"rows":rows}
+    return {"failed_cases_count_as_false_negatives":True,"scope":"annotated contrast boxes, IoU >= 0.5; end-to-end wall time includes process/FFmpeg; no semantic segmentation claim","cases":len(rows),"valid":len(valid),"failures":len(rows)-len(valid),"metrics":metrics,"median_ms":statistics.median(times) if times else None,"p95_ms":times[math.ceil(.95*len(times))-1] if times else None,"rows":rows}
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
