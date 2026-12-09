@@ -122,6 +122,7 @@ def run_sequence(a,seq,det,model,root):
     sparse_exact=observations_only(profiles['multidimensional'])==observations_only(profiles['sparse'])
     for focused,tag in [(False,'spatial_r2'),(True,'track_focused_r2')]:
         t=time.perf_counter();profiles[tag]=associate(rows1,True,True,spatial=True,track_focused=focused);profiles[tag]['wall_ms']=(time.perf_counter()-t)*1000
+    t=time.perf_counter();profiles['staged_spatial_r3']=associate(rows1,True,True,spatial=True,staged=True);profiles['staged_spatial_r3']['wall_ms']=(time.perf_counter()-t)*1000
     pred=SAM2ImagePredictor(model);mask_audit=[]
     def provider(i,req):
         low=planes[i][1];hh,ww=low.shape[:2];result=[];t=time.perf_counter()
