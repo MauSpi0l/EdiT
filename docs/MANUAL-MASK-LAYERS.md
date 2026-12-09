@@ -38,3 +38,6 @@ Per-shot native proof and legacy native export share the layered graph. Clip 1 i
  
 ## Acceptance
 Unit tests: translation, similarity and degenerate geometry. Production test: 12-frame textured translation with annotated motion, existing original and outside pixels unchanged, shifted overlay visible and locked edit rejected. Exact-head CI is required; do not infer measured tracking accuracy from authored tests.
+
+## Composition feedback
+Complete packages also include before.ppm and after.ppm from the native reference compositor at local frame zero. The report includes both composition descriptors and their decomposed difference using the shared Composition 2D engine. It is diagnostic evidence, not a quality verdict or all-frame acceptance.

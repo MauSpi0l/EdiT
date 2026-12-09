@@ -169,3 +169,14 @@ pub fn detailed(rgb:&[u8],w:usize,h:usize)->Option<Detailed>{
  #[test]fn straight_boundary_and_flat_rejection(){let(w,h)=(96,64);let mut rgb=vec![20;w*h*3];for y in 0..h{for x in 48..w{rgb[(y*w+x)*3..(y*w+x)*3+3].fill(230)}}let d=detailed(&rgb,w,h).unwrap();assert!(d.lines.iter().any(|l|(l.endpoints[0][0]-0.5).abs()<0.05&&(l.endpoints[1][0]-0.5).abs()<0.05));assert!(d.convergence.is_none());let f=detailed(&vec![128;w*h*3],w,h).unwrap();assert!(f.lines.is_empty()&&f.convergence.is_none());assert!(f.scales.iter().all(|s|s.regions.is_empty()&&s.contrast_mean<1e-5));}
  #[test]fn multiple_scales_and_bounds(){let(w,h)=(96,64);let mut rgb=vec![20;w*h*3];for y in 10..18{for x in 8..16{rgb[(y*w+x)*3..(y*w+x)*3+3].fill(255)}}for y in 28..52{for x in 48..82{rgb[(y*w+x)*3..(y*w+x)*3+3].fill(200)}}let a=detailed(&rgb,w,h).unwrap();assert_eq!(a.scales.len(),3);assert!(a.scales.iter().all(|s|s.contrast_mean>0.&&s.regions.len()<=8));assert!(a.scales.iter().any(|s|s.regions.iter().any(|r|r.bbox[0]<0.25)));assert!(a.scales.iter().any(|s|s.regions.iter().any(|r|r.bbox[0]>0.3))); }
 }
+
+/// Parse the exact bounded P6 format emitted by the existing reference compositor.
+pub fn proof_pixels(raw:&[u8])->Option<(usize,usize,&[u8])>{
+ if raw.len()>196800{return None}
+ let mut parts=raw.splitn(4,|b|*b==b'\n');if parts.next()!=Some(b"P6".as_slice()){return None}
+ let mut wh=std::str::from_utf8(parts.next()?).ok()?.split_whitespace();
+ let w:usize=wh.next()?.parse().ok()?;let h:usize=wh.next()?.parse().ok()?;
+ if wh.next().is_some()||parts.next()!=Some(b"255".as_slice())||!(3..=192).contains(&w)||!(3..=192).contains(&h){return None}
+ let bytes=parts.next()?;if bytes.len()!=w*h*3{return None}Some((w,h,bytes))
+}
+#[cfg(test)]mod ppm_tests{use super::*;#[test]fn bounded_proof(){let mut b=b"P6\n3 3\n255\n".to_vec();b.extend([10;27]);assert_eq!(proof_pixels(&b).unwrap().2.len(),27);b.push(0);assert!(proof_pixels(&b).is_none());assert!(proof_pixels(b"P6\n200 3\n255\n").is_none());}}

@@ -193,6 +193,17 @@ pub fn mask_layers(p:&Project,index:usize,cfg:&MaskPackage,out:&Path,r:&Runner)-
  if all_complete{
  if cfg.isolate{let layer=style.layers.entry(1).or_default();layer.opacity=0.;layer.opacity_keys.clear();}
  style.validate()?;save_new(&stage.join("layers.style.json"),&style)?;
+ // The same proof compositor measures the visible effect of the overlay before publication.
+ let mut preview=p.clone();preview.shots[index].native_style=strpath(&stage.join("layers.style.json"))?;
+ let a=stage.join("before.ppm");let b=stage.join("after.ppm");
+ proof(p,index,0,192,&a)?;r.check()?;proof(&preview,index,0,192,&b)?;r.check()?;
+ let raw_a=fs::read(&a)?;let raw_b=fs::read(&b)?;
+ let (aw,ah,ap)=spatial_evidence::proof_pixels(&raw_a).ok_or("Invalid base composition proof")?;
+ let (bw,bh,bp)=spatial_evidence::proof_pixels(&raw_b).ok_or("Invalid overlay composition proof")?;
+ if (aw,ah)!=(bw,bh){return Err(err("Overlay proof dimensions changed"))}
+ let before_analysis=spatial_evidence::composition(ap,aw,ah).ok_or("Invalid base composition")?;
+ let after_analysis=spatial_evidence::composition(bp,bw,bh).ok_or("Invalid overlay composition")?;
+ result["composition_change"]=json!({"frame":0,"grid":[aw,ah],"before":before_analysis,"after":after_analysis,"difference":spatial_evidence::compare(&before_analysis.descriptor,&after_analysis.descriptor),"scope":"single composed frame, not a quality score"});
  let mut next=p.clone();next.shots[index].native_style=strpath(&dir.join("layers.style.json"))?;let next=edit(p,next)?;
  save_new(&stage.join("project.json"),&next)?;result["applied"]=json!(true);
  }

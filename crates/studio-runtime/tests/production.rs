@@ -354,7 +354,7 @@ fn manual_mask_layers_native_pixels(){
  let original=dir.join("original.json");save_new(&original,&p).unwrap();let original_hash=hash(&original).unwrap();
  let poly=json!([[0.2,28./90.],[0.35,28./90.],[0.35,52./90.],[0.2,52./90.]]);
  let cfg:connector::MaskPackage=serde_json::from_value(json!({"layers":[{"track":{"keys":[{"frame":0,"points":[[44.5/160.,40.5/90.]],"polygon":poly}],"feather":0.0},"scale":1.5,"offset":[0.35,0.0],"rotation_deg":0.0,"opacity":1.0}]})).unwrap();
- let out=dir.join("package");let report=connector::mask_layers(&p,0,&cfg,&out,&r).unwrap();assert_eq!(report["applied"],true,"{report}");
+ let out=dir.join("package");let report=connector::mask_layers(&p,0,&cfg,&out,&r).unwrap();assert_eq!(report["applied"],true,"{report}");assert!(report["composition_change"]["difference"]["total"].as_f64().unwrap()>0.);assert!(out.join("before.ppm").is_file()&&out.join("after.ppm").is_file());
  let keys=report["tracking"][0]["tracking"]["points"].as_array().unwrap();assert_eq!(keys.len(),12);let end=keys[11]["points"][0][0].as_f64().unwrap();assert!((end-55.5/160.).abs()<2./160.,"{end}");
  let q=load(&out.join("project.json")).unwrap();assert_eq!(validate(&q).unwrap(),12);assert_eq!(hash(&original).unwrap(),original_hash);
  let before=dir.join("before.ppm");let after=dir.join("after.ppm");connector::proof(&p,0,0,160,&before).unwrap();connector::proof(&q,0,0,160,&after).unwrap();

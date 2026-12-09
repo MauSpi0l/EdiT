@@ -70,12 +70,8 @@ fn composition_inspect(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Value>{
  let receipt=sequence::proof(j,frame,192,&path,&Runner::default())?;
  if receipt["revision"].as_u64()!=Some(rev)||receipt["document_sha256"].as_str()!=Some(digest){return Err(err("Composition proof revision mismatch"))}
  if fs::metadata(&path)?.len()>196800{return Err(err("Composition proof byte limit"))}
- let raw=fs::read(path)?;let mut parts=raw.splitn(4,|b|*b==b'\n');
- if parts.next()!=Some(b"P6".as_slice()){return Err(err("Unexpected proof format"))}
- let mut wh=std::str::from_utf8(parts.next().ok_or("Missing dimensions")?)?.split_whitespace();
- let w:usize=wh.next().ok_or("Missing width")?.parse()?;let h:usize=wh.next().ok_or("Missing height")?.parse()?;
- if wh.next().is_some()||parts.next()!=Some(b"255".as_slice())||w>192||h>192{return Err(err("Unexpected proof geometry"))}
- let bytes=parts.next().ok_or("Missing pixels")?;let detail=spatial_evidence::detailed(bytes,w,h).ok_or("Invalid composition proof")?;
+ let raw=fs::read(path)?;let (w,h,bytes)=spatial_evidence::proof_pixels(&raw).ok_or("Unexpected composition proof geometry")?;
+ let detail=spatial_evidence::detailed(bytes,w,h).ok_or("Invalid composition proof")?;
  let after=commands::status(j)?;if after.revision!=rev||after.document_sha256!=digest{return Err(err("Journal changed during composition analysis"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"frame":frame,"grid":[w,h],"analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"scope":"native composed reference; no proxy; contrast not semantic identity"}))
 }
