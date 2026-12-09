@@ -26,6 +26,7 @@ jobs:
       - run: python providers/spatial/semantic_r14_test.py
       - run: rustup toolchain install 1.85.0 --profile minimal
       - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: python providers/spatial/semantic_cli_smoke.py target/release/douno-studio
       - name: Fetch official research asset and record first-observed digest
         env:
           VARIANT: ${{ matrix.variant }}
