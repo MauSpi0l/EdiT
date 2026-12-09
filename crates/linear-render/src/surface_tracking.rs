@@ -56,19 +56,33 @@ pub fn warp(mask:&[u8],w:usize,h:usize,t:Transform)->Result<Vec<u8>,String>{
  if !valid(w,h,mask)||mask.iter().any(|&v|v>1)||![t.a,t.b,t.tx,t.ty].iter().all(|v|v.is_finite())||!(0.80..=1.25).contains(&t.a.hypot(t.b)){return Err("warp contract".into())}
  let mut out=vec![0;mask.len()];for y in 0..h{for x in 0..w{let p=t.inverse([x as f64,y as f64]);let i=p[0].round();let j=p[1].round();if i>=0.&&j>=0.&&i<w as f64&&j<h as f64{out[y*w+x]=mask[j as usize*w+i as usize]}}}Ok(out)
 }
-pub fn track(a:&[u8],b:&[u8],mask:&[u8],w:usize,h:usize,radius:usize)->Result<Surface,String>{
- if !valid(w,h,a)||!valid(w,h,b)||!valid(w,h,mask)||mask.iter().any(|&v|v>1)||!(1..=12).contains(&radius){return Err("surface contract".into())}
+#[derive(Clone)]pub struct Anchor{w:usize,h:usize,gray:Vec<u8>,mask:Vec<u8>,points:Vec<(usize,usize)>,original:usize}
+impl Anchor{
+ pub fn prepare(a:&[u8],mask:&[u8],w:usize,h:usize)->Result<Self,String>{
+ if !valid(w,h,a)||!valid(w,h,mask)||mask.iter().any(|&v|v>1){return Err("anchor contract".into())}
  let original=mask.iter().map(|&v|v as usize).sum::<usize>();if original==0{return Err("empty seed".into())}
- // Spatial coverage: choose one textured interior point per 6x4 tile.
- let mut points=vec![];let mut tests=0;let mut selected=0;
+ // Integral sums of intensity and square intensity, exact O(1) patch
+ // texture instead of computing 25 samples at each candidate.
+ let stride=w+1;let mut sum=vec![0u64;stride*(h+1)];let mut sq=sum.clone();
+ for y in 0..h{let(mut a0,mut a1)=(0u64,0u64);for x in 0..w{let v=a[y*w+x]as u64;a0+=v;a1+=v*v;let i=(y+1)*stride+x+1;sum[i]=sum[i-stride]+a0;sq[i]=sq[i-stride]+a1}}
+ let rect=|p:&[u64],x:usize,y:usize|{let l=x-R;let r=x+R+1;let t=y-R;let b=y+R+1;p[b*stride+r]+p[t*stride+l]-p[b*stride+l]-p[t*stride+r]};
+ let mut points=vec![];
  for gy in 0..4{for gx in 0..6{let mut bestp=None;let mut strength=0;
  for y in (gy*h/4).max(R)..((gy+1)*h/4).min(h-R){for x in (gx*w/6).max(R)..((gx+1)*w/6).min(w-R){
  if mask[y*w+x]==0||mask[(y-R)*w+x-R]==0||mask[(y+R)*w+x+R]==0||mask[(y-R)*w+x+R]==0||mask[(y+R)*w+x-R]==0{continue}
- let q=texture(&sample(a,w,x,y));if q>strength{strength=q;bestp=Some((x,y))}
+ // Do not select patches that cross thin holes in the seed.
+ if (y-R..=y+R).any(|j|(x-R..=x+R).any(|i|mask[j*w+i]==0)){continue}
+ let v=rect(&sum,x,y);let q=25*rect(&sq,x,y)-v*v;if q>strength{strength=q;bestp=Some((x,y))}
  }}
- if let Some((x,y))=bestp{if strength<25*25*36{continue}selected+=1;
- if let Some((p,e))=best(a,b,w,h,x,y,radius,&mut tests){if let Some((q,_))=best(b,a,w,h,p[0],p[1],radius,&mut tests){if x.abs_diff(q[0])<=1&&y.abs_diff(q[1])<=1{points.push(Point{before:[x as f64,y as f64],after:[p[0]as f64,p[1]as f64],error:e})}}}
- }}}
+ if let Some(p)=bestp{if strength>=25*25*36{points.push(p)}}
+ }}
+ Ok(Self{w,h,gray:a.to_vec(),mask:mask.to_vec(),points,original})
+ }
+ pub fn propagate(&self,b:&[u8],radius:usize)->Result<Surface,String>{
+ let(w,h)=(self.w,self.h);let(a,mask)=(self.gray.as_slice(),self.mask.as_slice());let original=self.original;
+ if !valid(w,h,b)||!(1..=12).contains(&radius){return Err("surface contract".into())}
+ let mut points=vec![];let mut tests=0;let selected=self.points.len();
+ for &(x,y) in &self.points{if let Some((p,e))=best(a,b,w,h,x,y,radius,&mut tests){if let Some((q,_))=best(b,a,w,h,p[0],p[1],radius,&mut tests){if x.abs_diff(q[0])<=1&&y.abs_diff(q[1])<=1{points.push(Point{before:[x as f64,y as f64],after:[p[0]as f64,p[1]as f64],error:e})}}}}
  let mut out=Surface{points,selected,inliers:0,transform:None,mask:None,state:"refresh_required",tested_patches:tests};
  if out.points.len()*100<selected*65{return Ok(out)}
  if let Some((t,n))=fit(&out.points){
@@ -81,7 +95,9 @@ pub fn track(a:&[u8],b:&[u8],mask:&[u8],w:usize,h:usize,radius:usize)->Result<Su
  if (count as f64)<0.85*expected||(count as f64)>1.15*expected{return Ok(out)}
  out.inliers=n;out.transform=Some(t);out.mask=Some(m);out.state="propagated_estimate";
  }Ok(out)
+ }
 }
+pub fn track(a:&[u8],b:&[u8],mask:&[u8],w:usize,h:usize,radius:usize)->Result<Surface,String>{Anchor::prepare(a,mask,w,h)?.propagate(b,radius)}
 #[cfg(test)]mod tests{use super::*;
  fn fixture()->(Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>){let(w,h)=(96,80);let(mut a,mut b,mut m,mut n)=(vec![0;w*h],vec![0;w*h],vec![0;w*h],vec![0;w*h]);let mut s=123u32;for y in 12..65{for x in 12..80{s=s.wrapping_mul(1664525).wrapping_add(1013904223);let p=(s>>24)as u8;a[y*w+x]=p;b[(y+3)*w+x+2]=p;m[y*w+x]=1;n[(y+3)*w+x+2]=1;}}(a,b,m,n)}
  #[test]fn translation_mask(){let(a,b,m,n)=fixture();let q=track(&a,&b,&m,96,80,5).unwrap();assert_eq!(q.mask.unwrap(),n);assert!(q.inliers>=6)}
