@@ -20,3 +20,13 @@ Synthetic flat, palette, layout, region bounds and normalization tests; real-med
 
 ## Frame inspection
 `douno-studio aesthetic-composition SOURCE FRAME` emits the descriptor and up to eight contrast regions at a 192px analysis side, source-raster aspect, CFR30 frame selection. Rejects non-square pixels, display rotation and out-of-range frames. The reference montage continues to use its bounded 32x18 grid. Real-media acceptance checks known black/white frames, boundary continuity and invalid frame rejection. Additional synthetic tests check directional texture, symmetry and quiet zones.
+
+## R3 geometry and Studio
+Bounded gradient-directed Hough voting: 36 normal directions, 257 rho bins, at most 12 supported lines. Convergence is a candidate only when three nonparallel direction families agree within a residual bound. It is not a calibrated vanishing point, horizon or camera pose. Three local RGB contrast scales use integral-image means and connected components, retaining up to eight contrast regions per scale ranked by area times strength. The hierarchy is visual evidence, not editorial object identity. Detailed analysis is on demand; the low-resolution montage descriptor stays unchanged to avoid per-frame Hough overhead.
+ 
+Studio Composition workspace uses the original native reference compositor (not proxies) at the playhead. The journal revision and document digest guard the read-only result. Scale selection draws the attention grid, line evidence, and region boxes. It does not apply edits.
+ 
+## External benchmark gate
+Use a locally authorized, manually annotated test corpus with normalized contrast-region boxes and exact SHA256 per video; no automatic downloads. DUTS (https://saliencydetection.net/duts/) is a candidate saliency corpus, but verify image rights and mask-to-box annotation semantics first. Do not claim its scores without running it. Run:
+`python crates/studio-runtime/tests/composition_benchmark.py PATH_TO_EXE manifest.json report.json`
+The manifest schema is documented in the script. Reports separate global and multiscale precision/recall at IoU 0.5, best IoU, failures, median and p95 wall time. Ground truth is contrast regions rather than semantic objects. The runner does not define a passing threshold or measure RSS; calibrate an agreed held-out corpus and performance budget before the 100% gate. No appearance or tracking code changed in R3.
