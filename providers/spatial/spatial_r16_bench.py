@@ -37,7 +37,8 @@ def editorial(exe,manifest,nano,tiny):
             t=time.perf_counter();new=bounded(a,b,d);new_ms=(time.perf_counter()-t)*1000
             stats=new.pop('search')
             if new!=ref:raise AssertionError('exact rank parity')
-            t=time.perf_counter();r=manage(low,a,b,nano,tiny);manager_ms=(time.perf_counter()-t)*1000
+            t=time.perf_counter();r=manage(low,a,b,nano);manager_ms=(time.perf_counter()-t)*1000
+            t=time.perf_counter();both=manage(low,a,b,nano,tiny);both_ms=(time.perf_counter()-t)*1000
             t=time.perf_counter();m=mser_regions(low);mser_ms=(time.perf_counter()-t)*1000
             # Matched same-input ablation: with and without MSER, all else equal.
             expanded=bounded(a,b,d,proposals(m))
@@ -45,12 +46,12 @@ def editorial(exe,manifest,nano,tiny):
             def metrics(q):
                 boxes=q['regions']
                 return dict(hit=bool(boxes and iou(boxes[0]['bbox'],truth)>=.5),top8=bool(any(iou(v['bbox'],truth)>=.5 for v in boxes[:8])))
-            rows.append(dict(id=c['id'],pixel_sha256=digest,rank=stats,old_ms=old_ms,new_ms=new_ms,manager_ms=manager_ms,mser_ms=mser_ms,baseline=metrics(ref),expanded=metrics(expanded),adaptive=metrics(r['selection']),mser_coverage=bool(any(iou(v['bbox'],truth)>=.5 for v in m)),stages=[v['stage'] for v in r['audit']]))
+            rows.append(dict(id=c['id'],pixel_sha256=digest,rank=stats,old_ms=old_ms,new_ms=new_ms,manager_ms=manager_ms,mser_ms=mser_ms,baseline=metrics(ref),expanded=metrics(expanded),adaptive=metrics(r['selection']),adaptive_both=metrics(both['selection']),both_ms=both_ms,both_stages=[v['stage'] for v in both['audit']],mser_coverage=bool(any(iou(v['bbox'],truth)>=.5 for v in m)),stages=[v['stage'] for v in r['audit']]))
     summary={}
-    for k in ('baseline','expanded','adaptive'):
+    for k in ('baseline','expanded','adaptive','adaptive_both'):
         summary[k]=dict(top1=sum(r[k]['hit'] for r in rows),top8=sum(r[k]['top8'] for r in rows))
     total=sum(r['rank']['exhaustive_rank_iou_evaluations'] for r in rows);actual=sum(r['rank']['rank_iou_evaluations'] for r in rows)
-    return dict(scope='100 dependent editorial variants; exact rank parity; all hashes checked',cases=len(rows),metrics=summary,rank_pairs=dict(exhaustive=total,actual=actual),median_ms={k:float(np.median([r[k] for r in rows])) for k in ('old_ms','new_ms','manager_ms','mser_ms')},mser_coverage=sum(r['mser_coverage'] for r in rows),rows=rows)
+    return dict(scope='100 dependent editorial variants; exact rank parity; all hashes checked',cases=len(rows),metrics=summary,rank_pairs=dict(exhaustive=total,actual=actual),median_ms={k:float(np.median([r[k] for r in rows])) for k in ('old_ms','new_ms','manager_ms','both_ms','mser_ms')},mser_coverage=sum(r['mser_coverage'] for r in rows),rows=rows)
 
 def mask_bench(root,nano):
     from PIL import Image
