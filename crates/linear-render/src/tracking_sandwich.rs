@@ -177,10 +177,79 @@ fn consensus_holes(q:&m::Request,primary:&Profile,reference:&Profile)->Profile{
  }
  p.audit.ms+=reference.audit.ms+elapsed(started);p
 }
+/// Experimental spatial association panel: bridge bounded disagreements using
+/// shared measured detections as identity witnesses, not annotation labels.
+/// All proposals are computed against immutable input; a competing row or
+/// detection must win by a mutual margin. No existing measurement is rewritten.
+fn spatial_panel(q:&m::Request,primary:&Profile,reference:&Profile)->Profile{
+ let start=Instant::now();let mut out=primary.clone();
+ let mut audit=Audit::default();
+ for k in 1..primary.frames.len().saturating_sub(1){
+  let mut proposals=Vec::<(u64,u8,usize,f64)>::new();
+  let base=&primary.frames[k].observations;
+  for x in &reference.frames[k].observations{
+   let Some(j)=x.detection_index else{continue};
+   let d=&q.frames[k].detections[j];
+   if d.confidence<0.50||q.frames[k].flow_supported||base.iter().any(|o|o.detection_index==Some(j)){continue}
+   let mut left=None;let mut right=None;let mut identity=None;let mut conflict=false;
+   for t in k.saturating_sub(6)..=(k+6).min(primary.frames.len()-1){
+    if t==k||!(if t<k{contiguous(q,t,k)}else{contiguous(q,k,t)}){continue}
+    let Some(y)=reference.frames[t].observations.iter().find(|o|o.id==x.id&&o.class_id==x.class_id)else{continue};
+    let Some(jt)=y.detection_index else{continue};
+    let Some(z)=primary.frames[t].observations.iter().find(|o|o.detection_index==Some(jt)&&o.class_id==x.class_id)else{continue};
+    if identity.is_some_and(|id|id!=z.id){conflict=true;break}
+    identity=Some(z.id);
+    if t<k{left=Some((t,z,jt));}else if right.is_none(){right=Some((t,z,jt));}
+   }
+   let (Some((a,pa,ja)),Some((b,pb,jb)),Some(id))=(left,right,identity)else{continue};
+   if conflict||base.iter().any(|o|o.id==id){continue}
+   audit.pairs+=1;
+   let f=(k-a)as f64/(b-a)as f64;let ca=camera(q,a,k);let cb=camera(q,a,b);
+   let mut pred:Box4=std::array::from_fn(|i|pa.bbox[i]*(1.-f)+pb.bbox[i]*f);
+   pred[0]+=ca[0]-f*cb[0];pred[1]+=ca[1]-f*cb[1];
+   let overlap=iou(pred,d.bbox);
+   if overlap<0.55||app(&q.frames[a].detections[ja],d).is_some_and(|v|v<0.75)||app(&q.frames[b].detections[jb],d).is_some_and(|v|v<0.75)
+    ||base.iter().any(|o|o.class_id==d.class_id&&iou(o.bbox,d.bbox)>=0.85){audit.gated+=1;continue}
+   // Relative position consistency against other persistent measured neighbors.
+   // Normalize by object size; no absolute image-coordinate or sequence routing.
+   let norm=(pred[2].hypot(pred[3])).max(1e-6);
+   let dc=ctr(d.bbox);let pc=ctr(pred);let mut support=0usize;let mut residual=0.;
+   for n in base.iter().filter(|n|n.class_id==d.class_id&&n.detection_index.is_some()){
+    let (Some(na),Some(nb))=(primary.frames[a].observations.iter().find(|o|o.id==n.id&&o.detection_index.is_some()),primary.frames[b].observations.iter().find(|o|o.id==n.id&&o.detection_index.is_some()))else{continue};
+    let ac=ctr(na.bbox);let bc=ctr(nb.bbox);let nc=ctr(n.bbox);
+    if (nc[0]-pc[0]).hypot(nc[1]-pc[1])>3.*norm{continue}
+    let aa=ctr(pa.bbox);let bb=ctr(pb.bbox);
+    let rx=(aa[0]-ac[0])*(1.-f)+(bb[0]-bc[0])*f;
+    let ry=(aa[1]-ac[1])*(1.-f)+(bb[1]-bc[1])*f;
+    residual+=((dc[0]-nc[0]-rx).hypot(dc[1]-nc[1]-ry)/norm).min(2.);
+    support+=1;
+   }
+   let spatial=if support>0{1./(1.+residual/support as f64)}else{1.};
+   let score=overlap*(0.8+0.2*spatial);
+   // A raw unused alternative with similar geometry vetoes this proposal.
+   if q.frames[k].detections.iter().enumerate().any(|(other,z)|other!=j&&z.class_id==d.class_id&&z.confidence>=0.50&&!base.iter().any(|o|o.detection_index==Some(other))&&iou(pred,z.bbox)>=overlap-0.08){audit.ambiguous+=1;continue}
+   proposals.push((id,x.class_id,j,score));
+  }
+  let ids:Vec<_>=proposals.iter().map(|p|p.0).collect::<BTreeSet<_>>().into_iter().collect();
+  let edges:Vec<_>=proposals.iter().map(|p|(ids.binary_search(&p.0).unwrap(),p.2,p.3)).collect();
+  audit.candidate_edges+=edges.len();
+  let (pairs,amb)=mutual(&edges,ids.len(),q.frames[k].detections.len(),0.08);audit.ambiguous+=amb;
+  for (i,j) in pairs{
+   let d=&q.frames[k].detections[j];
+   if out.frames[k].observations.iter().any(|o|o.id==ids[i]||o.detection_index==Some(j)||(o.class_id==d.class_id&&iou(o.bbox,d.bbox)>=0.85)){continue}
+   out.frames[k].observations.push(Obs{id:ids[i],class_id:d.class_id,bbox:d.bbox,confidence:Some(d.confidence),detection_index:Some(j),state:"spatial_panel_measurement",evidence:"detector"});
+   audit.recovered+=1;
+  }
+  out.frames[k].observations.sort_by_key(|o|o.id);
+ }
+ audit.ms=reference.audit.ms+elapsed(start);out.audit=combine(&primary.audit,&audit);out
+}
 pub fn run_editor_association_audit(q:&m::Request)->Result<Report,String>{
  let mut r=run_t13(q)?;
  let p=consensus_holes(q,&r.profiles["history"],&r.profiles["t08"]);verify(q,&p)?;
- r.profiles.insert("history_consensus",p);Ok(r)
+ r.profiles.insert("history_consensus",p);
+ let candidate=spatial_panel(q,&r.profiles["history"],&r.profiles["t08"]);verify(q,&candidate)?;
+ r.profiles.insert("spatial_panel",candidate);Ok(r)
 }
 pub fn run_t13(q:&m::Request)->Result<Report,String>{
  let(base,baseline_ms)=baseline(q)?;
@@ -274,5 +343,15 @@ fn req(ds:Vec<Vec<m::Detection>>)->m::Request{m::Request{source_sha256:"a".repea
 #[test]fn gap_estimate_label(){let q=req(vec![vec![d(0.1,0.9)],vec![d(0.11,0.9)],vec![],vec![d(0.13,0.9)]]);let r=run(&q).unwrap();let o=&r.profiles["estimated"].frames[2].observations[0];assert_eq!(o.evidence,"offline_estimate");assert!(o.detection_index.is_none()&&o.confidence.is_none());assert!(r.profiles["combined"].frames[2].observations.is_empty())}
 #[test]fn linking_preserves_box(){let q=req((0..5).map(|i|vec![d(0.1+i as f64*0.01,0.9)]).collect());let base:Vec<_>=q.frames.iter().enumerate().map(|(i,f)|Row{frame:f.frame,observations:vec![Obs{id:if i<2{1}else{2},class_id:0,bbox:f.detections[0].bbox,confidence:Some(0.9),detection_index:Some(0),state:"tracked",evidence:"detector"}]}).collect();let r=link(&q,&base);assert_eq!(r.audit.linked,1);assert!(r.frames.iter().all(|v|v.observations[0].id==1));}
 #[test]fn selected_matches_ablation(){let q=req(vec![vec![d(0.1,0.2)],vec![d(0.11,0.2)],vec![d(0.12,0.2)]]);let a=run(&q).unwrap();for k in ["baseline","coverage","identity","combined","estimated"]{let b=run_selected(&q,k).unwrap();assert_eq!(b.profiles.len(),1);assert_eq!(serde_json::to_value(&a.profiles[k].frames).unwrap(),serde_json::to_value(&b.profiles[k].frames).unwrap())}}
+#[test]fn spatial_panel_bridges_two_frame_disagreement(){
+ let q=req((0..4).map(|i|vec![d(0.1+i as f64*0.01,0.9)]).collect());
+ let rows:Vec<_>=q.frames.iter().enumerate().map(|(i,f)|Row{frame:i as u64,observations:vec![Obs{id:7,class_id:0,bbox:f.detections[0].bbox,confidence:Some(0.9),detection_index:Some(0),state:"tracked",evidence:"detector"}]}).collect();
+ let reference=Profile{frames:rows.clone(),audit:Audit::default()};
+ let mut primary=Profile{frames:rows,audit:Audit::default()};
+ primary.frames[1].observations.clear();primary.frames[2].observations.clear();
+ let p=spatial_panel(&q,&primary,&reference);verify(&q,&p).unwrap();
+ assert_eq!(p.audit.recovered,2);assert!(p.frames.iter().all(|f|f.observations[0].id==7));
+ let mut cut=req((0..4).map(|i|vec![d(0.1+i as f64*0.01,0.9)]).collect());cut.frames[2].cut=true;assert_eq!(spatial_panel(&cut,&primary,&reference).audit.recovered,0);
+}
 #[test]fn mutual_rejects_ties(){assert!(mutual(&[(0,0,0.8),(0,1,0.79)],1,2,0.08).0.is_empty())}
 }
