@@ -147,3 +147,21 @@ fn item(d:&migration::Document,id:&str)->douno_core::project_v2::Item{d.sequence
  f.request(1,"undo-mask",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
  f.request(2,"redo-mask",Action::Redo).unwrap();assert_eq!(f.status().document_sha256,receipt.document_sha256);
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn source_mask_report_to_rendered_journal(){
+ let f=Fixture::new();let r=douno_studio::Runner::default();let ppm=f.0.join("source.ppm");
+ let proof=douno_studio::sequence::mask_source_proof(&f.journal(),RED,0,&ppm,&r).unwrap();
+ let report=f.0.join("provider.json");let request=f.0.join("mask.json");
+ let mut v=serde_json::json!({"schema":1,"provider":"opencv","state":"mask_candidate","applied":false,"grid":proof["grid"],"input_a_sha256":"wrong","polygon":[[0.2,0.2],[0.8,0.2],[0.8,0.8],[0.2,0.8]]});
+ fs::write(&report,serde_json::to_vec(&v).unwrap()).unwrap();
+ assert!(douno_studio::sequence::mask_request(&f.journal(),RED,0,0,&report,&request,&r).is_err());
+ v["input_a_sha256"]=proof["input_a_sha256"].clone();fs::write(&report,serde_json::to_vec(&v).unwrap()).unwrap();
+ let before=f.0.join("before.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&before,&r).unwrap();
+ douno_studio::sequence::mask_request(&f.journal(),RED,0,0,&report,&request,&r).unwrap();
+ assert_eq!(f.status().revision,0);let req=commands::read_request(&request).unwrap();commands::commit(&f.journal(),req).unwrap();
+ let after=f.0.join("after.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&after,&r).unwrap();
+ assert_ne!(fs::read(&before).unwrap(),fs::read(&after).unwrap());
+ f.request(1,"undo-roto",Action::Undo).unwrap();let restored=f.0.join("restored.ppm");
+ douno_studio::sequence::proof(&f.journal(),0,160,&restored,&r).unwrap();assert_eq!(fs::read(&before).unwrap(),fs::read(&restored).unwrap());
+}
