@@ -82,15 +82,24 @@ fn gray(rgb:&[u8])->Vec<u8>{rgb.chunks_exact(3).map(|q|((q[0]as u32*54+q[1]as u3
 fn anchor_memory(rgb:&[u8],w:usize,h:usize,key:&ManualKey)->Option<Vec<Appearance>>{key.points.iter().map(|&p|Appearance::train(rgb,w,h,patch(p,w,h)?)).collect()}
 /// Full raster scan for one immutable reference patch. Two-pass maximum with
 /// a nonlocal competitor; no nearest-position tie break can hide ambiguity.
-fn global_point(a:&[u8],b:&[u8],w:usize,h:usize,p:Point)->Option<Hit>{
- let(x,y)=point_pixel(p,w,h)?;let r=5usize;let mut t=[0f64;121];let mut n=0;let mut sum=0.;
+fn global_radius(a:&[u8],b:&[u8],w:usize,h:usize,p:Point,r:usize)->Option<Hit>{
+ let(x,y)=point_pixel(p,w,h)?;if x<r||y<r||x>=w.saturating_sub(r)||y>=h.saturating_sub(r){return None}let count=(2*r+1).pow(2);let mut t=vec![0f64;count];let mut n=0;let mut sum=0.;
  for j in y-r..=y+r{for i in x-r..=x+r{let v=a[j*w+i]as f64;t[n]=v;n+=1;sum+=v}}
- let mean=sum/121.;let mut var=0.;for v in &mut t{*v-=mean;var+=*v * *v}if var/121.<4.{return None}
- let mut scores=Vec::with_capacity((w-10)*(h-10));
- for yy in r..h-r{for xx in r..w-r{let(mut sum,mut sq,mut dot,mut k)=(0.,0.,0.,0);for j in yy-r..=yy+r{for i in xx-r..=xx+r{let v=b[j*w+i]as f64;sum+=v;sq+=v*v;dot+=v*t[k];k+=1;}}let v=sq-sum*sum/121.;let score=if v/121.<4.{-1.}else{dot/(var*v).sqrt()};scores.push((score,xx,yy));}}
+ let count_f=count as f64;let mean=sum/count_f;let mut var=0.;for v in &mut t{*v-=mean;var+=*v * *v}if var/count_f<4.{return None}
+ let mut scores=Vec::with_capacity((w-2*r)*(h-2*r));
+ for yy in r..h-r{for xx in r..w-r{let(mut sum,mut sq,mut dot,mut k)=(0.,0.,0.,0);for j in yy-r..=yy+r{for i in xx-r..=xx+r{let v=b[j*w+i]as f64;sum+=v;sq+=v*v;dot+=v*t[k];k+=1;}}let v=sq-sum*sum/count_f;let score=if v/count_f<4.{-1.}else{dot/(var*v).sqrt()};scores.push((score,xx,yy));}}
  let &(score,x,y)=scores.iter().max_by(|a,b|a.0.total_cmp(&b.0))?;
  let second=scores.iter().filter(|q|q.1.abs_diff(x)>3||q.2.abs_diff(y)>3).map(|q|q.0).fold(-1.,f64::max);
  Some(Hit{x,y,score,margin:score-second,accepted:score>=0.88&&score-second>=0.08})
+}
+/// Global multiscale support search: preserve ambiguity rejection across patch sizes.
+/// Only low-evidence primary matches can invoke alternate supports.
+fn global_point(a:&[u8],b:&[u8],w:usize,h:usize,p:Point)->Option<Hit>{
+ let primary=global_radius(a,b,w,h,p,5);
+ if primary.is_some_and(|q|q.accepted||q.score>=0.88){return primary}
+ let mut winner:Option<Hit>=None;
+ for r in [7usize,3]{if let Some(q)=global_radius(a,b,w,h,p,r){if q.score>=0.88&&!q.accepted{return Some(q)}if q.accepted&&q.score>=0.92&&q.margin>=0.10{if let Some(old)=winner{if old.x.abs_diff(q.x)>2||old.y.abs_diff(q.y)>2{return Some(Hit{accepted:false,..q})}}if winner.is_none_or(|old|q.score>old.score){winner=Some(q)}}}}
+ winner.or(primary)
 }
 /// Deterministic exhaustive consensus over <=8 matches (at most 255 subsets).
 /// Inferred points are not measurements and cannot update appearance.

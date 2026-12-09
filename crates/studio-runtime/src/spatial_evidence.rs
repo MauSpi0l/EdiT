@@ -112,7 +112,7 @@ pub struct Convergence{pub point:[f32;2],pub supporting_lines:usize,pub mean_res
 #[derive(Clone,Debug,Serialize)]
 pub struct ScaleEvidence{pub radius:usize,pub attention:[f32;9],pub contrast_mean:f32,pub regions:Vec<Region>}
 #[derive(Clone,Debug,Serialize)]
-pub struct Detailed{pub base:Analysis,pub lines:Vec<Line>,pub convergence:Option<Convergence>,pub scales:Vec<ScaleEvidence>}
+pub struct Detailed{pub base:Analysis,pub lines:Vec<Line>,pub convergence:Option<Convergence>,pub scales:Vec<ScaleEvidence>,pub hierarchy:Hierarchy}
 fn components(map:&[f32],w:usize,h:usize,threshold:f32)->Vec<Region>{
  let n=w*h;let mut visited=vec![false;n];let mut out=vec![];
  for i in 0..n{if visited[i]||map[i]<threshold{continue}visited[i]=true;let mut q=vec![i];let mut k=0;let(mut x0,mut y0,mut x1,mut y1)=(w,h,0,0);let mut strength=0.;
@@ -163,7 +163,7 @@ fn lines(rgb:&[u8],w:usize,h:usize)->(Vec<Line>,Option<Convergence>){
  (chosen.into_iter().map(|(_,_,l)|l).collect(),convergence)
 }
 pub fn detailed(rgb:&[u8],w:usize,h:usize)->Option<Detailed>{
- let base=composition(rgb,w,h)?;let(lines,convergence)=lines(rgb,w,h);Some(Detailed{base,lines,convergence,scales:scales(rgb,w,h)})
+ let base=composition(rgb,w,h)?;let(lines,convergence)=lines(rgb,w,h);let scales=scales(rgb,w,h);let hierarchy=hierarchy(&base,&scales);Some(Detailed{base,lines,convergence,scales,hierarchy})
 }
 #[cfg(test)]mod detail_tests{use super::*;
  #[test]fn straight_boundary_and_flat_rejection(){let(w,h)=(96,64);let mut rgb=vec![20;w*h*3];for y in 0..h{for x in 48..w{rgb[(y*w+x)*3..(y*w+x)*3+3].fill(230)}}let d=detailed(&rgb,w,h).unwrap();assert!(d.lines.iter().any(|l|(l.endpoints[0][0]-0.5).abs()<0.05&&(l.endpoints[1][0]-0.5).abs()<0.05));assert!(d.convergence.is_none());let f=detailed(&vec![128;w*h*3],w,h).unwrap();assert!(f.lines.is_empty()&&f.convergence.is_none());assert!(f.scales.iter().all(|s|s.regions.is_empty()&&s.contrast_mean<1e-5));}
@@ -180,3 +180,34 @@ pub fn proof_pixels(raw:&[u8])->Option<(usize,usize,&[u8])>{
  let bytes=parts.next()?;if bytes.len()!=w*h*3{return None}Some((w,h,bytes))
 }
 #[cfg(test)]mod ppm_tests{use super::*;#[test]fn bounded_proof(){let mut b=b"P6\n3 3\n255\n".to_vec();b.extend([10;27]);assert_eq!(proof_pixels(&b).unwrap().2.len(),27);b.push(0);assert!(proof_pixels(&b).is_none());assert!(proof_pixels(b"P6\n200 3\n255\n").is_none());}}
+
+/// Relative layout, not semantic identity. Multi-scale proposals remain explicitly uncertain.
+#[derive(Clone,Debug,Serialize)]
+pub struct RankedRegion{pub bbox:[f32;4],pub weight:f32,pub scale_support:usize,pub center:[f32;2],pub border_clearance:f32}
+#[derive(Clone,Debug,Serialize)]
+pub struct Relation{pub a:usize,pub b:usize,pub displacement:[f32;2],pub distance:f32,pub overlap:f32}
+#[derive(Clone,Debug,Serialize)]
+pub struct Hierarchy{pub regions:Vec<RankedRegion>,pub relations:Vec<Relation>,pub quiet_rectangles:Vec<[f32;4]>,pub balance:[f32;2],pub attention_entropy:Option<f32>}
+fn overlap(a:[f32;4],b:[f32;4])->f32{let x=(a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0]);let y=(a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1]);let i=x.max(0.)*y.max(0.);i/(a[2]*a[3]+b[2]*b[3]-i).max(1e-9)}
+pub fn hierarchy(base:&Analysis,scales:&[ScaleEvidence])->Hierarchy{
+ let mut regions=Vec::<RankedRegion>::new();
+ for (level,list) in std::iter::once((0,&base.regions)).chain(scales.iter().enumerate().map(|(i,s)|(i+1,&s.regions))){
+ for r in list{let b=r.bbox;let weight=r.strength*r.area.sqrt();if let Some(existing)=regions.iter_mut().find(|x|overlap(x.bbox,b)>=0.55){existing.scale_support|=1usize<<level;existing.weight=existing.weight.max(weight);continue}
+ regions.push(RankedRegion{bbox:b,weight,scale_support:1usize<<level,center:[b[0]+b[2]/2.,b[1]+b[3]/2.],border_clearance:b[0].min(b[1]).min(1.-b[0]-b[2]).min(1.-b[1]-b[3]).max(0.)});
+ }}
+ for r in &mut regions{r.scale_support=r.scale_support.count_ones()as usize;r.weight*=1.+0.1*(r.scale_support.saturating_sub(1))as f32;}
+ regions.sort_by(|a,b|b.weight.total_cmp(&a.weight));regions.truncate(8);
+ let total=regions.iter().map(|r|r.weight).sum::<f32>();if total>0.{for r in &mut regions{r.weight/=total}}
+ let mut relations=vec![];for a in 0..regions.len(){for b in a+1..regions.len(){let x=regions[a].center;let y=regions[b].center;let d=[y[0]-x[0],y[1]-x[1]];relations.push(Relation{a,b,displacement:d,distance:d[0].hypot(d[1]),overlap:overlap(regions[a].bbox,regions[b].bbox)});}}
+ let c=&base.descriptor;let mut quiet=vec![];
+ // Search every contiguous rectangle on the existing 3x3 grid.
+ for y in 0..3{for x in 0..3{for y1 in y+1..=3{for x1 in x+1..=3{
+ if (y..y1).all(|j|(x..x1).all(|i|c.quiet[j*3+i]>=0.85&&c.attention[j*3+i]<=0.08)){quiet.push([x as f32/3.,y as f32/3.,(x1-x)as f32/3.,(y1-y)as f32/3.]);}
+ }}}}
+ quiet.sort_by(|a,b|(b[2]*b[3]).total_cmp(&(a[2]*a[3])));let mut quiet_rectangles=vec![];for b in quiet{if quiet_rectangles.iter().all(|q:&[f32;4]|overlap(*q,b)<0.5){quiet_rectangles.push(b);if quiet_rectangles.len()==4{break}}}
+ let attention_entropy=if c.evidence>0.{Some(-c.attention.iter().filter(|p|**p>0.).map(|p|p*p.ln()).sum::<f32>()/9f32.ln())}else{None};
+ Hierarchy{regions,relations,quiet_rectangles,balance:[c.centroid[0]-0.5,c.centroid[1]-0.5],attention_entropy}
+}
+#[cfg(test)]mod hierarchy_tests{use super::*;
+ #[test]fn flat_and_weighted_regions(){let flat=detailed(&vec![20;96*64*3],96,64).unwrap();assert!(flat.hierarchy.regions.is_empty());assert_eq!(flat.hierarchy.quiet_rectangles[0],[0.,0.,1.,1.]);assert!(flat.hierarchy.attention_entropy.is_none());let mut rgb=vec![20;96*64*3];for y in 12..30{for x in 9..23{rgb[(y*96+x)*3..(y*96+x)*3+3].fill(230)}}let a=detailed(&rgb,96,64).unwrap();assert!(!a.hierarchy.regions.is_empty());assert!((a.hierarchy.regions.iter().map(|r|r.weight).sum::<f32>()-1.).abs()<1e-5);assert!(a.hierarchy.regions.iter().all(|r|r.scale_support>=1&&r.scale_support<=4));}
+}

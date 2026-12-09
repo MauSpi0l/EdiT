@@ -230,5 +230,5 @@ pub fn composition_frame(r:&Runner,path:&Path,frame:u64)->Result<Value>{
  if fs::metadata(&raw)?.len()!=(w*h*3)as u64{return Err(err("Composition frame size mismatch"))}
  let bytes=fs::read(raw)?;r.check()?;if hash(Path::new(&source.path))?!=source.sha256{return Err(err("Composition source changed"))}
  let detail=spatial_evidence::detailed(&bytes,w,h).ok_or("Invalid composition grid")?;
- Ok(json!({"schema":2,"source_sha256":source.sha256,"frame":frame,"clock":"CFR30 analysis, not source PTS","grid":[w,h],"analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"scope":"RGB code-value evidence, not semantic object segmentation"}))
+ Ok(json!({"schema":2,"source_sha256":source.sha256,"frame":frame,"clock":"CFR30 analysis, not source PTS","grid":[w,h],"analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"hierarchy":detail.hierarchy,"scope":"RGB code-value evidence, not semantic object segmentation"}))
 }
