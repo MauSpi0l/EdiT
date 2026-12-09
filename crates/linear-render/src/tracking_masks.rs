@@ -12,17 +12,17 @@ use std::{collections::{BTreeMap,BTreeSet},io::Read,time::Instant};
 #[derive(Default,Serialize)]pub struct Audit{pub candidates:usize,pub bound:usize,pub rejected:usize,pub propagated:usize,pub missing_measurement:usize,pub refresh:usize,pub expired:usize,pub conflicts:usize,pub patch_tests:u64,pub elapsed_ms:f64}
 #[derive(Serialize)]pub struct Report{pub source_sha256:String,pub measured:Vec<s::Row>,pub frames:Vec<OutFrame>,pub audit:Audit,pub applied:bool,pub scope:&'static str}
 struct Seed{at:u64,anchor:Anchor,boxx:m::Box4}
-fn hash(a:&[u8])->String{format!("{:x}",Sha256::digest(a))}
-fn valid(b:m::Box4)->bool{b.iter().all(|v|v.is_finite())&&b[0]>=0.&&b[1]>=0.&&b[2]>0.&&b[3]>0.&&b[0]+b[2]<=1.000001&&b[1]+b[3]<=1.000001}
-fn iou(a:m::Box4,b:m::Box4)->f64{let v=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.)*((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);v/(a[2]*a[3]+b[2]*b[3]-v).max(1e-12)}
-fn geometry(a:&[u8],w:usize,h:usize,b:m::Box4)->Option<(m::Box4,f64)>{
+pub(crate) fn hash(a:&[u8])->String{format!("{:x}",Sha256::digest(a))}
+pub(crate) fn valid(b:m::Box4)->bool{b.iter().all(|v|v.is_finite())&&b[0]>=0.&&b[1]>=0.&&b[2]>0.&&b[3]>0.&&b[0]+b[2]<=1.000001&&b[1]+b[3]<=1.000001}
+pub(crate) fn iou(a:m::Box4,b:m::Box4)->f64{let v=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.)*((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);v/(a[2]*a[3]+b[2]*b[3]-v).max(1e-12)}
+pub(crate) fn geometry(a:&[u8],w:usize,h:usize,b:m::Box4)->Option<(m::Box4,f64)>{
  let(mut l,mut t,mut r,mut bot,mut n,mut inside)=(w,h,0,0,0,0);
  for(i,&v)in a.iter().enumerate(){if v==0{continue}let(x,y)=(i%w,i/w);l=l.min(x);t=t.min(y);r=r.max(x+1);bot=bot.max(y+1);n+=1;
  let xx=(x as f64+0.5)/w as f64;let yy=(y as f64+0.5)/h as f64;
  if xx>=b[0]&&xx<b[0]+b[2]&&yy>=b[1]&&yy<b[1]+b[3]{inside+=1}}
  if n<16{return None}Some(([l as f64/w as f64,t as f64/h as f64,(r-l)as f64/w as f64,(bot-t)as f64/h as f64],inside as f64/n as f64))
 }
-fn runs(a:&[u8])->Vec<[usize;2]>{let mut v=vec![];let mut i=0;while i<a.len(){if a[i]==0{i+=1;continue}let start=i;while i<a.len()&&a[i]==1{i+=1}v.push([start,i-start])}v}
+pub(crate) fn runs(a:&[u8])->Vec<[usize;2]>{let mut v=vec![];let mut i=0;while i<a.len(){if a[i]==0{i+=1;continue}let start=i;while i<a.len()&&a[i]==1{i+=1}v.push([start,i-start])}v}
 pub fn run(q:&Request,mut packed:impl Read)->Result<Report,String>{
  let start=Instant::now();let(w,h)=(q.width,q.height);let n=q.frames.len();
  if !(16..=192).contains(&w)||!(16..=192).contains(&h)||n==0||n>120||n!=q.tracking.frames.len(){return Err("mask binding budget".into())}
