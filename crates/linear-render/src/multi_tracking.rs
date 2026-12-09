@@ -11,7 +11,7 @@ pub struct Detection{pub bbox:Box4,pub class_id:u8,pub confidence:f64,#[serde(de
 #[derive(Clone,Debug,Deserialize)]
 pub struct Frame{pub frame:u64,pub detections:Vec<Detection>,#[serde(default)]pub camera_shift:Option<[f64;2]>,#[serde(default)]pub cut:bool,#[serde(default)]pub flow_supported:bool}
 #[derive(Clone,Debug,Deserialize)]
-pub struct Request{pub source_sha256:String,pub frames:Vec<Frame>,#[serde(default)]pub geometry_only:bool,#[serde(default)]pub directional:bool,#[serde(default)]pub multidirectional:bool}
+pub struct Request{pub source_sha256:String,pub frames:Vec<Frame>,#[serde(default)]pub geometry_only:bool,#[serde(default)]pub directional:bool,#[serde(default)]pub multidirectional:bool,#[serde(default)]pub adaptive_motion:bool}
 #[derive(Clone,Debug,Serialize)]
 pub struct Observation{pub id:u64,pub class_id:u8,pub bbox:Option<Box4>,pub prediction:Option<Box4>,pub detection_index:Option<usize>,pub state:&'static str,pub confidence:Option<f64>,pub appearance_updated:bool,#[serde(skip_serializing_if="Option::is_none")]pub extent_estimate:Option<Box4>,#[serde(skip_serializing_if="Option::is_none")]pub visible_fraction:Option<f64>,#[serde(skip_serializing_if="Option::is_none")]pub occlusion_direction:Option<&'static str>}
 #[derive(Clone,Debug,Serialize)]
@@ -19,14 +19,14 @@ pub struct OutputFrame{pub frame:u64,pub observations:Vec<Observation>,pub edges
 #[derive(Serialize)]
 pub struct Report{pub source_sha256:String,pub frames:Vec<OutputFrame>,pub applied:bool,pub scope:&'static str}
 #[derive(Clone)]
-struct Track{id:u64,class_id:u8,b:Box4,v:[f64;2],last:u64,hits:u32,anchor:Option<Vec<f64>>,learned:Option<Vec<f64>>,hold:u8,partial:bool,regions:Option<Vec<Vec<f64>>>,last_detector:u64}
+struct Track{id:u64,class_id:u8,b:Box4,v:[f64;2],last:u64,hits:u32,anchor:Option<Vec<f64>>,learned:Option<Vec<f64>>,hold:u8,partial:bool,regions:Option<Vec<Vec<f64>>>,last_detector:u64,motion:crate::temporal_motion::Motion}
 fn valid(b:Box4)->bool{b.iter().all(|x|x.is_finite())&&b[0]>=0.&&b[1]>=0.&&b[2]>0.&&b[3]>0.&&b[0]+b[2]<=1.000001&&b[1]+b[3]<=1.000001}
 fn center(b:Box4)->[f64;2]{[b[0]+b[2]/2.,b[1]+b[3]/2.]}
 fn iou(a:Box4,b:Box4)->f64{let v=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.)*((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);v/(a[2]*a[3]+b[2]*b[3]-v).max(1e-12)}
 fn shift(mut b:Box4,d:[f64;2])->Box4{b[0]+=d[0];b[1]+=d[1];b}
 fn clipped(b:Box4)->Option<Box4>{let x=b[0].clamp(0.,1.);let y=b[1].clamp(0.,1.);let w=(b[0]+b[2]).clamp(0.,1.)-x;let h=(b[1]+b[3]).clamp(0.,1.)-y;if w>0.&&h>0.{Some([x,y,w,h])}else{None}}
 fn sim(a:&[f64],b:&[f64])->f64{a.iter().zip(b).map(|(x,y)|x.min(*y)).sum::<f64>().clamp(0.,1.)}
-fn predict(t:&Track,f:u64)->Box4{let dt=(f-t.last)as f64;shift(t.b,[t.v[0]*dt,t.v[1]*dt])}
+fn predict(t:&Track,f:u64)->Box4{let dt=(f-t.last)as f64;shift(t.b,t.motion.displacement(t.v,dt))}
 fn histogram_valid(a:&[f64])->bool{a.len()==64&&a.iter().all(|x|x.is_finite()&&*x>=0.)&&(a.iter().sum::<f64>()-1.).abs()<1e-5}
 fn validate(d:&Detection)->bool{valid(d.bbox)&&d.class_id<80&&d.confidence.is_finite()&&(0. ..=1.).contains(&d.confidence)&&d.appearance.as_ref().is_none_or(|a|histogram_valid(a))&&d.regions.as_ref().is_none_or(|r|r.len()==4&&r.iter().all(|a|histogram_valid(a)))}
 fn intersect(a:Box4,b:Box4)->Option<Box4>{let x=a[0].max(b[0]);let y=a[1].max(b[1]);let w=(a[0]+a[2]).min(b[0]+b[2])-x;let h=(a[1]+a[3]).min(b[1]+b[3])-y;if w>0.&&h>0.{Some([x,y,w,h])}else{None}}
@@ -127,7 +127,7 @@ fn observe(t:&mut Track,d:&Detection,f:u64,j:usize,weak:bool,geometry:bool,overl
  // Re-estimate velocity from the last actual observation after a gap,
  // rather than treating predicted occluded frames as measurements.
  t.v=if gap>1||t.hits==1{measured}else{[0.35*t.v[0]+0.65*measured[0],0.35*t.v[1]+0.65*measured[1]]};
- let was_partial=t.partial;t.partial=false;t.b=d.bbox;t.last=f;t.last_detector=f;t.hits+=1;
+ let was_partial=t.partial;t.motion.observe(measured,gap,!weak&&!overlap_risk&&!was_partial&&d.confidence>=0.75);t.partial=false;t.b=d.bbox;t.last=f;t.last_detector=f;t.hits+=1;
  let mut updated=false;
  if weak||gap>1||overlap_risk||was_partial{t.hold=2}else if t.hold>0{t.hold-=1}else if !geometry&&d.confidence>=0.75{
  if let(Some(a),Some(x),Some(l))=(&t.anchor,&d.appearance,&mut t.learned){if sim(a,x)>=0.85{for(i,v)in l.iter_mut().enumerate(){*v=0.95**v+0.05*x[i]}updated=true}}
@@ -137,14 +137,14 @@ fn observe(t:&mut Track,d:&Detection,f:u64,j:usize,weak:bool,geometry:bool,overl
 fn observe_partial(t:&mut Track,d:&Detection,f:u64,j:usize,p:Box4,visible:f64)->Observation{
  // Preserve latent extent and motion; no appearance or scale learning
  // from a cropped observation. Full extent is explicitly an estimate.
- t.b=p;t.last=f;t.last_detector=f;t.hits=t.hits.saturating_add(1);t.hold=2;t.partial=true;
+ t.motion.freeze();t.b=p;t.last=f;t.last_detector=f;t.hits=t.hits.saturating_add(1);t.hold=2;t.partial=true;
  Observation{id:t.id,class_id:t.class_id,bbox:Some(d.bbox),prediction:None,detection_index:Some(j),state:"partial_observed",confidence:Some(d.confidence),appearance_updated:false,extent_estimate:Some(p),visible_fraction:Some(visible),occlusion_direction:Some(direction(p,d.bbox))}
 }
 fn observe_flow(t:&mut Track,d:&Detection,f:u64)->Observation{
  // Only a bounded visual-motion estimate. Never create a detector observation
  // or update appearance, nor extend lifetime since the last detector.
  let old=center(t.b);let new=center(d.bbox);let dt=(f-t.last)as f64;
- t.v=[0.5*t.v[0]+0.5*(new[0]-old[0])/dt,0.5*t.v[1]+0.5*(new[1]-old[1])/dt];t.b=d.bbox;t.last=f;t.hold=2;
+ t.motion.freeze();t.v=[0.5*t.v[0]+0.5*(new[0]-old[0])/dt,0.5*t.v[1]+0.5*(new[1]-old[1])/dt];t.b=d.bbox;t.last=f;t.hold=2;
  Observation{id:t.id,class_id:t.class_id,bbox:None,prediction:Some(d.bbox),detection_index:None,state:"flow_supported",confidence:None,appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None}
 }
 pub fn run(req:&Request)->Result<Report,String>{
@@ -185,7 +185,7 @@ pub fn run(req:&Request)->Result<Report,String>{
  }
  for(i,t)in tracks.iter().enumerate(){if !matched[i]{obs.push(Observation{id:t.id,class_id:t.class_id,bbox:None,prediction:clipped(predict(t,f.frame)),detection_index:None,state:"occluded_or_unmatched",confidence:None,appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None})}}
  for(j,d)in f.detections.iter().enumerate(){if f.flow_supported||used[j]||blocked[j]||d.confidence<0.50||tracks.len()>=MAX{continue}
- let id=next;next+=1;tracks.push(Track{id,class_id:d.class_id,b:d.bbox,v:[0.;2],last:f.frame,hits:1,anchor:d.appearance.clone(),learned:d.appearance.clone(),hold:2,partial:false,regions:d.regions.clone(),last_detector:f.frame});
+ let id=next;next+=1;tracks.push(Track{id,class_id:d.class_id,b:d.bbox,v:[0.;2],last:f.frame,hits:1,anchor:d.appearance.clone(),learned:d.appearance.clone(),hold:2,partial:false,regions:d.regions.clone(),last_detector:f.frame,motion:crate::temporal_motion::Motion::new(req.adaptive_motion&&!req.geometry_only)});
  obs.push(Observation{id,class_id:d.class_id,bbox:Some(d.bbox),prediction:None,detection_index:Some(j),state:"tentative",confidence:Some(d.confidence),appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None});
  }
  obs.sort_by_key(|q|q.id);out.push(OutputFrame{frame:f.frame,observations:obs,edges_evaluated:edges,edges_pruned:pruned,weak_matches,ambiguous,partial_matches,flow_matches});
@@ -196,7 +196,7 @@ pub fn run(req:&Request)->Result<Report,String>{
 mod tests{
  use super::*;
  fn det(x:f64,c:f64,k:usize)->Detection{let mut h=vec![0.;64];h[k]=1.;Detection{bbox:[x,0.3,0.14,0.25],class_id:0,confidence:c,appearance:Some(h),regions:None}}
- fn req(ds:Vec<Vec<Detection>>)->Request{Request{source_sha256:"a".repeat(64),geometry_only:false,directional:false,multidirectional:false,frames:ds.into_iter().enumerate().map(|(i,d)|Frame{frame:i as u64,detections:d,camera_shift:None,cut:false,flow_supported:false}).collect()}}
+ fn req(ds:Vec<Vec<Detection>>)->Request{Request{source_sha256:"a".repeat(64),geometry_only:false,directional:false,multidirectional:false,adaptive_motion:false,frames:ds.into_iter().enumerate().map(|(i,d)|Frame{frame:i as u64,detections:d,camera_shift:None,cut:false,flow_supported:false}).collect()}}
  #[test]fn global_assignment(){assert_eq!(assign(&[vec![0.1,0.2,0.9,0.9],vec![0.11,0.8,0.9,0.9]]),vec![1,0]);}
  #[test]fn weak_then_occlusion(){let q=run(&req(vec![vec![det(0.1,0.9,1)],vec![det(0.14,0.9,1)],vec![det(0.18,0.2,1)],vec![],vec![det(0.26,0.9,1)]])).unwrap();assert_eq!(q.frames[2].weak_matches,1);assert!(q.frames[3].observations[0].bbox.is_none());assert_eq!(q.frames[4].observations[0].state,"recovered");assert_eq!(q.frames[4].observations[0].id,1);assert!(!q.frames[4].observations[0].appearance_updated);}
  #[test]fn weak_never_birth(){assert!(run(&req(vec![vec![det(0.1,0.2,1)]])).unwrap().frames[0].observations.is_empty())}
@@ -219,5 +219,6 @@ mod tests{
  let q=run(&r).unwrap();let p=q.frames[2].observations.iter().find(|o|o.id==1).unwrap();assert_eq!(p.state,"partial_observed");assert_eq!(p.occlusion_direction,Some("lower_right"));}
  #[test]fn flow_never_detector_or_birth(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.12,0.9,1),det(0.7,0.9,2)]]);r.frames[1].flow_supported=true;
  let q=run(&r).unwrap();assert_eq!(q.frames[1].observations.len(),1);let o=&q.frames[1].observations[0];assert_eq!(o.state,"flow_supported");assert!(o.bbox.is_none()&&o.detection_index.is_none()&&o.prediction.is_some()&&!o.appearance_updated);}
+ #[test]fn adaptive_acceleration_gap(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.12,0.9,1)],vec![det(0.15,0.9,1)],vec![det(0.19,0.9,1)],vec![det(0.24,0.9,1)],vec![],vec![det(0.37,0.9,1)]]);r.adaptive_motion=true;let q=run(&r).unwrap();assert_eq!(q.frames[6].observations[0].id,1);}
  #[test]fn camera_pan(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.3,0.9,1)]]);r.frames[1].camera_shift=Some([0.2,0.]);assert_eq!(run(&r).unwrap().frames[1].observations[0].id,1)}
 }
