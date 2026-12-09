@@ -29,3 +29,24 @@ jobs:
           cargo +1.85.0 test --locked -p douno-studio --test production timeline_tracking_mask_roundtrip -- --ignored --nocapture
           cargo +1.85.0 test --locked -p douno-studio --test production mixed_hdr_sequence_delivery -- --ignored --nocapture
           cargo +1.85.0 test --locked -p douno-studio --test production luma_session_http_roundtrip -- --ignored --nocapture
+
+  annotated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - name: Fixed global association qualification
+        run: |
+          python -m pip install trackers==2.7.1 trackeval==1.3.0
+          trackers download --name mot17 --split train --asset annotations,detections --output ./datasets
+          python providers/tracking/mot_editor_bench.py --exe target/release/douno-studio --root datasets/mot17/train --output mot-editor.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr015-association-evidence
+          path: mot-editor.json
