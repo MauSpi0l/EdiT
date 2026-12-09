@@ -25,6 +25,7 @@ def qualify(mot,mask,candidate):
     add('paired_runs',len(pairs)>=2,len(pairs),'>=2')
     for i,p in enumerate(pairs):
         f=p['full'];a=p['adaptive'];g=p['agreement'];n=g['reference'];prefix=f'pair_{i}_'
+        add(prefix+'mask_metric_parity',bool(p.get('native_metric')) and all(finite(p['native_metric'].get(k)) and abs(p['native_metric'][k]-v)<=1e-12 for k,v in g.items()),bool(p.get('native_metric')),True)
         add(prefix+'same_raster',f['source_sha256']==a['source_sha256'] and f['pixel_sha256']==a['pixel_sha256'],len(f['pixel_sha256']),'identical')
         add(prefix+'coverage',n>0 and g['returned']/n>=.98,g['returned']/max(1,n),'>=0.98')
         add(prefix+'penalized_iou',g['coverage_penalized_iou']>=.98,g['coverage_penalized_iou'],'>=0.98')
