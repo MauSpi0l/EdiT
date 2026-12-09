@@ -322,3 +322,18 @@ fn dynamic_montage_native_freeze(){
  let v=dir.join("outside.ppm");connector::proof(&p,0,45,160,&v).unwrap();assert_ne!(hash(&a).unwrap(),hash(&v).unwrap());
  println!("DYNAMIC_MONTAGE_ACCEPTANCE {}",json!({"frozen_pixels_equal":true,"outside_differs":true,"duration_preserved":true,"report":report["dynamic_actions"]}));
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn object_tracking_native_roundtrip(){
+ let dir=std::env::temp_dir().join(format!("bym-object-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let (w,h)=(160usize,96usize);let raw=dir.join("rgb.raw");let src=dir.join("object.mp4");let mut data=vec![];let mut expected=vec![];
+ for f in 0..30{let x=30+f;let y=32;let mut b=vec![24u8;w*h*3];for yy in y..y+24{for xx in x..x+24{let i=(yy*w+xx)*3;b[i..i+3].copy_from_slice(&[220,if xx-x<12{30}else{100},40]);}}data.extend(b);expected.push([x as f32/w as f32,y as f32/h as f32,24./w as f32,24./h as f32]);}
+ fs::write(&raw,data).unwrap();
+ r.ff(args(&["-f","rawvideo","-pixel_format","rgb24","-video_size","160x96","-framerate","30","-i",raw.to_str().unwrap(),"-c:v","libx264","-crf","10","-threads","1","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",src.to_str().unwrap()]),None,false).unwrap();
+ let mut p=plan(&r,&[src],"","cine","",false).unwrap();p.video_backend=VideoBackend::Native;p.assume_sdr=true;p.profile="test".into();let original=dir.join("original.json");save_new(&original,&p).unwrap();let before=hash(&original).unwrap();
+ let out=dir.join("tracked");let start=std::time::Instant::now();let report=connector::object_track(&p,0,expected[0],&out,true,&r).unwrap();let elapsed=start.elapsed().as_secs_f64()*1000.;
+ let track=&report["tracking"];let observations=track["observations"].as_array().unwrap();assert_eq!(observations.len(),30);assert_eq!(track["lost"],0);assert_eq!(report["applied"],true);
+ let mut ious=vec![];for (row,b) in observations.iter().zip(expected){let a:Vec<f32>=row["bbox"].as_array().unwrap().iter().map(|v|v.as_f64().unwrap()as f32).collect();let i=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.)*((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);ious.push(i/(a[2]*a[3]+b[2]*b[3]-i));}
+ let mean=ious.iter().sum::<f32>()/ious.len()as f32;assert!(mean>=0.70,"Mean IoU {mean}");let q=load(&out.join("project.json")).unwrap();assert_eq!(validate(&q).unwrap(),30);assert_eq!(hash(&original).unwrap(),before);let proof=dir.join("tracked.ppm");connector::proof(&q,0,20,160,&proof).unwrap();assert!(proof.exists());
+ println!("OBJECT_TRACK_ACCEPTANCE {}",json!({"frames":30,"mean_iou":mean,"elapsed_ms":elapsed,"observations_per_second":30000./elapsed,"lost":track["lost"],"updates":track["updates"],"decoder_opens":track["decoder_opens"],"native_reframe":true,"original_unchanged":true}));
+}
