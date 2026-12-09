@@ -26,7 +26,7 @@ pub fn rank(rgb:&[u8],w:usize,h:usize)->Option<Vec<Candidate>>{
  let mut centers:Vec<_>=bins.into_iter().filter(|v|v.0>0).collect();centers.sort_by_key(|v|std::cmp::Reverse(v.0));centers.truncate(8);
  let centers:Vec<[f32;3]>=centers.into_iter().map(|(n,v)|v.map(|x|(x/n as f64)as f32)).collect();
  let mut global=Vec::with_capacity(n);for &p in &pix{let b=centers.iter().map(|&c|dist(c,p)).fold(f32::INFINITY,f32::min);global.push(0.65*b+0.35*dist(mean,p))}
- let peak=quantile(&global,0.95);if peak<0.005{return Some(vec![])}
+ let max_signal=global.iter().copied().fold(0.,f32::max);if max_signal<0.005{return Some(vec![])}let peak=quantile(&global,0.95).max(0.02);
  let norm:Vec<_>=global.iter().map(|v|(v/peak).min(1.)).collect();
  let mut all=vec![];
  let mut add=|map:&[f32],t:f32,scale:usize,source:&'static str|{for ([x,y,bw,bh],count,c) in components(map,w,h,t){let area=(bw*bh)as f32/n as f32;if area<0.00015{continue}let density=count as f32/(bw*bh)as f32;
