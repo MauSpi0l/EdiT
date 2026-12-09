@@ -2,7 +2,7 @@ name: Spatial learned provider research
 on:
   push:
     branches: ['feature/pr013-spatial-closure-r8','feature/pr013-spatial-quality-r9','feature/pr013-spatial-math-r10','feature/pr013-spatial-integration-r11']
-    paths: ['providers/spatial/learned*','.github/workflows/spatial-learned.yml']
+    paths: ['docs/SPATIAL-R11.md','providers/spatial/learned*','.github/workflows/spatial-learned.yml']
   workflow_dispatch:
 permissions:
   contents: read

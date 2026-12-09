@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
   push:
     branches: ['integration/**','development/**','feature/**']
-    paths: ['crates/**','Cargo.toml','Cargo.lock','demo/**','examples/**']
+    paths: ['docs/SPATIAL-R11.md','crates/**','Cargo.toml','Cargo.lock','demo/**','examples/**']
   pull_request:
     branches: ['main','integration/**']
 permissions:

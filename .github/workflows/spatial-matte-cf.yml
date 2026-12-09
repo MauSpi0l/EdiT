@@ -2,7 +2,7 @@ name: Native closed-form matte comparison
 on:
   push:
     branches: ['feature/pr013-spatial-math-r10','feature/pr013-spatial-integration-r11']
-    paths: ['crates/linear-render/src/matte.rs','crates/color/src/**','providers/spatial/matte_cf_compare.py','.github/workflows/spatial-matte-cf.yml']
+    paths: ['docs/SPATIAL-R11.md','crates/linear-render/src/matte.rs','crates/color/src/**','providers/spatial/matte_cf_compare.py','.github/workflows/spatial-matte-cf.yml']
   workflow_dispatch:
 permissions:
   contents: read

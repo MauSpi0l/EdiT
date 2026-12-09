@@ -2,7 +2,7 @@ name: Spatial annotated benchmark
 on:
   push:
     branches: ['feature/**']
-    paths: ['providers/spatial/**','crates/studio-runtime/src/spatial_evidence.rs','crates/studio-runtime/src/region_rank.rs','crates/studio-runtime/src/aesthetic.rs','crates/studio-runtime/tests/composition_benchmark.py','crates/linear-render/src/vfx.rs','.github/workflows/spatial-benchmark.yml']
+    paths: ['docs/SPATIAL-R11.md','providers/spatial/**','crates/studio-runtime/src/spatial_evidence.rs','crates/studio-runtime/src/region_rank.rs','crates/studio-runtime/src/aesthetic.rs','crates/studio-runtime/tests/composition_benchmark.py','crates/linear-render/src/vfx.rs','.github/workflows/spatial-benchmark.yml']
   workflow_dispatch:
 permissions:
   contents: read

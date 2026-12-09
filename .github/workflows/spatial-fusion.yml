@@ -2,7 +2,7 @@ name: Spatial independent fusion research
 on:
   push:
     branches: ['feature/pr013-spatial-integration-r11']
-    paths: ['providers/spatial/fusion*','providers/spatial/learned_provider.py','crates/studio-runtime/src/region_rank.rs','.github/workflows/spatial-fusion.yml']
+    paths: ['docs/SPATIAL-R11.md','providers/spatial/fusion*','providers/spatial/learned_provider.py','crates/studio-runtime/src/region_rank.rs','.github/workflows/spatial-fusion.yml']
   workflow_dispatch:
 permissions:
   contents: read
