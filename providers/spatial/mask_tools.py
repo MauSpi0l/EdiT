@@ -17,6 +17,41 @@ def select_mask(report,source,index):
     m=cv.imdecode(np.frombuffer(encoded,np.uint8),cv.IMREAD_GRAYSCALE)
     if m is None or m.shape!=(h,w) or not np.isin(m,[0,255]).all() or not 0<np.count_nonzero(m)<m.size:raise ValueError('binary mask')
     return rgb,np.uint8(m>0),dict(schema=1,provider='sam2',input_a_sha256=digest,grid=[w,h],applied=False,mask_index=index,checkpoint_sha256=r['checkpoint_sha256'])
+def topology(mask,rgb=None):
+    """Observed topology, pixel area and nested contour proposals.
+    A vector approximation never replaces the binary evidence implicitly."""
+    h,w=mask.shape
+    if mask.dtype!=np.uint8 or not np.isin(mask,[0,1]).all() or not mask.any() or mask.all():raise ValueError('binary mask')
+    n,labels,stats,centroids=cv.connectedComponentsWithStats(mask,connectivity=8)
+    bg_n,bg_labels,bg_stats,_=cv.connectedComponentsWithStats(1-mask,connectivity=4)
+    border=set(np.unique(np.concatenate([bg_labels[0],bg_labels[-1],bg_labels[:,0],bg_labels[:,-1]])).tolist())
+    holes=[i for i in range(1,bg_n) if i not in border]
+    # Complementary connectivity keeps diagonal foreground and background consistent.
+    lab=cv.cvtColor(rgb,cv.COLOR_RGB2LAB).astype(np.float32) if rgb is not None else None
+    parts=[]
+    for i in sorted(range(1,n),key=lambda i:-stats[i,4])[:16]:
+        x,y,bw,bh,area=map(int,stats[i]);yy,xx=np.nonzero(labels==i)
+        q=dict(bbox=[x/w,y/h,bw/w,bh/h],pixels=area,centroid=[float(centroids[i,0]+.5)/w,float(centroids[i,1]+.5)/h])
+        if lab is not None:
+            inner=labels==i;ring=(cv.dilate(np.uint8(inner),np.ones((5,5),np.uint8))>0)&(mask==0)
+            q['mean_lab_code']=lab[inner].mean(axis=0).tolist();q['ring_delta_lab_code']=float(np.linalg.norm(lab[inner].mean(axis=0)-lab[ring].mean(axis=0))) if ring.any() else None
+        parts.append(q)
+    cs,tree=cv.findContours(mask,cv.RETR_TREE,cv.CHAIN_APPROX_SIMPLE)
+    loops=[];best=0.;best_loops=None
+    if tree is not None and len(cs)<=16:
+        parents=tree[0,:,3].tolist()
+        for eps in (0.,.15,.25,.5,.75,1.,1.5,2.):
+            polys=[cv.approxPolyDP(c,eps,True) for c in cs]
+            if any(len(p)<3 or cv.contourArea(p)<=0 for p in polys) or sum(map(len,polys))>256:continue
+            dst=np.zeros_like(mask);cv.drawContours(dst,polys,-1,1,cv.FILLED,hierarchy=tree)
+            agreement=float(np.count_nonzero(dst&mask)/max(1,np.count_nonzero(dst|mask)))
+            if agreement>best:best=agreement;best_loops=polys
+        if best_loops is not None and best>=.98:
+            for i,p in enumerate(best_loops):
+                depth=0;j=parents[i]
+                while j>=0:depth+=1;j=parents[j]
+                loops.append(dict(parent=parents[i],depth=depth,role='hole' if depth%2 else 'foreground',points=(p[:,0]/[w,h]).tolist()))
+    return dict(component_count=n-1,hole_count=len(holes),area_pixels=int(mask.sum()),hole_pixels=sum(int(bg_stats[i,4]) for i in holes),parts=parts,vector_loops=loops,vector_agreement=best if best_loops is not None else None,scope='binary mask topology; hole count measured with complementary connectivity; nested vector proposals not journal-ready')
 def polygon(mask):
     """Search bounded simplification tolerances; preserve raster exactly on failure.
     Agreement is raster round-trip fidelity, never truth-mask accuracy."""
@@ -45,7 +80,7 @@ def matte_from_mask(rgb,mask,transfer='srgb'):
     a,v=alpha_matte(rgb,tri,transfer);return a,v,tri
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('mode',choices=['polygon','matte']);p.add_argument('source',type=Path);p.add_argument('report',type=Path);p.add_argument('index',type=int);p.add_argument('output',type=Path);p.add_argument('--transfer',choices=['srgb','bt709','linear']);a=p.parse_args();rgb,mask,r=select_mask(a.report,a.source,a.index)
-    if a.mode=='polygon':r.update(polygon(mask))
+    if a.mode=='polygon':r.update(polygon(mask));r['topology']=topology(mask,rgb)
     else:
         if a.transfer is None:raise ValueError('matte mode requires explicit --transfer')
         alpha,valid,tri=matte_from_mask(rgb,mask,a.transfer);paths=[a.output.with_suffix('.alpha.png'),a.output.with_suffix('.valid.png')]
