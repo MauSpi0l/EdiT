@@ -121,6 +121,22 @@ pub(crate) fn assign(a:&[Vec<f64>])->Vec<usize>{
  }
  let mut out=vec![m;n];for j in 1..=m{if p[j]>0{out[p[j]-1]=j-1}}out
 }
+/// Connected components of feasible associations are independent because
+/// all unmatched columns have identical cost. Solve each component once.
+/// Exact objective, tie ordering may differ from dense Hungarian.
+fn sparse_assign(a:&[Vec<f64>],m:usize)->Vec<usize>{
+ let n=a.len();let mut out=vec![m;n];let mut seen=vec![false;n];let mut seen_col=vec![false;m];
+ let mut adj=vec![vec![];m];let mut by_row=vec![vec![];n];
+ for i in 0..n{for j in 0..m{if a[i][j]<UNMATCHED{adj[j].push(i);by_row[i].push(j)}}}
+ for i in 0..n{if seen[i]||by_row[i].is_empty(){continue}
+ let mut rs=vec![i];let mut cs=vec![];seen[i]=true;let mut k=0;
+ while k<rs.len(){for &j in &by_row[rs[k]]{if seen_col[j]{continue}seen_col[j]=true;cs.push(j);for &r in &adj[j]{if !seen[r]{seen[r]=true;rs.push(r)}}}k+=1}
+ rs.sort_unstable();cs.sort_unstable();
+ if rs.len()==1{let r=rs[0];out[r]=*cs.iter().min_by(|&&x,&&y|a[r][x].total_cmp(&a[r][y]).then(x.cmp(&y))).unwrap();continue}
+ let local:Vec<_>=rs.iter().map(|&r|{let mut v:Vec<_>=cs.iter().map(|&c|a[r][c]).collect();v.resize(cs.len()+rs.len(),UNMATCHED);v}).collect();
+ for (r,c) in assign(&local).into_iter().enumerate(){if c<cs.len()&&local[r][c]<UNMATCHED{out[rs[r]]=cs[c]}}
+ }out
+}
 fn observe(t:&mut Track,d:&Detection,f:u64,j:usize,weak:bool,geometry:bool,overlap_risk:bool)->Observation{
  let old=center(t.b);let new=center(d.bbox);let gap=f-t.last;
  let measured=[(new[0]-old[0])/gap as f64,(new[1]-old[1])/gap as f64];
@@ -186,7 +202,7 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
 
  let h=if !f.flow_supported&&!req.geometry_only&&req.multidirectional{multi_extent(&tracks[i],&f.detections[j],f.frame,j,&f.detections)}else if !f.flow_supported&&req.directional&&!req.geometry_only{partial_extent(&tracks[i],&f.detections[j],f.frame,j,&f.detections)}else{None};
  let c=if let Some((_,_,v))=h{c.min(v)}else{c};edges+=1;if c==BAD{pruned+=1}row.push(c);hs.push(h)}row.extend(std::iter::repeat(UNMATCHED).take(ti.len()));matrix.push(row);hypotheses.push(hs)}
- let solution=assign(&matrix);
+ let solution=if cooperative{sparse_assign(&matrix,di.len())}else{assign(&matrix)};
  // Resolve ambiguous pairs before mutating any track or assignment.
  if !req.geometry_only&&!cooperative{for (r,&c) in solution.iter().enumerate(){if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;for(k,&v)in matrix[r][..di.len()].iter().enumerate(){if v<UNMATCHED{blocked[di[k]]=true}}}}}
  for (r,c) in solution.into_iter().enumerate(){
@@ -243,5 +259,7 @@ mod tests{
  assert_eq!(run(&r).unwrap().frames[1].observations.iter().filter(|o|o.bbox.is_some()).count(),0);
  assert_eq!(run_policy(&r,Policy::Capacity).unwrap().frames[1].observations.iter().filter(|o|o.bbox.is_some()).count(),1);
  }
+ #[test]fn sparse_objective_matches_dense(){let mut seed=17u64;for n in 1..=16{for m in 0..=16{let mut a=vec![vec![UNMATCHED;m+n];n];for r in &mut a{for v in &mut r[..m]{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);let k=(seed>>32)%100;*v=if k<70{BAD}else{(k-70)as f64/40.}}}
+ let score=|p:Vec<usize>|p.iter().enumerate().map(|(i,&j)|if j<m{a[i][j]}else{UNMATCHED}).sum::<f64>();assert!((score(assign(&a))-score(sparse_assign(&a,m))).abs()<1e-9);}}}
  #[test]fn camera_pan(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.3,0.9,1)]]);r.frames[1].camera_shift=Some([0.2,0.]);assert_eq!(run(&r).unwrap().frames[1].observations[0].id,1)}
 }
