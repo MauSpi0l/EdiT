@@ -31,6 +31,8 @@ jobs:
         run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json experimental-report.json --experimental-r12
       - name: Sandwich research route on same source frames
         run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json sandwich-report.json --sandwich
+      - name: OpenCV on verified identical decoded raster
+        run: python providers/spatial/paired_composition.py annotated-media/manifest.json selective-report.json paired-opencv-report.json
       - name: Paired regional diagnostic
         run: python crates/studio-runtime/tests/spatial_discrepancy.py selective-report.json sandwich-report.json provider-report.json discrepancy-report.json
       - name: Release batch parity and selective engine timing
@@ -48,6 +50,7 @@ jobs:
             experimental-report.json
             sandwich-report.json
             discrepancy-report.json
+            paired-opencv-report.json
             batch-report.json
             annotated-media/manifest.json
           if-no-files-found: warn
