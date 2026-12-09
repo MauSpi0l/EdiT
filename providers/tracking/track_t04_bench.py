@@ -34,7 +34,7 @@ def run(exe,source,model,digest,library,count):
     core=NativeCore(library);random_cases=test_raw(core)
     ort=OrtDetector(model,digest,'nano',2)
     # Single persistent ORT session across modes, independent decoder buffers.
-    profiles={'reference':[], 'native_decode':[], 'native_full':[]}
+    profiles={'reference':[], 'native_decode':[], 'native_compatible':[], 'native_full':[]}
     raw_parity=0;tensor_equal=0;max_diff=0;changed=0;elems=0;ref_rows=[];stats={k:[] for k in profiles}
     ref=Detector(model,digest,'nano')
     cv.setNumThreads(1)
@@ -45,13 +45,15 @@ def run(exe,source,model,digest,library,count):
     for index,(meta,rgb) in enumerate(planes):
         h,w=rgb.shape[:2];x,r=preprocess(rgb);y=ort.session.run([ort.output],{ort.name:x})[0]
         expected=decode(y,w,h,r,.10);d=core.decode(y,w,h,r,.10);raw_parity+=parity(expected,d)
+        compatible,_=core.prepare_compatible(rgb)
+        if not np.array_equal(x,compatible):raise AssertionError('compatible tensor parity')
         z,_=core.prepare(rgb);delta=np.abs(x-z);tensor_equal+=int(np.array_equal(x,z));max_diff=max(max_diff,float(delta.max()));changed+=int(np.count_nonzero(delta));elems+=delta.size
         ref_rows.append(expected)
         modes=list(profiles)
         if index%2:modes.reverse()
         for mode in modes:
             t0=time.perf_counter();t=t0
-            a,r=(core.prepare if mode=='native_full' else preprocess)(rgb);p=(time.perf_counter()-t)*1000
+            a,r=({'native_full':core.prepare,'native_compatible':core.prepare_compatible}.get(mode,preprocess))(rgb);p=(time.perf_counter()-t)*1000
             t=time.perf_counter();raw=ort.session.run([ort.output],{ort.name:a})[0];inf=(time.perf_counter()-t)*1000
             t=time.perf_counter();d=(decode if mode=='reference' else core.decode)(raw,w,h,r,.10);post=(time.perf_counter()-t)*1000
             stats[mode].append(dict(prepare=p,inference=inf,decode=post,total=(time.perf_counter()-t0)*1000))
@@ -66,15 +68,16 @@ def run(exe,source,model,digest,library,count):
     # native tensor must ALSO be byte-identical, not approximate.
     eligible=['reference']
     if result['native_decode']['exact_frames']==count:eligible.append('native_decode')
+    if result['native_compatible']['exact_frames']==count:eligible.append('native_compatible')
     if tensor_equal==count and result['native_full']['exact_frames']==count:eligible.append('native_full')
     winner=min(eligible,key=lambda k:result[k]['total_ms']['total'])
-    det=NativeOrtDetector(model,digest,library,2,native_prepare=winner=='native_full') if winner!='reference' else ort
+    det=NativeOrtDetector(model,digest,library,2,preparation={'native_full':'native','native_compatible':'compatible','native_decode':'reference'}[winner]) if winner!='reference' else ort
     rows,st=schedule(planes,det,0,0);base,bs=schedule(planes,ort,0,0)
     a,ta=native(exe,base,identity,'t03');b,tb=native(exe,rows,identity,'t03')
     def state(r):return [[(o['id'],o['detection_index'],o['state'],o['appearance_updated']) for o in f['observations']] for f in r['frames']]
     same=state(a)==state(b)
     if not same:raise AssertionError('association state parity')
-    return dict(scope='same verified 60-frame raster, all classes for backend/head parity; one workload not GT accuracy; staged CPU timings; association state parity',frames=count,source_sha256=identity,input_ms=input_ms,corrected_backend=corrected,random_decode_cases=random_cases,raw_decode_parity=raw_parity,tensor_equal_frames=tensor_equal,tensor_max_difference=max_diff,tensor_changed_fraction=changed/elems,profiles=result,winner=winner,association_state_parity=same,selected_schedule_ms=st['schedule_wall_ms'],reference_schedule_ms=bs['schedule_wall_ms'],native_association=tb)
+    return dict(scope='same verified 60-frame raster, all classes for backend/head parity; one workload not GT accuracy; staged CPU timings; association state parity',frames=count,source_sha256=identity,input_ms=input_ms,corrected_backend=corrected,random_decode_cases=random_cases,raw_decode_parity=raw_parity,compatible_tensor_equal_frames=count,tensor_equal_frames=tensor_equal,tensor_max_difference=max_diff,tensor_changed_fraction=changed/elems,profiles=result,winner=winner,association_state_parity=same,selected_schedule_ms=st['schedule_wall_ms'],reference_schedule_ms=bs['schedule_wall_ms'],native_association=tb)
 if __name__=='__main__':
     p=argparse.ArgumentParser()
     for k in ('exe','source','model','sha','library','output'):p.add_argument('--'+k,required=True)
