@@ -57,3 +57,38 @@ pub fn music_cues(m:&MusicMap)->Vec<Cue>{
  #[test]fn profiles_valid(){let mut ids=std::collections::HashSet::new();for p in PROFILES{assert!(ids.insert(p.id));assert!(p.min_ms<=p.target_ms&&p.target_ms<=p.max_ms);assert!((p.audio+p.visual+p.motion-1.).abs()<1e-6)}}
  #[test]fn strong_cue_wins_and_protection(){let p=profile("music_video").unwrap();let cues=[Cue{sample:48000,audio:0.35,visual:0.,motion:0.},Cue{sample:49600,audio:1.,visual:0.,motion:0.}];assert_eq!(snap(48000,40000,60000,8000,&cues,&[],p).unwrap().sample,49600);assert_eq!(snap(48000,40000,60000,8000,&cues,&[Span{start:49000,end:50000}],p).unwrap().sample,48000);assert!(snap(48000,40000,60000,8000,&[],&[],p).is_none())}
 }
+
+/// Recurrent energy accents, estimated from the existing 10 ms FFT energy map.
+/// Not instrument recognition or repeated melody identification.
+#[derive(Clone,Copy,Debug,PartialEq,Serialize)]
+pub struct Pulse{pub sample:u64,pub strength:f32,pub recurrence:f32,pub trough_before:bool,pub interval_samples:Option<u64>}
+pub fn pulses(m:&MusicMap)->Vec<Pulse>{
+ if m.sample_rate!=SR||m.duration==0||m.energy.len()>180001||m.energy.windows(2).any(|w|w[0].sample>=w[1].sample){return vec![]}
+ let mut bins=Vec::<(u64,f32,[f32;3])>::new();
+ // Bins are aligned by timestamps, not assumed contiguous.
+ for e in &m.energy{if e.sample>=m.duration||![e.rms,e.low,e.mid,e.high].iter().all(|x|x.is_finite()&&*x>=0.){continue}let t=e.sample/(SR/20)*(SR/20);let b=[e.low,e.mid,e.high];if let Some(last)=bins.last_mut().filter(|x|x.0==t){if e.rms>last.1{*last=(t,e.rms,b)}}else{bins.push((t,e.rms,b))}}
+ if bins.len()<5{return vec![]}
+ let mut rms:Vec<_>=bins.iter().map(|x|x.1).collect();rms.sort_by(f32::total_cmp);let scale=rms[(rms.len()-1)*9/10].max(0.005);
+ let mut peaks:Vec<(u64,f32,[f32;3],bool)>=vec![];
+ for i in 2..bins.len()-2{let(t,e,b)=bins[i];if e<scale*0.35||e<=bins[i-1].1||e<bins[i+1].1{continue}
+ let baseline=bins[i-2].1.max(bins[i-1].1);if e<baseline*1.25||e-baseline<0.005{continue}
+ if peaks.last().is_some_and(|x|t-x.0<SR/10){continue}
+ let sum=b.iter().sum::<f32>();let bands=if sum>1e-9{b.map(|v|v/sum)}else{[0.;3]};
+ let trough=bins[i.saturating_sub(8)..i].iter().any(|x|x.1<scale*0.12);
+ peaks.push((t,unit(e/scale),bands,trough));
+ }
+ let mut out=vec![];
+ for (i,&(t,strength,b,trough)) in peaks.iter().enumerate(){
+ let mut recurrence=0.;let mut interval=None;
+ // Compare at most the previous eight accents. Require two similarly spaced intervals.
+ for j in i.saturating_sub(8)..i{let lag=t-peaks[j].0;if !(SR/5..=SR*4).contains(&lag){continue}
+ for k in j.saturating_sub(8)..j{let prev=peaks[j].0-peaks[k].0;if prev.abs_diff(lag)>lag/8+SR/20{continue}
+ let similarity=|a:[f32;3],b:[f32;3]|1.-a.iter().zip(b).map(|(x,y)|(*x-y).abs()).sum::<f32>()/2.;
+ let amp=1.-(strength-peaks[j].1).abs().max((strength-peaks[k].1).abs());
+ let score=unit(similarity(b,peaks[j].2).min(similarity(b,peaks[k].2))*amp);
+ if score>recurrence{recurrence=score;interval=Some(lag)}
+ }}
+ out.push(Pulse{sample:t,strength,recurrence,trough_before:trough,interval_samples:interval});
+ }out
+}
+#[cfg(test)]mod pulse_tests{use super::*;#[test]fn repeating_energy_not_silence(){let mut m=MusicMap{schema:SCHEMA,hash:"test".into(),analyzer:"test".into(),sample_rate:SR,duration:SR*3,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:(0..300).map(|i|{let v=if i%50==20{0.5}else{0.001};Energy{sample:i*480,low:v,mid:0.,high:0.,rms:v}}).collect(),sections:vec![]};let p=pulses(&m);assert!(p.iter().any(|x|x.recurrence>0.9&&x.trough_before));for e in &mut m.energy{e.rms=0.;e.low=0.;}assert!(pulses(&m).is_empty());}}

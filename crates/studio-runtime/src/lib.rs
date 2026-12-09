@@ -13,6 +13,7 @@ pub mod sequence;
 pub mod automation;
 pub mod agent_contract;
 pub mod aesthetic;
+pub mod spatial_evidence;
 pub mod local_agent;
 pub mod preview;
 pub mod audio_mix;
