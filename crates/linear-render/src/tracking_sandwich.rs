@@ -113,13 +113,31 @@ fn interpolate(q:&m::Request,base:&[Row])->Profile{
  audit.ms=elapsed(start);Profile{frames:rows,audit}
 }
 fn combine(a:&Audit,b:&Audit)->Audit{Audit{recovered:a.recovered+b.recovered,chains:a.chains+b.chains,linked:a.linked+b.linked,estimated:a.estimated+b.estimated,pairs:a.pairs+b.pairs,gated:a.gated+b.gated,ambiguous:a.ambiguous+b.ambiguous,candidate_edges:a.candidate_edges+b.candidate_edges,ms:a.ms+b.ms}}
-pub fn run(q:&m::Request)->Result<Report,String>{
+fn baseline(q:&m::Request)->Result<(Vec<Row>,f64),String>{
  let t=Instant::now();let r=m::run(q)?;let baseline_ms=elapsed(t);
  let base:Vec<_>=r.frames.iter().map(|f|Row{frame:f.frame,observations:f.observations.iter().filter_map(|o|Some(Obs{id:o.id,class_id:o.class_id,bbox:o.bbox?,confidence:o.confidence,detection_index:o.detection_index,state:o.state,evidence:"detector"})).collect()}).collect();
+ Ok((base,baseline_ms))
+}
+fn verify(q:&m::Request,p:&Profile)->Result<(),String>{
+ for (i,r)in p.frames.iter().enumerate(){let mut ids=BTreeSet::new();let mut det=BTreeSet::new();for o in &r.observations{if !ids.insert(o.id){return Err("overlapping identity".into())}if let Some(j)=o.detection_index{if !det.insert(j)||q.frames[i].detections.get(j).is_none_or(|d|d.bbox!=o.bbox){return Err("measurement changed or reused".into())}}else if o.evidence!="offline_estimate"{return Err("unlabelled prediction".into())}}}Ok(())
+}
+/// Production candidate route: compute only explicitly requested shelves.
+pub fn run_selected(q:&m::Request,mode:&str)->Result<Report,String>{
+ let(base,baseline_ms)=baseline(q)?;
+ let (key,p)=match mode{
+ "baseline"=>("baseline",Profile{frames:base,audit:Audit::default()}),
+ "coverage"=>("coverage",recover(q,&base)),
+ "identity"=>("identity",link(q,&base)),
+ "combined"|"estimated"=>{let coverage=recover(q,&base);let mut combined=link(q,&coverage.frames);combined.audit=combine(&coverage.audit,&combined.audit);if mode=="estimated"{let mut est=interpolate(q,&combined.frames);est.audit=combine(&combined.audit,&est.audit);("estimated",est)}else{("combined",combined)}},
+ _=>return Err("unknown tracking profile".into())};verify(q,&p)?;
+ Ok(Report{source_sha256:q.source_sha256.clone(),profiles:BTreeMap::from([(key,p)]),baseline_ms,applied:false,scope:"explicit offline SANDWICH profile; estimates optional and labelled"})
+}
+pub fn run(q:&m::Request)->Result<Report,String>{
+ let(base,baseline_ms)=baseline(q)?;
  let coverage=recover(q,&base);let identity=link(q,&base);let mut combined=link(q,&coverage.frames);combined.audit=combine(&coverage.audit,&combined.audit);
  let mut estimates=interpolate(q,&combined.frames);estimates.audit=combine(&combined.audit,&estimates.audit);
  let profiles=BTreeMap::from([("baseline",Profile{frames:base,audit:Audit::default()}),("coverage",coverage),("identity",identity),("combined",combined),("estimated",estimates)]);
- for p in profiles.values(){for (i,r)in p.frames.iter().enumerate(){let mut ids=BTreeSet::new();let mut det=BTreeSet::new();for o in &r.observations{if !ids.insert(o.id){return Err("overlapping identity".into())}if let Some(j)=o.detection_index{if !det.insert(j)||q.frames[i].detections.get(j).is_none_or(|d|d.bbox!=o.bbox){return Err("measurement changed or reused".into())}}else if o.evidence!="offline_estimate"{return Err("unlabelled prediction".into())}}}}
+ for p in profiles.values(){verify(q,p)?;}
  Ok(Report{source_sha256:q.source_sha256.clone(),profiles,baseline_ms,applied:false,scope:"offline SANDWICH ablation, measured coverage and identity separately; estimates explicit and optional"})
 }
 #[cfg(test)]mod tests{use super::*;
@@ -129,5 +147,6 @@ fn req(ds:Vec<Vec<m::Detection>>)->m::Request{m::Request{source_sha256:"a".repea
 #[test]fn cut_prevents_chain(){let mut q=req(vec![vec![d(0.1,0.2)],vec![d(0.11,0.2)],vec![d(0.12,0.2)]]);q.frames[1].cut=true;assert_eq!(run(&q).unwrap().profiles["coverage"].audit.recovered,0)}
 #[test]fn gap_estimate_label(){let q=req(vec![vec![d(0.1,0.9)],vec![d(0.11,0.9)],vec![],vec![d(0.13,0.9)]]);let r=run(&q).unwrap();let o=&r.profiles["estimated"].frames[2].observations[0];assert_eq!(o.evidence,"offline_estimate");assert!(o.detection_index.is_none()&&o.confidence.is_none());assert!(r.profiles["combined"].frames[2].observations.is_empty())}
 #[test]fn linking_preserves_box(){let q=req((0..5).map(|i|vec![d(0.1+i as f64*0.01,0.9)]).collect());let base:Vec<_>=q.frames.iter().enumerate().map(|(i,f)|Row{frame:f.frame,observations:vec![Obs{id:if i<2{1}else{2},class_id:0,bbox:f.detections[0].bbox,confidence:Some(0.9),detection_index:Some(0),state:"tracked",evidence:"detector"}]}).collect();let r=link(&q,&base);assert_eq!(r.audit.linked,1);assert!(r.frames.iter().all(|v|v.observations[0].id==1));}
+#[test]fn selected_matches_ablation(){let q=req(vec![vec![d(0.1,0.2)],vec![d(0.11,0.2)],vec![d(0.12,0.2)]]);let a=run(&q).unwrap();for k in ["baseline","coverage","identity","combined","estimated"]{let b=run_selected(&q,k).unwrap();assert_eq!(b.profiles.len(),1);assert_eq!(serde_json::to_value(&a.profiles[k].frames).unwrap(),serde_json::to_value(&b.profiles[k].frames).unwrap())}}
 #[test]fn mutual_rejects_ties(){assert!(mutual(&[(0,0,0.8),(0,1,0.79)],1,2,0.08).0.is_empty())}
 }
