@@ -211,3 +211,17 @@ pub fn selective_sandwich(rgb:&[u8],w:usize,h:usize,low:&[u8],lw:usize,lh:usize)
  #[test]fn edge_containment_prefers_enclosed(){let e=vec![([5,5,5,5],vec![0;6],2.)];assert!(edge_evidence([4,4,8,8],&e)>0.9);assert!(edge_evidence([7,7,8,8],&e)<0.);}
  #[test]fn flat_and_bounded(){let a=vec![90;64*48*3];let b=vec![90;32*24*3];assert!(selective_sandwich(&a,64,48,&b,32,24).unwrap().0.is_empty());}
 }
+
+/// Compare both native selectors on identical independent high raster.
+pub fn sandwich_ppm(path:&std::path::Path)->Result<serde_json::Value,Box<dyn std::error::Error+Send+Sync>>{
+ use sha2::{Sha256,Digest};if std::fs::metadata(path)?.len()>450000{return Err("PPM budget".into())}
+ let raw=std::fs::read(path)?;let mut parts=raw.splitn(4,|&v|v==b'\n');
+ if parts.next()!=Some(b"P6".as_slice()){return Err("Expected P6".into())}
+ let dims=std::str::from_utf8(parts.next().ok_or("Missing dimensions")?)?.split_whitespace().map(str::parse::<usize>).collect::<Result<Vec<_>,_>>()?;
+ if dims.len()!=2||dims.iter().any(|&v|!(6..=384).contains(&v)||v%2!=0)||parts.next()!=Some(b"255".as_slice()){return Err("Invalid even PPM geometry".into())}
+ let(w,h)=(dims[0],dims[1]);let rgb=parts.next().ok_or("Missing pixels")?;if rgb.len()!=w*h*3{return Err("Invalid raster length".into())}
+ let(lw,lh)=(w/2,h/2);let mut low=vec![0u8;lw*lh*3];for y in 0..lh{for x in 0..lw{for k in 0..3{let i=(y*2*w+x*2)*3+k;low[(y*lw+x)*3+k]=((rgb[i]as u16+rgb[i+3]as u16+rgb[i+w*3]as u16+rgb[i+w*3+3]as u16+2)/4)as u8;}}}
+ let t=std::time::Instant::now();let (base,_)=selective(rgb,w,h,&low,lw,lh).ok_or("Baseline ranking")?;let base_ms=t.elapsed().as_secs_f64()*1000.;
+ let t=std::time::Instant::now();let (candidate,_)=selective_sandwich(rgb,w,h,&low,lw,lh).ok_or("Sandwich ranking")?;let sandwich_ms=t.elapsed().as_secs_f64()*1000.;
+ Ok(serde_json::json!({"schema":1,"input_a_sha256":format!("{:x}",Sha256::digest(&raw)),"grid":[w,h],"low_grid":[lw,lh],"baseline":base,"sandwich":candidate,"baseline_ms":base_ms,"sandwich_ms":sandwich_ms,"scope":"same independent image bytes; contrast targets only, no semantic identity"}))
+}
