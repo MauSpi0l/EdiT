@@ -30,6 +30,7 @@ pub mod tracking_masks;
 pub mod surface_deform;
 pub mod tracking_adaptive_masks;
 pub mod mask_metrics;
+pub mod assignment_dual;
 pub mod surface_sequence;
 pub mod mastering;
 pub mod hdr;
