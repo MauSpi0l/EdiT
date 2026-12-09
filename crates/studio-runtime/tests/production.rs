@@ -296,3 +296,81 @@ fn native_loudness_reference_parity(){
  {let mut p=McpProcess::start(Some(&j),true);let(ok,preview)=p.tool("project_preview",request.clone());assert!(ok,"{preview}");assert_eq!(commands::status(&j).unwrap().revision,0);let token=preview["preview_token"].clone();let(ok,c)=p.tool("project_commit",json!({"preview_token":token}));assert!(ok,"{c}");assert_eq!(c["receipt"],preview["receipt"]);assert_eq!(c["applied"],true);assert!(!p.tool("project_commit",json!({"preview_token":token})).0);assert!(!p.tool("project_preview",request).0);}
  assert_eq!(commands::status(&j).unwrap().revision,1);println!("MCP_JOURNAL_ACCEPTANCE {}",json!({"readonly_no_mutation":true,"opt_in_commit":true,"stale_rejected":true,"receipt_equivalent":true}));
  }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn aesthetic_montage_roundtrip(){
+ let dir=std::env::temp_dir().join(format!("bym-aesthetic-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let reference=dir.join("reference.mp4");let black=dir.join("black.mp4");let white=dir.join("white.mp4");
+ r.ff(args(&["-f","lavfi","-i","color=black:s=160x90:r=30:d=1","-f","lavfi","-i","color=white:s=160x90:r=30:d=1","-filter_complex","[0:v][1:v]concat=n=2:v=1:a=0","-c:v","libx264","-threads","1","-pix_fmt","yuv420p",reference.to_str().unwrap()]),None,false).unwrap();
+ for (color,path) in [("black",&black),("white",&white)]{r.ff(args(&["-f","lavfi","-i",&format!("color={color}:s=160x90:r=30:d=1"),"-c:v","libx264","-threads","1","-pix_fmt","yuv420p",path.to_str().unwrap()]),None,false).unwrap();}
+ let (p,report)=aesthetic::plan(&r,&reference,&[white.clone(),black.clone()],"","music_video").unwrap();
+ assert_eq!(validate(&p).unwrap(),60);assert_eq!(p.shots.len(),2);assert_eq!(p.shots[0].sha256,hash(&black).unwrap());assert_eq!(p.shots[1].sha256,hash(&white).unwrap());assert_eq!(report["reference"]["cut_frames"],json!([0,30,60]));
+ let black_frame=aesthetic::composition_frame(&r,&reference,0).unwrap();let white_frame=aesthetic::composition_frame(&r,&reference,30).unwrap();
+ assert_eq!(black_frame["grid"],json!([192,108]));assert_eq!(black_frame["analysis"]["regions"],json!([]));assert_eq!(white_frame["analysis"]["regions"],json!([]));
+ assert!(white_frame["analysis"]["descriptor"]["luma_mean"].as_f64().unwrap()-black_frame["analysis"]["descriptor"]["luma_mean"].as_f64().unwrap()>0.8);
+ assert!(aesthetic::composition_frame(&r,&reference,60).is_err());assert!(report["matches"][1]["boundary_continuity"].is_object());
+ println!("COMPOSITION_2D_ACCEPTANCE {}",json!({"frame_grid":black_frame["grid"],"flat_regions_rejected":true,"reference_boundary":report["matches"][1]["boundary_continuity"],"out_of_range_rejected":true}));
+
+ let (q,again)=aesthetic::plan(&r,&reference,&[white,black.clone()],"","music_video").unwrap();assert_eq!(p,q);assert_eq!(report,again);
+ assert!(aesthetic::plan(&r,&reference,&[black],"","music_video").is_err());
+ println!("AESTHETIC_MONTAGE_ACCEPTANCE {}",report);
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn dynamic_montage_native_freeze(){
+ let dir=std::env::temp_dir().join(format!("bym-dynamic-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let reference=dir.join("reference.mp4");let candidate=dir.join("candidate.mp4");
+ for (source,path) in [("color=black:s=160x90:r=30:d=2",&reference),("testsrc2=s=160x90:r=30:d=2",&candidate)]{r.ff(args(&["-f","lavfi","-i",source,"-c:v","libx264","-threads","1","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",path.to_str().unwrap()]),None,false).unwrap();}
+ let cfg:aesthetic::DynamicConfig=serde_json::from_value(json!({"delivery":"youtube","intensity":0.8,"overrides":[{"shot":0,"frame":30,"action":"freeze"}]})).unwrap();
+ let out=dir.join("package");let report=aesthetic::dynamic(&r,&reference,&[candidate],"","music_video",&cfg,&out).unwrap();assert_eq!(report["dynamic_actions"][0]["local_frame"],30);assert_eq!(report["frames"],60);
+ let mut p=load(&out.join("project.json")).unwrap();p.profile="test".into();p.assume_sdr=true;assert_eq!(p.video_backend,VideoBackend::Native);assert_eq!(validate(&p).unwrap(),60);
+ let a=dir.join("a.ppm");let b=dir.join("b.ppm");connector::proof(&p,0,29,160,&a).unwrap();connector::proof(&p,0,31,160,&b).unwrap();assert_eq!(hash(&a).unwrap(),hash(&b).unwrap());
+ let v=dir.join("outside.ppm");connector::proof(&p,0,45,160,&v).unwrap();assert_ne!(hash(&a).unwrap(),hash(&v).unwrap());
+ println!("DYNAMIC_MONTAGE_ACCEPTANCE {}",json!({"frozen_pixels_equal":true,"outside_differs":true,"duration_preserved":true,"report":report["dynamic_actions"]}));
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn object_tracking_native_roundtrip(){
+ let dir=std::env::temp_dir().join(format!("bym-object-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let (w,h)=(160usize,96usize);let raw=dir.join("rgb.raw");let src=dir.join("object.mp4");let mut data=vec![];let mut expected=vec![];
+ for f in 0..30{let x=30+f;let y=32;let mut b=vec![24u8;w*h*3];for yy in y..y+24{for xx in x..x+24{let i=(yy*w+xx)*3;b[i..i+3].copy_from_slice(&[220,if xx-x<12{30}else{100},40]);}}data.extend(b);expected.push([x as f32/w as f32,y as f32/h as f32,24./w as f32,24./h as f32]);}
+ fs::write(&raw,data).unwrap();
+ r.ff(args(&["-f","rawvideo","-pixel_format","rgb24","-video_size","160x96","-framerate","30","-i",raw.to_str().unwrap(),"-c:v","libx264","-crf","10","-threads","1","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",src.to_str().unwrap()]),None,false).unwrap();
+ let mut p=plan(&r,&[src],"","cine","",false).unwrap();p.video_backend=VideoBackend::Native;p.assume_sdr=true;p.profile="test".into();let original=dir.join("original.json");save_new(&original,&p).unwrap();let before=hash(&original).unwrap();
+ let out=dir.join("tracked");let start=std::time::Instant::now();let report=connector::object_track(&p,0,expected[0],&out,true,&r).unwrap();let elapsed=start.elapsed().as_secs_f64()*1000.;
+ let track=&report["tracking"];let observations=track["observations"].as_array().unwrap();assert_eq!(observations.len(),30);assert_eq!(track["lost"],0);assert_eq!(report["applied"],true);
+ let mut ious=vec![];for (row,b) in observations.iter().zip(expected){let a:Vec<f32>=row["bbox"].as_array().unwrap().iter().map(|v|v.as_f64().unwrap()as f32).collect();let i=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.)*((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);ious.push(i/(a[2]*a[3]+b[2]*b[3]-i));}
+ let mean=ious.iter().sum::<f32>()/ious.len()as f32;assert!(mean>=0.70,"Mean IoU {mean}");let q=load(&out.join("project.json")).unwrap();assert_eq!(validate(&q).unwrap(),30);assert_eq!(hash(&original).unwrap(),before);let proof=dir.join("tracked.ppm");connector::proof(&q,0,20,160,&proof).unwrap();assert!(proof.exists());
+ println!("OBJECT_TRACK_ACCEPTANCE {}",json!({"frames":30,"mean_iou":mean,"elapsed_ms":elapsed,"observations_per_second":30000./elapsed,"lost":track["lost"],"updates":track["updates"],"decoder_opens":track["decoder_opens"],"native_reframe":true,"original_unchanged":true}));
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn manual_mask_layers_native_pixels(){
+ let dir=std::env::temp_dir().join(format!("bym-manual-mask-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let raw=dir.join("rgb.raw");let src=dir.join("source.mp4");let(w,h)=(160usize,90usize);let mut data=vec![];
+ for f in 0..12{let mut frame=vec![24;w*h*3];for y in 28..52{for x in 32..56{let z=((x*67+y*103+x*y*29)%131)as u8;let k=(y*w+x+f)*3;frame[k..k+3].copy_from_slice(&[230,20+z,16]);}}data.extend(frame)}
+ fs::write(&raw,&data).unwrap();r.ff(args(&["-f","rawvideo","-pixel_format","rgb24","-video_size","160x90","-framerate","30","-i",raw.to_str().unwrap(),"-c:v","libx264","-crf","8","-threads","1","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",src.to_str().unwrap()]),None,false).unwrap();
+ let mut p=plan(&r,&[src],"","cine","",false).unwrap();p.video_backend=VideoBackend::Native;p.assume_sdr=true;p.profile="test".into();p.shots[0].frames=12;p.shots[0].title.clear();p.shots[0].template="none".into();
+ let original=dir.join("original.json");save_new(&original,&p).unwrap();let original_hash=hash(&original).unwrap();
+ let poly=json!([[0.2,28./90.],[0.35,28./90.],[0.35,52./90.],[0.2,52./90.]]);
+ let cfg:connector::MaskPackage=serde_json::from_value(json!({"layers":[{"track":{"keys":[{"frame":0,"points":[[44.5/160.,40.5/90.]],"polygon":poly}],"feather":0.0},"scale":1.5,"offset":[0.35,0.0],"rotation_deg":0.0,"opacity":1.0}]})).unwrap();
+ let out=dir.join("package");let report=connector::mask_layers(&p,0,&cfg,&out,&r).unwrap();assert_eq!(report["applied"],true,"{report}");assert!(report["composition_change"]["difference"]["total"].as_f64().unwrap()>0.);assert!(out.join("before.ppm").is_file()&&out.join("after.ppm").is_file());
+ let keys=report["tracking"][0]["tracking"]["points"].as_array().unwrap();assert_eq!(keys.len(),12);let end=keys[11]["points"][0][0].as_f64().unwrap();assert!((end-55.5/160.).abs()<2./160.,"{end}");
+ let q=load(&out.join("project.json")).unwrap();assert_eq!(validate(&q).unwrap(),12);assert_eq!(hash(&original).unwrap(),original_hash);
+ let before=dir.join("before.ppm");let after=dir.join("after.ppm");connector::proof(&p,0,0,160,&before).unwrap();connector::proof(&q,0,0,160,&after).unwrap();
+ let a=fs::read(before).unwrap();let b=fs::read(after).unwrap();let pixels=|v:&[u8]|v.iter().enumerate().filter(|(_,x)|**x==b'\n').nth(2).unwrap().0+1;
+ let aa=pixels(&a);let bb=pixels(&b);let pixel=|v:&[u8],base:usize,x:usize,y:usize|{let i=base+(y*w+x)*3;[v[i],v[i+1],v[i+2]]};
+ assert_eq!(pixel(&a,aa,44,40),pixel(&b,bb,44,40),"base object must remain unchanged");
+ assert_eq!(pixel(&a,aa,145,10),pixel(&b,bb,145,10),"outside overlay must remain unchanged");
+ let prior=pixel(&a,aa,100,40);let overlay=pixel(&b,bb,100,40);assert!(overlay[0]>prior[0].saturating_add(80),"overlay {overlay:?}, base {prior:?}");
+ let mut locked=p.clone();locked.shots[0].locked=true;assert!(connector::mask_layers(&locked,0,&cfg,&dir.join("locked"),&r).is_err());
+ // An actual missing object must leave a gap even when a later keyframe restores identity.
+ let missing=dir.join("missing.mp4");data[5*w*h*3..6*w*h*3].fill(24);fs::write(&raw,&data).unwrap();
+ r.ff(args(&["-f","rawvideo","-pixel_format","rgb24","-video_size","160x90","-framerate","30","-i",raw.to_str().unwrap(),"-c:v","libx264","-crf","8","-threads","1","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",missing.to_str().unwrap()]),None,false).unwrap();
+ let mut gap=plan(&r,&[missing],"","cine","",false).unwrap();gap.video_backend=VideoBackend::Native;gap.assume_sdr=true;gap.profile="test".into();gap.shots[0].frames=12;gap.shots[0].title.clear();gap.shots[0].template="none".into();
+ let mut corrected=cfg.clone();let tr=corrected.layers[0].track.as_mut().unwrap();let mut k=tr.keys[0].clone();k.frame=8;for p in k.points.iter_mut().chain(k.polygon.iter_mut()){p[0]+=8./160.;}tr.keys.push(k);
+ let rejected=dir.join("gap-review");let diagnostic=connector::mask_layers(&gap,0,&corrected,&rejected,&r).unwrap();
+ assert_eq!(diagnostic["applied"],false);assert!(!rejected.join("project.json").exists());let tracked=&diagnostic["tracking"][0]["tracking"];assert_eq!(tracked["stopped_at"],5);assert_eq!(tracked["evidence"][5]["state"],"unresolved");assert_eq!(tracked["evidence"][8]["state"],"manual");assert!(tracked["points"].as_array().unwrap().iter().any(|p|p["frame"]==11));assert_eq!(tracked["roto"]["keys"].as_array().unwrap().len(),5);
+ println!("MANUAL_RECOVERY_ACCEPTANCE {}",json!({"occluded_frame":5,"correction_frame":8,"later_observations_retained":true,"gap_publication_refused":true}));
+ println!("MANUAL_MASK_ACCEPTANCE {}",json!({"frames":12,"point_final_x":end,"base_pixel_unchanged":true,"outside_pixel_unchanged":true,"overlay_pixel":overlay,"original_unchanged":true,"locked_rejected":true}));
+}
