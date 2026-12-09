@@ -1,0 +1,108 @@
+//! T10 adaptive mask scheduler. Native decision loop with synchronous
+//! provider callback only when evidence warrants an embedding.
+use crate::{multi_tracking as m,tracking_sandwich as s,tracking_masks::{hash,valid,iou,geometry,runs},surface_tracking::Anchor};
+use serde::{Deserialize,Serialize};
+use std::{collections::{BTreeMap,BTreeSet},io::{Read,BufRead,Write},time::Instant};
+#[derive(Deserialize)]pub struct Frame{pub frame:u64,pub pixel_sha256:String,#[serde(default)]pub proposals:Vec<m::Box4>}
+#[derive(Deserialize)]pub struct Request{pub tracking:m::Request,pub width:usize,pub height:usize,pub frames:Vec<Frame>}
+#[derive(Deserialize)]struct Candidate{detection_index:usize,mask_sha256:String}
+#[derive(Deserialize)]struct Reply{frame:u64,masks:Vec<Candidate>}
+#[derive(Serialize)]pub struct Refresh{pub detection_index:usize,pub id:u64,pub uncertainty:f64,pub reason:&'static str}
+#[derive(Serialize)]pub struct Item{pub id:u64,pub state:&'static str,pub anchor_frame:u64,pub bbox:Option<m::Box4>,pub mask_runs:Option<Vec<[usize;2]>>,pub model:&'static str,pub uncertainty:f64,pub measured_index:Option<usize>}
+#[derive(Serialize)]pub struct FrameOut{pub frame:u64,pub requested:Vec<Refresh>,pub items:Vec<Item>}
+#[derive(Default,Serialize)]pub struct Audit{pub provider_calls:usize,pub requested:usize,pub bound:usize,pub rejected:usize,pub propagated:usize,pub deformable:usize,pub partial_visible:usize,pub missing_measurement:usize,pub refresh_unresolved:usize,pub patch_tests:u64,pub native_ms:f64,pub provider_ms:f64}
+#[derive(Serialize)]pub struct Report{pub source_sha256:String,pub measured:Vec<s::Row>,pub frames:Vec<FrameOut>,pub audit:Audit,pub applied:bool}
+struct Seed{at:u64,anchor:Anchor,boxx:m::Box4}
+fn contains(b:m::Box4,x:f64,y:f64)->bool{x>=b[0]&&x<b[0]+b[2]&&y>=b[1]&&y<b[1]+b[3]}
+/// Only remove pixels outside the measured target that are explained by
+/// another measured box. This is a visible hypothesis, not inferred depth.
+fn visible(mask:&mut[u8],w:usize,h:usize,b:m::Box4,others:&[m::Box4])->bool{
+ let total=mask.iter().filter(|&&v|v!=0).count();let(mut outside,mut explained)=(0,0);
+ for(i,&v)in mask.iter().enumerate(){if v==0{continue}let x=(i%w)as f64/w as f64+0.5/w as f64;let y=(i/w)as f64/h as f64+0.5/h as f64;
+ if !contains(b,x,y){outside+=1;if others.iter().any(|&q|contains(q,x,y)){explained+=1}}}
+ if outside*100<20*total||outside*100>70*total||explained*100<65*outside{return false}
+ for(i,v)in mask.iter_mut().enumerate(){let x=(i%w)as f64/w as f64+0.5/w as f64;let y=(i/w)as f64/h as f64+0.5/h as f64;if !contains(b,x,y)&&others.iter().any(|&q|contains(q,x,y)){*v=0}}
+ true
+}
+fn read_reply(input:&mut impl BufRead,frame:u64,n:usize)->Result<Vec<(Candidate,Vec<u8>)>,String>{
+ let mut line=vec![];let read=input.take(32769).read_until(b'\n',&mut line).map_err(|e|e.to_string())?;
+ if read==0||read>32768||line.last()!=Some(&b'\n'){return Err("provider response budget".into())}
+ let r:Reply=serde_json::from_slice(&line).map_err(|e|e.to_string())?;
+ if r.frame!=frame||r.masks.len()>8{return Err("provider frame/count".into())}
+ let mut out=vec![];for c in r.masks{let mut mask=vec![0;n];input.read_exact(&mut mask).map_err(|e|e.to_string())?;if hash(&mask)!=c.mask_sha256||mask.iter().any(|&v|v>1){return Err("provider mask identity".into())}out.push((c,mask))}Ok(out)
+}
+pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:impl Write)->Result<Report,String>{
+ let start=Instant::now();let(w,h)=(q.width,q.height);if !(16..=192).contains(&w)||!(16..=192).contains(&h)||q.frames.is_empty()||q.frames.len()>120||q.frames.len()!=q.tracking.frames.len(){return Err("adaptive budget".into())}
+ // Use protected historical association until T10 candidate passes.
+ let measured=s::run_selected(&q.tracking,"baseline")?.profiles.remove("baseline").unwrap().frames;
+ let(mut anchors,mut audit,mut out)=(BTreeMap::<u64,Seed>::new(),Audit::default(),vec![]);let mut last=None;let mut rgb=vec![0;w*h*3];let mut budget=0usize;
+ for(k,f)in q.frames.iter().enumerate(){
+ let tf=&q.tracking.frames[k];if f.frame!=tf.frame||f.proposals.len()>32||f.proposals.iter().any(|&b|!valid(b)){return Err("frame contract".into())}
+ if tf.cut||tf.flow_supported||last.is_some_and(|v|f.frame-v!=1){anchors.clear()}last=Some(f.frame);
+ anchors.retain(|_,a|f.frame-a.at<=6);
+ packed.read_exact(&mut rgb).map_err(|e|e.to_string())?;if hash(&rgb)!=f.pixel_sha256{return Err("raster identity".into())}
+ let gray:Vec<_>=rgb.chunks_exact(3).map(|p|((77*p[0]as u32+150*p[1]as u32+29*p[2]as u32+128)>>8)as u8).collect();
+ let mut items=BTreeMap::<u64,Item>::new();let mut requested=vec![];
+ for(&id,a)in &anchors{
+ let o=measured[k].observations.iter().find(|x|x.id==id);let age=f.frame-a.at;
+ let(p,model)=a.anchor.propagate_adaptive(&gray,12)?;audit.patch_tests+=p.tested_patches;
+ let mut item=Item{id,state:"refresh_required",anchor_frame:a.at,bbox:None,mask_runs:None,model,uncertainty:1.,measured_index:o.and_then(|x|x.detection_index)};
+ if let Some(mut mask)=p.mask{if let Some((mut b,_))=geometry(&mask,w,h,a.boxx){
+ let others:Vec<_>=measured[k].observations.iter().filter(|x|x.id!=id&&x.confidence.unwrap_or(0.)>=0.5).map(|x|x.bbox).collect();
+ let mut partial=false;
+ if let Some(x)=o{if iou(x.bbox,b)<0.65&&visible(&mut mask,w,h,x.bbox,&others){if let Some((z,_))=geometry(&mask,w,h,x.bbox){b=z;partial=true}}}
+ let support=if let Some(x)=o{iou(x.bbox,b)}else{f.proposals.iter().map(|&z|iou(z,b)).fold(0.,f64::max)};
+ let ratio=p.points.len()as f64/p.selected.max(1)as f64;
+ let err=p.points.iter().map(|v|v.error).sum::<f64>()/p.points.len().max(1)as f64;
+ let u=(0.35*(1.-ratio)+0.40*(1.-support)+0.15*(err/15.).min(1.)+0.10*age as f64/6.).clamp(0.,1.);
+ item.uncertainty=u;
+ let conflict=others.iter().any(|&z|iou(z,b)>=0.5);
+ if !conflict&&support>=if o.is_some(){0.50}else{0.45}&&u<=0.38&&age<6{
+ item.state=if partial{"partial_visible_estimate"}else if o.is_some(){"measured_supported_mask_estimate"}else{"spatial_supported_mask_estimate"};
+ item.bbox=Some(b);item.mask_runs=Some(runs(&mask));
+ }
+ }}
+ items.insert(id,item);
+ }
+ // Detect cross-mask conflict before scheduling refresh, not afterward.
+ let mut owner=vec![0u64;w*h];let mut conflict=BTreeSet::new();
+ for x in items.values(){if let Some(rs)=&x.mask_runs{for &[s,n] in rs{for v in &mut owner[s..s+n]{if *v!=0&&*v!=x.id{conflict.insert(*v);conflict.insert(x.id);}else{*v=x.id}}}}}
+ for id in conflict{if let Some(x)=items.get_mut(&id){x.state="refresh_required";x.mask_runs=None;x.bbox=None;x.uncertainty=1.;}}
+ for o in &measured[k].observations{let Some(j)=o.detection_index else{continue};if tf.flow_supported||tf.detections[j].confidence<0.25{continue}
+ let (u,reason)=match items.get(&o.id){None=>(1.,"new_or_expired"),Some(x) if x.mask_runs.is_none()=>(x.uncertainty.max(0.5),"insufficient_evidence"),Some(x) if x.uncertainty>0.30=>(x.uncertainty,"uncertain"),_=>continue};
+ requested.push(Refresh{detection_index:j,id:o.id,uncertainty:u,reason});
+ }
+ requested.sort_by(|a,b|b.uncertainty.total_cmp(&a.uncertainty).then(a.id.cmp(&b.id)));requested.truncate(8);
+ if !requested.is_empty(){
+ audit.provider_calls+=1;audit.requested+=requested.len();let t=Instant::now();
+ serde_json::to_writer(&mut output,&serde_json::json!({"frame":f.frame,"requested":requested})).map_err(|e|e.to_string())?;output.write_all(b"\n").and_then(|_|output.flush()).map_err(|e|e.to_string())?;
+ let candidates=read_reply(&mut input,f.frame,w*h)?;audit.provider_ms+=t.elapsed().as_secs_f64()*1000.;
+ let mut seen=BTreeSet::new();
+ for(c,mask)in candidates{
+ if !seen.insert(c.detection_index){return Err("duplicate candidate".into())}
+ let d=tf.detections.get(c.detection_index).ok_or("detector index")?;
+ let Some(o)=measured[k].observations.iter().find(|x|x.detection_index==Some(c.detection_index))else{audit.rejected+=1;continue};
+ let Some((b,inside))=geometry(&mask,w,h,d.bbox)else{audit.rejected+=1;continue};
+ if d.confidence<0.25||inside<0.80||iou(b,d.bbox)<0.50||(!anchors.contains_key(&o.id)&&anchors.len()>=8){audit.rejected+=1;continue}
+ anchors.insert(o.id,Seed{at:f.frame,anchor:Anchor::prepare(&gray,&mask,w,h)?,boxx:b});audit.bound+=1;
+ items.insert(o.id,Item{id:o.id,state:"semantic_anchor",anchor_frame:f.frame,bbox:Some(b),mask_runs:Some(runs(&mask)),model:"r21",uncertainty:0.,measured_index:Some(c.detection_index)});
+ }
+ }
+ // A newly accepted seed can conflict with an earlier propagated mask.
+ owner.fill(0);let mut conflict=BTreeSet::new();
+ for x in items.values(){if let Some(rs)=&x.mask_runs{for &[s,n] in rs{for v in &mut owner[s..s+n]{if *v!=0&&*v!=x.id{conflict.insert(*v);conflict.insert(x.id);}else{*v=x.id}}}}}
+ for id in conflict{if let Some(x)=items.get_mut(&id){if x.state!="semantic_anchor"{x.state="refresh_required";x.mask_runs=None;x.bbox=None;x.uncertainty=1.;}}}
+ for x in items.values(){if x.state!="semantic_anchor"{if x.mask_runs.is_some(){audit.propagated+=1;audit.deformable+=usize::from(x.model!="similarity");audit.partial_visible+=usize::from(x.state=="partial_visible_estimate");audit.missing_measurement+=usize::from(x.measured_index.is_none());}else{audit.refresh_unresolved+=1}}}
+ // Explicitly record new measured objects that the provider did not bind.
+ for r in &requested{if !items.contains_key(&r.id){audit.refresh_unresolved+=1;items.insert(r.id,Item{id:r.id,state:"refresh_required",anchor_frame:f.frame,bbox:None,mask_runs:None,model:"none",uncertainty:1.,measured_index:Some(r.detection_index)});}}
+ budget+=items.values().map(|x|x.mask_runs.as_ref().map_or(0,Vec::len)).sum::<usize>();if budget>1_000_000{return Err("mask output budget".into())}
+ out.push(FrameOut{frame:f.frame,requested,items:items.into_values().collect()});
+ }
+ let mut tail=[0];if packed.read(&mut tail).map_err(|e|e.to_string())?!=0{return Err("trailing raster".into())}
+ audit.native_ms=(start.elapsed().as_secs_f64()*1000.-audit.provider_ms).max(0.);
+ Ok(Report{source_sha256:q.tracking.source_sha256.clone(),measured,frames:out,audit,applied:false})
+}
+#[cfg(test)]mod tests{use super::*;
+#[test]fn partial_explained(){let mut m=vec![1;32*32];assert!(visible(&mut m,32,32,[0.,0.,0.5,1.],&[[0.5,0.,0.5,1.]]));assert_eq!(m.iter().filter(|&&v|v==1).count(),512)}
+#[test]fn partial_unexplained(){let mut m=vec![1;32*32];assert!(!visible(&mut m,32,32,[0.,0.,0.5,1.],&[]));assert!(m.iter().all(|&v|v==1))}
+}
