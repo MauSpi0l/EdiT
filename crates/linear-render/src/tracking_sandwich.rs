@@ -1,0 +1,133 @@
+//! T07 offline SANDWICH: preserve T06 online observations; recover
+//! unused measured boxes, link disjoint tracklets, optionally interpolate.
+//! No detector threshold/weight change and no synthetic box called measured.
+use crate::multi_tracking::{self as m,Box4};
+use serde::Serialize;
+use std::collections::{BTreeMap,BTreeSet};
+use std::time::Instant;
+#[derive(Clone,Debug,Serialize)]
+pub struct Obs{pub id:u64,pub class_id:u8,pub bbox:Box4,pub confidence:Option<f64>,pub detection_index:Option<usize>,pub state:&'static str,pub evidence:&'static str}
+#[derive(Clone,Debug,Serialize)]
+pub struct Row{pub frame:u64,pub observations:Vec<Obs>}
+#[derive(Clone,Debug,Default,Serialize)]
+pub struct Audit{pub recovered:usize,pub chains:usize,pub linked:usize,pub estimated:usize,pub pairs:usize,pub gated:usize,pub ambiguous:usize,pub candidate_edges:usize,pub ms:f64}
+#[derive(Clone,Debug,Serialize)]
+pub struct Profile{pub frames:Vec<Row>,pub audit:Audit}
+#[derive(Serialize)]
+pub struct Report{pub source_sha256:String,pub profiles:BTreeMap<&'static str,Profile>,pub baseline_ms:f64,pub applied:bool,pub scope:&'static str}
+fn iou(a:Box4,b:Box4)->f64{let v=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.)*((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);v/(a[2]*a[3]+b[2]*b[3]-v).max(1e-12)}
+fn ctr(a:Box4)->[f64;2]{[a[0]+a[2]/2.,a[1]+a[3]/2.]}
+fn shift(mut a:Box4,d:[f64;2])->Box4{a[0]+=d[0];a[1]+=d[1];a}
+fn app(a:&m::Detection,b:&m::Detection)->Option<f64>{a.appearance.as_ref().zip(b.appearance.as_ref()).map(|(x,y)|x.iter().zip(y).map(|(v,w)|v.min(*w)).sum())}
+fn measured<'a>(q:&'a m::Request,i:usize,o:&Obs)->Option<&'a m::Detection>{o.detection_index.and_then(|j|q.frames[i].detections.get(j))}
+fn elapsed(t:Instant)->f64{t.elapsed().as_secs_f64()*1000.}
+fn contiguous(q:&m::Request,a:usize,b:usize)->bool{a<b&&b<q.frames.len()&&q.frames[b].frame-q.frames[a].frame==(b-a)as u64&&q.frames[a+1..=b].iter().all(|f|!f.cut&&!f.flow_supported)}
+fn camera(q:&m::Request,a:usize,b:usize)->[f64;2]{let mut s=[0.;2];for f in &q.frames[a+1..=b]{if let Some(d)=f.camera_shift{s[0]+=d[0];s[1]+=d[1]}}s}
+fn clean(q:&m::Request,rows:&[Row],i:usize,j:usize)->bool{
+ let d=&q.frames[i].detections[j];!q.frames[i].flow_supported&&d.confidence>=0.10&&rows[i].observations.iter().all(|o|o.detection_index!=Some(j)&&(o.class_id!=d.class_id||iou(o.bbox,d.bbox)<0.60))
+}
+/// Match mutually unambiguous candidates. Stable order, no per-pair
+/// allocations or sorting. Margin is in similarity units.
+fn mutual(edges:&[(usize,usize,f64)],n:usize,m:usize,margin:f64)->(Vec<(usize,usize)>,usize){
+ let mut a=vec![(None,-1.,-1.);n];let mut b=vec![(None,-1.,-1.);m];
+ fn add(x:&mut(Option<usize>,f64,f64),i:usize,v:f64){if v>x.1{x.2=x.1;x.1=v;x.0=Some(i)}else if v>x.2{x.2=v}}
+ for &(i,j,v) in edges{add(&mut a[i],j,v);add(&mut b[j],i,v)}
+ let(mut r,mut ambiguous)=(vec![],0);
+ for(i,&(j,v,u))in a.iter().enumerate(){if let Some(j)=j{if b[j].0==Some(i)&&v-u>=margin&&b[j].1-b[j].2>=margin{r.push((i,j))}else{ambiguous+=1}}}
+ (r,ambiguous)
+}
+fn recover(q:&m::Request,base:&[Row])->Profile{
+ let start=Instant::now();let mut rows=base.to_vec();let mut audit=Audit::default();
+ let mut chains:Vec<Vec<(usize,usize)>>=vec![];let mut active:Vec<usize>=vec![];
+ for i in 0..q.frames.len(){
+ if i==0||!contiguous(q,i-1,i){active.clear()}
+ let unused:Vec<_>=(0..q.frames[i].detections.len()).filter(|&j|clean(q,base,i,j)).collect();
+ let mut edges=vec![];
+ if i>0{let cam=camera(q,i-1,i);for (k,&c) in active.iter().enumerate(){let(a,j)=*chains[c].last().unwrap();let old=&q.frames[a].detections[j];for(l,&j)in unused.iter().enumerate(){audit.pairs+=1;let d=&q.frames[i].detections[j];if old.class_id!=d.class_id{audit.gated+=1;continue}let v=iou(shift(old.bbox,cam),d.bbox);if v<0.50||app(old,d).is_some_and(|x|x<0.70){audit.gated+=1;continue}edges.push((k,l,v));}}}
+ audit.candidate_edges+=edges.len();let(matches,amb)=mutual(&edges,active.len(),unused.len(),0.08);audit.ambiguous+=amb;
+ let mut used=vec![false;unused.len()];let mut next=vec![];
+ for(k,l)in matches{let c=active[k];chains[c].push((i,unused[l]));used[l]=true;next.push(c)}
+ for(l,&j)in unused.iter().enumerate(){if !used[l]{chains.push(vec![(i,j)]);next.push(chains.len()-1)}}active=next;
+ }
+ let mut id=base.iter().flat_map(|r|&r.observations).map(|o|o.id).max().unwrap_or(0)+1;
+ for chain in chains{if chain.len()<3{continue}
+ // Require repeated measurements, not a one-off low confidence box.
+ // Do not add a chain if it conflicts with an already recovered chain.
+ if chain.iter().any(|&(i,j)|!clean(q,&rows,i,j)){continue}
+ for(i,j)in chain{let d=&q.frames[i].detections[j];rows[i].observations.push(Obs{id,class_id:d.class_id,bbox:d.bbox,confidence:Some(d.confidence),detection_index:Some(j),state:"recovered_measurement",evidence:"detector"});audit.recovered+=1}
+ id+=1;audit.chains+=1;
+ }
+ audit.ms=elapsed(start);Profile{frames:rows,audit}
+}
+#[derive(Clone)]struct Segment{ id:u64, class_id:u8, points:Vec<(usize,Obs)> }
+fn segments(rows:&[Row])->Vec<Segment>{
+ let mut v:BTreeMap<u64,Segment>=BTreeMap::new();for(i,r)in rows.iter().enumerate(){for o in &r.observations{v.entry(o.id).or_insert_with(||Segment{id:o.id,class_id:o.class_id,points:vec![]}).points.push((i,o.clone()))}}v.into_values().collect()
+}
+fn velocity(q:&m::Request,s:&Segment,end:bool)->Option<[f64;2]>{
+ let n=s.points.len();if n<2{return None}let (a,b)=if end{(&s.points[n-2],&s.points[n-1])}else{(&s.points[0],&s.points[1])};
+ if b.0-a.0>3||!contiguous(q,a.0,b.0){return None}let x=ctr(a.1.bbox);let y=ctr(b.1.bbox);let c=camera(q,a.0,b.0);let dt=(b.0-a.0)as f64;Some([(y[0]-x[0]-c[0])/dt,(y[1]-x[1]-c[1])/dt])
+}
+fn link(q:&m::Request,base:&[Row])->Profile{
+ let start=Instant::now();let mut rows=base.to_vec();let mut audit=Audit::default();let ss=segments(base);
+ // Sorted start/end windows bound candidate comparisons in time.
+ let mut order:Vec<_>=(0..ss.len()).collect();order.sort_by_key(|&i|ss[i].points[0].0);
+ let mut edges=vec![];
+ for(i,a)in ss.iter().enumerate(){
+ if a.points.len()<2{continue}let (at,last)=a.points.last().unwrap();
+ let begin=order.partition_point(|&j|ss[j].points[0].0<=*at);
+ for &j in &order[begin..]{let b=&ss[j];let(bt,first)=&b.points[0];let gap=bt-at;if gap>12{break}audit.pairs+=1;
+ if b.points.len()<2||a.class_id!=b.class_id||!contiguous(q,*at,*bt){audit.gated+=1;continue}
+ let ca=camera(q,*at,*bt);let g=gap as f64;let plain=shift(last.bbox,ca);
+ let va=velocity(q,a,true).unwrap_or([0.;2]);let vb=velocity(q,b,false).unwrap_or([0.;2]);
+ let pred=shift(plain,[va[0]*g,va[1]*g]);let back=shift(first.bbox,[-ca[0]-vb[0]*g,-ca[1]-vb[1]*g]);
+ let f=iou(pred,first.bbox);let r=iou(back,last.bbox);let still=iou(plain,first.bbox);
+ let visual=measured(q,*at,last).zip(measured(q,*bt,first)).and_then(|(x,y)|app(x,y));
+ let score=(0.5*f+0.5*r).max(0.92*still);
+ if score<if visual.is_some_and(|v|v>=0.85){0.45}else{0.60}||visual.is_some_and(|v|v<0.65){audit.gated+=1;continue}
+ // Refuse crossing over another measured track of same class.
+ let conflict=(*at+1..*bt).any(|k|{let t=(k-at)as f64/g;let boxx=std::array::from_fn(|l|last.bbox[l]*(1.-t)+first.bbox[l]*t);base[k].observations.iter().any(|o|o.id!=a.id&&o.id!=b.id&&o.class_id==a.class_id&&iou(o.bbox,boxx)>0.65)});
+ if conflict{audit.gated+=1;continue}
+ edges.push((i,j,score-0.005*(g-1.)));
+ }}
+ audit.candidate_edges=edges.len();let(pairs,amb)=mutual(&edges,ss.len(),ss.len(),0.10);audit.ambiguous=amb;
+ // Forward-only links: each node has at most one predecessor/successor;
+ // no cycle or simultaneous observed time span can occur.
+ let mut parent=BTreeMap::new();for(i,j)in pairs{parent.insert(ss[j].id,ss[i].id);audit.linked+=1}
+ for r in &mut rows{for o in &mut r.observations{while let Some(&p)=parent.get(&o.id){o.id=p}}r.observations.sort_by_key(|o|o.id)}
+ audit.ms=elapsed(start);Profile{frames:rows,audit}
+}
+fn interpolate(q:&m::Request,base:&[Row])->Profile{
+ let start=Instant::now();let mut rows=base.to_vec();let mut audit=Audit::default();
+ for s in segments(base){for w in s.points.windows(2){let(a,x)=&w[0];let(b,y)=&w[1];let gap=b-a;
+ if !(2..=5).contains(&gap)||!contiguous(q,*a,*b)||x.confidence.unwrap_or(0.)<0.50||y.confidence.unwrap_or(0.)<0.50{continue}
+ let c=camera(q,*a,*b);let adjusted=shift(x.bbox,c);
+ if iou(adjusted,y.bbox)<0.35{continue}
+ let mut adds=vec![];
+ for k in *a+1..*b{let t=(k-a)as f64/gap as f64;let cam=camera(q,*a,k);
+ let mut z:Box4=std::array::from_fn(|l|x.bbox[l]*(1.-t)+y.bbox[l]*t);z[0]+=cam[0]-c[0]*t;z[1]+=cam[1]-c[1]*t;
+ if z[0]<0.||z[1]<0.||z[0]+z[2]>1.000001||z[1]+z[3]>1.000001||rows[k].observations.iter().any(|o|o.id==s.id||(o.class_id==s.class_id&&iou(o.bbox,z)>0.50)){adds.clear();break}
+ adds.push((k,Obs{id:s.id,class_id:s.class_id,bbox:z,confidence:None,detection_index:None,state:"interpolated_estimate",evidence:"offline_estimate"}));
+ }
+ for(k,o)in adds{rows[k].observations.push(o);audit.estimated+=1}
+ }}
+ audit.ms=elapsed(start);Profile{frames:rows,audit}
+}
+fn combine(a:&Audit,b:&Audit)->Audit{Audit{recovered:a.recovered+b.recovered,chains:a.chains+b.chains,linked:a.linked+b.linked,estimated:a.estimated+b.estimated,pairs:a.pairs+b.pairs,gated:a.gated+b.gated,ambiguous:a.ambiguous+b.ambiguous,candidate_edges:a.candidate_edges+b.candidate_edges,ms:a.ms+b.ms}}
+pub fn run(q:&m::Request)->Result<Report,String>{
+ let t=Instant::now();let r=m::run(q)?;let baseline_ms=elapsed(t);
+ let base:Vec<_>=r.frames.iter().map(|f|Row{frame:f.frame,observations:f.observations.iter().filter_map(|o|Some(Obs{id:o.id,class_id:o.class_id,bbox:o.bbox?,confidence:o.confidence,detection_index:o.detection_index,state:o.state,evidence:"detector"})).collect()}).collect();
+ let coverage=recover(q,&base);let identity=link(q,&base);let mut combined=link(q,&coverage.frames);combined.audit=combine(&coverage.audit,&combined.audit);
+ let mut estimates=interpolate(q,&combined.frames);estimates.audit=combine(&combined.audit,&estimates.audit);
+ let profiles=BTreeMap::from([("baseline",Profile{frames:base,audit:Audit::default()}),("coverage",coverage),("identity",identity),("combined",combined),("estimated",estimates)]);
+ for p in profiles.values(){for (i,r)in p.frames.iter().enumerate(){let mut ids=BTreeSet::new();let mut det=BTreeSet::new();for o in &r.observations{if !ids.insert(o.id){return Err("overlapping identity".into())}if let Some(j)=o.detection_index{if !det.insert(j)||q.frames[i].detections.get(j).is_none_or(|d|d.bbox!=o.bbox){return Err("measurement changed or reused".into())}}else if o.evidence!="offline_estimate"{return Err("unlabelled prediction".into())}}}}
+ Ok(Report{source_sha256:q.source_sha256.clone(),profiles,baseline_ms,applied:false,scope:"offline SANDWICH ablation, measured coverage and identity separately; estimates explicit and optional"})
+}
+#[cfg(test)]mod tests{use super::*;
+fn d(x:f64,c:f64)->m::Detection{m::Detection{bbox:[x,0.2,0.2,0.3],class_id:0,confidence:c,appearance:None,regions:None}}
+fn req(ds:Vec<Vec<m::Detection>>)->m::Request{m::Request{source_sha256:"a".repeat(64),frames:ds.into_iter().enumerate().map(|(i,detections)|m::Frame{frame:i as u64,detections,camera_shift:None,cut:false,flow_supported:false}).collect(),geometry_only:false,directional:true,multidirectional:true,adaptive_motion:false}}
+#[test]fn weak_chain_not_single(){let q=req(vec![vec![d(0.1,0.2),d(0.7,0.2)],vec![d(0.11,0.2)],vec![d(0.12,0.2)]]);let r=run(&q).unwrap();assert_eq!(r.profiles["baseline"].frames[0].observations.len(),0);assert_eq!(r.profiles["coverage"].audit.recovered,3)}
+#[test]fn cut_prevents_chain(){let mut q=req(vec![vec![d(0.1,0.2)],vec![d(0.11,0.2)],vec![d(0.12,0.2)]]);q.frames[1].cut=true;assert_eq!(run(&q).unwrap().profiles["coverage"].audit.recovered,0)}
+#[test]fn gap_estimate_label(){let q=req(vec![vec![d(0.1,0.9)],vec![d(0.11,0.9)],vec![],vec![d(0.13,0.9)]]);let r=run(&q).unwrap();let o=&r.profiles["estimated"].frames[2].observations[0];assert_eq!(o.evidence,"offline_estimate");assert!(o.detection_index.is_none()&&o.confidence.is_none());assert!(r.profiles["combined"].frames[2].observations.is_empty())}
+#[test]fn linking_preserves_box(){let q=req((0..5).map(|i|vec![d(0.1+i as f64*0.01,0.9)]).collect());let base:Vec<_>=q.frames.iter().enumerate().map(|(i,f)|Row{frame:f.frame,observations:vec![Obs{id:if i<2{1}else{2},class_id:0,bbox:f.detections[0].bbox,confidence:Some(0.9),detection_index:Some(0),state:"tracked",evidence:"detector"}]}).collect();let r=link(&q,&base);assert_eq!(r.audit.linked,1);assert!(r.frames.iter().all(|v|v.observations[0].id==1));}
+#[test]fn mutual_rejects_ties(){assert!(mutual(&[(0,0,0.8),(0,1,0.79)],1,2,0.08).0.is_empty())}
+}
