@@ -27,8 +27,8 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     if seq.profile.fps!=core::Rational::FPS_30 || seq.frames as u64>MAX_FRAMES {
         return Err(err("Sequence delivery initially supports 30 fps and 30 minutes"));
     }
-    if !doc.effects.is_empty() || seq.tracks.iter().flat_map(|t| &t.items).any(|i|!i.effects.is_empty()) {
-        return Err(err("Clip-specific styles require a sequence-local effects adapter; no style is silently dropped"));
+    if doc.effects.values().any(|e|e.domain!="roto_static_v1")||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
+        return Err(err("Unsupported sequence-local effect; no style is silently dropped"));
     }
     let frames=seq.frames as u64;
     let (w,h)=(seq.profile.width,seq.profile.height);
@@ -65,6 +65,15 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                         let [sw,sh]=if let Some(v)=geometry_cache.get(id){*v}else{let v=source_geometry(r,Path::new(&s.path),hdr.is_none()&&original.assume_sdr)?;geometry_cache.insert(id.clone(),v);v};
                         let (zoom,position)=linear::framing::cover([sw,sh],[w,h],[0.5,0.5]);
                         style.layers.insert(next,Layer{zoom,position,..Default::default()});
+                    }
+                    if !i.effects.is_empty(){
+                        if i.effects.len()!=1{return Err(err("Only one static roto mask per clip is supported"))}
+                        let fx=doc.effects.get(&i.effects[0]).ok_or("Missing mask effect")?;
+                        if fx.owner!=i.id||fx.digest!=key(&fx.parameters)?{return Err(err("Mask effect integrity mismatch"))}
+                        let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;
+                        let commands::Edit::SetRotoMask{id:owner,source_sha256,points_ppm,feather_ppm}=op else{return Err(err("Invalid mask effect"))};
+                        if owner!=i.id||source_sha256!=*id{return Err(err("Mask source mismatch"))}
+                        style.layers.entry(next).or_default().roto=Some(commands::mask_roto(&points_ppm,feather_ppm)?);
                     }
                     clips.push(core::Clip{id:next,asset_id:id.clone(),start_frame:at,frames:n,source_start:start,locked:i.locked});
                     next+=1; video_count+=1; latest=latest.max(at+n);
@@ -231,4 +240,40 @@ pub fn proof_hdr(journal:&Path,frame:u64,out:&Path,r:&Runner,cfg:&linear::hdr_de
  let stage=Temp::new(parent(out))?;let path=stage.0.join("proof.ppm");e.frame_file(frame,&path)?;
  e.verify_sources()?;if fingerprint(&p.original)?!=p.input_hash{return Err(err("Dependencies changed"))}fs::hard_link(&path,out)?;
  Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"frame":frame,"view":"SDR tone-mapped proof of PQ master, not calibrated HDR display","hdr_settings":cfg}))
+}
+
+/// Source raster proof associated with an immutable journal revision and local clip frame.
+fn mask_source(journal:&Path,item:&str,frame:u64,r:&Runner)->Result<(commands::Status,String,usize,usize,Vec<u8>)>{
+ let (doc,original,status)=commands::render_snapshot(journal)?;
+ let i=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==item).ok_or("Unknown mask item")?;
+ if i.locked||frame>=span(i)?.1||doc.sequence.profile.fps!=core::Rational::FPS_30{return Err(err("Unlocked item and in-range local frame required"))}
+ let Source::Media(id)=&i.source else{return Err(err("Expected source media"))};
+ let s=original.shots.iter().find(|s|s.sha256==*id).ok_or("Unverified source")?;
+ let duration=s.available.checked_mul(SPF).ok_or("Source duration overflow")?;
+ let start:u64=i.source_range.start.ticks.try_into()?;
+ let sample=start.checked_add(frame.checked_mul(SPF).ok_or("Frame overflow")?).ok_or("Sample overflow")?;
+ let asset=core::Asset{id:id.clone(),path:PathBuf::from(&s.path),map:core::ClipMap{schema:core::SCHEMA,hash:id.clone(),analyzer:"mask-source".into(),duration,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:s.has_audio}};
+ let (w,h,ppm)=linear::tracking::source_raster(&asset,sample,original.assume_sdr,&||r.check().is_err())?;
+ let now=commands::status(journal)?;if now.revision!=status.revision||now.document_sha256!=status.document_sha256{return Err(err("Journal changed during mask proof"))}
+ Ok((status,id.clone(),w,h,ppm))
+}
+pub fn mask_source_proof(journal:&Path,item:&str,frame:u64,out:&Path,r:&Runner)->Result<Value>{
+ let (status,sha,w,h,ppm)=mask_source(journal,item,frame,r)?;
+ let tmp=Temp::new(parent(out))?;let file=tmp.0.join("source.ppm");fs::write(&file,&ppm)?;fs::hard_link(&file,out)?;
+ Ok(json!({"revision":status.revision,"document_sha256":status.document_sha256,"source_sha256":sha,"grid":[w,h],"input_a_sha256":format!("{:x}",Sha256::digest(&ppm)),"item":item,"frame":frame,"coordinates":"untransformed source raster"}))
+}
+/// A provider polygon is bound to exact decoded source bytes. Explicit hold makes
+/// this a static mask across the entire clip; no implicit temporal propagation.
+pub fn mask_request(journal:&Path,item:&str,frame:u64,expected:u64,report:&Path,out:&Path,r:&Runner)->Result<Value>{
+ if fs::metadata(report)?.len()>65536{return Err(err("Mask report budget"))}
+ let value:Value=serde_json::from_slice(&fs::read(report)?)?;
+ let (status,sha,w,h,ppm)=mask_source(journal,item,frame,r)?;
+ if status.revision!=expected||value["schema"]!=1||value["provider"]!="opencv"||value["state"]!="mask_candidate"||value["applied"]!=false||value["grid"]!=json!([w,h])||value["input_a_sha256"]!=format!("{:x}",Sha256::digest(&ppm)){return Err(err("Stale revision or mismatched source mask evidence"))}
+ let points:Vec<[f64;2]>=serde_json::from_value(value["polygon"].clone())?;
+ if !(3..=64).contains(&points.len())||points.iter().flatten().any(|x|!x.is_finite()||!(0.0..=1.).contains(x)){return Err(err("Mask polygon outside source space"))}
+ let points_ppm=points.into_iter().map(|p|p.map(|x|(x*1000000.).round()as u32)).collect();
+ let op=commands::Edit::SetRotoMask{id:item.into(),source_sha256:sha,points_ppm,feather_ppm:0};
+ let request=commands::Request{expected_revision:expected,request_id:format!("mask:{}",key(&(expected,&op))?),change:commands::Action::Edit{ops:vec![op]}};
+ let receipt=commands::preview(journal,&request)?;save_new(out,&request)?;
+ Ok(json!({"preview":receipt,"request":strpath(out)?,"scope":"explicit static mask hold, commit separately; no temporal propagation","applied":false}))
 }

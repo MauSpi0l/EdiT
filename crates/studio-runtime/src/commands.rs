@@ -16,6 +16,7 @@ const MAX_REQUEST: u64 = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
     AddVideoTrack { id: String },
+    SetRotoMask { id:String, source_sha256:String, points_ppm:Vec<[u32;2]>, feather_ppm:u32 },
     MoveVideo { id: String, track: String, start_frame: i64 },
     SetLocked { id: String, locked: bool },
     TrimVideo { id: String, start_frame: i64, end_frame: i64 },
@@ -87,7 +88,7 @@ fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
 /// Apply on an isolated copy. Validate only the final geometry, so a batch may swap positions.
 pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::Document> {
     if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
-    if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. })) { return Err(err("Lock/unlock must be its own transaction")); }
+    if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetRotoMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
     if ops.len()!=1 && ops.iter().any(|op|matches!(op,Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.sequence.validate()?;
     let mut d = document.clone();
@@ -103,8 +104,23 @@ fn advanced_rate(d:&migration::Document)->Result<()> {
     if d.sequence.profile.fps!=douno_core::Rational::FPS_30{return Err(err("Advanced trims currently require the validated 30fps sequence clock"))}
     Ok(())
 }
+pub(crate) fn mask_roto(points:&[[u32;2]],feather:u32)->Result<douno_linear_render::vfx::Roto>{
+ if !(3..=64).contains(&points.len())||feather>250000||points.iter().flatten().any(|v|*v>1000000){return Err(err("Invalid mask coordinate budget"))}
+ let p:Vec<_>=points.iter().map(|v|v.map(|x|x as f32/1000000.)).collect();
+ if !douno_linear_render::tracking::polygon_valid(&p){return Err(err("Invalid source-space polygon topology"))}
+ Ok(douno_linear_render::vfx::Roto{keys:vec![douno_linear_render::vfx::RotoKey{frame:0,points:p}],feather:feather as f32/1000000.,invert:false})
+}
 fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
     match op {
+            Edit::SetRotoMask{id,source_sha256,points_ppm,feather_ppm}=>{
+                let (t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];
+                if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256){return Err(err("Locked item or source identity mismatch"))}
+                mask_roto(points_ppm,*feather_ppm)?;
+                let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx){return Err(err("Other effects require explicit composition adapter"))}
+                let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;
+                d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"roto_static_v1".into(),digest,parameters});
+                if !item.effects.contains(&fx){item.effects.push(fx);}
+            }
             Edit::AddVideoTrack { id } => {
                 if !valid_id(id) || d.sequence.tracks.len() >= 64 || d.sequence.tracks.iter().any(|t| &t.id == id) { return Err(err("Invalid or duplicate track, or track budget exceeded")); }
                 // Append above existing video tracks (other roles retain their relative order).
@@ -274,7 +290,7 @@ fn affected(a: &migration::Document, b: &migration::Document) -> Vec<String> {
     ids.into_iter().filter(|id| {
         if old.get(id)!=new.get(id){return true}
         // Ownership changes matter for an intact graphic moved by Split, even when its interval is unchanged.
-        if let Some((_,item))=new.get(id){if let Source::Composition(c)=&item.source{return a.sequence.compositions.get(c)!=b.sequence.compositions.get(c)}}
+        if let Some((_,item))=new.get(id){if item.effects.iter().any(|fx|a.effects.get(fx)!=b.effects.get(fx)){return true}if let Source::Composition(c)=&item.source{return a.sequence.compositions.get(c)!=b.sequence.compositions.get(c)}}
         false
     }).map(str::to_string).collect()
 }

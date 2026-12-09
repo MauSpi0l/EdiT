@@ -133,3 +133,17 @@ fn item(d:&migration::Document,id:&str)->douno_core::project_v2::Item{d.sequence
  assert_eq!(item(&d,GREEN).source_range,item(&before,GREEN).source_range);
  f.request(2,"undo",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document.sequence.frames,360);
 }
+
+#[test]fn static_roto_transaction_reversible(){
+ let f=Fixture::new();let before=f.status();let view=commands::view(&f.journal()).unwrap();
+ let item=view.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==RED).unwrap();
+ let douno_core::project_v2::Source::Media(sha)=&item.source else{panic!("media")};
+ let make=|points,source|Action::Edit{ops:vec![Edit::SetRotoMask{id:RED.into(),source_sha256:source,points_ppm:points,feather_ppm:0}]};
+ let points=vec![[200000,200000],[800000,200000],[800000,800000],[200000,800000]];
+ assert!(f.request(0,"wrong",make(points.clone(),"bad".into())).is_err());
+ assert!(f.request(0,"cross",make(vec![[200000,200000],[800000,800000],[200000,800000],[700000,200000]],sha.clone())).is_err());
+ let receipt=f.request(0,"mask",make(points,sha.clone())).unwrap();assert_eq!(receipt.affected_items,vec![RED.to_string()]);
+ assert_eq!(commands::view(&f.journal()).unwrap().document.effects.len(),1);
+ f.request(1,"undo-mask",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+ f.request(2,"redo-mask",Action::Redo).unwrap();assert_eq!(f.status().document_sha256,receipt.document_sha256);
+}
