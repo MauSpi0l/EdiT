@@ -13,7 +13,7 @@ fn digest(a:&[u8])->String{format!("{:x}",Sha256::digest(a))}
 fn runs(a:&[u8])->Vec<[usize;2]>{let mut v=vec![];let mut i=0;while i<a.len(){if a[i]==0{i+=1;continue}let start=i;while i<a.len()&&a[i]==1{i+=1}v.push([start,i-start])}v}
 pub fn execute(q:&Request,mut input:impl Read)->Result<Report,String>{
  let(w,h)=(q.width,q.height);if !(16..=384).contains(&w)||!(16..=384).contains(&h)||!(1..=12).contains(&q.radius)||!(1..=4).contains(&q.max_age)||q.frames.is_empty()||q.frames.len()>120||q.source_sha256.len()!=64||!q.source_sha256.bytes().all(|v|v.is_ascii_hexdigit()){return Err("manifest contract".into())}
- let mut gray=vec![0;w*h];let mut mask=gray.clone();let mut anchors:BTreeMap<u64,(u64,Anchor)>=BTreeMap::new();let mut out=vec![];let mut last=None;
+ let mut gray=vec![0;w*h];let mut mask=gray.clone();let mut anchors:BTreeMap<u64,(u64,Anchor)>=BTreeMap::new();let mut out=vec![];let mut last=None;let mut run_budget=0usize;
  for f in &q.frames{
  if last.is_some_and(|v|f.frame<=v)||f.seeds.len()>4{return Err("frame order or seed count".into())}
  if f.cut||last.is_some_and(|v|f.frame-v!=1){anchors.clear()}last=Some(f.frame);
@@ -33,6 +33,7 @@ pub fn execute(q:&Request,mut input:impl Read)->Result<Report,String>{
  let mut owner=vec![0u64;w*h];let mut conflict=BTreeSet::new();
  for item in &items{if let Some(rs)=&item.mask_runs{for &[s,n] in rs{for p in &mut owner[s..s+n]{if *p!=0&&*p!=item.id{conflict.insert(*p);conflict.insert(item.id);}else{*p=item.id}}}}}
  for item in &mut items{if item.state!="verified_seed"&&conflict.contains(&item.id){item.state="refresh_required";item.mask_runs=None}}
+ run_budget+=items.iter().map(|v|v.mask_runs.as_ref().map_or(0,Vec::len)).sum::<usize>();if run_budget>1_000_000{return Err("mask run output budget".into())}
  items.sort_by_key(|v|v.id);out.push(FrameOut{frame:f.frame,items});
  }
  let mut trailing=[0];if input.read(&mut trailing).map_err(|e|e.to_string())?!=0{return Err("trailing packed data".into())}
