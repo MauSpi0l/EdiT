@@ -18,7 +18,7 @@ impl Drop for Session{fn drop(&mut self){unsafe{edit_ort_close(self.0)}}}
 fn hex(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
 fn bounded(path:&Path,limit:u64)->R<Vec<u8>>{let mut f=File::open(path)?.take(limit+1);let mut b=vec![];f.read_to_end(&mut b)?;if b.len()as u64>limit{return Err("file budget".into())}Ok(b)}
 #[derive(Deserialize)]struct FrameIn{frame:u64,sha256:String,bgr_sha256:Option<String>,camera_shift:Option<[f64;2]>,#[serde(default)]cut:bool}
-#[derive(Deserialize)]struct Manifest{source_sha256:String,width:usize,height:usize,frames:Vec<FrameIn>,target:Option<u8>,threads:i32,preparation:String}
+#[derive(Deserialize)]struct Manifest{source_sha256:String,width:usize,height:usize,frames:Vec<FrameIn>,target:Option<u8>,threads:i32,preparation:String,#[serde(default)]adaptive_motion:bool}
 #[derive(Serialize)]struct Row{frame:u64,pixel_sha256:String,detections:Vec<m::Detection>,prepare_ms:f64,inference_ms:f64,decode_ms:f64,appearance_ms:f64}
 fn ms(t:Instant)->f64{t.elapsed().as_secs_f64()*1000.}
 fn err_string(e:&[c_char;512])->String{unsafe{CStr::from_ptr(e.as_ptr())}.to_string_lossy().into_owned()}
@@ -67,7 +67,7 @@ fn run()->R<()>{
  frames.push(m::Frame{frame:f.frame,detections:detections.clone(),camera_shift:f.camera_shift,cut:f.cut,flow_supported:false});
  rows.push(Row{frame:f.frame,pixel_sha256:f.sha256.clone(),detections,prepare_ms:prep,inference_ms:infer,decode_ms:dec,appearance_ms:ap});
  }
- let t=Instant::now();let tracking=m::run(&m::Request{source_sha256:q.source_sha256.clone(),frames,geometry_only:false,directional:true,multidirectional:true})?;let association_ms=ms(t);
+ let t=Instant::now();let tracking=m::run(&m::Request{source_sha256:q.source_sha256.clone(),frames,geometry_only:false,directional:true,multidirectional:true,adaptive_motion:q.adaptive_motion})?;let association_ms=ms(t);
  let output=serde_json::json!({"scope":"native ORT batch; compatible BGR supplied by verified caller; appearance experimental","source_sha256":q.source_sha256,"model_sha256":a[1],"preparation":q.preparation,"init_ms":init_ms,"batch_wall_ms_including_warmup":ms(total),"association_ms":association_ms,"rows":rows,"tracking":tracking,"applied":false});
  let mut f=BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&a[4])?);serde_json::to_writer(&mut f,&output)?;f.flush()?;Ok(())
 }
