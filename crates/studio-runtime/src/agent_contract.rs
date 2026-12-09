@@ -55,24 +55,35 @@ pub fn editorial_schema()->Value{let unit=json!({"type":"number","minimum":0,"ma
  {"id":10,"args":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1}}},"result":"premultiplied linear RGBA; each RGB component <= alpha"},
  {"id":11,"args":{"type":"integer","minimum":0,"maximum":LIMIT},"result":"nearest CFR30 frame from 48kHz samples; ties up; not VFR"},
  {"id":12,"args":{"type":"array","minItems":4,"maxItems":4,"prefixItems":[point(),point(),{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":0.001,"maximum":8}},{"type":"number","minimum":-3600,"maximum":3600}]},"result":"local normalized x,y"},
- {"id":13,"args":{"type":"array","minItems":3,"maxItems":3,"items":point()},"result":"Euclidean distance in canvas-height units"}
+ {"id":13,"args":{"type":"array","minItems":3,"maxItems":3,"items":point()},"result":"Euclidean distance in canvas-height units"},
+ {"id":1,"args":{"type":"array","maxItems":32768,"items":{"type":"integer","minimum":0,"maximum":255}},"result":"SHA256 of supplied bytes; not a media lease"},
+ {"id":3,"args":{"type":"array","minItems":4,"maxItems":4,"prefixItems":[{"type":"string","enum":["music","dialogue","cine","product"]},{"type":"number","minimum":0,"maximum":1},{"type":"number","minimum":0,"maximum":1},{"type":"number","minimum":0,"maximum":1}]},"result":"native QT score for profile,rhythm,accent,scene"}
  ]);
- for row in ops.as_array_mut().unwrap(){let id=row["id"].as_u64().unwrap() as u16;let meta=describe(id).expect("static registered ID");for k in ["name","owner","formula","mutates"]{row[k]=meta[k].clone();}row["output"]=match id{4=>json!({"type":"number","minimum":-8.00001,"maximum":8.00001}),7|10=>json!({"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1.00001}}),9=>json!({"type":"object","required":["v","sample_rate","held","proposals","applied"],"additionalProperties":false,"properties":{"v":{"type":"integer","minimum":1,"maximum":1},"sample_rate":{"type":"integer","minimum":48000,"maximum":48000},"held":{"type":"integer","minimum":0,"maximum":MAX},"proposals":{"type":"array","maxItems":MAX,"items":{"type":"array","minItems":4,"maxItems":4,"prefixItems":[{"type":"integer","minimum":0,"maximum":LIMIT},{"type":"integer","minimum":1,"maximum":5},{"type":"integer","minimum":0,"maximum":144000},{"type":"boolean"}]}},"applied":{"type":"boolean"}}}),11=>json!({"type":"integer","minimum":0,"maximum":54000}),12=>json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":-23000,"maximum":23000}}),13=>json!({"type":"number","minimum":0,"maximum":23}),_=>unreachable!()};}
+ for row in ops.as_array_mut().unwrap(){let id=row["id"].as_u64().unwrap() as u16;let meta=describe(id).expect("static registered ID");for k in ["name","owner","formula","mutates"]{row[k]=meta[k].clone();}row["output"]=match id{4=>json!({"type":"number","minimum":-8.00001,"maximum":8.00001}),7|10=>json!({"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1.00001}}),9=>json!({"type":"object","required":["v","sample_rate","held","proposals","applied"],"additionalProperties":false,"properties":{"v":{"type":"integer","minimum":1,"maximum":1},"sample_rate":{"type":"integer","minimum":48000,"maximum":48000},"held":{"type":"integer","minimum":0,"maximum":MAX},"proposals":{"type":"array","maxItems":MAX,"items":{"type":"array","minItems":4,"maxItems":4,"prefixItems":[{"type":"integer","minimum":0,"maximum":LIMIT},{"type":"integer","minimum":1,"maximum":5},{"type":"integer","minimum":0,"maximum":144000},{"type":"boolean"}]}},"applied":{"type":"boolean"}}}),11=>json!({"type":"integer","minimum":0,"maximum":54000}),12=>json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":-23000,"maximum":23000}}),13=>json!({"type":"number","minimum":0,"maximum":23}),1=>json!({"type":"string","minLength":64,"maxLength":64}),3=>json!({"type":"number","minimum":0,"maximum":1.00001}),_=>unreachable!()};}
  ops
  }
 
-pub fn executable_digest()->Result<String>{key(&(3u32,executable(),"backward-json-pointer-v1","shared-input-v1"))}
+pub fn executable_digest()->Result<String>{key(&(4u32,executable(),"backward-json-pointer-v1","shared-input-v1","session-cache-v1"))}
 /// Strict validator for the finite schema subset emitted by executable().
 pub fn validate_value(s:&Value,v:&Value)->Result<()>{
  let bad=||err("Executable schema constraint violated");
  match s["type"].as_str(){
  Some("number")|Some("integer")=>{let n=v.as_f64().filter(|x|x.is_finite()).ok_or_else(bad)?;if s["type"]=="integer"&&v.as_u64().is_none(){return Err(bad())}if s["minimum"].as_f64().is_some_and(|x|n<x)||s["maximum"].as_f64().is_some_and(|x|n>x){return Err(bad())}},
- Some("string")=>{if !v.is_string()||s["enum"].as_array().is_some_and(|a|!a.contains(v)){return Err(bad())}},
+ Some("string")=>{let t=v.as_str().ok_or_else(bad)?;if s["enum"].as_array().is_some_and(|a|!a.contains(v))||s["minLength"].as_u64().is_some_and(|n|(t.chars().count() as u64)<n)||s["maxLength"].as_u64().is_some_and(|n|(t.chars().count() as u64)>n){return Err(bad())}},
  Some("boolean")=>{if !v.is_boolean(){return Err(bad())}},
  Some("array")=>{let a=v.as_array().ok_or_else(bad)?;if s["minItems"].as_u64().is_some_and(|n|(a.len() as u64)<n)||s["maxItems"].as_u64().is_some_and(|n|(a.len() as u64)>n){return Err(bad())}if let Some(p)=s["prefixItems"].as_array(){if a.len()!=p.len(){return Err(bad())}for(x,y)in p.iter().zip(a){validate_value(x,y)?}}else if let Some(i)=s.get("items"){for y in a{validate_value(i,y)?}}},
  Some("object")=>{let a=v.as_object().ok_or_else(bad)?;let p=s["properties"].as_object().ok_or_else(bad)?;if let Some(r)=s["required"].as_array(){for k in r{if !a.contains_key(k.as_str().ok_or_else(bad)?){return Err(bad())}}}for(k,y)in a{if let Some(x)=p.get(k){validate_value(x,y)?}else if s["additionalProperties"]==false{return Err(bad())}}},
  _=>return Err(err("Unsupported executable schema type"))
  }Ok(())
 }
-#[cfg(test)]mod executable_tests{use super::*;#[test]fn complete_contracts(){let ops=executable();assert_eq!(ops.as_array().unwrap().len(),7);for o in ops.as_array().unwrap(){assert!(o["args"].is_object()&&o["output"].is_object()&&o["formula"].is_string());assert_eq!(o["mutates"],false);}assert_eq!(executable_digest().unwrap().len(),64);}
+#[cfg(test)]mod executable_tests{use super::*;#[test]fn complete_contracts(){let ops=executable();assert_eq!(ops.as_array().unwrap().len(),9);for o in ops.as_array().unwrap(){assert!(o["args"].is_object()&&o["output"].is_object()&&o["formula"].is_string());assert_eq!(o["mutates"],false);}assert_eq!(executable_digest().unwrap().len(),64);}
 #[test]fn strict_schema(){let ops=executable();let s=&ops[0]["args"];assert!(validate_value(s,&json!([0,1,0.5])).is_ok());assert!(validate_value(s,&json!([0,1,2])).is_err());assert!(validate_value(s,&json!([0,1])).is_err());assert!(validate_value(&editorial_schema(),&json!({"style":"music","events":[]})).is_err());}}
+
+pub fn executable_negotiate(digest:&str,ids:&[u16])->Result<Value>{
+ if digest!=executable_digest()?||ids.is_empty()||ids.len()>32{return Err(err("Invalid capability request or stale catalog"))}
+ let ops=executable();let a=ops.as_array().unwrap();let mut seen=HashSet::new();
+ if ids.iter().any(|id|!seen.insert(*id)){return Err(err("Duplicate requested capability"))}
+ let rows:Vec<_>=ids.iter().map(|id|{let op=a.iter().find(|o|o["id"].as_u64()==Some(*id as u64));match op{Some(o)=>json!([id,true,o["owner"],"cpu"]),None=>json!([id,false,null,"unavailable"])}}).collect();
+ Ok(json!({"digest":digest,"capabilities":rows,"mutates":false,"gpu_certified":false}))
+}
+#[cfg(test)]mod capability_tests{use super::*;#[test]fn executable_only(){let d=executable_digest().unwrap();let r=executable_negotiate(&d,&[1,3,5,13]).unwrap();assert_eq!(r["capabilities"][0][1],true);assert_eq!(r["capabilities"][2][1],false);assert!(executable_negotiate(&d,&[1,1]).is_err());assert!(executable_negotiate("bad",&[1]).is_err());}}
