@@ -2,7 +2,7 @@ name: MCP external acceptance
 on:
   push:
     branches: ['feature/**','integration/**','development/**']
-    paths: ['crates/studio-runtime/**','.github/workflows/mcp-external.yml']
+    paths: ['docs/SPATIAL-R11.md','crates/studio-runtime/**','.github/workflows/mcp-external.yml']
   workflow_dispatch:
 permissions:
   contents: read

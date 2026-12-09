@@ -102,3 +102,13 @@ pub fn selective(rgb:&[u8],w:usize,h:usize,low:&[u8],lw:usize,lh:usize)->Option<
 }
 
 #[cfg(test)]mod selective_tests{use super::*;#[test]fn bounded_refinement_preserves_priority_and_grid(){let(w,h,lw,lh)=(384,256,192,128);let mut a=vec![40;w*h*3];let mut b=vec![40;lw*lh*3];for y in 60..84{for x in 100..124{a[(y*w+x)*3..(y*w+x)*3+3].copy_from_slice(&[230,50,110]);}}for y in 30..42{for x in 50..62{b[(y*lw+x)*3..(y*lw+x)*3+3].copy_from_slice(&[230,50,110]);}}let coarse=rank(&b,lw,lh).unwrap();let(q,tiles)=selective(&a,w,h,&b,lw,lh).unwrap();assert!(tiles<=2);assert_eq!(q.len(),coarse.len());for(x,y)in q.iter().zip(coarse){assert_eq!(x.score,y.score);assert!(iou(x.bbox,y.bbox)>=0.55);let g=x.geometry.as_ref().unwrap();assert!(g.support_grid==[w,h]||g.support_grid==[lw,lh]);}}}
+
+pub fn rank_ppm(path:&std::path::Path)->Result<serde_json::Value,Box<dyn std::error::Error+Send+Sync>>{
+ use sha2::{Sha256,Digest};if std::fs::metadata(path)?.len()>196800{return Err("PPM budget".into())}
+ let raw=std::fs::read(path)?;let mut parts=raw.splitn(4,|&v|v==b'\n');
+ if parts.next()!=Some(b"P6".as_slice()){return Err("Expected P6".into())}
+ let dimensions=std::str::from_utf8(parts.next().ok_or("Missing dimensions")?)?.split_whitespace().map(str::parse::<usize>).collect::<Result<Vec<_>,_>>()?;
+ if dimensions.len()!=2||dimensions.iter().any(|&v|!(3..=192).contains(&v))||parts.next()!=Some(b"255".as_slice()){return Err("Invalid PPM geometry".into())}
+ let(w,h)=(dimensions[0],dimensions[1]);let rgb=parts.next().ok_or("Missing pixels")?;let regions=rank(rgb,w,h).ok_or("Invalid PPM raster")?;
+ Ok(serde_json::json!({"schema":1,"provider":"native_rank","grid":[w,h],"input_a_sha256":format!("{:x}",Sha256::digest(&raw)),"ranked_regions":regions,"scope":"exact same PPM bytes; contrast proposal, not semantic identity"}))
+}

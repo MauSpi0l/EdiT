@@ -2,6 +2,7 @@
 pub mod compositor;
 pub mod vfx;
 pub mod matte;
+pub mod raster_mask;
 pub mod retime;
 pub mod adaptive_master;
 pub mod framing;

@@ -27,3 +27,4 @@ pub fn scopes(data:&[u8],width:usize)->Option<Scopes>{if width==0||data.len()%3!
 #[cfg(test)]mod display_tests{use super::*;#[test]fn srgb_identity(){let g=PreviewGrade{input:Transfer::Srgb,..Default::default()};let mut p=vec![0,128,255,40,90,160];let original=p.clone();assert!(g.apply_rgb8(&mut p));assert_eq!(p,original);let s=scopes(&p,2).unwrap();assert_eq!(s.pixels,2);assert_eq!(s.hist_rgb[0][40],1);}}
 
 pub mod advanced;
+pub mod signal;

@@ -52,6 +52,12 @@ def topology(mask,rgb=None):
                 while j>=0:depth+=1;j=parents[j]
                 loops.append(dict(parent=parents[i],depth=depth,role='hole' if depth%2 else 'foreground',points=(p[:,0]/[w,h]).tolist()))
     return dict(component_count=n-1,hole_count=len(holes),area_pixels=int(mask.sum()),hole_pixels=sum(int(bg_stats[i,4]) for i in holes),parts=parts,vector_loops=loops,vector_agreement=best if best_loops is not None else None,scope='binary mask topology; hole count measured with complementary connectivity; nested vector proposals not journal-ready')
+def encode_alpha16(alpha):
+    if alpha.dtype!=np.uint16 or alpha.ndim!=2 or min(alpha.shape)<3 or max(alpha.shape)>192:raise ValueError('alpha geometry')
+    flat=alpha.ravel();edges=np.r_[0,np.flatnonzero(flat[1:]!=flat[:-1])+1,len(flat)]
+    data=''.join(f'{int(b-a):04x}{int(flat[a]):04x}' for a,b in zip(edges[:-1],edges[1:]))
+    if len(data)>56000:raise ValueError('raster journal budget; no lossy fallback')
+    return data
 def polygon(mask):
     """Search bounded simplification tolerances; preserve raster exactly on failure.
     Agreement is raster round-trip fidelity, never truth-mask accuracy."""
@@ -79,8 +85,18 @@ def matte_from_mask(rgb,mask,transfer='srgb'):
     k=cv.getStructuringElement(cv.MORPH_ELLIPSE,(7,7));inner=cv.erode(mask,k);outer=cv.dilate(mask,k);tri=np.full(mask.shape,128,np.uint8);tri[outer==0]=0;tri[inner>0]=255
     a,v=alpha_matte(rgb,tri,transfer);return a,v,tri
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('mode',choices=['polygon','matte']);p.add_argument('source',type=Path);p.add_argument('report',type=Path);p.add_argument('index',type=int);p.add_argument('output',type=Path);p.add_argument('--transfer',choices=['srgb','bt709','linear']);a=p.parse_args();rgb,mask,r=select_mask(a.report,a.source,a.index)
+    p=argparse.ArgumentParser();p.add_argument('mode',choices=['polygon','matte','journal-raster','journal-alpha','journal-contours']);p.add_argument('source',type=Path);p.add_argument('report',type=Path);p.add_argument('index',type=int);p.add_argument('output',type=Path);p.add_argument('--transfer',choices=['srgb','bt709','linear']);a=p.parse_args();rgb,mask,r=select_mask(a.report,a.source,a.index)
     if a.mode=='polygon':r.update(polygon(mask));r['topology']=topology(mask,rgb)
+    elif a.mode=='journal-contours':
+        t=topology(mask,rgb)
+        if not t['vector_loops'] or t['vector_agreement']<.98:raise ValueError('use exact raster instead')
+        r.update(state='contour_journal_candidate',loops=[q['points'] for q in t['vector_loops']],vector_agreement=t['vector_agreement'],scope='nested even-odd vector proposal; static hold; preview required')
+    elif a.mode=='journal-raster':r.update(state='raster_journal_candidate',runs_hex=encode_alpha16(mask.astype(np.uint16)*65535),unknown_pixels=0,scope='exact selected binary mask, static hold')
+    elif a.mode=='journal-alpha':
+        if a.transfer is None:raise ValueError('explicit transfer required')
+        alpha,valid,_=matte_from_mask(rgb,mask,a.transfer)
+        if not valid.all():raise ValueError('unresolved alpha; cannot apply')
+        r.update(state='raster_journal_candidate',runs_hex=encode_alpha16(np.uint16(np.round(alpha*65535))),unknown_pixels=0,scope='static alpha coverage only; foreground color not unmixed')
     else:
         if a.transfer is None:raise ValueError('matte mode requires explicit --transfer')
         alpha,valid,tri=matte_from_mask(rgb,mask,a.transfer);paths=[a.output.with_suffix('.alpha.png'),a.output.with_suffix('.valid.png')]

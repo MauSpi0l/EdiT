@@ -29,11 +29,14 @@ def xfeat_matches(a,b,root):
     from modules.xfeat import XFeat
     model=XFeat(weights=str(root/'weights/xfeat.pt'),top_k=512)
     return model.match_xfeat(a,b,top_k=512,min_cossim=.80)
-def sam_masks(rgb,checkpoint,quality='fast',boxes=None):
-    torch=torch_cpu()
+def sam_model(checkpoint):
+    torch_cpu()
     from sam2.build_sam import build_sam2
+    return build_sam2('configs/sam2.1/sam2.1_hiera_t.yaml',str(checkpoint),device='cpu',apply_postprocessing=False)
+def sam_masks(rgb,checkpoint,quality='fast',boxes=None,model=None):
+    torch=torch_cpu()
     from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
-    model=build_sam2('configs/sam2.1/sam2.1_hiera_t.yaml',str(checkpoint),device='cpu',apply_postprocessing=False)
+    if model is None:model=sam_model(checkpoint)
     rgb=np.array(rgb,copy=True,order='C') # torch must not receive read-only PPM buffer
     start=time.perf_counter()
     if quality=='guided':

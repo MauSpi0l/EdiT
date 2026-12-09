@@ -221,19 +221,41 @@ pub fn dynamic(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str,
 /// Preserve source raster aspect for directional evidence; no display rotation/SAR inference.
 pub fn composition_frame(r:&Runner,path:&Path,frame:u64)->Result<Value>{composition_frame_mode(r,path,frame,false)}
 pub fn composition_frame_mode(r:&Runner,path:&Path,frame:u64,selective:bool)->Result<Value>{
- // Rounded container duration can undercount the last CFR frame by one.
- // The decoder must prove that the boundary frame actually exists; never synthesize one.
- let started=std::time::Instant::now();let source=inspect_mode(r,path,false)?;if frame>source.available||frame>=MAX_FRAMES{return Err(err("Composition frame outside source"))}
+ let report=composition_batch(r,path,&[frame],selective,false)?;
+ Ok(report["frames"][0].clone())
+}
+/// Same CFR clock and filter as the single-frame analysis. One source lease
+/// per bounded batch, exact byte equality for result reuse, no near-match reuse.
+pub fn composition_batch(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank_only:bool)->Result<Value>{
+ if frames.is_empty()||frames.len()>32||frames.windows(2).any(|p|p[0]>=p[1]){return Err(err("Composition batch requires 1–32 increasing unique frames"))}
+ if frames.last().unwrap()-frames[0]>900{return Err(err("Composition batch span exceeds 30 seconds"))}
+ let started=std::time::Instant::now();let source=inspect_mode(r,path,false)?;
+ if frames.iter().any(|&f|f>source.available||f>=MAX_FRAMES){return Err(err("Composition frame outside source"))}
  let info=r.probe(Path::new(&source.path),false)?;let video=stream(&info,"video")?;
  if !matches!(video["sample_aspect_ratio"].as_str(),None|Some("1:1"|"0:1"|"N/A"))||video["tags"]["rotate"].as_str().is_some_and(|x|x!="0")||video["side_data_list"].as_array().is_some_and(|a|a.iter().any(|x|x["side_data_type"]=="Display Matrix")){return Err(err("Composition requires square pixels and no display rotation"))}
- let [sw,sh]=source_geometry(r,Path::new(&source.path),false)?;let max=sw.max(sh);if max==0||max>7680{return Err(err("Unsupported composition source dimensions"))}
- let w=(sw*192/max).max(3);let h=(sh*192/max).max(3);let (rw,rh)=(w*2,h*2);let filter=format!("fps=30,select=eq(n\\,{frame}),scale={rw}:{rh}:flags=area,format=rgb24");
- let temp=Temp::new(&env::temp_dir())?;let raw=temp.0.join("composition.rgb");
- r.ff(ss(&["-noautorotate","-i",&source.path,"-map","0:v:0","-an","-sn","-dn","-vf",&filter,"-frames:v","1","-threads","1","-f","rawvideo",&strpath(&raw)?]),None,false)?;
- if fs::metadata(&raw)?.len()!=(rw*rh*3)as u64{return Err(err("Composition frame size mismatch"))}
+ let sw=video["width"].as_u64().filter(|v|*v>0&&*v<=7680).ok_or("Unsupported composition width")? as usize;
+ let sh=video["height"].as_u64().filter(|v|*v>0&&*v<=7680).ok_or("Unsupported composition height")? as usize;
+ let max=sw.max(sh);let w=(sw*192/max).max(3);let h=(sh*192/max).max(3);let(rw,rh)=(w*2,h*2);
+ let terms=frames.iter().map(|frame|format!("eq(n\\,{frame})")).collect::<Vec<_>>().join("+");
+ let filter=format!("fps=30,select={terms},scale={rw}:{rh}:flags=area,format=rgb24");
+ let temp=Temp::new(&env::temp_dir())?;let raw=temp.0.join("composition.rgb");let count=frames.len().to_string();
+ r.ff(ss(&["-noautorotate","-i",&source.path,"-map","0:v:0","-an","-sn","-dn","-vf",&filter,"-fps_mode","passthrough","-frames:v",&count,"-threads","1","-f","rawvideo",&strpath(&raw)?]),None,false)?;
+ let size=rw*rh*3;if fs::metadata(&raw)?.len()!=(size*frames.len())as u64{return Err(err("Composition batch frame count mismatch"))}
  let bytes=fs::read(raw)?;r.check()?;if hash(Path::new(&source.path))?!=source.sha256{return Err(err("Composition source changed"))}
- let input_ms=started.elapsed().as_secs_f64()*1000.;let timer=std::time::Instant::now();
+ let input_ms=started.elapsed().as_secs_f64()*1000.;let mut out:Vec<Value>=vec![];let mut origins:Vec<usize>=vec![];let mut hits=0;
+ for (i,(&frame,data)) in frames.iter().zip(bytes.chunks_exact(size)).enumerate(){
+  r.check()?;if let Some(j)=origins.iter().copied().find(|&j|&bytes[j*size..(j+1)*size]==data){
+   let mut report=out[j].clone();report["frame"]=json!(frame);report["timings_ms"]=json!({"input_verify_decode":0.,"rank":0.,"atlas":0.});report["reused_from_frame"]=json!(frames[j]);out.push(report);hits+=1;
+  }else{out.push(composition_pixels(data,w,h,&source.sha256,frame,selective,rank_only,input_ms/frames.len()as f64)?);origins.push(i);}
+ }
+ r.check()?;if hash(Path::new(&source.path))?!=source.sha256{return Err(err("Composition source changed during analysis"))}
+ Ok(json!({"schema":1,"source_sha256":source.sha256,"frames":out,"decoded_frames":frames.len(),"analysis_cache_hits":hits,"input_verify_decode_ms":input_ms,"total_ms":started.elapsed().as_secs_f64()*1000.,"cache_scope":"exact RGB byte equality within one verified source batch; no temporal approximation","rank_only":rank_only}))
+}
+fn composition_pixels(bytes:&[u8],w:usize,h:usize,sha:&str,frame:u64,selective:bool,rank_only:bool,input_ms:f64)->Result<Value>{
+ let(rw,rh)=(w*2,h*2);let timer=std::time::Instant::now();
  let mut low=vec![0u8;w*h*3];for y in 0..h{for x in 0..w{for k in 0..3{let i=((y*2)*rw+x*2)*3+k;low[(y*w+x)*3+k]=((bytes[i]as u16+bytes[i+3]as u16+bytes[i+rw*3]as u16+bytes[i+rw*3+3]as u16+2)/4)as u8;}}}
- let (ranked,tiles)=if selective{region_rank::selective(&bytes,rw,rh,&low,w,h).ok_or("Invalid selective grid")?}else{(region_rank::rank(&bytes,rw,rh).ok_or("Invalid ranking grid")?,0)};let rank_ms=timer.elapsed().as_secs_f64()*1000.;let atlas_timer=std::time::Instant::now();let detail=spatial_evidence::detailed(&low,w,h).ok_or("Invalid composition grid")?;
- Ok(json!({"schema":2,"source_sha256":source.sha256,"frame":frame,"clock":"CFR30 analysis, not source PTS","grid":[w,h],"ranking_grid":if selective{[w,h]}else{[rw,rh]},"rank_mode":if selective{"selective"}else{"full"},"refined_tiles":tiles,"ranked_regions":ranked,"timings_ms":{"input_verify_decode":input_ms,"rank":rank_ms,"atlas":atlas_timer.elapsed().as_secs_f64()*1000.},"region_geometry_scope":"exact threshold support on analysis raster; covariance ellipse is extrapolation, not silhouette or identity","ranking_scope":"approximate BT709 linear opponent contrast; not identity or calibrated confidence","analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"hierarchy":detail.hierarchy,"atlas":detail.atlas,"scope":"RGB code-value evidence, not semantic object segmentation"}))
+ let (ranked,tiles)=if selective{region_rank::selective(&bytes,rw,rh,&low,w,h).ok_or("Invalid selective grid")?}else{(region_rank::rank(&bytes,rw,rh).ok_or("Invalid ranking grid")?,0)};let rank_ms=timer.elapsed().as_secs_f64()*1000.;let atlas_timer=std::time::Instant::now();let detail=if rank_only{None}else{Some(spatial_evidence::detailed(&low,w,h).ok_or("Invalid composition grid")?)};
+ let mut report=json!({"schema":2,"source_sha256":sha,"frame":frame,"clock":"CFR30 analysis, not source PTS","grid":[w,h],"ranking_grid":if selective{[w,h]}else{[rw,rh]},"rank_mode":if selective{"selective"}else{"full"},"refined_tiles":tiles,"ranked_regions":ranked,"timings_ms":{"input_verify_decode":input_ms,"rank":rank_ms,"atlas":atlas_timer.elapsed().as_secs_f64()*1000.},"region_geometry_scope":"exact threshold support on analysis raster; covariance ellipse is extrapolation, not silhouette or identity","ranking_scope":"approximate BT709 linear opponent contrast; not identity or calibrated confidence","scope":"RGB code-value evidence, not semantic object segmentation"});
+ if let Some(d)=detail{report["analysis"]=json!(d.base);report["geometry"]=json!({"lines":d.lines,"convergence":d.convergence});report["scales"]=json!(d.scales);report["hierarchy"]=json!(d.hierarchy);report["atlas"]=json!(d.atlas);}
+ Ok(report)
 }

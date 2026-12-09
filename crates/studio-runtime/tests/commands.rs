@@ -165,3 +165,27 @@ fn source_mask_report_to_rendered_journal(){
  f.request(1,"undo-roto",Action::Undo).unwrap();let restored=f.0.join("restored.ppm");
  douno_studio::sequence::proof(&f.journal(),0,160,&restored,&r).unwrap();assert_eq!(fs::read(&before).unwrap(),fs::read(&restored).unwrap());
 }
+
+#[test]fn raster_mask_transaction_reversible(){
+ let f=Fixture::new();let before=f.status();let view=commands::view(&f.journal()).unwrap();
+ let douno_core::project_v2::Source::Media(sha)=&item(&view.document,RED).source else{panic!("media")};
+ let make=|hex:&str|Edit::SetRasterMask{id:RED.into(),source_sha256:sha.clone(),width:3,height:3,runs_hex:hex.into()};
+ assert!(edit_op(&f,0,"bad-raster",make("000affff")).is_err());
+ let receipt=edit_op(&f,0,"raster",make("0004ffff000180000004ffff")).unwrap();
+ assert_eq!(receipt.affected_items,vec![RED.to_string()]);
+ f.request(1,"undo-raster",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+ f.request(2,"redo-raster",Action::Redo).unwrap();assert_eq!(f.status().document_sha256,receipt.document_sha256);
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn raster_and_contours_render_and_undo(){
+ let f=Fixture::new();let r=douno_studio::Runner::default();let before=f.0.join("base.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&before,&r).unwrap();
+ let view=commands::view(&f.journal()).unwrap().document;let douno_core::project_v2::Source::Media(sha)=&item(&view,RED).source else{panic!("media")};
+ let raster=Edit::SetRasterMask{id:RED.into(),source_sha256:sha.clone(),width:3,height:3,runs_hex:"0004ffff000100000004ffff".into()};
+ edit_op(&f,0,"raster-render",raster).unwrap();let after=f.0.join("raster.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&after,&r).unwrap();assert_ne!(fs::read(&before).unwrap(),fs::read(&after).unwrap());
+ let rect=|a,b|vec![[a,a],[b,a],[b,b],[a,b]];
+ edit_op(&f,1,"nested-render",Edit::SetContourMask{id:RED.into(),source_sha256:sha.clone(),loops_ppm:vec![rect(100000,900000),rect(300000,700000)]}).unwrap();
+ let vector=f.0.join("vector.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&vector,&r).unwrap();assert_ne!(fs::read(&before).unwrap(),fs::read(&vector).unwrap());
+ f.request(2,"undo-vector",Action::Undo).unwrap();let replay=f.0.join("replay.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&replay,&r).unwrap();assert_eq!(fs::read(&after).unwrap(),fs::read(&replay).unwrap());
+ f.request(3,"undo-raster",Action::Undo).unwrap();let restored=f.0.join("restored-raster.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&restored,&r).unwrap();assert_eq!(fs::read(&before).unwrap(),fs::read(&restored).unwrap());
+}

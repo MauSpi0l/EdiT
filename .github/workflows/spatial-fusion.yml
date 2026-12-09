@@ -1,0 +1,38 @@
+name: Spatial independent fusion research
+on:
+  push:
+    branches: ['feature/pr013-spatial-integration-r11']
+    paths: ['docs/SPATIAL-R11.md','providers/spatial/fusion*','providers/spatial/learned_provider.py','crates/studio-runtime/src/region_rank.rs','.github/workflows/spatial-fusion.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  independent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SAM2_BUILD_CUDA: '0'
+      CUDA_VISIBLE_DEVICES: ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt 'git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4'
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: |
+          curl --fail --location --max-time 240 -o sam2.1_hiera_tiny.pt https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt
+          curl --fail --location --max-time 240 -o PennFudanPed.zip https://www.cis.upenn.edu/~jshi/ped_html/PennFudanPed.zip
+          sha256sum PennFudanPed.zip > dataset-sha256.txt
+          unzip -q PennFudanPed.zip
+          python providers/spatial/fusion_bench.py target/release/douno-studio PennFudanPed sam2.1_hiera_tiny.pt 7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69 fusion-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fusion-research
+          path: |
+            fusion-report.json
+            dataset-sha256.txt
+          if-no-files-found: warn

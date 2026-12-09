@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: ['feature/**']
-    paths: ['providers/spatial/**', '.github/workflows/spatial-provider.yml', 'crates/studio-runtime/src/spatial_evidence.rs', 'crates/linear-render/src/tracking.rs']
+    paths: ['docs/SPATIAL-R11.md','providers/spatial/**', '.github/workflows/spatial-provider.yml', 'crates/studio-runtime/src/spatial_evidence.rs', 'crates/linear-render/src/tracking.rs']
   pull_request:
     paths: ['providers/spatial/**', '.github/workflows/spatial-provider.yml']
 permissions:
