@@ -53,22 +53,26 @@ impl Tracker{
  }
  pub fn step(&mut self,rgb:&[u8])->Result<Observation>{
  if rgb.len()!=self.w*self.h*3{return Err("Object frame size changed".into())}
+ // Cache only scores, within this frame and unchanged appearance/background.
+ let mut scores=std::collections::BTreeMap::new();self.step_cached(rgb,&mut scores)
+ }
+ fn step_cached(&mut self,rgb:&[u8],scores:&mut std::collections::BTreeMap<(usize,usize,usize,usize),f32>)->Result<Observation>{
  let center=self.last.center();let global=self.lost>0;let predicted=[center[0]+self.velocity[0],center[1]+self.velocity[1]];
  let mut candidates=Vec::new();let mut evaluated=std::collections::BTreeSet::new();
  for scale in [0.85f32,1.,1.18]{let w=((self.last.w as f32*scale).round()as usize).clamp(8,self.w);let h=((self.last.h as f32*scale).round()as usize).clamp(8,self.h);
  let radius=(self.last.w.max(self.last.h)*2).clamp(12,48)as f32;
  let (xmin,xmax,ymin,ymax)=if global{(0,self.w-w,0,self.h-h)}else{let x=predicted[0]-w as f32/2.;let y=predicted[1]-h as f32/2.;((x-radius).max(0.).min((self.w-w)as f32)as usize,(x+radius).max(0.).min((self.w-w)as f32)as usize,(y-radius).max(0.).min((self.h-h)as f32)as usize,(y+radius).max(0.).min((self.h-h)as f32)as usize)};
- for y in (ymin..=ymax).step_by(3).chain(std::iter::once(ymax)){for x in (xmin..=xmax).step_by(3).chain(std::iter::once(xmax)){let r=Rect{x,y,w,h};if !evaluated.insert((x,y,w,h)){continue}let score=self.rank(r,&feature(rgb,self.w,r),rgb);if score>0.{candidates.push((score,r));}}}
+ for y in (ymin..=ymax).step_by(3).chain(std::iter::once(ymax)){for x in (xmin..=xmax).step_by(3).chain(std::iter::once(xmax)){let r=Rect{x,y,w,h};if !evaluated.insert((x,y,w,h)){continue}let score=*scores.entry((r.x,r.y,r.w,r.h)).or_insert_with(||self.rank(r,&feature(rgb,self.w,r),rgb));if score>0.{candidates.push((score,r));}}}
  }
  let order=|a:&(f32,Rect),b:&(f32,Rect)|b.0.total_cmp(&a.0).then_with(||{let d=|r:Rect|{let c=r.center();(c[0]-predicted[0]).powi(2)+(c[1]-predicted[1]).powi(2)};d(a.1).total_cmp(&d(b.1))});
  candidates.sort_by(order);
  let mut refine=Vec::<Rect>::new();for &(_,r) in &candidates{if refine.iter().all(|q|q.iou(r)<0.25){refine.push(r);if refine.len()==4{break}}}
- for r in refine{for y in r.y.saturating_sub(3)..=(r.y+3).min(self.h-r.h){for x in r.x.saturating_sub(3)..=(r.x+3).min(self.w-r.w){let q=Rect{x,y,..r};if !evaluated.insert((q.x,q.y,q.w,q.h)){continue}let score=self.rank(q,&feature(rgb,self.w,q),rgb);if score>0.{candidates.push((score,q))}}}}candidates.sort_by(order);
+ for r in refine{for y in r.y.saturating_sub(3)..=(r.y+3).min(self.h-r.h){for x in r.x.saturating_sub(3)..=(r.x+3).min(self.w-r.w){let q=Rect{x,y,..r};if !evaluated.insert((q.x,q.y,q.w,q.h)){continue}let score=*scores.entry((q.x,q.y,q.w,q.h)).or_insert_with(||self.rank(q,&feature(rgb,self.w,q),rgb));if score>0.{candidates.push((score,q))}}}}candidates.sort_by(order);
  let (score,rect)=candidates.first().copied().unwrap_or((0.,self.last));let second=candidates.iter().find(|(_,r)|rect.iou(*r)<0.25).map(|x|x.0).unwrap_or(0.);let margin=score-second;
  let threshold=if global{0.82}else{0.78};let margin_floor=if global{0.08}else{0.055};
  if score<threshold||margin<margin_floor{
  // Search beyond the motion prior immediately, but never adapt on recovery.
- self.lost=self.lost.saturating_add(1);self.velocity=[0.;2];if !global{return self.step(rgb)}
+ self.lost=self.lost.saturating_add(1);self.velocity=[0.;2];if !global{return self.step_cached(rgb,scores)}
  return Ok(Observation{rect:None,confidence:score,margin,state:if score>=threshold{"ambiguous"}else{"lost"},updated:false})}
  let recovered=self.lost>0;let next=rect.center();self.velocity=if recovered{[0.;2]}else{[next[0]-center[0],next[1]-center[1]]};self.last=rect;self.lost=0;
  let updated=!recovered&&score>=0.90&&margin>=0.10&&self.appearance.update(rgb,self.w,self.h,rect);
