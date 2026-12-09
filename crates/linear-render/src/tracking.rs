@@ -221,3 +221,22 @@ pub fn manual_clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64
 #[cfg(test)]mod robust_tests{use super::*;
  #[test]fn missing_and_outlier(){let a=[[0.2,0.2],[0.6,0.2],[0.2,0.6],[0.6,0.6],[0.4,0.3],[0.4,0.7]];let mut b=a.map(|p|Some([p[0]+0.1,p[1]+0.05]));b[1]=None;b[4]=Some([0.8,0.8]);let(f,m)=robust_fit(&a,&b,100,100,MotionModel::Similarity).unwrap();assert_eq!(m,vec![true,false,true,true,false,true]);assert!((f.translation[0]-10.).abs()<1e-4);assert!((f.translation[1]-5.).abs()<1e-4);b[2]=None;assert!(robust_fit(&a,&b,100,100,MotionModel::Similarity).is_none());}
 }
+
+#[cfg(test)]mod partial_image_tests{use super::*;
+ fn scene(pts:&[(usize,usize)],shift:usize,missing:Option<usize>)->Vec<u8>{
+ let mut a=vec![24;120*80*3];for (i,&(x,y)) in pts.iter().enumerate(){if missing==Some(i){continue}
+ for yy in 0..11{for xx in 0..11{let v=((xx*67+yy*103+xx*yy*29+i*xx*37+i*yy*19+i*71)%220+25)as u8;let j=((y-5+yy)*120+x-5+xx+shift)*3;a[j..j+3].fill(v);}}
+ }a
+ }
+ #[test]fn observed_points_support_mask_with_one_missing(){
+ let pts=[(20,20),(50,20),(80,20),(20,50),(50,50),(80,50)];
+ let a=scene(&pts,0,None);let b=scene(&pts,4,Some(2));
+ let key=ManualKey{frame:0,points:pts.iter().map(|&(x,y)|[(x as f32+0.5)/120.,(y as f32+0.5)/80.]).collect(),polygon:vec![[0.1,0.1],[0.8,0.1],[0.8,0.8],[0.1,0.8]]};
+ let mut memory=anchor_memory(&a,120,80,&key).unwrap();
+ let (next,e)=measure(1,&key,&gray(&a),&gray(&b),&b,120,80,&mut memory,false,MotionModel::Similarity).unwrap().unwrap();
+ assert!(!e.observed_points[2]);assert!(e.observed_points.iter().filter(|v|**v).count()>=4);assert!(!e.learned);
+ assert!((next.polygon[0][0]-(0.1+4./120.)).abs()<0.005);assert_eq!(e.state,"partial_support");
+ let c=scene(&pts,8,None);
+ let (_,recovered)=measure(2,&key,&gray(&a),&gray(&c),&c,120,80,&mut memory,true,MotionModel::Similarity).unwrap().unwrap();assert!(recovered.observed_points.iter().all(|v|*v));assert!(!recovered.learned);
+ }
+}

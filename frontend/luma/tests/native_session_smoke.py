@@ -38,6 +38,7 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     page.locator('#compositionWs').click();page.locator('#inspectComposition').click();expect(page.locator('#status')).to_contain_text('Composición nativa analizada',timeout=90000)
     composition=json.loads(page.locator('#compositionReport').inner_text());assert composition['revision']==0 and composition['frame']==0 and len(composition['scales'])==3,composition
     assert not composition['geometry']['lines'] and not composition['analysis']['regions'],composition
+    assert composition['hierarchy']['regions']==[] and composition['hierarchy']['quiet_rectangles'][0]==[0.0,0.0,1.0,1.0],composition
     page.locator('#compositionScale').select_option('0');expect(page.locator('#compositionStamp')).to_contain_text('frame 0')
     assert json.loads(cmd('edit-status',journal))['revision']==0
     page.screenshot(path=str(root/'preview/native-composition.png'))

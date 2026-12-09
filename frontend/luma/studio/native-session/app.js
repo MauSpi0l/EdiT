@@ -48,6 +48,10 @@ function paintComposition(){const r=compositionResult;if(!r)return;const c=$('co
  g.fillStyle='#101821';g.fillRect(0,0,W,H);for(let i=0;i<9;i++){const x=i%3*W/3,y=Math.floor(i/3)*H/3;g.fillStyle='rgba(60,207,180,'+Math.min(.85,(data.attention[i]||0)*2)+')';g.fillRect(x,y,W/3,H/3);g.strokeStyle='#526475';g.strokeRect(x,y,W/3,H/3)}
  g.strokeStyle='#f8ca78';g.lineWidth=1.5;for(const line of r.geometry.lines){g.beginPath();g.moveTo(line.endpoints[0][0]*W,line.endpoints[0][1]*H);g.lineTo(line.endpoints[1][0]*W,line.endpoints[1][1]*H);g.stroke()}
  g.strokeStyle='#78c7ff';for(const v of regions){const [x,y,w,h]=v.bbox;g.strokeRect(x*W,y*H,w*W,h*H)}
+ if(scale<0&&r.hierarchy){
+ g.setLineDash([4,3]);g.strokeStyle='#8ee0af';for(const [x,y,w,h] of r.hierarchy.quiet_rectangles||[]){g.strokeRect(x*W,y*H,w*W,h*H)}g.setLineDash([]);
+ g.font='10px sans-serif';g.fillStyle='#f8d288';for(const [i,v] of (r.hierarchy.regions||[]).entries()){const [x,y]=v.center;g.fillText(String(i+1),Math.min(W-14,Math.max(2,x*W)),Math.min(H-3,Math.max(12,y*H)));}}
+
  const q=r.geometry.convergence?.point;if(q&&q.every(v=>v>=0&&v<=1)){g.fillStyle='#f8ca78';g.beginPath();g.arc(q[0]*W,q[1]*H,4,0,Math.PI*2);g.fill()}
  $('compositionStamp').textContent='Revisión '+r.revision+' · frame '+r.frame+' · '+r.geometry.lines.length+' líneas · '+regions.length+' regiones';
 }
