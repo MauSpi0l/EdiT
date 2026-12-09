@@ -147,7 +147,11 @@ fn observe_flow(t:&mut Track,d:&Detection,f:u64)->Observation{
  t.motion.freeze();t.v=[0.5*t.v[0]+0.5*(new[0]-old[0])/dt,0.5*t.v[1]+0.5*(new[1]-old[1])/dt];t.b=d.bbox;t.last=f;t.hold=2;
  Observation{id:t.id,class_id:t.class_id,bbox:None,prediction:Some(d.bbox),detection_index:None,state:"flow_supported",confidence:None,appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None}
 }
-pub fn run(req:&Request)->Result<Report,String>{
+/// Experimental track-centric policies. Historical run remains unchanged.
+#[derive(Clone,Copy,PartialEq,Eq)]pub enum Policy{Baseline,Capacity,Cooperate}
+pub fn run(req:&Request)->Result<Report,String>{run_policy(req,Policy::Baseline)}
+pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
+ let cooperative=policy==Policy::Cooperate;let expanded=policy!=Policy::Baseline;
  if req.source_sha256.len()!=64||!req.source_sha256.bytes().all(|c|c.is_ascii_hexdigit())||req.frames.is_empty()||req.frames.len()>600{return Err("source/frame budget".into())}
  let mut tracks=Vec::<Track>::new();let mut next=1u64;let mut previous=None;let mut out=vec![];
  for f in &req.frames{
@@ -155,7 +159,7 @@ pub fn run(req:&Request)->Result<Report,String>{
  if f.camera_shift.is_some_and(|s|s.iter().any(|v|!v.is_finite()||v.abs()>0.25)){return Err("camera shift budget".into())}
  if f.flow_supported&&(f.cut||previous.is_none_or(|p|f.frame-p!=1)){return Err("flow requires adjacent non-cut frame".into())}
  if f.cut||previous.is_some_and(|p|f.frame-p>1){tracks.clear()}
- previous=Some(f.frame);tracks.retain(|t|f.frame-t.last_detector<=12);
+ previous=Some(f.frame);tracks.retain(|t|f.frame-t.last_detector<=12&&(!expanded||t.hits>=2||f.frame-t.last<=1));
  if let Some(s)=f.camera_shift{for t in &mut tracks{t.b=shift(t.b,s)}}
  // FC-Track-inspired learning freeze on overlap, not a new association veto.
  let overlap_risk:Vec<bool>=f.detections.iter().enumerate().map(|(j,d)|f.detections.iter().enumerate().any(|(k,e)|{
@@ -165,26 +169,39 @@ pub fn run(req:&Request)->Result<Report,String>{
  let mut obs=vec![];let mut used=vec![false;f.detections.len()];let mut blocked=used.clone();let mut matched=vec![false;tracks.len()];let(mut edges,mut pruned,mut weak_matches,mut ambiguous,mut partial_matches,mut flow_matches)=(0,0,0,0,0,0);
  for weak in [false,true]{
  if weak&&(req.geometry_only||f.flow_supported){continue}
- let ti:Vec<_>=(0..tracks.len()).filter(|i|!matched[*i]).collect();
+ let ti:Vec<_>=(0..tracks.len()).filter(|i|!matched[*i]&&(!cooperative||!weak||f.frame-tracks[*i].last==1)).collect();
  let di:Vec<_>=f.detections.iter().enumerate().filter(|(j,d)|!used[*j]&&!blocked[*j]&&if weak{d.confidence>=0.10&&d.confidence<0.50}else{d.confidence>=0.50}).map(|(j,_)|j).collect();
  let mut matrix=vec![];let mut hypotheses=vec![];
- for &i in &ti{let mut row=vec![];let mut hs=vec![];for &j in &di{let c=cost(&tracks[i],&f.detections[j],f.frame,weak,req.geometry_only);
+ for &i in &ti{let mut row=vec![];let mut hs=vec![];for &j in &di{let t=&tracks[i];let d=&f.detections[j];let mut c=cost(t,d,f.frame,weak,req.geometry_only);
+ // Strong overlap in measured or predicted coordinates is a second
+ // geometric shelf, not a new measurement. Retain class/appearance gates.
+ if cooperative&&t.class_id==d.class_id&&!f.flow_supported{
+ let gap=f.frame-t.last;let p=predict(t,f.frame);let a=iou(p,d.bbox);let b=iou(t.b,d.bbox);
+ let visual=t.anchor.as_ref().zip(d.appearance.as_ref()).map(|(x,y)|sim(x,y));
+ if !visual.is_some_and(|v|v<0.55)&&(!weak||gap==1&&t.hits>=2){
+ let ov=a.max(b*if gap<=2{0.95}else{0.80});
+ if ov>=if weak{0.30}else{0.20}{let v=1.-ov*(if weak{1.}else{0.85+0.15*d.confidence})+0.012*(gap-1).min(12)as f64;
+ if v<UNMATCHED{c=c.min(v)}}
+ }}
+
  let h=if !f.flow_supported&&!req.geometry_only&&req.multidirectional{multi_extent(&tracks[i],&f.detections[j],f.frame,j,&f.detections)}else if !f.flow_supported&&req.directional&&!req.geometry_only{partial_extent(&tracks[i],&f.detections[j],f.frame,j,&f.detections)}else{None};
  let c=if let Some((_,_,v))=h{c.min(v)}else{c};edges+=1;if c==BAD{pruned+=1}row.push(c);hs.push(h)}row.extend(std::iter::repeat(UNMATCHED).take(ti.len()));matrix.push(row);hypotheses.push(hs)}
  let solution=assign(&matrix);
  // Resolve ambiguous pairs before mutating any track or assignment.
- if !req.geometry_only{for (r,&c) in solution.iter().enumerate(){if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;for(k,&v)in matrix[r][..di.len()].iter().enumerate(){if v<UNMATCHED{blocked[di[k]]=true}}}}}
+ if !req.geometry_only&&!cooperative{for (r,&c) in solution.iter().enumerate(){if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;for(k,&v)in matrix[r][..di.len()].iter().enumerate(){if v<UNMATCHED{blocked[di[k]]=true}}}}}
  for (r,c) in solution.into_iter().enumerate(){
  if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}
  let(i,j)=(ti[r],di[c]);
  if blocked[j]{continue}
+ if cooperative&&!req.geometry_only&&tracks[i].anchor.is_some(){let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;blocked[j]=true;continue}}
  used[j]=true;matched[i]=true;weak_matches+=usize::from(weak);if f.flow_supported{flow_matches+=1;obs.push(observe_flow(&mut tracks[i],&f.detections[j],f.frame));}else if let Some((p,v,_))=hypotheses[r][c]{partial_matches+=1;obs.push(observe_partial(&mut tracks[i],&f.detections[j],f.frame,j,p,v));}else{obs.push(observe(&mut tracks[i],&f.detections[j],f.frame,j,weak,req.geometry_only,overlap_risk[j]));}
  }
  // Do not create a fresh identity from an unresolved feasible match.
- for (r,&i) in ti.iter().enumerate(){if !matched[i]{for (k,&j) in di.iter().enumerate(){if matrix[r][k]<UNMATCHED&&!used[j]{blocked[j]=true}}}}
+ for (r,&i) in ti.iter().enumerate(){if !matched[i]{for (k,&j) in di.iter().enumerate(){if matrix[r][k]<UNMATCHED&&!used[j]&&(!cooperative||matrix[r][k]<0.35){blocked[j]=true}}}}
  }
  for(i,t)in tracks.iter().enumerate(){if !matched[i]{obs.push(Observation{id:t.id,class_id:t.class_id,bbox:None,prediction:clipped(predict(t,f.frame)),detection_index:None,state:"occluded_or_unmatched",confidence:None,appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None})}}
- for(j,d)in f.detections.iter().enumerate(){if f.flow_supported||used[j]||blocked[j]||d.confidence<0.50||tracks.len()>=MAX{continue}
+ for(j,d)in f.detections.iter().enumerate(){if f.flow_supported||used[j]||blocked[j]||d.confidence<0.50||tracks.len()>=if expanded{128}else{MAX}{continue}
+ if cooperative&&obs.iter().any(|o|o.class_id==d.class_id&&o.bbox.is_some_and(|b|iou(b,d.bbox)>=0.75)){continue}
  let id=next;next+=1;tracks.push(Track{id,class_id:d.class_id,b:d.bbox,v:[0.;2],last:f.frame,hits:1,anchor:d.appearance.clone(),learned:d.appearance.clone(),hold:2,partial:false,regions:d.regions.clone(),last_detector:f.frame,motion:crate::temporal_motion::Motion::new(req.adaptive_motion&&!req.geometry_only)});
  obs.push(Observation{id,class_id:d.class_id,bbox:Some(d.bbox),prediction:None,detection_index:Some(j),state:"tentative",confidence:Some(d.confidence),appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None});
  }
@@ -220,5 +237,11 @@ mod tests{
  #[test]fn flow_never_detector_or_birth(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.12,0.9,1),det(0.7,0.9,2)]]);r.frames[1].flow_supported=true;
  let q=run(&r).unwrap();assert_eq!(q.frames[1].observations.len(),1);let o=&q.frames[1].observations[0];assert_eq!(o.state,"flow_supported");assert!(o.bbox.is_none()&&o.detection_index.is_none()&&o.prediction.is_some()&&!o.appearance_updated);}
  #[test]fn adaptive_acceleration_gap(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.12,0.9,1)],vec![det(0.15,0.9,1)],vec![det(0.19,0.9,1)],vec![det(0.24,0.9,1)],vec![],vec![det(0.37,0.9,1)]]);r.adaptive_motion=true;let q=run(&r).unwrap();assert_eq!(q.frames[6].observations[0].id,1);}
+ #[test]fn expanded_capacity_keeps_lost_tracks_from_starving_births(){
+ let mut r=req(vec![(0..32).map(|i|{let mut d=det((i%8)as f64*0.12,0.9,1);d.bbox=[d.bbox[0],(i/8)as f64*0.12,0.05,0.05];d}).collect(),vec![det(0.8,0.9,2)]]);
+ r.frames[1].detections[0].bbox=[0.8,0.8,0.05,0.05];
+ assert_eq!(run(&r).unwrap().frames[1].observations.iter().filter(|o|o.bbox.is_some()).count(),0);
+ assert_eq!(run_policy(&r,Policy::Capacity).unwrap().frames[1].observations.iter().filter(|o|o.bbox.is_some()).count(),1);
+ }
  #[test]fn camera_pan(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.3,0.9,1)]]);r.frames[1].camera_shift=Some([0.2,0.]);assert_eq!(run(&r).unwrap().frames[1].observations[0].id,1)}
 }
