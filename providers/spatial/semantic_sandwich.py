@@ -16,13 +16,13 @@ def containment(a,b):
 def check(report,digest,grid):
     if report['pixel_sha256']!=digest or report['grid']!=grid:raise ValueError('layer raster mismatch')
     if len(report['regions'])>32 or any(not valid_box(q['bbox']) for q in report['regions']):raise ValueError('layer geometry')
-def choose(native,classic,semantic=None,target_class=None):
+def choose(native,classic,semantic=None,target_class=None,recovery=None):
     """No target: only promote corroborated alternate geometry. Explicit class:
     semantically matched boxes lead; geometric corroboration breaks rank ties.
     A class score is not object relevance. Preserve the baseline as fallback."""
     if target_class is not None and (type(target_class)!=int or not 0<=target_class<80):raise ValueError('target class')
-    n=list(native);c=list(classic);d=list(semantic or [])
-    for group in (n,c,d):
+    n=list(native);c=list(classic);d=list(semantic or []);r=list(recovery or [])
+    for group in (n,c,d,r):
         if len(group)>32 or any(not valid_box(q['bbox']) for q in group):raise ValueError('proposal budget')
     primary=n[0] if n else (c[0] if c else None)
     state='geometry_fallback'
@@ -31,6 +31,12 @@ def choose(native,classic,semantic=None,target_class=None):
     if n and c and max((iou(n[0]['bbox'],q['bbox']) for q in c),default=0)<.5:
         if any(iou(c[0]['bbox'],q['bbox'])>=.5 for q in n[1:]):
             primary=c[0];state='geometry_consensus'
+    # In free composition, semantic confidence alone cannot decide importance.
+    # Permit a switch only on classical/semantic agreement and no support for the native leader.
+    if target_class is None and n and c and d and state=='geometry_fallback':
+        if all(iou(n[0]['bbox'],q['bbox'])<.5 for q in c+d):
+            if any(q['confidence']>=.5 and iou(c[0]['bbox'],q['bbox'])>=.5 for q in d):
+                primary=c[0];state='semantic_geometry_consensus'
     matched=[q for q in d if q['class_id']==target_class] if target_class is not None else []
     if matched:
         def support(q):return max((iou(q['bbox'],p['bbox']) for p in n+c),default=0)
@@ -39,7 +45,7 @@ def choose(native,classic,semantic=None,target_class=None):
     ordered=[]
     if primary is not None:ordered.append(primary)
     # Separate ranked shelves; do not conflate their scores or remove contained parts.
-    shelves=[n,c,matched if target_class is not None else d]
+    shelves=[n,c,matched if target_class is not None else d,r]
     for i in range(max(map(len,shelves),default=0)):
         for shelf in shelves:
             if i<len(shelf) and all(iou(shelf[i]['bbox'],q['bbox'])<.85 for q in ordered):
