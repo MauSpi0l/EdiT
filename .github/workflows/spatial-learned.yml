@@ -1,7 +1,7 @@
 name: Spatial learned provider research
 on:
   push:
-    branches: ['feature/pr013-spatial-closure-r8','feature/pr013-spatial-quality-r9','feature/pr013-spatial-math-r10','feature/pr013-spatial-integration-r11','feature/pr013-spatial-r12-ranking']
+    branches: ['feature/pr013-spatial-closure-r8','feature/pr013-spatial-quality-r9','feature/pr013-spatial-math-r10','feature/pr013-spatial-integration-r11','feature/pr013-spatial-r12-ranking','feature/pr013-spatial-r13-sandwich']
     paths: ['docs/SPATIAL-R11.md','providers/spatial/learned*','.github/workflows/spatial-learned.yml']
   workflow_dispatch:
 permissions:
