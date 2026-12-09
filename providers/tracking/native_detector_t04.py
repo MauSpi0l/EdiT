@@ -16,6 +16,8 @@ class NativeCore:
         self.lib.edit_detector_abi.restype=C.c_uint32
         if self.lib.edit_detector_abi()!=2:raise ValueError('native ABI')
         self.lib.edit_prepare.argtypes=[U8,C.c_size_t,C.c_size_t,C.c_size_t,F32,C.c_size_t];self.lib.edit_prepare.restype=C.c_int32
+        if hasattr(self.lib,'edit_prepare_staged'):
+            self.lib.edit_prepare_staged.argtypes=self.lib.edit_prepare.argtypes;self.lib.edit_prepare_staged.restype=C.c_int32
         self.lib.edit_pack.argtypes=[U8,C.c_size_t,C.c_size_t,C.c_size_t,F32,C.c_size_t];self.lib.edit_pack.restype=C.c_int32
         self.lib.edit_decode.argtypes=[F32,C.c_size_t,C.c_size_t,C.c_size_t,C.c_double,C.c_double,F64,C.c_size_t];self.lib.edit_decode.restype=C.c_int32
         self.tensor=np.empty((1,3,416,416),np.float32);self.output=np.empty((24,6),np.float64)
@@ -23,6 +25,11 @@ class NativeCore:
         if rgb.dtype!=np.uint8 or rgb.ndim!=3 or rgb.shape[2]!=3:raise ValueError('rgb')
         h,w=rgb.shape[:2];rgb=np.ascontiguousarray(rgb)
         if self.lib.edit_prepare(rgb,rgb.size,w,h,self.tensor,self.tensor.size)!=0:raise ValueError('native prepare')
+        return self.tensor,min(416/w,416/h)
+    def prepare_staged(self,rgb):
+        if rgb.dtype!=np.uint8 or rgb.ndim!=3 or rgb.shape[2]!=3:raise ValueError('rgb')
+        h,w=rgb.shape[:2];rgb=np.ascontiguousarray(rgb)
+        if self.lib.edit_prepare_staged(rgb,rgb.size,w,h,self.tensor,self.tensor.size)!=0:raise ValueError('staged prepare')
         return self.tensor,min(416/w,416/h)
     def prepare_compatible(self,rgb):
         if rgb.dtype!=np.uint8 or rgb.ndim!=3 or rgb.shape[2]!=3:raise ValueError('rgb')
@@ -41,7 +48,7 @@ class NativeOrtDetector(OrtDetector):
     def __init__(self,path,expected,library,threads=2,preparation='reference'):
         super().__init__(path,expected,'nano',threads)
         self.core=NativeCore(library)
-        self.prepare_input={'reference':preprocess,'compatible':self.core.prepare_compatible,'native':self.core.prepare}[preparation]
+        self.prepare_input={'reference':preprocess,'compatible':self.core.prepare_compatible,'native':self.core.prepare,'staged':self.core.prepare_staged}[preparation]
     def detect(self,rgb,pixel_sha=None,threshold=.25):
         start=time.perf_counter();h,w=rgb.shape[:2]
         digest=hashlib.sha256(rgb.tobytes()).hexdigest()
