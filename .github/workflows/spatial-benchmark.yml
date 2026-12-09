@@ -1,0 +1,36 @@
+name: Spatial annotated benchmark
+on:
+  push:
+    branches: ['feature/**']
+    paths: ['providers/spatial/**','crates/studio-runtime/src/spatial_evidence.rs','crates/linear-render/src/vfx.rs','.github/workflows/spatial-benchmark.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  annotated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt scikit-image==0.25.2
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 build --locked -p douno-studio
+      - name: External photograph-derived corpus and optional provider
+        run: |
+          DATA=$(python -c 'import skimage.data; from pathlib import Path; print(Path(skimage.data.__file__).parent)')
+          python providers/spatial/benchmark.py "$DATA" provider-report.json --media annotated-media
+      - name: Native descriptor on the same encoded derived frames
+        run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json native-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spatial-annotated-reports
+          path: |
+            provider-report.json
+            native-report.json
+            annotated-media/manifest.json
+          if-no-files-found: warn
