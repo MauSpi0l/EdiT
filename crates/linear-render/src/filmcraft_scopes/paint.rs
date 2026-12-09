@@ -64,7 +64,7 @@ pub fn grids(layers: &[(&Grid, [f32; 3])], reference: f32, gain: f32) -> (usize,
         }
     }
     for (o, a) in out.chunks_exact_mut(4).zip(&acc) {
-        *o = rgba8(*a);
+        o.copy_from_slice(&rgba8(*a));
     }
     (w, h, out)
 }
