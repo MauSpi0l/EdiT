@@ -27,6 +27,8 @@ jobs:
         run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json native-report.json
       - name: Selective tile analysis on identical corpus
         run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json selective-report.json --selective
+      - name: Research-only R12 selector on same source frames
+        run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json experimental-report.json --experimental-r12
       - name: Release batch parity and selective engine timing
         run: |
           cargo +1.85.0 build --locked --release -p douno-studio
@@ -39,6 +41,7 @@ jobs:
             provider-report.json
             native-report.json
             selective-report.json
+            experimental-report.json
             batch-report.json
             annotated-media/manifest.json
           if-no-files-found: warn
