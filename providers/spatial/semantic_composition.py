@@ -9,33 +9,37 @@ from semantic_sandwich import choose,check,segment,TemporalVerifier
 from regions import primary
 from small_regions import small_regions
 
-def read_ppm(data):
-    if len(data)>120000:raise ValueError('PPM budget')
+def read_ppm(data,low_only=False):
+    if len(data)>450000:raise ValueError('PPM budget')
     p=data.split(b'\n',3)
     if len(p)!=4 or p[0]!=b'P6' or p[2]!=b'255':raise ValueError('canonical P6 required')
     w,h=map(int,p[1].split())
-    if not 16<=min(w,h) or max(w,h)>192 or len(p[3])!=w*h*3:raise ValueError('grid')
+    if not (16 if low_only else 32)<=min(w,h) or max(w,h)>(192 if low_only else 384) or len(p[3])!=w*h*3 or (not low_only and (w%2 or h%2)):raise ValueError('grid')
     return np.frombuffer(p[3],np.uint8).reshape(h,w,3)
-def run(exe,paths,detector=None,target=None,checkpoint=None,model=None):
+def run(exe,paths,detector=None,target=None,checkpoint=None,model=None,low_only=False):
     if not 1<=len(paths)<=24:raise ValueError('frame budget')
     verifier=TemporalVerifier();rows=[];memo={}
     inputs=[]
     for p in paths:
-        if p.stat().st_size>120000:raise ValueError('PPM budget')
-        with p.open('rb') as f:data=f.read(120001)
-        if len(data)>120000:raise ValueError('PPM budget')
+        if p.stat().st_size>450000:raise ValueError('PPM budget')
+        with p.open('rb') as f:data=f.read(450001)
+        if len(data)>450000:raise ValueError('PPM budget')
         inputs.append(data)
     stream=hashlib.sha256(b'ordered-ppm-sequence'+b''.join(hashlib.sha256(p).digest() for p in inputs)).hexdigest()
     with tempfile.TemporaryDirectory() as t:
         p=Path(t)/'high.ppm'
         for frame,data in enumerate(inputs):
-            low=read_ppm(data);h,w=low.shape[:2];digest=hashlib.sha256(low.tobytes()).hexdigest()
-            key=(digest,w,h)
+            src=read_ppm(data,low_only)
+            if low_only:
+                low=src;high=np.repeat(np.repeat(low,2,axis=0),2,axis=1)
+            else:
+                high=src;hh,ww=high.shape[:2];low=((high.reshape(hh//2,2,ww//2,2,3).sum(axis=(1,3),dtype=np.uint16)+2)//4).astype(np.uint8)
+            h,w=low.shape[:2];digest=hashlib.sha256(low.tobytes()).hexdigest();high_digest=hashlib.sha256(high.tobytes()).hexdigest()
+            key=(digest,high_digest,w,h)
             hit=key in memo
             if hit:
                 layers=memo[key]
             else:
-                high=np.repeat(np.repeat(low,2,axis=0),2,axis=1)
                 raw=f'P6\n{2*w} {2*h}\n255\n'.encode()+high.tobytes();p.write_bytes(raw)
                 n=json.loads(subprocess.run([str(exe),'region-rank-sandwich-ppm',str(p)],capture_output=True,text=True,check=True,timeout=60).stdout)
                 if n['input_a_sha256']!=hashlib.sha256(raw).hexdigest():raise ValueError('native raster mismatch')
@@ -53,10 +57,10 @@ def run(exe,paths,detector=None,target=None,checkpoint=None,model=None):
             temporal=verifier.step(low,frame,stream,box if matched else None)
             masked=bool(layers['segmentation'] and any(q['prompt']==0 for q in layers['segmentation']['accepted']))
             verified=bool(matched and masked and temporal['stable'])
-            rows.append(dict(frame=frame,pixel_sha256=digest,grid=[w,h],exact_cache_hit=hit,temporal=temporal,primary_evidence=dict(intent_satisfied=matched,mask_supported=masked,temporal_supported=temporal['stable'],all_three=verified),**layers))
-    return dict(schema=1,provider='semantic_sandwich_r14',target_class=target,stream_sha256=stream,frames=rows,applied=False,scope='ordered still rasters, not media PTS certificate; source-resolution detail not reconstructed')
+            rows.append(dict(frame=frame,pixel_sha256=digest,high_pixel_sha256=high_digest,grid=[w,h],exact_cache_hit=hit,temporal=temporal,primary_evidence=dict(intent_satisfied=matched,mask_supported=masked,temporal_supported=temporal['stable'],all_three=verified),**layers))
+    return dict(schema=1,provider='semantic_sandwich_r14',target_class=target,stream_sha256=stream,frames=rows,applied=False,scope='ordered still rasters, not media PTS certificate; high raster used by native selective refinement' if not low_only else 'low-only input; no source-resolution detail reconstructed')
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--exe',type=Path,required=True);p.add_argument('--model',type=Path);p.add_argument('--model-sha');p.add_argument('--variant',choices=['nano','tiny'],default='nano');p.add_argument('--target-class',type=int);p.add_argument('--sam',type=Path);p.add_argument('--sam-sha');p.add_argument('--output',type=Path,required=True);p.add_argument('frames',type=Path,nargs='+');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--exe',type=Path,required=True);p.add_argument('--model',type=Path);p.add_argument('--model-sha');p.add_argument('--variant',choices=['nano','tiny'],default='nano');p.add_argument('--target-class',type=int);p.add_argument('--sam',type=Path);p.add_argument('--sam-sha');p.add_argument('--low-only',action='store_true');p.add_argument('--output',type=Path,required=True);p.add_argument('frames',type=Path,nargs='+');a=p.parse_args()
     if bool(a.model)!=bool(a.model_sha) or bool(a.sam)!=bool(a.sam_sha):raise ValueError('model hash required')
     detector=Detector(a.model,a.model_sha,a.variant) if a.model else None
     model=None
@@ -64,5 +68,5 @@ if __name__=='__main__':
         if sha(a.sam)!=a.sam_sha:raise ValueError('SAM identity')
         from learned_provider import sam_model
         model=sam_model(a.sam)
-    r=run(a.exe.resolve(),a.frames,detector,a.target_class,a.sam,model)
+    r=run(a.exe.resolve(),a.frames,detector,a.target_class,a.sam,model,a.low_only)
     with a.output.open('x',encoding='utf8') as f:json.dump(r,f,indent=2,allow_nan=False)
