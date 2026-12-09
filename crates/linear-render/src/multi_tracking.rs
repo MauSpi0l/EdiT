@@ -56,7 +56,7 @@ fn assign(a:&[Vec<f64>])->Vec<usize>{
  }
  let mut out=vec![m;n];for j in 1..=m{if p[j]>0{out[p[j]-1]=j-1}}out
 }
-fn observe(t:&mut Track,d:&Detection,f:u64,j:usize,weak:bool,geometry:bool)->Observation{
+fn observe(t:&mut Track,d:&Detection,f:u64,j:usize,weak:bool,geometry:bool,overlap_risk:bool)->Observation{
  let old=center(t.b);let new=center(d.bbox);let gap=f-t.last;
  let measured=[(new[0]-old[0])/gap as f64,(new[1]-old[1])/gap as f64];
  // Re-estimate velocity from the last actual observation after a gap,
@@ -64,7 +64,7 @@ fn observe(t:&mut Track,d:&Detection,f:u64,j:usize,weak:bool,geometry:bool)->Obs
  t.v=if gap>1||t.hits==1{measured}else{[0.35*t.v[0]+0.65*measured[0],0.35*t.v[1]+0.65*measured[1]]};
  t.b=d.bbox;t.last=f;t.hits+=1;
  let mut updated=false;
- if weak||gap>1{t.hold=2}else if t.hold>0{t.hold-=1}else if !geometry&&d.confidence>=0.75{
+ if weak||gap>1||overlap_risk{t.hold=2}else if t.hold>0{t.hold-=1}else if !geometry&&d.confidence>=0.75{
  if let(Some(a),Some(x),Some(l))=(&t.anchor,&d.appearance,&mut t.learned){if sim(a,x)>=0.85{for(i,v)in l.iter_mut().enumerate(){*v=0.95**v+0.05*x[i]}updated=true}}
  }
  Observation{id:t.id,class_id:t.class_id,bbox:Some(d.bbox),prediction:None,detection_index:Some(j),state:if gap>1{"recovered"}else if weak{"weak_observed"}else{"tracked"},confidence:Some(d.confidence),appearance_updated:updated}
@@ -78,6 +78,11 @@ pub fn run(req:&Request)->Result<Report,String>{
  if f.cut||previous.is_some_and(|p|f.frame-p>1){tracks.clear()}
  previous=Some(f.frame);tracks.retain(|t|f.frame-t.last<=12);
  if let Some(s)=f.camera_shift{for t in &mut tracks{t.b=shift(t.b,s)}}
+ // FC-Track-inspired learning freeze on overlap, not a new association veto.
+ let overlap_risk:Vec<bool>=f.detections.iter().enumerate().map(|(j,d)|f.detections.iter().enumerate().any(|(k,e)|{
+ if j==k||e.confidence<0.25{return false}let a=d.bbox;let b=e.bbox;
+ let inter=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.)*((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);
+ inter/(a[2]*a[3]).max(1e-12)>=0.30})).collect();
  let mut obs=vec![];let mut used=vec![false;f.detections.len()];let mut blocked=used.clone();let mut matched=vec![false;tracks.len()];let(mut edges,mut pruned,mut weak_matches,mut ambiguous)=(0,0,0,0);
  for weak in [false,true]{
  if weak&&req.geometry_only{continue}
@@ -92,7 +97,7 @@ pub fn run(req:&Request)->Result<Report,String>{
  if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}
  let(i,j)=(ti[r],di[c]);
  if blocked[j]{continue}
- used[j]=true;matched[i]=true;weak_matches+=usize::from(weak);obs.push(observe(&mut tracks[i],&f.detections[j],f.frame,j,weak,req.geometry_only));
+ used[j]=true;matched[i]=true;weak_matches+=usize::from(weak);obs.push(observe(&mut tracks[i],&f.detections[j],f.frame,j,weak,req.geometry_only,overlap_risk[j]));
  }
  // Do not create a fresh identity from an unresolved feasible match.
  for (r,&i) in ti.iter().enumerate(){if !matched[i]{for (k,&j) in di.iter().enumerate(){if matrix[r][k]<UNMATCHED&&!used[j]{blocked[j]=true}}}}
@@ -116,5 +121,6 @@ mod tests{
  #[test]fn weak_never_birth(){assert!(run(&req(vec![vec![det(0.1,0.2,1)]])).unwrap().frames[0].observations.is_empty())}
  #[test]fn cut_resets_ids(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.1,0.9,1)]]);r.frames[1].cut=true;assert_eq!(run(&r).unwrap().frames[1].observations[0].id,2)}
  #[test]fn invalid_rejected(){let mut r=req(vec![vec![det(0.1,0.9,1)]]);r.frames[0].detections[0].confidence=f64::NAN;assert!(run(&r).is_err())}
+ #[test]fn overlap_freezes_learning(){let mut r=req((0..6).map(|_|vec![det(0.1,0.9,1)]).collect());r.frames[5].detections.push(det(0.15,0.9,2));let q=run(&r).unwrap();let a=q.frames[5].observations.iter().find(|o|o.id==1).unwrap();assert!(!a.appearance_updated);}
  #[test]fn camera_pan(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.3,0.9,1)]]);r.frames[1].camera_shift=Some([0.2,0.]);assert_eq!(run(&r).unwrap().frames[1].observations[0].id,1)}
 }
