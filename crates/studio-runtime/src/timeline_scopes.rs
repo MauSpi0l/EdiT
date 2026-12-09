@@ -1,0 +1,15 @@
+//! Numeric scopes of the actual composed SDR preview (not source or calibrated HDR).
+use super::*;
+use douno_linear_render::filmcraft_scopes as fc;
+pub fn read(j:&Path,frame:u64,out:&Path,r:&Runner)->Result<Value>{
+ let stage=Temp::new(parent(out))?;let p=stage.0.join("scope.ppm");let receipt=sequence::proof(j,frame,480,&p,r)?;
+ let bytes=fs::read(p)?;let mut lines=bytes.splitn(4,|&b|b==b'\n');
+ if lines.next()!=Some(b"P6".as_slice()){return Err(err("Scope PPM"))}
+ let size=std::str::from_utf8(lines.next().ok_or("Missing size")?)?;let dims:Vec<usize>=size.split_whitespace().map(str::parse).collect::<std::result::Result<_,_>>()?;
+ if dims.len()!=2||dims.iter().any(|&v|v==0||v>480)||lines.next()!=Some(b"255".as_slice()){return Err(err("Scope geometry"))}
+ let rgb=lines.next().ok_or("Missing pixels")?;let(w,h)=(dims[0],dims[1]);if rgb.len()!=w*h*3{return Err(err("Scope RGB length"))}
+ let signal=fc::Signal::from_fn(w,h,|x,y|{let k=(y*w+x)*3;std::array::from_fn(|i|rgb[k+i]as f32/255.)});
+ let stats=fc::summary::channel_stats(&signal,fc::Matrix::Bt709).ok_or("Empty scope")?;
+ let value=json!({"revision":receipt["revision"],"document_sha256":receipt["document_sha256"],"frame":frame,"grid":[w,h],"channels":stats,"scope":"FilmCraft scope statistics of SDR composed proof, BT.709 coefficients; not calibrated HDR nits"});
+ save_new(out,&value)?;Ok(value)
+}

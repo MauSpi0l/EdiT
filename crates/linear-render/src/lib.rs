@@ -32,6 +32,8 @@ pub mod tracking_adaptive_masks;
 pub mod mask_metrics;
 pub mod assignment_dual;
 pub mod filmcraft_geom;
+pub mod filmcraft_color;
+pub mod filmcraft_scopes;
 pub mod surface_sequence;
 pub mod mastering;
 pub mod hdr;
