@@ -172,7 +172,7 @@ pub fn mask_layers(p:&Project,index:usize,cfg:&MaskPackage,out:&Path,r:&Runner)-
  let roto=match (&o.mask,&o.track,&o.bezier){
  (Some(mask),None,None)=>{if !mask.valid()||mask.keys[0].frame!=0||mask.keys.last().unwrap().frame>=s.frames||mask.invert||mask.keys.iter().flat_map(|k|k.points.iter().flatten()).any(|v|!(0.0..=1.).contains(v)){return Err(err("Invalid manual mask keys"))}mask.clone()},
  (None,Some(track),None)=>{let result=linear::tracking::manual_clip(&timeline,&style,1,track,p.assume_sdr,&||r.check().is_err())?;all_complete&=result.complete;reports.push(json!({"layer":i+2,"tracking":result}));result.roto},
- (None,None,Some(bezier))=>{let mask=bezier.to_roto().ok_or("Invalid Bezier mask")?;if mask.keys.last().unwrap().frame>=s.frames{return Err(err("Bezier mask key outside shot"))}mask},
+ (None,None,Some(bezier))=>{let mask=bezier.to_roto_at_size([sw as f32*fit*o.scale,sh as f32*fit*o.scale],0.5).ok_or("Invalid Bezier mask or 128-point curvature budget exceeded")?;if mask.keys.last().unwrap().frame>=s.frames{return Err(err("Bezier mask key outside shot"))}mask},
  _=>return Err(err("Select exactly one polygon, Bezier or point-tracking specification"))
  };
  let zoom=base.zoom*o.scale;let (sin,cos)=o.rotation_deg.to_radians().sin_cos();

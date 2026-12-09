@@ -40,18 +40,19 @@ def polygon(mask):
     agreement,poly=best
     if agreement<.98:return raster('polygon_loss',agreement)
     return dict(state='mask_candidate',polygon=(poly[:,0]/[w,h]).tolist(),polygon_agreement=agreement,vertices=len(poly),scope='selected SAM2 instance; static source-space polygon, not alpha')
-def matte_from_mask(rgb,mask):
+def matte_from_mask(rgb,mask,transfer='srgb'):
     k=cv.getStructuringElement(cv.MORPH_ELLIPSE,(7,7));inner=cv.erode(mask,k);outer=cv.dilate(mask,k);tri=np.full(mask.shape,128,np.uint8);tri[outer==0]=0;tri[inner>0]=255
-    a,v=alpha_matte(rgb,tri);return a,v,tri
+    a,v=alpha_matte(rgb,tri,transfer);return a,v,tri
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('mode',choices=['polygon','matte']);p.add_argument('source',type=Path);p.add_argument('report',type=Path);p.add_argument('index',type=int);p.add_argument('output',type=Path);a=p.parse_args();rgb,mask,r=select_mask(a.report,a.source,a.index)
+    p=argparse.ArgumentParser();p.add_argument('mode',choices=['polygon','matte']);p.add_argument('source',type=Path);p.add_argument('report',type=Path);p.add_argument('index',type=int);p.add_argument('output',type=Path);p.add_argument('--transfer',choices=['srgb','bt709','linear']);a=p.parse_args();rgb,mask,r=select_mask(a.report,a.source,a.index)
     if a.mode=='polygon':r.update(polygon(mask))
     else:
-        alpha,valid,tri=matte_from_mask(rgb,mask);paths=[a.output.with_suffix('.alpha.png'),a.output.with_suffix('.valid.png')]
+        if a.transfer is None:raise ValueError('matte mode requires explicit --transfer')
+        alpha,valid,tri=matte_from_mask(rgb,mask,a.transfer);paths=[a.output.with_suffix('.alpha.png'),a.output.with_suffix('.valid.png')]
         if any(x.exists() for x in [a.output,*paths]):raise ValueError('new outputs required')
         for path,pixels in zip(paths,[np.uint16(np.round(alpha*65535)),np.uint8(valid)*255]):
             ok,buf=cv.imencode('.png',pixels);assert ok
             with path.open('xb') as f:f.write(buf.tobytes())
-        r.update(state='alpha_evidence',alpha_sha256=hashlib.sha256(paths[0].read_bytes()).hexdigest(),valid_sha256=hashlib.sha256(paths[1].read_bytes()).hexdigest(),unknown_pixels=int(np.count_nonzero(~valid)),uncertain_band_pixels=int(np.count_nonzero(tri==128)),scope='guided alpha; unresolved pixels must not be treated as transparent; not journal-ready')
+        r.update(state='alpha_evidence',transfer=a.transfer,alpha_sha256=hashlib.sha256(paths[0].read_bytes()).hexdigest(),valid_sha256=hashlib.sha256(paths[1].read_bytes()).hexdigest(),unknown_pixels=int(np.count_nonzero(~valid)),uncertain_band_pixels=int(np.count_nonzero(tri==128)),scope='guided alpha; unresolved pixels must not be treated as transparent; not journal-ready')
     with a.output.open('x') as f:json.dump(r,f,indent=2)
     print(json.dumps(r))
