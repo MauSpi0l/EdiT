@@ -112,7 +112,7 @@ pub struct Convergence{pub point:[f32;2],pub supporting_lines:usize,pub mean_res
 #[derive(Clone,Debug,Serialize)]
 pub struct ScaleEvidence{pub radius:usize,pub attention:[f32;9],pub contrast_mean:f32,pub regions:Vec<Region>}
 #[derive(Clone,Debug,Serialize)]
-pub struct Detailed{pub base:Analysis,pub lines:Vec<Line>,pub convergence:Option<Convergence>,pub scales:Vec<ScaleEvidence>,pub hierarchy:Hierarchy}
+pub struct Detailed{pub base:Analysis,pub lines:Vec<Line>,pub convergence:Option<Convergence>,pub scales:Vec<ScaleEvidence>,pub hierarchy:Hierarchy,pub atlas:Atlas}
 fn components(map:&[f32],w:usize,h:usize,threshold:f32)->Vec<Region>{
  let n=w*h;let mut visited=vec![false;n];let mut out=vec![];
  for i in 0..n{if visited[i]||map[i]<threshold{continue}visited[i]=true;let mut q=vec![i];let mut k=0;let(mut x0,mut y0,mut x1,mut y1)=(w,h,0,0);let mut strength=0.;
@@ -163,7 +163,7 @@ fn lines(rgb:&[u8],w:usize,h:usize)->(Vec<Line>,Option<Convergence>){
  (chosen.into_iter().map(|(_,_,l)|l).collect(),convergence)
 }
 pub fn detailed(rgb:&[u8],w:usize,h:usize)->Option<Detailed>{
- let base=composition(rgb,w,h)?;let(lines,convergence)=lines(rgb,w,h);let scales=scales(rgb,w,h);let hierarchy=hierarchy(&base,&scales);Some(Detailed{base,lines,convergence,scales,hierarchy})
+ let base=composition(rgb,w,h)?;let(lines,convergence)=lines(rgb,w,h);let scales=scales(rgb,w,h);let hierarchy=hierarchy(&base,&scales);let atlas=atlas(rgb,w,h,&base,&hierarchy,&lines,&convergence);Some(Detailed{base,lines,convergence,scales,hierarchy,atlas})
 }
 #[cfg(test)]mod detail_tests{use super::*;
  #[test]fn straight_boundary_and_flat_rejection(){let(w,h)=(96,64);let mut rgb=vec![20;w*h*3];for y in 0..h{for x in 48..w{rgb[(y*w+x)*3..(y*w+x)*3+3].fill(230)}}let d=detailed(&rgb,w,h).unwrap();assert!(d.lines.iter().any(|l|(l.endpoints[0][0]-0.5).abs()<0.05&&(l.endpoints[1][0]-0.5).abs()<0.05));assert!(d.convergence.is_none());let f=detailed(&vec![128;w*h*3],w,h).unwrap();assert!(f.lines.is_empty()&&f.convergence.is_none());assert!(f.scales.iter().all(|s|s.regions.is_empty()&&s.contrast_mean<1e-5));}
@@ -210,4 +210,67 @@ pub fn hierarchy(base:&Analysis,scales:&[ScaleEvidence])->Hierarchy{
 }
 #[cfg(test)]mod hierarchy_tests{use super::*;
  #[test]fn flat_and_weighted_regions(){let flat=detailed(&vec![20;96*64*3],96,64).unwrap();assert!(flat.hierarchy.regions.is_empty());assert_eq!(flat.hierarchy.quiet_rectangles[0],[0.,0.,1.,1.]);assert!(flat.hierarchy.attention_entropy.is_none());let mut rgb=vec![20;96*64*3];for y in 12..30{for x in 9..23{rgb[(y*96+x)*3..(y*96+x)*3+3].fill(230)}}let a=detailed(&rgb,96,64).unwrap();assert!(!a.hierarchy.regions.is_empty());assert!((a.hierarchy.regions.iter().map(|r|r.weight).sum::<f32>()-1.).abs()<1e-5);assert!(a.hierarchy.regions.iter().all(|r|r.scale_support>=1&&r.scale_support<=4));}
+}
+
+/// Typed evidence. Unknown means unavailable, not a measured zero or absence of an object.
+#[derive(Clone,Debug,Serialize)]
+pub struct ShapeEvidence{pub region:usize,pub aspect:f32,pub foreground_fraction:f32,pub circularity:Option<f32>,pub elongation:Option<f32>,pub axis_deg:Option<f32>,pub centroid:Option<[f32;2]>,pub support_pixels:usize,pub touches_region_edge:bool}
+#[derive(Clone,Debug,Serialize)]
+pub struct ColorEvidence{pub hue_hist:[f32;12],pub chromatic_fraction:f32,pub dark_fraction:f32,pub highlight_fraction:f32,pub tone_quantiles:[f32;3]}
+#[derive(Clone,Debug,Serialize)]
+pub struct Atlas{pub version:u32,pub grid:[usize;2],pub shapes:Vec<ShapeEvidence>,pub color:ColorEvidence,pub alignments:Vec<[usize;3]>,pub spacing:Option<f32>,pub occupied_box_union:f32,pub quiet_fraction:f32,pub orientation_strength:Option<f32>,pub evidence:Vec<Family>,pub editorial_candidates:Vec<EditorialCandidate>}
+#[derive(Clone,Debug,Serialize)]
+pub struct Family{pub id:&'static str,pub state:&'static str,pub measured:&'static str,pub missing:&'static str}
+#[derive(Clone,Debug,Serialize)]
+pub struct EditorialCandidate{pub action:&'static str,pub bbox:Option<[f32;4]>,pub reason:&'static str,pub requires:&'static str}
+fn atlas(rgb:&[u8],w:usize,h:usize,base:&Analysis,layout:&Hierarchy,lines:&[Line],convergence:&Option<Convergence>)->Atlas{
+ let n=w*h;let mut hue=[0.;12];let(mut chromatic,mut dark,mut high)=(0usize,0usize,0usize);let mut tone=Vec::with_capacity(n);let mut mean=[0f64;3];
+ for p in rgb.chunks_exact(3){let a=p.map_rgb();let y=0.2126*a[0]+0.7152*a[1]+0.0722*a[2];tone.push(y);dark+=usize::from(y<=0.10);high+=usize::from(y>=0.90);
+ for k in 0..3{mean[k]+=a[k]as f64/n as f64}
+ let hi=a.iter().copied().fold(0.,f32::max);let lo=a.iter().copied().fold(1.,f32::min);let d=hi-lo;if d>=0.08&&hi>=0.12{let angle=if hi==a[0]{(a[1]-a[2])/d}else if hi==a[1]{2.+(a[2]-a[0])/d}else{4.+(a[0]-a[1])/d};let bin=((angle.rem_euclid(6.)*2.)as usize).min(11);hue[bin]+=1.;chromatic+=1;}
+ }
+ tone.sort_by(f32::total_cmp);if chromatic>0{for x in &mut hue{*x/=chromatic as f32}}
+ let color=ColorEvidence{hue_hist:hue,chromatic_fraction:chromatic as f32/n as f32,dark_fraction:dark as f32/n as f32,highlight_fraction:high as f32/n as f32,tone_quantiles:[tone[(n-1)/10],tone[(n-1)/2],tone[(n-1)*9/10]]};
+ let mut occupied=vec![false;n];let mut shapes=vec![];
+ // Contrast support within each proposal; not a pixel-accurate object silhouette.
+ for (i,r) in layout.regions.iter().enumerate(){let b=r.bbox;let x0=(b[0]*w as f32).floor()as usize;let y0=(b[1]*h as f32).floor()as usize;let x1=(((b[0]+b[2])*w as f32).ceil()as usize).min(w);let y1=(((b[1]+b[3])*h as f32).ceil()as usize).min(h);
+ if x1<=x0||y1<=y0{continue}let rw=x1-x0;let rh=y1-y0;let mut mask=vec![false;rw*rh];let mut count=0usize;let(mut sx,mut sy,mut xx,mut xy,mut yy)=(0f64,0f64,0f64,0f64,0f64);let mut touches=false;
+ for y in y0..y1{for x in x0..x1{occupied[y*w+x]=true;let p=rgb[(y*w+x)*3..][..3].map_rgb();let delta=p.iter().zip(mean).map(|(a,b)|(*a as f64-b).abs()).sum::<f64>()/3.;if delta<0.12{continue}let j=(y-y0)*rw+x-x0;mask[j]=true;count+=1;let(a,b)=(x as f64+0.5,y as f64+0.5);sx+=a;sy+=b;xx+=a*a;xy+=a*b;yy+=b*b;touches|=x==x0||x+1==x1||y==y0||y+1==y1;}}
+ let(mut centroid,mut circularity,mut elongation,mut axis)=(None,None,None,None);
+ if count>=8{let f=count as f64;let mx=sx/f;let my=sy/f;let a=(xx/f-mx*mx).max(0.);let b=xy/f-mx*my;let d=(yy/f-my*my).max(0.);let disc=(a-d).hypot(2.*b);let hi=(a+d+disc)/2.;let lo=((a+d-disc)/2.).max(0.);centroid=Some([(mx/w as f64)as f32,(my/h as f64)as f32]);
+ if hi>1e-6{elongation=Some((1.-lo/hi).clamp(0.,1.)as f32);if disc/hi>0.12{axis=Some((0.5*(2.*b).atan2(a-d)).to_degrees()as f32);}}
+ let mut perimeter=0usize;for y in 0..rh{for x in 0..rw{let j=y*rw+x;if !mask[j]{continue}perimeter+=usize::from(x==0||!mask[j-1])+usize::from(x+1==rw||!mask[j+1])+usize::from(y==0||!mask[j-rw])+usize::from(y+1==rh||!mask[j+rw]);}}
+ // A clipped proposal cannot establish shape closure.
+ if !touches&&perimeter>0{circularity=Some((4.*std::f64::consts::PI*f/(perimeter as f64).powi(2)).clamp(0.,1.)as f32);}
+ }
+ shapes.push(ShapeEvidence{region:i,aspect:rw as f32/rh as f32,foreground_fraction:count as f32/(rw*rh)as f32,circularity,elongation,axis_deg:axis,centroid,support_pixels:count,touches_region_edge:touches});
+ }
+ let mut alignments=vec![];for r in &layout.relations{if r.displacement[0].abs()<=0.035{alignments.push([r.a,r.b,0]);}if r.displacement[1].abs()<=0.035{alignments.push([r.a,r.b,1]);}}
+ let spacing=if layout.regions.len()>1{Some(layout.relations.iter().map(|r|r.distance).fold(f32::INFINITY,f32::min))}else{None};
+ let orientation_strength=if base.descriptor.edge_density>0.{Some(base.descriptor.orientation.iter().copied().fold(0.,f32::max))}else{None};
+ let family=|id,state,measured,missing|Family{id,state,measured,missing};
+ let region_state=if layout.regions.is_empty(){"insufficient"}else{"measured_proxy"};
+ let evidence=vec![
+ family("geometry",region_state,"boxes, support moments, aspect, axis, perimeter proxy","closed contours, vector primitive and semantic shape classes"),
+ family("organization",region_state,"pair relations, alignments, nearest spacing","Gestalt closure and semantic grouping"),
+ family("hierarchy",region_state,"contrast-ranked scale-supported regions","human gaze and editorial importance"),
+ family("chromatic","measured","RGB, hue, saturation, chromatic fraction","color-managed perceptual distances"),
+ family("tonal","measured","code-value luma distribution, quantiles, clipping candidates","physical luminance and HDR intent"),
+ family("spatial",region_state,"box union, border clearance, normalized coordinates","true occupied silhouette, depth"),
+ family("compositional_space","measured_proxy","quiet rectangles and quiet fraction","text safe zones and subject protection"),
+ family("perspective",if convergence.is_some(){"measured_proxy"}else if lines.is_empty(){"insufficient"}else{"partial"},"dominant lines and candidate convergence","calibrated camera and metric depth"),
+ family("texture",if orientation_strength.is_some(){"measured_proxy"}else{"insufficient"},"gradient density and orientation","material identity and multiband spectrum"),
+ family("perception",region_state,"attention centroid and entropy","human preference and gaze validation"),
+ family("symmetry","measured_proxy","horizontal and vertical mirror similarity","rotational and object-relative symmetry"),
+ family("temporal","not_observed","single frame only","verified multi-frame trajectories and scene changes"),
+ family("semantic","not_observed","no semantic classification","object identity, class, function"),
+ family("editorial","proposal_only","quiet region candidates and composition inspection","story, audio energy, format and explicit review"),
+ family("uncertainty","explicit","support count, missing state and clipped proposals","calibrated confidence probabilities"),
+ ];
+ let editorial_candidates=layout.quiet_rectangles.iter().map(|b|EditorialCandidate{action:"inspect_graphic_placement",bbox:Some(*b),reason:"low contrast and attention in coarse grid",requires:"legibility, subject exclusion, platform safe zone and editorial review"}).collect();
+ Atlas{version:1,grid:[w,h],shapes,color,alignments,spacing,occupied_box_union:occupied.iter().filter(|v|**v).count()as f32/n as f32,quiet_fraction:base.descriptor.quiet.iter().sum::<f32>()/9.,orientation_strength,evidence,editorial_candidates}
+}
+#[cfg(test)]mod atlas_tests{use super::*;
+ #[test]fn evidence_not_absence(){let a=detailed(&vec![128;96*64*3],96,64).unwrap();assert!(a.atlas.shapes.is_empty());assert_eq!(a.atlas.color.chromatic_fraction,0.);assert!(a.atlas.evidence.iter().any(|x|x.id=="semantic"&&x.state=="not_observed"));assert_eq!(a.atlas.occupied_box_union,0.);assert!(a.atlas.orientation_strength.is_none());}
+ #[test]fn colored_region_and_hue(){let mut rgb=vec![20;96*64*3];for y in 12..40{for x in 12..30{rgb[(y*96+x)*3..(y*96+x)*3+3].copy_from_slice(&[240,20,20]);}}let a=detailed(&rgb,96,64).unwrap();assert!(a.atlas.color.hue_hist[0]>0.99);assert!(a.atlas.color.chromatic_fraction>0.05);assert!(a.atlas.shapes.iter().any(|s|s.support_pixels>=8&&s.elongation.is_some()));assert!((0.0..=1.).contains(&a.atlas.occupied_box_union));}
 }

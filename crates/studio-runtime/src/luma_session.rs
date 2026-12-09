@@ -73,7 +73,7 @@ fn composition_inspect(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Value>{
  let raw=fs::read(path)?;let (w,h,bytes)=spatial_evidence::proof_pixels(&raw).ok_or("Unexpected composition proof geometry")?;
  let detail=spatial_evidence::detailed(bytes,w,h).ok_or("Invalid composition proof")?;
  let after=commands::status(j)?;if after.revision!=rev||after.document_sha256!=digest{return Err(err("Journal changed during composition analysis"))}
- Ok(json!({"revision":rev,"document_sha256":digest,"frame":frame,"grid":[w,h],"analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"hierarchy":detail.hierarchy,"scope":"native composed reference; no proxy; contrast not semantic identity"}))
+ Ok(json!({"revision":rev,"document_sha256":digest,"frame":frame,"grid":[w,h],"analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"hierarchy":detail.hierarchy,"atlas":detail.atlas,"scope":"native composed reference; no proxy; contrast not semantic identity"}))
 }
 fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache)->Result<(Vec<u8>,&'static str,bool)>{
  let value=match req{
