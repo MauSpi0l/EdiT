@@ -26,7 +26,46 @@ pub fn batch(args:Value)->Result<Value>{
  }
  Ok(json!({"v":1,"sample_rate":48000,"held":holds,"proposals":decisions,"applied":false}))
 }
-fn tools()->Value{json!({"tools":[{"name":"editorial_batch","description":"Propose local edits from ordered 48 kHz sample events. No writes. Rows: sample, material (1 cut,2 dissolve,3 slide,4 color pulse,5 lower third), duration samples, sound accent.","inputSchema":schema(),"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}]})}
+
+ // One executable catalog, separate from the larger descriptive registry.
+ // IDs reuse the native registry; only these three operations are exposed here.
+ fn executable()->Value{json!([
+ {"id":4,"name":"motion.interpolate","args":{"type":"array","minItems":3,"maxItems":3,"prefixItems":[{"type":"number","minimum":-8,"maximum":8},{"type":"number","minimum":-8,"maximum":8},{"type":"number","minimum":0,"maximum":1}]},"result":"scalar; cubic ease [0.25,0.1,0.25,1]"},
+ {"id":7,"name":"scene.compare","args":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"array","minItems":3,"maxItems":12288,"items":{"type":"integer","minimum":0,"maximum":255}}},"result":"[luma_delta,motion_proxy,histogram_delta,scene]; equal RGB24 buffers"},
+ {"id":9,"name":"editorial.propose","args":schema(),"result":"editorial_batch v1"}
+ ])}
+ fn contract_digest()->Result<String>{douno_studio::key(&(1u32,executable()))}
+ fn discover(args:Value)->Result<Value>{
+ #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Query{#[serde(default)]known:Option<String>,#[serde(default)]id:Option<u16>}
+ let q:Query=serde_json::from_value(args)?;let digest=contract_digest()?;
+ let all=executable();let ops=all.as_array().unwrap();if q.id.is_some_and(|id|!ops.iter().any(|o|o["id"].as_u64()==Some(id as u64))){return Err("Unknown executable operation".into())}
+ if q.known.as_deref()==Some(digest.as_str())&&q.id.is_none(){return Ok(json!({"v":1,"digest":digest,"unchanged":true}))}
+ let selected:Vec<_>=ops.iter().filter(|o|q.id.is_none_or(|id|o["id"].as_u64()==Some(id as u64))).collect();
+ Ok(json!({"v":1,"digest":digest,"operations":selected,"max_calls":32,"mutates":false}))
+ }
+ fn execute_one(id:u16,args:Value)->Result<Value>{match id{
+ 4=>{let a=args.as_array().filter(|a|a.len()==3).ok_or("Expected [a,b,t]")?;let mut n=[0f64;3];for(i,v)in a.iter().enumerate(){n[i]=v.as_f64().filter(|v|v.is_finite()).ok_or("Invalid scalar")?;}if !(-8.0..=8.0).contains(&n[0])||!(-8.0..=8.0).contains(&n[1])||!(0.0..=1.0).contains(&n[2]){return Err("Scalar outside bounds".into())}
+ let ease=[0.25,0.1,0.25,1.];let k=douno_motion_graphics::Scalar::Animated(vec![douno_motion_graphics::Key{frame:0,value:n[0] as f32,bezier:ease},douno_motion_graphics::Key{frame:1,value:n[1] as f32,bezier:ease}]);Ok(json!(k.at(n[2])))},
+ 7=>{let a=args.as_array().filter(|a|a.len()==2).ok_or("Expected two RGB buffers")?;let read=|v:&Value|->Result<Vec<u8>>{let a=v.as_array().filter(|a|(3..=12288).contains(&a.len())&&a.len()%3==0).ok_or("RGB budget or alignment")?;a.iter().map(|v|v.as_u64().and_then(|x|u8::try_from(x).ok()).ok_or_else(||"Invalid RGB byte".into())).collect()};let x=read(&a[0])?;let y=read(&a[1])?;let e=qt::visual(&x,&y).ok_or("RGB size mismatch")?;Ok(json!([e.luminance_change,e.motion_proxy,e.histogram_change,e.scene]))},
+ 9=>batch(args),_=>Err("Operation unavailable; no writes permitted".into())}}
+ fn compact(args:Value)->Result<Value>{
+ #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Packet{digest:String,calls:Vec<(u16,Value)>}
+ let p:Packet=serde_json::from_value(args)?;if p.digest!=contract_digest()?{return Err("Executable catalog changed; discover again".into())}if !(1..=32).contains(&p.calls.len()){return Err("Call budget".into())}
+ let mut seen=std::collections::BTreeMap::<String,usize>::new();let mut results=Vec::new();let mut map=Vec::new();let mut errors=0;
+ for(id,args)in p.calls{let k=douno_studio::key(&(id,&args))?;if let Some(i)=seen.get(&k){map.push(*i);continue}
+ let row=match execute_one(id,args){Ok(v)=>json!([id,true,v]),Err(e)=>{errors+=1;json!([id,false,e.to_string()])}};let i=results.len();seen.insert(k,i);map.push(i);results.push(row);}
+ let out=json!({"v":1,"map":map,"results":results,"errors":errors,"applied":false});if serde_json::to_vec(&out)?.len()>262144{return Err("Response budget exceeded".into())}Ok(out)
+ }
+ #[cfg(test)]mod compact_tests{use super::*;
+ #[test]fn reuse_and_isolate(){let d=contract_digest().unwrap();let x=compact(json!({"digest":d,"calls":[[4,[0,1,0.5]],[7,[[0,0,0],[255,255,255]]],[4,[0,1,0.5]],[5,{}]]})).unwrap();assert_eq!(x["map"],json!([0,1,0,2]));assert_eq!(x["errors"],1);assert_eq!(x["results"][0][1],true);assert!(x["results"][1][2][3].as_f64().unwrap()>0.95);}
+ #[test]fn catalog_identity(){let d=contract_digest().unwrap();assert_eq!(discover(json!({"known":d})).unwrap()["unchanged"],true);assert!(compact(json!({"digest":"wrong","calls":[[4,[0,1,0]]]})).is_err());}
+ #[test]fn bounds_and_endpoints(){assert_eq!(execute_one(4,json!([0,1,0])).unwrap(),json!(0.0));assert_eq!(execute_one(4,json!([0,1,1])).unwrap(),json!(1.0));assert!(execute_one(4,json!([0,1,2])).is_err());assert!(execute_one(7,json!([[0,0,0],[0,0,0,0,0,0]])).is_err());}
+ }
+fn tools()->Value{json!({"tools":[
+{"name":"editorial_batch","description":"Propose local edits from ordered 48 kHz sample events. No writes. Rows: sample, material (1 cut,2 dissolve,3 slide,4 color pulse,5 lower third), duration samples, sound accent.","inputSchema":schema(),"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}},
+{"name":"discover_compact","description":"Discover executable operations by ID, or send known digest for unchanged response.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"known":{"type":"string"},"id":{"type":"integer","minimum":1,"maximum":65535}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}},
+{"name":"execute_compact","description":"Read-only batch of up to 32 [operation ID,args] pairs. Discover first. Result map indexes unique results [id,ok,value]; repeated calls reuse results.","inputSchema":{"type":"object","additionalProperties":false,"required":["digest","calls"],"properties":{"digest":{"type":"string"},"calls":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"array","minItems":2,"maxItems":2,"prefixItems":[{"type":"integer"},{}]}}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}
+]})}
 fn rpc_error(id:Value,code:i32,message:&str)->Value{json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})}
 fn handle(v:Value,state:&mut u8)->Option<Value>{
  let id=v.get("id").cloned();if v["jsonrpc"]!="2.0"||!v["method"].is_string(){return Some(rpc_error(id.unwrap_or(Value::Null),-32600,"Invalid Request"))}
@@ -37,7 +76,7 @@ fn handle(v:Value,state:&mut u8)->Option<Value>{
  "initialize" if *state==0=>{if !v["params"]["protocolVersion"].is_string(){return Some(rpc_error(id,-32602,"Missing protocol version"))}*state=1;json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"douno-local","version":"0.1.0"}})},
  "ping"=>json!({}),
  "tools/list" if *state==2=>tools(),
- "tools/call" if *state==2=>{if v["params"]["name"]!="editorial_batch"{return Some(rpc_error(id,-32602,"Unknown tool"))}match batch(v["params"]["arguments"].clone()){Ok(x)=>json!({"content":[{"type":"text","text":x.to_string()}],"isError":false}),Err(e)=>json!({"content":[{"type":"text","text":e.to_string()}],"isError":true})}},
+ "tools/call" if *state==2=>{let args=v["params"]["arguments"].clone();let call=match v["params"]["name"].as_str(){Some("editorial_batch")=>batch(args),Some("discover_compact")=>discover(args),Some("execute_compact")=>compact(args),_=>return Some(rpc_error(id,-32602,"Unknown tool"))};match call{Ok(x)=>json!({"content":[{"type":"text","text":x.to_string()}],"isError":false}),Err(e)=>json!({"content":[{"type":"text","text":e.to_string()}],"isError":true})}},
  _=>return Some(rpc_error(id,-32601,"Method unavailable"))
  };
  Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
