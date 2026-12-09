@@ -1,0 +1,56 @@
+name: R21 evidence audit and regression
+on:
+  push:
+    branches: ['feature/pr013-spatial-r21-consolidated']
+    paths: ['providers/spatial/closure_audit.py','providers/spatial/closure_audit_test.py','.github/workflows/spatial-closure-audit.yml']
+  workflow_dispatch:
+    inputs:
+      evidence_run:
+        description: Completed R21 benchmark run ID
+        default: '48339116859'
+        required: true
+      baseline_run:
+        description: Optional frozen R21 benchmark run ID for paired regression
+        required: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EVIDENCE_RUN: ${{ inputs.evidence_run || '48339116859' }}
+      BASELINE_RUN: ${{ inputs.baseline_run }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python providers/spatial/closure_audit_test.py
+      - name: Audit pinned benchmark report
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EVIDENCE_RUN" =~ ^[0-9]+$ ]]
+          gh run watch "$EVIDENCE_RUN" --exit-status --interval 15
+          gh run view "$EVIDENCE_RUN" --json workflowName,headSha,conclusion > source-run.json
+          python -c 'import json; r=json.load(open("source-run.json")); assert r["workflowName"]=="R21 consolidated 2D acceptance" and r["conclusion"]=="success"'
+          gh run download "$EVIDENCE_RUN" -n r21-consolidated-audit -D evidence
+          ARGS=()
+          if [[ -n "$BASELINE_RUN" ]]; then
+            [[ "$BASELINE_RUN" =~ ^[0-9]+$ ]]
+            gh run download "$BASELINE_RUN" -n r21-consolidated-audit -D baseline
+            cmp evidence/dataset-sha256.txt baseline/dataset-sha256.txt
+            ARGS+=(--baseline baseline/mask-report.json)
+          fi
+          python providers/spatial/closure_audit.py evidence/mask-report.json "${ARGS[@]}" --output closure-report.json --require-promotion
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: closure-audit
+          path: |
+            closure-report.json
+            source-run.json
+          if-no-files-found: warn
