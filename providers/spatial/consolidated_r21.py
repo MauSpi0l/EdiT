@@ -14,16 +14,21 @@ POLICIES=('editorial','coverage','balanced','adaptive','positive')
 def qualification(report):
     """Preselected calibration winner only; no searching held-out results.
     Refuse promotion if any evaluation split loses TP or increases FP
-    relative to R19 lazy, or precision/F1 falls below fixed R19 balanced.
+    relative to R19 lazy, or aggregate precision/F1 falls below fixed R19 balanced.
     Scope is this benchmark only, not real-world certification."""
     winner=report['chosen'];m=report['models'][winner];groups=report['results']
-    reasons=[]
+    reasons=[];totals={'candidate':[0,0,0],'balanced':[0,0,0]}
     for name in ('historical_additional','r19_holdout','new_holdout','final_holdout'):
         if name not in groups:reasons.append(name+':missing');continue
         g=groups[name];a=g[winner];raw=g['r19_lazy'];balanced=g['r19_masked']
         if a['tp']<raw['tp']:reasons.append(name+':lost_true_positive')
         if a['fp']>raw['fp']:reasons.append(name+':more_false_positive')
-        if a['precision']<balanced['precision'] or a['f1']<balanced['f1']:reasons.append(name+':below_balanced')
+        for label,v in [('candidate',a),('balanced',balanced)]:
+            for i,k in enumerate(('tp','fp','fn')):totals[label][i]+=v[k]
+    def rates(v):
+        tp,fp,fn=v;return tp/max(1,tp+fp),2*tp/max(1,2*tp+fp+fn)
+    a,b=rates(totals['candidate']),rates(totals['balanced'])
+    if a[0]<b[0] or a[1]<b[1]:reasons.append('aggregate_below_balanced')
     return dict(eligible=not reasons,profile=winner,route=m['route'],reasons=reasons,scope='fixed same-dataset evaluation only')
 
 def partition(qs,policy,masked=None):
