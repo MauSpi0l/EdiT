@@ -57,6 +57,13 @@ def run(exe,root,checkpoint,expected,wide=False,split='regression'):
                 bboxes['fusion_wide']=[q['bbox'] for q in wide_fusion['regions']]
                 layered=fuse_sandwich(native,sam,dict(sam,masks=wide_masks))
                 bboxes['fusion_sandwich_wide']=[q['bbox'] for q in layered['regions']]
+            high=cv.resize(rgb,(rw*2,rh*2),interpolation=cv.INTER_AREA)
+            high_raw=f'P6\n{rw*2} {rh*2}\n255\n'.encode()+high.tobytes()
+            high_ppm=Path(t)/'high.ppm';high_ppm.write_bytes(high_raw)
+            compare=json.loads(subprocess.run([exe,'region-rank-sandwich-ppm',str(high_ppm)],check=True,capture_output=True,text=True,timeout=60).stdout)
+            if compare['input_a_sha256']!=hashlib.sha256(high_raw).hexdigest():raise ValueError('paired raster identity')
+            bboxes['composition_baseline']=[q['bbox'] for q in compare['baseline']]
+            bboxes['composition_sandwich']=[q['bbox'] for q in compare['sandwich']]
             counts={}
             for name,b in bboxes.items():
                 for k in ((1,2,4,8,16,32) if name.endswith('_wide') else (1,2,4,8)):
