@@ -2,18 +2,28 @@
 //! Center-surround and integral image principles (independent implementation).
 use serde::Serialize;
 #[derive(Clone,Debug,Serialize)]
-pub struct Candidate{pub bbox:[f32;4],pub score:f32,pub scale_support:usize,pub contrast:f32,pub source:&'static str}
+pub struct Candidate{pub bbox:[f32;4],pub score:f32,pub scale_support:usize,pub contrast:f32,pub source:&'static str,pub geometry:Option<RegionGeometry>}
+#[derive(Clone,Debug,Serialize)]
+pub struct RegionGeometry{pub support_pixels:usize,pub area_fraction:f64,pub box_fill:f64,pub centroid:[f64;2],pub covariance_px:[[f64;2];2],pub axis_deg:Option<f64>,pub ellipse_area_fraction:f64,pub ellipse_support_ratio:f64,pub perimeter_px:usize,pub frame_contact:bool,pub mean_oklab:[f64;3],pub hue_hist:[f64;12],pub achromatic_fraction:f64}
+fn geometry(indices:&[usize],bbox:[f32;4],pix:&[[f32;3]],w:usize,h:usize)->RegionGeometry{
+ let n=indices.len();let den=n.max(1)as f64;let mut sums=[0f64;5];let mut color=[0.;3];let mut hue=[0.;12];let mut achromatic=0usize;let mut mask=vec![false;w*h];let mut contact=false;
+ for &i in indices{mask[i]=true;let(x,y)=(i%w,i/w);contact|=x==0||y==0||x+1==w||y+1==h;let(a,b)=(x as f64+0.5,y as f64+0.5);sums[0]+=a;sums[1]+=b;sums[2]+=a*a;sums[3]+=a*b;sums[4]+=b*b;let p=pix[i];for k in 0..3{color[k]+=p[k]as f64/den}let c=p[1].hypot(p[2]);if c<0.025{achromatic+=1}else{let bin=((p[2].atan2(p[1]).rem_euclid(std::f32::consts::TAU)/std::f32::consts::TAU*12.)as usize).min(11);hue[bin]+=1./den}}
+ let(x,y)=(sums[0]/den,sums[1]/den);let a=(sums[2]/den-x*x).max(0.);let b=sums[3]/den-x*y;let d=(sums[4]/den-y*y).max(0.);let disc=(a-d).hypot(2.*b);let hi=(a+d+disc)/2.;let lo=((a+d-disc)/2.).max(0.);let ellipse=4.*std::f64::consts::PI*(hi*lo).sqrt();
+ let mut perimeter=0;for &i in indices{let(x,y)=(i%w,i/w);perimeter+=usize::from(x==0||!mask[i-1])+usize::from(x+1==w||!mask[i+1])+usize::from(y==0||!mask[i-w])+usize::from(y+1==h||!mask[i+w]);}
+ RegionGeometry{support_pixels:n,area_fraction:n as f64/(w*h)as f64,box_fill:(n as f64/((bbox[2]as f64*bbox[3]as f64*w as f64*h as f64).max(1.))).clamp(0.,1.),centroid:[x/w as f64,y/h as f64],covariance_px:[[a,b],[b,d]],axis_deg:if hi>1e-8&&disc/hi>0.12{Some((0.5*(2.*b).atan2(a-d)).to_degrees())}else{None},ellipse_area_fraction:ellipse/(w*h)as f64,ellipse_support_ratio:ellipse/den,perimeter_px:perimeter,frame_contact:contact,mean_oklab:color,hue_hist:hue,achromatic_fraction:achromatic as f64/den}
+}
 fn iou(a:[f32;4],b:[f32;4])->f32{let x=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.);let y=((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);let i=x*y;i/(a[2]*a[3]+b[2]*b[3]-i).max(1e-9)}
 fn quantile(v:&[f32],q:f32)->f32{let mut a=v.to_vec();let i=((a.len()-1)as f32*q)as usize;a.select_nth_unstable_by(i,f32::total_cmp);a[i]}
 fn sat(v:&[[f32;3]],w:usize,h:usize)->Vec<[f64;3]>{let mut s=vec![[0.;3];(w+1)*(h+1)];for y in 0..h{let mut row=[0.;3];for x in 0..w{for k in 0..3{row[k]+=v[y*w+x][k]as f64;s[(y+1)*(w+1)+x+1][k]=s[y*(w+1)+x+1][k]+row[k]}}}s}
 fn rect(s:&[[f64;3]],w:usize,x0:usize,y0:usize,x1:usize,y1:usize)->[f32;3]{let t=w+1;let n=((x1-x0)*(y1-y0)).max(1)as f64;std::array::from_fn(|k|((s[y1*t+x1][k]-s[y0*t+x1][k]-s[y1*t+x0][k]+s[y0*t+x0][k])/n)as f32)}
-fn dist(a:[f32;3],b:[f32;3])->f32{((a[0]-b[0]).powi(2)+(a[1]-b[1]).powi(2)+(a[2]-b[2]).powi(2)).sqrt()}
-fn components(map:&[f32],w:usize,h:usize,t:f32)->Vec<([usize;4],usize,f32)>{
+fn dist2(a:[f32;3],b:[f32;3])->f32{let x=a[0]-b[0];let y=a[1]-b[1];let z=a[2]-b[2];x*x+y*y+z*z}
+fn dist(a:[f32;3],b:[f32;3])->f32{dist2(a,b).sqrt()}
+fn components(map:&[f32],w:usize,h:usize,t:f32)->Vec<([usize;4],Vec<usize>,f32)>{
  let n=w*h;let mut seen=vec![false;n];let mut out=vec![];
  for i in 0..n{if seen[i]||map[i]<t{continue}let mut q=vec![i];seen[i]=true;let(mut lo_x,mut lo_y,mut hi_x,mut hi_y)=(w,h,0,0);let mut j=0;let mut sum=0.;
  while j<q.len(){let p=q[j];j+=1;let x=p%w;let y=p/w;lo_x=lo_x.min(x);lo_y=lo_y.min(y);hi_x=hi_x.max(x);hi_y=hi_y.max(y);sum+=map[p];
  for yy in y.saturating_sub(1)..=(y+1).min(h-1){for xx in x.saturating_sub(1)..=(x+1).min(w-1){let k=yy*w+xx;if !seen[k]&&map[k]>=t{seen[k]=true;q.push(k)}}}}
- let bw=hi_x-lo_x+1;let bh=hi_y-lo_y+1;if j>=6&&bw>=3&&bh>=3&&bw*bh<n*95/100{out.push(([lo_x,lo_y,bw,bh],j,sum/j as f32))}
+ let bw=hi_x-lo_x+1;let bh=hi_y-lo_y+1;if j>=6&&bw>=3&&bh>=3&&bw*bh<n*95/100{out.push(([lo_x,lo_y,bw,bh],q,sum/j as f32))}
  }out.sort_by(|a,b|b.2.total_cmp(&a.2));out.truncate(48);out
 }
 pub fn rank(rgb:&[u8],w:usize,h:usize)->Option<Vec<Candidate>>{
@@ -27,37 +37,40 @@ pub fn rank(rgb:&[u8],w:usize,h:usize)->Option<Vec<Candidate>>{
  for y in 0..h{for x in 0..w{if x>=band&&x<w-band&&y>=band&&y<h-band{continue}let p=pix[y*w+x];let k=|v:f32|((v.clamp(0.,0.9999)*8.)as usize).min(7);let i=k(p[0])*64+k(p[1]+0.5)*8+k(p[2]+0.5);bins[i].0+=1;for k in 0..3{bins[i].1[k]+=p[k]as f64}}}
  let mut centers:Vec<_>=bins.into_iter().filter(|v|v.0>0).collect();centers.sort_by_key(|v|std::cmp::Reverse(v.0));centers.truncate(8);
  let centers:Vec<[f32;3]>=centers.into_iter().map(|(n,v)|v.map(|x|(x/n as f64)as f32)).collect();
- let mut background=Vec::with_capacity(n);let mut global=Vec::with_capacity(n);for &p in &pix{background.push(centers.iter().map(|&c|dist(c,p)).fold(f32::INFINITY,f32::min));global.push(dist(mean,p))}
+ let mut background=Vec::with_capacity(n);let mut global=Vec::with_capacity(n);for &p in &pix{background.push(centers.iter().map(|&c|dist2(c,p)).fold(f32::INFINITY,f32::min).sqrt());global.push(dist(mean,p))}
  if background.iter().chain(&global).copied().fold(0.,f32::max)<0.005{return Some(vec![])}
  let p1=quantile(&background,0.95).max(0.02);let p2=quantile(&global,0.95).max(0.02);
  let norm:Vec<_>=background.iter().zip(&global).map(|(b,g)|0.65*(b/p1).min(1.)+0.35*(g/p2).min(1.)).collect();
  let sal_pixels:Vec<_>=norm.iter().map(|&v|[v,0.,0.]).collect();let sal_sat=sat(&sal_pixels,w,h);let total=rect(&sal_sat,w,0,0,w,h)[0]*n as f32;
  let mut all=vec![];
- let mut add=|bbox:[usize;4],count:usize,c:f32,scale:usize,source:&'static str|{
+ let mut add=|bbox:[usize;4],support:Vec<usize>,c:f32,scale:usize,source:&'static str|{
+ let count=support.len();
  let [x,y,bw,bh]=bbox;let area=(bw*bh)as f32/n as f32;if area<0.00015||area>0.95{return}let density=count as f32/(bw*bh)as f32;
  let pad=(bw.min(bh)/5).max(3);let x0=x.saturating_sub(pad);let y0=y.saturating_sub(pad);let x1=(x+bw+pad).min(w);let y1=(y+bh+pad).min(h);
  let inside=rect(&sal_sat,w,x,y,x+bw,y+bh)[0];let outer=rect(&sal_sat,w,x0,y0,x1,y1)[0];let inner_area=(bw*bh)as f32;let outer_area=((x1-x0)*(y1-y0))as f32;
  let ring=(outer*outer_area-inside*inner_area)/(outer_area-inner_area).max(1.);let coverage=inside*inner_area/total.max(1e-6);
  let score=if source=="local_contrast"{0.28*c+0.17*density+0.25*(inside-ring).max(0.)+0.30*coverage}else{0.42*inside+0.28*coverage+0.30*(inside-ring).max(0.)};
- let bbox=[x as f32/w as f32,y as f32/h as f32,bw as f32/w as f32,bh as f32/h as f32];all.push((Candidate{bbox,score,scale_support:1,contrast:c,source},scale));};
+ let bbox=[x as f32/w as f32,y as f32/h as f32,bw as f32/w as f32,bh as f32/h as f32];all.push((Candidate{bbox,score,scale_support:1,contrast:c,source,geometry:None},scale,support));};
  for (k,t) in [0.38,0.52,0.66].into_iter().enumerate(){
- let groups=components(&norm,w,h,t);let mut union=[w,h,0,0];let mut count=0;let mut weight=0.;
- for (b,nc,c) in groups{if nc*125>=n{union[0]=union[0].min(b[0]);union[1]=union[1].min(b[1]);union[2]=union[2].max(b[0]+b[2]);union[3]=union[3].max(b[1]+b[3]);count+=nc;weight+=nc as f32*c;}add(b,nc,c,k,"border_rarity")}
- if count>0{add([union[0],union[1],union[2]-union[0],union[3]-union[1]],count,weight/count as f32,k,"region_union");}}
+ let groups=components(&norm,w,h,t);let mut union=[w,h,0,0];let mut support=vec![];let mut weight=0.;
+ for (b,indices,c) in groups{let nc=indices.len();if nc*125>=n{union[0]=union[0].min(b[0]);union[1]=union[1].min(b[1]);union[2]=union[2].max(b[0]+b[2]);union[3]=union[3].max(b[1]+b[3]);support.extend_from_slice(&indices);weight+=nc as f32*c;}add(b,indices,c,k,"border_rarity")}
+ if !support.is_empty(){let count=support.len();add([union[0],union[1],union[2]-union[0],union[3]-union[1]],support,weight/count as f32,k,"region_union");}}
  for (k,r) in [(m/48).max(2),(m/24).max(3),(m/12).max(4),(m/6).max(6)].into_iter().enumerate(){
  let mut map=vec![0.;n];for y in 0..h{for x in 0..w{let p=pix[y*w+x];let b=rect(&s,w,x.saturating_sub(r),y.saturating_sub(r),(x+r+1).min(w),(y+r+1).min(h));map[y*w+x]=dist(p,b)}}
  let med=quantile(&map,0.5);let deviations:Vec<_>=map.iter().map(|v|(v-med).abs()).collect();let threshold=(med+3.5*quantile(&deviations,0.5).max(0.004)).max(0.025);
  // Use actual component peak, not only the 98th percentile (tiny objects occupy <2%).
- for (b,nc,c) in components(&map,w,h,threshold){let [x,y,bw,bh]=b;let mut peak=0f32;for yy in y..y+bh{for xx in x..x+bw{peak=peak.max(map[yy*w+xx]);}}
- let mut core=[w,h,0,0];let mut core_n=0;for yy in y..y+bh{for xx in x..x+bw{if map[yy*w+xx]>=threshold.max(peak*0.60){core[0]=core[0].min(xx);core[1]=core[1].min(yy);core[2]=core[2].max(xx+1);core[3]=core[3].max(yy+1);core_n+=1;}}}
- if core_n>=6&&core[2]-core[0]>=3&&core[3]-core[1]>=3{add([core[0],core[1],core[2]-core[0],core[3]-core[1]],core_n,(c/threshold/3.).min(1.),k+3,"local_contrast")}else{add(b,nc,(c/threshold/3.).min(1.),k+3,"local_contrast")}
+ for (b,indices,c) in components(&map,w,h,threshold){let peak=indices.iter().map(|&i|map[i]).fold(0.,f32::max);
+ let mut core=[w,h,0,0];let mut selected=vec![];for &i in &indices{if map[i]>=threshold.max(peak*0.60){let(xx,yy)=(i%w,i/w);core[0]=core[0].min(xx);core[1]=core[1].min(yy);core[2]=core[2].max(xx+1);core[3]=core[3].max(yy+1);selected.push(i)}}
+ if selected.len()>=6&&core[2]-core[0]>=3&&core[3]-core[1]>=3{add([core[0],core[1],core[2]-core[0],core[3]-core[1]],selected,(c/threshold/3.).min(1.),k+3,"local_contrast")}else{add(b,indices,(c/threshold/3.).min(1.),k+3,"local_contrast")}
  }}
  all.sort_by(|a,b|b.0.score.total_cmp(&a.0.score));
- let mut kept:Vec<(Candidate,u8)>=vec![];
- for (c,k) in all{if let Some((a,bits))=kept.iter_mut().find(|(a,_)|iou(a.bbox,c.bbox)>=0.55){*bits|=1<<k;a.scale_support=bits.count_ones()as usize;}else{kept.push((c,1<<k));}}
- for (c,_) in &mut kept{c.score=(c.score+0.025*(c.scale_support.saturating_sub(1))as f32).min(1.);}
- kept.sort_by(|a,b|b.0.score.total_cmp(&a.0.score));kept.truncate(8);Some(kept.into_iter().map(|x|x.0).collect())
+ let mut kept:Vec<(Candidate,u8,Vec<usize>)>=vec![];
+ for (c,k,indices) in all{if let Some((a,bits,_))=kept.iter_mut().find(|(a,_,_)|iou(a.bbox,c.bbox)>=0.55){*bits|=1<<k;a.scale_support=bits.count_ones()as usize;}else{kept.push((c,1<<k,indices));}}
+ for (c,_,_) in &mut kept{c.score=(c.score+0.025*(c.scale_support.saturating_sub(1))as f32).min(1.);}
+ kept.sort_by(|a,b|b.0.score.total_cmp(&a.0.score));kept.truncate(8);Some(kept.into_iter().map(|(mut c,_,indices)|{c.geometry=Some(geometry(&indices,c.bbox,&pix,w,h));c}).collect())
 }
 #[cfg(test)]mod tests{use super::*;
  #[test]fn flat_and_small(){let(w,h)=(384,256);let mut a=vec![90;w*h*3];assert!(rank(&a,w,h).unwrap().is_empty());for y in 77..89{for x in 230..242{a[(y*w+x)*3..(y*w+x)*3+3].copy_from_slice(&[230,50,100]);}}let r=rank(&a,w,h).unwrap();assert!(r.iter().any(|p|iou(p.bbox,[230./384.,77./256.,12./384.,12./256.])>=0.5));assert!(r.len()<=8);}
 }
+
+#[cfg(test)]mod geometry_tests{use super::*;#[test]fn holes_are_not_filled_by_extrapolation(){let(w,h)=(20,20);let pix=vec![[0.6,0.1,0.];w*h];let indices:Vec<_>=(4..12).flat_map(|y|(4..12).filter_map(move|x|(!(6..10).contains(&x)||!(6..10).contains(&y)).then_some(y*w+x))).collect();let g=geometry(&indices,[0.2,0.2,0.4,0.4],&pix,w,h);assert_eq!(g.support_pixels,48);assert!((g.area_fraction-0.12).abs()<1e-9);assert!((g.box_fill-0.75).abs()<1e-6);assert_eq!(g.perimeter_px,48);assert_eq!(g.centroid,[0.4,0.4]);assert!(!g.frame_contact);assert!((g.hue_hist[0]-1.).abs()<1e-9);}}

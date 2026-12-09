@@ -222,7 +222,7 @@ pub fn dynamic(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str,
 pub fn composition_frame(r:&Runner,path:&Path,frame:u64)->Result<Value>{
  // Rounded container duration can undercount the last CFR frame by one.
  // The decoder must prove that the boundary frame actually exists; never synthesize one.
- let source=inspect_mode(r,path,false)?;if frame>source.available||frame>=MAX_FRAMES{return Err(err("Composition frame outside source"))}
+ let started=std::time::Instant::now();let source=inspect_mode(r,path,false)?;if frame>source.available||frame>=MAX_FRAMES{return Err(err("Composition frame outside source"))}
  let info=r.probe(Path::new(&source.path),false)?;let video=stream(&info,"video")?;
  if !matches!(video["sample_aspect_ratio"].as_str(),None|Some("1:1"|"0:1"|"N/A"))||video["tags"]["rotate"].as_str().is_some_and(|x|x!="0")||video["side_data_list"].as_array().is_some_and(|a|a.iter().any(|x|x["side_data_type"]=="Display Matrix")){return Err(err("Composition requires square pixels and no display rotation"))}
  let [sw,sh]=source_geometry(r,Path::new(&source.path),false)?;let max=sw.max(sh);if max==0||max>7680{return Err(err("Unsupported composition source dimensions"))}
@@ -231,8 +231,8 @@ pub fn composition_frame(r:&Runner,path:&Path,frame:u64)->Result<Value>{
  r.ff(ss(&["-noautorotate","-i",&source.path,"-map","0:v:0","-an","-sn","-dn","-vf",&filter,"-frames:v","1","-threads","1","-f","rawvideo",&strpath(&raw)?]),None,false)?;
  if fs::metadata(&raw)?.len()!=(rw*rh*3)as u64{return Err(err("Composition frame size mismatch"))}
  let bytes=fs::read(raw)?;r.check()?;if hash(Path::new(&source.path))?!=source.sha256{return Err(err("Composition source changed"))}
- let ranked=region_rank::rank(&bytes,rw,rh).ok_or("Invalid ranking grid")?;
+ let input_ms=started.elapsed().as_secs_f64()*1000.;let timer=std::time::Instant::now();let ranked=region_rank::rank(&bytes,rw,rh).ok_or("Invalid ranking grid")?;let rank_ms=timer.elapsed().as_secs_f64()*1000.;let atlas_timer=std::time::Instant::now();
  let mut low=vec![0u8;w*h*3];for y in 0..h{for x in 0..w{for k in 0..3{let i=((y*2)*rw+x*2)*3+k;low[(y*w+x)*3+k]=((bytes[i]as u16+bytes[i+3]as u16+bytes[i+rw*3]as u16+bytes[i+rw*3+3]as u16+2)/4)as u8;}}}
  let detail=spatial_evidence::detailed(&low,w,h).ok_or("Invalid composition grid")?;
- Ok(json!({"schema":2,"source_sha256":source.sha256,"frame":frame,"clock":"CFR30 analysis, not source PTS","grid":[w,h],"ranking_grid":[rw,rh],"ranked_regions":ranked,"ranking_scope":"approximate BT709 linear opponent contrast; not identity or calibrated confidence","analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"hierarchy":detail.hierarchy,"atlas":detail.atlas,"scope":"RGB code-value evidence, not semantic object segmentation"}))
+ Ok(json!({"schema":2,"source_sha256":source.sha256,"frame":frame,"clock":"CFR30 analysis, not source PTS","grid":[w,h],"ranking_grid":[rw,rh],"ranked_regions":ranked,"timings_ms":{"input_verify_decode":input_ms,"rank":rank_ms,"atlas":atlas_timer.elapsed().as_secs_f64()*1000.},"region_geometry_scope":"exact threshold support on analysis raster; covariance ellipse is extrapolation, not silhouette or identity","ranking_scope":"approximate BT709 linear opponent contrast; not identity or calibrated confidence","analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"hierarchy":detail.hierarchy,"atlas":detail.atlas,"scope":"RGB code-value evidence, not semantic object segmentation"}))
 }
