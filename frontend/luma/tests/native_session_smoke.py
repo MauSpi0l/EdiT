@@ -41,6 +41,7 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     assert composition['hierarchy']['regions']==[] and composition['hierarchy']['quiet_rectangles'][0]==[0.0,0.0,1.0,1.0],composition
     assert len(composition['atlas']['evidence'])==15 and any(x['id']=='semantic' and x['state']=='not_observed' for x in composition['atlas']['evidence']),composition
     assert composition['atlas']['shapes']==[] and composition['atlas']['occupied_box_union']==0,composition
+    assert composition['atlas']['version']==2 and composition['atlas']['area_grid']==[0.0]*9 and composition['atlas']['contrast_area_grid']==[0.0]*9,composition
     page.locator('#compositionScale').select_option('0');expect(page.locator('#compositionStamp')).to_contain_text('frame 0')
     assert json.loads(cmd('edit-status',journal))['revision']==0
     page.screenshot(path=str(root/'preview/native-composition.png'))
