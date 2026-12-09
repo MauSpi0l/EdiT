@@ -1,0 +1,70 @@
+"""Verified low raster transport from Rust to external spatial providers.
+One native decode, no provider-side FFmpeg. File is temporary, exact range
+identity is checked before the provider may consume pixels.
+"""
+import hashlib,json,subprocess,tempfile,time
+from pathlib import Path
+import numpy as np
+from regions import primary
+from selective_r17 import select
+
+def verify_bundle(report,raw,frames):
+    meta=report.get('shared_raster',{})
+    if meta.get('format')!='rgb24-packed-low-v1' or not 1<=len(raw)<=32*192*192*3 or meta.get('bytes')!=len(raw) or hashlib.sha256(raw).hexdigest()!=meta.get('sha256'):raise ValueError('shared bundle identity')
+    if not 1<=len(frames)<=32 or any(type(v)!=int or v<0 for v in frames) or any(a>=b for a,b in zip(frames,frames[1:])):raise ValueError('frame request')
+    rr=report['frames']
+    if [v['frame'] for v in rr]!=frames or report['decoded_frames']!=len(frames):raise ValueError('frame sequence')
+    ranges={};out=[];grid=None
+    for r in rr:
+        w,h=r['grid'];offset=r['shared_offset'];length=r['shared_length']
+        if grid is None:grid=[w,h]
+        if r['grid']!=grid or not 3<=min(w,h) or max(w,h)>192 or type(offset)!=int or type(length)!=int or length!=w*h*3 or not 0<=offset<=len(raw)-length:raise ValueError('plane range')
+        if r['source_sha256']!=report['source_sha256'] or r['rank_mode']!='sandwich_r13':raise ValueError('source or rank identity')
+        key=(offset,length)
+        if key in ranges:
+            if r.get('reused_from_frame')!=ranges[key]:raise ValueError('reuse provenance')
+        else:
+            if 'reused_from_frame' in r:raise ValueError('unexpected reuse')
+            ranges[key]=r['frame']
+        data=memoryview(raw)[offset:offset+length]
+        if hashlib.sha256(data).hexdigest()!=r['analysis_raster_sha256']:raise ValueError('plane digest')
+        out.append((r,np.frombuffer(data,np.uint8).reshape(h,w,3)))
+    end=0
+    for offset,length in sorted(ranges):
+        if offset!=end:raise ValueError('plane overlap or gap')
+        end+=length
+    if end!=len(raw) or len(ranges)!=meta['unique_planes'] or len(frames)-len(ranges)!=report['analysis_cache_hits']:raise ValueError('plane accounting')
+    return out
+
+def load_shared(exe,source,frames):
+    with tempfile.TemporaryDirectory() as t:
+        p=Path(t)/'planes.rgb'
+        start=time.perf_counter()
+        report=json.loads(subprocess.run([str(exe),'aesthetic-composition-shared',str(source),str(p),*map(str,frames)],capture_output=True,text=True,check=True,timeout=180).stdout)
+        with p.open('rb') as f:raw=f.read(32*192*192*3+1)
+        verified=verify_bundle(report,raw,frames)
+        return report,verified,(time.perf_counter()-start)*1000
+
+def compose(exe,source,frames,nano=None,tiny=None,intent=None,recovery=False):
+    report,planes,ms=load_shared(exe,source,frames)
+    memo={};out=[]
+    for r,rgb in planes:
+        key=(r['shared_offset'],r['shared_length'])
+        hit=key in memo
+        if not hit:
+            classic=primary(rgb)['proposals']
+            memo[key]=select(rgb,r['ranked_regions'],classic,nano,tiny,intent,recovery)
+        out.append(dict(frame=r['frame'],reused_exact=hit,**memo[key]))
+    return dict(schema=1,source_sha256=report['source_sha256'],shared_input_ms=ms,decoded_frames=report['decoded_frames'],unique_planes=report['shared_raster']['unique_planes'],frames=out,applied=False,scope='single native CFR30 decode, rank evidence; not source PTS or final masks')
+
+if __name__=='__main__':
+    import argparse
+    from yolox_provider import Detector
+    p=argparse.ArgumentParser();p.add_argument('--exe',type=Path,required=True);p.add_argument('--source',type=Path,required=True);p.add_argument('--frames',type=int,nargs='+',required=True);p.add_argument('--nano',type=Path);p.add_argument('--nano-sha');p.add_argument('--tiny',type=Path);p.add_argument('--tiny-sha');p.add_argument('--recovery',action='store_true');p.add_argument('--class-id',type=int);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
+    for m,d in ((a.nano,a.nano_sha),(a.tiny,a.tiny_sha)):
+        if bool(m)!=bool(d):raise ValueError('model hash required')
+    n=Detector(a.nano,a.nano_sha,'nano') if a.nano else None
+    t=Detector(a.tiny,a.tiny_sha,'tiny') if a.tiny else None
+    intent={'class_id':a.class_id} if a.class_id is not None else None
+    r=compose(a.exe.resolve(),a.source,a.frames,n,t,intent,a.recovery)
+    with a.output.open('x',encoding='utf8') as f:json.dump(r,f,indent=2,allow_nan=False,default=lambda v:v.item() if isinstance(v,np.generic) else (_ for _ in ()).throw(TypeError(type(v).__name__)))
