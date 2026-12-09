@@ -168,3 +168,39 @@ def grouped_calibration(rows):
         estimates.append(dict(group=r['group'],probability=p,calibration_examples=n,hit=r['hit']))
     brier=sum((r['probability']-r['hit'])**2 for r in estimates)/len(estimates)
     return dict(scope='source-held-out region hit calibration; dependent variants, not personalized preference',brier=brier,rows=estimates)
+
+def segment_targeted(rgb,selection,model):
+    """One SAM embedding and one retained mask per specific prompt.
+    Mask provenance is not reconstructed via a later maximum-IoU guess."""
+    import hashlib
+    from learned_provider import torch_cpu
+    from sam2.sam2_image_predictor import SAM2ImagePredictor
+    torch=torch_cpu()
+    h,w=rgb.shape[:2]
+    if not 16<=min(w,h) or max(w,h)>192:raise ValueError('mask raster')
+    prompts=selection['regions'][:8];result=[]
+    if not prompts:return dict(masks=[],image_embeddings=0)
+    pred=SAM2ImagePredictor(model)
+    with torch.inference_mode():
+        pred.set_image(np.array(rgb,copy=True,order='C'))
+        for j,q in enumerate(prompts):
+            b=q['bbox']
+            if not valid_box(b):raise ValueError('prompt bounds')
+            x,y,bw,bh=b
+            box=np.array([x*w,y*h,min(w-1,(x+bw)*w),min(h-1,(y+bh)*h)],np.float32)
+            masks,scores,logits=pred.predict(box=box,multimask_output=True)
+            choices=[]
+            for m,p,l in zip(masks,scores,logits):
+                m=np.asarray(m,dtype=bool);p=float(p)
+                if m.shape!=(h,w) or not 0<m.sum()<m.size or not math.isfinite(p) or not .0<=p<=1.:continue
+                a,bw0,c,d=cv.boundingRect(np.uint8(m));bb=[a/w,bw0/h,c/w,d/h]
+                overlap=iou(bb,b)
+                stability=float(np.count_nonzero(l>1.)/max(1,np.count_nonzero(l>-1.)))
+                if p<.80 or stability<.90 or overlap<.5:continue
+                choices.append((p*stability*overlap,m,bb,p,stability,overlap))
+            if not choices:continue
+            _,m,bb,p,stability,overlap=max(choices,key=lambda v:v[0])
+            ok,png=cv.imencode('.png',np.uint8(m)*255)
+            if not ok:raise ValueError('mask encoding')
+            result.append(dict(prompt=j,prompt_bbox=b,bbox=bb,mask_png_hex=png.tobytes().hex(),mask_sha256=hashlib.sha256(png.tobytes()).hexdigest(),area=int(m.sum()),predicted_iou=p,stability=stability,box_iou=overlap))
+    return dict(masks=result,image_embeddings=1,scope='one selected mask per prompt; no identity or calibrated quality claim')
