@@ -45,3 +45,36 @@ def proposals(rgb):
 def primary(rgb):
     r=proposals(rgb)
     return dict(state='candidate' if r else 'insufficient',region=r[0] if r else None,proposals=r,scope='heuristic single dominant region; not calibrated identity')
+
+# User-confirmed seeds: foreground/background evidence is not an automatic prediction.
+def guided_mask(rgb,positive,negative):
+    h,w=rgb.shape[:2]
+    if rgb.dtype!=np.uint8 or rgb.shape!=(h,w,3) or not 16<=min(w,h) or max(w,h)>192: raise ValueError('guided raster budget')
+    if not 1<=len(positive)<=16 or not 1<=len(negative)<=16:raise ValueError('seed budget')
+    def points(seq):
+        q=np.asarray(seq,dtype=np.float64)
+        if q.shape!=(len(seq),2) or not np.isfinite(q).all() or (q<0).any() or (q[:,0]>=w).any() or (q[:,1]>=h).any():raise ValueError('seed outside raster')
+        return np.floor(q).astype(np.int32)
+    p,n=points(positive),points(negative)
+    if np.min(np.linalg.norm(p[:,None]-n[None,:],axis=2))<=6:raise ValueError('conflicting seeds')
+    if float(np.max(np.std(rgb.astype(np.float32),axis=(0,1))))<2:return dict(state='insufficient',polygon=None)
+    lab=cv.cvtColor(rgb,cv.COLOR_RGB2LAB).astype(np.float32)
+    def dist(q):return np.min(np.linalg.norm(lab[:,:,None]-lab[q[:,1],q[:,0]][None,None],axis=3),axis=2)
+    mask=np.where(dist(p)<dist(n),cv.GC_PR_FGD,cv.GC_PR_BGD).astype(np.uint8)
+    for x,y in p:cv.circle(mask,(int(x),int(y)),2,cv.GC_FGD,-1)
+    for x,y in n:cv.circle(mask,(int(x),int(y)),2,cv.GC_BGD,-1)
+    if min(np.count_nonzero((mask==0)|(mask==2)),np.count_nonzero((mask==1)|(mask==3)))<5:return dict(state='insufficient',polygon=None)
+    cv.grabCut(cv.cvtColor(rgb,cv.COLOR_RGB2BGR),mask,None,np.zeros((1,65),np.float64),np.zeros((1,65),np.float64),3,cv.GC_INIT_WITH_MASK)
+    fg=np.uint8((mask==cv.GC_FGD)|(mask==cv.GC_PR_FGD));num,labels,stats,_=cv.connectedComponentsWithStats(fg)
+    ids={int(labels[y,x]) for x,y in p}
+    if len(ids)!=1 or 0 in ids:return dict(state='ambiguous_components',polygon=None)
+    selected=np.uint8(labels==next(iter(ids)))
+    if any(selected[y,x] for x,y in n):return dict(state='seed_conflict',polygon=None)
+    cs,_=cv.findContours(selected,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE);c=max(cs,key=cv.contourArea)
+    per=cv.arcLength(c,True);poly=cv.approxPolyDP(c,max(.75,.012*per),True)
+    if not 3<=len(poly)<=64:return dict(state='complex_contour',polygon=None)
+    filled=np.zeros_like(selected);cv.fillPoly(filled,[poly],1)
+    agreement=np.count_nonzero(filled&selected)/max(1,np.count_nonzero(filled|selected))
+    if agreement<.90 or any(not filled[y,x] for x,y in p) or any(filled[y,x] for x,y in n):return dict(state='polygon_loss',polygon=None,agreement=agreement)
+    x,y,bw,bh=cv.boundingRect(c)
+    return dict(state='mask_candidate',polygon=(poly[:,0]/[w,h]).tolist(),bbox=[x/w,y/h,bw/w,bh/h],area_fraction=float(selected.mean()),polygon_agreement=agreement,scope='user-guided, requires preview; normalized raster coordinates')

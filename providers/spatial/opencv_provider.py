@@ -9,7 +9,7 @@ from pathlib import Path
 import cv2 as cv
 import numpy as np
 from features import classify, evaluate_pair
-from regions import primary
+from regions import primary, guided_mask
 
 cv.setNumThreads(1)
 cv.setRNGSeed(7)
@@ -77,7 +77,7 @@ def self_test():
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
-    p.add_argument("mode",choices=["self-test","composition","track","atlas","recover","dominant"])
+    p.add_argument("mode",choices=["self-test","composition","track","atlas","recover","dominant","guided-mask"])
     p.add_argument("--anchor",type=Path);p.add_argument("--a",type=Path);p.add_argument("--b",type=Path);p.add_argument("--points",type=Path);p.add_argument("--output",type=Path)
     args=p.parse_args()
     if args.mode=="self-test": result=self_test()
@@ -87,6 +87,10 @@ if __name__=="__main__":
         if args.mode=="composition": result.update(contours(a))
         elif args.mode=="atlas": result.update(classify(a))
         elif args.mode=="dominant": result.update(primary(a))
+        elif args.mode=="guided-mask":
+            if args.points.stat().st_size>4096: raise ValueError("Seed budget")
+            seeds=json.loads(args.points.read_text(encoding="utf-8"))
+            result.update(guided_mask(a,seeds["positive"],seeds["negative"]))
         elif args.mode=="recover":
             b,hb=read_ppm(args.b);anchor,hc=read_ppm(args.anchor)
             if args.points.stat().st_size>8192: raise ValueError("Recovery configuration budget")
