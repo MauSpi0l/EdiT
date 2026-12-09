@@ -12,8 +12,8 @@ class TestConsolidation(unittest.TestCase):
         self.assertEqual(len(partition(q,'coverage')[0]),3)
         self.assertEqual(len(partition(q,'balanced',[dict(semantic_score=.1)]*3)[0]),0)
     def test_gate(self):
-        base=dict(tp=20,fp=8,precision=20/28,f1=.8)
-        good=dict(tp=20,fp=2,precision=20/22,f1=.9)
+        base=dict(tp=20,fp=8,fn=0,precision=20/28,f1=.8)
+        good=dict(tp=20,fp=2,fn=0,precision=20/22,f1=.9)
         groups={k:dict(r19_lazy=base,r19_masked=good,winner=good) for k in ('historical_additional','r19_holdout','new_holdout','final_holdout')}
         r=dict(chosen='winner',models=dict(winner=dict(route='low')),results=groups)
         self.assertTrue(qualification(r)['eligible'])
