@@ -94,7 +94,12 @@ pub fn compare(a:&Composition,b:&Composition)->Differences{
 #[cfg(test)]mod composition_tests{use super::*;
  fn block(x0:usize,y0:usize,color:[u8;3])->Vec<u8>{let mut v=vec![20;32*24*3];for y in y0..y0+6{for x in x0..x0+6{v[(y*32+x)*3..(y*32+x)*3+3].copy_from_slice(&color)}}v}
  #[test]fn flat_is_not_subject(){let a=composition(&vec![100;32*24*3],32,24).unwrap();assert_eq!(a.descriptor.evidence,0.);assert!(a.regions.is_empty());assert!(a.descriptor.quiet.iter().all(|x|*x==1.));}
- #[test]fn same_mean_different_palette(){let a=composition(&block(2,8,[255,0,0]),32,24).unwrap();let b=composition(&block(2,8,[0,0,255]),32,24).unwrap();assert!(compare(&a.descriptor,&b.descriptor).palette>0.02);assert_eq!(compare(&a.descriptor,&a.descriptor).total,0.);}
+ #[test]fn different_palette(){let a=composition(&block(2,8,[255,0,0]),32,24).unwrap();let b=composition(&block(2,8,[0,0,255]),32,24).unwrap();assert!(compare(&a.descriptor,&b.descriptor).palette>0.02);assert_eq!(compare(&a.descriptor,&a.descriptor).total,0.);}
  #[test]fn layout_and_regions(){let a=composition(&block(2,8,[255;3]),32,24).unwrap();let b=composition(&block(24,8,[255;3]),32,24).unwrap();assert!(a.descriptor.centroid[0]<b.descriptor.centroid[0]);assert!(compare(&a.descriptor,&b.descriptor).layout>0.01);assert!(!a.regions.is_empty());assert!(a.regions[0].bbox[0]<0.2);}
  #[test]fn bounds_and_normalization(){assert!(composition(&[0;9],2,2).is_none());let a=composition(&block(2,8,[255;3]),32,24).unwrap();assert!((a.descriptor.palette.iter().sum::<f32>()-1.).abs()<1e-4);assert!((a.descriptor.attention.iter().sum::<f32>()-1.).abs()<1e-4);assert!(a.regions.iter().all(|r|r.bbox[0]+r.bbox[2]<=1.00001&&r.bbox[1]+r.bbox[3]<=1.00001));}
+}
+
+#[cfg(test)]mod layout_tests{use super::*;
+ #[test]fn directional_texture(){let (w,h)=(24,24);let stripes=|vertical:bool|{let mut a=vec![0;w*h*3];for y in 0..h{for x in 0..w{let k=if vertical{x}else{y};a[(y*w+x)*3..(y*w+x)*3+3].fill(if k/4%2==0{20}else{230});}}composition(&a,w,h).unwrap().descriptor};let a=stripes(true);let b=stripes(false);assert!(a.orientation[0]>0.99&&b.orientation[2]>0.99);assert!(compare(&a,&b).texture>0.5);}
+ #[test]fn mirror_and_quiet(){let(w,h)=(24,24);let mut a=vec![20;w*h*3];for y in 8..16{for x in 8..16{a[(y*w+x)*3..(y*w+x)*3+3].fill(180);}}let c=composition(&a,w,h).unwrap().descriptor;assert!(c.mirror_similarity.iter().all(|x|*x>0.999));assert!(c.quiet[0]>c.quiet[4]);}
 }

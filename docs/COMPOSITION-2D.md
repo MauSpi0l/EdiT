@@ -17,3 +17,6 @@ Saliency evaluation metrics: https://arxiv.org/abs/1604.03605 — informs future
 
 ## Gates
 Synthetic flat, palette, layout, region bounds and normalization tests; real-media reference montage regression; deterministic reports; profiling and external annotated corpus remain required. No claim of complete real-world aesthetic understanding. Appearance learning is a separate stage and is not modified here.
+
+## Frame inspection
+`douno-studio aesthetic-composition SOURCE FRAME` emits the descriptor and up to eight contrast regions at a 192px analysis side, source-raster aspect, CFR30 frame selection. Rejects non-square pixels, display rotation and out-of-range frames. The reference montage continues to use its bounded 32x18 grid. Real-media acceptance checks known black/white frames, boundary continuity and invalid frame rejection. Additional synthetic tests check directional texture, symmetry and quiet zones.

@@ -216,3 +216,19 @@ pub fn dynamic(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str,
 }
 
 #[cfg(test)]mod burst_tests{use super::*;#[test]fn style_and_min_spacing(){let p=semantic::profile("music_video").unwrap();let pulses=vec![semantic::Pulse{sample:30*SPF,strength:1.,recurrence:1.,trough_before:true,interval_samples:Some(24000)},semantic::Pulse{sample:31*SPF,strength:1.,recurrence:1.,trough_before:true,interval_samples:Some(24000)}];let(c,spans,added)=expand_bursts(&[0,60],&[0,60],&pulses,p,1.);assert_eq!(c,vec![0,30,60]);assert_eq!(spans,vec![(0,30),(30,60)]);assert_eq!(added,vec![30]);assert_eq!(expand_bursts(&[0,60],&[0,60],&pulses,p,0.).0,vec![0,60]);}}
+
+/// Inspect one normalized source frame on the existing CFR30 analysis clock.
+/// Preserve source raster aspect for directional evidence; no display rotation/SAR inference.
+pub fn composition_frame(r:&Runner,path:&Path,frame:u64)->Result<Value>{
+ let source=inspect_mode(r,path,false)?;if frame>=source.available{return Err(err("Composition frame outside source"))}
+ let info=r.probe(Path::new(&source.path),false)?;let video=stream(&info,"video")?;
+ if !matches!(video["sample_aspect_ratio"].as_str(),None|Some("1:1"|"0:1"|"N/A"))||video["tags"]["rotate"].as_str().is_some_and(|x|x!="0")||video["side_data_list"].as_array().is_some_and(|a|a.iter().any(|x|x["side_data_type"]=="Display Matrix")){return Err(err("Composition requires square pixels and no display rotation"))}
+ let [sw,sh]=source_geometry(r,Path::new(&source.path),false)?;let max=sw.max(sh);if max==0||max>7680{return Err(err("Unsupported composition source dimensions"))}
+ let w=(sw*192/max).max(3);let h=(sh*192/max).max(3);let filter=format!("fps=30,select=eq(n\\,{frame}),scale={w}:{h}:flags=area,format=rgb24");
+ let temp=Temp::new(&env::temp_dir())?;let raw=temp.0.join("composition.rgb");
+ r.ff(ss(&["-noautorotate","-i",&source.path,"-map","0:v:0","-an","-sn","-dn","-vf",&filter,"-frames:v","1","-threads","1","-f","rawvideo",&strpath(&raw)?]),None,false)?;
+ if fs::metadata(&raw)?.len()!=(w*h*3)as u64{return Err(err("Composition frame size mismatch"))}
+ let bytes=fs::read(raw)?;r.check()?;if hash(Path::new(&source.path))?!=source.sha256{return Err(err("Composition source changed"))}
+ let a=spatial_evidence::composition(&bytes,w,h).ok_or("Invalid composition grid")?;
+ Ok(json!({"schema":1,"source_sha256":source.sha256,"frame":frame,"clock":"CFR30 analysis, not source PTS","grid":[w,h],"analysis":a,"scope":"RGB code-value evidence, not semantic object segmentation"}))
+}

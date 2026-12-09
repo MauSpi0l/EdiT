@@ -305,6 +305,12 @@ fn aesthetic_montage_roundtrip(){
  for (color,path) in [("black",&black),("white",&white)]{r.ff(args(&["-f","lavfi","-i",&format!("color={color}:s=160x90:r=30:d=1"),"-c:v","libx264","-threads","1","-pix_fmt","yuv420p",path.to_str().unwrap()]),None,false).unwrap();}
  let (p,report)=aesthetic::plan(&r,&reference,&[white.clone(),black.clone()],"","music_video").unwrap();
  assert_eq!(validate(&p).unwrap(),60);assert_eq!(p.shots.len(),2);assert_eq!(p.shots[0].sha256,hash(&black).unwrap());assert_eq!(p.shots[1].sha256,hash(&white).unwrap());assert_eq!(report["reference"]["cut_frames"],json!([0,30,60]));
+ let black_frame=aesthetic::composition_frame(&r,&reference,0).unwrap();let white_frame=aesthetic::composition_frame(&r,&reference,30).unwrap();
+ assert_eq!(black_frame["grid"],json!([192,108]));assert_eq!(black_frame["analysis"]["regions"],json!([]));assert_eq!(white_frame["analysis"]["regions"],json!([]));
+ assert!(white_frame["analysis"]["descriptor"]["luma_mean"].as_f64().unwrap()-black_frame["analysis"]["descriptor"]["luma_mean"].as_f64().unwrap()>0.8);
+ assert!(aesthetic::composition_frame(&r,&reference,60).is_err());assert!(report["matches"][1]["boundary_continuity"].is_object());
+ println!("COMPOSITION_2D_ACCEPTANCE {}",json!({"frame_grid":black_frame["grid"],"flat_regions_rejected":true,"reference_boundary":report["matches"][1]["boundary_continuity"],"out_of_range_rejected":true}));
+
  let (q,again)=aesthetic::plan(&r,&reference,&[white,black.clone()],"","music_video").unwrap();assert_eq!(p,q);assert_eq!(report,again);
  assert!(aesthetic::plan(&r,&reference,&[black],"","music_video").is_err());
  println!("AESTHETIC_MONTAGE_ACCEPTANCE {}",report);
