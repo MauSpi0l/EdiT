@@ -1,0 +1,58 @@
+"""Local, optional composition 2D provider. JSON-only output, no journal mutation.
+Canonical P6 input, bounded sequence, verified model bytes, single warm detector.
+"""
+import argparse,hashlib,json,subprocess,tempfile
+from pathlib import Path
+import numpy as np,cv2 as cv
+from yolox_provider import Detector,sha
+from semantic_sandwich import choose,check,segment,TemporalVerifier
+from regions import primary
+
+def read_ppm(path):
+    if path.stat().st_size>120000:raise ValueError('PPM budget')
+    data=path.read_bytes();p=data.split(b'\n',3)
+    if len(p)!=4 or p[0]!=b'P6' or p[2]!=b'255':raise ValueError('canonical P6 required')
+    w,h=map(int,p[1].split())
+    if not 16<=min(w,h) or max(w,h)>192 or len(p[3])!=w*h*3:raise ValueError('grid')
+    return np.frombuffer(p[3],np.uint8).reshape(h,w,3)
+def run(exe,paths,detector=None,target=None,checkpoint=None,model=None):
+    if not 1<=len(paths)<=24:raise ValueError('frame budget')
+    verifier=TemporalVerifier();rows=[];memo={}
+    stream=hashlib.sha256(b'ordered-ppm-sequence'+b''.join(bytes.fromhex(sha(p)) for p in paths)).hexdigest()
+    with tempfile.TemporaryDirectory() as t:
+        p=Path(t)/'high.ppm'
+        for frame,path in enumerate(paths):
+            low=read_ppm(path);h,w=low.shape[:2];digest=hashlib.sha256(low.tobytes()).hexdigest()
+            key=(digest,w,h)
+            hit=key in memo
+            if hit:
+                layers=memo[key]
+            else:
+                high=np.repeat(np.repeat(low,2,axis=0),2,axis=1)
+                raw=f'P6\n{2*w} {2*h}\n255\n'.encode()+high.tobytes();p.write_bytes(raw)
+                n=json.loads(subprocess.run([str(exe),'region-rank-sandwich-ppm',str(p)],capture_output=True,text=True,check=True,timeout=60).stdout)
+                if n['input_a_sha256']!=hashlib.sha256(raw).hexdigest():raise ValueError('native raster mismatch')
+                classic=primary(low)['proposals']
+                d=detector.detect(low,digest) if detector else None
+                if d:check(d,digest,[w,h])
+                selection=choose(n['sandwich'],classic,d['regions'] if d else None,target)
+                masks=segment(low,selection,checkpoint,model) if model else None
+                layers=dict(native=n['sandwich'],classical=classic,semantic=d,selection=selection,segmentation=masks)
+                # Bounded exact-pixel cache: only two recent complete layer results.
+                if len(memo)>=2:memo.pop(next(iter(memo)))
+                memo[key]=layers
+            box=layers['selection']['primary']['bbox'] if layers['selection']['primary'] else None
+            temporal=verifier.step(low,frame,stream,box)
+            rows.append(dict(frame=frame,pixel_sha256=digest,grid=[w,h],exact_cache_hit=hit,temporal=temporal,**layers))
+    return dict(schema=1,provider='semantic_sandwich_r14',target_class=target,stream_sha256=stream,frames=rows,applied=False,scope='ordered still rasters, not media PTS certificate; source-resolution detail not reconstructed')
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('--exe',type=Path,required=True);p.add_argument('--model',type=Path);p.add_argument('--model-sha');p.add_argument('--variant',choices=['nano','tiny'],default='nano');p.add_argument('--target-class',type=int);p.add_argument('--sam',type=Path);p.add_argument('--sam-sha');p.add_argument('--output',type=Path,required=True);p.add_argument('frames',type=Path,nargs='+');a=p.parse_args()
+    if bool(a.model)!=bool(a.model_sha) or bool(a.sam)!=bool(a.sam_sha):raise ValueError('model hash required')
+    detector=Detector(a.model,a.model_sha,a.variant) if a.model else None
+    model=None
+    if a.sam:
+        if sha(a.sam)!=a.sam_sha:raise ValueError('SAM identity')
+        from learned_provider import sam_model
+        model=sam_model(a.sam)
+    r=run(a.exe.resolve(),a.frames,detector,a.target_class,a.sam,model)
+    with a.output.open('x',encoding='utf8') as f:json.dump(r,f,indent=2,allow_nan=False)
