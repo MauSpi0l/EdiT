@@ -124,6 +124,15 @@ pub(crate) fn assign(a:&[Vec<f64>])->Vec<usize>{
 /// Connected components of feasible associations are independent because
 /// all unmatched columns have identical cost. Solve each component once.
 /// Exact objective, tie ordering may differ from dense Hungarian.
+/// Exact lower-bound certificate: the sum of row minima is attainable
+/// if all unique real minima have distinct columns. Unmatched is private.
+fn certified_rows(a:&[Vec<f64>],m:usize)->Option<Vec<usize>>{
+ let mut used=vec![false;m];let mut out=Vec::with_capacity(a.len());
+ for row in a{let mut best=UNMATCHED;let mut j=m;let mut tied=false;
+ for(k,&v)in row[..m].iter().enumerate(){if v<best{best=v;j=k;tied=false}else if v==best&&j<m{tied=true}}
+ if tied{return None}if j<m{if used[j]{return None}used[j]=true;}out.push(j);
+ }Some(out)
+}
 fn sparse_assign(a:&[Vec<f64>],m:usize)->Vec<usize>{
  let n=a.len();let mut out=vec![m;n];let mut seen=vec![false;n];let mut seen_col=vec![false;m];
  let mut adj=vec![vec![];m];let mut by_row=vec![vec![];n];
@@ -164,10 +173,10 @@ fn observe_flow(t:&mut Track,d:&Detection,f:u64)->Observation{
  Observation{id:t.id,class_id:t.class_id,bbox:None,prediction:Some(d.bbox),detection_index:None,state:"flow_supported",confidence:None,appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None}
 }
 /// Experimental track-centric policies. Historical run remains unchanged.
-#[derive(Clone,Copy,PartialEq,Eq)]pub enum Policy{Baseline,Capacity,Cooperate,Protected,Direction,ActiveFirst,AgeWeighted,Conservative}
+#[derive(Clone,Copy,PartialEq,Eq)]pub enum Policy{Baseline,Capacity,Cooperate,Protected,Direction,ActiveFirst,AgeWeighted,Conservative,TemporalSandwich,LocalSandwich,GlobalSandwich}
 pub fn run(req:&Request)->Result<Report,String>{run_policy(req,Policy::Baseline)}
 pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
- let protected=matches!(policy,Policy::Protected|Policy::Direction);let staged=matches!(policy,Policy::ActiveFirst|Policy::Conservative);let cooperative=policy==Policy::Cooperate||protected||staged||policy==Policy::AgeWeighted;let expanded=policy!=Policy::Baseline;
+ let sandwich=matches!(policy,Policy::TemporalSandwich|Policy::LocalSandwich|Policy::GlobalSandwich);let protected=matches!(policy,Policy::Protected|Policy::Direction);let staged=matches!(policy,Policy::ActiveFirst|Policy::Conservative|Policy::TemporalSandwich|Policy::LocalSandwich);let cooperative=policy==Policy::Cooperate||protected||staged||policy==Policy::AgeWeighted||sandwich;let expanded=policy!=Policy::Baseline;
  if req.source_sha256.len()!=64||!req.source_sha256.bytes().all(|c|c.is_ascii_hexdigit())||req.frames.is_empty()||req.frames.len()>600{return Err("source/frame budget".into())}
  let mut tracks=Vec::<Track>::new();let mut next=1u64;let mut previous=None;let mut out=vec![];
  for f in &req.frames{
@@ -211,14 +220,24 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  if n>1e-5{(c+0.12*(1.-((u[0]*v[0]+u[1]*v[1])/n).clamp(-1.,1.))*0.5).min(UNMATCHED-1e-8)}else{c}
  }else{c};
  let c=if policy==Policy::AgeWeighted&&c<UNMATCHED{(c+0.025*(f.frame-t.last-1).min(8)as f64+if t.hits<2{0.035}else{0.}).min(UNMATCHED-1e-8)}else{c};edges+=1;if c==BAD{pruned+=1}row.push(c);hs.push(h)}row.extend(std::iter::repeat(UNMATCHED).take(ti.len()));matrix.push(row);hypotheses.push(hs)}
- let solution=if cooperative{sparse_assign(&matrix,di.len())}else{assign(&matrix)};
+ let solution=if sandwich{certified_rows(&matrix,di.len()).unwrap_or_else(||sparse_assign(&matrix,di.len()))}else if cooperative{sparse_assign(&matrix,di.len())}else{assign(&matrix)};
  // Resolve ambiguous pairs before mutating any track or assignment.
  if !req.geometry_only&&!cooperative{for (r,&c) in solution.iter().enumerate(){if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;for(k,&v)in matrix[r][..di.len()].iter().enumerate(){if v<UNMATCHED{blocked[di[k]]=true}}}}}
  for (r,c) in solution.into_iter().enumerate(){
  if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}
  let(i,j)=(ti[r],di[c]);
  if blocked[j]{continue}
- if cooperative&&!req.geometry_only&&(tracks[i].anchor.is_some()||policy==Policy::Conservative){let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;blocked[j]=true;continue}}
+ if cooperative&&!req.geometry_only&&(tracks[i].anchor.is_some()||policy==Policy::Conservative||sandwich){
+ let score=matrix[r][c];
+ // Age/hit continuity supplies a local margin; never uses sequence name or labels.
+ let margin=if policy==Policy::TemporalSandwich{0.035+if f.frame-tracks[i].last>1{0.015}else{0.}-if tracks[i].hits>=4{0.010}else{0.}}else{0.035};
+ let competing_row=matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(!sandwich||*v<UNMATCHED)&&(*v-score).abs()<margin);
+ let competing_col=matrix.iter().enumerate().any(|(k,row)|k!=r&&(!sandwich||row[c]<UNMATCHED)&&(row[c]-score).abs()<margin);
+ // Local variant intervenes only when a detection has competing identities,
+ // or when a recovered/weak track has competing observations.
+ let veto=if policy==Policy::LocalSandwich{competing_col||(competing_row&&(shelf==2||weak||tracks[i].hits<2))}else{competing_row||competing_col};
+ if veto{ambiguous+=1;blocked[j]=true;continue}
+ }
  used[j]=true;matched[i]=true;weak_matches+=usize::from(weak);if f.flow_supported{flow_matches+=1;obs.push(observe_flow(&mut tracks[i],&f.detections[j],f.frame));}else if let Some((p,v,_))=hypotheses[r][c]{partial_matches+=1;obs.push(observe_partial(&mut tracks[i],&f.detections[j],f.frame,j,p,v));}else{obs.push(observe(&mut tracks[i],&f.detections[j],f.frame,j,weak,req.geometry_only,overlap_risk[j]));}
  }
  // Do not create a fresh identity from an unresolved feasible match.
@@ -268,6 +287,7 @@ mod tests{
  assert_eq!(run(&r).unwrap().frames[1].observations.iter().filter(|o|o.bbox.is_some()).count(),0);
  assert_eq!(run_policy(&r,Policy::Capacity).unwrap().frames[1].observations.iter().filter(|o|o.bbox.is_some()).count(),1);
  }
+ #[test]fn row_certificate(){let a=vec![vec![0.1,0.5,UNMATCHED,UNMATCHED],vec![0.4,0.2,UNMATCHED,UNMATCHED]];assert_eq!(certified_rows(&a,2),Some(vec![0,1]));let b=vec![vec![0.1,0.5,UNMATCHED,UNMATCHED],vec![0.1,0.2,UNMATCHED,UNMATCHED]];assert!(certified_rows(&b,2).is_none());let c=vec![vec![0.1,0.1,UNMATCHED]];assert!(certified_rows(&c,2).is_none());}
  #[test]fn sparse_objective_matches_dense(){let mut seed=17u64;for n in 1..=16{for m in 0..=16{let mut a=vec![vec![UNMATCHED;m+n];n];for r in &mut a{for v in &mut r[..m]{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);let k=(seed>>32)%100;*v=if k<70{BAD}else{(k-70)as f64/40.}}}
  let score=|p:Vec<usize>|p.iter().enumerate().map(|(i,&j)|if j<m{a[i][j]}else{UNMATCHED}).sum::<f64>();assert!((score(assign(&a))-score(sparse_assign(&a,m))).abs()<1e-9);}}}
  #[test]fn camera_pan(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.3,0.9,1)]]);r.frames[1].camera_shift=Some([0.2,0.]);assert_eq!(run(&r).unwrap().frames[1].observations[0].id,1)}
