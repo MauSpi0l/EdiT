@@ -12,6 +12,7 @@ pub mod commands;
 pub mod sequence;
 pub mod automation;
 pub mod agent_contract;
+pub mod local_agent;
 pub mod preview;
 pub mod audio_mix;
 pub mod audio_graph;

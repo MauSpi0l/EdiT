@@ -12,7 +12,7 @@ const HEAD_LIMIT:usize=8192;
 const BODY_LIMIT:usize=65536;
 #[derive(Deserialize)]
 #[serde(tag="method",rename_all="snake_case",deny_unknown_fields)]
-enum Rpc{View{},Preview{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
+enum Rpc{View{},Preview{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},AgentDiscover{},AgentExecute{packet:Value},AgentNegotiate{digest:String,ids:Vec<u16>},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
 struct Http{method:String,path:String,headers:BTreeMap<String,String>,body:Vec<u8>}
 fn read_http(r:&mut impl BufRead)->Result<Http>{
  let mut head=vec![];
@@ -64,7 +64,7 @@ fn proof(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Vec<u8>>{
  if fs::metadata(&path)?.len()>2*MIB{return Err(err("Proof exceeds byte limit"))}
  Ok(fs::read(path)?)
 }
-fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio)->Result<(Vec<u8>,&'static str,bool)>{
+fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache)->Result<(Vec<u8>,&'static str,bool)>{
  let value=match req{
  Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v},
  Rpc::Preview{request}=>serde_json::to_value(commands::preview(j,&request)?)?,
@@ -73,13 +73,16 @@ fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut sup
  Rpc::PreviewBatch{revision,document_sha256,start,count}=>return Ok((batch.render(j,revision,&document_sha256,start,count)?,"application/octet-stream",false)),
  Rpc::AvBatch{revision,document_sha256,start,count,mix}=>return Ok((audio.render(j,batch,revision,&document_sha256,start,count,mix)?,"application/octet-stream",false)),
  Rpc::AvStats{}=>audio.stats(),
+ Rpc::AgentDiscover{}=>super::local_agent::discover(json!({}))?,
+ Rpc::AgentExecute{packet}=>super::local_agent::compact_session(packet,agent)?,
+ Rpc::AgentNegotiate{digest,ids}=>super::local_agent::negotiation(json!({"digest":digest,"ids":ids}))?,
  Rpc::AudioAnalyze{revision,document_sha256,start,count,mix,voice,track}=>serde_json::to_value(audio.analyze(j,revision,&document_sha256,start,count,mix,voice,track)?)?,
  Rpc::Close{}=>return Ok((b"{\"closed\":true}".to_vec(),"application/json",true))
  };
  let bytes=serde_json::to_vec(&value)?;if bytes.len()>4*MIB as usize{return Err(err("Response limit"))}
  Ok((bytes,"application/json",false))
 }
-fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio)->Result<bool>{
+fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache)->Result<bool>{
  s.set_read_timeout(Some(Duration::from_secs(5)))?;s.set_write_timeout(Some(Duration::from_secs(5)))?;
  let h=match read_http(&mut BufReader::new(&mut *s)){Ok(h)=>h,Err(_)=>{reply(s,"400 Bad Request","text/plain",b"Invalid request")?;return Ok(false)}};
  if h.headers.get("host").map(String::as_str)!=Some(host){reply(s,"403 Forbidden","text/plain",b"Host rejected")?;return Ok(false)}
@@ -91,7 +94,7 @@ fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_p
  if h.path!="/rpc"||h.headers.get("origin").map(String::as_str)!=Some(origin.as_str())||!token_ok(token,h.headers.get("x-luma-token"))||h.headers.get("content-type").map(String::as_str)!=Some("application/json"){
    reply(s,"403 Forbidden","text/plain",b"Session credentials rejected")?;return Ok(false)
  }
- match serde_json::from_slice::<Rpc>(&h.body).map_err(|e|->Box<dyn std::error::Error+Send+Sync>{Box::new(e)}).and_then(|req|dispatch(j,req,batch,audio)){
+ match serde_json::from_slice::<Rpc>(&h.body).map_err(|e|->Box<dyn std::error::Error+Send+Sync>{Box::new(e)}).and_then(|req|dispatch(j,req,batch,audio,agent)){
  Ok((body,mime,close))=>{reply(s,"200 OK",mime,&body)?;Ok(close)},
  Err(e)=>{let mut msg=e.to_string();if msg.len()>8192{msg=msg.chars().take(2000).collect()}reply(s,"409 Conflict","application/json",&serde_json::to_vec(&json!({"error":msg}))?)?;Ok(false)}
  }
@@ -101,10 +104,10 @@ pub fn serve(listener:TcpListener,journal:&Path,token:&str)->Result<()>{serve_in
  fn serve_inner(listener:TcpListener,journal:&Path,token:&str,proxies:Option<Arc<luma_proxy::Set>>)->Result<()>{
  if token.len()!=64||!token.bytes().all(|b|b.is_ascii_hexdigit())||!listener.local_addr()?.ip().is_loopback(){return Err(err("Loopback listener and fresh 256-bit hex token required"))}
  let journal=fs::canonicalize(journal)?;commands::status(&journal)?;
- let host=listener.local_addr()?.to_string();let mut batch=super::luma_preview::Batch::with_proxies(proxies);let mut audio=super::luma_av::Audio::default();
+ let host=listener.local_addr()?.to_string();let mut batch=super::luma_preview::Batch::with_proxies(proxies);let mut audio=super::luma_av::Audio::default();let mut agent=super::local_agent::SessionCache::default();
  for incoming in listener.incoming(){
    let mut s=incoming?;if !s.peer_addr()?.ip().is_loopback(){continue}
-   if matches!(handle(&mut s,&journal,&host,token,&mut batch,&mut audio),Ok(true)){break}
+   if matches!(handle(&mut s,&journal,&host,token,&mut batch,&mut audio,&mut agent),Ok(true)){break}
  }
  Ok(())
 }
