@@ -1,7 +1,7 @@
 name: Spatial learned provider research
 on:
   push:
-    branches: ['feature/pr013-spatial-closure-r8']
+    branches: ['feature/pr013-spatial-closure-r8','feature/pr013-spatial-quality-r9']
     paths: ['providers/spatial/learned*','.github/workflows/spatial-learned.yml']
   workflow_dispatch:
 permissions:
@@ -42,6 +42,7 @@ jobs:
           curl --fail --location --max-time 240 -o sam2.1_hiera_tiny.pt https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt
           DIGEST=$(sha256sum sam2.1_hiera_tiny.pt | cut -d ' ' -f1)
           python providers/spatial/learned_provider.py sam2 --a a.ppm --checkpoint sam2.1_hiera_tiny.pt --checkpoint-sha256 "$DIGEST" --output learned-report.json
+          python providers/spatial/learned_provider.py sam2 --a a.ppm --checkpoint sam2.1_hiera_tiny.pt --checkpoint-sha256 "$DIGEST" --quality detail --output detail-report.json
       - name: Record weights and comparison
         run: |
           find model-cache -type f -exec sha256sum {} + > weights-sha256.txt 2>/dev/null || true
@@ -62,6 +63,7 @@ jobs:
           name: learned-${{ matrix.provider }}
           path: |
             learned-report.json
+            detail-report.json
             weights-sha256.txt
             dependency-inventory.txt
           if-no-files-found: warn

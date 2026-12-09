@@ -30,16 +30,23 @@ pub struct BezierMask{pub keys:Vec<BezierKey>,pub feather:f32}
 impl BezierMask{
  /// Fixed sample count preserves point correspondence through existing Roto keyframes.
  /// Bounded approximation, not FilmCraft's adaptive 0.05px flattening.
- pub fn to_roto(&self)->Option<Roto>{
+ pub fn to_roto(&self)->Option<Roto>{self.flatten(None)}
+ /// Adapted Wang chord-count bound from FilmCraft project/src/mask.rs (MIT).
+ /// Shared maximum count per segment across keyframes preserves point identity.
+ pub fn to_roto_at_size(&self,size:[f32;2],tol:f32)->Option<Roto>{if size.iter().any(|v|!v.is_finite()||*v<=0.)||!tol.is_finite()||!(0.05..=2.).contains(&tol){return None}self.flatten(Some((size,tol)))}
+ fn flatten(&self,metric:Option<([f32;2],f32)>)->Option<Roto>{
  let n=self.keys.first()?.vertices.len();
  if !(3..=16).contains(&n)||self.keys.len()>600||self.keys[0].frame!=0||!self.keys.windows(2).all(|w|w[0].frame<w[1].frame)||!(0.0..=0.25).contains(&self.feather){return None}
  let inside=|p:[f32;2]|p.iter().all(|v|v.is_finite()&&(0.0..=1.).contains(v));
+ let mut steps=vec![if metric.is_some(){1}else{8};n];
+ if let Some((size,tol))=metric{for key in &self.keys{if key.vertices.len()!=n{return None}for i in 0..n{let a=&key.vertices[i];let b=&key.vertices[(i+1)%n];let q:[f32;2]=std::array::from_fn(|j|a.p[j]+a.t_out[j]);let r:[f32;2]=std::array::from_fn(|j|b.p[j]+b.t_in[j]);if ![a.p,q,r,b.p].into_iter().all(inside){return None}let norm=|v:[f32;2]|(v[0]*size[0]).hypot(v[1]*size[1]);let d1=norm(std::array::from_fn(|j|a.p[j]-2.*q[j]+r[j]));let d2=norm(std::array::from_fn(|j|q[j]-2.*r[j]+b.p[j]));let count=if a.t_out==[0.;2]&&b.t_in==[0.;2]{1}else{((0.75*d1.max(d2)/tol).sqrt().ceil()as usize).max(1)};if count>128{return None}steps[i]=steps[i].max(count);}}}
+ if steps.iter().sum::<usize>()>128{return None}
  let mut keys=vec![];
  for key in &self.keys{
  if key.vertices.len()!=n{return None}
  let mut points=Vec::with_capacity(n*8);
  for i in 0..n{let a=&key.vertices[i];let b=&key.vertices[(i+1)%n];let q=std::array::from_fn(|j|a.p[j]+a.t_out[j]);let r=std::array::from_fn(|j|b.p[j]+b.t_in[j]);if ![a.p,q,r,b.p].into_iter().all(inside){return None}
- for step in 0..8{let t=step as f32/8.;let u=1.-t;points.push(std::array::from_fn(|j|u*u*u*a.p[j]+3.*u*u*t*q[j]+3.*u*t*t*r[j]+t*t*t*b.p[j]));}}
+ for step in 0..steps[i]{let t=step as f32/steps[i]as f32;let u=1.-t;points.push(std::array::from_fn(|j|u*u*u*a.p[j]+3.*u*u*t*q[j]+3.*u*t*t*r[j]+t*t*t*b.p[j]));}}
  let area=points.iter().zip(points.iter().cycle().skip(1)).map(|(a,b)|a[0]*b[1]-a[1]*b[0]).sum::<f32>().abs()/2.;
  if area<0.0001||points.iter().zip(points.iter().cycle().skip(1)).any(|(a,b)|(a[0]-b[0]).hypot(a[1]-b[1])<1e-6){return None}
  // Reject nonadjacent segment intersections; touching is not accepted either.
@@ -74,4 +81,8 @@ impl Roto{
 }
 #[cfg(test)]mod raster_edge_tests{use super::*;
  #[test]fn fractional_edge_and_aspect(){let r=Roto{keys:vec![RotoKey{frame:0,points:vec![[0.25,0.25],[0.75,0.25],[0.75,0.75],[0.25,0.75]]}],feather:0.,invert:false};let p=r.at(0);let f=|x,y|r.hard_coverage_pixels(&p,[x,y],[200.,100.]);assert!((f(0.25,0.5)-0.5).abs()<1e-6);assert!((f(0.25+0.25/200.,0.5)-0.75).abs()<1e-5);assert!((f(0.5,0.25-0.25/100.)-0.25).abs()<1e-5);assert_eq!(f(0.5,0.5),1.);assert_eq!(f(0.1,0.1),0.);}
+}
+
+#[cfg(test)]mod adaptive_bezier_tests{use super::*;
+ #[test]fn pixel_bound_and_shared_topology(){let m=BezierMask{keys:vec![BezierKey{frame:0,vertices:ellipse_vertices([0.5,0.5],[0.12,0.16])},BezierKey{frame:10,vertices:ellipse_vertices([0.5,0.5],[0.24,0.30])}],feather:0.};let low=m.to_roto_at_size([320.,180.],0.5).unwrap();let high=m.to_roto_at_size([1920.,1080.],0.5).unwrap();assert!(high.keys[0].points.len()>low.keys[0].points.len());assert_eq!(high.keys[0].points.len(),high.keys[1].points.len());assert!(m.to_roto_at_size([7680.,4320.],0.05).is_none());}
 }

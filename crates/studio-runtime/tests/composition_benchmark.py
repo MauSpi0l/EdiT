@@ -70,7 +70,8 @@ def run(exe,manifest):
             base=[box(r["bbox"]) for r in report["analysis"]["regions"]]
             multi=dedup(base+[box(r["bbox"]) for scale in report["scales"] for r in scale["regions"]])
             counts={}
-            for name,p in [("global",base),("multiscale",multi)]:
+            ranked=[box(r["bbox"]) for r in report["ranked_regions"]]
+            for name,p in [("global",base),("multiscale",multi),("ranked_top1",ranked[:1]),("ranked_top8",ranked)]:
                 tp=match(truth,p,0.5)
                 counts[name]={"tp":tp,"fp":len(p)-tp,"fn":len(truth)-tp,"mean_best_iou":statistics.mean(max((iou(t,q) for q in p),default=0) for t in truth) if truth else None}
             rows.append({"id":c["id"],"sha256":digest,"frame":c["frame"],"ms":(time.perf_counter()-start)*1000,"counts":counts})
@@ -78,7 +79,7 @@ def run(exe,manifest):
             rows.append({"id":c["id"],"truth_count":len(truth),"error":str(e)[:500],"stderr":str(getattr(e,"stderr","") or "")[:1000]})
     valid=[r for r in rows if "counts" in r]
     metrics={}
-    for name in ("global","multiscale"):
+    for name in ("global","multiscale","ranked_top1","ranked_top8"):
         counts=[r["counts"][name] for r in valid]
         tp,fp,fn=(sum(c[k] for c in counts) for k in ("tp","fp","fn"))
         fn+=sum(r["truth_count"] for r in rows if "error" in r)
