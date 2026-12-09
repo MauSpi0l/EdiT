@@ -18,13 +18,14 @@ def raw_choice(row,allow_retry=True):
         if q is None:q=best(row['retry'],relaxed);reason='relaxed_single'
     return dict(q,accept_reason=reason) if q is not None else None
 
-def gather(rgb,selection,model,policy='lazy'):
+def gather(rgb,selection,model,policy='lazy',max_prompts=8):
     from learned_provider import torch_cpu
     from sam2.sam2_image_predictor import SAM2ImagePredictor
     if policy not in ('lazy','audit_all','raw_only'):raise ValueError('policy')
     h,w=rgb.shape[:2]
     if rgb.dtype!=np.uint8 or rgb.shape!=(h,w,3) or not 16<=min(h,w) or max(h,w)>192:raise ValueError('raster')
-    prompts=selection['regions'][:8];rows=[];stats=dict(image_embeddings=0,embedding_ms=0.,multi_ms=0.,retry_ms=0.,retry_calls=0,prompts=len(prompts))
+    if type(max_prompts)!=int or not 1<=max_prompts<=12:raise ValueError('prompt budget')
+    prompts=selection['regions'][:max_prompts];rows=[];stats=dict(image_embeddings=0,embedding_ms=0.,multi_ms=0.,retry_ms=0.,retry_calls=0,prompts=len(prompts))
     if not prompts:return rows,stats
     for q in prompts:
         if not valid_box(q['bbox']):raise ValueError('prompt')
