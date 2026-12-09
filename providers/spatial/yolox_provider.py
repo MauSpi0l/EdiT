@@ -50,9 +50,10 @@ class Detector:
         if hashlib.sha256(data).hexdigest()!=expected:raise ValueError('model changed')
         self.net=cv.dnn.readNetFromONNX(np.frombuffer(data,np.uint8))
         self.net.setPreferableBackend(cv.dnn.DNN_BACKEND_OPENCV);self.net.setPreferableTarget(cv.dnn.DNN_TARGET_CPU)
-    def detect(self,rgb,pixel_sha=None):
+    def detect(self,rgb,pixel_sha=None,threshold=.25):
+        if not .10<=threshold<=1.:raise ValueError('detection threshold')
         t=time.perf_counter();x,r=preprocess(rgb)
         h,w=rgb.shape[:2];digest=hashlib.sha256(rgb.tobytes()).hexdigest()
         if pixel_sha is not None and digest!=pixel_sha:raise ValueError('pixel identity mismatch')
-        self.net.setInput(x);p=self.net.forward();d=decode(p,w,h,r)
+        self.net.setInput(x);p=self.net.forward();d=decode(p,w,h,r,threshold)
         return dict(provider='yolox_'+self.variant,model_sha256=self.digest,pixel_sha256=digest,grid=[w,h],regions=d,ms=(time.perf_counter()-t)*1000)
