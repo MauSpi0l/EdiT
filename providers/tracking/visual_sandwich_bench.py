@@ -12,6 +12,8 @@ from track_video_t01 import camera
 from mot_t06_bench import call,native_eval,prepare
 from mot_editor_bench import export,capacity,continuity
 from sandwich_observation import run as associate,iou,selftest
+from spatial_evidence_r2 import describe
+from trackeval_lite import summarize
 
 def resize(rgb,limit):
     h,w=rgb.shape[:2];s=min(1.,limit/max(h,w))
@@ -37,7 +39,7 @@ def observations(det,rgb,tiles=False):
     for d in sorted(candidates,key=lambda q:(-q['confidence'],q['source'])):
         if not any(iou(d['bbox'],z['bbox'])>=.55 for z in kept):kept.append(d)
     audit=dict(global_count=len(base),raw_candidates=len(candidates),retained=min(32,len(kept)),cap_dropped=max(0,len(kept)-32),suppressed=len(candidates)-len(kept),tile_retained=sum(d['source']=='tile' for d in kept[:32]),tile_only=sum(d['source']=='tile' and not any(iou(d['bbox'],z['bbox'])>=.5 for z in base) for d in kept[:32]))
-    return [dict(bbox=d['bbox'],class_id=0,confidence=d['confidence'],appearance=appearance(rgb,d['bbox']),regions=regional(rgb,d['bbox'])) for d in kept[:32]],audit
+    return [dict(bbox=d['bbox'],class_id=0,confidence=d['confidence'],appearance=appearance(rgb,d['bbox']),regions=regional(rgb,d['bbox']),spatial=describe(rgb,d['bbox'])) for d in kept[:32]],audit
 
 def raw(rows):
     return dict(frames=[dict(frame=r['frame'],observations=[dict(id=j+1,bbox=d['bbox'],confidence=d['confidence']) for j,d in enumerate(r['detections'])]) for r in rows])
@@ -87,6 +89,8 @@ def run_sequence(a,seq,det,model,root):
     # Sparse solver must attain same total optimum on selftest; frame-level ties
     # may yield different optimum IDs, report rather than hide differences.
     sparse_exact=observations_only(profiles['multidimensional'])==observations_only(profiles['sparse'])
+    for focused,tag in [(False,'spatial_r2'),(True,'track_focused_r2')]:
+        t=time.perf_counter();profiles[tag]=associate(rows1,True,True,spatial=True,track_focused=focused);profiles[tag]['wall_ms']=(time.perf_counter()-t)*1000
     pred=SAM2ImagePredictor(model);mask_audit=[]
     def provider(i,req):
         low=planes[i][1];hh,ww=low.shape[:2];result=[];t=time.perf_counter()
@@ -137,7 +141,8 @@ def run_sequence(a,seq,det,model,root):
             discrepancies[tag]=missing;continue
         metrics[tag]=dict(native_eval(a.exe,data,root,tag),continuity=continuity(data),audit=p.get('audit',{}),wall_ms=p.get('wall_ms'))
     assert all(v['trackeval_parity'] for v in metrics.values())
-    return dict(first=first,frames=count,source_sha256=identity,gt_sha256=sha(gt),metrics=metrics,capacity=caps,discrepancies=discrepancies,detection_audit=aud,public_audit=public_audit,combined_detector_wall_ms=det_ms,mask_wall_ms=mask_ms,mask_audit=mask_audit,native_mask_audit=cooperative['audit'],sparse_frame_parity=sparse_exact,mask_pixel_ground_truth=False)
+    evaluation=summarize(metrics,'multiscale_history')
+    return dict(first=first,frames=count,source_sha256=identity,gt_sha256=sha(gt),metrics=metrics,custom_evaluation=evaluation,capacity=caps,discrepancies=discrepancies,detection_audit=aud,public_audit=public_audit,combined_detector_wall_ms=det_ms,mask_wall_ms=mask_ms,mask_audit=mask_audit,native_mask_audit=cooperative['audit'],sparse_frame_parity=sparse_exact,mask_pixel_ground_truth=False)
 
 def main():
     p=argparse.ArgumentParser()
