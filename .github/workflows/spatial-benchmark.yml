@@ -25,6 +25,8 @@ jobs:
           python providers/spatial/benchmark.py "$DATA" provider-report.json --media annotated-media
       - name: Native descriptor on the same encoded derived frames
         run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json native-report.json
+      - name: Selective tile analysis on identical corpus
+        run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json selective-report.json --selective
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -32,5 +34,6 @@ jobs:
           path: |
             provider-report.json
             native-report.json
+            selective-report.json
             annotated-media/manifest.json
           if-no-files-found: warn
