@@ -99,9 +99,59 @@ fn tools()->Value{json!({"tools":[
 {"name":"discover_compact","description":"Discover executable operations by ID, or send known digest for unchanged response.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"known":{"type":"string"},"id":{"type":"integer","minimum":1,"maximum":65535}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}},
 {"name":"execute_compact","description":"Read-only batch of up to 32 [operation ID,args] pairs. Discover first. Use backward references and optional select to return only final results. Result map indexes unique results [id,ok,value].","inputSchema":{"type":"object","additionalProperties":false,"required":["digest","calls"],"properties":{"digest":{"type":"string"},"calls":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"array","minItems":2,"maxItems":2,"prefixItems":[{"type":"integer"},{}]}},"select":{"type":"array","maxItems":32,"items":{"type":"integer","minimum":0,"maximum":31}},"inputs":{"type":"object","maxProperties":32}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}
 ]})}
+
+ // Scope is selected by the local operator at startup, never by RPC arguments.
+ struct ProjectScope{journal:std::path::PathBuf,allow_edits:bool,pending:Option<(String,douno_studio::commands::Request)>}
+ impl ProjectScope{
+ fn open(path:&std::path::Path,allow_edits:bool)->Result<Self>{let journal=std::fs::canonicalize(path)?;douno_studio::commands::status(&journal)?;Ok(Self{journal,allow_edits,pending:None})}
+ fn path(&self)->Result<&std::path::Path>{if std::fs::canonicalize(&self.journal)?!=self.journal{return Err("Journal scope changed".into())}Ok(&self.journal)}
+ fn status(&self,args:Value)->Result<Value>{
+ if args!=json!({}){return Err("Expected empty arguments".into())}
+ let view=douno_studio::commands::view(self.path()?)?;
+ let tracks:Vec<_>=view.document.sequence.tracks.iter().map(|t|json!({"id":t.id,"role":t.role,"items":t.items.iter().map(|i|json!([i.id,i.timeline.start.ticks,i.timeline.end_exclusive.ticks,i.locked])).collect::<Vec<_>>()})).collect();
+ let out=json!({"status":view.status,"frames":view.document.sequence.frames,"tracks":tracks,"item_columns":["id","start_frame","end_frame","locked"],"writes_enabled":self.allow_edits});
+ if serde_json::to_vec(&out)?.len()>131072{return Err("Project summary exceeds budget".into())}Ok(out)
+ }
+ fn preview(&mut self,args:Value)->Result<Value>{
+ self.pending=None;
+ if serde_json::to_vec(&args)?.len()>65536{return Err("Edit request budget".into())}
+ let request:douno_studio::commands::Request=serde_json::from_value(args)?;
+ check_edit(&request)?;
+ let status=douno_studio::commands::status(self.path()?)?;
+ if status.revision!=request.expected_revision{return Err("Stale project revision".into())}
+ let receipt=douno_studio::commands::preview(self.path()?,&request)?;
+ if receipt.revision!=request.expected_revision.checked_add(1).ok_or("Revision overflow")?||receipt.previous_sha256!=status.document_sha256{return Err("Preview revision mismatch".into())}
+ let token=douno_studio::key(&(&request,&receipt))?;
+ if self.allow_edits{self.pending=Some((token.clone(),request));}
+ Ok(json!({"receipt":receipt,"preview_token":token,"applied":false,"writes_enabled":self.allow_edits}))
+ }
+ fn commit(&mut self,args:Value)->Result<Value>{
+ if !self.allow_edits{return Err("Local operator did not enable edits".into())}
+ #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Approval{preview_token:String}
+ let a:Approval=serde_json::from_value(args)?;
+ let (token,request)=self.pending.take().ok_or("Preview required in this session")?;
+ if token!=a.preview_token{return Err("Preview token mismatch; preview again".into())}
+ let receipt=douno_studio::commands::commit(self.path()?,request)?;
+ Ok(json!({"receipt":receipt,"applied":true}))
+ }
+ }
+ fn check_edit(r:&douno_studio::commands::Request)->Result<()>{
+ use douno_studio::commands::{Action,Edit};
+ match &r.change{Action::Edit{ops} if !ops.is_empty()&&ops.len()<=64&&!ops.iter().any(|o|matches!(o,Edit::SetLocked{..}))=>Ok(()),_=>Err("Only 1–64 native edit operations; lock changes, undo and redo remain local operator actions".into())}
+ }
+ fn project_tools(scope:Option<&ProjectScope>)->Value{
+ let mut out=tools();if let Some(s)=scope{let a=out["tools"].as_array_mut().unwrap();
+ a.push(json!({"name":"project_status","description":"Read bound journal revision and track items as compact rows. No file paths accepted.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
+ let id=json!({"type":"string","minLength":1,"maxLength":128});let frame=json!({"type":"integer","minimum":0,"maximum":54000});let delta=json!({"type":"integer","minimum":-54000,"maximum":54000});
+ let op=|name:&str,fields:Vec<(&str,Value)>|{let mut props=serde_json::Map::new();props.insert("op".into(),json!({"const":name,"type":"string"}));let mut required=vec!["op"];for(k,v)in fields{props.insert(k.into(),v);required.push(k);}json!({"type":"object","additionalProperties":false,"required":required,"properties":props})};
+ let ops=vec![op("add_video_track",vec![("id",id.clone())]),op("move_video",vec![("id",id.clone()),("track",id.clone()),("start_frame",frame.clone())]),op("trim_video",vec![("id",id.clone()),("start_frame",frame.clone()),("end_frame",frame.clone())]),op("split_video",vec![("id",id.clone()),("at_frame",frame),("new_id",id.clone())]),op("slip_video",vec![("id",id.clone()),("delta_frames",delta.clone())]),op("roll_video",vec![("left",id.clone()),("right",id.clone()),("delta_frames",delta.clone())]),op("slide_video",vec![("id",id.clone()),("delta_frames",delta.clone())]),op("ripple_video",vec![("id",id.clone()),("delta_frames",delta)])];
+ a.push(json!({"name":"project_preview","description":"Validate native journal edit at expected revision. No project mutation. Lock changes excluded; advanced trims must be individual transactions.","inputSchema":{"type":"object","additionalProperties":false,"required":["expected_revision","request_id","change"],"properties":{"expected_revision":{"type":"integer","minimum":0},"request_id":id,"change":{"type":"object","additionalProperties":false,"required":["action","ops"],"properties":{"action":{"type":"string","const":"edit"},"ops":{"type":"array","minItems":1,"maxItems":64,"items":{"oneOf":ops}}}}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
+ if s.allow_edits{a.push(json!({"name":"project_commit","description":"Apply exactly the last previewed transaction to the bound journal. Local operator explicitly enabled edits at startup. Stale revision rejected by native journal.","inputSchema":{"type":"object","additionalProperties":false,"required":["preview_token"],"properties":{"preview_token":{"type":"string","minLength":64,"maxLength":64}}},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}}));}
+ }out
+ }
 fn rpc_error(id:Value,code:i32,message:&str)->Value{json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})}
-#[cfg(test)]fn handle(v:Value,state:&mut u8)->Option<Value>{handle_session(v,state,&mut SessionCache::default())}
-fn handle_session(v:Value,state:&mut u8,cache:&mut SessionCache)->Option<Value>{
+#[cfg(test)]fn handle(v:Value,state:&mut u8)->Option<Value>{handle_session(v,state,&mut SessionCache::default(),&mut None)}
+fn handle_session(v:Value,state:&mut u8,cache:&mut SessionCache,scope:&mut Option<ProjectScope>)->Option<Value>{
  let id=v.get("id").cloned();if v["jsonrpc"]!="2.0"||!v["method"].is_string(){return Some(rpc_error(id.unwrap_or(Value::Null),-32600,"Invalid Request"))}
  let method=v["method"].as_str().unwrap();
  if method=="notifications/initialized"&&id.is_none(){if *state==1{*state=2;}return None}
@@ -109,16 +159,18 @@ fn handle_session(v:Value,state:&mut u8,cache:&mut SessionCache)->Option<Value>{
  let result=match method{
  "initialize" if *state==0=>{if !v["params"]["protocolVersion"].is_string(){return Some(rpc_error(id,-32602,"Missing protocol version"))}*state=1;json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"douno-local","version":"0.1.0"}})},
  "ping"=>json!({}),
- "tools/list" if *state==2=>tools(),
- "tools/call" if *state==2=>{let args=v["params"]["arguments"].clone();let call=match v["params"]["name"].as_str(){Some("editorial_batch")=>batch(args),Some("discover_compact")=>discover(args),Some("execute_compact")=>compact_session(args,cache),Some("negotiate_compact")=>negotiation(args),_=>return Some(rpc_error(id,-32602,"Unknown tool"))};match call{Ok(x)=>json!({"content":[{"type":"text","text":x.to_string()}],"isError":false}),Err(e)=>json!({"content":[{"type":"text","text":e.to_string()}],"isError":true})}},
+ "tools/list" if *state==2=>project_tools(scope.as_ref()),
+ "tools/call" if *state==2=>{let args=v["params"]["arguments"].clone();let call=match v["params"]["name"].as_str(){Some("editorial_batch")=>batch(args),Some("discover_compact")=>discover(args),Some("execute_compact")=>compact_session(args,cache),Some("negotiate_compact")=>negotiation(args),Some("project_status")=>scope.as_ref().ok_or_else(||"No bound journal".into()).and_then(|s|s.status(args)),Some("project_preview")=>scope.as_mut().ok_or_else(||"No bound journal".into()).and_then(|s|s.preview(args)),Some("project_commit")=>scope.as_mut().ok_or_else(||"No bound journal".into()).and_then(|s|s.commit(args)),_=>return Some(rpc_error(id,-32602,"Unknown tool"))};match call{Ok(x)=>json!({"content":[{"type":"text","text":x.to_string()}],"isError":false}),Err(e)=>json!({"content":[{"type":"text","text":e.to_string()}],"isError":true})}},
  _=>return Some(rpc_error(id,-32601,"Method unavailable"))
  };
  Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
-pub fn serve()->Result<()>{
+pub fn serve()->Result<()>{serve_inner(None)}
+pub fn serve_scoped(path:&std::path::Path,allow_edits:bool)->Result<()>{serve_inner(Some(ProjectScope::open(path,allow_edits)?))}
+fn serve_inner(mut scope:Option<ProjectScope>)->Result<()>{
  let stdin=io::stdin();let stdout=io::stdout();let mut input=stdin.lock();let mut output=stdout.lock();let mut state=0u8;let mut cache=SessionCache::default();
  loop{let mut line=Vec::new();let n=std::io::Read::take(&mut input,262145).read_until(b'\n',&mut line)?;if n==0{break}if n>262144||!line.ends_with(b"\n"){return Err("MCP line limit or incomplete message".into())}
- let response=match serde_json::from_slice(&line){Ok(v)=>handle_session(v,&mut state,&mut cache),Err(_)=>Some(rpc_error(Value::Null,-32700,"Parse error"))};
+ let response=match serde_json::from_slice(&line){Ok(v)=>handle_session(v,&mut state,&mut cache,&mut scope),Err(_)=>Some(rpc_error(Value::Null,-32700,"Parse error"))};
  if let Some(v)=response{serde_json::to_writer(&mut output,&v)?;output.write_all(b"\n")?;output.flush()?;}
  }Ok(())
 }
@@ -160,4 +212,9 @@ pub fn serve()->Result<()>{
 #[test]fn reuse_between_requests(){let mut c=SessionCache::default();let p=json!({"digest":contract_digest().unwrap(),"calls":[[1,[97,98,99]],[3,["music",1,1,1]],[11,48000]]});let a=compact_session(p.clone(),&mut c).unwrap();let b=compact_session(p,&mut c).unwrap();assert_eq!(a["executed"],3);assert_eq!(b["executed"],0);assert_eq!(b["session_hits"],3);assert_eq!(a["results"],b["results"]);assert_eq!(a["results"][0][2],"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");}
 #[test]fn bounded_cache(){let mut c=SessionCache::default();for i in 0..200{c.put(i.to_string(),json!(i)).unwrap();}assert_eq!(c.entries.len(),128);assert!(c.get("0").is_none());assert_eq!(c.get("199"),Some(json!(199)));assert!(c.bytes<=1048576);}
 #[test]fn errors_not_cached(){let mut c=SessionCache::default();let p=json!({"digest":contract_digest().unwrap(),"calls":[[5,{}]]});assert_eq!(compact_session(p.clone(),&mut c).unwrap()["errors"],1);assert_eq!(compact_session(p,&mut c).unwrap()["session_hits"],0);assert!(c.entries.is_empty());}
+}
+
+#[cfg(test)]mod scope_tests{use super::*;
+#[test]fn no_implicit_write_tools(){let s=ProjectScope{journal:"unused".into(),allow_edits:false,pending:None};assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),6);assert_eq!(project_tools(None)["tools"].as_array().unwrap().len(),4);let mut s=s;assert!(s.commit(json!({"preview_token":"x"})).is_err());s.allow_edits=true;assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),7);assert!(s.commit(json!({"preview_token":"x"})).is_err());}
+#[test]fn lock_changes_rejected(){let r:douno_studio::commands::Request=serde_json::from_value(json!({"expected_revision":0,"request_id":"r","change":{"action":"edit","ops":[{"op":"set_locked","id":"x","locked":false}]}})).unwrap();assert!(check_edit(&r).is_err());}
 }
