@@ -266,3 +266,33 @@ fn native_loudness_reference_parity(){
   assert!((own-reference).abs()<=0.2,"hz={hz}, native={own}, ffmpeg={reference}");println!("NATIVE_LOUDNESS_PARITY hz={hz} native={own:.4} reference={reference:.2}");
  }
 }
+
+ // Exercise the real stdio process, not only the internal JSON dispatcher.
+ struct McpProcess{child:std::process::Child,input:std::process::ChildStdin,output:std::io::BufReader<std::process::ChildStdout>,next:u64}
+ impl Drop for McpProcess{fn drop(&mut self){let _=self.child.kill();let _=self.child.wait();}}
+ impl McpProcess{
+ fn start(journal:Option<&std::path::Path>,write:bool)->Self{use std::process::{Command,Stdio};let mut cmd=Command::new(env!("CARGO_BIN_EXE_douno-studio"));cmd.arg("mcp-stdio");if let Some(p)=journal{cmd.arg(p);}if write{cmd.arg("--allow-edits");}let mut child=cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();let input=child.stdin.take().unwrap();let output=std::io::BufReader::new(child.stdout.take().unwrap());let mut p=Self{child,input,output,next:0};let v=p.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"acceptance","version":"1"}}));assert_eq!(v["result"]["protocolVersion"],"2025-11-25");p.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));p}
+ fn send(&mut self,v:serde_json::Value){use std::io::Write;writeln!(self.input,"{v}").unwrap();self.input.flush().unwrap();}
+ fn rpc(&mut self,method:&str,params:serde_json::Value)->serde_json::Value{use std::io::BufRead;self.next+=1;let id=self.next;self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));let mut line=String::new();assert!(self.output.read_line(&mut line).unwrap()>0,"MCP closed stdout");let v:serde_json::Value=serde_json::from_str(&line).unwrap();assert_eq!(v["id"],id);v}
+ fn tool(&mut self,name:&str,arguments:serde_json::Value)->(bool,serde_json::Value){let v=self.rpc("tools/call",json!({"name":name,"arguments":arguments}));let r=&v["result"];let text=r["content"][0]["text"].as_str().expect("tool content");if r["isError"]==true{(false,json!(text))}else{(true,serde_json::from_str(text).unwrap())}}
+ }
+ #[test]fn mcp_stdio_real_session(){
+ let mut p=McpProcess::start(None,false);let tools=p.rpc("tools/list",json!({}));assert_eq!(tools["result"]["tools"].as_array().unwrap().len(),4);
+ let (ok,d)=p.tool("discover_compact",json!({}));assert!(ok);let digest=d["digest"].as_str().unwrap();assert_eq!(d["operations"].as_array().unwrap().len(),9);
+ let packet=json!({"digest":digest,"calls":[[1,[97,98,99]],[3,["music",1,1,1]],[11,48000],[11,48000]],"select":[0,1,3]});
+ let(ok,a)=p.tool("execute_compact",packet.clone());assert!(ok);assert_eq!(a["executed"],3);assert_eq!(a["reused"],1);
+ let(ok,b)=p.tool("execute_compact",packet);assert!(ok);assert_eq!(b["executed"],0);assert_eq!(b["session_hits"],3);assert_eq!(a["selected"],b["selected"]);
+ let(ok,c)=p.tool("negotiate_compact",json!({"digest":digest,"ids":[1,5]}));assert!(ok);assert_eq!(c["capabilities"][1][1],false);
+ println!("MCP_STDIO_ACCEPTANCE {}",json!({"first_executed":a["executed"],"repeat_executed":b["executed"],"session_hits":b["session_hits"],"packet_bytes":a["metrics"]["packet_bytes"]}));
+ }
+ #[test]#[ignore="requires FFmpeg and ffprobe"]
+ fn mcp_scoped_journal_roundtrip(){
+ let dir=std::env::temp_dir().join(format!("bym-mcp-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();let clip=dir.join("source.mp4");
+ r.ff(args(&["-f","lavfi","-i","color=c=red:s=160x90:r=30:d=2","-c:v","libx264","-threads","2","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",clip.to_str().unwrap()]),None,false).unwrap();
+ let p=plan(&r,&[clip],"","cine","",true).unwrap();let original=dir.join("original.json");save_new(&original,&p).unwrap();let v2=dir.join("v2.json");migration::migrate(&original,&v2).unwrap();let j=dir.join("journal");commands::init(&v2,&j).unwrap();
+ let request=json!({"expected_revision":0,"request_id":"mcp-add-track","change":{"action":"edit","ops":[{"op":"add_video_track","id":"MCP_V2"}]}});
+ {let mut p=McpProcess::start(Some(&j),false);let (ok,s)=p.tool("project_status",json!({}));assert!(ok);assert_eq!(s["status"]["revision"],0);let(ok,preview)=p.tool("project_preview",request.clone());assert!(ok,"{preview}");assert_eq!(preview["applied"],false);assert!(!p.tool("project_commit",json!({"preview_token":preview["preview_token"]})).0);}
+ assert_eq!(commands::status(&j).unwrap().revision,0);
+ {let mut p=McpProcess::start(Some(&j),true);let(ok,preview)=p.tool("project_preview",request.clone());assert!(ok,"{preview}");assert_eq!(commands::status(&j).unwrap().revision,0);let token=preview["preview_token"].clone();let(ok,c)=p.tool("project_commit",json!({"preview_token":token}));assert!(ok,"{c}");assert_eq!(c["receipt"],preview["receipt"]);assert_eq!(c["applied"],true);assert!(!p.tool("project_commit",json!({"preview_token":token})).0);assert!(!p.tool("project_preview",request).0);}
+ assert_eq!(commands::status(&j).unwrap().revision,1);println!("MCP_JOURNAL_ACCEPTANCE {}",json!({"readonly_no_mutation":true,"opt_in_commit":true,"stale_rejected":true,"receipt_equivalent":true}));
+ }
