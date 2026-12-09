@@ -155,6 +155,33 @@ fn anchored(q:&m::Request,base:&[Row])->Profile{
  audit.ms=elapsed(start);Profile{frames:rows,audit}
 }
 pub fn run_t08_anchored(q:&m::Request)->Result<Profile,String>{let(base,ms)=baseline_policy(q,m::Policy::Cooperate)?;let mut p=anchored(q,&base);p.audit.ms+=ms;verify(q,&p)?;Ok(p)}
+/// Recover only an isolated hole with matching measured identities on both
+/// sides in the two independently run policies. Never rewrite existing IDs.
+fn consensus_holes(q:&m::Request,primary:&Profile,reference:&Profile)->Profile{
+ let started=Instant::now();let mut p=primary.clone();
+ for k in 1..p.frames.len().saturating_sub(1){
+ if !contiguous(q,k-1,k+1){continue}
+ for x in &reference.frames[k].observations{
+ let Some(j)=x.detection_index else{continue};let d=&q.frames[k].detections[j];
+ if d.confidence<0.50||!clean(q,&p.frames,k,j){continue}
+ let (Some(a),Some(b))=(reference.frames[k-1].observations.iter().find(|o|o.id==x.id),reference.frames[k+1].observations.iter().find(|o|o.id==x.id))else{continue};
+ let (Some(ja),Some(jb))=(a.detection_index,b.detection_index)else{continue};
+ let (Some(pa),Some(pb))=(primary.frames[k-1].observations.iter().find(|o|o.detection_index==Some(ja)),primary.frames[k+1].observations.iter().find(|o|o.detection_index==Some(jb)))else{continue};
+ if pa.id!=pb.id||pa.class_id!=x.class_id||p.frames[k].observations.iter().any(|o|o.id==pa.id){continue}
+ let ca=camera(q,k-1,k);let cb=camera(q,k-1,k+1);let mut pred:Box4=std::array::from_fn(|i|(pa.bbox[i]+pb.bbox[i])*0.5);pred[0]+=ca[0]-0.5*cb[0];pred[1]+=ca[1]-0.5*cb[1];
+ if iou(pred,d.bbox)<0.65||app(&q.frames[k-1].detections[ja],d).is_some_and(|v|v<0.75)||app(&q.frames[k+1].detections[jb],d).is_some_and(|v|v<0.75){continue}
+ if q.frames[k].detections.iter().enumerate().any(|(other,z)|other!=j&&z.class_id==d.class_id&&z.confidence>=0.50&&clean(q,&p.frames,k,other)&&iou(pred,z.bbox)>=iou(pred,d.bbox)-0.08){continue}
+ let mut recovered=x.clone();recovered.id=pa.id;recovered.state="consensus_measurement";p.frames[k].observations.push(recovered);p.audit.recovered+=1;
+ }
+ p.frames[k].observations.sort_by_key(|o|o.id);
+ }
+ p.audit.ms+=reference.audit.ms+elapsed(started);p
+}
+pub fn run_editor_association_audit(q:&m::Request)->Result<Report,String>{
+ let mut r=run_t13(q)?;
+ let p=consensus_holes(q,&r.profiles["history"],&r.profiles["t08"]);verify(q,&p)?;
+ r.profiles.insert("history_consensus",p);Ok(r)
+}
 pub fn run_t13(q:&m::Request)->Result<Report,String>{
  let(base,baseline_ms)=baseline(q)?;
  let(coop,cm)=baseline_policy(q,m::Policy::Cooperate)?;
