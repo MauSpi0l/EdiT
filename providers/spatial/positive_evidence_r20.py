@@ -11,12 +11,12 @@ from mask_cooperation_r18 import strict,relaxed,encode
 
 FEATURES=('nano_conf','nano_support','containment','occupancy','center_error','box_iou','width_log_error','height_log_error','mask_height','mask_area','mask_aspect','boundary_contrast','components','sam_score','stability','union_support','high_support','high_conf')
 PROFILES={'geometry':tuple(range(15)),'union':tuple(range(16)),'scale':tuple(range(15))+(16,17),'all':tuple(range(18))}
-def features(rgb,q,low,high,union,target):
+def features(rgb,q,low,high,union,target,lab=None):
     ev=semantic_evidence(q,low,target);hi=semantic_evidence(q,high,target)
     e=ev['extent'] or dict(containment=0.,occupancy=0.,center_error=1.,box_iou=0.,width_ratio=1.,height_ratio=1.)
     m=np.uint8(q['mask']);h,w=m.shape;b=q['bbox']
     k=np.ones((3,3),np.uint8);inner=(m>0)&(cv.erode(m,k)==0);outer=(m==0)&(cv.dilate(m,k)>0)
-    lab=cv.cvtColor(rgb,cv.COLOR_RGB2LAB).astype(np.float32)/255.
+    if lab is None:lab=cv.cvtColor(rgb,cv.COLOR_RGB2LAB).astype(np.float32)/255.
     contrast=float(np.linalg.norm(lab[inner].mean(axis=0)-lab[outer].mean(axis=0))) if inner.any() and outer.any() else 0.
     count,_=cv.connectedComponents(m,connectivity=8)
     return np.array([ev['nano_confidence'],ev['semantic_score'],e['containment'],e['occupancy'],e['center_error'],e['box_iou'],abs(math.log(max(1e-6,e['width_ratio']))),abs(math.log(max(1e-6,e['height_ratio']))),b[3],float(m.mean()),math.log(max(1e-6,b[2]*w/(b[3]*h))),contrast,min(8,count-1)/8,q['predicted_iou'],q['stability'],union['semantic_score'],hi['semantic_score'],hi['nano_confidence']],dtype=np.float64)
@@ -66,7 +66,8 @@ def collect(rgb,high_rgb,selection,low_dets,detector,model,target,high_mode=True
         if q is not None:qs.append(dict(q,source='low' if row['prompt']<len(base) else 'high'))
     u=[dict(semantic_score=0.) for _ in qs];union_ms=0.
     if union_mode:u,union_ms=verify_masked(rgb,qs,detector,target)
-    for q,e in zip(qs,u):q['positive_features']=features(rgb,q,low_dets,high,e,target).tolist()
+    lab=cv.cvtColor(rgb,cv.COLOR_RGB2LAB).astype(np.float32)/255. if qs else None
+    for q,e in zip(qs,u):q['positive_features']=features(rgb,q,low_dets,high,e,target,lab).tolist()
     stats.update(high_ms=high_ms,union_ms=union_ms,extra_prompts=len(extra),low_prompts=len(base),total_ms=(time.perf_counter()-t)*1000)
     return qs,stats
 
