@@ -23,7 +23,7 @@ pub fn run(q:&Request,mut packed:impl Read)->Result<Report,String>{
  packed.read_exact(&mut rgb).map_err(|e|e.to_string())?;if format!("{:x}",Sha256::digest(&rgb))!=f.pixel_sha256{return Err("raster hash".into())}
  gray.push(rgb.chunks_exact(3).map(|p|((77*p[0]as u32+150*p[1]as u32+29*p[2]as u32+128)>>8)as u8).collect::<Vec<_>>());}
  let mut tail=[0];if packed.read(&mut tail).map_err(|e|e.to_string())?!=0{return Err("trailing raster".into())}
- let mut report=s::run_t08(&q.tracking)?;let measured=report.profiles.remove("anchored").unwrap().frames;let mut visual=measured.clone();let mut corroborated=measured.clone();
+ let measured=s::run_t08_anchored(&q.tracking)?.frames;let mut visual=measured.clone();let mut corroborated=measured.clone();
  let mut audit=Audit{gap_candidates:0,tested:0,surface_rejected:0,conflict_rejected:0,visual_accepted:0,rosi_accepted:0,patch_tests:0,ms:0.};
  let mut tracks:BTreeMap<u64,Vec<(usize,&s::Obs)>>=BTreeMap::new();for(i,f)in measured.iter().enumerate(){for o in &f.observations{tracks.entry(o.id).or_default().push((i,o));}}
  for(id,points)in tracks{for pair in points.windows(2){let(a,x)=pair[0];let(b,y)=pair[1];let gap=b-a;
