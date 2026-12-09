@@ -38,6 +38,8 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     page.locator('#diagnosticsWs').click();expect(page.locator('#projectMetrics')).to_contain_text('Revisión')
     page.locator('#readEngineStats').click();expect(page.locator('#engineStats')).to_contain_text('window_hits',timeout=15000)
     page.locator('#editWs').click();expect(page.locator('.advanced-edit')).to_be_visible()
+    page.locator('#prepareSemantic').click();expect(page.locator('#status')).to_contain_text('Análisis rítmico local',timeout=120000)
+    assert json.loads(cmd('edit-status',journal))['revision']==0
     page.locator('#audioWs').click();expect(page.locator('#mixFile')).to_be_visible()
     page.locator('#analysisCount').fill('30');page.locator('#analyzeAudio').click();expect(page.locator('#status')).to_contain_text('Análisis acústico terminado',timeout=120000)
     report=page.locator('#analysisReport').inner_text();assert 'LUFS integrado:' in report and 'LUFS integrado: N/D' not in report,report

@@ -87,3 +87,22 @@ pub fn plan(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str)->R
  #[test]fn reference_boundaries(){let mut b=vec![0;RGB*30];b.extend(vec![255;RGB*30]);let v=analyze_rgb(&b).unwrap();assert_eq!(v.cuts,vec![0,30,60]);let (w,_)=boundaries(&v,semantic::profile("music_video").unwrap(),&[]);assert_eq!(w,vec![0,30,60]);}
  #[test]fn static_not_fabricated(){let v=analyze_rgb(&vec![24;RGB*60]).unwrap();assert_eq!(v.cuts,vec![0,60]);}
 }
+
+ /// Prepare cues once for the exact bound journal revision. Only a single unshifted
+ /// music loop is supported. Never expose paths or invent cues beyond source duration.
+ pub fn journal_cues(j:&Path,revision:u64,digest:&str,r:&Runner)->Result<Value>{
+ use douno_core::project_v2::{Role,Source};
+ let (doc,original,stamp)=commands::render_snapshot(j)?;
+ if stamp.revision!=revision||stamp.document_sha256!=digest{return Err(err("Stale semantic cue request"))}
+ let seq=&doc.sequence;let music:Vec<_>=seq.tracks.iter().filter(|t|t.role==Role::Music).flat_map(|t|&t.items).collect();
+ if seq.profile.fps.num!=30||seq.profile.fps.den!=1||music.len()!=1||original.music.is_empty(){return Err(err("Semantic cues require one native CFR30 music item"))}
+ let i=music[0];if i.timeline.start.ticks!=0||i.source_range.start.ticks!=0||!matches!(&i.source,Source::Loop(_)){return Err(err("Shifted music is not supported"))}
+ let (_,map)=music_features(r,&original.music)?;let map=map.ok_or("Missing music map")?;
+ if !matches!(&i.source,Source::Loop(id) if id==&map.hash){return Err(err("Music identity mismatch"))}
+ let mut protected:Vec<douno_core::Span>=vec![];
+ for t in &seq.tracks{for i in &t.items{if t.role==Role::Dialogue||i.locked{protected.push(douno_core::Span{start:i.timeline.start.ticks as u64*SPF,end:i.timeline.end_exclusive.ticks as u64*SPF});}}}
+ let limit=(seq.samples as u64).min(i.timeline.end_exclusive.ticks as u64*SPF).min(map.duration);
+ let cues:Vec<_>=semantic::music_cues(&map).into_iter().filter(|c|c.sample<limit&&!protected.iter().any(|p|p.start<=c.sample&&c.sample<p.end)).map(|c|json!([(c.sample+SPF/2)/SPF,c.audio])).collect();
+ let after=commands::status(j)?;if after.revision!=revision||after.document_sha256!=digest{return Err(err("Journal changed during semantic analysis"))}
+ Ok(json!({"revision":revision,"document_sha256":digest,"cues":cues,"bpm":map.bpm,"confidence":map.confidence,"scope":"first music pass, excludes dialogue and locked intervals; CFR30"}))
+ }

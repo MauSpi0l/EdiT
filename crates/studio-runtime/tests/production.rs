@@ -296,3 +296,16 @@ fn native_loudness_reference_parity(){
  {let mut p=McpProcess::start(Some(&j),true);let(ok,preview)=p.tool("project_preview",request.clone());assert!(ok,"{preview}");assert_eq!(commands::status(&j).unwrap().revision,0);let token=preview["preview_token"].clone();let(ok,c)=p.tool("project_commit",json!({"preview_token":token}));assert!(ok,"{c}");assert_eq!(c["receipt"],preview["receipt"]);assert_eq!(c["applied"],true);assert!(!p.tool("project_commit",json!({"preview_token":token})).0);assert!(!p.tool("project_preview",request).0);}
  assert_eq!(commands::status(&j).unwrap().revision,1);println!("MCP_JOURNAL_ACCEPTANCE {}",json!({"readonly_no_mutation":true,"opt_in_commit":true,"stale_rejected":true,"receipt_equivalent":true}));
  }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn aesthetic_montage_roundtrip(){
+ let dir=std::env::temp_dir().join(format!("bym-aesthetic-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let reference=dir.join("reference.mp4");let black=dir.join("black.mp4");let white=dir.join("white.mp4");
+ r.ff(args(&["-f","lavfi","-i","color=black:s=160x90:r=30:d=1","-f","lavfi","-i","color=white:s=160x90:r=30:d=1","-filter_complex","[0:v][1:v]concat=n=2:v=1:a=0","-c:v","libx264","-threads","1","-pix_fmt","yuv420p",reference.to_str().unwrap()]),None,false).unwrap();
+ for (color,path) in [("black",&black),("white",&white)]{r.ff(args(&["-f","lavfi","-i",&format!("color={color}:s=160x90:r=30:d=1"),"-c:v","libx264","-threads","1","-pix_fmt","yuv420p",path.to_str().unwrap()]),None,false).unwrap();}
+ let (p,report)=aesthetic::plan(&r,&reference,&[white.clone(),black.clone()],"","music_video").unwrap();
+ assert_eq!(validate(&p).unwrap(),60);assert_eq!(p.shots.len(),2);assert_eq!(p.shots[0].sha256,hash(&black).unwrap());assert_eq!(p.shots[1].sha256,hash(&white).unwrap());assert_eq!(report["reference"]["cut_frames"],json!([0,30,60]));
+ let (q,again)=aesthetic::plan(&r,&reference,&[white,black.clone()],"","music_video").unwrap();assert_eq!(p,q);assert_eq!(report,again);
+ assert!(aesthetic::plan(&r,&reference,&[black],"","music_video").is_err());
+ println!("AESTHETIC_MONTAGE_ACCEPTANCE {}",report);
+}
