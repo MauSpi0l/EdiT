@@ -46,7 +46,7 @@ fn run()->R<()>{
  let model=bounded(Path::new(&a[0]),32*1024*1024)?;if hex(&model)!=a[1]{return Err("model identity".into())}
  let q:Manifest=serde_json::from_slice(&bounded(Path::new(&a[2]),1024*1024)?)?;
  let(w,h)=(q.width,q.height);if !(3..=192).contains(&w)||!(3..=192).contains(&h)||q.frames.is_empty()||q.frames.len()>600||q.source_sha256.len()!=64||!q.source_sha256.bytes().all(|x|x.is_ascii_hexdigit())||q.target.is_some_and(|x|x>=80){return Err("manifest budget".into())}
- let compatible=match q.preparation.as_str(){"compatible"=>true,"native"=>false,_=>return Err("preparation".into())};
+ let compatible=match q.preparation.as_str(){"compatible"=>true,"native"|"staged"=>false,_=>return Err("preparation".into())};
  let ratio=(416./w as f64).min(416./h as f64);let(nw,nh)=(((w as f64*ratio)as usize).max(1),((h as f64*ratio)as usize).max(1));
  let mut rgb=vec![0u8;w*h*3];let mut bgr=vec![0u8;if compatible{nw*nh*3}else{0}];let mut tensor=vec![0f32;d::TENSOR];let mut raw=vec![0f32;d::HEAD];
  let f=File::open(&a[3])?;let expected=(rgb.len()+bgr.len())as u64*q.frames.len()as u64;if f.metadata()?.len()!=expected{return Err("packed size".into())}
@@ -59,7 +59,7 @@ fn run()->R<()>{
  if previous.is_some_and(|p|f.frame<=p){return Err("frame order".into())}previous=Some(f.frame);
  file.read_exact(&mut rgb)?;if hex(&rgb)!=f.sha256{return Err("pixel identity".into())}
  if compatible{file.read_exact(&mut bgr)?;if f.bgr_sha256.as_deref()!=Some(hex(&bgr).as_str()){return Err("BGR identity".into())}}else if f.bgr_sha256.is_some(){return Err("unexpected BGR".into())}
- let t=Instant::now();if compatible{d::pack_bgr(&bgr,nw,nh,&mut tensor)?;}else{d::prepare(&rgb,w,h,&mut tensor)?;}let prep=ms(t);
+ let t=Instant::now();if compatible{d::pack_bgr(&bgr,nw,nh,&mut tensor)?;}else if q.preparation=="staged"{d::prepare_staged(&rgb,w,h,&mut tensor)?;}else{d::prepare(&rgb,w,h,&mut tensor)?;}let prep=ms(t);
  if i==0&&unsafe{edit_ort_run(session.0,err.as_mut_ptr(),err.len())}!=0{return Err(err_string(&err).into())}
  let t=Instant::now();if unsafe{edit_ort_run(session.0,err.as_mut_ptr(),err.len())}!=0{return Err(err_string(&err).into())}let infer=ms(t);
  let t=Instant::now();let candidates=d::decode(&raw,w,h,ratio,0.10)?;let dec=ms(t);
