@@ -11,8 +11,10 @@ Operation{id:6,name:"automation.order",owner:"studio",formula:"topological_order
 Operation{id:7,name:"scene.compare",owner:"audio-analysis",formula:"S=0.5*histogram+0.3*pixel_delta+0.2*luma_delta",mutates:false},
 Operation{id:8,name:"motion.accent",owner:"motion-graphics",formula:"layer(t)=shape(transform(t))*opacity(t)",mutates:true},
 Operation{id:9,name:"editorial.propose",owner:"audio-analysis",formula:"arg_rule(score,style,protection,overlap)",mutates:false},
+Operation{id:10,name:"motion.source_over",owner:"motion-graphics",formula:"out=src+dst*(1-src.alpha)",mutates:false},
+Operation{id:11,name:"time.sample_to_cfr",owner:"studio",formula:"frame=floor((sample+800)/1600)",mutates:false},
 ];
-pub fn catalog()->Result<Value>{Ok(json!({"version":2,"digest":key(&(OPS,schemas()))?,"operations":OPS,"transport":"not_implemented"}))}
+pub fn catalog()->Result<Value>{Ok(json!({"version":3,"digest":key(&(OPS,schemas()))?,"operations":OPS,"transport":"not_implemented"}))}
 pub fn describe(id:u16)->Result<Value>{let op=OPS.iter().find(|x|x.id==id).ok_or_else(||err("Unknown operation"))?;Ok(serde_json::to_value(op)?)}
 #[cfg(test)]mod tests{use super::*;#[test]fn stable(){assert_eq!(catalog().unwrap(),catalog().unwrap());assert_eq!(describe(3).unwrap()["owner"],"audio-analysis");}#[test]fn unique(){let mut ids=HashSet::new();let mut names=HashSet::new();assert!(OPS.iter().all(|o|ids.insert(o.id)&&names.insert(o.name)));assert!(describe(999).is_err());}}
 
