@@ -1,0 +1,120 @@
+name: T06 native temporal and evaluation
+on:
+  push:
+    branches: ['feature/pr014-tracking-t06-temporal']
+    paths: ['crates/linear-render/**','providers/tracking/**','crates/studio-runtime/src/main.rs','.github/workflows/tracking-t06.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tracking-t06-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt onnxruntime==1.22.1
+      - run: python -m py_compile providers/tracking/*.py
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: rustc +1.85.0 --edition=2021 --test crates/linear-render/src/detector_native.rs -o detector-tests && ./detector-tests
+      - run: rustc +1.85.0 --edition=2021 --crate-type=cdylib -C opt-level=3 crates/linear-render/src/detector_native.rs -o libedit_detector.so
+      - run: cargo +1.85.0 test --locked -p douno-linear-render multi_tracking::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render temporal_motion::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render surface_tracking::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render mot_metrics::tests
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: python providers/tracking/track_t06_bench.py target/release/douno-studio temporal-bench.json
+      - name: Link optional native runtime
+        run: |
+          mkdir -p ort-sdk
+          curl --fail --location --max-time 120 -o ort-sdk/onnxruntime_c_api.h https://raw.githubusercontent.com/microsoft/onnxruntime/v1.22.1/include/onnxruntime/core/session/onnxruntime_c_api.h
+          ORT=$(python -c 'import onnxruntime,pathlib; print(pathlib.Path(onnxruntime.__file__).parent/"capi")')
+          ln -s "$ORT/libonnxruntime.so.1.22.1" ort-sdk/libonnxruntime.so
+          ln -s "$ORT/libonnxruntime.so.1.22.1" ort-sdk/libonnxruntime.so.1
+          cc -std=c11 -O2 -Iort-sdk -c providers/tracking/native_ort/ort_bridge.c -o ort-sdk/ort_bridge.o
+          ar rcs ort-sdk/libedit_ort_bridge.a ort-sdk/ort_bridge.o
+          RUSTFLAGS="-L native=$PWD/ort-sdk" cargo +1.85.0 build --locked --release -p douno-linear-render --features native-ort --bin edit-native-detector
+          echo "LD_LIBRARY_PATH=$PWD/ort-sdk:$ORT" >> "$GITHUB_ENV"
+      - name: Compare native host with certified T04
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          curl --fail --location --max-time 180 --max-filesize 33554432 -o nano.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx
+          echo 'c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d  nano.onnx' | sha256sum -c -
+          curl --fail --location --max-time 120 --max-filesize 33554432 -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.12.0/samples/data/vtest.avi
+          sha256sum vtest.avi > video-sha256.txt
+          ffmpeg -v error -i vtest.avi -t 3 -an -vf fps=30 -c:v libx264 -pix_fmt yuv420p -threads 1 sample.mp4
+          python providers/tracking/track_t05_bench.py --exe target/release/douno-studio --host target/release/edit-native-detector --source sample.mp4 --model nano.onnx --sha c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d --library libedit_detector.so --count 60 --output tracking-bench.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t06-runtime-evidence
+          path: |
+            tracking-bench.json
+            temporal-bench.json
+            video-sha256.txt
+            target/release/edit-native-detector
+          if-no-files-found: warn
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: rustc +1.85.0 --edition=2021 --test crates/linear-render/src/detector_native.rs -o detector-tests.exe
+      - run: .\detector-tests.exe
+      - run: cargo +1.85.0 test --locked -p douno-linear-render multi_tracking::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render temporal_motion::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render surface_tracking::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render mot_metrics::tests
+      - run: cargo +1.85.0 check --locked -p douno-studio
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Link Windows native host
+        shell: pwsh
+        run: |
+          curl.exe --fail --location --max-time 180 -o ort.zip https://github.com/microsoft/onnxruntime/releases/download/v1.22.1/onnxruntime-win-x64-1.22.1.zip
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          Expand-Archive ort.zip -DestinationPath ort
+          $sdk = (Resolve-Path ort/onnxruntime-win-x64-1.22.1).Path
+          cl.exe /nologo /O2 /TC /c "/I$sdk/include" providers/tracking/native_ort/ort_bridge.c /Foort_bridge.obj
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          lib.exe /nologo /OUT:edit_ort_bridge.lib ort_bridge.obj
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          $env:RUSTFLAGS="-L native=$PWD -L native=$sdk/lib"
+          cargo +1.85.0 build --locked --release -p douno-linear-render --features native-ort --bin edit-native-detector
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          Copy-Item "$sdk/lib/onnxruntime.dll" target/release/
+          $PSNativeCommandUseErrorActionPreference = $false
+          & target/release/edit-native-detector.exe
+          if ($LASTEXITCODE -ne 1) {throw "expected usage rejection"}
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: t06-windows-host
+          path: target/release/edit-native-detector.exe
+  annotated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - name: Download only research annotations and public detections
+        run: |
+          python -m pip install trackers==2.7.1 trackeval==1.3.0
+          trackers download --name mot17 --split train --asset annotations,detections --output ./datasets
+          find datasets -name det.txt -o -name gt.txt | head -30
+      - run: python providers/tracking/mot_t06_bench.py --exe target/release/douno-studio --root datasets/mot17/train --output mot-bench.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t06-annotated-metrics
+          path: mot-bench.json
+          if-no-files-found: warn
