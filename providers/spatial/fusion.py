@@ -71,3 +71,29 @@ def fuse_wide(native,sam,max_output=32):
         if len(out)==max_output:break
     regions=[q for q,_ in out]
     return dict(schema=1,provider='fusion_wide',input_a_sha256=native['input_a_sha256'],grid=native['grid'],regions=regions,primary=regions[0] if regions and regions[0]['state']=='consensus' else None,scope='class-agnostic proposals; real-mask NMS; box-only cross-provider agreement')
+
+def fuse_sandwich(native,fast,wide,max_output=32):
+    """Preserve certified fast priority; use wide masks only for recovery coverage.
+    No cross-provider score equivalence, no automatic journal application."""
+    import cv2 as cv
+    import numpy as np
+    if not 8<=max_output<=32:raise ValueError('sandwich budget')
+    # Both paths independently validate image/mask evidence before arbitration.
+    fuse_wide(native,fast)
+    w=fuse_wide(native,wide)
+    baseline=fuse(native,fast)
+    def wrap(q,source):
+        q=dict(q,layer=source)
+        masks=fast['masks'] if source=='fast' else wide['masks']
+        idx=q['sam_index']
+        m=None if idx is None else cv.imdecode(np.frombuffer(bytes.fromhex(masks[idx]['mask_png_hex']),np.uint8),0)>0
+        return q,m
+    kept=[wrap(q,'fast') for q in baseline['regions']]
+    def duplicate(a,b):
+        if a[1] is None or b[1] is None:return iou(a[0]['bbox'],b[0]['bbox'])>=.75
+        return np.count_nonzero(a[1]&b[1])/max(1,np.count_nonzero(a[1]|b[1]))>=.85
+    for q in w['regions']:
+        if len(kept)>=max_output:break
+        x=wrap(q,'wide')
+        if not any(duplicate(x,p) for p in kept):kept.append(x)
+    return dict(schema=1,provider='fusion_sandwich',grid=native['grid'],input_a_sha256=native['input_a_sha256'],regions=[q for q,_ in kept],primary=baseline['primary'],fast_count=len(baseline['regions']),scope='fast priority preserved; wide recovery only; no semantic target')
