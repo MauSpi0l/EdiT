@@ -14,12 +14,15 @@ fn inverse(a:[[f64;3];3])->Option<[[f64;3];3]>{
 }
 pub fn solve(q:&Request)->Result<Estimate,&'static str>{solve_with_preconditioner(q,"ic0")}
 /// Explicit experimental solver selection, preserving all numerical gates.
-pub fn solve_with_preconditioner(q:&Request,mode:&str)->Result<Estimate,&'static str>{
+pub fn solve_with_preconditioner(q:&Request,mode:&str)->Result<Estimate,&'static str>{solve_profile(q,mode,false)}
+/// Opt-in stricter residual and larger raster; never changes default allocation limits.
+pub fn solve_high_precision(q:&Request)->Result<Estimate,&'static str>{solve_profile(q,"ic0",true)}
+fn solve_profile(q:&Request,mode:&str,large:bool)->Result<Estimate,&'static str>{
  if !matches!(mode,"ic0"|"jacobi"|"two_level"){return Err("unknown preconditioner")}
  let(w,h)=(q.width,q.height);let n=w.checked_mul(h).ok_or("raster overflow")?;
- if w.min(h)<3||w.max(h)>192||q.rgb16.len()!=n||q.trimap.len()!=n||q.trimap.iter().any(|v|!matches!(v,0|128|255)){return Err("invalid matte raster")}
+ if w.min(h)<3||w.max(h)>(if large{384}else{192})||q.rgb16.len()!=n||q.trimap.len()!=n||q.trimap.iter().any(|v|!matches!(v,0|128|255)){return Err("invalid matte raster")}
  let pix:Vec<[f64;3]>=q.rgb16.iter().map(|p|p.map(|v|q.transfer.decode(v as f32/65535.)as f64)).collect();
- solve_pixels(q,&pix,mode)
+ solve_pixels(q,&pix,mode,large)
 }
 /// Managed RGB decoding with explicit source and working primaries. No HDR
 /// display rendering or foreground reconstruction is implied by this estimate.
@@ -28,13 +31,13 @@ pub fn solve_managed(q:&Request,signal:douno_color::signal::SignalSpec)->Result<
  if w.min(h)<3||w.max(h)>192||q.rgb16.len()!=n||q.trimap.len()!=n||q.trimap.iter().any(|v|!matches!(v,0|128|255)){return Err("invalid matte raster")}
  let transform=signal.prepare().ok_or("invalid color transform")?;
  let pix:Vec<_>=q.rgb16.iter().map(|p|transform.apply(p.map(|v|v as f64/65535.)).ok_or("invalid managed RGB")).collect::<Result<_,_>>()?;
- solve_pixels(q,&pix,"ic0")
+ solve_pixels(q,&pix,"ic0",false)
 }
-fn solve_pixels(q:&Request,pix:&[[f64;3]],mode:&str)->Result<Estimate,&'static str>{
+fn solve_pixels(q:&Request,pix:&[[f64;3]],mode:&str,large:bool)->Result<Estimate,&'static str>{
  let(w,h)=(q.width,q.height);let n=w*h;
  let mut means=[[0.;3];2];let mut count=[0usize;2];let mut unknown=vec![];let mut index=vec![usize::MAX;n];
  for(i,&t)in q.trimap.iter().enumerate(){if t==128{index[i]=unknown.len();unknown.push(i)}else{let k=usize::from(t==255);count[k]+=1;for j in 0..3{means[k][j]+=pix[i][j]}}}
- if count.contains(&0)||unknown.len()>8192{return Err("trimap evidence or unknown pixel budget")}
+ if count.contains(&0)||unknown.len()>(if large{32768}else{8192}){return Err("trimap evidence or unknown pixel budget")}
  for k in 0..2{for j in 0..3{means[k][j]/=count[k]as f64}}
  if (0..3).map(|j|(means[0][j]-means[1][j]).powi(2)).sum::<f64>()<0.001{return Err("foreground/background not sufficiently distinguished")}
  let m=unknown.len();let mut rows=vec![[0f64;25];m];let mut rhs=vec![0.;m];
@@ -53,13 +56,14 @@ fn solve_pixels(q:&Request,pix:&[[f64;3]],mode:&str)->Result<Estimate,&'static s
  let mul=|v:&[f64],out:&mut [f64]|{for (i,o) in out.iter_mut().enumerate(){*o=(offsets[i]..offsets[i+1]).map(|k|values[k]*v[columns[k]]).sum();}};
  if rows.iter().any(|r|r[12]<=1e-12||!r[12].is_finite()){return Err("unconstrained stencil")}
  let diag:Vec<f64>=rows.iter().map(|r|r[12]).collect();
+ let tol=if large{1e-8}else{1e-6};let max_iter=if large{600}else{300};
  let factor=if mode=="ic0"{[0.,0.001,0.01,0.1].into_iter().find_map(|shift|Ic0::factor(&offsets,&columns,&values,&diag,shift))}else{None};
  let coarse=if mode=="two_level"{TwoLevel::factor(&unknown,w,h,&offsets,&columns,&values)}else{None};
  // Recompute the true residual after each attempted solve. Never publish a failed estimate.
- let trial=if mode=="ic0"&&factor.is_some(){pcg(&rhs,&mul,&diag,factor.as_ref(),None).map(|(x,i,r)|(x,i,r,"ic0"))}
- else if mode=="two_level"&&coarse.is_some(){pcg(&rhs,&mul,&diag,None,coarse.as_ref()).map(|(x,i,r)|(x,i,r,"two_level"))}
+ let trial=if mode=="ic0"&&factor.is_some(){pcg(&rhs,&mul,&diag,factor.as_ref(),None,tol,max_iter).map(|(x,i,r)|(x,i,r,"ic0"))}
+ else if mode=="two_level"&&coarse.is_some(){pcg(&rhs,&mul,&diag,None,coarse.as_ref(),tol,max_iter).map(|(x,i,r)|(x,i,r,"two_level"))}
  else{Err("requested preconditioner unavailable")};
- let (x,iterations,residual,preconditioner)=match trial{Ok(v)=>v,Err(_)=>{let(x,i,r)=pcg(&rhs,&mul,&diag,None,None)?;(x,i,r,if mode=="jacobi"{"jacobi"}else{"jacobi_fallback"})}};
+ let (x,iterations,residual,preconditioner)=match trial{Ok(v)=>v,Err(_)=>{let(x,i,r)=pcg(&rhs,&mul,&diag,None,None,tol,max_iter)?;(x,i,r,if mode=="jacobi"{"jacobi"}else{"jacobi_fallback"})}};
  let alpha16=q.trimap.iter().enumerate().map(|(i,&t)|if t==128{(x[index[i]].clamp(0.,1.)*65535.).round()as u16}else{u16::from(t)*257}).collect();
  Ok(Estimate{width:w,height:h,alpha16,iterations,relative_residual:residual,unknown_count:m,preconditioner,scope:"trimap-conditioned numerical estimate; not validated semantic alpha or journal-ready"})
 }
@@ -89,22 +93,22 @@ fn solve_pixels(q:&Request,pix:&[[f64;3]],mode:&str)->Result<Estimate,&'static s
    for i in (0..r.len()).rev(){z[i]/=self.d[i];let zi=z[i];for &(j,v) in &self.lower[i]{z[j]-=v*zi;}}
   }
  }
- fn pcg(rhs:&[f64],mul:&impl Fn(&[f64],&mut[f64]),diag:&[f64],ic:Option<&Ic0>,coarse:Option<&TwoLevel>)->Result<(Vec<f64>,usize,f64),&'static str>{
+ fn pcg(rhs:&[f64],mul:&impl Fn(&[f64],&mut[f64]),diag:&[f64],ic:Option<&Ic0>,coarse:Option<&TwoLevel>,tol:f64,max_iter:usize)->Result<(Vec<f64>,usize,f64),&'static str>{
   let m=rhs.len();let mut x=vec![0.5;m];let mut product=vec![0.;m];mul(&x,&mut product);
   let mut r:Vec<_>=rhs.iter().zip(&product).map(|(b,a)|b-a).collect();let denom=dot(rhs,rhs).sqrt().max(1.);
   let pre=|r:&[f64],z:&mut[f64]|{if let Some(f)=ic{f.apply(r,z)}else{for i in 0..m{z[i]=r[i]/diag[i]}if let Some(c)=coarse{c.add(r,z)}}};
   let mut z=vec![0.;m];pre(&r,&mut z);let mut p=z.clone();let mut rz=dot(&r,&z);let mut iterations=0;
-  while dot(&r,&r).sqrt()/denom>1e-6&&iterations<300{
+  while dot(&r,&r).sqrt()/denom>tol&&iterations<max_iter{
    mul(&p,&mut product);let d=dot(&p,&product);if d<=0.||!d.is_finite()||rz<=0.||!rz.is_finite(){return Err("nonpositive PCG step")}
    let a=rz/d;for i in 0..m{x[i]+=a*p[i];r[i]-=a*product[i];}
-   iterations+=1;if dot(&r,&r).sqrt()/denom<=1e-6{break}
+   iterations+=1;if dot(&r,&r).sqrt()/denom<=tol{break}
    pre(&r,&mut z);let next=dot(&r,&z);if !next.is_finite()||next<=0.{return Err("invalid preconditioned residual")}let beta=next/rz;for i in 0..m{p[i]=z[i]+beta*p[i]}rz=next;
   }
   mul(&x,&mut product);let residual=rhs.iter().zip(&product).map(|(b,a)|(b-a).powi(2)).sum::<f64>().sqrt()/denom;
-  if !residual.is_finite()||residual>1e-6||x.iter().any(|v|!v.is_finite()){return Err("matte solver did not converge within budget")}
+  if !residual.is_finite()||residual>tol||x.iter().any(|v|!v.is_finite()){return Err("matte solver did not converge within budget")}
   Ok((x,iterations,residual))
  }
- #[cfg(test)]mod ic_tests{use super::*;#[test]fn exact_tridiagonal_factor_and_solve(){let off=[0,2,5,7];let col=[0,1,0,1,2,1,2];let val=[4.,-1.,-1.,4.,-1.,-1.,3.];let diag=[4.,4.,3.];let ic=Ic0::factor(&off,&col,&val,&diag,0.).unwrap();let b=[1.,2.,3.];let mul=|v:&[f64],out:&mut[f64]|{for i in 0..3{out[i]=(off[i]..off[i+1]).map(|k|val[k]*v[col[k]]).sum()}};let(_,n,r)=pcg(&b,&mul,&diag,Some(&ic),None).unwrap();assert_eq!(n,1);assert!(r<1e-12);assert!(Ic0::factor(&[0,1],&[0],&[-1.],&[-1.],0.).is_none());}}
+ #[cfg(test)]mod ic_tests{use super::*;#[test]fn exact_tridiagonal_factor_and_solve(){let off=[0,2,5,7];let col=[0,1,0,1,2,1,2];let val=[4.,-1.,-1.,4.,-1.,-1.,3.];let diag=[4.,4.,3.];let ic=Ic0::factor(&off,&col,&val,&diag,0.).unwrap();let b=[1.,2.,3.];let mul=|v:&[f64],out:&mut[f64]|{for i in 0..3{out[i]=(off[i]..off[i+1]).map(|k|val[k]*v[col[k]]).sum()}};let(_,n,r)=pcg(&b,&mul,&diag,Some(&ic),None,1e-6,300).unwrap();assert_eq!(n,1);assert!(r<1e-12);assert!(Ic0::factor(&[0,1],&[0],&[-1.],&[-1.],0.).is_none());}}
 
  // Two-level additive Galerkin preconditioner: D^-1 + P (P^T A P)^-1 P^T.
  // This is a bounded two-grid prototype, not a recursive V-cycle. The coarse
