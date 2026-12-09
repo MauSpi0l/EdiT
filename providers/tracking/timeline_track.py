@@ -20,7 +20,7 @@ def main():
  for i,rgb in enumerate(np.frombuffer(raw,np.uint8).reshape(n,h,w,3)):
   d=digest(rgb)
   if d!=m['raster_sha256'][i]:raise ValueError('bundle identity')
-  meta=dict(frame=i,analysis_raster_sha256=d,ranked_regions=[]);planes.append((meta,rgb))
+  meta=dict(frame=i,analysis_raster_sha256=d,ranked_regions=[dict(bbox=b) for b in m['ranked_regions'][i]]);planes.append((meta,rgb))
   result=det.detect(rgb,d,threshold=.10);reports.append(result)
   rows.append(dict(frame=i,detections=[dict(x,appearance=appearance(rgb,x['bbox']),regions=regional(rgb,x['bbox'])) for x in result['regions'] if x['class_id']==0]))
  def provider(i,req):
