@@ -3,6 +3,7 @@ not ground truth. Real-video workload plus directional synthetic regression."""
 import argparse,json,hashlib,subprocess,tempfile,time
 from pathlib import Path
 import numpy as np
+import cv2 as cv
 from track_video_t01 import load_shared,Detector
 from ort_detector import OrtDetector
 from temporal_sandwich_t03 import schedule
@@ -65,18 +66,19 @@ def synthetic(exe):
     return out
 
 def load(exe,source,count):
+    if not 1<=count<=600:raise ValueError('frame budget')
     planes=[];identity=None;ms=0.
     for off in range(0,count,32):
         r,p,t=load_shared(Path(exe),Path(source),list(range(off,min(count,off+32))),True)
         if identity is not None and r['source_sha256']!=identity:raise ValueError('source changed')
         identity=r['source_sha256'];planes.extend(p);ms+=t
     return planes,identity,ms
-def agreement(ref,test):
+def agreement(ref,test,threshold=.50):
     total=emitted=matched=0;overlaps=[]
     for a,b in zip(ref,test):
         assert a['frame']==b['frame']
         # High confidence reference only; weak observations reported separately.
-        x=[q for q in a['detections'] if q['confidence']>=.50];y=[q for q in b['detections'] if q['confidence']>=.50]
+        x=[q for q in a['detections'] if q['confidence']>=threshold];y=[q for q in b['detections'] if q['confidence']>=.50]
         m=greedy_pairs(x,y);total+=len(x);emitted+=len(y);matched+=len(m);overlaps.extend(v for v,_,_ in m)
     return dict(reference=total,emitted=emitted,matched=matched,reference_recall=matched/max(1,total),reference_precision=matched/max(1,emitted),mean_iou=float(np.mean(overlaps)) if overlaps else 0.)
 def run(exe,source,model,digest,count):
@@ -86,15 +88,20 @@ def run(exe,source,model,digest,count):
     # Paired identical inputs. Warm all sessions on same first image.
     for d in detectors.values():d.detect(planes[0][1],threshold=.10)
     for name,d in detectors.items():
+        cv.setNumThreads(1)
         rows,stats=schedule(planes,d,0,0);backends[name]=(rows,stats)
+    for n in (2,4):
+        cv.setNumThreads(n);rows,stats=schedule(planes,detectors['opencv_1'],0,0);backends[f'opencv_{n}']=(rows,stats);detectors[f'opencv_{n}']=detectors['opencv_1']
+    cv.setNumThreads(1)
     base=backends['opencv_1'][0]
     for name,(rows,stats) in backends.items():
-        z=agreement(base,rows);results[name]=dict(z,**{k:v for k,v in stats.items() if k!='audit'})
+        z=agreement(base,rows);weak=agreement(base,rows,.10);results[name]=dict(z,all_candidate_agreement=weak,**{k:v for k,v in stats.items() if k!='audit'})
     # Choose fastest only if high-confidence detector parity is exact in count
     # and matched boxes, with mean IoU >= .999. No semantic GT claim.
-    eligible=[k for k,v in results.items() if v['reference_recall']==v['reference_precision']==1. and v['mean_iou']>=.999]
+    eligible=[k for k,v in results.items() if v['reference_recall']==v['reference_precision']==1. and v['mean_iou']>=.999 and v['all_candidate_agreement']['reference_recall']==v['all_candidate_agreement']['reference_precision']==1. and v['all_candidate_agreement']['mean_iou']>=.999]
     winner=min(eligible,key=lambda k:results[k]['detector_ms']) if eligible else 'opencv_1'
     schedules={}
+    cv.setNumThreads(int(winner.rsplit('_',1)[1]) if winner.startswith('opencv') else 1)
     for n in (0,1,2,4):
         rows,stats=schedule(planes,detectors[winner],0,n)
         r,t=native(exe,rows,identity,'t03')
