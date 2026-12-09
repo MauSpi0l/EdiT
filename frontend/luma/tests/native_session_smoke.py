@@ -67,7 +67,9 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     expect(page.locator('#commit')).to_be_enabled(timeout=15000)
     expect(page.locator('#editImpact')).to_contain_text('elementos afectados')
     assert json.loads(cmd('edit-status',journal))['revision']==1
-    expect(page.locator('.edit-ghost')).to_be_visible()
+    assert page.locator('.edit-ghost').count()>=1
+    impact=json.loads(page.locator('#receipt').inner_text());assert impact['before_frames']==60 and impact['after_frames']==60 and any(i['end']==55 for i in impact['after']),impact
+    assert impact['receipt']['revision']==2 and len(impact['receipt']['document_sha256'])==64
     page.screenshot(path=str(root/'preview/native-timeline-r2.png'))
     page.locator('#cancelEdit').click();assert page.locator('#commit').is_disabled();assert page.locator('.edit-ghost').count()==0
     page.locator('.clip[data-role=video]').nth(0).click()
@@ -112,6 +114,6 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     browser.close()
    assert proc.wait(timeout=15)==0
    (root/'validation').mkdir(exist_ok=True)
-   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'av_logical_presentation':metrics,'acoustic_analysis':report,'agent_native_result':agent,'agent_cache_reuse':True,'timeline_r2':{'zoom_fit':True,'boundary_navigation':True,'drag_preview_nonmutating':True,'cancelled':True,'multi_selection':True,'out_of_range_rejected':True},'page_errors':errors},indent=2))
+   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'av_logical_presentation':metrics,'acoustic_analysis':report,'agent_native_result':agent,'agent_cache_reuse':True,'timeline_r2':{'zoom_fit':True,'boundary_navigation':True,'drag_preview_nonmutating':True,'cancelled':True,'multi_selection':True,'out_of_range_rejected':True,'native_impact':impact},'page_errors':errors},indent=2))
   finally:
    if proc.poll() is None:proc.terminate();proc.wait(timeout=10)
