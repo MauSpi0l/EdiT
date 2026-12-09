@@ -13,7 +13,7 @@ pub struct Workspace {
  source:String,v2:String,journal:String,output:String,cache:PathBuf,
  audio_output:String,audition_output:String,mix_path:String,audio_start:u64,audio_end:u64,mix:studio::sequence_audio::Mix,mix_report:Option<serde_json::Value>, advice:Option<(String,studio::audio_intelligence::Advice)>,voice_intent:bool,
  opened:Option<PathBuf>,view:Option<View>,selection:Option<String>,
- frame:u64,zoom:f32,snap:bool,destination:String,start:i64,end:i64,new_track:String,delta:i64,
+ motion:studio::timeline_effects::Motion,frame:u64,zoom:f32,snap:bool,destination:String,start:i64,end:i64,new_track:String,delta:i64,
  mode:preview::Mode,monitor:preview::Session,texture:Option<egui::TextureHandle>,waiting:bool,shown:Option<u64>,
  work:Option<mpsc::Receiver<Result<Done>>>,runner:Runner,status:String,drag:Option<Drag>,
 }
@@ -21,7 +21,7 @@ impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
   Self{source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
-  output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mix.json").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
+  output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mix.json").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,monitor:preview::Session::new(),texture:None,waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
  fn task(&mut self,ctx:&egui::Context,f:impl FnOnce(Runner)->Result<Done>+Send+'static){
@@ -39,7 +39,7 @@ impl Workspace {
  fn select(&mut self,id:String){
   if let Some(v)=&self.view{
    if let Some((t,i))=v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).find_map(|t|t.items.iter().find(|i|i.id==id).map(|i|(t,i))){
-    self.destination=t.id.clone();self.start=i.timeline.start.ticks;self.end=i.timeline.end_exclusive.ticks;self.selection=Some(id);return
+    self.motion=i.effects.iter().filter_map(|id|v.document.effects.get(id)).find_map(|fx|match serde_json::from_value::<Edit>(fx.parameters.clone()).ok(){Some(Edit::SetMotion{motion,..})=>Some(motion),_=>None}).unwrap_or_default();self.destination=t.id.clone();self.start=i.timeline.start.ticks;self.end=i.timeline.end_exclusive.ticks;self.selection=Some(id);return
    }
   }
   self.selection=None;
@@ -269,6 +269,18 @@ impl Workspace {
       if ui.add_enabled(!item.locked,egui::Button::new("Mover grupo A/V")).clicked(){action=Some(Action::Edit{ops:vec![Edit::MoveVideo{id:id.clone(),track:self.destination.clone(),start_frame:self.start}]});}
       if ui.add_enabled(!item.locked,egui::Button::new("Recortar grupo A/V")).clicked(){action=Some(Action::Edit{ops:vec![Edit::TrimVideo{id:id.clone(),start_frame:self.start,end_frame:self.end}]});}
       ui.separator();
+      ui.collapsing("Movimiento y exposición",|ui|{
+       ui.add(egui::DragValue::new(&mut self.motion.zoom_ppm).range(50000..=8000000).speed(10000).prefix("Escala ppm "));
+       ui.add(egui::DragValue::new(&mut self.motion.x_ppm).range(-4000000..=4000000).speed(10000).prefix("X ppm "));
+       ui.add(egui::DragValue::new(&mut self.motion.y_ppm).range(-4000000..=4000000).speed(10000).prefix("Y ppm "));
+       ui.add(egui::DragValue::new(&mut self.motion.rotation_mdeg).range(-3600000..=3600000).speed(1000).prefix("Rotación m° "));
+       ui.add(egui::DragValue::new(&mut self.motion.opacity_ppm).range(0..=1000000).speed(10000).prefix("Opacidad ppm "));
+       ui.add(egui::DragValue::new(&mut self.motion.exposure_milli_ev).range(-4000..=4000).speed(100).prefix("Exposición mEV "));
+       ui.small("1 000 000 ppm = 100%; 1000 mEV = 1 paso; 1000 m° = 1 grado.");
+       if let Source::Media(source)=&item.source{
+        if ui.add_enabled(!item.locked,egui::Button::new("Aplicar al clip")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SetMotion{id:id.clone(),source_sha256:source.clone(),motion:self.motion.clone()}]});}
+       }
+      });
       ui.label("Edición avanzada · cuadros");
       ui.add(egui::DragValue::new(&mut self.delta).range(-54000..=54000).prefix("Δ "));
       if ui.add_enabled(!item.locked&&self.frame as i64>item.timeline.start.ticks&&(self.frame as i64)<item.timeline.end_exclusive.ticks,egui::Button::new("Cortar en cursor")).clicked(){
