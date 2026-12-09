@@ -39,3 +39,12 @@ impl Prepared<'_> {
  pub fn pixel(&self,x:usize,y:usize,w:usize,h:usize,bg:[f32;4])->[f32;4]{let mut out=[0.;4];let count=(self.passes.len()*4)as f32;for pass in &self.passes{for [dx,dy] in [[0.25,0.25],[0.75,0.25],[0.25,0.75],[0.75,0.75]]{let p=[(x as f32+dx-w as f32*0.5)/h as f32,(y as f32+dy-h as f32*0.5)/h as f32];let mut dst=bg;for l in pass{let s=l.sample;if s.alpha<=0.{continue}let d=[p[0]-s.center[0],p[1]-s.center[1]];if d[0].abs()>s.bounds[0]+1e-6||d[1].abs()>s.bounds[1]+1e-6{continue}let q=[(s.cos*d[0]+s.sin*d[1])/s.size[0],(-s.sin*d[0]+s.cos*d[1])/s.size[1]];if l.layer.shape.inside(q){let c=l.layer.paint.sample(q);dst=geometry::over([c[0]*s.alpha,c[1]*s.alpha,c[2]*s.alpha,s.alpha],dst);}}for c in 0..4{out[c]+=(dst[c]-bg[c])/count;}}}std::array::from_fn(|c|bg[c]+out[c])}
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn empty(){let s=Scene::default();assert!(s.validate().is_ok());let p=s.prepare(0);assert!(p.is_empty());assert_eq!(p.pixel(0,0,2,2,[0.25,0.5,0.,1.]),[0.25,0.5,0.,1.]);}#[test]fn animation(){let a=Scalar::Animated(vec![Key{frame:0,value:0.,bezier:default_ease()},Key{frame:20,value:1.,bezier:default_ease()}]);assert!((a.at(10.)-0.5).abs()<1e-6);}}
+
+ /// Native kinetic accent, in canvas-height units and shot-local frame time.
+ /// Append atomically; preserve existing layers and scene settings.
+ pub fn append_accent(scene:&mut Scene,id:&str,start:u64,end:u64,rgb:[f32;3])->Result<(),String>{
+ if end.checked_sub(start).is_none_or(|n|n<6){return Err("accent duration below six frames".into())}
+ let n=end-start;let ease=[0.25,0.1,0.25,1.];let k=|frame,value|Key{frame,value,bezier:ease};
+ let mut next=scene.clone();next.layers.push(Layer{id:id.into(),start,end,shape:Shape::RoundedRect{radius:0.15},paint:Paint::Solid{rgb},x:Scalar::Animated(vec![k(0,-0.28),k(n/3,0.),k(n-1,0.28)]),y:Scalar::Constant(0.38),width:Scalar::Constant(0.42),height:Scalar::Constant(0.018),rotation:Scalar::Constant(0.),opacity:Scalar::Animated(vec![k(0,0.),k(n/3,0.85),k(n-1,0.)])});next.validate()?;*scene=next;Ok(())
+ }
+ #[cfg(test)]mod accent_tests{use super::*;#[test]fn visible_and_bounded(){let mut s=Scene::default();append_accent(&mut s,"a",0,12,[1.,0.,0.]).unwrap();let p=s.prepare(4);assert_ne!(p.pixel(50,88,100,100,[0.,0.,0.,1.]),[0.,0.,0.,1.]);assert!(s.prepare(12).is_empty());}#[test]fn atomic_duplicate(){let mut s=Scene::default();append_accent(&mut s,"a",0,12,[1.,0.,0.]).unwrap();assert!(append_accent(&mut s,"a",0,12,[1.,0.,0.]).is_err());assert_eq!(s.layers.len(),1);}}

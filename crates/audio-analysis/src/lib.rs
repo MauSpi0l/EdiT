@@ -25,3 +25,5 @@ fn analyze_impl(x:&[f32],hash:String,local:bool)->(MusicMap,Vec<adaptive::TempoP
 pub mod recognition;
 
 pub mod dsp;
+
+pub mod editorial;
