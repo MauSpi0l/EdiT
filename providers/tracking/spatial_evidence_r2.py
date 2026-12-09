@@ -14,7 +14,7 @@ def crop(rgb,b):
     p=rgb[max(0,int(y*h)):min(h,math.ceil((y+bh)*h)),max(0,int(x*w)):min(w,math.ceil((x+bw)*w))]
     if min(p.shape[:2])<8:return None
     return cv.resize(p,(32,64),interpolation=cv.INTER_AREA)
-def describe(rgb,b,depth=None):
+def describe(rgb,b,depth=None,pose=None):
     p=crop(rgb,b)
     if p is None:return {}
     g=cv.cvtColor(p,cv.COLOR_RGB2GRAY)
@@ -40,8 +40,19 @@ def describe(rgb,b,depth=None):
     if depth is not None:
         dh,dw=depth.shape;z=depth[max(0,int(y*dh)):min(dh,math.ceil((y+h)*dh)),max(0,int(x*dw)):min(dw,math.ceil((x+w)*dw))]
         v=z[np.isfinite(z)]
-        if v.size:dep=float(np.median(v))
-    return dict(texture=texture,hog=unit(hog),identity=unit(color),axis=axis,depth=dep,depth_proxy=float(y+h),patch=g.tolist())
+        valid=depth[np.isfinite(depth)]
+        if v.size and valid.size:
+            # Normalize using frame percentiles; relative map only, not meters.
+            lo,hi=np.percentile(valid,[5,95])
+            if hi-lo>1e-8:dep=float(np.clip((np.median(v)-lo)/(hi-lo),0,1))
+    pose_axis=None
+    if pose is not None:
+        # COCO keypoints: shoulders 5/6, hips 11/12, normalized image coordinates.
+        z=np.asarray(pose,dtype=float)
+        if z.shape==(17,3) and np.isfinite(z).all() and min(z[[5,6,11,12],2])>=.5:
+            v=(z[5,:2]+z[6,:2]-z[11,:2]-z[12,:2])/2
+            if np.linalg.norm(v)>1e-6:pose_axis=unit(v)
+    return dict(pose_axis=pose_axis,texture=texture,hog=unit(hog),identity=unit(color),axis=axis,depth=dep,depth_proxy=float(y+h),patch=g.tolist())
 def cosine(a,b):
     if a is None or b is None:return None
     return float(np.clip(np.dot(a,b),0,1))
@@ -70,9 +81,14 @@ def cues(a,b):
     x,y=a.get('axis'),b.get('axis')
     if x is not None and y is not None:
         out.append((.04,(1+float(np.dot(x,y))/(np.linalg.norm(x)*np.linalg.norm(y)))/2))
+    p,q=a.get('pose_axis'),b.get('pose_axis')
+    if p is not None and q is not None:out.append((.06,(1+float(np.clip(np.dot(p,q),-1,1)))/2))
+    # Use actual supplied relative maps only when both observations have one.
+    p,q=a.get('depth'),b.get('depth')
+    if p is not None and q is not None:out.append((.08,math.exp(-3*abs(p-q))))
     # Perspective proxy is deliberately weak, and never treated as metric depth.
     x,y=a.get('depth_proxy'),b.get('depth_proxy')
-    if x is not None and y is not None:out.append((.03,math.exp(-3*abs(x-y))))
+    if (p is None or q is None) and x is not None and y is not None:out.append((.03,math.exp(-3*abs(x-y))))
     v=deformation(a.get('patch'),b.get('patch'))
     if v is not None:out.append((.06,v))
     return out
@@ -82,5 +98,8 @@ def selftest():
     assert cosine(x['texture'],x['texture'])>0.9999
     assert x['depth'] is None and x['depth_proxy']==1
     assert describe(a,[0,0,.01,.01])=={}
+    depth=np.arange(64*32,dtype=float).reshape(64,32)
+    pose=np.zeros((17,3));pose[:,2]=.9;pose[[5,6],1]=.2;pose[[11,12],1]=.6
+    z=describe(a,[0,0,1,1],depth,pose);assert abs(z['depth']-.5)<1e-9 and z['pose_axis']==[0.,-1.]
     assert all(0<=s<=1.000001 for _,s in cues(x,x))
 if __name__=='__main__':selftest();print('spatial evidence invariants passed')
