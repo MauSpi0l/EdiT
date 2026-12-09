@@ -1,0 +1,31 @@
+name: PR015 B integrated tracking and color
+on:
+  push:
+    branches: ['feature/pr015-b-integrated-masks-color']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pr015b-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-linear-render filmcraft_
+      - run: cargo +1.85.0 test --locked -p douno-linear-render temporal_tests
+      - run: cargo +1.85.0 test --locked -p douno-studio --test commands
+      - run: cargo +1.85.0 check --locked -p douno-studio --features desktop
+      - name: Actual editorial acceptance
+        if: runner.os == 'Linux'
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          cargo +1.85.0 test --locked -p douno-studio --test production timeline_tracking_mask_roundtrip -- --ignored --nocapture
+          cargo +1.85.0 test --locked -p douno-studio --test production mixed_hdr_sequence_delivery -- --ignored --nocapture
+          cargo +1.85.0 test --locked -p douno-studio --test production luma_session_http_roundtrip -- --ignored --nocapture
