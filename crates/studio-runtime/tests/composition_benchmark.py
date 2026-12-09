@@ -47,7 +47,7 @@ def dedup(boxes):
             out.append(b)
     return out
 
-def run(exe,manifest,selective=False):
+def run(exe,manifest,selective=False,experimental=False):
     root=manifest.resolve().parent
     cases=json.loads(manifest.read_text(encoding="utf-8"))["cases"]
     if not 1<=len(cases)<=1000: raise ValueError("Case count budget")
@@ -64,7 +64,7 @@ def run(exe,manifest,selective=False):
         if len(truth)>32: raise ValueError("Annotation budget")
         start=time.perf_counter()
         try:
-            raw=subprocess.run([str(exe),"aesthetic-composition",str(source),str(c["frame"])]+(["--selective"] if selective else []),check=True,capture_output=True,text=True,timeout=120).stdout
+            raw=subprocess.run([str(exe),"aesthetic-composition",str(source),str(c["frame"])]+(["--experimental-r12"] if experimental else ["--selective"] if selective else []),check=True,capture_output=True,text=True,timeout=120).stdout
             report=json.loads(raw)
             if report["source_sha256"]!=digest or report["frame"]!=c["frame"]: raise ValueError("Report identity mismatch")
             base=[box(r["bbox"]) for r in report["analysis"]["regions"]]
@@ -87,12 +87,12 @@ def run(exe,manifest,selective=False):
         metrics[name]={"tp":tp,"fp":fp,"fn":fn,"precision":tp/(tp+fp) if tp+fp else None,"recall":tp/(tp+fn) if tp+fn else None,"mean_best_iou_per_positive_frame":statistics.mean(vals) if vals else None}
     times=sorted(r["ms"] for r in valid)
     stages={k:statistics.median(r["stages_ms"][k] for r in valid) for k in ("input_verify_decode","rank","atlas") if valid and all(k in r["stages_ms"] for r in valid)}
-    return {"rank_mode":"selective" if selective else "full","median_stage_ms":stages,"failed_cases_count_as_false_negatives":True,"scope":"annotated contrast boxes, IoU >= 0.5; end-to-end wall time includes process/FFmpeg; no semantic segmentation claim","cases":len(rows),"valid":len(valid),"failures":len(rows)-len(valid),"metrics":metrics,"median_ms":statistics.median(times) if times else None,"p95_ms":times[math.ceil(.95*len(times))-1] if times else None,"rows":rows}
+    return {"rank_mode":"experimental_r12" if experimental else "selective" if selective else "full","median_stage_ms":stages,"failed_cases_count_as_false_negatives":True,"scope":"annotated contrast boxes, IoU >= 0.5; end-to-end wall time includes process/FFmpeg; no semantic segmentation claim","cases":len(rows),"valid":len(valid),"failures":len(rows)-len(valid),"metrics":metrics,"median_ms":statistics.median(times) if times else None,"p95_ms":times[math.ceil(.95*len(times))-1] if times else None,"rows":rows}
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("executable",type=Path);p.add_argument("manifest",type=Path);p.add_argument("output",type=Path)
-    p.add_argument("--selective",action="store_true");a=p.parse_args();result=run(a.executable.resolve(),a.manifest,a.selective)
+    p.add_argument("--selective",action="store_true");p.add_argument("--experimental-r12",action="store_true");a=p.parse_args();result=run(a.executable.resolve(),a.manifest,a.selective,a.experimental_r12)
     with a.output.open("x",encoding="utf-8") as f:json.dump(result,f,indent=2,allow_nan=False)
     print(json.dumps({k:v for k,v in result.items() if k!="rows"},indent=2))
     raise SystemExit(1 if result["failures"] else 0)
