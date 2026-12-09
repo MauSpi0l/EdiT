@@ -5,14 +5,14 @@ use douno_core::semantic::{self,Aesthetic,Cue};
 const W:usize=32;const H:usize=18;const RGB:usize=W*H*3;
 const MAX_ANALYSIS:u64=3600;
 #[derive(Clone,Debug)]
-struct Visual{luma:Vec<f32>,motion:Vec<f32>,scene:Vec<f32>,cuts:Vec<u64>,spatial:Vec<spatial_evidence::Spatial>}
+struct Visual{luma:Vec<f32>,motion:Vec<f32>,scene:Vec<f32>,cuts:Vec<u64>,spatial:Vec<spatial_evidence::Spatial>,composition:Vec<spatial_evidence::Analysis>}
 fn analyze_rgb(bytes:&[u8])->Result<Visual>{
  if bytes.is_empty()||bytes.len()%RGB!=0||bytes.len()/RGB>MAX_ANALYSIS as usize{return Err(err("Visual analysis frame budget/alignment"))}
- let mut v=Visual{luma:vec![],motion:vec![],scene:vec![],cuts:vec![0],spatial:vec![]};let mut prev=None;
+ let mut v=Visual{luma:vec![],motion:vec![],scene:vec![],cuts:vec![0],spatial:vec![],composition:vec![]};let mut prev=None;
  for f in bytes.chunks_exact(RGB){
  let y=f.chunks_exact(3).map(|p|(0.2126*p[0] as f32+0.7152*p[1] as f32+0.0722*p[2] as f32)/255.).sum::<f32>()/(W*H)as f32;
  let e=prev.and_then(|p|douno_audio_analysis::editorial::visual(p,f));
- v.spatial.push(spatial_evidence::describe(f,W,H).ok_or("Invalid spatial frame")?);v.luma.push(y);v.motion.push(e.map(|x|x.motion_proxy).unwrap_or(0.));v.scene.push(e.map(|x|x.scene).unwrap_or(0.));prev=Some(f);
+ v.spatial.push(spatial_evidence::describe(f,W,H).ok_or("Invalid spatial frame")?);v.composition.push(spatial_evidence::composition(f,W,H).ok_or("Invalid composition frame")?);v.luma.push(y);v.motion.push(e.map(|x|x.motion_proxy).unwrap_or(0.));v.scene.push(e.map(|x|x.scene).unwrap_or(0.));prev=Some(f);
  }
  // Compare against a local baseline; strong adjacent spikes are not silently classified as cuts.
  for i in 1..v.scene.len(){let a=i.saturating_sub(5);let b=(i+6).min(v.scene.len());let mut nearby:Vec<_>=(a..b).filter(|j|*j!=i).map(|j|v.scene[j]).collect();nearby.sort_by(f32::total_cmp);let median=nearby.get(nearby.len()/2).copied().unwrap_or(0.);
@@ -37,6 +37,13 @@ fn space(v:&Visual,a:u64,b:u64)->spatial_evidence::Spatial{
  // At most 12 frames per candidate; deterministic temporal sampling.
  let n=b-a;let mut z=spatial_evidence::Spatial::default();let count=n.min(12);
  for i in 0..count{let q=v.spatial[(a+i*n/count)as usize];for k in 0..2{z.center[k]+=q.center[k]/count as f32;z.spread[k]+=q.spread[k]/count as f32;}for k in 0..3{z.rgb[k]+=q.rgb[k]/count as f32;}z.occupancy+=q.occupancy/count as f32;z.contrast+=q.contrast/count as f32;z.confidence+=q.confidence/count as f32;}z
+}
+fn composition_span(v:&Visual,a:u64,b:u64)->spatial_evidence::Composition{
+ let n=b-a;let count=n.min(12);let mut out=spatial_evidence::Composition::default();
+ for i in 0..count{out.add(&v.composition[(a+i*n/count)as usize].descriptor,1./count as f32)}out
+}
+fn boundary_difference(a:&Visual,af:u64,b:&Visual,bf:u64)->spatial_evidence::Differences{
+ spatial_evidence::compare(&a.composition[af as usize].descriptor,&b.composition[bf as usize].descriptor)
 }
 fn boundaries(v:&Visual,p:&Aesthetic,cues:&[Cue])->(Vec<u64>,Vec<Value>){
  let mut out=vec![0];let mut report=vec![];let end=v.scene.len()as u64;
@@ -66,7 +73,7 @@ fn expand_bursts(base:&[u64],reference:&[u64],pulses:&[semantic::Pulse],p:&Aesth
 }
 fn profile_summary(v:&Visual)->Value{
  let mut lengths:Vec<_>=v.cuts.windows(2).map(|w|w[1]-w[0]).collect();lengths.sort_unstable();let frames=v.scene.len()as u64;let (l,m)=stats(v,0,frames);
- json!({"frames":frames,"shots":lengths.len(),"mean_shot_seconds":frames as f64/(30.*lengths.len()as f64),"median_shot_seconds":lengths[lengths.len()/2]as f64/30.,"mean_luma_code":l,"mean_pixel_motion":m,"spatial":space(v,0,frames),"cut_frames":v.cuts})
+ json!({"frames":frames,"shots":lengths.len(),"mean_shot_seconds":frames as f64/(30.*lengths.len()as f64),"median_shot_seconds":lengths[lengths.len()/2]as f64/30.,"mean_luma_code":l,"mean_pixel_motion":m,"spatial":space(v,0,frames),"composition":composition_span(v,0,frames),"shots_composition":v.cuts.windows(2).map(|w|json!({"span":w,"descriptor":composition_span(v,w[0],w[1]),"first_regions":v.composition[w[0] as usize].regions})).collect::<Vec<_>>(),"cut_frames":v.cuts})
 }
 pub fn describe(r:&Runner,reference:&Path)->Result<Value>{let s=inspect_mode(r,reference,false)?;let v=decode(r,&s)?;Ok(json!({"reference_sha256":s.sha256,"visual":profile_summary(&v),"clock":"CFR30 analysis; not source PTS","profiles":semantic::PROFILES}))}
 pub fn plan(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str)->Result<(Project,Value)>{plan_mode(r,reference,paths,music,style,0.)}
@@ -91,19 +98,23 @@ fn plan_mode(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str,bu
  let v=decode(r,&s)?;assets.push((s,v));
  }
  if assets.is_empty(){return Err(err("No eligible silent candidate sources; extract authorized B-roll without audio first"))}
- let mut project=Project{tone:p.tone.into(),music,..Default::default()};let mut used=vec![Vec::<(u64,u64)>::new();assets.len()];let mut choices=vec![];let mut last=None;
- for (i,w) in cuts.windows(2).enumerate(){r.check()?;let n=w[1]-w[0];let (ra,rb)=reference_spans[i];let (rl,rm)=stats(&rv,ra,rb);let rs=space(&rv,ra,rb);let mut best:Option<(f32,usize,u64)>=None;
+ let mut project=Project{tone:p.tone.into(),music,..Default::default()};let mut used=vec![Vec::<(u64,u64)>::new();assets.len()];let mut choices=vec![];let mut last=None;let mut previous:Option<(usize,u64,u64)>=None;
+ for (i,w) in cuts.windows(2).enumerate(){r.check()?;let n=w[1]-w[0];let (ra,rb)=reference_spans[i];let (rl,rm)=stats(&rv,ra,rb);let rs=space(&rv,ra,rb);let rc=composition_span(&rv,ra,rb);let mut best:Option<(f32,usize,u64)>=None;
  for (j,(s,v)) in assets.iter().enumerate(){let available=(v.scene.len()as u64).min(s.available);if n>available{continue}let max=available-n;let step=(max/64).max(1);let starts=(0..=max).step_by(step as usize).chain(std::iter::once(max)).chain(v.cuts.iter().copied().filter(|x|*x<=max));
  for a in starts{let b=a+n;if used[j].iter().any(|(x,y)|a<*y&&b>*x)||v.cuts.iter().any(|c|a<*c&&*c<b){continue}
- let(l,m)=stats(v,a,b);let score=1.-p.visual*(0.55*(l-rl).abs()+0.45*spatial_evidence::distance(rs,space(v,a,b)))-p.motion*((m-rm).abs()*5.).min(1.)-if last==Some(j){if burst_cuts.contains(&w[0]){0.25}else{0.05}}else{0.};
+ let(l,m)=stats(v,a,b);let candidate=composition_span(v,a,b);let diff=spatial_evidence::compare(&rc,&candidate);
+ // Preserve the reference's degree of contrast across cuts rather than
+ // blindly smoothing every cut (a deliberate contrast is also a match).
+ let continuity=previous.map_or(0.,|(pj,pe,re)|{let target=boundary_difference(&rv,re,&rv,ra);let actual=boundary_difference(&assets[pj].1,pe,v,a);(target.total-actual.total).abs()});
+ let score=1.-p.visual*(0.20*(l-rl).abs()+0.20*spatial_evidence::distance(rs,space(v,a,b))+0.45*diff.total+0.15*continuity)-p.motion*((m-rm).abs()*5.).min(1.)-if last==Some(j){if burst_cuts.contains(&w[0]){0.25}else{0.05}}else{0.};
  if best.as_ref().is_none_or(|x|score>x.0){best=Some((score,j,a))}
  }}
  let (score,j,a)=best.ok_or_else(||err(format!("Insufficient nonrepeating footage for reference shot {}; no project published",i+1)))?;
- let mut s=assets[j].0.clone();s.start=a;s.frames=n;s.id=key(&(i,&s.sha256,a,n))?[..24].into();s.reason=format!("Reference shot {}; visual match score {:.3}; no source overlap",i+1,score);used[j].push((a,a+n));last=Some(j);
- choices.push(json!({"shot":i+1,"timeline":[w[0],w[1]],"source_sha256":s.sha256,"source":[a,a+n],"score":score,"reference_luma":rl,"reference_motion":rm,"reference_spatial":rs,"candidate_spatial":space(&assets[j].1,a,a+n)}));project.shots.push(s);
+ let mut s=assets[j].0.clone();s.start=a;s.frames=n;s.id=key(&(i,&s.sha256,a,n))?[..24].into();s.reason=format!("Reference shot {}; visual match score {:.3}; no source overlap",i+1,score);used[j].push((a,a+n));last=Some(j);let continuity=previous.map(|(pj,pe,re)|json!({"reference":boundary_difference(&rv,re,&rv,ra),"candidate":boundary_difference(&assets[pj].1,pe,&assets[j].1,a)}));previous=Some((j,a+n-1,rb-1));
+ choices.push(json!({"shot":i+1,"timeline":[w[0],w[1]],"source_sha256":s.sha256,"source":[a,a+n],"score":score,"reference_luma":rl,"reference_motion":rm,"reference_spatial":rs,"candidate_spatial":space(&assets[j].1,a,a+n),"composition_difference":spatial_evidence::compare(&rc,&composition_span(&assets[j].1,a,a+n)),"boundary_continuity":continuity}));project.shots.push(s);
  }
  let frames=validate(&project)?;r.check()?;if hash(Path::new(&refshot.path))?!=refshot.sha256{return Err(err("Reference changed before publication"))}fingerprint(&project)?;
- Ok((project,json!({"profile":p,"reference_sha256":refshot.sha256,"reference":profile_summary(&rv),"frames":frames,"snapping":snaps,"matches":choices,"excluded":excluded,"music_bpm":map.as_ref().and_then(|m|m.bpm),"music_confidence":map.as_ref().map(|m|m.confidence),"audio_pulses":pulses,"burst_cut_frames":burst_cuts,"clock":"CFR30 analysis; no source PTS claim","review_required":true,"limitations":"luma, motion, color and 2D contrast distribution proxies; no semantic object, narrative, color grade, effect or lip sync matching"})))
+ Ok((project,json!({"profile":p,"reference_sha256":refshot.sha256,"reference":profile_summary(&rv),"frames":frames,"snapping":snaps,"matches":choices,"excluded":excluded,"music_bpm":map.as_ref().and_then(|m|m.bpm),"music_confidence":map.as_ref().map(|m|m.confidence),"audio_pulses":pulses,"burst_cut_frames":burst_cuts,"clock":"CFR30 analysis; no source PTS claim","review_required":true,"limitations":"2D composition, color-code distributions, contrast regions and boundary evidence; no semantic object, narrative, color grade, effect or lip sync matching"})))
 }
 #[cfg(test)]mod tests{use super::*;
  #[test]fn reference_boundaries(){let mut b=vec![0;RGB*30];b.extend(vec![255;RGB*30]);let v=analyze_rgb(&b).unwrap();assert_eq!(v.cuts,vec![0,30,60]);let (w,_)=boundaries(&v,semantic::profile("music_video").unwrap(),&[]);assert_eq!(w,vec![0,30,60]);}
