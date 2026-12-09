@@ -5,7 +5,8 @@ use douno_core::Result;
 pub fn valid(k:&[MaskKey])->bool{k.len()<=4096&&k.windows(2).all(|p|p[0].frame<p[1].frame)&&k.iter().all(|p|p.center.iter().all(|v|v.is_finite()&&(0.0..=1.).contains(v)))}
 pub fn center(keys:&[MaskKey],f:u64,default:[f32;2])->[f32;2]{if keys.is_empty(){return default}let i=keys.partition_point(|k|k.frame<=f);if i==0{return keys[0].center}if i==keys.len(){return keys[i-1].center}let(a,b)=(keys[i-1],keys[i]);let t=(f-a.frame)as f32/(b.frame-a.frame)as f32;std::array::from_fn(|c|a.center[c]+t*(b.center[c]-a.center[c]))}
 #[derive(Clone,Copy,Debug,Serialize)]pub struct Hit{pub x:usize,pub y:usize,pub score:f64,pub margin:f64,pub accepted:bool}
-pub fn locate(a:&[u8],b:&[u8],w:usize,h:usize,x:usize,y:usize,r:usize,search:usize)->Result<Hit>{if w.checked_mul(h)!=Some(a.len())||a.len()!=b.len()||w>4096||h>4096||!(2..=24).contains(&r)||search>32||x<r||y<r||x>=w.saturating_sub(r)||y>=h.saturating_sub(r){return Err("invalid tracking geometry".into())}let mut scores=Vec::new();for yy in y.saturating_sub(search).max(r)..=(y+search).min(h-r-1){for xx in x.saturating_sub(search).max(r)..=(x+search).min(w-r-1){let(mut sa,mut sb,mut aa,mut bb,mut ab,mut n)=(0.,0.,0.,0.,0.,0.);for j in 0..2*r+1{for i in 0..2*r+1{let p=a[(y-r+j)*w+x-r+i]as f64;let q=b[(yy-r+j)*w+xx-r+i]as f64;sa+=p;sb+=q;aa+=p*p;bb+=q*q;ab+=p*q;n+=1.;}}let va=aa-sa*sa/n;let vb=bb-sb*sb/n;let corr=if va/n<4.||vb/n<4.{-1.}else{(ab-sa*sb/n)/(va*vb).sqrt()};scores.push((corr,xx,yy));}}scores.sort_by(|a,b|b.0.total_cmp(&a.0));let(s,xx,yy)=scores[0];let second=scores.iter().find(|p|p.1.abs_diff(xx)>2||p.2.abs_diff(yy)>2).map_or(-1.,|p|p.0);let margin=s-second;Ok(Hit{x:xx,y:yy,score:s,margin,accepted:s>=0.80&&margin>=0.04})}
+pub fn locate(a:&[u8],b:&[u8],w:usize,h:usize,x:usize,y:usize,r:usize,search:usize)->Result<Hit>{locate_near(a,b,w,h,x,y,r,[x,y],[search,search])}
+fn locate_near(a:&[u8],b:&[u8],w:usize,h:usize,x:usize,y:usize,r:usize,center:[usize;2],radius:[usize;2])->Result<Hit>{if w.checked_mul(h)!=Some(a.len())||a.len()!=b.len()||w>4096||h>4096||!(2..=24).contains(&r)||radius.iter().any(|v|*v>32)||center[0]>=w||center[1]>=h||x<r||y<r||x>=w.saturating_sub(r)||y>=h.saturating_sub(r){return Err("invalid tracking geometry".into())}let mut scores=Vec::new();let cy=center[1].clamp(r,h-r-1);let cx=center[0].clamp(r,w-r-1);for yy in cy.saturating_sub(radius[1]).max(r)..=(cy+radius[1]).min(h-r-1){for xx in cx.saturating_sub(radius[0]).max(r)..=(cx+radius[0]).min(w-r-1){let(mut sa,mut sb,mut aa,mut bb,mut ab,mut n)=(0.,0.,0.,0.,0.,0.);for j in 0..2*r+1{for i in 0..2*r+1{let p=a[(y-r+j)*w+x-r+i]as f64;let q=b[(yy-r+j)*w+xx-r+i]as f64;sa+=p;sb+=q;aa+=p*p;bb+=q*q;ab+=p*q;n+=1.;}}let va=aa-sa*sa/n;let vb=bb-sb*sb/n;let corr=if va/n<4.||vb/n<4.{-1.}else{(ab-sa*sb/n)/(va*vb).sqrt()};scores.push((corr,xx,yy));}}scores.sort_by(|a,b|b.0.total_cmp(&a.0));let(s,xx,yy)=scores[0];let second=scores.iter().find(|p|p.1.abs_diff(xx)>2||p.2.abs_diff(yy)>2).map_or(-1.,|p|p.0);let margin=s-second;Ok(Hit{x:xx,y:yy,score:s,margin,accepted:s>=0.80&&margin>=0.04})}
 #[cfg(test)]mod tests{use super::*;#[test]fn translated(){let mut a=vec![0;64*48];let mut b=a.clone();for y in 15..26{for x in 15..26{let q=((x*67+y*103+x*y*29)%251)as u8;a[y*64+x]=q;b[(y+2)*64+x+4]=q;}}let h=locate(&a,&b,64,48,20,20,5,8).unwrap();assert!(h.accepted);assert_eq!((h.x,h.y),(24,22));}#[test]fn flat_rejected(){assert!(!locate(&[0;400],&[0;400],20,20,10,10,3,3).unwrap().accepted)}}
 /// Track one clip from a user-provided source-normalized seed, stop on ambiguity.
 pub fn clip(p:&douno_core::Project,style:&mut crate::compositor::Style,id:u64,seed:[f32;2],assume:bool,color_layer:Option<usize>)->Result<serde_json::Value>{use douno_core::TrackKind;let c=p.tracks.iter().filter(|t|t.kind==TrackKind::Video).flat_map(|t|&t.clips).find(|c|c.id==id).ok_or("video clip not found")?;if c.locked{return Err("locked clip".into())}if !seed.iter().all(|v|(0.0..=1.).contains(v)){return Err("seed outside normalized source".into())}let a=p.assets.iter().find(|a|a.id==c.asset_id).ok_or("missing asset")?;let s=crate::source::Source::inspect(a,assume,Some(192))?;let mut dec=std::collections::BTreeMap::new();let mut opens=0;let mut prev=Vec::new();let mut keys=vec![MaskKey{frame:0,center:seed}];let mut hits=Vec::new();let(mut x,mut y)=((seed[0]*s.w as f32)as usize,(seed[1]*s.h as f32)as usize);let mut stopped=None;for f in (0..c.frames).step_by(2).take(4096){let ordinal=s.ordinal(crate::retime::sample(&p.profile,c,style.retime.get(&id),f)?)?;crate::source::load_at(&mut dec,id,&s,ordinal,&mut opens,&||false)?;let cur:Vec<u8>=dec[&id].raw.chunks_exact(8).map(|q|((q[1]as u32*54+q[3]as u32*183+q[5]as u32*19)/256)as u8).collect();if !prev.is_empty(){let h=consensus(&prev,&cur,s.w,s.h,x,y,5,10)?;hits.push(serde_json::json!({"frame":f,"hit":h}));if !h.accepted{stopped=Some(f);break}let back=consensus(&cur,&prev,s.w,s.h,h.x,h.y,5,10)?;if !back.accepted||back.x.abs_diff(x)>1||back.y.abs_diff(y)>1{stopped=Some(f);break}(x,y)=(h.x,h.y);keys.push(MaskKey{frame:f,center:[(x as f32+0.5)/s.w as f32,(y as f32+0.5)/s.h as f32]});}prev=cur;}let l=style.layers.entry(id).or_default();let default_mask=crate::compositor::Mask{shape:crate::compositor::Shape::Ellipse,center:seed,size:[0.2,0.2],feather:0.15,invert:false};let last=keys.last().map(|k|k.frame);if let Some(i)=color_layer{let g=l.color_layers.get_mut(i).ok_or("color layer index missing")?;if g.mask.is_none(){g.mask=Some(default_mask);}g.mask_keys=keys;}else{if l.mask.is_none(){l.mask=Some(default_mask);}l.mask_keys=keys;}style.validate()?;Ok(serde_json::json!({"clip":id,"color_layer":color_layer,"stopped_at":stopped,"last_key":last,"hits":hits,"policy":"hold last accepted center, review manually"}))}
@@ -20,7 +21,7 @@ pub fn consensus(a:&[u8],b:&[u8],w:usize,h:usize,x:usize,y:usize,r:usize,search:
 pub struct ManualKey{pub frame:u64,pub points:Vec<[f32;2]>,pub polygon:Vec<[f32;2]>}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ManualTrack{pub keys:Vec<ManualKey>,pub feather:f32,#[serde(default)]pub model:MotionModel}
+pub struct ManualTrack{pub keys:Vec<ManualKey>,pub feather:f32,#[serde(default)]pub model:MotionModel,#[serde(default)]pub adaptive_support:bool}
 #[derive(Clone,Copy,Debug,Default,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum MotionModel{#[default] Similarity,Affine}
@@ -103,10 +104,10 @@ fn global_point(a:&[u8],b:&[u8],w:usize,h:usize,p:Point)->Option<Hit>{
 }
 /// Deterministic exhaustive consensus over <=8 matches (at most 255 subsets).
 /// Inferred points are not measurements and cannot update appearance.
-fn robust_fit(a:&[Point],b:&[Option<Point>],w:usize,h:usize,model:MotionModel)->Option<(MotionFit,Vec<bool>)>{
+fn robust_fit_policy(a:&[Point],b:&[Option<Point>],w:usize,h:usize,model:MotionModel,adaptive:bool)->Option<(MotionFit,Vec<bool>)>{
  let n=a.len();if n==0||n>8||n!=b.len(){return None}
  let minimum=match model{MotionModel::Affine=>4,MotionModel::Similarity=>if n==1{1}else{2}};
- let required=minimum.max((2*n+2)/3);
+ let required=minimum.max(if adaptive&&n>=5{n/2+1}else{(2*n+2)/3});
  let mut best:Option<(MotionFit,Vec<bool>,usize)>=None;
  let mut conflict=false;
  let project=|f:&MotionFit,p:Point|{let x=p[0]as f64*w as f64;let y=p[1]as f64*h as f64;[(f.matrix[0][0]*x+f.matrix[0][1]*y+f.translation[0])/w as f64,(f.matrix[1][0]*x+f.matrix[1][1]*y+f.translation[1])/h as f64]};
@@ -117,6 +118,8 @@ fn robust_fit(a:&[Point],b:&[Option<Point>],w:usize,h:usize,model:MotionModel)->
  let Some(seed)=geometry(&aa,&bb,w,h,model)else{continue};
  let support:Vec<_>=(0..n).map(|i|b[i].is_some_and(|p|{let q=project(&seed,a[i]);((q[0]-p[0]as f64)*w as f64).hypot((q[1]-p[1]as f64)*h as f64)<=2.})).collect();
  let k=support.iter().filter(|v|**v).count();if k<required{continue}
+ // A majority is not enough when the surviving points all lie in one corner.
+ if k<(2*n+2)/3{let span=|mask:&[bool],axis:usize|{let (lo,hi)=a.iter().zip(mask).filter(|(_,v)|**v).fold((f32::INFINITY,f32::NEG_INFINITY),|(lo,hi),(p,_)|(lo.min(p[axis]),hi.max(p[axis])));hi-lo};let all=vec![true;n];if (0..2).any(|axis|span(&all,axis)>0.04&&span(&support,axis)<0.65*span(&all,axis)){continue}}
  let ids:Vec<_>=(0..n).filter(|&i|support[i]).collect();let aa:Vec<_>=ids.iter().map(|&i|a[i]).collect();let bb:Vec<_>=ids.iter().map(|&i|b[i].unwrap()).collect();
  let Some(fit)=geometry(&aa,&bb,w,h,model)else{continue};
  // Equally supported but materially different motion must not be resolved by ordering.
@@ -125,6 +128,8 @@ fn robust_fit(a:&[Point],b:&[Option<Point>],w:usize,h:usize,model:MotionModel)->
  }
  if conflict{return None}best.map(|(f,m,_)|(f,m))
 }
+#[cfg(test)]
+fn robust_fit(a:&[Point],b:&[Option<Point>],w:usize,h:usize,model:MotionModel)->Option<(MotionFit,Vec<bool>)>{robust_fit_policy(a,b,w,h,model,false)}
 /// Different patch supports compensate for small occlusions and texture changes.
 /// A strong ambiguous primary match cannot be bypassed by a smaller window.
 fn local_multiscale(a:&[u8],b:&[u8],w:usize,h:usize,x:usize,y:usize)->Result<Hit>{
@@ -134,18 +139,18 @@ fn local_multiscale(a:&[u8],b:&[u8],w:usize,h:usize,x:usize,y:usize)->Result<Hit
  let h0=locate(a,b,w,h,x,y,r,24)?;if h0.accepted&&h0.score>=0.88&&h0.margin>=0.08{return Ok(h0)}
  }Ok(q)
 }
-fn measure_supported(frame:u64,prior:&ManualKey,from:&[u8],to:&[u8],rgb:&[u8],w:usize,h:usize,memory:&mut [Appearance],global:bool,model:MotionModel,prior_support:&[bool])->Result<Option<(ManualKey,ManualEvidence)>>{
+fn measure_supported(frame:u64,prior:&ManualKey,from:&[u8],to:&[u8],rgb:&[u8],w:usize,h:usize,memory:&mut [Appearance],global:bool,model:MotionModel,prior_support:&[bool],adaptive:bool,prediction:Option<(&ManualKey,[f32;2])>)->Result<Option<(ManualKey,ManualEvidence)>>{
  let n=prior.points.len();let mut measured=vec![None;n];let mut stats=vec![(0f32,0f64,0f64);n];
  for (i,&p) in prior.points.iter().enumerate(){if !prior_support.get(i).copied().unwrap_or(false){continue}let Some((x,y))=point_pixel(p,w,h)else{continue};
- let q=if global{let Some(q)=global_point(from,to,w,h,p)else{continue};q}else{local_multiscale(from,to,w,h,x,y)?};
+ let q=if global{let Some(q)=global_point(from,to,w,h,p)else{continue};q}else{let q=local_multiscale(from,to,w,h,x,y)?;if q.accepted||q.score>=0.80{q}else if let Some((older,sigma))=prediction{let old=older.points[i];let cx=(x as f32+(p[0]-old[0])*w as f32).round().clamp(0.,(w-1)as f32)as usize;let cy=(y as f32+(p[1]-old[1])*h as f32).round().clamp(0.,(h-1)as f32)as usize;let radius=sigma.map(|v|(8.+3.*v).round().clamp(10.,24.)as usize);locate_near(from,to,w,h,x,y,5,[cx,cy],radius)?}else{q}};
  if !q.accepted{continue}
- let back=if global{let Some(q)=global_point(to,from,w,h,[(q.x as f32+0.5)/w as f32,(q.y as f32+0.5)/h as f32])else{continue};q}else{if q.x<5||q.y<5||q.x>=w.saturating_sub(5)||q.y>=h.saturating_sub(5){continue}local_multiscale(to,from,w,h,q.x,q.y)?};
+ let back=if global{let Some(q)=global_point(to,from,w,h,[(q.x as f32+0.5)/w as f32,(q.y as f32+0.5)/h as f32])else{continue};q}else{if q.x<5||q.y<5||q.x>=w.saturating_sub(5)||q.y>=h.saturating_sub(5){continue}let back=local_multiscale(to,from,w,h,q.x,q.y)?;if back.accepted||back.score>=0.80{back}else{locate_near(to,from,w,h,q.x,q.y,5,[x,y],[24,24])?}};
  let err=(back.x.abs_diff(x)as f64).hypot(back.y.abs_diff(y)as f64);if !back.accepted||err>1.5{continue}
  let pt=[(q.x as f32+0.5)/w as f32,(q.y as f32+0.5)/h as f32];let Some(score)=patch(pt,w,h).and_then(|r|memory[i].score(rgb,w,h,r))else{continue};
  if score<(if global{0.82}else{0.65}){continue}
  measured[i]=Some(pt);stats[i]=(score,q.margin.min(back.margin),err);
  }
- let Some((fit,support))=robust_fit(&prior.points,&measured,w,h,model)else{return Ok(None)};
+ let strict=robust_fit_policy(&prior.points,&measured,w,h,model,false);let fit_result=if strict.is_some()||!adaptive||global{strict}else{for i in 0..n{if stats[i].0<0.90||stats[i].1<0.10||stats[i].2>1.{measured[i]=None}}robust_fit_policy(&prior.points,&measured,w,h,model,true)};let Some((fit,support))=fit_result else{return Ok(None)};
  let Some(polygon)=map_polygon(&fit,&prior.polygon,w,h)else{return Ok(None)};
  let m=fit.matrix;let t=fit.translation;let mut points=Vec::with_capacity(n);
  let(mut appearance,mut min_margin,mut fb)=(1f32,1f64,0f64);
@@ -156,7 +161,7 @@ fn measure_supported(frame:u64,prior:&ManualKey,from:&[u8],to:&[u8],rgb:&[u8],w:
  Ok(Some((ManualKey{frame,points,polygon},ManualEvidence{frame,state:if global{"recovered"}else if missing>0{"partial_support"}else{"tracked"},appearance:Some(appearance),min_margin:Some(min_margin),fb_error_px:Some(fb),motion_sigma_px:sigma,residual_covariance_px2:Some(cov),transform:Some(fit),observed_points:support,learned})))
 }
 #[cfg(test)]
-fn measure(frame:u64,prior:&ManualKey,from:&[u8],to:&[u8],rgb:&[u8],w:usize,h:usize,memory:&mut [Appearance],global:bool,model:MotionModel)->Result<Option<(ManualKey,ManualEvidence)>>{measure_supported(frame,prior,from,to,rgb,w,h,memory,global,model,&vec![true;prior.points.len()])}
+fn measure(frame:u64,prior:&ManualKey,from:&[u8],to:&[u8],rgb:&[u8],w:usize,h:usize,memory:&mut [Appearance],global:bool,model:MotionModel)->Result<Option<(ManualKey,ManualEvidence)>>{measure_supported(frame,prior,from,to,rgb,w,h,memory,global,model,&vec![true;prior.points.len()],false,None)}
 pub fn manual_clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64,cfg:&ManualTrack,assume:bool,cancel:&dyn Fn()->bool)->Result<ManualReport>{
  use douno_core::TrackKind;
  let clip=p.tracks.iter().filter(|t|t.kind==TrackKind::Video).flat_map(|t|&t.clips).find(|c|c.id==id).ok_or("Missing video clip")?;
@@ -179,15 +184,15 @@ pub fn manual_clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64
  let mut last=a;
  for f in a+1..b{if cancel(){return Err("Manual tracking cancelled".into())}
  let prior=keys[last].as_ref().unwrap();let mut found=None;
- if last+1==f{found=measure_supported(f as u64,prior,&frames[last].1,&frames[f].1,&frames[f].0,w,h,&mut memory,false,cfg.model,&evidence[last].as_ref().unwrap().observed_points)?;}
- if found.as_ref().is_none_or(|(_,e)|e.observed_points.iter().any(|v|!*v))&&scans<12{scans+=1;let recovered=measure_supported(f as u64,seed,&frames[a].1,&frames[f].1,&frames[f].0,w,h,&mut memory,true,cfg.model,&vec![true;n])?;if let Some((k,e))=recovered{if found.as_ref().is_none_or(|(_,old)|e.observed_points.iter().filter(|v|**v).count()>old.observed_points.iter().filter(|v|**v).count()){found=Some((k,e));}}}
+ if last+1==f{found=measure_supported(f as u64,prior,&frames[last].1,&frames[f].1,&frames[f].0,w,h,&mut memory,false,cfg.model,&evidence[last].as_ref().unwrap().observed_points,cfg.adaptive_support,if last>a{keys[last-1].as_ref().map(|k|(k,evidence[last].as_ref().unwrap().motion_sigma_px))}else{None})?;}
+ if found.as_ref().is_none_or(|(_,e)|e.observed_points.iter().any(|v|!*v))&&scans<12{scans+=1;let recovered=measure_supported(f as u64,seed,&frames[a].1,&frames[f].1,&frames[f].0,w,h,&mut memory,true,cfg.model,&vec![true;n],false,None)?;if let Some((k,e))=recovered{if found.as_ref().is_none_or(|(_,old)|e.observed_points.iter().filter(|v|**v).count()>old.observed_points.iter().filter(|v|**v).count()){found=Some((k,e));}}}
  if let Some((k,e))=found{keys[f]=Some(k);evidence[f]=Some(e);last=f;}
  }
  // Backfill only genuinely observed gaps from the next explicit correction,
  // never interpolate an occlusion. Stop when the first backward check fails.
  if let Some(next)=cfg.keys.get(i+1){let mut reverse=anchor_memory(&frames[b].0,w,h,next).ok_or("Invalid correction seed")?;let mut prior=next.clone();let mut support=vec![true;n];
  for f in (a+1..b).rev(){if cancel(){return Err("Manual tracking cancelled".into())}
- let Some((k,mut e))=measure_supported(f as u64,&prior,&frames[f+1].1,&frames[f].1,&frames[f].0,w,h,&mut reverse,false,cfg.model,&support)?else{break};
+ let Some((k,mut e))=measure_supported(f as u64,&prior,&frames[f+1].1,&frames[f].1,&frames[f].0,w,h,&mut reverse,false,cfg.model,&support,cfg.adaptive_support,None)?else{break};
  if let Some(forward)=&keys[f]{
  let disagreement=forward.points.iter().zip(&k.points).chain(forward.polygon.iter().zip(&k.polygon)).map(|(p,q)|((p[0]-q[0])*w as f32).hypot((p[1]-q[1])*h as f32)).fold(0.,f32::max);
  if disagreement>3.{keys[f]=None;e.state="correction_conflict";e.learned=false;evidence[f]=Some(e);}else{if let Some(ev)=&mut evidence[f]{ev.state="bidirectional";}}
@@ -239,4 +244,9 @@ pub fn manual_clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64
  let c=scene(&pts,8,None);
  let (_,recovered)=measure(2,&key,&gray(&a),&gray(&c),&c,120,80,&mut memory,true,MotionModel::Similarity).unwrap().unwrap();assert!(recovered.observed_points.iter().all(|v|*v));assert!(!recovered.learned);
  }
+}
+
+#[cfg(test)]mod adaptive_tests{use super::*;
+ #[test]fn adaptive_majority_requires_spatial_coverage(){let a=[[0.2,0.2],[0.3,0.2],[0.2,0.3],[0.3,0.3],[0.6,0.2],[0.2,0.6],[0.6,0.6],[0.4,0.4]];let mut b=a.map(|p|Some([p[0]+0.1,p[1]+0.05]));for i in [1,3,7]{b[i]=None}assert!(robust_fit_policy(&a,&b,100,100,MotionModel::Similarity,false).is_none());assert_eq!(robust_fit_policy(&a,&b,100,100,MotionModel::Similarity,true).unwrap().1.iter().filter(|v|**v).count(),5);let mut c=a.map(|p|Some([p[0]+0.1,p[1]+0.05]));for i in [4,5,6]{c[i]=None}assert!(robust_fit_policy(&a,&c,100,100,MotionModel::Similarity,true).is_none());}
+ #[test]fn directional_center(){let mut a=vec![0;96*64];let mut b=a.clone();for y in 15..26{for x in 15..26{let v=((x*67+y*103+x*y*29)%251)as u8;a[y*96+x]=v;b[(y+3)*96+x+40]=v;}}let q=locate_near(&a,&b,96,64,20,20,5,[60,23],[8,8]).unwrap();assert!(q.accepted);assert_eq!((q.x,q.y),(60,23));}
 }
