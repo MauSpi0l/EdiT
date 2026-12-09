@@ -31,3 +31,26 @@ pub fn plan(j:&Path,start:u64,count:u64)->Result<Value>{
  }
  Ok(json!({"revision":status.revision,"document_sha256":status.document_sha256,"frames":frames,"scope":"timeline dependency fingerprints only; bind provider/version, temporal halo, mix/HDR settings and artifact integrity before reuse","applied":false}))
 }
+
+/// Conservative cross-revision invalidation. Only motion_color_v1 changes
+/// are accepted; every other change falls back to full invalidation.
+pub(crate) fn motion_dirty(a:&migration::Document,b:&migration::Document)->Option<Vec<(u64,u64)>>{
+ let strip=|d:&migration::Document|{
+ let mut z=d.clone();
+ let ids:std::collections::BTreeSet<_>=z.effects.iter().filter(|(_,e)|e.domain=="motion_color_v1").map(|(k,_)|k.clone()).collect();
+ z.effects.retain(|k,_|!ids.contains(k));for t in &mut z.sequence.tracks{for i in &mut t.items{i.effects.retain(|k|!ids.contains(k));}}z
+ };
+ if strip(a)!=strip(b){return None}
+ let mut dirty=vec![];
+ for t in &b.sequence.tracks{for i in &t.items{
+ let k=format!("motion:{}",i.id);
+ if a.effects.get(&k)!=b.effects.get(&k){
+ if t.role!=Role::Video{return None}
+ dirty.push((i.timeline.start.ticks.try_into().ok()?,i.timeline.end_exclusive.ticks.try_into().ok()?));
+ }
+ }}
+ // Require every changed effect to be represented by a known clip.
+ let changed:std::collections::BTreeSet<_>=a.effects.keys().chain(b.effects.keys()).filter(|k|a.effects.get(*k)!=b.effects.get(*k)).collect();
+ if changed.len()!=dirty.len(){return None}
+ Some(dirty)
+}
