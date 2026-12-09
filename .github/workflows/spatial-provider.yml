@@ -25,6 +25,7 @@ jobs:
       - run: python providers/spatial/opencv_provider.py self-test --output opencv-report.json
       - run: python providers/spatial/acceptance.py guided-flow.json
       - run: python providers/spatial/region_acceptance.py region-report.json
+      - run: python providers/spatial/small_acceptance.py small-report.json
       - uses: actions/upload-artifact@v4
         with:
           name: spatial-opencv-${{ matrix.os }}
@@ -32,3 +33,4 @@ jobs:
             opencv-report.json
             guided-flow.json
             region-report.json
+            small-report.json
