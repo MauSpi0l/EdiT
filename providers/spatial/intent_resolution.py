@@ -153,21 +153,23 @@ def grouped_calibration(rows):
     if not rows or len(rows)>100000:raise ValueError('calibration size')
     groups={r['group'] for r in rows}
     if len(groups)<2:raise ValueError('independent source groups required')
-    tables={g:{} for g in groups}
+    from collections import defaultdict
+    totals=defaultdict(lambda:[0,0]);local=defaultdict(lambda:[0,0]);global_y=0;group_totals=defaultdict(lambda:[0,0])
     for r in rows:
         if type(r['hit'])!=bool:raise ValueError('label')
-        k=confidence_bin(r['margin'])
-        for g in groups:
-            if g==r['group']:continue
-            y,n=tables[g].get(k,(0,0))
-            tables[g][k]=(y+int(r['hit']),n+1)
-    estimates=[]
+        k=confidence_bin(r['margin']);g=r['group'];y=int(r['hit'])
+        for t in (totals[k],local[g,k],group_totals[g]):
+            t[0]+=y;t[1]+=1
+        global_y+=y
+    estimates=[];baseline=[]
     for r in rows:
-        y,n=tables[r['group']].get(confidence_bin(r['margin']),(0,0))
-        p=(y+1)/(n+2)
-        estimates.append(dict(group=r['group'],probability=p,calibration_examples=n,hit=r['hit']))
+        k=confidence_bin(r['margin']);g=r['group'];y,n=totals[k];ly,ln=local[g,k];gy,gn=group_totals[g]
+        p=(y-ly+1)/(n-ln+2);base=(global_y-gy+1)/(len(rows)-gn+2)
+        estimates.append(dict(group=g,probability=p,calibration_examples=n-ln,hit=r['hit']))
+        baseline.append((base-r['hit'])**2)
     brier=sum((r['probability']-r['hit'])**2 for r in estimates)/len(estimates)
-    return dict(scope='source-held-out region hit calibration; dependent variants, not personalized preference',brier=brier,rows=estimates)
+    constant=sum(baseline)/len(baseline)
+    return dict(scope='source-held-out region hit calibration; dependent variants, not personalized preference',brier=brier,heldout_constant_brier=constant,promotion_allowed=brier<constant,rows=estimates)
 
 def segment_targeted(rgb,selection,model):
     """One SAM embedding and one retained mask per specific prompt.
