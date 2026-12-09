@@ -1,5 +1,5 @@
 //! Local, bounded editorial batch. The same pure kernel serves CLI and MCP.
-use douno_studio::Result;
+use crate::Result;
 use douno_audio_analysis::editorial::{self as qt,Action,Style,Context,Protection,Material};
 use serde::Deserialize;
 use serde_json::{json,Value};
@@ -11,7 +11,7 @@ const VERSION:&str="2025-11-25";
 struct Request{style:String,events:Vec<Event>}
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]
 struct Event{sample:u64,rhythm:f32,accent:f32,scene:f32,motion:f32,protection:String,locked:bool,overlap:u64}
-fn schema()->Value{douno_studio::agent_contract::editorial_schema()}
+fn schema()->Value{crate::agent_contract::editorial_schema()}
 pub fn batch(args:Value)->Result<Value>{
  let r:Request=serde_json::from_value(args)?;
  let style=match r.style.as_str(){"music"=>Style::MusicVideo,"dialogue"=>Style::Dialogue,"cine"=>Style::Cinematic,"product"=>Style::Product,_=>return Err("unknown style".into())};
@@ -27,8 +27,8 @@ pub fn batch(args:Value)->Result<Value>{
  Ok(json!({"v":1,"sample_rate":48000,"held":holds,"proposals":decisions,"applied":false}))
 }
 
- fn executable()->Value{douno_studio::agent_contract::executable()}
- fn contract_digest()->Result<String>{douno_studio::agent_contract::executable_digest()}
+ fn executable()->Value{crate::agent_contract::executable()}
+ fn contract_digest()->Result<String>{crate::agent_contract::executable_digest()}
  pub fn discover(args:Value)->Result<Value>{
  #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Query{#[serde(default)]known:Option<String>,#[serde(default)]id:Option<u16>}
  let q:Query=serde_json::from_value(args)?;let digest=contract_digest()?;
@@ -37,7 +37,7 @@ pub fn batch(args:Value)->Result<Value>{
  let selected:Vec<_>=ops.iter().filter(|o|q.id.is_none_or(|id|o["id"].as_u64()==Some(id as u64))).collect();
  Ok(json!({"v":4,"digest":digest,"operations":selected,"max_calls":32,"mutates":false,"references":"$ref:[earlier_call_index,JSON_pointer_to_value]","select":"optional array of call indices","inputs":"shared named arguments; reference with {$arg:name}","session_cache":{"entries":128,"serialized_bytes":1048576,"scope":"stdio process; successful pure computations only"}}))
  }
- fn execute_one(id:u16,args:Value)->Result<Value>{static CATALOG:std::sync::OnceLock<Value>=std::sync::OnceLock::new();let catalog=CATALOG.get_or_init(executable);let op=catalog.as_array().unwrap().iter().find(|o|o["id"].as_u64()==Some(id as u64)).ok_or("Operation unavailable; no writes permitted")?;douno_studio::agent_contract::validate_value(&op["args"],&args)?;let result=dispatch(id,args)?;douno_studio::agent_contract::validate_value(&op["output"],&result)?;Ok(result)}
+ fn execute_one(id:u16,args:Value)->Result<Value>{static CATALOG:std::sync::OnceLock<Value>=std::sync::OnceLock::new();let catalog=CATALOG.get_or_init(executable);let op=catalog.as_array().unwrap().iter().find(|o|o["id"].as_u64()==Some(id as u64)).ok_or("Operation unavailable; no writes permitted")?;crate::agent_contract::validate_value(&op["args"],&args)?;let result=dispatch(id,args)?;crate::agent_contract::validate_value(&op["output"],&result)?;Ok(result)}
  fn dispatch(id:u16,args:Value)->Result<Value>{match id{
  1=>{use sha2::{Sha256,Digest};let bytes:Vec<u8>=args.as_array().unwrap().iter().map(|v|v.as_u64().unwrap() as u8).collect();Ok(json!(format!("{:x}",Sha256::digest(&bytes))))},
  3=>{let a=args.as_array().unwrap();let style=match a[0].as_str().unwrap(){"music"=>Style::MusicVideo,"dialogue"=>Style::Dialogue,"cine"=>Style::Cinematic,"product"=>Style::Product,_=>return Err("Unknown style".into())};let c=Context{sample:0,rhythm:a[1].as_f64().unwrap() as f32,accent:a[2].as_f64().unwrap() as f32,scene:a[3].as_f64().unwrap() as f32,motion:0.,speech:false,locked:false};Ok(json!(qt::decide(c,style,None).score))},
@@ -62,13 +62,13 @@ pub fn batch(args:Value)->Result<Value>{
  Value::Array(a)=>Ok(Value::Array(a.into_iter().map(|v|resolve_refs(v,map,results,inputs,depth+1,budget)).collect::<Result<Vec<_>>>()?)),
  other=>Ok(other)
  }}
- #[derive(Default)]struct SessionCache{entries:std::collections::VecDeque<(String,Value,usize)>,bytes:usize}
+ #[derive(Default)]pub(crate) struct SessionCache{entries:std::collections::VecDeque<(String,Value,usize)>,bytes:usize}
  impl SessionCache{
  fn get(&self,k:&str)->Option<Value>{self.entries.iter().find(|(key,_,_)|key==k).map(|(_,v,_)|v.clone())}
  fn put(&mut self,k:String,v:Value)->Result<()>{let n=serde_json::to_vec(&v)?.len()+k.len();if n>1048576{return Ok(())}while self.entries.len()>=128||self.bytes+n>1048576{if let Some((_,_,size))=self.entries.pop_front(){self.bytes-=size;}else{break}}self.bytes+=n;self.entries.push_back((k,v,n));Ok(())}
  }
  pub fn compact(args:Value)->Result<Value>{compact_session(args,&mut SessionCache::default())}
- fn compact_session(args:Value,cache:&mut SessionCache)->Result<Value>{
+ pub(crate) fn compact_session(args:Value,cache:&mut SessionCache)->Result<Value>{
  #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Packet{digest:String,calls:Vec<(u16,Value)>,#[serde(default)]select:Option<Vec<usize>>,#[serde(default)]inputs:std::collections::BTreeMap<String,Value>}
  let packet_bytes=serde_json::to_vec(&args)?.len();let p:Packet=serde_json::from_value(args)?;if p.digest!=contract_digest()?{return Err("Executable catalog changed; discover again".into())}if !(1..=32).contains(&p.calls.len()){return Err("Call budget".into())}
  if p.inputs.len()>32||p.inputs.keys().any(|k|k.is_empty()||k.len()>32||!k.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'))||serde_json::to_vec(&p.inputs)?.len()>131072{return Err("Shared input budget or name".into())}
@@ -78,7 +78,7 @@ pub fn batch(args:Value)->Result<Value>{
  let mut budget=262144usize;
  let args=match resolve_refs(args,&map,&results,&p.inputs,0,&mut budget){Ok(v)=>v,Err(e)=>{blocked+=1;map.push(results.len());results.push(json!([id,false,e.to_string()]));continue}};
  let arg_bytes=serde_json::to_vec(&args)?.len();if arg_bytes>262144{return Err("Resolved argument size limit".into())}expanded_arg_bytes+=arg_bytes;
- let k=douno_studio::key(&(&p.digest,id,&args))?;if let Some(i)=seen.get(&k){map.push(*i);reused+=1;continue}
+ let k=crate::key(&(&p.digest,id,&args))?;if let Some(i)=seen.get(&k){map.push(*i);reused+=1;continue}
  unique_arg_bytes+=arg_bytes;
  let row=if let Some(v)=cache.get(&k){session_hits+=1;json!([id,true,v])}else{executed+=1;match execute_one(id,args){Ok(v)=>{cache.put(k.clone(),v.clone())?;json!([id,true,v])},Err(e)=>{errors+=1;json!([id,false,e.to_string()])}}};let i=results.len();seen.insert(k,i);map.push(i);results.push(row);
  }
@@ -92,7 +92,7 @@ pub fn batch(args:Value)->Result<Value>{
  #[test]fn catalog_identity(){let d=contract_digest().unwrap();assert_eq!(discover(json!({"known":d})).unwrap()["unchanged"],true);assert!(compact(json!({"digest":"wrong","calls":[[4,[0,1,0]]]})).is_err());}
  #[test]fn bounds_and_endpoints(){assert_eq!(execute_one(4,json!([0,1,0])).unwrap(),json!(0.0));assert_eq!(execute_one(4,json!([0,1,1])).unwrap(),json!(1.0));assert!(execute_one(4,json!([0,1,2])).is_err());assert!(execute_one(7,json!([[0,0,0],[0,0,0,0,0,0]])).is_err());}
  }
-fn negotiation(args:Value)->Result<Value>{#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct N{digest:String,ids:Vec<u16>}let n:N=serde_json::from_value(args)?;douno_studio::agent_contract::executable_negotiate(&n.digest,&n.ids)}
+pub(crate) fn negotiation(args:Value)->Result<Value>{#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct N{digest:String,ids:Vec<u16>}let n:N=serde_json::from_value(args)?;crate::agent_contract::executable_negotiate(&n.digest,&n.ids)}
 fn tools()->Value{json!({"tools":[
 {"name":"negotiate_compact","description":"Check available read-only CPU operations against catalog digest. No GPU or write authorization.","inputSchema":{"type":"object","additionalProperties":false,"required":["digest","ids"],"properties":{"digest":{"type":"string"},"ids":{"type":"array","minItems":1,"maxItems":32,"uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":65535}}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}},
 {"name":"editorial_batch","description":"Propose local edits from ordered 48 kHz sample events. No writes. Rows: sample, material (1 cut,2 dissolve,3 slide,4 color pulse,5 lower third), duration samples, sound accent.","inputSchema":schema(),"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}},
@@ -101,13 +101,13 @@ fn tools()->Value{json!({"tools":[
 ]})}
 
  // Scope is selected by the local operator at startup, never by RPC arguments.
- struct ProjectScope{journal:std::path::PathBuf,allow_edits:bool,pending:Option<(String,douno_studio::commands::Request)>}
+ struct ProjectScope{journal:std::path::PathBuf,allow_edits:bool,pending:Option<(String,crate::commands::Request)>}
  impl ProjectScope{
- fn open(path:&std::path::Path,allow_edits:bool)->Result<Self>{let journal=std::fs::canonicalize(path)?;douno_studio::commands::status(&journal)?;Ok(Self{journal,allow_edits,pending:None})}
+ fn open(path:&std::path::Path,allow_edits:bool)->Result<Self>{let journal=std::fs::canonicalize(path)?;crate::commands::status(&journal)?;Ok(Self{journal,allow_edits,pending:None})}
  fn path(&self)->Result<&std::path::Path>{if std::fs::canonicalize(&self.journal)?!=self.journal{return Err("Journal scope changed".into())}Ok(&self.journal)}
  fn status(&self,args:Value)->Result<Value>{
  if args!=json!({}){return Err("Expected empty arguments".into())}
- let view=douno_studio::commands::view(self.path()?)?;
+ let view=crate::commands::view(self.path()?)?;
  let tracks:Vec<_>=view.document.sequence.tracks.iter().map(|t|json!({"id":t.id,"role":t.role,"items":t.items.iter().map(|i|json!([i.id,i.timeline.start.ticks,i.timeline.end_exclusive.ticks,i.locked])).collect::<Vec<_>>()})).collect();
  let out=json!({"status":view.status,"frames":view.document.sequence.frames,"tracks":tracks,"item_columns":["id","start_frame","end_frame","locked"],"writes_enabled":self.allow_edits});
  if serde_json::to_vec(&out)?.len()>131072{return Err("Project summary exceeds budget".into())}Ok(out)
@@ -115,13 +115,13 @@ fn tools()->Value{json!({"tools":[
  fn preview(&mut self,args:Value)->Result<Value>{
  self.pending=None;
  if serde_json::to_vec(&args)?.len()>65536{return Err("Edit request budget".into())}
- let request:douno_studio::commands::Request=serde_json::from_value(args)?;
+ let request:crate::commands::Request=serde_json::from_value(args)?;
  check_edit(&request)?;
- let status=douno_studio::commands::status(self.path()?)?;
+ let status=crate::commands::status(self.path()?)?;
  if status.revision!=request.expected_revision{return Err("Stale project revision".into())}
- let receipt=douno_studio::commands::preview(self.path()?,&request)?;
+ let receipt=crate::commands::preview(self.path()?,&request)?;
  if receipt.revision!=request.expected_revision.checked_add(1).ok_or("Revision overflow")?||receipt.previous_sha256!=status.document_sha256{return Err("Preview revision mismatch".into())}
- let token=douno_studio::key(&(&request,&receipt))?;
+ let token=crate::key(&(&request,&receipt))?;
  if self.allow_edits{self.pending=Some((token.clone(),request));}
  Ok(json!({"receipt":receipt,"preview_token":token,"applied":false,"writes_enabled":self.allow_edits}))
  }
@@ -131,12 +131,12 @@ fn tools()->Value{json!({"tools":[
  let a:Approval=serde_json::from_value(args)?;
  let (token,request)=self.pending.take().ok_or("Preview required in this session")?;
  if token!=a.preview_token{return Err("Preview token mismatch; preview again".into())}
- let receipt=douno_studio::commands::commit(self.path()?,request)?;
+ let receipt=crate::commands::commit(self.path()?,request)?;
  Ok(json!({"receipt":receipt,"applied":true}))
  }
  }
- fn check_edit(r:&douno_studio::commands::Request)->Result<()>{
- use douno_studio::commands::{Action,Edit};
+ fn check_edit(r:&crate::commands::Request)->Result<()>{
+ use crate::commands::{Action,Edit};
  match &r.change{Action::Edit{ops} if !ops.is_empty()&&ops.len()<=64&&!ops.iter().any(|o|matches!(o,Edit::SetLocked{..}))=>Ok(()),_=>Err("Only 1–64 native edit operations; lock changes, undo and redo remain local operator actions".into())}
  }
  fn project_tools(scope:Option<&ProjectScope>)->Value{
@@ -197,7 +197,7 @@ fn serve_inner(mut scope:Option<ProjectScope>)->Result<()>{
 #[cfg(test)]mod graph_tests{use super::*;
 #[test]fn chain_and_select(){let d=contract_digest().unwrap();let v=compact(json!({"digest":d,"calls":[[7,[[0,0,0],[255,255,255]]],[9,{"style":"music","events":[{"sample":48000,"rhythm":1,"accent":1,"scene":{"$ref":[0,"/3"]},"motion":{"$ref":[0,"/1"]},"protection":"clear","locked":false,"overlap":48000}]}],[11,48000],[11,48000]],"select":[1,3]})).unwrap();assert_eq!(v["executed"],3);assert_eq!(v["reused"],1);assert_eq!(v["selected"][0][1][2]["proposals"][0][1],3);assert_eq!(v["selected"][1][1][2],30);assert!(v.get("results").is_none());}
 #[test]fn dependency_failure_isolated(){let v=compact(json!({"digest":contract_digest().unwrap(),"calls":[[5,{}],[11,{"$ref":[0,""]}],[11,{"$ref":[3,""]}],[11,800]]})).unwrap();assert_eq!(v["errors"],1);assert_eq!(v["blocked"],2);assert_eq!(v["results"][3][2],1);}
-#[test]fn math_and_contract(){assert_eq!(execute_one(10,json!([[0.5,0,0,0.5],[0,0,1,1]])).unwrap(),json!([0.5,0.,0.5,1.]));assert!(execute_one(10,json!([[1,0,0,0.5],[0,0,0,0]])).is_err());assert_eq!(execute_one(11,json!(799)).unwrap(),0);assert_eq!(execute_one(11,json!(800)).unwrap(),1);for row in executable().as_array().unwrap(){assert_eq!(row["formula"],douno_studio::agent_contract::describe(row["id"].as_u64().unwrap() as u16).unwrap()["formula"]);}}
+#[test]fn math_and_contract(){assert_eq!(execute_one(10,json!([[0.5,0,0,0.5],[0,0,1,1]])).unwrap(),json!([0.5,0.,0.5,1.]));assert!(execute_one(10,json!([[1,0,0,0.5],[0,0,0,0]])).is_err());assert_eq!(execute_one(11,json!(799)).unwrap(),0);assert_eq!(execute_one(11,json!(800)).unwrap(),1);for row in executable().as_array().unwrap(){assert_eq!(row["formula"],crate::agent_contract::describe(row["id"].as_u64().unwrap() as u16).unwrap()["formula"]);}}
 }
 
 #[cfg(test)]mod shared_tests{use super::*;
@@ -216,5 +216,5 @@ fn serve_inner(mut scope:Option<ProjectScope>)->Result<()>{
 
 #[cfg(test)]mod scope_tests{use super::*;
 #[test]fn no_implicit_write_tools(){let s=ProjectScope{journal:"unused".into(),allow_edits:false,pending:None};assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),6);assert_eq!(project_tools(None)["tools"].as_array().unwrap().len(),4);let mut s=s;assert!(s.commit(json!({"preview_token":"x"})).is_err());s.allow_edits=true;assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),7);assert!(s.commit(json!({"preview_token":"x"})).is_err());}
-#[test]fn lock_changes_rejected(){let r:douno_studio::commands::Request=serde_json::from_value(json!({"expected_revision":0,"request_id":"r","change":{"action":"edit","ops":[{"op":"set_locked","id":"x","locked":false}]}})).unwrap();assert!(check_edit(&r).is_err());}
+#[test]fn lock_changes_rejected(){let r:crate::commands::Request=serde_json::from_value(json!({"expected_revision":0,"request_id":"r","change":{"action":"edit","ops":[{"op":"set_locked","id":"x","locked":false}]}})).unwrap();assert!(check_edit(&r).is_err());}
 }

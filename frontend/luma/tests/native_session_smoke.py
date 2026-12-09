@@ -25,6 +25,19 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     page.goto(url);expect(page.locator('#status')).to_contain_text('revisión 0',timeout=15000)
     assert page.locator('.clip[data-role=video]').count()==1
     assert page.locator('#assetBin .native-asset').count()>=2
+    page.locator('#automationWs').click()
+    page.locator('#loadCatalog').click();expect(page.locator('#status')).to_contain_text('Catálogo nativo verificado',timeout=15000)
+    assert page.locator('#agentOperation option').count()==9
+    page.locator('#agentOperation').select_option('11');page.locator('#addAgentCall').click();page.locator('#addAgentCall').click()
+    page.locator('#runAgent').click();expect(page.locator('#status')).to_contain_text('1 ejecutadas',timeout=15000)
+    agent=json.loads(page.locator('#agentResult').inner_text());assert agent['reused']==1 and agent['results'][0][2]==30 and not agent['applied'],agent
+    page.locator('#runAgent').click();expect(page.locator('#status')).to_contain_text('0 ejecutadas',timeout=15000)
+    assert json.loads(page.locator('#agentResult').inner_text())['session_hits']==1
+    assert json.loads(cmd('edit-status',journal))['revision']==0
+    (root/'preview').mkdir(exist_ok=True);page.screenshot(path=str(root/'preview/native-automation.png'))
+    page.locator('#diagnosticsWs').click();expect(page.locator('#projectMetrics')).to_contain_text('Revisión')
+    page.locator('#readEngineStats').click();expect(page.locator('#engineStats')).to_contain_text('window_hits',timeout=15000)
+    page.locator('#editWs').click();expect(page.locator('.advanced-edit')).to_be_visible()
     page.locator('#audioWs').click();expect(page.locator('#mixFile')).to_be_visible()
     page.locator('#analysisCount').fill('30');page.locator('#analyzeAudio').click();expect(page.locator('#status')).to_contain_text('Análisis acústico terminado',timeout=120000)
     report=page.locator('#analysisReport').inner_text();assert 'LUFS integrado:' in report and 'LUFS integrado: N/D' not in report,report
@@ -77,6 +90,6 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     browser.close()
    assert proc.wait(timeout=15)==0
    (root/'validation').mkdir(exist_ok=True)
-   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'av_logical_presentation':metrics,'acoustic_analysis':report,'page_errors':errors},indent=2))
+   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'av_logical_presentation':metrics,'acoustic_analysis':report,'agent_native_result':agent,'agent_cache_reuse':True,'page_errors':errors},indent=2))
   finally:
    if proc.poll() is None:proc.terminate();proc.wait(timeout=10)
