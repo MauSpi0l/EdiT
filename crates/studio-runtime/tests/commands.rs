@@ -189,3 +189,16 @@ fn raster_and_contours_render_and_undo(){
  f.request(2,"undo-vector",Action::Undo).unwrap();let replay=f.0.join("replay.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&replay,&r).unwrap();assert_eq!(fs::read(&after).unwrap(),fs::read(&replay).unwrap());
  f.request(3,"undo-raster",Action::Undo).unwrap();let restored=f.0.join("restored-raster.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&restored,&r).unwrap();assert_eq!(fs::read(&before).unwrap(),fs::read(&restored).unwrap());
 }
+
+#[test] fn timeline_effect_dependency_and_undo(){
+ let f=Fixture::new();let before=douno_studio::timeline_plan::plan(&f.journal(),0,12).unwrap();let view=commands::view(&f.journal()).unwrap();
+ let item=view.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==RED).unwrap();
+ let douno_core::project_v2::Source::Media(source)=&item.source else{panic!("media")};
+ let motion=douno_studio::timeline_effects::Motion{zoom_ppm:1000000,x_ppm:0,y_ppm:0,rotation_mdeg:0,opacity_ppm:1000000,exposure_milli_ev:1000,opacity_keys:vec![]};
+ let op=Edit::SetMotion{id:RED.into(),source_sha256:source.clone(),motion};
+ f.request(0,"motion",Action::Edit{ops:vec![op]}).unwrap();
+ let after=douno_studio::timeline_plan::plan(&f.journal(),0,12).unwrap();
+ for (a,b) in before["frames"].as_array().unwrap().iter().zip(after["frames"].as_array().unwrap()){
+ assert_eq!(a["audio"],b["audio"]);assert_eq!(a["source_video"],b["source_video"]);assert_eq!(a["spatial_inputs"],b["spatial_inputs"]);assert_ne!(a["visual"],b["visual"]);}
+ f.request(1,"undo-motion",Action::Undo).unwrap();let undo=douno_studio::timeline_plan::plan(&f.journal(),0,12).unwrap();assert_eq!(before["frames"],undo["frames"]);assert_eq!(before["document_sha256"],undo["document_sha256"]);
+}
