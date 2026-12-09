@@ -62,3 +62,5 @@ pub enum Command { Insert{track:u64,clip:Clip}, Remove{track:u64,id:u64}, Move{t
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project { pub schema:u32,pub seed:u64,pub tone:String,pub profile:OutputProfile,pub music:PathBuf,pub music_map:MusicMap,pub assets:Vec<Asset>,pub tracks:Vec<Track>,pub commands:Vec<Command>,pub notes:Vec<String> }
 #[cfg(test)] mod tests { use super::*; #[test] fn time_roundtrip(){let p=OutputProfile{width:1920,height:1080,fps:Rational{num:30,den:1}}; assert_eq!(p.samples_at(900),1_440_000); assert_eq!(p.frame_at(1_440_000),900); } }
+
+pub mod semantic;
