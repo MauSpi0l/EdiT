@@ -1,7 +1,7 @@
 name: Native closed-form matte comparison
 on:
   push:
-    branches: ['feature/pr013-spatial-math-r10','feature/pr013-spatial-integration-r11','feature/pr013-spatial-r12-ranking']
+    branches: ['feature/pr013-spatial-math-r10','feature/pr013-spatial-integration-r11','feature/pr013-spatial-r12-ranking','feature/pr013-spatial-r13-sandwich']
     paths: ['docs/SPATIAL-R11.md','crates/linear-render/src/matte.rs','crates/color/src/**','providers/spatial/matte_cf_compare.py','.github/workflows/spatial-matte-cf.yml']
   workflow_dispatch:
 permissions:
@@ -21,6 +21,7 @@ jobs:
       - run: python providers/spatial/matte_cf_compare.py target/debug/douno-studio matte-cf-report.json
       - run: cargo +1.85.0 build --locked --release -p douno-studio
       - run: python providers/spatial/matte_cf_compare.py target/release/douno-studio matte-cf-release-report.json
+      - run: python providers/spatial/matte_large_bench.py target/release/douno-studio matte-large-report.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -28,4 +29,5 @@ jobs:
           path: |
             matte-cf-report.json
             matte-cf-release-report.json
+            matte-large-report.json
           if-no-files-found: warn
