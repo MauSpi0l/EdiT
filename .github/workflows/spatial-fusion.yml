@@ -1,7 +1,7 @@
 name: Spatial independent fusion research
 on:
   push:
-    branches: ['feature/pr013-spatial-r12-ranking']
+    branches: ['feature/pr013-spatial-r12-ranking','feature/pr013-spatial-r13-sandwich']
     paths: ['docs/SPATIAL-R11.md','providers/spatial/fusion*','providers/spatial/learned_provider.py','crates/studio-runtime/src/region_rank.rs','.github/workflows/spatial-fusion.yml']
   workflow_dispatch:
 permissions:
@@ -25,7 +25,7 @@ jobs:
       - run: python -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install -r providers/spatial/requirements-opencv.txt 'git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4'
       - run: python providers/spatial/fusion_r12_test.py
-      - run: python -m py_compile providers/spatial/video_guided_bench.py
+      - run: python -m py_compile providers/spatial/video_guided_bench.py providers/spatial/face_geometry.py
       - run: rustup toolchain install 1.85.0 --profile minimal
       - run: cargo +1.85.0 build --locked --release -p douno-studio
       - run: |
