@@ -33,7 +33,9 @@ def sam_model(checkpoint):
     torch_cpu()
     from sam2.build_sam import build_sam2
     return build_sam2('configs/sam2.1/sam2.1_hiera_t.yaml',str(checkpoint),device='cpu',apply_postprocessing=False)
-def sam_masks(rgb,checkpoint,quality='fast',boxes=None,model=None):
+def sam_masks(rgb,checkpoint,quality='fast',boxes=None,model=None,max_masks=8):
+    if not isinstance(max_masks,int) or not 1<=max_masks<=32:raise ValueError('mask output budget')
+    if quality not in ('fast','detail','guided','batched','coverage'):raise ValueError('quality profile')
     torch=torch_cpu()
     from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
     if model is None:model=sam_model(checkpoint)
@@ -67,7 +69,7 @@ def sam_masks(rgb,checkpoint,quality='fast',boxes=None,model=None):
                     raw.append(dict(segmentation=m,bbox=[xx,yy,ww,hh],area=int(np.count_nonzero(m)),predicted_iou=float(score),stability_score=float(stability)))
         profile=dict(image_embeddings=1,prompts=len(boxes),embedding_ms=embedding_ms,inference_ms=(time.perf_counter()-start)*1000)
     else:
-        generator=SAM2AutomaticMaskGenerator(model,points_per_side=16 if quality=='detail' else 8,points_per_batch=16 if quality=='batched' else 8,crop_n_layers=1 if quality=='detail' else 0,crop_n_points_downscale_factor=2,pred_iou_thresh=.80,stability_score_thresh=.90)
+        generator=SAM2AutomaticMaskGenerator(model,points_per_side=16 if quality in ('detail','coverage') else 8,points_per_batch=16 if quality in ('batched','coverage') else 8,crop_n_layers=1 if quality in ('detail','coverage') else 0,crop_n_points_downscale_factor=2,pred_iou_thresh=.80,stability_score_thresh=.90)
         with torch.inference_mode():raw=generator.generate(rgb)
         profile=dict(inference_ms=(time.perf_counter()-start)*1000)
 
@@ -75,8 +77,8 @@ def sam_masks(rgb,checkpoint,quality='fast',boxes=None,model=None):
     for m in sorted(raw,key=lambda q:-(q['predicted_iou']*q['stability_score'])):
         mask=np.asarray(m['segmentation'],dtype=bool)
         if not 0<mask.sum()<mask.size or any(np.count_nonzero(mask&q)/max(1,np.count_nonzero(mask|q))>=.85 for q in selected):continue
+        if len(selected)>=max_masks:break
         selected.append(mask)
-        if len(selected)>8:break
         mask=np.uint8(m['segmentation']);ok,encoded=cv.imencode('.png',mask*255)
         if not ok:raise ValueError('mask encoding')
         results.append(dict(bbox_px=[float(x) for x in m['bbox']],area=int(m['area']),predicted_iou=float(m['predicted_iou']),stability=float(m['stability_score']),mask_png_hex=encoded.tobytes().hex()))
