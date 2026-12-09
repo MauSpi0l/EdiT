@@ -26,7 +26,8 @@ fn components(map:&[f32],w:usize,h:usize,t:f32)->Vec<([usize;4],Vec<usize>,f32)>
  let bw=hi_x-lo_x+1;let bh=hi_y-lo_y+1;if j>=6&&bw>=3&&bh>=3&&bw*bh<n*95/100{out.push(([lo_x,lo_y,bw,bh],q,sum/j as f32))}
  }out.sort_by(|a,b|b.2.total_cmp(&a.2));out.truncate(48);out
 }
-pub fn rank(rgb:&[u8],w:usize,h:usize)->Option<Vec<Candidate>>{
+pub fn rank(rgb:&[u8],w:usize,h:usize)->Option<Vec<Candidate>>{rank_limit(rgb,w,h,8)}
+fn rank_limit(rgb:&[u8],w:usize,h:usize,limit:usize)->Option<Vec<Candidate>>{
  let n=w.checked_mul(h)?;if w<3||h<3||w.max(h)>384||n.checked_mul(3)?!=rgb.len(){return None}
  // Approximate display-code RGB to linear BT.709; source transfer is separately reported.
  let lut:Vec<f32>=(0..256).map(|x|{let v=x as f32/255.;if v<0.081{v/4.5}else{((v+0.099)/1.099).powf(1./0.45)}}).collect();
@@ -67,7 +68,7 @@ pub fn rank(rgb:&[u8],w:usize,h:usize)->Option<Vec<Candidate>>{
  let mut kept:Vec<(Candidate,u8,Vec<usize>)>=vec![];
  for (c,k,indices) in all{if let Some((a,bits,_))=kept.iter_mut().find(|(a,_,_)|iou(a.bbox,c.bbox)>=0.55){*bits|=1<<k;a.scale_support=bits.count_ones()as usize;}else{kept.push((c,1<<k,indices));}}
  for (c,_,_) in &mut kept{c.score=(c.score+0.025*(c.scale_support.saturating_sub(1))as f32).min(1.);}
- kept.sort_by(|a,b|b.0.score.total_cmp(&a.0.score));kept.truncate(8);Some(kept.into_iter().map(|(mut c,_,indices)|{c.geometry=Some(geometry(&indices,c.bbox,&pix,w,h));c}).collect())
+ kept.sort_by(|a,b|b.0.score.total_cmp(&a.0.score));kept.truncate(limit);Some(kept.into_iter().map(|(mut c,_,indices)|{c.geometry=Some(geometry(&indices,c.bbox,&pix,w,h));c}).collect())
 }
 #[cfg(test)]mod tests{use super::*;
  #[test]fn flat_and_small(){let(w,h)=(384,256);let mut a=vec![90;w*h*3];assert!(rank(&a,w,h).unwrap().is_empty());for y in 77..89{for x in 230..242{a[(y*w+x)*3..(y*w+x)*3+3].copy_from_slice(&[230,50,100]);}}let r=rank(&a,w,h).unwrap();assert!(r.iter().any(|p|iou(p.bbox,[230./384.,77./256.,12./384.,12./256.])>=0.5));assert!(r.len()<=8);}
@@ -76,11 +77,13 @@ pub fn rank(rgb:&[u8],w:usize,h:usize)->Option<Vec<Candidate>>{
 #[cfg(test)]mod geometry_tests{use super::*;#[test]fn holes_are_not_filled_by_extrapolation(){let(w,h)=(20,20);let pix=vec![[0.6,0.1,0.];w*h];let indices:Vec<_>=(4..12).flat_map(|y|(4..12).filter_map(move|x|(!(6..10).contains(&x)||!(6..10).contains(&y)).then_some(y*w+x))).collect();let g=geometry(&indices,[0.2,0.2,0.4,0.4],&pix,w,h);assert_eq!(g.support_pixels,48);assert!((g.area_fraction-0.12).abs()<1e-9);assert!((g.box_fill-0.75).abs()<1e-6);assert_eq!(g.perimeter_px,48);assert_eq!(g.centroid,[0.4,0.4]);assert!(!g.frame_contact);assert!((g.hue_hist[0]-1.).abs()<1e-9);}}
 
 /// Selective route: coarse global classification, at most two local refinements.
-/// A tile cannot invent global identity; keep coarse rank and only replace a
-/// compatible box. Geometry is remapped to the high-resolution full raster.
+/// Expanded candidate pool, geometry-aware reranking and at most two refinements.
+/// A tile cannot invent global identity; only compatible boxes may replace coarse boxes.
 pub fn selective(rgb:&[u8],w:usize,h:usize,low:&[u8],lw:usize,lh:usize)->Option<(Vec<Candidate>,usize)>{
  if w!=2*lw||h!=2*lh||w.max(h)>384||rgb.len()!=w*h*3{return None}
- let mut candidates=rank(low,lw,lh)?;let mut tiles=0;
+ let mut candidates=rank_limit(low,lw,lh,24)?;let mut tiles=0;
+ for c in &mut candidates{c.score=spatial_score(c);}
+ candidates.sort_by(|a,b|b.score.total_cmp(&a.score));
  let margin=if candidates.len()>1{candidates[0].score-candidates[1].score}else{1.};
  for c in candidates.iter_mut().take(2){
  let b=c.bbox;let area=b[2]*b[3];
@@ -96,12 +99,26 @@ pub fn selective(rgb:&[u8],w:usize,h:usize,low:&[u8],lw:usize,lh:usize)->Option<
  let overlap=iou(b,q.bbox);if overlap<0.55{return None}
  let ratio=tw as f64*th as f64/(w*h)as f64;g.area_fraction*=ratio;g.ellipse_area_fraction*=ratio;g.support_grid=[w,h];g.centroid=[(x0 as f64+g.centroid[0]*tw as f64)/w as f64,(y0 as f64+g.centroid[1]*th as f64)/h as f64];
  Some((q,overlap))}).max_by(|a,b|a.1.total_cmp(&b.1));
- if let Some((mut q,_))=mapped{q.score=c.score;q.source="selective_refinement";*c=q;}
+ if let Some((mut q,_))=mapped{q.score=(0.65*c.score+0.20*spatial_score(&q)+0.15*iou(b,q.bbox)).clamp(0.,1.);q.scale_support=q.scale_support.max(c.scale_support);q.source="selective_refinement";*c=q;}
  }
- Some((candidates,tiles))
+ candidates.sort_by(|a,b|b.score.total_cmp(&a.score));
+ let mut selected:Vec<Candidate>=Vec::with_capacity(8);
+ for c in candidates{if selected.iter().all(|p|iou(c.bbox,p.bbox)<0.75){selected.push(c);if selected.len()==8{break}}}
+ Some((selected,tiles))
 }
 
-#[cfg(test)]mod selective_tests{use super::*;#[test]fn bounded_refinement_preserves_priority_and_grid(){let(w,h,lw,lh)=(384,256,192,128);let mut a=vec![40;w*h*3];let mut b=vec![40;lw*lh*3];for y in 60..84{for x in 100..124{a[(y*w+x)*3..(y*w+x)*3+3].copy_from_slice(&[230,50,110]);}}for y in 30..42{for x in 50..62{b[(y*lw+x)*3..(y*lw+x)*3+3].copy_from_slice(&[230,50,110]);}}let coarse=rank(&b,lw,lh).unwrap();let(q,tiles)=selective(&a,w,h,&b,lw,lh).unwrap();assert!(tiles<=2);assert_eq!(q.len(),coarse.len());for(x,y)in q.iter().zip(coarse){assert_eq!(x.score,y.score);assert!(iou(x.bbox,y.bbox)>=0.55);let g=x.geometry.as_ref().unwrap();assert!(g.support_grid==[w,h]||g.support_grid==[lw,lh]);}}}
+// Bound the contribution of salience; geometry and cross-scale support are independent cues.
+// No category, target annotation, or ground truth enters this heuristic.
+fn spatial_score(c:&Candidate)->f32{
+ let Some(g)=&c.geometry else{return c.score};
+ let compact=(4.*std::f64::consts::PI*g.support_pixels as f64/(g.perimeter_px.max(1)as f64).powi(2)).clamp(0.,1.)as f32;
+ let persistence=(c.scale_support.min(4)as f32)/4.;
+ let fill=g.box_fill.clamp(0.,1.)as f32;
+ let union_penalty=if c.source=="region_union"{0.08*(1.-fill)}else{0.};
+ (0.68*c.score+0.12*persistence+0.10*fill+0.10*compact-union_penalty).clamp(0.,1.)
+}
+
+#[cfg(test)]mod selective_tests{use super::*;#[test]fn bounded_refinement_preserves_priority_and_grid(){let(w,h,lw,lh)=(384,256,192,128);let mut a=vec![40;w*h*3];let mut b=vec![40;lw*lh*3];for y in 60..84{for x in 100..124{a[(y*w+x)*3..(y*w+x)*3+3].copy_from_slice(&[230,50,110]);}}for y in 30..42{for x in 50..62{b[(y*lw+x)*3..(y*lw+x)*3+3].copy_from_slice(&[230,50,110]);}}let(q,tiles)=selective(&a,w,h,&b,lw,lh).unwrap();assert!(tiles<=2);assert!(q.len()<=8);assert!(q.iter().any(|p|iou(p.bbox,[100./384.,60./256.,24./384.,24./256.])>=0.5));assert!(q.windows(2).all(|p|p[0].score>=p[1].score));for x in &q{let g=x.geometry.as_ref().unwrap();assert!(g.support_grid==[w,h]||g.support_grid==[lw,lh]);}}}
 
 pub fn rank_ppm(path:&std::path::Path)->Result<serde_json::Value,Box<dyn std::error::Error+Send+Sync>>{
  use sha2::{Sha256,Digest};if std::fs::metadata(path)?.len()>196800{return Err("PPM budget".into())}
@@ -112,3 +129,5 @@ pub fn rank_ppm(path:&std::path::Path)->Result<serde_json::Value,Box<dyn std::er
  let(w,h)=(dimensions[0],dimensions[1]);let rgb=parts.next().ok_or("Missing pixels")?;let regions=rank(rgb,w,h).ok_or("Invalid PPM raster")?;
  Ok(serde_json::json!({"schema":1,"provider":"native_rank","grid":[w,h],"input_a_sha256":format!("{:x}",Sha256::digest(&raw)),"ranked_regions":regions,"scope":"exact same PPM bytes; contrast proposal, not semantic identity"}))
 }
+
+#[cfg(test)]mod r12_rank_tests{use super::*;#[test]fn score_is_bounded_and_prefers_connected_support(){let pix=vec![[0.5,0.,0.];400];let dense:Vec<_>=(4..12).flat_map(|y|(4..12).map(move|x|y*20+x)).collect();let sparse=vec![84,85,86,224,225,226];let make=|indices:&[usize]|Candidate{bbox:[0.2,0.2,0.4,0.4],score:0.5,scale_support:2,contrast:0.5,source:"region_union",geometry:Some(geometry(indices,[0.2,0.2,0.4,0.4],&pix,20,20))};assert!(spatial_score(&make(&dense))>spatial_score(&make(&sparse)));assert!((0. ..=1.).contains(&spatial_score(&make(&dense))));}}
