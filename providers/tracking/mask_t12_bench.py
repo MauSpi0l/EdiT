@@ -1,7 +1,7 @@
 """T12 repeated, independent wall-clock measurement of analysis pipeline.
 Warm model sessions; each mode decodes and detects again; no shared mask
 or raster results across modes. Not editor rendering/export or cold boot."""
-import argparse,json,tempfile,time,statistics
+import argparse,json,tempfile,time,statistics,subprocess
 from pathlib import Path
 import numpy as np
 from mask_t10_bench import native,compare,digest,load,OrtDetector,appearance,regional,Replay,process,bind_candidates,execute,sam_model,sha
@@ -57,7 +57,11 @@ def run(a,root):
         results={mode:measure(mode,f'{i}-{mode}') for mode in order}
         f,fr,shape=results['full'];v,vr,shape2=results['adaptive'];assert shape==shape2 and f['pixel_sha256']==v['pixel_sha256'] and f['source_sha256']==v['source_sha256']
         h,w=shape
-        pairs.append(dict(order=order,full=f,adaptive=v,agreement=compare(fr,vr,w,h),speedup=f['wall_ms']/v['wall_ms'],wall_reduction=1-v['wall_ms']/f['wall_ms']))
+        agreement=compare(fr,vr,w,h)
+        req=root/f'metric-{i}.json';out=root/f'metric-{i}-out.json';req.write_text(json.dumps(dict(width=w,height=h,reference=fr,candidate=vr)))
+        t=time.perf_counter();subprocess.run([a.exe,'tracking','mask-metrics',str(req),str(out)],check=True,timeout=120);metric_ms=(time.perf_counter()-t)*1000
+        native_metric=json.loads(out.read_text());assert all(abs(native_metric[k]-v0)<=1e-12 for k,v0 in agreement.items())
+        pairs.append(dict(order=order,full=f,adaptive=v,agreement=agreement,native_metric=native_metric,metric_process_ms=metric_ms,speedup=f['wall_ms']/v['wall_ms'],wall_reduction=1-v['wall_ms']/f['wall_ms']))
     return dict(scope='warm source decode through mask report, independent repeated runs, no rendering or model initialization; agreement against R21 not annotated ground truth',frames=a.count,pairs=pairs,median_wall_reduction=statistics.median(p['wall_reduction'] for p in pairs))
 def main():
     p=argparse.ArgumentParser()
