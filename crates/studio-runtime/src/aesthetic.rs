@@ -124,9 +124,13 @@ fn plan_mode(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str,bu
  let mut protected:Vec<douno_core::Span>=vec![];
  for t in &seq.tracks{for i in &t.items{if t.role==Role::Dialogue||i.locked{protected.push(douno_core::Span{start:i.timeline.start.ticks as u64*SPF,end:i.timeline.end_exclusive.ticks as u64*SPF});}}}
  let limit=(seq.samples as u64).min(i.timeline.end_exclusive.ticks as u64*SPF).min(map.duration);
- let cues:Vec<_>=semantic::music_cues(&map).into_iter().filter(|c|c.sample<limit&&!protected.iter().any(|p|p.start<=c.sample&&c.sample<p.end)).map(|c|json!([(c.sample+SPF/2)/SPF,c.audio])).collect();
+ let safe=|sample:u64|{let frame=(sample+SPF/2)/SPF;sample<limit&&frame*SPF<limit&&!protected.iter().any(|p|p.start<=sample&&sample<p.end||p.start<=frame*SPF&&frame*SPF<p.end)};
+ let mut ranked=std::collections::BTreeMap::<u64,f32>::new();for c in semantic::music_cues(&map){if safe(c.sample){let f=(c.sample+SPF/2)/SPF;ranked.entry(f).and_modify(|v|*v=v.max(c.audio)).or_insert(c.audio);}}
+ let pulses:Vec<_>=semantic::pulses(&map).into_iter().filter(|c|c.recurrence>=0.65&&c.strength>=0.5&&safe(c.sample)).collect();
+ for c in &pulses{let f=(c.sample+SPF/2)/SPF;let score=c.recurrence*c.strength;ranked.entry(f).and_modify(|v|*v=v.max(score)).or_insert(score);}
+ let cues:Vec<_>=ranked.into_iter().map(|(f,c)|json!([f,c])).collect();
  let after=commands::status(j)?;if after.revision!=revision||after.document_sha256!=digest{return Err(err("Journal changed during semantic analysis"))}
- Ok(json!({"revision":revision,"document_sha256":digest,"cues":cues,"bpm":map.bpm,"confidence":map.confidence,"scope":"first music pass, excludes dialogue and locked intervals; CFR30"}))
+ Ok(json!({"revision":revision,"document_sha256":digest,"cues":cues,"recurring_accents":pulses,"bpm":map.bpm,"confidence":map.confidence,"scope":"first music pass, excludes dialogue and locked intervals; CFR30"}))
  }
 
 /// Platform delivery presets are editorial policies, not platform upload limits.
