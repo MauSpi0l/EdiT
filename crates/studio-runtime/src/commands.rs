@@ -16,6 +16,7 @@ const MAX_REQUEST: u64 = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
     AddVideoTrack { id: String },
+    SetRasterMask { id:String, source_sha256:String, width:usize, height:usize, runs_hex:String },
     SetRotoMask { id:String, source_sha256:String, points_ppm:Vec<[u32;2]>, feather_ppm:u32 },
     MoveVideo { id: String, track: String, start_frame: i64 },
     SetLocked { id: String, locked: bool },
@@ -88,7 +89,7 @@ fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
 /// Apply on an isolated copy. Validate only the final geometry, so a batch may swap positions.
 pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::Document> {
     if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
-    if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetRotoMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
+    if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetRotoMask{..}|Edit::SetRasterMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
     if ops.len()!=1 && ops.iter().any(|op|matches!(op,Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.sequence.validate()?;
     let mut d = document.clone();
@@ -112,6 +113,16 @@ pub(crate) fn mask_roto(points:&[[u32;2]],feather:u32)->Result<douno_linear_rend
 }
 fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
     match op {
+            Edit::SetRasterMask{id,source_sha256,width,height,runs_hex}=>{
+                let (t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];
+                if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256){return Err(err("Locked item or source identity mismatch"))}
+                let mask=douno_linear_render::raster_mask::RasterMask{width:*width,height:*height,runs_hex:runs_hex.clone()};
+                if !mask.valid(){return Err(err("Invalid or oversized raster mask"))}
+                let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx){return Err(err("Other effects require explicit composition adapter"))}
+                let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;
+                d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"raster_static_v1".into(),digest,parameters});
+                if !item.effects.contains(&fx){item.effects.push(fx);}
+            }
             Edit::SetRotoMask{id,source_sha256,points_ppm,feather_ppm}=>{
                 let (t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];
                 if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256){return Err(err("Locked item or source identity mismatch"))}

@@ -165,3 +165,14 @@ fn source_mask_report_to_rendered_journal(){
  f.request(1,"undo-roto",Action::Undo).unwrap();let restored=f.0.join("restored.ppm");
  douno_studio::sequence::proof(&f.journal(),0,160,&restored,&r).unwrap();assert_eq!(fs::read(&before).unwrap(),fs::read(&restored).unwrap());
 }
+
+#[test]fn raster_mask_transaction_reversible(){
+ let f=Fixture::new();let before=f.status();let view=commands::view(&f.journal()).unwrap();
+ let douno_core::project_v2::Source::Media(sha)=&item(&view.document,RED).source else{panic!("media")};
+ let make=|hex:&str|Edit::SetRasterMask{id:RED.into(),source_sha256:sha.clone(),width:3,height:3,runs_hex:hex.into()};
+ assert!(edit_op(&f,0,"bad-raster",make("000affff")).is_err());
+ let receipt=edit_op(&f,0,"raster",make("0004ffff000180000004ffff")).unwrap();
+ assert_eq!(receipt.affected_items,vec![RED.to_string()]);
+ f.request(1,"undo-raster",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+ f.request(2,"redo-raster",Action::Redo).unwrap();assert_eq!(f.status().document_sha256,receipt.document_sha256);
+}
