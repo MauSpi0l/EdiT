@@ -14,7 +14,7 @@ pub fn clip(p:&douno_core::Project,style:&mut crate::compositor::Style,id:u64,se
 /// A coherent translation is accepted only if at least three points agree.
 pub fn consensus(a:&[u8],b:&[u8],w:usize,h:usize,x:usize,y:usize,r:usize,search:usize)->Result<Hit>{let d=(r+3)as isize;let mut votes=vec![];for (dx,dy) in [(0,0),(-d,0),(d,0),(0,-d),(0,d)]{let xx=x as isize+dx;let yy=y as isize+dy;if xx<r as isize||yy<r as isize||xx>=w.saturating_sub(r)as isize||yy>=h.saturating_sub(r)as isize{continue}let(xx,yy)=(xx as usize,yy as usize);let q=locate(a,b,w,h,xx,yy,r,search)?;if !q.accepted{continue}let rev=locate(b,a,w,h,q.x,q.y,r,search)?;if rev.accepted&&rev.x.abs_diff(xx)<=1&&rev.y.abs_diff(yy)<=1{votes.push((q.x as isize-xx as isize,q.y as isize-yy as isize,q.score,q.margin));}}let Some(best)=votes.iter().max_by_key(|v|votes.iter().filter(|u|(u.0-v.0).abs()<=1&&(u.1-v.1).abs()<=1).count())else{return Ok(Hit{x,y,score:0.,margin:0.,accepted:false})};let mut group:Vec<_>=votes.iter().filter(|v|(v.0-best.0).abs()<=1&&(v.1-best.1).abs()<=1).copied().collect();if group.len()<3{return Ok(Hit{x,y,score:0.,margin:0.,accepted:false})}group.sort_by_key(|v|v.0);let dx=group[group.len()/2].0;group.sort_by_key(|v|v.1);let dy=group[group.len()/2].1;let nx=x as isize+dx;let ny=y as isize+dy;if nx<r as isize||ny<r as isize||nx>=w.saturating_sub(r)as isize||ny>=h.saturating_sub(r)as isize{return Ok(Hit{x,y,score:0.,margin:0.,accepted:false})}Ok(Hit{x:nx as usize,y:ny as usize,score:group.iter().map(|v|v.2).sum::<f64>()/group.len()as f64,margin:group.iter().map(|v|v.3).fold(1.,f64::min),accepted:true})}
 
-/// Explicit user seeds and polygon; no appearance learning or object classification.
+/// Explicit user seeds and polygon; bounded appearance adaptation, no semantic class recognition.
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManualKey{pub frame:u64,pub points:Vec<[f32;2]>,pub polygon:Vec<[f32;2]>}
@@ -30,7 +30,12 @@ fn inside(p:[f32;2])->bool{p.iter().all(|v|v.is_finite()&&(0.0..=1.).contains(v)
 fn polygon_valid(p:&[[f32;2]])->bool{
  if p.len()<3||p.len()>64||!p.iter().all(|v|inside(*v)){return false}
  let area=p.iter().zip(p.iter().cycle().skip(1)).map(|(a,b)|a[0]*b[1]-a[1]*b[0]).sum::<f32>().abs()/2.;
- area>0.0001&&p.iter().zip(p.iter().cycle().skip(1)).all(|(a,b)|(a[0]-b[0]).hypot(a[1]-b[1])>0.0001)
+ if area<=0.0001||!p.iter().zip(p.iter().cycle().skip(1)).all(|(a,b)|(a[0]-b[0]).hypot(a[1]-b[1])>0.0001){return false}
+ let cross=|a:Point,b:Point,c:Point|(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+ let on=|a:Point,b:Point,c:Point|cross(a,b,c).abs()<1e-7&&c[0]>=a[0].min(b[0])-1e-7&&c[0]<=a[0].max(b[0])+1e-7&&c[1]>=a[1].min(b[1])-1e-7&&c[1]<=a[1].max(b[1])+1e-7;
+ for i in 0..p.len(){let ni=(i+1)%p.len();for j in i+1..p.len(){let nj=(j+1)%p.len();if ni==j||nj==i{continue}
+ let(a,b,c,d)=(p[i],p[ni],p[j],p[nj]);if (cross(a,b,c)*cross(a,b,d)<0.&&cross(c,d,a)*cross(c,d,b)<0.)||on(a,b,c)||on(a,b,d)||on(c,d,a)||on(c,d,b){return false}
+ }}true
 }
 fn point_pixel(p:[f32;2],w:usize,h:usize)->Option<(usize,usize)>{
  if !inside(p)||w<11||h<11{return None}
@@ -80,7 +85,7 @@ fn anchor_memory(rgb:&[u8],w:usize,h:usize,key:&ManualKey)->Option<Vec<Appearanc
 fn global_point(a:&[u8],b:&[u8],w:usize,h:usize,p:Point)->Option<Hit>{
  let(x,y)=point_pixel(p,w,h)?;let r=5usize;let mut t=[0f64;121];let mut n=0;let mut sum=0.;
  for j in y-r..=y+r{for i in x-r..=x+r{let v=a[j*w+i]as f64;t[n]=v;n+=1;sum+=v}}
- let mean=sum/121.;let mut var=0.;for v in &mut t{*v-=mean;var+=*v**v}if var/121.<4.{return None}
+ let mean=sum/121.;let mut var=0.;for v in &mut t{*v-=mean;var+=*v * *v}if var/121.<4.{return None}
  let mut scores=Vec::with_capacity((w-10)*(h-10));
  for yy in r..h-r{for xx in r..w-r{let(mut sum,mut sq,mut dot,mut k)=(0.,0.,0.,0);for j in yy-r..=yy+r{for i in xx-r..=xx+r{let v=b[j*w+i]as f64;sum+=v;sq+=v*v;dot+=v*t[k];k+=1;}}let v=sq-sum*sum/121.;let score=if v/121.<4.{-1.}else{dot/(var*v).sqrt()};scores.push((score,xx,yy));}}
  let &(score,x,y)=scores.iter().max_by(|a,b|a.0.total_cmp(&b.0))?;
@@ -132,8 +137,14 @@ pub fn manual_clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64
  // Backfill only genuinely observed gaps from the next explicit correction,
  // never interpolate an occlusion. Stop when the first backward check fails.
  if let Some(next)=cfg.keys.get(i+1){let mut reverse=anchor_memory(&frames[b].0,w,h,next).ok_or("Invalid correction seed")?;let mut prior=next.clone();
- for f in (a+1..b).rev(){if cancel(){return Err("Manual tracking cancelled".into())}if keys[f].is_some(){break}
- let Some((k,mut e))=measure(f as u64,&prior,&frames[f+1].1,&frames[f].1,&frames[f].0,w,h,&mut reverse,false,cfg.model)?else{break};e.state="backward";keys[f]=Some(k.clone());evidence[f]=Some(e);prior=k;}
+ for f in (a+1..b).rev(){if cancel(){return Err("Manual tracking cancelled".into())}
+ let Some((k,mut e))=measure(f as u64,&prior,&frames[f+1].1,&frames[f].1,&frames[f].0,w,h,&mut reverse,false,cfg.model)?else{break};
+ if let Some(forward)=&keys[f]{
+ let disagreement=forward.points.iter().zip(&k.points).chain(forward.polygon.iter().zip(&k.polygon)).map(|(p,q)|((p[0]-q[0])*w as f32).hypot((p[1]-q[1])*h as f32)).fold(0.,f32::max);
+ if disagreement>3.{keys[f]=None;e.state="correction_conflict";e.learned=false;evidence[f]=Some(e);}else{if let Some(ev)=&mut evidence[f]{ev.state="bidirectional";}}
+ break
+ }
+ e.state="backward";keys[f]=Some(k.clone());evidence[f]=Some(e);prior=k;}
  }
  }
  if douno_media_io::hash(&asset.path)?!=asset.id{return Err("Tracked source changed".into())}
@@ -148,7 +159,7 @@ pub fn manual_clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64
 #[cfg(test)]mod manual_tests{use super::*;
  #[test]fn one_point_translation(){let q=follow_polygon(&[[0.4,0.4]],&[[0.5,0.5]],&[[0.2,0.2],[0.5,0.2],[0.5,0.5]],100,50).unwrap();assert!((q[0][0]-0.3).abs()<1e-6);assert!((q[0][1]-0.3).abs()<1e-6);}
  #[test]fn similarity_scale_and_rotation(){let a=[[0.3,0.5],[0.5,0.5]];let b=[[0.4,0.3],[0.4,0.7]];let q=follow_polygon(&a,&b,&[[0.3,0.4],[0.5,0.4],[0.5,0.6]],100,50).unwrap();assert!((q[0][0]-0.45).abs()<1e-6);assert!((q[0][1]-0.3).abs()<1e-6);}
- #[test]fn bad_geometry_rejected(){assert!(follow_polygon(&[[0.4,0.4],[0.4,0.4]],&[[0.5,0.5],[0.5,0.5]],&[[0.2,0.2],[0.5,0.2],[0.5,0.5]],100,50).is_none());assert!(!polygon_valid(&[[0.1,0.1],[0.2,0.2],[0.3,0.3]]));}
+ #[test]fn bad_geometry_rejected(){assert!(follow_polygon(&[[0.4,0.4],[0.4,0.4]],&[[0.5,0.5],[0.5,0.5]],&[[0.2,0.2],[0.5,0.2],[0.5,0.5]],100,50).is_none());assert!(!polygon_valid(&[[0.1,0.1],[0.2,0.2],[0.3,0.3]]));assert!(!polygon_valid(&[[0.1,0.1],[0.8,0.8],[0.1,0.8],[0.7,0.1]]));}
 }
 
 #[cfg(test)]mod advanced_manual_tests{use super::*;

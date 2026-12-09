@@ -61,7 +61,11 @@ impl Tracker{
  let mut refine=Vec::<Rect>::new();for &(_,r) in &candidates{if refine.iter().all(|q|q.iou(r)<0.25){refine.push(r);if refine.len()==4{break}}}
  for r in refine{for y in r.y.saturating_sub(3)..=(r.y+3).min(self.h-r.h){for x in r.x.saturating_sub(3)..=(r.x+3).min(self.w-r.w){let q=Rect{x,y,..r};let score=self.rank(q,&feature(rgb,self.w,q),rgb);if score>0.{candidates.push((score,q))}}}}candidates.sort_by(order);
  let (score,rect)=candidates.first().copied().unwrap_or((0.,self.last));let second=candidates.iter().find(|(_,r)|rect.iou(*r)<0.25).map(|x|x.0).unwrap_or(0.);let margin=score-second;
- if score<0.78||margin<0.055{self.lost=self.lost.saturating_add(1);self.velocity=[0.;2];return Ok(Observation{rect:None,confidence:score,margin,state:if score>=0.78{"ambiguous"}else{"lost"},updated:false})}
+ let threshold=if global{0.82}else{0.78};let margin_floor=if global{0.08}else{0.055};
+ if score<threshold||margin<margin_floor{
+ // Search beyond the motion prior immediately, but never adapt on recovery.
+ self.lost=self.lost.saturating_add(1);self.velocity=[0.;2];if !global{return self.step(rgb)}
+ return Ok(Observation{rect:None,confidence:score,margin,state:if score>=threshold{"ambiguous"}else{"lost"},updated:false})}
  let recovered=self.lost>0;let next=rect.center();self.velocity=if recovered{[0.;2]}else{[next[0]-center[0],next[1]-center[1]]};self.last=rect;self.lost=0;
  let updated=!recovered&&score>=0.90&&margin>=0.10&&self.appearance.update(rgb,self.w,self.h,rect);
  Ok(Observation{rect:Some(rect),confidence:score,margin,state:if recovered{"recovered"}else{"tracked"},updated})
@@ -72,6 +76,7 @@ impl Tracker{
  #[test]fn tracks_occlusion_and_recovers(){let a=Rect{x:12,y:20,w:16,h:16};let b=Rect{x:18,y:23,..a};let c=Rect{x:60,y:32,..a};let mut t=Tracker::train(&scene(&[a]),96,64,a).unwrap();assert!(t.step(&scene(&[b])).unwrap().rect.unwrap().iou(b)>0.65);assert!(t.step(&scene(&[])).unwrap().rect.is_none());let q=t.step(&scene(&[c])).unwrap();assert_eq!(q.state,"recovered");assert!(q.rect.unwrap().iou(c)>0.65);assert!(!q.updated);}
  #[test]fn duplicate_after_loss_rejected(){let a=Rect{x:12,y:20,w:16,h:16};let b=Rect{x:60,y:20,..a};let mut t=Tracker::train(&scene(&[a]),96,64,a).unwrap();assert!(t.step(&scene(&[])).unwrap().rect.is_none());let q=t.step(&scene(&[a,b])).unwrap();assert!(q.rect.is_none());assert!(!q.updated);}
  #[test]fn changing_scale_stays_on_object(){let a=Rect{x:12,y:20,w:16,h:16};let b=Rect{x:14,y:21,w:19,h:19};let mut t=Tracker::train(&scene(&[a]),96,64,a).unwrap();let q=t.step(&scene(&[b])).unwrap().rect.unwrap();assert!(q.iou(b)>0.65);assert!(q.w>=a.w);}
+ #[test]fn sudden_jump_same_frame(){let a=Rect{x:12,y:20,w:16,h:16};let b=Rect{x:72,y:36,..a};let mut t=Tracker::train(&scene(&[a]),96,64,a).unwrap();let q=t.step(&scene(&[b])).unwrap();assert_eq!(q.state,"recovered");assert!(!q.updated);assert!(q.rect.unwrap().iou(b)>0.65);}
  #[test]fn flat_seed_rejected(){assert!(Tracker::train(&scene(&[]),96,64,Rect{x:12,y:20,w:16,h:16}).is_err());}
 }
 
