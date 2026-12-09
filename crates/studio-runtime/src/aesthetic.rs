@@ -219,7 +219,8 @@ pub fn dynamic(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str,
 
 /// Inspect one normalized source frame on the existing CFR30 analysis clock.
 /// Preserve source raster aspect for directional evidence; no display rotation/SAR inference.
-pub fn composition_frame(r:&Runner,path:&Path,frame:u64)->Result<Value>{
+pub fn composition_frame(r:&Runner,path:&Path,frame:u64)->Result<Value>{composition_frame_mode(r,path,frame,false)}
+pub fn composition_frame_mode(r:&Runner,path:&Path,frame:u64,selective:bool)->Result<Value>{
  // Rounded container duration can undercount the last CFR frame by one.
  // The decoder must prove that the boundary frame actually exists; never synthesize one.
  let started=std::time::Instant::now();let source=inspect_mode(r,path,false)?;if frame>source.available||frame>=MAX_FRAMES{return Err(err("Composition frame outside source"))}
@@ -231,8 +232,8 @@ pub fn composition_frame(r:&Runner,path:&Path,frame:u64)->Result<Value>{
  r.ff(ss(&["-noautorotate","-i",&source.path,"-map","0:v:0","-an","-sn","-dn","-vf",&filter,"-frames:v","1","-threads","1","-f","rawvideo",&strpath(&raw)?]),None,false)?;
  if fs::metadata(&raw)?.len()!=(rw*rh*3)as u64{return Err(err("Composition frame size mismatch"))}
  let bytes=fs::read(raw)?;r.check()?;if hash(Path::new(&source.path))?!=source.sha256{return Err(err("Composition source changed"))}
- let input_ms=started.elapsed().as_secs_f64()*1000.;let timer=std::time::Instant::now();let ranked=region_rank::rank(&bytes,rw,rh).ok_or("Invalid ranking grid")?;let rank_ms=timer.elapsed().as_secs_f64()*1000.;let atlas_timer=std::time::Instant::now();
+ let input_ms=started.elapsed().as_secs_f64()*1000.;let timer=std::time::Instant::now();
  let mut low=vec![0u8;w*h*3];for y in 0..h{for x in 0..w{for k in 0..3{let i=((y*2)*rw+x*2)*3+k;low[(y*w+x)*3+k]=((bytes[i]as u16+bytes[i+3]as u16+bytes[i+rw*3]as u16+bytes[i+rw*3+3]as u16+2)/4)as u8;}}}
- let detail=spatial_evidence::detailed(&low,w,h).ok_or("Invalid composition grid")?;
- Ok(json!({"schema":2,"source_sha256":source.sha256,"frame":frame,"clock":"CFR30 analysis, not source PTS","grid":[w,h],"ranking_grid":[rw,rh],"ranked_regions":ranked,"timings_ms":{"input_verify_decode":input_ms,"rank":rank_ms,"atlas":atlas_timer.elapsed().as_secs_f64()*1000.},"region_geometry_scope":"exact threshold support on analysis raster; covariance ellipse is extrapolation, not silhouette or identity","ranking_scope":"approximate BT709 linear opponent contrast; not identity or calibrated confidence","analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"hierarchy":detail.hierarchy,"atlas":detail.atlas,"scope":"RGB code-value evidence, not semantic object segmentation"}))
+ let (ranked,tiles)=if selective{region_rank::selective(&bytes,rw,rh,&low,w,h).ok_or("Invalid selective grid")?}else{(region_rank::rank(&bytes,rw,rh).ok_or("Invalid ranking grid")?,0)};let rank_ms=timer.elapsed().as_secs_f64()*1000.;let atlas_timer=std::time::Instant::now();let detail=spatial_evidence::detailed(&low,w,h).ok_or("Invalid composition grid")?;
+ Ok(json!({"schema":2,"source_sha256":source.sha256,"frame":frame,"clock":"CFR30 analysis, not source PTS","grid":[w,h],"ranking_grid":if selective{[w,h]}else{[rw,rh]},"rank_mode":if selective{"selective"}else{"full"},"refined_tiles":tiles,"ranked_regions":ranked,"timings_ms":{"input_verify_decode":input_ms,"rank":rank_ms,"atlas":atlas_timer.elapsed().as_secs_f64()*1000.},"region_geometry_scope":"exact threshold support on analysis raster; covariance ellipse is extrapolation, not silhouette or identity","ranking_scope":"approximate BT709 linear opponent contrast; not identity or calibrated confidence","analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"hierarchy":detail.hierarchy,"atlas":detail.atlas,"scope":"RGB code-value evidence, not semantic object segmentation"}))
 }

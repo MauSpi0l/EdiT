@@ -74,3 +74,29 @@ pub fn rank(rgb:&[u8],w:usize,h:usize)->Option<Vec<Candidate>>{
 }
 
 #[cfg(test)]mod geometry_tests{use super::*;#[test]fn holes_are_not_filled_by_extrapolation(){let(w,h)=(20,20);let pix=vec![[0.6,0.1,0.];w*h];let indices:Vec<_>=(4..12).flat_map(|y|(4..12).filter_map(move|x|(!(6..10).contains(&x)||!(6..10).contains(&y)).then_some(y*w+x))).collect();let g=geometry(&indices,[0.2,0.2,0.4,0.4],&pix,w,h);assert_eq!(g.support_pixels,48);assert!((g.area_fraction-0.12).abs()<1e-9);assert!((g.box_fill-0.75).abs()<1e-6);assert_eq!(g.perimeter_px,48);assert_eq!(g.centroid,[0.4,0.4]);assert!(!g.frame_contact);assert!((g.hue_hist[0]-1.).abs()<1e-9);}}
+
+/// Selective route: coarse global classification, at most two local refinements.
+/// A tile cannot invent global identity; keep coarse rank and only replace a
+/// compatible box. Geometry is remapped to the high-resolution full raster.
+pub fn selective(rgb:&[u8],w:usize,h:usize,low:&[u8],lw:usize,lh:usize)->Option<(Vec<Candidate>,usize)>{
+ if w!=2*lw||h!=2*lh||w.max(h)>384||rgb.len()!=w*h*3{return None}
+ let mut candidates=rank(low,lw,lh)?;let mut tiles=0;
+ let margin=if candidates.len()>1{candidates[0].score-candidates[1].score}else{1.};
+ for c in candidates.iter_mut().take(2){
+ let b=c.bbox;let area=b[2]*b[3];
+ if !(area<=0.08||margin<0.08||c.scale_support<2){continue}
+ let cx=(b[0]+b[2]*0.5)*w as f32;let cy=(b[1]+b[3]*0.5)*h as f32;
+ let tw=((b[2]*w as f32*1.8).ceil()as usize).clamp(24,192).min(w);
+ let th=((b[3]*h as f32*1.8).ceil()as usize).clamp(24,192).min(h);
+ let x0=((cx-tw as f32/2.).round().max(0.)as usize).min(w-tw);let y0=((cy-th as f32/2.).round().max(0.)as usize).min(h-th);
+ let mut tile=Vec::with_capacity(tw*th*3);for y in y0..y0+th{tile.extend_from_slice(&rgb[(y*w+x0)*3..(y*w+x0+tw)*3]);}
+ tiles+=1;let refined=rank(&tile,tw,th)?;
+ let mapped=refined.into_iter().filter_map(|mut q|{let g=q.geometry.as_mut()?;if g.frame_contact{return None}
+ q.bbox=[(x0 as f32+q.bbox[0]*tw as f32)/w as f32,(y0 as f32+q.bbox[1]*th as f32)/h as f32,q.bbox[2]*tw as f32/w as f32,q.bbox[3]*th as f32/h as f32];
+ let overlap=iou(b,q.bbox);if overlap<0.55{return None}
+ let ratio=tw as f64*th as f64/(w*h)as f64;g.area_fraction*=ratio;g.ellipse_area_fraction*=ratio;g.centroid=[(x0 as f64+g.centroid[0]*tw as f64)/w as f64,(y0 as f64+g.centroid[1]*th as f64)/h as f64];
+ Some((q,overlap))}).max_by(|a,b|a.1.total_cmp(&b.1));
+ if let Some((mut q,_))=mapped{q.score=c.score;q.source="selective_refinement";*c=q;}
+ }
+ Some((candidates,tiles))
+}

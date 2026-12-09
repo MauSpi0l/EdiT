@@ -11,6 +11,7 @@ fn run()->Result<()>{let a:Vec<String>=env::args().skip(1).collect();let usage="
  "object-track" if a.len()==8||a.len()==9&&a[8]=="--reframe"=>{let p=load(Path::new(&a[1]))?;let seed=[a[3].parse()?,a[4].parse()?,a[5].parse()?,a[6].parse()?];println!("{}",connector::object_track(&p,a[2].parse()?,seed,Path::new(&a[7]),a.len()==9,&r)?);},
  "aesthetic-delivery" if a.len()==1=>println!("{}",serde_json::to_string_pretty(aesthetic::DELIVERY)?),
  "aesthetic-dynamic" if a.len()>=7=>{let mut f=File::open(&a[5])?;if f.metadata()?.len()>65536{return Err("Dynamic config too large".into())}let cfg:aesthetic::DynamicConfig=serde_json::from_reader(&mut f)?;let report=aesthetic::dynamic(&r,Path::new(&a[2]),&a[6..].iter().map(PathBuf::from).collect::<Vec<_>>(),if a[3]=="-"{""}else{&a[3]},&a[4],&cfg,Path::new(&a[1]))?;println!("{}",report);},
+ "aesthetic-composition" if a.len()==4&&a[3]=="--selective"=>println!("{}",aesthetic::composition_frame_mode(&r,Path::new(&a[1]),a[2].parse()?,true)?),
  "aesthetic-composition" if a.len()==3=>println!("{}",aesthetic::composition_frame(&r,Path::new(&a[1]),a[2].parse()?)?),
  "aesthetic-profiles" if a.len()==1=>println!("{}",serde_json::to_string_pretty(douno_core::semantic::PROFILES)?),
  "aesthetic-describe" if a.len()==2=>println!("{}",aesthetic::describe(&r,Path::new(&a[1]))?),
