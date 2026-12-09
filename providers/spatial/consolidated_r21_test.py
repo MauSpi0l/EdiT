@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 import numpy as np
-from consolidated_r21 import partition,qualification,process
+from consolidated_r21 import partition,qualification,process,recover_raw
 from consolidated_r21_cli import run_video
 
 class TestConsolidation(unittest.TestCase):
@@ -19,6 +19,17 @@ class TestConsolidation(unittest.TestCase):
         self.assertTrue(qualification(r)['eligible'])
         groups['final_holdout']['winner']=dict(good,tp=19)
         self.assertFalse(qualification(r)['eligible'])
+    def test_raw_recovery(self):
+        from positive_evidence_r20 import fit,FEATURES
+        x=np.zeros((24,len(FEATURES)));y=np.r_[np.zeros(12),np.ones(12)];x[12:,0]=1
+        m=fit(x,y,'geometry');m['threshold']=0.
+        candidates=[dict(prompt=0,positive_features=x[-1]),dict(prompt=1,positive_features=x[0])]
+        alternatives=[dict(prompt=0,positive_features=x[-1]),dict(prompt=1,positive_features=x[-1]),dict(prompt=2,positive_features=x[0])]
+        a,b=recover_raw(candidates,alternatives,m)
+        self.assertEqual([q['prompt'] for q in a],[0,1])
+        self.assertEqual(a[1]['accept_reason'],'cached_raw_recovery')
+        self.assertEqual(b[0]['review_reason'],'superseded_alternative')
+        self.assertEqual(len(b),1)
     def test_intent_guard(self):
         im=np.zeros((32,32,3),np.uint8)
         with self.assertRaises(ValueError):process(im,[],[],policy='coverage')
