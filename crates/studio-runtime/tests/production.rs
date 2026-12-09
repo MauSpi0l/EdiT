@@ -238,10 +238,19 @@ fn luma_session_http_roundtrip(){
  let mut cross=av.clone();cross["start"]=json!(30);cross["count"]=json!(8);assert!(request(&origin,&token,&cross).0);let (_,stats)=request(&origin,&token,&json!({"method":"av_stats"}));let stats:serde_json::Value=serde_json::from_slice(&stats).unwrap();assert_eq!(stats["window_renders"],2);assert_eq!(stats["resident_windows"],2);assert!(stats["resident_pcm_bytes"].as_u64().unwrap()<=819200);
  let mut stale=av.clone();stale["mix"]["expected_revision"]=json!(0);assert!(!request(&origin,&token,&stale).0);
  let mut dsp=av.clone();dsp["mix"]["dsp"]=json!({"limiter":{"enabled":true,"ceiling_db":-1.0}});let (ok,processed)=request(&origin,&token,&dsp);assert!(ok,"{}",String::from_utf8_lossy(&processed));assert_eq!(processed.len(),paired.len());assert!(processed[first.len()..].chunks_exact(4).all(|x|f32::from_le_bytes(x.try_into().unwrap())==0.));
- assert!(request(&origin,&token,&json!({"method":"commit","request":{"expected_revision":1,"request_id":"undo-1","change":{"action":"undo"}}})).0);
- assert!(!request(&origin,&token,&preview).0);assert!(!request(&origin,&token,&av).0);assert_eq!(commands::status(&j).unwrap().revision,2);
+ let source_hash=p.shots[0].sha256.clone();let right_preview=json!({"method":"preview_batch","revision":s.revision,"document_sha256":s.document_sha256,"start":30,"count":3});
+ let (ok,right)=request(&origin,&token,&right_preview);assert!(ok);
+ let motion=json!({"expected_revision":1,"request_id":"motion-right","change":{"action":"edit","ops":[{"op":"set_motion","id":"v:new","source_sha256":source_hash,"motion":{"zoom_ppm":1000000,"x_ppm":0,"y_ppm":0,"rotation_mdeg":0,"opacity_ppm":500000,"exposure_milli_ev":0}}]}});
+ assert!(request(&origin,&token,&json!({"method":"commit","request":motion})).0);
+ let next=commands::status(&j).unwrap();let mut left_new=preview.clone();left_new["revision"]=json!(next.revision);left_new["document_sha256"]=json!(next.document_sha256);
+ let (ok,left)=request(&origin,&token,&left_new);assert!(ok);assert_eq!(u32::from_le_bytes(left[24..28].try_into().unwrap()),3);assert_eq!(&left[32..],&first[32..]);
+ let mut right_new=left_new.clone();right_new["start"]=json!(30);let (ok,changed)=request(&origin,&token,&right_new);assert!(ok);assert_eq!(u32::from_le_bytes(changed[24..28].try_into().unwrap()),0);assert_ne!(&changed[32..],&right[32..]);
+ println!("PR015_INCREMENTAL_PREVIEW unchanged_hits=3 changed_hits=0 unchanged_rgb_exact=true");
+ assert!(request(&origin,&token,&json!({"method":"commit","request":{"expected_revision":2,"request_id":"undo-motion","change":{"action":"undo"}}})).0);
+ assert!(request(&origin,&token,&json!({"method":"commit","request":{"expected_revision":3,"request_id":"undo-1","change":{"action":"undo"}}})).0);
+ assert!(!request(&origin,&token,&preview).0);assert!(!request(&origin,&token,&av).0);assert_eq!(commands::status(&j).unwrap().revision,4);
  assert!(request(&origin,&token,&json!({"method":"close"})).0);worker.join().unwrap();
- println!("LUMA_NATIVE_SESSION_ACCEPTANCE revision=2 preview_nonmutating=true token_origin_rejected=true native_proof=true");
+ println!("LUMA_NATIVE_SESSION_ACCEPTANCE revision=4 preview_nonmutating=true token_origin_rejected=true native_proof=true");
 }
 
 #[test]#[ignore="requires FFmpeg and FFprobe"]
