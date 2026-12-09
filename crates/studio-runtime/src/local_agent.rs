@@ -33,12 +33,14 @@ pub fn batch(args:Value)->Result<Value>{
  #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Query{#[serde(default)]known:Option<String>,#[serde(default)]id:Option<u16>}
  let q:Query=serde_json::from_value(args)?;let digest=contract_digest()?;
  let all=executable();let ops=all.as_array().unwrap();if q.id.is_some_and(|id|!ops.iter().any(|o|o["id"].as_u64()==Some(id as u64))){return Err("Unknown executable operation".into())}
- if q.known.as_deref()==Some(digest.as_str())&&q.id.is_none(){return Ok(json!({"v":3,"digest":digest,"unchanged":true}))}
+ if q.known.as_deref()==Some(digest.as_str())&&q.id.is_none(){return Ok(json!({"v":4,"digest":digest,"unchanged":true}))}
  let selected:Vec<_>=ops.iter().filter(|o|q.id.is_none_or(|id|o["id"].as_u64()==Some(id as u64))).collect();
- Ok(json!({"v":3,"digest":digest,"operations":selected,"max_calls":32,"mutates":false,"references":"$ref:[earlier_call_index,JSON_pointer_to_value]","select":"optional array of call indices","inputs":"shared named arguments; reference with {$arg:name}"}))
+ Ok(json!({"v":4,"digest":digest,"operations":selected,"max_calls":32,"mutates":false,"references":"$ref:[earlier_call_index,JSON_pointer_to_value]","select":"optional array of call indices","inputs":"shared named arguments; reference with {$arg:name}","session_cache":{"entries":128,"serialized_bytes":1048576,"scope":"stdio process; successful pure computations only"}}))
  }
  fn execute_one(id:u16,args:Value)->Result<Value>{static CATALOG:std::sync::OnceLock<Value>=std::sync::OnceLock::new();let catalog=CATALOG.get_or_init(executable);let op=catalog.as_array().unwrap().iter().find(|o|o["id"].as_u64()==Some(id as u64)).ok_or("Operation unavailable; no writes permitted")?;douno_studio::agent_contract::validate_value(&op["args"],&args)?;let result=dispatch(id,args)?;douno_studio::agent_contract::validate_value(&op["output"],&result)?;Ok(result)}
  fn dispatch(id:u16,args:Value)->Result<Value>{match id{
+ 1=>{use sha2::{Sha256,Digest};let bytes:Vec<u8>=args.as_array().unwrap().iter().map(|v|v.as_u64().unwrap() as u8).collect();Ok(json!(format!("{:x}",Sha256::digest(&bytes))))},
+ 3=>{let a=args.as_array().unwrap();let style=match a[0].as_str().unwrap(){"music"=>Style::MusicVideo,"dialogue"=>Style::Dialogue,"cine"=>Style::Cinematic,"product"=>Style::Product,_=>return Err("Unknown style".into())};let c=Context{sample:0,rhythm:a[1].as_f64().unwrap() as f32,accent:a[2].as_f64().unwrap() as f32,scene:a[3].as_f64().unwrap() as f32,motion:0.,speech:false,locked:false};Ok(json!(qt::decide(c,style,None).score))},
  4=>{let a=args.as_array().filter(|a|a.len()==3).ok_or("Expected [a,b,t]")?;let mut n=[0f64;3];for(i,v)in a.iter().enumerate(){n[i]=v.as_f64().filter(|v|v.is_finite()).ok_or("Invalid scalar")?;}if !(-8.0..=8.0).contains(&n[0])||!(-8.0..=8.0).contains(&n[1])||!(0.0..=1.0).contains(&n[2]){return Err("Scalar outside bounds".into())}
  let ease=[0.25,0.1,0.25,1.];let k=douno_motion_graphics::Scalar::Animated(vec![douno_motion_graphics::Key{frame:0,value:n[0] as f32,bezier:ease},douno_motion_graphics::Key{frame:1,value:n[1] as f32,bezier:ease}]);Ok(json!(k.at(n[2])))},
  7=>{let a=args.as_array().filter(|a|a.len()==2).ok_or("Expected two RGB buffers")?;let read=|v:&Value|->Result<Vec<u8>>{let a=v.as_array().filter(|a|(3..=12288).contains(&a.len())&&a.len()%3==0).ok_or("RGB budget or alignment")?;a.iter().map(|v|v.as_u64().and_then(|x|u8::try_from(x).ok()).ok_or_else(||"Invalid RGB byte".into())).collect()};let x=read(&a[0])?;let y=read(&a[1])?;let e=qt::visual(&x,&y).ok_or("RGB size mismatch")?;Ok(json!([e.luminance_change,e.motion_proxy,e.histogram_change,e.scene]))},
@@ -60,21 +62,28 @@ pub fn batch(args:Value)->Result<Value>{
  Value::Array(a)=>Ok(Value::Array(a.into_iter().map(|v|resolve_refs(v,map,results,inputs,depth+1,budget)).collect::<Result<Vec<_>>>()?)),
  other=>Ok(other)
  }}
- pub fn compact(args:Value)->Result<Value>{
+ #[derive(Default)]struct SessionCache{entries:std::collections::VecDeque<(String,Value,usize)>,bytes:usize}
+ impl SessionCache{
+ fn get(&self,k:&str)->Option<Value>{self.entries.iter().find(|(key,_,_)|key==k).map(|(_,v,_)|v.clone())}
+ fn put(&mut self,k:String,v:Value)->Result<()>{let n=serde_json::to_vec(&v)?.len()+k.len();if n>1048576{return Ok(())}while self.entries.len()>=128||self.bytes+n>1048576{if let Some((_,_,size))=self.entries.pop_front(){self.bytes-=size;}else{break}}self.bytes+=n;self.entries.push_back((k,v,n));Ok(())}
+ }
+ pub fn compact(args:Value)->Result<Value>{compact_session(args,&mut SessionCache::default())}
+ fn compact_session(args:Value,cache:&mut SessionCache)->Result<Value>{
  #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Packet{digest:String,calls:Vec<(u16,Value)>,#[serde(default)]select:Option<Vec<usize>>,#[serde(default)]inputs:std::collections::BTreeMap<String,Value>}
  let packet_bytes=serde_json::to_vec(&args)?.len();let p:Packet=serde_json::from_value(args)?;if p.digest!=contract_digest()?{return Err("Executable catalog changed; discover again".into())}if !(1..=32).contains(&p.calls.len()){return Err("Call budget".into())}
  if p.inputs.len()>32||p.inputs.keys().any(|k|k.is_empty()||k.len()>32||!k.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'))||serde_json::to_vec(&p.inputs)?.len()>131072{return Err("Shared input budget or name".into())}
  if p.select.as_ref().is_some_and(|s|s.len()>32||s.iter().any(|i|*i>=p.calls.len())){return Err("Invalid selection".into())}
- let mut seen=std::collections::BTreeMap::<String,usize>::new();let mut results=Vec::new();let mut map=Vec::new();let mut errors=0;let mut blocked=0;let mut reused=0;let mut executed=0;let mut expanded_arg_bytes=0usize;let mut unique_arg_bytes=0usize;
+ let mut seen=std::collections::BTreeMap::<String,usize>::new();let mut results=Vec::new();let mut map=Vec::new();let mut errors=0;let mut blocked=0;let mut reused=0;let mut executed=0;let mut session_hits=0;let mut expanded_arg_bytes=0usize;let mut unique_arg_bytes=0usize;
  for(id,args)in p.calls{
  let mut budget=262144usize;
  let args=match resolve_refs(args,&map,&results,&p.inputs,0,&mut budget){Ok(v)=>v,Err(e)=>{blocked+=1;map.push(results.len());results.push(json!([id,false,e.to_string()]));continue}};
  let arg_bytes=serde_json::to_vec(&args)?.len();if arg_bytes>262144{return Err("Resolved argument size limit".into())}expanded_arg_bytes+=arg_bytes;
- let k=douno_studio::key(&(id,&args))?;if let Some(i)=seen.get(&k){map.push(*i);reused+=1;continue}
- executed+=1;unique_arg_bytes+=arg_bytes;
- let row=match execute_one(id,args){Ok(v)=>json!([id,true,v]),Err(e)=>{errors+=1;json!([id,false,e.to_string()])}};let i=results.len();seen.insert(k,i);map.push(i);results.push(row);
+ let k=douno_studio::key(&(&p.digest,id,&args))?;if let Some(i)=seen.get(&k){map.push(*i);reused+=1;continue}
+ unique_arg_bytes+=arg_bytes;
+ let row=if let Some(v)=cache.get(&k){session_hits+=1;json!([id,true,v])}else{executed+=1;match execute_one(id,args){Ok(v)=>{cache.put(k.clone(),v.clone())?;json!([id,true,v])},Err(e)=>{errors+=1;json!([id,false,e.to_string()])}}};let i=results.len();seen.insert(k,i);map.push(i);results.push(row);
  }
- let mut out=if let Some(s)=p.select{let selected:Vec<_>=s.iter().map(|i|json!([i,&results[map[*i]]])).collect();json!({"v":3,"selected":selected,"errors":errors,"blocked":blocked,"reused":reused,"executed":executed,"applied":false})}else{json!({"v":3,"map":map,"results":results,"errors":errors,"blocked":blocked,"reused":reused,"executed":executed,"applied":false})};
+ let mut out=if let Some(s)=p.select{let selected:Vec<_>=s.iter().map(|i|json!([i,&results[map[*i]]])).collect();json!({"v":4,"selected":selected,"errors":errors,"blocked":blocked,"reused":reused,"executed":executed,"applied":false})}else{json!({"v":4,"map":map,"results":results,"errors":errors,"blocked":blocked,"reused":reused,"executed":executed,"applied":false})};
+ out["session_hits"]=json!(session_hits);
  out["metrics"]=json!({"packet_bytes":packet_bytes,"expanded_arg_bytes":expanded_arg_bytes,"unique_arg_bytes":unique_arg_bytes,"avoided_arg_bytes":expanded_arg_bytes-unique_arg_bytes});
  if serde_json::to_vec(&out)?.len()>262144{return Err("Response budget exceeded".into())}Ok(out)
  }
@@ -83,13 +92,16 @@ pub fn batch(args:Value)->Result<Value>{
  #[test]fn catalog_identity(){let d=contract_digest().unwrap();assert_eq!(discover(json!({"known":d})).unwrap()["unchanged"],true);assert!(compact(json!({"digest":"wrong","calls":[[4,[0,1,0]]]})).is_err());}
  #[test]fn bounds_and_endpoints(){assert_eq!(execute_one(4,json!([0,1,0])).unwrap(),json!(0.0));assert_eq!(execute_one(4,json!([0,1,1])).unwrap(),json!(1.0));assert!(execute_one(4,json!([0,1,2])).is_err());assert!(execute_one(7,json!([[0,0,0],[0,0,0,0,0,0]])).is_err());}
  }
+fn negotiation(args:Value)->Result<Value>{#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct N{digest:String,ids:Vec<u16>}let n:N=serde_json::from_value(args)?;douno_studio::agent_contract::executable_negotiate(&n.digest,&n.ids)}
 fn tools()->Value{json!({"tools":[
+{"name":"negotiate_compact","description":"Check available read-only CPU operations against catalog digest. No GPU or write authorization.","inputSchema":{"type":"object","additionalProperties":false,"required":["digest","ids"],"properties":{"digest":{"type":"string"},"ids":{"type":"array","minItems":1,"maxItems":32,"uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":65535}}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}},
 {"name":"editorial_batch","description":"Propose local edits from ordered 48 kHz sample events. No writes. Rows: sample, material (1 cut,2 dissolve,3 slide,4 color pulse,5 lower third), duration samples, sound accent.","inputSchema":schema(),"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}},
 {"name":"discover_compact","description":"Discover executable operations by ID, or send known digest for unchanged response.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"known":{"type":"string"},"id":{"type":"integer","minimum":1,"maximum":65535}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}},
 {"name":"execute_compact","description":"Read-only batch of up to 32 [operation ID,args] pairs. Discover first. Use backward references and optional select to return only final results. Result map indexes unique results [id,ok,value].","inputSchema":{"type":"object","additionalProperties":false,"required":["digest","calls"],"properties":{"digest":{"type":"string"},"calls":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"array","minItems":2,"maxItems":2,"prefixItems":[{"type":"integer"},{}]}},"select":{"type":"array","maxItems":32,"items":{"type":"integer","minimum":0,"maximum":31}},"inputs":{"type":"object","maxProperties":32}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}
 ]})}
 fn rpc_error(id:Value,code:i32,message:&str)->Value{json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})}
-fn handle(v:Value,state:&mut u8)->Option<Value>{
+#[cfg(test)]fn handle(v:Value,state:&mut u8)->Option<Value>{handle_session(v,state,&mut SessionCache::default())}
+fn handle_session(v:Value,state:&mut u8,cache:&mut SessionCache)->Option<Value>{
  let id=v.get("id").cloned();if v["jsonrpc"]!="2.0"||!v["method"].is_string(){return Some(rpc_error(id.unwrap_or(Value::Null),-32600,"Invalid Request"))}
  let method=v["method"].as_str().unwrap();
  if method=="notifications/initialized"&&id.is_none(){if *state==1{*state=2;}return None}
@@ -98,15 +110,15 @@ fn handle(v:Value,state:&mut u8)->Option<Value>{
  "initialize" if *state==0=>{if !v["params"]["protocolVersion"].is_string(){return Some(rpc_error(id,-32602,"Missing protocol version"))}*state=1;json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"douno-local","version":"0.1.0"}})},
  "ping"=>json!({}),
  "tools/list" if *state==2=>tools(),
- "tools/call" if *state==2=>{let args=v["params"]["arguments"].clone();let call=match v["params"]["name"].as_str(){Some("editorial_batch")=>batch(args),Some("discover_compact")=>discover(args),Some("execute_compact")=>compact(args),_=>return Some(rpc_error(id,-32602,"Unknown tool"))};match call{Ok(x)=>json!({"content":[{"type":"text","text":x.to_string()}],"isError":false}),Err(e)=>json!({"content":[{"type":"text","text":e.to_string()}],"isError":true})}},
+ "tools/call" if *state==2=>{let args=v["params"]["arguments"].clone();let call=match v["params"]["name"].as_str(){Some("editorial_batch")=>batch(args),Some("discover_compact")=>discover(args),Some("execute_compact")=>compact_session(args,cache),Some("negotiate_compact")=>negotiation(args),_=>return Some(rpc_error(id,-32602,"Unknown tool"))};match call{Ok(x)=>json!({"content":[{"type":"text","text":x.to_string()}],"isError":false}),Err(e)=>json!({"content":[{"type":"text","text":e.to_string()}],"isError":true})}},
  _=>return Some(rpc_error(id,-32601,"Method unavailable"))
  };
  Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 pub fn serve()->Result<()>{
- let stdin=io::stdin();let stdout=io::stdout();let mut input=stdin.lock();let mut output=stdout.lock();let mut state=0u8;
+ let stdin=io::stdin();let stdout=io::stdout();let mut input=stdin.lock();let mut output=stdout.lock();let mut state=0u8;let mut cache=SessionCache::default();
  loop{let mut line=Vec::new();let n=std::io::Read::take(&mut input,262145).read_until(b'\n',&mut line)?;if n==0{break}if n>262144||!line.ends_with(b"\n"){return Err("MCP line limit or incomplete message".into())}
- let response=match serde_json::from_slice(&line){Ok(v)=>handle(v,&mut state),Err(_)=>Some(rpc_error(Value::Null,-32700,"Parse error"))};
+ let response=match serde_json::from_slice(&line){Ok(v)=>handle_session(v,&mut state,&mut cache),Err(_)=>Some(rpc_error(Value::Null,-32700,"Parse error"))};
  if let Some(v)=response{serde_json::to_writer(&mut output,&v)?;output.write_all(b"\n")?;output.flush()?;}
  }Ok(())
 }
@@ -120,7 +132,7 @@ pub fn serve()->Result<()>{
 #[test]fn mixed_transport_matches_direct(){
  let mut state=0;handle(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":VERSION}}),&mut state).unwrap();
  handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"}),&mut state);
- let list=handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),&mut state).unwrap();assert_eq!(list["result"]["tools"].as_array().unwrap().len(),3);
+ let list=handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),&mut state).unwrap();assert_eq!(list["result"]["tools"].as_array().unwrap().len(),4);
  let args=json!({"digest":contract_digest().unwrap(),"calls":[[4,[0,1,0.5]],[4,[0,1,0.5]],[7,[[0,0,0],[255,255,255]]],[9,{"style":"music","events":[{"sample":48000,"rhythm":1,"accent":1,"scene":1,"motion":0,"protection":"clear","locked":false,"overlap":48000}]}]]});
  let direct=compact(args.clone()).unwrap();
  let wire=handle(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"execute_compact","arguments":args}}),&mut state).unwrap();
@@ -143,3 +155,9 @@ pub fn serve()->Result<()>{
 }
 
 #[cfg(test)]mod metrics_tests{use super::*;#[test]fn counts_actual_serialized_bytes(){let args=json!({"digest":contract_digest().unwrap(),"calls":[[11,48000],[11,48000]]});let size=serde_json::to_vec(&args).unwrap().len();let v=compact(args).unwrap();assert_eq!(v["metrics"]["packet_bytes"].as_u64(),Some(size as u64));assert_eq!(v["metrics"]["expanded_arg_bytes"],10);assert_eq!(v["metrics"]["unique_arg_bytes"],5);assert_eq!(v["metrics"]["avoided_arg_bytes"],5);}}
+
+#[cfg(test)]mod session_tests{use super::*;
+#[test]fn reuse_between_requests(){let mut c=SessionCache::default();let p=json!({"digest":contract_digest().unwrap(),"calls":[[1,[97,98,99]],[3,["music",1,1,1]],[11,48000]]});let a=compact_session(p.clone(),&mut c).unwrap();let b=compact_session(p,&mut c).unwrap();assert_eq!(a["executed"],3);assert_eq!(b["executed"],0);assert_eq!(b["session_hits"],3);assert_eq!(a["results"],b["results"]);assert_eq!(a["results"][0][2],"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");}
+#[test]fn bounded_cache(){let mut c=SessionCache::default();for i in 0..200{c.put(i.to_string(),json!(i)).unwrap();}assert_eq!(c.entries.len(),128);assert!(c.get("0").is_none());assert_eq!(c.get("199"),Some(json!(199)));assert!(c.bytes<=1048576);}
+#[test]fn errors_not_cached(){let mut c=SessionCache::default();let p=json!({"digest":contract_digest().unwrap(),"calls":[[5,{}]]});assert_eq!(compact_session(p.clone(),&mut c).unwrap()["errors"],1);assert_eq!(compact_session(p,&mut c).unwrap()["session_hits"],0);assert!(c.entries.is_empty());}
+}
