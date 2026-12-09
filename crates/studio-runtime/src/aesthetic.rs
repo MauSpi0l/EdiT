@@ -224,11 +224,12 @@ pub fn composition_frame_mode(r:&Runner,path:&Path,frame:u64,selective:bool)->Re
  let report=composition_batch(r,path,&[frame],selective,false)?;
  Ok(report["frames"][0].clone())
 }
-pub fn composition_frame_experimental(r:&Runner,path:&Path,frame:u64)->Result<Value>{let report=composition_batch_mode(r,path,&[frame],true,false,true)?;Ok(report["frames"][0].clone())}
+pub fn composition_frame_experimental(r:&Runner,path:&Path,frame:u64)->Result<Value>{let report=composition_batch_mode(r,path,&[frame],true,false,1)?;Ok(report["frames"][0].clone())}
+pub fn composition_frame_sandwich(r:&Runner,path:&Path,frame:u64)->Result<Value>{let report=composition_batch_mode(r,path,&[frame],true,false,2)?;Ok(report["frames"][0].clone())}
 /// Same CFR clock and filter as the single-frame analysis. One source lease
 /// per bounded batch, exact byte equality for result reuse, no near-match reuse.
-pub fn composition_batch(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank_only:bool)->Result<Value>{composition_batch_mode(r,path,frames,selective,rank_only,false)}
-fn composition_batch_mode(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank_only:bool,experimental:bool)->Result<Value>{
+pub fn composition_batch(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank_only:bool)->Result<Value>{composition_batch_mode(r,path,frames,selective,rank_only,0)}
+fn composition_batch_mode(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank_only:bool,experimental:u8)->Result<Value>{
  if frames.is_empty()||frames.len()>32||frames.windows(2).any(|p|p[0]>=p[1]){return Err(err("Composition batch requires 1–32 increasing unique frames"))}
  if frames.last().unwrap()-frames[0]>900{return Err(err("Composition batch span exceeds 30 seconds"))}
  let started=std::time::Instant::now();let source=inspect_mode(r,path,false)?;
@@ -253,11 +254,11 @@ fn composition_batch_mode(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank
  r.check()?;if hash(Path::new(&source.path))?!=source.sha256{return Err(err("Composition source changed during analysis"))}
  Ok(json!({"schema":1,"source_sha256":source.sha256,"frames":out,"decoded_frames":frames.len(),"analysis_cache_hits":hits,"input_verify_decode_ms":input_ms,"total_ms":started.elapsed().as_secs_f64()*1000.,"cache_scope":"exact RGB byte equality within one verified source batch; no temporal approximation","rank_only":rank_only}))
 }
-fn composition_pixels(bytes:&[u8],w:usize,h:usize,sha:&str,frame:u64,selective:bool,rank_only:bool,experimental:bool,input_ms:f64)->Result<Value>{
+fn composition_pixels(bytes:&[u8],w:usize,h:usize,sha:&str,frame:u64,selective:bool,rank_only:bool,experimental:u8,input_ms:f64)->Result<Value>{
  let(rw,rh)=(w*2,h*2);let timer=std::time::Instant::now();
  let mut low=vec![0u8;w*h*3];for y in 0..h{for x in 0..w{for k in 0..3{let i=((y*2)*rw+x*2)*3+k;low[(y*w+x)*3+k]=((bytes[i]as u16+bytes[i+3]as u16+bytes[i+rw*3]as u16+bytes[i+rw*3+3]as u16+2)/4)as u8;}}}
- let (ranked,tiles)=if experimental{region_rank::selective_experimental(&bytes,rw,rh,&low,w,h).ok_or("Invalid experimental grid")?}else if selective{region_rank::selective(&bytes,rw,rh,&low,w,h).ok_or("Invalid selective grid")?}else{(region_rank::rank(&bytes,rw,rh).ok_or("Invalid ranking grid")?,0)};let rank_ms=timer.elapsed().as_secs_f64()*1000.;let atlas_timer=std::time::Instant::now();let detail=if rank_only{None}else{Some(spatial_evidence::detailed(&low,w,h).ok_or("Invalid composition grid")?)};
- let mut report=json!({"schema":2,"source_sha256":sha,"frame":frame,"clock":"CFR30 analysis, not source PTS","grid":[w,h],"ranking_grid":if selective{[w,h]}else{[rw,rh]},"rank_mode":if experimental{"experimental_r12"}else if selective{"selective"}else{"full"},"refined_tiles":tiles,"ranked_regions":ranked,"timings_ms":{"input_verify_decode":input_ms,"rank":rank_ms,"atlas":atlas_timer.elapsed().as_secs_f64()*1000.},"region_geometry_scope":"exact threshold support on analysis raster; covariance ellipse is extrapolation, not silhouette or identity","ranking_scope":"approximate BT709 linear opponent contrast; not identity or calibrated confidence","scope":"RGB code-value evidence, not semantic object segmentation"});
+ let (ranked,tiles)=if experimental==2{region_rank::selective_sandwich(&bytes,rw,rh,&low,w,h).ok_or("Invalid sandwich grid")?}else if experimental==1{region_rank::selective_experimental(&bytes,rw,rh,&low,w,h).ok_or("Invalid experimental grid")?}else if selective{region_rank::selective(&bytes,rw,rh,&low,w,h).ok_or("Invalid selective grid")?}else{(region_rank::rank(&bytes,rw,rh).ok_or("Invalid ranking grid")?,0)};let rank_ms=timer.elapsed().as_secs_f64()*1000.;let atlas_timer=std::time::Instant::now();let detail=if rank_only{None}else{Some(spatial_evidence::detailed(&low,w,h).ok_or("Invalid composition grid")?)};
+ let mut report=json!({"schema":2,"source_sha256":sha,"frame":frame,"clock":"CFR30 analysis, not source PTS","grid":[w,h],"ranking_grid":if selective{[w,h]}else{[rw,rh]},"rank_mode":if experimental==2{"sandwich_r13"}else if experimental==1{"experimental_r12"}else if selective{"selective"}else{"full"},"refined_tiles":tiles,"ranked_regions":ranked,"timings_ms":{"input_verify_decode":input_ms,"rank":rank_ms,"atlas":atlas_timer.elapsed().as_secs_f64()*1000.},"region_geometry_scope":"exact threshold support on analysis raster; covariance ellipse is extrapolation, not silhouette or identity","ranking_scope":"approximate BT709 linear opponent contrast; not identity or calibrated confidence","scope":"RGB code-value evidence, not semantic object segmentation"});
  if let Some(d)=detail{report["analysis"]=json!(d.base);report["geometry"]=json!({"lines":d.lines,"convergence":d.convergence});report["scales"]=json!(d.scales);report["hierarchy"]=json!(d.hierarchy);report["atlas"]=json!(d.atlas);}
  Ok(report)
 }
