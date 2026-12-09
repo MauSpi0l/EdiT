@@ -8,6 +8,7 @@ pub struct Motion {pub zoom_ppm:u32,pub x_ppm:i32,pub y_ppm:i32,pub rotation_mde
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Opacity{pub frame:u64,pub value_ppm:u32,#[serde(default)]pub smooth:bool}
+impl Default for Motion{fn default()->Self{Self{zoom_ppm:1000000,x_ppm:0,y_ppm:0,rotation_mdeg:0,opacity_ppm:1000000,exposure_milli_ev:0,opacity_keys:vec![]}}}
 impl Motion{
  pub fn validate(&self,frames:u64)->Result<()>{
  if !(50000..=8000000).contains(&self.zoom_ppm)||self.x_ppm.unsigned_abs()>4000000||self.y_ppm.unsigned_abs()>4000000||self.rotation_mdeg.unsigned_abs()>3600000||self.opacity_ppm>1000000||self.exposure_milli_ev.unsigned_abs()>4000||self.opacity_keys.len()>256||self.opacity_keys.iter().any(|k|k.frame>=frames||k.value_ppm>1000000)||self.opacity_keys.windows(2).any(|w|w[0].frame>=w[1].frame){return Err(err("Invalid motion or exposure key"))}
