@@ -104,12 +104,11 @@ def run(exe,root):
     parity=all(v['trackeval_parity'] for r in result.values() for v in r['profiles'].values())
     # Report comparison against baseline; do not select per-sequence winners.
     gates={mode:all(r['profiles'][mode]['hota']>=r['profiles']['baseline']['hota']-1e-9 and r['profiles'][mode]['idf1']>=r['profiles']['baseline']['idf1']-1e-9 for r in result.values()) for mode in ('t08','local','dual_local','history','conflict','history_consensus')}
-    floors={name:(x['profiles']['t08']['hota'],x['profiles']['t08']['idf1']) for name,x in result.items()}
-    floors['MOT17-09-FRCNN']=(.5074,.6017)
+    floors={'MOT17-02-FRCNN':(.4574697271855771,.5016393442622951),'MOT17-05-FRCNN':(.4276448854790137,.5230110595790225),'MOT17-04-FRCNN':(.6128988293070696,.6758760534820354),'MOT17-10-FRCNN':(.4565136277886441,.524929685502429),'MOT17-13-FRCNN':(.4521627472562474,.506082235850005),'MOT17-09-FRCNN':(.5140970063646209,.610453364135143)}
     qualification={}
     for name,(h,i) in floors.items():
         p=result[name]['profiles']['history_consensus'];strict=name=='MOT17-09-FRCNN'
-        qualification[name]=dict(hota=p['hota'],idf1=p['idf1'],pass_=(p['hota']>h and p['idf1']>i) if strict else (p['hota']>=h-1e-9 and p['idf1']>=i-1e-9))
+        qualification[name]=dict(hota=p['hota'],idf1=p['idf1'],pass_=(p['hota']>=h-1e-9 and p['idf1']>=i-1e-9 and (not strict or (p['hota']>.5074 and p['idf1']>.6017))))
     return dict(qualification=qualification,global_pass=parity and all(x['pass_'] for x in qualification.values()),scope='six 240-frame MOT17 training excerpts, same public FRCNN detections; offline profiles vs online baseline; independent annotation preprocessing TrackEval; not full challenge or Nano pipeline',sequences=result,metric_parity=parity,nonregression=gates)
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--exe',required=True);p.add_argument('--root',type=Path,required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
