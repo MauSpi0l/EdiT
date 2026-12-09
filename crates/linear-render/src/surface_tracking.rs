@@ -27,6 +27,20 @@ fn best(a:&[u8],b:&[u8],w:usize,h:usize,x:usize,y:usize,radius:usize,tests:&mut 
  if mse>225.||best.0==second||(second!=i64::MAX&&best.0 as f64>0.80*second as f64){return None}
  Some(([best.1,best.2],mse.sqrt()))
 }
+// Small-object fallback; preserve the same ambiguity and photometric checks.
+fn small_sample(a:&[u8],w:usize,x:usize,y:usize)->[i32;9]{std::array::from_fn(|k|a[(y+k/3-1)*w+x+k%3-1]as i32)}
+fn small_texture(p:&[i32;9])->i32{9*p.iter().map(|x|x*x).sum::<i32>()-p.iter().sum::<i32>().pow(2)}
+fn small_best(a:&[u8],b:&[u8],w:usize,h:usize,x:usize,y:usize,radius:usize,tests:&mut u64)->Option<([usize;2],f64)>{
+ let p=small_sample(a,w,x,y);if small_texture(&p)<81*64{return None}
+ let mean=p.iter().sum::<i32>();let mut best=(i64::MAX,0,0);let mut second=i64::MAX;
+ for yy in y.saturating_sub(radius).max(1)..=(y+radius).min(h-2){for xx in x.saturating_sub(radius).max(1)..=(x+radius).min(w-2){
+ *tests+=1;let q=small_sample(b,w,xx,yy);let delta=mean-q.iter().sum::<i32>();
+ let mut e=0i64;for k in 0..9{let d=9*(p[k]-q[k])-delta;e+=(d as i64)*(d as i64);if e>second{break}}
+ if e<best.0{second=best.0;best=(e,xx,yy)}else if e<second{second=e}
+ }}
+ let mse=best.0 as f64/729.;
+ if mse>144.||best.0==second||(second!=i64::MAX&&best.0 as f64>0.65*second as f64){return None}Some(([best.1,best.2],mse.sqrt()))
+}
 fn pair(a:&Point,b:&Point)->Option<Transform>{
  let x=b.before[0]-a.before[0];let y=b.before[1]-a.before[1];let u=b.after[0]-a.after[0];let v=b.after[1]-a.after[1];let d=x*x+y*y;if d<25.{return None}
  let aa=(x*u+y*v)/d;let bb=(x*v-y*u)/d;let t=Transform{a:aa,b:bb,tx:a.after[0]-aa*a.before[0]+bb*a.before[1],ty:a.after[1]-bb*a.before[0]-aa*a.before[1]};let s=aa.hypot(bb);if !(0.80..=1.25).contains(&s)||bb.abs()>0.30{return None}Some(t)
@@ -56,7 +70,7 @@ pub fn warp(mask:&[u8],w:usize,h:usize,t:Transform)->Result<Vec<u8>,String>{
  if !valid(w,h,mask)||mask.iter().any(|&v|v>1)||![t.a,t.b,t.tx,t.ty].iter().all(|v|v.is_finite())||!(0.80..=1.25).contains(&t.a.hypot(t.b)){return Err("warp contract".into())}
  let mut out=vec![0;mask.len()];for y in 0..h{for x in 0..w{let p=t.inverse([x as f64,y as f64]);let i=p[0].round();let j=p[1].round();if i>=0.&&j>=0.&&i<w as f64&&j<h as f64{out[y*w+x]=mask[j as usize*w+i as usize]}}}Ok(out)
 }
-#[derive(Clone)]pub struct Anchor{w:usize,h:usize,gray:Vec<u8>,mask:Vec<u8>,points:Vec<(usize,usize)>,original:usize}
+#[derive(Clone)]pub struct Anchor{w:usize,h:usize,gray:Vec<u8>,mask:Vec<u8>,points:Vec<(usize,usize)>,original:usize,small:bool}
 impl Anchor{
  pub fn prepare(a:&[u8],mask:&[u8],w:usize,h:usize)->Result<Self,String>{
  if !valid(w,h,a)||!valid(w,h,mask)||mask.iter().any(|&v|v>1){return Err("anchor contract".into())}
@@ -76,7 +90,34 @@ impl Anchor{
  }}
  if let Some(p)=bestp{if strength>=25*25*36{points.push(p)}}
  }}
- Ok(Self{w,h,gray:a.to_vec(),mask:mask.to_vec(),points,original})
+ Ok(Self{w,h,gray:a.to_vec(),mask:mask.to_vec(),points,original,small:false})
+ }
+ /// Local object-space point budget. Global frame tiles can leave small
+ /// people with only one point. Restrict selection to the verified mask.
+ pub fn prepare_dense(a:&[u8],mask:&[u8],w:usize,h:usize)->Result<Self,String>{
+ let mut anchor=Self::prepare(a,mask,w,h)?;
+ if anchor.points.len()>=12{return Ok(anchor)}
+ let(mut l,mut t,mut r,mut b)=(w,h,0,0);for(i,&v)in mask.iter().enumerate(){if v!=0{l=l.min(i%w);t=t.min(i/w);r=r.max(i%w+1);b=b.max(i/w+1)}}
+ let mut chosen=vec![];
+ for radius in [2usize,1]{
+ let mut candidates=vec![];
+ for gy in 0..6{for gx in 0..4{
+ let mut bestp=None;let mut score=0;
+ for y in (t+gy*(b-t)/6).max(radius)..(t+(gy+1)*(b-t)/6).min(h-radius){
+ for x in (l+gx*(r-l)/4).max(radius)..(l+(gx+1)*(r-l)/4).min(w-radius){
+ if mask[y*w+x]==0||(y-radius..=y+radius).any(|j|(x-radius..=x+radius).any(|i|mask[j*w+i]==0)){continue}
+ let v=if radius==2{let p=sample(a,w,x,y);texture(&p)/625}else{small_texture(&small_sample(a,w,x,y))/81};
+ if v>score{score=v;bestp=Some((x,y))}
+ }}
+ if let Some((x,y))=bestp{if score>=if radius==2{36}else{64}{candidates.push((score,x,y))}}
+ }}
+ candidates.sort_unstable_by(|a,b|b.cmp(a));let mut points=Vec::<(usize,usize)>::new();
+ for(_,x,y)in candidates{if points.iter().all(|&(u,v)|x.abs_diff(u).max(y.abs_diff(v))>=radius*2){points.push((x,y))}}
+ if points.len()>chosen.len(){chosen=points;anchor.small=radius==1;}
+ if chosen.len()>=12{break}
+ }
+ if chosen.len()>anchor.points.len(){anchor.points=chosen}else{anchor.small=false}
+ Ok(anchor)
  }
  pub fn propagate_adaptive(&self,b:&[u8],radius:usize)->Result<(Surface,&'static str),String>{
  let mut s=self.propagate(b,radius)?;
@@ -90,7 +131,8 @@ impl Anchor{
  let(w,h)=(self.w,self.h);let(a,mask)=(self.gray.as_slice(),self.mask.as_slice());let original=self.original;
  if !valid(w,h,b)||!(1..=12).contains(&radius){return Err("surface contract".into())}
  let mut points=vec![];let mut tests=0;let selected=self.points.len();
- for &(x,y) in &self.points{if let Some((p,e))=best(a,b,w,h,x,y,radius,&mut tests){if let Some((q,_))=best(b,a,w,h,p[0],p[1],radius,&mut tests){if x.abs_diff(q[0])<=1&&y.abs_diff(q[1])<=1{points.push(Point{before:[x as f64,y as f64],after:[p[0]as f64,p[1]as f64],error:e})}}}}
+ let matcher=if self.small{small_best}else{best};
+ for &(x,y) in &self.points{if let Some((p,e))=matcher(a,b,w,h,x,y,radius,&mut tests){if let Some((q,_))=matcher(b,a,w,h,p[0],p[1],radius,&mut tests){if x.abs_diff(q[0])<=1&&y.abs_diff(q[1])<=1{points.push(Point{before:[x as f64,y as f64],after:[p[0]as f64,p[1]as f64],error:e})}}}}
  let mut out=Surface{points,selected,inliers:0,transform:None,mask:None,state:"refresh_required",tested_patches:tests};
  if out.points.len()*100<selected*65{return Ok(out)}
  if let Some((t,n))=fit(&out.points){
