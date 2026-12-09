@@ -216,6 +216,12 @@ pub fn run_t08(q:&m::Request)->Result<Report,String>{
 }
 /// Production candidate route: compute only explicitly requested shelves.
 pub fn run_selected(q:&m::Request,mode:&str)->Result<Report,String>{
+ if mode=="history"||mode=="t08"{
+ let policy=if mode=="history"{m::Policy::HistoryLocal}else{m::Policy::Cooperate};
+ let(base,ms)=baseline_policy(q,policy)?;let mut p=anchored(q,&base);p.audit.ms+=ms;verify(q,&p)?;
+ let key=if mode=="history"{"history"}else{"t08"};
+ return Ok(Report{source_sha256:q.source_sha256.clone(),profiles:BTreeMap::from([(key,p)]),baseline_ms:ms,applied:false,scope:"explicit single association profile; no automatic promotion"})
+ }
  let(base,baseline_ms)=baseline(q)?;
  let (key,p)=match mode{
  "baseline"=>("baseline",Profile{frames:base,audit:Audit::default()}),

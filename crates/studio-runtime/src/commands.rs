@@ -16,6 +16,7 @@ const MAX_REQUEST: u64 = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
     AddVideoTrack { id: String },
+    SetTemporalMask { id:String, source_sha256:String, source_start:i64, track_id:u64, association:String, evidence_sha256:String, mask:douno_linear_render::raster_mask::TemporalMask },
     SetMotion { id:String, source_sha256:String, motion:super::timeline_effects::Motion },
     SetContourMask { id:String, source_sha256:String, loops_ppm:Vec<Vec<[u32;2]>> },
     SetRasterMask { id:String, source_sha256:String, width:usize, height:usize, runs_hex:String },
@@ -115,6 +116,11 @@ pub(crate) fn mask_roto(points:&[[u32;2]],feather:u32)->Result<douno_linear_rend
 }
 fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
     match op {
+            Edit::SetTemporalMask{id,source_sha256,source_start,track_id,association,evidence_sha256,mask}=>{
+                let (t,i)=locate(d,id)?;if d.sequence.tracks[t].role!=Role::Video{return Err(err("Temporal mask requires video"))}let item=&mut d.sequence.tracks[t].items[i];
+                if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256)||item.source_range.start.ticks!=*source_start||*track_id==0||!matches!(association.as_str(),"baseline"|"t08"|"history")||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|v|v.is_ascii_hexdigit())||!mask.valid()||mask.frames.len() as i64!=item.timeline.end_exclusive.ticks-item.timeline.start.ticks{return Err(err("Invalid temporal mask, source range or evidence"))}
+                let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx&&x!=&format!("motion:{id}")){return Err(err("Unsupported existing effects"))}let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"temporal_mask_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}
+            }
             Edit::SetMotion{id,source_sha256,motion}=>{
                 let (t,i)=locate(d,id)?;if d.sequence.tracks[t].role!=Role::Video{return Err(err("Motion requires video track"))}let item=&mut d.sequence.tracks[t].items[i];
                 if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256){return Err(err("Locked item or source identity mismatch"))}

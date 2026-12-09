@@ -4,14 +4,14 @@ use crate::{multi_tracking as m,tracking_sandwich as s,tracking_masks::{hash,val
 use serde::{Deserialize,Serialize};
 use std::{collections::{BTreeMap,BTreeSet},io::{Read,BufRead,Write},time::Instant};
 #[derive(Deserialize)]pub struct Frame{pub frame:u64,pub pixel_sha256:String,#[serde(default)]pub proposals:Vec<m::Box4>}
-#[derive(Deserialize)]pub struct Request{pub tracking:m::Request,pub width:usize,pub height:usize,pub frames:Vec<Frame>,#[serde(default)]pub exact_reuse:bool,#[serde(default)]pub exact_hold:bool}
+#[derive(Deserialize)]pub struct Request{pub tracking:m::Request,pub width:usize,pub height:usize,pub frames:Vec<Frame>,#[serde(default)]pub exact_reuse:bool,#[serde(default)]pub exact_hold:bool,#[serde(default)]pub association:Option<String>}
 #[derive(Deserialize)]struct Candidate{detection_index:usize,mask_sha256:String}
 #[derive(Deserialize)]struct Reply{frame:u64,masks:Vec<Candidate>}
 #[derive(Serialize)]pub struct Refresh{pub detection_index:usize,pub id:u64,pub uncertainty:f64,pub reason:&'static str}
 #[derive(Serialize)]pub struct Item{pub id:u64,pub state:&'static str,pub anchor_frame:u64,pub bbox:Option<m::Box4>,pub mask_runs:Option<Vec<[usize;2]>>,pub model:&'static str,pub uncertainty:f64,pub measured_index:Option<usize>}
 #[derive(Serialize)]pub struct FrameOut{pub frame:u64,pub requested:Vec<Refresh>,pub items:Vec<Item>}
 #[derive(Default,Serialize)]pub struct Audit{pub exact_holds:usize,pub exact_reuses:usize,pub provider_calls:usize,pub requested:usize,pub bound:usize,pub rejected:usize,pub propagated:usize,pub deformable:usize,pub partial_visible:usize,pub missing_measurement:usize,pub refresh_unresolved:usize,pub patch_tests:u64,pub native_ms:f64,pub provider_ms:f64}
-#[derive(Serialize)]pub struct Report{pub source_sha256:String,pub measured:Vec<s::Row>,pub frames:Vec<FrameOut>,pub audit:Audit,pub applied:bool}
+#[derive(Serialize)]pub struct Report{pub source_sha256:String,pub association:String,pub width:usize,pub height:usize,pub raster_sha256:Vec<String>,pub measured:Vec<s::Row>,pub frames:Vec<FrameOut>,pub audit:Audit,pub applied:bool}
 struct Seed{at:u64,anchor:Anchor,boxx:m::Box4,pixel_sha256:String,mask:Vec<u8>,detector_box:m::Box4,exact_until:u64}
 fn contains(b:m::Box4,x:f64,y:f64)->bool{x>=b[0]&&x<b[0]+b[2]&&y>=b[1]&&y<b[1]+b[3]}
 /// Only remove pixels outside the measured target that are explained by
@@ -34,7 +34,8 @@ fn read_reply(input:&mut impl BufRead,frame:u64,n:usize)->Result<Vec<(Candidate,
 pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:impl Write)->Result<Report,String>{
  let start=Instant::now();let(w,h)=(q.width,q.height);if !(16..=192).contains(&w)||!(16..=192).contains(&h)||q.frames.is_empty()||q.frames.len()>120||q.frames.len()!=q.tracking.frames.len(){return Err("adaptive budget".into())}
  // Use protected historical association until T10 candidate passes.
- let measured=s::run_selected(&q.tracking,"baseline")?.profiles.remove("baseline").unwrap().frames;
+ let association=q.association.as_deref().unwrap_or("baseline");if !matches!(association,"baseline"|"t08"|"history"){return Err("unsupported association".into())}
+ let measured=s::run_selected(&q.tracking,association)?.profiles.remove(association).ok_or("missing association profile")?.frames;
  let(mut anchors,mut audit,mut out)=(BTreeMap::<u64,Seed>::new(),Audit::default(),vec![]);let mut last=None;let mut rgb=vec![0;w*h*3];let mut budget=0usize;
  for(k,f)in q.frames.iter().enumerate(){
  let tf=&q.tracking.frames[k];if f.frame!=tf.frame||f.proposals.len()>32||f.proposals.iter().any(|&b|!valid(b)){return Err("frame contract".into())}
@@ -104,7 +105,7 @@ pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:imp
  }
  let mut tail=[0];if packed.read(&mut tail).map_err(|e|e.to_string())?!=0{return Err("trailing raster".into())}
  audit.native_ms=(start.elapsed().as_secs_f64()*1000.-audit.provider_ms).max(0.);
- Ok(Report{source_sha256:q.tracking.source_sha256.clone(),measured,frames:out,audit,applied:false})
+ Ok(Report{source_sha256:q.tracking.source_sha256.clone(),association:association.into(),width:w,height:h,raster_sha256:q.frames.iter().map(|f|f.pixel_sha256.clone()).collect(),measured,frames:out,audit,applied:false})
 }
 #[cfg(test)]mod tests{use super::*;
 #[test]fn partial_explained(){let mut m=vec![1;32*32];assert!(visible(&mut m,32,32,[0.,0.,0.5,1.],&[[0.5,0.,0.5,1.]]));assert_eq!(m.iter().filter(|&&v|v==1).count(),512)}

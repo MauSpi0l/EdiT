@@ -54,6 +54,8 @@ fn run()->Result<()>{let a:Vec<String>=env::args().skip(1).collect();let usage="
  "luma-import" if a.len()==4=>{let report=luma_bridge::import(Path::new(&a[1]),Path::new(&a[2]),Path::new(&a[3]),&r)?;println!("{}",serde_json::to_string_pretty(&report)?);},
  "sequence-render" if a.len()==4=>{println!("{}",sequence::render(Path::new(&a[1]),Path::new(&a[2]),Path::new(&a[3]),&r,2048)?);},
  "edit-init" if a.len()==3=>{println!("{}",serde_json::to_string_pretty(&commands::init(Path::new(&a[1]),Path::new(&a[2]))?)?);},
+ "timeline-track-source" if a.len()==4=>{println!("{}",timeline_tracking::source(Path::new(&a[1]),&a[2],Path::new(&a[3]),&r)?);},
+ "timeline-track-request" if a.len()==6=>{println!("{}",timeline_tracking::request(Path::new(&a[1]),&a[2],a[3].parse()?,Path::new(&a[4]),Path::new(&a[5]),&r)?);},
  "sequence-plan" if a.len()==5=>{let v=timeline_plan::plan(Path::new(&a[1]),a[2].parse()?,a[3].parse()?)?;save_new(Path::new(&a[4]),&v)?;},
  "edit-status" if a.len()==2=>{println!("{}",serde_json::to_string_pretty(&commands::status(Path::new(&a[1]))?)?);},
  "edit-preview" if a.len()==3=>{let request=commands::read_request(Path::new(&a[2]))?;println!("{}",serde_json::to_string_pretty(&commands::preview(Path::new(&a[1]),&request)?)?);},

@@ -12,6 +12,8 @@ pub mod commands;
 pub mod sequence;
 pub mod timeline_effects;
 pub mod timeline_plan;
+pub mod timeline_tracking;
+pub mod timeline_scopes;
 pub mod automation;
 pub mod agent_contract;
 pub mod aesthetic;

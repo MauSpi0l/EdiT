@@ -53,3 +53,21 @@ impl ContourMask{
 #[cfg(test)]mod contour_tests{use super::*;
  #[test]fn parity_and_crossing_rejection(){let rect=|a,b|vec![[a,a],[b,a],[b,b],[a,b]];let mut m=ContourMask{loops_ppm:vec![rect(100000,900000),rect(300000,700000),rect(450000,550000)]};let p=m.prepare().unwrap();let f=|x,y|ContourMask::coverage(&p,[x,y],[100.,100.]);assert_eq!(f(0.2,0.2),1.);assert_eq!(f(0.4,0.4),0.);assert_eq!(f(0.5,0.5),1.);assert_eq!(f(0.05,0.05),0.);m.loops_ppm.push(rect(200000,400000));assert!(m.prepare().is_none());}
 }
+
+ /// Exact per-frame source alpha; no implicit hold, interpolation or missing frame.
+ #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+ #[serde(deny_unknown_fields)]
+ pub struct TemporalMask{pub frames:Vec<RasterMask>}
+ impl TemporalMask{
+ pub fn valid(&self)->bool{!self.frames.is_empty()&&self.frames.len()<=120&&self.frames.iter().map(|m|m.runs_hex.len()).sum::<usize>()<=48000&&self.frames.iter().all(|m|m.width==self.frames[0].width&&m.height==self.frames[0].height&&m.valid())}
+ pub fn at(&self,frame:u64)->Option<&RasterMask>{self.frames.get(usize::try_from(frame).ok()?)}
+ }
+ pub fn from_binary_runs(w:usize,h:usize,runs:&[[usize;2]])->Option<RasterMask>{
+ if w.min(h)<3||w.max(h)>192||runs.is_empty(){return None}
+ let n=w*h;let mut end=0;let mut pixels=vec![0u8;n];
+ for &[start,len] in runs{let stop=start.checked_add(len)?;if len==0||start<end||stop>n{return None}pixels[start..stop].fill(1);end=stop;}
+ let mut hex=String::new();let mut start=0;
+ while start<n{let v=pixels[start];let mut stop=start+1;while stop<n&&pixels[stop]==v{stop+=1}use std::fmt::Write;write!(&mut hex,"{:04x}{:04x}",stop-start,if v==1{65535}else{0}).ok()?;start=stop;}
+ let m=RasterMask{width:w,height:h,runs_hex:hex};m.valid().then_some(m)
+ }
+ #[cfg(test)]mod temporal_tests{use super::*;#[test]fn binary_runs_exact(){let a=from_binary_runs(4,4,&[[1,2],[9,3]]).unwrap();assert_eq!(a.decode().unwrap().iter().filter(|&&v|v==65535).count(),5);assert!(from_binary_runs(4,4,&[[3,3],[4,2]]).is_none());assert!(from_binary_runs(4,4,&[[15,2]]).is_none());let t=TemporalMask{frames:vec![a]};assert!(t.valid());assert!(t.at(1).is_none());}}
