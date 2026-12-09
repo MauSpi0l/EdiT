@@ -24,11 +24,15 @@ fn background(rgb:&[u8],w:usize,h:usize,r:Rect)->[f32;64]{let pad=(r.w.min(r.h)/
 pub struct Observation{pub rect:Option<Rect>,pub confidence:f32,pub margin:f32,pub state:&'static str,pub updated:bool}
 /// Shared bounded appearance memory. Anchor remains immutable; callers own update gates.
 #[derive(Clone)]
-pub(crate) struct Appearance{anchor:Feature,learned:Feature}
+pub(crate) struct Appearance{anchor:Feature,learned:Feature,examples:Vec<Feature>}
 impl Appearance{
- pub(crate) fn train(rgb:&[u8],w:usize,h:usize,r:Rect)->Option<Self>{if w.checked_mul(h)?.checked_mul(3)?!=rgb.len()||!r.valid(w,h){return None}let anchor=feature(rgb,w,r);Some(Self{learned:anchor.clone(),anchor})}
- pub(crate) fn score(&self,rgb:&[u8],w:usize,h:usize,r:Rect)->Option<f32>{if w.checked_mul(h)?.checked_mul(3)?!=rgb.len()||!r.valid(w,h){return None}let f=feature(rgb,w,r);Some(0.65*similarity(&self.anchor,&f)+0.35*similarity(&self.learned,&f))}
- pub(crate) fn update(&mut self,rgb:&[u8],w:usize,h:usize,r:Rect)->bool{if self.score(rgb,w,h,r).is_none_or(|x|x<0.90){return false}let f=feature(rgb,w,r);for i in 0..192{self.learned.patch[i]=0.95*self.learned.patch[i]+0.05*f.patch[i]}for i in 0..64{self.learned.hist[i]=0.95*self.learned.hist[i]+0.05*f.hist[i]}true}
+ pub(crate) fn train(rgb:&[u8],w:usize,h:usize,r:Rect)->Option<Self>{if w.checked_mul(h)?.checked_mul(3)?!=rgb.len()||!r.valid(w,h){return None}let anchor=feature(rgb,w,r);Some(Self{learned:anchor.clone(),anchor,examples:vec![]})}
+ fn adaptive_similarity(&self,f:&Feature)->f32{let mean=similarity(&self.learned,f);let exemplar=self.examples.iter().map(|p|similarity(p,f)).fold(mean,f32::max);0.8*mean+0.2*exemplar}
+ pub(crate) fn score(&self,rgb:&[u8],w:usize,h:usize,r:Rect)->Option<f32>{if w.checked_mul(h)?.checked_mul(3)?!=rgb.len()||!r.valid(w,h){return None}let f=feature(rgb,w,r);Some(0.65*similarity(&self.anchor,&f)+0.35*self.adaptive_similarity(&f))}
+ pub(crate) fn update(&mut self,rgb:&[u8],w:usize,h:usize,r:Rect)->bool{if self.score(rgb,w,h,r).is_none_or(|x|x<0.90){return false}let f=feature(rgb,w,r);if similarity(&self.anchor,&f)<0.90{return false}
+ // Keep four diverse, individually anchor-verified appearances. FIFO on novelty only;
+ // callers still gate on geometry and margins and never update on recovery.
+ if std::iter::once(&self.anchor).chain(self.examples.iter()).all(|e|similarity(e,&f)<0.97){if self.examples.len()==4{self.examples.remove(0);}self.examples.push(f.clone());}for i in 0..192{self.learned.patch[i]=0.95*self.learned.patch[i]+0.05*f.patch[i]}for i in 0..64{self.learned.hist[i]=0.95*self.learned.hist[i]+0.05*f.hist[i]}true}
 }
 pub struct Tracker{w:usize,h:usize,appearance:Appearance,bg:[f32;64],last:Rect,velocity:[f32;2],lost:u32}
 impl Tracker{
@@ -36,9 +40,9 @@ impl Tracker{
  if w>256||h>256||w.checked_mul(h).and_then(|n|n.checked_mul(3))!=Some(rgb.len())||!r.valid(w,h){return Err("Invalid object training geometry".into())}
  let anchor=feature(rgb,w,r);let bg=background(rgb,w,h,r);
  if bg.iter().sum::<f32>()<0.9||hist_sim(&anchor.hist,&bg)>0.85{return Err("Object appearance insufficiently distinct from surrounding pixels".into())}
- Ok(Self{w,h,appearance:Appearance{learned:anchor.clone(),anchor},bg,last:r,velocity:[0.;2],lost:0})
+ Ok(Self{w,h,appearance:Appearance{learned:anchor.clone(),anchor,examples:vec![]},bg,last:r,velocity:[0.;2],lost:0})
  }
- fn rank(&self,r:Rect,f:&Feature,rgb:&[u8])->f32{let anchor=similarity(&self.appearance.anchor,f);let adaptive=similarity(&self.appearance.learned,f);let fg=hist_sim(&self.appearance.anchor.hist,&f.hist);let bg=hist_sim(&self.bg,&f.hist);if anchor<0.72||fg-bg<0.12{return 0.}
+ fn rank(&self,r:Rect,f:&Feature,rgb:&[u8])->f32{let anchor=similarity(&self.appearance.anchor,f);let adaptive=self.appearance.adaptive_similarity(f);let fg=hist_sim(&self.appearance.anchor.hist,&f.hist);let bg=hist_sim(&self.bg,&f.hist);if anchor<0.72||fg-bg<0.12{return 0.}
  // The immediate exterior should differ from the object. This discourages
  // scale collapse into a small interior patch of the same color.
  let mut ring=[0.;64];let mut n=0.;let mut add=|x:usize,y:usize|{ring[bin(&rgb[(y*self.w+x)*3..][..3])]+=1.;n+=1.;};
@@ -111,4 +115,9 @@ pub fn clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64,seed:[
 pub fn framing_keys(report:&TrackReport)->Result<Vec<crate::tracking::MaskKey>>{
  if !report.complete||report.observations.is_empty()||report.observations.iter().any(|p|p.bbox.is_none()){return Err("Object trajectory has gaps; correct seed or review before reframing".into())}
  Ok(report.observations.iter().map(|p|{let b=p.bbox.unwrap();crate::tracking::MaskKey{frame:p.frame,center:[b[0]+b[2]/2.,b[1]+b[3]/2.]}}).collect())
+}
+
+#[cfg(test)]mod appearance_memory_tests{use super::*;
+ #[test]fn immutable_anchor_and_bounded_examples(){let(w,h)=(24,24);let r=Rect{x:4,y:4,w:16,h:16};let mut a=vec![20;w*h*3];for y in 4..20{for x in 4..20{let i=(y*w+x)*3;a[i..i+3].copy_from_slice(&[170,90,40]);}}let mut m=Appearance::train(&a,w,h,r).unwrap();let anchor=m.anchor.clone();for k in 0..20{let mut b=a.clone();for y in 4..20{for x in 4..20{let i=(y*w+x)*3;b[i]=170+(k%8)as u8;b[i+1]=90+(k%5)as u8;}}m.update(&b,w,h,r);}
+ assert!(m.examples.len()<=4);assert_eq!(m.anchor.patch,anchor.patch);assert_eq!(m.anchor.hist,anchor.hist);let unrelated=vec![250;w*h*3];assert!(!m.update(&unrelated,w,h,r));}
 }
