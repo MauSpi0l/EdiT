@@ -11,7 +11,7 @@ from yolox_provider import Detector,sha
 from learned_provider import sam_model
 from intent_resolution import resolve,segment_targeted
 from mask_cooperation_r18 import gather,choose,encode,mask_iou
-from mask_errors_r18 import assign,diagnose,oracle
+from mask_errors_r18 import assign,diagnose,oracle,prompt_oracle
 from small_regions import iou
 
 def run(root,det,model):
@@ -32,7 +32,7 @@ def run(root,det,model):
             # All inference precedes opening the annotation.
             gathered,stats=gather(low,selection,model)
             outputs={};selection_ms={}
-            for p in ('r15','strict_retry','relaxed_retry','guided_retry'):
+            for p in ('r15','strict_dedup','retry_only','strict_retry','relaxed_retry','guided_retry'):
                 t=time.perf_counter();outputs[p],_=choose(gathered,low,p);selection_ms[p]=(time.perf_counter()-t)*1000
             if index==0:
                 ref=segment_targeted(low,selection,model)
@@ -61,10 +61,10 @@ def run(root,det,model):
             # Distinguish generation ceiling, strict-gate ceiling and actual matching.
             raw_count=oracle(truth,gathered);all_count=oracle(truth,gathered,True);strict_count=oracle(truth,gathered,True,True)
             box_tp=len(assign(boxes,[p['bbox'] for p in selection['regions']],iou))
-            rows.append(dict(split=split,image=path.name,pixel_sha256=digest,annotation_sha256=sha(root/'PedMasks'/(path.stem+'_mask.png')),objects=len(truth),box_tp=box_tp,prompts=stats['prompts'],raw_oracle=raw_count,retry_oracle=all_count,strict_oracle=strict_count,stats=stats,results=results,prompt_audit=[dict(prompt=r['prompt'],bbox=r['bbox'],candidates=[{k:v for k,v in q.items() if k!='mask'} for q in r['raw']+r['retry']]) for r in gathered]))
+            rows.append(dict(split=split,image=path.name,pixel_sha256=digest,annotation_sha256=sha(root/'PedMasks'/(path.stem+'_mask.png')),objects=len(truth),box_tp=box_tp,prompts=stats['prompts'],raw_oracle=raw_count,retry_oracle=all_count,strict_oracle=strict_count,prompt_raw_oracle=prompt_oracle(truth,gathered),prompt_retry_oracle=prompt_oracle(truth,gathered,True),prompt_strict_oracle=prompt_oracle(truth,gathered,True,True),stats=stats,results=results,prompt_audit=[dict(prompt=r['prompt'],bbox=r['bbox'],candidates=[{k:v for k,v in q.items() if k!='mask'} for q in r['raw']+r['retry']]) for r in gathered]))
     totals={}
     for split,_ in splits:
-        rr=[r for r in rows if r['split']==split];s={k:sum(r[k] for r in rr) for k in ('objects','box_tp','prompts','raw_oracle','retry_oracle','strict_oracle')}
+        rr=[r for r in rows if r['split']==split];s={k:sum(r[k] for r in rr) for k in ('objects','box_tp','prompts','raw_oracle','retry_oracle','strict_oracle','prompt_raw_oracle','prompt_retry_oracle','prompt_strict_oracle')}
         s['retry_calls']=sum(r['stats']['retry_calls'] for r in rr)
         s['baseline_ms']=sum(r['stats']['embedding_ms']+r['stats']['multi_ms'] for r in rr)
         s['retry_ms']=sum(r['stats']['retry_ms'] for r in rr)
