@@ -47,7 +47,7 @@ def dedup(boxes):
             out.append(b)
     return out
 
-def run(exe,manifest,selective=False,experimental=False):
+def run(exe,manifest,selective=False,experimental=False,sandwich=False):
     root=manifest.resolve().parent
     cases=json.loads(manifest.read_text(encoding="utf-8"))["cases"]
     if not 1<=len(cases)<=1000: raise ValueError("Case count budget")
@@ -64,7 +64,7 @@ def run(exe,manifest,selective=False,experimental=False):
         if len(truth)>32: raise ValueError("Annotation budget")
         start=time.perf_counter()
         try:
-            raw=subprocess.run([str(exe),"aesthetic-composition",str(source),str(c["frame"])]+(["--experimental-r12"] if experimental else ["--selective"] if selective else []),check=True,capture_output=True,text=True,timeout=120).stdout
+            raw=subprocess.run([str(exe),"aesthetic-composition",str(source),str(c["frame"])]+(["--sandwich"] if sandwich else ["--experimental-r12"] if experimental else ["--selective"] if selective else []),check=True,capture_output=True,text=True,timeout=120).stdout
             report=json.loads(raw)
             if report["source_sha256"]!=digest or report["frame"]!=c["frame"]: raise ValueError("Report identity mismatch")
             base=[box(r["bbox"]) for r in report["analysis"]["regions"]]
@@ -74,7 +74,7 @@ def run(exe,manifest,selective=False,experimental=False):
             for name,p in [("global",base),("multiscale",multi),("ranked_top1",ranked[:1]),("ranked_top8",ranked)]:
                 tp=match(truth,p,0.5)
                 counts[name]={"tp":tp,"fp":len(p)-tp,"fn":len(truth)-tp,"mean_best_iou":statistics.mean(max((iou(t,q) for q in p),default=0) for t in truth) if truth else None}
-            rows.append({"id":c["id"],"sha256":digest,"frame":c["frame"],"ms":(time.perf_counter()-start)*1000,"counts":counts,"stages_ms":report.get("timings_ms",{}),"tiles":report.get("refined_tiles",0)})
+            rows.append({"id":c["id"],"sha256":digest,"frame":c["frame"],"ms":(time.perf_counter()-start)*1000,"counts":counts,"stages_ms":report.get("timings_ms",{}),"tiles":report.get("refined_tiles",0),"truth":truth,"ranked":report["ranked_regions"]})
         except (subprocess.SubprocessError,ValueError,KeyError) as e:
             rows.append({"id":c["id"],"truth_count":len(truth),"error":str(e)[:500],"stderr":str(getattr(e,"stderr","") or "")[:1000]})
     valid=[r for r in rows if "counts" in r]
@@ -87,12 +87,12 @@ def run(exe,manifest,selective=False,experimental=False):
         metrics[name]={"tp":tp,"fp":fp,"fn":fn,"precision":tp/(tp+fp) if tp+fp else None,"recall":tp/(tp+fn) if tp+fn else None,"mean_best_iou_per_positive_frame":statistics.mean(vals) if vals else None}
     times=sorted(r["ms"] for r in valid)
     stages={k:statistics.median(r["stages_ms"][k] for r in valid) for k in ("input_verify_decode","rank","atlas") if valid and all(k in r["stages_ms"] for r in valid)}
-    return {"rank_mode":"experimental_r12" if experimental else "selective" if selective else "full","median_stage_ms":stages,"failed_cases_count_as_false_negatives":True,"scope":"annotated contrast boxes, IoU >= 0.5; end-to-end wall time includes process/FFmpeg; no semantic segmentation claim","cases":len(rows),"valid":len(valid),"failures":len(rows)-len(valid),"metrics":metrics,"median_ms":statistics.median(times) if times else None,"p95_ms":times[math.ceil(.95*len(times))-1] if times else None,"rows":rows}
+    return {"rank_mode":"sandwich_r13" if sandwich else "experimental_r12" if experimental else "selective" if selective else "full","median_stage_ms":stages,"failed_cases_count_as_false_negatives":True,"scope":"annotated contrast boxes, IoU >= 0.5; end-to-end wall time includes process/FFmpeg; no semantic segmentation claim","cases":len(rows),"valid":len(valid),"failures":len(rows)-len(valid),"metrics":metrics,"median_ms":statistics.median(times) if times else None,"p95_ms":times[math.ceil(.95*len(times))-1] if times else None,"rows":rows}
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("executable",type=Path);p.add_argument("manifest",type=Path);p.add_argument("output",type=Path)
-    p.add_argument("--selective",action="store_true");p.add_argument("--experimental-r12",action="store_true");a=p.parse_args();result=run(a.executable.resolve(),a.manifest,a.selective,a.experimental_r12)
+    p.add_argument("--selective",action="store_true");p.add_argument("--experimental-r12",action="store_true");p.add_argument("--sandwich",action="store_true");a=p.parse_args();result=run(a.executable.resolve(),a.manifest,a.selective,a.experimental_r12,a.sandwich)
     with a.output.open("x",encoding="utf-8") as f:json.dump(result,f,indent=2,allow_nan=False)
     print(json.dumps({k:v for k,v in result.items() if k!="rows"},indent=2))
     raise SystemExit(1 if result["failures"] else 0)
