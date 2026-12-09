@@ -12,7 +12,7 @@ const HEAD_LIMIT:usize=8192;
 const BODY_LIMIT:usize=65536;
 #[derive(Deserialize)]
 #[serde(tag="method",rename_all="snake_case",deny_unknown_fields)]
-enum Rpc{View{},Preview{request:commands::Request},PreviewImpact{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},SemanticCues{revision:u64,document_sha256:String},AgentDiscover{},AgentExecute{packet:Value},AgentNegotiate{digest:String,ids:Vec<u16>},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
+enum Rpc{View{},Preview{request:commands::Request},PreviewImpact{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},CompositionInspect{revision:u64,document_sha256:String,frame:u64},SemanticCues{revision:u64,document_sha256:String},AgentDiscover{},AgentExecute{packet:Value},AgentNegotiate{digest:String,ids:Vec<u16>},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
 struct Http{method:String,path:String,headers:BTreeMap<String,String>,body:Vec<u8>}
 fn read_http(r:&mut impl BufRead)->Result<Http>{
  let mut head=vec![];
@@ -64,6 +64,21 @@ fn proof(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Vec<u8>>{
  if fs::metadata(&path)?.len()>2*MIB{return Err(err("Proof exceeds byte limit"))}
  Ok(fs::read(path)?)
 }
+fn composition_inspect(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Value>{
+ let before=commands::status(j)?;if before.revision!=rev||before.document_sha256!=digest{return Err(err("Stale composition request"))}
+ let tmp=Temp::new(&env::temp_dir())?;let path=tmp.0.join("composition.ppm");
+ let receipt=sequence::proof(j,frame,192,&path,&Runner::default())?;
+ if receipt["revision"].as_u64()!=Some(rev)||receipt["document_sha256"].as_str()!=Some(digest){return Err(err("Composition proof revision mismatch"))}
+ if fs::metadata(&path)?.len()>196800{return Err(err("Composition proof byte limit"))}
+ let raw=fs::read(path)?;let mut parts=raw.splitn(4,|b|*b==b'\n');
+ if parts.next()!=Some(b"P6".as_slice()){return Err(err("Unexpected proof format"))}
+ let mut wh=std::str::from_utf8(parts.next().ok_or("Missing dimensions")?)?.split_whitespace();
+ let w:usize=wh.next().ok_or("Missing width")?.parse()?;let h:usize=wh.next().ok_or("Missing height")?.parse()?;
+ if wh.next().is_some()||parts.next()!=Some(b"255".as_slice())||w>192||h>192{return Err(err("Unexpected proof geometry"))}
+ let bytes=parts.next().ok_or("Missing pixels")?;let detail=spatial_evidence::detailed(bytes,w,h).ok_or("Invalid composition proof")?;
+ let after=commands::status(j)?;if after.revision!=rev||after.document_sha256!=digest{return Err(err("Journal changed during composition analysis"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"frame":frame,"grid":[w,h],"analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"scope":"native composed reference; no proxy; contrast not semantic identity"}))
+}
 fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache)->Result<(Vec<u8>,&'static str,bool)>{
  let value=match req{
  Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v},
@@ -74,6 +89,7 @@ fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut sup
  Rpc::PreviewBatch{revision,document_sha256,start,count}=>return Ok((batch.render(j,revision,&document_sha256,start,count)?,"application/octet-stream",false)),
  Rpc::AvBatch{revision,document_sha256,start,count,mix}=>return Ok((audio.render(j,batch,revision,&document_sha256,start,count,mix)?,"application/octet-stream",false)),
  Rpc::AvStats{}=>audio.stats(),
+ Rpc::CompositionInspect{revision,document_sha256,frame}=>composition_inspect(j,revision,&document_sha256,frame)?,
  Rpc::SemanticCues{revision,document_sha256}=>super::aesthetic::journal_cues(j,revision,&document_sha256,&Runner::default())?,
  Rpc::AgentDiscover{}=>super::local_agent::discover(json!({}))?,
  Rpc::AgentExecute{packet}=>super::local_agent::compact_session(packet,agent)?,

@@ -35,6 +35,12 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     assert json.loads(page.locator('#agentResult').inner_text())['session_hits']==1
     assert json.loads(cmd('edit-status',journal))['revision']==0
     (root/'preview').mkdir(exist_ok=True);page.screenshot(path=str(root/'preview/native-automation.png'))
+    page.locator('#compositionWs').click();page.locator('#inspectComposition').click();expect(page.locator('#status')).to_contain_text('Composición nativa analizada',timeout=90000)
+    composition=json.loads(page.locator('#compositionReport').inner_text());assert composition['revision']==0 and composition['frame']==0 and len(composition['scales'])==3,composition
+    assert not composition['geometry']['lines'] and not composition['analysis']['regions'],composition
+    page.locator('#compositionScale').select_option('0');expect(page.locator('#compositionStamp')).to_contain_text('frame 0')
+    assert json.loads(cmd('edit-status',journal))['revision']==0
+    page.screenshot(path=str(root/'preview/native-composition.png'))
     page.locator('#diagnosticsWs').click();expect(page.locator('#projectMetrics')).to_contain_text('Revisión')
     page.locator('#readEngineStats').click();expect(page.locator('#engineStats')).to_contain_text('window_hits',timeout=15000)
     page.locator('#editWs').click();expect(page.locator('.advanced-edit')).to_be_visible()
@@ -116,6 +122,6 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     browser.close()
    assert proc.wait(timeout=15)==0
    (root/'validation').mkdir(exist_ok=True)
-   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'av_logical_presentation':metrics,'acoustic_analysis':report,'agent_native_result':agent,'agent_cache_reuse':True,'timeline_r2':{'zoom_fit':True,'boundary_navigation':True,'drag_preview_nonmutating':True,'cancelled':True,'multi_selection':True,'out_of_range_rejected':True,'native_impact':impact},'page_errors':errors},indent=2))
+   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'av_logical_presentation':metrics,'acoustic_analysis':report,'agent_native_result':agent,'agent_cache_reuse':True,'composition_inspector':composition,'timeline_r2':{'zoom_fit':True,'boundary_navigation':True,'drag_preview_nonmutating':True,'cancelled':True,'multi_selection':True,'out_of_range_rejected':True,'native_impact':impact},'page_errors':errors},indent=2))
   finally:
    if proc.poll() is None:proc.terminate();proc.wait(timeout=10)
