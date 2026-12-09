@@ -255,7 +255,7 @@ fn composition_batch_mode(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank
  }
  r.check()?;if hash(Path::new(&source.path))?!=source.sha256{return Err(err("Composition source changed during analysis"))}
  let mut result=json!({"schema":1,"source_sha256":source.sha256,"frames":out,"decoded_frames":frames.len(),"analysis_cache_hits":hits,"input_verify_decode_ms":input_ms,"total_ms":started.elapsed().as_secs_f64()*1000.,"cache_scope":"exact RGB byte equality within one verified source batch; no temporal approximation","rank_only":rank_only});
- if let Some(output)=shared{use std::io::Write;use sha2::{Digest,Sha256};r.check()?;let mut file=fs::OpenOptions::new().write(true).create_new(true).open(output)?;file.write_all(&planes)?;file.sync_all()?;result["shared_raster"]=json!({"format":"rgb24-packed-low-v1","bytes":planes.len(),"sha256":format!("{:x}",Sha256::digest(&planes)),"unique_planes":origins.len()});result["total_ms"]=json!(started.elapsed().as_secs_f64()*1000.);}
+ if let Some(output)=shared{use std::io::Write;use sha2::{Digest,Sha256};r.check()?;let mut file=fs::OpenOptions::new().write(true).create_new(true).open(output)?;file.write_all(&planes)?;file.flush()?;drop(file);result["shared_raster"]=json!({"format":"rgb24-packed-low-v1","bytes":planes.len(),"sha256":format!("{:x}",Sha256::digest(&planes)),"unique_planes":origins.len()});result["total_ms"]=json!(started.elapsed().as_secs_f64()*1000.);}
  Ok(result)
 }
 fn composition_pixels(bytes:&[u8],w:usize,h:usize,sha:&str,frame:u64,selective:bool,rank_only:bool,experimental:u8,input_ms:f64,shared:Option<&mut Vec<u8>>)->Result<Value>{
