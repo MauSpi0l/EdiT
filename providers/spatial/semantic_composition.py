@@ -7,10 +7,11 @@ import numpy as np,cv2 as cv
 from yolox_provider import Detector,sha
 from semantic_sandwich import choose,check,segment,TemporalVerifier
 from regions import primary
+from small_regions import small_regions
 
-def read_ppm(path):
-    if path.stat().st_size>120000:raise ValueError('PPM budget')
-    data=path.read_bytes();p=data.split(b'\n',3)
+def read_ppm(data):
+    if len(data)>120000:raise ValueError('PPM budget')
+    p=data.split(b'\n',3)
     if len(p)!=4 or p[0]!=b'P6' or p[2]!=b'255':raise ValueError('canonical P6 required')
     w,h=map(int,p[1].split())
     if not 16<=min(w,h) or max(w,h)>192 or len(p[3])!=w*h*3:raise ValueError('grid')
@@ -18,11 +19,17 @@ def read_ppm(path):
 def run(exe,paths,detector=None,target=None,checkpoint=None,model=None):
     if not 1<=len(paths)<=24:raise ValueError('frame budget')
     verifier=TemporalVerifier();rows=[];memo={}
-    stream=hashlib.sha256(b'ordered-ppm-sequence'+b''.join(bytes.fromhex(sha(p)) for p in paths)).hexdigest()
+    inputs=[]
+    for p in paths:
+        if p.stat().st_size>120000:raise ValueError('PPM budget')
+        with p.open('rb') as f:data=f.read(120001)
+        if len(data)>120000:raise ValueError('PPM budget')
+        inputs.append(data)
+    stream=hashlib.sha256(b'ordered-ppm-sequence'+b''.join(hashlib.sha256(p).digest() for p in inputs)).hexdigest()
     with tempfile.TemporaryDirectory() as t:
         p=Path(t)/'high.ppm'
-        for frame,path in enumerate(paths):
-            low=read_ppm(path);h,w=low.shape[:2];digest=hashlib.sha256(low.tobytes()).hexdigest()
+        for frame,data in enumerate(inputs):
+            low=read_ppm(data);h,w=low.shape[:2];digest=hashlib.sha256(low.tobytes()).hexdigest()
             key=(digest,w,h)
             hit=key in memo
             if hit:
@@ -35,7 +42,7 @@ def run(exe,paths,detector=None,target=None,checkpoint=None,model=None):
                 classic=primary(low)['proposals']
                 d=detector.detect(low,digest) if detector else None
                 if d:check(d,digest,[w,h])
-                selection=choose(n['sandwich'],classic,d['regions'] if d else None,target)
+                selection=choose(n['sandwich'],classic,d['regions'] if d else None,target,small_regions(low))
                 masks=segment(low,selection,checkpoint,model) if model else None
                 layers=dict(native=n['sandwich'],classical=classic,semantic=d,selection=selection,segmentation=masks)
                 # Bounded exact-pixel cache: only two recent complete layer results.
@@ -43,7 +50,10 @@ def run(exe,paths,detector=None,target=None,checkpoint=None,model=None):
                 memo[key]=layers
             box=layers['selection']['primary']['bbox'] if layers['selection']['primary'] else None
             temporal=verifier.step(low,frame,stream,box)
-            rows.append(dict(frame=frame,pixel_sha256=digest,grid=[w,h],exact_cache_hit=hit,temporal=temporal,**layers))
+            matched=layers['selection']['state']=='class_intent' if target is not None else box is not None
+            masked=bool(layers['segmentation'] and any(q['prompt']==0 for q in layers['segmentation']['accepted']))
+            verified=bool(matched and masked and temporal['stable'])
+            rows.append(dict(frame=frame,pixel_sha256=digest,grid=[w,h],exact_cache_hit=hit,temporal=temporal,primary_evidence=dict(intent_satisfied=matched,mask_supported=masked,temporal_supported=temporal['stable'],all_three=verified),**layers))
     return dict(schema=1,provider='semantic_sandwich_r14',target_class=target,stream_sha256=stream,frames=rows,applied=False,scope='ordered still rasters, not media PTS certificate; source-resolution detail not reconstructed')
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--exe',type=Path,required=True);p.add_argument('--model',type=Path);p.add_argument('--model-sha');p.add_argument('--variant',choices=['nano','tiny'],default='nano');p.add_argument('--target-class',type=int);p.add_argument('--sam',type=Path);p.add_argument('--sam-sha');p.add_argument('--output',type=Path,required=True);p.add_argument('frames',type=Path,nargs='+');a=p.parse_args()
