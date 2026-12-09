@@ -10,6 +10,8 @@ pub mod connector;
 pub mod migration;
 pub mod commands;
 pub mod sequence;
+pub mod timeline_effects;
+pub mod timeline_plan;
 pub mod automation;
 pub mod agent_contract;
 pub mod aesthetic;

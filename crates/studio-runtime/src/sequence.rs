@@ -27,7 +27,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     if seq.profile.fps!=core::Rational::FPS_30 || seq.frames as u64>MAX_FRAMES {
         return Err(err("Sequence delivery initially supports 30 fps and 30 minutes"));
     }
-    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"))||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
+    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"))||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
         return Err(err("Unsupported sequence-local effect; no style is silently dropped"));
     }
     let frames=seq.frames as u64;
@@ -67,11 +67,18 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                         style.layers.insert(next,Layer{zoom,position,..Default::default()});
                     }
                     if !i.effects.is_empty(){
-                        if i.effects.len()!=1{return Err(err("Only one static roto mask per clip is supported"))}
-                        let fx=doc.effects.get(&i.effects[0]).ok_or("Missing mask effect")?;
+                        if i.effects.len()>2{return Err(err("Only one mask and one motion effect per clip supported"))}
+                        let mut domains=std::collections::BTreeSet::new();
+                        for fx_id in &i.effects{
+                        let fx=doc.effects.get(fx_id).ok_or("Missing clip effect")?;
+                        if !domains.insert(if fx.domain=="motion_color_v1"{"motion"}else{"mask"}){return Err(err("Duplicate effect family"))}
                         if fx.owner!=i.id||fx.digest!=key(&fx.parameters)?{return Err(err("Mask effect integrity mismatch"))}
                         let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;
                         match op{
+                         commands::Edit::SetMotion{id:owner,source_sha256,motion} if fx.domain=="motion_color_v1"=>{
+                          if owner!=i.id||source_sha256!=*id{return Err(err("Motion source mismatch"))}
+                          motion.apply(style.layers.entry(next).or_default(),n)?;
+                         },
                          commands::Edit::SetRotoMask{id:owner,source_sha256,points_ppm,feather_ppm} if fx.domain=="roto_static_v1"=>{
                           if owner!=i.id||source_sha256!=*id{return Err(err("Mask source mismatch"))}
                           style.layers.entry(next).or_default().roto=Some(commands::mask_roto(&points_ppm,feather_ppm)?);
@@ -85,7 +92,8 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                           if owner!=i.id||source_sha256!=*id{return Err(err("Mask source mismatch"))}
                           let m=linear::raster_mask::RasterMask{width,height,runs_hex};if !m.valid(){return Err(err("Invalid raster mask"))}
                           style.layers.entry(next).or_default().raster_mask=Some(m);
-                         },_=>return Err(err("Invalid mask effect"))
+                         },_=>return Err(err("Invalid clip effect"))
+                        }
                         }
                     }
                     clips.push(core::Clip{id:next,asset_id:id.clone(),start_frame:at,frames:n,source_start:start,locked:i.locked});

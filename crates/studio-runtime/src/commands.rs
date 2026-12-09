@@ -16,6 +16,7 @@ const MAX_REQUEST: u64 = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
     AddVideoTrack { id: String },
+    SetMotion { id:String, source_sha256:String, motion:super::timeline_effects::Motion },
     SetContourMask { id:String, source_sha256:String, loops_ppm:Vec<Vec<[u32;2]>> },
     SetRasterMask { id:String, source_sha256:String, width:usize, height:usize, runs_hex:String },
     SetRotoMask { id:String, source_sha256:String, points_ppm:Vec<[u32;2]>, feather_ppm:u32 },
@@ -114,12 +115,19 @@ pub(crate) fn mask_roto(points:&[[u32;2]],feather:u32)->Result<douno_linear_rend
 }
 fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
     match op {
+            Edit::SetMotion{id,source_sha256,motion}=>{
+                let (t,i)=locate(d,id)?;if d.sequence.tracks[t].role!=Role::Video{return Err(err("Motion requires video track"))}let item=&mut d.sequence.tracks[t].items[i];
+                if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256){return Err(err("Locked item or source identity mismatch"))}
+                motion.validate((item.timeline.end_exclusive.ticks-item.timeline.start.ticks).try_into()?)?;
+                let fx=format!("motion:{id}");if item.effects.iter().any(|x|x!=&fx&&x!=&format!("roto:{id}")){return Err(err("Unsupported existing effects"))}
+                let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"motion_color_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}
+            }
             Edit::SetContourMask{id,source_sha256,loops_ppm}=>{
                 let (t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];
                 if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256){return Err(err("Locked item or source identity mismatch"))}
                 let mask=douno_linear_render::raster_mask::ContourMask{loops_ppm:loops_ppm.clone()};
                 if mask.prepare().is_none(){return Err(err("Invalid contour topology"))}
-                let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx){return Err(err("Other effects require explicit composition adapter"))}
+                let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx&&x!=&format!("motion:{id}")){return Err(err("Other effects require explicit composition adapter"))}
                 let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;
                 d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"contour_static_v1".into(),digest,parameters});
                 if !item.effects.contains(&fx){item.effects.push(fx);}
@@ -129,7 +137,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256){return Err(err("Locked item or source identity mismatch"))}
                 let mask=douno_linear_render::raster_mask::RasterMask{width:*width,height:*height,runs_hex:runs_hex.clone()};
                 if !mask.valid(){return Err(err("Invalid or oversized raster mask"))}
-                let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx){return Err(err("Other effects require explicit composition adapter"))}
+                let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx&&x!=&format!("motion:{id}")){return Err(err("Other effects require explicit composition adapter"))}
                 let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;
                 d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"raster_static_v1".into(),digest,parameters});
                 if !item.effects.contains(&fx){item.effects.push(fx);}
@@ -138,7 +146,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 let (t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];
                 if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256){return Err(err("Locked item or source identity mismatch"))}
                 mask_roto(points_ppm,*feather_ppm)?;
-                let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx){return Err(err("Other effects require explicit composition adapter"))}
+                let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx&&x!=&format!("motion:{id}")){return Err(err("Other effects require explicit composition adapter"))}
                 let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;
                 d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"roto_static_v1".into(),digest,parameters});
                 if !item.effects.contains(&fx){item.effects.push(fx);}
