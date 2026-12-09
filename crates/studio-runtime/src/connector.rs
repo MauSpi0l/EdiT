@@ -110,3 +110,27 @@ pub fn adaptive_project(p:&Project,dir:&Path,strength:f32,r:&Runner)->Result<Pro
     for (i,shot) in p.shots.iter().enumerate(){r.check()?;if shot.locked{continue}let (timeline,mut style)=prepare_base(p,shot,w,h)?;let cfg=linear::adaptive_master::Settings{strength,..Default::default()};let folder=format!("shot-{i:04}");let report=linear::adaptive_master::project(&timeline,&mut style,&cfg,p.assume_sdr,&stage.join(&folder))?;if report["clips"].as_array().is_some_and(|a|a.iter().any(|v|v.get("diagnostic").is_some())){next.shots[i].native_style=strpath(&final_dir.join(folder).join("style.json"))?;count+=1;}}
     if count==0{return Err(err("No unlocked shots with sufficient color evidence"))}r.check()?;if fingerprint(p)?!=before{return Err(err("Source changed during adaptive correction"))}let next=edit(p,next)?;save_new(&stage.join("production.studio.json"),&next)?;if final_dir.exists(){return Err(err("Adaptive destination appeared"))}fs::rename(&stage,&final_dir)?;Ok(next)
 }
+
+/// Analyze a selected shot and optionally publish a new native reframe package.
+/// The original project and existing sidecars remain untouched.
+pub fn object_track(p:&Project,index:usize,seed:[f32;4],out:&Path,apply:bool,r:&Runner)->Result<Value>{
+ validate(p)?;if out.exists(){return Err(err("Choose a new tracking output directory"))}
+ let s=p.shots.get(index).ok_or("Shot index outside project")?;
+ if apply&&p.video_backend!=VideoBackend::Native{return Err(err("Select native compositor before applying reframe"))}
+ let before=fingerprint(p)?;let(w,h)=dimensions(&p.profile)?;let (timeline,mut style)=prepare_base(p,s,w,h)?;
+ let report=linear::object_tracking::clip(&timeline,&style,1,seed,p.assume_sdr,&||r.check().is_err())?;
+ let mut result=json!({"shot":index,"source_sha256":s.sha256,"project_fingerprint":before,"tracking":report,"applied":false,"provider":"native_appearance_v1","scope":"seeded single object; bounding boxes, not segmentation"});
+ let dir=fs::canonicalize(parent(out))?.join(out.file_name().ok_or("Invalid output directory")?);
+ let temp=Temp::new(parent(out))?;let stage=temp.0.join("package");fs::create_dir(&stage)?;
+ if apply&&report.complete{
+ let keys=linear::object_tracking::framing_keys(&report)?;
+ let framing=linear::framing::apply(&timeline,&mut style,1,&keys,p.assume_sdr)?;
+ // Reject crops that cannot contain the entire tracked bounding box.
+ let src=source_geometry(r,Path::new(&s.path),p.assume_sdr)?;
+ let ratio=(w as f32/src[0] as f32).max(h as f32/src[1] as f32);
+ let visible=[w as f32/(src[0]as f32*ratio),h as f32/(src[1]as f32*ratio)];
+ let safe=report.observations.iter().all(|q|{let b=q.bbox.unwrap();let center=[b[0]+b[2]/2.,b[1]+b[3]/2.];(0..2).all(|k|{let start=(center[k]-visible[k]/2.).clamp(0.,(1.-visible[k]).max(0.));b[k]>=start-0.00001&&b[k]+b[k+2]<=start+visible[k]+0.00001})});
+ if safe{style.validate()?;save_new(&stage.join("tracked.style.json"),&style)?;let mut next=p.clone();next.shots[index].native_style=strpath(&dir.join("tracked.style.json"))?;let next=edit(p,next)?;save_new(&stage.join("project.json"),&next)?;result["applied"]=json!(true);result["framing"]=framing;}else{result["reason"]=json!("Object bounding box cannot fit cover crop; review manually");}
+ }else if apply{result["reason"]=json!("Tracking has gaps; no reframe published");}
+ save_new(&stage.join("report.json"),&result)?;r.check()?;if fingerprint(p)?!=before||dir.exists(){return Err(err("Project inputs or destination changed"))}fs::rename(stage,&dir)?;Ok(result)
+}

@@ -30,7 +30,7 @@ impl Tracker{
  if bg.iter().sum::<f32>()<0.9||hist_sim(&anchor.hist,&bg)>0.85{return Err("Object appearance insufficiently distinct from surrounding pixels".into())}
  Ok(Self{w,h,learned:anchor.clone(),anchor,bg,last:r,velocity:[0.;2],lost:0})
  }
- fn rank(&self,r:Rect,f:&Feature)->f32{let anchor=similarity(&self.anchor,f);let adaptive=similarity(&self.learned,f);let fg=hist_sim(&self.anchor.hist,&f.hist);let bg=hist_sim(&self.bg,&f.hist);if anchor<0.72||fg-bg<0.12{return 0.}0.65*anchor+0.35*adaptive}
+ fn rank(&self,_r:Rect,f:&Feature)->f32{let anchor=similarity(&self.anchor,f);let adaptive=similarity(&self.learned,f);let fg=hist_sim(&self.anchor.hist,&f.hist);let bg=hist_sim(&self.bg,&f.hist);if anchor<0.72||fg-bg<0.12{return 0.}0.65*anchor+0.35*adaptive}
  pub fn step(&mut self,rgb:&[u8])->Result<Observation>{
  if rgb.len()!=self.w*self.h*3{return Err("Object frame size changed".into())}
  let center=self.last.center();let global=self.lost>0;let predicted=[center[0]+self.velocity[0],center[1]+self.velocity[1]];
@@ -55,4 +55,36 @@ impl Tracker{
  #[test]fn tracks_occlusion_and_recovers(){let a=Rect{x:12,y:20,w:16,h:16};let b=Rect{x:18,y:23,..a};let c=Rect{x:60,y:32,..a};let mut t=Tracker::train(&scene(&[a]),96,64,a).unwrap();assert!(t.step(&scene(&[b])).unwrap().rect.unwrap().iou(b)>0.65);assert!(t.step(&scene(&[])).unwrap().rect.is_none());let q=t.step(&scene(&[c])).unwrap();assert_eq!(q.state,"recovered");assert!(q.rect.unwrap().iou(c)>0.65);assert!(!q.updated);}
  #[test]fn duplicate_after_loss_rejected(){let a=Rect{x:12,y:20,w:16,h:16};let b=Rect{x:60,y:20,..a};let mut t=Tracker::train(&scene(&[a]),96,64,a).unwrap();assert!(t.step(&scene(&[])).unwrap().rect.is_none());let q=t.step(&scene(&[a,b])).unwrap();assert!(q.rect.is_none());assert!(!q.updated);}
  #[test]fn flat_seed_rejected(){assert!(Tracker::train(&scene(&[]),96,64,Rect{x:12,y:20,w:16,h:16}).is_err());}
+}
+
+#[derive(Clone,Debug,Serialize)]
+pub struct TrackPoint{pub frame:u64,pub source_sample:u64,pub source_ordinal:usize,pub bbox:Option<[f32;4]>,pub confidence:f32,pub margin:f32,pub state:&'static str,pub updated:bool}
+#[derive(Clone,Debug,Serialize)]
+pub struct TrackReport{pub clip:u64,pub source_sha256:String,pub width:usize,pub height:usize,pub observations:Vec<TrackPoint>,pub complete:bool,pub decoder_opens:u64,pub updates:usize,pub lost:usize,pub recovered:usize}
+/// Use the same PTS decoder, retime mapping and source identity as the compositor.
+pub fn clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64,seed:[f32;4],assume:bool,cancel:&dyn Fn()->bool)->Result<TrackReport>{
+ use douno_core::TrackKind;
+ let c=p.tracks.iter().filter(|t|t.kind==TrackKind::Video).flat_map(|t|&t.clips).find(|c|c.id==id).ok_or("Video clip missing")?;
+ if c.frames==0||c.frames>600||c.locked||seed.iter().any(|v|!v.is_finite()||!(0.0..=1.).contains(v))||seed[2]<=0.||seed[3]<=0.||seed[0]+seed[2]>1.000001||seed[1]+seed[3]>1.000001{return Err("Tracking requires an unlocked 1–600 frame clip and a normalized source box".into())}
+ let a=p.assets.iter().find(|a|a.id==c.asset_id).ok_or("Asset missing")?;
+ let source=crate::source::Source::inspect(a,assume,Some(192))?;
+ let (w,h)=(source.w,source.h);let x=(seed[0]*w as f32).floor()as usize;let y=(seed[1]*h as f32).floor()as usize;
+ let rect=Rect{x,y,w:((seed[0]+seed[2])*w as f32).round()as usize-x,h:((seed[1]+seed[3])*h as f32).round()as usize-y};
+ let mut tracker=None;let mut dec=std::collections::BTreeMap::new();let mut opens=0;let mut points=Vec::with_capacity(c.frames as usize);
+ let mut updates=0;let mut lost=0;let mut recovered=0;
+ for f in 0..c.frames{if cancel(){return Err("Object tracking cancelled".into())}let sample=crate::retime::sample(&p.profile,c,style.retime.get(&id),f)?;let ordinal=source.ordinal(sample)?;
+ crate::source::load_at(&mut dec,id,&source,ordinal,&mut opens,cancel)?;
+ let raw=&dec[&id].raw;if raw.len()!=w*h*8{return Err("Unexpected native RGBA16 frame".into())}
+ let rgb:Vec<u8>=raw.chunks_exact(8).flat_map(|q|[q[1],q[3],q[5]]).collect();
+ let o=if let Some(t)=tracker.as_mut(){Tracker::step(t,&rgb)?}else{tracker=Some(Tracker::train(&rgb,w,h,rect)?);Observation{rect:Some(rect),confidence:1.,margin:1.,state:"seed",updated:false}};
+ if o.updated{updates+=1}if o.rect.is_none(){lost+=1}if o.state=="recovered"{recovered+=1}
+ points.push(TrackPoint{frame:f,source_sample:sample,source_ordinal:ordinal,bbox:o.rect.map(|r|r.normalized(w,h)),confidence:o.confidence,margin:o.margin,state:o.state,updated:o.updated});
+ }
+ if douno_media_io::hash(&a.path)?!=a.id{return Err("Tracked source changed".into())}
+ Ok(TrackReport{clip:id,source_sha256:a.id.clone(),width:w,height:h,observations:points,complete:lost==0,decoder_opens:opens,updates,lost,recovered})
+}
+/// Strict bridge to the existing framing engine; never fabricate keys over lost frames.
+pub fn framing_keys(report:&TrackReport)->Result<Vec<crate::tracking::MaskKey>>{
+ if !report.complete||report.observations.is_empty()||report.observations.iter().any(|p|p.bbox.is_none()){return Err("Object trajectory has gaps; correct seed or review before reframing".into())}
+ Ok(report.observations.iter().map(|p|{let b=p.bbox.unwrap();crate::tracking::MaskKey{frame:p.frame,center:[b[0]+b[2]/2.,b[1]+b[3]/2.]}}).collect())
 }
