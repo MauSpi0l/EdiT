@@ -74,7 +74,7 @@ def run(exe,manifest,selective=False,experimental=False,sandwich=False):
             for name,p in [("global",base),("multiscale",multi),("ranked_top1",ranked[:1]),("ranked_top8",ranked)]:
                 tp=match(truth,p,0.5)
                 counts[name]={"tp":tp,"fp":len(p)-tp,"fn":len(truth)-tp,"mean_best_iou":statistics.mean(max((iou(t,q) for q in p),default=0) for t in truth) if truth else None}
-            rows.append({"id":c["id"],"sha256":digest,"frame":c["frame"],"ms":(time.perf_counter()-start)*1000,"counts":counts,"stages_ms":report.get("timings_ms",{}),"tiles":report.get("refined_tiles",0),"truth":truth,"ranked":report["ranked_regions"]})
+            rows.append({"id":c["id"],"sha256":digest,"frame":c["frame"],"ms":(time.perf_counter()-start)*1000,"counts":counts,"stages_ms":report.get("timings_ms",{}),"tiles":report.get("refined_tiles",0),"truth":truth,"ranked":report["ranked_regions"],"analysis_raster_sha256":report["analysis_raster_sha256"],"grid":report["grid"]})
         except (subprocess.SubprocessError,ValueError,KeyError) as e:
             rows.append({"id":c["id"],"truth_count":len(truth),"error":str(e)[:500],"stderr":str(getattr(e,"stderr","") or "")[:1000]})
     valid=[r for r in rows if "counts" in r]
