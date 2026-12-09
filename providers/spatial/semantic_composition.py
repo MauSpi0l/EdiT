@@ -49,8 +49,8 @@ def run(exe,paths,detector=None,target=None,checkpoint=None,model=None):
                 if len(memo)>=2:memo.pop(next(iter(memo)))
                 memo[key]=layers
             box=layers['selection']['primary']['bbox'] if layers['selection']['primary'] else None
-            temporal=verifier.step(low,frame,stream,box)
             matched=layers['selection']['state']=='class_intent' if target is not None else box is not None
+            temporal=verifier.step(low,frame,stream,box if matched else None)
             masked=bool(layers['segmentation'] and any(q['prompt']==0 for q in layers['segmentation']['accepted']))
             verified=bool(matched and masked and temporal['stable'])
             rows.append(dict(frame=frame,pixel_sha256=digest,grid=[w,h],exact_cache_hit=hit,temporal=temporal,primary_evidence=dict(intent_satisfied=matched,mask_supported=masked,temporal_supported=temporal['stable'],all_three=verified),**layers))
