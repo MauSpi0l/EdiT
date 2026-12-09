@@ -22,7 +22,7 @@ pub struct ManualKey{pub frame:u64,pub points:Vec<[f32;2]>,pub polygon:Vec<[f32;
 #[serde(deny_unknown_fields)]
 pub struct ManualTrack{pub keys:Vec<ManualKey>,pub feather:f32}
 #[derive(Clone,Debug,Serialize)]
-pub struct ManualReport{pub roto:crate::vfx::Roto,pub points:Vec<ManualKey>,pub complete:bool,pub stopped_at:Option<u64>,pub decoder_opens:u64}
+pub struct ManualReport{pub roto:crate::vfx::Roto,pub points:Vec<ManualKey>,pub complete:bool,pub stopped_at:Option<u64>,pub decoder_opens:u64,pub evidence:Vec<ManualEvidence>}
 fn inside(p:[f32;2])->bool{p.iter().all(|v|v.is_finite()&&(0.0..=1.).contains(v))}
 fn polygon_valid(p:&[[f32;2]])->bool{
  if p.len()<3||p.len()>64||!p.iter().all(|v|inside(*v)){return false}
@@ -50,6 +50,41 @@ fn follow_polygon(a:&[[f32;2]],b:&[[f32;2]],polygon:&[[f32;2]],w:usize,h:usize)-
  let out:Vec<_>=polygon.iter().map(|p|{let q=transform(pix(*p));[(q[0]/wh[0])as f32,(q[1]/wh[1])as f32]}).collect();
  polygon_valid(&out).then_some(out)
 }
+#[derive(Clone,Debug,Serialize)]
+pub struct ManualEvidence{pub frame:u64,pub state:&'static str,pub appearance:Option<f32>,pub min_margin:Option<f64>,pub fb_error_px:Option<f64>,pub motion_sigma_px:[f32;2],pub learned:bool}
+type Point=[f32;2];
+use crate::object_tracking::{Appearance,Rect};
+fn patch(p:Point,w:usize,h:usize)->Option<Rect>{let(x,y)=point_pixel(p,w,h)?;Some(Rect{x:x-5,y:y-5,w:11,h:11})}
+fn gray(rgb:&[u8])->Vec<u8>{rgb.chunks_exact(3).map(|q|((q[0]as u32*54+q[1]as u32*183+q[2]as u32*19)/256)as u8).collect()}
+fn anchor_memory(rgb:&[u8],w:usize,h:usize,key:&ManualKey)->Option<Vec<Appearance>>{key.points.iter().map(|&p|Appearance::train(rgb,w,h,patch(p,w,h)?)).collect()}
+/// Full raster scan for one immutable reference patch. Two-pass maximum with
+/// a nonlocal competitor; no nearest-position tie break can hide ambiguity.
+fn global_point(a:&[u8],b:&[u8],w:usize,h:usize,p:Point)->Option<Hit>{
+ let(x,y)=point_pixel(p,w,h)?;let r=5usize;let mut t=[0f64;121];let mut n=0;let mut sum=0.;
+ for j in y-r..=y+r{for i in x-r..=x+r{let v=a[j*w+i]as f64;t[n]=v;n+=1;sum+=v}}
+ let mean=sum/121.;let mut var=0.;for v in &mut t{*v-=mean;var+=*v**v}if var/121.<4.{return None}
+ let mut scores=Vec::with_capacity((w-10)*(h-10));
+ for yy in r..h-r{for xx in r..w-r{let(mut sum,mut sq,mut dot,mut k)=(0.,0.,0.,0);for j in yy-r..=yy+r{for i in xx-r..=xx+r{let v=b[j*w+i]as f64;sum+=v;sq+=v*v;dot+=v*t[k];k+=1;}}let v=sq-sum*sum/121.;let score=if v/121.<4.{-1.}else{dot/(var*v).sqrt()};scores.push((score,xx,yy));}}
+ let &(score,x,y)=scores.iter().max_by(|a,b|a.0.total_cmp(&b.0))?;
+ let second=scores.iter().filter(|q|q.1.abs_diff(x)>3||q.2.abs_diff(y)>3).map(|q|q.0).fold(-1.,f64::max);
+ Some(Hit{x,y,score,margin:score-second,accepted:score>=0.88&&score-second>=0.08})
+}
+fn measure(frame:u64,prior:&ManualKey,from:&[u8],to:&[u8],rgb:&[u8],w:usize,h:usize,memory:&mut [Appearance],global:bool)->Result<Option<(ManualKey,ManualEvidence)>>{
+ let mut points=vec![];let mut min_margin=1f64;let mut fb=0f64;let mut appearance=1f32;
+ for (i,&p) in prior.points.iter().enumerate(){let Some((x,y))=point_pixel(p,w,h)else{return Ok(None)};
+ let q=if global{let Some(q)=global_point(from,to,w,h,p)else{return Ok(None)};q}else{let q=locate(from,to,w,h,x,y,5,10)?;if q.accepted{q}else{locate(from,to,w,h,x,y,5,24)?}};
+ if !q.accepted{return Ok(None)}
+ let back=if global{let Some(q)=global_point(to,from,w,h,[(q.x as f32+0.5)/w as f32,(q.y as f32+0.5)/h as f32])else{return Ok(None)};q}else{locate(to,from,w,h,q.x,q.y,5,24)?};
+ let err=(back.x.abs_diff(x)as f64).hypot(back.y.abs_diff(y)as f64);if !back.accepted||err>1.5{return Ok(None)}
+ let pt=[(q.x as f32+0.5)/w as f32,(q.y as f32+0.5)/h as f32];let Some(score)=patch(pt,w,h).and_then(|r|memory[i].score(rgb,w,h,r))else{return Ok(None)};
+ if score<if global{0.82}else{0.65}{return Ok(None)}appearance=appearance.min(score);min_margin=min_margin.min(q.margin).min(back.margin);fb=fb.max(err);points.push(pt);
+ }
+ let Some(polygon)=follow_polygon(&prior.points,&points,&prior.polygon,w,h)else{return Ok(None)};
+ let delta:Vec<_>=prior.points.iter().zip(&points).map(|(a,b)|[(b[0]-a[0])*w as f32,(b[1]-a[1])*h as f32]).collect();
+ let mut sigma=[0.;2];for k in 0..2{let mean=delta.iter().map(|d|d[k]).sum::<f32>()/delta.len()as f32;sigma[k]=(delta.iter().map(|d|(d[k]-mean).powi(2)).sum::<f32>()/delta.len()as f32).sqrt()+fb as f32+0.5;}
+ let mut learned=false;if !global&&appearance>=0.90&&min_margin>=0.10&&fb<=1.{for (m,&p) in memory.iter_mut().zip(&points){if let Some(r)=patch(p,w,h){learned|=m.update(rgb,w,h,r)}}}
+ Ok(Some((ManualKey{frame,points,polygon},ManualEvidence{frame,state:if global{"recovered"}else{"tracked"},appearance:Some(appearance),min_margin:Some(min_margin),fb_error_px:Some(fb),motion_sigma_px:sigma,learned})))
+}
 pub fn manual_clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64,cfg:&ManualTrack,assume:bool,cancel:&dyn Fn()->bool)->Result<ManualReport>{
  use douno_core::TrackKind;
  let clip=p.tracks.iter().filter(|t|t.kind==TrackKind::Video).flat_map(|t|&t.clips).find(|c|c.id==id).ok_or("Missing video clip")?;
@@ -58,32 +93,39 @@ pub fn manual_clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64
  if !(1..=8).contains(&n)||cfg.keys.iter().any(|k|k.frame>=clip.frames||k.points.len()!=n||k.polygon.len()!=vertices||!k.points.iter().all(|p|inside(*p))||!polygon_valid(&k.polygon)){return Err("Invalid manual points or polygon".into())}
  let asset=p.assets.iter().find(|a|a.id==clip.asset_id).ok_or("Missing tracking asset")?;
  let source=crate::source::Source::inspect(asset,assume,Some(192))?;let(w,h)=(source.w,source.h);
- let mut dec=std::collections::BTreeMap::new();let mut opens=0;let mut prev=vec![];let mut keys=Vec::<ManualKey>::new();let mut stopped_at=None;let mut next=0;
- for f in 0..clip.frames{
- if cancel(){return Err("Manual tracking cancelled".into())}
- let ordinal=source.ordinal(crate::retime::sample(&p.profile,clip,style.retime.get(&id),f)?)?;
- crate::source::load_at(&mut dec,id,&source,ordinal,&mut opens,cancel)?;
+ let mut dec=std::collections::BTreeMap::new();let mut opens=0;let mut frames=Vec::new();
+ // RGB+gray budget <= 85 MiB, independent of source resolution.
+ if clip.frames*w as u64*h as u64*4>90*1024*1024{return Err("Manual tracking frame budget".into())}
+ for f in 0..clip.frames{if cancel(){return Err("Manual tracking cancelled".into())}let ordinal=source.ordinal(crate::retime::sample(&p.profile,clip,style.retime.get(&id),f)?)?;crate::source::load_at(&mut dec,id,&source,ordinal,&mut opens,cancel)?;
  let raw=&dec[&id].raw;if raw.len()!=w*h*8{return Err("Unexpected tracking pixels".into())}
- let cur:Vec<u8>=raw.chunks_exact(8).map(|q|((q[1]as u32*54+q[3]as u32*183+q[5]as u32*19)/256)as u8).collect();
- if cfg.keys.get(next).is_some_and(|k|k.frame==f){let k=cfg.keys[next].clone();if k.points.iter().any(|p|point_pixel(*p,w,h).is_none()){return Err("Manual point too close to source boundary".into())}keys.push(k);next+=1;}
- else{
- let prior=keys.last().ok_or("Missing seed")?;let mut points=vec![];
- for pt in &prior.points{
- let Some((x,y))=point_pixel(*pt,w,h)else{break};let q=locate(&prev,&cur,w,h,x,y,5,10)?;
- if !q.accepted{break}let back=locate(&cur,&prev,w,h,q.x,q.y,5,10)?;
- if !back.accepted||back.x.abs_diff(x)>1||back.y.abs_diff(y)>1{break}
- points.push([(q.x as f32+0.5)/w as f32,(q.y as f32+0.5)/h as f32]);
+ let rgb:Vec<u8>=raw.chunks_exact(8).flat_map(|q|[q[1],q[3],q[5]]).collect();let g=gray(&rgb);frames.push((rgb,g));}
+ let count=frames.len();let mut keys=vec![None::<ManualKey>;count];let mut evidence=vec![None::<ManualEvidence>;count];let mut scans=0usize;
+ // Each user correction starts a new verified appearance interval.
+ for (i,seed) in cfg.keys.iter().enumerate(){let a=seed.frame as usize;let b=cfg.keys.get(i+1).map_or(count,|k|k.frame as usize);
+ let mut memory=anchor_memory(&frames[a].0,w,h,seed).ok_or("Invalid appearance seed")?;
+ keys[a]=Some(seed.clone());evidence[a]=Some(ManualEvidence{frame:seed.frame,state:"manual",appearance:None,min_margin:None,fb_error_px:None,motion_sigma_px:[0.;2],learned:false});
+ let mut last=a;
+ for f in a+1..b{if cancel(){return Err("Manual tracking cancelled".into())}
+ let prior=keys[last].as_ref().unwrap();let mut found=None;
+ if last+1==f{found=measure(f as u64,prior,&frames[last].1,&frames[f].1,&frames[f].0,w,h,&mut memory,false)?;}
+ if found.is_none()&&scans<12{scans+=1;found=measure(f as u64,seed,&frames[a].1,&frames[f].1,&frames[f].0,w,h,&mut memory,true)?;}
+ if let Some((k,e))=found{keys[f]=Some(k);evidence[f]=Some(e);last=f;}
  }
- if points.len()!=n{stopped_at=Some(f);break}
- let Some(polygon)=follow_polygon(&prior.points,&points,&prior.polygon,w,h)else{stopped_at=Some(f);break};
- keys.push(ManualKey{frame:f,points,polygon});
+ // Backfill only genuinely observed gaps from the next explicit correction,
+ // never interpolate an occlusion. Stop when the first backward check fails.
+ if let Some(next)=cfg.keys.get(i+1){let mut reverse=anchor_memory(&frames[b].0,w,h,next).ok_or("Invalid correction seed")?;let mut prior=next.clone();
+ for f in (a+1..b).rev(){if cancel(){return Err("Manual tracking cancelled".into())}if keys[f].is_some(){break}
+ let Some((k,mut e))=measure(f as u64,&prior,&frames[f+1].1,&frames[f].1,&frames[f].0,w,h,&mut reverse,false)?else{break};e.state="backward";keys[f]=Some(k.clone());evidence[f]=Some(e);prior=k;}
  }
- prev=cur;
  }
  if douno_media_io::hash(&asset.path)?!=asset.id{return Err("Tracked source changed".into())}
- let roto=crate::vfx::Roto{keys:keys.iter().map(|k|crate::vfx::RotoKey{frame:k.frame,points:k.polygon.clone()}).collect(),feather:cfg.feather,invert:false};
+ let stopped_at=keys.iter().position(Option::is_none).map(|f|f as u64);let complete=stopped_at.is_none();
+ let points:Vec<_>=keys.into_iter().flatten().collect();
+ // Partial reports expose observations, but the roto is only the contiguous prefix.
+ let roto=crate::vfx::Roto{keys:points.iter().take_while(|k|stopped_at.is_none_or(|f|k.frame<f)).map(|k|crate::vfx::RotoKey{frame:k.frame,points:k.polygon.clone()}).collect(),feather:cfg.feather,invert:false};
  if !roto.valid(){return Err("Invalid generated mask".into())}
- Ok(ManualReport{roto,points:keys,complete:stopped_at.is_none(),stopped_at,decoder_opens:opens})
+ let evidence=evidence.into_iter().enumerate().map(|(f,e)|e.unwrap_or(ManualEvidence{frame:f as u64,state:"unresolved",appearance:None,min_margin:None,fb_error_px:None,motion_sigma_px:[w as f32,h as f32],learned:false})).collect();
+ Ok(ManualReport{roto,points,complete,stopped_at,decoder_opens:opens,evidence})
 }
 #[cfg(test)]mod manual_tests{use super::*;
  #[test]fn one_point_translation(){let q=follow_polygon(&[[0.4,0.4]],&[[0.5,0.5]],&[[0.2,0.2],[0.5,0.2],[0.5,0.5]],100,50).unwrap();assert!((q[0][0]-0.3).abs()<1e-6);assert!((q[0][1]-0.3).abs()<1e-6);}

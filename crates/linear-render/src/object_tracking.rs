@@ -22,21 +22,29 @@ fn similarity(a:&Feature,b:&Feature)->f32{let patch=1.-a.patch.iter().zip(b.patc
 fn background(rgb:&[u8],w:usize,h:usize,r:Rect)->[f32;64]{let pad=(r.w.min(r.h)/2).max(4);let mut out=[0.;64];let mut n=0.;for y in r.y.saturating_sub(pad)..(r.y+r.h+pad).min(h){for x in r.x.saturating_sub(pad)..(r.x+r.w+pad).min(w){if x>=r.x&&x<r.x+r.w&&y>=r.y&&y<r.y+r.h{continue}out[bin(&rgb[(y*w+x)*3..][..3])]+=1.;n+=1.;}}if n>0.{for x in &mut out{*x/=n}}out}
 #[derive(Clone,Copy,Debug,Serialize)]
 pub struct Observation{pub rect:Option<Rect>,pub confidence:f32,pub margin:f32,pub state:&'static str,pub updated:bool}
-pub struct Tracker{w:usize,h:usize,anchor:Feature,learned:Feature,bg:[f32;64],last:Rect,velocity:[f32;2],lost:u32}
+/// Shared bounded appearance memory. Anchor remains immutable; callers own update gates.
+#[derive(Clone)]
+pub(crate) struct Appearance{anchor:Feature,learned:Feature}
+impl Appearance{
+ pub(crate) fn train(rgb:&[u8],w:usize,h:usize,r:Rect)->Option<Self>{if w.checked_mul(h)?.checked_mul(3)?!=rgb.len()||!r.valid(w,h){return None}let anchor=feature(rgb,w,r);Some(Self{learned:anchor.clone(),anchor})}
+ pub(crate) fn score(&self,rgb:&[u8],w:usize,h:usize,r:Rect)->Option<f32>{if w.checked_mul(h)?.checked_mul(3)?!=rgb.len()||!r.valid(w,h){return None}let f=feature(rgb,w,r);Some(0.65*similarity(&self.anchor,&f)+0.35*similarity(&self.learned,&f))}
+ pub(crate) fn update(&mut self,rgb:&[u8],w:usize,h:usize,r:Rect)->bool{if self.score(rgb,w,h,r).is_none_or(|x|x<0.90){return false}let f=feature(rgb,w,r);for i in 0..192{self.learned.patch[i]=0.95*self.learned.patch[i]+0.05*f.patch[i]}for i in 0..64{self.learned.hist[i]=0.95*self.learned.hist[i]+0.05*f.hist[i]}true}
+}
+pub struct Tracker{w:usize,h:usize,appearance:Appearance,bg:[f32;64],last:Rect,velocity:[f32;2],lost:u32}
 impl Tracker{
  pub fn train(rgb:&[u8],w:usize,h:usize,r:Rect)->Result<Self>{
  if w>256||h>256||w.checked_mul(h).and_then(|n|n.checked_mul(3))!=Some(rgb.len())||!r.valid(w,h){return Err("Invalid object training geometry".into())}
  let anchor=feature(rgb,w,r);let bg=background(rgb,w,h,r);
  if bg.iter().sum::<f32>()<0.9||hist_sim(&anchor.hist,&bg)>0.85{return Err("Object appearance insufficiently distinct from surrounding pixels".into())}
- Ok(Self{w,h,learned:anchor.clone(),anchor,bg,last:r,velocity:[0.;2],lost:0})
+ Ok(Self{w,h,appearance:Appearance{learned:anchor.clone(),anchor},bg,last:r,velocity:[0.;2],lost:0})
  }
- fn rank(&self,r:Rect,f:&Feature,rgb:&[u8])->f32{let anchor=similarity(&self.anchor,f);let adaptive=similarity(&self.learned,f);let fg=hist_sim(&self.anchor.hist,&f.hist);let bg=hist_sim(&self.bg,&f.hist);if anchor<0.72||fg-bg<0.12{return 0.}
+ fn rank(&self,r:Rect,f:&Feature,rgb:&[u8])->f32{let anchor=similarity(&self.appearance.anchor,f);let adaptive=similarity(&self.appearance.learned,f);let fg=hist_sim(&self.appearance.anchor.hist,&f.hist);let bg=hist_sim(&self.bg,&f.hist);if anchor<0.72||fg-bg<0.12{return 0.}
  // The immediate exterior should differ from the object. This discourages
  // scale collapse into a small interior patch of the same color.
  let mut ring=[0.;64];let mut n=0.;let mut add=|x:usize,y:usize|{ring[bin(&rgb[(y*self.w+x)*3..][..3])]+=1.;n+=1.;};
  for i in 0..8{let x=r.x+(2*i+1)*r.w/16;let y=r.y+(2*i+1)*r.h/16;if r.y>0{add(x,r.y-1)}if r.y+r.h<self.h{add(x,r.y+r.h)}if r.x>0{add(r.x-1,y)}if r.x+r.w<self.w{add(r.x+r.w,y)}}
  if n>0.{for x in &mut ring{*x/=n}}
- let boundary=if n>0.{1.-hist_sim(&self.anchor.hist,&ring)}else{0.};
+ let boundary=if n>0.{1.-hist_sim(&self.appearance.anchor.hist,&ring)}else{0.};
  0.85*(0.65*anchor+0.35*adaptive)+0.15*boundary
  }
  pub fn step(&mut self,rgb:&[u8])->Result<Observation>{
@@ -55,7 +63,7 @@ impl Tracker{
  let (score,rect)=candidates.first().copied().unwrap_or((0.,self.last));let second=candidates.iter().find(|(_,r)|rect.iou(*r)<0.25).map(|x|x.0).unwrap_or(0.);let margin=score-second;
  if score<0.78||margin<0.055{self.lost=self.lost.saturating_add(1);self.velocity=[0.;2];return Ok(Observation{rect:None,confidence:score,margin,state:if score>=0.78{"ambiguous"}else{"lost"},updated:false})}
  let recovered=self.lost>0;let next=rect.center();self.velocity=if recovered{[0.;2]}else{[next[0]-center[0],next[1]-center[1]]};self.last=rect;self.lost=0;
- let updated=!recovered&&score>=0.90&&margin>=0.10;if updated{let f=feature(rgb,self.w,rect);for i in 0..192{self.learned.patch[i]=0.95*self.learned.patch[i]+0.05*f.patch[i]}for i in 0..64{self.learned.hist[i]=0.95*self.learned.hist[i]+0.05*f.hist[i]}}
+ let updated=!recovered&&score>=0.90&&margin>=0.10&&self.appearance.update(rgb,self.w,self.h,rect);
  Ok(Observation{rect:Some(rect),confidence:score,margin,state:if recovered{"recovered"}else{"tracked"},updated})
  }
 }
