@@ -401,6 +401,7 @@ fn timeline_tracking_mask_roundtrip(){
  let src=dir.join("red.mp4");r.ff(args(&["-f","lavfi","-i","color=c=red:s=192x108:r=30:d=1","-c:v","libx264","-threads","2","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",src.to_str().unwrap()]),None,false).unwrap();
  let mut p=plan(&r,&[src],"","cine","",false).unwrap();p.profile="test".into();p.assume_sdr=true;p.shots[0].frames=3;p.normalize=false;
  let item=format!("v:{}",p.shots[0].id);let v1=dir.join("v1.json");let v2=dir.join("v2.json");let j=dir.join("journal");save_new(&v1,&p).unwrap();migration::migrate(&v1,&v2).unwrap();commands::init(&v2,&j).unwrap();
+ let xml=dir.join("cuts.xml");let xr=timeline_interchange::export(&j,&xml).unwrap();assert_eq!(xr["clips"],1);assert!(fs::read_to_string(xml).unwrap().contains("<out>3</out>"));
  let bundle=dir.join("bundle");timeline_tracking::source(&j,&item,&bundle,&r).unwrap();let m:serde_json::Value=serde_json::from_slice(&fs::read(bundle.join("manifest.json")).unwrap()).unwrap();let w=m["width"].as_u64().unwrap()as usize;let h=m["height"].as_u64().unwrap()as usize;
  let hashes=m["raster_sha256"].as_array().unwrap();assert!(hashes.windows(2).all(|z|z[0]==z[1]));
  let frames:Vec<_>=(0..3).map(|i|json!({"frame":i,"pixel_sha256":hashes[i],"proposals":[]})).collect();
@@ -412,6 +413,7 @@ fn timeline_tracking_mask_roundtrip(){
  let track=rep.frames[0].items[0].id;let report=dir.join("report.json");save_new(&report,&rep).unwrap();
  let request=dir.join("edit.json");timeline_tracking::request(&j,&item,track,&report,&request,&r).unwrap();
  commands::commit(&j,commands::read_request(&request).unwrap()).unwrap();
+ assert!(timeline_interchange::export(&j,&dir.join("effect-loss.xml")).is_err());
  let proof=dir.join("tracked.ppm");let receipt=sequence::proof(&j,2,320,&proof,&r).unwrap();assert_eq!(receipt["revision"],1);let bytes=fs::read(&proof).unwrap();let data=bytes.splitn(4,|&x|x==b'\n').nth(3).unwrap();assert_eq!(data.len(),320*180*3);assert!(data[(90*320+70)*3]>180);assert!(data[(90*320+250)*3]<10);
  let scopes=timeline_scopes::read(&j,2,&dir.join("scopes.json"),&r).unwrap();assert_eq!(scopes["revision"],1);assert!(scopes["channels"]["r"]["max"].as_f64().unwrap()>70.);
  let out=dir.join("tracked.mp4");let result=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(result["frames"],3);assert_eq!(result["samples_per_channel"],4800);

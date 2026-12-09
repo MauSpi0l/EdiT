@@ -14,6 +14,8 @@ pub mod timeline_effects;
 pub mod timeline_plan;
 pub mod timeline_tracking;
 pub mod timeline_scopes;
+mod filmcraft_xml;
+pub mod timeline_interchange;
 pub mod automation;
 pub mod agent_contract;
 pub mod aesthetic;
