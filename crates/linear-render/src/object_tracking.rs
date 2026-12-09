@@ -34,13 +34,13 @@ impl Appearance{
  // callers still gate on geometry and margins and never update on recovery.
  if std::iter::once(&self.anchor).chain(self.examples.iter()).all(|e|similarity(e,&f)<0.97){if self.examples.len()==4{self.examples.remove(0);}self.examples.push(f.clone());}for i in 0..192{self.learned.patch[i]=0.95*self.learned.patch[i]+0.05*f.patch[i]}for i in 0..64{self.learned.hist[i]=0.95*self.learned.hist[i]+0.05*f.hist[i]}true}
 }
-pub struct Tracker{w:usize,h:usize,appearance:Appearance,bg:[f32;64],last:Rect,velocity:[f32;2],lost:u32}
+pub struct Tracker{w:usize,h:usize,appearance:Appearance,bg:[f32;64],last:Rect,velocity:[f32;2],lost:u32,learning_hold:u8}
 impl Tracker{
  pub fn train(rgb:&[u8],w:usize,h:usize,r:Rect)->Result<Self>{
  if w>256||h>256||w.checked_mul(h).and_then(|n|n.checked_mul(3))!=Some(rgb.len())||!r.valid(w,h){return Err("Invalid object training geometry".into())}
  let anchor=feature(rgb,w,r);let bg=background(rgb,w,h,r);
  if bg.iter().sum::<f32>()<0.9||hist_sim(&anchor.hist,&bg)>0.85{return Err("Object appearance insufficiently distinct from surrounding pixels".into())}
- Ok(Self{w,h,appearance:Appearance{learned:anchor.clone(),anchor,examples:vec![]},bg,last:r,velocity:[0.;2],lost:0})
+ Ok(Self{w,h,appearance:Appearance{learned:anchor.clone(),anchor,examples:vec![]},bg,last:r,velocity:[0.;2],lost:0,learning_hold:0})
  }
  fn rank(&self,r:Rect,f:&Feature,rgb:&[u8])->f32{let anchor=similarity(&self.appearance.anchor,f);let adaptive=self.appearance.adaptive_similarity(f);let fg=hist_sim(&self.appearance.anchor.hist,&f.hist);let bg=hist_sim(&self.bg,&f.hist);if anchor<0.72||fg-bg<0.12{return 0.}
  // The immediate exterior should differ from the object. This discourages
@@ -72,10 +72,12 @@ impl Tracker{
  let threshold=if global{0.82}else{0.78};let margin_floor=if global{0.08}else{0.055};
  if score<threshold||margin<margin_floor{
  // Search beyond the motion prior immediately, but never adapt on recovery.
- self.lost=self.lost.saturating_add(1);self.velocity=[0.;2];if !global{return self.step_cached(rgb,scores)}
+ self.lost=self.lost.saturating_add(1);self.learning_hold=2;self.velocity=[0.;2];if !global{return self.step_cached(rgb,scores)}
  return Ok(Observation{rect:None,confidence:score,margin,state:if score>=threshold{"ambiguous"}else{"lost"},updated:false})}
  let recovered=self.lost>0;let next=rect.center();self.velocity=if recovered{[0.;2]}else{[next[0]-center[0],next[1]-center[1]]};self.last=rect;self.lost=0;
- let updated=!recovered&&score>=0.90&&margin>=0.10&&self.appearance.update(rgb,self.w,self.h,rect);
+ // Recovery may be reported promptly, but do not learn from the recovered frame
+ // or the next two high-confidence observations. Uncertain frames reset the hold.
+ let updated=if recovered{self.learning_hold=2;false}else if self.learning_hold>0{if score>=0.90&&margin>=0.10{self.learning_hold-=1}else{self.learning_hold=2}false}else{score>=0.90&&margin>=0.10&&self.appearance.update(rgb,self.w,self.h,rect)};
  Ok(Observation{rect:Some(rect),confidence:score,margin,state:if recovered{"recovered"}else{"tracked"},updated})
  }
 }
@@ -125,3 +127,5 @@ pub fn framing_keys(report:&TrackReport)->Result<Vec<crate::tracking::MaskKey>>{
  #[test]fn immutable_anchor_and_bounded_examples(){let(w,h)=(24,24);let r=Rect{x:4,y:4,w:16,h:16};let mut a=vec![20;w*h*3];for y in 4..20{for x in 4..20{let i=(y*w+x)*3;a[i..i+3].copy_from_slice(&[170,90,40]);}}let mut m=Appearance::train(&a,w,h,r).unwrap();let anchor=m.anchor.clone();for k in 0..20{let mut b=a.clone();for y in 4..20{for x in 4..20{let i=(y*w+x)*3;b[i]=170+(k%8)as u8;b[i+1]=90+(k%5)as u8;}}m.update(&b,w,h,r);}
  assert!(m.examples.len()<=4);assert_eq!(m.anchor.patch,anchor.patch);assert_eq!(m.anchor.hist,anchor.hist);let unrelated=vec![250;w*h*3];assert!(!m.update(&unrelated,w,h,r));}
 }
+
+#[cfg(test)]mod temporal_hold_tests{use super::*;#[test]fn reacquisition_does_not_immediately_retrain(){let(w,h)=(64,48);let r=Rect{x:12,y:12,w:16,h:16};let mut a=vec![20;w*h*3];for y in r.y..r.y+r.h{for x in r.x..r.x+r.w{let i=(y*w+x)*3;a[i..i+3].copy_from_slice(&[210,40,90]);}}let mut t=Tracker::train(&a,w,h,r).unwrap();assert!(t.step(&vec![20;w*h*3]).unwrap().rect.is_none());let q=t.step(&a).unwrap();assert_eq!(q.state,"recovered");assert!(!q.updated);assert!(!t.step(&a).unwrap().updated);assert!(!t.step(&a).unwrap().updated);}}
