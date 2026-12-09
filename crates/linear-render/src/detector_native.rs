@@ -9,6 +9,13 @@ pub const HEAD:usize=3549*85;
 pub const OUT:usize=24*6;
 fn dims(w:usize,h:usize)->bool{(3..=768).contains(&w)&&(3..=768).contains(&h)}
 fn ratio(w:usize,h:usize)->f64{(SIDE as f64/w as f64).min(SIDE as f64/h as f64)}
+/// Exact packing from an already resized BGR u8 raster. Only resizing may
+/// remain external in the compatibility route. No interleaved letterbox.
+pub fn pack_bgr(bgr:&[u8],w:usize,h:usize,out:&mut[f32])->Result<(),&'static str>{
+ if w==0||h==0||w>SIDE||h>SIDE||bgr.len()!=w*h*3||out.len()!=TENSOR{return Err("pack shape")}
+ out.fill(114.);let (b,rest)=out.split_at_mut(PLANE);let(g,r)=rest.split_at_mut(PLANE);
+ for (y,row) in bgr.chunks_exact(w*3).enumerate(){for(x,p)in row.chunks_exact(3).enumerate(){let i=y*SIDE+x;b[i]=p[0]as f32;g[i]=p[1]as f32;r[i]=p[2]as f32;}}Ok(())
+}
 fn axis(src:usize,dst:usize)->Vec<(usize,usize,u32)>{
  (0..dst).map(|i|{let p=((i as f64+0.5)*src as f64/dst as f64-0.5).clamp(0.,(src-1)as f64);
  let a=p.floor()as usize;let b=(a+1).min(src-1);(a,b,((p-a as f64)*2048.).round()as u32)}).collect()
@@ -61,7 +68,12 @@ pub fn decode(raw:&[f32],w:usize,h:usize,r:f64,threshold:f64)->Result<Vec<Candid
 // FFI contract: caller owns non-overlapping, aligned buffers of specified
 // lengths for duration of call. No raw pointers retained. Status negative on
 // invalid inputs. Only trusted in-process callers, not a sandbox boundary.
-#[no_mangle]pub extern "C" fn edit_detector_abi()->u32{1}
+#[no_mangle]pub extern "C" fn edit_detector_abi()->u32{2}
+#[no_mangle]pub unsafe extern "C" fn edit_pack(bgr:*const u8,len:usize,w:usize,h:usize,out:*mut f32,n:usize)->i32{
+ if w==0||h==0||w>SIDE||h>SIDE||len!=w*h*3||n!=TENSOR||bgr.is_null()||out.is_null()||(out as usize)%4!=0{return -1}
+ let a=unsafe{std::slice::from_raw_parts(bgr,len)};let b=unsafe{std::slice::from_raw_parts_mut(out,n)};
+ if pack_bgr(a,w,h,b).is_ok(){0}else{-2}
+}
 #[no_mangle]pub unsafe extern "C" fn edit_prepare(rgb:*const u8,len:usize,w:usize,h:usize,out:*mut f32,n:usize)->i32{
  if !dims(w,h)||len!=w*h*3||n!=TENSOR||rgb.is_null()||out.is_null()||(out as usize)%4!=0{return -1}
  let a=unsafe{std::slice::from_raw_parts(rgb,len)};let b=unsafe{std::slice::from_raw_parts_mut(out,n)};
@@ -74,6 +86,7 @@ pub fn decode(raw:&[f32],w:usize,h:usize,r:f64,threshold:f64)->Result<Vec<Candid
 }
 #[cfg(test)]mod tests{use super::*;
  #[test]fn channel_order_and_padding(){let rgb=[10,20,30].repeat(3*6);let mut x=vec![0.;TENSOR];assert!(prepare(&rgb,6,3,&mut x).is_ok());assert_eq!([x[0],x[PLANE],x[2*PLANE]],[30.,20.,10.]);assert_eq!(x[PLANE-1],114.);}
+ #[test]fn pack_exact(){let a=[7,8,9,10,11,12];let mut o=vec![0.;TENSOR];pack_bgr(&a,2,1,&mut o).unwrap();assert_eq!(&o[..3],&[7.,10.,114.]);assert_eq!(&o[PLANE..PLANE+3],&[8.,11.,114.]);assert_eq!(&o[2*PLANE..2*PLANE+3],&[9.,12.,114.]);}
  #[test]fn dimensions(){assert!(prepare(&[],usize::MAX,5,&mut[]).is_err());assert!(decode(&[],4,4,104.,0.1).is_err());}
  #[test]fn decode_valid_and_reject_invalid(){let mut a=vec![0.;HEAD];let i=10*52+10;let p=&mut a[i*85..(i+1)*85];p[2]=2.;p[3]=2.;p[4]=0.9;p[5]=0.8;
  let q=decode(&a,192,144,ratio(192,144),0.1).unwrap();assert_eq!(q.len(),1);assert_eq!(q[0].class_id,0);assert!((q[0].confidence-0.72).abs()<1e-6);
