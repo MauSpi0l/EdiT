@@ -7,7 +7,7 @@ import numpy as np
 from selective_r19 import select
 from semantic_masks_r19 import gather,choose,verify_masked
 from mask_cooperation_r18 import encode
-from positive_evidence_r20 import collect,classify
+from positive_evidence_r20 import collect,classify,evidence
 from semantic_sandwich import check
 
 POLICIES=('editorial','coverage','balanced','adaptive','positive')
@@ -16,11 +16,13 @@ def qualification(report):
     Refuse promotion if any evaluation split loses TP or increases FP
     relative to R19 lazy, or aggregate precision/F1 falls below fixed R19 balanced.
     Scope is this benchmark only, not real-world certification."""
-    winner=report['chosen'];m=report['models'][winner];groups=report['results']
+    winner=report['chosen'];variant=report.get('promotion_variant',winner);m=report['models'][winner];groups=report['results']
+    if variant not in (winner,'positive_recovery'):raise ValueError('promotion variant')
+    if variant=='positive_recovery' and m['profile'] not in ('geometry','scale'):raise ValueError('raw recovery features')
     reasons=[];totals={'candidate':[0,0,0],'balanced':[0,0,0]}
     for name in ('historical_additional','r19_holdout','new_holdout','final_holdout'):
         if name not in groups:reasons.append(name+':missing');continue
-        g=groups[name];a=g[winner];raw=g['r19_lazy'];balanced=g['r19_masked']
+        g=groups[name];a=g[variant];raw=g['r19_lazy'];balanced=g['r19_masked']
         if a['tp']<raw['tp']:reasons.append(name+':lost_true_positive')
         if a['fp']>raw['fp']:reasons.append(name+':more_false_positive')
         for label,v in [('candidate',a),('balanced',balanced)]:
@@ -29,7 +31,7 @@ def qualification(report):
         tp,fp,fn=v;return tp/max(1,tp+fp),2*tp/max(1,2*tp+fp+fn)
     a,b=rates(totals['candidate']),rates(totals['balanced'])
     if a[0]<b[0] or a[1]<b[1]:reasons.append('aggregate_below_balanced')
-    return dict(eligible=not reasons,profile=winner,route=m['route'],reasons=reasons,scope='fixed same-dataset evaluation only')
+    return dict(eligible=not reasons,profile=winner,variant=variant,route=m['route'],reasons=reasons,scope='fixed same-dataset evaluation only')
 
 def partition(qs,policy,masked=None):
     if policy not in ('coverage','balanced','adaptive'):raise ValueError('mask policy')
@@ -48,6 +50,22 @@ def partition(qs,policy,masked=None):
         (accepted if ok else review).append(v)
     return accepted,review
 
+def recover_raw(candidates,alternatives,model):
+    """Preserve accepted masks; only fill unconfirmed prompts from cached
+    valid decoder alternatives. Geometry/scale models only; no union shortcut."""
+    if model['profile'] not in ('geometry','scale'):raise ValueError('raw recovery requires geometry features')
+    a,b=classify(candidates,model,model['threshold']);occupied={q['prompt'] for q in a}
+    by={}
+    for q in alternatives:
+        if q['prompt'] in occupied:continue
+        score=evidence(model,q['positive_features'])
+        if score>=model['threshold'] and (q['prompt'] not in by or score>by[q['prompt']]['positive_score']):
+            by[q['prompt']]=dict(q,positive_score=score,accept_reason='cached_raw_recovery')
+    a.extend(by.values());a.sort(key=lambda q:q['prompt'])
+    # Retain rejected original masks as alternative evidence, not new objects.
+    b=[dict(q,review_reason='superseded_alternative' if q['prompt'] in by else 'unconfirmed') for q in b]
+    return a,b
+
 def process(rgb,native,classic,nano=None,tiny=None,intent=None,sam=None,policy='editorial',mask_scope='all',positive_model=None,high=None):
     if policy not in POLICIES or mask_scope not in ('primary','all'):raise ValueError('policy or scope')
     target=(intent or {}).get('class_id')
@@ -63,8 +81,9 @@ def process(rgb,native,classic,nano=None,tiny=None,intent=None,sam=None,policy='
         # The classifier was fitted for all selected prompts and a union of
         # masks; primary-only has a different evidence distribution.
         if mask_scope!='all':raise ValueError('positive profile requires all scope')
-        candidates,stats=collect(rgb,high,q,detections,nano,sam,target,high_mode=positive_model['route']=='high',union_mode=positive_model['profile'] in ('union','all'))
-        accepted,review=classify(candidates,positive_model,positive_model['threshold'])
+        alts=[] if positive_model.get('recover_raw') else None
+        candidates,stats=collect(rgb,high,q,detections,nano,sam,target,high_mode=positive_model['route']=='high',union_mode=positive_model['profile'] in ('union','all'),alternatives=alts)
+        accepted,review=recover_raw(candidates,alts,positive_model) if alts is not None else classify(candidates,positive_model,positive_model['threshold'])
     else:
         rows,stats=gather(rgb,q,sam,'lazy')
         candidates,_=choose(rows,detections,target)
