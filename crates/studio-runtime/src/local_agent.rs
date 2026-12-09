@@ -35,7 +35,7 @@ pub fn batch(args:Value)->Result<Value>{
  {"id":9,"name":"editorial.propose","args":schema(),"result":"editorial_batch v1"}
  ])}
  fn contract_digest()->Result<String>{douno_studio::key(&(1u32,executable()))}
- fn discover(args:Value)->Result<Value>{
+ pub fn discover(args:Value)->Result<Value>{
  #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Query{#[serde(default)]known:Option<String>,#[serde(default)]id:Option<u16>}
  let q:Query=serde_json::from_value(args)?;let digest=contract_digest()?;
  let all=executable();let ops=all.as_array().unwrap();if q.id.is_some_and(|id|!ops.iter().any(|o|o["id"].as_u64()==Some(id as u64))){return Err("Unknown executable operation".into())}
@@ -48,7 +48,7 @@ pub fn batch(args:Value)->Result<Value>{
  let ease=[0.25,0.1,0.25,1.];let k=douno_motion_graphics::Scalar::Animated(vec![douno_motion_graphics::Key{frame:0,value:n[0] as f32,bezier:ease},douno_motion_graphics::Key{frame:1,value:n[1] as f32,bezier:ease}]);Ok(json!(k.at(n[2])))},
  7=>{let a=args.as_array().filter(|a|a.len()==2).ok_or("Expected two RGB buffers")?;let read=|v:&Value|->Result<Vec<u8>>{let a=v.as_array().filter(|a|(3..=12288).contains(&a.len())&&a.len()%3==0).ok_or("RGB budget or alignment")?;a.iter().map(|v|v.as_u64().and_then(|x|u8::try_from(x).ok()).ok_or_else(||"Invalid RGB byte".into())).collect()};let x=read(&a[0])?;let y=read(&a[1])?;let e=qt::visual(&x,&y).ok_or("RGB size mismatch")?;Ok(json!([e.luminance_change,e.motion_proxy,e.histogram_change,e.scene]))},
  9=>batch(args),_=>Err("Operation unavailable; no writes permitted".into())}}
- fn compact(args:Value)->Result<Value>{
+ pub fn compact(args:Value)->Result<Value>{
  #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Packet{digest:String,calls:Vec<(u16,Value)>}
  let p:Packet=serde_json::from_value(args)?;if p.digest!=contract_digest()?{return Err("Executable catalog changed; discover again".into())}if !(1..=32).contains(&p.calls.len()){return Err("Call budget".into())}
  let mut seen=std::collections::BTreeMap::<String,usize>::new();let mut results=Vec::new();let mut map=Vec::new();let mut errors=0;
@@ -92,4 +92,18 @@ pub fn serve()->Result<()>{
 #[test]fn batch_protects_and_spaces(){let v=batch(json!({"style":"music","events":[event(0,"unknown"),event(48000,"clear"),event(48001,"clear"),event(96000,"clear")]})).unwrap();assert_eq!(v["held"],2);assert_eq!(v["proposals"].as_array().unwrap().len(),2);assert_eq!(v["applied"],false);}
 #[test]fn rejects_unordered(){assert!(batch(json!({"style":"music","events":[event(1,"clear"),event(0,"clear")]})).is_err());}
 #[test]fn lifecycle(){let mut s=0;let v=handle(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":VERSION}}),&mut s).unwrap();assert_eq!(v["result"]["protocolVersion"],VERSION);assert!(handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"}),&mut s).is_none());let v=handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"editorial_batch","arguments":{"style":"cine","events":[event(48000,"clear")]}}}),&mut s).unwrap();assert_eq!(v["result"]["isError"],false);}
+}
+
+#[cfg(test)]mod compact_rpc_tests{use super::*;
+#[test]fn mixed_transport_matches_direct(){
+ let mut state=0;handle(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":VERSION}}),&mut state).unwrap();
+ handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"}),&mut state);
+ let list=handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),&mut state).unwrap();assert_eq!(list["result"]["tools"].as_array().unwrap().len(),3);
+ let args=json!({"digest":contract_digest().unwrap(),"calls":[[4,[0,1,0.5]],[4,[0,1,0.5]],[7,[[0,0,0],[255,255,255]]],[9,{"style":"music","events":[{"sample":48000,"rhythm":1,"accent":1,"scene":1,"motion":0,"protection":"clear","locked":false,"overlap":48000}]}]]});
+ let direct=compact(args.clone()).unwrap();
+ let wire=handle(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"execute_compact","arguments":args}}),&mut state).unwrap();
+ assert_eq!(wire["result"]["isError"],false);let decoded:Value=serde_json::from_str(wire["result"]["content"][0]["text"].as_str().unwrap()).unwrap();assert_eq!(decoded,direct);
+ assert_eq!(direct["map"],json!([0,0,1,2]));assert_eq!(direct["results"][2][2]["proposals"][0][1],1);
+}
+#[test]fn bounded_and_no_mutation(){let d=contract_digest().unwrap();assert!(compact(json!({"digest":d,"calls":vec![json!([4,[0,1,0]]);33]})).is_err());let r=compact(json!({"digest":d,"calls":[[8,{}],[4,[0,1,0]]]})).unwrap();assert_eq!(r["results"][0][1],false);assert_eq!(r["results"][1][1],true);assert_eq!(r["applied"],false);}
 }
