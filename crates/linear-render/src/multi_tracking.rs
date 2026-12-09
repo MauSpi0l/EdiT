@@ -164,10 +164,10 @@ fn observe_flow(t:&mut Track,d:&Detection,f:u64)->Observation{
  Observation{id:t.id,class_id:t.class_id,bbox:None,prediction:Some(d.bbox),detection_index:None,state:"flow_supported",confidence:None,appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None}
 }
 /// Experimental track-centric policies. Historical run remains unchanged.
-#[derive(Clone,Copy,PartialEq,Eq)]pub enum Policy{Baseline,Capacity,Cooperate,Protected,Direction}
+#[derive(Clone,Copy,PartialEq,Eq)]pub enum Policy{Baseline,Capacity,Cooperate,Protected,Direction,ActiveFirst,AgeWeighted,Conservative}
 pub fn run(req:&Request)->Result<Report,String>{run_policy(req,Policy::Baseline)}
 pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
- let protected=matches!(policy,Policy::Protected|Policy::Direction);let cooperative=policy==Policy::Cooperate||protected;let expanded=policy!=Policy::Baseline;
+ let protected=matches!(policy,Policy::Protected|Policy::Direction);let staged=matches!(policy,Policy::ActiveFirst|Policy::Conservative);let cooperative=policy==Policy::Cooperate||protected||staged||policy==Policy::AgeWeighted;let expanded=policy!=Policy::Baseline;
  if req.source_sha256.len()!=64||!req.source_sha256.bytes().all(|c|c.is_ascii_hexdigit())||req.frames.is_empty()||req.frames.len()>600{return Err("source/frame budget".into())}
  let mut tracks=Vec::<Track>::new();let mut next=1u64;let mut previous=None;let mut out=vec![];
  for f in &req.frames{
@@ -183,9 +183,10 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  let inter=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.)*((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);
  inter/(a[2]*a[3]).max(1e-12)>=0.30})).collect();
  let mut obs=vec![];let mut used=vec![false;f.detections.len()];let mut blocked=used.clone();let mut matched=vec![false;tracks.len()];let(mut edges,mut pruned,mut weak_matches,mut ambiguous,mut partial_matches,mut flow_matches)=(0,0,0,0,0,0);
- for weak in [false,true]{
+ let passes: &[(bool,u8)]=if staged{&[(false,1),(false,2),(true,1)]}else{&[(false,0),(true,0)]};
+ for &(weak,shelf) in passes{
  if weak&&(req.geometry_only||f.flow_supported){continue}
- let ti:Vec<_>=(0..tracks.len()).filter(|i|!matched[*i]&&(!cooperative||!weak||f.frame-tracks[*i].last==1)).collect();
+ let ti:Vec<_>=(0..tracks.len()).filter(|i|!matched[*i]&&(!cooperative||!weak||f.frame-tracks[*i].last==1)&&(shelf==0||if shelf==1{f.frame-tracks[*i].last==1}else{f.frame-tracks[*i].last>1})).collect();
  let di:Vec<_>=f.detections.iter().enumerate().filter(|(j,d)|!used[*j]&&!blocked[*j]&&if weak{d.confidence>=0.10&&d.confidence<0.50}else{d.confidence>=0.50}).map(|(j,_)|j).collect();
  let mut matrix=vec![];let mut hypotheses=vec![];
  for &i in &ti{let mut row=vec![];let mut hs=vec![];for &j in &di{let t=&tracks[i];let d=&f.detections[j];let mut c=cost(t,d,f.frame,weak,req.geometry_only);
@@ -208,7 +209,8 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  let a=center(t.b);let b=center(d.bbox);let u=[b[0]-a[0],b[1]-a[1]];
  let v=t.v;let n=u[0].hypot(u[1])*v[0].hypot(v[1]);
  if n>1e-5{(c+0.12*(1.-((u[0]*v[0]+u[1]*v[1])/n).clamp(-1.,1.))*0.5).min(UNMATCHED-1e-8)}else{c}
- }else{c};edges+=1;if c==BAD{pruned+=1}row.push(c);hs.push(h)}row.extend(std::iter::repeat(UNMATCHED).take(ti.len()));matrix.push(row);hypotheses.push(hs)}
+ }else{c};
+ let c=if policy==Policy::AgeWeighted&&c<UNMATCHED{(c+0.025*(f.frame-t.last-1).min(8)as f64+if t.hits<2{0.035}else{0.}).min(UNMATCHED-1e-8)}else{c};edges+=1;if c==BAD{pruned+=1}row.push(c);hs.push(h)}row.extend(std::iter::repeat(UNMATCHED).take(ti.len()));matrix.push(row);hypotheses.push(hs)}
  let solution=if cooperative{sparse_assign(&matrix,di.len())}else{assign(&matrix)};
  // Resolve ambiguous pairs before mutating any track or assignment.
  if !req.geometry_only&&!cooperative{for (r,&c) in solution.iter().enumerate(){if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;for(k,&v)in matrix[r][..di.len()].iter().enumerate(){if v<UNMATCHED{blocked[di[k]]=true}}}}}
@@ -216,11 +218,11 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}
  let(i,j)=(ti[r],di[c]);
  if blocked[j]{continue}
- if cooperative&&!req.geometry_only&&tracks[i].anchor.is_some(){let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;blocked[j]=true;continue}}
+ if cooperative&&!req.geometry_only&&(tracks[i].anchor.is_some()||policy==Policy::Conservative){let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;blocked[j]=true;continue}}
  used[j]=true;matched[i]=true;weak_matches+=usize::from(weak);if f.flow_supported{flow_matches+=1;obs.push(observe_flow(&mut tracks[i],&f.detections[j],f.frame));}else if let Some((p,v,_))=hypotheses[r][c]{partial_matches+=1;obs.push(observe_partial(&mut tracks[i],&f.detections[j],f.frame,j,p,v));}else{obs.push(observe(&mut tracks[i],&f.detections[j],f.frame,j,weak,req.geometry_only,overlap_risk[j]));}
  }
  // Do not create a fresh identity from an unresolved feasible match.
- for (r,&i) in ti.iter().enumerate(){if !matched[i]{for (k,&j) in di.iter().enumerate(){if matrix[r][k]<UNMATCHED&&!used[j]&&(!cooperative||matrix[r][k]<0.35){blocked[j]=true}}}}
+ for (r,&i) in ti.iter().enumerate(){if !matched[i]&&(!staged||weak){for (k,&j) in di.iter().enumerate(){if matrix[r][k]<UNMATCHED&&!used[j]&&(!cooperative||matrix[r][k]<0.35){blocked[j]=true}}}}
  }
  for(i,t)in tracks.iter().enumerate(){if !matched[i]{obs.push(Observation{id:t.id,class_id:t.class_id,bbox:None,prediction:clipped(predict(t,f.frame)),detection_index:None,state:"occluded_or_unmatched",confidence:None,appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None})}}
  for(j,d)in f.detections.iter().enumerate(){if f.flow_supported||used[j]||blocked[j]||d.confidence<0.50||tracks.len()>=if expanded{128}else{MAX}{continue}
