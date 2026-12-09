@@ -4,8 +4,8 @@ import argparse,hashlib,json,subprocess,tempfile,time,statistics
 from pathlib import Path
 import cv2 as cv
 import numpy as np
-from yolox_provider import preprocess
 from track_t03_bench import load,native,agreement
+from yolox_provider import preprocess
 from native_detector_t04 import NativeOrtDetector
 from temporal_sandwich_t03 import schedule
 from track_t04_bench import parity,test_raw
