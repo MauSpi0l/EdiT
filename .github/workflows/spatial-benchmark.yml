@@ -29,6 +29,10 @@ jobs:
         run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json selective-report.json --selective
       - name: Research-only R12 selector on same source frames
         run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json experimental-report.json --experimental-r12
+      - name: Sandwich research route on same source frames
+        run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json sandwich-report.json --sandwich
+      - name: Paired regional diagnostic
+        run: python crates/studio-runtime/tests/spatial_discrepancy.py selective-report.json sandwich-report.json provider-report.json discrepancy-report.json
       - name: Release batch parity and selective engine timing
         run: |
           cargo +1.85.0 build --locked --release -p douno-studio
@@ -42,6 +46,8 @@ jobs:
             native-report.json
             selective-report.json
             experimental-report.json
+            sandwich-report.json
+            discrepancy-report.json
             batch-report.json
             annotated-media/manifest.json
           if-no-files-found: warn
