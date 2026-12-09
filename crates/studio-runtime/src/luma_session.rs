@@ -80,7 +80,7 @@ fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut sup
  Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v},
  Rpc::Preview{request}=>serde_json::to_value(commands::preview(j,&request)?)?,
  Rpc::PreviewImpact{request}=>serde_json::to_value(commands::preview_impact(j,&request)?)?,
- Rpc::Commit{request}=>{let receipt=commands::commit(j,request)?;batch.clear();audio.clear();serde_json::to_value(receipt)?},
+ Rpc::Commit{request}=>{let receipt=commands::commit(j,request)?;audio.clear();serde_json::to_value(receipt)?},
  Rpc::Proof{revision,document_sha256,frame}=>return Ok((proof(j,revision,&document_sha256,frame)?,"application/octet-stream",false)),
  Rpc::PreviewBatch{revision,document_sha256,start,count}=>return Ok((batch.render(j,revision,&document_sha256,start,count)?,"application/octet-stream",false)),
  Rpc::AvBatch{revision,document_sha256,start,count,mix}=>return Ok((audio.render(j,batch,revision,&document_sha256,start,count,mix)?,"application/octet-stream",false)),
