@@ -26,6 +26,7 @@ jobs:
       - run: python providers/spatial/acceptance.py guided-flow.json
       - run: python providers/spatial/region_acceptance.py region-report.json
       - run: python providers/spatial/small_acceptance.py small-report.json
+      - run: python providers/spatial/matte_acceptance.py matte-report.json
       - uses: actions/upload-artifact@v4
         with:
           name: spatial-opencv-${{ matrix.os }}
@@ -34,3 +35,4 @@ jobs:
             guided-flow.json
             region-report.json
             small-report.json
+            matte-report.json

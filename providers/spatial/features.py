@@ -48,10 +48,20 @@ def projective(a,b,polygon):
     ab=ratio(da,db);ba=ratio(db,da);pairs=[(i,j) for i,j in ab.items() if ba.get(j)==i]
     if len(pairs)<8:return fail('insufficient_unique_matches',matches=len(pairs))
     x=np.float32([ka[i].pt for i,j in pairs]);y=np.float32([kb[j].pt for i,j in pairs])
+    return fit_projective(x,y,poly,b.shape)
+def fit_projective(x,y,polygon,shape):
+    """Shared guarded geometry for classical and learned feature providers."""
+    def fail(reason,**extra):return dict(state='unresolved',reason=reason,polygon_px=None,**extra)
+    h,w=shape;poly=np.asarray(polygon,np.float32);x=np.asarray(x,np.float32);y=np.asarray(y,np.float32)
+    if poly.ndim!=2 or poly.shape[1]!=2 or not 3<=len(poly)<=64 or not np.isfinite(poly).all() or (poly<0).any() or (poly[:,0]>=w).any() or (poly[:,1]>=h).any():return fail('invalid_anchor')
+    if x.ndim!=2 or x.shape[1]!=2 or x.shape!=y.shape or not 8<=len(x)<=512 or not np.isfinite(x).all() or not np.isfinite(y).all():return fail('invalid_matches')
+    valid=[i for i,p in enumerate(x) if cv.pointPolygonTest(poly,tuple(float(v) for v in p),False)>=0 and 0<=y[i,0]<w and 0<=y[i,1]<h]
+    x=x[valid];y=y[valid]
+    if min(len(np.unique(x,axis=0)),len(np.unique(y,axis=0)))<8:return fail('insufficient_unique_matches')
     H,m=cv.findHomography(x,y,cv.RANSAC,2.,maxIters=1000,confidence=.995)
     if H is None or m is None or not np.isfinite(H).all():return fail('degenerate_model')
-    good=m.ravel()!=0; count=int(good.sum()); fraction=count/len(pairs)
-    if count<8 or fraction<.65:return fail('weak_consensus',inliers=count,matches=len(pairs))
+    good=m.ravel()!=0; count=int(good.sum()); fraction=count/len(x)
+    if count<8 or fraction<.65:return fail('weak_consensus',inliers=count,matches=len(x))
     area=abs(cv.contourArea(poly));coverage=abs(cv.contourArea(cv.convexHull(x[good])))/max(area,1.)
     if coverage<.15:return fail('clustered_support',coverage=coverage)
     try: inverse=np.linalg.inv(H)
@@ -61,8 +71,8 @@ def projective(a,b,polygon):
     if not np.isfinite(err).all() or np.quantile(err,.9)>2.5:return fail('symmetric_error')
     corners=cv.perspectiveTransform(poly[:,None,:],H)[:,0]; area2=cv.contourArea(corners,oriented=True); area1=cv.contourArea(poly,oriented=True)
     den=np.c_[poly,np.ones(len(poly))]@H[2]
-    if not np.isfinite(corners).all() or np.min(np.abs(den))<1e-6 or np.min(den)*np.max(den)<=0 or area2*area1<=0 or not .2<=abs(area2/area1)<=5 or (corners<0).any() or (corners[:,0]>=b.shape[1]).any() or (corners[:,1]>=b.shape[0]).any():return fail('invalid_warp')
-    return dict(state='planar_candidate',matrix=H.tolist(),polygon_px=corners.tolist(),inliers=count,matches=len(pairs),coverage=coverage,p90_symmetric_px=float(np.quantile(err,.9)))
+    if not np.isfinite(corners).all() or np.min(np.abs(den))<1e-6 or np.min(den)*np.max(den)<=0 or area2*area1<=0 or not .2<=abs(area2/area1)<=5 or (corners<0).any() or (corners[:,0]>=w).any() or (corners[:,1]>=h).any():return fail('invalid_warp')
+    return dict(state='planar_candidate',matrix=H.tolist(),polygon_px=corners.tolist(),inliers=count,matches=len(x),coverage=coverage,p90_symmetric_px=float(np.quantile(err,.9)))
 
 def flow(a,b,points,prediction=None):
     p=np.asarray(points,np.float32).reshape(-1,1,2);h,w=a.shape
