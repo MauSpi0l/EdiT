@@ -98,7 +98,7 @@ def run(exe,root):
                 data=ds.get_preprocessed_seq_data(ds.get_raw_seq_data(mode,name),'pedestrian')
                 if mode=='raw_capacity':cap=capacity(data);continue
                 a=native_eval(exe,data,d,mode);a['gt_observations']=int(data['num_gt_dets']);a['predicted_observations']=int(data['num_tracker_dets'])
-                a['audit']=p.get('audit',{});a['compute_ms']=bt_ms if mode=='bytetrack' else p['audit']['ms'];a['continuity']=continuity(data)
+                a['audit']=p.get('audit',{});a['compute_ms']=bt_ms if mode=='bytetrack' else p['audit']['ms'];a['continuity']=continuity(data);assert all(a['temporal'][k]==a['continuity'][k] for k in ('matched_iou50','missed_iou50'))
                 metrics[mode]=a
             result[name]=dict(split=split,frames=count,det_sha256=sha(det),gt_sha256=sha(gt),input_audit=audit,max_serialization_delta=max_serialization_delta,capacity=cap,profiles=metrics,shared_baseline_ms=r['baseline_ms'],total_ablation_ms=timing['total_compute_ms'])
     parity=all(v['trackeval_parity'] for r in result.values() for v in r['profiles'].values())
@@ -108,5 +108,5 @@ def run(exe,root):
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--exe',required=True);p.add_argument('--root',type=Path,required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
     r=run(str(Path(a.exe).resolve()),a.root);a.output.write_text(json.dumps(r,indent=2,allow_nan=False))
-    print(json.dumps(dict(r,sequences={k:dict(v,profiles={n:{x:y for x,y in p.items() if x not in ('alpha','hota_by_alpha','deta_by_alpha','assa_by_alpha')} for n,p in v['profiles'].items()}) for k,v in r['sequences'].items()})))
+    print(json.dumps(dict(r,sequences={k:dict(v,profiles={n:{x:y for x,y in p.items() if x not in ('alpha','hota_by_alpha','deta_by_alpha','assa_by_alpha','temporal')} for n,p in v['profiles'].items()}) for k,v in r['sequences'].items()})))
     assert r['metric_parity']
