@@ -146,13 +146,13 @@ pub fn object_track(p:&Project,index:usize,seed:[f32;4],out:&Path,apply:bool,r:&
 
 /// A manually authored cutout on a duplicate of the same video source.
 /// Exactly one of mask (manual polygon keys) and track (manual point seeds) is required.
-#[derive(Clone,Debug,Deserialize)]
+#[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaskOverlay{
  pub mask:Option<linear::vfx::Roto>,pub track:Option<linear::tracking::ManualTrack>,
  pub scale:f32,pub offset:[f32;2],pub rotation_deg:f32,pub opacity:f32,
 }
-#[derive(Clone,Debug,Deserialize)]
+#[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaskPackage{pub layers:Vec<MaskOverlay>,#[serde(default)]pub isolate:bool}
 pub fn mask_layers(p:&Project,index:usize,cfg:&MaskPackage,out:&Path,r:&Runner)->Result<Value>{
@@ -196,5 +196,5 @@ pub fn mask_layers(p:&Project,index:usize,cfg:&MaskPackage,out:&Path,r:&Runner)-
  let mut next=p.clone();next.shots[index].native_style=strpath(&dir.join("layers.style.json"))?;let next=edit(p,next)?;
  save_new(&stage.join("project.json"),&next)?;result["applied"]=json!(true);
  }
- save_new(&stage.join("report.json"),&result)?;r.check()?;if fingerprint(p)?!=before||dir.exists(){return Err(err("Inputs or destination changed"))}fs::rename(stage,&dir)?;Ok(result)
+ save_new(&stage.join("config.json"),cfg)?;save_new(&stage.join("report.json"),&result)?;r.check()?;if fingerprint(p)?!=before||dir.exists(){return Err(err("Inputs or destination changed"))}fs::rename(stage,&dir)?;Ok(result)
 }

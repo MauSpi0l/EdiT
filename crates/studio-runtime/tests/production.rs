@@ -343,3 +343,26 @@ fn object_tracking_native_roundtrip(){
  let mean=ious.iter().sum::<f32>()/ious.len()as f32;assert!(mean>=0.70,"Mean IoU {mean}");let q=load(&out.join("project.json")).unwrap();assert_eq!(validate(&q).unwrap(),30);assert_eq!(hash(&original).unwrap(),before);let proof=dir.join("tracked.ppm");connector::proof(&q,0,20,160,&proof).unwrap();assert!(proof.exists());
  println!("OBJECT_TRACK_ACCEPTANCE {}",json!({"frames":30,"mean_iou":mean,"elapsed_ms":elapsed,"observations_per_second":30000./elapsed,"lost":track["lost"],"updates":track["updates"],"decoder_opens":track["decoder_opens"],"native_reframe":true,"original_unchanged":true}));
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn manual_mask_layers_native_pixels(){
+ let dir=std::env::temp_dir().join(format!("bym-manual-mask-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let raw=dir.join("rgb.raw");let src=dir.join("source.mp4");let(w,h)=(160usize,90usize);let mut data=vec![];
+ for f in 0..12{let mut frame=vec![24;w*h*3];for y in 28..52{for x in 32..56{let z=((x*67+y*103+x*y*29)%131)as u8;let k=(y*w+x+f)*3;frame[k..k+3].copy_from_slice(&[230,20+z,16]);}}data.extend(frame)}
+ fs::write(&raw,data).unwrap();r.ff(args(&["-f","rawvideo","-pixel_format","rgb24","-video_size","160x90","-framerate","30","-i",raw.to_str().unwrap(),"-c:v","libx264","-crf","8","-threads","1","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",src.to_str().unwrap()]),None,false).unwrap();
+ let mut p=plan(&r,&[src],"","cine","",false).unwrap();p.video_backend=VideoBackend::Native;p.assume_sdr=true;p.profile="test".into();p.shots[0].frames=12;p.shots[0].title.clear();p.shots[0].template="none".into();
+ let original=dir.join("original.json");save_new(&original,&p).unwrap();let original_hash=hash(&original).unwrap();
+ let poly=json!([[0.2,28./90.],[0.35,28./90.],[0.35,52./90.],[0.2,52./90.]]);
+ let cfg:connector::MaskPackage=serde_json::from_value(json!({"layers":[{"track":{"keys":[{"frame":0,"points":[[44.5/160.,40.5/90.]],"polygon":poly}],"feather":0.0},"scale":1.5,"offset":[0.35,0.0],"rotation_deg":0.0,"opacity":1.0}]})).unwrap();
+ let out=dir.join("package");let report=connector::mask_layers(&p,0,&cfg,&out,&r).unwrap();assert_eq!(report["applied"],true,"{report}");
+ let keys=report["tracking"][0]["tracking"]["points"].as_array().unwrap();assert_eq!(keys.len(),12);let end=keys[11]["points"][0][0].as_f64().unwrap();assert!((end-55.5/160.).abs()<2./160.,"{end}");
+ let q=load(&out.join("project.json")).unwrap();assert_eq!(validate(&q).unwrap(),12);assert_eq!(hash(&original).unwrap(),original_hash);
+ let before=dir.join("before.ppm");let after=dir.join("after.ppm");connector::proof(&p,0,0,160,&before).unwrap();connector::proof(&q,0,0,160,&after).unwrap();
+ let a=fs::read(before).unwrap();let b=fs::read(after).unwrap();let pixels=|v:&[u8]|v.iter().enumerate().filter(|(_,x)|**x==b'\n').nth(2).unwrap().0+1;
+ let aa=pixels(&a);let bb=pixels(&b);let pixel=|v:&[u8],base:usize,x:usize,y:usize|{let i=base+(y*w+x)*3;[v[i],v[i+1],v[i+2]]};
+ assert_eq!(pixel(&a,aa,44,40),pixel(&b,bb,44,40),"base object must remain unchanged");
+ assert_eq!(pixel(&a,aa,145,10),pixel(&b,bb,145,10),"outside overlay must remain unchanged");
+ let prior=pixel(&a,aa,100,40);let overlay=pixel(&b,bb,100,40);assert!(overlay[0]>prior[0].saturating_add(80),"overlay {overlay:?}, base {prior:?}");
+ let mut locked=p.clone();locked.shots[0].locked=true;assert!(connector::mask_layers(&locked,0,&cfg,&dir.join("locked"),&r).is_err());
+ println!("MANUAL_MASK_ACCEPTANCE {}",json!({"frames":12,"point_final_x":end,"base_pixel_unchanged":true,"outside_pixel_unchanged":true,"overlay_pixel":overlay,"original_unchanged":true,"locked_rejected":true}));
+}
