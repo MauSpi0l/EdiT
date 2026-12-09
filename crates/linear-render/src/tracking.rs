@@ -74,7 +74,7 @@ fn map_polygon(fit:&MotionFit,polygon:&[[f32;2]],w:usize,h:usize)->Option<Vec<[f
 #[cfg(test)]
 fn follow_polygon(a:&[[f32;2]],b:&[[f32;2]],polygon:&[[f32;2]],w:usize,h:usize)->Option<Vec<[f32;2]>>{map_polygon(&geometry(a,b,w,h,MotionModel::Similarity)?,polygon,w,h)}
 #[derive(Clone,Debug,Serialize)]
-pub struct ManualEvidence{pub frame:u64,pub state:&'static str,pub appearance:Option<f32>,pub min_margin:Option<f64>,pub fb_error_px:Option<f64>,pub motion_sigma_px:[f32;2],pub residual_covariance_px2:Option<[[f32;2];2]>,pub transform:Option<MotionFit>,pub learned:bool}
+pub struct ManualEvidence{pub frame:u64,pub state:&'static str,pub appearance:Option<f32>,pub min_margin:Option<f64>,pub fb_error_px:Option<f64>,pub motion_sigma_px:[f32;2],pub residual_covariance_px2:Option<[[f32;2];2]>,pub transform:Option<MotionFit>,pub observed_points:Vec<bool>,pub learned:bool}
 type Point=[f32;2];
 use crate::object_tracking::{Appearance,Rect};
 fn patch(p:Point,w:usize,h:usize)->Option<Rect>{let(x,y)=point_pixel(p,w,h)?;Some(Rect{x:x-5,y:y-5,w:11,h:11})}
@@ -92,22 +92,62 @@ fn global_point(a:&[u8],b:&[u8],w:usize,h:usize,p:Point)->Option<Hit>{
  let second=scores.iter().filter(|q|q.1.abs_diff(x)>3||q.2.abs_diff(y)>3).map(|q|q.0).fold(-1.,f64::max);
  Some(Hit{x,y,score,margin:score-second,accepted:score>=0.88&&score-second>=0.08})
 }
-fn measure(frame:u64,prior:&ManualKey,from:&[u8],to:&[u8],rgb:&[u8],w:usize,h:usize,memory:&mut [Appearance],global:bool,model:MotionModel)->Result<Option<(ManualKey,ManualEvidence)>>{
- let mut points=vec![];let mut min_margin=1f64;let mut fb=0f64;let mut appearance=1f32;
- for (i,&p) in prior.points.iter().enumerate(){let Some((x,y))=point_pixel(p,w,h)else{return Ok(None)};
- let q=if global{let Some(q)=global_point(from,to,w,h,p)else{return Ok(None)};q}else{let q=locate(from,to,w,h,x,y,5,10)?;if q.accepted{q}else{locate(from,to,w,h,x,y,5,24)?}};
- if !q.accepted{return Ok(None)}
- let back=if global{let Some(q)=global_point(to,from,w,h,[(q.x as f32+0.5)/w as f32,(q.y as f32+0.5)/h as f32])else{return Ok(None)};q}else{locate(to,from,w,h,q.x,q.y,5,24)?};
- let err=(back.x.abs_diff(x)as f64).hypot(back.y.abs_diff(y)as f64);if !back.accepted||err>1.5{return Ok(None)}
- let pt=[(q.x as f32+0.5)/w as f32,(q.y as f32+0.5)/h as f32];let Some(score)=patch(pt,w,h).and_then(|r|memory[i].score(rgb,w,h,r))else{return Ok(None)};
- if score<(if global{0.82}else{0.65}){return Ok(None)}appearance=appearance.min(score);min_margin=min_margin.min(q.margin).min(back.margin);fb=fb.max(err);points.push(pt);
+/// Deterministic exhaustive consensus over <=8 matches (at most 255 subsets).
+/// Inferred points are not measurements and cannot update appearance.
+fn robust_fit(a:&[Point],b:&[Option<Point>],w:usize,h:usize,model:MotionModel)->Option<(MotionFit,Vec<bool>)>{
+ let n=a.len();if n==0||n>8||n!=b.len(){return None}
+ let minimum=match model{MotionModel::Affine=>4,MotionModel::Similarity=>if n==1{1}else{2}};
+ let required=minimum.max((2*n+2)/3);
+ let mut best:Option<(MotionFit,Vec<bool>,usize)>=None;
+ let mut conflict=false;
+ let project=|f:&MotionFit,p:Point|{let x=p[0]as f64*w as f64;let y=p[1]as f64*h as f64;[(f.matrix[0][0]*x+f.matrix[0][1]*y+f.translation[0])/w as f64,(f.matrix[1][0]*x+f.matrix[1][1]*y+f.translation[1])/h as f64]};
+ for mask in 1usize..1usize<<n{
+ if (mask.count_ones()as usize)<minimum||(0..n).any(|i|mask&(1<<i)!=0&&b[i].is_none()){continue}
+ let ids:Vec<_>=(0..n).filter(|i|mask&(1<<i)!=0).collect();
+ let aa:Vec<_>=ids.iter().map(|&i|a[i]).collect();let bb:Vec<_>=ids.iter().map(|&i|b[i].unwrap()).collect();
+ let Some(seed)=geometry(&aa,&bb,w,h,model)else{continue};
+ let support:Vec<_>=(0..n).map(|i|b[i].is_some_and(|p|{let q=project(&seed,a[i]);((q[0]-p[0]as f64)*w as f64).hypot((q[1]-p[1]as f64)*h as f64)<=2.})).collect();
+ let k=support.iter().filter(|v|**v).count();if k<required{continue}
+ let ids:Vec<_>=(0..n).filter(|&i|support[i]).collect();let aa:Vec<_>=ids.iter().map(|&i|a[i]).collect();let bb:Vec<_>=ids.iter().map(|&i|b[i].unwrap()).collect();
+ let Some(fit)=geometry(&aa,&bb,w,h,model)else{continue};
+ // Equally supported but materially different motion must not be resolved by ordering.
+ if let Some((old,_,count))=&best{if k==*count&&a.iter().any(|&p|{let x=project(old,p);let y=project(&fit,p);((x[0]-y[0])*w as f64).hypot((x[1]-y[1])*h as f64)>3.}){conflict=true;}}
+ if best.as_ref().is_none_or(|(old,_,count)|k>*count||k==*count&&fit.rms_px<old.rms_px){if best.as_ref().is_none_or(|(_,_,count)|k>*count){conflict=false}best=Some((fit,support,k));}
  }
- let Some(fit)=geometry(&prior.points,&points,w,h,model)else{return Ok(None)};
- let Some(polygon)=map_polygon(&fit,&prior.polygon,w,h)else{return Ok(None)};
- let cov=fit.residual_covariance_px2;let sigma=[cov[0][0].sqrt()+fb as f32+0.5,cov[1][1].sqrt()+fb as f32+0.5];
- let mut learned=false;if !global&&appearance>=0.90&&min_margin>=0.10&&fb<=1.{for (m,&p) in memory.iter_mut().zip(&points){if let Some(r)=patch(p,w,h){learned|=m.update(rgb,w,h,r)}}}
- Ok(Some((ManualKey{frame,points,polygon},ManualEvidence{frame,state:if global{"recovered"}else{"tracked"},appearance:Some(appearance),min_margin:Some(min_margin),fb_error_px:Some(fb),motion_sigma_px:sigma,residual_covariance_px2:Some(cov),transform:Some(fit),learned})))
+ if conflict{return None}best.map(|(f,m,_)|(f,m))
 }
+/// Different patch supports compensate for small occlusions and texture changes.
+/// A strong ambiguous primary match cannot be bypassed by a smaller window.
+fn local_multiscale(a:&[u8],b:&[u8],w:usize,h:usize,x:usize,y:usize)->Result<Hit>{
+ let mut q=locate(a,b,w,h,x,y,5,10)?;if q.accepted{return Ok(q)}
+ q=locate(a,b,w,h,x,y,5,24)?;if q.accepted||q.score>=0.80{return Ok(q)}
+ for r in [7usize,3]{if x<r||y<r||x>=w.saturating_sub(r)||y>=h.saturating_sub(r){continue}
+ let h0=locate(a,b,w,h,x,y,r,24)?;if h0.accepted&&h0.score>=0.88&&h0.margin>=0.08{return Ok(h0)}
+ }Ok(q)
+}
+fn measure_supported(frame:u64,prior:&ManualKey,from:&[u8],to:&[u8],rgb:&[u8],w:usize,h:usize,memory:&mut [Appearance],global:bool,model:MotionModel,prior_support:&[bool])->Result<Option<(ManualKey,ManualEvidence)>>{
+ let n=prior.points.len();let mut measured=vec![None;n];let mut stats=vec![(0f32,0f64,0f64);n];
+ for (i,&p) in prior.points.iter().enumerate(){if !prior_support.get(i).copied().unwrap_or(false){continue}let Some((x,y))=point_pixel(p,w,h)else{continue};
+ let q=if global{let Some(q)=global_point(from,to,w,h,p)else{continue};q}else{local_multiscale(from,to,w,h,x,y)?};
+ if !q.accepted{continue}
+ let back=if global{let Some(q)=global_point(to,from,w,h,[(q.x as f32+0.5)/w as f32,(q.y as f32+0.5)/h as f32])else{continue};q}else{if q.x<5||q.y<5||q.x>=w.saturating_sub(5)||q.y>=h.saturating_sub(5){continue}local_multiscale(to,from,w,h,q.x,q.y)?};
+ let err=(back.x.abs_diff(x)as f64).hypot(back.y.abs_diff(y)as f64);if !back.accepted||err>1.5{continue}
+ let pt=[(q.x as f32+0.5)/w as f32,(q.y as f32+0.5)/h as f32];let Some(score)=patch(pt,w,h).and_then(|r|memory[i].score(rgb,w,h,r))else{continue};
+ if score<(if global{0.82}else{0.65}){continue}
+ measured[i]=Some(pt);stats[i]=(score,q.margin.min(back.margin),err);
+ }
+ let Some((fit,support))=robust_fit(&prior.points,&measured,w,h,model)else{return Ok(None)};
+ let Some(polygon)=map_polygon(&fit,&prior.polygon,w,h)else{return Ok(None)};
+ let m=fit.matrix;let t=fit.translation;let mut points=Vec::with_capacity(n);
+ let(mut appearance,mut min_margin,mut fb)=(1f32,1f64,0f64);
+ for i in 0..n{if support[i]{points.push(measured[i].unwrap());appearance=appearance.min(stats[i].0);min_margin=min_margin.min(stats[i].1);fb=fb.max(stats[i].2);}else{let p=prior.points[i];let x=p[0]as f64*w as f64;let y=p[1]as f64*h as f64;let q=[((m[0][0]*x+m[0][1]*y+t[0])/w as f64)as f32,((m[1][0]*x+m[1][1]*y+t[1])/h as f64)as f32];if !inside(q){return Ok(None)}points.push(q);}}
+ let cov=fit.residual_covariance_px2;let missing=support.iter().filter(|v|!**v).count();let penalty=missing as f32/n as f32*3.;
+ let sigma=[cov[0][0].sqrt()+fb as f32+0.5+penalty,cov[1][1].sqrt()+fb as f32+0.5+penalty];
+ let mut learned=false;if !global&&missing==0&&appearance>=0.90&&min_margin>=0.10&&fb<=1.{for (m,&p) in memory.iter_mut().zip(&points){if let Some(r)=patch(p,w,h){learned|=m.update(rgb,w,h,r)}}}
+ Ok(Some((ManualKey{frame,points,polygon},ManualEvidence{frame,state:if global{"recovered"}else if missing>0{"partial_support"}else{"tracked"},appearance:Some(appearance),min_margin:Some(min_margin),fb_error_px:Some(fb),motion_sigma_px:sigma,residual_covariance_px2:Some(cov),transform:Some(fit),observed_points:support,learned})))
+}
+#[cfg(test)]
+fn measure(frame:u64,prior:&ManualKey,from:&[u8],to:&[u8],rgb:&[u8],w:usize,h:usize,memory:&mut [Appearance],global:bool,model:MotionModel)->Result<Option<(ManualKey,ManualEvidence)>>{measure_supported(frame,prior,from,to,rgb,w,h,memory,global,model,&vec![true;prior.points.len()])}
 pub fn manual_clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64,cfg:&ManualTrack,assume:bool,cancel:&dyn Fn()->bool)->Result<ManualReport>{
  use douno_core::TrackKind;
  let clip=p.tracks.iter().filter(|t|t.kind==TrackKind::Video).flat_map(|t|&t.clips).find(|c|c.id==id).ok_or("Missing video clip")?;
@@ -126,25 +166,25 @@ pub fn manual_clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64
  // Each user correction starts a new verified appearance interval.
  for (i,seed) in cfg.keys.iter().enumerate(){let a=seed.frame as usize;let b=cfg.keys.get(i+1).map_or(count,|k|k.frame as usize);
  let mut memory=anchor_memory(&frames[a].0,w,h,seed).ok_or("Invalid appearance seed")?;
- keys[a]=Some(seed.clone());evidence[a]=Some(ManualEvidence{frame:seed.frame,state:"manual",appearance:None,min_margin:None,fb_error_px:None,motion_sigma_px:[0.;2],residual_covariance_px2:None,transform:None,learned:false});
+ keys[a]=Some(seed.clone());evidence[a]=Some(ManualEvidence{frame:seed.frame,state:"manual",appearance:None,min_margin:None,fb_error_px:None,motion_sigma_px:[0.;2],residual_covariance_px2:None,transform:None,observed_points:vec![true;n],learned:false});
  let mut last=a;
  for f in a+1..b{if cancel(){return Err("Manual tracking cancelled".into())}
  let prior=keys[last].as_ref().unwrap();let mut found=None;
- if last+1==f{found=measure(f as u64,prior,&frames[last].1,&frames[f].1,&frames[f].0,w,h,&mut memory,false,cfg.model)?;}
- if found.is_none()&&scans<12{scans+=1;found=measure(f as u64,seed,&frames[a].1,&frames[f].1,&frames[f].0,w,h,&mut memory,true,cfg.model)?;}
+ if last+1==f{found=measure_supported(f as u64,prior,&frames[last].1,&frames[f].1,&frames[f].0,w,h,&mut memory,false,cfg.model,&evidence[last].as_ref().unwrap().observed_points)?;}
+ if found.as_ref().is_none_or(|(_,e)|e.observed_points.iter().any(|v|!*v))&&scans<12{scans+=1;let recovered=measure_supported(f as u64,seed,&frames[a].1,&frames[f].1,&frames[f].0,w,h,&mut memory,true,cfg.model,&vec![true;n])?;if let Some((k,e))=recovered{if found.as_ref().is_none_or(|(_,old)|e.observed_points.iter().filter(|v|**v).count()>old.observed_points.iter().filter(|v|**v).count()){found=Some((k,e));}}}
  if let Some((k,e))=found{keys[f]=Some(k);evidence[f]=Some(e);last=f;}
  }
  // Backfill only genuinely observed gaps from the next explicit correction,
  // never interpolate an occlusion. Stop when the first backward check fails.
- if let Some(next)=cfg.keys.get(i+1){let mut reverse=anchor_memory(&frames[b].0,w,h,next).ok_or("Invalid correction seed")?;let mut prior=next.clone();
+ if let Some(next)=cfg.keys.get(i+1){let mut reverse=anchor_memory(&frames[b].0,w,h,next).ok_or("Invalid correction seed")?;let mut prior=next.clone();let mut support=vec![true;n];
  for f in (a+1..b).rev(){if cancel(){return Err("Manual tracking cancelled".into())}
- let Some((k,mut e))=measure(f as u64,&prior,&frames[f+1].1,&frames[f].1,&frames[f].0,w,h,&mut reverse,false,cfg.model)?else{break};
+ let Some((k,mut e))=measure_supported(f as u64,&prior,&frames[f+1].1,&frames[f].1,&frames[f].0,w,h,&mut reverse,false,cfg.model,&support)?else{break};
  if let Some(forward)=&keys[f]{
  let disagreement=forward.points.iter().zip(&k.points).chain(forward.polygon.iter().zip(&k.polygon)).map(|(p,q)|((p[0]-q[0])*w as f32).hypot((p[1]-q[1])*h as f32)).fold(0.,f32::max);
  if disagreement>3.{keys[f]=None;e.state="correction_conflict";e.learned=false;evidence[f]=Some(e);}else{if let Some(ev)=&mut evidence[f]{ev.state="bidirectional";}}
  break
  }
- e.state="backward";keys[f]=Some(k.clone());evidence[f]=Some(e);prior=k;}
+ e.state="backward";support=e.observed_points.clone();keys[f]=Some(k.clone());evidence[f]=Some(e);prior=k;}
  }
  }
  if douno_media_io::hash(&asset.path)?!=asset.id{return Err("Tracked source changed".into())}
@@ -153,7 +193,7 @@ pub fn manual_clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64
  // Partial reports expose observations, but the roto is only the contiguous prefix.
  let roto=crate::vfx::Roto{keys:points.iter().take_while(|k|stopped_at.is_none_or(|f|k.frame<f)).map(|k|crate::vfx::RotoKey{frame:k.frame,points:k.polygon.clone()}).collect(),feather:cfg.feather,invert:false};
  if !roto.valid(){return Err("Invalid generated mask".into())}
- let evidence=evidence.into_iter().enumerate().map(|(f,e)|e.unwrap_or(ManualEvidence{frame:f as u64,state:"unresolved",appearance:None,min_margin:None,fb_error_px:None,motion_sigma_px:[w as f32,h as f32],residual_covariance_px2:None,transform:None,learned:false})).collect();
+ let evidence=evidence.into_iter().enumerate().map(|(f,e)|e.unwrap_or(ManualEvidence{frame:f as u64,state:"unresolved",appearance:None,min_margin:None,fb_error_px:None,motion_sigma_px:[w as f32,h as f32],residual_covariance_px2:None,transform:None,observed_points:vec![false;n],learned:false})).collect();
  Ok(ManualReport{roto,points,complete,stopped_at,decoder_opens:opens,evidence})
 }
 #[cfg(test)]mod manual_tests{use super::*;
@@ -167,4 +207,8 @@ pub fn manual_clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64
  fn scene(xs:&[usize])->Vec<u8>{let mut a=vec![20;96*64*3];for &x in xs{for j in 0..11{for i in 0..11{let v=((i*67+j*103+i*j*29)%220+25)as u8;let k=((20+j)*96+x+i)*3;a[k..k+3].fill(v);}}}a}
  #[test]fn unexpected_reappearance_and_duplicate(){let a=scene(&[10]);let b=scene(&[70]);let d=scene(&[10,70]);let p=[15.5/96.,25.5/64.];let ga=gray(&a);let gb=gray(&b);let gd=gray(&d);let q=global_point(&ga,&gb,96,64,p).unwrap();assert!(q.accepted);assert_eq!((q.x,q.y),(75,25));assert!(!global_point(&ga,&gd,96,64,p).unwrap().accepted);
  let key=ManualKey{frame:0,points:vec![p],polygon:vec![[10./96.,20./64.],[21./96.,20./64.],[21./96.,31./64.],[10./96.,31./64.]]};let mut mem=anchor_memory(&a,96,64,&key).unwrap();let (k,e)=measure(7,&key,&ga,&gb,&b,96,64,&mut mem,true,MotionModel::Similarity).unwrap().unwrap();assert_eq!(e.state,"recovered");assert!(!e.learned);assert!((k.polygon[0][0]-70./96.).abs()<1e-5);assert!(measure(8,&key,&ga,&gd,&d,96,64,&mut mem,true,MotionModel::Similarity).unwrap().is_none());}
+}
+
+#[cfg(test)]mod robust_tests{use super::*;
+ #[test]fn missing_and_outlier(){let a=[[0.2,0.2],[0.6,0.2],[0.2,0.6],[0.6,0.6],[0.4,0.3],[0.4,0.7]];let mut b=a.map(|p|Some([p[0]+0.1,p[1]+0.05]));b[1]=None;b[4]=Some([0.8,0.8]);let(f,m)=robust_fit(&a,&b,100,100,MotionModel::Similarity).unwrap();assert_eq!(m,vec![true,false,true,true,false,true]);assert!((f.translation[0]-10.).abs()<1e-4);assert!((f.translation[1]-5.).abs()<1e-4);b[2]=None;assert!(robust_fit(&a,&b,100,100,MotionModel::Similarity).is_none());}
 }
