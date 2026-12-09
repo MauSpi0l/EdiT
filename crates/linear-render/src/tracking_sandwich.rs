@@ -151,6 +151,16 @@ fn anchored(q:&m::Request,base:&[Row])->Profile{
  audit.ms=elapsed(start);Profile{frames:rows,audit}
 }
 pub fn run_t08_anchored(q:&m::Request)->Result<Profile,String>{let(base,ms)=baseline_policy(q,m::Policy::Cooperate)?;let mut p=anchored(q,&base);p.audit.ms+=ms;verify(q,&p)?;Ok(p)}
+pub fn run_t10(q:&m::Request)->Result<Report,String>{
+ let(base,baseline_ms)=baseline(q)?;
+ let(coop,cm)=baseline_policy(q,m::Policy::Cooperate)?;
+ let(protected,pm)=baseline_policy(q,m::Policy::Protected)?;
+ let(direction,dm)=baseline_policy(q,m::Policy::Direction)?;
+ let mut a=anchored(q,&direction);a.audit.ms+=dm;
+ let profiles=BTreeMap::from([("baseline",Profile{frames:base,audit:Audit{ms:baseline_ms,..Audit::default()}}),("cooperative",Profile{frames:coop,audit:Audit{ms:cm,..Audit::default()}}),("protected",Profile{frames:protected,audit:Audit{ms:pm,..Audit::default()}}),("direction",Profile{frames:direction,audit:Audit{ms:dm,..Audit::default()}}),("anchored",a)]);
+ for p in profiles.values(){verify(q,p)?;}
+ Ok(Report{source_sha256:q.source_sha256.clone(),profiles,baseline_ms,applied:false,scope:"T10 fixed association ablation; no promotion"})
+}
 pub fn run_t08(q:&m::Request)->Result<Report,String>{
  let(base,baseline_ms)=baseline(q)?;
  let(capacity,cap_ms)=baseline_policy(q,m::Policy::Capacity)?;
