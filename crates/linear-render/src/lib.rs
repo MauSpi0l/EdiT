@@ -19,6 +19,7 @@ pub mod graph;
 pub mod enhance;
 pub mod tracking;
 pub mod object_tracking;
+pub mod multi_tracking;
 pub mod mastering;
 pub mod hdr;
 pub mod interactive;
