@@ -22,7 +22,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install -r providers/spatial/requirements-opencv.txt pillow==11.2.1
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt pillow==11.2.1 scikit-image==0.25.2
       - run: python providers/spatial/semantic_r14_test.py
       - run: rustup toolchain install 1.85.0 --profile minimal
       - run: cargo +1.85.0 build --locked --release -p douno-studio
@@ -35,6 +35,15 @@ jobs:
           curl --fail --location --max-time 240 -o PennFudanPed.zip https://www.cis.upenn.edu/~jshi/ped_html/PennFudanPed.zip
           sha256sum PennFudanPed.zip > dataset-sha256.txt
           unzip -q PennFudanPed.zip
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Same decoded editorial corpus
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          DATA=$(python -c 'import skimage.data; from pathlib import Path; print(Path(skimage.data.__file__).parent)')
+          python providers/spatial/benchmark.py "$DATA" provider-report.json --media annotated-media
+          python crates/studio-runtime/tests/composition_benchmark.py target/release/douno-studio annotated-media/manifest.json sandwich-report.json --sandwich
+          python providers/spatial/semantic_free_bench.py annotated-media/manifest.json sandwich-report.json model.onnx "$(cut -d' ' -f1 model-sha256.txt)" "$VARIANT" editorial-report.json
       - name: Independent paired semantic comparison
         env:
           VARIANT: ${{ matrix.variant }}
@@ -45,6 +54,8 @@ jobs:
           name: semantic-${{ matrix.variant }}
           path: |
             semantic-report.json
+            editorial-report.json
+            sandwich-report.json
             model-sha256.txt
             dataset-sha256.txt
           if-no-files-found: warn
