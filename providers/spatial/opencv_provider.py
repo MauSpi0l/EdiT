@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 import cv2 as cv
 import numpy as np
+from features import classify, evaluate_pair
 
 cv.setNumThreads(1)
 cv.setRNGSeed(7)
@@ -75,14 +76,20 @@ def self_test():
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
-    p.add_argument("mode",choices=["self-test","composition","track"])
-    p.add_argument("--a",type=Path);p.add_argument("--b",type=Path);p.add_argument("--points",type=Path);p.add_argument("--output",type=Path)
+    p.add_argument("mode",choices=["self-test","composition","track","atlas","recover"])
+    p.add_argument("--anchor",type=Path);p.add_argument("--a",type=Path);p.add_argument("--b",type=Path);p.add_argument("--points",type=Path);p.add_argument("--output",type=Path)
     args=p.parse_args()
     if args.mode=="self-test": result=self_test()
     else:
         a,ha=read_ppm(args.a)
         result={"schema":1,"provider":"opencv","opencv":cv.__version__,"input_a_sha256":ha,"grid":[a.shape[1],a.shape[0]],"coordinates":"input raster, not inferred source mapping","applied":False}
         if args.mode=="composition": result.update(contours(a))
+        elif args.mode=="atlas": result.update(classify(a))
+        elif args.mode=="recover":
+            b,hb=read_ppm(args.b);anchor,hc=read_ppm(args.anchor)
+            if args.points.stat().st_size>8192: raise ValueError("Recovery configuration budget")
+            config=json.loads(args.points.read_text(encoding="utf-8"))
+            result.update(input_b_sha256=hb,anchor_sha256=hc,**evaluate_pair(a,b,anchor,config["polygon"],config["points"],config.get("prediction")))
         else:
             b,hb=read_ppm(args.b)
             if args.points.stat().st_size>4096: raise ValueError("Point file budget")
