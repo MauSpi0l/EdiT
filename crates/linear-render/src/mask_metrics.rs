@@ -24,7 +24,7 @@ pub fn evaluate(q:&Request)->Result<Metrics,String>{
  if let Some(rs)=&item.mask_runs{budget+=rs.len();if budget>2_000_000{return Err("mask metric interval budget".into())}
  let size=area(rs,n)?;if !reference||item.state=="semantic_anchor"{out.insert(item.id,(rs.as_slice(),size));}}
  }}
- refs+=truth.len();extra+=got.keys().filter(|k|!truth.contains_key(k)).count();
+ refs+=truth.len();extra+=got.keys().filter(|k|!truth.contains_key(*k)).count();
  for(id,(a,x))in truth{if let Some(&(b,y))=got.get(&id){let i=intersect(a,b);let u=x+y-i;returned+=1;pixels+=u as u64;sum+=i as f64/u as f64;
  // Rational comparison with 49/50: no float rounding at boundary.
  at98+=usize::from(50*i>=49*u);
