@@ -44,7 +44,7 @@ def main():
         if len(raw)>4*1024*1024 or hashlib.sha256(raw).hexdigest()!=a.report_sha:raise ValueError('report identity')
         report=json.loads(raw);gate=qualification(report)
         if not gate['eligible']:raise ValueError('positive profile not eligible: '+','.join(gate['reasons']))
-        m=load_model(a.report,a.report_sha,gate['profile'])
+        m=load_model(a.report,a.report_sha,gate['profile']);m['recover_raw']=gate['variant']=='positive_recovery'
     intent={'class_id':a.class_id} if a.class_id is not None else None
     if a.frames is not None:
         if a.exe is None:raise ValueError('native exe required')
