@@ -78,6 +78,14 @@ impl Anchor{
  }}
  Ok(Self{w,h,gray:a.to_vec(),mask:mask.to_vec(),points,original})
  }
+ pub fn propagate_adaptive(&self,b:&[u8],radius:usize)->Result<(Surface,&'static str),String>{
+ let mut s=self.propagate(b,radius)?;
+ if s.points.len()>=6&&s.points.len()*100>=s.selected*50{
+ if let Some(d)=crate::surface_deform::recover(&self.mask,self.w,self.h,&s.points,s.transform){
+ s.mask=Some(d.mask);s.state="deformable_estimate";s.inliers=s.points.len();return Ok((s,d.model))
+ }}
+ Ok((s,"similarity"))
+ }
  pub fn propagate(&self,b:&[u8],radius:usize)->Result<Surface,String>{
  let(w,h)=(self.w,self.h);let(a,mask)=(self.gray.as_slice(),self.mask.as_slice());let original=self.original;
  if !valid(w,h,b)||!(1..=12).contains(&radius){return Err("surface contract".into())}
