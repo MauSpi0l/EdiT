@@ -2,7 +2,7 @@ name: T08 temporal evidence cooperation
 on:
   push:
     branches: ['feature/pr014-tracking-t08-cooperation']
-    paths: ['crates/linear-render/src/tracking_sandwich.rs','crates/linear-render/src/multi_tracking.rs','crates/linear-render/src/tracking_spatial.rs','providers/tracking/spatial_t08_bench.py','crates/linear-render/src/lib.rs','crates/studio-runtime/src/main.rs','providers/tracking/mot_t08_bench.py','.github/workflows/tracking-t08.yml']
+    paths: ['crates/linear-render/src/tracking_sandwich.rs','crates/linear-render/src/multi_tracking.rs','crates/linear-render/src/mot_metrics.rs','crates/linear-render/src/tracking_spatial.rs','providers/tracking/spatial_t08_bench.py','crates/linear-render/src/lib.rs','crates/studio-runtime/src/main.rs','providers/tracking/mot_t08_bench.py','.github/workflows/tracking-t08.yml']
   workflow_dispatch:
 permissions:
   contents: read
