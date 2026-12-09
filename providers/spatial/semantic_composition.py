@@ -16,8 +16,9 @@ def read_ppm(data,low_only=False):
     w,h=map(int,p[1].split())
     if not (16 if low_only else 32)<=min(w,h) or max(w,h)>(192 if low_only else 384) or len(p[3])!=w*h*3 or (not low_only and (w%2 or h%2)):raise ValueError('grid')
     return np.frombuffer(p[3],np.uint8).reshape(h,w,3)
-def run(exe,paths,detector=None,target=None,checkpoint=None,model=None,low_only=False):
+def run(exe,paths,detector=None,target=None,checkpoint=None,model=None,low_only=False,detector_high=False):
     if not 1<=len(paths)<=24:raise ValueError('frame budget')
+    if low_only and detector_high:raise ValueError('no genuine high raster')
     verifier=TemporalVerifier();rows=[];memo={}
     inputs=[]
     for p in paths:
@@ -44,8 +45,9 @@ def run(exe,paths,detector=None,target=None,checkpoint=None,model=None,low_only=
                 n=json.loads(subprocess.run([str(exe),'region-rank-sandwich-ppm',str(p)],capture_output=True,text=True,check=True,timeout=60).stdout)
                 if n['input_a_sha256']!=hashlib.sha256(raw).hexdigest():raise ValueError('native raster mismatch')
                 classic=primary(low)['proposals']
-                d=detector.detect(low,digest) if detector else None
-                if d:check(d,digest,[w,h])
+                det_rgb,det_sha=(high,high_digest) if detector_high else (low,digest)
+                d=detector.detect(det_rgb,det_sha) if detector else None
+                if d:check(d,det_sha,[det_rgb.shape[1],det_rgb.shape[0]])
                 selection=choose(n['sandwich'],classic,d['regions'] if d else None,target,small_regions(low))
                 masks=segment(low,selection,checkpoint,model) if model else None
                 layers=dict(native=n['sandwich'],classical=classic,semantic=d,selection=selection,segmentation=masks)
@@ -60,7 +62,7 @@ def run(exe,paths,detector=None,target=None,checkpoint=None,model=None,low_only=
             rows.append(dict(frame=frame,pixel_sha256=digest,high_pixel_sha256=high_digest,grid=[w,h],exact_cache_hit=hit,temporal=temporal,primary_evidence=dict(intent_satisfied=matched,mask_supported=masked,temporal_supported=temporal['stable'],all_three=verified),**layers))
     return dict(schema=1,provider='semantic_sandwich_r14',target_class=target,stream_sha256=stream,frames=rows,applied=False,scope='ordered still rasters, not media PTS certificate; high raster used by native selective refinement' if not low_only else 'low-only input; no source-resolution detail reconstructed')
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--exe',type=Path,required=True);p.add_argument('--model',type=Path);p.add_argument('--model-sha');p.add_argument('--variant',choices=['nano','tiny'],default='nano');p.add_argument('--target-class',type=int);p.add_argument('--sam',type=Path);p.add_argument('--sam-sha');p.add_argument('--low-only',action='store_true');p.add_argument('--output',type=Path,required=True);p.add_argument('frames',type=Path,nargs='+');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--exe',type=Path,required=True);p.add_argument('--model',type=Path);p.add_argument('--model-sha');p.add_argument('--variant',choices=['nano','tiny'],default='nano');p.add_argument('--target-class',type=int);p.add_argument('--sam',type=Path);p.add_argument('--sam-sha');p.add_argument('--low-only',action='store_true');p.add_argument('--detector-high',action='store_true');p.add_argument('--output',type=Path,required=True);p.add_argument('frames',type=Path,nargs='+');a=p.parse_args()
     if bool(a.model)!=bool(a.model_sha) or bool(a.sam)!=bool(a.sam_sha):raise ValueError('model hash required')
     detector=Detector(a.model,a.model_sha,a.variant) if a.model else None
     model=None
@@ -68,5 +70,5 @@ if __name__=='__main__':
         if sha(a.sam)!=a.sam_sha:raise ValueError('SAM identity')
         from learned_provider import sam_model
         model=sam_model(a.sam)
-    r=run(a.exe.resolve(),a.frames,detector,a.target_class,a.sam,model,a.low_only)
+    r=run(a.exe.resolve(),a.frames,detector,a.target_class,a.sam,model,a.low_only,a.detector_high)
     with a.output.open('x',encoding='utf8') as f:json.dump(r,f,indent=2,allow_nan=False)
