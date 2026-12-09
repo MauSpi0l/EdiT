@@ -10,6 +10,7 @@ pub fn read(j:&Path,frame:u64,out:&Path,r:&Runner)->Result<Value>{
  let rgb=lines.next().ok_or("Missing pixels")?;let(w,h)=(dims[0],dims[1]);if rgb.len()!=w*h*3{return Err(err("Scope RGB length"))}
  let signal=fc::Signal::from_fn(w,h,|x,y|{let k=(y*w+x)*3;std::array::from_fn(|i|rgb[k+i]as f32/255.)});
  let stats=fc::summary::channel_stats(&signal,fc::Matrix::Bt709).ok_or("Empty scope")?;
- let value=json!({"revision":receipt["revision"],"document_sha256":receipt["document_sha256"],"frame":frame,"grid":[w,h],"channels":stats,"scope":"FilmCraft scope statistics of SDR composed proof, BT.709 coefficients; not calibrated HDR nits"});
+ let params=fc::Params::default();let histogram=fc::histogram(&signal,&params);let waveform=fc::waveform(&signal,fc::WaveformType::Luma,&params);let vectorscope=fc::vectorscope_yuv(&signal,&params);
+ let value=json!({"revision":receipt["revision"],"document_sha256":receipt["document_sha256"],"frame":frame,"grid":[w,h],"channels":stats,"histogram":histogram,"waveform":waveform,"vectorscope":vectorscope,"scope":"FilmCraft scope statistics of SDR composed proof, BT.709 coefficients; not calibrated HDR nits"});
  save_new(out,&value)?;Ok(value)
 }
