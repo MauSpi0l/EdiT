@@ -11,17 +11,17 @@ from learned_provider import sam_model
 from intent_resolution import resolve
 from positive_evidence_r20 import collect,fit,evidence,PROFILES,FEATURES
 from semantic_masks_r19 import verify_masked
-from mask_errors_r18 import assign
+from mask_errors_r18 import assign,prompt_oracle
 from mask_cooperation_r18 import mask_iou
 from small_regions import iou
 
-def measure(truth,qs):
-    a=assign(truth,[q['mask'] for q in qs],mask_iou)
+def measure(truth,qs,threshold=.5):
+    a=assign(truth,[q['mask'] for q in qs],mask_iou,threshold)
     return len(a),len(qs)-len(a),len(truth)-len(a)
 def metrics(tp,fp,fn):
     return dict(tp=int(tp),fp=int(fp),fn=int(fn),precision=tp/max(1,tp+fp),recall=tp/max(1,tp+fn),f1=2*tp/max(1,2*tp+fp+fn))
-def aggregate(rows,fn):
-    return metrics(*np.sum([measure(r['truth'],fn(r)) for r in rows],axis=0).tolist())
+def aggregate(rows,fn,threshold=.5):
+    return metrics(*np.sum([measure(r['truth'],fn(r),threshold) for r in rows],axis=0).tolist())
 def split_paths(root):
     paths=sorted((root/'PNGImages').glob('*.png'));splits={}
     for name in ('fit','calibration','historical_additional','r19_holdout','new_holdout'):
@@ -40,7 +40,7 @@ def run(root,det,model):
             low=cv.resize(rgb,(rw,rh),interpolation=cv.INTER_AREA)
             high=cv.resize(rgb,(min(w,rw*2),min(h,rh*2)),interpolation=cv.INTER_AREA)
             d=det.detect(low);q=resolve([],[],d['regions'],intent={'class_id':0})
-            candidates,stats=collect(low,high,q,d['regions'],det,model,0)
+            raw=[];candidates,stats=collect(low,high,q,d['regions'],det,model,0,audit_pool=raw)
             base=[p for p in candidates if p['source']=='low']
             union,union_ms=verify_masked(low,base,det,0)
             for p,e in zip(base,union):
@@ -52,7 +52,7 @@ def run(root,det,model):
                 if v==0:continue
                 m=np.uint8(label==v);x,y,bw,bh=cv.boundingRect(m)
                 boxes.append([x/w,y/h,bw/w,bh/h]);truth.append(cv.resize(m,(rw,rh),interpolation=cv.INTER_NEAREST)>0)
-            rows.append(dict(image=path.name,pixel_sha256=d['pixel_sha256'],annotation_sha256=sha(root/'PedMasks'/(path.stem+'_mask.png')),truth=truth,box_tp=len(assign(boxes,[p['bbox'] for p in q['regions']],iou)),candidates=candidates,stats=stats,baseline_union_ms=union_ms,detector_ms=d['ms']))
+            rows.append(dict(image=path.name,pixel_sha256=d['pixel_sha256'],annotation_sha256=sha(root/'PedMasks'/(path.stem+'_mask.png')),truth=truth,box_tp=len(assign(boxes,[p['bbox'] for p in q['regions']],iou)),high_box_tp=len(assign(boxes,stats['prompt_boxes'],iou)),low_raw_oracle=prompt_oracle(truth,raw[:stats['low_prompts']],True),high_raw_oracle=prompt_oracle(truth,raw,True),candidates=candidates,stats=stats,baseline_union_ms=union_ms,detector_ms=d['ms']))
         groups[name]=rows
     # Model fit uses only the first 12 images. Candidate labels are max mask
     # IoU >=.5; final evaluation uses one-to-one assignment, not these labels.
@@ -84,14 +84,17 @@ def run(root,det,model):
             v[p]=aggregate(rr,lambda r:[q for q in pool(r,m['route']) if evidence(m,vector(q,m['route']))>=m['threshold']])
         v['timing']={k:sum(r['stats'][k] for r in rr) for k in ('embedding_ms','multi_ms','retry_ms','high_ms','union_ms','extra_prompts','total_ms','retry_calls')}
         v['timing']['baseline_union_ms']=sum(r['baseline_union_ms'] for r in rr)
-        v['box_tp']=sum(r['box_tp'] for r in rr);results[name]=v
+        for k in ('box_tp','high_box_tp','low_raw_oracle','high_raw_oracle'):v[k]=sum(r[k] for r in rr)
+        v['iou75']={'r19_lazy':aggregate(rr,base,.75),'r19_masked':aggregate(rr,r19,.75),'high_unfiltered':aggregate(rr,lambda r:r['candidates'],.75)}
+        for p,m in models.items():v['iou75'][p]=aggregate(rr,lambda r:[q for q in pool(r,m['route']) if evidence(m,vector(q,m['route']))>=m['threshold']],.75)
+        results[name]=v
     # Candidate-level audit retained without distributing dataset images.
     audit=[]
     for name,rr in groups.items():
         for r in rr:
             m=models[chosen];qs=pool(r,m['route']);accepted=[p for p in qs if evidence(m,vector(p,m['route']))>=m['threshold']]
             hit=set(assign(r['truth'],[p['mask'] for p in accepted],mask_iou).values())
-            audit.append(dict(split=name,image=r['image'],pixel_sha256=r['pixel_sha256'],annotation_sha256=r['annotation_sha256'],objects=len(r['truth']),candidates=[dict(source=p['source'],prompt=p['prompt'],features=vector(p,m['route']),score=evidence(m,vector(p,m['route'])),max_iou=max((mask_iou(p['mask'],q) for q in r['truth']),default=0.)) for p in qs],metrics=metrics(*measure(r['truth'],accepted)),matched=len(hit),stats=r['stats']))
+            audit.append(dict(split=name,image=r['image'],pixel_sha256=r['pixel_sha256'],annotation_sha256=r['annotation_sha256'],objects=len(r['truth']),box_tp=r['box_tp'],high_box_tp=r['high_box_tp'],low_raw_oracle=r['low_raw_oracle'],high_raw_oracle=r['high_raw_oracle'],candidates=[dict(source=p['source'],prompt=p['prompt'],features=vector(p,m['route']),score=evidence(m,vector(p,m['route'])),max_iou=max((mask_iou(p['mask'],q) for q in r['truth']),default=0.)) for p in qs],metrics=metrics(*measure(r['truth'],accepted)),matched=len(hit),stats=r['stats']))
     return dict(scope='60 disjoint photos from same dataset, fit/calibration 24, three fixed evaluation groups 36; no general-video or calibrated probability claim',chosen=chosen,models=models,results=results,features=list(FEATURES),rows=audit)
 if __name__=='__main__':
     root,nano,nh,checkpoint,ch,out=sys.argv[1:7]
