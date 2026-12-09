@@ -33,6 +33,29 @@ pub fn prepare(rgb:&[u8],w:usize,h:usize,out:&mut[f32])->Result<f64,&'static str
  let i=y*SIDE+x;b[i]=sample(2);g[i]=sample(1);red[i]=sample(0);
  }}Ok(r)
 }
+/// T05 staged fixed-point interpolation. Match legacy u8 resize's
+/// two-stage truncation on the verified CPU path; do not assume parity
+/// across other OpenCV versions or hardware. T04 prepare remains intact.
+pub fn prepare_staged(rgb:&[u8],w:usize,h:usize,out:&mut[f32])->Result<f64,&'static str>{
+ if !dims(w,h)||rgb.len()!=w*h*3||out.len()!=TENSOR{return Err("shape")}
+ let r=ratio(w,h);let nw=((w as f64*r)as usize).max(1);let nh=((h as f64*r)as usize).max(1);
+ if nw>SIDE||nh>SIDE{return Err("letterbox")}
+ let axis2=|s:usize,d:usize|->Vec<(usize,usize,u32,u32)>{
+ (0..d).map(|i|{let p=((i as f64+0.5)*s as f64/d as f64-0.5)as f32;let j=p.floor()as isize;let f=p-j as f32;
+ (j.clamp(0,s as isize-1)as usize,(j+1).clamp(0,s as isize-1)as usize,((1.-f)*2048.).round_ties_even()as u32,(f*2048.).round_ties_even()as u32)}).collect()};
+ let xs=axis2(w,nw);let ys=axis2(h,nh);
+ let (b,rest)=out.split_at_mut(PLANE);let(g,red)=rest.split_at_mut(PLANE);
+ for plane in [&mut *b,&mut *g,&mut *red]{plane[nh*SIDE..].fill(114.);for row in plane[..nh*SIDE].chunks_exact_mut(SIDE){row[nw..].fill(114.);}}
+ let(mut a,mut c)=(vec![[0u32;3];nw],vec![[0u32;3];nw]);let(mut ia,mut ic)=(usize::MAX,usize::MAX);
+ let horizontal=|row:usize,dst:&mut[[u32;3]]|{for(x,&(l,h,al,ah))in xs.iter().enumerate(){let p=(row*w+l)*3;let q=(row*w+h)*3;
+ for k in 0..3{dst[x][k]=(rgb[p+k]as u32*al+rgb[q+k]as u32*ah)>>4;}}};
+ for(y,&(y0,y1,bl,bh))in ys.iter().enumerate(){
+ if ia!=y0{if ic==y0{std::mem::swap(&mut a,&mut c);std::mem::swap(&mut ia,&mut ic)}else{horizontal(y0,&mut a);ia=y0;}}
+ if ic!=y1{if ia==y1{c.copy_from_slice(&a)}else{horizontal(y1,&mut c)}ic=y1;}
+ for x in 0..nw{let calc=|k:usize|((((a[x][k]*bl)>>16)+((c[x][k]*bh)>>16)+2)>>2)as f32;let i=y*SIDE+x;
+ b[i]=calc(2);g[i]=calc(1);red[i]=calc(0);}
+ }Ok(r)
+}
 #[derive(Clone,Copy,Debug)]
 pub struct Candidate{pub bbox:[f64;4],pub class_id:usize,pub confidence:f64}
 fn iou(a:[f64;4],b:[f64;4])->f64{
@@ -83,6 +106,11 @@ pub fn decode(raw:&[f32],w:usize,h:usize,r:f64,threshold:f64)->Result<Vec<Candid
 // lengths for duration of call. No raw pointers retained. Status negative on
 // invalid inputs. Only trusted in-process callers, not a sandbox boundary.
 #[no_mangle]pub extern "C" fn edit_detector_abi()->u32{2}
+#[no_mangle]pub unsafe extern "C" fn edit_prepare_staged(rgb:*const u8,len:usize,w:usize,h:usize,out:*mut f32,n:usize)->i32{
+ if !dims(w,h)||len!=w*h*3||n!=TENSOR||rgb.is_null()||out.is_null()||(out as usize)%4!=0{return -1}
+ let a=unsafe{std::slice::from_raw_parts(rgb,len)};let b=unsafe{std::slice::from_raw_parts_mut(out,n)};
+ if prepare_staged(a,w,h,b).is_ok(){0}else{-2}
+}
 #[no_mangle]pub unsafe extern "C" fn edit_pack(bgr:*const u8,len:usize,w:usize,h:usize,out:*mut f32,n:usize)->i32{
  if w==0||h==0||w>SIDE||h>SIDE||len!=w*h*3||n!=TENSOR||bgr.is_null()||out.is_null()||(out as usize)%4!=0{return -1}
  let a=unsafe{std::slice::from_raw_parts(bgr,len)};let b=unsafe{std::slice::from_raw_parts_mut(out,n)};
@@ -106,5 +134,6 @@ pub fn decode(raw:&[f32],w:usize,h:usize,r:f64,threshold:f64)->Result<Vec<Candid
  let q=decode(&a,192,144,ratio(192,144),0.1).unwrap();assert_eq!(q.len(),1);assert_eq!(q[0].class_id,0);assert!((q[0].confidence-0.72).abs()<1e-6);
  a[HEAD-1]=f32::NAN;assert!(decode(&a,192,144,ratio(192,144),0.1).is_err());}
  #[test]fn probability_simd_matches_scalar(){let mut a=vec![0.5;81];for i in 0..81{for v in [f32::NAN,f32::INFINITY,f32::NEG_INFINITY,-0.001,-0.,0.,1.,1.00001,f32::from_bits(1.00001f32.to_bits()-1)]{a[i]=v;assert_eq!(valid_probabilities(&a),valid_probabilities_scalar(&a));a[i]=0.5}}}
+ #[test]fn staged_constant_and_padding(){let mut x=vec![f32::NAN;TENSOR];prepare_staged(&[17,91,223].repeat(192*144),192,144,&mut x).unwrap();assert_eq!([x[0],x[PLANE],x[2*PLANE]],[223.,91.,17.]);assert_eq!(x[PLANE-1],114.);assert!(x.iter().all(|v|v.is_finite()));}
  #[test]fn grid_boundaries(){assert_eq!(grid(2703),(51.,51.,8.));assert_eq!(grid(2704),(0.,0.,16.));assert_eq!(grid(3380),(0.,0.,32.));assert_eq!(grid(3548),(12.,12.,32.));}
 }
