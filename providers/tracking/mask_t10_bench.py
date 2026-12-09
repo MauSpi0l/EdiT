@@ -6,7 +6,7 @@ import argparse,json,subprocess,tempfile,time
 from pathlib import Path
 import numpy as np
 from mask_t09_bench import (digest,Replay,bind_candidates,execute,load,OrtDetector,appearance,regional,process,sam_model,sha)
-def native(exe,identity,planes,rows,provider,root,tag):
+def native(exe,identity,planes,rows,provider,root,tag,exact_reuse=False):
     h,w=planes[0][1].shape[:2];q=root/(tag+'.json');p=root/(tag+'.rgb');o=root/(tag+'-out.json')
     frames=[];lookup={}
     with p.open('wb') as f:
@@ -14,7 +14,7 @@ def native(exe,identity,planes,rows,provider,root,tag):
             if digest(rgb)!=meta['analysis_raster_sha256'] or rgb.shape!=(h,w,3):raise ValueError('raster')
             f.write(rgb.tobytes());lookup[meta['frame']]=i
             frames.append(dict(frame=meta['frame'],pixel_sha256=digest(rgb),proposals=[v['bbox'] for v in meta.get('ranked_regions',[])][:32]))
-    q.write_text(json.dumps(dict(tracking=dict(source_sha256=identity,frames=rows,directional=True,multidirectional=True),width=w,height=h,frames=frames),allow_nan=False))
+    q.write_text(json.dumps(dict(tracking=dict(source_sha256=identity,frames=rows,directional=True,multidirectional=True),width=w,height=h,frames=frames,exact_reuse=exact_reuse),allow_nan=False))
     t=time.perf_counter()
     with subprocess.Popen([exe,'multi-track-adaptive-masks',str(q),str(p),str(o)],stdin=subprocess.PIPE,stdout=subprocess.PIPE) as child:
         seen=set()
