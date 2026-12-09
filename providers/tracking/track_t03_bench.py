@@ -78,7 +78,7 @@ def agreement(ref,test,threshold=.50):
     for a,b in zip(ref,test):
         assert a['frame']==b['frame']
         # High confidence reference only; weak observations reported separately.
-        x=[q for q in a['detections'] if q['confidence']>=threshold];y=[q for q in b['detections'] if q['confidence']>=.50]
+        x=[q for q in a['detections'] if q['confidence']>=threshold];y=[q for q in b['detections'] if q['confidence']>=threshold]
         m=greedy_pairs(x,y);total+=len(x);emitted+=len(y);matched+=len(m);overlaps.extend(v for v,_,_ in m)
     return dict(reference=total,emitted=emitted,matched=matched,reference_recall=matched/max(1,total),reference_precision=matched/max(1,emitted),mean_iou=float(np.mean(overlaps)) if overlaps else 0.)
 def run(exe,source,model,digest,count):
