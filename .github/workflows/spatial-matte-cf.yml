@@ -19,9 +19,13 @@ jobs:
       - run: rustup toolchain install 1.85.0 --profile minimal
       - run: cargo +1.85.0 build --locked -p douno-studio
       - run: python providers/spatial/matte_cf_compare.py target/debug/douno-studio matte-cf-report.json
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: python providers/spatial/matte_cf_compare.py target/release/douno-studio matte-cf-release-report.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: matte-cf-comparison
-          path: matte-cf-report.json
+          path: |
+            matte-cf-report.json
+            matte-cf-release-report.json
           if-no-files-found: warn

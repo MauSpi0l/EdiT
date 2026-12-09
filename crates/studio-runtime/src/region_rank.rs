@@ -4,13 +4,13 @@ use serde::Serialize;
 #[derive(Clone,Debug,Serialize)]
 pub struct Candidate{pub bbox:[f32;4],pub score:f32,pub scale_support:usize,pub contrast:f32,pub source:&'static str,pub geometry:Option<RegionGeometry>}
 #[derive(Clone,Debug,Serialize)]
-pub struct RegionGeometry{pub support_pixels:usize,pub area_fraction:f64,pub box_fill:f64,pub centroid:[f64;2],pub covariance_px:[[f64;2];2],pub axis_deg:Option<f64>,pub ellipse_area_fraction:f64,pub ellipse_support_ratio:f64,pub perimeter_px:usize,pub frame_contact:bool,pub mean_oklab:[f64;3],pub hue_hist:[f64;12],pub achromatic_fraction:f64}
+pub struct RegionGeometry{pub support_grid:[usize;2],pub support_pixels:usize,pub area_fraction:f64,pub box_fill:f64,pub centroid:[f64;2],pub covariance_px:[[f64;2];2],pub axis_deg:Option<f64>,pub ellipse_area_fraction:f64,pub ellipse_support_ratio:f64,pub perimeter_px:usize,pub frame_contact:bool,pub mean_oklab:[f64;3],pub hue_hist:[f64;12],pub achromatic_fraction:f64}
 fn geometry(indices:&[usize],bbox:[f32;4],pix:&[[f32;3]],w:usize,h:usize)->RegionGeometry{
  let n=indices.len();let den=n.max(1)as f64;let mut sums=[0f64;5];let mut color=[0.;3];let mut hue=[0.;12];let mut achromatic=0usize;let mut mask=vec![false;w*h];let mut contact=false;
  for &i in indices{mask[i]=true;let(x,y)=(i%w,i/w);contact|=x==0||y==0||x+1==w||y+1==h;let(a,b)=(x as f64+0.5,y as f64+0.5);sums[0]+=a;sums[1]+=b;sums[2]+=a*a;sums[3]+=a*b;sums[4]+=b*b;let p=pix[i];for k in 0..3{color[k]+=p[k]as f64/den}let c=p[1].hypot(p[2]);if c<0.025{achromatic+=1}else{let bin=((p[2].atan2(p[1]).rem_euclid(std::f32::consts::TAU)/std::f32::consts::TAU*12.)as usize).min(11);hue[bin]+=1./den}}
  let(x,y)=(sums[0]/den,sums[1]/den);let a=(sums[2]/den-x*x).max(0.);let b=sums[3]/den-x*y;let d=(sums[4]/den-y*y).max(0.);let disc=(a-d).hypot(2.*b);let hi=(a+d+disc)/2.;let lo=((a+d-disc)/2.).max(0.);let ellipse=4.*std::f64::consts::PI*(hi*lo).sqrt();
  let mut perimeter=0;for &i in indices{let(x,y)=(i%w,i/w);perimeter+=usize::from(x==0||!mask[i-1])+usize::from(x+1==w||!mask[i+1])+usize::from(y==0||!mask[i-w])+usize::from(y+1==h||!mask[i+w]);}
- RegionGeometry{support_pixels:n,area_fraction:n as f64/(w*h)as f64,box_fill:(n as f64/((bbox[2]as f64*bbox[3]as f64*w as f64*h as f64).max(1.))).clamp(0.,1.),centroid:[x/w as f64,y/h as f64],covariance_px:[[a,b],[b,d]],axis_deg:if hi>1e-8&&disc/hi>0.12{Some((0.5*(2.*b).atan2(a-d)).to_degrees())}else{None},ellipse_area_fraction:ellipse/(w*h)as f64,ellipse_support_ratio:ellipse/den,perimeter_px:perimeter,frame_contact:contact,mean_oklab:color,hue_hist:hue,achromatic_fraction:achromatic as f64/den}
+ RegionGeometry{support_grid:[w,h],support_pixels:n,area_fraction:n as f64/(w*h)as f64,box_fill:(n as f64/((bbox[2]as f64*bbox[3]as f64*w as f64*h as f64).max(1.))).clamp(0.,1.),centroid:[x/w as f64,y/h as f64],covariance_px:[[a,b],[b,d]],axis_deg:if hi>1e-8&&disc/hi>0.12{Some((0.5*(2.*b).atan2(a-d)).to_degrees())}else{None},ellipse_area_fraction:ellipse/(w*h)as f64,ellipse_support_ratio:ellipse/den,perimeter_px:perimeter,frame_contact:contact,mean_oklab:color,hue_hist:hue,achromatic_fraction:achromatic as f64/den}
 }
 fn iou(a:[f32;4],b:[f32;4])->f32{let x=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.);let y=((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);let i=x*y;i/(a[2]*a[3]+b[2]*b[3]-i).max(1e-9)}
 fn quantile(v:&[f32],q:f32)->f32{let mut a=v.to_vec();let i=((a.len()-1)as f32*q)as usize;a.select_nth_unstable_by(i,f32::total_cmp);a[i]}
@@ -94,9 +94,11 @@ pub fn selective(rgb:&[u8],w:usize,h:usize,low:&[u8],lw:usize,lh:usize)->Option<
  let mapped=refined.into_iter().filter_map(|mut q|{let g=q.geometry.as_mut()?;if g.frame_contact{return None}
  q.bbox=[(x0 as f32+q.bbox[0]*tw as f32)/w as f32,(y0 as f32+q.bbox[1]*th as f32)/h as f32,q.bbox[2]*tw as f32/w as f32,q.bbox[3]*th as f32/h as f32];
  let overlap=iou(b,q.bbox);if overlap<0.55{return None}
- let ratio=tw as f64*th as f64/(w*h)as f64;g.area_fraction*=ratio;g.ellipse_area_fraction*=ratio;g.centroid=[(x0 as f64+g.centroid[0]*tw as f64)/w as f64,(y0 as f64+g.centroid[1]*th as f64)/h as f64];
+ let ratio=tw as f64*th as f64/(w*h)as f64;g.area_fraction*=ratio;g.ellipse_area_fraction*=ratio;g.support_grid=[w,h];g.centroid=[(x0 as f64+g.centroid[0]*tw as f64)/w as f64,(y0 as f64+g.centroid[1]*th as f64)/h as f64];
  Some((q,overlap))}).max_by(|a,b|a.1.total_cmp(&b.1));
  if let Some((mut q,_))=mapped{q.score=c.score;q.source="selective_refinement";*c=q;}
  }
  Some((candidates,tiles))
 }
+
+#[cfg(test)]mod selective_tests{use super::*;#[test]fn bounded_refinement_preserves_priority_and_grid(){let(w,h,lw,lh)=(384,256,192,128);let mut a=vec![40;w*h*3];let mut b=vec![40;lw*lh*3];for y in 60..84{for x in 100..124{a[(y*w+x)*3..(y*w+x)*3+3].copy_from_slice(&[230,50,110]);}}for y in 30..42{for x in 50..62{b[(y*lw+x)*3..(y*lw+x)*3+3].copy_from_slice(&[230,50,110]);}}let coarse=rank(&b,lw,lh).unwrap();let(q,tiles)=selective(&a,w,h,&b,lw,lh).unwrap();assert!(tiles<=2);assert_eq!(q.len(),coarse.len());for(x,y)in q.iter().zip(coarse){assert_eq!(x.score,y.score);assert!(iou(x.bbox,y.bbox)>=0.55);let g=x.geometry.as_ref().unwrap();assert!(g.support_grid==[w,h]||g.support_grid==[lw,lh]);}}}

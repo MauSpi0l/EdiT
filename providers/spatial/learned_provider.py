@@ -34,6 +34,7 @@ def sam_masks(rgb,checkpoint,quality='fast',boxes=None):
     from sam2.build_sam import build_sam2
     from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
     model=build_sam2('configs/sam2.1/sam2.1_hiera_t.yaml',str(checkpoint),device='cpu',apply_postprocessing=False)
+    rgb=np.array(rgb,copy=True,order='C') # torch must not receive read-only PPM buffer
     start=time.perf_counter()
     if quality=='guided':
         from sam2.sam2_image_predictor import SAM2ImagePredictor
@@ -63,7 +64,7 @@ def sam_masks(rgb,checkpoint,quality='fast',boxes=None):
                     raw.append(dict(segmentation=m,bbox=[xx,yy,ww,hh],area=int(np.count_nonzero(m)),predicted_iou=float(score),stability_score=float(stability)))
         profile=dict(image_embeddings=1,prompts=len(boxes),embedding_ms=embedding_ms,inference_ms=(time.perf_counter()-start)*1000)
     else:
-        generator=SAM2AutomaticMaskGenerator(model,points_per_side=8 if quality=='fast' else 16,points_per_batch=8,crop_n_layers=0 if quality=='fast' else 1,crop_n_points_downscale_factor=2,pred_iou_thresh=.80,stability_score_thresh=.90)
+        generator=SAM2AutomaticMaskGenerator(model,points_per_side=16 if quality=='detail' else 8,points_per_batch=16 if quality=='batched' else 8,crop_n_layers=1 if quality=='detail' else 0,crop_n_points_downscale_factor=2,pred_iou_thresh=.80,stability_score_thresh=.90)
         with torch.inference_mode():raw=generator.generate(rgb)
         profile=dict(inference_ms=(time.perf_counter()-start)*1000)
 
@@ -98,7 +99,7 @@ def run(a):
     result['elapsed_ms']=(time.perf_counter()-start)*1000
     return result
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('mode',choices=['disk-lightglue','xfeat','sam2']);p.add_argument('--a',type=Path,required=True);p.add_argument('--b',type=Path);p.add_argument('--polygon',type=Path);p.add_argument('--checkpoint',type=Path);p.add_argument('--checkpoint-sha256');p.add_argument('--xfeat-root',type=Path);p.add_argument('--allow-model-download',action='store_true');p.add_argument('--quality',choices=['fast','detail','guided'],default='fast');p.add_argument('--boxes',type=Path);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('mode',choices=['disk-lightglue','xfeat','sam2']);p.add_argument('--a',type=Path,required=True);p.add_argument('--b',type=Path);p.add_argument('--polygon',type=Path);p.add_argument('--checkpoint',type=Path);p.add_argument('--checkpoint-sha256');p.add_argument('--xfeat-root',type=Path);p.add_argument('--allow-model-download',action='store_true');p.add_argument('--quality',choices=['fast','detail','guided','batched'],default='fast');p.add_argument('--boxes',type=Path);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
     r=run(a)
     with a.output.open('x',encoding='utf-8') as f:json.dump(r,f,allow_nan=False)
     print(json.dumps({k:v for k,v in r.items() if k!='masks'},allow_nan=False))
