@@ -3,14 +3,14 @@
 use super::*;
 use douno_core::project_v2::{Role,Source};
 use douno_linear_render::raster_mask::{TemporalMask,from_binary_runs};
-#[derive(Serialize,Deserialize,PartialEq,Eq)]struct Manifest{revision:u64,document_sha256:String,source_sha256:String,item:String,source_start:i64,width:usize,height:usize,raster_sha256:Vec<String>}
+#[derive(Serialize,Deserialize,PartialEq)]struct Manifest{revision:u64,document_sha256:String,source_sha256:String,item:String,source_start:i64,width:usize,height:usize,raster_sha256:Vec<String>,ranked_regions:Vec<Vec<[f32;4]>>}
 fn collect(j:&Path,item:&str,r:&Runner)->Result<(Manifest,Vec<u8>)>{
  let v=commands::view(j)?;let i=v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==item).ok_or("Unknown clip")?;
  let Source::Media(source)=&i.source else{return Err(err("Expected media"))};let count=i.timeline.end_exclusive.ticks-i.timeline.start.ticks;if !(1..=120).contains(&count)||i.locked{return Err(err("Unlocked clip with 1–120 frames required; split longer clips first"))}
- let mut m=Manifest{revision:v.status.revision,document_sha256:v.status.document_sha256,source_sha256:source.clone(),item:item.into(),source_start:i.source_range.start.ticks,width:0,height:0,raster_sha256:vec![]};let mut rgb=vec![];
+ let mut m=Manifest{revision:v.status.revision,document_sha256:v.status.document_sha256,source_sha256:source.clone(),item:item.into(),source_start:i.source_range.start.ticks,width:0,height:0,raster_sha256:vec![],ranked_regions:vec![]};let mut rgb=vec![];
  for f in 0..count as u64{let(s,sha,w,h,ppm)=sequence::mask_source(j,item,f,r)?;if s.revision!=m.revision||s.document_sha256!=m.document_sha256||sha!=m.source_sha256||w.min(h)<16||w.max(h)>192{return Err(err("Source frame identity or geometry"))}
  if f==0{m.width=w;m.height=h;}if (w,h)!=(m.width,m.height){return Err(err("Raster geometry changed"))}
- let header=format!("P6\n{w} {h}\n255\n");let bytes=ppm.strip_prefix(header.as_bytes()).ok_or("PPM format")?;if bytes.len()!=w*h*3{return Err(err("Raster length"))}m.raster_sha256.push(format!("{:x}",Sha256::digest(bytes)));rgb.extend_from_slice(bytes);}
+ let header=format!("P6\n{w} {h}\n255\n");let bytes=ppm.strip_prefix(header.as_bytes()).ok_or("PPM format")?;if bytes.len()!=w*h*3{return Err(err("Raster length"))}m.raster_sha256.push(format!("{:x}",Sha256::digest(bytes)));m.ranked_regions.push(region_rank::rank(bytes,w,h).unwrap_or_default().into_iter().map(|c|c.bbox).collect());rgb.extend_from_slice(bytes);}
  Ok((m,rgb))
 }
 pub fn source(j:&Path,item:&str,out:&Path,r:&Runner)->Result<Value>{
