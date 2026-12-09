@@ -98,3 +98,73 @@ def preference_likelihood(accepted,rejected,prior=(1.,1.)):
     if not all(math.isfinite(x) and x>0 for x in (a,b)):raise ValueError('prior')
     a+=accepted;b+=rejected
     return dict(posterior_mean=a/(a+b),posterior_variance=a*b/((a+b)**2*(a+b+1)),observations=accepted+rejected,scope='explicit preference feedback; not object accuracy')
+
+def cascade(rgb,native,classic,nano=None,tiny=None,intent=None,allow_recovery=True):
+    """Adaptive inference: cheap consensus, one chosen semantic provider, then
+    targeted class-agnostic recovery. All providers consume the same RGB raster.
+    Separate profiles permit fair ablation of each layer."""
+    import hashlib
+    from semantic_sandwich import check
+    digest=hashlib.sha256(rgb.tobytes()).hexdigest();h,w=rgb.shape[:2]
+    q=resolve(native,classic,intent=intent);calls=[];semantic=[]
+    # A user-specified class cannot be inferred from geometry alone.
+    if q['needs_recovery'] and nano is not None:
+        d=nano.detect(rgb,digest);check(d,digest,[w,h]);semantic=d['regions'];calls.append(d['provider'])
+        q=resolve(native,classic,semantic,intent=intent)
+    if q['needs_recovery'] and tiny is not None:
+        d=tiny.detect(rgb,digest);check(d,digest,[w,h]);calls.append(d['provider'])
+        # Same detector family is not independent evidence; use Tiny as an
+        # alternative, not a second vote. Preserve Nano explicit-class hits.
+        if not semantic or (intent or {}).get('class_id') is None:
+            semantic=d['regions']
+        elif not any(p['class_id']==intent['class_id'] for p in semantic):
+            semantic=d['regions']
+        q=resolve(native,classic,semantic,intent=intent)
+    if q['needs_recovery'] and allow_recovery and (intent or {}).get('class_id') is None:
+        q=resolve(native,classic,semantic,recovery(rgb),intent=intent)
+        calls.append('signed_local')
+    return dict(**q,calls=calls,pixel_sha256=digest,grid=[w,h])
+
+def feedback(events,context):
+    """Local caller-supplied decisions only, deduplicated by decision id.
+    An event may represent one independently confirmed preference, not a frame."""
+    if not isinstance(context,str) or not context or len(context)>128 or len(events)>10000:raise ValueError('feedback budget')
+    seen={};yes=no=0
+    for e in events:
+        if set(e)!={'decision_id','context','accepted'} or type(e['accepted'])!=bool or not isinstance(e['decision_id'],str) or not 1<=len(e['decision_id'])<=128 or not isinstance(e['context'],str) or not 1<=len(e['context'])<=128:raise ValueError('feedback event')
+        key=e['decision_id'];value=(e['context'],e['accepted'])
+        if key in seen:
+            if seen[key]!=value:raise ValueError('conflicting decision')
+            continue
+        seen[key]=value
+        if value[0]==context:
+            yes+=int(value[1]);no+=int(not value[1])
+    p=preference_likelihood(yes,no)
+    p.update(accepted=yes,rejected=no,context=context,calibrated=False)
+    return p
+
+def confidence_bin(margin):
+    if not math.isfinite(margin) or margin<0:raise ValueError('margin')
+    return 0 if margin<.15 else 1 if margin<.35 else 2 if margin<.7 else 3
+
+def grouped_calibration(rows):
+    """Leave-one-source-out estimates of region hit probability. Fixed bins;
+    no row or its source contributes to its own calibration. Not user preference."""
+    if not rows or len(rows)>100000:raise ValueError('calibration size')
+    groups={r['group'] for r in rows}
+    if len(groups)<2:raise ValueError('independent source groups required')
+    tables={g:{} for g in groups}
+    for r in rows:
+        if type(r['hit'])!=bool:raise ValueError('label')
+        k=confidence_bin(r['margin'])
+        for g in groups:
+            if g==r['group']:continue
+            y,n=tables[g].get(k,(0,0))
+            tables[g][k]=(y+int(r['hit']),n+1)
+    estimates=[]
+    for r in rows:
+        y,n=tables[r['group']].get(confidence_bin(r['margin']),(0,0))
+        p=(y+1)/(n+2)
+        estimates.append(dict(group=r['group'],probability=p,calibration_examples=n,hit=r['hit']))
+    brier=sum((r['probability']-r['hit'])**2 for r in estimates)/len(estimates)
+    return dict(scope='source-held-out region hit calibration; dependent variants, not personalized preference',brier=brier,rows=estimates)
