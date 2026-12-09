@@ -229,6 +229,7 @@ pub fn composition_frame_sandwich(r:&Runner,path:&Path,frame:u64)->Result<Value>
 /// Same CFR clock and filter as the single-frame analysis. One source lease
 /// per bounded batch, exact byte equality for result reuse, no near-match reuse.
 pub fn composition_batch(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank_only:bool)->Result<Value>{composition_batch_mode(r,path,frames,selective,rank_only,0)}
+pub fn composition_batch_sandwich(r:&Runner,path:&Path,frames:&[u64],rank_only:bool)->Result<Value>{composition_batch_mode(r,path,frames,true,rank_only,2)}
 fn composition_batch_mode(r:&Runner,path:&Path,frames:&[u64],selective:bool,rank_only:bool,experimental:u8)->Result<Value>{
  if frames.is_empty()||frames.len()>32||frames.windows(2).any(|p|p[0]>=p[1]){return Err(err("Composition batch requires 1–32 increasing unique frames"))}
  if frames.last().unwrap()-frames[0]>900{return Err(err("Composition batch span exceeds 30 seconds"))}
