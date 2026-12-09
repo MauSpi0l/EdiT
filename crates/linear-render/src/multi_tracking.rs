@@ -1,0 +1,121 @@
+//! T01: independent bounded online association, no neural dependency.
+//! Observation-centric velocity, two confidence shelves, one-to-one
+//! assignment and protected appearance. No claim of full OC-SORT/ByteTrack.
+use serde::{Deserialize,Serialize};
+pub type Box4=[f64;4];
+const BAD:f64=1e6;
+const UNMATCHED:f64=0.90;
+const MAX:usize=32;
+#[derive(Clone,Debug,Deserialize,Serialize)]
+pub struct Detection{pub bbox:Box4,pub class_id:u8,pub confidence:f64,#[serde(default)]pub appearance:Option<Vec<f64>>}
+#[derive(Clone,Debug,Deserialize)]
+pub struct Frame{pub frame:u64,pub detections:Vec<Detection>,#[serde(default)]pub camera_shift:Option<[f64;2]>,#[serde(default)]pub cut:bool}
+#[derive(Clone,Debug,Deserialize)]
+pub struct Request{pub source_sha256:String,pub frames:Vec<Frame>,#[serde(default)]pub geometry_only:bool}
+#[derive(Clone,Debug,Serialize)]
+pub struct Observation{pub id:u64,pub class_id:u8,pub bbox:Option<Box4>,pub prediction:Option<Box4>,pub detection_index:Option<usize>,pub state:&'static str,pub confidence:Option<f64>,pub appearance_updated:bool}
+#[derive(Clone,Debug,Serialize)]
+pub struct OutputFrame{pub frame:u64,pub observations:Vec<Observation>,pub edges_evaluated:usize,pub edges_pruned:usize,pub weak_matches:usize,pub ambiguous:usize}
+#[derive(Serialize)]
+pub struct Report{pub source_sha256:String,pub frames:Vec<OutputFrame>,pub applied:bool,pub scope:&'static str}
+#[derive(Clone)]
+struct Track{id:u64,class_id:u8,b:Box4,v:[f64;2],last:u64,hits:u32,anchor:Option<Vec<f64>>,learned:Option<Vec<f64>>,hold:u8}
+fn valid(b:Box4)->bool{b.iter().all(|x|x.is_finite())&&b[0]>=0.&&b[1]>=0.&&b[2]>0.&&b[3]>0.&&b[0]+b[2]<=1.000001&&b[1]+b[3]<=1.000001}
+fn center(b:Box4)->[f64;2]{[b[0]+b[2]/2.,b[1]+b[3]/2.]}
+fn iou(a:Box4,b:Box4)->f64{let v=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.)*((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);v/(a[2]*a[3]+b[2]*b[3]-v).max(1e-12)}
+fn shift(mut b:Box4,d:[f64;2])->Box4{b[0]+=d[0];b[1]+=d[1];b}
+fn clipped(b:Box4)->Option<Box4>{let x=b[0].clamp(0.,1.);let y=b[1].clamp(0.,1.);let w=(b[0]+b[2]).clamp(0.,1.)-x;let h=(b[1]+b[3]).clamp(0.,1.)-y;if w>0.&&h>0.{Some([x,y,w,h])}else{None}}
+fn sim(a:&[f64],b:&[f64])->f64{a.iter().zip(b).map(|(x,y)|x.min(*y)).sum::<f64>().clamp(0.,1.)}
+fn predict(t:&Track,f:u64)->Box4{let dt=(f-t.last)as f64;shift(t.b,[t.v[0]*dt,t.v[1]*dt])}
+fn validate(d:&Detection)->bool{valid(d.bbox)&&d.class_id<80&&d.confidence.is_finite()&&(0. ..=1.).contains(&d.confidence)&&d.appearance.as_ref().is_none_or(|a|a.len()==64&&a.iter().all(|x|x.is_finite()&&*x>=0.)&&(a.iter().sum::<f64>()-1.).abs()<1e-5)}
+fn cost(t:&Track,d:&Detection,f:u64,weak:bool,geometry:bool)->f64{
+ if t.class_id!=d.class_id{return BAD}
+ let p=predict(t,f);let a=center(p);let b=center(d.bbox);let dt=(f-t.last)as f64;
+ let radius=(p[2].hypot(p[3])*(0.7+0.25*dt.min(8.))).max(0.025);
+ let dist=(a[0]-b[0]).hypot(a[1]-b[1])/radius;
+ let area=(d.bbox[2]*d.bbox[3]/(p[2]*p[3])).ln().abs();
+ if dist>1.||area>1.2{return BAD}
+ let overlap=iou(p,d.bbox);
+ let appearance=if geometry{None}else{t.anchor.as_ref().zip(d.appearance.as_ref()).map(|(a,b)|0.7*sim(a,b)+0.3*t.learned.as_ref().map_or(sim(a,b),|l|sim(l,b)))};
+ if appearance.is_some_and(|s|s<0.35){return BAD}
+ if weak&&(t.hits<2||overlap<0.1&&appearance.unwrap_or(0.)<0.8){return BAD}
+ let v=if let Some(s)=appearance{0.38*(1.-overlap)+0.28*dist+0.30*(1.-s)+0.04*area}else{0.62*(1.-overlap)+0.32*dist+0.06*area};
+ if v>=UNMATCHED{BAD}else{v}
+}
+/// Rectangular Hungarian minimization, rows <= columns, dummy unassigned
+/// columns supplied by caller. O(n^2 m). Deterministic stable tie order.
+fn assign(a:&[Vec<f64>])->Vec<usize>{
+ let n=a.len();if n==0{return vec![]}let m=a[0].len();
+ let(mut u,mut v,mut p,mut way)=(vec![0.;n+1],vec![0.;m+1],vec![0usize;m+1],vec![0usize;m+1]);
+ for i in 1..=n{p[0]=i;let mut j0=0;let mut minv=vec![f64::INFINITY;m+1];let mut used=vec![false;m+1];
+ loop{used[j0]=true;let i0=p[j0];let mut delta=f64::INFINITY;let mut j1=0;
+ for j in 1..=m{if !used[j]{let cur=a[i0-1][j-1]-u[i0]-v[j];if cur<minv[j]{minv[j]=cur;way[j]=j0}if minv[j]<delta{delta=minv[j];j1=j}}}
+ for j in 0..=m{if used[j]{u[p[j]]+=delta;v[j]-=delta}else{minv[j]-=delta}}
+ j0=j1;if p[j0]==0{break}}
+ loop{let j1=way[j0];p[j0]=p[j1];j0=j1;if j0==0{break}}
+ }
+ let mut out=vec![m;n];for j in 1..=m{if p[j]>0{out[p[j]-1]=j-1}}out
+}
+fn observe(t:&mut Track,d:&Detection,f:u64,j:usize,weak:bool,geometry:bool)->Observation{
+ let old=center(t.b);let new=center(d.bbox);let gap=f-t.last;
+ let measured=[(new[0]-old[0])/gap as f64,(new[1]-old[1])/gap as f64];
+ // Re-estimate velocity from the last actual observation after a gap,
+ // rather than treating predicted occluded frames as measurements.
+ t.v=if gap>1||t.hits==1{measured}else{[0.35*t.v[0]+0.65*measured[0],0.35*t.v[1]+0.65*measured[1]]};
+ t.b=d.bbox;t.last=f;t.hits+=1;
+ let mut updated=false;
+ if weak||gap>1{t.hold=2}else if t.hold>0{t.hold-=1}else if !geometry&&d.confidence>=0.75{
+ if let(Some(a),Some(x),Some(l))=(&t.anchor,&d.appearance,&mut t.learned){if sim(a,x)>=0.85{for(i,v)in l.iter_mut().enumerate(){*v=0.95**v+0.05*x[i]}updated=true}}
+ }
+ Observation{id:t.id,class_id:t.class_id,bbox:Some(d.bbox),prediction:None,detection_index:Some(j),state:if gap>1{"recovered"}else if weak{"weak_observed"}else{"tracked"},confidence:Some(d.confidence),appearance_updated:updated}
+}
+pub fn run(req:&Request)->Result<Report,String>{
+ if req.source_sha256.len()!=64||!req.source_sha256.bytes().all(|c|c.is_ascii_hexdigit())||req.frames.is_empty()||req.frames.len()>600{return Err("source/frame budget".into())}
+ let mut tracks=Vec::<Track>::new();let mut next=1u64;let mut previous=None;let mut out=vec![];
+ for f in &req.frames{
+ if f.detections.len()>MAX||f.detections.iter().any(|d|!validate(d))||previous.is_some_and(|p|f.frame<=p){return Err("invalid frame/detection".into())}
+ if f.camera_shift.is_some_and(|s|s.iter().any(|v|!v.is_finite()||v.abs()>0.25)){return Err("camera shift budget".into())}
+ if f.cut||previous.is_some_and(|p|f.frame-p>1){tracks.clear()}
+ previous=Some(f.frame);tracks.retain(|t|f.frame-t.last<=12);
+ if let Some(s)=f.camera_shift{for t in &mut tracks{t.b=shift(t.b,s)}}
+ let mut obs=vec![];let mut used=vec![false;f.detections.len()];let mut blocked=used.clone();let mut matched=vec![false;tracks.len()];let(mut edges,mut pruned,mut weak_matches,mut ambiguous)=(0,0,0,0);
+ for weak in [false,true]{
+ if weak&&req.geometry_only{continue}
+ let ti:Vec<_>=(0..tracks.len()).filter(|i|!matched[*i]).collect();
+ let di:Vec<_>=f.detections.iter().enumerate().filter(|(j,d)|!used[*j]&&!blocked[*j]&&if weak{d.confidence>=0.10&&d.confidence<0.50}else{d.confidence>=0.50}).map(|(j,_)|j).collect();
+ let mut matrix=vec![];
+ for &i in &ti{let mut row=vec![];for &j in &di{let c=cost(&tracks[i],&f.detections[j],f.frame,weak,req.geometry_only);edges+=1;if c==BAD{pruned+=1}row.push(c)}row.extend(std::iter::repeat(UNMATCHED).take(ti.len()));matrix.push(row)}
+ for (r,c) in assign(&matrix).into_iter().enumerate(){
+ if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}
+ let(i,j)=(ti[r],di[c]);let score=matrix[r][c];
+ // Near ties in either direction are unresolved, never confident identity.
+ if !req.geometry_only&&(matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035)){
+ ambiguous+=1;for(k,&v)in matrix[r][..di.len()].iter().enumerate(){if v<UNMATCHED{blocked[di[k]]=true}}continue
+ }
+ if blocked[j]{continue}
+ used[j]=true;matched[i]=true;weak_matches+=usize::from(weak);obs.push(observe(&mut tracks[i],&f.detections[j],f.frame,j,weak,req.geometry_only));
+ }
+ // Do not create a fresh identity from an unresolved feasible match.
+ for (r,&i) in ti.iter().enumerate(){if !matched[i]{for (k,&j) in di.iter().enumerate(){if matrix[r][k]<UNMATCHED&&!used[j]{blocked[j]=true}}}}
+ }
+ for(i,t)in tracks.iter().enumerate(){if !matched[i]{obs.push(Observation{id:t.id,class_id:t.class_id,bbox:None,prediction:clipped(predict(t,f.frame)),detection_index:None,state:"occluded_or_unmatched",confidence:None,appearance_updated:false})}}
+ for(j,d)in f.detections.iter().enumerate(){if used[j]||blocked[j]||d.confidence<0.50||tracks.len()>=MAX{continue}
+ let id=next;next+=1;tracks.push(Track{id,class_id:d.class_id,b:d.bbox,v:[0.;2],last:f.frame,hits:1,anchor:d.appearance.clone(),learned:d.appearance.clone(),hold:2});
+ obs.push(Observation{id,class_id:d.class_id,bbox:Some(d.bbox),prediction:None,detection_index:Some(j),state:"tentative",confidence:Some(d.confidence),appearance_updated:false});
+ }
+ obs.sort_by_key(|q|q.id);out.push(OutputFrame{frame:f.frame,observations:obs,edges_evaluated:edges,edges_pruned:pruned,weak_matches,ambiguous});
+ }
+ Ok(Report{source_sha256:req.source_sha256.clone(),frames:out,applied:false,scope:"online box association; predicted occluded boxes separate from observations; no export mask or identity guarantee"})
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ fn det(x:f64,c:f64,k:usize)->Detection{let mut h=vec![0.;64];h[k]=1.;Detection{bbox:[x,0.3,0.14,0.25],class_id:0,confidence:c,appearance:Some(h)}}
+ fn req(ds:Vec<Vec<Detection>>)->Request{Request{source_sha256:"a".repeat(64),geometry_only:false,frames:ds.into_iter().enumerate().map(|(i,d)|Frame{frame:i as u64,detections:d,camera_shift:None,cut:false}).collect()}}
+ #[test]fn global_assignment(){assert_eq!(assign(&[vec![0.1,0.2,0.9,0.9],vec![0.11,0.8,0.9,0.9]]),vec![1,0]);}
+ #[test]fn weak_then_occlusion(){let q=run(&req(vec![vec![det(0.1,0.9,1)],vec![det(0.14,0.9,1)],vec![det(0.18,0.2,1)],vec![],vec![det(0.26,0.9,1)]])).unwrap();assert_eq!(q.frames[2].weak_matches,1);assert!(q.frames[3].observations[0].bbox.is_none());assert_eq!(q.frames[4].observations[0].state,"recovered");assert_eq!(q.frames[4].observations[0].id,1);assert!(!q.frames[4].observations[0].appearance_updated);}
+ #[test]fn weak_never_birth(){assert!(run(&req(vec![vec![det(0.1,0.2,1)]])).unwrap().frames[0].observations.is_empty())}
+ #[test]fn cut_resets_ids(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.1,0.9,1)]]);r.frames[1].cut=true;assert_eq!(run(&r).unwrap().frames[1].observations[0].id,2)}
+ #[test]fn invalid_rejected(){let mut r=req(vec![vec![det(0.1,0.9,1)]]);r.frames[0].detections[0].confidence=f64::NAN;assert!(run(&r).is_err())}
+ #[test]fn camera_pan(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.3,0.9,1)]]);r.frames[1].camera_shift=Some([0.2,0.]);assert_eq!(run(&r).unwrap().frames[1].observations[0].id,1)}
+}
