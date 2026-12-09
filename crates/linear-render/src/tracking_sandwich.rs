@@ -10,7 +10,7 @@ pub struct Obs{pub id:u64,pub class_id:u8,pub bbox:Box4,pub confidence:Option<f6
 #[derive(Clone,Debug,Serialize)]
 pub struct Row{pub frame:u64,pub observations:Vec<Obs>}
 #[derive(Clone,Debug,Default,Serialize)]
-pub struct Audit{#[serde(skip_serializing_if="zero_count")]pub certified_passes:usize,pub recovered:usize,pub chains:usize,pub linked:usize,pub estimated:usize,pub pairs:usize,pub gated:usize,pub ambiguous:usize,pub candidate_edges:usize,pub ms:f64}
+pub struct Audit{#[serde(skip_serializing_if="zero_count")]pub certified_passes:usize,#[serde(skip_serializing_if="zero_count")]pub dual_certified:usize,#[serde(skip_serializing_if="zero_count")]pub dual_attempts:usize,#[serde(skip_serializing_if="zero_count")]pub dual_rounds:usize,pub recovered:usize,pub chains:usize,pub linked:usize,pub estimated:usize,pub pairs:usize,pub gated:usize,pub ambiguous:usize,pub candidate_edges:usize,pub ms:f64}
 #[derive(Clone,Debug,Serialize)]
 pub struct Profile{pub frames:Vec<Row>,pub audit:Audit}
 #[derive(Serialize)]
@@ -113,7 +113,7 @@ fn interpolate(q:&m::Request,base:&[Row])->Profile{
  audit.ms=elapsed(start);Profile{frames:rows,audit}
 }
 fn zero_count(n:&usize)->bool{*n==0}
-fn combine(a:&Audit,b:&Audit)->Audit{Audit{certified_passes:a.certified_passes+b.certified_passes,recovered:a.recovered+b.recovered,chains:a.chains+b.chains,linked:a.linked+b.linked,estimated:a.estimated+b.estimated,pairs:a.pairs+b.pairs,gated:a.gated+b.gated,ambiguous:a.ambiguous+b.ambiguous,candidate_edges:a.candidate_edges+b.candidate_edges,ms:a.ms+b.ms}}
+fn combine(a:&Audit,b:&Audit)->Audit{Audit{certified_passes:a.certified_passes+b.certified_passes,dual_certified:a.dual_certified+b.dual_certified,dual_attempts:a.dual_attempts+b.dual_attempts,dual_rounds:a.dual_rounds+b.dual_rounds,recovered:a.recovered+b.recovered,chains:a.chains+b.chains,linked:a.linked+b.linked,estimated:a.estimated+b.estimated,pairs:a.pairs+b.pairs,gated:a.gated+b.gated,ambiguous:a.ambiguous+b.ambiguous,candidate_edges:a.candidate_edges+b.candidate_edges,ms:a.ms+b.ms}}
 fn baseline(q:&m::Request)->Result<(Vec<Row>,f64),String>{baseline_policy(q,m::Policy::Baseline)}
 fn baseline_policy(q:&m::Request,policy:m::Policy)->Result<(Vec<Row>,f64),String>{
  let(base,ms,_)=baseline_policy_stats(q,policy)?;Ok((base,ms))
@@ -155,6 +155,21 @@ fn anchored(q:&m::Request,base:&[Row])->Profile{
  audit.ms=elapsed(start);Profile{frames:rows,audit}
 }
 pub fn run_t08_anchored(q:&m::Request)->Result<Profile,String>{let(base,ms)=baseline_policy(q,m::Policy::Cooperate)?;let mut p=anchored(q,&base);p.audit.ms+=ms;verify(q,&p)?;Ok(p)}
+pub fn run_t13(q:&m::Request)->Result<Report,String>{
+ let(base,baseline_ms)=baseline(q)?;
+ let(coop,cm)=baseline_policy(q,m::Policy::Cooperate)?;
+ let mut reference=anchored(q,&coop);reference.audit.ms+=cm;
+ let mut profiles=BTreeMap::from([("baseline",Profile{frames:base,audit:Audit{ms:baseline_ms,..Audit::default()}}),("t08",reference)]);
+ for (name,policy) in [("local",m::Policy::LocalSandwich),("dual_local",m::Policy::DualLocal),("history",m::Policy::HistoryLocal),("conflict",m::Policy::ConflictLocal)]{
+ let t=Instant::now();let r=m::run_policy(q,policy)?;let ms=elapsed(t);
+ let b:Vec<_>=r.frames.iter().map(|f|Row{frame:f.frame,observations:f.observations.iter().filter_map(|o|Some(Obs{id:o.id,class_id:o.class_id,bbox:o.bbox?,confidence:o.confidence,detection_index:o.detection_index,state:o.state,evidence:"detector"})).collect()}).collect();
+ let mut a=anchored(q,&b);a.audit.ms+=ms;a.audit.certified_passes=r.frames.iter().map(|f|f.certified_passes).sum();a.audit.dual_certified=r.frames.iter().map(|f|f.dual_certified).sum();a.audit.dual_attempts=r.frames.iter().map(|f|f.dual_attempts).sum();a.audit.dual_rounds=r.frames.iter().map(|f|f.dual_rounds).sum();
+ profiles.insert(name,a);
+ }
+ for p in profiles.values(){verify(q,p)?;}
+ if serde_json::to_value(&profiles["local"].frames).map_err(|e|e.to_string())?!=serde_json::to_value(&profiles["dual_local"].frames).map_err(|e|e.to_string())?{return Err("dual solver changed local measured output".into())}
+ Ok(Report{source_sha256:q.source_sha256.clone(),profiles,baseline_ms,applied:false,scope:"T13 bounded dual certificates and history/conflict ablations; exact Local frame parity required"})
+}
 pub fn run_t12(q:&m::Request)->Result<Report,String>{
  let(base,baseline_ms)=baseline(q)?;
  let(coop,cm)=baseline_policy(q,m::Policy::Cooperate)?;
