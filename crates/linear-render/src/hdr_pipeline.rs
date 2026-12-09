@@ -17,7 +17,7 @@ pub fn input_filter(s:Signal,full:bool)->String{
 }
 pub fn check_style(cfg:&Settings,style:&Style)->Result<()>{
  cfg.validate()?;
- if cfg.mode!="pq"||cfg.white_nits>cfg.knee_nits||style.render.provider!=crate::tiles::Provider::Cpu||style.render.proxy_dir.is_some()||style.graph.is_some()||style.grade.is_some()||style.lut_cube.is_some()||!style.color_layers.is_empty()||!style.groups.is_empty()||!style.clip_groups.is_empty()||!style.retime.is_empty()||style.optical.grain!=0.||style.spatial.enabled()||style.blur!=0.||style.sharpen!=0.||style.vignette||style.grain!=0||style.layers.values().any(|l|l.chroma.is_some()||l.roto.is_some()||l.raster_mask.is_some()||l.graph.is_some()||!l.color_layers.is_empty()||l.brightness!=0.||l.saturation!=1.||!matches!(l.blend,Blend::Normal)){
+ if cfg.mode!="pq"||cfg.white_nits>cfg.knee_nits||style.render.provider!=crate::tiles::Provider::Cpu||style.render.proxy_dir.is_some()||style.graph.is_some()||style.grade.is_some()||style.lut_cube.is_some()||!style.color_layers.is_empty()||!style.groups.is_empty()||!style.clip_groups.is_empty()||!style.retime.is_empty()||style.optical.grain!=0.||style.spatial.enabled()||style.blur!=0.||style.sharpen!=0.||style.vignette||style.grain!=0||style.layers.values().any(|l|l.chroma.is_some()||l.roto.is_some()||l.raster_mask.is_some()||l.contour_mask.is_some()||l.graph.is_some()||!l.color_layers.is_empty()||l.brightness!=0.||l.saturation!=1.||!matches!(l.blend,Blend::Normal)){
  return Err("HDR V2 requires PQ output, reference white <= knee, CPU, neutral grade and supported geometry/normal blend; unsupported effects are not discarded".into())
  }
  Ok(())

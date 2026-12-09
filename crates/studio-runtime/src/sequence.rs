@@ -27,7 +27,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     if seq.profile.fps!=core::Rational::FPS_30 || seq.frames as u64>MAX_FRAMES {
         return Err(err("Sequence delivery initially supports 30 fps and 30 minutes"));
     }
-    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"))||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
+    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"))||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
         return Err(err("Unsupported sequence-local effect; no style is silently dropped"));
     }
     let frames=seq.frames as u64;
@@ -75,6 +75,11 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                          commands::Edit::SetRotoMask{id:owner,source_sha256,points_ppm,feather_ppm} if fx.domain=="roto_static_v1"=>{
                           if owner!=i.id||source_sha256!=*id{return Err(err("Mask source mismatch"))}
                           style.layers.entry(next).or_default().roto=Some(commands::mask_roto(&points_ppm,feather_ppm)?);
+                         },
+                         commands::Edit::SetContourMask{id:owner,source_sha256,loops_ppm} if fx.domain=="contour_static_v1"=>{
+                          if owner!=i.id||source_sha256!=*id{return Err(err("Mask source mismatch"))}
+                          let m=linear::raster_mask::ContourMask{loops_ppm};if m.prepare().is_none(){return Err(err("Invalid contour mask"))}
+                          style.layers.entry(next).or_default().contour_mask=Some(m);
                          },
                          commands::Edit::SetRasterMask{id:owner,source_sha256,width,height,runs_hex} if fx.domain=="raster_static_v1"=>{
                           if owner!=i.id||source_sha256!=*id{return Err(err("Mask source mismatch"))}
@@ -276,8 +281,14 @@ pub fn mask_request(journal:&Path,item:&str,frame:u64,expected:u64,report:&Path,
  if fs::metadata(report)?.len()>65536{return Err(err("Mask report budget"))}
  let value:Value=serde_json::from_slice(&fs::read(report)?)?;
  let (status,sha,w,h,ppm)=mask_source(journal,item,frame,r)?;
- if status.revision!=expected||value["schema"]!=1||!matches!(value["provider"].as_str(),Some("opencv"|"sam2"))||!matches!(value["state"].as_str(),Some("mask_candidate"|"raster_journal_candidate"))||value["applied"]!=false||value["grid"]!=json!([w,h])||value["input_a_sha256"]!=format!("{:x}",Sha256::digest(&ppm)){return Err(err("Stale revision or mismatched source mask evidence"))}
- let op=if value["state"]=="raster_journal_candidate"{
+ if status.revision!=expected||value["schema"]!=1||!matches!(value["provider"].as_str(),Some("opencv"|"sam2"))||!matches!(value["state"].as_str(),Some("mask_candidate"|"raster_journal_candidate"|"contour_journal_candidate"))||value["applied"]!=false||value["grid"]!=json!([w,h])||value["input_a_sha256"]!=format!("{:x}",Sha256::digest(&ppm)){return Err(err("Stale revision or mismatched source mask evidence"))}
+ let op=if value["state"]=="contour_journal_candidate"{
+ if !value["vector_agreement"].as_f64().is_some_and(|v|(0.98..=1.).contains(&v)){return Err(err("Contour fidelity evidence missing"))}
+ let loops:Vec<Vec<[f64;2]>>=serde_json::from_value(value["loops"].clone())?;
+ if loops.len()>16||loops.iter().map(Vec::len).sum::<usize>()>256||loops.iter().flatten().flatten().any(|v|!v.is_finite()||!(0.0..=1.).contains(v)){return Err(err("Contour coordinate budget"))}
+ let loops_ppm=loops.into_iter().map(|p|p.into_iter().map(|v|v.map(|x|(x*1000000.).round()as u32)).collect()).collect();
+ commands::Edit::SetContourMask{id:item.into(),source_sha256:sha,loops_ppm}
+ }else if value["state"]=="raster_journal_candidate"{
  if value["unknown_pixels"]!=0{return Err(err("Unresolved alpha cannot be committed"))}
  let runs_hex=value["runs_hex"].as_str().ok_or("Missing raster data")?.to_string();
  let m=linear::raster_mask::RasterMask{width:w,height:h,runs_hex:runs_hex.clone()};if !m.valid(){return Err(err("Invalid raster payload"))}

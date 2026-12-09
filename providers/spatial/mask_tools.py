@@ -85,8 +85,12 @@ def matte_from_mask(rgb,mask,transfer='srgb'):
     k=cv.getStructuringElement(cv.MORPH_ELLIPSE,(7,7));inner=cv.erode(mask,k);outer=cv.dilate(mask,k);tri=np.full(mask.shape,128,np.uint8);tri[outer==0]=0;tri[inner>0]=255
     a,v=alpha_matte(rgb,tri,transfer);return a,v,tri
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('mode',choices=['polygon','matte','journal-raster','journal-alpha']);p.add_argument('source',type=Path);p.add_argument('report',type=Path);p.add_argument('index',type=int);p.add_argument('output',type=Path);p.add_argument('--transfer',choices=['srgb','bt709','linear']);a=p.parse_args();rgb,mask,r=select_mask(a.report,a.source,a.index)
+    p=argparse.ArgumentParser();p.add_argument('mode',choices=['polygon','matte','journal-raster','journal-alpha','journal-contours']);p.add_argument('source',type=Path);p.add_argument('report',type=Path);p.add_argument('index',type=int);p.add_argument('output',type=Path);p.add_argument('--transfer',choices=['srgb','bt709','linear']);a=p.parse_args();rgb,mask,r=select_mask(a.report,a.source,a.index)
     if a.mode=='polygon':r.update(polygon(mask));r['topology']=topology(mask,rgb)
+    elif a.mode=='journal-contours':
+        t=topology(mask,rgb)
+        if not t['vector_loops'] or t['vector_agreement']<.98:raise ValueError('use exact raster instead')
+        r.update(state='contour_journal_candidate',loops=[q['points'] for q in t['vector_loops']],vector_agreement=t['vector_agreement'],scope='nested even-odd vector proposal; static hold; preview required')
     elif a.mode=='journal-raster':r.update(state='raster_journal_candidate',runs_hex=encode_alpha16(mask.astype(np.uint16)*65535),unknown_pixels=0,scope='exact selected binary mask, static hold')
     elif a.mode=='journal-alpha':
         if a.transfer is None:raise ValueError('explicit transfer required')
