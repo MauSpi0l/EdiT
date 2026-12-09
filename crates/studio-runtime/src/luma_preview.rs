@@ -11,22 +11,23 @@ const HEADER:usize=32;
 struct Entry{frame:u64,width:u32,height:u32,rgb:Vec<u8>}
 #[derive(Default)]
 pub struct Batch{
- key:Option<(u64,String)>,worker:preview::Session,frames:VecDeque<Entry>,bytes:usize,proxies:Option<Arc<luma_proxy::Set>>,
+ key:Option<(u64,String)>,journal:Option<PathBuf>,document:Option<migration::Document>,worker:preview::Session,frames:VecDeque<Entry>,bytes:usize,proxies:Option<Arc<luma_proxy::Set>>,
 }
-pub(crate) fn verified(j:&Path,rev:u64,digest:&str)->Result<u64>{
+fn verified_state(j:&Path,rev:u64,digest:&str)->Result<(u64,migration::Document)>{
  let (doc,original,status)=commands::render_snapshot(j)?;
  if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale preview revision"))}
  if doc.sequence.profile.fps!=douno_core::Rational::FPS_30{return Err(err("Preview requires 30 fps"))}
  if fingerprint(&original)?!=doc.dependencies_sha256{return Err(err("Preview source dependencies changed"))}
  let frames:u64=doc.sequence.frames.try_into()?;
  if !(1..=MAX_FRAMES).contains(&frames){return Err(err("Preview duration exceeds native limit"))}
- Ok(frames)
+ Ok((frames,doc))
 }
+pub(crate) fn verified(j:&Path,rev:u64,digest:&str)->Result<u64>{Ok(verified_state(j,rev,digest)?.0)}
 impl Batch{
  pub(crate) fn with_proxies(proxies:Option<Arc<luma_proxy::Set>>)->Self{Self{proxies,..Default::default()}}
  pub(crate) fn provider(&self)->&'static str{match &self.proxies{Some(p) if p.hardware()=>"verified_h264_proxy_d3d11va",Some(_)=>"verified_h264_proxy",None=>"original"}}
  pub(crate) fn check_proxies(&self)->Result<()>{if let Some(p)=&self.proxies{p.check()?}Ok(())}
- pub fn clear(&mut self){self.worker.clear();self.frames.clear();self.bytes=0;self.key=None;}
+ pub fn clear(&mut self){self.worker.clear();self.frames.clear();self.bytes=0;self.key=None;self.journal=None;self.document=None;}
  fn get(&mut self,frame:u64)->Option<(u32,u32,Vec<u8>)>{
   let i=self.frames.iter().position(|e|e.frame==frame)?;let e=self.frames.remove(i)?;
   let out=(e.width,e.height,e.rgb.clone());self.frames.push_back(e);Some(out)
@@ -38,9 +39,17 @@ impl Batch{
  }
  fn run(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32,verify_end:bool)->Result<(Vec<u8>,u64)>{
   if !(1..=MAX_COUNT).contains(&count){return Err(err("Preview batch must contain 1–8 frames"))}
-  let duration=verified(j,rev,digest)?;self.check_proxies()?;
+  let (duration,doc)=verified_state(j,rev,digest)?;self.check_proxies()?;let journal=fs::canonicalize(j)?;
   if start.checked_add(count as u64).is_none_or(|end|end>duration){return Err(err("Preview batch outside sequence"))}
-  if self.key.as_ref().is_none_or(|(r,h)|*r!=rev||h!=digest){self.clear();self.key=Some((rev,digest.into()));}
+  if self.key.as_ref().is_none_or(|(r,h)|*r!=rev||h!=digest)||self.journal.as_ref()!=Some(&journal){
+   let dirty=if self.journal.as_ref()==Some(&journal){self.document.as_ref().and_then(|old|timeline_plan::motion_dirty(old,&doc))}else{None};
+   if let Some(dirty)=dirty{
+    // Validate the complete new compositor contract before reusing any old frame.
+    sequence::prepare_preview(j,rev,digest)?;
+    self.worker.clear();self.frames.retain(|e|!dirty.iter().any(|&(a,b)|e.frame>=a&&e.frame<b));self.bytes=self.frames.iter().map(|e|e.rgb.len()).sum();
+   }else{self.clear();}
+   self.key=Some((rev,digest.into()));self.journal=Some(journal);self.document=Some(doc);
+  }
   let deadline=Instant::now()+Duration::from_secs(90);
   let mut out=vec![0u8;HEADER];let mut geometry=None;let mut hits=0u32;let mut opens=0u32;
   for frame in start..start+count as u64{
