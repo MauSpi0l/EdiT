@@ -16,6 +16,19 @@ pub fn solve(q:&Request)->Result<Estimate,&'static str>{
  let(w,h)=(q.width,q.height);let n=w.checked_mul(h).ok_or("raster overflow")?;
  if w.min(h)<3||w.max(h)>192||q.rgb16.len()!=n||q.trimap.len()!=n||q.trimap.iter().any(|v|!matches!(v,0|128|255)){return Err("invalid matte raster")}
  let pix:Vec<[f64;3]>=q.rgb16.iter().map(|p|p.map(|v|q.transfer.decode(v as f32/65535.)as f64)).collect();
+ solve_pixels(q,&pix)
+}
+/// Managed RGB decoding with explicit source and working primaries. No HDR
+/// display rendering or foreground reconstruction is implied by this estimate.
+pub fn solve_managed(q:&Request,signal:douno_color::signal::SignalSpec)->Result<Estimate,&'static str>{
+ let(w,h)=(q.width,q.height);let n=w.checked_mul(h).ok_or("raster overflow")?;
+ if w.min(h)<3||w.max(h)>192||q.rgb16.len()!=n||q.trimap.len()!=n||q.trimap.iter().any(|v|!matches!(v,0|128|255)){return Err("invalid matte raster")}
+ let transform=signal.prepare().ok_or("invalid color transform")?;
+ let pix:Vec<_>=q.rgb16.iter().map(|p|transform.apply(p.map(|v|v as f64/65535.)).ok_or("invalid managed RGB")).collect::<Result<_,_>>()?;
+ solve_pixels(q,&pix)
+}
+fn solve_pixels(q:&Request,pix:&[[f64;3]])->Result<Estimate,&'static str>{
+ let(w,h)=(q.width,q.height);let n=w*h;
  let mut means=[[0.;3];2];let mut count=[0usize;2];let mut unknown=vec![];let mut index=vec![usize::MAX;n];
  for(i,&t)in q.trimap.iter().enumerate(){if t==128{index[i]=unknown.len();unknown.push(i)}else{let k=usize::from(t==255);count[k]+=1;for j in 0..3{means[k][j]+=pix[i][j]}}}
  if count.contains(&0)||unknown.len()>8192{return Err("trimap evidence or unknown pixel budget")}
