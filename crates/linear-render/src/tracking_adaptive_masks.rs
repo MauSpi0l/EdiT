@@ -84,7 +84,7 @@ pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:imp
  let Some(o)=measured[k].observations.iter().find(|x|x.detection_index==Some(c.detection_index))else{audit.rejected+=1;continue};
  let Some((b,inside))=geometry(&mask,w,h,d.bbox)else{audit.rejected+=1;continue};
  if d.confidence<0.25||inside<0.80||iou(b,d.bbox)<0.50||(!anchors.contains_key(&o.id)&&anchors.len()>=8){audit.rejected+=1;continue}
- anchors.insert(o.id,Seed{at:f.frame,anchor:Anchor::prepare(&gray,&mask,w,h)?,boxx:b});audit.bound+=1;
+ anchors.insert(o.id,Seed{at:f.frame,anchor:Anchor::prepare_dense(&gray,&mask,w,h)?,boxx:b});audit.bound+=1;
  items.insert(o.id,Item{id:o.id,state:"semantic_anchor",anchor_frame:f.frame,bbox:Some(b),mask_runs:Some(runs(&mask)),model:"r21",uncertainty:0.,measured_index:Some(c.detection_index)});
  }
  }
