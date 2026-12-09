@@ -55,6 +55,28 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     assert page.locator('.clip[data-role=video]').count()==2
     bounds=page.locator('.clip[data-role=video]').evaluate_all("(els)=>els.map(e=>({x:e.getBoundingClientRect().x,w:e.getBoundingClientRect().width}))")
     assert bounds[1]['x']>bounds[0]['x']+bounds[0]['w']-2,bounds
+    # Native timeline R2: navigation, zoom, staged direct trim and cancellation.
+    page.locator('#frame').fill('0');page.locator('#nextCut').click();assert page.locator('#frame').input_value()=='30'
+    page.locator('#timelineZoom').fill('4');expect(page.locator('#timelineWindow')).to_contain_text('–')
+    page.locator('#fitTimeline').click();expect(page.locator('#timelineWindow')).to_have_text('0–60 f')
+    page.locator('#snapTimeline').uncheck()
+    edge=page.locator('.clip[data-role=video]').nth(1).locator('.trim-handle.end').bounding_box()
+    rail=page.locator('.clip[data-role=video]').nth(1).locator('..').bounding_box()
+    page.mouse.move(edge['x']+edge['width']/2,edge['y']+edge['height']/2)
+    page.mouse.down();page.mouse.move(edge['x']+edge['width']/2-rail['width']*5/60,edge['y']+edge['height']/2,steps=6);page.mouse.up()
+    expect(page.locator('#commit')).to_be_enabled(timeout=15000)
+    expect(page.locator('#editImpact')).to_contain_text('elementos afectados')
+    assert json.loads(cmd('edit-status',journal))['revision']==1
+    expect(page.locator('.edit-ghost')).to_be_visible()
+    page.screenshot(path=str(root/'preview/native-timeline-r2.png'))
+    page.locator('#cancelEdit').click();assert page.locator('#commit').is_disabled();assert page.locator('.edit-ghost').count()==0
+    page.locator('.clip[data-role=video]').nth(0).click()
+    page.locator('.clip[data-role=video]').nth(1).click(modifiers=['Shift'])
+    expect(page.locator('#selectionCount')).to_have_text('2 seleccionados')
+    # Boundary violation must not publish a transaction.
+    page.locator('#nudgeRight').click();expect(page.locator('#status')).to_contain_text('fuera de rango',timeout=15000)
+    assert json.loads(cmd('edit-status',journal))['revision']==1
+    page.locator('#snapTimeline').check()
     page.locator('#frame').fill('15');page.locator('#show').click();expect(page.locator('#status')).to_contain_text('Cuadro nativo · 15',timeout=90000)
     rgb=page.locator('#proof').evaluate("c=>Array.from(c.getContext('2d').getImageData(c.width/2|0,c.height/2|0,1,1).data)")
     reference=p/'reference.ppm';cmd('sequence-proof',journal,15,480,reference)
@@ -90,6 +112,6 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     browser.close()
    assert proc.wait(timeout=15)==0
    (root/'validation').mkdir(exist_ok=True)
-   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'av_logical_presentation':metrics,'acoustic_analysis':report,'agent_native_result':agent,'agent_cache_reuse':True,'page_errors':errors},indent=2))
+   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'av_logical_presentation':metrics,'acoustic_analysis':report,'agent_native_result':agent,'agent_cache_reuse':True,'timeline_r2':{'zoom_fit':True,'boundary_navigation':True,'drag_preview_nonmutating':True,'cancelled':True,'multi_selection':True,'out_of_range_rejected':True},'page_errors':errors},indent=2))
   finally:
    if proc.poll() is None:proc.terminate();proc.wait(timeout=10)
