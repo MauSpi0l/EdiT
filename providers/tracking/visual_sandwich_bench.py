@@ -1,7 +1,7 @@
 """PR015 B visual audit: held-out-in-time MOT17 excerpts; no GT at inference.
 Mask box quality is not independent pixel accuracy. Research-only corpus.
 """
-import argparse,hashlib,json,tempfile,time
+import argparse,configparser,hashlib,json,tempfile,time
 from pathlib import Path
 import cv2 as cv
 import numpy as np
@@ -19,9 +19,9 @@ def resize(rgb,limit):
     h,w=rgb.shape[:2];s=min(1.,limit/max(h,w))
     return np.ascontiguousarray(cv.resize(rgb,(max(1,round(w*s)),max(1,round(h*s))),interpolation=cv.INTER_AREA))
 
-def observations(det,rgb,tiles=False):
+def observations(det,rgb,tiles=False,base=None,cache=None):
     h,w=rgb.shape[:2]
-    base=[dict(d,source='global') for d in det.detect(resize(rgb,768),threshold=.1)['regions'] if d['class_id']==0]
+    if base is None:base=[dict(d,source='global') for d in det.detect(resize(rgb,768),threshold=.1)['regions'] if d['class_id']==0]
     candidates=base.copy()
     if tiles:
         # Four overlapping tiles. Preserve actual measured boxes, not averages.
@@ -39,7 +39,13 @@ def observations(det,rgb,tiles=False):
     for d in sorted(candidates,key=lambda q:(-q['confidence'],q['source'])):
         if not any(iou(d['bbox'],z['bbox'])>=.55 for z in kept):kept.append(d)
     audit=dict(global_count=len(base),raw_candidates=len(candidates),retained=min(32,len(kept)),cap_dropped=max(0,len(kept)-32),suppressed=len(candidates)-len(kept),tile_retained=sum(d['source']=='tile' for d in kept[:32]),tile_only=sum(d['source']=='tile' and not any(iou(d['bbox'],z['bbox'])>=.5 for z in base) for d in kept[:32]))
-    return [dict(bbox=d['bbox'],class_id=0,confidence=d['confidence'],appearance=appearance(rgb,d['bbox']),regions=regional(rgb,d['bbox']),spatial=describe(rgb,d['bbox'])) for d in kept[:32]],audit
+    if cache is None:cache={}
+    rows=[]
+    for d in kept[:32]:
+        key=tuple(d['bbox'])
+        if key not in cache:cache[key]=dict(appearance=appearance(rgb,d['bbox']),regions=regional(rgb,d['bbox']),spatial=describe(rgb,d['bbox']))
+        rows.append(dict(bbox=d['bbox'],class_id=0,confidence=d['confidence'],**cache[key]))
+    return rows,audit
 
 def raw(rows):
     return dict(frames=[dict(frame=r['frame'],observations=[dict(id=j+1,bbox=d['bbox'],confidence=d['confidence']) for j,d in enumerate(r['detections'])]) for r in rows])
@@ -62,11 +68,34 @@ def mask_profile(report,w,h):
         frames.append(dict(frame=f['frame'],observations=obs))
     return dict(frames=frames)
 
+def cooperative_fusion(report,w,h):
+    # Keep all actual measured observations. Masks add ONLY missing identities;
+    # never substitute measured extents with a smaller visible silhouette.
+    frames=[];audit=dict(measured=0,mask_only=0,mask_conflict=0)
+    masks=mask_profile(report,w,h)['frames']
+    for measured,mask in zip(report['measured'],masks):
+        assert measured['frame']==mask['frame']
+        obs=[dict(v) for v in measured['observations'] if v.get('bbox') is not None]
+        ids={v['id'] for v in obs};audit['measured']+=len(obs)
+        for v in mask['observations']:
+            if v['id'] in ids:continue
+            if any(iou(v['bbox'],u['bbox'])>=.5 for u in obs):audit['mask_conflict']+=1;continue
+            obs.append(v);ids.add(v['id']);audit['mask_only']+=1
+        frames.append(dict(frame=measured['frame'],observations=sorted(obs,key=lambda v:v['id'])))
+    return dict(frames=frames,audit=audit)
+
 def run_sequence(a,seq,det,model,root):
     import torch
     from sam2.sam2_image_predictor import SAM2ImagePredictor
     rows0=[];rows1=[];planes=[];aud=[];prev=None;prev_boxes=[];source_hash=hashlib.sha256();t=time.perf_counter()
     first=241;count=24
+    cfg=configparser.ConfigParser();cfg.read(seq/'seqinfo.ini')
+    if cfg.has_option('Sequence','seqLength'):count=min(count,cfg.getint('Sequence','seqLength')-first+1)
+    else:
+        indices=[int(p.stem) for p in (seq/'img1').glob('*.jpg') if p.stem.isdigit()]
+        if not indices:raise ValueError('no source images')
+        count=min(count,max(indices)-first+1)
+    if count<1:raise ValueError('empty fixed excerpt')
     for i in range(first,first+count):
         p=seq/'img1'/f'{i:06d}.jpg';data=p.read_bytes();source_hash.update(hashlib.sha256(data).digest())
         bgr=cv.imdecode(np.frombuffer(data,np.uint8),cv.IMREAD_COLOR)
@@ -74,7 +103,9 @@ def run_sequence(a,seq,det,model,root):
         rgb=cv.cvtColor(bgr,cv.COLOR_BGR2RGB);h,w=rgb.shape[:2]
         low=resize(rgb,192);gray=cv.cvtColor(low,cv.COLOR_RGB2GRAY)
         shift,cam_audit=camera(prev,gray,prev_boxes) if prev is not None else (None,dict(state='reset'))
-        ds0,z0=observations(det,rgb);ds1,z1=observations(det,rgb,True)
+        base=[dict(d,source='global') for d in det.detect(resize(rgb,768),threshold=.1)['regions'] if d['class_id']==0];cache={}
+        ds0,z0=observations(det,rgb,base=base,cache=cache);ds1,z1=observations(det,rgb,True,base=base,cache=cache)
+        z1['shared_feature_entries']=len(cache);z1['global_inference_reused']=True
         frame=i-first+1
         for ds,rows in [(ds0,rows0),(ds1,rows1)]:rows.append(dict(frame=frame,detections=ds,camera_shift=shift,cut=False))
         planes.append((dict(frame=frame,analysis_raster_sha256=digest(low),ranked_regions=[dict(bbox=d['bbox']) for d in ds1]),low))
@@ -113,6 +144,7 @@ def run_sequence(a,seq,det,model,root):
         return result
     cooperative,_,mask_ms=native(a.exe,identity,planes,rows1,provider,root,'mask',exact_reuse=True,exact_hold=True,association='history')
     hh,ww=planes[0][1].shape[:2];profiles['cooperative_mask_boxes']=mask_profile(cooperative,ww,hh)
+    profiles['cooperative_fusion_r3']=cooperative_fusion(cooperative,ww,hh)
     assert any(f['observations'] for f in profiles['multiscale_history']['frames']), 'empty visual tracker'
     # Annotation access begins only here. Compare public detections on same excerpt.
     public,public_audit=prepare(seq/'det'/'det.txt',w,h,first+count-1)
@@ -150,7 +182,7 @@ def main():
     a=p.parse_args();a.exe=str(Path(a.exe).resolve());selftest()
     det=OrtDetector(a.model,a.sha,threads=2)
     if sha(a.sam)!=a.sam_sha:raise ValueError('SAM checkpoint identity')
-    model=sam_model(a.sam);out=dict(scope='MOT17 frames 241-264, box GT only; SAM2 cooperative mask-derived boxes, not mask GT; research-only; no gate promotion',sequences={})
+    model=sam_model(a.sam);out=dict(scope='MOT17 frames 241 through min(264, seqLength), box GT only; SAM2 cooperative mask-derived boxes, not mask GT; research-only; no gate promotion',sequences={})
     with tempfile.TemporaryDirectory() as td:
         for name in ('MOT17-04-FRCNN','MOT17-09-FRCNN'):
             root=Path(td)/name;root.mkdir();out['sequences'][name]=run_sequence(a,Path(a.root)/name,det,model,root)
