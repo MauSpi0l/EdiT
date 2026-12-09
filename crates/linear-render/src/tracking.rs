@@ -28,7 +28,7 @@ pub enum MotionModel{#[default] Similarity,Affine}
 #[derive(Clone,Debug,Serialize)]
 pub struct ManualReport{pub roto:crate::vfx::Roto,pub points:Vec<ManualKey>,pub complete:bool,pub stopped_at:Option<u64>,pub decoder_opens:u64,pub evidence:Vec<ManualEvidence>}
 fn inside(p:[f32;2])->bool{p.iter().all(|v|v.is_finite()&&(0.0..=1.).contains(v))}
-fn polygon_valid(p:&[[f32;2]])->bool{
+pub fn polygon_valid(p:&[[f32;2]])->bool{
  if p.len()<3||p.len()>64||!p.iter().all(|v|inside(*v)){return false}
  let area=p.iter().zip(p.iter().cycle().skip(1)).map(|(a,b)|a[0]*b[1]-a[1]*b[0]).sum::<f32>().abs()/2.;
  if area<=0.0001||!p.iter().zip(p.iter().cycle().skip(1)).all(|(a,b)|(a[0]-b[0]).hypot(a[1]-b[1])>0.0001){return false}
@@ -249,4 +249,15 @@ pub fn manual_clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64
 #[cfg(test)]mod adaptive_tests{use super::*;
  #[test]fn adaptive_majority_requires_spatial_coverage(){let a=[[0.2,0.2],[0.3,0.2],[0.2,0.3],[0.3,0.3],[0.6,0.2],[0.2,0.6],[0.6,0.6],[0.4,0.4]];let mut b=a.map(|p|Some([p[0]+0.1,p[1]+0.05]));for i in [1,3,7]{b[i]=None}assert!(robust_fit_policy(&a,&b,100,100,MotionModel::Similarity,false).is_none());assert_eq!(robust_fit_policy(&a,&b,100,100,MotionModel::Similarity,true).unwrap().1.iter().filter(|v|**v).count(),5);let mut c=a.map(|p|Some([p[0]+0.1,p[1]+0.05]));for i in [4,5,6]{c[i]=None}assert!(robust_fit_policy(&a,&c,100,100,MotionModel::Similarity,true).is_none());}
  #[test]fn directional_center(){let mut a=vec![0;96*64];let mut b=a.clone();for y in 15..26{for x in 15..26{let v=((x*67+y*103+x*y*29)%251)as u8;a[y*96+x]=v;b[(y+3)*96+x+40]=v;}}let q=locate_near(&a,&b,96,64,20,20,5,[60,23],[8,8]).unwrap();assert!(q.accepted);assert_eq!((q.x,q.y),(60,23));}
+}
+
+/// Verified untransformed source raster at the source clock, not a composed preview.
+pub fn source_raster(asset:&douno_core::Asset,sample:u64,assume:bool,cancel:&dyn Fn()->bool)->Result<(usize,usize,Vec<u8>)>{
+ let source=crate::source::Source::inspect(asset,assume,Some(192))?;
+ let ordinal=source.ordinal(sample)?;let mut dec=std::collections::BTreeMap::new();let mut opens=0;
+ crate::source::load_at(&mut dec,1,&source,ordinal,&mut opens,cancel)?;
+ let raw=&dec[&1].raw;let(w,h)=(source.w,source.h);if raw.len()!=w*h*8||w<3||h<3{return Err("Unexpected source raster".into())}
+ let mut ppm=format!("P6\n{w} {h}\n255\n").into_bytes();ppm.extend(raw.chunks_exact(8).flat_map(|q|[q[1],q[3],q[5]]));
+ if douno_media_io::hash(&asset.path)?!=asset.id{return Err("Mask source changed".into())}
+ Ok((w,h,ppm))
 }

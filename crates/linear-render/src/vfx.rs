@@ -56,3 +56,22 @@ impl BezierMask{
 #[cfg(test)]mod bezier_tests{use super::*;
  #[test]fn ellipse_adapter(){let m=BezierMask{keys:vec![BezierKey{frame:0,vertices:ellipse_vertices([0.5,0.5],[0.2,0.3])},BezierKey{frame:10,vertices:ellipse_vertices([0.6,0.5],[0.2,0.3])}],feather:0.01};let r=m.to_roto().unwrap();assert_eq!(r.keys[0].points.len(),32);assert!((r.at(5)[0][0]-0.55).abs()<1e-6);assert_eq!(r.coverage(&r.at(5),[0.55,0.5]),1.);assert_eq!(r.coverage(&r.at(5),[0.05,0.05]),0.);}
 }
+
+/// One-pixel edge falloff adapted from FilmCraft render/src/mask.rs at
+/// 9e131cf131a3878d73ef3a853f2ff788e5f2a9c3, MIT; see third_party/filmcraft.
+/// Distances are in output raster pixels, preserving aspect and zoom.
+impl Roto{
+ pub fn hard_coverage_pixels(&self,points:&[[f32;2]],p:[f32;2],size:[f32;2])->f32{
+  let [w,h]=size;let mut inside=false;let mut d2=f32::INFINITY;
+  for(a,b)in points.iter().zip(points.iter().cycle().skip(1)){
+   if (a[1]>p[1])!=(b[1]>p[1])&&p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0]{inside=!inside}
+   let(dx,dy)=((b[0]-a[0])*w,(b[1]-a[1])*h);let(qx,qy)=((p[0]-a[0])*w,(p[1]-a[1])*h);
+   let l2=dx*dx+dy*dy;let t=if l2>0.{((qx*dx+qy*dy)/l2).clamp(0.,1.)}else{0.};
+   let(ex,ey)=(qx-dx*t,qy-dy*t);d2=d2.min(ex*ex+ey*ey);
+  }
+  let d=d2.sqrt();let a=(0.5+if inside{d}else{-d}).clamp(0.,1.);if self.invert{1.-a}else{a}
+ }
+}
+#[cfg(test)]mod raster_edge_tests{use super::*;
+ #[test]fn fractional_edge_and_aspect(){let r=Roto{keys:vec![RotoKey{frame:0,points:vec![[0.25,0.25],[0.75,0.25],[0.75,0.75],[0.25,0.75]]}],feather:0.,invert:false};let p=r.at(0);let f=|x,y|r.hard_coverage_pixels(&p,[x,y],[200.,100.]);assert!((f(0.25,0.5)-0.5).abs()<1e-6);assert!((f(0.25+0.25/200.,0.5)-0.75).abs()<1e-5);assert!((f(0.5,0.25-0.25/100.)-0.25).abs()<1e-5);assert_eq!(f(0.5,0.5),1.);assert_eq!(f(0.1,0.1),0.);}
+}
