@@ -178,6 +178,15 @@ fn mixed_hdr_sequence_delivery(){
  let get=|frame:u32|{let raw=dir.join(format!("patch-{frame}.raw"));let filter=format!("select=eq(n\\,{frame}),zscale=pin=2020:tin=smpte2084:min=2020_ncl:rin=limited:p=2020:t=smpte2084:m=gbr:r=full,format=gbrp16le,format=rgb48le");r.ff(args(&["-i",out.to_str().unwrap(),"-vf",&filter,"-frames:v","1","-f","rawvideo",raw.to_str().unwrap()]),None,false).unwrap();let bytes=fs::read(raw).unwrap();assert_eq!(bytes.len(),320*180*6);let i=(90*320+160)*6;douno_linear_render::hdr::pq_decode(u16::from_le_bytes([bytes[i],bytes[i+1]])as f64/65535.)};
  let a=get(10);let b=get(40);assert!((a-203.).abs()<15.,"SDR white={a}");assert!(b>400.&&b<800.,"HDR patch={b}");
  let proof=dir.join("proof.ppm");sequence::proof_hdr(&journal,40,&proof,&r,&cfg).unwrap();assert!(fs::read(proof).unwrap().starts_with(b"P6\n320 180\n255\n"));
+ let view=commands::view(&journal).unwrap();let item=view.document.sequence.tracks.iter().find(|t|t.role==douno_core::project_v2::Role::Video).unwrap().items.first().unwrap();
+ let douno_core::project_v2::Source::Media(source)=&item.source else{panic!("media")};
+ let motion=timeline_effects::Motion{zoom_ppm:1000000,x_ppm:0,y_ppm:0,rotation_mdeg:0,opacity_ppm:1000000,exposure_milli_ev:1000,opacity_keys:vec![]};
+ commands::commit(&journal,commands::Request{expected_revision:0,request_id:"hdr-motion".into(),change:commands::Action::Edit{ops:vec![commands::Edit::SetMotion{id:item.id.clone(),source_sha256:source.clone(),motion}]}}).unwrap();
+ commands::commit(&journal,commands::Request{expected_revision:1,request_id:"hdr-mask".into(),change:commands::Action::Edit{ops:vec![commands::Edit::SetRotoMask{id:item.id.clone(),source_sha256:source.clone(),points_ppm:vec![[0,0],[750000,0],[750000,1000000],[0,1000000]],feather_ppm:0}]}}).unwrap();
+ let edited=dir.join("edited-pq.mp4");let edited_rep=sequence::render_hdr(&journal,&edited,&cache,&r,128,&cfg).unwrap();assert_eq!(edited_rep["revision"],2);assert_eq!(edited_rep["frames"],60);assert_eq!(edited_rep["samples_per_channel"],96000);
+ let raw=dir.join("edited.raw");r.ff(args(&["-i",edited.to_str().unwrap(),"-vf","select=eq(n\\,10),zscale=pin=2020:tin=smpte2084:min=2020_ncl:rin=limited:p=2020:t=smpte2084:m=gbr:r=full,format=gbrp16le,format=rgb48le","-frames:v","1","-f","rawvideo",raw.to_str().unwrap()]),None,false).unwrap();
+ let bytes=fs::read(raw).unwrap();let read=|x:usize|{let i=(90*320+x)*6;douno_linear_render::hdr::pq_decode(u16::from_le_bytes([bytes[i],bytes[i+1]])as f64/65535.)};let lit=read(160);let dark=read(290);assert!(lit>a*1.7&&lit<a*2.3&&dark<5.,"edited HDR {lit}/{dark}, original {a}");
+ println!("PR015_HDR_EFFECT_ACCEPTANCE {}",json!({"original_nits":a,"exposure_nits":lit,"masked_nits":dark,"receipt":edited_rep}));
  println!("HDR_SEQUENCE_ACCEPTANCE {}",json!({"frames":60,"samples_per_channel":96000,"sdr_white_nits":a,"hdr_patch_nits":b,"receipt":rep,"proof":"sdr approximation"}));
 }
 
