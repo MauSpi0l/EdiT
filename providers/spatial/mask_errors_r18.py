@@ -7,7 +7,7 @@ from small_regions import iou
 def assign(truth,pred,metric,threshold=.5):
     # Max cardinality bipartite matching; prefer larger overlap for stable
     # diagnostics, but do not conflate it with maximum-weight assignment.
-    edges=[[j for _,j in sorted(((metric(a,b),j) for j,b in enumerate(pred)),key=lambda v:(-v[0],v[1])) if metric(a,pred[j])>=threshold] for a in truth]
+    edges=[[j for value,j in sorted(((metric(a,b),j) for j,b in enumerate(pred)),key=lambda v:(-v[0],v[1])) if value>=threshold] for a in truth]
     owner={}
     def add(i,seen):
         for j in edges[i]:
@@ -50,3 +50,8 @@ def diagnose(boxes,truth,rows,selected):
 def oracle(truth,rows,include_retry=False,filtered=False):
     pool=[q['mask'] for r in rows for q in (r['raw']+r['retry'] if include_retry else r['raw']) if not filtered or strict(q)]
     return len(assign(truth,pool,mask_iou))
+
+def prompt_oracle(truth,rows,include_retry=False,filtered=False):
+    """One output per prompt; distinct from unlimited raw-mask pool ceiling."""
+    pools=[[q['mask'] for q in (r['raw']+r['retry'] if include_retry else r['raw']) if not filtered or strict(q)] for r in rows]
+    return len(assign(truth,pools,lambda a,p:max((mask_iou(a,b) for b in p),default=0.)))
