@@ -268,7 +268,7 @@ pub fn mask_request(journal:&Path,item:&str,frame:u64,expected:u64,report:&Path,
  if fs::metadata(report)?.len()>65536{return Err(err("Mask report budget"))}
  let value:Value=serde_json::from_slice(&fs::read(report)?)?;
  let (status,sha,w,h,ppm)=mask_source(journal,item,frame,r)?;
- if status.revision!=expected||value["schema"]!=1||value["provider"]!="opencv"||value["state"]!="mask_candidate"||value["applied"]!=false||value["grid"]!=json!([w,h])||value["input_a_sha256"]!=format!("{:x}",Sha256::digest(&ppm)){return Err(err("Stale revision or mismatched source mask evidence"))}
+ if status.revision!=expected||value["schema"]!=1||!matches!(value["provider"].as_str(),Some("opencv"|"sam2"))||value["state"]!="mask_candidate"||value["applied"]!=false||value["grid"]!=json!([w,h])||value["input_a_sha256"]!=format!("{:x}",Sha256::digest(&ppm)){return Err(err("Stale revision or mismatched source mask evidence"))}
  let points:Vec<[f64;2]>=serde_json::from_value(value["polygon"].clone())?;
  if !(3..=64).contains(&points.len())||points.iter().flatten().any(|x|!x.is_finite()||!(0.0..=1.).contains(x)){return Err(err("Mask polygon outside source space"))}
  let points_ppm=points.into_iter().map(|p|p.map(|x|(x*1000000.).round()as u32)).collect();
