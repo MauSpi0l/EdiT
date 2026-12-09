@@ -109,7 +109,7 @@ fn cost(t:&Track,d:&Detection,f:u64,weak:bool,geometry:bool)->f64{
 }
 /// Rectangular Hungarian minimization, rows <= columns, dummy unassigned
 /// columns supplied by caller. O(n^2 m). Deterministic stable tie order.
-fn assign(a:&[Vec<f64>])->Vec<usize>{
+pub(crate) fn assign(a:&[Vec<f64>])->Vec<usize>{
  let n=a.len();if n==0{return vec![]}let m=a[0].len();
  let(mut u,mut v,mut p,mut way)=(vec![0.;n+1],vec![0.;m+1],vec![0usize;m+1],vec![0usize;m+1]);
  for i in 1..=n{p[0]=i;let mut j0=0;let mut minv=vec![f64::INFINITY;m+1];let mut used=vec![false;m+1];
