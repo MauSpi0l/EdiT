@@ -151,6 +151,17 @@ fn anchored(q:&m::Request,base:&[Row])->Profile{
  audit.ms=elapsed(start);Profile{frames:rows,audit}
 }
 pub fn run_t08_anchored(q:&m::Request)->Result<Profile,String>{let(base,ms)=baseline_policy(q,m::Policy::Cooperate)?;let mut p=anchored(q,&base);p.audit.ms+=ms;verify(q,&p)?;Ok(p)}
+pub fn run_t12(q:&m::Request)->Result<Report,String>{
+ let(base,baseline_ms)=baseline(q)?;
+ let(coop,cm)=baseline_policy(q,m::Policy::Cooperate)?;
+ let mut reference=anchored(q,&coop);reference.audit.ms+=cm;
+ let mut profiles=BTreeMap::from([("baseline",Profile{frames:base,audit:Audit{ms:baseline_ms,..Audit::default()}}),("t08",reference)]);
+ for (name,policy) in [("conservative",m::Policy::Conservative),("temporal",m::Policy::TemporalSandwich),("local",m::Policy::LocalSandwich),("global",m::Policy::GlobalSandwich)]{
+ let(b,ms)=baseline_policy(q,policy)?;let mut a=anchored(q,&b);a.audit.ms+=ms;profiles.insert(name,a);
+ }
+ for p in profiles.values(){verify(q,p)?;}
+ Ok(Report{source_sha256:q.source_sha256.clone(),profiles,baseline_ms,applied:false,scope:"T12 fixed history and ambiguity policies, exact row lower-bound shortcut; no promotion"})
+}
 pub fn run_t11(q:&m::Request)->Result<Report,String>{
  let(base,baseline_ms)=baseline(q)?;
  let(coop,cm)=baseline_policy(q,m::Policy::Cooperate)?;
