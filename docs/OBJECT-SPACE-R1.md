@@ -18,3 +18,5 @@ Seed coordinates are normalized to the original source, not output viewport. Sho
  
 ## Acceptance
 Locked domain tests for training, movement, occlusion recovery and duplicate rejection. Real-media production fixture measures mean IoU against known rectangles, wall clock (includes decoding), tracking coverage, decoder opens and native proof. Target mean IoU >= 0.70 on this synthetic fixture, not a real-world accuracy claim. Future external benchmark: LaSOT success AUC, normalized precision, lost/recovery rate, latency, memory, and crop retention; compare identical input and hardware.
+
+Spatial relation: each accepted observation reports normalized center, box area fraction and displacement from the previous accepted consecutive frame. Displacement is absent after a gap. Boundary evidence penalizes candidate boxes that collapse into an interior patch. These are measured 2D image-plane proxies, not metric depth or physical velocity.

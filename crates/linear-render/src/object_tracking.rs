@@ -30,7 +30,15 @@ impl Tracker{
  if bg.iter().sum::<f32>()<0.9||hist_sim(&anchor.hist,&bg)>0.85{return Err("Object appearance insufficiently distinct from surrounding pixels".into())}
  Ok(Self{w,h,learned:anchor.clone(),anchor,bg,last:r,velocity:[0.;2],lost:0})
  }
- fn rank(&self,_r:Rect,f:&Feature)->f32{let anchor=similarity(&self.anchor,f);let adaptive=similarity(&self.learned,f);let fg=hist_sim(&self.anchor.hist,&f.hist);let bg=hist_sim(&self.bg,&f.hist);if anchor<0.72||fg-bg<0.12{return 0.}0.65*anchor+0.35*adaptive}
+ fn rank(&self,r:Rect,f:&Feature,rgb:&[u8])->f32{let anchor=similarity(&self.anchor,f);let adaptive=similarity(&self.learned,f);let fg=hist_sim(&self.anchor.hist,&f.hist);let bg=hist_sim(&self.bg,&f.hist);if anchor<0.72||fg-bg<0.12{return 0.}
+ // The immediate exterior should differ from the object. This discourages
+ // scale collapse into a small interior patch of the same color.
+ let mut ring=[0.;64];let mut n=0.;let mut add=|x:usize,y:usize|{ring[bin(&rgb[(y*self.w+x)*3..][..3])]+=1.;n+=1.;};
+ for i in 0..8{let x=r.x+(2*i+1)*r.w/16;let y=r.y+(2*i+1)*r.h/16;if r.y>0{add(x,r.y-1)}if r.y+r.h<self.h{add(x,r.y+r.h)}if r.x>0{add(r.x-1,y)}if r.x+r.w<self.w{add(r.x+r.w,y)}}
+ if n>0.{for x in &mut ring{*x/=n}}
+ let boundary=if n>0.{1.-hist_sim(&self.anchor.hist,&ring)}else{0.};
+ 0.85*(0.65*anchor+0.35*adaptive)+0.15*boundary
+ }
  pub fn step(&mut self,rgb:&[u8])->Result<Observation>{
  if rgb.len()!=self.w*self.h*3{return Err("Object frame size changed".into())}
  let center=self.last.center();let global=self.lost>0;let predicted=[center[0]+self.velocity[0],center[1]+self.velocity[1]];
@@ -38,12 +46,12 @@ impl Tracker{
  for scale in [0.85f32,1.,1.18]{let w=((self.last.w as f32*scale).round()as usize).clamp(8,self.w);let h=((self.last.h as f32*scale).round()as usize).clamp(8,self.h);
  let radius=(self.last.w.max(self.last.h)*2).clamp(12,48)as f32;
  let (xmin,xmax,ymin,ymax)=if global{(0,self.w-w,0,self.h-h)}else{let x=predicted[0]-w as f32/2.;let y=predicted[1]-h as f32/2.;((x-radius).max(0.).min((self.w-w)as f32)as usize,(x+radius).max(0.).min((self.w-w)as f32)as usize,(y-radius).max(0.).min((self.h-h)as f32)as usize,(y+radius).max(0.).min((self.h-h)as f32)as usize)};
- for y in (ymin..=ymax).step_by(3).chain(std::iter::once(ymax)){for x in (xmin..=xmax).step_by(3).chain(std::iter::once(xmax)){let r=Rect{x,y,w,h};let score=self.rank(r,&feature(rgb,self.w,r));if score>0.{candidates.push((score,r));}}}
+ for y in (ymin..=ymax).step_by(3).chain(std::iter::once(ymax)){for x in (xmin..=xmax).step_by(3).chain(std::iter::once(xmax)){let r=Rect{x,y,w,h};let score=self.rank(r,&feature(rgb,self.w,r),rgb);if score>0.{candidates.push((score,r));}}}
  }
  let order=|a:&(f32,Rect),b:&(f32,Rect)|b.0.total_cmp(&a.0).then_with(||{let d=|r:Rect|{let c=r.center();(c[0]-predicted[0]).powi(2)+(c[1]-predicted[1]).powi(2)};d(a.1).total_cmp(&d(b.1))});
  candidates.sort_by(order);
  let mut refine=Vec::<Rect>::new();for &(_,r) in &candidates{if refine.iter().all(|q|q.iou(r)<0.25){refine.push(r);if refine.len()==4{break}}}
- for r in refine{for y in r.y.saturating_sub(3)..=(r.y+3).min(self.h-r.h){for x in r.x.saturating_sub(3)..=(r.x+3).min(self.w-r.w){let q=Rect{x,y,..r};let score=self.rank(q,&feature(rgb,self.w,q));if score>0.{candidates.push((score,q))}}}}candidates.sort_by(order);
+ for r in refine{for y in r.y.saturating_sub(3)..=(r.y+3).min(self.h-r.h){for x in r.x.saturating_sub(3)..=(r.x+3).min(self.w-r.w){let q=Rect{x,y,..r};let score=self.rank(q,&feature(rgb,self.w,q),rgb);if score>0.{candidates.push((score,q))}}}}candidates.sort_by(order);
  let (score,rect)=candidates.first().copied().unwrap_or((0.,self.last));let second=candidates.iter().find(|(_,r)|rect.iou(*r)<0.25).map(|x|x.0).unwrap_or(0.);let margin=score-second;
  if score<0.78||margin<0.055{self.lost=self.lost.saturating_add(1);self.velocity=[0.;2];return Ok(Observation{rect:None,confidence:score,margin,state:if score>=0.78{"ambiguous"}else{"lost"},updated:false})}
  let recovered=self.lost>0;let next=rect.center();self.velocity=if recovered{[0.;2]}else{[next[0]-center[0],next[1]-center[1]]};self.last=rect;self.lost=0;
@@ -55,11 +63,12 @@ impl Tracker{
  fn scene(rects:&[Rect])->Vec<u8>{let mut a=vec![20;96*64*3];for r in rects{for y in r.y..r.y+r.h{for x in r.x..r.x+r.w{let i=(y*96+x)*3;a[i..i+3].copy_from_slice(&[220,if (x-r.x)*2<r.w{20}else{100},40]);}}}a}
  #[test]fn tracks_occlusion_and_recovers(){let a=Rect{x:12,y:20,w:16,h:16};let b=Rect{x:18,y:23,..a};let c=Rect{x:60,y:32,..a};let mut t=Tracker::train(&scene(&[a]),96,64,a).unwrap();assert!(t.step(&scene(&[b])).unwrap().rect.unwrap().iou(b)>0.65);assert!(t.step(&scene(&[])).unwrap().rect.is_none());let q=t.step(&scene(&[c])).unwrap();assert_eq!(q.state,"recovered");assert!(q.rect.unwrap().iou(c)>0.65);assert!(!q.updated);}
  #[test]fn duplicate_after_loss_rejected(){let a=Rect{x:12,y:20,w:16,h:16};let b=Rect{x:60,y:20,..a};let mut t=Tracker::train(&scene(&[a]),96,64,a).unwrap();assert!(t.step(&scene(&[])).unwrap().rect.is_none());let q=t.step(&scene(&[a,b])).unwrap();assert!(q.rect.is_none());assert!(!q.updated);}
+ #[test]fn changing_scale_stays_on_object(){let a=Rect{x:12,y:20,w:16,h:16};let b=Rect{x:14,y:21,w:19,h:19};let mut t=Tracker::train(&scene(&[a]),96,64,a).unwrap();let q=t.step(&scene(&[b])).unwrap().rect.unwrap();assert!(q.iou(b)>0.65);assert!(q.w>=a.w);}
  #[test]fn flat_seed_rejected(){assert!(Tracker::train(&scene(&[]),96,64,Rect{x:12,y:20,w:16,h:16}).is_err());}
 }
 
 #[derive(Clone,Debug,Serialize)]
-pub struct TrackPoint{pub frame:u64,pub source_sample:u64,pub source_ordinal:usize,pub bbox:Option<[f32;4]>,pub confidence:f32,pub margin:f32,pub state:&'static str,pub updated:bool}
+pub struct TrackPoint{pub frame:u64,pub source_sample:u64,pub source_ordinal:usize,pub bbox:Option<[f32;4]>,pub center:Option<[f32;2]>,pub area_fraction:Option<f32>,pub displacement:Option<[f32;2]>,pub confidence:f32,pub margin:f32,pub state:&'static str,pub updated:bool}
 #[derive(Clone,Debug,Serialize)]
 pub struct TrackReport{pub clip:u64,pub source_sha256:String,pub width:usize,pub height:usize,pub observations:Vec<TrackPoint>,pub complete:bool,pub decoder_opens:u64,pub updates:usize,pub lost:usize,pub recovered:usize}
 /// Use the same PTS decoder, retime mapping and source identity as the compositor.
@@ -72,14 +81,15 @@ pub fn clip(p:&douno_core::Project,style:&crate::compositor::Style,id:u64,seed:[
  let (w,h)=(source.w,source.h);let x=(seed[0]*w as f32).floor()as usize;let y=(seed[1]*h as f32).floor()as usize;
  let rect=Rect{x,y,w:((seed[0]+seed[2])*w as f32).round()as usize-x,h:((seed[1]+seed[3])*h as f32).round()as usize-y};
  let mut tracker=None;let mut dec=std::collections::BTreeMap::new();let mut opens=0;let mut points=Vec::with_capacity(c.frames as usize);
- let mut updates=0;let mut lost=0;let mut recovered=0;
+ let mut updates=0;let mut lost=0;let mut recovered=0;let mut previous:Option<[f32;2]>=None;
  for f in 0..c.frames{if cancel(){return Err("Object tracking cancelled".into())}let sample=crate::retime::sample(&p.profile,c,style.retime.get(&id),f)?;let ordinal=source.ordinal(sample)?;
  crate::source::load_at(&mut dec,id,&source,ordinal,&mut opens,cancel)?;
  let raw=&dec[&id].raw;if raw.len()!=w*h*8{return Err("Unexpected native RGBA16 frame".into())}
  let rgb:Vec<u8>=raw.chunks_exact(8).flat_map(|q|[q[1],q[3],q[5]]).collect();
  let o=if let Some(t)=tracker.as_mut(){Tracker::step(t,&rgb)?}else{tracker=Some(Tracker::train(&rgb,w,h,rect)?);Observation{rect:Some(rect),confidence:1.,margin:1.,state:"seed",updated:false}};
  if o.updated{updates+=1}if o.rect.is_none(){lost+=1}if o.state=="recovered"{recovered+=1}
- points.push(TrackPoint{frame:f,source_sample:sample,source_ordinal:ordinal,bbox:o.rect.map(|r|r.normalized(w,h)),confidence:o.confidence,margin:o.margin,state:o.state,updated:o.updated});
+ let bbox=o.rect.map(|r|r.normalized(w,h));let center=bbox.map(|b|[b[0]+b[2]/2.,b[1]+b[3]/2.]);let displacement=center.zip(previous).map(|(a,b)|[a[0]-b[0],a[1]-b[1]]);previous=center;
+ points.push(TrackPoint{frame:f,source_sample:sample,source_ordinal:ordinal,bbox,center,area_fraction:bbox.map(|b|b[2]*b[3]),displacement,confidence:o.confidence,margin:o.margin,state:o.state,updated:o.updated});
  }
  if douno_media_io::hash(&a.path)?!=a.id{return Err("Tracked source changed".into())}
  Ok(TrackReport{clip:id,source_sha256:a.id.clone(),width:w,height:h,observations:points,complete:lost==0,decoder_opens:opens,updates,lost,recovered})
