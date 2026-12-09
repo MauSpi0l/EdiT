@@ -45,7 +45,10 @@ def load_shared(exe,source,frames):
         verified=verify_bundle(report,raw,frames)
         return report,verified,(time.perf_counter()-start)*1000
 
-def compose(exe,source,frames,nano=None,tiny=None,intent=None,recovery=False):
+def compose(exe,source,frames,nano=None,tiny=None,intent=None,recovery=False,sam=None,mask_scope='none'):
+    if mask_scope not in ('none','primary','all') or (mask_scope!='none' and sam is None):raise ValueError('mask scope requires model')
+    from semantic_sandwich import TemporalVerifier
+    temporal=TemporalVerifier()
     report,planes,ms=load_shared(exe,source,frames)
     memo={};out=[]
     for r,rgb in planes:
@@ -53,18 +56,33 @@ def compose(exe,source,frames,nano=None,tiny=None,intent=None,recovery=False):
         hit=key in memo
         if not hit:
             classic=primary(rgb)['proposals']
-            memo[key]=select(rgb,r['ranked_regions'],classic,nano,tiny,intent,recovery)
-        out.append(dict(frame=r['frame'],reused_exact=hit,**memo[key]))
-    return dict(schema=1,source_sha256=report['source_sha256'],shared_input_ms=ms,decoded_frames=report['decoded_frames'],unique_planes=report['shared_raster']['unique_planes'],frames=out,applied=False,scope='single native CFR30 decode, rank evidence; not source PTS or final masks')
+            selected=select(rgb,r['ranked_regions'],classic,nano,tiny,intent,recovery)
+            masks=None
+            if mask_scope!='none':
+                from intent_resolution import segment_targeted
+                q=selected['selection']
+                if mask_scope=='primary':q=dict(q,regions=q['regions'][:1])
+                masks=segment_targeted(rgb,q,sam)
+            memo[key]=dict(selected,segmentation=masks)
+        q=memo[key]['selection'];box=q['primary']['bbox'] if q['primary'] else None
+        verification=temporal.step(rgb,r['frame'],report['source_sha256'],box)
+        out.append(dict(frame=r['frame'],reused_exact=hit,temporal=verification,**memo[key]))
+    return dict(schema=1,source_sha256=report['source_sha256'],shared_input_ms=ms,decoded_frames=report['decoded_frames'],unique_planes=report['shared_raster']['unique_planes'],mask_scope=mask_scope,frames=out,applied=False,scope='single native CFR30 decode, requested mask evidence; not source PTS or export alpha')
 
 if __name__=='__main__':
     import argparse
     from yolox_provider import Detector
-    p=argparse.ArgumentParser();p.add_argument('--exe',type=Path,required=True);p.add_argument('--source',type=Path,required=True);p.add_argument('--frames',type=int,nargs='+',required=True);p.add_argument('--nano',type=Path);p.add_argument('--nano-sha');p.add_argument('--tiny',type=Path);p.add_argument('--tiny-sha');p.add_argument('--recovery',action='store_true');p.add_argument('--class-id',type=int);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
-    for m,d in ((a.nano,a.nano_sha),(a.tiny,a.tiny_sha)):
+    p=argparse.ArgumentParser();p.add_argument('--exe',type=Path,required=True);p.add_argument('--source',type=Path,required=True);p.add_argument('--frames',type=int,nargs='+',required=True);p.add_argument('--nano',type=Path);p.add_argument('--nano-sha');p.add_argument('--tiny',type=Path);p.add_argument('--tiny-sha');p.add_argument('--recovery',action='store_true');p.add_argument('--class-id',type=int);p.add_argument('--sam',type=Path);p.add_argument('--sam-sha');p.add_argument('--mask-scope',choices=['none','primary','all'],default='none');p.add_argument('--output',type=Path,required=True);a=p.parse_args()
+    for m,d in ((a.nano,a.nano_sha),(a.tiny,a.tiny_sha),(a.sam,a.sam_sha)):
         if bool(m)!=bool(d):raise ValueError('model hash required')
     n=Detector(a.nano,a.nano_sha,'nano') if a.nano else None
     t=Detector(a.tiny,a.tiny_sha,'tiny') if a.tiny else None
     intent={'class_id':a.class_id} if a.class_id is not None else None
-    r=compose(a.exe.resolve(),a.source,a.frames,n,t,intent,a.recovery)
+    sam=None
+    if a.mask_scope!='none':
+        from yolox_provider import sha
+        from learned_provider import sam_model
+        if not a.sam or sha(a.sam)!=a.sam_sha:raise ValueError('SAM identity')
+        sam=sam_model(a.sam)
+    r=compose(a.exe.resolve(),a.source,a.frames,n,t,intent,a.recovery,sam,a.mask_scope)
     with a.output.open('x',encoding='utf8') as f:json.dump(r,f,indent=2,allow_nan=False,default=lambda v:v.item() if isinstance(v,np.generic) else (_ for _ in ()).throw(TypeError(type(v).__name__)))
