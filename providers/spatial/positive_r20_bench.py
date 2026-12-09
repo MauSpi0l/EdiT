@@ -43,7 +43,8 @@ def run(root,det,model):
             candidates,stats=collect(low,high,q,d['regions'],det,model,0)
             base=[p for p in candidates if p['source']=='low']
             union,union_ms=verify_masked(low,base,det,0)
-            for p,e in zip(base,union):p['baseline_union_score']=e['semantic_score']
+            for p,e in zip(base,union):
+                p['baseline_union_score']=e['semantic_score'];p['low_features']=list(p['positive_features']);p['low_features'][15]=e['semantic_score'];p['low_features'][16:18]=[0.,0.]
             label=np.asarray(Image.open(root/'PedMasks'/(path.stem+'_mask.png')))
             if label.shape!=(h,w):raise ValueError('annotation')
             truth=[];boxes=[]
@@ -55,30 +56,32 @@ def run(root,det,model):
         groups[name]=rows
     # Model fit uses only the first 12 images. Candidate labels are max mask
     # IoU >=.5; final evaluation uses one-to-one assignment, not these labels.
-    train=[(p['positive_features'],int(any(mask_iou(p['mask'],m)>=.5 for m in r['truth']))) for r in groups['fit'] for p in r['candidates']]
-    X,y=zip(*train);models={};cal=groups['calibration']
+    models={};cal=groups['calibration']
     results={}
     def base(r):return [p for p in r['candidates'] if p['source']=='low']
     def r19(r):return [p for p in base(r) if p['baseline_union_score']>=.55]
-    for profile in PROFILES:
-        m=fit(X,y,profile);models[profile]=m
+    def pool(r,route):return base(r) if route=='low' else r['candidates']
+    def vector(p,route):return p['low_features'] if route=='low' else p['positive_features']
+    for route,profile in [('low','geometry'),('low','union')]+[('high',p) for p in PROFILES]:
+        train=[(vector(p,route),int(any(mask_iou(p['mask'],t)>=.5 for t in r['truth']))) for r in groups['fit'] for p in pool(r,route)]
+        X,y=zip(*train);m=fit(X,y,profile);m['route']=route;models[route+'_'+profile]=m
         # Frozen development target: retain >=95% of unfiltered low-route
         # true positives, and maximize precision then recall; never use later splits.
         minimum=int(np.ceil(.95*aggregate(cal,base)['tp']))
-        thresholds=sorted(set(evidence(m,p['positive_features']) for r in cal for p in r['candidates']))
+        thresholds=sorted(set(evidence(m,vector(p,route)) for r in cal for p in pool(r,route)))
         thresholds=[-100.]+thresholds
         trials=[]
         for t in thresholds:
-            z=aggregate(cal,lambda r:[p for p in r['candidates'] if evidence(m,p['positive_features'])>=t])
+            z=aggregate(cal,lambda r:[p for p in pool(r,route) if evidence(m,vector(p,route))>=t])
             if z['tp']>=minimum:trials.append((z['precision'],z['recall'],t,z))
         if trials:
             _,_,t,z=max(trials,key=lambda q:(q[0],q[1],q[2]));m.update(threshold=t,target_class=0,calibration=z,minimum_calibration_tp=minimum)
-        else:m.update(threshold=-100.,target_class=0,calibration=aggregate(cal,lambda r:r['candidates']),minimum_calibration_tp=minimum)
-    chosen=max(models,key=lambda p:(models[p]['calibration']['precision'],models[p]['calibration']['recall'],-len(PROFILES[p])))
+        else:m.update(threshold=-100.,target_class=0,calibration=aggregate(cal,lambda r:pool(r,route)),minimum_calibration_tp=minimum)
+    chosen=max(models,key=lambda p:(models[p]['calibration']['precision'],models[p]['calibration']['recall'],p.startswith('low'),-len(PROFILES[models[p]['profile']])))
     for name,rr in groups.items():
         v={'r19_lazy':aggregate(rr,base),'r19_masked':aggregate(rr,r19),'high_unfiltered':aggregate(rr,lambda r:r['candidates'])}
         for p,m in models.items():
-            v[p]=aggregate(rr,lambda r:[q for q in r['candidates'] if evidence(m,q['positive_features'])>=m['threshold']])
+            v[p]=aggregate(rr,lambda r:[q for q in pool(r,m['route']) if evidence(m,vector(q,m['route']))>=m['threshold']])
         v['timing']={k:sum(r['stats'][k] for r in rr) for k in ('embedding_ms','multi_ms','retry_ms','high_ms','union_ms','extra_prompts','total_ms','retry_calls')}
         v['timing']['baseline_union_ms']=sum(r['baseline_union_ms'] for r in rr)
         v['box_tp']=sum(r['box_tp'] for r in rr);results[name]=v
@@ -86,9 +89,9 @@ def run(root,det,model):
     audit=[]
     for name,rr in groups.items():
         for r in rr:
-            m=models[chosen];qs=r['candidates'];accepted=[p for p in qs if evidence(m,p['positive_features'])>=m['threshold']]
+            m=models[chosen];qs=pool(r,m['route']);accepted=[p for p in qs if evidence(m,vector(p,m['route']))>=m['threshold']]
             hit=set(assign(r['truth'],[p['mask'] for p in accepted],mask_iou).values())
-            audit.append(dict(split=name,image=r['image'],pixel_sha256=r['pixel_sha256'],annotation_sha256=r['annotation_sha256'],objects=len(r['truth']),candidates=[dict(source=p['source'],prompt=p['prompt'],features=p['positive_features'],score=evidence(m,p['positive_features']),max_iou=max((mask_iou(p['mask'],q) for q in r['truth']),default=0.)) for p in qs],metrics=metrics(*measure(r['truth'],accepted)),matched=len(hit),stats=r['stats']))
+            audit.append(dict(split=name,image=r['image'],pixel_sha256=r['pixel_sha256'],annotation_sha256=r['annotation_sha256'],objects=len(r['truth']),candidates=[dict(source=p['source'],prompt=p['prompt'],features=vector(p,m['route']),score=evidence(m,vector(p,m['route'])),max_iou=max((mask_iou(p['mask'],q) for q in r['truth']),default=0.)) for p in qs],metrics=metrics(*measure(r['truth'],accepted)),matched=len(hit),stats=r['stats']))
     return dict(scope='60 disjoint photos from same dataset, fit/calibration 24, three fixed evaluation groups 36; no general-video or calibrated probability claim',chosen=chosen,models=models,results=results,features=list(FEATURES),rows=audit)
 if __name__=='__main__':
     root,nano,nh,checkpoint,ch,out=sys.argv[1:7]
