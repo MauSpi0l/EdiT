@@ -23,6 +23,7 @@ fn run()->Result<()>{let a:Vec<String>=env::args().skip(1).collect();let usage="
  "object-track" if a.len()==8||a.len()==9&&a[8]=="--reframe"=>{let p=load(Path::new(&a[1]))?;let seed=[a[3].parse()?,a[4].parse()?,a[5].parse()?,a[6].parse()?];println!("{}",connector::object_track(&p,a[2].parse()?,seed,Path::new(&a[7]),a.len()==9,&r)?);},
  "aesthetic-delivery" if a.len()==1=>println!("{}",serde_json::to_string_pretty(aesthetic::DELIVERY)?),
  "aesthetic-dynamic" if a.len()>=7=>{let mut f=File::open(&a[5])?;if f.metadata()?.len()>65536{return Err("Dynamic config too large".into())}let cfg:aesthetic::DynamicConfig=serde_json::from_reader(&mut f)?;let report=aesthetic::dynamic(&r,Path::new(&a[2]),&a[6..].iter().map(PathBuf::from).collect::<Vec<_>>(),if a[3]=="-"{""}else{&a[3]},&a[4],&cfg,Path::new(&a[1]))?;println!("{}",report);},
+ "region-rank-sandwich-ppm" if a.len()==2=>println!("{}",region_rank::sandwich_ppm(Path::new(&a[1]))?),
  "region-rank-ppm" if a.len()==2=>println!("{}",region_rank::rank_ppm(Path::new(&a[1]))?),
  "aesthetic-composition-batch" if a.len()>=4&&matches!(a[2].as_str(),"full"|"selective"|"rank")=>{let frames=a[3..].iter().map(|s|s.parse::<u64>()).collect::<std::result::Result<Vec<_>,_>>()?;println!("{}",aesthetic::composition_batch(&r,Path::new(&a[1]),&frames,a[2]!="full",a[2]=="rank")?);},
  "aesthetic-composition" if a.len()==4&&a[3]=="--sandwich"=>println!("{}",aesthetic::composition_frame_sandwich(&r,Path::new(&a[1]),a[2].parse()?)?),
