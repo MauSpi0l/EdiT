@@ -43,11 +43,25 @@ fn grid(i:usize)->(f64,f64,f64){
  let(k,n,s)=if i<2704{(i,52,8)}else if i<3380{(i-2704,26,16)}else{(i-3380,13,32)};
  ((k%n)as f64,(k/n)as f64,s as f64)
 }
+fn valid_probabilities_scalar(a:&[f32])->bool{a.iter().all(|v|v.is_finite()&&*v>=0.&&(*v as f64)<=1.00001)}
+fn valid_probabilities(a:&[f32])->bool{
+ #[cfg(target_arch="x86_64")]{
+ use std::arch::x86_64::*;
+ // Largest f32 not exceeding the original f64 probability ceiling.
+ let mut limit=1.00001f32;if (limit as f64)>1.00001{limit=f32::from_bits(limit.to_bits()-1)}
+ let mut c=a.chunks_exact(4);
+ // SSE2 is baseline on x86_64. Ordered comparisons reject NaN and infinity.
+ unsafe{let lo=_mm_setzero_ps();let hi=_mm_set1_ps(limit);
+ for v in &mut c{let x=_mm_loadu_ps(v.as_ptr());if _mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(x,lo),_mm_cmple_ps(x,hi)))!=15{return false}}}
+ return valid_probabilities_scalar(c.remainder());
+ }
+ #[cfg(not(target_arch="x86_64"))]{valid_probabilities_scalar(a)}
+}
 pub fn decode(raw:&[f32],w:usize,h:usize,r:f64,threshold:f64)->Result<Vec<Candidate>,&'static str>{
  if !dims(w,h)||raw.len()!=HEAD||!r.is_finite()||(r-ratio(w,h)).abs()>1e-12||!(0.10..=1.).contains(&threshold){return Err("shape or threshold")}
  let mut ranked=Vec::with_capacity(512);
  for(i,row)in raw.chunks_exact(85).enumerate(){
- if row[..4].iter().any(|v|!v.is_finite())||row[4..].iter().any(|v|!v.is_finite()||*v<0.||(*v as f64)>1.00001){return Err("raw head")}
+ if row[..4].iter().any(|v|!v.is_finite())||!valid_probabilities(&row[4..]){return Err("raw head")}
  // Validate every value, but skip class argmax and exponentials when
  // objectness times the maximum possible class score cannot pass.
  let obj=row[4]as f64;if obj*1.00001<threshold{continue}
@@ -91,5 +105,6 @@ pub fn decode(raw:&[f32],w:usize,h:usize,r:f64,threshold:f64)->Result<Vec<Candid
  #[test]fn decode_valid_and_reject_invalid(){let mut a=vec![0.;HEAD];let i=10*52+10;let p=&mut a[i*85..(i+1)*85];p[2]=2.;p[3]=2.;p[4]=0.9;p[5]=0.8;
  let q=decode(&a,192,144,ratio(192,144),0.1).unwrap();assert_eq!(q.len(),1);assert_eq!(q[0].class_id,0);assert!((q[0].confidence-0.72).abs()<1e-6);
  a[HEAD-1]=f32::NAN;assert!(decode(&a,192,144,ratio(192,144),0.1).is_err());}
+ #[test]fn probability_simd_matches_scalar(){let mut a=vec![0.5;81];for i in 0..81{for v in [f32::NAN,f32::INFINITY,f32::NEG_INFINITY,-0.001,-0.,0.,1.,1.00001,f32::from_bits(1.00001f32.to_bits()-1)]{a[i]=v;assert_eq!(valid_probabilities(&a),valid_probabilities_scalar(&a));a[i]=0.5}}}
  #[test]fn grid_boundaries(){assert_eq!(grid(2703),(51.,51.,8.));assert_eq!(grid(2704),(0.,0.,16.));assert_eq!(grid(3380),(0.,0.,32.));assert_eq!(grid(3548),(12.,12.,32.));}
 }
