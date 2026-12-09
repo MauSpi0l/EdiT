@@ -1,11 +1,11 @@
 //! Bounded closed-form matting, independent Rust implementation of Levin et al.
-//! Known trimap constraints are eliminated, 5x5 sparse stencil, Jacobi PCG.
+//! Known trimap constraints are eliminated, 5x5 sparse stencil, shifted IC(0) PCG with Jacobi fallback.
 //! Numerical convergence is not semantic confidence or a proof of true alpha.
 use serde::{Deserialize,Serialize};
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]
 pub struct Request{pub width:usize,pub height:usize,pub transfer:douno_color::Transfer,pub rgb16:Vec<[u16;3]>,pub trimap:Vec<u8>}
 #[derive(Serialize,Debug)]
-pub struct Estimate{pub width:usize,pub height:usize,pub alpha16:Vec<u16>,pub iterations:usize,pub relative_residual:f64,pub unknown_count:usize,pub scope:&'static str}
+pub struct Estimate{pub width:usize,pub height:usize,pub alpha16:Vec<u16>,pub iterations:usize,pub relative_residual:f64,pub unknown_count:usize,pub preconditioner:&'static str,pub scope:&'static str}
 fn dot(a:&[f64],b:&[f64])->f64{a.iter().zip(b).map(|(a,b)|a*b).sum()}
 fn inverse(a:[[f64;3];3])->Option<[[f64;3];3]>{
  // Cholesky solves for the three unit vectors, no determinant cancellation.
@@ -49,13 +49,54 @@ fn solve_pixels(q:&Request,pix:&[[f64;3]])->Result<Estimate,&'static str>{
  for (row,ns) in rows.iter().zip(&neighbors){for (&a,&i) in row.iter().zip(ns){if i!=usize::MAX&&a!=0.{columns.push(i);values.push(a)}}offsets.push(values.len());}
  let mul=|v:&[f64],out:&mut [f64]|{for (i,o) in out.iter_mut().enumerate(){*o=(offsets[i]..offsets[i+1]).map(|k|values[k]*v[columns[k]]).sum();}};
  if rows.iter().any(|r|r[12]<=1e-12||!r[12].is_finite()){return Err("unconstrained stencil")}
- let mut x=vec![0.5;m];let mut product=vec![0.;m];mul(&x,&mut product);let mut r:Vec<_>=rhs.iter().zip(&product).map(|(b,a)|b-a).collect();let denom=dot(&rhs,&rhs).sqrt().max(1.);let mut z:Vec<_>=r.iter().zip(&rows).map(|(v,a)|v/a[12]).collect();let mut p=z.clone();let mut rz=dot(&r,&z);let mut iterations=0;
- while dot(&r,&r).sqrt()/denom>1e-6&&iterations<300{mul(&p,&mut product);let d=dot(&p,&product);if d<=0.||!d.is_finite(){return Err("nonpositive PCG step")}let a=rz/d;for i in 0..m{x[i]+=a*p[i];r[i]-=a*product[i];z[i]=r[i]/rows[i][12]}let next=dot(&r,&z);let beta=next/rz;for i in 0..m{p[i]=z[i]+beta*p[i]}rz=next;iterations+=1;}
- mul(&x,&mut product);let residual=rhs.iter().zip(&product).map(|(b,a)|(b-a).powi(2)).sum::<f64>().sqrt()/denom;
- if !residual.is_finite()||residual>1e-6||x.iter().any(|v|!v.is_finite()){return Err("matte solver did not converge within budget")}
+ let diag:Vec<f64>=rows.iter().map(|r|r[12]).collect();
+ let factor=[0.,0.001,0.01,0.1].into_iter().find_map(|shift|Ic0::factor(&offsets,&columns,&values,&diag,shift));
+ // Recompute the true residual after each attempted solve. Never publish a failed estimate.
+ let (x,iterations,residual,preconditioner)=if let Some(ic)=factor.as_ref(){
+   match pcg(&rhs,&mul,&diag,Some(ic)){Ok((x,i,r))=>(x,i,r,"ic0"),Err(_)=>{let(x,i,r)=pcg(&rhs,&mul,&diag,None)?;(x,i,r,"jacobi_fallback")}}
+ }else{let(x,i,r)=pcg(&rhs,&mul,&diag,None)?;(x,i,r,"jacobi_fallback")};
  let alpha16=q.trimap.iter().enumerate().map(|(i,&t)|if t==128{(x[index[i]].clamp(0.,1.)*65535.).round()as u16}else{u16::from(t)*257}).collect();
- Ok(Estimate{width:w,height:h,alpha16,iterations,relative_residual:residual,unknown_count:m,scope:"trimap-conditioned numerical estimate; not validated semantic alpha or journal-ready"})
+ Ok(Estimate{width:w,height:h,alpha16,iterations,relative_residual:residual,unknown_count:m,preconditioner,scope:"trimap-conditioned numerical estimate; not validated semantic alpha or journal-ready"})
 }
 #[cfg(test)]mod tests{use super::*;
  #[test]fn linear_ramp(){let(w,h)=(24,12);let mut q=Request{width:w,height:h,transfer:douno_color::Transfer::Linear,rgb16:vec![],trimap:vec![]};for _ in 0..h{for x in 0..w{let a=((x as f64-3.)/17.).clamp(0.,1.);q.rgb16.push([(a*40000.+5000.).round()as u16,10000,20000]);q.trimap.push(if x<=3{0}else if x>=20{255}else{128});}}let r=solve(&q).unwrap();assert!(r.relative_residual<=1e-6);let mae=r.alpha16.iter().enumerate().map(|(i,v)|(*v as f64/65535.-((i%w)as f64-3.).clamp(0.,17.)/17.).abs()).sum::<f64>()/(w*h)as f64;assert!(mae<0.02);q.rgb16.fill([10000;3]);assert!(solve(&q).is_err());}
 }
+
+ // Independent incomplete Cholesky on the exact CSR sparsity pattern; no fill-in.
+ // Ordered lower rows make the sparse intersections deterministic.
+ struct Ic0{lower:Vec<Vec<(usize,f64)>>,d:Vec<f64>}
+ impl Ic0{
+  fn factor(off:&[usize],col:&[usize],val:&[f64],diag:&[f64],shift:f64)->Option<Self>{
+   let n=diag.len();let mut lower:Vec<Vec<(usize,f64)>>=Vec::with_capacity(n);let mut d:Vec<f64>=Vec::with_capacity(n);
+   for i in 0..n{let mut row:Vec<(usize,f64)>=Vec::new();
+    for k in off[i]..off[i+1]{let j=col[k];if j>=i{continue}
+     let mut sum=val[k];let mut a=0;let mut b=0;
+     while a<row.len()&&b<lower[j].len(){let (x,v)=row[a];let(y,u)=lower[j][b];if x==y{sum-=v*u;a+=1;b+=1}else if x<y{a+=1}else{b+=1}}
+     let z=sum/d[j];if !z.is_finite(){return None}row.push((j,z));
+    }
+    let pivot=diag[i]*(1.+shift)-row.iter().map(|p|p.1*p.1).sum::<f64>();
+    if !pivot.is_finite()||pivot<=1e-12*diag[i].max(1.){return None}
+    d.push(pivot.sqrt());lower.push(row);
+   }Some(Self{lower,d})
+  }
+  fn apply(&self,r:&[f64],z:&mut[f64]){
+   for i in 0..r.len(){z[i]=(r[i]-self.lower[i].iter().map(|&(j,v)|v*z[j]).sum::<f64>())/self.d[i];}
+   for i in (0..r.len()).rev(){z[i]/=self.d[i];let zi=z[i];for &(j,v) in &self.lower[i]{z[j]-=v*zi;}}
+  }
+ }
+ fn pcg(rhs:&[f64],mul:&impl Fn(&[f64],&mut[f64]),diag:&[f64],ic:Option<&Ic0>)->Result<(Vec<f64>,usize,f64),&'static str>{
+  let m=rhs.len();let mut x=vec![0.5;m];let mut product=vec![0.;m];mul(&x,&mut product);
+  let mut r:Vec<_>=rhs.iter().zip(&product).map(|(b,a)|b-a).collect();let denom=dot(rhs,rhs).sqrt().max(1.);
+  let pre=|r:&[f64],z:&mut[f64]|{if let Some(f)=ic{f.apply(r,z)}else{for i in 0..m{z[i]=r[i]/diag[i]}}};
+  let mut z=vec![0.;m];pre(&r,&mut z);let mut p=z.clone();let mut rz=dot(&r,&z);let mut iterations=0;
+  while dot(&r,&r).sqrt()/denom>1e-6&&iterations<300{
+   mul(&p,&mut product);let d=dot(&p,&product);if d<=0.||!d.is_finite()||rz<=0.||!rz.is_finite(){return Err("nonpositive PCG step")}
+   let a=rz/d;for i in 0..m{x[i]+=a*p[i];r[i]-=a*product[i];}
+   iterations+=1;if dot(&r,&r).sqrt()/denom<=1e-6{break}
+   pre(&r,&mut z);let next=dot(&r,&z);if !next.is_finite()||next<=0.{return Err("invalid preconditioned residual")}let beta=next/rz;for i in 0..m{p[i]=z[i]+beta*p[i]}rz=next;
+  }
+  mul(&x,&mut product);let residual=rhs.iter().zip(&product).map(|(b,a)|(b-a).powi(2)).sum::<f64>().sqrt()/denom;
+  if !residual.is_finite()||residual>1e-6||x.iter().any(|v|!v.is_finite()){return Err("matte solver did not converge within budget")}
+  Ok((x,iterations,residual))
+ }
+ #[cfg(test)]mod ic_tests{use super::*;#[test]fn exact_tridiagonal_factor_and_solve(){let off=[0,2,5,7];let col=[0,1,0,1,2,1,2];let val=[4.,-1.,-1.,4.,-1.,-1.,3.];let diag=[4.,4.,3.];let ic=Ic0::factor(&off,&col,&val,&diag,0.).unwrap();let b=[1.,2.,3.];let mul=|v:&[f64],out:&mut[f64]|{for i in 0..3{out[i]=(off[i]..off[i+1]).map(|k|val[k]*v[col[k]]).sum()}};let(_,n,r)=pcg(&b,&mul,&diag,Some(&ic)).unwrap();assert_eq!(n,1);assert!(r<1e-12);assert!(Ic0::factor(&[0,1],&[0],&[-1.],&[-1.],0.).is_none());}}
