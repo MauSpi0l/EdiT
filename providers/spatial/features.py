@@ -67,6 +67,8 @@ def projective(a,b,polygon):
 def flow(a,b,points,prediction=None):
     p=np.asarray(points,np.float32).reshape(-1,1,2);h,w=a.shape
     if a.shape!=b.shape or not 1<=len(p)<=8 or not np.isfinite(p).all() or (p<0).any() or (p[:,:,0]>=w).any() or (p[:,:,1]>=h).any():raise ValueError('point geometry')
+    # Symmetric prefilter reduces interpolation bias of high-frequency texture.
+    a=cv.GaussianBlur(a,(5,5),.8);b=cv.GaussianBlur(b,(5,5),.8)
     kw=dict(winSize=(21,21),maxLevel=3,criteria=(cv.TERM_CRITERIA_EPS|cv.TERM_CRITERIA_COUNT,40,.005))
     flags=0; init=None
     if prediction is not None:
