@@ -90,12 +90,14 @@ def run_sequence(a,seq,det,model,root):
     rows0=[];rows1=[];planes=[];aud=[];prev=None;prev_boxes=[];source_hash=hashlib.sha256();t=time.perf_counter()
     first=241;count=24
     cfg=configparser.ConfigParser();cfg.read(seq/'seqinfo.ini')
-    if cfg.has_option('Sequence','seqLength'):count=min(count,cfg.getint('Sequence','seqLength')-first+1)
-    else:
-        indices=[int(p.stem) for p in (seq/'img1').glob('*.jpg') if p.stem.isdigit()]
-        if not indices:raise ValueError('no source images')
-        count=min(count,max(indices)-first+1)
+    declared=cfg.getint('Sequence','seqLength',fallback=None)
+    indices={int(p.stem) for p in (seq/'img1').glob('*.jpg') if p.stem.isdigit()}
+    if not indices:raise ValueError('no source images')
+    end=min(first+count-1,max(indices),declared if declared is not None else max(indices))
+    count=end-first+1
     if count<1:raise ValueError('empty fixed excerpt')
+    if any(i not in indices for i in range(first,end+1)):raise ValueError('interior missing source frame')
+    excerpt_audit=dict(requested_last=264,actual_last=end,declared_length=declared,available_last=max(indices),truncated=count<24)
     for i in range(first,first+count):
         p=seq/'img1'/f'{i:06d}.jpg';data=p.read_bytes();source_hash.update(hashlib.sha256(data).digest())
         bgr=cv.imdecode(np.frombuffer(data,np.uint8),cv.IMREAD_COLOR)
@@ -175,7 +177,7 @@ def run_sequence(a,seq,det,model,root):
         metrics[tag]=dict(native_eval(a.exe,data,root,tag),continuity=continuity(data),audit=p.get('audit',{}),wall_ms=p.get('wall_ms'))
     assert all(v['trackeval_parity'] for v in metrics.values())
     evaluation=summarize(metrics,'multiscale_history')
-    return dict(first=first,frames=count,source_sha256=identity,gt_sha256=sha(gt),metrics=metrics,custom_evaluation=evaluation,capacity=caps,discrepancies=discrepancies,detection_audit=aud,public_audit=public_audit,combined_detector_wall_ms=det_ms,mask_wall_ms=mask_ms,mask_audit=mask_audit,native_mask_audit=cooperative['audit'],sparse_frame_parity=sparse_exact,mask_pixel_ground_truth=False)
+    return dict(first=first,frames=count,excerpt_audit=excerpt_audit,source_sha256=identity,gt_sha256=sha(gt),metrics=metrics,custom_evaluation=evaluation,capacity=caps,discrepancies=discrepancies,detection_audit=aud,public_audit=public_audit,combined_detector_wall_ms=det_ms,mask_wall_ms=mask_ms,mask_audit=mask_audit,native_mask_audit=cooperative['audit'],sparse_frame_parity=sparse_exact,mask_pixel_ground_truth=False)
 
 def main():
     p=argparse.ArgumentParser()
