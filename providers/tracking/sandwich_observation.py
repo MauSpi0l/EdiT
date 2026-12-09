@@ -5,6 +5,7 @@ Not a port of their code or a calibrated probability model.
 import math
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+from spatial_evidence_r2 import cues
 
 def iou(a,b):
     a,b=np.asarray(a),np.asarray(b)
@@ -19,7 +20,7 @@ def hist(a,b):
     if a is None or b is None:return None
     return float(np.minimum(a,b).sum())
 
-def score(track,d,frame,cam,rich):
+def score(track,d,frame,cam,rich,spatial=False):
     t,b,old,offset=track[-1];dt=frame-t
     b=np.asarray(b);z=np.asarray(d['bbox'])
     v=np.zeros(2)
@@ -39,6 +40,7 @@ def score(track,d,frame,cam,rich):
     if h is not None:parts.append((.15,h))
     regional=[hist(x,y) for x,y in zip(old.get('regions') or [],d.get('regions') or [])]
     if regional:parts.append((.10,float(np.mean(regional))))
+    if spatial:parts.extend(cues(old.get('spatial'),d.get('spatial')))
     return sum(w*s for w,s in parts)/sum(w for w,s in parts)
 
 def solve(edges,n,m,sparse):
@@ -71,9 +73,9 @@ def solve(edges,n,m,sparse):
         out.extend((a[i],b[j]) for i,j in zip(rr,cc) if j<len(b) and c[i,j]<0)
     return sorted(out),len(groups)
 
-def run(rows,rich=True,sparse=True):
+def run(rows,rich=True,sparse=True,spatial=False,track_focused=False):
     tracks={};next_id=1;output=[];cam=np.zeros(2)
-    audit=dict(reobserved=0,components=0,edges=0,possible_edges=0,low_conf_matches=0)
+    audit=dict(reobserved=0,components=0,edges=0,possible_edges=0,low_conf_matches=0,iterative_matches=0,birth_veto=0)
     for row in rows:
         f=row['frame'];ds=row['detections']
         if row.get('cut'):tracks.clear();cam=np.zeros(2)
@@ -88,9 +90,23 @@ def run(rows,rich=True,sparse=True):
                 for b,j in enumerate(jj):
                     k=ids[i];d=ds[j]
                     if d['class_id']!=tracks[k][-1][2]['class_id']:continue
-                    v=score(tracks[k],d,f,cam,rich)
+                    v=score(tracks[k],d,f,cam,rich,spatial)
                     if v is not None and v>=(.55 if weak else .35):edges[a,b]=v
+            fixed=[]
+            if track_focused:
+                # Unique mutually preferred matches with a margin, then solve remaining graph.
+                while edges:
+                    best=[]
+                    for (a,b),v in sorted(edges.items()):
+                        row_alt=max((z for (x,y),z in edges.items() if x==a and y!=b),default=0.)
+                        col_alt=max((z for (x,y),z in edges.items() if y==b and x!=a),default=0.)
+                        if v>=max(row_alt,col_alt)+.08:best.append((a,b))
+                    if not best:break
+                    fixed.extend(best);used_a={a for a,b in best};used_b={b for a,b in best}
+                    edges={k:v for k,v in edges.items() if k[0] not in used_a and k[1] not in used_b}
+                audit['iterative_matches']+=len(fixed)
             pairs,groups=solve(edges,len(ii),len(jj),sparse)
+            pairs=sorted(fixed+pairs)
             audit['components']+=groups;audit['edges']+=len(edges)
             for a,b in pairs:
                 k=ids[ii[a]];j=jj[b];d=ds[j]
@@ -103,6 +119,8 @@ def run(rows,rich=True,sparse=True):
         used={o['detection_index'] for o in obs}
         for j,d in enumerate(ds):
             if j in used or d['confidence']<.5:continue
+            if track_focused and any(iou(d['bbox'],o['bbox'])>=.75 for o in obs):
+                audit['birth_veto']+=1;continue
             k=next_id;next_id+=1
             tracks[k]=[(f,d['bbox'],d,cam.copy())]
             obs.append(dict(id=k,bbox=d['bbox'],confidence=d['confidence'],detection_index=j))
