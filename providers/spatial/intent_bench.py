@@ -53,4 +53,4 @@ def run(exe,manifest,nano,tiny):
     return dict(scope='100 derived editorial cases; identical decoded pixels; source held out calibration not personal feedback',cases=len(rows),metrics=metrics,calibration=calibration,batch_times=batch_times,rows=rows)
 if __name__=='__main__':
     exe,manifest,nano,nh,tiny,th,out=sys.argv[1:8]
-    r=run(str(Path(exe).resolve()),Path(manifest).resolve(),Detector(nano,nh,'nano'),Detector(tiny,th,'tiny'));Path(out).write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps({k:v for k,v in r.items() if k not in ('rows','calibration')}));print('Brier:',r['calibration']['brier'])
+    r=run(str(Path(exe).resolve()),Path(manifest).resolve(),Detector(nano,nh,'nano'),Detector(tiny,th,'tiny'));Path(out).write_text(json.dumps(r,indent=2,allow_nan=False,default=lambda v:v.item() if isinstance(v,np.generic) else (_ for _ in ()).throw(TypeError(type(v).__name__))));print(json.dumps({k:v for k,v in r.items() if k not in ('rows','calibration')},default=lambda v:v.item() if isinstance(v,np.generic) else (_ for _ in ()).throw(TypeError(type(v).__name__))));print('Brier:',r['calibration']['brier'])
