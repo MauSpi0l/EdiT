@@ -376,6 +376,27 @@ pub fn preview(dir:&Path, request:&Request)->Result<Receipt>{
     let _lock=WriterLock::acquire(dir)?;
     Ok(propose(&mut replay(dir)?,request)?.0)
 }
+/// Exact timeline impact from the same native proposal used by commit.
+#[derive(Clone,Debug,Serialize)]
+pub struct Geometry { pub id:String,pub track:String,pub role:Role,pub start:i64,pub end:i64,pub source_start:i64,pub locked:bool }
+#[derive(Clone,Debug,Serialize)]
+pub struct Impact { pub receipt:Receipt,pub before_frames:i64,pub after_frames:i64,pub before:Vec<Geometry>,pub after:Vec<Geometry> }
+pub fn preview_impact(dir:&Path,request:&Request)->Result<Impact>{
+    let _lock=WriterLock::acquire(dir)?;
+    let mut s=replay(dir)?;
+    // An idempotent historical receipt is not a preview of the current state.
+    if request.expected_revision!=s.events.len() as u64||s.events.iter().any(|e|e.request.request_id==request.request_id){return Err(err("Impact requires a fresh request at the current revision"))}
+    let geometry=|d:&migration::Document|->Vec<Geometry>{d.sequence.tracks.iter().flat_map(|t|t.items.iter().map(move|i|Geometry{id:i.id.clone(),track:t.id.clone(),role:t.role.clone(),start:i.timeline.start.ticks,end:i.timeline.end_exclusive.ticks,source_start:i.source_range.start.ticks,locked:i.locked})).collect()};
+    let before_frames=s.current.doc.sequence.frames;
+    let mut before=geometry(&s.current.doc);
+    let (receipt,fresh)=propose(&mut s,request)?;
+    if !fresh{return Err(err("Impact requires a fresh proposal"))}
+    let after_frames=s.current.doc.sequence.frames;
+    let mut after=geometry(&s.current.doc);
+    before.retain(|i|receipt.affected_items.contains(&i.id));
+    after.retain(|i|receipt.affected_items.contains(&i.id));
+    Ok(Impact{receipt,before_frames,after_frames,before,after})
+}
 pub fn commit(dir:&Path, request:Request)->Result<Receipt>{
     let _lock=WriterLock::acquire(dir)?;
     let mut s=replay(dir)?;
