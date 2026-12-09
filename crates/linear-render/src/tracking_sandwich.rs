@@ -10,7 +10,7 @@ pub struct Obs{pub id:u64,pub class_id:u8,pub bbox:Box4,pub confidence:Option<f6
 #[derive(Clone,Debug,Serialize)]
 pub struct Row{pub frame:u64,pub observations:Vec<Obs>}
 #[derive(Clone,Debug,Default,Serialize)]
-pub struct Audit{pub recovered:usize,pub chains:usize,pub linked:usize,pub estimated:usize,pub pairs:usize,pub gated:usize,pub ambiguous:usize,pub candidate_edges:usize,pub ms:f64}
+pub struct Audit{#[serde(skip_serializing_if="zero_count")]pub certified_passes:usize,pub recovered:usize,pub chains:usize,pub linked:usize,pub estimated:usize,pub pairs:usize,pub gated:usize,pub ambiguous:usize,pub candidate_edges:usize,pub ms:f64}
 #[derive(Clone,Debug,Serialize)]
 pub struct Profile{pub frames:Vec<Row>,pub audit:Audit}
 #[derive(Serialize)]
@@ -112,12 +112,16 @@ fn interpolate(q:&m::Request,base:&[Row])->Profile{
  }}
  audit.ms=elapsed(start);Profile{frames:rows,audit}
 }
-fn combine(a:&Audit,b:&Audit)->Audit{Audit{recovered:a.recovered+b.recovered,chains:a.chains+b.chains,linked:a.linked+b.linked,estimated:a.estimated+b.estimated,pairs:a.pairs+b.pairs,gated:a.gated+b.gated,ambiguous:a.ambiguous+b.ambiguous,candidate_edges:a.candidate_edges+b.candidate_edges,ms:a.ms+b.ms}}
+fn zero_count(n:&usize)->bool{*n==0}
+fn combine(a:&Audit,b:&Audit)->Audit{Audit{certified_passes:a.certified_passes+b.certified_passes,recovered:a.recovered+b.recovered,chains:a.chains+b.chains,linked:a.linked+b.linked,estimated:a.estimated+b.estimated,pairs:a.pairs+b.pairs,gated:a.gated+b.gated,ambiguous:a.ambiguous+b.ambiguous,candidate_edges:a.candidate_edges+b.candidate_edges,ms:a.ms+b.ms}}
 fn baseline(q:&m::Request)->Result<(Vec<Row>,f64),String>{baseline_policy(q,m::Policy::Baseline)}
 fn baseline_policy(q:&m::Request,policy:m::Policy)->Result<(Vec<Row>,f64),String>{
- let t=Instant::now();let r=m::run_policy(q,policy)?;let baseline_ms=elapsed(t);
+ let(base,ms,_)=baseline_policy_stats(q,policy)?;Ok((base,ms))
+}
+fn baseline_policy_stats(q:&m::Request,policy:m::Policy)->Result<(Vec<Row>,f64,usize),String>{
+ let t=Instant::now();let r=m::run_policy(q,policy)?;let baseline_ms=elapsed(t);let certificates=r.frames.iter().map(|f|f.certified_passes).sum();
  let base:Vec<_>=r.frames.iter().map(|f|Row{frame:f.frame,observations:f.observations.iter().filter_map(|o|Some(Obs{id:o.id,class_id:o.class_id,bbox:o.bbox?,confidence:o.confidence,detection_index:o.detection_index,state:o.state,evidence:"detector"})).collect()}).collect();
- Ok((base,baseline_ms))
+ Ok((base,baseline_ms,certificates))
 }
 fn verify(q:&m::Request,p:&Profile)->Result<(),String>{
  for (i,r)in p.frames.iter().enumerate(){let mut ids=BTreeSet::new();let mut det=BTreeSet::new();for o in &r.observations{if !ids.insert(o.id){return Err("overlapping identity".into())}if let Some(j)=o.detection_index{if !det.insert(j)||q.frames[i].detections.get(j).is_none_or(|d|d.bbox!=o.bbox){return Err("measurement changed or reused".into())}}else if o.evidence!="offline_estimate"{return Err("unlabelled prediction".into())}}}Ok(())
@@ -157,7 +161,7 @@ pub fn run_t12(q:&m::Request)->Result<Report,String>{
  let mut reference=anchored(q,&coop);reference.audit.ms+=cm;
  let mut profiles=BTreeMap::from([("baseline",Profile{frames:base,audit:Audit{ms:baseline_ms,..Audit::default()}}),("t08",reference)]);
  for (name,policy) in [("conservative",m::Policy::Conservative),("temporal",m::Policy::TemporalSandwich),("local",m::Policy::LocalSandwich),("global",m::Policy::GlobalSandwich)]{
- let(b,ms)=baseline_policy(q,policy)?;let mut a=anchored(q,&b);a.audit.ms+=ms;profiles.insert(name,a);
+ let(b,ms,certificates)=baseline_policy_stats(q,policy)?;let mut a=anchored(q,&b);a.audit.ms+=ms;a.audit.certified_passes=certificates;profiles.insert(name,a);
  }
  for p in profiles.values(){verify(q,p)?;}
  Ok(Report{source_sha256:q.source_sha256.clone(),profiles,baseline_ms,applied:false,scope:"T12 fixed history and ambiguity policies, exact row lower-bound shortcut; no promotion"})
