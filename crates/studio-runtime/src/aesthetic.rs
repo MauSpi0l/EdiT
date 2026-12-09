@@ -111,3 +111,74 @@ pub fn plan(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str)->R
  let after=commands::status(j)?;if after.revision!=revision||after.document_sha256!=digest{return Err(err("Journal changed during semantic analysis"))}
  Ok(json!({"revision":revision,"document_sha256":digest,"cues":cues,"bpm":map.bpm,"confidence":map.confidence,"scope":"first music pass, excludes dialogue and locked intervals; CFR30"}))
  }
+
+/// Platform delivery presets are editorial policies, not platform upload limits.
+#[derive(Clone,Copy,Serialize)]
+pub struct Delivery{pub id:&'static str,pub aspect:&'static str,pub target_seconds:u64,pub dynamic:f32}
+pub const DELIVERY:&[Delivery]=&[
+ Delivery{id:"reels",aspect:"9:16",target_seconds:30,dynamic:0.85},
+ Delivery{id:"shorts",aspect:"9:16",target_seconds:45,dynamic:0.80},
+ Delivery{id:"tiktok",aspect:"9:16",target_seconds:30,dynamic:0.90},
+ Delivery{id:"feed_square",aspect:"1:1",target_seconds:45,dynamic:0.55},
+ Delivery{id:"youtube",aspect:"16:9",target_seconds:120,dynamic:0.45},
+ Delivery{id:"cinematic",aspect:"16:9",target_seconds:120,dynamic:0.25},
+];
+#[derive(Clone,Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Override{pub shot:usize,pub frame:u64,pub action:String}
+#[derive(Clone,Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DynamicConfig{pub delivery:String,pub intensity:f32,#[serde(default)]pub overrides:Vec<Override>}
+/// The rate curve integrates to exactly the original source span (within floating tolerance).
+/// Nonnegative rates preserve ordering; zero plateau is a genuine freeze, not repeated cuts.
+fn dynamic_ramp(n:u64,anchor:u64,action:&str)->Result<douno_linear_render::retime::Ramp>{
+ use douno_linear_render::retime::{Ramp,RateKey};
+ if n<18||anchor<5||anchor+5>=n||!matches!(action,"freeze"|"burst"){return Err(err("Dynamic action outside safe shot range"))}
+ let last=n-1;let half=2u64;
+ let rates=if action=="freeze"{[1.,1.,0.,0.,1.,1.]}else{[1.,0.65,2.,2.,0.65,1.]};
+ let frames=[0,anchor-half-2,anchor-half,anchor+half,anchor+half+2,last];
+ if frames.windows(2).any(|w|w[0]>=w[1]){return Err(err("Rate key collision"))}
+ let mut ramp=Ramp{keys:frames.into_iter().zip(rates).map(|(frame,rate)|RateKey{frame,rate}).collect()};
+ let area=ramp.integral(last as f64);if area<=0.{return Err(err("Empty rate integral"))}
+ let scale=last as f64/area;for k in &mut ramp.keys{k.rate*=scale;}
+ ramp.validate()?;let (lo,hi)=ramp.bounds(last);
+ if lo<0.||hi>last as f64+1e-6||(ramp.integral(last as f64)-last as f64).abs()>1e-6{return Err(err("Rate curve violates source extent"))}Ok(ramp)
+}
+/// Generate a new project package; never mutate an existing journal or overwrite styles.
+/// Both preview and export use the existing native retime sidecar contract.
+pub fn dynamic(r:&Runner,reference:&Path,paths:&[PathBuf],music:&str,style:&str,cfg:&DynamicConfig,out:&Path)->Result<Value>{
+ let delivery=DELIVERY.iter().find(|p|p.id==cfg.delivery).ok_or("Unknown delivery policy")?;
+ if !cfg.intensity.is_finite()||!(0.0..=1.).contains(&cfg.intensity)||cfg.overrides.len()>500||out.exists(){return Err(err("Invalid dynamic config or destination exists"))}
+ let (mut p,mut report)=plan(r,reference,paths,music,style)?;
+ let base_fingerprint=fingerprint(&p)?;
+ let aesthetic=semantic::profile(style).ok_or("Unknown aesthetic")?;
+ let mut overrides=HashMap::new();for o in &cfg.overrides{if o.shot>=p.shots.len()||!matches!(o.action.as_str(),"hold"|"freeze"|"burst")||overrides.insert(o.shot,o).is_some(){return Err(err("Invalid or duplicate override"))}}
+ let dir=fs::canonicalize(parent(out))?.join(out.file_name().ok_or("Invalid output directory")?);
+ let temp=Temp::new(parent(out))?;let stage=temp.0.join("package");fs::create_dir(&stage)?;
+ p.profile=delivery.aspect.into();p.video_backend=VideoBackend::Native;
+ // Contain is deliberate until actual subject tracking certifies a safe crop.
+ p.fit="contain".into();
+ let pulses=report["audio_pulses"].as_array().ok_or("Missing pulse report")?;
+ let intensity=cfg.intensity*delivery.dynamic;
+ let mut pos=0;let mut decisions=vec![];
+ for (i,s) in p.shots.iter_mut().enumerate(){r.check()?;let n=s.frames;
+ let best=pulses.iter().filter_map(|v|{let t=v["sample"].as_u64()?;let f=(t+SPF/2)/SPF;let anchor=f.checked_sub(pos)?;let rec=v["recurrence"].as_f64()?;let strength=v["strength"].as_f64()?;if anchor<5||anchor+5>=n||rec<0.65||strength<0.5{return None}Some((rec*strength,anchor,v["trough_before"].as_bool().unwrap_or(false)))}).max_by(|a,b|a.0.total_cmp(&b.0).then_with(||b.1.cmp(&a.1)));
+ let auto=best.filter(|_|intensity>=0.25&&n>=18).map(|(_,f,trough)|(f,if trough&&aesthetic.motion<0.3{"freeze"}else{"burst"}));
+ let chosen=if let Some(o)=overrides.get(&i){if o.frame>=n{return Err(err("Override frame outside shot"))}Some((o.frame,o.action.as_str()))}else{auto};
+ if let Some((anchor,action))=chosen{if action!="hold"{
+ if s.locked||s.dialogue||s.has_audio{return Err(err("Retiming protected media refused"))}
+ let ramp=dynamic_ramp(n,anchor,action)?;let mut native=douno_linear_render::compositor::Style::default();native.retime.insert(1,ramp.clone());native.validate()?;
+ let name=format!("shot-{i:04}.style.json");save_new(&stage.join(&name),&native)?;s.native_style=strpath(&dir.join(&name))?;
+ decisions.push(json!({"shot":i,"timeline_frame":pos+anchor,"local_frame":anchor,"action":action,"origin":if overrides.contains_key(&i){"override"}else{"native_policy"},"keys":ramp.keys,"duration_preserved":true}));
+ }}
+ pos+=n;
+ }
+ validate(&p)?;let mut check=p.clone();for s in &mut check.shots{s.native_style.clear();}if fingerprint(&check)?!=base_fingerprint{return Err(err("Media changed before dynamic publication"))}
+ report["delivery"]=json!(delivery);report["dynamic_actions"]=json!(decisions);report["output_aspect"]=json!(p.profile);report["target_duration_met"]=json!(pos<=delivery.target_seconds*30);
+ report["reframe_policy"]=json!("contain; no inferred subject crop");report["dynamic_scope"]=json!("native retime sidecars; no automatic angle identity or object recognition; review required");
+ save_new(&stage.join("project.json"),&p)?;save_new(&stage.join("report.json"),&report)?;
+ r.check()?;if dir.exists(){return Err(err("Destination appeared"))}fs::rename(&stage,&dir)?;Ok(report)
+}
+#[cfg(test)]mod dynamic_tests{use super::*;
+ #[test]fn freeze_and_burst_preserve_span(){for action in ["freeze","burst"]{let r=dynamic_ramp(60,30,action).unwrap();assert!((r.integral(59.)-59.).abs()<1e-6);let(a,b)=r.bounds(59);assert_eq!(a,0.);assert!((b-59.).abs()<1e-6);if action=="freeze"{assert_eq!(r.integral(28.),r.integral(32.));}else{assert!(r.integral(32.)-r.integral(28.)>4.);}}assert!(dynamic_ramp(10,5,"freeze").is_err());}
+}
