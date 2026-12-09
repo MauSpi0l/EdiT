@@ -103,7 +103,7 @@ def run(exe,root):
             result[name]=dict(split=split,frames=count,det_sha256=sha(det),gt_sha256=sha(gt),input_audit=audit,max_serialization_delta=max_serialization_delta,capacity=cap,profiles=metrics,shared_baseline_ms=r['baseline_ms'],total_ablation_ms=timing['total_compute_ms'])
     parity=all(v['trackeval_parity'] for r in result.values() for v in r['profiles'].values())
     # Report comparison against baseline; do not select per-sequence winners.
-    gates={mode:all(r['profiles'][mode]['hota']>=r['profiles']['baseline']['hota']-1e-9 and r['profiles'][mode]['idf1']>=r['profiles']['baseline']['idf1']-1e-9 for r in result.values()) for mode in ('coverage','identity','combined','estimated')}
+    gates={mode:all(r['profiles'][mode]['hota']>=r['profiles']['baseline']['hota']-1e-9 and r['profiles'][mode]['idf1']>=r['profiles']['baseline']['idf1']-1e-9 for r in result.values()) for mode in ('capacity','cooperative','anchored','estimated')}
     return dict(scope='six 240-frame MOT17 training excerpts, same public FRCNN detections; offline profiles vs online baseline; independent annotation preprocessing TrackEval; not full challenge or Nano pipeline',sequences=result,metric_parity=parity,nonregression=gates)
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--exe',required=True);p.add_argument('--root',type=Path,required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
