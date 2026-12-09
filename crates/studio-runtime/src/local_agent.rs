@@ -37,7 +37,7 @@ pub fn batch(args:Value)->Result<Value>{
  let selected:Vec<_>=ops.iter().filter(|o|q.id.is_none_or(|id|o["id"].as_u64()==Some(id as u64))).collect();
  Ok(json!({"v":3,"digest":digest,"operations":selected,"max_calls":32,"mutates":false,"references":"$ref:[earlier_call_index,JSON_pointer_to_value]","select":"optional array of call indices","inputs":"shared named arguments; reference with {$arg:name}"}))
  }
- fn execute_one(id:u16,args:Value)->Result<Value>{let catalog=executable();let op=catalog.as_array().unwrap().iter().find(|o|o["id"].as_u64()==Some(id as u64)).ok_or("Operation unavailable; no writes permitted")?;douno_studio::agent_contract::validate_value(&op["args"],&args)?;let result=dispatch(id,args)?;douno_studio::agent_contract::validate_value(&op["output"],&result)?;Ok(result)}
+ fn execute_one(id:u16,args:Value)->Result<Value>{static CATALOG:std::sync::OnceLock<Value>=std::sync::OnceLock::new();let catalog=CATALOG.get_or_init(executable);let op=catalog.as_array().unwrap().iter().find(|o|o["id"].as_u64()==Some(id as u64)).ok_or("Operation unavailable; no writes permitted")?;douno_studio::agent_contract::validate_value(&op["args"],&args)?;let result=dispatch(id,args)?;douno_studio::agent_contract::validate_value(&op["output"],&result)?;Ok(result)}
  fn dispatch(id:u16,args:Value)->Result<Value>{match id{
  4=>{let a=args.as_array().filter(|a|a.len()==3).ok_or("Expected [a,b,t]")?;let mut n=[0f64;3];for(i,v)in a.iter().enumerate(){n[i]=v.as_f64().filter(|v|v.is_finite()).ok_or("Invalid scalar")?;}if !(-8.0..=8.0).contains(&n[0])||!(-8.0..=8.0).contains(&n[1])||!(0.0..=1.0).contains(&n[2]){return Err("Scalar outside bounds".into())}
  let ease=[0.25,0.1,0.25,1.];let k=douno_motion_graphics::Scalar::Animated(vec![douno_motion_graphics::Key{frame:0,value:n[0] as f32,bezier:ease},douno_motion_graphics::Key{frame:1,value:n[1] as f32,bezier:ease}]);Ok(json!(k.at(n[2])))},
@@ -62,19 +62,20 @@ pub fn batch(args:Value)->Result<Value>{
  }}
  pub fn compact(args:Value)->Result<Value>{
  #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Packet{digest:String,calls:Vec<(u16,Value)>,#[serde(default)]select:Option<Vec<usize>>,#[serde(default)]inputs:std::collections::BTreeMap<String,Value>}
- let p:Packet=serde_json::from_value(args)?;if p.digest!=contract_digest()?{return Err("Executable catalog changed; discover again".into())}if !(1..=32).contains(&p.calls.len()){return Err("Call budget".into())}
+ let packet_bytes=serde_json::to_vec(&args)?.len();let p:Packet=serde_json::from_value(args)?;if p.digest!=contract_digest()?{return Err("Executable catalog changed; discover again".into())}if !(1..=32).contains(&p.calls.len()){return Err("Call budget".into())}
  if p.inputs.len()>32||p.inputs.keys().any(|k|k.is_empty()||k.len()>32||!k.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'))||serde_json::to_vec(&p.inputs)?.len()>131072{return Err("Shared input budget or name".into())}
  if p.select.as_ref().is_some_and(|s|s.len()>32||s.iter().any(|i|*i>=p.calls.len())){return Err("Invalid selection".into())}
- let mut seen=std::collections::BTreeMap::<String,usize>::new();let mut results=Vec::new();let mut map=Vec::new();let mut errors=0;let mut blocked=0;let mut reused=0;let mut executed=0;
+ let mut seen=std::collections::BTreeMap::<String,usize>::new();let mut results=Vec::new();let mut map=Vec::new();let mut errors=0;let mut blocked=0;let mut reused=0;let mut executed=0;let mut expanded_arg_bytes=0usize;let mut unique_arg_bytes=0usize;
  for(id,args)in p.calls{
  let mut budget=262144usize;
  let args=match resolve_refs(args,&map,&results,&p.inputs,0,&mut budget){Ok(v)=>v,Err(e)=>{blocked+=1;map.push(results.len());results.push(json!([id,false,e.to_string()]));continue}};
- if serde_json::to_vec(&args)?.len()>262144{return Err("Resolved argument size limit".into())}
+ let arg_bytes=serde_json::to_vec(&args)?.len();if arg_bytes>262144{return Err("Resolved argument size limit".into())}expanded_arg_bytes+=arg_bytes;
  let k=douno_studio::key(&(id,&args))?;if let Some(i)=seen.get(&k){map.push(*i);reused+=1;continue}
- executed+=1;
+ executed+=1;unique_arg_bytes+=arg_bytes;
  let row=match execute_one(id,args){Ok(v)=>json!([id,true,v]),Err(e)=>{errors+=1;json!([id,false,e.to_string()])}};let i=results.len();seen.insert(k,i);map.push(i);results.push(row);
  }
- let out=if let Some(s)=p.select{let selected:Vec<_>=s.iter().map(|i|json!([i,&results[map[*i]]])).collect();json!({"v":3,"selected":selected,"errors":errors,"blocked":blocked,"reused":reused,"executed":executed,"applied":false})}else{json!({"v":3,"map":map,"results":results,"errors":errors,"blocked":blocked,"reused":reused,"executed":executed,"applied":false})};
+ let mut out=if let Some(s)=p.select{let selected:Vec<_>=s.iter().map(|i|json!([i,&results[map[*i]]])).collect();json!({"v":3,"selected":selected,"errors":errors,"blocked":blocked,"reused":reused,"executed":executed,"applied":false})}else{json!({"v":3,"map":map,"results":results,"errors":errors,"blocked":blocked,"reused":reused,"executed":executed,"applied":false})};
+ out["metrics"]=json!({"packet_bytes":packet_bytes,"expanded_arg_bytes":expanded_arg_bytes,"unique_arg_bytes":unique_arg_bytes,"avoided_arg_bytes":expanded_arg_bytes-unique_arg_bytes});
  if serde_json::to_vec(&out)?.len()>262144{return Err("Response budget exceeded".into())}Ok(out)
  }
  #[cfg(test)]mod compact_tests{use super::*;
@@ -140,3 +141,5 @@ pub fn serve()->Result<()>{
 #[test]fn unknown_shared_blocks_only_consumer(){let x=compact(json!({"digest":contract_digest().unwrap(),"calls":[[11,{"$arg":"missing"}],[11,1600]]})).unwrap();assert_eq!(x["blocked"],1);assert_eq!(x["results"][1][2],1);}
 #[test]fn rejects_nonpositive_geometry(){assert!(execute_one(12,json!([[0,0],[0,0],[0,1],0])).is_err());assert!(execute_one(13,json!([[0,0],[0,0],[9,0]])).is_err());}
 }
+
+#[cfg(test)]mod metrics_tests{use super::*;#[test]fn counts_actual_serialized_bytes(){let args=json!({"digest":contract_digest().unwrap(),"calls":[[11,48000],[11,48000]]});let size=serde_json::to_vec(&args).unwrap().len();let v=compact(args).unwrap();assert_eq!(v["metrics"]["packet_bytes"].as_u64(),Some(size as u64));assert_eq!(v["metrics"]["expanded_arg_bytes"],10);assert_eq!(v["metrics"]["unique_arg_bytes"],5);assert_eq!(v["metrics"]["avoided_arg_bytes"],5);}}
