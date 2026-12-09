@@ -25,7 +25,7 @@ fn visible(mask:&mut[u8],w:usize,h:usize,b:m::Box4,others:&[m::Box4])->bool{
  true
 }
 fn read_reply(input:&mut impl BufRead,frame:u64,n:usize)->Result<Vec<(Candidate,Vec<u8>)>,String>{
- let mut line=vec![];let read=input.take(32769).read_until(b'\n',&mut line).map_err(|e|e.to_string())?;
+ let mut line=vec![];let read=(&mut *input).take(32769).read_until(b'\n',&mut line).map_err(|e|e.to_string())?;
  if read==0||read>32768||line.last()!=Some(&b'\n'){return Err("provider response budget".into())}
  let r:Reply=serde_json::from_slice(&line).map_err(|e|e.to_string())?;
  if r.frame!=frame||r.masks.len()>8{return Err("provider frame/count".into())}
