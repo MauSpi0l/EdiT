@@ -1,0 +1,154 @@
+"""PR015 B visual audit: held-out-in-time MOT17 excerpts; no GT at inference.
+Mask box quality is not independent pixel accuracy. Research-only corpus.
+"""
+import argparse,hashlib,json,tempfile,time
+from pathlib import Path
+import cv2 as cv
+import numpy as np
+import trackeval
+from scipy.optimize import linear_sum_assignment
+from mask_t10_bench import native,digest,OrtDetector,appearance,regional,sam_model,sha,expand
+from track_video_t01 import camera
+from mot_t06_bench import call,native_eval,prepare
+from mot_editor_bench import export,capacity,continuity
+from sandwich_observation import run as associate,iou,selftest
+
+def resize(rgb,limit):
+    h,w=rgb.shape[:2];s=min(1.,limit/max(h,w))
+    return np.ascontiguousarray(cv.resize(rgb,(max(1,round(w*s)),max(1,round(h*s))),interpolation=cv.INTER_AREA))
+
+def observations(det,rgb,tiles=False):
+    h,w=rgb.shape[:2]
+    base=[dict(d,source='global') for d in det.detect(resize(rgb,768),threshold=.1)['regions'] if d['class_id']==0]
+    candidates=base.copy()
+    if tiles:
+        # Four overlapping tiles. Preserve actual measured boxes, not averages.
+        tw,th=round(w*.65),round(h*.65)
+        for y in (0,h-th):
+            for x in (0,w-tw):
+                for d in det.detect(resize(rgb[y:y+th,x:x+tw],768),threshold=.1)['regions']:
+                    if d['class_id']!=0:continue
+                    a,b,c,e=d['bbox']
+                    if (x>0 and a<.02) or (y>0 and b<.02) or (x+tw<w and a+c>.98) or (y+th<h and b+e>.98):continue
+                    box=[(x+a*tw)/w,(y+b*th)/h,c*tw/w,e*th/h]
+                    if box[0]+box[2]>1.000001 or box[1]+box[3]>1.000001:continue
+                    candidates.append(dict(d,bbox=box,source='tile'))
+    kept=[]
+    for d in sorted(candidates,key=lambda q:(-q['confidence'],q['source'])):
+        if not any(iou(d['bbox'],z['bbox'])>=.55 for z in kept):kept.append(d)
+    audit=dict(global_count=len(base),raw_candidates=len(candidates),retained=min(32,len(kept)),cap_dropped=max(0,len(kept)-32),suppressed=len(candidates)-len(kept),tile_retained=sum(d['source']=='tile' for d in kept[:32]),tile_only=sum(d['source']=='tile' and not any(iou(d['bbox'],z['bbox'])>=.5 for z in base) for d in kept[:32]))
+    return [dict(bbox=d['bbox'],class_id=0,confidence=d['confidence'],appearance=appearance(rgb,d['bbox']),regions=regional(rgb,d['bbox'])) for d in kept[:32]],audit
+
+def raw(rows):
+    return dict(frames=[dict(frame=r['frame'],observations=[dict(id=j+1,bbox=d['bbox'],confidence=d['confidence']) for j,d in enumerate(r['detections'])]) for r in rows])
+
+def run_native(exe,identity,rows,root,tag):
+    q=root/(tag+'.json');o=root/(tag+'-out.json')
+    q.write_text(json.dumps(dict(source_sha256=identity,frames=rows,directional=True,multidirectional=True),allow_nan=False))
+    call(exe,'multi-track-editor-audit',[q,o])
+    return json.loads(o.read_text())['profiles']['history']
+
+def mask_profile(report,w,h):
+    frames=[]
+    for f in report['frames']:
+        obs=[]
+        for v in f['items']:
+            m=expand(v,w,h)
+            if m is None or not m.any():continue
+            x,y,bw,bh=cv.boundingRect(m)
+            obs.append(dict(id=v['id'],bbox=[x/w,y/h,bw/w,bh/h],confidence=None))
+        frames.append(dict(frame=f['frame'],observations=obs))
+    return dict(frames=frames)
+
+def run_sequence(a,seq,det,model,root):
+    import torch
+    from sam2.sam2_image_predictor import SAM2ImagePredictor
+    rows0=[];rows1=[];planes=[];aud=[];prev=None;prev_boxes=[];source_hash=hashlib.sha256();t=time.perf_counter()
+    first=241;count=24
+    for i in range(first,first+count):
+        p=seq/'img1'/f'{i:06d}.jpg';data=p.read_bytes();source_hash.update(hashlib.sha256(data).digest())
+        bgr=cv.imdecode(np.frombuffer(data,np.uint8),cv.IMREAD_COLOR)
+        if bgr is None:raise ValueError('image decode')
+        rgb=cv.cvtColor(bgr,cv.COLOR_BGR2RGB);h,w=rgb.shape[:2]
+        low=resize(rgb,192);gray=cv.cvtColor(low,cv.COLOR_RGB2GRAY)
+        shift,cam_audit=camera(prev,gray,prev_boxes) if prev is not None else (None,dict(state='reset'))
+        ds0,z0=observations(det,rgb);ds1,z1=observations(det,rgb,True)
+        frame=i-first+1
+        for ds,rows in [(ds0,rows0),(ds1,rows1)]:rows.append(dict(frame=frame,detections=ds,camera_shift=shift,cut=False))
+        planes.append((dict(frame=frame,analysis_raster_sha256=digest(low),ranked_regions=[dict(bbox=d['bbox']) for d in ds1]),low))
+        aud.append(dict(frame=frame,global_=z0,multiscale=z1,camera=cam_audit))
+        prev=gray;prev_boxes=[d['bbox'] for d in ds1]
+    identity=source_hash.hexdigest();det_ms=(time.perf_counter()-t)*1000
+    profiles={};profiles['global_history']=run_native(a.exe,identity,rows0,root,'global')
+    profiles['multiscale_history']=run_native(a.exe,identity,rows1,root,'multi')
+    for rich,sparse,tag in [(False,False,'observation'),(True,False,'multidimensional'),(True,True,'sparse')]:
+        t=time.perf_counter();profiles[tag]=associate(rows1,rich,sparse);profiles[tag]['wall_ms']=(time.perf_counter()-t)*1000
+    def observations_only(p):return [f['observations'] for f in p['frames']]
+    # Sparse solver must attain same total optimum on selftest; frame-level ties
+    # may yield different optimum IDs, report rather than hide differences.
+    sparse_exact=observations_only(profiles['multidimensional'])==observations_only(profiles['sparse'])
+    pred=SAM2ImagePredictor(model);mask_audit=[]
+    def provider(i,req):
+        low=planes[i][1];hh,ww=low.shape[:2];result=[];t=time.perf_counter()
+        with torch.inference_mode():
+            pred.set_image(low)
+            for v in req:
+                j=v['detection_index'];x,y,bw,bh=rows1[i]['detections'][j]['bbox']
+                box=np.array([x*ww,y*hh,min(ww-1,(x+bw)*ww),min(hh-1,(y+bh)*hh)],np.float32)
+                masks,scores,logits=pred.predict(box=box,multimask_output=True)
+                accepted=False
+                for k in np.argsort(-scores):
+                    m=np.ascontiguousarray(masks[k],dtype=np.uint8);l=logits[k]
+                    stability=float((l>1).sum()/max(1,(l>-1).sum()))
+                    if scores[k]<.8 or stability<.9 or not m.any():continue
+                    u,vv,dx,dy=cv.boundingRect(m)
+                    if iou([x,y,bw,bh],[u/ww,vv/hh,dx/ww,dy/hh])<.5:continue
+                    result.append((dict(detection_index=j,mask_sha256=digest(m)),m));accepted=True;break
+                mask_audit.append(dict(frame=i+1,index=j,accepted=accepted))
+        mask_audit.append(dict(frame=i+1,provider_ms=(time.perf_counter()-t)*1000))
+        return result
+    cooperative,_,mask_ms=native(a.exe,identity,planes,rows1,provider,root,'mask',exact_reuse=True,exact_hold=True,association='history')
+    hh,ww=planes[0][1].shape[:2];profiles['cooperative_mask_boxes']=mask_profile(cooperative,ww,hh)
+    assert any(f['observations'] for f in profiles['multiscale_history']['frames']), 'empty visual tracker'
+    # Annotation access begins only here. Compare public detections on same excerpt.
+    public,public_audit=prepare(seq/'det'/'det.txt',w,h,first+count-1)
+    public=[dict(r,frame=i+1) for i,r in enumerate(public[first-1:first-1+count])]
+    profiles['public_history']=run_native(a.exe,identity,public,root,'public')
+    profiles['raw_global']=raw(rows0);profiles['raw_multiscale']=raw(rows1);profiles['raw_public']=raw(public)
+    name=seq.name;gtroot=root/'gt';predroot=root/'pred';gtdir=gtroot/name/'gt';gtdir.mkdir(parents=True)
+    gt=seq/'gt'/'gt.txt';lines=[]
+    for line in gt.read_text().splitlines():
+        if not line.strip():continue
+        fields=line.split(',');f=int(float(fields[0]))
+        if first<=f<first+count:fields[0]=str(f-first+1);lines.append(','.join(fields))
+    (gtdir/'gt.txt').write_text('\n'.join(lines)+'\n')
+    for tag,p in profiles.items():
+        dest=predroot/tag/'data';dest.mkdir(parents=True);export(p,w,h,dest/(name+'.txt'))
+    dataset=trackeval.datasets.MotChallenge2DBox(dict(GT_FOLDER=str(gtroot),TRACKERS_FOLDER=str(predroot),SKIP_SPLIT_FOL=True,SEQ_INFO={name:count},BENCHMARK='MOT17',SPLIT_TO_EVAL='train',TRACKERS_TO_EVAL=list(profiles),PRINT_CONFIG=False,DO_PREPROC=True))
+    metrics={};caps={};discrepancies={}
+    for tag,p in profiles.items():
+        data=dataset.get_preprocessed_seq_data(dataset.get_raw_seq_data(tag,name),'pedestrian')
+        if tag.startswith('raw_'):
+            caps[tag]=capacity(data);missing=[]
+            for i,(g,sim) in enumerate(zip(data['gt_ids'],data['similarity_scores'])):
+                rr,cc=linear_sum_assignment(-(sim>=.5).astype(float))
+                matched={int(r) for r,c in zip(rr,cc) if sim[r,c]>=.5}
+                missing.append(dict(frame=first+i,unmatched_gt_ids=[int(x) for j,x in enumerate(g) if j not in matched],missed=len(g)-len(matched)))
+            discrepancies[tag]=missing;continue
+        metrics[tag]=dict(native_eval(a.exe,data,root,tag),continuity=continuity(data),audit=p.get('audit',{}),wall_ms=p.get('wall_ms'))
+    assert all(v['trackeval_parity'] for v in metrics.values())
+    return dict(first=first,frames=count,source_sha256=identity,gt_sha256=sha(gt),metrics=metrics,capacity=caps,discrepancies=discrepancies,detection_audit=aud,public_audit=public_audit,combined_detector_wall_ms=det_ms,mask_wall_ms=mask_ms,mask_audit=mask_audit,native_mask_audit=cooperative['audit'],sparse_frame_parity=sparse_exact,mask_pixel_ground_truth=False)
+
+def main():
+    p=argparse.ArgumentParser()
+    for k in ('exe','root','model','sha','sam','sam-sha','output'):p.add_argument('--'+k,required=True)
+    a=p.parse_args();a.exe=str(Path(a.exe).resolve());selftest()
+    det=OrtDetector(a.model,a.sha,threads=2)
+    if sha(a.sam)!=a.sam_sha:raise ValueError('SAM checkpoint identity')
+    model=sam_model(a.sam);out=dict(scope='MOT17 frames 241-264, box GT only; SAM2 cooperative mask-derived boxes, not mask GT; research-only; no gate promotion',sequences={})
+    with tempfile.TemporaryDirectory() as td:
+        for name in ('MOT17-04-FRCNN','MOT17-09-FRCNN'):
+            root=Path(td)/name;root.mkdir();out['sequences'][name]=run_sequence(a,Path(a.root)/name,det,model,root)
+            Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False))
+            print(json.dumps(dict(sequence=name,capacity=out['sequences'][name]['capacity'],metrics={k:{m:v[m] for m in ('hota','idf1','deta','assa')} for k,v in out['sequences'][name]['metrics'].items()})))
+if __name__=='__main__':main()
