@@ -1,7 +1,7 @@
 name: Spatial independent fusion research
 on:
   push:
-    branches: ['feature/pr013-spatial-integration-r11']
+    branches: ['feature/pr013-spatial-r12-ranking']
     paths: ['docs/SPATIAL-R11.md','providers/spatial/fusion*','providers/spatial/learned_provider.py','crates/studio-runtime/src/region_rank.rs','.github/workflows/spatial-fusion.yml']
   workflow_dispatch:
 permissions:
@@ -9,7 +9,11 @@ permissions:
 jobs:
   independent:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        split: [regression, holdout]
     env:
       SAM2_BUILD_CUDA: '0'
       CUDA_VISIBLE_DEVICES: ''
@@ -27,11 +31,11 @@ jobs:
           curl --fail --location --max-time 240 -o PennFudanPed.zip https://www.cis.upenn.edu/~jshi/ped_html/PennFudanPed.zip
           sha256sum PennFudanPed.zip > dataset-sha256.txt
           unzip -q PennFudanPed.zip
-          python providers/spatial/fusion_bench.py target/release/douno-studio PennFudanPed sam2.1_hiera_tiny.pt 7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69 fusion-report.json
+          python providers/spatial/fusion_bench.py target/release/douno-studio PennFudanPed sam2.1_hiera_tiny.pt 7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69 fusion-report.json --wide ${{ matrix.split == 'holdout' && '--holdout' || '' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: fusion-research
+          name: fusion-research-${{ matrix.split }}
           path: |
             fusion-report.json
             dataset-sha256.txt
