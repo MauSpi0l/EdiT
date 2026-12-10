@@ -1,4 +1,4 @@
-name: PR016 spatial depth R1
+name: PR016 spatial depth and geometry R3
 on:
   push:
     branches: ['feature/pr016-spatial-depth-r1']
@@ -23,14 +23,23 @@ jobs:
           python-version: '3.11'
       - run: rustup toolchain install 1.85.0 --profile minimal
       - run: cargo +1.85.0 test --locked -p douno-linear-render spatial_depth::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render spatial_geometry::tests
       - run: cargo +1.85.0 test --locked -p douno-linear-render tracking_adaptive_masks::tests
       - run: cargo +1.85.0 test --locked -p douno-linear-render tracking_sandwich::tests
       - run: cargo +1.85.0 build --locked --release -p douno-studio
       - run: python -m py_compile providers/tracking/scene_depth_r1.py
       - name: Depth CLI receipt and abstention
         run: python providers/tracking/scene_depth_r1_smoke.py target/release/douno-studio depth-smoke.json
+      - name: Calibrated geometry analytic benchmark
+        run: python providers/tracking/scene_geometry_r3_smoke.py target/release/douno-studio geometry-smoke.json
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt
+      - name: Mask-bound projective benchmark
+        run: python providers/tracking/scene_projective_r3_smoke.py projective-smoke.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: spatial-depth-${{ matrix.os }}
-          path: depth-smoke.json
+          path: |
+            depth-smoke.json
+            geometry-smoke.json
+            projective-smoke.json
