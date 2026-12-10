@@ -30,7 +30,7 @@ def evaluate(a,root,name,det,model):
         report=json.loads(subprocess.run([a.exe,'region-rank-ppm',str(path)],capture_output=True,text=True,check=True,timeout=60).stdout)
         assert report['input_a_sha256']==hashlib.sha256(ppm).hexdigest() and report['grid']==[w,h]
         rank=[q['bbox'] for q in report['ranked_regions']];ranks.append(rank)
-        planes.append((dict(frame=i,analysis_raster_sha256=key,ranked_regions=rank),rgb))
+        planes.append((dict(frame=i,analysis_raster_sha256=key,ranked_regions=[]),rgb))
     source=identity.hexdigest()
     provider=ContextSafeProvider(det,model,0)
     def masks(i,req):return provider.get(planes[i][1],req,rows[i]['detections'],reports[i])[0]
