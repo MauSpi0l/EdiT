@@ -10,7 +10,7 @@ def main():
  p=argparse.ArgumentParser()
  for k in ('exe','bundle','model','sha','sam','sam-sha','output'):p.add_argument('--'+k,required=True)
  p.add_argument('--association',choices=['baseline','t08','history','partition_parallel'],default='history')
- p.add_argument('--provider',choices=['historical','requested'],default='historical');p.add_argument('--class-id',type=int,default=0);a=p.parse_args()
+ p.add_argument('--provider',choices=['historical','requested','context_fallback'],default='historical');p.add_argument('--class-id',type=int,default=0);p.add_argument('--quality',action='store_true');a=p.parse_args()
  if not 0<=a.class_id<80:raise ValueError('explicit COCO class')
  provider_stats=[]
  root=Path(a.bundle);m=json.loads((root/'manifest.json').read_text());w,h=m['width'],m['height'];n=len(m['raster_sha256'])
@@ -34,9 +34,15 @@ def main():
    return bind_candidates(r,rows[i]['detections'],w,h)
   result,stats=requested_candidates(rgb,req,rows[i]['detections'],reports[i]['regions'],det,model,a.class_id)
   provider_stats.append(dict(frame=i,mode='requested',**stats))
+  if a.provider=='context_fallback' and len(result)<len(req):
+   # Union-masked verification is context-dependent; restore the historical
+   # full-context decision rather than lower thresholds or fabricate masks.
+   r=process(rgb,[],[],Replay(det,rgb,reports[i]),None,{'class_id':a.class_id},model,'balanced')
+   provider_stats.append(dict(frame=i,mode='context_fallback',**r['stats']))
+   return bind_candidates(r,rows[i]['detections'],w,h)
   return result
  with tempfile.TemporaryDirectory() as tmp:
-  result,_,_=native(str(Path(a.exe).resolve()),m['source_sha256'],planes,rows,provider,Path(tmp),'timeline',exact_reuse=True,exact_hold=True,association=a.association)
+  result,_,_=native(str(Path(a.exe).resolve()),m['source_sha256'],planes,rows,provider,Path(tmp),'timeline',exact_reuse=True,exact_hold=True,association=a.association,quality=a.quality)
   result['provider_audit']=dict(mode=a.provider,class_id=a.class_id,frames=provider_stats)
   with open(a.output,'x') as f:json.dump(result,f,allow_nan=False)
  print(json.dumps(dict(frames=n,association=a.association,identities=sorted({x['id'] for f in result['frames'] for x in f['items']}),audit=result['audit'],applied=False)))
