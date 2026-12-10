@@ -72,7 +72,7 @@ fn inspect_mkv(path:&Path)->Result<()>{
 fn reconcile_709(frame:&mut craft_video::frame::VideoFrame,container:Option<&mp4::ColorInfo>)->Result<()>{
  let tags=frame.color;
  let choose=|codec:u8,declared:u16|->Result<u8>{
-  if declared!=1 || !matches!(codec,1|2){return Err(format!("incompatible color tag codec={codec} container={declared}").into())}Ok(1)
+  if !matches!(declared,1|2)||!matches!(codec,1|2)||(declared==2&&codec==2){return Err(format!("incompatible or unspecified color tag codec={codec} container={declared}").into())}Ok(1)
  };
  match container{
   Some(mp4::ColorInfo::Nclx{primaries,transfer,matrix,full_range})=>{
