@@ -1,8 +1,8 @@
-name: PR017 editorial intent and TROJAN R3
+name: PR017 authorized composition and TROJAN R4
 on:
   push:
     branches: ['feature/pr017-spatial-composition-r1']
-    paths: ['providers/spatial/scene_composition_r*.py','providers/spatial/trojan_*.py','providers/spatial/editorial_correlation_r3_smoke.py','providers/tracking/scene_projective_r3.py','crates/studio-runtime/src/editorial_correlation.rs','crates/studio-runtime/src/lib.rs','crates/studio-runtime/src/main.rs','.github/workflows/PR017-composition.yml']
+    paths: ['providers/spatial/scene_composition_r*.py','providers/spatial/trojan_*.py','providers/spatial/focus_rank_r4.py','crates/studio-runtime/src/timeline_tracking.rs','crates/studio-runtime/tests/production.rs','providers/spatial/editorial_correlation_r3_smoke.py','providers/tracking/scene_projective_r3.py','crates/studio-runtime/src/editorial_correlation.rs','crates/studio-runtime/src/lib.rs','crates/studio-runtime/src/main.rs','.github/workflows/PR017-composition.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,6 +26,7 @@ jobs:
       - run: python providers/spatial/scene_composition_r1_test.py -v
       - run: python providers/spatial/scene_composition_r2_test.py -v
       - run: python providers/spatial/scene_composition_r3_test.py -v
+      - run: python providers/spatial/trojan_dispatch_r4_test.py -v
   native:
     strategy:
       fail-fast: false
@@ -44,6 +45,12 @@ jobs:
       - run: cargo +1.85.0 build --locked --release -p douno-studio
       - run: python -m pip install -r providers/spatial/requirements-opencv.txt
       - run: python providers/spatial/editorial_correlation_r3_smoke.py target/release/douno-studio av-review.json
+      - name: Actual journal composition and projective export regression
+        if: runner.os == 'Linux'
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          cargo +1.85.0 test --locked -p douno-studio --test production timeline_tracking_mask_roundtrip -- --ignored --nocapture
+          cargo +1.85.0 test --locked -p douno-studio --test production timeline_projective_roundtrip -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         if: always()
         with:
