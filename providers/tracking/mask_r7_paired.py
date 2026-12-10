@@ -56,7 +56,16 @@ def evaluate(a,root,name,det,model):
         q=[]
         for r in outputs[mode]:
             scores=[score(next((x for x in f['items'] if x['id']==track),None),g) for f,g in zip(r['frames'][1:],gt[1:])]
-            q.append(dict(**{k:float(np.mean([s[k] for s in scores])) for k in ('j','dice','boundary_f')},coverage=sum(s['j']>0 for s in scores)/len(scores)))
+            # Independent target ID continuity: strongest matched mask at IoU>=.5.
+            # Preserve last matched identity through gaps; record misses separately.
+            previous=track;switches=misses=0
+            for f,g in zip(r['frames'][1:],gt[1:]):
+                candidates=[(score(x,g)['j'],x['id']) for x in f['items'] if x['mask_runs'] is not None]
+                best_match=max(candidates,key=lambda x:(x[0],-x[1]),default=(0,None))
+                if best_match[0]<.5:misses+=1;continue
+                if previous is not None and previous!=best_match[1]:switches+=1
+                previous=best_match[1]
+            q.append(dict(**{k:float(np.mean([s[k] for s in scores])) for k in ('j','dice','boundary_f')},coverage=sum(s['j']>0 for s in scores)/len(scores),target_id_switches=switches,target_misses_at_iou50=misses))
         quality[str(mode)]=q
     parity=all(r['frames']==outputs[1][0]['frames'] and r['measured']==outputs[1][0]['measured'] for mode in (1,4) for r in outputs[mode])
     phase_rows=[phase(planes[i-1][1],planes[i][1]) for i in range(1,len(planes))]
@@ -74,6 +83,11 @@ def main():
             out['cases'].append(evaluate(a,Path(td),name,det,model))
             Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False));print(json.dumps(out['cases'][-1]),flush=True)
     out['qualified']=all(c['quality_gate'] for c in out['cases'])
+    # Pair by scene and repetition; resample whole scenes, not adjacent frames.
+    # With three scenes, the interval is descriptive and cannot certify generalization.
+    delta=np.array([np.mean([b['dice']-a['dice'] for a,b in zip(c['quality']['1'],c['quality']['4'])]) for c in out['cases']]);rng=np.random.default_rng(314)
+    boot=delta[rng.integers(0,len(delta),(10000,len(delta)))].mean(axis=1)
+    lo,hi=np.percentile(boot,[2.5,97.5]);out['noninferiority']=dict(margin_dice=-.005,mean_delta=float(delta.mean()),cluster_bootstrap_ci95=[float(lo),float(hi)],clusters=len(delta),target_switches_nonincreased=all(b['target_id_switches']<=a['target_id_switches'] for c in out['cases'] for a,b in zip(c['quality']['1'],c['quality']['4'])),descriptive_only=True,production_generalization_qualified=False)
     out['speed_gain']=all(np.median([p['speedup'] for p in c['paired_wall_ms']])>1 for c in out['cases'])
     Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False));print(json.dumps(dict(qualified=out['qualified'],speed_gain=out['speed_gain'])))
     if not out['qualified'] or not out['speed_gain']:raise SystemExit('experimental batch not qualified; retain serial default')
