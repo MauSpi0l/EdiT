@@ -42,6 +42,7 @@ jobs:
       - run: cargo +1.85.0 test --locked -p douno-studio editorial_correlation::tests
       - run: cargo +1.85.0 test --locked -p douno-audio-analysis editorial
       - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt
       - run: python providers/spatial/editorial_correlation_r3_smoke.py target/release/douno-studio av-review.json
       - uses: actions/upload-artifact@v4
         if: always()
