@@ -434,6 +434,23 @@ fn timeline_tracking_mask_roundtrip(){
  assert!((155..160).any(|x|{let n=data[(90*320+x)*3];n>25&&n<220}),"fractional boundary not visible");
  let out_alpha=dir.join("tracked-alpha.mp4");let res=sequence::render(&j,&out_alpha,&dir.join("cache"),&r,128).unwrap();assert_eq!(res["frames"],3);
  println!("PR015_ALPHA_EDITOR_ACCEPTANCE frames=3 alpha16=true hash_rejection=true fractional_boundary=true export=true");
+ // Independent synthetic depth on the actual decoded source; both masks
+ // are explicit fixture identities, not model predictions.
+ let mut masks=serde_json::to_value(&rep).unwrap();let far=track+1;
+ let far_runs:Vec<_>=(0..h).map(|y|[y*w+w/2,w-w/2]).collect();
+ for i in 0..3{
+ let mut other=masks["frames"][i]["items"][0].clone();other["id"]=json!(far);other["measured_index"]=json!(1);other["mask_runs"]=json!(far_runs);other["bbox"]=json!([0.5,0.,0.5,1.]);masks["frames"][i]["items"].as_array_mut().unwrap().push(other);
+ let mut o=masks["measured"][i]["observations"][0].clone();o["id"]=json!(far);o["detection_index"]=json!(1);o["bbox"]=json!([0.5,0.,0.5,1.]);masks["measured"][i]["observations"].as_array_mut().unwrap().push(o);
+ }
+ let depth_bytes:Vec<u8>=mask.iter().flat_map(|&v|(if v==1{0.9f32}else{0.2f32}).to_le_bytes()).collect();
+ let maps:Vec<_>=(0..3).map(|i|json!({"frame":i,"raster_sha256":hashes[i],"map_sha256":format!("{:x}",Sha256::digest(&depth_bytes)),"continuity":{"state":if i==0{"reset"}else{"exact"},"shift":if i==0{None}else{Some([0.,0.])},"points":0}})).collect();
+ let q:douno_linear_render::spatial_depth::Request=serde_json::from_value(json!({"mask_report":masks,"maps":maps,"provider":"synthetic","model_sha256":"a".repeat(64),"temporal":true})).unwrap();
+ let depth=douno_linear_render::spatial_depth::run(&q,Cursor::new(depth_bytes.repeat(3))).unwrap();assert_eq!(depth.audit.ordered,3);assert_eq!(depth.audit.temporal_confirmed,2);
+ let dp=dir.join("depth.json");let mp=dir.join("depth-masks.json");save_new(&dp,&depth).unwrap();save_new(&mp,&masks).unwrap();
+ let bad_depth=dir.join("bad-depth-order.json");assert!(timeline_tracking::request_depth(&j,&item,far,track,&mp,&dp,&bad_depth,&r).is_err());
+ let dr=dir.join("depth-edit.json");let receipt=timeline_tracking::request_depth(&j,&item,track,far,&mp,&dp,&dr,&r).unwrap();assert_eq!(receipt["depth_mode"],true);commands::commit(&j,commands::read_request(&dr).unwrap()).unwrap();
+ let depth_proof=dir.join("depth.ppm");sequence::proof(&j,2,320,&depth_proof,&r).unwrap();let bytes=fs::read(depth_proof).unwrap();let data=bytes.splitn(4,|&x|x==b'\n').nth(3).unwrap();assert!(data[(90*320+70)*3]>180);assert!(data[(90*320+250)*3]<10);
+ println!("PR016_DEPTH_EDITOR_ACCEPTANCE frames=3 ordered=3 temporal=2 reversed_order_rejected=true synthetic_fixture=true");
  println!("PR015_TRACKING_EDITOR_ACCEPTANCE frames=3 association=partition_parallel provider_calls=1 propagated=2 export_frames=3 samples=4800 source_mismatch_rejected=true scopes=true");
 }
 
