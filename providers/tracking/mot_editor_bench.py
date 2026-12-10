@@ -56,6 +56,27 @@ def continuity(data):
             else:
                 v=pairs[k];hits+=1;changes+=int(prev is not None and v!=prev);resumed+=int(prev is not None and gap>0);state[k]=(v,0)
     return dict(matched_iou50=hits,missed_iou50=miss,matched_id_changes=changes,resumed_after_miss=resumed,longest_visible_miss=longest)
+def disagreement(primary,reference):
+    """Annotation-free structural diagnostic, bounded examples; original indices."""
+    left={};right={};mapping={};reverse={}
+    for row in primary['frames']:
+        for o in row['observations']:left[row['frame'],o['detection_index']]=o
+    for row in reference['frames']:
+        for o in row['observations']:right[row['frame'],o['detection_index']]=o
+    shared=left.keys()&right.keys()
+    for k in shared:
+        a,b=left[k]['id'],right[k]['id']
+        mapping.setdefault(a,set()).add(b);reverse.setdefault(b,set()).add(a)
+    def describe(keys,src,other,links,back):
+        out=[]
+        for k in sorted(keys):
+            o=src[k];ids=links.get(o['id'],set())
+            alt=[v for (f,j),v in other.items() if f==k[0] and v['id'] in ids]
+            out.append(dict(frame=k[0],detection_index=k[1],id=o['id'],confidence=o['confidence'],bbox=o['bbox'],mapped_ids=sorted(ids),reciprocal=bool(len(ids)==1 and len(back.get(next(iter(ids)),set()))==1),occupied=[v['detection_index'] for v in alt]))
+        return out
+    a=describe(left.keys()-right.keys(),left,right,mapping,reverse)
+    b=describe(right.keys()-left.keys(),right,left,reverse,mapping)
+    return dict(shared=len(shared),primary_only=len(a),reference_only=len(b),primary_split=sum(len(x)>1 for x in mapping.values()),reference_split=sum(len(x)>1 for x in reverse.values()),primary_examples=a[:20],reference_examples=b[:20])
 def run(exe,root):
     result={}
     for name,default,split in [('MOT17-02-FRCNN',(1920,1080),'historical'),('MOT17-05-FRCNN',(640,480),'historical'),('MOT17-09-FRCNN',(1920,1080),'historical'),('MOT17-10-FRCNN',(1920,1080),'historical'),('MOT17-04-FRCNN',(1920,1080),'historical'),('MOT17-13-FRCNN',(1920,1080),'historical')]:
@@ -73,7 +94,7 @@ def run(exe,root):
                 y=[(v['id'],v['bbox'],v['detection_index']) for v in b['observations']]
                 assert x==y
             max_serialization_delta=0.
-            for mode in ('t08','local','dual_local','history','conflict','history_consensus','spatial_panel','witness_panel'):
+            for mode in ('t08','local','dual_local','history','conflict','history_consensus','spatial_panel','witness_panel','partition_panel'):
                 for i,row in enumerate(profiles[mode]['frames']):
                     for p in row['observations']:
                         j=p['detection_index']
@@ -82,6 +103,7 @@ def run(exe,root):
                             delta=max(abs(x-y) for x,y in zip(p['bbox'],rows[i]['detections'][j]['bbox']))
                             max_serialization_delta=max(max_serialization_delta,delta)
                             assert delta<=1e-14,(name,mode,i,j,delta)
+            structural=disagreement(profiles['witness_panel'],profiles['t08'])
             # External baseline uses same supplied measurements; no annotations.
             bt,bt_ms=external(rows,w,h);profiles['bytetrack']=bt
             raw=dict(frames=[dict(frame=v['frame'],observations=[dict(id=j+1,bbox=x['bbox'],confidence=x['confidence']) for j,x in enumerate(v['detections'])]) for v in rows])
@@ -100,14 +122,15 @@ def run(exe,root):
                 a=native_eval(exe,data,d,mode);a['gt_observations']=int(data['num_gt_dets']);a['predicted_observations']=int(data['num_tracker_dets'])
                 a['audit']=p.get('audit',{});a['compute_ms']=bt_ms if mode=='bytetrack' else p['audit']['ms'];a['continuity']=continuity(data);assert all(a['temporal'][k]==a['continuity'][k] for k in ('matched_iou50','missed_iou50'))
                 metrics[mode]=a
-            result[name]=dict(split=split,frames=count,det_sha256=sha(det),gt_sha256=sha(gt),input_audit=audit,max_serialization_delta=max_serialization_delta,capacity=cap,profiles=metrics,shared_baseline_ms=r['baseline_ms'],total_ablation_ms=timing['total_compute_ms'])
+            result[name]=dict(split=split,frames=count,det_sha256=sha(det),gt_sha256=sha(gt),input_audit=audit,max_serialization_delta=max_serialization_delta,capacity=cap,structural_disagreement=structural,profiles=metrics,shared_baseline_ms=r['baseline_ms'],total_ablation_ms=timing['total_compute_ms'])
     parity=all(v['trackeval_parity'] for r in result.values() for v in r['profiles'].values())
     # Report comparison against baseline; do not select per-sequence winners.
-    gates={mode:all(r['profiles'][mode]['hota']>=r['profiles']['baseline']['hota']-1e-9 and r['profiles'][mode]['idf1']>=r['profiles']['baseline']['idf1']-1e-9 for r in result.values()) for mode in ('t08','local','dual_local','history','conflict','history_consensus','spatial_panel','witness_panel')}
+    gates={mode:all(r['profiles'][mode]['hota']>=r['profiles']['baseline']['hota']-1e-9 and r['profiles'][mode]['idf1']>=r['profiles']['baseline']['idf1']-1e-9 for r in result.values()) for mode in ('t08','local','dual_local','history','conflict','history_consensus','spatial_panel','witness_panel','partition_panel')}
     floors={'MOT17-02-FRCNN':(.4574697271855771,.5016393442622951),'MOT17-05-FRCNN':(.4276448854790137,.5230110595790225),'MOT17-04-FRCNN':(.6128988293070696,.6758760534820354),'MOT17-10-FRCNN':(.4565136277886441,.524929685502429),'MOT17-13-FRCNN':(.4521627472562474,.506082235850005),'MOT17-09-FRCNN':(.5140970063646209,.610453364135143)}
     qualification={}
     spatial_qualification={}
     witness_qualification={}
+    partition_qualification={}
     for name,(h,i) in floors.items():
         p=result[name]['profiles']['history_consensus'];strict=name=='MOT17-09-FRCNN'
         qualification[name]=dict(hota=p['hota'],idf1=p['idf1'],pass_=(p['hota']>=h-1e-9 and p['idf1']>=i-1e-9 and (not strict or (p['hota']>.5074 and p['idf1']>.6017))))
@@ -115,10 +138,12 @@ def run(exe,root):
         spatial_qualification[name]=dict(hota=c['hota'],idf1=c['idf1'],pass_=(c['hota']>=h-1e-9 and c['idf1']>=i-1e-9 and (not strict or (c['hota']>.5074 and c['idf1']>.6017))))
         z=result[name]['profiles']['witness_panel']
         witness_qualification[name]=dict(hota=z['hota'],idf1=z['idf1'],pass_=(z['hota']>=h-1e-9 and z['idf1']>=i-1e-9 and (not strict or (z['hota']>.5074 and z['idf1']>.6017))))
-    return dict(witness_qualification=witness_qualification,witness_global_pass=parity and all(x['pass_'] for x in witness_qualification.values()),qualification=qualification,global_pass=parity and all(x['pass_'] for x in qualification.values()),spatial_qualification=spatial_qualification,spatial_global_pass=parity and all(x['pass_'] for x in spatial_qualification.values()),scope='six 240-frame MOT17 training excerpts, same public FRCNN detections; offline profiles vs online baseline; independent annotation preprocessing TrackEval; not full challenge or Nano pipeline',sequences=result,metric_parity=parity,nonregression=gates)
+        z=result[name]['profiles']['partition_panel']
+        partition_qualification[name]=dict(hota=z['hota'],idf1=z['idf1'],pass_=(z['hota']>=h-1e-9 and z['idf1']>=i-1e-9 and (not strict or (z['hota']>.5074 and z['idf1']>.6017))))
+    return dict(partition_qualification=partition_qualification,partition_global_pass=parity and all(x['pass_'] for x in partition_qualification.values()),witness_qualification=witness_qualification,witness_global_pass=parity and all(x['pass_'] for x in witness_qualification.values()),qualification=qualification,global_pass=parity and all(x['pass_'] for x in qualification.values()),spatial_qualification=spatial_qualification,spatial_global_pass=parity and all(x['pass_'] for x in spatial_qualification.values()),scope='six 240-frame MOT17 training excerpts, same public FRCNN detections; offline profiles vs online baseline; independent annotation preprocessing TrackEval; not full challenge or Nano pipeline',sequences=result,metric_parity=parity,nonregression=gates)
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--exe',required=True);p.add_argument('--root',type=Path,required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
     r=run(str(Path(a.exe).resolve()),a.root);a.output.write_text(json.dumps(r,indent=2,allow_nan=False))
     print(json.dumps(dict(r,sequences={k:dict(v,profiles={n:{x:y for x,y in p.items() if x not in ('alpha','hota_by_alpha','deta_by_alpha','assa_by_alpha','temporal')} for n,p in v['profiles'].items()}) for k,v in r['sequences'].items()})))
     assert r['metric_parity']
-    assert r['witness_global_pass'], 'R3 witness association qualification not met; do not promote PR015 B'
+    assert r['partition_global_pass'], 'R4 partition association qualification not met; do not promote PR015 B'
