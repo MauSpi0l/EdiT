@@ -5,7 +5,7 @@ Reuses combined recognition/masks and existing depth/projective adapters.
 import argparse,hashlib,json,subprocess,sys,time,math
 from pathlib import Path
 from scene_composition_r1 import read,require,digest,run as correlate
-from scene_composition_r3 import validate_intent,develop,geometry_rows,av_rows
+from scene_composition_r3 import validate_intent,develop_prepared,geometry_rows,av_rows
 from focus_rank_r4 import compare
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -67,7 +67,7 @@ def run(bundle,intent,config,out,runner=checked_run):
     if masks is None:
         result=dict(applied=False,source_sha256=m['source_sha256'],manifest_sha256=mh,dispatch=audit,sequence_executions=used,state='blocked_masks')
         write_new(out/'receipt.json',result);return result
-    r=correlate(b,masks);require(r['association']==config['association'],'association binding')
+    r=correlate(b,masks,imports.get('depth'));require(r['association']==config['association'],'association binding')
     mh_mask=r['mask_report_sha256'];require(mh_mask==next(x['sha256'] for x in audit if x['stage']=='recognition_masks'),'mask receipt changed');has_surface=any(f['measured_objects'] for f in r['frames'])
     dep=config['depth'];args=[]
     if 'depth' not in imports and 'depth' in demanded and has_surface and 'depth' in authorized and used<budget:
@@ -76,7 +76,7 @@ def run(bundle,intent,config,out,runner=checked_run):
         root=Path(dep['repo']).resolve();require(root.is_dir(),'depth repo')
         args=[sys.executable,ROOT/'tracking/scene_depth_r1.py','--exe',exe,'--bundle',b,'--mask-report',masks,'--repo',root,'--revision',dep['revision'],'--weights',resolve_file(dep['weights']),'--sha',dep['sha'],'--input-size',350,'--temporal','--cuts',*intent['cuts']]
     depth=dispatch('depth',args,'depth' in demanded,has_surface)
-    if depth is not None:r=correlate(b,masks,depth)
+    if depth is not None and depth!=imports.get('depth'):r=correlate(b,masks,depth)
     g=config['geometry'];args=[]
     if 'geometry' not in imports and 'geometry' in demanded and has_surface and 'geometry' in authorized and used<budget:
         exact_config(g,('track','anchor','corners'))
@@ -90,10 +90,11 @@ def run(bundle,intent,config,out,runner=checked_run):
     # Provider receipts are verified again inside R3. Do not spend its frame
     # request budget after actual sequence dispatch; defer unresolved requests.
     effective=dict(intent,provider_budget=0,provider_configs={k:hashlib.sha256(json.dumps([k,exe_hash,config['association'],[(x['stage'],x.get('sha256'),x['state']) for x in audit if x['stage']==({'recognition':'recognition_masks','masks':'recognition_masks'}.get(k,k))]],sort_keys=True).encode()).hexdigest() for k in intent['provider_configs']})
-    review=develop(b,masks,effective,depth,geo,av)
+    review=develop_prepared(r,masks,effective,depth,geo,av)
     primary=next(x['id'] for x in intent['roles'] if x['role']=='primary')
     review=compare(review,primary)
     require(review['manifest_sha256']==mh and review['mask_report_sha256']==mh_mask,'review source changed')
+    require(bundle_contract(b)[1]==mh and filehash(masks)==mh_mask,'source changed during review')
     for stage,path,key in [('depth',depth,'depth_report_sha256'),('geometry',geo,'geometry_report_sha256')]:
         if path is not None:require(filehash(path)==review[key] and filehash(path)==next(x['sha256'] for x in audit if x['stage']==stage),'provider receipt changed')
     write_new(out/'review.json',review)
