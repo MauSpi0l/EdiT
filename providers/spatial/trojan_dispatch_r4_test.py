@@ -49,13 +49,20 @@ class R4(unittest.TestCase):
         calls=[]
         def runner(args):
             calls.append(args)
-            self.assertTrue(str(args[1]).endswith('timeline_track.py'))
+            self.assertTrue(str(args[1]).endswith('timeline_track.py'));self.assertIn('--cuts',args)
             Path(args[-1]).write_bytes((self.p/'masks.json').read_bytes())
         q=run(self.p,self.intent,c,self.p/'combined',runner)
         self.assertEqual(len(calls),1)
         self.assertEqual(q['sequence_executions'],1)
         self.assertEqual(q['dispatch'][0]['state'],'executed')
         self.assertEqual(q['dispatch'][-1]['state'],'deferred_authorization')
+    def test_explicit_cut_receipt(self):
+        v=copy.deepcopy(self.intent);v['continuous']=[];v['cuts']=[1]
+        c=copy.deepcopy(self.config);c['authorize']=[];c['imports'].pop('depth')
+        with self.assertRaisesRegex(ValueError,'tracking cut receipt mismatch'):run(self.p,v,c,self.p/'missingcut')
+        f=self.p/'masks.json';m=json.loads(f.read_text());m['provider_audit']=dict(explicit_cuts=[1]);f.write_text(json.dumps(m))
+        q=run(self.p,v,c,self.p/'cutmatched')
+        self.assertEqual(q['state'],'review_ready')
     def test_tampered_bundle(self):
         p=self.p/'frames.rgb';x=bytearray(p.read_bytes());x[0]^=1;p.write_bytes(x)
         with self.assertRaisesRegex(ValueError,'raster identity'):run(self.p,self.intent,self.config,self.p/'bad')
