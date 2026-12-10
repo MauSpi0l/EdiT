@@ -438,10 +438,11 @@ def cooperative_fusion(report,w,h):
     return dict(frames=frames,audit=audit)
 
 def run_sequence(a,seq,det,model,root):
-    import torch
-    from sam2.sam2_image_predictor import SAM2ImagePredictor
+    if not getattr(a,'recognition_only',False):
+        import torch
+        from sam2.sam2_image_predictor import SAM2ImagePredictor
     rows0=[];rows1=[];planes=[];aud=[];prev=None;prev_boxes=[];source_hash=hashlib.sha256();t=time.perf_counter()
-    first=241;count=24
+    first=getattr(a,'first',241);count=24
     cfg=configparser.ConfigParser();cfg.read(seq/'seqinfo.ini')
     declared=cfg.getint('Sequence','seqLength',fallback=None)
     indices={int(p.stem) for p in (seq/'img1').glob('*.jpg') if p.stem.isdigit()}
@@ -467,58 +468,65 @@ def run_sequence(a,seq,det,model,root):
         aud.append(dict(frame=frame,global_=z0,multiscale=z1,camera=cam_audit))
         prev=gray;prev_boxes=[d['bbox'] for d in ds1]
     identity=source_hash.hexdigest();det_ms=(time.perf_counter()-t)*1000
-    t=time.perf_counter();adaptive_rows,adaptive_audit=anchor_preserving_tiles(rows0,rows1);adaptive_audit['filter_ms']=(time.perf_counter()-t)*1000
-    t=time.perf_counter();verified_rows,verified_audit=verified_tiles_r5(rows0,rows1);verified_audit['filter_ms']=(time.perf_counter()-t)*1000
-    import statistics
-    timings={'r5':[],'r6':[],'r7':[]}
-    for repeat in range(5):
-        modes=[('r5',reciprocal_witnesses,False),('r6',reciprocal_witnesses_fast,False),('r7',reciprocal_witnesses_fast,True)]
-        for label,fn,indexed in modes[repeat%3:]+modes[:repeat%3]:
-            t=time.perf_counter();rr,aa=verified_tiles_r5(rows0,rows1,fn,indexed=indexed);timings[label].append((time.perf_counter()-t)*1000)
-            assert rr==verified_rows and aa=={k:v for k,v in verified_audit.items() if k!='filter_ms'},'R6 changed decisions or anchors'
-    verified_audit['r6_exact_parity']=True
-    verified_audit['r7_exact_parity']=True
-    verified_audit['r6_timing_ms']={k:dict(samples=v,median=statistics.median(v)) for k,v in timings.items()}
+    if getattr(a,'recognition_only',False):
+        t=time.perf_counter();verified_rows,verified_audit=verified_tiles_r5(rows0,rows1,reciprocal_witnesses_fast,indexed=True);verified_audit['filter_ms']=(time.perf_counter()-t)*1000
+        adaptive_rows,adaptive_audit=verified_rows,dict(skipped=True,reason='historical ablation not needed in recognition closure')
+    else:
+        t=time.perf_counter();adaptive_rows,adaptive_audit=anchor_preserving_tiles(rows0,rows1);adaptive_audit['filter_ms']=(time.perf_counter()-t)*1000
+        t=time.perf_counter();verified_rows,verified_audit=verified_tiles_r5(rows0,rows1);verified_audit['filter_ms']=(time.perf_counter()-t)*1000
+        import statistics
+        timings={'r5':[],'r6':[],'r7':[]}
+        for repeat in range(5):
+            modes=[('r5',reciprocal_witnesses,False),('r6',reciprocal_witnesses_fast,False),('r7',reciprocal_witnesses_fast,True)]
+            for label,fn,indexed in modes[repeat%3:]+modes[:repeat%3]:
+                t=time.perf_counter();rr,aa=verified_tiles_r5(rows0,rows1,fn,indexed=indexed);timings[label].append((time.perf_counter()-t)*1000)
+                assert rr==verified_rows and aa=={k:v for k,v in verified_audit.items() if k!='filter_ms'},'R6 changed decisions or anchors'
+        verified_audit['r6_exact_parity']=True
+        verified_audit['r7_exact_parity']=True
+        verified_audit['r6_timing_ms']={k:dict(samples=v,median=statistics.median(v)) for k,v in timings.items()}
     profiles={};profiles['global_history']=run_native(a.exe,identity,rows0,root,'global')
     profiles['multiscale_history']=run_native(a.exe,identity,rows1,root,'multi')
-    profiles['adaptive_tiles_history']=run_native(a.exe,identity,adaptive_rows,root,'adaptive-tiles')
+    if not getattr(a,'recognition_only',False):profiles['adaptive_tiles_history']=run_native(a.exe,identity,adaptive_rows,root,'adaptive-tiles')
     profiles['verified_tiles_r5']=run_native(a.exe,identity,verified_rows,root,'verified-tiles')
     t=time.perf_counter();recovered_rows,recovery_audit=recover_native_witnesses(verified_rows,rows1,profiles['multiscale_history']);recovery_audit['filter_ms']=(time.perf_counter()-t)*1000
-    profiles['native_recovery_r9']=run_native(a.exe,identity,recovered_rows,root,'native-recovery')
+    profiles['native_recovery_r9']=profiles['verified_tiles_r5'] if recovered_rows==verified_rows else run_native(a.exe,identity,recovered_rows,root,'native-recovery')
     t=time.perf_counter();closure_rows,profiles['native_closure_r10'],closure_audit=closure_r10(verified_rows,rows1,profiles['verified_tiles_r5'],profiles['multiscale_history'],recovered_rows);closure_audit['filter_ms']=(time.perf_counter()-t)*1000;profiles['native_closure_r10']['wall_ms']=closure_audit['filter_ms']
-    t=time.perf_counter();profiles['adaptive_tiles_r4']=associate(adaptive_rows,True,True,spatial=True,staged=True);profiles['adaptive_tiles_r4']['wall_ms']=(time.perf_counter()-t)*1000
-    for rich,sparse,tag in [(False,False,'observation'),(True,False,'multidimensional'),(True,True,'sparse')]:
-        t=time.perf_counter();profiles[tag]=associate(rows1,rich,sparse);profiles[tag]['wall_ms']=(time.perf_counter()-t)*1000
-    def observations_only(p):return [f['observations'] for f in p['frames']]
-    # Sparse solver must attain same total optimum on selftest; frame-level ties
-    # may yield different optimum IDs, report rather than hide differences.
-    sparse_exact=observations_only(profiles['multidimensional'])==observations_only(profiles['sparse'])
-    for focused,tag in [(False,'spatial_r2'),(True,'track_focused_r2')]:
-        t=time.perf_counter();profiles[tag]=associate(rows1,True,True,spatial=True,track_focused=focused);profiles[tag]['wall_ms']=(time.perf_counter()-t)*1000
-    t=time.perf_counter();profiles['staged_spatial_r3']=associate(rows1,True,True,spatial=True,staged=True);profiles['staged_spatial_r3']['wall_ms']=(time.perf_counter()-t)*1000
-    pred=SAM2ImagePredictor(model);mask_audit=[]
-    def provider(i,req):
-        low=planes[i][1];hh,ww=low.shape[:2];result=[];t=time.perf_counter()
-        with torch.inference_mode():
-            pred.set_image(low)
-            for v in req:
-                j=v['detection_index'];x,y,bw,bh=rows1[i]['detections'][j]['bbox']
-                box=np.array([x*ww,y*hh,min(ww-1,(x+bw)*ww),min(hh-1,(y+bh)*hh)],np.float32)
-                masks,scores,logits=pred.predict(box=box,multimask_output=True)
-                accepted=False
-                for k in np.argsort(-scores):
-                    m=np.ascontiguousarray(masks[k],dtype=np.uint8);l=logits[k]
-                    stability=float((l>1).sum()/max(1,(l>-1).sum()))
-                    if scores[k]<.8 or stability<.9 or not m.any():continue
-                    u,vv,dx,dy=cv.boundingRect(m)
-                    if iou([x,y,bw,bh],[u/ww,vv/hh,dx/ww,dy/hh])<.5:continue
-                    result.append((dict(detection_index=j,mask_sha256=digest(m)),m));accepted=True;break
-                mask_audit.append(dict(frame=i+1,index=j,accepted=accepted))
-        mask_audit.append(dict(frame=i+1,provider_ms=(time.perf_counter()-t)*1000))
-        return result
-    cooperative,_,mask_ms=native(a.exe,identity,planes,rows1,provider,root,'mask',exact_reuse=True,exact_hold=True,association='history')
-    hh,ww=planes[0][1].shape[:2];profiles['cooperative_mask_boxes']=mask_profile(cooperative,ww,hh)
-    profiles['cooperative_fusion_r3']=cooperative_fusion(cooperative,ww,hh)
+    if getattr(a,'recognition_only',False):
+        sparse_exact=None;mask_ms=None;mask_audit=[];cooperative={'audit':{'skipped':'recognition-only, masks outside scope'}}
+    else:
+        t=time.perf_counter();profiles['adaptive_tiles_r4']=associate(adaptive_rows,True,True,spatial=True,staged=True);profiles['adaptive_tiles_r4']['wall_ms']=(time.perf_counter()-t)*1000
+        for rich,sparse,tag in [(False,False,'observation'),(True,False,'multidimensional'),(True,True,'sparse')]:
+            t=time.perf_counter();profiles[tag]=associate(rows1,rich,sparse);profiles[tag]['wall_ms']=(time.perf_counter()-t)*1000
+        def observations_only(p):return [f['observations'] for f in p['frames']]
+        # Sparse solver must attain same total optimum on selftest; frame-level ties
+        # may yield different optimum IDs, report rather than hide differences.
+        sparse_exact=observations_only(profiles['multidimensional'])==observations_only(profiles['sparse'])
+        for focused,tag in [(False,'spatial_r2'),(True,'track_focused_r2')]:
+            t=time.perf_counter();profiles[tag]=associate(rows1,True,True,spatial=True,track_focused=focused);profiles[tag]['wall_ms']=(time.perf_counter()-t)*1000
+        t=time.perf_counter();profiles['staged_spatial_r3']=associate(rows1,True,True,spatial=True,staged=True);profiles['staged_spatial_r3']['wall_ms']=(time.perf_counter()-t)*1000
+        pred=SAM2ImagePredictor(model);mask_audit=[]
+        def provider(i,req):
+            low=planes[i][1];hh,ww=low.shape[:2];result=[];t=time.perf_counter()
+            with torch.inference_mode():
+                pred.set_image(low)
+                for v in req:
+                    j=v['detection_index'];x,y,bw,bh=rows1[i]['detections'][j]['bbox']
+                    box=np.array([x*ww,y*hh,min(ww-1,(x+bw)*ww),min(hh-1,(y+bh)*hh)],np.float32)
+                    masks,scores,logits=pred.predict(box=box,multimask_output=True)
+                    accepted=False
+                    for k in np.argsort(-scores):
+                        m=np.ascontiguousarray(masks[k],dtype=np.uint8);l=logits[k]
+                        stability=float((l>1).sum()/max(1,(l>-1).sum()))
+                        if scores[k]<.8 or stability<.9 or not m.any():continue
+                        u,vv,dx,dy=cv.boundingRect(m)
+                        if iou([x,y,bw,bh],[u/ww,vv/hh,dx/ww,dy/hh])<.5:continue
+                        result.append((dict(detection_index=j,mask_sha256=digest(m)),m));accepted=True;break
+                    mask_audit.append(dict(frame=i+1,index=j,accepted=accepted))
+            mask_audit.append(dict(frame=i+1,provider_ms=(time.perf_counter()-t)*1000))
+            return result
+        cooperative,_,mask_ms=native(a.exe,identity,planes,rows1,provider,root,'mask',exact_reuse=True,exact_hold=True,association='history')
+        hh,ww=planes[0][1].shape[:2];profiles['cooperative_mask_boxes']=mask_profile(cooperative,ww,hh)
+        profiles['cooperative_fusion_r3']=cooperative_fusion(cooperative,ww,hh)
     assert any(f['observations'] for f in profiles['multiscale_history']['frames']), 'empty visual tracker'
     # Annotation access begins only here. Compare public detections on same excerpt.
     public,public_audit=prepare(seq/'det'/'det.txt',w,h,first+count-1)
@@ -558,20 +566,25 @@ def run_sequence(a,seq,det,model,root):
 
 def main():
     p=argparse.ArgumentParser()
-    for k in ('exe','root','model','sha','sam','sam-sha','output'):p.add_argument('--'+k,required=True)
+    for k in ('exe','root','model','sha','output'):p.add_argument('--'+k,required=True)
+    p.add_argument('--sam');p.add_argument('--sam-sha');p.add_argument('--recognition-only',action='store_true')
     a=p.parse_args();a.exe=str(Path(a.exe).resolve());selftest();r5_selftest();r6_selftest();r9_selftest();r10_selftest()
     det=OrtDetector(a.model,a.sha,threads=2)
-    if sha(a.sam)!=a.sam_sha:raise ValueError('SAM checkpoint identity')
-    model=sam_model(a.sam);out=dict(scope='MOT17 frames 241 through min(264, seqLength), box GT only; SAM2 cooperative mask-derived boxes, not mask GT; research-only; no gate promotion',sequences={})
+    if not a.recognition_only and (not a.sam or not a.sam_sha or sha(a.sam)!=a.sam_sha):raise ValueError('SAM checkpoint identity')
+    model=None if a.recognition_only else sam_model(a.sam);out=dict(scope='MOT17 fixed excerpts; box GT only; research-only historical and additional visual checks, not production certification',sequences={})
     with tempfile.TemporaryDirectory() as td:
-        for name in ('MOT17-04-FRCNN','MOT17-09-FRCNN'):
+        cases=[('MOT17-04-FRCNN',241),('MOT17-09-FRCNN',241)]
+        if a.recognition_only:cases.extend([('MOT17-02-FRCNN',1),('MOT17-05-FRCNN',1)])
+        for name,first in cases:
+            a.first=first
             root=Path(td)/name;root.mkdir();out['sequences'][name]=run_sequence(a,Path(a.root)/name,det,model,root)
             Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False))
             print(json.dumps(dict(sequence=name,capacity=out['sequences'][name]['capacity'],adaptive_tiles_audit=out['sequences'][name]['adaptive_tiles_audit'],verified_tiles_audit={k:v for k,v in out['sequences'][name]['verified_tiles_audit'].items() if k!='decisions'},native_recovery_audit={k:v for k,v in out['sequences'][name]['native_recovery_audit'].items() if k!='decisions'},recovery_gate=out['sequences'][name]['recovery_gate'],closure_gate=out['sequences'][name]['closure_gate'],closure_audit={k:v for k,v in out['sequences'][name]['closure_audit'].items() if k!='decisions'},metrics={k:{m:v[m] for m in ('hota','idf1','deta','assa','wall_ms','audit')} for k,v in out['sequences'][name]['metrics'].items()})))
     gates=[v['recovery_gate'] for v in out['sequences'].values()]
     out['r9_recovery_qualified']=all(g['pass'] for g in gates) and any(g['coverage_delta']>0 for g in gates)
     cg=[v['closure_gate'] for v in out['sequences'].values()]
-    out['r10_closure_qualified']=all(g['pass'] for g in cg) and any(g['coverage_delta']>0 for g in cg)
+    out['r10_closure_qualified']=all(g['pass'] for g in cg) and any(g['coverage_delta']>0 for g in cg[:2])
+    out['additional_visual_cases']=max(0,len(cg)-2)
     out['recommended_historical_profile']='native_closure_r10' if out['r10_closure_qualified'] else 'verified_tiles_r5'
     Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False))
     print(json.dumps(dict(r9_recovery_qualified=out['r9_recovery_qualified'],r9_gates=gates,r10_closure_qualified=out['r10_closure_qualified'],r10_gates=cg,recommended_historical_profile=out['recommended_historical_profile'])))
