@@ -4,15 +4,34 @@ use crate::{multi_tracking as m,tracking_sandwich as s,tracking_masks::{hash,val
 use serde::{Deserialize,Serialize};
 use std::{collections::{BTreeMap,BTreeSet},io::{Read,BufRead,Write},time::Instant};
 #[derive(Deserialize)]pub struct Frame{pub frame:u64,pub pixel_sha256:String,#[serde(default)]pub proposals:Vec<m::Box4>}
-#[derive(Deserialize)]pub struct Request{pub tracking:m::Request,pub width:usize,pub height:usize,pub frames:Vec<Frame>,#[serde(default)]pub exact_reuse:bool,#[serde(default)]pub exact_hold:bool,#[serde(default)]pub association:Option<String>,#[serde(default)]pub quality:bool}
+#[derive(Deserialize)]pub struct Request{pub tracking:m::Request,pub width:usize,pub height:usize,pub frames:Vec<Frame>,#[serde(default)]pub exact_reuse:bool,#[serde(default)]pub exact_hold:bool,#[serde(default)]pub association:Option<String>,#[serde(default)]pub quality:bool,#[serde(default)]pub recent_surface:bool}
 #[derive(Deserialize)]struct Candidate{detection_index:usize,mask_sha256:String}
 #[derive(Deserialize)]struct Reply{frame:u64,masks:Vec<Candidate>}
 #[derive(Serialize)]pub struct Refresh{pub detection_index:usize,pub id:u64,pub uncertainty:f64,pub reason:&'static str}
 #[derive(Serialize)]pub struct Item{pub id:u64,pub state:&'static str,pub anchor_frame:u64,pub bbox:Option<m::Box4>,pub mask_runs:Option<Vec<[usize;2]>>,pub model:&'static str,pub uncertainty:f64,pub measured_index:Option<usize>}
 #[derive(Serialize)]pub struct FrameOut{pub frame:u64,pub requested:Vec<Refresh>,pub items:Vec<Item>}
-#[derive(Default,Serialize)]pub struct Audit{pub exact_holds:usize,pub exact_reuses:usize,pub provider_calls:usize,pub requested:usize,pub bound:usize,pub rejected:usize,pub propagated:usize,pub deformable:usize,pub partial_visible:usize,pub missing_measurement:usize,pub refresh_unresolved:usize,pub deferred:usize,pub semantic_conflicts:usize,pub patch_tests:u64,pub native_ms:f64,pub provider_ms:f64}
+#[derive(Default,Serialize)]pub struct Audit{pub exact_holds:usize,pub exact_reuses:usize,pub provider_calls:usize,pub requested:usize,pub bound:usize,pub rejected:usize,pub propagated:usize,pub deformable:usize,pub partial_visible:usize,pub missing_measurement:usize,pub refresh_unresolved:usize,pub deferred:usize,pub semantic_conflicts:usize,pub patch_tests:u64,pub native_ms:f64,pub provider_ms:f64,pub recent_attempts:usize,pub recent_accepted:usize,pub recent_rejected:usize}
 #[derive(Serialize)]pub struct Report{pub source_sha256:String,pub association:String,pub width:usize,pub height:usize,pub raster_sha256:Vec<String>,pub measured:Vec<s::Row>,pub frames:Vec<FrameOut>,pub audit:Audit,#[serde(skip_serializing_if="Option::is_none")]pub quality:Option<QualityAudit>,pub applied:bool}
 struct Seed{at:u64,anchor:Anchor,boxx:m::Box4,pixel_sha256:String,mask:Vec<u8>,detector_box:m::Box4,exact_until:u64}
+/// A short-range witness is never a new semantic seed. It can bridge one
+/// missed refresh, with two independent directions and current measurement.
+struct Recent {frame:u64,semantic_at:u64,gray:Vec<u8>,mask:Vec<u8>}
+fn recent_witness(recent:&Recent,gray:&[u8],w:usize,h:usize,b:m::Box4,others:&[m::Box4],audit:&mut Audit)->Result<Option<(Vec<u8>,m::Box4)>,String>{
+ audit.recent_attempts+=1;
+ let (f,_)=Anchor::prepare_dense(&recent.gray,&recent.mask,w,h)?.propagate_adaptive(gray,12)?;
+ audit.patch_tests+=f.tested_patches;
+ let strong=|p:&crate::surface_tracking::Surface|p.selected>=6&&p.points.len()>=6&&p.points.len()*100>=80*p.selected&&p.inliers>=6&&p.points.iter().map(|v|v.error).sum::<f64>()/p.points.len()as f64<=5.;
+ let result=(||->Result<Option<(Vec<u8>,m::Box4)>,String>{
+ if !strong(&f){return Ok(None)}let Some(mask)=f.mask else{return Ok(None)};
+ let Some((bb,inside))=geometry(&mask,w,h,b)else{return Ok(None)};
+ if inside<0.90||iou(bb,b)<0.80||others.iter().any(|&x|iou(bb,x)>=0.35){return Ok(None)}
+ let (back,_)=Anchor::prepare_dense(gray,&mask,w,h)?.propagate_adaptive(&recent.gray,12)?;
+ audit.patch_tests+=back.tested_patches;
+ if !strong(&back)||back.mask.as_ref().is_none_or(|m|mask_iou(m,&recent.mask)<0.95){return Ok(None)}
+ Ok(Some((mask,bb)))
+ })()?;
+ if result.is_some(){audit.recent_accepted+=1}else{audit.recent_rejected+=1}Ok(result)
+}
 fn contains(b:m::Box4,x:f64,y:f64)->bool{x>=b[0]&&x<b[0]+b[2]&&y>=b[1]&&y<b[1]+b[3]}
 /// Only remove pixels outside the measured target that are explained by
 /// another measured box. This is a visible hypothesis, not inferred depth.
@@ -39,10 +58,10 @@ pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:imp
  // Explicit opt-in R8 connector; never automatically replace existing IDs.
  let association=q.association.as_deref().unwrap_or("baseline");let profile=association_profile(association).ok_or("unsupported association")?;
  let measured=s::run_selected(&q.tracking,association)?.profiles.remove(profile).ok_or("missing association profile")?.frames;
- let(mut anchors,mut audit,mut out)=(BTreeMap::<u64,Seed>::new(),Audit::default(),vec![]);let mut last=None;let mut rgb=vec![0;w*h*3];let mut budget=0usize;let mut deferred_age=BTreeMap::<u64,usize>::new();let mut rasters=Vec::new();
+ let(mut anchors,mut audit,mut out)=(BTreeMap::<u64,Seed>::new(),Audit::default(),vec![]);let mut last=None;let mut rgb=vec![0;w*h*3];let mut budget=0usize;let mut deferred_age=BTreeMap::<u64,usize>::new();let mut rasters=Vec::new();let mut recent=BTreeMap::<u64,Recent>::new();
  for(k,f)in q.frames.iter().enumerate(){
  let tf=&q.tracking.frames[k];if f.frame!=tf.frame||f.proposals.len()>32||f.proposals.iter().any(|&b|!valid(b)){return Err("frame contract".into())}
- if tf.cut||tf.flow_supported||last.is_some_and(|v|f.frame-v!=1){anchors.clear();deferred_age.clear()}last=Some(f.frame);
+ if tf.cut||tf.flow_supported||last.is_some_and(|v|f.frame-v!=1){anchors.clear();deferred_age.clear();recent.clear()}last=Some(f.frame);
  packed.read_exact(&mut rgb).map_err(|e|e.to_string())?;if hash(&rgb)!=f.pixel_sha256{return Err("raster identity".into())}if q.quality{rasters.push(rgb.clone());}
  let can_hold=|id:u64,a:&Seed|q.exact_reuse&&q.exact_hold&&a.pixel_sha256==f.pixel_sha256&&a.exact_until.checked_add(1)==Some(f.frame)&&measured[k].observations.iter().any(|o|o.id==id&&o.bbox==a.detector_box&&o.confidence.unwrap_or(0.)>=0.50&&o.detection_index.is_some());
  anchors.retain(|id,a|f.frame-a.at<=6||can_hold(*id,a));
@@ -69,6 +88,13 @@ pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:imp
  item.bbox=Some(b);item.mask_runs=Some(runs(&mask));
  }
  }}
+ // Only a prior directly measured, non-partial surface is eligible. A
+ // recovered witness is never chained, and cannot extend semantic age.
+ if q.recent_surface&&age<6&&!exact&&(item.mask_runs.is_none()||item.uncertainty>0.30){
+ if let (Some(z),Some(o))=(recent.get(&id),o){if z.frame.checked_add(1)==Some(f.frame)&&z.semantic_at==a.at&&o.detection_index.is_some()&&o.confidence.unwrap_or(0.)>=0.50{
+ let others:Vec<_>=measured[k].observations.iter().filter(|x|x.id!=id).map(|x|x.bbox).collect();
+ if let Some((mask,b))=recent_witness(z,&gray,w,h,o.bbox,&others,&mut audit)?{item.state="measured_supported_mask_estimate";item.model="recent_bidirectional_witness";item.bbox=Some(b);item.mask_runs=Some(runs(&mask));item.uncertainty=0.30;}
+ }} }
  items.insert(id,item);
  }
  // Detect cross-mask conflict before scheduling refresh, not afterward.
@@ -108,6 +134,7 @@ pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:imp
  for x in items.values(){if x.state!="semantic_anchor"{if x.mask_runs.is_some(){audit.propagated+=1;audit.deformable+=usize::from(matches!(x.model,"affine"|"local_residual"));audit.partial_visible+=usize::from(x.state=="partial_visible_estimate");audit.missing_measurement+=usize::from(x.measured_index.is_none());}else{audit.refresh_unresolved+=1}}}
  // Explicitly record new measured objects that the provider did not bind.
  for r in requested.iter().chain(&deferred){if !items.contains_key(&r.id){audit.refresh_unresolved+=1;items.insert(r.id,Item{id:r.id,state:"refresh_required",anchor_frame:f.frame,bbox:None,mask_runs:None,model:if deferred.iter().any(|v|v.id==r.id){"deferred_budget"}else{"none"},uncertainty:1.,measured_index:Some(r.detection_index)});}}
+ if q.recent_surface{recent.clear();for x in items.values(){if x.measured_index.is_some()&&x.uncertainty<=0.20&&matches!(x.state,"semantic_anchor"|"measured_supported_mask_estimate")&&x.model!="recent_bidirectional_witness"{if let Some(rs)=&x.mask_runs{recent.insert(x.id,Recent{frame:f.frame,semantic_at:x.anchor_frame,gray:gray.clone(),mask:dense(rs,w*h)});}}}}
  budget+=items.values().map(|x|x.mask_runs.as_ref().map_or(0,Vec::len)).sum::<usize>();if budget>1_000_000{return Err("mask output budget".into())}
  out.push(FrameOut{frame:f.frame,requested,items:items.into_values().collect()});
  }
