@@ -343,12 +343,17 @@ fn affected(a: &migration::Document, b: &migration::Document) -> Vec<String> {
         false
     }).map(str::to_string).collect()
 }
-struct WriterLock(PathBuf);
+// Serialize short journal transactions inside this process. Keep the on-disk
+// exclusive lock as the authority against external writers and stale locks.
+// The guard stays alive until Drop removes our own lock file.
+static LOCAL_JOURNAL_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct WriterLock(PathBuf, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 impl WriterLock {
     fn acquire(dir: &Path) -> Result<Self> {
+        let guard = LOCAL_JOURNAL_GATE.lock().map_err(|_|err("Local journal gate poisoned"))?;
         let path = dir.join(".edit.lock");
         let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| err(format!("Journal locked; verify writer is stopped before manual recovery: {e}")))?;
-        let lock = Self(path);
+        let lock = Self(path, guard);
         writeln!(f,"{}",std::process::id())?;
         f.sync_all()?;
         Ok(lock)
@@ -498,3 +503,16 @@ pub(crate) fn render_snapshot(dir: &Path) -> Result<(migration::Document, super:
 #[derive(Clone, Debug)]
 pub struct View { pub document: migration::Document, pub status: Status }
 pub fn view(dir:&Path)->Result<View>{let _lock=WriterLock::acquire(dir)?;let s=replay(dir)?;let status=s.status()?;Ok(View{document:s.current.doc,status})}
+
+#[cfg(test)]mod journal_gate_tests{
+ use super::*;
+ #[test]fn serializes_local_threads_and_preserves_external_lock(){
+  let temp=super::super::Temp::new(&std::env::temp_dir()).unwrap();let path=&temp.0;
+  let first=WriterLock::acquire(path).unwrap();let (tx,rx)=std::sync::mpsc::channel();
+  std::thread::scope(|s|{s.spawn(||{let _second=WriterLock::acquire(path).unwrap();tx.send(()).unwrap();});
+   assert!(rx.recv_timeout(std::time::Duration::from_millis(30)).is_err());drop(first);
+   rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();});
+  assert!(!path.join(".edit.lock").exists());std::fs::write(path.join(".edit.lock"),b"external\n").unwrap();
+  assert!(WriterLock::acquire(path).is_err());assert_eq!(std::fs::read(path.join(".edit.lock")).unwrap(),b"external\n");
+ }
+}
