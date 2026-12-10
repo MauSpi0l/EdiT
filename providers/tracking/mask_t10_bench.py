@@ -22,7 +22,9 @@ def native(exe,identity,planes,rows,provider,root,tag,exact_reuse=False,exact_ho
             for line in child.stdout:
                 req=json.loads(line);i=lookup[req['frame']]
                 assert i not in seen and 1<=len(req['requested'])<=8
-                seen.add(i);cs=provider(i,req['requested'])
+                seen.add(i);requested={v['detection_index'] for v in req['requested']}
+                # Legacy full-frame providers may produce more masks; send only requested bindings.
+                cs=[(v,m) for v,m in provider(i,req['requested']) if v['detection_index'] in requested]
                 child.stdin.write((json.dumps(dict(frame=req['frame'],masks=[v for v,_ in cs]))+'\n').encode())
                 for _,m in cs:child.stdin.write(m.tobytes())
                 child.stdin.flush()
