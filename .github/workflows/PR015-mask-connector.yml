@@ -1,8 +1,8 @@
-name: PR015 spatial masks connector R1
+name: PR015 spatial masks connector R3
 on:
   push:
     branches: ['feature/pr015-b-integrated-masks-color']
-    paths: ['crates/linear-render/src/tracking_adaptive_masks.rs','crates/studio-runtime/src/timeline_tracking.rs','providers/tracking/mask_t10_bench.py','providers/tracking/timeline_track.py','providers/tracking/mask_connector_r1_bench.py','.github/workflows/PR015-mask-connector.yml']
+    paths: ['crates/linear-render/src/tracking_adaptive_masks.rs','crates/studio-runtime/src/timeline_tracking.rs','providers/tracking/mask_t10_bench.py','providers/tracking/timeline_track.py','providers/tracking/mask_connector_r1_bench.py','providers/tracking/mask_davis_r3_bench.py','.github/workflows/PR015-mask-connector.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   actual:
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
     env:
       SAM2_BUILD_CUDA: '0'
       CUDA_VISIBLE_DEVICES: ''
@@ -36,9 +36,18 @@ jobs:
           curl --fail --location --max-time 120 --max-filesize 33554432 -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.12.0/samples/data/vtest.avi
           ffmpeg -v error -i vtest.avi -t 3 -an -vf fps=30 -c:v libx264 -pix_fmt yuv420p -threads 1 sample.mp4
           python providers/tracking/mask_connector_r1_bench.py --exe target/release/douno-studio --source sample.mp4 --model nano.onnx --sha c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d --sam sam.pt --sam-sha 7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69 --count 12 --output mask-connector.json
+      - name: Independent DAVIS validation excerpts
+        run: |
+          curl --fail --location --retry 2 --max-time 900 --max-filesize 1500000000 -o davis.zip https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip
+          sha256sum davis.zip | tee davis-archive.sha256
+          unzip -q davis.zip 'DAVIS/JPEGImages/480p/dance-twirl/*' 'DAVIS/Annotations/480p/dance-twirl/*' 'DAVIS/JPEGImages/480p/parkour/*' 'DAVIS/Annotations/480p/parkour/*'
+          python providers/tracking/mask_davis_r3_bench.py --exe target/release/douno-studio --root DAVIS --model nano.onnx --sha c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d --sam sam.pt --sam-sha 7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69 --output davis-masks.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: pr015-mask-connector
-          path: mask-connector.json
+          path: |
+            mask-connector.json
+            davis-masks.json
+            davis-archive.sha256
           if-no-files-found: warn
