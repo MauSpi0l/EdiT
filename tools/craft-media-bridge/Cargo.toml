@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "edit-craft-media"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+craft-media = { git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b", default-features = false, features = ["bitstream","isobmff","matroska","avi","bink","mxf","mpegts","vmd","ogg"] }
+craft-video = { git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b", default-features = false, features = ["h264","hevc","vp8","vp9","av1","mpeg2","mpeg4","prores","dnx","apv","ffv1","rawvideo","hap","mjpeg","theora","bink","vmd","screen-video","threads"] }
+craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b", default-features = false, features = ["decode","encode","flac-decode","adpcm","s302m","qoa","g722","g726","gsm","dsd","mpa-encode","sbc","vmd-decode","rayon"] }
+serde_json = "=1.0.145"
