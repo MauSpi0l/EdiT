@@ -109,7 +109,9 @@ fn frame_batch(path:&Path,start:usize,count:usize,legacy:bool)->Result<()>{
   if total>BATCH_MAX_BYTES{return Err("batch payload exceeds 64 MiB".into())}
   if geometry.is_some_and(|g|g!=(w,h)){return Err("geometry changed".into())}
   let v=craft_media_source::compositor_frame_within(frame,craft_time::Tick::ZERO,256*1024*1024)?;
-  let rgba=v.to_rgba8_with_limit(BATCH_MAX_BYTES)?;
+  let linear=v.to_linear_f32_with_limit(256*1024*1024)?;
+  let mut rgba=Vec::new();rgba.try_reserve_exact(bytes)?;rgba.resize(bytes,0);
+  craft_frame::linear_premul_to_srgb8(&linear,&mut rgba);
   if rgba.len()!=bytes{return Err("invalid RGBA length".into())}
   if geometry.is_none(){
    geometry=Some((w,h));
@@ -136,5 +138,5 @@ fn audio_range(path:&Path,start:u64,count:usize)->Result<()>{
  for i in 0..n{for c in &b.channels{let v=c[i];if !v.is_finite(){return Err("nonfinite sample".into())}out.write_all(&v.to_le_bytes())?;}}left-=n;}
  out.flush()?;Ok(())
 }
-fn capabilities()->Result<()>{println!("{}",json!({"protocol":1,"provider":"craft","revision":"3509e578ce1c5aa2e133346212502dadf204711b","video":"rgba8-sdr-bt709-display","max_frames":8,"max_bytes":BATCH_MAX_BYTES,"audio":"f32le-interleaved","sample_rate":48000,"max_audio_frames":262144,"operations":["inspect-mp4","inspect-mkv","frame-batch","audio-range","remux-mp4","encode-audio"]}));Ok(())}
+fn capabilities()->Result<()>{println!("{}",json!({"protocol":1,"provider":"craft","revision":"3509e578ce1c5aa2e133346212502dadf204711b","video":"rgba8-srgb-straight-alpha","max_frames":8,"max_bytes":BATCH_MAX_BYTES,"audio":"f32le-interleaved","sample_rate":48000,"max_audio_frames":262144,"operations":["inspect-mp4","inspect-mkv","frame-batch","audio-range","remux-mp4","encode-audio"]}));Ok(())}
 fn main()->Result<()>{let a:Vec<_>=std::env::args_os().skip(1).collect();match a.as_slice(){[cmd] if cmd=="capabilities"=>capabilities(),[cmd,path,start,count] if cmd=="frame-batch"=>frame_batch(Path::new(path),start.to_str().ok_or("start")?.parse()?,count.to_str().ok_or("count")?.parse()?,false),[cmd,path,start,count] if cmd=="audio-range"=>audio_range(Path::new(path),start.to_str().ok_or("start")?.parse()?,count.to_str().ok_or("count")?.parse()?),[cmd,path] if cmd=="inspect-mp4"=>inspect(Path::new(path)),[cmd,path] if cmd=="inspect-mkv"=>inspect_mkv(Path::new(path)),[cmd,path,n] if cmd=="frame-mp4"=>frame_mp4(Path::new(path),n.to_str().ok_or("ordinal")?.parse()?),[cmd,path] if cmd=="audio-mono48"=>audio_mono48(Path::new(path)),[cmd,path,n] if cmd=="decode-video"=>video_decode(Path::new(path),n.to_str().ok_or("limit")?.parse()?),[cmd,i,o] if cmd=="remux-mp4"=>remux(Path::new(i),Path::new(o)),[cmd,i,o,fmt] if cmd=="encode-audio"=>audio_encode(Path::new(i),Path::new(o),fmt.to_str().ok_or("format")?),_=>Err("commands: inspect-mp4, inspect-mkv, decode-video, frame-mp4, audio-mono48, remux-mp4, encode-audio".into())}}
