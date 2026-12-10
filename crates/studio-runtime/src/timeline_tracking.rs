@@ -113,6 +113,7 @@ fn request_impl(j:&Path,item:&str,track:u64,report:&Path,out:&Path,r:&Runner,alp
  fn bytes(p:&Path,limit:u64)->Result<Vec<u8>>{let mut b=vec![];File::open(p)?.take(limit+1).read_to_end(&mut b)?;if b.len()as u64>limit{return Err(err("Composition evidence budget"))}Ok(b)}
  fn hash(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
  let mb=bytes(&bundle.join("manifest.json"),2*1024*1024)?;let m:Manifest=serde_json::from_slice(&mb)?;
+ if !(16..=192).contains(&m.width)||!(16..=192).contains(&m.height){return Err(err("Composition grid"))}
  let rb=bytes(review,32*1024*1024)?;let v:Value=serde_json::from_slice(&rb)?;
  let sb=bytes(masks,16*1024*1024)?;let z:Value=serde_json::from_slice(&sb)?;
  if v["applied"]!=false||v["manifest_sha256"]!=hash(&mb)||v["mask_report_sha256"]!=hash(&sb)||v["source_sha256"]!=m.source_sha256||v["association"]!=z["association"]||z["source_sha256"]!=m.source_sha256||v["grid"]!=json!([m.width,m.height])||z["raster_sha256"]!=json!(m.raster_sha256){return Err(err("Composition source or evidence mismatch"))}
@@ -123,8 +124,10 @@ fn request_impl(j:&Path,item:&str,track:u64,report:&Path,out:&Path,r:&Runner,alp
  if rows.len()!=m.raster_sha256.len()||raw.len()!=rows.len()||!(1..=120).contains(&rows.len()){return Err(err("Incomplete composition"))}
  for(i,(f,g))in rows.iter().zip(raw).enumerate(){
  if f["frame"]!=i||g["frame"]!=i||f["raster_sha256"]!=m.raster_sha256[i]||f["primary_observed"]!=true||f["focus_rank"]["state"]!="explicit_identity_review"||f["focus_rank"]["primary"]["track_id"]!=id{return Err(err("Unresolved composition focus"))}
+ let observations=z["measured"][i]["observations"].as_array().ok_or("Missing measured observations")?;
  let mut items=g["items"].as_array().ok_or("Missing mask items")?.iter().filter(|x|x["id"]==id);let x=items.next().ok_or("Missing primary mask")?;
  if items.next().is_some()||x["measured_index"].is_null()||!matches!(x["state"].as_str(),Some("semantic_anchor"|"measured_supported_mask_estimate"|"partial_visible_estimate"))||!x["uncertainty"].as_f64().is_some_and(|x|(0.0..=0.38).contains(&x)){return Err(err("Unmeasured primary mask"))}
+ if z["measured"][i]["frame"]!=i||observations.iter().filter(|o|o["id"]==id&&o["detection_index"]==x["measured_index"]).count()!=1{return Err(err("Primary observation binding"))}
  let rs:Vec<[usize;2]>=serde_json::from_value(x["mask_runs"].clone())?;
  let bin=from_binary_runs(m.width,m.height,&rs).ok_or("Primary intervals")?.decode().ok_or("Primary mask decode")?;
  let bin:Vec<u8>=bin.iter().map(|&x|u8::from(x!=0)).collect();
