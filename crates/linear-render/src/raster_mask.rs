@@ -66,8 +66,14 @@ impl ContourMask{
  if w.min(h)<3||w.max(h)>192||runs.is_empty(){return None}
  let n=w*h;let mut end=0;let mut pixels=vec![0u8;n];
  for &[start,len] in runs{let stop=start.checked_add(len)?;if len==0||start<end||stop>n{return None}pixels[start..stop].fill(1);end=stop;}
- let mut hex=String::new();let mut start=0;
- while start<n{let v=pixels[start];let mut stop=start+1;while stop<n&&pixels[stop]==v{stop+=1}use std::fmt::Write;write!(&mut hex,"{:04x}{:04x}",stop-start,if v==1{65535}else{0}).ok()?;start=stop;}
+ from_alpha16(w,h,&pixels.into_iter().map(|v|u16::from(v)*65535).collect::<Vec<_>>())
+ }
+ /// Lossless canonical u16 RLE, shared by binary and reviewed alpha masks.
+ pub fn from_alpha16(w:usize,h:usize,pixels:&[u16])->Option<RasterMask>{
+ if w.min(h)<3||w.max(h)>192||pixels.len()!=w.checked_mul(h)?{return None}
+ let mut hex=String::new();let mut start=0;let n=pixels.len();
+ while start<n{let v=pixels[start];let mut stop=start+1;while stop<n&&pixels[stop]==v{stop+=1}use std::fmt::Write;write!(&mut hex,"{:04x}{:04x}",stop-start,v).ok()?;if hex.len()>56000{return None}start=stop;}
  let m=RasterMask{width:w,height:h,runs_hex:hex};m.valid().then_some(m)
  }
+ #[cfg(test)]mod alpha_roundtrip_tests{use super::*;#[test]fn exact_fractional(){let p=[0,0,0,32768,32768,65535,65535,65535,65535];let m=from_alpha16(3,3,&p).unwrap();assert_eq!(m.decode().unwrap(),p);assert!(from_alpha16(3,3,&p[..8]).is_none());}}
  #[cfg(test)]mod temporal_tests{use super::*;#[test]fn binary_runs_exact(){let a=from_binary_runs(4,4,&[[1,2],[9,3]]).unwrap();assert_eq!(a.decode().unwrap().iter().filter(|&&v|v==65535).count(),5);assert!(from_binary_runs(4,4,&[[3,3],[4,2]]).is_none());assert!(from_binary_runs(4,4,&[[15,2]]).is_none());let t=TemporalMask{frames:vec![a]};assert!(t.valid());assert!(t.at(1).is_none());}}
