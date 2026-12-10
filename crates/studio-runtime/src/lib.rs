@@ -59,9 +59,11 @@ impl Drop for Lock {fn drop(&mut self){let _=fs::remove_file(&self.0);}}
 pub fn hash(path:&Path)->Result<String>{let mut f=File::open(path)?;let mut h=Sha256::new();let mut b=vec![0;MIB as usize];loop{let n=f.read(&mut b)?;if n==0{break}h.update(&b[..n]);}Ok(format!("{:x}",h.finalize()))}
 pub fn key(v:&impl Serialize)->Result<String>{Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(v)?)))}
 fn parent(p:&Path)->&Path{p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new("."))}
-pub fn save_new(p:&Path,v:&impl Serialize)->Result<()> {let t=Temp::new(parent(p))?;let f=t.0.join("document");let mut w=File::create(&f)?;serde_json::to_writer_pretty(&mut w,v)?;w.sync_all()?;drop(w);fs::hard_link(f,p)?;Ok(())}
-/// Tracking R7: bounded buffering of the exact same pretty JSON format.
+/// Explicit unbuffered reference for paired performance audits; not the default.
+#[doc(hidden)]pub fn save_new_unbuffered(p:&Path,v:&impl Serialize)->Result<()> {let t=Temp::new(parent(p))?;let f=t.0.join("document");let mut w=File::create(&f)?;serde_json::to_writer_pretty(&mut w,v)?;w.sync_all()?;drop(w);fs::hard_link(f,p)?;Ok(())}
+/// Shared runtime R8: bounded buffering of the exact same pretty JSON format.
  /// Preserve flush, durable file sync, temp cleanup and no-overwrite publication.
+pub fn save_new(p:&Path,v:&impl Serialize)->Result<()> {save_new_buffered(p,v)}
 pub fn save_new_buffered(p:&Path,v:&impl Serialize)->Result<()> {
  let t=Temp::new(parent(p))?;let f=t.0.join("document");
  let mut w=io::BufWriter::with_capacity(64*1024,File::create(&f)?);
@@ -72,7 +74,7 @@ pub fn save_new_buffered(p:&Path,v:&impl Serialize)->Result<()> {
  #[test]fn exact_bytes_and_no_overwrite(){
   let t=Temp::new(&env::temp_dir()).unwrap();let a=t.0.join("a.json");let b=t.0.join("b.json");
   let v=json!({"frames":(0..1000).map(|i|json!({"id":i,"bbox":[0.1,0.2,0.3,0.4]})).collect::<Vec<_>>()});
-  save_new(&a,&v).unwrap();save_new_buffered(&b,&v).unwrap();
+  save_new_unbuffered(&a,&v).unwrap();save_new(&b,&v).unwrap();
   assert_eq!(fs::read(&a).unwrap(),fs::read(&b).unwrap());
   assert!(save_new_buffered(&b,&json!({"overwrite":true})).is_err());
   assert_eq!(fs::read(&a).unwrap(),fs::read(&b).unwrap());
