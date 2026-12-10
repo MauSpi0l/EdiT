@@ -63,6 +63,7 @@ class R4(unittest.TestCase):
         f=self.p/'masks.json';m=json.loads(f.read_text());m['provider_audit']=dict(explicit_cuts=[1]);f.write_text(json.dumps(m))
         q=run(self.p,v,c,self.p/'cutmatched')
         self.assertEqual(q['state'],'review_ready')
+        with self.assertRaisesRegex(ValueError,'tracking cut receipt mismatch'):run(self.p,self.intent,c,self.p/'undeclaredcut')
     def test_tampered_bundle(self):
         p=self.p/'frames.rgb';x=bytearray(p.read_bytes());x[0]^=1;p.write_bytes(x)
         with self.assertRaisesRegex(ValueError,'raster identity'):run(self.p,self.intent,self.config,self.p/'bad')
