@@ -20,6 +20,8 @@ jobs:
       - run: rustup toolchain install 1.85.0 --profile minimal
       - run: cargo +1.85.0 test --locked -p douno-linear-render filmcraft_
       - run: cargo +1.85.0 test --locked -p douno-linear-render temporal_tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render tracking_adaptive_masks::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render mask_metrics::tests
       - run: cargo +1.85.0 test --locked -p douno-linear-render multi_tracking::tests
       - run: cargo +1.85.0 test --locked -p douno-linear-render assignment_dual::tests
       - run: cargo +1.85.0 test --locked -p douno-linear-render tracking_sandwich::tests
