@@ -441,7 +441,36 @@ fn run_partition_selected(q:&m::Request)->Result<Report,String>{
  verify(q,&partition)?;partition.audit.ms=elapsed(start);
  Ok(Report{source_sha256:q.source_sha256.clone(),profiles:BTreeMap::from([("partition_panel",partition)]),baseline_ms:0.,applied:false,scope:"R5 selected R4 partition; two association policies only; no automatic promotion"})
 }
+/// R6: bounded two-policy execution. Same R4 reconciliation, with an exact
+/// no-additions shortcut when reference measurements are already covered.
+fn reference_covered(primary:&Profile,reference:&Profile)->bool{
+ primary.frames.len()==reference.frames.len()&&primary.frames.iter().zip(&reference.frames).all(|(a,b)|{
+  a.frame==b.frame&&b.observations.iter().all(|o|o.detection_index.is_some_and(|j|a.observations.iter().any(|v|v.detection_index==Some(j))))
+ })
+}
+fn prepared(q:&m::Request,policy:m::Policy)->Result<Profile,String>{
+ let (base,ms)=baseline_policy(q,policy)?;let mut p=anchored(q,&base);p.audit.ms+=ms;verify(q,&p)?;Ok(p)
+}
+fn run_partition_parallel(q:&m::Request)->Result<Report,String>{
+ let start=Instant::now();
+ let (primary,reference)=if std::thread::available_parallelism().map(|n|n.get()).unwrap_or(1)>=2{
+  std::thread::scope(|scope|->Result<(Profile,Profile),String>{
+   let worker=scope.spawn(||prepared(q,m::Policy::Cooperate));
+   let primary=prepared(q,m::Policy::HistoryLocal);
+   let reference=worker.join().map_err(|_|"reference association worker panicked".to_string())?;
+   Ok((primary?,reference?))
+  })?
+ }else{(prepared(q,m::Policy::HistoryLocal)?,prepared(q,m::Policy::Cooperate)?)};
+ // All R4 panels only append reference measurements; if none is missing,
+ // the exact observed frames are already final. Audit work counters differ.
+ let mut partition=if reference_covered(&primary,&reference){primary}else{
+  let spatial=spatial_panel(q,&primary,&reference);let witness=witness_panel(q,&spatial,&reference);partition_panel(q,&witness,&reference)
+ };
+ verify(q,&partition)?;partition.audit.ms=elapsed(start);
+ Ok(Report{source_sha256:q.source_sha256.clone(),profiles:BTreeMap::from([("partition_panel",partition)]),baseline_ms:0.,applied:false,scope:"R6 bounded parallel partition; exact no-additions shortcut; no automatic promotion"})
+}
 pub fn run_selected(q:&m::Request,mode:&str)->Result<Report,String>{
+ if mode=="partition_parallel"{return run_partition_parallel(q)}
  if mode=="partition_panel"{return run_partition_selected(q)}
  if mode=="history"||mode=="t08"{
  let policy=if mode=="history"{m::Policy::HistoryLocal}else{m::Policy::Cooperate};
@@ -509,6 +538,14 @@ fn req(ds:Vec<Vec<m::Detection>>)->m::Request{m::Request{source_sha256:"a".repea
  let a=run_editor_association_audit(&q).unwrap();let b=run_selected(&q,"partition_panel").unwrap();
  assert_eq!(b.profiles.len(),1);
  assert_eq!(serde_json::to_value(&a.profiles["partition_panel"].frames).unwrap(),serde_json::to_value(&b.profiles["partition_panel"].frames).unwrap());
+}
+#[test]fn parallel_partition_matches_serial(){
+ let mut q=req((0..24).map(|i|vec![d(0.1+i as f64*0.001,0.9),d(0.6,0.9)]).collect());
+ q.frames[10].detections.pop();q.frames[16].cut=true;
+ let a=run_selected(&q,"partition_panel").unwrap();let b=run_selected(&q,"partition_parallel").unwrap();
+ assert_eq!(serde_json::to_value(&a.profiles["partition_panel"].frames).unwrap(),serde_json::to_value(&b.profiles["partition_panel"].frames).unwrap());
+ let p=&a.profiles["partition_panel"];assert!(reference_covered(p,p));
+ let mut missing=p.clone();missing.frames[0].observations.clear();assert!(!reference_covered(&missing,p));
 }
 #[test]fn mutual_rejects_ties(){assert!(mutual(&[(0,0,0.8),(0,1,0.79)],1,2,0.08).0.is_empty())}
 }
