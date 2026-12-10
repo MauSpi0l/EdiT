@@ -12,6 +12,7 @@ from mask_t10_bench import native,digest,OrtDetector,appearance,regional,sam_mod
 from scene_composition_r1 import run as correlate
 from scene_composition_r2 import plan,shelves,propose
 from intent_resolution import resolve
+from focus_rank_r4 import focus_rank
 from small_regions import iou
 
 def evaluate(a,root,name,det,model):
@@ -50,10 +51,14 @@ def evaluate(a,root,name,det,model):
     for f,g in zip(r['frames'],r2['frames']):
         if g['review_rank'] is not None:
             n,e=shelves(f);assert g['review_rank']['regions']==resolve(n,[],extra=e)['regions']
+    # Freeze one proposed primary using first-frame visible area only, before labels.
+    # This is a heuristic test of identity conditioning, not user intent truth.
+    first=r2['frames'][0]['measured_objects'];primary=max(first,key=lambda o:(o['area_fraction'],-o['id']))['id'] if first else None
+    focus=[focus_rank(f,primary) if primary is not None else dict(regions=[]) for f in r2['frames']]
     # Ground truth is read only here, after ranking is complete.
-    counts={k:dict(top1=0,top8=0) for k in ('native','review')}
+    counts={k:dict(top1=0,top8=0) for k in ('native','review','focus')}
     per=[];eligible=0
-    for p,f in zip(images,r2['frames']):
+    for p,f,fr in zip(images,r2['frames'],focus):
         g=np.asarray(Image.open(base/'Annotations'/'480p'/name/(p.stem+'.png')))
         y,x=np.nonzero(g==1)
         if not len(x):continue
@@ -61,12 +66,12 @@ def evaluate(a,root,name,det,model):
         gt=[int(x.min())/gw,int(y.min())/gh,int(x.max()-x.min()+1)/gw,int(y.max()-y.min()+1)/gh]
         old=f['original_ranked_regions'];review=f['review_rank'];new=[v['bbox'] for v in review['regions']] if review is not None else old
         scores={}
-        for mode,boxes in [('native',old),('review',new)]:
+        for mode,boxes in [('native',old),('review',new),('focus',[v['bbox'] for v in fr['regions']])]:
             one=iou(gt,boxes[0]) if boxes else 0.;eight=max((iou(gt,b) for b in boxes[:8]),default=0.)
             counts[mode]['top1']+=int(one>=.5);counts[mode]['top8']+=int(eight>=.5);scores[mode]=[one,eight]
         per.append(dict(frame=f['frame'],scores=scores,annotation_sha256=hashlib.sha256(g.tobytes()).hexdigest()))
     assert eligible>0
-    return dict(sequence=name,eligible=eligible,counts=counts,frames=per,mask_ms=ms,composition_ms=composition_ms,scheduler=r2['composition_audit'],rank_timings_ms=timings,exact_rank_parity=True,nonregression=all(counts['review'][k]>=counts['native'][k] for k in ('top1','top8')))
+    return dict(sequence=name,eligible=eligible,counts=counts,focus_track=primary,focus_policy='largest first-frame measured surface; no annotation access',focus_nonregression=all(counts['focus'][k]>=counts['review'][k] for k in ('top1','top8')),frames=per,mask_ms=ms,composition_ms=composition_ms,scheduler=r2['composition_audit'],rank_timings_ms=timings,exact_rank_parity=True,nonregression=all(counts['review'][k]>=counts['native'][k] for k in ('top1','top8')))
 
 def main():
     p=argparse.ArgumentParser()
@@ -82,6 +87,7 @@ def main():
         out['nonregression']=all(c['nonregression'] for c in out['cases'])
         out['positive_gain']=any(c['counts']['review'][k]>c['counts']['native'][k] for c in out['cases'] for k in ('top1','top8'))
         out['qualified']=out['nonregression'] and out['positive_gain']
+        out['focus_qualified']=all(c['focus_nonregression'] for c in out['cases']) and sum(c['counts']['focus']['top1'] for c in out['cases'])>=.8*sum(c['eligible'] for c in out['cases'])
         Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False));print(json.dumps({k:v for k,v in out.items() if k!='cases'}),flush=True)
         assert out['qualified'],'review rank not qualified; preserve original ranking'
 if __name__=='__main__':main()
