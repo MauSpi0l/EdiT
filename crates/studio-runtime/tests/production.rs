@@ -406,7 +406,7 @@ fn timeline_tracking_mask_roundtrip(){
  let hashes=m["raster_sha256"].as_array().unwrap();assert!(hashes.windows(2).all(|z|z[0]==z[1]));
  let frames:Vec<_>=(0..3).map(|i|json!({"frame":i,"pixel_sha256":hashes[i],"proposals":[]})).collect();
  let rows:Vec<_>=(0..3).map(|i|json!({"frame":i,"detections":[{"bbox":[0.,0.,0.5,1.],"class_id":0,"confidence":0.99}]})).collect();
- let req:douno_linear_render::tracking_adaptive_masks::Request=serde_json::from_value(json!({"tracking":{"source_sha256":m["source_sha256"],"frames":rows},"width":w,"height":h,"frames":frames,"exact_reuse":true,"exact_hold":true,"association":"history"})).unwrap();
+ let req:douno_linear_render::tracking_adaptive_masks::Request=serde_json::from_value(json!({"tracking":{"source_sha256":m["source_sha256"],"frames":rows},"width":w,"height":h,"frames":frames,"exact_reuse":true,"exact_hold":true,"association":"partition_parallel"})).unwrap();
  let mut mask=vec![0u8;w*h];for y in 0..h{mask[y*w..y*w+w/2].fill(1);}
  let mut replies=serde_json::to_vec(&json!({"frame":0,"masks":[{"detection_index":0,"mask_sha256":format!("{:x}",Sha256::digest(&mask))}]})).unwrap();replies.push(b'\n');replies.extend_from_slice(&mask);
  let mut prompts=vec![];let rep=douno_linear_render::tracking_adaptive_masks::run(&req,Cursor::new(fs::read(bundle.join("frames.rgb")).unwrap()),Cursor::new(replies),&mut prompts).unwrap();assert_eq!(rep.audit.provider_calls,1);assert_eq!(rep.audit.propagated,2);
@@ -418,5 +418,5 @@ fn timeline_tracking_mask_roundtrip(){
  let scopes=timeline_scopes::read(&j,2,&dir.join("scopes.json"),&r).unwrap();assert_eq!(scopes["revision"],1);assert!(scopes["channels"]["r"]["max"].as_f64().unwrap()>70.);
  let out=dir.join("tracked.mp4");let result=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(result["frames"],3);assert_eq!(result["samples_per_channel"],4800);
  let mut bad=serde_json::to_value(&rep).unwrap();bad["raster_sha256"][1]=json!("0".repeat(64));let wrong=dir.join("wrong.json");save_new(&wrong,&bad).unwrap();assert!(timeline_tracking::request(&j,&item,track,&wrong,&dir.join("bad-edit.json"),&r).is_err());
- println!("PR015_TRACKING_EDITOR_ACCEPTANCE frames=3 association=history provider_calls=1 propagated=2 export_frames=3 samples=4800 source_mismatch_rejected=true scopes=true");
+ println!("PR015_TRACKING_EDITOR_ACCEPTANCE frames=3 association=partition_parallel provider_calls=1 propagated=2 export_frames=3 samples=4800 source_mismatch_rejected=true scopes=true");
 }
