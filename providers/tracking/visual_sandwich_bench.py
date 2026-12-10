@@ -47,6 +47,34 @@ def observations(det,rgb,tiles=False,base=None,cache=None):
         rows.append(dict(bbox=d['bbox'],class_id=0,confidence=d['confidence'],**cache[key]))
     return rows,audit
 
+def anchor_preserving_tiles(global_rows,multi_rows):
+    """Offline visual R4. Retain global boxes and add repeatable tile-only evidence.
+    Identical rules for every sequence; no labels, no replacing global geometry.
+    """
+    rows=[];audit=dict(kept_global=0,added=0,overlap_veto=0,temporal_veto=0,cap_veto=0)
+    for i,(g,m) in enumerate(zip(global_rows,multi_rows)):
+        assert g['frame']==m['frame']
+        ds=list(g['detections']);audit['kept_global']+=len(ds)
+        for d in m['detections']:
+            if d['confidence']<.35:continue
+            if any(iou(d['bbox'],v['bbox'])>=.35 for v in ds):
+                audit['overlap_veto']+=1;continue
+            support=0;possible=0
+            for k in (i-1,i+1):
+                if not 0<=k<len(multi_rows):continue
+                if multi_rows[max(i,k)].get('cut'):continue
+                possible+=1
+                shift=multi_rows[max(i,k)].get('camera_shift') or [0.,0.]
+                b=list(d['bbox']);sign=1 if k>i else -1
+                b[0]+=sign*shift[0];b[1]+=sign*shift[1]
+                if any(v['class_id']==d['class_id'] and v['confidence']>=.35 and iou(b,v['bbox'])>=.5 for v in multi_rows[k]['detections']):support+=1
+            if not possible or support!=possible:
+                audit['temporal_veto']+=1;continue
+            if len(ds)>=32:audit['cap_veto']+=1;continue
+            ds.append(d);audit['added']+=1
+        rows.append(dict(g,detections=ds))
+    return rows,audit
+
 def raw(rows):
     return dict(frames=[dict(frame=r['frame'],observations=[dict(id=j+1,bbox=d['bbox'],confidence=d['confidence']) for j,d in enumerate(r['detections'])]) for r in rows])
 
@@ -114,8 +142,11 @@ def run_sequence(a,seq,det,model,root):
         aud.append(dict(frame=frame,global_=z0,multiscale=z1,camera=cam_audit))
         prev=gray;prev_boxes=[d['bbox'] for d in ds1]
     identity=source_hash.hexdigest();det_ms=(time.perf_counter()-t)*1000
+    adaptive_rows,adaptive_audit=anchor_preserving_tiles(rows0,rows1)
     profiles={};profiles['global_history']=run_native(a.exe,identity,rows0,root,'global')
     profiles['multiscale_history']=run_native(a.exe,identity,rows1,root,'multi')
+    profiles['adaptive_tiles_history']=run_native(a.exe,identity,adaptive_rows,root,'adaptive-tiles')
+    t=time.perf_counter();profiles['adaptive_tiles_r4']=associate(adaptive_rows,True,True,spatial=True,staged=True);profiles['adaptive_tiles_r4']['wall_ms']=(time.perf_counter()-t)*1000
     for rich,sparse,tag in [(False,False,'observation'),(True,False,'multidimensional'),(True,True,'sparse')]:
         t=time.perf_counter();profiles[tag]=associate(rows1,rich,sparse);profiles[tag]['wall_ms']=(time.perf_counter()-t)*1000
     def observations_only(p):return [f['observations'] for f in p['frames']]
@@ -153,7 +184,7 @@ def run_sequence(a,seq,det,model,root):
     public,public_audit=prepare(seq/'det'/'det.txt',w,h,first+count-1)
     public=[dict(r,frame=i+1) for i,r in enumerate(public[first-1:first-1+count])]
     profiles['public_history']=run_native(a.exe,identity,public,root,'public')
-    profiles['raw_global']=raw(rows0);profiles['raw_multiscale']=raw(rows1);profiles['raw_public']=raw(public)
+    profiles['raw_global']=raw(rows0);profiles['raw_multiscale']=raw(rows1);profiles['raw_adaptive']=raw(adaptive_rows);profiles['raw_public']=raw(public)
     name=seq.name;gtroot=root/'gt';predroot=root/'pred';gtdir=gtroot/name/'gt';gtdir.mkdir(parents=True)
     gt=seq/'gt'/'gt.txt';lines=[]
     for line in gt.read_text().splitlines():
@@ -174,10 +205,10 @@ def run_sequence(a,seq,det,model,root):
                 matched={int(r) for r,c in zip(rr,cc) if sim[r,c]>=.5}
                 missing.append(dict(frame=first+i,unmatched_gt_ids=[int(x) for j,x in enumerate(g) if j not in matched],missed=len(g)-len(matched)))
             discrepancies[tag]=missing;continue
-        metrics[tag]=dict(native_eval(a.exe,data,root,tag),continuity=continuity(data),audit=p.get('audit',{}),wall_ms=p.get('wall_ms'))
+        metrics[tag]=dict(native_eval(a.exe,data,root,tag),continuity=continuity(data),audit=p.get('audit',{}),wall_ms=p.get('wall_ms',p.get('audit',{}).get('ms')))
     assert all(v['trackeval_parity'] for v in metrics.values())
     evaluation=summarize(metrics,'multiscale_history')
-    return dict(first=first,frames=count,excerpt_audit=excerpt_audit,source_sha256=identity,gt_sha256=sha(gt),metrics=metrics,custom_evaluation=evaluation,capacity=caps,discrepancies=discrepancies,detection_audit=aud,public_audit=public_audit,combined_detector_wall_ms=det_ms,mask_wall_ms=mask_ms,mask_audit=mask_audit,native_mask_audit=cooperative['audit'],sparse_frame_parity=sparse_exact,mask_pixel_ground_truth=False)
+    return dict(first=first,frames=count,excerpt_audit=excerpt_audit,source_sha256=identity,gt_sha256=sha(gt),metrics=metrics,custom_evaluation=evaluation,capacity=caps,discrepancies=discrepancies,detection_audit=aud,adaptive_tiles_audit=adaptive_audit,public_audit=public_audit,combined_detector_wall_ms=det_ms,mask_wall_ms=mask_ms,mask_audit=mask_audit,native_mask_audit=cooperative['audit'],sparse_frame_parity=sparse_exact,mask_pixel_ground_truth=False)
 
 def main():
     p=argparse.ArgumentParser()
@@ -190,5 +221,5 @@ def main():
         for name in ('MOT17-04-FRCNN','MOT17-09-FRCNN'):
             root=Path(td)/name;root.mkdir();out['sequences'][name]=run_sequence(a,Path(a.root)/name,det,model,root)
             Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False))
-            print(json.dumps(dict(sequence=name,capacity=out['sequences'][name]['capacity'],metrics={k:{m:v[m] for m in ('hota','idf1','deta','assa')} for k,v in out['sequences'][name]['metrics'].items()})))
+            print(json.dumps(dict(sequence=name,capacity=out['sequences'][name]['capacity'],adaptive_tiles_audit=out['sequences'][name]['adaptive_tiles_audit'],metrics={k:{m:v[m] for m in ('hota','idf1','deta','assa','wall_ms','audit')} for k,v in out['sequences'][name]['metrics'].items()})))
 if __name__=='__main__':main()
