@@ -67,21 +67,74 @@ fn inspect_mkv(path:&Path)->Result<()>{
  let rows:Vec<_>=m.tracks.iter().map(|t|json!({"number":t.number,"kind":format!("{:?}",t.kind),"codec":t.codec_params().codec.name(),"samples":t.samples.len(),"first_pts":t.samples.first().map(|s|s.pts)})).collect();
  println!("{}",json!({"provider":"craft","container":if m.is_webm(){"webm"}else{"matroska"},"tracks":rows}));Ok(())
 }
-fn frame_mp4(path:&Path,ordinal:usize)->Result<()>{
- let f=source(path)?;let m=mp4_open(&f)?;let i=m.track_of_kind(TrackKind::Video).ok_or("no video track")?;let t=&m.tracks[i];
- if t.has_mixed_descriptions()||ordinal>=4096{return Err("frame request outside strict bridge".into())}
- let mut d=TrackDecoder::with_threads(&t.codec_params(),1)?;let mut count=0usize;
- let mut take=|frame:craft_video::frame::VideoFrame|->Result<bool>{
-  let n=count;count+=1;if n!=ordinal{return Ok(false)}
-  let tags=frame.color;if tags.primaries!=1||tags.transfer!=1||tags.matrix!=1{return Err("preview bridge requires explicit SDR BT709 decoded tags".into())}
-  let w=frame.width();let h=frame.height();if w==0||h==0||w>7680||h>4320{return Err("invalid frame geometry".into())}
-  let v=craft_media_source::compositor_frame_within(frame,craft_time::Tick::ZERO,256*1024*1024)?;
-  let rgba=v.to_rgba8_with_limit(128*1024*1024)?;
-  if rgba.len()!=w as usize*h as usize*4{return Err("invalid RGBA length".into())}
-  let mut out=io::stdout().lock();out.write_all(&w.to_le_bytes())?;out.write_all(&h.to_le_bytes())?;out.write_all(&rgba)?;out.flush()?;Ok(true)
+// Resolve only explicit BT709 tags. Unspecified codec fields may be filled by nclx,
+// never by guessing from resolution. Contradictory known fields fail closed.
+fn reconcile_709(frame:&mut craft_video::frame::VideoFrame,container:Option<&mp4::ColorInfo>)->Result<()>{
+ let tags=frame.color;
+ let choose=|codec:u8,declared:u16|->Result<u8>{
+  if declared!=1 || !matches!(codec,1|2){return Err(format!("incompatible color tag codec={codec} container={declared}").into())}Ok(1)
  };
- for (n,s) in t.samples.iter().take(4096).enumerate(){if s.size>MAX_PACKET{return Err("packet exceeds budget".into())}for frame in d.decode(&m.read_sample(&f,i,n)?,s.pts)?{if take(frame)?{return Ok(())}}}
- if t.samples.len()<=4096{for frame in d.flush()?{if take(frame)?{return Ok(())}}}
- Err("frame unavailable within decode budget".into())
+ match container{
+  Some(mp4::ColorInfo::Nclx{primaries,transfer,matrix,full_range})=>{
+   let p=choose(tags.primaries,*primaries)?;let t=choose(tags.transfer,*transfer)?;let m=choose(tags.matrix,*matrix)?;
+   if tags.full_range!=*full_range && (tags.primaries!=2||tags.transfer!=2||tags.matrix!=2){return Err("explicit range conflict".into())}
+   frame.color=craft_video::frame::ColorTags{primaries:p,transfer:t,matrix:m,full_range:*full_range};
+  },
+  None if tags.primaries==1&&tags.transfer==1&&tags.matrix==1=>{},
+  _=>return Err(format!("preview requires explicit BT709; decoded={tags:?}, container={container:?}").into())
+ }
+ Ok(())
 }
-fn main()->Result<()>{let a:Vec<_>=std::env::args_os().skip(1).collect();match a.as_slice(){[cmd,path] if cmd=="inspect-mp4"=>inspect(Path::new(path)),[cmd,path] if cmd=="inspect-mkv"=>inspect_mkv(Path::new(path)),[cmd,path,n] if cmd=="frame-mp4"=>frame_mp4(Path::new(path),n.to_str().ok_or("ordinal")?.parse()?),[cmd,path] if cmd=="audio-mono48"=>audio_mono48(Path::new(path)),[cmd,path,n] if cmd=="decode-video"=>video_decode(Path::new(path),n.to_str().ok_or("limit")?.parse()?),[cmd,i,o] if cmd=="remux-mp4"=>remux(Path::new(i),Path::new(o)),[cmd,i,o,fmt] if cmd=="encode-audio"=>audio_encode(Path::new(i),Path::new(o),fmt.to_str().ok_or("format")?),_=>Err("commands: inspect-mp4, inspect-mkv, decode-video, frame-mp4, audio-mono48, remux-mp4, encode-audio".into())}}
+const BATCH_MAX_BYTES:usize=64*1024*1024;
+fn frame_batch(path:&Path,start:usize,count:usize,legacy:bool)->Result<()>{
+ if !(1..=8).contains(&count)||start.checked_add(count).is_none_or(|n|n>4096){return Err("invalid frame batch".into())}
+ let f=source(path)?;let m=mp4_open(&f)?;let i=m.track_of_kind(TrackKind::Video).ok_or("no video track")?;let t=&m.tracks[i];
+ if t.has_mixed_descriptions()||!t.edits.is_empty()||t.timescale==0{return Err("mixed descriptions, edit lists or invalid timebase".into())}
+ let color=t.video().and_then(|v|v.color.as_ref());
+ // Expected presentation order, independent from decoder return order.
+ let mut order:Vec<i64>=t.samples.iter().map(|s|s.pts).collect();order.sort_unstable();
+ if order.windows(2).any(|w|w[0]>=w[1])||start+count>order.len(){return Err("ambiguous or unavailable presentation frame".into())}
+ let mut d=TrackDecoder::with_threads(&t.codec_params(),1)?;let mut ordinal=0usize;let mut emitted=0usize;let mut geometry=None;let mut total=0usize;
+ let mut out=BufWriter::new(io::stdout().lock());
+ let mut take=|mut frame:craft_video::frame::VideoFrame|->Result<bool>{
+  let n=ordinal;ordinal+=1;
+  let pts=frame.pts.ok_or("decoder did not return PTS")?;
+  if order.get(n).copied()!=Some(pts){return Err("decoded PTS does not match presentation index".into())}
+  if n<start{return Ok(false)}
+  reconcile_709(&mut frame,color)?;
+  if frame.draft||frame.field_order!=craft_video::frame::FieldOrder::Progressive||frame.sar.is_some_and(|(n,d)|n!=d||n==0){return Err("unsupported draft, interlaced or non-square frame".into())}
+  let w=frame.width();let h=frame.height();if w==0||h==0||w>7680||h>4320{return Err("invalid frame geometry".into())}
+  let bytes=(w as usize).checked_mul(h as usize).and_then(|n|n.checked_mul(4)).ok_or("geometry overflow")?;
+  total=total.checked_add(bytes).ok_or("batch byte overflow")?;
+  if total>BATCH_MAX_BYTES{return Err("batch payload exceeds 64 MiB".into())}
+  if geometry.is_some_and(|g|g!=(w,h)){return Err("geometry changed".into())}
+  let v=craft_media_source::compositor_frame_within(frame,craft_time::Tick::ZERO,256*1024*1024)?;
+  let rgba=v.to_rgba8_with_limit(BATCH_MAX_BYTES)?;
+  if rgba.len()!=bytes{return Err("invalid RGBA length".into())}
+  if geometry.is_none(){
+   geometry=Some((w,h));
+   if !legacy{out.write_all(b"EDAV0001")?;out.write_all(&(count as u32).to_le_bytes())?;out.write_all(&t.timescale.to_le_bytes())?;}
+   out.write_all(&w.to_le_bytes())?;out.write_all(&h.to_le_bytes())?;
+  }
+  if !legacy{out.write_all(&pts.to_le_bytes())?;}
+  out.write_all(&rgba)?;emitted+=1;Ok(emitted==count)
+ };
+ for(n,s)in t.samples.iter().take(4096).enumerate(){if s.size>MAX_PACKET{return Err("packet exceeds budget".into())}for frame in d.decode(&m.read_sample(&f,i,n)?,s.pts)?{if take(frame)?{out.flush()?;return Ok(())}}}
+ if t.samples.len()<=4096{for frame in d.flush()?{if take(frame)?{out.flush()?;return Ok(())}}}
+ Err("frames unavailable within decode budget".into())
+}
+fn frame_mp4(path:&Path,ordinal:usize)->Result<()>{frame_batch(path,ordinal,1,true)}
+fn audio_range(path:&Path,start:u64,count:usize)->Result<()>{
+ if !(1..=262144).contains(&count){return Err("audio window outside budget".into())}
+ let f=source(path)?;let mut d=Decoder::open(f,None,&DecodeOptions::default())?;
+ let sr=d.info().sample_rate;let channels=d.info().channels;
+ if sr!=48000||!matches!(channels,1|2){return Err("audio range requires 48k mono/stereo".into())}
+ d.seek(start)?;let mut left=count;let mut out=BufWriter::new(io::stdout().lock());
+ out.write_all(b"EDAU0001")?;out.write_all(&start.to_le_bytes())?;out.write_all(&(count as u32).to_le_bytes())?;out.write_all(&sr.to_le_bytes())?;out.write_all(&channels.to_le_bytes())?;
+ while left>0{let b=d.next_block()?.ok_or("audio range exceeds source")?;let n=b.frames().min(left);
+ if n==0||b.channels.len()!=usize::from(channels)||b.channels.iter().any(|c|c.len()<n){return Err("invalid audio block".into())}
+ for i in 0..n{for c in &b.channels{let v=c[i];if !v.is_finite(){return Err("nonfinite sample".into())}out.write_all(&v.to_le_bytes())?;}}left-=n;}
+ out.flush()?;Ok(())
+}
+fn capabilities()->Result<()>{println!("{}",json!({"protocol":1,"provider":"craft","revision":"3509e578ce1c5aa2e133346212502dadf204711b","video":"rgba8-sdr-bt709-display","max_frames":8,"max_bytes":BATCH_MAX_BYTES,"audio":"f32le-interleaved","sample_rate":48000,"max_audio_frames":262144,"operations":["inspect-mp4","inspect-mkv","frame-batch","audio-range","remux-mp4","encode-audio"]}));Ok(())}
+fn main()->Result<()>{let a:Vec<_>=std::env::args_os().skip(1).collect();match a.as_slice(){[cmd] if cmd=="capabilities"=>capabilities(),[cmd,path,start,count] if cmd=="frame-batch"=>frame_batch(Path::new(path),start.to_str().ok_or("start")?.parse()?,count.to_str().ok_or("count")?.parse()?,false),[cmd,path,start,count] if cmd=="audio-range"=>audio_range(Path::new(path),start.to_str().ok_or("start")?.parse()?,count.to_str().ok_or("count")?.parse()?),[cmd,path] if cmd=="inspect-mp4"=>inspect(Path::new(path)),[cmd,path] if cmd=="inspect-mkv"=>inspect_mkv(Path::new(path)),[cmd,path,n] if cmd=="frame-mp4"=>frame_mp4(Path::new(path),n.to_str().ok_or("ordinal")?.parse()?),[cmd,path] if cmd=="audio-mono48"=>audio_mono48(Path::new(path)),[cmd,path,n] if cmd=="decode-video"=>video_decode(Path::new(path),n.to_str().ok_or("limit")?.parse()?),[cmd,i,o] if cmd=="remux-mp4"=>remux(Path::new(i),Path::new(o)),[cmd,i,o,fmt] if cmd=="encode-audio"=>audio_encode(Path::new(i),Path::new(o),fmt.to_str().ok_or("format")?),_=>Err("commands: inspect-mp4, inspect-mkv, decode-video, frame-mp4, audio-mono48, remux-mp4, encode-audio".into())}}
