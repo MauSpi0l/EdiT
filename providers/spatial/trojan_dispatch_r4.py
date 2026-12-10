@@ -68,7 +68,7 @@ def run(bundle,intent,config,out,runner=checked_run):
         result=dict(applied=False,source_sha256=m['source_sha256'],manifest_sha256=mh,dispatch=audit,sequence_executions=used,state='blocked_masks')
         write_new(out/'receipt.json',result);return result
     r=correlate(b,masks);require(r['association']==config['association'],'association binding')
-    mh_mask=r['mask_report_sha256'];has_surface=any(f['measured_objects'] for f in r['frames'])
+    mh_mask=r['mask_report_sha256'];require(mh_mask==next(x['sha256'] for x in audit if x['stage']=='recognition_masks'),'mask receipt changed');has_surface=any(f['measured_objects'] for f in r['frames'])
     dep=config['depth'];args=[]
     if 'depth' not in imports and 'depth' in demanded and has_surface and 'depth' in authorized and used<budget:
         exact_config(dep,('repo','revision','weights','sha'))
@@ -89,7 +89,7 @@ def run(bundle,intent,config,out,runner=checked_run):
     require(bundle_contract(b)[1]==mh and filehash(masks)==mh_mask and filehash(exe)==exe_hash and all(filehash(v)==input_hashes[k] for k,v in imports.items()),'source or imported evidence changed')
     # Provider receipts are verified again inside R3. Do not spend its frame
     # request budget after actual sequence dispatch; defer unresolved requests.
-    effective=dict(intent,provider_budget=0)
+    effective=dict(intent,provider_budget=0,provider_configs={k:hashlib.sha256(json.dumps([k,exe_hash,config['association'],[(x['stage'],x.get('sha256'),x['state']) for x in audit if x['stage']==({'recognition':'recognition_masks','masks':'recognition_masks'}.get(k,k))]],sort_keys=True).encode()).hexdigest() for k in intent['provider_configs']})
     review=develop(b,masks,effective,depth,geo,av)
     primary=next(x['id'] for x in intent['roles'] if x['role']=='primary')
     review=compare(review,primary)
