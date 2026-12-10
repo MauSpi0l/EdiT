@@ -79,7 +79,10 @@ class ContextSafeProvider:
             self.cache[key]=cs
             if len(self.cache)>4:self.cache.popitem(last=False)
         requested={v['detection_index'] for v in req}
-        return [(v,m) for v,m in cs if v['detection_index'] in requested],stats
+        result=[(v,m) for v,m in cs if v['detection_index'] in requested]
+        returned={v['detection_index'] for v,_ in result}
+        stats.update(requested_indices=sorted(requested),returned_indices=sorted(returned),unbound_indices=sorted(requested-returned))
+        return result,stats
 
 def expand(item,w,h):
     if item is None or item['mask_runs'] is None:return None
