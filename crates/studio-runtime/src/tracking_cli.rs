@@ -5,11 +5,12 @@ fn request<T:DeserializeOwned>(path:&str,limit:u64)->Result<T>{let f=File::open(
 pub fn dispatch(a:&[String])->Result<bool>{
  let cmd=a.first().map(String::as_str).unwrap_or("");
  if cmd=="tracking" {
-  if a.len()<2{return Err("tracking associate|masks|surface|metrics|mask-metrics|audit ...".into())}
-  let name=match a[1].as_str(){"associate"=>"multi-track","masks"=>"multi-track-adaptive-masks","surface"=>"surface-track","metrics"=>"mot-metrics","mask-metrics"=>"mask-metrics","audit"=>"multi-track-t13",_=>return Err("unknown tracking operation".into())};
+  if a.len()<2{return Err("tracking associate|masks|surface|metrics|mask-metrics|scene-depth|audit ...".into())}
+  let name=match a[1].as_str(){"associate"=>"multi-track","masks"=>"multi-track-adaptive-masks","surface"=>"surface-track","metrics"=>"mot-metrics","mask-metrics"=>"mask-metrics","scene-depth"=>"scene-depth","audit"=>"multi-track-t13",_=>return Err("unknown tracking operation".into())};
   let mut args=vec![name.to_owned()];args.extend_from_slice(&a[2..]);return dispatch(&args)
  }
  match cmd{
+ "scene-depth" if a.len()==4=>{let q:douno_linear_render::spatial_depth::Request=request(&a[1],64*1024*1024)?;let result=douno_linear_render::spatial_depth::run(&q,BufReader::new(File::open(&a[2])?))?;save_new(Path::new(&a[3]),&result)?;},
  "surface-track" if a.len()==4=>{let q:douno_linear_render::surface_sequence::Request=request(&a[1],1024*1024)?;let t=std::time::Instant::now();let result=douno_linear_render::surface_sequence::execute(&q,BufReader::new(File::open(&a[2])?))?;save_new(Path::new(&a[3]),&result)?;println!("{}",serde_json::json!({"frames":result.frames.len(),"surface_ms":t.elapsed().as_secs_f64()*1000.,"applied":false}));},
  "mask-metrics" if a.len()==3=>{let q:douno_linear_render::mask_metrics::Request=request(&a[1],64*1024*1024)?;let result=douno_linear_render::mask_metrics::evaluate(&q)?;save_new(Path::new(&a[2]),&result)?;},
  "mot-metrics" if a.len()==3=>{let q:douno_linear_render::mot_metrics::Request=request(&a[1],32*1024*1024)?;let result=douno_linear_render::mot_metrics::evaluate(&q)?;save_new(Path::new(&a[2]),&result)?;},
@@ -39,6 +40,6 @@ pub fn dispatch(a:&[String])->Result<bool>{
  "multi-track-t13" if a.len()==3=>{let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;let t=std::time::Instant::now();let result=douno_linear_render::tracking_sandwich::run_t13(&q)?;let ms=t.elapsed().as_secs_f64()*1000.;save_new(Path::new(&a[2]),&result)?;println!("{}",serde_json::json!({"profiles":result.profiles.len(),"total_compute_ms":ms,"applied":false}));},
  "multi-track-t12" if a.len()==3=>{let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;let t=std::time::Instant::now();let result=douno_linear_render::tracking_sandwich::run_t12(&q)?;let ms=t.elapsed().as_secs_f64()*1000.;save_new(Path::new(&a[2]),&result)?;println!("{}",serde_json::json!({"profiles":result.profiles.len(),"total_compute_ms":ms,"applied":false}));},
  "multi-track-t11" if a.len()==3=>{let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;let t=std::time::Instant::now();let result=douno_linear_render::tracking_sandwich::run_t11(&q)?;let ms=t.elapsed().as_secs_f64()*1000.;save_new(Path::new(&a[2]),&result)?;println!("{}",serde_json::json!({"profiles":result.profiles.len(),"total_compute_ms":ms,"applied":false}));},
- _=>{if ["surface-track","mot-metrics","mask-metrics","multi-track-adaptive-masks","multi-track-masks","multi-track-spatial","multi-track-t10","multi-track-t08","multi-track-sandwich","multi-track","multi-track-depth","multi-track-t11","multi-track-t12","multi-track-t13","multi-track-editor-audit"].contains(&cmd){return Err("invalid tracking arguments".into())}return Ok(false)}
+ _=>{if ["scene-depth","surface-track","mot-metrics","mask-metrics","multi-track-adaptive-masks","multi-track-masks","multi-track-spatial","multi-track-t10","multi-track-t08","multi-track-sandwich","multi-track","multi-track-depth","multi-track-t11","multi-track-t12","multi-track-t13","multi-track-editor-audit"].contains(&cmd){return Err("invalid tracking arguments".into())}return Ok(false)}
  }Ok(true)
 }
