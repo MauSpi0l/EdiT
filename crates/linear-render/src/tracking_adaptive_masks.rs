@@ -4,14 +4,14 @@ use crate::{multi_tracking as m,tracking_sandwich as s,tracking_masks::{hash,val
 use serde::{Deserialize,Serialize};
 use std::{collections::{BTreeMap,BTreeSet},io::{Read,BufRead,Write},time::Instant};
 #[derive(Deserialize)]pub struct Frame{pub frame:u64,pub pixel_sha256:String,#[serde(default)]pub proposals:Vec<m::Box4>}
-#[derive(Deserialize)]pub struct Request{pub tracking:m::Request,pub width:usize,pub height:usize,pub frames:Vec<Frame>,#[serde(default)]pub exact_reuse:bool,#[serde(default)]pub exact_hold:bool,#[serde(default)]pub association:Option<String>}
+#[derive(Deserialize)]pub struct Request{pub tracking:m::Request,pub width:usize,pub height:usize,pub frames:Vec<Frame>,#[serde(default)]pub exact_reuse:bool,#[serde(default)]pub exact_hold:bool,#[serde(default)]pub association:Option<String>,#[serde(default)]pub quality:bool}
 #[derive(Deserialize)]struct Candidate{detection_index:usize,mask_sha256:String}
 #[derive(Deserialize)]struct Reply{frame:u64,masks:Vec<Candidate>}
 #[derive(Serialize)]pub struct Refresh{pub detection_index:usize,pub id:u64,pub uncertainty:f64,pub reason:&'static str}
 #[derive(Serialize)]pub struct Item{pub id:u64,pub state:&'static str,pub anchor_frame:u64,pub bbox:Option<m::Box4>,pub mask_runs:Option<Vec<[usize;2]>>,pub model:&'static str,pub uncertainty:f64,pub measured_index:Option<usize>}
 #[derive(Serialize)]pub struct FrameOut{pub frame:u64,pub requested:Vec<Refresh>,pub items:Vec<Item>}
 #[derive(Default,Serialize)]pub struct Audit{pub exact_holds:usize,pub exact_reuses:usize,pub provider_calls:usize,pub requested:usize,pub bound:usize,pub rejected:usize,pub propagated:usize,pub deformable:usize,pub partial_visible:usize,pub missing_measurement:usize,pub refresh_unresolved:usize,pub deferred:usize,pub semantic_conflicts:usize,pub patch_tests:u64,pub native_ms:f64,pub provider_ms:f64}
-#[derive(Serialize)]pub struct Report{pub source_sha256:String,pub association:String,pub width:usize,pub height:usize,pub raster_sha256:Vec<String>,pub measured:Vec<s::Row>,pub frames:Vec<FrameOut>,pub audit:Audit,pub applied:bool}
+#[derive(Serialize)]pub struct Report{pub source_sha256:String,pub association:String,pub width:usize,pub height:usize,pub raster_sha256:Vec<String>,pub measured:Vec<s::Row>,pub frames:Vec<FrameOut>,pub audit:Audit,#[serde(skip_serializing_if="Option::is_none")]pub quality:Option<QualityAudit>,pub applied:bool}
 struct Seed{at:u64,anchor:Anchor,boxx:m::Box4,pixel_sha256:String,mask:Vec<u8>,detector_box:m::Box4,exact_until:u64}
 fn contains(b:m::Box4,x:f64,y:f64)->bool{x>=b[0]&&x<b[0]+b[2]&&y>=b[1]&&y<b[1]+b[3]}
 /// Only remove pixels outside the measured target that are explained by
@@ -39,11 +39,11 @@ pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:imp
  // Explicit opt-in R8 connector; never automatically replace existing IDs.
  let association=q.association.as_deref().unwrap_or("baseline");let profile=association_profile(association).ok_or("unsupported association")?;
  let measured=s::run_selected(&q.tracking,association)?.profiles.remove(profile).ok_or("missing association profile")?.frames;
- let(mut anchors,mut audit,mut out)=(BTreeMap::<u64,Seed>::new(),Audit::default(),vec![]);let mut last=None;let mut rgb=vec![0;w*h*3];let mut budget=0usize;let mut deferred_age=BTreeMap::<u64,usize>::new();
+ let(mut anchors,mut audit,mut out)=(BTreeMap::<u64,Seed>::new(),Audit::default(),vec![]);let mut last=None;let mut rgb=vec![0;w*h*3];let mut budget=0usize;let mut deferred_age=BTreeMap::<u64,usize>::new();let mut rasters=Vec::new();
  for(k,f)in q.frames.iter().enumerate(){
  let tf=&q.tracking.frames[k];if f.frame!=tf.frame||f.proposals.len()>32||f.proposals.iter().any(|&b|!valid(b)){return Err("frame contract".into())}
  if tf.cut||tf.flow_supported||last.is_some_and(|v|f.frame-v!=1){anchors.clear();deferred_age.clear()}last=Some(f.frame);
- packed.read_exact(&mut rgb).map_err(|e|e.to_string())?;if hash(&rgb)!=f.pixel_sha256{return Err("raster identity".into())}
+ packed.read_exact(&mut rgb).map_err(|e|e.to_string())?;if hash(&rgb)!=f.pixel_sha256{return Err("raster identity".into())}if q.quality{rasters.push(rgb.clone());}
  let can_hold=|id:u64,a:&Seed|q.exact_reuse&&q.exact_hold&&a.pixel_sha256==f.pixel_sha256&&a.exact_until.checked_add(1)==Some(f.frame)&&measured[k].observations.iter().any(|o|o.id==id&&o.bbox==a.detector_box&&o.confidence.unwrap_or(0.)>=0.50&&o.detection_index.is_some());
  anchors.retain(|id,a|f.frame-a.at<=6||can_hold(*id,a));
  let gray:Vec<_>=rgb.chunks_exact(3).map(|p|((77*p[0]as u32+150*p[1]as u32+29*p[2]as u32+128)>>8)as u8).collect();
@@ -112,8 +112,79 @@ pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:imp
  out.push(FrameOut{frame:f.frame,requested,items:items.into_values().collect()});
  }
  let mut tail=[0];if packed.read(&mut tail).map_err(|e|e.to_string())?!=0{return Err("trailing raster".into())}
+ let quality=if q.quality{Some(quality_pass(q,&measured,&rasters,&mut out)?)}else{None};
  audit.native_ms=(start.elapsed().as_secs_f64()*1000.-audit.provider_ms).max(0.);
- Ok(Report{source_sha256:q.tracking.source_sha256.clone(),association:association.into(),width:w,height:h,raster_sha256:q.frames.iter().map(|f|f.pixel_sha256.clone()).collect(),measured,frames:out,audit,applied:false})
+ Ok(Report{source_sha256:q.tracking.source_sha256.clone(),association:association.into(),width:w,height:h,raster_sha256:q.frames.iter().map(|f|f.pixel_sha256.clone()).collect(),measured,frames:out,audit,quality,applied:false})
+}
+// Offline, opt-in second pass: only bracketed holes are recoverable.
+// Existing accepted masks and measured identity partitions are immutable.
+#[derive(Default,Serialize)]
+pub struct QualityAudit{
+ pub holes:usize,pub bracketed:usize,pub recovered:usize,pub disagreement:usize,pub occlusion_veto:usize,pub patch_tests:u64,
+ pub matte_attempts:usize,pub matte_accepted:usize,pub matte_reused:usize,pub matte_rejected:usize,pub matte_budget_skipped:usize,
+ pub alpha:Vec<AlphaReceipt>,pub elapsed_ms:f64
+}
+#[derive(Clone,Serialize)]
+pub struct AlphaReceipt{pub frame:u64,pub id:u64,pub binary_sha256:String,pub alpha_sha256:String,pub alpha16:Vec<u16>,pub unknown_count:usize,pub residual:f64}
+fn dense(rs:&[[usize;2]],n:usize)->Vec<u8>{let mut a=vec![0;n];for &[s,l] in rs{a[s..s+l].fill(1)}a}
+fn mask_iou(a:&[u8],b:&[u8])->f64{
+ let(mut inter,mut union)=(0,0);for (&x,&y) in a.iter().zip(b){inter+=usize::from(x==1&&y==1);union+=usize::from(x==1||y==1)}inter as f64/union.max(1)as f64
+}
+fn trimap(a:&[u8],w:usize,h:usize)->Vec<u8>{
+ // Radius one, preserve certain foreground/background. Edge pixels are
+ // unknown only if their in-frame neighbors disagree.
+ (0..a.len()).map(|i|{let(x,y)=(i%w,i/w);let v=a[i];if (y.saturating_sub(1)..=(y+1).min(h-1)).any(|j|(x.saturating_sub(1)..=(x+1).min(w-1)).any(|k|a[j*w+k]!=v)){128}else{v*255}}).collect()
+}
+fn quality_pass(q:&Request,measured:&[s::Row],rgb:&[Vec<u8>],out:&mut[FrameOut])->Result<QualityAudit,String>{
+ let t=Instant::now();let(w,h)=(q.width,q.height);let n=w*h;let mut audit=QualityAudit::default();
+ let gray:Vec<Vec<u8>>=rgb.iter().map(|r|r.chunks_exact(3).map(|p|((77*p[0]as u32+150*p[1]as u32+29*p[2]as u32+128)>>8)as u8).collect()).collect();
+ let mut seeds=BTreeMap::<u64,Vec<(usize,Vec<u8>)>>::new();
+ for(i,f)in out.iter().enumerate(){for x in &f.items{if x.state=="semantic_anchor"{if let Some(rs)=&x.mask_runs{seeds.entry(x.id).or_default().push((i,dense(rs,n)));}}}}
+ let mut prepared=BTreeMap::<(usize,u64),Anchor>::new();let mut barriers=vec![0usize;out.len()];
+ for i in 1..out.len(){let f=&q.tracking.frames[i];barriers[i]=barriers[i-1]+usize::from(f.cut||f.flow_supported||f.frame!=q.tracking.frames[i-1].frame+1);}
+ for i in 0..out.len(){
+ let holes:Vec<_>=out[i].items.iter().enumerate().filter(|(_,x)|x.mask_runs.is_none()).map(|(j,x)|(j,x.id)).collect();
+ for(j,id)in holes{audit.holes+=1;let Some(p)=seeds.get(&id)else{continue};let k=p.partition_point(|v|v.0<i);if k==0||k>=p.len(){continue}
+ let(a,ma)=&p[k-1];let(b,mb)=&p[k];let(a,b)=(*a,*b);if !(a<i&&i<b)||i-a>3||b-i>3||barriers[a]!=barriers[b]||audit.bracketed>=64{continue}
+ let Some(o)=measured[i].observations.iter().find(|v|v.id==id&&v.detection_index.is_some()&&v.confidence.unwrap_or(0.)>=0.25)else{continue};
+ audit.bracketed+=1;
+ let mut estimates=Vec::new();
+ for(k,m)in [(a,ma),(b,mb)]{
+ let key=(k,id);if !prepared.contains_key(&key){prepared.insert(key,Anchor::prepare_dense(&gray[k],m,w,h)?);}
+ if q.frames[k].pixel_sha256==q.frames[i].pixel_sha256{estimates.push(m.clone());continue}
+ let(p,_)=prepared[&key].propagate_adaptive(&gray[i],12)?;audit.patch_tests+=p.tested_patches;if let Some(m)=p.mask{estimates.push(m)}
+ }
+ if estimates.len()!=2||mask_iou(&estimates[0],&estimates[1])<0.90{audit.disagreement+=1;continue}
+ // Intersection avoids inventing pixels not supported in both directions.
+ let mask:Vec<_>=estimates[0].iter().zip(&estimates[1]).map(|(&a,&b)|a&b).collect();
+ let Some((bb,inside))=geometry(&mask,w,h,o.bbox)else{audit.disagreement+=1;continue};
+ if inside<0.80||iou(bb,o.bbox)<0.60{audit.disagreement+=1;continue}
+ let other_box=measured[i].observations.iter().any(|v|v.id!=id&&v.confidence.unwrap_or(0.)>=0.5&&iou(v.bbox,bb)>=0.5);
+ let other_mask=out[i].items.iter().any(|v|v.id!=id&&v.mask_runs.as_ref().is_some_and(|rs|rs.iter().any(|&[s,l]|mask[s..s+l].contains(&1))));
+ if other_box||other_mask{audit.occlusion_veto+=1;continue}
+ let x=&mut out[i].items[j];x.state="measured_supported_mask_estimate";x.anchor_frame=q.frames[a].frame;x.bbox=Some(bb);x.mask_runs=Some(runs(&mask));x.model="bidirectional_intersection";x.uncertainty=0.30;x.measured_index=o.detection_index;audit.recovered+=1;
+ }}
+ // Alpha estimates are separate review artifacts, not binary mask changes.
+ // Cache only exact raster + exact mask + fixed BT.709/trimap policy.
+ let mut cache=BTreeMap::<(String,String),Option<AlphaReceipt>>::new();let mut pixels=0usize;
+ for(i,f)in out.iter().enumerate(){for x in &f.items{
+ let Some(rs)=&x.mask_runs else{continue};let m=dense(rs,n);let mh=hash(&m);let key=(q.frames[i].pixel_sha256.clone(),mh.clone());
+ if pixels+n>1_000_000{audit.matte_budget_skipped+=1;continue}
+ if let Some(old)=cache.get(&key){audit.matte_reused+=1;if let Some(v)=old{let mut z=v.clone();z.frame=f.frame;z.id=x.id;audit.alpha.push(z);pixels+=n;}continue}
+ if audit.matte_attempts>=32{audit.matte_budget_skipped+=1;continue}
+ audit.matte_attempts+=1;
+ let request=crate::matte::Request{width:w,height:h,transfer:douno_color::Transfer::Bt709,rgb16:rgb[i].chunks_exact(3).map(|p|[u16::from(p[0])*257,u16::from(p[1])*257,u16::from(p[2])*257]).collect(),trimap:trimap(&m,w,h)};
+ let estimate=crate::matte::solve(&request).ok().filter(|v|v.relative_residual<=1e-6);
+ let receipt=estimate.and_then(|v|{
+ let threshold:Vec<_>=v.alpha16.iter().map(|&a|u8::from(a>=32768)).collect();
+ if mask_iou(&m,&threshold)<0.95{return None}
+ let mut bytes=Vec::with_capacity(n*2);for a in &v.alpha16{bytes.extend(a.to_le_bytes())}
+ Some(AlphaReceipt{frame:f.frame,id:x.id,binary_sha256:mh,alpha_sha256:hash(&bytes),alpha16:v.alpha16,unknown_count:v.unknown_count,residual:v.relative_residual})
+ });
+ if let Some(v)=&receipt{audit.matte_accepted+=1;audit.alpha.push(v.clone());pixels+=n;}else{audit.matte_rejected+=1;}cache.insert(key,receipt);
+ }}
+ if out.iter().flat_map(|f|&f.items).map(|x|x.mask_runs.as_ref().map_or(0,Vec::len)).sum::<usize>()>1_000_000{return Err("quality mask output budget".into())}
+ audit.elapsed_ms=t.elapsed().as_secs_f64()*1000.;Ok(audit)
 }
 #[cfg(test)]mod tests{use super::*;
 #[test]fn partial_explained(){let mut m=vec![1;32*32];assert!(visible(&mut m,32,32,[0.,0.,0.5,1.],&[[0.5,0.,0.5,1.]]));assert_eq!(m.iter().filter(|&&v|v==1).count(),512)}
