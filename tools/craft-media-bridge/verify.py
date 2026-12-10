@@ -14,6 +14,17 @@ ff("-f","lavfi","-i","testsrc2=size=64x48:rate=24","-t","1","-c:v","libx264","-b
 # Explicit x264 VUI is required; assert independent ffprobe before invoking provider.
 probe=json.loads(run("ffprobe","-v","error","-select_streams","v:0","-show_entries","stream=color_space,color_transfer,color_primaries,color_range","-of","json",v))["streams"][0]
 assert all(probe.get(k)=="bt709" for k in ("color_space","color_transfer","color_primaries")) and probe.get("color_range")=="tv",probe
+# Both metadata carriers are explicitly declared for the positive fixture.
+# FFmpeg may leave nclx fields unspecified despite explicit encoder VUI.
+def tag_nclx(path):
+    data=bytearray(path.read_bytes())
+    marker=b"colrnclx"
+    assert data.count(marker)==1,"expected one generated nclx box"
+    at=data.index(marker)+len(marker)
+    assert data[at:at+7] in (bytes.fromhex("00020002000100"),bytes.fromhex("00010001000100"),bytes.fromhex("00020002000200"))
+    data[at:at+7]=bytes.fromhex("00010001000100")
+    path.write_bytes(data)
+tag_nclx(v)
 a=report("inspect-mp4",v)
 assert a["tracks"][0]["samples"]==24,a
 d=report("decode-video",v,64)
@@ -64,6 +75,12 @@ assert struct.unpack("<QIIH",audio_window[8:26])==(1234,2048,48000,1)
 assert audio_window[26:]==pcm[1234*4:(1234+2048)*4],"audio seek mismatch"
 run(exe,"encode-audio",wav,aac,"aac")
 assert aac.stat().st_size>0
+# A single source with lossless audio and exact 24fps/48kHz timing.
+av=out/"source-av.mp4"
+ff("-i",v,"-i",wav,"-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","alac","-movflags","+write_colr","-use_editlist","0",av)
+tag_nclx(av)
+av_probe=json.loads(run("ffprobe","-v","error","-show_streams","-of","json",av))["streams"]
+assert len(av_probe)==2 and all(int(t.get("start_pts",-1))==0 for t in av_probe),av_probe
 result={"mp4":a,"decode":d,"mkv":report("inspect-mkv",mkv),"frame_bytes":len(frame),"remux_packets_equal":True,"pcm_max_abs_error":err,"audio_frames":len(x),"aac_bytes":aac.stat().st_size,"batch_parity":True,"batch_benchmark":batch_stats,"audio_window_equal":True,"color_oracle":probe,"unknown_color_rejected":True}
 (out/"report.json").write_text(json.dumps(result,indent=2))
 print(json.dumps(result))
