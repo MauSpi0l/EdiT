@@ -1,0 +1,93 @@
+name: PR019 bounded AV execution
+on:
+  push:
+    branches: ['feature/pr019-av-execution','main']
+    paths: ['crates/studio-runtime/src/commands.rs','crates/studio-runtime/src/luma_av.rs','frontend/luma/tests/native_session_smoke.py','.github/workflows/PR019-av.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pr019-av-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  journal:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m py_compile frontend/luma/tests/native_session_smoke.py
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-studio journal_gate_tests -- --nocapture
+      - run: cargo +1.85.0 test --locked -p douno-studio luma_av::tests -- --nocapture
+  browser:
+    needs: journal
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CHROMIUM: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install playwright==1.57.0
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          test -x "$CHROMIUM"
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 build --locked -p douno-studio
+      - name: Serial and parallel paired acceptance
+        working-directory: frontend/luma
+        run: |
+          mkdir -p validation
+          DOUNO_LUMA_PARALLEL_AV=0 python tests/native_session_smoke.py
+          cp validation/native-session-report.json validation/av-serial.json
+          DOUNO_LUMA_PARALLEL_AV=1 python tests/native_session_smoke.py
+          cp validation/native-session-report.json validation/av-parallel.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          a=json.loads(Path('validation/av-serial.json').read_text())
+          b=json.loads(Path('validation/av-parallel.json').read_text())
+          keys=('reference_rgb_sha256','av_pcm_sha256','av_rgb_sha256')
+          parity={k:a[k]==b[k] for k in keys}
+          assert all(parity.values()),parity
+          assert a['av_execution']['mode']=='serial' and b['av_execution']['mode']=='parallel'
+          result=dict(scope='logical browser RPC; one session per mode; warm samples descriptive, not physical or generalization certification',parity=parity,serial=a['av_execution'],parallel=b['av_execution'],warm_p50_speedup=a['av_execution']['warm_p50_ms']/max(b['av_execution']['warm_p50_ms'],1e-9),promoted=False)
+          Path('validation/av-paired.json').write_text(json.dumps(result,indent=2))
+          print(json.dumps(result),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr019-av-paired
+          path: frontend/luma/validation/
+  windows-av:
+    needs: journal
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      DOUNO_LUMA_PARALLEL_AV: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - name: Install media provider
+        shell: pwsh
+        run: |
+          choco install ffmpeg -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg installation failed' }
+          $bin = Get-ChildItem "$env:ProgramData/chocolatey/lib/ffmpeg/tools" -Filter ffmpeg.exe -Recurse | Select-Object -First 1
+          if (-not $bin) { throw 'FFmpeg executable unavailable' }
+          $probe = Join-Path $bin.DirectoryName 'ffprobe.exe'
+          if (-not (Test-Path $probe)) { throw 'ffprobe unavailable' }
+          "DOUNO_FFMPEG=$($bin.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DOUNO_FFPROBE=$probe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - run: cargo +1.85.0 test --locked -p douno-studio --test production luma_session_http_roundtrip -- --ignored --nocapture --test-threads=1
