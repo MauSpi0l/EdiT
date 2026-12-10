@@ -1,0 +1,69 @@
+"""R7 paired SAM2 decoder audit. Same raster, detections, context and masks
+policy, no shared embeddings/results between modes. Never promotes automatically."""
+import argparse,json,time,tempfile,hashlib
+from pathlib import Path
+import cv2 as cv
+import numpy as np
+from PIL import Image
+from mask_t10_bench import native,digest,OrtDetector,appearance,regional,sam_model,sha,ContextSafeProvider,expand
+from mask_davis_r3_bench import metrics
+from phase_evidence_r7 import phase
+
+def quantile(v):
+    return {f'p{p}':float(np.percentile(v,p)) for p in (50,95,99)} if v else {}
+def evaluate(a,root,name,det,model):
+    base=Path(a.root);paths=sorted((base/'JPEGImages'/'480p'/name).glob('*.jpg'))[:12]
+    if len(paths)!=12:raise ValueError('fixed excerpt missing '+name)
+    planes=[];rows=[];reports=[];hsh=hashlib.sha256()
+    for i,p in enumerate(paths):
+        hsh.update(p.read_bytes());im=cv.imread(str(p));h,w=im.shape[:2];scale=192/max(h,w);w,h=round(w*scale),round(h*scale)
+        rgb=cv.cvtColor(cv.resize(im,(w,h),interpolation=cv.INTER_AREA),cv.COLOR_BGR2RGB);key=digest(rgb)
+        raw=det.detect(rgb,key,threshold=.10);reports.append(raw)
+        rows.append(dict(frame=i,detections=[dict(v,appearance=appearance(rgb,v['bbox']),regions=regional(rgb,v['bbox'])) for v in raw['regions'] if v['class_id']==0]))
+        planes.append((dict(frame=i,analysis_raster_sha256=key,ranked_regions=[]),rgb))
+    source=hsh.hexdigest();outputs={1:[],4:[]};timing={1:[],4:[]};telemetry={1:[],4:[]};pair_times=[]
+    for rep,order in enumerate(((1,4),(4,1))):
+        pair={}
+        for mode in order:
+            provider=ContextSafeProvider(det,model,0,mode);stats=[];wall=[]
+            def masks(i,req):
+                t=time.perf_counter();v,s=provider.get(planes[i][1],req,rows[i]['detections'],reports[i]);wall.append((time.perf_counter()-t)*1000);stats.append(s);return v
+            r,_,ms=native(a.exe,source,planes,rows,masks,root,f'{name}-{rep}-{mode}',exact_reuse=True,exact_hold=True,association='partition_parallel')
+            outputs[mode].append(r);timing[mode].append(ms);pair[mode]=ms
+            telemetry[mode].append(dict(provider_wall_ms=wall,provider_quantiles_ms=quantile(wall),**{k:sum(s.get(k,0) for s in stats) for k in ('image_embeddings','decoder_calls','retry_calls','masked_calls','embedding_ms','multi_ms','retry_ms','masked_ms')},audit=r['audit']))
+        pair_times.append(dict(reference_ms=pair[1],candidate_ms=pair[4],speedup=pair[1]/pair[4]))
+    # Labels read only after both paired runs. Fixed identity mapped on first
+    # reference frame, excluded from evaluation; all subsequent misses count.
+    gt=[np.asarray(Image.open(base/'Annotations'/'480p'/name/(p.stem+'.png'))) for p in paths]
+    def score(item,g):
+        m=expand(item,w,h)
+        if m is None:m=np.zeros((h,w),np.uint8)
+        return metrics(g==1,cv.resize(m.astype(np.uint8),(g.shape[1],g.shape[0]),interpolation=cv.INTER_NEAREST).astype(bool),g!=255)
+    best=max(((score(x,gt[0])['j'],x['id']) for x in outputs[1][0]['frames'][0]['items'] if x['mask_runs'] is not None),default=(0,None),key=lambda z:(z[0],-z[1]))
+    track=best[1] if best[0]>=.10 else None
+    quality={}
+    for mode in (1,4):
+        q=[]
+        for r in outputs[mode]:
+            scores=[score(next((x for x in f['items'] if x['id']==track),None),g) for f,g in zip(r['frames'][1:],gt[1:])]
+            q.append(dict(**{k:float(np.mean([s[k] for s in scores])) for k in ('j','dice','boundary_f')},coverage=sum(s['j']>0 for s in scores)/len(scores)))
+        quality[str(mode)]=q
+    parity=all(r['frames']==outputs[1][0]['frames'] and r['measured']==outputs[1][0]['measured'] for mode in (1,4) for r in outputs[mode])
+    phase_rows=[phase(planes[i-1][1],planes[i][1]) for i in range(1,len(planes))]
+    gate=track is not None and parity and all(quality['4'][i][k]>=quality['1'][i][k]-1e-12 for i in range(2) for k in ('j','dice','boundary_f','coverage'))
+    return dict(scene=name,track=track,annotation_sha256=[hashlib.sha256(x.tobytes()).hexdigest() for x in gt],quality=quality,exact_native_parity=parity,quality_gate=gate,paired_wall_ms=pair_times,wall_quantiles_ms={str(k):quantile(v) for k,v in timing.items()},telemetry=telemetry,phase_evidence=phase_rows,scope='warm model; tracking+mask provider after detection; two paired runs; percentiles descriptive only')
+def main():
+    p=argparse.ArgumentParser()
+    for k in ('exe','root','model','sha','sam','sam-sha','output'):p.add_argument('--'+k,required=True)
+    a=p.parse_args();a.exe=str(Path(a.exe).resolve());assert sha(a.sam)==a.sam_sha
+    det=OrtDetector(a.model,a.sha,threads=2);model=sam_model(a.sam)
+    out=dict(cases=[],scope='fixed DAVIS excerpts, same thresholds; experimental batch=4 versus serial; no production promotion')
+    with tempfile.TemporaryDirectory() as td:
+        for name in ('dance-twirl','parkour','bmx-trees'):
+            out['cases'].append(evaluate(a,Path(td),name,det,model))
+            Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False));print(json.dumps(out['cases'][-1]),flush=True)
+    out['qualified']=all(c['quality_gate'] for c in out['cases'])
+    out['speed_gain']=all(np.median([p['speedup'] for p in c['paired_wall_ms']])>1 for c in out['cases'])
+    Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False));print(json.dumps(dict(qualified=out['qualified'],speed_gain=out['speed_gain'])))
+    if not out['qualified'] or not out['speed_gain']:raise SystemExit('experimental batch not qualified; retain serial default')
+if __name__=='__main__':main()
