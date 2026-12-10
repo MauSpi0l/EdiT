@@ -60,6 +60,24 @@ pub fn hash(path:&Path)->Result<String>{let mut f=File::open(path)?;let mut h=Sh
 pub fn key(v:&impl Serialize)->Result<String>{Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(v)?)))}
 fn parent(p:&Path)->&Path{p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new("."))}
 pub fn save_new(p:&Path,v:&impl Serialize)->Result<()> {let t=Temp::new(parent(p))?;let f=t.0.join("document");let mut w=File::create(&f)?;serde_json::to_writer_pretty(&mut w,v)?;w.sync_all()?;drop(w);fs::hard_link(f,p)?;Ok(())}
+/// Tracking R7: bounded buffering of the exact same pretty JSON format.
+ /// Preserve flush, durable file sync, temp cleanup and no-overwrite publication.
+pub fn save_new_buffered(p:&Path,v:&impl Serialize)->Result<()> {
+ let t=Temp::new(parent(p))?;let f=t.0.join("document");
+ let mut w=io::BufWriter::with_capacity(64*1024,File::create(&f)?);
+ serde_json::to_writer_pretty(&mut w,v)?;w.flush()?;w.get_ref().sync_all()?;drop(w);
+ fs::hard_link(f,p)?;Ok(())
+}
+#[cfg(test)]mod buffered_tracking_tests{use super::*;
+ #[test]fn exact_bytes_and_no_overwrite(){
+  let t=Temp::new(&env::temp_dir()).unwrap();let a=t.0.join("a.json");let b=t.0.join("b.json");
+  let v=json!({"frames":(0..1000).map(|i|json!({"id":i,"bbox":[0.1,0.2,0.3,0.4]})).collect::<Vec<_>>()});
+  save_new(&a,&v).unwrap();save_new_buffered(&b,&v).unwrap();
+  assert_eq!(fs::read(&a).unwrap(),fs::read(&b).unwrap());
+  assert!(save_new_buffered(&b,&json!({"overwrite":true})).is_err());
+  assert_eq!(fs::read(&a).unwrap(),fs::read(&b).unwrap());
+ }
+}
 fn resolve(base:&Path,p:&Path)->Result<PathBuf>{Ok(fs::canonicalize(base.join(p))?)}
 fn strpath(p:&Path)->Result<String>{p.to_str().map(str::to_owned).ok_or_else(||err("Non-Unicode path unsupported by Studio JSON"))}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
