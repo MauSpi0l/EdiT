@@ -29,10 +29,10 @@ impl ColorBridge{
  /// Bounded in-place conversion of straight RGB only. Alpha is untouched by caller.
  pub fn convert_frame(&self,pixels:&mut [[f32;3]])->bool{
   if pixels.len()>7680*4320 || pixels.iter().flatten().any(|v|!v.is_finite()){return false}
-  // Two passes keep destination unchanged if any transform fails.
-  if pixels.iter().any(|p|self.working_rgb(*p).and_then(|w|self.output_rgb(w)).is_none()){return false}
-  for p in pixels{*p=self.working_rgb(*p).and_then(|w|self.output_rgb(w)).expect("deterministic validated transform");}
-  true
+  // Stage one frame so failures do not partially mutate the destination.
+  let mut staged=Vec::new();if staged.try_reserve_exact(pixels.len()).is_err(){return false}
+  for &p in pixels.iter(){let Some(v)=self.working_rgb(p).and_then(|w|self.output_rgb(w)) else{return false};staged.push(v);}
+  pixels.copy_from_slice(&staged);true
  }
 }
 #[cfg(test)]mod tests{use super::*;
