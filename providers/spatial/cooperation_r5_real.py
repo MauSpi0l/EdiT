@@ -2,7 +2,7 @@
 One combined tracking/mask dispatch, one depth dispatch, no additional neural
 inference in the reference calculation. Labels opened only after review.
 """
-import argparse,hashlib,json,subprocess,tempfile,time
+import argparse,hashlib,json,subprocess,tempfile,time,sys
 from pathlib import Path
 import cv2 as cv
 import numpy as np
@@ -13,6 +13,31 @@ from trojan_dispatch_r4 import run,filehash
 from trojan_provider_contract import ORDER
 from trojan_evidence import evidence_key
 from small_regions import iou
+
+def paired_tracking(a,root,frames,hashes,ranks,w,h):
+    """Real model paired test. Two distinct real frames, repeated after a cut.
+    Same temporal input and thresholds in both modes; compare full native rows."""
+    b=root/'repeat-bundle';b.mkdir();order=[0,1,0,1]
+    raw=b''.join(frames[i] for i in order)
+    (b/'frames.rgb').write_bytes(raw)
+    (b/'manifest.json').write_text(json.dumps(dict(source_sha256=hashlib.sha256(raw).hexdigest(),width=w,height=h,raster_sha256=[hashes[i] for i in order],ranked_regions=[ranks[i] for i in order])))
+    script=Path(__file__).resolve().parents[1]/'tracking'/'timeline_track.py'
+    args=[sys.executable,str(script),'--exe',str(Path(a.exe).resolve()),'--bundle',str(b),'--model',str(Path(a.model).resolve()),'--sha',a.sha,'--sam',str(Path(a.sam).resolve()),'--sam-sha',a.sam_sha,'--association','partition_parallel','--provider','context_safe','--cuts','2']
+    reports={};times={}
+    for name in ('uncached','cached'):
+        p=root/(name+'.json');t=time.perf_counter()
+        subprocess.run(args+(['--no-measurement-cache'] if name=='uncached' else [])+['--output',str(p)],check=True,timeout=180)
+        times[name]=(time.perf_counter()-t)*1000;reports[name]=json.loads(p.read_text())
+    x,y=reports['uncached'],reports['cached'];ax=x['provider_audit']['measurement'];ay=y['provider_audit']['measurement']
+    assert x['frames']==y['frames'] and x['measured']==y['measured']
+    assert ax['detector_calls']==4 and ay['detector_calls']==2 and ay['exact_reuses']==2
+    assert ax['descriptor_sets']==2*ay['descriptor_sets'] and ay['descriptor_sets']>0
+    assert y['provider_audit']['explicit_cuts']==[2]
+    before={o['id'] for f in y['measured'][:2] for o in f['observations']}
+    after={o['id'] for f in y['measured'][2:] for o in f['observations']}
+    assert before and after and not before&after
+    assert all(x['anchor_frame']>=2 for f in y['frames'][2:] for x in f['items'] if x['mask_runs'] is not None)
+    return dict(exact_tracking_and_mask_parity=True,cut_identity_reset=True,uncached=ax,cached=ay,wall_ms=times,scope='same two real rasters repeated across explicit cut; exact reuse only; single paired wall timing')
 
 def main():
     p=argparse.ArgumentParser()
@@ -56,5 +81,6 @@ def main():
                 q=f['focus_rank']['primary'];score=iou(q['bbox'],gt) if q is not None else 0.
                 hits+=int(score>=.5);per.append(dict(frame=f['frame'],iou=score))
         result=dict(scene=scene,frames=4,sequence_executions=receipt['sequence_executions'],dispatch=receipt['dispatch'],native_mask_audit=m['audit'],native_depth_audit=d['audit'],composition_audit=r['audit'],full_reference_ms=full_ms,exact_frame_parity=True,primary_observed=r['focus_audit']['observed'],independent_target_top1_hits=hits,independent_target_eligible=eligible,per_frame=per,scope='four real frames; actual local recognition/masks/depth; rank ID 1 fixed before labels; no geometry or metric depth certification')
+        result['paired_tracking']=paired_tracking(a,root,frames,hashes,ranks,w,h)
         Path(a.output).write_text(json.dumps(result,indent=2,allow_nan=False));print(json.dumps(result),flush=True)
 if __name__=='__main__':main()
