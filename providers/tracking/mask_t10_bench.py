@@ -34,6 +34,27 @@ def native(exe,identity,planes,rows,provider,root,tag,exact_reuse=False,exact_ho
             child.kill();raise
     r=json.loads(o.read_text());assert r['source_sha256']==identity and not r['applied'] and r['audit']['provider_calls']==len(seen)
     return r,seen,(time.perf_counter()-t)*1000
+def requested_candidates(rgb,req,detections,semantic,det,model,class_id):
+    """Bounded R19/R21 connector: one embedding and at most one masked
+    detector evaluation for explicitly requested measurement indices.
+    Returned masks retain exact detector indices and original R21 gates.
+    """
+    from semantic_masks_r19 import gather,choose,verify_masked
+    from consolidated_r21 import partition
+    indices=[v['detection_index'] for v in req]
+    if not 1<=len(indices)<=8 or len(set(indices))!=len(indices) or any(not 0<=j<len(detections) or detections[j]['class_id']!=class_id for j in indices):raise ValueError('invalid requested prompt binding')
+    prompts=[detections[j] for j in indices]
+    raw,stats=gather(rgb,{'regions':prompts},model,'lazy',max_prompts=len(prompts))
+    candidates,_=choose(raw,semantic,class_id)
+    evidence,stats['masked_ms']=verify_masked(rgb,candidates,det,class_id)
+    accepted,_=partition(candidates,'balanced',evidence);stats['masked_calls']=int(bool(candidates))
+    result=[]
+    for q in accepted:
+        j=indices[q['prompt']];m=np.ascontiguousarray(q['mask'],dtype=np.uint8)
+        result.append((dict(detection_index=j,mask_sha256=digest(m)),m))
+    stats['accepted']=len(result)
+    return result,stats
+
 def expand(item,w,h):
     if item is None or item['mask_runs'] is None:return None
     m=np.zeros(w*h,np.uint8)
