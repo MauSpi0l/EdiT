@@ -425,7 +425,24 @@ pub fn run_t08(q:&m::Request)->Result<Report,String>{
  Ok(Report{source_sha256:q.source_sha256.clone(),profiles,baseline_ms,applied:false,scope:"T08 capacity, track-centric assignment, endpoint-anchored measurement recovery and explicit estimates; profile audit ms includes own online pass"})
 }
 /// Production candidate route: compute only explicitly requested shelves.
+
+/// R5 executes only the two required association policies. The full audit
+/// remains independent; its measured partition output is the parity oracle.
+fn run_partition_selected(q:&m::Request)->Result<Report,String>{
+ let start=Instant::now();
+ let (base,ms)=baseline_policy(q,m::Policy::HistoryLocal)?;
+ let mut primary=anchored(q,&base);primary.audit.ms+=ms;
+ let (base,ms)=baseline_policy(q,m::Policy::Cooperate)?;
+ let mut reference=anchored(q,&base);reference.audit.ms+=ms;
+ verify(q,&primary)?;verify(q,&reference)?;
+ let spatial=spatial_panel(q,&primary,&reference);
+ let witness=witness_panel(q,&spatial,&reference);
+ let mut partition=partition_panel(q,&witness,&reference);
+ verify(q,&partition)?;partition.audit.ms=elapsed(start);
+ Ok(Report{source_sha256:q.source_sha256.clone(),profiles:BTreeMap::from([("partition_panel",partition)]),baseline_ms:0.,applied:false,scope:"R5 selected R4 partition; two association policies only; no automatic promotion"})
+}
 pub fn run_selected(q:&m::Request,mode:&str)->Result<Report,String>{
+ if mode=="partition_panel"{return run_partition_selected(q)}
  if mode=="history"||mode=="t08"{
  let policy=if mode=="history"{m::Policy::HistoryLocal}else{m::Policy::Cooperate};
  let(base,ms)=baseline_policy(q,policy)?;let mut p=anchored(q,&base);p.audit.ms+=ms;verify(q,&p)?;
@@ -485,6 +502,13 @@ fn req(ds:Vec<Vec<m::Detection>>)->m::Request{m::Request{source_sha256:"a".repea
  let p=partition_panel(&q,&primary,&reference);verify(&q,&p).unwrap();assert_eq!(p.audit.recovered,1);assert!(p.frames.iter().all(|r|r.observations[0].id==2));
  let mut split=reference.clone();split.frames[4].observations[0].id=10;
  assert_eq!(partition_panel(&q,&primary,&split).audit.recovered,0);
+}
+#[test]fn partition_selected_exact_frame_parity(){
+ let mut q=req((0..16).map(|i|vec![d(0.1+i as f64*0.01,if i==3{0.3}else{0.9}),d(0.6-i as f64*0.005,0.9)]).collect());
+ q.frames[8].cut=true;
+ let a=run_editor_association_audit(&q).unwrap();let b=run_selected(&q,"partition_panel").unwrap();
+ assert_eq!(b.profiles.len(),1);
+ assert_eq!(serde_json::to_value(&a.profiles["partition_panel"].frames).unwrap(),serde_json::to_value(&b.profiles["partition_panel"].frames).unwrap());
 }
 #[test]fn mutual_rejects_ties(){assert!(mutual(&[(0,0,0.8),(0,1,0.79)],1,2,0.08).0.is_empty())}
 }
