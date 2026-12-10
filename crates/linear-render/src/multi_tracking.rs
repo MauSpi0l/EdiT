@@ -34,9 +34,9 @@ fn area(b:Box4)->f64{b[2]*b[3]}
 /// A partial observation must be contained in the predicted full extent;
 /// a separate confident detection must explain the missing side. The
 /// hypothesis never changes the reported measured box.
-fn partial_extent(t:&Track,d:&Detection,f:u64,j:usize,ds:&[Detection])->Option<(Box4,f64,f64)>{
+fn partial_extent(t:&Track,d:&Detection,f:u64,j:usize,ds:&[Detection],p:Box4)->Option<(Box4,f64,f64)>{
  if t.hits<2||t.class_id!=d.class_id||f-t.last>2{return None}
- let p=predict(t,f);if !valid(p){return None}let b=d.bbox;let ip=intersect(p,b)?;
+ if !valid(p){return None}let b=d.bbox;let ip=intersect(p,b)?;
  let visible=area(b)/area(p);if !(0.15..=0.75).contains(&visible)||area(ip)/area(b)<0.85{return None}
  let support=t.anchor.as_ref().zip(d.appearance.as_ref()).map(|(a,b)|sim(a,b))?;
  if support<0.60{return None}
@@ -65,11 +65,11 @@ fn union_area(rs:&[Box4])->f64{
 fn regional_support(t:&Track,d:&Detection,p:Box4)->Option<f64>{
  let global=t.anchor.as_ref().zip(d.appearance.as_ref()).map(|(a,b)|sim(a,b));
  let (Some(regions),Some(hist))=(&t.regions,&d.appearance)else{return global};
- let mut weights=vec![];let mut total=0.;
+ let mut weights=[0.;4];let mut total=0.;
  for j in 0..4{let q=[p[0]+(j%2)as f64*p[2]/2.,p[1]+(j/2)as f64*p[3]/2.,p[2]/2.,p[3]/2.];
- let w=intersect(q,d.bbox).map_or(0.,area);total+=w;weights.push(w)}
+ let w=intersect(q,d.bbox).map_or(0.,area);total+=w;weights[j]=w}
  if total<=0.{return global}
- let mut expected=vec![0.;64];for(j,w)in weights.into_iter().enumerate(){for(k,v)in expected.iter_mut().enumerate(){*v+=regions[j][k]*w/total}}
+ let mut expected=[0.;64];for(j,w)in weights.into_iter().enumerate(){for(k,v)in expected.iter_mut().enumerate(){*v+=regions[j][k]*w/total}}
  Some(global.unwrap_or(0.).max(sim(&expected,hist)))
 }
 fn direction(p:Box4,b:Box4)->&'static str{
@@ -77,10 +77,10 @@ fn direction(p:Box4,b:Box4)->&'static str{
  match (if dx>0.10{-1}else if dx< -0.10{1}else{0},if dy>0.10{-1}else if dy< -0.10{1}else{0}){
  (-1,-1)=>"upper_left",(1,-1)=>"upper_right",(-1,1)=>"lower_left",(1,1)=>"lower_right",(-1,0)=>"left",(1,0)=>"right",(0,-1)=>"top",(0,1)=>"bottom",_=>"central"}
 }
-fn multi_extent(t:&Track,d:&Detection,f:u64,j:usize,ds:&[Detection])->Option<(Box4,f64,f64)>{
- if let Some(h)=partial_extent(t,d,f,j,ds){return Some(h)}
+fn multi_extent(t:&Track,d:&Detection,f:u64,j:usize,ds:&[Detection],p:Box4)->Option<(Box4,f64,f64)>{
+ if let Some(h)=partial_extent(t,d,f,j,ds,p){return Some(h)}
  if t.hits<2||t.class_id!=d.class_id||f-t.last>2{return None}
- let p=predict(t,f);if !valid(p){return None}let b=d.bbox;let ip=intersect(p,b)?;
+ if !valid(p){return None}let b=d.bbox;let ip=intersect(p,b)?;
  let visible=area(b)/area(p);if !(0.12..=0.75).contains(&visible)||area(ip)/area(b)<0.85{return None}
  let support=regional_support(t,d,p)?;if support<0.65{return None}
  let x0=(b[0]-p[0]).abs()/p[2];let x1=(b[0]+b[2]-p[0]-p[2]).abs()/p[2];
@@ -93,15 +93,15 @@ fn multi_extent(t:&Track,d:&Detection,f:u64,j:usize,ds:&[Detection])->Option<(Bo
  let explain=(union_area(&covers)-union_area(&visible_covers)).max(0.)/(area(p)-area(ip)).max(1e-12);
  if explain<0.65{return None}Some((p,visible,0.20+0.20*(1.-support)+0.12*(1.-explain.min(1.))))
 }
-fn cost(t:&Track,d:&Detection,f:u64,weak:bool,geometry:bool)->f64{
+fn cost(t:&Track,d:&Detection,f:u64,weak:bool,geometry:bool,p:Box4)->f64{
  if t.class_id!=d.class_id{return BAD}
- let p=predict(t,f);let a=center(p);let b=center(d.bbox);let dt=(f-t.last)as f64;
+ let a=center(p);let b=center(d.bbox);let dt=(f-t.last)as f64;
  let radius=(p[2].hypot(p[3])*(0.7+0.25*dt.min(8.))).max(0.025);
  let dist=(a[0]-b[0]).hypot(a[1]-b[1])/radius;
  let area=(d.bbox[2]*d.bbox[3]/(p[2]*p[3])).ln().abs();
  if dist>1.||area>1.2{return BAD}
  let overlap=iou(p,d.bbox);
- let appearance=if geometry{None}else{t.anchor.as_ref().zip(d.appearance.as_ref()).map(|(a,b)|0.7*sim(a,b)+0.3*t.learned.as_ref().map_or(sim(a,b),|l|sim(l,b)))};
+ let appearance=if geometry{None}else{t.anchor.as_ref().zip(d.appearance.as_ref()).map(|(a,b)|{let anchor=sim(a,b);0.7*anchor+0.3*t.learned.as_ref().map_or_else(||anchor,|l|sim(l,b))})};
  if appearance.is_some_and(|s|s<0.35){return BAD}
  if weak&&(t.hits<2||overlap<0.1&&appearance.unwrap_or(0.)<0.8){return BAD}
  let v=if let Some(s)=appearance{0.38*(1.-overlap)+0.28*dist+0.30*(1.-s)+0.04*area}else{0.62*(1.-overlap)+0.32*dist+0.06*area};
@@ -112,7 +112,8 @@ fn cost(t:&Track,d:&Detection,f:u64,weak:bool,geometry:bool)->f64{
 pub(crate) fn assign(a:&[Vec<f64>])->Vec<usize>{
  let n=a.len();if n==0{return vec![]}let m=a[0].len();
  let(mut u,mut v,mut p,mut way)=(vec![0.;n+1],vec![0.;m+1],vec![0usize;m+1],vec![0usize;m+1]);
- for i in 1..=n{p[0]=i;let mut j0=0;let mut minv=vec![f64::INFINITY;m+1];let mut used=vec![false;m+1];
+ let mut minv=vec![f64::INFINITY;m+1];let mut used=vec![false;m+1];
+ for i in 1..=n{p[0]=i;let mut j0=0;minv.fill(f64::INFINITY);used.fill(false);
  loop{used[j0]=true;let i0=p[j0];let mut delta=f64::INFINITY;let mut j1=0;
  for j in 1..=m{if !used[j]{let cur=a[i0-1][j-1]-u[i0]-v[j];if cur<minv[j]{minv[j]=cur;way[j]=j0}if minv[j]<delta{delta=minv[j];j1=j}}}
  for j in 0..=m{if used[j]{u[p[j]]+=delta;v[j]-=delta}else{minv[j]-=delta}}
@@ -200,11 +201,11 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  let ti:Vec<_>=(0..tracks.len()).filter(|i|!matched[*i]&&(!cooperative||!weak||f.frame-tracks[*i].last==1)&&(shelf==0||if shelf==1{f.frame-tracks[*i].last==1}else{f.frame-tracks[*i].last>1})).collect();
  let di:Vec<_>=f.detections.iter().enumerate().filter(|(j,d)|!used[*j]&&!blocked[*j]&&if weak{d.confidence>=0.10&&d.confidence<0.50}else{d.confidence>=0.50}).map(|(j,_)|j).collect();
  let mut matrix=vec![];let mut hypotheses=vec![];
- for &i in &ti{let mut row=vec![];let mut hs=vec![];for &j in &di{let t=&tracks[i];let d=&f.detections[j];let mut c=cost(t,d,f.frame,weak,req.geometry_only);
+ for &i in &ti{let mut row=Vec::with_capacity(di.len()+ti.len());let mut hs=Vec::with_capacity(di.len());let t=&tracks[i];let prediction=predict(t,f.frame);for &j in &di{let d=&f.detections[j];let mut c=cost(t,d,f.frame,weak,req.geometry_only,prediction);
  // Strong overlap in measured or predicted coordinates is a second
  // geometric shelf, not a new measurement. Retain class/appearance gates.
  if cooperative&&(!protected||c>=UNMATCHED)&&t.class_id==d.class_id&&!f.flow_supported{
- let gap=f.frame-t.last;let p=predict(t,f.frame);let a=iou(p,d.bbox);let b=iou(t.b,d.bbox);
+ let gap=f.frame-t.last;let a=iou(prediction,d.bbox);let b=iou(t.b,d.bbox);
  let visual=t.anchor.as_ref().zip(d.appearance.as_ref()).map(|(x,y)|sim(x,y));
  if !visual.is_some_and(|v|v<0.55)&&(!weak||gap==1&&t.hits>=2){
  let ov=a.max(b*if gap<=2{0.95}else{0.80});
@@ -212,7 +213,7 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  if v<UNMATCHED{c=c.min(v)}}
  }}
 
- let h=if !f.flow_supported&&!req.geometry_only&&req.multidirectional{multi_extent(&tracks[i],&f.detections[j],f.frame,j,&f.detections)}else if !f.flow_supported&&req.directional&&!req.geometry_only{partial_extent(&tracks[i],&f.detections[j],f.frame,j,&f.detections)}else{None};
+ let h=if f.flow_supported||req.geometry_only||d.appearance.is_none(){None}else if req.multidirectional&&(t.anchor.is_some()||t.regions.is_some()){multi_extent(t,d,f.frame,j,&f.detections,prediction)}else if req.directional&&t.anchor.is_some(){partial_extent(t,d,f.frame,j,&f.detections,prediction)}else{None};
  let c=if let Some((_,_,v))=h{c.min(v)}else{c};
  // Observation-direction evidence only when displacement is resolved.
  // Do not veto a turn; add bounded cost for a contrary direction.
