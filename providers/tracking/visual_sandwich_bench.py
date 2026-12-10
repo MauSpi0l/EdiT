@@ -44,7 +44,7 @@ def observations(det,rgb,tiles=False,base=None,cache=None):
     for d in kept[:32]:
         key=tuple(d['bbox'])
         if key not in cache:cache[key]=dict(appearance=appearance(rgb,d['bbox']),regions=regional(rgb,d['bbox']),spatial=describe(rgb,d['bbox']))
-        rows.append(dict(bbox=d['bbox'],class_id=0,confidence=d['confidence'],**cache[key]))
+        rows.append(dict(bbox=d['bbox'],class_id=0,confidence=d['confidence'],source=d['source'],**cache[key]))
     return rows,audit
 
 def anchor_preserving_tiles(global_rows,multi_rows):
@@ -75,13 +75,92 @@ def anchor_preserving_tiles(global_rows,multi_rows):
         rows.append(dict(g,detections=ds))
     return rows,audit
 
+def pair_iou(a,b):
+    """Vectorized pairwise normalized xywh IoU; empty matrices supported."""
+    a=np.asarray(a,dtype=np.float64).reshape(-1,4);b=np.asarray(b,dtype=np.float64).reshape(-1,4)
+    size=np.maximum(0.,np.minimum(a[:,None,:2]+a[:,None,2:],b[None,:,:2]+b[None,:,2:])-np.maximum(a[:,None,:2],b[None,:,:2]))
+    inter=np.prod(size,axis=2)
+    union=np.prod(a[:,2:],axis=1)[:,None]+np.prod(b[:,2:],axis=1)[None,:]-inter
+    return inter/np.maximum(union,1e-12)
+
+def reciprocal_witnesses(a,b,shift):
+    """Each detection may support only one neighbor in either direction."""
+    aa=np.array([d['bbox'] for d in a],dtype=float).reshape(-1,4)
+    bb=np.array([d['bbox'] for d in b],dtype=float).reshape(-1,4)
+    aa[:,:2]+=np.asarray(shift)
+    scores=pair_iou(aa,bb)
+    for i,d in enumerate(a):
+        for j,e in enumerate(b):
+            if d['class_id']!=e['class_id'] or min(d['confidence'],e['confidence'])<.35:scores[i,j]=0.
+    result={}
+    for i,row in enumerate(scores):
+        if not row.size:continue
+        j=int(np.argmax(row));v=row[j]
+        if v<.50 or int(np.argmax(scores[:,j]))!=i:continue
+        second_row=max(np.delete(row,j),default=0.)
+        second_col=max(np.delete(scores[:,j],i),default=0.)
+        if v-max(second_row,second_col)<.08:continue
+        result[i]=(j,float(v))
+    return result
+
+def verified_tiles_r5(global_rows,multi_rows):
+    """Preserve measured global anchors; add regional candidates only with
+    reciprocal temporal witnesses. Duplicate, ambiguity and cap reasons explicit.
+    All comparisons before GT. The R4 route remains the independent baseline.
+    """
+    if len(global_rows)!=len(multi_rows):raise ValueError('row count')
+    audit=dict(kept_global=0,added=0,duplicate=0,temporal_unresolved=0,overlap_unresolved=0,cap=0,nonregional=0,low_confidence=0,decisions=[])
+    witnesses={}
+    for i in range(len(multi_rows)-1):
+        a,b=multi_rows[i],multi_rows[i+1]
+        if b['frame']!=a['frame']+1 or b.get('cut'):continue
+        pairs=reciprocal_witnesses(a['detections'],b['detections'],b.get('camera_shift') or [0.,0.])
+        for j,(k,score) in pairs.items():
+            witnesses[i,j,1]=(k,score);witnesses[i+1,k,-1]=(j,score)
+    rows=[]
+    for i,(g,m) in enumerate(zip(global_rows,multi_rows)):
+        if g['frame']!=m['frame']:raise ValueError('frame mismatch')
+        ds=list(g['detections']);audit['kept_global']+=len(ds)
+        for j,d in enumerate(m['detections']):
+            reason=None;proof=[]
+            if d.get('source')!='tile':reason='nonregional'
+            elif d['confidence']<.35:reason='low_confidence'
+            else:
+                overlap=max((iou(d['bbox'],v['bbox']) for v in ds if v['class_id']==d['class_id']),default=0.)
+                directions=[k for k in (-1,1) if 0<=i+k<len(multi_rows) and not multi_rows[max(i,i+k)].get('cut') and abs(multi_rows[i+k]['frame']-m['frame'])==1]
+                proof=[dict(direction=k,index=witnesses[i,j,k][0],iou=witnesses[i,j,k][1]) for k in directions if (i,j,k) in witnesses]
+                if overlap>=.55:reason='duplicate'
+                elif not directions or len(proof)!=len(directions):reason='temporal_unresolved'
+                elif overlap>=.35 and (len(proof)<2 or min(v['iou'] for v in proof)<.65):reason='overlap_unresolved'
+                elif len(ds)>=32:reason='cap'
+                else:reason='added';ds.append(d)
+            audit[reason]+=1
+            # Log every regional candidate; duplicates need an observed overlap.
+            if reason!='nonregional':
+                audit['decisions'].append(dict(frame=m['frame'],candidate=j,reason=reason,witnesses=proof,max_overlap=overlap if reason!='low_confidence' else None))
+        assert ds[:len(g['detections'])]==g['detections']
+        rows.append(dict(g,detections=ds))
+    return rows,audit
+
+def r5_selftest():
+    def d(x,source='tile'):return dict(bbox=[x,.2,.1,.2],class_id=0,confidence=.9,source=source)
+    g=[dict(frame=i,detections=[d(.1,'global')]) for i in range(1,4)]
+    m=[dict(frame=i,detections=[d(.1),d(.6+i*.005)]) for i in range(1,4)]
+    r,a=verified_tiles_r5(g,m)
+    assert a['duplicate']==3 and a['added']==3 and all(len(f['detections'])==2 for f in r)
+    m[1]['detections'].append(d(.61))
+    r,a=verified_tiles_r5(g,m)
+    assert a['temporal_unresolved']>0 and a['added']==0
+    m[1]['cut']=True
+    assert not reciprocal_witnesses([d(.6)],[d(.6),d(.6)],[0.,0.])
+
 def raw(rows):
     return dict(frames=[dict(frame=r['frame'],observations=[dict(id=j+1,bbox=d['bbox'],confidence=d['confidence']) for j,d in enumerate(r['detections'])]) for r in rows])
 
 def run_native(exe,identity,rows,root,tag):
     q=root/(tag+'.json');o=root/(tag+'-out.json')
     q.write_text(json.dumps(dict(source_sha256=identity,frames=rows,directional=True,multidirectional=True),allow_nan=False))
-    call(exe,'multi-track-editor-audit',[q,o])
+    call(exe,'multi-track-sandwich',[q,o,'history'])
     return json.loads(o.read_text())['profiles']['history']
 
 def mask_profile(report,w,h):
@@ -142,10 +221,12 @@ def run_sequence(a,seq,det,model,root):
         aud.append(dict(frame=frame,global_=z0,multiscale=z1,camera=cam_audit))
         prev=gray;prev_boxes=[d['bbox'] for d in ds1]
     identity=source_hash.hexdigest();det_ms=(time.perf_counter()-t)*1000
-    adaptive_rows,adaptive_audit=anchor_preserving_tiles(rows0,rows1)
+    t=time.perf_counter();adaptive_rows,adaptive_audit=anchor_preserving_tiles(rows0,rows1);adaptive_audit['filter_ms']=(time.perf_counter()-t)*1000
+    t=time.perf_counter();verified_rows,verified_audit=verified_tiles_r5(rows0,rows1);verified_audit['filter_ms']=(time.perf_counter()-t)*1000
     profiles={};profiles['global_history']=run_native(a.exe,identity,rows0,root,'global')
     profiles['multiscale_history']=run_native(a.exe,identity,rows1,root,'multi')
     profiles['adaptive_tiles_history']=run_native(a.exe,identity,adaptive_rows,root,'adaptive-tiles')
+    profiles['verified_tiles_r5']=run_native(a.exe,identity,verified_rows,root,'verified-tiles')
     t=time.perf_counter();profiles['adaptive_tiles_r4']=associate(adaptive_rows,True,True,spatial=True,staged=True);profiles['adaptive_tiles_r4']['wall_ms']=(time.perf_counter()-t)*1000
     for rich,sparse,tag in [(False,False,'observation'),(True,False,'multidimensional'),(True,True,'sparse')]:
         t=time.perf_counter();profiles[tag]=associate(rows1,rich,sparse);profiles[tag]['wall_ms']=(time.perf_counter()-t)*1000
@@ -184,7 +265,7 @@ def run_sequence(a,seq,det,model,root):
     public,public_audit=prepare(seq/'det'/'det.txt',w,h,first+count-1)
     public=[dict(r,frame=i+1) for i,r in enumerate(public[first-1:first-1+count])]
     profiles['public_history']=run_native(a.exe,identity,public,root,'public')
-    profiles['raw_global']=raw(rows0);profiles['raw_multiscale']=raw(rows1);profiles['raw_adaptive']=raw(adaptive_rows);profiles['raw_public']=raw(public)
+    profiles['raw_global']=raw(rows0);profiles['raw_multiscale']=raw(rows1);profiles['raw_adaptive']=raw(adaptive_rows);profiles['raw_verified_r5']=raw(verified_rows);profiles['raw_public']=raw(public)
     name=seq.name;gtroot=root/'gt';predroot=root/'pred';gtdir=gtroot/name/'gt';gtdir.mkdir(parents=True)
     gt=seq/'gt'/'gt.txt';lines=[]
     for line in gt.read_text().splitlines():
@@ -208,12 +289,12 @@ def run_sequence(a,seq,det,model,root):
         metrics[tag]=dict(native_eval(a.exe,data,root,tag),continuity=continuity(data),audit=p.get('audit',{}),wall_ms=p.get('wall_ms',p.get('audit',{}).get('ms')))
     assert all(v['trackeval_parity'] for v in metrics.values())
     evaluation=summarize(metrics,'multiscale_history')
-    return dict(first=first,frames=count,excerpt_audit=excerpt_audit,source_sha256=identity,gt_sha256=sha(gt),metrics=metrics,custom_evaluation=evaluation,capacity=caps,discrepancies=discrepancies,detection_audit=aud,adaptive_tiles_audit=adaptive_audit,public_audit=public_audit,combined_detector_wall_ms=det_ms,mask_wall_ms=mask_ms,mask_audit=mask_audit,native_mask_audit=cooperative['audit'],sparse_frame_parity=sparse_exact,mask_pixel_ground_truth=False)
+    return dict(first=first,frames=count,excerpt_audit=excerpt_audit,source_sha256=identity,gt_sha256=sha(gt),metrics=metrics,custom_evaluation=evaluation,capacity=caps,discrepancies=discrepancies,detection_audit=aud,adaptive_tiles_audit=adaptive_audit,verified_tiles_audit=verified_audit,public_audit=public_audit,combined_detector_wall_ms=det_ms,mask_wall_ms=mask_ms,mask_audit=mask_audit,native_mask_audit=cooperative['audit'],sparse_frame_parity=sparse_exact,mask_pixel_ground_truth=False)
 
 def main():
     p=argparse.ArgumentParser()
     for k in ('exe','root','model','sha','sam','sam-sha','output'):p.add_argument('--'+k,required=True)
-    a=p.parse_args();a.exe=str(Path(a.exe).resolve());selftest()
+    a=p.parse_args();a.exe=str(Path(a.exe).resolve());selftest();r5_selftest()
     det=OrtDetector(a.model,a.sha,threads=2)
     if sha(a.sam)!=a.sam_sha:raise ValueError('SAM checkpoint identity')
     model=sam_model(a.sam);out=dict(scope='MOT17 frames 241 through min(264, seqLength), box GT only; SAM2 cooperative mask-derived boxes, not mask GT; research-only; no gate promotion',sequences={})
@@ -221,5 +302,5 @@ def main():
         for name in ('MOT17-04-FRCNN','MOT17-09-FRCNN'):
             root=Path(td)/name;root.mkdir();out['sequences'][name]=run_sequence(a,Path(a.root)/name,det,model,root)
             Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False))
-            print(json.dumps(dict(sequence=name,capacity=out['sequences'][name]['capacity'],adaptive_tiles_audit=out['sequences'][name]['adaptive_tiles_audit'],metrics={k:{m:v[m] for m in ('hota','idf1','deta','assa','wall_ms','audit')} for k,v in out['sequences'][name]['metrics'].items()})))
+            print(json.dumps(dict(sequence=name,capacity=out['sequences'][name]['capacity'],adaptive_tiles_audit=out['sequences'][name]['adaptive_tiles_audit'],verified_tiles_audit={k:v for k,v in out['sequences'][name]['verified_tiles_audit'].items() if k!='decisions'},metrics={k:{m:v[m] for m in ('hota','idf1','deta','assa','wall_ms','audit')} for k,v in out['sequences'][name]['metrics'].items()})))
 if __name__=='__main__':main()
