@@ -80,16 +80,17 @@ def disagreement(primary,reference):
     b=describe(right.keys()-left.keys(),right,left_frame,reverse,mapping)
     return dict(shared=len(shared),primary_only=len(a),reference_only=len(b),primary_split=sum(len(x)>1 for x in mapping.values()),reference_split=sum(len(x)>1 for x in reverse.values()),primary_examples=a[:20],reference_examples=b[:20])
 def selected_parity(exe,q,root,reference):
-    samples=[];wall=[]
+    samples={'serial':[],'parallel':[]};wall={'serial':[],'parallel':[]}
+    modes={'serial':'partition_panel','parallel':'partition_parallel'}
     for i in range(3):
-        out=root/f'selected-{i}.json';t=time.perf_counter()
-        p=call(exe,'multi-track-sandwich',[q,out,'partition_panel'])
-        wall.append((time.perf_counter()-t)*1000)
-        j=json.loads(out.read_text());assert list(j['profiles'])==['partition_panel']
-        assert j['profiles']['partition_panel']['frames']==reference['frames'],'selected R5 changed certified R4 frames'
-        samples.append(json.loads(p.stdout)['total_compute_ms'])
-    return dict(frame_parity=True,compute_ms_median=statistics.median(samples),compute_ms_samples=samples,process_wall_ms_median=statistics.median(wall))
-
+        for tag in (('serial','parallel') if i%2==0 else ('parallel','serial')):
+            out=root/f'selected-{tag}-{i}.json';t=time.perf_counter()
+            p=call(exe,'multi-track-sandwich',[q,out,modes[tag]])
+            wall[tag].append((time.perf_counter()-t)*1000)
+            j=json.loads(out.read_text());assert list(j['profiles'])==['partition_panel']
+            assert j['profiles']['partition_panel']['frames']==reference['frames'],'selected R6 changed certified R4 frames'
+            samples[tag].append(json.loads(p.stdout)['total_compute_ms'])
+    return dict(frame_parity=True,compute_ms_median=statistics.median(samples['serial']),compute_ms_samples=samples['serial'],process_wall_ms_median=statistics.median(wall['serial']),parallel_frame_parity=True,parallel_compute_ms_median=statistics.median(samples['parallel']),parallel_compute_ms_samples=samples['parallel'],parallel_process_wall_ms_median=statistics.median(wall['parallel']))
 def stress(exe):
     # 600 frames x 32 distinct observed boxes, deterministic stress, not MOT quality.
     rows=[]
