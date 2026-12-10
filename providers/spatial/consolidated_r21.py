@@ -66,7 +66,7 @@ def recover_raw(candidates,alternatives,model):
     b=[dict(q,review_reason='superseded_alternative' if q['prompt'] in by else 'unconfirmed') for q in b]
     return a,b
 
-def process(rgb,native,classic,nano=None,tiny=None,intent=None,sam=None,policy='editorial',mask_scope='all',positive_model=None,high=None):
+def process(rgb,native,classic,nano=None,tiny=None,intent=None,sam=None,policy='editorial',mask_scope='all',positive_model=None,high=None,decoder_batch=1):
     if policy not in POLICIES or mask_scope not in ('primary','all'):raise ValueError('policy or scope')
     target=(intent or {}).get('class_id')
     if policy!='editorial' and (type(target)!=int or not 0<=target<80 or sam is None or nano is None):raise ValueError('conditioned masks require explicit class, Nano and SAM')
@@ -85,7 +85,7 @@ def process(rgb,native,classic,nano=None,tiny=None,intent=None,sam=None,policy='
         candidates,stats=collect(rgb,high,q,detections,nano,sam,target,high_mode=positive_model['route']=='high',union_mode=positive_model['profile'] in ('union','all'),alternatives=alts)
         accepted,review=recover_raw(candidates,alts,positive_model) if alts is not None else classify(candidates,positive_model,positive_model['threshold'])
     else:
-        rows,stats=gather(rgb,q,sam,'lazy')
+        rows,stats=gather(rgb,q,sam,'lazy',decoder_batch=decoder_batch)
         candidates,_=choose(rows,detections,target)
         masked=None;stats['masked_ms']=0.;stats['masked_calls']=0
         if policy=='balanced' or (policy=='adaptive' and any(.20<=p['semantic_score']<.70 for p in candidates)):
