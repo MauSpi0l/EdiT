@@ -37,8 +37,17 @@ impl Pose{
 #[derive(Clone,Debug,Serialize)]pub struct Plane{pub normal_camera:V,pub distance_camera_m:f64,pub normal_world:Option<V>,pub distance_world_m:Option<f64>,pub centroid_camera_m:V,pub centroid_world_m:Option<V>,pub samples:usize,pub fit_inliers:usize,pub validation_samples:usize,pub validation_rmse_relative:f64,pub validation_p90_relative:f64,pub validation_rmse_m:f64,pub support_condition:f64}
 #[derive(Serialize)]pub struct Object{pub id:u64,pub state:&'static str,pub plane:Option<Plane>}
 #[derive(Serialize)]pub struct Placement{pub id:u64,pub anchor_frame:u64,pub state:&'static str,pub corners_px:Option<[[f64;2];4]>,pub normal_delta_deg:Option<f64>,pub plane_delta_m:Option<f64>}
-#[derive(Serialize)]pub struct Frame{pub frame:u64,pub raster_sha256:String,pub metric_z_sha256:Option<String>,pub objects:Vec<Object>,pub placement:Option<Placement>}
-#[derive(Default,Serialize)]pub struct Audit{pub attempted:usize,pub accepted:usize,pub rejected:usize,pub missing_maps:usize,pub placement_accepted:usize,pub placement_rejected:usize,pub sampled_pixels:usize,pub elapsed_ms:f64}
+#[derive(Serialize)]pub struct PlaneRelation{pub a:u64,pub b:u64,pub visible_centroid_distance_m:f64,pub unoriented_normal_angle_deg:f64,pub parallel_plane_separation_m:Option<f64>}
+fn plane_relation(a:&Object,b:&Object)->Option<PlaneRelation>{
+ let(x,y)=(a.plane.as_ref()?,b.plane.as_ref()?);
+ let cosine=dot(x.normal_camera,y.normal_camera).clamp(-1.,1.);let angle=cosine.abs().acos().to_degrees();
+ // A unique distance between planes exists only when parallel. For
+ // near-parallel planes use no scalar separation; retain centroid distance.
+ let separation=if angle<=1e-5{Some((x.distance_camera_m-if cosine<0.{-y.distance_camera_m}else{y.distance_camera_m}).abs())}else{None};
+ Some(PlaneRelation{a:a.id,b:b.id,visible_centroid_distance_m:norm(sub(x.centroid_camera_m,y.centroid_camera_m)),unoriented_normal_angle_deg:angle,parallel_plane_separation_m:separation})
+}
+#[derive(Serialize)]pub struct Frame{pub frame:u64,pub raster_sha256:String,pub metric_z_sha256:Option<String>,pub objects:Vec<Object>,pub relations:Vec<PlaneRelation>,pub placement:Option<Placement>}
+#[derive(Default,Serialize)]pub struct Audit{pub attempted:usize,pub accepted:usize,pub rejected:usize,pub missing_maps:usize,pub placement_accepted:usize,pub placement_rejected:usize,pub sampled_pixels:usize,pub plane_relations:usize,pub elapsed_ms:f64}
 #[derive(Serialize)]pub struct Report{pub source_sha256:String,pub association:String,pub calibration_sha256:String,pub depth_provenance:String,pub frames:Vec<Frame>,pub audit:Audit,pub scope:&'static str,pub applied:bool}
 #[derive(Clone,Copy)]struct Sample{ray:V,z:f64}
 fn percentile(mut a:Vec<f64>,p:f64)->f64{a.sort_unstable_by(f64::total_cmp);let k=p*(a.len()-1)as f64;let i=k.floor()as usize;let j=k.ceil()as usize;a[i]+(a[j]-a[i])*(k-i as f64)}
@@ -133,7 +142,7 @@ pub fn run(q:&Request,mut packed:impl Read)->Result<Report,String>{
  }
  objects.push(Object{id:x.id,state:if result.is_some(){"calibrated_plane_candidate"}else{"unresolved"},plane:result});
  }
- objects.sort_by_key(|v|v.id);frames.push(Frame{frame:f.frame,raster_sha256:m.raster_sha256.clone(),metric_z_sha256:m.metric_z_sha256.clone(),objects,placement});
+ objects.sort_by_key(|v|v.id);let mut relations=vec![];for i in 0..objects.len(){for j in i+1..objects.len(){if let Some(p)=plane_relation(&objects[i],&objects[j]){relations.push(p)}}}audit.plane_relations+=relations.len();frames.push(Frame{frame:f.frame,raster_sha256:m.raster_sha256.clone(),metric_z_sha256:m.metric_z_sha256.clone(),objects,relations,placement});
  }
  let mut tail=[0];if packed.read(&mut tail).map_err(|e|e.to_string())?!=0{return Err("trailing metric map".into())}
  audit.elapsed_ms=t.elapsed().as_secs_f64()*1000.;Ok(Report{source_sha256:r.source_sha256.clone(),association:r.association.clone(),calibration_sha256:q.calibration_sha256.clone(),depth_provenance:q.depth_provenance.clone(),frames,audit,scope:"caller-supplied calibrated metric Z and poses; held-out within-surface fit, not independent sensor calibration or scene reconstruction",applied:false})
@@ -143,4 +152,5 @@ pub fn run(q:&Request,mut packed:impl Read)->Result<Report,String>{
  #[test]fn exact_plane_and_projection(){let k=Intrinsics{fx:100.,fy:100.,cx:48.,cy:48.};let q=[0.1,-0.08,0.5];let s:Vec<_>=(12..84).step_by(3).flat_map(|y|(12..84).step_by(3).map(move|x|{let ray=k.ray([x as f64,y as f64]);Sample{ray,z:1./dot(q,ray)}})).collect();let p=plane(&s,None).unwrap();assert!(p.validation_rmse_m<1e-10);assert!(norm(sub(p.normal_camera,mul(q,1./norm(q))))<1e-10);assert!((p.distance_camera_m-1./norm(q)).abs()<1e-10);let v=k.ray([20.,30.]);assert_eq!(k.project(mul(v,2.)).unwrap(),[20.,30.]);}
  #[test]fn nonplanar_and_collinear_rejected(){let s:Vec<_>=(0..100).map(|i|{let x=(i%10)as f64/10.;let y=(i/10)as f64/10.;Sample{ray:[x,y,1.],z:1.+x*x+y*y}}).collect();assert!(plane(&s,None).is_none());let s:Vec<_>=(0..100).map(|i|Sample{ray:[i as f64/100.,0.,1.],z:2.}).collect();assert!(plane(&s,None).is_none());}
  #[test]fn rigid_transform_and_reflection(){let p=Pose{rotation:[[0.,-1.,0.],[1.,0.,0.],[0.,0.,1.]],translation:[1.,2.,3.]};assert!(p.valid());let x=[0.3,0.5,2.];assert!(norm(sub(p.camera(p.world(x)),x))<1e-12);let p=Pose{rotation:[[-1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],translation:[0.;3]};assert!(!p.valid());}
+ #[test]fn parallel_plane_relation(){let s:Vec<_>=(0..100).map(|i|Sample{ray:[(i%10)as f64/10.-0.45,(i/10)as f64/10.-0.45,1.],z:2.}).collect();let mut t=s.clone();for p in &mut t{p.z=4.;}let a=Object{id:1,state:"test",plane:plane(&s,None)};let b=Object{id:2,state:"test",plane:plane(&t,None)};let r=plane_relation(&a,&b).unwrap();assert!((r.parallel_plane_separation_m.unwrap()-2.).abs()<1e-10);assert!(r.unoriented_normal_angle_deg<1e-5);assert!((r.visible_centroid_distance_m-2.).abs()<0.2);}
 }
