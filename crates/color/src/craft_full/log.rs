@@ -37,7 +37,7 @@ SOFTWARE.
 //! normalised value (which already accounts for the file's range flag) and the curve domain.
 //! Formulas and sources are listed in the crate README (§ Camera log curves).
 
-use super::Range;
+use crate::craft_full::Range;
 
 /// The normalisation a curve's published formula uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
