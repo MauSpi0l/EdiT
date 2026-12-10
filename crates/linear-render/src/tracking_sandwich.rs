@@ -313,13 +313,57 @@ fn witness_panel(q:&m::Request,primary:&Profile,reference:&Profile)->Profile{
  // Primary already includes the T08 cost if it is the spatial panel.
  audit.ms=elapsed(start);out.audit=combine(&primary.audit,&audit);out
 }
+/// R4: reference tracklet dominance on the shared-measurement graph.
+/// A reciprocal 1:1 component may extend a primary track only when it
+/// contains every measured point of that track. No primary point removed.
+/// Separate persistent reference-only tracks require clean repeated evidence.
+fn partition_panel(q:&m::Request,primary:&Profile,reference:&Profile)->Profile{
+ let start=Instant::now();let mut out=primary.clone();let mut audit=Audit::default();
+ let ps=segments(&primary.frames);let rs=segments(&reference.frames);
+ let mut p_by_det=BTreeMap::new();let mut p_points=BTreeMap::<u64,BTreeSet<(usize,usize)>>::new();
+ for p in &ps{for(t,o)in &p.points{if let Some(j)=o.detection_index{p_by_det.insert((*t,j),p.id);p_points.entry(p.id).or_default().insert((*t,j));}}}
+ let mut r_to_p=BTreeMap::<u64,BTreeSet<u64>>::new();let mut p_to_r=BTreeMap::<u64,BTreeSet<u64>>::new();
+ for r in &rs{for(t,o)in &r.points{if let Some(id)=o.detection_index.and_then(|j|p_by_det.get(&(*t,j)).copied()){r_to_p.entry(r.id).or_default().insert(id);p_to_r.entry(id).or_default().insert(r.id);}}}
+ let mut next=ps.iter().map(|s|s.id).max().unwrap_or(0)+1;
+ for r in &rs{
+  audit.pairs+=1;
+  let r_points:BTreeSet<_>=r.points.iter().filter_map(|(t,o)|o.detection_index.map(|j|(*t,j))).collect();
+  let empty=BTreeSet::new();let links=r_to_p.get(&r.id).unwrap_or(&empty);
+  if links.is_empty(){
+   // No shared observation: do not create an isolated or duplicate track.
+   if r.points.len()<3||r.points.iter().any(|(t,o)|o.confidence.unwrap_or(0.)<0.50||o.detection_index.is_none_or(|j|!clean(q,&out.frames,*t,j)))||r.points.windows(2).any(|z|!contiguous(q,z[0].0,z[1].0)||z[1].0-z[0].0>2||iou(shift(z[0].1.bbox,camera(q,z[0].0,z[1].0)),z[1].1.bbox)<0.50){audit.gated+=1;continue}
+   for(t,o)in &r.points{let mut v=o.clone();v.id=next;v.state="partition_new_measurement";out.frames[*t].observations.push(v);audit.recovered+=1;}
+   next+=1;audit.chains+=1;continue
+  }
+  if links.len()!=1{audit.ambiguous+=1;continue}
+  let id=*links.iter().next().unwrap();
+  let Some(p)=p_points.get(&id)else{continue};
+  if p_to_r.get(&id).is_none_or(|x|x.len()!=1)||p.len()<2||!p.is_subset(&r_points){audit.ambiguous+=1;continue}
+  // Extension of an unchanged partition: preserve every primary observation.
+  let missing:Vec<_>=r.points.iter().filter(|(t,o)|o.detection_index.is_some_and(|j|!p.contains(&(*t,j)))).collect();
+  if missing.is_empty(){continue}
+  let shared:Vec<_>=r.points.iter().filter(|(t,o)|o.detection_index.is_some_and(|j|p.contains(&(*t,j)))).collect();
+  for (t,o) in missing{
+   let Some(j)=o.detection_index else{continue};
+   if q.frames[*t].flow_supported||q.frames[*t].cut||out.frames[*t].observations.iter().any(|v|v.id==id||v.detection_index==Some(j)||v.class_id==o.class_id&&iou(v.bbox,o.bbox)>=0.95){audit.gated+=1;continue}
+   // Shared track identity is a graph certificate, not a correctness oracle.
+   // Require a nearby continuous observed anchor, even for long tracks.
+   let support=shared.iter().any(|(k,a)|k.abs_diff(*t)<=12&&if *k<*t{contiguous(q,*k,*t)}else{contiguous(q,*t,*k)}&&app(&q.frames[*k].detections[a.detection_index.unwrap()],&q.frames[*t].detections[j]).is_none_or(|v|v>=0.65));
+   if !support{audit.gated+=1;continue}
+   let mut v=o.clone();v.id=id;v.state="partition_extension_measurement";out.frames[*t].observations.push(v);audit.recovered+=1;
+  }
+ }
+ for r in &mut out.frames{r.observations.sort_by_key(|o|o.id);}
+ audit.ms=elapsed(start);out.audit=combine(&primary.audit,&audit);out
+}
 pub fn run_editor_association_audit(q:&m::Request)->Result<Report,String>{
  let mut r=run_t13(q)?;
  let p=consensus_holes(q,&r.profiles["history"],&r.profiles["t08"]);verify(q,&p)?;
  r.profiles.insert("history_consensus",p);
  let candidate=spatial_panel(q,&r.profiles["history"],&r.profiles["t08"]);verify(q,&candidate)?;
  let witness=witness_panel(q,&candidate,&r.profiles["t08"]);verify(q,&witness)?;
- r.profiles.insert("spatial_panel",candidate);r.profiles.insert("witness_panel",witness);Ok(r)
+ let partition=partition_panel(q,&witness,&r.profiles["t08"]);verify(q,&partition)?;
+ r.profiles.insert("spatial_panel",candidate);r.profiles.insert("witness_panel",witness);r.profiles.insert("partition_panel",partition);Ok(r)
 }
 pub fn run_t13(q:&m::Request)->Result<Report,String>{
  let(base,baseline_ms)=baseline(q)?;
@@ -431,6 +475,16 @@ fn req(ds:Vec<Vec<m::Detection>>)->m::Request{m::Request{source_sha256:"a".repea
  let p=witness_panel(&q,&primary,&reference);verify(&q,&p).unwrap();assert_eq!(p.audit.recovered,1);assert_eq!(p.frames[0].observations[0].id,7);
  let mut bad=req((0..5).map(|i|vec![d(0.1+i as f64*0.01,0.9)]).collect());bad.frames[1].cut=true;
  assert_eq!(witness_panel(&bad,&primary,&reference).audit.recovered,0);
+}
+#[test]fn partition_extends_reciprocal_track_and_keeps_primary(){
+ let q=req((0..5).map(|i|vec![d(0.1+i as f64*0.01,0.9)]).collect());
+ let rows:Vec<_>=q.frames.iter().map(|f|Row{frame:f.frame,observations:vec![Obs{id:9,class_id:0,bbox:f.detections[0].bbox,confidence:Some(0.9),detection_index:Some(0),state:"tracked",evidence:"detector"}]}).collect();
+ let reference=Profile{frames:rows.clone(),audit:Audit::default()};
+ let mut primary=Profile{frames:rows,audit:Audit::default()};primary.frames[2].observations.clear();
+ for row in &mut primary.frames{for o in &mut row.observations{o.id=2;}}
+ let p=partition_panel(&q,&primary,&reference);verify(&q,&p).unwrap();assert_eq!(p.audit.recovered,1);assert!(p.frames.iter().all(|r|r.observations[0].id==2));
+ let mut split=reference.clone();split.frames[4].observations[0].id=10;
+ assert_eq!(partition_panel(&q,&primary,&split).audit.recovered,0);
 }
 #[test]fn mutual_rejects_ties(){assert!(mutual(&[(0,0,0.8),(0,1,0.79)],1,2,0.08).0.is_empty())}
 }
