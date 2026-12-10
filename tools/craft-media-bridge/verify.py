@@ -9,7 +9,11 @@ def report(*a):
 def ff(*a):
     subprocess.run(["ffmpeg","-v","error","-y",*map(str,a)],check=True)
 v=out/"source.mp4"
-ff("-f","lavfi","-i","testsrc2=size=64x48:rate=24","-t","1","-c:v","libx264","-bf","0","-pix_fmt","yuv420p","-colorspace","bt709","-color_primaries","bt709","-color_trc","bt709","-color_range","tv","-movflags","+write_colr","-use_editlist","0",v)
+ff("-f","lavfi","-i","testsrc2=size=64x48:rate=24","-t","1","-c:v","libx264","-bf","0","-pix_fmt","yuv420p","-x264-params","colorprim=bt709:transfer=bt709:colormatrix=bt709:range=tv","-colorspace","bt709","-color_primaries","bt709","-color_trc","bt709","-color_range","tv","-movflags","+write_colr","-use_editlist","0",v)
+# FFmpeg CLI color metadata can leave primaries/transfer unspecified in colr and SPS.
+# Explicit x264 VUI is required; assert independent ffprobe before invoking provider.
+probe=json.loads(run("ffprobe","-v","error","-select_streams","v:0","-show_entries","stream=color_space,color_transfer,color_primaries,color_range","-of","json",v))["streams"][0]
+assert all(probe.get(k)=="bt709" for k in ("color_space","color_transfer","color_primaries")) and probe.get("color_range")=="tv",probe
 a=report("inspect-mp4",v)
 assert a["tracks"][0]["samples"]==24,a
 d=report("decode-video",v,64)
@@ -17,6 +21,9 @@ assert d["complete"] and d["frames"]==24,d
 frame=run(exe,"frame-mp4",v,3)
 assert struct.unpack("<II",frame[:8])==(64,48) and len(frame)==8+64*48*4
 assert report("capabilities")["protocol"]==1
+unknown=out/"unknown.mp4"
+ff("-f","lavfi","-i","testsrc2=size=64x48:rate=24","-t","1","-c:v","libx264","-bf","0","-pix_fmt","yuv420p","-movflags","+write_colr","-use_editlist","0",unknown)
+assert subprocess.run([str(exe),"frame-mp4",str(unknown),"0"],capture_output=True).returncode!=0,"unknown color must fail closed"
 def batch():
     raw=run(exe,"frame-batch",v,0,8)
     assert raw[:8]==b"EDAV0001"
@@ -57,6 +64,6 @@ assert struct.unpack("<QIIH",audio_window[8:26])==(1234,2048,48000,1)
 assert audio_window[26:]==pcm[1234*4:(1234+2048)*4],"audio seek mismatch"
 run(exe,"encode-audio",wav,aac,"aac")
 assert aac.stat().st_size>0
-result={"mp4":a,"decode":d,"mkv":report("inspect-mkv",mkv),"frame_bytes":len(frame),"remux_packets_equal":True,"pcm_max_abs_error":err,"audio_frames":len(x),"aac_bytes":aac.stat().st_size,"batch_parity":True,"batch_benchmark":batch_stats,"audio_window_equal":True}
+result={"mp4":a,"decode":d,"mkv":report("inspect-mkv",mkv),"frame_bytes":len(frame),"remux_packets_equal":True,"pcm_max_abs_error":err,"audio_frames":len(x),"aac_bytes":aac.stat().st_size,"batch_parity":True,"batch_benchmark":batch_stats,"audio_window_equal":True,"color_oracle":probe,"unknown_color_rejected":True}
 (out/"report.json").write_text(json.dumps(result,indent=2))
 print(json.dumps(result))
