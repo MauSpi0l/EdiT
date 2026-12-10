@@ -10,7 +10,7 @@ pub struct Obs{pub id:u64,pub class_id:u8,pub bbox:Box4,pub confidence:Option<f6
 #[derive(Clone,Debug,Serialize)]
 pub struct Row{pub frame:u64,pub observations:Vec<Obs>}
 #[derive(Clone,Debug,Default,Serialize)]
-pub struct Audit{#[serde(skip_serializing_if="zero_count")]pub certified_passes:usize,#[serde(skip_serializing_if="zero_count")]pub dual_certified:usize,#[serde(skip_serializing_if="zero_count")]pub dual_attempts:usize,#[serde(skip_serializing_if="zero_count")]pub dual_rounds:usize,pub recovered:usize,pub chains:usize,pub linked:usize,pub estimated:usize,pub pairs:usize,pub gated:usize,pub ambiguous:usize,pub candidate_edges:usize,pub ms:f64}
+pub struct Audit{#[serde(skip_serializing_if="zero_count")]pub certified_passes:usize,#[serde(skip_serializing_if="zero_count")]pub dual_certified:usize,#[serde(skip_serializing_if="zero_count")]pub dual_attempts:usize,#[serde(skip_serializing_if="zero_count")]pub dual_rounds:usize,pub recovered:usize,pub chains:usize,pub linked:usize,pub estimated:usize,pub pairs:usize,pub gated:usize,pub ambiguous:usize,pub candidate_edges:usize,#[serde(skip_serializing_if="zero_count")]pub skipped_panels:usize,#[serde(skip_serializing_if="zero_count")]pub coverage_checks:usize,pub ms:f64}
 #[derive(Clone,Debug,Serialize)]
 pub struct Profile{pub frames:Vec<Row>,pub audit:Audit}
 #[derive(Serialize)]
@@ -113,7 +113,7 @@ fn interpolate(q:&m::Request,base:&[Row])->Profile{
  audit.ms=elapsed(start);Profile{frames:rows,audit}
 }
 fn zero_count(n:&usize)->bool{*n==0}
-fn combine(a:&Audit,b:&Audit)->Audit{Audit{certified_passes:a.certified_passes+b.certified_passes,dual_certified:a.dual_certified+b.dual_certified,dual_attempts:a.dual_attempts+b.dual_attempts,dual_rounds:a.dual_rounds+b.dual_rounds,recovered:a.recovered+b.recovered,chains:a.chains+b.chains,linked:a.linked+b.linked,estimated:a.estimated+b.estimated,pairs:a.pairs+b.pairs,gated:a.gated+b.gated,ambiguous:a.ambiguous+b.ambiguous,candidate_edges:a.candidate_edges+b.candidate_edges,ms:a.ms+b.ms}}
+fn combine(a:&Audit,b:&Audit)->Audit{Audit{certified_passes:a.certified_passes+b.certified_passes,dual_certified:a.dual_certified+b.dual_certified,dual_attempts:a.dual_attempts+b.dual_attempts,dual_rounds:a.dual_rounds+b.dual_rounds,recovered:a.recovered+b.recovered,chains:a.chains+b.chains,linked:a.linked+b.linked,estimated:a.estimated+b.estimated,pairs:a.pairs+b.pairs,gated:a.gated+b.gated,ambiguous:a.ambiguous+b.ambiguous,candidate_edges:a.candidate_edges+b.candidate_edges,skipped_panels:a.skipped_panels+b.skipped_panels,coverage_checks:a.coverage_checks+b.coverage_checks,ms:a.ms+b.ms}}
 fn baseline(q:&m::Request)->Result<(Vec<Row>,f64),String>{baseline_policy(q,m::Policy::Baseline)}
 fn baseline_policy(q:&m::Request,policy:m::Policy)->Result<(Vec<Row>,f64),String>{
  let(base,ms,_)=baseline_policy_stats(q,policy)?;Ok((base,ms))
@@ -445,7 +445,11 @@ fn run_partition_selected(q:&m::Request)->Result<Report,String>{
 /// no-additions shortcut when reference measurements are already covered.
 fn reference_covered(primary:&Profile,reference:&Profile)->bool{
  primary.frames.len()==reference.frames.len()&&primary.frames.iter().zip(&reference.frames).all(|(a,b)|{
-  a.frame==b.frame&&b.observations.iter().all(|o|o.detection_index.is_some_and(|j|a.observations.iter().any(|v|v.detection_index==Some(j))))
+  if a.frame!=b.frame{return false}
+  // The normal request budget is 32 detections. Preserve behavior even
+  // for a wider hypothetical profile instead of silently truncating.
+  let mask=a.observations.iter().filter_map(|v|v.detection_index).filter(|&j|j<64).fold(0u64,|bits,j|bits|(1u64<<j));
+  b.observations.iter().all(|o|o.detection_index.is_some_and(|j|if j<64{mask&(1u64<<j)!=0}else{a.observations.iter().any(|v|v.detection_index==Some(j))}))
  })
 }
 fn prepared(q:&m::Request,policy:m::Policy)->Result<Profile,String>{
@@ -463,11 +467,16 @@ fn run_partition_parallel(q:&m::Request)->Result<Report,String>{
  }else{(prepared(q,m::Policy::HistoryLocal)?,prepared(q,m::Policy::Cooperate)?)};
  // All R4 panels only append reference measurements; if none is missing,
  // the exact observed frames are already final. Audit work counters differ.
- let mut partition=if reference_covered(&primary,&reference){primary}else{
-  let spatial=spatial_panel(q,&primary,&reference);let witness=witness_panel(q,&spatial,&reference);partition_panel(q,&witness,&reference)
+ let (mut partition,checks,skipped)=if reference_covered(&primary,&reference){(primary,1,3)}else{
+  let spatial=spatial_panel(q,&primary,&reference);
+  if reference_covered(&spatial,&reference){(spatial,2,2)}else{
+   let witness=witness_panel(q,&spatial,&reference);
+   if reference_covered(&witness,&reference){(witness,3,1)}else{(partition_panel(q,&witness,&reference),3,0)}
+  }
  };
+ partition.audit.skipped_panels+=skipped;partition.audit.coverage_checks+=checks;
  verify(q,&partition)?;partition.audit.ms=elapsed(start);
- Ok(Report{source_sha256:q.source_sha256.clone(),profiles:BTreeMap::from([("partition_panel",partition)]),baseline_ms:0.,applied:false,scope:"R6 bounded parallel partition; exact no-additions shortcut; no automatic promotion"})
+ Ok(Report{source_sha256:q.source_sha256.clone(),profiles:BTreeMap::from([("partition_panel",partition)]),baseline_ms:0.,applied:false,scope:"R8 bounded parallel partition; exact stage-by-stage coverage exits; no automatic promotion"})
 }
 pub fn run_selected(q:&m::Request,mode:&str)->Result<Report,String>{
  if mode=="partition_parallel"{return run_partition_parallel(q)}
