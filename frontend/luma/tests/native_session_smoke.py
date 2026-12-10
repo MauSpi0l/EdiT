@@ -1,7 +1,7 @@
 """Real browser <-> Rust loopback acceptance, no mock server or external URL."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import os,subprocess,secrets,select,json,hashlib
+import os,subprocess,secrets,select,json,hashlib,time,statistics
 from playwright.sync_api import sync_playwright, expect
 root=Path(__file__).resolve().parents[1]
 exe=root.parents[1]/'target/debug/douno-studio'
@@ -111,7 +111,19 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     def rpc(payload,binary=False):
      return page.evaluate("""async ({token,payload,binary})=>{const r=await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Luma-Token':token},body:JSON.stringify(payload)});if(!r.ok)throw Error(await r.text());if(!binary)return r.json();const a=await r.arrayBuffer(),d=new DataView(a),at=32+d.getUint32(4,true)*d.getUint32(8,true)*3*d.getUint32(12,true);const pcm=a.slice(at);return {bytes:pcm.byteLength,sha:Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',pcm)),b=>b.toString(16).padStart(2,'0')).join('')}}""",{'token':token,'payload':payload,'binary':binary})
     stamp=rpc({'method':'view'})['status'];req={'method':'av_batch','revision':stamp['revision'],'document_sha256':stamp['document_sha256'],'start':30,'count':8,'mix':{'raw_dialogue':True,'master_gain':.65}}
-    first=rpc(req,True);stats1=rpc({'method':'av_stats'});second=rpc(req,True);stats2=rpc({'method':'av_stats'})
+    t=time.perf_counter();first=rpc(req,True);first_ms=(time.perf_counter()-t)*1000;stats1=rpc({'method':'av_stats'})
+    t=time.perf_counter();second=rpc(req,True);repeat_ms=(time.perf_counter()-t)*1000;stats2=rpc({'method':'av_stats'})
+    # Native payload parity: ignore only preview-cache/decoder counters.
+    video_equivalent=page.evaluate("""async ({token,req})=>{async function get(p){const r=await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Luma-Token':token},body:JSON.stringify(p)});if(!r.ok)throw Error(await r.text());return new Uint8Array(await r.arrayBuffer())}const a=await get(req);const {mix,...v}=req;v.method='preview_batch';const b=await get(v);return b.length>=32&&a.length===b.length+req.count*1600*8&&b.slice(4,24).every((x,i)=>x===a[i+4])&&b.slice(32).every((x,i)=>x===a[i+32])}""",{'token':token,'req':req})
+    assert video_equivalent
+    samples=[]
+    for _ in range(20):
+     t=time.perf_counter();assert rpc(req,True)==first;samples.append((time.perf_counter()-t)*1000)
+    ordered=sorted(samples)
+    parallel=os.environ.get('DOUNO_LUMA_PARALLEL_AV')=='1'
+    assert (stats2['parallel_batches']>0)==parallel,stats2
+    execution={'mode':'parallel' if parallel else 'serial','first_request_ms':first_ms,'repeat_request_ms':repeat_ms,'warm_samples_ms':samples,'warm_p50_ms':statistics.median(samples),'warm_p95_ms':ordered[18],'warm_p99_ms':ordered[19],'first_stats':stats1,'repeat_stats':stats2,'video_payload_equivalent':video_equivalent,'scope':'logical RPC timing including browser hashing; not cold process or physical A/V'}
+
     assert first==second and first['bytes']==8*1600*8
     assert stats2['window_renders']==stats1['window_renders'] and stats2['window_hits']==stats1['window_hits']+2
     mix=p/'mix.json';mix.write_text(json.dumps(req['mix']));reference_audio=p/'reference.raw'
@@ -126,6 +138,6 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     browser.close()
    assert proc.wait(timeout=15)==0
    (root/'validation').mkdir(exist_ok=True)
-   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_transport_perf':perf,'av_logical_presentation':metrics,'acoustic_analysis':report,'agent_native_result':agent,'agent_cache_reuse':True,'composition_inspector':composition,'timeline_r2':{'zoom_fit':True,'boundary_navigation':True,'drag_preview_nonmutating':True,'cancelled':True,'multi_selection':True,'out_of_range_rejected':True,'native_impact':impact},'page_errors':errors},indent=2))
+   (root/'validation/native-session-report.json').write_text(json.dumps({'status':'PASS','revision':2,'preview_nonmutating':True,'stale_form_disarmed':True,'token_rejected':True,'native_frame_rgba':rgb,'reference_rgb_sha256':actual['sha'],'av_peak':peak,'av_last_frame':59,'av_pcm_sha256':first['sha'],'av_cache_stats':stats2,'av_execution':execution,'av_transport_perf':perf,'av_logical_presentation':metrics,'acoustic_analysis':report,'agent_native_result':agent,'agent_cache_reuse':True,'composition_inspector':composition,'timeline_r2':{'zoom_fit':True,'boundary_navigation':True,'drag_preview_nonmutating':True,'cancelled':True,'multi_selection':True,'out_of_range_rejected':True,'native_impact':impact},'page_errors':errors},indent=2))
   finally:
    if proc.poll() is None:proc.terminate();proc.wait(timeout=10)
