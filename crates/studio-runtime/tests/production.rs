@@ -436,3 +436,32 @@ fn timeline_tracking_mask_roundtrip(){
  println!("PR015_ALPHA_EDITOR_ACCEPTANCE frames=3 alpha16=true hash_rejection=true fractional_boundary=true export=true");
  println!("PR015_TRACKING_EDITOR_ACCEPTANCE frames=3 association=partition_parallel provider_calls=1 propagated=2 export_frames=3 samples=4800 source_mismatch_rejected=true scopes=true");
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn timeline_projective_roundtrip(){
+ use douno_studio::commands::{Action,Edit,Request};
+ let dir=std::env::temp_dir().join(format!("pr016-projective-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let red=dir.join("red.mp4");let blue=dir.join("blue.mp4");
+ for(path,color)in [(&red,"red"),(&blue,"blue")]{r.ff(args(&["-f","lavfi","-i",&format!("color=c={color}:s=192x108:r=30:d=1"),"-c:v","libx264","-threads","1","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",path.to_str().unwrap()]),None,false).unwrap();}
+ let mut p=plan(&r,&[red,blue],"","cine","",false).unwrap();p.profile="test".into();p.assume_sdr=true;p.normalize=false;
+ for s in &mut p.shots{s.frames=3;s.title.clear();s.template="none".into();}
+ let reference=format!("v:{}",p.shots[0].id);let overlay=format!("v:{}",p.shots[1].id);
+ let v1=dir.join("v1.json");let v2=dir.join("v2.json");let j=dir.join("journal");save_new(&v1,&p).unwrap();migration::migrate(&v1,&v2).unwrap();commands::init(&v2,&j).unwrap();
+ commands::commit(&j,Request{expected_revision:0,request_id:"overlay-pair".into(),change:Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::MoveVideo{id:overlay.clone(),track:"V2".into(),start_frame:0}]}}).unwrap();
+ let bundle=dir.join("bundle");timeline_tracking::source(&j,&reference,&bundle,&r).unwrap();let m:serde_json::Value=serde_json::from_slice(&fs::read(bundle.join("manifest.json")).unwrap()).unwrap();
+ let w=m["width"].as_u64().unwrap()as f64;let h=m["height"].as_u64().unwrap()as f64;
+ let q=[[w*0.25,h*0.25],[w*0.75,h*0.25],[w*0.65,h*0.75],[w*0.35,h*0.75]];
+ let rows:Vec<_>=(0..3).map(|i|json!({"frame":i,"raster_sha256":m["raster_sha256"][i],"state":if i==0{"explicit_anchor"}else{"exact_reuse"},"polygon_px":q})).collect();
+ let mut report=json!({"source_sha256":m["source_sha256"],"association":"partition_parallel","track":1,"anchor_frame":0,"frames":rows,"applied":false});
+ let bad=dir.join("bad.json");report["frames"][1]["raster_sha256"]=json!("0".repeat(64));save_new(&bad,&report).unwrap();assert!(timeline_tracking::request_projective(&j,&reference,&overlay,1,&bad,&dir.join("bad-edit.json"),&r).is_err());
+ report["frames"][1]["raster_sha256"]=m["raster_sha256"][1].clone();let good=dir.join("good.json");save_new(&good,&report).unwrap();
+ let req=dir.join("edit.json");timeline_tracking::request_projective(&j,&reference,&overlay,1,&good,&req,&r).unwrap();commands::commit(&j,commands::read_request(&req).unwrap()).unwrap();
+ let proof=dir.join("proof.ppm");let receipt=sequence::proof(&j,1,320,&proof,&r).unwrap();assert_eq!(receipt["revision"],2);
+ let data=fs::read(&proof).unwrap();let data=data.splitn(4,|&b|b==b'\n').nth(3).unwrap();
+ let px=|x:usize,y:usize|[data[(y*320+x)*3],data[(y*320+x)*3+1],data[(y*320+x)*3+2]];
+ let a=px(160,90);let b=px(30,90);assert!(a[2]>180&&a[0]<35,"{a:?}");assert!(b[0]>180&&b[2]<35,"{b:?}");
+ assert!(commands::preview(&j,&Request{expected_revision:2,request_id:"desync".into(),change:Action::Edit{ops:vec![Edit::MoveVideo{id:overlay.clone(),track:"V2".into(),start_frame:1}]}}).is_err());
+ assert!(timeline_interchange::export(&j,&dir.join("unsupported.xml")).is_err());
+ let out=dir.join("projected.mp4");let res=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert!(res["frames"].as_u64().unwrap()>=3);
+ println!("PR016_PROJECTIVE_EDITOR_ACCEPTANCE {}",json!({"overlay_pixel":a,"background_pixel":b,"source_tamper_rejected":true,"desync_rejected":true,"export_frames":res["frames"],"synthetic_fixture":true}));
+}
