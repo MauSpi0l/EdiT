@@ -40,11 +40,11 @@ SOFTWARE.
 //!   γ = 1.2 + 0.42·log10(white / 1000), BT.2100 note 5f), then the HLG OETF; so 203 cd/m²
 //!   (BT.2408 HDR reference white) is signal 0.75 with HDR White = 1000 cd/m².
 //!
-//! Working units are linear light with 1.0 = 203 cd/m² ([`super::REFERENCE_WHITE_NITS`]) in HDR
-//! working spaces, as in [`super::transform`].
+//! Working units are linear light with 1.0 = 203 cd/m² ([`crate::craft_full::REFERENCE_WHITE_NITS`]) in HDR
+//! working spaces, as in [`crate::craft_full::transform`].
 
-use super::spaces::{Gamut, WorkingSpace};
-use super::{REFERENCE_WHITE_NITS, hlg_inverse_oetf, hlg_oetf, linear_to_srgb, pq_eotf, pq_inverse_eotf, srgb_to_linear};
+use crate::craft_full::spaces::{Gamut, WorkingSpace};
+use crate::craft_full::{REFERENCE_WHITE_NITS, hlg_inverse_oetf, hlg_oetf, linear_to_srgb, pq_eotf, pq_inverse_eotf, srgb_to_linear};
 
 /// Default HDR White / curve HDR Range (cd/m²): the nominal HLG display peak and the usual PQ
 /// mastering peak.
