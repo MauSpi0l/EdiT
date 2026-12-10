@@ -54,9 +54,9 @@ SOFTWARE.
 //! Compression (threshold 0.8, limit 1.25, power 1.2); colours inside 80 % of the gamut boundary
 //! are unchanged.
 
-use super::log::{Domain, normalized_from_signal, signal_from_normalized};
-use super::spaces::{ColorPipeline, ColorSpace, Curve, Gamut, gamut_matrix, to_f32};
-use super::{Range, hlg_inverse_oetf, hlg_oetf, linear_to_srgb, pq_eotf, pq_inverse_eotf, srgb_to_linear};
+use crate::craft_full::log::{Domain, normalized_from_signal, signal_from_normalized};
+use crate::craft_full::spaces::{ColorPipeline, ColorSpace, Curve, Gamut, gamut_matrix, to_f32};
+use crate::craft_full::{Range, hlg_inverse_oetf, hlg_oetf, linear_to_srgb, pq_eotf, pq_inverse_eotf, srgb_to_linear};
 
 /// BT.2408 HDR reference white.
 pub const REFERENCE_WHITE_NITS: f64 = 203.0;
@@ -332,7 +332,7 @@ impl InputTransform {
         // what phones and Apple's own conversion produce. `HlgSdr::Bt2446` keeps the
         // 1000 cd/m² reference OOTF (γ = 1.2) and tone-maps with Method A instead.
         let sdr = src.is_hdr() && !pipe.working.is_hdr() && pipe.auto_tone_map;
-        let ootf_sdr = sdr && curve == Curve::Hlg && pipe.hlg_sdr == super::HlgSdr::Ootf;
+        let ootf_sdr = sdr && curve == Curve::Hlg && pipe.hlg_sdr == crate::craft_full::HlgSdr::Ootf;
         let hlg = (curve == Curve::Hlg).then(|| {
             let l = Gamut::Bt2020.luma();
             let w = [l[0] as f32, l[1] as f32, l[2] as f32];
@@ -378,7 +378,7 @@ impl InputTransform {
             c = bt2446a(c);
         }
         if !self.identity_matrix {
-            c = super::spaces::apply3(&self.matrix, c);
+            c = crate::craft_full::spaces::apply3(&self.matrix, c);
         }
         if let Some(SdrToneMap::Bt2390(t)) = &self.tone {
             c = t.apply(c);
@@ -501,9 +501,9 @@ impl OutputTransform {
         let wg = pipe.working_gamut();
         let tg = target.gamut();
         let tone = (pipe.working.is_hdr() && !target.is_hdr()).then(|| match pipe.working {
-            super::WorkingSpace::Rec2100Hlg => match pipe.hlg_sdr {
-                super::HlgSdr::Ootf => SdrToneMap::HlgDisplay((hlg_system_gamma(SDR_PEAK_NITS) / HLG_GAMMA - 1.0) as f32),
-                super::HlgSdr::Bt2446 => SdrToneMap::Bt2446A,
+            crate::craft_full::WorkingSpace::Rec2100Hlg => match pipe.hlg_sdr {
+                crate::craft_full::HlgSdr::Ootf => SdrToneMap::HlgDisplay((hlg_system_gamma(SDR_PEAK_NITS) / HLG_GAMMA - 1.0) as f32),
+                crate::craft_full::HlgSdr::Bt2446 => SdrToneMap::Bt2446A,
             },
             _ => SdrToneMap::Bt2390(ToneMap::new(HDR_PEAK_NITS, REFERENCE_WHITE_NITS)),
         });
@@ -521,7 +521,7 @@ impl OutputTransform {
             c = t.apply(c);
         }
         if !self.identity_matrix {
-            c = super::spaces::apply3(&self.matrix, c);
+            c = crate::craft_full::spaces::apply3(&self.matrix, c);
         }
         if let Some(l) = self.compress {
             c = desaturate_into_gamut(c, l);
@@ -563,13 +563,13 @@ pub fn domain_value(v: f64, range: Range, d: Domain) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::spaces::WorkingSpace;
+    use crate::craft_full::spaces::WorkingSpace;
 
     fn hdr(w: WorkingSpace) -> ColorPipeline {
         ColorPipeline { working: w, ..ColorPipeline::REC709 }
     }
 
-    fn sdr(h: super::HlgSdr) -> ColorPipeline {
+    fn sdr(h: crate::craft_full::HlgSdr) -> ColorPipeline {
         ColorPipeline { hlg_sdr: h, ..ColorPipeline::REC709 }
     }
 
@@ -613,7 +613,7 @@ mod tests {
         // `HlgSdr::Ootf` (the default): inverse OETF, then the BT.2100 OOTF on BT.2020
         // luminance at the system gamma of a 100 cd/m² display (≈ 0.846), no tone map.
         // Expected column: an independent f64 evaluation of that model.
-        let t = InputTransform::new(ColorSpace::Rec2100Hlg, Range::Full, &sdr(super::HlgSdr::Ootf), None);
+        let t = InputTransform::new(ColorSpace::Rec2100Hlg, Range::Full, &sdr(crate::craft_full::HlgSdr::Ootf), None);
         assert!((hlg_system_gamma(SDR_PEAK_NITS) - 0.846).abs() < 0.002, "extended formula at 100 cd/m²");
         let g = hlg_system_gamma(SDR_PEAK_NITS);
         for signal in [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
@@ -653,7 +653,7 @@ mod tests {
         // Independent double-precision evaluation of BT.2446-1 §4.1 tables 2–3,
         // after the BT.2100 HLG OOTF (1000 nits, gamma 1.2). These are SDR linear,
         // not the HLG signal or the HDR working values (203 nits = 1).
-        let t = InputTransform::new(ColorSpace::Rec2100Hlg, Range::Full, &sdr(super::HlgSdr::Bt2446), None);
+        let t = InputTransform::new(ColorSpace::Rec2100Hlg, Range::Full, &sdr(crate::craft_full::HlgSdr::Bt2446), None);
         for (signal, expected) in [(0.0, 0.0), (0.25, 0.03021365), (0.5, 0.12797941), (0.75, 0.40618720), (1.0, 1.0)] {
             let got = t.convert([signal; 3]);
             assert!(got.iter().all(|v| (f64::from(*v) - expected).abs() < 2e-5), "HLG {signal}: {got:?}, expected {expected}");
@@ -706,7 +706,7 @@ mod tests {
 
     #[test]
     fn hlg_sdr_input_and_hdr_monitor_agree_without_double_mapping() {
-        for mode in super::HlgSdr::ALL {
+        for mode in crate::craft_full::HlgSdr::ALL {
             let pipe = ColorPipeline { working: WorkingSpace::Rec2100Hlg, hlg_sdr: mode, ..ColorPipeline::REC709 };
             let direct = InputTransform::new(ColorSpace::Rec2100Hlg, Range::Limited, &sdr(mode), None);
             let into_hdr = InputTransform::new(ColorSpace::Rec2100Hlg, Range::Limited, &pipe, None);
@@ -799,7 +799,7 @@ mod tests {
         assert_eq!(scale, 1.0);
         assert!((e - (hlg_system_gamma(SDR_PEAK_NITS) as f32 - 1.0)).abs() < 1e-6);
         assert_eq!(hlg.tone, None);
-        let a = InputTransform::new(ColorSpace::Rec2100Hlg, Range::Limited, &sdr(super::HlgSdr::Bt2446), None).gpu_params().unwrap();
+        let a = InputTransform::new(ColorSpace::Rec2100Hlg, Range::Limited, &sdr(crate::craft_full::HlgSdr::Bt2446), None).gpu_params().unwrap();
         let (_, scale, e) = a.hlg.unwrap();
         assert_eq!((scale, e), ((HDR_PEAK_NITS / REFERENCE_WHITE_NITS) as f32, 0.2));
         assert_eq!(a.tone, Some(GpuToneMap::Bt2446A));
