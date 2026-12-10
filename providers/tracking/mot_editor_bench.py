@@ -80,7 +80,7 @@ def disagreement(primary,reference):
     b=describe(right.keys()-left.keys(),right,left_frame,reverse,mapping)
     return dict(shared=len(shared),primary_only=len(a),reference_only=len(b),primary_split=sum(len(x)>1 for x in mapping.values()),reference_split=sum(len(x)>1 for x in reverse.values()),primary_examples=a[:20],reference_examples=b[:20])
 def selected_parity(exe,q,root,reference):
-    modes={'serial':'partition_panel','parallel':'partition_parallel','buffered':'partition_parallel_buffered'}
+    modes={'serial':'partition_panel_unbuffered','parallel':'partition_parallel_unbuffered','buffered':'partition_parallel'}
     samples={k:[] for k in modes};wall={k:[] for k in modes};phases={k:[] for k in modes}
     for i in range(3):
         tags=list(modes);tags=tags[i:]+tags[:i]
@@ -93,6 +93,19 @@ def selected_parity(exe,q,root,reference):
             timing=json.loads(p.stdout);samples[tag].append(timing['total_compute_ms'])
             phases[tag].append({k:timing[k] for k in ('read_ms','write_publish_ms','command_ms')})
     return dict(frame_parity=True,compute_ms_median=statistics.median(samples['serial']),compute_ms_samples=samples['serial'],process_wall_ms_median=statistics.median(wall['serial']),parallel_frame_parity=True,parallel_compute_ms_median=statistics.median(samples['parallel']),parallel_compute_ms_samples=samples['parallel'],parallel_process_wall_ms_median=statistics.median(wall['parallel']),buffered_frame_parity=True,buffered_compute_ms_median=statistics.median(samples['buffered']),buffered_process_wall_ms_median=statistics.median(wall['buffered']),phase_medians={tag:{k:statistics.median([p[k] for p in data]) for k in data[0]} for tag,data in phases.items()})
+def depth_summary(exe,q,root):
+    report={}
+    for mode in ('history','t08'):
+        out=root/f'depth-{mode}.json'
+        p=call(exe,'multi-track-depth',[q,out,mode])
+        rows=json.loads(out.read_text())['frames']
+        aggregate={k:(max(row['depth'][k] for row in rows) if k.startswith('max_') else sum(row['depth'][k] for row in rows)) for k in rows[0]['depth']}
+        aggregate.update({k:sum(row.get(k,0) for row in rows) for k in ('edges_evaluated','edges_pruned','certified_passes','dual_certified','dual_attempts','dual_rounds')})
+        assert aggregate['feasible_edges']<=aggregate['edges_evaluated']
+        assert aggregate['single_row_components']+aggregate['component_certificates']+aggregate['hungarian_components']==aggregate['components']
+        report[mode]=dict(aggregate,association_ms=json.loads(p.stdout)['association_ms'])
+    return report
+
 def stress(exe):
     # 600 frames x 32 distinct observed boxes, deterministic stress, not MOT quality.
     rows=[]
@@ -105,7 +118,8 @@ def stress(exe):
         p=json.loads(o.read_text())['profiles']['partition_panel']
         assert len(p['frames'])==600 and sum(len(f['observations']) for f in p['frames'])==19200
         selected=selected_parity(exe,q,d,p)
-        return dict(frames=600,observations=19200,full_audit_ms=timing['total_compute_ms'],selected=selected,scope='synthetic separated tracks; not annotated accuracy or worst-case crowd')
+        depth=depth_summary(exe,q,d)
+        return dict(depth=depth,frames=600,observations=19200,full_audit_ms=timing['total_compute_ms'],selected=selected,scope='synthetic separated tracks; not annotated accuracy or worst-case crowd')
 
 def run(exe,root):
     result={}
@@ -118,6 +132,7 @@ def run(exe,root):
             d=Path(tmp);q=d/'input.json';o=d/'report.json';q.write_text(json.dumps(dict(source_sha256=sha(det),frames=rows,directional=True,multidirectional=True,adaptive_motion=False)))
             timing=json.loads(call(exe,'multi-track-editor-audit',[q,o]).stdout);r=json.loads(o.read_text());profiles=r['profiles'];assert r['source_sha256']==sha(det)
             selected=selected_parity(exe,q,d,profiles['partition_panel'])
+            depth=depth_summary(exe,q,d)
             # Verify identical online baseline and immutable detector indices.
             out=d/'online.json';call(exe,'multi-track',[q,out]);old=json.loads(out.read_text())
             for i,(a,b) in enumerate(zip(old['frames'],profiles['baseline']['frames'])):
@@ -153,7 +168,7 @@ def run(exe,root):
                 a=native_eval(exe,data,d,mode);a['gt_observations']=int(data['num_gt_dets']);a['predicted_observations']=int(data['num_tracker_dets'])
                 a['audit']=p.get('audit',{});a['compute_ms']=bt_ms if mode=='bytetrack' else p['audit']['ms'];a['continuity']=continuity(data);assert all(a['temporal'][k]==a['continuity'][k] for k in ('matched_iou50','missed_iou50'))
                 metrics[mode]=a
-            result[name]=dict(split=split,frames=count,det_sha256=sha(det),gt_sha256=sha(gt),input_audit=audit,max_serialization_delta=max_serialization_delta,capacity=cap,structural_disagreement=structural,selected_r5=selected,profiles=metrics,shared_baseline_ms=r['baseline_ms'],total_ablation_ms=timing['total_compute_ms'])
+            result[name]=dict(split=split,frames=count,det_sha256=sha(det),gt_sha256=sha(gt),input_audit=audit,max_serialization_delta=max_serialization_delta,capacity=cap,structural_disagreement=structural,selected_r5=selected,association_depth=depth,profiles=metrics,shared_baseline_ms=r['baseline_ms'],total_ablation_ms=timing['total_compute_ms'])
     parity=all(v['trackeval_parity'] for r in result.values() for v in r['profiles'].values())
     # Report comparison against baseline; do not select per-sequence winners.
     gates={mode:all(r['profiles'][mode]['hota']>=r['profiles']['baseline']['hota']-1e-9 and r['profiles'][mode]['idf1']>=r['profiles']['baseline']['idf1']-1e-9 for r in result.values()) for mode in ('t08','local','dual_local','history','conflict','history_consensus','spatial_panel','witness_panel','partition_panel')}
@@ -171,10 +186,14 @@ def run(exe,root):
         witness_qualification[name]=dict(hota=z['hota'],idf1=z['idf1'],pass_=(z['hota']>=h-1e-9 and z['idf1']>=i-1e-9 and (not strict or (z['hota']>.5074 and z['idf1']>.6017))))
         z=result[name]['profiles']['partition_panel']
         partition_qualification[name]=dict(hota=z['hota'],idf1=z['idf1'],pass_=(z['hota']>=h-1e-9 and z['idf1']>=i-1e-9 and (not strict or (z['hota']>.5074 and z['idf1']>.6017))))
-    return dict(stress_r5=stress(exe),partition_qualification=partition_qualification,partition_global_pass=parity and all(x['pass_'] for x in partition_qualification.values()),witness_qualification=witness_qualification,witness_global_pass=parity and all(x['pass_'] for x in witness_qualification.values()),qualification=qualification,global_pass=parity and all(x['pass_'] for x in qualification.values()),spatial_qualification=spatial_qualification,spatial_global_pass=parity and all(x['pass_'] for x in spatial_qualification.values()),scope='six 240-frame MOT17 training excerpts, same public FRCNN detections; offline profiles vs online baseline; independent annotation preprocessing TrackEval; not full challenge or Nano pipeline',sequences=result,metric_parity=parity,nonregression=gates)
+    # Frozen R4 measured scores, stricter than historical floors for exact optimizations.
+    frozen={'MOT17-02-FRCNN':(.45790806424999697,.5047546179910373),'MOT17-04-FRCNN':(.6128988293070696,.6758760534820354),'MOT17-05-FRCNN':(.4276448854790137,.5230110595790225),'MOT17-09-FRCNN':(.5140970063646209,.610453364135143),'MOT17-10-FRCNN':(.4664822506765219,.5292758089368259),'MOT17-13-FRCNN':(.45606193069539924,.5137633316404266)}
+    frozen_parity=all(abs(result[k]['profiles']['partition_panel']['hota']-v[0])<1e-12 and abs(result[k]['profiles']['partition_panel']['idf1']-v[1])<1e-12 for k,v in frozen.items())
+    return dict(frozen_r4_metric_parity=frozen_parity,stress_r5=stress(exe),partition_qualification=partition_qualification,partition_global_pass=parity and all(x['pass_'] for x in partition_qualification.values()),witness_qualification=witness_qualification,witness_global_pass=parity and all(x['pass_'] for x in witness_qualification.values()),qualification=qualification,global_pass=parity and all(x['pass_'] for x in qualification.values()),spatial_qualification=spatial_qualification,spatial_global_pass=parity and all(x['pass_'] for x in spatial_qualification.values()),scope='six 240-frame MOT17 training excerpts, same public FRCNN detections; offline profiles vs online baseline; independent annotation preprocessing TrackEval; not full challenge or Nano pipeline',sequences=result,metric_parity=parity,nonregression=gates)
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--exe',required=True);p.add_argument('--root',type=Path,required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
     r=run(str(Path(a.exe).resolve()),a.root);a.output.write_text(json.dumps(r,indent=2,allow_nan=False))
     print(json.dumps(dict(r,sequences={k:dict(v,profiles={n:{x:y for x,y in p.items() if x not in ('alpha','hota_by_alpha','deta_by_alpha','assa_by_alpha','temporal')} for n,p in v['profiles'].items()}) for k,v in r['sequences'].items()})))
     assert r['metric_parity']
+    assert r['frozen_r4_metric_parity'], 'R8 exact optimization changed certified R4 metrics'
     assert r['partition_global_pass'], 'R4 partition association qualification not met; do not promote PR015 B'
