@@ -32,8 +32,8 @@ SOFTWARE.
 
 use serde::{Deserialize, Serialize};
 
-use super::log::LogCurve;
-use super::{ColorInfo, Primaries, Transfer};
+use crate::craft_full::log::LogCurve;
+use crate::craft_full::{ColorInfo, Primaries, Transfer};
 
 pub type Mat3 = [[f64; 3]; 3];
 
