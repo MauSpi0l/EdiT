@@ -1,0 +1,49 @@
+name: PR017 independent composition R2
+on:
+  push:
+    branches: ['feature/pr017-spatial-composition-r1']
+    paths: ['providers/spatial/scene_composition_r1.py','providers/spatial/scene_composition_r2.py','providers/spatial/trojan_evidence.py','providers/spatial/scene_composition_r2_bench.py','.github/workflows/PR017-independent.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pr017-independent-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  actual:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      SAM2_BUILD_CUDA: '0'
+      CUDA_VISIBLE_DEVICES: ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt onnxruntime==1.22.1
+      - run: python -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install 'git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4'
+      - name: Verified models
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          curl --fail --location --max-time 180 --max-filesize 33554432 -o nano.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx
+          echo 'c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d  nano.onnx' | sha256sum -c -
+          curl --fail --location --max-time 240 -o sam.pt https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt
+          echo '7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69  sam.pt' | sha256sum -c -
+      - name: Independent DAVIS validation excerpts
+        run: |
+          curl --fail --location --retry 2 --max-time 900 --max-filesize 1500000000 -o davis.zip https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip
+          sha256sum davis.zip | tee davis-archive.sha256
+          unzip -q davis.zip 'DAVIS/JPEGImages/480p/dance-twirl/*' 'DAVIS/Annotations/480p/dance-twirl/*' 'DAVIS/JPEGImages/480p/parkour/*' 'DAVIS/Annotations/480p/parkour/*'
+          python providers/spatial/scene_composition_r2_bench.py --exe target/release/douno-studio --root DAVIS --model nano.onnx --sha c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d --sam sam.pt --sam-sha 7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69 --output composition-davis.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr017-composition-davis
+          path: |
+            composition-davis.json
+            davis-archive.sha256
+          if-no-files-found: warn

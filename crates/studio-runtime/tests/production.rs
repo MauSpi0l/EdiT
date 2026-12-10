@@ -412,7 +412,16 @@ fn timeline_tracking_mask_roundtrip(){
  let mut prompts=vec![];let rep=douno_linear_render::tracking_adaptive_masks::run(&req,Cursor::new(fs::read(bundle.join("frames.rgb")).unwrap()),Cursor::new(replies),&mut prompts).unwrap();assert_eq!(rep.audit.provider_calls,1);assert_eq!(rep.audit.propagated,2);
  let track=rep.frames[0].items[0].id;let report=dir.join("report.json");save_new(&report,&rep).unwrap();
  let request=dir.join("edit.json");timeline_tracking::request(&j,&item,track,&report,&request,&r).unwrap();
- commands::commit(&j,commands::read_request(&request).unwrap()).unwrap();
+ let review=dir.join("composition-review.json");let mask_sha=format!("{:x}",Sha256::digest(&mask));let report_sha=format!("{:x}",Sha256::digest(fs::read(&report).unwrap()));let manifest_sha=format!("{:x}",Sha256::digest(fs::read(bundle.join("manifest.json")).unwrap()));
+ let focus_rows:Vec<_>=(0..3).map(|i|json!({"frame":i,"raster_sha256":hashes[i],"primary_observed":true,"focus_rank":{"state":"explicit_identity_review","primary":{"track_id":track,"mask_sha256":mask_sha}}})).collect();
+ let mut rv=json!({"applied":false,"manifest_sha256":manifest_sha,"mask_report_sha256":report_sha,"source_sha256":m["source_sha256"],"association":"partition_parallel","grid":[w,h],"intent":{"roles":[{"id":track,"role":"primary","protect":true}]},"frames":focus_rows});
+ let bad_review=dir.join("composition-bad.json");rv["frames"][1]["focus_rank"]["primary"]["mask_sha256"]=json!("0".repeat(64));save_new(&bad_review,&rv).unwrap();assert!(timeline_tracking::request_composition(&j,&bundle,&bad_review,&report,"primary","-","-",&dir.join("bad-composition-edit.json"),&r).is_err());
+ rv["frames"][1]["focus_rank"]["primary"]["mask_sha256"]=json!(mask_sha);save_new(&review,&rv).unwrap();
+ let composed=dir.join("composition-edit.json");let receipt=timeline_tracking::request_composition(&j,&bundle,&review,&report,"primary","-","-",&composed,&r).unwrap();assert_eq!(receipt["applied"],false);
+ assert_eq!(fs::read(&request).unwrap(),fs::read(&composed).unwrap());
+ commands::commit(&j,commands::read_request(&composed).unwrap()).unwrap();
+ assert!(timeline_tracking::request_composition(&j,&bundle,&review,&report,"primary","-","-",&dir.join("stale-composition-edit.json"),&r).is_err());
+ println!("PR017_COMPOSITION_EDITOR_ACCEPTANCE frames=3 request_parity=true mask_tamper_rejected=true stale_revision_rejected=true");
  assert!(timeline_interchange::export(&j,&dir.join("effect-loss.xml")).is_err());
  let proof=dir.join("tracked.ppm");let receipt=sequence::proof(&j,2,320,&proof,&r).unwrap();assert_eq!(receipt["revision"],1);let bytes=fs::read(&proof).unwrap();let data=bytes.splitn(4,|&x|x==b'\n').nth(3).unwrap();assert_eq!(data.len(),320*180*3);assert!(data[(90*320+70)*3]>180);assert!(data[(90*320+250)*3]<10);
  let scopes=timeline_scopes::read(&j,2,&dir.join("scopes.json"),&r).unwrap();assert_eq!(scopes["revision"],1);assert!(scopes["channels"]["r"]["max"].as_f64().unwrap()>70.);
