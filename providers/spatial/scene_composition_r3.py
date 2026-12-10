@@ -81,13 +81,24 @@ def smooth(frames,intent,grid):
     require(cost<=greedy_cost,'global objective regression')
     return out,dict(segments=len(segments),feasible=sum('rect_px' in c for c in out),abstained=sum('rect_px' not in c for c in out),objective=cost,online_objective=greedy_cost,movement_px_l1=movement,online_movement_px_l1=greedy_movement,focus_error_px_l1=focus_cost)
 
-def geometry_rows(g,r):
+def geometry_rows(g,r,cuts=()):
     if g is None:return {}
     require(g['applied'] is False and g['source_sha256']==r['source_sha256'] and g['association']==r['association'] and g['grid']==r['grid'] and g['mask_report_sha256']==r['mask_report_sha256'],'geometry binding')
     out={};require(type(g['track'])==int and g['track']>0 and len(g['frames'])<=len(r['frames']),'geometry track')
+    anchor=g.get('anchor_frame');require(type(anchor)==int and 0<=anchor<len(r['frames']),'geometry anchor frame')
+    require(bool(g['frames']) and g['frames'][0]['frame']==anchor and g['frames'][0]['state']=='explicit_anchor','geometry explicit anchor')
+    anchor_row=g['frames'][0];anchor_object=next((o for o in r['frames'][anchor]['measured_objects'] if o['id']==g['track']),None)
+    require(anchor_object is not None,'geometry anchor identity')
+    barrier=min((c for c in cuts if c>anchor),default=len(r['frames']))
     for row in g['frames']:
         i=row['frame'];require(type(i)==int and 0<=i<len(r['frames']) and i not in out and row['raster_sha256']==r['frames'][i]['raster_sha256'],'geometry raster')
-        ok=row['state'] in ('explicit_anchor','exact_reuse','projective_review_candidate') and any(o['id']==g['track'] for o in r['frames'][i]['measured_objects'])
+        obj=next((o for o in r['frames'][i]['measured_objects'] if o['id']==g['track']),None)
+        ok=row['state'] in ('explicit_anchor','exact_reuse','projective_review_candidate')
+        if ok:
+            require(obj is not None and anchor<=i<barrier,'geometry identity or cut barrier')
+            require((row['state']=='explicit_anchor')==(i==anchor),'geometry anchor state')
+            if row['state']=='exact_reuse':
+                require(row['raster_sha256']==anchor_row['raster_sha256'] and row['polygon_px']==anchor_row['polygon_px'] and obj['mask_sha256']==anchor_object['mask_sha256'],'geometry exact reuse mismatch')
         if ok:
             poly=row['polygon_px'];w,h=r['grid'];require(len(poly)==4 and all(len(p)==2 and all(type(z) in (float,int) and math.isfinite(z) for z in p) and 0<=p[0]<w and 0<=p[1]<h for p in poly),'geometry polygon')
             if row['state']=='projective_review_candidate':require(0<=row['validation_rmse_px']<=2 and 0<=row['validation_p90_px']<=2.5 and row['validation_samples']>=4,'geometry heldout')
@@ -119,7 +130,7 @@ def develop_prepared(r,masks,intent,depth=None,geometry=None,av=None,start=None)
     raw,mh=read(masks);require(mh==r['mask_report_sha256'],'mask report changed')
     d,dh=read(depth) if depth else (None,None);require(dh==r['depth_report_sha256'],'depth report changed')
     g,gh=read(geometry) if geometry else (None,None);a,ah=read(av) if av else (None,None)
-    geo=geometry_rows(g,r);audio=av_rows(a,r)
+    geo=geometry_rows(g,r,intent['cuts']);audio=av_rows(a,r)
     q=plan(r,budget=intent['rank_budget']);crops,crop_audit=smooth(q['frames'],intent,r['grid'])
     scheduler=ProviderPlan(r['source_sha256'],r['grid'],r['association'],intent['provider_budget'],intent['provider_configs'])
     primary=next(x['id'] for x in intent['roles'] if x['role']=='primary')
