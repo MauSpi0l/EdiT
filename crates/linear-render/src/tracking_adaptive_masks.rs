@@ -214,6 +214,15 @@ fn quality_pass(q:&Request,measured:&[s::Row],rgb:&[Vec<u8>],out:&mut[FrameOut])
  audit.elapsed_ms=t.elapsed().as_secs_f64()*1000.;Ok(audit)
 }
 #[cfg(test)]mod tests{use super::*;
+#[test]fn recent_surface_cycle_and_competitor_veto(){
+ let(w,h)=(96usize,80usize);let(mut a,mut b,mut mask,mut truth)=(vec![0;w*h],vec![0;w*h],vec![0;w*h],vec![0;w*h]);let mut seed=314u32;
+ for y in 20..60{for x in 20..60{seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);let z=(seed>>24)as u8;a[y*w+x]=z;b[(y+2)*w+x+5]=z;mask[y*w+x]=1;truth[(y+2)*w+x+5]=1}}
+ let r=Recent{frame:1,semantic_at:0,gray:a,mask};let bb=[25./96.,22./80.,40./96.,40./80.];let mut audit=Audit::default();
+ let (got,_)=recent_witness(&r,&b,w,h,bb,&[],&mut audit).unwrap().unwrap();assert_eq!(got,truth);
+ assert!(recent_witness(&r,&b,w,h,bb,&[bb],&mut audit).unwrap().is_none());
+ assert!(recent_witness(&r,&vec![0;w*h],w,h,bb,&[],&mut audit).unwrap().is_none());
+ assert_eq!((audit.recent_attempts,audit.recent_accepted,audit.recent_rejected),(3,1,2));
+}
 #[test]fn partial_explained(){let mut m=vec![1;32*32];assert!(visible(&mut m,32,32,[0.,0.,0.5,1.],&[[0.5,0.,0.5,1.]]));assert_eq!(m.iter().filter(|&&v|v==1).count(),512)}
 #[test]fn partial_unexplained(){let mut m=vec![1;32*32];assert!(!visible(&mut m,32,32,[0.,0.,0.5,1.],&[]));assert!(m.iter().all(|&v|v==1))}
 
