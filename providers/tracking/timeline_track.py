@@ -9,7 +9,7 @@ from mask_t10_bench import native,digest,OrtDetector,appearance,regional,Replay,
 def main():
  p=argparse.ArgumentParser()
  for k in ('exe','bundle','model','sha','sam','sam-sha','output'):p.add_argument('--'+k,required=True)
- p.add_argument('--association',choices=['baseline','t08','history'],default='history');a=p.parse_args()
+ p.add_argument('--association',choices=['baseline','t08','history','partition_parallel'],default='history');a=p.parse_args()
  root=Path(a.bundle);m=json.loads((root/'manifest.json').read_text());w,h=m['width'],m['height'];n=len(m['raster_sha256'])
  if not (16<=w<=192 and 16<=h<=192 and 1<=n<=120):raise ValueError('bundle budget')
  raw=(root/'frames.rgb').read_bytes()
