@@ -1,0 +1,51 @@
+name: Craft full engines R2
+on:
+  push:
+    branches: ['feature/craft-full-engines-r2']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  root:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-color -p douno-media-io -p douno-core
+      - run: cargo +1.85.0 check --locked -p douno-studio
+  provider:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 generate-lockfile --manifest-path tools/craft-media-bridge/Cargo.toml
+      - run: cargo +1.95.0 build --locked --release --manifest-path tools/craft-media-bridge/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: craft-provider-lock-${{ matrix.os }}
+          path: tools/craft-media-bridge/Cargo.lock
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          python3 tools/craft-media-bridge/verify.py tools/craft-media-bridge/target/release/edit-craft-media "$RUNNER_TEMP/craft-fixtures"
+      - if: runner.os == 'Linux'
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          DOUNO_MEDIA_PROVIDER=craft DOUNO_CRAFT_MEDIA="$PWD/tools/craft-media-bridge/target/release/edit-craft-media" EDIT_CRAFT_FIXTURES="$RUNNER_TEMP/craft-fixtures" cargo +1.85.0 test --locked -p douno-media-io --test craft_real_media -- --ignored
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Linux'
+        with:
+          name: craft-real-media-evidence
+          path: ${{ runner.temp }}/craft-fixtures/report.json
