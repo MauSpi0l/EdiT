@@ -21,7 +21,7 @@ pub fn request(j:&Path,item:&str,track:u64,report:&Path,out:&Path,r:&Runner)->Re
  if fs::metadata(report)?.len()>16*1024*1024||track==0{return Err(err("Tracking report budget"))}
  let bytes=fs::read(report)?;let v:Value=serde_json::from_slice(&bytes)?;let(m,_)=collect(j,item,r)?;
  let association=v["association"].as_str().ok_or("Missing association")?;
- if !matches!(association,"baseline"|"t08"|"history")||v["applied"]!=false||v["source_sha256"]!=m.source_sha256||v["width"]!=m.width||v["height"]!=m.height||v["raster_sha256"]!=json!(m.raster_sha256){return Err(err("Report does not match actual decoded clip frames"))}
+ if douno_linear_render::tracking_adaptive_masks::association_profile(association).is_none()||v["applied"]!=false||v["source_sha256"]!=m.source_sha256||v["width"]!=m.width||v["height"]!=m.height||v["raster_sha256"]!=json!(m.raster_sha256){return Err(err("Report does not match actual decoded clip frames"))}
  let fs=v["frames"].as_array().ok_or("Missing frames")?;if fs.len()!=m.raster_sha256.len(){return Err(err("Incomplete trajectory"))}
  let mut masks=vec![];let mut estimates=0;for (i,f) in fs.iter().enumerate(){if f["frame"]!=i{return Err(err("Frame order"))}let items=f["items"].as_array().ok_or("Missing items")?;
  let mut matches=items.iter().filter(|x|x["id"]==track);let x=matches.next().ok_or("Selected track missing")?;if matches.next().is_some(){return Err(err("Duplicate identity"))}
