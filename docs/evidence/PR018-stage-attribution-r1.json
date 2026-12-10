@@ -1,0 +1,713 @@
+{
+  "schema": 1,
+  "source": {
+    "run_id": 48591913231,
+    "job_id": 149314785412,
+    "head_sha": "1cd42626f5fd1fc7434203285a10027a4cbfcc0f",
+    "url": "https://github.com/MauSpi0l/EdiT/actions/runs/48591913231"
+  },
+  "threshold_iou": 0.5,
+  "method": "Best candidate per frame independently at each stage; not exact detection-index binding. Missing earlier stage prevents a causal attribution to downstream stages. The class-1 rerun is separate.",
+  "records": [
+    {
+      "scene": "dance-twirl",
+      "label": 1,
+      "frame": 0,
+      "requested_class": 0,
+      "best_any_class_iou": 0.787878288311184,
+      "best_any_class": 0,
+      "best_person_iou": 0.787878288311184,
+      "best_associated_box_iou": 0.787878288311184,
+      "best_available_mask_iou": 0.7771143014441197,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "dance-twirl",
+      "label": 1,
+      "frame": 1,
+      "requested_class": 0,
+      "best_any_class_iou": 0.7267537396974574,
+      "best_any_class": 0,
+      "best_person_iou": 0.7267537396974574,
+      "best_associated_box_iou": 0.7267537396974574,
+      "best_available_mask_iou": 0.8153985578627999,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "dance-twirl",
+      "label": 1,
+      "frame": 2,
+      "requested_class": 0,
+      "best_any_class_iou": 0.6970170242193453,
+      "best_any_class": 0,
+      "best_person_iou": 0.6970170242193453,
+      "best_associated_box_iou": 0.6970170242193453,
+      "best_available_mask_iou": 0.8163407281440829,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "dance-twirl",
+      "label": 1,
+      "frame": 3,
+      "requested_class": 0,
+      "best_any_class_iou": 0.6929964366831033,
+      "best_any_class": 0,
+      "best_person_iou": 0.6929964366831033,
+      "best_associated_box_iou": 0.6929964366831033,
+      "best_available_mask_iou": 0.7534790470948974,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "dance-twirl",
+      "label": 1,
+      "frame": 4,
+      "requested_class": 0,
+      "best_any_class_iou": 0.6951071979591774,
+      "best_any_class": 0,
+      "best_person_iou": 0.6951071979591774,
+      "best_associated_box_iou": 0.6951071979591774,
+      "best_available_mask_iou": 0.8089107802529946,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "dance-twirl",
+      "label": 1,
+      "frame": 5,
+      "requested_class": 0,
+      "best_any_class_iou": 0.7063437457892718,
+      "best_any_class": 0,
+      "best_person_iou": 0.7063437457892718,
+      "best_associated_box_iou": 0.7063437457892718,
+      "best_available_mask_iou": 0.817372528221835,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "dance-twirl",
+      "label": 1,
+      "frame": 6,
+      "requested_class": 0,
+      "best_any_class_iou": 0.7066472926431111,
+      "best_any_class": 0,
+      "best_person_iou": 0.7066472926431111,
+      "best_associated_box_iou": 0.7066472926431111,
+      "best_available_mask_iou": 0.8289567871001771,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "dance-twirl",
+      "label": 1,
+      "frame": 7,
+      "requested_class": 0,
+      "best_any_class_iou": 0.6458592705739634,
+      "best_any_class": 0,
+      "best_person_iou": 0.6458592705739634,
+      "best_associated_box_iou": 0.6458592705739634,
+      "best_available_mask_iou": 0.8181253879577902,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "dance-twirl",
+      "label": 1,
+      "frame": 8,
+      "requested_class": 0,
+      "best_any_class_iou": 0.7071689445199669,
+      "best_any_class": 0,
+      "best_person_iou": 0.7071689445199669,
+      "best_associated_box_iou": 0.7071689445199669,
+      "best_available_mask_iou": 0.8597159070882239,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "dance-twirl",
+      "label": 1,
+      "frame": 9,
+      "requested_class": 0,
+      "best_any_class_iou": 0.7868514735791083,
+      "best_any_class": 0,
+      "best_person_iou": 0.7868514735791083,
+      "best_associated_box_iou": 0.7868514735791083,
+      "best_available_mask_iou": 0.8728159820663283,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "dance-twirl",
+      "label": 1,
+      "frame": 10,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8285867120662036,
+      "best_any_class": 0,
+      "best_person_iou": 0.8285867120662036,
+      "best_associated_box_iou": 0.8285867120662036,
+      "best_available_mask_iou": 0.8910115579329448,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "dance-twirl",
+      "label": 1,
+      "frame": 11,
+      "requested_class": 0,
+      "best_any_class_iou": 0.7801307062628895,
+      "best_any_class": 0,
+      "best_person_iou": 0.7801307062628895,
+      "best_associated_box_iou": 0.7801307062628895,
+      "best_available_mask_iou": 0.8876810475278712,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "parkour",
+      "label": 1,
+      "frame": 0,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8267332811420621,
+      "best_any_class": 0,
+      "best_person_iou": 0.8267332811420621,
+      "best_associated_box_iou": 0.8267332811420617,
+      "best_available_mask_iou": 0.8662314210306987,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "parkour",
+      "label": 1,
+      "frame": 1,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8812332166891694,
+      "best_any_class": 0,
+      "best_person_iou": 0.8812332166891694,
+      "best_associated_box_iou": 0.8812332166891691,
+      "best_available_mask_iou": 0.875256937307297,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "parkour",
+      "label": 1,
+      "frame": 2,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8959103735090951,
+      "best_any_class": 0,
+      "best_person_iou": 0.8959103735090951,
+      "best_associated_box_iou": 0.8959103735090951,
+      "best_available_mask_iou": 0.8706702919966899,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "parkour",
+      "label": 1,
+      "frame": 3,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8568257560257384,
+      "best_any_class": 0,
+      "best_person_iou": 0.8568257560257384,
+      "best_associated_box_iou": 0.8568257560257384,
+      "best_available_mask_iou": 0.8689255461435578,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "parkour",
+      "label": 1,
+      "frame": 4,
+      "requested_class": 0,
+      "best_any_class_iou": 0.91443694712145,
+      "best_any_class": 0,
+      "best_person_iou": 0.91443694712145,
+      "best_associated_box_iou": 0.91443694712145,
+      "best_available_mask_iou": 0.8713576516296136,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "parkour",
+      "label": 1,
+      "frame": 5,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8870660369014393,
+      "best_any_class": 0,
+      "best_person_iou": 0.8870660369014393,
+      "best_associated_box_iou": 0.8870660369014393,
+      "best_available_mask_iou": 0.8661737919211401,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "parkour",
+      "label": 1,
+      "frame": 6,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8979946389936515,
+      "best_any_class": 0,
+      "best_person_iou": 0.8979946389936515,
+      "best_associated_box_iou": 0.8979946389936515,
+      "best_available_mask_iou": 0.8855873955799937,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "parkour",
+      "label": 1,
+      "frame": 7,
+      "requested_class": 0,
+      "best_any_class_iou": 0.9176605079174467,
+      "best_any_class": 0,
+      "best_person_iou": 0.9176605079174467,
+      "best_associated_box_iou": 0.9176605079174467,
+      "best_available_mask_iou": 0.865491553876823,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "parkour",
+      "label": 1,
+      "frame": 8,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8109260984591371,
+      "best_any_class": 0,
+      "best_person_iou": 0.8109260984591371,
+      "best_associated_box_iou": 0.8109260984591371,
+      "best_available_mask_iou": 0.867430953621678,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "parkour",
+      "label": 1,
+      "frame": 9,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8429247115968648,
+      "best_any_class": 0,
+      "best_person_iou": 0.8429247115968648,
+      "best_associated_box_iou": 0.8429247115968648,
+      "best_available_mask_iou": 0.8656771457545865,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "parkour",
+      "label": 1,
+      "frame": 10,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8370799894058469,
+      "best_any_class": 0,
+      "best_person_iou": 0.8370799894058469,
+      "best_associated_box_iou": 0.8370799894058472,
+      "best_available_mask_iou": 0.8927745397354057,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "parkour",
+      "label": 1,
+      "frame": 11,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8568244361619076,
+      "best_any_class": 0,
+      "best_person_iou": 0.8568244361619076,
+      "best_associated_box_iou": 0.8568244361619076,
+      "best_available_mask_iou": 0.8952690166975881,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 1,
+      "frame": 0,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8331368495793602,
+      "best_any_class": 1,
+      "best_person_iou": 0.24779367558701146,
+      "best_associated_box_iou": 0.24779367558701146,
+      "best_available_mask_iou": 0.00979626606090722,
+      "first_observed_failure": "detection_or_class_filter"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 1,
+      "frame": 1,
+      "requested_class": 0,
+      "best_any_class_iou": 0.6590646939394788,
+      "best_any_class": 1,
+      "best_person_iou": 0.38743687076227173,
+      "best_associated_box_iou": 0.38743687076227173,
+      "best_available_mask_iou": 0.029434224227698716,
+      "first_observed_failure": "detection_or_class_filter"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 1,
+      "frame": 2,
+      "requested_class": 0,
+      "best_any_class_iou": 0.7436530541349127,
+      "best_any_class": 1,
+      "best_person_iou": 0.33053363956942966,
+      "best_associated_box_iou": 0.33053363956942966,
+      "best_available_mask_iou": 0.045712285614280715,
+      "first_observed_failure": "detection_or_class_filter"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 1,
+      "frame": 3,
+      "requested_class": 0,
+      "best_any_class_iou": 0.6620558785079769,
+      "best_any_class": 1,
+      "best_person_iou": 0.30644558017292695,
+      "best_associated_box_iou": 0.30644558017292695,
+      "best_available_mask_iou": 0.05942815779949331,
+      "first_observed_failure": "detection_or_class_filter"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 1,
+      "frame": 4,
+      "requested_class": 0,
+      "best_any_class_iou": 0.7326312708993422,
+      "best_any_class": 1,
+      "best_person_iou": 0.40839748242230056,
+      "best_associated_box_iou": 0.4083974824223004,
+      "best_available_mask_iou": 0,
+      "first_observed_failure": "detection_or_class_filter"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 1,
+      "frame": 5,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8742767745645694,
+      "best_any_class": 1,
+      "best_person_iou": 0.32934771964601206,
+      "best_associated_box_iou": 0.3293477196460122,
+      "best_available_mask_iou": 0.029942724570434277,
+      "first_observed_failure": "detection_or_class_filter"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 1,
+      "frame": 6,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8546529748013802,
+      "best_any_class": 1,
+      "best_person_iou": 0.20708018598484035,
+      "best_associated_box_iou": 0.20708018598484035,
+      "best_available_mask_iou": 0,
+      "first_observed_failure": "detection_or_class_filter"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 1,
+      "frame": 7,
+      "requested_class": 0,
+      "best_any_class_iou": 0.9283435183274464,
+      "best_any_class": 1,
+      "best_person_iou": 0.3228986184105265,
+      "best_associated_box_iou": 0.21402488194290917,
+      "best_available_mask_iou": 0,
+      "first_observed_failure": "detection_or_class_filter"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 1,
+      "frame": 8,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8193156665554424,
+      "best_any_class": 1,
+      "best_person_iou": 0.30926377176000575,
+      "best_associated_box_iou": 0.30926377176000575,
+      "best_available_mask_iou": 0.04179480011182555,
+      "first_observed_failure": "detection_or_class_filter"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 1,
+      "frame": 9,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8045200255208843,
+      "best_any_class": 1,
+      "best_person_iou": 0.3547647604738232,
+      "best_associated_box_iou": 0.3547647604738232,
+      "best_available_mask_iou": 0.02386814389276433,
+      "first_observed_failure": "detection_or_class_filter"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 1,
+      "frame": 10,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8756300601185265,
+      "best_any_class": 1,
+      "best_person_iou": 0.31860561143353516,
+      "best_associated_box_iou": 0.31860561143353516,
+      "best_available_mask_iou": 0.02342151675485009,
+      "first_observed_failure": "detection_or_class_filter"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 1,
+      "frame": 11,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8612540470434197,
+      "best_any_class": 1,
+      "best_person_iou": 0.2733610849081457,
+      "best_associated_box_iou": 0.27336108490814576,
+      "best_available_mask_iou": 0.029758639605046627,
+      "first_observed_failure": "detection_or_class_filter"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 2,
+      "frame": 0,
+      "requested_class": 0,
+      "best_any_class_iou": 0.7983635160993926,
+      "best_any_class": 0,
+      "best_person_iou": 0.7983635160993926,
+      "best_associated_box_iou": 0.7983635160993926,
+      "best_available_mask_iou": 0.8523316062176166,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 2,
+      "frame": 1,
+      "requested_class": 0,
+      "best_any_class_iou": 0.7235091947246592,
+      "best_any_class": 0,
+      "best_person_iou": 0.7235091947246592,
+      "best_associated_box_iou": 0.7235091947246592,
+      "best_available_mask_iou": 0.8598835217540254,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 2,
+      "frame": 2,
+      "requested_class": 0,
+      "best_any_class_iou": 0.5848021508538852,
+      "best_any_class": 0,
+      "best_person_iou": 0.5848021508538852,
+      "best_associated_box_iou": 0.5848021508538852,
+      "best_available_mask_iou": 0.8210142525687769,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 2,
+      "frame": 3,
+      "requested_class": 0,
+      "best_any_class_iou": 0.6420879738424475,
+      "best_any_class": 0,
+      "best_person_iou": 0.6420879738424475,
+      "best_associated_box_iou": 0.6420879738424475,
+      "best_available_mask_iou": 0.7806736609607952,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 2,
+      "frame": 4,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8104989266246388,
+      "best_any_class": 0,
+      "best_person_iou": 0.8104989266246388,
+      "best_associated_box_iou": 0.8104989266246388,
+      "best_available_mask_iou": 0,
+      "first_observed_failure": "mask_generation_or_publication"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 2,
+      "frame": 5,
+      "requested_class": 0,
+      "best_any_class_iou": 0.835689203569551,
+      "best_any_class": 0,
+      "best_person_iou": 0.835689203569551,
+      "best_associated_box_iou": 0.835689203569551,
+      "best_available_mask_iou": 0.7733800746353048,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 2,
+      "frame": 6,
+      "requested_class": 0,
+      "best_any_class_iou": 0.4277268018378593,
+      "best_any_class": 0,
+      "best_person_iou": 0.4277268018378593,
+      "best_associated_box_iou": 0.4277268018378593,
+      "best_available_mask_iou": 0,
+      "first_observed_failure": "detection_or_class_filter"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 2,
+      "frame": 7,
+      "requested_class": 0,
+      "best_any_class_iou": 0.8452953339932828,
+      "best_any_class": 0,
+      "best_person_iou": 0.8452953339932828,
+      "best_associated_box_iou": 0.41434033151546923,
+      "best_available_mask_iou": 0,
+      "first_observed_failure": "association"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 2,
+      "frame": 8,
+      "requested_class": 0,
+      "best_any_class_iou": 0.9120095270920764,
+      "best_any_class": 0,
+      "best_person_iou": 0.9120095270920764,
+      "best_associated_box_iou": 0.9120095270920762,
+      "best_available_mask_iou": 0.7274252753015207,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 2,
+      "frame": 9,
+      "requested_class": 0,
+      "best_any_class_iou": 0.796317187896818,
+      "best_any_class": 0,
+      "best_person_iou": 0.796317187896818,
+      "best_associated_box_iou": 0.796317187896818,
+      "best_available_mask_iou": 0.7764705882352941,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 2,
+      "frame": 10,
+      "requested_class": 0,
+      "best_any_class_iou": 0.7931629287362341,
+      "best_any_class": 0,
+      "best_person_iou": 0.7931629287362341,
+      "best_associated_box_iou": 0.7931629287362341,
+      "best_available_mask_iou": 0.7440376217668794,
+      "first_observed_failure": "none"
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 2,
+      "frame": 11,
+      "requested_class": 0,
+      "best_any_class_iou": 0.7825263496173211,
+      "best_any_class": 0,
+      "best_person_iou": 0.7825263496173211,
+      "best_associated_box_iou": 0.7825263496173214,
+      "best_available_mask_iou": 0.7635579759473565,
+      "first_observed_failure": "none"
+    }
+  ],
+  "summary": [
+    {
+      "scene": "dance-twirl",
+      "label": 1,
+      "frames": 12,
+      "any_class_hits": 12,
+      "detector_hits": 12,
+      "association_hits": 12,
+      "mask_hits": 12
+    },
+    {
+      "scene": "parkour",
+      "label": 1,
+      "frames": 12,
+      "any_class_hits": 12,
+      "detector_hits": 12,
+      "association_hits": 12,
+      "mask_hits": 12
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 1,
+      "frames": 12,
+      "any_class_hits": 12,
+      "detector_hits": 0,
+      "association_hits": 0,
+      "mask_hits": 0
+    },
+    {
+      "scene": "bmx-trees",
+      "label": 2,
+      "frames": 12,
+      "any_class_hits": 11,
+      "detector_hits": 11,
+      "association_hits": 10,
+      "mask_hits": 9
+    }
+  ],
+  "timing": [
+    {
+      "scene": "dance-twirl",
+      "host_speedup": 1.0140025989889945,
+      "reference_embeddings": [
+        12,
+        12
+      ],
+      "candidate_embeddings": [
+        12,
+        12
+      ],
+      "recent_attempts": [
+        30,
+        30
+      ],
+      "recent_accepted": [
+        0,
+        0
+      ],
+      "reference_host_ms": [
+        23347.470514999997,
+        22563.79719299997
+      ],
+      "candidate_host_ms": [
+        22790.058303000023,
+        22487.209973999994
+      ]
+    },
+    {
+      "scene": "parkour",
+      "host_speedup": 1.0008331214672053,
+      "reference_embeddings": [
+        12,
+        12
+      ],
+      "candidate_embeddings": [
+        12,
+        12
+      ],
+      "recent_attempts": [
+        11,
+        11
+      ],
+      "recent_accepted": [
+        0,
+        0
+      ],
+      "reference_host_ms": [
+        17357.078385000023,
+        17333.203067999988
+      ],
+      "candidate_host_ms": [
+        17294.468209000002,
+        17366.93608400003
+      ]
+    },
+    {
+      "scene": "bmx-trees",
+      "host_speedup": 0.9989718913580126,
+      "reference_embeddings": [
+        12,
+        12
+      ],
+      "candidate_embeddings": [
+        12,
+        12
+      ],
+      "recent_attempts": [
+        6,
+        6
+      ],
+      "recent_accepted": [
+        0,
+        0
+      ],
+      "reference_host_ms": [
+        19356.22973599999,
+        19342.280972000026
+      ],
+      "candidate_host_ms": [
+        19362.20414899998,
+        19376.133779000043
+      ]
+    }
+  ]
+}

@@ -7,8 +7,8 @@ on:
         required: true
   workflow_dispatch:
   push:
-    branches: ['integration/**','development/**','feature/**']
-    paths: ['docs/SPATIAL-R11.md','crates/**','Cargo.toml','Cargo.lock','demo/**','examples/**']
+    branches: ['main','integration/**','development/**','feature/**','release/**']
+    paths: ['.github/workflows/professional-ci.yml','docs/SPATIAL-R11.md','crates/**','Cargo.toml','Cargo.lock','demo/**','examples/**']
   pull_request:
     branches: ['main','integration/**']
 permissions:
