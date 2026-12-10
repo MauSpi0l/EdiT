@@ -2,7 +2,7 @@ name: PR015 B visual SANDWICH audit
 on:
   push:
     branches: ['feature/pr015-b-integrated-masks-color']
-    paths: ['providers/tracking/visual_sandwich_bench.py','providers/tracking/sandwich_observation.py','providers/tracking/spatial_evidence_r2.py','providers/tracking/trackeval_lite.py','.github/workflows/PR015-visual.yml']
+    paths: ['providers/tracking/visual_sandwich_bench.py','providers/tracking/sandwich_observation.py','providers/tracking/spatial_evidence_r2.py','providers/tracking/trackeval_lite.py','crates/linear-render/src/multi_tracking.rs','crates/linear-render/src/assignment_dual.rs','crates/linear-render/src/tracking_sandwich.rs','crates/studio-runtime/src/lib.rs','crates/studio-runtime/src/tracking_cli.rs','.github/workflows/PR015-visual.yml']
   workflow_dispatch:
 permissions:
   contents: read
