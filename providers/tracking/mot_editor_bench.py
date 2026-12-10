@@ -3,7 +3,7 @@ Public FRCNN boxes only, no Nano inference or appearance. First four
 sequences are historical, next two are new to this development protocol.
 Labels read only after all profiles finish; no threshold fitting.
 """
-import argparse,configparser,json,time,tempfile
+import argparse,configparser,json,time,tempfile,statistics
 from pathlib import Path
 import numpy as np
 import trackeval
@@ -58,11 +58,13 @@ def continuity(data):
     return dict(matched_iou50=hits,missed_iou50=miss,matched_id_changes=changes,resumed_after_miss=resumed,longest_visible_miss=longest)
 def disagreement(primary,reference):
     """Annotation-free structural diagnostic, bounded examples; original indices."""
-    left={};right={};mapping={};reverse={}
+    left={};right={};mapping={};reverse={};left_frame={};right_frame={}
     for row in primary['frames']:
-        for o in row['observations']:left[row['frame'],o['detection_index']]=o
+        for o in row['observations']:
+            left[row['frame'],o['detection_index']]=o;left_frame.setdefault(row['frame'],[]).append(o)
     for row in reference['frames']:
-        for o in row['observations']:right[row['frame'],o['detection_index']]=o
+        for o in row['observations']:
+            right[row['frame'],o['detection_index']]=o;right_frame.setdefault(row['frame'],[]).append(o)
     shared=left.keys()&right.keys()
     for k in shared:
         a,b=left[k]['id'],right[k]['id']
@@ -71,12 +73,37 @@ def disagreement(primary,reference):
         out=[]
         for k in sorted(keys):
             o=src[k];ids=links.get(o['id'],set())
-            alt=[v for (f,j),v in other.items() if f==k[0] and v['id'] in ids]
+            alt=[v for v in other.get(k[0],[]) if v['id'] in ids]
             out.append(dict(frame=k[0],detection_index=k[1],id=o['id'],confidence=o['confidence'],bbox=o['bbox'],mapped_ids=sorted(ids),reciprocal=bool(len(ids)==1 and len(back.get(next(iter(ids)),set()))==1),occupied=[v['detection_index'] for v in alt]))
         return out
-    a=describe(left.keys()-right.keys(),left,right,mapping,reverse)
-    b=describe(right.keys()-left.keys(),right,left,reverse,mapping)
+    a=describe(left.keys()-right.keys(),left,right_frame,mapping,reverse)
+    b=describe(right.keys()-left.keys(),right,left_frame,reverse,mapping)
     return dict(shared=len(shared),primary_only=len(a),reference_only=len(b),primary_split=sum(len(x)>1 for x in mapping.values()),reference_split=sum(len(x)>1 for x in reverse.values()),primary_examples=a[:20],reference_examples=b[:20])
+def selected_parity(exe,q,root,reference):
+    samples=[];wall=[]
+    for i in range(3):
+        out=root/f'selected-{i}.json';t=time.perf_counter()
+        p=call(exe,'multi-track-sandwich',[q,out,'partition_panel'])
+        wall.append((time.perf_counter()-t)*1000)
+        j=json.loads(out.read_text());assert list(j['profiles'])==['partition_panel']
+        assert j['profiles']['partition_panel']['frames']==reference['frames'],'selected R5 changed certified R4 frames'
+        samples.append(json.loads(p.stdout)['total_compute_ms'])
+    return dict(frame_parity=True,compute_ms_median=statistics.median(samples),compute_ms_samples=samples,process_wall_ms_median=statistics.median(wall))
+
+def stress(exe):
+    # 600 frames x 32 distinct observed boxes, deterministic stress, not MOT quality.
+    rows=[]
+    for i in range(600):
+        ds=[dict(bbox=[.02+(k%8)*.12+(i%20)*.0001,.03+(k//8)*.23,.06,.12],class_id=0,confidence=.9) for k in range(32)]
+        rows.append(dict(frame=i+1,detections=ds))
+    with tempfile.TemporaryDirectory() as tmp:
+        d=Path(tmp);q=d/'stress.json';o=d/'audit.json';q.write_text(json.dumps(dict(source_sha256='a'*64,frames=rows,directional=True,multidirectional=True)))
+        timing=json.loads(call(exe,'multi-track-editor-audit',[q,o]).stdout)
+        p=json.loads(o.read_text())['profiles']['partition_panel']
+        assert len(p['frames'])==600 and sum(len(f['observations']) for f in p['frames'])==19200
+        selected=selected_parity(exe,q,d,p)
+        return dict(frames=600,observations=19200,full_audit_ms=timing['total_compute_ms'],selected=selected,scope='synthetic separated tracks; not annotated accuracy or worst-case crowd')
+
 def run(exe,root):
     result={}
     for name,default,split in [('MOT17-02-FRCNN',(1920,1080),'historical'),('MOT17-05-FRCNN',(640,480),'historical'),('MOT17-09-FRCNN',(1920,1080),'historical'),('MOT17-10-FRCNN',(1920,1080),'historical'),('MOT17-04-FRCNN',(1920,1080),'historical'),('MOT17-13-FRCNN',(1920,1080),'historical')]:
@@ -87,6 +114,7 @@ def run(exe,root):
         with tempfile.TemporaryDirectory() as tmp:
             d=Path(tmp);q=d/'input.json';o=d/'report.json';q.write_text(json.dumps(dict(source_sha256=sha(det),frames=rows,directional=True,multidirectional=True,adaptive_motion=False)))
             timing=json.loads(call(exe,'multi-track-editor-audit',[q,o]).stdout);r=json.loads(o.read_text());profiles=r['profiles'];assert r['source_sha256']==sha(det)
+            selected=selected_parity(exe,q,d,profiles['partition_panel'])
             # Verify identical online baseline and immutable detector indices.
             out=d/'online.json';call(exe,'multi-track',[q,out]);old=json.loads(out.read_text())
             for i,(a,b) in enumerate(zip(old['frames'],profiles['baseline']['frames'])):
@@ -122,7 +150,7 @@ def run(exe,root):
                 a=native_eval(exe,data,d,mode);a['gt_observations']=int(data['num_gt_dets']);a['predicted_observations']=int(data['num_tracker_dets'])
                 a['audit']=p.get('audit',{});a['compute_ms']=bt_ms if mode=='bytetrack' else p['audit']['ms'];a['continuity']=continuity(data);assert all(a['temporal'][k]==a['continuity'][k] for k in ('matched_iou50','missed_iou50'))
                 metrics[mode]=a
-            result[name]=dict(split=split,frames=count,det_sha256=sha(det),gt_sha256=sha(gt),input_audit=audit,max_serialization_delta=max_serialization_delta,capacity=cap,structural_disagreement=structural,profiles=metrics,shared_baseline_ms=r['baseline_ms'],total_ablation_ms=timing['total_compute_ms'])
+            result[name]=dict(split=split,frames=count,det_sha256=sha(det),gt_sha256=sha(gt),input_audit=audit,max_serialization_delta=max_serialization_delta,capacity=cap,structural_disagreement=structural,selected_r5=selected,profiles=metrics,shared_baseline_ms=r['baseline_ms'],total_ablation_ms=timing['total_compute_ms'])
     parity=all(v['trackeval_parity'] for r in result.values() for v in r['profiles'].values())
     # Report comparison against baseline; do not select per-sequence winners.
     gates={mode:all(r['profiles'][mode]['hota']>=r['profiles']['baseline']['hota']-1e-9 and r['profiles'][mode]['idf1']>=r['profiles']['baseline']['idf1']-1e-9 for r in result.values()) for mode in ('t08','local','dual_local','history','conflict','history_consensus','spatial_panel','witness_panel','partition_panel')}
@@ -140,7 +168,7 @@ def run(exe,root):
         witness_qualification[name]=dict(hota=z['hota'],idf1=z['idf1'],pass_=(z['hota']>=h-1e-9 and z['idf1']>=i-1e-9 and (not strict or (z['hota']>.5074 and z['idf1']>.6017))))
         z=result[name]['profiles']['partition_panel']
         partition_qualification[name]=dict(hota=z['hota'],idf1=z['idf1'],pass_=(z['hota']>=h-1e-9 and z['idf1']>=i-1e-9 and (not strict or (z['hota']>.5074 and z['idf1']>.6017))))
-    return dict(partition_qualification=partition_qualification,partition_global_pass=parity and all(x['pass_'] for x in partition_qualification.values()),witness_qualification=witness_qualification,witness_global_pass=parity and all(x['pass_'] for x in witness_qualification.values()),qualification=qualification,global_pass=parity and all(x['pass_'] for x in qualification.values()),spatial_qualification=spatial_qualification,spatial_global_pass=parity and all(x['pass_'] for x in spatial_qualification.values()),scope='six 240-frame MOT17 training excerpts, same public FRCNN detections; offline profiles vs online baseline; independent annotation preprocessing TrackEval; not full challenge or Nano pipeline',sequences=result,metric_parity=parity,nonregression=gates)
+    return dict(stress_r5=stress(exe),partition_qualification=partition_qualification,partition_global_pass=parity and all(x['pass_'] for x in partition_qualification.values()),witness_qualification=witness_qualification,witness_global_pass=parity and all(x['pass_'] for x in witness_qualification.values()),qualification=qualification,global_pass=parity and all(x['pass_'] for x in qualification.values()),spatial_qualification=spatial_qualification,spatial_global_pass=parity and all(x['pass_'] for x in spatial_qualification.values()),scope='six 240-frame MOT17 training excerpts, same public FRCNN detections; offline profiles vs online baseline; independent annotation preprocessing TrackEval; not full challenge or Nano pipeline',sequences=result,metric_parity=parity,nonregression=gates)
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--exe',required=True);p.add_argument('--root',type=Path,required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
     r=run(str(Path(a.exe).resolve()),a.root);a.output.write_text(json.dumps(r,indent=2,allow_nan=False))
