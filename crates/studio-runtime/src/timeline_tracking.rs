@@ -52,3 +52,31 @@ fn request_impl(j:&Path,item:&str,track:u64,report:&Path,out:&Path,r:&Runner,alp
  let req=commands::Request{expected_revision:m.revision,request_id:format!("track:{}",key(&(m.revision,&op))?),change:commands::Action::Edit{ops:vec![op]}};
  let receipt=commands::preview(j,&req)?;save_new(out,&req)?;Ok(json!({"preview":receipt,"frames":fs.len(),"estimated_frames":estimates,"alpha_mode":alpha,"association":association,"applied":false,"scope":"review then commit; report bound to actual source rasters, not a proof of neural correctness"}))
 }
+
+ /// Explicitly reviewed projected graphic placement. Binds the reference
+ /// raster hashes and the overlay source and timing, using existing journal
+ /// transactions. No implicit interpolation or placement through gaps.
+ pub fn request_projective(j:&Path,reference:&str,overlay:&str,track:u64,report:&Path,out:&Path,r:&Runner)->Result<Value>{
+ if track==0||fs::metadata(report)?.len()>16*1024*1024{return Err(err("Projective evidence budget"))}
+ let bytes=fs::read(report)?;let v:Value=serde_json::from_slice(&bytes)?;let(m,_)=collect(j,reference,r)?;
+ if v["applied"]!=false||v["source_sha256"]!=m.source_sha256||v["track"]!=track||v["anchor_frame"]!=0||douno_linear_render::tracking_adaptive_masks::association_profile(v["association"].as_str().unwrap_or("")).is_none(){return Err(err("Invalid projective evidence binding"))}
+ let rows=v["frames"].as_array().ok_or("Missing projective frames")?;
+ if rows.len()!=m.raster_sha256.len(){return Err(err("Complete trajectory required"))}
+ let mut frames=vec![];
+ for(i,f)in rows.iter().enumerate(){
+ if f["frame"]!=i||f["raster_sha256"]!=m.raster_sha256[i]{return Err(err("Projective raster mismatch"))}
+ let state=f["state"].as_str().ok_or("Missing projective state")?;
+ if (i==0&&state!="explicit_anchor")||(i>0&&!matches!(state,"exact_reuse"|"projective_review_candidate")){return Err(err("Unresolved projective trajectory"))}
+ if state=="exact_reuse"&&(i==0||m.raster_sha256[i]!=m.raster_sha256[0]||f["polygon_px"]!=rows[0]["polygon_px"]){return Err(err("Invalid projective reuse"))}
+ if state=="projective_review_candidate"&&(!f["validation_rmse_px"].as_f64().is_some_and(|v|(0.0..=2.).contains(&v))||!f["validation_p90_px"].as_f64().is_some_and(|v|(0.0..=2.5).contains(&v))||!f["validation_samples"].as_u64().is_some_and(|v|v>=4)){return Err(err("Projective held-out evidence"))}
+ let q:[[f64;2];4]=serde_json::from_value(f["polygon_px"].clone())?;let mut norm=[[0;2];4];
+ for k in 0..4{for a in 0..2{let size=if a==0{m.width}else{m.height}as f64;let z=q[k][a]/size;if !(0.0..1.).contains(&z){return Err(err("Projective corner outside source"))}norm[k][a]=(z*1e6).round()as u32;}}frames.push(norm);
+ }
+ let quad=douno_linear_render::projective_placement::TemporalQuad{frames};if !quad.valid(){return Err(err("Invalid projective quad"))}
+ let v=commands::view(j)?;if v.status.revision!=m.revision||v.status.document_sha256!=m.document_sha256{return Err(err("Journal changed during projective proof"))}
+ let item=v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|x|x.id==overlay).ok_or("Unknown overlay")?;
+ let Source::Media(sha)=&item.source else{return Err(err("Expected overlay media"))};
+ let op=commands::Edit::SetProjectivePlacement{id:overlay.into(),source_sha256:sha.clone(),source_start:item.source_range.start.ticks,reference_id:reference.into(),reference_sha256:m.source_sha256,reference_start:m.source_start,track_id:track,evidence_sha256:format!("{:x}",Sha256::digest(&bytes)),quad};
+ let req=commands::Request{expected_revision:m.revision,request_id:format!("projective:{}",key(&(m.revision,&op))?),change:commands::Action::Edit{ops:vec![op]}};
+ let receipt=commands::preview(j,&req)?;save_new(out,&req)?;Ok(json!({"preview":receipt,"frames":rows.len(),"applied":false,"scope":"source-bound projective candidate; explicit review; no metric claim"}))
+ }
