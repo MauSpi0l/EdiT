@@ -52,7 +52,9 @@ def run(bundle,masks,depth=None):
             row,measured=r['frames'][i],r['measured'][i];require(row['frame']==measured['frame']==i,'frame binding')
             require(len(row['items'])<=32 and len(measured['observations'])<=32 and len(m['ranked_regions'][i])<=8,'object budget')
             ids=set();surfaces={};owner=np.zeros(w*h,np.uint8)
-            obs={(o['id'],o.get('detection_index')) for o in measured['observations']}
+            observations=measured['observations'];obs={(o['id'],o.get('detection_index')) for o in observations}
+            indices=[o['detection_index'] for o in observations if o.get('detection_index') is not None]
+            require(len({o['id'] for o in observations})==len(observations) and len(set(indices))==len(indices) and all(type(j)==int and j>=0 for j in indices),'measured identity partition')
             for x in row['items']:
                 id=x['id'];require(type(id)==int and id>0 and id not in ids,'duplicate identity');ids.add(id)
                 require(type(x['uncertainty']) in (int,float) and 0<=x['uncertainty']<=1,'uncertainty')
@@ -96,7 +98,7 @@ def run(bundle,masks,depth=None):
                     relations.append(dict(nearer=near,farther=far,margin=gap));audit['depth_pairs']+=1
             out.append(dict(frame=i,raster_sha256=hashes[i],original_ranked_regions=ranked,region_correlations=correlations,measured_objects=list(surfaces.values()),relative_depth_relations=relations,unassigned_pixel_fraction=float(1-owner.mean())))
     audit['elapsed_ms']=(time.perf_counter()-t)*1000
-    return dict(source_sha256=m['source_sha256'],association=r['association'],manifest_sha256=mh,mask_report_sha256=rh,depth_report_sha256=dh,frames=out,audit=audit,applied=False,scope='measured composition descriptors, not subjective aesthetics or automatic reframing')
+    return dict(source_sha256=m['source_sha256'],grid=[w,h],association=r['association'],manifest_sha256=mh,mask_report_sha256=rh,depth_report_sha256=dh,frames=out,audit=audit,applied=False,scope='measured composition descriptors, not subjective aesthetics or automatic reframing')
 def main():
     p=argparse.ArgumentParser()
     for k in ('bundle','masks','output'):p.add_argument('--'+k,required=True)
