@@ -11,7 +11,8 @@ def main():
  p=argparse.ArgumentParser()
  for k in ('exe','bundle','model','sha','sam','sam-sha','output'):p.add_argument('--'+k,required=True)
  p.add_argument('--association',choices=['baseline','t08','history','partition_parallel'],default='history')
- p.add_argument('--provider',choices=['historical','requested','context_fallback','context_safe'],default='historical');p.add_argument('--class-id',type=int,default=0);p.add_argument('--quality',action='store_true');p.add_argument('--cuts',type=int,nargs='*',default=[]);p.add_argument('--no-measurement-cache',action='store_true');a=p.parse_args()
+ p.add_argument('--provider',choices=['historical','requested','context_fallback','context_safe'],default='historical');p.add_argument('--class-id',type=int,default=0);p.add_argument('--quality',action='store_true');p.add_argument('--cuts',type=int,nargs='*',default=[]);p.add_argument('--no-measurement-cache',action='store_true');p.add_argument('--decoder-batch',type=int,choices=[1,2,4,8],default=1);a=p.parse_args()
+ if a.decoder_batch!=1 and a.provider!='context_safe':raise ValueError('batch requires context_safe')
  if not 0<=a.class_id<80:raise ValueError('explicit COCO class')
  provider_stats=[]
  root=Path(a.bundle);m=json.loads((root/'manifest.json').read_text());w,h=m['width'],m['height'];n=len(m['raster_sha256'])
@@ -31,7 +32,7 @@ def main():
   rows.append(dict(frame=i,cut=i in cuts,detections=ds))
  def provider(i,req):
   nonlocal model,safe
-  if model is None:model=sam_model(a.sam);safe=ContextSafeProvider(det,model,a.class_id)
+  if model is None:model=sam_model(a.sam);safe=ContextSafeProvider(det,model,a.class_id,a.decoder_batch)
   rgb=planes[i][1]
   if a.provider=='context_safe':
    result,stats=safe.get(rgb,req,rows[i]['detections'],reports[i]);provider_stats.append(dict(frame=i,mode='context_safe',**stats));return result
@@ -50,7 +51,7 @@ def main():
   return result
  with tempfile.TemporaryDirectory() as tmp:
   result,_,_=native(str(Path(a.exe).resolve()),m['source_sha256'],planes,rows,provider,Path(tmp),'timeline',exact_reuse=True,exact_hold=True,association=a.association,quality=a.quality)
-  result['provider_audit']=dict(mode=a.provider,class_id=a.class_id,frames=provider_stats,measurement=measure.audit,model_loads=int(model is not None),explicit_cuts=sorted(cuts))
+  result['provider_audit']=dict(mode=a.provider,class_id=a.class_id,frames=provider_stats,measurement=measure.audit,model_loads=int(model is not None),explicit_cuts=sorted(cuts),decoder_batch=a.decoder_batch)
   with open(a.output,'x') as f:json.dump(result,f,allow_nan=False)
  print(json.dumps(dict(frames=n,association=a.association,identities=sorted({x['id'] for f in result['frames'] for x in f['items']}),audit=result['audit'],applied=False)))
 if __name__=='__main__':main()
