@@ -42,3 +42,20 @@ fn stereo(w:&craft_channel::AudioWindow)->Result<Vec<[f32;2]>>{
 #[cfg(test)]mod audio_tests{use super::*;use crate::audio_queue::AudioQueue;
  #[test]fn audition_epoch(){let mut q=AudioQueue::new(2);let p=q.plan(1,4,6,2).unwrap();let w=craft_channel::AudioWindow{start:4,frames:2,rate:48000,channels:1,pcm:vec![0.25,-0.5],ipc_us:0};let frames=stereo(&w).unwrap();assert!(!q.commit_frames(p,2,4,&frames));assert!(q.commit_frames(p,1,4,&frames));assert_eq!(q.pop(),Some([0.25,0.25]));assert_eq!(q.pop(),Some([-0.5,-0.5]));}
 }
+
+/// Consolidated source preview. A/V publication is atomic at the API boundary:
+/// no output is returned unless the source, both channels and every composited frame pass.
+pub struct SourcePreview{pub width:u32,pub height:u32,pub pts:Vec<i64>,pub timescale:u32,pub rgb:Vec<Vec<u8>>,pub audio_start:u64,pub stereo:Vec<[f32;2]>,pub transport_us:u64}
+impl Preview{
+ pub fn paired(&self,path:&Path,sha:&str,index:&Index,start:usize,count:usize,parallel:bool,cancel:&(dyn Fn()->bool+Sync))->Result<SourcePreview>{
+  let batch=craft_channel::paired(path,sha,index,start,count,parallel,cancel)?;
+  let mut rgb=Vec::with_capacity(count);let mut pts=Vec::with_capacity(count);
+  for frame in &batch.video.frames{
+   if cancel(){return Err("source preview cancelled".into())}
+   rgb.push(self.composite(batch.video.width,batch.video.height,&frame.rgba)?);pts.push(frame.pts);
+  }
+  let stereo=stereo(&batch.audio)?;
+  if cancel()||douno_media_io::hash(path)?!=sha{return Err("source changed during composition".into())}
+  Ok(SourcePreview{width:batch.video.width,height:batch.video.height,pts,timescale:batch.video.timescale,rgb,audio_start:batch.audio.start,stereo,transport_us:batch.elapsed_us})
+ }
+}
