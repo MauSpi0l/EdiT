@@ -14,7 +14,7 @@ class ProviderPlan:
         require(len(grid)==2 and all(type(x)==int and 16<=x<=192 for x in grid),'provider grid')
         require(set(configs)==set(ORDER) and all(digest(v) for v in configs.values()),'provider config digests')
         self.source=source;self.grid=grid;self.association=association;self.budget=budget;self.configs=configs.copy()
-        self.jobs={};self.used=0
+        self.jobs={};self.receipts={};self.used=0
     def frame(self,index,raster,available,demand,identity_context):
         require(type(index)==int and 0<=index<120 and digest(raster) and digest(identity_context),'provider frame')
         require(set(available)<=set(ORDER) and set(demand)<=set(ORDER),'provider stages')
@@ -30,9 +30,12 @@ class ProviderPlan:
                 require(all(parents),'available evidence without parent')
                 payload=available[stage];require(isinstance(payload,dict) and digest(payload.get('report_sha256')),'provider receipt')
                 receipt=evidence_key(stage,'imported-v1',[key,payload])
+                require(key not in self.receipts or self.receipts[key]==receipt,'conflicting provider receipt')
+                self.receipts[key]=receipt
                 rows[stage]=dict(state='imported',job=key,receipt=receipt,parents=parents,evidence=payload)
             elif stage not in required:rows[stage]=dict(state='not_requested',job=key,parents=parents)
             elif not all(parents):rows[stage]=dict(state='blocked_dependency',job=key,parents=parents)
+            elif stage in ('depth','geometry') and rows['masks'].get('evidence',{}).get('count')==0:rows[stage]=dict(state='blocked_no_measured_surface',job=key,parents=parents)
             elif key in self.jobs:rows[stage]=dict(state=self.jobs[key],job=key,parents=parents,reused_request=True)
             elif self.used>=self.budget:rows[stage]=dict(state='deferred_budget',job=key,parents=parents)
             else:
