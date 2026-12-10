@@ -40,4 +40,27 @@ class Adapter(unittest.TestCase):
             self.assertIsNotNone(x);self.assertIsNotNone(y)
             self.assertEqual(x['accept_reason'],y['accept_reason'])
             np.testing.assert_array_equal(x['mask'],y['mask'])
+    def test_injected_failure_aborts_and_fresh_retry_preserves_order(self):
+        class Flaky(FakePredictor):
+            failed=False
+            def predict(self,box,multimask_output):
+                if np.asarray(box).ndim==2 and not multimask_output and not Flaky.failed:
+                    Flaky.failed=True
+                    raise RuntimeError('injected decoder retry failure')
+                return super().predict(box,multimask_output)
+        modules={
+            'learned_provider':types.SimpleNamespace(torch_cpu=lambda:types.SimpleNamespace(inference_mode=contextlib.nullcontext)),
+            'sam2':types.ModuleType('sam2'),
+            'sam2.sam2_image_predictor':types.SimpleNamespace(SAM2ImagePredictor=Flaky)}
+        rgb=np.zeros((32,32,3),np.uint8)
+        selection={'regions':[{'bbox':[x/32,2/32,8/32,8/32]} for x in (1,5,9,13,17)]}
+        with patch.dict(sys.modules,modules):
+            with self.assertRaisesRegex(RuntimeError,'injected decoder retry failure'):
+                gather(rgb,selection,None,decoder_batch=4)
+            rows,stats=gather(rgb,selection,None,decoder_batch=4)
+            serial,_=gather(rgb,selection,None,decoder_batch=1)
+        self.assertEqual([r['prompt'] for r in rows],list(range(5)))
+        self.assertEqual(stats['retry_calls'],2)
+        for a,b in zip(rows,serial):
+            np.testing.assert_array_equal(raw_choice(a)['mask'],raw_choice(b)['mask'])
 if __name__=='__main__':unittest.main()
