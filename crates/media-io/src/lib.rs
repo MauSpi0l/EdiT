@@ -14,3 +14,5 @@ pub fn natural_cmp(a:&str,b:&str)->std::cmp::Ordering{fn parts(s:&str)->Vec<(boo
 pub mod vfr;
 
 pub mod provider;
+
+pub mod filmcraft_sniff;

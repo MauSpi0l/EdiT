@@ -64,3 +64,5 @@ pub struct Project { pub schema:u32,pub seed:u64,pub tone:String,pub profile:Out
 #[cfg(test)] mod tests { use super::*; #[test] fn time_roundtrip(){let p=OutputProfile{width:1920,height:1080,fps:Rational{num:30,den:1}}; assert_eq!(p.samples_at(900),1_440_000); assert_eq!(p.frame_at(1_440_000),900); } }
 
 pub mod semantic;
+
+pub mod filmcraft_timecode;

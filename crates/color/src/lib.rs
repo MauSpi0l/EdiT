@@ -28,3 +28,5 @@ pub fn scopes(data:&[u8],width:usize)->Option<Scopes>{if width==0||data.len()%3!
 
 pub mod advanced;
 pub mod signal;
+
+pub mod filmcraft_signal;
