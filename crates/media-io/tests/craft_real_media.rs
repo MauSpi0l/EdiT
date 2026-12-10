@@ -12,3 +12,16 @@ fn craft_real_media(){
  let audio=p.join("source.flac");let h=douno_media_io::hash(&audio).unwrap();let window=douno_media_io::craft_channel::audio(&audio,&h,1234,2048,&||false).unwrap();assert_eq!(window.pcm,&pcm[1234..3282]);
  assert!(douno_media_io::craft_channel::video(&video,&hash,&index,0,1,&||true).is_err());
 }
+
+#[test]
+#[ignore="requires separate provider and real media fixture"]
+fn paired_native_av(){
+ let p=PathBuf::from(std::env::var_os("EDIT_CRAFT_FIXTURES").unwrap()).join("source-av.mp4");
+ let idx=douno_media_io::vfr::inspect(&p).unwrap();let sha=douno_media_io::hash(&p).unwrap();
+ let serial=douno_media_io::craft_channel::paired(&p,&sha,&idx,2,8,false,&||false).unwrap();
+ let parallel=douno_media_io::craft_channel::paired(&p,&sha,&idx,2,8,true,&||false).unwrap();
+ assert_eq!(serial.audio.start,4000);assert_eq!(serial.audio.frames,16000);assert_eq!(serial.audio.pcm,parallel.audio.pcm);
+ assert_eq!(serial.video.frames.len(),8);for(a,b)in serial.video.frames.iter().zip(&parallel.video.frames){assert_eq!(a.pts,b.pts);assert_eq!(a.rgba,b.rgba);}
+ assert!(douno_media_io::craft_channel::paired(&p,&sha,&idx,2,8,true,&||true).is_err());
+ println!("paired A/V serial_us={} parallel_us={} samples={} frames={}",serial.elapsed_us,parallel.elapsed_us,serial.audio.frames,serial.video.frames.len());
+}
