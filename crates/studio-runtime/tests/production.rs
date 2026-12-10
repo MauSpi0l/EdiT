@@ -418,5 +418,21 @@ fn timeline_tracking_mask_roundtrip(){
  let scopes=timeline_scopes::read(&j,2,&dir.join("scopes.json"),&r).unwrap();assert_eq!(scopes["revision"],1);assert!(scopes["channels"]["r"]["max"].as_f64().unwrap()>70.);
  let out=dir.join("tracked.mp4");let result=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(result["frames"],3);assert_eq!(result["samples_per_channel"],4800);
  let mut bad=serde_json::to_value(&rep).unwrap();bad["raster_sha256"][1]=json!("0".repeat(64));let wrong=dir.join("wrong.json");save_new(&wrong,&bad).unwrap();assert!(timeline_tracking::request(&j,&item,track,&wrong,&dir.join("bad-edit.json"),&r).is_err());
+ // Explicit reviewed fractional-alpha fixture. This tests transport and
+ // compositor, not neural or solver correctness (the source is uniform red).
+ let mut av=serde_json::to_value(&rep).unwrap();let mut a:Vec<u16>=mask.iter().map(|&v|u16::from(v)*65535).collect();
+ for y in 0..h{a[y*w+w/2-1]=32768;}
+ let raw:Vec<u8>=a.iter().flat_map(|v|v.to_le_bytes()).collect();
+ let receipts:Vec<_>=(0..3).map(|i|json!({"frame":i,"id":track,"binary_sha256":format!("{:x}",Sha256::digest(&mask)),"alpha_sha256":format!("{:x}",Sha256::digest(&raw)),"alpha16":a,"unknown_count":2*h,"residual":0.0})).collect();
+ av["quality"]=json!({"alpha":receipts});let alpha_report=dir.join("alpha-report.json");save_new(&alpha_report,&av).unwrap();
+ let mut bad_alpha=av.clone();bad_alpha["quality"]["alpha"][1]["alpha_sha256"]=json!("0".repeat(64));let bad_path=dir.join("alpha-bad.json");save_new(&bad_path,&bad_alpha).unwrap();assert!(timeline_tracking::request_alpha(&j,&item,track,&bad_path,&dir.join("bad-alpha-edit.json"),&r).is_err());
+ let alpha_request=dir.join("alpha-edit.json");let ar=timeline_tracking::request_alpha(&j,&item,track,&alpha_report,&alpha_request,&r).unwrap();assert_eq!(ar["alpha_mode"],true);
+ let edit=commands::read_request(&alpha_request).unwrap();commands::commit(&j,edit).unwrap();
+ let ap=dir.join("alpha.ppm");let receipt=sequence::proof(&j,2,320,&ap,&r).unwrap();assert_eq!(receipt["revision"],2);
+ let bytes=fs::read(&ap).unwrap();let data=bytes.splitn(4,|&x|x==b'\n').nth(3).unwrap();
+ assert!(data[(90*320+70)*3]>180);assert!(data[(90*320+250)*3]<10);
+ assert!((155..160).any(|x|{let n=data[(90*320+x)*3];n>25&&n<220}),"fractional boundary not visible");
+ let out_alpha=dir.join("tracked-alpha.mp4");let res=sequence::render(&j,&out_alpha,&dir.join("cache"),&r,128).unwrap();assert_eq!(res["frames"],3);
+ println!("PR015_ALPHA_EDITOR_ACCEPTANCE frames=3 alpha16=true hash_rejection=true fractional_boundary=true export=true");
  println!("PR015_TRACKING_EDITOR_ACCEPTANCE frames=3 association=partition_parallel provider_calls=1 propagated=2 export_frames=3 samples=4800 source_mismatch_rejected=true scopes=true");
 }
