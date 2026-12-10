@@ -1,0 +1,19 @@
+{
+  "version": "0.9.0",
+  "prior_paths_retained": 211,
+  "crates": 15,
+  "local_static_checks": [
+    "TOML and JSON parse",
+    "all prior paths retained",
+    "CI archive Git blob exact match"
+  ],
+  "ci_commit": "15e865578b8392846bd81b14170de84bc96ac05f",
+  "ci_archive_blob": "a2d9b4dd6e93009903ca177642d6bfe5592053bf",
+  "local_rust_compile": false,
+  "previous_089_windows_desktop_build": "success",
+  "previous_089_windows_artifact": 16087145950,
+  "full_workspace_ci": "submitted; pending verification",
+  "native_connector_acceptance": "test written; not yet executed",
+  "gpu_hardware": "not tested",
+  "windows_gui_runtime": "not tested"
+}

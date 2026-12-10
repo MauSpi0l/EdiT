@@ -1,0 +1,116 @@
+{
+  "scope": "independent Python equation reproduction and FFmpeg RGB range contract; not compiled Rust",
+  "random_colors_per_look": 20000,
+  "looks": {
+    "neutral": {
+      "mean_abs_linear_rgb_change": 9.547918011776346e-19,
+      "mean_luma": 0.5010453440227135
+    },
+    "vivid": {
+      "mean_abs_linear_rgb_change": 0.061028383079616166,
+      "mean_luma": 0.5377928829813665
+    },
+    "electric": {
+      "mean_abs_linear_rgb_change": 0.08411027449230635,
+      "mean_luma": 0.5629994267988928
+    },
+    "amber-teal": {
+      "mean_abs_linear_rgb_change": 0.05441388405657933,
+      "mean_luma": 0.54716226717845
+    },
+    "golden": {
+      "mean_abs_linear_rgb_change": 0.0540415973369668,
+      "mean_luma": 0.5490630884710893
+    },
+    "noir": {
+      "mean_abs_linear_rgb_change": 0.22549723303439673,
+      "mean_luma": 0.5846198556786072
+    },
+    "editorial": {
+      "mean_abs_linear_rgb_change": 0.03997952295640165,
+      "mean_luma": 0.5404238304724626
+    },
+    "pastel": {
+      "mean_abs_linear_rgb_change": 0.07276344428395436,
+      "mean_luma": 0.45551285585082935
+    },
+    "night": {
+      "mean_abs_linear_rgb_change": 0.021660626029537937,
+      "mean_luma": 0.49609818437804787
+    },
+    "forest": {
+      "mean_abs_linear_rgb_change": 0.04221922188319807,
+      "mean_luma": 0.5366301208088415
+    },
+    "film": {
+      "mean_abs_linear_rgb_change": 0.029714624773781378,
+      "mean_luma": 0.5244223532477428
+    },
+    "crimson": {
+      "mean_abs_linear_rgb_change": 0.06842209828332461,
+      "mean_luma": 0.5582983141936878
+    }
+  },
+  "neutral_max_abs_error_f64": 1.1102230246251565e-16,
+  "monotonic_neutral_curve": true,
+  "cache_roundtrip_cases": 304,
+  "cache_examples": [
+    {
+      "input_bytes": 4096,
+      "payload_bytes": 64,
+      "compressed": true
+    },
+    {
+      "input_bytes": 4096,
+      "payload_bytes": 4096,
+      "compressed": false
+    },
+    {
+      "input_bytes": 4096,
+      "payload_bytes": 4096,
+      "compressed": false
+    }
+  ],
+  "ffmpeg_range": {
+    "tv": [
+      [
+        0,
+        0,
+        0,
+        65535
+      ],
+      [
+        33387,
+        33387,
+        33387,
+        65535
+      ],
+      [
+        65283,
+        65283,
+        65283,
+        65535
+      ]
+    ],
+    "pc": [
+      [
+        0,
+        0,
+        0,
+        65535
+      ],
+      [
+        32768,
+        32768,
+        32768,
+        65535
+      ],
+      [
+        65280,
+        65280,
+        65280,
+        65535
+      ]
+    ]
+  }
+}

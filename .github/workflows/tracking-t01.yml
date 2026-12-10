@@ -1,0 +1,56 @@
+name: T01 tracking foundation
+on:
+  push:
+    branches: ['feature/pr014-tracking-t01']
+    paths: ['crates/linear-render/src/multi_tracking.rs','crates/linear-render/src/lib.rs','crates/studio-runtime/src/main.rs','providers/tracking/**','providers/spatial/yolox_provider.py','.github/workflows/tracking-t01.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tracking-t01-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt
+      - run: python -m py_compile providers/tracking/*.py
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-linear-render multi_tracking::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render object_tracking::tests
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: python providers/tracking/track_t01_bench.py target/release/douno-studio tracking-bench.json
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Real video execution smoke, not annotated accuracy
+        run: |
+          curl --fail --location --max-time 180 --max-filesize 33554432 -o nano.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx
+          echo 'c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d  nano.onnx' | sha256sum -c -
+          curl --fail --location --max-time 120 --max-filesize 33554432 -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.12.0/samples/data/vtest.avi
+          sha256sum vtest.avi > video-sha256.txt
+          ffmpeg -v error -i vtest.avi -t 3 -an -vf fps=30 -c:v libx264 -pix_fmt yuv420p -threads 1 sample.mp4
+          python providers/tracking/track_video_t01.py --exe target/release/douno-studio --source sample.mp4 --count 60 --class-id 0 --nano nano.onnx --nano-sha c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d --output video-track.json
+          python providers/tracking/mot_export.py video-track.json video-track.txt --width 768 --height 576
+          python -c 'import json; r=json.load(open("video-track.json")); assert len(r["frames"])==60 and r["detector_calls"]+r["exact_detector_cache_hits"]==60 and not r["applied"]; print(json.dumps({k:r[k] for k in ("input_ms","detector_ms","detector_calls","exact_detector_cache_hits","native_telemetry")})); print("observed",sum(o["bbox"] is not None for f in r["frames"] for o in f["observations"]))'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t01-tracking-evidence
+          path: |
+            tracking-bench.json
+            video-track.json
+            video-track.txt
+            video-sha256.txt
+          if-no-files-found: warn
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-linear-render multi_tracking::tests
+      - run: cargo +1.85.0 check --locked -p douno-studio

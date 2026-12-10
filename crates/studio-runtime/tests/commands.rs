@@ -1,0 +1,204 @@
+use douno_studio::{commands::{self, Action, Edit, Request}, migration, load};
+use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicUsize,Ordering}};
+const RED:&str="v:8cf4422ae61ce38038243bbb";
+const BLUE:&str="v:bfecacfbe2360231c1f4ce0f";
+struct Fixture(PathBuf);
+impl Drop for Fixture {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+impl Fixture {
+    fn new()->Self {
+        static N:AtomicUsize=AtomicUsize::new(0);
+        let p=std::env::temp_dir().join(format!("studio-pr004-{}-{}",std::process::id(),N.fetch_add(1,Ordering::Relaxed)));
+        fs::create_dir(&p).unwrap();
+        let demo=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
+        for f in ["red.mp4","blue.mp4","green.mp4","music.wav","production.studio.json"] {fs::copy(demo.join(f),p.join(f)).unwrap();}
+        migration::migrate(&p.join("production.studio.json"),&p.join("v2.json")).unwrap();
+        commands::init(&p.join("v2.json"),&p.join("journal")).unwrap();
+        Self(p)
+    }
+    fn journal(&self)->PathBuf { self.0.join("journal") }
+    fn request(&self, rev:u64,id:&str,change:Action)->douno_studio::Result<commands::Receipt> {commands::commit(&self.journal(),Request{expected_revision:rev,request_id:id.into(),change})}
+    fn status(&self)->commands::Status {commands::status(&self.journal()).unwrap()}
+}
+fn move_red()->Action {Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::MoveVideo{id:RED.into(),track:"V2".into(),start_frame:10}]}}
+#[test] fn linked_move_undo_redo_persistent() {
+    let f=Fixture::new(); let initial=f.status();
+    let r=f.request(0,"move",move_red()).unwrap(); assert_eq!(r.revision,1);assert_eq!(r.affected_items.len(),3);
+    let path=f.0.join("edited.json"); commands::snapshot(&f.journal(),&path).unwrap();
+    let d:migration::Document=serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let v2=d.sequence.tracks.iter().find(|t|t.id=="V2").unwrap(); assert_eq!(v2.items[0].timeline.start.ticks,10);assert_eq!(v2.items[0].timeline.end_exclusive.ticks,160);
+    for prefix in ["a:","g:"] {let item=d.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==format!("{}{}",prefix,&RED[2..])).unwrap();assert_eq!(item.timeline.start.ticks,10);}
+    assert!(load(&path).is_err(),"never render edited V2 through lossy Compatible projection");
+    assert_eq!(f.request(0,"move",move_red()).unwrap(),r);
+    assert!(f.request(0,"stale",Action::Undo).is_err());
+    assert!(f.request(1,"move",Action::Undo).is_err());
+    f.request(1,"undo",Action::Undo).unwrap(); assert_eq!(f.status().document_sha256,initial.document_sha256);assert!(f.status().compatible_projection);
+    let restored=f.0.join("undone.json");commands::snapshot(&f.journal(),&restored).unwrap();assert!(load(&restored).is_ok());
+    f.request(2,"redo",Action::Redo).unwrap(); assert_eq!(f.status().document_sha256,r.document_sha256);assert!(!f.status().compatible_projection);
+    assert_eq!(f.status().revision,3);assert_eq!(f.request(0,"move",move_red()).unwrap(),r);
+}
+#[test] fn invalid_batch_and_locked_items_do_not_publish(){
+    let f=Fixture::new();let before=f.status().document_sha256;
+    for (i,ops) in [vec![Edit::AddVideoTrack{id:"V2".into()},Edit::MoveVideo{id:BLUE.into(),track:"V2".into(),start_frame:150}],vec![Edit::MoveVideo{id:RED.into(),track:"V1".into(),start_frame:10}],vec![Edit::MoveVideo{id:RED.into(),track:"V1".into(),start_frame:i64::MAX}],vec![Edit::SetLocked{id:BLUE.into(),locked:false},Edit::MoveVideo{id:BLUE.into(),track:"V1".into(),start_frame:0}]].into_iter().enumerate(){assert!(f.request(0,&format!("bad{i}"),Action::Edit{ops}).is_err());assert_eq!(f.status().revision,0);assert_eq!(f.status().document_sha256,before);}
+    assert!(!f.journal().join("event-000001.json").exists());
+    f.request(0,"unlock",Action::Edit{ops:vec![Edit::SetLocked{id:BLUE.into(),locked:false}]}).unwrap();assert_eq!(f.status().revision,1);
+}
+#[test] fn branch_and_chain_tamper(){
+    let f=Fixture::new();f.request(0,"move",move_red()).unwrap();f.request(1,"undo",Action::Undo).unwrap();
+    f.request(2,"branch",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"Alternate".into()}]}).unwrap();assert_eq!(f.status().redo_depth,0);assert!(f.request(3,"redo",Action::Redo).is_err());
+    let event=f.journal().join("event-000002.json");let mut e:serde_json::Value=serde_json::from_slice(&fs::read(&event).unwrap()).unwrap();e["receipt"]["document_sha256"]=serde_json::json!("tampered");fs::write(event,serde_json::to_vec(&e).unwrap()).unwrap();assert!(commands::status(&f.journal()).is_err());
+}
+#[test] fn exclusive_writer_and_snapshot_rules(){
+    let f=Fixture::new();let lock=f.journal().join(".edit.lock");fs::write(&lock,b"external writer").unwrap();assert!(f.request(0,"move",move_red()).is_err());fs::remove_file(lock).unwrap();assert_eq!(f.status().revision,0);
+    assert!(commands::snapshot(&f.journal(),&f.0.join("v2.json")).is_err());
+    assert!(commands::snapshot(&f.journal(),&f.journal().join("bad.json")).is_err());
+    fs::write(f.0.join("red.mp4"),b"tampered media").unwrap();let out=f.0.join("bad.json");assert!(commands::snapshot(&f.journal(),&out).is_err());assert!(!out.exists());
+}
+#[test] fn cli_edit_path(){
+    let f=Fixture::new();let input=f.0.join("request.json");fs::write(&input,serde_json::to_vec(&Request{expected_revision:0,request_id:"cli".into(),change:move_red()}).unwrap()).unwrap();
+    let out=std::process::Command::new(env!("CARGO_BIN_EXE_douno-studio")).arg("edit-commit").arg(f.journal()).arg(input).output().unwrap();assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));let r:commands::Receipt=serde_json::from_slice(&out.stdout).unwrap();assert_eq!(r.revision,1);assert_eq!(f.status().revision,1);
+}
+
+#[test] fn preflight_matches_commit_and_limits_input(){
+    let f=Fixture::new(); let req=Request{expected_revision:0,request_id:"preview".into(),change:move_red()};
+    let receipt=commands::preview(&f.journal(),&req).unwrap();assert_eq!(f.status().revision,0);assert!(!f.journal().join("event-000001.json").exists());
+    assert_eq!(commands::commit(&f.journal(),req).unwrap(),receipt);
+    let path=f.0.join("oversize.json");fs::write(&path,vec![b' ';65537]).unwrap();assert!(commands::read_request(&path).is_err());
+}
+
+#[test] fn trim_linked_group_and_preserve_title(){
+ let f=Fixture::new();
+ let initial=commands::view(&f.journal()).unwrap();
+ let red=initial.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==RED).unwrap();
+ let end=red.timeline.end_exclusive.ticks;
+ let old_src=red.source_range.start.ticks;
+ let g=initial.document.sequence.tracks.iter().find(|t|t.role==douno_core::project_v2::Role::Graphics).unwrap().items.iter().find(|i|i.id==format!("g:{}", &RED[2..])).unwrap();
+ let title_end=g.timeline.end_exclusive.ticks;
+ assert!(f.request(0,"bad-title",Action::Edit{ops:vec![Edit::TrimVideo{id:RED.into(),start_frame:1,end_frame:end}]}).is_err());
+ assert_eq!(f.status().revision,0);
+ assert!(title_end<end);
+ let action=Action::Edit{ops:vec![Edit::TrimVideo{id:RED.into(),start_frame:0,end_frame:end-1}]};
+ f.request(0,"trim",action).unwrap();
+ let after=commands::view(&f.journal()).unwrap();
+ for prefix in ["v:","a:"]{let i=after.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==format!("{}{}",prefix,&RED[2..])).unwrap();assert_eq!(i.timeline.end_exclusive.ticks,end-1);assert_eq!(i.source_range.start.ticks,old_src);assert_eq!(i.source_range.end_exclusive.ticks,old_src+(end-1)*1600);}
+ f.request(1,"undo-trim",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,initial.document);
+}
+
+const GREEN:&str="v:605b595a3206b2286a79cca7";
+fn edit_op(f:&Fixture,rev:u64,name:&str,op:Edit)->douno_studio::Result<commands::Receipt>{f.request(rev,name,Action::Edit{ops:vec![op]})}
+fn item(d:&migration::Document,id:&str)->douno_core::project_v2::Item{d.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==id).unwrap().clone()}
+#[test] fn split_linked_and_graphics_protected(){
+ let f=Fixture::new();let initial=commands::view(&f.journal()).unwrap();
+ assert!(edit_op(&f,0,"cross",Edit::SplitVideo{id:RED.into(),at_frame:50,new_id:"v:part".into()}).is_err());
+ assert_eq!(f.status().revision,0);
+ edit_op(&f,0,"split",Edit::SplitVideo{id:RED.into(),at_frame:140,new_id:"v:part".into()}).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;
+ assert_eq!(item(&d,RED).timeline.end_exclusive.ticks,140);
+ let right=item(&d,"v:part");let audio=item(&d,"a:v:part");assert_eq!(right.timeline,audio.timeline);assert_eq!(right.source_range,audio.source_range);assert_eq!(right.linked_group,audio.linked_group);
+ assert_eq!(right.source_range.start.ticks,224000);assert_eq!(right.timeline.end_exclusive.ticks,150);
+ assert_eq!(d.sequence.compositions,initial.document.sequence.compositions);
+ f.request(1,"undo",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,initial.document);
+ f.request(2,"redo",Action::Redo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,d);
+}
+#[test] fn slip_preserves_timeline_and_bounds(){
+ let f=Fixture::new();let initial=commands::view(&f.journal()).unwrap().document;
+ assert!(edit_op(&f,0,"bad",Edit::SlipVideo{id:RED.into(),delta_frames:-1}).is_err());
+ edit_op(&f,0,"slip",Edit::SlipVideo{id:RED.into(),delta_frames:3}).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;let a=item(&d,RED);let b=item(&initial,RED);
+ assert_eq!(a.timeline,b.timeline);assert_eq!(a.source_range.start.ticks,b.source_range.start.ticks+4800);
+ assert_eq!(item(&d,&format!("a:{}", &RED[2..])).source_range,a.source_range);
+ assert_eq!(d.sequence.compositions,initial.sequence.compositions);
+}
+#[test] fn roll_and_slide_atomic(){
+ let f=Fixture::new();
+ assert!(edit_op(&f,0,"locked-roll",Edit::RollVideo{left:RED.into(),right:BLUE.into(),delta_frames:-2}).is_err());
+ edit_op(&f,0,"unlock",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
+ let initial=commands::view(&f.journal()).unwrap().document;
+ edit_op(&f,1,"roll",Edit::RollVideo{left:RED.into(),right:BLUE.into(),delta_frames:-2}).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;assert_eq!(item(&d,RED).timeline.end_exclusive.ticks,148);assert_eq!(item(&d,BLUE).timeline.start.ticks,148);assert_eq!(item(&d,BLUE).source_range.start.ticks,4800);assert_eq!(d.sequence.frames,360);
+ f.request(2,"undo",Action::Undo).unwrap();
+ edit_op(&f,3,"slide",Edit::SlideVideo{id:BLUE.into(),delta_frames:-2}).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;
+ assert_eq!(item(&d,BLUE).source_range,item(&initial,BLUE).source_range);assert_eq!(item(&d,BLUE).timeline.start.ticks,148);assert_eq!(item(&d,GREEN).timeline.start.ticks,238);
+ assert_eq!(d.sequence.frames,360);assert_eq!(d.sequence.samples,576000);
+ assert!(edit_op(&f,4,"impossible",Edit::SlideVideo{id:BLUE.into(),delta_frames:999}).is_err());assert_eq!(f.status().revision,4);
+}
+#[test] fn global_ripple_moves_linked_tracks_and_music(){
+ let f=Fixture::new();let before=commands::view(&f.journal()).unwrap().document;
+ assert!(edit_op(&f,0,"locked-ripple",Edit::RippleVideo{id:RED.into(),delta_frames:-2}).is_err());
+ edit_op(&f,0,"unlock",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
+ edit_op(&f,1,"ripple",Edit::RippleVideo{id:BLUE.into(),delta_frames:-5}).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;assert_eq!(d.sequence.frames,355);assert_eq!(d.sequence.samples,568000);
+ assert_eq!(item(&d,GREEN).timeline.start.ticks,235);assert_eq!(item(&d,&format!("a:{}", &GREEN[2..])).timeline.start.ticks,235);
+ assert_eq!(item(&d,&format!("g:{}", &GREEN[2..])).timeline.start.ticks,235);assert_eq!(item(&d,"music:1").timeline.end_exclusive.ticks,355);
+ assert_eq!(item(&d,GREEN).source_range,item(&before,GREEN).source_range);
+ f.request(2,"undo",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document.sequence.frames,360);
+}
+
+#[test]fn static_roto_transaction_reversible(){
+ let f=Fixture::new();let before=f.status();let view=commands::view(&f.journal()).unwrap();
+ let item=view.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==RED).unwrap();
+ let douno_core::project_v2::Source::Media(sha)=&item.source else{panic!("media")};
+ let make=|points,source|Action::Edit{ops:vec![Edit::SetRotoMask{id:RED.into(),source_sha256:source,points_ppm:points,feather_ppm:0}]};
+ let points=vec![[200000,200000],[800000,200000],[800000,800000],[200000,800000]];
+ assert!(f.request(0,"wrong",make(points.clone(),"bad".into())).is_err());
+ assert!(f.request(0,"cross",make(vec![[200000,200000],[800000,800000],[200000,800000],[700000,200000]],sha.clone())).is_err());
+ let receipt=f.request(0,"mask",make(points,sha.clone())).unwrap();assert_eq!(receipt.affected_items,vec![RED.to_string()]);
+ assert_eq!(commands::view(&f.journal()).unwrap().document.effects.len(),1);
+ f.request(1,"undo-mask",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+ f.request(2,"redo-mask",Action::Redo).unwrap();assert_eq!(f.status().document_sha256,receipt.document_sha256);
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn source_mask_report_to_rendered_journal(){
+ let f=Fixture::new();let r=douno_studio::Runner::default();let ppm=f.0.join("source.ppm");
+ let proof=douno_studio::sequence::mask_source_proof(&f.journal(),RED,0,&ppm,&r).unwrap();
+ let report=f.0.join("provider.json");let request=f.0.join("mask.json");
+ let mut v=serde_json::json!({"schema":1,"provider":"opencv","state":"mask_candidate","applied":false,"grid":proof["grid"],"input_a_sha256":"wrong","polygon":[[0.2,0.2],[0.8,0.2],[0.8,0.8],[0.2,0.8]]});
+ fs::write(&report,serde_json::to_vec(&v).unwrap()).unwrap();
+ assert!(douno_studio::sequence::mask_request(&f.journal(),RED,0,0,&report,&request,&r).is_err());
+ v["input_a_sha256"]=proof["input_a_sha256"].clone();fs::write(&report,serde_json::to_vec(&v).unwrap()).unwrap();
+ let before=f.0.join("before.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&before,&r).unwrap();
+ douno_studio::sequence::mask_request(&f.journal(),RED,0,0,&report,&request,&r).unwrap();
+ assert_eq!(f.status().revision,0);let req=commands::read_request(&request).unwrap();commands::commit(&f.journal(),req).unwrap();
+ let after=f.0.join("after.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&after,&r).unwrap();
+ assert_ne!(fs::read(&before).unwrap(),fs::read(&after).unwrap());
+ f.request(1,"undo-roto",Action::Undo).unwrap();let restored=f.0.join("restored.ppm");
+ douno_studio::sequence::proof(&f.journal(),0,160,&restored,&r).unwrap();assert_eq!(fs::read(&before).unwrap(),fs::read(&restored).unwrap());
+}
+
+#[test]fn raster_mask_transaction_reversible(){
+ let f=Fixture::new();let before=f.status();let view=commands::view(&f.journal()).unwrap();
+ let douno_core::project_v2::Source::Media(sha)=&item(&view.document,RED).source else{panic!("media")};
+ let make=|hex:&str|Edit::SetRasterMask{id:RED.into(),source_sha256:sha.clone(),width:3,height:3,runs_hex:hex.into()};
+ assert!(edit_op(&f,0,"bad-raster",make("000affff")).is_err());
+ let receipt=edit_op(&f,0,"raster",make("0004ffff000180000004ffff")).unwrap();
+ assert_eq!(receipt.affected_items,vec![RED.to_string()]);
+ f.request(1,"undo-raster",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+ f.request(2,"redo-raster",Action::Redo).unwrap();assert_eq!(f.status().document_sha256,receipt.document_sha256);
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn raster_and_contours_render_and_undo(){
+ let f=Fixture::new();let r=douno_studio::Runner::default();let before=f.0.join("base.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&before,&r).unwrap();
+ let view=commands::view(&f.journal()).unwrap().document;let douno_core::project_v2::Source::Media(sha)=&item(&view,RED).source else{panic!("media")};
+ let raster=Edit::SetRasterMask{id:RED.into(),source_sha256:sha.clone(),width:3,height:3,runs_hex:"0004ffff000100000004ffff".into()};
+ edit_op(&f,0,"raster-render",raster).unwrap();let after=f.0.join("raster.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&after,&r).unwrap();assert_ne!(fs::read(&before).unwrap(),fs::read(&after).unwrap());
+ let rect=|a,b|vec![[a,a],[b,a],[b,b],[a,b]];
+ edit_op(&f,1,"nested-render",Edit::SetContourMask{id:RED.into(),source_sha256:sha.clone(),loops_ppm:vec![rect(100000,900000),rect(300000,700000)]}).unwrap();
+ let vector=f.0.join("vector.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&vector,&r).unwrap();assert_ne!(fs::read(&before).unwrap(),fs::read(&vector).unwrap());
+ f.request(2,"undo-vector",Action::Undo).unwrap();let replay=f.0.join("replay.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&replay,&r).unwrap();assert_eq!(fs::read(&after).unwrap(),fs::read(&replay).unwrap());
+ f.request(3,"undo-raster",Action::Undo).unwrap();let restored=f.0.join("restored-raster.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&restored,&r).unwrap();assert_eq!(fs::read(&before).unwrap(),fs::read(&restored).unwrap());
+}
+
+#[test] fn timeline_effect_dependency_and_undo(){
+ let f=Fixture::new();let before=douno_studio::timeline_plan::plan(&f.journal(),0,12).unwrap();let view=commands::view(&f.journal()).unwrap();
+ let item=view.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==RED).unwrap();
+ let douno_core::project_v2::Source::Media(source)=&item.source else{panic!("media")};
+ let motion=douno_studio::timeline_effects::Motion{zoom_ppm:1000000,x_ppm:0,y_ppm:0,rotation_mdeg:0,opacity_ppm:1000000,exposure_milli_ev:1000,opacity_keys:vec![]};
+ let op=Edit::SetMotion{id:RED.into(),source_sha256:source.clone(),motion};
+ f.request(0,"motion",Action::Edit{ops:vec![op]}).unwrap();
+ let after=douno_studio::timeline_plan::plan(&f.journal(),0,12).unwrap();
+ for (a,b) in before["frames"].as_array().unwrap().iter().zip(after["frames"].as_array().unwrap()){
+ assert_eq!(a["audio"],b["audio"]);assert_eq!(a["source_video"],b["source_video"]);assert_eq!(a["spatial_inputs"],b["spatial_inputs"]);assert_ne!(a["visual"],b["visual"]);}
+ f.request(1,"undo-motion",Action::Undo).unwrap();let undo=douno_studio::timeline_plan::plan(&f.journal(),0,12).unwrap();assert_eq!(before["frames"],undo["frames"]);assert_eq!(before["document_sha256"],undo["document_sha256"]);
+}

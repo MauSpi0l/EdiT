@@ -1,0 +1,28 @@
+{
+  "version": "0.8.5",
+  "prior_paths_preserved": 152,
+  "source_files": 166,
+  "crates": 14,
+  "checks": {
+    "toml_json_python_syntax": "passed",
+    "local_crate_paths": "passed",
+    "independent_numpy_motion_probe": "passed",
+    "rust_compile": "motion-graphics crate compiled and tested on GitHub Actions Windows and Ubuntu; full workspace not run",
+    "gpu_device": "not tested",
+    "native_audio_device": "not tested",
+    "compiled_integration": "added not executed",
+    "github": "initial motion crate plus workflow published; both CI jobs successful; full cumulative source not uploaded"
+  },
+  "scope": "not certified for cinema; HDR timeline, full GPU and audio device validation pending",
+  "github_ci": {
+    "repository": "MauSpi0l/EdiT",
+    "visibility": "public",
+    "branch": "development/0.8.5",
+    "run_url": "https://github.com/MauSpi0l/EdiT/actions/runs/47861129991",
+    "head_sha": "a7e1467a0b077476238718a8398e5826358f7095",
+    "windows": "cargo test and release build success; six tests passed in logs",
+    "ubuntu": "cargo test and release build success",
+    "source_crosscheck": "length and FNV-1a matched local geometry.rs, lib.rs and crate Cargo.toml",
+    "scope": "isolated motion-graphics crate only"
+  }
+}

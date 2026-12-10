@@ -1,0 +1,43 @@
+{
+  "scope": "Independent Python/FFmpeg only; not Rust execution",
+  "hdr_samples": 20000,
+  "max_pq_channel_nits": 1000.0000000000201,
+  "ramp_max_integral_error": 5.329070518200751e-15,
+  "reframe_cases": 1200,
+  "area_mean_error": 1.6653345369377348e-15,
+  "hdr_provider": {
+    "sdr_to_pq": {
+      "nb_read_frames": "30",
+      "pix_fmt": "yuv420p10le",
+      "color_primaries": "bt2020",
+      "color_transfer": "smpte2084",
+      "color_space": "bt2020nc"
+    },
+    "pq_to_pq": {
+      "nb_read_frames": "30",
+      "pix_fmt": "yuv420p10le",
+      "color_primaries": "bt2020",
+      "color_transfer": "smpte2084",
+      "color_space": "bt2020nc"
+    },
+    "pq_to_sdr": {
+      "nb_read_frames": "30",
+      "pix_fmt": "yuv420p10le",
+      "color_primaries": "bt709",
+      "color_transfer": "bt709",
+      "color_space": "bt709"
+    },
+    "hlg_to_pq": {
+      "nb_read_frames": "30",
+      "pix_fmt": "yuv420p10le",
+      "color_primaries": "bt2020",
+      "color_transfer": "smpte2084",
+      "color_space": "bt2020nc"
+    }
+  },
+  "sdr_white_patch_before_lut": {
+    "target_nits": 203,
+    "measured_nits": 203.01055945051024,
+    "scope": "decoded float PQ before LUT/encoder; synthetic white patch"
+  }
+}

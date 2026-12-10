@@ -1,0 +1,144 @@
+//! Local native journal session. The caller chooses exactly one journal and
+//! provides a fresh 256-bit token. No arbitrary paths, shell, CORS or remote bind.
+#![forbid(unsafe_code)]
+use super::*;
+use std::{collections::BTreeMap,io::BufRead,net::{TcpListener,TcpStream}};
+use douno_core::project_v2::{Role,Source};
+const HTML:&str=include_str!("../../../frontend/luma/studio/native-session/index.html");
+const JS:&str=include_str!("../../../frontend/luma/studio/native-session/app.js");
+const CSS:&str=include_str!("../../../frontend/luma/studio/native-session/style.css");
+const STUDIO_CSS:&str=include_str!("../../../frontend/luma/studio/src/studio.css");
+const HEAD_LIMIT:usize=8192;
+const BODY_LIMIT:usize=65536;
+#[derive(Deserialize)]
+#[serde(tag="method",rename_all="snake_case",deny_unknown_fields)]
+enum Rpc{View{},Preview{request:commands::Request},PreviewImpact{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},CompositionInspect{revision:u64,document_sha256:String,frame:u64},SemanticCues{revision:u64,document_sha256:String},AgentDiscover{},AgentExecute{packet:Value},AgentNegotiate{digest:String,ids:Vec<u16>},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
+struct Http{method:String,path:String,headers:BTreeMap<String,String>,body:Vec<u8>}
+fn read_http(r:&mut impl BufRead)->Result<Http>{
+ let mut head=vec![];
+ while head.len()<HEAD_LIMIT{
+  let mut b=[0];r.read_exact(&mut b)?;head.push(b[0]);
+  if head.ends_with(b"\r\n\r\n"){break}
+ }
+ if !head.ends_with(b"\r\n\r\n"){return Err(err("Header limit"))}
+ let raw=std::str::from_utf8(&head)?;let mut lines=raw[..raw.len()-4].split("\r\n");
+ let mut first=lines.next().ok_or("Missing request")?.split(' ');
+ let method=first.next().ok_or("Missing method")?.to_string();let path=first.next().ok_or("Missing path")?.to_string();
+ if first.next()!=Some("HTTP/1.1")||first.next().is_some()||!matches!(method.as_str(),"GET"|"POST"){return Err(err("Unsupported request"))}
+ let mut headers=BTreeMap::new();
+ for line in lines{
+  let (k,v)=line.split_once(':').ok_or("Invalid header")?;
+  if k.is_empty()||!k.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')||v.bytes().any(|b|b<32&&b!=9||b==127)||headers.insert(k.to_ascii_lowercase(),v.trim().to_owned()).is_some(){return Err(err("Invalid or duplicate header"))}
+ }
+ if headers.contains_key("transfer-encoding")||headers.contains_key("expect"){return Err(err("Unsupported request framing"))}
+ let len=match headers.get("content-length"){Some(v) if !v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit())=>v.parse::<usize>()?,Some(_)=>return Err(err("Invalid content length")),None=>0};
+ if len>BODY_LIMIT||(method=="GET"&&len!=0)||(method=="POST"&&!headers.contains_key("content-length")){return Err(err("Body limit/framing"))}
+ let mut body=vec![0;len];r.read_exact(&mut body)?;Ok(Http{method,path,headers,body})
+}
+fn token_ok(expected:&str,provided:Option<&String>)->bool{
+ let Some(p)=provided else{return false};if p.len()!=expected.len(){return false}
+ p.bytes().zip(expected.bytes()).fold(0u8,|x,(a,b)|x|(a^b))==0
+}
+fn reply(s:&mut impl Write,status:&str,mime:&str,body:&[u8])->Result<()>{
+ write!(s,"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\r\n",body.len())?;
+ s.write_all(body)?;s.flush()?;Ok(())
+}
+fn public_view(j:&Path)->Result<Value>{
+ let v=commands::view(j)?;let seq=&v.document.sequence;
+ let tracks:Vec<_>=seq.tracks.iter().map(|t|{
+  let items:Vec<_>=t.items.iter().map(|i|{
+    let name=match &i.source{Source::Media(id)|Source::Loop(id)=>seq.assets.get(id).and_then(|a|Path::new(&a.path).file_name()).map(|s|s.to_string_lossy().into_owned()).unwrap_or_default(),Source::Composition(id)=>seq.compositions.get(id).map(|c|c.text.clone()).unwrap_or_default()};
+    let source_id=match &i.source{Source::Media(id)|Source::Loop(id)|Source::Composition(id)=>id};
+    json!({"id":i.id,"source_id":source_id,"name":name,"start":i.timeline.start.ticks,"end":i.timeline.end_exclusive.ticks,"source_start":i.source_range.start.ticks,"locked":i.locked,"linked_group":i.linked_group})
+  }).collect();json!({"id":t.id,"role":t.role,"items":items})
+ }).collect();
+ Ok(json!({"status":v.status,"frames":seq.frames,"profile":seq.profile,"tracks":tracks,"editable_video":seq.tracks.iter().any(|t|t.role==Role::Video)}))
+}
+fn proof(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Vec<u8>>{
+ let before=commands::status(j)?;
+ if before.revision!=rev||before.document_sha256!=digest{return Err(err("Stale proof request; reload"))}
+ let tmp=Temp::new(&env::temp_dir())?;let path=tmp.0.join("proof.ppm");
+ let rep=sequence::proof(j,frame,480,&path,&Runner::default())?;
+ let after=commands::status(j)?;
+ if after.revision!=rev||after.document_sha256!=digest||rep["revision"].as_u64()!=Some(rev)||rep["document_sha256"].as_str()!=Some(digest){return Err(err("Journal changed during proof"))}
+ if fs::metadata(&path)?.len()>2*MIB{return Err(err("Proof exceeds byte limit"))}
+ Ok(fs::read(path)?)
+}
+fn composition_inspect(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Value>{
+ let before=commands::status(j)?;if before.revision!=rev||before.document_sha256!=digest{return Err(err("Stale composition request"))}
+ let tmp=Temp::new(&env::temp_dir())?;let path=tmp.0.join("composition.ppm");
+ let receipt=sequence::proof(j,frame,192,&path,&Runner::default())?;
+ if receipt["revision"].as_u64()!=Some(rev)||receipt["document_sha256"].as_str()!=Some(digest){return Err(err("Composition proof revision mismatch"))}
+ if fs::metadata(&path)?.len()>196800{return Err(err("Composition proof byte limit"))}
+ let raw=fs::read(path)?;let (w,h,bytes)=spatial_evidence::proof_pixels(&raw).ok_or("Unexpected composition proof geometry")?;
+ let detail=spatial_evidence::detailed(bytes,w,h).ok_or("Invalid composition proof")?;
+ let after=commands::status(j)?;if after.revision!=rev||after.document_sha256!=digest{return Err(err("Journal changed during composition analysis"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"frame":frame,"grid":[w,h],"analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"hierarchy":detail.hierarchy,"atlas":detail.atlas,"scope":"native composed reference; no proxy; contrast not semantic identity"}))
+}
+fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache)->Result<(Vec<u8>,&'static str,bool)>{
+ let value=match req{
+ Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v},
+ Rpc::Preview{request}=>serde_json::to_value(commands::preview(j,&request)?)?,
+ Rpc::PreviewImpact{request}=>serde_json::to_value(commands::preview_impact(j,&request)?)?,
+ Rpc::Commit{request}=>{let receipt=commands::commit(j,request)?;audio.clear();serde_json::to_value(receipt)?},
+ Rpc::Proof{revision,document_sha256,frame}=>return Ok((proof(j,revision,&document_sha256,frame)?,"application/octet-stream",false)),
+ Rpc::PreviewBatch{revision,document_sha256,start,count}=>return Ok((batch.render(j,revision,&document_sha256,start,count)?,"application/octet-stream",false)),
+ Rpc::AvBatch{revision,document_sha256,start,count,mix}=>return Ok((audio.render(j,batch,revision,&document_sha256,start,count,mix)?,"application/octet-stream",false)),
+ Rpc::AvStats{}=>audio.stats(),
+ Rpc::CompositionInspect{revision,document_sha256,frame}=>composition_inspect(j,revision,&document_sha256,frame)?,
+ Rpc::SemanticCues{revision,document_sha256}=>super::aesthetic::journal_cues(j,revision,&document_sha256,&Runner::default())?,
+ Rpc::AgentDiscover{}=>super::local_agent::discover(json!({}))?,
+ Rpc::AgentExecute{packet}=>super::local_agent::compact_session(packet,agent)?,
+ Rpc::AgentNegotiate{digest,ids}=>super::local_agent::negotiation(json!({"digest":digest,"ids":ids}))?,
+ Rpc::AudioAnalyze{revision,document_sha256,start,count,mix,voice,track}=>serde_json::to_value(audio.analyze(j,revision,&document_sha256,start,count,mix,voice,track)?)?,
+ Rpc::Close{}=>return Ok((b"{\"closed\":true}".to_vec(),"application/json",true))
+ };
+ let bytes=serde_json::to_vec(&value)?;if bytes.len()>4*MIB as usize{return Err(err("Response limit"))}
+ Ok((bytes,"application/json",false))
+}
+fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache)->Result<bool>{
+ s.set_read_timeout(Some(Duration::from_secs(5)))?;s.set_write_timeout(Some(Duration::from_secs(5)))?;
+ let h=match read_http(&mut BufReader::new(&mut *s)){Ok(h)=>h,Err(_)=>{reply(s,"400 Bad Request","text/plain",b"Invalid request")?;return Ok(false)}};
+ if h.headers.get("host").map(String::as_str)!=Some(host){reply(s,"403 Forbidden","text/plain",b"Host rejected")?;return Ok(false)}
+ if h.method=="GET"{
+  let (mime,body)=match h.path.as_str(){"/"=>("text/html; charset=utf-8",HTML),"/app.js"=>("text/javascript; charset=utf-8",JS),"/style.css"=>("text/css; charset=utf-8",CSS),"/studio.css"=>("text/css; charset=utf-8",STUDIO_CSS),_=>{reply(s,"404 Not Found","text/plain",b"Not found")?;return Ok(false)}};
+  reply(s,"200 OK",mime,body.as_bytes())?;return Ok(false)
+ }
+ let origin=format!("http://{host}");
+ if h.path!="/rpc"||h.headers.get("origin").map(String::as_str)!=Some(origin.as_str())||!token_ok(token,h.headers.get("x-luma-token"))||h.headers.get("content-type").map(String::as_str)!=Some("application/json"){
+   reply(s,"403 Forbidden","text/plain",b"Session credentials rejected")?;return Ok(false)
+ }
+ match serde_json::from_slice::<Rpc>(&h.body).map_err(|e|->Box<dyn std::error::Error+Send+Sync>{Box::new(e)}).and_then(|req|dispatch(j,req,batch,audio,agent)){
+ Ok((body,mime,close))=>{reply(s,"200 OK",mime,&body)?;Ok(close)},
+ Err(e)=>{let mut msg=e.to_string();if msg.len()>8192{msg=msg.chars().take(2000).collect()}reply(s,"409 Conflict","application/json",&serde_json::to_vec(&json!({"error":msg}))?)?;Ok(false)}
+ }
+}
+pub fn serve(listener:TcpListener,journal:&Path,token:&str)->Result<()>{serve_inner(listener,journal,token,None)}
+ pub fn serve_proxies(listener:TcpListener,journal:&Path,token:&str,root:&Path)->Result<()>{let set=Arc::new(luma_proxy::Set::open(journal,root,&Runner::default())?);serve_inner(listener,journal,token,Some(set))}
+ fn serve_inner(listener:TcpListener,journal:&Path,token:&str,proxies:Option<Arc<luma_proxy::Set>>)->Result<()>{
+ if token.len()!=64||!token.bytes().all(|b|b.is_ascii_hexdigit())||!listener.local_addr()?.ip().is_loopback(){return Err(err("Loopback listener and fresh 256-bit hex token required"))}
+ let journal=fs::canonicalize(journal)?;commands::status(&journal)?;
+ let host=listener.local_addr()?.to_string();let mut batch=super::luma_preview::Batch::with_proxies(proxies);let mut audio=super::luma_av::Audio::default();let mut agent=super::local_agent::SessionCache::default();
+ for incoming in listener.incoming(){
+   let mut s=incoming?;if !s.peer_addr()?.ip().is_loopback(){continue}
+   if matches!(handle(&mut s,&journal,&host,token,&mut batch,&mut audio,&mut agent),Ok(true)){break}
+ }
+ Ok(())
+}
+pub fn launch(journal:&Path)->Result<()>{launch_mode(journal,None)}
+ pub fn launch_mode(journal:&Path,root:Option<&Path>)->Result<()>{launch_config(journal,root,false)}
+ pub fn launch_hardware(journal:&Path,root:&Path)->Result<()>{launch_config(journal,Some(root),true)}
+ fn launch_config(journal:&Path,root:Option<&Path>,hardware:bool)->Result<()>{
+ let token=env::var("DOUNO_LUMA_TOKEN").map_err(|_|err("Use Start-NativeSession.ps1 to generate a fresh token"))?;
+ if token.len()!=64||!token.bytes().all(|b|b.is_ascii_hexdigit()){return Err(err("Invalid session token"))}
+ commands::status(journal)?;let proxies=root.map(|p|->Result<Arc<luma_proxy::Set>>{let set=luma_proxy::Set::open(journal,p,&Runner::default())?;Ok(Arc::new(if hardware{set.enable_hardware()?}else{set}))}).transpose()?;let listener=TcpListener::bind(("127.0.0.1",0))?;
+ // Correct canonical path; the fragment never reaches the HTTP server.
+ println!("Open http://{}/#{} in your browser. Ctrl+C stops the session.",listener.local_addr()?,token);
+ io::stdout().flush()?;
+ serve_inner(listener,journal,&token,proxies)
+}
+#[cfg(test)]mod tests{
+ use super::*;use std::io::Cursor;
+ #[test]fn strict_http_framing(){let h=read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:123\r\nContent-Length: 2\r\n\r\n{}")).unwrap();assert_eq!(h.body,b"{}");assert!(read_http(&mut Cursor::new(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nContent-Length: 65537\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}")).is_err());}
+ #[test]fn token_and_rpc_are_restricted(){assert!(token_ok("abcd",Some(&"abcd".into())));assert!(!token_ok("abcd",Some(&"abce".into())));assert!(serde_json::from_str::<Rpc>(r#"{"method":"view","path":"C:/secret"}"#).is_err());assert!(serde_json::from_str::<Rpc>(r#"{"method":"shell"}"#).is_err());assert!(serde_json::from_str::<Rpc>(r#"{"method":"close","extra":true}"#).is_err());assert!(serde_json::from_str::<Rpc>(r#"{"method":"view"}"#).is_ok());assert!(serde_json::from_str::<Rpc>(r#"{"method":"close"}"#).is_ok());assert!(serde_json::from_str::<Rpc>(r#"{"method":"proof","revision":0,"document_sha256":"x","frame":1,"path":"other"}"#).is_err());}
+}

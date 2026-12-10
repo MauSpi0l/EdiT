@@ -1,0 +1,38 @@
+{
+  "scope": "external FFmpeg graph only; not Rust integration",
+  "duration_s": 4.0,
+  "frames": 120,
+  "resolution": [
+    320,
+    180
+  ],
+  "colors_rgb": [
+    [
+      0,
+      0,
+      1
+    ],
+    [
+      252,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      253
+    ],
+    [
+      252,
+      0,
+      0
+    ]
+  ],
+  "audio_rms": [
+    0.023235129143141717,
+    0.09620242375921481,
+    0.023230489232444113
+  ],
+  "render_seconds": 0.357,
+  "status": "passed"
+}

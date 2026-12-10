@@ -1,0 +1,46 @@
+name: Import PR003 source tree (one time)
+on:
+  push:
+    branches: ['integration/pr003']
+    paths: ['workspace/pr003-overlay.zip']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pr003-source-import
+  cancel-in-progress: false
+jobs:
+  materialize:
+    if: github.ref == 'refs/heads/integration/pr003'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    outputs:
+      commit: ${{ steps.publish.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and materialize exact source
+        run: python3 scripts/import-pr003.py
+      - name: Commit the verified workspace (no force push)
+        id: publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git ls-remote origin refs/heads/integration/pr003 | cut -f1)" = "$GITHUB_SHA"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git config core.autocrlf false
+          git add -A
+          git diff --cached --stat
+          git commit -m 'Import complete PR-003 workspace with verified source hashes'
+          git push origin HEAD:refs/heads/integration/pr003
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  validate:
+    needs: materialize
+    uses: ./.github/workflows/professional-ci.yml
+    with:
+      source_ref: ${{ needs.materialize.outputs.commit }}
+    permissions:
+      contents: read

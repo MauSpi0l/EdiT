@@ -1,0 +1,56 @@
+name: Spatial annotated benchmark
+on:
+  push:
+    branches: ['feature/**']
+    paths: ['docs/SPATIAL-R11.md','providers/spatial/**','crates/studio-runtime/src/spatial_evidence.rs','crates/studio-runtime/src/region_rank.rs','crates/studio-runtime/src/aesthetic.rs','crates/studio-runtime/tests/composition_benchmark.py','crates/linear-render/src/vfx.rs','.github/workflows/spatial-benchmark.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  annotated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt scikit-image==0.25.2
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 build --locked -p douno-studio
+      - name: External photograph-derived corpus and optional provider
+        run: |
+          DATA=$(python -c 'import skimage.data; from pathlib import Path; print(Path(skimage.data.__file__).parent)')
+          python providers/spatial/benchmark.py "$DATA" provider-report.json --media annotated-media
+      - name: Native descriptor on the same encoded derived frames
+        run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json native-report.json
+      - name: Selective tile analysis on identical corpus
+        run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json selective-report.json --selective
+      - name: Research-only R12 selector on same source frames
+        run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json experimental-report.json --experimental-r12
+      - name: Sandwich research route on same source frames
+        run: python crates/studio-runtime/tests/composition_benchmark.py target/debug/douno-studio annotated-media/manifest.json sandwich-report.json --sandwich
+      - name: OpenCV on verified identical decoded raster
+        run: python providers/spatial/paired_composition.py annotated-media/manifest.json selective-report.json paired-opencv-report.json
+      - name: Paired regional diagnostic
+        run: python crates/studio-runtime/tests/spatial_discrepancy.py selective-report.json sandwich-report.json provider-report.json discrepancy-report.json
+      - name: Release batch parity and selective engine timing
+        run: |
+          cargo +1.85.0 build --locked --release -p douno-studio
+          python crates/studio-runtime/tests/composition_batch_bench.py target/release/douno-studio annotated-media/manifest.json batch-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spatial-annotated-reports
+          path: |
+            provider-report.json
+            native-report.json
+            selective-report.json
+            experimental-report.json
+            sandwich-report.json
+            discrepancy-report.json
+            paired-opencv-report.json
+            batch-report.json
+            annotated-media/manifest.json
+          if-no-files-found: warn

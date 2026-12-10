@@ -1,0 +1,28 @@
+name: Native production Studio
+on:
+  push:
+    branches: ['development/0.8.9']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  studio:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core libgl1-mesa-dev libx11-dev libxkbcommon-dev
+      - if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
+      - run: cargo test -p douno-studio
+      - run: cargo test -p douno-studio --test production -- --ignored --nocapture
+      - run: cargo build --release -p douno-studio --features desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-${{ runner.os }}
+          path: target/release/douno-studio${{ runner.os == 'Windows' && '.exe' || '' }}

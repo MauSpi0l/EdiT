@@ -1,0 +1,46 @@
+{
+  "version": "0.9.2",
+  "stage": "2, continued; not closed",
+  "prior_ci": {
+    "run_id": 47885098744,
+    "workspace_tests": "passed",
+    "production_tests": {
+      "passed": 2,
+      "failed": 2,
+      "reason": "native fixtures omitted color primaries/transfer metadata"
+    },
+    "production_roundtrip": {
+      "frames": 360,
+      "video_cache_hits_after_title": 2,
+      "audio_cache_hits_after_title": 3,
+      "output_lufs": -15.95
+    },
+    "dependency_failure_isolation": "passed",
+    "desktop_release": "skipped",
+    "gpu_and_native_audio": "skipped"
+  },
+  "changes": {
+    "known_sdr_test_fixtures": "explicitly declare SDR assumption; strict production checks retained",
+    "persistent_preview": "implemented; not yet compiled",
+    "gpu_auto_preview": "implemented; optional, untested hardware",
+    "proof": "reusable memory session; acceptance test added",
+    "visual_playback": "silent, monotonic clock, not synchronized native audio"
+  },
+  "validation": {
+    "local_ffmpeg_metadata_probe": "confirmed missing primaries/transfer despite CLI tags",
+    "rust_compilation_092": "pending",
+    "native_production_092": "pending",
+    "gui_092": "pending",
+    "physical_gpu_audio_hdr": "pending",
+    "no_python_required_by_runtime": true,
+    "json_toml": "parsed",
+    "previous_paths_retained": 221
+  },
+  "limitations": [
+    "Native audio timeline clock not integrated",
+    "Full GPU residency and HDR timeline not integrated",
+    "No performance benchmarks on Windows hardware",
+    "Historical 0.9.1 native acceptance failure must be retested"
+  ],
+  "github_091": "https://github.com/MauSpi0l/EdiT/actions/runs/47885098744"
+}

@@ -1,0 +1,50 @@
+//! Time-addressed procedural graphics in linear light. Output geometry uses canvas-height units.
+pub mod geometry;
+use serde::{Deserialize,Serialize};
+#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
+pub struct Key { pub frame:u64,pub value:f32,#[serde(default="default_ease")] pub bezier:[f32;4] }
+fn default_ease()->[f32;4]{[0.,0.,1.,1.]}
+#[derive(Clone,Debug,Serialize,Deserialize)]#[serde(untagged)]
+pub enum Scalar { Constant(f32),Animated(Vec<Key>) }
+impl Scalar {
+ pub fn at(&self,t:f64)->f32 {match self {Self::Constant(v)=>*v,Self::Animated(k)=>{if k.is_empty(){return 0.}let i=k.partition_point(|x|x.frame as f64<=t);if i==0{return k[0].value}if i==k.len(){return k[i-1].value}let(a,b)=(k[i-1],k[i]);let f=geometry::ease(((t-a.frame as f64)/(b.frame-a.frame)as f64)as f32,a.bezier);a.value+(b.value-a.value)*f}}}
+ fn valid(&self,lo:f32,hi:f32)->bool {let ok=|v:&f32|v.is_finite()&&(lo..=hi).contains(v);match self {Self::Constant(v)=>ok(v),Self::Animated(k)=>!k.is_empty()&&k.len()<=4096&&k.windows(2).all(|p|p[0].frame<p[1].frame)&&k.iter().all(|x|ok(&x.value)&&x.bezier.iter().all(|v|(0.0..=1.).contains(v)))}}
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]#[serde(tag="kind",rename_all="snake_case")]
+pub enum Shape { RoundedRect{radius:f32},Ellipse,Line{width:f32},Polygon{points:Vec<[f32;2]>},Path{contours:Vec<Vec<[f32;2]>>} }
+impl Shape {
+ fn valid(&self)->bool {match self {Self::RoundedRect{radius}=>(0.0..=0.5).contains(radius),Self::Ellipse=>true,Self::Line{width}=>(0.001..=1.).contains(width),Self::Polygon{points}=> (3..=128).contains(&points.len())&&points.iter().flatten().all(|v|(-0.5..=0.5).contains(v)),Self::Path{contours}=>!contours.is_empty()&&contours.len()<=64&&contours.iter().map(Vec::len).sum::<usize>()<=4096&&contours.iter().all(|p|p.len()>=3&&p.iter().flatten().all(|v|(-0.5..=0.5).contains(v)))}}
+ fn inside(&self,p:[f32;2])->bool{match self {Self::RoundedRect{radius}=>geometry::rounded_box(p,*radius)<=0.,Self::Ellipse=>geometry::ellipse(p)<=0.,Self::Line{width}=>geometry::segment(p,[-0.5,0.],[0.5,0.])<=width*0.5,Self::Polygon{points}=>contains(points,p),Self::Path{contours}=>contours.iter().fold(false,|a,c|a^contains(c,p))}}
+}
+fn contains(points:&[[f32;2]],p:[f32;2])->bool{let mut inside=false;for (a,b) in points.iter().zip(points.iter().cycle().skip(1)){if (a[1]>p[1])!=(b[1]>p[1])&&p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0]{inside=!inside;}}inside}
+#[derive(Clone,Debug,Serialize,Deserialize)]#[serde(tag="kind",rename_all="snake_case")]
+pub enum Paint { Solid{rgb:[f32;3]},Linear{from:[f32;3],to:[f32;3],angle:f32} }
+impl Paint {fn valid(&self)->bool {let good=|v:&[f32;3]|v.iter().all(|x|(0.0..=1.).contains(x));match self{Self::Solid{rgb}=>good(rgb),Self::Linear{from,to,angle}=>good(from)&&good(to)&&angle.is_finite()&&angle.abs()<=3600.}}
+ fn sample(&self,p:[f32;2])->[f32;3]{match self{Self::Solid{rgb}=>*rgb,Self::Linear{from,to,angle}=>{let(s,c)=angle.to_radians().sin_cos();let a=(0.5+p[0]*c+p[1]*s).clamp(0.,1.);std::array::from_fn(|i|from[i]+a*(to[i]-from[i]))}}}}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Layer {pub id:String,pub start:u64,pub end:u64,pub shape:Shape,pub paint:Paint,pub x:Scalar,pub y:Scalar,pub width:Scalar,pub height:Scalar,pub rotation:Scalar,pub opacity:Scalar}
+#[derive(Clone,Debug,Default,Serialize,Deserialize)]#[serde(default)]
+pub struct Scene {pub layers:Vec<Layer>,pub shutter:f32,pub temporal_samples:u8}
+#[derive(Clone,Copy,Debug)]pub struct Sample {center:[f32;2],size:[f32;2],sin:f32,cos:f32,alpha:f32,bounds:[f32;2]}
+struct PreparedLayer<'a>{layer:&'a Layer,sample:Sample}
+pub struct Prepared<'a>{passes:Vec<Vec<PreparedLayer<'a>>>}
+impl Scene {
+ pub fn validate(&self)->Result<(),String>{if self.layers.len()>256||!(0.0..=1.).contains(&self.shutter)||self.temporal_samples>16{return Err("invalid motion scene limits".into())}let mut ids=std::collections::BTreeSet::new();for l in &self.layers{if l.id.is_empty()||l.id.len()>128||!ids.insert(&l.id)||l.start>=l.end||!l.shape.valid()||!l.paint.valid()||!l.x.valid(-4.,4.)||!l.y.valid(-4.,4.)||!l.width.valid(0.001,8.)||!l.height.valid(0.001,8.)||!l.rotation.valid(-3600.,3600.)||!l.opacity.valid(0.,1.){return Err(format!("invalid motion layer {}",l.id))}}Ok(())}
+ pub fn prepare(&self,frame:u64)->Prepared<'_>{let n=if self.shutter==0.{1}else{self.temporal_samples.max(1)as usize};let passes=(0..n).map(|i|{let t=(frame as f64+((i as f64+0.5)/n as f64-0.5)*self.shutter as f64).max(0.);self.layers.iter().filter(|l|t>=l.start as f64&&t<l.end as f64).map(|l|{let t=t-l.start as f64;let size=[l.width.at(t),l.height.at(t)];let (sin,cos)=l.rotation.at(t).to_radians().sin_cos();let extent=match &l.shape{Shape::Line{width}=>[0.5+*width*0.5,*width*0.5],_=>[0.5,0.5]};let bounds=[cos.abs()*size[0]*extent[0]+sin.abs()*size[1]*extent[1],sin.abs()*size[0]*extent[0]+cos.abs()*size[1]*extent[1]];PreparedLayer{layer:l,sample:Sample{center:[l.x.at(t),l.y.at(t)],size,sin,cos,alpha:l.opacity.at(t),bounds}}}).collect()}).collect();Prepared{passes}}
+}
+impl Prepared<'_> {
+ pub fn is_empty(&self)->bool{self.passes.iter().all(Vec::is_empty)}
+ pub fn intersects(&self,ox:usize,oy:usize,w:usize,h:usize,fw:usize,fh:usize)->bool{let n=fh as f32;let x0=(ox as f32-fw as f32*0.5)/n;let y0=(oy as f32-fh as f32*0.5)/n;let x1=((ox+w)as f32-fw as f32*0.5)/n;let y1=((oy+h)as f32-fh as f32*0.5)/n;self.passes.iter().flatten().any(|l|{let s=l.sample;s.alpha>0.&&s.center[0]+s.bounds[0]+1e-6>=x0&&s.center[0]-s.bounds[0]-1e-6<=x1&&s.center[1]+s.bounds[1]+1e-6>=y0&&s.center[1]-s.bounds[1]-1e-6<=y1})}
+ /// Evaluate four fixed spatial subsamples, average complete stacks over shutter samples.
+ pub fn pixel(&self,x:usize,y:usize,w:usize,h:usize,bg:[f32;4])->[f32;4]{let mut out=[0.;4];let count=(self.passes.len()*4)as f32;for pass in &self.passes{for [dx,dy] in [[0.25,0.25],[0.75,0.25],[0.25,0.75],[0.75,0.75]]{let p=[(x as f32+dx-w as f32*0.5)/h as f32,(y as f32+dy-h as f32*0.5)/h as f32];let mut dst=bg;for l in pass{let s=l.sample;if s.alpha<=0.{continue}let d=[p[0]-s.center[0],p[1]-s.center[1]];if d[0].abs()>s.bounds[0]+1e-6||d[1].abs()>s.bounds[1]+1e-6{continue}let q=[(s.cos*d[0]+s.sin*d[1])/s.size[0],(-s.sin*d[0]+s.cos*d[1])/s.size[1]];if l.layer.shape.inside(q){let c=l.layer.paint.sample(q);dst=geometry::over([c[0]*s.alpha,c[1]*s.alpha,c[2]*s.alpha,s.alpha],dst);}}for c in 0..4{out[c]+=(dst[c]-bg[c])/count;}}}std::array::from_fn(|c|bg[c]+out[c])}
+}
+#[cfg(test)]mod tests{use super::*;#[test]fn empty(){let s=Scene::default();assert!(s.validate().is_ok());let p=s.prepare(0);assert!(p.is_empty());assert_eq!(p.pixel(0,0,2,2,[0.25,0.5,0.,1.]),[0.25,0.5,0.,1.]);}#[test]fn animation(){let a=Scalar::Animated(vec![Key{frame:0,value:0.,bezier:default_ease()},Key{frame:20,value:1.,bezier:default_ease()}]);assert!((a.at(10.)-0.5).abs()<1e-6);}}
+
+ /// Native kinetic accent, in canvas-height units and shot-local frame time.
+ /// Append atomically; preserve existing layers and scene settings.
+ pub fn append_accent(scene:&mut Scene,id:&str,start:u64,end:u64,rgb:[f32;3])->Result<(),String>{
+ if end.checked_sub(start).is_none_or(|n|n<6){return Err("accent duration below six frames".into())}
+ let n=end-start;let ease=[0.25,0.1,0.25,1.];let k=|frame,value|Key{frame,value,bezier:ease};
+ let mut next=scene.clone();next.layers.push(Layer{id:id.into(),start,end,shape:Shape::RoundedRect{radius:0.15},paint:Paint::Solid{rgb},x:Scalar::Animated(vec![k(0,-0.28),k(n/3,0.),k(n-1,0.28)]),y:Scalar::Constant(0.38),width:Scalar::Constant(0.42),height:Scalar::Constant(0.018),rotation:Scalar::Constant(0.),opacity:Scalar::Animated(vec![k(0,0.),k(n/3,0.85),k(n-1,0.)])});next.validate()?;*scene=next;Ok(())
+ }
+ #[cfg(test)]mod accent_tests{use super::*;#[test]fn visible_and_bounded(){let mut s=Scene::default();append_accent(&mut s,"a",0,12,[1.,0.,0.]).unwrap();let p=s.prepare(4);assert_ne!(p.pixel(50,88,100,100,[0.,0.,0.,1.]),[0.,0.,0.,1.]);assert!(s.prepare(12).is_empty());}#[test]fn atomic_duplicate(){let mut s=Scene::default();append_accent(&mut s,"a",0,12,[1.,0.,0.]).unwrap();assert!(append_accent(&mut s,"a",0,12,[1.,0.,0.]).is_err());assert_eq!(s.layers.len(),1);}}

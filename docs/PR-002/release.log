@@ -1,0 +1,52 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.228
+   Compiling serde v1.0.228
+   Compiling serde_json v1.0.145
+   Compiling ryu v1.0.23
+   Compiling itoa v1.0.19
+   Compiling memchr v2.8.4
+   Compiling syn v2.0.119
+   Compiling serde_derive v1.0.228
+   Compiling douno-core v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/core)
+    Finished `release` profile [optimized] target(s) in 9.54s
+     Running unittests src/lib.rs (target/release/deps/douno_core-fbeb4ebf2d2923c7)
+
+running 16 tests
+test tests::time_roundtrip ... ok
+test time::tests::add_sub_same_and_cross_rate ... ok
+test time::tests::contiguity_holds_for_random_cuts_all_rates ... ok
+test time::tests::error_display_is_human_readable ... ok
+test time::tests::frame_to_sample_matches_document_formula_2997 ... ok
+test time::tests::half_open_semantics_and_overlap ... ok
+test time::tests::audio_boundaries_tile_without_drift_2997 ... ok
+test time::tests::instants_compare_across_rates ... ok
+test time::tests::invalid_and_negative_ranges ... ok
+test time::tests::invalid_rates_are_rejected_not_panicking ... ok
+test time::tests::pts_90k_to_frames_29_97_and_vfr_monotonic ... ok
+test time::tests::integer_and_ntsc_rates_exactness_at_48k ... ok
+test time::tests::range_conversion_policies ... ok
+test time::tests::rounding_modes_positive_and_negative ... ok
+test time::tests::overflow_is_error_not_panic ... ok
+test time::tests::roundtrip_frame_sample_frame_is_lossless ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/clock.rs (target/release/deps/clock-5b902abcd52c8ba4)
+
+running 5 tests
+test absolute_cut_is_not_a_local_duration ... ok
+test boundaries_reject_overflow ... ok
+test compatible_matches_legacy ... ok
+test rational_profiles_are_separate ... ok
+test validated_json ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

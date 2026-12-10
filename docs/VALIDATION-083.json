@@ -1,0 +1,7 @@
+{
+ "version":"0.8.3",
+ "base":"0.8.1 source archive; no 0.8.2 archive supplied",
+ "verified_here":["independent FFmpeg two-pass normalization and output measurement","5 closed-GOP seeks byte-for-byte against sequential decode","independent ZNCC translation test","10001 PQ mathematical roundtrip samples","JSON/TOML/Python syntax","archive integrity"],
+ "not_verified":["cargo check/build/test","Rust one-click pipeline and graph integration","native GPU shader execution or speed","Rust visual transport and mask tracker","real video and speech corpus","HDR display calibration"],
+ "known_limits":["no isolated speech stems or blind dereverberation","timeline loudness uses one-pass dynamic mode","GPU only holds blend accumulator; CPU prepares layers","GOP acceleration preview only; open-GOP pixel parity not established","preview spatial parity approximate","native transport is visual-only, monotonic clock","no HDR render; zscale conform probe failed","no integrated multicamera, speed ramp or semantic reframe"]
+}

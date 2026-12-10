@@ -1,0 +1,7 @@
+{
+  "nodes": [
+    {"id":"master","job":{"project":"demo/production.studio.json","out":"master.mp4","cache":".douno-cache/studio","budget_mib":2048}},
+    {"id":"vertical","depends_on":["master"],"job":{"project":"vertical.studio.json","out":"vertical.mp4","cache":".douno-cache/studio","budget_mib":2048}},
+    {"id":"independent","job":{"project":"independent.studio.json","out":"independent.mp4","cache":".douno-cache/studio","budget_mib":2048}}
+  ]
+}

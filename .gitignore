@@ -1,0 +1,4 @@
+/target/
+/fixtures/
+.douno-cache/
+*.draft.mp4

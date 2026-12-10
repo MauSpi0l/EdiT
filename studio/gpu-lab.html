@@ -1,0 +1,32 @@
+<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BY MAUCHRYS | GPU Lab</title><style>body{background:#121317;color:#eee;font:15px system-ui;margin:0;padding:clamp(24px,6vw,80px);max-width:960px}small{color:#a7a5b6;letter-spacing:.14em}h1{font-size:clamp(30px,6vw,64px);font-weight:550;letter-spacing:-.045em;margin:.2em 0}.swatch{height:100px;width:100%;border-radius:10px;background:linear-gradient(90deg,#f00 0 33.33%,#b400b4 33.33% 66.66%,#00f 66.66%)}button{font:inherit;background:#bdb5f7;border:0;border-radius:6px;padding:12px 20px;color:#121317;cursor:pointer}pre{white-space:pre-wrap;background:#1c1e25;padding:20px;border:1px solid #343643;border-radius:8px}p{color:#b8bbc6;line-height:1.6}</style><small>ENGINEERING / 0.7</small><h1>GPU validation lab</h1><p>Prueba opcional de mezcla lineal premultiplicada. Reutiliza tres texturas, un pipeline y un grupo de bindings durante 60 despachos. Sin red ni librerías externas. No es el compositor Rust conectado al editor.</p><div class="swatch" aria-label="Referencia visual aproximada"></div><p><button id="run">Ejecutar prueba WebGPU</button></p><pre id="out">Pendiente de ejecución en hardware compatible.</pre><script id="shader" type="text/wgsl">// Premultiplied linear Rec.709. Textures are reusable, float RGBA16, no read/write aliasing.
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var dst: texture_2d<f32>;
+@group(0) @binding(2) var out_tex: texture_storage_2d<rgba16float, write>;
+struct Params { opacity: f32, mode: u32, _pad: vec2<u32> };
+@group(0) @binding(3) var<uniform> p: Params;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let size = textureDimensions(src);
+  if (gid.x >= size.x || gid.y >= size.y) { return; }
+  let xy = vec2<i32>(gid.xy);
+  let a = textureLoad(src, xy, 0) * p.opacity;
+  let b = textureLoad(dst, xy, 0);
+  let s = a.rgb / max(a.a, 1e-8);
+  let d = b.rgb / max(b.a, 1e-8);
+  var blend = s;
+  switch p.mode {
+    case 1u: { blend = s * d; }
+    case 2u: { blend = vec3<f32>(1.) - (vec3<f32>(1.)-s)*(vec3<f32>(1.)-d); }
+    case 3u: { blend = select(2.*s*d, vec3<f32>(1.)-2.*(vec3<f32>(1.)-s)*(vec3<f32>(1.)-d), d > vec3<f32>(0.5)); }
+    case 4u: { blend = min(s+d, vec3<f32>(1.)); }
+    default: {}
+  }
+  let rgb = (1.-b.a)*a.rgb + (1.-a.a)*b.rgb + a.a*b.a*blend;
+  textureStore(out_tex, xy, vec4<f32>(rgb, a.a+b.a*(1.-a.a)));
+}
+</script><script>
+const out=document.querySelector('#out'), btn=document.querySelector('#run');
+function half(n){if(n===0)return 0;if(n===1)return 0x3c00;if(n===.5)return 0x3800;throw Error('unexpected fixture value')}
+function decodeHalf(h){const sign=(h&0x8000)?-1:1,e=(h>>10)&31,f=h&1023;return e===0?sign*2**-14*f/1024:e===31?NaN:sign*2**(e-15)*(1+f/1024)}
+btn.onclick=async()=>{btn.disabled=true;let device, resources=[];try{if(!navigator.gpu)throw Error('WebGPU no disponible en este navegador/contexto');const adapter=await navigator.gpu.requestAdapter();if(!adapter)throw Error('No hay adaptador WebGPU');device=await adapter.requestDevice();device.pushErrorScope('validation');const w=128,h=64,bpr=w*8;const make=usage=>{let t=device.createTexture({size:[w,h],format:'rgba16float',usage});resources.push(t);return t};const a=make(GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST), b=make(GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST), c=make(GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC);const upload=(t,v)=>{const data=new Uint16Array(w*h*4);for(let i=0;i<data.length;i+=4)data.set(v.map(half),i);device.queue.writeTexture({texture:t},data,{bytesPerRow:bpr,rowsPerImage:h},[w,h])};upload(a,[0,0,1,1]);upload(b,[1,0,0,1]);const u=device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});resources.push(u);const params=new ArrayBuffer(16);new DataView(params).setFloat32(0,.5,true);device.queue.writeBuffer(u,0,params);const mod=device.createShaderModule({code:document.querySelector('#shader').textContent});const messages=(await mod.getCompilationInfo()).messages.filter(m=>m.type==='error');if(messages.length)throw Error(messages.map(m=>m.message).join('; '));const pipe=await device.createComputePipelineAsync({layout:'auto',compute:{module:mod,entryPoint:'main'}});const group=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:0,resource:a.createView()},{binding:1,resource:b.createView()},{binding:2,resource:c.createView()},{binding:3,resource:{buffer:u}}]});const read=device.createBuffer({size:bpr*h,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});resources.push(read);const start=performance.now();for(let i=0;i<60;i++){const enc=device.createCommandEncoder(), pass=enc.beginComputePass();pass.setPipeline(pipe);pass.setBindGroup(0,group);pass.dispatchWorkgroups(Math.ceil(w/8),Math.ceil(h/8));pass.end();if(i===59)enc.copyTextureToBuffer({texture:c},{buffer:read,bytesPerRow:bpr,rowsPerImage:h},[w,h]);device.queue.submit([enc.finish()])}await read.mapAsync(GPUMapMode.READ);const data=new Uint16Array(read.getMappedRange());const expected=[.5,0,.5,1];let error=0;for(let i=0;i<data.length;i++) {const v=decodeHalf(data[i]);if(!Number.isFinite(v))throw Error('invalid GPU pixel');error=Math.max(error,Math.abs(v-expected[i%4]))}read.unmap();const validation=await device.popErrorScope();if(validation)throw Error(validation.message);out.textContent=JSON.stringify({passed:error<=.001,max_error:error,dispatches:60,texture_allocations:3,format:'rgba16float',elapsed_wall_ms:performance.now()-start,scope:'GPU lab only; no native renderer integration'},null,2)}catch(e){out.textContent='No validado: '+e.message}finally{for(const r of resources)r.destroy();device?.destroy();btn.disabled=false}}
+</script></html>

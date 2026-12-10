@@ -1,0 +1,156 @@
+name: Professional Rust CI
+on:
+  workflow_call:
+    inputs:
+      source_ref:
+        type: string
+        required: true
+  workflow_dispatch:
+  push:
+    branches: ['integration/**','development/**','feature/**']
+    paths: ['docs/SPATIAL-R11.md','crates/**','Cargo.toml','Cargo.lock','demo/**','examples/**']
+  pull_request:
+    branches: ['main','integration/**']
+permissions:
+  contents: read
+concurrency:
+  group: rust-ci-${{ github.workflow }}-${{ inputs.source_ref || github.ref }}
+  cancel-in-progress: false
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+jobs:
+  domain:
+    name: Locked domain / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+      - name: Install verified toolchain
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          rustup override set 1.85.0
+          rustc -Vv
+          cargo -V
+      - name: Test all crates with existing lock
+        run: cargo test --workspace --locked
+  production-windows:
+    name: Windows x64 production + native desktop
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+      - name: Toolchain and lock
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          rustup override set 1.85.0
+          rustc -Vv
+          cargo -V
+      - name: Install media provider and resolve direct executable
+        run: |
+          choco install ffmpeg -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg installation failed' }
+          $bin = Get-ChildItem "$env:ProgramData/chocolatey/lib/ffmpeg/tools" -Filter ffmpeg.exe -Recurse | Select-Object -First 1
+          if (-not $bin) { throw 'FFmpeg executable unavailable' }
+          $probe = Join-Path $bin.DirectoryName 'ffprobe.exe'
+          if (-not (Test-Path $probe)) { throw 'ffprobe unavailable' }
+          "DOUNO_FFMPEG=$($bin.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DOUNO_FFPROBE=$probe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $bin.FullName -version
+      - name: Production E2E (all ignored media cases)
+        run: cargo test --locked -p douno-studio --test production -- --ignored --nocapture --test-threads=1
+      - name: Compile Windows Media Foundation DXGI prototype (no GPU run)
+        run: ./crates/media-io/providers/windows-mf/Build-MfProbe.ps1 -Output target/mf-dxgi-probe.exe
+      - name: Native audio state tests
+        run: cargo test --locked -p douno-studio --features native-audio --lib
+      - name: Release build
+        run: cargo build --release --locked -p douno-studio --features desktop,native-audio
+      - name: Resolved license metadata inventory
+        run: |
+          $raw = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc --features douno-studio/desktop,douno-studio/native-audio
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed' }
+          $metadata = ($raw -join "`n") | ConvertFrom-Json
+          $inventory = @($metadata.packages | ForEach-Object {
+            [ordered]@{
+              name = $_.name
+              version = $_.version
+              source = $_.source
+              repository = $_.repository
+              license = $_.license
+              license_file = $_.license_file
+            }
+          } | Sort-Object { $_.name }, { $_.version })
+          $report = [ordered]@{
+            source_commit = (git rev-parse HEAD)
+            scope = 'Cargo metadata packages; includes workspace, build and dev; not a linked-binary SBOM'
+            platform = 'x86_64-pc-windows-msvc'
+            features = @('douno-studio/desktop','douno-studio/native-audio')
+            packages = $inventory
+            review_required = @($inventory | Where-Object { -not $_.license -or $_.license -match 'GPL|MPL|LicenseRef' } | ForEach-Object { "$($_.name)@$($_.version)" })
+          }
+          $report | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 LICENSE-INVENTORY.json
+      - name: Build receipt
+        run: |
+          $exe = Get-Item target/release/douno-studio.exe
+          $receipt = @{
+            source_commit = (git rev-parse HEAD)
+            lock_sha256 = (Get-FileHash Cargo.lock -Algorithm SHA256).Hash
+            executable_sha256 = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
+            executable_bytes = $exe.Length
+            toolchain = (rustc -Vv | Out-String)
+            ffmpeg = (& $env:DOUNO_FFMPEG -version | Out-String)
+            features = @('desktop','native-audio')
+            hardware_audio = 'not tested'
+            gpu_execution = 'not tested'
+            hdr_execution = 'not tested'
+          }
+          $receipt | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 BUILD-RECEIPT.json
+      - name: Portable install acceptance (no GUI launch)
+        run: |
+          $receipt = Get-Content BUILD-RECEIPT.json -Raw | ConvertFrom-Json
+          $root = Join-Path $env:RUNNER_TEMP ('studio-install-' + [Guid]::NewGuid().ToString('N'))
+          $dest = & ./scripts/Install-Studio.ps1 -ExpectedCommit $receipt.source_commit -ExpectedExecutableSha256 $receipt.executable_sha256 -BundleRoot $PWD.Path -InstallRoot $root -Ffmpeg $env:DOUNO_FFMPEG -Ffprobe $env:DOUNO_FFPROBE
+          if ((Get-FileHash (Join-Path $dest 'douno-studio.exe') -Algorithm SHA256).Hash -ne $receipt.executable_sha256) { throw 'Installed hash mismatch' }
+          $rejected = $false
+          try { & ./scripts/Install-Studio.ps1 -ExpectedCommit $receipt.source_commit -ExpectedExecutableSha256 ('0' * 64) -BundleRoot $PWD.Path -InstallRoot $root -Ffmpeg $env:DOUNO_FFMPEG -Ffprobe $env:DOUNO_FFPROBE } catch { $rejected = $true }
+          if (-not $rejected) { throw 'Wrong hash was accepted' }
+          Remove-Item -LiteralPath $root -Recurse -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-studio-windows-x64
+          if-no-files-found: error
+          path: |
+            target/release/douno-studio.exe
+            target/mf-dxgi-probe.exe
+            BUILD-RECEIPT.json
+            LICENSE-INVENTORY.json
+            Cargo.lock
+            LICENSE-MIT
+            LICENSE-APACHE
+            THIRD_PARTY.md
+            docs/INSTALL-WINDOWS.md
+            scripts/Install-Studio.ps1
+            scripts/Launch-Studio.ps1
+  optional-compile:
+    name: GPU and audio feature compilation only
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+      - run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          rustup override set 1.85.0
+      - run: cargo check --locked -p douno -p douno-studio --features douno/gpu,douno/native-audio,douno-studio/gpu,douno-studio/native-audio,douno-studio/desktop

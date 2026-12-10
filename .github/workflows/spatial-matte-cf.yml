@@ -1,0 +1,33 @@
+name: Native closed-form matte comparison
+on:
+  push:
+    branches: ['feature/pr013-spatial-math-r10','feature/pr013-spatial-integration-r11','feature/pr013-spatial-r12-ranking','feature/pr013-spatial-r13-sandwich']
+    paths: ['docs/SPATIAL-R11.md','crates/linear-render/src/matte.rs','crates/color/src/**','providers/spatial/matte_cf_compare.py','.github/workflows/spatial-matte-cf.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 scipy==1.15.3 numba==0.61.2 'git+https://github.com/pymatting/pymatting.git@6d5c4a6bed0e5672abac0bad078e594423ffe4fd'
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 build --locked -p douno-studio
+      - run: python providers/spatial/matte_cf_compare.py target/debug/douno-studio matte-cf-report.json
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: python providers/spatial/matte_cf_compare.py target/release/douno-studio matte-cf-release-report.json
+      - run: python providers/spatial/matte_large_bench.py target/release/douno-studio matte-large-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matte-cf-comparison
+          path: |
+            matte-cf-report.json
+            matte-cf-release-report.json
+            matte-large-report.json
+          if-no-files-found: warn

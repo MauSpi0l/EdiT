@@ -1,0 +1,41 @@
+{
+  "version": "0.8.9",
+  "base": "0.8.8",
+  "local": {
+    "toolchain_available": false,
+    "all_201_prior_paths_retained": true,
+    "cargo_manifests_parse": 16,
+    "demo_media_sha256_verified": true,
+    "demo_timeline_frames": 367,
+    "ffmpeg_title_filter_probe": {
+      "frames": 120,
+      "dimensions": [
+        320,
+        180
+      ],
+      "status": "passed independent provider check"
+    }
+  },
+  "github": {
+    "branch": "development/0.8.9",
+    "commit": "c8b9b4ee66bb2f8d967a7bc80f02c7b846286dc2",
+    "run_id": 47879049405,
+    "url": "https://github.com/MauSpi0l/EdiT/actions/runs/47879049405",
+    "exact_git_blob_match": true,
+    "windows": {
+      "unit_tests": "passed (job step)",
+      "production_roundtrip": "passed (job step)",
+      "desktop_release": "in_progress at last check"
+    },
+    "ubuntu": {
+      "status": "in_progress at last check"
+    },
+    "scope": "complete new douno-studio executable and acceptance test; not historical full workspace"
+  },
+  "not_validated": [
+    "full historical Rust workspace compilation",
+    "desktop visual interaction and playback on physical device",
+    "memory/latency benchmark",
+    "native timeline playback, HDR and GPU compositor integration"
+  ]
+}

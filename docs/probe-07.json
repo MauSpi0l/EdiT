@@ -1,0 +1,65 @@
+{
+  "vfr": {
+    "frames": 52,
+    "start_pts": 6144,
+    "time_base": "1/15360",
+    "distinct_intervals": [
+      512,
+      1024,
+      1536
+    ],
+    "matches": 52,
+    "conformed_frames": 120,
+    "selected_unique": 52
+  },
+  "linear_source_over": {
+    "linear_rgb": [
+      0.5,
+      0,
+      0.5
+    ],
+    "rec709_encoded_rgb": [
+      0.7055150899221212,
+      0.0,
+      0.7055150899221212
+    ],
+    "alpha_edge_no_red_leak": true
+  },
+  "export_8": {
+    "frames": 120,
+    "duration": 4.0,
+    "pixel_format": "yuv420p",
+    "middle_rgb": [
+      180,
+      0,
+      180
+    ],
+    "audio_codec": "aac",
+    "seconds": 0.2859
+  },
+  "export_10": {
+    "frames": 120,
+    "duration": 4.0,
+    "pixel_format": "yuv420p10le",
+    "middle_rgb": [
+      181,
+      0,
+      181
+    ],
+    "audio_codec": "aac",
+    "seconds": 0.4275
+  },
+  "live_nut": {
+    "bytes": 1703590,
+    "headless_consumer_passed": true,
+    "gui_playback_tested": false
+  },
+  "source_unchanged": true,
+  "alpha_decode_rgba64": [
+    0,
+    3804,
+    65535,
+    32636
+  ],
+  "scope": "Independent Python equations and FFmpeg media contracts, not Rust or GPU execution."
+}

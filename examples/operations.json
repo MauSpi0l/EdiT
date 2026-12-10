@@ -1,0 +1,6 @@
+[
+  {"op":"ripple_trim","track":1,"id":1,"delta_frames":-5},
+  {"op":"roll","track":1,"left":1,"right":2,"delta_frames":3},
+  {"op":"slip","track":1,"id":2,"delta_frames":2},
+  {"op":"slide","track":1,"left":1,"id":2,"right":3,"delta_frames":1}
+]

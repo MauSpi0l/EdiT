@@ -1,0 +1,2 @@
+use douno_core::*;
+pub fn analyze(bytes:&[u8])->(Vec<Motion>,Vec<u64>){let mut prev:Option<&[u8]>=None;let mut motion=vec![];let mut scenes=vec![];for (i,f) in bytes.chunks_exact(96*54).enumerate(){let bright=f.iter().map(|v|*v as u64).sum::<u64>() as f32/(f.len() as f32*255.);let d=prev.map(|p|p.iter().zip(f).map(|(a,b)|a.abs_diff(*b) as u64).sum::<u64>() as f32/(f.len() as f32*255.)).unwrap_or(0.);let sample=i as u64*SR/5;if d>0.35{scenes.push(sample);}motion.push(Motion{sample,difference:d,brightness:bright});prev=Some(f);} (motion,scenes)}

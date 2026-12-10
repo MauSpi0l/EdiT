@@ -1,0 +1,65 @@
+{
+  "cpu_8bit": {
+    "seconds": 0.3315,
+    "frames": 120,
+    "pixels": [
+      [
+        0,
+        0,
+        0
+      ],
+      [
+        230,
+        0,
+        0
+      ],
+      [
+        111,
+        1,
+        117
+      ],
+      [
+        230,
+        0,
+        0
+      ]
+    ],
+    "format": "yuv420p",
+    "primaries": "bt709",
+    "transfer": "bt709"
+  },
+  "cpu_10bit": {
+    "seconds": 0.3259,
+    "frames": 120,
+    "pixels": [
+      [
+        0,
+        0,
+        2
+      ],
+      [
+        228,
+        1,
+        0
+      ],
+      [
+        115,
+        0,
+        118
+      ],
+      [
+        230,
+        0,
+        0
+      ]
+    ],
+    "format": "yuv420p10le",
+    "primaries": "bt709",
+    "transfer": "bt709"
+  },
+  "vulkan": {
+    "passed": false,
+    "diagnostic": "[AVHWDeviceContext @ 0x55ef6aedb0c0] Instance creation failure: VK_ERROR_INCOMPATIBLE_DRIVER\nDevice creation failed: -542398533.\nFailed to set value 'vulkan=vk:0' for option 'init_hw_device': Generic error in an external library\nError parsing global options: Generic error in an external library\n"
+  },
+  "scope": "Independent FFmpeg reproduction of filter graph, not Rust execution."
+}

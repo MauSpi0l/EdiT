@@ -1,0 +1,59 @@
+name: T04 native detector preparation
+on:
+  push:
+    branches: ['feature/pr014-tracking-t04-native']
+    paths: ['crates/linear-render/src/detector_native.rs','crates/linear-render/src/lib.rs','providers/tracking/**','.github/workflows/tracking-t04.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tracking-t04-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt onnxruntime==1.22.1
+      - run: python -m py_compile providers/tracking/*.py
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: rustc +1.85.0 --edition=2021 --test crates/linear-render/src/detector_native.rs -o detector-tests && ./detector-tests
+      - run: rustc +1.85.0 --edition=2021 --crate-type=cdylib -C opt-level=3 crates/linear-render/src/detector_native.rs -o libedit_detector.so
+      - run: cargo +1.85.0 test --locked -p douno-linear-render multi_tracking::tests
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - name: Paired backend, native kernel and association benchmark
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          curl --fail --location --max-time 180 --max-filesize 33554432 -o nano.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx
+          echo 'c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d  nano.onnx' | sha256sum -c -
+          curl --fail --location --max-time 120 --max-filesize 33554432 -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.12.0/samples/data/vtest.avi
+          sha256sum vtest.avi > video-sha256.txt
+          ffmpeg -v error -i vtest.avi -t 3 -an -vf fps=30 -c:v libx264 -pix_fmt yuv420p -threads 1 sample.mp4
+          python providers/tracking/track_t04_bench.py --exe target/release/douno-studio --source sample.mp4 --model nano.onnx --sha c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d --library libedit_detector.so --count 60 --output tracking-bench.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t04-native-evidence
+          path: |
+            tracking-bench.json
+            video-sha256.txt
+            libedit_detector.so
+          if-no-files-found: warn
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: rustc +1.85.0 --edition=2021 --test crates/linear-render/src/detector_native.rs -o detector-tests.exe
+      - run: .\detector-tests.exe
+      - run: rustc +1.85.0 --edition=2021 --crate-type=cdylib -C opt-level=3 crates/linear-render/src/detector_native.rs -o edit_detector.dll
+      - run: cargo +1.85.0 check --locked -p douno-studio
+      - uses: actions/upload-artifact@v4
+        with:
+          name: t04-windows-native
+          path: edit_detector.dll

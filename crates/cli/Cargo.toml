@@ -1,0 +1,24 @@
+[package]
+name = "douno"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[dependencies]
+douno-core.workspace = true
+douno-media-io.workspace = true
+douno-audio-analysis.workspace = true
+douno-motion-analysis.workspace = true
+douno-voice-detect.workspace = true
+douno-rules.workspace = true
+douno-export.workspace = true
+douno-timeline.workspace = true
+serde_json.workspace = true
+douno-session = { path = "../session" }
+douno-color = { path = "../color" }
+
+douno-performance = { path = "../performance" }
+douno-linear-render = { path = "../linear-render" }
+[features]
+gpu = ["douno-linear-render/gpu"]
+native-audio = ["douno-linear-render/native-audio"]

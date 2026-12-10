@@ -1,0 +1,25 @@
+{
+  "version": "0.8.1",
+  "verified_here": {
+    "previous_paths_retained": 110,
+    "json_toml_parse": true,
+    "python_syntax": true,
+    "local_crate_paths": true,
+    "independent_probe": "docs/probe-081.json"
+  },
+  "not_executed": {
+    "rustc": true,
+    "cargo": true,
+    "rust_tests": true,
+    "gpu_execution": true,
+    "compiled_integration": true
+  },
+  "limitations": [
+    "GPU hybrid blend only, CPU transforms/color/spatial effects",
+    "whole source frame and packed output still allocated",
+    "proxy exact at reduced resolution, budget per project not global cache",
+    "source PTS index still required",
+    "no HDR pipeline or native interactive transport",
+    "no resolved lockfile or transitive dependency audit"
+  ]
+}

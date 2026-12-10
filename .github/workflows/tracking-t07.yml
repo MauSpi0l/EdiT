@@ -1,0 +1,46 @@
+name: T07 separated tracking SANDWICH
+on:
+  push:
+    branches: ['feature/pr014-tracking-t07-sandwich']
+    paths: ['crates/linear-render/src/tracking_sandwich.rs','crates/linear-render/src/lib.rs','crates/studio-runtime/src/main.rs','providers/tracking/mot_t07_bench.py','.github/workflows/tracking-t07.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tracking-t07-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-linear-render tracking_sandwich::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render multi_tracking::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render mot_metrics::tests
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - name: Paired independent MOT17 evaluation
+        run: |
+          python -m pip install trackers==2.7.1 trackeval==1.3.0
+          trackers download --name mot17 --split train --asset annotations,detections --output ./datasets
+          python providers/tracking/mot_t07_bench.py --exe target/release/douno-studio --root datasets/mot17/train --output mot-bench.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t07-mot-evidence
+          path: mot-bench.json
+          if-no-files-found: warn
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-linear-render tracking_sandwich::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render multi_tracking::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render mot_metrics::tests
+      - run: cargo +1.85.0 check --locked -p douno-studio

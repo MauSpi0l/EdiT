@@ -1,0 +1,19 @@
+{
+  "release": "0.8.4",
+  "prior_files": 136,
+  "preserved": 136,
+  "toml_json_python_syntax": "passed",
+  "rust_build": "NOT RUN: toolchain absent",
+  "gpu_execution": "NOT RUN",
+  "native_audio_device": "NOT RUN",
+  "independent_probe": "passed; see probe-084.json",
+  "integration_gate": "written, not executed",
+  "limitations": [
+    "HDR single-source conform, not full HDR timeline",
+    "GPU residency partial",
+    "native device playback untested; visual PPM protocol",
+    "retimed audio unsupported",
+    "tracking translational, not semantic",
+    "adaptive color heuristic, not calibrated"
+  ]
+}

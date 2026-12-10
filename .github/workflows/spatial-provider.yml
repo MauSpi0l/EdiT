@@ -1,0 +1,40 @@
+name: Spatial provider acceptance
+on:
+  workflow_dispatch:
+  push:
+    branches: ['feature/**']
+    paths: ['docs/SPATIAL-R11.md','providers/spatial/**', '.github/workflows/spatial-provider.yml', 'crates/studio-runtime/src/spatial_evidence.rs', 'crates/linear-render/src/tracking.rs']
+  pull_request:
+    paths: ['providers/spatial/**', '.github/workflows/spatial-provider.yml']
+permissions:
+  contents: read
+jobs:
+  opencv:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: "python -m pip install --only-binary=:all: -r providers/spatial/requirements-opencv.txt"
+      - run: python providers/spatial/opencv_provider.py self-test --output opencv-report.json
+      - run: python providers/spatial/acceptance.py guided-flow.json
+      - run: python providers/spatial/region_acceptance.py region-report.json
+      - run: python providers/spatial/small_acceptance.py small-report.json
+      - run: python providers/spatial/matte_acceptance.py matte-report.json
+      - run: python providers/spatial/mask_tools_acceptance.py mask-bridge-report.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spatial-opencv-${{ matrix.os }}
+          path: |
+            opencv-report.json
+            guided-flow.json
+            region-report.json
+            small-report.json
+            matte-report.json
+            mask-bridge-report.json

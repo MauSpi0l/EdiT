@@ -1,0 +1,40 @@
+ Downloading crates ...
+  Downloaded windows-result v0.1.2
+  Downloaded windows-core v0.54.0
+  Downloaded windows v0.54.0
+    Checking windows-result v0.1.2
+   Compiling cpal v0.15.3
+    Checking dasp_sample v0.11.0
+    Checking douno-media-io v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/media-io)
+    Checking douno-color v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/color)
+    Checking douno-performance v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/performance)
+    Checking douno-motion-graphics v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/motion-graphics)
+    Checking douno-audio-analysis v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/audio-analysis)
+    Checking windows-core v0.54.0
+    Checking windows v0.54.0
+    Checking douno-linear-render v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/linear-render)
+    Checking douno-studio v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/studio-runtime)
+warning: unused import: `Path`
+ --> crates/studio-runtime/src/desktop.rs:4:18
+  |
+4 | use std::{path::{Path,PathBuf},sync::{mpsc,Arc,atomic::Ordering},process::{Child,Command,Stdio},time::{Duration,Instant,SystemTime,UNIX_E...
+  |                  ^^^^
+  |
+  = note: `#[warn(unused_imports)]` on by default
+
+warning: unused variable: `start`
+  --> crates/studio-runtime/src/desktop.rs:22:57
+   |
+22 |  fn tick_visual(&mut self,ctx:&egui::Context){let Some((start,anchor))=self.visual_clock else{return};let total=self.p.shots.iter().map(|...
+   |                                                         ^^^^^ help: if this is intentional, prefix it with an underscore: `_start`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `anchor`
+  --> crates/studio-runtime/src/desktop.rs:22:63
+   |
+22 | ...ui::Context){let Some((start,anchor))=self.visual_clock else{return};let total=self.p.shots.iter().map(|s|s.frames).sum::<u64>();if to...
+   |                                 ^^^^^^ help: if this is intentional, prefix it with an underscore: `_anchor`
+
+warning: `douno-studio` (bin "douno-studio") generated 3 warnings (run `cargo fix --bin "douno-studio"` to apply 1 suggestion)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 21.76s

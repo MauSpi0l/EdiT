@@ -1,0 +1,500 @@
+//! PR-004: transactional authoring of the schema-2 document. No media mutation.
+//! Rendering edited v2 remains deliberately unsupported by the Compatible adapter.
+use super::{err, key, migration, parent, save_new, Result};
+use douno_core::project_v2::{Role, Source, Track};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, fs, io::Write, path::{Path, PathBuf}};
+
+const MAX_EVENTS: usize = 256;
+const MAX_OPS: usize = 64;
+const MAX_DOCUMENT: u64 = 2 * 1024 * 1024;
+const MAX_HISTORY: usize = 32 * 1024 * 1024;
+const MAX_RECORD: u64 = 256 * 1024;
+const MAX_REQUEST: u64 = 64 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Edit {
+    AddVideoTrack { id: String },
+    SetProjectivePlacement { id:String, source_sha256:String, source_start:i64, reference_id:String, reference_sha256:String, reference_start:i64, track_id:u64, evidence_sha256:String, quad:douno_linear_render::projective_placement::TemporalQuad },
+    SetTemporalMask { id:String, source_sha256:String, source_start:i64, track_id:u64, association:String, evidence_sha256:String, mask:douno_linear_render::raster_mask::TemporalMask },
+    SetMotion { id:String, source_sha256:String, motion:super::timeline_effects::Motion },
+    SetContourMask { id:String, source_sha256:String, loops_ppm:Vec<Vec<[u32;2]>> },
+    SetRasterMask { id:String, source_sha256:String, width:usize, height:usize, runs_hex:String },
+    SetRotoMask { id:String, source_sha256:String, points_ppm:Vec<[u32;2]>, feather_ppm:u32 },
+    MoveVideo { id: String, track: String, start_frame: i64 },
+    SetLocked { id: String, locked: bool },
+    TrimVideo { id: String, start_frame: i64, end_frame: i64 },
+    SplitVideo { id: String, at_frame: i64, new_id: String },
+    SlipVideo { id: String, delta_frames: i64 },
+    RollVideo { left: String, right: String, delta_frames: i64 },
+    SlideVideo { id: String, delta_frames: i64 },
+    RippleVideo { id: String, delta_frames: i64 },
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action { Edit { ops: Vec<Edit> }, Undo, Redo }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Request { pub expected_revision: u64, pub request_id: String, pub change: Action }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
+    pub revision: u64,
+    pub request_id: String,
+    pub previous_sha256: String,
+    pub document_sha256: String,
+    pub affected_items: Vec<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Event { request: Request, receipt: Receipt, event_sha256: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Baseline { document: migration::Document, sha256: String }
+#[derive(Clone, Debug, Serialize)]
+pub struct Status { pub revision: u64, pub document_sha256: String, pub undo_depth: usize, pub redo_depth: usize, pub compatible_projection: bool }
+
+fn valid_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_: .".contains(&b))
+}
+fn bytes_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    fs::File::open(path)?.take(limit + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > limit { return Err(err("Journal record exceeds budget")); }
+    Ok(data)
+}
+fn read_limited<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<T> {
+    Ok(serde_json::from_slice(&bytes_limited(path,limit)?)?)
+}
+pub fn read_request(path: &Path) -> Result<Request> { read_limited(path, MAX_REQUEST) }
+fn bounded_write(path: &Path, value: &impl Serialize, limit: u64) -> Result<()> {
+    if serde_json::to_vec_pretty(value)?.len() as u64 > limit { return Err(err("Serialized record exceeds journal budget")); }
+    save_new(path,value)
+}
+fn locate(d: &migration::Document, id: &str) -> Result<(usize, usize)> {
+    d.sequence.tracks.iter().enumerate().find_map(|(t, track)| {
+        if track.role != Role::Video { return None; }
+        track.items.iter().position(|i| i.id == id).map(|i| (t,i))
+    }).ok_or_else(|| err(format!("Unknown video item: {id}")))
+}
+fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
+    let (t, i) = locate(d,id)?;
+    let group = &d.sequence.tracks[t].items[i].linked_group;
+    let mut ids = HashSet::from([id.to_string()]);
+    for track in &d.sequence.tracks { for item in &track.items {
+        let linked = group.is_some() && &item.linked_group == group;
+        let owned = match &item.source { Source::Composition(c) => d.sequence.compositions.get(c).is_some_and(|v| v.owner == id), _ => false };
+        if linked || owned { ids.insert(item.id.clone()); }
+    }}
+    Ok(ids)
+}
+/// Apply on an isolated copy. Validate only the final geometry, so a batch may swap positions.
+pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::Document> {
+    if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
+    if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetRotoMask{..}|Edit::SetRasterMask{..}|Edit::SetContourMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
+    if ops.len()!=1 && ops.iter().any(|op|matches!(op,Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
+    document.sequence.validate()?;
+    let mut d = document.clone();
+    for op in ops {mutate(&mut d,op)?;}
+    for t in &mut d.sequence.tracks { t.items.sort_by_key(|i| i.timeline.start.ticks); }
+    // Reject any move that changes exact source-sample duration at fractional rates.
+    // A future resampling/retime command must handle that explicitly.
+    d.sequence.validate()?;
+    for fx in d.effects.values().filter(|e|e.domain=="projective_placement_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;projective_binding(&d,&op)?;}
+    if &d == document { return Err(err("No change")); }
+    Ok(d)
+}
+fn advanced_rate(d:&migration::Document)->Result<()> {
+    if d.sequence.profile.fps!=douno_core::Rational::FPS_30{return Err(err("Advanced trims currently require the validated 30fps sequence clock"))}
+    Ok(())
+}
+pub(crate) fn mask_roto(points:&[[u32;2]],feather:u32)->Result<douno_linear_render::vfx::Roto>{
+ if !(3..=64).contains(&points.len())||feather>250000||points.iter().flatten().any(|v|*v>1000000){return Err(err("Invalid mask coordinate budget"))}
+ let p:Vec<_>=points.iter().map(|v|v.map(|x|x as f32/1000000.)).collect();
+ if !douno_linear_render::tracking::polygon_valid(&p){return Err(err("Invalid source-space polygon topology"))}
+ Ok(douno_linear_render::vfx::Roto{keys:vec![douno_linear_render::vfx::RotoKey{frame:0,points:p}],feather:feather as f32/1000000.,invert:false})
+}
+/// Full-span paired clip binding. Reference must remain untransformed and
+/// below the overlay. A later edit invalidating the binding is rejected.
+pub(crate) fn projective_binding(d:&migration::Document,op:&Edit)->Result<()>{
+ let Edit::SetProjectivePlacement{id,source_sha256,source_start,reference_id,reference_sha256,reference_start,track_id,evidence_sha256,quad}=op else{return Err(err("Expected projective placement"))};
+ let(t,i)=locate(d,id)?;let(rt,ri)=locate(d,reference_id)?;let item=&d.sequence.tracks[t].items[i];let reference=&d.sequence.tracks[rt].items[ri];
+ if t<=rt||id==reference_id||!matches!(&item.source,Source::Media(s) if s==source_sha256)||!matches!(&reference.source,Source::Media(s) if s==reference_sha256)||item.source_range.start.ticks!=*source_start||reference.source_range.start.ticks!=*reference_start||item.timeline.start.ticks!=reference.timeline.start.ticks||item.timeline.end_exclusive.ticks!=reference.timeline.end_exclusive.ticks||!reference.effects.is_empty()||item.effects.iter().any(|x|x!=&format!("projective:{id}"))||*track_id==0||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|x|x.is_ascii_digit()||(b'a'..=b'f').contains(&x))||!quad.valid()||quad.frames.len()as i64!=item.timeline.end_exclusive.ticks-item.timeline.start.ticks{return Err(err("Invalid paired projective clip binding or geometry"))}Ok(())
+}
+fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
+    match op {
+            Edit::SetProjectivePlacement{id,..}=>{
+                projective_binding(d,op)?;let(t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];if item.locked{return Err(err("Locked overlay"))}
+                let fx=format!("projective:{id}");let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"projective_placement_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}
+            }
+            Edit::SetTemporalMask{id,source_sha256,source_start,track_id,association,evidence_sha256,mask}=>{
+                let (t,i)=locate(d,id)?;if d.sequence.tracks[t].role!=Role::Video{return Err(err("Temporal mask requires video"))}let item=&mut d.sequence.tracks[t].items[i];
+                if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256)||item.source_range.start.ticks!=*source_start||*track_id==0||douno_linear_render::tracking_adaptive_masks::association_profile(association).is_none()||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|v|v.is_ascii_hexdigit())||!mask.valid()||mask.frames.len() as i64!=item.timeline.end_exclusive.ticks-item.timeline.start.ticks{return Err(err("Invalid temporal mask, source range or evidence"))}
+                let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx&&x!=&format!("motion:{id}")){return Err(err("Unsupported existing effects"))}let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"temporal_mask_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}
+            }
+            Edit::SetMotion{id,source_sha256,motion}=>{
+                let (t,i)=locate(d,id)?;if d.sequence.tracks[t].role!=Role::Video{return Err(err("Motion requires video track"))}let item=&mut d.sequence.tracks[t].items[i];
+                if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256){return Err(err("Locked item or source identity mismatch"))}
+                motion.validate((item.timeline.end_exclusive.ticks-item.timeline.start.ticks).try_into()?)?;
+                let fx=format!("motion:{id}");if item.effects.iter().any(|x|x!=&fx&&x!=&format!("roto:{id}")){return Err(err("Unsupported existing effects"))}
+                let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"motion_color_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}
+            }
+            Edit::SetContourMask{id,source_sha256,loops_ppm}=>{
+                let (t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];
+                if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256){return Err(err("Locked item or source identity mismatch"))}
+                let mask=douno_linear_render::raster_mask::ContourMask{loops_ppm:loops_ppm.clone()};
+                if mask.prepare().is_none(){return Err(err("Invalid contour topology"))}
+                let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx&&x!=&format!("motion:{id}")){return Err(err("Other effects require explicit composition adapter"))}
+                let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;
+                d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"contour_static_v1".into(),digest,parameters});
+                if !item.effects.contains(&fx){item.effects.push(fx);}
+            }
+            Edit::SetRasterMask{id,source_sha256,width,height,runs_hex}=>{
+                let (t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];
+                if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256){return Err(err("Locked item or source identity mismatch"))}
+                let mask=douno_linear_render::raster_mask::RasterMask{width:*width,height:*height,runs_hex:runs_hex.clone()};
+                if !mask.valid(){return Err(err("Invalid or oversized raster mask"))}
+                let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx&&x!=&format!("motion:{id}")){return Err(err("Other effects require explicit composition adapter"))}
+                let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;
+                d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"raster_static_v1".into(),digest,parameters});
+                if !item.effects.contains(&fx){item.effects.push(fx);}
+            }
+            Edit::SetRotoMask{id,source_sha256,points_ppm,feather_ppm}=>{
+                let (t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];
+                if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256){return Err(err("Locked item or source identity mismatch"))}
+                mask_roto(points_ppm,*feather_ppm)?;
+                let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx&&x!=&format!("motion:{id}")){return Err(err("Other effects require explicit composition adapter"))}
+                let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;
+                d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"roto_static_v1".into(),digest,parameters});
+                if !item.effects.contains(&fx){item.effects.push(fx);}
+            }
+            Edit::AddVideoTrack { id } => {
+                if !valid_id(id) || d.sequence.tracks.len() >= 64 || d.sequence.tracks.iter().any(|t| &t.id == id) { return Err(err("Invalid or duplicate track, or track budget exceeded")); }
+                // Append above existing video tracks (other roles retain their relative order).
+                let at = d.sequence.tracks.iter().rposition(|t| t.role == Role::Video).map_or(0, |i| i+1);
+                d.sequence.tracks.insert(at, Track { id: id.clone(), role: Role::Video, items: vec![] });
+            }
+            Edit::SetLocked { id, locked } => {
+                let ids = related(d,id)?;
+                for t in &mut d.sequence.tracks { for item in &mut t.items { if ids.contains(&item.id) { item.locked = *locked; } }}
+            }
+            Edit::TrimVideo { id, start_frame, end_frame } => {
+                let (t,i) = locate(d,id)?;
+                let ids = related(d,id)?;
+                let original = &d.sequence.tracks[t].items[i];
+                if !original.effects.is_empty(){return Err(err("Trim of clip-local effects needs an explicit timing adapter"))}
+                if *start_frame < 0 || *end_frame <= *start_frame || *end_frame > d.sequence.frames {
+                    return Err(err("Invalid trim interval"));
+                }
+                let sample = |f:i64| -> Result<i64> { Ok(d.sequence.profile.checked_samples_at(f.try_into()?)?) };
+                let a=sample(*start_frame)?; let b=sample(*end_frame)?;
+                let old=sample(original.timeline.start.ticks)?;
+                let src=original.source_range.start.ticks.checked_add(a.checked_sub(old).ok_or("Trim overflow")?).ok_or("Trim overflow")?;
+                let end=src.checked_add(b.checked_sub(a).ok_or("Trim overflow")?).ok_or("Trim overflow")?;
+                for t in &mut d.sequence.tracks { for item in &mut t.items {
+                    if ids.contains(&item.id) {
+                        if item.locked { return Err(err("Locked video, dialogue or title")); }
+                        if matches!(&item.source, Source::Composition(_)) {
+                            if item.timeline.start.ticks < *start_frame || item.timeline.end_exclusive.ticks > *end_frame {
+                                return Err(err("Trim would remove an owned title; edit title separately first"));
+                            }
+                        } else {
+                            item.timeline.start.ticks=*start_frame;
+                            item.timeline.end_exclusive.ticks=*end_frame;
+                            item.source_range.start.ticks=src;
+                            item.source_range.end_exclusive.ticks=end;
+                        }
+                    }
+                }}
+            }
+            Edit::MoveVideo { id, track, start_frame } => {
+                let (from, idx) = locate(d,id)?;
+                let ids = related(d,id)?;
+                let to = d.sequence.tracks.iter().position(|t| t.id == *track && t.role == Role::Video).ok_or("Destination must be a video track")?;
+                let delta = start_frame.checked_sub(d.sequence.tracks[from].items[idx].timeline.start.ticks).ok_or("Move overflow")?;
+                for t in &mut d.sequence.tracks { for item in &mut t.items {
+                    if ids.contains(&item.id) {
+                        if item.locked { return Err(err("Locked video, dialogue or title; unlock separately")); }
+                        item.timeline.start.ticks = item.timeline.start.ticks.checked_add(delta).ok_or("Move overflow")?;
+                        item.timeline.end_exclusive.ticks = item.timeline.end_exclusive.ticks.checked_add(delta).ok_or("Move overflow")?;
+                    }
+                }}
+                if from != to { let item = d.sequence.tracks[from].items.remove(idx); d.sequence.tracks[to].items.push(item); }
+            }
+
+            Edit::SplitVideo { id, at_frame, new_id } => {
+                advanced_rate(d)?;
+                let (t,i)=locate(d,id)?;
+                let old=d.sequence.tracks[t].items[i].clone();
+                if !valid_id(new_id)||new_id.len()>110||d.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.id==*new_id||i.id==format!("a:{new_id}")) {
+                    return Err(err("Split requires a fresh stable ID"));
+                }
+                if *at_frame<=old.timeline.start.ticks||*at_frame>=old.timeline.end_exclusive.ticks{return Err(err("Split must be inside clip"))}
+                let ids=related(d,id)?;
+                let group=format!("split:{new_id}");
+                if d.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.linked_group.as_deref()==Some(group.as_str())){return Err(err("Split group already exists"))}
+                let cut=old.source_range.start.ticks.checked_add((*at_frame-old.timeline.start.ticks)*1600).ok_or("Split overflow")?;
+                let mut reown=Vec::new();
+                for t in &mut d.sequence.tracks {
+                    let mut added=Vec::new();
+                    for item in &mut t.items {
+                        if !ids.contains(&item.id){continue}
+                        if item.locked||!item.effects.is_empty(){return Err(err("Split of locked or effect-bearing group is unsupported"))}
+                        if let Source::Composition(c)=&item.source {
+                            if item.timeline.start.ticks<*at_frame && item.timeline.end_exclusive.ticks>*at_frame{return Err(err("Split would cut an owned graphic"))}
+                            if item.timeline.start.ticks>=*at_frame{reown.push(c.clone());}
+                            continue
+                        }
+                        let mut right=item.clone();
+                        right.id=if t.role==Role::Video{new_id.clone()}else{format!("a:{new_id}")};
+                        right.timeline.start.ticks=*at_frame;right.source_range.start.ticks=cut;
+                        if right.linked_group.is_some(){right.linked_group=Some(group.clone());}
+                        item.timeline.end_exclusive.ticks=*at_frame;item.source_range.end_exclusive.ticks=cut;
+                        added.push(right);
+                    }
+                    t.items.extend(added);
+                }
+                for c in reown {d.sequence.compositions.get_mut(&c).ok_or("Missing composition")?.owner=new_id.clone();}
+            }
+            Edit::SlipVideo { id, delta_frames } => {
+                advanced_rate(d)?;
+                let shift=delta_frames.checked_mul(1600).ok_or("Slip overflow")?;
+                let ids=related(d,id)?;
+                for t in &mut d.sequence.tracks {for item in &mut t.items {
+                    if !ids.contains(&item.id){continue}
+                    if item.locked||!item.effects.is_empty(){return Err(err("Slip of locked or effect-bearing group is unsupported"))}
+                    if matches!(&item.source,Source::Media(_)){
+                        item.source_range.start.ticks=item.source_range.start.ticks.checked_add(shift).ok_or("Slip overflow")?;
+                        item.source_range.end_exclusive.ticks=item.source_range.end_exclusive.ticks.checked_add(shift).ok_or("Slip overflow")?;
+                    }
+                }}
+            }
+            Edit::RollVideo { left, right, delta_frames } => {
+                advanced_rate(d)?;
+                let (lt,li)=locate(d,left)?;let (rt,ri)=locate(d,right)?;
+                let l=d.sequence.tracks[lt].items[li].clone();let r=d.sequence.tracks[rt].items[ri].clone();
+                if lt!=rt||left==right||l.timeline.end_exclusive.ticks!=r.timeline.start.ticks{return Err(err("Roll requires adjacent clips on the same track"))}
+                let cut=r.timeline.start.ticks.checked_add(*delta_frames).ok_or("Roll overflow")?;
+                mutate(d,&Edit::TrimVideo{id:left.clone(),start_frame:l.timeline.start.ticks,end_frame:cut})?;
+                mutate(d,&Edit::TrimVideo{id:right.clone(),start_frame:cut,end_frame:r.timeline.end_exclusive.ticks})?;
+            }
+            Edit::SlideVideo { id, delta_frames } => {
+                advanced_rate(d)?;
+                let (t,i)=locate(d,id)?;
+                let track=&d.sequence.tracks[t];
+                let mut ordered=track.items.iter().collect::<Vec<_>>();ordered.sort_by_key(|c|c.timeline.start.ticks);
+                let pos=ordered.iter().position(|c|c.id==*id).ok_or("Unknown slide clip")?;
+                if pos==0||pos+1>=ordered.len(){return Err(err("Slide requires two adjacent neighbors"))}
+                let l=ordered[pos-1].clone();let m=track.items[i].clone();let r=ordered[pos+1].clone();let track_id=track.id.clone();
+                if l.timeline.end_exclusive.ticks!=m.timeline.start.ticks||m.timeline.end_exclusive.ticks!=r.timeline.start.ticks{return Err(err("Slide requires three adjacent clips"))}
+                if !m.effects.is_empty(){return Err(err("Slide of effect-bearing group is unsupported"))}
+                let start=m.timeline.start.ticks.checked_add(*delta_frames).ok_or("Slide overflow")?;
+                let end=m.timeline.end_exclusive.ticks.checked_add(*delta_frames).ok_or("Slide overflow")?;
+                if start<=l.timeline.start.ticks||end>=r.timeline.end_exclusive.ticks{return Err(err("Slide would consume a neighbor"))}
+                mutate(d,&Edit::TrimVideo{id:l.id.clone(),start_frame:l.timeline.start.ticks,end_frame:start})?;
+                mutate(d,&Edit::TrimVideo{id:r.id.clone(),start_frame:end,end_frame:r.timeline.end_exclusive.ticks})?;
+                mutate(d,&Edit::MoveVideo{id:id.clone(),track:track_id,start_frame:start})?;
+            }
+            Edit::RippleVideo { id, delta_frames } => {
+                advanced_rate(d)?;
+                let (t,i)=locate(d,id)?;
+                let old=d.sequence.tracks[t].items[i].clone();
+                let ids=related(d,id)?;
+                let boundary=old.timeline.end_exclusive.ticks;
+                let end=boundary.checked_add(*delta_frames).ok_or("Ripple overflow")?;
+                let frames=d.sequence.frames.checked_add(*delta_frames).ok_or("Ripple overflow")?;
+                if !(1..=54000).contains(&frames)||end<=old.timeline.start.ticks||end>frames{return Err(err("Ripple duration outside limits"))}
+                let old_frames=d.sequence.frames;let samples=d.sequence.profile.checked_samples_at(frames.try_into()?)?;
+                // Global ripple: all subsequent items follow, except the full-span music bed.
+                for track in &mut d.sequence.tracks {for item in &mut track.items {
+                    if ids.contains(&item.id){continue}
+                    if track.role==Role::Music{
+                        if item.locked||item.timeline.start.ticks!=0||item.timeline.end_exclusive.ticks!=old_frames||!matches!(&item.source,Source::Loop(_)){return Err(err("Ripple requires an unlocked full-span music bed"))}
+                        item.timeline.end_exclusive.ticks=frames;item.source_range.end_exclusive.ticks=samples;continue
+                    }
+                    if item.timeline.start.ticks<boundary&&item.timeline.end_exclusive.ticks>boundary{return Err(err("Ripple boundary crosses another item"))}
+                    if item.timeline.start.ticks>=boundary{
+                        if item.locked||!item.effects.is_empty(){return Err(err("Ripple would move locked or effect-bearing item"))}
+                        item.timeline.start.ticks=item.timeline.start.ticks.checked_add(*delta_frames).ok_or("Ripple overflow")?;
+                        item.timeline.end_exclusive.ticks=item.timeline.end_exclusive.ticks.checked_add(*delta_frames).ok_or("Ripple overflow")?;
+                    }
+                }}
+                // Permit extension at the old sequence end; shrink only after trimming.
+                d.sequence.frames=old_frames.max(frames);
+                mutate(d,&Edit::TrimVideo{id:id.clone(),start_frame:old.timeline.start.ticks,end_frame:end})?;
+                d.sequence.frames=frames;d.sequence.samples=samples;
+            }
+    }
+    Ok(())
+}
+fn affected(a: &migration::Document, b: &migration::Document) -> Vec<String> {
+    use std::collections::BTreeMap;
+    fn index(d: &migration::Document) -> BTreeMap<&str, (&str, &douno_core::project_v2::Item)> {
+        d.sequence.tracks.iter().flat_map(|t| t.items.iter().map(move |i| (i.id.as_str(),(t.id.as_str(),i)))).collect()
+    }
+    let old = index(a); let new = index(b);
+    let ids: std::collections::BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
+    ids.into_iter().filter(|id| {
+        if old.get(id)!=new.get(id){return true}
+        // Ownership changes matter for an intact graphic moved by Split, even when its interval is unchanged.
+        if let Some((_,item))=new.get(id){if item.effects.iter().any(|fx|a.effects.get(fx)!=b.effects.get(fx)){return true}if let Source::Composition(c)=&item.source{return a.sequence.compositions.get(c)!=b.sequence.compositions.get(c)}}
+        false
+    }).map(str::to_string).collect()
+}
+struct WriterLock(PathBuf);
+impl WriterLock {
+    fn acquire(dir: &Path) -> Result<Self> {
+        let path = dir.join(".edit.lock");
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| err(format!("Journal locked; verify writer is stopped before manual recovery: {e}")))?;
+        let lock = Self(path);
+        writeln!(f,"{}",std::process::id())?;
+        f.sync_all()?;
+        Ok(lock)
+    }
+}
+impl Drop for WriterLock { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
+struct Entry { doc: migration::Document, bytes: usize }
+impl Entry {
+    fn new(doc: migration::Document) -> Result<Self> {
+        let bytes = serde_json::to_vec(&doc)?.len();
+        if bytes as u64 > MAX_DOCUMENT { return Err(err("Document exceeds 2 MiB editing budget")); }
+        Ok(Self { doc, bytes })
+    }
+}
+struct State { baseline: migration::Document, undo: Vec<Entry>, redo: Vec<Entry>, events: Vec<Event>, previous: String, current: Entry }
+impl State {
+    fn step(&mut self, request: &Request) -> Result<Receipt> {
+        let revision = self.events.len() as u64;
+        if request.expected_revision != revision { return Err(err(format!("Stale revision: expected {}, current {revision}",request.expected_revision))); }
+        if !valid_id(&request.request_id) { return Err(err("Invalid request ID")); }
+        if serde_json::to_vec(request)?.len() as u64 > MAX_REQUEST { return Err(err("Request exceeds budget")); }
+        let old_hash = key(&self.current.doc)?;
+        let (next, clear_redo) = match &request.change {
+            Action::Edit { ops } => (Entry::new(apply(&self.current.doc, ops)?)?, true),
+            Action::Undo => (self.undo.pop().ok_or("Nothing to undo")?, false),
+            Action::Redo => (self.redo.pop().ok_or("Nothing to redo")?, false),
+        };
+        let changes = affected(&self.current.doc, &next.doc);
+        let next_hash = key(&next.doc)?;
+        if old_hash == next_hash { return Err(err("No change")); }
+        let old = std::mem::replace(&mut self.current, next);
+        match &request.change {
+            Action::Undo => self.redo.push(old),
+            _ => self.undo.push(old),
+        }
+        if clear_redo { self.redo.clear(); }
+        let budget = self.undo.iter().chain(&self.redo).chain(std::iter::once(&self.current)).try_fold(0usize, |sum,e| sum.checked_add(e.bytes).ok_or("History overflow"))?;
+        if budget > MAX_HISTORY { return Err(err("History exceeds budget; checkpoint support is planned")); }
+        Ok(Receipt { revision: revision+1, request_id: request.request_id.clone(), previous_sha256: self.previous.clone(), document_sha256: next_hash, affected_items: changes })
+    }
+    fn status(&self) -> Result<Status> { Ok(Status { revision:self.events.len() as u64, document_sha256:key(&self.current.doc)?, undo_depth:self.undo.len(), redo_depth:self.redo.len(), compatible_projection:self.current.doc==self.baseline }) }
+}
+fn replay(dir: &Path) -> Result<State> {
+    let b: Baseline = read_limited(&dir.join("baseline.json"), MAX_DOCUMENT * 2)?;
+    if b.document.schema != 2 || key(&b.document)? != b.sha256 { return Err(err("Baseline integrity failure")); }
+    b.document.sequence.validate()?;
+    let mut s = State { baseline:b.document.clone(), undo:vec![], redo:vec![], events:vec![], previous:b.sha256, current:Entry::new(b.document)? };
+    let mut paths = vec![];
+    for ent in fs::read_dir(dir)? { let p = ent?.path(); if let Some(name)=p.file_name().and_then(|v| v.to_str()) { if name.starts_with("event-") { paths.push(p); } } }
+    paths.sort();
+    if paths.len() > MAX_EVENTS { return Err(err("Journal event limit")); }
+    for p in paths {
+        if p.file_name().and_then(|v|v.to_str()) != Some(format!("event-{:06}.json",s.events.len()+1).as_str()) { return Err(err("Journal sequence gap")); }
+        let e:Event = read_limited(&p, MAX_RECORD)?;
+        if s.events.iter().any(|x| x.request.request_id == e.request.request_id) { return Err(err("Duplicate request in journal")); }
+        let receipt = s.step(&e.request)?;
+        if receipt != e.receipt || key(&(&e.request,&e.receipt))? != e.event_sha256 { return Err(err("Journal chain mismatch")); }
+        s.previous=e.event_sha256.clone(); s.events.push(e);
+    }
+    Ok(s)
+}
+/// Create a new journal adjacent to the migrated V2 JSON. Never overwrite anything.
+pub fn init(input:&Path, dir:&Path) -> Result<Status> {
+    let input=fs::canonicalize(input)?;
+    let base=fs::canonicalize(parent(&input))?;
+    if fs::canonicalize(parent(dir))? != base { return Err(err("Journal must be a sibling of its migrated project")); }
+    let raw = String::from_utf8(bytes_limited(&input, MAX_DOCUMENT)?)?;
+    let (document,_) = migration::verified(&raw,&base)?;
+    let b = Baseline { sha256:key(&document)?, document };
+    fs::create_dir(dir)?;
+    if let Err(e)=bounded_write(&dir.join("baseline.json"),&b,MAX_DOCUMENT*2) { let _=fs::remove_dir(dir); return Err(e); }
+    replay(dir)?.status()
+}
+pub fn status(dir:&Path)->Result<Status>{ let _lock=WriterLock::acquire(dir)?; replay(dir)?.status() }
+/// Atomic append: publish an immutable event file only after validation. A repeated ID
+/// with identical request returns its original receipt, even if the head advanced.
+fn propose(s: &mut State, request: &Request) -> Result<(Receipt, bool)> {
+    if let Some(e)=s.events.iter().find(|e|e.request.request_id==request.request_id) {
+        if &e.request==request { return Ok((e.receipt.clone(),false)); }
+        return Err(err("Idempotency key already used for a different request"));
+    }
+    if s.events.len()>=MAX_EVENTS { return Err(err("Journal full; preserve it until checkpoint support")); }
+    let receipt=s.step(request)?;
+    let event=Event { event_sha256:key(&(request,&receipt))?, request:request.clone(), receipt:receipt.clone() };
+    if serde_json::to_vec_pretty(&event)?.len() as u64 > MAX_RECORD { return Err(err("Event exceeds journal budget")); }
+    Ok((receipt,true))
+}
+/// Preflight executes the same validation as commit without publishing an event.
+pub fn preview(dir:&Path, request:&Request)->Result<Receipt>{
+    let _lock=WriterLock::acquire(dir)?;
+    Ok(propose(&mut replay(dir)?,request)?.0)
+}
+/// Exact timeline impact from the same native proposal used by commit.
+#[derive(Clone,Debug,Serialize)]
+pub struct Geometry { pub id:String,pub track:String,pub role:Role,pub start:i64,pub end:i64,pub source_start:i64,pub locked:bool }
+#[derive(Clone,Debug,Serialize)]
+pub struct Impact { pub receipt:Receipt,pub before_frames:i64,pub after_frames:i64,pub before:Vec<Geometry>,pub after:Vec<Geometry> }
+pub fn preview_impact(dir:&Path,request:&Request)->Result<Impact>{
+    let _lock=WriterLock::acquire(dir)?;
+    let mut s=replay(dir)?;
+    // An idempotent historical receipt is not a preview of the current state.
+    if request.expected_revision!=s.events.len() as u64||s.events.iter().any(|e|e.request.request_id==request.request_id){return Err(err("Impact requires a fresh request at the current revision"))}
+    let geometry=|d:&migration::Document|->Vec<Geometry>{d.sequence.tracks.iter().flat_map(|t|t.items.iter().map(move|i|Geometry{id:i.id.clone(),track:t.id.clone(),role:t.role.clone(),start:i.timeline.start.ticks,end:i.timeline.end_exclusive.ticks,source_start:i.source_range.start.ticks,locked:i.locked})).collect()};
+    let before_frames=s.current.doc.sequence.frames;
+    let mut before=geometry(&s.current.doc);
+    let (receipt,fresh)=propose(&mut s,request)?;
+    if !fresh{return Err(err("Impact requires a fresh proposal"))}
+    let after_frames=s.current.doc.sequence.frames;
+    let mut after=geometry(&s.current.doc);
+    before.retain(|i|receipt.affected_items.contains(&i.id));
+    after.retain(|i|receipt.affected_items.contains(&i.id));
+    Ok(Impact{receipt,before_frames,after_frames,before,after})
+}
+pub fn commit(dir:&Path, request:Request)->Result<Receipt>{
+    let _lock=WriterLock::acquire(dir)?;
+    let mut s=replay(dir)?;
+    let (receipt,fresh)=propose(&mut s,&request)?;
+    if fresh {
+        let event=Event { event_sha256:key(&(&request,&receipt))?, request, receipt:receipt.clone() };
+        bounded_write(&dir.join(format!("event-{:06}.json",receipt.revision)),&event,MAX_RECORD)?;
+    }
+    Ok(receipt)
+}
+pub fn snapshot(dir:&Path,out:&Path)->Result<Status>{
+    let dir=fs::canonicalize(dir)?;
+    let base=fs::canonicalize(parent(&dir))?;
+    if fs::canonicalize(parent(out))? != base { return Err(err("Snapshot must be a sibling of the journal (relative media paths)")); }
+    let _lock=WriterLock::acquire(&dir)?;
+    let s=replay(&dir)?;
+    // Recheck original dependencies before exporting an authored snapshot.
+    migration::verified(&serde_json::to_string(&s.baseline)?, &base)?;
+    save_new(out,&s.current.doc)?;
+    s.status()
+}
+
+/// Read a verified immutable authored revision. Never project edited V2 back to V1.
+pub(crate) fn render_snapshot(dir: &Path) -> Result<(migration::Document, super::Project, Status)> {
+    let dir = fs::canonicalize(dir)?;
+    let _lock = WriterLock::acquire(&dir)?;
+    let state = replay(&dir)?;
+    let (_, original) = migration::verified(&serde_json::to_string(&state.baseline)?, parent(&dir))?;
+    let status = state.status()?;
+    Ok((state.current.doc, original, status))
+}
+
+/// Read-only projection of the hash-verified journal. Media is verified separately by render preparation.
+#[derive(Clone, Debug)]
+pub struct View { pub document: migration::Document, pub status: Status }
+pub fn view(dir:&Path)->Result<View>{let _lock=WriterLock::acquire(dir)?;let s=replay(dir)?;let status=s.status()?;Ok(View{document:s.current.doc,status})}

@@ -1,0 +1,23 @@
+{
+  "version": "0.8.7",
+  "previous_file_paths_retained": 174,
+  "workspace_crates": 14,
+  "compiled_isolated_lab": {
+    "windows": "success; 12 tests, release build",
+    "ubuntu": "tests and release build success",
+    "run": "https://github.com/MauSpi0l/EdiT/actions/runs/47869257628",
+    "published_dsp_fnv1a": "78ecb879",
+    "published_vfx_fnv1a": "400fb4b0",
+    "scope": "DSP, VFX, previous sync and FFT kernels only"
+  },
+  "independent_math": "DSP, known echo",
+  "actual_python_helpers": "WPE, HPSS, alignment check, kinetic typography, OpenCV point tracking, HDR stack",
+  "models": "RNNoise and DeepFilterNet weights unavailable; Demucs CLI found, weights unavailable; inference not executed",
+  "full_rust_workspace_compiled": false,
+  "gpu_shader_validated": false,
+  "gpu_hardware_validated": false,
+  "native_transport_hardware_validated": false,
+  "hdr_timeline_integrated": false,
+  "limitations": "See RELEASE-087.md. No new mandatory Rust dependencies. Neural scripts and whole CLI integration not tested end-to-end. GPU LUT conditional on capacity, one upload per tile. No semantic roto, no speech separation across speakers.",
+  "static_toml_json_and_previous_paths": "passed"
+}

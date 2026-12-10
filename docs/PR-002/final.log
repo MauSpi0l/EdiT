@@ -1,0 +1,341 @@
+   Compiling douno-performance v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/performance)
+   Compiling douno-color v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/color)
+   Compiling douno-motion-graphics v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/motion-graphics)
+   Compiling douno-timeline v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/timeline)
+   Compiling douno-audio-analysis v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/audio-analysis)
+   Compiling douno-voice-detect v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/voice-detect)
+   Compiling douno-media-io v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/media-io)
+   Compiling douno-motion-analysis v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/motion-analysis)
+   Compiling douno-session v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/session)
+   Compiling douno-linear-render v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/linear-render)
+   Compiling douno-export v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/export)
+   Compiling douno-rules v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/rules)
+   Compiling douno-core v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/core)
+   Compiling douno-studio v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/studio-runtime)
+   Compiling douno v0.9.3 (/workspace/scratch/fe95e39c7ed8/src/crates/cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.73s
+     Running unittests src/main.rs (target/debug/deps/douno-4bea20990cba1d18)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_audio_analysis-9ceae8d94330f573)
+
+running 16 tests
+test dsp::tests::known_echo ... ok
+test fft::tests::impulse ... ok
+test dsp::tests::invalid_noise ... ok
+test recognition::tests::taxonomy ... ok
+test adaptive::tests::silence ... ok
+test sync::tests::discontinuity ... ok
+test sync::tests::drift ... ok
+test fft::tests::agrees_with_dft ... ok
+test sync::tests::silence ... ok
+test dsp::tests::unity_and_length ... ok
+test adaptive::tests::local_tempo_change ... ok
+test sync::tests::periodic_ambiguous ... ok
+test sync::tests::offset_and_polarity ... ok
+test tests::silence ... ok
+test recognition::tests::silent_abstention ... ok
+test tests::click_track ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_color-68dbe6c1137f8469)
+
+running 6 tests
+test tests::exposure ... ok
+test advanced::tests::transfer ... ok
+test advanced::tests::identity_cube ... ok
+test tests::identity ... ok
+test tests::matching ... ok
+test display_tests::srgb_identity ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_core-3bc74b0e32a0b595)
+
+running 16 tests
+test time::tests::audio_boundaries_tile_without_drift_2997 ... ok
+test tests::time_roundtrip ... ok
+test time::tests::add_sub_same_and_cross_rate ... ok
+test time::tests::error_display_is_human_readable ... ok
+test time::tests::half_open_semantics_and_overlap ... ok
+test time::tests::instants_compare_across_rates ... ok
+test time::tests::integer_and_ntsc_rates_exactness_at_48k ... ok
+test time::tests::invalid_and_negative_ranges ... ok
+test time::tests::invalid_rates_are_rejected_not_panicking ... ok
+test time::tests::overflow_is_error_not_panic ... ok
+test time::tests::pts_90k_to_frames_29_97_and_vfr_monotonic ... ok
+test time::tests::rounding_modes_positive_and_negative ... ok
+test time::tests::range_conversion_policies ... ok
+test time::tests::contiguity_holds_for_random_cuts_all_rates ... ok
+test time::tests::frame_to_sample_matches_document_formula_2997 ... ok
+test time::tests::roundtrip_frame_sample_frame_is_lossless ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/clock.rs (target/debug/deps/clock-5bb1b066f4e87490)
+
+running 5 tests
+test absolute_cut_is_not_a_local_duration ... ok
+test boundaries_reject_overflow ... ok
+test rational_profiles_are_separate ... ok
+test validated_json ... ok
+test compatible_matches_legacy ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_export-4fbef2b764c44899)
+
+running 4 tests
+test tests::backend_selection ... ok
+test native::tests::scale_identity ... ok
+test native::tests::letterbox ... ok
+test tests::draft_dimensions ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_linear_render-5c6c137bd931e90e)
+
+running 42 tests
+test compositor::tests::ellipse ... ok
+test compositor::tests::animation ... ok
+test compositor::tests::transparent_edge ... ok
+test adaptive_master::tests::low_key ... ok
+test compositor::tests::over_linear ... ok
+test adaptive_master::tests::saturated ... ok
+test compositor::tests::uniform_blur ... ok
+test enhance::tests::neutral ... ok
+test enhance::tests::saturated_abstains ... ok
+test frame_cache::tests::disabled ... ok
+test framing::tests::portrait ... ok
+test frame_cache::tests::bounded ... ok
+test graph::pruning_tests::unused_nodes_are_skipped ... ok
+test frame_cache::tests::exact ... ok
+test graph::tests::parallel ... ok
+test graph::tests::rejects_cycle ... ok
+test hdr_delivery::tests::peak ... ok
+test hdr::tests::pq_roundtrip ... ok
+test looks::layers_tests::disabled_neutral ... ok
+test looks::layers_tests::mask_and_qualifier ... ok
+test looks::tests::compression ... ok
+test looks::tests::boundaries ... ok
+test hdr_delivery::tests::shoulder_monotonic ... ok
+test looks::tests::catalog_valid ... ok
+test looks::professional_catalog_tests::all_catalogs ... ok
+test looks::tests::neutral ... ok
+test pro_color::tests::gamut_range ... ok
+test pro_color::tests::neutral ... ok
+test pro_color::tests::periodic ... ok
+test pro_color::tests::round_trip ... ok
+test proxy::tests::malformed ... ok
+test retime::tests::reversal_extremum ... ok
+test scrub::tests::replaces_pending ... ok
+test vfx::tests::green ... ok
+test tiles::tests::coverage ... ok
+test retime::tests::ramp_area ... ok
+test tracking::tests::flat_rejected ... ok
+test vfx::tests::roto ... ok
+test tracking::tests::translated ... ok
+test proxy::tests::roundtrip ... ok
+test tiles::tests::parity ... ok
+test tiles::motion_parity_tests::motion_tiled_matches_full ... ok
+
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_media_io-54198a3ff69041cf)
+
+running 7 tests
+test native::tests::y4m_index ... ok
+test native::tests::wav_roundtrip ... ok
+test preview::tests::lru ... ok
+test native::tests::truncated_y4m ... ok
+test preview::integration_tests::native_preview_reuses_frame ... ok
+test preview::tests::reference_black_white ... ok
+test vfr::tests::rational_boundaries ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_motion_analysis-39cc2e7c3d18a609)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_motion_graphics-11e4fbc4e1bfb90b)
+
+running 6 tests
+test geometry::tests::rotation ... ok
+test geometry::tests::shapes ... ok
+test geometry::tests::timing ... ok
+test tests::empty ... ok
+test geometry::tests::alpha ... ok
+test tests::animation ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_performance-5073b57efc7df0f5)
+
+running 3 tests
+test tests::constrained ... ok
+test tests::hysteresis ... ok
+test governor_tests::sustained ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_rules-4afb9e86c80a0893)
+
+running 2 tests
+test sfx::tests::deterministic_and_bounded ... ok
+test editorial::tests::preserve_existing_and_determinism ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_session-4137571c3726a22c)
+
+running 3 tests
+test tests::failed_edit_no_revision ... ok
+test tests::chain_detects_modified_parent ... ok
+test tests::reopen_branch_and_recovery ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_studio-cb107b3a23722073)
+
+running 8 tests
+test automation::tests::cycle ... ok
+test automation::tests::graph_order ... ok
+test automation::tests::missing ... ok
+test tests::cancellation ... ok
+test tests::read_budget ... ok
+test tests::no_overwrite ... ok
+test cache_budget_tests::evicts_only_owned_entries ... ok
+test tests::limits ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/douno_studio-a6c93aa5713cf76f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/production.rs (target/debug/deps/production-e14dbc68d90f1b48)
+
+running 6 tests
+test dependency_failure_isolation ... ignored, requires FFmpeg
+test native_connector_roundtrip ... ignored, requires FFmpeg and ffprobe
+test native_title_and_dsp_roundtrip ... ignored, requires FFmpeg and local vector font
+test persistent_preview_roundtrip ... ignored, requires FFmpeg and ffprobe
+test production_roundtrip ... ignored, requires FFmpeg, ffprobe, libx264, drawtext and a system font
+test shared_audio_adaptive_roundtrip ... ignored, requires FFmpeg and local vector font
+
+test result: ok. 0 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_timeline-288478d9d3a1a154)
+
+running 7 tests
+test tests::read_only_clock_preserves_ids_and_schema_gate ... ok
+test tests::atomic_lock ... ok
+test tests::slide ... ok
+test tests::ripple ... ok
+test tests::slip ... ok
+test tests::roll ... ok
+test tests::top_layer_and_gap ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/douno_voice_detect-817b63dd428b7cb7)
+
+running 2 tests
+test tests::audible ... ok
+test tests::silence ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_audio_analysis
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_color
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_export
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_linear_render
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_media_io
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_motion_analysis
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_motion_graphics
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_performance
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_rules
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_session
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_studio
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_timeline
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests douno_voice_detect
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

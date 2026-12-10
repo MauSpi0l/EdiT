@@ -1,0 +1,26 @@
+//! Shared audio graph for playback and final encoding. No video render needed for premix.
+use super::*;
+fn audio_key(p:&Project,s:&Shot,provider:&str,noise_hash:&str)->Result<String>{key(&json!([VERSION,provider,s.sha256,s.start,s.frames,s.dialogue,p.clean_dialogue,noise_hash,p.noise_db]))}
+pub(crate) fn cached_shot(p:&Project,s:&Shot,cache:&Path,budget:u64,provider:&str,noise_hash:&str,dir:&Path,r:&Runner,dly:&mut Option<u64>)->Result<(PathBuf,bool)>{
+ cached_shot_mode(p,s,cache,budget,provider,noise_hash,dir,r,dly,false)
+}
+pub(crate) fn cached_shot_mode(p:&Project,s:&Shot,cache:&Path,budget:u64,provider:&str,noise_hash:&str,dir:&Path,r:&Runner,dly:&mut Option<u64>,raw_dialogue:bool)->Result<(PathBuf,bool)>{
+ let identity=audio_key(p,s,provider,noise_hash)?;
+ let identity=if raw_dialogue{key(&("raw_dialogue_v1",identity))?}else{identity};
+ let af=cache.join(format!("a-{identity}"));let af=&af;let samples=s.frames*SPF;let start=format!("{:.9}",s.start as f64/30.);
+ if valid_cache(af,"audio.raw")&&fs::metadata(af.join("audio.raw"))?.len()==samples*8{return Ok((af.join("audio.raw"),true))}
+ let raw=dir.join("audio.raw");if s.dialogue&&raw_dialogue{let f=format!("aresample=48000,apad,atrim=end_sample={samples}");r.ff(ss(&["-ss",&start,"-i",&s.path,"-map","0:a:0","-vn","-af",&f,"-ac","2","-ar","48000","-f","f32le",&strpath(&raw)?]),None,false)?;}else if s.dialogue&&p.clean_dialogue&&!p.room_tone.is_empty(){audio_native::restore(p,s,dir,r,&raw)?;}else if s.dialogue{let mut f="aresample=48000,highpass=f=80".to_string();if p.clean_dialogue{let d=match *dly{Some(d)=>d,None=>{let d=delay(r)?;*dly=Some(d);d}};f+=&format!(",apad=pad_len={},afftdn=nr=10:nf=-45,atrim=start_sample={d},asetpts=PTS-STARTPTS",d+4800);}f+=&format!(",equalizer=f=250:t=q:w=1:g=-2,acompressor=threshold=0.125:ratio=2:attack=10:release=120,apad,atrim=end_sample={samples}");r.ff(ss(&["-ss",&start,"-i",&s.path,"-map","0:a:0","-vn","-af",&f,"-ac","2","-ar","48000","-f","f32le",&strpath(&raw)?]),None,false)?;}else{File::create(&raw)?.set_len(samples*8)?;}if fs::metadata(&raw)?.len()!=samples*8{return Err(err("PCM sample count mismatch"))}store(af,"audio.raw",&raw,budget,cache)?;
+ Ok((af.join("audio.raw"),false))
+}
+/// Build exactly the PCM master used for AAC encoding. Files in `t` must be private scratch.
+pub(crate) fn master(p:&Project,total:u64,t:&Path,r:&Runner)->Result<Value>{
+ let samples=total*SPF;let dur=total as f64/30.;let dialogue=p.shots.iter().any(|s|s.dialogue);let mut args=ss(&["-f","f32le","-ar","48000","-ac","2","-i","dialogue.raw"]);let graph=if p.music.is_empty(){"[0:a]anull[mix]".into()}else{args.extend(ss(&["-stream_loop","-1","-i",&p.music]));let fade=0.5_f64.min(dur/4.);format!("[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=end_sample={samples},volume={},afade=t=out:st={}:d={fade}[m];{}",p.music_gain,dur-fade,if dialogue{"[0:a]asplit[d][sc];[m][sc]sidechaincompress=threshold=0.035:ratio=6:attack=15:release=250[duck];[d][duck]amix=inputs=2:duration=first:normalize=0[mix]"}else{"[m][0:a]amix=inputs=2:duration=first:normalize=0[mix]"})};args.extend(ss(&["-filter_complex",&graph,"-map","[mix]","-t",&format!("{dur:.9}"),"-ar","48000","-ac","2","-c:a","pcm_f32le","mix.wav"]));r.ff(args,Some(t),false)?;
+ let mut norm=json!({"status":"disabled_or_silent"});let mut filter="anull".to_owned();if p.normalize&&(dialogue||!p.music.is_empty()){let m=loud(r,&t.join("mix.wav"))?;let vals:Option<Vec<_>>=["input_i","input_tp","input_lra","input_thresh","target_offset"].iter().map(|k|num(&m[*k])).collect();if let Some(v)=vals{filter=format!("loudnorm=I=-16:TP=-1.5:LRA=11:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",v[0],v[1],v[2],v[3],v[4]);norm=json!({"status":"applied","input_lufs":v[0]});}else{norm=json!({"status":"silent_or_unmeasurable"});}}
+ filter+=&format!(",aresample=48000,apad,atrim=end_sample={samples}");r.ff(ss(&["-i","mix.wav","-af",&filter,"-f","f32le","master.raw"]),Some(t),false)?;if fs::metadata(t.join("master.raw"))?.len()!=samples*8{return Err(err("Master PCM length mismatch"))}Ok(norm)
+}
+/// Produce one immutable PCM file from a project snapshot, sharing the render audio cache.
+/// Publication is atomic; callers own and remove `out`. Max sequence length bounds disk use.
+pub fn premix(p:&Project,out:&Path,cache:&Path,r:&Runner,budget_mib:u64)->Result<u64>{
+ let total=validate(p)?;if out.exists()||!(64..=32768).contains(&budget_mib){return Err(err("New PCM output and valid cache budget required"))}let before=fingerprint(p)?;let _lock=Lock::new(cache)?;let cache=fs::canonicalize(cache)?;let scratch=Temp::new(parent(out))?;let t=&scratch.0;let provider=key(&r.run(&env::var("DOUNO_FFMPEG").unwrap_or_else(|_|"ffmpeg".into()),&ss(&["-version"]),None)?.0)?;let noise_hash=if p.room_tone.is_empty(){String::new()}else{hash(Path::new(&p.room_tone))?};let mut dly=None;let mut audio=File::create(t.join("dialogue.raw"))?;
+ for s in &p.shots{r.check()?;let unit=Temp::new(t)?;let (raw,_)=cached_shot(p,s,&cache,budget_mib*MIB,&provider,&noise_hash,&unit.0,r,&mut dly)?;io::copy(&mut File::open(raw)?,&mut audio)?;}drop(audio);master(p,total,t,r)?;r.check()?;if fingerprint(p)?!=before{return Err(err("Source changed during audio premix"))}fs::hard_link(t.join("master.raw"),out)?;Ok(total*SPF)
+}

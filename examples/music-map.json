@@ -1,0 +1,1 @@
+{"schema":1,"hash":"example-only","analyzer":"fft-dp-v1","sample_rate":48000,"duration":1440000,"bpm":120.0,"confidence":0.84,"meter_candidate":4,"beats":[{"sample":0,"confidence":0.85,"downbeat_candidate":true},{"sample":24000,"confidence":0.78,"downbeat_candidate":false}],"energy":[{"sample":1024,"low":0.22,"mid":0.12,"high":0.04,"rms":0.25}],"sections":[]}

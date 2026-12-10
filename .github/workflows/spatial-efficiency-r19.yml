@@ -1,0 +1,41 @@
+name: R19 efficiency parity
+on:
+  push:
+    branches: ['feature/pr013-spatial-r19-semantic-mask']
+    paths: ['providers/spatial/*r19*','providers/spatial/bounded_rank.py','providers/spatial/shared_composition_r17.py','docs/SPATIAL-R19.md','.github/workflows/spatial-efficiency-r19.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: spatial-efficiency-r19-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt scikit-image==0.25.2
+      - run: python providers/spatial/spatial_r16_test.py
+      - run: python providers/spatial/shared_r17_test.py && python providers/spatial/semantic_r19_test.py
+      - run: python -m py_compile providers/spatial/selective_r17.py providers/spatial/shared_composition_r17.py providers/spatial/shared_r17_bench.py
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: |
+          curl --fail --location --max-time 180 --max-filesize 33554432 -o nano.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx
+          printf '%s\n' 'c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d  nano.onnx' | sha256sum -c -
+          DATA=$(python -c 'import skimage.data; from pathlib import Path; print(Path(skimage.data.__file__).parent)')
+          python providers/spatial/benchmark.py "$DATA" provider-report.json --media annotated-media
+          python providers/spatial/efficiency_r19_bench.py target/release/douno-studio annotated-media/manifest.json nano.onnx c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d shared-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r19-efficiency
+          path: |
+            shared-report.json
+            annotated-media/manifest.json
+          if-no-files-found: warn

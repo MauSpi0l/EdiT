@@ -1,0 +1,37 @@
+{
+  "version": "0.9.3",
+  "status": "acceptance candidate",
+  "base": "0.9.2",
+  "local": {
+    "rust_compiler_available": false,
+    "rust_compiled": false,
+    "physical_gpu_tested": false,
+    "physical_audio_tested": false,
+    "provider_probe": {
+      "scope": "independent FFmpeg reproduction, not Rust",
+      "samples_per_channel": 144000,
+      "stereo_bytes": 1152000,
+      "repeat_identical": true,
+      "sha256": "bed5fa2ce93afaa03531ae754f26b308020db1862a93ab7ec4933399205b66fb",
+      "lufs_after_aac": -16.06,
+      "true_peak_dbtp": -14.29
+    }
+  },
+  "previous_verified": {
+    "0.9.1_workspace": "passed",
+    "0.9.1_external_production": "2 passed, 2 failed on missing color metadata",
+    "0.9.2_workspace": "passed in GitHub Actions run 47896222100",
+    "0.9.3_initial_workspace": "passed in GitHub Actions 47897550260; production acceptance was still running"
+  },
+  "pending": [
+    "R2 cache and decoder hardening compiled verification",
+    "new full-workspace tests",
+    "native production integration",
+    "desktop and optional feature builds",
+    "physical audio/GPU",
+    "HDR timeline",
+    "neural inference"
+  ],
+  "reference": "docs/CONSOLIDATION-093.md",
+  "revision": "R2"
+}

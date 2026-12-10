@@ -1,0 +1,45 @@
+name: R16 bounded spatial research
+on:
+  push:
+    branches: ['feature/pr013-spatial-r16-bounded']
+    paths: ['providers/spatial/bounded_rank.py','providers/spatial/mser_recovery.py','providers/spatial/guided_local.py','providers/spatial/spatial_*r16*','docs/SPATIAL-R16.md','.github/workflows/spatial-bounded-r16.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: spatial-r16-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  bounded:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt scikit-image==0.25.2 pillow==11.2.1
+      - run: python providers/spatial/spatial_r16_test.py
+      - run: python -m py_compile providers/spatial/spatial_r16_bench.py
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: |
+          curl --fail --location --max-time 180 --max-filesize 33554432 -o nano.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx
+          curl --fail --location --max-time 180 --max-filesize 33554432 -o tiny.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx
+          printf '%s\n' 'c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d  nano.onnx' '427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7  tiny.onnx' | sha256sum -c -
+          curl --fail --location --max-time 240 -o PennFudanPed.zip https://www.cis.upenn.edu/~jshi/ped_html/PennFudanPed.zip
+          sha256sum PennFudanPed.zip > dataset-sha256.txt
+          unzip -q PennFudanPed.zip
+          DATA=$(python -c 'import skimage.data; from pathlib import Path; print(Path(skimage.data.__file__).parent)')
+          python providers/spatial/benchmark.py "$DATA" provider-report.json --media annotated-media
+          python providers/spatial/spatial_r16_bench.py target/release/douno-studio annotated-media/manifest.json nano.onnx c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d tiny.onnx 427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7 PennFudanPed bounded-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r16-bounded
+          path: |
+            bounded-report.json
+            dataset-sha256.txt
+            annotated-media/manifest.json
+          if-no-files-found: warn

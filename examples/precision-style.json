@@ -1,0 +1,15 @@
+{
+  "graph": {
+    "nodes": [
+      {"op":"grade","input":0,"layer":{"name":"Base contrast","look":{"contrast":1.12}}},
+      {"op":"grade","input":1,"layer":{"name":"Cool shadows","look":{"shadow_tint":[-0.025,0.008,0.04]}}},
+      {"op":"grade","input":1,"layer":{"name":"Warm highlights","look":{"highlight_tint":[0.04,0.005,-0.03]}}},
+      {"op":"mix","a":2,"b":3,"weight":0.45},
+      {"op":"mix","a":0,"b":4,"weight":0.7}
+    ],"output":5
+  },
+  "optical":{"grain":0.012,"seed":42},
+  "spatial":{"radius":12,"bloom":0.12,"halation":0.08,"threshold":0.65},
+  "audio":{"enabled":true,"noise_reduction_db":10,"highpass_hz":80,"target_lufs":-16,"true_peak":-1.5},
+  "render":{"tile_size":256,"provider":"cpu"}
+}

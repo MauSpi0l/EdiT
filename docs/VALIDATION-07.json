@@ -1,0 +1,18 @@
+{
+  "release": "0.7.0",
+  "rust_compilation": "not run: rustc/cargo absent; static.rust-lang.org DNS unavailable",
+  "rust_unit_tests": "written, not run",
+  "compiled_integration": "written, not run",
+  "independent_probe_07": "passed",
+  "alpha_fixture_decode": "passed; rgba64 alpha=32636/65535",
+  "gpu_lab_javascript_syntax": "node --check passed",
+  "wgsl_gpu_execution": "not run",
+  "native_realtime_playback": "not validated",
+  "gpu_native_backend": "not implemented",
+  "scope": "No native Rust performance or correctness certification. Previous validation results are historical, not rerun.",
+  "previous_paths_preserved": 84,
+  "current_files": 100,
+  "workspace_crates": 13,
+  "json_toml_python_static_validation": "passed",
+  "zip_integrity": "checked after packaging"
+}

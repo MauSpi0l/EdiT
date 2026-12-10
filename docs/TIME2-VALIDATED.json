@@ -1,0 +1,50 @@
+{
+  "version": "0.9.3 R2",
+  "scope": "Verified Windows x64 SDR production baseline; not full feature-complete Time 2",
+  "commit": "06d7432339b814b7517cf518df8cd01329b4d2c0",
+  "production_run": 47898446038,
+  "optional_run": 47898446422,
+  "artifact_id": 16093574545,
+  "exe_sha256": "c53123c59747eac0b8fc959a26f588b66e8186fed2b26f49138cd3b2c22d45cd",
+  "exe_bytes": 7022592,
+  "source_code_files_matched_to_ci": 90,
+  "ci": {
+    "workspace": "passed",
+    "production_integration": {
+      "passed": 6,
+      "failed": 0
+    },
+    "native_audio_state": "passed",
+    "windows_desktop_release": "passed",
+    "optional_gpu_audio_check": "passed"
+  },
+  "measurements": {
+    "production_frames": 360,
+    "production_lufs": -15.95,
+    "video_cache_hits_after_title": 2,
+    "audio_cache_hits_after_title": 3,
+    "native_preview_last_ms": 107,
+    "native_preview_proof_equal": true,
+    "native_preview_decoder_reused": true,
+    "premix_samples_per_channel": 144000,
+    "pcm_unchanged_by_color": true
+  },
+  "not_verified": [
+    "launch GUI on physical Windows PC",
+    "native audio latency/underruns on real device",
+    "GPU physical parity",
+    "full GPU residency",
+    "HDR timeline (not implemented)",
+    "neural restoration/separation inference",
+    "startup/RAM/1080p target"
+  ],
+  "operational_additional_run": 47911442234,
+  "operational_status_at_packaging": "pending",
+  "package_local_checks": [
+    "PE x64 signature",
+    "ZIP CRC",
+    "executable SHA256",
+    "demo clip hashes and frame counts",
+    "source archives matched Git blob SHA and code bytes"
+  ]
+}

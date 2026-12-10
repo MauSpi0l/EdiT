@@ -1,0 +1,7 @@
+[
+ {"code":0.0,"measured_nits":0.01},
+ {"code":0.25,"measured_nits":5.0},
+ {"code":0.5,"measured_nits":92.0},
+ {"code":0.65,"measured_nits":380.0},
+ {"code":0.75,"measured_nits":980.0}
+]

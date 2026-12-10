@@ -1,0 +1,57 @@
+name: R21 consolidated 2D acceptance
+on:
+  push:
+    branches: ['feature/pr013-spatial-r21-consolidated']
+    paths: ['providers/spatial/*r21*','docs/SPATIAL-R21.md','.github/workflows/spatial-consolidated-r21.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: spatial-r21-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  masks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      SAM2_BUILD_CUDA: '0'
+      CUDA_VISIBLE_DEVICES: ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt
+      - run: python providers/spatial/consolidated_r21_test.py && python providers/spatial/positive_r20_test.py && python providers/spatial/semantic_r19_test.py && python providers/spatial/mask_r18_test.py && python providers/spatial/shared_r17_test.py && python providers/spatial/spatial_r16_test.py
+      - run: python -m py_compile providers/spatial/consolidated_r21.py providers/spatial/consolidated_r21_cli.py providers/spatial/consolidated_r21_bench.py
+      - run: python -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install 'git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4'
+      - run: |
+          curl --fail --location --max-time 180 -o nano.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx
+          curl --fail --location --max-time 240 -o sam2.1_hiera_tiny.pt https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt
+          curl --fail --location --max-time 240 -o PennFudanPed.zip https://www.cis.upenn.edu/~jshi/ped_html/PennFudanPed.zip
+          sha256sum PennFudanPed.zip > dataset-sha256.txt
+          unzip -q PennFudanPed.zip
+          python providers/spatial/consolidated_r21_bench.py PennFudanPed nano.onnx c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d sam2.1_hiera_tiny.pt 7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69 mask-report.json
+      - name: Exercise unified CLI against actual image and model
+        run: |
+          IMAGE=$(find PennFudanPed/PNGImages -name '*.png' | sort | head -n 1)
+          for POLICY in coverage balanced; do
+            python providers/spatial/consolidated_r21_cli.py --source "$IMAGE" --class-id 0 --policy "$POLICY" --nano nano.onnx --nano-sha c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d --sam sam2.1_hiera_tiny.pt --sam-sha 7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69 --output "$POLICY-smoke.json"
+          done
+          python -c 'import json; a=json.load(open("coverage-smoke.json")); b=json.load(open("balanced-smoke.json")); assert a["pixel_sha256"]==b["pixel_sha256"] and not a["applied"] and not b["applied"]; assert len(a["accepted"])==len(b["accepted"])+len(b["review"])'
+          if python -c 'import json,sys;sys.exit(not json.load(open("mask-report.json"))["qualification"]["eligible"])'; then
+            HASH=$(sha256sum mask-report.json | cut -d ' ' -f 1)
+            python providers/spatial/consolidated_r21_cli.py --source "$IMAGE" --class-id 0 --policy positive --nano nano.onnx --nano-sha c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d --sam sam2.1_hiera_tiny.pt --sam-sha 7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69 --report mask-report.json --report-sha "$HASH" --output positive-smoke.json
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r21-consolidated-audit
+          path: |
+            mask-report.json
+            dataset-sha256.txt
+            coverage-smoke.json
+            balanced-smoke.json
+            positive-smoke.json
+          if-no-files-found: warn

@@ -1,0 +1,2259 @@
+[
+  {
+    "id": "neutral",
+    "label": "Neutral",
+    "description": "Sin tratamiento creativo",
+    "layers": [
+      {
+        "name": "Neutral",
+        "look": {}
+      }
+    ]
+  },
+  {
+    "id": "vivid",
+    "label": "Vivid",
+    "description": "Color vivo y contraste controlado",
+    "layers": [
+      {
+        "name": "Vivid",
+        "look": {
+          "contrast": 1.14,
+          "saturation": 1.24,
+          "vibrance": 0.22,
+          "shoulder": 0.25,
+          "warm_protection": 0.65
+        }
+      }
+    ]
+  },
+  {
+    "id": "electric",
+    "label": "Electric",
+    "description": "Acentos intensos y sombras violetas",
+    "layers": [
+      {
+        "name": "Electric",
+        "look": {
+          "contrast": 1.25,
+          "saturation": 1.32,
+          "vibrance": 0.18,
+          "shadow_tint": [
+            0.025,
+            -0.025,
+            0.09
+          ],
+          "highlight_tint": [
+            0.035,
+            0.015,
+            -0.025
+          ],
+          "shoulder": 0.35,
+          "warm_protection": 0.7
+        }
+      }
+    ]
+  },
+  {
+    "id": "amber-teal",
+    "label": "Amber & Teal",
+    "description": "Sombras cian y luces ámbar",
+    "layers": [
+      {
+        "name": "Amber & Teal",
+        "look": {
+          "contrast": 1.18,
+          "saturation": 1.1,
+          "shadow_tint": [
+            -0.055,
+            0.02,
+            0.055
+          ],
+          "highlight_tint": [
+            0.075,
+            0.015,
+            -0.065
+          ],
+          "warm_protection": 0.65,
+          "shoulder": 0.3
+        }
+      }
+    ]
+  },
+  {
+    "id": "golden",
+    "label": "Golden Hour",
+    "description": "Luz cálida y contraste suave",
+    "layers": [
+      {
+        "name": "Golden Hour",
+        "look": {
+          "exposure_ev": 0.12,
+          "contrast": 1.04,
+          "saturation": 1.1,
+          "highlight_tint": [
+            0.08,
+            0.035,
+            -0.06
+          ],
+          "mid_tint": [
+            0.035,
+            0.015,
+            -0.025
+          ],
+          "shoulder": 0.35,
+          "warm_protection": 0.45
+        }
+      }
+    ]
+  },
+  {
+    "id": "noir",
+    "label": "Noir",
+    "description": "Blanco y negro con forma tonal",
+    "layers": [
+      {
+        "name": "Noir",
+        "look": {
+          "contrast": 1.32,
+          "saturation": 0.0,
+          "shoulder": 0.15
+        }
+      }
+    ]
+  },
+  {
+    "id": "editorial",
+    "label": "Editorial",
+    "description": "Contraste limpio y color moderado",
+    "layers": [
+      {
+        "name": "Editorial",
+        "look": {
+          "contrast": 1.15,
+          "saturation": 0.94,
+          "vibrance": 0.12,
+          "shoulder": 0.25,
+          "warm_protection": 0.8
+        }
+      }
+    ]
+  },
+  {
+    "id": "pastel",
+    "label": "Pastel",
+    "description": "Sombras suaves y cromas delicados",
+    "layers": [
+      {
+        "name": "Pastel",
+        "look": {
+          "contrast": 0.82,
+          "saturation": 0.76,
+          "black_lift": 0.025,
+          "highlight_tint": [
+            0.022,
+            0.005,
+            0.025
+          ],
+          "shoulder": 0.25
+        }
+      }
+    ]
+  },
+  {
+    "id": "night",
+    "label": "Night Pulse",
+    "description": "Sombras frías y luces magenta",
+    "layers": [
+      {
+        "name": "Night Pulse",
+        "look": {
+          "exposure_ev": -0.18,
+          "contrast": 1.2,
+          "saturation": 1.12,
+          "shadow_tint": [
+            -0.035,
+            0.005,
+            0.065
+          ],
+          "highlight_tint": [
+            0.055,
+            -0.025,
+            0.035
+          ],
+          "warm_protection": 0.6
+        }
+      }
+    ]
+  },
+  {
+    "id": "forest",
+    "label": "Forest",
+    "description": "Verdes profundos y tonos naturales",
+    "layers": [
+      {
+        "name": "Forest",
+        "look": {
+          "contrast": 1.12,
+          "saturation": 1.12,
+          "shadow_tint": [
+            -0.015,
+            0.035,
+            -0.01
+          ],
+          "highlight_tint": [
+            0.025,
+            0.015,
+            -0.02
+          ],
+          "warm_protection": 0.8
+        }
+      }
+    ]
+  },
+  {
+    "id": "film",
+    "label": "Film Soft",
+    "description": "Curva suave y luces cálidas",
+    "layers": [
+      {
+        "name": "Film Soft",
+        "look": {
+          "contrast": 1.08,
+          "saturation": 0.87,
+          "black_lift": 0.012,
+          "shadow_tint": [
+            -0.015,
+            0.006,
+            0.015
+          ],
+          "highlight_tint": [
+            0.04,
+            0.012,
+            -0.03
+          ],
+          "shoulder": 0.45,
+          "warm_protection": 0.55
+        }
+      }
+    ]
+  },
+  {
+    "id": "crimson",
+    "label": "Crimson",
+    "description": "Sombras profundas y acento rojo",
+    "layers": [
+      {
+        "name": "Crimson",
+        "look": {
+          "contrast": 1.23,
+          "saturation": 1.17,
+          "shadow_tint": [
+            0.025,
+            -0.025,
+            0.02
+          ],
+          "mid_tint": [
+            0.045,
+            -0.018,
+            -0.015
+          ],
+          "shoulder": 0.35,
+          "warm_protection": 0.7
+        }
+      }
+    ]
+  },
+  {
+    "id": "clean-product",
+    "label": "Clean Product",
+    "description": "Producto y e-commerce; blancos definidos",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.1,
+          "contrast": 1.08,
+          "saturation": 1.04,
+          "vibrance": 0.1,
+          "black_lift": 0.005,
+          "shoulder": 0.28,
+          "warm_protection": 0.75
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            -0.005,
+            0,
+            0.005
+          ],
+          "mid_tint": [
+            0,
+            0,
+            0
+          ],
+          "highlight_tint": [
+            0,
+            0,
+            0
+          ],
+          "warm_protection": 0.75
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.1,
+              1.08
+            ],
+            [
+              0.24000000000000002,
+              1
+            ],
+            [
+              0.96,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.1,
+              0
+            ],
+            [
+              0.24000000000000002,
+              0
+            ],
+            [
+              0.96,
+              0
+            ]
+          ],
+          "zone_ev": [
+            0,
+            0,
+            0,
+            0,
+            0.02,
+            0.03,
+            0
+          ],
+          "preserve_warm": 0.75
+        }
+      }
+    ]
+  },
+  {
+    "id": "luxury-metal",
+    "label": "Luxury Metal",
+    "description": "Metales y joyería; contraste frío",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": -0.12,
+          "contrast": 1.27,
+          "saturation": 0.85,
+          "vibrance": 0.04,
+          "black_lift": 0.0,
+          "shoulder": 0.42,
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            -0.012,
+            0.005,
+            0.021
+          ],
+          "mid_tint": [
+            0.005,
+            0.005,
+            0
+          ],
+          "highlight_tint": [
+            0.018,
+            0.015,
+            0.005
+          ],
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.45999999999999996,
+              1
+            ],
+            [
+              0.6,
+              1.12
+            ],
+            [
+              0.74,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.45999999999999996,
+              0
+            ],
+            [
+              0.6,
+              -5
+            ],
+            [
+              0.74,
+              0
+            ]
+          ],
+          "zone_ev": [
+            -0.15,
+            -0.12,
+            -0.05,
+            0,
+            0.07,
+            0.1,
+            0.02
+          ],
+          "preserve_warm": 0.65
+        }
+      }
+    ]
+  },
+  {
+    "id": "beauty-soft",
+    "label": "Beauty Soft",
+    "description": "Retrato suave; protección cálida heurística",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.15,
+          "contrast": 0.93,
+          "saturation": 0.94,
+          "vibrance": 0.07,
+          "black_lift": 0.016,
+          "shoulder": 0.3,
+          "warm_protection": 0.9
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            0.005,
+            0,
+            0.009
+          ],
+          "mid_tint": [
+            0.014,
+            0.006,
+            0
+          ],
+          "highlight_tint": [
+            0.018,
+            0.007,
+            -0.004
+          ],
+          "warm_protection": 0.9
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.12,
+              0.94
+            ],
+            [
+              0.26,
+              1
+            ],
+            [
+              0.98,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.12,
+              0
+            ],
+            [
+              0.26,
+              0
+            ],
+            [
+              0.98,
+              0
+            ]
+          ],
+          "zone_ev": [
+            0.05,
+            0.06,
+            0.08,
+            0.04,
+            0,
+            -0.05,
+            -0.1
+          ],
+          "preserve_warm": 0.9
+        }
+      }
+    ]
+  },
+  {
+    "id": "beauty-editorial",
+    "label": "Beauty Editorial",
+    "description": "Retrato contrastado y editorial",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.04,
+          "contrast": 1.22,
+          "saturation": 0.96,
+          "vibrance": 0.05,
+          "black_lift": 0.005,
+          "shoulder": 0.33,
+          "warm_protection": 0.9
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            0.006,
+            -0.012,
+            0.018
+          ],
+          "mid_tint": [
+            0.01,
+            0.002,
+            -0.004
+          ],
+          "highlight_tint": [
+            0.025,
+            0.012,
+            0
+          ],
+          "warm_protection": 0.9
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.12,
+              1.04
+            ],
+            [
+              0.26,
+              1
+            ],
+            [
+              0.98,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.12,
+              0
+            ],
+            [
+              0.26,
+              0
+            ],
+            [
+              0.98,
+              0
+            ]
+          ],
+          "zone_ev": [
+            -0.09,
+            -0.04,
+            0,
+            0.02,
+            0.03,
+            0.01,
+            -0.06
+          ],
+          "preserve_warm": 0.9
+        }
+      }
+    ]
+  },
+  {
+    "id": "food-rich",
+    "label": "Food Rich",
+    "description": "Gastronomía; calidez y color apetitoso",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.08,
+          "contrast": 1.12,
+          "saturation": 1.09,
+          "vibrance": 0.12,
+          "black_lift": 0.0,
+          "shoulder": 0.26,
+          "warm_protection": 0.45
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            0.006,
+            0,
+            -0.01
+          ],
+          "mid_tint": [
+            0.018,
+            0.005,
+            -0.008
+          ],
+          "highlight_tint": [
+            0.025,
+            0.01,
+            -0.009
+          ],
+          "warm_protection": 0.45
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.12,
+              1.24
+            ],
+            [
+              0.26,
+              1
+            ],
+            [
+              0.98,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.12,
+              -3
+            ],
+            [
+              0.26,
+              0
+            ],
+            [
+              0.98,
+              0
+            ]
+          ],
+          "zone_ev": [
+            -0.04,
+            -0.04,
+            0,
+            0.03,
+            0.05,
+            0.03,
+            0
+          ],
+          "preserve_warm": 0.45
+        }
+      }
+    ]
+  },
+  {
+    "id": "food-fresh",
+    "label": "Food Fresh",
+    "description": "Gastronomía fresca; verdes y cítricos",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.14,
+          "contrast": 1.02,
+          "saturation": 1.04,
+          "vibrance": 0.18,
+          "black_lift": 0.008,
+          "shoulder": 0.24,
+          "warm_protection": 0.5
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            -0.008,
+            0.012,
+            0.006
+          ],
+          "mid_tint": [
+            0.008,
+            0.016,
+            -0.005
+          ],
+          "highlight_tint": [
+            0.014,
+            0.01,
+            0
+          ],
+          "warm_protection": 0.5
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.25,
+              1
+            ],
+            [
+              0.39,
+              1.22
+            ],
+            [
+              0.53,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.25,
+              0
+            ],
+            [
+              0.39,
+              -6
+            ],
+            [
+              0.53,
+              0
+            ]
+          ],
+          "zone_ev": [
+            0,
+            0,
+            0.03,
+            0.04,
+            0.05,
+            0,
+            -0.04
+          ],
+          "preserve_warm": 0.5
+        }
+      }
+    ]
+  },
+  {
+    "id": "sports-impact",
+    "label": "Sports Impact",
+    "description": "Deporte y acción; colores potentes",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": -0.03,
+          "contrast": 1.34,
+          "saturation": 1.1,
+          "vibrance": 0.23,
+          "black_lift": 0,
+          "shoulder": 0.2,
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            -0.012,
+            0.009,
+            0.023
+          ],
+          "mid_tint": [
+            0.005,
+            0.004,
+            -0.003
+          ],
+          "highlight_tint": [
+            0.024,
+            0.009,
+            -0.011
+          ],
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.58,
+              1
+            ],
+            [
+              0.72,
+              1.24
+            ],
+            [
+              0.86,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.58,
+              0
+            ],
+            [
+              0.72,
+              5
+            ],
+            [
+              0.86,
+              0
+            ]
+          ],
+          "zone_ev": [
+            -0.14,
+            -0.1,
+            -0.02,
+            0.03,
+            0.06,
+            0.08,
+            -0.02
+          ],
+          "preserve_warm": 0.65
+        }
+      }
+    ]
+  },
+  {
+    "id": "street-neon",
+    "label": "Street Neon",
+    "description": "Ciudad nocturna; cian y magenta",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": -0.17,
+          "contrast": 1.22,
+          "saturation": 1.03,
+          "vibrance": 0.2,
+          "black_lift": 0.004,
+          "shoulder": 0.4,
+          "warm_protection": 0.6
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            0.013,
+            -0.009,
+            0.032
+          ],
+          "mid_tint": [
+            0.005,
+            -0.01,
+            0.014
+          ],
+          "highlight_tint": [
+            0.012,
+            0.005,
+            0.03
+          ],
+          "warm_protection": 0.6
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.040000000000000036,
+              1
+            ],
+            [
+              0.76,
+              1
+            ],
+            [
+              0.9,
+              1.28
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.040000000000000036,
+              0
+            ],
+            [
+              0.76,
+              0
+            ],
+            [
+              0.9,
+              9
+            ]
+          ],
+          "zone_ev": [
+            -0.12,
+            -0.08,
+            0,
+            0,
+            0.03,
+            0.08,
+            0
+          ],
+          "preserve_warm": 0.6
+        }
+      }
+    ]
+  },
+  {
+    "id": "urban-grit",
+    "label": "Urban Grit",
+    "description": "Documental urbano; tonos apagados",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": -0.08,
+          "contrast": 1.26,
+          "saturation": 0.78,
+          "vibrance": 0.04,
+          "black_lift": 0.018,
+          "shoulder": 0.24,
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            0.005,
+            0.012,
+            0.014
+          ],
+          "mid_tint": [
+            0.006,
+            0.004,
+            -0.009
+          ],
+          "highlight_tint": [
+            0.012,
+            0.012,
+            0.004
+          ],
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.31,
+              1
+            ],
+            [
+              0.45,
+              0.87
+            ],
+            [
+              0.5900000000000001,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.31,
+              0
+            ],
+            [
+              0.45,
+              -8
+            ],
+            [
+              0.5900000000000001,
+              0
+            ]
+          ],
+          "zone_ev": [
+            -0.1,
+            -0.09,
+            -0.03,
+            0,
+            0.04,
+            0.05,
+            0
+          ],
+          "preserve_warm": 0.65
+        }
+      }
+    ]
+  },
+  {
+    "id": "desert-sand",
+    "label": "Desert Sand",
+    "description": "Arena y arquitectura cálida",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.11,
+          "contrast": 1.09,
+          "saturation": 0.86,
+          "vibrance": 0.07,
+          "black_lift": 0.011,
+          "shoulder": 0.33,
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            0.018,
+            0.009,
+            -0.008
+          ],
+          "mid_tint": [
+            0.028,
+            0.012,
+            -0.014
+          ],
+          "highlight_tint": [
+            0.035,
+            0.018,
+            -0.01
+          ],
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.01999999999999999,
+              1
+            ],
+            [
+              0.16,
+              1.12
+            ],
+            [
+              0.30000000000000004,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.01999999999999999,
+              0
+            ],
+            [
+              0.16,
+              -4
+            ],
+            [
+              0.30000000000000004,
+              0
+            ]
+          ],
+          "zone_ev": [
+            0,
+            0.01,
+            0.02,
+            0.02,
+            0.03,
+            -0.03,
+            -0.06
+          ],
+          "preserve_warm": 0.65
+        }
+      }
+    ]
+  },
+  {
+    "id": "coastal-air",
+    "label": "Coastal Air",
+    "description": "Mar, cielo y blancos luminosos",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.18,
+          "contrast": 0.97,
+          "saturation": 1.03,
+          "vibrance": 0.12,
+          "black_lift": 0.014,
+          "shoulder": 0.4,
+          "warm_protection": 0.7
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            -0.01,
+            0.015,
+            0.026
+          ],
+          "mid_tint": [
+            -0.006,
+            0.005,
+            0.016
+          ],
+          "highlight_tint": [
+            0.012,
+            0.018,
+            0.015
+          ],
+          "warm_protection": 0.7
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.49,
+              1
+            ],
+            [
+              0.63,
+              1.2
+            ],
+            [
+              0.77,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.49,
+              0
+            ],
+            [
+              0.63,
+              8
+            ],
+            [
+              0.77,
+              0
+            ]
+          ],
+          "zone_ev": [
+            0.02,
+            0.04,
+            0.07,
+            0.05,
+            0.01,
+            -0.04,
+            -0.08
+          ],
+          "preserve_warm": 0.7
+        }
+      }
+    ]
+  },
+  {
+    "id": "alpine-blue",
+    "label": "Alpine Blue",
+    "description": "Paisaje frío y separación de nieve",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.08,
+          "contrast": 1.15,
+          "saturation": 0.96,
+          "vibrance": 0.12,
+          "black_lift": 0,
+          "shoulder": 0.47,
+          "warm_protection": 0.6
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            -0.008,
+            0.006,
+            0.03
+          ],
+          "mid_tint": [
+            0,
+            0.005,
+            0.012
+          ],
+          "highlight_tint": [
+            0.004,
+            0.015,
+            0.028
+          ],
+          "warm_protection": 0.6
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.54,
+              1
+            ],
+            [
+              0.68,
+              1.15
+            ],
+            [
+              0.8200000000000001,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.54,
+              0
+            ],
+            [
+              0.68,
+              -4
+            ],
+            [
+              0.8200000000000001,
+              0
+            ]
+          ],
+          "zone_ev": [
+            -0.08,
+            -0.04,
+            0,
+            0.04,
+            0.03,
+            -0.04,
+            -0.1
+          ],
+          "preserve_warm": 0.6
+        }
+      }
+    ]
+  },
+  {
+    "id": "tropical",
+    "label": "Tropical",
+    "description": "Verdes y turquesas vivos",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.06,
+          "contrast": 1.13,
+          "saturation": 1.08,
+          "vibrance": 0.19,
+          "black_lift": 0,
+          "shoulder": 0.3,
+          "warm_protection": 0.6
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            -0.012,
+            0.012,
+            0.007
+          ],
+          "mid_tint": [
+            0.004,
+            0.01,
+            -0.005
+          ],
+          "highlight_tint": [
+            0.02,
+            0.008,
+            -0.008
+          ],
+          "warm_protection": 0.6
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.31,
+              1
+            ],
+            [
+              0.45,
+              1.27
+            ],
+            [
+              0.5900000000000001,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.31,
+              0
+            ],
+            [
+              0.45,
+              5
+            ],
+            [
+              0.5900000000000001,
+              0
+            ]
+          ],
+          "zone_ev": [
+            -0.03,
+            0,
+            0.02,
+            0.05,
+            0.05,
+            0,
+            -0.02
+          ],
+          "preserve_warm": 0.6
+        }
+      }
+    ]
+  },
+  {
+    "id": "autumn",
+    "label": "Autumn",
+    "description": "Rojos y ámbar de otoño",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.03,
+          "contrast": 1.12,
+          "saturation": 0.94,
+          "vibrance": 0.13,
+          "black_lift": 0.006,
+          "shoulder": 0.32,
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            0.014,
+            0.003,
+            -0.008
+          ],
+          "mid_tint": [
+            0.022,
+            0.01,
+            -0.013
+          ],
+          "highlight_tint": [
+            0.031,
+            0.012,
+            -0.012
+          ],
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.009999999999999981,
+              1
+            ],
+            [
+              0.15,
+              1.24
+            ],
+            [
+              0.29000000000000004,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.009999999999999981,
+              0
+            ],
+            [
+              0.15,
+              -8
+            ],
+            [
+              0.29000000000000004,
+              0
+            ]
+          ],
+          "zone_ev": [
+            -0.06,
+            -0.02,
+            0.02,
+            0.04,
+            0.04,
+            0.01,
+            -0.04
+          ],
+          "preserve_warm": 0.65
+        }
+      }
+    ]
+  },
+  {
+    "id": "documentary",
+    "label": "Documentary Natural",
+    "description": "Continuidad de planos documentales",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0,
+          "contrast": 1.05,
+          "saturation": 0.98,
+          "vibrance": 0.05,
+          "black_lift": 0.004,
+          "shoulder": 0.25,
+          "warm_protection": 0.82
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            -0.004,
+            0,
+            0.003
+          ],
+          "mid_tint": [
+            0,
+            0,
+            0
+          ],
+          "highlight_tint": [
+            0.005,
+            0.004,
+            0
+          ],
+          "warm_protection": 0.82
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.12,
+              0.97
+            ],
+            [
+              0.26,
+              1
+            ],
+            [
+              0.98,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.12,
+              0
+            ],
+            [
+              0.26,
+              0
+            ],
+            [
+              0.98,
+              0
+            ]
+          ],
+          "zone_ev": [
+            0,
+            -0.01,
+            0,
+            0,
+            0,
+            -0.01,
+            -0.04
+          ],
+          "preserve_warm": 0.82
+        }
+      }
+    ]
+  },
+  {
+    "id": "commercial-pop",
+    "label": "Commercial Pop",
+    "description": "Publicidad de alto impacto",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.13,
+          "contrast": 1.24,
+          "saturation": 1.13,
+          "vibrance": 0.24,
+          "black_lift": 0,
+          "shoulder": 0.27,
+          "warm_protection": 0.7
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            -0.008,
+            0,
+            0.014
+          ],
+          "mid_tint": [
+            0.007,
+            0.004,
+            -0.004
+          ],
+          "highlight_tint": [
+            0.025,
+            0.01,
+            0
+          ],
+          "warm_protection": 0.7
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.08999999999999986,
+              1
+            ],
+            [
+              0.8099999999999999,
+              1
+            ],
+            [
+              0.95,
+              1.25
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.08999999999999986,
+              0
+            ],
+            [
+              0.8099999999999999,
+              0
+            ],
+            [
+              0.95,
+              4
+            ]
+          ],
+          "zone_ev": [
+            -0.08,
+            -0.03,
+            0.03,
+            0.06,
+            0.08,
+            0.04,
+            -0.02
+          ],
+          "preserve_warm": 0.7
+        }
+      }
+    ]
+  },
+  {
+    "id": "fashion-cool",
+    "label": "Fashion Cool",
+    "description": "Moda; blancos fríos y contraste",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.02,
+          "contrast": 1.24,
+          "saturation": 0.82,
+          "vibrance": 0.1,
+          "black_lift": 0.0,
+          "shoulder": 0.37,
+          "warm_protection": 0.88
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            -0.012,
+            0.002,
+            0.025
+          ],
+          "mid_tint": [
+            -0.006,
+            0.003,
+            0.012
+          ],
+          "highlight_tint": [
+            0.008,
+            0.012,
+            0.023
+          ],
+          "warm_protection": 0.88
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.5499999999999999,
+              1
+            ],
+            [
+              0.69,
+              1.15
+            ],
+            [
+              0.83,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.5499999999999999,
+              0
+            ],
+            [
+              0.69,
+              -5
+            ],
+            [
+              0.83,
+              0
+            ]
+          ],
+          "zone_ev": [
+            -0.09,
+            -0.04,
+            0,
+            0.02,
+            0.03,
+            -0.02,
+            -0.08
+          ],
+          "preserve_warm": 0.88
+        }
+      }
+    ]
+  },
+  {
+    "id": "fashion-warm",
+    "label": "Fashion Warm",
+    "description": "Moda; tonos crema y negros suaves",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.07,
+          "contrast": 1.11,
+          "saturation": 0.86,
+          "vibrance": 0.08,
+          "black_lift": 0.018,
+          "shoulder": 0.31,
+          "warm_protection": 0.88
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            0.009,
+            0.004,
+            -0.008
+          ],
+          "mid_tint": [
+            0.018,
+            0.008,
+            -0.009
+          ],
+          "highlight_tint": [
+            0.025,
+            0.016,
+            0.003
+          ],
+          "warm_protection": 0.88
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.01999999999999999,
+              1
+            ],
+            [
+              0.16,
+              1.13
+            ],
+            [
+              0.30000000000000004,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.01999999999999999,
+              0
+            ],
+            [
+              0.16,
+              -4
+            ],
+            [
+              0.30000000000000004,
+              0
+            ]
+          ],
+          "zone_ev": [
+            0.02,
+            0.01,
+            0.01,
+            0.03,
+            0.04,
+            0,
+            -0.04
+          ],
+          "preserve_warm": 0.88
+        }
+      }
+    ]
+  },
+  {
+    "id": "music-magenta",
+    "label": "Music Magenta",
+    "description": "Videoclip; violetas y rosa",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": -0.06,
+          "contrast": 1.2,
+          "saturation": 1.06,
+          "vibrance": 0.2,
+          "black_lift": 0.004,
+          "shoulder": 0.35,
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            0.019,
+            -0.014,
+            0.028
+          ],
+          "mid_tint": [
+            0.019,
+            -0.006,
+            0.015
+          ],
+          "highlight_tint": [
+            0.025,
+            0.005,
+            0.018
+          ],
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.050000000000000044,
+              1
+            ],
+            [
+              0.77,
+              1
+            ],
+            [
+              0.91,
+              1.33
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.050000000000000044,
+              0
+            ],
+            [
+              0.77,
+              0
+            ],
+            [
+              0.91,
+              10
+            ]
+          ],
+          "zone_ev": [
+            -0.1,
+            -0.06,
+            0,
+            0.04,
+            0.06,
+            0.02,
+            -0.04
+          ],
+          "preserve_warm": 0.65
+        }
+      }
+    ]
+  },
+  {
+    "id": "music-chrome",
+    "label": "Music Chrome",
+    "description": "Videoclip metálico y futurista",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": -0.06,
+          "contrast": 1.31,
+          "saturation": 0.72,
+          "vibrance": 0.09,
+          "black_lift": 0,
+          "shoulder": 0.45,
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            -0.009,
+            0.009,
+            0.025
+          ],
+          "mid_tint": [
+            0,
+            0.004,
+            0.012
+          ],
+          "highlight_tint": [
+            0.018,
+            0.023,
+            0.028
+          ],
+          "warm_protection": 0.65
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.43999999999999995,
+              1
+            ],
+            [
+              0.58,
+              1.19
+            ],
+            [
+              0.72,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.43999999999999995,
+              0
+            ],
+            [
+              0.58,
+              -7
+            ],
+            [
+              0.72,
+              0
+            ]
+          ],
+          "zone_ev": [
+            -0.12,
+            -0.07,
+            0,
+            0.05,
+            0.06,
+            0.07,
+            -0.03
+          ],
+          "preserve_warm": 0.65
+        }
+      }
+    ]
+  },
+  {
+    "id": "cinema-lowkey",
+    "label": "Cinema Low Key",
+    "description": "Cine; sombras profundas con separación",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": -0.32,
+          "contrast": 1.29,
+          "saturation": 0.88,
+          "vibrance": 0.09,
+          "black_lift": 0.003,
+          "shoulder": 0.45,
+          "warm_protection": 0.72
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            -0.006,
+            0.006,
+            0.018
+          ],
+          "mid_tint": [
+            0.008,
+            0.004,
+            -0.007
+          ],
+          "highlight_tint": [
+            0.03,
+            0.015,
+            -0.009
+          ],
+          "warm_protection": 0.72
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.12,
+              1.05
+            ],
+            [
+              0.26,
+              1
+            ],
+            [
+              0.98,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.12,
+              0
+            ],
+            [
+              0.26,
+              0
+            ],
+            [
+              0.98,
+              0
+            ]
+          ],
+          "zone_ev": [
+            -0.2,
+            -0.15,
+            -0.06,
+            0.02,
+            0.06,
+            0.04,
+            -0.07
+          ],
+          "preserve_warm": 0.72
+        }
+      }
+    ]
+  },
+  {
+    "id": "cinema-highkey",
+    "label": "Cinema High Key",
+    "description": "Cine; altas luces suaves y fondo luminoso",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.26,
+          "contrast": 0.91,
+          "saturation": 0.91,
+          "vibrance": 0.06,
+          "black_lift": 0.016,
+          "shoulder": 0.52,
+          "warm_protection": 0.8
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            0.005,
+            0.005,
+            0.012
+          ],
+          "mid_tint": [
+            0.014,
+            0.007,
+            0.001
+          ],
+          "highlight_tint": [
+            0.023,
+            0.014,
+            0.007
+          ],
+          "warm_protection": 0.8
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.13,
+              0.97
+            ],
+            [
+              0.27,
+              1
+            ],
+            [
+              0.99,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.13,
+              0
+            ],
+            [
+              0.27,
+              0
+            ],
+            [
+              0.99,
+              0
+            ]
+          ],
+          "zone_ev": [
+            0.07,
+            0.06,
+            0.04,
+            0.03,
+            0.01,
+            -0.06,
+            -0.12
+          ],
+          "preserve_warm": 0.8
+        }
+      }
+    ]
+  },
+  {
+    "id": "mono-silver",
+    "label": "Mono Silver",
+    "description": "Monocromo plateado con tono frío",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.08,
+          "contrast": 1.23,
+          "saturation": 0,
+          "vibrance": 0,
+          "black_lift": 0.008,
+          "shoulder": 0.4,
+          "warm_protection": 0
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            0,
+            0,
+            0
+          ],
+          "mid_tint": [
+            0,
+            0,
+            0
+          ],
+          "highlight_tint": [
+            0,
+            0,
+            0
+          ],
+          "warm_protection": 0
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.1,
+              1.0
+            ],
+            [
+              0.24000000000000002,
+              1
+            ],
+            [
+              0.96,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.1,
+              0
+            ],
+            [
+              0.24000000000000002,
+              0
+            ],
+            [
+              0.96,
+              0
+            ]
+          ],
+          "zone_ev": [
+            -0.12,
+            -0.04,
+            0.03,
+            0.04,
+            0.03,
+            -0.03,
+            -0.08
+          ],
+          "preserve_warm": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "archive-fade",
+    "label": "Archive Fade",
+    "description": "Estética de archivo; color desvanecido",
+    "layers": [
+      {
+        "name": "Primary tonal balance",
+        "look": {
+          "exposure_ev": 0.05,
+          "contrast": 0.82,
+          "saturation": 0.66,
+          "vibrance": 0.03,
+          "black_lift": 0.05,
+          "shoulder": 0.37,
+          "warm_protection": 0.55
+        }
+      },
+      {
+        "name": "Tonal palette",
+        "look": {
+          "shadow_tint": [
+            0.013,
+            0.008,
+            -0.003
+          ],
+          "mid_tint": [
+            0.015,
+            0.009,
+            0.004
+          ],
+          "highlight_tint": [
+            0.025,
+            0.018,
+            0.005
+          ],
+          "warm_protection": 0.55
+        }
+      },
+      {
+        "name": "Perceptual separation",
+        "pro": {
+          "hue_vs_chroma": [
+            [
+              0.13,
+              0.88
+            ],
+            [
+              0.27,
+              1
+            ],
+            [
+              0.99,
+              1
+            ]
+          ],
+          "hue_vs_hue": [
+            [
+              0.13,
+              0
+            ],
+            [
+              0.27,
+              0
+            ],
+            [
+              0.99,
+              0
+            ]
+          ],
+          "zone_ev": [
+            0.03,
+            0.04,
+            0.02,
+            0,
+            -0.01,
+            -0.05,
+            -0.1
+          ],
+          "preserve_warm": 0.55
+        }
+      }
+    ]
+  }
+]

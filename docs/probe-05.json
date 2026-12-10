@@ -1,0 +1,34 @@
+{
+  "scope": "Independent FFmpeg + Python contract tests; Rust not compiled",
+  "vfr": {
+    "pts_count": 26,
+    "pts_match": true,
+    "first_pts": 30720,
+    "time_base": "1/15360",
+    "distinct_intervals": [
+      512,
+      1024,
+      1536
+    ],
+    "raw_bytes": 1123200,
+    "decode_seconds": 0.1115,
+    "source_unchanged": true
+  },
+  "playback": {
+    "video_frames": 58,
+    "audio_codec": "aac",
+    "fps": "30/1"
+  },
+  "ducking": {
+    "rms_before_during_after": [
+      0.08836874214934355,
+      0.006869083623321828,
+      0.08836867851278142
+    ]
+  },
+  "vulkan": {
+    "returncode": 187,
+    "available": false,
+    "stderr": "[AVHWDeviceContext @ 0x558df55faf80] Instance creation failure: VK_ERROR_INCOMPATIBLE_DRIVER\nDevice creation failed: -542398533.\nFailed to set value 'vulkan=vk:0' for option 'init_hw_device': Generic error in an external library\nError parsing global options: Generic error in an external library\n"
+  }
+}

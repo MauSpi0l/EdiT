@@ -1,0 +1,4 @@
+[
+  {"op":"add_track","id":2,"kind":"video"},
+  {"op":"slip","track":1,"id":1,"delta_frames":0}
+]

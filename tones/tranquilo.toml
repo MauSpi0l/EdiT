@@ -1,0 +1,7 @@
+name = "tranquilo"
+min_shot_ms = 2200
+beats_per_cut = 8
+fallback_ms = 4500
+motion_weight = 0.6
+pre_roll_beats = 4
+seed = 42

@@ -1,0 +1,208 @@
+{
+  "release": "0.8.8",
+  "runtime": "Python/Tk + FFmpeg 7.1.5, Linux container Xvfb",
+  "acceptance": {
+    "first": {
+      "version": "0.8.8",
+      "provider": "ffmpeg version 7.1.5-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+      "frames": 414,
+      "duration": 13.8,
+      "dimensions": [
+        320,
+        180
+      ],
+      "audio_seconds": 13.8,
+      "video_seconds": 13.8,
+      "cache_hits": 0,
+      "shots": 3,
+      "normalization": {
+        "status": "verified",
+        "input_lufs": -24.23,
+        "output_lufs": -15.7,
+        "output_dbtp": -10.97
+      },
+      "spectral_delay_samples": 1200,
+      "input_fingerprint": "d570f3012fd95c4a7d39bf38837b6efd31ec8b644cfbd9d8e17d42bcddaa87df",
+      "sha256": "3d329d2b91402421c6df8c995f222a66733513abbab6abe5dd5dd0e7133ddfc6",
+      "elapsed_seconds": 7.183550949999699
+    },
+    "reused": {
+      "version": "0.8.8",
+      "provider": "ffmpeg version 7.1.5-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+      "frames": 414,
+      "duration": 13.8,
+      "dimensions": [
+        320,
+        180
+      ],
+      "audio_seconds": 13.8,
+      "video_seconds": 13.8,
+      "cache_hits": 3,
+      "shots": 3,
+      "normalization": {
+        "status": "verified",
+        "input_lufs": -24.34,
+        "output_lufs": -15.85,
+        "output_dbtp": -10.76
+      },
+      "spectral_delay_samples": null,
+      "input_fingerprint": "d570f3012fd95c4a7d39bf38837b6efd31ec8b644cfbd9d8e17d42bcddaa87df",
+      "sha256": "6464226f19a1e4878e6b7aa935d415508debd6dc23cbf73847bf3dddd0c7de12",
+      "elapsed_seconds": 4.341926470000544
+    },
+    "edited": {
+      "version": "0.8.8",
+      "provider": "ffmpeg version 7.1.5-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+      "frames": 414,
+      "duration": 13.8,
+      "dimensions": [
+        320,
+        180
+      ],
+      "audio_seconds": 13.8,
+      "video_seconds": 13.8,
+      "cache_hits": 2,
+      "shots": 3,
+      "normalization": {
+        "status": "verified",
+        "input_lufs": -24.23,
+        "output_lufs": -15.7,
+        "output_dbtp": -10.97
+      },
+      "spectral_delay_samples": null,
+      "input_fingerprint": "d570f3012fd95c4a7d39bf38837b6efd31ec8b644cfbd9d8e17d42bcddaa87df",
+      "sha256": "1ec93af9a35d76767fb52d859642092b5416a20e960f062264389576610eaded"
+    },
+    "changed_rgb_bytes": 18016,
+    "no_overwrite": true,
+    "short_title_rejected": true,
+    "protected_shots": 3,
+    "batch": [
+      {
+        "project": "/mnt/data/acceptance088final/project.json",
+        "job_key": "a35fa52f3990cad8f267076e6c2a092afbfbe3e1cd93ebf9d5da5210c047057c",
+        "status": "error",
+        "error": "Salida nueva .mp4 requerida (no sobrescribe)"
+      },
+      {
+        "project": "/mnt/data/acceptance088final/project.json",
+        "job_key": "cf943237220c31ea31d0481e63a382efac7c3b75a87faa83b187942d19e3b6d7",
+        "status": "ok",
+        "report": {
+          "version": "0.8.8",
+          "provider": "ffmpeg version 7.1.5-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+          "frames": 414,
+          "duration": 13.8,
+          "dimensions": [
+            320,
+            180
+          ],
+          "audio_seconds": 13.8,
+          "video_seconds": 13.8,
+          "cache_hits": 3,
+          "shots": 3,
+          "normalization": {
+            "status": "verified",
+            "input_lufs": -24.46,
+            "output_lufs": -15.74,
+            "output_dbtp": -10.62
+          },
+          "spectral_delay_samples": null,
+          "input_fingerprint": "d570f3012fd95c4a7d39bf38837b6efd31ec8b644cfbd9d8e17d42bcddaa87df",
+          "sha256": "442c241aaed86d3250b1047ef417a711ce6ad2f3e9149c249644293295990a34"
+        }
+      }
+    ],
+    "resume_verified": true,
+    "cache_recovery": {
+      "version": "0.8.8",
+      "provider": "ffmpeg version 7.1.5-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+      "frames": 414,
+      "duration": 13.8,
+      "dimensions": [
+        320,
+        180
+      ],
+      "audio_seconds": 13.8,
+      "video_seconds": 13.8,
+      "cache_hits": 2,
+      "shots": 3,
+      "normalization": {
+        "status": "verified",
+        "input_lufs": -24.23,
+        "output_lufs": -15.7,
+        "output_dbtp": -10.97
+      },
+      "spectral_delay_samples": 1200,
+      "input_fingerprint": "d570f3012fd95c4a7d39bf38837b6efd31ec8b644cfbd9d8e17d42bcddaa87df",
+      "sha256": "3d329d2b91402421c6df8c995f222a66733513abbab6abe5dd5dd0e7133ddfc6"
+    },
+    "elapsed_seconds": 27.278560139999172
+  },
+  "gui": {
+    "gui_opened": true,
+    "timeline_rows": 3,
+    "background_render": true,
+    "review_export_byte_identical": true,
+    "edit_undo": true,
+    "preview_image": true,
+    "tk_version": "8.6.16"
+  },
+  "demo": {
+    "version": "0.8.8",
+    "provider": "ffmpeg version 7.1.5-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+    "frames": 367,
+    "duration": 12.233333333333333,
+    "dimensions": [
+      1280,
+      720
+    ],
+    "audio_seconds": 12.233,
+    "video_seconds": 12.233333,
+    "cache_hits": 0,
+    "shots": 3,
+    "normalization": {
+      "status": "verified",
+      "input_lufs": -48.69,
+      "output_lufs": -16.02,
+      "output_dbtp": -8.34
+    },
+    "spectral_delay_samples": null,
+    "input_fingerprint": "6264ea3f9ab50547c3d9556b7aff7b148458eeb18985b5a37bb24d68990a84e4",
+    "sha256": "38697bb81a11c93ea81bf42d79c0af0d292c9daf5d90a835482f6c83bd6b25fd"
+  },
+  "rust_workspace_compiled": false,
+  "gpu_hdr_neural_integration": false,
+  "windows_ui_executed": false,
+  "github_full_publish": false,
+  "notes": [
+    "Decoded video identical on repeat; audio encoding can vary; approved GUI export copies identical master bytes.",
+    "Acceptance test final before portable-load changes; portable demo loading separately checked.",
+    "GUI after layout and batch controls added; actual UI test uses generated media, not physical device audio."
+  ],
+  "portable_demo": {
+    "version": "0.8.8",
+    "provider": "ffmpeg version 7.1.5-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+    "frames": 367,
+    "duration": 12.233333333333333,
+    "dimensions": [
+      1280,
+      720
+    ],
+    "audio_seconds": 12.233,
+    "video_seconds": 12.233333,
+    "cache_hits": 3,
+    "shots": 3,
+    "normalization": {
+      "status": "verified",
+      "input_lufs": -48.69,
+      "output_lufs": -16.02,
+      "output_dbtp": -8.34
+    },
+    "spectral_delay_samples": null,
+    "input_fingerprint": "520c1f8930cb322295684e73fb9d0e221af230f3faf8e4dd5c78d439937e1e6a",
+    "sha256": "38697bb81a11c93ea81bf42d79c0af0d292c9daf5d90a835482f6c83bd6b25fd"
+  },
+  "previous_files_retained": 188,
+  "files": 201
+}
