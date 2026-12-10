@@ -533,7 +533,7 @@ mod tests {
                 [v[1][1] as f64, v[2][1] as f64, v[3][1] as f64],
                 [v[1][2] as f64, v[2][2] as f64, v[3][2] as f64],
             ];
-            let a = super::spaces::mul_vec(&super::spaces::inverse(&m), f);
+            let a = crate::craft_full::spaces::mul_vec(&crate::craft_full::spaces::inverse(&m), f);
             let a0 = 1.0 - a[0] - a[1] - a[2];
             if [a0, a[0], a[1], a[2]].iter().all(|w| *w >= -1e-9) {
                 let ws = [a0, a[0], a[1], a[2]];
