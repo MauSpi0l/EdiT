@@ -21,17 +21,24 @@ pub fn dispatch(a:&[String])->Result<bool>{
  "multi-track-sandwich" if a.len()==3||a.len()==4=>{
  let started=std::time::Instant::now();let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;
  let read_ms=started.elapsed().as_secs_f64()*1000.;
- let buffered=a.get(3).is_some_and(|v|v=="partition_parallel_buffered");
- let t=std::time::Instant::now();let result=if a.len()==4{douno_linear_render::tracking_sandwich::run_selected(&q,if buffered{"partition_parallel"}else{&a[3]})?}else{douno_linear_render::tracking_sandwich::run(&q)?};
+ let mode=a.get(3).map(String::as_str);
+ let buffered=!matches!(mode,Some("partition_panel_unbuffered"|"partition_parallel_unbuffered"));
+ let selected=match mode{Some("partition_panel_unbuffered")=>Some("partition_panel"),Some("partition_parallel_unbuffered"|"partition_parallel_buffered")=>Some("partition_parallel"),x=>x};
+ let t=std::time::Instant::now();let result=if let Some(mode)=selected{douno_linear_render::tracking_sandwich::run_selected(&q,mode)?}else{douno_linear_render::tracking_sandwich::run(&q)?};
  let ms=t.elapsed().as_secs_f64()*1000.;let t=std::time::Instant::now();
- if buffered{save_new_buffered(Path::new(&a[2]),&result)?}else{save_new(Path::new(&a[2]),&result)?}
+ if buffered{save_new(Path::new(&a[2]),&result)?}else{save_new_unbuffered(Path::new(&a[2]),&result)?}
  let write_ms=t.elapsed().as_secs_f64()*1000.;
  println!("{}",serde_json::json!({"profiles":result.profiles.len(),"total_compute_ms":ms,"read_ms":read_ms,"write_publish_ms":write_ms,"command_ms":started.elapsed().as_secs_f64()*1000.,"buffered":buffered,"applied":false}));},
+ "multi-track-depth" if a.len()==4=>{
+ let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;
+ let policy=match a[3].as_str(){"history"=>douno_linear_render::multi_tracking::Policy::HistoryLocal,"t08"=>douno_linear_render::multi_tracking::Policy::Cooperate,_=>return Err("depth policy must be history or t08".into())};
+ let t=std::time::Instant::now();let result=douno_linear_render::multi_tracking::run_policy(&q,policy)?;let ms=t.elapsed().as_secs_f64()*1000.;
+ save_new(Path::new(&a[2]),&result)?;println!("{}",serde_json::json!({"frames":result.frames.len(),"association_ms":ms,"applied":false}));},
  "multi-track" if a.len()==3=>{let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;let t=std::time::Instant::now();let result=douno_linear_render::multi_tracking::run(&q)?;let ms=t.elapsed().as_secs_f64()*1000.;save_new(Path::new(&a[2]),&result)?;println!("{}",serde_json::json!({"frames":result.frames.len(),"association_ms":ms,"applied":false}));},
  "multi-track-editor-audit" if a.len()==3=>{let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;let t=std::time::Instant::now();let result=douno_linear_render::tracking_sandwich::run_editor_association_audit(&q)?;let ms=t.elapsed().as_secs_f64()*1000.;save_new(Path::new(&a[2]),&result)?;println!("{}",serde_json::json!({"profiles":result.profiles.len(),"total_compute_ms":ms,"applied":false}));},
  "multi-track-t13" if a.len()==3=>{let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;let t=std::time::Instant::now();let result=douno_linear_render::tracking_sandwich::run_t13(&q)?;let ms=t.elapsed().as_secs_f64()*1000.;save_new(Path::new(&a[2]),&result)?;println!("{}",serde_json::json!({"profiles":result.profiles.len(),"total_compute_ms":ms,"applied":false}));},
  "multi-track-t12" if a.len()==3=>{let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;let t=std::time::Instant::now();let result=douno_linear_render::tracking_sandwich::run_t12(&q)?;let ms=t.elapsed().as_secs_f64()*1000.;save_new(Path::new(&a[2]),&result)?;println!("{}",serde_json::json!({"profiles":result.profiles.len(),"total_compute_ms":ms,"applied":false}));},
  "multi-track-t11" if a.len()==3=>{let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;let t=std::time::Instant::now();let result=douno_linear_render::tracking_sandwich::run_t11(&q)?;let ms=t.elapsed().as_secs_f64()*1000.;save_new(Path::new(&a[2]),&result)?;println!("{}",serde_json::json!({"profiles":result.profiles.len(),"total_compute_ms":ms,"applied":false}));},
- _=>{if ["surface-track","mot-metrics","mask-metrics","multi-track-adaptive-masks","multi-track-masks","multi-track-spatial","multi-track-t10","multi-track-t08","multi-track-sandwich","multi-track","multi-track-t11","multi-track-t12","multi-track-t13","multi-track-editor-audit"].contains(&cmd){return Err("invalid tracking arguments".into())}return Ok(false)}
+ _=>{if ["surface-track","mot-metrics","mask-metrics","multi-track-adaptive-masks","multi-track-masks","multi-track-spatial","multi-track-t10","multi-track-t08","multi-track-sandwich","multi-track","multi-track-depth","multi-track-t11","multi-track-t12","multi-track-t13","multi-track-editor-audit"].contains(&cmd){return Err("invalid tracking arguments".into())}return Ok(false)}
  }Ok(true)
 }
