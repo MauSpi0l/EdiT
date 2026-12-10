@@ -45,7 +45,7 @@ def depth_relations(dr,i,raster,surfaces):
     for o in dr['objects']:
         require(type(o['id'])==int and o['id']>0 and o['id'] not in objs,'duplicate depth identity');objs[o['id']]=o
         if o['state']=='relative_inverse_depth':
-            require(digest(dr['map_sha256']) and all(type(o.get(k)) in (int,float) and math.isfinite(o[k]) and 0<=o[k]<=1 for k in ('q10','q90')) and o['q10']<=o['q90'],'depth quantile order')
+            require(digest(dr['map_sha256']) and all(type(o.get(k)) in (int,float) and math.isfinite(o[k]) for k in ('q10','q90')) and o['q10']<=o['q90'],'depth quantile order')
         if o['id'] in surfaces:
             s=surfaces[o['id']];require(o['mask_sha256']==s['mask_sha256'] and o['measured_index']==s['measured_index'],'depth mask mismatch')
     seen=set()
