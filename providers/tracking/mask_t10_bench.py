@@ -55,6 +55,32 @@ def requested_candidates(rgb,req,detections,semantic,det,model,class_id):
     stats['accepted']=len(result)
     return result,stats
 
+class ContextSafeProvider:
+    """Keep R21's entire semantic union: selecting prompts earlier changes
+    the verification image. Only transport requested masks. Exact-raster
+    reuse requires matching detections and class; bounded four-entry LRU.
+    """
+    def __init__(self,det,model,class_id):
+        from collections import OrderedDict
+        self.det,self.model,self.class_id=det,model,class_id
+        self.cache=OrderedDict()
+    def get(self,rgb,req,rows,raw):
+        import hashlib
+        # Ordered detections are part of the binding, not just image identity.
+        fingerprint=hashlib.sha256(json.dumps(dict(rows=rows,semantic=raw['regions'],class_id=self.class_id),sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+        key=(digest(rgb),fingerprint)
+        if key in self.cache:
+            self.cache.move_to_end(key);cs=self.cache[key]
+            stats=dict(prompts=0,image_embeddings=0,masked_calls=0,exact_cache_hit=True)
+        else:
+            report=process(rgb,[],[],Replay(self.det,rgb,raw),None,{'class_id':self.class_id},self.model,'balanced')
+            cs=bind_candidates(report,rows,rgb.shape[1],rgb.shape[0])
+            stats=dict(report['stats'],exact_cache_hit=False)
+            self.cache[key]=cs
+            if len(self.cache)>4:self.cache.popitem(last=False)
+        requested={v['detection_index'] for v in req}
+        return [(v,m) for v,m in cs if v['detection_index'] in requested],stats
+
 def expand(item,w,h):
     if item is None or item['mask_runs'] is None:return None
     m=np.zeros(w*h,np.uint8)
