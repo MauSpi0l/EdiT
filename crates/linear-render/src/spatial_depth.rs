@@ -108,6 +108,7 @@ fn continuity(q:&Request,i:usize)->Result<Option<[f64;2]>,String>{
 }
 fn temporal_pass(q:&Request,frames:&mut[Frame],audit:&mut Audit)->Result<(),String>{
  let mut previous=BTreeMap::<(u64,u64),(u64,usize)>::new();
+ let ordered:Vec<BTreeMap<(u64,u64),u64>>=frames.iter().map(|f|f.relations.iter().filter_map(|r|r.nearer.map(|id|((r.a,r.b),id))).collect()).collect();
  let mut shifts=vec![None;frames.len()];for i in 1..frames.len(){shifts[i]=continuity(q,i)?}
  for i in 0..frames.len(){
  if shifts[i].is_none(){previous.clear();audit.temporal_resets+=1}
@@ -121,8 +122,8 @@ fn temporal_pass(q:&Request,frames:&mut[Frame],audit:&mut Audit)->Result<(),Stri
  }else if r.state=="ambiguous_depth"&&r.margin.is_some_and(|x|x>=-0.10)&&i>0&&i+1<frames.len()&&shifts[i].is_some()&&shifts[i+1].is_some(){
  // Offline bracket: a single ambiguous current measured relation, never a
  // missing map, and never across contradictory measured orders or a cut.
- let a=frames[i-1].relations.iter().find(|x|(x.a,x.b)==key).and_then(|x|x.nearer);
- let b=frames[i+1].relations.iter().find(|x|(x.a,x.b)==key).and_then(|x|x.nearer);
+ let a=ordered[i-1].get(&key).copied();
+ let b=ordered[i+1].get(&key).copied();
  if a.is_some()&&a==b{tr.nearer=a;tr.state="bracketed_hypothesis";audit.temporal_bracketed+=1}
  }
  if tr.state=="temporally_confirmed"{audit.temporal_confirmed+=1}else if tr.state=="pending_confirmation"{audit.temporal_pending+=1}
