@@ -158,10 +158,8 @@ impl<T> Interleaver<T> {
         if s.ended {
             return Err(InterleaveError::Ended(stream));
         }
-        if let Some(previous) = s.last
-            && order < previous
-        {
-            return Err(InterleaveError::OutOfOrder { stream, order, previous });
+        if let Some(previous) = s.last {
+            if order < previous { return Err(InterleaveError::OutOfOrder { stream, order, previous }); }
         }
         s.last = Some(order);
         s.queue.push_back((order, value));
@@ -228,7 +226,6 @@ impl<T> fmt::Debug for Interleaver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
 
     fn drain<T>(il: &mut Interleaver<T>) -> Vec<(usize, i64, T)> {
         let mut out = Vec::new();
@@ -375,41 +372,26 @@ mod tests {
         assert_eq!(il.push(0, 0, ()), Err(InterleaveError::NoSuchStream(0)));
     }
 
-    proptest! {
-        /// Popping after every push gives the same sequence as a stable sort of all packets by
-        /// (order, stream), whichever streams end early.
-        #[test]
-        fn output_is_the_merge_of_the_streams(
-            steps in proptest::collection::vec((0usize..3, 0i64..5), 0..200),
-            ends in proptest::collection::vec(0usize..200, 3),
-        ) {
-            let mut il = Interleaver::new(3, u64::MAX);
-            let mut last = [0i64; 3];
-            let mut pushed = Vec::new();
-            let mut out = Vec::new();
-            for (n, &(stream, step)) in steps.iter().enumerate() {
-                for (s, &at) in ends.iter().enumerate() {
-                    if at == n {
-                        il.end(s).ok();
-                    }
-                }
-                last[stream] += step;
-                let id = pushed.len();
-                if il.push(stream, last[stream], id).is_ok() {
-                    pushed.push((last[stream], stream, id));
-                }
-                while let Some(r) = il.pop().ok().flatten() {
-                    out.push((r.order, r.stream, r.value));
-                }
+    // Same invariant as upstream property test, deterministic generated schedules without a new dependency.
+    #[test]
+    fn output_is_the_merge_of_the_streams() {
+        for seed in 0..512u64 {
+            let mut state=seed+1;
+            let mut random=||{state=state.wrapping_mul(6364136223846793005).wrapping_add(1);state>>32};
+            let ends=[random() as usize%200,random() as usize%200,random() as usize%200];
+            let mut il=Interleaver::new(3,u64::MAX);
+            let mut last=[0i64;3];let mut pushed=Vec::new();let mut out=Vec::new();
+            for n in 0..200 {
+                for (stream,&at) in ends.iter().enumerate(){if at==n{il.end(stream).unwrap();}}
+                let stream=(random()%3)as usize;last[stream]+=(random()%5)as i64;
+                let id=pushed.len();
+                if il.push(stream,last[stream],id).is_ok(){pushed.push((last[stream],stream,id));}
+                while let Some(r)=il.pop().unwrap(){out.push((r.order,r.stream,r.value));}
             }
             il.end_all();
-            while let Some(r) = il.pop().ok().flatten() {
-                out.push((r.order, r.stream, r.value));
-            }
-            let mut sorted = pushed.clone();
-            sorted.sort_by_key(|&(order, stream, _)| (order, stream));
-            prop_assert_eq!(out, sorted);
-            prop_assert!(il.is_finished());
+            while let Some(r)=il.pop().unwrap(){out.push((r.order,r.stream,r.value));}
+            pushed.sort_by_key(|&(order,stream,_)|(order,stream));
+            assert_eq!(out,pushed,"seed {seed}");assert!(il.is_finished());
         }
     }
 }
