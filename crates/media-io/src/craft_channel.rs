@@ -70,6 +70,52 @@ pub fn capabilities()->Result<serde_json::Value>{
  let(data,_)=request(&["capabilities".as_ref()],4096,&||false)?;let v:serde_json::Value=serde_json::from_slice(&data)?;
  if v["protocol"]!=1||v["provider"]!="craft"||v["revision"]!="3509e578ce1c5aa2e133346212502dadf204711b"{return Err("unexpected Craft provider version".into())}Ok(v)
 }
+
+/// A source-level synchronized batch, not a mixed timeline or exported project.
+/// Video and audio use one source identity, independent clock index and shared final gate.
+#[derive(Debug)]pub struct AvBatch{pub video:Batch,pub audio:AudioWindow,pub elapsed_us:u64,pub parallel:bool}
+fn sample_span(index:&crate::vfr::Index,start:usize,count:usize)->Result<(u64,usize)>{
+ index.validate()?;
+ if !(1..=8).contains(&count)||start.checked_add(count).is_none_or(|z|z>index.pts.len()||z>4096){return Err("A/V frame range outside budget".into())}
+ let origin=i128::from(index.pts[0]);let to_sample=|pts:i64|->Result<u64>{
+  let n=(i128::from(pts)-origin)*i128::from(index.num)*48000;
+  let den=i128::from(index.den);
+  if n<0||n%den!=0{return Err("A/V boundary not on exact PCM clock".into())}Ok(u64::try_from(n/den)?)
+ };
+ let at=to_sample(index.pts[start])?;let end=to_sample(index.pts.get(start+count).copied().unwrap_or(index.end))?;
+ let n=usize::try_from(end.checked_sub(at).ok_or("negative PCM range")?)?;
+ if !(1..=262144).contains(&n){return Err("PCM range outside budget".into())}Ok((at,n))
+}
+/// Explicit zero-origin native 48k source proof from independent ffprobe.
+/// Nonzero/unknown origins or other rates require explicit conform, never silent alignment.
+fn verify_origin(path:&Path,index:&crate::vfr::Index)->Result<()>{
+ let output=crate::checked(Command::new(std::env::var_os("DOUNO_FFPROBE").unwrap_or_else(||"ffprobe".into())).args(["-v","error","-show_streams","-of","json"]).arg(path))?;
+ let v:serde_json::Value=serde_json::from_slice(&output.stdout)?;
+ let streams=v["streams"].as_array().ok_or("missing source streams")?;
+ let a=streams.iter().find(|s|s["codec_type"]=="audio").ok_or("missing audio")?;
+ let video=streams.iter().find(|s|s["codec_type"]=="video").ok_or("missing video")?;
+ let zero=|s:&serde_json::Value|s["start_pts"].as_i64().or_else(||s["start_pts"].as_str()?.parse().ok())==Some(0);
+ if index.pts.first()!=Some(&0)||!zero(a)||!zero(video)||a["sample_rate"].as_str()!=Some("48000")||!matches!(a["channels"].as_u64(),Some(1|2)){return Err("source A/V origin not strictly aligned".into())}Ok(())
+}
+pub fn paired(path:&Path,sha:&str,index:&crate::vfr::Index,start:usize,count:usize,parallel:bool,cancel:&(dyn Fn()->bool+Sync))->Result<AvBatch>{
+ let began=Instant::now();if cancel()||crate::hash(path)?!=sha{return Err("stale or cancelled source".into())}
+ // Re-probe to prevent callers substituting a fabricated index.
+ let independent=crate::vfr::inspect(path)?;
+ if independent.num!=index.num||independent.den!=index.den||independent.pts!=index.pts||independent.end!=index.end{return Err("source index mismatch".into())}
+ verify_origin(path,index)?;let(at,n)=sample_span(index,start,count)?;
+ let sv=start.to_string();let cv=count.to_string();let sa=at.to_string();let ca=n.to_string();
+ let read_v=||request(&["frame-batch".as_ref(),path.as_os_str(),sv.as_ref(),cv.as_ref()],MAX_VIDEO,cancel);
+ let read_a=||request(&["audio-range".as_ref(),path.as_os_str(),sa.as_ref(),ca.as_ref()],MAX_AUDIO,cancel);
+ let ((vb,vu),(ab,au))=if parallel{
+  thread::scope(|scope|->Result<_>{let worker=scope.spawn(read_v);let a=read_a();let v=worker.join().map_err(|_|"Craft video worker panicked")?;Ok((v?,a?))})?
+ }else{(read_v()?,read_a()?)};
+ let mut video=parse_video(&vb,index,start,count)?;let mut audio=parse_audio(&ab,at,n)?;video.ipc_us=vu;audio.ipc_us=au;
+ if cancel()||crate::hash(path)?!=sha{return Err("source changed before paired publication".into())}
+ Ok(AvBatch{video,audio,elapsed_us:began.elapsed().as_micros().min(u64::MAX as u128)as u64,parallel})
+}
+#[cfg(test)]mod paired_tests{use super::*;
+ #[test]fn exact_boundaries(){let mut i=crate::vfr::Index{version:1,source:String::new(),width:2,height:2,num:1,den:24,pts:vec![0,1,2],key_ordinals:vec![0],end:3,rgb_hash:String::new(),transfer:"bt709".into(),primaries:"bt709".into(),matrix:"bt709".into(),range:"tv".into()};assert_eq!(sample_span(&i,1,2).unwrap(),(2000,4000));i.den=29;assert!(sample_span(&i,1,2).is_err());}
+}
 #[cfg(test)]mod tests{use super::*;
  #[test]fn audio_rejects_corruption(){let mut d=b"EDAU0001".to_vec();d.extend(4u64.to_le_bytes());d.extend(1u32.to_le_bytes());d.extend(48000u32.to_le_bytes());d.extend(2u16.to_le_bytes());d.extend(0.25f32.to_le_bytes());d.extend((-0.25f32).to_le_bytes());assert_eq!(parse_audio(&d,4,1).unwrap().pcm,[0.25,-0.25]);assert!(parse_audio(&d,5,1).is_err());d.pop();assert!(parse_audio(&d,4,1).is_err());}
  #[test]fn video_checks_rational_pts(){let i=crate::vfr::Index{version:1,source:String::new(),width:2,height:2,num:1,den:24,pts:vec![0,1],key_ordinals:vec![0],end:2,rgb_hash:String::new(),transfer:"bt709".into(),primaries:"bt709".into(),matrix:"bt709".into(),range:"tv".into()};let mut d=b"EDAV0001".to_vec();for x in [1u32,24000,2,2]{d.extend(x.to_le_bytes())}d.extend(1000i64.to_le_bytes());d.extend([0u8;16]);assert_eq!(parse_video(&d,&i,1,1).unwrap().frames[0].pts,1000);assert!(parse_video(&d,&i,0,1).is_err());d.pop();assert!(parse_video(&d,&i,1,1).is_err());}
