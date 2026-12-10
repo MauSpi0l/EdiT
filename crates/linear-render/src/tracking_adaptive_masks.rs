@@ -118,4 +118,36 @@ pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:imp
 #[cfg(test)]mod tests{use super::*;
 #[test]fn partial_explained(){let mut m=vec![1;32*32];assert!(visible(&mut m,32,32,[0.,0.,0.5,1.],&[[0.5,0.,0.5,1.]]));assert_eq!(m.iter().filter(|&&v|v==1).count(),512)}
 #[test]fn partial_unexplained(){let mut m=vec![1;32*32];assert!(!visible(&mut m,32,32,[0.,0.,0.5,1.],&[]));assert!(m.iter().all(|&v|v==1))}
+
+fn fixture(boxes:&[m::Box4])->(Request,Vec<u8>){
+ let rgb=vec![128u8;32*32*3];let detections:Vec<_>=boxes.iter().map(|b|serde_json::json!({"bbox":b,"class_id":0,"confidence":0.99})).collect();
+ let q=serde_json::from_value(serde_json::json!({"tracking":{"source_sha256":"a".repeat(64),"frames":[{"frame":0,"detections":detections}]},"width":32,"height":32,"frames":[{"frame":0,"pixel_sha256":hash(&rgb)}],"association":"partition_parallel"})).unwrap();
+ (q,rgb)
+}
+fn reply(boxes:&[(usize,m::Box4)])->Vec<u8>{
+ let mut masks=vec![];let mut meta=vec![];for &(j,b) in boxes{
+ let m:Vec<u8>=(0..1024).map(|i|u8::from(contains(b,(i%32)as f64/32.+0.5/32.,(i/32)as f64/32.+0.5/32.))).collect();
+ meta.push(serde_json::json!({"detection_index":j,"mask_sha256":hash(&m)}));masks.push(m);
+ }
+ let mut bytes=serde_json::to_vec(&serde_json::json!({"frame":0,"masks":meta})).unwrap();bytes.push(b'\n');for m in masks{bytes.extend(m)}bytes
+}
+#[test]fn partition_alias_and_unsolicited_reply(){
+ use std::io::Cursor;let b=[0.,0.,0.5,1.];let(q,rgb)=fixture(&[b]);
+ assert_eq!(association_profile("partition_parallel"),Some("partition_panel"));
+ let mut prompts=vec![];
+ let e=run(&q,Cursor::new(rgb.clone()),Cursor::new(reply(&[(1,b)])),&mut prompts).err().unwrap();
+ assert_eq!(e,"unsolicited provider candidate");
+ let p=run(&q,Cursor::new(rgb),Cursor::new(reply(&[(0,b)])),&mut vec![]).unwrap();
+ assert_eq!(p.association,"partition_parallel");assert_eq!(p.audit.bound,1);assert_eq!(p.frames[0].items[0].state,"semantic_anchor");
+}
+#[test]fn semantic_conflict_fail_closed(){
+ use std::io::Cursor;let a=[0.,0.,0.5,1.];let b=[0.25,0.,0.5,1.];let(q,rgb)=fixture(&[a,b]);
+ let p=run(&q,Cursor::new(rgb),Cursor::new(reply(&[(0,a),(1,b)])),&mut vec![]).unwrap();
+ assert_eq!(p.audit.semantic_conflicts,2);assert!(p.frames[0].items.iter().all(|v|v.mask_runs.is_none()&&v.state=="refresh_required"));
+}
+#[test]fn budget_deferred_visible(){
+ use std::io::Cursor;let boxes:Vec<_>=(0..9).map(|i|[i as f64/10.,0.,0.08,0.8]).collect();let(q,rgb)=fixture(&boxes);
+ let p=run(&q,Cursor::new(rgb),Cursor::new(reply(&[])),&mut vec![]).unwrap();
+ assert_eq!(p.audit.requested,8);assert_eq!(p.audit.deferred,1);assert_eq!(p.frames[0].items.len(),9);assert_eq!(p.frames[0].items.iter().filter(|v|v.model=="deferred_budget").count(),1);
+}
 }
