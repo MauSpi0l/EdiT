@@ -10,7 +10,7 @@ use std::{collections::{BTreeMap,BTreeSet},io::{Read,BufRead,Write},time::Instan
 #[derive(Serialize)]pub struct Refresh{pub detection_index:usize,pub id:u64,pub uncertainty:f64,pub reason:&'static str}
 #[derive(Serialize)]pub struct Item{pub id:u64,pub state:&'static str,pub anchor_frame:u64,pub bbox:Option<m::Box4>,pub mask_runs:Option<Vec<[usize;2]>>,pub model:&'static str,pub uncertainty:f64,pub measured_index:Option<usize>}
 #[derive(Serialize)]pub struct FrameOut{pub frame:u64,pub requested:Vec<Refresh>,pub items:Vec<Item>}
-#[derive(Default,Serialize)]pub struct Audit{pub exact_holds:usize,pub exact_reuses:usize,pub provider_calls:usize,pub requested:usize,pub bound:usize,pub rejected:usize,pub propagated:usize,pub deformable:usize,pub partial_visible:usize,pub missing_measurement:usize,pub refresh_unresolved:usize,pub patch_tests:u64,pub native_ms:f64,pub provider_ms:f64}
+#[derive(Default,Serialize)]pub struct Audit{pub exact_holds:usize,pub exact_reuses:usize,pub provider_calls:usize,pub requested:usize,pub bound:usize,pub rejected:usize,pub propagated:usize,pub deformable:usize,pub partial_visible:usize,pub missing_measurement:usize,pub refresh_unresolved:usize,pub deferred:usize,pub semantic_conflicts:usize,pub patch_tests:u64,pub native_ms:f64,pub provider_ms:f64}
 #[derive(Serialize)]pub struct Report{pub source_sha256:String,pub association:String,pub width:usize,pub height:usize,pub raster_sha256:Vec<String>,pub measured:Vec<s::Row>,pub frames:Vec<FrameOut>,pub audit:Audit,pub applied:bool}
 struct Seed{at:u64,anchor:Anchor,boxx:m::Box4,pixel_sha256:String,mask:Vec<u8>,detector_box:m::Box4,exact_until:u64}
 fn contains(b:m::Box4,x:f64,y:f64)->bool{x>=b[0]&&x<b[0]+b[2]&&y>=b[1]&&y<b[1]+b[3]}
@@ -31,15 +31,18 @@ fn read_reply(input:&mut impl BufRead,frame:u64,n:usize)->Result<Vec<(Candidate,
  if r.frame!=frame||r.masks.len()>8{return Err("provider frame/count".into())}
  let mut out=vec![];for c in r.masks{let mut mask=vec![0;n];input.read_exact(&mut mask).map_err(|e|e.to_string())?;if hash(&mask)!=c.mask_sha256||mask.iter().any(|&v|v>1){return Err("provider mask identity".into())}out.push((c,mask))}Ok(out)
 }
+/// Shared mask association contract. The parallel R8 profile is published
+/// under partition_panel, not its CLI execution alias.
+pub fn association_profile(mode:&str)->Option<&'static str>{match mode{"baseline"=>Some("baseline"),"t08"=>Some("t08"),"history"=>Some("history"),"partition_parallel"=>Some("partition_panel"),_=>None}}
 pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:impl Write)->Result<Report,String>{
  let start=Instant::now();let(w,h)=(q.width,q.height);if !(16..=192).contains(&w)||!(16..=192).contains(&h)||q.frames.is_empty()||q.frames.len()>120||q.frames.len()!=q.tracking.frames.len(){return Err("adaptive budget".into())}
- // Use protected historical association until T10 candidate passes.
- let association=q.association.as_deref().unwrap_or("baseline");if !matches!(association,"baseline"|"t08"|"history"){return Err("unsupported association".into())}
- let measured=s::run_selected(&q.tracking,association)?.profiles.remove(association).ok_or("missing association profile")?.frames;
- let(mut anchors,mut audit,mut out)=(BTreeMap::<u64,Seed>::new(),Audit::default(),vec![]);let mut last=None;let mut rgb=vec![0;w*h*3];let mut budget=0usize;
+ // Explicit opt-in R8 connector; never automatically replace existing IDs.
+ let association=q.association.as_deref().unwrap_or("baseline");let profile=association_profile(association).ok_or("unsupported association")?;
+ let measured=s::run_selected(&q.tracking,association)?.profiles.remove(profile).ok_or("missing association profile")?.frames;
+ let(mut anchors,mut audit,mut out)=(BTreeMap::<u64,Seed>::new(),Audit::default(),vec![]);let mut last=None;let mut rgb=vec![0;w*h*3];let mut budget=0usize;let mut deferred_age=BTreeMap::<u64,usize>::new();
  for(k,f)in q.frames.iter().enumerate(){
  let tf=&q.tracking.frames[k];if f.frame!=tf.frame||f.proposals.len()>32||f.proposals.iter().any(|&b|!valid(b)){return Err("frame contract".into())}
- if tf.cut||tf.flow_supported||last.is_some_and(|v|f.frame-v!=1){anchors.clear()}last=Some(f.frame);
+ if tf.cut||tf.flow_supported||last.is_some_and(|v|f.frame-v!=1){anchors.clear();deferred_age.clear()}last=Some(f.frame);
  packed.read_exact(&mut rgb).map_err(|e|e.to_string())?;if hash(&rgb)!=f.pixel_sha256{return Err("raster identity".into())}
  let can_hold=|id:u64,a:&Seed|q.exact_reuse&&q.exact_hold&&a.pixel_sha256==f.pixel_sha256&&a.exact_until.checked_add(1)==Some(f.frame)&&measured[k].observations.iter().any(|o|o.id==id&&o.bbox==a.detector_box&&o.confidence.unwrap_or(0.)>=0.50&&o.detection_index.is_some());
  anchors.retain(|id,a|f.frame-a.at<=6||can_hold(*id,a));
@@ -76,7 +79,9 @@ pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:imp
  let (u,reason)=match items.get(&o.id){None=>(1.,"new_or_expired"),Some(x) if x.mask_runs.is_none()=>(x.uncertainty.max(0.5),"insufficient_evidence"),Some(x) if x.uncertainty>0.30=>(x.uncertainty,"uncertain"),_=>continue};
  requested.push(Refresh{detection_index:j,id:o.id,uncertainty:u,reason});
  }
- requested.sort_by(|a,b|b.uncertainty.total_cmp(&a.uncertainty).then(a.id.cmp(&b.id)));requested.truncate(8);
+ let active:BTreeSet<_>=requested.iter().map(|r|r.id).collect();deferred_age.retain(|id,_|active.contains(id));
+ requested.sort_by(|a,b|deferred_age.get(&b.id).unwrap_or(&0).cmp(deferred_age.get(&a.id).unwrap_or(&0)).then(b.uncertainty.total_cmp(&a.uncertainty)).then(a.id.cmp(&b.id)));
+ let deferred=requested.split_off(requested.len().min(8));audit.deferred+=deferred.len();for r in &deferred{*deferred_age.entry(r.id).or_default()+=1}for r in &requested{deferred_age.remove(&r.id);}
  if !requested.is_empty(){
  audit.provider_calls+=1;audit.requested+=requested.len();let t=Instant::now();
  serde_json::to_writer(&mut output,&serde_json::json!({"frame":f.frame,"requested":requested})).map_err(|e|e.to_string())?;output.write_all(b"\n").and_then(|_|output.flush()).map_err(|e|e.to_string())?;
@@ -84,6 +89,7 @@ pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:imp
  let mut seen=BTreeSet::new();
  for(c,mask)in candidates{
  if !seen.insert(c.detection_index){return Err("duplicate candidate".into())}
+ if !requested.iter().any(|v|v.detection_index==c.detection_index){return Err("unsolicited provider candidate".into())}
  let d=tf.detections.get(c.detection_index).ok_or("detector index")?;
  let Some(o)=measured[k].observations.iter().find(|x|x.detection_index==Some(c.detection_index))else{audit.rejected+=1;continue};
  let Some((b,inside))=geometry(&mask,w,h,d.bbox)else{audit.rejected+=1;continue};
@@ -95,11 +101,13 @@ pub fn run(q:&Request,mut packed:impl Read,mut input:impl BufRead,mut output:imp
  // A newly accepted seed can conflict with an earlier propagated mask.
  owner.fill(0);let mut conflict=BTreeSet::new();
  for x in items.values(){if let Some(rs)=&x.mask_runs{for &[s,n] in rs{for v in &mut owner[s..s+n]{if *v!=0&&*v!=x.id{conflict.insert(*v);conflict.insert(x.id);}else{*v=x.id}}}}}
- for id in conflict{if let Some(x)=items.get_mut(&id){if x.state!="semantic_anchor"{x.state="refresh_required";x.mask_runs=None;x.bbox=None;x.uncertainty=1.;}}}
+ // Semantic/semantic overlap is unresolved, not a license to publish two owners.
+ // Conservatively veto all conflicting masks; review is required.
+ for id in conflict{if let Some(x)=items.get_mut(&id){if x.state=="semantic_anchor"{audit.semantic_conflicts+=1;anchors.remove(&id);}x.state="refresh_required";x.mask_runs=None;x.bbox=None;x.uncertainty=1.;}}
  for x in items.values(){if x.state!="semantic_anchor"&&x.mask_runs.is_some(){if let Some(a)=anchors.get_mut(&x.id){if can_hold(x.id,a)&&x.model=="exact_raster"{a.exact_until=f.frame;audit.exact_holds+=1;}}}}
  for x in items.values(){if x.state!="semantic_anchor"{if x.mask_runs.is_some(){audit.propagated+=1;audit.deformable+=usize::from(matches!(x.model,"affine"|"local_residual"));audit.partial_visible+=usize::from(x.state=="partial_visible_estimate");audit.missing_measurement+=usize::from(x.measured_index.is_none());}else{audit.refresh_unresolved+=1}}}
  // Explicitly record new measured objects that the provider did not bind.
- for r in &requested{if !items.contains_key(&r.id){audit.refresh_unresolved+=1;items.insert(r.id,Item{id:r.id,state:"refresh_required",anchor_frame:f.frame,bbox:None,mask_runs:None,model:"none",uncertainty:1.,measured_index:Some(r.detection_index)});}}
+ for r in requested.iter().chain(&deferred){if !items.contains_key(&r.id){audit.refresh_unresolved+=1;items.insert(r.id,Item{id:r.id,state:"refresh_required",anchor_frame:f.frame,bbox:None,mask_runs:None,model:if deferred.iter().any(|v|v.id==r.id){"deferred_budget"}else{"none"},uncertainty:1.,measured_index:Some(r.detection_index)});}}
  budget+=items.values().map(|x|x.mask_runs.as_ref().map_or(0,Vec::len)).sum::<usize>();if budget>1_000_000{return Err("mask output budget".into())}
  out.push(FrameOut{frame:f.frame,requested,items:items.into_values().collect()});
  }
