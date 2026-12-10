@@ -11,8 +11,9 @@ concurrency:
 jobs:
   native:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -22,6 +23,9 @@ jobs:
       - run: cargo +1.85.0 test --locked -p douno-linear-render temporal_tests
       - run: cargo +1.85.0 test --locked -p douno-linear-render tracking_adaptive_masks::tests
       - run: cargo +1.85.0 test --locked -p douno-linear-render mask_metrics::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render surface_tracking::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render surface_deform::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render matte::tests
       - run: cargo +1.85.0 test --locked -p douno-linear-render multi_tracking::tests
       - run: cargo +1.85.0 test --locked -p douno-linear-render assignment_dual::tests
       - run: cargo +1.85.0 test --locked -p douno-linear-render tracking_sandwich::tests
