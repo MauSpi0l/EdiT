@@ -110,7 +110,12 @@ def av_rows(a,r):
     return out
 
 def develop(bundle,masks,intent,depth=None,geometry=None,av=None):
-    start=time.perf_counter();r=correlate(bundle,masks,depth);validate_intent(intent,len(r['frames']))
+    start=time.perf_counter();r=correlate(bundle,masks,depth)
+    return develop_prepared(r,masks,intent,depth,geometry,av,start)
+
+def develop_prepared(r,masks,intent,depth=None,geometry=None,av=None,start=None):
+    # Internal reuse of the already validated in-memory R1 report.
+    start=time.perf_counter() if start is None else start;validate_intent(intent,len(r['frames']))
     raw,mh=read(masks);require(mh==r['mask_report_sha256'],'mask report changed')
     d,dh=read(depth) if depth else (None,None);require(dh==r['depth_report_sha256'],'depth report changed')
     g,gh=read(geometry) if geometry else (None,None);a,ah=read(av) if av else (None,None)
