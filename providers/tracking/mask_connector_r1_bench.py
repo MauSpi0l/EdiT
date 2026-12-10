@@ -31,7 +31,7 @@ def real(a,root):
     # Same pinned weights warmed once; paired order rotates to reduce order bias.
     rgb=planes[0][1];process(rgb,[],[],Replay(det,rgb,reports[0]),None,{'class_id':0},model,'balanced')
     results=[]
-    for pair,order in enumerate([('historical','requested'),('requested','historical')]):
+    for pair,order in enumerate([('historical','requested','quality'),('quality','requested','historical')]):
         measured={}
         for mode in order:
             stats=[];t0=time.perf_counter()
@@ -44,13 +44,21 @@ def real(a,root):
                     r=process(rgb,[],[],Replay(det,rgb,reports[i]),None,{'class_id':0},model,'balanced')
                     cs=bind_candidates(r,rows[i]['detections'],rgb.shape[1],rgb.shape[0]);st=r['stats']
                 stats.append(st);return cs
-            report,_,wall=native(a.exe,identity,planes,rows,provider,root,f'{pair}-{mode}',exact_reuse=True,exact_hold=True,association='partition_parallel')
+            report,_,wall=native(a.exe,identity,planes,rows,provider,root,f'{pair}-{mode}',exact_reuse=True,exact_hold=True,association='partition_parallel',quality=mode=='quality')
             measured[mode]=(report,dict(wall_ms=wall,observed_ms=(time.perf_counter()-t0)*1000,audit=report['audit'],prompts=sum(x['prompts'] for x in stats),embeddings=sum(x['image_embeddings'] for x in stats)))
         h,w=planes[0][1].shape[:2];x,p=measured['historical'];y,q=measured['requested']
         assert x['measured']==y['measured'] and x['raster_sha256']==y['raster_sha256']
         agreement=compare_all(x,y,w,h)
+        z,k=measured['quality'];assert x['measured']==z['measured'] and x['raster_sha256']==z['raster_sha256']
+        assert x['audit']['provider_calls']==z['audit']['provider_calls'] and x['audit']['requested']==z['audit']['requested']
+        qa=compare_all(x,z,w,h);assert qa['missing']==0 and qa['penalized_iou']>=1.-1e-12,'quality pass changed accepted binary masks'
+        qlog={key:value for key,value in z['quality'].items() if key!='alpha'}
+        qlog['alpha_receipts']=len(z['quality']['alpha'])
+        for receipt in z['quality']['alpha']:
+            alpha=np.asarray(receipt['alpha16'],dtype='<u2');assert alpha.size==w*h and digest(alpha)==receipt['alpha_sha256']
+        
         assert agreement['reference']>0,'empty real reference'
-        results.append(dict(order=order,historical=p,requested=q,agreement=agreement,measured_identity_parity=True))
+        results.append(dict(order=order,historical=p,requested=q,quality=k,quality_agreement=qa,quality_audit=qlog,agreement=agreement,measured_identity_parity=True))
     return dict(source_sha256=identity,input_ms=input_ms,frames=len(planes),pairs=results,scope='provider agreement, not independent mask GT; rendering not timed')
 
 def main():
