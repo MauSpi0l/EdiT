@@ -1,0 +1,66 @@
+name: PR016 independent depth and projective audit R4
+on:
+  push:
+    branches: ['feature/pr016-spatial-depth-r1']
+    paths: ['providers/tracking/scene_depth_r4_bench.py','providers/tracking/scene_projective_r4_bench.py','providers/tracking/scene_projective_r3.py','crates/linear-render/src/spatial_depth.rs','crates/linear-render/src/spatial_geometry.rs','.github/workflows/PR016-independent.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pr016-independent-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  depth:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt
+      - run: python -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+      - name: Pinned depth model and independent stereo reference
+        run: |
+          git clone https://github.com/DepthAnything/Depth-Anything-V2.git depth-model
+          git -C depth-model checkout a561b849ebae10a6f5ef49e26c83cbbcd36c71bf
+          curl --fail --location --retry 2 --max-time 240 -o depth.pth https://huggingface.co/depth-anything/Depth-Anything-V2-Small/resolve/main/depth_anything_v2_vits.pth
+          echo '715fade13be8f229f8a70cc02066f656f2423a59effd0579197bbf57860e1378  depth.pth' | sha256sum -c -
+          for scene in teddy cones; do
+            mkdir -p middlebury/$scene
+            for f in im2.png disp2.png; do
+              curl --fail --location --retry 2 --max-time 120 -o middlebury/$scene/$f https://vision.middlebury.edu/stereo/data/scenes2003/newdata/$scene/$f
+            done
+          done
+          python providers/tracking/scene_depth_r4_bench.py --exe target/release/douno-studio --root middlebury --repo depth-model --revision a561b849ebae10a6f5ef49e26c83cbbcd36c71bf --weights depth.pth --sha 715fade13be8f229f8a70cc02066f656f2423a59effd0579197bbf57860e1378 --output independent-depth.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: independent-depth-r4
+          path: independent-depth.json
+          if-no-files-found: warn
+  projective:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r providers/spatial/requirements-opencv.txt
+      - name: Real planar reference
+        run: |
+          for scene in graf wall; do
+            mkdir -p oxford/$scene
+            curl --fail --location --retry 2 --max-time 180 -o $scene.tar.gz https://www.robots.ox.ac.uk/~vgg/research/affine/det_eval_files/$scene.tar.gz
+            tar -xzf $scene.tar.gz -C oxford/$scene
+          done
+          python providers/tracking/scene_projective_r4_bench.py --root oxford --output independent-projective.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: independent-projective-r4
+          path: independent-projective.json
+          if-no-files-found: warn
