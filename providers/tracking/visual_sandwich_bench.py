@@ -198,6 +198,80 @@ def r5_selftest():
     m[1]['cut']=True
     assert not reciprocal_witnesses([d(.6)],[d(.6),d(.6)],[0.,0.])
 
+def recover_native_witnesses(verified,multi,native_profile):
+    """R9: append actual rejected regional detections supported by the
+    already-executed Rust HistoryLocal track. No new inference or synthetic boxes.
+    Preserve every verified anchor, avoid cross-cut or ambiguous witnesses.
+    """
+    from collections import defaultdict
+    if len(verified)!=len(multi) or len(multi)!=len(native_profile['frames']):raise ValueError('R9 frame count')
+    by_track=defaultdict(list);owned={}
+    rows=[dict(f,detections=list(f['detections'])) for f in verified]
+    for i,(g,m,p) in enumerate(zip(verified,multi,native_profile['frames'])):
+        if g['frame']!=m['frame'] or p['frame']!=m['frame']:raise ValueError('R9 frame identity')
+        for o in p['observations']:
+            j=o.get('detection_index')
+            if j is None:continue
+            if not 0<=j<len(m['detections']) or not np.allclose(o['bbox'],m['detections'][j]['bbox'],rtol=0,atol=1e-14):raise ValueError('R9 original detection identity')
+            if (i,j) in owned:raise ValueError('duplicate reference measurement')
+            owned[i,j]=o['id'];by_track[o['id']].append((i,j,m['detections'][j]))
+    def contiguous(a,b):
+        l,h=sorted((a,b))
+        return multi[h]['frame']-multi[l]['frame']==h-l and all(not multi[k].get('cut') and not multi[k].get('flow_supported') for k in range(l+1,h+1))
+    def hist(a,b):
+        x,y=a.get('appearance'),b.get('appearance')
+        if x is None or y is None:return None
+        return float(np.minimum(x,y).sum())
+    def aligned(a,b,box):
+        l,h=sorted((a,b));d=np.zeros(2)
+        for k in range(l+1,h+1):d+=np.array(multi[k].get('camera_shift') or [0.,0.])
+        v=list(box);v[0]+=float(d[0])*(1 if a<b else -1);v[1]+=float(d[1])*(1 if a<b else -1)
+        return v
+    audit=dict(considered=0,added=0,duplicate=0,confidence=0,continuity=0,appearance=0,geometry=0,overlap=0,cap=0,decisions=[],extra_detector_calls=0)
+    for i,m in enumerate(multi):
+        ds=rows[i]['detections']
+        # Highest confidence then original detector order; no label-based choices.
+        for j,d in sorted(enumerate(m['detections']),key=lambda z:(-z[1]['confidence'],z[0])):
+            if d.get('source')!='tile' or d in ds or (i,j) not in owned:continue
+            audit['considered']+=1;ident=owned[i,j];proof=[];reason=None
+            overlap=max((iou(d['bbox'],v['bbox']) for v in ds if v['class_id']==d['class_id']),default=0.)
+            if overlap>=.55:reason='duplicate'
+            elif d['confidence']<.18:reason='confidence'
+            elif len(ds)>=32:reason='cap'
+            else:
+                support=[(k,z,e) for k,z,e in by_track[ident] if 0<abs(k-i)<=3 and e['class_id']==d['class_id'] and e['confidence']>=.35 and contiguous(i,k)]
+                # Two separate measured frames. At the excerpt boundary,
+                # require three one-sided strong observations instead.
+                left=any(k<i for k,z,e in support);right=any(k>i for k,z,e in support)
+                boundary=i<=1 or i>=len(multi)-2
+                if len(support)<2 or not(left and right) and not(boundary and len(support)>=3):reason='continuity'
+                else:
+                    for k,z,e in support:
+                        a=hist(d,e);g=iou(aligned(k,i,e['bbox']),d['bbox'])
+                        if a is not None and a>=.70 and g>=.45:proof.append(dict(frame=multi[k]['frame'],index=z,appearance=a,iou=g,direction=-1 if k<i else 1))
+                    left=any(v['direction']<0 for v in proof);right=any(v['direction']>0 for v in proof)
+                    if len(proof)<2:reason='appearance' if not proof else 'geometry'
+                    elif not(left and right) and not(boundary and len(proof)>=3):reason='geometry'
+                    elif overlap>=.35 and (overlap>=.45 or not(left and right) or min(v['iou'] for v in proof)<.60):reason='overlap'
+                    else:reason='added';ds.append(d)
+            audit[reason]+=1
+            audit['decisions'].append(dict(frame=m['frame'],index=j,native_id=ident,reason=reason,max_overlap=overlap,witnesses=proof))
+        assert ds[:len(verified[i]['detections'])]==verified[i]['detections']
+    return rows,audit
+
+def r9_selftest():
+    def d(x,confidence=.9,source='tile',appearance=None):
+        return dict(bbox=[x,.2,.1,.2],class_id=0,confidence=confidence,source=source,appearance=[1.,0.] if appearance is None else appearance)
+    multi=[dict(frame=i+1,detections=[d(.1,source='global'),d(.6+i*.001,.25 if i==2 else .9)]) for i in range(5)]
+    verified=[dict(f,detections=list(f['detections'][:1] if i==2 else f['detections'])) for i,f in enumerate(multi)]
+    native_profile=dict(frames=[dict(frame=f['frame'],observations=[dict(id=j+1,detection_index=j,bbox=v['bbox']) for j,v in enumerate(f['detections'])]) for f in multi])
+    r,a=recover_native_witnesses(verified,multi,native_profile)
+    assert a['added']==1 and r[2]['detections']==multi[2]['detections']
+    multi[2]['cut']=True
+    assert recover_native_witnesses(verified,multi,native_profile)[1]['added']==0
+    multi[2]['cut']=False;multi[2]['detections'][1]['appearance']=[0.,1.]
+    assert recover_native_witnesses(verified,multi,native_profile)[1]['added']==0
+
 def raw(rows):
     return dict(frames=[dict(frame=r['frame'],observations=[dict(id=j+1,bbox=d['bbox'],confidence=d['confidence']) for j,d in enumerate(r['detections'])]) for r in rows])
 
@@ -281,6 +355,8 @@ def run_sequence(a,seq,det,model,root):
     profiles['multiscale_history']=run_native(a.exe,identity,rows1,root,'multi')
     profiles['adaptive_tiles_history']=run_native(a.exe,identity,adaptive_rows,root,'adaptive-tiles')
     profiles['verified_tiles_r5']=run_native(a.exe,identity,verified_rows,root,'verified-tiles')
+    t=time.perf_counter();recovered_rows,recovery_audit=recover_native_witnesses(verified_rows,rows1,profiles['multiscale_history']);recovery_audit['filter_ms']=(time.perf_counter()-t)*1000
+    profiles['native_recovery_r9']=run_native(a.exe,identity,recovered_rows,root,'native-recovery')
     t=time.perf_counter();profiles['adaptive_tiles_r4']=associate(adaptive_rows,True,True,spatial=True,staged=True);profiles['adaptive_tiles_r4']['wall_ms']=(time.perf_counter()-t)*1000
     for rich,sparse,tag in [(False,False,'observation'),(True,False,'multidimensional'),(True,True,'sparse')]:
         t=time.perf_counter();profiles[tag]=associate(rows1,rich,sparse);profiles[tag]['wall_ms']=(time.perf_counter()-t)*1000
@@ -319,7 +395,7 @@ def run_sequence(a,seq,det,model,root):
     public,public_audit=prepare(seq/'det'/'det.txt',w,h,first+count-1)
     public=[dict(r,frame=i+1) for i,r in enumerate(public[first-1:first-1+count])]
     profiles['public_history']=run_native(a.exe,identity,public,root,'public')
-    profiles['raw_global']=raw(rows0);profiles['raw_multiscale']=raw(rows1);profiles['raw_adaptive']=raw(adaptive_rows);profiles['raw_verified_r5']=raw(verified_rows);profiles['raw_public']=raw(public)
+    profiles['raw_global']=raw(rows0);profiles['raw_multiscale']=raw(rows1);profiles['raw_adaptive']=raw(adaptive_rows);profiles['raw_verified_r5']=raw(verified_rows);profiles['raw_recovery_r9']=raw(recovered_rows);profiles['raw_public']=raw(public)
     name=seq.name;gtroot=root/'gt';predroot=root/'pred';gtdir=gtroot/name/'gt';gtdir.mkdir(parents=True)
     gt=seq/'gt'/'gt.txt';lines=[]
     for line in gt.read_text().splitlines():
@@ -343,12 +419,15 @@ def run_sequence(a,seq,det,model,root):
         metrics[tag]=dict(native_eval(a.exe,data,root,tag),continuity=continuity(data),audit=p.get('audit',{}),wall_ms=p.get('wall_ms',p.get('audit',{}).get('ms')))
     assert all(v['trackeval_parity'] for v in metrics.values())
     evaluation=summarize(metrics,'multiscale_history')
-    return dict(first=first,frames=count,excerpt_audit=excerpt_audit,source_sha256=identity,gt_sha256=sha(gt),metrics=metrics,custom_evaluation=evaluation,capacity=caps,discrepancies=discrepancies,detection_audit=aud,adaptive_tiles_audit=adaptive_audit,verified_tiles_audit=verified_audit,public_audit=public_audit,combined_detector_wall_ms=det_ms,mask_wall_ms=mask_ms,mask_audit=mask_audit,native_mask_audit=cooperative['audit'],sparse_frame_parity=sparse_exact,mask_pixel_ground_truth=False)
+    base,candidate=caps['raw_verified_r5'],caps['raw_recovery_r9'];old,new=metrics['verified_tiles_r5'],metrics['native_recovery_r9']
+    recovery_gate=dict(coverage_delta=candidate['tp_max_iou50']-base['tp_max_iou50'],precision_delta=candidate['precision_if_all_iou50']-base['precision_if_all_iou50'],hota_delta=new['hota']-old['hota'],idf1_delta=new['idf1']-old['idf1'])
+    recovery_gate['pass']=recovery_gate['coverage_delta']>=0 and recovery_gate['precision_delta']>=-.01 and recovery_gate['hota_delta']>=-1e-12 and recovery_gate['idf1_delta']>=-1e-12
+    return dict(first=first,frames=count,excerpt_audit=excerpt_audit,source_sha256=identity,gt_sha256=sha(gt),metrics=metrics,custom_evaluation=evaluation,capacity=caps,discrepancies=discrepancies,detection_audit=aud,adaptive_tiles_audit=adaptive_audit,verified_tiles_audit=verified_audit,native_recovery_audit=recovery_audit,recovery_gate=recovery_gate,public_audit=public_audit,combined_detector_wall_ms=det_ms,mask_wall_ms=mask_ms,mask_audit=mask_audit,native_mask_audit=cooperative['audit'],sparse_frame_parity=sparse_exact,mask_pixel_ground_truth=False)
 
 def main():
     p=argparse.ArgumentParser()
     for k in ('exe','root','model','sha','sam','sam-sha','output'):p.add_argument('--'+k,required=True)
-    a=p.parse_args();a.exe=str(Path(a.exe).resolve());selftest();r5_selftest();r6_selftest()
+    a=p.parse_args();a.exe=str(Path(a.exe).resolve());selftest();r5_selftest();r6_selftest();r9_selftest()
     det=OrtDetector(a.model,a.sha,threads=2)
     if sha(a.sam)!=a.sam_sha:raise ValueError('SAM checkpoint identity')
     model=sam_model(a.sam);out=dict(scope='MOT17 frames 241 through min(264, seqLength), box GT only; SAM2 cooperative mask-derived boxes, not mask GT; research-only; no gate promotion',sequences={})
@@ -356,5 +435,10 @@ def main():
         for name in ('MOT17-04-FRCNN','MOT17-09-FRCNN'):
             root=Path(td)/name;root.mkdir();out['sequences'][name]=run_sequence(a,Path(a.root)/name,det,model,root)
             Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False))
-            print(json.dumps(dict(sequence=name,capacity=out['sequences'][name]['capacity'],adaptive_tiles_audit=out['sequences'][name]['adaptive_tiles_audit'],verified_tiles_audit={k:v for k,v in out['sequences'][name]['verified_tiles_audit'].items() if k!='decisions'},metrics={k:{m:v[m] for m in ('hota','idf1','deta','assa','wall_ms','audit')} for k,v in out['sequences'][name]['metrics'].items()})))
+            print(json.dumps(dict(sequence=name,capacity=out['sequences'][name]['capacity'],adaptive_tiles_audit=out['sequences'][name]['adaptive_tiles_audit'],verified_tiles_audit={k:v for k,v in out['sequences'][name]['verified_tiles_audit'].items() if k!='decisions'},native_recovery_audit={k:v for k,v in out['sequences'][name]['native_recovery_audit'].items() if k!='decisions'},recovery_gate=out['sequences'][name]['recovery_gate'],metrics={k:{m:v[m] for m in ('hota','idf1','deta','assa','wall_ms','audit')} for k,v in out['sequences'][name]['metrics'].items()})))
+    gates=[v['recovery_gate'] for v in out['sequences'].values()]
+    out['r9_recovery_qualified']=all(g['pass'] for g in gates) and any(g['coverage_delta']>0 for g in gates)
+    Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False))
+    print(json.dumps(dict(r9_recovery_qualified=out['r9_recovery_qualified'],gates=gates)))
+    assert out['r9_recovery_qualified'],'R9 coverage gate failed; retain R8'
 if __name__=='__main__':main()
