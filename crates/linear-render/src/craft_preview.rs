@@ -28,3 +28,17 @@ impl Preview{
 #[cfg(test)]mod tests{use super::*;
  #[test]fn alpha_and_color(){let p=Preview::local().unwrap();let out=p.composite(2,1,&[255,0,0,255,255,255,255,0]).unwrap();assert_eq!(out,[255,0,0,0,0,0]);assert!(p.composite(2,1,&[0;4]).is_err());}
 }
+
+/// Source audition only: prepare outside the transport lock, then publish with existing epoch guard.
+/// Mono duplicates to stereo explicitly; stereo remains unmodified. Not the mixed timeline.
+pub fn prepare_audio(path:&Path,sha:&str,plan:crate::audio_queue::FillPlan,cancel:&dyn Fn()->bool)->Result<Vec<[f32;2]>>{
+ let w=craft_channel::audio(path,sha,plan.at,plan.count,cancel)?;
+ stereo(&w)
+}
+fn stereo(w:&craft_channel::AudioWindow)->Result<Vec<[f32;2]>>{
+ if w.rate!=48000||!matches!(w.channels,1|2)||w.pcm.len()!=w.frames as usize*usize::from(w.channels)||w.pcm.iter().any(|x|!x.is_finite()){return Err("invalid audition PCM".into())}
+ Ok(if w.channels==1{w.pcm.iter().map(|&x|[x,x]).collect()}else{w.pcm.chunks_exact(2).map(|x|[x[0],x[1]]).collect()})
+}
+#[cfg(test)]mod audio_tests{use super::*;use crate::audio_queue::AudioQueue;
+ #[test]fn audition_epoch(){let mut q=AudioQueue::new(2);let p=q.plan(1,4,6,2).unwrap();let w=craft_channel::AudioWindow{start:4,frames:2,rate:48000,channels:1,pcm:vec![0.25,-0.5],ipc_us:0};let frames=stereo(&w).unwrap();assert!(!q.commit_frames(p,2,4,&frames));assert!(q.commit_frames(p,1,4,&frames));assert_eq!(q.pop(),Some([0.25,0.25]));assert_eq!(q.pop(),Some([-0.5,-0.5]));}
+}
