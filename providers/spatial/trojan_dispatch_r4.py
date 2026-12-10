@@ -62,7 +62,7 @@ def run(bundle,intent,config,out,runner=checked_run):
         exact_config(track,('model','sha','sam','sam_sha','class_id','provider'))
         require(type(track['class_id'])==int and 0<=track['class_id']<80 and track['provider'] in ('historical','context_safe'),'tracking config')
         for p,key in [('model','sha'),('sam','sam_sha')]:require(digest(track[key]) and filehash(resolve_file(track[p]))==track[key],'tracking model identity')
-        args=[sys.executable,ROOT/'tracking/timeline_track.py','--exe',exe,'--bundle',b,'--model',resolve_file(track['model']),'--sha',track['sha'],'--sam',resolve_file(track['sam']),'--sam-sha',track['sam_sha'],'--association',config['association'],'--class-id',track['class_id'],'--provider',track['provider']]
+        args=[sys.executable,ROOT/'tracking/timeline_track.py','--exe',exe,'--bundle',b,'--model',resolve_file(track['model']),'--sha',track['sha'],'--sam',resolve_file(track['sam']),'--sam-sha',track['sam_sha'],'--association',config['association'],'--class-id',track['class_id'],'--provider',track['provider'],'--cuts',*intent['cuts']]
     masks=dispatch('recognition_masks',args,need)
     if masks is None:
         result=dict(applied=False,source_sha256=m['source_sha256'],manifest_sha256=mh,dispatch=audit,sequence_executions=used,state='blocked_masks')
