@@ -54,7 +54,7 @@ def pair(a,b,poly,m):
     if rmse>2. or p90>2.5 or not supported(corners,m):return fail('heldout_or_mask_veto',validation_rmse_px=rmse,validation_p90_px=p90,validation_samples=int(hold.sum()))
     return dict(q,state='projective_review_candidate',validation_rmse_px=rmse,validation_p90_px=p90,validation_samples=int(hold.sum()),scope='2D homography, not metric pose')
 def run(bundle,report,track,anchor,corners,cuts):
-    b=Path(bundle);m=json.loads((b/'manifest.json').read_text());r=json.loads(Path(report).read_text());w,h=m['width'],m['height'];n=len(m['raster_sha256'])
+    b=Path(bundle);m=json.loads((b/'manifest.json').read_text());mask_bytes=Path(report).read_bytes();r=json.loads(mask_bytes);w,h=m['width'],m['height'];n=len(m['raster_sha256'])
     if not 16<=min(w,h) or max(w,h)>192 or not 1<=n<=120 or track<=0 or not 0<=anchor<n or r['applied'] or len(r['frames'])!=n or len(r['measured'])!=n or any(m[k]!=r[k] for k in ('source_sha256','width','height','raster_sha256')):raise ValueError('source contract')
     raw=(b/'frames.rgb').read_bytes()
     if len(raw)!=n*w*h*3:raise ValueError('raster size')
@@ -81,7 +81,7 @@ def run(bundle,report,track,anchor,corners,cuts):
         else:
             calls+=1;q=pair(prepared,prepare(cv.cvtColor(rgb,cv.COLOR_RGB2GRAY),a),poly,a)
         out.append(dict(frame=i,raster_sha256=key,**q))
-    return dict(source_sha256=m['source_sha256'],association=r['association'],track=track,anchor_frame=anchor,feature_calls=calls,exact_reuse=hits,frames=out,applied=False,scope='direct-anchor projective candidates; explicit cuts; no metric pose or hidden surfaces')
+    return dict(source_sha256=m['source_sha256'],grid=[w,h],mask_report_sha256=sha(mask_bytes),association=r['association'],track=track,anchor_frame=anchor,feature_calls=calls,exact_reuse=hits,frames=out,applied=False,scope='direct-anchor projective candidates; explicit cuts; no metric pose or hidden surfaces')
 def main():
     p=argparse.ArgumentParser()
     for k in ('bundle','mask-report','output'):p.add_argument('--'+k,required=True)
