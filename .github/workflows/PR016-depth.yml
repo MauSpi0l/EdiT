@@ -1,4 +1,4 @@
-name: PR016 spatial depth and geometry R3
+name: PR016 spatial depth and editorial R4
 on:
   push:
     branches: ['feature/pr016-spatial-depth-r1']
@@ -24,6 +24,9 @@ jobs:
       - run: rustup toolchain install 1.85.0 --profile minimal
       - run: cargo +1.85.0 test --locked -p douno-linear-render spatial_depth::tests
       - run: cargo +1.85.0 test --locked -p douno-linear-render spatial_geometry::tests
+      - run: cargo +1.85.0 test --locked -p douno-linear-render projective_placement::tests
+      - run: cargo +1.85.0 test --locked -p douno-studio --test commands
+      - run: cargo +1.85.0 check --locked -p douno-studio --features desktop
       - run: cargo +1.85.0 test --locked -p douno-linear-render tracking_adaptive_masks::tests
       - run: cargo +1.85.0 test --locked -p douno-linear-render tracking_sandwich::tests
       - run: cargo +1.85.0 build --locked --release -p douno-studio
@@ -35,6 +38,12 @@ jobs:
       - run: python -m pip install -r providers/spatial/requirements-opencv.txt
       - name: Mask-bound projective benchmark
         run: python providers/tracking/scene_projective_r3_smoke.py projective-smoke.json
+      - name: Actual source-bound editorial acceptance
+        if: runner.os == 'Linux'
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          cargo +1.85.0 test --locked -p douno-studio --test production timeline_projective_roundtrip -- --ignored --nocapture
+          cargo +1.85.0 test --locked -p douno-studio --test production timeline_tracking_mask_roundtrip -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         if: always()
         with:
