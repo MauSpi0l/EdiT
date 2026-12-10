@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.85.0 --profile minimal
       - run: cargo +1.85.0 test --locked -p douno-color -p douno-media-io -p douno-core
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib craft_preview
       - run: cargo +1.85.0 check --locked -p douno-studio
   provider:
     strategy:
@@ -44,6 +45,7 @@ jobs:
         run: |
           rustup toolchain install 1.85.0 --profile minimal
           DOUNO_MEDIA_PROVIDER=craft DOUNO_CRAFT_MEDIA="$PWD/tools/craft-media-bridge/target/release/edit-craft-media" EDIT_CRAFT_FIXTURES="$RUNNER_TEMP/craft-fixtures" cargo +1.85.0 test --locked -p douno-media-io --test craft_real_media -- --ignored
+          DOUNO_CRAFT_MEDIA="$PWD/tools/craft-media-bridge/target/release/edit-craft-media" EDIT_CRAFT_FIXTURES="$RUNNER_TEMP/craft-fixtures" cargo +1.85.0 test --locked -p douno-linear-render --test craft_compositor_channel -- --ignored
       - uses: actions/upload-artifact@v4
         if: always() && runner.os == 'Linux'
         with:
