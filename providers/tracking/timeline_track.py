@@ -10,7 +10,7 @@ def main():
  p=argparse.ArgumentParser()
  for k in ('exe','bundle','model','sha','sam','sam-sha','output'):p.add_argument('--'+k,required=True)
  p.add_argument('--association',choices=['baseline','t08','history','partition_parallel'],default='history')
- p.add_argument('--provider',choices=['historical','requested','context_fallback','context_safe'],default='context_safe');p.add_argument('--class-id',type=int,default=0);p.add_argument('--quality',action='store_true');a=p.parse_args()
+ p.add_argument('--provider',choices=['historical','requested','context_fallback','context_safe'],default='historical');p.add_argument('--class-id',type=int,default=0);p.add_argument('--quality',action='store_true');a=p.parse_args()
  if not 0<=a.class_id<80:raise ValueError('explicit COCO class')
  provider_stats=[]
  root=Path(a.bundle);m=json.loads((root/'manifest.json').read_text());w,h=m['width'],m['height'];n=len(m['raster_sha256'])
