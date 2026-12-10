@@ -39,7 +39,7 @@ def gather(rgb,selection,model,policy='lazy',max_prompts=8,decoder_batch=1):
                 box=np.array([x*w,y*h,min(w-1,(x+bw)*w),min(h-1,(y+bh)*h)],np.float32)
                 def ask(multi):
                     masks,scores,logits=p.predict(box=box,multimask_output=multi)
-                        stats['decoder_calls']+=1
+                    stats['decoder_calls']+=1
                     return [v for k,(m,s,l) in enumerate(zip(masks,scores,logits)) if (v:=describe(m,s,l,b,j,('multi' if multi else 'single')+str(k),(h,w))) is not None]
                 t=time.perf_counter();raw=ask(True);stats['multi_ms']+=(time.perf_counter()-t)*1000
                 row=dict(prompt=j,bbox=b,raw=raw,retry=[],retry_ms=0.)
