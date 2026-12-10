@@ -61,4 +61,27 @@ fn remux(input:&Path,output:&Path)->Result<()>{
  let Some(i)=next else{break};let t=&m.tracks[i];let s=&t.samples[pos[i]];if s.size>MAX_PACKET{return Err("packet too large".into())}let data=m.read_sample(&f,i,pos[i])?;let offset=i32::try_from(s.pts.checked_sub(s.dts).ok_or("offset overflow")?)?;w.write_sample(i,mp4::WriteSample{data:&data,duration:s.duration,composition_offset:offset,is_sync:s.is_sync})?;pos[i]+=1;}
  w.finish()?;Ok(())})();if result.is_err(){let _=std::fs::remove_file(output);}result
 }
-fn main()->Result<()>{let a:Vec<_>=std::env::args_os().skip(1).collect();match a.as_slice(){[cmd,path] if cmd=="inspect-mp4"=>inspect(Path::new(path)),[cmd,path] if cmd=="audio-mono48"=>audio_mono48(Path::new(path)),[cmd,path,n] if cmd=="decode-video"=>video_decode(Path::new(path),n.to_str().ok_or("limit")?.parse()?),[cmd,i,o] if cmd=="remux-mp4"=>remux(Path::new(i),Path::new(o)),[cmd,i,o,fmt] if cmd=="encode-audio"=>audio_encode(Path::new(i),Path::new(o),fmt.to_str().ok_or("format")?),_=>Err("commands: inspect-mp4, decode-video, audio-mono48, remux-mp4, encode-audio".into())}}
+fn inspect_mkv(path:&Path)->Result<()>{
+ let f=source(path)?;let m=craft_media::matroska::open(&f)?;
+ if m.tracks.len()>32||m.tracks.iter().try_fold(0usize,|n,t|n.checked_add(t.samples.len())).ok_or("sample count overflow")?>MAX_SAMPLES{return Err("container index exceeds budget".into())}
+ let rows:Vec<_>=m.tracks.iter().map(|t|json!({"number":t.number,"kind":format!("{:?}",t.kind),"codec":t.codec_params().codec.name(),"samples":t.samples.len(),"first_pts":t.samples.first().map(|s|s.pts)})).collect();
+ println!("{}",json!({"provider":"craft","container":if m.is_webm(){"webm"}else{"matroska"},"tracks":rows}));Ok(())
+}
+fn frame_mp4(path:&Path,ordinal:usize)->Result<()>{
+ let f=source(path)?;let m=mp4_open(&f)?;let i=m.track_of_kind(TrackKind::Video).ok_or("no video track")?;let t=&m.tracks[i];
+ if t.has_mixed_descriptions()||ordinal>=4096{return Err("frame request outside strict bridge".into())}
+ let mut d=TrackDecoder::with_threads(&t.codec_params(),1)?;let mut count=0usize;
+ let mut take=|frame:craft_video::frame::VideoFrame|->Result<bool>{
+  let n=count;count+=1;if n!=ordinal{return Ok(false)}
+  let tags=frame.color;if tags.primaries!=1||tags.transfer!=1||tags.matrix!=1{return Err("preview bridge requires explicit SDR BT709 decoded tags".into())}
+  let w=frame.width();let h=frame.height();if w==0||h==0||w>7680||h>4320{return Err("invalid frame geometry".into())}
+  let v=craft_media_source::compositor_frame_within(frame,craft_time::Tick::ZERO,256*1024*1024)?;
+  let rgba=v.to_rgba8_with_limit(128*1024*1024)?;
+  if rgba.len()!=w as usize*h as usize*4{return Err("invalid RGBA length".into())}
+  let mut out=io::stdout().lock();out.write_all(&w.to_le_bytes())?;out.write_all(&h.to_le_bytes())?;out.write_all(&rgba)?;out.flush()?;Ok(true)
+ };
+ for (n,s) in t.samples.iter().take(4096).enumerate(){if s.size>MAX_PACKET{return Err("packet exceeds budget".into())}for frame in d.decode(&m.read_sample(&f,i,n)?,s.pts)?{if take(frame)?{return Ok(())}}}
+ if t.samples.len()<=4096{for frame in d.flush()?{if take(frame)?{return Ok(())}}}
+ Err("frame unavailable within decode budget".into())
+}
+fn main()->Result<()>{let a:Vec<_>=std::env::args_os().skip(1).collect();match a.as_slice(){[cmd,path] if cmd=="inspect-mp4"=>inspect(Path::new(path)),[cmd,path] if cmd=="inspect-mkv"=>inspect_mkv(Path::new(path)),[cmd,path,n] if cmd=="frame-mp4"=>frame_mp4(Path::new(path),n.to_str().ok_or("ordinal")?.parse()?),[cmd,path] if cmd=="audio-mono48"=>audio_mono48(Path::new(path)),[cmd,path,n] if cmd=="decode-video"=>video_decode(Path::new(path),n.to_str().ok_or("limit")?.parse()?),[cmd,i,o] if cmd=="remux-mp4"=>remux(Path::new(i),Path::new(o)),[cmd,i,o,fmt] if cmd=="encode-audio"=>audio_encode(Path::new(i),Path::new(o),fmt.to_str().ok_or("format")?),_=>Err("commands: inspect-mp4, inspect-mkv, decode-video, frame-mp4, audio-mono48, remux-mp4, encode-audio".into())}}
