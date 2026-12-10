@@ -15,3 +15,4 @@ craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "3509e578
 serde_json = "=1.0.145"
 craft-media-source = { git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
 craft-time = { git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
+craft-frame = { git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
