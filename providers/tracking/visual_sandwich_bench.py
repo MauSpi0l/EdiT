@@ -103,7 +103,36 @@ def reciprocal_witnesses(a,b,shift):
         result[i]=(j,float(v))
     return result
 
-def verified_tiles_r5(global_rows,multi_rows):
+def reciprocal_witnesses_fast(a,b,shift):
+    """Same reciprocal proof as R5, vectorized class/score masks and runner-up."""
+    if not a or not b:return {}
+    aa=np.array([d['bbox'] for d in a],dtype=float);bb=np.array([d['bbox'] for d in b],dtype=float)
+    aa[:,:2]+=np.asarray(shift)
+    scores=pair_iou(aa,bb)
+    ca=np.array([d['class_id'] for d in a]);cb=np.array([d['class_id'] for d in b])
+    qa=np.array([d['confidence'] for d in a]);qb=np.array([d['confidence'] for d in b])
+    scores=np.where((ca[:,None]==cb[None,:])&(qa[:,None]>=.35)&(qb[None,:]>=.35),scores,0.)
+    j=np.argmax(scores,axis=1);i=np.arange(len(a));v=scores[i,j]
+    col=np.argmax(scores,axis=0)
+    sr=np.partition(scores,-2,axis=1)[:,-2] if len(b)>1 else np.zeros(len(a))
+    sc=np.partition(scores,-2,axis=0)[-2,:] if len(a)>1 else np.zeros(len(b))
+    ok=(v>=.50)&(col[j]==i)&(v-np.maximum(sr,sc[j])>=.08)
+    return {int(k):(int(j[k]),float(v[k])) for k in i[ok]}
+
+def r6_selftest():
+    rng=np.random.default_rng(310)
+    for n,m in [(0,0),(0,8),(8,0),(1,1),(1,7),(7,1),(32,32)]:
+        for _ in range(25):
+            def ds(n):
+                return [dict(bbox=[float(x),float(y),.12,.2],class_id=int(c),confidence=float(q)) for x,y,c,q in zip(rng.uniform(0,.75,n),rng.uniform(0,.75,n),rng.integers(0,2,n),rng.choice([.2,.35,.9],n))]
+            a,b=ds(n),ds(m)
+            if a and b:b[0]=dict(a[0])
+            assert reciprocal_witnesses(a,b,[0.,0.])==reciprocal_witnesses_fast(a,b,[0.,0.])
+    d=dict(bbox=[.1,.2,.1,.2],class_id=0,confidence=.9)
+    assert not reciprocal_witnesses_fast([d],[d,d],[0.,0.])
+    assert not reciprocal_witnesses_fast([d,d],[d],[0.,0.])
+
+def verified_tiles_r5(global_rows,multi_rows,witness_fn=reciprocal_witnesses):
     """Preserve measured global anchors; add regional candidates only with
     reciprocal temporal witnesses. Duplicate, ambiguity and cap reasons explicit.
     All comparisons before GT. The R4 route remains the independent baseline.
@@ -114,7 +143,7 @@ def verified_tiles_r5(global_rows,multi_rows):
     for i in range(len(multi_rows)-1):
         a,b=multi_rows[i],multi_rows[i+1]
         if b['frame']!=a['frame']+1 or b.get('cut'):continue
-        pairs=reciprocal_witnesses(a['detections'],b['detections'],b.get('camera_shift') or [0.,0.])
+        pairs=witness_fn(a['detections'],b['detections'],b.get('camera_shift') or [0.,0.])
         for j,(k,score) in pairs.items():
             witnesses[i,j,1]=(k,score);witnesses[i+1,k,-1]=(j,score)
     rows=[]
@@ -223,6 +252,14 @@ def run_sequence(a,seq,det,model,root):
     identity=source_hash.hexdigest();det_ms=(time.perf_counter()-t)*1000
     t=time.perf_counter();adaptive_rows,adaptive_audit=anchor_preserving_tiles(rows0,rows1);adaptive_audit['filter_ms']=(time.perf_counter()-t)*1000
     t=time.perf_counter();verified_rows,verified_audit=verified_tiles_r5(rows0,rows1);verified_audit['filter_ms']=(time.perf_counter()-t)*1000
+    import statistics
+    timings={'r5':[],'r6':[]}
+    for repeat in range(5):
+        for label,fn in ([('r5',reciprocal_witnesses),('r6',reciprocal_witnesses_fast)] if repeat%2==0 else [('r6',reciprocal_witnesses_fast),('r5',reciprocal_witnesses)]):
+            t=time.perf_counter();rr,aa=verified_tiles_r5(rows0,rows1,fn);timings[label].append((time.perf_counter()-t)*1000)
+            assert rr==verified_rows and aa=={k:v for k,v in verified_audit.items() if k!='filter_ms'},'R6 changed decisions or anchors'
+    verified_audit['r6_exact_parity']=True
+    verified_audit['r6_timing_ms']={k:dict(samples=v,median=statistics.median(v)) for k,v in timings.items()}
     profiles={};profiles['global_history']=run_native(a.exe,identity,rows0,root,'global')
     profiles['multiscale_history']=run_native(a.exe,identity,rows1,root,'multi')
     profiles['adaptive_tiles_history']=run_native(a.exe,identity,adaptive_rows,root,'adaptive-tiles')
@@ -294,7 +331,7 @@ def run_sequence(a,seq,det,model,root):
 def main():
     p=argparse.ArgumentParser()
     for k in ('exe','root','model','sha','sam','sam-sha','output'):p.add_argument('--'+k,required=True)
-    a=p.parse_args();a.exe=str(Path(a.exe).resolve());selftest();r5_selftest()
+    a=p.parse_args();a.exe=str(Path(a.exe).resolve());selftest();r5_selftest();r6_selftest()
     det=OrtDetector(a.model,a.sha,threads=2)
     if sha(a.sam)!=a.sam_sha:raise ValueError('SAM checkpoint identity')
     model=sam_model(a.sam);out=dict(scope='MOT17 frames 241 through min(264, seqLength), box GT only; SAM2 cooperative mask-derived boxes, not mask GT; research-only; no gate promotion',sequences={})
