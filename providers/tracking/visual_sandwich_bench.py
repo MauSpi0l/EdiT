@@ -132,7 +132,7 @@ def r6_selftest():
     assert not reciprocal_witnesses_fast([d],[d,d],[0.,0.])
     assert not reciprocal_witnesses_fast([d,d],[d],[0.,0.])
 
-def verified_tiles_r5(global_rows,multi_rows,witness_fn=reciprocal_witnesses):
+def verified_tiles_r5(global_rows,multi_rows,witness_fn=reciprocal_witnesses,indexed=False):
     """Preserve measured global anchors; add regional candidates only with
     reciprocal temporal witnesses. Duplicate, ambiguity and cap reasons explicit.
     All comparisons before GT. The R4 route remains the independent baseline.
@@ -150,19 +150,32 @@ def verified_tiles_r5(global_rows,multi_rows,witness_fn=reciprocal_witnesses):
     for i,(g,m) in enumerate(zip(global_rows,multi_rows)):
         if g['frame']!=m['frame']:raise ValueError('frame mismatch')
         ds=list(g['detections']);audit['kept_global']+=len(ds)
+        # R7: compute same-frame overlap only for eligible regional proposals.
+        # Preserve the sequential acceptance order and all original anchor boxes.
+        if indexed:
+            candidates=[j for j,d in enumerate(m['detections']) if d.get('source')=='tile' and d['confidence']>=.35]
+            index={j:k for k,j in enumerate(candidates)}
+            pool=ds+[m['detections'][j] for j in candidates]
+            scores=pair_iou([m['detections'][j]['bbox'] for j in candidates],[d['bbox'] for d in pool])
+            classes=np.array([m['detections'][j]['class_id'] for j in candidates])
+            pc=np.array([d['class_id'] for d in pool])
+            scores=np.where(classes[:,None]==pc[None,:],scores,0.)
+            accepted=list(range(len(ds)));base_count=len(ds)
+        directions=[k for k in (-1,1) if 0<=i+k<len(multi_rows) and not multi_rows[max(i,i+k)].get('cut') and abs(multi_rows[i+k]['frame']-m['frame'])==1]
         for j,d in enumerate(m['detections']):
             reason=None;proof=[]
             if d.get('source')!='tile':reason='nonregional'
             elif d['confidence']<.35:reason='low_confidence'
             else:
-                overlap=max((iou(d['bbox'],v['bbox']) for v in ds if v['class_id']==d['class_id']),default=0.)
-                directions=[k for k in (-1,1) if 0<=i+k<len(multi_rows) and not multi_rows[max(i,i+k)].get('cut') and abs(multi_rows[i+k]['frame']-m['frame'])==1]
+                overlap=float(scores[index[j],accepted].max(initial=0.)) if indexed else max((iou(d['bbox'],v['bbox']) for v in ds if v['class_id']==d['class_id']),default=0.)
                 proof=[dict(direction=k,index=witnesses[i,j,k][0],iou=witnesses[i,j,k][1]) for k in directions if (i,j,k) in witnesses]
                 if overlap>=.55:reason='duplicate'
                 elif not directions or len(proof)!=len(directions):reason='temporal_unresolved'
                 elif overlap>=.35 and (len(proof)<2 or min(v['iou'] for v in proof)<.65):reason='overlap_unresolved'
                 elif len(ds)>=32:reason='cap'
-                else:reason='added';ds.append(d)
+                else:
+                    reason='added';ds.append(d)
+                    if indexed:accepted.append(base_count+index[j])
             audit[reason]+=1
             # Log every regional candidate; duplicates need an observed overlap.
             if reason!='nonregional':
@@ -177,9 +190,11 @@ def r5_selftest():
     m=[dict(frame=i,detections=[d(.1),d(.6+i*.005)]) for i in range(1,4)]
     r,a=verified_tiles_r5(g,m)
     assert a['duplicate']==3 and a['added']==3 and all(len(f['detections'])==2 for f in r)
+    assert verified_tiles_r5(g,m,reciprocal_witnesses_fast,indexed=True)==(r,a)
     m[1]['detections'].append(d(.61))
     r,a=verified_tiles_r5(g,m)
     assert a['temporal_unresolved']>0 and a['added']==0
+    assert verified_tiles_r5(g,m,reciprocal_witnesses_fast,indexed=True)==(r,a)
     m[1]['cut']=True
     assert not reciprocal_witnesses([d(.6)],[d(.6),d(.6)],[0.,0.])
 
@@ -253,12 +268,14 @@ def run_sequence(a,seq,det,model,root):
     t=time.perf_counter();adaptive_rows,adaptive_audit=anchor_preserving_tiles(rows0,rows1);adaptive_audit['filter_ms']=(time.perf_counter()-t)*1000
     t=time.perf_counter();verified_rows,verified_audit=verified_tiles_r5(rows0,rows1);verified_audit['filter_ms']=(time.perf_counter()-t)*1000
     import statistics
-    timings={'r5':[],'r6':[]}
+    timings={'r5':[],'r6':[],'r7':[]}
     for repeat in range(5):
-        for label,fn in ([('r5',reciprocal_witnesses),('r6',reciprocal_witnesses_fast)] if repeat%2==0 else [('r6',reciprocal_witnesses_fast),('r5',reciprocal_witnesses)]):
-            t=time.perf_counter();rr,aa=verified_tiles_r5(rows0,rows1,fn);timings[label].append((time.perf_counter()-t)*1000)
+        modes=[('r5',reciprocal_witnesses,False),('r6',reciprocal_witnesses_fast,False),('r7',reciprocal_witnesses_fast,True)]
+        for label,fn,indexed in modes[repeat%3:]+modes[:repeat%3]:
+            t=time.perf_counter();rr,aa=verified_tiles_r5(rows0,rows1,fn,indexed=indexed);timings[label].append((time.perf_counter()-t)*1000)
             assert rr==verified_rows and aa=={k:v for k,v in verified_audit.items() if k!='filter_ms'},'R6 changed decisions or anchors'
     verified_audit['r6_exact_parity']=True
+    verified_audit['r7_exact_parity']=True
     verified_audit['r6_timing_ms']={k:dict(samples=v,median=statistics.median(v)) for k,v in timings.items()}
     profiles={};profiles['global_history']=run_native(a.exe,identity,rows0,root,'global')
     profiles['multiscale_history']=run_native(a.exe,identity,rows1,root,'multi')
