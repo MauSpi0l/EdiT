@@ -1,8 +1,8 @@
-name: PR017 authorized composition and TROJAN R4
+name: PR017 cooperative evidence and TROJAN R5
 on:
   push:
     branches: ['feature/pr017-spatial-composition-r1']
-    paths: ['providers/spatial/scene_composition_r*.py','providers/spatial/trojan_*.py','providers/spatial/focus_rank_r4.py','crates/studio-runtime/src/timeline_tracking.rs','crates/studio-runtime/tests/production.rs','providers/spatial/editorial_correlation_r3_smoke.py','providers/tracking/scene_projective_r3.py','crates/studio-runtime/src/editorial_correlation.rs','crates/studio-runtime/src/lib.rs','crates/studio-runtime/src/main.rs','.github/workflows/PR017-composition.yml']
+    paths: ['providers/spatial/scene_composition_r*.py','providers/spatial/trojan_*.py','providers/spatial/focus_rank_r4.py','providers/spatial/cooperation_r5_test.py','crates/studio-runtime/src/timeline_tracking.rs','crates/studio-runtime/tests/production.rs','providers/spatial/editorial_correlation_r3_smoke.py','providers/tracking/scene_projective_r3.py','crates/studio-runtime/src/editorial_correlation.rs','crates/studio-runtime/src/lib.rs','crates/studio-runtime/src/main.rs','.github/workflows/PR017-composition.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,6 +27,7 @@ jobs:
       - run: python providers/spatial/scene_composition_r2_test.py -v
       - run: python providers/spatial/scene_composition_r3_test.py -v
       - run: python providers/spatial/trojan_dispatch_r4_test.py -v
+      - run: python providers/spatial/cooperation_r5_test.py -v
   native:
     strategy:
       fail-fast: false
