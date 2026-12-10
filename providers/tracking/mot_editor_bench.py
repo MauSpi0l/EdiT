@@ -80,17 +80,19 @@ def disagreement(primary,reference):
     b=describe(right.keys()-left.keys(),right,left_frame,reverse,mapping)
     return dict(shared=len(shared),primary_only=len(a),reference_only=len(b),primary_split=sum(len(x)>1 for x in mapping.values()),reference_split=sum(len(x)>1 for x in reverse.values()),primary_examples=a[:20],reference_examples=b[:20])
 def selected_parity(exe,q,root,reference):
-    samples={'serial':[],'parallel':[]};wall={'serial':[],'parallel':[]}
-    modes={'serial':'partition_panel','parallel':'partition_parallel'}
+    modes={'serial':'partition_panel','parallel':'partition_parallel','buffered':'partition_parallel_buffered'}
+    samples={k:[] for k in modes};wall={k:[] for k in modes};phases={k:[] for k in modes}
     for i in range(3):
-        for tag in (('serial','parallel') if i%2==0 else ('parallel','serial')):
+        tags=list(modes);tags=tags[i:]+tags[:i]
+        for tag in tags:
             out=root/f'selected-{tag}-{i}.json';t=time.perf_counter()
             p=call(exe,'multi-track-sandwich',[q,out,modes[tag]])
             wall[tag].append((time.perf_counter()-t)*1000)
             j=json.loads(out.read_text());assert list(j['profiles'])==['partition_panel']
-            assert j['profiles']['partition_panel']['frames']==reference['frames'],'selected R6 changed certified R4 frames'
-            samples[tag].append(json.loads(p.stdout)['total_compute_ms'])
-    return dict(frame_parity=True,compute_ms_median=statistics.median(samples['serial']),compute_ms_samples=samples['serial'],process_wall_ms_median=statistics.median(wall['serial']),parallel_frame_parity=True,parallel_compute_ms_median=statistics.median(samples['parallel']),parallel_compute_ms_samples=samples['parallel'],parallel_process_wall_ms_median=statistics.median(wall['parallel']))
+            assert j['profiles']['partition_panel']['frames']==reference['frames'],'selected runtime changed certified R4 frames'
+            timing=json.loads(p.stdout);samples[tag].append(timing['total_compute_ms'])
+            phases[tag].append({k:timing[k] for k in ('read_ms','write_publish_ms','command_ms')})
+    return dict(frame_parity=True,compute_ms_median=statistics.median(samples['serial']),compute_ms_samples=samples['serial'],process_wall_ms_median=statistics.median(wall['serial']),parallel_frame_parity=True,parallel_compute_ms_median=statistics.median(samples['parallel']),parallel_compute_ms_samples=samples['parallel'],parallel_process_wall_ms_median=statistics.median(wall['parallel']),buffered_frame_parity=True,buffered_compute_ms_median=statistics.median(samples['buffered']),buffered_process_wall_ms_median=statistics.median(wall['buffered']),phase_medians={tag:{k:statistics.median([p[k] for p in data]) for k in data[0]} for tag,data in phases.items()})
 def stress(exe):
     # 600 frames x 32 distinct observed boxes, deterministic stress, not MOT quality.
     rows=[]
