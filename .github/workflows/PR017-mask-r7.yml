@@ -2,13 +2,13 @@ name: PR017 mask decoder paired R7
 on:
   push:
     branches: ['feature/pr017-spatial-composition-r1']
-    paths: ['providers/tracking/mask_r7_paired.py','providers/tracking/phase_evidence_r7.py','providers/spatial/semantic_masks_r19.py','providers/spatial/consolidated_r21.py','providers/tracking/mask_t10_bench.py','.github/workflows/PR017-mask-r7.yml']
+    paths: ['providers/tracking/mask_r7_paired.py','providers/tracking/mask_r7_smoke.py','providers/spatial/decoder_batch_r7_test.py','providers/tracking/phase_evidence_r7.py','providers/spatial/semantic_masks_r19.py','providers/spatial/consolidated_r21.py','providers/tracking/mask_t10_bench.py','.github/workflows/PR017-mask-r7.yml']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: pr017-mask-r7-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   actual:
     runs-on: ubuntu-24.04
@@ -21,9 +21,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - name: Fast syntax and static error preflight
+        run: |
+          python -m pip install ruff==0.11.13
+          python -m compileall -q providers
+          ruff check --select E9,F63,F7,F82 providers
+          if [ -d tests ]; then python -m compileall -q tests; ruff check --select E9,F63,F7,F82 tests; fi
       - run: python -m pip install -r providers/spatial/requirements-opencv.txt onnxruntime==1.22.1
+      - run: python providers/spatial/decoder_batch_r7_test.py -v
+      - run: python providers/tracking/phase_evidence_r7_test.py -v
       - run: python -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install 'git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4'
       - name: Verified models
@@ -33,6 +39,10 @@ jobs:
           echo 'c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d  nano.onnx' | sha256sum -c -
           curl --fail --location --max-time 240 -o sam.pt https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt
           echo '7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69  sam.pt' | sha256sum -c -
+      - name: Real model smoke before dataset and native build
+        run: python providers/tracking/mask_r7_smoke.py --sam sam.pt --sha 7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69 --output smoke-r7.json --trace decoder-r7-trace.json
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
       - name: Independent DAVIS validation excerpts
         run: |
           curl --fail --location --retry 2 --max-time 900 --max-filesize 1500000000 -o davis.zip https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip
@@ -45,5 +55,7 @@ jobs:
           name: pr017-mask-r7
           path: |
             mask-r7.json
+            smoke-r7.json
+            decoder-r7-trace.json
             davis-archive.sha256
           if-no-files-found: warn
