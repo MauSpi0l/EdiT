@@ -14,23 +14,33 @@ def quantile(v):
 def evaluate(a,root,name,det,model):
     base=Path(a.root);paths=sorted((base/'JPEGImages'/'480p'/name).glob('*.jpg'))[:12]
     if len(paths)!=12:raise ValueError('fixed excerpt missing '+name)
-    planes=[];rows=[];reports=[];hsh=hashlib.sha256()
+    planes=[];rows=[];reports=[];hsh=hashlib.sha256();prep_start=time.perf_counter();prep=dict(decode_resize_ms=0.,recognition_ms=0.,descriptors_ms=0.)
     for i,p in enumerate(paths):
-        hsh.update(p.read_bytes());im=cv.imread(str(p));h,w=im.shape[:2];scale=192/max(h,w);w,h=round(w*scale),round(h*scale)
+        t=time.perf_counter();hsh.update(p.read_bytes());im=cv.imread(str(p));h,w=im.shape[:2];scale=192/max(h,w);w,h=round(w*scale),round(h*scale)
         rgb=cv.cvtColor(cv.resize(im,(w,h),interpolation=cv.INTER_AREA),cv.COLOR_BGR2RGB);key=digest(rgb)
-        raw=det.detect(rgb,key,threshold=.10);reports.append(raw)
+        prep['decode_resize_ms']+=(time.perf_counter()-t)*1000
+        t=time.perf_counter();raw=det.detect(rgb,key,threshold=.10);reports.append(raw);prep['recognition_ms']+=(time.perf_counter()-t)*1000
+        t=time.perf_counter()
         rows.append(dict(frame=i,detections=[dict(v,appearance=appearance(rgb,v['bbox']),regions=regional(rgb,v['bbox'])) for v in raw['regions'] if v['class_id']==0]))
-        planes.append((dict(frame=i,analysis_raster_sha256=key,ranked_regions=[]),rgb))
+        planes.append((dict(frame=i,analysis_raster_sha256=key,ranked_regions=[]),rgb));prep['descriptors_ms']+=(time.perf_counter()-t)*1000
+    prep['shared_preparation_ms']=(time.perf_counter()-prep_start)*1000
     source=hsh.hexdigest();outputs={1:[],4:[]};timing={1:[],4:[]};telemetry={1:[],4:[]};pair_times=[]
-    for rep,order in enumerate(((1,4),(4,1))):
+    # Warm each mode on identical input, with fresh provider caches for measured runs.
+    for mode in (1,4):
+        if rows[0]['detections']:
+            warm=ContextSafeProvider(det,model,0,mode)
+            warm.get(planes[0][1],[{'detection_index':0}],rows[0]['detections'],reports[0])
+    for rep in range(a.repeats):
+        order=(1,4) if rep%2==0 else (4,1)
         pair={}
         for mode in order:
             provider=ContextSafeProvider(det,model,0,mode);stats=[];wall=[]
             def masks(i,req):
                 t=time.perf_counter();v,s=provider.get(planes[i][1],req,rows[i]['detections'],reports[i]);wall.append((time.perf_counter()-t)*1000);stats.append(s);return v
-            r,_,ms=native(a.exe,source,planes,rows,masks,root,f'{name}-{rep}-{mode}',exact_reuse=True,exact_hold=True,association='partition_parallel')
+            full_start=time.perf_counter();r,_,ms=native(a.exe,source,planes,rows,masks,root,f'{name}-{rep}-{mode}',exact_reuse=True,exact_hold=True,association='partition_parallel')
+            host_ms=(time.perf_counter()-full_start)*1000
             outputs[mode].append(r);timing[mode].append(ms);pair[mode]=ms
-            telemetry[mode].append(dict(provider_wall_ms=wall,provider_quantiles_ms=quantile(wall),**{k:sum(s.get(k,0) for s in stats) for k in ('image_embeddings','decoder_calls','retry_calls','masked_calls','embedding_ms','multi_ms','retry_ms','masked_ms')},audit=r['audit']))
+            telemetry[mode].append(dict(host_wall_ms=host_ms,request_preparation_and_receipt_ms=max(0.,host_ms-ms),provider_fraction_of_scoped_path=sum(wall)/(prep['shared_preparation_ms']+host_ms),provider_wall_ms=wall,provider_quantiles_ms=quantile(wall),**{k:sum(s.get(k,0) for s in stats) for k in ('image_embeddings','decoder_calls','retry_calls','masked_calls','embedding_ms','multi_ms','retry_ms','masked_ms')},audit=r['audit']))
         pair_times.append(dict(reference_ms=pair[1],candidate_ms=pair[4],speedup=pair[1]/pair[4]))
     # Labels read only after both paired runs. Fixed identity mapped on first
     # reference frame, excluded from evaluation; all subsequent misses count.
@@ -50,11 +60,12 @@ def evaluate(a,root,name,det,model):
         quality[str(mode)]=q
     parity=all(r['frames']==outputs[1][0]['frames'] and r['measured']==outputs[1][0]['measured'] for mode in (1,4) for r in outputs[mode])
     phase_rows=[phase(planes[i-1][1],planes[i][1]) for i in range(1,len(planes))]
-    gate=track is not None and parity and all(quality['4'][i][k]>=quality['1'][i][k]-1e-12 for i in range(2) for k in ('j','dice','boundary_f','coverage'))
-    return dict(scene=name,track=track,annotation_sha256=[hashlib.sha256(x.tobytes()).hexdigest() for x in gt],quality=quality,exact_native_parity=parity,quality_gate=gate,paired_wall_ms=pair_times,wall_quantiles_ms={str(k):quantile(v) for k,v in timing.items()},telemetry=telemetry,phase_evidence=phase_rows,scope='warm model; tracking+mask provider after detection; two paired runs; percentiles descriptive only')
+    gate=track is not None and parity and all(quality['4'][i][k]>=quality['1'][i][k]-1e-12 for i in range(a.repeats) for k in ('j','dice','boundary_f','coverage'))
+    return dict(scene=name,track=track,preparation=prep,repetitions_per_mode=a.repeats,annotation_sha256=[hashlib.sha256(x.tobytes()).hexdigest() for x in gt],quality=quality,exact_native_parity=parity,quality_gate=gate,paired_wall_ms=pair_times,wall_quantiles_ms={str(k):quantile(v) for k,v in timing.items()},telemetry=telemetry,phase_evidence=phase_rows,scope='warm model; scoped JPEG preparation and native tracking/masks; shared preparation measured once, not editor end-to-end; percentiles descriptive only')
 def main():
     p=argparse.ArgumentParser()
     for k in ('exe','root','model','sha','sam','sam-sha','output'):p.add_argument('--'+k,required=True)
+    p.add_argument('--repeats',type=int,default=2,choices=range(2,9))
     a=p.parse_args();a.exe=str(Path(a.exe).resolve());assert sha(a.sam)==a.sam_sha
     det=OrtDetector(a.model,a.sha,threads=2);model=sam_model(a.sam)
     out=dict(cases=[],scope='fixed DAVIS excerpts, same thresholds; experimental batch=4 versus serial; no production promotion')
