@@ -2,7 +2,7 @@ name: PR017 distilled cooperation R6
 on:
   push:
     branches: ['feature/pr017-spatial-composition-r1']
-    paths: ['providers/spatial/scene_composition_r*.py','providers/spatial/trojan_*.py','providers/spatial/focus_rank_r4.py','providers/spatial/cooperation_r5_test.py','crates/studio-runtime/src/timeline_tracking.rs','crates/studio-runtime/tests/production.rs','providers/spatial/editorial_correlation_r3_smoke.py','providers/tracking/scene_projective_r3.py','providers/tracking/timeline_track.py','providers/tracking/measurement_cache_r6*.py','providers/tracking/phase_evidence_r7*.py','providers/spatial/semantic_masks_r19.py','providers/spatial/consolidated_r21.py','providers/tracking/mask_t10_bench.py','crates/studio-runtime/src/editorial_correlation.rs','crates/studio-runtime/src/lib.rs','crates/studio-runtime/src/main.rs','.github/workflows/PR017-composition.yml']
+    paths: ['providers/spatial/scene_composition_r*.py','providers/spatial/trojan_*.py','providers/spatial/focus_rank_r4.py','providers/spatial/cooperation_r5_test.py','crates/studio-runtime/src/timeline_tracking.rs','crates/studio-runtime/tests/production.rs','providers/spatial/editorial_correlation_r3_smoke.py','providers/tracking/scene_projective_r3.py','providers/tracking/timeline_track.py','providers/tracking/measurement_cache_r6*.py','providers/tracking/phase_evidence_r7*.py','providers/spatial/semantic_masks_r19.py','providers/spatial/decoder_batch_r7_test.py','providers/spatial/consolidated_r21.py','providers/tracking/mask_t10_bench.py','crates/studio-runtime/src/editorial_correlation.rs','crates/studio-runtime/src/lib.rs','crates/studio-runtime/src/main.rs','.github/workflows/PR017-composition.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -29,6 +29,8 @@ jobs:
       - run: python providers/spatial/trojan_dispatch_r4_test.py -v
       - run: python providers/spatial/cooperation_r5_test.py -v
       - run: python providers/tracking/measurement_cache_r6_test.py -v
+      - run: python -m compileall -q providers/spatial providers/tracking
+      - run: python providers/spatial/decoder_batch_r7_test.py -v
       - run: python providers/tracking/phase_evidence_r7_test.py -v
   native:
     strategy:
