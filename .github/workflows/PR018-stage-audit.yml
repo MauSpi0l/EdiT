@@ -8,7 +8,7 @@ permissions:
   contents: read
 concurrency:
   group: pr018-stage-audit-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   actual:
     runs-on: ubuntu-24.04
@@ -42,7 +42,7 @@ jobs:
         run: |
           curl --fail --location --retry 2 --max-time 900 --max-filesize 1500000000 -o davis.zip https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip
           sha256sum davis.zip | tee davis-archive.sha256
-          unzip -q davis.zip 'DAVIS/JPEGImages/480p/bmx-trees/*' 'DAVIS/Annotations/480p/dance-twirl/*'
+          unzip -q davis.zip 'DAVIS/JPEGImages/480p/bmx-trees/*' 'DAVIS/Annotations/480p/bmx-trees/*'
           python providers/tracking/stage_audit_r8.py --exe target/release/douno-studio --root DAVIS --model nano.onnx --sha c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d --sam sam.pt --sam-sha 7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69 --output stage-audit-r8.json
       - uses: actions/upload-artifact@v4
         if: always()
