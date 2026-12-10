@@ -221,4 +221,27 @@ fn reply(boxes:&[(usize,m::Box4)])->Vec<u8>{
  let p=run(&q,Cursor::new(rgb),Cursor::new(reply(&[])),&mut vec![]).unwrap();
  assert_eq!(p.audit.requested,8);assert_eq!(p.audit.deferred,1);assert_eq!(p.frames[0].items.len(),9);assert_eq!(p.frames[0].items.iter().filter(|v|v.model=="deferred_budget").count(),1);
 }
+
+#[test]fn quality_bracket_reuse_and_cut(){
+ let(w,h)=(32usize,32usize);let b=[0.25,0.25,0.5,0.5];
+ let mut rgb=vec![0u8;w*h*3];let mut mask=vec![0u8;w*h];
+ for y in 8..24{for x in 8..24{mask[y*w+x]=1;rgb[(y*w+x)*3..(y*w+x)*3+3].fill(240);}}
+ let frames:Vec<_>=(0..3).map(|i|serde_json::json!({"frame":i,"pixel_sha256":hash(&rgb)})).collect();
+ let rows:Vec<_>=(0..3).map(|i|serde_json::json!({"frame":i,"detections":[{"bbox":b,"class_id":0,"confidence":0.99}]})).collect();
+ let mut q:Request=serde_json::from_value(serde_json::json!({"tracking":{"source_sha256":"a".repeat(64),"frames":rows},"width":w,"height":h,"frames":frames,"quality":true})).unwrap();
+ let measured=s::run_selected(&q.tracking,"baseline").unwrap().profiles.remove("baseline").unwrap().frames;
+ let id=measured[0].observations[0].id;
+ let build=|| (0..3).map(|i|FrameOut{frame:i,requested:vec![],items:vec![Item{id,state:if i==1{"refresh_required"}else{"semantic_anchor"},anchor_frame:i,bbox:if i==1{None}else{Some(b)},mask_runs:if i==1{None}else{Some(runs(&mask))},model:"test",uncertainty:if i==1{1.}else{0.},measured_index:Some(0)}]}).collect::<Vec<_>>();
+ let rasters=vec![rgb.clone(),rgb.clone(),rgb];
+ let mut out=build();let z=quality_pass(&q,&measured,&rasters,&mut out).unwrap();
+ assert_eq!(z.recovered,1);assert_eq!(out[1].items[0].mask_runs,Some(runs(&mask)));assert_eq!(z.patch_tests,0);
+ assert_eq!(z.matte_attempts,1);assert_eq!(z.matte_reused,2);
+ assert_eq!(out[0].items[0].state,"semantic_anchor");assert_eq!(out[2].items[0].state,"semantic_anchor");
+ q.tracking.frames[1].cut=true;let mut out=build();
+ let z=quality_pass(&q,&measured,&rasters,&mut out).unwrap();assert_eq!(z.recovered,0);assert!(out[1].items[0].mask_runs.is_none());
+}
+#[test]fn quality_trimap_preserves_core(){
+ let(w,h)=(16,16);let mut m=vec![0;w*h];for y in 4..12{for x in 4..12{m[y*w+x]=1}}
+ let t=trimap(&m,w,h);assert_eq!(t[0],0);assert_eq!(t[8*w+8],255);assert_eq!(t[4*w+8],128);assert_eq!(t[3*w+8],128);
+}
 }
