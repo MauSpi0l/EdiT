@@ -5,7 +5,7 @@ native scheduling. Agreement is NOT independently annotated pixel accuracy.
 import argparse,json,tempfile,time
 from pathlib import Path
 import numpy as np
-from mask_t10_bench import native,digest,load,OrtDetector,appearance,regional,Replay,process,bind_candidates,sam_model,sha,requested_candidates,expand,synthetic
+from mask_t10_bench import native,digest,load,OrtDetector,appearance,regional,Replay,process,bind_candidates,sam_model,sha,requested_candidates,ContextSafeProvider,expand,synthetic
 from mask_t12_bench import stable
 
 def compare_all(a,b,w,h):
@@ -31,15 +31,17 @@ def real(a,root):
     # Same pinned weights warmed once; paired order rotates to reduce order bias.
     rgb=planes[0][1];process(rgb,[],[],Replay(det,rgb,reports[0]),None,{'class_id':0},model,'balanced')
     results=[]
-    for pair,order in enumerate([('historical','requested','quality'),('quality','requested','historical')]):
+    for pair,order in enumerate([('historical','requested','context_safe','quality'),('quality','context_safe','requested','historical')]):
         measured={}
         for mode in order:
-            stats=[];t0=time.perf_counter()
+            stats=[];t0=time.perf_counter();safe=ContextSafeProvider(det,model,0)
             def provider(i,req):
                 rgb=planes[i][1]
                 if mode=='requested':
                     cs,st=requested_candidates(rgb,req,rows[i]['detections'],reports[i]['regions'],det,model,0)
                     assert st['prompts']==len(req)
+                elif mode=='context_safe':
+                    cs,st=safe.get(rgb,req,rows[i]['detections'],reports[i])
                 else:
                     r=process(rgb,[],[],Replay(det,rgb,reports[i]),None,{'class_id':0},model,'balanced')
                     cs=bind_candidates(r,rows[i]['detections'],rgb.shape[1],rgb.shape[0]);st=r['stats']
@@ -49,6 +51,8 @@ def real(a,root):
         h,w=planes[0][1].shape[:2];x,p=measured['historical'];y,q=measured['requested']
         assert x['measured']==y['measured'] and x['raster_sha256']==y['raster_sha256']
         agreement=compare_all(x,y,w,h)
+        safe_report,safe_stats=measured['context_safe'];assert safe_report['frames']==x['frames'] and safe_report['measured']==x['measured'],'context-safe changed historical decisions'
+        safe_agreement=compare_all(x,safe_report,w,h)
         z,k=measured['quality'];assert x['measured']==z['measured'] and x['raster_sha256']==z['raster_sha256']
         assert x['audit']['provider_calls']==z['audit']['provider_calls'] and x['audit']['requested']==z['audit']['requested']
         qa=compare_all(x,z,w,h);assert qa['missing']==0 and qa['penalized_iou']>=1.-1e-12,'quality pass changed accepted binary masks'
@@ -58,7 +62,7 @@ def real(a,root):
             alpha=np.asarray(receipt['alpha16'],dtype='<u2');assert alpha.size==w*h and digest(alpha)==receipt['alpha_sha256']
         
         assert agreement['reference']>0,'empty real reference'
-        results.append(dict(order=order,historical=p,requested=q,quality=k,quality_agreement=qa,quality_audit=qlog,agreement=agreement,measured_identity_parity=True))
+        results.append(dict(order=order,historical=p,requested=q,context_safe=safe_stats,context_safe_agreement=safe_agreement,context_safe_exact_parity=True,quality=k,quality_agreement=qa,quality_audit=qlog,agreement=agreement,measured_identity_parity=True))
     return dict(source_sha256=identity,input_ms=input_ms,frames=len(planes),pairs=results,scope='provider agreement, not independent mask GT; rendering not timed')
 
 def main():
