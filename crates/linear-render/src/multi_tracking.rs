@@ -14,8 +14,10 @@ pub struct Frame{pub frame:u64,pub detections:Vec<Detection>,#[serde(default)]pu
 pub struct Request{pub source_sha256:String,pub frames:Vec<Frame>,#[serde(default)]pub geometry_only:bool,#[serde(default)]pub directional:bool,#[serde(default)]pub multidirectional:bool,#[serde(default)]pub adaptive_motion:bool}
 #[derive(Clone,Debug,Serialize)]
 pub struct Observation{pub id:u64,pub class_id:u8,pub bbox:Option<Box4>,pub prediction:Option<Box4>,pub detection_index:Option<usize>,pub state:&'static str,pub confidence:Option<f64>,pub appearance_updated:bool,#[serde(skip_serializing_if="Option::is_none")]pub extent_estimate:Option<Box4>,#[serde(skip_serializing_if="Option::is_none")]pub visible_fraction:Option<f64>,#[serde(skip_serializing_if="Option::is_none")]pub occlusion_direction:Option<&'static str>}
+#[derive(Clone,Debug,Default,Serialize)]
+pub struct AssociationDepth{pub feasible_edges:usize,pub partial_evaluations:usize,pub components:usize,pub single_row_components:usize,pub component_certificates:usize,pub hungarian_components:usize,pub hungarian_cells:usize,pub max_component_rows:usize,pub max_component_cols:usize}
 #[derive(Clone,Debug,Serialize)]
-pub struct OutputFrame{pub frame:u64,pub observations:Vec<Observation>,pub edges_evaluated:usize,pub edges_pruned:usize,pub weak_matches:usize,pub ambiguous:usize,pub partial_matches:usize,pub flow_matches:usize,#[serde(skip_serializing_if="is_zero")]pub certified_passes:usize,#[serde(skip_serializing_if="is_zero")]pub dual_certified:usize,#[serde(skip_serializing_if="is_zero")]pub dual_attempts:usize,#[serde(skip_serializing_if="is_zero")]pub dual_rounds:usize}
+pub struct OutputFrame{pub frame:u64,pub observations:Vec<Observation>,pub edges_evaluated:usize,pub edges_pruned:usize,pub weak_matches:usize,pub ambiguous:usize,pub partial_matches:usize,pub flow_matches:usize,#[serde(skip_serializing_if="is_zero")]pub certified_passes:usize,#[serde(skip_serializing_if="is_zero")]pub dual_certified:usize,#[serde(skip_serializing_if="is_zero")]pub dual_attempts:usize,#[serde(skip_serializing_if="is_zero")]pub dual_rounds:usize,pub depth:AssociationDepth}
 #[derive(Serialize)]
 pub struct Report{pub source_sha256:String,pub frames:Vec<OutputFrame>,pub applied:bool,pub scope:&'static str}
 #[derive(Clone)]
@@ -135,7 +137,22 @@ fn certified_rows(a:&[Vec<f64>],m:usize)->Option<Vec<usize>>{
  if tied{return None}if j<m{if used[j]{return None}used[j]=true;}out.push(j);
  }Some(out)
 }
-fn sparse_assign(a:&[Vec<f64>],m:usize)->Vec<usize>{
+fn sparse_assign(a:&[Vec<f64>],m:usize,depth:&mut AssociationDepth)->Vec<usize>{
+ let n=a.len();let mut out=vec![m;n];let mut seen=vec![false;n];let mut seen_col=vec![false;m];
+ let mut adj=vec![vec![];m];let mut by_row=vec![vec![];n];
+ for i in 0..n{for j in 0..m{if a[i][j]<UNMATCHED{adj[j].push(i);by_row[i].push(j)}}}
+ for i in 0..n{if seen[i]||by_row[i].is_empty(){continue}
+ let mut rs=vec![i];let mut cs=vec![];seen[i]=true;let mut k=0;
+ while k<rs.len(){for &j in &by_row[rs[k]]{if seen_col[j]{continue}seen_col[j]=true;cs.push(j);for &r in &adj[j]{if !seen[r]{seen[r]=true;rs.push(r)}}}k+=1}
+ rs.sort_unstable();cs.sort_unstable();depth.components+=1;depth.max_component_rows=depth.max_component_rows.max(rs.len());depth.max_component_cols=depth.max_component_cols.max(cs.len());
+ if rs.len()==1{depth.single_row_components+=1;let r=rs[0];out[r]=*cs.iter().min_by(|&&x,&&y|a[r][x].total_cmp(&a[r][y]).then(x.cmp(&y))).unwrap();continue}
+ let local:Vec<_>=rs.iter().map(|&r|{let mut v:Vec<_>=cs.iter().map(|&c|a[r][c]).collect();v.resize(cs.len()+rs.len(),UNMATCHED);v}).collect();
+ let solution=if let Some(v)=certified_rows(&local,cs.len()){depth.component_certificates+=1;v}else{depth.hungarian_components+=1;depth.hungarian_cells+=rs.len()*(cs.len()+rs.len());assign(&local)};
+ for (r,c) in solution.into_iter().enumerate(){if c<cs.len()&&local[r][c]<UNMATCHED{out[rs[r]]=cs[c]}}
+ }out
+}
+#[cfg(test)]
+fn sparse_assign_legacy(a:&[Vec<f64>],m:usize)->Vec<usize>{
  let n=a.len();let mut out=vec![m;n];let mut seen=vec![false;n];let mut seen_col=vec![false;m];
  let mut adj=vec![vec![];m];let mut by_row=vec![vec![];n];
  for i in 0..n{for j in 0..m{if a[i][j]<UNMATCHED{adj[j].push(i);by_row[i].push(j)}}}
@@ -194,7 +211,7 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  let inter=((a[0]+a[2]).min(b[0]+b[2])-a[0].max(b[0])).max(0.)*((a[1]+a[3]).min(b[1]+b[3])-a[1].max(b[1])).max(0.);
  inter/(a[2]*a[3]).max(1e-12)>=0.30})).collect();
  let mut obs=vec![];let mut used=vec![false;f.detections.len()];let mut blocked=used.clone();let mut matched=vec![false;tracks.len()];let(mut edges,mut pruned,mut weak_matches,mut ambiguous,mut partial_matches,mut flow_matches)=(0,0,0,0,0,0);
- let mut certified_passes=0usize;let mut dual_stats=crate::assignment_dual::Stats::default();
+ let mut depth=AssociationDepth::default();let mut certified_passes=0usize;let mut dual_stats=crate::assignment_dual::Stats::default();
  let passes: &[(bool,u8)]=if staged{&[(false,1),(false,2),(true,1)]}else{&[(false,0),(true,0)]};
  for &(weak,shelf) in passes{
  if weak&&(req.geometry_only||f.flow_supported){continue}
@@ -213,7 +230,7 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  if v<UNMATCHED{c=c.min(v)}}
  }}
 
- let h=if f.flow_supported||req.geometry_only||d.appearance.is_none(){None}else if req.multidirectional&&(t.anchor.is_some()||t.regions.is_some()){multi_extent(t,d,f.frame,j,&f.detections,prediction)}else if req.directional&&t.anchor.is_some(){partial_extent(t,d,f.frame,j,&f.detections,prediction)}else{None};
+ let h=if f.flow_supported||req.geometry_only||d.appearance.is_none(){None}else if req.multidirectional&&(t.anchor.is_some()||t.regions.is_some()){{depth.partial_evaluations+=1;multi_extent(t,d,f.frame,j,&f.detections,prediction)}}else if req.directional&&t.anchor.is_some(){{depth.partial_evaluations+=1;partial_extent(t,d,f.frame,j,&f.detections,prediction)}}else{None};
  let c=if let Some((_,_,v))=h{c.min(v)}else{c};
  // Observation-direction evidence only when displacement is resolved.
  // Do not veto a turn; add bounded cost for a contrary direction.
@@ -222,8 +239,8 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  let v=t.v;let n=u[0].hypot(u[1])*v[0].hypot(v[1]);
  if n>1e-5{(c+0.12*(1.-((u[0]*v[0]+u[1]*v[1])/n).clamp(-1.,1.))*0.5).min(UNMATCHED-1e-8)}else{c}
  }else{c};
- let c=if policy==Policy::AgeWeighted&&c<UNMATCHED{(c+0.025*(f.frame-t.last-1).min(8)as f64+if t.hits<2{0.035}else{0.}).min(UNMATCHED-1e-8)}else{c};edges+=1;if c==BAD{pruned+=1}row.push(c);hs.push(h)}row.extend(std::iter::repeat(UNMATCHED).take(ti.len()));matrix.push(row);hypotheses.push(hs)}
- let solution=if sandwich{if let Some(x)=certified_rows(&matrix,di.len()){if !matrix.is_empty()&&!di.is_empty(){certified_passes+=1}x}else if dual{if let Some(x)=crate::assignment_dual::certify(&matrix,di.len(),UNMATCHED,&mut dual_stats){x}else{sparse_assign(&matrix,di.len())}}else{sparse_assign(&matrix,di.len())}}else if cooperative{sparse_assign(&matrix,di.len())}else{assign(&matrix)};
+ let c=if policy==Policy::AgeWeighted&&c<UNMATCHED{(c+0.025*(f.frame-t.last-1).min(8)as f64+if t.hits<2{0.035}else{0.}).min(UNMATCHED-1e-8)}else{c};edges+=1;if c==BAD{pruned+=1}if c<UNMATCHED{depth.feasible_edges+=1}row.push(c);hs.push(h)}row.extend(std::iter::repeat(UNMATCHED).take(ti.len()));matrix.push(row);hypotheses.push(hs)}
+ let solution=if sandwich{if let Some(x)=certified_rows(&matrix,di.len()){if !matrix.is_empty()&&!di.is_empty(){certified_passes+=1}x}else if dual{if let Some(x)=crate::assignment_dual::certify(&matrix,di.len(),UNMATCHED,&mut dual_stats){x}else{sparse_assign(&matrix,di.len(),&mut depth)}}else{sparse_assign(&matrix,di.len(),&mut depth)}}else if cooperative{sparse_assign(&matrix,di.len(),&mut depth)}else{if !matrix.is_empty(){depth.hungarian_components+=1;depth.hungarian_cells+=matrix.len()*matrix[0].len()}assign(&matrix)};
  // Resolve ambiguous pairs before mutating any track or assignment.
  if !req.geometry_only&&!cooperative{for (r,&c) in solution.iter().enumerate(){if c>=di.len()||matrix[r][c]>=UNMATCHED{continue}let score=matrix[r][c];if matrix[r][..di.len()].iter().enumerate().any(|(k,v)|k!=c&&(*v-score).abs()<0.035)||matrix.iter().enumerate().any(|(k,row)|k!=r&&(row[c]-score).abs()<0.035){ambiguous+=1;for(k,&v)in matrix[r][..di.len()].iter().enumerate(){if v<UNMATCHED{blocked[di[k]]=true}}}}}
  for (r,c) in solution.into_iter().enumerate(){
@@ -264,7 +281,7 @@ pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
  let id=next;next+=1;tracks.push(Track{id,class_id:d.class_id,b:d.bbox,v:[0.;2],last:f.frame,hits:1,anchor:d.appearance.clone(),learned:d.appearance.clone(),hold:2,partial:false,regions:d.regions.clone(),last_detector:f.frame,motion:crate::temporal_motion::Motion::new(req.adaptive_motion&&!req.geometry_only)});
  obs.push(Observation{id,class_id:d.class_id,bbox:Some(d.bbox),prediction:None,detection_index:Some(j),state:"tentative",confidence:Some(d.confidence),appearance_updated:false,extent_estimate:None,visible_fraction:None,occlusion_direction:None});
  }
- obs.sort_by_key(|q|q.id);out.push(OutputFrame{frame:f.frame,observations:obs,edges_evaluated:edges,edges_pruned:pruned,weak_matches,ambiguous,partial_matches,flow_matches,certified_passes,dual_certified:dual_stats.certified,dual_attempts:dual_stats.passes,dual_rounds:dual_stats.rounds});
+ obs.sort_by_key(|q|q.id);out.push(OutputFrame{frame:f.frame,observations:obs,edges_evaluated:edges,edges_pruned:pruned,weak_matches,ambiguous,partial_matches,flow_matches,certified_passes,dual_certified:dual_stats.certified,dual_attempts:dual_stats.passes,dual_rounds:dual_stats.rounds,depth});
  }
  Ok(Report{source_sha256:req.source_sha256.clone(),frames:out,applied:false,scope:"online box association; predicted occluded boxes separate from observations; no export mask or identity guarantee"})
 }
@@ -277,6 +294,13 @@ mod tests{
  #[test]fn weak_then_occlusion(){let q=run(&req(vec![vec![det(0.1,0.9,1)],vec![det(0.14,0.9,1)],vec![det(0.18,0.2,1)],vec![],vec![det(0.26,0.9,1)]])).unwrap();assert_eq!(q.frames[2].weak_matches,1);assert!(q.frames[3].observations[0].bbox.is_none());assert_eq!(q.frames[4].observations[0].state,"recovered");assert_eq!(q.frames[4].observations[0].id,1);assert!(!q.frames[4].observations[0].appearance_updated);}
  #[test]fn weak_never_birth(){assert!(run(&req(vec![vec![det(0.1,0.2,1)]])).unwrap().frames[0].observations.is_empty())}
  #[test]fn cut_resets_ids(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.1,0.9,1)]]);r.frames[1].cut=true;assert_eq!(run(&r).unwrap().frames[1].observations[0].id,2)}
+ #[test]fn component_certificate_exact_legacy_parity(){
+ let mut seed=19u64;
+ for n in 1..=12{for m in 1..=12{for _ in 0..20{
+  let mut a=vec![vec![UNMATCHED;m+n];n];for row in &mut a{for x in &mut row[..m]{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);*x=if seed>>62==0{BAD}else{((seed>>32)%10)as f64/10.};}}
+  let mut depth=AssociationDepth::default();assert_eq!(sparse_assign(&a,m,&mut depth),sparse_assign_legacy(&a,m));
+ }}}
+ }
  #[test]fn invalid_rejected(){let mut r=req(vec![vec![det(0.1,0.9,1)]]);r.frames[0].detections[0].confidence=f64::NAN;assert!(run(&r).is_err())}
  #[test]fn overlap_freezes_learning(){let mut r=req((0..6).map(|_|vec![det(0.1,0.9,1)]).collect());r.frames[5].detections.push(det(0.15,0.9,2));let q=run(&r).unwrap();let a=q.frames[5].observations.iter().find(|o|o.id==1).unwrap();assert!(!a.appearance_updated);}
  #[test]fn directional_crop_preserves_extent(){
@@ -304,6 +328,6 @@ mod tests{
  }
  #[test]fn row_certificate(){let a=vec![vec![0.1,0.5,UNMATCHED,UNMATCHED],vec![0.4,0.2,UNMATCHED,UNMATCHED]];assert_eq!(certified_rows(&a,2),Some(vec![0,1]));let b=vec![vec![0.1,0.5,UNMATCHED,UNMATCHED],vec![0.1,0.2,UNMATCHED,UNMATCHED]];assert!(certified_rows(&b,2).is_none());let c=vec![vec![0.1,0.1,UNMATCHED]];assert!(certified_rows(&c,2).is_none());}
  #[test]fn sparse_objective_matches_dense(){let mut seed=17u64;for n in 1..=16{for m in 0..=16{let mut a=vec![vec![UNMATCHED;m+n];n];for r in &mut a{for v in &mut r[..m]{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);let k=(seed>>32)%100;*v=if k<70{BAD}else{(k-70)as f64/40.}}}
- let score=|p:Vec<usize>|p.iter().enumerate().map(|(i,&j)|if j<m{a[i][j]}else{UNMATCHED}).sum::<f64>();assert!((score(assign(&a))-score(sparse_assign(&a,m))).abs()<1e-9);}}}
+ let score=|p:Vec<usize>|p.iter().enumerate().map(|(i,&j)|if j<m{a[i][j]}else{UNMATCHED}).sum::<f64>();assert!((score(assign(&a))-score(sparse_assign(&a,m,&mut AssociationDepth::default()))).abs()<1e-9);}}}
  #[test]fn camera_pan(){let mut r=req(vec![vec![det(0.1,0.9,1)],vec![det(0.3,0.9,1)]]);r.frames[1].camera_shift=Some([0.2,0.]);assert_eq!(run(&r).unwrap().frames[1].observations[0].id,1)}
 }
