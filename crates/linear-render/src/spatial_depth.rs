@@ -22,7 +22,7 @@ pub struct Map { pub frame:u64,pub raster_sha256:String,pub map_sha256:Option<St
 #[derive(Deserialize)]
 pub struct Continuity{pub state:String,pub shift:Option<[f64;2]>,pub points:usize}
 #[derive(Clone,Debug,Serialize)]
-pub struct Object { pub id:u64,pub valid_pixels:usize,pub mask_pixels:usize,pub q10:Option<f64>,pub median:Option<f64>,pub q90:Option<f64>,pub state:&'static str }
+pub struct Object { pub id:u64,pub measured_index:Option<usize>,pub mask_sha256:String,pub valid_pixels:usize,pub mask_pixels:usize,pub q10:Option<f64>,pub median:Option<f64>,pub q90:Option<f64>,pub state:&'static str }
 #[derive(Debug,Serialize,PartialEq)]
 pub struct Relation { pub a:u64,pub b:u64,pub nearer:Option<u64>,pub margin:Option<f64>,pub state:&'static str }
 #[derive(Serialize)]
@@ -35,9 +35,10 @@ fn sha(a:&[u8])->String{format!("{:x}",Sha256::digest(a))}
 fn digest_ok(v:&str)->bool{v.len()==64&&v.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())}
 fn quantile(v:&[f32],p:f64)->f64{let t=p*(v.len()-1)as f64;let i=t.floor()as usize;let j=t.ceil()as usize;v[i]as f64+(v[j]as f64-v[i]as f64)*(t-i as f64)}
 fn intervals(rs:&[[usize;2]],n:usize)->Result<usize,String>{let(mut end,mut count)=(0,0);for &[s,l] in rs{let e=s.checked_add(l).ok_or("interval overflow")?;if l==0||s<end||e>n{return Err("invalid mask intervals".into())}end=e;count+=l;}Ok(count)}
-fn object(id:u64,rs:&[[usize;2]],map:Option<&[f32]>,range:Option<(f64,f64)>,n:usize)->Result<Object,String>{
+fn object(id:u64,measured_index:Option<usize>,rs:&[[usize;2]],map:Option<&[f32]>,range:Option<(f64,f64)>,n:usize)->Result<Object,String>{
  let mask_pixels=intervals(rs,n)?;
- let mut o=Object{id,valid_pixels:0,mask_pixels,q10:None,median:None,q90:None,state:"unresolved"};
+ let mut binary=vec![0u8;n];for &[s,l] in rs{binary[s..s+l].fill(1)}
+ let mut o=Object{id,measured_index,mask_sha256:sha(&binary),valid_pixels:0,mask_pixels,q10:None,median:None,q90:None,state:"unresolved"};
  let(Some(d),Some((lo,hi)))=(map,range)else{return Ok(o)};
  let mut v=Vec::with_capacity(mask_pixels);for &[s,l] in rs{v.extend(d[s..s+l].iter().copied().filter(|x|x.is_finite()&&*x>=0.))}
  o.valid_pixels=v.len();if v.len()<16||v.len()*100<80*mask_pixels{return Ok(o)}
@@ -80,7 +81,7 @@ pub fn run(q:&Request,mut packed:impl Read)->Result<Report,String>{
  // hypotheses remain unresolved, not evidence for foreground ordering.
  let measured=x.measured_index.is_some()&&obs.observations.iter().any(|v|v.id==x.id&&v.detection_index==x.measured_index);
  let accepted=measured&&x.uncertainty<=0.38&&matches!(x.state.as_str(),"semantic_anchor"|"measured_supported_mask_estimate"|"partial_visible_estimate");
- let o=object(x.id,rs,if accepted{map.as_deref()}else{None},range,n)?;
+ let o=object(x.id,x.measured_index,rs,if accepted{map.as_deref()}else{None},range,n)?;
  audit.samples+=o.valid_pixels;objects.push(o);
  }
  objects.sort_by_key(|x|x.id);let mut relations=vec![];
