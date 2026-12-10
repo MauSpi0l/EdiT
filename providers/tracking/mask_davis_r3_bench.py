@@ -77,9 +77,13 @@ def run_case(a,root,name,det,model):
             sc=metrics(g==1,resize(m,g),g!=255);scores.append(sc)
             if (i,track) in alpha:
                 z=np.asarray(alpha[i,track]['alpha16'],dtype=np.uint16).reshape(h,w)
-                alpha_scores.append(dict(frame=i,**metrics(g==1,resize(z>=32768,g),g!=255)))
-        out[mode]=dict(wall_ms=ms,missing_including_mapping_frame=missing,unmatched_mask_instances=others,means={k:float(np.mean([v[k] for v in scores])) for k in ('j','dice','boundary_f')},per_frame=scores,alpha_threshold_subset=alpha_scores,alpha_available=len(alpha_scores))
-    return dict(sequence=name,source_sha256=source,annotation_sha256=[hashlib.sha256(v.tobytes()).hexdigest() for v in gt],target_id=1,track=track,first_frame_mapping_iou=best[0],scored_frames=11,analysis_shape=[h,w],results=out)
+                alpha_scores.append(dict(frame=i,alpha=metrics(g==1,resize(z>=32768,g),g!=255),binary=sc))
+        out[mode]=dict(wall_ms=ms,missing_including_mapping_frame=missing,unmatched_mask_instances=others,means={k:float(np.mean([v[k] for v in scores])) for k in ('j','dice','boundary_f')},per_frame=scores,alpha_threshold_subset=alpha_scores,alpha_available=len(alpha_scores),scored_coverage=sum(x['j']>0 for x in scores)/len(scores))
+    p,q=out['binary'],out['quality'];alpha=q['alpha_threshold_subset']
+    gate=dict(mapped=track is not None,coverage=q['scored_coverage'],region_nonregression=q['means']['j']>=p['means']['j']-1e-12,contour_nonregression=q['means']['boundary_f']>=p['means']['boundary_f']-1e-12,alpha_available=bool(alpha),alpha_region_delta=float(np.mean([x['alpha']['j']-x['binary']['j'] for x in alpha])) if alpha else None,alpha_contour_delta=float(np.mean([x['alpha']['boundary_f']-x['binary']['boundary_f'] for x in alpha])) if alpha else None)
+    gate['binary_qualified']=gate['mapped'] and gate['coverage']>=.90 and gate['region_nonregression'] and gate['contour_nonregression']
+    gate['alpha_qualified']=gate['binary_qualified'] and gate['alpha_available'] and gate['alpha_region_delta']>=-1e-12 and gate['alpha_contour_delta']>=-1e-12
+    return dict(gate=gate,sequence=name,source_sha256=source,annotation_sha256=[hashlib.sha256(v.tobytes()).hexdigest() for v in gt],target_id=1,track=track,first_frame_mapping_iou=best[0],scored_frames=11,analysis_shape=[h,w],results=out)
 
 def main():
     p=argparse.ArgumentParser()
@@ -95,4 +99,9 @@ def main():
         for name in ('dance-twirl','parkour'):
             out['cases'].append(run_case(a,Path(td),name,det,model))
             Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False));print(json.dumps(out['cases'][-1]),flush=True)
+        out['binary_qualified']=all(c['gate']['binary_qualified'] for c in out['cases'])
+        out['alpha_threshold_qualified']=all(c['gate']['alpha_qualified'] for c in out['cases'])
+        out['continuous_alpha_qualified']=False
+        Path(a.output).write_text(json.dumps(out,indent=2,allow_nan=False));print(json.dumps({k:v for k,v in out.items() if k!='cases'}),flush=True)
+        assert out['binary_qualified'] and out['alpha_threshold_qualified'],'independent qualification gate failed; keep historical masks and explicit alpha review'
 if __name__=='__main__':main()
