@@ -5,9 +5,7 @@ explicit experimental review; baseline/T08 selectable. No automatic qualificatio
 import argparse,json,tempfile
 from pathlib import Path
 import numpy as np
-from mask_t10_bench import native,digest,OrtDetector,appearance,regional,Replay,process,bind_candidates,sam_model,sha
-from semantic_masks_r19 import gather,choose,verify_masked
-from consolidated_r21 import partition
+from mask_t10_bench import native,digest,OrtDetector,appearance,regional,Replay,process,bind_candidates,sam_model,sha,requested_candidates
 def main():
  p=argparse.ArgumentParser()
  for k in ('exe','bundle','model','sha','sam','sam-sha','output'):p.add_argument('--'+k,required=True)
@@ -34,19 +32,8 @@ def main():
    r=process(rgb,[],[],Replay(det,rgb,reports[i]),None,{'class_id':a.class_id},model,'balanced')
    provider_stats.append(dict(frame=i,mode='historical',**r['stats']))
    return bind_candidates(r,rows[i]['detections'],w,h)
-  # Rust owns scheduling: no extra prompts outside requested identities.
-  indices=[v['detection_index'] for v in req]
-  if not 1<=len(indices)<=8 or len(set(indices))!=len(indices) or any(not 0<=j<len(rows[i]['detections']) for j in indices):raise ValueError('invalid requested prompt binding')
-  prompts=[rows[i]['detections'][j] for j in indices]
-  raw,stats=gather(rgb,{'regions':prompts},model,'lazy',max_prompts=len(prompts))
-  candidates,_=choose(raw,reports[i]['regions'],a.class_id)
-  evidence,stats['masked_ms']=verify_masked(rgb,candidates,det,a.class_id)
-  accepted,_=partition(candidates,'balanced',evidence);stats['masked_calls']=int(bool(candidates))
-  result=[]
-  for q in accepted:
-   j=indices[q['prompt']];m=np.ascontiguousarray(q['mask'],dtype=np.uint8)
-   result.append((dict(detection_index=j,mask_sha256=digest(m)),m))
-  provider_stats.append(dict(frame=i,mode='requested',accepted=len(result),**stats))
+  result,stats=requested_candidates(rgb,req,rows[i]['detections'],reports[i]['regions'],det,model,a.class_id)
+  provider_stats.append(dict(frame=i,mode='requested',**stats))
   return result
  with tempfile.TemporaryDirectory() as tmp:
   result,_,_=native(str(Path(a.exe).resolve()),m['source_sha256'],planes,rows,provider,Path(tmp),'timeline',exact_reuse=True,exact_hold=True,association=a.association)
