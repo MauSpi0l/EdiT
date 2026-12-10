@@ -60,9 +60,9 @@ class ContextSafeProvider:
     the verification image. Only transport requested masks. Exact-raster
     reuse requires matching detections and class; bounded four-entry LRU.
     """
-    def __init__(self,det,model,class_id):
+    def __init__(self,det,model,class_id,decoder_batch=1):
         from collections import OrderedDict
-        self.det,self.model,self.class_id=det,model,class_id
+        self.det,self.model,self.class_id=det,model,class_id;self.decoder_batch=decoder_batch
         self.cache=OrderedDict()
     def get(self,rgb,req,rows,raw):
         import hashlib
@@ -71,9 +71,9 @@ class ContextSafeProvider:
         key=(digest(rgb),fingerprint)
         if key in self.cache:
             self.cache.move_to_end(key);cs=self.cache[key]
-            stats=dict(prompts=0,image_embeddings=0,masked_calls=0,exact_cache_hit=True)
+            stats=dict(prompts=0,image_embeddings=0,masked_calls=0,decoder_calls=0,exact_cache_hit=True)
         else:
-            report=process(rgb,[],[],Replay(self.det,rgb,raw),None,{'class_id':self.class_id},self.model,'balanced')
+            report=process(rgb,[],[],Replay(self.det,rgb,raw),None,{'class_id':self.class_id},self.model,'balanced',decoder_batch=self.decoder_batch)
             cs=bind_candidates(report,rows,rgb.shape[1],rgb.shape[0])
             stats=dict(report['stats'],exact_cache_hit=False)
             self.cache[key]=cs
