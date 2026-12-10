@@ -27,6 +27,7 @@ pub mod mot_metrics;
 pub mod tracking_sandwich;
 pub mod tracking_spatial;
 pub mod spatial_depth;
+pub mod spatial_geometry;
 pub mod tracking_masks;
 pub mod surface_deform;
 pub mod tracking_adaptive_masks;
