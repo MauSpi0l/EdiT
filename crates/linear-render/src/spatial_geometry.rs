@@ -37,7 +37,7 @@ impl Pose{
 #[derive(Clone,Debug,Serialize)]pub struct Plane{pub normal_camera:V,pub distance_camera_m:f64,pub normal_world:Option<V>,pub distance_world_m:Option<f64>,pub centroid_camera_m:V,pub centroid_world_m:Option<V>,pub samples:usize,pub fit_inliers:usize,pub validation_samples:usize,pub validation_rmse_relative:f64,pub validation_p90_relative:f64,pub validation_rmse_m:f64,pub support_condition:f64}
 #[derive(Serialize)]pub struct Object{pub id:u64,pub state:&'static str,pub plane:Option<Plane>}
 #[derive(Serialize)]pub struct Placement{pub id:u64,pub anchor_frame:u64,pub state:&'static str,pub corners_px:Option<[[f64;2];4]>,pub normal_delta_deg:Option<f64>,pub plane_delta_m:Option<f64>}
-#[derive(Serialize)]pub struct Frame{pub frame:u64,pub objects:Vec<Object>,pub placement:Option<Placement>}
+#[derive(Serialize)]pub struct Frame{pub frame:u64,pub raster_sha256:String,pub metric_z_sha256:Option<String>,pub objects:Vec<Object>,pub placement:Option<Placement>}
 #[derive(Default,Serialize)]pub struct Audit{pub attempted:usize,pub accepted:usize,pub rejected:usize,pub missing_maps:usize,pub placement_accepted:usize,pub placement_rejected:usize,pub sampled_pixels:usize,pub elapsed_ms:f64}
 #[derive(Serialize)]pub struct Report{pub source_sha256:String,pub association:String,pub calibration_sha256:String,pub depth_provenance:String,pub frames:Vec<Frame>,pub audit:Audit,pub scope:&'static str,pub applied:bool}
 #[derive(Clone,Copy)]struct Sample{ray:V,z:f64}
@@ -71,9 +71,24 @@ fn plane(samples:&[Sample],pose:Option<Pose>)->Option<Plane>{
 fn pixel(p:[f64;2],w:usize,h:usize)->Option<usize>{if !p.iter().all(|v|v.is_finite())||p[0]<0.||p[1]<0.||p[0]>=w as f64||p[1]>=h as f64{return None}Some(p[1].floor()as usize*w+p[0].floor()as usize)}
 fn valid_quad(p:[[f64;2];4])->bool{let mut sign=0.;for i in 0..4{let a=p[i];let b=p[(i+1)%4];let c=p[(i+2)%4];let z=(b[0]-a[0])*(c[1]-b[1])-(b[1]-a[1])*(c[0]-b[0]);if !z.is_finite()||z.abs()<1e-3||i>0&&z*sign<=0.{return false}sign=z;}true}
 fn inside(rs:&[[usize;2]],p:usize)->bool{let i=rs.partition_point(|v|v[0]<=p);i>0&&p-rs[i-1][0]<rs[i-1][1]}
+// Canonical receipt: little-endian dimensions, frame, K, pose presence,
+ // rotation (row major), translation, and cut flag. This binds values, not
+ // the physical validity of the caller's calibration.
+fn calibration_digest(q:&Request)->String{
+ let mut h=Sha256::new();h.update(b"edit-calibration-v1");h.update((q.mask_report.width as u64).to_le_bytes());h.update((q.mask_report.height as u64).to_le_bytes());
+ for m in &q.maps{h.update(m.frame.to_le_bytes());for v in [m.intrinsics.fx,m.intrinsics.fy,m.intrinsics.cx,m.intrinsics.cy]{h.update(v.to_le_bytes());}
+ h.update([u8::from(m.camera_to_world.is_some())]);if let Some(p)=m.camera_to_world{for v in p.rotation.iter().flatten().chain(p.translation.iter()){h.update(v.to_le_bytes());}}
+ h.update([u8::from(m.cut)]);
+ }format!("{:x}",h.finalize())
+}
+fn quad_support(c:[[f64;2];4],rs:&[[usize;2]],w:usize,h:usize)->bool{
+ // Sample the entire projected quadrilateral, not just its vertices.
+ let mut ok=0;for y in 0..5{for x in 0..5{let(u,v)=(x as f64/4.,y as f64/4.);let p=std::array::from_fn(|k|(1.-v)*((1.-u)*c[0][k]+u*c[1][k])+v*((1.-u)*c[3][k]+u*c[2][k]));if pixel(p,w,h).is_some_and(|p|inside(rs,p)){ok+=1}}}ok>=23
+}
 pub fn run(q:&Request,mut packed:impl Read)->Result<Report,String>{
  let t=Instant::now();let r=&q.mask_report;let(w,h)=(r.width,r.height);let n=w.checked_mul(h).ok_or("geometry dimensions")?;
  if !(16..=192).contains(&w)||!(16..=192).contains(&h)||r.applied||!digest_ok(&r.source_sha256)||!digest_ok(&q.calibration_sha256)||q.depth_provenance.is_empty()||q.depth_provenance.len()>128||!matches!(q.depth_provenance.as_str(),"calibrated_sensor_z_m"|"calibrated_stereo_z_m"|"synthetic_z_m")||crate::tracking_adaptive_masks::association_profile(&r.association).is_none()||r.frames.is_empty()||r.frames.len()>120||r.frames.len()!=q.maps.len()||r.frames.len()!=r.measured.len()||r.frames.len()!=r.raster_sha256.len(){return Err("metric geometry contract".into())}
+ if calibration_digest(q)!=q.calibration_sha256{return Err("calibration receipt mismatch".into())}
  if let Some(a)=&q.anchor{if a.id==0||!valid_quad(a.corners_px)||a.corners_px.iter().any(|&p|pixel(p,w,h).is_none())||!r.frames.iter().any(|f|f.frame==a.frame){return Err("invalid anchor".into())}}
  let mut bytes=vec![0;n*4];let mut audit=Audit::default();let mut frames=vec![];let mut last=None;
  let mut anchor_world:Option<([[f64;3];4],V,f64)>=None;
@@ -100,7 +115,7 @@ pub fn run(q:&Request,mut packed:impl Read)->Result<Report,String>{
  if f.frame==a.frame{
  let mut world=[[0.;3];4];let mut ok=true;
  for (i,&v) in a.corners_px.iter().enumerate(){let ray=m.intrinsics.ray(v);let den=dot(pl.normal_camera,ray);if den<=1e-9||!pixel(v,w,h).is_some_and(|p|inside(rs,p)){ok=false;break}world[i]=pose.world(mul(ray,pl.distance_camera_m/den));}
- if ok{anchor_world=Some((world,nw,dw));}
+ if ok&&quad_support(a.corners_px,rs,w,h){anchor_world=Some((world,nw,dw));}
  }
  if let Some((world,normal,dist))=anchor_world{
  let angle=dot(normal,nw).clamp(-1.,1.).acos().to_degrees();let delta=(dist-dw).abs();
@@ -110,7 +125,7 @@ pub fn run(q:&Request,mut packed:impl Read)->Result<Report,String>{
  p.normal_delta_deg=Some(angle);p.plane_delta_m=Some(local);
  if angle<=5.&&local<=0.02_f64.max(0.01*pl.distance_camera_m)&&delta.is_finite(){
  let mut corners=[[0.;2];4];let mut ok=true;for(i,&v)in world.iter().enumerate(){if let Some(c)=m.intrinsics.project(pose.camera(v)){if pixel(c,w,h).is_some_and(|p|inside(rs,p)){corners[i]=c}else{ok=false}}else{ok=false}}
- if ok&&valid_quad(corners){p.state="calibrated_planar_candidate";p.corners_px=Some(corners);}
+ if ok&&valid_quad(corners)&&quad_support(corners,rs,w,h){p.state="calibrated_planar_candidate";p.corners_px=Some(corners);}
  }
  }
  }}
@@ -118,7 +133,7 @@ pub fn run(q:&Request,mut packed:impl Read)->Result<Report,String>{
  }
  objects.push(Object{id:x.id,state:if result.is_some(){"calibrated_plane_candidate"}else{"unresolved"},plane:result});
  }
- objects.sort_by_key(|v|v.id);frames.push(Frame{frame:f.frame,objects,placement});
+ objects.sort_by_key(|v|v.id);frames.push(Frame{frame:f.frame,raster_sha256:m.raster_sha256.clone(),metric_z_sha256:m.metric_z_sha256.clone(),objects,placement});
  }
  let mut tail=[0];if packed.read(&mut tail).map_err(|e|e.to_string())?!=0{return Err("trailing metric map".into())}
  audit.elapsed_ms=t.elapsed().as_secs_f64()*1000.;Ok(Report{source_sha256:r.source_sha256.clone(),association:r.association.clone(),calibration_sha256:q.calibration_sha256.clone(),depth_provenance:q.depth_provenance.clone(),frames,audit,scope:"caller-supplied calibrated metric Z and poses; held-out within-surface fit, not independent sensor calibration or scene reconstruction",applied:false})
