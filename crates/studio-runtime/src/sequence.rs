@@ -27,7 +27,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     if seq.profile.fps!=core::Rational::FPS_30 || seq.frames as u64>MAX_FRAMES {
         return Err(err("Sequence delivery initially supports 30 fps and 30 minutes"));
     }
-    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"|"temporal_mask_v1"))||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
+    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"|"temporal_mask_v1"|"projective_placement_v1"))||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
         return Err(err("Unsupported sequence-local effect; no style is silently dropped"));
     }
     let frames=seq.frames as u64;
@@ -75,6 +75,13 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                         if fx.owner!=i.id||fx.digest!=key(&fx.parameters)?{return Err(err("Mask effect integrity mismatch"))}
                         let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;
                         match op{
+                         ref op @ commands::Edit::SetProjectivePlacement{ref reference_sha256,ref quad,..} if fx.domain=="projective_placement_v1"=>{
+                          commands::projective_binding(&doc,op)?;
+                          let ref_shot=sources.get(reference_sha256).ok_or("Unverified placement reference")?;
+                          let dims=if let Some(v)=geometry_cache.get(reference_sha256){*v}else{let v=source_geometry(r,Path::new(&ref_shot.path),hdr.is_none()&&original.assume_sdr)?;geometry_cache.insert(reference_sha256.clone(),v);v};
+                          let q=quad.canvas(dims,[w,h],original.fit=="cover").ok_or("Projective placement outside fitted canvas")?;
+                          style.layers.insert(next,Layer{projective:Some(q),..Default::default()});
+                         },
                          commands::Edit::SetTemporalMask{id:owner,source_sha256,source_start,mask,..} if fx.domain=="temporal_mask_v1"=>{
                           if owner!=i.id||source_sha256!=*id||source_start!=i.source_range.start.ticks||!mask.valid()||mask.frames.len() as u64!=n{return Err(err("Temporal mask timing mismatch"))}
                           style.layers.entry(next).or_default().temporal_mask=Some(mask);
