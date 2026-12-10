@@ -59,7 +59,7 @@ class R3(unittest.TestCase):
         available['recognition']['count']=1
         with self.assertRaisesRegex(ValueError,'conflicting provider receipt'):p.frame(0,'b'*64,available,['geometry'],'c'*64)
     def test_geometry_binding_and_audio_veto(self):
-        r=self.r;g=dict(applied=False,source_sha256=r['source_sha256'],association=r['association'],grid=r['grid'],mask_report_sha256=r['mask_report_sha256'],track=1,frames=[dict(frame=0,raster_sha256=r['frames'][0]['raster_sha256'],state='explicit_anchor',polygon_px=[[1,1],[6,1],[6,14],[1,14]])])
+        r=self.r;g=dict(applied=False,source_sha256=r['source_sha256'],association=r['association'],grid=r['grid'],mask_report_sha256=r['mask_report_sha256'],track=1,anchor_frame=0,frames=[dict(frame=0,raster_sha256=r['frames'][0]['raster_sha256'],state='explicit_anchor',polygon_px=[[1,1],[6,1],[6,14],[1,14]])])
         a=dict(applied=False,source_sha256=r['source_sha256'],manifest_sha256=r['manifest_sha256'],pcm_sha256='d'*64,sample_rate=48000,fps=[30,1],duration_samples=3200,frames=[dict(frame=i,raster_sha256=f['raster_sha256'],sample=1600*i,end_sample=1600*(i+1),protection='clear',action='hold' if i==0 else 'graphic_accent',beat_sample=None if i==0 else 1604,beat_error_samples=None if i==0 else 4) for i,f in enumerate(r['frames'])])
         (self.p/'geometry.json').write_text(json.dumps(g));(self.p/'av.json').write_text(json.dumps(a))
         q=develop(self.p,self.p/'masks.json',intent(),self.p/'depth.json',self.p/'geometry.json',self.p/'av.json')
