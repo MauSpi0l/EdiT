@@ -68,9 +68,9 @@ def run(bundle,intent,config,out,runner=checked_run):
         result=dict(applied=False,source_sha256=m['source_sha256'],manifest_sha256=mh,dispatch=audit,sequence_executions=used,state='blocked_masks')
         write_new(out/'receipt.json',result);return result
     r=correlate(b,masks,imports.get('depth'));require(r['association']==config['association'],'association binding')
-    if intent['cuts']:
-        mask_receipt,mask_hash=read(masks)
-        require(mask_hash==r['mask_report_sha256'] and mask_receipt.get('provider_audit',{}).get('explicit_cuts')==sorted(intent['cuts']),'tracking cut receipt mismatch')
+    mask_receipt,mask_hash=read(masks)
+    recorded_cuts=mask_receipt.get('provider_audit',{}).get('explicit_cuts')
+    require(mask_hash==r['mask_report_sha256'] and (recorded_cuts==sorted(intent['cuts']) or recorded_cuts is None and not intent['cuts']),'tracking cut receipt mismatch')
     mh_mask=r['mask_report_sha256'];require(mh_mask==next(x['sha256'] for x in audit if x['stage']=='recognition_masks'),'mask receipt changed');has_surface=any(f['measured_objects'] for f in r['frames'])
     dep=config['depth'];args=[]
     if 'depth' not in imports and 'depth' in demanded and has_surface and 'depth' in authorized and used<budget:
