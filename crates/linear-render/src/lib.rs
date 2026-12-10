@@ -104,3 +104,5 @@ impl<'a> Engine<'a>{
  pub fn frame_file(&mut self,f:u64,path:&Path)->Result<()> {use std::io::Write;let(w,h)=(self.width,self.height);let mut rgb=Vec::new();self.frame_bytes(f,true,&mut rgb,&||false)?;let mut out=std::fs::OpenOptions::new().create_new(true).write(true).open(path)?;write!(out,"P6\n{w} {h}\n255\n")?;out.write_all(&rgb)?;Ok(())}
  pub fn report(&self,frames:u64,t:Instant,depth:u8,audio:&'static str)->Report{Report{width:self.width,height:self.height,frames,elapsed_ms:t.elapsed().as_millis(),owned_buffer_budget:self.budget,estimated_peak_bytes:self.peak,decoder_opens:self.opens,provider:if self.tile_size.is_some(){self.backend.label()}else{"linear_cpu_reference"},depth,audio,preview_cache_hits:self.cache.hits,preview_cache_misses:self.cache.misses,preview_cache_bytes:self.cache.used(),preview_cache_evictions:self.cache.evictions,tile_size:self.tile_size,gpu_dispatches:self.backend.dispatches,gpu_fallbacks:self.backend.fallbacks,compressed_proxy_reads:self.proxy_reads}}
 }
+
+pub mod craft_preview;
