@@ -16,6 +16,7 @@ const MAX_REQUEST: u64 = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
     AddVideoTrack { id: String },
+    SetProjectivePlacement { id:String, source_sha256:String, source_start:i64, reference_id:String, reference_sha256:String, reference_start:i64, track_id:u64, evidence_sha256:String, quad:douno_linear_render::projective_placement::TemporalQuad },
     SetTemporalMask { id:String, source_sha256:String, source_start:i64, track_id:u64, association:String, evidence_sha256:String, mask:douno_linear_render::raster_mask::TemporalMask },
     SetMotion { id:String, source_sha256:String, motion:super::timeline_effects::Motion },
     SetContourMask { id:String, source_sha256:String, loops_ppm:Vec<Vec<[u32;2]>> },
@@ -101,6 +102,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     // Reject any move that changes exact source-sample duration at fractional rates.
     // A future resampling/retime command must handle that explicitly.
     d.sequence.validate()?;
+    for fx in d.effects.values().filter(|e|e.domain=="projective_placement_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;projective_binding(&d,&op)?;}
     if &d == document { return Err(err("No change")); }
     Ok(d)
 }
@@ -114,8 +116,19 @@ pub(crate) fn mask_roto(points:&[[u32;2]],feather:u32)->Result<douno_linear_rend
  if !douno_linear_render::tracking::polygon_valid(&p){return Err(err("Invalid source-space polygon topology"))}
  Ok(douno_linear_render::vfx::Roto{keys:vec![douno_linear_render::vfx::RotoKey{frame:0,points:p}],feather:feather as f32/1000000.,invert:false})
 }
+/// Full-span paired clip binding. Reference must remain untransformed and
+/// below the overlay. A later edit invalidating the binding is rejected.
+pub(crate) fn projective_binding(d:&migration::Document,op:&Edit)->Result<()>{
+ let Edit::SetProjectivePlacement{id,source_sha256,source_start,reference_id,reference_sha256,reference_start,track_id,evidence_sha256,quad}=op else{return Err(err("Expected projective placement"))};
+ let(t,i)=locate(d,id)?;let(rt,ri)=locate(d,reference_id)?;let item=&d.sequence.tracks[t].items[i];let reference=&d.sequence.tracks[rt].items[ri];
+ if t<=rt||id==reference_id||!matches!(&item.source,Source::Media(s) if s==source_sha256)||!matches!(&reference.source,Source::Media(s) if s==reference_sha256)||item.source_range.start.ticks!=*source_start||reference.source_range.start.ticks!=*reference_start||item.timeline.start.ticks!=reference.timeline.start.ticks||item.timeline.end_exclusive.ticks!=reference.timeline.end_exclusive.ticks||!reference.effects.is_empty()||item.effects.iter().any(|x|x!=&format!("projective:{id}"))||*track_id==0||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|x|x.is_ascii_digit()||(b'a'..=b'f').contains(&x))||!quad.valid()||quad.frames.len()as i64!=item.timeline.end_exclusive.ticks-item.timeline.start.ticks{return Err(err("Invalid paired projective clip binding or geometry"))}Ok(())
+}
 fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
     match op {
+            Edit::SetProjectivePlacement{id,..}=>{
+                projective_binding(d,op)?;let(t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];if item.locked{return Err(err("Locked overlay"))}
+                let fx=format!("projective:{id}");let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"projective_placement_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}
+            }
             Edit::SetTemporalMask{id,source_sha256,source_start,track_id,association,evidence_sha256,mask}=>{
                 let (t,i)=locate(d,id)?;if d.sequence.tracks[t].role!=Role::Video{return Err(err("Temporal mask requires video"))}let item=&mut d.sequence.tracks[t].items[i];
                 if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256)||item.source_range.start.ticks!=*source_start||*track_id==0||douno_linear_render::tracking_adaptive_masks::association_profile(association).is_none()||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|v|v.is_ascii_hexdigit())||!mask.valid()||mask.frames.len() as i64!=item.timeline.end_exclusive.ticks-item.timeline.start.ticks{return Err(err("Invalid temporal mask, source range or evidence"))}
