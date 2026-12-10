@@ -33,6 +33,48 @@ def describe(a,w,h):
     contacts=[bool((x==0).any()),bool((y==0).any()),bool((x==w-1).any()),bool((y==h-1).any())]
     d=min(math.hypot(cx-u,cy-v) for u in (1/3,2/3) for v in (1/3,2/3))
     return dict(area_fraction=count/(w*h),centroid=[cx,cy],bbox=[int(x.min())/w,int(y.min())/h,int(x.max()-x.min()+1)/w,int(y.max()-y.min()+1)/h],frame_contact=contacts,thirds_distance=d,pixels=count)
+def depth_binding(d,source,association,n):
+    require(d['applied'] is False and d['source_sha256']==source and d['association']==association and d['convention'].startswith('relative_inverse_depth_larger_nearer;') and len(d['frames'])==n,'depth binding')
+
+def depth_relations(dr,i,raster,surfaces):
+    relations=[]
+    require(dr['frame']==i and dr['raster_sha256']==raster,'depth raster')
+    require(dr['map_sha256'] is None or digest(dr['map_sha256']),'depth map digest')
+    require(len(dr['objects'])<=32 and len(dr['relations'])<=496,'depth relation budget')
+    objs={}
+    for o in dr['objects']:
+        require(type(o['id'])==int and o['id']>0 and o['id'] not in objs,'duplicate depth identity');objs[o['id']]=o
+        if o['state']=='relative_inverse_depth':
+            require(digest(dr['map_sha256']) and all(type(o.get(k)) in (int,float) and math.isfinite(o[k]) and 0<=o[k]<=1 for k in ('q10','q90')) and o['q10']<=o['q90'],'depth quantile order')
+        if o['id'] in surfaces:
+            s=surfaces[o['id']];require(o['mask_sha256']==s['mask_sha256'] and o['measured_index']==s['measured_index'],'depth mask mismatch')
+    seen=set()
+    for e in dr['relations']:
+        a,b=e['a'],e['b'];require(a<b and (a,b) not in seen,'depth pair contract');seen.add((a,b))
+        if a not in surfaces or b not in surfaces or a not in objs or b not in objs:continue
+        if e['state']!='separated_relative_depth' or e['nearer'] not in (a,b) or not digest(dr['map_sha256']):continue
+        near=e['nearer'];far=b if near==a else a
+        u,v=objs[near],objs[far]
+        require(u['state']==v['state']=='relative_inverse_depth' and all(type(z) in (float,int) and math.isfinite(z) for z in (u['q10'],v['q90'],e['margin'])),'depth evidence')
+        gap=u['q10']-v['q90'];require(gap>=.05-1e-12 and abs(gap-e['margin'])<=1e-9,'depth order mismatch')
+        relations.append(dict(nearer=near,farther=far,margin=gap))
+    return relations
+
+def attach_depth(report,path):
+    """Attach only newly arrived depth; never rescan masks or recompute geometry.
+    Caller must hold the verified source/report snapshot in memory."""
+    t=time.perf_counter();d,dh=read(path);frames=report['frames']
+    require(report['applied'] is False and report['depth_report_sha256'] is None,'depth attachment requires unmodified base')
+    depth_binding(d,report['source_sha256'],report['association'],len(frames))
+    out=[]
+    for i,f in enumerate(frames):
+        require(f['frame']==i,'depth frame order')
+        surfaces={o['id']:o for o in f['measured_objects']}
+        require(len(surfaces)==len(f['measured_objects']),'duplicate measured surface')
+        out.append(dict(f,relative_depth_relations=depth_relations(d['frames'][i],i,f['raster_sha256'],surfaces)))
+    audit=dict(report['audit'],depth_pairs=sum(len(f['relative_depth_relations']) for f in out),depth_attachment_ms=(time.perf_counter()-t)*1000,depth_attachment_reused_surfaces=sum(len(f['measured_objects']) for f in out),depth_attachment_new_descriptor_computations=0)
+    return dict(report,frames=out,audit=audit,depth_report_sha256=dh)
+
 def run(bundle,masks,depth=None):
     t=time.perf_counter();p=Path(bundle);m,mh=read(p/'manifest.json');r,rh=read(masks)
     w,h=m['width'],m['height'];hashes=m['raster_sha256'];n=len(hashes)
@@ -44,7 +86,7 @@ def run(bundle,masks,depth=None):
     require(raw.stat().st_size==n*w*h*3,'raster length')
     d,dh=read(depth) if depth else (None,None)
     if d is not None:
-        require(d['applied'] is False and d['source_sha256']==m['source_sha256'] and d['association']==r['association'] and d['convention'].startswith('relative_inverse_depth_larger_nearer;') and len(d['frames'])==n,'depth binding')
+        depth_binding(d,m['source_sha256'],r['association'],n)
     cache=OrderedDict();out=[];audit=dict(descriptor_computations=0,descriptor_reuses=0,measured_surfaces=0,depth_pairs=0,unresolved_masks=0,new_detector_calls=0,new_segmentation_calls=0,new_depth_calls=0)
     with raw.open('rb') as f:
         for i in range(n):
@@ -78,24 +120,8 @@ def run(bundle,masks,depth=None):
                     a,c,aw,ch=o['bbox'];inter=max(0,min(x+bw,a+aw)-max(x,a))*max(0,min(y+bh,c+ch)-max(y,c));iou=inter/(bw*bh+aw*ch-inter)
                     if iou>=.1:hits.append(dict(id=id,bbox_iou=iou))
                 correlations.append(dict(rank=j+1,bbox=b,matches=sorted(hits,key=lambda v:(-v['bbox_iou'],v['id']))))
-            relations=[]
-            if d is not None:
-                dr=d['frames'][i];require(dr['frame']==i and dr['raster_sha256']==hashes[i],'depth raster')
-                objs={}
-                for o in dr['objects']:
-                    require(o['id'] not in objs,'duplicate depth identity');objs[o['id']]=o
-                    if o['id'] in surfaces:
-                        s=surfaces[o['id']];require(o['mask_sha256']==s['mask_sha256'] and o['measured_index']==s['measured_index'],'depth mask mismatch')
-                seen=set()
-                for e in dr['relations']:
-                    a,b=e['a'],e['b'];require(a<b and (a,b) not in seen,'depth pair contract');seen.add((a,b))
-                    if a not in surfaces or b not in surfaces or a not in objs or b not in objs:continue
-                    if e['state']!='separated_relative_depth' or e['nearer'] not in (a,b) or not digest(dr['map_sha256']):continue
-                    near=e['nearer'];far=b if near==a else a
-                    u,v=objs[near],objs[far]
-                    require(u['state']==v['state']=='relative_inverse_depth' and all(type(z) in (float,int) and math.isfinite(z) for z in (u['q10'],v['q90'],e['margin'])),'depth evidence')
-                    gap=u['q10']-v['q90'];require(gap>=.05-1e-12 and abs(gap-e['margin'])<=1e-9,'depth order mismatch')
-                    relations.append(dict(nearer=near,farther=far,margin=gap));audit['depth_pairs']+=1
+            relations=depth_relations(d['frames'][i],i,hashes[i],surfaces) if d is not None else []
+            audit['depth_pairs']+=len(relations)
             out.append(dict(frame=i,raster_sha256=hashes[i],original_ranked_regions=ranked,region_correlations=correlations,measured_objects=list(surfaces.values()),relative_depth_relations=relations,unassigned_pixel_fraction=float(1-owner.mean())))
     audit['elapsed_ms']=(time.perf_counter()-t)*1000
     return dict(source_sha256=m['source_sha256'],grid=[w,h],association=r['association'],manifest_sha256=mh,mask_report_sha256=rh,depth_report_sha256=dh,frames=out,audit=audit,applied=False,scope='measured composition descriptors, not subjective aesthetics or automatic reframing')
