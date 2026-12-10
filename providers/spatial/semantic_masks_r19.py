@@ -18,33 +18,48 @@ def raw_choice(row,allow_retry=True):
         if q is None:q=best(row['retry'],relaxed);reason='relaxed_single'
     return dict(q,accept_reason=reason) if q is not None else None
 
-def gather(rgb,selection,model,policy='lazy',max_prompts=8):
+def gather(rgb,selection,model,policy='lazy',max_prompts=8,decoder_batch=1):
     from learned_provider import torch_cpu
     from sam2.sam2_image_predictor import SAM2ImagePredictor
     if policy not in ('lazy','audit_all','raw_only'):raise ValueError('policy')
     h,w=rgb.shape[:2]
     if rgb.dtype!=np.uint8 or rgb.shape!=(h,w,3) or not 16<=min(h,w) or max(h,w)>192:raise ValueError('raster')
     if type(max_prompts)!=int or not 1<=max_prompts<=12:raise ValueError('prompt budget')
-    prompts=selection['regions'][:max_prompts];rows=[];stats=dict(image_embeddings=0,embedding_ms=0.,multi_ms=0.,retry_ms=0.,retry_calls=0,prompts=len(prompts))
+    if type(decoder_batch)!=int or not 1<=decoder_batch<=8:raise ValueError('decoder batch')
+    prompts=selection['regions'][:max_prompts];rows=[];stats=dict(image_embeddings=0,embedding_ms=0.,multi_ms=0.,retry_ms=0.,retry_calls=0,prompts=len(prompts),decoder_calls=0,decoder_batch=decoder_batch)
     if not prompts:return rows,stats
     for q in prompts:
         if not valid_box(q['bbox']):raise ValueError('prompt')
     torch=torch_cpu();p=SAM2ImagePredictor(model)
     with torch.inference_mode():
         t=time.perf_counter();p.set_image(np.array(rgb,copy=True,order='C'));stats.update(image_embeddings=1,embedding_ms=(time.perf_counter()-t)*1000)
-        for j,q in enumerate(prompts):
-            b=q['bbox'];x,y,bw,bh=b
-            box=np.array([x*w,y*h,min(w-1,(x+bw)*w),min(h-1,(y+bh)*h)],np.float32)
-            def ask(multi):
-                masks,scores,logits=p.predict(box=box,multimask_output=multi)
-                return [v for k,(m,s,l) in enumerate(zip(masks,scores,logits)) if (v:=describe(m,s,l,b,j,('multi' if multi else 'single')+str(k),(h,w))) is not None]
-            t=time.perf_counter();raw=ask(True);stats['multi_ms']+=(time.perf_counter()-t)*1000
-            row=dict(prompt=j,bbox=b,raw=raw,retry=[],retry_ms=0.)
-            need=(best(raw,strict) is None if policy=='audit_all' else raw_choice(row,False) is None)
-            if policy!='raw_only' and need:
-                t=time.perf_counter();row['retry']=ask(False);row['retry_ms']=(time.perf_counter()-t)*1000
-                stats['retry_ms']+=row['retry_ms'];stats['retry_calls']+=1
-            rows.append(row)
+        boxes=[]
+        for q in prompts:
+            x,y,bw,bh=q['bbox'];boxes.append([x*w,y*h,min(w-1,(x+bw)*w),min(h-1,(y+bh)*h)])
+        boxes=np.asarray(boxes,np.float32)
+        def ask(indices,multi):
+            t=time.perf_counter()
+            b=boxes[indices]
+            masks,scores,logits=p.predict(box=b[0] if len(indices)==1 else b,multimask_output=multi)
+            stats['decoder_calls']+=1
+            if len(indices)==1:masks,scores,logits=masks[None],scores[None],logits[None]
+            if masks.ndim!=4 or scores.ndim!=2 or logits.ndim!=4 or masks.shape[:2]!=scores.shape or logits.shape[:2]!=scores.shape or masks.shape[0]!=len(indices):raise ValueError('decoder batch shape')
+            out=[]
+            for i,j in enumerate(indices):
+                out.append([v for k,(m,s,l) in enumerate(zip(masks[i],scores[i],logits[i])) if (v:=describe(m,s,l,prompts[j]['bbox'],j,('multi' if multi else 'single')+str(k),(h,w))) is not None])
+            stats['multi_ms' if multi else 'retry_ms']+=(time.perf_counter()-t)*1000
+            return out
+        # Batch=1 preserves reference prompt order and lazy retry semantics.
+        for start in range(0,len(prompts),decoder_batch):
+            indices=list(range(start,min(start+decoder_batch,len(prompts))))
+            raw=ask(indices,True)
+            chunk=[dict(prompt=j,bbox=prompts[j]['bbox'],raw=q,retry=[],retry_ms=0.) for j,q in zip(indices,raw)]
+            need=[row for row in chunk if policy!='raw_only' and (best(row['raw'],strict) is None if policy=='audit_all' else raw_choice(row,False) is None)]
+            if need:
+                t=time.perf_counter();retries=ask([row['prompt'] for row in need],False);elapsed=(time.perf_counter()-t)*1000
+                stats['retry_calls']+=len(need)
+                for row,extra in zip(need,retries):row['retry']=extra;row['retry_ms']=elapsed/len(need)
+            rows.extend(chunk)
     return rows,stats
 
 def extent(q,det):
