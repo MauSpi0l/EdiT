@@ -4,7 +4,7 @@ Reuses combined recognition/masks and existing depth/projective adapters.
 """
 import argparse,hashlib,json,subprocess,sys,time,math
 from pathlib import Path
-from scene_composition_r1 import read,require,digest,run as correlate
+from scene_composition_r1 import read,require,digest,run as correlate,attach_depth
 from scene_composition_r3 import validate_intent,develop_prepared,geometry_rows,av_rows
 from focus_rank_r4 import compare
 
@@ -76,14 +76,14 @@ def run(bundle,intent,config,out,runner=checked_run):
         root=Path(dep['repo']).resolve();require(root.is_dir(),'depth repo')
         args=[sys.executable,ROOT/'tracking/scene_depth_r1.py','--exe',exe,'--bundle',b,'--mask-report',masks,'--repo',root,'--revision',dep['revision'],'--weights',resolve_file(dep['weights']),'--sha',dep['sha'],'--input-size',350,'--temporal','--cuts',*intent['cuts']]
     depth=dispatch('depth',args,'depth' in demanded,has_surface)
-    if depth is not None and depth!=imports.get('depth'):r=correlate(b,masks,depth)
+    if depth is not None and depth!=imports.get('depth'):r=attach_depth(r,depth)
     g=config['geometry'];args=[]
     if 'geometry' not in imports and 'geometry' in demanded and has_surface and 'geometry' in authorized and used<budget:
         exact_config(g,('track','anchor','corners'))
         require(type(g['track'])==int and g['track']>0 and type(g['anchor'])==int and 0<=g['anchor']<n and len(g['corners'])==8 and all(type(x) in (int,float) and math.isfinite(x) for x in g['corners']),'geometry anchor')
         args=[sys.executable,ROOT/'tracking/scene_projective_r3.py','--bundle',b,'--mask-report',masks,'--track',g['track'],'--anchor',g['anchor'],'--corners',*g['corners'],'--cuts',*intent['cuts']]
     geo=dispatch('geometry',args,'geometry' in demanded,has_surface)
-    if geo is not None:geometry_rows(read(geo)[0],r)
+    if geo is not None:geometry_rows(read(geo)[0],r,intent['cuts'])
     av=resolve_file(config['av']) if config['av'] else None
     if av:av_rows(read(av)[0],r)
     require(bundle_contract(b)[1]==mh and filehash(masks)==mh_mask and filehash(exe)==exe_hash and all(filehash(v)==input_hashes[k] for k,v in imports.items()),'source or imported evidence changed')
