@@ -157,3 +157,16 @@ impl Session{
 }
 impl Drop for Session{fn drop(&mut self){self.cancel.store(true,Ordering::Release);let _=self.child.kill();let _=self.child.wait();drop(self.tx.take());if let Some(t)=self.thread.take(){if t.is_finished(){let _=t.join();}}}}
 #[cfg(test)]mod tests{use super::*;#[test]fn wire_and_budget(){assert_eq!(slots(3840,2160),2);assert_eq!(slots(1920,1080),8);assert_eq!(slots(320,180),16);let h=header(b"TILE",27,16).unwrap();assert_eq!(&h[..4],b"TILE");assert_eq!(u32::from_le_bytes(h[4..8].try_into().unwrap()),16);assert_eq!(u64::from_le_bytes(h[8..].try_into().unwrap()),27);assert!(response(&mut &b"DONE\x1b\0\0\0\0\0\0\0"[..],b"DONE",Some(28)).is_err());}}
+
+#[cfg(test)]mod native_timeline_tests{
+ use super::*;
+ fn index()->douno_media_io::vfr::Index{douno_media_io::vfr::Index{version:1,source:String::new(),width:8,height:6,num:1,den:30000,pts:vec![0,1001,3003,4004],key_ordinals:vec![0,2],end:5005,rgb_hash:String::new(),transfer:"smpte2084".into(),primaries:"bt2020".into(),matrix:"bt2020nc".into(),range:"tv".into()}}
+ #[test]fn independent_vfr_index_rounding(){
+  let mut i=index();assert_eq!(native_index(&i).unwrap(),[0,333667,1001000,1334667]);i.key_ordinals=vec![2];assert!(native_index(&i).is_none());i.key_ordinals=vec![0];i.pts[0]=-1;assert!(native_index(&i).is_none());
+ }
+ #[test]fn native_timeline_packet_and_receipt(){
+  let p=native_open_packet(1,10,Path::new("media.mp4"),Path::new("index.txt")).unwrap();assert_eq!(&p[..4],&1u32.to_le_bytes());assert_eq!(&p[4..8],&10u32.to_le_bytes());
+  let mut b=b"NRDY".to_vec();for x in [17u64,333667,64*1024,2]{b.extend(x.to_le_bytes())}for x in [0u32,64,940,3,512,512,512,512]{b.extend(x.to_le_bytes())}
+  assert_eq!(native_receipt(&mut b.as_slice(),17,333666,10,2).unwrap(),65536);assert!(native_receipt(&mut b.as_slice(),18,333666,10,2).is_err());assert!(native_receipt(&mut b.as_slice(),17,333665,10,2).is_err());assert!(native_receipt(&mut b.as_slice(),17,333666,10,1).is_err());b[36]=1;assert!(native_receipt(&mut b.as_slice(),17,333666,10,2).is_err());
+ }
+}
