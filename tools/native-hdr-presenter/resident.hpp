@@ -75,7 +75,7 @@ class ResidentGpu {
   check(dev->CreateRenderTargetView(slots[i].tex.Get(),nullptr,&slots[i].rtv),"resident PQ RTV");
  }
 public:
- ResidentGpu(ID3D11Device* d,ID3D11DeviceContext* c,UINT width,UINT height,UINT count):dev(d),ctx(c),w(width),h(height),cap(std::min(w,2048u)*std::min(h,2048u)),slots(count){
+ ResidentGpu(ID3D11Device* d,ID3D11DeviceContext* c,UINT width,UINT height,UINT count):dev(d),ctx(c),w(width),h(height),cap(std::min(w,512u)*std::min(h,512u)),slots(count){
   require(count>=1&&count<=16&&uint64_t(w)*h*4*count<=64ull*1024*1024,"resident texture budget");
   require(dev->GetFeatureLevel()>=D3D_FEATURE_LEVEL_11_0,"resident requires feature level 11");
   auto a=compile("cs","cs_5_0"),b=compile("vs","vs_5_0"),z=compile("ps","ps_5_0");
@@ -99,7 +99,7 @@ public:
   ensure_slot(i);slot=i;frame=id;slots[i].valid=false;nextX=nextY=rowHeight=0;building=true;p.knee=knee;p.peak=peak;
  }
  void begin_tile(UINT x,UINT y,UINT tw,UINT th){
-  require(building&&!tile&&x==nextX&&y==nextY&&tw&&th&&tw<=2048&&th<=2048&&tw<=w-x&&th<=h-y&&uint64_t(tw)*th<=cap,"resident tile geometry/order");
+  require(building&&!tile&&x==nextX&&y==nextY&&tw&&th&&tw<=512&&th<=512&&tw<=w-x&&th<=h-y&&uint64_t(tw)*th<=cap,"resident tile geometry/order");
   if(x==0)rowHeight=th;else require(th==rowHeight,"resident tile row mismatch");
   p.w=tw;p.h=th;p.x=x;p.y=y;layers=0;tile=true;dispatch(0);
  }
