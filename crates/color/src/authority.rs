@@ -46,6 +46,15 @@ enum Kernel{Legacy(Transfer),Managed(ColorBridge)}
 /// premultiplication. Grade/composition/display are separate consumers of Vector.
 pub struct Sandwich{signal:Signal,kernel:Kernel,units:Units,gamut:crate::craft_full::Gamut,managed_hdr:bool}
 impl Sandwich{
+ /// Explicit camera-log adapter for decoded RGB only. The caller must supply
+ /// the camera gamut/curve and actual raster range; never infer from a generic
+ /// BT.709 container tag. Native source admission remains a separate gate.
+ pub fn camera_log_rgb(space:ColorSpace,bits:u8,range:Range)->Result<Self>{
+  if !space.is_log()||!matches!(bits,10|12|16){return Err("Explicit high-depth camera log space required".into())}
+  let signal=Signal{matrix:Matrix::Rgb,range,layout:Layout::Rgb,bits,alpha:Alpha::Opaque,intent:Intent::Managed(space),chroma:None,peak_nits:None,route:Route::NativeHighDepth};
+  let pipe=ColorPipeline{working:crate::craft_full::WorkingSpace::Rec2100Pq,auto_tone_map:false,..ColorPipeline::REC709};
+  Self::prepare(signal,pipe,ColorSpace::Rec2100Pq,203.)
+ }
  pub fn prepare(signal:Signal,pipe:ColorPipeline,target:ColorSpace,reference_white_nits:f32)->Result<Self>{
   signal.validate()?;
   if !reference_white_nits.is_finite()||!(80.0..=300.).contains(&reference_white_nits){return Err("Invalid reference white".into())}
@@ -129,4 +138,21 @@ impl Sandwich{
 }
 #[cfg(test)]mod planar_tests{use super::*;
  #[test]fn odd_geometry_and_stride(){let s=Signal{matrix:Matrix::Bt709,range:Range::Limited,layout:Layout::Yuv420,bits:10,alpha:Alpha::Opaque,intent:Intent::Legacy709Scene,chroma:Some(Chroma::Center),peak_nits:None,route:Route::NativeHighDepth};let t=Sandwich::prepare(s,ColorPipeline::REC709,ColorSpace::Rec709,203.).unwrap();let black=t.ycbcr([64,512,512],1.).unwrap();let mut out=[black;9];let y=[64,940,64,65535,940,64,940,65535,64,940,64];let c=[512,512,65535,512,512];t.planar(Planar{width:3,height:3,y:Plane{data:&y,stride:4},cb:Plane{data:&c,stride:3},cr:Plane{data:&c,stride:3}},&mut out).unwrap();assert_eq!(out[0],black);assert!((out[1].rgb[0]-1.).abs()<1e-6);assert_eq!(out[8],black);let old=out;let bad=[1024;4];assert!(t.planar(Planar{width:3,height:3,y:Plane{data:&y,stride:4},cb:Plane{data:&bad,stride:2},cr:Plane{data:&c,stride:3}},&mut out).is_err());assert_eq!(out,old);}
+}
+
+#[cfg(test)]mod camera_log_tests{
+ use super::*;
+ #[test]fn explicit_log_spaces_are_finite_and_monotonic(){
+  let mut count=0;
+  for space in ColorSpace::ALL.into_iter().filter(|s|s.is_log()){
+   count+=1;
+   let t=Sandwich::camera_log_rgb(space,10,Range::Full).unwrap();
+   let a=t.rgb([0.4;3],1.).unwrap();let b=t.rgb([0.6;3],1.).unwrap();
+   assert_eq!(a.units,Units::Absolute10000Nits);
+   assert!(a.rgb.iter().zip(b.rgb).all(|(x,y)|x.is_finite()&&y.is_finite()&&*x<y),"{:?}",space);
+  }
+  assert_eq!(count,12);
+  assert!(Sandwich::camera_log_rgb(ColorSpace::Rec709,10,Range::Full).is_err());
+  assert!(Sandwich::camera_log_rgb(ColorSpace::AppleLog,8,Range::Full).is_err());
+ }
 }
