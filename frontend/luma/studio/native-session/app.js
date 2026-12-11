@@ -752,7 +752,7 @@ $('spatialCanvas').onpointermove=e=>{if(!spatialStroke||spatialStroke.pointer!==
 $('spatialCanvas').onpointerup=$('spatialCanvas').onpointercancel=()=>{spatialStroke=null};
 $('spatialClear').onclick=()=>{if(spatialBound()){spatialRemember();spatialSession.trimap.fill(0);spatialInvalidate();drawSpatial()}};
 $('spatialUndo').onclick=()=>{if(spatialBound()&&spatialSession.history.length){spatialSession.trimap=spatialSession.history.pop();spatialInvalidate();drawSpatial()}};
-for(const id of ['spatialSpan','spatialCount','spatialInvert'])$(id).oninput=()=>{if(spatialBound())spatialInvalidate();else invalidate()};
+for(const id of ['spatialSpan','spatialCount','spatialInvert','spatialTrackId','spatialTrackAlpha'])$(id).oninput=()=>{if(spatialBound())spatialInvalidate();else invalidate()};
 for(const id of ['spatialIntent','spatialStrength','spatialHue'])$(id).oninput=invalidate;
 $('spatialAnalyze').onclick=()=>work(async()=>{
  if(!spatialBound())throw Error('Carga primero el fotograma original');const s=spatialSession,span=$('spatialSpan').value,hold=span==='hold',count=span==='track'?integer('spatialCount'):1;
@@ -769,6 +769,14 @@ $('spatialImport').onchange=()=>work(async()=>{
  const v=await rpc({method:'spatial_import',revision:s.rev,document_sha256:s.digest,id:s.id,local:s.local,report,hold:$('spatialSpan').value==='hold',invert:$('spatialInvert').checked});
  if(epoch!==formEpoch||!spatialBound()||s!==spatialSession||v.id!==s.id||v.source_sha256!==s.source||v.revision!==s.rev||v.document_sha256!==s.digest||v.frame_local!==s.local)throw Error('Informe no corresponde a la fuente');
  acceptSpatial(v.selection,'Máscara raster revisada, validada contra evidencia original. '+v.scope);$('spatialImport').value=''
+});
+$('spatialTrackImport').onchange=()=>work(async()=>{
+ if(!spatialBound())throw Error('Carga primero el clip original');const s=spatialSession,f=$('spatialTrackImport').files[0];if(!f)return;if(f.size>2*1024*1024)throw Error('Informe temporal supera límite de Studio');
+ const track=integer('spatialTrackId');if(!track)throw Error('Selecciona una identidad de objeto');
+ invalidate();const epoch=formEpoch,report=JSON.parse(await f.text());if(epoch!==formEpoch||!spatialBound())throw Error('Informe obsoleto');
+ const v=await rpc({method:'spatial_import_track',revision:s.rev,document_sha256:s.digest,id:s.id,track,report,alpha:$('spatialTrackAlpha').checked,invert:$('spatialInvert').checked});
+ if(epoch!==formEpoch||!spatialBound()||s!==spatialSession||v.id!==s.id||v.source_sha256!==s.source||v.revision!==s.rev||v.document_sha256!==s.digest||v.track_id!==track)throw Error('Seguimiento obsoleto');
+ acceptSpatial(v.selection,'Identidad '+track+' · '+v.selection.masks.length+' máscaras verificadas. '+v.scope);$('spatialTrackImport').value=''
 });
 function makeSpatialGrade(selection,intent,strength,hue){
  if(!Number.isInteger(strength)||strength<0||strength>100||!Number.isInteger(hue)||hue<-180||hue>180)throw Error('Intensidad o matiz inválido');
