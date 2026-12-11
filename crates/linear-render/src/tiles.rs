@@ -94,13 +94,30 @@ pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style
 
 /// A native GPU consumer takes already transformed premultiplied FP32 tiles.
 /// No frame readback or packing occurs in the compositor on this route.
+/// Candidate uses the already verified timeline source/index, not an inferred CFR clock.
+pub struct NativeCandidate<'a>{pub clip_id:u64,pub path:&'a std::path::Path,pub sha:&'a str,pub index:&'a douno_media_io::vfr::Index,pub bits:u8,pub signal:u32,pub full:bool}
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct NativeLayer{pub clip_id:u64,pub ordinal:usize,pub params:[f32;14]}
+impl NativeLayer{
+ pub(crate) fn from_layer(clip_id:u64,ordinal:usize,l:&Layer,frame:u64)->Option<Self>{
+  use crate::compositor::{animated,Shape,Blend};
+  if l.color_program.is_some()||l.projective.is_some()||l.chroma.is_some()||l.roto.is_some()||l.raster_mask.is_some()||l.temporal_mask.is_some()||l.contour_mask.is_some()||l.graph.is_some()||!l.color_layers.is_empty()||l.brightness!=0.||l.saturation!=1.||!matches!(l.blend,Blend::Normal){return None}
+  let mut mask=[0.,0.,0.,1.,1.,0.,0.];
+  if let Some(m)=&l.mask{let center=crate::tracking::center(&l.mask_keys,frame,m.center);mask=[match m.shape{Shape::Rectangle=>1.,Shape::Ellipse=>2.},center[0],center[1],m.size[0],m.size[1],m.feather,if m.invert{1.}else{0.}];}
+  let params=[animated(&l.zoom_keys,frame,l.zoom),animated(&l.x_keys,frame,l.position[0]),animated(&l.y_keys,frame,l.position[1]),animated(&l.rotation_keys,frame,l.rotation_deg).to_radians(),animated(&l.opacity_keys,frame,l.opacity),2f32.powf(l.exposure_ev),if l.flip{1.}else{0.},mask[0],mask[1],mask[2],mask[3],mask[4],mask[5],mask[6]];
+  params.iter().all(|v|v.is_finite()).then_some(Self{clip_id,ordinal,params})
+ }
+}
 pub trait HdrSurfaceSink{
+ /// Default sink keeps exact existing CPU layer semantics.
+ fn prepare_native(&mut self,_source:&NativeCandidate<'_>,_layer:&NativeLayer)->Result<bool>{Ok(false)}
+ fn native_layer(&mut self,_layer:&NativeLayer)->Result<()>{Err("native layer not supported by sink".into())}
  fn begin_tile(&mut self,r:Region)->Result<()>;
  fn layer(&mut self,pixels:&[crate::compositor::Pixel])->Result<()>;
  fn end_tile(&mut self)->Result<()>;
 }
-pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,bands:&[HdrBand<'_>],transform:Option<&crate::hdr_pipeline::BrowserTransform>,hlg:&[bool],workspace:&mut HdrWorkspace,sink:&mut dyn HdrSurfaceSink,cancel:&dyn Fn()->bool)->Result<()>{
- if hlg.len()!=inputs.len()||bands.iter().any(|b|b.position>inputs.len()||b.rgba.len()!=w*h*4)||bands.windows(2).any(|b|b[0].position>b[1].position)||!bands.is_empty()&&transform.is_none(){return Err("HDR source/band identity mismatch".into())}
+pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,bands:&[HdrBand<'_>],transform:Option<&crate::hdr_pipeline::BrowserTransform>,hlg:&[bool],workspace:&mut HdrWorkspace,sink:&mut dyn HdrSurfaceSink,native:&[Option<NativeLayer>],cancel:&dyn Fn()->bool)->Result<()>{
+ if native.len()!=inputs.len()||hlg.len()!=inputs.len()||bands.iter().any(|b|b.position>inputs.len()||b.rgba.len()!=w*h*4)||bands.windows(2).any(|b|b[0].position>b[1].position)||!bands.is_empty()&&transform.is_none(){return Err("HDR source/band identity mismatch".into())}
  let source=&mut workspace.canvas;let motion=style.motion.prepare(frame);
  for r in regions(w,h,t,0){
   if cancel(){return Err("HDR surface cancelled".into())}
@@ -114,6 +131,7 @@ pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],sty
     if source.pixels.iter().any(|p|p.a>0.){sink.layer(&source.pixels)?;}bi+=1;
    }
    let Some(i)=inputs.get(pos)else{continue};
+   if let Some(n)=&native[pos]{sink.native_layer(n)?;continue}
    source.reset_region(w,h,r.ox,r.oy,r.tw,r.th);source.pixels.fill(Default::default());
    if hlg[pos]{source.layer_group_transform(image(i),i.layer,i.local_frame,i.group,crate::hdr_pipeline::hlg_display)}else{source.layer_group(image(i),i.layer,i.local_frame,i.group)}
    if source.pixels.iter().any(|p|p.a>0.){sink.layer(&source.pixels)?;}
@@ -140,9 +158,18 @@ pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],sty
   let raw=vec![255u8;w*h*8];let tab=crate::hdr_pipeline::tables(&cfg).0;let layer=Layer{opacity:0.5,..Default::default()};
   let input=Input{image:Image{raw:&raw,width:w,height:h,transfer:&tab},layer:&layer,local_frame:0,group:&[]};
   let mut ws=HdrWorkspace::new(w,h,t,false).unwrap();let mut reference=Reference{w,out:vec![0;w*h*4],r:None,p:vec![]};let mut packed=vec![];
-  stream_hdr_surface(w,h,t,&[input],&style,18,&cfg,&[],None,&[false],&mut ws,&mut reference,&||false).unwrap();
+  stream_hdr_surface(w,h,t,&[input],&style,18,&cfg,&[],None,&[false],&mut ws,&mut reference,&[None],&||false).unwrap();
   let input=Input{image:Image{raw:&raw,width:w,height:h,transfer:&tab},layer:&layer,local_frame:0,group:&[]};
   render_hdr_bands(w,h,t,&[input],&style,18,&cfg,false,false,true,&[],None,&[false],&mut Backend::cpu(),&mut ws,&mut packed,&||false).unwrap();
   assert_eq!(reference.out,packed);
+ }
+}
+
+#[cfg(test)]mod native_layer_tests{
+ use super::*;
+ #[test]fn native_geometry_and_effect_admission(){
+  let l=Layer{opacity:0.5,zoom:2.,position:[0.25,-0.25],rotation_deg:90.,flip:true,exposure_ev:1.,mask:Some(crate::compositor::Mask{shape:crate::compositor::Shape::Ellipse,center:[0.5,0.5],size:[1.,1.],feather:0.2,invert:true}),..Default::default()};
+  let n=NativeLayer::from_layer(7,11,&l,0).unwrap();assert_eq!(n.clip_id,7);assert_eq!(n.ordinal,11);assert_eq!(n.params[0],2.);assert_eq!(n.params[4],0.5);assert_eq!(n.params[5],2.);assert_eq!(n.params[7],2.);assert_eq!(n.params[13],1.);
+  let l=Layer{blend:crate::compositor::Blend::Multiply,..l};assert!(NativeLayer::from_layer(7,11,&l,0).is_none());
  }
 }
