@@ -57,7 +57,7 @@ impl Source {
   }
   let mut audio_aligned=!a.map.has_audio;if let Some(audio)=ss.iter().find(|s|s["codec_type"]=="audio"){audio_aligned=audio_origin_matches(&index,audio);}
   let raster=match hdr_signal{Some(crate::hdr_pipeline::Signal::Sdr709)=>douno_color::authority::RasterDomain::Linear2020Relative,Some(crate::hdr_pipeline::Signal::Pq2020)=>douno_color::authority::RasterDomain::Pq2020,Some(crate::hdr_pipeline::Signal::Hlg2020)=>douno_color::authority::RasterDomain::Hlg2020,None=>douno_color::authority::RasterDomain::legacy(transfer)};
-  let tags=serde_json::json!({"primaries":v["color_primaries"],"matrix":v["color_space"],"transfer":v["color_transfer"],"range":v["color_range"],"pixel_format":v["pix_fmt"],"bits_per_raw_sample":v["bits_per_raw_sample"],"chroma_location":v["chroma_location"],"side_data":v["side_data_list"]});
+  let tags=serde_json::json!({"primaries":v["color_primaries"],"matrix":v["color_space"],"transfer":v["color_transfer"],"range":v["color_range"],"pixel_format":v["pix_fmt"],"codec_name":v["codec_name"],"sample_aspect_ratio":v["sample_aspect_ratio"],"field_order":v["field_order"],"bits_per_raw_sample":v["bits_per_raw_sample"],"chroma_location":v["chroma_location"],"side_data":v["side_data_list"]});
   let color_authority=ColorReceipt::new(&a.id,tags,raster,"external_rgba64",assume);
   Ok(Self{path:a.path.clone(),index,w:sw as usize,h:sh as usize,original_w:w as usize,original_h:h as usize,transfer,color_authority,audio_aligned,hash:a.id.clone(),allow_seek:preview_side.is_some(),hdr_signal,hdr_filter,provider:Kind::External,d3d11:false,hardware_eligible:!hdr&&v["codec_name"]=="h264"&&v["pix_fmt"]=="yuv420p"&&primaries_direct(&v),hevc_eligible:!hdr&&v["codec_name"]=="hevc"&&v["pix_fmt"]=="yuv420p"&&primaries_direct(&v)})
  }
