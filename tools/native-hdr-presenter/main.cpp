@@ -59,6 +59,7 @@ static bool primary_hdr(){
 }
 static uint32_t le32(const unsigned char* p){return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
 #include "resident.hpp"
+#include "physical_trace.hpp"
 int main(int argc,char** argv){try{
  if(argc==2&&std::strcmp(argv[1],"--resident-self-test")==0)return resident_self_test();
  if(argc==2&&std::strcmp(argv[1],"--probe")==0)return primary_hdr()?0:3;
@@ -87,6 +88,7 @@ int main(int argc,char** argv){try{
  ShowWindow(hwnd,SW_SHOWNOACTIVATE);pump();
  hdr_output(swap.Get(),factory.Get());check(swap->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),"SetColorSpace1");
  const DWORD size=static_cast<DWORD>(w*h*4);std::vector<unsigned char> bytes;std::unique_ptr<ResidentGpu> gpu;bool building=false;uint64_t active=0;
+ PhysicalTrace trace;uint64_t dispatches=0;
  ack("OKAY");
  while(running){
   unsigned char header[16];if(!read_exact(header,16))break;
@@ -100,10 +102,10 @@ int main(int argc,char** argv){try{
   }
   if(is("TILE")||is("LAYR")||is("SOLI")||is("TEND")||is("GEND")){
    require(gpu&&building&&active==id,"resident build identity");
-   if(is("TILE")){payload(16);gpu->begin_tile(le32(bytes.data()),le32(bytes.data()+4),le32(bytes.data()+8),le32(bytes.data()+12));}
-   else if(is("LAYR")){payload(gpu->layer_bytes());gpu->layer(bytes.data(),len);}
-   else if(is("SOLI")){payload(16);float rgba[4];for(UINT i=0;i<4;i++)rgba[i]=read_f32(bytes.data()+4*i);gpu->solid(rgba);}
-   else if(is("TEND")){payload(0);gpu->end_tile();}
+   if(is("TILE")){payload(16);gpu->begin_tile(le32(bytes.data()),le32(bytes.data()+4),le32(bytes.data()+8),le32(bytes.data()+12));++dispatches;}
+   else if(is("LAYR")){payload(gpu->layer_bytes());gpu->layer(bytes.data(),len);++dispatches;}
+   else if(is("SOLI")){payload(16);float rgba[4];for(UINT i=0;i<4;i++)rgba[i]=read_f32(bytes.data()+4*i);gpu->solid(rgba);++dispatches;}
+   else if(is("TEND")){payload(0);gpu->end_tile();++dispatches;}
    else{payload(0);gpu->finish();building=false;ack("RDY8");send_exact(header+8,8);}
    continue;
   }
@@ -116,7 +118,11 @@ int main(int argc,char** argv){try{
   ComPtr<ID3D11Texture2D> buffer;check(swap->GetBuffer(0,IID_PPV_ARGS(&buffer)),"back buffer");
   if(resident)context->CopyResource(buffer.Get(),resident);else context->UpdateSubresource(buffer.Get(),0,nullptr,bytes.data(),static_cast<UINT>(w*4),0);
   buffer.Reset();
-  const HRESULT presented=swap->Present(1,0);require(presented==S_OK,"Present failed or occluded");
+  const int64_t before=trace.enabled()?PhysicalTrace::now():0;
+  const HRESULT presented=swap->Present(1,0);
+  const int64_t after=trace.enabled()?PhysicalTrace::now():0;
+  require(presented==S_OK,"Present failed or occluded");
+  trace.record(id,before,after,swap.Get(),ad,resident!=nullptr,dispatches);
   ack("DONE");send_exact(header+8,8);
  }
  CloseHandle(waitable);return 0;
