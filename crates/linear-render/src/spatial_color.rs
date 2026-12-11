@@ -69,3 +69,24 @@ pub fn propose(rgb:&[Vec<u8>],w:usize,h:usize,start:u64,trimap:Vec<u8>,hold:bool
  #[test]fn loss_abstains(){let(a,t)=seed();let p=propose(&[a,vec![0;24*24*3]],24,24,0,t,false,true).unwrap();assert_eq!(p.stopped_at,Some(1));assert!(p.selection.at(1).is_none());}
  #[test]fn invalid_seed(){let(a,_)=seed();assert!(propose(&[a],24,24,0,vec![128;24*24],false,false).is_err())}
 }
+
+#[cfg(test)]mod color_contract{
+ use super::*;use crate::color_program::{VisualGrade,GradeNode,Program};
+ fn compiled(invert:bool)->crate::color_program::Compiled{
+  let m=from_alpha16(3,3,&[0,0,0,0,32768,65535,0,0,0]).unwrap();
+  let g=VisualGrade{exposure_milli_ev:600,spatial:Some(Selection{start_frame:1,hold:false,invert,masks:vec![m]}),..Default::default()};
+  Program::Sdr{nodes:vec![GradeNode::Visual{input:0,grade:Box::new(g)}],output:1,lut_cube:None}.compile(3).unwrap()
+ }
+ #[test]fn color_only_exact_exclusion_and_fractional_alpha(){
+  let x=[0.15,0.23,0.32];let p=compiled(false);let a=p.prepare(1);let full=a.apply(x,5./6.,0.5);let half=a.apply(x,0.5,0.5);
+  assert_ne!(full,x);assert_eq!(a.apply(x,1./6.,1./6.),x);
+  for i in 0..3{assert!((half[i]-(x[i]+(full[i]-x[i])*32768./65535.)).abs()<1e-6)}
+  for f in [0,2]{assert_eq!(p.prepare(f).apply(x,0.5,0.5),x)}
+  let inv=compiled(true);assert_eq!(inv.prepare(1).apply(x,5./6.,0.5),x);assert_ne!(inv.prepare(1).apply(x,1./6.,1./6.),x);
+  assert_eq!(inv.prepare(2).apply(x,0.5,0.5),x);
+ }
+ #[test]fn serialization_and_range(){
+  let m=from_alpha16(3,3,&[0,0,0,0,65535,0,0,0,0]).unwrap();let s=Selection{start_frame:2,hold:false,invert:false,masks:vec![m]};
+  let g=VisualGrade{spatial:Some(s),..Default::default()};let loaded:VisualGrade=serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();assert_eq!(g,loaded);assert!(loaded.compile(2).is_err());assert!(loaded.compile(3).is_ok());
+ }
+}
