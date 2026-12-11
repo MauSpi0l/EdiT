@@ -95,7 +95,10 @@ def align_audio(folder,reference,displayed):
         cross=np.fft.irfft(np.fft.rfft(x,size)*np.fft.rfft(y[::-1],size),size)[m-1:len(x)]
         sums=np.concatenate(([0.],np.cumsum(x)));sq=np.concatenate(([0.],np.cumsum(x*x)))
         var=np.maximum(1e-30,sq[m:]-sq[:-m]-(sums[m:]-sums[:-m])**2/m)
-        scores=cross/(norm*np.sqrt(var));i=int(np.argmax(scores));best=float(scores[i])
+        require(np.all(np.isfinite(x)) and np.max(var)>1e-20,"invalid or silent capture search")
+        good=var>max(1e-20,float(np.max(var))*1e-8)
+        scores=np.full(len(cross),-1.);scores[good]=cross[good]/(norm*np.sqrt(var[good]));i=int(np.argmax(scores));best=float(scores[i])
+        require(best<=1.001,"numerically invalid correlation")
         mask=np.abs(np.arange(len(scores))-i)>rate*.002
         runner=float(np.max(scores[mask])) if np.any(mask) else -1
         require(best>=.55 and best-runner>=.15,"ambiguous or weak audio correlation")
