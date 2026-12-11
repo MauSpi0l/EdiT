@@ -30,7 +30,7 @@
 <div id="creativeSliders"></div>
 <label><input id="creativeAdaptive" type="checkbox" checked> Adaptar intensidad según las muestras</label>
 <label>Color protegido<input id="creativeColor" type="color" value="#3366cc"></label><button id="creativeProtect" class="button">Añadir a paleta</button><div id="creativePalette"></div>
-<div class="color-actions"><button class="primary" id="creativeApply">Probar look</button><button class="button" id="creativeSave">Guardar perfil</button></div>
+<div class="color-actions"><button class="primary" id="creativeApply">Probar look</button><button class="button" id="creativeBatch">Probar en clips seleccionados</button><button class="button" id="creativeSave">Guardar perfil</button></div>
 <label>Recuperar perfil<input id="creativeImport" type="file" accept=".json,application/json"></label>
 <pre id="creativeReport" aria-live="polite"></pre><p>Perfil portátil, editable y no destructivo. Una prueba nueva reemplaza el borrador creativo anterior mientras no lo hayas modificado manualmente.</p></details>
 <details><summary>Comparación multicámara · medios originales</summary><label>Cámara / toma de referencia<select id="creativeReference"></select></label><button id="creativeCompare" class="button">Comparar dos tomas</button><div class="creative-pair"><div><small>Clip seleccionado</small><canvas id="creativeLeft" width="192" height="108"></canvas></div><div><small>Referencia</small><canvas id="creativeRight" width="192" height="108"></canvas></div></div><pre id="creativeMatchReport"></pre><p>Muestras aisladas sin calificación ni sincronización temporal. Usa el modo Inteligente para proponer balance de referencia.</p></details>
