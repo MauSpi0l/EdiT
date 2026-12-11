@@ -735,6 +735,13 @@ pub(crate) fn audit_color_delivery(j:&Path,path:&Path,rev:u64,digest:&str,sha:&s
  Ok(json!({"revision":rev,"document_sha256":digest,"delivery_sha256":sha,"signal":"Rec.709 limited","frames":rows,"scope":"decoded lossy file vs full-resolution committed compositor, 16x9 regional means; no physical display or universal acceptance threshold"}))
 }
 
+pub(crate) fn spatial_propagate(j:&Path,rev:u64,digest:&str,id:&str,local:u64,count:u32,seed_sha256:&str,mask:&linear::raster_mask::RasterMask,invert:bool,r:&Runner)->Result<Value>{
+ let(sha,w,h,rgb,opens)=spatial_window(j,rev,digest,id,local,count,r)?;
+ if spatial_hash(&rgb[0])!=seed_sha256{return Err(err("Reviewed seed source changed"))}
+ let proposal=linear::spatial_color::propagate_reviewed(&rgb,w,h,local,mask,invert)?;
+ let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest{return Err(err("Tracking revision changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"seed_sha256":seed_sha256,"frame_local":local,"proposal":proposal,"decoder_opens":opens,"scope":"explicit reviewed alpha seed, bounded native geometric propagation; semantic identity not inferred"}))
+}
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
 pub(crate) fn color_preview_visual(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,true)}
 fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,images:bool)->Result<Value>{
