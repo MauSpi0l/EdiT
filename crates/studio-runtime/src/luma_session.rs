@@ -87,13 +87,16 @@ fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut sup
  Rpc::HdrPrepare{revision,document_sha256,start,count,mix}=>{
   if batch.provider()!="original"{return Err(err("HDR requires original sources"))}
   if let Some(mix)=mix{
+   let(total,doc)=luma_preview::verified_state(j,revision,&document_sha256)?;
+   let clock=timebase::Clock::new(doc.sequence.profile.fps)?;let(w,h)=(doc.sequence.profile.width as usize,doc.sequence.profile.height as usize);
    let (video,pcm)=std::thread::scope(|scope|{
-    let lane=scope.spawn(||audio.hdr_pcm(j,revision,&document_sha256,start,count,mix));
-    let video=hdr.prepare(j,revision,&document_sha256,start,count);
+    let lane=scope.spawn(||audio.hdr_pcm_verified(j,revision,&document_sha256,start,count,mix,total,clock));
+    let video=hdr.prepare_verified(j,revision,&document_sha256,start,count,total,w,h);
     let pcm=lane.join().map_err(|_|err("HDR audio lane panicked")).and_then(|r|r);
     (video,pcm)
    });
    if let Err(e)=video{hdr.clear();return Err(e)}let pcm=match pcm{Ok(v)=>v,Err(e)=>{hdr.clear();return Err(e)}};
+   match luma_preview::verified(j,revision,&document_sha256){Ok(n) if n==total=>{},_=>{hdr.clear();audio.clear();return Err(err("HDR A/V publication identity changed"))}}
    return Ok((pcm,"application/octet-stream",false))
   }
   hdr.prepare(j,revision,&document_sha256,start,count)?
