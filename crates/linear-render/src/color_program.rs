@@ -26,6 +26,7 @@ fn keys(k:&[KeyValue],frames:u64,lo:i32,hi:i32,scale:f32)->Result<Vec<Key>>{
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(default,deny_unknown_fields)]
 pub struct VisualGrade{
+ #[serde(skip_serializing_if="is_false")]pub calibration_origin:bool,
  #[serde(skip_serializing_if="Vec::is_empty")]pub warper:Vec<crate::pro_color::WarpPoint>,
  #[serde(skip_serializing_if="Option::is_none")]pub spatial:Option<crate::spatial_color::Selection>,
  #[serde(skip_serializing_if="Vec::is_empty")]pub protected_colors:Vec<PaletteColor>,
@@ -40,7 +41,7 @@ pub struct VisualGrade{
 }
 fn is_false(v:&bool)->bool{!*v}
 impl Default for VisualGrade{fn default()->Self{Self{
- warper:vec![],spatial:None,protected_colors:vec![],auto_origin:false,primaries:VisualPrimaries::default(),exposure_milli_ev:0,saturation_ppm:1000000,contrast_ppm:1000000,vibrance_ppm:0,black_lift_ppm:0,shoulder_ppm:0,warm_protection_ppm:0,
+ calibration_origin:false,warper:vec![],spatial:None,protected_colors:vec![],auto_origin:false,primaries:VisualPrimaries::default(),exposure_milli_ev:0,saturation_ppm:1000000,contrast_ppm:1000000,vibrance_ppm:0,black_lift_ppm:0,shoulder_ppm:0,warm_protection_ppm:0,
  tint_ppm:[[0;3];3],zones_milli_ev:[0;7],master_curve_ppm:vec![],channel_curves_ppm:Default::default(),matrix_ppm:[[1000000,0,0],[0,1000000,0],[0,0,1000000]],selective_curves:Default::default(),strength_ppm:1000000,strength_keys:vec![],qualifier:None,region:None,invert_region:false
 }}}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
