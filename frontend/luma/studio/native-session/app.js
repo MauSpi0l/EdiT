@@ -366,7 +366,7 @@ $('deliveryConfirm').onchange=()=>{$('deliver').disabled=!$('deliveryConfirm').c
 $('deliver').onclick=()=>work(async()=>{
  if(!$('deliveryConfirm').checked)throw Error('Confirma la exportación');
  const stamp=state.status,mix=currentMix();$('deliver').disabled=true;$('deliveryConfirm').checked=false;$('deliveryReport').textContent='Exportando revisión '+stamp.revision+'…';say('Exportación local en proceso');
- try{const v=await rpc({method:'deliver',revision:stamp.revision,document_sha256:stamp.document_sha256,request_id:crypto.randomUUID(),mix});$('deliveryReport').textContent=v.directory+'\n'+v.file+'\n'+JSON.stringify(v.report,null,2);say('Exportación local terminada')}
+ try{const request_id=crypto.randomUUID();const v=await rpc({method:'deliver',revision:stamp.revision,document_sha256:stamp.document_sha256,request_id,mix});lastColorDelivery={revision:stamp.revision,document_sha256:stamp.document_sha256,request_id,sha256:v.report.sha256};$('deliveryColorAudit').disabled=false;$('deliveryColorReport').textContent='';$('deliveryReport').textContent=v.directory+'\n'+v.file+'\n'+JSON.stringify(v.report,null,2);say('Exportación local terminada')}
  catch(e){$('deliveryReport').textContent=e.message;throw e}
 });
 // Visual Color Studio uses the exact journal program, not a display filter.
@@ -388,7 +388,7 @@ function drawColorNodes(){
  $('gradeFields').inert=!editableGrade();$('gradeAdd').disabled=!bound||p.nodes.length>=32;$('gradeReset').disabled=!editableGrade();$('gradePreview').disabled=!bound;$('gradeLut').disabled=!bound;$('gradeLutClear').disabled=!bound;$('gradeJsonLoad').disabled=!bound;
  $('gradeLutState').textContent=p.lut_cube?'LUT cargada · se aplica después del grafo':'Sin LUT';
  const ref=$('gradeReference'),old=ref.value;ref.replaceChildren(option('','Balance natural'),...(state?.tracks||[]).filter(t=>t.role==='video').flatMap(t=>t.items.filter(i=>i.id!==$('gradeClip').value).map(i=>option(i.id,i.name+' · '+t.id))));if([...ref.options].some(o=>o.value===old))ref.value=old;$('gradeAuto').disabled=!colorItem();
- drawCreativeReference();drawProfessionalGraph();drawColorFields();
+ drawCreativeReference();drawProfessionalGraph();drawCameraGroups();drawColorFields();
 }
 function addColorNode(){if(!colorBound()||colorDraft.program.nodes.length>=32)return;const p=colorDraft.program;p.nodes.push({op:'visual',input:p.output,grade:neutralGrade()});p.output=p.nodes.length;colorNode=p.nodes.length-1;colorChanged();drawColorNodes()}
 function normalizeVisual(p){if(!p||p.domain!=='sdr'||!Array.isArray(p.nodes)||p.nodes.length>32||!Number.isInteger(p.output)||p.output<0||p.output>p.nodes.length)throw Error('Programa SDR no compatible');for(const n of p.nodes)if(n.op==='visual')n.grade={...neutralGrade(),...n.grade,primaries:{...neutralPrimaries(),...n.grade?.primaries}};return p}
@@ -910,6 +910,42 @@ async function proposeRegional(useBrand){
 }
 $('brandMatch').onclick=()=>work(()=>proposeRegional(true));
 $('regionMatch').onclick=()=>work(()=>proposeRegional(false));
+
+
+let lastColorDelivery=null,intelligenceDraft=null;
+function drawCameraGroups(){const e=$('cameraGroup'),old=e.value,groups=state?.camera_groups||[];e.replaceChildren(option('','Nuevo grupo'),...groups.map(g=>option(g.id,g.name+' · '+g.sources.length+' fuentes')));if([...e.options].some(x=>x.value===old))e.value=old;$('cameraRemove').disabled=!e.value;const item=colorItem(),g=groups.find(g=>g.sources.includes(item?.source_id));$('cameraReport').textContent=g?'Normalización compartida: '+g.name:'Clip sin grupo de cámara'}
+$('cameraGroup').onchange=()=>{invalidate();const g=(state?.camera_groups||[]).find(g=>g.id===$('cameraGroup').value);if(g)$('cameraName').value=g.name;$('cameraRemove').disabled=!g};
+$('cameraName').oninput=invalidate;
+$('cameraShare').onclick=()=>work(async()=>{
+ if(!calibrationBound()||!calibrationFit?.fit.accepted)throw Error('Primero evalúa una matriz válida en los parches reservados');
+ const selected=(state?.tracks||[]).filter(t=>t.role==='video').flatMap(t=>t.items).filter(i=>selection.has(i.id));
+ if(!selected.length||selected.length!==selection.size||selected.some(i=>i.locked))throw Error('Selecciona clips de vídeo desbloqueados');
+ const sources=[...new Set(selected.map(i=>i.source_id))];if(!sources.includes(calibrationSession.left.source_sha256))throw Error('Incluye la fuente calibrada en la selección');
+ if(sources.includes(calibrationSession.right.source_sha256))throw Error('No incluyas la fuente de referencia en el grupo que se transforma');
+ const name=$('cameraName').value.trim();if(!name||name.length>80)throw Error('Nombre de grupo inválido');
+ const old=(state.camera_groups||[]).find(g=>g.id===$('cameraGroup').value);
+ if(old&&!confirm('Actualizar la matriz y reemplazar la membresía del grupo '+old.name+'?'))return;
+ const group={id:old?.id||crypto.randomUUID(),name,sources,matrix_ppm:calibrationFit.fit.matrix_ppm};
+ const frame=Math.max(selected[0].start,Math.min(selected[0].end-1,integer('frame')));
+ await previewProfessional(req({action:'edit',ops:[{op:'set_camera_group',group}]}),frame);$('cameraReport').textContent='Propuesta: '+sources.length+' fuentes; todas sus instancias reciben la matriz antes de los nodos del clip. Confirma para guardar.'
+});
+$('cameraRemove').onclick=()=>work(async()=>{const id=$('cameraGroup').value;if(!id)throw Error('Selecciona un grupo');await previewProfessional(req({action:'edit',ops:[{op:'remove_camera_group',id}]}),integer('frame'));$('cameraReport').textContent='Propuesta de eliminación · confirma para guardar'});
+async function runIntelligence(temporal){
+ if(!colorBound())await loadColor();if(!colorBound())throw Error('Carga clip SDR desbloqueado');if($('gradeProgram').value!==JSON.stringify(colorDraft.program))throw Error('Carga el grafo manual primero');
+ const d=colorDraft,item=colorItem(),current=JSON.stringify(d.program),base=intelligenceDraft?.draft===d&&intelligenceDraft.result===current?intelligenceDraft.base:structuredClone(d.program);
+ const start=Math.max(0,Math.min(item.end-item.start-1,integer('frame')-item.start)),count=temporal?integer('temporalCount'):0;
+ if(temporal&&(count<3||count>12||start+count>item.end-item.start))throw Error('Ventana temporal fuera del clip');
+ const recipe=temporal?null:readRecipe(),reference=temporal?null:($('gradeReference').value||null);
+ invalidate();const epoch=formEpoch,t=performance.now(),v=await rpc({method:'color_intelligence',revision:d.rev,document_sha256:d.digest,id:item.id,reference,base,recipe,window:temporal?[start,count]:null,strength:1000000});
+ if(epoch!==formEpoch||d!==colorDraft||!colorBound()||v.id!==item.id||v.source_sha256!==item.source_id||v.revision!==d.rev||v.document_sha256!==d.digest)throw Error('Propuesta integrada obsoleta');
+ const p=v.proposal;const report=temporal?'RMS variación EV: '+p.before_ev_rms.toFixed(4)+' → '+p.after_ev_rms.toFixed(4)+'\n'+p.reason:'Balance: '+p.balance_accepted+' · look: '+p.creative_accepted+'\nVariación EV muestreada: '+p.before.temporal_ev_span.toFixed(3)+' → '+p.after.temporal_ev_span.toFixed(3);
+ $('intelligenceReport').textContent=(p.accepted?'Propuesta admitida':'Sin mejora admitida')+'\n'+report+'\nAnálisis: '+Math.round(performance.now()-t)+' ms\n'+v.scope;
+ if(!p.accepted)return;d.program=normalizeVisual(p.program);intelligenceDraft={draft:d,base,result:JSON.stringify(d.program)};colorNode=d.program.nodes.length-1;colorChanged();drawColorNodes();if(temporal)setMonitorFrame(item.start+start+Math.floor(count/2));await previewColor()
+}
+$('intelligenceRun').onclick=()=>work(()=>runIntelligence(false));
+$('temporalRun').onclick=()=>work(()=>runIntelligence(true));
+$('temporalCount').oninput=invalidate;
+$('deliveryColorAudit').onclick=()=>work(async()=>{const d=lastColorDelivery;if(!d||d.revision!==state.status.revision||d.document_sha256!==state.status.document_sha256)throw Error('Exporta la revisión vigente antes de auditar');$('deliveryColorReport').textContent='Comparando archivo decodificado con render comprometido…';const a=await rpc({method:'color_audit_delivery',...d});if(a.delivery_sha256!==d.sha256||a.document_sha256!==d.document_sha256)throw Error('Auditoría obsoleta');$('deliveryColorReport').textContent=JSON.stringify(a,null,2)});
 
 $('close').onclick=()=>work(async()=>{await rpc({method:'close'});closed=true;say('Sesión cerrada');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)});
 if(!/^[0-9a-f]{64}$/i.test(token)){say('Abre el enlace de sesión impreso por el motor Rust.');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)}else work(refresh);
