@@ -25,7 +25,8 @@ h,hc=source("hlg","arib-std-b67","bt2020","bt2020nc",.75)
 s,sc=source("sdr","bt709","bt709","bt709",1.)
 expected={"pq":invpq(pc),"hlg":1000*hlg(hc)**1.2,"sdr":203.}
 v1=root/"v1.json";v2=root/"v2.json";j=root/"journal"
-cmd("plan-hdr",v1,"-","cine","",p,h,s);v=json.loads(v1.read_text());v["profile"]="test";v["look"]="neutral";v["fit"]="contain"
+music=root/"tone.wav";subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=3","-c:a","pcm_s16le",str(music)],check=True,timeout=60)
+cmd("plan-hdr",v1,music,"cine","",p,h,s);v=json.loads(v1.read_text());v["profile"]="test";v["look"]="neutral";v["fit"]="contain"
 for shot in v["shots"]:shot["frames"]=30;shot["start"]=0;shot["title"]="";shot["template"]="none";shot["dialogue"]=False;shot["locked"]=False
 v1.write_text(json.dumps(v));cmd("migrate",v1,v2);cmd("edit-init",v2,j)
 request=root/"edit.json";request.write_text(json.dumps({"expected_revision":0,"request_id":"native-overlay","change":{"action":"edit","ops":[{"op":"add_video_track","id":"V2"},{"op":"insert_media","id":"hlg-top","asset":v["shots"][1]["sha256"],"video_track":"V2","dialogue_track":None,"start_frame":0,"frames":15,"source_start":0}]}}));cmd("edit-commit",j,request)

@@ -65,3 +65,8 @@ jobs:
             ${{ runner.temp }}/pro-color/universal-color-delivery-report.json
             ${{ runner.temp }}/pro-color/color-browser-report.json
             ${{ runner.temp }}/pro-color/color-studio.png
+
+  full-workspace:
+    uses: ./.github/workflows/professional-ci.yml
+    with:
+      source_ref: ${{ github.sha }}

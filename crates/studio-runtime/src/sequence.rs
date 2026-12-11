@@ -425,7 +425,8 @@ pub fn chromium_delivery(journal:&Path,q:&chromium_layers::Request,exe:&Path,cfg
  let pcm_sha=hash(&dir.join("master.raw"))?;
  if audio["input_sha256"]!=p.input_hash||audio["mix"]["output_sha256"]!=pcm_sha||fs::metadata(dir.join("master.raw"))?.len()!=samples*8{return Err(err("PCM source/length/hash mismatch"))}
  let mut windows=chromium_layers::DeliveryWindows::new(q,&doc,exe)?;
- let mut engine=linear::Engine::new_hdr(&p.timeline,&p.style,linear::budget_default(),cfg)?;
+ let encoder_bytes=u64::from(q.width)*u64::from(q.height)*6;let budget=linear::budget_default().checked_sub(encoder_bytes).ok_or("Encoder buffer exceeds budget")?;
+ let mut engine=linear::Engine::new_hdr(&p.timeline,&p.style,budget,cfg)?;
  if engine.end!=p.frames{return Err(err("Delivery frame count mismatch"))}
  let transform=linear::hdr_pipeline::BrowserTransform::new(cfg.white_nits)?;
  let mut linear_frame=Vec::new();let mut raw_hash=Sha256::new();let mut linear_hash=Sha256::new();let mut max_channel=0f32;let mut first_rgb_sha=String::new();

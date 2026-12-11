@@ -90,7 +90,6 @@ pub fn render_video(p:&Project,s:&Shot,w:u32,h:u32,dir:&Path,r:&Runner)->Result<
 pub(crate) fn encode_timeline(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner)->Result<()> {encode_mode(timeline,style,assume_sdr,frames,dir,r,None)}
 pub(crate) fn encode_hdr_timeline(timeline:&core::Project,style:&Style,frames:u64,dir:&Path,r:&Runner,cfg:&linear::hdr_delivery::Settings)->Result<()>{encode_mode(timeline,style,false,frames,dir,r,Some(cfg))}
 fn encode_mode(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>)->Result<()> {
-    let (w,h)=(timeline.profile.width,timeline.profile.height);
     let mut engine=if let Some(cfg)=hdr{linear::Engine::new_hdr(timeline,style,linear::budget_default(),cfg)?}else{linear::Engine::new_tiled(timeline,style,None,linear::budget_default(),assume_sdr)?};
     if engine.end!=frames{return Err(err("Timeline and delivery duration differ"))}
     encode_rgb48(timeline,frames,dir,r,if hdr.is_some(){Some(linear::hdr_pipeline::DeliveryTarget::Pq)}else{None},|f,rgb|engine.frame_bytes(f,false,rgb,&||r.cancel.load(Ordering::Relaxed)))?;
