@@ -1,7 +1,7 @@
 name: Universal Color Delivery R5
 on:
   push:
-    branches: ['feature/universal-color-delivery-r5', 'feature/hdr-studio-r6-audit', 'feature/native-hdr-interactive-r7']
+    branches: ['feature/universal-color-delivery-r5', 'feature/hdr-studio-r6-audit', 'feature/native-hdr-interactive-r7', 'feature/gpu-resident-surface-r8']
   workflow_dispatch:
 permissions:
   contents: read
@@ -83,10 +83,12 @@ jobs:
           if (!$vs) { throw "MSVC not installed" }
           $vc = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
           New-Item -ItemType Directory -Force target\native-hdr | Out-Null
-          $cmd = 'call "' + $vc + '" && cl /nologo /EHsc /std:c++17 /O2 /W4 /utf-8 tools\native-hdr-presenter\main.cpp /Fo:target\native-hdr\presenter.obj /Fe:target\native-hdr\edit-hdr-presenter.exe /link d3d11.lib dxgi.lib user32.lib'
+          $cmd = 'call "' + $vc + '" && cl /nologo /EHsc /std:c++17 /O2 /W4 /utf-8 tools\native-hdr-presenter\main.cpp /Fo:target\native-hdr\presenter.obj /Fe:target\native-hdr\edit-hdr-presenter.exe /link d3d11.lib dxgi.lib user32.lib d3dcompiler.lib'
           cmd.exe /d /c $cmd
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & target\native-hdr\edit-hdr-presenter.exe --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & target\native-hdr\edit-hdr-presenter.exe --resident-self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
