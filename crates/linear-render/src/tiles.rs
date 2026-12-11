@@ -95,7 +95,7 @@ pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style
 /// A native GPU consumer takes already transformed premultiplied FP32 tiles.
 /// No frame readback or packing occurs in the compositor on this route.
 /// Candidate uses the already verified timeline source/index, not an inferred CFR clock.
-pub struct NativeCandidate<'a>{pub clip_id:u64,pub path:&'a std::path::Path,pub sha:&'a str,pub index:&'a douno_media_io::vfr::Index,pub bits:u8,pub signal:u32,pub full:bool}
+pub struct NativeCandidate<'a>{pub clip_id:u64,pub path:&'a std::path::Path,pub sha:&'a str,pub index:&'a douno_media_io::vfr::Index,pub bits:u8,pub signal:u32,pub full:bool,pub chroma:u8}
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub struct NativeLayer{pub clip_id:u64,pub ordinal:usize,pub params:[f32;14]}
 impl NativeLayer{
