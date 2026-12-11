@@ -31,7 +31,7 @@ pub struct Request{
 #[derive(Clone,Copy,Debug,Default,Serialize)]
 pub struct Score{pub objective:f64,pub protected_max:f64,pub protected_rms:f64,pub new_clip:usize,pub temporal_max:f64,pub temporal_rms:f64,pub temporal_pairs:usize,pub total:f64,pub targets:usize,pub protected:usize}
 #[derive(Clone,Debug,Serialize)]
-pub struct Proposal{pub program:SceneProgram,pub accepted:bool,pub reason:String,pub before:Score,pub after:Score,pub train_before:Score,pub train_after:Score,pub evaluated:usize,pub parameters:[f32;7],pub c6:Option<Score>}
+pub struct Proposal{pub program:SceneProgram,pub accepted:bool,pub reason:String,pub before:Score,pub after:Score,pub train_before:Score,pub train_after:Score,pub evaluated:usize,pub parameters:[f32;7],pub c6:Option<Score>,pub improves_c6:Option<bool>}
 fn norm(x:[f32;3],y:[f32;3])->f64{(0..3).map(|i|(x[i]as f64-y[i]as f64).powi(2)).sum::<f64>().sqrt()}
 fn valid(r:&Request)->Result<()>{
  let l=r.limits;let w=r.weights;
@@ -91,13 +91,13 @@ pub fn solve(r:&Request)->Result<Proposal>{
  let p=candidate(&r.base,x,r.goal.as_ref());let hs=score(r,&r.holdout,&h,&eval(&p,r.gamut,&r.holdout)?,complexity(x));
  let accepted=feasible(r,best)&&feasible(r,hs)&&before.objective-best.objective>r.limits.min_improvement&&hb.objective-hs.objective>r.limits.min_improvement&&hs.total<hb.total;
  let reason=if accepted{"validated on disjoint holdout"}else if !feasible(r,hs){"holdout violates protected color, clipping or temporal limits"}else{"insufficient independent improvement; retain original"};
- Ok(Proposal{program:if accepted{p}else{r.base.clone()},accepted,reason:reason.into(),before:hb,after:if accepted{hs}else{hb},train_before:before,train_after:best,evaluated,parameters:if accepted{x}else{[0.;7]},c6:None})
+ Ok(Proposal{program:if accepted{p}else{r.base.clone()},accepted,reason:reason.into(),before:hb,after:if accepted{hs}else{hb},train_before:before,train_after:best,evaluated,parameters:if accepted{x}else{[0.;7]},c6:None,improves_c6:None})
 }
 /// Compare with independently produced C6 pixels, same order and working domain.
 /// A C6 comparison is not inferred from its own diagnostic objective.
 pub fn compare_c6(r:&Request,proposal:&mut Proposal,c6:&[[f32;3]])->Result<()>{
  valid(r)?;if c6.len()!=r.holdout.len()||c6.iter().flatten().any(|v|!v.is_finite()){return Err("Invalid C6 evidence".into())}
- let h=eval(&r.base,r.gamut,&r.holdout)?;let s=score(r,&r.holdout,&h,c6,0.);proposal.c6=Some(s);Ok(())
+ let h=eval(&r.base,r.gamut,&r.holdout)?;let s=score(r,&r.holdout,&h,c6,0.);proposal.improves_c6=Some(proposal.accepted&&proposal.after.objective+r.limits.min_improvement<s.objective&&proposal.after.protected_max<=s.protected_max+1e-7&&proposal.after.new_clip<=s.new_clip&&(!feasible(r,s)||proposal.after.temporal_max<=s.temporal_max+1e-7));proposal.c6=Some(s);Ok(())
 }
 #[cfg(test)]mod tests{
  use super::*;
@@ -170,3 +170,12 @@ pub fn actual_c6(r:&Request,proposal:&mut Proposal,recipe:&crate::creative_color
 pub fn neutral_c6_recipe()->crate::creative_color::Recipe{use crate::creative_color::{Recipe,Style};Recipe{version:1,name:"CE2 reference C6 neutral".into(),client:String::new(),style:Style::Natural,second:Style::Natural,mix_ppm:0,intensity_ppm:1000000,depth:0,warmth:0,color:0,softness:0,preserve_warm_ppm:0,adaptive:true,palette:vec![]}}
 
 #[cfg(test)]mod regional_tests{use super::*;#[test]fn preserve_same_color_inside_region(){let g=Goal{kind:GoalKind::Ambience,amount:1.,region:None,protected_region:Some(Region{x:0.4,y:0.4,w:0.2,h:0.2}),protected_color:None,color_radius:0.04,target_rgb:None,protect_highlights:false};let p=candidate(&SceneProgram::default(),[0.,0.,0.,0.,0.05,0.,-0.05],Some(&g)).prepare(0).unwrap();let x=ScenePixel::new([0.3;3],1.,Gamut::Bt709).unwrap();assert_eq!(p.apply(x,0.5,0.5).unwrap(),x);assert_ne!(p.apply(x,0.1,0.1).unwrap(),x);}}
+
+#[cfg(test)]mod c6_comparison_tests{
+ use super::*;
+ fn corpus(frame:u64,delta:f32)->Vec<Sample>{(0..256).map(|i|{let x=i%16;let y=i/16;let v=if y<8{0.02+(x as f32)*0.004+delta}else{0.5+(x as f32)*0.025};Sample{frame,uv:[(x as f32+0.5)/16.,(y as f32+0.5)/16.],rgb:[v;3],target:(y<8).then_some([v*1.4;3]),protect:y>=8,track:None}}).collect()}
+ #[test]fn actual_c6_on_independent_synthetic_frames(){
+ let r=Request{goal:None,base:SceneProgram::default(),gamut:Gamut::Bt709,train:corpus(0,0.),holdout:corpus(10,0.002),limits:Limits{protected_max:0.001,output_low:0.,output_high:1.,new_clip_max:0,min_improvement:0.0001,temporal_max:0.02},weights:Weights{objective:1.,color:4.,clipping:10.,temporal:1.,complexity:0.0001},require_protection:true};
+ let mut p=solve(&r).unwrap();assert!(p.accepted);assert!(actual_c6(&r,&mut p,&neutral_c6_recipe()).unwrap());let c6=p.c6.unwrap();println!("CE2_C6_SYNTHETIC {}",serde_json::json!({"ce2":p.after,"c6":c6,"improves_c6":p.improves_c6,"physical":false}));assert!(p.after.objective<p.before.objective);assert_eq!(p.after.protected_max,0.);assert_eq!(p.after.new_clip,0);
+ }
+}

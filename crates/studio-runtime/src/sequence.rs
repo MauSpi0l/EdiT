@@ -872,7 +872,7 @@ pub(crate) fn scene_inspect(j:&Path,rev:u64,digest:&str,frame:u64,u:f64,v:f64,r:
 
 /// Native verified original sample collection for user-declared constraints.
 /// No project mutation; all candidates require a separate revision-bound proof.
-pub(crate) fn scene_constraints(j:&Path,rev:u64,digest:&str,program:linear::scene_program::SceneProgram,goal:linear::color_constraints::Goal,train:Vec<u64>,holdout:Vec<u64>,hdr:bool,r:&Runner)->Result<Value>{
+pub(crate) fn scene_constraints(j:&Path,rev:u64,digest:&str,program:linear::scene_program::SceneProgram,goal:linear::color_constraints::Goal,train:Vec<u64>,holdout:Vec<u64>,hdr:bool,fixed_camera:bool,r:&Runner)->Result<Value>{
  use linear::color_constraints::{Sample,Request,Limits,Weights};
  if !(1..=4).contains(&train.len())||!(1..=4).contains(&holdout.len())||train.windows(2).any(|v|v[0]>=v[1])||holdout.windows(2).any(|v|v[0]>=v[1])||train.iter().any(|v|holdout.contains(v)){return Err(err("Disjoint ordered video frames required"))}
  let cfg=linear::hdr_delivery::Settings::default();let baseline=linear::scene_program::SceneProgram{camera_sources:program.camera_sources.clone(),raw_sources:program.raw_sources.clone(),..Default::default()};
@@ -888,7 +888,7 @@ pub(crate) fn scene_constraints(j:&Path,rev:u64,digest:&str,program:linear::scen
   let c=if hdr{None}else{Some(engine.frame(frame,&||r.check().is_err())?)};
   for y in 0..16{for x in 0..16{let uv=[(x as f32+0.5)/16.,(y as f32+0.5)/16.];let i=((uv[1]*h as f32)as usize).min(h-1)*w+((uv[0]*w as f32)as usize).min(w-1);
    let rgb=if let Some(c)=c{c.linear_pixels()[i].straight()}else{std::array::from_fn(|k|f32::from_le_bytes(raw[i*12+k*4..i*12+k*4+4].try_into().unwrap())/(cfg.white_nits/10000.)as f32)};
-   samples.push(Sample{frame,uv,rgb,target:None,protect:false,track:None});
+   samples.push(Sample{frame,uv,rgb,target:None,protect:false,track:fixed_camera.then_some((y*16+x)as u32)});
   }}
  }Ok(samples)};
  let train=goal.label(&program,gamut,collect(&train)?)?;let holdout=goal.label(&program,gamut,collect(&holdout)?)?;
@@ -896,5 +896,5 @@ pub(crate) fn scene_constraints(j:&Path,rev:u64,digest:&str,program:linear::scen
  let mut proposal=linear::color_constraints::solve(&request)?;
  let recipe=linear::color_constraints::neutral_c6_recipe();let c6=linear::color_constraints::actual_c6(&request,&mut proposal,&recipe).unwrap_or(false);
  engine.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Constraint evidence changed"))}
- Ok(json!({"revision":rev,"document_sha256":digest,"proposal":proposal,"c6_executed":c6,"scope":"disjoint native video frames, 16x16 grid, declared region/color; no physical measurement or dense tracking"}))
+ Ok(json!({"revision":rev,"document_sha256":digest,"proposal":proposal,"c6_executed":c6,"fixed_camera_temporal":fixed_camera,"scope":"disjoint native video frames, 16x16 grid, declared region/color; fixed screen coordinates only if selected; no physical measurement or dense tracking"}))
 }
