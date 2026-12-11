@@ -143,3 +143,6 @@ pub fn srgb_delivery(p:ScenePixel,policy:DeliveryPolicy)->Result<[f32;3]>{
 #[cfg(test)]
 #[path="scene_oracle.rs"]
 mod oracle;
+
+/// Advanced open-domain primary controls.
+pub mod primary;
