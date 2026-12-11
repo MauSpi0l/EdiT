@@ -143,6 +143,14 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
             if t.role==Role::Dialogue{
                 let Source::Media(asset)=&i.source else{return Err(err("Expected dialogue media"))};
                 let mut s=original.shots.iter().find(|s|&s.sha256==asset).ok_or("Unverified dialogue source")?.clone();
+                if i.linked_group.is_none(){
+                    if !media_ingestion::is_audio(&doc,asset)?{return Err(err("Unlinked dialogue requires verified audio-only source"))}
+                    let offset:u64=i.source_range.start.ticks.try_into()?;let end_sample=offset.checked_add(z-a).ok_or("Audio source span overflow")?;let bytes=charge(&mut used,z-a)?;
+                    let filter=format!("atrim=start_sample={offset}:end_sample={end_sample},asetpts=PTS-STARTPTS");
+                    r.ff(ss(&["-i",&s.path,"-map","0:a:0","-vn","-af",&filter,"-ac","2","-ar","48000","-f","f32le",&strpath(&target)?]),None,false)?;
+                    if fs::metadata(&target)?.len()!=bytes{return Err(err("Standalone audio PCM span mismatch"))}
+                    let envelope=mix.dialogue_envelopes.get(&i.id);track.clips.push(audio_graph::Clip{path:file.into(),sha256:hash(&target)?,at:a,source_start:0,frames:z-a,gain_start:envelope.map_or(1.,|e|e.start),gain_end:envelope.map_or(1.,|e|e.end)});prepared+=1;continue;
+                }
                 let offset:u64=i.source_range.start.ticks.try_into()?;
                 if !s.has_audio||offset%SPF!=0||z<=a{return Err(err("Dialogue requires aligned source with audio"))}
                 s.start=offset/SPF;s.frames=(z-a)/SPF;s.dialogue=true;s.title.clear();s.template="none".into();

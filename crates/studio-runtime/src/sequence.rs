@@ -12,6 +12,7 @@ struct Prepared {
     original: Project,
     dialogue: Vec<(u64, Shot)>,
     dialogue_tracks: usize,
+    standalone_audio: bool,
     status: commands::Status,
     frames: u64,
     input_hash: String,
@@ -46,6 +47,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     let mut next=1u64;
     let mut music_count=0;
     let mut dialogue_tracks=0;
+    let mut standalone_audio=false;
     let mut latest=0;
     let mut video_count=0;
     let mut geometry_cache=BTreeMap::new();
@@ -117,6 +119,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                 dialogue_tracks+=usize::from(!track.items.is_empty());
                 for i in &track.items {
                     let Source::Media(id)=&i.source else{return Err(err("Expected dialogue media"))};
+                    if i.linked_group.is_none(){if !media_ingestion::is_audio(&doc,id)?{return Err(err("Unlinked dialogue requires verified audio-only import"))}standalone_audio=true;continue}
                     let mut s=(**sources.get(id).ok_or_else(||err("Unverified dialogue source"))?).clone();
                     let (at,n)=span(i)?;
                     let start:u64=i.source_range.start.ticks.try_into()?;
@@ -166,7 +169,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
         let e=if let Some(cfg)=hdr{linear::Engine::new_hdr(&timeline,&style,linear::budget_default(),cfg)?}else{linear::Engine::new_tiled(&timeline,&style,None,linear::budget_default(),original.assume_sdr)?};
         for (_,s) in &dialogue {if e.audio_aligned(&s.sha256)!=Some(true){return Err(err("Dialogue source A/V origins differ or are unknown; conform or sync explicitly"))}}
     }
-    Ok(Prepared{timeline,style,original,dialogue,dialogue_tracks,status,frames,input_hash})
+    Ok(Prepared{timeline,style,original,dialogue,dialogue_tracks,standalone_audio,status,frames,input_hash})
 }
 pub fn proof(journal:&Path,frame:u64,side:u32,out:&Path,r:&Runner)->Result<Value>{
     let p=prepare(journal,r)?;
@@ -192,7 +195,7 @@ pub fn render_mixed(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64
 fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>,hdr:Option<&linear::hdr_delivery::Settings>,native:Option<(&sequence_audio::Mix,&Path,u64)>)->Result<Value>{
     if out.exists()||out.extension().and_then(|v|v.to_str())!=Some("mp4")||!(64..=32768).contains(&budget_mib){return Err(err("New MP4 and valid cache budget required"))}
     let p=prepare_mode(journal,r,hdr)?;
-    if p.dialogue_tracks>1&&native.is_none(){return Err(err("Multiple dialogue tracks require sequence-render-mixed; legacy overwrite path refused"))}
+    if (p.dialogue_tracks>1||p.standalone_audio)&&native.is_none(){return Err(err("Standalone audio or multiple dialogue tracks require sequence-render-mixed; legacy overwrite path refused"))}
     if expected.is_some_and(|(rev,hash)|rev!=p.status.revision||hash!=p.status.document_sha256){return Err(err("Journal changed; reload before delivery"))}
     let scratch=Temp::new(parent(out))?;let t=&scratch.0;
     let mut native_report=None;

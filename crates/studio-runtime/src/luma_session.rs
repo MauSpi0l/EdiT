@@ -52,7 +52,9 @@ fn public_view(j:&Path)->Result<Value>{
     json!({"id":i.id,"source_id":source_id,"name":name,"start":i.timeline.start.ticks,"end":i.timeline.end_exclusive.ticks,"source_start":i.source_range.start.ticks,"locked":i.locked,"linked_group":i.linked_group})
   }).collect();json!({"id":t.id,"role":t.role,"items":items})
  }).collect();
- Ok(json!({"status":v.status,"frames":seq.frames,"profile":seq.profile,"tracks":tracks,"editable_video":seq.tracks.iter().any(|t|t.role==Role::Video)}))
+ let imports=media_ingestion::list(&v.document)?;
+ let library:Vec<_>=seq.assets.iter().map(|(id,a)|{let m=imports.get(id);let name=Path::new(m.map_or(a.path.as_str(),|m|m.source_path.as_str())).file_name().map(|s|s.to_string_lossy().into_owned()).unwrap_or_default();json!({"id":id,"name":name,"kind":m.map(|m|&m.kind),"available_samples":a.available_samples,"audio":a.audio})}).collect();
+ Ok(json!({"status":v.status,"frames":seq.frames,"profile":seq.profile,"tracks":tracks,"library":library,"editable_video":seq.tracks.iter().any(|t|t.role==Role::Video)}))
 }
 fn proof(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Vec<u8>>{
  let before=commands::status(j)?;
@@ -75,12 +77,13 @@ fn composition_inspect(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Value>{
  let after=commands::status(j)?;if after.revision!=rev||after.document_sha256!=digest{return Err(err("Journal changed during composition analysis"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"frame":frame,"grid":[w,h],"analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"hierarchy":detail.hierarchy,"atlas":detail.atlas,"scope":"native composed reference; no proxy; contrast not semantic identity"}))
 }
+fn reject_local_import(request:&commands::Request)->Result<()>{if matches!(&request.change,commands::Action::Edit{ops} if ops.iter().any(|o|matches!(o,commands::Edit::RegisterMedia{..}))){return Err(err("Register media using explicit local media-ingest CLI"))}Ok(())}
 fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache)->Result<(Vec<u8>,&'static str,bool)>{
  let value=match req{
  Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v["av_scheduler"]=audio.policy();v},
- Rpc::Preview{request}=>serde_json::to_value(commands::preview(j,&request)?)?,
- Rpc::PreviewImpact{request}=>serde_json::to_value(commands::preview_impact(j,&request)?)?,
- Rpc::Commit{request}=>{let receipt=commands::commit(j,request)?;audio.clear();serde_json::to_value(receipt)?},
+ Rpc::Preview{request}=>{reject_local_import(&request)?;serde_json::to_value(commands::preview(j,&request)?)?},
+ Rpc::PreviewImpact{request}=>{reject_local_import(&request)?;serde_json::to_value(commands::preview_impact(j,&request)?)?},
+ Rpc::Commit{request}=>{reject_local_import(&request)?;let receipt=commands::commit(j,request)?;audio.clear();serde_json::to_value(receipt)?},
  Rpc::Proof{revision,document_sha256,frame}=>return Ok((proof(j,revision,&document_sha256,frame)?,"application/octet-stream",false)),
  Rpc::PreviewBatch{revision,document_sha256,start,count}=>return Ok((batch.render(j,revision,&document_sha256,start,count)?,"application/octet-stream",false)),
  Rpc::AvBatch{revision,document_sha256,start,count,mix}=>return Ok((audio.render(j,batch,revision,&document_sha256,start,count,mix)?,"application/octet-stream",false)),
