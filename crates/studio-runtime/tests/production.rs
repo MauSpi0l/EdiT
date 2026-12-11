@@ -550,7 +550,21 @@ fn color_studio_visual_roundtrip(){
  let saved=value(json!({"method":"commit","request":batch}));assert_eq!(saved["document_sha256"],proof_batch["proposed_document_sha256"]);assert_eq!(proof_at(&saved,2),final_pixels);
  let undone=value(json!({"method":"commit","request":{"expected_revision":saved["revision"],"request_id":"visual-c3-undo","change":{"action":"undo"}}}));assert_eq!(proof_at(&undone,2),original);
  let redone=value(json!({"method":"commit","request":{"expected_revision":undone["revision"],"request_id":"visual-c3-redo","change":{"action":"redo"}}}));assert_eq!(proof_at(&redone,2),final_pixels);
+ // C4: a color-only selection on the top angle, without changing its opacity.
+ let source=value(json!({"method":"spatial_source","revision":redone["revision"],"document_sha256":redone["document_sha256"],"id":"angle:second","local":2}));
+ let dims=source["grid"].as_array().unwrap();let w=dims[0].as_u64().unwrap()as usize;let h=dims[1].as_u64().unwrap()as usize;
+ let trimap:Vec<u8>=(0..w*h).map(|i|if i%w<w/2{255}else{0}).collect();
+ let selected=value(json!({"method":"spatial_select","revision":redone["revision"],"document_sha256":redone["document_sha256"],"id":"angle:second","local":2,"count":1,"seed_sha256":source["seed_sha256"],"trimap":trimap,"hold":false,"invert":false}));
+ assert_eq!(selected["proposal"]["selection"]["start_frame"],2);assert_eq!(selected["proposal"]["selection"]["masks"].as_array().unwrap().len(),1);
+ let mut spatial_program=right["proposal"]["program"].clone();let input=spatial_program["output"].as_u64().unwrap();
+ spatial_program["nodes"].as_array_mut().unwrap().push(json!({"op":"visual","input":input,"grade":{"exposure_milli_ev":-800,"spatial":selected["proposal"]["selection"]}}));spatial_program["output"]=json!(input+1);
+ let outside_spatial=proof_at(&redone,0);let original_spatial=proof_at(&redone,2);
+ let spatial_req=json!({"expected_revision":redone["revision"],"request_id":"visual-c4-spatial","change":{"action":"edit","ops":[{"op":"set_color_program","id":"angle:second","source_sha256":item["source_id"],"program":spatial_program}]}});
+ let preview_spatial=value(json!({"method":"color_preview","request":spatial_req,"frame":2,"visual":true}));let spatial_pixels=from_hex(preview_spatial["after_ppm_hex"].as_str().unwrap());assert_ne!(original_spatial,spatial_pixels);
+ let spatial_saved=value(json!({"method":"commit","request":spatial_req}));assert_eq!(proof_at(&spatial_saved,2),spatial_pixels);assert_eq!(proof_at(&spatial_saved,0),outside_spatial);
+ let spatial_undo=value(json!({"method":"commit","request":{"expected_revision":spatial_saved["revision"],"request_id":"visual-c4-undo","change":{"action":"undo"}}}));assert_eq!(proof_at(&spatial_undo,2),original_spatial);
+ let spatial_redo=value(json!({"method":"commit","request":{"expected_revision":spatial_undo["revision"],"request_id":"visual-c4-redo","change":{"action":"redo"}}}));assert_eq!(proof_at(&spatial_redo,2),spatial_pixels);
  value(json!({"method":"close"}));worker.join().unwrap();
  let out=dir.join("graded.mp4");let report=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(report["frames"],6);assert!(out.is_file());assert_eq!(hash(std::path::Path::new(&p.shots[0].path)).unwrap(),p.shots[0].sha256);
- println!("COLOR_STUDIO_C1_ACCEPTANCE {}",json!({"actual_proof_changed":true,"preview_commit_pixel_equal":true,"undo_redo_pixel_equal":true,"grade_reloaded":true,"rgb_parade":true,"auto_diagnosis":true,"digital_scope_calibration":true,"independent_interval_pixel_equal":true,"outside_interval_unchanged":true,"remove_restores_original_composition":true,"export_active_adjustment":true,"original_unchanged":true,"creative_parallel_mix":true,"aligned_source_comparison":true,"atomic_two_clip_grade_pixel_equal":true,"batch_undo_redo_pixel_equal":true,"export_frames":6}));
+ println!("COLOR_STUDIO_C1_ACCEPTANCE {}",json!({"actual_proof_changed":true,"preview_commit_pixel_equal":true,"undo_redo_pixel_equal":true,"grade_reloaded":true,"rgb_parade":true,"auto_diagnosis":true,"digital_scope_calibration":true,"independent_interval_pixel_equal":true,"outside_interval_unchanged":true,"remove_restores_original_composition":true,"export_active_adjustment":true,"original_unchanged":true,"creative_parallel_mix":true,"aligned_source_comparison":true,"atomic_two_clip_grade_pixel_equal":true,"batch_undo_redo_pixel_equal":true,"spatial_source_verified":true,"spatial_preview_commit_equal":true,"spatial_outside_frame_equal":true,"spatial_undo_redo_equal":true,"export_frames":6}));
 }
