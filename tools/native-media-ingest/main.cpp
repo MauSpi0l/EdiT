@@ -7,6 +7,7 @@
 #include <d3d10.h>
 #include <dxgi.h>
 #include <mfapi.h>
+#include <mferror.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <codecapi.h>
@@ -16,6 +17,10 @@
 #include <string>
 #include <limits>
 #include <cwctype>
+#include <climits>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 using Microsoft::WRL::ComPtr;
 static void require(bool ok,const char* msg){if(!ok)throw std::runtime_error(msg);}
 struct Failure {const char* stage; HRESULT hr;};
@@ -61,6 +66,47 @@ static void emit_color(IMFAttributes* a){
  emit_attr(a,MF_MT_YUV_MATRIX,"matrix");emit_attr(a,MF_MT_VIDEO_NOMINAL_RANGE,"range");
  emit_attr(a,MF_MT_VIDEO_CHROMA_SITING,"chroma_siting");
 }
+#include "plane_bridge.hpp"
+struct Request{unsigned ordinal;bool seek;LONGLONG pts;};
+struct Plan{unsigned signal=0,full=0;std::vector<Request> frames;};
+static Plan read_plan(const wchar_t* path){
+ std::ifstream f{std::filesystem::path(path)};std::string magic;
+ Plan p;unsigned n=0;
+ require(bool(f>>magic>>p.signal>>p.full>>n)&&magic=="R12P1"&&p.signal<=2&&p.full<=1&&n>=1&&n<=600,"invalid session plan");
+ for(unsigned i=0;i<n;i++){unsigned ordinal=0,seek=0;LONGLONG pts=0;
+  require(bool(f>>ordinal>>seek>>pts)&&seek<=1&&pts>=0&&ordinal<216000,"invalid frame request");
+  require(i==0?(seek==0&&ordinal==0):(seek!=0||ordinal==p.frames.back().ordinal+1),"noncontiguous session plan");
+  p.frames.push_back({ordinal,seek!=0,pts});
+ }
+ std::string extra;require(!(f>>extra),"extra session commands");return p;
+}
+static UINT32 attr(IMFAttributes* a,const GUID& k){UINT32 v=0;ck(a->GetUINT32(k,&v),"explicit media color attribute");return v;}
+static void aperture(IMFMediaType* type,UINT w,UINT h){
+ for(const GUID* key:{&MF_MT_MINIMUM_DISPLAY_APERTURE,&MF_MT_GEOMETRIC_APERTURE,&MF_MT_PAN_SCAN_APERTURE}){
+  MFVideoArea area{};UINT32 n=0;
+  HRESULT hr=type->GetBlob(*key,reinterpret_cast<UINT8*>(&area),sizeof(area),&n);
+  if(hr==MF_E_ATTRIBUTENOTFOUND)continue;
+  ck(hr,"video aperture");
+  require(n==sizeof(area)&&area.OffsetX.value==0&&area.OffsetX.fract==0&&area.OffsetY.value==0&&area.OffsetY.fract==0&&area.Area.cx==LONG(w)&&area.Area.cy==LONG(h),"nontrivial video aperture");
+ }
+ UINT32 rot=0;if(SUCCEEDED(type->GetUINT32(MF_MT_VIDEO_ROTATION,&rot)))require(rot==0,"rotated video unsupported");
+}
+static void color_contract(IMFMediaType* native,IMFMediaType* output,const Plan& p,bool ten,UINT w,UINT h){
+ UINT32 prim=p.signal==0?MFVideoPrimaries_BT709:MFVideoPrimaries_BT2020;
+ UINT32 tr=p.signal==0?MFVideoTransFunc_709:(p.signal==1?MFVideoTransFunc_2084:MFVideoTransFunc_HLG);
+ UINT32 mat=p.signal==0?MFVideoTransferMatrix_BT709:MFVideoTransferMatrix_BT2020_10;
+ UINT32 range=p.full?MFNominalRange_0_255:MFNominalRange_16_235;
+ require(p.signal==0||ten,"HDR requires P010");
+ for(auto* t:{native,output}){
+  require(attr(t,MF_MT_VIDEO_PRIMARIES)==prim&&attr(t,MF_MT_TRANSFER_FUNCTION)==tr&&attr(t,MF_MT_YUV_MATRIX)==mat&&attr(t,MF_MT_VIDEO_NOMINAL_RANGE)==range,"color tags differ from independent plan");
+  aperture(t,w,h);
+ }
+ UINT32 chroma=attr(native,MF_MT_VIDEO_CHROMA_SITING);
+ require(chroma!=0&&chroma==attr(output,MF_MT_VIDEO_CHROMA_SITING),"chroma siting missing or changed");
+}
+static bool pts_match(LONGLONG actual,LONGLONG expected){
+ return actual==expected||(expected>0&&actual==expected-1)||(expected<(std::numeric_limits<LONGLONG>::max)()&&actual==expected+1);
+}
 static int self_test(){
  D3D11_TEXTURE2D_DESC d{};d.Width=1920;d.Height=1088;d.Format=DXGI_FORMAT_P010;d.ArraySize=8;d.MipLevels=1;
  d.SampleDesc.Count=1;d.Usage=D3D11_USAGE_DEFAULT;d.BindFlags=D3D11_BIND_DECODER;
@@ -72,9 +118,10 @@ static int self_test(){
  require(required_profile(true,true,eAVEncH265VProfile_Main_420_10),"Main10 rejected");
  require(!required_profile(true,true,eAVEncH265VProfile_Main_420_8),"Main8 accepted as Main10");
  require(!required_profile(false,true,100),"AVC 10-bit incorrectly admitted");
+ require(pts_match(333667,333666)&&!pts_match(333669,333666),"PTS rounding contract");
  std::cout<<"{\"self_test\":\"passed\",\"physical\":\"NOT_MEASURED\"}\n";return 0;
 }
-static int probe(const std::wstring& path,bool ten,unsigned limit){
+static int probe(const std::wstring& path,bool ten,unsigned limit,const Plan* plan=nullptr){
  Apartment com;MediaFoundation mf;
  ComPtr<ID3D11Device> dev;ComPtr<ID3D11DeviceContext> ctx;D3D_FEATURE_LEVEL level{};
  ck(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
@@ -125,6 +172,8 @@ static int probe(const std::wstring& path,bool ten,unsigned limit){
  require(actual==fmt,"decoder output subtype mismatch");
  UINT32 ow=0,oh=0;ck(MFGetAttributeSize(current.Get(),MF_MT_FRAME_SIZE,&ow,&oh),"output geometry");
  require(ow==w&&oh==h,"output geometry changed");
+ std::unique_ptr<PlaneBridge> bridge;
+ if(plan){color_contract(native.Get(),current.Get(),*plan,ten,w,h);bridge=std::make_unique<PlaneBridge>(dev.Get(),ctx.Get(),w,h,ten,plan->signal,plan->full!=0);}
  ComPtr<IUnknown> identity;ck(dev.As(&identity),"device identity");
  LARGE_INTEGER frequency{};require(QueryPerformanceFrequency(&frequency)!=0&&frequency.QuadPart>0,"QPC unavailable");
  std::cout<<"{\"kind\":\"header\",\"schema\":1,\"codec\":\""<<(hevc?"hevc":"h264")<<"\",\"profile\":"<<profile
@@ -137,15 +186,20 @@ static int probe(const std::wstring& path,bool ten,unsigned limit){
  unsigned count=0;LONGLONG prev=(std::numeric_limits<LONGLONG>::min)();
  DWORD actual_stream=0;bool eos=false;
  while(count<limit){
+   if(plan&&plan->frames[count].seek){
+    PROPVARIANT at{};at.vt=VT_I8;at.hVal.QuadPart=plan->frames[count].pts;
+    ck(reader->SetCurrentPosition(GUID_NULL,at),"native seek");prev=(std::numeric_limits<LONGLONG>::min)();
+   }
    DWORD stream=0,flags=0;LONGLONG pts=0;ComPtr<IMFSample> sample;
    LARGE_INTEGER start{},end{};QueryPerformanceCounter(&start);
    ck(reader->ReadSample(video,0,&stream,&flags,&pts,&sample),"ReadSample");
    QueryPerformanceCounter(&end);
-   if(flags==MF_SOURCE_READERF_ENDOFSTREAM&&!sample){eos=true;break;}
+   if(flags==MF_SOURCE_READERF_ENDOFSTREAM&&!sample){require(!plan,"premature session EOS");eos=true;break;}
    require(flags==0&&sample,"unexpected stream flag/type change/missing sample");
    if(count==0)actual_stream=stream;else require(stream==actual_stream,"stream identity changed");
    LONGLONG st=0;ck(sample->GetSampleTime(&st),"sample timestamp");
    require(st==pts&&pts>prev,"nonmonotonic or mismatched PTS");prev=pts;
+   if(plan)require(pts_match(pts,plan->frames[count].pts),"PTS differs from independent index/seek anchor");
    DWORD n=0;ck(sample->GetBufferCount(&n),"GetBufferCount");require(n==1,"unexpected buffer count");
    ComPtr<IMFMediaBuffer> buffer;ck(sample->GetBufferByIndex(0,&buffer),"GetBufferByIndex");
    ComPtr<IMFDXGIBuffer> surface;ck(buffer.As(&surface),"DXGI surface required");
@@ -157,9 +211,13 @@ static int probe(const std::wstring& path,bool ten,unsigned limit){
    ComPtr<ID3D11Device> owner;texture->GetDevice(&owner);
    ComPtr<IUnknown> owner_id;ck(owner.As(&owner_id),"surface device identity");
    require(owner_id.Get()==identity.Get(),"surface device mismatch");
-   std::cout<<"{\"kind\":\"frame\",\"ordinal\":"<<count<<",\"pts_100ns\":"<<pts
+   std::array<UINT,8> audit{};
+   if(bridge)audit=bridge->compose(texture.Get(),sub,count);
+   std::cout<<"{\"kind\":\"frame\",\"ordinal\":"<<(plan?plan->frames[count].ordinal:count)<<",\"pts_100ns\":"<<pts
    <<",\"subresource\":"<<sub<<",\"array_size\":"<<desc.ArraySize<<",\"texture_width\":"<<desc.Width
-   <<",\"texture_height\":"<<desc.Height<<",\"read_qpc_ticks\":"<<(end.QuadPart-start.QuadPart)<<"}\n";
+   <<",\"texture_height\":"<<desc.Height<<",\"read_qpc_ticks\":"<<(end.QuadPart-start.QuadPart);
+   if(bridge)std::cout<<",\"gpu_copies\":1,\"pixel_readback_bytes\":0,\"audit_readback_bytes\":32,\"yuv_audit\":["<<audit[0]<<","<<audit[1]<<","<<audit[2]<<","<<audit[3]<<","<<audit[4]<<","<<audit[5]<<","<<audit[6]<<","<<audit[7]<<"],\"resident_pq10\":true";
+   std::cout<<"}\n";
    ++count;
  }
  require(count>0,"no decoded samples");
@@ -170,6 +228,10 @@ static int probe(const std::wstring& path,bool ten,unsigned limit){
 int wmain(int argc,wchar_t** argv){
  try{
   if(argc==2&&std::wstring(argv[1])==L"--self-test")return self_test();
+  if(argc==5&&std::wstring(argv[1])==L"--plan"){
+   std::wstring fmt=argv[3];require(fmt==L"nv12"||fmt==L"p010","invalid requested format");
+   auto plan=read_plan(argv[4]);return probe(local_mp4(argv[2]),fmt==L"p010",static_cast<unsigned>(plan.frames.size()),&plan);
+  }
   require(argc==4,"usage: edit-native-ingest.exe FILE.mp4 nv12|p010 MAX_FRAMES (1..600)");
   std::wstring format=argv[2];require(format==L"nv12"||format==L"p010","invalid requested format");
   std::wstring s=argv[3];require(!s.empty()&&s.size()<=3,"invalid frame limit");
