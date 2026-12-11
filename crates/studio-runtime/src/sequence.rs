@@ -516,6 +516,54 @@ pub(crate) fn color_compare_sources(j:&Path,rev:u64,digest:&str,a:&str,b:&str,fr
  Ok(json!({"revision":rev,"document_sha256":digest,"left":left,"right":right,"timeline_frame":common,"scope":if common.is_some(){"same timeline frame; independent ungraded sources, capture sync not inferred"}else{"nonoverlapping clips; independent ungraded midpoint samples"}}))
 }
 
+// Color selection is based on an isolated, verified source window, not the
+// composited monitor image. No effect or source opacity is modified.
+fn spatial_window(j:&Path,rev:u64,digest:&str,id:&str,local:u64,count:u32,r:&Runner)->Result<(String,usize,usize,Vec<Vec<u8>>,u64)>{
+ if !(1..=12).contains(&count){return Err(err("Spatial window limit: twelve frames"))}
+ let(doc,original,status)=commands::render_snapshot(j)?;
+ if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale spatial color request"))}
+ let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown spatial clip")?;
+ let (at,n)=span(item)?;if item.locked||local.checked_add(count as u64).is_none_or(|e|e>n){return Err(err("Unlocked clip and in-range spatial window required"))}
+ let Source::Media(sha)=&item.source else{return Err(err("Spatial color requires media"))};
+ let shot=original.shots.iter().find(|s|s.sha256==*sha).ok_or("Unverified spatial source")?;
+ let duration=shot.available.checked_mul(SPF).ok_or("Source duration overflow")?;
+ let start:u64=item.source_range.start.ticks.try_into()?;let clock=timebase::Clock::new(doc.sequence.profile.fps)?;
+ let asset=core::Asset{id:sha.clone(),path:PathBuf::from(&shot.path),map:core::ClipMap{schema:core::SCHEMA,hash:sha.clone(),analyzer:"spatial-color".into(),duration,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:shot.has_audio}};
+ let mut samples=Vec::new();for f in local..local+count as u64{samples.push(start.checked_add(clock.span(at,at.checked_add(f).ok_or("Frame overflow")?)?).ok_or("Source sample overflow")?)}
+ let(w,h,rgb,opens)=linear::tracking::color_rasters(&asset,&samples,original.assume_sdr,&||r.check().is_err())?;
+ let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest{return Err(err("Journal changed during spatial analysis"))}
+ Ok((sha.clone(),w,h,rgb,opens))
+}
+fn spatial_hash(rgb:&[u8])->String{format!("{:x}",Sha256::digest(rgb))}
+pub(crate) fn spatial_source(j:&Path,rev:u64,digest:&str,id:&str,local:u64,r:&Runner)->Result<Value>{
+ let(sha,w,h,rgb,_)=spatial_window(j,rev,digest,id,local,1,r)?;
+ let table=linear::compositor::bt709_table();let samples:Vec<[f32;3]>=rgb[0].chunks_exact(3).map(|q|std::array::from_fn(|k|table[q[k]as usize*257])).collect();
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"frame_local":local,"grid":[w,h],"seed_sha256":spatial_hash(&rgb[0]),"ppm_hex":sample_still(&samples,[w,h])?}))
+}
+pub(crate) fn spatial_select(j:&Path,rev:u64,digest:&str,id:&str,local:u64,count:u32,seed_sha256:&str,trimap:Vec<u8>,hold:bool,invert:bool,r:&Runner)->Result<Value>{
+ if trimap.len()>192*192{return Err(err("Trimap budget"))}
+ let(sha,w,h,rgb,opens)=spatial_window(j,rev,digest,id,local,count,r)?;
+ if spatial_hash(&rgb[0])!=seed_sha256{return Err(err("Spatial seed pixels changed"))}
+ let proposal=linear::spatial_color::propose(&rgb,w,h,local,trimap,hold,invert)?;
+ let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest{return Err(err("Spatial proposal revision changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"frame_local":local,"seed_sha256":seed_sha256,"proposal":proposal,"decoder_opens":opens,"scope":"reviewed source trimap and bounded surface tracking; no semantic class inference"}))
+}
+/// Reuse the existing provider evidence gate. Import a reviewed static raster
+/// report from OpenCV/SAM2, without committing its opacity-mask operation.
+pub(crate) fn spatial_import(j:&Path,rev:u64,digest:&str,id:&str,local:u64,report:Value,hold:bool,invert:bool,r:&Runner)->Result<Value>{
+ let before=commands::status(j)?;if before.revision!=rev||before.document_sha256!=digest{return Err(err("Stale mask report"))}
+ let tmp=Temp::new(&env::temp_dir())?;let file=tmp.0.join("report.json");let request=tmp.0.join("request.json");save_new(&file,&report)?;
+ mask_request(j,id,local,rev,&file,&request,r)?;
+ let q:commands::Request=serde_json::from_slice(&fs::read(&request)?)?;
+ let commands::Action::Edit{ops}=q.change else{return Err(err("Invalid reviewed mask report"))};
+ let [commands::Edit::SetRasterMask{id:owner,source_sha256,width,height,runs_hex}]=ops.as_slice() else{return Err(err("Import requires a reviewed raster_journal_candidate report"))};
+ if owner!=id{return Err(err("Mask report owner mismatch"))}
+ let selection=linear::spatial_color::Selection{start_frame:if hold{0}else{local},hold,invert,masks:vec![linear::raster_mask::RasterMask{width:*width,height:*height,runs_hex:runs_hex.clone()}]};
+ if !selection.valid(){return Err(err("Imported color mask budget"))}
+ let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest{return Err(err("Mask report revision changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":source_sha256,"frame_local":local,"selection":selection,"scope":"verified static provider raster; no semantic classification by Studio"}))
+}
+
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
 pub(crate) fn color_preview_visual(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,true)}
 fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,images:bool)->Result<Value>{
