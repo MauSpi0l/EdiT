@@ -324,3 +324,58 @@ pub fn mask_request(journal:&Path,item:&str,frame:u64,expected:u64,report:&Path,
  let receipt=commands::preview(journal,&request)?;save_new(out,&request)?;
  Ok(json!({"preview":receipt,"request":strpath(out)?,"scope":"explicit static mask hold, commit separately; no temporal propagation","applied":false}))
 }
+
+/// End-to-end high-depth composition of a freshly captured, revision-bound
+/// Chromium scene with native decoded media. Only the typed scene goes to
+/// Chromium; the full native sources are read by the existing tiled engine.
+/// Emits pre-tone-map float32 RGB and two explicit output transforms.
+pub fn chromium_hdr(journal:&Path,q:&chromium_layers::Request,exe:&Path,out:&Path,r:&Runner,cfg:&linear::hdr_delivery::Settings)->Result<Value>{
+ if out.exists(){return Err(err("New heterogeneous output directory required"))}cfg.validate()?;
+ let(doc,_,status)=commands::render_snapshot(journal)?;
+ if status.revision!=q.revision||status.document_sha256!=q.document_sha256{return Err(err("Stale heterogeneous revision"))}
+ let anchors=chromium_layers::anchors(q,&doc)?;
+ let p=prepare_mode(journal,r,Some(cfg))?;
+ if p.status.revision!=q.revision||p.status.document_sha256!=q.document_sha256{return Err(err("Changed heterogeneous revision"))}
+ if q.width!=p.timeline.profile.width||q.height!=p.timeline.profile.height{return Err(err("Capture geometry must equal native output geometry"))}
+ let pixels=u64::from(q.width)*u64::from(q.height);
+ let unique:HashSet<_>=q.frames.iter().copied().collect();
+ if pixels.checked_mul(21).and_then(|v|v.checked_mul(unique.len()as u64)).is_none_or(|n|n>256*MIB){return Err(err("Heterogeneous artifact budget exceeds 256 MiB"))}
+ let stage=Temp::new(parent(out))?;let captures=stage.0.join("graphics");
+ let manifest=chromium_layers::capture(journal,q,exe,&captures,r)?;
+ let dest=stage.0.join("result");fs::create_dir(&dest)?;
+ let t=std::time::Instant::now();let mut engine=linear::Engine::new_hdr(&p.timeline,&p.style,linear::budget_default(),cfg)?;
+ let transform=linear::hdr_pipeline::BrowserTransform::new(cfg.white_nits)?;
+ let mut frame=Vec::new();let mut records=vec![];let mut done=BTreeMap::<u64,Value>::new();
+ let entries=manifest["frames"].as_array().ok_or("Missing capture records")?;
+ if entries.len()!=q.frames.len(){return Err(err("Capture record count mismatch"))}
+ for (&f,entry) in q.frames.iter().zip(entries){
+  r.check()?;if entry["frame"]!=f{return Err(err("Capture frame mismatch"))}
+  if let Some(rec)=done.get(&f){records.push(rec.clone());continue}
+  let layers=entry["layers"].as_array().ok_or("Missing captured bands")?;
+  let mut owned=vec![];
+  for &(anchor,b) in &anchors{
+   let l=layers.get(b).ok_or("Missing band")?;let name=format!("frame-{f}-band-{b}.rgba");
+   let sig:linear::authority::Signal=serde_json::from_value(l["signal"].clone())?;sig.validate()?;
+   if sig.route!=linear::authority::Route::ChromiumSdrLayer||l["file"]!=name||l["band"]!=b as u64||l["bytes"]!=pixels*4{return Err(err("Invalid captured graphics receipt"))}
+   let raw=fs::read(captures.join(name))?;
+   if raw.len()as u64!=pixels*4||l["sha256"]!=format!("{:x}",Sha256::digest(&raw)){return Err(err("Capture content changed"))}
+   owned.push((anchor,raw));
+  }
+  let bands:Vec<_>=owned.iter().map(|(i,b)|(*i,b.as_slice())).collect();
+  engine.hdr_linear_bands(f,&bands,&transform,&mut frame,&||r.check().is_err())?;
+  if frame.len()as u64!=pixels*12{return Err(err("Linear frame length mismatch"))}
+  let stem=format!("frame-{f}");let linear_name=format!("{stem}.rgbf32le");let pq_name=format!("{stem}.pq16le");let proof_name=format!("{stem}.ppm");
+  fs::write(dest.join(&linear_name),&frame)?;
+  let mut pq=io::BufWriter::new(File::create(dest.join(&pq_name))?);let mut proof=io::BufWriter::new(File::create(dest.join(&proof_name))?);write!(proof,"P6\n{} {}\n255\n",q.width,q.height)?;
+  let mut max=0f32;let mut min=f32::INFINITY;
+  for pixel in frame.chunks_exact(12){let rgb=std::array::from_fn(|i|f32::from_le_bytes(pixel[4*i..4*i+4].try_into().unwrap()));if rgb.iter().any(|v|!v.is_finite()){return Err(err("Nonfinite composed light"))}for x in rgb{max=max.max(x);min=min.min(x)}
+   for v in linear::hdr_pipeline::pq_rgb(rgb,cfg){pq.write_all(&v.to_le_bytes())?}proof.write_all(&linear::hdr_pipeline::proof_rgb(rgb,cfg))?;
+  }pq.flush()?;proof.flush()?;drop(pq);drop(proof);
+  let rec=json!({"frame":f,"sample_start":entry["sample_start"],"sample_end":entry["sample_end"],"order":entry["order"],"linear_file":linear_name,"linear_sha256":hash(&dest.join(&linear_name))?,"pq_file":pq_name,"pq_sha256":hash(&dest.join(&pq_name))?,"proof_file":proof_name,"proof_sha256":hash(&dest.join(&proof_name))?,"min_channel_nits":min*10000.,"max_channel_nits":max*10000.});
+  done.insert(f,rec.clone());records.push(rec);
+ }
+ engine.verify_sources()?;let(end_doc,_,end)=commands::render_snapshot(journal)?;
+ if end.revision!=q.revision||end.document_sha256!=q.document_sha256||end_doc.dependencies_sha256!=p.input_hash||fingerprint(&p.original)?!=p.input_hash{return Err(err("Heterogeneous dependencies changed"))}
+ let report=json!({"schema":1,"revision":q.revision,"document_sha256":q.document_sha256,"scene_sha256":manifest["scene_sha256"],"chromium_sha256":manifest["chromium_sha256"],"width":q.width,"height":q.height,"fps":p.timeline.profile.fps,"working_space":"linear_rec2020_absolute_10000_nits","linear_layout":"rgb_interleaved_f32le","hdr_settings":cfg,"hlg_reference_peak_nits":1000,"hlg_system_gamma":1.2,"native_sources":engine.color_receipts(),"native_decoder_opens":engine.opens,"browser_starts":manifest["browser_starts"],"browser_window_hits":manifest["window_hits"],"composition_ms":t.elapsed().as_millis(),"frames":records,"native_hdr_composited":true,"output_scope":"linear and PQ frame artifacts, SDR approximation; not a video container or physical HDR display"});
+ save_new(&dest.join("manifest.json"),&report)?;if out.exists(){return Err(err("Destination appeared during composition"))}fs::rename(dest,out)?;Ok(report)
+}

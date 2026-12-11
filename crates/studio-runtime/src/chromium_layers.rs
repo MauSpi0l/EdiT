@@ -148,3 +148,10 @@ pub fn capture(j:&Path,q:&Request,exe:&Path,out:&Path,r:&Runner)->Result<Value>{
 #[cfg(test)]mod tests{use super::*;
  #[test]fn exact_packet_and_identity(){let good=b"<pre id=\"edit-rgba\">7:0:ff000080\n7:1:00000000</pre>";assert_eq!(parse(good,7,8,2,4).unwrap(),vec![vec![255,0,0,128],vec![0;4]]);assert!(parse(good,6,7,2,4).is_err());assert!(parse(good,7,8,1,4).is_err());}
 }
+
+/// Resolve scene band anchors against the exact video track order used by
+/// the native sequence adapter. No path or external manifest is trusted.
+pub(crate) fn anchors(q:&Request,d:&migration::Document)->Result<Vec<(usize,usize)>>{
+ validate(q,d)?;let tracks:Vec<_>=d.sequence.tracks.iter().filter(|t|t.role==Role::Video).map(|t|t.id.as_str()).collect();
+ let mut out=vec![];for(i,b)in q.bands.iter().enumerate(){let n=match b.after_video_track.as_deref(){None=>0,Some(t)=>tracks.iter().position(|v|*v==t).ok_or("Unknown video track")?+1};out.push((n,i));}out.sort_unstable();Ok(out)
+}
