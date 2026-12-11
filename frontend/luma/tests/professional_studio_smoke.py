@@ -68,7 +68,7 @@ with TemporaryDirectory(prefix="studio-r3-") as tmp:
     expect(page.locator("#timelineRate")).to_have_text("60 FPS · 48 kHz");view=rpc({"method":"view"})["data"];assert view["frames"]==120
     page.locator("#audioWs").click();expect(page.locator("#trackMixer")).to_contain_text(at)
     page.get_by_label(at+" gain",exact=True).fill("0.5");page.locator("#masterGain").fill("0.8")
-    page.locator("#editWs").click();page.locator("#frame").fill("50");page.locator("#show").click();expect(page.locator("#status")).to_contain_text("Referencia",timeout=90000)
+    page.locator("#editWs").click();page.locator("#frame").fill("50");page.locator("#show").click();expect(page.locator("#status")).to_contain_text("Cuadro nativo",timeout=90000)
     page.locator("#deliveryWs").click();page.locator("#deliveryConfirm").check();page.locator("#deliver").click();expect(page.locator("#status")).to_have_text("Exportación local terminada",timeout=180000)
     outputs=list((j/"deliveries").glob("*.mp4"));assert len(outputs)==1
     report=json.loads(page.locator("#deliveryReport").inner_text().split("\n",2)[2]);assert report["frames"]==120 and report["fps"]=={"num":60,"den":1} and report["samples_per_channel"]==96000 and report["sha256"]==sha(outputs[0])
