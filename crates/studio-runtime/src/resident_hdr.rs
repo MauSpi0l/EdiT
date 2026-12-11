@@ -147,6 +147,7 @@ pub(crate) fn device_lost(e:&(dyn std::error::Error+Send+Sync+'static))->bool{e.
 fn classify_child(child:&mut Child,e:Box<dyn std::error::Error+Send+Sync>)->Box<dyn std::error::Error+Send+Sync>{
  // Pipe EOF can arrive just before the child exit status. Never classify a
  // timeout, unknown code, source mismatch or arbitrary text as device loss.
+ if !e.downcast_ref::<io::Error>().is_some_and(|v|matches!(v.kind(),io::ErrorKind::UnexpectedEof|io::ErrorKind::BrokenPipe|io::ErrorKind::ConnectionReset|io::ErrorKind::ConnectionAborted|io::ErrorKind::NotConnected|io::ErrorKind::WriteZero)){return e}
  let until=Instant::now()+Duration::from_millis(300);
  loop{match child.try_wait(){
   Ok(Some(s))=>return if s.code()==Some(6){Box::new(DeviceLost)}else{e},
@@ -198,7 +199,7 @@ impl Session{
  fn call(&mut self,work:impl FnOnce(mpsc::SyncSender<Result<Value>>)->Work,timeout:Duration)->Result<Value>{
   let(tx,rx)=mpsc::sync_channel(1);self.tx.as_ref().ok_or("Resident GPU closed")?.try_send(work(tx)).map_err(|_|err("Resident GPU queue unavailable"))?;match rx.recv_timeout(timeout){
    Ok(Ok(v))=>Ok(v),Ok(Err(e))=>Err(classify_child(&mut self.child,e)),
-   Err(mpsc::RecvTimeoutError::Disconnected)=>Err(classify_child(&mut self.child,err("Resident GPU response disconnected"))),
+   Err(mpsc::RecvTimeoutError::Disconnected)=>Err(classify_child(&mut self.child,io::Error::new(io::ErrorKind::UnexpectedEof,"Resident GPU response disconnected").into())),
    Err(mpsc::RecvTimeoutError::Timeout)=>Err(err("Resident GPU deadline"))
   }
  }
@@ -227,7 +228,8 @@ impl Drop for Session{fn drop(&mut self){self.cancel.store(true,Ordering::Releas
   for code in [2,6,7]{
    let mut command=if cfg!(windows){let mut c=Command::new("cmd.exe");c.args(["/d","/c",&format!("exit /b {code}")]);c}else{let mut c=Command::new("sh");c.args(["-c",&format!("exit {code}")]);c};
    let mut child=command.spawn().unwrap();let _=child.wait().unwrap();
-   let e=classify_child(&mut child,err("pipe closed"));assert_eq!(device_lost(e.as_ref()),code==6);
+   let e=classify_child(&mut child,io::Error::new(io::ErrorKind::UnexpectedEof,"pipe closed").into());assert_eq!(device_lost(e.as_ref()),code==6);
+   let e=classify_child(&mut child,err("source identity mismatch"));assert!(!device_lost(e.as_ref()));
   }
  }
  #[test]fn device_loss_type_not_message(){assert!(device_lost(&DeviceLost));assert!(!device_lost(err("native HDR device lost").as_ref()));}
