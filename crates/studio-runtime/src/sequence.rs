@@ -447,7 +447,8 @@ pub fn chromium_hdr(journal:&Path,q:&chromium_layers::Request,exe:&Path,out:&Pat
 /// sequence adapter and Filmcraft scopes; no synthetic replacement of the frame.
 /// Isolate verified original media; omit editorial masks, composite, titles and
 /// grades on purpose. Samples are from the clip range, not an unrelated shot.
-fn color_samples(p:&Prepared,doc:&migration::Document,id:&str,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{
+fn color_samples(p:&Prepared,doc:&migration::Document,id:&str,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{color_samples_at(p,doc,id,None,r)}
+fn color_samples_at(p:&Prepared,doc:&migration::Document,id:&str,timeline_frame:Option<u64>,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{
  let(index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).enumerate().find(|(_,i)|i.id==id).ok_or("Unknown color clip")?;
  let Source::Media(sha)=&item.source else{return Err(err("Color analysis requires media"))};
  let clip=p.timeline.tracks.iter().flat_map(|t|&t.clips).find(|c|c.id==index as u64+1).ok_or("Missing color source")?.clone();
@@ -456,7 +457,7 @@ fn color_samples(p:&Prepared,doc:&migration::Document,id:&str,r:&Runner)->Result
  // Match the source aspect ratio, avoiding black letterbox statistics.
  let [w,h]=source_geometry(r,&asset.path,p.original.assume_sdr)?;project.profile.width=u32::try_from(w&!1)?;project.profile.height=u32::try_from(h&!1)?;project.profile.validate()?;
  let style=Style::default();let mut engine=linear::Engine::new_tiled(&project,&style,Some(192),linear::budget_default(),p.original.assume_sdr)?;
- let mut positions=vec![0,clip.frames/4,clip.frames/2,clip.frames.saturating_mul(3)/4,clip.frames-1];positions.sort_unstable();positions.dedup();
+ let mut positions=if let Some(f)=timeline_frame{let local=f.checked_sub(clip.start_frame).filter(|v|*v<clip.frames).ok_or("Comparison outside clip")?;vec![local]}else{vec![0,clip.frames/4,clip.frames/2,clip.frames.saturating_mul(3)/4,clip.frames-1]};positions.sort_unstable();positions.dedup();
  let table=linear::compositor::bt709_table();
  let mut frames=Vec::new();let mut raw=Vec::new();for &f in &positions{
   r.check()?;engine.frame_bytes(clip.start_frame+f,false,&mut raw,&||r.check().is_err())?;
@@ -497,14 +498,22 @@ pub(crate) fn creative_propose(j:&Path,rev:u64,digest:&str,id:&str,base:&linear:
  let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Creative dependencies changed"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"proposal":proposal,"sample_frames_local":positions,"scope":"isolated source clip graph samples, not whole composition"}))
 }
-pub(crate) fn color_compare_sources(j:&Path,rev:u64,digest:&str,a:&str,b:&str,r:&Runner)->Result<Value>{
+pub(crate) fn color_compare_sources(j:&Path,rev:u64,digest:&str,a:&str,b:&str,frame:Option<u64>,r:&Runner)->Result<Value>{
  if a==b{return Err(err("Choose different source clips"))}
  let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale comparison"))}
  let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Comparison revision changed"))}
- let read=|id:&str|->Result<Value>{let(f,pos,sha,dims)=color_samples(&p,&doc,id,r)?;let i=f.len()/2;Ok(json!({"id":id,"source_sha256":sha,"frame_local":pos[i],"ppm_hex":sample_still(&f[i],dims)?,"diagnosis":linear::auto_color::diagnose(&f)?}))};
+ let range=|id:&str|->Result<(u64,u64)>{let i=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).find(|i|i.id==id).ok_or("Unknown comparison clip")?;let (at,n)=span(i)?;Ok((at,at.checked_add(n).ok_or("Comparison range overflow")?))};
+ let (a0,a1)=range(a)?;let (b0,b1)=range(b)?;let lo=a0.max(b0);let hi=a1.min(b1);let common=if lo<hi{Some(frame.unwrap_or(lo+(hi-lo)/2).clamp(lo,hi-1))}else{None};
+ let read=|id:&str|->Result<Value>{
+  let(f,pos,sha,dims)=color_samples_at(&p,&doc,id,common,r)?;let i=f.len()/2;
+  use linear::filmcraft_scopes as fc;
+  let sig=fc::Signal::from_fn(dims[0],dims[1],|x,y|f[i][y*dims[0]+x].map(linear::compositor::encode709));
+  let params=fc::Params{rows:64,vector_size:63,..Default::default()};
+  Ok(json!({"id":id,"source_sha256":sha,"frame_local":pos[i],"ppm_hex":sample_still(&f[i],dims)?,"diagnosis":linear::auto_color::diagnose(&f)?,"parade":fc::parade(&sig,fc::ParadeType::Rgb,&params)}))
+ };
  let left=read(a)?;let right=read(b)?;
  let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Comparison dependencies changed"))}
- Ok(json!({"revision":rev,"document_sha256":digest,"left":left,"right":right,"scope":"independent ungraded source midpoint samples; not time-synchronized"}))
+ Ok(json!({"revision":rev,"document_sha256":digest,"left":left,"right":right,"timeline_frame":common,"scope":if common.is_some(){"same timeline frame; independent ungraded sources, capture sync not inferred"}else{"nonoverlapping clips; independent ungraded midpoint samples"}}))
 }
 
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
