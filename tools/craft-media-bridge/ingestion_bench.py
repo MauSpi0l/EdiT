@@ -6,7 +6,7 @@ def cmd(*args,ok=True):
     p=subprocess.run([str(exe),*map(str,args)],capture_output=True,timeout=180)
     if ok:
         assert p.returncode==0,(args,p.stderr.decode(errors="replace"))
-        return json.loads(p.stdout) if p.stdout.strip() else None
+        return json.loads(p.stdout) if p.stdout.strip() and args[0] not in ('plan','migrate') else None
     assert p.returncode!=0,args
     return p.stderr.decode(errors="replace")
 def ff(*args):
