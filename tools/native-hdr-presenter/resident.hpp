@@ -60,9 +60,9 @@ class ResidentGpu {
   if(structured){d.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;d.StructureByteStride=16;}
   check(dev->CreateBuffer(&d,nullptr,&b),"resident buffer");
  }
- void dispatch(UINT op){
+ void dispatch(UINT op,ID3D11ShaderResourceView* external=nullptr){
   p.op=op;ctx->UpdateSubresource(params.Get(),0,nullptr,&p,0,0);
-  ID3D11Buffer* cb=params.Get();ID3D11ShaderResourceView* sv=srcView.Get();ID3D11UnorderedAccessView* uv=accUav.Get();
+  ID3D11Buffer* cb=params.Get();ID3D11ShaderResourceView* sv=external?external:srcView.Get();ID3D11UnorderedAccessView* uv=accUav.Get();
   ctx->CSSetShader(cs.Get(),nullptr,0);ctx->CSSetConstantBuffers(0,1,&cb);ctx->CSSetShaderResources(0,1,&sv);ctx->CSSetUnorderedAccessViews(0,1,&uv,nullptr);
   ctx->Dispatch((p.w*p.h+63)/64,1,1);
   ID3D11UnorderedAccessView* noUav=nullptr;ID3D11ShaderResourceView* noSrv=nullptr;
@@ -108,6 +108,17 @@ public:
   require(tile&&bytes==layer_bytes()&&layers<256,"resident layer size/count");
   D3D11_BOX box{0,0,0,bytes,1,1};ctx->UpdateSubresource(src.Get(),0,&box,pixels,0,0);dispatch(1);++layers;
  }
+ // Internal same-device producer, exact float4 layout and tile extent required.
+ void layer_view(ID3D11ShaderResourceView* view){
+  require(tile&&view&&layers<256,"resident GPU layer state");
+  D3D11_SHADER_RESOURCE_VIEW_DESC sd{};view->GetDesc(&sd);
+  require(sd.ViewDimension==D3D11_SRV_DIMENSION_BUFFER&&sd.Format==DXGI_FORMAT_UNKNOWN&&sd.Buffer.FirstElement==0&&sd.Buffer.NumElements>=p.w*p.h,"resident GPU layer extent");
+  ComPtr<ID3D11Resource> resource;view->GetResource(&resource);ComPtr<ID3D11Buffer> buffer;
+  check(resource.As(&buffer),"resident GPU layer buffer");D3D11_BUFFER_DESC bd{};buffer->GetDesc(&bd);
+  ComPtr<ID3D11Device> owner;buffer->GetDevice(&owner);
+  require(owner.Get()==dev&&bd.StructureByteStride==16&&(bd.MiscFlags&D3D11_RESOURCE_MISC_BUFFER_STRUCTURED),"resident GPU layer device/layout");
+  dispatch(1,view);++layers;
+ }
  void solid(const float* rgba){require(tile&&layers<256,"resident uniform layer count");for(UINT i=0;i<4;i++){require(std::isfinite(rgba[i]),"resident nonfinite solid");p.solid[i]=rgba[i];}dispatch(2);++layers;}
  void end_tile(){
   require(tile,"resident tile absent");
@@ -138,7 +149,15 @@ static int resident_self_test(){
  for(UINT y=0;y<3;y+=2)for(UINT x=0;x<5;x+=3){
   UINT tw=std::min(3u,5-x),th=std::min(2u,3-y);
   gpu.begin_tile(x,y,tw,th);std::vector<std::array<float,4>> a(tw*th,{.08f,.08f,.08f,1.f}),b(tw*th,{.01f,.01f,.01f,.5f});
-  gpu.layer(a.data(),UINT(a.size()*16));gpu.solid(b.front().data());gpu.end_tile();
+  if(x==0&&y==0){
+   D3D11_BUFFER_DESC bd{};bd.ByteWidth=UINT(a.size()*16);bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_SHADER_RESOURCE;bd.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;bd.StructureByteStride=16;
+   D3D11_SUBRESOURCE_DATA data{};data.pSysMem=a.data();ComPtr<ID3D11Buffer> input;
+   check(dev->CreateBuffer(&bd,&data,&input),"WARP external GPU buffer");
+   D3D11_SHADER_RESOURCE_VIEW_DESC sd{};sd.Format=DXGI_FORMAT_UNKNOWN;sd.ViewDimension=D3D11_SRV_DIMENSION_BUFFER;sd.Buffer.NumElements=UINT(a.size());
+   ComPtr<ID3D11ShaderResourceView> view;check(dev->CreateShaderResourceView(input.Get(),&sd,&view),"WARP external GPU SRV");
+   gpu.layer_view(view.Get());
+  }else gpu.layer(a.data(),UINT(a.size()*16));
+  gpu.solid(b.front().data());gpu.end_tile();
  }
  gpu.finish();D3D11_TEXTURE2D_DESC d{};gpu.texture(0,17)->GetDesc(&d);d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
  ComPtr<ID3D11Texture2D> read;check(dev->CreateTexture2D(&d,nullptr,&read),"WARP readback");
