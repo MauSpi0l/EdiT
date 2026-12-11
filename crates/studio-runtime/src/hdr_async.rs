@@ -39,7 +39,7 @@ impl Queue{
   self.last_requested=Some(frame);self.show=Some((frame,Instant::now(),Duration::from_millis(u64::from(ttl_ms))));Ok(())
  }
 }
-struct Identity{journal:PathBuf,rev:u64,digest:String,total:u64,w:usize,h:usize,clock:timebase::Clock}
+struct Identity{journal:PathBuf,rev:u64,digest:String,total:u64,w:usize,h:usize,clock:timebase::Clock,scene:Option<chromium_layers::Configured>}
 fn take_present(s:&Shared,priority:bool)->Result<Option<u64>>{
  live(s)?;let mut q=s.q.lock().unwrap();live(s)?;
  let Some((frame,queued,ttl))=q.show.take()else{return Ok(None)};sample(&mut q.queue_us,micros(queued));if priority{q.priority_yields+=1;}
@@ -72,8 +72,8 @@ fn prepare(s:&Shared,id:&Identity,monitor:&mut native_hdr_monitor::Monitor,audio
  q.preparing=false;q.prepared_frames+=u64::from(count);sample(&mut q.batch_us,micros(start));q.ready=Some(Ready{window:w,pcm});s.wake.notify_all();
  Ok(())
 }
-fn run(s:Arc<Shared>,id:Identity){
- let mut monitor=native_hdr_monitor::Monitor::default();let mut audio=luma_av::Audio::default();
+fn run(s:Arc<Shared>,mut id:Identity){
+ let mut monitor=native_hdr_monitor::Monitor::default();monitor.set_scene(id.scene.take());let mut audio=luma_av::Audio::default();
  let result=(||->Result<()>{
   loop{
    if s.cancel.load(Ordering::Acquire){return Ok(())}
@@ -100,7 +100,9 @@ impl Transport{
   let cap=(native_hdr_monitor::Monitor::batch_limit(w,h)as u32).min(av_scheduler::Plan::detect().max_batch);
   if first>=total||cap==0{return Err(err("HDR generation outside sequence or memory budget"))}
   let clock=timebase::Clock::new(doc.sequence.profile.fps)?;
-  let id=Identity{journal:j.to_path_buf(),rev,digest,total,w,h,clock};
+  let scene=chromium_layers::Configured::from_env(&doc,rev,&digest)?;
+  if scene.is_some()&&!resident_hdr::requested(){return Err(err("Interactive Chromium requires EDIT_HDR_SURFACE=resident"))}
+  let id=Identity{journal:j.to_path_buf(),rev,digest,total,w,h,clock,scene};
   let shared=Arc::new(Shared{q:Mutex::new(Queue{next:first,..Default::default()}),wake:Condvar::new(),cancel:AtomicBool::new(false)});
   let worker=shared.clone();let thread=thread::spawn(move||run(worker,id));
   self.session=Some(Session{generation:generation.clone(),id:shared,thread,total,cap});
