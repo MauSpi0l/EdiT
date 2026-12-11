@@ -22,7 +22,8 @@ fn span(item: &Item) -> Result<(u64,u64)> {
         (item.timeline.end_exclusive.ticks-item.timeline.start.ticks).try_into()?))
 }
 fn prepare(journal: &Path, r: &Runner) -> Result<Prepared> {prepare_mode(journal,r,None)}
-fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>)->Result<Prepared>{
+fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>)->Result<Prepared>{prepare_mode_scene(journal,r,hdr,None)}
+fn prepare_mode_scene(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>,scene_override:Option<Option<linear::scene_program::SceneProgram>>)->Result<Prepared>{
     let (doc, original, status)=commands::render_snapshot(journal)?;
     let seq=&doc.sequence;
     seq.validate()?;
@@ -167,7 +168,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     let name=match original.look.as_str() {"neutral"=>None,"editorial"=>Some("editorial"),"vivid"=>Some("vivid"),"mono"=>Some("noir"),"warm"=>Some("golden"),_=>return Err(err("Unknown look"))};
     if let Some(name)=name {style.color_layers=linear::looks::catalog()?.into_iter().find(|p|p.id==name).ok_or_else(||err("Native look missing"))?.layers;}
     let adjustment_layers=super::timeline_color::layers(&doc)?;if hdr.is_some()&&!adjustment_layers.is_empty(){return Err(err("Timeline adjustment layers currently require SDR"))}style.color_layers.extend(adjustment_layers);super::timeline_color::film(&doc)?.apply(&mut style)?;super::timeline_color::apply_cameras(&doc,&mut style)?;
-    style.scene_program=super::timeline_color::scene(&doc)?;style.validate()?;if let Some(cfg)=hdr{linear::hdr_pipeline::check_style(cfg,&style)?;}
+    style.scene_program=match scene_override{Some(p)=>p,None=>super::timeline_color::scene(&doc)?};style.validate()?;if let Some(cfg)=hdr{linear::hdr_pipeline::check_style(cfg,&style)?;}
     let timeline=core::Project{schema:core::SCHEMA,seed:0,tone:original.tone.clone(),profile:seq.profile.clone(),music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"sequence-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:assets.into_values().collect(),tracks,commands:vec![],notes:vec![]};
     // Reject ambiguous audio start timestamps rather than quietly shifting dialogue.
     if !dialogue.is_empty() {
@@ -628,15 +629,29 @@ pub(crate) fn brand_measure(j:&Path,rev:u64,digest:&str,id:&str,local:u64,roi:&l
 /// Rec.2020 absolute light; only the displayed proof is downsampled.
 pub(crate) fn hdr_color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{
  let commands::Action::Edit{ops}=&request.change else{return Err(err("Expected HDR grade edit"))};
- let [commands::Edit::SetColorProgram{id,program,..}]=ops.as_slice() else{return Err(err("One HDR clip grade required"))};
+ let [op]=ops.as_slice()else{return Err(err("One HDR grade edit required"))};
  let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=request.expected_revision{return Err(err("Stale HDR grade request"))}
- commands::apply(&doc,ops)?;let receipt=commands::preview(j,request)?;
- let cfg=linear::hdr_delivery::Settings::default();let p=prepare_mode(j,r,Some(&cfg))?;
+ let proposed=commands::apply(&doc,ops)?;let receipt=commands::preview(j,request)?;
+ let cfg=linear::hdr_delivery::Settings::default();
+ let (p,style,scope)=match op{
+  commands::Edit::SetColorProgram{id,program,..}=>{
+   let p=prepare_mode(j,r,Some(&cfg))?;
+   let(index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).enumerate().find(|(_,i)|i.id==*id).ok_or("Unknown HDR clip")?;
+   let(at,n)=span(item)?;if frame<at||frame>=at+n{return Err(err("Frame outside HDR clip"))}let compiled=program.compile(n)?;if !compiled.is_hdr(){return Err(err("HDR program required"))}
+   let mut style=p.style.clone();style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);(p,style,"current grade compared with proposal")
+  },
+  commands::Edit::SetSceneProgram{..}=>{
+   let next=super::timeline_color::scene(&proposed)?;let prior=super::timeline_color::scene(&doc)?;
+   // When interpretation changes, compare a neutral grade using the same admitted source contract.
+   let changed=prior.as_ref().map(|p|&p.camera_sources)!=next.as_ref().map(|p|&p.camera_sources);
+   let baseline=if changed{next.as_ref().map(|n|linear::scene_program::SceneProgram{camera_sources:n.camera_sources.clone(),..Default::default()})}else{prior};
+   let p=prepare_mode_scene(j,r,Some(&cfg),Some(baseline))?;if frame>=p.frames{return Err(err("Frame outside sequence"))}
+   let mut style=p.style.clone();style.scene_program=next;(p,style,if changed{"neutral grade with proposed camera interpretation compared with proposal"}else{"current scene grade compared with proposal"})
+  },
+  _=>return Err(err("Unsupported HDR grade edit"))
+ };
  if p.status.revision!=status.revision||p.status.document_sha256!=status.document_sha256{return Err(err("HDR preview revision changed"))}
- let(index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).enumerate().find(|(_,i)|i.id==*id).ok_or("Unknown HDR clip")?;
- let(at,n)=span(item)?;if frame<at||frame>=at+n{return Err(err("Frame outside HDR clip"))}
- let compiled=program.compile(n)?;if !compiled.is_hdr(){return Err(err("HDR program required"))}
- let mut style=p.style.clone();style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);linear::hdr_pipeline::check_style(&cfg,&style)?;
+ style.validate()?;linear::hdr_pipeline::check_style(&cfg,&style)?;
  let tmp=Temp::new(&env::temp_dir())?;let a=tmp.0.join("before.ppm");let b=tmp.0.join("after.ppm");
  fn render(p:&Prepared,style:&Style,cfg:&linear::hdr_delivery::Settings,frame:u64,path:&Path,r:&Runner)->Result<String>{
   let mut e=linear::Engine::new_hdr_monitor(&p.timeline,style,linear::budget_default(),cfg)?;
@@ -650,7 +665,7 @@ pub(crate) fn hdr_color_preview(j:&Path,request:&commands::Request,frame:u64,r:&
  let pq_before=render(&p,&p.style,&cfg,frame,&a,r)?;let pq_after=render(&p,&style,&cfg,frame,&b,r)?;
  let now=commands::status(j)?;if now.revision!=status.revision||now.document_sha256!=status.document_sha256||fingerprint(&p.original)?!=p.input_hash{return Err(err("HDR proof dependencies changed"))}
  fn hex(p:&Path)->Result<String>{use std::fmt::Write;let mut s=String::new();for b in fs::read(p)?{write!(&mut s,"{b:02x}")?}Ok(s)}
- Ok(json!({"revision":status.revision,"document_sha256":status.document_sha256,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"before_ppm_hex":hex(&a)?,"after_ppm_hex":hex(&b)?,"before":timeline_scopes::summarize_visual(&a)?,"after":timeline_scopes::summarize_visual(&b)?,"pq10_before_sha256":pq_before,"pq10_after_sha256":pq_after,"settings":cfg,"scope":"absolute linear Rec.2020 HDR processing and PQ10 hashes; downsampled SDR tone-mapped viewing proof, scopes on SDR proof only; no physical HDR calibration"}))
+ Ok(json!({"revision":status.revision,"document_sha256":status.document_sha256,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"before_ppm_hex":hex(&a)?,"after_ppm_hex":hex(&b)?,"before":timeline_scopes::summarize_visual(&a)?,"after":timeline_scopes::summarize_visual(&b)?,"pq10_before_sha256":pq_before,"pq10_after_sha256":pq_after,"comparison":scope,"settings":cfg,"scope":"absolute linear Rec.2020 HDR processing and PQ10 hashes; downsampled SDR tone-mapped viewing proof, scopes on SDR proof only; no physical HDR calibration"}))
 }
 
 /// Optional locally installed, explicitly configured provider adapter.

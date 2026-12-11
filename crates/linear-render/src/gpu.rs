@@ -87,6 +87,20 @@ mod native{
  use super::*;
  fn compare(a:&[Pixel],b:&[Pixel],tol:f32)->f32{assert_eq!(a.len(),b.len());let max=a.iter().zip(b).map(|(x,y)|(x.a-y.a).abs().max((0..3).map(|i|(x.rgb[i]-y.rgb[i]).abs()).fold(0f32,f32::max))).fold(0f32,f32::max);assert!(max<=tol,"GPU parity {max} > {tol}");max}
  #[test]
+ #[ignore="requires physical GPU; run locally in release mode"]
+ fn ce2_physical_gpu_bench(){
+  use crate::scene_program::SceneProgram;
+  use douno_color::{authority::scene::{ScenePixel,primary::{PrimaryStack,Control,Influence,Primary}},craft_full::Gamut};
+  let n=65536usize;let mut gpu=Gpu::new(n).unwrap();assert!(matches!(gpu.info.device_type,wgpu::DeviceType::IntegratedGpu|wgpu::DeviceType::DiscreteGpu),"physical GPU required");
+  let input=(0..n).map(|i|Pixel::from_straight([(i as f32%4096.-2048.)/128.,0.18,16.],1.)).collect::<Vec<_>>();
+  let program=SceneProgram{primaries:PrimaryStack{controls:vec![Control{influence:Influence::All,strength:0.37,operations:vec![Primary::Exposure{ev:1.}]}]},..Default::default()};let p=program.prepare(0).unwrap();
+  let cpu=||input.iter().map(|v|{let x=p.apply(ScenePixel::new(v.rgb,1.,Gamut::Bt709).unwrap(),0.5,0.5).unwrap();Pixel::from_straight(x.rgb(),1.)}).collect::<Vec<_>>();
+  let mut ct=vec![];let mut gt=vec![];let mut error=0f32;
+  for i in 0..65{let start=std::time::Instant::now();let want=cpu();let a=start.elapsed().as_secs_f64()*1000.;let mut got=input.clone();let start=std::time::Instant::now();gpu.begin(&input).unwrap();gpu.pointwise([8,2f32.to_bits(),0.37f32.to_bits(),0,0,0,0]).unwrap();gpu.finish(&mut got).unwrap();let b=start.elapsed().as_secs_f64()*1000.;error=error.max(compare(&got,&want,1e-4));if i>=5{ct.push(a);gt.push(b)}}
+  fn stats(mut v:Vec<f64>)->serde_json::Value{v.sort_by(f64::total_cmp);serde_json::json!({"n":v.len(),"median_ms":v[v.len()/2],"p99_ms":v[((v.len()as f64*0.99).ceil()as usize).min(v.len())-1]})}
+  println!("CE2_PHYSICAL_KERNEL {}",serde_json::json!({"adapter":gpu.adapter_report(),"physical_adapter":true,"monitor_measured":false,"pixels":n,"cpu":stats(ct),"gpu_including_upload_readback":stats(gt),"max_abs_error":error,"scope":"single tile exposure only; not full timeline FPS"}));
+ }
+ #[test]
  #[ignore="requires a Vulkan software adapter; dedicated GPU CI"]
  fn software_dispatch_parity(){
    let invalid=Gpu::new_with(256,"this is not valid WGSL",true);

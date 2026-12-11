@@ -1,14 +1,14 @@
 name: Strict compute execution PR-007
 on:
   push:
-    branches: ['feature/pr007-gpu','feature/pr008-hdr']
+    branches: ['feature/pr007-gpu','feature/pr008-hdr','feature/ce2-production-closure']
     paths: ['crates/linear-render/**','.github/workflows/gpu-operational.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   vulkan-software:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       CARGO_TERM_COLOR: never

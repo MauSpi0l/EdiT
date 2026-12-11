@@ -195,6 +195,9 @@ pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],sty
 fn apply_scene_backend(canvas:&mut Canvas,p:&crate::scene_program::Prepared,style:&Style,backend:&mut Backend,scale:f32)->Result<()>{
  if backend.enabled(){if let Some(passes)=style.scene_program.as_ref().and_then(|p|p.gpu_exposure_passes()){
   if passes.is_empty(){return Ok(())}
+  // Admission to the FP32 shader is bounded; CPU reference handles exceptional samples.
+  let mut max=0f64;for px in &canvas.pixels{if px.a!=1.||px.rgb.iter().any(|v|!v.is_finite()){return canvas.apply_scene_scaled(p,scale)}for v in px.rgb{max=max.max((v as f64).abs()/scale as f64);}}
+  for (gain,_) in &passes{max*=(*gain as f64).max(1.);if max>1e20{return canvas.apply_scene_scaled(p,scale)}}
   let result=(||->Result<()>{backend.resident_begin(&canvas.pixels)?;for (gain,strength) in passes{backend.resident_open_exposure(gain,strength)?;}backend.resident_finish(&mut canvas.pixels)})();
   match result{Ok(())=>return Ok(()),Err(e)=>backend.abandon(e)?}
  }}
