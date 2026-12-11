@@ -5,7 +5,7 @@ on:
     paths:
       - 'tools/native-media-ingest/**'
       - 'tools/native-hdr-presenter/**'
-      - 'crates/linear-render/examples/native_ingest_r12.rs'
+      - 'crates/linear-render/examples/native_ingest*.rs'
       - 'crates/media-io/src/craft_channel.rs'
       - 'docs/NATIVE-MEDIA-INGESTION-R12.md'
       - '.github/workflows/native-media-ingestion-r12.yml'
@@ -18,9 +18,16 @@ concurrency:
 jobs:
   native-ingest-build:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - name: Generate independent Color Authority oracle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force target\native-ingest | Out-Null
+          cargo +1.85.0 run --locked -p douno-linear-render --example native_ingest_color_fixture | Set-Content -Encoding ascii target\native-ingest\oracle.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compile Windows Media Foundation probe
         shell: pwsh
         run: |
@@ -35,6 +42,8 @@ jobs:
           & target\native-ingest\edit-native-ingest.exe --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & target\native-ingest\edit-native-ingest.exe --shader-self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & target\native-ingest\edit-native-ingest.exe --color-fixture target\native-ingest\oracle.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
