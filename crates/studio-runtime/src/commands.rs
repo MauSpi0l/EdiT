@@ -138,7 +138,7 @@ pub(crate) fn projective_binding(d:&migration::Document,op:&Edit)->Result<()>{
 }
 fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
     match op {
-            Edit::SetSequenceRate{num,den,floor_boundaries}=>{if !super::timeline_color::read(d)?.is_empty(){return Err(err("Remove timeline color intervals before changing sequence rate"))}super::timebase::change(d},*num,*den,*floor_boundaries)?,
+            Edit::SetSequenceRate{num,den,floor_boundaries}=>{if !super::timeline_color::read(d)?.is_empty(){return Err(err("Remove timeline color intervals before changing sequence rate"))}super::timebase::change(d,*num,*den,*floor_boundaries)?;},
             Edit::RegisterMedia{media}=>super::media_ingestion::register(d,media)?,
             Edit::InsertAudio{id,asset,track,start_frame,frames,source_start}=>super::media_ingestion::insert_audio(d,id,asset,track,*start_frame,*frames,*source_start)?,
             Edit::RemoveAudio{id}=>super::media_ingestion::remove_audio(d,id)?,
