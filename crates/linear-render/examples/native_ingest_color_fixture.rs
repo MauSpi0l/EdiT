@@ -1,7 +1,7 @@
 //! Deterministic independent CPU oracle for the Windows HLSL fixture.
 use douno_color::{authority::*,craft_full::{ColorPipeline,ColorSpace,WorkingSpace},filmcraft_signal as yuv};
 fn main(){
- println!("R12COLOR1");
+ println!("R12COLOR2");
  for (bits,mode) in [(8u8,0u32),(10,0),(10,1),(10,2)]{
   for full in [false,true]{
    let k=1u32<<(bits-8);let max=(1u32<<bits)-1;let mid=128*k;
@@ -22,7 +22,9 @@ fn main(){
    };
    for (a,z,u,v) in [(lo,hi,mid,mid),(lo+1,hi-1,mid,mid),((lo+hi)/2,(lo+hi)/2+1,mid+10*k,mid-20*k),(lo,hi,mid-48*k,mid+48*k)]{
     let x=oracle(a,u,v);let q=oracle(z,u,v);
-    println!("{bits} {mode} {} {a} {z} {u} {v} {:.9} {:.9} {:.9} {:.9} {:.9} {:.9}",u8::from(full),x[0],x[1],x[2],q[0],q[1],q[2]);
+    let cfg=douno_linear_render::hdr_delivery::Settings::default();
+    let px=douno_linear_render::hdr_pipeline::pq10_word(x,&cfg);let pz=douno_linear_render::hdr_pipeline::pq10_word(q,&cfg);
+    println!("{bits} {mode} {} {a} {z} {u} {v} {:.9} {:.9} {:.9} {:.9} {:.9} {:.9} {px} {pz}",u8::from(full),x[0],x[1],x[2],q[0],q[1],q[2]);
    }
   }
  }
