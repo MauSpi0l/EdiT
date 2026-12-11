@@ -39,8 +39,12 @@ impl Queue{
  }
 }
 struct Identity{journal:PathBuf,rev:u64,digest:String,total:u64,w:usize,h:usize,clock:timebase::Clock}
+fn take_present(s:&Shared,priority:bool)->Result<Option<u64>>{
+ live(s)?;let mut q=s.q.lock().unwrap();live(s)?;
+ let Some((frame,queued))=q.show.take()else{return Ok(None)};q.showing=true;sample(&mut q.queue_us,micros(queued));if priority{q.priority_yields+=1;}Ok(Some(frame))
+}
 fn present_one(s:&Shared,id:&Identity,monitor:&mut native_hdr_monitor::Monitor,priority:bool)->Result<bool>{
- live(s)?;let frame={let mut q=s.q.lock().unwrap();let Some((frame,queued))=q.show.take()else{return Ok(false)};live(s)?;q.showing=true;sample(&mut q.queue_us,micros(queued));if priority{q.priority_yields+=1;}frame};
+ let Some(frame)=take_present(s,priority)?else{return Ok(false)};
  live(s)?;let t=Instant::now();let receipt=monitor.present(&id.journal,id.rev,&id.digest,frame)?;
  live(s)?;let mut q=s.q.lock().unwrap();q.showing=false;q.presented+=1;sample(&mut q.present_us,micros(t));q.receipt=Some(receipt);s.wake.notify_all();Ok(true)
 }
@@ -129,5 +133,13 @@ impl Drop for Transport{fn drop(&mut self){self.cancel();if let Some(s)=self.ses
   assert!(q.request_show(10).is_err());q.reserve(14,2,12,30,2,Mix::default()).unwrap();assert!(q.request_show(11).is_err());q.request_show(12).unwrap();
  }
  #[test]fn pending_pcm_cannot_present(){let mut q=Queue{next:2,ready:Some(Ready{window:Window{start:0,end:2},pcm:vec![]}),..Default::default()};assert!(q.request_show(0).is_err());assert!(q.reserve(2,1,0,10,2,Mix::default()).is_err());let r=q.ready.take().unwrap();q.windows.push_back(r.window);q.request_show(0).unwrap();assert!(q.request_show(1).is_err());}
+ #[test]fn priority_during_preparation_and_cancel(){
+  let s=Arc::new(Shared{q:Mutex::new(Queue{next:2,preparing:true,windows:VecDeque::from([Window{start:0,end:2}]),..Default::default()}),wake:Condvar::new(),cancel:AtomicBool::new(false)});
+  let worker=s.clone();let (entered,seen)=std::sync::mpsc::sync_channel(0);let (resume,go)=std::sync::mpsc::sync_channel(0);
+  let t=thread::spawn(move||{entered.send(()).unwrap();go.recv().unwrap();assert_eq!(take_present(&worker,true).unwrap(),Some(1));});
+  seen.recv().unwrap();{let mut q=s.q.lock().unwrap();q.request_show(1).unwrap();assert!(q.preparing);}
+  resume.send(()).unwrap();t.join().unwrap();{let q=s.q.lock().unwrap();assert_eq!(q.priority_yields,1);assert!(q.showing);assert_eq!(q.queue_us.len(),1);}
+  s.cancel.store(true,Ordering::Release);assert!(take_present(&s,true).is_err());
+ }
  #[test]fn bounded_latency_samples(){let mut q=VecDeque::new();for n in 0..200{sample(&mut q,n)}assert_eq!(q.len(),128);assert_eq!(percentile(&q,99),Some(198));}
 }
