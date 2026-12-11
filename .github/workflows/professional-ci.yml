@@ -201,13 +201,13 @@ jobs:
           node-version: 22
       - run: node scripts/test-color-studio-c1.mjs
       - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib creative_color::
-      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib auto_color::
-      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib pro_color::
-      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib color_program::
-      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib filmcraft_scopes::
-      - run: cargo +1.85.0 test --locked -p douno-studio --lib timeline_scopes::
-      - run: cargo +1.85.0 test --locked -p douno-studio --lib timeline_color::
+      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib creative_color::'
+      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib auto_color::'
+      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib pro_color::'
+      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib color_program::'
+      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib filmcraft_scopes::'
+      - run: 'cargo +1.85.0 test --locked -p douno-studio --lib timeline_scopes::'
+      - run: 'cargo +1.85.0 test --locked -p douno-studio --lib timeline_color::'
       - if: runner.os == 'Linux'
         run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
       - if: runner.os == 'Windows'
