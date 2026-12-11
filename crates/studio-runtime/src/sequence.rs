@@ -898,3 +898,20 @@ pub(crate) fn scene_constraints(j:&Path,rev:u64,digest:&str,program:linear::scen
  engine.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Constraint evidence changed"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"proposal":proposal,"c6_executed":c6,"fixed_camera_temporal":fixed_camera,"scope":"disjoint native video frames, 16x16 grid, declared region/color; fixed screen coordinates only if selected; no physical measurement or dense tracking"}))
 }
+
+/// Interactive preview is intentionally advisory, with verified source on
+/// cache fill and full source verification on authoritative proof/commit.
+pub(crate) fn scene_interactive(j:&Path,rev:u64,digest:&str,frame:u64,side:u32,program:linear::scene_program::SceneProgram,gpu:bool,cache:&mut linear::interactive_color::Cache,r:&Runner)->Result<Value>{
+ let start=std::time::Instant::now();if ![192,384,768].contains(&side)||!program.camera_sources.is_empty()||!program.raw_sources.is_empty(){return Err(err("Interactive SDR preview only; use native HDR proof for camera sources"))}
+ let status=commands::status(j)?;if status.revision!=rev||status.document_sha256!=digest{cache.clear();return Err(err("Interactive preview stale"))}
+ let k=linear::interactive_color::Key{revision:rev,document:digest.into(),frame,side,source_contract:"verified on fill; authoritative proof revalidates sources; pre-motion SDR".into()};
+ let hit=cache.matches(&k);if !hit{
+  let p=prepare_mode_scene(j,r,None,Some(Some(Default::default())))?;if p.status.revision!=rev||p.status.document_sha256!=digest||frame>=p.frames{return Err(err("Interactive frame outside verified revision"))}
+  let mut style=p.style.clone();style.motion=Default::default();style.render.provider=linear::tiles::Provider::Cpu;style.validate()?;
+  let mut engine=linear::Engine::new(&p.timeline,&style,Some(side),linear::budget_default(),p.original.assume_sdr)?;
+  let canvas=engine.frame(frame,&||r.check().is_err())?;engine.verify_sources()?;cache.install(k.clone(),canvas)?;
+ }
+ let source_us=start.elapsed().as_micros()as u64;let result=cache.render(&k,&program,gpu)?;
+ let status=commands::status(j)?;if status.revision!=rev||status.document_sha256!=digest{cache.clear();return Err(err("Interactive preview changed revision"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"frame":frame,"source_cache_hit":hit,"source_us":source_us,"total_us":start.elapsed().as_micros()as u64,"preview":result,"scope":"advisory cached SDR pre-motion; not export or HDR; reverify media in final proof"}))
+}

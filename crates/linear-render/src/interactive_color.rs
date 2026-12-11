@@ -15,7 +15,7 @@ impl Cache{
  pub fn install(&mut self,k:Key,base:Canvas)->Result<()>{
   if base.w==0||base.h==0||base.w.max(base.h)>768{return Err("Interactive preview bounds".into())}
   let work=Canvas::new(base.w,base.h)?;
-  self.key=Some(k);self.base=Some(base);self.work=Some(work);self.backend=None;self.last=None;self.last_program=None;self.misses+=1;Ok(())
+  self.key=Some(k);self.base=Some(base);self.work=Some(work);self.backend=None;self.last=None;self.last_program=None;self.hits=0;self.misses+=1;Ok(())
  }
  pub fn render(&mut self,k:&Key,program:&SceneProgram,gpu:bool)->Result<Preview>{
   if !self.matches(k){return Err("Interactive cache miss".into())}
@@ -25,7 +25,7 @@ impl Cache{
   let prepared=program.prepare(k.frame)?;
   if gpu&&self.backend.is_none(){self.backend=Some(Backend::new(Provider::Auto,base.w*base.h)?);}
   let prepare_us=start.elapsed().as_micros()as u64;let start=std::time::Instant::now();work.copy_linear_from(base)?;
-  let (provider,dispatches)=if gpu{let b=self.backend.as_mut().unwrap();let old=b.dispatches;crate::tiles::apply_interactive_scene(work,&prepared,b)?;(b.label().into(),b.dispatches-old)}else{work.apply_scene_program(&prepared)?;("cpu_reference".into(),0)};
+  let (provider,dispatches)=if gpu{let b=self.backend.as_mut().unwrap();let old=b.dispatches;crate::tiles::apply_interactive_scene(work,&prepared,b)?;(if b.dispatches>old{b.label().into()}else{"cpu_reference_or_neutral".into()},b.dispatches-old)}else{work.apply_scene_program(&prepared)?;("cpu_reference".into(),0)};
   let evaluate_us=start.elapsed().as_micros()as u64;let start=std::time::Instant::now();let mut before=vec![];let mut after=vec![];base.rgb8_display(&mut before);work.rgb8_display(&mut after);
   // Thread-local integer bins, deterministic reduction. No atomics per pixel.
   let n=work.linear_pixels().len();let threads=std::thread::available_parallelism().map_or(1,|v|v.get()).min(4);let chunk=n.div_ceil(threads).max(1);
