@@ -25,18 +25,37 @@ float pq(float e){
 }
 float bt(float e){e=saturate(e);return e<0.081?e/4.5:pow((e+0.099)/1.099,1.0/0.45);}
 float hlg(float e){e=saturate(e);return e<=0.5?e*e/3.0:(exp((e-0.55991073)/0.17883277)+0.28466892)/12.0;}
+groupshared uint bad[64],loY[64],hiY[64],lowBits[64],loU[64],hiU[64],loV[64],hiV[64];
 [numthreads(64,1,1)]
-void cs(uint3 id:SV_DispatchThreadID){
- uint i=id.x;if(i>=w*h)return;
- uint2 p=uint2(ox+i%w,oy+i/w);
- uint y0=Y.Load(int3(p,0));uint2 uv0=UV.Load(int3(p/2,0));
- uint mask=(1u<<shift)-1u;
- if(((y0|uv0.x|uv0.y)&mask)!=0)InterlockedAdd(audit[0],1u);
- uint y=y0>>shift;uint2 uv=uv0>>shift;
- InterlockedMin(audit[1],y);InterlockedMax(audit[2],y);
- InterlockedOr(audit[3],y&3u);
- InterlockedMin(audit[4],uv.x);InterlockedMax(audit[5],uv.x);
- InterlockedMin(audit[6],uv.y);InterlockedMax(audit[7],uv.y);
+void cs(uint3 id:SV_DispatchThreadID,uint lane:SV_GroupIndex){
+ uint i=id.x;bool validLane=i<w*h;
+ uint y=0;uint2 uv=uint2(0,0);uint invalid=0;
+ if(validLane){
+  uint2 p=uint2(ox+i%w,oy+i/w);
+  uint y0=Y.Load(int3(p,0));uint2 uv0=UV.Load(int3(p/2,0));
+  uint mask=(1u<<shift)-1u;
+  invalid=(((y0|uv0.x|uv0.y)&mask)!=0)?1u:0u;
+  y=y0>>shift;uv=uv0>>shift;
+ }
+ bad[lane]=invalid;loY[lane]=validLane?y:0xffffffffu;hiY[lane]=y;lowBits[lane]=y&3u;
+ loU[lane]=validLane?uv.x:0xffffffffu;hiU[lane]=uv.x;
+ loV[lane]=validLane?uv.y:0xffffffffu;hiV[lane]=uv.y;
+ GroupMemoryBarrierWithGroupSync();
+ [unroll] for(uint step=32;step>0;step>>=1){
+  if(lane<step){
+   uint j=lane+step;
+   bad[lane]+=bad[j];loY[lane]=min(loY[lane],loY[j]);hiY[lane]=max(hiY[lane],hiY[j]);
+   lowBits[lane]|=lowBits[j];loU[lane]=min(loU[lane],loU[j]);hiU[lane]=max(hiU[lane],hiU[j]);
+   loV[lane]=min(loV[lane],loV[j]);hiV[lane]=max(hiV[lane],hiV[j]);
+  }
+  GroupMemoryBarrierWithGroupSync();
+ }
+ if(lane==0){
+  InterlockedAdd(audit[0],bad[0]);InterlockedMin(audit[1],loY[0]);InterlockedMax(audit[2],hiY[0]);
+  InterlockedOr(audit[3],lowBits[0]);InterlockedMin(audit[4],loU[0]);InterlockedMax(audit[5],hiU[0]);
+  InterlockedMin(audit[6],loV[0]);InterlockedMax(audit[7],hiV[0]);
+ }
+ if(!validLane)return;
  float k=float(1u<<(bits-8));float maxcode=float((1u<<bits)-1);
  float l=full?float(y)/maxcode:(float(y)-16*k)/(219*k);
  float2 c=(float2(uv)-128*k)/(full?maxcode:224*k);
