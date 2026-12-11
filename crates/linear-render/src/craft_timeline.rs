@@ -11,6 +11,7 @@ pub(crate) struct Pool{entries:BTreeMap<String,Entry>,max:usize,tick:u64,opens:u
 impl Pool{
  pub fn new(headroom:u64)->Result<Self>{douno_media_io::craft_channel::capabilities()?;Ok(Self{entries:BTreeMap::new(),max:(headroom/RESERVE).min(2)as usize,tick:0,opens:0,admitted:BTreeSet::new()})}
  pub fn opens(&self)->u64{self.opens}
+ pub fn reserved(&self)->u64{self.max as u64*RESERVE}
  pub fn clear(&mut self){self.entries.clear();self.admitted.clear();}
  /// Admit a stable set per frame; excess layers use the existing renderer instead of thrashing sessions.
  pub fn begin_frame<'a>(&mut self,active:impl Iterator<Item=&'a str>){let keys:BTreeSet<String>=active.map(str::to_owned).collect();self.admitted.clear();for k in self.entries.keys().filter(|k|keys.contains(*k)).chain(keys.iter().filter(|k|!self.entries.contains_key(*k))){if self.admitted.len()>=self.max{break}self.admitted.insert(k.clone());}}
