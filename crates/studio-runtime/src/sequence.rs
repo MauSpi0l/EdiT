@@ -564,6 +564,24 @@ pub(crate) fn spatial_import(j:&Path,rev:u64,digest:&str,id:&str,local:u64,repor
  Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":source_sha256,"frame_local":local,"selection":selection,"scope":"verified static provider raster; no semantic classification by Studio"}))
 }
 
+/// Reuse the previous full temporal evidence gate, including identity,
+/// raster hashes, alpha receipt and contiguous source timing. Only read
+/// the reviewed operation; do not commit the opacity effect.
+pub(crate) fn spatial_import_track(j:&Path,rev:u64,digest:&str,id:&str,track:u64,report:Value,alpha:bool,invert:bool,r:&Runner)->Result<Value>{
+ let before=commands::status(j)?;if before.revision!=rev||before.document_sha256!=digest{return Err(err("Stale spatial track report"))}
+ if track==0{return Err(err("Choose measured object identity"))}
+ let tmp=Temp::new(&env::temp_dir())?;let file=tmp.0.join("tracking.json");let request=tmp.0.join("request.json");save_new(&file,&report)?;
+ if fs::metadata(&file)?.len()>2*1024*1024{return Err(err("Studio tracking report budget"))}
+ if alpha{super::timeline_tracking::request_alpha(j,id,track,&file,&request,r)?;}else{super::timeline_tracking::request(j,id,track,&file,&request,r)?;}
+ let q:commands::Request=serde_json::from_slice(&fs::read(&request)?)?;
+ let commands::Action::Edit{ops}=q.change else{return Err(err("Invalid reviewed tracking operation"))};
+ let [commands::Edit::SetTemporalMask{id:owner,source_sha256,track_id,mask,..}]=ops.as_slice() else{return Err(err("Expected a reviewed temporal mask"))};
+ if owner!=id||*track_id!=track||q.expected_revision!=rev{return Err(err("Tracking report identity mismatch"))}
+ let selection=linear::spatial_color::Selection{start_frame:0,hold:false,invert,masks:mask.frames.clone()};if !selection.valid(){return Err(err("Temporal color mask storage budget"))}
+ let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest{return Err(err("Tracking report revision changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":source_sha256,"track_id":track,"selection":selection,"scope":"previous full temporal evidence gate, reviewed object identity; no neural accuracy claim"}))
+}
+
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
 pub(crate) fn color_preview_visual(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,true)}
 fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,images:bool)->Result<Value>{
