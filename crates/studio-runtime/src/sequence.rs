@@ -453,7 +453,7 @@ fn color_samples(p:&Prepared,doc:&migration::Document,id:&str,r:&Runner)->Result
  let mut project=p.timeline.clone();project.tracks=vec![core::Track{id:1,kind:core::TrackKind::Video,clips:vec![clip.clone()]}];project.assets.retain(|a|a.id==clip.asset_id);
  let asset=project.assets.first().ok_or("Missing color media")?;
  // Match the source aspect ratio, avoiding black letterbox statistics.
- let [w,h]=source_geometry(r,&asset.path,p.original.assume_sdr)?;project.profile.width=w&!1;project.profile.height=h&!1;project.profile.validate()?;
+ let [w,h]=source_geometry(r,&asset.path,p.original.assume_sdr)?;project.profile.width=u32::try_from(w&!1)?;project.profile.height=u32::try_from(h&!1)?;project.profile.validate()?;
  let style=Style::default();let mut engine=linear::Engine::new_tiled(&project,&style,Some(192),linear::budget_default(),p.original.assume_sdr)?;
  let mut positions=vec![0,clip.frames/4,clip.frames/2,clip.frames.saturating_mul(3)/4,clip.frames-1];positions.sort_unstable();positions.dedup();
  let table=linear::compositor::transfer_table(douno_color::Transfer::Bt709);
