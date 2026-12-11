@@ -145,7 +145,7 @@ public:
  void layer(UINT id,UINT ordinal,uint64_t editorial,ResidentGpu& resident,UINT ox,UINT oy,UINT tw,UINT th,const PlaneBridge::Editorial& e){
   require(id<sources.size()&&sources[id],"timeline layer source missing");auto& s=*sources[id];
   require(s.plan.indexed&&s.stagedOrdinal==ordinal&&s.editorialId==editorial,"stale native layer identity");
-  s.bridge.layer(resident,ox,oy,tw,th,e);
+  auto params=e;params.pad0=float(s.plan.chroma);s.bridge.layer(resident,ox,oy,tw,th,params);
  }
  void close(UINT id){require(id<sources.size()&&sources[id],"native source absent");sources[id].reset();budget.set(id,0);}
  uint64_t used()const{return budget.total();}
