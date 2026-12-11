@@ -138,8 +138,10 @@ def align_audio(folder,reference,displayed):
     return {"endpoint_token":fmt["endpoint_token"],"correlation_anchors":len(anchors),"min_correlation":min(a[2] for a in anchors),"audio_discontinuities":bad,"scope":"WASAPI endpoint PCM correlated to editorial reference; not acoustic speaker latency"}
 
 def patch_targets():
-    # D65 gray and P3-D65 primaries represented inside Rec.2020.
-    return {**{f"gray_{n}":(float(n),.3127,.3290) for n in (1,10,100,203,400,800)},"red":(100.,.680,.320),"green":(100.,.265,.690),"blue":(30.,.150,.060)}
+    # D65 gray and P3-like primaries strictly inside Rec.2020. P3 red
+    # (0.680, 0.320) is slightly outside the Rec.2020 triangle; use
+    # (0.670, 0.320) rather than clipping or relaxing the gamut check.
+    return {**{f"gray_{n}":(float(n),.3127,.3290) for n in (1,10,100,203,400,800)},"red":(100.,.670,.320),"green":(100.,.265,.690),"blue":(30.,.150,.060)}
 
 def color_gate(rows):
     # Independent colorimeter measurements of a declared PQ patch set.
