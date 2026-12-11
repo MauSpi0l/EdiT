@@ -15,21 +15,27 @@ fn response(input:&mut impl Read,tag:&[u8;4],frame:Option<u64>)->Result<()>{
  if let Some(frame)=frame{let mut f=[0;8];input.read_exact(&mut f)?;if u64::from_le_bytes(f)!=frame{return Err(err("Resident GPU frame acknowledgement mismatch"))}}
  Ok(())
 }
-struct Pipe{out:ChildStdin,input:ChildStdout,frame:u64,raw:Vec<u8>,uploads:u64,layers:u64}
+struct Pipe{out:ChildStdin,input:ChildStdout,frame:u64,raw:Vec<u8>,uploads:u64,layers:u64,uniform:u64}
 impl Pipe{
  fn packet(&mut self,tag:&[u8;4],data:&[u8])->Result<()>{self.out.write_all(&header(tag,self.frame,data.len())?)?;self.out.write_all(data)?;Ok(())}
  fn prepare(&mut self,e:&mut linear::Engine<'_>,frame:u64,slot:u32,cfg:&linear::hdr_delivery::Settings,cancel:&AtomicBool)->Result<Value>{
-  let t=Instant::now();self.frame=frame;self.uploads=0;self.layers=0;
+  let t=Instant::now();self.frame=frame;self.uploads=0;self.layers=0;self.uniform=0;
   let mut p=[0;12];p[..4].copy_from_slice(&slot.to_le_bytes());p[4..8].copy_from_slice(&(cfg.knee_nits as f32).to_le_bytes());p[8..].copy_from_slice(&(cfg.peak_nits as f32).to_le_bytes());
   self.packet(b"GBEG",&p)?;e.hdr_surface(frame,self,&||cancel.load(Ordering::Acquire))?;
   self.packet(b"GEND",&[])?;self.out.flush()?;response(&mut self.input,b"RDY8",Some(frame))?;
-  Ok(json!({"frame":frame,"slot":slot,"source_tile_upload_bytes":self.uploads,"layer_dispatches":self.layers,"compositor_gpu_readback_bytes":0,"packed_frame_pipe_bytes":0,"decoder_opens":e.opens,"prepare_ms":t.elapsed().as_millis(),"scope":"GPU texture ready, not physical presentation"}))
+  Ok(json!({"frame":frame,"slot":slot,"source_tile_upload_bytes":self.uploads,"layer_dispatches":self.layers,"uniform_tile_layers":self.uniform,"compositor_gpu_readback_bytes":0,"packed_frame_pipe_bytes":0,"decoder_opens":e.opens,"prepare_ms":t.elapsed().as_millis(),"scope":"GPU texture ready, not physical presentation"}))
  }
  fn show(&mut self,frame:u64,slot:u32)->Result<Value>{let t=Instant::now();self.frame=frame;self.packet(b"SHOW",&slot.to_le_bytes())?;self.out.flush()?;response(&mut self.input,b"DONE",Some(frame))?;Ok(json!({"frame":frame,"present_ack_ms":t.elapsed().as_millis(),"packed_frame_pipe_bytes":0,"scope":"same-device GPU CopyResource then DXGI Present S_OK; not actual display event"}))}
 }
 impl HdrSurfaceSink for Pipe{
  fn begin_tile(&mut self,r:Region)->Result<()>{let mut p=[0;16];for(i,v)in [r.x,r.y,r.w,r.h].into_iter().enumerate(){p[i*4..i*4+4].copy_from_slice(&u32::try_from(v)?.to_le_bytes())}self.packet(b"TILE",&p)}
  fn layer(&mut self,pixels:&[Pixel])->Result<()>{
+  if let Some(first)=pixels.first(){
+   let values=[first.rgb[0],first.rgb[1],first.rgb[2],first.a];let bits=values.map(f32::to_bits);
+   if values.iter().all(|v|v.is_finite())&&pixels.iter().all(|p|[p.rgb[0],p.rgb[1],p.rgb[2],p.a].map(f32::to_bits)==bits){
+    let mut raw=[0;16];for(i,v)in values.into_iter().enumerate(){raw[i*4..i*4+4].copy_from_slice(&v.to_le_bytes())}self.packet(b"SOLI",&raw)?;self.uploads+=16;self.layers+=1;self.uniform+=1;return Ok(())
+   }
+  }
   self.raw.clear();
   for p in pixels{for v in [p.rgb[0],p.rgb[1],p.rgb[2],p.a]{if !v.is_finite(){return Err(err("Nonfinite HDR tile"))}self.raw.extend(v.to_le_bytes())}}
   self.out.write_all(&header(b"LAYR",self.frame,self.raw.len())?)?;self.out.write_all(&self.raw)?;
@@ -47,7 +53,7 @@ impl Session{
   let mut child=cmd.spawn()?;let out=child.stdin.take().ok_or("Missing resident input")?;let input=child.stdout.take().ok_or("Missing resident output")?;
   let(tx,rx)=mpsc::sync_channel::<Work>(1);let(ready,init)=mpsc::sync_channel::<Result<()>>(1);let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();let journal=j.to_path_buf();let hash=digest.to_owned();
   let thread=std::thread::spawn(move||{
-   let mut pipe=Pipe{out,input,frame:0,raw:vec![],uploads:0,layers:0};
+   let mut pipe=Pipe{out,input,frame:0,raw:vec![],uploads:0,layers:0,uniform:0};
    let cfg=linear::hdr_delivery::Settings::default();
    let prepared=(||->Result<_>{response(&mut pipe.input,b"OKAY",None)?;let(t,mut style,_)=sequence::prepare_hdr_monitor(&journal,rev,&hash)?;style.render.provider=linear::tiles::Provider::Cpu;style.render.tile_size=style.render.tile_size.min(512);Ok((t,style))})();
    let(t,style)=match prepared{Ok(v)=>v,Err(e)=>{let _=ready.send(Err(e));return}};
