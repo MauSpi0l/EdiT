@@ -622,6 +622,35 @@ pub(crate) fn brand_measure(j:&Path,rev:u64,digest:&str,id:&str,local:u64,roi:&l
  Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"local":local,"target_lab_d65":target,"before":before,"after":after,"delta_e00_before":d0,"delta_e00_after":d1,"scope":"regional mean source versus clip color graph including LUT, not full composite/export or physical product measurement"}))
 }
 
+/// Explicit HDR-only proposal. The full-resolution compositor processes
+/// Rec.2020 absolute light; only the displayed proof is downsampled.
+pub(crate) fn hdr_color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{
+ let commands::Action::Edit{ops}=&request.change else{return Err(err("Expected HDR grade edit"))};
+ let [commands::Edit::SetColorProgram{id,program,..}]=ops.as_slice() else{return Err(err("One HDR clip grade required"))};
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=request.expected_revision{return Err(err("Stale HDR grade request"))}
+ commands::apply(&doc,ops)?;let receipt=commands::preview(j,request)?;
+ let cfg=linear::hdr_delivery::Settings::default();let p=prepare_mode(j,r,Some(&cfg))?;
+ if p.status.revision!=status.revision||p.status.document_sha256!=status.document_sha256{return Err(err("HDR preview revision changed"))}
+ let(index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).enumerate().find(|(_,i)|i.id==*id).ok_or("Unknown HDR clip")?;
+ let(at,n)=span(item)?;if frame<at||frame>=at+n{return Err(err("Frame outside HDR clip"))}
+ let compiled=program.compile(n)?;if !compiled.is_hdr(){return Err(err("HDR program required"))}
+ let mut style=p.style.clone();style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);linear::hdr_pipeline::check_style(&cfg,&style)?;
+ let tmp=Temp::new(&env::temp_dir())?;let a=tmp.0.join("before.ppm");let b=tmp.0.join("after.ppm");
+ fn render(p:&Prepared,style:&Style,cfg:&linear::hdr_delivery::Settings,frame:u64,path:&Path,r:&Runner)->Result<String>{
+  let mut e=linear::Engine::new_hdr_monitor(&p.timeline,style,linear::budget_default(),cfg)?;
+  let(w,h)=(e.width as usize,e.height as usize);let mut bytes=vec![];e.frame_bytes(frame,true,&mut bytes,&||r.check().is_err())?;
+  if bytes.len()!=w*h*3{return Err(err("Unexpected HDR proof geometry"))}
+  let scale=(480./w.max(h)as f64).min(1.);let (dw,dh)=((w as f64*scale).round().max(1.)as usize,(h as f64*scale).round().max(1.)as usize);
+  let mut ppm=format!("P6\n{dw} {dh}\n255\n").into_bytes();for y in 0..dh{for x in 0..dw{let k=((y*h/dh)*w+x*w/dw)*3;ppm.extend_from_slice(&bytes[k..k+3])}}fs::write(path,ppm)?;
+  bytes.clear();e.hdr_pq10(frame,&mut bytes,&||r.check().is_err())?;if bytes.len()!=w*h*4{return Err(err("Unexpected PQ10 proof geometry"))}
+  e.verify_sources()?;Ok(format!("{:x}",Sha256::digest(&bytes)))
+ }
+ let pq_before=render(&p,&p.style,&cfg,frame,&a,r)?;let pq_after=render(&p,&style,&cfg,frame,&b,r)?;
+ let now=commands::status(j)?;if now.revision!=status.revision||now.document_sha256!=status.document_sha256||fingerprint(&p.original)?!=p.input_hash{return Err(err("HDR proof dependencies changed"))}
+ fn hex(p:&Path)->Result<String>{use std::fmt::Write;let mut s=String::new();for b in fs::read(p)?{write!(&mut s,"{b:02x}")?}Ok(s)}
+ Ok(json!({"revision":status.revision,"document_sha256":status.document_sha256,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"before_ppm_hex":hex(&a)?,"after_ppm_hex":hex(&b)?,"before":timeline_scopes::summarize_visual(&a)?,"after":timeline_scopes::summarize_visual(&b)?,"pq10_before_sha256":pq_before,"pq10_after_sha256":pq_after,"settings":cfg,"scope":"absolute linear Rec.2020 HDR processing and PQ10 hashes; downsampled SDR tone-mapped viewing proof, scopes on SDR proof only; no physical HDR calibration"}))
+}
+
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
 pub(crate) fn color_preview_visual(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,true)}
 fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,images:bool)->Result<Value>{
