@@ -13,3 +13,10 @@ const decode=extract('function decodeColorProof(hex)','function drawColorProof()
 const p='50360a3120310a3235350aff0080';const image=decode(p);assert.deepEqual([image.w,image.h,...image.rgb],[1,1,255,0,128]);
 for(const bad of ['',p+'00',p.slice(0,-2),'GG',p.replace('5036','5035')])assert.throws(()=>decode(bad));
 console.log('COLOR_C1_UI_CONTRACT: syntax, unique IDs, proof validation (6 cases), isolated draft values');
+
+const add=extract('function addCurvePoint(q)',"$('gradePointAdd').onclick",'addCurvePoint');
+const identity={i:0,neutral:null,scale:1e6,points:[]};
+assert.equal(add(identity),true);assert.deepEqual(identity.points,[[0,0],[500000,500000],[1000000,1000000]]);
+assert.equal(add(identity),true);assert.ok(identity.points.every(p=>p[0]===p[1]));
+const periodic={i:4,neutral:0,scale:1000,points:[[100000,1000],[900000,3000]]};assert.equal(add(periodic),true);assert.deepEqual(periodic.points,[[100000,1000],[500000,2000],[900000,3000]]);
+console.log('COLOR_C1_CURVE_INSERT: neutral and periodic interpolation');
