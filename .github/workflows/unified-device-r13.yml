@@ -7,6 +7,8 @@ on:
       - 'tools/native-media-ingest/**'
       - 'crates/linear-render/examples/native_ingest_r12.rs'
       - 'crates/linear-render/examples/r13/**'
+      - 'crates/linear-render/src/**'
+      - 'crates/studio-runtime/src/resident_hdr.rs'
       - '.github/workflows/unified-device-r13.yml'
       - 'docs/UNIFIED-NATIVE-DEVICE-R13.md'
   workflow_dispatch:
@@ -54,3 +56,5 @@ jobs:
       - run: rustup toolchain install 1.85.0 --profile minimal
       - run: cargo +1.85.0 test --locked -p douno-linear-render --example native_ingest_r12
       - run: cargo +1.85.0 build --locked -p douno-linear-render --example native_ingest_r12
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib native_layer_tests
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib resident_hdr::tests
