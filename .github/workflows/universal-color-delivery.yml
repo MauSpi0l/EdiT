@@ -1,7 +1,7 @@
 name: Universal Color Delivery R5
 on:
   push:
-    branches: ['feature/universal-color-delivery-r5']
+    branches: ['feature/universal-color-delivery-r5', 'feature/hdr-studio-r6-audit']
   workflow_dispatch:
 permissions:
   contents: read
