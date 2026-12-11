@@ -104,7 +104,7 @@ pub struct NativeLayer{pub clip_id:u64,pub ordinal:usize,pub params:[f32;14]}
 impl NativeLayer{
  pub(crate) fn from_layer(clip_id:u64,ordinal:usize,l:&Layer,frame:u64)->Option<Self>{
   use crate::compositor::{animated,Shape,Blend};
-  if l.color_program.is_some()||l.projective.is_some()||l.chroma.is_some()||l.roto.is_some()||l.raster_mask.is_some()||l.temporal_mask.is_some()||l.contour_mask.is_some()||l.graph.is_some()||!l.color_layers.is_empty()||l.brightness!=0.||l.saturation!=1.||!matches!(l.blend,Blend::Normal){return None}
+  if l.camera_matrix.is_some()||l.color_program.is_some()||l.projective.is_some()||l.chroma.is_some()||l.roto.is_some()||l.raster_mask.is_some()||l.temporal_mask.is_some()||l.contour_mask.is_some()||l.graph.is_some()||!l.color_layers.is_empty()||l.brightness!=0.||l.saturation!=1.||!matches!(l.blend,Blend::Normal){return None}
   let mut mask=[0.,0.,0.,1.,1.,0.,0.];
   if let Some(m)=&l.mask{let center=crate::tracking::center(&l.mask_keys,frame,m.center);mask=[match m.shape{Shape::Rectangle=>1.,Shape::Ellipse=>2.},center[0],center[1],m.size[0],m.size[1],m.feather,if m.invert{1.}else{0.}];}
   let params=[animated(&l.zoom_keys,frame,l.zoom),animated(&l.x_keys,frame,l.position[0]),animated(&l.y_keys,frame,l.position[1]),animated(&l.rotation_keys,frame,l.rotation_deg).to_radians(),animated(&l.opacity_keys,frame,l.opacity),2f32.powf(l.exposure_ev),if l.flip{1.}else{0.},mask[0],mask[1],mask[2],mask[3],mask[4],mask[5],mask[6]];

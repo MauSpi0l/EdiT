@@ -30,7 +30,7 @@ pub struct CurveControl{pub axis:Axis,pub coordinates:Coordinates,pub curve:Curv
 pub struct SurfaceControl{pub x_axis:Axis,pub y_axis:Axis,pub target:Axis,pub grid:GridSpec,pub strength:f32}
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SceneProgram{#[serde(default)]pub detail:Option<DetailControl>,#[serde(default)]pub primaries:PrimaryStack,#[serde(default)]pub curves:Vec<CurveControl>,#[serde(default)]pub surfaces:Vec<SurfaceControl>}
+pub struct SceneProgram{#[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub camera_sources:std::collections::BTreeMap<String,douno_color::craft_full::ColorSpace>,#[serde(default)]pub detail:Option<DetailControl>,#[serde(default)]pub primaries:PrimaryStack,#[serde(default)]pub curves:Vec<CurveControl>,#[serde(default)]pub surfaces:Vec<SurfaceControl>}
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DetailControl{pub filter:TonalDetail,pub radius:usize}
@@ -40,6 +40,7 @@ impl SceneProgram{
  pub fn halo(&self)->usize{self.detail.filter(|d|d.filter.amount!=0.).map_or(0,|d|d.radius)}
  pub fn prepare(&self,frame:u64)->Result<Prepared>{self.prepare_gamut(frame,Gamut::Bt709)}
  pub fn prepare_gamut(&self,frame:u64,gamut:Gamut)->Result<Prepared>{
+  if self.camera_sources.len()>64||self.camera_sources.iter().any(|(id,s)|id.len()!=64||!id.bytes().all(|b|b.is_ascii_hexdigit())||!s.is_log()){return Err("Invalid camera source interpretation".into())}
   if let Some(d)=self.detail{if !(1..=128).contains(&d.radius){return Err("Invalid scene detail radius".into())}d.filter.apply(ScenePixel::new([0.18;3],1.,gamut)?,0.18)?;}
   if self.curves.len()>32||self.surfaces.len()>16{return Err("Scene curve budget".into())}
   let mut curves=Vec::new();for c in &self.curves{
@@ -110,7 +111,7 @@ impl Canvas{
  use super::*;
  use douno_color::authority::scene::{Extrapolation,curves::Interpolation,primary::{Control,Influence,Primary}};
  #[test]fn compositor_open_domain(){let mut c=Canvas::new(2,1).unwrap();c.pixels[0]=crate::compositor::Pixel::from_straight([-0.25,0.18,4.],0.5);
- let s=SceneProgram{primaries:PrimaryStack{controls:vec![Control{influence:Influence::All,strength:1.,operations:vec![Primary::Exposure{ev:1.}]}]},curves:vec![CurveControl{axis:Axis::Rgb,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,0.],[1.,2.]],interpolation:Interpolation::Linear,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true},strength:1.,keys:vec![],region:None,protection:vec![],geometry_keys:vec![]}],surfaces:vec![],detail:None};
+ let s=SceneProgram{primaries:PrimaryStack{controls:vec![Control{influence:Influence::All,strength:1.,operations:vec![Primary::Exposure{ev:1.}]}]},curves:vec![CurveControl{axis:Axis::Rgb,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,0.],[1.,2.]],interpolation:Interpolation::Linear,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true},strength:1.,keys:vec![],region:None,protection:vec![],geometry_keys:vec![]}],surfaces:vec![],detail:None,camera_sources:Default::default()};
  c.apply_scene_program(&s.prepare(0).unwrap()).unwrap();assert_eq!(c.pixels[0].a,0.5);assert_eq!(c.pixels[0].rgb[0],-0.5);assert_eq!(c.pixels[0].rgb[2],8.);}
 }
 
@@ -162,7 +163,7 @@ impl SceneProgram{
  use douno_color::authority::scene::{Extrapolation,curves::Interpolation};
  #[test]fn geometry_animation(){let c=CurveControl{axis:Axis::Rgb,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,0.],[1.,1.]],interpolation:Interpolation::Hermite,extrapolation:Extrapolation::Linear,tangents:vec![1.,1.],periodic:false,monotone:true,no_overshoot:true},strength:1.,keys:vec![],region:None,protection:vec![],geometry_keys:vec![GeometryKey{frame:0,points:vec![[0.,0.],[1.,1.]],tangents:vec![1.,1.]},GeometryKey{frame:10,points:vec![[0.,0.],[2.,2.]],tangents:vec![0.5,0.5]}]};let m=c.geometry_at(5).unwrap();assert_eq!(m.points[1],[1.5,1.5]);assert_eq!(m.tangents,[0.75,0.75]);}
  #[test]fn hdr_scale_and_camera_adapter(){use douno_color::authority::*;use douno_color::craft_full::ColorSpace;
- let mut c=Canvas::new(1,1).unwrap();let signal=Signal::camera_log_rgb(ColorSpace::SLog3SGamut3,10,Range::Full).unwrap();c.compose_camera_rgb(signal,&[[420./1023.,420./1023.,420./1023.,1.]],Gamut::Bt2020,0.0203).unwrap();let p=SceneProgram::default().prepare_gamut(0,Gamut::Bt2020).unwrap();let before=c.pixels[0];c.apply_scene_scaled(&p,0.0203).unwrap();assert_eq!(c.pixels[0],before);assert!((before.rgb[0]-0.18*0.0203).abs()<2e-6);}
+ let mut c=Canvas::new(1,1).unwrap();let signal=Signal{matrix:Matrix::Rgb,range:Range::Full,layout:Layout::Rgb,bits:10,alpha:Alpha::Opaque,intent:Intent::Managed(ColorSpace::SLog3SGamut3),chroma:None,peak_nits:None,route:Route::NativeHighDepth};c.compose_camera_rgb(signal,&[[420./1023.,420./1023.,420./1023.,1.]],Gamut::Bt2020,0.0203).unwrap();let p=SceneProgram::default().prepare_gamut(0,Gamut::Bt2020).unwrap();let before=c.pixels[0];c.apply_scene_scaled(&p,0.0203).unwrap();assert_eq!(c.pixels[0],before);assert!((before.rgb[0]-0.18*0.0203).abs()<2e-6);}
  #[test]fn audit_detects_reverse(){let c=CurveControl{axis:Axis::Rgb,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,1.],[1.,0.]],interpolation:Interpolation::Linear,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true},strength:1.,keys:vec![],region:None,protection:vec![],geometry_keys:vec![]};let s=SceneProgram{curves:vec![c],..Default::default()};assert_eq!(s.audit_neutral(0,Gamut::Bt709,0.,1.,1024,0.5,0.5).unwrap()["passed"],false);}
 }
 
