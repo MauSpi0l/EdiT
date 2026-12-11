@@ -6,6 +6,7 @@
 #include <d3d11.h>
 #include <d3d10.h>
 #include <dxgi.h>
+#include <dxgi1_4.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -68,6 +69,7 @@ static void emit_color(IMFAttributes* a){
  emit_attr(a,MF_MT_VIDEO_CHROMA_SITING,"chroma_siting");
 }
 #include "plane_bridge.hpp"
+#include "color_fixture.hpp"
 struct Request{unsigned ordinal;bool seek;LONGLONG pts;};
 struct Plan{unsigned signal=0,full=0;std::vector<Request> frames;std::wstring reference;};
 static Plan read_plan(const wchar_t* path){
@@ -132,6 +134,7 @@ static int probe(const std::wstring& path,bool ten,unsigned limit,const Plan* pl
  ComPtr<ID3D10Multithread> mt;ck(ctx.As(&mt),"D3D multithread");mt->SetMultithreadProtected(TRUE);
  ComPtr<IDXGIDevice> dx;ck(dev.As(&dx),"IDXGIDevice");
  ComPtr<IDXGIAdapter> ad;ck(dx->GetAdapter(&ad),"GetAdapter");
+ ComPtr<IDXGIAdapter3> memory; (void)ad.As(&memory);
  ComPtr<IDXGIAdapter1> ad1;ck(ad.As(&ad1),"IDXGIAdapter1");
  DXGI_ADAPTER_DESC1 adapter{};ck(ad1->GetDesc1(&adapter),"GetDesc1");
  require(!(adapter.Flags&DXGI_ADAPTER_FLAG_SOFTWARE),"software adapter forbidden");
@@ -187,9 +190,11 @@ static int probe(const std::wstring& path,bool ten,unsigned limit,const Plan* pl
  <<",\"native_color\":{";std::cout<<"\"observed\":true";emit_color(native.Get());
  std::cout<<"},\"output_color\":{\"observed\":true";emit_color(current.Get());
  std::cout<<"},\"physical\":\"NOT_MEASURED\"}\n";
+ LARGE_INTEGER sessionStart{};QueryPerformanceCounter(&sessionStart);
  unsigned count=0;LONGLONG prev=(std::numeric_limits<LONGLONG>::min)();
  DWORD actual_stream=0;bool eos=false;
  while(count<limit){
+   LARGE_INTEGER requestStart{},composed{},composeStart{};QueryPerformanceCounter(&requestStart);
    if(plan&&plan->frames[count].seek){
     PROPVARIANT at{};at.vt=VT_I8;at.hVal.QuadPart=plan->frames[count].pts;
     ck(reader->SetCurrentPosition(GUID_NULL,at),"native seek");prev=(std::numeric_limits<LONGLONG>::min)();
@@ -216,17 +221,27 @@ static int probe(const std::wstring& path,bool ten,unsigned limit,const Plan* pl
    ComPtr<IUnknown> owner_id;ck(owner.As(&owner_id),"surface device identity");
    require(owner_id.Get()==identity.Get(),"surface device mismatch");
    std::array<UINT,8> audit{};
-   if(bridge){audit=bridge->compose(texture.Get(),sub,count);if(reference.is_open())bridge->compare_reference(reference);}
+   QueryPerformanceCounter(&composeStart);
+   if(bridge)audit=bridge->compose(texture.Get(),sub,count);
+   QueryPerformanceCounter(&composed);
+   if(bridge&&reference.is_open())bridge->compare_reference(reference);
+   DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+   bool memoryOk=memory&&SUCCEEDED(memory->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info));
    std::cout<<"{\"kind\":\"frame\",\"ordinal\":"<<(plan?plan->frames[count].ordinal:count)<<",\"pts_100ns\":"<<pts
    <<",\"subresource\":"<<sub<<",\"array_size\":"<<desc.ArraySize<<",\"texture_width\":"<<desc.Width
-   <<",\"texture_height\":"<<desc.Height<<",\"read_qpc_ticks\":"<<(end.QuadPart-start.QuadPart);
+   <<",\"texture_height\":"<<desc.Height<<",\"read_qpc_ticks\":"<<(end.QuadPart-start.QuadPart)
+   <<",\"compose_qpc_ticks\":"<<(composed.QuadPart-composeStart.QuadPart)<<",\"request_qpc_ticks\":"<<(composed.QuadPart-requestStart.QuadPart)
+   <<",\"local_usage_bytes\":";
+   if(memoryOk)std::cout<<info.CurrentUsage;else std::cout<<"null";
+   std::cout<<",\"local_budget_bytes\":";if(memoryOk)std::cout<<info.Budget;else std::cout<<"null";
    if(bridge)std::cout<<",\"gpu_copies\":1,\"pixel_readback_bytes\":"<<(reference.is_open()?uint64_t(w)*h*3*(ten?2:1)/2:0)
    <<",\"reference_plane_exact\":"<<(reference.is_open()?"true":"null")<<",\"audit_readback_bytes\":32,\"yuv_audit\":["<<audit[0]<<","<<audit[1]<<","<<audit[2]<<","<<audit[3]<<","<<audit[4]<<","<<audit[5]<<","<<audit[6]<<","<<audit[7]<<"],\"resident_pq10\":true";
    std::cout<<"}\n";
    ++count;
  }
  require(count>0,"no decoded samples");if(reference.is_open())require(reference.peek()==std::char_traits<char>::eof(),"extra reference bytes");
- std::cout<<"{\"kind\":\"complete\",\"frames\":"<<count<<",\"eos\":"<<(eos?"true":"false")
+ LARGE_INTEGER sessionEnd{};QueryPerformanceCounter(&sessionEnd);
+ std::cout<<"{\"kind\":\"complete\",\"session_qpc_ticks\":"<<(sessionEnd.QuadPart-sessionStart.QuadPart)<<",\"frames\":"<<count<<",\"eos\":"<<(eos?"true":"false")
  <<",\"surface_contract\":\"passed\",\"physical\":\"NOT_MEASURED\"}\n";
  return 0;
 }
@@ -239,6 +254,7 @@ int wmain(int argc,wchar_t** argv){
    if(FAILED(hr)&&errors)std::fprintf(stderr,"%.*s\n",int(errors->GetBufferSize()),static_cast<const char*>(errors->GetBufferPointer()));
    ck(hr,"ingest HLSL self-test");return resident_self_test();
   }
+  if(argc==3&&std::wstring(argv[1])==L"--color-fixture")return color_fixture(argv[2]);
   if(argc==5&&std::wstring(argv[1])==L"--plan"){
    std::wstring fmt=argv[3];require(fmt==L"nv12"||fmt==L"p010","invalid requested format");
    auto plan=read_plan(argv[4]);return probe(local_mp4(argv[2]),fmt==L"p010",static_cast<unsigned>(plan.frames.size()),&plan);
