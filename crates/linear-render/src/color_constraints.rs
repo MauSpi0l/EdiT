@@ -24,11 +24,12 @@ pub struct Weights{pub objective:f64,pub color:f64,pub clipping:f64,pub temporal
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request{
+ #[serde(default)]pub goal:Option<Goal>,
  pub base:SceneProgram,pub gamut:Gamut,pub train:Vec<Sample>,pub holdout:Vec<Sample>,pub limits:Limits,pub weights:Weights,
  #[serde(default)]pub require_protection:bool,
 }
 #[derive(Clone,Copy,Debug,Default,Serialize)]
-pub struct Score{pub objective:f64,pub protected_max:f64,pub protected_rms:f64,pub new_clip:usize,pub temporal_max:f64,pub temporal_rms:f64,pub total:f64,pub targets:usize,pub protected:usize}
+pub struct Score{pub objective:f64,pub protected_max:f64,pub protected_rms:f64,pub new_clip:usize,pub temporal_max:f64,pub temporal_rms:f64,pub temporal_pairs:usize,pub total:f64,pub targets:usize,pub protected:usize}
 #[derive(Clone,Debug,Serialize)]
 pub struct Proposal{pub program:SceneProgram,pub accepted:bool,pub reason:String,pub before:Score,pub after:Score,pub train_before:Score,pub train_after:Score,pub evaluated:usize,pub parameters:[f32;7],pub c6:Option<Score>}
 fn norm(x:[f32;3],y:[f32;3])->f64{(0..3).map(|i|(x[i]as f64-y[i]as f64).powi(2)).sum::<f64>().sqrt()}
@@ -44,7 +45,7 @@ fn valid(r:&Request)->Result<()>{
  // Partition by frames: adjacent or identical pixels cannot leak into holdout.
  let train_frames:std::collections::BTreeSet<_>=r.train.iter().map(|s|s.frame).collect();
  if r.holdout.iter().any(|s|train_frames.contains(&s.frame)){return Err("Holdout must use disjoint frames".into())}
- r.base.prepare_gamut(0,r.gamut)?;Ok(())
+ if let Some(g)=&r.goal{g.validate()?;}r.base.prepare_gamut(0,r.gamut)?;Ok(())
 }
 fn eval(p:&SceneProgram,g:Gamut,s:&[Sample])->Result<Vec<[f32;3]>>{
  let mut frames=std::collections::BTreeMap::new();
@@ -63,17 +64,17 @@ fn score(r:&Request,s:&[Sample],base:&[[f32;3]],out:&[[f32;3]],complexity:f64)->
   if let Some(t)=p.track{tracks.entry(t).or_default().push((p.frame,std::array::from_fn(|i|a[i]-b[i])));}
  }
  let mut n=0;for t in tracks.values_mut(){t.sort_by_key(|v|v.0);for p in t.windows(2){let e=norm(p[0].1,p[1].1);v.temporal_max=v.temporal_max.max(e);v.temporal_rms+=e*e;n+=1;}}
- v.objective=(v.objective/v.targets.max(1)as f64).sqrt();v.protected_rms=(v.protected_rms/v.protected.max(1)as f64).sqrt();v.temporal_rms=(v.temporal_rms/n.max(1)as f64).sqrt();
+ v.objective=(v.objective/v.targets.max(1)as f64).sqrt();v.protected_rms=(v.protected_rms/v.protected.max(1)as f64).sqrt();v.temporal_rms=(v.temporal_rms/n.max(1)as f64).sqrt();v.temporal_pairs=n;
  v.total=r.weights.objective*v.objective+r.weights.color*v.protected_rms+r.weights.clipping*v.new_clip as f64/(s.len()*3)as f64+r.weights.temporal*v.temporal_rms+r.weights.complexity*complexity;v
 }
 fn feasible(r:&Request,s:Score)->bool{s.protected_max<=r.limits.protected_max as f64&&s.new_clip<=r.limits.new_clip_max&&s.temporal_max<=r.limits.temporal_max as f64}
-fn candidate(base:&SceneProgram,x:[f32;7])->SceneProgram{
- let mut p=base.clone();let mut push=|inf,op|p.primaries.controls.push(Control{influence:inf,strength:1.,operations:vec![op]});
+fn candidate(base:&SceneProgram,x:[f32;7],goal:Option<&Goal>)->SceneProgram{
+ let mut p=base.clone();let mut controls=vec![];let mut push=|inf,op|controls.push(Control{influence:inf,strength:1.,operations:vec![op]});
  if x[0]!=0.{push(Influence::Shadows{end:-0.25,feather:2.},Primary::Exposure{ev:x[0]});}
  if x[1]!=0.{push(Influence::All,Primary::Contrast{pivot:0.18,slope:2f32.powf(x[1]),toe:0.,shoulder:0.,axis:Axis::Luminance});}
  if x[2]!=0.{push(Influence::All,Primary::PerceptualSaturation{factor:2f32.powf(x[2])});}
  if x[3]!=0.{push(Influence::Highlights{start:1.,feather:2.},Primary::Exposure{ev:x[3]});}
- if x[4]!=0.||x[5]!=0.||x[6]!=0.{push(Influence::All,Primary::Wheel{ev:0.,tint:[x[4],x[5],x[6]]});}p
+ if x[4]!=0.||x[5]!=0.||x[6]!=0.{push(Influence::All,Primary::Wheel{ev:0.,tint:[x[4],x[5],x[6]]});}if !controls.is_empty(){p.constraint_layers.push(crate::scene_program::ConstraintLayer{primaries:douno_color::authority::scene::primary::PrimaryStack{controls},goal:goal.cloned()});}p
 }
 fn complexity(x:[f32;7])->f64{x.iter().map(|v|v.abs()as f64).sum()}
 /// Exact same graph as preview/export. Holdout is evaluated once after search:
@@ -84,10 +85,10 @@ pub fn solve(r:&Request)->Result<Proposal>{
  let mut x=[0f32;7];let mut best=before;let mut evaluated=0;
  for step in [0.5,0.25,0.125,0.0625,0.03125]{
   for _ in 0..2{let mut changed=false;for i in 0..7{let current=x;for sign in [-1.,1.]{let mut a=current;let scale:f32=if i>=4{0.1}else{1.};a[i]=(a[i]+sign*step*scale).clamp(-2.*scale,2.*scale);if a==x{continue}
-   let p=candidate(&r.base,a);evaluated+=1;if let Ok(out)=eval(&p,r.gamut,&r.train){let s=score(r,&r.train,&b,&out,complexity(a));if feasible(r,s)&&s.total+1e-10<best.total{x=a;best=s;changed=true;}}
+   let p=candidate(&r.base,a,r.goal.as_ref());evaluated+=1;if let Ok(out)=eval(&p,r.gamut,&r.train){let s=score(r,&r.train,&b,&out,complexity(a));if feasible(r,s)&&s.total+1e-10<best.total{x=a;best=s;changed=true;}}
   }}if !changed{break}}
  }
- let p=candidate(&r.base,x);let hs=score(r,&r.holdout,&h,&eval(&p,r.gamut,&r.holdout)?,complexity(x));
+ let p=candidate(&r.base,x,r.goal.as_ref());let hs=score(r,&r.holdout,&h,&eval(&p,r.gamut,&r.holdout)?,complexity(x));
  let accepted=feasible(r,best)&&feasible(r,hs)&&before.objective-best.objective>r.limits.min_improvement&&hb.objective-hs.objective>r.limits.min_improvement&&hs.total<hb.total;
  let reason=if accepted{"validated on disjoint holdout"}else if !feasible(r,hs){"holdout violates protected color, clipping or temporal limits"}else{"insufficient independent improvement; retain original"};
  Ok(Proposal{program:if accepted{p}else{r.base.clone()},accepted,reason:reason.into(),before:hb,after:if accepted{hs}else{hb},train_before:before,train_after:best,evaluated,parameters:if accepted{x}else{[0.;7]},c6:None})
@@ -101,7 +102,7 @@ pub fn compare_c6(r:&Request,proposal:&mut Proposal,c6:&[[f32;3]])->Result<()>{
 #[cfg(test)]mod tests{
  use super::*;
  fn samples(frame:u64,delta:f32)->Vec<Sample>{(0..32).map(|i|{let shadow=i<16;let x=if shadow{0.02+i as f32*0.002+delta}else{0.5+(i-16)as f32*0.02};Sample{frame,uv:[(i as f32+0.5)/32.,0.5],rgb:[x;3],target:shadow.then_some([x*1.5;3]),protect:!shadow,track:None}}).collect()}
- fn request()->Request{Request{base:SceneProgram::default(),gamut:Gamut::Bt709,train:samples(0,0.),holdout:samples(10,0.001),limits:Limits{protected_max:0.,output_low:0.,output_high:1.,new_clip_max:0,min_improvement:0.001,temporal_max:0.01},weights:Weights{objective:1.,color:1.,clipping:10.,temporal:1.,complexity:0.00001},require_protection:true}}
+ fn request()->Request{Request{goal:None,base:SceneProgram::default(),gamut:Gamut::Bt709,train:samples(0,0.),holdout:samples(10,0.001),limits:Limits{protected_max:0.,output_low:0.,output_high:1.,new_clip_max:0,min_improvement:0.001,temporal_max:0.01},weights:Weights{objective:1.,color:1.,clipping:10.,temporal:1.,complexity:0.00001},require_protection:true}}
  #[test]fn shadows_improve_holdout_protect_highlights(){let r=request();let p=solve(&r).unwrap();assert!(p.accepted,"{}",p.reason);assert!(p.after.objective<p.before.objective);assert_eq!(p.after.protected_max,0.);assert_eq!(p.after.new_clip,0);}
  #[test]fn no_leakage_and_no_change(){let mut r=request();r.holdout=r.train.clone();assert!(solve(&r).is_err());let mut r=request();for s in r.train.iter_mut().chain(&mut r.holdout){if s.target.is_some(){s.target=Some(s.rgb)}}assert!(!solve(&r).unwrap().accepted);}
  #[test]fn disjoint_holdout_veto(){let mut r=request();for s in &mut r.holdout{if s.target.is_some(){s.target=Some(s.rgb.map(|v|v*0.5));}}let p=solve(&r).unwrap();assert!(!p.accepted);assert_eq!(p.parameters,[0.;7]);}
@@ -120,10 +121,20 @@ pub enum GoalKind{Shadows,Contrast,Saturation,Ambience,Reference,Tonal}
 #[serde(deny_unknown_fields)]
 pub struct Goal{pub kind:GoalKind,pub amount:f32,pub region:Option<Region>,pub protected_region:Option<Region>,pub protected_color:Option<[f32;3]>,pub color_radius:f32,pub target_rgb:Option<[f32;3]>,pub protect_highlights:bool}
 impl Goal{
- pub fn label(&self,base:&SceneProgram,gamut:Gamut,mut samples:Vec<Sample>)->Result<Vec<Sample>>{
+ pub fn validate(&self)->Result<()>{
   if !self.amount.is_finite()||!(-1.0..=1.).contains(&self.amount)||self.region.is_some_and(|r|!r.valid())||self.protected_region.is_some_and(|r|!r.valid())||!self.color_radius.is_finite()||self.color_radius<0.||self.target_rgb.iter().chain(self.protected_color.iter()).flatten().any(|x|!x.is_finite()||x.abs()>1024.){return Err("Invalid visual goal".into())}
   if matches!(self.kind,GoalKind::Reference|GoalKind::Tonal)&&self.target_rgb.is_none(){return Err("Explicit target color or tonal value required".into())}
-  let values=eval(base,gamut,&samples)?;let l=gamut.luma().map(|v|v as f32);
+  Ok(())
+ }
+ pub fn influence(&self,x:[f32;3],uv:[f32;2],l:[f32;3])->f32{
+  let smooth=|t:f32|{let t=t.clamp(0.,1.);t*t*(3.-2.*t)};
+  let mut w=1.;if let Some(r)=self.region{if !r.contains(uv){return 0.}let d=(uv[0]-r.x).min(r.x+r.w-uv[0]).min(uv[1]-r.y).min(r.y+r.h-uv[1]);w*=smooth(d/0.02);}
+  if let Some(r)=self.protected_region{if r.contains(uv){return 0.}let dx=(r.x-uv[0]).max(uv[0]-r.x-r.w).max(0.);let dy=(r.y-uv[1]).max(uv[1]-r.y-r.h).max(0.);w*=smooth(dx.hypot(dy)/0.02);}
+  if let Some(c)=self.protected_color{w*=smooth((norm(c,x)as f32-self.color_radius)/0.02);}
+  if self.protect_highlights{let y=x[0]*l[0]+x[1]*l[1]+x[2]*l[2];w*=smooth((0.5-y)/0.1);}w
+ }
+ pub fn label(&self,base:&SceneProgram,gamut:Gamut,mut samples:Vec<Sample>)->Result<Vec<Sample>>{
+  self.validate()?;let values=eval(base,gamut,&samples)?;let l=gamut.luma().map(|v|v as f32);
   for (s,x) in samples.iter_mut().zip(values){let y=x[0]*l[0]+x[1]*l[1]+x[2]*l[2];let protected=self.protected_region.is_some_and(|r|r.contains(s.uv))||self.protected_color.is_some_and(|c|norm(c,x)<=self.color_radius as f64)||self.protect_highlights&&y>=0.5||self.region.is_some_and(|r|!r.contains(s.uv));
    s.protect=protected;s.target=if protected{None}else{match self.kind{
     GoalKind::Shadows if y<=0.15=>Some(x.map(|v|v*2f32.powf(self.amount))),
@@ -157,3 +168,5 @@ pub fn actual_c6(r:&Request,proposal:&mut Proposal,recipe:&crate::creative_color
 }
 
 pub fn neutral_c6_recipe()->crate::creative_color::Recipe{use crate::creative_color::{Recipe,Style};Recipe{version:1,name:"CE2 reference C6 neutral".into(),client:String::new(),style:Style::Natural,second:Style::Natural,mix_ppm:0,intensity_ppm:1000000,depth:0,warmth:0,color:0,softness:0,preserve_warm_ppm:0,adaptive:true,palette:vec![]}}
+
+#[cfg(test)]mod regional_tests{use super::*;#[test]fn preserve_same_color_inside_region(){let g=Goal{kind:GoalKind::Ambience,amount:1.,region:None,protected_region:Some(Region{x:0.4,y:0.4,w:0.2,h:0.2}),protected_color:None,color_radius:0.04,target_rgb:None,protect_highlights:false};let p=candidate(&SceneProgram::default(),[0.,0.,0.,0.,0.05,0.,-0.05],Some(&g)).prepare(0).unwrap();let x=ScenePixel::new([0.3;3],1.,Gamut::Bt709).unwrap();assert_eq!(p.apply(x,0.5,0.5).unwrap(),x);assert_ne!(p.apply(x,0.1,0.1).unwrap(),x);}}

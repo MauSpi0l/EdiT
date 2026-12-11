@@ -892,7 +892,7 @@ pub(crate) fn scene_constraints(j:&Path,rev:u64,digest:&str,program:linear::scen
   }}
  }Ok(samples)};
  let train=goal.label(&program,gamut,collect(&train)?)?;let holdout=goal.label(&program,gamut,collect(&holdout)?)?;
- let request=Request{base:program,gamut,train,holdout,limits:Limits{protected_max:0.005,output_low:0.,output_high:if hdr{(cfg.peak_nits/cfg.white_nits)as f32}else{1.},new_clip_max:0,min_improvement:0.0001,temporal_max:0.02},weights:Weights{objective:1.,color:4.,clipping:10.,temporal:1.,complexity:0.0001},require_protection:goal.protected_region.is_some()||goal.protected_color.is_some()||goal.protect_highlights||goal.region.is_some()};
+ let request=Request{goal:Some(goal.clone()),base:program,gamut,train,holdout,limits:Limits{protected_max:0.005,output_low:0.,output_high:if hdr{(cfg.peak_nits/cfg.white_nits)as f32}else{1.},new_clip_max:0,min_improvement:0.0001,temporal_max:0.02},weights:Weights{objective:1.,color:4.,clipping:10.,temporal:1.,complexity:0.0001},require_protection:goal.protected_region.is_some()||goal.protected_color.is_some()||goal.protect_highlights||goal.region.is_some()};
  let mut proposal=linear::color_constraints::solve(&request)?;
  let recipe=linear::color_constraints::neutral_c6_recipe();let c6=linear::color_constraints::actual_c6(&request,&mut proposal,&recipe).unwrap_or(false);
  engine.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Constraint evidence changed"))}

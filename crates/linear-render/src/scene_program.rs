@@ -30,14 +30,17 @@ pub struct CurveControl{pub axis:Axis,pub coordinates:Coordinates,pub curve:Curv
 pub struct SurfaceControl{pub x_axis:Axis,pub y_axis:Axis,pub target:Axis,pub grid:GridSpec,pub strength:f32}
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SceneProgram{#[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub raw_sources:std::collections::BTreeMap<String,crate::camera_raster::RawSpec>,#[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub camera_sources:std::collections::BTreeMap<String,douno_color::craft_full::ColorSpace>,#[serde(default)]pub detail:Option<DetailControl>,#[serde(default)]pub primaries:PrimaryStack,#[serde(default)]pub curves:Vec<CurveControl>,#[serde(default)]pub surfaces:Vec<SurfaceControl>}
+pub struct SceneProgram{#[serde(default,skip_serializing_if="Vec::is_empty")]pub constraint_layers:Vec<ConstraintLayer>,#[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub raw_sources:std::collections::BTreeMap<String,crate::camera_raster::RawSpec>,#[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub camera_sources:std::collections::BTreeMap<String,douno_color::craft_full::ColorSpace>,#[serde(default)]pub detail:Option<DetailControl>,#[serde(default)]pub primaries:PrimaryStack,#[serde(default)]pub curves:Vec<CurveControl>,#[serde(default)]pub surfaces:Vec<SurfaceControl>}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConstraintLayer{pub primaries:PrimaryStack,pub goal:Option<crate::color_constraints::Goal>}
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DetailControl{pub filter:TonalDetail,pub radius:usize}
 struct PreparedCurve{axis:Axis,coordinates:Coordinates,curve:Curve,strength:f32,region:Option<Mask>,protection:Vec<Protection>}
 #[derive(Clone,Debug)]
 pub enum GpuPass{Exposure(f32,f32),Curve{data:Vec<[f32;4]>,axis:u32,strength:f32,extra:u32}}
-pub struct Prepared{pub(crate) gpu_passes:Option<Vec<GpuPass>>,gamut:Gamut,luma:[f32;3],primaries:PreparedPrimaries,curves:Vec<PreparedCurve>,surfaces:Vec<(Axis,Axis,Axis,Grid,f32)>,detail:Option<DetailControl>}
+pub struct Prepared{constraint_layers:Vec<(PreparedPrimaries,Option<crate::color_constraints::Goal>)>,pub(crate) gpu_passes:Option<Vec<GpuPass>>,gamut:Gamut,luma:[f32;3],primaries:PreparedPrimaries,curves:Vec<PreparedCurve>,surfaces:Vec<(Axis,Axis,Axis,Grid,f32)>,detail:Option<DetailControl>}
 impl SceneProgram{
  pub fn halo(&self)->usize{self.detail.filter(|d|d.filter.amount!=0.).map_or(0,|d|d.radius)}
  pub fn prepare(&self,frame:u64)->Result<Prepared>{self.prepare_gamut(frame,Gamut::Bt709)}
@@ -49,7 +52,7 @@ impl SceneProgram{
    if c.protection.len()>32||c.protection.iter().any(|p|!p.valid())||!(0.0..=1.).contains(&c.strength)||!keys_valid(&c.keys,0.,1.)||c.region.as_ref().is_some_and(|m|!m.validate()){return Err("Invalid scene curve control".into())}
    curves.push(PreparedCurve{axis:c.axis,coordinates:c.coordinates,curve:c.geometry_at(frame)?.prepare()?,strength:animated(&c.keys,frame,c.strength),region:c.region.clone(),protection:c.protection.clone()});
   }
-  let mut surfaces=Vec::new();for s in &self.surfaces{if matches!(s.x_axis,Axis::Rgb)||matches!(s.y_axis,Axis::Rgb)||!(0.0..=1.).contains(&s.strength){return Err("Invalid transfer surface control".into())}surfaces.push((s.x_axis,s.y_axis,s.target,s.grid.prepare()?,s.strength));}let luma=gamut.luma().map(|v|v as f32);let gpu_passes=self.gpu_plan(&curves,luma);Ok(Prepared{gpu_passes,gamut,luma,primaries:self.primaries.prepare(gamut)?,curves,surfaces,detail:self.detail.filter(|d|d.filter.amount!=0.)})
+  let mut surfaces=Vec::new();for s in &self.surfaces{if matches!(s.x_axis,Axis::Rgb)||matches!(s.y_axis,Axis::Rgb)||!(0.0..=1.).contains(&s.strength){return Err("Invalid transfer surface control".into())}surfaces.push((s.x_axis,s.y_axis,s.target,s.grid.prepare()?,s.strength));}let luma=gamut.luma().map(|v|v as f32);let gpu_passes=self.gpu_plan(&curves,luma);if self.constraint_layers.len()>8{return Err("Constraint layer budget".into())}let mut constraint_layers=vec![];for l in &self.constraint_layers{if let Some(g)=&l.goal{g.validate()?;}constraint_layers.push((l.primaries.prepare(gamut)?,l.goal.clone()));}Ok(Prepared{constraint_layers,gpu_passes,gamut,luma,primaries:self.primaries.prepare(gamut)?,curves,surfaces,detail:self.detail.filter(|d|d.filter.amount!=0.)})
  }
 }
 impl PreparedCurve{
@@ -94,6 +97,7 @@ impl Prepared{
    x=y;
   }
   for (a,b,target,grid,w) in &self.surfaces{if *w==0.{continue}let d=(grid.sample(scalar(*a,x,self.luma) as f64,scalar(*b,x,self.luma) as f64)?* *w as f64) as f32;match target{Axis::Red=>x[0]+=d,Axis::Green=>x[1]+=d,Axis::Blue=>x[2]+=d,_=>x=x.map(|z|z+d)}}
+  for (primaries,goal) in &self.constraint_layers{let w=goal.as_ref().map_or(1.,|g|g.influence(x,[u,v],self.luma));if w==0.{continue}let y=primaries.apply(ScenePixel::new(x,p.alpha(),p.gamut())?)?.rgb();if y!=x{x=if w==1.{y}else{std::array::from_fn(|i|x[i]*(1.-w)+y[i]*w)}}}
   Ok(ScenePixel::new(x,p.alpha(),p.gamut())?)
  }
 }
@@ -114,7 +118,7 @@ impl Canvas{
  use super::*;
  use douno_color::authority::scene::{Extrapolation,curves::Interpolation,primary::{Control,Influence,Primary}};
  #[test]fn compositor_open_domain(){let mut c=Canvas::new(2,1).unwrap();c.pixels[0]=crate::compositor::Pixel::from_straight([-0.25,0.18,4.],0.5);
- let s=SceneProgram{primaries:PrimaryStack{controls:vec![Control{influence:Influence::All,strength:1.,operations:vec![Primary::Exposure{ev:1.}]}]},curves:vec![CurveControl{axis:Axis::Rgb,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,0.],[1.,2.]],interpolation:Interpolation::Linear,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true},strength:1.,keys:vec![],region:None,protection:vec![],geometry_keys:vec![]}],surfaces:vec![],detail:None,camera_sources:Default::default(),raw_sources:Default::default()};
+ let s=SceneProgram{primaries:PrimaryStack{controls:vec![Control{influence:Influence::All,strength:1.,operations:vec![Primary::Exposure{ev:1.}]}]},curves:vec![CurveControl{axis:Axis::Rgb,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,0.],[1.,2.]],interpolation:Interpolation::Linear,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true},strength:1.,keys:vec![],region:None,protection:vec![],geometry_keys:vec![]}],surfaces:vec![],detail:None,camera_sources:Default::default(),raw_sources:Default::default(),constraint_layers:vec![]};
  c.apply_scene_program(&s.prepare(0).unwrap()).unwrap();assert_eq!(c.pixels[0].a,0.5);assert_eq!(c.pixels[0].rgb[0],-0.5);assert_eq!(c.pixels[0].rgb[2],8.);}
 }
 
@@ -131,7 +135,7 @@ impl Canvas{
 impl SceneProgram{
  fn gpu_base_exposures(&self)->Option<Vec<(f32,f32)>>{
   use douno_color::authority::scene::primary::Influence;
-  if self.detail.is_some()||!self.surfaces.is_empty(){return None}
+  if self.detail.is_some()||!self.surfaces.is_empty()||!self.constraint_layers.is_empty(){return None}
   let mut out=Vec::new();for c in &self.primaries.controls{
    if c.influence!=Influence::All{return None}
    let [Primary::Exposure{ev}]=c.operations.as_slice()else{return None};let g=2f32.powf(*ev);

@@ -200,5 +200,12 @@ static int resident_self_test(){
  bool evicted=false;try{gpu.texture(0,17);}catch(...){evicted=true;}require(evicted,"evicted identity accepted");
  bool stale=false;try{gpu.texture(0,19);}catch(...){stale=true;}require(stale,"stale frame accepted");
  gpu.invalidate_all();bool cleared=false;try{gpu.texture(0,21);}catch(...){cleared=true;}require(cleared,"invalidated slot accepted");
+ // CE2 resident post-composite operations: one exposure and one polynomial pass.
+ gpu.begin(1,23);gpu.begin_tile(0,0,5,3);const float base[]={.01f,.01f,.01f,1};gpu.solid(base);gpu.scene_exposure(2.f,1.f);
+ const float coeff[]={.2627f,.678f,.0593f,0.f, 0.f,1.f,0.f,2.f, 0.f,2.f,0.f,0.f};
+ gpu.scene_curve(coeff,3,0,0,1.f,1.f);gpu.end_tile();gpu.finish();
+ gpu.begin(0,25);gpu.begin_tile(0,0,5,3);const float ref[]={.04f,.04f,.04f,1};gpu.solid(ref);gpu.end_tile();gpu.finish();
+ std::array<UINT,15> first{},second{};ctx->CopyResource(read.Get(),gpu.texture(1,23));check(ctx->Map(read.Get(),0,D3D11_MAP_READ,0,&m),"CE2 WARP first");for(UINT y=0;y<3;y++)for(UINT x=0;x<5;x++)first[y*5+x]=reinterpret_cast<const UINT*>(static_cast<const unsigned char*>(m.pData)+y*m.RowPitch)[x];ctx->Unmap(read.Get(),0);
+ ctx->CopyResource(read.Get(),gpu.texture(0,25));check(ctx->Map(read.Get(),0,D3D11_MAP_READ,0,&m),"CE2 WARP reference");for(UINT y=0;y<3;y++)for(UINT x=0;x<5;x++)second[y*5+x]=reinterpret_cast<const UINT*>(static_cast<const unsigned char*>(m.pData)+y*m.RowPitch)[x];ctx->Unmap(read.Get(),0);for(UINT i=0;i<15;i++)for(UINT shift:{0u,10u,20u})require(std::abs(int((first[i]>>shift)&1023)-int((second[i]>>shift)&1023))<=1,"CE2 resident postgrade PQ10 parity");
  std::printf("{\"scope\":\"WARP software only\",\"max_pq10_code_delta\":%u,\"resident_slots\":2}\n",delta);return 0;
 }
