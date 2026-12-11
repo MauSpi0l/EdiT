@@ -1,7 +1,7 @@
 //! Opt-in native ingestion experiment, not the production Studio source provider.
 //! Usage: cargo run --example native_ingest_r12 -- HELPER SOURCE SHA256 NEW_PLAN TARGET...
 use douno_core::Result;
-use douno_media_io::{craft_channel::run_bounded,verified_lease::VerifiedMediaLease,vfr::Index};
+use douno_media_io::{craft_channel::{run_bounded,MediaChildExit},verified_lease::VerifiedMediaLease,vfr::Index};
 use douno_color::authority::{Signal,Matrix,Range,Layout,Alpha,Intent,Chroma,Route};
 use douno_color::craft_full::ColorSpace;
 use serde_json::{Value,json};
@@ -93,32 +93,95 @@ fn verify(rows:&[Value],requests:&[Request],format:&str,bits:u8,reference_bytes:
  }
  Ok(())
 }
+fn valid_geometry(w:u64,h:u64)->bool{w>=2&&h>=2&&w<=3840&&h<=2160&&w%2==0&&h%2==0}
+fn exit_code(e:&(dyn std::error::Error+Send+Sync+'static))->Option<i32>{e.downcast_ref::<MediaChildExit>().and_then(|x|x.code)}
+fn percentile(v:&mut [u64],p:usize)->Option<u64>{if v.is_empty(){return None}v.sort_unstable();Some(v[(v.len()*p).div_ceil(100).saturating_sub(1)])}
+fn telemetry(rows:&[Value])->Result<Value>{
+ let freq=rows[0]["qpc_frequency"].as_u64().filter(|&x|x>0).ok_or("missing QPC frequency")?;
+ let mut summary=json!({"scope":"host request/compose timing, not physical display","physical":"NOT_MEASURED"});
+ let frames=&rows[1..rows.len()-1];
+ for key in ["read_qpc_ticks","compose_qpc_ticks","request_qpc_ticks"]{
+  let mut ticks=frames.iter().map(|r|r[key].as_u64().ok_or("missing timing")).collect::<std::result::Result<Vec<_>,_>>()?;
+  let p50=percentile(&mut ticks,50).unwrap();let p99=percentile(&mut ticks,99).unwrap();
+  summary[key]=json!({"p50_ms":p50 as f64*1000./freq as f64,"p99_ms":p99 as f64*1000./freq as f64});
+ }
+ let session=rows.last().unwrap()["session_qpc_ticks"].as_u64().filter(|&x|x>0).ok_or("missing session duration")?;
+ summary["decoded_requests_per_second"]=json!(frames.len()as f64*freq as f64/session as f64);
+ summary["peak_sampled_dxgi_local_usage_bytes"]=json!(frames.iter().filter_map(|r|r["local_usage_bytes"].as_u64()).max());
+ summary["min_sampled_dxgi_local_budget_bytes"]=json!(frames.iter().filter_map(|r|r["local_budget_bytes"].as_u64()).min());
+ Ok(summary)
+}
+// Compatibility fallback is an actual CPU decode/PTS/hash diagnostic, NOT
+// a native PQ10 frame and NOT a claim of identical composition or playback.
+fn cpu_receipt(source:&Path,index:&Index,targets:&[usize],bits:u8,w:u64,h:u64,cancel:&dyn Fn()->bool)->Result<Value>{
+ let last=*targets.iter().max().ok_or("empty targets")?;
+ if last>=index.pts.len()||last>=600{return Err("CPU fallback frame limit".into())}
+ let count=last+1;
+ let expected_size=w.checked_mul(h).and_then(|n|n.checked_mul(if bits==10{6}else{3})).ok_or("plane size overflow")?/2;
+ let timebase=format!("{}/{}",index.num,index.den);
+ let (data,us)=run_bounded(douno_media_io::ffmpeg().args(["-v","error","-nostdin","-protocol_whitelist","file,pipe","-copyts","-noautorotate","-hwaccel","none","-threads","1","-i"]).arg(source).args(["-map","0:v:0","-an","-sn","-dn","-fps_mode","passthrough","-enc_time_base",&timebase,"-frames:v",&count.to_string(),"-pix_fmt",if bits==10{"p010le"}else{"nv12"},"-threads","1","-f","framehash","-hash","sha256","pipe:1"]),256*1024,cancel)?;
+ let text=std::str::from_utf8(&data)?;
+ let tb=text.lines().find_map(|l|l.strip_prefix("#tb 0: ")).ok_or("CPU reference timebase unavailable")?;
+ let (n,d)=tb.trim().split_once('/').ok_or("CPU reference timebase invalid")?;
+ let n:i128=n.parse()?;let d:i128=d.parse()?;if n<=0||d<=0||n>u32::MAX as i128||d>u32::MAX as i128{return Err("CPU reference timebase outside bounds".into())}
+ let mut receipts=Vec::new();
+ for (ordinal,line) in text.lines().filter(|l|!l.starts_with('#')&&!l.trim().is_empty()).enumerate(){
+  let p:Vec<_>=line.split(',').map(str::trim).collect();if p.len()!=6||p[0]!="0"||ordinal>=count{return Err("CPU framehash shape".into())}
+  let pts:i64=p[2].parse()?;let size:u64=p[4].parse()?;
+  if i128::from(pts)*n*i128::from(index.den)!=i128::from(index.pts[ordinal])*i128::from(index.num)*d||size!=expected_size||p[5].len()!=64||!p[5].bytes().all(|c|c.is_ascii_hexdigit()){return Err("CPU fallback frame identity mismatch".into())}
+  receipts.push(json!({"ordinal":ordinal,"pts":pts,"timebase":tb,"plane_sha256":p[5],"bytes":size}));
+ }
+ if receipts.len()!=count{return Err("CPU fallback truncated".into())}
+ Ok(json!({"provider":"ffmpeg_cpu_planar_reference","physical":"NOT_MEASURED","native_composition":false,"elapsed_us":us,"decoded_frames":count,"requested":targets.iter().map(|&i|&receipts[i]).collect::<Vec<_>>()}))
+}
 fn main()->Result<()>{
- if !cfg!(windows){return Err("Windows native provider unavailable".into())}
  let args:Vec<_>=std::env::args_os().skip(1).collect();
  if args.len()<5{return Err("HELPER SOURCE SHA256 NEW_PLAN TARGET... required".into())}
- let helper=Path::new(&args[0]).canonicalize()?;let source=Path::new(&args[1]).canonicalize()?;
+ let helper=Path::new(&args[0]);let source=Path::new(&args[1]).canonicalize()?;
  let sha=args[2].to_str().ok_or("invalid SHA")?;let plan_path=Path::new(&args[3]);
  if sha.len()!=64||!sha.bytes().all(|c|c.is_ascii_hexdigit()){return Err("invalid source hash".into())}
- let mut reference=false;let mut seek=true;let mut targets=Vec::new();
- for arg in &args[4..]{let v=arg.to_str().ok_or("invalid target")?;match v{"--reference"=>reference=true,"--sequential"=>seek=false,_=>targets.push(v.parse::<usize>()?)}}
+ let mut reference=false;let mut seek=true;let mut adaptive=false;let mut targets=Vec::new();
+ for arg in &args[4..]{let v=arg.to_str().ok_or("invalid target")?;match v{"--reference"=>reference=true,"--sequential"=>seek=false,"--adaptive"=>adaptive=true,_=>targets.push(v.parse::<usize>()?)}}
 
  let cancel=||false;
  let lease=VerifiedMediaLease::open(&source,sha,&cancel)?;
- if !lease.uses_share_denial(){return Err("native experiment requires protected Windows source lease".into())}
+ if cfg!(windows)&&!lease.uses_share_denial(){return Err("native experiment requires protected Windows source lease".into())}
  let index=douno_media_io::vfr::inspect(&source)?;
  let (raw,_)=run_bounded(Command::new(std::env::var_os("DOUNO_FFPROBE").unwrap_or_else(||"ffprobe".into())).args(["-v","error","-select_streams","v:0","-show_streams","-of","json"]).arg(&source),2*1024*1024,&cancel)?;
  let v:Value=serde_json::from_slice(&raw)?;let t=v["streams"].as_array().and_then(|s|s.first()).ok_or("missing video metadata")?;
  let (s,mode,full)=signal(&index,t)?;
- let requests=plan(&index,&targets,seek)?;
+ let mut requests=plan(&index,&targets,seek)?;
  lease.verify(&cancel)?;
  // Explicitly reject seek landing mismatch. Caller may rerun with a sequential plan;
  // no silent substitution of a nearby frame or FFmpeg fallback.
  let w=t["width"].as_u64().ok_or("source width")?;let h=t["height"].as_u64().ok_or("source height")?;
- let rows=run(&helper,&source,plan_path,&requests,mode,full,s.bits,reference,w,h,&cancel)?;
+ if !valid_geometry(w,h){return Err("native geometry outside budget".into())}
+ let mut attempts=Vec::new();
+ if !cfg!(windows){
+  if !adaptive||reference{return Err("Windows native provider unavailable".into())}
+  let cpu=cpu_receipt(&source,&index,&targets,s.bits,w,h,&cancel)?;lease.verify(&cancel)?;
+  println!("{}",json!({"selected":"ffmpeg_cpu_planar_reference","reason":"non_windows","source_sha256":sha,"receipt":cpu}));return Ok(())
+ }
+ let helper=helper.canonicalize()?;
+ let first=run(&helper,&source,plan_path,&requests,mode,full,s.bits,reference,w,h,&cancel);
+ let rows=match first{
+  Ok(v)=>v,
+  Err(e) if adaptive&&seek&&exit_code(e.as_ref())==Some(4)=>{
+   attempts.push("seek_rejected_replay_from_origin");lease.verify(&cancel)?;
+   requests=plan(&index,&targets,false)?;
+   run(&helper,&source,plan_path,&requests,mode,full,s.bits,reference,w,h,&cancel)?
+  },
+  Err(e) if adaptive&&!reference&&exit_code(e.as_ref())==Some(5)=>{
+   lease.verify(&cancel)?;
+   let cpu=cpu_receipt(&source,&index,&targets,s.bits,w,h,&cancel)?;lease.verify(&cancel)?;
+   println!("{}",json!({"selected":"ffmpeg_cpu_planar_reference","reason":"hardware_capability_unavailable","source_sha256":sha,"receipt":cpu}));return Ok(())
+  },
+  Err(e)=>return Err(e),
+ };
  lease.verify(&cancel)?;
  if rows[0]["width"].as_u64()!=Some(w)||rows[0]["height"].as_u64()!=Some(h)||rows[0]["codec"]!=t["codec_name"]{return Err("native geometry/codec mismatch".into())}
- println!("{}",serde_json::to_string_pretty(&json!({"source_sha256":sha,"lease_protected":true,"color_authority":s,"requests":requests.len(),"requested_targets":targets,"physical":"NOT_MEASURED","reference_plane_exact":reference,"scope":"single-source GPU composition diagnostic; reference mode includes full pixel readback, normal mode does not","receipts":rows}))?);
+ let metrics=telemetry(&rows)?;
+ println!("{}",serde_json::to_string_pretty(&json!({"selected":"native_mf_d3d11_experimental","recovery_attempts":attempts,"telemetry":metrics,"source_sha256":sha,"lease_protected":true,"color_authority":s,"requests":requests.len(),"requested_targets":targets,"physical":"NOT_MEASURED","reference_plane_exact":reference,"scope":"single-source GPU composition diagnostic; reference mode includes full pixel readback, normal mode does not","receipts":rows}))?);
  Ok(())
 }
 #[cfg(test)]mod tests{
@@ -127,5 +190,6 @@ fn main()->Result<()>{
  #[test]fn vfr_and_reverse(){let i=idx();let p=plan(&i,&[2,4,3],true).unwrap();assert_eq!(p.iter().map(|x|x.ordinal).collect::<Vec<_>>(),[0,1,2,3,4,3]);assert!(p.last().unwrap().seek);assert_eq!(p[1].pts,333667);assert_eq!(p[3].pts,1334667);assert!(plan(&i,&[5],true).is_err());}
  #[test]fn rejects_ambiguous_clock(){let mut i=idx();i.pts[0]=-1;assert!(plan(&i,&[1],true).is_err());i.pts[0]=0;i.den=u32::MAX;i.pts=vec![0,1];i.key_ordinals=vec![0];assert!(plan(&i,&[1],true).is_err());}
  #[test]fn authority_preserves_depth(){let i=idx();let mut v=json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","chroma_location":"left","color_primaries":"bt2020","color_transfer":"smpte2084","color_space":"bt2020nc","color_range":"tv","sample_aspect_ratio":"1:1","field_order":"progressive"});let(s,m,f)=signal(&i,&v).unwrap();assert_eq!((s.bits,m,f),(10,1,false));v["pix_fmt"]=json!("yuv420p");assert!(signal(&i,&v).is_err());}
+ #[test]fn recovery_and_percentiles(){let e=MediaChildExit{code:Some(4)};assert_eq!(exit_code(&e),Some(4));let e=MediaChildExit{code:Some(5)};assert_eq!(exit_code(&e),Some(5));let mut v=[9,1,3,5,7];assert_eq!(percentile(&mut v,50),Some(5));assert_eq!(percentile(&mut v,99),Some(9));assert_eq!(percentile(&mut [],99),None);}
  #[test]fn rejects_wrong_receipt(){let p=[Request{ordinal:0,seek:false,pts:0}];let mut rows=vec![json!({"kind":"header","format":"p010","physical":"NOT_MEASURED"}),json!({"kind":"frame","ordinal":0,"pts_100ns":0,"gpu_copies":1,"pixel_readback_bytes":0,"audit_readback_bytes":32,"resident_pq10":true,"yuv_audit":[0,64,940,3,512,512,512,512]}),json!({"kind":"complete","frames":1,"physical":"NOT_MEASURED","surface_contract":"passed"})];assert!(verify(&rows,&p,"p010",10,0).is_ok());rows[1]["pts_100ns"]=json!(2);assert!(verify(&rows,&p,"p010",10,0).is_err());}
 }
