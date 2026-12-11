@@ -710,7 +710,7 @@ pub(crate) fn color_intelligence(j:&Path,rev:u64,digest:&str,id:&str,reference:O
 /// Optional sampled audit of a specific delivered SDR file. Compare area
 /// means against the full-resolution committed render. No pass threshold is
 /// invented for lossy codecs, chroma subsampling or arbitrary client targets.
-pub(crate) fn audit_color_delivery(j:&Path,path:&Path,rev:u64,digest:&str,sha:&str,r:&Runner)->Result<Value>{
+pub fn audit_color_delivery(j:&Path,path:&Path,rev:u64,digest:&str,sha:&str,r:&Runner)->Result<Value>{
  let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest||hash(path)?!=sha{return Err(err("Stale delivery audit identity"))}
  let(w,h)=(p.timeline.profile.width as usize,p.timeline.profile.height as usize);
  if w<16||h<9||w*h>1920*1080||p.frames>300{return Err(err("Sampled audit currently limited to 1080p and 300 timeline frames"))}
