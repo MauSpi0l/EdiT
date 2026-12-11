@@ -52,9 +52,18 @@
 <label>Desplazamiento de matiz (°)<input id="spatialHue" type="number" min="-180" max="180" value="30"></label>
 <button class="primary" id="spatialApply">Probar corrección localizada</button><pre id="spatialReport" aria-live="polite"></pre>
 </details>
+<details open><summary>Precisión · calibración y producto</summary>
+<p>Compara dos fuentes en el panel multicámara. Marca centros de parches planos en cada imagen; reserva al menos tres para validar.</p>
+<label>Tamaño del parche (% del lado)<input id="calPatchSize" type="number" min="2" max="20" value="6"></label>
+<label><input id="calHoldout" type="checkbox"> Parche de validación (no ajusta la matriz)</label>
+<button id="calAdd" class="button">Registrar pareja de parches</button><button id="calClear" class="button">Borrar parejas</button><div id="calPairs"></div>
+<button id="calFit" class="primary">Evaluar calibración</button><button id="calApply" class="button" disabled>Probar matriz aprobada</button><pre id="calReport"></pre>
+<label>Color objetivo del producto (sRGB D65)<input id="brandTarget" type="color" value="#b33252"></label>
+<button id="brandMeasure" class="button">Medir región izquierda con grafo actual</button><pre id="brandReport"></pre><p>Medición digital relativa, no medición espectral del producto ni de la exportación.</p>
+</details>
 <label>Capa de color<select id="gradeNode"></select></label>
 <div class="color-actions"><button class="button" id="gradeAdd">Añadir ajuste</button><button class="button" id="gradeReset">Restablecer ajuste</button></div>
-<div id="gradeMixEditor" hidden><label>Mezcla profesional (B %)<input type="number" id="gradeMixWeight" min="0" max="100" step=".1" value="50"></label><p id="gradeMixInputs"></p></div><div id="gradeFields" inert>
+<details open><summary>Grafo profesional · conexiones</summary><div id="gradeGraph"></div><button id="graphMixAdd" class="button">Añadir mezcla paralela</button><p>Las entradas solo pueden referenciar nodos anteriores. Selecciona una salida y confirma mediante A/B.</p></details><div id="gradeMixEditor" hidden><label>Mezcla profesional (B %)<input type="number" id="gradeMixWeight" min="0" max="100" step=".1" value="50"></label><p id="gradeMixInputs"></p></div><div id="gradeFields" inert>
 <details open><summary>Corrección primaria</summary><div id="gradePrimary"></div></details>
 <details><summary>Primarias · Lift, Gamma, Gain, Offset</summary><div id="gradeLGGO"></div></details>
 <details><summary>Ruedas de tintes · sombras, medios, luces</summary><div id="gradeWheels"></div></details>
@@ -62,7 +71,7 @@
 <details><summary>Curvas maestras, RGB y selectivas</summary><label>Curva<select id="gradeCurve"></select></label><canvas id="gradeCurvePlot" width="280" height="160" aria-label="Curva editable"></canvas><div id="gradePoints"></div><div class="color-actions"><button id="gradePointAdd" class="button">Añadir punto</button><button id="gradeCurveReset" class="button">Restablecer curva</button></div></details>
 <details><summary>Mezclador RGB</summary><div id="gradeMatrix"></div></details>
 <details><summary>Selección cromática y luminancia</summary><div id="gradeQualifier"></div></details>
-<details><summary>Paleta protegida del ajuste</summary><div id="gradePalette"></div></details><details><summary>Máscara espacial del nodo</summary><div id="gradeSpatial"></div></details><details><summary>Ventana localizada</summary><div id="gradeRegion"></div></details>
+<details><summary>Paleta protegida del ajuste</summary><div id="gradePalette"></div></details><details><summary>Color Warper · plano OKLab</summary><div id="gradeWarper"></div></details><details><summary>Máscara espacial del nodo</summary><div id="gradeSpatial"></div></details><details><summary>Ventana localizada</summary><div id="gradeRegion"></div></details>
 <details><summary>Animación de intensidad</summary><div id="gradeKeys"></div><button id="gradeKeyAdd" class="button">Añadir keyframe</button></details>
 </div>
 <details><summary>LUT de salida del grafo</summary><label>Importar .cube (máx. 9³)<input id="gradeLut" type="file" accept=".cube"></label><button class="button" id="gradeLutClear">Quitar LUT</button><p id="gradeLutState"></p></details>
