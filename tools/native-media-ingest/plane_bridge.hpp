@@ -75,6 +75,22 @@ class PlaneBridge{
   ck(dev->CreateShaderResourceView(plane.Get(),&d,&out),"YUV plane SRV");
  }
 public:
+ // Independent fixture comparison ONLY; staging and full pixel readback are never
+ // enabled by the normal session. Compare visible Y and interleaved UV bytes.
+ void compare_reference(std::istream& expected){
+  D3D11_TEXTURE2D_DESC d{};plane->GetDesc(&d);
+  const UINT bytesPer=bits==10?2u:1u, row=w*bytesPer;
+  std::vector<unsigned char> want(size_t(row)*h*3/2);
+  require(bool(expected.read(reinterpret_cast<char*>(want.data()),static_cast<std::streamsize>(want.size()))),"truncated reference planes");
+  d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+  ComPtr<ID3D11Texture2D> staging;ck(dev->CreateTexture2D(&d,nullptr,&staging),"qualification staging");
+  ctx->CopyResource(staging.Get(),plane.Get());D3D11_MAPPED_SUBRESOURCE m{};
+  ck(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&m),"qualification plane map");
+  const auto* p=static_cast<const unsigned char*>(m.pData);bool same=m.RowPitch>=row;
+  for(UINT y=0;same&&y<h;y++)same=std::memcmp(p+size_t(y)*m.RowPitch,want.data()+size_t(y)*row,row)==0;
+  for(UINT y=0;same&&y<h/2;y++)same=std::memcmp(p+size_t(d.Height+y)*m.RowPitch,want.data()+size_t(h+y)*row,row)==0;
+  ctx->Unmap(staging.Get(),0);require(same,"independent FFmpeg plane mismatch");
+ }
  PlaneBridge(ID3D11Device* d,ID3D11DeviceContext* c,UINT width,UINT height,bool ten,UINT sig,bool isFull):
  dev(d),ctx(c),w(width),h(height),signal(sig),full(isFull?1u:0u),shift(ten?6u:0u),bits(ten?10u:8u),resident(d,c,width,height,1){
   require(sig<=2,"unsupported color signal");
