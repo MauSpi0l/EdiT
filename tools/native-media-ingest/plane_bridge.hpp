@@ -1,5 +1,5 @@
 #pragma once
-// Same-device GPU plane bridge. Diagnostic single-source composition only.
+// Same-device GPU plane bridge. Native indexed timeline and diagnostic composition.
 // D3D11 decoder arrays cannot be bound as SRVs. Copy one complete slice,
 // preserving NV12/P010, into a reusable shader-readable texture.
 #include <d3dcompiler.h>
@@ -41,8 +41,7 @@ float3 decode_color(uint y,float2 uv){
  return v;
 }
 groupshared uint bad[64],loY[64],hiY[64],lowBits[64],loU[64],hiU[64],loV[64],hiV[64];
-[numthreads(64,1,1)]
-void cs(uint3 id:SV_DispatchThreadID,uint lane:SV_GroupIndex){
+void reduce_planes(uint3 id,uint lane,bool writeColor){
  uint i=id.x;bool validLane=i<w*h;
  uint y=0;uint2 uv=uint2(0,0);uint invalid=0;
  if(validLane){
@@ -70,9 +69,12 @@ void cs(uint3 id:SV_DispatchThreadID,uint lane:SV_GroupIndex){
   InterlockedOr(audit[3],lowBits[0]);InterlockedMin(audit[4],loU[0]);InterlockedMax(audit[5],hiU[0]);
   InterlockedMin(audit[6],loV[0]);InterlockedMax(audit[7],hiV[0]);
  }
- if(!validLane)return;
- linearTile[i]=float4(decode_color(y,uv),1);
+ if(validLane&&writeColor)linearTile[i]=float4(decode_color(y,uv),1);
 }
+[numthreads(64,1,1)]
+void cs(uint3 id:SV_DispatchThreadID,uint lane:SV_GroupIndex){reduce_planes(id,lane,true);}
+[numthreads(64,1,1)]
+void audit_only(uint3 id:SV_DispatchThreadID,uint lane:SV_GroupIndex){reduce_planes(id,lane,false);}
 
 // Spatial operations take place in absolute linear light, before mastering.
 // Timeline explicitly reconstructs left or centered 4:2:0 chroma at each
@@ -95,7 +97,10 @@ void editorial(uint3 id:SV_DispatchThreadID){
  if(any(uv<0)||any(uv>=1)){linearTile[i]=0;return;}
  float2 q=clamp(uv*float2(sw,sh)-.5,0,float2(sw-1,sh-1));
  uint2 a=uint2(floor(q)),b=min(a+1,uint2(sw-1,sh-1));float2 t=q-float2(a);
- float3 rgb=lerp(lerp(source_at(a),source_at(uint2(b.x,a.y)),t.x),lerp(source_at(uint2(a.x,b.y)),source_at(b),t.x),t.y);
+ float3 rgb;
+ if(zoom==1&&px==0&&py==0&&angle==0&&flip==0&&sw==cw&&sh==ch)rgb=source_at(uint2(ox+i%w,oy+i/w));
+ else if(t.x==0&&t.y==0)rgb=source_at(a);
+ else rgb=lerp(lerp(source_at(a),source_at(uint2(b.x,a.y)),t.x),lerp(source_at(uint2(a.x,b.y)),source_at(b),t.x),t.y);
  float alpha=opacity;
  if(maskKind>0){
   float2 p=(uv-float2(mx,my))*2/float2(mw,mh);
@@ -150,7 +155,7 @@ public:
  dev(d),ctx(c),w(width),h(height),signal(sig),full(isFull?1u:0u),shift(ten?6u:0u),bits(ten?10u:8u){
   require(sig<=2,"unsupported color signal");
   ComPtr<ID3DBlob> code,errors;
-  HRESULT hr=D3DCompile(ingest_hlsl,std::strlen(ingest_hlsl),nullptr,nullptr,nullptr,"cs","cs_5_0",D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_IEEE_STRICTNESS,0,&code,&errors);
+  HRESULT hr=D3DCompile(ingest_hlsl,std::strlen(ingest_hlsl),nullptr,nullptr,nullptr,"audit_only","cs_5_0",D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_IEEE_STRICTNESS,0,&code,&errors);
   if(FAILED(hr)&&errors)std::fprintf(stderr,"%.*s\n",int(errors->GetBufferSize()),static_cast<const char*>(errors->GetBufferPointer()));
   ck(hr,"ingest shader compile");ck(dev->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader),"ingest shader");
   const UINT cap=std::min(w,512u)*std::min(h,512u);
