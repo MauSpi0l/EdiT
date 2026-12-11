@@ -21,11 +21,11 @@ pub fn diagnose(frames:&[Vec<[f32;3]>])->Result<Diagnosis>{
  let lo=medians.iter().copied().fold(1.,f32::min).max(0.001);let hi=medians.iter().copied().fold(0.,f32::max).max(lo);
  Ok(Diagnosis{samples:n,p05:q(&values,0.05),p50:q(&values,0.5),p95:q(&values,0.95),p99:q(&values,0.99),black_fraction:black as f32/n as f32,white_fraction:white as f32/n as f32,neutral_fraction:count as f32/n as f32,neutral_rgb:ratios,temporal_ev_span:(hi/lo).log2()})
 }
-fn cast(d:&Diagnosis)->f32{d.neutral_rgb.iter().map(|x|(x-1.).abs()).sum::<f32>()/3.}
-fn objective(d:&Diagnosis,target:f32,neutral:Option<[f32;3]>)->f32{
+fn range(d:&Diagnosis)->f32{(d.p95.max(0.002)/d.p05.max(0.002)).log2()}
+fn objective(d:&Diagnosis,target:f32,neutral:Option<[f32;3]>,ref_range:Option<f32>)->f32{
  let exp=(d.p50.max(0.001)/target.max(0.001)).log2().abs();
  let wb=neutral.map_or(0.,|n|d.neutral_rgb.iter().zip(n).map(|(a,b)|(a-b).abs()).sum::<f32>()/3.);
- exp+wb*2.+4.*d.white_fraction+2.*d.black_fraction
+ exp+wb*2.+4.*d.white_fraction+2.*d.black_fraction+ref_range.map_or(0.,|v|0.15*(range(d)-v).abs())
 }
 fn evaluate(frames:&[Vec<[f32;3]>],grade:&VisualGrade)->Result<Diagnosis>{
  let layer=grade.compile(1)?;let active=layer.active(0);
@@ -36,26 +36,27 @@ pub fn propose(frames:&[Vec<[f32;3]>],reference:Option<&Diagnosis>,strength:u32,
  if strength>1000000||protect_hue.is_some_and(|h|h>360){return Err("Auto grade bounds".into())}
  let before=diagnose(frames)?;let target=reference.map_or(0.18,|r|r.p50.clamp(0.04,0.65));
  let neutral=if before.neutral_fraction>=0.12&&reference.is_none_or(|r|r.neutral_fraction>=0.12){Some(reference.map_or([1.;3],|r|r.neutral_rgb))}else{None};
- let score=objective(&before,target,neutral);let mut best=Advice{before:before.clone(),after:before.clone(),target_median:target,confidence:0.,grade:VisualGrade::default(),objective_before:score,objective_after:score,accepted:false,reason:"no safe improvement"};
+ let ref_range=reference.map(range);let score=objective(&before,target,neutral,ref_range);let mut best=Advice{before:before.clone(),after:before.clone(),target_median:target,confidence:0.,grade:VisualGrade::default(),objective_before:score,objective_after:score,accepted:false,reason:"no safe improvement"};
  if strength==0||before.p50<0.003||before.p95-before.p05<0.008||before.temporal_ev_span>2.0{best.reason="insufficient detail or inconsistent sampled frames";return Ok(best)}
  // Bound the gain by measured highlight headroom. Raise dark nonzero zones
  // separately; clipped samples contain no recoverable source information.
  let ev=(target/before.p50.max(0.001)).log2().clamp(-1.5,1.5).min((0.95/before.p99.max(0.01)).log2().max(0.));
  let ratios=std::array::from_fn::<_,3,_>(|i|neutral.map_or(1.,|n|(n[i]/before.neutral_rgb[i].max(0.1)).clamp(0.85,1.18)));
  let shadow=if before.p05>0.003&&before.p05<0.035&&ev>0.{(0.035/before.p05).log2().min(0.5)}else{0.};
- let mut proposed=VisualGrade{exposure_milli_ev:(ev*1000.).round()as i32,zones_milli_ev:[0,(shadow*1000.).round()as i32,(shadow*500.).round()as i32,0,0,0,0],shoulder_ppm:if before.p99>0.9&&ev>0.{250000}else{0},..Default::default()};
+ let mut proposed=VisualGrade{auto_origin:true,exposure_milli_ev:(ev*1000.).round()as i32,zones_milli_ev:[0,(shadow*1000.).round()as i32,(shadow*500.).round()as i32,0,0,0,0],shoulder_ppm:if before.p99>0.9&&ev>0.{250000}else{0},..Default::default()};
  // Balance via bounded independent gains, before existing creative nodes.
  proposed.primaries.gain_ppm=ratios.map(|v|(v*1000000.).round()as u32);
  if let Some(h)=protect_hue{proposed.qualifier=Some(crate::color_program::VisualQualifier{hue_deg:Some(h),hue_width_deg:25,min_chroma_ppm:20000,luma_min_ppm:0,luma_max_ppm:1000000,feather_ppm:40000,invert:true});}
- for fraction in [1000000u64,750000,500000,250000]{
-  let mut g=proposed.clone();g.strength_ppm=(u64::from(strength)*fraction/1000000)as u32;
-  let after=evaluate(frames,&g)?;let cost=objective(&after,target,neutral);
+ let contrast=ref_range.map_or(1.,|v|(v/range(&before).max(0.5)).clamp(0.85,1.15));
+ for contrast in [1.,contrast]{for fraction in [1000000u64,750000,500000,250000]{
+  let mut g=proposed.clone();g.contrast_ppm=(contrast*1000000.).round()as u32;g.strength_ppm=(u64::from(strength)*fraction/1000000)as u32;
+  let after=evaluate(frames,&g)?;let cost=objective(&after,target,neutral,ref_range);
   // No new clipping above 0.5 percentage points; don't improve a pooled
   // objective by hiding a single bad sampled frame.
   if after.white_fraction>before.white_fraction+0.005||after.black_fraction>before.black_fraction+0.005||after.temporal_ev_span>before.temporal_ev_span+0.15||cost+0.01>=best.objective_after{continue}
-  let mut safe=true;for frame in frames{let single=[frame.clone()];let a=diagnose(&single)?;let b=evaluate(&single,&g)?;if b.white_fraction>a.white_fraction+0.005||b.black_fraction>a.black_fraction+0.005||objective(&b,target,neutral)>objective(&a,target,neutral)+0.05{safe=false;break}}
+  let mut safe=true;for frame in frames{let single=[frame.clone()];let a=diagnose(&single)?;let b=evaluate(&single,&g)?;if b.white_fraction>a.white_fraction+0.005||b.black_fraction>a.black_fraction+0.005||objective(&b,target,neutral,ref_range)>objective(&a,target,neutral,ref_range)+0.05{safe=false;break}}
   if safe{best.after=after;best.grade=g;best.objective_after=cost;best.accepted=true;best.reason="bounded measured improvement on sampled SDR pixels";best.confidence=((1.-before.temporal_ev_span/2.).clamp(0.,1.)*if neutral.is_some(){0.85}else{0.55}).clamp(0.,1.);}
- }
+ }}
  Ok(best)
 }
 #[cfg(test)]mod tests{use super::*;
