@@ -496,3 +496,35 @@ fn timeline_projective_roundtrip(){
  let out=dir.join("projected.mp4");let res=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(res["frames"],6);
  println!("PR016_PROJECTIVE_EDITOR_ACCEPTANCE {}",json!({"overlay_pixel":a,"background_pixel":b,"source_tamper_rejected":true,"desync_rejected":true,"export_frames":res["frames"],"synthetic_fixture":true}));
 }
+
+
+#[test]#[ignore="requires FFmpeg and ffprobe; real Color Studio transaction"]
+fn color_studio_visual_roundtrip(){
+ use std::{net::{TcpListener,TcpStream},io::{Read,Write}};
+ let dir=std::env::temp_dir().join(format!("color-c1-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let src=dir.join("source.mp4");r.ff(args(&["-f","lavfi","-i","testsrc2=size=160x90:rate=30","-frames:v","6","-c:v","libx264","-pix_fmt","yuv420p","-threads","2","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv","-x264-params","colorprim=bt709:transfer=bt709:colormatrix=bt709:range=tv",src.to_str().unwrap()]),None,false).unwrap();
+ let mut p=plan(&r,&[src],"","cine","",false).unwrap();p.profile="test".into();p.shots[0].frames=6;p.assume_sdr=true;p.normalize=false;
+ let v1=dir.join("v1.json");let v2=dir.join("v2.json");let j=dir.join("journal");save_new(&v1,&p).unwrap();migration::migrate(&v1,&v2).unwrap();let status=commands::init(&v2,&j).unwrap();
+ let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();let addr=listener.local_addr().unwrap();let token="c".repeat(64);let secret=token.clone();let journal=j.clone();let worker=std::thread::spawn(move||luma_session::serve(listener,&journal,&secret).unwrap());
+ let rpc=|payload:serde_json::Value|{let mut s=TcpStream::connect(addr).unwrap();s.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();let body=serde_json::to_vec(&payload).unwrap();write!(s,"POST /rpc HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-Luma-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",body.len()).unwrap();s.write_all(&body).unwrap();let mut out=vec![];s.read_to_end(&mut out).unwrap();let pos=out.windows(4).position(|w|w==b"\r\n\r\n").unwrap()+4;assert!(out.starts_with(b"HTTP/1.1 200"),"{}",String::from_utf8_lossy(&out[pos..]));out[pos..].to_vec()};
+ let value=|payload|serde_json::from_slice::<serde_json::Value>(&rpc(payload)).unwrap();
+ let view=value(json!({"method":"view"}));let item=view["tracks"].as_array().unwrap().iter().find(|t|t["role"]=="video").unwrap()["items"][0].clone();
+ let load=|rev,sha:&str|value(json!({"method":"color_read","revision":rev,"document_sha256":sha,"id":item["id"]}));
+ assert!(load(status.revision,&status.document_sha256)["program"].is_null());
+ let program=json!({"domain":"sdr","nodes":[{"op":"visual","input":0,"grade":{"exposure_milli_ev":600,"vibrance_ppm":150000,"master_curve_ppm":[[0,0],[500000,600000],[1000000,1000000]]}}],"output":1,"lut_cube":null});
+ let req=json!({"expected_revision":status.revision,"request_id":"visual-c1","change":{"action":"edit","ops":[{"op":"set_color_program","id":item["id"],"source_sha256":item["source_id"],"program":program}]}});
+ let preview=value(json!({"method":"color_preview","request":req,"frame":0,"visual":true}));
+ assert_ne!(preview["before_sha256"],preview["after_sha256"]);assert_eq!(preview["applied"],false);assert_eq!(preview["after"]["parade"]["traces"].as_array().unwrap().len(),3);
+ let from_hex=|hex:&str|hex.as_bytes().chunks_exact(2).map(|p|u8::from_str_radix(std::str::from_utf8(p).unwrap(),16).unwrap()).collect::<Vec<_>>();
+ let before=from_hex(preview["before_ppm_hex"].as_str().unwrap());let after=from_hex(preview["after_ppm_hex"].as_str().unwrap());assert!(before.starts_with(b"P6\n")&&after.starts_with(b"P6\n"));assert_ne!(before,after);
+ assert_eq!(commands::status(&j).unwrap().revision,status.revision);
+ let receipt=value(json!({"method":"commit","request":req}));assert_eq!(receipt["document_sha256"],preview["proposed_document_sha256"]);
+ let proof=|stamp:&serde_json::Value|rpc(json!({"method":"proof","revision":stamp["revision"],"document_sha256":stamp["document_sha256"],"frame":0}));
+ assert_eq!(proof(&receipt),after);
+ let read=load(receipt["revision"].as_u64().unwrap(),receipt["document_sha256"].as_str().unwrap());assert_eq!(read["program"]["nodes"][0]["grade"]["exposure_milli_ev"],600);
+ let undo=value(json!({"method":"commit","request":{"expected_revision":receipt["revision"],"request_id":"visual-c1-undo","change":{"action":"undo"}}}));assert_eq!(proof(&undo),before);
+ let redo=value(json!({"method":"commit","request":{"expected_revision":undo["revision"],"request_id":"visual-c1-redo","change":{"action":"redo"}}}));assert_eq!(proof(&redo),after);
+ value(json!({"method":"close"}));worker.join().unwrap();
+ let out=dir.join("graded.mp4");let report=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(report["frames"],6);assert!(out.is_file());
+ println!("COLOR_STUDIO_C1_ACCEPTANCE {}",json!({"actual_proof_changed":true,"preview_commit_pixel_equal":true,"undo_redo_pixel_equal":true,"grade_reloaded":true,"rgb_parade":true,"export_frames":6}));
+}
