@@ -99,7 +99,7 @@ int main(int argc,char** argv){try{
  const DWORD size=static_cast<DWORD>(w*h*4);std::vector<unsigned char> bytes;std::unique_ptr<ResidentGpu> gpu;bool building=false;uint64_t active=0;
  std::unique_ptr<UnifiedGpuOwner> owner;
  if(unified)owner=std::make_unique<UnifiedGpuOwner>(device.Get(),context.Get(),UINT(w),UINT(h),resident_slots(UINT(w),UINT(h)));
- PhysicalTrace trace;uint64_t dispatches=0;
+ PhysicalTrace trace;uint64_t dispatches=0,lastNative=0;
  ack("OKAY");
  while(running){
   unsigned char header[16];if(!read_exact(header,16))break;
@@ -115,11 +115,11 @@ int main(int argc,char** argv){try{
     auto path=utf8_path(bytes.data()+12,n),plan=utf8_path(bytes.data()+12+n,len-12-n);
     owner->open(source,depth==10,path,plan);ack("NACK");send_exact(header+8,8);
    }else if(is("NGET")){
-    payload(12);UINT source=le32(bytes.data()),step=le32(bytes.data()+4),slot=le32(bytes.data()+8);
+    payload(12);require(id>lastNative,"native request identity replay");UINT source=le32(bytes.data()),step=le32(bytes.data()+4),slot=le32(bytes.data()+8);
     if(!gpu)gpu=std::make_unique<ResidentGpu>(device.Get(),context.Get(),UINT(w),UINT(h),resident_slots(UINT(w),UINT(h)));
-    auto receipt=owner->prepare(source,step,slot,id,*gpu);
+    auto receipt=owner->prepare(source,step,slot,id,*gpu);lastNative=id;
     ack("NRDY");send_exact(header+8,8);send_exact(&receipt.pts,8);send_exact(&receipt.logicalBytes,8);send_exact(&receipt.opens,8);send_exact(receipt.audit.data(),32);
-   }else{payload(4);owner->close(le32(bytes.data()));ack("NEND");send_exact(header+8,8);}
+   }else{payload(4);owner->close(le32(bytes.data()));if(gpu)gpu->invalidate_all();ack("NEND");send_exact(header+8,8);}
    continue;
   }
   if(is("GBEG")){
