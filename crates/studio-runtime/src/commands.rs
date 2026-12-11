@@ -334,7 +334,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             }
             Edit::SlipVideo { id, delta_frames } => {
                 advanced_rate(d)?;
-                let shift=douno_core::time::RationalTime::new(*delta_frames,d.sequence.profile.fps)?.convert(douno_core::time::Rate::AUDIO_48K,douno_core::time::Rounding::Floor)?.ticks;
+                let shift=douno_core::time::RationalTime::new(*delta_frames,d.sequence.profile.fps)?.convert(douno_core::time::Rate::AUDIO_48K,douno_core::time::Rounding::Nearest)?.ticks;
                 let ids=related(d,id)?;
                 for t in &mut d.sequence.tracks {for item in &mut t.items {
                     if !ids.contains(&item.id){continue}
