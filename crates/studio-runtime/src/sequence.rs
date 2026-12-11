@@ -166,6 +166,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     // The native look is a sequence-wide transform, not a per-shot transcode.
     let name=match original.look.as_str() {"neutral"=>None,"editorial"=>Some("editorial"),"vivid"=>Some("vivid"),"mono"=>Some("noir"),"warm"=>Some("golden"),_=>return Err(err("Unknown look"))};
     if let Some(name)=name {style.color_layers=linear::looks::catalog()?.into_iter().find(|p|p.id==name).ok_or_else(||err("Native look missing"))?.layers;}
+    let adjustment_layers=super::timeline_color::layers(&doc)?;if hdr.is_some()&&!adjustment_layers.is_empty(){return Err(err("Timeline adjustment layers currently require SDR"))}style.color_layers.extend(adjustment_layers);
     style.validate()?;if let Some(cfg)=hdr{linear::hdr_pipeline::check_style(cfg,&style)?;}
     let timeline=core::Project{schema:core::SCHEMA,seed:0,tone:original.tone.clone(),profile:seq.profile.clone(),music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"sequence-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:assets.into_values().collect(),tracks,commands:vec![],notes:vec![]};
     // Reject ambiguous audio start timestamps rather than quietly shifting dialogue.
@@ -481,19 +482,30 @@ pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Re
 pub(crate) fn color_preview_visual(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,true)}
 fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,images:bool)->Result<Value>{
  let commands::Action::Edit{ops}=&request.change else{return Err(err("Expected one grade edit"))};
- let [op @ commands::Edit::SetColorProgram{id,program,..}]=ops.as_slice() else{return Err(err("Expected one grade edit"))};
+ let [op]=ops.as_slice() else{return Err(err("Expected one grade edit"))};
  let(doc,_,status)=commands::render_snapshot(j)?;
  if status.revision!=request.expected_revision{return Err(err("Stale grade revision"))}
- let _=commands::apply(&doc,std::slice::from_ref(op))?;
+ let proposed=commands::apply(&doc,std::slice::from_ref(op))?;
  let receipt=commands::preview(j,request)?;
  let p=prepare(j,r)?;
  if p.status.revision!=status.revision||p.status.document_sha256!=status.document_sha256{return Err(err("Grade preview revision changed"))}
- let (index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).enumerate().find(|(_,i)|i.id==*id).ok_or("Unknown grade item")?;
- let(at,n)=span(item)?;if frame<at||frame>=at+n{return Err(err("Choose frame inside grade clip"))}
- let compiled=program.compile(n)?;if compiled.is_hdr(){return Err(err("HDR grade requires explicit HDR composition command"))}
+ let mut style=p.style.clone();
+ match op{
+  commands::Edit::SetColorProgram{id,program,..}=>{
+   let(index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).enumerate().find(|(_,i)|i.id==*id).ok_or("Unknown grade item")?;
+   let(at,n)=span(item)?;if frame<at||frame>=at+n{return Err(err("Choose frame inside grade clip"))}
+   let compiled=program.compile(n)?;if compiled.is_hdr(){return Err(err("HDR grade requires explicit HDR composition command"))}style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);
+  },
+  commands::Edit::SetTimelineColor{adjustment}=>{
+   if frame<adjustment.start||frame>=adjustment.end{return Err(err("Choose frame inside color interval"))}
+   let n=super::timeline_color::layers(&doc)?.len();let keep=style.color_layers.len().checked_sub(n).ok_or("Color stack mismatch")?;
+   style.color_layers.truncate(keep);style.color_layers.extend(super::timeline_color::layers(&proposed)?);
+  },
+  _=>return Err(err("Expected clip or sequence color edit"))
+ }
+ style.validate()?;
  let tmp=Temp::new(&env::temp_dir())?;let a=tmp.0.join("before.ppm");let b=tmp.0.join("after.ppm");
  linear::proof::frame(&p.timeline,&p.style,frame,480,linear::budget_default(),p.original.assume_sdr,&a)?;
- let mut style=p.style.clone();style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);
  linear::proof::frame(&p.timeline,&style,frame,480,linear::budget_default(),p.original.assume_sdr,&b)?;
  let(_,_,end)=commands::render_snapshot(j)?;if end.revision!=status.revision||end.document_sha256!=status.document_sha256||fingerprint(&p.original)?!=p.input_hash{return Err(err("Grade preview dependencies changed"))}
  let mut result=json!({"revision":status.revision,"document_sha256":status.document_sha256,"request_sha256":key(request)?,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"applied":false,"before_sha256":hash(&a)?,"after_sha256":hash(&b)?,"before":if images{timeline_scopes::summarize_visual(&a)?}else{timeline_scopes::summarize_ppm(&a)?},"after":if images{timeline_scopes::summarize_visual(&b)?}else{timeline_scopes::summarize_ppm(&b)?}});
