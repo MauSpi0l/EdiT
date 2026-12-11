@@ -444,6 +444,39 @@ pub fn chromium_hdr(journal:&Path,q:&chromium_layers::Request,exe:&Path,out:&Pat
 
 /// Nonmutating before/after proof of one exact SDR grade transaction. Reuse the
 /// sequence adapter and Filmcraft scopes; no synthetic replacement of the frame.
+/// Isolate verified original media; omit editorial masks, composite, titles and
+/// grades on purpose. Samples are from the clip range, not an unrelated shot.
+fn color_samples(p:&Prepared,doc:&migration::Document,id:&str,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String)>{
+ let(index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).enumerate().find(|(_,i)|i.id==id).ok_or("Unknown color clip")?;
+ let Source::Media(sha)=&item.source else{return Err(err("Color analysis requires media"))};
+ let clip=p.timeline.tracks.iter().flat_map(|t|&t.clips).find(|c|c.id==index as u64+1).ok_or("Missing color source")?.clone();
+ let mut project=p.timeline.clone();project.tracks=vec![core::Track{id:1,kind:core::TrackKind::Video,clips:vec![clip.clone()]}];project.assets.retain(|a|a.id==clip.asset_id);
+ let asset=project.assets.first().ok_or("Missing color media")?;
+ // Match the source aspect ratio, avoiding black letterbox statistics.
+ let [w,h]=source_geometry(r,&asset.path,p.original.assume_sdr)?;project.profile.width=w&!1;project.profile.height=h&!1;project.profile.validate()?;
+ let style=Style::default();let mut engine=linear::Engine::new_tiled(&project,&style,Some(192),linear::budget_default(),p.original.assume_sdr)?;
+ let mut positions=vec![0,clip.frames/4,clip.frames/2,clip.frames.saturating_mul(3)/4,clip.frames-1];positions.sort_unstable();positions.dedup();
+ let table=linear::compositor::transfer_table(douno_color::Transfer::Bt709);
+ let mut frames=Vec::new();let mut raw=Vec::new();for &f in &positions{
+  r.check()?;engine.frame_bytes(clip.start_frame+f,false,&mut raw,&||r.check().is_err())?;
+  if raw.is_empty()||raw.len()%6!=0||raw.len()>240000{return Err(err("Color sample geometry"))}
+  frames.push(raw.chunks_exact(6).map(|p|std::array::from_fn(|k|table[u16::from_le_bytes([p[k*2],p[k*2+1]])as usize])).collect());
+ }
+ engine.verify_sources()?;Ok((frames,positions,sha.clone()))
+}
+pub(crate) fn color_advise(j:&Path,rev:u64,digest:&str,id:&str,reference:Option<&str>,strength:u32,protect_hue:Option<u32>,r:&Runner)->Result<Value>{
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale color analysis"))}
+ if reference==Some(id){return Err(err("Select a different reference clip"))}
+ let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown color clip")?;
+ if item.locked{return Err(err("Locked color clip"))}
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Analysis revision changed"))}
+ let(frames,positions,sha)=color_samples(&p,&doc,id,r)?;
+ let reference_stats=if let Some(id)=reference{let(f,_,_)=color_samples(&p,&doc,id,r)?;Some(linear::auto_color::diagnose(&f)?)}else{None};
+ let advice=linear::auto_color::propose(&frames,reference_stats.as_ref(),strength,protect_hue)?;
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Analysis dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"sample_frames_local":positions,"reference":reference,"reference_diagnosis":reference_stats,"advice":advice,"scope":"original isolated SDR source; five bounded sampled frames, static clip correction; not full temporal or semantic certification"}))
+}
+
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
 pub(crate) fn color_preview_visual(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,true)}
 fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,images:bool)->Result<Value>{
