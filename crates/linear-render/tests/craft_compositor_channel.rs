@@ -72,3 +72,22 @@ fn mapped_preview_matches_pipe_and_rejects_stale(){
  }
  assert!(mapped.frames(4,1,&||true).is_err());assert!(mapped.frames(4,1,&||false).is_err());
 }
+
+#[test]
+#[ignore="requires provider and generated video"]
+fn mapped_lease_rejects_source_mutation(){
+ use std::{fs,io::Write};
+ let original=PathBuf::from(std::env::var_os("EDIT_CRAFT_FIXTURES").unwrap()).join("source.mp4");
+ let path=original.with_file_name(format!("mutating-{}.mp4",std::process::id()));
+ fs::copy(&original,&path).unwrap();
+ struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_file(&self.0);}}
+ let _guard=Cleanup(path.clone());
+ let sha=douno_media_io::hash(&path).unwrap();
+ let mut session=douno_media_io::craft_session::Session::open_shared(&path,&sha,&||false).unwrap();
+ let failed=session.with_batch(0,1,&||false,|view,stats|{
+  assert_eq!(view.frames().count(),1);assert_eq!(stats.pipe_payload_bytes,0);
+  // Source identity changes after decoding, before publication.
+  let mut f=fs::OpenOptions::new().append(true).open(&path)?;f.write_all(b"changed")?;f.sync_all()?;Ok(42u32)
+ });
+ assert!(failed.is_err());assert!(session.batch(1,1,&||false).is_err());
+}
