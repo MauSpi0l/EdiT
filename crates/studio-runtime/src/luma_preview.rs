@@ -62,11 +62,7 @@ impl Batch{
    if Instant::now()>=deadline{return Err(err("Preview batch deadline"))}
    let (w,h,rgb)=if let Some(v)=self.get(frame){hits+=1;v}else{
     self.worker.request_sequence_proxy(j.to_path_buf(),rev,digest.into(),frame,preview::Mode::Fast,self.proxies.clone());
-    let f=loop{
-     if let Some(f)=self.worker.take(){break f?}
-     if Instant::now()>=deadline{return Err(err("Preview worker deadline"))}
-     std::thread::sleep(Duration::from_millis(2));
-    };
+    let f=self.worker.wait_until(deadline)?;
     if f.frame!=frame||f.mode!=preview::Mode::Fast||!(1..=480).contains(&f.width)||!(1..=480).contains(&f.height)||f.rgb.len()!=f.width*f.height*3{return Err(err("Unexpected preview frame geometry"))}
     let w=f.width as u32;let h=f.height as u32;opens=f.decoder_opens.min(u32::MAX as u64)as u32;
     let rgb=Arc::new(f.rgb);self.last_backend=Some(f.backend.clone());self.last_hardware=f.hardware_admission;self.insert(Entry{frame,width:w,height:h,rgb:rgb.clone(),backend:f.backend});(w,h,rgb)
