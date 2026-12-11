@@ -52,7 +52,7 @@ impl Session{
   let mut rgba=Vec::new();rgba.try_reserve_exact(bytes)?;rgba.resize(bytes,0);craft_frame::linear_premul_to_srgb8(&linear,&mut rgba);
   self.bytes+=rgba.len();self.cache.push_back(Saved{ordinal:n,pts,rgba});Ok(())
  }
- fn batch(&mut self,start:usize,count:usize)->Result<Vec<u8>>{
+ fn prepare(&mut self,start:usize,count:usize)->Result<usize>{
   let end=start.checked_add(count).ok_or("ordinal overflow")?;
   if !(1..=8).contains(&count)||end>self.order.len(){return Err("invalid frame batch".into())}
   // A backward cache miss restarts from the beginning; keyframe seeking is a later qualified path.
@@ -65,22 +65,42 @@ impl Session{
   }
   let(w,h)=self.geometry.ok_or("missing geometry")?;let size=(w as usize)*(h as usize)*4;
   if size.checked_mul(count).is_none_or(|n|n>CACHE){return Err("batch exceeds cache budget".into())}
-  let mut out=Vec::new();out.try_reserve_exact(24+count*(8+size))?;out.extend(b"EDAV0001");
-  for v in [count as u32,self.media.tracks[self.track].timescale,w,h]{out.extend(v.to_le_bytes());}
-  for n in start..end{let f=self.cache.iter().find(|f|f.ordinal==n).ok_or("batch evicted")?;out.extend(f.pts.to_le_bytes());out.extend(&f.rgba);}
-  Ok(out)
+  for n in start..end{if !self.cache.iter().any(|f|f.ordinal==n){return Err("batch evicted".into())}}
+  Ok(24+count*(8+size))
+ }
+ fn write_batch(&self,start:usize,count:usize,mut out:impl Write)->Result<()>{
+  let(w,h)=self.geometry.ok_or("missing geometry")?;out.write_all(b"EDAV0001")?;
+  for v in [count as u32,self.media.tracks[self.track].timescale,w,h]{out.write_all(&v.to_le_bytes())?;}
+  for n in start..start+count{let f=self.cache.iter().find(|f|f.ordinal==n).ok_or("batch evicted")?;out.write_all(&f.pts.to_le_bytes())?;out.write_all(&f.rgba)?;}
+  Ok(())
  }
 }
 /// Request 16 bytes LE: id:u64, ordinal:u32, count:u32. Count zero closes.
 /// Reply 32 bytes: magic, id, payload length, decoder opens, packets decoded.
 /// A failed request terminates the process; no partial successful reply.
-pub fn serve(path:&Path)->Result<()>{
+const MAPPED_BYTES:usize=CACHE+24+8*8;
+pub fn serve(path:&Path)->Result<()>{serve_mode(path,None)}
+pub fn serve_mapped(path:&Path,region:&Path)->Result<()>{
+ let file=OpenOptions::new().read(true).write(true).open(region)?;
+ if !file.metadata()?.is_file()||file.metadata()?.len()!=MAPPED_BYTES as u64{return Err("invalid shared region size".into())}
+ // SAFETY: trusted parent creates fixed-size region; child is sole writer.
+ // Parent never reads until reply, and cannot issue the next request while borrowed.
+ let mut map=unsafe{memmap2::MmapOptions::new().len(MAPPED_BYTES).map_mut(&file)?};
+ serve_mode(path,Some(&mut map))
+}
+fn serve_mode(path:&Path,mut map:Option<&mut [u8]>)->Result<()>{
  let mut s=Session::open(path)?;let mut input=io::stdin().lock();let mut output=BufWriter::new(io::stdout().lock());let mut last=0u64;
  loop{
   let mut b=[0u8;16];match input.read_exact(&mut b){Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::UnexpectedEof=>return Ok(()),Err(e)=>return Err(e.into())}
   let id=u64::from_le_bytes(b[..8].try_into()?);let start=u32::from_le_bytes(b[8..12].try_into()?)as usize;let count=u32::from_le_bytes(b[12..].try_into()?)as usize;
   if id<=last{return Err("nonmonotonic request id".into())}last=id;if count==0{return Ok(())}
-  let data=s.batch(start,count)?;
-  output.write_all(b"EDPS0001")?;output.write_all(&id.to_le_bytes())?;output.write_all(&u32::try_from(data.len())?.to_le_bytes())?;output.write_all(&s.opens.to_le_bytes())?;output.write_all(&s.packets.to_le_bytes())?;output.write_all(&data)?;output.flush()?;
+  let n=s.prepare(start,count)?;
+  if let Some(region)=map.as_deref_mut(){
+   let mut slot=region.get_mut(..n).ok_or("mapping capacity")?;
+   s.write_batch(start,count,&mut slot)?;if !slot.is_empty(){return Err("short mapping write".into())}
+   std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+  }
+  output.write_all(if map.is_some(){b"EDMS0001"}else{b"EDPS0001"})?;output.write_all(&id.to_le_bytes())?;output.write_all(&u32::try_from(n)?.to_le_bytes())?;output.write_all(&s.opens.to_le_bytes())?;output.write_all(&s.packets.to_le_bytes())?;
+  if map.is_none(){s.write_batch(start,count,&mut output)?;}output.flush()?;
  }
 }

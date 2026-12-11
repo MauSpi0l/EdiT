@@ -747,6 +747,7 @@ name = "douno-media-io"
 version = "0.9.3"
 dependencies = [
  "douno-core",
+ "memmap2",
  "serde",
  "serde_json",
  "sha2",
