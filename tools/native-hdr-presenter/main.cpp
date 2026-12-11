@@ -163,8 +163,9 @@ int main(int argc,char** argv){try{
   if(is("SHOW")){payload(4);require(bool(gpu),"resident surface absent");resident=gpu->texture(le32(bytes.data()),id);}
   else{require(is("PQ10"),"invalid frame packet");payload(size);}
   hdr_output(swap.Get(),factory.Get());
-  for(;;){DWORD result=MsgWaitForMultipleObjects(1,&waitable,FALSE,2000,QS_ALLINPUT);if(result==WAIT_OBJECT_0)break;if(result==WAIT_OBJECT_0+1){pump();if(!running)break;continue;}throw std::runtime_error("swapchain wait failed");}
+  for(;;){DWORD result=MsgWaitForMultipleObjects(1,&waitable,FALSE,2000,QS_ALLINPUT);if(result==WAIT_OBJECT_0)break;if(result==WAIT_OBJECT_0+1){pump();if(!running)break;continue;}check(device->GetDeviceRemovedReason(),"swapchain device status");throw std::runtime_error("swapchain wait failed");}
   if(!running)break;
+  check(device->GetDeviceRemovedReason(),"pre-present device status");
   ComPtr<ID3D11Texture2D> buffer;check(swap->GetBuffer(0,IID_PPV_ARGS(&buffer)),"back buffer");
   if(resident)context->CopyResource(buffer.Get(),resident);else context->UpdateSubresource(buffer.Get(),0,nullptr,bytes.data(),static_cast<UINT>(w*4),0);
   buffer.Reset();
