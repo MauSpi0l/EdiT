@@ -129,10 +129,13 @@ public:
 static void native_callback_self_test(){
  ComPtr<NativeReadCallback> a,b;a.Attach(new NativeReadCallback());b.Attach(new NativeReadCallback());
  a->arm();b->arm();bool rejected=false;try{a->arm();}catch(...){rejected=true;}require(rejected,"duplicate async request");
- std::thread worker([a,b]{b->OnReadSample(S_OK,9,0,20,nullptr);a->OnReadSample(S_OK,7,0,10,nullptr);});worker.join();
+ ComPtr<IMFSample> first,second;ck(MFCreateSample(&first),"callback fixture sample A");ck(MFCreateSample(&second),"callback fixture sample B");
+ ck(first->SetSampleTime(10),"callback fixture PTS A");ck(second->SetSampleTime(20),"callback fixture PTS B");
+ std::thread worker([a,b,first,second]{b->OnReadSample(S_OK,9,0,20,second.Get());a->OnReadSample(S_OK,7,0,10,first.Get());});worker.join();
+ first.Reset();second.Reset();
  DWORD stream=0,flags=0;LONGLONG pts=0;ComPtr<IMFSample> sample;
- a->take(stream,flags,pts,sample);require(stream==7&&pts==10&&!a->pending(),"first callback identity");
- b->take(stream,flags,pts,sample);require(stream==9&&pts==20&&!b->pending(),"second callback identity");
+ a->take(stream,flags,pts,sample);LONGLONG samplePts=0;require(sample&&SUCCEEDED(sample->GetSampleTime(&samplePts))&&samplePts==10&&stream==7&&pts==10&&!a->pending(),"first callback identity/lease");
+ b->take(stream,flags,pts,sample);require(sample&&SUCCEEDED(sample->GetSampleTime(&samplePts))&&samplePts==20&&stream==9&&pts==20&&!b->pending(),"second callback identity/lease");
  a->arm();a->OnReadSample(E_FAIL,0,0,0,nullptr);rejected=false;try{a->take(stream,flags,pts,sample);}catch(...){rejected=true;}
  require(rejected&&!a->pending(),"callback error propagation");
 }
@@ -210,18 +213,18 @@ public:
  void prefetch(){
   require(callback&&!callback->pending(),"native prefetch state");
   callback->arm();QueryPerformanceCounter(&issued);
-  ck(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM,0,nullptr,nullptr,nullptr,nullptr),"issue async ReadSample");
+  HRESULT hr=reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM,0,nullptr,nullptr,nullptr,nullptr);if(FAILED(hr))ck(dev->GetDeviceRemovedReason(),"async decoder device status");ck(hr,"issue async ReadSample");
  }
  Frame read(const Request* request){
   const DWORD video=MF_SOURCE_READER_FIRST_VIDEO_STREAM;
    if(request&&request->seek){
     require(!pending(),"native seek with outstanding read");
     PROPVARIANT at{};at.vt=VT_I8;at.hVal.QuadPart=request->pts;
-    if(FAILED(reader->SetCurrentPosition(GUID_NULL,at)))throw SeekFailure{};prev=(std::numeric_limits<LONGLONG>::min)();
+    if(FAILED(reader->SetCurrentPosition(GUID_NULL,at))){ck(dev->GetDeviceRemovedReason(),"seek device status");throw SeekFailure{};}prev=(std::numeric_limits<LONGLONG>::min)();
    }
    DWORD stream=0,flags=0;LONGLONG pts=0;ComPtr<IMFSample> sample;
    LARGE_INTEGER start{},end{};QueryPerformanceCounter(&start);
-   if(callback){if(!pending())prefetch();start=issued;callback->take(stream,flags,pts,sample);}
+   if(callback){if(!pending())prefetch();start=issued;try{callback->take(stream,flags,pts,sample);}catch(...){ck(dev->GetDeviceRemovedReason(),"async sample device status");throw;}}
    else ck(reader->ReadSample(video,0,&stream,&flags,&pts,&sample),"ReadSample");
    QueryPerformanceCounter(&end);
    if(flags==MF_SOURCE_READERF_ENDOFSTREAM&&!sample){require(!request,"premature session EOS");return {}; }
