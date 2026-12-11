@@ -152,7 +152,7 @@ impl<'a> Engine<'a>{
   let mode=match s.hdr_signal{Some(hdr_pipeline::Signal::Sdr709)=>Some(0),Some(hdr_pipeline::Signal::Pq2020)=>Some(1),Some(hdr_pipeline::Signal::Hlg2020)=>Some(2),None=>None};
   if self.hdr.as_ref().is_some_and(|cfg|cfg.white_nits==203.)&&self.proxy_side.is_none()&&s.w==self.width as usize&&s.h==self.height as usize&&s.w%2==0&&s.h%2==0&&s.path.extension().is_some_and(|v|v.eq_ignore_ascii_case("mp4"))&&tags["sample_aspect_ratio"]=="1:1"&&tags["field_order"]=="progressive"&&matches!(tags["chroma_location"].as_str(),Some("left"|"center"))&&matches!(tags["range"].as_str(),Some("pc"|"tv"))&&s.index.pts.len()<=216000{
    if let (Some(bits),Some(signal),Some(n))=(depth,mode,tiles::NativeLayer::from_layer(c.id,ordinal,layer,f-c.start_frame)){
-    let candidate=tiles::NativeCandidate{clip_id:c.id,path:&s.path,sha:&s.hash,index:&s.index,bits,signal,full:tags["range"]=="pc"};
+    let candidate=tiles::NativeCandidate{clip_id:c.id,path:&s.path,sha:&s.hash,index:&s.index,bits,signal,full:tags["range"]=="pc",chroma:if tags["chroma_location"]=="left"{2}else{1}};
     if (signal==0||bits==10)&&sink.prepare_native(&candidate,&n)?{native_layers.insert(c.id,n);self.decoders.remove(&c.id);continue}
    }
   }
