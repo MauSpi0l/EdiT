@@ -39,6 +39,14 @@ pub fn map_nits(rgb:[f32;3],cfg:&Settings)->[f64;3]{
  n.map(|x|x*scale)
 }
 pub fn pq_rgb(rgb:[f32;3],cfg:&Settings)->[u16;3]{map_nits(rgb,cfg).map(|v|(crate::hdr::pq_encode(v)*65535.).round()as u16)}
+/// DXGI R10G10B10A2_UNORM, full-range PQ/Rec.2020, opaque.
+pub fn pq10_word(rgb:[f32;3],cfg:&Settings)->u32{
+ let [r,g,b]=map_nits(rgb,cfg).map(|v|(crate::hdr::pq_encode(v)*1023.).round() as u32);
+ r|(g<<10)|(b<<20)|(3<<30)
+}
+#[cfg(test)]mod monitor_pack_tests{use super::*;
+ #[test]fn pack_order_and_precision(){let cfg=Settings::default();let x=[0.04,0.01,0.002];let p=pq10_word(x,&cfg);let q=pq_rgb(x,&cfg);assert_eq!(p>>30,3);for i in 0..3{let a=((p>>(10*i))&1023)as f64/1023.;assert!((a-q[i]as f64/65535.).abs()<=0.00051);}assert_eq!(pq10_word([0.;3],&cfg),3<<30);}
+}
 /// Explicit SDR approximation of the mastered signal; not a calibrated HDR display.
 pub fn proof_linear709(rgb:[f32;3],cfg:&Settings)->[f32;3]{
  let n=map_nits(rgb,cfg);let y=0.2627*n[0]+0.678*n[1]+0.0593*n[2];
