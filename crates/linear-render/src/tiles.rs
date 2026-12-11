@@ -198,6 +198,7 @@ pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],sty
 }
 
 
+pub(crate) fn apply_interactive_scene(canvas:&mut Canvas,p:&crate::scene_program::Prepared,backend:&mut Backend)->Result<()>{apply_scene_backend(canvas,p,&Style::default(),backend,1.)}
 fn apply_scene_backend(canvas:&mut Canvas,p:&crate::scene_program::Prepared,_style:&Style,backend:&mut Backend,scale:f32)->Result<()>{
  use crate::scene_program::GpuPass;
  if backend.enabled(){

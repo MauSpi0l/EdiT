@@ -155,10 +155,10 @@ pub fn actual_c6(r:&Request,proposal:&mut Proposal,recipe:&crate::creative_color
  let before=eval(&r.base,r.gamut,&r.train)?;let hold=eval(&r.base,r.gamut,&r.holdout)?;
  if before.iter().chain(&hold).flatten().any(|x|!(0.0..=1.).contains(x)){return Ok(false)}
  let mut frames=std::collections::BTreeMap::<u64,Vec<[f32;3]>>::new();for (s,x) in r.train.iter().zip(before){frames.entry(s.frame).or_default().push(x);}
- if frames.len()>5{return Ok(false)}let w=frames.values().next().unwrap().len();if w==0||w>192||frames.values().any(|v|v.len()!=w){return Ok(false)}
+ if frames.len()>5{return Ok(false)}let w=frames.values().next().unwrap().len();if w==0||w>192*192||frames.values().any(|v|v.len()!=w){return Ok(false)}
  // C6 uses a rectangular sample raster. For the Studio 16x16 grid,
  // preserve its actual geometry and sample order (otherwise abstain).
- let side=(w as f64).sqrt()as usize;if side*side!=w{return Ok(false)}
+ let side=(w as f64).sqrt()as usize;if side>192||side*side!=w{return Ok(false)}
  for frame in frames.keys(){let samples=r.train.iter().filter(|p|p.frame==*frame);for (i,p) in samples.enumerate(){let u=(i%side)as f32/side as f32+0.5/side as f32;let v=(i/side)as f32/side as f32+0.5/side as f32;if (p.uv[0]-u).abs()>1e-6||(p.uv[1]-v).abs()>1e-6{return Ok(false)}}}
  let positions=frames.keys().copied().collect::<Vec<_>>();let samples=frames.into_values().collect::<Vec<_>>();let n=r.train.iter().chain(&r.holdout).map(|s|s.frame).max().unwrap().checked_add(1).ok_or("frame overflow")?;
  let base=crate::color_program::Program::Sdr{nodes:vec![],output:0,lut_cube:None};

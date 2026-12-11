@@ -203,3 +203,5 @@ impl SceneProgram{pub fn audit_neutral_709(&self,frame:u64,lo:f32,hi:f32,count:u
 
 pub fn working_hdr_gamut()->Gamut{Gamut::Bt2020}
 pub fn working_sdr_gamut()->Gamut{Gamut::Bt709}
+
+impl Canvas{pub fn copy_linear_from(&mut self,other:&Canvas)->Result<()>{if self.w!=other.w||self.h!=other.h{return Err("Preview geometry mismatch".into())}self.pixels.copy_from_slice(&other.pixels);Ok(())}}
