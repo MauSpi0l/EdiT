@@ -55,3 +55,27 @@ pub fn proof_rgb(rgb:[f32;3],cfg:&Settings)->[u8;3]{
 }
 #[test]fn strict_tags(){assert!(signal(&serde_json::json!({"color_range":"tv","color_space":"bt709"})).is_err());assert_eq!(signal(&serde_json::json!({"color_range":"tv","color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709"})).unwrap(),Signal::Sdr709);}
 }
+
+/// Prepared per-channel contributions for straight Chromium sRGB8 -> absolute
+/// linear Rec.2020. Reuse Color Authority/ColorBridge, no per-pixel curve or
+/// gamut matrix construction. Reference-white scaling is explicit (80–300 nits).
+pub struct BrowserTransform{lut:[[[f32;3];256];3]}
+impl BrowserTransform{
+ pub fn new(white:f64)->Result<Self>{
+  use douno_color::{authority::*,craft_full::{ColorPipeline,ColorSpace,WorkingSpace}};
+  if !white.is_finite()||!(80.0..=300.).contains(&white){return Err("Invalid graphics reference white".into())}
+  let signal=Signal{matrix:Matrix::Rgb,range:Range::Full,layout:Layout::Rgb,bits:8,alpha:Alpha::Straight,intent:Intent::Srgb,chroma:None,peak_nits:None,route:Route::ChromiumSdrLayer};
+  let pipe=ColorPipeline{working:WorkingSpace::Rec2100Pq,..ColorPipeline::REC709};
+  let sandwich=Sandwich::prepare(signal,pipe,ColorSpace::Rec2100Pq,203.)?;
+  let mut lut=[[[0.;3];256];3];for c in 0..3{for i in 0..256{let mut v=[0.;3];v[c]=i as f32/255.;lut[c][i]=sandwich.rgb(v,1.)?.rgb.map(|x|x*(white/203.)as f32);}}
+  Ok(Self{lut})
+ }
+ #[inline]pub fn pixel(&self,p:&[u8])->crate::compositor::Pixel{
+  let a=p[3]as f32/255.;let r=self.lut[0][p[0]as usize];let g=self.lut[1][p[1]as usize];let b=self.lut[2][p[2]as usize];
+  crate::compositor::Pixel{rgb:std::array::from_fn(|i|(r[i]+g[i]+b[i])*a),a}
+ }
+}
+#[cfg(test)]mod browser_tests{use super::*;
+ #[test]fn white_and_alpha_preserve_hdr(){let t=BrowserTransform::new(203.).unwrap();let p=t.pixel(&[255,255,255,128]);let bg=crate::compositor::Pixel{rgb:[0.08;3],a:1.};let v=p.over(bg,Blend::Normal);let want=(203.*128./255.+800.*127./255.)/10000.;for c in v.rgb{assert!((c-want).abs()<1e-6)}assert_eq!(t.pixel(&[255,5,255,0]).over(bg,Blend::Normal),bg);let white=t.pixel(&[255,255,255,255]);assert!(white.rgb.iter().all(|v|(*v-0.0203).abs()<1e-6));}
+ #[test]fn table_matches_existing_graphics_matrix(){for white in [100.,203.,300.]{let t=BrowserTransform::new(white).unwrap();for p in [[255,0,0,255],[0,255,0,128],[0,0,255,255],[45,123,222,173]]{let a=p[3]as f32/255.;let rgb=[p[0],p[1],p[2]].map(|v|douno_color::Transfer::Srgb.decode(v as f32/255.)*a);let expected=graphic(rgb,white);let v=t.pixel(&p);for i in 0..3{assert!((v.rgb[i]-expected[i]).abs()<0.000003);}}}}
+}

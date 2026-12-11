@@ -18,7 +18,7 @@ pub fn halo(style:&Style)->usize{style.blur.ceil() as usize+(if style.sharpen>0.
 pub fn bytes(w:usize,h:usize,t:usize,halo:usize,provider:Provider)->u64{let pixels=(t+2*halo).min(w)as u64*(t+2*halo).min(h)as u64;w as u64*h as u64*6+pixels*if provider==Provider::Cpu{32}else{192}}
 fn image<'a>(i:&Input<'a>)->Image<'a>{Image{raw:i.image.raw,width:i.image.width,height:i.image.height,transfer:i.image.transfer}}
 pub fn render(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,lut:Option<&Lut3d>,frame:u64,backend:&mut Backend,display:bool,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()> {
- let stride=if display{3}else{6};out.resize(w.checked_mul(h).and_then(|n|n.checked_mul(stride)).ok_or("output size overflow")?,0);
+ let stride=if linear{12}else if display{3}else{6};out.resize(w.checked_mul(h).and_then(|n|n.checked_mul(stride)).ok_or("output size overflow")?,0);
  let max_w=(t+2*halo(style)).min(w);let max_h=(t+2*halo(style)).min(h);let mut canvas=Canvas::new(max_w,max_h)?;let mut source=if backend.enabled(){Canvas::new(max_w,max_h)?}else{Canvas::new(1,1)?};
 
  let simple=style.graph.is_none()&&!style.vignette&&style.blur==0.&&style.sharpen==0.&&!style.spatial.enabled()&&style.grade.is_none()&&lut.is_none()&&style.color_layers.iter().all(|l|{let mut neutral=l.look.clone();neutral.exposure_ev=0.;neutral==crate::looks::Look::default()&&l.pro.is_none()&&l.mask.is_none()&&l.qualifier.is_none()});
@@ -41,14 +41,22 @@ pub fn render(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,lut:Optio
 }
 
 /// HDR delivery transform after the same geometry/alpha compositor. No SDR grades.
-pub(crate) fn render_hdr(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{
+pub(crate) fn render_hdr(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{render_hdr_bands(w,h,t,inputs,style,frame,cfg,display,false,&[],None,out,cancel)}
+/// Position counts the number of active native inputs below this band.
+pub struct HdrBand<'a>{pub position:usize,pub rgba:&'a [u8]}
+pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,linear:bool,bands:&[HdrBand<'_>],transform:Option<&crate::hdr_pipeline::BrowserTransform>,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{
+ if bands.iter().any(|b|b.position>inputs.len()||b.rgba.len()!=w*h*4)||bands.windows(2).any(|b|b[0].position>b[1].position)||!bands.is_empty()&&transform.is_none(){return Err("Invalid ordered HDR graphics bands".into())}
+
  let stride=if display{3}else{6};out.resize(w.checked_mul(h).and_then(|n|n.checked_mul(stride)).ok_or("HDR output overflow")?,0);
  let mut canvas=Canvas::new(t.min(w),t.min(h))?;let motion=style.motion.prepare(frame);
  for r in regions(w,h,t,0){if cancel(){return Err("HDR cancelled".into())}canvas.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
- for i in inputs{canvas.layer_group(image(i),i.layer,i.local_frame,i.group);}
+ let mut bi=0;for pos in 0..=inputs.len(){
+  while bi<bands.len()&&bands[bi].position==pos{let band=&bands[bi];let tr=transform.unwrap();for y in 0..r.th{for x in 0..r.tw{let i=((r.oy+y)*w+r.ox+x)*4;let p=tr.pixel(&band.rgba[i..i+4]);let k=y*r.tw+x;canvas.pixels[k]=p.over(canvas.pixels[k],crate::compositor::Blend::Normal);}}bi+=1;}
+  if let Some(i)=inputs.get(pos){canvas.layer_group(image(i),i.layer,i.local_frame,i.group);}
+ }
  let graphics=motion.intersects(r.ox,r.oy,r.tw,r.th,w,h);
  for y in 0..r.h{for x in 0..r.w{let mut p=canvas.pixels[y*r.tw+x];if graphics{let q=motion.pixel(r.x+x,r.y+y,w,h,[0.;4]);let g=crate::compositor::Pixel{rgb:crate::hdr_pipeline::graphic([q[0],q[1],q[2]],cfg.white_nits),a:q[3]};p=g.over(p,crate::compositor::Blend::Normal);}let o=((r.y+y)*w+r.x+x)*stride;
- if display{out[o..o+3].copy_from_slice(&crate::hdr_pipeline::proof_rgb(p.rgb,cfg));}else{let v=crate::hdr_pipeline::pq_rgb(p.rgb,cfg);for c in 0..3{out[o+2*c..o+2*c+2].copy_from_slice(&v[c].to_le_bytes());}}
+ if linear{for c in 0..3{out[o+4*c..o+4*c+4].copy_from_slice(&p.rgb[c].to_le_bytes());}}else if display{out[o..o+3].copy_from_slice(&crate::hdr_pipeline::proof_rgb(p.rgb,cfg));}else{let v=crate::hdr_pipeline::pq_rgb(p.rgb,cfg);for c in 0..3{out[o+2*c..o+2*c+2].copy_from_slice(&v[c].to_le_bytes());}}
  }}
  }Ok(())
 }
