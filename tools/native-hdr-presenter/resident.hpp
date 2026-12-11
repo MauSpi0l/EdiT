@@ -10,12 +10,27 @@ static const char* resident_hlsl=R"HLSL(
 cbuffer Tile : register(b0) { uint tw, th, ox, oy; uint op; float knee, peak, pad; float4 solid; };
 StructuredBuffer<float4> layer : register(t0);
 RWStructuredBuffer<float4> accum : register(u0);
+float scene_curve(float x,uint count,uint extra){
+ float4 first=layer[1],last=layer[1+2*(count-1)];
+ if(x<first.x)return extra==1?first.z:first.z+(x-first.x)*layer[2].y/(first.y-first.x);
+ if(x>last.y){float4 c=layer[2+2*(count-1)];return extra==1?last.w:last.w+(x-last.y)*(c.y+2*c.z+3*c.w)/(last.y-last.x);}
+ if(x==last.y)return last.w;
+ uint lo=0,hi=count;[loop]while(lo<hi){uint mid=(lo+hi)/2;if(x>=layer[1+2*mid].y)lo=mid+1;else hi=mid;}
+ uint i=min(lo,count-1);float4 b=layer[1+2*i],c=layer[2+2*i];float t=(x-b.x)/(b.y-b.x);return ((c.w*t+c.z)*t+c.y)*t+c.x;
+}
 [numthreads(64,1,1)]
 void cs(uint3 id:SV_DispatchThreadID) {
  uint i=id.x;
  if(i>=tw*th)return;
  if(op==0){accum[i]=float4(0,0,0,1);return;}
- float4 s=op==2?solid:layer[i], d=accum[i];
+ float4 d=accum[i];
+ if(op==3){d.rgb=d.rgb*(1-solid.y)+(d.rgb*solid.x)*solid.y;accum[i]=d;return;}
+ if(op==4){uint axis=(uint)solid.x,extra=(uint)solid.y,count=(uint)pad;float amount=solid.z,scale=solid.w;float3 x=d.rgb/scale,y=x;
+  if(axis==0)y=float3(scene_curve(x.x,count,extra),scene_curve(x.y,count,extra),scene_curve(x.z,count,extra));
+  else if(axis==1)y.x=scene_curve(x.x,count,extra);else if(axis==2)y.y=scene_curve(x.y,count,extra);else if(axis==3)y.z=scene_curve(x.z,count,extra);
+  else{float l=dot(x,layer[0].rgb);y=x+scene_curve(l,count,extra)-l;}
+  d.rgb=(x*(1-amount)+y*amount)*scale;accum[i]=d;return;}
+ float4 s=op==2?solid:layer[i];
  if(s.a>0)accum[i]=s+d*(1-s.a);
 }
 StructuredBuffer<float4> light : register(t1);
@@ -121,6 +136,12 @@ public:
   dispatch(1,view);++layers;
  }
  void solid(const float* rgba){require(tile&&layers<256,"resident uniform layer count");for(UINT i=0;i<4;i++){require(std::isfinite(rgba[i]),"resident nonfinite solid");p.solid[i]=rgba[i];}dispatch(2);++layers;}
+ void scene_exposure(float gain,float strength){require(tile&&std::isfinite(gain)&&gain>0&&gain<=65536&&std::isfinite(strength)&&strength>=0&&strength<=1,"resident scene exposure");p.solid[0]=gain;p.solid[1]=strength;dispatch(3);}
+ void scene_curve(const float* data,UINT rows,UINT axis,UINT extra,float strength,float scale){
+  require(tile&&rows>=3&&rows<=511&&rows<=cap&&(rows-1)%2==0&&axis<=4&&extra<=1&&std::isfinite(strength)&&strength>=0&&strength<=1&&std::isfinite(scale)&&scale>0,"resident scene curve");
+  for(UINT i=0;i<rows*4;i++)require(std::isfinite(data[i]),"resident curve nonfinite");for(UINT i=1;i<rows;i+=2)require(data[i*4+1]-data[i*4]>=1e-4f,"resident curve knot conditioning");
+  D3D11_BOX box{0,0,0,rows*16,1,1};ctx->UpdateSubresource(src.Get(),0,&box,data,0,0);p.pad=float((rows-1)/2);p.solid[0]=float(axis);p.solid[1]=float(extra);p.solid[2]=strength;p.solid[3]=scale;dispatch(4);
+ }
  void end_tile(){
   require(tile,"resident tile absent");
   ID3D11RenderTargetView* target=slots[slot].rtv.Get();ctx->OMSetRenderTargets(1,&target,nullptr);ctx->OMSetBlendState(nullptr,nullptr,0xffffffff);
@@ -179,5 +200,12 @@ static int resident_self_test(){
  bool evicted=false;try{gpu.texture(0,17);}catch(...){evicted=true;}require(evicted,"evicted identity accepted");
  bool stale=false;try{gpu.texture(0,19);}catch(...){stale=true;}require(stale,"stale frame accepted");
  gpu.invalidate_all();bool cleared=false;try{gpu.texture(0,21);}catch(...){cleared=true;}require(cleared,"invalidated slot accepted");
+ // CE2 resident post-composite operations: one exposure and one polynomial pass.
+ gpu.begin(1,23);gpu.begin_tile(0,0,5,3);const float base[]={.01f,.01f,.01f,1};gpu.solid(base);gpu.scene_exposure(2.f,1.f);
+ const float coeff[]={.2627f,.678f,.0593f,0.f, 0.f,1.f,0.f,2.f, 0.f,2.f,0.f,0.f};
+ gpu.scene_curve(coeff,3,0,0,1.f,1.f);gpu.end_tile();gpu.finish();
+ gpu.begin(0,25);gpu.begin_tile(0,0,5,3);const float ref[]={.04f,.04f,.04f,1};gpu.solid(ref);gpu.end_tile();gpu.finish();
+ std::array<UINT,15> first{},second{};ctx->CopyResource(read.Get(),gpu.texture(1,23));check(ctx->Map(read.Get(),0,D3D11_MAP_READ,0,&m),"CE2 WARP first");for(UINT y=0;y<3;y++)for(UINT x=0;x<5;x++)first[y*5+x]=reinterpret_cast<const UINT*>(static_cast<const unsigned char*>(m.pData)+y*m.RowPitch)[x];ctx->Unmap(read.Get(),0);
+ ctx->CopyResource(read.Get(),gpu.texture(0,25));check(ctx->Map(read.Get(),0,D3D11_MAP_READ,0,&m),"CE2 WARP reference");for(UINT y=0;y<3;y++)for(UINT x=0;x<5;x++)second[y*5+x]=reinterpret_cast<const UINT*>(static_cast<const unsigned char*>(m.pData)+y*m.RowPitch)[x];ctx->Unmap(read.Get(),0);for(UINT i=0;i<15;i++)for(UINT shift:{0u,10u,20u})require(std::abs(int((first[i]>>shift)&1023)-int((second[i]>>shift)&1023))<=1,"CE2 resident postgrade PQ10 parity");
  std::printf("{\"scope\":\"WARP software only\",\"max_pq10_code_delta\":%u,\"resident_slots\":2}\n",delta);return 0;
 }

@@ -150,11 +150,13 @@ int main(int argc,char** argv){try{
    if(!gpu)gpu=std::make_unique<ResidentGpu>(device.Get(),context.Get(),UINT(w),UINT(h),resident_slots(UINT(w),UINT(h)));
    gpu->begin(le32(bytes.data()),id,read_f32(bytes.data()+4),read_f32(bytes.data()+8));building=true;nativePhase=true;active=id;if(owner)owner->begin_frame();continue;
   }
-  if(is("TILE")||is("LAYR")||is("SOLI")||is("TEND")||is("GEND")){
+  if(is("TILE")||is("LAYR")||is("SOLI")||is("GEXP")||is("GCRV")||is("TEND")||is("GEND")){
    require(gpu&&building&&active==id,"resident build identity");
    if(is("TILE")){nativePhase=false;payload(16);tileX=le32(bytes.data());tileY=le32(bytes.data()+4);tileW=le32(bytes.data()+8);tileH=le32(bytes.data()+12);gpu->begin_tile(tileX,tileY,tileW,tileH);tileOpen=true;++dispatches;}
    else if(is("LAYR")){payload(gpu->layer_bytes());gpu->layer(bytes.data(),len);++dispatches;}
    else if(is("SOLI")){payload(16);float rgba[4];for(UINT i=0;i<4;i++)rgba[i]=read_f32(bytes.data()+4*i);gpu->solid(rgba);++dispatches;}
+   else if(is("GEXP")){require(tileOpen,"resident exposure outside tile");payload(8);gpu->scene_exposure(read_f32(bytes.data()),read_f32(bytes.data()+4));++dispatches;}
+   else if(is("GCRV")){require(tileOpen&&len>=64&&len<=8192&&(len-16)%32==16,"resident curve packet bounds");payload(len);std::vector<float> coefficients;for(UINT i=16;i<len;i+=4)coefficients.push_back(read_f32(bytes.data()+i));gpu->scene_curve(coefficients.data(),UINT(coefficients.size()/4),le32(bytes.data()),le32(bytes.data()+4),read_f32(bytes.data()+8),read_f32(bytes.data()+12));++dispatches;}
    else if(is("TEND")){payload(0);gpu->end_tile();tileOpen=false;++dispatches;}
    else{payload(0);gpu->finish();building=false;ack("RDY8");send_exact(header+8,8);}
    continue;

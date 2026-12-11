@@ -643,8 +643,8 @@ pub(crate) fn hdr_color_preview(j:&Path,request:&commands::Request,frame:u64,r:&
   commands::Edit::SetSceneProgram{..}=>{
    let next=super::timeline_color::scene(&proposed)?;let prior=super::timeline_color::scene(&doc)?;
    // When interpretation changes, compare a neutral grade using the same admitted source contract.
-   let changed=prior.as_ref().map(|p|&p.camera_sources)!=next.as_ref().map(|p|&p.camera_sources);
-   let baseline=if changed{next.as_ref().map(|n|linear::scene_program::SceneProgram{camera_sources:n.camera_sources.clone(),..Default::default()})}else{prior};
+   let changed=prior.as_ref().map(|p|(&p.camera_sources,&p.raw_sources))!=next.as_ref().map(|p|(&p.camera_sources,&p.raw_sources));
+   let baseline=if changed{next.as_ref().map(|n|linear::scene_program::SceneProgram{camera_sources:n.camera_sources.clone(),raw_sources:n.raw_sources.clone(),..Default::default()})}else{prior};
    let p=prepare_mode_scene(j,r,Some(&cfg),Some(baseline))?;if frame>=p.frames{return Err(err("Frame outside sequence"))}
    let mut style=p.style.clone();style.scene_program=next;(p,style,if changed{"neutral grade with proposed camera interpretation compared with proposal"}else{"current scene grade compared with proposal"})
   },
@@ -868,4 +868,33 @@ pub(crate) fn scene_inspect(j:&Path,rev:u64,digest:&str,frame:u64,u:f64,v:f64,r:
  let mut raw=format!("P6\\n{} {}\\n255\\n",c.w,c.h).replace("\\n","\n").into_bytes();let mut rgb=Vec::new();c.rgb8_display(&mut rgb);raw.extend(rgb);let mut hex=String::with_capacity(raw.len()*2);use std::fmt::Write;for b in raw{write!(&mut hex,"{b:02x}")?;}
  e.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest{return Err(err("Scene sample revision changed"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"frame":frame,"rgb":sample,"histogram":hist,"under":under,"over":over,"ppm_hex":hex,"scope":"bounded pre-grade relative Rec709 CPU preview; no motion overlay"}))
+}
+
+/// Native verified original sample collection for user-declared constraints.
+/// No project mutation; all candidates require a separate revision-bound proof.
+pub(crate) fn scene_constraints(j:&Path,rev:u64,digest:&str,program:linear::scene_program::SceneProgram,goal:linear::color_constraints::Goal,train:Vec<u64>,holdout:Vec<u64>,hdr:bool,fixed_camera:bool,r:&Runner)->Result<Value>{
+ use linear::color_constraints::{Sample,Request,Limits,Weights};
+ if !(1..=4).contains(&train.len())||!(1..=4).contains(&holdout.len())||train.windows(2).any(|v|v[0]>=v[1])||holdout.windows(2).any(|v|v[0]>=v[1])||train.iter().any(|v|holdout.contains(v)){return Err(err("Disjoint ordered video frames required"))}
+ let cfg=linear::hdr_delivery::Settings::default();let baseline=linear::scene_program::SceneProgram{camera_sources:program.camera_sources.clone(),raw_sources:program.raw_sources.clone(),..Default::default()};
+ let p=prepare_mode_scene(j,r,hdr.then_some(&cfg),Some(Some(baseline)))?;
+ if p.status.revision!=rev||p.status.document_sha256!=digest||train.iter().chain(&holdout).any(|f|*f>=p.frames){return Err(err("Stale constraint request or frame outside sequence"))}
+ let mut style=p.style.clone();style.motion=Default::default();style.render.provider=linear::tiles::Provider::Cpu;style.validate()?;
+ let gamut=if hdr{linear::scene_program::working_hdr_gamut()}else{linear::scene_program::working_sdr_gamut()};
+ let mut engine=if hdr{linear::Engine::new_hdr_monitor(&p.timeline,&style,linear::budget_default(),&cfg)?}else{linear::Engine::new(&p.timeline,&style,Some(192),linear::budget_default(),p.original.assume_sdr)?};
+ let transform=linear::hdr_pipeline::BrowserTransform::new(cfg.white_nits)?;
+ let mut collect=|frames:&[u64]|->Result<Vec<Sample>>{let mut samples=vec![];for &frame in frames{r.check()?;
+  let (w,h)=(engine.width as usize,engine.height as usize);let mut raw=vec![];
+  if hdr{engine.hdr_linear_bands(frame,&[],&transform,&mut raw,&||r.check().is_err())?;if raw.len()!=w*h*12{return Err(err("Unexpected HDR sample geometry"))}}
+  let c=if hdr{None}else{Some(engine.frame(frame,&||r.check().is_err())?)};
+  for y in 0..16{for x in 0..16{let uv=[(x as f32+0.5)/16.,(y as f32+0.5)/16.];let i=((uv[1]*h as f32)as usize).min(h-1)*w+((uv[0]*w as f32)as usize).min(w-1);
+   let rgb=if let Some(c)=c{c.linear_pixels()[i].straight()}else{std::array::from_fn(|k|f32::from_le_bytes(raw[i*12+k*4..i*12+k*4+4].try_into().unwrap())/(cfg.white_nits/10000.)as f32)};
+   samples.push(Sample{frame,uv,rgb,target:None,protect:false,track:fixed_camera.then_some((y*16+x)as u32)});
+  }}
+ }Ok(samples)};
+ let train=goal.label(&program,gamut,collect(&train)?)?;let holdout=goal.label(&program,gamut,collect(&holdout)?)?;
+ let request=Request{goal:Some(goal.clone()),base:program,gamut,train,holdout,limits:Limits{protected_max:0.005,output_low:0.,output_high:if hdr{(cfg.peak_nits/cfg.white_nits)as f32}else{1.},new_clip_max:0,min_improvement:0.0001,temporal_max:0.02},weights:Weights{objective:1.,color:4.,clipping:10.,temporal:1.,complexity:0.0001},require_protection:goal.protected_region.is_some()||goal.protected_color.is_some()||goal.protect_highlights||goal.region.is_some()};
+ let mut proposal=linear::color_constraints::solve(&request)?;
+ let recipe=linear::color_constraints::neutral_c6_recipe();let c6=linear::color_constraints::actual_c6(&request,&mut proposal,&recipe).unwrap_or(false);
+ engine.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Constraint evidence changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"proposal":proposal,"c6_executed":c6,"fixed_camera_temporal":fixed_camera,"scope":"disjoint native video frames, 16x16 grid, declared region/color; fixed screen coordinates only if selected; no physical measurement or dense tracking"}))
 }
