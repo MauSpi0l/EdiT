@@ -133,7 +133,7 @@ public:
  void finish(){
   require(building&&!tile&&nextX==0&&nextY==h,"resident incomplete frame");
   ctx->End(fence.Get());ctx->Flush();auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
-  for(;;){HRESULT hr=ctx->GetData(fence.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);if(hr==S_OK)break;check(hr,"resident fence");require(std::chrono::steady_clock::now()<deadline,"resident fence timeout");Sleep(1);}
+  for(;;){HRESULT hr=ctx->GetData(fence.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);if(hr==S_OK)break;check(hr,"resident fence");if(std::chrono::steady_clock::now()>=deadline){check(dev->GetDeviceRemovedReason(),"resident fence device status");throw std::runtime_error("resident fence timeout");}Sleep(1);}
   slots[slot].frame=frame;slots[slot].valid=true;building=false;
  }
  void invalidate_all(){require(!building&&!tile,"cannot invalidate active resident frame");for(auto& s:slots)s.valid=false;}
