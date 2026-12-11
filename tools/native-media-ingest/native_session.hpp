@@ -43,14 +43,14 @@ static UINT32 required_profile(bool hevc,bool ten,UINT32 profile){
 }
 
 struct Request{unsigned ordinal;bool seek;LONGLONG pts;};
-struct Plan{unsigned signal=0,full=0;std::vector<Request> frames;std::wstring reference;bool indexed=false;};
+struct Plan{unsigned signal=0,full=0;std::vector<Request> frames;std::wstring reference;bool indexed=false;unsigned chroma=0;};
 static Plan read_plan(const wchar_t* path){
  std::ifstream f{std::filesystem::path(path)};std::string magic;
  Plan p;unsigned n=0;
  unsigned qualify=0;
- require(bool(f>>magic>>p.signal>>p.full>>n>>qualify)&&(magic=="R12P2"||magic=="R13I1")&&p.signal<=2&&p.full<=1&&n>=1&&qualify<=1,"invalid session plan");
- p.indexed=magic=="R13I1";require(n<=(p.indexed?216000u:600u)&&(!p.indexed||qualify==0),"session plan budget");
- if(qualify){require(n<=8,"reference frame budget");p.reference=std::wstring(path)+L".yuv";}
+ require(bool(f>>magic>>p.signal>>p.full>>n>>qualify)&&(magic=="R12P2"||magic=="R13I2")&&p.signal<=2&&p.full<=1&&n>=1,"invalid session plan");
+ p.indexed=magic=="R13I2";require(n<=(p.indexed?216000u:600u)&&(p.indexed?(qualify==1||qualify==2):qualify<=1),"session plan budget");if(p.indexed)p.chroma=qualify;
+ if(!p.indexed&&qualify){require(n<=8,"reference frame budget");p.reference=std::wstring(path)+L".yuv";}
  for(unsigned i=0;i<n;i++){unsigned ordinal=0,seek=0;LONGLONG pts=0;
   require(bool(f>>ordinal>>seek>>pts)&&seek<=1&&pts>=0&&ordinal<216000,"invalid frame request");
   if(p.indexed){require(ordinal==i&&(i==0?seek==1:pts>p.frames.back().pts&&pts-p.frames.back().pts>2),"invalid independent timeline index");}
@@ -82,6 +82,7 @@ static void color_contract(IMFMediaType* native,IMFMediaType* output,const Plan&
  }
  UINT32 chroma=attr(native,MF_MT_VIDEO_CHROMA_SITING);
  require(chroma!=0&&chroma==attr(output,MF_MT_VIDEO_CHROMA_SITING),"chroma siting missing or changed");
+ if(p.indexed){UINT expected=p.chroma==2?MFVideoChromaSubsampling_MPEG2:MFVideoChromaSubsampling_MPEG1;require((chroma&~UINT(MFVideoChromaSubsampling_ProgressiveChroma))==expected,"chroma siting differs from independent timeline index");}
 }
 static bool pts_match(LONGLONG actual,LONGLONG expected){
  return actual==expected||(expected>0&&actual==expected-1)||(expected<(std::numeric_limits<LONGLONG>::max)()&&actual==expected+1);
