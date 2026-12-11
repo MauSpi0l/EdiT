@@ -60,11 +60,17 @@ fn file_url(path:&Path)->Result<String>{
  Ok(url)
 }
 const JS:&str=r#"
-function render(S){
-const canvas=document.createElement('canvas');canvas.width=S.width;canvas.height=S.height;
-const ctx=canvas.getContext('2d',{alpha:true,colorSpace:'srgb',willReadFrequently:true});
-if(!ctx)throw Error('No Canvas2D');
+let captureCanvas=null,captureContext=null;
 const hex=Array.from({length:256},(_,i)=>i.toString(16).padStart(2,'0'));
+function render(S,binary=false){
+if(!captureCanvas||captureCanvas.width!==S.width||captureCanvas.height!==S.height){
+ captureCanvas=document.createElement('canvas');captureCanvas.width=S.width;captureCanvas.height=S.height;
+ captureContext=captureCanvas.getContext('2d',{alpha:true,colorSpace:'srgb',willReadFrequently:true});
+}
+const ctx=captureContext;if(!ctx)throw Error('No Canvas2D');
+const pixelBytes=S.width*S.height*4,packetBytes=16+pixelBytes;
+const wire=binary?new Uint8Array((S.end-S.start)*S.bands.length*packetBytes):null;
+const view=wire?new DataView(wire.buffer):null;let offset=0;
 function values(g,f){
  let a=g.keys[0],b=a;
  for(const k of g.keys){if(k.frame<=f){a=k;b=k}else{b=k;break}}
@@ -82,11 +88,13 @@ for(let f=S.start;f<S.end;f++){
    if(g.shape==='rectangle'){ctx.fillRect(...r)}else if(r[2]>0&&r[3]>0){ctx.beginPath();ctx.ellipse(r[0]+r[2]/2,r[1]+r[3]/2,r[2]/2,r[3]/2,0,0,2*Math.PI);ctx.fill()}
   }
   ctx.globalAlpha=1;const pixels=ctx.getImageData(0,0,S.width,S.height,{colorSpace:'srgb'}).data;
-  let line='';for(let k=0;k<pixels.length;k++)line+=hex[pixels[k]];
-  lines.push(f+':'+i+':'+line);
+  if(binary){
+   view.setBigUint64(offset,BigInt(f),true);view.setUint32(offset+8,i,true);view.setUint32(offset+12,pixelBytes,true);
+   wire.set(pixels,offset+16);offset+=packetBytes;
+  }else{let line='';for(let k=0;k<pixels.length;k++)line+=hex[pixels[k]];lines.push(f+':'+i+':'+line);}
  }
 }
-return lines.join('\n');
+return binary?wire:lines.join('\n');
 }
 "#;
 struct ChildGuard(std::process::Child);
@@ -112,6 +120,21 @@ fn parse_content(content:&str,start:u64,end:u64,bands:usize,frame_bytes:usize)->
  for f in start..end{for b in 0..bands{let line=lines.next().ok_or("Missing Chromium frame")?;let prefix=format!("{f}:{b}:");let raw=line.strip_prefix(&prefix).ok_or("Chromium frame/band identity mismatch")?.as_bytes();if raw.len()!=frame_bytes*2{return Err(err("Chromium raster size mismatch"))}let mut p=Vec::with_capacity(frame_bytes);for x in raw.chunks_exact(2){p.push(nibble(x[0])?*16+nibble(x[1])?)}out.push(p);}}
  if lines.next().is_some(){return Err(err("Unexpected extra Chromium raster"))}Ok(out)
 }
+/// Binary transport: exact frame/band ID, length and RGBA payload; no hex expansion.
+fn parse_binary(bytes:&[u8],start:u64,end:u64,bands:usize,frame_bytes:usize)->Result<Vec<Vec<u8>>>{
+ let packet=frame_bytes.checked_add(16).ok_or("Chromium packet overflow")?;
+ let count=usize::try_from(end.checked_sub(start).ok_or("Chromium frame interval")?)?.checked_mul(bands).ok_or("Chromium packet count overflow")?;
+ if packet.checked_mul(count)!=Some(bytes.len()){return Err(err("Chromium binary wire size mismatch"))}
+ let mut frames=Vec::with_capacity(count);
+ for (i,p) in bytes.chunks_exact(packet).enumerate(){
+  let f=u64::from_le_bytes(p[..8].try_into()?);let b=u32::from_le_bytes(p[8..12].try_into()?) as usize;let n=u32::from_le_bytes(p[12..16].try_into()?) as usize;
+  if f!=start+(i/bands)as u64||b!=i%bands||n!=frame_bytes{return Err(err("Chromium binary frame/band identity mismatch"))}
+  frames.push(p[16..].to_vec());
+ }Ok(frames)
+}
+#[cfg(test)]mod binary_tests{use super::*;
+ #[test]fn wire_frame_identity(){let mut p=Vec::new();p.extend(7u64.to_le_bytes());p.extend(0u32.to_le_bytes());p.extend(4u32.to_le_bytes());p.extend([1,2,3,4]);assert_eq!(parse_binary(&p,7,8,1,4).unwrap(),vec![vec![1,2,3,4]]);assert!(parse_binary(&p,8,9,1,4).is_err());assert!(parse_binary(&p[..19],7,8,1,4).is_err());}
+}
 struct Window{start:u64,end:u64,frames:Vec<Vec<u8>>,bytes:usize}
 fn window(exe:&Path,q:&Request,start:u64,end:u64,r:&Runner)->Result<Window>{
  let t=Temp::new(&env::temp_dir())?;let path=t.0.join("scene.html");let graphics=q.bands.iter().map(|b|&b.graphics).collect::<Vec<_>>();
@@ -123,21 +146,23 @@ fn window(exe:&Path,q:&Request,start:u64,end:u64,r:&Runner)->Result<Window>{
 const PERSISTENT_JS:&str=r#"
 const prefix=location.pathname.replace(/\/page$/,'');
 const headers={'X-Edit-Session':prefix.slice(1)};
+let stage='next';
 async function loop(){
  while(true){
-  const response=await fetch(prefix+'/next',{cache:'no-store',headers});
+  stage='next';const response=await fetch(prefix+'/next',{cache:'no-store',credentials:'omit',mode:'cors',headers});
   if(!response.ok)throw Error('capture request rejected');
-  const scene=await response.json();
-  const pixels=render(scene);
-  const posted=await fetch(prefix+'/result',{method:'POST',headers:{...headers,'Content-Type':'text/plain'},body:pixels});
+  stage='render';const scene=await response.json();
+  const pixels=render(scene,true);
+  stage='result';const posted=await fetch(prefix+'/result',{method:'POST',mode:'cors',credentials:'omit',headers:{...headers,'Content-Type':'application/octet-stream'},body:pixels});
   if(!posted.ok)throw Error('capture result rejected');
  }
 }
-loop().catch(()=>{document.title='EdiT capture failed';});
+loop().catch(async()=>{document.title='EdiT capture failed';try{await fetch(prefix+'/error',{method:'POST',mode:'cors',credentials:'omit',headers:{...headers,'Content-Type':'text/plain'},body:stage})}catch{}});
+
 "#;
 /// The page can see only bounded typed graphics. An ephemeral loopback origin
 /// and OS-random session token are scoped to this child and never contain media paths.
-struct PersistentBrowser{child:ChildGuard,_temp:Temp,listener:std::net::TcpListener,host:String,token:String,stderr:PathBuf}
+struct PersistentBrowser{child:ChildGuard,_temp:Temp,listener:std::net::TcpListener,host:String,token:String,stderr:PathBuf,requests:[u64;5]}
 impl PersistentBrowser{
  fn new(exe:&Path)->Result<Self>{
   let temp=Temp::new(&env::temp_dir())?;
@@ -145,11 +170,11 @@ impl PersistentBrowser{
   let host=listener.local_addr()?.to_string();let mut entropy=[0u8;32];getrandom::fill(&mut entropy).map_err(|e|err(format!("Chromium session entropy: {e}")))?;
   let token=entropy.iter().map(|b|format!("{b:02x}")).collect::<String>();
   let stderr=temp.0.join("stderr");
-  let mut cmd=Command::new(exe);cmd.args(["--headless=new","--disable-gpu","--disable-background-networking","--disable-component-update","--disable-sync","--disable-extensions","--no-first-run","--no-default-browser-check","--host-resolver-rules=MAP * ~NOTFOUND"]).arg(format!("--user-data-dir={}",strpath(&temp.0.join("profile"))?));
+  let mut cmd=Command::new(exe);cmd.args(["--headless=new","--disable-gpu","--disable-background-networking","--disable-component-update","--disable-sync","--disable-extensions","--no-first-run","--no-default-browser-check","--no-proxy-server","--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"]).arg(format!("--user-data-dir={}",strpath(&temp.0.join("profile"))?));
   if env::var("EDIT_CHROMIUM_TEST_NO_SANDBOX").as_deref()==Ok("1"){cmd.arg("--no-sandbox");}
   cmd.arg(format!("http://{host}/{token}/page")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(File::create(&stderr)?);
   #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
-  let child=ChildGuard(cmd.spawn()?);Ok(Self{child,_temp:temp,listener,host,token,stderr})
+  let child=ChildGuard(cmd.spawn()?);Ok(Self{child,_temp:temp,listener,host,token,stderr,requests:[0;5]})
  }
  fn window(&mut self,q:&Request,start:u64,end:u64,r:&Runner)->Result<Window>{
   use super::luma_session::{read_http_bounded,reply,token_ok};
@@ -160,24 +185,28 @@ impl PersistentBrowser{
   let prefix=format!("/{}",self.token);let origin=format!("http://{}",self.host);
   let deadline=Instant::now()+Duration::from_secs(30);let mut issued=false;
   loop{
-   r.check()?;if Instant::now()>=deadline||fs::metadata(&self.stderr)?.len()>1024*1024{return Err(err("Persistent Chromium timeout or log budget"))}
+   r.check()?;if Instant::now()>=deadline||fs::metadata(&self.stderr)?.len()>1024*1024{return Err(err(format!("Persistent Chromium timeout or log budget: page={}, script={}, jobs={}, results={}, rejected={}, issued={issued}",self.requests[0],self.requests[1],self.requests[2],self.requests[3],self.requests[4])))}
    if let Some(status)=self.child.0.try_wait()?{return Err(err(format!("Persistent Chromium exited: {status}")))}
    let(mut stream,_)=match self.listener.accept(){Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{std::thread::sleep(Duration::from_millis(2));continue},Err(e)=>return Err(e.into())};
    stream.set_read_timeout(Some(Duration::from_secs(2)))?;stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-   let request=match read_http_bounded(&mut BufReader::new(&mut stream),Some(MAX_WIRE as usize)){Ok(v)=>v,Err(_)=>{let _=reply(&mut stream,"400 Bad Request","text/plain",b"Invalid capture request");continue}};
-   if request.headers.get("host").map(String::as_str)!=Some(self.host.as_str()){let _=reply(&mut stream,"403 Forbidden","text/plain",b"Invalid origin");continue}
+   let request=match read_http_bounded(&mut BufReader::new(&mut stream),Some(MAX_WIRE as usize)){Ok(v)=>v,Err(_)=>{self.requests[4]+=1;let _=reply(&mut stream,"400 Bad Request","text/plain",b"Invalid capture request");continue}};
+   if request.headers.get("host").map(String::as_str)!=Some(self.host.as_str()){self.requests[4]+=1;let _=reply(&mut stream,"403 Forbidden","text/plain",b"Invalid origin");continue}
    let tail=request.path.strip_prefix(&prefix).unwrap_or("");
    let auth=token_ok(&self.token,request.headers.get("x-edit-session"));
    match (request.method.as_str(),tail){
-    ("GET","/page")=>reply(&mut stream,"200 OK","text/html; charset=utf-8",page.as_bytes())?,
-    ("GET","/app.js")=>reply(&mut stream,"200 OK","application/javascript",script.as_bytes())?,
-    ("GET","/next") if auth&&!issued=>{reply(&mut stream,"200 OK","application/json",&job)?;issued=true;},
+    ("GET","/page")=>{self.requests[0]+=1;reply(&mut stream,"200 OK","text/html; charset=utf-8",page.as_bytes())?;},
+    ("GET","/app.js")=>{self.requests[1]+=1;reply(&mut stream,"200 OK","application/javascript",script.as_bytes())?;},
+    ("GET","/next") if auth&&!issued=>{self.requests[2]+=1;reply(&mut stream,"200 OK","application/json",&job)?;issued=true;},
     ("POST","/result") if auth&&issued&&request.headers.get("origin").map(String::as_str)==Some(origin.as_str())=>{
-     let frames=parse_content(std::str::from_utf8(&request.body)?,start,end,q.bands.len(),q.width as usize*q.height as usize*4)?;
+     let frames=parse_binary(&request.body,start,end,q.bands.len(),q.width as usize*q.height as usize*4)?;self.requests[3]+=1;
      reply(&mut stream,"200 OK","text/plain",b"ok")?;
      let bytes=frames.iter().map(Vec::len).sum();return Ok(Window{start,end,frames,bytes})
     },
-    _=>{let _=reply(&mut stream,"403 Forbidden","text/plain",b"Capture request rejected");}
+    ("POST","/error") if auth&&request.headers.get("origin").map(String::as_str)==Some(origin.as_str())=>{
+     let stage=match request.body.as_slice(){b"next"=>"next",b"render"=>"render",b"result"=>"result",_=>"unknown"};
+     reply(&mut stream,"200 OK","text/plain",b"ok")?;return Err(err(format!("Persistent Chromium client failed at {stage}; jobs={}, results={}, rejected={}",self.requests[2],self.requests[3],self.requests[4])));
+    },
+    _=>{self.requests[4]+=1;let _=reply(&mut stream,"403 Forbidden","text/plain",b"Capture request rejected");}
    }
   }
  }
