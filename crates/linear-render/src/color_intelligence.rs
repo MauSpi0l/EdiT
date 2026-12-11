@@ -40,8 +40,9 @@ pub struct WorkflowProposal{pub program:Program,pub balance_accepted:bool,pub cr
 /// editable creative recipe downstream; qualify the combined actual graph.
 pub fn workflow(base:&Program,n:u64,pos:&[u64],samples:&[Vec<[f32;3]>],w:usize,h:usize,reference:Option<&Diagnosis>,recipe:&crate::creative_color::Recipe,strength:u32)->Result<WorkflowProposal>{
  let before=diagnose(&apply(base,n,pos,samples,w,h)?)?;
- let advice=crate::auto_color::propose(samples,reference,strength,None)?;
  let Program::Sdr{nodes,output,lut_cube}=base else{return Err("SDR workflow required".into())};
+ if nodes.iter().any(|n|matches!(n,GradeNode::Visual{grade,..} if grade.calibration_origin)){return Err("Move individual calibration to shared camera stage or use manual balance".into())}
+ let advice=crate::auto_color::propose(samples,reference,strength,None)?;
  let mut p=base.clone();
  if advice.accepted{
   let mut nodes=nodes.clone();
@@ -52,7 +53,8 @@ pub fn workflow(base:&Program,n:u64,pos:&[u64],samples:&[Vec<[f32;3]>],w:usize,h
  }
  let creative=crate::creative_color::propose(recipe,&p,n,pos,samples,w,h)?;
  let after=diagnose(&apply(&creative.program,n,pos,samples,w,h)?)?;
- let safe=after.white_fraction<=before.white_fraction+0.005&&after.black_fraction<=before.black_fraction+0.005&&after.temporal_ev_span<=before.temporal_ev_span+0.15;
+ let original_frames=stats(&apply(base,n,pos,samples,w,h)?)?;let result_frames=stats(&apply(&creative.program,n,pos,samples,w,h)?)?;
+ let safe=after.white_fraction<=before.white_fraction+0.005&&after.black_fraction<=before.black_fraction+0.005&&after.temporal_ev_span<=before.temporal_ev_span+0.15&&result_frames.iter().zip(&original_frames).all(|(a,b)|a.white_fraction<=b.white_fraction+0.005&&a.black_fraction<=b.black_fraction+0.005);
  let accepted=safe&&(advice.accepted||creative.accepted)&&creative.program!=*base;
  Ok(WorkflowProposal{program:if accepted{creative.program}else{base.clone()},balance_accepted:accepted&&advice.accepted,creative_accepted:accepted&&creative.accepted,before:before.clone(),after:if accepted{after}else{before},accepted})
 }
