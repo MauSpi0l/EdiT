@@ -676,6 +676,16 @@ pub(crate) fn semantic_select(j:&Path,rev:u64,digest:&str,id:&str,local:u64,clas
  Ok(result)
 }
 
+pub(crate) fn regional_match(j:&Path,rev:u64,digest:&str,id:&str,local:u64,roi:&linear::color_calibration::Region,reference:&str,reference_local:u64,reference_roi:Option<&linear::color_calibration::Region>,target_srgb:Option<[u8;3]>,program:&linear::color_program::Program,r:&Runner)->Result<Value>{
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale regional match"))}
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Regional match revision changed"))}
+ let(a,sha,[w,h],n)=color_frame_at(&p,&doc,id,local,r)?;
+ let target=if let Some(rgb)=target_srgb{if reference_roi.is_some(){return Err(err("Choose one regional target"))}rgb.map(|v|f64::from(linear::compositor::decode_srgb(v as f32/255.)))}else{let(b,_,[rw,rh],_)=color_frame_at(&p,&doc,reference,reference_local,r)?;linear::color_calibration::measure(&b,rw,rh,reference_roi.ok_or("Missing reference region")?)?.rgb};
+ let proposal=linear::color_calibration::match_region(program,n,local,&a,w,h,roi,target)?;
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Regional match dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"local":local,"proposal":proposal,"scope":"single source-frame soft rectangular selection, actual graph evaluated, not full-clip tracking"}))
+}
+
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
 pub(crate) fn color_preview_visual(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,true)}
 fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,images:bool)->Result<Value>{
