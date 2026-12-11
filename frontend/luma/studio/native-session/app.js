@@ -898,5 +898,18 @@ $('semanticSelect').onclick=()=>work(async()=>{
  if(epoch!==formEpoch||!spatialBound()||s!==spatialSession||v.id!==s.id||v.source_sha256!==s.source||v.revision!==s.rev||v.document_sha256!==s.digest||v.frame_local!==s.local)throw Error('Máscara semántica obsoleta');
  acceptSpatial(v.selection,'Objetivo solicitado: '+v.requested_class+' · '+v.scope)
 });
+
+async function proposeRegional(useBrand){
+ if(!calibrationBound()||!calibrationSession.points[0]||!colorBound()||(!useBrand&&!calibrationSession.points[1]))throw Error('Carga el grafo y marca las regiones correspondientes');
+ if($('gradeProgram').value!==JSON.stringify(colorDraft.program))throw Error('Carga el programa manual primero');
+ const s=calibrationSession,d=colorDraft,target=$('brandTarget').value,target_srgb=useBrand?[1,3,5].map(i=>parseInt(target.slice(i,i+2),16)):null;
+ invalidate();const epoch=formEpoch,v=await rpc({method:'regional_match',revision:s.revision,document_sha256:s.digest,id:s.left.id,local:s.left.frame_local,roi:s.points[0],reference:s.right.id,reference_local:s.right.frame_local,reference_roi:useBrand?null:s.points[1],target_srgb,program:d.program});
+ if(epoch!==formEpoch||s!==calibrationSession||d!==colorDraft||!calibrationBound()||v.id!==s.left.id||v.source_sha256!==s.left.source_sha256||v.revision!==s.revision||v.document_sha256!==s.digest)throw Error('Igualación obsoleta');
+ const p=v.proposal;$('brandReport').textContent=(p.accepted?'Propuesta admitida':'Sin mejora segura')+'\nΔE00 regional: '+p.before_de00.toFixed(3)+' → '+p.after_de00.toFixed(3)+'\n'+v.scope;
+ if(!p.accepted)return;d.program=normalizeVisual(p.program);colorNode=d.program.nodes.length-1;colorChanged();drawColorNodes();setMonitorFrame(colorItem().start+s.left.frame_local);await previewColor()
+}
+$('brandMatch').onclick=()=>work(()=>proposeRegional(true));
+$('regionMatch').onclick=()=>work(()=>proposeRegional(false));
+
 $('close').onclick=()=>work(async()=>{await rpc({method:'close'});closed=true;say('Sesión cerrada');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)});
 if(!/^[0-9a-f]{64}$/i.test(token)){say('Abre el enlace de sesión impreso por el motor Rust.');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)}else work(refresh);
