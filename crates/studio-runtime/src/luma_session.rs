@@ -85,7 +85,7 @@ fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut sup
  // Do not let unrelated heavy synchronous RPCs block active HDR control.
  if transport.active()&&!matches!(&req,Rpc::HdrAsyncStart{..}|Rpc::HdrAsyncSubmit{..}|Rpc::HdrAsyncStatus{..}|Rpc::HdrAsyncTake{..}|Rpc::HdrAsyncShow{..}|Rpc::HdrAsyncTakeShow{..}|Rpc::HdrAsyncStop{..}|Rpc::HdrClose{}|Rpc::Close{}){return Err(err("Stop HDR generation before another Studio operation"))}
  let value=match req{
- Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v["av_scheduler"]=audio.policy();let w=v["profile"]["width"].as_u64().unwrap_or(0)as usize;let h=v["profile"]["height"].as_u64().unwrap_or(0)as usize;v["native_hdr"]=json!({"installed":super::native_hdr_monitor::available()&&batch.provider()=="original","primary_hdr_candidate":batch.provider()=="original"&&super::native_hdr_monitor::primary_hdr_candidate(),"batch_limit":super::native_hdr_monitor::Monitor::batch_limit(w,h),"async_transport":true,"surface_requested":if super::resident_hdr::requested(){"d3d11_resident_texture"}else{"cpu_pq10_pipe"},"scope":"PQ10 native window; actual HDR admission at open"});v["studio_io"]=json!({"max_upload_bytes":studio_io::MAX_FILE,"chunk_bytes":CHUNK_LIMIT,"managed_import":batch.provider()=="original","delivery":true});v},
+ Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v["av_scheduler"]=audio.policy();let w=v["profile"]["width"].as_u64().unwrap_or(0)as usize;let h=v["profile"]["height"].as_u64().unwrap_or(0)as usize;v["native_hdr"]=json!({"installed":super::native_hdr_monitor::available()&&batch.provider()=="original","primary_hdr_candidate":batch.provider()=="original"&&super::native_hdr_monitor::primary_hdr_candidate(),"batch_limit":super::native_hdr_monitor::Monitor::batch_limit(w,h),"async_transport":true,"chromium_scene_configured":env::var_os("EDIT_HDR_CHROMIUM_SCENE").is_some()||env::var_os("EDIT_HDR_CHROMIUM_EXE").is_some(),"surface_requested":if super::resident_hdr::requested(){"d3d11_resident_texture"}else{"cpu_pq10_pipe"},"scope":"PQ10 native window; actual HDR admission at open"});v["studio_io"]=json!({"max_upload_bytes":studio_io::MAX_FILE,"chunk_bytes":CHUNK_LIMIT,"managed_import":batch.provider()=="original","delivery":true});v},
  Rpc::HdrAsyncStart{revision,document_sha256,generation,start}=>{if batch.provider()!="original"{return Err(err("HDR requires original sources"))}hdr.clear();transport.start(j,revision,document_sha256,generation,start)?},
  Rpc::HdrAsyncSubmit{generation,start,count,release_before,mix}=>transport.submit(&generation,start,count,release_before,mix)?,
  Rpc::HdrAsyncStatus{generation}=>transport.status(&generation)?,
@@ -96,6 +96,9 @@ fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut sup
  Rpc::HdrPrepare{revision,document_sha256,start,count,mix}=>{
   if transport.active(){return Err(err("HDR generation active or draining"))}
   if batch.provider()!="original"{return Err(err("HDR requires original sources"))}
+  let(_,doc)=luma_preview::verified_state(j,revision,&document_sha256)?;
+  let scene=chromium_layers::Configured::from_env(&doc,revision,&document_sha256)?;
+  if scene.is_some()&&!resident_hdr::requested(){return Err(err("Interactive Chromium requires EDIT_HDR_SURFACE=resident"))}hdr.set_scene(scene);
   if let Some(mix)=mix{
    let(total,doc)=luma_preview::verified_state(j,revision,&document_sha256)?;
    let clock=timebase::Clock::new(doc.sequence.profile.fps)?;let(w,h)=(doc.sequence.profile.width as usize,doc.sequence.profile.height as usize);
