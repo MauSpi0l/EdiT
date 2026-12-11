@@ -46,7 +46,7 @@
 <label><input type="checkbox" id="spatialInvert"> Corregir fuera de la selección</label>
 <button id="spatialAnalyze" class="primary">Refinar y seguir región</button>
 <label>Importar máscara raster revisada SAM2 / OpenCV<input id="spatialImport" type="file" accept=".json,application/json"></label>
-<label>Ver máscara calculada<input id="spatialInspect" type="range" min="0" max="0" value="0"></label><canvas id="spatialResult" width="192" height="108" aria-label="Alfa de selección calculada"></canvas>
+<details><summary>Importar seguimiento de un objeto revisado</summary><label>Identidad de seguimiento<input id="spatialTrackId" type="number" min="1" value="1"></label><label><input id="spatialTrackAlpha" type="checkbox" checked> Exigir alfa refinado</label><label>Informe temporal<input id="spatialTrackImport" type="file" accept=".json,application/json"></label><p>Usa el informe completo de seguimiento existente, verificado contra el medio original. Límite del Studio: 2 MB.</p></details><label>Ver máscara calculada<input id="spatialInspect" type="range" min="0" max="0" value="0"></label><canvas id="spatialResult" width="192" height="108" aria-label="Alfa de selección calculada"></canvas>
 <label>Intención<select id="spatialIntent"><option value="light">Iluminar región</option><option value="skin">Suavizar tonos (selección manual)</option><option value="pop">Destacar producto</option><option value="quiet">Atenuar fondo</option><option value="recolor">Cambiar matiz</option></select></label>
 <label>Intensidad<input id="spatialStrength" type="range" min="0" max="100" value="80"></label>
 <label>Desplazamiento de matiz (°)<input id="spatialHue" type="number" min="-180" max="180" value="30"></label>
