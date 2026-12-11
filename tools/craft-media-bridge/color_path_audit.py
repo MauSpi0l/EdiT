@@ -70,6 +70,8 @@ for name in ("red","green","blue","gray"):
       record["native_source"]=ppm(raster);record["composed_proof"]=ppm(proof)
       record["native_source_equals_external_rgb8"]=raster.read_bytes().split(b"\n",3)[3]==bytes(v for px in struct.iter_unpack("<4H",old) for v in [px[0]>>8,px[1]>>8,px[2]>>8])
      except Exception as e:record["studio_error"]=str(e)
+    fixed=ff(["-threads","1","-i",path,"-filter_threads","1","-vf","scale=64:48:in_color_matrix=bt709:out_range=pc:flags=bilinear,format=gbrp16le,format=rgba64le","-frames:v","1","-threads","1","-f","rawvideo","pipe:1"]);record["planar_rgba64"]=summarize(fixed,ref,64,48)
+    if studio and "native_source" in record:record["native_source_equals_planar_rgb8"]=raster.read_bytes().split(b"\n",3)[3]==bytes(v for px in struct.iter_unpack("<4H",fixed) for v in [px[0]>>8,px[1]>>8,px[2]>>8])
     actual.append(record)
 summary={}
 for label in options:
@@ -77,3 +79,7 @@ for label in options:
     summary[label]={"valid":len(valid),"cases":len(cases),"worst_rgb16":max((v["max_rgb_error"] for v in valid),default=None),"max_mae_rgb16":max((v["mae_rgb16"] for v in valid),default=None),"alpha_opaque":all(v["alpha_min"]==65535 for v in valid)}
 result={"scope":"diagnostic only, uniform known planes; no quality certification or throughput comparison","platform":platform.platform(),"ffmpeg":run(["ffmpeg","-version"]).decode().splitlines()[0],"summary":summary,"actual":actual,"cases":cases}
 (root/"color-path-audit.json").write_text(json.dumps(result,indent=2));print(json.dumps({k:v for k,v in result.items() if k!="cases"}),flush=True)
+# Production gate: old path is kept only as diagnostic, not used for qualification.
+assert summary["planar16"]["valid"]==len(cases) and summary["planar16"]["worst_rgb16"]<=257 and summary["planar16"]["alpha_opaque"],summary
+assert all(x["planar_rgba64"]["max_rgb_error"]<=257 and x["planar_rgba64"]["alpha_min"]==65535 for x in actual),actual
+if studio:assert all(x.get("native_source_equals_planar_rgb8") is True and "composed_proof" in x for x in actual),actual

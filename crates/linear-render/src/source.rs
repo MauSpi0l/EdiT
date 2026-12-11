@@ -42,12 +42,17 @@ impl Source {
   let pix=v["pix_fmt"].as_str().unwrap_or("");
   let standard601=matches!((prim,matrix),("smpte170m","smpte170m")|("bt470bg","bt470bg"))&&matches!(t,"bt709"|"smpte170m"|"gamma28")&&matches!(v["color_range"].as_str(),Some("tv"|"pc"))&&(pix.starts_with("yuv")&&!pix.starts_with("yuva"));
   if standard601{
-    hdr_filter=Some(format!("showinfo,colorspace=all=bt709:format=yuv444p10,scale={sw}:{sh}:in_color_matrix=bt709:out_range=pc:flags=bilinear,format=rgba64le"));Transfer::Bt709
+    hdr_filter=Some(format!("showinfo,colorspace=all=bt709:format=yuv444p10,{}",douno_media_io::opaque709_rgba64_filter(sw as usize,sh as usize)));Transfer::Bt709
   }else{
    if !(prim=="bt709"||(assume&&unknown(prim))){return Err(format!("unsupported color_primaries={prim}; conform source to SDR Rec.709 first").into())}
    if !(matrix=="bt709"||matrix=="gbr"||(assume&&unknown(matrix))){return Err(format!("unsupported color_space={matrix}; conform source to SDR Rec.709 first").into())}
    if t=="bt709"||(assume&&unknown(t)){Transfer::Bt709}else if t=="iec61966-2-1"{Transfer::Srgb}else{return Err(format!("unsupported color transfer {t}").into())}
   }};
+  // Only opaque YUV families: preserve existing RGBA/alpha and HDR contracts.
+  let pix=v["pix_fmt"].as_str().unwrap_or("");
+  if hdr_filter.is_none()&&((pix.starts_with("yuv")&&!pix.starts_with("yuva"))||matches!(pix,"nv12"|"nv21"|"p010le"|"p016le")){
+   hdr_filter=Some(format!("showinfo,{}",douno_media_io::opaque709_rgba64_filter(sw as usize,sh as usize)));
+  }
   let mut audio_aligned=!a.map.has_audio;if let Some(audio)=ss.iter().find(|s|s["codec_type"]=="audio"){audio_aligned=audio_origin_matches(&index,audio);}
   Ok(Self{path:a.path.clone(),index,w:sw as usize,h:sh as usize,original_w:w as usize,original_h:h as usize,transfer,audio_aligned,hash:a.id.clone(),allow_seek:preview_side.is_some(),hdr_signal,hdr_filter,provider:Kind::External,d3d11:false,hardware_eligible:!hdr&&v["codec_name"]=="h264"&&v["pix_fmt"]=="yuv420p"&&primaries_direct(&v),hevc_eligible:!hdr&&v["codec_name"]=="hevc"&&v["pix_fmt"]=="yuv420p"&&primaries_direct(&v)})
  }
