@@ -1,6 +1,6 @@
-//! Chromium principal graphics provider. Typed offline Canvas2D scenes only.
+//! Chromium principal graphics provider. Typed Canvas2D scenes, offline and interactive.
 //! Native media slots never enter the browser; captures remain straight sRGB8.
-//! Standalone captures use bounded cold windows; sequential delivery uses a persistent isolated browser.
+//! Standalone captures use bounded cold windows; dynamic delivery and interactive monitor use isolated CDP pipes.
 #![forbid(unsafe_code)]
 use super::*;
 use std::{collections::{BTreeMap,VecDeque},time::Instant};
@@ -62,11 +62,11 @@ fn file_url(path:&Path)->Result<String>{
  Ok(url)
 }
 const JS:&str=r#"
-let captureCanvas=null,captureContext=null;
+let captureCanvas=null,captureContext=null;const staticPixels=new Map();
 const hex=Array.from({length:256},(_,i)=>i.toString(16).padStart(2,'0'));
 function render(S,binary=false){
 if(!captureCanvas||captureCanvas.width!==S.width||captureCanvas.height!==S.height){
- captureCanvas=document.createElement('canvas');captureCanvas.width=S.width;captureCanvas.height=S.height;
+ staticPixels.clear();captureCanvas=document.createElement('canvas');captureCanvas.width=S.width;captureCanvas.height=S.height;
  captureContext=captureCanvas.getContext('2d',{alpha:true,colorSpace:'srgb',willReadFrequently:true});
 }
 const ctx=captureContext;if(!ctx)throw Error('No Canvas2D');
@@ -80,8 +80,16 @@ function values(g,f){
  return {rect:a.rect.map((v,i)=>v+(b.rect[i]-v)*t),opacity:a.opacity+(b.opacity-a.opacity)*t}
 }
 let lines=[];
+const staticKeys=S.bands.map((band,i)=>{
+ const stable=band.every(g=>g.start<=S.start&&g.end>=S.end&&g.keys.length===1);
+ const key=stable?JSON.stringify(band):null;
+ if(!stable||staticPixels.get(i)?.key!==key)staticPixels.delete(i);
+ return key;
+});
 for(let f=S.start;f<S.end;f++){
  for(let i=0;i<S.bands.length;i++){
+  let pixels=staticKeys[i]!==null?staticPixels.get(i)?.pixels:null;
+  if(!pixels){
   ctx.clearRect(0,0,S.width,S.height);
   for(const g of S.bands[i]){
    if(f<g.start||f>=g.end)continue;
@@ -89,7 +97,9 @@ for(let f=S.start;f<S.end;f++){
    ctx.globalAlpha=v.opacity;ctx.fillStyle='rgba('+g.rgba.slice(0,3).join(',')+','+(g.rgba[3]/255)+')';
    if(g.shape==='rectangle'){ctx.fillRect(...r)}else if(r[2]>0&&r[3]>0){ctx.beginPath();ctx.ellipse(r[0]+r[2]/2,r[1]+r[3]/2,r[2]/2,r[3]/2,0,0,2*Math.PI);ctx.fill()}
   }
-  ctx.globalAlpha=1;const pixels=ctx.getImageData(0,0,S.width,S.height,{colorSpace:'srgb'}).data;
+  ctx.globalAlpha=1;pixels=ctx.getImageData(0,0,S.width,S.height,{colorSpace:'srgb'}).data;
+  if(staticKeys[i]!==null)staticPixels.set(i,{key:staticKeys[i],pixels});
+  }
   if(binary){
    view.setBigUint64(offset,BigInt(f),true);view.setUint32(offset+8,i,true);view.setUint32(offset+12,pixelBytes,true);
    wire.set(pixels,offset+16);offset+=packetBytes;
@@ -245,7 +255,7 @@ impl PersistentBrowser{
   let frame_bytes=q.width as usize*q.height as usize*4;
   let expected=(frame_bytes+16).checked_mul(q.bands.len()).and_then(|n|n.checked_mul((end-start)as usize)).ok_or("Chromium CDP packet overflow")?;
   if expected.div_ceil(3)*4+4096>CDP_LIMIT{return Err(err("Chromium CDP packet exceeds budget"))}
-  let expr=format!("(()=>{{const p=editRender({job},true);let chunks=[];for(let i=0;i<p.length;i+=16384)chunks.push(String.fromCharCode(...p.subarray(i,i+16384)));return btoa(chunks.join(''));}})()");
+  let expr=format!("(()=>{{const p=editRender({job},true);if(typeof p.toBase64==='function')return p.toBase64();let chunks=[];for(let i=0;i<p.length;i+=16384)chunks.push(String.fromCharCode(...p.subarray(i,i+16384)));return btoa(chunks.join(''));}})()");
   let v=self.evaluate(&expr,r)?;let raw=base64_bytes(v.as_str().ok_or("Missing Chromium raster")?,expected)?;
   let frames=parse_binary(&raw,start,end,q.bands.len(),frame_bytes)?;let bytes=frames.iter().map(Vec::len).sum();Ok(Window{start,end,frames,bytes})
  }
@@ -301,7 +311,7 @@ fn resolve_anchors(q:&Request,d:&migration::Document)->Result<Vec<(usize,usize)>
 
 /// Reusable in-memory window provider for sequential delivery. A static scene
 /// is captured exactly once, then reused without browser starts or disk reads.
-/// Dynamic scenes reuse one authenticated loopback browser across bounded windows.
+/// Dynamic scenes reuse one private-pipe Chromium browser across bounded windows.
 pub(crate) struct DeliveryWindows<'a>{q:&'a Request,exe:PathBuf,binary_sha:String,total:u64,window_size:u64,static_scene:bool,cached:Option<Window>,browser:Option<PersistentBrowser>,persistent_only:bool,pub starts:u64,pub hits:u64,pub peak_bytes:usize}
 impl<'a> DeliveryWindows<'a>{
  pub fn new(q:&'a Request,d:&migration::Document,exe:&Path)->Result<Self>{
