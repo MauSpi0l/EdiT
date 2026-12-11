@@ -29,7 +29,7 @@ fn close(a:f32,b:f64){assert!((a as f64-b).abs()<3e-5*b.abs().max(1.),"{a} != {b
         }
     }
     let p=WhitePoint::Temperature{kelvin:6500.,tint_duv:0.}.xy().unwrap();assert!((p[0]-0.3135).abs()<0.002);
-    let a=WhitePoint::Temperature{kelvin:6500.,tint_duv:0.01}.xy().unwrap();let a=uv(a);let p=uv(p);assert!((a[0]-p[0]).hypot(a[1]-p[1])-0.01<1e-9);assert!(a[1]>p[1]);
+    let a=WhitePoint::Temperature{kelvin:6500.,tint_duv:0.01}.xy().unwrap();let a=uv(a);let p=uv(p);assert!(((a[0]-p[0]).hypot(a[1]-p[1])-0.01).abs()<1e-9);assert!(a[1]>p[1]);
 }
 #[test]fn selective_controls_and_macro(){
     let inf=Influence::Window{low:-1.,high:1.,feather:1.};assert_eq!(inf.weight(-2.),0.);assert_eq!(inf.weight(-1.5),0.5);assert_eq!(inf.weight(0.),1.);assert_eq!(inf.weight(2.),0.);assert_eq!(inf.weight(f32::NEG_INFINITY),0.);
@@ -49,4 +49,9 @@ fn close(a:f32,b:f64){assert!((a as f64-b).abs()<3e-5*b.abs().max(1.),"{a} != {b
     let mut x=vec![pixel([0.1;3]);9];x[4]=pixel([0.4;3]);let out=d.frame(&x,3,3,1).unwrap();assert!(out[4].rgb()[0]>0.4&&out[0].rgb()[0]<0.1);assert_eq!(out[4].alpha(),0.7);
     assert!(d.frame(&x,3,2,1).is_err());
     assert!(PrimaryStack{controls:vec![Control{influence:Influence::All,strength:1.,operations:vec![Primary::Exposure{ev:f32::NAN}]}]}.prepare(Gamut::Bt709).is_err());
+}
+
+#[test]fn partial_neutral_and_luminance_axis(){
+ let x=[-0.2,0.17,3.];let p=pixel(x);let s=PrimaryStack{controls:vec![Control{influence:Influence::All,strength:0.37,operations:vec![Primary::Exposure{ev:0.}]}]}.prepare(Gamut::Bt709).unwrap();assert_eq!(s.apply(p).unwrap(),p);
+ let y=apply(Primary::Contrast{pivot:0.18,slope:1.2,toe:0.1,shoulder:0.1,axis:Axis::Luminance},x);for i in 1..3{close(y[i]-y[0],(x[i]-x[0]) as f64)}
 }

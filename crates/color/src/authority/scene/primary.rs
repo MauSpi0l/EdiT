@@ -7,7 +7,7 @@ fn finite(x:f32)->bool{x.is_finite()}
 fn smooth(t:f32)->f32{let t=t.clamp(0.,1.);t*t*(3.-2.*t)}
 fn dot(a:[f32;3],b:[f32;3])->f32{a[0]*b[0]+a[1]*b[1]+a[2]*b[2]}
 fn exposure(y:f32)->f32{if y<=0.{f32::NEG_INFINITY}else{y.log2()-0.18f32.log2()}}
-fn mix(a:[f32;3],b:[f32;3],w:f32)->[f32;3]{if w==0.{a}else if w==1.{b}else{std::array::from_fn(|i|a[i]*(1.-w)+b[i]*w)}}
+fn mix(a:[f32;3],b:[f32;3],w:f32)->[f32;3]{if w==0.||a==b{a}else if w==1.{b}else{std::array::from_fn(|i|a[i]*(1.-w)+b[i]*w)}}
 #[derive(Clone,Copy,Debug,PartialEq,Serialize,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 pub enum Influence {
@@ -110,7 +110,7 @@ impl PrimaryStack{
 }
 // C1 at pivot, slope stays positive for finite distance; no hard boundary.
 fn contrast(x:f32,p:f32,s:f32,t:f32,h:f32)->f32{
-    let d=(x as f64-p as f64)*s as f64;let k=if d<0.{t}else{h} as f64;
+    let d=(x as f64-p as f64)*s as f64;let k=(if d<0.{t}else{h}) as f64;
     (p as f64+d/(1.+k*d.abs())) as f32
 }
 // C1 at threshold, asymptotic beyond it. knee=0 is exact identity.
@@ -139,7 +139,7 @@ impl PreparedPrimaries{
         if p.gamut()!=self.gamut{return Err("Primary gamut mismatch".into())}
         let mut x=p.rgb();
         for c in &self.controls{
-            let w=c.strength*c.influence.weight(exposure(dot(x,self.luma)));
+            let w=if c.influence==Influence::All{c.strength}else{let y=dot(x,self.luma);if !finite(y){return Err("Primary luminance overflow".into())}c.strength*c.influence.weight(exposure(y))};
             if w==0.{continue}
             let mut y=x;
             for op in &c.ops{
@@ -170,7 +170,7 @@ impl PreparedPrimaries{
             Primary::WhiteBalance{..}=>x, // prepared into Adapt above
             Primary::Contrast{pivot,slope,toe,shoulder,axis:a}=>if *slope==1.&&*toe==0.&&*shoulder==0.{x}else{axis(x,self.luma,*a,|v|contrast(v,*pivot,*slope,*toe,*shoulder))},
             Primary::Exposure{ev}=>x.map(|v|v*2f32.powf(*ev)),
-            Primary::Wheel{ev,tint}=>{let k=2f32.powf(*ev);let n=dot(*tint,self.luma);std::array::from_fn(|i|x[i]*k+tint[i]-n)},
+            Primary::Wheel{ev,tint}=>{if *ev==0.&&*tint==[0.;3]{return x}let k=2f32.powf(*ev);let n=dot(*tint,self.luma);std::array::from_fn(|i|x[i]*k+tint[i]-n)},
             Primary::PerceptualSaturation{factor}=>if *factor==1.{x}else{self.chroma(x,|_|*factor)},
             Primary::ColorBoost{amount,threshold}=>if *amount==0.{x}else{self.chroma(x,|c|1.+amount*(1.-smooth(c/threshold)))},
             Primary::SoftClip{low,high,knee,axis:a}=>if *knee==0.{x}else{axis(x,self.luma,*a,|v|soft(v,*low,*high,*knee))},
@@ -187,7 +187,11 @@ impl TonalDetail{
     pub fn apply(self,p:ScenePixel,base_luma:f32)->Result<ScenePixel>{
         if !finite(self.amount)||!positive(self.scale)||!finite(base_luma)||!self.influence.valid(){return Err("Invalid tonal detail".into())}
         if self.amount==0.||p.alpha()==0.{return Ok(p)}
-        let l=p.gamut().luma().map(|v|v as f32);let y=dot(p.rgb(),l);let w=self.influence.weight(exposure(y));
+        let l=p.gamut().luma().map(|v|v as f32);self.apply_prepared(p,base_luma,l)
+    }
+    fn apply_prepared(self,p:ScenePixel,base_luma:f32,l:[f32;3])->Result<ScenePixel>{
+        if self.amount==0.||p.alpha()==0.{return Ok(p)}
+        let y=dot(p.rgb(),l);if !finite(y)||!finite(base_luma){return Err("Detail luminance overflow".into())}let w=self.influence.weight(exposure(y));
         if w==0.||y==base_luma{return Ok(p)}
         let k=self.scale as f64;let a=(y as f64/k).asinh();let b=(base_luma as f64/k).asinh();
         let target=(k*(a+self.amount as f64*w as f64*(a-b)).sinh()) as f32;
@@ -202,11 +206,11 @@ impl TonalDetail{
         if self.amount==0.{return Ok(pixels.to_vec())}
         let stride=width+1;let n=stride*(height+1);let mut sum=Vec::new();sum.try_reserve_exact(n).map_err(|_|"Detail allocation")?;sum.resize(n,[0f64;2]);
         let l=g.luma().map(|v|v as f32);
-        for y in 0..height{let mut row=[0.;2];for x in 0..width{let p=pixels[y*width+x];let a=p.alpha() as f64;row[0]+=dot(p.rgb(),l) as f64*a;row[1]+=a;let i=(y+1)*stride+x+1;sum[i]=[row[0]+sum[i-stride][0],row[1]+sum[i-stride][1]];}}
+        for y in 0..height{let mut row=[0.;2];for x in 0..width{let p=pixels[y*width+x];let a=p.alpha() as f64;let lum=dot(p.rgb(),l);if !finite(lum){return Err("Detail luminance overflow".into())}row[0]+=lum as f64*a;row[1]+=a;let i=(y+1)*stride+x+1;sum[i]=[row[0]+sum[i-stride][0],row[1]+sum[i-stride][1]];}}
         let mut out=Vec::new();out.try_reserve_exact(pixels.len()).map_err(|_|"Detail allocation")?;
         for y in 0..height{for x in 0..width{let x0=x.saturating_sub(radius);let y0=y.saturating_sub(radius);let x1=(x+radius+1).min(width);let y1=(y+radius+1).min(height);
             let s:[f64;2]=std::array::from_fn(|i|sum[y1*stride+x1][i]-sum[y0*stride+x1][i]-sum[y1*stride+x0][i]+sum[y0*stride+x0][i]);
-            let p=pixels[y*width+x];out.push(if s[1]<=0.{p}else{self.apply(p,(s[0]/s[1]) as f32)?});
+            let p=pixels[y*width+x];out.push(if s[1]<=0.{p}else{self.apply_prepared(p,(s[0]/s[1]) as f32,l)?});
         }}Ok(out)
     }
 }
