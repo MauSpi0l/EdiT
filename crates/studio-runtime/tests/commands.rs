@@ -5,12 +5,14 @@ const BLUE:&str="v:bfecacfbe2360231c1f4ce0f";
 struct Fixture(PathBuf);
 impl Drop for Fixture {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 impl Fixture {
-    fn new()->Self {
+    fn new()->Self {Self::new_mode(false)}
+    fn new_mode(assume_sdr:bool)->Self {
         static N:AtomicUsize=AtomicUsize::new(0);
         let p=std::env::temp_dir().join(format!("studio-pr004-{}-{}",std::process::id(),N.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&p).unwrap();
         let demo=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
         for f in ["red.mp4","blue.mp4","green.mp4","music.wav","production.studio.json"] {fs::copy(demo.join(f),p.join(f)).unwrap();}
+        if assume_sdr {let file=p.join("production.studio.json");let mut doc:serde_json::Value=serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();doc["assume_sdr"]=serde_json::json!(true);fs::write(file,serde_json::to_vec(&doc).unwrap()).unwrap();}
         migration::migrate(&p.join("production.studio.json"),&p.join("v2.json")).unwrap();
         commands::init(&p.join("v2.json"),&p.join("journal")).unwrap();
         Self(p)
@@ -232,7 +234,7 @@ fn raster_and_contours_render_and_undo(){
 #[test] fn multitrack_visual_and_audio_proof(){
  use douno_core::project_v2::Source;
  use douno_studio::{sequence,sequence_audio,Runner};
- let f=Fixture::new();let j=f.journal();let source=f.0.join("original-proof.json");commands::snapshot(&j,&source).unwrap();
+ let f=Fixture::new_mode(true);let j=f.journal();let source=f.0.join("original-proof.json");commands::snapshot(&j,&source).unwrap();
  let doc:migration::Document=serde_json::from_slice(&fs::read(source).unwrap()).unwrap();
  let blue=doc.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==BLUE).unwrap();
  let Source::Media(asset)=&blue.source else{panic!("media")};
