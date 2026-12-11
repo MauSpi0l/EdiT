@@ -448,7 +448,8 @@ pub fn chromium_hdr(journal:&Path,q:&chromium_layers::Request,exe:&Path,out:&Pat
 /// Isolate verified original media; omit editorial masks, composite, titles and
 /// grades on purpose. Samples are from the clip range, not an unrelated shot.
 fn color_samples(p:&Prepared,doc:&migration::Document,id:&str,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{color_samples_at(p,doc,id,None,r)}
-fn color_samples_at(p:&Prepared,doc:&migration::Document,id:&str,timeline_frame:Option<u64>,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{
+fn color_samples_at(p:&Prepared,doc:&migration::Document,id:&str,timeline_frame:Option<u64>,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{color_samples_window(p,doc,id,timeline_frame,None,r)}
+fn color_samples_window(p:&Prepared,doc:&migration::Document,id:&str,timeline_frame:Option<u64>,window:Option<(u64,u32)>,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{
  let(index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).enumerate().find(|(_,i)|i.id==id).ok_or("Unknown color clip")?;
  let Source::Media(sha)=&item.source else{return Err(err("Color analysis requires media"))};
  let clip=p.timeline.tracks.iter().flat_map(|t|&t.clips).find(|c|c.id==index as u64+1).ok_or("Missing color source")?.clone();
@@ -457,7 +458,7 @@ fn color_samples_at(p:&Prepared,doc:&migration::Document,id:&str,timeline_frame:
  // Match the source aspect ratio, avoiding black letterbox statistics.
  let [w,h]=source_geometry(r,&asset.path,p.original.assume_sdr)?;project.profile.width=u32::try_from(w&!1)?;project.profile.height=u32::try_from(h&!1)?;project.profile.validate()?;
  let style=Style::default();let mut engine=linear::Engine::new_tiled(&project,&style,Some(192),linear::budget_default(),p.original.assume_sdr)?;
- let mut positions=if let Some(f)=timeline_frame{let local=f.checked_sub(clip.start_frame).filter(|v|*v<clip.frames).ok_or("Comparison outside clip")?;vec![local]}else{vec![0,clip.frames/4,clip.frames/2,clip.frames.saturating_mul(3)/4,clip.frames-1]};positions.sort_unstable();positions.dedup();
+ let mut positions=if let Some((start,count))=window{if !(3..=12).contains(&count)||start.checked_add(count as u64).is_none_or(|e|e>clip.frames){return Err(err("Temporal window outside clip"))} (start..start+count as u64).collect()}else if let Some(f)=timeline_frame{let local=f.checked_sub(clip.start_frame).filter(|v|*v<clip.frames).ok_or("Comparison outside clip")?;vec![local]}else{vec![0,clip.frames/4,clip.frames/2,clip.frames.saturating_mul(3)/4,clip.frames-1]};positions.sort_unstable();positions.dedup();
  let table=linear::compositor::bt709_table();
  let mut frames=Vec::new();let mut raw=Vec::new();for &f in &positions{
   r.check()?;engine.frame_bytes(clip.start_frame+f,false,&mut raw,&||r.check().is_err())?;
@@ -472,8 +473,8 @@ pub(crate) fn color_advise(j:&Path,rev:u64,digest:&str,id:&str,reference:Option<
  let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown color clip")?;
  if item.locked{return Err(err("Locked color clip"))}
  let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Analysis revision changed"))}
- let(frames,positions,sha,_)=color_samples(&p,&doc,id,r)?;
- let reference_stats=if let Some(id)=reference{let(f,_,_,_)=color_samples(&p,&doc,id,r)?;Some(linear::auto_color::diagnose(&f)?)}else{None};
+ let(mut frames,positions,sha,_)=color_samples(&p,&doc,id,r)?;normalized_samples(&p,&doc,id,&mut frames)?;
+ let reference_stats=if let Some(id)=reference{let(mut f,_,_,_)=color_samples(&p,&doc,id,r)?;normalized_samples(&p,&doc,id,&mut f)?;Some(linear::auto_color::diagnose(&f)?)}else{None};
  let advice=linear::auto_color::propose(&frames,reference_stats.as_ref(),strength,protect_hue)?;
  let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Analysis dependencies changed"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"sample_frames_local":positions,"reference":reference,"reference_diagnosis":reference_stats,"advice":advice,"scope":"original isolated SDR source; five bounded sampled frames, static clip correction; not full temporal or semantic certification"}))
@@ -493,7 +494,7 @@ pub(crate) fn creative_propose(j:&Path,rev:u64,digest:&str,id:&str,base:&linear:
  let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown clip")?;if item.locked{return Err(err("Locked clip"))}
  let(_,n)=span(item)?;recipe.validate()?;base.compile(n)?;
  let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Creative revision changed"))}
- let(samples,positions,sha,[w,h])=color_samples(&p,&doc,id,r)?;
+ let(mut samples,positions,sha,[w,h])=color_samples(&p,&doc,id,r)?;normalized_samples(&p,&doc,id,&mut samples)?;
  let proposal=linear::creative_color::propose(recipe,base,n,&positions,&samples,w,h)?;
  let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Creative dependencies changed"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"proposal":proposal,"sample_frames_local":positions,"scope":"isolated source clip graph samples, not whole composition"}))
@@ -684,6 +685,25 @@ pub(crate) fn regional_match(j:&Path,rev:u64,digest:&str,id:&str,local:u64,roi:&
  let proposal=linear::color_calibration::match_region(program,n,local,&a,w,h,roi,target)?;
  let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Regional match dependencies changed"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"local":local,"proposal":proposal,"scope":"single source-frame soft rectangular selection, actual graph evaluated, not full-clip tracking"}))
+}
+
+/// Apply the same pre-clip shared camera stage used by the compositor.
+fn normalized_samples(p:&Prepared,doc:&migration::Document,id:&str,frames:&mut [Vec<[f32;3]>])->Result<()>{
+ let (index,_)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).enumerate().find(|(_,i)|i.id==id).ok_or("Unknown clip")?;
+ if let Some(group)=p.style.clip_groups.get(&(index as u64+1)){let layers=p.style.groups.get(group).ok_or("Missing camera group")?;let active=linear::looks::active(layers,0);for f in frames{for x in f{*x=linear::looks::apply_stack(*x,&active,0.5,0.5)}}}Ok(())
+}
+pub(crate) fn color_intelligence(j:&Path,rev:u64,digest:&str,id:&str,reference:Option<&str>,base:&linear::color_program::Program,recipe:Option<&linear::creative_color::Recipe>,window:Option<(u64,u32)>,strength:u32,r:&Runner)->Result<Value>{
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale color intelligence request"))}
+ let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown clip")?;
+ if item.locked||reference==Some(id)||recipe.is_some()==window.is_some(){return Err(err("Choose unlocked clip and exactly one intelligence mode"))}
+ let(_,n)=span(item)?;let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Intelligence revision changed"))}
+ let(mut samples,pos,sha,[w,h])=color_samples_window(&p,&doc,id,None,window,r)?;normalized_samples(&p,&doc,id,&mut samples)?;
+ let proposal=if let Some(recipe)=recipe{
+  let ref_stats=if let Some(id)=reference{let(mut f,_,_,_)=color_samples(&p,&doc,id,r)?;normalized_samples(&p,&doc,id,&mut f)?;Some(linear::auto_color::diagnose(&f)?)}else{None};
+  serde_json::to_value(linear::color_intelligence::workflow(base,n,&pos,&samples,w,h,ref_stats.as_ref(),recipe,strength)?)?
+ }else{serde_json::to_value(linear::color_intelligence::temporal(base,n,&pos,&samples,w,h,strength)?)?};
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Color intelligence dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"positions":pos,"proposal":proposal,"scope":"bounded isolated source samples with shared camera stage and actual clip graph; not full composition or physical calibration"}))
 }
 
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
