@@ -16,8 +16,21 @@ fn response(input:&mut impl Read,tag:&[u8;4],frame:Option<u64>)->Result<()>{
  if let Some(frame)=frame{let mut f=[0;8];input.read_exact(&mut f)?;if u64::from_le_bytes(f)!=frame{return Err(err("Resident GPU frame acknowledgement mismatch"))}}
  Ok(())
 }
-struct NativeSlot{clip_id:u64,sha:String,bits:u8,lease:douno_media_io::verified_lease::VerifiedMediaLease,_plan:Temp}
-struct NativeState{slots:Vec<NativeSlot>,cancel:Arc<AtomicBool>,layers:u64,advances:u64,command_bytes:u64,logical_gpu_bytes:u64}
+struct NativeSlot{last_used:u64,ordinal:Option<usize>,clip_id:u64,sha:String,bits:u8,lease:douno_media_io::verified_lease::VerifiedMediaLease,_plan:Temp}
+struct NativeState{slots:[Option<NativeSlot>;2],active:Vec<u64>,clock:u64,opens:usize,evictions:u64,hits:u64,declines:u64,advance_us:u64,blocked:HashMap<u64,u64>,cancel:Arc<AtomicBool>,layers:u64,advances:u64,command_bytes:u64,logical_gpu_bytes:u64}
+fn choose_slot(slots:[Option<(u64,u64)>;2],active:&[u64],clip:u64)->Option<usize>{
+ if let Some(i)=slots.iter().position(|s|s.is_some_and(|(id,_)|id==clip)){return Some(i)}
+ if let Some(i)=slots.iter().position(Option::is_none){return Some(i)}
+ slots.iter().enumerate().filter_map(|(i,s)|s.filter(|(id,_)|!active.contains(id)).map(|(_,last)|(last,i))).min().map(|(_,i)|i)
+}
+fn get_u64(input:&mut impl Read)->Result<u64>{let mut p=[0;8];input.read_exact(&mut p)?;Ok(u64::from_le_bytes(p))}
+fn admission(input:&mut impl Read,tag:&[u8;4],frame:u64)->Result<Option<u32>>{
+ let mut h=[0;4];input.read_exact(&mut h)?;if get_u64(input)?!=frame{return Err(err("native admission stale frame"))}
+ if &h==tag{return Ok(None)}
+ if &h!=b"NCPU"{return Err(err("native admission invalid tag"))}
+ let mut v=[0;4];input.read_exact(&mut v)?;let reason=u32::from_le_bytes(v);
+ if !(1..=3).contains(&reason){return Err(err("native admission invalid reason"))}Ok(Some(reason))
+}
 fn native_ticks(i:&douno_media_io::vfr::Index,p:i64)->Option<i64>{
  let n=i128::from(p)*i128::from(i.num)*10_000_000;let d=i128::from(i.den);
  if n<0||d<=0{return None}i64::try_from((n+d/2)/d).ok()
@@ -33,7 +46,9 @@ fn native_open_packet(slot:u32,bits:u8,source:&Path,plan:&Path)->Result<Vec<u8>>
  let mut v=Vec::with_capacity(12+s.len()+p.len());for n in [slot,bits as u32,s.len()as u32]{v.extend(n.to_le_bytes())}v.extend(s);v.extend(p);Ok(v)
 }
 fn native_receipt(input:&mut impl Read,frame:u64,pts:i64,bits:u8,opens:usize)->Result<u64>{
- response(input,b"NRDY",Some(frame))?;let mut a=[0u8;56];input.read_exact(&mut a)?;
+ response(input,b"NRDY",Some(frame))?;native_receipt_body(input,pts,bits,opens)
+}
+fn native_receipt_body(input:&mut impl Read,pts:i64,bits:u8,opens:usize)->Result<u64>{let mut a=[0u8;56];input.read_exact(&mut a)?;
  let word=|i:usize|u64::from_le_bytes(a[i..i+8].try_into().unwrap());
  let c:Vec<_>=a[24..].chunks_exact(4).map(|p|u32::from_le_bytes(p.try_into().unwrap())).collect();
  if (word(0)as i64).abs_diff(pts)>1||word(8)==0||word(8)>768*1024*1024||word(16)!=opens as u64||c[0]!=0||c[3]>3||c.iter().any(|&x|x>((1u32<<bits)-1))||[(1,2),(4,5),(6,7)].iter().any(|&(x,y)|c[x]>c[y]){return Err(err("native timeline receipt mismatch"))}
@@ -44,24 +59,35 @@ impl Pipe{
  fn packet(&mut self,tag:&[u8;4],data:&[u8])->Result<()>{self.out.write_all(&header(tag,self.frame,data.len())?)?;self.out.write_all(data)?;Ok(())}
  fn prepare(&mut self,e:&mut linear::Engine<'_>,frame:u64,slot:u32,cfg:&linear::hdr_delivery::Settings,cancel:&AtomicBool,bands:Option<(&[(usize,&[u8])],&linear::hdr_pipeline::BrowserTransform)>)->Result<Value>{
   let t=Instant::now();self.frame=frame;self.uploads=0;self.layers=0;self.uniform=0;
-  if let Some(n)=&mut self.native{n.layers=0;n.advances=0;n.command_bytes=0;}
+  if let Some(n)=&mut self.native{n.layers=0;n.advances=0;n.command_bytes=0;n.hits=0;n.declines=0;n.advance_us=0;}
   let mut p=[0;12];p[..4].copy_from_slice(&slot.to_le_bytes());p[4..8].copy_from_slice(&(cfg.knee_nits as f32).to_le_bytes());p[8..].copy_from_slice(&(cfg.peak_nits as f32).to_le_bytes());
   self.packet(b"GBEG",&p)?;if let Some((bands,transform))=bands{e.hdr_surface_bands(frame,bands,transform,self,&||cancel.load(Ordering::Acquire))?}else{e.hdr_surface(frame,self,&||cancel.load(Ordering::Acquire))?}
-  if let Some(n)=&self.native{for slot in &n.slots{slot.lease.verify(&||cancel.load(Ordering::Acquire))?;}}
+  if let Some(n)=&self.native{for slot in n.slots.iter().flatten(){slot.lease.verify(&||cancel.load(Ordering::Acquire))?;}}
   self.packet(b"GEND",&[])?;self.out.flush()?;response(&mut self.input,b"RDY8",Some(frame))?;
-  let native=self.native.as_ref().map(|n|json!({"native_layers":n.layers,"native_advances":n.advances,"native_command_bytes":n.command_bytes,"logical_gpu_bytes":n.logical_gpu_bytes,"native_decoder_opens":n.slots.len(),"physical":"NOT_MEASURED"}));
+  let native=if self.native.is_some(){
+   self.packet(b"NINF",&[])?;self.out.flush()?;response(&mut self.input,b"NSTA",Some(frame))?;
+   let logical=get_u64(&mut self.input)?;let usage=get_u64(&mut self.input)?;let budget=get_u64(&mut self.input)?;let opens=get_u64(&mut self.input)?;
+   let n=self.native.as_ref().unwrap();if opens!=n.opens as u64||logical>768*1024*1024{return Err(err("native resource statistics mismatch"))}
+   Some(json!({"native_layers":n.layers,"native_advances":n.advances,"native_command_bytes":n.command_bytes+16,"logical_gpu_bytes":logical,"native_decoder_opens":opens,"resident_sources":n.slots.iter().flatten().count(),"source_evictions":n.evictions,"source_ordinal_hits":n.hits,"native_declines":n.declines,"advance_us":n.advance_us,"dxgi_local_usage_bytes":(usage!=u64::MAX).then_some(usage),"dxgi_local_budget_bytes":(budget!=u64::MAX).then_some(budget),"physical":"NOT_MEASURED"}))
+  }else{None};
   Ok(json!({"native":native,"frame":frame,"slot":slot,"source_tile_upload_bytes":self.uploads,"layer_dispatches":self.layers,"uniform_tile_layers":self.uniform,"compositor_gpu_readback_bytes":0,"packed_frame_pipe_bytes":0,"decoder_opens":e.opens,"prepare_ms":t.elapsed().as_millis(),"scope":"GPU texture ready, not physical presentation"}))
  }
  fn show(&mut self,frame:u64,slot:u32)->Result<Value>{let t=Instant::now();self.frame=frame;self.packet(b"SHOW",&slot.to_le_bytes())?;self.out.flush()?;response(&mut self.input,b"DONE",Some(frame))?;Ok(json!({"frame":frame,"present_ack_ms":t.elapsed().as_millis(),"packed_frame_pipe_bytes":0,"scope":"same-device GPU CopyResource then DXGI Present S_OK; not actual display event"}))}
 }
 impl HdrSurfaceSink for Pipe{
+ fn begin_native_frame(&mut self,active:&[u64])->Result<()>{
+  if let Some(n)=&mut self.native{n.clock=n.clock.checked_add(1).ok_or("native clock overflow")?;n.active=active.to_vec();n.blocked.retain(|id,until|active.contains(id)&&*until>n.clock);}
+  Ok(())
+ }
  fn prepare_native(&mut self,c:&NativeCandidate<'_>,layer:&NativeLayer)->Result<bool>{
   let Some(n)=&self.native else{return Ok(false)};
-  let existing=n.slots.iter().position(|s|s.clip_id==c.clip_id);
-  if existing.is_none()&&n.slots.len()>=2{return Ok(false)}
+  if n.blocked.contains_key(&c.clip_id){self.native.as_mut().unwrap().declines+=1;return Ok(false)}
+  let slots=std::array::from_fn(|i|n.slots[i].as_ref().map(|s|(s.clip_id,s.last_used)));
+  let Some(slot)=choose_slot(slots,&n.active,c.clip_id)else{self.native.as_mut().unwrap().declines+=1;return Ok(false)};
   let stop=n.cancel.clone();let cancel=||stop.load(Ordering::Acquire);
-  let slot=if let Some(i)=existing{
-   let s=&n.slots[i];if s.sha!=c.sha||s.bits!=c.bits{return Err(err("native slot identity changed"))}s.lease.verify(&cancel)?;i
+  let existing=n.slots[slot].as_ref().is_some_and(|s|s.clip_id==c.clip_id);
+  if existing{
+   let s=n.slots[slot].as_ref().unwrap();if s.sha!=c.sha||s.bits!=c.bits{return Err(err("native slot identity changed"))}s.lease.verify(&cancel)?;
   }else{
    let Some(ticks)=native_index(c.index)else{return Ok(false)};
    let lease=douno_media_io::verified_lease::VerifiedMediaLease::open(c.path,c.sha,&cancel)?;
@@ -71,19 +97,28 @@ impl HdrSurfaceSink for Pipe{
    writeln!(f,"R13I2 {} {} {} {}",c.signal,u8::from(c.full),ticks.len(),c.chroma)?;
    for(i,t)in ticks.iter().enumerate(){writeln!(f,"{} {} {}",i,u8::from(c.index.key_ordinals.binary_search(&i).is_ok()),t)?}
    f.flush()?;f.get_ref().sync_all()?;drop(f);
-   let i=n.slots.len();let p=native_open_packet(i as u32,c.bits,&c.path.canonicalize()?,&plan.canonicalize()?)?;
-   self.packet(b"NSET",&p)?;self.out.flush()?;response(&mut self.input,b"NACK",Some(self.frame))?;
-   self.native.as_mut().unwrap().command_bytes+=16+p.len()as u64;
-   self.native.as_mut().unwrap().slots.push(NativeSlot{clip_id:c.clip_id,sha:c.sha.into(),bits:c.bits,lease,_plan:tmp});i
-  };
+   let p=native_open_packet(slot as u32,c.bits,&c.path.canonicalize()?,&plan.canonicalize()?)?;
+   if self.native.as_ref().unwrap().slots[slot].is_some(){
+    self.packet(b"NREL",&(slot as u32).to_le_bytes())?;self.out.flush()?;response(&mut self.input,b"NEND",Some(self.frame))?;
+    let bytes=get_u64(&mut self.input)?;if bytes>768*1024*1024{return Err(err("native release budget"))}
+    let n=self.native.as_mut().unwrap();n.slots[slot]=None;n.evictions+=1;n.logical_gpu_bytes=bytes;n.command_bytes+=20;
+   }
+   self.packet(b"NSET",&p)?;self.out.flush()?;let reason=admission(&mut self.input,b"NACK",self.frame)?;
+   let n=self.native.as_mut().unwrap();n.command_bytes+=16+p.len()as u64;
+   if let Some(reason)=reason{n.declines+=1;n.blocked.insert(c.clip_id,if reason==1{u64::MAX}else{n.clock.saturating_add(30)});return Ok(false)}
+   n.opens+=1;n.slots[slot]=Some(NativeSlot{last_used:n.clock,ordinal:None,clip_id:c.clip_id,sha:c.sha.into(),bits:c.bits,lease,_plan:tmp});
+  }
   let pts=native_ticks(c.index,*c.index.pts.get(layer.ordinal).ok_or("native ordinal")?).ok_or("native timestamp")?;
   let mut p=[0;8];p[..4].copy_from_slice(&(slot as u32).to_le_bytes());p[4..].copy_from_slice(&u32::try_from(layer.ordinal)?.to_le_bytes());
-  self.packet(b"NADV",&p)?;self.out.flush()?;
-  let bytes=native_receipt(&mut self.input,self.frame,pts,c.bits,self.native.as_ref().unwrap().slots.len())?;
-  let n=self.native.as_mut().unwrap();n.slots[slot].lease.verify(&cancel)?;n.advances+=1;n.command_bytes+=24;n.logical_gpu_bytes=bytes;Ok(true)
+  let t=Instant::now();self.packet(b"NADV",&p)?;self.out.flush()?;let reason=admission(&mut self.input,b"NRDY",self.frame)?;
+  let n=self.native.as_mut().unwrap();n.command_bytes+=24;n.advance_us+=t.elapsed().as_micros().min(u64::MAX as u128)as u64;
+  if let Some(reason)=reason{n.slots[slot]=None;n.declines+=1;n.blocked.insert(c.clip_id,if reason==3{u64::MAX}else{n.clock.saturating_add(30)});return Ok(false)}
+  let bytes=native_receipt_body(&mut self.input,pts,c.bits,n.opens)?;
+  let s=n.slots[slot].as_mut().unwrap();s.lease.verify(&cancel)?;if s.ordinal==Some(layer.ordinal){n.hits+=1}s.ordinal=Some(layer.ordinal);s.last_used=n.clock;
+  n.advances+=1;n.logical_gpu_bytes=bytes;Ok(true)
  }
  fn native_layer(&mut self,l:&NativeLayer)->Result<()>{
-  let n=self.native.as_ref().ok_or("native sink disabled")?;let slot=n.slots.iter().position(|s|s.clip_id==l.clip_id).ok_or("native slot missing")?;
+  let n=self.native.as_ref().ok_or("native sink disabled")?;let slot=n.slots.iter().position(|s|s.as_ref().is_some_and(|s|s.clip_id==l.clip_id)).ok_or("native slot missing")?;
   let mut p=[0u8;64];p[..4].copy_from_slice(&(slot as u32).to_le_bytes());p[4..8].copy_from_slice(&u32::try_from(l.ordinal)?.to_le_bytes());
   for(i,v)in l.params.iter().enumerate(){p[8+i*4..12+i*4].copy_from_slice(&v.to_le_bytes())}
   self.packet(b"NLYR",&p)?;let n=self.native.as_mut().unwrap();n.layers+=1;n.command_bytes+=80;self.layers+=1;Ok(())
@@ -113,7 +148,7 @@ impl Session{
   let mut child=cmd.spawn()?;let out=child.stdin.take().ok_or("Missing resident input")?;let input=child.stdout.take().ok_or("Missing resident output")?;
   let(tx,rx)=mpsc::sync_channel::<Work>(1);let(ready,init)=mpsc::sync_channel::<Result<()>>(1);let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();let journal=j.to_path_buf();let hash=digest.to_owned();
   let thread=std::thread::spawn(move||{
-   let mut pipe=Pipe{out,input,frame:0,raw:vec![],uploads:0,layers:0,uniform:0,native:unified.then(||NativeState{slots:vec![],cancel:stop.clone(),layers:0,advances:0,command_bytes:0,logical_gpu_bytes:0})};
+   let mut pipe=Pipe{out,input,frame:0,raw:vec![],uploads:0,layers:0,uniform:0,native:unified.then(||NativeState{slots:[None,None],active:vec![],clock:0,opens:0,evictions:0,hits:0,declines:0,advance_us:0,blocked:HashMap::new(),cancel:stop.clone(),layers:0,advances:0,command_bytes:0,logical_gpu_bytes:0})};
    let cfg=linear::hdr_delivery::Settings::default();
    let prepared=(||->Result<_>{response(&mut pipe.input,b"OKAY",None)?;let(t,mut style,_)=sequence::prepare_hdr_monitor(&journal,rev,&hash)?;style.render.provider=linear::tiles::Provider::Cpu;style.render.tile_size=style.render.tile_size.min(512);Ok((t,style))})();
    let(t,style)=match prepared{Ok(v)=>v,Err(e)=>{let _=ready.send(Err(e));return}};
@@ -161,6 +196,16 @@ impl Drop for Session{fn drop(&mut self){self.cancel.store(true,Ordering::Releas
 #[cfg(test)]mod native_timeline_tests{
  use super::*;
  fn index()->douno_media_io::vfr::Index{douno_media_io::vfr::Index{version:1,source:String::new(),width:8,height:6,num:1,den:30000,pts:vec![0,1001,3003,4004],key_ordinals:vec![0,2],end:5005,rgb_hash:String::new(),transfer:"smpte2084".into(),primaries:"bt2020".into(),matrix:"bt2020nc".into(),range:"tv".into()}}
+ #[test]fn eviction_and_pinning(){
+  assert_eq!(choose_slot([Some((7,2)),Some((8,9))],&[7,9],9),Some(1));
+  assert_eq!(choose_slot([Some((7,2)),Some((8,9))],&[7,8,9],9),None);
+  assert_eq!(choose_slot([Some((7,2)),Some((8,9))],&[9],9),Some(0));
+  assert_eq!(choose_slot([Some((7,2)),None],&[7,9],9),Some(1));
+  assert_eq!(choose_slot([Some((7,2)),None],&[7],7),Some(0));
+ }
+ #[test]fn typed_admission_is_strict(){
+  let mut b=b"NCPU".to_vec();b.extend(17u64.to_le_bytes());b.extend(2u32.to_le_bytes());assert_eq!(admission(&mut b.as_slice(),b"NRDY",17).unwrap(),Some(2));assert!(admission(&mut b.as_slice(),b"NRDY",18).is_err());b[12]=4;assert!(admission(&mut b.as_slice(),b"NRDY",17).is_err());
+ }
  #[test]fn independent_vfr_index_rounding(){
   let mut i=index();assert_eq!(native_index(&i).unwrap(),[0,333667,1001000,1334667]);i.key_ordinals=vec![2];assert!(native_index(&i).is_none());i.key_ordinals=vec![0];i.pts[0]=-1;assert!(native_index(&i).is_none());
  }
