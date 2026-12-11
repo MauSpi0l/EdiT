@@ -41,13 +41,13 @@ pub fn render(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,lut:Optio
 }
 
 /// HDR delivery transform after the same geometry/alpha compositor. No SDR grades.
-pub(crate) fn render_hdr(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,hlg:&[bool],backend:&mut Backend,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{render_hdr_bands(w,h,t,inputs,style,frame,cfg,display,false,&[],None,hlg,backend,out,cancel)}
+pub(crate) fn render_hdr(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,hlg:&[bool],backend:&mut Backend,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{render_hdr_bands(w,h,t,inputs,style,frame,cfg,display,false,false,&[],None,hlg,backend,out,cancel)}
 /// Position counts the number of active native inputs below this band.
 pub struct HdrBand<'a>{pub position:usize,pub rgba:&'a [u8]}
-pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,linear:bool,bands:&[HdrBand<'_>],transform:Option<&crate::hdr_pipeline::BrowserTransform>,hlg:&[bool],backend:&mut Backend,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{
+pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,linear:bool,packed:bool,bands:&[HdrBand<'_>],transform:Option<&crate::hdr_pipeline::BrowserTransform>,hlg:&[bool],backend:&mut Backend,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{
  if hlg.len()!=inputs.len()||bands.iter().any(|b|b.position>inputs.len()||b.rgba.len()!=w*h*4)||bands.windows(2).any(|b|b[0].position>b[1].position)||!bands.is_empty()&&transform.is_none(){return Err("Invalid ordered HDR graphics bands".into())}
 
- let stride=if linear{12}else if display{3}else{6};out.resize(w.checked_mul(h).and_then(|n|n.checked_mul(stride)).ok_or("HDR output overflow")?,0);
+ let stride=if packed{4}else if linear{12}else if display{3}else{6};out.resize(w.checked_mul(h).and_then(|n|n.checked_mul(stride)).ok_or("HDR output overflow")?,0);
  let mut canvas=Canvas::new(t.min(w),t.min(h))?;let mut source=if backend.enabled(){Canvas::new(t.min(w),t.min(h))?}else{Canvas::new(1,1)?};let motion=style.motion.prepare(frame);
  for r in regions(w,h,t,0){if cancel(){return Err("HDR cancelled".into())}canvas.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
  if backend.enabled()&&(!inputs.is_empty()||!bands.is_empty()){
@@ -79,7 +79,7 @@ pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style
  }
  let graphics=motion.intersects(r.ox,r.oy,r.tw,r.th,w,h);
  for y in 0..r.h{for x in 0..r.w{let mut p=canvas.pixels[y*r.tw+x];if graphics{let q=motion.pixel(r.x+x,r.y+y,w,h,[0.;4]);let g=crate::compositor::Pixel{rgb:crate::hdr_pipeline::graphic([q[0],q[1],q[2]],cfg.white_nits),a:q[3]};p=g.over(p,crate::compositor::Blend::Normal);}let o=((r.y+y)*w+r.x+x)*stride;
- if linear{for c in 0..3{out[o+4*c..o+4*c+4].copy_from_slice(&p.rgb[c].to_le_bytes());}}else if display{out[o..o+3].copy_from_slice(&crate::hdr_pipeline::proof_rgb(p.rgb,cfg));}else{let v=crate::hdr_pipeline::pq_rgb(p.rgb,cfg);for c in 0..3{out[o+2*c..o+2*c+2].copy_from_slice(&v[c].to_le_bytes());}}
+ if packed{out[o..o+4].copy_from_slice(&crate::hdr_pipeline::pq10_word(p.rgb,cfg).to_le_bytes());}else if linear{for c in 0..3{out[o+4*c..o+4*c+4].copy_from_slice(&p.rgb[c].to_le_bytes());}}else if display{out[o..o+3].copy_from_slice(&crate::hdr_pipeline::proof_rgb(p.rgb,cfg));}else{let v=crate::hdr_pipeline::pq_rgb(p.rgb,cfg);for c in 0..3{out[o+2*c..o+2*c+2].copy_from_slice(&v[c].to_le_bytes());}}
  }}
  }Ok(())
 }
