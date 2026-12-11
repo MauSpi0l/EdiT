@@ -68,7 +68,7 @@ fn run(helper:&Path,source:&Path,plan_path:&Path,requests:&[Request],mode:u32,fu
   let guard=PlanFile(reference_path);
   for q in requests{
    let filter=format!("select=eq(n\\,{})",q.ordinal);
-   let (data,_)=run_bounded(douno_media_io::ffmpeg().args(["-v","error","-nostdin","-protocol_whitelist","file,pipe","-noautorotate","-threads","1","-i"]).arg(source).args(["-map","0:v:0","-an","-sn","-dn","-filter_threads","1","-vf",&filter,"-fps_mode","passthrough","-frames:v","1","-pix_fmt",if bits==10{"p010le"}else{"nv12"},"-threads","1","-f","rawvideo","pipe:1"]),usize::try_from(expected_bytes)?,cancel)?;
+   let (data,_)=run_bounded(douno_media_io::ffmpeg().args(["-v","error","-nostdin","-protocol_whitelist","file,pipe","-noautorotate","-threads","1","-i"]).arg(source).args(["-map","0:v:0","-an","-sn","-dn","-filter_threads","1","-vf",&filter,"-fps_mode","passthrough","-frames:v","1","-pix_fmt",if bits==10{"p010le"}else{"nv12"},"-threads","1","-f","rawvideo","pipe:1"]),usize::try_from(expected_bytes)?,cancel).map_err(|e|format!("independent CPU reference failed: {e}"))?;
    if data.len()as u64!=expected_bytes{return Err("independent raw plane length mismatch".into())}
    file.write_all(&data)?;
   }
