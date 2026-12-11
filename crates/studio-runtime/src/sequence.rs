@@ -11,6 +11,7 @@ struct Prepared {
     style: Style,
     original: Project,
     dialogue: Vec<(u64, Shot)>,
+    dialogue_tracks: usize,
     status: commands::Status,
     frames: u64,
     input_hash: String,
@@ -113,8 +114,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                 tracks.push(core::Track{id:tracks.len() as u64+1,kind:core::TrackKind::Video,clips});
             }
             Role::Dialogue => {
-                dialogue_tracks+=1;
-                if dialogue_tracks>1 {return Err(err("Multiple dialogue tracks require the audio graph"))}
+                dialogue_tracks+=usize::from(!track.items.is_empty());
                 for i in &track.items {
                     let Source::Media(id)=&i.source else{return Err(err("Expected dialogue media"))};
                     let mut s=(**sources.get(id).ok_or_else(||err("Unverified dialogue source"))?).clone();
@@ -166,7 +166,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
         let e=if let Some(cfg)=hdr{linear::Engine::new_hdr(&timeline,&style,linear::budget_default(),cfg)?}else{linear::Engine::new_tiled(&timeline,&style,None,linear::budget_default(),original.assume_sdr)?};
         for (_,s) in &dialogue {if e.audio_aligned(&s.sha256)!=Some(true){return Err(err("Dialogue source A/V origins differ or are unknown; conform or sync explicitly"))}}
     }
-    Ok(Prepared{timeline,style,original,dialogue,status,frames,input_hash})
+    Ok(Prepared{timeline,style,original,dialogue,dialogue_tracks,status,frames,input_hash})
 }
 pub fn proof(journal:&Path,frame:u64,side:u32,out:&Path,r:&Runner)->Result<Value>{
     let p=prepare(journal,r)?;
@@ -192,6 +192,7 @@ pub fn render_mixed(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64
 fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>,hdr:Option<&linear::hdr_delivery::Settings>,native:Option<(&sequence_audio::Mix,&Path,u64)>)->Result<Value>{
     if out.exists()||out.extension().and_then(|v|v.to_str())!=Some("mp4")||!(64..=32768).contains(&budget_mib){return Err(err("New MP4 and valid cache budget required"))}
     let p=prepare_mode(journal,r,hdr)?;
+    if p.dialogue_tracks>1&&native.is_none(){return Err(err("Multiple dialogue tracks require sequence-render-mixed; legacy overwrite path refused"))}
     if expected.is_some_and(|(rev,hash)|rev!=p.status.revision||hash!=p.status.document_sha256){return Err(err("Journal changed; reload before delivery"))}
     let scratch=Temp::new(parent(out))?;let t=&scratch.0;
     let mut native_report=None;
@@ -256,7 +257,7 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
         if current.revision!=p.status.revision||current.document_sha256!=p.status.document_sha256{return Err(err("Journal changed during native MP4 export"))}
     }
     r.check()?;fs::hard_link(finalp,out)?;
-    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"legacy_master"},"native_mix":native_report,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr}))
+    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"dialogue_tracks":p.dialogue_tracks,"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"legacy_master"},"native_mix":native_report,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr}))
 }
 
 /// Prepare exactly the revision requested by the monitor; never display a newer revision under an old label.

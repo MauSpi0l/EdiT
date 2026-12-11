@@ -16,6 +16,11 @@ const MAX_REQUEST: u64 = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
     AddVideoTrack { id: String },
+    AddDialogueTrack { id: String },
+    ReorderVideoTrack { id: String, position: usize },
+    MoveDialogueTrack { video_id: String, track: String },
+    InsertMedia { id: String, asset: String, video_track: String, dialogue_track: Option<String>, start_frame: i64, frames: i64, source_start: i64 },
+    RemoveMedia { id: String },
     SetProjectivePlacement { id:String, source_sha256:String, source_start:i64, reference_id:String, reference_sha256:String, reference_start:i64, track_id:u64, evidence_sha256:String, quad:douno_linear_render::projective_placement::TemporalQuad },
     SetTemporalMask { id:String, source_sha256:String, source_start:i64, track_id:u64, association:String, evidence_sha256:String, mask:douno_linear_render::raster_mask::TemporalMask },
     SetMotion { id:String, source_sha256:String, motion:super::timeline_effects::Motion },
@@ -169,6 +174,66 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;
                 d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"roto_static_v1".into(),digest,parameters});
                 if !item.effects.contains(&fx){item.effects.push(fx);}
+            }
+            Edit::AddDialogueTrack { id } => {
+                if !valid_id(id)||d.sequence.tracks.len()>=64||d.sequence.tracks.iter().any(|t|t.id==*id){return Err(err("Invalid or duplicate audio track"))}
+                d.sequence.tracks.push(Track{id:id.clone(),role:Role::Dialogue,items:vec![]});
+            }
+            Edit::ReorderVideoTrack { id, position } => {
+                let slots:Vec<usize>=d.sequence.tracks.iter().enumerate().filter_map(|(i,t)|(t.role==Role::Video).then_some(i)).collect();
+                let old=slots.iter().position(|&i|d.sequence.tracks[i].id==*id).ok_or("Unknown video track")?;
+                if *position>=slots.len(){return Err(err("Video track position outside range"))}
+                if old!=*position {
+                    let mut ordered:Vec<Track>=slots.iter().map(|&i|d.sequence.tracks[i].clone()).collect();
+                    let track=ordered.remove(old);ordered.insert(*position,track);
+                    // Projective placements bind track IDs; final validation rechecks their binding.
+                    for (slot,t) in slots.into_iter().zip(ordered){d.sequence.tracks[slot]=t;}
+                }
+            }
+            Edit::MoveDialogueTrack { video_id, track } => {
+                let (v,i)=locate(d,video_id)?;
+                let link=d.sequence.tracks[v].items[i].linked_group.clone().ok_or("No linked dialogue")?;
+                let to=d.sequence.tracks.iter().position(|t|t.role==Role::Dialogue&&t.id==*track).ok_or("Unknown dialogue track")?;
+                let (from,j)=d.sequence.tracks.iter().enumerate().filter(|(_,t)|t.role==Role::Dialogue).find_map(|(k,t)|t.items.iter().position(|x|x.linked_group.as_deref()==Some(link.as_str())).map(|j|(k,j))).ok_or("Missing dialogue link")?;
+                if d.sequence.tracks[from].items[j].locked{return Err(err("Linked audio locked"))}
+                if from!=to{let item=d.sequence.tracks[from].items.remove(j);d.sequence.tracks[to].items.push(item);}
+            }
+            Edit::InsertMedia { id,asset,video_track,dialogue_track,start_frame,frames,source_start } => {
+                advanced_rate(d)?;
+                if !valid_id(id)||id.len()>100||*frames<=0||*start_frame<0||*source_start<0||source_start%1600!=0{return Err(err("Invalid media insertion"))}
+                let a=d.sequence.assets.get(asset).ok_or("Asset not in verified library")?;
+                let end=start_frame.checked_add(*frames).ok_or("Timeline overflow")?;
+                let duration=frames.checked_mul(1600).ok_or("Source span overflow")?;
+                let source_end=source_start.checked_add(duration).ok_or("Source span overflow")?;
+                if end>54000||a.available_samples.is_none_or(|n|source_end>n){return Err(err("Media insertion outside verified bounds"))}
+                let v=d.sequence.tracks.iter().position(|t|t.role==Role::Video&&t.id==*video_track).ok_or("Unknown video track")?;
+                let audio=if let Some(track)=dialogue_track{if !a.audio{return Err(err("Asset has no audio"))}Some(d.sequence.tracks.iter().position(|t|t.role==Role::Dialogue&&t.id==*track).ok_or("Unknown dialogue track")?)}else{None};
+                let mut used=d.sequence.tracks.iter().flat_map(|t|&t.items);
+                if used.any(|x|x.id==*id||x.id==format!("a:{id}")||x.linked_group.as_deref()==Some(format!("insert:{id}").as_str())){return Err(err("Duplicate item identity"))}
+                let range=|a:i64,b:i64,rate:douno_core::time::Rate|->Result<douno_core::time::TimeRange>{Ok(douno_core::time::TimeRange::new_timeline(douno_core::time::RationalTime::new(a,rate)?,douno_core::time::RationalTime::new(b,rate)?)?)};
+                let item=douno_core::project_v2::Item{id:id.clone(),source:Source::Media(asset.clone()),timeline:range(*start_frame,end,d.sequence.profile.fps)?,source_range:range(*source_start,source_end,douno_core::time::Rate::AUDIO_48K)?,linked_group:audio.map(|_|format!("insert:{id}")),locked:false,effects:vec![]};
+                if end>d.sequence.frames{
+                    let old=d.sequence.frames;let samples=d.sequence.profile.checked_samples_at(end.try_into()?)?;
+                    for track in &mut d.sequence.tracks{if track.role==Role::Music{for music in &mut track.items{
+                        if music.locked||music.timeline.start.ticks!=0||music.timeline.end_exclusive.ticks!=old||!matches!(&music.source,Source::Loop(_)){return Err(err("Extending sequence requires an unlocked full-span music loop"))}
+                        music.timeline.end_exclusive.ticks=end;music.source_range.end_exclusive.ticks=samples;
+                    }}}
+                    d.sequence.frames=end;d.sequence.samples=samples;
+                }
+                d.sequence.tracks[v].items.push(item.clone());
+                if let Some(t)=audio{let mut a=item;a.id=format!("a:{id}");d.sequence.tracks[t].items.push(a);}
+            }
+            Edit::RemoveMedia { id } => {
+                let ids=related(d,id)?;
+                let mut comps=Vec::new();let mut effects=Vec::new();
+                for t in &d.sequence.tracks{for i in &t.items{if ids.contains(&i.id){
+                    if i.locked{return Err(err("Cannot remove locked group"))}
+                    if let Source::Composition(c)=&i.source{comps.push(c.clone())}
+                    effects.extend(i.effects.iter().cloned());
+                }}}
+                for t in &mut d.sequence.tracks{t.items.retain(|i|!ids.contains(&i.id));}
+                for c in comps{d.sequence.compositions.remove(&c);}
+                for e in effects{d.effects.remove(&e);}
             }
             Edit::AddVideoTrack { id } => {
                 if !valid_id(id) || d.sequence.tracks.len() >= 64 || d.sequence.tracks.iter().any(|t| &t.id == id) { return Err(err("Invalid or duplicate track, or track budget exceeded")); }
@@ -335,9 +400,13 @@ fn affected(a: &migration::Document, b: &migration::Document) -> Vec<String> {
         d.sequence.tracks.iter().flat_map(|t| t.items.iter().map(move |i| (i.id.as_str(),(t.id.as_str(),i)))).collect()
     }
     let old = index(a); let new = index(b);
+    let video_order=|d:&migration::Document|d.sequence.tracks.iter().filter(|t|t.role==Role::Video).map(|t|t.id.clone()).collect::<Vec<_>>();
+    let old_order=video_order(a);let new_order=video_order(b);
+    let stack_changed=old_order.len()==new_order.len()&&old_order!=new_order&&old_order.iter().all(|id|new_order.contains(id));
     let ids: std::collections::BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
     ids.into_iter().filter(|id| {
         if old.get(id)!=new.get(id){return true}
+        if stack_changed&&new.get(id).is_some_and(|(track,_)|b.sequence.tracks.iter().any(|t|t.role==Role::Video&&t.id==*track)){return true}
         // Ownership changes matter for an intact graphic moved by Split, even when its interval is unchanged.
         if let Some((_,item))=new.get(id){if item.effects.iter().any(|fx|a.effects.get(fx)!=b.effects.get(fx)){return true}if let Source::Composition(c)=&item.source{return a.sequence.compositions.get(c)!=b.sequence.compositions.get(c)}}
         false

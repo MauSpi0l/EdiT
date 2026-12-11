@@ -161,6 +161,26 @@ fn decode_mkv(path:&Path,limit:usize)->Result<()>{
  println!("{}",json!({"provider":"craft","codec":t.codec_params().codec.name(),"frames":frames,"last_pts":last,"plane_checksum":checksum,"complete":limit>=t.samples.len()}));Ok(())
 }
 
+
+/// AVI MJPEG is intra-only: chunk ordinal is exact presentation order for this bounded route.
+/// No guessed clock for interframe AVI codecs.
+fn decode_avi_mjpeg(path:&Path,limit:usize)->Result<()>{
+ if !(1..=4096).contains(&limit){return Err("packet limit 1..4096".into())}
+ let f=source(path)?;let m=craft_media::avi::open(&f)?;
+ let i=m.streams.iter().position(|s|s.codec_params().codec.name()=="Motion JPEG"||s.codec_params().codec.name()=="MJPEG").ok_or("no MJPEG AVI stream")?;
+ let t=&m.streams[i];if t.chunks.len()>MAX_SAMPLES||t.rate==0||t.scale==0{return Err("invalid AVI index".into())}
+ let mut d=TrackDecoder::with_threads(&t.codec_params(),1)?;let mut frames=0usize;let mut checksum=0u64;
+ let mut add=|frame:craft_video::frame::VideoFrame|->Result<()>{
+  if frame.width()==0||frame.height()==0||frame.width()>7680||frame.height()>4320{return Err("invalid frame geometry".into())}
+  let plane=frame.plane(0).ok_or("missing plane")?;
+  for y in 0..plane.height(){let r=plane.row_u8(y).ok_or("unsupported AVI plane")?;for &v in r{checksum=checksum.wrapping_mul(1099511628211)^u64::from(v)}}
+  frames+=1;Ok(())
+ };
+ for(n,c)in t.chunks.iter().take(limit).enumerate(){if c.size>MAX_PACKET{return Err("packet exceeds budget".into())}for frame in d.decode(&m.read_chunk(&f,i,n)?,i64::try_from(n)?)?{add(frame)?}}
+ if limit>=t.chunks.len(){for frame in d.flush()?{add(frame)?}}
+ println!("{}",json!({"provider":"craft","codec":t.codec_params().codec.name(),"frames":frames,"plane_checksum":checksum,"complete":limit>=t.chunks.len()}));Ok(())
+}
+
 fn inspect_other(path:&Path,kind:&str)->Result<()>{
  let f=source(path)?;
  let tracks:Vec<serde_json::Value>=match kind{
@@ -173,4 +193,4 @@ fn inspect_other(path:&Path,kind:&str)->Result<()>{
  println!("{}",json!({"provider":"craft","container":kind,"tracks":tracks}));Ok(())
 }
 
-fn main()->Result<()>{let a:Vec<_>=std::env::args_os().skip(1).collect();match a.as_slice(){[cmd,path] if cmd=="serve-video"=>persistent::serve(Path::new(path)),[cmd,path,n] if cmd=="decode-mkv"=>decode_mkv(Path::new(path),n.to_str().ok_or("limit")?.parse()?),[cmd,path,kind] if cmd=="inspect-container"=>inspect_other(Path::new(path),kind.to_str().ok_or("container")?),[cmd] if cmd=="capabilities"=>capabilities(),[cmd,path,start,count] if cmd=="frame-batch"=>frame_batch(Path::new(path),start.to_str().ok_or("start")?.parse()?,count.to_str().ok_or("count")?.parse()?,false),[cmd,path,start,count] if cmd=="audio-range"=>audio_range(Path::new(path),start.to_str().ok_or("start")?.parse()?,count.to_str().ok_or("count")?.parse()?),[cmd,path] if cmd=="inspect-mp4"=>inspect(Path::new(path)),[cmd,path] if cmd=="inspect-mkv"=>inspect_mkv(Path::new(path)),[cmd,path,n] if cmd=="frame-mp4"=>frame_mp4(Path::new(path),n.to_str().ok_or("ordinal")?.parse()?),[cmd,path] if cmd=="audio-mono48"=>audio_mono48(Path::new(path)),[cmd,path,n] if cmd=="decode-video"=>video_decode(Path::new(path),n.to_str().ok_or("limit")?.parse()?),[cmd,i,o] if cmd=="remux-mp4"=>remux(Path::new(i),Path::new(o)),[cmd,i,o,fmt] if cmd=="encode-audio"=>audio_encode(Path::new(i),Path::new(o),fmt.to_str().ok_or("format")?),_=>Err("commands: inspect-mp4, inspect-mkv, decode-video, frame-mp4, audio-mono48, remux-mp4, encode-audio".into())}}
+fn main()->Result<()>{let a:Vec<_>=std::env::args_os().skip(1).collect();match a.as_slice(){[cmd,path] if cmd=="serve-video"=>persistent::serve(Path::new(path)),[cmd,path,n] if cmd=="decode-avi-mjpeg"=>decode_avi_mjpeg(Path::new(path),n.to_str().ok_or("limit")?.parse()?),[cmd,path,n] if cmd=="decode-mkv"=>decode_mkv(Path::new(path),n.to_str().ok_or("limit")?.parse()?),[cmd,path,kind] if cmd=="inspect-container"=>inspect_other(Path::new(path),kind.to_str().ok_or("container")?),[cmd] if cmd=="capabilities"=>capabilities(),[cmd,path,start,count] if cmd=="frame-batch"=>frame_batch(Path::new(path),start.to_str().ok_or("start")?.parse()?,count.to_str().ok_or("count")?.parse()?,false),[cmd,path,start,count] if cmd=="audio-range"=>audio_range(Path::new(path),start.to_str().ok_or("start")?.parse()?,count.to_str().ok_or("count")?.parse()?),[cmd,path] if cmd=="inspect-mp4"=>inspect(Path::new(path)),[cmd,path] if cmd=="inspect-mkv"=>inspect_mkv(Path::new(path)),[cmd,path,n] if cmd=="frame-mp4"=>frame_mp4(Path::new(path),n.to_str().ok_or("ordinal")?.parse()?),[cmd,path] if cmd=="audio-mono48"=>audio_mono48(Path::new(path)),[cmd,path,n] if cmd=="decode-video"=>video_decode(Path::new(path),n.to_str().ok_or("limit")?.parse()?),[cmd,i,o] if cmd=="remux-mp4"=>remux(Path::new(i),Path::new(o)),[cmd,i,o,fmt] if cmd=="encode-audio"=>audio_encode(Path::new(i),Path::new(o),fmt.to_str().ok_or("format")?),_=>Err("commands: inspect-mp4, inspect-mkv, decode-video, frame-mp4, audio-mono48, remux-mp4, encode-audio".into())}}
