@@ -101,6 +101,12 @@ mod native{
     }
     for passes in [1,2,3,4,9]{let mut want=b.clone();g.begin(&b).unwrap();for k in 0..passes{let mode=[Blend::Normal,Blend::Multiply,Blend::Screen,Blend::Overlay,Blend::Add][k%5];g.push(&a,mode).unwrap();for (s,d) in a.iter().zip(&mut want){*d=s.over(*d,mode);}}let mut got=b.clone();g.finish(&mut got).unwrap();max=max.max(compare(&got,&want,1e-5));}
    }
+   // HDR normal blend uses the same resident shader but must retain values above 1.
+   let a=[Pixel::from_straight([1.8,0.4,-0.1],0.5),Pixel::from_straight([3.,2.,1.],1.)];
+   let b=[Pixel::from_straight([0.8,0.2,0.1],1.);2];
+   let mut got=b;g.begin(&b).unwrap();g.push(&a,Blend::Normal).unwrap();g.finish(&mut got).unwrap();
+   let want=[a[0].over(b[0],Blend::Normal),a[1].over(b[1],Blend::Normal)];
+   compare(&got,&want,1e-5);assert!(got[0].rgb[0]>1.&&got[1].rgb[0]>1.);
    // Nontrivial cube: every tetrahedron, non-identity channel interaction, domain endpoints.
    let l=douno_color::advanced::Lut3d{size:3,min:[0.;3],max:[1.;3],data:(0..27).map(|i|{let x=(i%3)as f32/2.;let y=(i/3%3)as f32/2.;let z=(i/9)as f32/2.;[0.1+0.6*x+0.2*y*z,0.05+0.7*y+0.2*x*z,0.1+0.6*z+0.2*x*y]}).collect()};
    let bg=(0..4096).map(|i|Pixel{rgb:[(i%17)as f32/16.,(i/17%17)as f32/16.,(i/289%17)as f32/16.],a:1.}).collect::<Vec<_>>();

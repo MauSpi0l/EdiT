@@ -25,7 +25,8 @@ h,hc=source("hlg","arib-std-b67","bt2020","bt2020nc",.75)
 s,sc=source("sdr","bt709","bt709","bt709",1.)
 expected={"pq":invpq(pc),"hlg":1000*hlg(hc)**1.2,"sdr":203.}
 v1=root/"v1.json";v2=root/"v2.json";j=root/"journal"
-cmd("plan-hdr",v1,"-","cine","",p,h,s);v=json.loads(v1.read_text());v["profile"]="test";v["look"]="neutral";v["fit"]="contain"
+music=root/"tone.wav";subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=3","-c:a","pcm_s16le",str(music)],check=True,timeout=60)
+cmd("plan-hdr",v1,music,"cine","",p,h,s);v=json.loads(v1.read_text());v["profile"]="test";v["look"]="neutral";v["fit"]="contain"
 for shot in v["shots"]:shot["frames"]=30;shot["start"]=0;shot["title"]="";shot["template"]="none";shot["dialogue"]=False;shot["locked"]=False
 v1.write_text(json.dumps(v));cmd("migrate",v1,v2);cmd("edit-init",v2,j)
 request=root/"edit.json";request.write_text(json.dumps({"expected_revision":0,"request_id":"native-overlay","change":{"action":"edit","ops":[{"op":"add_video_track","id":"V2"},{"op":"insert_media","id":"hlg-top","asset":v["shots"][1]["sha256"],"video_track":"V2","dialogue_track":None,"start_frame":0,"frames":15,"source_start":0}]}}));cmd("edit-commit",j,request)
@@ -55,3 +56,12 @@ for record in r["frames"]:
 q["revision"]=0;req.write_text(json.dumps(q));assert "Stale" in cmd("chromium-hdr",j,req,browser,cfg,root/"stale",ok=False);assert not (root/"stale").exists()
 report={"status":"PASS","independent_expected_nits":expected,"observed":observed,"max_allowed_error_nits":4,"native_decoder_opens":r["native_decoder_opens"],"browser_starts":r["browser_starts"],"browser_window_hits":r["browser_window_hits"],"composition_ms":r["composition_ms"],"exact_duplicate":True,"stale_rejected":True,"scope":"actual mixed frame artifacts, not sustained FPS or encoded delivery"}
 (root/"heterogeneous-report.json").write_text(json.dumps(report,indent=2));print(json.dumps(report),flush=True)
+
+# Input 4 regression: a keyed HDR grade is applied before graphics and does
+# not clamp to SDR white or master peak in the linear artifact.
+grade={"expected_revision":stamp["revision"],"request_id":"hdr-grade","change":{"action":"edit","ops":[{"op":"set_color_program","id":"v:"+v["shots"][0]["id"],"source_sha256":v["shots"][0]["sha256"],"program":{"domain":"hdr","exposure_milli_ev":0,"exposure_keys":[{"frame":15,"value":1000},{"frame":16,"value":1000}]}}]}}
+request.write_text(json.dumps(grade));cmd("edit-commit",j,request)
+newstamp=json.loads(cmd("media-library",j))["status"];q["revision"]=newstamp["revision"];q["document_sha256"]=newstamp["document_sha256"];q["frames"]=[16];req.write_text(json.dumps(q))
+graded=root/"graded";g=json.loads(cmd("chromium-hdr",j,req,browser,cfg,graded));gr=g["frames"][0];raw=(graded/gr["linear_file"]).read_bytes();actual=pixel(raw,240,135);target=2*expected["pq"];assert max(abs(x-target) for x in actual)<=8,(actual,target);assert min(actual)>1000
+half=pixel(raw,40,40);assert max(abs(x-(target*127/255+203*128/255)) for x in half)<=8
+report["hdr_grade_above_master_peak"]={"expected_nits":target,"observed_nits":actual,"half_overlay_nits":half};(root/"heterogeneous-report.json").write_text(json.dumps(report,indent=2));print(json.dumps(report),flush=True)

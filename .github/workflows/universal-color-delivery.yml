@@ -1,0 +1,153 @@
+name: Universal Color Delivery R5
+on:
+  push:
+    branches: ['feature/universal-color-delivery-r5', 'feature/hdr-studio-r6-audit', 'feature/native-hdr-interactive-r7', 'feature/gpu-resident-surface-r8', 'feature/async-hdr-av-r9', 'feature/chromium-interactive-r10', 'feature/physical-playback-r11']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: universal-color-delivery-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  capture:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-color -p douno-linear-render --lib
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib
+      - run: cargo +1.85.0 build --locked -p douno-studio
+      - if: runner.os == 'Windows'
+        name: Build private Chromium pipe launcher beside studio
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw "MSVC not installed" }
+          $vc = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+          $cmd = 'call "' + $vc + '" && cl /nologo /EHsc /std:c++17 /O2 /W4 /utf-8 tools\chromium-pipe\main.cpp /Fo:target\debug\chromium-pipe.obj /Fe:target\debug\edit-chromium-pipe.exe'
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - if: runner.os == 'Linux'
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          python3 -m pip install playwright
+          python3 -m playwright install --with-deps chromium
+          export CHROMIUM="$(python3 -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
+          export EDIT_CHROMIUM_TEST_NO_SANDBOX=1
+          python3 tools/craft-media-bridge/chromium_layers_bench.py target/debug/douno-studio "$RUNNER_TEMP/chromium-r2" "$CHROMIUM"
+          python3 tools/craft-media-bridge/heterogeneous_hdr_bench.py target/debug/douno-studio "$RUNNER_TEMP/heterogeneous" "$CHROMIUM"
+          python3 tools/craft-media-bridge/chromium_interactive_bench.py target/debug/douno-studio "$RUNNER_TEMP/heterogeneous" "$CHROMIUM"
+          python3 tools/craft-media-bridge/universal_delivery_bench.py target/debug/douno-studio "$RUNNER_TEMP/heterogeneous" "$CHROMIUM"
+          python3 tools/craft-media-bridge/native_hdr_monitor_bench.py target/debug/douno-studio "$RUNNER_TEMP/heterogeneous" "$CHROMIUM"
+          python3 tools/craft-media-bridge/professional_color_bench.py target/debug/douno-studio "$RUNNER_TEMP/pro-color"
+          python3 tools/craft-media-bridge/professional_color_browser.py target/debug/douno-studio "$RUNNER_TEMP/pro-color" "$CHROMIUM"
+          python3 tools/craft-media-bridge/authority_bench.py target/debug/douno-studio "$RUNNER_TEMP/authority"
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $env:Path += ";C:\ProgramData\chocolatey\bin" }
+          python -m pip install playwright
+          python -m playwright install chromium
+          $browser = python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()'
+          python tools/craft-media-bridge/chromium_layers_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "chromium-r2") $browser
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/craft-media-bridge/heterogeneous_hdr_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "heterogeneous") $browser
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/craft-media-bridge/chromium_interactive_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "heterogeneous") $browser
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/craft-media-bridge/universal_delivery_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "heterogeneous") $browser
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/craft-media-bridge/native_hdr_monitor_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "heterogeneous") $browser
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/craft-media-bridge/professional_color_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "pro-color")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/craft-media-bridge/authority_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "authority")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: universal-color-delivery-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/chromium-r2/chromium-report.json
+            ${{ runner.temp }}/chromium-r2/capture-a/manifest.json
+            ${{ runner.temp }}/authority/authority-report.json
+            ${{ runner.temp }}/heterogeneous/heterogeneous-report.json
+            ${{ runner.temp }}/heterogeneous/universal-delivery-report.json
+            ${{ runner.temp }}/heterogeneous/native-hdr-monitor-report.json
+            ${{ runner.temp }}/heterogeneous/chromium-interactive-report.json
+            ${{ runner.temp }}/pro-color/universal-color-delivery-report.json
+            ${{ runner.temp }}/pro-color/color-browser-report.json
+            ${{ runner.temp }}/pro-color/color-studio.png
+
+  async-hdr-transport:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib hdr_async::tests -- --nocapture
+      - run: node --check frontend/luma/studio/native-session/app.js
+
+  physical-evidence-unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - run: python tools/craft-media-bridge/test_physical_evidence_r11.py
+
+  native-presenter-build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile native DXGI presenter with Windows SDK
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw "MSVC not installed" }
+          $vc = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+          New-Item -ItemType Directory -Force target\native-hdr | Out-Null
+          $cmd = 'call "' + $vc + '" && cl /nologo /EHsc /std:c++17 /O2 /W4 /utf-8 tools\native-hdr-presenter\main.cpp /Fo:target\native-hdr\presenter.obj /Fe:target\native-hdr\edit-hdr-presenter.exe /link d3d11.lib dxgi.lib user32.lib d3dcompiler.lib'
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & target\native-hdr\edit-hdr-presenter.exe --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & target\native-hdr\edit-hdr-presenter.exe --resident-self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cmd = 'call "' + $vc + '" && cl /nologo /EHsc /std:c++17 /O2 /W4 /utf-8 tools\chromium-pipe\main.cpp /Fo:target\native-hdr\chromium-pipe.obj /Fe:target\native-hdr\edit-chromium-pipe.exe'
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cmd = 'call "' + $vc + '" && cl /nologo /EHsc /std:c++17 /O2 /W4 /utf-8 tools\audio-evidence\main.cpp /Fo:target\native-hdr\audio-evidence.obj /Fe:target\native-hdr\edit-audio-evidence.exe /link ole32.lib uuid.lib ksuser.lib'
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-hdr-presenter-windows-x64
+          path: |
+            target/native-hdr/edit-hdr-presenter.exe
+            target/native-hdr/edit-chromium-pipe.exe
+            target/native-hdr/edit-audio-evidence.exe
+
+  full-workspace:
+    uses: ./.github/workflows/professional-ci.yml
+    with:
+      source_ref: ${{ github.sha }}

@@ -13,9 +13,10 @@ const BODY_LIMIT:usize=65536;
 const CHUNK_LIMIT:usize=1024*1024;
 #[derive(Deserialize)]
 #[serde(tag="method",rename_all="snake_case",deny_unknown_fields)]
-enum Rpc{View{},ImportBegin{revision:u64,document_sha256:String,request_id:String,name:String,kind:media_ingestion::Kind,size:u64,image_frames:u64},ImportFinish{request_id:String},ImportAbort{request_id:String},Deliver{revision:u64,document_sha256:String,request_id:String,mix:sequence_audio::Mix},Preview{request:commands::Request},PreviewImpact{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},CompositionInspect{revision:u64,document_sha256:String,frame:u64},SemanticCues{revision:u64,document_sha256:String},AgentDiscover{},AgentExecute{packet:Value},AgentNegotiate{digest:String,ids:Vec<u16>},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
-struct Http{method:String,path:String,headers:BTreeMap<String,String>,body:Vec<u8>}
-fn read_http(r:&mut impl BufRead)->Result<Http>{
+enum Rpc{View{},HdrPrepare{revision:u64,document_sha256:String,start:u64,count:u32,mix:Option<sequence_audio::Mix>},HdrPresent{revision:u64,document_sha256:String,frame:u64},HdrClose{},HdrStats{},HdrAsyncStart{revision:u64,document_sha256:String,generation:String,start:u64},HdrAsyncSubmit{generation:String,start:u64,count:u32,release_before:u64,mix:sequence_audio::Mix},HdrAsyncStatus{generation:String},HdrAsyncTake{generation:String,start:u64},HdrAsyncShow{generation:String,frame:u64,ttl_ms:u32},HdrAsyncTakeShow{generation:String,frame:u64},HdrAsyncStop{generation:String},ColorPreview{request:commands::Request,frame:u64},ImportBegin{revision:u64,document_sha256:String,request_id:String,name:String,kind:media_ingestion::Kind,size:u64,image_frames:u64},ImportFinish{request_id:String},ImportAbort{request_id:String},Deliver{revision:u64,document_sha256:String,request_id:String,mix:sequence_audio::Mix},Preview{request:commands::Request},PreviewImpact{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},CompositionInspect{revision:u64,document_sha256:String,frame:u64},SemanticCues{revision:u64,document_sha256:String},AgentDiscover{},AgentExecute{packet:Value},AgentNegotiate{digest:String,ids:Vec<u16>},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
+pub(super) struct Http{pub(super) method:String,pub(super) path:String,pub(super) headers:BTreeMap<String,String>,pub(super) body:Vec<u8>}
+fn read_http(r:&mut impl BufRead)->Result<Http>{read_http_bounded(r,None)}
+pub(super) fn read_http_bounded(r:&mut impl BufRead,body_cap:Option<usize>)->Result<Http>{
  let mut head=vec![];
  while head.len()<HEAD_LIMIT{
   let mut b=[0];r.read_exact(&mut b)?;head.push(b[0]);
@@ -33,15 +34,15 @@ fn read_http(r:&mut impl BufRead)->Result<Http>{
  }
  if headers.contains_key("transfer-encoding")||headers.contains_key("expect"){return Err(err("Unsupported request framing"))}
  let len=match headers.get("content-length"){Some(v) if !v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit())=>v.parse::<usize>()?,Some(_)=>return Err(err("Invalid content length")),None=>0};
- let limit=if method=="POST"&&path=="/import-chunk"{CHUNK_LIMIT}else{BODY_LIMIT};
+ let limit=body_cap.unwrap_or_else(||if method=="POST"&&path=="/import-chunk"{CHUNK_LIMIT}else{BODY_LIMIT});
  if len>limit||(method=="GET"&&len!=0)||(method=="POST"&&!headers.contains_key("content-length")){return Err(err("Body limit/framing"))}
  let mut body=vec![0;len];r.read_exact(&mut body)?;Ok(Http{method,path,headers,body})
 }
-fn token_ok(expected:&str,provided:Option<&String>)->bool{
+pub(super) fn token_ok(expected:&str,provided:Option<&String>)->bool{
  let Some(p)=provided else{return false};if p.len()!=expected.len(){return false}
  p.bytes().zip(expected.bytes()).fold(0u8,|x,(a,b)|x|(a^b))==0
 }
-fn reply(s:&mut impl Write,status:&str,mime:&str,body:&[u8])->Result<()>{
+pub(super) fn reply(s:&mut impl Write,status:&str,mime:&str,body:&[u8])->Result<()>{
  write!(s,"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\r\n",body.len())?;
  s.write_all(body)?;s.flush()?;Ok(())
 }
@@ -80,35 +81,69 @@ fn composition_inspect(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Value>{
  Ok(json!({"revision":rev,"document_sha256":digest,"frame":frame,"grid":[w,h],"analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"hierarchy":detail.hierarchy,"atlas":detail.atlas,"scope":"native composed reference; no proxy; contrast not semantic identity"}))
 }
 fn reject_local_import(request:&commands::Request)->Result<()>{if matches!(&request.change,commands::Action::Edit{ops} if ops.iter().any(|o|matches!(o,commands::Edit::RegisterMedia{..}))){return Err(err("Register media using explicit local media-ingest CLI"))}Ok(())}
-fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache,files:&mut studio_io::Session)->Result<(Vec<u8>,&'static str,bool)>{
+fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache,files:&mut studio_io::Session,hdr:&mut super::native_hdr_monitor::Monitor,transport:&mut super::hdr_async::Transport)->Result<(Vec<u8>,&'static str,bool)>{
+ // Do not let unrelated heavy synchronous RPCs block active HDR control.
+ if transport.active()&&!matches!(&req,Rpc::HdrAsyncStart{..}|Rpc::HdrAsyncSubmit{..}|Rpc::HdrAsyncStatus{..}|Rpc::HdrAsyncTake{..}|Rpc::HdrAsyncShow{..}|Rpc::HdrAsyncTakeShow{..}|Rpc::HdrAsyncStop{..}|Rpc::HdrClose{}|Rpc::Close{}){return Err(err("Stop HDR generation before another Studio operation"))}
  let value=match req{
- Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v["av_scheduler"]=audio.policy();v["studio_io"]=json!({"max_upload_bytes":studio_io::MAX_FILE,"chunk_bytes":CHUNK_LIMIT,"managed_import":batch.provider()=="original","delivery":true});v},
+ Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v["av_scheduler"]=audio.policy();let w=v["profile"]["width"].as_u64().unwrap_or(0)as usize;let h=v["profile"]["height"].as_u64().unwrap_or(0)as usize;v["native_hdr"]=json!({"installed":super::native_hdr_monitor::available()&&batch.provider()=="original","primary_hdr_candidate":batch.provider()=="original"&&super::native_hdr_monitor::primary_hdr_candidate(),"batch_limit":super::native_hdr_monitor::Monitor::batch_limit(w,h),"async_transport":true,"chromium_scene_configured":env::var_os("EDIT_HDR_CHROMIUM_SCENE").is_some()||env::var_os("EDIT_HDR_CHROMIUM_EXE").is_some(),"surface_requested":if super::resident_hdr::requested(){"d3d11_resident_texture"}else{"cpu_pq10_pipe"},"scope":"PQ10 native window; actual HDR admission at open"});v["studio_io"]=json!({"max_upload_bytes":studio_io::MAX_FILE,"chunk_bytes":CHUNK_LIMIT,"managed_import":batch.provider()=="original","delivery":true});v},
+ Rpc::HdrAsyncStart{revision,document_sha256,generation,start}=>{if batch.provider()!="original"{return Err(err("HDR requires original sources"))}hdr.clear();transport.start(j,revision,document_sha256,generation,start)?},
+ Rpc::HdrAsyncSubmit{generation,start,count,release_before,mix}=>transport.submit(&generation,start,count,release_before,mix)?,
+ Rpc::HdrAsyncStatus{generation}=>transport.status(&generation)?,
+ Rpc::HdrAsyncTake{generation,start}=>return Ok((transport.take(&generation,start)?,"application/octet-stream",false)),
+ Rpc::HdrAsyncShow{generation,frame,ttl_ms}=>transport.show(&generation,frame,ttl_ms)?,
+ Rpc::HdrAsyncTakeShow{generation,frame}=>transport.take_show(&generation,frame)?,
+ Rpc::HdrAsyncStop{generation}=>transport.stop(&generation)?,
+ Rpc::HdrPrepare{revision,document_sha256,start,count,mix}=>{
+  if transport.active(){return Err(err("HDR generation active or draining"))}
+  if batch.provider()!="original"{return Err(err("HDR requires original sources"))}
+  let(_,doc)=luma_preview::verified_state(j,revision,&document_sha256)?;
+  let scene=chromium_layers::Configured::from_env(&doc,revision,&document_sha256)?;
+  if scene.is_some()&&!resident_hdr::requested(){return Err(err("Interactive Chromium requires EDIT_HDR_SURFACE=resident"))}hdr.set_scene(scene);
+  if let Some(mix)=mix{
+   let(total,doc)=luma_preview::verified_state(j,revision,&document_sha256)?;
+   let clock=timebase::Clock::new(doc.sequence.profile.fps)?;let(w,h)=(doc.sequence.profile.width as usize,doc.sequence.profile.height as usize);
+   let (video,pcm)=std::thread::scope(|scope|{
+    let lane=scope.spawn(||audio.hdr_pcm_verified(j,revision,&document_sha256,start,count,mix,total,clock));
+    let video=hdr.prepare_verified(j,revision,&document_sha256,start,count,total,w,h);
+    let pcm=lane.join().map_err(|_|err("HDR audio lane panicked")).and_then(|r|r);
+    (video,pcm)
+   });
+   if let Err(e)=video{hdr.clear();return Err(e)}let pcm=match pcm{Ok(v)=>v,Err(e)=>{hdr.clear();return Err(e)}};
+   match luma_preview::verified(j,revision,&document_sha256){Ok(n) if n==total=>{},_=>{hdr.clear();audio.clear();return Err(err("HDR A/V publication identity changed"))}}
+   return Ok((pcm,"application/octet-stream",false))
+  }
+  hdr.prepare(j,revision,&document_sha256,start,count)?
+ },
+ Rpc::HdrPresent{revision,document_sha256,frame}=>{if transport.active(){return Err(err("HDR generation active or draining"))}hdr.present(j,revision,&document_sha256,frame)?},
+ Rpc::HdrClose{}=>{transport.cancel();hdr.clear();json!({"closed":true})},
+ Rpc::HdrStats{}=>hdr.stats(),
  Rpc::ImportBegin{revision,document_sha256,request_id,name,kind,size,image_frames}=>{
   if batch.provider()!="original"{return Err(err("Import requires original session; rebuild proxies afterward"))}
   files.begin(j,revision,&document_sha256,request_id,name,kind,size,image_frames)?
  },
- Rpc::ImportFinish{request_id}=>{let v=files.finish(j,&request_id)?;batch.clear();audio.clear();v},
+ Rpc::ImportFinish{request_id}=>{transport.cancel();let v=files.finish(j,&request_id)?;batch.clear();audio.clear();hdr.clear();v},
  Rpc::ImportAbort{request_id}=>files.abort(&request_id)?,
  Rpc::Deliver{revision,document_sha256,request_id,mix}=>studio_io::deliver(j,revision,&document_sha256,&request_id,mix)?,
  Rpc::Preview{request}=>{reject_local_import(&request)?;serde_json::to_value(commands::preview(j,&request)?)?},
  Rpc::PreviewImpact{request}=>{reject_local_import(&request)?;serde_json::to_value(commands::preview_impact(j,&request)?)?},
- Rpc::Commit{request}=>{reject_local_import(&request)?;let receipt=commands::commit(j,request)?;audio.clear();serde_json::to_value(receipt)?},
+ Rpc::Commit{request}=>{reject_local_import(&request)?;transport.cancel();let receipt=commands::commit(j,request)?;audio.clear();hdr.clear();serde_json::to_value(receipt)?},
  Rpc::Proof{revision,document_sha256,frame}=>return Ok((proof(j,revision,&document_sha256,frame)?,"application/octet-stream",false)),
  Rpc::PreviewBatch{revision,document_sha256,start,count}=>return Ok((batch.render(j,revision,&document_sha256,start,count)?,"application/octet-stream",false)),
  Rpc::AvBatch{revision,document_sha256,start,count,mix}=>return Ok((audio.render(j,batch,revision,&document_sha256,start,count,mix)?,"application/octet-stream",false)),
  Rpc::AvStats{}=>{let mut v=audio.stats();v["video_decode"]=batch.decoder_stats();v},
+ Rpc::ColorPreview{request,frame}=>sequence::color_preview(j,&request,frame,&Runner::default())?,
  Rpc::CompositionInspect{revision,document_sha256,frame}=>composition_inspect(j,revision,&document_sha256,frame)?,
  Rpc::SemanticCues{revision,document_sha256}=>super::aesthetic::journal_cues(j,revision,&document_sha256,&Runner::default())?,
  Rpc::AgentDiscover{}=>super::local_agent::discover(json!({}))?,
  Rpc::AgentExecute{packet}=>super::local_agent::compact_session(packet,agent)?,
  Rpc::AgentNegotiate{digest,ids}=>super::local_agent::negotiation(json!({"digest":digest,"ids":ids}))?,
  Rpc::AudioAnalyze{revision,document_sha256,start,count,mix,voice,track}=>serde_json::to_value(audio.analyze(j,revision,&document_sha256,start,count,mix,voice,track)?)?,
- Rpc::Close{}=>return Ok((b"{\"closed\":true}".to_vec(),"application/json",true))
+ Rpc::Close{}=>{transport.cancel();return Ok((b"{\"closed\":true}".to_vec(),"application/json",true))}
  };
  let bytes=serde_json::to_vec(&value)?;if bytes.len()>4*MIB as usize{return Err(err("Response limit"))}
  Ok((bytes,"application/json",false))
 }
-fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache,files:&mut studio_io::Session)->Result<bool>{
+fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache,files:&mut studio_io::Session,hdr:&mut super::native_hdr_monitor::Monitor,transport:&mut super::hdr_async::Transport)->Result<bool>{
  s.set_read_timeout(Some(Duration::from_secs(5)))?;s.set_write_timeout(Some(Duration::from_secs(5)))?;
  let h=match read_http(&mut BufReader::new(&mut *s)){Ok(h)=>h,Err(_)=>{reply(s,"400 Bad Request","text/plain",b"Invalid request")?;return Ok(false)}};
  if h.headers.get("host").map(String::as_str)!=Some(host){reply(s,"403 Forbidden","text/plain",b"Host rejected")?;return Ok(false)}
@@ -126,7 +161,7 @@ fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_p
   match result{Ok(v)=>reply(s,"200 OK","application/json",&serde_json::to_vec(&v)?)?,Err(e)=>reply(s,"409 Conflict","application/json",&serde_json::to_vec(&json!({"error":e.to_string()}))?)?}return Ok(false)
  }
  if h.path!="/rpc"||h.headers.get("content-type").map(String::as_str)!=Some("application/json"){reply(s,"403 Forbidden","text/plain",b"RPC framing rejected")?;return Ok(false)}
- match serde_json::from_slice::<Rpc>(&h.body).map_err(|e|->Box<dyn std::error::Error+Send+Sync>{Box::new(e)}).and_then(|req|dispatch(j,req,batch,audio,agent,files)){
+ match serde_json::from_slice::<Rpc>(&h.body).map_err(|e|->Box<dyn std::error::Error+Send+Sync>{Box::new(e)}).and_then(|req|dispatch(j,req,batch,audio,agent,files,hdr,transport)){
  Ok((body,mime,close))=>{reply(s,"200 OK",mime,&body)?;Ok(close)},
  Err(e)=>{let mut msg=e.to_string();if msg.len()>8192{msg=msg.chars().take(2000).collect()}reply(s,"409 Conflict","application/json",&serde_json::to_vec(&json!({"error":msg}))?)?;Ok(false)}
  }
@@ -136,10 +171,10 @@ pub fn serve(listener:TcpListener,journal:&Path,token:&str)->Result<()>{serve_in
  fn serve_inner(listener:TcpListener,journal:&Path,token:&str,proxies:Option<Arc<luma_proxy::Set>>)->Result<()>{
  if token.len()!=64||!token.bytes().all(|b|b.is_ascii_hexdigit())||!listener.local_addr()?.ip().is_loopback(){return Err(err("Loopback listener and fresh 256-bit hex token required"))}
  let journal=fs::canonicalize(journal)?;commands::status(&journal)?;
- let host=listener.local_addr()?.to_string();let mut batch=super::luma_preview::Batch::with_proxies(proxies);let mut audio=super::luma_av::Audio::default();let mut agent=super::local_agent::SessionCache::default();let mut files=studio_io::Session::default();
+ let host=listener.local_addr()?.to_string();let mut batch=super::luma_preview::Batch::with_proxies(proxies);let mut audio=super::luma_av::Audio::default();let mut agent=super::local_agent::SessionCache::default();let mut files=studio_io::Session::default();let mut hdr=super::native_hdr_monitor::Monitor::default();let mut transport=super::hdr_async::Transport::default();
  for incoming in listener.incoming(){
    let mut s=incoming?;if !s.peer_addr()?.ip().is_loopback(){continue}
-   if matches!(handle(&mut s,&journal,&host,token,&mut batch,&mut audio,&mut agent,&mut files),Ok(true)){break}
+   if matches!(handle(&mut s,&journal,&host,token,&mut batch,&mut audio,&mut agent,&mut files,&mut hdr,&mut transport),Ok(true)){break}
  }
  Ok(())
 }

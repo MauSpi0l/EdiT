@@ -40,23 +40,109 @@ pub fn render(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,lut:Optio
  }
 }
 
+/// Persistent HDR scratch storage: dimensions vary at edge tiles but capacity
+/// is retained for the next tile and the next frame.
+pub(crate) struct HdrWorkspace{canvas:Canvas,source:Canvas}
+impl HdrWorkspace{
+ pub(crate) fn new(w:usize,h:usize,t:usize,gpu:bool)->Result<Self>{
+  Ok(Self{canvas:Canvas::new(t.min(w),t.min(h))?,source:if gpu{Canvas::new(t.min(w),t.min(h))?}else{Canvas::new(1,1)?}})
+ }
+}
 /// HDR delivery transform after the same geometry/alpha compositor. No SDR grades.
-pub(crate) fn render_hdr(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,hlg:&[bool],out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{render_hdr_bands(w,h,t,inputs,style,frame,cfg,display,false,&[],None,hlg,out,cancel)}
+pub(crate) fn render_hdr(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,hlg:&[bool],backend:&mut Backend,workspace:&mut HdrWorkspace,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{render_hdr_bands(w,h,t,inputs,style,frame,cfg,display,false,false,&[],None,hlg,backend,workspace,out,cancel)}
 /// Position counts the number of active native inputs below this band.
 pub struct HdrBand<'a>{pub position:usize,pub rgba:&'a [u8]}
-pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,linear:bool,bands:&[HdrBand<'_>],transform:Option<&crate::hdr_pipeline::BrowserTransform>,hlg:&[bool],out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{
+pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,linear:bool,packed:bool,bands:&[HdrBand<'_>],transform:Option<&crate::hdr_pipeline::BrowserTransform>,hlg:&[bool],backend:&mut Backend,workspace:&mut HdrWorkspace,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{
  if hlg.len()!=inputs.len()||bands.iter().any(|b|b.position>inputs.len()||b.rgba.len()!=w*h*4)||bands.windows(2).any(|b|b[0].position>b[1].position)||!bands.is_empty()&&transform.is_none(){return Err("Invalid ordered HDR graphics bands".into())}
 
- let stride=if linear{12}else if display{3}else{6};out.resize(w.checked_mul(h).and_then(|n|n.checked_mul(stride)).ok_or("HDR output overflow")?,0);
- let mut canvas=Canvas::new(t.min(w),t.min(h))?;let motion=style.motion.prepare(frame);
+ let stride=if packed{4}else if linear{12}else if display{3}else{6};out.resize(w.checked_mul(h).and_then(|n|n.checked_mul(stride)).ok_or("HDR output overflow")?,0);
+ let HdrWorkspace{canvas,source}=workspace;let motion=style.motion.prepare(frame);
  for r in regions(w,h,t,0){if cancel(){return Err("HDR cancelled".into())}canvas.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
+ if backend.enabled()&&(!inputs.is_empty()||!bands.is_empty()){
+  let result=(||->Result<()>{
+   backend.resident_begin(&canvas.pixels)?;
+   let mut bi=0;
+   for pos in 0..=inputs.len(){
+    if cancel(){return Err("HDR cancelled".into())}
+    while bi<bands.len()&&bands[bi].position==pos{
+     let band=&bands[bi];let tr=transform.unwrap();source.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
+     for y in 0..r.th{for x in 0..r.tw{let i=((r.oy+y)*w+r.ox+x)*4;source.pixels[y*r.tw+x]=tr.pixel(&band.rgba[i..i+4]);}}
+     backend.resident_push(&source.pixels,crate::compositor::Blend::Normal)?;bi+=1;
+    }
+    if let Some(i)=inputs.get(pos){
+     source.reset_region(w,h,r.ox,r.oy,r.tw,r.th);source.pixels.fill(Default::default());
+     if hlg[pos]{source.layer_group_transform(image(i),i.layer,i.local_frame,i.group,crate::hdr_pipeline::hlg_display);}else{source.layer_group(image(i),i.layer,i.local_frame,i.group);}
+     backend.resident_push(&source.pixels,crate::compositor::Blend::Normal)?;
+    }
+   }
+   backend.resident_finish(&mut canvas.pixels)
+  })();
+  if let Err(e)=result{if cancel(){return Err(e)}backend.abandon(e)?;canvas.clear();}
+ }
+ if !backend.enabled(){
  let mut bi=0;for pos in 0..=inputs.len(){
   while bi<bands.len()&&bands[bi].position==pos{let band=&bands[bi];let tr=transform.unwrap();for y in 0..r.th{for x in 0..r.tw{let i=((r.oy+y)*w+r.ox+x)*4;let p=tr.pixel(&band.rgba[i..i+4]);let k=y*r.tw+x;canvas.pixels[k]=p.over(canvas.pixels[k],crate::compositor::Blend::Normal);}}bi+=1;}
   if let Some(i)=inputs.get(pos){if hlg[pos]{canvas.layer_group_transform(image(i),i.layer,i.local_frame,i.group,crate::hdr_pipeline::hlg_display);}else{canvas.layer_group(image(i),i.layer,i.local_frame,i.group);}}
  }
+ }
  let graphics=motion.intersects(r.ox,r.oy,r.tw,r.th,w,h);
  for y in 0..r.h{for x in 0..r.w{let mut p=canvas.pixels[y*r.tw+x];if graphics{let q=motion.pixel(r.x+x,r.y+y,w,h,[0.;4]);let g=crate::compositor::Pixel{rgb:crate::hdr_pipeline::graphic([q[0],q[1],q[2]],cfg.white_nits),a:q[3]};p=g.over(p,crate::compositor::Blend::Normal);}let o=((r.y+y)*w+r.x+x)*stride;
- if linear{for c in 0..3{out[o+4*c..o+4*c+4].copy_from_slice(&p.rgb[c].to_le_bytes());}}else if display{out[o..o+3].copy_from_slice(&crate::hdr_pipeline::proof_rgb(p.rgb,cfg));}else{let v=crate::hdr_pipeline::pq_rgb(p.rgb,cfg);for c in 0..3{out[o+2*c..o+2*c+2].copy_from_slice(&v[c].to_le_bytes());}}
+ if packed{out[o..o+4].copy_from_slice(&crate::hdr_pipeline::pq10_word(p.rgb,cfg).to_le_bytes());}else if linear{for c in 0..3{out[o+4*c..o+4*c+4].copy_from_slice(&p.rgb[c].to_le_bytes());}}else if display{out[o..o+3].copy_from_slice(&crate::hdr_pipeline::proof_rgb(p.rgb,cfg));}else{let v=crate::hdr_pipeline::pq_rgb(p.rgb,cfg);for c in 0..3{out[o+2*c..o+2*c+2].copy_from_slice(&v[c].to_le_bytes());}}
  }}
  }Ok(())
+}
+
+/// A native GPU consumer takes already transformed premultiplied FP32 tiles.
+/// No frame readback or packing occurs in the compositor on this route.
+pub trait HdrSurfaceSink{
+ fn begin_tile(&mut self,r:Region)->Result<()>;
+ fn layer(&mut self,pixels:&[crate::compositor::Pixel])->Result<()>;
+ fn end_tile(&mut self)->Result<()>;
+}
+pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,bands:&[HdrBand<'_>],transform:Option<&crate::hdr_pipeline::BrowserTransform>,hlg:&[bool],workspace:&mut HdrWorkspace,sink:&mut dyn HdrSurfaceSink,cancel:&dyn Fn()->bool)->Result<()>{
+ if hlg.len()!=inputs.len()||bands.iter().any(|b|b.position>inputs.len()||b.rgba.len()!=w*h*4)||bands.windows(2).any(|b|b[0].position>b[1].position)||!bands.is_empty()&&transform.is_none(){return Err("HDR source/band identity mismatch".into())}
+ let source=&mut workspace.canvas;let motion=style.motion.prepare(frame);
+ for r in regions(w,h,t,0){
+  if cancel(){return Err("HDR surface cancelled".into())}
+  sink.begin_tile(r)?;
+  let mut bi=0;
+  for pos in 0..=inputs.len(){
+   if cancel(){return Err("HDR surface cancelled".into())}
+   while bi<bands.len()&&bands[bi].position==pos{
+    let band=&bands[bi];let tr=transform.unwrap();source.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
+    for y in 0..r.h{for x in 0..r.w{let i=((r.y+y)*w+r.x+x)*4;source.pixels[y*r.tw+x]=tr.pixel(&band.rgba[i..i+4]);}}
+    if source.pixels.iter().any(|p|p.a>0.){sink.layer(&source.pixels)?;}bi+=1;
+   }
+   let Some(i)=inputs.get(pos)else{continue};
+   source.reset_region(w,h,r.ox,r.oy,r.tw,r.th);source.pixels.fill(Default::default());
+   if hlg[pos]{source.layer_group_transform(image(i),i.layer,i.local_frame,i.group,crate::hdr_pipeline::hlg_display)}else{source.layer_group(image(i),i.layer,i.local_frame,i.group)}
+   if source.pixels.iter().any(|p|p.a>0.){sink.layer(&source.pixels)?;}
+  }
+  if motion.intersects(r.ox,r.oy,r.tw,r.th,w,h){
+   source.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
+   for y in 0..r.h{for x in 0..r.w{let q=motion.pixel(r.x+x,r.y+y,w,h,[0.;4]);source.pixels[y*r.tw+x]=crate::compositor::Pixel{rgb:crate::hdr_pipeline::graphic([q[0],q[1],q[2]],cfg.white_nits),a:q[3]};}}
+   if source.pixels.iter().any(|p|p.a>0.){sink.layer(&source.pixels)?;}
+  }
+  sink.end_tile()?;
+ }Ok(())
+}
+#[cfg(test)]mod surface_tests{
+ use super::*;use crate::compositor::{Pixel,Blend};
+ struct Reference{w:usize,out:Vec<u8>,r:Option<Region>,p:Vec<Pixel>}
+ impl HdrSurfaceSink for Reference{
+  fn begin_tile(&mut self,r:Region)->Result<()>{self.r=Some(r);self.p.resize(r.w*r.h,Pixel::default());self.p.fill(Pixel{rgb:[0.;3],a:1.});Ok(())}
+  fn layer(&mut self,p:&[Pixel])->Result<()>{for(a,b)in p.iter().zip(&mut self.p){*b=a.over(*b,Blend::Normal)}Ok(())}
+  fn end_tile(&mut self)->Result<()>{let r=self.r.take().unwrap();for y in 0..r.h{for x in 0..r.w{let i=((r.y+y)*self.w+r.x+x)*4;self.out[i..i+4].copy_from_slice(&crate::hdr_pipeline::pq10_word(self.p[y*r.w+x].rgb,&Default::default()).to_le_bytes());}}Ok(())}
+ }
+ #[test]fn resident_sink_matches_packed_edges_and_motion(){
+  let(w,h,t)=(97,69,32);let cfg=crate::hdr_delivery::Settings::default();
+  let style:Style=serde_json::from_str(include_str!("../../../examples/motion-style.json")).unwrap();
+  let raw=vec![255u8;w*h*8];let tab=crate::hdr_pipeline::tables(&cfg).0;let layer=Layer{opacity:0.5,..Default::default()};
+  let input=Input{image:Image{raw:&raw,width:w,height:h,transfer:&tab},layer:&layer,local_frame:0,group:&[]};
+  let mut ws=HdrWorkspace::new(w,h,t,false).unwrap();let mut reference=Reference{w,out:vec![0;w*h*4],r:None,p:vec![]};let mut packed=vec![];
+  stream_hdr_surface(w,h,t,&[input],&style,18,&cfg,&[],None,&[false],&mut ws,&mut reference,&||false).unwrap();
+  let input=Input{image:Image{raw:&raw,width:w,height:h,transfer:&tab},layer:&layer,local_frame:0,group:&[]};
+  render_hdr_bands(w,h,t,&[input],&style,18,&cfg,false,false,true,&[],None,&[false],&mut Backend::cpu(),&mut ws,&mut packed,&||false).unwrap();
+  assert_eq!(reference.out,packed);
+ }
 }

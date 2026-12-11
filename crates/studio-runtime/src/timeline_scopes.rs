@@ -3,6 +3,9 @@ use super::*;
 use douno_linear_render::filmcraft_scopes as fc;
 pub fn read(j:&Path,frame:u64,out:&Path,r:&Runner)->Result<Value>{
  let stage=Temp::new(parent(out))?;let p=stage.0.join("scope.ppm");let receipt=sequence::proof(j,frame,480,&p,r)?;
+ let mut value=summarize_ppm(&p)?;value["revision"]=receipt["revision"].clone();value["document_sha256"]=receipt["document_sha256"].clone();value["frame"]=json!(frame);save_new(out,&value)?;Ok(value)
+}
+pub(crate) fn summarize_ppm(p:&Path)->Result<Value>{
  let bytes=fs::read(p)?;let mut lines=bytes.splitn(4,|&b|b==b'\n');
  if lines.next()!=Some(b"P6".as_slice()){return Err(err("Scope PPM"))}
  let size=std::str::from_utf8(lines.next().ok_or("Missing size")?)?;let dims:Vec<usize>=size.split_whitespace().map(str::parse).collect::<std::result::Result<_,_>>()?;
@@ -11,6 +14,6 @@ pub fn read(j:&Path,frame:u64,out:&Path,r:&Runner)->Result<Value>{
  let signal=fc::Signal::from_fn(w,h,|x,y|{let k=(y*w+x)*3;std::array::from_fn(|i|rgb[k+i]as f32/255.)});
  let stats=fc::summary::channel_stats(&signal,fc::Matrix::Bt709).ok_or("Empty scope")?;
  let params=fc::Params::default();let histogram=fc::histogram(&signal,&params);let waveform=fc::waveform(&signal,fc::WaveformType::Luma,&params);let vectorscope=fc::vectorscope_yuv(&signal,&params);
- let value=json!({"revision":receipt["revision"],"document_sha256":receipt["document_sha256"],"frame":frame,"grid":[w,h],"channels":stats,"histogram":histogram,"waveform":waveform,"vectorscope":vectorscope,"scope":"FilmCraft scope statistics of SDR composed proof, BT.709 coefficients; not calibrated HDR nits"});
- save_new(out,&value)?;Ok(value)
+ let value=json!({"grid":[w,h],"channels":stats,"histogram":histogram,"waveform":waveform,"vectorscope":vectorscope,"scope":"FilmCraft scope statistics of SDR composed proof, BT.709 coefficients; not calibrated HDR nits"});
+ Ok(value)
 }

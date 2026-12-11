@@ -27,7 +27,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     let seq=&doc.sequence;
     seq.validate()?;
     let clock=timebase::Clock::new(seq.profile.fps)?;clock.check_duration(seq.frames.try_into()?)?;
-    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"|"temporal_mask_v1"|"projective_placement_v1"))||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
+    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"|"color_program_v1"|"temporal_mask_v1"|"projective_placement_v1"))||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
         return Err(err("Unsupported sequence-local effect; no style is silently dropped"));
     }
     let frames=seq.frames as u64;
@@ -42,6 +42,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     let mut tracks=Vec::new();
     let mut dialogue=Vec::new();
     let mut style=Style::default();
+    if hdr.is_some(){if let Some(v)=std::env::var_os("EDIT_HDR_RENDER_PROVIDER"){style.render.provider=match v.to_str(){Some("cpu")=>linear::tiles::Provider::Cpu,Some("gpu")=>linear::tiles::Provider::Gpu,Some("auto")=>linear::tiles::Provider::Auto,_=>return Err(err("EDIT_HDR_RENDER_PROVIDER must be cpu, auto or gpu"))};}}
     let mut next=1u64;
     let mut music_count=0;
     let mut dialogue_tracks=0;
@@ -67,11 +68,11 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                         style.layers.insert(next,Layer{zoom,position,..Default::default()});
                     }
                     if !i.effects.is_empty(){
-                        if i.effects.len()>2{return Err(err("Only one mask and one motion effect per clip supported"))}
+                        if i.effects.len()>3{return Err(err("Only one mask, motion and grade per clip supported"))}
                         let mut domains=std::collections::BTreeSet::new();
                         for fx_id in &i.effects{
                         let fx=doc.effects.get(fx_id).ok_or("Missing clip effect")?;
-                        if !domains.insert(if fx.domain=="motion_color_v1"{"motion"}else{"mask"}){return Err(err("Duplicate effect family"))}
+                        if !domains.insert(if fx.domain=="motion_color_v1"{"motion"}else if fx.domain=="color_program_v1"{"color"}else{"mask"}){return Err(err("Duplicate effect family"))}
                         if fx.owner!=i.id||fx.digest!=key(&fx.parameters)?{return Err(err("Mask effect integrity mismatch"))}
                         let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;
                         match op{
@@ -85,6 +86,11 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                          commands::Edit::SetTemporalMask{id:owner,source_sha256,source_start,mask,..} if fx.domain=="temporal_mask_v1"=>{
                           if owner!=i.id||source_sha256!=*id||source_start!=i.source_range.start.ticks||!mask.valid()||mask.frames.len() as u64!=n{return Err(err("Temporal mask timing mismatch"))}
                           style.layers.entry(next).or_default().temporal_mask=Some(mask);
+                         },
+                         commands::Edit::SetColorProgram{id:owner,source_sha256,program} if fx.domain=="color_program_v1"=>{
+                          if owner!=i.id||source_sha256!=*id{return Err(err("Grade source mismatch"))}
+                          let compiled=program.compile(n)?;if compiled.is_hdr()!=hdr.is_some(){return Err(err("Grade domain differs from requested working space"))}
+                          style.layers.entry(next).or_default().color_program=Some(compiled);
                          },
                          commands::Edit::SetMotion{id:owner,source_sha256,motion} if fx.domain=="motion_color_v1"=>{
                           if owner!=i.id||source_sha256!=*id{return Err(err("Motion source mismatch"))}
@@ -269,6 +275,62 @@ pub(crate) fn prepare_preview(journal:&Path, revision:u64, document_hash:&str)->
  Ok((p.timeline,p.style,p.original.assume_sdr))
 }
 
+pub(crate) fn prepare_hdr_monitor(journal:&Path,revision:u64,document_hash:&str)->Result<(core::Project,Style,bool)>{
+ let p=prepare_mode(journal,&Runner::default(),Some(&linear::hdr_delivery::Settings::default()))?;
+ if p.status.revision!=revision||p.status.document_sha256!=document_hash{return Err(err("Journal changed; reload HDR monitor"))}
+ Ok((p.timeline,p.style,false))
+}
+/// Portable probe of the exact native monitor packet and seek route. Does not call Present.
+pub fn hdr_monitor_probe(journal:&Path,out:&Path,frames:&[u64],r:&Runner)->Result<Value>{
+ if out.exists()||frames.is_empty()||frames.len()>32{return Err(err("New monitor probe directory and 1–32 frames required"))}
+ let cfg=linear::hdr_delivery::Settings::default();let p=prepare_mode(journal,r,Some(&cfg))?;
+ if frames.iter().any(|f|*f>=p.frames){return Err(err("Monitor probe frame outside sequence"))}
+ let mut engine=linear::Engine::new_hdr_monitor(&p.timeline,&p.style,linear::budget_default(),&cfg)?;
+ let t=std::time::Instant::now();let stage=Temp::new(parent(out))?;let mut bytes=Vec::new();let mut records=Vec::new();
+ for (i,&frame) in frames.iter().enumerate(){
+  engine.hdr_pq10(frame,&mut bytes,&||r.check().is_err())?;
+  let name=format!("frame-{i}.pq10");let file=stage.0.join(&name);fs::write(&file,&bytes)?;
+  records.push(json!({"frame":frame,"file":name,"sha256":hash(&file)?,"bytes":bytes.len()}));
+ }
+ engine.verify_sources()?;if fingerprint(&p.original)?!=p.input_hash{return Err(err("Monitor probe sources changed"))}
+ let status=commands::status(journal)?;if status.revision!=p.status.revision||status.document_sha256!=p.status.document_sha256{return Err(err("Monitor probe revision changed"))}
+ let report=json!({"scope":"native PQ10 packet only; not physical presentation","revision":p.status.revision,"width":engine.width,"height":engine.height,"decoder_opens":engine.opens,"elapsed_ms":t.elapsed().as_millis(),"frames":records});
+ save_new(&stage.0.join("report.json"),&report)?;fs::rename(&stage.0,out)?;Ok(report)
+}
+/// Portable execution of the exact interactive capture and resident sink
+/// contract, with a CPU oracle; no claim about physical GPU presentation.
+pub fn chromium_monitor_probe(journal:&Path,q:&chromium_layers::Request,exe:&Path,out:&Path,r:&Runner)->Result<Value>{
+ use linear::{tiles::{HdrSurfaceSink,Region},compositor::{Pixel,Blend}};
+ struct Oracle{width:usize,cfg:linear::hdr_delivery::Settings,region:Option<Region>,pixels:Vec<Pixel>,out:Vec<u8>}
+ impl HdrSurfaceSink for Oracle{
+  fn begin_tile(&mut self,r:Region)->Result<()>{self.region=Some(r);self.pixels.resize(r.w*r.h,Pixel::default());self.pixels.fill(Pixel{rgb:[0.;3],a:1.});Ok(())}
+  fn layer(&mut self,p:&[Pixel])->Result<()>{if p.len()!=self.pixels.len(){return Err(err("Oracle tile mismatch"))}for(a,b)in p.iter().zip(&mut self.pixels){*b=a.over(*b,Blend::Normal)}Ok(())}
+  fn end_tile(&mut self)->Result<()>{let r=self.region.take().ok_or("Missing oracle tile")?;for y in 0..r.h{for x in 0..r.w{let i=((r.y+y)*self.width+r.x+x)*4;self.out[i..i+4].copy_from_slice(&linear::hdr_pipeline::pq10_word(self.pixels[y*r.w+x].rgb,&self.cfg).to_le_bytes());}}Ok(())}
+ }
+ if out.exists()||q.frames.len()>32{return Err(err("New probe output and <=32 requested frames required"))}
+ let(doc,_,status)=commands::render_snapshot(journal)?;
+ let scene=chromium_layers::Configured::new(q.clone(),&doc,status.revision,&status.document_sha256,exe)?;
+ let cfg=linear::hdr_delivery::Settings::default();let mut p=prepare_mode(journal,r,Some(&cfg))?;p.style.render.provider=linear::tiles::Provider::Cpu;
+ if p.status.revision!=status.revision||p.status.document_sha256!=status.document_sha256{return Err(err("Changed interactive revision"))}
+ let mut browser=chromium_layers::DeliveryWindows::interactive(&scene)?;
+ let mut engine=linear::Engine::new_hdr_monitor(&p.timeline,&p.style,linear::budget_default(),&cfg)?;
+ let transform=linear::hdr_pipeline::BrowserTransform::new(cfg.white_nits)?;
+ let stage=Temp::new(parent(out))?;let mut packed=Vec::new();let mut records=vec![];let mut seen=BTreeMap::new();
+ let mut oracle=Oracle{width:q.width as usize,cfg:cfg.clone(),region:None,pixels:vec![],out:vec![0;q.width as usize*q.height as usize*4]};
+ for (i,&frame) in q.frames.iter().enumerate(){
+  let raw=browser.frame(frame,r)?;let bands:Vec<_>=scene.anchors.iter().map(|(anchor,index)|(*anchor,raw[*index].as_slice())).collect();
+  engine.hdr_surface_bands(frame,&bands,&transform,&mut oracle,&||r.check().is_err())?;
+  engine.hdr_pq10_bands(frame,&bands,&transform,&mut packed,&||r.check().is_err())?;
+  if oracle.out!=packed{return Err(err(format!("Interactive surface parity mismatch at {frame}")))}
+  let digest=format!("{:x}",Sha256::digest(&packed));if let Some(previous)=seen.insert(frame,digest.clone()){if previous!=digest{return Err(err("Interactive repeated frame differs"))}}
+  let name=format!("frame-{i}.pq10");fs::write(stage.0.join(&name),&packed)?;
+  records.push(json!({"frame":frame,"file":name,"sha256":digest,"bytes":packed.len(),"sample_start":timebase::Clock::new(doc.sequence.profile.fps)?.boundary(frame)?}));
+ }
+ browser.verify()?;engine.verify_sources()?;let(_,_,end)=commands::render_snapshot(journal)?;
+ if end.revision!=status.revision||end.document_sha256!=status.document_sha256||fingerprint(&p.original)?!=p.input_hash{return Err(err("Interactive probe identity changed"))}
+ let report=json!({"scope":"real Chromium CDP, exact CPU resident-sink parity; not physical GPU","scene_sha256":scene.scene_sha,"chromium":browser.receipt(),"width":q.width,"height":q.height,"frames":records,"exact_surface_parity":true});
+ save_new(&stage.0.join("report.json"),&report)?;fs::rename(&stage.0,out)?;Ok(report)
+}
 pub fn proof_hdr(journal:&Path,frame:u64,out:&Path,r:&Runner,cfg:&linear::hdr_delivery::Settings)->Result<Value>{
  let p=prepare_mode(journal,r,Some(cfg))?;if out.exists()||frame>=p.frames{return Err(err("New proof and valid frame required"))}
  let mut e=linear::Engine::new_hdr(&p.timeline,&p.style,linear::budget_default(),cfg)?;
@@ -378,4 +440,83 @@ pub fn chromium_hdr(journal:&Path,q:&chromium_layers::Request,exe:&Path,out:&Pat
  if end.revision!=q.revision||end.document_sha256!=q.document_sha256||end_doc.dependencies_sha256!=p.input_hash||fingerprint(&p.original)?!=p.input_hash{return Err(err("Heterogeneous dependencies changed"))}
  let report=json!({"schema":1,"revision":q.revision,"document_sha256":q.document_sha256,"scene_sha256":manifest["scene_sha256"],"chromium_sha256":manifest["chromium_sha256"],"width":q.width,"height":q.height,"fps":p.timeline.profile.fps,"working_space":"linear_rec2020_absolute_10000_nits","linear_layout":"rgb_interleaved_f32le","hdr_settings":cfg,"hlg_reference_peak_nits":1000,"hlg_system_gamma":1.2,"native_sources":engine.color_receipts(),"native_decoder_opens":engine.opens,"browser_starts":manifest["browser_starts"],"browser_window_hits":manifest["window_hits"],"composition_ms":t.elapsed().as_millis(),"frames":records,"native_hdr_composited":true,"output_scope":"linear and PQ frame artifacts, SDR approximation; not a video container or physical HDR display"});
  save_new(&dest.join("manifest.json"),&report)?;if out.exists(){return Err(err("Destination appeared during composition"))}fs::rename(dest,out)?;Ok(report)
+}
+
+/// Nonmutating before/after proof of one exact SDR grade transaction. Reuse the
+/// sequence adapter and Filmcraft scopes; no synthetic replacement of the frame.
+pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{
+ let commands::Action::Edit{ops}=&request.change else{return Err(err("Expected one grade edit"))};
+ let [op @ commands::Edit::SetColorProgram{id,program,..}]=ops.as_slice() else{return Err(err("Expected one grade edit"))};
+ let(doc,_,status)=commands::render_snapshot(j)?;
+ if status.revision!=request.expected_revision{return Err(err("Stale grade revision"))}
+ let _=commands::apply(&doc,std::slice::from_ref(op))?;
+ let receipt=commands::preview(j,request)?;
+ let p=prepare(j,r)?;
+ if p.status.revision!=status.revision||p.status.document_sha256!=status.document_sha256{return Err(err("Grade preview revision changed"))}
+ let (index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).enumerate().find(|(_,i)|i.id==*id).ok_or("Unknown grade item")?;
+ let(at,n)=span(item)?;if frame<at||frame>=at+n{return Err(err("Choose frame inside grade clip"))}
+ let compiled=program.compile(n)?;if compiled.is_hdr(){return Err(err("HDR grade requires explicit HDR composition command"))}
+ let tmp=Temp::new(&env::temp_dir())?;let a=tmp.0.join("before.ppm");let b=tmp.0.join("after.ppm");
+ linear::proof::frame(&p.timeline,&p.style,frame,480,linear::budget_default(),p.original.assume_sdr,&a)?;
+ let mut style=p.style.clone();style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);
+ linear::proof::frame(&p.timeline,&style,frame,480,linear::budget_default(),p.original.assume_sdr,&b)?;
+ let(_,_,end)=commands::render_snapshot(j)?;if end.revision!=status.revision||end.document_sha256!=status.document_sha256||fingerprint(&p.original)?!=p.input_hash{return Err(err("Grade preview dependencies changed"))}
+ Ok(json!({"revision":status.revision,"document_sha256":status.document_sha256,"request_sha256":key(request)?,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"applied":false,"before_sha256":hash(&a)?,"after_sha256":hash(&b)?,"before":timeline_scopes::summarize_ppm(&a)?,"after":timeline_scopes::summarize_ppm(&b)?}))
+}
+
+/// Full sequence export with the same native HDR compositor used by the proof
+/// command. No per-frame intermediate files; one decoder/encoder session.
+/// Scene frames must be [0] to distinguish full delivery from sampled proofs.
+pub fn chromium_delivery(journal:&Path,q:&chromium_layers::Request,exe:&Path,cfg:&linear::hdr_delivery::Settings,target:linear::hdr_pipeline::DeliveryTarget,mix:&sequence_audio::Mix,out:&Path,cache:&Path,r:&Runner)->Result<Value>{
+ let timer=std::time::Instant::now();target.validate(cfg)?;
+ if out.exists()||out.extension().and_then(|x|x.to_str())!=Some("mp4")||q.frames!=[0]{return Err(err("New MP4 and full-sequence scene frames [0] required"))}
+ let(doc,_,status)=commands::render_snapshot(journal)?;
+ if status.revision!=q.revision||status.document_sha256!=q.document_sha256{return Err(err("Stale delivery revision"))}
+ let anchors=chromium_layers::anchors(q,&doc)?;let p=prepare_mode(journal,r,Some(cfg))?;
+ if p.status.revision!=q.revision||p.status.document_sha256!=q.document_sha256||q.width!=p.timeline.profile.width||q.height!=p.timeline.profile.height{return Err(err("Delivery revision or geometry mismatch"))}
+ let clock=timebase::Clock::new(p.timeline.profile.fps)?;let samples=clock.boundary(p.frames)?;
+ let stage=Temp::new(parent(out))?;let dir=&stage.0;
+ let mut mix=mix.clone();if mix.expected_revision.is_some_and(|v|v!=q.revision)||mix.expected_document_sha256.as_ref().is_some_and(|v|v!=&q.document_sha256){return Err(err("Stale mix profile"))}
+ mix.expected_revision=Some(q.revision);mix.expected_document_sha256=Some(q.document_sha256.clone());
+ let audio=sequence_audio::render(journal,&dir.join("master.raw"),cache,0,samples,&mix,r,2048)?;
+ let pcm_sha=hash(&dir.join("master.raw"))?;
+ if audio["input_sha256"]!=p.input_hash||audio["mix"]["output_sha256"]!=pcm_sha||fs::metadata(dir.join("master.raw"))?.len()!=samples*8{return Err(err("PCM source/length/hash mismatch"))}
+ let mut windows=chromium_layers::DeliveryWindows::new(q,&doc,exe)?;
+ let encoder_bytes=u64::from(q.width)*u64::from(q.height)*6;let budget=linear::budget_default().checked_sub(encoder_bytes).ok_or("Encoder buffer exceeds budget")?;
+ let mut engine=linear::Engine::new_hdr(&p.timeline,&p.style,budget,cfg)?;
+ if engine.end!=p.frames{return Err(err("Delivery frame count mismatch"))}
+ let transform=linear::hdr_pipeline::BrowserTransform::new(cfg.white_nits)?;
+ let mut linear_frame=Vec::new();let mut raw_hash=Sha256::new();let mut linear_hash=Sha256::new();let mut max_channel=0f32;let mut first_rgb_sha=String::new();
+ let render_timer=std::time::Instant::now();
+ connector::encode_rgb48(&p.timeline,p.frames,dir,r,Some(target),|f,rgb|{
+   let raw=windows.frame(f,r)?;
+   let bands:Vec<_>=anchors.iter().map(|(anchor,b)|(*anchor,raw[*b].as_slice())).collect();
+   engine.hdr_linear_bands(f,&bands,&transform,&mut linear_frame,&||r.check().is_err())?;
+   linear_hash.update(&linear_frame);rgb.clear();rgb.reserve(linear_frame.len()/2);
+   for pixel in linear_frame.chunks_exact(12){
+    let c=std::array::from_fn(|i|f32::from_le_bytes(pixel[i*4..i*4+4].try_into().unwrap()));
+    if c.iter().any(|v|!v.is_finite()){return Err(err("Nonfinite delivery light"))}
+    for v in c{max_channel=max_channel.max(v)}
+    for v in linear::hdr_pipeline::delivery_rgb(c,cfg,target){rgb.extend_from_slice(&v.to_le_bytes());}
+   }
+   if f==0{first_rgb_sha=format!("{:x}",Sha256::digest(&*rgb));}
+   raw_hash.update(&*rgb);Ok(())
+ })?;
+ let encode_ms=render_timer.elapsed().as_millis();
+ engine.verify_sources()?;windows.verify()?;
+ r.ff(ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac","2","-i","master.raw","-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a","192k","-movflags","+faststart+write_colr","final.mp4"]),Some(dir),false)?;
+ let finalp=dir.join("final.mp4");let info=verify(r,&finalp,p.frames,q.width,q.height)?;
+ let v=stream(&info,"video")?;let (prim,tr,mat)=target.tags();
+ if v["codec_name"]!="hevc"||v["pix_fmt"]!="yuv420p10le"||v["color_primaries"]!=prim||v["color_transfer"]!=tr||v["color_space"]!=mat||v["color_range"]!="tv"{return Err(err(format!("Delivery signal tags failed: {v}")))}
+ let (rn,rd)=v["avg_frame_rate"].as_str().and_then(|s|s.split_once('/')).ok_or("Missing encoded rate")?;
+ if core::Rational::new(rn.parse()?,rd.parse()?)?.reduced()!=clock.rate{return Err(err("Delivery frame rate mismatch"))}
+ let duration=p.frames as f64*f64::from(clock.rate.den)/f64::from(clock.rate.num);
+ let vd=num(&v["duration"]).ok_or("Missing video duration")?;let a=stream(&info,"audio")?;
+ let ad=num(&a["duration"]).ok_or("Missing audio duration")?;
+ if (vd-duration).abs()>0.002||(ad-duration).abs()>0.04||a["sample_rate"]!="48000"||a["channels"]!=2{return Err(err("Delivery A/V duration or format mismatch"))}
+ let(end_doc,_,end)=commands::render_snapshot(journal)?;
+ if end.revision!=q.revision||end.document_sha256!=q.document_sha256||end_doc.dependencies_sha256!=p.input_hash||fingerprint(&p.original)?!=p.input_hash{return Err(err("Delivery dependencies changed"))}
+ r.check()?;let sha=hash(&finalp)?;
+ let report=json!({"schema":1,"target":target,"revision":q.revision,"document_sha256":q.document_sha256,"scene_sha256":key(q)?,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"width":q.width,"height":q.height,"codec":"hevc","pixel_format":"yuv420p10le","primaries":prim,"transfer":tr,"matrix":mat,"range":"tv","static_mastering_metadata":"not asserted","hdr_settings":cfg,"hlg_reference_peak_nits":if target==linear::hdr_pipeline::DeliveryTarget::Hlg{Some(1000)}else{None},"linear_sequence_sha256":format!("{:x}",linear_hash.finalize()),"encoder_rgb48_sha256":format!("{:x}",raw_hash.finalize()),"first_rgb48_sha256":first_rgb_sha,"max_pre_mapping_channel_nits":max_channel*10000.,"master_pcm_sha256":pcm_sha,"sha256":sha,"native_decoder_opens":engine.opens,"graphics":windows.receipt(),"render_encode_ms":encode_ms,"total_ms":timer.elapsed().as_millis(),"audio":audio,"delivery_scope":"mixed HDR working space to selected transfer, HEVC 10-bit; not certified HDR10 mastering metadata or physical monitor"});
+ fs::hard_link(finalp,out)?;Ok(report)
 }

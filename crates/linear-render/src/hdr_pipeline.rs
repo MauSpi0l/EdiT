@@ -18,8 +18,8 @@ pub fn input_filter(s:Signal,full:bool)->String{
 }
 pub fn check_style(cfg:&Settings,style:&Style)->Result<()>{
  cfg.validate()?;
- if cfg.mode!="pq"||cfg.white_nits>cfg.knee_nits||style.render.provider!=crate::tiles::Provider::Cpu||style.render.proxy_dir.is_some()||style.graph.is_some()||style.grade.is_some()||style.lut_cube.is_some()||!style.color_layers.is_empty()||!style.groups.is_empty()||!style.clip_groups.is_empty()||!style.retime.is_empty()||style.optical.grain!=0.||style.spatial.enabled()||style.blur!=0.||style.sharpen!=0.||style.vignette||style.grain!=0||style.layers.values().any(|l|l.chroma.is_some()||l.graph.is_some()||!l.color_layers.is_empty()||l.brightness!=0.||l.saturation!=1.||!matches!(l.blend,Blend::Normal)){
- return Err("HDR V2 requires PQ output, reference white <= knee, CPU, neutral global grade and supported geometry/linear exposure/normal blend; unsupported effects are not discarded".into())
+ if cfg.mode!="pq"||cfg.white_nits>cfg.knee_nits||style.render.proxy_dir.is_some()||style.graph.is_some()||style.grade.is_some()||style.lut_cube.is_some()||!style.color_layers.is_empty()||!style.groups.is_empty()||!style.clip_groups.is_empty()||!style.retime.is_empty()||style.optical.grain!=0.||style.spatial.enabled()||style.blur!=0.||style.sharpen!=0.||style.vignette||style.grain!=0||style.layers.values().any(|l|l.color_program.as_ref().is_some_and(|p|!p.is_hdr())||l.chroma.is_some()||l.graph.is_some()||!l.color_layers.is_empty()||l.brightness!=0.||l.saturation!=1.||!matches!(l.blend,Blend::Normal)){
+ return Err("HDR V2 requires PQ output, reference white <= knee, neutral global grade and supported geometry/linear exposure/normal blend; unsupported effects are not discarded".into())
  }
  Ok(())
 }
@@ -39,13 +39,23 @@ pub fn map_nits(rgb:[f32;3],cfg:&Settings)->[f64;3]{
  n.map(|x|x*scale)
 }
 pub fn pq_rgb(rgb:[f32;3],cfg:&Settings)->[u16;3]{map_nits(rgb,cfg).map(|v|(crate::hdr::pq_encode(v)*65535.).round()as u16)}
+/// DXGI R10G10B10A2_UNORM, full-range PQ/Rec.2020, opaque.
+pub fn pq10_word(rgb:[f32;3],cfg:&Settings)->u32{
+ let [r,g,b]=map_nits(rgb,cfg).map(|v|(crate::hdr::pq_encode(v)*1023.).round() as u32);
+ r|(g<<10)|(b<<20)|(3<<30)
+}
+#[cfg(test)]mod monitor_pack_tests{use super::*;
+ #[test]fn pack_order_and_precision(){let cfg=Settings::default();let x=[0.04,0.01,0.002];let p=pq10_word(x,&cfg);let q=pq_rgb(x,&cfg);assert_eq!(p>>30,3);for i in 0..3{let a=((p>>(10*i))&1023)as f64/1023.;assert!((a-q[i]as f64/65535.).abs()<=0.00051);}assert_eq!(pq10_word([0.;3],&cfg),3<<30);}
+}
 /// Explicit SDR approximation of the mastered signal; not a calibrated HDR display.
-pub fn proof_rgb(rgb:[f32;3],cfg:&Settings)->[u8;3]{
+pub fn proof_linear709(rgb:[f32;3],cfg:&Settings)->[f32;3]{
  let n=map_nits(rgb,cfg);let y=0.2627*n[0]+0.678*n[1]+0.0593*n[2];
  let relative=y/cfg.white_nits;let scale=1./(1.+relative)/cfg.white_nits;
  let [r,g,b]=n.map(|x|(x*scale)as f32);
  let rgb709=[1.660491*r-0.587641*g-0.07285*b,-0.12455*r+1.1329*g-0.008349*b,-0.018151*r-0.100579*g+1.11873*b];
- crate::looks::gamut(rgb709).map(|v|(crate::compositor::encode_srgb(v)*255.).round() as u8)
+ crate::looks::gamut(rgb709)
+}
+pub fn proof_rgb(rgb:[f32;3],cfg:&Settings)->[u8;3]{proof_linear709(rgb,cfg).map(|v|(crate::compositor::encode_srgb(v)*255.).round() as u8)
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn light_and_white(){
  let c=Settings::default();let(s,p)=tables(&c);assert!((s[65535] as f64*10000.-203.).abs()<0.001);
@@ -92,4 +102,32 @@ pub fn hlg_display(p:crate::compositor::Pixel)->crate::compositor::Pixel{
 }
 #[cfg(test)]mod hlg_tests{use super::*;
  #[test]fn reference_display_matches_craft(){use douno_color::{authority::*,craft_full::{ColorPipeline,ColorSpace,WorkingSpace}};let s=douno_color::authority::Signal{matrix:Matrix::Rgb,range:Range::Full,layout:Layout::Rgb,bits:16,alpha:Alpha::Opaque,intent:Intent::Managed(ColorSpace::Rec2100Hlg),chroma:None,peak_nits:None,route:Route::NativeHighDepth};let p=ColorPipeline{working:WorkingSpace::Rec2100Pq,..ColorPipeline::REC709};let b=Sandwich::prepare(s,p,ColorSpace::Rec2100Pq,203.).unwrap();let table=hlg_table();for code in [[65535,65535,65535],[49151,49151,49151],[32768,20000,60000],[0,0,0]]{let native=hlg_display(crate::compositor::Pixel::from_straight(code.map(|v|table[v]),1.));let expected=b.rgb(code.map(|v|v as f32/65535.),1.).unwrap();for i in 0..3{assert!((native.rgb[i]-expected.rgb[i]).abs()<0.00001)}}}
+}
+
+/// Output signal identity is distinct from the working-space configuration.
+/// HLG uses the fixed BT.2100 1000-nit reference display with gamma 1.2.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(rename_all="snake_case")]pub enum DeliveryTarget{Sdr,Pq,Hlg}
+impl DeliveryTarget{
+ pub fn parse(s:&str)->Result<Self>{match s{"sdr"=>Ok(Self::Sdr),"pq"=>Ok(Self::Pq),"hlg"=>Ok(Self::Hlg),_=>Err("Expected sdr, pq or hlg".into())}}
+ pub fn tags(self)->(&'static str,&'static str,&'static str){match self{Self::Sdr=>("bt709","bt709","bt709"),Self::Pq=>("bt2020","smpte2084","bt2020nc"),Self::Hlg=>("bt2020","arib-std-b67","bt2020nc")}}
+ pub fn validate(self,cfg:&Settings)->Result<()>{cfg.validate()?;if cfg.mode!="pq"||cfg.white_nits>cfg.knee_nits||self==Self::Hlg&&cfg.peak_nits!=1000.{return Err("Explicit PQ working configuration and 1000-nit HLG target required".into())}Ok(())}
+}
+pub fn delivery_rgb(rgb:[f32;3],cfg:&Settings,target:DeliveryTarget)->[u16;3]{
+ match target{
+  DeliveryTarget::Pq=>pq_rgb(rgb,cfg),
+  DeliveryTarget::Sdr=>proof_linear709(rgb,cfg).map(|x|(crate::compositor::encode709(x)*65535.).round()as u16),
+  DeliveryTarget::Hlg=>{
+   let n=map_nits(rgb,cfg).map(|v|v/1000.);
+   let y=0.2627*n[0]+0.678*n[1]+0.0593*n[2];if y<=0.{return [0;3]}
+   // Inverse display OOTF. If scene gamut is exceeded, preserve RGB ratios
+   // by scaling the entire vector before OETF (explicit highlight policy).
+   let mut scene=n.map(|v|v*y.powf(-1./6.));let max=scene.into_iter().fold(1.,f64::max);scene=scene.map(|v|v/max);
+   scene.map(|v|(douno_color::craft_full::hlg_oetf(v as f32).clamp(0.,1.)*65535.).round()as u16)
+  }
+ }
+}
+#[cfg(test)]mod delivery_tests{use super::*;
+ #[test]fn hlg_inverse_reference(){let cfg=Settings::default();for n in [0.,1.,100.,203.,400.,800.,2000.]{let rgb=[n/10000.;3];let encoded=delivery_rgb(rgb,&cfg,DeliveryTarget::Hlg);let scene=encoded.map(|v|douno_color::advanced::hlg_scene(v as f32/65535.));let p=hlg_display(crate::compositor::Pixel::from_straight(scene,1.));let expected=map_nits(rgb,&cfg)[0];assert!((p.rgb[0]as f64*10000.-expected).abs()<0.15)}}
+ #[test]fn sdr_proof_consistency(){let c=Settings::default();for x in [[0.;3],[0.02;3],[0.08,0.02,0.01]]{let y=delivery_rgb(x,&c,DeliveryTarget::Sdr).map(|v|(crate::compositor::encode_srgb(douno_color::Transfer::Bt709.decode(v as f32/65535.))*255.).round()as u8);let p=proof_rgb(x,&c);assert!(y.iter().zip(p).all(|(a,b)|a.abs_diff(b)<=1))}}
 }

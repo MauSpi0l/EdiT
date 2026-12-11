@@ -1,0 +1,129 @@
+// EdiT native Windows HDR presentation sidecar. No browser or codec dependencies.
+// Pipe protocol: READY "OKAY"; each packet = 4-byte magic PQ10 + u32 byte count +
+// u64 editorial frame (LE), then packed R10G10B10A2. ACK "DONE" + frame LE after Present.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+#include <cstdint>
+#include <vector>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <algorithm>
+using Microsoft::WRL::ComPtr;
+static void check(HRESULT hr,const char* stage){if(FAILED(hr))throw std::runtime_error(std::string(stage)+" HRESULT "+std::to_string(static_cast<unsigned long>(hr)));}
+static void require(bool v,const char* msg){if(!v)throw std::runtime_error(msg);}
+static HANDLE in=GetStdHandle(STD_INPUT_HANDLE),out=GetStdHandle(STD_OUTPUT_HANDLE);
+static bool running=true;
+static LRESULT CALLBACK wnd(HWND h,UINT m,WPARAM w,LPARAM l){
+ if(m==WM_CLOSE){DestroyWindow(h);return 0;}
+ if(m==WM_DESTROY){running=false;PostQuitMessage(0);return 0;}
+ return DefWindowProcW(h,m,w,l);
+}
+static void pump(){MSG m;while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){if(m.message==WM_QUIT)running=false;TranslateMessage(&m);DispatchMessageW(&m);}}
+static void send_exact(const void* p,DWORD size){DWORD n=0;require(WriteFile(out,p,size,&n,nullptr)&&n==size,"ack pipe");}
+static void ack(const char* s){send_exact(s,4);}
+static bool read_exact(void* v,DWORD n){
+ auto p=static_cast<unsigned char*>(v);
+ while(n&&running){pump();DWORD avail=0;
+  if(!PeekNamedPipe(in,nullptr,0,nullptr,&avail,nullptr))return false;
+  if(!avail){MsgWaitForMultipleObjects(0,nullptr,FALSE,5,QS_ALLINPUT);continue;}
+  DWORD got=0;if(!ReadFile(in,p,n<avail?n:avail,&got,nullptr)||!got)return false;p+=got;n-=got;
+ }return n==0;
+}
+static void hdr_output(IDXGISwapChain3* swap,IDXGIFactory2* factory){
+ // If Windows reports changed output topology/color state, fail closed; the
+ // host may relaunch, re-negotiate and resume. Never send PQ to an SDR output.
+ require(factory->IsCurrent(),"display configuration changed; reopen HDR monitor");
+ ComPtr<IDXGIOutput> output;check(swap->GetContainingOutput(&output),"GetContainingOutput");
+ ComPtr<IDXGIOutput6> advanced;check(output.As(&advanced),"IDXGIOutput6");
+ DXGI_OUTPUT_DESC1 desc{};check(advanced->GetDesc1(&desc),"GetDesc1");
+ require(desc.ColorSpace==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020&&desc.BitsPerColor>=10,"HDR output not active");
+ UINT support=0;check(swap->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,&support),"CheckColorSpaceSupport");
+ require((support&DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)!=0,"PQ presentation unsupported");
+}
+static bool primary_hdr(){
+ ComPtr<IDXGIFactory1> factory;check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"probe factory");
+ POINT origin{0,0};HMONITOR primary=MonitorFromPoint(origin,MONITOR_DEFAULTTOPRIMARY);
+ for(UINT a=0;;++a){ComPtr<IDXGIAdapter1> adapter;HRESULT hr=factory->EnumAdapters1(a,&adapter);if(hr==DXGI_ERROR_NOT_FOUND)break;check(hr,"probe adapter");
+  for(UINT i=0;;++i){ComPtr<IDXGIOutput> output;hr=adapter->EnumOutputs(i,&output);if(hr==DXGI_ERROR_NOT_FOUND)break;check(hr,"probe output");
+   ComPtr<IDXGIOutput6> advanced;if(FAILED(output.As(&advanced)))continue;DXGI_OUTPUT_DESC1 d{};if(FAILED(advanced->GetDesc1(&d)))continue;
+   if(d.Monitor==primary&&d.AttachedToDesktop)return d.BitsPerColor>=10&&d.ColorSpace==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  }
+ }return false;
+}
+static uint32_t le32(const unsigned char* p){return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
+#include "resident.hpp"
+#include "physical_trace.hpp"
+int main(int argc,char** argv){try{
+ if(argc==2&&std::strcmp(argv[1],"--resident-self-test")==0)return resident_self_test();
+ if(argc==2&&std::strcmp(argv[1],"--probe")==0)return primary_hdr()?0:3;
+ if(argc==2&&std::strcmp(argv[1],"--self-test")==0){const unsigned char b[]={1,2,3,4};return le32(b)==0x04030201u?0:1;}
+ require(argc==3,"usage: edit-hdr-presenter WIDTH HEIGHT");
+ const auto w=std::stoul(argv[1]),h=std::stoul(argv[2]);require(w>=2&&h>=2&&w<=3840&&h<=2160,"geometry");
+ require(GetFileType(in)==FILE_TYPE_PIPE&&GetFileType(out)==FILE_TYPE_PIPE,"private pipes required");
+ WNDCLASSW wc{};wc.lpfnWndProc=wnd;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"EdiTHdrNativeMonitor";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
+ require(RegisterClassW(&wc)!=0,"RegisterClass");
+ int dw=static_cast<int>(w),dh=static_cast<int>(h);const int mw=GetSystemMetrics(SM_CXSCREEN)*3/4,mh=GetSystemMetrics(SM_CYSCREEN)*3/4;
+ const double scale=(std::min)(1.0,(std::min)(double(mw)/dw,double(mh)/dh));dw=int(dw*scale);dh=int(dh*scale);
+ const DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
+ RECT rect{0,0,dw,dh};AdjustWindowRect(&rect,style,FALSE);
+ HWND hwnd=CreateWindowExW(0,wc.lpszClassName,L"EdiT — Native HDR PQ10",style,(GetSystemMetrics(SM_CXSCREEN)-rect.right+rect.left)/2,(GetSystemMetrics(SM_CYSCREEN)-rect.bottom+rect.top)/2,rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,wc.hInstance,nullptr);
+ require(hwnd!=nullptr,"CreateWindow");
+ ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;D3D_FEATURE_LEVEL level;
+ check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device,&level,&context),"D3D11 hardware device");
+ ComPtr<IDXGIDevice> dx;check(device.As(&dx),"IDXGIDevice");ComPtr<IDXGIAdapter> adapter;check(dx->GetAdapter(&adapter),"GetAdapter");
+ ComPtr<IDXGIAdapter1> actual;check(adapter.As(&actual),"adapter identity");DXGI_ADAPTER_DESC1 ad{};check(actual->GetDesc1(&ad),"adapter descriptor");require((ad.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)==0,"software GPU forbidden in native presentation");std::fprintf(stderr,"EdiT hardware adapter vendor=%04x device=%04x LUID=%08x:%08x\n",ad.VendorId,ad.DeviceId,static_cast<unsigned>(ad.AdapterLuid.HighPart),ad.AdapterLuid.LowPart);
+ ComPtr<IDXGIFactory2> factory;check(adapter->GetParent(IID_PPV_ARGS(&factory)),"factory");
+ DXGI_SWAP_CHAIN_DESC1 sd{};sd.Width=static_cast<UINT>(w);sd.Height=static_cast<UINT>(h);sd.Format=DXGI_FORMAT_R10G10B10A2_UNORM;sd.SampleDesc.Count=1;sd.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;sd.BufferCount=2;sd.Scaling=DXGI_SCALING_STRETCH;sd.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;sd.AlphaMode=DXGI_ALPHA_MODE_IGNORE;sd.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+ ComPtr<IDXGISwapChain1> s1;check(factory->CreateSwapChainForHwnd(device.Get(),hwnd,&sd,nullptr,nullptr,&s1),"CreateSwapChainForHwnd");check(factory->MakeWindowAssociation(hwnd,DXGI_MWA_NO_ALT_ENTER),"MakeWindowAssociation");
+ ComPtr<IDXGISwapChain3> swap;check(s1.As(&swap),"IDXGISwapChain3");
+ check(swap->SetMaximumFrameLatency(1),"SetMaximumFrameLatency");
+ HANDLE waitable=swap->GetFrameLatencyWaitableObject();require(waitable!=nullptr,"waitable swapchain");
+ ShowWindow(hwnd,SW_SHOWNOACTIVATE);pump();
+ hdr_output(swap.Get(),factory.Get());check(swap->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),"SetColorSpace1");
+ const DWORD size=static_cast<DWORD>(w*h*4);std::vector<unsigned char> bytes;std::unique_ptr<ResidentGpu> gpu;bool building=false;uint64_t active=0;
+ PhysicalTrace trace;uint64_t dispatches=0;
+ ack("OKAY");
+ while(running){
+  unsigned char header[16];if(!read_exact(header,16))break;
+  const UINT len=le32(header+4);const uint64_t id=le64(header+8);
+  auto is=[&](const char* tag){return std::memcmp(header,tag,4)==0;};
+  auto payload=[&](UINT n){require(len==n,"resident packet length");bytes.resize(n);if(n)require(read_exact(bytes.data(),n),"resident packet truncated");};
+  if(is("GBEG")){
+   require(!building,"nested resident frame");payload(12);
+   if(!gpu)gpu=std::make_unique<ResidentGpu>(device.Get(),context.Get(),UINT(w),UINT(h),resident_slots(UINT(w),UINT(h)));
+   gpu->begin(le32(bytes.data()),id,read_f32(bytes.data()+4),read_f32(bytes.data()+8));building=true;active=id;continue;
+  }
+  if(is("TILE")||is("LAYR")||is("SOLI")||is("TEND")||is("GEND")){
+   require(gpu&&building&&active==id,"resident build identity");
+   if(is("TILE")){payload(16);gpu->begin_tile(le32(bytes.data()),le32(bytes.data()+4),le32(bytes.data()+8),le32(bytes.data()+12));++dispatches;}
+   else if(is("LAYR")){payload(gpu->layer_bytes());gpu->layer(bytes.data(),len);++dispatches;}
+   else if(is("SOLI")){payload(16);float rgba[4];for(UINT i=0;i<4;i++)rgba[i]=read_f32(bytes.data()+4*i);gpu->solid(rgba);++dispatches;}
+   else if(is("TEND")){payload(0);gpu->end_tile();++dispatches;}
+   else{payload(0);gpu->finish();building=false;ack("RDY8");send_exact(header+8,8);}
+   continue;
+  }
+  require(!building,"presentation before frame completion");ID3D11Texture2D* resident=nullptr;
+  if(is("SHOW")){payload(4);require(bool(gpu),"resident surface absent");resident=gpu->texture(le32(bytes.data()),id);}
+  else{require(is("PQ10"),"invalid frame packet");payload(size);}
+  hdr_output(swap.Get(),factory.Get());
+  for(;;){DWORD result=MsgWaitForMultipleObjects(1,&waitable,FALSE,2000,QS_ALLINPUT);if(result==WAIT_OBJECT_0)break;if(result==WAIT_OBJECT_0+1){pump();if(!running)break;continue;}throw std::runtime_error("swapchain wait failed");}
+  if(!running)break;
+  ComPtr<ID3D11Texture2D> buffer;check(swap->GetBuffer(0,IID_PPV_ARGS(&buffer)),"back buffer");
+  if(resident)context->CopyResource(buffer.Get(),resident);else context->UpdateSubresource(buffer.Get(),0,nullptr,bytes.data(),static_cast<UINT>(w*4),0);
+  buffer.Reset();
+  const int64_t before=trace.enabled()?PhysicalTrace::now():0;
+  const HRESULT presented=swap->Present(1,0);
+  const int64_t after=trace.enabled()?PhysicalTrace::now():0;
+  require(presented==S_OK,"Present failed or occluded");
+  trace.record(id,before,after,swap.Get(),ad,resident!=nullptr,dispatches);
+  ack("DONE");send_exact(header+8,8);
+ }
+ CloseHandle(waitable);return 0;
+ }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 2;}}
