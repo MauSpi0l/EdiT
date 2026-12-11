@@ -61,6 +61,8 @@ impl Canvas{
  pub fn new(w:usize,h:usize)->Result<Self>{Self::region(w,h,0,0,w,h)}
  pub(crate) fn region(full_w:usize,full_h:usize,ox:usize,oy:usize,w:usize,h:usize)->Result<Self>{if ox.checked_add(w).is_none_or(|v|v>full_w)||oy.checked_add(h).is_none_or(|v|v>full_h){return Err("region outside canvas".into())}let n=w.checked_mul(h).ok_or("canvas overflow")?;if w==0||h==0{return Err("empty canvas".into())}Ok(Self{w,h,full_w,full_h,ox,oy,pixels:vec![Pixel{rgb:[0.;3],a:1.};n],scratch:vec![Pixel::default();n]})}
  pub(crate) fn reset_region(&mut self,full_w:usize,full_h:usize,ox:usize,oy:usize,w:usize,h:usize){self.full_w=full_w;self.full_h=full_h;self.ox=ox;self.oy=oy;self.w=w;self.h=h;self.pixels.resize(w*h,Pixel::default());self.scratch.resize(w*h,Pixel::default());self.clear();}
+ /// Read-only linear premultiplied pixels for independent compositor qualification.
+ pub fn linear_pixels(&self)->&[Pixel]{&self.pixels}
  pub fn clear(&mut self){self.pixels.fill(Pixel{rgb:[0.;3],a:1.})}
  pub fn layer(&mut self,image:Image<'_>,l:&Layer,frame:u64){self.layer_group(image,l,frame,&[])}
  pub(crate) fn layer_group(&mut self,image:Image<'_>,l:&Layer,frame:u64,group:&[ColorLayer]){self.layer_group_transform(image,l,frame,group,|p|p)}
