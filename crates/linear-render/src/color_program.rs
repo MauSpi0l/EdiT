@@ -26,6 +26,7 @@ fn keys(k:&[KeyValue],frames:u64,lo:i32,hi:i32,scale:f32)->Result<Vec<Key>>{
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(default,deny_unknown_fields)]
 pub struct VisualGrade{
+ #[serde(skip_serializing_if="is_false")]pub auto_origin:bool,
  #[serde(skip_serializing_if="VisualPrimaries::neutral")]pub primaries:VisualPrimaries,
  pub exposure_milli_ev:i32,pub saturation_ppm:u32,pub contrast_ppm:u32,pub vibrance_ppm:i32,
  pub black_lift_ppm:u32,pub shoulder_ppm:u32,pub warm_protection_ppm:u32,
@@ -34,8 +35,9 @@ pub struct VisualGrade{
  pub matrix_ppm:[[i32;3];3],pub selective_curves:[Vec<[i32;2]>;6],
  pub strength_ppm:u32,pub strength_keys:Vec<KeyValue>,pub qualifier:Option<VisualQualifier>,pub region:Option<Region>,pub invert_region:bool
 }
+fn is_false(v:&bool)->bool{!*v}
 impl Default for VisualGrade{fn default()->Self{Self{
- primaries:VisualPrimaries::default(),exposure_milli_ev:0,saturation_ppm:1000000,contrast_ppm:1000000,vibrance_ppm:0,black_lift_ppm:0,shoulder_ppm:0,warm_protection_ppm:0,
+ auto_origin:false,primaries:VisualPrimaries::default(),exposure_milli_ev:0,saturation_ppm:1000000,contrast_ppm:1000000,vibrance_ppm:0,black_lift_ppm:0,shoulder_ppm:0,warm_protection_ppm:0,
  tint_ppm:[[0;3];3],zones_milli_ev:[0;7],master_curve_ppm:vec![],channel_curves_ppm:Default::default(),matrix_ppm:[[1000000,0,0],[0,1000000,0],[0,0,1000000]],selective_curves:Default::default(),strength_ppm:1000000,strength_keys:vec![],qualifier:None,region:None,invert_region:false
 }}}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
