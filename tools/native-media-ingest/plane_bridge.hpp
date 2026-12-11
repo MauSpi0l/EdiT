@@ -1,3 +1,4 @@
+#pragma once
 // Same-device GPU plane bridge. Diagnostic single-source composition only.
 // D3D11 decoder arrays cannot be bound as SRVs. Copy one complete slice,
 // preserving NV12/P010, into a reusable shader-readable texture.
@@ -10,8 +11,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <algorithm>
-static void check(HRESULT hr,const char* stage){ck(hr,stage);}
-static uint32_t le32(const unsigned char* p){return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
 #include "../native-hdr-presenter/resident.hpp"
 static const char* ingest_hlsl=R"HLSL(
 Texture2D<uint> Y:register(t0);
@@ -78,7 +77,6 @@ class PlaneBridge{
  ComPtr<ID3D11Buffer> linear,params,audit,auditRead;
  ComPtr<ID3D11UnorderedAccessView> linearUav,auditUav;
  ComPtr<ID3D11ComputeShader> shader;
- ResidentGpu resident;
  struct Params{UINT x,y,w,h,shift,bits,full,signal;};
  void make_buffer(ComPtr<ID3D11Buffer>& b,UINT size,UINT stride,UINT bind){
   D3D11_BUFFER_DESC d{};d.ByteWidth=size;d.Usage=D3D11_USAGE_DEFAULT;d.BindFlags=bind;
@@ -111,7 +109,7 @@ public:
   ctx->Unmap(staging.Get(),0);require(same,"independent FFmpeg plane mismatch");
  }
  PlaneBridge(ID3D11Device* d,ID3D11DeviceContext* c,UINT width,UINT height,bool ten,UINT sig,bool isFull):
- dev(d),ctx(c),w(width),h(height),signal(sig),full(isFull?1u:0u),shift(ten?6u:0u),bits(ten?10u:8u),resident(d,c,width,height,1){
+ dev(d),ctx(c),w(width),h(height),signal(sig),full(isFull?1u:0u),shift(ten?6u:0u),bits(ten?10u:8u){
   require(sig<=2,"unsupported color signal");
   ComPtr<ID3DBlob> code,errors;
   HRESULT hr=D3DCompile(ingest_hlsl,std::strlen(ingest_hlsl),nullptr,nullptr,nullptr,"cs","cs_5_0",D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_IEEE_STRICTNESS,0,&code,&errors);
@@ -127,7 +125,7 @@ public:
   D3D11_BUFFER_DESC rd{};rd.ByteWidth=32;rd.Usage=D3D11_USAGE_STAGING;rd.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
   ck(dev->CreateBuffer(&rd,nullptr,&auditRead),"audit readback");
  }
- std::array<UINT,8> compose(ID3D11Texture2D* src,UINT sub,uint64_t id){
+ std::array<UINT,8> compose(ResidentGpu& resident,UINT slot,ID3D11Texture2D* src,UINT sub,uint64_t id){
   D3D11_TEXTURE2D_DESC d{};src->GetDesc(&d);
   if(!plane){
    d.ArraySize=1;d.BindFlags=D3D11_BIND_SHADER_RESOURCE;d.MiscFlags=0;
@@ -141,7 +139,7 @@ public:
   ctx->CopySubresourceRegion(plane.Get(),0,0,0,0,src,sub,nullptr);
   UINT initial[]={0,UINT_MAX,0,0,UINT_MAX,0,UINT_MAX,0};
   ctx->UpdateSubresource(audit.Get(),0,nullptr,initial,0,0);
-  resident.begin(0,id);
+  resident.begin(slot,id);
   for(UINT oy=0;oy<h;oy+=512)for(UINT ox=0;ox<w;ox+=512){
    UINT tw=std::min(512u,w-ox),th=std::min(512u,h-oy);
    Params p{ox,oy,tw,th,shift,bits,full,signal};
@@ -156,7 +154,7 @@ public:
    ctx->CSSetShaderResources(0,2,ns);ctx->CSSetUnorderedAccessViews(0,2,nu,nullptr);
    resident.layer_view(linearView.Get());resident.end_tile();
   }
-  resident.finish();(void)resident.texture(0,id);
+  resident.finish();(void)resident.texture(slot,id);
   ck(dev->GetDeviceRemovedReason(),"ingest device status");
   // Diagnostic only: 32 bytes of reduction counters, never full-frame pixels.
   ctx->CopyResource(auditRead.Get(),audit.Get());
