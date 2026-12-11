@@ -35,7 +35,8 @@ pub struct SceneProgram{#[serde(default,skip_serializing_if="std::collections::B
 #[serde(deny_unknown_fields)]
 pub struct DetailControl{pub filter:TonalDetail,pub radius:usize}
 struct PreparedCurve{axis:Axis,coordinates:Coordinates,curve:Curve,strength:f32,region:Option<Mask>,protection:Vec<Protection>}
-pub struct Prepared{gamut:Gamut,luma:[f32;3],primaries:PreparedPrimaries,curves:Vec<PreparedCurve>,surfaces:Vec<(Axis,Axis,Axis,Grid,f32)>,detail:Option<DetailControl>}
+pub(crate) enum GpuPass{Exposure(f32,f32),Curve{data:Vec<[f32;4]>,axis:u32,strength:f32,extra:u32}}
+pub struct Prepared{pub(crate) gpu_passes:Option<Vec<GpuPass>>,gamut:Gamut,luma:[f32;3],primaries:PreparedPrimaries,curves:Vec<PreparedCurve>,surfaces:Vec<(Axis,Axis,Axis,Grid,f32)>,detail:Option<DetailControl>}
 impl SceneProgram{
  pub fn halo(&self)->usize{self.detail.filter(|d|d.filter.amount!=0.).map_or(0,|d|d.radius)}
  pub fn prepare(&self,frame:u64)->Result<Prepared>{self.prepare_gamut(frame,Gamut::Bt709)}
@@ -47,7 +48,7 @@ impl SceneProgram{
    if c.protection.len()>32||c.protection.iter().any(|p|!p.valid())||!(0.0..=1.).contains(&c.strength)||!keys_valid(&c.keys,0.,1.)||c.region.as_ref().is_some_and(|m|!m.validate()){return Err("Invalid scene curve control".into())}
    curves.push(PreparedCurve{axis:c.axis,coordinates:c.coordinates,curve:c.geometry_at(frame)?.prepare()?,strength:animated(&c.keys,frame,c.strength),region:c.region.clone(),protection:c.protection.clone()});
   }
-  let mut surfaces=Vec::new();for s in &self.surfaces{if matches!(s.x_axis,Axis::Rgb)||matches!(s.y_axis,Axis::Rgb)||!(0.0..=1.).contains(&s.strength){return Err("Invalid transfer surface control".into())}surfaces.push((s.x_axis,s.y_axis,s.target,s.grid.prepare()?,s.strength));}Ok(Prepared{gamut,luma:gamut.luma().map(|v|v as f32),primaries:self.primaries.prepare(gamut)?,curves,surfaces,detail:self.detail.filter(|d|d.filter.amount!=0.)})
+  let mut surfaces=Vec::new();for s in &self.surfaces{if matches!(s.x_axis,Axis::Rgb)||matches!(s.y_axis,Axis::Rgb)||!(0.0..=1.).contains(&s.strength){return Err("Invalid transfer surface control".into())}surfaces.push((s.x_axis,s.y_axis,s.target,s.grid.prepare()?,s.strength));}let luma=gamut.luma().map(|v|v as f32);let gpu_passes=self.gpu_plan(&curves,luma);Ok(Prepared{gpu_passes,gamut,luma,primaries:self.primaries.prepare(gamut)?,curves,surfaces,detail:self.detail.filter(|d|d.filter.amount!=0.)})
  }
 }
 impl PreparedCurve{
@@ -126,14 +127,20 @@ impl Canvas{
 /// A narrowly admitted GPU program. Every other operator requires the CPU
 /// reference, never silent substitution by an SDR-clipping kernel.
 impl SceneProgram{
- pub fn gpu_exposure_passes(&self)->Option<Vec<(f32,f32)>>{
+ fn gpu_base_exposures(&self)->Option<Vec<(f32,f32)>>{
   use douno_color::authority::scene::primary::Influence;
-  if self.detail.is_some()||!self.curves.is_empty()||!self.surfaces.is_empty(){return None}
+  if self.detail.is_some()||!self.surfaces.is_empty(){return None}
   let mut out=Vec::new();for c in &self.primaries.controls{
    if c.influence!=Influence::All{return None}
    let [Primary::Exposure{ev}]=c.operations.as_slice()else{return None};let g=2f32.powf(*ev);
    if !g.is_finite()||g<=0.{return None}if g!=1.&&c.strength!=0.{out.push((g,c.strength));}
   }Some(out)
+ }
+ fn gpu_plan(&self,curves:&[PreparedCurve],luma:[f32;3])->Option<Vec<GpuPass>>{
+  let mut passes=self.gpu_base_exposures()?.into_iter().map(|(g,s)|GpuPass::Exposure(g,s)).collect::<Vec<_>>();
+  for c in curves{if c.strength==0.{continue}if !matches!(c.coordinates,Coordinates::Linear)||c.region.is_some()||!c.protection.is_empty(){return None}
+   let (mut data,extra)=c.curve.gpu_pack()?;data.insert(0,[luma[0],luma[1],luma[2],0.]);let axis=match c.axis{Axis::Rgb=>0,Axis::Red=>1,Axis::Green=>2,Axis::Blue=>3,Axis::Luminance=>4};passes.push(GpuPass::Curve{data,axis,strength:c.strength,extra});
+  }Some(passes)
  }
 }
 /// Explicit float RGB camera-log adapter: decode before compositing, preserve

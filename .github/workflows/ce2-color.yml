@@ -26,5 +26,9 @@ jobs:
         run: cargo check --locked -p douno-linear-render --features gpu
       - name: Studio journal compilation
         run: cargo check --locked -p douno-studio --lib
+      - name: Comparison harness syntax and digital self-check
+        run: |
+          python3 tools/craft-media-bridge/ce2_compare.py generate /tmp/ce2-ramp.rgb32f
+          python3 tools/craft-media-bridge/ce2_compare.py compare /tmp/ce2-ramp.rgb32f /tmp/ce2-ramp.rgb32f
       - name: Native Studio script syntax
         run: node --check frontend/luma/studio/native-session/app.js

@@ -192,14 +192,27 @@ pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],sty
  }
 }
 
-fn apply_scene_backend(canvas:&mut Canvas,p:&crate::scene_program::Prepared,style:&Style,backend:&mut Backend,scale:f32)->Result<()>{
- if backend.enabled(){if let Some(passes)=style.scene_program.as_ref().and_then(|p|p.gpu_exposure_passes()){
-  if passes.is_empty(){return Ok(())}
-  // Admission to the FP32 shader is bounded; CPU reference handles exceptional samples.
-  let mut max=0f64;for px in &canvas.pixels{if px.a!=1.||px.rgb.iter().any(|v|!v.is_finite()){return canvas.apply_scene_scaled(p,scale)}for v in px.rgb{max=max.max((v as f64).abs()/scale as f64);}}
-  for (gain,_) in &passes{max*=(*gain as f64).max(1.);if max>1e20{return canvas.apply_scene_scaled(p,scale)}}
-  let result=(||->Result<()>{backend.resident_begin(&canvas.pixels)?;for (gain,strength) in passes{backend.resident_open_exposure(gain,strength)?;}backend.resident_finish(&mut canvas.pixels)})();
-  match result{Ok(())=>return Ok(()),Err(e)=>backend.abandon(e)?}
- }}
+
+fn apply_scene_backend(canvas:&mut Canvas,p:&crate::scene_program::Prepared,_style:&Style,backend:&mut Backend,scale:f32)->Result<()>{
+ use crate::scene_program::GpuPass;
+ if backend.enabled(){
+  if let Some(passes)=&p.gpu_passes{
+   if passes.is_empty(){return Ok(())}
+   let mut max=0f64;let mut supported=true;
+   for px in &canvas.pixels{if px.a!=1.||px.rgb.iter().any(|v|!v.is_finite()){supported=false;break}for v in px.rgb{max=max.max((v as f64).abs()/scale as f64);}}
+   for pass in passes{match pass{
+    GpuPass::Exposure(g,_)=>max*=(*g as f64).max(1.),
+    GpuPass::Curve{data,axis,..}=>{
+     let mut bound=0f64;for pair in data[1..].chunks_exact(2){let b=pair[0];let c=pair[1];let h=(b[1]-b[0])as f64;let edge=(c[1]as f64).abs().max((c[1]as f64+2.*c[2]as f64+3.*c[3]as f64).abs())/h;
+      bound=bound.max(c.iter().map(|v|(*v as f64).abs()).sum::<f64>()).max((b[2]as f64).abs().max((b[3]as f64).abs())+edge*(max+(b[0]as f64).abs().max((b[1]as f64).abs())));
+     }max=if *axis==4{max*2.+bound}else{max.max(bound)};
+    }
+   }if max>1024.{supported=false;break}}
+   if supported{
+    let result=(||->Result<()>{backend.resident_begin(&canvas.pixels)?;for pass in passes{match pass{GpuPass::Exposure(g,s)=>backend.resident_open_exposure(*g,*s)?,GpuPass::Curve{data,axis,strength,extra}=>backend.resident_open_curve(data,*axis,*strength,scale,*extra)?}}backend.resident_finish(&mut canvas.pixels)})();
+    match result{Ok(())=>return Ok(()),Err(e)=>backend.abandon(e)?}
+   }else if backend.strict(){return Err("CE2 curve/exposure tile exceeds strict GPU admission".into())}
+  }else if backend.strict(){return Err("CE2 program requires CPU reference".into())}
+ }
  canvas.apply_scene_scaled(p,scale)
 }
