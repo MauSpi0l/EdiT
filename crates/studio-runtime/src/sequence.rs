@@ -447,7 +447,7 @@ pub fn chromium_hdr(journal:&Path,q:&chromium_layers::Request,exe:&Path,out:&Pat
 /// sequence adapter and Filmcraft scopes; no synthetic replacement of the frame.
 /// Isolate verified original media; omit editorial masks, composite, titles and
 /// grades on purpose. Samples are from the clip range, not an unrelated shot.
-fn color_samples(p:&Prepared,doc:&migration::Document,id:&str,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String)>{
+fn color_samples(p:&Prepared,doc:&migration::Document,id:&str,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{
  let(index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).enumerate().find(|(_,i)|i.id==id).ok_or("Unknown color clip")?;
  let Source::Media(sha)=&item.source else{return Err(err("Color analysis requires media"))};
  let clip=p.timeline.tracks.iter().flat_map(|t|&t.clips).find(|c|c.id==index as u64+1).ok_or("Missing color source")?.clone();
@@ -463,7 +463,7 @@ fn color_samples(p:&Prepared,doc:&migration::Document,id:&str,r:&Runner)->Result
   if raw.is_empty()||raw.len()%6!=0||raw.len()>240000{return Err(err("Color sample geometry"))}
   frames.push(raw.chunks_exact(6).map(|p|std::array::from_fn(|k|table[u16::from_le_bytes([p[k*2],p[k*2+1]])as usize])).collect());
  }
- engine.verify_sources()?;Ok((frames,positions,sha.clone()))
+ engine.verify_sources()?;Ok((frames,positions,sha.clone(),[engine.width as usize,engine.height as usize]))
 }
 pub(crate) fn color_advise(j:&Path,rev:u64,digest:&str,id:&str,reference:Option<&str>,strength:u32,protect_hue:Option<u32>,r:&Runner)->Result<Value>{
  let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale color analysis"))}
@@ -471,11 +471,40 @@ pub(crate) fn color_advise(j:&Path,rev:u64,digest:&str,id:&str,reference:Option<
  let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown color clip")?;
  if item.locked{return Err(err("Locked color clip"))}
  let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Analysis revision changed"))}
- let(frames,positions,sha)=color_samples(&p,&doc,id,r)?;
- let reference_stats=if let Some(id)=reference{let(f,_,_)=color_samples(&p,&doc,id,r)?;Some(linear::auto_color::diagnose(&f)?)}else{None};
+ let(frames,positions,sha,_)=color_samples(&p,&doc,id,r)?;
+ let reference_stats=if let Some(id)=reference{let(f,_,_,_)=color_samples(&p,&doc,id,r)?;Some(linear::auto_color::diagnose(&f)?)}else{None};
  let advice=linear::auto_color::propose(&frames,reference_stats.as_ref(),strength,protect_hue)?;
  let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Analysis dependencies changed"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"sample_frames_local":positions,"reference":reference,"reference_diagnosis":reference_stats,"advice":advice,"scope":"original isolated SDR source; five bounded sampled frames, static clip correction; not full temporal or semantic certification"}))
+}
+
+/// Isolated sample proof, not the composite or calibrated display.
+fn sample_still(samples:&[[f32;3]],dims:[usize;2])->Result<String>{
+ use std::fmt::Write;
+ if dims[0]*dims[1]!=samples.len()||dims.iter().any(|&x|x==0||x>192){return Err(err("Still geometry"))}
+ let header=format!("P6\n{} {}\n255\n",dims[0],dims[1]);let mut out=String::new();
+ for b in header.bytes(){write!(&mut out,"{b:02x}")?}
+ for x in samples{for v in x{write!(&mut out,"{:02x}",(linear::compositor::encode_srgb(*v)*255.).round()as u8)?}}
+ Ok(out)
+}
+pub(crate) fn creative_propose(j:&Path,rev:u64,digest:&str,id:&str,base:&linear::color_program::Program,recipe:&linear::creative_color::Recipe,r:&Runner)->Result<Value>{
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale creative request"))}
+ let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown clip")?;if item.locked{return Err(err("Locked clip"))}
+ let(_,n)=span(item)?;recipe.validate()?;base.compile(n)?;
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Creative revision changed"))}
+ let(samples,positions,sha,[w,h])=color_samples(&p,&doc,id,r)?;
+ let proposal=linear::creative_color::propose(recipe,base,n,&positions,&samples,w,h)?;
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Creative dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"proposal":proposal,"sample_frames_local":positions,"scope":"isolated source clip graph samples, not whole composition"}))
+}
+pub(crate) fn color_compare_sources(j:&Path,rev:u64,digest:&str,a:&str,b:&str,r:&Runner)->Result<Value>{
+ if a==b{return Err(err("Choose different source clips"))}
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale comparison"))}
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Comparison revision changed"))}
+ let read=|id:&str|->Result<Value>{let(f,pos,sha,dims)=color_samples(&p,&doc,id,r)?;let i=f.len()/2;Ok(json!({"id":id,"source_sha256":sha,"frame_local":pos[i],"ppm_hex":sample_still(&f[i],dims)?,"diagnosis":linear::auto_color::diagnose(&f)?}))};
+ let left=read(a)?;let right=read(b)?;
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Comparison dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"left":left,"right":right,"scope":"independent ungraded source midpoint samples; not time-synchronized"}))
 }
 
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
