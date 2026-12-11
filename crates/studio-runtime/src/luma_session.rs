@@ -77,7 +77,7 @@ fn composition_inspect(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Value>{
 }
 fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache)->Result<(Vec<u8>,&'static str,bool)>{
  let value=match req{
- Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v},
+ Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v["av_scheduler"]=audio.policy();v},
  Rpc::Preview{request}=>serde_json::to_value(commands::preview(j,&request)?)?,
  Rpc::PreviewImpact{request}=>serde_json::to_value(commands::preview_impact(j,&request)?)?,
  Rpc::Commit{request}=>{let receipt=commands::commit(j,request)?;audio.clear();serde_json::to_value(receipt)?},
