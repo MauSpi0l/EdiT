@@ -195,3 +195,4 @@ pub mod color_program;
 pub mod auto_color;
 pub mod creative_color;
 pub mod spatial_color;
+pub mod color_calibration;
