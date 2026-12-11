@@ -1,0 +1,60 @@
+name: Professional Color Intelligence R4
+on:
+  push:
+    branches: ['feature/professional-color-r4']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: professional-color-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  capture:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-color -p douno-linear-render --lib
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib
+      - run: cargo +1.85.0 build --locked -p douno-studio
+      - if: runner.os == 'Linux'
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          python3 -m pip install playwright
+          python3 -m playwright install --with-deps chromium
+          export CHROMIUM="$(python3 -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
+          export EDIT_CHROMIUM_TEST_NO_SANDBOX=1
+          python3 tools/craft-media-bridge/chromium_layers_bench.py target/debug/douno-studio "$RUNNER_TEMP/chromium-r2" "$CHROMIUM"
+          python3 tools/craft-media-bridge/heterogeneous_hdr_bench.py target/debug/douno-studio "$RUNNER_TEMP/heterogeneous" "$CHROMIUM"
+          python3 tools/craft-media-bridge/professional_color_bench.py target/debug/douno-studio "$RUNNER_TEMP/pro-color"
+          python3 tools/craft-media-bridge/authority_bench.py target/debug/douno-studio "$RUNNER_TEMP/authority"
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $env:Path += ";C:\ProgramData\chocolatey\bin" }
+          python -m pip install playwright
+          python -m playwright install chromium
+          $browser = python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()'
+          python tools/craft-media-bridge/chromium_layers_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "chromium-r2") $browser
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/craft-media-bridge/heterogeneous_hdr_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "heterogeneous") $browser
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/craft-media-bridge/professional_color_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "pro-color")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/craft-media-bridge/authority_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "authority")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: professional-color-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/chromium-r2/chromium-report.json
+            ${{ runner.temp }}/chromium-r2/capture-a/manifest.json
+            ${{ runner.temp }}/authority/authority-report.json
+            ${{ runner.temp }}/heterogeneous/heterogeneous-report.json
+            ${{ runner.temp }}/pro-color/professional-color-report.json
