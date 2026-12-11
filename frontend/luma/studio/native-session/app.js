@@ -522,6 +522,14 @@ function insertAutoGrade(p,grade){
  next.nodes=next.nodes.map(n=>{if(n.op==='mix')return {...n,a:n.a+1,b:n.b+1};return {...n,input:n.input+1}});
  next.nodes.unshift({op:'visual',input:0,grade:g});next.output++;return next
 }
+function protectedHue(hex){
+ if(!/^#[0-9a-f]{6}$/i.test(hex))throw Error('Color inválido');
+ const rgb=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255).map(v=>v<=0.04045?v/12.92:Math.pow((v+0.055)/1.055,2.4));
+ const hi=Math.max(...rgb),lo=Math.min(...rgb),d=hi-lo;if(d<1e-6)return null;
+ const h=hi===rgb[0]?(rgb[1]-rgb[2])/d:hi===rgb[1]?2+(rgb[2]-rgb[0])/d:4+(rgb[0]-rgb[1])/d;
+ return Math.round((h*60+360)%360)%360
+}
+$('gradeProtectColor').oninput=()=>{invalidate();$('gradeAdvice').textContent='';const h=protectedHue($('gradeProtectColor').value);if(h===null){$('gradeProtect').checked=false;say('Elige un color cromático; un gris no tiene tono definido');return}$('gradeProtectHue').value=h;$('gradeProtect').checked=true};
 for(const id of ['gradeReference','gradeAutoStrength','gradeProtect','gradeProtectHue'])$(id).oninput=()=>{invalidate();$('gradeAdvice').textContent=''};
 $('gradeAuto').onclick=()=>work(async()=>{
  if(!colorBound())await loadColor();if(!colorBound())throw Error('No hay clip SDR editable');
