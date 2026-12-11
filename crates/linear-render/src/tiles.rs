@@ -109,6 +109,7 @@ impl NativeLayer{
  }
 }
 pub trait HdrSurfaceSink{
+ fn begin_native_frame(&mut self,_active:&[u64])->Result<()>{Ok(())}
  /// Default sink keeps exact existing CPU layer semantics.
  fn prepare_native(&mut self,_source:&NativeCandidate<'_>,_layer:&NativeLayer)->Result<bool>{Ok(false)}
  fn native_layer(&mut self,_layer:&NativeLayer)->Result<()>{Err("native layer not supported by sink".into())}
