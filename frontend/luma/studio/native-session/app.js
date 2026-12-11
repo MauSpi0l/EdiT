@@ -230,11 +230,13 @@ async function playHdrAsync(){
     let i=-1;while(i+1<b.n&&sampleAt(b.start+i+1)-sampleAt(b.start)<=elapsed)i++;
     if(i>=0&&i>shown){
      const at=b.start+i;dropped+=i-shown-1;shown=i;
-     await call('hdr_async_show',{frame:at});
+     const deadline=b.anchor+(sampleAt(at+1)-sampleAt(b.start))/48000;
+     const ttl_ms=Math.max(1,Math.min(100,Math.ceil((deadline-ctx.currentTime)*1000)));
+     await call('hdr_async_show',{frame:at,ttl_ms});
      await waitStatus(s=>s.present_ready===at,120000);
      const receipt=await call('hdr_async_take_show',{frame:at});
      if(receipt.frame!==at)throw Error('Identidad de presentación HDR inválida');
-     if(!alive())break;presented++;setMonitorFrame(at);
+     if(!alive())break;if(receipt.skipped){dropped++;continue}presented++;setMonitorFrame(at);
      if(firstPaint===null)firstPaint=performance.now();
      maxAckLatenessMs=Math.max(maxAckLatenessMs,(ctx.currentTime-b.anchor-(sampleAt(at)-sampleAt(b.start))/48000)*1000);
      say('HDR A/V · '+at+' · saltos '+dropped+' · pausas '+stalls);
