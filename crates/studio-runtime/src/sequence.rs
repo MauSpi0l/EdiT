@@ -275,6 +275,11 @@ pub(crate) fn prepare_preview(journal:&Path, revision:u64, document_hash:&str)->
  Ok((p.timeline,p.style,p.original.assume_sdr))
 }
 
+pub(crate) fn prepare_hdr_monitor(journal:&Path,revision:u64,document_hash:&str)->Result<(core::Project,Style,bool)>{
+ let p=prepare_mode(journal,&Runner::default(),Some(&linear::hdr_delivery::Settings::default()))?;
+ if p.status.revision!=revision||p.status.document_sha256!=document_hash{return Err(err("Journal changed; reload HDR monitor"))}
+ Ok((p.timeline,p.style,false))
+}
 pub fn proof_hdr(journal:&Path,frame:u64,out:&Path,r:&Runner,cfg:&linear::hdr_delivery::Settings)->Result<Value>{
  let p=prepare_mode(journal,r,Some(cfg))?;if out.exists()||frame>=p.frames{return Err(err("New proof and valid frame required"))}
  let mut e=linear::Engine::new_hdr(&p.timeline,&p.style,linear::budget_default(),cfg)?;
