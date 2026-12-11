@@ -114,13 +114,13 @@ impl<'a> Engine<'a>{
  pub fn enable_adaptive_d3d11(&mut self,strict:bool,cancel:&dyn Fn()->bool)->Result<()>{
   if self.tile_size.is_some()||self.hdr.is_some()||self.proxy_side.is_some()||self.opens!=0||self.craft.is_some()||self.sources.values().any(|s|!s.allow_seek){return Err("adaptive D3D11 requires a fresh original fast preview".into())}
   if !self.hardware_admission.is_empty(){return Err("hardware admission already configured".into())}
-  let mut admitted=0usize;
+  let mut admitted=0usize;let mut attempted=0usize;
   for (id,s) in &mut self.sources{
    if cancel(){return Err("hardware admission cancelled".into())}
    let eligible=(s.hardware_eligible||s.hevc_eligible)&&s.original_geometry_within_hardware_budget();
    let mut a=if !eligible{douno_media_io::gpu_decode::Admission::skipped(id,"ineligible_source")}
-    else if admitted>=2{douno_media_io::gpu_decode::Admission::skipped(id,"source_limit")}
-    else{douno_media_io::gpu_decode::qualify(&s.path,&s.hash,id,s.w as u32,s.h as u32,s.index.pts.len().min(3),cancel)?};
+    else if admitted>=2||attempted>=2{douno_media_io::gpu_decode::Admission::skipped(id,"source_limit")}
+    else{attempted+=1;douno_media_io::gpu_decode::qualify(&s.path,&s.hash,id,s.w as u32,s.h as u32,s.index.pts.len().min(3),cancel)?};
    // Auto only selects hardware when the paired initial sample is faster. Strict
    // admits quality-qualified hardware for explicit diagnostics, even if slower.
    if a.quality_pass&&(strict||a.hardware_us.zip(a.cpu_us).is_some_and(|(g,c)|g<c)){s.d3d11=true;a.selected=true;a.reason="admitted".into();admitted+=1;}
@@ -134,6 +134,7 @@ impl<'a> Engine<'a>{
  /// Explicit experimental SDR monitor only, never proof, HDR, proxy or tiled export.
  pub fn enable_craft_timeline_preview(&mut self)->Result<()>{if self.tile_size.is_some()||self.hdr.is_some()||self.proxy_side.is_some()||self.opens!=0||self.sources.values().any(|s|!s.allow_seek){return Err("Craft timeline requires fresh original fast-preview engine".into())}if self.craft.is_some(){return Err("Craft preview already configured".into())}let pool=craft_timeline::Pool::new(self.budget.saturating_sub(self.peak))?;self.peak=self.peak.checked_add(pool.reserved()).ok_or("Craft budget overflow")?;self.craft=Some(pool);Ok(())}
  pub fn craft_preview_frames(&self)->u64{self.craft_frames}
+ pub fn hardware_admissions(&self)->&[douno_media_io::gpu_decode::Admission]{&self.hardware_admission}
  pub fn media_providers(&self)->Vec<&'static str>{self.sources.values().map(|s|s.provider.label()).collect::<BTreeSet<_>>().into_iter().collect()}
  pub fn verify_sources(&self)->Result<()> {for s in self.sources.values(){if douno_media_io::hash(&s.path)?!=s.hash{return Err("source changed during processing".into())}}Ok(())}
  pub fn audio_aligned(&self,id:&str)->Option<bool>{self.sources.get(id).map(|s|s.audio_aligned)}
