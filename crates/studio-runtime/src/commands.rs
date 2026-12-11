@@ -27,6 +27,7 @@ pub enum Edit {
     RemoveMedia { id: String },
     SetProjectivePlacement { id:String, source_sha256:String, source_start:i64, reference_id:String, reference_sha256:String, reference_start:i64, track_id:u64, evidence_sha256:String, quad:douno_linear_render::projective_placement::TemporalQuad },
     SetTemporalMask { id:String, source_sha256:String, source_start:i64, track_id:u64, association:String, evidence_sha256:String, mask:douno_linear_render::raster_mask::TemporalMask },
+    SetFilmFinish { finish:super::timeline_color::FilmFinish },
     SetTimelineColor { adjustment:super::timeline_color::Adjustment },
     RemoveTimelineColor { id:String },
     SetColorProgram { id:String, source_sha256:String, program:douno_linear_render::color_program::Program },
@@ -114,7 +115,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     // Reject any move that changes exact source-sample duration at fractional rates.
     // A future resampling/retime command must handle that explicitly.
     d.sequence.validate()?;
-    super::timeline_color::read(&d)?;
+    super::timeline_color::read(&d)?;super::timeline_color::film(&d)?;
     for fx in d.effects.values().filter(|e|e.domain=="projective_placement_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;projective_binding(&d,&op)?;}
     if &d == document { return Err(err("No change")); }
     Ok(d)
@@ -151,6 +152,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256)||item.source_range.start.ticks!=*source_start||*track_id==0||douno_linear_render::tracking_adaptive_masks::association_profile(association).is_none()||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|v|v.is_ascii_hexdigit())||!mask.valid()||mask.frames.len() as i64!=item.timeline.end_exclusive.ticks-item.timeline.start.ticks{return Err(err("Invalid temporal mask, source range or evidence"))}
                 let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx&&x!=&format!("motion:{id}")&&x!=&format!("color:{id}")){return Err(err("Unsupported existing effects"))}let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"temporal_mask_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}
             }
+            Edit::SetFilmFinish{finish}=>super::timeline_color::set_film(d,finish)?,
             Edit::SetTimelineColor{adjustment}=>super::timeline_color::set(d,adjustment)?,
             Edit::RemoveTimelineColor{id}=>super::timeline_color::remove(d,id)?,
             Edit::SetColorProgram{id,source_sha256,program}=>{
