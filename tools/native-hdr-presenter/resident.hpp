@@ -136,6 +136,7 @@ public:
   for(;;){HRESULT hr=ctx->GetData(fence.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);if(hr==S_OK)break;check(hr,"resident fence");require(std::chrono::steady_clock::now()<deadline,"resident fence timeout");Sleep(1);}
   slots[slot].frame=frame;slots[slot].valid=true;building=false;
  }
+ void invalidate_all(){require(!building&&!tile,"cannot invalidate active resident frame");for(auto& s:slots)s.valid=false;}
  ID3D11Texture2D* texture(UINT i,uint64_t id){require(!building&&i<slots.size()&&slots[i].valid&&slots[i].frame==id,"resident frame identity mismatch");return slots[i].tex.Get();}
 };
 static uint64_t le64(const unsigned char* p){return uint64_t(le32(p))|(uint64_t(le32(p+4))<<32);}
@@ -177,5 +178,6 @@ static int resident_self_test(){
  ctx->Unmap(read.Get(),0);require(delta<=1,"WARP saturated parity");
  bool evicted=false;try{gpu.texture(0,17);}catch(...){evicted=true;}require(evicted,"evicted identity accepted");
  bool stale=false;try{gpu.texture(0,19);}catch(...){stale=true;}require(stale,"stale frame accepted");
+ gpu.invalidate_all();bool cleared=false;try{gpu.texture(0,21);}catch(...){cleared=true;}require(cleared,"invalidated slot accepted");
  std::printf("{\"scope\":\"WARP software only\",\"max_pq10_code_delta\":%u,\"resident_slots\":2}\n",delta);return 0;
 }
