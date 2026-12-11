@@ -11,7 +11,7 @@ fn request(args:&[&std::ffi::OsStr],max:usize,cancel:&dyn Fn()->bool)->Result<(V
  if cancel(){return Err("Craft request cancelled".into())}
  run_bounded(Command::new(binary()?).args(args),max,cancel)
 }
-pub(crate) fn run_bounded(cmd:&mut Command,max:usize,cancel:&dyn Fn()->bool)->Result<(Vec<u8>,u64)>{
+pub fn run_bounded(cmd:&mut Command,max:usize,cancel:&dyn Fn()->bool)->Result<(Vec<u8>,u64)>{
  if cancel(){return Err("media request cancelled".into())}
  let began=Instant::now();let mut child=cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
  let Some(stdout)=child.stdout.take()else{let _=child.kill();let _=child.wait();return Err("missing stdout".into())};
