@@ -658,5 +658,32 @@ $('creativeCompare').onclick=()=>work(async()=>{
  const a=v.left.diagnosis,b=v.right.diagnosis,delta=Math.log2(Math.max(.001,b.p50)/Math.max(.001,a.p50));$('creativeMatchReport').textContent='Diferencia mediana: '+delta.toFixed(2)+' EV\nP05–P95 izquierda: '+a.p05.toFixed(3)+'–'+a.p95.toFixed(3)+'\nP05–P95 derecha: '+b.p05.toFixed(3)+'–'+b.p95.toFixed(3)+'\nNeutros candidatos: '+(100*a.neutral_fraction).toFixed(1)+'% / '+(100*b.neutral_fraction).toFixed(1)+'%\nMuestras originales independientes; no representan coincidencia de puntos físicos.';
 });
 
+
+$('creativeBatch').onclick=()=>work(async()=>{
+ const items=(state?.tracks||[]).filter(t=>t.role==='video').flatMap(t=>t.items).filter(i=>selection.has(i.id));
+ if(items.length<2||items.length>8||items.length!==selection.size||items.some(i=>i.locked))throw Error('Selecciona con Shift de 2 a 8 clips de vídeo desbloqueados');
+ const recipe=readRecipe(),stamp=state.status;invalidate();const epoch=formEpoch,ops=[],report=[];
+ const check=()=>{if(epoch!==formEpoch||state.status.revision!==stamp.revision||state.status.document_sha256!==stamp.document_sha256)throw Error('Selección o revisión cambió')};
+ for(const [index,item]of items.entries()){
+  say('Evaluando look '+(index+1)+'/'+items.length);
+  const read=await rpc({method:'color_read',revision:stamp.revision,document_sha256:stamp.document_sha256,id:item.id});check();
+  if(read.id!==item.id||read.source_sha256!==item.source_id||read.revision!==stamp.revision||read.document_sha256!==stamp.document_sha256)throw Error('Identidad de clip cambió');
+  const base=read.program||blankProgram();if(base.domain!=='sdr')throw Error('El lote contiene una corrección HDR');
+  const v=await rpc({method:'creative_propose',revision:stamp.revision,document_sha256:stamp.document_sha256,id:item.id,base,recipe});check();
+  if(v.id!==item.id||v.source_sha256!==item.source_id||v.revision!==stamp.revision||v.document_sha256!==stamp.document_sha256)throw Error('Propuesta obsoleta');
+  if(!v.proposal.accepted)throw Error('Lote detenido: '+item.name+' sin intensidad segura. Ningún clip modificado.');
+  ops.push({op:'set_color_program',id:item.id,source_sha256:item.source_id,program:v.proposal.program});report.push(item.name+' · '+(v.proposal.cap_ppm/10000)+'% relativo · '+v.sample_frames_local.length+' muestras')
+ }
+ const head=items.find(i=>i.start<=integer('frame')&&integer('frame')<i.end)||items[0],frame=Math.max(head.start,Math.min(head.end-1,integer('frame')));
+ const request=req({action:'edit',ops}),v=await rpc({method:'color_preview',request,frame,visual:true});check();
+ if(v.revision!==stamp.revision||v.document_sha256!==stamp.document_sha256||v.frame!==frame)throw Error('Prueba de lote obsoleta');
+ const before=decodeColorProof(v.before_ppm_hex),after=decodeColorProof(v.after_ppm_hex),impact=await rpc({method:'preview_impact',request});check();
+ if(impact.receipt.document_sha256!==v.proposed_document_sha256)throw Error('Propuesta de lote cambió');
+ colorProof={before,after,scopes:{before:v.before,after:v.after}};colorSide='after';$('gradeCompare').hidden=false;drawColorProof();
+ prepared=request;preparedImpact=impact;$('receipt').textContent=JSON.stringify(impact,null,2);$('commit').disabled=false;$('cancelEdit').disabled=false;drawImpact(impact);
+ $('creativeReport').textContent='Lote completo pendiente de confirmar · '+ops.length+' clips\n'+report.join('\n')+'\nA/B compuesto del frame '+frame+'; los demás clips tienen evaluación por muestras, no una prueba de composición completa.';
+ say('Look de grupo validado; confirmar aplica una sola edición reversible')
+});
+
 $('close').onclick=()=>work(async()=>{await rpc({method:'close'});closed=true;say('Sesión cerrada');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)});
 if(!/^[0-9a-f]{64}$/i.test(token)){say('Abre el enlace de sesión impreso por el motor Rust.');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)}else work(refresh);
