@@ -68,11 +68,12 @@ impl HdrSurfaceSink for Pipe{
    if !lease.uses_share_denial(){return Ok(false)}
    let tmp=Temp::new(&env::temp_dir())?;let plan=tmp.0.join("index.txt");
    let mut f=io::BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&plan)?);
-   writeln!(f,"R13I1 {} {} {} 0",c.signal,u8::from(c.full),ticks.len())?;
+   writeln!(f,"R13I2 {} {} {} {}",c.signal,u8::from(c.full),ticks.len(),c.chroma)?;
    for(i,t)in ticks.iter().enumerate(){writeln!(f,"{} {} {}",i,u8::from(c.index.key_ordinals.binary_search(&i).is_ok()),t)?}
    f.flush()?;f.get_ref().sync_all()?;drop(f);
    let i=n.slots.len();let p=native_open_packet(i as u32,c.bits,&c.path.canonicalize()?,&plan.canonicalize()?)?;
    self.packet(b"NSET",&p)?;self.out.flush()?;response(&mut self.input,b"NACK",Some(self.frame))?;
+   self.native.as_mut().unwrap().command_bytes+=16+p.len()as u64;
    self.native.as_mut().unwrap().slots.push(NativeSlot{clip_id:c.clip_id,sha:c.sha.into(),bits:c.bits,lease,_plan:tmp});i
   };
   let pts=native_ticks(c.index,*c.index.pts.get(layer.ordinal).ok_or("native ordinal")?).ok_or("native timestamp")?;
