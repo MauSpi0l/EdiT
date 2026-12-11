@@ -93,22 +93,29 @@ fn encode_mode(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,d
     let (w,h)=(timeline.profile.width,timeline.profile.height);
     let mut engine=if let Some(cfg)=hdr{linear::Engine::new_hdr(timeline,style,linear::budget_default(),cfg)?}else{linear::Engine::new_tiled(timeline,style,None,linear::budget_default(),assume_sdr)?};
     if engine.end!=frames{return Err(err("Timeline and delivery duration differ"))}
-    let filter=if hdr.is_some(){"format=gbrp16le,zscale=pin=2020:tin=smpte2084:min=gbr:rin=full:p=2020:t=smpte2084:m=2020_ncl:r=limited,format=yuv420p10le,setparams=range=limited:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc".to_string()}else{"scale=in_range=pc:out_color_matrix=bt709:out_range=tv:flags=accurate_rnd,format=yuv420p".to_string()};
+    encode_rgb48(timeline,frames,dir,r,if hdr.is_some(){Some(linear::hdr_pipeline::DeliveryTarget::Pq)}else{None},|f,rgb|engine.frame_bytes(f,false,rgb,&||r.cancel.load(Ordering::Relaxed)))?;
+    engine.verify_sources()?;Ok(())
+}
+/// Shared persistent encoder for legacy SDR, native PQ, and heterogeneous
+/// 10-bit delivery. Closure must supply exact RGB48 frame bytes.
+pub(crate) fn encode_rgb48(timeline:&core::Project,frames:u64,dir:&Path,r:&Runner,target:Option<linear::hdr_pipeline::DeliveryTarget>,mut frame:impl FnMut(u64,&mut Vec<u8>)->Result<()>)->Result<()>{
+    use linear::hdr_pipeline::DeliveryTarget;
+    let(w,h)=(timeline.profile.width,timeline.profile.height);
+    let filter=if let Some(target)=target{
+      let (p,t,m)=match target{DeliveryTarget::Sdr=>("709","709","709"),DeliveryTarget::Pq=>("2020","smpte2084","2020_ncl"),DeliveryTarget::Hlg=>("2020","arib-std-b67","2020_ncl")};
+      let (prim,tr,mat)=target.tags();format!("format=gbrp16le,zscale=pin={p}:tin={t}:min=gbr:rin=full:p={p}:t={t}:m={m}:r=limited,format=yuv420p10le,setparams=range=limited:color_primaries={prim}:color_trc={tr}:colorspace={mat}")
+    }else{"scale=in_range=pc:out_color_matrix=bt709:out_range=tv:flags=accurate_rnd,format=yuv420p".to_string()};
     let log=dir.join("native-encoder.log");
     let mut cmd=Command::new(env::var("DOUNO_FFMPEG").unwrap_or_else(|_|"ffmpeg".into()));
     cmd.current_dir(dir).args(["-hide_banner","-nostdin","-loglevel","error","-n","-filter_threads","1","-f","rawvideo","-pixel_format","rgb48le","-video_size",&format!("{w}x{h}"),"-framerate",&format!("{}/{}",timeline.profile.fps.num,timeline.profile.fps.den),"-i","pipe:0","-an","-vf",&filter]);
-    if hdr.is_some(){cmd.args(["-c:v","libx265","-preset","fast","-crf","16","-threads","2","-x265-params","pools=2:frame-threads=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:log-level=error","-pix_fmt","yuv420p10le","-color_primaries","bt2020","-color_trc","smpte2084","-colorspace","bt2020nc","-color_range","tv","-tag:v","hvc1","-movflags","+faststart+write_colr"]);}else{cmd.args(["-c:v","libx264","-preset","veryfast","-crf","18","-threads","2","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv"]);}
+    if let Some(target)=target{let(p,t,m)=target.tags();let params=format!("pools=2:frame-threads=1:colorprim={p}:transfer={t}:colormatrix={m}:range=limited:log-level=error");cmd.args(["-c:v","libx265","-preset","fast","-crf","16","-threads","2","-x265-params",&params,"-pix_fmt","yuv420p10le","-color_primaries",p,"-color_trc",t,"-colorspace",m,"-color_range","tv","-tag:v","hvc1","-movflags","+faststart+write_colr"]);}else{cmd.args(["-c:v","libx264","-preset","veryfast","-crf","18","-threads","2","-pix_fmt","yuv420p","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv"]);}
     cmd.arg("video.mp4").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(File::create(&log)?);
     #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
-    let mut child=Encoder(Some(cmd.spawn()?));
-    let mut pipe=child.0.as_mut().unwrap().stdin.take().ok_or_else(||err("Encoder stdin unavailable"))?;
-    let mut rgb=Vec::new();
-    for f in 0..frames{r.check()?;engine.frame_bytes(f,false,&mut rgb,&||r.cancel.load(Ordering::Relaxed))?;pipe.write_all(&rgb)?;}
-    drop(pipe);let status=loop{r.check()?;if let Some(s)=child.0.as_mut().unwrap().try_wait()?{break s}std::thread::sleep(Duration::from_millis(25));};
-    child.0.take();
-    if !status.success(){return Err(err(format!("Native encoding failed: {}",fs::read_to_string(log).unwrap_or_default())))}
-    engine.verify_sources()?;
-    Ok(())
+    let mut child=Encoder(Some(cmd.spawn()?));let mut pipe=child.0.as_mut().unwrap().stdin.take().ok_or_else(||err("Encoder stdin unavailable"))?;
+    let mut rgb=Vec::new();let bytes=w as usize*h as usize*6;
+    for f in 0..frames{r.check()?;frame(f,&mut rgb)?;if rgb.len()!=bytes{return Err(err("Invalid encoder frame length"))}pipe.write_all(&rgb)?;}
+    drop(pipe);let status=loop{r.check()?;if let Some(s)=child.0.as_mut().unwrap().try_wait()?{break s}std::thread::sleep(Duration::from_millis(25));};child.0.take();
+    if !status.success(){return Err(err(format!("Native encoding failed: {}",fs::read_to_string(log).unwrap_or_default())))}Ok(())
 }
 
 /// Apply the existing adaptive master to editable per-shot sidecars. No duplicate LUT/grade.

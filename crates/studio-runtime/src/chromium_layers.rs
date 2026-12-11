@@ -155,3 +155,28 @@ pub(crate) fn anchors(q:&Request,d:&migration::Document)->Result<Vec<(usize,usiz
  validate(q,d)?;let tracks:Vec<_>=d.sequence.tracks.iter().filter(|t|t.role==Role::Video).map(|t|t.id.as_str()).collect();
  let mut out=vec![];for(i,b)in q.bands.iter().enumerate(){let n=match b.after_video_track.as_deref(){None=>0,Some(t)=>tracks.iter().position(|v|*v==t).ok_or("Unknown video track")?+1};out.push((n,i));}out.sort_unstable();Ok(out)
 }
+
+/// Reusable in-memory window provider for sequential delivery. A static scene
+/// is captured exactly once, then reused without browser starts or disk reads.
+/// Dynamic scenes use bounded windows (no persistent browser process claim).
+pub(crate) struct DeliveryWindows<'a>{q:&'a Request,exe:PathBuf,binary_sha:String,total:u64,window_size:u64,static_scene:bool,cached:Option<Window>,pub starts:u64,pub hits:u64,pub peak_bytes:usize}
+impl<'a> DeliveryWindows<'a>{
+ pub fn new(q:&'a Request,d:&migration::Document,exe:&Path)->Result<Self>{
+  let bytes=validate(q,d)?;let total:u64=d.sequence.frames.try_into()?;
+  let exe=fs::canonicalize(exe)?;if !exe.is_file(){return Err(err("Local Chromium executable required"))}
+  let binary_sha=hash(&exe)?;
+  let static_scene=q.bands.iter().all(|b|b.graphics.iter().all(|g|g.start==0&&g.end==total&&g.keys.len()==1));
+  Ok(Self{q,exe,binary_sha,total,window_size:(MAX_PACKET/bytes).min(av_scheduler::Plan::detect().max_batch as usize).max(1)as u64,static_scene,cached:None,starts:0,hits:0,peak_bytes:0})
+ }
+ pub fn frame(&mut self,f:u64,r:&Runner)->Result<&[Vec<u8>]>{
+  if f>=self.total{return Err(err("Delivery frame out of range"))}
+  let f=if self.static_scene{0}else{f};
+  if self.cached.as_ref().is_some_and(|w|w.start<=f&&f<w.end){self.hits+=1;}else{
+   self.cached=None;let start=if self.static_scene{0}else{f/self.window_size*self.window_size};let end=if self.static_scene{1}else{(start+self.window_size).min(self.total)};
+   let w=window(&self.exe,self.q,start,end,r)?;self.starts+=1;self.peak_bytes=self.peak_bytes.max(w.bytes);self.cached=Some(w);
+  }
+  let w=self.cached.as_ref().unwrap();let b=self.q.bands.len();let i=(f-w.start)as usize*b;Ok(&w.frames[i..i+b])
+ }
+ pub fn verify(&self)->Result<()> {if hash(&self.exe)?!=self.binary_sha{return Err(err("Chromium identity changed"))}Ok(())}
+ pub fn receipt(&self)->Value{json!({"chromium_sha256":self.binary_sha,"static_scene":self.static_scene,"browser_starts":self.starts,"window_hits":self.hits,"peak_cached_rgba_bytes":self.peak_bytes,"window_frames":self.window_size,"persistent_browser":false})}
+}
