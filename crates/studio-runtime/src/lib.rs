@@ -15,6 +15,7 @@ pub mod timeline_plan;
 pub mod timeline_tracking;
 pub mod editorial_correlation;
 pub mod timeline_scopes;
+pub mod timeline_color;
 mod filmcraft_xml;
 pub mod timeline_interchange;
 pub mod automation;
