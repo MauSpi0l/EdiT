@@ -205,13 +205,21 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 let end=start_frame.checked_add(*frames).ok_or("Timeline overflow")?;
                 let duration=frames.checked_mul(1600).ok_or("Source span overflow")?;
                 let source_end=source_start.checked_add(duration).ok_or("Source span overflow")?;
-                if end>d.sequence.frames||a.available_samples.is_none_or(|n|source_end>n){return Err(err("Media insertion outside verified bounds"))}
+                if end>54000||a.available_samples.is_none_or(|n|source_end>n){return Err(err("Media insertion outside verified bounds"))}
                 let v=d.sequence.tracks.iter().position(|t|t.role==Role::Video&&t.id==*video_track).ok_or("Unknown video track")?;
                 let audio=if let Some(track)=dialogue_track{if !a.audio{return Err(err("Asset has no audio"))}Some(d.sequence.tracks.iter().position(|t|t.role==Role::Dialogue&&t.id==*track).ok_or("Unknown dialogue track")?)}else{None};
                 let mut used=d.sequence.tracks.iter().flat_map(|t|&t.items);
                 if used.any(|x|x.id==*id||x.id==format!("a:{id}")||x.linked_group.as_deref()==Some(format!("insert:{id}").as_str())){return Err(err("Duplicate item identity"))}
                 let range=|a:i64,b:i64,rate:douno_core::time::Rate|->Result<douno_core::time::TimeRange>{Ok(douno_core::time::TimeRange::new_timeline(douno_core::time::RationalTime::new(a,rate)?,douno_core::time::RationalTime::new(b,rate)?)?)};
                 let item=douno_core::project_v2::Item{id:id.clone(),source:Source::Media(asset.clone()),timeline:range(*start_frame,end,d.sequence.profile.fps)?,source_range:range(*source_start,source_end,douno_core::time::Rate::AUDIO_48K)?,linked_group:audio.map(|_|format!("insert:{id}")),locked:false,effects:vec![]};
+                if end>d.sequence.frames{
+                    let old=d.sequence.frames;let samples=d.sequence.profile.checked_samples_at(end.try_into()?)?;
+                    for track in &mut d.sequence.tracks{if track.role==Role::Music{for music in &mut track.items{
+                        if music.locked||music.timeline.start.ticks!=0||music.timeline.end_exclusive.ticks!=old||!matches!(&music.source,Source::Loop(_)){return Err(err("Extending sequence requires an unlocked full-span music loop"))}
+                        music.timeline.end_exclusive.ticks=end;music.source_range.end_exclusive.ticks=samples;
+                    }}}
+                    d.sequence.frames=end;d.sequence.samples=samples;
+                }
                 d.sequence.tracks[v].items.push(item.clone());
                 if let Some(t)=audio{let mut a=item;a.id=format!("a:{id}");d.sequence.tracks[t].items.push(a);}
             }
