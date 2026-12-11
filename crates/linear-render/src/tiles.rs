@@ -198,6 +198,7 @@ pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],sty
 }
 
 
+pub(crate) fn apply_interactive_scene(canvas:&mut Canvas,p:&crate::scene_program::Prepared,backend:&mut Backend)->Result<()>{apply_scene_backend(canvas,p,&Style::default(),backend,1.)}
 fn apply_scene_backend(canvas:&mut Canvas,p:&crate::scene_program::Prepared,_style:&Style,backend:&mut Backend,scale:f32)->Result<()>{
  use crate::scene_program::GpuPass;
  if backend.enabled(){
@@ -206,6 +207,7 @@ fn apply_scene_backend(canvas:&mut Canvas,p:&crate::scene_program::Prepared,_sty
    let mut max=0f64;let mut supported=true;
    for px in &canvas.pixels{if px.a!=1.||px.rgb.iter().any(|v|!v.is_finite()){supported=false;break}for v in px.rgb{max=max.max((v as f64).abs()/scale as f64);}}
    for pass in passes{match pass{
+    GpuPass::Affine{data}=>{let mut bound=0f64;for row in &data[..3]{bound=bound.max(row[..3].iter().map(|v|(*v as f64).abs()).sum::<f64>()*max+(row[3]as f64).abs());}max=max.max(bound);},
     GpuPass::Exposure(g,_)=>max*=(*g as f64).max(1.),
     GpuPass::Curve{data,axis,..}=>{
      let mut bound=0f64;for pair in data[1..].chunks_exact(2){let b=pair[0];let c=pair[1];let h=(b[1]-b[0])as f64;let edge=(c[1]as f64).abs().max((c[1]as f64+2.*c[2]as f64+3.*c[3]as f64).abs())/h;
@@ -214,7 +216,7 @@ fn apply_scene_backend(canvas:&mut Canvas,p:&crate::scene_program::Prepared,_sty
     }
    }if max>1024.{supported=false;break}}
    if supported{
-    let result=(||->Result<()>{backend.resident_begin(&canvas.pixels)?;for pass in passes{match pass{GpuPass::Exposure(g,s)=>backend.resident_open_exposure(*g,*s)?,GpuPass::Curve{data,axis,strength,extra}=>backend.resident_open_curve(data,*axis,*strength,scale,*extra)?}}backend.resident_finish(&mut canvas.pixels)})();
+    let result=(||->Result<()>{backend.resident_begin(&canvas.pixels)?;for pass in passes{match pass{GpuPass::Affine{data}=>backend.resident_affine(data,scale,[canvas.w as u32,canvas.ox as u32,canvas.oy as u32,canvas.full_w as u32,canvas.full_h as u32])?,GpuPass::Exposure(g,s)=>backend.resident_open_exposure(*g,*s)?,GpuPass::Curve{data,axis,strength,extra}=>backend.resident_open_curve(data,*axis,*strength,scale,*extra)?}}backend.resident_finish(&mut canvas.pixels)})();
     match result{Ok(())=>return Ok(()),Err(e)=>backend.abandon(e)?}
    }else if backend.strict(){return Err("CE2 curve/exposure tile exceeds strict GPU admission".into())}
   }else if backend.strict(){return Err("CE2 program requires CPU reference".into())}

@@ -898,3 +898,39 @@ pub(crate) fn scene_constraints(j:&Path,rev:u64,digest:&str,program:linear::scen
  engine.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Constraint evidence changed"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"proposal":proposal,"c6_executed":c6,"fixed_camera_temporal":fixed_camera,"scope":"disjoint native video frames, 16x16 grid, declared region/color; fixed screen coordinates only if selected; no physical measurement or dense tracking"}))
 }
+
+/// Interactive preview is intentionally advisory, with verified source on
+/// cache fill and full source verification on authoritative proof/commit.
+pub(crate) fn scene_interactive(j:&Path,rev:u64,digest:&str,frame:u64,side:u32,program:linear::scene_program::SceneProgram,gpu:bool,cache:&mut linear::interactive_color::Cache,r:&Runner)->Result<Vec<u8>>{
+ let start=std::time::Instant::now();if ![192,384,768].contains(&side)||!program.camera_sources.is_empty()||!program.raw_sources.is_empty(){return Err(err("Interactive SDR preview only; use native HDR proof for camera sources"))}
+ let status=commands::status(j)?;if status.revision!=rev||status.document_sha256!=digest{cache.clear();return Err(err("Interactive preview stale"))}
+ let k=linear::interactive_color::Key{revision:rev,document:digest.into(),frame,side,source_contract:"verified on fill; authoritative proof revalidates sources; pre-motion SDR".into()};
+ let hit=cache.matches(&k);if !hit{
+  let p=prepare_mode_scene(j,r,None,Some(Some(Default::default())))?;if p.status.revision!=rev||p.status.document_sha256!=digest||frame>=p.frames{return Err(err("Interactive frame outside verified revision"))}
+  let mut style=p.style.clone();style.motion=Default::default();style.render.provider=linear::tiles::Provider::Cpu;style.validate()?;
+  let mut engine=linear::Engine::new(&p.timeline,&style,Some(side),linear::budget_default(),p.original.assume_sdr)?;
+  let c=engine.frame(frame,&||r.check().is_err())?;let mut canvas=linear::compositor::Canvas::new(c.w,c.h)?;canvas.copy_linear_from(c)?;engine.verify_sources()?;cache.install(k.clone(),canvas)?;
+ }
+ let source_us=start.elapsed().as_micros()as u64;let result=cache.render(&k,&program,gpu)?;
+ let status=commands::status(j)?;if status.revision!=rev||status.document_sha256!=digest{cache.clear();return Err(err("Interactive preview changed revision"))}
+ let meta=serde_json::to_vec(&json!({"revision":rev,"document_sha256":digest,"frame":frame,"source_cache_hit":hit,"source_us":source_us,"total_us":start.elapsed().as_micros()as u64,"preview":result,"scope":"advisory cached SDR pre-motion; not export or HDR; reverify media in final proof"}))?;
+ let n=result.width.checked_mul(result.height).and_then(|v|v.checked_mul(3)).ok_or("Interactive geometry overflow")?;if result.before.len()!=n||result.after.len()!=n||meta.len()>65536{return Err(err("Interactive response geometry"))}
+ let mut out=Vec::with_capacity(8+meta.len()+n*2);out.extend(b"SCV1");out.extend((meta.len()as u32).to_le_bytes());out.extend(meta);out.extend(result.before);out.extend(result.after);Ok(out)
+}
+
+/// Reuse existing forward/backward consensus in composed video coordinates.
+/// Abort on ambiguity or scene cuts; do not extrapolate protection.
+pub(crate) fn scene_track(j:&Path,rev:u64,digest:&str,start:u64,end:u64,seed:[f32;2],r:&Runner)->Result<Value>{
+ if end<start||end-start>60||seed.iter().any(|v|!(0.0..=1.).contains(v)){return Err(err("Track window or seed invalid"))}
+ let p=prepare_mode_scene(j,r,None,Some(Some(Default::default())))?;if p.status.revision!=rev||p.status.document_sha256!=digest||end>=p.frames{return Err(err("Stale track request"))}
+ let mut style=p.style.clone();style.motion=Default::default();style.render.provider=linear::tiles::Provider::Cpu;style.validate()?;
+ let mut e=linear::Engine::new(&p.timeline,&style,Some(192),linear::budget_default(),p.original.assume_sdr)?;
+ let mut prev=vec![];let mut keys=vec![];let mut hits=vec![];let(mut x,mut y)=(0,0);let mut stopped=None;
+ for frame in start..=end{r.check()?;let c=e.frame(frame,&||r.check().is_err())?;let(w,h)=(c.w,c.h);if w<24||h<24{return Err(err("Track preview too small"))}let mut rgb=vec![];c.rgb8_display(&mut rgb);let gray=rgb.chunks_exact(3).map(|p|((p[0]as u32*54+p[1]as u32*183+p[2]as u32*19)/256)as u8).collect::<Vec<_>>();
+  if prev.is_empty(){x=(seed[0]*w as f32)as usize;y=(seed[1]*h as f32)as usize;if x<5||y<5||x>=w-5||y>=h-5{return Err(err("Track seed too close to boundary"))}}
+  else{let hit=linear::tracking::consensus(&prev,&gray,w,h,x,y,4,12)?;hits.push(json!({"frame":frame,"score":hit.score,"margin":hit.margin,"accepted":hit.accepted}));if !hit.accepted{stopped=Some(frame);break}(x,y)=(hit.x,hit.y);}
+  keys.push(json!({"frame":frame,"center":[(x as f32+0.5)/w as f32,(y as f32+0.5)/h as f32]}));prev=gray;
+ }
+ e.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest{return Err(err("Track evidence changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"keys":keys,"hits":hits,"complete":stopped.is_none(),"stopped_at":stopped,"scope":"composed SDR translation; no correction outside verified key interval"}))
+}

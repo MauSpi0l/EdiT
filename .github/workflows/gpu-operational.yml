@@ -1,7 +1,7 @@
 name: Strict compute execution PR-007
 on:
   push:
-    branches: ['feature/pr007-gpu','feature/pr008-hdr','feature/ce2-production-closure','feature/ce2-intelligent-constraints']
+    branches: ['feature/pr007-gpu','feature/pr008-hdr','feature/ce2-production-closure','feature/ce2-intelligent-constraints','feature/ce2-interactive-gpu-studio']
     paths: ['crates/linear-render/**','.github/workflows/gpu-operational.yml']
   workflow_dispatch:
 permissions:
@@ -19,8 +19,10 @@ jobs:
         run: |
           rustup toolchain install 1.85.0 --profile minimal
           rustup override set 1.85.0
-          sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers libvulkan1 vulkan-tools
+          if ! test -f /usr/share/vulkan/icd.d/lvp_icd.json && ! find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit | grep -q .; then
+            sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
+            sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- install -y mesa-vulkan-drivers libvulkan1 vulkan-tools
+          fi
           mkdir -p /tmp/douno-xdg
           chmod 700 /tmp/douno-xdg
           echo XDG_RUNTIME_DIR=/tmp/douno-xdg >> "$GITHUB_ENV"

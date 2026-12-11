@@ -13,9 +13,24 @@ fn open_curve(x:f32)->f32 {
  let i=min(low,n-1u);let b=src[1u+2u*i];let c=src[2u+2u*i];let t=(x-b.x)/(b.y-b.x);
  return ((c.w*t+c.z)*t+c.y)*t+c.x;
 }
+fn ramp(v:f32)->f32{let t=clamp(v,0.,1.);return t*t*(3.-2.*t);}
+fn affine_grade(b:vec4<f32>,uv:vec2<f32>)->vec4<f32>{
+ let scale=src[8].y;let x=b.rgb/scale;let l=dot(x,src[3].rgb);let inf=src[4];var w=src[3].w;let ev=log2(max(l,1e-30))-log2(0.18);
+ if(inf.x==1.){w*=ramp((ev-inf.y+inf.w)/inf.w)*ramp((inf.z+inf.w-ev)/inf.w);}
+ if(inf.x==2.){w*=1.-ramp((ev-inf.y+inf.w)/inf.w);}
+ if(inf.x==3.){w*=ramp((ev-inf.y)/inf.w);}
+ let r=src[5];if(r.z>=0.){let d=min(min(uv.x-r.x,r.x+r.z-uv.x),min(uv.y-r.y,r.y+r.w-uv.y));w*=ramp(d/0.02);}
+ let k=src[6];if(k.z>=0.){let d=max(max(k.xy-uv,uv-k.xy-k.zw),vec2<f32>(0.));w*=ramp(length(d)/0.02);}
+ let c=src[7];if(c.w>=0.){w*=ramp((length(x-c.rgb)-c.w)/0.02);}
+ if(src[8].x>0.){w*=ramp((0.5-l)/0.1);}
+ if(w==0.){return b;}
+ let q=vec4<f32>(x,1.);let y=vec3<f32>(dot(src[0],q),dot(src[1],q),dot(src[2],q));
+ return vec4<f32>((x*(1.-w)+y*w)*scale,b.a);
+}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
  let i=id.x; if(i>=p.count){return;} let b=dst[i];
+ if(p.mode==10u){let uv=vec2<f32>((f32(p.ox+i%p.width)+0.5)/f32(p.full_w),(f32(p.oy+i/p.width)+0.5)/f32(p.full_h));result[i]=affine_grade(b,uv);return;}
  if(p.mode==9u){
   let scale=bitcast<f32>(p.full_w);let amount=bitcast<f32>(p.oy);let x=b.rgb/scale;var y=x;
   switch p.ox {

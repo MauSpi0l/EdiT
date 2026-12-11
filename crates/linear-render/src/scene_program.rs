@@ -39,7 +39,7 @@ pub struct ConstraintLayer{pub primaries:PrimaryStack,pub goal:Option<crate::col
 pub struct DetailControl{pub filter:TonalDetail,pub radius:usize}
 struct PreparedCurve{axis:Axis,coordinates:Coordinates,curve:Curve,strength:f32,region:Option<Mask>,protection:Vec<Protection>}
 #[derive(Clone,Debug)]
-pub enum GpuPass{Exposure(f32,f32),Curve{data:Vec<[f32;4]>,axis:u32,strength:f32,extra:u32}}
+pub enum GpuPass{Affine{data:[[f32;4];9]},Exposure(f32,f32),Curve{data:Vec<[f32;4]>,axis:u32,strength:f32,extra:u32}}
 pub struct Prepared{constraint_layers:Vec<(PreparedPrimaries,Option<crate::color_constraints::Goal>)>,pub(crate) gpu_passes:Option<Vec<GpuPass>>,gamut:Gamut,luma:[f32;3],primaries:PreparedPrimaries,curves:Vec<PreparedCurve>,surfaces:Vec<(Axis,Axis,Axis,Grid,f32)>,detail:Option<DetailControl>}
 impl SceneProgram{
  pub fn halo(&self)->usize{self.detail.filter(|d|d.filter.amount!=0.).map_or(0,|d|d.radius)}
@@ -52,7 +52,7 @@ impl SceneProgram{
    if c.protection.len()>32||c.protection.iter().any(|p|!p.valid())||!(0.0..=1.).contains(&c.strength)||!keys_valid(&c.keys,0.,1.)||c.region.as_ref().is_some_and(|m|!m.validate()){return Err("Invalid scene curve control".into())}
    curves.push(PreparedCurve{axis:c.axis,coordinates:c.coordinates,curve:c.geometry_at(frame)?.prepare()?,strength:animated(&c.keys,frame,c.strength),region:c.region.clone(),protection:c.protection.clone()});
   }
-  let mut surfaces=Vec::new();for s in &self.surfaces{if matches!(s.x_axis,Axis::Rgb)||matches!(s.y_axis,Axis::Rgb)||!(0.0..=1.).contains(&s.strength){return Err("Invalid transfer surface control".into())}surfaces.push((s.x_axis,s.y_axis,s.target,s.grid.prepare()?,s.strength));}let luma=gamut.luma().map(|v|v as f32);let gpu_passes=self.gpu_plan(&curves,luma);if self.constraint_layers.len()>8{return Err("Constraint layer budget".into())}let mut constraint_layers=vec![];for l in &self.constraint_layers{if let Some(g)=&l.goal{g.validate()?;}constraint_layers.push((l.primaries.prepare(gamut)?,l.goal.clone()));}Ok(Prepared{constraint_layers,gpu_passes,gamut,luma,primaries:self.primaries.prepare(gamut)?,curves,surfaces,detail:self.detail.filter(|d|d.filter.amount!=0.)})
+  let mut surfaces=Vec::new();for s in &self.surfaces{if matches!(s.x_axis,Axis::Rgb)||matches!(s.y_axis,Axis::Rgb)||!(0.0..=1.).contains(&s.strength){return Err("Invalid transfer surface control".into())}surfaces.push((s.x_axis,s.y_axis,s.target,s.grid.prepare()?,s.strength));}let luma=gamut.luma().map(|v|v as f32);let gpu_passes=self.gpu_plan(&curves,luma,gamut,frame);if self.constraint_layers.len()>8{return Err("Constraint layer budget".into())}let mut constraint_layers=vec![];for l in &self.constraint_layers{if let Some(g)=&l.goal{g.validate()?;}if let Some(g)=&l.goal{if let Some(g)=g.at(frame){constraint_layers.push((l.primaries.prepare(gamut)?,Some(g)));}}else{constraint_layers.push((l.primaries.prepare(gamut)?,None));}}Ok(Prepared{constraint_layers,gpu_passes,gamut,luma,primaries:self.primaries.prepare(gamut)?,curves,surfaces,detail:self.detail.filter(|d|d.filter.amount!=0.)})
  }
 }
 impl PreparedCurve{
@@ -133,20 +133,13 @@ impl Canvas{
 /// A narrowly admitted GPU program. Every other operator requires the CPU
 /// reference, never silent substitution by an SDR-clipping kernel.
 impl SceneProgram{
- fn gpu_base_exposures(&self)->Option<Vec<(f32,f32)>>{
-  use douno_color::authority::scene::primary::Influence;
-  if self.detail.is_some()||!self.surfaces.is_empty()||!self.constraint_layers.is_empty(){return None}
-  let mut out=Vec::new();for c in &self.primaries.controls{
-   if c.influence!=Influence::All{return None}
-   let [Primary::Exposure{ev}]=c.operations.as_slice()else{return None};let g=2f32.powf(*ev);
-   if !(-16.0..=16.).contains(ev)||!g.is_finite()||g<=0.{return None}if g!=1.&&c.strength!=0.{out.push((g,c.strength));}
-  }Some(out)
- }
- fn gpu_plan(&self,curves:&[PreparedCurve],luma:[f32;3])->Option<Vec<GpuPass>>{
-  let mut passes=self.gpu_base_exposures()?.into_iter().map(|(g,s)|GpuPass::Exposure(g,s)).collect::<Vec<_>>();
+ fn gpu_plan(&self,curves:&[PreparedCurve],luma:[f32;3],gamut:Gamut,frame:u64)->Option<Vec<GpuPass>>{
+  if self.detail.is_some()||!self.surfaces.is_empty(){return None}
+  let mut passes=Vec::new();for c in &self.primaries.controls{if let Some(pass)=affine_pass(c,None,luma,gamut)?{passes.push(pass);}}
+
   for c in curves{if c.strength==0.{continue}if !matches!(c.coordinates,Coordinates::Linear)||c.region.is_some()||!c.protection.is_empty(){return None}
    let (mut data,extra)=c.curve.gpu_pack()?;data.insert(0,[luma[0],luma[1],luma[2],0.]);let axis=match c.axis{Axis::Rgb=>0,Axis::Red=>1,Axis::Green=>2,Axis::Blue=>3,Axis::Luminance=>4};passes.push(GpuPass::Curve{data,axis,strength:c.strength,extra});
-  }Some(passes)
+  }for l in &self.constraint_layers{let [c]=l.primaries.controls.as_slice()else{return None};if c.strength!=1.{return None}let goal=match &l.goal{Some(g)=>{let Some(g)=g.at(frame)else{continue};Some(g)},None=>None};if let Some(pass)=affine_pass(c,goal.as_ref(),luma,gamut)?{passes.push(pass);}}Some(passes)
  }
 }
 /// Explicit float RGB camera-log adapter: decode before compositing, preserve
@@ -203,3 +196,29 @@ impl SceneProgram{pub fn audit_neutral_709(&self,frame:u64,lo:f32,hi:f32,count:u
 
 pub fn working_hdr_gamut()->Gamut{Gamut::Bt2020}
 pub fn working_sdr_gamut()->Gamut{Gamut::Bt709}
+
+impl Canvas{pub fn copy_linear_from(&mut self,other:&Canvas)->Result<()>{if self.w!=other.w||self.h!=other.h{return Err("Preview geometry mismatch".into())}self.pixels.copy_from_slice(&other.pixels);Ok(())}}
+
+/// Affine GPU subset: compile the same public operators, with a single
+/// influence/mix evaluated against the unmodified sample. No approximation
+/// of nonlinear controls, no folding across a nonlinear boundary.
+fn affine_pass(c:&douno_color::authority::scene::primary::Control,goal:Option<&crate::color_constraints::Goal>,l:[f32;3],gamut:Gamut)->Option<Option<GpuPass>>{
+ use douno_color::authority::scene::{primary::{Influence,Axis as A,adaptation_matrix},GradeCoordinates};
+ if c.strength==0.{return Some(None)}let [op]=c.operations.as_slice()else{return None};
+ let mut m=[[1f32,0.,0.,0.],[0.,1.,0.,0.],[0.,0.,1.,0.]];
+ match op{
+  Primary::Exposure{ev}=>{if !(-16.0..=16.).contains(ev){return None}if *ev==0.{return Some(None)}if goal.is_none()&&c.influence==Influence::All{return Some(Some(GpuPass::Exposure(2f32.powf(*ev),c.strength)))}for i in 0..3{m[i][i]=2f32.powf(*ev);}},
+  Primary::Wheel{ev,tint}=>{if !(-16.0..=16.).contains(ev){return None}if *ev==0.&&*tint==[0.;3]{return Some(None)}let n=(0..3).map(|i|tint[i]*l[i]).sum::<f32>();for i in 0..3{m[i][i]=2f32.powf(*ev);m[i][3]=tint[i]-n;}},
+  Primary::WhiteBalance{source,target,method}=>{let mat=adaptation_matrix(gamut,*source,*target,*method).ok()?;for i in 0..3{for j in 0..3{m[i][j]=mat[i][j]as f32;}}},
+  Primary::Contrast{pivot,slope,toe,shoulder,axis} if *toe==0.&&*shoulder==0.=>{if *slope==1.{return Some(None)}for i in 0..3{m[i][3]=*pivot*(1.-*slope);match axis{A::Channels=>m[i][i]=*slope,A::Luminance=>for j in 0..3{m[i][j]+=(*slope-1.)*l[j]}}}},
+  Primary::Lggo{lift,gamma,gain,offset,coordinates:GradeCoordinates::Linear} if *lift==[0.;3]&&*gamma==[1.;3]=>{for i in 0..3{m[i][i]=gain[i];m[i][3]=offset[i];}},
+  _=>return None
+ }
+ if m.iter().flatten().any(|v|!v.is_finite()||v.abs()>1024.){return None}
+ if m==[[1.,0.,0.,0.],[0.,1.,0.,0.],[0.,0.,1.,0.]]{return Some(None)}
+ let inf=match c.influence{Influence::All=>[0.,0.,0.,1.],Influence::Window{low,high,feather}=>[1.,low,high,feather],Influence::Shadows{end,feather}=>[2.,end,0.,feather],Influence::Highlights{start,feather}=>[3.,start,0.,feather]};
+ if inf.iter().any(|v|!v.is_finite()||v.abs()>1024.)||inf[3]<1e-4{return None}
+ let rect=|r:Option<crate::color_constraints::Region>|r.map_or([0.,0.,-1.,-1.],|r|[r.x,r.y,r.w,r.h]);
+ let region=rect(goal.and_then(|g|g.region));let protect=rect(goal.and_then(|g|g.protected_region));let color=goal.and_then(|g|g.protected_color.map(|c|[c[0],c[1],c[2],g.color_radius])).unwrap_or([0.,0.,0.,-1.]);
+ Some(Some(GpuPass::Affine{data:[m[0],m[1],m[2],[l[0],l[1],l[2],c.strength],inf,region,protect,color,[if goal.is_some_and(|g|g.protect_highlights){1.}else{0.},1.,0.,0.]]}))
+}
