@@ -11,6 +11,12 @@ fn helper()->Option<PathBuf>{
  p.is_file().then_some(p)
 }
 pub(crate) fn available()->bool{helper().is_some()}
+pub(crate) fn primary_hdr_candidate()->bool{
+ let Some(exe)=helper()else{return false};let mut cmd=Command::new(exe);cmd.arg("--probe").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+ #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
+ let Ok(mut child)=cmd.spawn()else{return false};let deadline=Instant::now()+Duration::from_secs(3);
+ loop{match child.try_wait(){Ok(Some(s))=>return s.success(),Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(20)),_=>{let _=child.kill();let _=child.wait();return false}}}
+}
 fn ack(input:&mut impl Read,expected:&[u8;4])->Result<()>{
  let mut b=[0;4];input.read_exact(&mut b)?;if &b!=expected{return Err(err("Native HDR presenter protocol mismatch"))}Ok(())
 }
