@@ -228,3 +228,34 @@ fn raster_and_contours_render_and_undo(){
  for rev in 3..6{f.request(rev,&format!("undo-{rev}"),Action::Undo).unwrap();}
  assert_eq!(f.status().document_sha256,initial.document_sha256);
 }
+
+#[test] fn multitrack_visual_and_audio_proof(){
+ use douno_core::project_v2::Source;
+ use douno_studio::{sequence,sequence_audio,Runner};
+ let f=Fixture::new();let j=f.journal();let source=f.0.join("original-proof.json");commands::snapshot(&j,&source).unwrap();
+ let doc:migration::Document=serde_json::from_slice(&fs::read(source).unwrap()).unwrap();
+ let blue=doc.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==BLUE).unwrap();
+ let Source::Media(asset)=&blue.source else{panic!("media")};
+ let before=f.0.join("before.ppm");sequence::proof(&j,20,96,&before,&Runner::default()).unwrap();
+ f.request(0,"insert-blue",Action::Edit{ops:vec![
+  Edit::AddVideoTrack{id:"V2".into()},Edit::AddDialogueTrack{id:"A3".into()},
+  Edit::InsertMedia{id:"overlay-blue".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:Some("A3".into()),start_frame:10,frames:30,source_start:blue.source_range.start.ticks}
+ ]}).unwrap();
+ let top=f.0.join("top.ppm");sequence::proof(&j,20,96,&top,&Runner::default()).unwrap();
+ assert_ne!(fs::read(&before).unwrap(),fs::read(&top).unwrap(),"top layer must change rendered pixels");
+ f.request(1,"lower",Action::Edit{ops:vec![Edit::ReorderVideoTrack{id:"V2".into(),position:0}]}).unwrap();
+ let lower=f.0.join("lower.ppm");sequence::proof(&j,20,96,&lower,&Runner::default()).unwrap();
+ assert_eq!(fs::read(&before).unwrap(),fs::read(&lower).unwrap(),"lower layer covered by original opaque clip");
+ let cache=f.0.join("mix-cache");fs::create_dir(&cache).unwrap();
+ let mut mix=sequence_audio::Mix::default();mix.raw_dialogue=true;
+ mix.tracks.insert("A3".into(),sequence_audio::TrackMix{solo:true,..Default::default()});
+ let pcm=f.0.join("solo.raw");sequence_audio::render(&j,&pcm,&cache,16000,16000,&mix,&Runner::default(),128).unwrap();
+ let bytes=fs::read(pcm).unwrap();assert_eq!(bytes.len(),16000*8);
+ assert!(bytes.chunks_exact(4).any(|b|f32::from_le_bytes(b.try_into().unwrap()).abs()>0.001),"routed audio must be audible");
+ let out=f.0.join("multi.mp4");let blocks=f.0.join("blocks");
+ fs::create_dir_all(&blocks).unwrap();
+ assert!(sequence::render(&j,&out,&cache,&Runner::default(),128).is_err(),"legacy path must not overwrite overlapping audio");
+ let result=sequence::render_mixed(&j,&out,&cache,&Runner::default(),128,&mix,&blocks,32).unwrap();
+ assert_eq!(result["video_tracks"],2);assert_eq!(result["dialogue_tracks"],2);
+ assert_eq!(result["samples_per_channel"],360*1600);assert!(out.is_file());
+}
