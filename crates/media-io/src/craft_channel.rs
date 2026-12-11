@@ -11,6 +11,11 @@ fn request(args:&[&std::ffi::OsStr],max:usize,cancel:&dyn Fn()->bool)->Result<(V
  if cancel(){return Err("Craft request cancelled".into())}
  run_bounded(Command::new(binary()?).args(args),max,cancel)
 }
+/// Typed process exit, so callers can distinguish a documented retryable
+/// provider error from timeout, cancellation, parse or integrity failures.
+#[derive(Debug)]pub struct MediaChildExit{pub code:Option<i32>}
+impl std::fmt::Display for MediaChildExit{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"media provider failed with exit code {:?}",self.code)}}
+impl std::error::Error for MediaChildExit{}
 pub fn run_bounded(cmd:&mut Command,max:usize,cancel:&dyn Fn()->bool)->Result<(Vec<u8>,u64)>{
  if cancel(){return Err("media request cancelled".into())}
  let began=Instant::now();let mut child=cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
@@ -22,7 +27,7 @@ pub fn run_bounded(cmd:&mut Command,max:usize,cancel:&dyn Fn()->bool)->Result<(V
   match rx.recv_timeout(Duration::from_millis(20)){
    Ok(Ok(data)) if data.len()<=max=>{
     loop{if cancel()||began.elapsed()>Duration::from_secs(30){let _=child.kill();let _=child.wait();break}
-     match child.try_wait(){Ok(Some(status))=>{let _=reader.join();return if status.success(){Ok((data,began.elapsed().as_micros().min(u64::MAX as u128)as u64))}else{Err("Craft provider failed".into())}},Ok(None)=>thread::sleep(Duration::from_millis(5)),Err(_)=>{let _=child.kill();let _=child.wait();break}}
+     match child.try_wait(){Ok(Some(status))=>{let _=reader.join();return if status.success(){Ok((data,began.elapsed().as_micros().min(u64::MAX as u128)as u64))}else{Err(Box::new(MediaChildExit{code:status.code()}))}},Ok(None)=>thread::sleep(Duration::from_millis(5)),Err(_)=>{let _=child.kill();let _=child.wait();break}}
     }break Err("Craft process failed to exit within deadline".into())
    },
    Ok(_)|Err(mpsc::RecvTimeoutError::Disconnected)=>{let _=child.kill();let _=child.wait();break Err("Craft output malformed or exceeds budget".into())},
