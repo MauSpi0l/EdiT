@@ -40,15 +40,23 @@ pub fn render(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,lut:Optio
  }
 }
 
+/// Persistent HDR scratch storage: dimensions vary at edge tiles but capacity
+/// is retained for the next tile and the next frame.
+pub(crate) struct HdrWorkspace{canvas:Canvas,source:Canvas}
+impl HdrWorkspace{
+ pub(crate) fn new(w:usize,h:usize,t:usize,gpu:bool)->Result<Self>{
+  Ok(Self{canvas:Canvas::new(t.min(w),t.min(h))?,source:if gpu{Canvas::new(t.min(w),t.min(h))?}else{Canvas::new(1,1)?}})
+ }
+}
 /// HDR delivery transform after the same geometry/alpha compositor. No SDR grades.
-pub(crate) fn render_hdr(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,hlg:&[bool],backend:&mut Backend,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{render_hdr_bands(w,h,t,inputs,style,frame,cfg,display,false,false,&[],None,hlg,backend,out,cancel)}
+pub(crate) fn render_hdr(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,hlg:&[bool],backend:&mut Backend,workspace:&mut HdrWorkspace,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{render_hdr_bands(w,h,t,inputs,style,frame,cfg,display,false,false,&[],None,hlg,backend,workspace,out,cancel)}
 /// Position counts the number of active native inputs below this band.
 pub struct HdrBand<'a>{pub position:usize,pub rgba:&'a [u8]}
-pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,linear:bool,packed:bool,bands:&[HdrBand<'_>],transform:Option<&crate::hdr_pipeline::BrowserTransform>,hlg:&[bool],backend:&mut Backend,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{
+pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,display:bool,linear:bool,packed:bool,bands:&[HdrBand<'_>],transform:Option<&crate::hdr_pipeline::BrowserTransform>,hlg:&[bool],backend:&mut Backend,workspace:&mut HdrWorkspace,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{
  if hlg.len()!=inputs.len()||bands.iter().any(|b|b.position>inputs.len()||b.rgba.len()!=w*h*4)||bands.windows(2).any(|b|b[0].position>b[1].position)||!bands.is_empty()&&transform.is_none(){return Err("Invalid ordered HDR graphics bands".into())}
 
  let stride=if packed{4}else if linear{12}else if display{3}else{6};out.resize(w.checked_mul(h).and_then(|n|n.checked_mul(stride)).ok_or("HDR output overflow")?,0);
- let mut canvas=Canvas::new(t.min(w),t.min(h))?;let mut source=if backend.enabled(){Canvas::new(t.min(w),t.min(h))?}else{Canvas::new(1,1)?};let motion=style.motion.prepare(frame);
+ let HdrWorkspace{canvas,source}=workspace;let motion=style.motion.prepare(frame);
  for r in regions(w,h,t,0){if cancel(){return Err("HDR cancelled".into())}canvas.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
  if backend.enabled()&&(!inputs.is_empty()||!bands.is_empty()){
   let result=(||->Result<()>{
