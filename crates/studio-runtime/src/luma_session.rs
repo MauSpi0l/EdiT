@@ -58,7 +58,7 @@ fn public_view(j:&Path)->Result<Value>{
  }).collect();
  let imports=media_ingestion::list(&v.document)?;
  let library:Vec<_>=seq.assets.iter().map(|(id,a)|{let m=imports.get(id);let name=Path::new(m.map_or(a.path.as_str(),|m|m.source_path.as_str())).file_name().map(|s|s.to_string_lossy().into_owned()).unwrap_or_default();json!({"id":id,"name":name,"kind":m.map(|m|&m.kind),"available_samples":a.available_samples,"audio":a.audio})}).collect();
- Ok(json!({"status":v.status,"frames":seq.frames,"profile":seq.profile,"tracks":tracks,"library":library,"color_adjustments":timeline_color::read(&v.document)?,"editable_video":seq.tracks.iter().any(|t|t.role==Role::Video)}))
+ Ok(json!({"status":v.status,"frames":seq.frames,"profile":seq.profile,"tracks":tracks,"library":library,"film_finish":timeline_color::film(&v.document)?,"color_adjustments":timeline_color::read(&v.document)?,"editable_video":seq.tracks.iter().any(|t|t.role==Role::Video)}))
 }
 fn proof(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Vec<u8>>{
  let before=commands::status(j)?;
