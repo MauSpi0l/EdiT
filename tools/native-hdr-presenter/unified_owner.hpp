@@ -1,0 +1,122 @@
+#pragma once
+// All sessions are owned by the presenter thread and its single D3D11 device.
+// No shared handles, external device creation or cross-adapter copy.
+#include <array>
+#include <memory>
+#include <fstream>
+#include <filesystem>
+#include "../native-media-ingest/native_session.hpp"
+#include "../native-media-ingest/plane_bridge.hpp"
+class MediaReadLock{
+ HANDLE h=INVALID_HANDLE_VALUE;
+public:
+ explicit MediaReadLock(const std::wstring& path){
+  h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+  require(h!=INVALID_HANDLE_VALUE,"native owner requires protected local file");
+ }
+ ~MediaReadLock(){if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);}
+ MediaReadLock(const MediaReadLock&)=delete;MediaReadLock& operator=(const MediaReadLock&)=delete;
+};
+class OwnershipBudget{
+ uint64_t limit,base,used;
+ std::array<uint64_t,2> amounts{};
+public:
+ OwnershipBudget(uint64_t max,uint64_t fixed):limit(max),base(fixed),used(fixed){require(fixed<=max,"owner fixed budget");}
+ void set(UINT id,uint64_t bytes){
+  require(id<amounts.size()&&used>=amounts[id],"owner budget slot");
+  uint64_t other=used-amounts[id];require(bytes<=limit-other,"native logical allocation budget exceeded");
+  used=other+bytes;amounts[id]=bytes;
+ }
+ uint64_t total()const{return used;}
+ uint64_t fixed()const{return base;}
+ static uint64_t source_bytes(const D3D11_TEXTURE2D_DESC& d,UINT w,UINT h){
+  require(d.Width<=4096&&d.Height<=2304&&d.ArraySize>=1&&d.ArraySize<=64&&(d.Format==DXGI_FORMAT_NV12||d.Format==DXGI_FORMAT_P010),"native allocation shape");
+  uint64_t planar=uint64_t(d.Width)*d.Height*(d.Format==DXGI_FORMAT_P010?3u:3u)/ (d.Format==DXGI_FORMAT_P010?1u:2u);
+  return planar*(uint64_t(d.ArraySize)+1)+uint64_t(std::min(w,512u))*std::min(h,512u)*16+96;
+ }
+};
+class UnifiedGpuOwner {
+ // COM/MF lifetime must enclose all source readers and their textures.
+ struct Runtime{
+  bool com=false,mf=false;
+  Runtime(){ck(CoInitializeEx(nullptr,COINIT_MULTITHREADED),"native owner COM");com=true;
+   HRESULT hr=MFStartup(MF_VERSION,MFSTARTUP_FULL);if(FAILED(hr)){CoUninitialize();com=false;ck(hr,"native owner MF");}mf=true;}
+  ~Runtime(){if(mf)MFShutdown();if(com)CoUninitialize();}
+ } runtime;
+ ComPtr<ID3D11Device> dev;ComPtr<ID3D11DeviceContext> ctx;
+ ComPtr<IMFDXGIDeviceManager> manager;
+ ComPtr<IDXGIAdapter3> adapter;
+ UINT w,h,slots;
+ OwnershipBudget budget;
+ struct Source{
+  MediaReadLock mediaLock,planLock;
+  Plan plan;
+  NativeSourceSession reader;
+  PlaneBridge bridge;
+  size_t next=0;
+  Source(ID3D11Device* d,ID3D11DeviceContext* c,IMFDXGIDeviceManager* m,const std::wstring& path,const std::wstring& planPath,bool ten,UINT width,UINT height):
+   mediaLock(path),planLock(planPath),plan(read_plan(planPath.c_str())),
+   reader(d,m,path,ten,&plan),bridge(d,c,reader.w,reader.h,ten,plan.signal,plan.full!=0){
+    require(plan.reference.empty()&&reader.w==width&&reader.h==height,"unified input 1 requires same-sized source and non-reference plan");
+   }
+ };
+ std::array<std::unique_ptr<Source>,2> sources;
+ uint64_t opened=0;
+ void pressure(){
+  ck(dev->GetDeviceRemovedReason(),"unified device status");
+  DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+  if(adapter&&SUCCEEDED(adapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))
+   require(info.Budget>0&&info.CurrentUsage<=info.Budget,"native GPU budget pressure");
+ }
+public:
+ UnifiedGpuOwner(ID3D11Device* d,ID3D11DeviceContext* c,UINT width,UINT height,UINT slotCount):
+ dev(d),ctx(c),w(width),h(height),slots(slotCount),
+ budget(768ull*1024*1024,uint64_t(width)*height*4*(slotCount+2)+uint64_t(std::min(width,512u))*std::min(height,512u)*32+48){
+  require(d&&c&&slots&&slots<=16,"owner device/slots");
+  ComPtr<ID3D11Device> contextDevice;c->GetDevice(&contextDevice);ComPtr<IUnknown> a,b;ck(dev.As(&a),"owner identity");ck(contextDevice.As(&b),"context identity");require(a.Get()==b.Get(),"foreign context");
+  ComPtr<ID3D10Multithread> mt;ck(ctx.As(&mt),"owner multithread");mt->SetMultithreadProtected(TRUE);
+  UINT token=0;ck(MFCreateDXGIDeviceManager(&token,&manager),"unified DXGI manager");ck(manager->ResetDevice(dev.Get(),token),"unified reset device");
+  ComPtr<IDXGIDevice> dx;ck(dev.As(&dx),"owner DXGI device");ComPtr<IDXGIAdapter> ad;ck(dx->GetAdapter(&ad),"owner adapter");(void)ad.As(&adapter);
+  pressure();
+ }
+ void open(UINT id,bool ten,const std::wstring& path,const std::wstring& planPath){
+  require(id<sources.size()&&!sources[id],"native source slot occupied");
+  pressure();
+  // Reserve a conservative working allocation before constructing reader/bridge;
+  // decoder/driver allocation is external and measured after the first sample.
+  uint64_t reserve=uint64_t(w)*h*(ten?3u:2u)*17+4ull*1024*1024;
+  budget.set(id,reserve);
+  try{sources[id]=std::make_unique<Source>(dev.Get(),ctx.Get(),manager.Get(),local_mp4(path.c_str()),planPath,ten,w,h);pressure();++opened;}
+  catch(...){sources[id].reset();budget.set(id,0);throw;}
+ }
+ struct Receipt{LONGLONG pts;std::array<UINT,8> audit;uint64_t logicalBytes;uint64_t opens;};
+ Receipt prepare(UINT id,UINT step,UINT slot,uint64_t editorial,ResidentGpu& resident){
+  require(id<sources.size()&&sources[id]&&slot<slots,"unified source/output absent");
+  auto& s=*sources[id];require(step==s.next&&step<s.plan.frames.size(),"native request step mismatch");
+  pressure();
+  auto frame=s.reader.read(&s.plan.frames[step]);
+  require(bool(frame.sample),"native frame absent");
+  budget.set(id,OwnershipBudget::source_bytes(frame.desc,w,h));pressure();
+  // sample remains live until the resident fence and audit complete.
+  auto audit=s.bridge.compose(resident,slot,frame.texture.Get(),frame.sub,editorial);
+  pressure();++s.next;return {frame.pts,audit,budget.total(),opened};
+ }
+ void close(UINT id){require(id<sources.size()&&sources[id],"native source absent");sources[id].reset();budget.set(id,0);}
+ uint64_t used()const{return budget.total();}
+};
+static int owner_self_test(){
+ OwnershipBudget b(1000,100);b.set(0,500);b.set(1,400);require(b.total()==1000,"owner exact budget");
+ bool denied=false;try{b.set(1,401);}catch(...){denied=true;}require(denied&&b.total()==1000,"owner overflow transaction");
+ b.set(0,0);require(b.total()==500,"owner release");
+ D3D11_TEXTURE2D_DESC d{};d.Width=3840;d.Height=2160;d.ArraySize=8;d.Format=DXGI_FORMAT_P010;
+ require(OwnershipBudget::source_bytes(d,3840,2160)==uint64_t(3840)*2160*3*9+512ull*512*16+96,"owner padded pool accounting");
+ ComPtr<ID3D11Device> dev;ComPtr<ID3D11DeviceContext> ctx;D3D_FEATURE_LEVEL level{};
+ ck(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,&level,&ctx),"owner WARP");
+ UnifiedGpuOwner owner(dev.Get(),ctx.Get(),70,2,2);
+ require(owner.used()==uint64_t(70)*2*4*4+70ull*2*32+48,"owner fixed allocation");
+ ComPtr<ID3D11Device> other;ComPtr<ID3D11DeviceContext> foreign;
+ ck(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&other,&level,&foreign),"owner foreign WARP");
+ denied=false;try{UnifiedGpuOwner invalid(dev.Get(),foreign.Get(),70,2,2);}catch(...){denied=true;}require(denied,"foreign device context accepted");
+ std::printf("{\"unified_owner\":\"passed\",\"logical_budget\":\"passed\",\"foreign_context\":\"rejected\",\"scope\":\"WARP owner contract; no decoder\",\"physical\":\"NOT_MEASURED\"}\n");
+ return 0;
+}
