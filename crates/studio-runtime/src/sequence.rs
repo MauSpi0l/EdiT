@@ -582,6 +582,46 @@ pub(crate) fn spatial_import_track(j:&Path,rev:u64,digest:&str,id:&str,track:u64
  Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":source_sha256,"track_id":track,"selection":selection,"scope":"previous full temporal evidence gate, reviewed object identity; no neural accuracy claim"}))
 }
 
+#[derive(Clone,Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CalibrationPair{pub name:String,pub source:linear::color_calibration::Region,pub reference:linear::color_calibration::Region,pub validation:bool}
+fn color_frame_at(p:&Prepared,doc:&migration::Document,id:&str,local:u64,r:&Runner)->Result<(Vec<[f32;3]>,String,[usize;2],u64)>{
+ let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown color clip")?;
+ let(at,n)=span(item)?;if local>=n{return Err(err("Color measurement outside clip"))}
+ let(mut frames,_,sha,dims)=color_samples_at(p,doc,id,Some(at.checked_add(local).ok_or("Frame overflow")?),r)?;
+ Ok((frames.pop().ok_or("No color sample")?,sha,dims,n))
+}
+pub(crate) fn calibration_fit(j:&Path,rev:u64,digest:&str,id:&str,reference:&str,local:u64,reference_local:u64,pairs:&[CalibrationPair],r:&Runner)->Result<Value>{
+ if id==reference||pairs.len()>64{return Err(err("Select distinct calibration clips and up to 64 patch pairs"))}
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale calibration request"))}
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Calibration revision changed"))}
+ let(a,sha,[w,h],_)=color_frame_at(&p,&doc,id,local,r)?;let(b,reference_sha,[rw,rh],_)=color_frame_at(&p,&doc,reference,reference_local,r)?;
+ let mut patches=vec![];let mut measured=vec![];
+ // Disallow spatially overlapping patches, including training/holdout.
+ let overlap=|a:&linear::color_calibration::Region,b:&linear::color_calibration::Region|{let [x,y,X,Y]=a.bounds_ppm;let [u,v,U,V]=b.bounds_ppm;x<U&&u<X&&y<V&&v<Y};
+ for(i,pair)in pairs.iter().enumerate(){
+  if pairs[..i].iter().any(|q|overlap(&q.source,&pair.source)||overlap(&q.reference,&pair.reference)){return Err(err("Calibration regions overlap"))}
+  let x=linear::color_calibration::measure(&a,w,h,&pair.source)?;let y=linear::color_calibration::measure(&b,rw,rh,&pair.reference)?;
+  if x.near_clip_fraction>0.01||y.near_clip_fraction>0.01||x.spread_de76>5.||y.spread_de76>5.{return Err(err(format!("Patch {} contains clipping or nonuniform color",pair.name)))}
+  patches.push(linear::color_calibration::Patch{name:pair.name.clone(),measured:x.rgb,target:y.rgb,validation:pair.validation});measured.push(json!({"name":pair.name,"source":x,"reference":y}));
+ }
+ let fit=linear::color_calibration::fit(&patches)?;
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Calibration dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"reference":reference,"reference_sha256":reference_sha,"local":local,"reference_local":reference_local,"fit":fit,"patches":measured,"scope":"relative camera/shot matching in decoded SDR Rec.709 D65, not sensor characterization or spectrophotometry"}))
+}
+pub(crate) fn brand_measure(j:&Path,rev:u64,digest:&str,id:&str,local:u64,roi:&linear::color_calibration::Region,target_srgb:[u8;3],program:&linear::color_program::Program,r:&Runner)->Result<Value>{
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale brand request"))}
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Brand revision changed"))}
+ let(a,sha,[w,h],n)=color_frame_at(&p,&doc,id,local,r)?;
+ let c=program.compile(n)?;if c.is_hdr(){return Err(err("Brand measurement currently requires SDR"))}let g=c.prepare(local);
+ let b:Vec<_>=a.iter().enumerate().map(|(i,&x)|g.apply(x,((i%w)as f32+0.5)/w as f32,((i/w)as f32+0.5)/h as f32)).collect();
+ let before=linear::color_calibration::measure(&a,w,h,roi)?;let after=linear::color_calibration::measure(&b,w,h,roi)?;
+ let target=linear::color_calibration::lab(target_srgb.map(|v|f64::from(linear::compositor::decode_srgb(v as f32/255.))));
+ let d0=linear::color_calibration::delta_e(before.lab,target);let d1=linear::color_calibration::delta_e(after.lab,target);
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Brand dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"local":local,"target_lab_d65":target,"before":before,"after":after,"delta_e00_before":d0,"delta_e00_after":d1,"scope":"regional mean source versus clip color graph including LUT, not full composite/export or physical product measurement"}))
+}
+
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
 pub(crate) fn color_preview_visual(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,true)}
 fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,images:bool)->Result<Value>{
