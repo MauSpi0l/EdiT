@@ -157,8 +157,12 @@ fn classify_child(child:&mut Child,e:Box<dyn std::error::Error+Send+Sync>)->Box<
 pub(crate) struct Session{child:Child,tx:Option<mpsc::SyncSender<Work>>,thread:Option<std::thread::JoinHandle<()>>,cancel:Arc<AtomicBool>,lru:VecDeque<(u64,u32)>,capacity:usize,frame_bytes:usize}
 impl Session{
  pub(crate) fn new(exe:&Path,j:&Path,rev:u64,digest:&str,w:usize,h:usize,scene:Option<chromium_layers::Configured>)->Result<Self>{
+  Self::new_mode(exe,j,rev,digest,w,h,scene,unified_requested())
+ }
+ pub(crate) fn new_compatible(exe:&Path,j:&Path,rev:u64,digest:&str,w:usize,h:usize,scene:Option<chromium_layers::Configured>)->Result<Self>{Self::new_mode(exe,j,rev,digest,w,h,scene,false)}
+ fn new_mode(exe:&Path,j:&Path,rev:u64,digest:&str,w:usize,h:usize,scene:Option<chromium_layers::Configured>,unified:bool)->Result<Self>{
   let capacity=slots(w,h);if capacity==0||w>3840||h>2160{return Err(err("GPU resident surface outside budget"))}
-  let unified=unified_requested();let mut cmd=Command::new(exe);if unified{cmd.arg("--unified");}cmd.arg(w.to_string()).arg(h.to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+  let mut cmd=Command::new(exe);if unified{cmd.arg("--unified");}cmd.arg(w.to_string()).arg(h.to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
   #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
   let mut child=cmd.spawn()?;let out=child.stdin.take().ok_or("Missing resident input")?;let input=child.stdout.take().ok_or("Missing resident output")?;
   let(tx,rx)=mpsc::sync_channel::<Work>(1);let(ready,init)=mpsc::sync_channel::<Result<()>>(1);let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();let journal=j.to_path_buf();let hash=digest.to_owned();
