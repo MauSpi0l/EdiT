@@ -60,12 +60,21 @@ static bool primary_hdr(){
 static uint32_t le32(const unsigned char* p){return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
 #include "resident.hpp"
 #include "physical_trace.hpp"
+static void ck(HRESULT hr,const char* stage){check(hr,stage);}
+#include "unified_owner.hpp"
+static std::wstring utf8_path(const unsigned char* data,UINT n){
+ require(n>0&&n<=32768&&std::memchr(data,0,n)==nullptr,"native path length/encoding");
+ const char* p=reinterpret_cast<const char*>(data);int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,p,int(n),nullptr,0);require(count>0,"native path UTF8");
+ std::wstring s(count,L'\0');require(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,p,int(n),s.data(),count)==count,"native path conversion");return s;
+}
 int main(int argc,char** argv){try{
  if(argc==2&&std::strcmp(argv[1],"--resident-self-test")==0)return resident_self_test();
+ if(argc==2&&std::strcmp(argv[1],"--unified-self-test")==0)return owner_self_test();
  if(argc==2&&std::strcmp(argv[1],"--probe")==0)return primary_hdr()?0:3;
  if(argc==2&&std::strcmp(argv[1],"--self-test")==0){const unsigned char b[]={1,2,3,4};return le32(b)==0x04030201u?0:1;}
- require(argc==3,"usage: edit-hdr-presenter WIDTH HEIGHT");
- const auto w=std::stoul(argv[1]),h=std::stoul(argv[2]);require(w>=2&&h>=2&&w<=3840&&h<=2160,"geometry");
+ const bool unified=argc==4&&std::strcmp(argv[1],"--unified")==0;
+ require(argc==3||unified,"usage: edit-hdr-presenter [--unified] WIDTH HEIGHT");
+ const auto w=std::stoul(argv[unified?2:1]),h=std::stoul(argv[unified?3:2]);require(w>=2&&h>=2&&w<=3840&&h<=2160,"geometry");
  require(GetFileType(in)==FILE_TYPE_PIPE&&GetFileType(out)==FILE_TYPE_PIPE,"private pipes required");
  WNDCLASSW wc{};wc.lpfnWndProc=wnd;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"EdiTHdrNativeMonitor";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
  require(RegisterClassW(&wc)!=0,"RegisterClass");
@@ -76,7 +85,7 @@ int main(int argc,char** argv){try{
  HWND hwnd=CreateWindowExW(0,wc.lpszClassName,L"EdiT — Native HDR PQ10",style,(GetSystemMetrics(SM_CXSCREEN)-rect.right+rect.left)/2,(GetSystemMetrics(SM_CYSCREEN)-rect.bottom+rect.top)/2,rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,wc.hInstance,nullptr);
  require(hwnd!=nullptr,"CreateWindow");
  ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;D3D_FEATURE_LEVEL level;
- check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device,&level,&context),"D3D11 hardware device");
+ check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT|(unified?D3D11_CREATE_DEVICE_VIDEO_SUPPORT:0),nullptr,0,D3D11_SDK_VERSION,&device,&level,&context),"D3D11 hardware device");
  ComPtr<IDXGIDevice> dx;check(device.As(&dx),"IDXGIDevice");ComPtr<IDXGIAdapter> adapter;check(dx->GetAdapter(&adapter),"GetAdapter");
  ComPtr<IDXGIAdapter1> actual;check(adapter.As(&actual),"adapter identity");DXGI_ADAPTER_DESC1 ad{};check(actual->GetDesc1(&ad),"adapter descriptor");require((ad.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)==0,"software GPU forbidden in native presentation");std::fprintf(stderr,"EdiT hardware adapter vendor=%04x device=%04x LUID=%08x:%08x\n",ad.VendorId,ad.DeviceId,static_cast<unsigned>(ad.AdapterLuid.HighPart),ad.AdapterLuid.LowPart);
  ComPtr<IDXGIFactory2> factory;check(adapter->GetParent(IID_PPV_ARGS(&factory)),"factory");
@@ -88,6 +97,8 @@ int main(int argc,char** argv){try{
  ShowWindow(hwnd,SW_SHOWNOACTIVATE);pump();
  hdr_output(swap.Get(),factory.Get());check(swap->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),"SetColorSpace1");
  const DWORD size=static_cast<DWORD>(w*h*4);std::vector<unsigned char> bytes;std::unique_ptr<ResidentGpu> gpu;bool building=false;uint64_t active=0;
+ std::unique_ptr<UnifiedGpuOwner> owner;
+ if(unified)owner=std::make_unique<UnifiedGpuOwner>(device.Get(),context.Get(),UINT(w),UINT(h),resident_slots(UINT(w),UINT(h)));
  PhysicalTrace trace;uint64_t dispatches=0;
  ack("OKAY");
  while(running){
@@ -95,6 +106,22 @@ int main(int argc,char** argv){try{
   const UINT len=le32(header+4);const uint64_t id=le64(header+8);
   auto is=[&](const char* tag){return std::memcmp(header,tag,4)==0;};
   auto payload=[&](UINT n){require(len==n,"resident packet length");bytes.resize(n);if(n)require(read_exact(bytes.data(),n),"resident packet truncated");};
+  if(is("NSET")||is("NGET")||is("NCLS")){
+   require(owner&&!building,"native owner unavailable or frame building");
+   if(is("NSET")){
+    require(len>=14&&len<=65548,"native open length");payload(len);
+    UINT source=le32(bytes.data()),depth=le32(bytes.data()+4),n=le32(bytes.data()+8);
+    require((depth==8||depth==10)&&n>0&&n<len-12,"native open shape");
+    auto path=utf8_path(bytes.data()+12,n),plan=utf8_path(bytes.data()+12+n,len-12-n);
+    owner->open(source,depth==10,path,plan);ack("NACK");send_exact(header+8,8);
+   }else if(is("NGET")){
+    payload(12);UINT source=le32(bytes.data()),step=le32(bytes.data()+4),slot=le32(bytes.data()+8);
+    if(!gpu)gpu=std::make_unique<ResidentGpu>(device.Get(),context.Get(),UINT(w),UINT(h),resident_slots(UINT(w),UINT(h)));
+    auto receipt=owner->prepare(source,step,slot,id,*gpu);
+    ack("NRDY");send_exact(header+8,8);send_exact(&receipt.pts,8);send_exact(&receipt.logicalBytes,8);send_exact(&receipt.opens,8);send_exact(receipt.audit.data(),32);
+   }else{payload(4);owner->close(le32(bytes.data()));ack("NEND");send_exact(header+8,8);}
+   continue;
+  }
   if(is("GBEG")){
    require(!building,"nested resident frame");payload(12);
    if(!gpu)gpu=std::make_unique<ResidentGpu>(device.Get(),context.Get(),UINT(w),UINT(h),resident_slots(UINT(w),UINT(h)));
@@ -126,4 +153,4 @@ int main(int argc,char** argv){try{
   ack("DONE");send_exact(header+8,8);
  }
  CloseHandle(waitable);return 0;
- }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 2;}}
+ }catch(const SeekFailure&){std::fprintf(stderr,"unified seek rejected\n");return 4;}catch(const CapabilityUnavailable& e){std::fprintf(stderr,"%s\n",e.stage);return 5;}catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 2;}}
