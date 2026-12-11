@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+const root=new URL('../frontend/luma/studio/native-session/',import.meta.url);
+const js=fs.readFileSync(new URL('app.js',root),'utf8'),html=fs.readFileSync(new URL('index.html',root),'utf8');
+new Function(js);
+const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);
+assert.equal(new Set(ids).size,ids.length);
+for(const m of js.matchAll(/\$\('([^']+)'\)/g))assert.ok(ids.includes(m[1]),m[1]);
+const extract=(a,b,ret)=>{const i=js.indexOf(a),j=js.indexOf(b,i);assert.ok(i>=0&&j>i);return new Function(js.slice(i,j)+'return '+ret)()};
+const {neutralGrade,blankProgram}=extract('const neutralGrade=','function colorItem()','{neutralGrade,blankProgram}');
+const g=neutralGrade();g.tint_ppm[0][0]=100;assert.equal(g.tint_ppm[1][0],0);assert.equal(neutralGrade().tint_ppm[0][0],0);assert.equal(blankProgram().nodes.length,0);
+const decode=extract('function decodeColorProof(hex)','function drawColorProof()','decodeColorProof');
+const p='50360a3120310a3235350aff0080';const image=decode(p);assert.deepEqual([image.w,image.h,...image.rgb],[1,1,255,0,128]);
+for(const bad of ['',p+'00',p.slice(0,-2),'GG',p.replace('5036','5035')])assert.throws(()=>decode(bad));
+console.log('COLOR_C1_UI_CONTRACT: syntax, unique IDs, proof validation (6 cases), isolated draft values');
