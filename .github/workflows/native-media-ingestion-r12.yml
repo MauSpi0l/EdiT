@@ -2,17 +2,7 @@ name: Native Media Ingestion R12
 on:
   pull_request:
     branches: [main]
-    paths:
-      - 'tools/native-media-ingest/**'
-      - 'tools/native-hdr-presenter/**'
-      - 'crates/linear-render/examples/native_ingest*.rs'
-      - 'crates/linear-render/examples/native_editorial_fixture.rs'
-      - 'crates/media-io/src/craft_channel.rs'
-      - 'crates/linear-render/src/**'
-      - 'crates/studio-runtime/src/**'
-      - 'docs/UNIFIED-NATIVE-DEVICE-R13.md'
-      - 'docs/NATIVE-MEDIA-INGESTION-R12.md'
-      - '.github/workflows/native-media-ingestion-r12.yml'
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 permissions:
   contents: read
