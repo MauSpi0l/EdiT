@@ -31,6 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
           cargo +1.85.0 test --locked -p douno-studio --test commands -- --nocapture
+          python3 tools/craft-media-bridge/editorial_compat.py target/debug/douno-studio "$RUNNER_TEMP/editorial"
           python3 tools/craft-media-bridge/verify.py tools/craft-media-bridge/target/release/edit-craft-media "$RUNNER_TEMP/r4"
           python3 tools/craft-media-bridge/format_matrix.py tools/craft-media-bridge/target/release/edit-craft-media target/debug/douno-studio "$RUNNER_TEMP/r6"
       - if: runner.os == 'Linux'
@@ -44,3 +45,4 @@ jobs:
           path: |
             ${{ runner.temp }}/r4/report.json
             ${{ runner.temp }}/r6/matrix.json
+            ${{ runner.temp }}/editorial/editorial-proof.json
