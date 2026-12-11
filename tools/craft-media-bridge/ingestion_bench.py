@@ -35,9 +35,20 @@ ops=[{"op":"add_video_track","id":"V2"},{"op":"add_dialogue_track","id":"A3"},{"
 edit(3,"insert",{"action":"edit","ops":ops});assert cmd("media-library",j)["status"]["revision"]==4
 def rgb(frame,name):
     path=root/(name+".ppm");cmd("sequence-proof",j,frame,64,path)
-    data=path.read_bytes();pix=data.split(b"\n",3)[3];return tuple(sum(pix[k::3])/len(pix[k::3]) for k in range(3))
+    data=path.read_bytes();magic,geom,depth,pix=data.split(b"\n",3);w,h=map(int,geom.split());assert magic==b"P6" and depth==b"255" and len(pix)==w*h*3;return tuple(sum(pix[k::3])/len(pix[k::3]) for k in range(3))
 green=rgb(2,"green");blue=rgb(12,"blue");red=rgb(25,"red")
+# Independent single-source reference and decoded original, with the same proof geometry.
+# Do not relax the visual gate on a platform-specific disagreement.
+single=root/"green-single-v1.json";single2=root/"green-single-v2.json";singlej=root/"green-single-journal"
+cmd("plan",single,"-","cine","",video);sp=json.loads(single.read_text());sp["profile"]="test";sp["assume_sdr"]=True;sp["shots"][0]["frames"]=30;single.write_text(json.dumps(sp))
+cmd("migrate",single,single2);cmd("edit-init",single2,singlej);singleppm=root/"green-single.ppm";cmd("sequence-proof",singlej,2,64,singleppm)
+gbytes=singleppm.read_bytes().split(b"\n",3)[3];singlemean=tuple(sum(gbytes[k::3])/len(gbytes[k::3]) for k in range(3))
+direct=subprocess.check_output(["ffmpeg","-v","error","-i",str(video),"-frames:v","1","-f","rawvideo","-pix_fmt","rgb24","pipe:1"],timeout=30)
+directmean=tuple(sum(direct[k::3])/len(direct[k::3]) for k in range(3))
+diagnostic={"green":green,"blue":blue,"red":red,"single_green":singlemean,"direct_green":directmean,"green_proof_sha":sha(root/"green.ppm"),"single_proof_sha":sha(singleppm),"ffmpeg":subprocess.check_output(["ffmpeg","-version"],text=True).splitlines()[0]}
+(root/"ingestion-color-diagnostic.json").write_text(json.dumps(diagnostic,indent=2));print(json.dumps(diagnostic),flush=True)
 assert green[1]>green[0]+40 and green[1]>green[2]+40,green
+assert sha(root/"green.ppm")==sha(singleppm),"multitrack proof differs from independent same-source proof"
 assert blue[2]>blue[0]+80 and blue[2]>blue[1]+80,blue
 assert red[0]>red[1]+80 and red[0]>red[2]+80,red
 pcm=root/"master.raw";cmd("sequence-audio",j,pcm,root/"cache",0,48000)
