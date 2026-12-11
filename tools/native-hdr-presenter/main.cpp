@@ -47,8 +47,19 @@ static void hdr_output(IDXGISwapChain3* swap,IDXGIFactory2* factory){
  UINT support=0;check(swap->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,&support),"CheckColorSpaceSupport");
  require((support&DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)!=0,"PQ presentation unsupported");
 }
+static bool primary_hdr(){
+ ComPtr<IDXGIFactory1> factory;check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"probe factory");
+ POINT origin{0,0};HMONITOR primary=MonitorFromPoint(origin,MONITOR_DEFAULTTOPRIMARY);
+ for(UINT a=0;;++a){ComPtr<IDXGIAdapter1> adapter;HRESULT hr=factory->EnumAdapters1(a,&adapter);if(hr==DXGI_ERROR_NOT_FOUND)break;check(hr,"probe adapter");
+  for(UINT i=0;;++i){ComPtr<IDXGIOutput> output;hr=adapter->EnumOutputs(i,&output);if(hr==DXGI_ERROR_NOT_FOUND)break;check(hr,"probe output");
+   ComPtr<IDXGIOutput6> advanced;if(FAILED(output.As(&advanced)))continue;DXGI_OUTPUT_DESC1 d{};if(FAILED(advanced->GetDesc1(&d)))continue;
+   if(d.Monitor==primary&&d.AttachedToDesktop)return d.BitsPerColor>=10&&d.ColorSpace==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  }
+ }return false;
+}
 static uint32_t le32(const unsigned char* p){return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
 int main(int argc,char** argv){try{
+ if(argc==2&&std::strcmp(argv[1],"--probe")==0)return primary_hdr()?0:3;
  if(argc==2&&std::strcmp(argv[1],"--self-test")==0){const unsigned char b[]={1,2,3,4};return le32(b)==0x04030201u?0:1;}
  require(argc==3,"usage: edit-hdr-presenter WIDTH HEIGHT");
  const auto w=std::stoul(argv[1]),h=std::stoul(argv[2]);require(w>=2&&h>=2&&w<=3840&&h<=2160,"geometry");
@@ -59,7 +70,7 @@ int main(int argc,char** argv){try{
  const double scale=(std::min)(1.0,(std::min)(double(mw)/dw,double(mh)/dh));dw=int(dw*scale);dh=int(dh*scale);
  const DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
  RECT rect{0,0,dw,dh};AdjustWindowRect(&rect,style,FALSE);
- HWND hwnd=CreateWindowExW(0,wc.lpszClassName,L"EdiT — Native HDR PQ10",style,CW_USEDEFAULT,CW_USEDEFAULT,rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,wc.hInstance,nullptr);
+ HWND hwnd=CreateWindowExW(0,wc.lpszClassName,L"EdiT — Native HDR PQ10",style,(GetSystemMetrics(SM_CXSCREEN)-rect.right+rect.left)/2,(GetSystemMetrics(SM_CYSCREEN)-rect.bottom+rect.top)/2,rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,wc.hInstance,nullptr);
  require(hwnd!=nullptr,"CreateWindow");
  ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;D3D_FEATURE_LEVEL level;
  check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device,&level,&context),"D3D11 hardware device");
