@@ -48,6 +48,7 @@ static void check(HRESULT hr,const char* stage){ck(hr,stage);}
 static uint32_t le32(const unsigned char* p){return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
 #include "plane_bridge.hpp"
 #include "color_fixture.hpp"
+#include "editorial_fixture.hpp"
 static int self_test(){
  D3D11_TEXTURE2D_DESC d{};d.Width=1920;d.Height=1088;d.Format=DXGI_FORMAT_P010;d.ArraySize=8;d.MipLevels=1;
  d.SampleDesc.Count=1;d.Usage=D3D11_USAGE_DEFAULT;d.BindFlags=D3D11_BIND_DECODER;
@@ -132,10 +133,11 @@ int wmain(int argc,wchar_t** argv){
    if(FAILED(hr)&&errors)std::fprintf(stderr,"%.*s\n",int(errors->GetBufferSize()),static_cast<const char*>(errors->GetBufferPointer()));
    ck(hr,"ingest HLSL self-test");return resident_self_test();
   }
+  if(argc==3&&std::wstring(argv[1])==L"--editorial-fixture")return editorial_fixture(argv[2]);
   if(argc==3&&std::wstring(argv[1])==L"--color-fixture")return color_fixture(argv[2]);
   if(argc==5&&std::wstring(argv[1])==L"--plan"){
    std::wstring fmt=argv[3];require(fmt==L"nv12"||fmt==L"p010","invalid requested format");
-   auto plan=read_plan(argv[4]);return probe(local_mp4(argv[2]),fmt==L"p010",static_cast<unsigned>(plan.frames.size()),&plan);
+   auto plan=read_plan(argv[4]);require(!plan.indexed,"indexed plans require unified timeline");return probe(local_mp4(argv[2]),fmt==L"p010",static_cast<unsigned>(plan.frames.size()),&plan);
   }
   require(argc==4,"usage: edit-native-ingest.exe FILE.mp4 nv12|p010 MAX_FRAMES (1..600)");
   std::wstring format=argv[2];require(format==L"nv12"||format==L"p010","invalid requested format");
