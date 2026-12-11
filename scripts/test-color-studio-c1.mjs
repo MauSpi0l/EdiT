@@ -21,7 +21,7 @@ assert.equal(add(identity),true);assert.ok(identity.points.every(p=>p[0]===p[1])
 const periodic={i:4,neutral:0,scale:1000,points:[[100000,1000],[900000,3000]]};assert.equal(add(periodic),true);assert.deepEqual(periodic.points,[[100000,1000],[500000,2000],[900000,3000]]);
 console.log('COLOR_C1_CURVE_INSERT: neutral and periodic interpolation');
 
-const insert=new Function(js.slice(js.indexOf('const neutralPrimaries='),js.indexOf('function colorItem()'))+js.slice(js.indexOf('function insertAutoGrade('),js.indexOf("for(const id of ['gradeReference'"))+'return insertAutoGrade')();
+const insert=new Function(js.slice(js.indexOf('const neutralPrimaries='),js.indexOf('function colorItem()'))+js.slice(js.indexOf('function insertAutoGrade('),js.indexOf('function protectedHue(hex)'))+'return insertAutoGrade')();
 const original={domain:'sdr',nodes:[{op:'visual',input:0,grade:neutralGrade()},{op:'mix',a:0,b:1,weight_ppm:500000}],output:2,lut_cube:null};
 const changed=insert(original,{exposure_milli_ev:400});assert.equal(changed.nodes.length,3);assert.equal(changed.nodes[1].input,1);assert.equal(changed.nodes[2].a,1);assert.equal(changed.nodes[2].b,2);assert.equal(changed.output,3);assert.equal(original.nodes.length,2);
 const revised=insert(changed,{exposure_milli_ev:600});assert.equal(revised.nodes.length,3);assert.equal(revised.nodes[0].grade.exposure_milli_ev,600);
