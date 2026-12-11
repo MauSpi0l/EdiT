@@ -37,10 +37,14 @@ cases=[
  video("ffv1_mkv","mkv","ffv1",[],"mkv","mkv"),
  video("h264_mkv","mkv","libx264",[],"mkv","mkv"),
  video("mpeg4_avi","avi","mpeg4",[],None,"avi"),
- video("mjpeg_avi","avi","mjpeg",["-pix_fmt","yuvj420p"],None,"avi"),
+ video("mjpeg_avi","avi","mjpeg",["-pix_fmt","yuvj420p"],"avi","avi"),
  video("mpeg2_ts","ts","mpeg2video",[],None,"mpegts"),
  video("mpeg2_mpg","mpg","mpeg2video",[],None,"mpegts"),
  video("mpeg2_mxf","mxf","mpeg2video",["-pix_fmt","yuv422p"],None,"mxf",False),
+ video("hevc10_mp4","mp4","libx265",["-pix_fmt","yuv420p10le","-x265-params","pools=1:frame-threads=1:log-level=error"],"mp4","mp4",False),
+ video("prores4444_mov","mov","prores_ks",["-profile:v","4","-pix_fmt","yuva444p10le"],"mp4","mp4",False),
+ video("dnxhd_mov","mov","dnxhd",["-pix_fmt","yuv422p","-b:v","90M"],"mp4","mp4",False),
+ video("theora_ogv","ogv","libtheora",[],None,"ogg",False),
  video("flv1_flv","flv","flv",[],None,None),
  video("wmv2_asf","wmv","wmv2",[],None,None),
  video("raw_y4m","y4m","rawvideo",[],None,None),
@@ -49,7 +53,7 @@ cases=[
  audio("aac_adts","aac","aac"),audio("mp3","mp3","libmp3lame"),
  audio("opus_ogg","opus","libopus",inspect="ogg"),audio("vorbis_ogg","ogg","libvorbis",inspect="ogg"),
  audio("alac_m4a","m4a","alac",inspect="mp4"),audio("ac3","ac3","ac3"),
- audio("eac3","eac3","eac3"),audio("wavpack","wv","wavpack"),audio("pcm_caf","caf","pcm_s16le"),
+ audio("eac3","eac3","eac3"),audio("adpcm_wav","wav","adpcm_ima_wav",required=False),audio("pcm24_wav","wav","pcm_s24le",required=False),audio("wavpack","wv","wavpack"),audio("pcm_caf","caf","pcm_s16le"),
  *[dict(name="image_"+ext,ext=ext,kind="image",encoder=enc,options=[],native=None,inspect=None,required=True) for ext,enc in [("png","png"),("jpg","mjpeg"),("bmp","bmp"),("tiff","tiff"),("gif","gif")]]
 ]
 rows=[]
@@ -59,7 +63,7 @@ for c in cases:
     if c["kind"]=="audio":
         args=["-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","0.25","-c:a",c["encoder"],*c["options"],p]
     else:
-        size="720x576" if c["ext"]=="mxf" else "64x48"
+        size="1280x720" if c["name"]=="dnxhd_mov" else "720x576" if c["ext"]=="mxf" else "64x48"
         args=["-f","lavfi","-i",f"testsrc2=size={size}:rate=25","-frames:v","1" if c["kind"]=="image" else "5","-an","-c:v",c["encoder"],"-threads","1",*c["options"]]
         if c["kind"]=="video" and c["ext"] in ("mp4","mov"): args+=["-use_editlist","0"]
         if c["ext"]=="y4m": args=["-f","lavfi","-i","testsrc2=size=64x48:rate=25","-frames:v","5","-pix_fmt","yuv420p","-f","yuv4mpegpipe"]
@@ -83,8 +87,8 @@ for c in cases:
         st,_=stage(args,True)
         if st["status"]=="pass" and not st["result"].get("tracks"):st["status"]="fail"
         row["stages"]["native_container"]=st
-    if c["native"] in ("mp4","mkv"):
-        st,_=stage([craft,"decode-video" if c["native"]=="mp4" else "decode-mkv",p,"64"],True)
+    if c["native"] in ("mp4","mkv","avi"):
+        st,_=stage([craft,{"mp4":"decode-video","mkv":"decode-mkv","avi":"decode-avi-mjpeg"}[c["native"]],p,"64"],True)
         if st["status"]=="pass" and (st["result"].get("frames")!=5 or not st["result"].get("complete")):st["status"]="fail"
         row["stages"]["native_decode"]=st
     elif c["native"]=="audio":
@@ -99,7 +103,7 @@ for c in cases:
                     if not st["lossless_equal"]:st["status"]="fail"
         row["stages"]["native_decode"]=st
     rows.append(row)
-    print(c["name"],json.dumps({k:v["status"] for k,v in row["stages"].items()}),flush=True)
+    print(c["name"],json.dumps({k:{"status":v["status"],"error":v.get("error"),"result":v.get("result")} if v["status"]=="fail" else v["status"] for k,v in row["stages"].items()}),flush=True)
 summary={}
 for k in ("generate","studio_decode_sample","external_full_decode","native_container","native_decode"):
     vals=[r["stages"][k]["status"] for r in rows if k in r["stages"]]
