@@ -102,3 +102,21 @@ impl Grid{
  }
 }
 #[cfg(test)]mod grid_tests{use super::*;#[test]fn bilinear_oracle(){let g=GridSpec{x:vec![-1.,2.],y:vec![0.,4.],values:vec![-2.,4.,10.,16.],extrapolation:Extrapolation::Linear}.prepare().unwrap();for i in -20..=40{for j in -20..=40{let x=i as f64/10.;let y=j as f64/10.;assert!((g.sample(x,y).unwrap()-(2.*x+3.*y)).abs()<1e-11);}}}}
+
+/// FP32 backend contract derived from the FP64 prepared polynomial, not a
+/// second spline implementation. Reject poorly conditioned quantization.
+impl Curve{
+ pub fn gpu_pack(&self)->Option<(Vec<[f32;4]>,u32)>{
+  if self.periodic||self.extrapolation==Extrapolation::Reject{return None}
+  let mut data=Vec::with_capacity(self.segments.len()*2);
+  for i in 0..self.segments.len(){
+   let bounds=[self.xs[i],self.xs[i+1],self.ys[i],self.ys[i+1]];
+   let b=bounds.map(|v|v as f32);let c=self.segments[i].map(|v|v as f32);
+   if b.iter().chain(&c).any(|v|!v.is_finite()||v.abs()>1024.)||b[1]-b[0]<1e-4{return None}
+   // Require well-resolved knots, otherwise use FP64 reference.
+   if (b[0]as f64-bounds[0]).abs().max((b[1]as f64-bounds[1]).abs())>(bounds[1]-bounds[0])*1e-5{return None}
+   data.push(b);data.push(c);
+  }
+  Some((data,if self.extrapolation==Extrapolation::Hold{1}else{0}))
+ }
+}

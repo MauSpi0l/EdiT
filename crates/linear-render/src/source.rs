@@ -5,7 +5,8 @@ use douno_media_io::{vfr::Index,provider::{self,Kind,NativeReader}};
 use serde_json::Value;
 use std::{io::{BufRead,BufReader,Read},path::{Path,PathBuf},process::{Child,ChildStdout,Command,Stdio},sync::mpsc::{self,Receiver},thread::{self,JoinHandle},time::Duration};
 
-#[derive(Clone)]pub struct Source {pub path:PathBuf,pub index:Index,pub w:usize,pub h:usize,original_w:usize,original_h:usize,pub transfer:Transfer,pub color_authority:ColorReceipt,pub audio_aligned:bool,pub hash:String,pub allow_seek:bool,pub hdr_signal:Option<crate::hdr_pipeline::Signal>,hdr_filter:Option<String>,pub provider:Kind,pub(crate) d3d11:bool,pub(crate) hardware_eligible:bool,pub(crate) hevc_eligible:bool}
+#[derive(Clone)]pub struct CameraLogRaster{pub table:Vec<f32>,pub matrix:[[f32;3];3]}
+#[derive(Clone)]pub struct Source {pub camera_log:Option<CameraLogRaster>,pub path:PathBuf,pub index:Index,pub w:usize,pub h:usize,original_w:usize,original_h:usize,pub transfer:Transfer,pub color_authority:ColorReceipt,pub audio_aligned:bool,pub hash:String,pub allow_seek:bool,pub hdr_signal:Option<crate::hdr_pipeline::Signal>,hdr_filter:Option<String>,pub provider:Kind,pub(crate) d3d11:bool,pub(crate) hardware_eligible:bool,pub(crate) hevc_eligible:bool}
 #[derive(Clone,Debug,serde::Serialize)]pub struct ColorReceipt{pub source_sha256:String,pub original_tags:Value,pub raster:douno_color::authority::RasterDomain,pub route:&'static str,pub assumption_allowed:bool}
 impl ColorReceipt{fn new(id:&str,tags:Value,raster:douno_color::authority::RasterDomain,route:&'static str,assume:bool)->Self{Self{source_sha256:id.into(),original_tags:tags,raster,route,assumption_allowed:assume}}}
 fn integer(v:&Value)->Option<i64>{v.as_i64().or_else(||v.as_str()?.parse().ok())}
@@ -19,13 +20,15 @@ pub(crate) fn audio_origin_matches(index:&Index,audio:&Value)->bool{
 fn primaries_direct(v:&Value)->bool{v["color_primaries"]=="bt709"&&v["color_space"]=="bt709"&&v["color_transfer"]=="bt709"}
 impl Source {
  pub fn inspect(a:&Asset,assume:bool,preview_side:Option<u32>)->Result<Self>{Self::inspect_mode(a,assume,preview_side,false)}
- pub(crate) fn inspect_mode(a:&Asset,assume:bool,preview_side:Option<u32>,hdr:bool)->Result<Self>{
+ pub(crate) fn inspect_mode(a:&Asset,assume:bool,preview_side:Option<u32>,hdr:bool)->Result<Self>{Self::inspect_mode_camera(a,assume,preview_side,hdr,None)}
+ pub(crate) fn inspect_mode_camera(a:&Asset,assume:bool,preview_side:Option<u32>,hdr:bool,camera:Option<douno_color::craft_full::ColorSpace>)->Result<Self>{
+  if camera.is_some()&&(!hdr||preview_side.is_some()){return Err("Camera Log file admission requires original HDR compositor".into())}
   if douno_media_io::hash(&a.path)?!=a.id{return Err("source hash changed".into())}
   if !hdr&&assume&&douno_media_io::native::is_y4m(&a.path)&&provider::native_header(&a.path).is_ok(){
    if a.map.has_audio{return Err("Y4M cannot contain audio".into())}let(index,w,h)=provider::inspect(&a.path)?;
    if w>7680||h>7680{return Err("Native source dimensions unsupported".into())}
    let side=preview_side.map(|x|x as usize).unwrap_or(w.max(h)).min(w.max(h));let sw=(w*side/w.max(h)).max(1);let sh=(h*side/w.max(h)).max(1);
-   return Ok(Self{path:a.path.clone(),index,w:sw,h:sh,original_w:w,original_h:h,transfer:Transfer::Bt709,color_authority:ColorReceipt::new(&a.id,serde_json::json!({"provider":"native_y4m"}),douno_color::authority::RasterDomain::Legacy709Scene,"native_y4m",assume),audio_aligned:true,hash:a.id.clone(),allow_seek:true,hdr_signal:None,hdr_filter:None,provider:Kind::NativeY4m,d3d11:false,hardware_eligible:false,hevc_eligible:false})
+   return Ok(Self{camera_log:None,path:a.path.clone(),index,w:sw,h:sh,original_w:w,original_h:h,transfer:Transfer::Bt709,color_authority:ColorReceipt::new(&a.id,serde_json::json!({"provider":"native_y4m"}),douno_color::authority::RasterDomain::Legacy709Scene,"native_y4m",assume),audio_aligned:true,hash:a.id.clone(),allow_seek:true,hdr_signal:None,hdr_filter:None,provider:Kind::NativeY4m,d3d11:false,hardware_eligible:false,hevc_eligible:false})
   }
   let index=if preview_side.is_some()&&!hdr{douno_media_io::temporal_index::inspect(&a.path,&a.id,&||false)?}else{douno_media_io::vfr::inspect(&a.path)?};
   let o=douno_media_io::checked(Command::new(std::env::var_os("DOUNO_FFPROBE").unwrap_or_else(||"ffprobe".into())).args(["-v","error","-show_streams","-of","json"]).arg(&a.path))?;let j:Value=serde_json::from_slice(&o.stdout)?;let ss=j["streams"].as_array().ok_or("missing streams")?;let v=ss.iter().find(|v|v["codec_type"]=="video").ok_or("missing video")?;
@@ -33,8 +36,9 @@ impl Source {
   if !matches!(v["sample_aspect_ratio"].as_str(),None|Some("1:1")|Some("0:1")|Some("N/A")){return Err("non-square sample aspect ratio requires explicit conform before exact rendering".into())}
   if v["tags"]["rotate"].as_str().is_some_and(|s|s!="0")||v["side_data_list"].as_array().is_some_and(|a|a.iter().any(|s|s["side_data_type"].as_str()==Some("Display Matrix"))){return Err("display matrix or rotation requires explicit conform".into())}
   if !matches!(v["field_order"].as_str(),None|Some("progressive")|Some("unknown")){return Err("interlaced video requires explicit conform".into())}
-  let hdr_signal=if hdr{Some(crate::hdr_pipeline::signal(v)?)}else{None};
-  let mut hdr_filter=hdr_signal.map(|s|crate::hdr_pipeline::input_filter(s,v["color_range"]=="pc"));
+  let camera_log=if let Some(s)=camera{Some(camera_log_raster(s,v)?)}else{None};
+   let hdr_signal=if hdr&&camera_log.is_none(){Some(crate::hdr_pipeline::signal(v)?)}else{None};
+  let mut hdr_filter=if camera_log.is_some(){Some("showinfo,format=rgba64le".into())}else{hdr_signal.map(|s|crate::hdr_pipeline::input_filter(s,v["color_range"]=="pc"))};
   let side=preview_side.map(|x|x as u64).unwrap_or(w.max(h)).min(w.max(h));let sw=(w*side/w.max(h)).max(1);let sh=(h*side/w.max(h)).max(1);
   let transfer=if hdr{Transfer::Bt709}else{
   let unknown=|s:&str|matches!(s,"unknown"|"unspecified"|"reserved");
@@ -56,10 +60,11 @@ impl Source {
    hdr_filter=Some(format!("showinfo,{}",douno_media_io::opaque709_rgba64_filter(sw as usize,sh as usize)));
   }
   let mut audio_aligned=!a.map.has_audio;if let Some(audio)=ss.iter().find(|s|s["codec_type"]=="audio"){audio_aligned=audio_origin_matches(&index,audio);}
-  let raster=match hdr_signal{Some(crate::hdr_pipeline::Signal::Sdr709)=>douno_color::authority::RasterDomain::Linear2020Relative,Some(crate::hdr_pipeline::Signal::Pq2020)=>douno_color::authority::RasterDomain::Pq2020,Some(crate::hdr_pipeline::Signal::Hlg2020)=>douno_color::authority::RasterDomain::Hlg2020,None=>douno_color::authority::RasterDomain::legacy(transfer)};
+  let raster=if camera_log.is_some(){douno_color::authority::RasterDomain::CameraLogRgb}else{match hdr_signal{Some(crate::hdr_pipeline::Signal::Sdr709)=>douno_color::authority::RasterDomain::Linear2020Relative,Some(crate::hdr_pipeline::Signal::Pq2020)=>douno_color::authority::RasterDomain::Pq2020,Some(crate::hdr_pipeline::Signal::Hlg2020)=>douno_color::authority::RasterDomain::Hlg2020,None=>douno_color::authority::RasterDomain::legacy(transfer)}};
   let tags=serde_json::json!({"primaries":v["color_primaries"],"matrix":v["color_space"],"transfer":v["color_transfer"],"range":v["color_range"],"pixel_format":v["pix_fmt"],"codec_name":v["codec_name"],"sample_aspect_ratio":v["sample_aspect_ratio"],"field_order":v["field_order"],"bits_per_raw_sample":v["bits_per_raw_sample"],"chroma_location":v["chroma_location"],"side_data":v["side_data_list"]});
-  let color_authority=ColorReceipt::new(&a.id,tags,raster,"external_rgba64",assume);
-  Ok(Self{path:a.path.clone(),index,w:sw as usize,h:sh as usize,original_w:w as usize,original_h:h as usize,transfer,color_authority,audio_aligned,hash:a.id.clone(),allow_seek:preview_side.is_some(),hdr_signal,hdr_filter,provider:Kind::External,d3d11:false,hardware_eligible:!hdr&&v["codec_name"]=="h264"&&v["pix_fmt"]=="yuv420p"&&primaries_direct(&v),hevc_eligible:!hdr&&v["codec_name"]=="hevc"&&v["pix_fmt"]=="yuv420p"&&primaries_direct(&v)})
+  let mut tags=tags;if let Some(s)=camera{tags["explicit_camera_space"]=serde_json::to_value(s)?;}
+   let color_authority=ColorReceipt::new(&a.id,tags,raster,if camera_log.is_some(){"explicit_camera_log_rgb64"}else{"external_rgba64"},assume);
+  Ok(Self{camera_log,path:a.path.clone(),index,w:sw as usize,h:sh as usize,original_w:w as usize,original_h:h as usize,transfer,color_authority,audio_aligned,hash:a.id.clone(),allow_seek:preview_side.is_some(),hdr_signal,hdr_filter,provider:Kind::External,d3d11:false,hardware_eligible:!hdr&&v["codec_name"]=="h264"&&v["pix_fmt"]=="yuv420p"&&primaries_direct(&v),hevc_eligible:!hdr&&v["codec_name"]=="hevc"&&v["pix_fmt"]=="yuv420p"&&primaries_direct(&v)})
  }
  pub fn ordinal(&self,sample:u64)->Result<usize>{let i=&self.index;let origin=i.pts[0]as i128;let scale=i.num as i128*SR as i128;let t=sample as i128*i.den as i128;if (i.end as i128-origin)*scale<=t{return Err("source time outside indexed presentation".into())}Ok(i.pts.partition_point(|&p|(p as i128-origin)*scale<=t).saturating_sub(1))}
  pub(crate) fn original_geometry_within_hardware_budget(&self)->bool{self.original_w<=3840&&self.original_h<=2160}
@@ -116,3 +121,14 @@ pub fn aligned_audio_only(path:&Path)->Result<bool>{let o=douno_media_io::checke
 pub fn load_at(decoders:&mut std::collections::BTreeMap<u64,Decoder>,id:u64,s:&Source,target:usize,opens:&mut u64,cancel:&dyn Fn()->bool)->Result<()>{load_at_observed(decoders,id,s,target,opens,cancel,&mut |_,_|{})}
 /// Observe only validated PTS/geometry samples actually decoded; no disposable-frame assumptions.
 pub(crate) fn load_at_observed(decoders:&mut std::collections::BTreeMap<u64,Decoder>,id:u64,s:&Source,target:usize,opens:&mut u64,cancel:&dyn Fn()->bool,observe:&mut dyn FnMut(usize,&[u8]))->Result<()>{let i=s.index.key_ordinals.partition_point(|&k|k<=target);let anchor=if s.allow_seek&&i>0{s.index.key_ordinals[i-1]}else{0};let reopen=decoders.get(&id).is_none_or(|d|s.provider!=Kind::NativeY4m&&(d.backward(target)||anchor>d.next.saturating_add(120)));if reopen{decoders.remove(&id);let start=Decoder::start_at(s,anchor).or_else(|_|Decoder::start(s))?;decoders.insert(id,start);*opens+=1;}let r=decoders.get_mut(&id).unwrap().load_observed(s,target,cancel,observe);if r.is_err()&&!cancel()&&s.provider!=Kind::NativeY4m{decoders.remove(&id);decoders.insert(id,Decoder::start(s)?);*opens+=1;decoders.get_mut(&id).unwrap().load_observed(s,target,cancel,observe)}else{r}}
+
+fn camera_log_raster(space:douno_color::craft_full::ColorSpace,v:&Value)->Result<CameraLogRaster>{
+ use douno_color::craft_full::{Gamut,Range,spaces::{gamut_matrix,to_f32},transform::decode_channel};
+ if !space.is_log()||v["color_range"]!="pc"||v["color_space"]!="gbr"||!matches!(v["pix_fmt"].as_str(),Some("gbrp10le"|"gbrp12le"|"gbrp16le"|"rgb48le")){return Err("Camera Log requires explicit full-range opaque high-depth RGB; YUV/RAW need separate adapters".into())}
+ let table=(0..=65535).map(|i|decode_channel(i as f64/65535.,space.curve(),Range::Full)as f32).collect::<Vec<_>>();
+ if table.iter().any(|v|!v.is_finite()){return Err("Camera Log table overflow".into())}
+ Ok(CameraLogRaster{table,matrix:to_f32(&gamut_matrix(space.gamut(),Gamut::Bt2020))})
+}
+#[cfg(test)]mod camera_log_tests{use super::*;use douno_color::craft_full::ColorSpace;
+ #[test]fn declared_rgb_admission(){let tags=serde_json::json!({"color_range":"pc","color_space":"gbr","pix_fmt":"gbrp10le"});let p=camera_log_raster(ColorSpace::SLog3SGamut3,&tags).unwrap();assert!(p.table[0]<0.&&p.table[65535]>1.);let mut wrong=tags;wrong["pix_fmt"]=serde_json::json!("yuv420p10le");assert!(camera_log_raster(ColorSpace::SLog3SGamut3,&wrong).is_err());}
+}

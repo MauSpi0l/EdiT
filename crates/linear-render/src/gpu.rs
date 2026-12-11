@@ -17,6 +17,9 @@ impl Backend{
  pub fn resident_begin(&mut self,b:&[Pixel])->Result<()>{#[cfg(feature="gpu")] if let Some(g)=&mut self.device{return g.begin(b)}let _=b;Err("resident backend unavailable".into())}
  pub fn resident_push(&mut self,a:&[Pixel],mode:Blend)->Result<()>{#[cfg(feature="gpu")] if let Some(g)=&mut self.device{g.push(a,mode)?;self.dispatches+=1;return Ok(())}let _=(a,mode);Err("resident backend unavailable".into())}
  pub fn resident_exposure(&mut self,gain:f32,strength:f32)->Result<()>{#[cfg(feature="gpu")] if let Some(g)=&mut self.device{g.pointwise([6,gain.to_bits(),strength.to_bits(),0,0,0,0])?;self.dispatches+=1;return Ok(())}let _=(gain,strength);Err("resident backend unavailable".into())}
+ pub(crate) fn strict(&self)->bool{self.requested==Provider::Gpu}
+ pub(crate) fn resident_open_curve(&mut self,data:&[[f32;4]],axis:u32,strength:f32,scale:f32,extra:u32)->Result<()>{#[cfg(feature="gpu")] if let Some(g)=&mut self.device{g.open_curve(data,axis,strength,scale,extra)?;self.dispatches+=1;return Ok(())}let _=(data,axis,strength,scale,extra);Err("resident backend unavailable".into())}
+ pub fn resident_open_exposure(&mut self,gain:f32,strength:f32)->Result<()>{#[cfg(feature="gpu")] if let Some(g)=&mut self.device{g.pointwise([8,gain.to_bits(),strength.to_bits(),0,0,0,0])?;self.dispatches+=1;return Ok(())}let _=(gain,strength);Err("resident backend unavailable".into())}
  pub fn resident_vignette(&mut self,geometry:[u32;5])->Result<()>{#[cfg(feature="gpu")] if let Some(g)=&mut self.device{g.vignette(geometry)?;self.dispatches+=1;return Ok(())}let _=geometry;Err("resident backend unavailable".into())}
  pub fn resident_lut(&mut self,lut:&douno_color::advanced::Lut3d)->Result<bool>{#[cfg(feature="gpu")] if let Some(g)=&mut self.device{if lut.data.len()+2>g.capacity(){return Ok(false)}g.lut(lut)?;self.dispatches+=1;return Ok(true)}let _=lut;Ok(false)}
  pub fn resident_finish(&mut self,b:&mut [Pixel])->Result<()>{#[cfg(feature="gpu")] if let Some(g)=&mut self.device{return g.finish(b)}let _=b;Err("resident backend unavailable".into())}
@@ -86,6 +89,20 @@ mod native{
  use super::*;
  fn compare(a:&[Pixel],b:&[Pixel],tol:f32)->f32{assert_eq!(a.len(),b.len());let max=a.iter().zip(b).map(|(x,y)|(x.a-y.a).abs().max((0..3).map(|i|(x.rgb[i]-y.rgb[i]).abs()).fold(0f32,f32::max))).fold(0f32,f32::max);assert!(max<=tol,"GPU parity {max} > {tol}");max}
  #[test]
+ #[ignore="requires physical GPU; run locally in release mode"]
+ fn ce2_physical_gpu_bench(){
+  use crate::scene_program::SceneProgram;
+  use douno_color::{authority::scene::{ScenePixel,primary::{PrimaryStack,Control,Influence,Primary}},craft_full::Gamut};
+  let n=65536usize;let mut gpu=Gpu::new(n).unwrap();assert!(matches!(gpu.info.device_type,wgpu::DeviceType::IntegratedGpu|wgpu::DeviceType::DiscreteGpu),"physical GPU required");
+  let input=(0..n).map(|i|Pixel::from_straight([(i as f32%4096.-2048.)/128.,0.18,16.],1.)).collect::<Vec<_>>();
+  let program=SceneProgram{primaries:PrimaryStack{controls:vec![Control{influence:Influence::All,strength:0.37,operations:vec![Primary::Exposure{ev:1.}]}]},..Default::default()};let p=program.prepare(0).unwrap();
+  let cpu=||input.iter().map(|v|{let x=p.apply(ScenePixel::new(v.rgb,1.,Gamut::Bt709).unwrap(),0.5,0.5).unwrap();Pixel::from_straight(x.rgb(),1.)}).collect::<Vec<_>>();
+  let mut ct=vec![];let mut gt=vec![];let mut error=0f32;
+  for i in 0..65{let start=std::time::Instant::now();let want=cpu();let a=start.elapsed().as_secs_f64()*1000.;let mut got=input.clone();let start=std::time::Instant::now();gpu.begin(&input).unwrap();gpu.pointwise([8,2f32.to_bits(),0.37f32.to_bits(),0,0,0,0]).unwrap();gpu.finish(&mut got).unwrap();let b=start.elapsed().as_secs_f64()*1000.;error=error.max(compare(&got,&want,1e-4));if i>=5{ct.push(a);gt.push(b)}}
+  fn stats(mut v:Vec<f64>)->serde_json::Value{v.sort_by(f64::total_cmp);serde_json::json!({"n":v.len(),"median_ms":v[v.len()/2],"p99_ms":v[((v.len()as f64*0.99).ceil()as usize).min(v.len())-1]})}
+  println!("CE2_PHYSICAL_KERNEL {}",serde_json::json!({"adapter":gpu.adapter_report(),"physical_adapter":true,"monitor_measured":false,"pixels":n,"cpu":stats(ct),"gpu_including_upload_readback":stats(gt),"max_abs_error":error,"scope":"single tile exposure only; not full timeline FPS"}));
+ }
+ #[test]
  #[ignore="requires a Vulkan software adapter; dedicated GPU CI"]
  fn software_dispatch_parity(){
    let invalid=Gpu::new_with(256,"this is not valid WGSL",true);
@@ -107,6 +124,22 @@ mod native{
    let mut got=b;g.begin(&b).unwrap();g.push(&a,Blend::Normal).unwrap();g.finish(&mut got).unwrap();
    let want=[a[0].over(b[0],Blend::Normal),a[1].over(b[1],Blend::Normal)];
    compare(&got,&want,1e-5);assert!(got[0].rgb[0]>1.&&got[1].rgb[0]>1.);
+   // Actual shader dispatch: signed and extended scene exposure, with alpha.
+   let a=(0..4096).map(|i|Pixel::from_straight([(i as f32-2048.)/64.,0.18,32.],(i%101)as f32/100.)).collect::<Vec<_>>();
+   let mut got=a.clone();g.begin(&a).unwrap();g.pointwise([8,2f32.to_bits(),0.37f32.to_bits(),0,0,0,0]).unwrap();g.finish(&mut got).unwrap();
+   let want=a.iter().map(|p|Pixel{rgb:p.rgb.map(|v|v*(1.-0.37)+v*2.*0.37),a:p.a}).collect::<Vec<_>>();
+   let ce2_error=compare(&got,&want,1e-5);println!("CE2_GPU_EXPOSURE_PARITY max_abs_error={ce2_error}");
+   // Real GPU polynomial dispatch compared with independent FP64 prepared curve.
+   use douno_color::authority::scene::{Extrapolation,curves::{CurveSpec,Interpolation}};
+   for interpolation in [Interpolation::Linear,Interpolation::Cubic,Interpolation::Hermite,Interpolation::Pchip]{
+    for extra in [Extrapolation::Linear,Extrapolation::Hold]{
+     let spec=CurveSpec{points:vec![[0.,0.],[0.5,0.3],[1.,1.]],interpolation,extrapolation:extra,tangents:if interpolation==Interpolation::Hermite{vec![0.5,1.,1.5]}else{vec![]},periodic:false,monotone:true,no_overshoot:true};
+     let c=spec.prepare().unwrap();let(mut data,extra)=c.gpu_pack().unwrap();data.insert(0,[0.212639,0.7151687,0.0721923,0.]);
+     let a=(0..4096).map(|i|Pixel::from_straight([-1.+i as f32/256.,0.18,2.],1.)).collect::<Vec<_>>();let mut got=a.clone();
+     g.begin(&a).unwrap();g.open_curve(&data,0,0.67,1.,extra).unwrap();g.finish(&mut got).unwrap();
+     let want=a.iter().map(|p|Pixel{rgb:p.rgb.map(|v|v*(1.-0.67)+c.sample(v as f64).unwrap()as f32*0.67),a:1.}).collect::<Vec<_>>();let error=compare(&got,&want,2e-5);println!("CE2_GPU_CURVE_PARITY {:?} {} max_abs_error={error}",interpolation,extra);
+    }
+   }
    // Nontrivial cube: every tetrahedron, non-identity channel interaction, domain endpoints.
    let l=douno_color::advanced::Lut3d{size:3,min:[0.;3],max:[1.;3],data:(0..27).map(|i|{let x=(i%3)as f32/2.;let y=(i/3%3)as f32/2.;let z=(i/9)as f32/2.;[0.1+0.6*x+0.2*y*z,0.05+0.7*y+0.2*x*z,0.1+0.6*z+0.2*x*y]}).collect()};
    let bg=(0..4096).map(|i|Pixel{rgb:[(i%17)as f32/16.,(i/17%17)as f32/16.,(i/289%17)as f32/16.],a:1.}).collect::<Vec<_>>();

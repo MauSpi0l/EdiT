@@ -1,7 +1,7 @@
 name: CE2 mathematical and compositor gate
 on:
   push:
-    branches: ['feature/ce2-professional-curves','integration/**']
+    branches: ['feature/ce2-professional-curves','feature/ce2-production-closure','integration/**']
     paths: ['crates/**','frontend/luma/studio/native-session/**','.github/workflows/ce2-color.yml']
   workflow_dispatch:
 permissions:
@@ -20,7 +20,15 @@ jobs:
         run: cargo test --locked -p douno-color --lib
       - name: CE2 compositor tests
         run: cargo test --locked -p douno-linear-render --lib scene_program
+      - name: Explicit camera Log admission tests
+        run: cargo test --locked -p douno-linear-render --lib camera_log_tests
+      - name: GPU compilation
+        run: cargo check --locked -p douno-linear-render --features gpu
       - name: Studio journal compilation
         run: cargo check --locked -p douno-studio --lib
+      - name: Comparison harness syntax and digital self-check
+        run: |
+          python3 tools/craft-media-bridge/ce2_compare.py generate /tmp/ce2-ramp.rgb32f
+          python3 tools/craft-media-bridge/ce2_compare.py compare /tmp/ce2-ramp.rgb32f /tmp/ce2-ramp.rgb32f
       - name: Native Studio script syntax
         run: node --check frontend/luma/studio/native-session/app.js
