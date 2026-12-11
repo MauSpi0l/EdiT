@@ -369,31 +369,34 @@ $('deliver').onclick=()=>work(async()=>{
 });
 // Visual Color Studio uses the exact journal program, not a display filter.
 let colorDraft=null,colorProof=null,colorSide='after',colorNode=-1;
-const neutralGrade=()=>({exposure_milli_ev:0,saturation_ppm:1000000,contrast_ppm:1000000,vibrance_ppm:0,black_lift_ppm:0,shoulder_ppm:0,warm_protection_ppm:0,tint_ppm:Array.from({length:3},()=>[0,0,0]),zones_milli_ev:Array(7).fill(0),master_curve_ppm:[],channel_curves_ppm:[[],[],[]],matrix_ppm:[[1000000,0,0],[0,1000000,0],[0,0,1000000]],selective_curves:[[],[],[],[],[],[]],strength_ppm:1000000,strength_keys:[],qualifier:null,region:null,invert_region:false});
+const neutralPrimaries=()=>({lift_ppm:[0,0,0],gamma_ppm:[1000000,1000000,1000000],gain_ppm:[1000000,1000000,1000000],offset_ppm:[0,0,0]});
+const neutralGrade=()=>({auto_origin:false,primaries:neutralPrimaries(),exposure_milli_ev:0,saturation_ppm:1000000,contrast_ppm:1000000,vibrance_ppm:0,black_lift_ppm:0,shoulder_ppm:0,warm_protection_ppm:0,tint_ppm:Array.from({length:3},()=>[0,0,0]),zones_milli_ev:Array(7).fill(0),master_curve_ppm:[],channel_curves_ppm:[[],[],[]],matrix_ppm:[[1000000,0,0],[0,1000000,0],[0,0,1000000]],selective_curves:[[],[],[],[],[],[]],strength_ppm:1000000,strength_keys:[],qualifier:null,region:null,invert_region:false});
 const blankProgram=()=>({domain:'sdr',nodes:[],output:0,lut_cube:null});
 function colorItem(){return state?.tracks.filter(t=>t.role==='video').flatMap(t=>t.items).find(i=>i.id===$('gradeClip').value&&!i.locked)}
 function colorBound(){const i=colorItem();return !!(i&&colorDraft&&colorDraft.id===i.id&&colorDraft.rev===state.status.revision&&colorDraft.digest===state.status.document_sha256&&colorDraft.source===i.source_id)}
 function clearColorProof(){colorProof=null;$('gradeCompare').hidden=true;$('gradeReport').textContent=''}
 function colorChanged(){invalidate();clearColorProof();if(colorBound())$('gradeProgram').value=JSON.stringify(colorDraft.program)}
-function resetColorBinding(){colorDraft=null;colorNode=-1;clearColorProof();$('gradeLoaded').textContent='Carga la corrección de este clip.';$('gradeProgram').value='';drawColorNodes()}
+function resetColorBinding(){$('gradeAdvice').textContent='';colorDraft=null;colorNode=-1;clearColorProof();$('gradeLoaded').textContent='Carga la corrección de este clip.';$('gradeProgram').value='';drawColorNodes()}
 function editableGrade(){return colorBound()&&colorDraft.program.nodes[colorNode]?.op==='visual'?colorDraft.program.nodes[colorNode].grade:null}
 function drawColorNodes(){
  const bound=colorBound(),p=bound?colorDraft.program:blankProgram();
- $('gradeNode').replaceChildren(...p.nodes.map((n,i)=>option(i,(i+1)+' · '+(n.op==='visual'?'Ajuste visual':n.op==='mix'?'Mezcla de nodos':'Ajuste histórico')+(p.output===i+1?' · salida':''))));
+ $('gradeNode').replaceChildren(...p.nodes.map((n,i)=>option(i,(i+1)+' · '+(n.op==='visual'?(n.grade.auto_origin?'Balance inteligente':'Ajuste visual'):n.op==='mix'?'Mezcla de nodos':'Ajuste histórico')+(p.output===i+1?' · salida':''))));
  $('gradeNode').value=String(colorNode);
  $('gradeFields').inert=!editableGrade();$('gradeAdd').disabled=!bound||p.nodes.length>=32;$('gradeReset').disabled=!editableGrade();$('gradePreview').disabled=!bound;$('gradeLut').disabled=!bound;$('gradeLutClear').disabled=!bound;$('gradeJsonLoad').disabled=!bound;
  $('gradeLutState').textContent=p.lut_cube?'LUT cargada · se aplica después del grafo':'Sin LUT';
+ const ref=$('gradeReference'),old=ref.value;ref.replaceChildren(option('','Balance natural'),...(state?.tracks||[]).filter(t=>t.role==='video').flatMap(t=>t.items.filter(i=>i.id!==$('gradeClip').value).map(i=>option(i.id,i.name+' · '+t.id))));if([...ref.options].some(o=>o.value===old))ref.value=old;$('gradeAuto').disabled=!colorItem();
  drawColorFields();
 }
 function addColorNode(){if(!colorBound()||colorDraft.program.nodes.length>=32)return;const p=colorDraft.program;p.nodes.push({op:'visual',input:p.output,grade:neutralGrade()});p.output=p.nodes.length;colorNode=p.nodes.length-1;colorChanged();drawColorNodes()}
-function normalizeVisual(p){if(!p||p.domain!=='sdr'||!Array.isArray(p.nodes)||p.nodes.length>32||!Number.isInteger(p.output)||p.output<0||p.output>p.nodes.length)throw Error('Programa SDR no compatible');for(const n of p.nodes)if(n.op==='visual')n.grade={...neutralGrade(),...n.grade};return p}
+function normalizeVisual(p){if(!p||p.domain!=='sdr'||!Array.isArray(p.nodes)||p.nodes.length>32||!Number.isInteger(p.output)||p.output<0||p.output>p.nodes.length)throw Error('Programa SDR no compatible');for(const n of p.nodes)if(n.op==='visual')n.grade={...neutralGrade(),...n.grade,primaries:{...neutralPrimaries(),...n.grade?.primaries}};return p}
 $('gradeClip').onchange=()=>{invalidate();resetColorBinding()};
-$('gradeLoad').onclick=()=>work(async()=>{const item=colorItem();if(!item)throw Error('Selecciona un clip desbloqueado');invalidate();resetColorBinding();const epoch=formEpoch,stamp=state.status,v=await rpc({method:'color_read',revision:stamp.revision,document_sha256:stamp.document_sha256,id:item.id});if(epoch!==formEpoch||v.id!==item.id||v.source_sha256!==item.source_id||v.revision!==stamp.revision||v.document_sha256!==stamp.document_sha256||colorItem()?.id!==item.id)throw Error('Lectura obsoleta');
+async function loadColor(){const item=colorItem();if(!item)throw Error('Selecciona un clip desbloqueado');invalidate();resetColorBinding();const epoch=formEpoch,stamp=state.status,v=await rpc({method:'color_read',revision:stamp.revision,document_sha256:stamp.document_sha256,id:item.id});if(epoch!==formEpoch||v.id!==item.id||v.source_sha256!==item.source_id||v.revision!==stamp.revision||v.document_sha256!==stamp.document_sha256||colorItem()?.id!==item.id)throw Error('Lectura obsoleta');
  if(v.program&&v.program.domain!=='sdr'){ $('gradeLoaded').textContent='Corrección HDR existente: no se sustituye desde este espacio SDR.';return }
  colorDraft={id:item.id,source:item.source_id,rev:stamp.revision,digest:stamp.document_sha256,program:normalizeVisual(v.program||blankProgram())};
  colorNode=colorDraft.program.nodes.length-1;$('gradeLoaded').textContent='Corrección cargada · revisión '+stamp.revision;
  if(colorNode<0)addColorNode();else{colorChanged();drawColorNodes()}
-});
+}
+$('gradeLoad').onclick=()=>work(loadColor);
 $('gradeNode').onchange=()=>{colorNode=Number($('gradeNode').value);drawColorNodes()};
 $('gradeAdd').onclick=addColorNode;
 $('gradeReset').onclick=()=>{if(!editableGrade())return;colorDraft.program.nodes[colorNode].grade=neutralGrade();colorChanged();drawColorNodes()};
@@ -406,9 +409,21 @@ function numberControl(parent,label,value,min,max,step,change){
 }
 function checkControl(parent,label,value,change){const l=document.createElement('label'),e=document.createElement('input');e.type='checkbox';e.checked=value;l.append(e,document.createTextNode(label));e.onchange=()=>{change(e.checked);colorChanged();drawColorFields()};parent.append(l)}
 function drawColorFields(){
- const g=editableGrade();for(const id of ['gradePrimary','gradeWheels','gradeZones','gradeMatrix','gradeQualifier','gradeRegion','gradeKeys','gradePoints'])$(id).replaceChildren();if(!g)return;
+ const g=editableGrade();for(const id of ['gradePrimary','gradeLGGO','gradeWheels','gradeZones','gradeMatrix','gradeQualifier','gradeRegion','gradeKeys','gradePoints'])$(id).replaceChildren();if(!g)return;
  const primary=[['Exposición (EV)','exposure_milli_ev',1000,-4,4,.1],['Saturación','saturation_ppm',1e6,0,3,.05],['Contraste','contrast_ppm',1e6,.4,2.5,.05],['Vibrance','vibrance_ppm',1e6,-1,1,.05],['Elevación de negros','black_lift_ppm',1e6,0,.2,.01],['Compresión de luces','shoulder_ppm',1e6,0,1,.05],['Protección de tonos cálidos','warm_protection_ppm',1e6,0,1,.05],['Intensidad','strength_ppm',1e6,0,1,.05]];
  for(const [l,k,d,min,max,step] of primary)numberControl($('gradePrimary'),l,g[k]/d,min,max,step,v=>g[k]=Math.round(v*d));
+ // True primaries, separate from the original three tint wheels.
+ for(const [key,label,min,max,neutral,amplitude]of [['lift_ppm','Lift',-.25,.25,0,.12],['gamma_ppm','Gamma',.25,4,1,.4],['gain_ppm','Gain',.25,4,1,.4],['offset_ppm','Offset',-.25,.25,0,.12]]){
+  const section=document.createElement('div'),title=document.createElement('strong'),wheel=document.createElement('canvas');section.className='color-wheel';title.textContent=label;wheel.width=132;wheel.height=132;wheel.setAttribute('aria-label',label+' · balance RGB');section.append(title,wheel);$('gradeLGGO').append(section);
+  const c=wheel.getContext('2d'),cx=66,cy=66,r=60;for(let h=0;h<360;h++){c.beginPath();c.moveTo(cx,cy);c.arc(cx,cy,r,h*Math.PI/180,(h+1.2)*Math.PI/180);c.closePath();c.fillStyle='hsl('+h+',85%,50%)';c.fill()}const fade=c.createRadialGradient(cx,cy,0,cx,cy,r);fade.addColorStop(0,'#aaa');fade.addColorStop(1,'#aaa0');c.fillStyle=fade;c.beginPath();c.arc(cx,cy,r,0,Math.PI*2);c.fill();
+  const values=g.primaries[key].map(v=>v/1e6),mean=values.reduce((a,b)=>a+b,0)/3;
+  const tx=(2*values[0]-values[1]-values[2])/3,ty=(values[1]-values[2])/Math.sqrt(3),len=Math.hypot(tx,ty),scale=len?Math.min(1,len/amplitude)*r/len:0;
+  c.beginPath();c.arc(cx+tx*scale,cy+ty*scale,5,0,Math.PI*2);c.strokeStyle='#111';c.lineWidth=4;c.stroke();c.strokeStyle='#fff';c.lineWidth=2;c.stroke();
+  wheel.onclick=e=>{const box=wheel.getBoundingClientRect(),x=(e.clientX-box.left)*132/box.width-cx,y=(e.clientY-box.top)*132/box.height-cy,amp=Math.min(1,Math.hypot(x,y)/r)*amplitude,angle=Math.atan2(y,x);g.primaries[key]=[0,2*Math.PI/3,4*Math.PI/3].map(t=>Math.round(Math.min(max,Math.max(min,mean+Math.cos(angle-t)*amp))*1e6));colorChanged();drawColorFields()};
+  const master=document.createElement('div');master.className='color-master';section.append(master);numberControl(master,'Maestro',Number(mean.toFixed(3)),min,max,.01,v=>{g.primaries[key]=values.map(x=>Math.round(Math.min(max,Math.max(min,x+v-mean))*1e6));drawColorFields()});
+  for(let k=0;k<3;k++)numberControl(section,['R','G','B'][k],values[k],min,max,.01,v=>g.primaries[key][k]=Math.round(v*1e6));
+  const reset=document.createElement('button');reset.textContent='Neutralizar '+label;reset.className='color-master button';reset.onclick=()=>{g.primaries[key]=Array(3).fill(Math.round(neutral*1e6));colorChanged();drawColorFields()};section.append(reset);
+ }
  for(let z=0;z<3;z++){
   const section=document.createElement('div'),title=document.createElement('strong'),wheel=document.createElement('canvas');section.className='color-wheel';title.textContent=['Sombras','Medios','Luces'][z];wheel.width=132;wheel.height=132;wheel.setAttribute('aria-label',title.textContent+' · tinte RGB');section.append(title,wheel);$('gradeWheels').append(section);
   const ctx=wheel.getContext('2d'),cx=66,cy=66,r=60;for(let h=0;h<360;h++){ctx.beginPath();ctx.moveTo(cx,cy);ctx.arc(cx,cy,r,h*Math.PI/180,(h+1.2)*Math.PI/180);ctx.closePath();ctx.fillStyle='hsl('+h+',85%,50%)';ctx.fill()}const fade=ctx.createRadialGradient(cx,cy,0,cx,cy,r);fade.addColorStop(0,'#aaa');fade.addColorStop(1,'#aaa0');ctx.fillStyle=fade;ctx.beginPath();ctx.arc(cx,cy,r,0,Math.PI*2);ctx.fill();const [red,green,blue]=g.tint_ppm[z].map(v=>v/1e6),tx=(2*red-green-blue)/3,ty=(green-blue)/Math.sqrt(3),len=Math.hypot(tx,ty),gain=len>0?Math.min(1,len/.35)*r/len:0;ctx.beginPath();ctx.arc(cx+tx*gain,cy+ty*gain,5,0,Math.PI*2);ctx.strokeStyle='#141414';ctx.lineWidth=4;ctx.stroke();ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.stroke();
@@ -481,7 +496,7 @@ function drawColorProof(){
  const out=g.getImageData(0,0,W,H);let peak=1;for(const n of density)peak=Math.max(peak,n);for(let i=0;i<W*H;i++){for(let k=0;k<3;k++){const d=density[i*3+k];if(d)out.data[i*4+k]=Math.max(out.data[i*4+k],Math.round(255*Math.log1p(d)/Math.log1p(peak)))}out.data[i*4+3]=255}g.putImageData(out,0,0)
 }
 $('gradeBefore').onclick=()=>{colorSide='before';drawColorProof()};$('gradeAfter').onclick=()=>{colorSide='after';drawColorProof()};$('gradeScope').onchange=drawColorProof;
-$('gradePreview').onclick=()=>work(async()=>{
+async function previewColor(){
  const item=colorItem();if(!item||!colorBound())throw Error('Carga la corrección vigente del clip');
  if($('gradeProgram').value!==JSON.stringify(colorDraft.program))throw Error('Carga el programa manual o vuelve a editar visualmente antes de validar');
  const program=structuredClone(colorDraft.program),op={op:'set_color_program',id:item.id,source_sha256:item.source_id,program};
@@ -492,6 +507,38 @@ $('gradePreview').onclick=()=>work(async()=>{
  colorProof={before,after,scopes:{before:v.before,after:v.after}};colorSide='after';$('gradeCompare').hidden=false;drawColorProof();
  prepared=request;preparedImpact=impact;$('receipt').textContent=JSON.stringify(impact,null,2);$('commit').disabled=false;$('cancelEdit').disabled=false;drawImpact(impact);
  $('gradeReport').textContent='Frame '+v.frame+' · prueba de la composición completa.\n'+JSON.stringify({before:v.before.channels,after:v.after.channels,before_sha256:v.before_sha256,after_sha256:v.after_sha256},null,2);say('Corrección comparada · confirma para guardar');
+}
+$('gradePreview').onclick=()=>work(previewColor);
+
+// Insert the automatic grade at source slot zero, retaining all graph
+// dependencies and LUT. Re-running replaces the existing first automatic node.
+function insertAutoGrade(p,grade){
+ const next=structuredClone(p),g={...neutralGrade(),...grade,primaries:{...neutralPrimaries(),...grade.primaries},auto_origin:true};
+ const autos=next.nodes.map((n,i)=>n.op==='visual'&&n.grade.auto_origin?i:-1).filter(i=>i>=0);
+ if(autos.length){if(autos.length!==1||autos[0]!==0||next.nodes[0].input!==0)throw Error('Ya existe una corrección automática no inicial; edítala manualmente');next.nodes[0].grade=g;return next}
+ if(next.nodes.length>=32)throw Error('Grafo completo: no se puede añadir ajuste');
+ next.nodes=next.nodes.map(n=>{if(n.op==='mix')return {...n,a:n.a+1,b:n.b+1};return {...n,input:n.input+1}});
+ next.nodes.unshift({op:'visual',input:0,grade:g});next.output++;return next
+}
+for(const id of ['gradeReference','gradeAutoStrength','gradeProtect','gradeProtectHue'])$(id).oninput=()=>{invalidate();$('gradeAdvice').textContent=''};
+$('gradeAuto').onclick=()=>work(async()=>{
+ if(!colorBound())await loadColor();if(!colorBound())throw Error('No hay clip SDR editable');
+ if($('gradeProgram').value!==JSON.stringify(colorDraft.program))throw Error('Carga primero el programa manual');
+ invalidate();const draft=colorDraft,epoch=formEpoch,item=colorItem(),reference=$('gradeReference').value||null,protect=$('gradeProtect').checked?Number($('gradeProtectHue').value):null;
+ if(protect!==null&&(!Number.isInteger(protect)||protect<0||protect>360||$('gradeProtectHue').value===''))throw Error('Tono protegido inválido');
+ const strength=Math.round(Number($('gradeAutoStrength').value)*10000);
+ say('Analizando muestras originales…');
+ const v=await rpc({method:'color_advise',revision:draft.rev,document_sha256:draft.digest,id:item.id,reference,strength,protect_hue:protect});
+ if(epoch!==formEpoch||draft!==colorDraft||!colorBound()||v.id!==item.id||v.source_sha256!==item.source_id||v.revision!==draft.rev||v.document_sha256!==draft.digest)throw Error('Diagnóstico obsoleto');
+ const a=v.advice;
+ $('gradeAdvice').textContent='Muestras: '+v.sample_frames_local.length+' · '+(a.accepted?'Propuesta disponible':'Sin cambio seguro')+'\nMediana lineal: '+a.before.p50.toFixed(3)+' → '+a.after.p50.toFixed(3)+'\nP05/P95: '+a.before.p05.toFixed(3)+' / '+a.before.p95.toFixed(3)+'\nPíxeles cercanos al blanco: '+(a.before.white_fraction*100).toFixed(2)+'% → '+(a.after.white_fraction*100).toFixed(2)+'%\nDispersión temporal: '+a.before.temporal_ev_span.toFixed(2)+' EV\nObjetivo heurístico: '+a.objective_before.toFixed(3)+' → '+a.objective_after.toFixed(3)+'\nEvidencia de balance: '+(a.before.neutral_fraction*100).toFixed(1)+'% neutros candidatos\n'+a.reason;
+ if(!a.accepted){say('No se encontró una mejora segura; corrección conservada');return}
+ draft.program=insertAutoGrade(draft.program,a.grade);colorNode=0;colorChanged();drawColorNodes();
+ await previewColor();
 });
+$('gradeCalibrate').onclick=()=>work(async()=>{
+ const v=await rpc({method:'color_calibrate'});$('gradeCalibration').textContent=JSON.stringify(v,null,2);say(v.passed?'Patrones digitales verificados; calibración física no medida':'Instrumentos sin cualificar');
+});
+
 $('close').onclick=()=>work(async()=>{await rpc({method:'close'});closed=true;say('Sesión cerrada');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)});
 if(!/^[0-9a-f]{64}$/i.test(token)){say('Abre el enlace de sesión impreso por el motor Rust.');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)}else work(refresh);
