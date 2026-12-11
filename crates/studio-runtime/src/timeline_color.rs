@@ -71,21 +71,21 @@ pub(crate) fn cameras(d:&migration::Document)->Result<Vec<CameraGroup>>{
 pub(crate) fn set_camera(d:&mut migration::Document,g:&CameraGroup)->Result<()>{
  g.layer()?;let mut groups=cameras(d)?;
  let old=groups.iter().find(|v|v.id==g.id);
- for t in &d.sequence.tracks{if t.role!=crate::migration::Role::Video{continue}for i in &t.items{if let crate::migration::Source::Media(s)=&i.source{if i.locked&&(g.sources.contains(s)||old.is_some_and(|v|v.sources.contains(s))){return Err(err("Camera group would modify locked clip"))}}}}
- for s in &g.sources{if !d.sequence.tracks.iter().filter(|t|t.role==crate::migration::Role::Video).flat_map(|t|&t.items).any(|i|matches!(&i.source,crate::migration::Source::Media(x) if x==s)){return Err(err("Camera group requires a source in sequence"))}}
+ for t in &d.sequence.tracks{if t.role!=douno_core::project_v2::Role::Video{continue}for i in &t.items{if let douno_core::project_v2::Source::Media(s)=&i.source{if i.locked&&(g.sources.contains(s)||old.is_some_and(|v|v.sources.contains(s))){return Err(err("Camera group would modify locked clip"))}}}}
+ for s in &g.sources{if !d.sequence.tracks.iter().filter(|t|t.role==douno_core::project_v2::Role::Video).flat_map(|t|&t.items).any(|i|matches!(&i.source,douno_core::project_v2::Source::Media(x) if x==s)){return Err(err("Camera group requires a source in sequence"))}}
  if let Some(i)=groups.iter().position(|v|v.id==g.id){groups[i]=g.clone()}else{groups.push(g.clone())}
  d.settings.as_object_mut().ok_or("Invalid settings")?.insert(CAMERA_KEY.into(),serde_json::to_value(groups)?);cameras(d)?;Ok(())
 }
 pub(crate) fn remove_camera(d:&mut migration::Document,id:&str)->Result<()>{
  let mut groups=cameras(d)?;let g=groups.iter().find(|g|g.id==id).ok_or("Unknown camera group")?;
- if d.sequence.tracks.iter().filter(|t|t.role==crate::migration::Role::Video).flat_map(|t|&t.items).any(|i|i.locked&&matches!(&i.source,crate::migration::Source::Media(s) if g.sources.contains(s))){return Err(err("Camera group would modify locked clip"))}
+ if d.sequence.tracks.iter().filter(|t|t.role==douno_core::project_v2::Role::Video).flat_map(|t|&t.items).any(|i|i.locked&&matches!(&i.source,douno_core::project_v2::Source::Media(s) if g.sources.contains(s))){return Err(err("Camera group would modify locked clip"))}
  groups.retain(|g|g.id!=id);let s=d.settings.as_object_mut().ok_or("Invalid settings")?;if groups.is_empty(){s.remove(CAMERA_KEY);}else{s.insert(CAMERA_KEY.into(),serde_json::to_value(groups)?);}Ok(())
 }
 pub(crate) fn apply_cameras(d:&migration::Document,style:&mut douno_linear_render::compositor::Style)->Result<()>{
  style.groups.clear();style.clip_groups.clear();
  for g in cameras(d)?{style.groups.insert(g.id.clone(),vec![g.layer()?]);
- for (index,item) in d.sequence.tracks.iter().filter(|t|t.role==crate::migration::Role::Video).flat_map(|t|&t.items).enumerate(){
- if matches!(&item.source,crate::migration::Source::Media(s) if g.sources.contains(s)){
+ for (index,item) in d.sequence.tracks.iter().filter(|t|t.role==douno_core::project_v2::Role::Video).flat_map(|t|&t.items).enumerate(){
+ if matches!(&item.source,douno_core::project_v2::Source::Media(s) if g.sources.contains(s)){
   // Do not silently double-normalize a previously calibrated clip.
   if let Some(fx)=d.effects.get(&format!("color:{}",item.id)){let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;if let commands::Edit::SetColorProgram{program,..}=op{match program{douno_linear_render::color_program::Program::Sdr{nodes,..}=>{if nodes.iter().any(|n|matches!(n,douno_linear_render::color_program::GradeNode::Visual{grade,..} if grade.calibration_origin)){return Err(err("Remove individual calibration before assigning shared group"))}},_=>return Err(err("Camera groups currently require SDR"))}}}
   style.clip_groups.insert(index as u64+1,g.id.clone());
