@@ -92,7 +92,7 @@ fn stage_copy(path:&Path,target:&Path,bytes:u64,r:&Runner)->Result<String>{
 }
 fn span(i:&douno_core::project_v2::Item)->Result<(u64,u64)>{
     let a:u64=i.timeline.start.ticks.try_into()?;let z:u64=i.timeline.end_exclusive.ticks.try_into()?;
-    Ok((a.checked_mul(SPF).ok_or("timeline overflow")?,z.checked_mul(SPF).ok_or("timeline overflow")?))
+    let c=timebase::Clock::new(i.timeline.start.rate())?;Ok((c.boundary(a)?,c.boundary(z)?))
 }
 fn intersects(a:u64,z:u64,start:u64,end:u64)->bool{a<end&&z>start}
 pub fn render(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64)->Result<Value>{render_impl(journal,out,cache,start,count,mix,r,budget_mib,None)}
@@ -107,7 +107,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     r.check()?;
     let (doc,original,status)=commands::render_snapshot(journal)?;
     let seq=&doc.sequence;seq.validate()?;
-    if seq.profile.fps!=douno_core::Rational::FPS_30||seq.frames<=0||seq.frames as u64>MAX_FRAMES{return Err(err("Sequence audio currently supports 30 fps and 30 minutes"))}
+    timebase::Clock::new(seq.profile.fps)?.check_duration(seq.frames.try_into()?)?;
     let total:u64=seq.samples.try_into()?;let end=start.checked_add(count).ok_or("range overflow")?;
     if count==0||end>total{return Err(err("Audio range outside sequence"))}
     let preparation_start=if mix.dsp.active(){0}else{start};
@@ -143,14 +143,32 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
             if t.role==Role::Dialogue{
                 let Source::Media(asset)=&i.source else{return Err(err("Expected dialogue media"))};
                 let mut s=original.shots.iter().find(|s|&s.sha256==asset).ok_or("Unverified dialogue source")?.clone();
+                if i.linked_group.is_none(){
+                    if !media_ingestion::is_audio(&doc,asset)?{return Err(err("Unlinked dialogue requires verified audio-only source"))}
+                    let offset:u64=i.source_range.start.ticks.try_into()?;let end_sample=offset.checked_add(z-a).ok_or("Audio source span overflow")?;let bytes=charge(&mut used,z-a)?;
+                    let filter=format!("atrim=start_sample={offset}:end_sample={end_sample},asetpts=PTS-STARTPTS");
+                    r.ff(ss(&["-i",&s.path,"-map","0:a:0","-vn","-af",&filter,"-ac","2","-ar","48000","-f","f32le",&strpath(&target)?]),None,false)?;
+                    if fs::metadata(&target)?.len()!=bytes{return Err(err("Standalone audio PCM span mismatch"))}
+                    let envelope=mix.dialogue_envelopes.get(&i.id);track.clips.push(audio_graph::Clip{path:file.into(),sha256:hash(&target)?,at:a,source_start:0,frames:z-a,gain_start:envelope.map_or(1.,|e|e.start),gain_end:envelope.map_or(1.,|e|e.end)});prepared+=1;continue;
+                }
                 let offset:u64=i.source_range.start.ticks.try_into()?;
-                if !s.has_audio||offset%SPF!=0||z<=a{return Err(err("Dialogue requires aligned source with audio"))}
+                if !s.has_audio||z<=a{return Err(err("Dialogue requires aligned source with audio"))}
                 s.start=offset/SPF;s.frames=(z-a)/SPF;s.dialogue=true;s.title.clear();s.template="none".into();
                 let bytes=charge(&mut used,z-a)?;
                 if !source_alignment.contains(asset){
                     r.check()?;let index=douno_media_io::vfr::inspect(Path::new(&s.path))?;let info=r.probe(Path::new(&s.path),false)?;
                     if !douno_linear_render::audio_origin_matches(&index,stream(&info,"audio")?){return Err(err("Dialogue A/V origins differ or are unknown"))}
                     source_alignment.insert(asset.clone());
+                }
+                if offset%SPF!=0||(z-a)%SPF!=0{
+                    // Preserve exact 48k source span. Existing shot DSP is 30fps-
+                    // indexed; never silently bypass it for a nonrepresentable trim.
+                    if !mix.raw_dialogue{return Err(err("Fractional dialogue trim requires explicit raw_dialogue mix until sample-native restoration is qualified"))}
+                    let end_sample=offset.checked_add(z-a).ok_or("Audio source span overflow")?;
+                    let filter=format!("aresample=48000,aformat=channel_layouts=stereo,apad,atrim=start_sample={offset}:end_sample={end_sample},asetpts=PTS-STARTPTS");
+                    r.ff(ss(&["-i",&s.path,"-map","0:a:0","-vn","-af",&filter,"-ac","2","-ar","48000","-f","f32le",&strpath(&target)?]),None,false)?;
+                    if fs::metadata(&target)?.len()!=bytes{return Err(err("Rational dialogue PCM span mismatch"))}
+                    let envelope=mix.dialogue_envelopes.get(&i.id);track.clips.push(audio_graph::Clip{path:file.into(),sha256:hash(&target)?,at:a,source_start:0,frames:z-a,gain_start:envelope.map_or(1.,|e|e.start),gain_end:envelope.map_or(1.,|e|e.end)});prepared+=1;continue;
                 }
                 if provider.is_none(){provider=Some(key(&r.run(&env::var("DOUNO_FFMPEG").unwrap_or_else(|_|"ffmpeg".into()),&ss(&["-version"]),None)?.0)?);}
                 if noise_hash.is_none(){noise_hash=Some(if original.room_tone.is_empty(){String::new()}else{hash(Path::new(&original.room_tone))?});}
@@ -199,7 +217,7 @@ pub fn render_wav(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&M
     let bytes=count.checked_mul(8).ok_or("WAV size overflow")?;
     let data:u32=bytes.try_into()?;let riff=data.checked_add(48).ok_or("RIFF size overflow")?;
     let frames:u32=count.try_into()?;
-    if count==0||count>48_000*60*30{return Err(err("WAV range outside supported duration"))}
+    if count==0||count>48_000*timebase::MAX_SECONDS{return Err(err("WAV range outside supported duration"))}
     let scratch=Temp::new(parent(out))?;let raw=scratch.0.join("audio.raw");let path=scratch.0.join("audio.wav");
     let mut report=render_cached(journal,&raw,cache,start,count,mix,r,budget_mib,blocks,block_budget_mib)?;
     if fs::metadata(&raw)?.len()!=bytes{return Err(err("WAV PCM length mismatch"))}

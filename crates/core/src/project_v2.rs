@@ -131,7 +131,7 @@ impl Sequence {
                             .available_samples
                             .is_some_and(|limit| s.end_exclusive.ticks <= limit)
                             || (t.role == Role::Dialogue
-                                && (!media.audio || c.linked_group.is_none()))
+                                && !media.audio)
                         {
                             return Err("invalid media bounds or dialogue".into());
                         }

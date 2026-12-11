@@ -16,10 +16,9 @@ pub struct Batch{
 pub(crate) fn verified_state(j:&Path,rev:u64,digest:&str)->Result<(u64,migration::Document)>{
  let (doc,_original,status)=commands::render_snapshot(j)?;
  if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale preview revision"))}
- if doc.sequence.profile.fps!=douno_core::Rational::FPS_30{return Err(err("Preview requires 30 fps"))}
  // render_snapshot already verifies the complete baseline fingerprint.
  let frames:u64=doc.sequence.frames.try_into()?;
- if !(1..=MAX_FRAMES).contains(&frames){return Err(err("Preview duration exceeds native limit"))}
+ timebase::Clock::new(doc.sequence.profile.fps)?.check_duration(frames)?;
  Ok((frames,doc))
 }
 pub(crate) fn verified(j:&Path,rev:u64,digest:&str)->Result<u64>{Ok(verified_state(j,rev,digest)?.0)}

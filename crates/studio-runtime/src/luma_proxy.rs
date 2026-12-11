@@ -53,6 +53,7 @@ impl Set{
   if fingerprint(&original)?!=doc.dependencies_sha256{return Err(err("Original dependencies changed"))}
   let mut entries=std::collections::BTreeMap::new();let mut seen=HashSet::new();
   for shot in &original.shots{
+   if media_ingestion::is_audio(&doc,&shot.sha256)?{continue}
    if entries.contains_key(&shot.sha256){continue}
    let dir=root.join(&shot.sha256);let rec=verify(Path::new(&shot.path),&dir,r)?;
    if rec.source_sha256!=shot.sha256||rec.source_width as u64*rec.proxy_height as u64!=rec.source_height as u64*rec.proxy_width as u64||!seen.insert(rec.proxy_sha256.clone()){return Err(err("Proxy must preserve exact aspect ratio and distinct identity"))}
