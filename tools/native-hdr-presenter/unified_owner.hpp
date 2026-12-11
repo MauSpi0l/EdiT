@@ -23,6 +23,7 @@ public:
  ~MediaReadLock(){if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);}
  MediaReadLock(const MediaReadLock&)=delete;MediaReadLock& operator=(const MediaReadLock&)=delete;
 };
+struct NativeBudgetUnavailable{};
 class OwnershipBudget{
  uint64_t limit,base,used;
  std::array<uint64_t,2> amounts{};
@@ -30,7 +31,7 @@ public:
  OwnershipBudget(uint64_t max,uint64_t fixed):limit(max),base(fixed),used(fixed){require(fixed<=max,"owner fixed budget");}
  void set(UINT id,uint64_t bytes){
   require(id<amounts.size()&&used>=amounts[id],"owner budget slot");
-  uint64_t other=used-amounts[id];require(bytes<=limit-other,"native logical allocation budget exceeded");
+  uint64_t other=used-amounts[id];if(bytes>limit-other)throw NativeBudgetUnavailable{};
   used=other+bytes;amounts[id]=bytes;
  }
  uint64_t total()const{return used;}
@@ -59,7 +60,7 @@ class UnifiedGpuOwner {
   Plan plan;
   NativeSourceSession reader;
   PlaneBridge bridge;
-  size_t next=0;uint64_t reservation=0,poolBytes=0,editorialId=0;UINT stagedOrdinal=UINT_MAX;LONGLONG stagedPts=0;
+  size_t next=0;bool pinned=false;uint64_t reservation=0,poolBytes=0,editorialId=0;UINT stagedOrdinal=UINT_MAX;LONGLONG stagedPts=0;
   std::vector<ComPtr<IUnknown>> poolIdentities;
   Source(ID3D11Device* d,ID3D11DeviceContext* c,IMFDXGIDeviceManager* m,const std::wstring& path,const std::wstring& planPath,bool ten,UINT width,UINT height):
    mediaLock(path),planLock(planPath),plan(read_plan(planPath.c_str())),
@@ -69,11 +70,19 @@ class UnifiedGpuOwner {
  };
  std::array<std::unique_ptr<Source>,2> sources;
  uint64_t opened=0;
- void pressure(){
-  ck(dev->GetDeviceRemovedReason(),"unified device status");
+ struct Memory{uint64_t usage=UINT64_MAX,budget=UINT64_MAX;};
+ Memory memory(){
   DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-  if(hardware&&adapter&&SUCCEEDED(adapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))
-   require(info.Budget>0&&info.CurrentUsage<=info.Budget,"native GPU budget pressure");
+  if(hardware&&adapter&&SUCCEEDED(adapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))return {info.CurrentUsage,info.Budget};
+  return {};
+ }
+ static bool admits(uint64_t usage,uint64_t available,uint64_t reserve){
+  // Keep 10% of the reported process budget free, avoid overflow.
+  uint64_t ceiling=available-available/10;return usage<=ceiling&&reserve<=ceiling-usage;
+ }
+ void pressure(uint64_t reserve=0){
+  ck(dev->GetDeviceRemovedReason(),"unified device status");
+  auto m=memory();if(m.budget!=UINT64_MAX&&(m.budget==0||!admits(m.usage,m.budget,reserve)))throw NativeBudgetUnavailable{};
  }
  void account(UINT id,Source& s,const NativeSourceSession::Frame& frame){
   // Account unique observed decoder allocation identities, not just the last
@@ -100,15 +109,15 @@ public:
   UINT token=0;ck(MFCreateDXGIDeviceManager(&token,&manager),"unified DXGI manager");ck(manager->ResetDevice(dev.Get(),token),"unified reset device");
   ComPtr<IDXGIDevice> dx;ck(dev.As(&dx),"owner DXGI device");ComPtr<IDXGIAdapter> ad;ck(dx->GetAdapter(&ad),"owner adapter");(void)ad.As(&adapter);
   ComPtr<IDXGIAdapter1> ad1;ck(ad.As(&ad1),"owner adapter1");DXGI_ADAPTER_DESC1 desc{};ck(ad1->GetDesc1(&desc),"owner adapter descriptor");hardware=(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)==0;
-  pressure();
+  ck(dev->GetDeviceRemovedReason(),"unified initial device status");
  }
  void open(UINT id,bool ten,const std::wstring& path,const std::wstring& planPath){
-  require(hardware&&id<sources.size()&&!sources[id],"native source slot occupied or software adapter");
-  pressure();
+  require(id<sources.size()&&!sources[id],"native source slot occupied");
+  if(!hardware)throw CapabilityUnavailable{"software adapter has no native video admission"};
   // Reserve a conservative working allocation before constructing reader/bridge;
   // decoder/driver allocation is external and measured after the first sample.
   uint64_t reserve=uint64_t(w)*h*(ten?3u:2u)*17+4ull*1024*1024;
-  budget.set(id,reserve);
+  pressure(reserve);budget.set(id,reserve);
   try{sources[id]=std::make_unique<Source>(dev.Get(),ctx.Get(),manager.Get(),local_mp4(path.c_str()),planPath,ten,w,h);sources[id]->reservation=reserve;pressure();++opened;}
   catch(...){sources[id].reset();budget.set(id,0);throw;}
  }
@@ -140,17 +149,23 @@ public:
     if(i==ordinal){s.bridge.stage(frame.texture.Get(),frame.sub);s.stagedPts=frame.pts;s.stagedOrdinal=ordinal;}
    }
   }
-  s.editorialId=editorial;pressure();return {s.stagedPts,s.bridge.lastAudit,budget.total(),opened};
+  s.editorialId=editorial;pressure();s.pinned=true;return {s.stagedPts,s.bridge.lastAudit,budget.total(),opened};
  }
  void layer(UINT id,UINT ordinal,uint64_t editorial,ResidentGpu& resident,UINT ox,UINT oy,UINT tw,UINT th,const PlaneBridge::Editorial& e){
   require(id<sources.size()&&sources[id],"timeline layer source missing");auto& s=*sources[id];
   require(s.plan.indexed&&s.stagedOrdinal==ordinal&&s.editorialId==editorial,"stale native layer identity");
   auto params=e;params.pad0=float(s.plan.chroma);s.bridge.layer(resident,ox,oy,tw,th,params);
  }
+ void begin_frame(){for(auto& s:sources)if(s)s->pinned=false;}
+ void release(UINT id){require(id<sources.size()&&sources[id]&&sources[id]->plan.indexed&&!sources[id]->pinned,"native release requires unpinned indexed source");close(id);}
+ void discard_failed(UINT id){require(id<sources.size()&&sources[id]&&!sources[id]->pinned,"native failure after layer admission");close(id);}
+ std::array<uint64_t,4> stats(){auto m=memory();return {budget.total(),m.usage,m.budget,opened};}
+ static bool test_admission(uint64_t usage,uint64_t limit,uint64_t reserve){return admits(usage,limit,reserve);}
  void close(UINT id){require(id<sources.size()&&sources[id],"native source absent");sources[id].reset();budget.set(id,0);}
  uint64_t used()const{return budget.total();}
 };
 static int owner_self_test(){
+ require(UnifiedGpuOwner::test_admission(400,1000,500)&&!UnifiedGpuOwner::test_admission(400,1000,501)&&!UnifiedGpuOwner::test_admission(1001,1000,0),"owner pressure headroom");
  OwnershipBudget b(1000,100);b.set(0,500);b.set(1,400);require(b.total()==1000,"owner exact budget");
  bool denied=false;try{b.set(1,401);}catch(...){denied=true;}require(denied&&b.total()==1000,"owner overflow transaction");
  b.set(0,0);require(b.total()==500,"owner release");
