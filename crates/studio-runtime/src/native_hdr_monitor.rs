@@ -53,9 +53,9 @@ impl Presenter{
 impl Drop for Presenter{fn drop(&mut self){let _=self.child.kill();let _=self.child.wait();drop(self.tx.take());if let Some(t)=self.thread.take(){let _=t.join();}}}
 struct Entry{frame:u64,bytes:Arc<Vec<u8>>}
 #[derive(Default)]
-pub(crate) struct Monitor{worker:Option<preview::Session>,key:Option<(u64,String)>,presenter:Option<Presenter>,cache:VecDeque<Entry>,bytes:usize,w:usize,h:usize}
+pub(crate) struct Monitor{worker:Option<preview::Session>,key:Option<(u64,String)>,presenter:Option<Presenter>,resident:Option<resident_hdr::Session>,cache:VecDeque<Entry>,bytes:usize,w:usize,h:usize}
 impl Monitor{
- pub(crate) fn clear(&mut self){if let Some(worker)=self.worker.take(){worker.clear();}self.key=None;self.cache.clear();self.bytes=0;self.presenter=None;self.w=0;self.h=0;}
+ pub(crate) fn clear(&mut self){if let Some(worker)=self.worker.take(){worker.clear();}self.key=None;self.cache.clear();self.bytes=0;self.presenter=None;self.resident=None;self.w=0;self.h=0;}
  pub(crate) fn batch_limit(w:usize,h:usize)->usize{w.checked_mul(h).and_then(|n|n.checked_mul(4)).filter(|n|*n>0&&*n<=WINDOW_BYTES).map_or(0,|n|(WINDOW_BYTES/n).min(8))}
  fn checked(j:&Path,rev:u64,digest:&str)->Result<()>{
   let s=commands::status(j)?;if s.revision!=rev||s.document_sha256!=digest{return Err(err("Stale HDR presentation"))}Ok(())
@@ -66,6 +66,10 @@ impl Monitor{
   if !available()||count==0||count as usize>cap||start.checked_add(count as u64).is_none_or(|z|z>total){return Err(err("HDR presenter or frame-window budget unavailable"))}
   if self.key.as_ref().is_none_or(|(r,d)|*r!=rev||d!=digest)||self.w!=w||self.h!=h{
    self.clear();self.key=Some((rev,digest.into()));self.w=w;self.h=h;
+  }
+  if resident_hdr::requested(){
+   if self.resident.is_none(){self.resident=Some(resident_hdr::Session::new(&helper().ok_or("Native HDR presenter not installed")?,j,rev,digest,w,h)?);}
+   return self.resident.as_mut().unwrap().prepare(start,count);
   }
   // Negotiate actual HDR before spending time on decode/render.
   if self.presenter.is_none(){self.presenter=Some(Presenter::new(w,h)?);}
@@ -109,6 +113,7 @@ impl Monitor{
   let result=(||->Result<Value>{
    Self::checked(j,rev,digest)?;
    if self.key.as_ref().is_none_or(|(r,d)|*r!=rev||d!=digest){return Err(err("Stale native HDR window"))}
+   if let Some(resident)=&mut self.resident{return resident.show(frame)}
    let bytes=self.cache.iter().find(|e|e.frame==frame).ok_or("HDR frame not prepared")?.bytes.clone();
    let t=Instant::now();self.presenter.as_mut().ok_or("HDR presenter not open")?.present(frame,bytes)?;
    Ok(json!({"frame":frame,"present_ack_ms":t.elapsed().as_millis(),"scope":"DXGI Present returned S_OK; not actual displayed event"}))
