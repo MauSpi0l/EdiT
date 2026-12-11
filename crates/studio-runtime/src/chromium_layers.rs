@@ -1,6 +1,6 @@
 //! Chromium principal graphics provider. Typed offline Canvas2D scenes only.
 //! Native media slots never enter the browser; captures remain straight sRGB8.
-//! One browser process per bounded cold frame window, not per layer/frame.
+//! Standalone captures use bounded cold windows; sequential delivery uses a persistent isolated browser.
 #![forbid(unsafe_code)]
 use super::*;
 use std::{collections::{BTreeMap,VecDeque},time::Instant};
@@ -60,6 +60,7 @@ fn file_url(path:&Path)->Result<String>{
  Ok(url)
 }
 const JS:&str=r#"
+function render(S){
 const canvas=document.createElement('canvas');canvas.width=S.width;canvas.height=S.height;
 const ctx=canvas.getContext('2d',{alpha:true,colorSpace:'srgb',willReadFrequently:true});
 if(!ctx)throw Error('No Canvas2D');
@@ -85,7 +86,8 @@ for(let f=S.start;f<S.end;f++){
   lines.push(f+':'+i+':'+line);
  }
 }
-document.getElementById('edit-rgba').textContent=lines.join('\n');
+return lines.join('\n');
+}
 "#;
 struct ChildGuard(std::process::Child);
 impl Drop for ChildGuard{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
@@ -103,6 +105,9 @@ fn run_browser(exe:&Path,temp:&Path,html:&Path,r:&Runner)->Result<Vec<u8>>{
 fn nibble(b:u8)->Result<u8>{match b{b'0'..=b'9'=>Ok(b-b'0'),b'a'..=b'f'=>Ok(b-b'a'+10),_=>Err(err("Invalid Chromium raster hex"))}}
 fn parse(bytes:&[u8],start:u64,end:u64,bands:usize,frame_bytes:usize)->Result<Vec<Vec<u8>>>{
  let s=std::str::from_utf8(bytes)?;let content=s.split_once("<pre id=\"edit-rgba\">").and_then(|(_,s)|s.split_once("</pre>")).ok_or("Missing Chromium capture")?.0;
+ parse_content(content,start,end,bands,frame_bytes)
+}
+fn parse_content(content:&str,start:u64,end:u64,bands:usize,frame_bytes:usize)->Result<Vec<Vec<u8>>>{
  let mut lines=content.lines();let mut out=vec![];
  for f in start..end{for b in 0..bands{let line=lines.next().ok_or("Missing Chromium frame")?;let prefix=format!("{f}:{b}:");let raw=line.strip_prefix(&prefix).ok_or("Chromium frame/band identity mismatch")?.as_bytes();if raw.len()!=frame_bytes*2{return Err(err("Chromium raster size mismatch"))}let mut p=Vec::with_capacity(frame_bytes);for x in raw.chunks_exact(2){p.push(nibble(x[0])?*16+nibble(x[1])?)}out.push(p);}}
  if lines.next().is_some(){return Err(err("Unexpected extra Chromium raster"))}Ok(out)
@@ -111,9 +116,73 @@ struct Window{start:u64,end:u64,frames:Vec<Vec<u8>>,bytes:usize}
 fn window(exe:&Path,q:&Request,start:u64,end:u64,r:&Runner)->Result<Window>{
  let t=Temp::new(&env::temp_dir())?;let path=t.0.join("scene.html");let graphics=q.bands.iter().map(|b|&b.graphics).collect::<Vec<_>>();
  let scene=serde_json::to_string(&json!({"width":q.width,"height":q.height,"start":start,"end":end,"bands":graphics}))?.replace('<',"\\u003c");
- let page=format!("<!doctype html><meta charset=utf-8><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; media-src 'none'\"><pre id=\"edit-rgba\"></pre><script>const S={scene};{JS}</script>");
+ let page=format!("<!doctype html><meta charset=utf-8><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; media-src 'none'\"><pre id=\"edit-rgba\"></pre><script>const S={scene};{JS}document.getElementById('edit-rgba').textContent=render(S);</script>");
  fs::write(&path,page)?;let result=run_browser(exe,&t.0,&path,r)?;let frames=parse(&result,start,end,q.bands.len(),q.width as usize*q.height as usize*4)?;let bytes=frames.iter().map(Vec::len).sum();Ok(Window{start,end,frames,bytes})
 }
+
+const PERSISTENT_JS:&str=r#"
+const prefix=location.pathname.replace(/\/page$/,'');
+const headers={'X-Edit-Session':prefix.slice(1)};
+async function loop(){
+ while(true){
+  const response=await fetch(prefix+'/next',{cache:'no-store',headers});
+  if(!response.ok)throw Error('capture request rejected');
+  const scene=await response.json();
+  const pixels=render(scene);
+  const posted=await fetch(prefix+'/result',{method:'POST',headers:{...headers,'Content-Type':'text/plain'},body:pixels});
+  if(!posted.ok)throw Error('capture result rejected');
+ }
+}
+loop().catch(()=>{document.title='EdiT capture failed';});
+"#;
+/// The page can see only bounded typed graphics. An ephemeral loopback origin
+/// and OS-random session token are scoped to this child and never contain media paths.
+struct PersistentBrowser{child:ChildGuard,_temp:Temp,listener:std::net::TcpListener,host:String,token:String,stderr:PathBuf}
+impl PersistentBrowser{
+ fn new(exe:&Path)->Result<Self>{
+  let temp=Temp::new(&env::temp_dir())?;
+  let listener=std::net::TcpListener::bind(("127.0.0.1",0))?;listener.set_nonblocking(true)?;
+  let host=listener.local_addr()?.to_string();let mut entropy=[0u8;32];getrandom::fill(&mut entropy).map_err(|e|err(format!("Chromium session entropy: {e}")))?;
+  let token=entropy.iter().map(|b|format!("{b:02x}")).collect::<String>();
+  let stderr=temp.0.join("stderr");
+  let mut cmd=Command::new(exe);cmd.args(["--headless=new","--disable-gpu","--disable-background-networking","--disable-component-update","--disable-sync","--disable-extensions","--no-first-run","--no-default-browser-check","--host-resolver-rules=MAP * ~NOTFOUND"]).arg(format!("--user-data-dir={}",strpath(&temp.0.join("profile"))?));
+  if env::var("EDIT_CHROMIUM_TEST_NO_SANDBOX").as_deref()==Ok("1"){cmd.arg("--no-sandbox");}
+  cmd.arg(format!("http://{host}/{token}/page")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(File::create(&stderr)?);
+  #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
+  let child=ChildGuard(cmd.spawn()?);Ok(Self{child,_temp:temp,listener,host,token,stderr})
+ }
+ fn window(&mut self,q:&Request,start:u64,end:u64,r:&Runner)->Result<Window>{
+  use super::luma_session::{read_http_bounded,reply,token_ok};
+  let graphics=q.bands.iter().map(|b|&b.graphics).collect::<Vec<_>>();
+  let job=serde_json::to_vec(&json!({"width":q.width,"height":q.height,"start":start,"end":end,"bands":graphics}))?;
+  let page=format!("<!doctype html><meta charset=utf-8><script defer src=\"/{}/app.js\"></script>",self.token);
+  let script=format!("{JS}\n{PERSISTENT_JS}");
+  let prefix=format!("/{}",self.token);let origin=format!("http://{}",self.host);
+  let deadline=Instant::now()+Duration::from_secs(30);let mut issued=false;
+  loop{
+   r.check()?;if Instant::now()>=deadline||fs::metadata(&self.stderr)?.len()>1024*1024{return Err(err("Persistent Chromium timeout or log budget"))}
+   if let Some(status)=self.child.0.try_wait()?{return Err(err(format!("Persistent Chromium exited: {status}")))}
+   let(mut stream,_)=match self.listener.accept(){Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{std::thread::sleep(Duration::from_millis(2));continue},Err(e)=>return Err(e.into())};
+   stream.set_read_timeout(Some(Duration::from_secs(2)))?;stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+   let request=match read_http_bounded(&mut BufReader::new(&mut stream),Some(MAX_WIRE as usize)){Ok(v)=>v,Err(_)=>{let _=reply(&mut stream,"400 Bad Request","text/plain",b"Invalid capture request");continue}};
+   if request.headers.get("host").map(String::as_str)!=Some(self.host.as_str()){let _=reply(&mut stream,"403 Forbidden","text/plain",b"Invalid origin");continue}
+   let tail=request.path.strip_prefix(&prefix).unwrap_or("");
+   let auth=token_ok(&self.token,request.headers.get("x-edit-session"));
+   match (request.method.as_str(),tail){
+    ("GET","/page")=>reply(&mut stream,"200 OK","text/html; charset=utf-8",page.as_bytes())?,
+    ("GET","/app.js")=>reply(&mut stream,"200 OK","application/javascript",script.as_bytes())?,
+    ("GET","/next") if auth&&!issued=>{reply(&mut stream,"200 OK","application/json",&job)?;issued=true;},
+    ("POST","/result") if auth&&issued&&request.headers.get("origin").map(String::as_str)==Some(origin.as_str())=>{
+     let frames=parse_content(std::str::from_utf8(&request.body)?,start,end,q.bands.len(),q.width as usize*q.height as usize*4)?;
+     reply(&mut stream,"200 OK","text/plain",b"ok")?;
+     let bytes=frames.iter().map(Vec::len).sum();return Ok(Window{start,end,frames,bytes})
+    },
+    _=>{let _=reply(&mut stream,"403 Forbidden","text/plain",b"Capture request rejected");}
+   }
+  }
+ }
+}
+
 /// Export validated graphics bands, ordered native slots and exact timing receipts.
 /// No native source path, bytes or HDR signal is ever passed into Chromium.
 pub fn capture(j:&Path,q:&Request,exe:&Path,out:&Path,r:&Runner)->Result<Value>{
@@ -158,25 +227,25 @@ pub(crate) fn anchors(q:&Request,d:&migration::Document)->Result<Vec<(usize,usiz
 
 /// Reusable in-memory window provider for sequential delivery. A static scene
 /// is captured exactly once, then reused without browser starts or disk reads.
-/// Dynamic scenes use bounded windows (no persistent browser process claim).
-pub(crate) struct DeliveryWindows<'a>{q:&'a Request,exe:PathBuf,binary_sha:String,total:u64,window_size:u64,static_scene:bool,cached:Option<Window>,pub starts:u64,pub hits:u64,pub peak_bytes:usize}
+/// Dynamic scenes reuse one authenticated loopback browser across bounded windows.
+pub(crate) struct DeliveryWindows<'a>{q:&'a Request,exe:PathBuf,binary_sha:String,total:u64,window_size:u64,static_scene:bool,cached:Option<Window>,browser:Option<PersistentBrowser>,pub starts:u64,pub hits:u64,pub peak_bytes:usize}
 impl<'a> DeliveryWindows<'a>{
  pub fn new(q:&'a Request,d:&migration::Document,exe:&Path)->Result<Self>{
   let bytes=validate(q,d)?;let total:u64=d.sequence.frames.try_into()?;
   let exe=fs::canonicalize(exe)?;if !exe.is_file(){return Err(err("Local Chromium executable required"))}
   let binary_sha=hash(&exe)?;
   let static_scene=q.bands.iter().all(|b|b.graphics.iter().all(|g|g.start==0&&g.end==total&&g.keys.len()==1));
-  Ok(Self{q,exe,binary_sha,total,window_size:(MAX_PACKET/bytes).min(av_scheduler::Plan::detect().max_batch as usize).max(1)as u64,static_scene,cached:None,starts:0,hits:0,peak_bytes:0})
+  Ok(Self{q,exe,binary_sha,total,window_size:(MAX_PACKET/bytes).min(av_scheduler::Plan::detect().max_batch as usize).max(1)as u64,static_scene,cached:None,browser:None,starts:0,hits:0,peak_bytes:0})
  }
  pub fn frame(&mut self,f:u64,r:&Runner)->Result<&[Vec<u8>]>{
   if f>=self.total{return Err(err("Delivery frame out of range"))}
   let f=if self.static_scene{0}else{f};
   if self.cached.as_ref().is_some_and(|w|w.start<=f&&f<w.end){self.hits+=1;}else{
    self.cached=None;let start=if self.static_scene{0}else{f/self.window_size*self.window_size};let end=if self.static_scene{1}else{(start+self.window_size).min(self.total)};
-   let w=window(&self.exe,self.q,start,end,r)?;self.starts+=1;self.peak_bytes=self.peak_bytes.max(w.bytes);self.cached=Some(w);
+   let w=if self.static_scene{self.starts+=1;window(&self.exe,self.q,start,end,r)?}else{if self.browser.is_none(){self.browser=Some(PersistentBrowser::new(&self.exe)?);self.starts+=1;}self.browser.as_mut().unwrap().window(self.q,start,end,r)?};self.peak_bytes=self.peak_bytes.max(w.bytes);self.cached=Some(w);
   }
   let w=self.cached.as_ref().unwrap();let b=self.q.bands.len();let i=(f-w.start)as usize*b;Ok(&w.frames[i..i+b])
  }
  pub fn verify(&self)->Result<()> {if hash(&self.exe)?!=self.binary_sha{return Err(err("Chromium identity changed"))}Ok(())}
- pub fn receipt(&self)->Value{json!({"chromium_sha256":self.binary_sha,"static_scene":self.static_scene,"browser_starts":self.starts,"window_hits":self.hits,"peak_cached_rgba_bytes":self.peak_bytes,"window_frames":self.window_size,"persistent_browser":false})}
+ pub fn receipt(&self)->Value{json!({"chromium_sha256":self.binary_sha,"static_scene":self.static_scene,"browser_starts":self.starts,"window_hits":self.hits,"peak_cached_rgba_bytes":self.peak_bytes,"window_frames":self.window_size,"persistent_browser":self.browser.is_some()})}
 }
