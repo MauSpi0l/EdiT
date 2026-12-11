@@ -14,6 +14,7 @@ pub(crate) fn audio_origin_matches(index:&Index,audio:&Value)->bool{
     if index.num==0||index.den==0{return false}
     time(audio).is_some_and(|(n,d)|aligned(n,d,first as i128*index.num as i128,index.den as i128))
 }
+fn primaries_direct(v:&Value)->bool{v["color_primaries"]=="bt709"&&v["color_space"]=="bt709"&&v["color_transfer"]=="bt709"}
 impl Source {
  pub fn inspect(a:&Asset,assume:bool,preview_side:Option<u32>)->Result<Self>{Self::inspect_mode(a,assume,preview_side,false)}
  pub(crate) fn inspect_mode(a:&Asset,assume:bool,preview_side:Option<u32>,hdr:bool)->Result<Self>{
@@ -31,13 +32,24 @@ impl Source {
   if v["tags"]["rotate"].as_str().is_some_and(|s|s!="0")||v["side_data_list"].as_array().is_some_and(|a|a.iter().any(|s|s["side_data_type"].as_str()==Some("Display Matrix"))){return Err("display matrix or rotation requires explicit conform".into())}
   if !matches!(v["field_order"].as_str(),None|Some("progressive")|Some("unknown")){return Err("interlaced video requires explicit conform".into())}
   let hdr_signal=if hdr{Some(crate::hdr_pipeline::signal(v)?)}else{None};
-  let hdr_filter=hdr_signal.map(|s|crate::hdr_pipeline::input_filter(s,v["color_range"]=="pc"));
+  let mut hdr_filter=hdr_signal.map(|s|crate::hdr_pipeline::input_filter(s,v["color_range"]=="pc"));
+  let side=preview_side.map(|x|x as u64).unwrap_or(w.max(h)).min(w.max(h));let sw=(w*side/w.max(h)).max(1);let sh=(h*side/w.max(h)).max(1);
   let transfer=if hdr{Transfer::Bt709}else{
   let unknown=|s:&str|matches!(s,"unknown"|"unspecified"|"reserved");
-  for k in ["color_primaries","color_space"]{let s=v[k].as_str().unwrap_or("unknown");if !(s=="bt709"||(k=="color_space"&&s=="gbr")||(assume&&unknown(s))){return Err(format!("unsupported {k}={s}; conform source to SDR Rec.709 first").into())}}
-  let t=v["color_transfer"].as_str().unwrap_or("unknown");let transfer=if t=="bt709"||(assume&&unknown(t)){Transfer::Bt709}else if t=="iec61966-2-1"{Transfer::Srgb}else{return Err(format!("unsupported color transfer {t}").into())};transfer};
+  let prim=v["color_primaries"].as_str().unwrap_or("unknown");let matrix=v["color_space"].as_str().unwrap_or("unknown");let t=v["color_transfer"].as_str().unwrap_or("unknown");
+  // Direct SDR 601 normalization, with the original PTS/geometry observed BEFORE the conversion.
+  // Do not convert alpha-bearing or ambiguous signals through a YUV-only filter.
+  let pix=v["pix_fmt"].as_str().unwrap_or("");
+  let standard601=matches!((prim,matrix),("smpte170m","smpte170m")|("bt470bg","bt470bg"))&&matches!(t,"bt709"|"smpte170m"|"gamma28")&&matches!(v["color_range"].as_str(),Some("tv"|"pc"))&&(pix.starts_with("yuv")&&!pix.starts_with("yuva"));
+  if standard601{
+    hdr_filter=Some(format!("showinfo,colorspace=all=bt709:format=yuv444p10,scale={sw}:{sh}:in_color_matrix=bt709:out_range=pc:flags=bilinear,format=rgba64le"));Transfer::Bt709
+  }else{
+   if !(prim=="bt709"||(assume&&unknown(prim))){return Err(format!("unsupported color_primaries={prim}; conform source to SDR Rec.709 first").into())}
+   if !(matrix=="bt709"||matrix=="gbr"||(assume&&unknown(matrix))){return Err(format!("unsupported color_space={matrix}; conform source to SDR Rec.709 first").into())}
+   if t=="bt709"||(assume&&unknown(t)){Transfer::Bt709}else if t=="iec61966-2-1"{Transfer::Srgb}else{return Err(format!("unsupported color transfer {t}").into())}
+  }};
   let mut audio_aligned=!a.map.has_audio;if let Some(audio)=ss.iter().find(|s|s["codec_type"]=="audio"){audio_aligned=audio_origin_matches(&index,audio);}
-  let side=preview_side.map(|x|x as u64).unwrap_or(w.max(h)).min(w.max(h));let sw=(w*side/w.max(h)).max(1);let sh=(h*side/w.max(h)).max(1);Ok(Self{path:a.path.clone(),index,w:sw as usize,h:sh as usize,original_w:w as usize,original_h:h as usize,transfer,audio_aligned,hash:a.id.clone(),allow_seek:preview_side.is_some(),hdr_signal,hdr_filter,provider:Kind::External,d3d11:false,hardware_eligible:!hdr&&v["codec_name"]=="h264"&&v["pix_fmt"]=="yuv420p"})
+  Ok(Self{path:a.path.clone(),index,w:sw as usize,h:sh as usize,original_w:w as usize,original_h:h as usize,transfer,audio_aligned,hash:a.id.clone(),allow_seek:preview_side.is_some(),hdr_signal,hdr_filter,provider:Kind::External,d3d11:false,hardware_eligible:!hdr&&v["codec_name"]=="h264"&&v["pix_fmt"]=="yuv420p"&&primaries_direct(&v)})
  }
  pub fn ordinal(&self,sample:u64)->Result<usize>{let i=&self.index;let origin=i.pts[0]as i128;let scale=i.num as i128*SR as i128;let t=sample as i128*i.den as i128;if (i.end as i128-origin)*scale<=t{return Err("source time outside indexed presentation".into())}Ok(i.pts.partition_point(|&p|(p as i128-origin)*scale<=t).saturating_sub(1))}
  pub fn bytes(&self)->usize{self.w*self.h*8}
