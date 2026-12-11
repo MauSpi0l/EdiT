@@ -1,0 +1,46 @@
+name: Multitrack and codec expansion R6
+on:
+  push:
+    branches: ['feature/multitrack-codec-r6']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: multitrack-r6-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-timeline -p douno-core -p douno-media-io -p douno-color
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib
+      - run: cargo +1.85.0 test --locked -p douno-studio --test commands --no-run
+      - run: cargo +1.85.0 build --locked -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 generate-lockfile --manifest-path tools/craft-media-bridge/Cargo.toml
+      - run: cargo +1.95.0 build --locked --release --manifest-path tools/craft-media-bridge/Cargo.toml
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          cargo +1.85.0 test --locked -p douno-studio --test commands -- --nocapture
+          python3 tools/craft-media-bridge/verify.py tools/craft-media-bridge/target/release/edit-craft-media "$RUNNER_TEMP/r4"
+          python3 tools/craft-media-bridge/format_matrix.py tools/craft-media-bridge/target/release/edit-craft-media target/debug/douno-studio "$RUNNER_TEMP/r6"
+      - if: runner.os == 'Linux'
+        run: |
+          DOUNO_MEDIA_PROVIDER=craft DOUNO_CRAFT_MEDIA="$PWD/tools/craft-media-bridge/target/release/edit-craft-media" EDIT_CRAFT_FIXTURES="$RUNNER_TEMP/r4" cargo +1.85.0 test --locked -p douno-media-io --test craft_real_media -- --ignored
+          DOUNO_CRAFT_MEDIA="$PWD/tools/craft-media-bridge/target/release/edit-craft-media" EDIT_CRAFT_FIXTURES="$RUNNER_TEMP/r4" cargo +1.85.0 test --locked -p douno-linear-render --test craft_compositor_channel -- --ignored
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Linux'
+        with:
+          name: multitrack-codec-evidence
+          path: |
+            ${{ runner.temp }}/r4/report.json
+            ${{ runner.temp }}/r6/matrix.json
