@@ -48,3 +48,16 @@ rgb.fill(180,(10*12+10)*3,(10*12+10)*3+3);
 const trimap=connected(rgb,12,12,4,4,10);assert.equal(trimap[4*12+4],255);assert.equal(trimap[2*12+2],128);assert.equal(trimap[10*12+10],0);
 assert.throws(()=>connected(new Uint8Array(12*12*3),12,12,4,4,10));
 console.log('COLOR_C4_UI_CONTRACT: canonical alpha RLE, bounded connected selection and rejection cases');
+
+const graphValid=extract('function validateGraph(p)','function drawProfessionalGraph()','validateGraph');
+assert.ok(graphValid({domain:'sdr',nodes:[{op:'visual',input:0},{op:'mix',a:0,b:1,weight_ppm:500000}],output:2}));
+assert.equal(graphValid({domain:'sdr',nodes:[{op:'visual',input:1}],output:1}),false);
+assert.equal(graphValid({domain:'sdr',nodes:[{op:'mix',a:0,b:0,weight_ppm:1000001}],output:1}),false);
+const roi=extract('function patchRegion(','function redrawCal()','patchRegion');
+assert.deepEqual(roi(.5,.5,10),{bounds_ppm:[450000,450000,550000,550000]});
+assert.deepEqual(roi(0,1,10),{bounds_ppm:[0,950000,50000,1000000]});
+const calInsert=new Function(js.slice(js.indexOf('const neutralPrimaries='),js.indexOf('function colorItem()'))+js.slice(js.indexOf('function insertCalibration('),js.indexOf("$('calApply').onclick"))+'return insertCalibration')();
+const mat=[[900000,0,0],[0,1100000,0],[0,0,1000000]];
+const baseCal={domain:'sdr',nodes:[{op:'visual',input:0,grade:neutralGrade()},{op:'mix',a:0,b:1,weight_ppm:500000}],output:2,lut_cube:null};
+const withCal=calInsert(baseCal,mat);assert.equal(withCal.nodes.length,3);assert.equal(withCal.nodes[1].input,1);assert.equal(withCal.nodes[2].b,2);assert.equal(withCal.output,3);assert.equal(baseCal.nodes.length,2);assert.equal(calInsert(withCal,mat).nodes.length,3);
+console.log('COLOR_C5_UI_CONTRACT: chart ROI, safe graph topology and calibration replacement');
