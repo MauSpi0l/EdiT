@@ -85,7 +85,11 @@ document.addEventListener('keydown',e=>{if(closed||!state||e.target.matches('inp
 function resize(id,property,target,sign,min,max){const el=$(id),parent=$(target),axis=id==='bottomSplit'?'clientY':'clientX';let drag=null;function apply(n){parent.style.setProperty(property,Math.max(min,Math.min(max,n))+'px')}function current(){return parseFloat(getComputedStyle(parent).getPropertyValue(property))||min}el.addEventListener('pointerdown',e=>{if(e.button!==0)return;let n=id==='bottomSplit'?$('upper').getBoundingClientRect().height:current();drag={at:e[axis],size:n};el.setPointerCapture(e.pointerId)});el.addEventListener('pointermove',e=>{if(drag)apply(drag.size+(e[axis]-drag.at)*sign)});for(const event of ['pointerup','pointercancel','lostpointercapture'])el.addEventListener(event,()=>drag=null);el.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key))return;e.preventDefault();apply((id==='bottomSplit'?$('upper').getBoundingClientRect().height:current())+(['ArrowLeft','ArrowUp'].includes(e.key)?-12:12)*sign)})}
 resize('leftSplit','--left','upper',1,160,380);resize('rightSplit','--right','upper',-1,240,420);resize('bottomSplit','--upper','workspace',1,190,620);
 
-async function refresh(){state=await rpc({method:'view'});clearComposition();if(semanticCues&&(semanticCues.revision!==state.status.revision||semanticCues.document_sha256!==state.status.document_sha256)){semanticCues=null;$('semanticSnap').checked=false;$('semanticSnap').disabled=true;$('semanticState').textContent='Reanalizar ritmo'}invalidate();draw();say('Journal conectado · revisión '+state.status.revision+' · '+(state.preview_provider==='verified_h264_proxy_d3d11va'?'Proxy H.264 · D3D11VA (experimental)':state.preview_provider==='verified_h264_proxy'?'Proxy H.264':'Original'))}
+let hdrPreference=null;
+function hdrSelected(){return Boolean(state?.native_hdr?.installed&&$('nativeHdr').checked)}
+function updateHdrMode(){const enabled=Boolean(state?.native_hdr?.installed&&state.native_hdr.batch_limit>0);$('nativeHdr').disabled=!enabled;$('nativeHdr').checked=enabled&&(hdrPreference??true);$('monitorMode').textContent=hdrSelected()?'HDR PQ10 · VENTANA NATIVA':'PREVIEW NATIVA SDR'}
+$('nativeHdr').onchange=()=>{hdrPreference=$('nativeHdr').checked;if(playing)stopPlayback();updateHdrMode();if(!hdrSelected())rpc({method:'hdr_close'}).catch(e=>say(e.message))};
+async function refresh(){state=await rpc({method:'view'});updateHdrMode();clearComposition();if(semanticCues&&(semanticCues.revision!==state.status.revision||semanticCues.document_sha256!==state.status.document_sha256)){semanticCues=null;$('semanticSnap').checked=false;$('semanticSnap').disabled=true;$('semanticState').textContent='Reanalizar ritmo'}invalidate();draw();say('Journal conectado · revisión '+state.status.revision+' · '+(state.preview_provider==='verified_h264_proxy_d3d11va'?'Proxy H.264 · D3D11VA (experimental)':state.preview_provider==='verified_h264_proxy'?'Proxy H.264':'Original'))}
 async function work(fn){if(busy||closed||playing)return;busy=true;try{await fn()}catch(e){invalidate();say(e.message)}finally{busy=false}}
 function integer(id){const n=Number($(id).value);if(!Number.isSafeInteger(n)||n<0)throw Error('Fotograma inválido');return n}
 function req(change){return {expected_revision:state.status.revision,request_id:crypto.randomUUID(),change}}
@@ -130,6 +134,12 @@ async function play(){if(playing||busy||closed||!state)return;playing=true;const
   if(alive()){const elapsed=Math.max(1,performance.now()-started),metrics={scope:'logical_canvas_updates_not_physical',requested_frames:requested,presented_frames:presented,dropped_frames:dropped,rebuffer_events:stalls,cache_hits:hits,last_decoder_opens:lastOpens,rgba_allocations:monitorAllocations-alloc,rgba_reuses:monitorReuses-reuse,effective_canvas_fps:presented*1000/elapsed};$('perf').dataset.metrics=JSON.stringify(metrics);$('perf').textContent=metrics.effective_canvas_fps.toFixed(1)+' FPS lógicos · '+dropped+' saltos · '+hits+' caché · '+metrics.rgba_reuses+' buffers reutilizados';}
  }catch(e){if(active())say(e.message)}finally{if(active())stopPlayback()}
 }
+function hdrAudioDecode(buffer,first,count,ctx){
+ const d=new DataView(buffer),samples=sampleAt(first+count)-sampleAt(first);if(buffer.byteLength!==samples*8)throw Error('PCM HDR inválido');
+ const audio=ctx.createBuffer(2,samples,48000);let peak=0;
+ for(let c=0;c<2;c++){const ch=audio.getChannelData(c);for(let i=0;i<samples;i++){const v=d.getFloat32((i*2+c)*4,true);if(!Number.isFinite(v)||Math.abs(v)>1)throw Error('PCM HDR inválido');ch[i]=v;peak=Math.max(peak,Math.abs(v))}}
+ return {n:count,audio,peak};
+}
 function avDecode(buffer,first,count,ctx){
  const d=new DataView(buffer);if(d.byteLength<32||d.getUint32(0,false)!==0x4c415631)throw Error('Lote A/V inválido');
  const w=d.getUint32(4,true),h=d.getUint32(8,true),n=d.getUint32(12,true);
@@ -164,21 +174,21 @@ $('applyAudio').onclick=()=>work(async()=>{
 
 async function playAv(){
  if(playing||busy||closed||!state)return;
- const stamp=state.status;let frame=integer('frame');if(frame>=state.frames)throw Error('Fuera de secuencia');
+ const stamp=state.status,hdr=hdrSelected();let frame=integer('frame');if(frame>=state.frames)throw Error('Fuera de secuencia');
  const mix=currentMix();
  const epoch=++playEpoch,controller=new AbortController(),ctx=new AudioContext({latencyHint:'interactive'});
  audioContext=ctx;playAbort=controller;playing=true;invalidate();$('play').disabled=true;$('playAv').disabled=true;$('pause').disabled=false;
  const alive=()=>playing&&epoch===playEpoch&&!document.hidden,active=()=>epoch===playEpoch;
  let endTime=0,dropped=0,stalls=0,rebufferMs=0,presented=0,firstPaint=null,maxLogicalLatenessMs=0;const timings=[],started=performance.now(),initialFrame=frame,alloc=monitorAllocations,reuse=monitorReuses;delete $('perf').dataset.metrics;
- const display=(b,i,at,anchor)=>{paintBatch(b,i);setMonitorFrame(at);presented++;if(firstPaint===null)firstPaint=performance.now();maxLogicalLatenessMs=Math.max(maxLogicalLatenessMs,Math.max(0,(ctx.currentTime-anchor-(sampleAt(at)-sampleAt(at-i))/48000)*1000));};
- const maxBatch=Math.max(1,Math.min(8,Number(state.av_scheduler?.max_batch)||8));let batchSize=Math.max(1,Math.min(maxBatch,Number(state.av_scheduler?.initial_batch)||2)),slow=0,fast=0;const sizes=[];
- const fetchBatch=first=>{const count=Math.min(batchSize,state.frames-first),t=performance.now();return rpc({method:'av_batch',revision:stamp.revision,document_sha256:stamp.document_sha256,start:first,count,mix},true,controller.signal).then(buffer=>({b:avDecode(buffer,first,count,ctx),ms:performance.now()-t})).catch(error=>({error}))};
+ const display=async(b,i,at,anchor)=>{if(hdr){const receipt=await rpc({method:'hdr_present',revision:stamp.revision,document_sha256:stamp.document_sha256,frame:at},false,controller.signal);if(receipt.frame!==at)throw Error('Presentación HDR inválida')}else paintBatch(b,i);if(!alive())return;setMonitorFrame(at);presented++;if(firstPaint===null)firstPaint=performance.now();maxLogicalLatenessMs=Math.max(maxLogicalLatenessMs,Math.max(0,(ctx.currentTime-anchor-(sampleAt(at)-sampleAt(at-i))/48000)*1000));};
+ const maxBatch=Math.max(1,Math.min(8,Number(state.av_scheduler?.max_batch)||8,hdr?Number(state.native_hdr.batch_limit):8));let batchSize=Math.max(1,Math.min(maxBatch,Number(state.av_scheduler?.initial_batch)||2)),slow=0,fast=0;const sizes=[];
+ const fetchBatch=first=>{const count=Math.min(batchSize,state.frames-first),t=performance.now();return rpc({method:hdr?'hdr_prepare':'av_batch',revision:stamp.revision,document_sha256:stamp.document_sha256,start:first,count,mix},true,controller.signal).then(buffer=>({b:hdr?hdrAudioDecode(buffer,first,count,ctx):avDecode(buffer,first,count,ctx),ms:performance.now()-t})).catch(error=>({error}))};
  try{
   await ctx.resume();if(!alive())return;if(ctx.state!=='running')throw Error('Reloj de audio no disponible');
   let pending=fetchBatch(frame);
   while(alive()&&pending){
    say('Preparando A/V desde '+frame);const result=await pending;if(!alive())break;if(result.error)throw result.error;
-   const b=result.b,next=frame+b.n;timings.push(result.ms);if(timings.length>128)timings.shift();sizes.push(b.n);if(sizes.length>128)sizes.shift();const perFrame=result.ms/b.n;if(perFrame>1000/fps()*.85){slow++;fast=0}else if(perFrame<1000/fps()*.4){fast++;slow=0}else{slow=0;fast=0}if(slow>=2){batchSize=Math.min(maxBatch,batchSize*2);slow=0}else if(fast>=4){batchSize=Math.max(1,Math.ceil(batchSize/2));fast=0}const sorted=[...timings].sort((a,b)=>a-b);$('perf').textContent='Preparación '+result.ms.toFixed(1)+' ms · p95 '+sorted[Math.ceil(sorted.length*.95)-1].toFixed(1)+' ms · '+timings.length+' lotes';pending=next<state.frames?fetchBatch(next):null;
+   const b=result.b,next=frame+b.n;timings.push(result.ms);if(timings.length>128)timings.shift();sizes.push(b.n);if(sizes.length>128)sizes.shift();const perFrame=result.ms/b.n;if(perFrame>1000/fps()*.85){slow++;fast=0}else if(perFrame<1000/fps()*.4){fast++;slow=0}else{slow=0;fast=0}if(slow>=2){batchSize=Math.min(maxBatch,batchSize*2);slow=0}else if(fast>=4){batchSize=Math.max(1,Math.ceil(batchSize/2));fast=0}const sorted=[...timings].sort((a,b)=>a-b);$('perf').textContent='Preparación '+result.ms.toFixed(1)+' ms · p95 '+sorted[Math.ceil(sorted.length*.95)-1].toFixed(1)+' ms · '+timings.length+' lotes';pending=!hdr&&next<state.frames?fetchBatch(next):null;
    const now=ctx.currentTime;if(endTime&&endTime<now+.015)stalls++;
    const anchor=endTime>=now+.015?endTime:now+.05;if(endTime)rebufferMs+=Math.max(0,anchor-endTime)*1000;endTime=anchor+b.audio.length/48000;
    const node=ctx.createBufferSource();node.buffer=b.audio;node.connect(ctx.destination);audioNodes.add(node);node.onended=()=>{audioNodes.delete(node);node.disconnect()};node.start(anchor);
@@ -186,23 +196,24 @@ async function playAv(){
    while(alive()&&ctx.currentTime<endTime){
     if(ctx.state!=='running')throw Error('Reloj de audio suspendido');
     const elapsedSamples=Math.floor((ctx.currentTime-anchor)*48000);let i=-1;while(i+1<b.n&&sampleAt(frame+i+1)-sampleAt(frame)<=elapsedSamples)i++;
-    if(i>=0&&i>shown){dropped+=Math.max(0,i-shown-1);shown=i;display(b,i,frame+i,anchor);say('A/V · '+(frame+i)+' · pico '+b.peak.toFixed(3)+' · saltos '+dropped+' · pausas '+stalls)}
+    if(i>=0&&i>shown){dropped+=Math.max(0,i-shown-1);shown=i;await display(b,i,frame+i,anchor);say('A/V · '+(frame+i)+' · pico '+b.peak.toFixed(3)+' · saltos '+dropped+' · pausas '+stalls)}
     if(shown===b.n-1)break;await delay(5);
    }
-   if(alive()&&shown<b.n-1){dropped+=Math.max(0,b.n-2-shown);display(b,b.n-1,next-1,anchor);say('A/V · '+(next-1)+' · pico '+b.peak.toFixed(3)+' · saltos '+dropped+' · pausas '+stalls)}
+   if(alive()&&!hdr&&shown<b.n-1){dropped+=Math.max(0,b.n-2-shown);await display(b,b.n-1,next-1,anchor);say('A/V · '+(next-1)+' · pico '+b.peak.toFixed(3)+' · saltos '+dropped+' · pausas '+stalls)}
+   if(hdr){dropped+=Math.max(0,b.n-1-shown);pending=next<state.frames&&alive()?fetchBatch(next):null;}
    frame=next;
   }
   while(alive()&&ctx.currentTime<endTime){if(ctx.state!=='running')throw Error('Reloj de audio suspendido');await delay(5)}
-  if(alive()&&firstPaint!==null){const elapsed=Math.max(1,performance.now()-firstPaint),metrics={scope:'logical_canvas_updates_not_physical',first_frame_ms:firstPaint-started,elapsed_ms:elapsed,requested_frames:frame-initialFrame,presented_frames:presented,dropped_frames:dropped,rebuffer_events:stalls,rebuffer_ms:rebufferMs,effective_canvas_fps:presented*1000/elapsed,max_logical_lateness_ms:maxLogicalLatenessMs,rgba_allocations:monitorAllocations-alloc,rgba_reuses:monitorReuses-reuse,adaptive_batch_limit:maxBatch,recent_batch_sizes:sizes};$('perf').dataset.metrics=JSON.stringify(metrics);$('perf').textContent+=' · '+metrics.effective_canvas_fps.toFixed(1)+' FPS lógicos · '+dropped+' saltos · '+rebufferMs.toFixed(0)+' ms buffer';}
+  if(alive()&&firstPaint!==null){const elapsed=Math.max(1,performance.now()-firstPaint),metrics={scope:hdr?'dxgi_present_ack_not_physical':'logical_canvas_updates_not_physical',first_frame_ms:firstPaint-started,elapsed_ms:elapsed,requested_frames:frame-initialFrame,presented_frames:presented,dropped_frames:dropped,rebuffer_events:stalls,rebuffer_ms:rebufferMs,effective_canvas_fps:presented*1000/elapsed,max_logical_lateness_ms:maxLogicalLatenessMs,rgba_allocations:monitorAllocations-alloc,rgba_reuses:monitorReuses-reuse,adaptive_batch_limit:maxBatch,recent_batch_sizes:sizes};$('perf').dataset.metrics=JSON.stringify(metrics);$('perf').textContent+=' · '+metrics.effective_canvas_fps.toFixed(1)+' FPS lógicos · '+dropped+' saltos · '+rebufferMs.toFixed(0)+' ms buffer';}
  }catch(e){if(active())say(e.message)}finally{if(active())stopPlayback()}
 }
 $('playAv').onclick=()=>playAv().catch(e=>{stopPlayback();say(e.message)});
 
-$('play').onclick=()=>{if(!state||closed)return;play().catch(e=>{stopPlayback();say(e.message)})};
+$('play').onclick=()=>{if(!state||closed)return;if(hdrSelected()){hdrPreference=false;updateHdrMode();rpc({method:'hdr_close'}).catch(e=>say(e.message));}play().catch(e=>{stopPlayback();say(e.message)})};
 $('pause').onclick=()=>{stopPlayback();say('Monitor pausado; el lote en curso puede terminar en el motor')};
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&playing)stopPlayback()});
 
-$('show').onclick=()=>work(async()=>{const frame=integer('frame');if(frame>=state.frames)throw Error('Fuera de secuencia');say('Generando cuadro nativo…');ppm(await rpc({method:'proof',revision:state.status.revision,document_sha256:state.status.document_sha256,frame},true));say('Cuadro nativo · '+frame)});
+$('show').onclick=()=>work(async()=>{const frame=integer('frame');if(frame>=state.frames)throw Error('Fuera de secuencia');say('Generando cuadro nativo…');if(hdrSelected()){const stamp=state.status;await rpc({method:'hdr_prepare',revision:stamp.revision,document_sha256:stamp.document_sha256,start:frame,count:1,mix:null});await rpc({method:'hdr_present',revision:stamp.revision,document_sha256:stamp.document_sha256,frame});say('HDR PQ10 · Present aceptado · '+frame)}else{ppm(await rpc({method:'proof',revision:state.status.revision,document_sha256:state.status.document_sha256,frame},true));say('Cuadro nativo SDR · '+frame)}});
 // Graphical file import: only selected bytes, never a local path in JSON.
 let uploadAbort=null,uploadId=null,mixerControls={},mixerRevision=null;
 const ACCEPT={video:'.mp4,.mov,.mkv,.webm,.avi,.mxf,.mpg,.mpeg,.mts,.m2ts',image:'.png,.jpg,.jpeg',audio:'.wav,.mp3,.m4a,.aac,.flac,.ogg,.opus,.aiff,.aif'};
