@@ -48,12 +48,13 @@ pub fn propose(frames:&[Vec<[f32;3]>],reference:Option<&Diagnosis>,strength:u32,
  proposed.primaries.gain_ppm=ratios.map(|v|(v*1000000.).round()as u32);
  if let Some(h)=protect_hue{proposed.qualifier=Some(crate::color_program::VisualQualifier{hue_deg:Some(h),hue_width_deg:25,min_chroma_ppm:20000,luma_min_ppm:0,luma_max_ppm:1000000,feather_ppm:40000,invert:true});}
  let contrast=ref_range.map_or(1.,|v|(v/range(&before).max(0.5)).clamp(0.85,1.15));
- for contrast in [1.,contrast]{for fraction in [1000000u64,750000,500000,250000]{
+ let contrasts=if (contrast-1.).abs()<0.0001{vec![1.]}else{vec![1.,contrast]};
+ for contrast in contrasts{for fraction in [1000000u64,750000,500000,250000]{
   let mut g=proposed.clone();g.contrast_ppm=(contrast*1000000.).round()as u32;g.strength_ppm=(u64::from(strength)*fraction/1000000)as u32;
   let after=evaluate(frames,&g)?;let cost=objective(&after,target,neutral,ref_range);
   // No new clipping above 0.5 percentage points; don't improve a pooled
   // objective by hiding a single bad sampled frame.
-  if after.white_fraction>before.white_fraction+0.005||after.black_fraction>before.black_fraction+0.005||after.temporal_ev_span>before.temporal_ev_span+0.15||cost+0.01>=best.objective_after{continue}
+  if (neutral.is_some()&&after.neutral_fraction<before.neutral_fraction*0.5)||after.white_fraction>before.white_fraction+0.005||after.black_fraction>before.black_fraction+0.005||after.temporal_ev_span>before.temporal_ev_span+0.15||cost+0.01>=best.objective_after{continue}
   let mut safe=true;for frame in frames{let single=[frame.clone()];let a=diagnose(&single)?;let b=evaluate(&single,&g)?;if b.white_fraction>a.white_fraction+0.005||b.black_fraction>a.black_fraction+0.005||objective(&b,target,neutral,ref_range)>objective(&a,target,neutral,ref_range)+0.05{safe=false;break}}
   if safe{best.after=after;best.grade=g;best.objective_after=cost;best.accepted=true;best.reason="bounded measured improvement on sampled SDR pixels";best.confidence=((1.-before.temporal_ev_span/2.).clamp(0.,1.)*if neutral.is_some(){0.85}else{0.55}).clamp(0.,1.);}
  }}
