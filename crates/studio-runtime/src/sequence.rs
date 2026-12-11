@@ -42,6 +42,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     let mut tracks=Vec::new();
     let mut dialogue=Vec::new();
     let mut style=Style::default();
+    if hdr.is_some(){if let Some(v)=std::env::var_os("EDIT_HDR_RENDER_PROVIDER"){style.render.provider=match v.to_str(){Some("cpu")=>linear::tiles::Provider::Cpu,Some("gpu")=>linear::tiles::Provider::Gpu,Some("auto")=>linear::tiles::Provider::Auto,_=>return Err(err("EDIT_HDR_RENDER_PROVIDER must be cpu, auto or gpu"))};}}
     let mut next=1u64;
     let mut music_count=0;
     let mut dialogue_tracks=0;
