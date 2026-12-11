@@ -207,8 +207,7 @@ public:
   ctx->Dispatch((tw*th+63)/64,1,1);ID3D11ShaderResourceView* ns[]={nullptr,nullptr};ID3D11UnorderedAccessView* nu=nullptr;
   ctx->CSSetShaderResources(0,2,ns);ctx->CSSetUnorderedAccessViews(0,1,&nu,nullptr);resident.layer_view(linearView.Get());
  }
- std::array<UINT,8> compose(ResidentGpu& resident,UINT slot,ID3D11Texture2D* src,UINT sub,uint64_t id){
-  stage(src,sub);
+ std::array<UINT,8> compose_staged(ResidentGpu& resident,UINT slot,uint64_t id){
   Editorial e{w,h,w,h,1,0,0,0,1,1,0,0,0,0,1,1,0,0};
   resident.begin(slot,id);
   for(UINT oy=0;oy<h;oy+=512)for(UINT ox=0;ox<w;ox+=512){
@@ -216,4 +215,5 @@ public:
   }
   resident.finish();(void)resident.texture(slot,id);return lastAudit;
  }
+ std::array<UINT,8> compose(ResidentGpu& resident,UINT slot,ID3D11Texture2D* src,UINT sub,uint64_t id){stage(src,sub);return compose_staged(resident,slot,id);}
 };
