@@ -24,6 +24,16 @@
 <button class="button" id="gradeLoad">Cargar corrección del clip</button>
 <p id="gradeLoaded" aria-live="polite">Carga un clip para editar su corrección existente.</p>
 <details open><summary>Inteligente · corrección automática</summary><label>Objetivo<select id="gradeReference"><option value="">Balance natural</option></select></label><label>Intensidad máxima <input id="gradeAutoStrength" type="range" min="0" max="100" value="80"></label><label><input id="gradeProtect" type="checkbox"> Proteger un color elegido</label><label>Elegir color protegido<input id="gradeProtectColor" type="color" value="#d9a66b"></label><label>Tono protegido (°)<input id="gradeProtectHue" type="number" min="0" max="360" value="35"></label><button class="primary" id="gradeAuto">Analizar y proponer</button><p>Analiza el medio original, conserva los ajustes creativos y pide confirmación antes de aplicar.</p><pre id="gradeAdvice" aria-live="polite"></pre></details>
+<details open><summary>Creativo · diseña tu look</summary>
+<label>Nombre del perfil<input id="creativeName" maxlength="80" value="Mi estilo"></label><label>Cliente / proyecto<input id="creativeClient" maxlength="80"></label>
+<label>Estilo A<select id="creativeA"></select></label><label>Estilo B<select id="creativeB"></select></label>
+<div id="creativeSliders"></div>
+<label><input id="creativeAdaptive" type="checkbox" checked> Adaptar intensidad según las muestras</label>
+<label>Color protegido<input id="creativeColor" type="color" value="#3366cc"></label><button id="creativeProtect" class="button">Añadir a paleta</button><div id="creativePalette"></div>
+<div class="color-actions"><button class="primary" id="creativeApply">Probar look</button><button class="button" id="creativeSave">Guardar perfil</button></div>
+<label>Recuperar perfil<input id="creativeImport" type="file" accept=".json,application/json"></label>
+<pre id="creativeReport" aria-live="polite"></pre><p>Perfil portátil, editable y no destructivo. Una prueba nueva reemplaza el borrador creativo anterior mientras no lo hayas modificado manualmente.</p></details>
+<details><summary>Comparación multicámara · medios originales</summary><label>Cámara / toma de referencia<select id="creativeReference"></select></label><button id="creativeCompare" class="button">Comparar dos tomas</button><div class="creative-pair"><div><small>Clip seleccionado</small><canvas id="creativeLeft" width="192" height="108"></canvas></div><div><small>Referencia</small><canvas id="creativeRight" width="192" height="108"></canvas></div></div><pre id="creativeMatchReport"></pre><p>Muestras aisladas sin calificación ni sincronización temporal. Usa el modo Inteligente para proponer balance de referencia.</p></details>
 <label>Capa de color<select id="gradeNode"></select></label>
 <div class="color-actions"><button class="button" id="gradeAdd">Añadir ajuste</button><button class="button" id="gradeReset">Restablecer ajuste</button></div>
 <div id="gradeFields" inert>
@@ -34,7 +44,7 @@
 <details><summary>Curvas maestras, RGB y selectivas</summary><label>Curva<select id="gradeCurve"></select></label><canvas id="gradeCurvePlot" width="280" height="160" aria-label="Curva editable"></canvas><div id="gradePoints"></div><div class="color-actions"><button id="gradePointAdd" class="button">Añadir punto</button><button id="gradeCurveReset" class="button">Restablecer curva</button></div></details>
 <details><summary>Mezclador RGB</summary><div id="gradeMatrix"></div></details>
 <details><summary>Selección cromática y luminancia</summary><div id="gradeQualifier"></div></details>
-<details><summary>Ventana localizada</summary><div id="gradeRegion"></div></details>
+<details><summary>Paleta protegida del ajuste</summary><div id="gradePalette"></div></details><details><summary>Ventana localizada</summary><div id="gradeRegion"></div></details>
 <details><summary>Animación de intensidad</summary><div id="gradeKeys"></div><button id="gradeKeyAdd" class="button">Añadir keyframe</button></details>
 </div>
 <details><summary>LUT de salida del grafo</summary><label>Importar .cube (máx. 9³)<input id="gradeLut" type="file" accept=".cube"></label><button class="button" id="gradeLutClear">Quitar LUT</button><p id="gradeLutState"></p></details>
