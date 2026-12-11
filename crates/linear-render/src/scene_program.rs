@@ -1,8 +1,8 @@
 //! Versioned explicit post-composite Rec709 relative-light route, before delivery.
 use douno_core::Result;
-use douno_color::{authority::scene::{ScenePixel,primary::{PrimaryStack,PreparedPrimaries,TonalDetail},curves::{Curve,Grid,GridSpec},primary::Primary},craft_full::Gamut};
+use douno_color::{authority::scene::{ScenePixel,primary::{PrimaryStack,PreparedPrimaries,TonalDetail},curves::{Curve,Grid},primary::Primary},craft_full::Gamut};
 use serde::{Serialize,Deserialize};
-pub use douno_color::authority::scene::curves::CurveSpec;
+pub use douno_color::authority::scene::curves::{CurveSpec,GridSpec};
 use crate::compositor::{Canvas,Key,Mask,animated,keys_valid};
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -130,7 +130,7 @@ impl SceneProgram{
   if self.detail.is_some()||!self.curves.is_empty()||!self.surfaces.is_empty(){return None}
   let mut out=Vec::new();for c in &self.primaries.controls{
    if c.influence!=Influence::All{return None}
-   let mut g=1.;for op in &c.operations{if let Primary::Exposure{ev}=op{g*=2f32.powf(*ev);}else{return None}}
+   let [Primary::Exposure{ev}]=c.operations.as_slice()else{return None};let g=2f32.powf(*ev);
    if !g.is_finite()||g<=0.{return None}if g!=1.&&c.strength!=0.{out.push((g,c.strength));}
   }Some(out)
  }
@@ -150,7 +150,7 @@ impl Canvas{
 impl SceneProgram{
  pub fn audit_neutral(&self,frame:u64,gamut:Gamut,lo:f32,hi:f32,n:usize,u:f32,v:f32)->Result<serde_json::Value>{
   if !(2..=65536).contains(&n)||!lo.is_finite()||!hi.is_finite()||lo>=hi||!(0.0..=1.).contains(&u)||!(0.0..=1.).contains(&v)||self.halo()>0{return Err("Invalid scalar audit or spatial dependency".into())}
-  let p=self.prepare_gamut(frame,gamut)?;let mut last=None;let mut violations=0;let mut min_step=f32::INFINITY;
+  let p=self.prepare_gamut(frame,gamut)?;let mut last:Option<f32>=None;let mut violations=0;let mut min_step=f32::INFINITY;
   for i in 0..n{let t=i as f64/(n-1)as f64;let x=(lo as f64*(1.-t)+hi as f64*t)as f32;let y=scalar(Axis::Luminance,p.apply(ScenePixel::new([x;3],1.,gamut)?,u,v)?.rgb(),p.luma);
    if let Some(a)=last{let d=y-a;min_step=min_step.min(d);if d< -1e-6*y.abs().max(1.){violations+=1}}last=Some(y);
   }
@@ -165,3 +165,24 @@ impl SceneProgram{
  let mut c=Canvas::new(1,1).unwrap();let signal=Signal::camera_log_rgb(ColorSpace::SLog3SGamut3,10,Range::Full).unwrap();c.compose_camera_rgb(signal,&[[420./1023.,420./1023.,420./1023.,1.]],Gamut::Bt2020,0.0203).unwrap();let p=SceneProgram::default().prepare_gamut(0,Gamut::Bt2020).unwrap();let before=c.pixels[0];c.apply_scene_scaled(&p,0.0203).unwrap();assert_eq!(c.pixels[0],before);assert!((before.rgb[0]-0.18*0.0203).abs()<2e-6);}
  #[test]fn audit_detects_reverse(){let c=CurveControl{axis:Axis::Rgb,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,1.],[1.,0.]],interpolation:Interpolation::Linear,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true},strength:1.,keys:vec![],region:None,protection:vec![],geometry_keys:vec![]};let s=SceneProgram{curves:vec![c],..Default::default()};assert_eq!(s.audit_neutral(0,Gamut::Bt709,0.,1.,1024,0.5,0.5).unwrap()["passed"],false);}
 }
+
+/// Sufficient monotonicity certificate in real arithmetic for the neutral
+/// axis: positive exposure controls and nondecreasing shape-constrained
+/// linked/luma transfers with no protection or spatial filtering. Unknown
+/// is deliberately distinct from a failed numerical audit.
+impl SceneProgram{
+ pub fn monotone_certificate(&self,frame:u64)->Result<bool>{
+  self.prepare(frame)?;
+  use douno_color::authority::scene::primary::Influence;
+  if self.detail.is_some()||!self.surfaces.is_empty(){return Ok(false)}
+  for c in &self.primaries.controls{if c.influence!=Influence::All||c.operations.iter().any(|o|!matches!(o,Primary::Exposure{..})){return Ok(false)}}
+  for c in &self.curves{let s=c.geometry_at(frame)?;if !matches!(c.axis,Axis::Rgb|Axis::Luminance)||!c.protection.is_empty()||s.periodic||!s.monotone||s.points.windows(2).any(|p|p[0][1]>p[1][1]){return Ok(false)}}
+  Ok(true)
+ }
+}
+pub fn surface_samples(grid:&GridSpec,n:usize)->Result<Vec<f64>>{
+ if !(2..=128).contains(&n){return Err("Surface sample budget".into())}let g=grid.prepare()?;let mut out=Vec::with_capacity(n*n);
+ for j in 0..n{for i in 0..n{let u=i as f64/(n-1)as f64;let v=j as f64/(n-1)as f64;out.push(g.sample(grid.x[0]*(1.-u)+grid.x[grid.x.len()-1]*u,grid.y[0]*(1.-v)+grid.y[grid.y.len()-1]*v)?);}}Ok(out)
+}
+
+impl SceneProgram{pub fn audit_neutral_709(&self,frame:u64,lo:f32,hi:f32,count:usize)->Result<serde_json::Value>{self.audit_neutral(frame,Gamut::Bt709,lo,hi,count,0.5,0.5)}}

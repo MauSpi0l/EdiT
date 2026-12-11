@@ -108,6 +108,11 @@ mod native{
    let mut got=b;g.begin(&b).unwrap();g.push(&a,Blend::Normal).unwrap();g.finish(&mut got).unwrap();
    let want=[a[0].over(b[0],Blend::Normal),a[1].over(b[1],Blend::Normal)];
    compare(&got,&want,1e-5);assert!(got[0].rgb[0]>1.&&got[1].rgb[0]>1.);
+   // Actual shader dispatch: signed and extended scene exposure, with alpha.
+   let a=(0..4096).map(|i|Pixel::from_straight([(i as f32-2048.)/64.,0.18,32.],(i%101)as f32/100.)).collect::<Vec<_>>();
+   let mut got=a.clone();g.begin(&a).unwrap();g.pointwise([8,2f32.to_bits(),0.37f32.to_bits(),0,0,0,0]).unwrap();g.finish(&mut got).unwrap();
+   let want=a.iter().map(|p|Pixel{rgb:p.rgb.map(|v|v*(1.-0.37)+v*2.*0.37),a:p.a}).collect::<Vec<_>>();
+   let ce2_error=compare(&got,&want,1e-5);println!("CE2_GPU_EXPOSURE_PARITY max_abs_error={ce2_error}");
    // Nontrivial cube: every tetrahedron, non-identity channel interaction, domain endpoints.
    let l=douno_color::advanced::Lut3d{size:3,min:[0.;3],max:[1.;3],data:(0..27).map(|i|{let x=(i%3)as f32/2.;let y=(i/3%3)as f32/2.;let z=(i/9)as f32/2.;[0.1+0.6*x+0.2*y*z,0.05+0.7*y+0.2*x*z,0.1+0.6*z+0.2*x*y]}).collect()};
    let bg=(0..4096).map(|i|Pixel{rgb:[(i%17)as f32/16.,(i/17%17)as f32/16.,(i/289%17)as f32/16.],a:1.}).collect::<Vec<_>>();
