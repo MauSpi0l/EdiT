@@ -25,7 +25,21 @@ class GateTests(unittest.TestCase):
         self.assertFalse(e.color_gate(rows)["pass"])
         rows=colors();rows[0]["target_x"]=.4
         with self.assertRaises(ValueError):e.color_gate(rows)
-        for n,x,y in e.patch_targets().values():self.assertTrue(all(math.isfinite(v) and 0<=v<=1 for v in rgb_input(n,x,y)))
+        for n,x,y in e.patch_targets().values():
+            p=rgb_input(n,x,y)
+            self.assertTrue(all(math.isfinite(v) and 0<=v<=1 for v in p))
+            # Independent forward Rec.2020 matrix and production shoulder.
+            r,g,b=(v*10000 for v in p[:3]);Y=.2627*r+.678*g+.0593*b
+            mapped=Y if Y<=400 else 400+600*(Y-400)/(600+Y-400)
+            scale=min(mapped/Y,1000/max(r,g,b))
+            r,g,b=(v*scale for v in (r,g,b))
+            X=.636958048*r+.144616904*g+.168880975*b
+            Y=.262700212*r+.677998072*g+.059301716*b
+            Z=.028072693*g+1.060985058*b
+            self.assertLess(abs(Y-n),.005)
+            self.assertLess(abs(X/(X+Y+Z)-x),.00001)
+            self.assertLess(abs(Y/(X+Y+Z)-y),.00001)
+        with self.assertRaises(ValueError):rgb_input(100,.680,.320)
     def test_expected_extent_and_tail_loss(self):
         meta=dict(evidence_kind="physical_capture",head_sha="a"*40,driver="test",adapter_name="test",monitor_id="test",meter_id="test",meter_calibration_id="test",audio_endpoint_id="test",presentmon_version="test",adapter_kind="integrated_gpu",adapter_luid="l",monitor_token="m",audio_endpoint_token="a",fps_num=30,fps_den=1,expected_frames=18000)
         d=[dict(frame=i,displayed_ns=i*1_000_000_000//30,audio_media_ns=i*1_000_000_000//30,present_to_display_ms=10) for i in range(18000)]
