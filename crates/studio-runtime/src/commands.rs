@@ -16,6 +16,11 @@ const MAX_REQUEST: u64 = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
     AddVideoTrack { id: String },
+    AddDialogueTrack { id: String },
+    ReorderVideoTrack { id: String, position: usize },
+    MoveDialogueTrack { video_id: String, track: String },
+    InsertMedia { id: String, asset: String, video_track: String, dialogue_track: Option<String>, start_frame: i64, frames: i64, source_start: i64 },
+    RemoveMedia { id: String },
     SetProjectivePlacement { id:String, source_sha256:String, source_start:i64, reference_id:String, reference_sha256:String, reference_start:i64, track_id:u64, evidence_sha256:String, quad:douno_linear_render::projective_placement::TemporalQuad },
     SetTemporalMask { id:String, source_sha256:String, source_start:i64, track_id:u64, association:String, evidence_sha256:String, mask:douno_linear_render::raster_mask::TemporalMask },
     SetMotion { id:String, source_sha256:String, motion:super::timeline_effects::Motion },
@@ -169,6 +174,58 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;
                 d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"roto_static_v1".into(),digest,parameters});
                 if !item.effects.contains(&fx){item.effects.push(fx);}
+            }
+            Edit::AddDialogueTrack { id } => {
+                if !valid_id(id)||d.sequence.tracks.len()>=64||d.sequence.tracks.iter().any(|t|t.id==*id){return Err(err("Invalid or duplicate audio track"))}
+                d.sequence.tracks.push(Track{id:id.clone(),role:Role::Dialogue,items:vec![]});
+            }
+            Edit::ReorderVideoTrack { id, position } => {
+                let slots:Vec<usize>=d.sequence.tracks.iter().enumerate().filter_map(|(i,t)|(t.role==Role::Video).then_some(i)).collect();
+                let old=slots.iter().position(|&i|d.sequence.tracks[i].id==*id).ok_or("Unknown video track")?;
+                if *position>=slots.len(){return Err(err("Video track position outside range"))}
+                if old!=*position {
+                    let mut ordered:Vec<Track>=slots.iter().map(|&i|d.sequence.tracks[i].clone()).collect();
+                    let track=ordered.remove(old);ordered.insert(*position,track);
+                    // Projective placements bind track IDs; final validation rechecks their binding.
+                    for (slot,t) in slots.into_iter().zip(ordered){d.sequence.tracks[slot]=t;}
+                }
+            }
+            Edit::MoveDialogueTrack { video_id, track } => {
+                let (v,i)=locate(d,video_id)?;
+                let link=d.sequence.tracks[v].items[i].linked_group.clone().ok_or("No linked dialogue")?;
+                let to=d.sequence.tracks.iter().position(|t|t.role==Role::Dialogue&&t.id==*track).ok_or("Unknown dialogue track")?;
+                let (from,j)=d.sequence.tracks.iter().enumerate().filter(|(_,t)|t.role==Role::Dialogue).find_map(|(k,t)|t.items.iter().position(|x|x.linked_group.as_deref()==Some(link.as_str())).map(|j|(k,j))).ok_or("Missing dialogue link")?;
+                if d.sequence.tracks[from].items[j].locked{return Err(err("Linked audio locked"))}
+                if from!=to{let item=d.sequence.tracks[from].items.remove(j);d.sequence.tracks[to].items.push(item);}
+            }
+            Edit::InsertMedia { id,asset,video_track,dialogue_track,start_frame,frames,source_start } => {
+                advanced_rate(d)?;
+                if !valid_id(id)||id.len()>100||*frames<=0||*start_frame<0||*source_start<0||source_start%1600!=0{return Err(err("Invalid media insertion"))}
+                let a=d.sequence.assets.get(asset).ok_or("Asset not in verified library")?;
+                let end=start_frame.checked_add(*frames).ok_or("Timeline overflow")?;
+                let duration=frames.checked_mul(1600).ok_or("Source span overflow")?;
+                let source_end=source_start.checked_add(duration).ok_or("Source span overflow")?;
+                if end>d.sequence.frames||a.available_samples.is_none_or(|n|source_end>n){return Err(err("Media insertion outside verified bounds"))}
+                let v=d.sequence.tracks.iter().position(|t|t.role==Role::Video&&t.id==*video_track).ok_or("Unknown video track")?;
+                let audio=if let Some(track)=dialogue_track{if !a.audio{return Err(err("Asset has no audio"))}Some(d.sequence.tracks.iter().position(|t|t.role==Role::Dialogue&&t.id==*track).ok_or("Unknown dialogue track")?)}else{None};
+                let mut used=d.sequence.tracks.iter().flat_map(|t|&t.items);
+                if used.any(|x|x.id==*id||x.id==format!("a:{id}")||x.linked_group.as_deref()==Some(format!("insert:{id}").as_str())){return Err(err("Duplicate item identity"))}
+                let range=|a:i64,b:i64,rate:douno_core::time::Rate|->Result<douno_core::time::TimeRange>{Ok(douno_core::time::TimeRange::new_timeline(douno_core::time::RationalTime::new(a,rate)?,douno_core::time::RationalTime::new(b,rate)?)?)};
+                let item=douno_core::project_v2::Item{id:id.clone(),source:Source::Media(asset.clone()),timeline:range(*start_frame,end,d.sequence.profile.fps)?,source_range:range(*source_start,source_end,douno_core::time::Rate::AUDIO_48K)?,linked_group:audio.map(|_|format!("insert:{id}")),locked:false,effects:vec![]};
+                d.sequence.tracks[v].items.push(item.clone());
+                if let Some(t)=audio{let mut a=item;a.id=format!("a:{id}");d.sequence.tracks[t].items.push(a);}
+            }
+            Edit::RemoveMedia { id } => {
+                let ids=related(d,id)?;
+                let mut comps=Vec::new();let mut effects=Vec::new();
+                for t in &d.sequence.tracks{for i in &t.items{if ids.contains(&i.id){
+                    if i.locked{return Err(err("Cannot remove locked group"))}
+                    if let Source::Composition(c)=&i.source{comps.push(c.clone())}
+                    effects.extend(i.effects.iter().cloned());
+                }}}
+                for t in &mut d.sequence.tracks{t.items.retain(|i|!ids.contains(&i.id));}
+                for c in comps{d.sequence.compositions.remove(&c);}
+                for e in effects{d.effects.remove(&e);}
             }
             Edit::AddVideoTrack { id } => {
                 if !valid_id(id) || d.sequence.tracks.len() >= 64 || d.sequence.tracks.iter().any(|t| &t.id == id) { return Err(err("Invalid or duplicate track, or track budget exceeded")); }
