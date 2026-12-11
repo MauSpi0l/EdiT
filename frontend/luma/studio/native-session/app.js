@@ -411,7 +411,7 @@ function drawColorFields(){
  for(const [l,k,d,min,max,step] of primary)numberControl($('gradePrimary'),l,g[k]/d,min,max,step,v=>g[k]=Math.round(v*d));
  for(let z=0;z<3;z++){
   const section=document.createElement('div'),title=document.createElement('strong'),wheel=document.createElement('canvas');section.className='color-wheel';title.textContent=['Sombras','Medios','Luces'][z];wheel.width=132;wheel.height=132;wheel.setAttribute('aria-label',title.textContent+' · tinte RGB');section.append(title,wheel);$('gradeWheels').append(section);
-  const ctx=wheel.getContext('2d'),cx=66,cy=66,r=60;for(let h=0;h<360;h++){ctx.beginPath();ctx.moveTo(cx,cy);ctx.arc(cx,cy,r,h*Math.PI/180,(h+1.2)*Math.PI/180);ctx.closePath();ctx.fillStyle='hsl('+h+',85%,50%)';ctx.fill()}const fade=ctx.createRadialGradient(cx,cy,0,cx,cy,r);fade.addColorStop(0,'#aaa');fade.addColorStop(1,'#aaa0');ctx.fillStyle=fade;ctx.beginPath();ctx.arc(cx,cy,r,0,Math.PI*2);ctx.fill();
+  const ctx=wheel.getContext('2d'),cx=66,cy=66,r=60;for(let h=0;h<360;h++){ctx.beginPath();ctx.moveTo(cx,cy);ctx.arc(cx,cy,r,h*Math.PI/180,(h+1.2)*Math.PI/180);ctx.closePath();ctx.fillStyle='hsl('+h+',85%,50%)';ctx.fill()}const fade=ctx.createRadialGradient(cx,cy,0,cx,cy,r);fade.addColorStop(0,'#aaa');fade.addColorStop(1,'#aaa0');ctx.fillStyle=fade;ctx.beginPath();ctx.arc(cx,cy,r,0,Math.PI*2);ctx.fill();const [red,green,blue]=g.tint_ppm[z].map(v=>v/1e6),tx=(2*red-green-blue)/3,ty=(green-blue)/Math.sqrt(3),len=Math.hypot(tx,ty),gain=len>0?Math.min(1,len/.35)*r/len:0;ctx.beginPath();ctx.arc(cx+tx*gain,cy+ty*gain,5,0,Math.PI*2);ctx.strokeStyle='#141414';ctx.lineWidth=4;ctx.stroke();ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.stroke();
   wheel.onclick=e=>{const box=wheel.getBoundingClientRect(),x=(e.clientX-box.left)*132/box.width-cx,y=(e.clientY-box.top)*132/box.height-cy,amp=Math.min(1,Math.hypot(x,y)/r)*.35,h=Math.atan2(y,x);g.tint_ppm[z]=[0,2*Math.PI/3,4*Math.PI/3].map(t=>Math.round(Math.cos(h-t)*amp*1e6));colorChanged();drawColorFields()};
   for(let c=0;c<3;c++)numberControl(section,['R','G','B'][c],g.tint_ppm[z][c]/1e6,-.35,.35,.01,v=>g.tint_ppm[z][c]=Math.round(v*1e6))
  }
@@ -435,7 +435,33 @@ function drawCurve(){
 }
 $('gradeCurve').onchange=drawCurve;
 $('gradeCurveReset').onclick=()=>{const g=editableGrade();if(g){curveSpec(g).points.length=0;colorChanged();drawCurve()}};
-$('gradePointAdd').onclick=()=>{const g=editableGrade();if(!g)return;const q=curveSpec(g);if(q.points.length>=128)return;let x=0;while(q.points.some(p=>p[0]===x)&&x<=1000000)x+=10000;if(x>1000000)return;q.points.push([x,Math.round((q.neutral??x/1e6)*q.scale)]);q.points.sort((a,b)=>a[0]-b[0]);colorChanged();drawCurve()};
+// New control points begin on the existing curve, not at black. For
+// master/RGB an empty curve is identity, so preserve both endpoints.
+function addCurvePoint(q){
+ if(q.points.length>=128)return false;
+ if(!q.points.length){if(q.neutral===null)q.points.push([0,0],[500000,500000],[1000000,1000000]);else q.points.push([500000,Math.round(q.neutral*q.scale)]);return true}
+ const p=q.points,gaps=[];for(let i=1;i<p.length;i++)gaps.push([p[i-1][0],p[i][0],p[i-1][1],p[i][1]]);
+ if(q.i===4||q.i===5||q.i===6){gaps.push([p[p.length-1][0],p[0][0]+1000000,p[p.length-1][1],p[0][1]])}
+ else{gaps.push([0,p[0][0],p[0][1],p[0][1]],[p[p.length-1][0],1000000,p[p.length-1][1],p[p.length-1][1]])}
+ gaps.sort((a,b)=>(b[1]-b[0])-(a[1]-a[0]));const [lo,hi,v0,v1]=gaps[0];if(hi-lo<2)return false;
+ let x=Math.floor((lo+hi)/2),v=Math.round(v0+(v1-v0)*(x-lo)/(hi-lo));if(x>1000000)x-=1000000;
+ if(p.some(k=>k[0]===x))return false;p.push([x,v]);p.sort((a,b)=>a[0]-b[0]);return true
+}
+$('gradePointAdd').onclick=()=>{const g=editableGrade();if(g&&addCurvePoint(curveSpec(g))){colorChanged();drawCurve()}};
+let curveDrag=null;
+$('gradeCurvePlot').onpointerdown=e=>{
+ const g=editableGrade();if(!g||e.button!==0)return;
+ const q=curveSpec(g),c=$('gradeCurvePlot'),rect=c.getBoundingClientRect(),px=(e.clientX-rect.left)*c.width/rect.width,py=(e.clientY-rect.top)*c.height/rect.height;
+ if(!q.points.length&&!addCurvePoint(q))return;
+ let best=-1,dist=Infinity;for(let i=0;i<q.points.length;i++){const [x,y]=q.points[i],dx=10+x/1e6*(c.width-20)-px,dy=c.height-10-(y/q.scale-q.min)/(q.max-q.min)*(c.height-20)-py,d=dx*dx+dy*dy;if(d<dist){dist=d;best=i}}
+ if(best<0)return;curveDrag={grade:g,q,index:best,pointer:e.pointerId};c.setPointerCapture(e.pointerId);colorChanged();drawCurve();e.preventDefault();
+};
+$('gradeCurvePlot').onpointermove=e=>{
+ const drag=curveDrag,c=$('gradeCurvePlot');if(!drag||drag.pointer!==e.pointerId||editableGrade()!==drag.grade||curveSpec(drag.grade).points!==drag.q.points)return;
+ const {q,index:i}=drag,rect=c.getBoundingClientRect(),x=((e.clientX-rect.left)*c.width/rect.width-10)/(c.width-20),y=1-((e.clientY-rect.top)*c.height/rect.height-10)/(c.height-20),lo=i===0?0:q.points[i-1][0]+1,hi=i+1===q.points.length?1000000:q.points[i+1][0]-1;
+ q.points[i][0]=Math.min(hi,Math.max(lo,Math.round(x*1e6)));q.points[i][1]=Math.round((q.min+Math.min(1,Math.max(0,y))*(q.max-q.min))*q.scale);colorChanged();drawCurve();
+};
+$('gradeCurvePlot').onpointerup=$('gradeCurvePlot').onpointercancel=()=>{curveDrag=null};
 $('gradeKeyAdd').onclick=()=>{const g=editableGrade();if(!g)return;const max=colorItem().end-colorItem().start-1;if(g.strength_keys.length>=256)return;let f=0;while(g.strength_keys.some(k=>k.frame===f)&&f<=max)f++;if(f>max)return;g.strength_keys.push({frame:f,value:g.strength_ppm});g.strength_keys.sort((a,b)=>a.frame-b.frame);colorChanged();drawColorFields()};
 function decodeColorProof(hex){
  if(typeof hex!=='string'||hex.length>1400000||hex.length%2||!/^[0-9a-f]+$/.test(hex))throw Error('Prueba cromática inválida');const a=new Uint8Array(hex.length/2);for(let i=0;i<a.length;i++)a[i]=parseInt(hex.slice(i*2,i*2+2),16);
