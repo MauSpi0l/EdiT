@@ -111,7 +111,8 @@ let monitorImage=null,monitorAllocations=0,monitorReuses=0;
 function paintBatch(b,i){if(!Number.isInteger(i)||i<0||i>=b.n)throw Error('Índice de cuadro inválido');const c=$('proof');if(c.width!==b.w||c.height!==b.h){c.width=b.w;c.height=b.h}const ctx=c.getContext('2d');
  if(!monitorImage||monitorImage.width!==b.w||monitorImage.height!==b.h){monitorImage=ctx.createImageData(b.w,b.h);monitorAllocations++}else monitorReuses++;
  const im=monitorImage;for(let p=0,j=i*b.w*b.h*3;p<im.data.length;p+=4,j+=3){im.data[p]=b.pixels[j];im.data[p+1]=b.pixels[j+1];im.data[p+2]=b.pixels[j+2];im.data[p+3]=255}ctx.putImageData(im,0,0)}
-function stopPlayback(){playEpoch++;for(const n of audioNodes){try{n.stop()}catch{}}audioNodes.clear();if(audioContext){audioContext.close().catch(()=>{});audioContext=null}$('playAv').disabled=false;playAbort?.abort();playAbort=null;playing=false;$('play').disabled=false;$('pause').disabled=true}
+let hdrGeneration=null;
+function stopPlayback(){const generation=hdrGeneration;hdrGeneration=null;if(generation)rpc({method:'hdr_async_stop',generation}).catch(()=>{});playEpoch++;for(const n of audioNodes){try{n.stop()}catch{}}audioNodes.clear();if(audioContext){audioContext.close().catch(()=>{});audioContext=null}$('playAv').disabled=false;playAbort?.abort();playAbort=null;playing=false;$('play').disabled=false;$('pause').disabled=true}
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function play(){if(playing||busy||closed||!state)return;playing=true;const epoch=++playEpoch;$('play').disabled=true;$('playAv').disabled=true;$('pause').disabled=false;invalidate();
  let frame=integer('frame'),stamp=state.status,alive=()=>playing&&epoch===playEpoch&&!document.hidden;
@@ -172,8 +173,87 @@ $('applyAudio').onclick=()=>work(async()=>{
  const stamp=state.status;selectedMix={value:{...currentMix(),dsp:acousticAdvice.candidate},revision:stamp.revision,digest:stamp.document_sha256};mixEpoch++;invalidate();$('mixState').textContent='DSP propuesto aplicado al monitor (no guardado)';say('DSP aplicado a la mezcla de monitor; journal intacto');
 });
 
+// Independent bounded preparation and presentation tickets. Audio is scheduled
+// immediately on ready PCM; the displayed frame follows the audio clock.
+async function playHdrAsync(){
+ if(playing||busy||closed||!state)return;
+ const stamp=state.status,first=integer('frame'),total=state.frames,mix=currentMix();
+ const generation=crypto.randomUUID(),epoch=++playEpoch,controller=new AbortController(),ctx=new AudioContext({latencyHint:'interactive'});
+ audioContext=ctx;playAbort=controller;playing=true;invalidate();$('play').disabled=true;$('playAv').disabled=true;$('pause').disabled=false;
+ const alive=()=>playing&&epoch===playEpoch&&!document.hidden,active=()=>epoch===playEpoch;
+ const call=(method,fields={},binary=false)=>rpc({method,generation,...fields},binary,controller.signal);
+ const check=s=>{if(s.error)throw Error(s.error);if(s.cancelled||s.stopped)throw Error('Generación HDR cancelada');return s};
+ let batch=1,maxBatch=1,slow=0,fast=0,requested=0,presented=0,dropped=0,stalls=0,rebufferMs=0,endTime=0,firstPaint=null,maxAckLatenessMs=0;
+ const started=performance.now(),timings=[],sizes=[];delete $('perf').dataset.metrics;
+ const waitStatus=async(predicate,limit)=>{const deadline=performance.now()+limit;while(alive()){const s=check(await call('hdr_async_status'));if(predicate(s))return s;if(performance.now()>=deadline)throw Error('Tiempo límite de cola HDR');await delay(5)}throw Error('Reproducción cancelada')};
+ const fetchWindow=async(start,release)=>{
+  const count=Math.min(batch,total-start),t=performance.now();
+  await call('hdr_async_submit',{start,count,release_before:release,mix});
+  await waitStatus(s=>s.ready?.start===start&&s.ready.count===count,180000);
+  const pcm=await call('hdr_async_take',{start},true);
+  const b=hdrAudioDecode(pcm,start,count,ctx);b.start=start;b.ms=performance.now()-t;
+  timings.push(b.ms/count);if(timings.length>128)timings.shift();sizes.push(count);if(sizes.length>128)sizes.shift();
+  const ordered=[...timings].sort((a,b)=>a-b),p95=ordered[Math.ceil(ordered.length*.95)-1],period=1000/fps();
+  // Hysteresis: raise lookahead on sustained pressure; shrink only with headroom.
+  if(p95>period*.8){slow++;fast=0}else if(p95<period*.4){fast++;slow=0}else{slow=fast=0}
+  if(slow>=2){batch=Math.min(maxBatch,batch+1);slow=0}else if(fast>=5){batch=Math.max(1,batch-1);fast=0}
+  return b;
+ };
+ const schedule=b=>{
+  if(!alive()||ctx.state!=='running')throw Error('Reloj de audio no disponible');
+  const now=ctx.currentTime,previous=endTime;
+  b.anchor=previous>=now+.015?previous:now+.05;
+  if(previous&&b.anchor>previous){stalls++;rebufferMs+=(b.anchor-previous)*1000}
+  b.end=b.anchor+b.audio.length/48000;endTime=b.end;
+  const node=ctx.createBufferSource();node.buffer=b.audio;node.connect(ctx.destination);audioNodes.add(node);node.onended=()=>{audioNodes.delete(node);node.disconnect()};node.start(b.anchor);
+  requested+=b.n;return b;
+ };
+ const prefetch=(at,release)=>fetchWindow(at,release).then(b=>({b:schedule(b)})).catch(error=>({error}));
+ try{
+  await ctx.resume();if(!alive())return;
+  const admitted=await rpc({method:'hdr_async_start',generation,revision:stamp.revision,document_sha256:stamp.document_sha256,start:first});
+  if(!alive()){await rpc({method:'hdr_async_stop',generation}).catch(()=>{});return}
+  hdrGeneration=generation;
+  maxBatch=Math.max(1,Math.min(8,Number(admitted.max_batch)||1));batch=Math.min(maxBatch,Math.max(1,Number(state.av_scheduler?.initial_batch)||2));
+  let b=schedule(await fetchWindow(first,first));
+  while(alive()){
+   const next=b.start+b.n;
+   // At most one next window, retained beside the current one by server credits.
+   const pending=next<total?prefetch(next,b.start):null;
+   let shown=-1;
+   while(alive()&&ctx.currentTime<b.end){
+    if(ctx.state!=='running')throw Error('Reloj de audio suspendido');
+    const elapsed=Math.floor((ctx.currentTime-b.anchor)*48000);
+    let i=-1;while(i+1<b.n&&sampleAt(b.start+i+1)-sampleAt(b.start)<=elapsed)i++;
+    if(i>=0&&i>shown){
+     const at=b.start+i;dropped+=i-shown-1;shown=i;
+     await call('hdr_async_show',{frame:at});
+     await waitStatus(s=>s.present_ready===at,120000);
+     const receipt=await call('hdr_async_take_show',{frame:at});
+     if(receipt.frame!==at)throw Error('Identidad de presentación HDR inválida');
+     if(!alive())break;presented++;setMonitorFrame(at);
+     if(firstPaint===null)firstPaint=performance.now();
+     maxAckLatenessMs=Math.max(maxAckLatenessMs,(ctx.currentTime-b.anchor-(sampleAt(at)-sampleAt(b.start))/48000)*1000);
+     say('HDR A/V · '+at+' · saltos '+dropped+' · pausas '+stalls);
+    }
+    if(shown===b.n-1)break;await delay(5);
+   }
+   if(!alive())break;dropped+=Math.max(0,b.n-1-shown);
+   // Never force a late final frame after its audio interval.
+   if(!pending)break;
+   const result=await pending;if(result.error)throw result.error;b=result.b;
+  }
+  while(alive()&&ctx.currentTime<endTime)await delay(5);
+  if(alive()){
+   const backend=check(await call('hdr_async_status')),elapsed=Math.max(1,performance.now()-(firstPaint??started));
+   const metrics={scope:'dxgi_present_ack_not_physical',first_frame_ms:firstPaint===null?null:firstPaint-started,elapsed_ms:elapsed,requested_frames:requested,presented_frames:presented,dropped_frames:dropped,rebuffer_events:stalls,rebuffer_ms:rebufferMs,effective_ack_fps:presented*1000/elapsed,max_ack_lateness_ms:maxAckLatenessMs,adaptive_batch_limit:maxBatch,recent_batch_sizes:sizes,backend};
+   $('perf').dataset.metrics=JSON.stringify(metrics);$('perf').textContent=metrics.effective_ack_fps.toFixed(1)+' ACK/s · '+dropped+' saltos · '+stalls+' pausas · P99 video '+(backend.video_p99_us??0)/1000+' ms';
+  }
+ }catch(e){if(active())say(e.message)}finally{if(active())stopPlayback()}
+}
 async function playAv(){
  if(playing||busy||closed||!state)return;
+ if(hdrSelected()&&state.native_hdr?.async_transport)return playHdrAsync();
  const stamp=state.status,hdr=hdrSelected();let frame=integer('frame');if(frame>=state.frames)throw Error('Fuera de secuencia');
  const mix=currentMix();
  const epoch=++playEpoch,controller=new AbortController(),ctx=new AudioContext({latencyHint:'interactive'});
@@ -210,7 +290,7 @@ async function playAv(){
 $('playAv').onclick=()=>playAv().catch(e=>{stopPlayback();say(e.message)});
 
 $('play').onclick=()=>{if(!state||closed)return;if(hdrSelected()){hdrPreference=false;updateHdrMode();rpc({method:'hdr_close'}).catch(e=>say(e.message));}play().catch(e=>{stopPlayback();say(e.message)})};
-$('pause').onclick=()=>{stopPlayback();say('Monitor pausado; el lote en curso puede terminar en el motor')};
+$('pause').onclick=()=>{stopPlayback();say('Monitor pausado; se invalida la generación y se drena el trabajo en curso')};
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&playing)stopPlayback()});
 
 $('show').onclick=()=>work(async()=>{const frame=integer('frame');if(frame>=state.frames)throw Error('Fuera de secuencia');say('Generando cuadro nativo…');if(hdrSelected()){const stamp=state.status;await rpc({method:'hdr_prepare',revision:stamp.revision,document_sha256:stamp.document_sha256,start:frame,count:1,mix:null});await rpc({method:'hdr_present',revision:stamp.revision,document_sha256:stamp.document_sha256,frame});say('HDR PQ10 · Present aceptado · '+frame)}else{ppm(await rpc({method:'proof',revision:state.status.revision,document_sha256:state.status.document_sha256,frame},true));say('Cuadro nativo SDR · '+frame)}});
