@@ -5,6 +5,7 @@
 #include <memory>
 #include <fstream>
 #include <filesystem>
+#include <climits>
 #pragma comment(lib,"mfplat.lib")
 #pragma comment(lib,"mfreadwrite.lib")
 #pragma comment(lib,"mfuuid.lib")
@@ -58,7 +59,8 @@ class UnifiedGpuOwner {
   Plan plan;
   NativeSourceSession reader;
   PlaneBridge bridge;
-  size_t next=0;
+  size_t next=0;uint64_t reservation=0,poolBytes=0;
+  std::vector<ComPtr<IUnknown>> poolIdentities;
   Source(ID3D11Device* d,ID3D11DeviceContext* c,IMFDXGIDeviceManager* m,const std::wstring& path,const std::wstring& planPath,bool ten,UINT width,UINT height):
    mediaLock(path),planLock(planPath),plan(read_plan(planPath.c_str())),
    reader(d,m,path,ten,&plan),bridge(d,c,reader.w,reader.h,ten,plan.signal,plan.full!=0){
@@ -92,7 +94,7 @@ public:
   // decoder/driver allocation is external and measured after the first sample.
   uint64_t reserve=uint64_t(w)*h*(ten?3u:2u)*17+4ull*1024*1024;
   budget.set(id,reserve);
-  try{sources[id]=std::make_unique<Source>(dev.Get(),ctx.Get(),manager.Get(),local_mp4(path.c_str()),planPath,ten,w,h);pressure();++opened;}
+  try{sources[id]=std::make_unique<Source>(dev.Get(),ctx.Get(),manager.Get(),local_mp4(path.c_str()),planPath,ten,w,h);sources[id]->reservation=reserve;pressure();++opened;}
   catch(...){sources[id].reset();budget.set(id,0);throw;}
  }
  struct Receipt{LONGLONG pts;std::array<UINT,8> audit;uint64_t logicalBytes;uint64_t opens;};
@@ -102,7 +104,19 @@ public:
   pressure();
   auto frame=s.reader.read(&s.plan.frames[step]);
   require(bool(frame.sample),"native frame absent");
-  budget.set(id,OwnershipBudget::source_bytes(frame.desc,w,h));pressure();
+  // Account unique observed decoder allocation identities, not just the last
+  // frame. Retain texture identities (not IMFSample) until source close.
+  ComPtr<IUnknown> allocation;ck(frame.texture.As(&allocation),"decoder pool identity");
+  bool found=false;for(const auto& identity:s.poolIdentities)if(identity.Get()==allocation.Get())found=true;
+  const auto& d=frame.desc;
+  uint64_t one=uint64_t(d.Width)*d.Height*3/(d.Format==DXGI_FORMAT_P010?1u:2u);
+  const uint64_t pool=one*d.ArraySize;
+  require(d.Width%2==0&&d.Height%2==0,"native padded allocation alignment");
+  uint64_t logical=OwnershipBudget::source_bytes(d,w,h)-pool+s.poolBytes+(found?0:pool);
+  require(found||s.poolIdentities.size()<64,"native observed pool identity limit");
+  budget.set(id,std::max(s.reservation,logical));
+  if(!found){s.poolIdentities.push_back(allocation);s.poolBytes+=pool;}
+  pressure();
   // sample remains live until the resident fence and audit complete.
   auto audit=s.bridge.compose(resident,slot,frame.texture.Get(),frame.sub,editorial);
   pressure();++s.next;return {frame.pts,audit,budget.total(),opened};
