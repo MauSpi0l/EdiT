@@ -6,6 +6,7 @@ struct Params { count: u32, mode: u32, width: u32, ox: u32, oy: u32, full_w: u32
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
  let i=id.x; if(i>=p.count){return;} let b=dst[i];
+ if(p.mode==8u){let gain=bitcast<f32>(p.width);let amount=bitcast<f32>(p.ox);result[i]=vec4<f32>(b.rgb*(1.0-amount)+(b.rgb*gain)*amount,b.a);return;}
  if(p.mode==7u){
   let n=p.width;let lo=src[0].rgb;let hi=src[1].rgb;let x=clamp(b.rgb,vec3<f32>(0.0),vec3<f32>(1.0));
   let code=select(1.099*pow(x,vec3<f32>(0.45))-vec3<f32>(0.099),4.5*x,x<vec3<f32>(0.018));

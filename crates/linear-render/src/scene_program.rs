@@ -1,13 +1,13 @@
 //! Versioned explicit post-composite Rec709 relative-light route, before delivery.
 use douno_core::Result;
-use douno_color::{authority::scene::{ScenePixel,primary::{PrimaryStack,PreparedPrimaries,TonalDetail},curves::{Curve,Grid,GridSpec}},craft_full::Gamut};
+use douno_color::{authority::scene::{ScenePixel,primary::{PrimaryStack,PreparedPrimaries,TonalDetail},curves::{Curve,Grid,GridSpec},primary::Primary},craft_full::Gamut};
 use serde::{Serialize,Deserialize};
 pub use douno_color::authority::scene::curves::CurveSpec;
 use crate::compositor::{Canvas,Key,Mask,animated,keys_valid};
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum Axis{Rgb,Red,Green,Blue,Luminance}
-fn scalar(a:Axis,x:[f32;3])->f32{match a{Axis::Red=>x[0],Axis::Green=>x[1],Axis::Blue=>x[2],_=>0.212639*x[0]+0.7151687*x[1]+0.0721923*x[2]}}
+fn scalar(a:Axis,x:[f32;3],l:[f32;3])->f32{match a{Axis::Red=>x[0],Axis::Green=>x[1],Axis::Blue=>x[2],_=>l[0]*x[0]+l[1]*x[1]+l[2]*x[2]}}
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum Coordinates{Linear,SignedLog}
@@ -21,7 +21,10 @@ pub struct Protection{pub center:f64,pub radius:f64}
 impl Protection{fn valid(&self)->bool{self.center.is_finite()&&self.radius.is_finite()&&self.radius>0.}fn weight(&self,x:f64)->f64{let t=((x-self.center).abs()/self.radius).clamp(0.,1.);t*t*(3.-2.*t)}}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CurveControl{pub axis:Axis,pub coordinates:Coordinates,pub curve:CurveSpec,pub strength:f32,#[serde(default)]pub keys:Vec<Key>,#[serde(default)]pub region:Option<Mask>,#[serde(default)]pub protection:Vec<Protection>}
+pub struct GeometryKey{pub frame:u64,pub points:Vec<[f64;2]>,#[serde(default)]pub tangents:Vec<f64>}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurveControl{pub axis:Axis,pub coordinates:Coordinates,pub curve:CurveSpec,pub strength:f32,#[serde(default)]pub keys:Vec<Key>,#[serde(default)]pub region:Option<Mask>,#[serde(default)]pub protection:Vec<Protection>,#[serde(default)]pub geometry_keys:Vec<GeometryKey>}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceControl{pub x_axis:Axis,pub y_axis:Axis,pub target:Axis,pub grid:GridSpec,pub strength:f32}
@@ -32,17 +35,18 @@ pub struct SceneProgram{#[serde(default)]pub detail:Option<DetailControl>,#[serd
 #[serde(deny_unknown_fields)]
 pub struct DetailControl{pub filter:TonalDetail,pub radius:usize}
 struct PreparedCurve{axis:Axis,coordinates:Coordinates,curve:Curve,strength:f32,region:Option<Mask>,protection:Vec<Protection>}
-pub struct Prepared{primaries:PreparedPrimaries,curves:Vec<PreparedCurve>,surfaces:Vec<(Axis,Axis,Axis,Grid,f32)>,detail:Option<DetailControl>}
+pub struct Prepared{gamut:Gamut,luma:[f32;3],primaries:PreparedPrimaries,curves:Vec<PreparedCurve>,surfaces:Vec<(Axis,Axis,Axis,Grid,f32)>,detail:Option<DetailControl>}
 impl SceneProgram{
  pub fn halo(&self)->usize{self.detail.filter(|d|d.filter.amount!=0.).map_or(0,|d|d.radius)}
- pub fn prepare(&self,frame:u64)->Result<Prepared>{
-  if let Some(d)=self.detail{if !(1..=128).contains(&d.radius){return Err("Invalid scene detail radius".into())}d.filter.apply(ScenePixel::new([0.18;3],1.,Gamut::Bt709)?,0.18)?;}
+ pub fn prepare(&self,frame:u64)->Result<Prepared>{self.prepare_gamut(frame,Gamut::Bt709)}
+ pub fn prepare_gamut(&self,frame:u64,gamut:Gamut)->Result<Prepared>{
+  if let Some(d)=self.detail{if !(1..=128).contains(&d.radius){return Err("Invalid scene detail radius".into())}d.filter.apply(ScenePixel::new([0.18;3],1.,gamut)?,0.18)?;}
   if self.curves.len()>32||self.surfaces.len()>16{return Err("Scene curve budget".into())}
   let mut curves=Vec::new();for c in &self.curves{
    if c.protection.len()>32||c.protection.iter().any(|p|!p.valid())||!(0.0..=1.).contains(&c.strength)||!keys_valid(&c.keys,0.,1.)||c.region.as_ref().is_some_and(|m|!m.validate()){return Err("Invalid scene curve control".into())}
-   curves.push(PreparedCurve{axis:c.axis,coordinates:c.coordinates,curve:c.curve.prepare()?,strength:animated(&c.keys,frame,c.strength),region:c.region.clone(),protection:c.protection.clone()});
+   curves.push(PreparedCurve{axis:c.axis,coordinates:c.coordinates,curve:c.geometry_at(frame)?.prepare()?,strength:animated(&c.keys,frame,c.strength),region:c.region.clone(),protection:c.protection.clone()});
   }
-  let mut surfaces=Vec::new();for s in &self.surfaces{if matches!(s.x_axis,Axis::Rgb)||matches!(s.y_axis,Axis::Rgb)||!(0.0..=1.).contains(&s.strength){return Err("Invalid transfer surface control".into())}surfaces.push((s.x_axis,s.y_axis,s.target,s.grid.prepare()?,s.strength));}Ok(Prepared{primaries:self.primaries.prepare(Gamut::Bt709)?,curves,surfaces,detail:self.detail.filter(|d|d.filter.amount!=0.)})
+  let mut surfaces=Vec::new();for s in &self.surfaces{if matches!(s.x_axis,Axis::Rgb)||matches!(s.y_axis,Axis::Rgb)||!(0.0..=1.).contains(&s.strength){return Err("Invalid transfer surface control".into())}surfaces.push((s.x_axis,s.y_axis,s.target,s.grid.prepare()?,s.strength));}Ok(Prepared{gamut,luma:gamut.luma().map(|v|v as f32),primaries:self.primaries.prepare(gamut)?,curves,surfaces,detail:self.detail.filter(|d|d.filter.amount!=0.)})
  }
 }
 impl PreparedCurve{
@@ -57,6 +61,13 @@ impl PreparedCurve{
  }
 }
 impl CurveControl{
+ pub fn geometry_at(&self,frame:u64)->Result<CurveSpec>{
+  self.curve.prepare()?;let keys=&self.geometry_keys;if keys.len()>256||keys.windows(2).any(|p|p[0].frame>=p[1].frame){return Err("Invalid curve geometry key order".into())}
+  let make=|k:&GeometryKey|->Result<CurveSpec>{if k.points.len()!=self.curve.points.len()||k.tangents.len()!=self.curve.tangents.len(){return Err("Curve key topology mismatch".into())}let mut c=self.curve.clone();c.points=k.points.clone();c.tangents=k.tangents.clone();c.prepare()?;Ok(c)};
+  for k in keys{make(k)?;}
+  if keys.is_empty(){return Ok(self.curve.clone())}let i=keys.partition_point(|k|k.frame<=frame);if i==0{return make(&keys[0])}if i==keys.len(){return make(&keys[i-1])}
+  let(a,b)=(&keys[i-1],&keys[i]);let t=(frame-a.frame) as f64/(b.frame-a.frame) as f64;let mut c=self.curve.clone();c.points=a.points.iter().zip(&b.points).map(|(a,b)|std::array::from_fn(|i|a[i]*(1.-t)+b[i]*t)).collect();c.tangents=a.tangents.iter().zip(&b.tangents).map(|(a,b)|a*(1.-t)+b*t).collect();c.prepare()?;Ok(c)
+ }
  /// Sample the exact scalar transfer including animated strength, protection
  /// and spatial coverage at the requested point. No other stack node included.
  pub fn effective_samples(&self,frame:u64,u:f32,v:f32,lo:f64,hi:f64,n:usize)->Result<Vec<[f64;2]>>{
@@ -74,23 +85,24 @@ impl Prepared{
    let mut y=x;match c.axis{
     Axis::Rgb=>{for z in &mut y{*z=f(*z)?;}},
     Axis::Red=>y[0]=f(x[0])?,Axis::Green=>y[1]=f(x[1])?,Axis::Blue=>y[2]=f(x[2])?,
-    Axis::Luminance=>{let l=0.212639*x[0]+0.7151687*x[1]+0.0721923*x[2];let d=f(l)?-l;y=x.map(|z|z+d);}
+    Axis::Luminance=>{let l=scalar(Axis::Luminance,x,self.luma);let d=f(l)?-l;y=x.map(|z|z+d);}
    }
    x=y;
   }
-  for (a,b,target,grid,w) in &self.surfaces{if *w==0.{continue}let d=(grid.sample(scalar(*a,x) as f64,scalar(*b,x) as f64)?* *w as f64) as f32;match target{Axis::Red=>x[0]+=d,Axis::Green=>x[1]+=d,Axis::Blue=>x[2]+=d,_=>x=x.map(|z|z+d)}}
+  for (a,b,target,grid,w) in &self.surfaces{if *w==0.{continue}let d=(grid.sample(scalar(*a,x,self.luma) as f64,scalar(*b,x,self.luma) as f64)?* *w as f64) as f32;match target{Axis::Red=>x[0]+=d,Axis::Green=>x[1]+=d,Axis::Blue=>x[2]+=d,_=>x=x.map(|z|z+d)}}
   Ok(ScenePixel::new(x,p.alpha(),p.gamut())?)
  }
 }
 impl Canvas{
  /// Same evaluator for full frame and tiles; alpha remains premultiplied.
- pub fn apply_scene_program(&mut self,p:&Prepared)->Result<()>{
-  for (i,px) in self.pixels.iter_mut().enumerate(){if px.a==0.{continue}let input=ScenePixel::new(px.rgb.map(|v|v/px.a),px.a,Gamut::Bt709)?;
+ pub fn apply_scene_program(&mut self,p:&Prepared)->Result<()>{self.apply_scene_scaled(p,1.)}
+ pub fn apply_scene_scaled(&mut self,p:&Prepared,scale:f32)->Result<()>{if !scale.is_finite()||scale<=0.{return Err("Invalid scene reference scale".into())}
+  for (i,px) in self.pixels.iter_mut().enumerate(){if px.a==0.{continue}let input=ScenePixel::new(px.rgb.map(|v|v/px.a/scale),px.a,p.gamut)?;
    let u=(self.ox+i%self.w)as f32/self.full_w as f32+0.5/self.full_w as f32;
    let v=(self.oy+i/self.w)as f32/self.full_h as f32+0.5/self.full_h as f32;
-   let out=p.apply(input,u,v)?;if out!=input{*px=crate::compositor::Pixel::from_straight(out.rgb(),out.alpha());}
+   let out=p.apply(input,u,v)?;if out!=input{*px=crate::compositor::Pixel::from_straight(out.rgb().map(|v|v*scale),out.alpha());}
   }
-  if let Some(d)=p.detail{let mut input=Vec::new();input.try_reserve_exact(self.pixels.len()).map_err(|_|"Scene detail allocation")?;for px in &self.pixels{input.push(ScenePixel::new(if px.a==0.{[0.;3]}else{px.rgb.map(|v|v/px.a)},px.a,Gamut::Bt709)?);}let out=d.filter.frame(&input,self.w,self.h,d.radius)?;for ((px,a),b) in self.pixels.iter_mut().zip(input).zip(out){if a!=b{*px=crate::compositor::Pixel::from_straight(b.rgb(),b.alpha());}}}
+  if let Some(d)=p.detail{let mut input=Vec::new();input.try_reserve_exact(self.pixels.len()).map_err(|_|"Scene detail allocation")?;for px in &self.pixels{input.push(ScenePixel::new(if px.a==0.{[0.;3]}else{px.rgb.map(|v|v/px.a/scale)},px.a,p.gamut)?);}let out=d.filter.frame(&input,self.w,self.h,d.radius)?;for ((px,a),b) in self.pixels.iter_mut().zip(input).zip(out){if a!=b{*px=crate::compositor::Pixel::from_straight(b.rgb().map(|v|v*scale),b.alpha());}}}
   Ok(())
  }
 }
@@ -98,14 +110,58 @@ impl Canvas{
  use super::*;
  use douno_color::authority::scene::{Extrapolation,curves::Interpolation,primary::{Control,Influence,Primary}};
  #[test]fn compositor_open_domain(){let mut c=Canvas::new(2,1).unwrap();c.pixels[0]=crate::compositor::Pixel::from_straight([-0.25,0.18,4.],0.5);
- let s=SceneProgram{primaries:PrimaryStack{controls:vec![Control{influence:Influence::All,strength:1.,operations:vec![Primary::Exposure{ev:1.}]}]},curves:vec![CurveControl{axis:Axis::Rgb,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,0.],[1.,2.]],interpolation:Interpolation::Linear,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true},strength:1.,keys:vec![],region:None,protection:vec![]}],surfaces:vec![],detail:None};
+ let s=SceneProgram{primaries:PrimaryStack{controls:vec![Control{influence:Influence::All,strength:1.,operations:vec![Primary::Exposure{ev:1.}]}]},curves:vec![CurveControl{axis:Axis::Rgb,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,0.],[1.,2.]],interpolation:Interpolation::Linear,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true},strength:1.,keys:vec![],region:None,protection:vec![],geometry_keys:vec![]}],surfaces:vec![],detail:None};
  c.apply_scene_program(&s.prepare(0).unwrap()).unwrap();assert_eq!(c.pixels[0].a,0.5);assert_eq!(c.pixels[0].rgb[0],-0.5);assert_eq!(c.pixels[0].rgb[2],8.);}
 }
 
 #[cfg(test)]mod extended_tests{
  use super::*;
  use douno_color::authority::scene::{Extrapolation,curves::Interpolation};
- fn control()->CurveControl{CurveControl{axis:Axis::Red,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,0.],[1.,2.]],interpolation:Interpolation::Linear,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true},strength:0.5,keys:vec![],region:None,protection:vec![Protection{center:0.5,radius:0.1}]}}
+ fn control()->CurveControl{CurveControl{axis:Axis::Red,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,0.],[1.,2.]],interpolation:Interpolation::Linear,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true},strength:0.5,keys:vec![],region:None,protection:vec![Protection{center:0.5,radius:0.1}],geometry_keys:vec![]}}
  #[test]fn preview_matches_actual_scalar_and_anchor(){let c=control();let s=SceneProgram{curves:vec![c.clone()],..Default::default()}.prepare(0).unwrap();let samples=c.effective_samples(0,0.5,0.5,0.,1.,101).unwrap();for [x,y] in samples{let v=s.apply(ScenePixel::new([x as f32,0.2,0.3],1.,Gamut::Bt709).unwrap(),0.5,0.5).unwrap();assert_eq!(v.rgb()[0],y as f32);}assert_eq!(s.apply(ScenePixel::new([0.5,0.2,0.3],1.,Gamut::Bt709).unwrap(),0.5,0.5).unwrap().rgb(),[0.5,0.2,0.3]);}
  #[test]fn detail_tile_halo_parity(){let d=DetailControl{filter:TonalDetail{amount:0.4,influence:douno_color::authority::scene::primary::Influence::All,scale:0.18},radius:2};let p=SceneProgram{detail:Some(d),..Default::default()};let prepared=p.prepare(0).unwrap();let mut full=Canvas::new(12,4).unwrap();for i in 0..48{full.pixels[i]=crate::compositor::Pixel::from_straight([0.1+(i%7)as f32*0.1;3],1.)}let mut tile=Canvas::new(8,4).unwrap();tile.reset_region(12,4,2,0,8,4);for y in 0..4{for x in 0..8{tile.pixels[y*8+x]=full.pixels[y*12+x+2]}}full.apply_scene_program(&prepared).unwrap();tile.apply_scene_program(&prepared).unwrap();for y in 0..4{for x in 2..6{for c in 0..3{assert!((tile.pixels[y*8+x].rgb[c]-full.pixels[y*12+x+2].rgb[c]).abs()<2e-6)}}}}
+}
+
+/// A narrowly admitted GPU program. Every other operator requires the CPU
+/// reference, never silent substitution by an SDR-clipping kernel.
+impl SceneProgram{
+ pub fn gpu_exposure_passes(&self)->Option<Vec<(f32,f32)>>{
+  use douno_color::authority::scene::primary::Influence;
+  if self.detail.is_some()||!self.curves.is_empty()||!self.surfaces.is_empty(){return None}
+  let mut out=Vec::new();for c in &self.primaries.controls{
+   if c.influence!=Influence::All{return None}
+   let mut g=1.;for op in &c.operations{if let Primary::Exposure{ev}=op{g*=2f32.powf(*ev);}else{return None}}
+   if !g.is_finite()||g<=0.{return None}if g!=1.&&c.strength!=0.{out.push((g,c.strength));}
+  }Some(out)
+ }
+}
+/// Explicit float RGB camera-log adapter: decode before compositing, preserve
+/// extended light. The caller supplies verified camera metadata and placement.
+impl Canvas{
+ pub fn compose_camera_rgb(&mut self,signal:douno_color::authority::Signal,encoded:&[[f32;4]],gamut:Gamut,relative_to_storage:f32)->Result<()>{
+  if encoded.len()!=self.pixels.len()||!relative_to_storage.is_finite()||relative_to_storage<=0.{return Err("Invalid camera frame geometry/scale".into())}
+  let input=signal.prepare_scene(gamut)?;let mut decoded=Vec::new();decoded.try_reserve_exact(encoded.len()).map_err(|_|"Camera frame allocation")?;
+  for [r,g,b,a] in encoded.iter().copied(){let p=input.rgb([r,g,b],a)?;let x=p.rgb().map(|v|v*relative_to_storage);if !x.iter().all(|v|v.is_finite()){return Err("Camera storage overflow".into())}decoded.push(crate::compositor::Pixel::from_straight(x,a));}
+  for (dst,src) in self.pixels.iter_mut().zip(decoded){*dst=src.over(*dst,crate::compositor::Blend::Normal);}Ok(())
+ }
+}
+/// Bounded composed neutral-axis monotonicity audit, including primary stack,
+/// masks, anchors and surfaces. A sampled pass is NOT a global proof.
+impl SceneProgram{
+ pub fn audit_neutral(&self,frame:u64,gamut:Gamut,lo:f32,hi:f32,n:usize,u:f32,v:f32)->Result<serde_json::Value>{
+  if !(2..=65536).contains(&n)||!lo.is_finite()||!hi.is_finite()||lo>=hi||!(0.0..=1.).contains(&u)||!(0.0..=1.).contains(&v)||self.halo()>0{return Err("Invalid scalar audit or spatial dependency".into())}
+  let p=self.prepare_gamut(frame,gamut)?;let mut last=None;let mut violations=0;let mut min_step=f32::INFINITY;
+  for i in 0..n{let t=i as f64/(n-1)as f64;let x=(lo as f64*(1.-t)+hi as f64*t)as f32;let y=scalar(Axis::Luminance,p.apply(ScenePixel::new([x;3],1.,gamut)?,u,v)?.rgb(),p.luma);
+   if let Some(a)=last{let d=y-a;min_step=min_step.min(d);if d< -1e-6*y.abs().max(1.){violations+=1}}last=Some(y);
+  }
+  Ok(serde_json::json!({"samples":n,"violations":violations,"min_step":min_step,"passed":violations==0,"scope":"sampled neutral luminance at one frame and spatial point; not a global proof"}))
+ }
+}
+#[cfg(test)]mod closure_tests{
+ use super::*;
+ use douno_color::authority::scene::{Extrapolation,curves::Interpolation};
+ #[test]fn geometry_animation(){let c=CurveControl{axis:Axis::Rgb,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,0.],[1.,1.]],interpolation:Interpolation::Hermite,extrapolation:Extrapolation::Linear,tangents:vec![1.,1.],periodic:false,monotone:true,no_overshoot:true},strength:1.,keys:vec![],region:None,protection:vec![],geometry_keys:vec![GeometryKey{frame:0,points:vec![[0.,0.],[1.,1.]],tangents:vec![1.,1.]},GeometryKey{frame:10,points:vec![[0.,0.],[2.,2.]],tangents:vec![0.5,0.5]}]};let m=c.geometry_at(5).unwrap();assert_eq!(m.points[1],[1.5,1.5]);assert_eq!(m.tangents,[0.75,0.75]);}
+ #[test]fn hdr_scale_and_camera_adapter(){use douno_color::authority::*;use douno_color::craft_full::ColorSpace;
+ let mut c=Canvas::new(1,1).unwrap();let signal=Signal::camera_log_rgb(ColorSpace::SLog3SGamut3,10,Range::Full).unwrap();c.compose_camera_rgb(signal,&[[420./1023.,420./1023.,420./1023.,1.]],Gamut::Bt2020,0.0203).unwrap();let p=SceneProgram::default().prepare_gamut(0,Gamut::Bt2020).unwrap();let before=c.pixels[0];c.apply_scene_scaled(&p,0.0203).unwrap();assert_eq!(c.pixels[0],before);assert!((before.rgb[0]-0.18*0.0203).abs()<2e-6);}
+ #[test]fn audit_detects_reverse(){let c=CurveControl{axis:Axis::Rgb,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,1.],[1.,0.]],interpolation:Interpolation::Linear,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true},strength:1.,keys:vec![],region:None,protection:vec![],geometry_keys:vec![]};let s=SceneProgram{curves:vec![c],..Default::default()};assert_eq!(s.audit_neutral(0,Gamut::Bt709,0.,1.,1024,0.5,0.5).unwrap()["passed"],false);}
 }

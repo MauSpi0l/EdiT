@@ -28,7 +28,7 @@ pub fn render(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,lut:Optio
  for r in regions(w,h,t,halo(style)){let(mut gpu_vignette,mut gpu_grade,mut gpu_lut)=(false,false,false);if cancel(){return Err("frame request cancelled".into())}canvas.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
  if backend.enabled()&&!inputs.is_empty(){let result=(||->Result<()>{backend.resident_begin(&canvas.pixels)?;for i in inputs{if cancel(){return Err("frame request cancelled".into())}let mut layer=i.layer.clone();layer.blend=crate::compositor::Blend::Normal;source.reset_region(w,h,r.ox,r.oy,r.tw,r.th);source.pixels.fill(Default::default());source.layer_group(image(i),&layer,i.local_frame,i.group);backend.resident_push(&source.pixels,i.layer.blend)?;}if style.vignette&&style.blur==0.&&style.sharpen==0.&&!style.spatial.enabled(){backend.resident_vignette([r.tw as u32,r.ox as u32,r.oy as u32,w as u32,h as u32])?;gpu_vignette=true;}if style.grade.is_none()&&style.blur==0.&&style.sharpen==0.&&!style.spatial.enabled(){if let Some(l)=lut{gpu_lut=backend.resident_lut(l)?;}}if simple{for l in &style.color_layers{if l.enabled&&frame>=l.start_frame&&l.end_frame.is_none_or(|e|frame<e)&&l.look.exposure_ev!=0.{let amount=crate::compositor::animated(&l.strength_keys,frame-l.start_frame,l.strength);if amount>0.{backend.resident_exposure(2f32.powf(l.look.exposure_ev),amount)?;}}}gpu_grade=true;}backend.resident_finish(&mut canvas.pixels)})();if let Err(e)=result{if cancel(){return Err(e)}backend.abandon(e)?;gpu_vignette=false;gpu_grade=false;gpu_lut=false;canvas.clear();for i in inputs{canvas.layer_group(image(i),i.layer,i.local_frame,i.group);}}}else{for i in inputs{if cancel(){return Err("frame request cancelled".into())}canvas.layer_group(image(i),i.layer,i.local_frame,i.group);}}
 
- canvas.effects_remaining(style,if gpu_lut{None}else{lut},frame,gpu_vignette,gpu_grade);if let Some(p)=&scene{canvas.apply_scene_program(p)?;}canvas.motion_prepared(&motion);for y in 0..r.h{for x in 0..r.w{let p=canvas.pixels[(r.y-r.oy+y)*r.tw+r.x-r.ox+x];let o=((r.y+y)*w+r.x+x)*stride;for c in 0..3{if display{out[o+c]=(encode_srgb(p.rgb[c])*255.).round() as u8}else{out[o+2*c..o+2*c+2].copy_from_slice(&((encode709(p.rgb[c])*65535.).round() as u16).to_le_bytes())}}}}
+ canvas.effects_remaining(style,if gpu_lut{None}else{lut},frame,gpu_vignette,gpu_grade);if let Some(p)=&scene{apply_scene_backend(&mut canvas,p,style,backend,1.)?;}canvas.motion_prepared(&motion);for y in 0..r.h{for x in 0..r.w{let p=canvas.pixels[(r.y-r.oy+y)*r.tw+r.x-r.ox+x];let o=((r.y+y)*w+r.x+x)*stride;for c in 0..3{if display{out[o+c]=(encode_srgb(p.rgb[c])*255.).round() as u8}else{out[o+2*c..o+2*c+2].copy_from_slice(&((encode709(p.rgb[c])*65535.).round() as u16).to_le_bytes())}}}}
  }Ok(())
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn coverage(){let mut v=vec![0;135*99];for r in regions(135,99,32,11){for y in r.y..r.y+r.h{for x in r.x..r.x+r.w{v[y*135+x]+=1}}assert!(r.ox<=r.x&&r.oy<=r.y)}assert!(v.iter().all(|&n|n==1));}#[test]fn parity(){use crate::compositor::{Blend,transfer_table};use douno_color::Transfer;let mut raw=vec![];for i in 0..(97*69){for v in [(i*17%65536)as u16,(i*29%65536)as u16,10000,65535]{raw.extend(v.to_le_bytes());}}let table=transfer_table(Transfer::Bt709);let layer=Layer{rotation_deg:13.,blend:Blend::Screen,..Default::default()};let inp=Input{image:Image{raw:&raw,width:97,height:69,transfer:&table},layer:&layer,local_frame:0,group:&[]};let style=Style{blur:4.,sharpen:0.5,grain:3,vignette:true,spatial:crate::compositor::Spatial{radius:4,detail:0.4,bloom:0.2,..Default::default()},..Default::default()};let mut full=Canvas::new(97,69).unwrap();full.layer(image(&inp),&layer,0);full.effects(&style,None,7);let mut expected=vec![];full.rgb48(&mut expected);let mut got=vec![];render(97,69,32,&[inp],&style,None,7,&mut Backend::cpu(),false,&mut got,&||false).unwrap();for(a,b)in expected.chunks_exact(2).zip(got.chunks_exact(2)){assert!(u16::from_le_bytes([a[0],a[1]]).abs_diff(u16::from_le_bytes([b[0],b[1]]))<=8);}}}
@@ -58,8 +58,8 @@ pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style
  if hlg.len()!=inputs.len()||bands.iter().any(|b|b.position>inputs.len()||b.rgba.len()!=w*h*4)||bands.windows(2).any(|b|b[0].position>b[1].position)||!bands.is_empty()&&transform.is_none(){return Err("Invalid ordered HDR graphics bands".into())}
 
  let stride=if packed{4}else if linear{12}else if display{3}else{6};out.resize(w.checked_mul(h).and_then(|n|n.checked_mul(stride)).ok_or("HDR output overflow")?,0);
- let HdrWorkspace{canvas,source}=workspace;let motion=style.motion.prepare(frame);
- for r in regions(w,h,t,0){if cancel(){return Err("HDR cancelled".into())}canvas.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
+ let HdrWorkspace{canvas,source}=workspace;let motion=style.motion.prepare(frame);let scene=style.scene_program.as_ref().map(|p|p.prepare_gamut(frame,douno_color::craft_full::Gamut::Bt2020)).transpose()?;
+ for r in regions(w,h,t,halo(style)){if cancel(){return Err("HDR cancelled".into())}canvas.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
  if backend.enabled()&&(!inputs.is_empty()||!bands.is_empty()){
   let result=(||->Result<()>{
    backend.resident_begin(&canvas.pixels)?;
@@ -87,8 +87,9 @@ pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style
   if let Some(i)=inputs.get(pos){if hlg[pos]{canvas.layer_group_transform(image(i),i.layer,i.local_frame,i.group,crate::hdr_pipeline::hlg_display);}else{canvas.layer_group(image(i),i.layer,i.local_frame,i.group);}}
  }
  }
+ if let Some(p)=&scene{apply_scene_backend(canvas,p,style,backend,(cfg.white_nits/10000.)as f32)?;}
  let graphics=motion.intersects(r.ox,r.oy,r.tw,r.th,w,h);
- for y in 0..r.h{for x in 0..r.w{let mut p=canvas.pixels[y*r.tw+x];if graphics{let q=motion.pixel(r.x+x,r.y+y,w,h,[0.;4]);let g=crate::compositor::Pixel{rgb:crate::hdr_pipeline::graphic([q[0],q[1],q[2]],cfg.white_nits),a:q[3]};p=g.over(p,crate::compositor::Blend::Normal);}let o=((r.y+y)*w+r.x+x)*stride;
+ for y in 0..r.h{for x in 0..r.w{let mut p=canvas.pixels[(r.y-r.oy+y)*r.tw+r.x-r.ox+x];if graphics{let q=motion.pixel(r.x+x,r.y+y,w,h,[0.;4]);let g=crate::compositor::Pixel{rgb:crate::hdr_pipeline::graphic([q[0],q[1],q[2]],cfg.white_nits),a:q[3]};p=g.over(p,crate::compositor::Blend::Normal);}let o=((r.y+y)*w+r.x+x)*stride;
  if packed{out[o..o+4].copy_from_slice(&crate::hdr_pipeline::pq10_word(p.rgb,cfg).to_le_bytes());}else if linear{for c in 0..3{out[o+4*c..o+4*c+4].copy_from_slice(&p.rgb[c].to_le_bytes());}}else if display{out[o..o+3].copy_from_slice(&crate::hdr_pipeline::proof_rgb(p.rgb,cfg));}else{let v=crate::hdr_pipeline::pq_rgb(p.rgb,cfg);for c in 0..3{out[o+2*c..o+2*c+2].copy_from_slice(&v[c].to_le_bytes());}}
  }}
  }Ok(())
@@ -189,4 +190,13 @@ pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],sty
   let n=NativeLayer::from_layer(7,11,&l,0).unwrap();assert_eq!(n.clip_id,7);assert_eq!(n.ordinal,11);assert_eq!(n.params[0],2.);assert_eq!(n.params[4],0.5);assert_eq!(n.params[5],2.);assert_eq!(n.params[7],2.);assert_eq!(n.params[13],1.);
   let l=Layer{blend:crate::compositor::Blend::Multiply,..l};assert!(NativeLayer::from_layer(7,11,&l,0).is_none());
  }
+}
+
+fn apply_scene_backend(canvas:&mut Canvas,p:&crate::scene_program::Prepared,style:&Style,backend:&mut Backend,scale:f32)->Result<()>{
+ if backend.enabled(){if let Some(passes)=style.scene_program.as_ref().and_then(|p|p.gpu_exposure_passes()){
+  if passes.is_empty(){return Ok(())}
+  let result=(||->Result<()>{backend.resident_begin(&canvas.pixels)?;for (gain,strength) in passes{backend.resident_open_exposure(gain,strength)?;}backend.resident_finish(&mut canvas.pixels)})();
+  match result{Ok(())=>return Ok(()),Err(e)=>backend.abandon(e)?}
+ }}
+ canvas.apply_scene_scaled(p,scale)
 }
