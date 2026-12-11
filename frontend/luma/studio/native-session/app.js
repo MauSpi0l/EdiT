@@ -384,6 +384,7 @@ function drawColorNodes(){
  const bound=colorBound(),p=bound?colorDraft.program:blankProgram();
  $('gradeNode').replaceChildren(...p.nodes.map((n,i)=>option(i,(i+1)+' · '+(n.op==='visual'?(n.grade.auto_origin?'Balance inteligente':'Ajuste visual'):n.op==='mix'?'Mezcla de nodos':'Ajuste histórico')+(p.output===i+1?' · salida':''))));
  $('gradeNode').value=String(colorNode);
+ const mix=p.nodes[colorNode];$('gradeMixEditor').hidden=!bound||mix?.op!=='mix';if(bound&&mix?.op==='mix'){$('gradeMixWeight').value=mix.weight_ppm/10000;$('gradeMixInputs').textContent='Entrada A: '+mix.a+' · entrada B: '+mix.b}
  $('gradeFields').inert=!editableGrade();$('gradeAdd').disabled=!bound||p.nodes.length>=32;$('gradeReset').disabled=!editableGrade();$('gradePreview').disabled=!bound;$('gradeLut').disabled=!bound;$('gradeLutClear').disabled=!bound;$('gradeJsonLoad').disabled=!bound;
  $('gradeLutState').textContent=p.lut_cube?'LUT cargada · se aplica después del grafo':'Sin LUT';
  const ref=$('gradeReference'),old=ref.value;ref.replaceChildren(option('','Balance natural'),...(state?.tracks||[]).filter(t=>t.role==='video').flatMap(t=>t.items.filter(i=>i.id!==$('gradeClip').value).map(i=>option(i.id,i.name+' · '+t.id))));if([...ref.options].some(o=>o.value===old))ref.value=old;$('gradeAuto').disabled=!colorItem();
@@ -400,6 +401,7 @@ async function loadColor(){const item=colorItem();if(!item)throw Error('Seleccio
 }
 $('gradeLoad').onclick=()=>work(loadColor);
 $('gradeNode').onchange=()=>{colorNode=Number($('gradeNode').value);drawColorNodes()};
+$('gradeMixWeight').oninput=()=>{invalidate()};$('gradeMixWeight').onchange=()=>{if(!colorBound())return;const n=colorDraft.program.nodes[colorNode],v=Number($('gradeMixWeight').value);if(n?.op!=='mix'||$('gradeMixWeight').value===''||!Number.isFinite(v)||v<0||v>100){drawColorNodes();return}n.weight_ppm=Math.round(v*10000);colorChanged()};
 $('gradeAdd').onclick=addColorNode;
 $('gradeReset').onclick=()=>{if(!editableGrade())return;colorDraft.program.nodes[colorNode].grade=neutralGrade();colorChanged();drawColorNodes()};
 $('gradeJsonLoad').onclick=()=>work(async()=>{if(!colorBound())throw Error('Carga un clip primero');const p=normalizeVisual(JSON.parse($('gradeProgram').value));colorDraft.program=p;colorNode=p.nodes.length-1;colorChanged();drawColorNodes()});
