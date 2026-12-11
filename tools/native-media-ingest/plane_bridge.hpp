@@ -25,7 +25,7 @@ float pq(float e){
 }
 float bt(float e){e=saturate(e);return e<0.081?e/4.5:pow((e+0.099)/1.099,1.0/0.45);}
 float hlg(float e){e=saturate(e);return e<=0.5?e*e/3.0:(exp((e-0.55991073)/0.17883277)+0.28466892)/12.0;}
-float3 decode_color(uint y,uint2 uv){
+float3 decode_color(uint y,float2 uv){
  float k=float(1u<<(bits-8));float maxcode=float((1u<<bits)-1);
  float l=full?float(y)/maxcode:(float(y)-16*k)/(219*k);
  float2 c=(float2(uv)-128*k)/(full?maxcode:224*k);
@@ -75,8 +75,15 @@ void cs(uint3 id:SV_DispatchThreadID,uint lane:SV_GroupIndex){
 }
 
 // Spatial operations take place in absolute linear light, before mastering.
-// Nearest 4:2:0 chroma reconstruction remains the R12 experimental contract.
-float3 source_at(uint2 p){return decode_color(Y.Load(int3(p,0))>>shift,UV.Load(int3(p/2,0))>>shift);}
+// Timeline explicitly reconstructs left or centered 4:2:0 chroma at each
+// luma coordinate. R12 diagnostic identity retains its nearest sampling.
+float2 chroma_at(uint2 p){
+ if(pad0==0)return float2(UV.Load(int3(p/2,0))>>shift);
+ float2 q=clamp((float2(p)-float2(pad0==2?0:.5,.5))*.5,0,float2(sw/2-1,sh/2-1));
+ uint2 a=uint2(floor(q)),b=min(a+1,uint2(sw/2-1,sh/2-1));float2 t=q-float2(a);
+ return lerp(lerp(float2(UV.Load(int3(a,0))>>shift),float2(UV.Load(int3(uint2(b.x,a.y),0))>>shift),t.x),lerp(float2(UV.Load(int3(uint2(a.x,b.y),0))>>shift),float2(UV.Load(int3(b,0))>>shift),t.x),t.y);
+}
+float3 source_at(uint2 p){return decode_color(Y.Load(int3(p,0))>>shift,chroma_at(p));}
 [numthreads(64,1,1)]
 void editorial(uint3 id:SV_DispatchThreadID){
  uint i=id.x;if(i>=w*h)return;
