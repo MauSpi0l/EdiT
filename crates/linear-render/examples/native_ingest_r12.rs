@@ -1,0 +1,113 @@
+//! Opt-in native ingestion experiment, not the production Studio source provider.
+//! Usage: cargo run --example native_ingest_r12 -- HELPER SOURCE SHA256 NEW_PLAN TARGET...
+use douno_core::Result;
+use douno_media_io::{craft_channel::run_bounded,verified_lease::VerifiedMediaLease,vfr::Index};
+use douno_color::authority::{Signal,Matrix,Range,Layout,Alpha,Intent,Chroma,Route};
+use douno_color::craft_full::ColorSpace;
+use serde_json::{Value,json};
+use std::{path::{Path,PathBuf},io::Write,process::Command};
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]struct Request{ordinal:usize,seek:bool,pts:i64}
+fn ticks(i:&Index,p:i64)->Result<i64>{
+ let n=i128::from(p)*i128::from(i.num)*10_000_000;
+ let den=i128::from(i.den);if den==0||n<0{return Err("negative/invalid MF timestamp origin; explicit conform required".into())}
+ Ok(i64::try_from((n+den/2)/den)?)
+}
+fn plan(i:&Index,targets:&[usize],seek:bool)->Result<Vec<Request>>{
+ i.validate()?;if targets.is_empty()||targets.len()>600{return Err("invalid target count".into())}
+ let times:Vec<_>=i.pts.iter().map(|&p|ticks(i,p)).collect::<Result<_>>()?;
+ if times.windows(2).any(|p|p[1]-p[0]<=2){return Err("PTS collide at MF clock precision".into())}
+ let mut out=vec![Request{ordinal:0,seek:false,pts:times[0]}];let mut current=0;
+ for &target in targets{
+  if target>=times.len(){return Err("target outside presentation index".into())}
+  if target==current{continue}
+  if target<current||seek&&target-current>120{
+   let anchor=if seek{i.key_ordinals.iter().rev().copied().find(|&k|k<=target).unwrap_or(0)}else{0};
+   if out.len()>=600{return Err("decode request exceeds 600 frame budget".into())}
+   out.push(Request{ordinal:anchor,seek:true,pts:times[anchor]});current=anchor;
+  }
+  if target-current>600-out.len(){return Err("decode request exceeds 600 frame budget".into())}
+  for ordinal in current+1..=target{out.push(Request{ordinal,seek:false,pts:times[ordinal]});}
+  current=target;
+ }
+ Ok(out)
+}
+fn signal(index:&Index,t:&Value)->Result<(Signal,u32,bool)>{
+ let bits=match t["pix_fmt"].as_str(){Some("yuv420p")=>8,Some("yuv420p10le")=>10,_=>return Err("unsupported native 4:2:0 depth".into())};
+ if !matches!((t["codec_name"].as_str(),bits),(Some("h264"|"hevc"),8)|(Some("hevc"),10)){return Err("unsupported codec/depth".into())}
+ let (matrix,intent,mode)=match(index.primaries.as_str(),index.transfer.as_str(),index.matrix.as_str()){
+ ("bt709","bt709","bt709")=>(Matrix::Bt709,Intent::Legacy709Scene,0),
+ ("bt2020","smpte2084","bt2020nc") if bits==10=>(Matrix::Bt2020Ncl,Intent::Managed(ColorSpace::Rec2100Pq),1),
+ ("bt2020","arib-std-b67","bt2020nc") if bits==10=>(Matrix::Bt2020Ncl,Intent::Managed(ColorSpace::Rec2100Hlg),2),
+ _=>return Err("Color Authority: ambiguous/unsupported input signal".into())};
+ let range=match index.range.as_str(){"tv"=>Range::Limited,"pc"=>Range::Full,_=>return Err("explicit range required".into())};
+ let chroma=match t["chroma_location"].as_str(){Some("center")=>Chroma::Center,Some("left")=>Chroma::CoSited,_=>return Err("explicit supported chroma location required".into())};
+ for (key,expected) in [("color_primaries",&index.primaries),("color_transfer",&index.transfer),("color_space",&index.matrix),("color_range",&index.range)]{
+  if t[key].as_str()!=Some(expected.as_str()){return Err("inconsistent independent color tags".into())}
+ }
+ if t["sample_aspect_ratio"].as_str()!=Some("1:1")||t["field_order"].as_str()!=Some("progressive")||
+ t["side_data_list"].as_array().is_some_and(|a|a.iter().any(|s|s["side_data_type"]=="Display Matrix")){return Err("explicit conform required for SAR/field order/rotation".into())}
+ let s=Signal{matrix,range,layout:Layout::Yuv420,bits,alpha:Alpha::Opaque,intent,chroma:Some(chroma),peak_nits:None,route:Route::NativeHighDepth};
+ s.validate().map_err(|e|->Box<dyn std::error::Error+Send+Sync>{e.into()})?;
+ Ok((s,mode,range==Range::Full))
+}
+struct PlanFile(PathBuf);impl Drop for PlanFile{fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
+fn run(helper:&Path,source:&Path,plan_path:&Path,requests:&[Request],mode:u32,full:bool,bits:u8,cancel:&dyn Fn()->bool)->Result<Vec<Value>>{
+ let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(plan_path)?;
+ let _guard=PlanFile(plan_path.to_owned());
+ writeln!(f,"R12P1 {} {} {}",mode,u8::from(full),requests.len())?;
+ for q in requests{writeln!(f,"{} {} {}",q.ordinal,u8::from(q.seek),q.pts)?;}
+ f.sync_all()?;drop(f);
+ let format=if bits==10{"p010"}else{"nv12"};
+ let (raw,_)=run_bounded(Command::new(helper).arg("--plan").arg(source).arg(format).arg(plan_path),2*1024*1024,cancel)?;
+ let text=std::str::from_utf8(&raw)?;
+ let rows:Vec<Value>=text.lines().map(serde_json::from_str).collect::<std::result::Result<_,_>>()?;
+ verify(&rows,requests,format,bits)?;
+ Ok(rows)
+}
+fn verify(rows:&[Value],requests:&[Request],format:&str,bits:u8)->Result<()>{
+ if rows.len()!=requests.len()+2||rows[0]["kind"]!="header"||rows[0]["format"]!=format||rows[0]["physical"]!="NOT_MEASURED"{return Err("native response header/count mismatch".into())}
+ let last=rows.last().unwrap();
+ if last["kind"]!="complete"||last["frames"].as_u64()!=Some(requests.len()as u64)||last["physical"]!="NOT_MEASURED"||last["surface_contract"]!="passed"{return Err("incomplete native receipt".into())}
+ let max=(1u64<<bits)-1;
+ for (v,q) in rows[1..rows.len()-1].iter().zip(requests){
+  if v["kind"]!="frame"||v["ordinal"].as_u64()!=Some(q.ordinal as u64)||!v["pts_100ns"].as_i64().is_some_and(|p|p.abs_diff(q.pts)<=1)||
+   v["gpu_copies"]!=1||v["pixel_readback_bytes"]!=0||v["audit_readback_bytes"]!=32||v["resident_pq10"]!=true{return Err("native frame receipt mismatch".into())}
+  let a=v["yuv_audit"].as_array().ok_or("missing YUV plane evidence")?;
+  if a.len()!=8||a[0]!=0||a.iter().any(|x|x.as_u64().is_none_or(|n|n>max))||a[3].as_u64().unwrap()>3||[(1,2),(4,5),(6,7)].iter().any(|&(x,y)|a[x].as_u64()>a[y].as_u64()){return Err("invalid native plane evidence".into())}
+ }
+ Ok(())
+}
+fn main()->Result<()>{
+ if !cfg!(windows){return Err("Windows native provider unavailable".into())}
+ let args:Vec<_>=std::env::args_os().skip(1).collect();
+ if args.len()<5{return Err("HELPER SOURCE SHA256 NEW_PLAN TARGET... required".into())}
+ let helper=Path::new(&args[0]).canonicalize()?;let source=Path::new(&args[1]).canonicalize()?;
+ let sha=args[2].to_str().ok_or("invalid SHA")?;let plan_path=Path::new(&args[3]);
+ if sha.len()!=64||!sha.bytes().all(|c|c.is_ascii_hexdigit()){return Err("invalid source hash".into())}
+ let targets:Vec<usize>=args[4..].iter().map(|v|v.to_str().ok_or("invalid target")?.parse().map_err(|_|"invalid target")).collect::<std::result::Result<_,_>>()?;
+ let cancel=||false;
+ let lease=VerifiedMediaLease::open(&source,sha,&cancel)?;
+ if !lease.uses_share_denial(){return Err("native experiment requires protected Windows source lease".into())}
+ let index=douno_media_io::vfr::inspect(&source)?;
+ let (raw,_)=run_bounded(Command::new(std::env::var_os("DOUNO_FFPROBE").unwrap_or_else(||"ffprobe".into())).args(["-v","error","-select_streams","v:0","-show_streams","-of","json"]).arg(&source),2*1024*1024,&cancel)?;
+ let v:Value=serde_json::from_slice(&raw)?;let t=v["streams"].as_array().and_then(|s|s.first()).ok_or("missing video metadata")?;
+ let (s,mode,full)=signal(&index,t)?;
+ let requests=plan(&index,&targets,true)?;
+ lease.verify(&cancel)?;
+ // Explicitly reject seek landing mismatch. Caller may rerun with a sequential plan;
+ // no silent substitution of a nearby frame or FFmpeg fallback.
+ let rows=run(&helper,&source,plan_path,&requests,mode,full,s.bits,&cancel)?;
+ lease.verify(&cancel)?;
+ let w=t["width"].as_u64().ok_or("source width")?;let h=t["height"].as_u64().ok_or("source height")?;
+ if rows[0]["width"].as_u64()!=Some(w)||rows[0]["height"].as_u64()!=Some(h)||rows[0]["codec"]!=t["codec_name"]{return Err("native geometry/codec mismatch".into())}
+ println!("{}",serde_json::to_string_pretty(&json!({"source_sha256":sha,"lease_protected":true,"color_authority":s,"requests":requests.len(),"requested_targets":targets,"physical":"NOT_MEASURED","scope":"single-source GPU composition diagnostic; plane extrema and storage bits only, not independent pixel parity","receipts":rows}))?);
+ Ok(())
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ fn idx()->Index{Index{version:1,source:String::new(),width:2,height:2,num:1,den:30000,pts:vec![0,1001,2002,4004,5005],key_ordinals:vec![0,3],end:6006,rgb_hash:String::new(),transfer:"smpte2084".into(),primaries:"bt2020".into(),matrix:"bt2020nc".into(),range:"tv".into()}}
+ #[test]fn vfr_and_reverse(){let i=idx();let p=plan(&i,&[2,4,3],true).unwrap();assert_eq!(p.iter().map(|x|x.ordinal).collect::<Vec<_>>(),[0,1,2,3,4,3]);assert!(p.last().unwrap().seek);assert_eq!(p[1].pts,333667);assert_eq!(p[3].pts,1334667);assert!(plan(&i,&[5],true).is_err());}
+ #[test]fn rejects_ambiguous_clock(){let mut i=idx();i.pts[0]=-1;assert!(plan(&i,&[1],true).is_err());i.pts[0]=0;i.den=u32::MAX;i.pts=vec![0,1];i.key_ordinals=vec![0];assert!(plan(&i,&[1],true).is_err());}
+ #[test]fn authority_preserves_depth(){let i=idx();let mut v=json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","chroma_location":"left","color_primaries":"bt2020","color_transfer":"smpte2084","color_space":"bt2020nc","color_range":"tv","sample_aspect_ratio":"1:1","field_order":"progressive"});let(s,m,f)=signal(&i,&v).unwrap();assert_eq!((s.bits,m,f),(10,1,false));v["pix_fmt"]=json!("yuv420p");assert!(signal(&i,&v).is_err());}
+ #[test]fn rejects_wrong_receipt(){let p=[Request{ordinal:0,seek:false,pts:0}];let mut rows=vec![json!({"kind":"header","format":"p010","physical":"NOT_MEASURED"}),json!({"kind":"frame","ordinal":0,"pts_100ns":0,"gpu_copies":1,"pixel_readback_bytes":0,"audit_readback_bytes":32,"resident_pq10":true,"yuv_audit":[0,64,940,3,512,512,512,512]}),json!({"kind":"complete","frames":1,"physical":"NOT_MEASURED","surface_contract":"passed"})];assert!(verify(&rows,&p,"p010",10).is_ok());rows[1]["pts_100ns"]=json!(2);assert!(verify(&rows,&p,"p010",10).is_err());}
+}
