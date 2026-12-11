@@ -215,11 +215,14 @@ async function playHdrAsync(){
   if(!alive()){await rpc({method:'hdr_async_stop',generation}).catch(()=>{});return}
   hdrGeneration=generation;
   maxBatch=Math.max(1,Math.min(8,Number(admitted.max_batch)||1));batch=Math.min(maxBatch,Math.max(1,Number(state.av_scheduler?.initial_batch)||2));
-  let b=schedule(await fetchWindow(first,first));
+  // Prime two windows before starting audio; startup latency is explicit.
+  let b=await fetchWindow(first,first),primed=null;
+  if(b.start+b.n<total)primed=await fetchWindow(b.start+b.n,b.start);
+  b=schedule(b);let firstLookahead=primed?{b:schedule(primed)}:null;
   while(alive()){
    const next=b.start+b.n;
    // At most one next window, retained beside the current one by server credits.
-   const pending=next<total?prefetch(next,b.start):null;
+   const pending=firstLookahead?Promise.resolve(firstLookahead):next<total?prefetch(next,b.start):null;firstLookahead=null;
    let shown=-1;
    while(alive()&&ctx.currentTime<b.end){
     if(ctx.state!=='running')throw Error('Reloj de audio suspendido');
