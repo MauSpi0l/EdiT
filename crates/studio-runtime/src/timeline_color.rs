@@ -34,7 +34,19 @@ pub(crate) fn remove(d:&mut migration::Document,id:&str)->Result<()>{
  let mut entries=read(d)?;let n=entries.len();entries.retain(|v|v.id!=id);if entries.len()==n{return Err(err("Unknown timeline color adjustment"))}write(d,entries)
 }
 pub(crate) fn layers(d:&migration::Document)->Result<Vec<ColorLayer>>{let frames=d.sequence.frames.try_into()?;read(d)?.iter().map(|a|a.compile(frames)).collect()}
-pub(crate) fn changed(a:&migration::Document,b:&migration::Document)->bool{a.settings.get(KEY)!=b.settings.get(KEY)}
+pub(crate) fn changed(a:&migration::Document,b:&migration::Document)->bool{a.settings.get(KEY)!=b.settings.get(KEY)||a.settings.get(FILM_KEY)!=b.settings.get(FILM_KEY)}
 #[cfg(test)]mod tests{use super::*;
  #[test]fn bounded_non_destructive_layer(){let a=Adjustment{id:"grade:one".into(),name:"Exposure".into(),start:2,end:4,enabled:true,grade:VisualGrade{exposure_milli_ev:500,..Default::default()}};let l=a.compile(6).unwrap();assert!(l.active(1).is_none()&&l.active(2).is_some()&&l.active(3).is_some()&&l.active(4).is_none());assert!(a.compile(3).is_err());}
 }
+
+const FILM_KEY:&str="_edit_film_finish_v1";
+#[derive(Clone,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(default,deny_unknown_fields)]
+pub struct FilmFinish{pub grain_ppm:u32,pub bloom_ppm:u32,pub halation_ppm:u32,pub threshold_ppm:u32,pub radius:u32,pub seed:u32}
+impl FilmFinish{
+ pub fn validate(&self)->Result<()>{if self.grain_ppm>200000||self.bloom_ppm>1000000||self.halation_ppm>1000000||self.threshold_ppm>1000000||self.radius>64||((self.bloom_ppm!=0||self.halation_ppm!=0)&&self.radius==0){return Err(err("Film finish out of bounds"))}Ok(())}
+ pub fn apply(&self,style:&mut douno_linear_render::compositor::Style)->Result<()>{self.validate()?;style.optical.grain=self.grain_ppm as f32/1e6;style.optical.seed=self.seed as u64;style.spatial.bloom=self.bloom_ppm as f32/1e6;style.spatial.halation=self.halation_ppm as f32/1e6;style.spatial.threshold=self.threshold_ppm as f32/1e6;style.spatial.radius=self.radius.max(1)as usize;Ok(())}
+}
+pub(crate) fn film(d:&migration::Document)->Result<FilmFinish>{let f:FilmFinish=match d.settings.get(FILM_KEY){Some(v)=>serde_json::from_value(v.clone())?,None=>Default::default()};f.validate()?;Ok(f)}
+pub(crate) fn set_film(d:&mut migration::Document,f:&FilmFinish)->Result<()>{f.validate()?;let s=d.settings.as_object_mut().ok_or("Invalid settings")?;if *f==FilmFinish::default(){s.remove(FILM_KEY);}else{s.insert(FILM_KEY.into(),serde_json::to_value(f)?);}Ok(())}
+#[cfg(test)]mod film_tests{use super::*;#[test]fn film_controls_map_existing_engines(){let f=FilmFinish{grain_ppm:30000,bloom_ppm:200000,halation_ppm:100000,threshold_ppm:700000,radius:12,seed:42};let mut s=douno_linear_render::compositor::Style::default();f.apply(&mut s).unwrap();assert!(s.spatial.enabled()&&s.optical.grain==0.03&&s.optical.seed==42);assert!(FilmFinish{radius:65,..f}.validate().is_err());}}
