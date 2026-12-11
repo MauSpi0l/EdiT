@@ -511,6 +511,11 @@ fn color_studio_visual_roundtrip(){
  let view=value(json!({"method":"view"}));let item=view["tracks"].as_array().unwrap().iter().find(|t|t["role"]=="video").unwrap()["items"][0].clone();
  let load=|rev,sha:&str|value(json!({"method":"color_read","revision":rev,"document_sha256":sha,"id":item["id"]}));
  assert!(load(status.revision,&status.document_sha256)["program"].is_null());
+ // Test the HDR proposal against a clean, explicitly tagged SDR source
+ // promoted by the native HDR compositor; no HDR journal mutation here.
+ let hdr_req=json!({"expected_revision":status.revision,"request_id":"visual-c5-hdr-proof","change":{"action":"edit","ops":[{"op":"set_color_program","id":item["id"],"source_sha256":item["source_id"],"program":{"domain":"hdr_advanced","exposure_milli_ev":600,"zone_milli_ev":[0,0,0],"saturation_ppm":1000000}}]}});
+ let hp=value(json!({"method":"hdr_color_preview","request":hdr_req,"frame":0}));assert_ne!(hp["pq10_before_sha256"],hp["pq10_after_sha256"]);assert_eq!(commands::status(&j).unwrap().revision,status.revision);
+
  let program=json!({"domain":"sdr","nodes":[{"op":"visual","input":0,"grade":{"exposure_milli_ev":600,"vibrance_ppm":150000,"master_curve_ppm":[[0,0],[500000,600000],[1000000,1000000]]}}],"output":1,"lut_cube":null});
  let req=json!({"expected_revision":status.revision,"request_id":"visual-c1","change":{"action":"edit","ops":[{"op":"set_color_program","id":item["id"],"source_sha256":item["source_id"],"program":program}]}});
  let preview=value(json!({"method":"color_preview","request":req,"frame":0,"visual":true}));
@@ -571,7 +576,16 @@ fn color_studio_visual_roundtrip(){
  let spatial_saved=value(json!({"method":"commit","request":spatial_req}));assert_eq!(proof_at(&spatial_saved,2),spatial_pixels);assert_eq!(proof_at(&spatial_saved,0),outside_spatial);
  let spatial_undo=value(json!({"method":"commit","request":{"expected_revision":spatial_saved["revision"],"request_id":"visual-c4-undo","change":{"action":"undo"}}}));assert_eq!(proof_at(&spatial_undo,2),original_spatial);
  let spatial_redo=value(json!({"method":"commit","request":{"expected_revision":spatial_undo["revision"],"request_id":"visual-c4-redo","change":{"action":"redo"}}}));assert_eq!(proof_at(&spatial_redo,2),spatial_pixels);
+
+ let brand=value(json!({"method":"brand_measure","revision":spatial_redo["revision"],"document_sha256":spatial_redo["document_sha256"],"id":item["id"],"local":2,"roi":{"bounds_ppm":[100000,100000,300000,300000]},"target_srgb":[180,60,80],"program":left["proposal"]["program"]}));
+ assert!(brand["delta_e00_before"].as_f64().unwrap().is_finite()&&brand["delta_e00_after"].as_f64().unwrap().is_finite());assert!(brand["after"]["samples"].as_u64().unwrap()>=9);
+ let film_original=proof_at(&spatial_redo,2);
+ let film_req=json!({"expected_revision":spatial_redo["revision"],"request_id":"visual-c5-film","change":{"action":"edit","ops":[{"op":"set_film_finish","finish":{"grain_ppm":30000,"bloom_ppm":100000,"halation_ppm":100000,"threshold_ppm":650000,"radius":8,"seed":42}}]}});
+ let film_proof=value(json!({"method":"color_preview","request":film_req,"frame":2,"visual":true}));let film_pixels=from_hex(film_proof["after_ppm_hex"].as_str().unwrap());assert_ne!(film_original,film_pixels);
+ let film_saved=value(json!({"method":"commit","request":film_req}));assert_eq!(film_saved["document_sha256"],film_proof["proposed_document_sha256"]);assert_eq!(proof_at(&film_saved,2),film_pixels);
+ let film_undo=value(json!({"method":"commit","request":{"expected_revision":film_saved["revision"],"request_id":"visual-c5-film-undo","change":{"action":"undo"}}}));assert_eq!(proof_at(&film_undo,2),film_original);
+ let film_redo=value(json!({"method":"commit","request":{"expected_revision":film_undo["revision"],"request_id":"visual-c5-film-redo","change":{"action":"redo"}}}));assert_eq!(proof_at(&film_redo,2),film_pixels);
  value(json!({"method":"close"}));worker.join().unwrap();
  let out=dir.join("graded.mp4");let report=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(report["frames"],6);assert!(out.is_file());assert_eq!(hash(std::path::Path::new(&p.shots[0].path)).unwrap(),p.shots[0].sha256);
- println!("COLOR_STUDIO_C1_ACCEPTANCE {}",json!({"actual_proof_changed":true,"preview_commit_pixel_equal":true,"undo_redo_pixel_equal":true,"grade_reloaded":true,"rgb_parade":true,"auto_diagnosis":true,"digital_scope_calibration":true,"independent_interval_pixel_equal":true,"outside_interval_unchanged":true,"remove_restores_original_composition":true,"export_active_adjustment":true,"original_unchanged":true,"creative_parallel_mix":true,"aligned_source_comparison":true,"atomic_two_clip_grade_pixel_equal":true,"batch_undo_redo_pixel_equal":true,"spatial_source_verified":true,"reviewed_raster_import_nonmutating":true,"spatial_preview_commit_equal":true,"spatial_outside_frame_equal":true,"spatial_undo_redo_equal":true,"export_frames":6}));
+ println!("COLOR_STUDIO_C1_ACCEPTANCE {}",json!({"actual_proof_changed":true,"preview_commit_pixel_equal":true,"undo_redo_pixel_equal":true,"grade_reloaded":true,"rgb_parade":true,"auto_diagnosis":true,"digital_scope_calibration":true,"independent_interval_pixel_equal":true,"outside_interval_unchanged":true,"remove_restores_original_composition":true,"export_active_adjustment":true,"original_unchanged":true,"creative_parallel_mix":true,"aligned_source_comparison":true,"atomic_two_clip_grade_pixel_equal":true,"batch_undo_redo_pixel_equal":true,"spatial_source_verified":true,"reviewed_raster_import_nonmutating":true,"spatial_preview_commit_equal":true,"spatial_outside_frame_equal":true,"spatial_undo_redo_equal":true,"brand_graph_measured":true,"hdr_pq10_preview_changed":true,"film_preview_commit_undo_redo_equal":true,"export_frames":6}));
 }
