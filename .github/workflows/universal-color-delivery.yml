@@ -1,7 +1,7 @@
 name: Universal Color Delivery R5
 on:
   push:
-    branches: ['feature/universal-color-delivery-r5', 'feature/hdr-studio-r6-audit', 'feature/native-hdr-interactive-r7', 'feature/gpu-resident-surface-r8', 'feature/async-hdr-av-r9', 'feature/chromium-interactive-r10']
+    branches: ['feature/universal-color-delivery-r5', 'feature/hdr-studio-r6-audit', 'feature/native-hdr-interactive-r7', 'feature/gpu-resident-surface-r8', 'feature/async-hdr-av-r9', 'feature/chromium-interactive-r10', 'feature/physical-playback-r11']
   workflow_dispatch:
 permissions:
   contents: read
@@ -98,6 +98,21 @@ jobs:
       - run: cargo +1.85.0 test --locked -p douno-studio --lib hdr_async::tests -- --nocapture
       - run: node --check frontend/luma/studio/native-session/app.js
 
+  physical-evidence-unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - run: python tools/craft-media-bridge/test_physical_evidence_r11.py
+
   native-presenter-build:
     runs-on: windows-latest
     timeout-minutes: 15
@@ -121,12 +136,16 @@ jobs:
           $cmd = 'call "' + $vc + '" && cl /nologo /EHsc /std:c++17 /O2 /W4 /utf-8 tools\chromium-pipe\main.cpp /Fo:target\native-hdr\chromium-pipe.obj /Fe:target\native-hdr\edit-chromium-pipe.exe'
           cmd.exe /d /c $cmd
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cmd = 'call "' + $vc + '" && cl /nologo /EHsc /std:c++17 /O2 /W4 /utf-8 tools\audio-evidence\main.cpp /Fo:target\native-hdr\audio-evidence.obj /Fe:target\native-hdr\edit-audio-evidence.exe /link ole32.lib uuid.lib ksuser.lib'
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: native-hdr-presenter-windows-x64
           path: |
             target/native-hdr/edit-hdr-presenter.exe
             target/native-hdr/edit-chromium-pipe.exe
+            target/native-hdr/edit-audio-evidence.exe
 
   full-workspace:
     uses: ./.github/workflows/professional-ci.yml
