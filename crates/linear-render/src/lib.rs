@@ -152,7 +152,7 @@ impl<'a> Engine<'a>{
   if self.peak.checked_add(bytes).is_none_or(|v|v>self.budget){return Err("HDR monitor band budget exceeded".into())}Ok(())
  }
  fn frame_bytes_inner(&mut self,f:u64,display:bool,linear:bool,packed:bool,bands:&[(usize,&[u8])],transform:Option<&hdr_pipeline::BrowserTransform>,sink:Option<&mut dyn tiles::HdrSurfaceSink>,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{let Some(tile)=self.tile_size else{let c=self.frame(f,cancel)?;if display{c.rgb8_display(out)}else{c.rgb48(out)}return Ok(())};let active=self.active_clips(f)?;self.retain(&active);
- if sink.is_some()&&self.style.scene_program.is_some(){return Err("CE2 HDR resident sink requires post-composite transform support; use packed CPU/GPU HDR output".into())}let mut sink=sink;if let Some(ref mut sink)=sink{sink.begin_native_frame(&active.iter().map(|c|c.id).collect::<Vec<_>>())?;}
+ if let (Some(s),Some(p))=(sink.as_ref(),self.style.scene_program.as_ref()){let ready=p.prepare_gamut(f,douno_color::craft_full::Gamut::Bt2020)?;let passes=ready.resident_passes().ok_or("CE2 resident HDR requires supported GPU passes")?;if !passes.is_empty()&&!s.supports_scene_passes(){return Err("Resident sink lacks CE2 support".into())}}let mut sink=sink;if let Some(ref mut sink)=sink{sink.begin_native_frame(&active.iter().map(|c|c.id).collect::<Vec<_>>())?;}
  let mut native_layers=BTreeMap::<u64,tiles::NativeLayer>::new();
  let mut shared=BTreeMap::<(&str,usize),u64>::new();let mut owners=BTreeMap::<u64,u64>::new();for c in &active{if cancel(){return Err("frame request cancelled".into())}let s=&self.sources[&c.asset_id];let ordinal=s.ordinal(crate::retime::sample(&self.p.profile,c,self.style.retime.get(&c.id),f-c.start_frame)?)?;
  if let Some(ref mut sink)=sink{

@@ -2,11 +2,11 @@
 use douno_core::Result;
 use douno_color::{craft_full::{ColorSpace,Range,Gamut,spaces::{inverse,mul,to_f32},transform::decode_channel},filmcraft_signal::{Matrix,ycbcr_to_rgb}};
 use serde::{Deserialize,Serialize};
-#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
+#[derive(Clone,Copy,Debug,PartialEq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum Bayer{Rggb,Bggr,Grbg,Gbrg}
 impl Bayer{fn channel(self,x:usize,y:usize)->usize{let i=(y%2)*2+x%2;match self{Self::Rggb=>[0,1,1,2][i],Self::Bggr=>[2,1,1,0][i],Self::Grbg=>[1,0,2,1][i],Self::Gbrg=>[1,2,0,1][i]}}}
-#[derive(Clone,Debug,Serialize,Deserialize)]
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawSpec{pub pattern:Bayer,pub black:[f64;3],pub white:[f64;3],pub gain:[f64;3],pub camera_to_xyz_d65:[[f64;3];3]}
 impl RawSpec{

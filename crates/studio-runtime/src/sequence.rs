@@ -643,8 +643,8 @@ pub(crate) fn hdr_color_preview(j:&Path,request:&commands::Request,frame:u64,r:&
   commands::Edit::SetSceneProgram{..}=>{
    let next=super::timeline_color::scene(&proposed)?;let prior=super::timeline_color::scene(&doc)?;
    // When interpretation changes, compare a neutral grade using the same admitted source contract.
-   let changed=prior.as_ref().map(|p|&p.camera_sources)!=next.as_ref().map(|p|&p.camera_sources);
-   let baseline=if changed{next.as_ref().map(|n|linear::scene_program::SceneProgram{camera_sources:n.camera_sources.clone(),..Default::default()})}else{prior};
+   let changed=prior.as_ref().map(|p|(&p.camera_sources,&p.raw_sources))!=next.as_ref().map(|p|(&p.camera_sources,&p.raw_sources));
+   let baseline=if changed{next.as_ref().map(|n|linear::scene_program::SceneProgram{camera_sources:n.camera_sources.clone(),raw_sources:n.raw_sources.clone(),..Default::default()})}else{prior};
    let p=prepare_mode_scene(j,r,Some(&cfg),Some(baseline))?;if frame>=p.frames{return Err(err("Frame outside sequence"))}
    let mut style=p.style.clone();style.scene_program=next;(p,style,if changed{"neutral grade with proposed camera interpretation compared with proposal"}else{"current scene grade compared with proposal"})
   },

@@ -118,10 +118,14 @@ pub trait HdrSurfaceSink{
  fn native_layer(&mut self,_layer:&NativeLayer)->Result<()>{Err("native layer not supported by sink".into())}
  fn begin_tile(&mut self,r:Region)->Result<()>;
  fn layer(&mut self,pixels:&[crate::compositor::Pixel])->Result<()>;
+ fn supports_scene_passes(&self)->bool{false}
+ fn scene_pass(&mut self,_pass:&crate::scene_program::GpuPass,_scale:f32)->Result<()>{Err("Resident sink does not support scene programs".into())}
  fn end_tile(&mut self)->Result<()>;
 }
 pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,bands:&[HdrBand<'_>],transform:Option<&crate::hdr_pipeline::BrowserTransform>,hlg:&[bool],workspace:&mut HdrWorkspace,sink:&mut dyn HdrSurfaceSink,native:&[Option<NativeLayer>],cancel:&dyn Fn()->bool)->Result<()>{
  if native.len()!=inputs.len()||hlg.len()!=inputs.len()||bands.iter().any(|b|b.position>inputs.len()||b.rgba.len()!=w*h*4)||bands.windows(2).any(|b|b[0].position>b[1].position)||!bands.is_empty()&&transform.is_none(){return Err("HDR source/band identity mismatch".into())}
+ let scene=style.scene_program.as_ref().map(|p|p.prepare_gamut(frame,douno_color::craft_full::Gamut::Bt2020)).transpose()?;
+ let passes=if let Some(p)=&scene{let v=p.resident_passes().ok_or("Scene operations need CPU reference; resident HDR cannot omit them")?;if !v.is_empty()&&!sink.supports_scene_passes(){return Err("Resident HDR sink does not support CE2 passes".into())}v}else{&[]};
  let source=&mut workspace.canvas;let motion=style.motion.prepare(frame);
  for r in regions(w,h,t,0){
   if cancel(){return Err("HDR surface cancelled".into())}
@@ -140,6 +144,7 @@ pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],sty
    if hlg[pos]{source.layer_group_transform(image(i),i.layer,i.local_frame,i.group,crate::hdr_pipeline::hlg_display)}else{source.layer_group(image(i),i.layer,i.local_frame,i.group)}
    if source.pixels.iter().any(|p|p.a>0.){sink.layer(&source.pixels)?;}
   }
+  for pass in passes{sink.scene_pass(pass,(cfg.white_nits/10000.)as f32)?;}
   if motion.intersects(r.ox,r.oy,r.tw,r.th,w,h){
    source.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
    for y in 0..r.h{for x in 0..r.w{let q=motion.pixel(r.x+x,r.y+y,w,h,[0.;4]);source.pixels[y*r.tw+x]=crate::compositor::Pixel{rgb:crate::hdr_pipeline::graphic([q[0],q[1],q[2]],cfg.white_nits),a:q[3]};}}

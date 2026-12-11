@@ -35,7 +35,8 @@ pub struct SceneProgram{#[serde(default,skip_serializing_if="std::collections::B
 #[serde(deny_unknown_fields)]
 pub struct DetailControl{pub filter:TonalDetail,pub radius:usize}
 struct PreparedCurve{axis:Axis,coordinates:Coordinates,curve:Curve,strength:f32,region:Option<Mask>,protection:Vec<Protection>}
-pub(crate) enum GpuPass{Exposure(f32,f32),Curve{data:Vec<[f32;4]>,axis:u32,strength:f32,extra:u32}}
+#[derive(Clone,Debug)]
+pub enum GpuPass{Exposure(f32,f32),Curve{data:Vec<[f32;4]>,axis:u32,strength:f32,extra:u32}}
 pub struct Prepared{pub(crate) gpu_passes:Option<Vec<GpuPass>>,gamut:Gamut,luma:[f32;3],primaries:PreparedPrimaries,curves:Vec<PreparedCurve>,surfaces:Vec<(Axis,Axis,Axis,Grid,f32)>,detail:Option<DetailControl>}
 impl SceneProgram{
  pub fn halo(&self)->usize{self.detail.filter(|d|d.filter.amount!=0.).map_or(0,|d|d.radius)}
@@ -79,6 +80,7 @@ impl CurveControl{
  }
 }
 impl Prepared{
+ pub fn resident_passes(&self)->Option<&[GpuPass]>{self.gpu_passes.as_deref()}
  pub fn apply(&self,p:ScenePixel,u:f32,v:f32)->Result<ScenePixel>{
   let p=self.primaries.apply(p)?;let mut x=p.rgb();
   for c in &self.curves{

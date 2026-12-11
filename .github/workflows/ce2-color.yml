@@ -22,6 +22,8 @@ jobs:
         run: cargo test --locked -p douno-linear-render --lib scene_program
       - name: Constrained color solver
         run: cargo test --locked -p douno-linear-render --lib color_constraints
+      - name: Native camera raster tests
+        run: cargo test --locked -p douno-linear-render --lib camera_raster
       - name: Explicit camera Log admission tests
         run: cargo test --locked -p douno-linear-render --lib camera_log_tests
       - name: GPU compilation
