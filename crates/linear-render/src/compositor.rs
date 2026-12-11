@@ -45,6 +45,8 @@ pub struct Style{pub motion:douno_motion_graphics::Scene,pub retime:BTreeMap<u64
 impl Style{pub fn validate(&self)->Result<()> {self.motion.validate().map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;for r in self.retime.values(){r.validate()?;}looks::validate_stack(&self.color_layers)?;if let Some(g)=&self.graph{g.validate()?;}self.audio.validate()?;self.optical.validate()?;self.render.validate()?;if !self.spatial.valid(){return Err("invalid spatial grade".into())}if self.groups.len()>256||self.clip_groups.values().any(|g|!self.groups.contains_key(g)){return Err("invalid shared color group".into())}for group in self.groups.values(){looks::validate_stack(group)?;}if self.layers.values().any(|l|!l.validate())||!self.blur.is_finite()||!(0.0..=10.).contains(&self.blur)||!self.sharpen.is_finite()||!(0.0..=2.).contains(&self.sharpen)||self.grain>20||self.grade.as_ref().is_some_and(|g|!g.validate()||g.input!=Transfer::Bt709){return Err("invalid linear style (Rec.709 grade required)".into())}Ok(())}}
 pub fn encode709(v:f32)->f32{let x=v.clamp(0.,1.);if x<0.018{4.5*x}else{1.099*x.powf(0.45)-0.099}}
 pub fn encode_srgb(v:f32)->f32{let x=v.clamp(0.,1.);if x<=0.0031308{12.92*x}else{1.055*x.powf(1./2.4)-0.055}}
+pub fn decode_srgb(v:f32)->f32{Transfer::Srgb.decode(v)}
+pub fn bt709_table()->Vec<f32>{transfer_table(Transfer::Bt709)}
 pub fn transfer_table(t:Transfer)->Vec<f32>{douno_color::authority::legacy_table(t)}
 pub struct Image<'a>{pub raw:&'a [u8],pub width:usize,pub height:usize,pub transfer:&'a [f32]}
 impl Image<'_>{fn pixel(&self,x:usize,y:usize)->Pixel{

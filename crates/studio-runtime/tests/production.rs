@@ -496,3 +496,61 @@ fn timeline_projective_roundtrip(){
  let out=dir.join("projected.mp4");let res=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(res["frames"],6);
  println!("PR016_PROJECTIVE_EDITOR_ACCEPTANCE {}",json!({"overlay_pixel":a,"background_pixel":b,"source_tamper_rejected":true,"desync_rejected":true,"export_frames":res["frames"],"synthetic_fixture":true}));
 }
+
+
+#[test]#[ignore="requires FFmpeg and ffprobe; real Color Studio transaction"]
+fn color_studio_visual_roundtrip(){
+ use std::{net::{TcpListener,TcpStream},io::{Read,Write}};
+ let dir=std::env::temp_dir().join(format!("color-c1-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();let _cleanup=Clean(dir.clone());let r=Runner::default();
+ let src=dir.join("source.mp4");r.ff(args(&["-f","lavfi","-i","testsrc2=size=160x90:rate=30","-frames:v","6","-c:v","libx264","-pix_fmt","yuv420p","-threads","2","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv","-x264-params","colorprim=bt709:transfer=bt709:colormatrix=bt709:range=tv",src.to_str().unwrap()]),None,false).unwrap();
+ let mut p=plan(&r,&[src],"","cine","",false).unwrap();p.profile="test".into();p.shots[0].frames=6;p.assume_sdr=true;p.normalize=false;
+ let v1=dir.join("v1.json");let v2=dir.join("v2.json");let j=dir.join("journal");save_new(&v1,&p).unwrap();migration::migrate(&v1,&v2).unwrap();let status=commands::init(&v2,&j).unwrap();
+ let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();let addr=listener.local_addr().unwrap();let token="c".repeat(64);let secret=token.clone();let journal=j.clone();let worker=std::thread::spawn(move||luma_session::serve(listener,&journal,&secret).unwrap());
+ let rpc=|payload:serde_json::Value|{let mut s=TcpStream::connect(addr).unwrap();s.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();let body=serde_json::to_vec(&payload).unwrap();write!(s,"POST /rpc HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-Luma-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",body.len()).unwrap();s.write_all(&body).unwrap();let mut out=vec![];s.read_to_end(&mut out).unwrap();let pos=out.windows(4).position(|w|w==b"\r\n\r\n").unwrap()+4;assert!(out.starts_with(b"HTTP/1.1 200"),"{}",String::from_utf8_lossy(&out[pos..]));out[pos..].to_vec()};
+ let value=|payload|serde_json::from_slice::<serde_json::Value>(&rpc(payload)).unwrap();
+ let view=value(json!({"method":"view"}));let item=view["tracks"].as_array().unwrap().iter().find(|t|t["role"]=="video").unwrap()["items"][0].clone();
+ let load=|rev,sha:&str|value(json!({"method":"color_read","revision":rev,"document_sha256":sha,"id":item["id"]}));
+ assert!(load(status.revision,&status.document_sha256)["program"].is_null());
+ let program=json!({"domain":"sdr","nodes":[{"op":"visual","input":0,"grade":{"exposure_milli_ev":600,"vibrance_ppm":150000,"master_curve_ppm":[[0,0],[500000,600000],[1000000,1000000]]}}],"output":1,"lut_cube":null});
+ let req=json!({"expected_revision":status.revision,"request_id":"visual-c1","change":{"action":"edit","ops":[{"op":"set_color_program","id":item["id"],"source_sha256":item["source_id"],"program":program}]}});
+ let preview=value(json!({"method":"color_preview","request":req,"frame":0,"visual":true}));
+ assert_ne!(preview["before_sha256"],preview["after_sha256"]);assert_eq!(preview["applied"],false);assert_eq!(preview["after"]["parade"]["traces"].as_array().unwrap().len(),3);
+ let from_hex=|hex:&str|hex.as_bytes().chunks_exact(2).map(|p|u8::from_str_radix(std::str::from_utf8(p).unwrap(),16).unwrap()).collect::<Vec<_>>();
+ let before=from_hex(preview["before_ppm_hex"].as_str().unwrap());let after=from_hex(preview["after_ppm_hex"].as_str().unwrap());assert!(before.starts_with(b"P6\n")&&after.starts_with(b"P6\n"));assert_ne!(before,after);
+ assert_eq!(commands::status(&j).unwrap().revision,status.revision);
+ let receipt=value(json!({"method":"commit","request":req}));assert_eq!(receipt["document_sha256"],preview["proposed_document_sha256"]);
+ let proof=|stamp:&serde_json::Value|rpc(json!({"method":"proof","revision":stamp["revision"],"document_sha256":stamp["document_sha256"],"frame":0}));
+ assert_eq!(proof(&receipt),after);
+ let read=load(receipt["revision"].as_u64().unwrap(),receipt["document_sha256"].as_str().unwrap());assert_eq!(read["program"]["nodes"][0]["grade"]["exposure_milli_ev"],600);
+ let undo=value(json!({"method":"commit","request":{"expected_revision":receipt["revision"],"request_id":"visual-c1-undo","change":{"action":"undo"}}}));assert_eq!(proof(&undo),before);
+ let redo=value(json!({"method":"commit","request":{"expected_revision":undo["revision"],"request_id":"visual-c1-redo","change":{"action":"redo"}}}));assert_eq!(proof(&redo),after);
+ let advice=value(json!({"method":"color_advise","revision":redo["revision"],"document_sha256":redo["document_sha256"],"id":item["id"],"reference":null,"strength":800000,"protect_hue":35}));assert_eq!(advice["source_sha256"],item["source_id"]);assert!(advice["sample_frames_local"].as_array().unwrap().len()<=5);assert!(advice["advice"]["accepted"].is_boolean());assert!(advice["advice"]["before"]["p50"].is_number());
+ let calibration=value(json!({"method":"color_calibrate"}));assert_eq!(calibration["passed"],true);
+ let proof_at=|stamp:&serde_json::Value,frame:u64|rpc(json!({"method":"proof","revision":stamp["revision"],"document_sha256":stamp["document_sha256"],"frame":frame}));
+ let outside=proof_at(&redo,0);let within=proof_at(&redo,2);
+ let adj=json!({"id":"grade:sequence","name":"Sequence color","start":1,"end":4,"enabled":true,"grade":{"exposure_milli_ev":-700,"primaries":{"lift_ppm":[0,0,0],"gamma_ppm":[1000000,1000000,1000000],"gain_ppm":[900000,1000000,1000000],"offset_ppm":[0,0,0]}}});
+ let req2=json!({"expected_revision":redo["revision"],"request_id":"visual-c2-adjustment","change":{"action":"edit","ops":[{"op":"set_timeline_color","adjustment":adj}]}});
+ let v=value(json!({"method":"color_preview","request":req2,"frame":2,"visual":true}));let proposed=from_hex(v["after_ppm_hex"].as_str().unwrap());assert_ne!(within,proposed);
+ let c=value(json!({"method":"commit","request":req2}));assert_eq!(c["document_sha256"],v["proposed_document_sha256"]);assert_eq!(proof_at(&c,0),outside);assert_eq!(proof_at(&c,2),proposed);
+ let current=value(json!({"method":"view"}));assert_eq!(current["color_adjustments"][0]["id"],"grade:sequence");let existing=load(c["revision"].as_u64().unwrap(),c["document_sha256"].as_str().unwrap());assert_eq!(existing["program"]["nodes"][0]["grade"]["exposure_milli_ev"],600);
+ let removed=value(json!({"method":"commit","request":{"expected_revision":c["revision"],"request_id":"visual-c2-remove","change":{"action":"edit","ops":[{"op":"remove_timeline_color","id":"grade:sequence"}]}}}));assert_eq!(proof_at(&removed,2),within);
+ let restored=value(json!({"method":"commit","request":{"expected_revision":removed["revision"],"request_id":"visual-c2-restore","change":{"action":"undo"}}}));assert_eq!(proof_at(&restored,2),proposed);
+ // C3: a second timeline angle using the same verified source. This proves
+ // routing and alignment, not the accuracy of matching different cameras.
+ let overlay=value(json!({"method":"commit","request":{"expected_revision":restored["revision"],"request_id":"visual-c3-angle","change":{"action":"edit","ops":[{"op":"add_video_track","id":"V2"},{"op":"insert_media","id":"angle:second","asset":item["source_id"],"video_track":"V2","dialogue_track":null,"start_frame":0,"frames":6,"source_start":item["source_start"]}]}}}));
+ let compare=value(json!({"method":"color_compare_sources","revision":overlay["revision"],"document_sha256":overlay["document_sha256"],"left":item["id"],"right":"angle:second","frame":2}));
+ assert_eq!(compare["timeline_frame"],2);assert_eq!(compare["left"]["frame_local"],2);assert_eq!(compare["left"]["ppm_hex"],compare["right"]["ppm_hex"]);assert_eq!(compare["right"]["parade"]["traces"].as_array().unwrap().len(),3);
+ let recipe=json!({"version":1,"name":"Client cinema","client":"Fixture","style":"cinema","second":"editorial","mix_ppm":350000,"intensity_ppm":800000,"depth":10,"warmth":15,"color":-20,"softness":20,"preserve_warm_ppm":0,"adaptive":false,"palette":[{"hue_deg":0,"width_deg":25,"min_chroma_ppm":20000}]});
+ let base=load(overlay["revision"].as_u64().unwrap(),overlay["document_sha256"].as_str().unwrap())["program"].clone();
+ let left=value(json!({"method":"creative_propose","revision":overlay["revision"],"document_sha256":overlay["document_sha256"],"id":item["id"],"base":base,"recipe":recipe}));
+ let right=value(json!({"method":"creative_propose","revision":overlay["revision"],"document_sha256":overlay["document_sha256"],"id":"angle:second","base":{"domain":"sdr","nodes":[],"output":0,"lut_cube":null},"recipe":recipe}));
+ assert_eq!(left["proposal"]["accepted"],true);assert_eq!(right["proposal"]["program"]["nodes"].as_array().unwrap().len(),3);assert_eq!(right["proposal"]["program"]["nodes"][2]["op"],"mix");
+ let batch=json!({"expected_revision":overlay["revision"],"request_id":"visual-c3-batch","change":{"action":"edit","ops":[{"op":"set_color_program","id":item["id"],"source_sha256":item["source_id"],"program":left["proposal"]["program"]},{"op":"set_color_program","id":"angle:second","source_sha256":item["source_id"],"program":right["proposal"]["program"]}]}});
+ let original=proof_at(&overlay,2);let proof_batch=value(json!({"method":"color_preview","request":batch,"frame":2,"visual":true}));let final_pixels=from_hex(proof_batch["after_ppm_hex"].as_str().unwrap());assert_ne!(original,final_pixels);
+ let saved=value(json!({"method":"commit","request":batch}));assert_eq!(saved["document_sha256"],proof_batch["proposed_document_sha256"]);assert_eq!(proof_at(&saved,2),final_pixels);
+ let undone=value(json!({"method":"commit","request":{"expected_revision":saved["revision"],"request_id":"visual-c3-undo","change":{"action":"undo"}}}));assert_eq!(proof_at(&undone,2),original);
+ let redone=value(json!({"method":"commit","request":{"expected_revision":undone["revision"],"request_id":"visual-c3-redo","change":{"action":"redo"}}}));assert_eq!(proof_at(&redone,2),final_pixels);
+ value(json!({"method":"close"}));worker.join().unwrap();
+ let out=dir.join("graded.mp4");let report=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(report["frames"],6);assert!(out.is_file());assert_eq!(hash(std::path::Path::new(&p.shots[0].path)).unwrap(),p.shots[0].sha256);
+ println!("COLOR_STUDIO_C1_ACCEPTANCE {}",json!({"actual_proof_changed":true,"preview_commit_pixel_equal":true,"undo_redo_pixel_equal":true,"grade_reloaded":true,"rgb_parade":true,"auto_diagnosis":true,"digital_scope_calibration":true,"independent_interval_pixel_equal":true,"outside_interval_unchanged":true,"remove_restores_original_composition":true,"export_active_adjustment":true,"original_unchanged":true,"creative_parallel_mix":true,"aligned_source_comparison":true,"atomic_two_clip_grade_pixel_equal":true,"batch_undo_redo_pixel_equal":true,"export_frames":6}));
+}

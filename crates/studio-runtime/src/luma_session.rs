@@ -13,7 +13,7 @@ const BODY_LIMIT:usize=65536;
 const CHUNK_LIMIT:usize=1024*1024;
 #[derive(Deserialize)]
 #[serde(tag="method",rename_all="snake_case",deny_unknown_fields)]
-enum Rpc{View{},HdrPrepare{revision:u64,document_sha256:String,start:u64,count:u32,mix:Option<sequence_audio::Mix>},HdrPresent{revision:u64,document_sha256:String,frame:u64},HdrClose{},HdrStats{},HdrAsyncStart{revision:u64,document_sha256:String,generation:String,start:u64},HdrAsyncSubmit{generation:String,start:u64,count:u32,release_before:u64,mix:sequence_audio::Mix},HdrAsyncStatus{generation:String},HdrAsyncTake{generation:String,start:u64},HdrAsyncShow{generation:String,frame:u64,ttl_ms:u32},HdrAsyncTakeShow{generation:String,frame:u64},HdrAsyncStop{generation:String},ColorPreview{request:commands::Request,frame:u64},ImportBegin{revision:u64,document_sha256:String,request_id:String,name:String,kind:media_ingestion::Kind,size:u64,image_frames:u64},ImportFinish{request_id:String},ImportAbort{request_id:String},Deliver{revision:u64,document_sha256:String,request_id:String,mix:sequence_audio::Mix},Preview{request:commands::Request},PreviewImpact{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},CompositionInspect{revision:u64,document_sha256:String,frame:u64},SemanticCues{revision:u64,document_sha256:String},AgentDiscover{},AgentExecute{packet:Value},AgentNegotiate{digest:String,ids:Vec<u16>},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
+enum Rpc{View{},HdrPrepare{revision:u64,document_sha256:String,start:u64,count:u32,mix:Option<sequence_audio::Mix>},HdrPresent{revision:u64,document_sha256:String,frame:u64},HdrClose{},HdrStats{},HdrAsyncStart{revision:u64,document_sha256:String,generation:String,start:u64},HdrAsyncSubmit{generation:String,start:u64,count:u32,release_before:u64,mix:sequence_audio::Mix},HdrAsyncStatus{generation:String},HdrAsyncTake{generation:String,start:u64},HdrAsyncShow{generation:String,frame:u64,ttl_ms:u32},HdrAsyncTakeShow{generation:String,frame:u64},HdrAsyncStop{generation:String},ColorPreview{request:commands::Request,frame:u64,#[serde(default)]visual:bool},ColorRead{revision:u64,document_sha256:String,id:String},ColorCalibrate{},CreativePropose{revision:u64,document_sha256:String,id:String,base:douno_linear_render::color_program::Program,recipe:douno_linear_render::creative_color::Recipe},ColorCompareSources{revision:u64,document_sha256:String,left:String,right:String,#[serde(default)]frame:Option<u64>},ColorAdvise{revision:u64,document_sha256:String,id:String,reference:Option<String>,strength:u32,protect_hue:Option<u32>},ImportBegin{revision:u64,document_sha256:String,request_id:String,name:String,kind:media_ingestion::Kind,size:u64,image_frames:u64},ImportFinish{request_id:String},ImportAbort{request_id:String},Deliver{revision:u64,document_sha256:String,request_id:String,mix:sequence_audio::Mix},Preview{request:commands::Request},PreviewImpact{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},CompositionInspect{revision:u64,document_sha256:String,frame:u64},SemanticCues{revision:u64,document_sha256:String},AgentDiscover{},AgentExecute{packet:Value},AgentNegotiate{digest:String,ids:Vec<u16>},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
 pub(super) struct Http{pub(super) method:String,pub(super) path:String,pub(super) headers:BTreeMap<String,String>,pub(super) body:Vec<u8>}
 fn read_http(r:&mut impl BufRead)->Result<Http>{read_http_bounded(r,None)}
 pub(super) fn read_http_bounded(r:&mut impl BufRead,body_cap:Option<usize>)->Result<Http>{
@@ -57,7 +57,7 @@ fn public_view(j:&Path)->Result<Value>{
  }).collect();
  let imports=media_ingestion::list(&v.document)?;
  let library:Vec<_>=seq.assets.iter().map(|(id,a)|{let m=imports.get(id);let name=Path::new(m.map_or(a.path.as_str(),|m|m.source_path.as_str())).file_name().map(|s|s.to_string_lossy().into_owned()).unwrap_or_default();json!({"id":id,"name":name,"kind":m.map(|m|&m.kind),"available_samples":a.available_samples,"audio":a.audio})}).collect();
- Ok(json!({"status":v.status,"frames":seq.frames,"profile":seq.profile,"tracks":tracks,"library":library,"editable_video":seq.tracks.iter().any(|t|t.role==Role::Video)}))
+ Ok(json!({"status":v.status,"frames":seq.frames,"profile":seq.profile,"tracks":tracks,"library":library,"color_adjustments":timeline_color::read(&v.document)?,"editable_video":seq.tracks.iter().any(|t|t.role==Role::Video)}))
 }
 fn proof(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Vec<u8>>{
  let before=commands::status(j)?;
@@ -131,7 +131,24 @@ fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut sup
  Rpc::PreviewBatch{revision,document_sha256,start,count}=>return Ok((batch.render(j,revision,&document_sha256,start,count)?,"application/octet-stream",false)),
  Rpc::AvBatch{revision,document_sha256,start,count,mix}=>return Ok((audio.render(j,batch,revision,&document_sha256,start,count,mix)?,"application/octet-stream",false)),
  Rpc::AvStats{}=>{let mut v=audio.stats();v["video_decode"]=batch.decoder_stats();v},
- Rpc::ColorPreview{request,frame}=>sequence::color_preview(j,&request,frame,&Runner::default())?,
+ Rpc::ColorPreview{request,frame,visual}=>if visual{sequence::color_preview_visual(j,&request,frame,&Runner::default())?}else{sequence::color_preview(j,&request,frame,&Runner::default())?},
+ Rpc::CreativePropose{revision,document_sha256,id,base,recipe}=>sequence::creative_propose(j,revision,&document_sha256,&id,&base,&recipe,&Runner::default())?,
+ Rpc::ColorCompareSources{revision,document_sha256,left,right,frame}=>sequence::color_compare_sources(j,revision,&document_sha256,&left,&right,frame,&Runner::default())?,
+ Rpc::ColorCalibrate{}=>timeline_scopes::calibrate()?,
+ Rpc::ColorAdvise{revision,document_sha256,id,reference,strength,protect_hue}=>sequence::color_advise(j,revision,&document_sha256,&id,reference.as_deref(),strength,protect_hue,&Runner::default())?,
+ Rpc::ColorRead{revision,document_sha256,id}=>{
+  let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=revision||status.document_sha256!=document_sha256{return Err(err("Stale color read"))}
+  let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown video clip")?;
+  if item.locked{return Err(err("Locked grade clip"))}
+  let source=match &item.source{Source::Media(sha)=>sha,_=>return Err(err("Not a media clip"))};
+  let mut program=None;
+  for fx_id in &item.effects{let fx=doc.effects.get(fx_id).ok_or("Missing grade effect")?;if fx.domain=="color_program_v1"{
+   if program.is_some()||fx.owner!=id||fx.digest!=key(&fx.parameters)?{return Err(err("Grade effect integrity"))}
+   let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;
+   match op{commands::Edit::SetColorProgram{id:owner,source_sha256,program:p} if owner==id&&source_sha256==*source=>program=Some(p),_=>return Err(err("Grade effect binding"))}
+  }}
+  json!({"revision":revision,"document_sha256":document_sha256,"id":id,"source_sha256":source,"program":program})
+ },
  Rpc::CompositionInspect{revision,document_sha256,frame}=>composition_inspect(j,revision,&document_sha256,frame)?,
  Rpc::SemanticCues{revision,document_sha256}=>super::aesthetic::journal_cues(j,revision,&document_sha256,&Runner::default())?,
  Rpc::AgentDiscover{}=>super::local_agent::discover(json!({}))?,

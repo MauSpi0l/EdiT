@@ -166,6 +166,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     // The native look is a sequence-wide transform, not a per-shot transcode.
     let name=match original.look.as_str() {"neutral"=>None,"editorial"=>Some("editorial"),"vivid"=>Some("vivid"),"mono"=>Some("noir"),"warm"=>Some("golden"),_=>return Err(err("Unknown look"))};
     if let Some(name)=name {style.color_layers=linear::looks::catalog()?.into_iter().find(|p|p.id==name).ok_or_else(||err("Native look missing"))?.layers;}
+    let adjustment_layers=super::timeline_color::layers(&doc)?;if hdr.is_some()&&!adjustment_layers.is_empty(){return Err(err("Timeline adjustment layers currently require SDR"))}style.color_layers.extend(adjustment_layers);
     style.validate()?;if let Some(cfg)=hdr{linear::hdr_pipeline::check_style(cfg,&style)?;}
     let timeline=core::Project{schema:core::SCHEMA,seed:0,tone:original.tone.clone(),profile:seq.profile.clone(),music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"sequence-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:assets.into_values().collect(),tracks,commands:vec![],notes:vec![]};
     // Reject ambiguous audio start timestamps rather than quietly shifting dialogue.
@@ -444,24 +445,114 @@ pub fn chromium_hdr(journal:&Path,q:&chromium_layers::Request,exe:&Path,out:&Pat
 
 /// Nonmutating before/after proof of one exact SDR grade transaction. Reuse the
 /// sequence adapter and Filmcraft scopes; no synthetic replacement of the frame.
-pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{
- let commands::Action::Edit{ops}=&request.change else{return Err(err("Expected one grade edit"))};
- let [op @ commands::Edit::SetColorProgram{id,program,..}]=ops.as_slice() else{return Err(err("Expected one grade edit"))};
+/// Isolate verified original media; omit editorial masks, composite, titles and
+/// grades on purpose. Samples are from the clip range, not an unrelated shot.
+fn color_samples(p:&Prepared,doc:&migration::Document,id:&str,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{color_samples_at(p,doc,id,None,r)}
+fn color_samples_at(p:&Prepared,doc:&migration::Document,id:&str,timeline_frame:Option<u64>,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{
+ let(index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).enumerate().find(|(_,i)|i.id==id).ok_or("Unknown color clip")?;
+ let Source::Media(sha)=&item.source else{return Err(err("Color analysis requires media"))};
+ let clip=p.timeline.tracks.iter().flat_map(|t|&t.clips).find(|c|c.id==index as u64+1).ok_or("Missing color source")?.clone();
+ let mut project=p.timeline.clone();project.tracks=vec![core::Track{id:1,kind:core::TrackKind::Video,clips:vec![clip.clone()]}];project.assets.retain(|a|a.id==clip.asset_id);
+ let asset=project.assets.first().ok_or("Missing color media")?;
+ // Match the source aspect ratio, avoiding black letterbox statistics.
+ let [w,h]=source_geometry(r,&asset.path,p.original.assume_sdr)?;project.profile.width=u32::try_from(w&!1)?;project.profile.height=u32::try_from(h&!1)?;project.profile.validate()?;
+ let style=Style::default();let mut engine=linear::Engine::new_tiled(&project,&style,Some(192),linear::budget_default(),p.original.assume_sdr)?;
+ let mut positions=if let Some(f)=timeline_frame{let local=f.checked_sub(clip.start_frame).filter(|v|*v<clip.frames).ok_or("Comparison outside clip")?;vec![local]}else{vec![0,clip.frames/4,clip.frames/2,clip.frames.saturating_mul(3)/4,clip.frames-1]};positions.sort_unstable();positions.dedup();
+ let table=linear::compositor::bt709_table();
+ let mut frames=Vec::new();let mut raw=Vec::new();for &f in &positions{
+  r.check()?;engine.frame_bytes(clip.start_frame+f,false,&mut raw,&||r.check().is_err())?;
+  if raw.is_empty()||raw.len()%6!=0||raw.len()>240000{return Err(err("Color sample geometry"))}
+  frames.push(raw.chunks_exact(6).map(|p|std::array::from_fn(|k|table[u16::from_le_bytes([p[k*2],p[k*2+1]])as usize])).collect());
+ }
+ engine.verify_sources()?;Ok((frames,positions,sha.clone(),[engine.width as usize,engine.height as usize]))
+}
+pub(crate) fn color_advise(j:&Path,rev:u64,digest:&str,id:&str,reference:Option<&str>,strength:u32,protect_hue:Option<u32>,r:&Runner)->Result<Value>{
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale color analysis"))}
+ if reference==Some(id){return Err(err("Select a different reference clip"))}
+ let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown color clip")?;
+ if item.locked{return Err(err("Locked color clip"))}
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Analysis revision changed"))}
+ let(frames,positions,sha,_)=color_samples(&p,&doc,id,r)?;
+ let reference_stats=if let Some(id)=reference{let(f,_,_,_)=color_samples(&p,&doc,id,r)?;Some(linear::auto_color::diagnose(&f)?)}else{None};
+ let advice=linear::auto_color::propose(&frames,reference_stats.as_ref(),strength,protect_hue)?;
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Analysis dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"sample_frames_local":positions,"reference":reference,"reference_diagnosis":reference_stats,"advice":advice,"scope":"original isolated SDR source; five bounded sampled frames, static clip correction; not full temporal or semantic certification"}))
+}
+
+/// Isolated sample proof, not the composite or calibrated display.
+fn sample_still(samples:&[[f32;3]],dims:[usize;2])->Result<String>{
+ use std::fmt::Write;
+ if dims[0]*dims[1]!=samples.len()||dims.iter().any(|&x|x==0||x>192){return Err(err("Still geometry"))}
+ let header=format!("P6\n{} {}\n255\n",dims[0],dims[1]);let mut out=String::new();
+ for b in header.bytes(){write!(&mut out,"{b:02x}")?}
+ for x in samples{for v in x{write!(&mut out,"{:02x}",(linear::compositor::encode_srgb(*v)*255.).round()as u8)?}}
+ Ok(out)
+}
+pub(crate) fn creative_propose(j:&Path,rev:u64,digest:&str,id:&str,base:&linear::color_program::Program,recipe:&linear::creative_color::Recipe,r:&Runner)->Result<Value>{
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale creative request"))}
+ let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown clip")?;if item.locked{return Err(err("Locked clip"))}
+ let(_,n)=span(item)?;recipe.validate()?;base.compile(n)?;
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Creative revision changed"))}
+ let(samples,positions,sha,[w,h])=color_samples(&p,&doc,id,r)?;
+ let proposal=linear::creative_color::propose(recipe,base,n,&positions,&samples,w,h)?;
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Creative dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"proposal":proposal,"sample_frames_local":positions,"scope":"isolated source clip graph samples, not whole composition"}))
+}
+pub(crate) fn color_compare_sources(j:&Path,rev:u64,digest:&str,a:&str,b:&str,frame:Option<u64>,r:&Runner)->Result<Value>{
+ if a==b{return Err(err("Choose different source clips"))}
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale comparison"))}
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Comparison revision changed"))}
+ let range=|id:&str|->Result<(u64,u64)>{let i=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).find(|i|i.id==id).ok_or("Unknown comparison clip")?;let (at,n)=span(i)?;Ok((at,at.checked_add(n).ok_or("Comparison range overflow")?))};
+ let (a0,a1)=range(a)?;let (b0,b1)=range(b)?;let lo=a0.max(b0);let hi=a1.min(b1);let common=if lo<hi{Some(frame.unwrap_or(lo+(hi-lo)/2).clamp(lo,hi-1))}else{None};
+ let read=|id:&str|->Result<Value>{
+  let(f,pos,sha,dims)=color_samples_at(&p,&doc,id,common,r)?;let i=f.len()/2;
+  use linear::filmcraft_scopes as fc;
+  let sig=fc::Signal::from_fn(dims[0],dims[1],|x,y|f[i][y*dims[0]+x].map(linear::compositor::encode709));
+  let params=fc::Params{rows:64,vector_size:63,..Default::default()};
+  Ok(json!({"id":id,"source_sha256":sha,"frame_local":pos[i],"ppm_hex":sample_still(&f[i],dims)?,"diagnosis":linear::auto_color::diagnose(&f)?,"parade":fc::parade(&sig,fc::ParadeType::Rgb,&params)}))
+ };
+ let left=read(a)?;let right=read(b)?;
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Comparison dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"left":left,"right":right,"timeline_frame":common,"scope":if common.is_some(){"same timeline frame; independent ungraded sources, capture sync not inferred"}else{"nonoverlapping clips; independent ungraded midpoint samples"}}))
+}
+
+pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
+pub(crate) fn color_preview_visual(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,true)}
+fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,images:bool)->Result<Value>{
+ let commands::Action::Edit{ops}=&request.change else{return Err(err("Expected grade edit"))};
+ if ops.is_empty()||ops.len()>8||(ops.len()>1&&!ops.iter().all(|o|matches!(o,commands::Edit::SetColorProgram{..}))){return Err(err("Expected one to eight clip grades, or one sequence adjustment"))}
  let(doc,_,status)=commands::render_snapshot(j)?;
  if status.revision!=request.expected_revision{return Err(err("Stale grade revision"))}
- let _=commands::apply(&doc,std::slice::from_ref(op))?;
+ let proposed=commands::apply(&doc,ops)?;
  let receipt=commands::preview(j,request)?;
  let p=prepare(j,r)?;
  if p.status.revision!=status.revision||p.status.document_sha256!=status.document_sha256{return Err(err("Grade preview revision changed"))}
- let (index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).enumerate().find(|(_,i)|i.id==*id).ok_or("Unknown grade item")?;
- let(at,n)=span(item)?;if frame<at||frame>=at+n{return Err(err("Choose frame inside grade clip"))}
- let compiled=program.compile(n)?;if compiled.is_hdr(){return Err(err("HDR grade requires explicit HDR composition command"))}
+ let mut style=p.style.clone();let mut inside=false;let mut seen=std::collections::BTreeSet::new();
+ for op in ops{match op{
+  commands::Edit::SetColorProgram{id,program,..}=>{
+   let(index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).enumerate().find(|(_,i)|i.id==*id).ok_or("Unknown grade item")?;
+   let(at,n)=span(item)?;inside|=frame>=at&&frame<at+n;if !seen.insert(id){return Err(err("Duplicate grade target"))}
+   let compiled=program.compile(n)?;if compiled.is_hdr(){return Err(err("HDR grade requires explicit HDR composition command"))}style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);
+  },
+  commands::Edit::SetTimelineColor{adjustment}=>{
+   inside=frame>=adjustment.start&&frame<adjustment.end;
+   let n=super::timeline_color::layers(&doc)?.len();let keep=style.color_layers.len().checked_sub(n).ok_or("Color stack mismatch")?;
+   style.color_layers.truncate(keep);style.color_layers.extend(super::timeline_color::layers(&proposed)?);
+  },
+  _=>return Err(err("Expected clip or sequence color edit"))
+ }}
+ if !inside{return Err(err("Choose frame inside a proposed color interval"))}style.validate()?;
  let tmp=Temp::new(&env::temp_dir())?;let a=tmp.0.join("before.ppm");let b=tmp.0.join("after.ppm");
  linear::proof::frame(&p.timeline,&p.style,frame,480,linear::budget_default(),p.original.assume_sdr,&a)?;
- let mut style=p.style.clone();style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);
  linear::proof::frame(&p.timeline,&style,frame,480,linear::budget_default(),p.original.assume_sdr,&b)?;
  let(_,_,end)=commands::render_snapshot(j)?;if end.revision!=status.revision||end.document_sha256!=status.document_sha256||fingerprint(&p.original)?!=p.input_hash{return Err(err("Grade preview dependencies changed"))}
- Ok(json!({"revision":status.revision,"document_sha256":status.document_sha256,"request_sha256":key(request)?,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"applied":false,"before_sha256":hash(&a)?,"after_sha256":hash(&b)?,"before":timeline_scopes::summarize_ppm(&a)?,"after":timeline_scopes::summarize_ppm(&b)?}))
+ let mut result=json!({"revision":status.revision,"document_sha256":status.document_sha256,"request_sha256":key(request)?,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"applied":false,"before_sha256":hash(&a)?,"after_sha256":hash(&b)?,"before":if images{timeline_scopes::summarize_visual(&a)?}else{timeline_scopes::summarize_ppm(&a)?},"after":if images{timeline_scopes::summarize_visual(&b)?}else{timeline_scopes::summarize_ppm(&b)?}});
+ if images{
+  // Encode only bounded actual proof bytes; no arbitrary paths or second rendering.
+  fn encode(path:&Path)->Result<String>{use std::fmt::Write;let bytes=fs::read(path)?;if bytes.len()>700000{return Err(err("Color proof byte limit"))}let mut out=String::with_capacity(bytes.len()*2);for b in bytes{write!(&mut out,"{b:02x}")?;}Ok(out)}
+  result["before_ppm_hex"]=json!(encode(&a)?);result["after_ppm_hex"]=json!(encode(&b)?);
+ }
+ Ok(result)
 }
 
 /// Full sequence export with the same native HDR compositor used by the proof

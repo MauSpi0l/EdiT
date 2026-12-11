@@ -27,6 +27,8 @@ pub enum Edit {
     RemoveMedia { id: String },
     SetProjectivePlacement { id:String, source_sha256:String, source_start:i64, reference_id:String, reference_sha256:String, reference_start:i64, track_id:u64, evidence_sha256:String, quad:douno_linear_render::projective_placement::TemporalQuad },
     SetTemporalMask { id:String, source_sha256:String, source_start:i64, track_id:u64, association:String, evidence_sha256:String, mask:douno_linear_render::raster_mask::TemporalMask },
+    SetTimelineColor { adjustment:super::timeline_color::Adjustment },
+    RemoveTimelineColor { id:String },
     SetColorProgram { id:String, source_sha256:String, program:douno_linear_render::color_program::Program },
     SetMotion { id:String, source_sha256:String, motion:super::timeline_effects::Motion },
     SetContourMask { id:String, source_sha256:String, loops_ppm:Vec<Vec<[u32;2]>> },
@@ -112,6 +114,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     // Reject any move that changes exact source-sample duration at fractional rates.
     // A future resampling/retime command must handle that explicitly.
     d.sequence.validate()?;
+    super::timeline_color::read(&d)?;
     for fx in d.effects.values().filter(|e|e.domain=="projective_placement_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;projective_binding(&d,&op)?;}
     if &d == document { return Err(err("No change")); }
     Ok(d)
@@ -135,7 +138,7 @@ pub(crate) fn projective_binding(d:&migration::Document,op:&Edit)->Result<()>{
 }
 fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
     match op {
-            Edit::SetSequenceRate{num,den,floor_boundaries}=>super::timebase::change(d,*num,*den,*floor_boundaries)?,
+            Edit::SetSequenceRate{num,den,floor_boundaries}=>{if !super::timeline_color::read(d)?.is_empty(){return Err(err("Remove timeline color intervals before changing sequence rate"))}super::timebase::change(d,*num,*den,*floor_boundaries)?;},
             Edit::RegisterMedia{media}=>super::media_ingestion::register(d,media)?,
             Edit::InsertAudio{id,asset,track,start_frame,frames,source_start}=>super::media_ingestion::insert_audio(d,id,asset,track,*start_frame,*frames,*source_start)?,
             Edit::RemoveAudio{id}=>super::media_ingestion::remove_audio(d,id)?,
@@ -148,6 +151,8 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256)||item.source_range.start.ticks!=*source_start||*track_id==0||douno_linear_render::tracking_adaptive_masks::association_profile(association).is_none()||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|v|v.is_ascii_hexdigit())||!mask.valid()||mask.frames.len() as i64!=item.timeline.end_exclusive.ticks-item.timeline.start.ticks{return Err(err("Invalid temporal mask, source range or evidence"))}
                 let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx&&x!=&format!("motion:{id}")&&x!=&format!("color:{id}")){return Err(err("Unsupported existing effects"))}let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"temporal_mask_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}
             }
+            Edit::SetTimelineColor{adjustment}=>super::timeline_color::set(d,adjustment)?,
+            Edit::RemoveTimelineColor{id}=>super::timeline_color::remove(d,id)?,
             Edit::SetColorProgram{id,source_sha256,program}=>{
                 let(t,i)=locate(d,id)?;if d.sequence.tracks[t].role!=Role::Video{return Err(err("Grade requires video"))}
                 let item=&mut d.sequence.tracks[t].items[i];
@@ -419,12 +424,14 @@ fn affected(a: &migration::Document, b: &migration::Document) -> Vec<String> {
         d.sequence.tracks.iter().flat_map(|t| t.items.iter().map(move |i| (i.id.as_str(),(t.id.as_str(),i)))).collect()
     }
     let old = index(a); let new = index(b);
+    let color_changed=super::timeline_color::changed(a,b);
     let video_order=|d:&migration::Document|d.sequence.tracks.iter().filter(|t|t.role==Role::Video).map(|t|t.id.clone()).collect::<Vec<_>>();
     let old_order=video_order(a);let new_order=video_order(b);
     let stack_changed=old_order.len()==new_order.len()&&old_order!=new_order&&old_order.iter().all(|id|new_order.contains(id));
     let ids: std::collections::BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
     ids.into_iter().filter(|id| {
         if old.get(id)!=new.get(id){return true}
+        if color_changed&&new.get(id).is_some_and(|(track,_)|b.sequence.tracks.iter().any(|t|t.role==Role::Video&&t.id==*track)){return true}
         if stack_changed&&new.get(id).is_some_and(|(track,_)|b.sequence.tracks.iter().any(|t|t.role==Role::Video&&t.id==*track)){return true}
         // Ownership changes matter for an intact graphic moved by Split, even when its interval is unchanged.
         if let Some((_,item))=new.get(id){if item.effects.iter().any(|fx|a.effects.get(fx)!=b.effects.get(fx)){return true}if let Source::Composition(c)=&item.source{return a.sequence.compositions.get(c)!=b.sequence.compositions.get(c)}}
