@@ -463,7 +463,7 @@ fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,im
  let mut style=p.style.clone();style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);
  linear::proof::frame(&p.timeline,&style,frame,480,linear::budget_default(),p.original.assume_sdr,&b)?;
  let(_,_,end)=commands::render_snapshot(j)?;if end.revision!=status.revision||end.document_sha256!=status.document_sha256||fingerprint(&p.original)?!=p.input_hash{return Err(err("Grade preview dependencies changed"))}
- let mut result=json!({"revision":status.revision,"document_sha256":status.document_sha256,"request_sha256":key(request)?,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"applied":false,"before_sha256":hash(&a)?,"after_sha256":hash(&b)?,"before":timeline_scopes::summarize_ppm(&a)?,"after":timeline_scopes::summarize_ppm(&b)?});
+ let mut result=json!({"revision":status.revision,"document_sha256":status.document_sha256,"request_sha256":key(request)?,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"applied":false,"before_sha256":hash(&a)?,"after_sha256":hash(&b)?,"before":if images{timeline_scopes::summarize_visual(&a)?}else{timeline_scopes::summarize_ppm(&a)?},"after":if images{timeline_scopes::summarize_visual(&b)?}else{timeline_scopes::summarize_ppm(&b)?}});
  if images{
   // Encode only bounded actual proof bytes; no arbitrary paths or second rendering.
   fn encode(path:&Path)->Result<String>{use std::fmt::Write;let bytes=fs::read(path)?;if bytes.len()>700000{return Err(err("Color proof byte limit"))}let mut out=String::with_capacity(bytes.len()*2);for b in bytes{write!(&mut out,"{b:02x}")?;}Ok(out)}
