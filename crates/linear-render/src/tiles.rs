@@ -91,3 +91,51 @@ pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style
  }}
  }Ok(())
 }
+
+/// A native GPU consumer takes already transformed premultiplied FP32 tiles.
+/// No frame readback or packing occurs in the compositor on this route.
+pub trait HdrSurfaceSink{
+ fn begin_tile(&mut self,r:Region)->Result<()>;
+ fn layer(&mut self,pixels:&[crate::compositor::Pixel])->Result<()>;
+ fn end_tile(&mut self)->Result<()>;
+}
+pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,hlg:&[bool],workspace:&mut HdrWorkspace,sink:&mut dyn HdrSurfaceSink,cancel:&dyn Fn()->bool)->Result<()>{
+ if hlg.len()!=inputs.len(){return Err("HDR source identity mismatch".into())}
+ let source=&mut workspace.canvas;let motion=style.motion.prepare(frame);
+ for r in regions(w,h,t,0){
+  if cancel(){return Err("HDR surface cancelled".into())}
+  sink.begin_tile(r)?;
+  for (pos,i) in inputs.iter().enumerate(){
+   if cancel(){return Err("HDR surface cancelled".into())}
+   source.reset_region(w,h,r.ox,r.oy,r.tw,r.th);source.pixels.fill(Default::default());
+   if hlg[pos]{source.layer_group_transform(image(i),i.layer,i.local_frame,i.group,crate::hdr_pipeline::hlg_display)}else{source.layer_group(image(i),i.layer,i.local_frame,i.group)}
+   if source.pixels.iter().any(|p|p.a>0.){sink.layer(&source.pixels)?;}
+  }
+  if motion.intersects(r.ox,r.oy,r.tw,r.th,w,h){
+   source.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
+   for y in 0..r.h{for x in 0..r.w{let q=motion.pixel(r.x+x,r.y+y,w,h,[0.;4]);source.pixels[y*r.tw+x]=crate::compositor::Pixel{rgb:crate::hdr_pipeline::graphic([q[0],q[1],q[2]],cfg.white_nits),a:q[3]};}}
+   if source.pixels.iter().any(|p|p.a>0.){sink.layer(&source.pixels)?;}
+  }
+  sink.end_tile()?;
+ }Ok(())
+}
+#[cfg(test)]mod surface_tests{
+ use super::*;use crate::compositor::{Pixel,Blend};
+ struct Reference{w:usize,out:Vec<u8>,r:Option<Region>,p:Vec<Pixel>}
+ impl HdrSurfaceSink for Reference{
+  fn begin_tile(&mut self,r:Region)->Result<()>{self.r=Some(r);self.p.resize(r.w*r.h,Pixel::default());self.p.fill(Pixel{rgb:[0.;3],a:1.});Ok(())}
+  fn layer(&mut self,p:&[Pixel])->Result<()>{for(a,b)in p.iter().zip(&mut self.p){*b=a.over(*b,Blend::Normal)}Ok(())}
+  fn end_tile(&mut self)->Result<()>{let r=self.r.take().unwrap();for y in 0..r.h{for x in 0..r.w{let i=((r.y+y)*self.w+r.x+x)*4;self.out[i..i+4].copy_from_slice(&crate::hdr_pipeline::pq10_word(self.p[y*r.w+x].rgb,&Default::default()).to_le_bytes());}}Ok(())}
+ }
+ #[test]fn resident_sink_matches_packed_edges_and_motion(){
+  let(w,h,t)=(97,69,32);let cfg=crate::hdr_delivery::Settings::default();
+  let style:Style=serde_json::from_str(include_str!("../../../examples/motion-style.json")).unwrap();
+  let raw=vec![255u8;w*h*8];let tab=crate::hdr_pipeline::tables(&cfg).0;let layer=Layer{opacity:0.5,..Default::default()};
+  let input=Input{image:Image{raw:&raw,width:w,height:h,transfer:&tab},layer:&layer,local_frame:0,group:&[]};
+  let mut ws=HdrWorkspace::new(w,h,t,false).unwrap();let mut reference=Reference{w,out:vec![0;w*h*4],r:None,p:vec![]};let mut packed=vec![];
+  stream_hdr_surface(w,h,t,&[input],&style,18,&cfg,&[false],&mut ws,&mut reference,&||false).unwrap();
+  let input=Input{image:Image{raw:&raw,width:w,height:h,transfer:&tab},layer:&layer,local_frame:0,group:&[]};
+  render_hdr_bands(w,h,t,&[input],&style,18,&cfg,false,false,true,&[],None,&[false],&mut Backend::cpu(),&mut ws,&mut packed,&||false).unwrap();
+  assert_eq!(reference.out,packed);
+ }
+}
