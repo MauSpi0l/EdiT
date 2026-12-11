@@ -10,6 +10,7 @@ const CSS:&str=include_str!("../../../frontend/luma/studio/native-session/style.
 const STUDIO_CSS:&str=include_str!("../../../frontend/luma/studio/src/studio.css");
 const HEAD_LIMIT:usize=8192;
 const BODY_LIMIT:usize=65536;
+const SPATIAL_BODY_LIMIT:usize=2*1024*1024+65536;
 const CHUNK_LIMIT:usize=1024*1024;
 #[derive(Deserialize)]
 #[serde(tag="method",rename_all="snake_case",deny_unknown_fields)]
@@ -34,7 +35,7 @@ pub(super) fn read_http_bounded(r:&mut impl BufRead,body_cap:Option<usize>)->Res
  }
  if headers.contains_key("transfer-encoding")||headers.contains_key("expect"){return Err(err("Unsupported request framing"))}
  let len=match headers.get("content-length"){Some(v) if !v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit())=>v.parse::<usize>()?,Some(_)=>return Err(err("Invalid content length")),None=>0};
- let limit=body_cap.unwrap_or_else(||if method=="POST"&&path=="/import-chunk"{CHUNK_LIMIT}else{BODY_LIMIT});
+ let limit=body_cap.unwrap_or_else(||if method=="POST"&&path=="/import-chunk"{CHUNK_LIMIT}else if method=="POST"&&path=="/spatial-rpc"{SPATIAL_BODY_LIMIT}else{BODY_LIMIT});
  if len>limit||(method=="GET"&&len!=0)||(method=="POST"&&!headers.contains_key("content-length")){return Err(err("Body limit/framing"))}
  let mut body=vec![0;len];r.read_exact(&mut body)?;Ok(Http{method,path,headers,body})
 }
@@ -181,8 +182,8 @@ fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_p
   let result=(||->Result<Value>{let id=h.headers.get("x-edit-upload").ok_or("Missing upload ID")?;let offset=h.headers.get("x-edit-offset").ok_or("Missing offset")?.parse::<u64>()?;files.chunk(id,offset,&h.body)})();
   match result{Ok(v)=>reply(s,"200 OK","application/json",&serde_json::to_vec(&v)?)?,Err(e)=>reply(s,"409 Conflict","application/json",&serde_json::to_vec(&json!({"error":e.to_string()}))?)?}return Ok(false)
  }
- if h.path!="/rpc"||h.headers.get("content-type").map(String::as_str)!=Some("application/json"){reply(s,"403 Forbidden","text/plain",b"RPC framing rejected")?;return Ok(false)}
- match serde_json::from_slice::<Rpc>(&h.body).map_err(|e|->Box<dyn std::error::Error+Send+Sync>{Box::new(e)}).and_then(|req|dispatch(j,req,batch,audio,agent,files,hdr,transport)){
+ if !matches!(h.path.as_str(),"/rpc"|"/spatial-rpc")||h.headers.get("content-type").map(String::as_str)!=Some("application/json"){reply(s,"403 Forbidden","text/plain",b"RPC framing rejected")?;return Ok(false)}
+ match serde_json::from_slice::<Rpc>(&h.body).map_err(|e|->Box<dyn std::error::Error+Send+Sync>{Box::new(e)}).and_then(|req|{if h.path=="/spatial-rpc"&&!matches!(&req,Rpc::SpatialSelect{..}|Rpc::SpatialImport{..}|Rpc::SpatialImportTrack{..}){return Err(err("Spatial RPC route restricted"))}dispatch(j,req,batch,audio,agent,files,hdr,transport)}){
  Ok((body,mime,close))=>{reply(s,"200 OK",mime,&body)?;Ok(close)},
  Err(e)=>{let mut msg=e.to_string();if msg.len()>8192{msg=msg.chars().take(2000).collect()}reply(s,"409 Conflict","application/json",&serde_json::to_vec(&json!({"error":msg}))?)?;Ok(false)}
  }
@@ -215,4 +216,12 @@ pub fn launch(journal:&Path)->Result<()>{launch_mode(journal,None)}
  use super::*;use std::io::Cursor;
  #[test]fn strict_http_framing(){let h=read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:123\r\nContent-Length: 2\r\n\r\n{}")).unwrap();assert_eq!(h.body,b"{}");assert!(read_http(&mut Cursor::new(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nContent-Length: 65537\r\n\r\n")).is_err());assert!(read_http(&mut Cursor::new(b"POST /rpc HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}")).is_err());}
  #[test]fn token_and_rpc_are_restricted(){assert!(token_ok("abcd",Some(&"abcd".into())));assert!(!token_ok("abcd",Some(&"abce".into())));assert!(serde_json::from_str::<Rpc>(r#"{"method":"view","path":"C:/secret"}"#).is_err());assert!(serde_json::from_str::<Rpc>(r#"{"method":"shell"}"#).is_err());assert!(serde_json::from_str::<Rpc>(r#"{"method":"close","extra":true}"#).is_err());assert!(serde_json::from_str::<Rpc>(r#"{"method":"view"}"#).is_ok());assert!(serde_json::from_str::<Rpc>(r#"{"method":"close"}"#).is_ok());assert!(serde_json::from_str::<Rpc>(r#"{"method":"proof","revision":0,"document_sha256":"x","frame":1,"path":"other"}"#).is_err());}
+}
+
+#[cfg(test)]mod spatial_framing_tests{use super::*;use std::io::Cursor;
+ #[test]fn spatial_upload_budget_does_not_expand_regular_rpc(){
+  let body=vec![b' ';BODY_LIMIT+1];let request=|path:&str|{let mut p=format!("POST {path} HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n",body.len()).into_bytes();p.extend(&body);p};
+  assert!(read_http(&mut Cursor::new(request("/rpc"))).is_err());
+  assert_eq!(read_http(&mut Cursor::new(request("/spatial-rpc"))).unwrap().body.len(),BODY_LIMIT+1);
+ }
 }
