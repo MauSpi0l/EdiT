@@ -15,6 +15,9 @@ const MAX_REQUEST: u64 = 64 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    RegisterMedia { media: super::media_ingestion::Record },
+    InsertAudio { id:String, asset:String, track:String, start_frame:i64, frames:i64, source_start:i64 },
+    RemoveAudio { id:String },
     AddVideoTrack { id: String },
     AddDialogueTrack { id: String },
     ReorderVideoTrack { id: String, position: usize },
@@ -130,6 +133,9 @@ pub(crate) fn projective_binding(d:&migration::Document,op:&Edit)->Result<()>{
 }
 fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
     match op {
+            Edit::RegisterMedia{media}=>super::media_ingestion::register(d,media)?,
+            Edit::InsertAudio{id,asset,track,start_frame,frames,source_start}=>super::media_ingestion::insert_audio(d,id,asset,track,*start_frame,*frames,*source_start)?,
+            Edit::RemoveAudio{id}=>super::media_ingestion::remove_audio(d,id)?,
             Edit::SetProjectivePlacement{id,..}=>{
                 projective_binding(d,op)?;let(t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];if item.locked{return Err(err("Locked overlay"))}
                 let fx=format!("projective:{id}");let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"projective_placement_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}
@@ -201,6 +207,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::InsertMedia { id,asset,video_track,dialogue_track,start_frame,frames,source_start } => {
                 advanced_rate(d)?;
                 if !valid_id(id)||id.len()>100||*frames<=0||*start_frame<0||*source_start<0||source_start%1600!=0{return Err(err("Invalid media insertion"))}
+                if super::media_ingestion::is_audio(d,asset)?{return Err(err("Audio-only asset requires InsertAudio"))}
                 let a=d.sequence.assets.get(asset).ok_or("Asset not in verified library")?;
                 let end=start_frame.checked_add(*frames).ok_or("Timeline overflow")?;
                 let duration=frames.checked_mul(1600).ok_or("Source span overflow")?;
@@ -536,6 +543,9 @@ pub fn commit(dir:&Path, request:Request)->Result<Receipt>{
     let mut s=replay(dir)?;
     let (receipt,fresh)=propose(&mut s,&request)?;
     if fresh {
+        // Structural replay is pure; newly published asset references must be verified against actual files.
+        let before=replay(dir)?.current.doc;
+        super::media_ingestion::verify_new(&before,&s.current.doc)?;
         let event=Event { event_sha256:key(&(&request,&receipt))?, request, receipt:receipt.clone() };
         bounded_write(&dir.join(format!("event-{:06}.json",receipt.revision)),&event,MAX_RECORD)?;
     }
@@ -549,6 +559,7 @@ pub fn snapshot(dir:&Path,out:&Path)->Result<Status>{
     let s=replay(&dir)?;
     // Recheck original dependencies before exporting an authored snapshot.
     migration::verified(&serde_json::to_string(&s.baseline)?, &base)?;
+    super::media_ingestion::verify_all(&s.current.doc)?;
     save_new(out,&s.current.doc)?;
     s.status()
 }
@@ -562,11 +573,15 @@ pub(crate) fn render_snapshot(dir: &Path) -> Result<(migration::Document, super:
     let dir = fs::canonicalize(dir)?;
     let _lock = WriterLock::acquire(&dir)?;
     let state = replay(&dir)?;
-    let (verified, original) = migration::verified(&serde_json::to_string(&state.baseline)?, parent(&dir))?;
+    let (verified, mut original) = migration::verified(&serde_json::to_string(&state.baseline)?, parent(&dir))?;
     // verified() independently reconstructs baseline and fingerprints all original dependencies.
     if verified.dependencies_sha256!=state.current.doc.dependencies_sha256{return Err(err("Edited journal dependency identity differs from verified baseline"))}
     let status = state.status()?;
-    Ok((state.current.doc, original, status))
+    let mut doc=state.current.doc;
+    // Render-only projection: immutable journal hash remains status.document_sha256.
+    // Include newly imported source identities in the same existing fingerprint contract.
+    if super::media_ingestion::extend_project(&doc,&mut original)?{doc.dependencies_sha256=super::fingerprint(&original)?;}
+    Ok((doc, original, status))
 }
 
 /// Read-only projection of the hash-verified journal. Media is verified separately by render preparation.
