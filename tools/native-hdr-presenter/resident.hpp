@@ -6,7 +6,7 @@
 #include <chrono>
 #include <memory>
 static const char* resident_hlsl=R"HLSL(
-cbuffer Tile : register(b0) { uint tw, th, ox, oy; uint op; float knee, peak, pad; };
+cbuffer Tile : register(b0) { uint tw, th, ox, oy; uint op; float knee, peak, pad; float4 solid; };
 StructuredBuffer<float4> layer : register(t0);
 RWStructuredBuffer<float4> accum : register(u0);
 [numthreads(64,1,1)]
@@ -14,7 +14,7 @@ void cs(uint3 id:SV_DispatchThreadID) {
  uint i=id.x;
  if(i>=tw*th)return;
  if(op==0){accum[i]=float4(0,0,0,1);return;}
- float4 s=layer[i], d=accum[i];
+ float4 s=op==2?solid:layer[i], d=accum[i];
  if(s.a>0)accum[i]=s+d*(1-s.a);
 }
 StructuredBuffer<float4> light : register(t1);
@@ -38,8 +38,8 @@ float4 ps(float4 pos:SV_Position):SV_Target {
 }
 )HLSL";
 class ResidentGpu {
- struct Params { UINT w,h,x,y,op; float knee,peak,pad; };
- static_assert(sizeof(Params)==32,"constant buffer");
+ struct Params { UINT w,h,x,y,op; float knee,peak,pad; float solid[4]; };
+ static_assert(sizeof(Params)==48,"constant buffer");
  struct Slot { ComPtr<ID3D11Texture2D> tex; ComPtr<ID3D11RenderTargetView> rtv; uint64_t frame=0; bool valid=false; };
  ID3D11Device* dev; ID3D11DeviceContext* ctx; UINT w,h,cap;
  std::vector<Slot> slots;
@@ -84,7 +84,7 @@ public:
   check(dev->CreatePixelShader(z->GetBufferPointer(),z->GetBufferSize(),nullptr,&ps),"resident PS");
   buffer(src,cap*16,D3D11_BIND_SHADER_RESOURCE,true);
   buffer(acc,cap*16,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS,true);
-  buffer(params,32,D3D11_BIND_CONSTANT_BUFFER,false);
+  buffer(params,sizeof(Params),D3D11_BIND_CONSTANT_BUFFER,false);
   D3D11_SHADER_RESOURCE_VIEW_DESC sd{};sd.Format=DXGI_FORMAT_UNKNOWN;sd.ViewDimension=D3D11_SRV_DIMENSION_BUFFER;sd.Buffer.NumElements=cap;
   check(dev->CreateShaderResourceView(src.Get(),&sd,&srcView),"resident layer SRV");
   check(dev->CreateShaderResourceView(acc.Get(),&sd,&accView),"resident accumulator SRV");
@@ -108,6 +108,7 @@ public:
   require(tile&&bytes==layer_bytes()&&layers<256,"resident layer size/count");
   D3D11_BOX box{0,0,0,bytes,1,1};ctx->UpdateSubresource(src.Get(),0,&box,pixels,0,0);dispatch(1);++layers;
  }
+ void solid(const float* rgba){require(tile&&layers<256,"resident uniform layer count");for(UINT i=0;i<4;i++){require(std::isfinite(rgba[i]),"resident nonfinite solid");p.solid[i]=rgba[i];}dispatch(2);++layers;}
  void end_tile(){
   require(tile,"resident tile absent");
   ID3D11RenderTargetView* target=slots[slot].rtv.Get();ctx->OMSetRenderTargets(1,&target,nullptr);ctx->OMSetBlendState(nullptr,nullptr,0xffffffff);
@@ -137,7 +138,7 @@ static int resident_self_test(){
  for(UINT y=0;y<3;y+=2)for(UINT x=0;x<5;x+=3){
   UINT tw=std::min(3u,5-x),th=std::min(2u,3-y);
   gpu.begin_tile(x,y,tw,th);std::vector<std::array<float,4>> a(tw*th,{.08f,.08f,.08f,1.f}),b(tw*th,{.01f,.01f,.01f,.5f});
-  gpu.layer(a.data(),UINT(a.size()*16));gpu.layer(b.data(),UINT(b.size()*16));gpu.end_tile();
+  gpu.layer(a.data(),UINT(a.size()*16));gpu.solid(b.front().data());gpu.end_tile();
  }
  gpu.finish();D3D11_TEXTURE2D_DESC d{};gpu.texture(0,17)->GetDesc(&d);d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
  ComPtr<ID3D11Texture2D> read;check(dev->CreateTexture2D(&d,nullptr,&read),"WARP readback");
@@ -146,6 +147,15 @@ static int resident_self_test(){
  for(UINT y=0;y<3;y++)for(UINT x=0;x<5;x++){uint32_t v;std::memcpy(&v,static_cast<unsigned char*>(m.pData)+y*m.RowPitch+x*4,4);ok=ok&&(v>>30)==3;for(UINT i=0;i<3;i++){unsigned a=(v>>(i*10))&1023;delta=std::max(delta,a>want?a-want:want-a);}}
  ctx->Unmap(read.Get(),0);require(ok&&delta<=1,"WARP PQ parity");
  gpu.begin(1,19);gpu.begin_tile(0,0,5,3);gpu.end_tile();gpu.finish();require(gpu.texture(0,17)!=gpu.texture(1,19),"resident slot alias");
+ ctx->CopyResource(read.Get(),gpu.texture(1,19));check(ctx->Map(read.Get(),0,D3D11_MAP_READ,0,&m),"WARP black map");
+ for(UINT y=0;y<3;y++)for(UINT x=0;x<5;x++){uint32_t v;std::memcpy(&v,static_cast<unsigned char*>(m.pData)+y*m.RowPitch+x*4,4);ok=ok&&v==0xc0000000u;}
+ ctx->Unmap(read.Get(),0);require(ok,"WARP black tile parity");
+ gpu.begin(0,21);gpu.begin_tile(0,0,5,3);const float saturated[]={.20f,.04f,.001f,1};gpu.solid(saturated);gpu.end_tile();gpu.finish();
+ ctx->CopyResource(read.Get(),gpu.texture(0,21));check(ctx->Map(read.Get(),0,D3D11_MAP_READ,0,&m),"WARP saturated map");
+ const double ns[]={double(saturated[0])*10000.,double(saturated[1])*10000.,double(saturated[2])*10000.};const double lum=.2627*ns[0]+.678*ns[1]+.0593*ns[2],d2=lum-400.,scale=std::min((400.+600.*d2/(600.+d2))/lum,1000./ns[0]);
+ for(UINT y=0;y<3;y++)for(UINT x=0;x<5;x++){uint32_t v;std::memcpy(&v,static_cast<unsigned char*>(m.pData)+y*m.RowPitch+x*4,4);for(UINT i=0;i<3;i++){unsigned a=(v>>(i*10))&1023,want2=cpu_pq(ns[i]*scale);delta=std::max(delta,a>want2?a-want2:want2-a);}}
+ ctx->Unmap(read.Get(),0);require(delta<=1,"WARP saturated parity");
+ bool evicted=false;try{gpu.texture(0,17);}catch(...){evicted=true;}require(evicted,"evicted identity accepted");
  bool stale=false;try{gpu.texture(0,19);}catch(...){stale=true;}require(stale,"stale frame accepted");
  std::printf("{\"scope\":\"WARP software only\",\"max_pq10_code_delta\":%u,\"resident_slots\":2}\n",delta);return 0;
 }
