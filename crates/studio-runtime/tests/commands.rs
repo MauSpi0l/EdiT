@@ -5,12 +5,14 @@ const BLUE:&str="v:bfecacfbe2360231c1f4ce0f";
 struct Fixture(PathBuf);
 impl Drop for Fixture {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 impl Fixture {
-    fn new()->Self {
+    fn new()->Self {Self::new_mode(false)}
+    fn new_mode(assume_sdr:bool)->Self {
         static N:AtomicUsize=AtomicUsize::new(0);
         let p=std::env::temp_dir().join(format!("studio-pr004-{}-{}",std::process::id(),N.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&p).unwrap();
         let demo=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
         for f in ["red.mp4","blue.mp4","green.mp4","music.wav","production.studio.json"] {fs::copy(demo.join(f),p.join(f)).unwrap();}
+        if assume_sdr {let file=p.join("production.studio.json");let mut doc:serde_json::Value=serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();doc["assume_sdr"]=serde_json::json!(true);fs::write(file,serde_json::to_vec(&doc).unwrap()).unwrap();}
         migration::migrate(&p.join("production.studio.json"),&p.join("v2.json")).unwrap();
         commands::init(&p.join("v2.json"),&p.join("journal")).unwrap();
         Self(p)
@@ -201,4 +203,74 @@ fn raster_and_contours_render_and_undo(){
  for (a,b) in before["frames"].as_array().unwrap().iter().zip(after["frames"].as_array().unwrap()){
  assert_eq!(a["audio"],b["audio"]);assert_eq!(a["source_video"],b["source_video"]);assert_eq!(a["spatial_inputs"],b["spatial_inputs"]);assert_ne!(a["visual"],b["visual"]);}
  f.request(1,"undo-motion",Action::Undo).unwrap();let undo=douno_studio::timeline_plan::plan(&f.journal(),0,12).unwrap();assert_eq!(before["frames"],undo["frames"]);assert_eq!(before["document_sha256"],undo["document_sha256"]);
+}
+
+#[test] fn multitrack_insert_route_reorder_remove_undo(){
+ use douno_core::project_v2::{Role,Source};
+ let f=Fixture::new();let initial=f.status();
+ let path=f.0.join("original.json");commands::snapshot(&f.journal(),&path).unwrap();
+ let doc:migration::Document=serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+ let red=doc.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==RED).unwrap();
+ let Source::Media(asset)=&red.source else{panic!("media")};
+ let source_start=red.source_range.start.ticks;
+ let r=f.request(0,"multi",Action::Edit{ops:vec![
+  Edit::AddVideoTrack{id:"V2".into()},Edit::AddDialogueTrack{id:"A3".into()},
+  Edit::InsertMedia{id:"overlay".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:Some("A3".into()),start_frame:10,frames:15,source_start}
+ ]}).unwrap();
+ let read=|name:&str|{let p=f.0.join(name);commands::snapshot(&f.journal(),&p).unwrap();serde_json::from_slice::<migration::Document>(&fs::read(p).unwrap()).unwrap()};
+ let d=read("inserted.json");assert_eq!(d.sequence.tracks.iter().filter(|t|t.role==Role::Video).count(),2);
+ assert_eq!(d.sequence.tracks.iter().find(|t|t.id=="A3").unwrap().items[0].id,"a:overlay");
+ assert_eq!(d.sequence.tracks.iter().find(|t|t.id=="V2").unwrap().items[0].timeline.start.ticks,10);
+ assert!(f.request(1,"collision",Action::Edit{ops:vec![Edit::MoveDialogueTrack{video_id:"overlay".into(),track:"A1".into()}]}).is_err());
+ assert_eq!(f.status().document_sha256,r.document_sha256);
+ f.request(1,"reorder",Action::Edit{ops:vec![Edit::ReorderVideoTrack{id:"V2".into(),position:0}]}).unwrap();
+ let d=read("reordered.json");assert_eq!(d.sequence.tracks.iter().filter(|t|t.role==Role::Video).next().unwrap().id,"V2");
+ f.request(2,"remove",Action::Edit{ops:vec![Edit::RemoveMedia{id:"overlay".into()}]}).unwrap();
+ let d=read("removed.json");assert!(d.sequence.tracks.iter().flat_map(|t|&t.items).all(|i|i.id!="overlay"&&i.id!="a:overlay"));
+ for rev in 3..6{f.request(rev,&format!("undo-{rev}"),Action::Undo).unwrap();}
+ assert_eq!(f.status().document_sha256,initial.document_sha256);
+}
+
+#[test] fn multitrack_visual_and_audio_proof(){
+ use douno_core::project_v2::Source;
+ use douno_studio::{sequence,sequence_audio,Runner};
+ let f=Fixture::new_mode(true);let j=f.journal();let source=f.0.join("original-proof.json");commands::snapshot(&j,&source).unwrap();
+ let doc:migration::Document=serde_json::from_slice(&fs::read(source).unwrap()).unwrap();
+ let blue=doc.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==BLUE).unwrap();
+ let Source::Media(asset)=&blue.source else{panic!("media")};
+ let before=f.0.join("before.ppm");sequence::proof(&j,20,96,&before,&Runner::default()).unwrap();
+ f.request(0,"insert-blue",Action::Edit{ops:vec![
+  Edit::AddVideoTrack{id:"V2".into()},Edit::AddDialogueTrack{id:"A3".into()},
+  Edit::InsertMedia{id:"overlay-blue".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:Some("A3".into()),start_frame:10,frames:30,source_start:blue.source_range.start.ticks}
+ ]}).unwrap();
+ let top=f.0.join("top.ppm");sequence::proof(&j,20,96,&top,&Runner::default()).unwrap();
+ assert_ne!(fs::read(&before).unwrap(),fs::read(&top).unwrap(),"top layer must change rendered pixels");
+ f.request(1,"lower",Action::Edit{ops:vec![Edit::ReorderVideoTrack{id:"V2".into(),position:0}]}).unwrap();
+ let lower=f.0.join("lower.ppm");sequence::proof(&j,20,96,&lower,&Runner::default()).unwrap();
+ assert_eq!(fs::read(&before).unwrap(),fs::read(&lower).unwrap(),"lower layer covered by original opaque clip");
+ let cache=f.0.join("mix-cache");fs::create_dir(&cache).unwrap();
+ let mut mix=sequence_audio::Mix::default();mix.raw_dialogue=true;
+ mix.tracks.insert("A3".into(),sequence_audio::TrackMix{solo:true,..Default::default()});
+ let pcm=f.0.join("solo.raw");sequence_audio::render(&j,&pcm,&cache,16000,16000,&mix,&Runner::default(),128).unwrap();
+ let bytes=fs::read(pcm).unwrap();assert_eq!(bytes.len(),16000*8);
+ assert!(bytes.chunks_exact(4).any(|b|f32::from_le_bytes(b.try_into().unwrap()).abs()>0.001),"routed audio must be audible");
+ let out=f.0.join("multi.mp4");let blocks=f.0.join("blocks");
+ fs::create_dir_all(&blocks).unwrap();
+ assert!(sequence::render(&j,&out,&cache,&Runner::default(),128).is_err(),"legacy path must not overwrite overlapping audio");
+ let result=sequence::render_mixed(&j,&out,&cache,&Runner::default(),128,&mix,&blocks,32).unwrap();
+ assert_eq!(result["video_tracks"],2);assert_eq!(result["dialogue_tracks"],2);
+ assert_eq!(result["samples_per_channel"],360*1600);assert!(out.is_file());
+}
+
+#[test]fn verified_insertion_extends_sequence_and_music_atomically(){
+ use douno_core::project_v2::{Role,Source};
+ let f=Fixture::new();let before=commands::view(&f.journal()).unwrap();let seq=&before.document.sequence;
+ let clip=seq.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==RED).unwrap();
+ let Source::Media(asset)=&clip.source else{panic!("media")};
+ let old=seq.frames;let at=old+3;
+ f.request(0,"extend",Action::Edit{ops:vec![Edit::InsertMedia{id:"tail".into(),asset:asset.clone(),video_track:"V1".into(),dialogue_track:None,start_frame:at,frames:12,source_start:0}]}).unwrap();
+ let after=commands::view(&f.journal()).unwrap();let s=&after.document.sequence;
+ assert_eq!((s.frames,s.samples),(old+15,(old+15)*1600));
+ assert!(s.tracks.iter().filter(|t|t.role==Role::Music).flat_map(|t|&t.items).all(|i|i.timeline.end_exclusive.ticks==old+15&&i.source_range.end_exclusive.ticks==(old+15)*1600));
+ f.request(1,"undo-extension",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,before.document);
 }

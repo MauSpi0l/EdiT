@@ -1,16 +1,18 @@
 //! Explicit local media preflight, not a claim of full timeline support.
 use douno_core::Result;
 use serde::{Serialize,Deserialize};
-use std::{path::Path,process::Command};
-const FORMATS:&str="mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mxf,mpegts,mpeg,mpegvideo,ogg,wav,flac,mp3,aac,ac3,eac3,aiff,asf,flv,rm,au,caf,ape,wv,amr,dsf,dff,yuv4mpegpipe,image2,image2pipe,png_pipe,jpeg_pipe,bmp_pipe,tiff_pipe,webp_pipe,exr_pipe,gif,apng,dpx_pipe,hevc,h264,av1,ivf";
+use std::{path::Path,process::Command,io::Read};
+use sha2::{Digest,Sha256};
+fn cancellable_hash(path:&Path,cancel:&dyn Fn()->bool)->Result<String>{let mut f=std::fs::File::open(path)?;let mut h=Sha256::new();let mut b=vec![0u8;1024*1024];loop{if cancel(){return Err("media hash cancelled".into())}let n=f.read(&mut b)?;if n==0{break}h.update(&b[..n]);}Ok(format!("{:x}",h.finalize()))}
+pub const LOCAL_FORMATS:&str="mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mxf,mpegts,mpeg,mpegvideo,ogg,wav,flac,mp3,aac,ac3,eac3,aiff,asf,flv,rm,au,caf,ape,wv,amr,dsf,dff,yuv4mpegpipe,image2,image2pipe,png_pipe,jpeg_pipe,bmp_pipe,tiff_pipe,webp_pipe,exr_pipe,gif,apng,dpx_pipe,hevc,h264,av1,ivf,m4v,h263,vc1,dv,dirac,dnxhd,mjpeg,mj2,jpeg2000,j2k_pipe,apng,ico,psd_pipe,targa_pipe,ppm_pipe,pgm_pipe,pbm_pipe,pam_pipe,sgirle,sgi_pipe,pictor_pipe,matroska,asf_o,nut,roq,film_cpk,smk,bink,vmd,thp,amv,flac,tta,shorten,mlp,truehd,dts";
 #[derive(Debug,Serialize,Deserialize)]pub struct StreamProof{pub index:u64,pub kind:String,pub codec:String,pub decoded_bytes:usize,pub status:String,pub reason:Option<String>}
 #[derive(Debug,Serialize,Deserialize)]pub struct Receipt{pub source_sha256:String,pub container:String,pub provider:String,pub streams:Vec<StreamProof>,pub disposition:String}
-fn options(cmd:&mut Command)->&mut Command{cmd.args(["-v","error","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS])}
+fn options(cmd:&mut Command)->&mut Command{cmd.args(["-v","error","-protocol_whitelist","file,pipe","-format_whitelist",LOCAL_FORMATS])}
 pub fn inspect(path:&Path,cancel:&dyn Fn()->bool)->Result<Receipt>{
  let path=path.canonicalize()?;let meta=std::fs::metadata(&path)?;
- if !meta.is_file()||meta.len()==0||meta.len()>8*1024*1024*1024{return Err("source outside file budget".into())}
+ if !meta.is_file()||meta.len()==0{return Err("source outside file budget".into())}
  if cancel(){return Err("media probe cancelled".into())}
- let sha=crate::hash(&path)?;
+ let sha=cancellable_hash(&path,cancel)?;
  let mut probe=Command::new(std::env::var_os("DOUNO_FFPROBE").unwrap_or_else(||"ffprobe".into()));
  let (raw,_)=crate::craft_channel::run_bounded(options(&mut probe).args(["-show_streams","-show_format","-of","json"]).arg(&path),2*1024*1024,cancel)?;
  let json:serde_json::Value=serde_json::from_slice(&raw)?;
@@ -41,7 +43,7 @@ pub fn inspect(path:&Path,cancel:&dyn Fn()->bool)->Result<Receipt>{
   };
   streams.push(StreamProof{index,kind,codec,decoded_bytes,status:status.into(),reason});
  }
- if cancel()||crate::hash(&path)?!=sha{return Err("source changed during format preflight".into())}
+ if cancel()||cancellable_hash(&path,cancel)?!=sha{return Err("source changed during format preflight".into())}
  let disposition=if av==0||good!=av{"unsupported_or_partial"}else if !direct_video{"explicit_conform_required"}else{"decoded_sample_only"};
  Ok(Receipt{source_sha256:sha,container,provider:"ffmpeg_preflight".into(),streams,disposition:disposition.into()})
 }
