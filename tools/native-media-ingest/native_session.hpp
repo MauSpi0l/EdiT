@@ -14,6 +14,9 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <mutex>
+#include <atomic>
+#include <thread>
 struct SeekFailure{};
 struct CapabilityUnavailable{const char* stage;};
 static std::wstring local_mp4(const wchar_t* arg){
@@ -88,10 +91,58 @@ static bool pts_match(LONGLONG actual,LONGLONG expected){
  return actual==expected||(expected>0&&actual==expected-1)||(expected<(std::numeric_limits<LONGLONG>::max)()&&actual==expected+1);
 }
 
+// One outstanding read per Source Reader. The callback owns only its result,
+// not the presenter or GPU context. All texture validation remains on the owner.
+class NativeReadCallback final:public IMFSourceReaderCallback{
+ std::atomic<ULONG> refs{1};std::mutex lock;HANDLE event=nullptr;
+ bool armed=false,ready=false;HRESULT status=E_UNEXPECTED;
+ DWORD stream=0,flags=0;LONGLONG pts=0;ComPtr<IMFSample> sample;
+public:
+ NativeReadCallback(){event=CreateEventW(nullptr,TRUE,FALSE,nullptr);require(event!=nullptr,"native async event");}
+ ~NativeReadCallback(){CloseHandle(event);}
+ STDMETHODIMP QueryInterface(REFIID iid,void** p)override{
+  if(!p)return E_POINTER;*p=nullptr;if(iid!=IID_IUnknown&&iid!=__uuidof(IMFSourceReaderCallback))return E_NOINTERFACE;
+  *p=static_cast<IMFSourceReaderCallback*>(this);AddRef();return S_OK;
+ }
+ STDMETHODIMP_(ULONG) AddRef()override{return ++refs;}
+ STDMETHODIMP_(ULONG) Release()override{auto n=--refs;if(!n)delete this;return n;}
+ STDMETHODIMP OnReadSample(HRESULT hr,DWORD st,DWORD fl,LONGLONG t,IMFSample* value)override{
+  std::lock_guard<std::mutex> guard(lock);
+  if(!armed||ready){status=E_UNEXPECTED;ready=true;SetEvent(event);return S_OK;}
+  status=hr;stream=st;flags=fl;pts=t;sample=value;ready=true;SetEvent(event);return S_OK;
+ }
+ STDMETHODIMP OnEvent(DWORD,IMFMediaEvent*)override{return S_OK;}
+ STDMETHODIMP OnFlush(DWORD)override{return S_OK;}
+ void arm(){
+  std::lock_guard<std::mutex> guard(lock);require(!armed&&!ready,"native read already pending");
+  require(ResetEvent(event)!=0,"native async reset");armed=true;status=E_UNEXPECTED;
+ }
+ bool pending(){std::lock_guard<std::mutex> guard(lock);return armed;}
+ void take(DWORD& st,DWORD& fl,LONGLONG& t,ComPtr<IMFSample>& value){
+  require(WaitForSingleObject(event,10000)==WAIT_OBJECT_0,"native async read deadline");
+  HRESULT hr;{
+   std::lock_guard<std::mutex> guard(lock);require(armed&&ready,"native async completion absent");
+   hr=status;st=stream;fl=flags;t=pts;value=std::move(sample);armed=false;ready=false;
+  }ck(hr,"async ReadSample");
+ }
+};
+static void native_callback_self_test(){
+ ComPtr<NativeReadCallback> a,b;a.Attach(new NativeReadCallback());b.Attach(new NativeReadCallback());
+ a->arm();b->arm();bool rejected=false;try{a->arm();}catch(...){rejected=true;}require(rejected,"duplicate async request");
+ std::thread worker([a,b]{b->OnReadSample(S_OK,9,0,20,nullptr);a->OnReadSample(S_OK,7,0,10,nullptr);});worker.join();
+ DWORD stream=0,flags=0;LONGLONG pts=0;ComPtr<IMFSample> sample;
+ a->take(stream,flags,pts,sample);require(stream==7&&pts==10&&!a->pending(),"first callback identity");
+ b->take(stream,flags,pts,sample);require(stream==9&&pts==20&&!b->pending(),"second callback identity");
+ a->arm();a->OnReadSample(E_FAIL,0,0,0,nullptr);rejected=false;try{a->take(stream,flags,pts,sample);}catch(...){rejected=true;}
+ require(rejected&&!a->pending(),"callback error propagation");
+}
+
 class NativeSourceSession {
  ComPtr<ID3D11Device> dev;
  ComPtr<IUnknown> identity;
+ ComPtr<NativeReadCallback> callback;
  ComPtr<IMFSourceReader> reader;
+ LARGE_INTEGER issued{};
  LONGLONG prev=(std::numeric_limits<LONGLONG>::min)();
  DWORD actual_stream=0;bool seen=false;
 public:
@@ -103,6 +154,7 @@ public:
   require(d&&manager,"native session owner absent");ck(dev.As(&identity),"device identity");
  ComPtr<IMFAttributes> attrs;ck(MFCreateAttributes(&attrs,4),"MFCreateAttributes");
  ck(attrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER,manager),"D3D manager attribute");
+ if(plan&&plan->indexed){callback.Attach(new NativeReadCallback());ck(attrs->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK,callback.Get()),"async source reader callback");}
  ck(attrs->SetUINT32(MF_SOURCE_READER_DISABLE_DXVA,FALSE),"enable DXVA");
  // DXVA is independent of hardware MFT enumeration. Do not combine
  // MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS with DISABLE_CONVERTERS.
@@ -154,15 +206,23 @@ public:
 
   if(plan)color_contract(native.Get(),current.Get(),*plan,ten,w,h);
  }
+ bool pending(){return callback&&callback->pending();}
+ void prefetch(){
+  require(callback&&!callback->pending(),"native prefetch state");
+  callback->arm();QueryPerformanceCounter(&issued);
+  ck(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM,0,nullptr,nullptr,nullptr,nullptr),"issue async ReadSample");
+ }
  Frame read(const Request* request){
   const DWORD video=MF_SOURCE_READER_FIRST_VIDEO_STREAM;
    if(request&&request->seek){
+    require(!pending(),"native seek with outstanding read");
     PROPVARIANT at{};at.vt=VT_I8;at.hVal.QuadPart=request->pts;
     if(FAILED(reader->SetCurrentPosition(GUID_NULL,at)))throw SeekFailure{};prev=(std::numeric_limits<LONGLONG>::min)();
    }
    DWORD stream=0,flags=0;LONGLONG pts=0;ComPtr<IMFSample> sample;
    LARGE_INTEGER start{},end{};QueryPerformanceCounter(&start);
-   ck(reader->ReadSample(video,0,&stream,&flags,&pts,&sample),"ReadSample");
+   if(callback){if(!pending())prefetch();start=issued;callback->take(stream,flags,pts,sample);}
+   else ck(reader->ReadSample(video,0,&stream,&flags,&pts,&sample),"ReadSample");
    QueryPerformanceCounter(&end);
    if(flags==MF_SOURCE_READERF_ENDOFSTREAM&&!sample){require(!request,"premature session EOS");return {}; }
    require(flags==0&&sample,"unexpected stream flag/type change/missing sample");
