@@ -5,6 +5,11 @@
 #include <memory>
 #include <fstream>
 #include <filesystem>
+#pragma comment(lib,"mfplat.lib")
+#pragma comment(lib,"mfreadwrite.lib")
+#pragma comment(lib,"mfuuid.lib")
+#pragma comment(lib,"ole32.lib")
+#pragma comment(lib,"dxguid.lib")
 #include "../native-media-ingest/native_session.hpp"
 #include "../native-media-ingest/plane_bridge.hpp"
 class MediaReadLock{
@@ -31,7 +36,7 @@ public:
  uint64_t fixed()const{return base;}
  static uint64_t source_bytes(const D3D11_TEXTURE2D_DESC& d,UINT w,UINT h){
   require(d.Width<=4096&&d.Height<=2304&&d.ArraySize>=1&&d.ArraySize<=64&&(d.Format==DXGI_FORMAT_NV12||d.Format==DXGI_FORMAT_P010),"native allocation shape");
-  uint64_t planar=uint64_t(d.Width)*d.Height*(d.Format==DXGI_FORMAT_P010?3u:3u)/ (d.Format==DXGI_FORMAT_P010?1u:2u);
+  uint64_t planar=uint64_t(d.Width)*d.Height*3u/(d.Format==DXGI_FORMAT_P010?1u:2u);
   return planar*(uint64_t(d.ArraySize)+1)+uint64_t(std::min(w,512u))*std::min(h,512u)*16+96;
  }
 };
@@ -45,7 +50,7 @@ class UnifiedGpuOwner {
  } runtime;
  ComPtr<ID3D11Device> dev;ComPtr<ID3D11DeviceContext> ctx;
  ComPtr<IMFDXGIDeviceManager> manager;
- ComPtr<IDXGIAdapter3> adapter;
+ ComPtr<IDXGIAdapter3> adapter;bool hardware=true;
  UINT w,h,slots;
  OwnershipBudget budget;
  struct Source{
@@ -65,7 +70,7 @@ class UnifiedGpuOwner {
  void pressure(){
   ck(dev->GetDeviceRemovedReason(),"unified device status");
   DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-  if(adapter&&SUCCEEDED(adapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))
+  if(hardware&&adapter&&SUCCEEDED(adapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))
    require(info.Budget>0&&info.CurrentUsage<=info.Budget,"native GPU budget pressure");
  }
 public:
@@ -77,10 +82,11 @@ public:
   ComPtr<ID3D10Multithread> mt;ck(ctx.As(&mt),"owner multithread");mt->SetMultithreadProtected(TRUE);
   UINT token=0;ck(MFCreateDXGIDeviceManager(&token,&manager),"unified DXGI manager");ck(manager->ResetDevice(dev.Get(),token),"unified reset device");
   ComPtr<IDXGIDevice> dx;ck(dev.As(&dx),"owner DXGI device");ComPtr<IDXGIAdapter> ad;ck(dx->GetAdapter(&ad),"owner adapter");(void)ad.As(&adapter);
+  ComPtr<IDXGIAdapter1> ad1;ck(ad.As(&ad1),"owner adapter1");DXGI_ADAPTER_DESC1 desc{};ck(ad1->GetDesc1(&desc),"owner adapter descriptor");hardware=(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)==0;
   pressure();
  }
  void open(UINT id,bool ten,const std::wstring& path,const std::wstring& planPath){
-  require(id<sources.size()&&!sources[id],"native source slot occupied");
+  require(hardware&&id<sources.size()&&!sources[id],"native source slot occupied or software adapter");
   pressure();
   // Reserve a conservative working allocation before constructing reader/bridge;
   // decoder/driver allocation is external and measured after the first sample.
