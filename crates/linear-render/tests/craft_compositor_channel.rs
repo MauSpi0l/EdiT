@@ -34,3 +34,24 @@ fn consolidated_source_preview(){
  let mut queue=douno_linear_render::audio_queue::AudioQueue::new(16000);let plan=queue.plan(11,a.audio_start,a.audio_start+16000,16000).unwrap();
  assert!(!queue.commit_frames(plan,12,a.audio_start,&a.stereo));assert!(queue.commit_frames(plan,11,a.audio_start,&a.stereo));
 }
+
+#[test]
+#[ignore="requires provider and generated video"]
+fn persistent_preview_matches_reference(){
+ use douno_linear_render::craft_preview::{Preview,PersistentPreview};
+ let path=PathBuf::from(std::env::var_os("EDIT_CRAFT_FIXTURES").unwrap()).join("source.mp4");
+ let sha=douno_media_io::hash(&path).unwrap();let index=douno_media_io::vfr::inspect(&path).unwrap();
+ let legacy=Preview::new().unwrap();let mut persistent=PersistentPreview::open(&path,&sha,&||false).unwrap();
+ let mut last_packets=0;
+ for (n,(start,count)) in [(0,4),(4,4),(5,2),(8,4),(0,2),(2,2)].into_iter().enumerate(){
+  let reference=legacy.request(&path,&sha,&index,start,count,&||false).unwrap();
+  let expected=reference.frames.iter().map(|f|legacy.composite(reference.width,reference.height,&f.rgba).unwrap()).collect::<Vec<_>>();
+  let actual=persistent.frames(start,count,&||false).unwrap();
+  assert_eq!(actual.rgb,expected);assert_eq!(actual.pts,reference.frames.iter().map(|f|f.pts).collect::<Vec<_>>());
+  assert_eq!(actual.request_id,(n+1)as u64);
+  assert_eq!(actual.decoder_opens,if n<4{1}else{2});
+  if n==2{assert_eq!(actual.packets_decoded,last_packets,"cache hit must not decode another packet");}
+  last_packets=actual.packets_decoded;
+ }
+ assert!(persistent.frames(4,1,&||true).is_err());assert!(persistent.frames(4,1,&||false).is_err());
+}
