@@ -176,7 +176,7 @@ jobs:
 
   color-studio-exact:
     name: Color Studio exact / ${{ matrix.os }}
-    if: github.event_name == 'pull_request' && (github.head_ref == 'feature/color-studio-c1' || github.head_ref == 'feature/color-studio-c4' || github.head_ref == 'feature/color-studio-c5')
+    if: github.event_name == 'pull_request' && (github.head_ref == 'feature/color-studio-c1' || github.head_ref == 'feature/color-studio-c4' || github.head_ref == 'feature/color-studio-c5' || github.head_ref == 'feature/color-studio-c6')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:
@@ -201,6 +201,7 @@ jobs:
           node-version: 22
       - run: node scripts/test-color-studio-c1.mjs
       - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib color_intelligence::'
       - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib color_calibration::'
       - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib spatial_color::'
       - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib creative_color::'
