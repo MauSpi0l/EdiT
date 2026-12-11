@@ -1,3 +1,4 @@
+#pragma once
 // Included by main.cpp after the checked D3D11 and pipe helpers.
 // One D3D11 device owns blend buffers, PQ textures and the DXGI swapchain.
 #include <d3dcompiler.h>
