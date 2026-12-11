@@ -959,13 +959,13 @@ $('spatialPropagate').onclick=()=>work(async()=>{
 
 function ce2Build(){
  const mode=$('ce2Preset').value,strength=Number($('ce2Strength').value),mid=Number($('ce2Mid').value),interpolation=$('ce2Interp').value;
- const controls=[];let influence={kind:'all'},operations=[];
+ const detail=Number($('ce2Detail').value);const controls=[];let influence={kind:'all'},operations=[];
  if(mode==='light'){influence={kind:'shadows',end:0,feather:2};operations=[{kind:'exposure',ev:.7},{kind:'color_boost',amount:.1,threshold:.3}]}
  if(mode==='contrast')operations=[{kind:'contrast',pivot:.18,slope:1.15,toe:.12,shoulder:.08,axis:'luminance'}];
  if(mode==='color')operations=[{kind:'perceptual_saturation',factor:1.08},{kind:'color_boost',amount:.15,threshold:.3}];
  if(operations.length)controls.push({influence,strength,operations});
  const curve={points:[[0,0],[.5,mid],[1,1]],interpolation,extrapolation:'linear',periodic:false,monotone:true,no_overshoot:true,tangents:interpolation==='hermite'?[1,1,1]:[]};
- $('ce2Json').value=JSON.stringify({primaries:{controls},curves:[{axis:'rgb',coordinates:'linear',curve,strength,keys:[],region:null}]},null,2);
+ $('ce2Json').value=JSON.stringify({detail:detail===0?null:{filter:{amount:detail,influence:{kind:'window',low:-2,high:2,feather:1},scale:.18},radius:4},primaries:{controls},curves:[{axis:'rgb',coordinates:'linear',curve,strength,keys:[],region:null}]},null,2);
  invalidate();
 }
 function ce2Read(){return JSON.parse($('ce2Json').value)}
@@ -973,11 +973,11 @@ let ce2Inspection=null;
 async function ce2Plot(){
  const p=ce2Read(),curve=p.curves?.[0]?.curve;if(!curve)throw Error('Añade una curva primero');
  const signature=$('ce2Json').value;
- const r=await rpc({method:'scene_curve_samples',curve,lo:0,hi:1,count:281});if(signature!==$('ce2Json').value)return;
+ const control=p.curves[0],frame=Number($('frame').value)||0;const r=await rpc({method:'scene_effective_samples',control,frame,u:.5,v:.5,lo:0,hi:1,count:281});if(signature!==$('ce2Json').value)return;
  const c=$('ce2Plot'),ctx=c.getContext('2d');ctx.clearRect(0,0,c.width,c.height);if(ce2Inspection&&state&&ce2Inspection.revision===state.status.revision&&ce2Inspection.document_sha256===state.status.document_sha256&&ce2Inspection.frame===integer('frame')&&p.curves[0].coordinates==='linear'){const peak=Math.max(1,...ce2Inspection.histogram.flat());ce2Inspection.histogram.forEach((h,k)=>{ctx.fillStyle=['#ff555530','#55ff5530','#5555ff40'][k];ctx.beginPath();ctx.moveTo(0,c.height);h.forEach((n,i)=>ctx.lineTo(i*c.width/255,c.height*(1-n/peak)));ctx.lineTo(c.width,c.height);ctx.fill()})}ctx.strokeStyle='#6e7888';ctx.beginPath();ctx.moveTo(0,c.height);ctx.lineTo(c.width,0);ctx.stroke();ctx.strokeStyle='#8eb8e7';ctx.beginPath();
- r.samples.forEach(([x,y],i)=>{const px=x*c.width,py=(1-y)*c.height;if(i===0)ctx.moveTo(px,py);else ctx.lineTo(px,py)});ctx.stroke();$('ce2Status').textContent='Muestras del mismo evaluador Rust: '+r.samples.length;
+ r.samples.forEach(([x,y],i)=>{const px=x*c.width,py=(1-y)*c.height;if(i===0)ctx.moveTo(px,py);else ctx.lineTo(px,py)});ctx.stroke();$('ce2Status').textContent='Transferencia efectiva Rust (centro del cuadro): '+r.samples.length;
 }
-for(const id of ['ce2Preset','ce2Strength','ce2Mid','ce2Interp'])$(id).oninput=()=>{ce2Build();work(ce2Plot)};
+for(const id of ['ce2Preset','ce2Strength','ce2Mid','ce2Interp','ce2Detail'])$(id).oninput=()=>{ce2Build();work(ce2Plot)};
 $('ce2Json').oninput=invalidate;
 async function ce2Inspect(u=.5,v=.5){
  if(!state)throw Error('Sin sesión');const stamp=state.status,frame=integer('frame');const r=await rpc({method:'scene_inspect',revision:stamp.revision,document_sha256:stamp.document_sha256,frame,u,v});if(state.status.revision!==r.revision||state.status.document_sha256!==r.document_sha256||frame!==integer('frame'))throw Error('Muestra obsoleta');
@@ -986,6 +986,7 @@ async function ce2Inspect(u=.5,v=.5){
 $('ce2Inspect').onclick=()=>work(()=>ce2Inspect());
 $('ce2Image').onclick=e=>{const b=e.currentTarget.getBoundingClientRect();work(()=>ce2Inspect(Math.max(0,Math.min(1,(e.clientX-b.left)/b.width)),Math.max(0,Math.min(1,(e.clientY-b.top)/b.height))))};
 $('ce2Protect').onclick=()=>work(async()=>{if(!state||!ce2Inspection||ce2Inspection.revision!==state.status.revision||ce2Inspection.document_sha256!==state.status.document_sha256||ce2Inspection.frame!==integer('frame'))throw Error('Selecciona una muestra vigente');const p=ce2Read(),c=p.curves?.[0];if(!c||c.coordinates!=='linear')throw Error('Protección visual requiere curva lineal');const x=ce2Inspection.rgb;c.axis='luminance';c.protection=[...(c.protection??[]),{center:.212639*x[0]+.7151687*x[1]+.0721923*x[2],radius:.08}];$('ce2Json').value=JSON.stringify(p,null,2);invalidate();await ce2Plot();});
+$('ce2Key').onclick=()=>work(async()=>{const p=ce2Read(),c=p.curves?.[0];if(!state||!c)throw Error('Sin curva');const frame=integer('frame');if(frame>=state.frames)throw Error('Fuera de secuencia');const k={frame,value:Number($('ce2Strength').value),ease:'smooth'};c.keys=[...(c.keys??[]).filter(x=>x.frame!==frame),k].sort((a,b)=>a.frame-b.frame);$('ce2Json').value=JSON.stringify(p,null,2);invalidate();await ce2Plot()});
 $('ce2PlotButton').onclick=()=>work(ce2Plot);
 $('ce2Load').onclick=()=>work(async()=>{if(!state)throw Error('Sin sesión');if(state.scene_program)$('ce2Json').value=JSON.stringify(state.scene_program,null,2);else ce2Build();invalidate();await ce2Plot()});
 $('ce2Preview').onclick=()=>work(async()=>{if(!state)throw Error('Sin sesión');invalidate();const program=ce2Read(),epoch=formEpoch;await ce2Plot();const request=req({action:'edit',ops:[{op:'set_scene_program',program}]}),frame=integer('frame');const result=await rpc({method:'color_preview',request,frame,visual:true});if(epoch!==formEpoch||result.revision!==state.status.revision||result.document_sha256!==state.status.document_sha256)throw Error('Controles cambiaron');const impact=await rpc({method:'preview_impact',request});if(epoch!==formEpoch||impact.receipt.document_sha256!==result.proposed_document_sha256)throw Error('Prueba obsoleta');colorProof={before:decodeColorProof(result.before_ppm_hex),after:decodeColorProof(result.after_ppm_hex),scopes:{before:result.before,after:result.after}};colorSide='after';$('gradeCompare').hidden=false;drawColorProof();prepared=request;preparedImpact=impact;$('receipt').textContent=JSON.stringify(impact,null,2);$('commit').disabled=false;$('cancelEdit').disabled=false;drawImpact(impact);$('ce2Status').textContent='Prueba nativa '+result.before_sha256.slice(0,8)+' → '+result.after_sha256.slice(0,8);});

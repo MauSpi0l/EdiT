@@ -13,9 +13,10 @@ impl RenderOptions{pub fn validate(&self)->Result<()>{if !(32..=2048).contains(&
 pub struct Input<'a>{pub image:Image<'a>,pub layer:&'a Layer,pub local_frame:u64,pub group:&'a [ColorLayer]}
 #[derive(Clone,Copy,Debug)]pub struct Region{pub x:usize,pub y:usize,pub w:usize,pub h:usize,pub ox:usize,pub oy:usize,pub tw:usize,pub th:usize}
 pub fn regions(w:usize,h:usize,t:usize,halo:usize)->impl Iterator<Item=Region>{(0..h).step_by(t).flat_map(move|y|(0..w).step_by(t).map(move|x|{let rw=t.min(w-x);let rh=t.min(h-y);let ox=x.saturating_sub(halo);let oy=y.saturating_sub(halo);Region{x,y,w:rw,h:rh,ox,oy,tw:(x+rw+halo).min(w)-ox,th:(y+rh+halo).min(h)-oy}}))}
-pub fn halo(style:&Style)->usize{style.blur.ceil() as usize+(if style.sharpen>0.{1}else{0})+if style.spatial.enabled(){style.spatial.radius}else{0}}
+pub fn halo(style:&Style)->usize{style.scene_program.as_ref().map_or(0,|p|p.halo())+style.blur.ceil() as usize+(if style.sharpen>0.{1}else{0})+if style.spatial.enabled(){style.spatial.radius}else{0}}
 /// Peak of owned tile buffers (GPU staging conservatively included) plus packed full output.
 pub fn bytes(w:usize,h:usize,t:usize,halo:usize,provider:Provider)->u64{let pixels=(t+2*halo).min(w)as u64*(t+2*halo).min(h)as u64;w as u64*h as u64*6+pixels*if provider==Provider::Cpu{32}else{192}}
+pub(crate) fn scene_extra(w:usize,h:usize,t:usize,style:&Style)->u64{if style.scene_program.as_ref().is_some_and(|p|p.halo()>0){let halo=halo(style);let a=(t+2*halo).min(w)as u64;let b=(t+2*halo).min(h)as u64;(a+1)*(b+1)*100}else{0}}
 fn image<'a>(i:&Input<'a>)->Image<'a>{Image{raw:i.image.raw,width:i.image.width,height:i.image.height,transfer:i.image.transfer}}
 pub fn render(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,lut:Option<&Lut3d>,frame:u64,backend:&mut Backend,display:bool,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()> {
  let stride=if display{3}else{6};out.resize(w.checked_mul(h).and_then(|n|n.checked_mul(stride)).ok_or("output size overflow")?,0);
