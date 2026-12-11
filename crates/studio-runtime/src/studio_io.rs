@@ -24,7 +24,7 @@ fn budget(root:&Path)->Result<u64>{
  Ok(bytes)
 }
 fn stamp(j:&Path,rev:u64,digest:&str)->Result<()>{let s=commands::status(j)?;if s.revision!=rev||s.document_sha256!=digest{return Err(err("Stale Studio revision; reload"))}Ok(())}
-struct Upload{_temp:Temp,path:PathBuf,file:File,id:String,name:String,kind:media_ingestion::Kind,size:u64,written:u64,image_frames:u64,rev:u64,digest:String}
+struct Upload{file:File,path:PathBuf,_temp:Temp,id:String,name:String,kind:media_ingestion::Kind,size:u64,written:u64,image_frames:u64,rev:u64,digest:String}
 #[derive(Default)]pub(crate) struct Session{active:Option<Upload>}
 impl Session{
  pub fn begin(&mut self,j:&Path,rev:u64,digest:&str,id:String,name:String,kind:media_ingestion::Kind,size:u64,image_frames:u64)->Result<Value>{
