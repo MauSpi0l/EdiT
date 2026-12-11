@@ -53,10 +53,31 @@ impl Presenter{
 impl Drop for Presenter{fn drop(&mut self){let _=self.child.kill();let _=self.child.wait();drop(self.tx.take());if let Some(t)=self.thread.take(){let _=t.join();}}}
 struct Entry{frame:u64,bytes:Arc<Vec<u8>>}
 #[derive(Default)]
-pub(crate) struct Monitor{worker:Option<preview::Session>,key:Option<(u64,String)>,presenter:Option<Presenter>,resident:Option<resident_hdr::Session>,cache:VecDeque<Entry>,bytes:usize,w:usize,h:usize,last_prepare:Option<Value>,last_present:Option<Value>,scene:Option<chromium_layers::Configured>}
+pub(crate) struct Monitor{restarts:u32,worker:Option<preview::Session>,key:Option<(u64,String)>,presenter:Option<Presenter>,resident:Option<resident_hdr::Session>,cache:VecDeque<Entry>,bytes:usize,w:usize,h:usize,last_prepare:Option<Value>,last_present:Option<Value>,scene:Option<chromium_layers::Configured>}
+// Reproduce the normal resident LRU protection policy. Recovery never retains
+// a GPU slot identifier from the dead device, only verified editorial frames.
+fn recovery_frames(mut old:Vec<u64>,start:u64,count:u32,capacity:usize)->Result<Vec<u64>>{
+ let end=start.checked_add(u64::from(count)).ok_or("HDR recovery interval overflow")?;
+ if capacity==0||old.len()>capacity||count as usize>capacity{return Err(err("HDR recovery capacity"))}
+ for f in start..end{
+  if let Some(i)=old.iter().position(|&x|x==f){old.remove(i);}
+  else if old.len()==capacity{let i=old.iter().position(|&x|x<start||x>=end).ok_or("HDR recovery protected slots")?;old.remove(i);}
+  old.push(f);
+ }Ok(old)
+}
 impl Monitor{
+ fn recover_resident(&mut self,j:&Path,rev:u64,digest:&str,frames:&[u64])->Result<()>{
+  if self.restarts!=0{return Err(err("HDR device recovery budget exhausted"))}
+  self.restarts=1;self.resident=None;
+  let total=luma_preview::verified(j,rev,digest)?;
+  if frames.iter().any(|&f|f>=total){return Err(err("HDR recovery frame outside revision"))}
+  let mut fresh=resident_hdr::Session::new_compatible(&helper().ok_or("Native HDR presenter not installed")?,j,rev,digest,self.w,self.h,self.scene.clone())?;
+  for &f in frames{fresh.prepare(f,1)?;}
+  if luma_preview::verified(j,rev,digest)?!=total{return Err(err("HDR recovery source or revision changed"))}
+  self.resident=Some(fresh);Ok(())
+ }
  pub(crate) fn set_scene(&mut self,scene:Option<chromium_layers::Configured>){if self.scene.as_ref().map(|s|&s.scene_sha)!=scene.as_ref().map(|s|&s.scene_sha){self.clear();self.scene=scene;}}
- pub(crate) fn clear(&mut self){if let Some(worker)=self.worker.take(){worker.clear();}self.key=None;self.cache.clear();self.bytes=0;self.presenter=None;self.resident=None;self.w=0;self.h=0;self.last_prepare=None;self.last_present=None;}
+ pub(crate) fn clear(&mut self){if let Some(worker)=self.worker.take(){worker.clear();}self.key=None;self.cache.clear();self.bytes=0;self.presenter=None;self.resident=None;self.w=0;self.h=0;self.last_prepare=None;self.last_present=None;self.restarts=0;}
  pub(crate) fn batch_limit(w:usize,h:usize)->usize{w.checked_mul(h).and_then(|n|n.checked_mul(4)).filter(|n|*n>0&&*n<=WINDOW_BYTES).map_or(0,|n|(WINDOW_BYTES/n).min(8))}
  fn checked(j:&Path,rev:u64,digest:&str)->Result<()>{
   let s=commands::status(j)?;if s.revision!=rev||s.document_sha256!=digest{return Err(err("Stale HDR presentation"))}Ok(())
@@ -69,8 +90,24 @@ impl Monitor{
    self.clear();self.key=Some((rev,digest.into()));self.w=w;self.h=h;
   }
   if resident_hdr::requested(){
-   if self.resident.is_none(){self.resident=Some(resident_hdr::Session::new(&helper().ok_or("Native HDR presenter not installed")?,j,rev,digest,w,h,self.scene.clone())?);}
-   return self.resident.as_mut().unwrap().prepare(start,count);
+   if self.resident.is_none(){
+    match resident_hdr::Session::new(&helper().ok_or("Native HDR presenter not installed")?,j,rev,digest,w,h,self.scene.clone()){
+     Ok(s)=>self.resident=Some(s),Err(e) if resident_hdr::device_lost(e.as_ref())=>self.recover_resident(j,rev,digest,&[])?,Err(e)=>return Err(e)
+    }
+   }
+   let old=self.resident.as_ref().unwrap().cached_frames();
+   let result=self.resident.as_mut().unwrap().prepare(start,count);
+   match result{
+    Ok(mut v)=>{v["device_restarts"]=json!(self.restarts);return Ok(v)},
+    Err(e) if resident_hdr::device_lost(e.as_ref())=>{
+     let capacity=(CACHE_BYTES/(w*h*4)).min(16);
+     let frames=recovery_frames(old,start,count,capacity)?;
+     self.recover_resident(j,rev,digest,&frames)?;
+     let mut v=self.resident.as_mut().unwrap().prepare(start,count)?;
+     v["device_restarts"]=json!(self.restarts);v["recovered_frames"]=json!(frames.len());v["recovery_provider"]=json!("compatible_resident");v["prepare_ms"]=json!(timer.elapsed().as_millis());return Ok(v)
+    },
+    Err(e)=>return Err(e)
+   }
   }
   // Negotiate actual HDR before spending time on decode/render.
   if self.presenter.is_none(){self.presenter=Some(Presenter::new(w,h)?);}
@@ -114,12 +151,35 @@ impl Monitor{
   let result=(||->Result<Value>{
    Self::checked(j,rev,digest)?;
    if self.key.as_ref().is_none_or(|(r,d)|*r!=rev||d!=digest){return Err(err("Stale native HDR window"))}
-   if let Some(resident)=&mut self.resident{return resident.show(frame)}
+   if let Some(resident)=&mut self.resident{
+    let frames=resident.cached_frames();
+    match resident.show(frame){
+     Ok(v)=>return Ok(v),
+     Err(e) if resident_hdr::device_lost(e.as_ref())=>{
+      // Do not replay an uncertain Present. Rebuild other published frames
+      // on a fresh device, and explicitly mark this ticket skipped.
+      self.recover_resident(j,rev,digest,&frames)?;
+      return Ok(json!({"frame":frame,"skipped":true,"reason":"device_lost","device_restarts":self.restarts,"recovered_frames":frames.len(),"scope":"no replay of uncertain Present; physical NOT_MEASURED"}))
+     },
+     Err(e)=>return Err(e)
+    }
+   }
    let bytes=self.cache.iter().find(|e|e.frame==frame).ok_or("HDR frame not prepared")?.bytes.clone();
    let t=Instant::now();self.presenter.as_mut().ok_or("HDR presenter not open")?.present(frame,bytes)?;
    Ok(json!({"frame":frame,"present_ack_ms":t.elapsed().as_millis(),"scope":"DXGI Present returned S_OK; not actual displayed event"}))
   })();match &result{Ok(v)=>self.last_present=Some(v.clone()),Err(_)=>self.clear()}result
  }
- pub(crate) fn stats(&self)->Value{json!({"provider":if self.resident.is_some(){"d3d11_resident_texture"}else if self.presenter.is_some(){"cpu_pq10_pipe"}else{"closed"},"last_prepare":self.last_prepare,"last_present":self.last_present,"physical_certified":false})}
+ pub(crate) fn stats(&self)->Value{json!({"provider":if self.resident.is_some(){"d3d11_resident_texture"}else if self.presenter.is_some(){"cpu_pq10_pipe"}else{"closed"},"device_restarts":self.restarts,"last_prepare":self.last_prepare,"last_present":self.last_present,"physical_certified":false})}
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn bounded_windows(){assert_eq!(Monitor::batch_limit(1920,1080),4);assert_eq!(Monitor::batch_limit(3840,2160),1);assert_eq!(Monitor::batch_limit(0,0),0);assert_eq!(Monitor::batch_limit(320,180),8);}}
+
+#[cfg(test)]mod recovery_tests{
+ use super::*;
+ #[test]fn recovery_preserves_protected_window(){
+  assert_eq!(recovery_frames(vec![1,2,3,4],4,2,4).unwrap(),[2,3,4,5]);
+  assert_eq!(recovery_frames(vec![3,2,1],1,2,3).unwrap(),[3,1,2]);
+  assert_eq!(recovery_frames(vec![],7,2,2).unwrap(),[7,8]);
+  assert!(recovery_frames(vec![1,2],0,3,2).is_err());
+  assert!(recovery_frames(vec![],u64::MAX,1,2).is_err());
+ }
+}
