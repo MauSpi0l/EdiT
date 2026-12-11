@@ -851,5 +851,45 @@ function drawWarper(g){const root=$('gradeWarper');g.warper??=[];const c=documen
  for(const [i,p]of g.warper.entries()){const row=document.createElement('div');row.className='color-point';for(const [label,k,n,min,max]of [['Centro a','center_ppm',0,-.4,.4],['Centro b','center_ppm',1,-.4,.4],['Desplazar a','delta_ppm',0,-.2,.2],['Desplazar b','delta_ppm',1,-.2,.2]])numberControl(row,label,p[k][n]/1e6,min,max,.005,v=>{p[k][n]=Math.round(v*1e6);drawColorFields()});numberControl(row,'Radio',p.radius_ppm/1e6,.01,.4,.01,v=>{p.radius_ppm=Math.round(v*1e6);drawColorFields()});const del=document.createElement('button');del.textContent='Quitar ancla';del.onclick=()=>{g.warper.splice(i,1);colorChanged();drawColorFields()};row.append(del);root.append(row)}
 }
 
+
+const filmSpecs=[['grain_ppm','Grano',0,0.2,0.01,1e6,0],['bloom_ppm','Bloom',0,1,.05,1e6,0],['halation_ppm','Halation',0,1,.05,1e6,0],['threshold_ppm','Umbral',0,1,.05,1e6,.65],['radius','Radio (px)',1,64,1,1,12],['seed','Semilla',0,2147483647,1,1,42]];
+const hdrSpecs=[['exposure','Exposición EV',-4,4,.1,0],['shadow','Sombras EV',-3,3,.1,0],['mid','Medios EV',-3,3,.1,0],['high','Luces EV',-3,3,.1,0],['sat','Saturación',0,2,.05,1]];
+let hdrGradeBinding=null;
+function makeFields(root,specs,prefix){for(const [k,name,min,max,step,...rest]of specs){const label=document.createElement('label'),e=document.createElement('input');e.id=prefix+k;e.type='number';e.min=min;e.max=max;e.step=step;e.value=rest.at(-1);e.oninput=invalidate;label.textContent=name;label.append(e);$(root).append(label)}}
+makeFields('filmControls',filmSpecs,'filmParam');makeFields('hdrGradeControls',hdrSpecs,'hdrParam');
+function boundedField(id,min,max){const e=$(id),v=Number(e.value);if(e.value===''||!Number.isFinite(v)||v<min||v>max)throw Error('Control fuera de rango: '+id);return v}
+function loadFilm(){const f=state?.film_finish||{};for(const [k,_,min,max,step,scale,d]of filmSpecs) $('filmParam'+k).value=f[k]===undefined?d:k==='radius'&&f[k]===0?12:f[k]/scale}
+$('filmLoad').onclick=()=>{invalidate();loadFilm()};
+async function previewProfessional(request,frame,method='color_preview'){
+ invalidate();const epoch=formEpoch,stamp=state.status;
+ const v=await rpc(method==='color_preview'?{method,request,frame,visual:true}:{method,request,frame});
+ if(epoch!==formEpoch||v.revision!==stamp.revision||v.document_sha256!==stamp.document_sha256||v.frame!==frame)throw Error('Prueba profesional obsoleta');
+ const before=decodeColorProof(v.before_ppm_hex),after=decodeColorProof(v.after_ppm_hex),impact=await rpc({method:'preview_impact',request});
+ if(epoch!==formEpoch||impact.receipt.document_sha256!==v.proposed_document_sha256)throw Error('Prueba y transacción no coinciden');
+ colorProof={before,after,scopes:{before:v.before,after:v.after}};colorSide='after';$('gradeCompare').hidden=false;drawColorProof();
+ prepared=request;preparedImpact=impact;$('receipt').textContent=JSON.stringify(impact,null,2);$('commit').disabled=false;$('cancelEdit').disabled=false;drawImpact(impact);return v
+}
+$('filmPreview').onclick=()=>work(async()=>{
+ if(!state)throw Error('No hay secuencia');const finish={};for(const [k,_,min,max,step,scale]of filmSpecs){const v=boundedField('filmParam'+k,min,max);if(step===1&&!Number.isInteger(v))throw Error('Valor entero requerido');finish[k]=Math.round(v*scale)}
+ const frame=integer('frame'),request=req({action:'edit',ops:[{op:'set_film_finish',finish}]});await previewProfessional(request,frame);$('gradeReport').textContent='Acabado SDR de secuencia · prueba real; confirma para guardar';say('Acabado comparado')
+});
+$('hdrGradeLoad').onclick=()=>work(async()=>{
+ const item=colorItem();if(!item)throw Error('Selecciona un clip desbloqueado');invalidate();hdrGradeBinding=null;const stamp=state.status,epoch=formEpoch,v=await rpc({method:'color_read',revision:stamp.revision,document_sha256:stamp.document_sha256,id:item.id});
+ if(epoch!==formEpoch||v.id!==item.id||v.source_sha256!==item.source_id||v.revision!==stamp.revision||v.document_sha256!==stamp.document_sha256)throw Error('Lectura HDR obsoleta');
+ if(v.program?.domain==='sdr')throw Error('No se convierte ni sustituye automáticamente un grafo SDR');
+ const p=v.program||{domain:'hdr_advanced',exposure_milli_ev:0,zone_milli_ev:[0,0,0],saturation_ppm:1000000,exposure_keys:[],region:null};const z=p.zone_milli_ev||[0,0,0];
+ for(const [k,x]of [['exposure',p.exposure_milli_ev/1000],['shadow',z[0]/1000],['mid',z[1]/1000],['high',z[2]/1000],['sat',(p.saturation_ppm??1000000)/1e6]])$('hdrParam'+k).value=x;
+ hdrGradeBinding={id:item.id,source:item.source_id,rev:stamp.revision,digest:stamp.document_sha256,base:p};$('hdrGradeReport').textContent='Ruta HDR explícita; no se altera el grafo SDR. Se conservan región y keyframes existentes.'
+});
+$('hdrGradePreview').onclick=()=>work(async()=>{
+ const h=hdrGradeBinding,item=colorItem();if(!h||!item||h.id!==item.id||h.source!==item.source_id||h.rev!==state.status.revision||h.digest!==state.status.document_sha256)throw Error('Carga la corrección HDR vigente');
+ const v={};for(const [k,_,min,max]of hdrSpecs)v[k]=boundedField('hdrParam'+k,min,max);
+ const program={domain:'hdr_advanced',exposure_milli_ev:Math.round(v.exposure*1000),zone_milli_ev:[v.shadow,v.mid,v.high].map(x=>Math.round(x*1000)),saturation_ppm:Math.round(v.sat*1e6),exposure_keys:h.base.exposure_keys||[],region:h.base.region||null};
+ const request=req({action:'edit',ops:[{op:'set_color_program',id:item.id,source_sha256:item.source_id,program}]}),frame=Math.max(item.start,Math.min(item.end-1,integer('frame')));
+ const result=await previewProfessional(request,frame,'hdr_color_preview');$('hdrGradeReport').textContent='PQ10 antes: '+result.pq10_before_sha256+'\nPQ10 después: '+result.pq10_after_sha256+'\n'+result.scope;
+ $('gradeReport').textContent='Prueba HDR tone-mapped · scopes SDR, no nits físicos. Confirma solo si trabajas en HDR; la vista SDR ordinaria no admite estos nodos.';
+ say('Prueba HDR lista; confirma para guardar')
+});
+
 $('close').onclick=()=>work(async()=>{await rpc({method:'close'});closed=true;say('Sesión cerrada');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)});
 if(!/^[0-9a-f]{64}$/i.test(token)){say('Abre el enlace de sesión impreso por el motor Rust.');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)}else work(refresh);
