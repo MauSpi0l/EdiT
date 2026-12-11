@@ -156,3 +156,6 @@ impl Sandwich{
   assert!(Sandwich::camera_log_rgb(ColorSpace::AppleLog,8,Range::Full).is_err());
  }
 }
+
+/// Explicit open-domain scene processing, opt-in CE2 contract.
+pub mod scene;
