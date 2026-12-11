@@ -11,7 +11,7 @@ struct Ready{window:Window,pcm:Vec<u8>}
  job:Option<Job>,preparing:bool,ready:Option<Ready>,windows:VecDeque<Window>,next:u64,
  show:Option<(u64,Instant,Duration)>,showing:bool,receipt:Option<Value>,last_requested:Option<u64>,mix_identity:Option<String>,
  error:Option<String>,stopped:bool,video_us:VecDeque<u64>,present_us:VecDeque<u64>,queue_us:VecDeque<u64>,batch_us:VecDeque<u64>,
- prepared_frames:u64,presented:u64,priority_yields:u64,expired:u64,last_video:Option<Value>
+ prepared_frames:u64,presented:u64,recovery_skips:u64,priority_yields:u64,expired:u64,last_video:Option<Value>
 }
 struct Shared{q:Mutex<Queue>,wake:Condvar,cancel:AtomicBool}
 fn error(e:impl std::fmt::Display)->String{e.to_string().chars().take(1024).collect()}
@@ -49,7 +49,7 @@ fn take_present(s:&Shared,priority:bool)->Result<Option<u64>>{
 fn present_one(s:&Shared,id:&Identity,monitor:&mut native_hdr_monitor::Monitor,priority:bool)->Result<bool>{
  let Some(frame)=take_present(s,priority)?else{return Ok(false)};
  live(s)?;let t=Instant::now();let receipt=monitor.present(&id.journal,id.rev,&id.digest,frame)?;
- live(s)?;let mut q=s.q.lock().unwrap();q.showing=false;q.presented+=1;sample(&mut q.present_us,micros(t));q.receipt=Some(receipt);s.wake.notify_all();Ok(true)
+ live(s)?;let mut q=s.q.lock().unwrap();q.showing=false;if receipt["skipped"]==true{q.recovery_skips+=1;}else{q.presented+=1;}sample(&mut q.present_us,micros(t));q.receipt=Some(receipt);s.wake.notify_all();Ok(true)
 }
 fn prepare(s:&Shared,id:&Identity,monitor:&mut native_hdr_monitor::Monitor,audio:&mut luma_av::Audio,job:Job)->Result<()>{
  let w=job.window;let count=(w.end-w.start)as u32;
@@ -114,7 +114,7 @@ impl Transport{
   let s=self.get(generation)?;live(&s.id)?;let mut q=s.id.q.lock().unwrap();live(&s.id)?;q.reserve(start,count,release,s.total,s.cap,mix)?;s.id.wake.notify_all();Ok(json!({"accepted":start,"count":count}))
  }
  pub(crate) fn status(&self,generation:&str)->Result<Value>{
-  let s=self.get(generation)?;let q=s.id.q.lock().unwrap();Ok(json!({"error":q.error,"stopped":q.stopped,"cancelled":s.id.cancel.load(Ordering::Acquire),"preparing":q.preparing||q.job.is_some(),"ready":q.ready.as_ref().map(|v|json!({"start":v.window.start,"count":v.window.end-v.window.start})),"present_ready":q.receipt.as_ref().and_then(|v|v.get("frame")),"prepared_frames":q.prepared_frames,"present_acknowledgements":q.presented,"priority_yields":q.priority_yields,"expired_present_tickets":q.expired,"last_video":q.last_video,"video_p95_us":percentile(&q.video_us,95),"video_p99_us":percentile(&q.video_us,99),"present_p99_us":percentile(&q.present_us,99),"present_queue_p99_us":percentile(&q.queue_us,99),"batch_p95_us":percentile(&q.batch_us,95),"batch_p99_us":percentile(&q.batch_us,99),"scope":"backend preparation and DXGI ACK, not physical display"}))
+  let s=self.get(generation)?;let q=s.id.q.lock().unwrap();Ok(json!({"error":q.error,"stopped":q.stopped,"cancelled":s.id.cancel.load(Ordering::Acquire),"preparing":q.preparing||q.job.is_some(),"ready":q.ready.as_ref().map(|v|json!({"start":v.window.start,"count":v.window.end-v.window.start})),"present_ready":q.receipt.as_ref().and_then(|v|v.get("frame")),"prepared_frames":q.prepared_frames,"present_acknowledgements":q.presented,"device_recovery_skips":q.recovery_skips,"priority_yields":q.priority_yields,"expired_present_tickets":q.expired,"last_video":q.last_video,"video_p95_us":percentile(&q.video_us,95),"video_p99_us":percentile(&q.video_us,99),"present_p99_us":percentile(&q.present_us,99),"present_queue_p99_us":percentile(&q.queue_us,99),"batch_p95_us":percentile(&q.batch_us,95),"batch_p99_us":percentile(&q.batch_us,99),"scope":"backend preparation and DXGI ACK, not physical display"}))
  }
  pub(crate) fn take(&self,generation:&str,start:u64)->Result<Vec<u8>>{
   let s=self.get(generation)?;live(&s.id)?;let mut q=s.id.q.lock().unwrap();live(&s.id)?;
