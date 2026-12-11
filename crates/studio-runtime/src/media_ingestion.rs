@@ -25,11 +25,11 @@ pub(crate) fn register(d:&mut migration::Document,m:&Record)->Result<()>{
 }
 fn range(a:i64,b:i64,rate:Rate)->Result<TimeRange>{Ok(TimeRange::new_timeline(RationalTime::new(a,rate)?,RationalTime::new(b,rate)?)?)}
 pub(crate) fn insert_audio(d:&mut migration::Document,id:&str,asset:&str,track:&str,start:i64,frames:i64,offset:i64)->Result<()>{
- if id.is_empty()||id.len()>100||!id.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_: .".contains(&b))||!is_audio(d,asset)?||d.sequence.profile.fps!=Rate::FPS_30||start<0||frames<=0||offset<0||offset%1600!=0{return Err(err("Invalid standalone audio insertion"))}
- let end=start.checked_add(frames).ok_or("Timeline overflow")?;let source_end=offset.checked_add(frames.checked_mul(1600).ok_or("Audio span overflow")?).ok_or("Audio span overflow")?;
+ if id.is_empty()||id.len()>100||!id.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_: .".contains(&b))||!is_audio(d,asset)?||start<0||frames<=0||offset<0{return Err(err("Invalid standalone audio insertion"))}
+ let end=start.checked_add(frames).ok_or("Timeline overflow")?;let duration:i64=super::timebase::Clock::new(d.sequence.profile.fps)?.span(start.try_into()?,end.try_into()?)?.try_into()?;let source_end=offset.checked_add(duration).ok_or("Audio span overflow")?;
  if end>d.sequence.frames||d.sequence.assets[asset].available_samples.is_none_or(|n|source_end>n)||d.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.id==id){return Err(err("Audio outside video or source bounds, or duplicate ID"))}
  let t=d.sequence.tracks.iter_mut().find(|t|t.role==Role::Dialogue&&t.id==track).ok_or("Unknown audio track")?;
- t.items.push(Item{id:id.into(),source:Source::Media(asset.into()),timeline:range(start,end,Rate::FPS_30)?,source_range:range(offset,source_end,Rate::AUDIO_48K)?,linked_group:None,locked:false,effects:vec![]});Ok(())
+ t.items.push(Item{id:id.into(),source:Source::Media(asset.into()),timeline:range(start,end,d.sequence.profile.fps)?,source_range:range(offset,source_end,Rate::AUDIO_48K)?,linked_group:None,locked:false,effects:vec![]});Ok(())
 }
 pub(crate) fn remove_audio(d:&mut migration::Document,id:&str)->Result<()>{
  let (ti,ii)=d.sequence.tracks.iter().enumerate().filter(|(_,t)|t.role==Role::Dialogue).find_map(|(ti,t)|t.items.iter().position(|i|i.id==id&&i.linked_group.is_none()&&!i.locked).map(|ii|(ti,ii))).ok_or("Unknown or locked standalone audio")?;

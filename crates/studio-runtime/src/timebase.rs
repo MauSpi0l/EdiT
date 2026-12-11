@@ -1,0 +1,40 @@
+//! One rational editorial clock. Source assets retain their own PTS; sequence
+//! frame boundaries map to absolute 48k sample boundaries, not rounded durations.
+use super::*;
+use douno_core::{project_v2::Source,time::{Rate,RationalTime,Rounding,TimeRange}};
+pub const MAX_SECONDS:u64=7200;
+pub const RATES:[Rate;8]=[Rate::FPS_23_976,Rate::FPS_24,Rate::FPS_25,Rate::FPS_29_97,Rate::FPS_30,Rate::FPS_50,Rate::FPS_59_94,Rate::FPS_60];
+#[derive(Clone,Copy,Debug,Serialize)]pub struct Clock{pub rate:Rate}
+impl Clock{
+ pub fn new(rate:Rate)->Result<Self>{rate.validate()?;let rate=rate.reduced();if !RATES.contains(&rate){return Err(err("Unsupported editorial frame rate"))}Ok(Self{rate})}
+ pub fn max_frames(self)->u64{MAX_SECONDS*u64::from(self.rate.num)/u64::from(self.rate.den)}
+ pub fn boundary(self,frame:u64)->Result<u64>{Ok(RationalTime::new(frame.try_into()?,self.rate)?.convert(Rate::AUDIO_48K,Rounding::Floor)?.ticks.try_into()?)}
+ pub fn span(self,a:u64,b:u64)->Result<u64>{if a>b{return Err(err("Inverted frame interval"))}Ok(self.boundary(b)?.checked_sub(self.boundary(a)?).ok_or("Sample span underflow")?)}
+ pub fn bytes(self,a:u64,b:u64)->Result<usize>{Ok(self.span(a,b)?.checked_mul(8).ok_or("PCM byte overflow")?.try_into()?)}
+ pub fn check_duration(self,frames:u64)->Result<()>{if frames==0||frames>self.max_frames(){return Err(err("Sequence exceeds two-hour editorial budget"))}Ok(())}
+ pub fn convert(self,frame:i64,target:Self,floor:bool)->Result<i64>{let t=RationalTime::new(frame,self.rate)?;Ok(if floor{t.convert(target.rate,Rounding::Floor)?}else{t.convert_exact(target.rate)?}.ticks)}
+}
+/// Exact by default. Explicit floor mode quantizes absolute timeline boundaries,
+/// preserving source starts and rebuilding source ends; bounds/links revalidate.
+pub(crate) fn change(d:&mut migration::Document,num:u32,den:u32,floor:bool)->Result<()>{
+ let old=Clock::new(d.sequence.profile.fps)?;let next=Clock::new(Rate::new(num,den)?)?;
+ if old.rate==next.rate{return Err(err("Sequence already uses requested rate"))}
+ // Frame-indexed effects and graphics require dedicated retiming, never silent conversion.
+ if !d.effects.is_empty()||!d.sequence.compositions.is_empty()||d.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.locked){return Err(err("Rate conversion requires unlocked sequence without frame-indexed effects or graphics"))}
+ let frames=old.convert(d.sequence.frames,next,floor)?;next.check_duration(frames.try_into()?)?;
+ for t in &mut d.sequence.tracks{for i in &mut t.items{
+  let a=old.convert(i.timeline.start.ticks,next,floor)?;let b=old.convert(i.timeline.end_exclusive.ticks,next,floor)?;
+  if a<0||b<=a{return Err(err("Rate conversion collapses clip interval"))}
+  i.timeline=TimeRange::new_timeline(RationalTime::new(a,next.rate)?,RationalTime::new(b,next.rate)?)?;
+  if !matches!(i.source,Source::Media(_)|Source::Loop(_)){return Err(err("Unsupported rate conversion source"))}
+  let n:i64=next.span(a.try_into()?,b.try_into()?)?.try_into()?;
+  i.source_range.end_exclusive.ticks=i.source_range.start.ticks.checked_add(n).ok_or("Source duration overflow")?;
+ }}
+ d.sequence.profile.fps=next.rate;d.sequence.frames=frames;d.sequence.samples=next.boundary(frames.try_into()?)?.try_into()?;
+ d.sequence.validate()?;Ok(())
+}
+pub fn report(rate:Rate,start:u64,count:u64)->Result<Value>{let c=Clock::new(rate)?;let end=start.checked_add(count).ok_or("Range overflow")?;c.check_duration(end)?;if count==0{return Err(err("Empty timebase range"))}Ok(json!({"rate":c.rate,"start_frame":start,"frames":count,"sample_start":c.boundary(start)?,"sample_end":c.boundary(end)?,"samples":c.span(start,end)?,"max_sequence_frames":c.max_frames(),"max_sequence_seconds":MAX_SECONDS}))}
+#[cfg(test)]mod tests{use super::*;
+ #[test]fn all_rates_and_telescoping(){for r in RATES{let c=Clock::new(r).unwrap();let max=c.max_frames();let mut sum=0;for f in 0..max{sum+=c.span(f,f+1).unwrap();}assert_eq!(sum,c.boundary(max).unwrap());assert!(sum<=MAX_SECONDS*48000);assert!(c.check_duration(max+1).is_err());}}
+ #[test]fn ntsc_absolute_boundaries(){let c=Clock::new(Rate::FPS_29_97).unwrap();assert_eq!(c.boundary(1).unwrap(),1601);assert_eq!(c.boundary(5).unwrap(),8008);assert_eq!(c.span(4,5).unwrap(),1602);let a=Clock::new(Rate::FPS_30).unwrap();let b=Clock::new(Rate::FPS_60).unwrap();assert_eq!(a.convert(31,b,false).unwrap(),62);assert!(a.convert(1,c,false).is_err());assert_eq!(a.convert(30,c,true).unwrap(),29);}
+}

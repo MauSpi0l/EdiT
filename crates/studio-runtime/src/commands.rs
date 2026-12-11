@@ -15,6 +15,7 @@ const MAX_REQUEST: u64 = 64 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    SetSequenceRate { num:u32, den:u32, #[serde(default)] floor_boundaries:bool },
     RegisterMedia { media: super::media_ingestion::Record },
     InsertAudio { id:String, asset:String, track:String, start_frame:i64, frames:i64, source_start:i64 },
     RemoveAudio { id:String },
@@ -102,7 +103,7 @@ fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
 pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::Document> {
     if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
     if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetRotoMask{..}|Edit::SetRasterMask{..}|Edit::SetContourMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
-    if ops.len()!=1 && ops.iter().any(|op|matches!(op,Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
+    if ops.len()!=1 && ops.iter().any(|op|matches!(op,Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.sequence.validate()?;
     let mut d = document.clone();
     for op in ops {mutate(&mut d,op)?;}
@@ -115,7 +116,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     Ok(d)
 }
 fn advanced_rate(d:&migration::Document)->Result<()> {
-    if d.sequence.profile.fps!=douno_core::Rational::FPS_30{return Err(err("Advanced trims currently require the validated 30fps sequence clock"))}
+    super::timebase::Clock::new(d.sequence.profile.fps)?;
     Ok(())
 }
 pub(crate) fn mask_roto(points:&[[u32;2]],feather:u32)->Result<douno_linear_render::vfx::Roto>{
@@ -133,6 +134,7 @@ pub(crate) fn projective_binding(d:&migration::Document,op:&Edit)->Result<()>{
 }
 fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
     match op {
+            Edit::SetSequenceRate{num,den,floor_boundaries}=>super::timebase::change(d,*num,*den,*floor_boundaries)?,
             Edit::RegisterMedia{media}=>super::media_ingestion::register(d,media)?,
             Edit::InsertAudio{id,asset,track,start_frame,frames,source_start}=>super::media_ingestion::insert_audio(d,id,asset,track,*start_frame,*frames,*source_start)?,
             Edit::RemoveAudio{id}=>super::media_ingestion::remove_audio(d,id)?,
@@ -206,13 +208,13 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             }
             Edit::InsertMedia { id,asset,video_track,dialogue_track,start_frame,frames,source_start } => {
                 advanced_rate(d)?;
-                if !valid_id(id)||id.len()>100||*frames<=0||*start_frame<0||*source_start<0||source_start%1600!=0{return Err(err("Invalid media insertion"))}
+                if !valid_id(id)||id.len()>100||*frames<=0||*start_frame<0||*source_start<0{return Err(err("Invalid media insertion"))}
                 if super::media_ingestion::is_audio(d,asset)?{return Err(err("Audio-only asset requires InsertAudio"))}
                 let a=d.sequence.assets.get(asset).ok_or("Asset not in verified library")?;
                 let end=start_frame.checked_add(*frames).ok_or("Timeline overflow")?;
-                let duration=frames.checked_mul(1600).ok_or("Source span overflow")?;
+                let clock=super::timebase::Clock::new(d.sequence.profile.fps)?;let duration:i64=clock.span((*start_frame).try_into()?,end.try_into()?)?.try_into()?;
                 let source_end=source_start.checked_add(duration).ok_or("Source span overflow")?;
-                if end>54000||a.available_samples.is_none_or(|n|source_end>n){return Err(err("Media insertion outside verified bounds"))}
+                if end as u64>clock.max_frames()||a.available_samples.is_none_or(|n|source_end>n){return Err(err("Media insertion outside verified bounds"))}
                 let v=d.sequence.tracks.iter().position(|t|t.role==Role::Video&&t.id==*video_track).ok_or("Unknown video track")?;
                 let audio=if let Some(track)=dialogue_track{if !a.audio{return Err(err("Asset has no audio"))}Some(d.sequence.tracks.iter().position(|t|t.role==Role::Dialogue&&t.id==*track).ok_or("Unknown dialogue track")?)}else{None};
                 let mut used=d.sequence.tracks.iter().flat_map(|t|&t.items);
@@ -307,7 +309,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 let ids=related(d,id)?;
                 let group=format!("split:{new_id}");
                 if d.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.linked_group.as_deref()==Some(group.as_str())){return Err(err("Split group already exists"))}
-                let cut=old.source_range.start.ticks.checked_add((*at_frame-old.timeline.start.ticks)*1600).ok_or("Split overflow")?;
+                let clock=super::timebase::Clock::new(d.sequence.profile.fps)?;let length:i64=clock.span(old.timeline.start.ticks.try_into()?,(*at_frame).try_into()?)?.try_into()?;let cut=old.source_range.start.ticks.checked_add(length).ok_or("Split overflow")?;
                 let mut reown=Vec::new();
                 for t in &mut d.sequence.tracks {
                     let mut added=Vec::new();
@@ -332,7 +334,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             }
             Edit::SlipVideo { id, delta_frames } => {
                 advanced_rate(d)?;
-                let shift=delta_frames.checked_mul(1600).ok_or("Slip overflow")?;
+                let shift=douno_core::time::RationalTime::new(*delta_frames,d.sequence.profile.fps)?.convert(douno_core::time::Rate::AUDIO_48K,douno_core::time::Rounding::Floor)?.ticks;
                 let ids=related(d,id)?;
                 for t in &mut d.sequence.tracks {for item in &mut t.items {
                     if !ids.contains(&item.id){continue}
@@ -377,7 +379,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 let boundary=old.timeline.end_exclusive.ticks;
                 let end=boundary.checked_add(*delta_frames).ok_or("Ripple overflow")?;
                 let frames=d.sequence.frames.checked_add(*delta_frames).ok_or("Ripple overflow")?;
-                if !(1..=54000).contains(&frames)||end<=old.timeline.start.ticks||end>frames{return Err(err("Ripple duration outside limits"))}
+                if frames<=0||frames as u64>super::timebase::Clock::new(d.sequence.profile.fps)?.max_frames()||end<=old.timeline.start.ticks||end>frames{return Err(err("Ripple duration outside limits"))}
                 let old_frames=d.sequence.frames;let samples=d.sequence.profile.checked_samples_at(frames.try_into()?)?;
                 // Global ripple: all subsequent items follow, except the full-span music bed.
                 for track in &mut d.sequence.tracks {for item in &mut track.items {
