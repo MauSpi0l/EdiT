@@ -74,6 +74,9 @@ for c in cases:
         r=q["result"]; av=[s for s in r["streams"] if s["kind"] in ("audio","video")]
         if not av or any(s["status"]!="decoded_sample" for s in av):q["status"]="fail"
     row["stages"]["studio_decode_sample"]=q
+    # Full external decode of the entire generated short file, separate from native evidence.
+    full,_=stage(["ffmpeg","-v","error","-xerror","-i",p,"-map","0:v?","-map","0:a?","-f","null","-"])
+    row["stages"]["external_full_decode"]=full
     if c["inspect"]:
         kind=c["inspect"]
         args=[craft,"inspect-"+kind,p] if kind in ("mp4","mkv") else [craft,"inspect-container",p,kind]
@@ -98,11 +101,28 @@ for c in cases:
     rows.append(row)
     print(c["name"],json.dumps({k:v["status"] for k,v in row["stages"].items()}),flush=True)
 summary={}
-for k in ("generate","studio_decode_sample","native_container","native_decode"):
+for k in ("generate","studio_decode_sample","external_full_decode","native_container","native_decode"):
     vals=[r["stages"][k]["status"] for r in rows if k in r["stages"]]
     summary[k]={s:vals.count(s) for s in sorted(set(vals))}
-fail=[r["name"] for r in rows if r["required"] and (r["stages"]["generate"]["status"]!="pass" or r["stages"].get("studio_decode_sample",{}).get("status")!="pass")]
-report={"scope":"generated tiny media, first decoded sample per A/V stream; native decode checks only specified routes; not timeline or export certification","cases":len(cases),"summary":summary,"required_external_failures":fail,"rows":rows}
+fail=[r["name"] for r in rows if r["required"] and (r["stages"]["generate"]["status"]!="pass" or r["stages"].get("studio_decode_sample",{}).get("status")!="pass" or r["stages"].get("external_full_decode",{}).get("status")!="pass")]
+# Encode/decode roundtrip on PCM fixture; lossless must preserve the decoded bytes.
+roundtrips=[]
+wav=root/"pcm_wav.wav"
+for fmt,ext in [("wav","wav"),("flac","flac"),("aac","m4a")]:
+    dest=root/("native-encoded-"+fmt+"."+ext)
+    enc,_=stage([craft,"encode-audio",wav,dest,fmt])
+    row={"format":fmt,"encode":enc}
+    if enc["status"]=="pass":
+        dec,pcm=stage([craft,"audio-mono48",dest])
+        row["decode"]=dec
+        if fmt in ("wav","flac"):
+            rc,ref,_,_=run(["ffmpeg","-v","error","-i",wav,"-f","f32le","-"])
+            row["lossless_equal"]=rc==0 and pcm==ref
+            if not row["lossless_equal"]:dec["status"]="fail"
+        elif not pcm or len(pcm)%4 or not all(math.isfinite(x[0]) for x in struct.iter_unpack("<f",pcm)):
+            dec["status"]="fail"
+    roundtrips.append(row)
+report={"native_audio_roundtrips":roundtrips,"scope":"generated tiny media, first decoded sample per A/V stream; native decode checks only specified routes; not timeline or export certification","cases":len(cases),"summary":summary,"required_external_failures":fail,"rows":rows}
 (root/"matrix.json").write_text(json.dumps(report,indent=2))
 print(json.dumps({"cases":len(cases),"summary":summary,"required_external_failures":fail}))
 if fail:sys.exit(1)
