@@ -105,7 +105,7 @@ impl NativeLayer{
   let mut mask=[0.,0.,0.,1.,1.,0.,0.];
   if let Some(m)=&l.mask{let center=crate::tracking::center(&l.mask_keys,frame,m.center);mask=[match m.shape{Shape::Rectangle=>1.,Shape::Ellipse=>2.},center[0],center[1],m.size[0],m.size[1],m.feather,if m.invert{1.}else{0.}];}
   let params=[animated(&l.zoom_keys,frame,l.zoom),animated(&l.x_keys,frame,l.position[0]),animated(&l.y_keys,frame,l.position[1]),animated(&l.rotation_keys,frame,l.rotation_deg).to_radians(),animated(&l.opacity_keys,frame,l.opacity),2f32.powf(l.exposure_ev),if l.flip{1.}else{0.},mask[0],mask[1],mask[2],mask[3],mask[4],mask[5],mask[6]];
-  params.iter().all(|v|v.is_finite()).then_some(Self{clip_id,ordinal,params})
+  (params.iter().all(|v|v.is_finite())&&(0.05..=8.).contains(&params[0])&&params[1].abs()<=4.&&params[2].abs()<=4.&&params[3].abs()<=64.&&(0.0..=1.).contains(&params[4])&&(0.0625..=16.).contains(&params[5])&&params[8].abs()<=2.&&params[9].abs()<=2.&&(0.001..=4.).contains(&params[10])&&(0.001..=4.).contains(&params[11])&&(0.0..=1.).contains(&params[12])).then_some(Self{clip_id,ordinal,params})
  }
 }
 pub trait HdrSurfaceSink{
