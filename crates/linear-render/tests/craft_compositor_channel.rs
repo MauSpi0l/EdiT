@@ -55,3 +55,20 @@ fn persistent_preview_matches_reference(){
  }
  assert!(persistent.frames(4,1,&||true).is_err());assert!(persistent.frames(4,1,&||false).is_err());
 }
+
+#[test]
+#[ignore="requires provider and generated video"]
+fn mapped_preview_matches_pipe_and_rejects_stale(){
+ use douno_linear_render::craft_preview::PersistentPreview;
+ let path=PathBuf::from(std::env::var_os("EDIT_CRAFT_FIXTURES").unwrap()).join("source.mp4");
+ let sha=douno_media_io::hash(&path).unwrap();
+ let mut pipe=PersistentPreview::open(&path,&sha,&||false).unwrap();
+ let mut mapped=PersistentPreview::open_shared(&path,&sha,&||false).unwrap();
+ for(start,count)in [(0,4),(4,4),(5,2),(8,4),(0,2),(2,2)]{
+  let a=pipe.frames(start,count,&||false).unwrap();let b=mapped.frames(start,count,&||false).unwrap();
+  assert_eq!(a.rgb,b.rgb);assert_eq!(a.pts,b.pts);assert_eq!(a.decoder_opens,b.decoder_opens);assert_eq!(a.packets_decoded,b.packets_decoded);
+  assert_eq!(a.pipe_payload_bytes,b.mapped_payload_bytes);assert!(a.pipe_payload_bytes>0);assert_eq!(b.pipe_payload_bytes,0);
+  assert_eq!(a.mapped_payload_bytes,0);
+ }
+ assert!(mapped.frames(4,1,&||true).is_err());assert!(mapped.frames(4,1,&||false).is_err());
+}
