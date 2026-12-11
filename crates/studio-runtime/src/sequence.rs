@@ -280,6 +280,23 @@ pub(crate) fn prepare_hdr_monitor(journal:&Path,revision:u64,document_hash:&str)
  if p.status.revision!=revision||p.status.document_sha256!=document_hash{return Err(err("Journal changed; reload HDR monitor"))}
  Ok((p.timeline,p.style,false))
 }
+/// Portable probe of the exact native monitor packet and seek route. Does not call Present.
+pub fn hdr_monitor_probe(journal:&Path,out:&Path,frames:&[u64],r:&Runner)->Result<Value>{
+ if out.exists()||frames.is_empty()||frames.len()>32{return Err(err("New monitor probe directory and 1–32 frames required"))}
+ let cfg=linear::hdr_delivery::Settings::default();let p=prepare_mode(journal,r,Some(&cfg))?;
+ if frames.iter().any(|f|*f>=p.frames){return Err(err("Monitor probe frame outside sequence"))}
+ let mut engine=linear::Engine::new_hdr_monitor(&p.timeline,&p.style,linear::budget_default(),&cfg)?;
+ let t=std::time::Instant::now();let stage=Temp::new(parent(out))?;let mut bytes=Vec::new();let mut records=Vec::new();
+ for (i,&frame) in frames.iter().enumerate(){
+  engine.hdr_pq10(frame,&mut bytes,&||r.check().is_err())?;
+  let name=format!("frame-{i}.pq10");let file=stage.0.join(&name);fs::write(&file,&bytes)?;
+  records.push(json!({"frame":frame,"file":name,"sha256":hash(&file)?,"bytes":bytes.len()}));
+ }
+ engine.verify_sources()?;if fingerprint(&p.original)?!=p.input_hash{return Err(err("Monitor probe sources changed"))}
+ let status=commands::status(journal)?;if status.revision!=p.status.revision||status.document_sha256!=p.status.document_sha256{return Err(err("Monitor probe revision changed"))}
+ let report=json!({"scope":"native PQ10 packet only; not physical presentation","revision":p.status.revision,"width":engine.width,"height":engine.height,"decoder_opens":engine.opens,"elapsed_ms":t.elapsed().as_millis(),"frames":records});
+ save_new(&stage.0.join("report.json"),&report)?;fs::rename(&stage.0,out)?;Ok(report)
+}
 pub fn proof_hdr(journal:&Path,frame:u64,out:&Path,r:&Runner,cfg:&linear::hdr_delivery::Settings)->Result<Value>{
  let p=prepare_mode(journal,r,Some(cfg))?;if out.exists()||frame>=p.frames{return Err(err("New proof and valid frame required"))}
  let mut e=linear::Engine::new_hdr(&p.timeline,&p.style,linear::budget_default(),cfg)?;
