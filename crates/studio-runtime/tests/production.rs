@@ -585,7 +585,29 @@ fn color_studio_visual_roundtrip(){
  let film_saved=value(json!({"method":"commit","request":film_req}));assert_eq!(film_saved["document_sha256"],film_proof["proposed_document_sha256"]);assert_eq!(proof_at(&film_saved,2),film_pixels);
  let film_undo=value(json!({"method":"commit","request":{"expected_revision":film_saved["revision"],"request_id":"visual-c5-film-undo","change":{"action":"undo"}}}));assert_eq!(proof_at(&film_undo,2),film_original);
  let film_redo=value(json!({"method":"commit","request":{"expected_revision":film_undo["revision"],"request_id":"visual-c5-film-redo","change":{"action":"redo"}}}));assert_eq!(proof_at(&film_redo,2),film_pixels);
+
+ // Shared camera matrix is journal-persistent and affects both instances of
+ // the same verified source. This is routing evidence, not camera accuracy.
+ let group_req=json!({"expected_revision":film_redo["revision"],"request_id":"visual-c6-group","change":{"action":"edit","ops":[{"op":"set_camera_group","group":{"id":"cam-a","name":"Camera A","sources":[item["source_id"]],"matrix_ppm":[[900000,0,0],[0,1000000,0],[0,0,1000000]]}}]}});
+ let gproof=value(json!({"method":"color_preview","request":group_req,"frame":2,"visual":true}));
+ let gp=from_hex(gproof["after_ppm_hex"].as_str().unwrap());assert_ne!(gp,film_pixels);
+ let gs=value(json!({"method":"commit","request":group_req}));assert_eq!(gs["document_sha256"],gproof["proposed_document_sha256"]);assert_eq!(proof_at(&gs,2),gp);
+ assert_eq!(value(json!({"method":"view"}))["camera_groups"][0]["id"],"cam-a");
+ let gu=value(json!({"method":"commit","request":{"expected_revision":gs["revision"],"request_id":"visual-c6-group-undo","change":{"action":"undo"}}}));assert_eq!(proof_at(&gu,2),film_pixels);
+ let gr=value(json!({"method":"commit","request":{"expected_revision":gu["revision"],"request_id":"visual-c6-group-redo","change":{"action":"redo"}}}));assert_eq!(proof_at(&gr,2),gp);
+ let seed=value(json!({"method":"spatial_source","revision":gr["revision"],"document_sha256":gr["document_sha256"],"id":"angle:second","local":2}));
+ let tracked=value(json!({"method":"spatial_propagate","revision":gr["revision"],"document_sha256":gr["document_sha256"],"id":"angle:second","local":2,"count":3,"seed_sha256":seed["seed_sha256"],"mask":selected["proposal"]["selection"]["masks"][0],"invert":false}));
+ assert_eq!(tracked["proposal"]["selection"]["masks"][0],selected["proposal"]["selection"]["masks"][0]);
+ let read=load(gr["revision"].as_u64().unwrap(),gr["document_sha256"].as_str().unwrap());
+ let temporal=value(json!({"method":"color_intelligence","revision":gr["revision"],"document_sha256":gr["document_sha256"],"id":item["id"],"reference":null,"base":read["program"],"recipe":null,"window":[0,6],"strength":1000000}));
+ assert_eq!(temporal["positions"],json!([0,1,2,3,4,5]));assert!(temporal["proposal"]["after_ev_rms"].as_f64().unwrap()<=temporal["proposal"]["before_ev_rms"].as_f64().unwrap()+0.0001);
  value(json!({"method":"close"}));worker.join().unwrap();
- let out=dir.join("graded.mp4");let report=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(report["frames"],6);assert!(out.is_file());assert_eq!(hash(std::path::Path::new(&p.shots[0].path)).unwrap(),p.shots[0].sha256);
- println!("COLOR_STUDIO_C1_ACCEPTANCE {}",json!({"actual_proof_changed":true,"preview_commit_pixel_equal":true,"undo_redo_pixel_equal":true,"grade_reloaded":true,"rgb_parade":true,"auto_diagnosis":true,"digital_scope_calibration":true,"independent_interval_pixel_equal":true,"outside_interval_unchanged":true,"remove_restores_original_composition":true,"export_active_adjustment":true,"original_unchanged":true,"creative_parallel_mix":true,"aligned_source_comparison":true,"atomic_two_clip_grade_pixel_equal":true,"batch_undo_redo_pixel_equal":true,"spatial_source_verified":true,"reviewed_raster_import_nonmutating":true,"spatial_preview_commit_equal":true,"spatial_outside_frame_equal":true,"spatial_undo_redo_equal":true,"brand_graph_measured":true,"hdr_pq10_preview_changed":true,"film_preview_commit_undo_redo_equal":true,"export_frames":6}));
+ let out=dir.join("graded.mp4");let report=sequence::render(&j,&out,&dir.join("cache"),&r,128).unwrap();assert_eq!(report["frames"],6);assert!(out.is_file());
+ assert_eq!(report["color_tags_verified"],true);
+ let stamp=commands::status(&j).unwrap();let audit=sequence::audit_color_delivery(&j,&out,stamp.revision,&stamp.document_sha256,report["sha256"].as_str().unwrap(),&r).unwrap();
+ assert_eq!(audit["frames"].as_array().unwrap().len(),3);
+ assert!(audit["frames"].as_array().unwrap().iter().all(|f|f["mean_de00"].as_f64().is_some_and(|v|v.is_finite())&&f["cells"]==144));
+ println!("COLOR_C6_DELIVERY_AUDIT {}",audit);
+assert_eq!(hash(std::path::Path::new(&p.shots[0].path)).unwrap(),p.shots[0].sha256);
+ println!("COLOR_STUDIO_C1_ACCEPTANCE {}",json!({"actual_proof_changed":true,"preview_commit_pixel_equal":true,"undo_redo_pixel_equal":true,"grade_reloaded":true,"rgb_parade":true,"auto_diagnosis":true,"digital_scope_calibration":true,"independent_interval_pixel_equal":true,"outside_interval_unchanged":true,"remove_restores_original_composition":true,"export_active_adjustment":true,"original_unchanged":true,"creative_parallel_mix":true,"aligned_source_comparison":true,"atomic_two_clip_grade_pixel_equal":true,"batch_undo_redo_pixel_equal":true,"spatial_source_verified":true,"reviewed_raster_import_nonmutating":true,"spatial_preview_commit_equal":true,"spatial_outside_frame_equal":true,"spatial_undo_redo_equal":true,"brand_graph_measured":true,"hdr_pq10_preview_changed":true,"film_preview_commit_undo_redo_equal":true,"camera_group_preview_commit_undo_redo_equal":true,"provider_seed_retained":true,"temporal_proposal_nonregression":true,"delivery_color_tags_and_sampled_audit":true,"export_frames":6}));
 }
