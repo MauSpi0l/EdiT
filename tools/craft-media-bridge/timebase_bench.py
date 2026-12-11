@@ -1,6 +1,6 @@
 """Multi-rate end-to-end journal, proof, exact audio range, delivery and late seek.
 No physical playback claim. Base/asset files never overwritten."""
-import pathlib,subprocess,sys,json,hashlib,struct,os,queue,threading,urllib.request,secrets
+import pathlib,subprocess,sys,json,hashlib,struct,os,queue,threading,urllib.request,urllib.error,secrets
 exe=pathlib.Path(sys.argv[1]).resolve();root=pathlib.Path(sys.argv[2]).resolve();root.mkdir(parents=True,exist_ok=True)
 def cmd(*args,ok=True):
     p=subprocess.run([str(exe),*map(str,args)],capture_output=True,timeout=180)
@@ -28,7 +28,9 @@ def get_batch(j,start,count):
         line=q.get(timeout=30);origin=line.split("Open ",1)[1].split("/#",1)[0]
         def rpc(v,binary=False):
             req=urllib.request.Request(origin+"/rpc",json.dumps(v).encode(),headers={"Content-Type":"application/json","X-Luma-Token":token,"Origin":origin})
-            with urllib.request.urlopen(req,timeout=120) as r: data=r.read()
+            try:
+                with urllib.request.urlopen(req,timeout=120) as r: data=r.read()
+            except urllib.error.HTTPError as e:raise AssertionError((v,e.code,e.read().decode(errors="replace"))) from e
             return data if binary else json.loads(data)
         view=rpc({"method":"view"});stamp=view["status"];n=view["profile"]["fps"]["num"];d=view["profile"]["fps"]["den"]
         data=rpc({"method":"av_batch","revision":stamp["revision"],"document_sha256":stamp["document_sha256"],"start":start,"count":count,"mix":{}},True)
