@@ -149,7 +149,15 @@ static int resident_self_test(){
  for(UINT y=0;y<3;y+=2)for(UINT x=0;x<5;x+=3){
   UINT tw=std::min(3u,5-x),th=std::min(2u,3-y);
   gpu.begin_tile(x,y,tw,th);std::vector<std::array<float,4>> a(tw*th,{.08f,.08f,.08f,1.f}),b(tw*th,{.01f,.01f,.01f,.5f});
-  gpu.layer(a.data(),UINT(a.size()*16));gpu.solid(b.front().data());gpu.end_tile();
+  if(x==0&&y==0){
+   D3D11_BUFFER_DESC bd{};bd.ByteWidth=UINT(a.size()*16);bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_SHADER_RESOURCE;bd.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;bd.StructureByteStride=16;
+   D3D11_SUBRESOURCE_DATA data{};data.pSysMem=a.data();ComPtr<ID3D11Buffer> input;
+   check(dev->CreateBuffer(&bd,&data,&input),"WARP external GPU buffer");
+   D3D11_SHADER_RESOURCE_VIEW_DESC sd{};sd.Format=DXGI_FORMAT_UNKNOWN;sd.ViewDimension=D3D11_SRV_DIMENSION_BUFFER;sd.Buffer.NumElements=UINT(a.size());
+   ComPtr<ID3D11ShaderResourceView> view;check(dev->CreateShaderResourceView(input.Get(),&sd,&view),"WARP external GPU SRV");
+   gpu.layer_view(view.Get());
+  }else gpu.layer(a.data(),UINT(a.size()*16));
+  gpu.solid(b.front().data());gpu.end_tile();
  }
  gpu.finish();D3D11_TEXTURE2D_DESC d{};gpu.texture(0,17)->GetDesc(&d);d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
  ComPtr<ID3D11Texture2D> read;check(dev->CreateTexture2D(&d,nullptr,&read),"WARP readback");
