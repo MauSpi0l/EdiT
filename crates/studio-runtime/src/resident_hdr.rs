@@ -141,6 +141,7 @@ impl HdrSurfaceSink for Pipe{
  fn scene_pass(&mut self,pass:&linear::scene_program::GpuPass,scale:f32)->Result<()>{
   use linear::scene_program::GpuPass;
   match pass{
+   GpuPass::Affine{data}=>{let mut d=*data;d[8][1]=scale;let mut b=Vec::with_capacity(144);for row in d{for v in row{b.extend(v.to_le_bytes())}}self.packet(b"GAFF",&b)},
    GpuPass::Exposure(g,s)=>{let mut b=Vec::with_capacity(8);for v in [*g,*s]{b.extend(v.to_le_bytes())}self.packet(b"GEXP",&b)},
    GpuPass::Curve{data,axis,strength,extra}=>{if data.len()<3||data.len()>511||(data.len()-1)%2!=0{return Err("Resident curve coefficient budget".into())}let mut b=Vec::with_capacity(16+data.len()*16);for v in [*axis,*extra,strength.to_bits(),scale.to_bits()]{b.extend(v.to_le_bytes())}for row in data{for v in row{b.extend(v.to_le_bytes())}}self.packet(b"GCRV",&b)}
   }

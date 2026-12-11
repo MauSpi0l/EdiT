@@ -10,6 +10,18 @@ static const char* resident_hlsl=R"HLSL(
 cbuffer Tile : register(b0) { uint tw, th, ox, oy; uint op; float knee, peak, pad; float4 solid; };
 StructuredBuffer<float4> layer : register(t0);
 RWStructuredBuffer<float4> accum : register(u0);
+float ramp(float v){float t=saturate(v);return t*t*(3-2*t);}
+float4 affine_grade(float4 b,float2 uv){
+ float scale=layer[8].y;float3 x=b.rgb/scale;float l=dot(x,layer[3].rgb);float4 inf=layer[4];float w=layer[3].w;float ev=log2(max(l,1e-30))-log2(.18);
+ if(inf.x==1)w*=ramp((ev-inf.y+inf.w)/inf.w)*ramp((inf.z+inf.w-ev)/inf.w);
+ if(inf.x==2)w*=1-ramp((ev-inf.y+inf.w)/inf.w);
+ if(inf.x==3)w*=ramp((ev-inf.y)/inf.w);
+ float4 r=layer[5];if(r.z>=0){float d=min(min(uv.x-r.x,r.x+r.z-uv.x),min(uv.y-r.y,r.y+r.w-uv.y));w*=ramp(d/.02);}
+ float4 k=layer[6];if(k.z>=0){float2 d=max(max(k.xy-uv,uv-k.xy-k.zw),0);w*=ramp(length(d)/.02);}
+ float4 c=layer[7];if(c.w>=0)w*=ramp((length(x-c.rgb)-c.w)/.02);
+ if(layer[8].x>0)w*=ramp((.5-l)/.1);if(w==0)return b;
+ float4 q=float4(x,1);float3 y=float3(dot(layer[0],q),dot(layer[1],q),dot(layer[2],q));return float4((x*(1-w)+y*w)*scale,b.a);
+}
 float scene_curve(float x,uint count,uint extra){
  float4 first=layer[1],last=layer[1+2*(count-1)];
  if(x<first.x)return extra==1?first.z:first.z+(x-first.x)*layer[2].y/(first.y-first.x);
@@ -24,6 +36,7 @@ void cs(uint3 id:SV_DispatchThreadID) {
  if(i>=tw*th)return;
  if(op==0){accum[i]=float4(0,0,0,1);return;}
  float4 d=accum[i];
+ if(op==5){float2 uv=float2((ox+i%tw+.5)/solid.x,(oy+i/tw+.5)/solid.y);accum[i]=affine_grade(d,uv);return;}
  if(op==3){d.rgb=d.rgb*(1-solid.y)+(d.rgb*solid.x)*solid.y;accum[i]=d;return;}
  if(op==4){uint axis=(uint)solid.x,extra=(uint)solid.y,count=(uint)pad;float amount=solid.z,scale=solid.w;float3 x=d.rgb/scale,y=x;
   if(axis==0)y=float3(scene_curve(x.x,count,extra),scene_curve(x.y,count,extra),scene_curve(x.z,count,extra));
@@ -136,6 +149,7 @@ public:
   dispatch(1,view);++layers;
  }
  void solid(const float* rgba){require(tile&&layers<256,"resident uniform layer count");for(UINT i=0;i<4;i++){require(std::isfinite(rgba[i]),"resident nonfinite solid");p.solid[i]=rgba[i];}dispatch(2);++layers;}
+ void scene_affine(const float* data){require(tile&&cap>=9,"resident affine capacity");for(UINT i=0;i<36;i++)require(std::isfinite(data[i]),"resident affine nonfinite");require(data[33]>0,"resident affine scale");D3D11_BOX box{0,0,0,144,1,1};ctx->UpdateSubresource(src.Get(),0,&box,data,0,0);p.solid[0]=float(w);p.solid[1]=float(h);dispatch(5);}
  void scene_exposure(float gain,float strength){require(tile&&std::isfinite(gain)&&gain>0&&gain<=65536&&std::isfinite(strength)&&strength>=0&&strength<=1,"resident scene exposure");p.solid[0]=gain;p.solid[1]=strength;dispatch(3);}
  void scene_curve(const float* data,UINT rows,UINT axis,UINT extra,float strength,float scale){
   require(tile&&rows>=3&&rows<=511&&rows<=cap&&(rows-1)%2==0&&axis<=4&&extra<=1&&std::isfinite(strength)&&strength>=0&&strength<=1&&std::isfinite(scale)&&scale>0,"resident scene curve");
