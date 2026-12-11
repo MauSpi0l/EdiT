@@ -77,6 +77,7 @@ int main(int argc,char** argv){try{
  ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;D3D_FEATURE_LEVEL level;
  check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device,&level,&context),"D3D11 hardware device");
  ComPtr<IDXGIDevice> dx;check(device.As(&dx),"IDXGIDevice");ComPtr<IDXGIAdapter> adapter;check(dx->GetAdapter(&adapter),"GetAdapter");
+ ComPtr<IDXGIAdapter1> actual;check(adapter.As(&actual),"adapter identity");DXGI_ADAPTER_DESC1 ad{};check(actual->GetDesc1(&ad),"adapter descriptor");require((ad.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)==0,"software GPU forbidden in native presentation");std::fprintf(stderr,"EdiT hardware adapter vendor=%04x device=%04x LUID=%08x:%08x\n",ad.VendorId,ad.DeviceId,static_cast<unsigned>(ad.AdapterLuid.HighPart),ad.AdapterLuid.LowPart);
  ComPtr<IDXGIFactory2> factory;check(adapter->GetParent(IID_PPV_ARGS(&factory)),"factory");
  DXGI_SWAP_CHAIN_DESC1 sd{};sd.Width=static_cast<UINT>(w);sd.Height=static_cast<UINT>(h);sd.Format=DXGI_FORMAT_R10G10B10A2_UNORM;sd.SampleDesc.Count=1;sd.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;sd.BufferCount=2;sd.Scaling=DXGI_SCALING_STRETCH;sd.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;sd.AlphaMode=DXGI_ALPHA_MODE_IGNORE;sd.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
  ComPtr<IDXGISwapChain1> s1;check(factory->CreateSwapChainForHwnd(device.Get(),hwnd,&sd,nullptr,nullptr,&s1),"CreateSwapChainForHwnd");check(factory->MakeWindowAssociation(hwnd,DXGI_MWA_NO_ALT_ENTER),"MakeWindowAssociation");
@@ -97,10 +98,11 @@ int main(int argc,char** argv){try{
    if(!gpu)gpu=std::make_unique<ResidentGpu>(device.Get(),context.Get(),UINT(w),UINT(h),resident_slots(UINT(w),UINT(h)));
    gpu->begin(le32(bytes.data()),id,read_f32(bytes.data()+4),read_f32(bytes.data()+8));building=true;active=id;continue;
   }
-  if(is("TILE")||is("LAYR")||is("TEND")||is("GEND")){
+  if(is("TILE")||is("LAYR")||is("SOLI")||is("TEND")||is("GEND")){
    require(gpu&&building&&active==id,"resident build identity");
    if(is("TILE")){payload(16);gpu->begin_tile(le32(bytes.data()),le32(bytes.data()+4),le32(bytes.data()+8),le32(bytes.data()+12));}
    else if(is("LAYR")){payload(gpu->layer_bytes());gpu->layer(bytes.data(),len);}
+   else if(is("SOLI")){payload(16);float rgba[4];for(UINT i=0;i<4;i++)rgba[i]=read_f32(bytes.data()+4*i);gpu->solid(rgba);}
    else if(is("TEND")){payload(0);gpu->end_tile();}
    else{payload(0);gpu->finish();building=false;ack("RDY8");send_exact(header+8,8);}
    continue;
