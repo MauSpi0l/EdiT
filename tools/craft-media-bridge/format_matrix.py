@@ -32,10 +32,10 @@ cases=[
  video("av1_mp4","mp4","libaom-av1",["-cpu-used","8","-row-mt","0"],"mp4","mp4",False),
  video("prores_mov","mov","prores_ks",["-pix_fmt","yuv422p10le"],"mp4","mp4"),
  video("mjpeg_mov","mov","mjpeg",["-pix_fmt","yuvj420p"],"mp4","mp4"),
- video("vp8_webm","webm","libvpx",[],None,"mkv"),
- video("vp9_webm","webm","libvpx-vp9",["-deadline","realtime"],None,"mkv"),
- video("ffv1_mkv","mkv","ffv1",[],None,"mkv"),
- video("h264_mkv","mkv","libx264",[],None,"mkv"),
+ video("vp8_webm","webm","libvpx",[],"mkv","mkv"),
+ video("vp9_webm","webm","libvpx-vp9",["-deadline","realtime"],"mkv","mkv"),
+ video("ffv1_mkv","mkv","ffv1",[],"mkv","mkv"),
+ video("h264_mkv","mkv","libx264",[],"mkv","mkv"),
  video("mpeg4_avi","avi","mpeg4",[],None,"avi"),
  video("mjpeg_avi","avi","mjpeg",["-pix_fmt","yuvj420p"],None,"avi"),
  video("mpeg2_ts","ts","mpeg2video",[],None,"mpegts"),
@@ -83,8 +83,8 @@ for c in cases:
         st,_=stage(args,True)
         if st["status"]=="pass" and not st["result"].get("tracks"):st["status"]="fail"
         row["stages"]["native_container"]=st
-    if c["native"]=="mp4":
-        st,_=stage([craft,"decode-video",p,"64"],True)
+    if c["native"] in ("mp4","mkv"):
+        st,_=stage([craft,"decode-video" if c["native"]=="mp4" else "decode-mkv",p,"64"],True)
         if st["status"]=="pass" and (st["result"].get("frames")!=5 or not st["result"].get("complete")):st["status"]="fail"
         row["stages"]["native_decode"]=st
     elif c["native"]=="audio":
