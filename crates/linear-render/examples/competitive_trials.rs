@@ -24,6 +24,7 @@ struct Study{schema:String,hardware:Value,versions:BTreeMap<String,String>,tasks
 #[serde(deny_unknown_fields)]
 struct Action{at_ms:f64,kind:String}
 fn q(v:&[f64],p:f64)->f64{let mut v=v.to_vec();v.sort_by(f64::total_cmp);v[((v.len()as f64*p).ceil()as usize).clamp(1,v.len())-1]}
+fn median(v:&[f64])->f64{let mut v=v.to_vec();v.sort_by(f64::total_cmp);(v[(v.len()-1)/2]+v[v.len()/2])/2.}
 fn metrics(t:&Task,root:&Path,out:&FileRef)->Result<(f64,f64,usize)>{
  let n=t.width.checked_mul(t.height).and_then(|n|n.checked_mul(t.frames)).ok_or("Geometry overflow")?;
  if n==0||n>10_000_000||!t.max_p99_scaled.is_finite()||t.max_p99_scaled<=0.||!t.max_delta_e00.is_finite()||t.max_delta_e00<=0.||t.max_delta_e00>1.{return Err("Invalid study bounds".into())}
@@ -60,7 +61,7 @@ fn run(study:Study,root:&Path)->Result<Value>{
   // Each editor must appear in each order position; avoid always learning on one editor first.
   if editors.iter().any(|e|group.iter().map(|v|v[*e].4).collect::<BTreeSet<_>>().len()!=3){return Err("Counterbalanced editor order required".into())}
   for e in ["Premiere","DaVinci"]{let mut actions=vec![];let mut elapsed=vec![];let mut latency=vec![];for v in &group{let a=v["EdiT"];let b=v[e];if a.3&&b.3{actions.push(1.-a.0 as f64/b.0 as f64);elapsed.push(1.-a.1/b.1);latency.push(a.2);}}
-   let admissible=actions.len()==group.len();comparisons.push(json!({"task":task,"against":e,"paired_operators":group.len(),"quality_matched_pairs":actions.len(),"median_manual_action_reduction":if admissible{Some(q(&actions,0.5))}else{None},"median_elapsed_reduction":if admissible{Some(q(&elapsed,0.5))}else{None},"edit_interaction_worst_operator_p95_ms":if admissible{Some(latency.iter().copied().fold(0.,f64::max))}else{None},"action_goal_met":admissible&&q(&actions,0.5)>=0.30,"latency_goal_met":admissible&&latency.iter().all(|x|*x<=50.)}));
+   let admissible=actions.len()==group.len();comparisons.push(json!({"task":task,"against":e,"paired_operators":group.len(),"quality_matched_pairs":actions.len(),"median_manual_action_reduction":if admissible{Some(median(&actions))}else{None},"median_elapsed_reduction":if admissible{Some(median(&elapsed))}else{None},"edit_interaction_worst_operator_p95_ms":if admissible{Some(latency.iter().copied().fold(0.,f64::max))}else{None},"action_goal_met":admissible&&median(&actions)>=0.30,"latency_goal_met":admissible&&latency.iter().all(|x|*x<=50.)}));
   }
  }
  Ok(json!({"scope":"operator-supplied matched study; evidence hashes verified, qualification and telemetry not independently authenticated","hardware":study.hardware,"versions":study.versions,"rows":rows,"comparisons":comparisons,"physical_certified":false,"monitor_certified":false}))

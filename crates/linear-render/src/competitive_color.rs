@@ -73,7 +73,7 @@ pub fn run(dir:&Path,commit:&str,gpu:bool)->Result<Value>{
  for(case,name)in CASES.iter().enumerate(){let mut src=vec![];let mut output=vec![];let mut fp64=vec![];let mut errors=vec![];let mut neutral_mismatch=0;let mut reversibility=0f64;let mut ingress=0f64;let mut native_wire=vec![];
   for frame in 0..FRAMES{let(mut c,wire,e)=fixture(case,frame)?;ingress=ingress.max(e);if let Some(w)=wire{native_wire.push(save(dir,&format!("{name}-{frame}.yuv444p10le"),&w)?);}
    let original=c.linear_pixels().to_vec();src.extend(raw(&c));
-   c.apply_scene_program(&SceneProgram::default().prepare(frame as u64)?)?;for(a,b)in original.iter().zip(c.linear_pixels()){neutral_mismatch+=usize::from(a!=b);}
+   c.apply_scene_program(&SceneProgram::default().prepare(frame as u64)?)?;for(a,b)in original.iter().zip(c.linear_pixels()){neutral_mismatch+=usize::from(a.a.to_bits()!=b.a.to_bits()||a.rgb.map(f32::to_bits)!=b.rgb.map(f32::to_bits));}
    c.apply_scene_program(&exposure(2.).prepare(frame as u64)?)?;c.apply_scene_program(&exposure(-2.).prepare(frame as u64)?)?;for(a,b)in original.iter().zip(c.linear_pixels()){for i in 0..3{reversibility=reversibility.max((a.rgb[i]as f64-b.rgb[i]as f64).abs());}}
    c.pixels.copy_from_slice(&original);c.apply_scene_program(&p.prepare(frame as u64)?)?;
    for(a,b)in original.iter().zip(c.linear_pixels()){for i in 0..3{let z=oracle(a.rgb[i]);fp64.extend(z.to_le_bytes());errors.push((z-b.rgb[i]as f64).abs()/z.abs().max(1.));}}
