@@ -956,5 +956,33 @@ $('spatialPropagate').onclick=()=>work(async()=>{
  if(epoch!==formEpoch||s!==spatialSession||!spatialBound()||v.id!==s.id||v.source_sha256!==s.source||v.revision!==s.rev||v.document_sha256!==s.digest||v.seed_sha256!==s.seed)throw Error('Seguimiento obsoleto');
  const p=v.proposal;acceptSpatial(p.selection,'Alfa revisado conservado · '+p.selection.masks.length+'/'+p.requested+' cuadros válidos · '+(p.stopped_at===null?'ventana completada':'detenido en '+p.stopped_at)+'\n'+v.scope)
 });
+
+function ce2Build(){
+ const mode=$('ce2Preset').value,strength=Number($('ce2Strength').value),mid=Number($('ce2Mid').value),interpolation=$('ce2Interp').value;
+ const controls=[];let influence={kind:'all'},operations=[];
+ if(mode==='light'){influence={kind:'shadows',end:0,feather:2};operations=[{kind:'exposure',ev:.7},{kind:'color_boost',amount:.1,threshold:.3}]}
+ if(mode==='contrast')operations=[{kind:'contrast',pivot:.18,slope:1.15,toe:.12,shoulder:.08,axis:'luminance'}];
+ if(mode==='color')operations=[{kind:'perceptual_saturation',factor:1.08},{kind:'color_boost',amount:.15,threshold:.3}];
+ if(operations.length)controls.push({influence,strength,operations});
+ const curve={points:[[0,0],[.5,mid],[1,1]],interpolation,extrapolation:'linear',periodic:false,monotone:true,no_overshoot:true,tangents:interpolation==='hermite'?[1,1,1]:[]};
+ $('ce2Json').value=JSON.stringify({primaries:{controls},curves:[{axis:'rgb',coordinates:'linear',curve,strength,keys:[],region:null}]},null,2);
+ invalidate();
+}
+function ce2Read(){return JSON.parse($('ce2Json').value)}
+async function ce2Plot(){
+ const p=ce2Read(),curve=p.curves?.[0]?.curve;if(!curve)throw Error('Añade una curva primero');
+ const signature=$('ce2Json').value;
+ const r=await rpc({method:'scene_curve_samples',curve,lo:0,hi:1,count:281});if(signature!==$('ce2Json').value)return;
+ const c=$('ce2Plot'),ctx=c.getContext('2d');ctx.clearRect(0,0,c.width,c.height);ctx.strokeStyle='#6e7888';ctx.beginPath();ctx.moveTo(0,c.height);ctx.lineTo(c.width,0);ctx.stroke();ctx.strokeStyle='#8eb8e7';ctx.beginPath();
+ r.samples.forEach(([x,y],i)=>{const px=x*c.width,py=(1-y)*c.height;if(i===0)ctx.moveTo(px,py);else ctx.lineTo(px,py)});ctx.stroke();$('ce2Status').textContent='Muestras del mismo evaluador Rust: '+r.samples.length;
+}
+for(const id of ['ce2Preset','ce2Strength','ce2Mid','ce2Interp'])$(id).oninput=()=>{ce2Build();work(ce2Plot)};
+$('ce2Json').oninput=invalidate;
+$('ce2PlotButton').onclick=()=>work(ce2Plot);
+$('ce2Load').onclick=()=>work(async()=>{if(!state)throw Error('Sin sesión');if(state.scene_program)$('ce2Json').value=JSON.stringify(state.scene_program,null,2);else ce2Build();invalidate();await ce2Plot()});
+$('ce2Preview').onclick=()=>work(async()=>{if(!state)throw Error('Sin sesión');const program=ce2Read();await ce2Plot();const request=req({action:'edit',ops:[{op:'set_scene_program',program}]});const frame=integer('frame'),epoch=formEpoch;const result=await rpc({method:'color_preview',request,frame,visual:true});if(epoch!==formEpoch)throw Error('Controles cambiaron');$('ce2Status').textContent='Prueba nativa '+result.before_sha256.slice(0,8)+' → '+result.after_sha256.slice(0,8);await previewOps([{op:'set_scene_program',program}]);});
+$('ce2Remove').onclick=()=>work(async()=>{await previewOps([{op:'set_scene_program',program:null}])});
+ce2Build();
+
 $('close').onclick=()=>work(async()=>{await rpc({method:'close'});closed=true;say('Sesión cerrada');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)});
 if(!/^[0-9a-f]{64}$/i.test(token)){say('Abre el enlace de sesión impreso por el motor Rust.');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)}else work(refresh);

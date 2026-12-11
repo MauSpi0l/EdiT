@@ -34,7 +34,7 @@ pub(crate) fn remove(d:&mut migration::Document,id:&str)->Result<()>{
  let mut entries=read(d)?;let n=entries.len();entries.retain(|v|v.id!=id);if entries.len()==n{return Err(err("Unknown timeline color adjustment"))}write(d,entries)
 }
 pub(crate) fn layers(d:&migration::Document)->Result<Vec<ColorLayer>>{let frames=d.sequence.frames.try_into()?;read(d)?.iter().map(|a|a.compile(frames)).collect()}
-pub(crate) fn changed(a:&migration::Document,b:&migration::Document)->bool{a.settings.get(KEY)!=b.settings.get(KEY)||a.settings.get(FILM_KEY)!=b.settings.get(FILM_KEY)||a.settings.get(CAMERA_KEY)!=b.settings.get(CAMERA_KEY)}
+pub(crate) fn changed(a:&migration::Document,b:&migration::Document)->bool{a.settings.get(SCENE_KEY)!=b.settings.get(SCENE_KEY)||a.settings.get(KEY)!=b.settings.get(KEY)||a.settings.get(FILM_KEY)!=b.settings.get(FILM_KEY)||a.settings.get(CAMERA_KEY)!=b.settings.get(CAMERA_KEY)}
 #[cfg(test)]mod tests{use super::*;
  #[test]fn bounded_non_destructive_layer(){let a=Adjustment{id:"grade:one".into(),name:"Exposure".into(),start:2,end:4,enabled:true,grade:VisualGrade{exposure_milli_ev:500,..Default::default()}};let l=a.compile(6).unwrap();assert!(l.active(1).is_none()&&l.active(2).is_some()&&l.active(3).is_some()&&l.active(4).is_none());assert!(a.compile(3).is_err());}
 }
@@ -91,4 +91,20 @@ pub(crate) fn apply_cameras(d:&migration::Document,style:&mut douno_linear_rende
   style.clip_groups.insert(index as u64+1,g.id.clone());
  }}
  }Ok(())
+}
+
+const SCENE_KEY:&str="_edit_scene_program_v1";
+pub(crate) fn scene(d:&migration::Document)->Result<Option<douno_linear_render::scene_program::SceneProgram>>{
+ let Some(v)=d.settings.get(SCENE_KEY)else{return Ok(None)};
+ let p:douno_linear_render::scene_program::SceneProgram=serde_json::from_value(v.clone())?;
+ p.prepare(0)?;
+ let frames:u64=d.sequence.frames.try_into()?;
+ if p.curves.iter().flat_map(|c|&c.keys).any(|k|k.frame>=frames){return Err(err("Scene key outside sequence"))}
+ if d.effects.values().any(|e|e.domain=="color_program_v1")||!read(d)?.is_empty()||d.settings.get(CAMERA_KEY).is_some()||film(d)?!=FilmFinish::default(){return Err(err("Remove legacy color grades before enabling CE2"))}
+ Ok(Some(p))
+}
+pub(crate) fn set_scene(d:&mut migration::Document,v:Option<&serde_json::Value>)->Result<()>{
+ let s=d.settings.as_object_mut().ok_or("Invalid settings")?;
+ if let Some(v)=v{s.insert(SCENE_KEY.into(),v.clone());}else{s.remove(SCENE_KEY);}
+ scene(d)?;Ok(())
 }

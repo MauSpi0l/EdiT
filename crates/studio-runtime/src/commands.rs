@@ -30,6 +30,7 @@ pub enum Edit {
     SetCameraGroup { group:super::timeline_color::CameraGroup },
     RemoveCameraGroup { id:String },
     SetFilmFinish { finish:super::timeline_color::FilmFinish },
+    SetSceneProgram { program:Option<serde_json::Value> },
     SetTimelineColor { adjustment:super::timeline_color::Adjustment },
     RemoveTimelineColor { id:String },
     SetColorProgram { id:String, source_sha256:String, program:douno_linear_render::color_program::Program },
@@ -117,7 +118,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     // Reject any move that changes exact source-sample duration at fractional rates.
     // A future resampling/retime command must handle that explicitly.
     d.sequence.validate()?;
-    super::timeline_color::read(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
+    super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
     for fx in d.effects.values().filter(|e|e.domain=="projective_placement_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;projective_binding(&d,&op)?;}
     if &d == document { return Err(err("No change")); }
     Ok(d)
@@ -141,7 +142,7 @@ pub(crate) fn projective_binding(d:&migration::Document,op:&Edit)->Result<()>{
 }
 fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
     match op {
-            Edit::SetSequenceRate{num,den,floor_boundaries}=>{if !super::timeline_color::read(d)?.is_empty(){return Err(err("Remove timeline color intervals before changing sequence rate"))}super::timebase::change(d,*num,*den,*floor_boundaries)?;},
+            Edit::SetSequenceRate{num,den,floor_boundaries}=>{if super::timeline_color::scene(d)?.is_some()||!super::timeline_color::read(d)?.is_empty(){return Err(err("Remove timeline color intervals before changing sequence rate"))}super::timebase::change(d,*num,*den,*floor_boundaries)?;},
             Edit::RegisterMedia{media}=>super::media_ingestion::register(d,media)?,
             Edit::InsertAudio{id,asset,track,start_frame,frames,source_start}=>super::media_ingestion::insert_audio(d,id,asset,track,*start_frame,*frames,*source_start)?,
             Edit::RemoveAudio{id}=>super::media_ingestion::remove_audio(d,id)?,
@@ -157,6 +158,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::SetCameraGroup{group}=>super::timeline_color::set_camera(d,group)?,
             Edit::RemoveCameraGroup{id}=>super::timeline_color::remove_camera(d,id)?,
             Edit::SetFilmFinish{finish}=>super::timeline_color::set_film(d,finish)?,
+            Edit::SetSceneProgram{program}=>super::timeline_color::set_scene(d,program.as_ref())?,
             Edit::SetTimelineColor{adjustment}=>super::timeline_color::set(d,adjustment)?,
             Edit::RemoveTimelineColor{id}=>super::timeline_color::remove(d,id)?,
             Edit::SetColorProgram{id,source_sha256,program}=>{
