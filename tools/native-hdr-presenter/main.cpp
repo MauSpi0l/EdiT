@@ -96,7 +96,7 @@ int main(int argc,char** argv){try{
  HANDLE waitable=swap->GetFrameLatencyWaitableObject();require(waitable!=nullptr,"waitable swapchain");
  ShowWindow(hwnd,SW_SHOWNOACTIVATE);pump();
  hdr_output(swap.Get(),factory.Get());check(swap->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),"SetColorSpace1");
- const DWORD size=static_cast<DWORD>(w*h*4);std::vector<unsigned char> bytes;std::unique_ptr<ResidentGpu> gpu;bool building=false;uint64_t active=0;
+ const DWORD size=static_cast<DWORD>(w*h*4);std::vector<unsigned char> bytes;std::unique_ptr<ResidentGpu> gpu;bool building=false,tileOpen=false;uint64_t active=0;UINT tileX=0,tileY=0,tileW=0,tileH=0;
  std::unique_ptr<UnifiedGpuOwner> owner;
  if(unified)owner=std::make_unique<UnifiedGpuOwner>(device.Get(),context.Get(),UINT(w),UINT(h),resident_slots(UINT(w),UINT(h)));
  PhysicalTrace trace;uint64_t dispatches=0,lastNative=0;
@@ -106,8 +106,21 @@ int main(int argc,char** argv){try{
   const UINT len=le32(header+4);const uint64_t id=le64(header+8);
   auto is=[&](const char* tag){return std::memcmp(header,tag,4)==0;};
   auto payload=[&](UINT n){require(len==n,"resident packet length");bytes.resize(n);if(n)require(read_exact(bytes.data(),n),"resident packet truncated");};
-  if(is("NSET")||is("NGET")||is("NCLS")){
-   require(owner&&!building,"native owner unavailable or frame building");
+  if(is("NSET")||is("NGET")||is("NCLS")||is("NADV")||is("NLYR")){
+   require(bool(owner),"native owner unavailable");
+   if(is("NADV")){
+    require(building&&!tileOpen&&active==id,"native advance outside frame");payload(8);
+    auto receipt=owner->advance(le32(bytes.data()),le32(bytes.data()+4),id);
+    ack("NRDY");send_exact(header+8,8);send_exact(&receipt.pts,8);send_exact(&receipt.logicalBytes,8);send_exact(&receipt.opens,8);send_exact(receipt.audit.data(),32);continue;
+   }
+   if(is("NLYR")){
+    require(building&&tileOpen&&active==id&&gpu,"native layer outside tile");payload(64);
+    float f[14];for(UINT i=0;i<14;++i){f[i]=read_f32(bytes.data()+8+i*4);require(std::isfinite(f[i]),"nonfinite editorial parameter");}
+    require(f[0]>=.05f&&f[0]<=8&&std::abs(f[1])<=4&&std::abs(f[2])<=4&&std::abs(f[3])<=64&&f[4]>=0&&f[4]<=1&&f[5]>=.0625f&&f[5]<=16&&(f[6]==0||f[6]==1)&&(f[7]==0||f[7]==1||f[7]==2)&&std::abs(f[8])<=2&&std::abs(f[9])<=2&&f[10]>=.001f&&f[10]<=4&&f[11]>=.001f&&f[11]<=4&&f[12]>=0&&f[12]<=1&&(f[13]==0||f[13]==1),"editorial parameter bounds");
+    PlaneBridge::Editorial e{UINT(w),UINT(h),UINT(w),UINT(h),f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9],f[10],f[11],f[12],f[13]};
+    owner->layer(le32(bytes.data()),le32(bytes.data()+4),id,*gpu,tileX,tileY,tileW,tileH,e);++dispatches;continue;
+   }
+   require(!building||(is("NSET")&&!tileOpen&&active==id),"native command during frame");
    if(is("NSET")){
     require(len>=14&&len<=65548,"native open length");payload(len);
     UINT source=le32(bytes.data()),depth=le32(bytes.data()+4),n=le32(bytes.data()+8);
@@ -129,10 +142,10 @@ int main(int argc,char** argv){try{
   }
   if(is("TILE")||is("LAYR")||is("SOLI")||is("TEND")||is("GEND")){
    require(gpu&&building&&active==id,"resident build identity");
-   if(is("TILE")){payload(16);gpu->begin_tile(le32(bytes.data()),le32(bytes.data()+4),le32(bytes.data()+8),le32(bytes.data()+12));++dispatches;}
+   if(is("TILE")){payload(16);tileX=le32(bytes.data());tileY=le32(bytes.data()+4);tileW=le32(bytes.data()+8);tileH=le32(bytes.data()+12);gpu->begin_tile(tileX,tileY,tileW,tileH);tileOpen=true;++dispatches;}
    else if(is("LAYR")){payload(gpu->layer_bytes());gpu->layer(bytes.data(),len);++dispatches;}
    else if(is("SOLI")){payload(16);float rgba[4];for(UINT i=0;i<4;i++)rgba[i]=read_f32(bytes.data()+4*i);gpu->solid(rgba);++dispatches;}
-   else if(is("TEND")){payload(0);gpu->end_tile();++dispatches;}
+   else if(is("TEND")){payload(0);gpu->end_tile();tileOpen=false;++dispatches;}
    else{payload(0);gpu->finish();building=false;ack("RDY8");send_exact(header+8,8);}
    continue;
   }
