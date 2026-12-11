@@ -223,6 +223,13 @@ impl Drop for Session{fn drop(&mut self){self.cancel.store(true,Ordering::Releas
 #[cfg(test)]mod native_timeline_tests{
  use super::*;
  fn index()->douno_media_io::vfr::Index{douno_media_io::vfr::Index{version:1,source:String::new(),width:8,height:6,num:1,den:30000,pts:vec![0,1001,3003,4004],key_ordinals:vec![0,2],end:5005,rgb_hash:String::new(),transfer:"smpte2084".into(),primaries:"bt2020".into(),matrix:"bt2020nc".into(),range:"tv".into()}}
+ #[test]fn confirmed_child_exit_classification(){
+  for code in [2,6,7]{
+   let mut command=if cfg!(windows){let mut c=Command::new("cmd.exe");c.args(["/d","/c",&format!("exit /b {code}")]);c}else{let mut c=Command::new("sh");c.args(["-c",&format!("exit {code}")]);c};
+   let mut child=command.spawn().unwrap();let _=child.wait().unwrap();
+   let e=classify_child(&mut child,err("pipe closed"));assert_eq!(device_lost(e.as_ref()),code==6);
+  }
+ }
  #[test]fn device_loss_type_not_message(){assert!(device_lost(&DeviceLost));assert!(!device_lost(err("native HDR device lost").as_ref()));}
  #[test]fn eviction_and_pinning(){
   assert_eq!(choose_slot([Some((7,2)),Some((8,9))],&[7,9],9),Some(1));
