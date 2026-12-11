@@ -7,3 +7,5 @@ Input 4/5. Stacked on R3 while qualification is unresolved. R3 initial failure: 
 - Grade edits conservatively invalidate existing preview cache by revision. Native compositor uses prepared graph per tile and compiled LUT; existing GPU blend consumes CPU graded surfaces. No new external dependency; no new physical speed claim.
 ## Qualification
 Windows/Linux full cumulative specialized CI and independent actual SDR grade benchmark: mask, graph, LUT, before/after scope hashes, MCP commit exact match, undo/redo and unchanged source/baseline. HDR exposure math unit test and inherited heterogeneous tests; additional integrated HDR grade bench desired. Browser panel added; specialized browser acceptance not yet proven at submission. Do not merge until exact head passes.
+
+Added integrated HDR grade test: keyed +1 EV over native PQ, pre-tone-map >1000 nits preserved, graphics blended afterward. Linux actual browser Color panel acceptance checks nonmutating measured preview and confirmation (Windows CLI/MCP). Pending CI.

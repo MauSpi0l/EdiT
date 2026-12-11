@@ -32,6 +32,7 @@ jobs:
           python3 tools/craft-media-bridge/chromium_layers_bench.py target/debug/douno-studio "$RUNNER_TEMP/chromium-r2" "$CHROMIUM"
           python3 tools/craft-media-bridge/heterogeneous_hdr_bench.py target/debug/douno-studio "$RUNNER_TEMP/heterogeneous" "$CHROMIUM"
           python3 tools/craft-media-bridge/professional_color_bench.py target/debug/douno-studio "$RUNNER_TEMP/pro-color"
+          python3 tools/craft-media-bridge/professional_color_browser.py target/debug/douno-studio "$RUNNER_TEMP/pro-color" "$CHROMIUM"
           python3 tools/craft-media-bridge/authority_bench.py target/debug/douno-studio "$RUNNER_TEMP/authority"
       - if: runner.os == 'Windows'
         shell: pwsh
@@ -58,3 +59,5 @@ jobs:
             ${{ runner.temp }}/authority/authority-report.json
             ${{ runner.temp }}/heterogeneous/heterogeneous-report.json
             ${{ runner.temp }}/pro-color/professional-color-report.json
+            ${{ runner.temp }}/pro-color/color-browser-report.json
+            ${{ runner.temp }}/pro-color/color-studio.png
