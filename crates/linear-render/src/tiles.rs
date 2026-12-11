@@ -18,7 +18,7 @@ pub fn halo(style:&Style)->usize{style.blur.ceil() as usize+(if style.sharpen>0.
 pub fn bytes(w:usize,h:usize,t:usize,halo:usize,provider:Provider)->u64{let pixels=(t+2*halo).min(w)as u64*(t+2*halo).min(h)as u64;w as u64*h as u64*6+pixels*if provider==Provider::Cpu{32}else{192}}
 fn image<'a>(i:&Input<'a>)->Image<'a>{Image{raw:i.image.raw,width:i.image.width,height:i.image.height,transfer:i.image.transfer}}
 pub fn render(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,lut:Option<&Lut3d>,frame:u64,backend:&mut Backend,display:bool,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()> {
- let stride=if linear{12}else if display{3}else{6};out.resize(w.checked_mul(h).and_then(|n|n.checked_mul(stride)).ok_or("output size overflow")?,0);
+ let stride=if display{3}else{6};out.resize(w.checked_mul(h).and_then(|n|n.checked_mul(stride)).ok_or("output size overflow")?,0);
  let max_w=(t+2*halo(style)).min(w);let max_h=(t+2*halo(style)).min(h);let mut canvas=Canvas::new(max_w,max_h)?;let mut source=if backend.enabled(){Canvas::new(max_w,max_h)?}else{Canvas::new(1,1)?};
 
  let simple=style.graph.is_none()&&!style.vignette&&style.blur==0.&&style.sharpen==0.&&!style.spatial.enabled()&&style.grade.is_none()&&lut.is_none()&&style.color_layers.iter().all(|l|{let mut neutral=l.look.clone();neutral.exposure_ev=0.;neutral==crate::looks::Look::default()&&l.pro.is_none()&&l.mask.is_none()&&l.qualifier.is_none()});
