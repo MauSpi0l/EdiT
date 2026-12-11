@@ -202,3 +202,29 @@ fn raster_and_contours_render_and_undo(){
  assert_eq!(a["audio"],b["audio"]);assert_eq!(a["source_video"],b["source_video"]);assert_eq!(a["spatial_inputs"],b["spatial_inputs"]);assert_ne!(a["visual"],b["visual"]);}
  f.request(1,"undo-motion",Action::Undo).unwrap();let undo=douno_studio::timeline_plan::plan(&f.journal(),0,12).unwrap();assert_eq!(before["frames"],undo["frames"]);assert_eq!(before["document_sha256"],undo["document_sha256"]);
 }
+
+#[test] fn multitrack_insert_route_reorder_remove_undo(){
+ use douno_core::project_v2::{Role,Source};
+ let f=Fixture::new();let initial=f.status();
+ let path=f.0.join("original.json");commands::snapshot(&f.journal(),&path).unwrap();
+ let doc:migration::Document=serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+ let red=doc.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==RED).unwrap();
+ let Source::Media(asset)=&red.source else{panic!("media")};
+ let source_start=red.source_range.start.ticks;
+ let r=f.request(0,"multi",Action::Edit{ops:vec![
+  Edit::AddVideoTrack{id:"V2".into()},Edit::AddDialogueTrack{id:"A3".into()},
+  Edit::InsertMedia{id:"overlay".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:Some("A3".into()),start_frame:10,frames:15,source_start}
+ ]}).unwrap();
+ let read=|name:&str|{let p=f.0.join(name);commands::snapshot(&f.journal(),&p).unwrap();serde_json::from_slice::<migration::Document>(&fs::read(p).unwrap()).unwrap()};
+ let d=read("inserted.json");assert_eq!(d.sequence.tracks.iter().filter(|t|t.role==Role::Video).count(),2);
+ assert_eq!(d.sequence.tracks.iter().find(|t|t.id=="A3").unwrap().items[0].id,"a:overlay");
+ assert_eq!(d.sequence.tracks.iter().find(|t|t.id=="V2").unwrap().items[0].timeline.start.ticks,10);
+ assert!(f.request(1,"collision",Action::Edit{ops:vec![Edit::MoveDialogueTrack{video_id:"overlay".into(),track:"A1".into()}]}).is_err());
+ assert_eq!(f.status().document_sha256,r.document_sha256);
+ f.request(1,"reorder",Action::Edit{ops:vec![Edit::ReorderVideoTrack{id:"V2".into(),position:0}]}).unwrap();
+ let d=read("reordered.json");assert_eq!(d.sequence.tracks.iter().filter(|t|t.role==Role::Video).next().unwrap().id,"V2");
+ f.request(2,"remove",Action::Edit{ops:vec![Edit::RemoveMedia{id:"overlay".into()}]}).unwrap();
+ let d=read("removed.json");assert!(d.sequence.tracks.iter().flat_map(|t|&t.items).all(|i|i.id!="overlay"&&i.id!="a:overlay"));
+ for rev in 3..6{f.request(rev,&format!("undo-{rev}"),Action::Undo).unwrap();}
+ assert_eq!(f.status().document_sha256,initial.document_sha256);
+}
