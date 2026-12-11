@@ -15,8 +15,10 @@ def invpq(v):
 def hlg(v):return v*v/3 if v<=.5 else (math.exp((v-.55991073)/.17883277)+.28466892)/12
 def source(name,transfer,prim,matrix,code):
  w,h=64,36;y=round(64+876*code);raw=struct.pack("<H",y)*(w*h)+struct.pack("<H",512)*(w*h//2)
- inp=root/(name+".yuv");inp.write_bytes(raw*33);out=root/(name+".mkv")
- subprocess.run(["ffmpeg","-v","error","-y","-f","rawvideo","-pixel_format","yuv420p10le","-video_size",f"{w}x{h}","-framerate","30","-i",str(inp),"-c:v","ffv1","-level","3","-threads","1","-pix_fmt","yuv420p10le","-color_primaries",prim,"-color_trc",transfer,"-colorspace",matrix,"-color_range","tv",str(out)],check=True,timeout=90)
+ inp=root/(name+".yuv");inp.write_bytes(raw*33);out=root/(name+".mp4")
+ subprocess.run(["ffmpeg","-v","error","-y","-f","rawvideo","-pixel_format","yuv420p10le","-video_size",f"{w}x{h}","-framerate","30","-i",str(inp),"-c:v","libx265","-preset","ultrafast","-threads","1","-x265-params",f"lossless=1:pools=1:frame-threads=1:bframes=0:colorprim={prim}:transfer={transfer}:colormatrix={matrix}:range=limited","-tag:v","hvc1","-use_editlist","0","-pix_fmt","yuv420p10le","-color_primaries",prim,"-color_trc",transfer,"-colorspace",matrix,"-color_range","tv",str(out)],check=True,timeout=90)
+ info=json.loads(subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0","-show_streams","-of","json",str(out)]))["streams"][0]
+ assert (info.get("color_primaries"),info.get("color_transfer"),info.get("color_space"),info.get("color_range"))==(prim,transfer,matrix,"tv"),info
  return out,(y-64)/876
 p,pc=source("pq","smpte2084","bt2020","bt2020nc",pq(800))
 h,hc=source("hlg","arib-std-b67","bt2020","bt2020nc",.75)
