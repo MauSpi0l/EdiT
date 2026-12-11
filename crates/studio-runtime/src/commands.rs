@@ -392,9 +392,13 @@ fn affected(a: &migration::Document, b: &migration::Document) -> Vec<String> {
         d.sequence.tracks.iter().flat_map(|t| t.items.iter().map(move |i| (i.id.as_str(),(t.id.as_str(),i)))).collect()
     }
     let old = index(a); let new = index(b);
+    let video_order=|d:&migration::Document|d.sequence.tracks.iter().filter(|t|t.role==Role::Video).map(|t|t.id.clone()).collect::<Vec<_>>();
+    let old_order=video_order(a);let new_order=video_order(b);
+    let stack_changed=old_order.len()==new_order.len()&&old_order!=new_order&&old_order.iter().all(|id|new_order.contains(id));
     let ids: std::collections::BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
     ids.into_iter().filter(|id| {
         if old.get(id)!=new.get(id){return true}
+        if stack_changed&&new.get(id).is_some_and(|(track,_)|b.sequence.tracks.iter().any(|t|t.role==Role::Video&&t.id==*track)){return true}
         // Ownership changes matter for an intact graphic moved by Split, even when its interval is unchanged.
         if let Some((_,item))=new.get(id){if item.effects.iter().any(|fx|a.effects.get(fx)!=b.effects.get(fx)){return true}if let Source::Composition(c)=&item.source{return a.sequence.compositions.get(c)!=b.sequence.compositions.get(c)}}
         false
