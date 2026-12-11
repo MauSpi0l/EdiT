@@ -55,7 +55,7 @@ struct Entry{frame:u64,bytes:Arc<Vec<u8>>}
 #[derive(Default)]
 pub(crate) struct Monitor{worker:Option<preview::Session>,key:Option<(u64,String)>,presenter:Option<Presenter>,resident:Option<resident_hdr::Session>,cache:VecDeque<Entry>,bytes:usize,w:usize,h:usize,last_prepare:Option<Value>,last_present:Option<Value>,scene:Option<chromium_layers::Configured>}
 impl Monitor{
- pub(crate) fn set_scene(&mut self,scene:Option<chromium_layers::Configured>){self.clear();self.scene=scene;}
+ pub(crate) fn set_scene(&mut self,scene:Option<chromium_layers::Configured>){if self.scene.as_ref().map(|s|&s.scene_sha)!=scene.as_ref().map(|s|&s.scene_sha){self.clear();self.scene=scene;}}
  pub(crate) fn clear(&mut self){if let Some(worker)=self.worker.take(){worker.clear();}self.key=None;self.cache.clear();self.bytes=0;self.presenter=None;self.resident=None;self.w=0;self.h=0;self.last_prepare=None;self.last_present=None;}
  pub(crate) fn batch_limit(w:usize,h:usize)->usize{w.checked_mul(h).and_then(|n|n.checked_mul(4)).filter(|n|*n>0&&*n<=WINDOW_BYTES).map_or(0,|n|(WINDOW_BYTES/n).min(8))}
  fn checked(j:&Path,rev:u64,digest:&str)->Result<()>{
