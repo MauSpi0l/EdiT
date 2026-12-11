@@ -478,7 +478,7 @@ pub(crate) fn color_advise(j:&Path,rev:u64,digest:&str,id:&str,reference:Option<
  let reference_stats=if let Some(id)=reference{let(mut f,_,_,_)=color_samples(&p,&doc,id,r)?;normalized_samples(&p,&doc,id,&mut f)?;Some(linear::auto_color::diagnose(&f)?)}else{None};
  let advice=linear::auto_color::propose(&frames,reference_stats.as_ref(),strength,protect_hue)?;
  let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Analysis dependencies changed"))}
- Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"sample_frames_local":positions,"reference":reference,"reference_diagnosis":reference_stats,"advice":advice,"scope":"original isolated SDR source; five bounded sampled frames, static clip correction; not full temporal or semantic certification"}))
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"sample_frames_local":positions,"reference":reference,"reference_diagnosis":reference_stats,"advice":advice,"scope":"isolated SDR source with shared camera stage; five bounded sampled frames, static clip correction; not full temporal or semantic certification"}))
 }
 
 /// Isolated sample proof, not the composite or calibrated display.
@@ -614,14 +614,14 @@ pub(crate) fn calibration_fit(j:&Path,rev:u64,digest:&str,id:&str,reference:&str
 pub(crate) fn brand_measure(j:&Path,rev:u64,digest:&str,id:&str,local:u64,roi:&linear::color_calibration::Region,target_srgb:[u8;3],program:&linear::color_program::Program,r:&Runner)->Result<Value>{
  let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale brand request"))}
  let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Brand revision changed"))}
- let(a,sha,[w,h],n)=color_frame_at(&p,&doc,id,local,r)?;
+ let(mut a,sha,[w,h],n)=color_frame_at(&p,&doc,id,local,r)?;normalized_samples(&p,&doc,id,std::slice::from_mut(&mut a))?;
  let c=program.compile(n)?;if c.is_hdr(){return Err(err("Brand measurement currently requires SDR"))}let g=c.prepare(local);
  let b:Vec<_>=a.iter().enumerate().map(|(i,&x)|g.apply(x,((i%w)as f32+0.5)/w as f32,((i/w)as f32+0.5)/h as f32)).collect();
  let before=linear::color_calibration::measure(&a,w,h,roi)?;let after=linear::color_calibration::measure(&b,w,h,roi)?;
  let target=linear::color_calibration::lab(target_srgb.map(|v|f64::from(linear::compositor::decode_srgb(v as f32/255.))));
  let d0=linear::color_calibration::delta_e(before.lab,target);let d1=linear::color_calibration::delta_e(after.lab,target);
  let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Brand dependencies changed"))}
- Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"local":local,"target_lab_d65":target,"before":before,"after":after,"delta_e00_before":d0,"delta_e00_after":d1,"scope":"regional mean source versus clip color graph including LUT, not full composite/export or physical product measurement"}))
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"local":local,"target_lab_d65":target,"before":before,"after":after,"delta_e00_before":d0,"delta_e00_after":d1,"scope":"regional mean camera-normalized source versus clip color graph including LUT, not full composite/export or physical product measurement"}))
 }
 
 /// Explicit HDR-only proposal. The full-resolution compositor processes
@@ -681,8 +681,8 @@ pub(crate) fn semantic_select(j:&Path,rev:u64,digest:&str,id:&str,local:u64,clas
 pub(crate) fn regional_match(j:&Path,rev:u64,digest:&str,id:&str,local:u64,roi:&linear::color_calibration::Region,reference:&str,reference_local:u64,reference_roi:Option<&linear::color_calibration::Region>,target_srgb:Option<[u8;3]>,program:&linear::color_program::Program,r:&Runner)->Result<Value>{
  let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale regional match"))}
  let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Regional match revision changed"))}
- let(a,sha,[w,h],n)=color_frame_at(&p,&doc,id,local,r)?;
- let target=if let Some(rgb)=target_srgb{if reference_roi.is_some(){return Err(err("Choose one regional target"))}rgb.map(|v|f64::from(linear::compositor::decode_srgb(v as f32/255.)))}else{let(b,_,[rw,rh],_)=color_frame_at(&p,&doc,reference,reference_local,r)?;linear::color_calibration::measure(&b,rw,rh,reference_roi.ok_or("Missing reference region")?)?.rgb};
+ let(mut a,sha,[w,h],n)=color_frame_at(&p,&doc,id,local,r)?;normalized_samples(&p,&doc,id,std::slice::from_mut(&mut a))?;
+ let target=if let Some(rgb)=target_srgb{if reference_roi.is_some(){return Err(err("Choose one regional target"))}rgb.map(|v|f64::from(linear::compositor::decode_srgb(v as f32/255.)))}else{let(mut b,_,[rw,rh],_)=color_frame_at(&p,&doc,reference,reference_local,r)?;normalized_samples(&p,&doc,reference,std::slice::from_mut(&mut b))?;linear::color_calibration::measure(&b,rw,rh,reference_roi.ok_or("Missing reference region")?)?.rgb};
  let proposal=linear::color_calibration::match_region(program,n,local,&a,w,h,roi,target)?;
  let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Regional match dependencies changed"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"local":local,"proposal":proposal,"scope":"single source-frame soft rectangular selection, actual graph evaluated, not full-clip tracking"}))
