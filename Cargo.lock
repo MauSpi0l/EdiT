@@ -806,6 +806,7 @@ dependencies = [
  "douno-linear-render",
  "douno-media-io",
  "douno-motion-graphics",
+ "douno-performance",
  "eframe",
  "serde",
  "serde_json",

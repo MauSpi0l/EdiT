@@ -13,7 +13,7 @@ struct Entry{frame:u64,width:u32,height:u32,rgb:Arc<Vec<u8>>,backend:String}
 pub struct Batch{
  key:Option<(u64,String)>,journal:Option<PathBuf>,document:Option<migration::Document>,worker:preview::Session,frames:VecDeque<Entry>,bytes:usize,proxies:Option<Arc<luma_proxy::Set>>,last_backend:Option<String>,last_hardware:Vec<douno_media_io::gpu_decode::Admission>,
 }
-fn verified_state(j:&Path,rev:u64,digest:&str)->Result<(u64,migration::Document)>{
+pub(crate) fn verified_state(j:&Path,rev:u64,digest:&str)->Result<(u64,migration::Document)>{
  let (doc,_original,status)=commands::render_snapshot(j)?;
  if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale preview revision"))}
  if doc.sequence.profile.fps!=douno_core::Rational::FPS_30{return Err(err("Preview requires 30 fps"))}
@@ -40,7 +40,12 @@ impl Batch{
  }
  fn run(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32,verify_end:bool)->Result<(Vec<u8>,u64)>{
   if !(1..=MAX_COUNT).contains(&count){return Err(err("Preview batch must contain 1–8 frames"))}
-  let (duration,doc)=verified_state(j,rev,digest)?;self.check_proxies()?;let journal=fs::canonicalize(j)?;
+  let verified=verified_state(j,rev,digest)?;
+  self.run_prepared(j,rev,digest,start,count,verify_end,verified)
+ }
+ fn run_prepared(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32,verify_end:bool,verified:(u64,migration::Document))->Result<(Vec<u8>,u64)>{
+  if !(1..=MAX_COUNT).contains(&count){return Err(err("Preview batch must contain 1–8 frames"))}
+  let (duration,doc)=verified;self.check_proxies()?;let journal=fs::canonicalize(j)?;
   if start.checked_add(count as u64).is_none_or(|end|end>duration){return Err(err("Preview batch outside sequence"))}
   if self.key.as_ref().is_none_or(|(r,h)|*r!=rev||h!=digest)||self.journal.as_ref()!=Some(&journal){
    let dirty=if self.journal.as_ref()==Some(&journal){self.document.as_ref().and_then(|old|timeline_plan::motion_dirty(old,&doc))}else{None};
@@ -57,11 +62,7 @@ impl Batch{
    if Instant::now()>=deadline{return Err(err("Preview batch deadline"))}
    let (w,h,rgb)=if let Some(v)=self.get(frame){hits+=1;v}else{
     self.worker.request_sequence_proxy(j.to_path_buf(),rev,digest.into(),frame,preview::Mode::Fast,self.proxies.clone());
-    let f=loop{
-     if let Some(f)=self.worker.take(){break f?}
-     if Instant::now()>=deadline{return Err(err("Preview worker deadline"))}
-     std::thread::sleep(Duration::from_millis(2));
-    };
+    let f=self.worker.wait_until(deadline)?;
     if f.frame!=frame||f.mode!=preview::Mode::Fast||!(1..=480).contains(&f.width)||!(1..=480).contains(&f.height)||f.rgb.len()!=f.width*f.height*3{return Err(err("Unexpected preview frame geometry"))}
     let w=f.width as u32;let h=f.height as u32;opens=f.decoder_opens.min(u32::MAX as u64)as u32;
     let rgb=Arc::new(f.rgb);self.last_backend=Some(f.backend.clone());self.last_hardware=f.hardware_admission;self.insert(Entry{frame,width:w,height:h,rgb:rgb.clone(),backend:f.backend});(w,h,rgb)
@@ -69,7 +70,7 @@ impl Batch{
    if geometry.is_some_and(|v|v!=(w,h)){return Err(err("Preview geometry changed"))}geometry=Some((w,h));
    out.extend_from_slice(&rgb);
   }
-  if verify_end{self.check_proxies()?;if verified(j,rev,digest)?!=duration{return Err(err("Sequence changed during batch"))}}
+  if verify_end{self.check_proxies()?;if self::verified(j,rev,digest)?!=duration{return Err(err("Sequence changed during batch"))}}
   let (w,h)=geometry.ok_or("Empty batch")?;
   // LMB1 + width/height/count + first frame u64 + cache hits + last decoder opens.
   out[..4].copy_from_slice(b"LMB1");out[4..8].copy_from_slice(&w.to_le_bytes());out[8..12].copy_from_slice(&h.to_le_bytes());out[12..16].copy_from_slice(&count.to_le_bytes());out[16..24].copy_from_slice(&start.to_le_bytes());out[24..28].copy_from_slice(&hits.to_le_bytes());out[28..32].copy_from_slice(&opens.to_le_bytes());Ok((out,duration))
@@ -80,7 +81,7 @@ impl Batch{
  pub(crate) fn render_with_duration(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32)->Result<(Vec<u8>,u64)>{let out=self.run(j,rev,digest,start,count,true);if out.is_err(){self.clear()}out
  }
  /// Internal A/V path: caller MUST verify original and proxy after PCM before publishing.
- pub(crate) fn render_for_av(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32)->Result<(Vec<u8>,u64)>{let out=self.run(j,rev,digest,start,count,false);if out.is_err(){self.clear()}out
+ pub(crate) fn render_for_av(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32,verified:(u64,migration::Document))->Result<(Vec<u8>,u64)>{let out=self.run_prepared(j,rev,digest,start,count,false,verified);if out.is_err(){self.clear()}out
  }
 }
 #[cfg(test)]mod tests{

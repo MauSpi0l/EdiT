@@ -554,7 +554,11 @@ pub fn snapshot(dir:&Path,out:&Path)->Result<Status>{
 }
 
 /// Read a verified immutable authored revision. Never project edited V2 back to V1.
+// The paired monitor may prepare audio and video concurrently. Serialize only
+// snapshot readers in this process; keep the cross-process writer lock intact.
+static RENDER_SNAPSHOT_GATE:std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(crate) fn render_snapshot(dir: &Path) -> Result<(migration::Document, super::Project, Status)> {
+    let _gate=RENDER_SNAPSHOT_GATE.lock().map_err(|_|err("Render snapshot gate poisoned"))?;
     let dir = fs::canonicalize(dir)?;
     let _lock = WriterLock::acquire(&dir)?;
     let state = replay(&dir)?;
