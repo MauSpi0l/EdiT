@@ -34,10 +34,20 @@ fn iou(a:&[u8],b:&[u8])->f64{let(mut i,mut u)=(0,0);for(&a,&b)in a.iter().zip(b)
 /// geometric evidence and a consistent refined matte. No implicit hold on loss.
 pub fn propose(rgb:&[Vec<u8>],w:usize,h:usize,start:u64,trimap:Vec<u8>,hold:bool,invert:bool)->Result<Proposal>{
  if w.min(h)<3||w.max(h)>192||rgb.is_empty()||rgb.len()>12||(hold&&rgb.len()!=1)||rgb.iter().any(|p|p.len()!=w*h*3){return Err("Spatial selection budget".into())}
- let (mut alpha,residual)=matte(&rgb[0],w,h,trimap)?;
+ let (alpha,residual)=matte(&rgb[0],w,h,trimap)?;
+ propagate(rgb,w,h,start,alpha,hold,invert,Some(residual))
+}
+/// Preserve an explicitly reviewed provider alpha seed bit-for-bit.
+pub fn propagate_reviewed(rgb:&[Vec<u8>],w:usize,h:usize,start:u64,mask:&RasterMask,invert:bool)->Result<Proposal>{
+ if w.min(h)<3||w.max(h)>192||rgb.is_empty()||rgb.len()>12||rgb.iter().any(|p|p.len()!=w*h*3)||mask.width!=w||mask.height!=h{return Err("Reviewed seed geometry mismatch".into())}
+ let alpha=mask.decode().ok_or("Invalid reviewed seed")?;
+ if !alpha.iter().any(|v|*v>=32768)||!alpha.iter().any(|v|*v<32768){return Err("Reviewed seed must contain foreground and background".into())}
+ propagate(rgb,w,h,start,alpha,false,invert,None)
+}
+fn propagate(rgb:&[Vec<u8>],w:usize,h:usize,start:u64,mut alpha:Vec<u16>,hold:bool,invert:bool,residual:Option<f64>)->Result<Proposal>{
  let first=from_alpha16(w,h,&alpha).ok_or("Selection exceeds RLE budget")?;
  let mut selection=Selection{start_frame:if hold{0}else{start},hold,invert,masks:vec![first]};
- let mut evidence=vec![Evidence{frame:start,state:"reviewed_seed",inliers:0,selected:0,patches:0,residual:Some(residual),coverage_ppm:area(&alpha)}];let mut stopped_at=None;
+ let mut evidence=vec![Evidence{frame:start,state:"reviewed_seed",inliers:0,selected:0,patches:0,residual,coverage_ppm:area(&alpha)}];let mut stopped_at=None;
  for i in 1..rgb.len(){
   let frame=start.checked_add(i as u64).ok_or("Selection frame overflow")?;
   let previous:Vec<u8>=alpha.iter().map(|&v|u8::from(v>=32768)).collect();
@@ -90,3 +100,5 @@ pub fn propose(rgb:&[Vec<u8>],w:usize,h:usize,start:u64,trimap:Vec<u8>,hold:bool
   let g=VisualGrade{spatial:Some(s),..Default::default()};let loaded:VisualGrade=serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();assert_eq!(g,loaded);assert!(loaded.compile(2).is_err());assert!(loaded.compile(3).is_ok());
  }
 }
+
+#[cfg(test)]mod provider_tests{use super::*;#[test]fn exact_seed_retained_and_reused(){let mut a=vec![0u16;64];a[27]=65535;a[28]=32768;let m=from_alpha16(8,8,&a).unwrap();let rgb=vec![vec![50;192];2];let p=propagate_reviewed(&rgb,8,8,2,&m,false).unwrap();assert_eq!(p.selection.masks[0].decode().unwrap(),a);assert_eq!(p.selection.masks[0],p.selection.masks[1]);}}
