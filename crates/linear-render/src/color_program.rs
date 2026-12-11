@@ -26,6 +26,7 @@ fn keys(k:&[KeyValue],frames:u64,lo:i32,hi:i32,scale:f32)->Result<Vec<Key>>{
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(default,deny_unknown_fields)]
 pub struct VisualGrade{
+ #[serde(skip_serializing_if="Vec::is_empty")]pub warper:Vec<crate::pro_color::WarpPoint>,
  #[serde(skip_serializing_if="Option::is_none")]pub spatial:Option<crate::spatial_color::Selection>,
  #[serde(skip_serializing_if="Vec::is_empty")]pub protected_colors:Vec<PaletteColor>,
  #[serde(skip_serializing_if="is_false")]pub auto_origin:bool,
@@ -39,7 +40,7 @@ pub struct VisualGrade{
 }
 fn is_false(v:&bool)->bool{!*v}
 impl Default for VisualGrade{fn default()->Self{Self{
- spatial:None,protected_colors:vec![],auto_origin:false,primaries:VisualPrimaries::default(),exposure_milli_ev:0,saturation_ppm:1000000,contrast_ppm:1000000,vibrance_ppm:0,black_lift_ppm:0,shoulder_ppm:0,warm_protection_ppm:0,
+ warper:vec![],spatial:None,protected_colors:vec![],auto_origin:false,primaries:VisualPrimaries::default(),exposure_milli_ev:0,saturation_ppm:1000000,contrast_ppm:1000000,vibrance_ppm:0,black_lift_ppm:0,shoulder_ppm:0,warm_protection_ppm:0,
  tint_ppm:[[0;3];3],zones_milli_ev:[0;7],master_curve_ppm:vec![],channel_curves_ppm:Default::default(),matrix_ppm:[[1000000,0,0],[0,1000000,0],[0,0,1000000]],selective_curves:Default::default(),strength_ppm:1000000,strength_keys:vec![],qualifier:None,region:None,invert_region:false
 }}}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
@@ -69,7 +70,7 @@ impl VisualGrade{
   let qualifier=self.qualifier.as_ref().map(|q|Qualifier{hue_deg:q.hue_deg.map(|v|v as f32),hue_width:q.hue_width_deg as f32,min_chroma:ppm(q.min_chroma_ppm),luma_min:ppm(q.luma_min_ppm),luma_max:ppm(q.luma_max_ppm),feather:ppm(q.feather_ppm),invert:q.invert});
   let tint=self.tint_ppm.map(|v|v.map(|x|x as f32/1000000.));
   let look=Look{exposure_ev:self.exposure_milli_ev as f32/1000.,saturation:ppm(self.saturation_ppm),contrast:ppm(self.contrast_ppm),vibrance:self.vibrance_ppm as f32/1000000.,black_lift:ppm(self.black_lift_ppm),shoulder:ppm(self.shoulder_ppm),warm_protection:ppm(self.warm_protection_ppm),shadow_tint:tint[0],mid_tint:tint[1],highlight_tint:tint[2]};
-  let pro=ProGrade{primaries:self.primaries.compile()?,master:curve(&self.master_curve_ppm)?,channels:[curve(&self.channel_curves_ppm[0])?,curve(&self.channel_curves_ppm[1])?,curve(&self.channel_curves_ppm[2])?],matrix:self.matrix_ppm.map(|v|v.map(|x|x as f32/1000000.)),hue_vs_hue:selective(0)?,hue_vs_chroma:selective(1)?,hue_vs_light:selective(2)?,light_vs_chroma:selective(3)?,chroma_vs_chroma:selective(4)?,chroma_vs_light:selective(5)?,zone_ev:self.zones_milli_ev.map(|v|v as f32/1000.),preserve_warm:ppm(self.warm_protection_ppm),..Default::default()};
+  let pro=ProGrade{warper:self.warper.clone(),primaries:self.primaries.compile()?,master:curve(&self.master_curve_ppm)?,channels:[curve(&self.channel_curves_ppm[0])?,curve(&self.channel_curves_ppm[1])?,curve(&self.channel_curves_ppm[2])?],matrix:self.matrix_ppm.map(|v|v.map(|x|x as f32/1000000.)),hue_vs_hue:selective(0)?,hue_vs_chroma:selective(1)?,hue_vs_light:selective(2)?,light_vs_chroma:selective(3)?,chroma_vs_chroma:selective(4)?,chroma_vs_light:selective(5)?,zone_ev:self.zones_milli_ev.map(|v|v as f32/1000.),preserve_warm:ppm(self.warm_protection_ppm),..Default::default()};
   let protected_colors=self.protected_colors.iter().map(|p|crate::looks::ProtectedColor{hue:p.hue_deg as f32,width:p.width_deg as f32,min_chroma:ppm(p.min_chroma_ppm)}).collect();
   let layer=ColorLayer{spatial:self.spatial.clone(),protected_colors,look,pro:Some(pro),mask,mask_keys,qualifier,strength:ppm(self.strength_ppm),strength_keys:keys(&self.strength_keys,frames,0,1000000,1000000.)?,..Default::default()};
   if !layer.validate(){return Err("Visual grade out of bounds".into())}Ok(layer)
