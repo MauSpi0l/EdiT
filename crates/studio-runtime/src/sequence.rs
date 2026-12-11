@@ -510,29 +510,29 @@ pub(crate) fn color_compare_sources(j:&Path,rev:u64,digest:&str,a:&str,b:&str,r:
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
 pub(crate) fn color_preview_visual(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,true)}
 fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,images:bool)->Result<Value>{
- let commands::Action::Edit{ops}=&request.change else{return Err(err("Expected one grade edit"))};
- let [op]=ops.as_slice() else{return Err(err("Expected one grade edit"))};
+ let commands::Action::Edit{ops}=&request.change else{return Err(err("Expected grade edit"))};
+ if ops.is_empty()||ops.len()>8||(ops.len()>1&&!ops.iter().all(|o|matches!(o,commands::Edit::SetColorProgram{..}))){return Err(err("Expected one to eight clip grades, or one sequence adjustment"))}
  let(doc,_,status)=commands::render_snapshot(j)?;
  if status.revision!=request.expected_revision{return Err(err("Stale grade revision"))}
- let proposed=commands::apply(&doc,std::slice::from_ref(op))?;
+ let proposed=commands::apply(&doc,ops)?;
  let receipt=commands::preview(j,request)?;
  let p=prepare(j,r)?;
  if p.status.revision!=status.revision||p.status.document_sha256!=status.document_sha256{return Err(err("Grade preview revision changed"))}
- let mut style=p.style.clone();
- match op{
+ let mut style=p.style.clone();let mut inside=false;let mut seen=std::collections::BTreeSet::new();
+ for op in ops{match op{
   commands::Edit::SetColorProgram{id,program,..}=>{
    let(index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).enumerate().find(|(_,i)|i.id==*id).ok_or("Unknown grade item")?;
-   let(at,n)=span(item)?;if frame<at||frame>=at+n{return Err(err("Choose frame inside grade clip"))}
+   let(at,n)=span(item)?;inside|=frame>=at&&frame<at+n;if !seen.insert(id){return Err(err("Duplicate grade target"))}
    let compiled=program.compile(n)?;if compiled.is_hdr(){return Err(err("HDR grade requires explicit HDR composition command"))}style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);
   },
   commands::Edit::SetTimelineColor{adjustment}=>{
-   if frame<adjustment.start||frame>=adjustment.end{return Err(err("Choose frame inside color interval"))}
+   inside=frame>=adjustment.start&&frame<adjustment.end;
    let n=super::timeline_color::layers(&doc)?.len();let keep=style.color_layers.len().checked_sub(n).ok_or("Color stack mismatch")?;
    style.color_layers.truncate(keep);style.color_layers.extend(super::timeline_color::layers(&proposed)?);
   },
   _=>return Err(err("Expected clip or sequence color edit"))
- }
- style.validate()?;
+ }}
+ if !inside{return Err(err("Choose frame inside a proposed color interval"))}style.validate()?;
  let tmp=Temp::new(&env::temp_dir())?;let a=tmp.0.join("before.ppm");let b=tmp.0.join("after.ppm");
  linear::proof::frame(&p.timeline,&p.style,frame,480,linear::budget_default(),p.original.assume_sdr,&a)?;
  linear::proof::frame(&p.timeline,&style,frame,480,linear::budget_default(),p.original.assume_sdr,&b)?;
