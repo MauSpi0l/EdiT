@@ -3,12 +3,21 @@
 use super::*;
 use std::{collections::VecDeque,io::{Read,Write}};
 const CACHE:usize=64*1024*1024;
+fn idr(mut packet:&[u8],len:usize)->bool{
+ if !(1..=4).contains(&len){return false}
+ while packet.len()>=len{
+  let n=packet[..len].iter().fold(0usize,|a,&b|(a<<8)|usize::from(b));packet=&packet[len..];
+  if n==0||n>packet.len(){return false}
+  let kind=packet[0]&31;if (1..=5).contains(&kind){return kind==5&&packet[0]&0x80==0}
+  packet=&packet[n..];
+ }false
+}
 struct Saved{ordinal:usize,pts:i64,rgba:Vec<u8>}
 struct Session{
  file:File,media:mp4::Mp4File,track:usize,order:Vec<i64>,
  decoder:TrackDecoder,packet:usize,ordinal:usize,flushed:bool,
  pending:VecDeque<craft_video::frame::VideoFrame>,cache:VecDeque<Saved>,bytes:usize,
- geometry:Option<(u32,u32)>,opens:u32,packets:u64,
+ geometry:Option<(u32,u32)>,opens:u32,packets:u64,anchors:Vec<usize>,nal_len:usize,
 }
 impl Session{
  fn open(path:&Path)->Result<Self>{
@@ -19,12 +28,26 @@ impl Session{
   let mut order:Vec<i64>=t.samples.iter().map(|s|s.pts).collect();order.sort_unstable();
   if order.is_empty()||order.windows(2).any(|w|w[0]>=w[1]){return Err("ambiguous presentation index".into())}
   let decoder=TrackDecoder::with_threads(&t.codec_params(),1)?;
-  Ok(Self{file,media,track,order,decoder,packet:0,ordinal:0,flushed:false,pending:VecDeque::new(),cache:VecDeque::new(),bytes:0,geometry:None,opens:1,packets:0})
+  // Only AVC with no presentation reordering, one description and no roll groups.
+  // Sync flag alone is not enough: validate an actual IDR packet before jumping.
+  let extra=t.entries.first().map(|e|e.codec.extradata()).unwrap_or_default();
+  let eligible=t.codec_params().codec==craft_media::CodecId::H264&&t.entries.len()==1&&t.sample_groups.is_empty()&&extra.len()>=5&&extra[0]==1&&t.samples.iter().all(|s|s.pts==s.dts)&&t.samples.windows(2).all(|s|s[0].dts<s[1].dts);
+  let nal_len=if eligible{usize::from(extra[4]&3)+1}else{0};
+  let anchors=if nal_len>0{t.samples.iter().enumerate().filter_map(|(i,s)|s.is_sync.then_some(i)).collect()}else{Vec::new()};
+  Ok(Self{file,media,track,order,decoder,packet:0,ordinal:0,flushed:false,pending:VecDeque::new(),cache:VecDeque::new(),bytes:0,geometry:None,opens:1,packets:0,anchors,nal_len})
  }
- fn reset(&mut self)->Result<()>{
+ fn reset(&mut self,anchor:usize)->Result<()>{
   self.decoder=TrackDecoder::with_threads(&self.media.tracks[self.track].codec_params(),1)?;
-  self.packet=0;self.ordinal=0;self.flushed=false;self.pending.clear();self.cache.clear();self.bytes=0;
+  self.packet=anchor;self.ordinal=anchor;self.flushed=false;self.pending.clear();self.cache.clear();self.bytes=0;
   self.opens=self.opens.checked_add(1).ok_or("decoder counter overflow")?;Ok(())
+ }
+ fn anchor(&self,target:usize)->Result<usize>{
+  let i=self.anchors.partition_point(|&n|n<=target);
+  if i==0{return Ok(0)}
+  let n=self.anchors[i-1];if n==0{return Ok(0)}
+  if self.media.tracks[self.track].samples[n].size>MAX_PACKET{return Ok(0)}
+  let packet=self.media.read_sample(&self.file,self.track,n)?;
+  Ok(if idr(&packet,self.nal_len){n}else{0})
  }
  fn next(&mut self,packet_ceiling:u64)->Result<Option<craft_video::frame::VideoFrame>>{
   loop{
@@ -53,20 +76,30 @@ impl Session{
   self.bytes+=rgba.len();self.cache.push_back(Saved{ordinal:n,pts,rgba});Ok(())
  }
  fn prepare(&mut self,start:usize,count:usize)->Result<usize>{
+  self.prepare_mode(start,count,true)
+ }
+ fn prepare_mode(&mut self,start:usize,count:usize,seek:bool)->Result<usize>{
   let end=start.checked_add(count).ok_or("ordinal overflow")?;
   if !(1..=8).contains(&count)||end>self.order.len(){return Err("invalid frame batch".into())}
-  // A backward cache miss restarts from the beginning; keyframe seeking is a later qualified path.
-  if start<self.ordinal&&(start..end.min(self.ordinal)).any(|n|!self.cache.iter().any(|f|f.ordinal==n)){self.reset()?;}
+  let miss=start<self.ordinal&&(start..end.min(self.ordinal)).any(|n|!self.cache.iter().any(|f|f.ordinal==n));
+  let anchor=if seek&&(miss||start>self.ordinal.saturating_add(48)){self.anchor(start)?}else{0};
+  if miss||anchor>self.ordinal.saturating_add(48){self.reset(anchor)?;}
+  // If the indexed jump fails, retry from the certified sequential origin before publishing.
+  let result=self.decode_range(start,end);
+  if result.is_err()&&anchor>0{self.reset(0)?;self.decode_range(start,end)?;}else{result?;}
+  let(w,h)=self.geometry.ok_or("missing geometry")?;let size=(w as usize)*(h as usize)*4;
+  if size.checked_mul(count).is_none_or(|n|n>CACHE){return Err("batch exceeds cache budget".into())}
+  for n in start..end{if !self.cache.iter().any(|f|f.ordinal==n){return Err("batch evicted".into())}}
+  Ok(24+count*(8+size))
+ }
+ fn decode_range(&mut self,start:usize,end:usize)->Result<()>{
   let packet_ceiling=self.packets.checked_add(4096).ok_or("packet budget overflow")?;
   while self.ordinal<end{
    let f=self.next(packet_ceiling)?.ok_or("missing presentation frame")?;let n=self.ordinal;self.ordinal+=1;
    let pts=f.pts.ok_or("decoder PTS missing")?;if self.order.get(n).copied()!=Some(pts){return Err("presentation mismatch".into())}
    if n>=start{self.convert(f,n,pts)?;}
   }
-  let(w,h)=self.geometry.ok_or("missing geometry")?;let size=(w as usize)*(h as usize)*4;
-  if size.checked_mul(count).is_none_or(|n|n>CACHE){return Err("batch exceeds cache budget".into())}
-  for n in start..end{if !self.cache.iter().any(|f|f.ordinal==n){return Err("batch evicted".into())}}
-  Ok(24+count*(8+size))
+  Ok(())
  }
  fn write_batch(&self,start:usize,count:usize,mut out:impl Write)->Result<()>{
   let(w,h)=self.geometry.ok_or("missing geometry")?;out.write_all(b"EDAV0001")?;

@@ -25,7 +25,7 @@ impl Source {
    let side=preview_side.map(|x|x as usize).unwrap_or(w.max(h)).min(w.max(h));let sw=(w*side/w.max(h)).max(1);let sh=(h*side/w.max(h)).max(1);
    return Ok(Self{path:a.path.clone(),index,w:sw,h:sh,original_w:w,original_h:h,transfer:Transfer::Bt709,audio_aligned:true,hash:a.id.clone(),allow_seek:true,hdr_signal:None,hdr_filter:None,provider:Kind::NativeY4m,d3d11:false,hardware_eligible:false})
   }
-  let index=douno_media_io::vfr::inspect(&a.path)?;
+  let index=if preview_side.is_some()&&!hdr{douno_media_io::temporal_index::inspect(&a.path,&a.id,&||false)?}else{douno_media_io::vfr::inspect(&a.path)?};
   let o=douno_media_io::checked(Command::new(std::env::var_os("DOUNO_FFPROBE").unwrap_or_else(||"ffprobe".into())).args(["-v","error","-show_streams","-of","json"]).arg(&a.path))?;let j:Value=serde_json::from_slice(&o.stdout)?;let ss=j["streams"].as_array().ok_or("missing streams")?;let v=ss.iter().find(|v|v["codec_type"]=="video").ok_or("missing video")?;
   let w=v["width"].as_u64().ok_or("missing width")?;let h=v["height"].as_u64().ok_or("missing height")?;if w==0||h==0||w>7680||h>7680{return Err("unsupported source dimensions".into())}
   if !matches!(v["sample_aspect_ratio"].as_str(),None|Some("1:1")|Some("0:1")|Some("N/A")){return Err("non-square sample aspect ratio requires explicit conform before exact rendering".into())}
