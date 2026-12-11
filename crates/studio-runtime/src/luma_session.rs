@@ -87,7 +87,7 @@ fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut sup
  if transport.active()&&!matches!(&req,Rpc::HdrAsyncStart{..}|Rpc::HdrAsyncSubmit{..}|Rpc::HdrAsyncStatus{..}|Rpc::HdrAsyncTake{..}|Rpc::HdrAsyncShow{..}|Rpc::HdrAsyncTakeShow{..}|Rpc::HdrAsyncStop{..}|Rpc::HdrClose{}|Rpc::Close{}){return Err(err("Stop HDR generation before another Studio operation"))}
  let value=match req{
  Rpc::SceneTrack{revision,document_sha256,start,end,seed}=>sequence::scene_track(j,revision,&document_sha256,start,end,seed,&Runner::default())?,
- Rpc::SceneInteractive{revision,document_sha256,frame,side,program,gpu}=>sequence::scene_interactive(j,revision,&document_sha256,frame,side,program,gpu,interactive,&Runner::default())?,
+ Rpc::SceneInteractive{revision,document_sha256,frame,side,program,gpu}=>{let bytes=sequence::scene_interactive(j,revision,&document_sha256,frame,side,program,gpu,interactive,&Runner::default())?;if bytes.len()>4*MIB as usize{return Err(err("Interactive response budget"))}return Ok((bytes,"application/octet-stream",false))},
  Rpc::SceneInteractiveClear{}=>{interactive.clear();json!({"cleared":true})},
  Rpc::SceneSurfaceSamples{grid,count}=>json!({"samples":douno_linear_render::scene_program::surface_samples(&grid,count)?}),
  Rpc::SceneConstraints{revision,document_sha256,program,goal,train,holdout,hdr,fixed_camera}=>sequence::scene_constraints(j,revision,&document_sha256,program,goal,train,holdout,hdr,fixed_camera,&Runner::default())?,

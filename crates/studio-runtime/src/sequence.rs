@@ -901,7 +901,7 @@ pub(crate) fn scene_constraints(j:&Path,rev:u64,digest:&str,program:linear::scen
 
 /// Interactive preview is intentionally advisory, with verified source on
 /// cache fill and full source verification on authoritative proof/commit.
-pub(crate) fn scene_interactive(j:&Path,rev:u64,digest:&str,frame:u64,side:u32,program:linear::scene_program::SceneProgram,gpu:bool,cache:&mut linear::interactive_color::Cache,r:&Runner)->Result<Value>{
+pub(crate) fn scene_interactive(j:&Path,rev:u64,digest:&str,frame:u64,side:u32,program:linear::scene_program::SceneProgram,gpu:bool,cache:&mut linear::interactive_color::Cache,r:&Runner)->Result<Vec<u8>>{
  let start=std::time::Instant::now();if ![192,384,768].contains(&side)||!program.camera_sources.is_empty()||!program.raw_sources.is_empty(){return Err(err("Interactive SDR preview only; use native HDR proof for camera sources"))}
  let status=commands::status(j)?;if status.revision!=rev||status.document_sha256!=digest{cache.clear();return Err(err("Interactive preview stale"))}
  let k=linear::interactive_color::Key{revision:rev,document:digest.into(),frame,side,source_contract:"verified on fill; authoritative proof revalidates sources; pre-motion SDR".into()};
@@ -913,7 +913,9 @@ pub(crate) fn scene_interactive(j:&Path,rev:u64,digest:&str,frame:u64,side:u32,p
  }
  let source_us=start.elapsed().as_micros()as u64;let result=cache.render(&k,&program,gpu)?;
  let status=commands::status(j)?;if status.revision!=rev||status.document_sha256!=digest{cache.clear();return Err(err("Interactive preview changed revision"))}
- Ok(json!({"revision":rev,"document_sha256":digest,"frame":frame,"source_cache_hit":hit,"source_us":source_us,"total_us":start.elapsed().as_micros()as u64,"preview":result,"scope":"advisory cached SDR pre-motion; not export or HDR; reverify media in final proof"}))
+ let meta=serde_json::to_vec(&json!({"revision":rev,"document_sha256":digest,"frame":frame,"source_cache_hit":hit,"source_us":source_us,"total_us":start.elapsed().as_micros()as u64,"preview":result,"scope":"advisory cached SDR pre-motion; not export or HDR; reverify media in final proof"}))?;
+ let n=result.width.checked_mul(result.height).and_then(|v|v.checked_mul(3)).ok_or("Interactive geometry overflow")?;if result.before.len()!=n||result.after.len()!=n||meta.len()>65536{return Err(err("Interactive response geometry"))}
+ let mut out=Vec::with_capacity(8+meta.len()+n*2);out.extend(b"SCV1");out.extend((meta.len()as u32).to_le_bytes());out.extend(meta);out.extend(result.before);out.extend(result.after);Ok(out)
 }
 
 /// Reuse existing forward/backward consensus in composed video coordinates.

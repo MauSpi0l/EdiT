@@ -8,6 +8,7 @@ impl Backend{
  #[cfg(feature="gpu")] {match native::Gpu::new(capacity){Ok(mut g)=>{if requested==Provider::Auto{match g.prefer_gpu(){Ok(true)=>b.device=Some(g),Ok(false)=>{b.fallbacks+=1;eprintln!("GPU blend/readback slower in startup probe; CPU selected");},Err(e)=>{b.fallbacks+=1;eprintln!("GPU benchmark failed: {e}; CPU selected");}}}else{b.device=Some(g)}},Err(e)=>{if requested==Provider::Gpu{return Err(e)}eprintln!("GPU unavailable: {e}; CPU fallback");b.fallbacks+=1;}}}
  #[cfg(not(feature="gpu"))] {let _=capacity;if requested==Provider::Gpu{return Err("compile with --features gpu to request GPU".into())}b.fallbacks+=1;eprintln!("GPU feature disabled; CPU fallback");}
  Ok(b)}
+ pub fn physical_adapter(&self)->Option<serde_json::Value>{#[cfg(feature="gpu")] {self.device.as_ref().and_then(|g|{let r=g.adapter_report();matches!(r["device_type"].as_str(),Some("IntegratedGpu"|"DiscreteGpu")).then_some(r)})}#[cfg(not(feature="gpu"))]{None}}
  pub fn enabled(&self)->bool{#[cfg(feature="gpu")] {self.device.is_some()}#[cfg(not(feature="gpu"))]{false}}
  pub fn label(&self)->&'static str{if self.dispatches>0&&self.fallbacks>0{"hybrid_gpu_cpu_fallback"}else if self.dispatches>0{"hybrid_gpu_blend"}else{"linear_cpu_tiles"}}
  pub fn blend(&mut self,a:&[Pixel],b:&mut [Pixel],mode:Blend)->Result<()>{if a.len()!=b.len(){return Err("GPU blend size mismatch".into())}

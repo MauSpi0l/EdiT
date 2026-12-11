@@ -958,6 +958,7 @@ $('spatialPropagate').onclick=()=>work(async()=>{
 });
 
 function ce2Build(){
+ let prior={};try{prior=ce2Read()}catch{};
  const mode=$('ce2Preset').value,strength=Number($('ce2Strength').value),mid=Number($('ce2Mid').value),interpolation=$('ce2Interp').value;
  const detail=Number($('ce2Detail').value);const controls=[];let influence={kind:'all'},operations=[];
  if(mode==='light'){influence={kind:'shadows',end:0,feather:2};operations=[{kind:'exposure',ev:.7},{kind:'color_boost',amount:.1,threshold:.3}]}
@@ -965,7 +966,7 @@ function ce2Build(){
  if(mode==='color')operations=[{kind:'perceptual_saturation',factor:1.08},{kind:'color_boost',amount:.15,threshold:.3}];
  if(operations.length)controls.push({influence,strength,operations});
  const curve={points:[[0,0],[.5,mid],[1,1]],interpolation,extrapolation:'linear',periodic:false,monotone:true,no_overshoot:true,tangents:interpolation==='hermite'?[1,1,1]:[]};
- $('ce2Json').value=JSON.stringify({detail:detail===0?null:{filter:{amount:detail,influence:{kind:'window',low:-2,high:2,feather:1},scale:.18},radius:4},primaries:{controls},curves:[{axis:'rgb',coordinates:'linear',curve,strength,keys:[],region:null}]},null,2);
+ $('ce2Json').value=JSON.stringify({...prior,detail:detail===0?null:{filter:{amount:detail,influence:{kind:'window',low:-2,high:2,feather:1},scale:.18},radius:4},primaries:{controls},curves:[{axis:'rgb',coordinates:'linear',curve,strength,keys:[],region:null}]},null,2);
  invalidate();
 }
 function ce2Read(){return JSON.parse($('ce2Json').value)}
@@ -982,8 +983,8 @@ async function ce2LivePump(){
  if(ce2LiveBusy||busy||playing||closed){if(ce2LivePending&&!closed&&!playing)ce2LiveTimer=setTimeout(ce2LivePump,50);return}if(!ce2LivePending||!$('ce2Live').checked||!state)return;
  ce2LiveBusy=true;ce2LivePending=false;const serial=ce2LiveSerial,epoch=formEpoch,frame=Number($('frame').value),stamp=state.status;
  try{const program=ce2Read();if($('ce2Hdr').checked||Object.keys(program.camera_sources??{}).length||Object.keys(program.raw_sources??{}).length)throw Error('Vista rápida SDR; usa prueba HDR nativa');
- const t=performance.now();const r=await rpc({method:'scene_interactive',revision:stamp.revision,document_sha256:stamp.document_sha256,frame,side:Number($('ce2Quality').value),program,gpu:$('ce2Gpu').checked});
- if(serial!==ce2LiveSerial||epoch!==formEpoch||!state||r.revision!==state.status.revision||r.document_sha256!==state.status.document_sha256||frame!==Number($('frame').value))return;
+ const t=performance.now();const buffer=await rpc({method:'scene_interactive',revision:stamp.revision,document_sha256:stamp.document_sha256,frame,side:Number($('ce2Quality').value),program,gpu:$('ce2Gpu').checked},true);const data=new Uint8Array(buffer),dv=new DataView(buffer);if(data.length<8||String.fromCharCode(...data.subarray(0,4))!=='SCV1')throw Error('Respuesta de visor inválida');const len=dv.getUint32(4,true);if(len>65536||8+len>data.length)throw Error('Metadatos inválidos');const r=JSON.parse(new TextDecoder().decode(data.subarray(8,8+len)));const n=r.preview.width*r.preview.height*3;if(!Number.isSafeInteger(n)||n<=0||n>768*768*3||8+len+2*n!==data.length)throw Error('Geometría de visor inválida');r.preview.before=data.subarray(8+len,8+len+n);r.preview.after=data.subarray(8+len+n);
+ if(!$('ce2Live').checked||serial!==ce2LiveSerial||epoch!==formEpoch||!state||r.revision!==state.status.revision||r.document_sha256!==state.status.document_sha256||frame!==Number($('frame').value))return;
  ce2LiveResult=r.preview;ce2LiveDraw();$('ce2LiveStatus').textContent=(r.source_cache_hit?'Caché lineal':'Composición nueva')+' · '+r.preview.provider+' · evaluación '+(r.preview.evaluate_us/1000).toFixed(2)+' ms · RPC '+(performance.now()-t).toFixed(1)+' ms · memoria CPU estimada '+(r.preview.retained_bytes/1048576).toFixed(2)+' MiB';
  }catch(e){$('ce2LiveStatus').textContent=e.message}finally{ce2LiveBusy=false;if(ce2LivePending)ce2LiveTimer=setTimeout(ce2LivePump,0)}
 }

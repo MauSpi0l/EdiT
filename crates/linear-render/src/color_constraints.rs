@@ -180,3 +180,9 @@ pub fn neutral_c6_recipe()->crate::creative_color::Recipe{use crate::creative_co
  let mut p=solve(&r).unwrap();assert!(p.accepted);assert!(actual_c6(&r,&mut p,&neutral_c6_recipe()).unwrap());let c6=p.c6.unwrap();println!("CE2_C6_SYNTHETIC {}",serde_json::json!({"ce2":p.after,"c6":c6,"improves_c6":p.improves_c6,"physical":false}));assert!(p.after.objective<p.before.objective);assert_eq!(p.after.protected_max,0.);assert_eq!(p.after.new_clip,0);
  }
 }
+
+#[cfg(test)]mod tracked_tests{use super::*;#[test]fn track_protects_moving_region_and_abstains_outside(){
+ let g=Goal{protected_track:vec![crate::tracking::MaskKey{frame:1,center:[0.25,0.5]},crate::tracking::MaskKey{frame:3,center:[0.75,0.5]}],kind:GoalKind::Ambience,amount:1.,region:None,protected_region:Some(Region{x:0.15,y:0.4,w:0.2,h:0.2}),protected_color:None,color_radius:0.04,target_rgb:None,protect_highlights:false};
+ let p=candidate(&SceneProgram::default(),[0.,0.,0.,0.,0.05,0.,-0.05],Some(&g));let x=ScenePixel::new([0.3;3],1.,Gamut::Bt709).unwrap();for (f,u) in [(1,0.25),(2,0.5),(3,0.75)]{let q=p.prepare(f).unwrap();assert_eq!(q.apply(x,u,0.5).unwrap(),x);assert_ne!(q.apply(x,0.02,0.02).unwrap(),x);}
+ for f in [0,4]{assert_eq!(p.prepare(f).unwrap().apply(x,0.02,0.02).unwrap(),x);}
+}}

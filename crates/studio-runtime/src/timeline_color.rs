@@ -99,7 +99,7 @@ pub(crate) fn scene(d:&migration::Document)->Result<Option<douno_linear_render::
  let p:douno_linear_render::scene_program::SceneProgram=serde_json::from_value(v.clone())?;
  p.prepare(0)?;
  let frames:u64=d.sequence.frames.try_into()?;
- if p.curves.iter().any(|c|c.keys.iter().any(|k|k.frame>=frames)||c.geometry_keys.iter().any(|k|k.frame>=frames)){return Err(err("Scene key outside sequence"))}
+ if p.constraint_layers.iter().any(|l|l.goal.as_ref().is_some_and(|g|g.protected_track.iter().any(|k|k.frame>=frames)))||p.curves.iter().any(|c|c.keys.iter().any(|k|k.frame>=frames)||c.geometry_keys.iter().any(|k|k.frame>=frames)){return Err(err("Scene key outside sequence"))}
  if d.effects.values().any(|e|e.domain=="color_program_v1")||!read(d)?.is_empty()||d.settings.get(CAMERA_KEY).is_some()||film(d)?!=FilmFinish::default(){return Err(err("Remove legacy color grades before enabling CE2"))}
  Ok(Some(p))
 }

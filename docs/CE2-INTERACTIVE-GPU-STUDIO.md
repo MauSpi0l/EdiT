@@ -1,0 +1,10 @@
+# CE2.5 Interactive GPU Color Studio
+## Implemented
+- Corrects C6 comparison admission (pixel count vs side).
+- Session-scoped bounded pre-grade SDR linear cache keyed by revision, digest, frame, resolution, source contract. Verify original bytes on fill; explicit refresh; final proof revalidates media. Cached preview is advisory; no export or HDR/Log interactive shortcut.
+- Same prepared CE2 evaluator for full preview and tiled render. Reuse exact duplicate results, prepared device and two canvases. Precomputed source display, parallel deterministic RGB integer histogram, bounded binary SCV1 payload (metadata + two RGB24 rasters). Latest-wins UI coalesces drag requests; full proof only on explicit apply.
+- Continuous wheel, numeric EV/tint, split comparison, viewer region selection, 32-entry local wheel undo/redo, visibility of wheel/scopes, explicit 192/384/768 resolution. Not a fully dockable inspector or whole graph incremental cache.
+- Affine GPU shader: white balance (Bradford/CAT16), wheel, linear contrast, restricted LGGO, exposure with zones, single-control constraint layers with rectangular/color/HL protection. Authoritative CPU fallback for non-affine operations, multi-control constraints, surfaces, signed-log/periodic curves and spatial detail. No silent substitutions. D3D11 resident packet dispatches equivalent affine math without accumulator readback; exact WARP and GPU gates required.
+- Reuses existing forward/backward consensus tracking on bounded composed SDR preview (up to 61 consecutive frames); keys protect moving rectangle. Stop on ambiguity, no correction outside tracked interval. No semantic tracking claim; no HDR tracking or nonrigid mask.
+## Measurement limits
+CPU retained bytes are an estimate of cached buffers, not process RSS or VRAM. GPU driver physical validation requires local hardware, no WARP/llvmpipe substitution. No editor comparative physical numbers are claimed. Adaptive resolution only affects advisory preview. SIMD explicit vector kernels, adaptive LUTs, full arbitrary-node fusion and full graph-prefix invalidation remain open.
