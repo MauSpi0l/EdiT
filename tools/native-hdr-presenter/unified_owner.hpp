@@ -175,7 +175,6 @@ public:
  uint64_t used()const{return budget.total();}
 };
 static int owner_self_test(){
- native_callback_self_test();
  require(UnifiedGpuOwner::test_admission(400,1000,500)&&!UnifiedGpuOwner::test_admission(400,1000,501)&&!UnifiedGpuOwner::test_admission(1001,1000,0),"owner pressure headroom");
  OwnershipBudget b(1000,100);b.set(0,500);b.set(1,400);require(b.total()==1000,"owner exact budget");
  bool denied=false;try{b.set(1,401);}catch(...){denied=true;}require(denied&&b.total()==1000,"owner overflow transaction");
@@ -185,10 +184,11 @@ static int owner_self_test(){
  ComPtr<ID3D11Device> dev;ComPtr<ID3D11DeviceContext> ctx;D3D_FEATURE_LEVEL level{};
  ck(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,&level,&ctx),"owner WARP");
  UnifiedGpuOwner owner(dev.Get(),ctx.Get(),70,2,2);
+ native_callback_self_test();
  require(owner.used()==uint64_t(70)*2*4*4+70ull*2*32+48,"owner fixed allocation");
  ComPtr<ID3D11Device> other;ComPtr<ID3D11DeviceContext> foreign;
  ck(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&other,&level,&foreign),"owner foreign WARP");
  denied=false;try{UnifiedGpuOwner invalid(dev.Get(),foreign.Get(),70,2,2);}catch(...){denied=true;}require(denied,"foreign device context accepted");
- std::printf("{\"unified_owner\":\"passed\",\"logical_budget\":\"passed\",\"foreign_context\":\"rejected\",\"scope\":\"WARP owner contract; no decoder\",\"physical\":\"NOT_MEASURED\"}\n");
+ std::printf("{\"unified_owner\":\"passed\",\"logical_budget\":\"passed\",\"foreign_context\":\"rejected\",\"async_callback\":\"passed\",\"scope\":\"WARP owner contract; no decoder\",\"physical\":\"NOT_MEASURED\"}\n");
  return 0;
 }
