@@ -8,6 +8,7 @@ pub mod color_calibration;
 pub mod color_intelligence;
 pub mod color_constraints;
 pub mod interactive_color;
+pub mod competitive_color;
 pub mod camera_raster;
 pub mod vfx;
 pub mod matte;
