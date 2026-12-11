@@ -7,3 +7,5 @@ References: https://docs.scipy.org/doc/scipy/reference/generated/scipy.interpola
 
 ## Studio bridge
 Adds journal SetSceneProgram with explicit removal, revision-bound native color preview, Rust curve sampling RPC and a native Studio panel with simple goal presets, strength, interpolation/midtone control and editable mathematical JSON. Global sequence CPU mode, legacy grades conflict rather than silently clip. The UI plots raw curve transfer samples; it is not a complete preview of mixed/masked program response. Preview receipts are shown; full histogram overlay, eyedropper binding, multidimensional grid and anchor workflows remain open.
+
+Adds bilinear transfer surface with explicit extrapolation (JSON expert controls); smooth per-coordinate protection anchors; pre-grade CPU sample image, RGB linear histogram with out-of-range counters, native eyedropper and luminance protection UI. Raw curve plot does not include masks/anchors/strength; actual before/after preview is separate. Keyframes animate strength only; multidimensional visual editor and HDR remain open.

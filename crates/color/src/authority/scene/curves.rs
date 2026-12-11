@@ -70,8 +70,35 @@ impl Curve{
 #[cfg(test)]mod tests{
  use super::*;
  fn spec(i:Interpolation)->CurveSpec{CurveSpec{points:vec![[-1.,-2.],[0.,0.],[1.,0.3],[4.,8.]],interpolation:i,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true}}
- #[test]fn pchip_monotone_and_bounds(){let c=spec(Interpolation::Pchip).prepare().unwrap();let v=c.samples(-1.,4.,4096).unwrap();assert!(v.windows(2).all(|p|p[0][1]<=p[1][1]));for (x,y) in spec(Interpolation::Pchip).points{assert!((c.sample(x).unwrap()-y).abs()<1e-12)}}
+ #[test]fn pchip_monotone_and_bounds(){let c=spec(Interpolation::Pchip).prepare().unwrap();let v=c.samples(-1.,4.,4096).unwrap();assert!(v.windows(2).all(|p|p[0][1]<=p[1][1]));for [x,y] in spec(Interpolation::Pchip).points{assert!((c.sample(x).unwrap()-y).abs()<1e-12)}}
  #[test]fn hermite_oracle_and_rejection(){let mut s=spec(Interpolation::Hermite);s.points=vec![[0.,0.],[1.,1.]];s.tangents=vec![0.,0.];let c=s.prepare().unwrap();for i in 0..=1000{let x=i as f64/1000.;assert!((c.sample(x).unwrap()-x*x*(3.-2.*x)).abs()<1e-12);}s.tangents=vec![10.,10.];assert!(s.prepare().is_err());}
  #[test]fn seam_c1(){let mut s=spec(Interpolation::Pchip);s.points=vec![[0.,0.],[0.25,1.],[0.75,-1.],[1.,0.]];s.periodic=true;s.monotone=false;let c=s.prepare().unwrap();let e=1e-6;assert!((c.sample(-e).unwrap()-c.sample(1.-e).unwrap()).abs()<1e-12);let a=(c.sample(0.).unwrap()-c.sample(-e).unwrap())/e;let b=(c.sample(e).unwrap()-c.sample(0.).unwrap())/e;assert!((a-b).abs()<1e-3);}
  #[test]fn linear_extended(){let mut s=spec(Interpolation::Linear);s.points=vec![[0.,0.],[1.,1.]];let c=s.prepare().unwrap();assert_eq!(c.sample(-4.).unwrap(),-4.);assert_eq!(c.sample(32.).unwrap(),32.);}
 }
+
+/// A bounded rectilinear two-dimensional transfer surface with explicit extrapolation.
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GridSpec{pub x:Vec<f64>,pub y:Vec<f64>,pub values:Vec<f64>,pub extrapolation:Extrapolation}
+impl GridSpec{
+ pub fn validate(&self)->Result<()>{
+  let valid=|v:&[f64]|(2..=64).contains(&v.len())&&v.iter().all(|x|x.is_finite()&&x.abs()<=1e12)&&v.windows(2).all(|p|p[1]-p[0]>=1e-12);
+  if !valid(&self.x)||!valid(&self.y)||self.values.len()!=self.x.len()*self.y.len()||self.values.iter().any(|v|!v.is_finite()||v.abs()>1e12){return Err("Invalid transfer surface".into())}Ok(())
+ }
+ pub fn prepare(&self)->Result<Grid>{self.validate()?;Ok(Grid(self.clone()))}
+}
+#[derive(Clone,Debug)]
+pub struct Grid(GridSpec);
+impl Grid{
+ pub fn sample(&self,x:f64,y:f64)->Result<f64>{
+  let g=&self.0;
+  let locate=|v:&[f64],mut x:f64|->Result<(usize,f64)>{
+   if !x.is_finite(){return Err("Nonfinite surface coordinate".into())}
+   if x<v[0]||x>v[v.len()-1]{match g.extrapolation{Extrapolation::Reject=>return Err("Outside transfer surface".into()),Extrapolation::Hold=>x=x.clamp(v[0],v[v.len()-1]),Extrapolation::Linear=>{}}}
+   let i=v.partition_point(|z|*z<=x).saturating_sub(1).min(v.len()-2);Ok((i,(x-v[i])/(v[i+1]-v[i])))
+  };
+  let (i,u)=locate(&g.x,x)?;let(j,v)=locate(&g.y,y)?;let w=g.x.len();let a=g.values[j*w+i];let b=g.values[j*w+i+1];let c=g.values[(j+1)*w+i];let d=g.values[(j+1)*w+i+1];
+  let z=(a*(1.-u)+b*u)*(1.-v)+(c*(1.-u)+d*u)*v;if z.is_finite(){Ok(z)}else{Err("Surface overflow".into())}
+ }
+}
+#[cfg(test)]mod grid_tests{use super::*;#[test]fn bilinear_oracle(){let g=GridSpec{x:vec![-1.,2.],y:vec![0.,4.],values:vec![-2.,4.,10.,16.],extrapolation:Extrapolation::Linear}.prepare().unwrap();for i in -20..=40{for j in -20..=40{let x=i as f64/10.;let y=j as f64/10.;assert!((g.sample(x,y).unwrap()-(2.*x+3.*y)).abs()<1e-11);}}}}

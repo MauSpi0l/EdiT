@@ -840,3 +840,17 @@ pub fn chromium_delivery(journal:&Path,q:&chromium_layers::Request,exe:&Path,cfg
  let report=json!({"schema":1,"target":target,"revision":q.revision,"document_sha256":q.document_sha256,"scene_sha256":key(q)?,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"width":q.width,"height":q.height,"codec":"hevc","pixel_format":"yuv420p10le","primaries":prim,"transfer":tr,"matrix":mat,"range":"tv","static_mastering_metadata":"not asserted","hdr_settings":cfg,"hlg_reference_peak_nits":if target==linear::hdr_pipeline::DeliveryTarget::Hlg{Some(1000)}else{None},"linear_sequence_sha256":format!("{:x}",linear_hash.finalize()),"encoder_rgb48_sha256":format!("{:x}",raw_hash.finalize()),"first_rgb48_sha256":first_rgb_sha,"max_pre_mapping_channel_nits":max_channel*10000.,"master_pcm_sha256":pcm_sha,"sha256":sha,"native_decoder_opens":engine.opens,"graphics":windows.receipt(),"render_encode_ms":encode_ms,"total_ms":timer.elapsed().as_millis(),"audio":audio,"delivery_scope":"mixed HDR working space to selected transfer, HEVC 10-bit; not certified HDR10 mastering metadata or physical monitor"});
  fs::hard_link(finalp,out)?;Ok(report)
 }
+
+/// Bounded pre-grade linear sample and histogram from the same CPU compositor.
+pub(crate) fn scene_inspect(j:&Path,rev:u64,digest:&str,frame:u64,u:f64,v:f64,r:&Runner)->Result<Value>{
+ if !(0.0..=1.).contains(&u)||!(0.0..=1.).contains(&v){return Err(err("Invalid scene sample coordinate"))}
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest||frame>=p.frames{return Err(err("Stale scene sample"))}
+ let mut style=p.style.clone();style.scene_program=Some(Default::default());style.motion=Default::default();style.validate()?;
+ let mut e=linear::Engine::new(&p.timeline,&style,Some(480),linear::budget_default(),p.original.assume_sdr)?;
+ let c=e.frame(frame,&||false)?;let x=((u*c.w as f64) as usize).min(c.w-1);let y=((v*c.h as f64) as usize).min(c.h-1);
+ let sample=c.linear_pixels()[y*c.w+x].straight();let mut hist=vec![vec![0u64;256];3];let mut under=[0u64;3];let mut over=[0u64;3];
+ for px in c.linear_pixels(){let rgb=px.straight();for i in 0..3{if rgb[i]<0.{under[i]+=1}else if rgb[i]>1.{over[i]+=1}else{hist[i][(rgb[i]*255.).round() as usize]+=1}}}
+ let mut raw=format!("P6\\n{} {}\\n255\\n",c.w,c.h).replace("\\n","\n").into_bytes();let mut rgb=Vec::new();c.rgb8_display(&mut rgb);raw.extend(rgb);let mut hex=String::with_capacity(raw.len()*2);use std::fmt::Write;for b in raw{write!(&mut hex,"{b:02x}")?;}
+ e.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest{return Err(err("Scene sample revision changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"frame":frame,"rgb":sample,"histogram":hist,"under":under,"over":over,"ppm_hex":hex,"scope":"bounded pre-grade relative Rec709 CPU preview; no motion overlay"}))
+}
