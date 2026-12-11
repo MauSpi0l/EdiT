@@ -64,13 +64,16 @@ impl Preview{
 /// The RGBA8 path is deliberately separate from full precision timeline export.
 pub struct PersistentPreview{preview:Preview,session:craft_channel_session::Session}
 use douno_media_io::craft_session as craft_channel_session;
-pub struct PersistentFrames{pub width:u32,pub height:u32,pub pts:Vec<i64>,pub rgb:Vec<Vec<u8>>,pub decoder_opens:u32,pub packets_decoded:u64,pub request_id:u64,pub ipc_us:u64}
+pub struct PersistentFrames{pub width:u32,pub height:u32,pub pts:Vec<i64>,pub rgb:Vec<Vec<u8>>,pub decoder_opens:u32,pub packets_decoded:u64,pub request_id:u64,pub ipc_us:u64,pub pipe_payload_bytes:usize,pub mapped_payload_bytes:usize}
 impl PersistentPreview{
  pub fn open(path:&Path,sha:&str,cancel:&dyn Fn()->bool)->Result<Self>{Ok(Self{preview:Preview::new()?,session:craft_channel_session::Session::open(path,sha,cancel)?})}
+ pub fn open_shared(path:&Path,sha:&str,cancel:&dyn Fn()->bool)->Result<Self>{Ok(Self{preview:Preview::new()?,session:craft_channel_session::Session::open_shared(path,sha,cancel)?})}
  pub fn frames(&mut self,start:usize,count:usize,cancel:&dyn Fn()->bool)->Result<PersistentFrames>{
-  let r=self.session.batch(start,count,cancel)?;
-  let mut pts=Vec::with_capacity(count);let mut rgb=Vec::with_capacity(count);
-  for f in &r.batch.frames{if cancel(){return Err("preview cancelled".into())}pts.push(f.pts);rgb.push(self.preview.composite(r.batch.width,r.batch.height,&f.rgba)?);}
-  Ok(PersistentFrames{width:r.batch.width,height:r.batch.height,pts,rgb,decoder_opens:r.decoder_opens,packets_decoded:r.packets_decoded,request_id:r.request_id,ipc_us:r.batch.ipc_us})
+  let preview=&self.preview;
+  self.session.with_batch(start,count,cancel,|view,stats|{
+   let mut pts=Vec::with_capacity(count);let mut rgb=Vec::with_capacity(count);
+   for (p,rgba) in view.frames(){if cancel(){return Err("preview cancelled".into())}pts.push(p);rgb.push(preview.composite(view.width,view.height,rgba)?);}
+   Ok(PersistentFrames{width:view.width,height:view.height,pts,rgb,decoder_opens:stats.decoder_opens,packets_decoded:stats.packets_decoded,request_id:stats.request_id,ipc_us:stats.ipc_us,pipe_payload_bytes:stats.pipe_payload_bytes,mapped_payload_bytes:stats.mapped_payload_bytes})
+  })
  }
 }
