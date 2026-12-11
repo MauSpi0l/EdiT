@@ -9,8 +9,8 @@ fn origin(v:&Value)->Result<(i128,i128)>{
  Ok((i128::from(integer(&v["start_pts"]).ok_or("Missing source start PTS")?)*n,d))
 }
 fn audio_offset(v:&Value,a:&Value)->Result<i64>{
- let (vn,vd)=origin(v)?;let(an,ad)=origin(a)?;let d=vd*ad;let n=(an*vd-vn*ad)*48000;
- let s=if n>=0{(n+d/2)/d}else{(n-d/2)/d};let s:i64=s.try_into()?;
+ let (vn,vd)=origin(v)?;let(an,ad)=origin(a)?;let d=vd.checked_mul(ad).ok_or("Clock overflow")?;let n=an.checked_mul(vd).and_then(|x|vn.checked_mul(ad).and_then(|y|x.checked_sub(y))).and_then(|x|x.checked_mul(48000)).ok_or("Clock overflow")?;
+ let s=if n>=0{n.checked_add(d/2)}else{n.checked_sub(d/2)}.ok_or("Clock rounding overflow")?/d;let s:i64=s.try_into()?;
  if s.unsigned_abs()>48000*1800{return Err(err("Audio offset outside conform budget"))}Ok(s)
 }
 fn color_filter(v:&Value,assume:bool)->Result<(String,bool)>{
