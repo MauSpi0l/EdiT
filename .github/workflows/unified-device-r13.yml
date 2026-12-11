@@ -2,15 +2,7 @@ name: Unified Native Device R13
 on:
   pull_request:
     branches: [main]
-    paths:
-      - 'tools/native-hdr-presenter/**'
-      - 'tools/native-media-ingest/**'
-      - 'crates/linear-render/examples/native_ingest_r12.rs'
-      - 'crates/linear-render/examples/r13/**'
-      - 'crates/linear-render/src/**'
-      - 'crates/studio-runtime/src/resident_hdr.rs'
-      - '.github/workflows/unified-device-r13.yml'
-      - 'docs/UNIFIED-NATIVE-DEVICE-R13.md'
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 permissions:
   contents: read
@@ -58,3 +50,5 @@ jobs:
       - run: cargo +1.85.0 build --locked -p douno-linear-render --example native_ingest_r12
       - run: cargo +1.85.0 test --locked -p douno-linear-render --lib native_layer_tests
       - run: cargo +1.85.0 test --locked -p douno-studio --lib resident_hdr::
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib native_hdr_monitor::
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib hdr_async::
