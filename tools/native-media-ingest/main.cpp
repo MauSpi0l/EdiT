@@ -25,6 +25,8 @@
 using Microsoft::WRL::ComPtr;
 static void require(bool ok,const char* msg){if(!ok)throw std::runtime_error(msg);}
 struct Failure {const char* stage; HRESULT hr;};
+struct SeekFailure{};
+struct CapabilityUnavailable{const char* stage;};
 static void ck(HRESULT hr,const char* stage){if(FAILED(hr))throw Failure{stage,hr};}
 struct Apartment {
  Apartment(){ck(CoInitializeEx(nullptr,COINIT_MULTITHREADED),"CoInitializeEx");}
@@ -129,8 +131,8 @@ static int self_test(){
 static int probe(const std::wstring& path,bool ten,unsigned limit,const Plan* plan=nullptr){
  Apartment com;MediaFoundation mf;
  ComPtr<ID3D11Device> dev;ComPtr<ID3D11DeviceContext> ctx;D3D_FEATURE_LEVEL level{};
- ck(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-     nullptr,0,D3D11_SDK_VERSION,&dev,&level,&ctx),"D3D11 hardware device");
+ if(FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+     nullptr,0,D3D11_SDK_VERSION,&dev,&level,&ctx)))throw CapabilityUnavailable{"D3D11 hardware video device unavailable"};
  ComPtr<ID3D10Multithread> mt;ck(ctx.As(&mt),"D3D multithread");mt->SetMultithreadProtected(TRUE);
  ComPtr<IDXGIDevice> dx;ck(dev.As(&dx),"IDXGIDevice");
  ComPtr<IDXGIAdapter> ad;ck(dx->GetAdapter(&ad),"GetAdapter");
@@ -169,6 +171,20 @@ static int probe(const std::wstring& path,bool ten,unsigned limit,const Plan* pl
    require(sar_n!=0&&sar_n==sar_d,"non-square SAR");
  const GUID fmt=ten?MFVideoFormat_P010:MFVideoFormat_NV12;
  const DXGI_FORMAT dxformat=ten?DXGI_FORMAT_P010:DXGI_FORMAT_NV12;
+ // Query the actual adapter's video decoder profiles and supported output
+ // formats. Do not infer codec support from vendor names or OS version.
+ ComPtr<ID3D11VideoDevice> videoDevice;
+ if(FAILED(dev.As(&videoDevice)))throw CapabilityUnavailable{"D3D11 video device unavailable"};
+ const GUID profileId=hevc?(ten?D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10:D3D11_DECODER_PROFILE_HEVC_VLD_MAIN):D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
+ bool supported=false;
+ for(UINT i=0;i<videoDevice->GetVideoDecoderProfileCount();++i){
+  GUID id{};BOOL formatOk=FALSE;
+  if(FAILED(videoDevice->GetVideoDecoderProfile(i,&id))||id!=profileId)continue;
+  if(FAILED(videoDevice->CheckVideoDecoderFormat(&id,dxformat,&formatOk))||!formatOk)continue;
+  D3D11_VIDEO_DECODER_DESC vd{};vd.Guid=id;vd.SampleWidth=w;vd.SampleHeight=h;vd.OutputFormat=dxformat;
+  UINT configs=0;if(SUCCEEDED(videoDevice->GetVideoDecoderConfigCount(&vd,&configs))&&configs>0)supported=true;
+ }
+ if(!supported)throw CapabilityUnavailable{"codec profile / output format / geometry unsupported by adapter"};
  ComPtr<IMFMediaType> want;ck(MFCreateMediaType(&want),"create output type");
  ck(want->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video),"video output major type");
  ck(want->SetGUID(MF_MT_SUBTYPE,fmt),"output subtype");
@@ -197,7 +213,7 @@ static int probe(const std::wstring& path,bool ten,unsigned limit,const Plan* pl
    LARGE_INTEGER requestStart{},composed{},composeStart{};QueryPerformanceCounter(&requestStart);
    if(plan&&plan->frames[count].seek){
     PROPVARIANT at{};at.vt=VT_I8;at.hVal.QuadPart=plan->frames[count].pts;
-    ck(reader->SetCurrentPosition(GUID_NULL,at),"native seek");prev=(std::numeric_limits<LONGLONG>::min)();
+    if(FAILED(reader->SetCurrentPosition(GUID_NULL,at)))throw SeekFailure{};prev=(std::numeric_limits<LONGLONG>::min)();
    }
    DWORD stream=0,flags=0;LONGLONG pts=0;ComPtr<IMFSample> sample;
    LARGE_INTEGER start{},end{};QueryPerformanceCounter(&start);
@@ -208,7 +224,10 @@ static int probe(const std::wstring& path,bool ten,unsigned limit,const Plan* pl
    if(count==0)actual_stream=stream;else require(stream==actual_stream,"stream identity changed");
    LONGLONG st=0;ck(sample->GetSampleTime(&st),"sample timestamp");
    require(st==pts&&pts>prev,"nonmonotonic or mismatched PTS");prev=pts;
-   if(plan)require(pts_match(pts,plan->frames[count].pts),"PTS differs from independent index/seek anchor");
+   if(plan&&!pts_match(pts,plan->frames[count].pts)){
+    if(plan->frames[count].seek)throw SeekFailure{};
+    require(false,"PTS differs from independent index");
+   }
    DWORD n=0;ck(sample->GetBufferCount(&n),"GetBufferCount");require(n==1,"unexpected buffer count");
    ComPtr<IMFMediaBuffer> buffer;ck(sample->GetBufferByIndex(0,&buffer),"GetBufferByIndex");
    ComPtr<IMFDXGIBuffer> surface;ck(buffer.As(&surface),"DXGI surface required");
@@ -265,6 +284,8 @@ int wmain(int argc,wchar_t** argv){
   unsigned limit=0;for(wchar_t c:s){require(c>=L'0'&&c<=L'9',"invalid frame limit");limit=limit*10+static_cast<unsigned>(c-L'0');}
   require(limit>=1&&limit<=600,"frame limit outside budget");
   return probe(local_mp4(argv[1]),format==L"p010",limit);
- }catch(const Failure& e){std::cerr<<e.stage<<" HRESULT=0x"<<std::hex<<static_cast<unsigned long>(e.hr)<<"\n";return 2;}
+ }catch(const SeekFailure&){std::cerr<<"native seek rejected; explicit replay required\n";return 4;}
+ catch(const CapabilityUnavailable& e){std::cerr<<e.stage<<"\n";return 5;}
+ catch(const Failure& e){std::cerr<<e.stage<<" HRESULT=0x"<<std::hex<<static_cast<unsigned long>(e.hr)<<"\n";return 2;}
  catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 3;}
 }
