@@ -14,8 +14,9 @@ const CHUNK_LIMIT:usize=1024*1024;
 #[derive(Deserialize)]
 #[serde(tag="method",rename_all="snake_case",deny_unknown_fields)]
 enum Rpc{View{},ColorPreview{request:commands::Request,frame:u64},ImportBegin{revision:u64,document_sha256:String,request_id:String,name:String,kind:media_ingestion::Kind,size:u64,image_frames:u64},ImportFinish{request_id:String},ImportAbort{request_id:String},Deliver{revision:u64,document_sha256:String,request_id:String,mix:sequence_audio::Mix},Preview{request:commands::Request},PreviewImpact{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},CompositionInspect{revision:u64,document_sha256:String,frame:u64},SemanticCues{revision:u64,document_sha256:String},AgentDiscover{},AgentExecute{packet:Value},AgentNegotiate{digest:String,ids:Vec<u16>},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
-struct Http{method:String,path:String,headers:BTreeMap<String,String>,body:Vec<u8>}
-fn read_http(r:&mut impl BufRead)->Result<Http>{
+pub(super) struct Http{pub(super) method:String,pub(super) path:String,pub(super) headers:BTreeMap<String,String>,pub(super) body:Vec<u8>}
+fn read_http(r:&mut impl BufRead)->Result<Http>{read_http_bounded(r,None)}
+pub(super) fn read_http_bounded(r:&mut impl BufRead,body_cap:Option<usize>)->Result<Http>{
  let mut head=vec![];
  while head.len()<HEAD_LIMIT{
   let mut b=[0];r.read_exact(&mut b)?;head.push(b[0]);
@@ -33,15 +34,15 @@ fn read_http(r:&mut impl BufRead)->Result<Http>{
  }
  if headers.contains_key("transfer-encoding")||headers.contains_key("expect"){return Err(err("Unsupported request framing"))}
  let len=match headers.get("content-length"){Some(v) if !v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit())=>v.parse::<usize>()?,Some(_)=>return Err(err("Invalid content length")),None=>0};
- let limit=if method=="POST"&&path=="/import-chunk"{CHUNK_LIMIT}else{BODY_LIMIT};
+ let limit=body_cap.unwrap_or_else(||if method=="POST"&&path=="/import-chunk"{CHUNK_LIMIT}else{BODY_LIMIT});
  if len>limit||(method=="GET"&&len!=0)||(method=="POST"&&!headers.contains_key("content-length")){return Err(err("Body limit/framing"))}
  let mut body=vec![0;len];r.read_exact(&mut body)?;Ok(Http{method,path,headers,body})
 }
-fn token_ok(expected:&str,provided:Option<&String>)->bool{
+pub(super) fn token_ok(expected:&str,provided:Option<&String>)->bool{
  let Some(p)=provided else{return false};if p.len()!=expected.len(){return false}
  p.bytes().zip(expected.bytes()).fold(0u8,|x,(a,b)|x|(a^b))==0
 }
-fn reply(s:&mut impl Write,status:&str,mime:&str,body:&[u8])->Result<()>{
+pub(super) fn reply(s:&mut impl Write,status:&str,mime:&str,body:&[u8])->Result<()>{
  write!(s,"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\r\n",body.len())?;
  s.write_all(body)?;s.flush()?;Ok(())
 }
