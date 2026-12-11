@@ -26,9 +26,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     let (doc, original, status)=commands::render_snapshot(journal)?;
     let seq=&doc.sequence;
     seq.validate()?;
-    if seq.profile.fps!=core::Rational::FPS_30 || seq.frames as u64>MAX_FRAMES {
-        return Err(err("Sequence delivery initially supports 30 fps and 30 minutes"));
-    }
+    let clock=timebase::Clock::new(seq.profile.fps)?;clock.check_duration(seq.frames.try_into()?)?;
     if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"|"temporal_mask_v1"|"projective_placement_v1"))||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
         return Err(err("Unsupported sequence-local effect; no style is silently dropped"));
     }
@@ -61,7 +59,6 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                     let s=sources.get(id).ok_or_else(||err("Unverified video source"))?;
                     let (at,n)=span(i)?;
                     let start:u64=i.source_range.start.ticks.try_into()?;
-                    if start%SPF!=0 {return Err(err("Non-frame-aligned video trim"))}
                     let duration=s.available.checked_mul(SPF).ok_or_else(||err("Source duration overflow"))?;
                     assets.entry(id.clone()).or_insert_with(||core::Asset{id:id.clone(),path:PathBuf::from(&s.path),map:core::ClipMap{schema:core::SCHEMA,hash:id.clone(),analyzer:"sequence-adapter".into(),duration,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:s.has_audio}});
                     if original.fit=="cover" {
@@ -123,8 +120,9 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                     let mut s=(**sources.get(id).ok_or_else(||err("Unverified dialogue source"))?).clone();
                     let (at,n)=span(i)?;
                     let start:u64=i.source_range.start.ticks.try_into()?;
-                    if start%SPF!=0 {return Err(err("Non-frame-aligned dialogue trim"))}
-                    s.start=start/SPF; s.frames=n; s.dialogue=true; s.title.clear();s.template="none".into();
+                    let samples=clock.span(at,at+n)?;
+                    if start%SPF!=0||samples%SPF!=0{standalone_audio=true;}
+                    s.start=start/SPF; s.frames=samples/SPF; s.dialogue=true; s.title.clear();s.template="none".into();
                     dialogue.push((at,s));
                 }
             }
@@ -195,15 +193,16 @@ pub fn render_mixed(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64
 fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>,hdr:Option<&linear::hdr_delivery::Settings>,native:Option<(&sequence_audio::Mix,&Path,u64)>)->Result<Value>{
     if out.exists()||out.extension().and_then(|v|v.to_str())!=Some("mp4")||!(64..=32768).contains(&budget_mib){return Err(err("New MP4 and valid cache budget required"))}
     let p=prepare_mode(journal,r,hdr)?;
-    if (p.dialogue_tracks>1||p.standalone_audio)&&native.is_none(){return Err(err("Standalone audio or multiple dialogue tracks require sequence-render-mixed; legacy overwrite path refused"))}
+    if (p.dialogue_tracks>1||p.standalone_audio||p.timeline.profile.fps!=core::Rational::FPS_30)&&native.is_none(){return Err(err("Non-30fps, standalone audio or multiple dialogue tracks require sequence-render-mixed; legacy path refused"))}
     if expected.is_some_and(|(rev,hash)|rev!=p.status.revision||hash!=p.status.document_sha256){return Err(err("Journal changed; reload before delivery"))}
+    let clock=timebase::Clock::new(p.timeline.profile.fps)?;let samples=clock.boundary(p.frames)?;
     let scratch=Temp::new(parent(out))?;let t=&scratch.0;
     let mut native_report=None;
     if let Some((mix,blocks,budget))=native{
         let mut mix=mix.clone();
         if mix.expected_revision.is_some_and(|v|v!=p.status.revision)||mix.expected_document_sha256.as_ref().is_some_and(|v|v!=&p.status.document_sha256){return Err(err("Stale native mix controls"))}
         mix.expected_revision=Some(p.status.revision);mix.expected_document_sha256=Some(p.status.document_sha256.clone());
-        let rep=sequence_audio::render_cached(journal,&t.join("master.raw"),cache,0,p.frames*SPF,&mix,r,budget_mib,blocks,budget)?;
+        let rep=sequence_audio::render_cached(journal,&t.join("master.raw"),cache,0,samples,&mix,r,budget_mib,blocks,budget)?;
         if rep["input_sha256"].as_str()!=Some(p.input_hash.as_str()){return Err(err("Native mix source identity differs from video"))}
         native_report=Some(rep);
     }
@@ -214,7 +213,6 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     // Keep a single compositor and encoder for the entire authored timeline.
     if let Some(cfg)=hdr{connector::encode_hdr_timeline(&p.timeline,&p.style,p.frames,t,r,cfg)?;}else{connector::encode_timeline(&p.timeline,&p.style,p.original.assume_sdr,p.frames,t,r)?;}
     verify(r,&t.join("video.mp4"),p.frames,w,h)?;
-    let samples=p.frames*SPF;
     let mut hits=0usize;
     let mut norm=if let Some(rep)=&native_report{
         hits=rep["source_cache_hits"].as_u64().unwrap_or(0) as usize;
@@ -242,10 +240,11 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     let finalp=t.join("final.mp4");
     let info=verify(r,&finalp,p.frames,w,h)?;
     if hdr.is_some(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt2020"||v["color_space"]!="bt2020nc"||v["color_transfer"]!="smpte2084"||v["pix_fmt"]!="yuv420p10le"||v["color_range"]!="tv"{return Err(err(format!("HDR final tags invalid: {v}")))}}
-    let dur=p.frames as f64/30.;
-    let vd=num(&stream(&info,"video")?["duration"]).ok_or_else(||err("Missing video duration"))?;
+    let period=f64::from(clock.rate.den)/f64::from(clock.rate.num);let dur=p.frames as f64*period;
+    let video=stream(&info,"video")?;let (rn,rd)=video["avg_frame_rate"].as_str().and_then(|s|s.split_once('/')).ok_or("Missing encoded frame rate")?;if core::Rational::new(rn.parse()?,rd.parse()?)?.reduced()!=clock.rate{return Err(err("Encoded rate differs from sequence"))}
+    let vd=num(&video["duration"]).ok_or_else(||err("Missing video duration"))?;
     let ad=num(&stream(&info,"audio")?["duration"]).ok_or_else(||err("Missing audio duration"))?;
-    if (vd-dur).abs()>1./30.+0.002||(ad-dur).abs()>0.04{return Err(err("Audio/video duration mismatch"))}
+    if (vd-dur).abs()>period+0.002||(ad-dur).abs()>0.04{return Err(err("Audio/video duration mismatch"))}
     if norm["status"]=="applied" {
         let m=loud(r,&finalp)?;let l=num(&m["input_i"]);let tp=num(&m["input_tp"]);
         norm=json!({"status":if l.is_some_and(|x|(x+16.).abs()<=1.)&&tp.is_some_and(|x|x<=-1.3){"verified"}else{"outside_target"},"output_lufs":l,"output_dbtp":tp});
@@ -260,7 +259,7 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
         if current.revision!=p.status.revision||current.document_sha256!=p.status.document_sha256{return Err(err("Journal changed during native MP4 export"))}
     }
     r.check()?;fs::hard_link(finalp,out)?;
-    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"dialogue_tracks":p.dialogue_tracks,"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"legacy_master"},"native_mix":native_report,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr}))
+    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"dialogue_tracks":p.dialogue_tracks,"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"legacy_master"},"native_mix":native_report,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr}))
 }
 
 /// Prepare exactly the revision requested by the monitor; never display a newer revision under an old label.
@@ -282,12 +281,12 @@ pub fn proof_hdr(journal:&Path,frame:u64,out:&Path,r:&Runner,cfg:&linear::hdr_de
 pub(crate) fn mask_source(journal:&Path,item:&str,frame:u64,r:&Runner)->Result<(commands::Status,String,usize,usize,Vec<u8>)>{
  let (doc,original,status)=commands::render_snapshot(journal)?;
  let i=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==item).ok_or("Unknown mask item")?;
- if i.locked||frame>=span(i)?.1||doc.sequence.profile.fps!=core::Rational::FPS_30{return Err(err("Unlocked item and in-range local frame required"))}
+ if i.locked||frame>=span(i)?.1{return Err(err("Unlocked item and in-range local frame required"))}
  let Source::Media(id)=&i.source else{return Err(err("Expected source media"))};
  let s=original.shots.iter().find(|s|s.sha256==*id).ok_or("Unverified source")?;
  let duration=s.available.checked_mul(SPF).ok_or("Source duration overflow")?;
  let start:u64=i.source_range.start.ticks.try_into()?;
- let sample=start.checked_add(frame.checked_mul(SPF).ok_or("Frame overflow")?).ok_or("Sample overflow")?;
+ let clock=timebase::Clock::new(doc.sequence.profile.fps)?;let at:u64=i.timeline.start.ticks.try_into()?;let sample=start.checked_add(clock.span(at,at.checked_add(frame).ok_or("Frame overflow")?)?).ok_or("Sample overflow")?;
  let asset=core::Asset{id:id.clone(),path:PathBuf::from(&s.path),map:core::ClipMap{schema:core::SCHEMA,hash:id.clone(),analyzer:"mask-source".into(),duration,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:s.has_audio}};
  let (w,h,ppm)=linear::tracking::source_raster(&asset,sample,original.assume_sdr,&||r.check().is_err())?;
  let now=commands::status(journal)?;if now.revision!=status.revision||now.document_sha256!=status.document_sha256{return Err(err("Journal changed during mask proof"))}
