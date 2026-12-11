@@ -193,3 +193,4 @@ pub fn color_vector_reference(signal:authority::Signal,codes:Option<[u32;3]>,rgb
 
 pub mod color_program;
 pub mod auto_color;
+pub mod creative_color;
