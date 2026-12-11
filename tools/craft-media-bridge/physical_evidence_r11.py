@@ -108,7 +108,9 @@ def align_audio(folder,reference,displayed):
     # offsets throughout the recording. Subsequent searches allow clock drift.
     first_display=displayed[0]["displayed_ns"];i=max(0,bisect.bisect_right(timestamps,first_display)-1)
     center=offsets[i];m=4096;anchors=[];last=None
-    for sample in range(0,len(source)-m+1,rate//4):
+    # Include the latest possible marker so tail loss cannot be concealed.
+    last_sample=len(source)-m
+    for sample in sorted(set(range(0,last_sample+1,rate//4))|{last_sample}):
         if last is None:lo=center-rate*2;hi=center+rate*2+m
         else:
             predicted=last[0]+sample-last[1];lo=predicted-rate//10;hi=predicted+rate//10+m
@@ -118,7 +120,7 @@ def align_audio(folder,reference,displayed):
         anchors.append((ns,sample*1_000_000_000//rate,score));last=(found,sample)
     require(len(anchors)>=2,"insufficient audio anchors")
     t=[a[0] for a in anchors]
-    require(t[0]<=displayed[0]["displayed_ns"]+20_000_000 and t[-1]>=displayed[-1]["displayed_ns"]-300_000_000,"audio anchors do not cover display")
+    require(t[0]<=displayed[0]["displayed_ns"]+20_000_000 and t[-1]>=displayed[-1]["displayed_ns"]-100_000_000,"audio anchors do not cover display")
     # Evaluate every packet overlapping measured playback. First discontinuity
     # before playback is harmless; one inside it is a failed gate.
     bad=sum(bool(int(p["flags"])&5) for p,ts in zip(packets,timestamps) if t[0]<=ts<=displayed[-1]["displayed_ns"])
@@ -128,9 +130,13 @@ def align_audio(folder,reference,displayed):
     for d in displayed:
         x=d["displayed_ns"];j=min(len(t)-2,max(0,bisect.bisect_right(t,x)-1))
         a,b=anchors[j],anchors[j+1]
-        require(a[0]-300_000_000<=x<=b[0]+300_000_000,"audio clock extrapolation too far")
+        require(a[0]-20_000_000<=x<=b[0]+100_000_000,"audio clock extrapolation too far")
         d["audio_media_ns"]=a[1]+(x-a[0])*(b[1]-a[1])//(b[0]-a[0])
     return {"endpoint_token":fmt["endpoint_token"],"correlation_anchors":len(anchors),"min_correlation":min(a[2] for a in anchors),"audio_discontinuities":bad,"scope":"WASAPI endpoint PCM correlated to editorial reference; not acoustic speaker latency"}
+
+def patch_targets():
+    # D65 gray and P3-D65 primaries represented inside Rec.2020.
+    return {**{f"gray_{n}":(float(n),.3127,.3290) for n in (1,10,100,203,400,800)},"red":(100.,.680,.320),"green":(100.,.265,.690),"blue":(30.,.150,.060)}
 
 def color_gate(rows):
     # Independent colorimeter measurements of a declared PQ patch set.
@@ -138,14 +144,14 @@ def color_gate(rows):
     def uv(x,y):
         d=-2*x+12*y+3;require(0<=x<=1 and 0<=y<=1 and x+y<=1 and d>0,"invalid chromaticity")
         return 4*x/d,9*y/d
-    required={"gray_1","gray_10","gray_100","gray_203","gray_400","gray_800","red","green","blue"}
+    targets=patch_targets();required=set(targets)
     require({r["patch"] for r in rows}==required and len(rows)==len(required),"complete unique calibrated patch set required")
     results=[]
     for row in rows:
         n,m=real(row["target_nits"]),real(row["measured_nits"])
         require(0<n<=1000 and m>=0,"invalid luminance")
-        if row["patch"].startswith("gray_"):require(n==float(row["patch"][5:]),"wrong gray target")
-        a=uv(real(row["target_x"]),real(row["target_y"]));b=uv(real(row["measured_x"]),real(row["measured_y"]))
+        target_n,x,y=targets[row["patch"]];require(abs(n-target_n)<1e-6 and abs(real(row["target_x"])-x)<1e-6 and abs(real(row["target_y"])-y)<1e-6,"wrong declared patch target")
+        a=uv(x,y);b=uv(real(row["measured_x"]),real(row["measured_y"]))
         error=abs(m-n);chroma=math.hypot(a[0]-b[0],a[1]-b[1])
         results.append({"patch":row["patch"],"luminance_error_nits":error,"delta_uv":chroma,"pass":error<=max(.5,n*.05) and chroma<=.005})
     return {"pass":all(x["pass"] for x in results),"patches":results,"scope":"meter readings; requires calibration, actual patch source and monitor provenance review"}
@@ -180,7 +186,10 @@ def main():
     meta=json.loads(meta_path.read_text())
     paths={"native":native,"presentmon":pm,"reference":ref,"color":color,**{"audio_"+k:audio/k for k in ("format.json","complete.json","packets.csv","audio.raw")}}
     for k,p in paths.items():require(p.is_file() and p.stat().st_size>0 and sha(p)==meta["sha256"][k],"missing or mismatched evidence "+k)
-    displayed,video=join_present(read_csv(native),read_csv(pm))
+    native_rows=read_csv(native);require(all(0<=int(x["frame"])<meta["expected_frames"] for x in native_rows),"native frames outside planned extent")
+    displayed,video=join_present(native_rows,read_csv(pm))
+    with wave.open(str(ref),"rb") as w:
+        require(abs(w.getnframes()/w.getframerate()-meta["expected_frames"]*meta["fps_den"]/meta["fps_num"])<=1/48000,"reference duration does not match planned extent")
     audio_report=align_audio(audio,ref,displayed);result=evaluate(meta,displayed,video,audio_report,color_gate(read_csv(color)))
     result["sha256"]=meta["sha256"]
     with out.open("x") as f:json.dump(result,f,indent=2)
