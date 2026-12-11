@@ -1,0 +1,26 @@
+name: CE2 mathematical and compositor gate
+on:
+  push:
+    branches: ['feature/ce2-professional-curves','integration/**']
+    paths: ['crates/**','frontend/luma/studio/native-session/**','.github/workflows/ce2-color.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  math:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locked Rust toolchain
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          rustup override set 1.85.0
+      - name: Color mathematical tests
+        run: cargo test --locked -p douno-color --lib
+      - name: CE2 compositor tests
+        run: cargo test --locked -p douno-linear-render --lib scene_program
+      - name: Studio journal compilation
+        run: cargo check --locked -p douno-studio --lib
+      - name: Native Studio script syntax
+        run: node --check frontend/luma/studio/native-session/app.js

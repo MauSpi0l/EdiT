@@ -118,7 +118,7 @@ impl PreparedGrade{
         if p.gamut!=self.gamut{return Err("Working gamut mismatch".into())}
         let g=&self.grade;
         if *g==SceneGrade::default(){return Ok(p)}
-        let mut x=std::array::from_fn(|i|((p.rgb[i]*self.gain*g.gain[i]+g.offset[i])-g.pivot)*g.contrast+g.pivot);
+        let mut x=std::array::from_fn(|i|{let v=p.rgb[i]*self.gain*g.gain[i]+g.offset[i];if g.contrast==1.{v}else{(v-g.pivot)*g.contrast+g.pivot}});
         let y=self.luma[0]*x[0]+self.luma[1]*x[1]+self.luma[2]*x[2];
         if g.saturation!=1.{x=x.map(|v|y+(v-y)*g.saturation);}
         if g.channels.iter().any(Option::is_some){
@@ -146,3 +146,6 @@ mod oracle;
 
 /// Advanced open-domain primary controls.
 pub mod primary;
+
+/// Prepared professional curve contracts.
+pub mod curves;
