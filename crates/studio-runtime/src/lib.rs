@@ -197,3 +197,4 @@ pub mod timebase;
 mod studio_io;
 
 pub mod chromium_layers;
+pub mod editorial;

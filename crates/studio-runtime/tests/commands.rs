@@ -274,3 +274,49 @@ fn raster_and_contours_render_and_undo(){
  assert!(s.tracks.iter().filter(|t|t.role==Role::Music).flat_map(|t|&t.items).all(|i|i.timeline.end_exclusive.ticks==old+15&&i.source_range.end_exclusive.ticks==(old+15)*1600));
  f.request(1,"undo-extension",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,before.document);
 }
+
+#[test]
+fn editorial_cut_all_atomic_linked_and_replay() {
+    use douno_core::project_v2::Source;
+    use douno_studio::editorial::{audio_range, cut_all};
+    let f = Fixture::new();
+    let doc = || commands::view(&f.journal()).unwrap().document;
+    let Source::Media(asset) = item(&doc(), RED).source else { panic!() };
+    f.request(0, "stack", Action::Edit { ops: vec![
+        Edit::AddVideoTrack{id:"V2".into()}, Edit::AddDialogueTrack{id:"A3".into()},
+        Edit::InsertMedia{id:"overlay".into(),asset,video_track:"V2".into(),
+            dialogue_track:Some("A3".into()),start_frame:130,frames:20,source_start:0}
+    ]}).unwrap();
+    let before = doc();
+    assert_eq!(cut_all(&before,130,1).len(),1);
+    assert!(cut_all(&before,150,1).is_empty());
+    let ops = cut_all(&before,140,1);
+    assert_eq!(ops.len(),2);
+    let mut mixed = ops.clone();
+    if let Edit::SplitVideo {at_frame,..} = &mut mixed[1] { *at_frame += 1; }
+    assert!(commands::apply(&before,&mixed).is_err());
+    edit_op(&f,1,"lock-overlay",Edit::SetLocked{id:"overlay".into(),locked:true}).unwrap();
+    let locked = doc();
+    assert!(f.request(2,"blocked",Action::Edit{ops:ops.clone()}).is_err());
+    assert_eq!(doc(),locked);
+    f.request(2,"restore",Action::Undo).unwrap();
+    f.request(3,"cut-all",Action::Edit{ops}).unwrap();
+    let after = doc();
+    for (index,start) in [224000,16000].into_iter().enumerate(){
+        let v = item(&after,&format!("v:all-1-140-{index}"));
+        let a = item(&after,&format!("a:{}",v.id));
+        assert_eq!(v.source_range.start.ticks,start);
+        assert_eq!(a.source_range,v.source_range);
+        assert_eq!(a.timeline,v.timeline);
+        assert_eq!(v.linked_group,a.linked_group);
+    }
+    assert_eq!(before.sequence.frames,after.sequence.frames);
+    f.request(4,"undo-all",Action::Undo).unwrap();
+    assert_eq!(doc(),before);
+    f.request(5,"redo-all",Action::Redo).unwrap();
+    assert_eq!(doc(),after);
+    let mut fractional = before;
+    fractional.sequence.profile.fps = douno_core::time::Rate::FPS_29_97;
+    assert_eq!(audio_range(&fractional,4,5).unwrap(),(6406,1602));
+    assert!(audio_range(&fractional,5,5).is_err());
+}
