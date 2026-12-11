@@ -1,0 +1,59 @@
+{
+  "schema": "ce2-preregistered-study-v1",
+  "status": "NOT_MEASURED",
+  "operators_min": 5,
+  "trial_order": "Latin square rotations plus balanced repetitions; freeze before collection",
+  "tasks": [
+    {
+      "id": "protect_skin_contrast",
+      "goal": "Increase contrast, preserve facial color and exposure",
+      "quality_gate": "freeze target and protected mask before trial; independent blind reviewer; compare equivalent exports",
+      "reference": "NOT_ACQUIRED",
+      "media": "NOT_ACQUIRED"
+    },
+    {
+      "id": "recover_highlights",
+      "goal": "Recover reversible highlight detail without clipping",
+      "quality_gate": "freeze target and protected mask before trial; independent blind reviewer; compare equivalent exports",
+      "reference": "NOT_ACQUIRED",
+      "media": "NOT_ACQUIRED"
+    },
+    {
+      "id": "match_multicamera",
+      "goal": "Match reference camera while preserving selected patches",
+      "quality_gate": "freeze target and protected mask before trial; independent blind reviewer; compare equivalent exports",
+      "reference": "NOT_ACQUIRED",
+      "media": "NOT_ACQUIRED"
+    },
+    {
+      "id": "product_background_ambience",
+      "goal": "Change background ambiance without altering product",
+      "quality_gate": "freeze target and protected mask before trial; independent blind reviewer; compare equivalent exports",
+      "reference": "NOT_ACQUIRED",
+      "media": "NOT_ACQUIRED"
+    },
+    {
+      "id": "saturation_without_clip",
+      "goal": "Increase chroma with declared output domain and no new clipping",
+      "quality_gate": "freeze target and protected mask before trial; independent blind reviewer; compare equivalent exports",
+      "reference": "NOT_ACQUIRED",
+      "media": "NOT_ACQUIRED"
+    },
+    {
+      "id": "match_tonal_reference",
+      "goal": "Match target tone curve anchor values",
+      "quality_gate": "freeze target and protected mask before trial; independent blind reviewer; compare equivalent exports",
+      "reference": "NOT_ACQUIRED",
+      "media": "NOT_ACQUIRED"
+    }
+  ],
+  "timing": {
+    "warmups": 5,
+    "interactions_min": 30,
+    "clock": "monotonic input-event to displayed-frame; capture instrument method and distinguish application receipt from physical display",
+    "action_definition": "one deliberate completed user action, continuous drag once; report setup, macros and training separately",
+    "p95_ms_goal": 50,
+    "manual_reduction_goal": 0.3
+  },
+  "claim_policy": "No competitor claim for missing or non-equivalent trials; distinguish observed sample effect from population inference."
+}
