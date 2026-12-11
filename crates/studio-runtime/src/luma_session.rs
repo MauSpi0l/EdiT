@@ -13,7 +13,7 @@ const BODY_LIMIT:usize=65536;
 const CHUNK_LIMIT:usize=1024*1024;
 #[derive(Deserialize)]
 #[serde(tag="method",rename_all="snake_case",deny_unknown_fields)]
-enum Rpc{View{},ImportBegin{revision:u64,document_sha256:String,request_id:String,name:String,kind:media_ingestion::Kind,size:u64,image_frames:u64},ImportFinish{request_id:String},ImportAbort{request_id:String},Deliver{revision:u64,document_sha256:String,request_id:String,mix:sequence_audio::Mix},Preview{request:commands::Request},PreviewImpact{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},CompositionInspect{revision:u64,document_sha256:String,frame:u64},SemanticCues{revision:u64,document_sha256:String},AgentDiscover{},AgentExecute{packet:Value},AgentNegotiate{digest:String,ids:Vec<u16>},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
+enum Rpc{View{},ColorPreview{request:commands::Request,frame:u64},ImportBegin{revision:u64,document_sha256:String,request_id:String,name:String,kind:media_ingestion::Kind,size:u64,image_frames:u64},ImportFinish{request_id:String},ImportAbort{request_id:String},Deliver{revision:u64,document_sha256:String,request_id:String,mix:sequence_audio::Mix},Preview{request:commands::Request},PreviewImpact{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},CompositionInspect{revision:u64,document_sha256:String,frame:u64},SemanticCues{revision:u64,document_sha256:String},AgentDiscover{},AgentExecute{packet:Value},AgentNegotiate{digest:String,ids:Vec<u16>},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
 struct Http{method:String,path:String,headers:BTreeMap<String,String>,body:Vec<u8>}
 fn read_http(r:&mut impl BufRead)->Result<Http>{
  let mut head=vec![];
@@ -97,6 +97,7 @@ fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut sup
  Rpc::PreviewBatch{revision,document_sha256,start,count}=>return Ok((batch.render(j,revision,&document_sha256,start,count)?,"application/octet-stream",false)),
  Rpc::AvBatch{revision,document_sha256,start,count,mix}=>return Ok((audio.render(j,batch,revision,&document_sha256,start,count,mix)?,"application/octet-stream",false)),
  Rpc::AvStats{}=>{let mut v=audio.stats();v["video_decode"]=batch.decoder_stats();v},
+ Rpc::ColorPreview{request,frame}=>sequence::color_preview(j,&request,frame,&Runner::default())?,
  Rpc::CompositionInspect{revision,document_sha256,frame}=>composition_inspect(j,revision,&document_sha256,frame)?,
  Rpc::SemanticCues{revision,document_sha256}=>super::aesthetic::journal_cues(j,revision,&document_sha256,&Runner::default())?,
  Rpc::AgentDiscover{}=>super::local_agent::discover(json!({}))?,

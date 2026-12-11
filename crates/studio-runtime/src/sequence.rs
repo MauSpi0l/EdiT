@@ -384,3 +384,25 @@ pub fn chromium_hdr(journal:&Path,q:&chromium_layers::Request,exe:&Path,out:&Pat
  let report=json!({"schema":1,"revision":q.revision,"document_sha256":q.document_sha256,"scene_sha256":manifest["scene_sha256"],"chromium_sha256":manifest["chromium_sha256"],"width":q.width,"height":q.height,"fps":p.timeline.profile.fps,"working_space":"linear_rec2020_absolute_10000_nits","linear_layout":"rgb_interleaved_f32le","hdr_settings":cfg,"hlg_reference_peak_nits":1000,"hlg_system_gamma":1.2,"native_sources":engine.color_receipts(),"native_decoder_opens":engine.opens,"browser_starts":manifest["browser_starts"],"browser_window_hits":manifest["window_hits"],"composition_ms":t.elapsed().as_millis(),"frames":records,"native_hdr_composited":true,"output_scope":"linear and PQ frame artifacts, SDR approximation; not a video container or physical HDR display"});
  save_new(&dest.join("manifest.json"),&report)?;if out.exists(){return Err(err("Destination appeared during composition"))}fs::rename(dest,out)?;Ok(report)
 }
+
+/// Nonmutating before/after proof of one exact SDR grade transaction. Reuse the
+/// sequence adapter and Filmcraft scopes; no synthetic replacement of the frame.
+pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{
+ let commands::Action::Edit{ops}=&request.change else{return Err(err("Expected one grade edit"))};
+ let [op @ commands::Edit::SetColorProgram{id,program,..}]=ops.as_slice() else{return Err(err("Expected one grade edit"))};
+ let(doc,_,status)=commands::render_snapshot(j)?;
+ if status.revision!=request.expected_revision{return Err(err("Stale grade revision"))}
+ let _=commands::apply(&doc,std::slice::from_ref(op))?;
+ let receipt=commands::preview(j,request)?;
+ let p=prepare(j,r)?;
+ if p.status.revision!=status.revision||p.status.document_sha256!=status.document_sha256{return Err(err("Grade preview revision changed"))}
+ let (index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).enumerate().find(|(_,i)|i.id==*id).ok_or("Unknown grade item")?;
+ let(at,n)=span(item)?;if frame<at||frame>=at+n{return Err(err("Choose frame inside grade clip"))}
+ let compiled=program.compile(n)?;if compiled.is_hdr(){return Err(err("HDR grade requires explicit HDR composition command"))}
+ let tmp=Temp::new(&env::temp_dir())?;let a=tmp.0.join("before.ppm");let b=tmp.0.join("after.ppm");
+ linear::proof::frame(&p.timeline,&p.style,frame,480,linear::budget_default(),p.original.assume_sdr,&a)?;
+ let mut style=p.style.clone();style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);
+ linear::proof::frame(&p.timeline,&style,frame,480,linear::budget_default(),p.original.assume_sdr,&b)?;
+ let(_,_,end)=commands::render_snapshot(j)?;if end.revision!=status.revision||end.document_sha256!=status.document_sha256||fingerprint(&p.original)?!=p.input_hash{return Err(err("Grade preview dependencies changed"))}
+ Ok(json!({"revision":status.revision,"document_sha256":status.document_sha256,"request_sha256":key(request)?,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"applied":false,"before_sha256":hash(&a)?,"after_sha256":hash(&b)?,"before":timeline_scopes::summarize_ppm(&a)?,"after":timeline_scopes::summarize_ppm(&b)?}))
+}
