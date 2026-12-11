@@ -166,7 +166,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     // The native look is a sequence-wide transform, not a per-shot transcode.
     let name=match original.look.as_str() {"neutral"=>None,"editorial"=>Some("editorial"),"vivid"=>Some("vivid"),"mono"=>Some("noir"),"warm"=>Some("golden"),_=>return Err(err("Unknown look"))};
     if let Some(name)=name {style.color_layers=linear::looks::catalog()?.into_iter().find(|p|p.id==name).ok_or_else(||err("Native look missing"))?.layers;}
-    let adjustment_layers=super::timeline_color::layers(&doc)?;if hdr.is_some()&&!adjustment_layers.is_empty(){return Err(err("Timeline adjustment layers currently require SDR"))}style.color_layers.extend(adjustment_layers);
+    let adjustment_layers=super::timeline_color::layers(&doc)?;if hdr.is_some()&&!adjustment_layers.is_empty(){return Err(err("Timeline adjustment layers currently require SDR"))}style.color_layers.extend(adjustment_layers);super::timeline_color::film(&doc)?.apply(&mut style)?;
     style.validate()?;if let Some(cfg)=hdr{linear::hdr_pipeline::check_style(cfg,&style)?;}
     let timeline=core::Project{schema:core::SCHEMA,seed:0,tone:original.tone.clone(),profile:seq.profile.clone(),music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"sequence-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:assets.into_values().collect(),tracks,commands:vec![],notes:vec![]};
     // Reject ambiguous audio start timestamps rather than quietly shifting dialogue.
@@ -645,6 +645,7 @@ fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,im
    let n=super::timeline_color::layers(&doc)?.len();let keep=style.color_layers.len().checked_sub(n).ok_or("Color stack mismatch")?;
    style.color_layers.truncate(keep);style.color_layers.extend(super::timeline_color::layers(&proposed)?);
   },
+  commands::Edit::SetFilmFinish{finish}=>{inside=frame<p.frames;finish.apply(&mut style)?;},
   _=>return Err(err("Expected clip or sequence color edit"))
  }}
  if !inside{return Err(err("Choose frame inside a proposed color interval"))}style.validate()?;
