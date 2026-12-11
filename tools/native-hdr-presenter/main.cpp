@@ -1,6 +1,6 @@
 // EdiT native Windows HDR presentation sidecar. No browser or codec dependencies.
 // Pipe protocol: READY "OKAY"; each packet = 4-byte magic PQ10 + u32 byte count +
-// u64 editorial frame (LE), then packed R10G10B10A2. ACK "DONE" after Present.
+// u64 editorial frame (LE), then packed R10G10B10A2. ACK "DONE" + frame LE after Present.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -26,7 +26,8 @@ static LRESULT CALLBACK wnd(HWND h,UINT m,WPARAM w,LPARAM l){
  return DefWindowProcW(h,m,w,l);
 }
 static void pump(){MSG m;while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){if(m.message==WM_QUIT)running=false;TranslateMessage(&m);DispatchMessageW(&m);}}
-static void ack(const char* s){DWORD n=0;require(WriteFile(out,s,4,&n,nullptr)&&n==4,"ack pipe");}
+static void send_exact(const void* p,DWORD size){DWORD n=0;require(WriteFile(out,p,size,&n,nullptr)&&n==size,"ack pipe");}
+static void ack(const char* s){send_exact(s,4);}
 static bool read_exact(void* v,DWORD n){
  auto p=static_cast<unsigned char*>(v);
  while(n&&running){pump();DWORD avail=0;
@@ -56,8 +57,9 @@ int main(int argc,char** argv){try{
  require(RegisterClassW(&wc)!=0,"RegisterClass");
  int dw=static_cast<int>(w),dh=static_cast<int>(h);const int mw=GetSystemMetrics(SM_CXSCREEN)*3/4,mh=GetSystemMetrics(SM_CYSCREEN)*3/4;
  const double scale=(std::min)(1.0,(std::min)(double(mw)/dw,double(mh)/dh));dw=int(dw*scale);dh=int(dh*scale);
- RECT rect{0,0,dw,dh};AdjustWindowRect(&rect,WS_OVERLAPPEDWINDOW,FALSE);
- HWND hwnd=CreateWindowExW(0,wc.lpszClassName,L"EdiT — Native HDR PQ10",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,wc.hInstance,nullptr);
+ const DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
+ RECT rect{0,0,dw,dh};AdjustWindowRect(&rect,style,FALSE);
+ HWND hwnd=CreateWindowExW(0,wc.lpszClassName,L"EdiT — Native HDR PQ10",style,CW_USEDEFAULT,CW_USEDEFAULT,rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,wc.hInstance,nullptr);
  require(hwnd!=nullptr,"CreateWindow");
  ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;D3D_FEATURE_LEVEL level;
  check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device,&level,&context),"D3D11 hardware device");
@@ -83,7 +85,7 @@ int main(int argc,char** argv){try{
   context->UpdateSubresource(buffer.Get(),0,nullptr,bytes.data(),static_cast<UINT>(w*4),0);
   buffer.Reset();
   const HRESULT presented=swap->Present(1,0);require(presented==S_OK,"Present failed or occluded");
-  ack("DONE");
+  ack("DONE");send_exact(header+8,8);
  }
  CloseHandle(waitable);return 0;
  }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 2;}}
