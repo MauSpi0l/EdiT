@@ -51,27 +51,43 @@ fn signal(index:&Index,t:&Value)->Result<(Signal,u32,bool)>{
  Ok((s,mode,range==Range::Full))
 }
 struct PlanFile(PathBuf);impl Drop for PlanFile{fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
-fn run(helper:&Path,source:&Path,plan_path:&Path,requests:&[Request],mode:u32,full:bool,bits:u8,cancel:&dyn Fn()->bool)->Result<Vec<Value>>{
+fn run(helper:&Path,source:&Path,plan_path:&Path,requests:&[Request],mode:u32,full:bool,bits:u8,reference:bool,w:u64,h:u64,cancel:&dyn Fn()->bool)->Result<Vec<Value>>{
  let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(plan_path)?;
  let _guard=PlanFile(plan_path.to_owned());
- writeln!(f,"R12P1 {} {} {}",mode,u8::from(full),requests.len())?;
+ writeln!(f,"R12P2 {} {} {} {}",mode,u8::from(full),requests.len(),u8::from(reference))?;
  for q in requests{writeln!(f,"{} {} {}",q.ordinal,u8::from(q.seek),q.pts)?;}
  f.sync_all()?;drop(f);
  let format=if bits==10{"p010"}else{"nv12"};
+ let expected_bytes=w.checked_mul(h).and_then(|n|n.checked_mul(if bits==10{6}else{3})).ok_or("plane size overflow")?/2;
+ if w<2||h<2||w>3840||h>2160||w%2!=0||h%2!=0{return Err("native geometry outside budget".into())}
+ let mut reference_path=plan_path.as_os_str().to_owned();reference_path.push(".yuv");
+ let reference_path=PathBuf::from(reference_path);
+ let _reference_guard=if reference{
+  if requests.len()>8{return Err("reference qualification limited to 8 decoded frames".into())}
+  let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&reference_path)?;
+  let guard=PlanFile(reference_path);
+  for q in requests{
+   let filter=format!("select=eq(n\\,{})",q.ordinal);
+   let (data,_)=run_bounded(douno_media_io::ffmpeg().args(["-v","error","-nostdin","-protocol_whitelist","file,pipe","-noautorotate","-threads","1","-i"]).arg(source).args(["-map","0:v:0","-an","-sn","-dn","-filter_threads","1","-vf",&filter,"-fps_mode","passthrough","-frames:v","1","-pix_fmt",if bits==10{"p010le"}else{"nv12"},"-threads","1","-f","rawvideo","pipe:1"]),usize::try_from(expected_bytes)?,cancel)?;
+   if data.len()as u64!=expected_bytes{return Err("independent raw plane length mismatch".into())}
+   file.write_all(&data)?;
+  }
+  file.sync_all()?;drop(file);Some(guard)
+ }else{None};
  let (raw,_)=run_bounded(Command::new(helper).arg("--plan").arg(source).arg(format).arg(plan_path),2*1024*1024,cancel)?;
  let text=std::str::from_utf8(&raw)?;
  let rows:Vec<Value>=text.lines().map(serde_json::from_str).collect::<std::result::Result<_,_>>()?;
- verify(&rows,requests,format,bits)?;
+ verify(&rows,requests,format,bits,if reference{expected_bytes}else{0})?;
  Ok(rows)
 }
-fn verify(rows:&[Value],requests:&[Request],format:&str,bits:u8)->Result<()>{
+fn verify(rows:&[Value],requests:&[Request],format:&str,bits:u8,reference_bytes:u64)->Result<()>{
  if rows.len()!=requests.len()+2||rows[0]["kind"]!="header"||rows[0]["format"]!=format||rows[0]["physical"]!="NOT_MEASURED"{return Err("native response header/count mismatch".into())}
  let last=rows.last().unwrap();
  if last["kind"]!="complete"||last["frames"].as_u64()!=Some(requests.len()as u64)||last["physical"]!="NOT_MEASURED"||last["surface_contract"]!="passed"{return Err("incomplete native receipt".into())}
  let max=(1u64<<bits)-1;
  for (v,q) in rows[1..rows.len()-1].iter().zip(requests){
   if v["kind"]!="frame"||v["ordinal"].as_u64()!=Some(q.ordinal as u64)||!v["pts_100ns"].as_i64().is_some_and(|p|p.abs_diff(q.pts)<=1)||
-   v["gpu_copies"]!=1||v["pixel_readback_bytes"]!=0||v["audit_readback_bytes"]!=32||v["resident_pq10"]!=true{return Err("native frame receipt mismatch".into())}
+   v["gpu_copies"]!=1||v["pixel_readback_bytes"].as_u64()!=Some(reference_bytes)||(reference_bytes>0&&v["reference_plane_exact"]!=true)||(reference_bytes==0&&!v["reference_plane_exact"].is_null())||v["audit_readback_bytes"]!=32||v["resident_pq10"]!=true{return Err("native frame receipt mismatch".into())}
   let a=v["yuv_audit"].as_array().ok_or("missing YUV plane evidence")?;
   if a.len()!=8||a[0]!=0||a.iter().any(|x|x.as_u64().is_none_or(|n|n>max))||a[3].as_u64().unwrap()>3||[(1,2),(4,5),(6,7)].iter().any(|&(x,y)|a[x].as_u64()>a[y].as_u64()){return Err("invalid native plane evidence".into())}
  }
@@ -84,7 +100,9 @@ fn main()->Result<()>{
  let helper=Path::new(&args[0]).canonicalize()?;let source=Path::new(&args[1]).canonicalize()?;
  let sha=args[2].to_str().ok_or("invalid SHA")?;let plan_path=Path::new(&args[3]);
  if sha.len()!=64||!sha.bytes().all(|c|c.is_ascii_hexdigit()){return Err("invalid source hash".into())}
- let targets:Vec<usize>=args[4..].iter().map(|v|v.to_str().ok_or("invalid target")?.parse().map_err(|_|"invalid target")).collect::<std::result::Result<_,_>>()?;
+ let mut reference=false;let mut seek=true;let mut targets=Vec::new();
+ for arg in &args[4..]{let v=arg.to_str().ok_or("invalid target")?;match v{"--reference"=>reference=true,"--sequential"=>seek=false,_=>targets.push(v.parse::<usize>()?)}}
+
  let cancel=||false;
  let lease=VerifiedMediaLease::open(&source,sha,&cancel)?;
  if !lease.uses_share_denial(){return Err("native experiment requires protected Windows source lease".into())}
@@ -92,15 +110,15 @@ fn main()->Result<()>{
  let (raw,_)=run_bounded(Command::new(std::env::var_os("DOUNO_FFPROBE").unwrap_or_else(||"ffprobe".into())).args(["-v","error","-select_streams","v:0","-show_streams","-of","json"]).arg(&source),2*1024*1024,&cancel)?;
  let v:Value=serde_json::from_slice(&raw)?;let t=v["streams"].as_array().and_then(|s|s.first()).ok_or("missing video metadata")?;
  let (s,mode,full)=signal(&index,t)?;
- let requests=plan(&index,&targets,true)?;
+ let requests=plan(&index,&targets,seek)?;
  lease.verify(&cancel)?;
  // Explicitly reject seek landing mismatch. Caller may rerun with a sequential plan;
  // no silent substitution of a nearby frame or FFmpeg fallback.
- let rows=run(&helper,&source,plan_path,&requests,mode,full,s.bits,&cancel)?;
- lease.verify(&cancel)?;
  let w=t["width"].as_u64().ok_or("source width")?;let h=t["height"].as_u64().ok_or("source height")?;
+ let rows=run(&helper,&source,plan_path,&requests,mode,full,s.bits,reference,w,h,&cancel)?;
+ lease.verify(&cancel)?;
  if rows[0]["width"].as_u64()!=Some(w)||rows[0]["height"].as_u64()!=Some(h)||rows[0]["codec"]!=t["codec_name"]{return Err("native geometry/codec mismatch".into())}
- println!("{}",serde_json::to_string_pretty(&json!({"source_sha256":sha,"lease_protected":true,"color_authority":s,"requests":requests.len(),"requested_targets":targets,"physical":"NOT_MEASURED","scope":"single-source GPU composition diagnostic; plane extrema and storage bits only, not independent pixel parity","receipts":rows}))?);
+ println!("{}",serde_json::to_string_pretty(&json!({"source_sha256":sha,"lease_protected":true,"color_authority":s,"requests":requests.len(),"requested_targets":targets,"physical":"NOT_MEASURED","reference_plane_exact":reference,"scope":"single-source GPU composition diagnostic; reference mode includes full pixel readback, normal mode does not","receipts":rows}))?);
  Ok(())
 }
 #[cfg(test)]mod tests{
@@ -109,5 +127,5 @@ fn main()->Result<()>{
  #[test]fn vfr_and_reverse(){let i=idx();let p=plan(&i,&[2,4,3],true).unwrap();assert_eq!(p.iter().map(|x|x.ordinal).collect::<Vec<_>>(),[0,1,2,3,4,3]);assert!(p.last().unwrap().seek);assert_eq!(p[1].pts,333667);assert_eq!(p[3].pts,1334667);assert!(plan(&i,&[5],true).is_err());}
  #[test]fn rejects_ambiguous_clock(){let mut i=idx();i.pts[0]=-1;assert!(plan(&i,&[1],true).is_err());i.pts[0]=0;i.den=u32::MAX;i.pts=vec![0,1];i.key_ordinals=vec![0];assert!(plan(&i,&[1],true).is_err());}
  #[test]fn authority_preserves_depth(){let i=idx();let mut v=json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","chroma_location":"left","color_primaries":"bt2020","color_transfer":"smpte2084","color_space":"bt2020nc","color_range":"tv","sample_aspect_ratio":"1:1","field_order":"progressive"});let(s,m,f)=signal(&i,&v).unwrap();assert_eq!((s.bits,m,f),(10,1,false));v["pix_fmt"]=json!("yuv420p");assert!(signal(&i,&v).is_err());}
- #[test]fn rejects_wrong_receipt(){let p=[Request{ordinal:0,seek:false,pts:0}];let mut rows=vec![json!({"kind":"header","format":"p010","physical":"NOT_MEASURED"}),json!({"kind":"frame","ordinal":0,"pts_100ns":0,"gpu_copies":1,"pixel_readback_bytes":0,"audit_readback_bytes":32,"resident_pq10":true,"yuv_audit":[0,64,940,3,512,512,512,512]}),json!({"kind":"complete","frames":1,"physical":"NOT_MEASURED","surface_contract":"passed"})];assert!(verify(&rows,&p,"p010",10).is_ok());rows[1]["pts_100ns"]=json!(2);assert!(verify(&rows,&p,"p010",10).is_err());}
+ #[test]fn rejects_wrong_receipt(){let p=[Request{ordinal:0,seek:false,pts:0}];let mut rows=vec![json!({"kind":"header","format":"p010","physical":"NOT_MEASURED"}),json!({"kind":"frame","ordinal":0,"pts_100ns":0,"gpu_copies":1,"pixel_readback_bytes":0,"audit_readback_bytes":32,"resident_pq10":true,"yuv_audit":[0,64,940,3,512,512,512,512]}),json!({"kind":"complete","frames":1,"physical":"NOT_MEASURED","surface_contract":"passed"})];assert!(verify(&rows,&p,"p010",10,0).is_ok());rows[1]["pts_100ns"]=json!(2);assert!(verify(&rows,&p,"p010",10).is_err());}
 }
