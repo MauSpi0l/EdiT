@@ -1,0 +1,108 @@
+//! CE2.4: bounded deterministic constrained search over the executable CE2 graph.
+//! Hard constraints are never traded for a lower soft objective.
+use douno_core::Result;
+use douno_color::{authority::scene::{ScenePixel,primary::{Primary,Control,Influence,Axis}},craft_full::Gamut};
+use crate::scene_program::SceneProgram;
+use serde::{Serialize,Deserialize};
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sample{
+ pub frame:u64,pub uv:[f32;2],pub rgb:[f32;3],
+ /// A paired target in the declared working gamut, not a guessed semantic label.
+ pub target:Option<[f32;3]>,pub protect:bool,
+ #[serde(default)]pub track:Option<u32>,
+}
+#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits{
+ pub protected_max:f32,pub output_low:f32,pub output_high:f32,pub new_clip_max:usize,
+ pub min_improvement:f64,pub temporal_max:f32,
+}
+#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Weights{pub objective:f64,pub color:f64,pub clipping:f64,pub temporal:f64,pub complexity:f64}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request{
+ pub base:SceneProgram,pub gamut:Gamut,pub train:Vec<Sample>,pub holdout:Vec<Sample>,pub limits:Limits,pub weights:Weights,
+ #[serde(default)]pub require_protection:bool,
+}
+#[derive(Clone,Copy,Debug,Default,Serialize)]
+pub struct Score{pub objective:f64,pub protected_max:f64,pub protected_rms:f64,pub new_clip:usize,pub temporal_max:f64,pub temporal_rms:f64,pub total:f64,pub targets:usize,pub protected:usize}
+#[derive(Clone,Debug,Serialize)]
+pub struct Proposal{pub program:SceneProgram,pub accepted:bool,pub reason:String,pub before:Score,pub after:Score,pub train_before:Score,pub train_after:Score,pub evaluated:usize,pub parameters:[f32;7],pub c6:Option<Score>}
+fn norm(x:[f32;3],y:[f32;3])->f64{(0..3).map(|i|(x[i]as f64-y[i]as f64).powi(2)).sum::<f64>().sqrt()}
+fn valid(r:&Request)->Result<()>{
+ let l=r.limits;let w=r.weights;
+ if ![l.protected_max,l.output_low,l.output_high,l.temporal_max].iter().all(|v|v.is_finite())||l.protected_max<0.||l.temporal_max<0.||l.output_low>=l.output_high||!l.min_improvement.is_finite()||l.min_improvement<0.||[w.objective,w.color,w.clipping,w.temporal,w.complexity].iter().any(|v|!v.is_finite()||*v<0.||*v>1e6)||w.objective<=0.||r.base.halo()>0{return Err("Invalid optimization contract or spatial operation".into())}
+ for s in [&r.train,&r.holdout]{
+  if !(8..=4096).contains(&s.len())||!s.iter().any(|p|p.target.is_some()&&!p.protect)||r.require_protection&&!s.iter().any(|p|p.protect){return Err("Independent target/protection evidence required".into())}
+  let mut keys=std::collections::BTreeSet::new();
+  for p in s{if p.rgb.iter().chain(p.target.iter().flatten()).any(|v|!v.is_finite()||v.abs()>1024.)||p.uv.iter().any(|v|!(0.0..=1.).contains(v))||!keys.insert((p.frame,p.uv[0].to_bits(),p.uv[1].to_bits())){return Err("Invalid or duplicate color sample".into())}}
+  let mut tracks=std::collections::BTreeSet::new();for p in s{if let Some(t)=p.track{if !tracks.insert((t,p.frame)){return Err("Duplicate temporal sample identity".into())}}}
+ }
+ // Partition by frames: adjacent or identical pixels cannot leak into holdout.
+ let train_frames:std::collections::BTreeSet<_>=r.train.iter().map(|s|s.frame).collect();
+ if r.holdout.iter().any(|s|train_frames.contains(&s.frame)){return Err("Holdout must use disjoint frames".into())}
+ r.base.prepare_gamut(0,r.gamut)?;Ok(())
+}
+fn eval(p:&SceneProgram,g:Gamut,s:&[Sample])->Result<Vec<[f32;3]>>{
+ let mut frames=std::collections::BTreeMap::new();
+ let mut out=Vec::with_capacity(s.len());for a in s{
+  if !frames.contains_key(&a.frame){frames.insert(a.frame,p.prepare_gamut(a.frame,g)?);}
+  out.push(frames[&a.frame].apply(ScenePixel::new(a.rgb,1.,g)?,a.uv[0],a.uv[1])?.rgb());
+ }Ok(out)
+}
+fn score(r:&Request,s:&[Sample],base:&[[f32;3]],out:&[[f32;3]],complexity:f64)->Score{
+ let mut v=Score::default();let mut tracks=std::collections::BTreeMap::<u32,Vec<(u64,[f32;3])>>::new();
+ for ((p,b),a) in s.iter().zip(base).zip(out){
+  if p.protect{let e=norm(*a,*b);v.protected_max=v.protected_max.max(e);v.protected_rms+=e*e;v.protected+=1;}
+  else if let Some(t)=p.target{let e=norm(*a,t);v.objective+=e*e;v.targets+=1;}
+  // No new out-of-range component, including worsening an already out-of-range value.
+  for i in 0..3{let excess=|x:f32|(r.limits.output_low-x).max(0.)+(x-r.limits.output_high).max(0.);if excess(a[i])>excess(b[i])+1e-6{v.new_clip+=1;}}
+  if let Some(t)=p.track{tracks.entry(t).or_default().push((p.frame,std::array::from_fn(|i|a[i]-b[i])));}
+ }
+ let mut n=0;for t in tracks.values_mut(){t.sort_by_key(|v|v.0);for p in t.windows(2){let e=norm(p[0].1,p[1].1);v.temporal_max=v.temporal_max.max(e);v.temporal_rms+=e*e;n+=1;}}
+ v.objective=(v.objective/v.targets.max(1)as f64).sqrt();v.protected_rms=(v.protected_rms/v.protected.max(1)as f64).sqrt();v.temporal_rms=(v.temporal_rms/n.max(1)as f64).sqrt();
+ v.total=r.weights.objective*v.objective+r.weights.color*v.protected_rms+r.weights.clipping*v.new_clip as f64/(s.len()*3)as f64+r.weights.temporal*v.temporal_rms+r.weights.complexity*complexity;v
+}
+fn feasible(r:&Request,s:Score)->bool{s.protected_max<=r.limits.protected_max as f64&&s.new_clip<=r.limits.new_clip_max&&s.temporal_max<=r.limits.temporal_max as f64}
+fn candidate(base:&SceneProgram,x:[f32;7])->SceneProgram{
+ let mut p=base.clone();let mut push=|inf,op|p.primaries.controls.push(Control{influence:inf,strength:1.,operations:vec![op]});
+ if x[0]!=0.{push(Influence::Shadows{end:-0.25,feather:2.},Primary::Exposure{ev:x[0]});}
+ if x[1]!=0.{push(Influence::All,Primary::Contrast{pivot:0.18,slope:2f32.powf(x[1]),toe:0.,shoulder:0.,axis:Axis::Luminance});}
+ if x[2]!=0.{push(Influence::All,Primary::PerceptualSaturation{factor:2f32.powf(x[2])});}
+ if x[3]!=0.{push(Influence::Highlights{start:1.,feather:2.},Primary::Exposure{ev:x[3]});}
+ if x[4]!=0.||x[5]!=0.||x[6]!=0.{push(Influence::All,Primary::Wheel{ev:0.,tint:[x[4],x[5],x[6]]});}p
+}
+fn complexity(x:[f32;7])->f64{x.iter().map(|v|v.abs()as f64).sum()}
+/// Exact same graph as preview/export. Holdout is evaluated once after search:
+/// it may veto but never selects another candidate.
+pub fn solve(r:&Request)->Result<Proposal>{
+ valid(r)?;let b=eval(&r.base,r.gamut,&r.train)?;let h=eval(&r.base,r.gamut,&r.holdout)?;
+ let before=score(r,&r.train,&b,&b,0.);let hb=score(r,&r.holdout,&h,&h,0.);
+ let mut x=[0.;7];let mut best=before;let mut evaluated=0;
+ for step in [0.5,0.25,0.125,0.0625,0.03125]{
+  for _ in 0..2{let mut changed=false;for i in 0..7{let current=x;for sign in [-1.,1.]{let mut a=current;let scale=if i>=4{0.1}else{1.};a[i]=(a[i]+sign*step*scale).clamp(-2.*scale,2.*scale);if a==x{continue}
+   let p=candidate(&r.base,a);evaluated+=1;if let Ok(out)=eval(&p,r.gamut,&r.train){let s=score(r,&r.train,&b,&out,complexity(a));if feasible(r,s)&&s.total+1e-10<best.total{x=a;best=s;changed=true;}}
+  }}if !changed{break}}
+ }
+ let p=candidate(&r.base,x);let hs=score(r,&r.holdout,&h,&eval(&p,r.gamut,&r.holdout)?,complexity(x));
+ let accepted=feasible(r,best)&&feasible(r,hs)&&before.objective-best.objective>r.limits.min_improvement&&hb.objective-hs.objective>r.limits.min_improvement&&hs.total<hb.total;
+ let reason=if accepted{"validated on disjoint holdout"}else if !feasible(r,hs){"holdout violates protected color, clipping or temporal limits"}else{"insufficient independent improvement; retain original"};
+ Ok(Proposal{program:if accepted{p}else{r.base.clone()},accepted,reason:reason.into(),before:hb,after:if accepted{hs}else{hb},train_before:before,train_after:best,evaluated,parameters:if accepted{x}else{[0.;7]},c6:None})
+}
+/// Compare with independently produced C6 pixels, same order and working domain.
+/// A C6 comparison is not inferred from its own diagnostic objective.
+pub fn compare_c6(r:&Request,proposal:&mut Proposal,c6:&[[f32;3]])->Result<()>{
+ valid(r)?;if c6.len()!=r.holdout.len()||c6.iter().flatten().any(|v|!v.is_finite()){return Err("Invalid C6 evidence".into())}
+ let h=eval(&r.base,r.gamut,&r.holdout)?;let s=score(r,&r.holdout,&h,c6,0.);proposal.c6=Some(s);Ok(())
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ fn samples(frame:u64,delta:f32)->Vec<Sample>{(0..32).map(|i|{let shadow=i<16;let x=if shadow{0.02+i as f32*0.002+delta}else{0.5+(i-16)as f32*0.02};Sample{frame,uv:[(i as f32+0.5)/32.,0.5],rgb:[x;3],target:shadow.then_some([x*1.5;3]),protect:!shadow,track:None}}).collect()}
+ fn request()->Request{Request{base:SceneProgram::default(),gamut:Gamut::Bt709,train:samples(0,0.),holdout:samples(10,0.001),limits:Limits{protected_max:0.,output_low:0.,output_high:1.,new_clip_max:0,min_improvement:0.001,temporal_max:0.01},weights:Weights{objective:1.,color:1.,clipping:10.,temporal:1.,complexity:0.00001},require_protection:true}}
+ #[test]fn shadows_improve_holdout_protect_highlights(){let r=request();let p=solve(&r).unwrap();assert!(p.accepted,"{}",p.reason);assert!(p.after.objective<p.before.objective);assert_eq!(p.after.protected_max,0.);assert_eq!(p.after.new_clip,0);}
+ #[test]fn no_leakage_and_no_change(){let mut r=request();r.holdout=r.train.clone();assert!(solve(&r).is_err());let mut r=request();for s in r.train.iter_mut().chain(&mut r.holdout){if s.target.is_some(){s.target=Some(s.rgb)}}assert!(!solve(&r).unwrap().accepted);}
+ #[test]fn disjoint_holdout_veto(){let mut r=request();for s in &mut r.holdout{if s.target.is_some(){s.target=Some(s.rgb.map(|v|v*0.5));}}let p=solve(&r).unwrap();assert!(!p.accepted);assert_eq!(p.parameters,[0.;7]);}
+}

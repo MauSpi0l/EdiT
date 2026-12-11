@@ -6,6 +6,7 @@ pub mod creative_color;
 pub mod spatial_color;
 pub mod color_calibration;
 pub mod color_intelligence;
+pub mod color_constraints;
 pub mod vfx;
 pub mod matte;
 pub mod raster_mask;
