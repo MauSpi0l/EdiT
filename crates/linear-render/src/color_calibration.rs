@@ -71,3 +71,32 @@ pub fn measure(pixels:&[[f32;3]],w:usize,h:usize,roi:&Region)->Result<Measuremen
  #[test]fn exact_fit_and_holdout(){let x=[[0.6,0.1,0.1],[0.1,0.6,0.1],[0.1,0.1,0.6],[0.5,0.5,0.1],[0.5,0.1,0.5],[0.1,0.5,0.5],[0.3,0.2,0.4],[0.4,0.3,0.2],[0.2,0.4,0.3]];let p:Vec<_>=x.iter().enumerate().map(|(i,&x)|Patch{name:i.to_string(),measured:x,target:[x[0]*0.9,x[1]*1.1,x[2]],validation:i>=6}).collect();let f=fit(&p).unwrap();assert!(f.accepted&&f.after_mean<0.001);assert_eq!(f.matrix_ppm,[[900000,0,0],[0,1100000,0],[0,0,1000000]]);let mut bad=p.clone();for z in &mut bad[6..]{z.target=z.measured;}assert!(!fit(&bad).unwrap().accepted);for z in &mut bad{z.measured=[0.3;3]}assert!(fit(&bad).is_err());}
  #[test]fn region_mean(){let mut x=vec![[0.2,0.3,0.4];64];x[0]=[1.;3];let m=measure(&x,8,8,&Region{bounds_ppm:[250000,250000,750000,750000]}).unwrap();assert_eq!(m.samples,16);assert!(m.spread_de76<1e-9&&m.near_clip_fraction==0.);}
 }
+
+#[derive(Debug,Serialize)]
+pub struct RegionalMatch{pub program:crate::color_program::Program,pub before_de00:f64,pub after_de00:f64,pub accepted:bool,pub strength_ppm:u32}
+/// Single-frame, source-space regional proposal. Use real graph (including
+/// output LUT) for candidate scoring, not a promise that RGB ratios match Lab.
+pub fn match_region(base:&crate::color_program::Program,frames:u64,local:u64,pixels:&[[f32;3]],w:usize,h:usize,roi:&Region,target:[f64;3])->Result<RegionalMatch>{
+ use crate::color_program::{Program,GradeNode,VisualGrade,VisualPrimaries};
+ if !valid(target)||local>=frames{return Err("Invalid regional target".into())}
+ let Program::Sdr{nodes,output,lut_cube}=base else{return Err("Regional matching requires SDR".into())};
+ if nodes.len()>=32{return Err("Regional match node budget".into())}
+ measure(pixels,w,h,roi)?;
+ let render=|p:&Program|->Result<Vec<[f32;3]>>{let c=p.compile(frames)?;let g=c.prepare(local);Ok(pixels.iter().enumerate().map(|(i,&x)|g.apply(x,((i%w)as f32+0.5)/w as f32,((i/w)as f32+0.5)/h as f32)).collect())};
+ let baseline=render(base)?;let before=measure(&baseline,w,h,roi)?;let target_lab=lab(target);let d0=delta_e(before.lab,target_lab);
+ let [x0,y0,x1,y1]=roi.bounds_ppm;
+ let alpha:Vec<u16>=(0..w*h).map(|i|{let x=((i%w)as u64*2+1)*500000/w as u64;let y=((i/w)as u64*2+1)*500000/h as u64;if x<x0 as u64||x>=x1 as u64||y<y0 as u64||y>=y1 as u64{return 0}let dx=(x-x0 as u64).min(x1 as u64-x)as f64/((x1-x0)as f64*0.1);let dy=(y-y0 as u64).min(y1 as u64-y)as f64/((y1-y0)as f64*0.1);let t=dx.min(dy).clamp(0.,1.);(65535.*t*t*(3.-2.*t)).round()as u16}).collect();
+ let mask=crate::raster_mask::from_alpha16(w,h,&alpha).ok_or("Regional mask storage budget")?;
+ let gains=std::array::from_fn(|k|((target[k]/before.rgb[k].max(0.01)).clamp(0.5,2.)*1000000.).round()as u32);
+ let mut best=RegionalMatch{program:base.clone(),before_de00:d0,after_de00:d0,accepted:false,strength_ppm:0};
+ for strength in [1000000,750000,500000,250000]{
+  let grade=VisualGrade{primaries:VisualPrimaries{gain_ppm:gains,..Default::default()},strength_ppm:strength,spatial:Some(crate::spatial_color::Selection{start_frame:local,hold:false,invert:false,masks:vec![mask.clone()]}),..Default::default()};
+  let mut graph=nodes.clone();graph.push(GradeNode::Visual{input:*output,grade:Box::new(grade)});let p=Program::Sdr{output:graph.len(),nodes:graph,lut_cube:lut_cube.clone()};
+  let after_pixels=render(&p)?;let after=measure(&after_pixels,w,h,roi)?;let d=delta_e(after.lab,target_lab);
+  if d+0.05<best.after_de00&&after.near_clip_fraction<=before.near_clip_fraction+0.005&&after.spread_de76<=before.spread_de76+3.{best=RegionalMatch{program:p,before_de00:d0,after_de00:d,accepted:true,strength_ppm:strength};}
+ }
+ Ok(best)
+}
+#[cfg(test)]mod match_tests{use super::*;use crate::color_program::Program;
+ #[test]fn localized_match_improves_and_leaves_other_frames(){let x=vec![[0.2,0.3,0.4];32*32];let base=Program::Sdr{nodes:vec![],output:0,lut_cube:None};let p=match_region(&base,3,1,&x,32,32,&Region{bounds_ppm:[250000,250000,750000,750000]},[0.3,0.3,0.3]).unwrap();assert!(p.accepted&&p.after_de00<p.before_de00);let c=p.program.compile(3).unwrap();assert_eq!(c.prepare(0).apply(x[0],0.5,0.5),x[0]);assert_eq!(c.prepare(1).apply(x[0],0.05,0.05),x[0]);}
+}
