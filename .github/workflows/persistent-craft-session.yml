@@ -1,0 +1,41 @@
+name: Persistent Craft session R1
+on:
+  push:
+    branches: ['feature/persistent-craft-session']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: craft-session-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-media-io
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --test craft_compositor_channel --no-run
+      - run: cargo +1.85.0 check --locked -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 generate-lockfile --manifest-path tools/craft-media-bridge/Cargo.toml
+      - run: cargo +1.95.0 build --release --locked --manifest-path tools/craft-media-bridge/Cargo.toml
+      - if: runner.os == 'Linux'
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          python3 tools/craft-media-bridge/verify.py tools/craft-media-bridge/target/release/edit-craft-media "$RUNNER_TEMP/fixtures"
+          DOUNO_CRAFT_MEDIA="$PWD/tools/craft-media-bridge/target/release/edit-craft-media" EDIT_CRAFT_FIXTURES="$RUNNER_TEMP/fixtures" cargo +1.85.0 test --locked -p douno-linear-render --test craft_compositor_channel -- --ignored
+          python3 tools/craft-media-bridge/persistent_bench.py tools/craft-media-bridge/target/release/edit-craft-media "$RUNNER_TEMP/fixtures" "$RUNNER_TEMP/persistent"
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Linux'
+        with:
+          name: persistent-decode-evidence
+          path: |
+            ${{ runner.temp }}/fixtures/report.json
+            ${{ runner.temp }}/persistent/persistent-report.json
