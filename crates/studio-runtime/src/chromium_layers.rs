@@ -143,75 +143,115 @@ fn window(exe:&Path,q:&Request,start:u64,end:u64,r:&Runner)->Result<Window>{
  fs::write(&path,page)?;let result=run_browser(exe,&t.0,&path,r)?;let frames=parse(&result,start,end,q.bands.len(),q.width as usize*q.height as usize*4)?;let bytes=frames.iter().map(Vec::len).sum();Ok(Window{start,end,frames,bytes})
 }
 
-const PERSISTENT_JS:&str=r#"
-const prefix=location.pathname.replace(/\/page$/,'');
-const headers={'X-Edit-Session':prefix.slice(1)};
-let stage='next';
-async function loop(){
- while(true){
-  stage='next';const response=await fetch(prefix+'/next',{cache:'no-store',credentials:'omit',mode:'cors',headers});
-  if(!response.ok)throw Error('capture request rejected');
-  stage='render';const scene=await response.json();
-  const pixels=render(scene,true);
-  stage='result';const posted=await fetch(prefix+'/result',{method:'POST',mode:'cors',credentials:'omit',headers:{...headers,'Content-Type':'application/octet-stream'},body:pixels});
-  if(!posted.ok)throw Error('capture result rejected');
+/// CDP messages use private inherited pipes, never network navigation. Each
+/// command is issued only by this typed renderer, not by Studio clients.
+const CDP_LIMIT:usize=48*1024*1024;
+fn cdp_message(input:&mut impl std::io::BufRead)->Result<Vec<u8>>{
+ let mut result=Vec::new();
+ loop{
+  let data=input.fill_buf()?;if data.is_empty(){return Err(err("Chromium CDP pipe closed"))}
+  let end=data.iter().position(|v|*v==0);let n=end.unwrap_or(data.len());
+  if result.len().checked_add(n).is_none_or(|v|v>CDP_LIMIT){return Err(err("Chromium CDP response exceeds budget"))}
+  result.extend_from_slice(&data[..n]);input.consume(n+usize::from(end.is_some()));
+  if end.is_some(){return Ok(result)}
  }
 }
-loop().catch(async()=>{document.title='EdiT capture failed';try{await fetch(prefix+'/error',{method:'POST',mode:'cors',credentials:'omit',headers:{...headers,'Content-Type':'text/plain'},body:stage})}catch{}});
-
-"#;
-/// The page can see only bounded typed graphics. An ephemeral loopback origin
-/// and OS-random session token are scoped to this child and never contain media paths.
-struct PersistentBrowser{child:ChildGuard,_temp:Temp,listener:std::net::TcpListener,host:String,token:String,stderr:PathBuf,requests:[u64;5]}
-impl PersistentBrowser{
- fn new(exe:&Path)->Result<Self>{
-  let temp=Temp::new(&env::temp_dir())?;
-  let listener=std::net::TcpListener::bind(("127.0.0.1",0))?;listener.set_nonblocking(true)?;
-  let host=listener.local_addr()?.to_string();let mut entropy=[0u8;32];getrandom::fill(&mut entropy).map_err(|e|err(format!("Chromium session entropy: {e}")))?;
-  let token=entropy.iter().map(|b|format!("{b:02x}")).collect::<String>();
-  let stderr=temp.0.join("stderr");
-  let mut cmd=Command::new(exe);cmd.args(["--headless=new","--disable-gpu","--disable-background-networking","--disable-component-update","--disable-sync","--disable-extensions","--no-first-run","--no-default-browser-check","--no-proxy-server","--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"]).arg(format!("--user-data-dir={}",strpath(&temp.0.join("profile"))?));
-  if env::var("EDIT_CHROMIUM_TEST_NO_SANDBOX").as_deref()==Ok("1"){cmd.arg("--no-sandbox");}
-  cmd.arg(format!("http://{host}/{token}/page")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(File::create(&stderr)?);
-  #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
-  let child=ChildGuard(cmd.spawn()?);Ok(Self{child,_temp:temp,listener,host,token,stderr,requests:[0;5]})
+fn base64_bytes(s:&str,expected:usize)->Result<Vec<u8>>{
+ if s.len()!=expected.div_ceil(3)*4{return Err(err("Chromium base64 length mismatch"))}
+ let value=|v:u8|->Result<u8>{Ok(match v{b'A'..=b'Z'=>v-b'A',b'a'..=b'z'=>v-b'a'+26,b'0'..=b'9'=>v-b'0'+52,b'+'=>62,b'/'=>63,_=>return Err(err("Invalid Chromium base64"))})};
+ let mut out=Vec::with_capacity(expected);
+ for (i,q) in s.as_bytes().chunks_exact(4).enumerate(){
+  let last=i+1==s.len()/4;let a=value(q[0])?;let b=value(q[1])?;
+  out.push(a<<2|b>>4);
+  if q[2]==b'='{if !last||q[3]!=b'='||b&15!=0{return Err(err("Invalid Chromium base64 padding"))}continue}
+  let c=value(q[2])?;out.push(b<<4|c>>2);
+  if q[3]==b'='{if !last||c&3!=0{return Err(err("Invalid Chromium base64 padding"))}continue}
+  out.push(c<<6|value(q[3])?);
  }
- fn window(&mut self,q:&Request,start:u64,end:u64,r:&Runner)->Result<Window>{
-  use super::luma_session::{read_http_bounded,reply,token_ok};
-  let graphics=q.bands.iter().map(|b|&b.graphics).collect::<Vec<_>>();
-  let job=serde_json::to_vec(&json!({"width":q.width,"height":q.height,"start":start,"end":end,"bands":graphics}))?;
-  let page=format!("<!doctype html><meta charset=utf-8><script defer src=\"/{}/app.js\"></script>",self.token);
-  let script=format!("{JS}\n{PERSISTENT_JS}");
-  let prefix=format!("/{}",self.token);let origin=format!("http://{}",self.host);
-  let deadline=Instant::now()+Duration::from_secs(30);let mut issued=false;
+ if out.len()!=expected{return Err(err("Chromium decoded length mismatch"))}Ok(out)
+}
+struct PersistentBrowser{
+ child:ChildGuard,_temp:Temp,stderr:PathBuf,tx:std::sync::mpsc::SyncSender<Vec<u8>>,
+ rx:std::sync::mpsc::Receiver<Result<Vec<u8>>>,next:u64,session:String
+}
+impl PersistentBrowser{
+ fn new(exe:&Path,r:&Runner)->Result<Self>{
+  use std::sync::mpsc;
+  let temp=Temp::new(&env::temp_dir())?;let profile=temp.0.join("profile");let stderr=temp.0.join("stderr");
+  let test=env::var("EDIT_CHROMIUM_TEST_NO_SANDBOX").as_deref()==Ok("1");
+  #[cfg(windows)]let mut cmd={
+   let helper=env::current_exe()?.parent().ok_or("Missing runtime directory")?.join("edit-chromium-pipe.exe");
+   if !helper.is_file(){return Err(err("Install edit-chromium-pipe.exe next to douno-studio.exe"))}
+   let mut cmd=Command::new(helper);cmd.arg(exe).arg(&profile);if test{cmd.arg("--test-no-sandbox");}
+   use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);cmd
+  };
+  #[cfg(unix)]let mut cmd={
+   // Fixed shell program only duplicates the two inherited pipes. All path
+   // and switch values are separate argv entries; no interpolation.
+   let mut cmd=Command::new("/bin/sh");cmd.args(["-c","exec 3<&0 4>&1; exec \"$@\" </dev/null >/dev/null","edit-chromium"]).arg(exe);
+   cmd.args(["--headless=new","--disable-gpu","--disable-background-networking","--disable-component-update","--disable-sync","--disable-extensions","--no-first-run","--no-default-browser-check","--no-proxy-server","--host-resolver-rules=MAP * ~NOTFOUND","--remote-debugging-pipe"]).arg(format!("--user-data-dir={}",strpath(&profile)?));
+   if test{cmd.arg("--no-sandbox");}cmd.arg("about:blank");cmd
+  };
+  cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(File::create(&stderr)?);
+  let mut child=ChildGuard(cmd.spawn()?);
+  let mut input=child.0.stdin.take().ok_or("Missing Chromium command pipe")?;
+  let output=child.0.stdout.take().ok_or("Missing Chromium response pipe")?;
+  let(tx,commands)=mpsc::sync_channel::<Vec<u8>>(1);let(responses,rx)=mpsc::sync_channel::<Result<Vec<u8>>>(2);
+  std::thread::spawn(move||{while let Ok(v)=commands.recv(){if input.write_all(&v).and_then(|_|input.write_all(&[0])).and_then(|_|input.flush()).is_err(){break}}});
+  std::thread::spawn(move||{let mut input=BufReader::new(output);loop{let v=cdp_message(&mut input);let ok=v.is_ok();if responses.send(v).is_err()||!ok{break}}});
+  let mut browser=Self{child,_temp:temp,stderr,tx,rx,next:0,session:String::new()};
+  browser.call("Browser.getVersion",json!({}),false,r)?;
+  let target=browser.call("Target.createTarget",json!({"url":"about:blank"}),false,r)?;
+  let target=target["targetId"].as_str().ok_or("Missing Chromium target")?;
+  let attached=browser.call("Target.attachToTarget",json!({"targetId":target,"flatten":true}),false,r)?;
+  browser.session=attached["sessionId"].as_str().ok_or("Missing Chromium session")?.to_owned();
+  browser.call("Network.enable",json!({}),true,r)?;
+  browser.call("Network.setBlockedURLs",json!({"urls":["*"]}),true,r)?;
+  let expr=format!("globalThis.editRender=(()=>{{{JS};return render;}})();true");
+  browser.evaluate(&expr,r)?;
+  Ok(browser)
+ }
+ fn call(&mut self,method:&str,params:Value,target:bool,r:&Runner)->Result<Value>{
+  self.next=self.next.checked_add(1).ok_or("CDP command id overflow")?;let id=self.next;
+  let mut command=json!({"id":id,"method":method,"params":params});if target{command["sessionId"]=json!(self.session);}
+  let bytes=serde_json::to_vec(&command)?;if bytes.len()>1024*1024{return Err(err("Chromium command exceeds budget"))}
+  self.tx.try_send(bytes).map_err(|_|err("Chromium command pipe unavailable"))?;
+  let deadline=Instant::now()+Duration::from_secs(30);let mut events=0;
   loop{
-   r.check()?;if Instant::now()>=deadline||fs::metadata(&self.stderr)?.len()>1024*1024{return Err(err(format!("Persistent Chromium timeout or log budget: page={}, script={}, jobs={}, results={}, rejected={}, issued={issued}",self.requests[0],self.requests[1],self.requests[2],self.requests[3],self.requests[4])))}
-   if let Some(status)=self.child.0.try_wait()?{return Err(err(format!("Persistent Chromium exited: {status}")))}
-   let(mut stream,_)=match self.listener.accept(){Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{std::thread::sleep(Duration::from_millis(2));continue},Err(e)=>return Err(e.into())};
-   stream.set_read_timeout(Some(Duration::from_secs(2)))?;stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-   let request=match read_http_bounded(&mut BufReader::new(&mut stream),Some(MAX_WIRE as usize)){Ok(v)=>v,Err(_)=>{self.requests[4]+=1;let _=reply(&mut stream,"400 Bad Request","text/plain",b"Invalid capture request");continue}};
-   if request.headers.get("host").map(String::as_str)!=Some(self.host.as_str()){self.requests[4]+=1;let _=reply(&mut stream,"403 Forbidden","text/plain",b"Invalid origin");continue}
-   let tail=request.path.strip_prefix(&prefix).unwrap_or("");
-   let auth=token_ok(&self.token,request.headers.get("x-edit-session"));
-   match (request.method.as_str(),tail){
-    ("GET","/page")=>{self.requests[0]+=1;reply(&mut stream,"200 OK","text/html; charset=utf-8",page.as_bytes())?;},
-    ("GET","/app.js")=>{self.requests[1]+=1;reply(&mut stream,"200 OK","application/javascript",script.as_bytes())?;},
-    ("GET","/next") if auth&&!issued=>{self.requests[2]+=1;reply(&mut stream,"200 OK","application/json",&job)?;issued=true;},
-    ("POST","/result") if auth&&issued&&request.headers.get("origin").map(String::as_str)==Some(origin.as_str())=>{
-     let frames=parse_binary(&request.body,start,end,q.bands.len(),q.width as usize*q.height as usize*4)?;self.requests[3]+=1;
-     reply(&mut stream,"200 OK","text/plain",b"ok")?;
-     let bytes=frames.iter().map(Vec::len).sum();return Ok(Window{start,end,frames,bytes})
+   r.check()?;if Instant::now()>=deadline||fs::metadata(&self.stderr)?.len()>1024*1024{return Err(err(format!("Chromium CDP timeout/log budget at {method}")))}
+   if let Some(status)=self.child.0.try_wait()?{return Err(err(format!("Chromium CDP exited at {method}: {status}")))}
+   match self.rx.recv_timeout(Duration::from_millis(5)){
+    Ok(raw)=>{let mut v:Value=serde_json::from_slice(&raw?)?;
+     if v.get("id").is_none(){events+=1;if events>1024{return Err(err("Chromium CDP event budget"))}continue}
+     if v["id"].as_u64()!=Some(id)||target&&v["sessionId"].as_str()!=Some(self.session.as_str()){return Err(err("Chromium CDP response identity mismatch"))}
+     if v.get("error").is_some(){return Err(err(format!("Chromium CDP rejected {method}: {}",v["error"])))}
+     return Ok(v["result"].take())
     },
-    ("POST","/error") if auth&&request.headers.get("origin").map(String::as_str)==Some(origin.as_str())=>{
-     let stage=match request.body.as_slice(){b"next"=>"next",b"render"=>"render",b"result"=>"result",_=>"unknown"};
-     reply(&mut stream,"200 OK","text/plain",b"ok")?;return Err(err(format!("Persistent Chromium client failed at {stage}; jobs={}, results={}, rejected={}",self.requests[2],self.requests[3],self.requests[4])));
-    },
-    _=>{self.requests[4]+=1;let _=reply(&mut stream,"403 Forbidden","text/plain",b"Capture request rejected");}
+    Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{},
+    Err(_)=>return Err(err(format!("Chromium CDP disconnected at {method}")))
    }
   }
  }
+ fn evaluate(&mut self,expression:&str,r:&Runner)->Result<Value>{
+  let mut result=self.call("Runtime.evaluate",json!({"expression":expression,"returnByValue":true,"awaitPromise":false}),true,r)?;
+  if result.get("exceptionDetails").is_some(){return Err(err("Chromium typed graphics evaluation failed"))}
+  Ok(result["result"]["value"].take())
+ }
+ fn window(&mut self,q:&Request,start:u64,end:u64,r:&Runner)->Result<Window>{
+  let graphics=q.bands.iter().map(|b|&b.graphics).collect::<Vec<_>>();
+  let job=serde_json::to_string(&json!({"width":q.width,"height":q.height,"start":start,"end":end,"bands":graphics}))?;
+  let frame_bytes=q.width as usize*q.height as usize*4;
+  let expected=(frame_bytes+16).checked_mul(q.bands.len()).and_then(|n|n.checked_mul((end-start)as usize)).ok_or("Chromium CDP packet overflow")?;
+  if expected.div_ceil(3)*4+4096>CDP_LIMIT{return Err(err("Chromium CDP packet exceeds budget"))}
+  let expr=format!("(()=>{{const p=editRender({job},true);let chunks=[];for(let i=0;i<p.length;i+=16384)chunks.push(String.fromCharCode(...p.subarray(i,i+16384)));return btoa(chunks.join(''));}})()");
+  let v=self.evaluate(&expr,r)?;let raw=base64_bytes(v.as_str().ok_or("Missing Chromium raster")?,expected)?;
+  let frames=parse_binary(&raw,start,end,q.bands.len(),frame_bytes)?;let bytes=frames.iter().map(Vec::len).sum();Ok(Window{start,end,frames,bytes})
+ }
 }
-
+#[cfg(test)]mod cdp_tests{use super::*;
+ #[test]fn private_pipe_framing(){let mut r=std::io::Cursor::new(b"{\"id\":1}\0{}\0");assert_eq!(cdp_message(&mut r).unwrap(),b"{\"id\":1}");assert_eq!(cdp_message(&mut r).unwrap(),b"{}");assert!(cdp_message(&mut r).is_err());}
+ #[test]fn exact_base64(){assert_eq!(base64_bytes("AQIDBA==",4).unwrap(),vec![1,2,3,4]);assert_eq!(base64_bytes("AQI=",2).unwrap(),vec![1,2]);assert!(base64_bytes("AR==",1).is_err());assert!(base64_bytes("AQID",2).is_err());}
+}
 /// Export validated graphics bands, ordered native slots and exact timing receipts.
 /// No native source path, bytes or HDR signal is ever passed into Chromium.
 pub fn capture(j:&Path,q:&Request,exe:&Path,out:&Path,r:&Runner)->Result<Value>{
@@ -271,7 +311,7 @@ impl<'a> DeliveryWindows<'a>{
   let f=if self.static_scene{0}else{f};
   if self.cached.as_ref().is_some_and(|w|w.start<=f&&f<w.end){self.hits+=1;}else{
    self.cached=None;let start=if self.static_scene{0}else{f/self.window_size*self.window_size};let end=if self.static_scene{1}else{(start+self.window_size).min(self.total)};
-   let w=if self.static_scene{self.starts+=1;window(&self.exe,self.q,start,end,r)?}else{if self.browser.is_none(){self.browser=Some(PersistentBrowser::new(&self.exe)?);self.starts+=1;}self.browser.as_mut().unwrap().window(self.q,start,end,r)?};self.peak_bytes=self.peak_bytes.max(w.bytes);self.cached=Some(w);
+   let w=if self.static_scene{self.starts+=1;window(&self.exe,self.q,start,end,r)?}else{if self.browser.is_none(){self.browser=Some(PersistentBrowser::new(&self.exe,r)?);self.starts+=1;}self.browser.as_mut().unwrap().window(self.q,start,end,r)?};self.peak_bytes=self.peak_bytes.max(w.bytes);self.cached=Some(w);
   }
   let w=self.cached.as_ref().unwrap();let b=self.q.bands.len();let i=(f-w.start)as usize*b;Ok(&w.frames[i..i+b])
  }
