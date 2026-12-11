@@ -4,7 +4,7 @@ use super::*;
 use std::collections::BTreeMap;
 use douno_core::{project_v2::{Asset,Item,Role,Source},time::{Rate,RationalTime,TimeRange}};
 const FIELD:&str="_edit_ingested_v1";
-#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]pub enum Kind{Video,Image,Audio}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]pub struct Record{pub kind:Kind,pub source_path:String,pub source_sha256:String,pub media_path:String,pub media_sha256:String,pub frames:u64,pub has_audio:bool}
@@ -53,7 +53,7 @@ fn audio_record(path:&Path,r:&Runner)->Result<u64>{
  let n=a["duration_ts"].as_u64().or_else(||a["duration_ts"].as_str()?.parse().ok()).ok_or("Missing PCM duration")?;let frames=n/1600;if !(1..=MAX_FRAMES).contains(&frames)||n>MAX_FRAMES*1600{return Err(err("PCM duration outside budget"))}Ok(frames)
 }
 fn verify_record(m:&Record,r:&Runner)->Result<()>{
- structural(m)?;let p=Path::new(&m.media_path);if fs::canonicalize(p)?!=p||!p.is_file()||hash(p)?!=m.media_sha256{return Err(err("Imported media identity changed"))}
+ structural(m)?;if hash(Path::new(&m.source_path))?!=m.source_sha256{return Err(err("Original import provenance changed"))}let p=Path::new(&m.media_path);if fs::canonicalize(p)?!=p||!p.is_file()||hash(p)?!=m.media_sha256{return Err(err("Imported media identity changed"))}
  let proof=douno_media_io::format_router::inspect(p,&||r.check().is_err())?;if proof.source_sha256!=m.media_sha256||!proof.streams.iter().filter(|s|matches!(s.kind.as_str(),"video"|"audio")).all(|s|s.status=="decoded_sample"){return Err(err("Imported media sample failed"))}
  let (n,a)=match m.kind{Kind::Audio=>(audio_record(p,r)?,true),_=>video_record(p,&m.media_sha256,r)?};
  if n!=m.frames||a!=m.has_audio{return Err(err("Imported media metadata mismatch"))}Ok(())
@@ -75,7 +75,6 @@ pub fn ingest(j:&Path,input:&Path,kind:Kind,image_frames:u64,revision:u64,reques
  let state=commands::view(&j)?;if state.status.revision!=revision{return Err(err("Stale import revision"))}
  let proof=douno_media_io::format_router::inspect(&input,&||r.check().is_err())?;
  let sha=proof.source_sha256;let mut media=Record{kind:kind.clone(),source_path:strpath(&input)?,source_sha256:sha.clone(),media_path:strpath(&input)?,media_sha256:sha.clone(),frames:0,has_audio:false};
- let mut managed=None;
  if kind==Kind::Video{let(n,a)=video_record(&input,&sha,r)?;media.frames=n;media.has_audio=a;}
  else{
   let info=r.probe(&input,false)?;let ss=info["streams"].as_array().ok_or("Missing streams")?;
@@ -90,11 +89,11 @@ pub fn ingest(j:&Path,input:&Path,kind:Kind,image_frames:u64,revision:u64,reques
    let v=&ss[0];let pix=v["pix_fmt"].as_str().unwrap_or("");let ext=input.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase();
    if !(ext=="png"&&pix=="rgb24"||matches!(ext.as_str(),"jpg"|"jpeg")&&pix.starts_with("yuvj"))||v["width"].as_u64().is_none_or(|n|n<2||n>3840)||v["height"].as_u64().is_none_or(|n|n<2||n>2160){return Err(err("Still ingestion v1 requires opaque sRGB PNG/JPEG up to 4K"))}
    if v["side_data_list"].as_array().is_some_and(|a|a.iter().any(|s|s["side_data_type"]=="Display Matrix")){return Err(err("Normalize still orientation first"))}
-   r.ff(ss_args(&["-protocol_whitelist","file,pipe","-f","image2","-pattern_type","none","-loop","1","-framerate","30","-i",&strpath(&input)?,"-frames:v",&image_frames.to_string(),"-an","-vf","setsar=1,format=bgr24","-c:v","libx264rgb","-crf","0","-preset","ultrafast","-threads","1","-color_primaries","bt709","-color_trc","iec61966-2-1","-colorspace","rgb","-color_range","pc","-video_track_timescale","48000","-use_editlist","0",&strpath(&dest)?]),None,false)?;
+   r.ff(ss_args(&["-protocol_whitelist","file,pipe","-f","image2","-pattern_type","none","-loop","1","-framerate","30","-i",&strpath(&input)?,"-frames:v",&image_frames.to_string(),"-an","-vf","setsar=1,format=bgr24","-c:v","libx264rgb","-crf","0","-preset","ultrafast","-threads","1","-color_primaries","bt709","-color_trc","iec61966-2-1","-colorspace","rgb","-color_range","pc","-x264-params","colorprim=bt709:transfer=iec61966-2-1:colormatrix=gbr:range=pc","-movflags","+write_colr","-video_track_timescale","48000","-use_editlist","0",&strpath(&dest)?]),None,false)?;
    media.frames=image_frames;
   }
   media.media_sha256=hash(&dest)?;let store=j.join("ingested");fs::create_dir_all(&store)?;let path=store.join(format!("{}.{}",media.media_sha256,if kind==Kind::Audio{"wav"}else{"mov"}));
-  if path.exists(){if hash(&path)?!=media.media_sha256{return Err(err("Managed derivative collision"))}}else{fs::hard_link(&dest,&path)?;managed=Some(path.clone());}
+  if path.exists(){if hash(&path)?!=media.media_sha256{return Err(err("Managed derivative collision"))}}else{fs::hard_link(&dest,&path)?;}
   media.media_path=strpath(&fs::canonicalize(path)?)?;
  }
  let result=(||->Result<Value>{
@@ -103,8 +102,6 @@ pub fn ingest(j:&Path,input:&Path,kind:Kind,image_frames:u64,revision:u64,reques
   let receipt=commands::commit(&j,commands::Request{expected_revision:revision,request_id,change:commands::Action::Edit{ops:vec![commands::Edit::RegisterMedia{media:media.clone()}]}})?;
   Ok(json!({"duplicate":false,"asset":media.media_sha256,"media":media,"receipt":receipt}))
  })();
- if result.is_err(){// Keep content-addressed derivative for safe retry; never delete bytes another event may reference.
-  let _=managed;
- }result
+ result
 }
 fn ss_args(s:&[&str])->Vec<String>{s.iter().map(|v|v.to_string()).collect()}

@@ -541,10 +541,10 @@ pub fn preview_impact(dir:&Path,request:&Request)->Result<Impact>{
 pub fn commit(dir:&Path, request:Request)->Result<Receipt>{
     let _lock=WriterLock::acquire(dir)?;
     let mut s=replay(dir)?;
+    let before=s.current.doc.clone();
     let (receipt,fresh)=propose(&mut s,&request)?;
     if fresh {
         // Structural replay is pure; newly published asset references must be verified against actual files.
-        let before=replay(dir)?.current.doc;
         super::media_ingestion::verify_new(&before,&s.current.doc)?;
         let event=Event { event_sha256:key(&(&request,&receipt))?, request, receipt:receipt.clone() };
         bounded_write(&dir.join(format!("event-{:06}.json",receipt.revision)),&event,MAX_RECORD)?;
