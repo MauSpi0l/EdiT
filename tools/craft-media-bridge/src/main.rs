@@ -139,4 +139,37 @@ fn audio_range(path:&Path,start:u64,count:usize)->Result<()>{
  out.flush()?;Ok(())
 }
 fn capabilities()->Result<()>{println!("{}",json!({"protocol":1,"provider":"craft","revision":"3509e578ce1c5aa2e133346212502dadf204711b","video":"rgba8-srgb-straight-alpha","max_frames":8,"max_bytes":BATCH_MAX_BYTES,"audio":"f32le-interleaved","sample_rate":48000,"max_audio_frames":262144,"operations":["inspect-mp4","inspect-mkv","frame-batch","audio-range","remux-mp4","encode-audio"]}));Ok(())}
-fn main()->Result<()>{let a:Vec<_>=std::env::args_os().skip(1).collect();match a.as_slice(){[cmd] if cmd=="capabilities"=>capabilities(),[cmd,path,start,count] if cmd=="frame-batch"=>frame_batch(Path::new(path),start.to_str().ok_or("start")?.parse()?,count.to_str().ok_or("count")?.parse()?,false),[cmd,path,start,count] if cmd=="audio-range"=>audio_range(Path::new(path),start.to_str().ok_or("start")?.parse()?,count.to_str().ok_or("count")?.parse()?),[cmd,path] if cmd=="inspect-mp4"=>inspect(Path::new(path)),[cmd,path] if cmd=="inspect-mkv"=>inspect_mkv(Path::new(path)),[cmd,path,n] if cmd=="frame-mp4"=>frame_mp4(Path::new(path),n.to_str().ok_or("ordinal")?.parse()?),[cmd,path] if cmd=="audio-mono48"=>audio_mono48(Path::new(path)),[cmd,path,n] if cmd=="decode-video"=>video_decode(Path::new(path),n.to_str().ok_or("limit")?.parse()?),[cmd,i,o] if cmd=="remux-mp4"=>remux(Path::new(i),Path::new(o)),[cmd,i,o,fmt] if cmd=="encode-audio"=>audio_encode(Path::new(i),Path::new(o),fmt.to_str().ok_or("format")?),_=>Err("commands: inspect-mp4, inspect-mkv, decode-video, frame-mp4, audio-mono48, remux-mp4, encode-audio".into())}}
+
+
+fn decode_mkv(path:&Path,limit:usize)->Result<()>{
+ if !(1..=4096).contains(&limit){return Err("packet limit 1..4096".into())}
+ let f=source(path)?;let m=craft_media::matroska::open(&f)?;
+ if m.tracks.len()>32||m.tracks.iter().try_fold(0usize,|n,t|n.checked_add(t.samples.len())).is_none_or(|n|n>MAX_SAMPLES){return Err("container index exceeds budget".into())}
+ let i=m.tracks.iter().position(|t|t.kind==craft_media::matroska::TrackKind::Video).ok_or("no video track")?;
+ let t=&m.tracks[i];let mut decoder=TrackDecoder::with_threads(&t.codec_params(),1)?;
+ let mut frames=0usize;let mut last=None;let mut checksum=0u64;
+ let mut add=|frame:craft_video::frame::VideoFrame|->Result<()>{
+  if frame.width()==0||frame.height()==0||frame.width()>7680||frame.height()>4320{return Err("invalid frame geometry".into())}
+  if let Some(p)=frame.pts{if last.is_some_and(|x|p<x){return Err("presentation order regression".into())}last=Some(p)}
+  let plane=frame.plane(0).ok_or("missing plane")?;
+  for y in 0..plane.height(){if let Some(r)=plane.row_u8(y){for &v in r{checksum=checksum.wrapping_mul(1099511628211)^u64::from(v)}}else if let Some(r)=plane.row_u16(y){for &v in r{checksum=checksum.wrapping_mul(1099511628211)^u64::from(v)}}else{return Err("plane storage mismatch".into())}}
+  frames+=1;Ok(())
+ };
+ for(n,s)in t.samples.iter().take(limit).enumerate(){if s.size>MAX_PACKET||s.addition.is_some(){return Err("packet budget or auxiliary alpha not supported".into())}let data=m.read_sample(&f,i,n)?;if data.len()>MAX_PACKET as usize{return Err("expanded packet exceeds budget".into())}for frame in decoder.decode(&data,s.pts)?{add(frame)?}}
+ if limit>=t.samples.len(){for frame in decoder.flush()?{add(frame)?}}
+ println!("{}",json!({"provider":"craft","codec":t.codec_params().codec.name(),"frames":frames,"last_pts":last,"plane_checksum":checksum,"complete":limit>=t.samples.len()}));Ok(())
+}
+
+fn inspect_other(path:&Path,kind:&str)->Result<()>{
+ let f=source(path)?;
+ let tracks:Vec<serde_json::Value>=match kind{
+ "avi"=>{let m=craft_media::avi::open(&f)?;m.streams.iter().map(|t|json!({"kind":format!("{:?}",t.kind),"codec":t.codec_params().codec.name(),"samples":t.chunks.len(),"timebase":[t.scale,t.rate]})).collect()},
+ "mxf"=>{let m=craft_media::mxf::open(&f)?;m.tracks.iter().map(|t|json!({"kind":format!("{:?}",t.kind),"codec":format!("{:?}",t.codec),"samples":t.samples.len(),"chunks":t.chunks.len()})).collect()},
+ "mpegts"=>{let m=craft_media::mpegts::open(&f)?;m.streams.iter().map(|t|json!({"kind":format!("{:?}",t.kind()),"codec":t.codec_params().codec.name(),"samples":t.units.len()})).collect()},
+ "ogg"=>{let m=craft_media::ogg::open(&f)?;m.streams.iter().map(|t|json!({"codec":t.codec_params().codec.name(),"samples":t.packets.len()})).collect()},
+ _=>return Err("unsupported inspect kind".into())};
+ if tracks.is_empty()||tracks.len()>32||tracks.iter().try_fold(0u64,|n,t|n.checked_add(t["samples"].as_u64().unwrap_or(0))).is_none_or(|n|n>MAX_SAMPLES as u64){return Err("invalid track index budget".into())}
+ println!("{}",json!({"provider":"craft","container":kind,"tracks":tracks}));Ok(())
+}
+
+fn main()->Result<()>{let a:Vec<_>=std::env::args_os().skip(1).collect();match a.as_slice(){[cmd,path,n] if cmd=="decode-mkv"=>decode_mkv(Path::new(path),n.to_str().ok_or("limit")?.parse()?),[cmd,path,kind] if cmd=="inspect-container"=>inspect_other(Path::new(path),kind.to_str().ok_or("container")?),[cmd] if cmd=="capabilities"=>capabilities(),[cmd,path,start,count] if cmd=="frame-batch"=>frame_batch(Path::new(path),start.to_str().ok_or("start")?.parse()?,count.to_str().ok_or("count")?.parse()?,false),[cmd,path,start,count] if cmd=="audio-range"=>audio_range(Path::new(path),start.to_str().ok_or("start")?.parse()?,count.to_str().ok_or("count")?.parse()?),[cmd,path] if cmd=="inspect-mp4"=>inspect(Path::new(path)),[cmd,path] if cmd=="inspect-mkv"=>inspect_mkv(Path::new(path)),[cmd,path,n] if cmd=="frame-mp4"=>frame_mp4(Path::new(path),n.to_str().ok_or("ordinal")?.parse()?),[cmd,path] if cmd=="audio-mono48"=>audio_mono48(Path::new(path)),[cmd,path,n] if cmd=="decode-video"=>video_decode(Path::new(path),n.to_str().ok_or("limit")?.parse()?),[cmd,i,o] if cmd=="remux-mp4"=>remux(Path::new(i),Path::new(o)),[cmd,i,o,fmt] if cmd=="encode-audio"=>audio_encode(Path::new(i),Path::new(o),fmt.to_str().ok_or("format")?),_=>Err("commands: inspect-mp4, inspect-mkv, decode-video, frame-mp4, audio-mono48, remux-mp4, encode-audio".into())}}
