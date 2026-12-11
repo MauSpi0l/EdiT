@@ -15,6 +15,10 @@ jobs:
       - run: cargo test --locked -p douno-linear-render --lib competitive_color
       - name: Generate corpus and execute actual compositor
         run: cargo run --release --locked -p douno-linear-render --example competitive_ce2 -- evidence/ce2 "${{ github.sha }}"
+      - name: Competitive study schema and release interaction benchmark
+        run: |
+          cargo test --locked -p douno-linear-render --example competitive_trials
+          cargo test --release --locked -p douno-linear-render --lib interactive_cache_cpu_bench -- --nocapture | tee evidence/ce2/interaction-release.log
       - name: Host metadata
         if: always()
         run: |

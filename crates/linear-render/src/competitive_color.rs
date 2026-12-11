@@ -51,7 +51,7 @@ pub fn delta_e00(a:[f64;3],b:[f64;3])->f64{
  let dl=(l2-l1)/sl;let dc=(c2-c1)/sc;let dh=2.*(c1*c2).sqrt()*(dh/2.).to_radians().sin()/sh;(dl*dl+dc*dc+dh*dh+rt*dc*dh).max(0.).sqrt()
 }
 /// Only for controlled in-gamut SDR Rec709 relative linear samples (D65).
-fn lab(rgb:[f32;3])->[f64;3]{let [r,g,b]=rgb.map(|v|v as f64);let x=(0.4123908*r+0.3575843*g+0.1804808*b)/0.9504559;let y=0.2126390*r+0.7151687*g+0.0721923*b;let z=(0.0193308*r+0.1191948*g+0.9505322*b)/1.0890578;let f=|v:f64|if v>216./24389.{v.cbrt()}else{(24389./27.*v+16.)/116.};[116.*f(y)-16.,500.*(f(x)-f(y)),200.*(f(y)-f(z))]}
+pub fn lab(rgb:[f32;3])->[f64;3]{let [r,g,b]=rgb.map(|v|v as f64);let x=(0.4123908*r+0.3575843*g+0.1804808*b)/0.9504559;let y=0.2126390*r+0.7151687*g+0.0721923*b;let z=(0.0193308*r+0.1191948*g+0.9505322*b)/1.0890578;let f=|v:f64|if v>216./24389.{v.cbrt()}else{(24389./27.*v+16.)/116.};[116.*f(y)-16.,500.*(f(x)-f(y)),200.*(f(y)-f(z))]}
 fn curve_checks()->Result<Value>{
  let mut monotone=0;let mut cases=0;
  for m in [Interpolation::Linear,Interpolation::Cubic,Interpolation::Hermite,Interpolation::Pchip]{let s=curve(m,vec![[0.,0.],[0.5,0.5],[1.,1.]],if m==Interpolation::Hermite{vec![1.;3]}else{vec![]},false,true);let c=s.prepare()?;let samples=c.samples(0.,1.,4096)?;cases+=1;if samples.windows(2).all(|p|p[1][1]>=p[0][1]){monotone+=1}}
@@ -70,8 +70,8 @@ pub fn run(dir:&Path,commit:&str,gpu:bool)->Result<Value>{
  let p=program();let mut results=vec![];let mut all_pass=true;
  let mut backend=if gpu{Some(crate::gpu::Backend::new(crate::tiles::Provider::Gpu,W*H)?)}else{None};
  let mut max_pq=0u32;let mut gpu_dispatches=0u64;
- for(case,name)in CASES.iter().enumerate(){let mut src=vec![];let mut output=vec![];let mut fp64=vec![];let mut errors=vec![];let mut neutral_mismatch=0;let mut reversibility=0f64;let mut ingress=0f64;
-  for frame in 0..FRAMES{let(mut c,wire,e)=fixture(case,frame)?;ingress=ingress.max(e);if let Some(w)=wire{save(dir,&format!("{name}-{frame}.yuv444p10le"),&w)?;}
+ for(case,name)in CASES.iter().enumerate(){let mut src=vec![];let mut output=vec![];let mut fp64=vec![];let mut errors=vec![];let mut neutral_mismatch=0;let mut reversibility=0f64;let mut ingress=0f64;let mut native_wire=vec![];
+  for frame in 0..FRAMES{let(mut c,wire,e)=fixture(case,frame)?;ingress=ingress.max(e);if let Some(w)=wire{native_wire.push(save(dir,&format!("{name}-{frame}.yuv444p10le"),&w)?);}
    let original=c.linear_pixels().to_vec();src.extend(raw(&c));
    c.apply_scene_program(&SceneProgram::default().prepare(frame as u64)?)?;for(a,b)in original.iter().zip(c.linear_pixels()){neutral_mismatch+=usize::from(a!=b);}
    c.apply_scene_program(&exposure(2.).prepare(frame as u64)?)?;c.apply_scene_program(&exposure(-2.).prepare(frame as u64)?)?;for(a,b)in original.iter().zip(c.linear_pixels()){for i in 0..3{reversibility=reversibility.max((a.rgb[i]as f64-b.rgb[i]as f64).abs());}}
@@ -85,7 +85,7 @@ pub fn run(dir:&Path,commit:&str,gpu:bool)->Result<Value>{
    }
   }
   let p99=quantile(&mut errors,0.99);let max=*errors.last().unwrap();let passed=neutral_mismatch==0&&reversibility==0.&&p99<=1e-5&&ingress<=1e-5;all_pass&=passed;
-  results.push(json!({"case":name,"origin":"synthetic","width":W,"height":H,"frames":FRAMES,"components":errors.len(),"neutral_mismatch":neutral_mismatch,"reversible_max_abs":reversibility,"fp32_p99_scaled":p99,"fp32_max_scaled":max,"log_ingress_max_scaled":if case==2{Some(ingress)}else{None},"passed":passed,"source":save(dir,&format!("{name}.rgb32f"),&src)?,"actual":save(dir,&format!("{name}-edit.rgb32f"),&output)?,"oracle":save(dir,&format!("{name}-oracle.rgb64f"),&fp64)?}));
+  results.push(json!({"case":name,"origin":"synthetic","width":W,"height":H,"frames":FRAMES,"components":errors.len(),"neutral_mismatch":neutral_mismatch,"reversible_max_abs":reversibility,"fp32_p99_scaled":p99,"fp32_max_scaled":max,"log_ingress_max_scaled":if case==2{Some(ingress)}else{None},"passed":passed,"native_wire":native_wire,"source":save(dir,&format!("{name}.rgb32f"),&src)?,"actual":save(dir,&format!("{name}-edit.rgb32f"),&output)?,"oracle":save(dir,&format!("{name}-oracle.rgb64f"),&fp64)?}));
  }
  let curves=curve_checks()?;let protection=protected_test()?;all_pass&=curves["passed"]==true&&protection["passed"]==true;if gpu{all_pass&=max_pq<=1;}
  let report=json!({"schema":"ce2-certification-v1","commit":commit,"scope":"synthetic raster sequence; no camera footage or commercial editors","arch":std::env::consts::ARCH,"os":std::env::consts::OS,"fixture_version":1,"error_contract":"abs(error)/max(1,abs(FP64 reference)); per case P99 nearest rank","cases":results,"curves":curves,"protection":protection,"gpu":if gpu{json!({"dispatches":gpu_dispatches,"max_pq10_code_delta":max_pq,"physical_adapter":backend.as_ref().and_then(|b|b.physical_adapter()),"scope":"digital PQ10; not monitor measurement"})}else{Value::Null},"competitive":"NOT_MEASURED","passed":all_pass});
