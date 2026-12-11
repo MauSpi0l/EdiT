@@ -457,7 +457,7 @@ fn color_samples(p:&Prepared,doc:&migration::Document,id:&str,r:&Runner)->Result
  let [w,h]=source_geometry(r,&asset.path,p.original.assume_sdr)?;project.profile.width=u32::try_from(w&!1)?;project.profile.height=u32::try_from(h&!1)?;project.profile.validate()?;
  let style=Style::default();let mut engine=linear::Engine::new_tiled(&project,&style,Some(192),linear::budget_default(),p.original.assume_sdr)?;
  let mut positions=vec![0,clip.frames/4,clip.frames/2,clip.frames.saturating_mul(3)/4,clip.frames-1];positions.sort_unstable();positions.dedup();
- let table=linear::compositor::transfer_table(douno_color::Transfer::Bt709);
+ let table=linear::compositor::bt709_table();
  let mut frames=Vec::new();let mut raw=Vec::new();for &f in &positions{
   r.check()?;engine.frame_bytes(clip.start_frame+f,false,&mut raw,&||r.check().is_err())?;
   if raw.is_empty()||raw.len()%6!=0||raw.len()>240000{return Err(err("Color sample geometry"))}
