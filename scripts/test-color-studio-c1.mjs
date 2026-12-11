@@ -31,3 +31,10 @@ console.log('COLOR_C2_UI_CONTRACT: source grade graph rewiring, replacement, ind
 const hue=extract('function protectedHue(hex)',"$('gradeProtectColor').oninput",'protectedHue');
 assert.equal(hue('#ff0000'),0);assert.equal(hue('#00ff00'),120);assert.equal(hue('#0000ff'),240);assert.equal(hue('#808080'),null);
 console.log('COLOR_C2_PROTECTED_HUE: primary colors and undefined neutral hue');
+
+const styles=js.slice(js.indexOf('const creativeStyles='),js.indexOf('const creativeParams='));
+const validator=new Function(styles+js.slice(js.indexOf('function validateRecipe(p)'),js.indexOf('function loadRecipe(p)'))+'return validateRecipe')();
+const recipe={version:1,name:'Editorial cliente',client:'Cliente',style:'cinema',second:'product',mix_ppm:500000,intensity_ppm:800000,depth:10,warmth:-20,color:5,softness:15,preserve_warm_ppm:400000,adaptive:true,palette:[{hue_deg:0,width_deg:25,min_chroma_ppm:20000}]};
+assert.deepEqual(validator(JSON.parse(JSON.stringify(recipe))),recipe);
+for(const p of [{...recipe,version:2},{...recipe,mix_ppm:1000001},{...recipe,style:'unknown'},{...recipe,palette:Array(9).fill(recipe.palette[0])},{...recipe,palette:[{...recipe.palette[0],width_deg:0}]},{...recipe,name:''},{...recipe,unknown:true}])assert.throws(()=>validator(p));
+console.log('COLOR_C3_PROFILE_CONTRACT: roundtrip and 7 rejected malformed profiles');
