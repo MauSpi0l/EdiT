@@ -109,7 +109,7 @@ int main(int argc,char** argv){try{
   auto payload=[&](UINT n){require(len==n,"resident packet length");bytes.resize(n);if(n)require(read_exact(bytes.data(),n),"resident packet truncated");};
   if(is("NSET")||is("NGET")||is("NCLS")||is("NADV")||is("NLYR")||is("NREL")||is("NINF")){
    require(bool(owner),"native owner unavailable");
-   if(is("NINF")){require(!building,"native stats during frame");payload(0);auto v=owner->stats();ack("NSTA");send_exact(header+8,8);send_exact(v.data(),32);continue;}
+   if(is("NINF")){require(!building,"native stats during frame");payload(0);auto v=owner->stats();ack("NSTA");send_exact(header+8,8);send_exact(v.data(),56);continue;}
    if(is("NREL")){require(building&&nativePhase&&active==id,"native release outside preparation");payload(4);owner->release(le32(bytes.data()));ack("NEND");send_exact(header+8,8);auto v=owner->used();send_exact(&v,8);continue;}
    if(is("NADV")){
     require(building&&nativePhase&&active==id,"native advance outside frame");payload(8);
