@@ -25,7 +25,7 @@ def run(mode):
             q=queue.Queue();threading.Thread(target=lambda:q.put(proc.stdout.readline()),daemon=True).start()
             line=q.get(timeout=30);url=line.split("Open ",1)[1].split("/#",1)[0]+"/rpc"
             def rpc(value,binary=False):
-                req=urllib.request.Request(url,json.dumps(value).encode(),headers={"Content-Type":"application/json","X-Luma-Token":token})
+                req=urllib.request.Request(url,json.dumps(value).encode(),headers={"Content-Type":"application/json","X-Luma-Token":token,"Origin":url.removesuffix("/rpc")})
                 with urllib.request.urlopen(req,timeout=120) as r:data=r.read()
                 return data if binary else json.loads(data)
             view=rpc({"method":"view"});stamp=view["status"];plan=view["av_scheduler"];assert stamp["revision"]==1
@@ -52,7 +52,7 @@ def run(mode):
             try:
                 rpc({"method":"av_batch","revision":0,"document_sha256":stamp["document_sha256"],"start":0,"count":1,"mix":{}},True)
                 raise AssertionError("stale request accepted")
-            except urllib.error.HTTPError:pass
+            except urllib.error.HTTPError as e:assert e.code==409 and b"Stale" in e.read()
             rpc({"method":"close"});assert proc.wait(timeout=15)==0
             return {"plan":plan,"requests":records,"wall_ms":timings,"wall_total_ms":sum(timings),"stats":stats}
         finally:
