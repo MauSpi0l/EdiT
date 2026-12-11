@@ -30,3 +30,7 @@ pub mod advanced;
 pub mod signal;
 
 pub mod filmcraft_signal;
+
+/// Full upstream color science engine, namespaced to retain EdiT's existing API.
+pub mod craft_full;
+pub mod craft_bridge;
