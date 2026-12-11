@@ -247,6 +247,7 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     let finalp=t.join("final.mp4");
     let info=verify(r,&finalp,p.frames,w,h)?;
     if hdr.is_some(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt2020"||v["color_space"]!="bt2020nc"||v["color_transfer"]!="smpte2084"||v["pix_fmt"]!="yuv420p10le"||v["color_range"]!="tv"{return Err(err(format!("HDR final tags invalid: {v}")))}}
+    if hdr.is_none(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt709"||v["color_space"]!="bt709"||v["color_transfer"]!="bt709"||v["color_range"]!="tv"{return Err(err("SDR final tags invalid"))}}
     let period=f64::from(clock.rate.den)/f64::from(clock.rate.num);let dur=p.frames as f64*period;
     let video=stream(&info,"video")?;let (rn,rd)=video["avg_frame_rate"].as_str().and_then(|s|s.split_once('/')).ok_or("Missing encoded frame rate")?;if core::Rational::new(rn.parse()?,rd.parse()?)?.reduced()!=clock.rate{return Err(err("Encoded rate differs from sequence"))}
     let vd=num(&video["duration"]).ok_or_else(||err("Missing video duration"))?;
@@ -266,7 +267,7 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
         if current.revision!=p.status.revision||current.document_sha256!=p.status.document_sha256{return Err(err("Journal changed during native MP4 export"))}
     }
     r.check()?;fs::hard_link(finalp,out)?;
-    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"dialogue_tracks":p.dialogue_tracks,"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"legacy_master"},"native_mix":native_report,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr}))
+    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"dialogue_tracks":p.dialogue_tracks,"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"legacy_master"},"native_mix":native_report,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr,"color_tags_verified":true,"color_tags":{"primaries":video["color_primaries"],"transfer":video["color_transfer"],"matrix":video["color_space"],"range":video["color_range"],"pixel_format":video["pix_fmt"]}}))
 }
 
 /// Prepare exactly the revision requested by the monitor; never display a newer revision under an old label.
@@ -704,6 +705,34 @@ pub(crate) fn color_intelligence(j:&Path,rev:u64,digest:&str,id:&str,reference:O
  }else{serde_json::to_value(linear::color_intelligence::temporal(base,n,&pos,&samples,w,h,strength)?)?};
  let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Color intelligence dependencies changed"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"positions":pos,"proposal":proposal,"scope":"bounded isolated source samples with shared camera stage and actual clip graph; not full composition or physical calibration"}))
+}
+
+/// Optional sampled audit of a specific delivered SDR file. Compare area
+/// means against the full-resolution committed render. No pass threshold is
+/// invented for lossy codecs, chroma subsampling or arbitrary client targets.
+pub(crate) fn audit_color_delivery(j:&Path,path:&Path,rev:u64,digest:&str,sha:&str,r:&Runner)->Result<Value>{
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest||hash(path)?!=sha{return Err(err("Stale delivery audit identity"))}
+ let(w,h)=(p.timeline.profile.width as usize,p.timeline.profile.height as usize);
+ if w<16||h<9||w*h>1920*1080||p.frames>300{return Err(err("Sampled audit currently limited to 1080p and 300 timeline frames"))}
+ let info=verify(r,path,p.frames,w as u32,h as u32)?;let v=stream(&info,"video")?;
+ if v["color_primaries"]!="bt709"||v["color_transfer"]!="bt709"||v["color_space"]!="bt709"||v["color_range"]!="tv"{return Err(err("SDR delivery tags differ from Rec.709 limited"))}
+ let mut frames=vec![0,p.frames/2,p.frames-1];frames.sort_unstable();frames.dedup();
+ let mut engine=linear::Engine::new_tiled(&p.timeline,&p.style,None,linear::budget_default(),p.original.assume_sdr)?;
+ let table=linear::compositor::bt709_table();let mut raw=vec![];let mut rows=vec![];
+ for f in frames{
+  r.check()?;engine.frame_bytes(f,false,&mut raw,&||r.check().is_err())?;if raw.len()!=w*h*6{return Err(err("Reference RGB48 geometry"))}
+  // Decode at source resolution first: both paths use identical area bins.
+  let filter=format!("select=eq(n\\,{f}),scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgb48le");
+  let (decoded,_)=r.ff(vec!["-i".into(),strpath(path)?,"-an".into(),"-vf".into(),filter,"-frames:v".into(),"1".into(),"-f".into(),"rawvideo".into(),"-pix_fmt".into(),"rgb48le".into(),"pipe:1".into()],None,false)?;
+  if decoded.len()!=raw.len(){return Err(err("Decoded delivery geometry"))}
+  let mut errors=vec![];let(mut all,mut sum2)=(0f64,0f64);
+  for by in 0..9{for bx in 0..16{let mut a=[0f64;3];let mut b=[0f64;3];let mut n=0f64;
+   for y in by*h/9..(by+1)*h/9{for x in bx*w/16..(bx+1)*w/16{let i=(y*w+x)*6;n+=1.;for k in 0..3{let k2=i+k*2;let v=table[u16::from_le_bytes([raw[k2],raw[k2+1]])as usize]as f64;let z=table[u16::from_le_bytes([decoded[k2],decoded[k2+1]])as usize]as f64;a[k]+=v;b[k]+=z;sum2+=(v-z).powi(2);all+=1.;}}}
+   errors.push(linear::color_calibration::delta_e(linear::color_calibration::lab(a.map(|v|v/n)),linear::color_calibration::lab(b.map(|v|v/n))));
+  }}errors.sort_by(f64::total_cmp);rows.push(json!({"frame":f,"cells":errors.len(),"mean_de00":errors.iter().sum::<f64>()/errors.len()as f64,"p95_de00":errors[(errors.len()-1)*95/100],"max_de00":errors.last(),"linear_rgb_rmse":(sum2/all).sqrt()}));
+ }
+ engine.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest||hash(path)?!=sha||fingerprint(&p.original)?!=p.input_hash{return Err(err("Audit dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"delivery_sha256":sha,"signal":"Rec.709 limited","frames":rows,"scope":"decoded lossy file vs full-resolution committed compositor, 16x9 regional means; no physical display or universal acceptance threshold"}))
 }
 
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
