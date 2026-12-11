@@ -21,7 +21,7 @@ fn summarize(p:&Path,visual:bool)->Result<Value>{
  Ok(value)
 }
 
-fn proof_to_709(v:f32)->f32{douno_linear_render::compositor::encode709(douno_color::Transfer::Srgb.decode(v))}
+fn proof_to_709(v:f32)->f32{douno_linear_render::compositor::encode709(douno_linear_render::compositor::decode_srgb(v))}
 /// Mathematical instrument qualification with independently specified expected
 /// normalized values. This is not physical monitor calibration.
 pub(crate) fn calibrate()->Result<Value>{
