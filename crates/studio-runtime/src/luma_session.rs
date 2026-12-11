@@ -10,9 +10,10 @@ const CSS:&str=include_str!("../../../frontend/luma/studio/native-session/style.
 const STUDIO_CSS:&str=include_str!("../../../frontend/luma/studio/src/studio.css");
 const HEAD_LIMIT:usize=8192;
 const BODY_LIMIT:usize=65536;
+const CHUNK_LIMIT:usize=1024*1024;
 #[derive(Deserialize)]
 #[serde(tag="method",rename_all="snake_case",deny_unknown_fields)]
-enum Rpc{View{},Preview{request:commands::Request},PreviewImpact{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},CompositionInspect{revision:u64,document_sha256:String,frame:u64},SemanticCues{revision:u64,document_sha256:String},AgentDiscover{},AgentExecute{packet:Value},AgentNegotiate{digest:String,ids:Vec<u16>},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
+enum Rpc{View{},ImportBegin{revision:u64,document_sha256:String,request_id:String,name:String,kind:media_ingestion::Kind,size:u64,image_frames:u64},ImportFinish{request_id:String},ImportAbort{request_id:String},Deliver{revision:u64,document_sha256:String,request_id:String,mix:sequence_audio::Mix},Preview{request:commands::Request},PreviewImpact{request:commands::Request},Commit{request:commands::Request},Proof{revision:u64,document_sha256:String,frame:u64},PreviewBatch{revision:u64,document_sha256:String,start:u64,count:u32},AvBatch{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix},AvStats{},CompositionInspect{revision:u64,document_sha256:String,frame:u64},SemanticCues{revision:u64,document_sha256:String},AgentDiscover{},AgentExecute{packet:Value},AgentNegotiate{digest:String,ids:Vec<u16>},AudioAnalyze{revision:u64,document_sha256:String,start:u64,count:u32,mix:sequence_audio::Mix,voice:bool,track:Option<String>},Close{}}
 struct Http{method:String,path:String,headers:BTreeMap<String,String>,body:Vec<u8>}
 fn read_http(r:&mut impl BufRead)->Result<Http>{
  let mut head=vec![];
@@ -32,7 +33,8 @@ fn read_http(r:&mut impl BufRead)->Result<Http>{
  }
  if headers.contains_key("transfer-encoding")||headers.contains_key("expect"){return Err(err("Unsupported request framing"))}
  let len=match headers.get("content-length"){Some(v) if !v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit())=>v.parse::<usize>()?,Some(_)=>return Err(err("Invalid content length")),None=>0};
- if len>BODY_LIMIT||(method=="GET"&&len!=0)||(method=="POST"&&!headers.contains_key("content-length")){return Err(err("Body limit/framing"))}
+ let limit=if method=="POST"&&path=="/import-chunk"{CHUNK_LIMIT}else{BODY_LIMIT};
+ if len>limit||(method=="GET"&&len!=0)||(method=="POST"&&!headers.contains_key("content-length")){return Err(err("Body limit/framing"))}
  let mut body=vec![0;len];r.read_exact(&mut body)?;Ok(Http{method,path,headers,body})
 }
 fn token_ok(expected:&str,provided:Option<&String>)->bool{
@@ -78,9 +80,16 @@ fn composition_inspect(j:&Path,rev:u64,digest:&str,frame:u64)->Result<Value>{
  Ok(json!({"revision":rev,"document_sha256":digest,"frame":frame,"grid":[w,h],"analysis":detail.base,"geometry":{"lines":detail.lines,"convergence":detail.convergence},"scales":detail.scales,"hierarchy":detail.hierarchy,"atlas":detail.atlas,"scope":"native composed reference; no proxy; contrast not semantic identity"}))
 }
 fn reject_local_import(request:&commands::Request)->Result<()>{if matches!(&request.change,commands::Action::Edit{ops} if ops.iter().any(|o|matches!(o,commands::Edit::RegisterMedia{..}))){return Err(err("Register media using explicit local media-ingest CLI"))}Ok(())}
-fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache)->Result<(Vec<u8>,&'static str,bool)>{
+fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache,files:&mut studio_io::Session)->Result<(Vec<u8>,&'static str,bool)>{
  let value=match req{
- Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v["av_scheduler"]=audio.policy();v},
+ Rpc::View{}=>{let mut v=public_view(j)?;v["preview_provider"]=json!(batch.provider());v["av_scheduler"]=audio.policy();v["studio_io"]=json!({"max_upload_bytes":studio_io::MAX_FILE,"chunk_bytes":CHUNK_LIMIT,"managed_import":batch.provider()=="original","delivery":true});v},
+ Rpc::ImportBegin{revision,document_sha256,request_id,name,kind,size,image_frames}=>{
+  if batch.provider()!="original"{return Err(err("Import requires original session; rebuild proxies afterward"))}
+  files.begin(j,revision,&document_sha256,request_id,name,kind,size,image_frames)?
+ },
+ Rpc::ImportFinish{request_id}=>{let v=files.finish(j,&request_id)?;batch.clear();audio.clear();v},
+ Rpc::ImportAbort{request_id}=>files.abort(&request_id)?,
+ Rpc::Deliver{revision,document_sha256,request_id,mix}=>studio_io::deliver(j,revision,&document_sha256,&request_id,mix)?,
  Rpc::Preview{request}=>{reject_local_import(&request)?;serde_json::to_value(commands::preview(j,&request)?)?},
  Rpc::PreviewImpact{request}=>{reject_local_import(&request)?;serde_json::to_value(commands::preview_impact(j,&request)?)?},
  Rpc::Commit{request}=>{reject_local_import(&request)?;let receipt=commands::commit(j,request)?;audio.clear();serde_json::to_value(receipt)?},
@@ -99,7 +108,7 @@ fn dispatch(j:&Path,req:Rpc,batch:&mut super::luma_preview::Batch,audio:&mut sup
  let bytes=serde_json::to_vec(&value)?;if bytes.len()>4*MIB as usize{return Err(err("Response limit"))}
  Ok((bytes,"application/json",false))
 }
-fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache)->Result<bool>{
+fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_preview::Batch,audio:&mut super::luma_av::Audio,agent:&mut super::local_agent::SessionCache,files:&mut studio_io::Session)->Result<bool>{
  s.set_read_timeout(Some(Duration::from_secs(5)))?;s.set_write_timeout(Some(Duration::from_secs(5)))?;
  let h=match read_http(&mut BufReader::new(&mut *s)){Ok(h)=>h,Err(_)=>{reply(s,"400 Bad Request","text/plain",b"Invalid request")?;return Ok(false)}};
  if h.headers.get("host").map(String::as_str)!=Some(host){reply(s,"403 Forbidden","text/plain",b"Host rejected")?;return Ok(false)}
@@ -108,10 +117,16 @@ fn handle(s:&mut TcpStream,j:&Path,host:&str,token:&str,batch:&mut super::luma_p
   reply(s,"200 OK",mime,body.as_bytes())?;return Ok(false)
  }
  let origin=format!("http://{host}");
- if h.path!="/rpc"||h.headers.get("origin").map(String::as_str)!=Some(origin.as_str())||!token_ok(token,h.headers.get("x-luma-token"))||h.headers.get("content-type").map(String::as_str)!=Some("application/json"){
+ if h.headers.get("origin").map(String::as_str)!=Some(origin.as_str())||!token_ok(token,h.headers.get("x-luma-token")){
    reply(s,"403 Forbidden","text/plain",b"Session credentials rejected")?;return Ok(false)
  }
- match serde_json::from_slice::<Rpc>(&h.body).map_err(|e|->Box<dyn std::error::Error+Send+Sync>{Box::new(e)}).and_then(|req|dispatch(j,req,batch,audio,agent)){
+ if h.path=="/import-chunk"{
+  if h.headers.get("content-type").map(String::as_str)!=Some("application/octet-stream"){reply(s,"403 Forbidden","text/plain",b"Import content type rejected")?;return Ok(false)}
+  let result=(||->Result<Value>{let id=h.headers.get("x-edit-upload").ok_or("Missing upload ID")?;let offset=h.headers.get("x-edit-offset").ok_or("Missing offset")?.parse::<u64>()?;files.chunk(id,offset,&h.body)})();
+  match result{Ok(v)=>reply(s,"200 OK","application/json",&serde_json::to_vec(&v)?)?,Err(e)=>reply(s,"409 Conflict","application/json",&serde_json::to_vec(&json!({"error":e.to_string()}))?)?}return Ok(false)
+ }
+ if h.path!="/rpc"||h.headers.get("content-type").map(String::as_str)!=Some("application/json"){reply(s,"403 Forbidden","text/plain",b"RPC framing rejected")?;return Ok(false)}
+ match serde_json::from_slice::<Rpc>(&h.body).map_err(|e|->Box<dyn std::error::Error+Send+Sync>{Box::new(e)}).and_then(|req|dispatch(j,req,batch,audio,agent,files)){
  Ok((body,mime,close))=>{reply(s,"200 OK",mime,&body)?;Ok(close)},
  Err(e)=>{let mut msg=e.to_string();if msg.len()>8192{msg=msg.chars().take(2000).collect()}reply(s,"409 Conflict","application/json",&serde_json::to_vec(&json!({"error":msg}))?)?;Ok(false)}
  }
@@ -121,10 +136,10 @@ pub fn serve(listener:TcpListener,journal:&Path,token:&str)->Result<()>{serve_in
  fn serve_inner(listener:TcpListener,journal:&Path,token:&str,proxies:Option<Arc<luma_proxy::Set>>)->Result<()>{
  if token.len()!=64||!token.bytes().all(|b|b.is_ascii_hexdigit())||!listener.local_addr()?.ip().is_loopback(){return Err(err("Loopback listener and fresh 256-bit hex token required"))}
  let journal=fs::canonicalize(journal)?;commands::status(&journal)?;
- let host=listener.local_addr()?.to_string();let mut batch=super::luma_preview::Batch::with_proxies(proxies);let mut audio=super::luma_av::Audio::default();let mut agent=super::local_agent::SessionCache::default();
+ let host=listener.local_addr()?.to_string();let mut batch=super::luma_preview::Batch::with_proxies(proxies);let mut audio=super::luma_av::Audio::default();let mut agent=super::local_agent::SessionCache::default();let mut files=studio_io::Session::default();
  for incoming in listener.incoming(){
    let mut s=incoming?;if !s.peer_addr()?.ip().is_loopback(){continue}
-   if matches!(handle(&mut s,&journal,&host,token,&mut batch,&mut audio,&mut agent),Ok(true)){break}
+   if matches!(handle(&mut s,&journal,&host,token,&mut batch,&mut audio,&mut agent,&mut files),Ok(true)){break}
  }
  Ok(())
 }
