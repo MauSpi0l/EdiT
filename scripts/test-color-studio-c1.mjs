@@ -27,3 +27,7 @@ const changed=insert(original,{exposure_milli_ev:400});assert.equal(changed.node
 const revised=insert(changed,{exposure_milli_ev:600});assert.equal(revised.nodes.length,3);assert.equal(revised.nodes[0].grade.exposure_milli_ev,600);
 const a=neutralGrade(),b=neutralGrade();a.primaries.gain_ppm[0]=2000000;assert.equal(b.primaries.gain_ppm[0],1000000);
 console.log('COLOR_C2_UI_CONTRACT: source grade graph rewiring, replacement, independent LGGO state');
+
+const hue=extract('function protectedHue(hex)',"$('gradeProtectColor').oninput",'protectedHue');
+assert.equal(hue('#ff0000'),0);assert.equal(hue('#00ff00'),120);assert.equal(hue('#0000ff'),240);assert.equal(hue('#808080'),null);
+console.log('COLOR_C2_PROTECTED_HUE: primary colors and undefined neutral hue');
