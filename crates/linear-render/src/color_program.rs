@@ -1,5 +1,5 @@
 //! Declarative journal color programs. SDR graph operators are never run in
-//! absolute HDR units. The HDR variant applies only bounded linear exposure.
+//! absolute HDR units. HDR programs operate in linear Rec.2020, 1 = 10000 nits.
 use serde::{Serialize,Deserialize};
 use douno_core::Result;
 use crate::{compositor::{Key,Ease,Mask,Shape,animated},graph::{Graph,Node},looks::{ColorLayer,Look,Qualifier},pro_color::{ProGrade,Curve},tracking::MaskKey};
@@ -29,12 +29,14 @@ fn keys(k:&[KeyValue],frames:u64,lo:i32,hi:i32,scale:f32)->Result<Vec<Key>>{
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(tag="domain",rename_all="snake_case",deny_unknown_fields)]pub enum Program{
  Sdr{nodes:Vec<GradeNode>,output:usize,#[serde(default)]lut_cube:Option<String>},
- Hdr{exposure_milli_ev:i32,#[serde(default)]exposure_keys:Vec<KeyValue>,#[serde(default)]region:Option<Region>}
+ Hdr{exposure_milli_ev:i32,#[serde(default)]exposure_keys:Vec<KeyValue>,#[serde(default)]region:Option<Region>},
+ HdrAdvanced{exposure_milli_ev:i32,#[serde(default)]exposure_keys:Vec<KeyValue>,zone_milli_ev:[i32;3],saturation_ppm:u32,#[serde(default)]region:Option<Region>}
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(tag="domain",rename_all="snake_case")]pub enum Compiled{
  Sdr{graph:Graph,lut:Option<Lut3d>},
- Hdr{exposure_ev:f32,keys:Vec<Key>,mask:Option<Mask>,centers:Vec<MaskKey>}
+ Hdr{exposure_ev:f32,keys:Vec<Key>,mask:Option<Mask>,centers:Vec<MaskKey>},
+ HdrAdvanced{exposure_ev:f32,keys:Vec<Key>,zone_ev:[f32;3],saturation:f32,mask:Option<Mask>,centers:Vec<MaskKey>}
 }
 impl Program{
  pub fn compile(&self,frames:u64)->Result<Compiled>{
@@ -61,23 +63,39 @@ impl Program{
     if !(-4000..=4000).contains(exposure_milli_ev){return Err("HDR exposure bounds".into())}
     let(mask,centers)=if let Some(m)=region{let(m,k)=m.compile(frames)?;(Some(m),k)}else{(None,vec![])};
     Ok(Compiled::Hdr{exposure_ev:*exposure_milli_ev as f32/1000.,keys:keys(exposure_keys,frames,-4000,4000,1000.)?,mask,centers})
+   },
+   Self::HdrAdvanced{exposure_milli_ev,exposure_keys,zone_milli_ev,saturation_ppm,region}=>{
+    if !(-4000..=4000).contains(exposure_milli_ev)||zone_milli_ev.iter().any(|v|!(-2000..=2000).contains(v))||*saturation_ppm>2000000{return Err("HDR advanced bounds".into())}
+    let(mask,centers)=if let Some(m)=region{let(m,k)=m.compile(frames)?;(Some(m),k)}else{(None,vec![])};
+    Ok(Compiled::HdrAdvanced{exposure_ev:*exposure_milli_ev as f32/1000.,keys:keys(exposure_keys,frames,-4000,4000,1000.)?,zone_ev:zone_milli_ev.map(|v|v as f32/1000.),saturation:ppm(*saturation_ppm),mask,centers})
    }
   }
  }
 }
-pub enum Prepared<'a>{Sdr{graph:crate::graph::Prepared<'a>,lut:Option<&'a Lut3d>},Hdr{gain:f32,mask:Option<Mask>}}
+pub enum Prepared<'a>{Sdr{graph:crate::graph::Prepared<'a>,lut:Option<&'a Lut3d>},Hdr{gain:f32,mask:Option<Mask>},HdrAdvanced{exposure_ev:f32,zone_ev:[f32;3],saturation:f32,mask:Option<Mask>}}
 impl Compiled{
- pub fn is_hdr(&self)->bool{matches!(self,Self::Hdr{..})}
- pub fn valid(&self)->bool{match self{Self::Sdr{graph,lut}=>graph.validate().is_ok()&&lut.as_ref().is_none_or(|l|(2..=9).contains(&l.size)&&l.data.len()==l.size.pow(3)&&l.min.iter().zip(l.max).all(|(a,b)|a.is_finite()&&b.is_finite()&&*a<b)&&l.data.iter().flatten().all(|v|v.is_finite()&&(0.0..=1.).contains(v))),Self::Hdr{exposure_ev,keys,mask,centers}=>exposure_ev.is_finite()&&(-4.0..=4.).contains(exposure_ev)&&crate::compositor::keys_valid(keys,-4.,4.)&&mask.as_ref().is_none_or(Mask::validate)&&crate::tracking::valid(centers)&&(centers.is_empty()||mask.is_some())}}
- pub fn prepare(&self,frame:u64)->Prepared<'_>{match self{Self::Sdr{graph,lut}=>Prepared::Sdr{graph:graph.prepare(frame),lut:lut.as_ref()},Self::Hdr{exposure_ev,keys,mask,centers}=>{let mut mask=mask.clone();if let Some(m)=&mut mask{m.center=crate::tracking::center(centers,frame,m.center)}Prepared::Hdr{gain:2f32.powf(animated(keys,frame,*exposure_ev)),mask}}}}
+ pub fn is_hdr(&self)->bool{matches!(self,Self::Hdr{..}|Self::HdrAdvanced{..})}
+ pub fn valid(&self)->bool{match self{Self::Sdr{graph,lut}=>graph.validate().is_ok()&&lut.as_ref().is_none_or(|l|(2..=9).contains(&l.size)&&l.data.len()==l.size.pow(3)&&l.min.iter().zip(l.max).all(|(a,b)|a.is_finite()&&b.is_finite()&&*a<b)&&l.data.iter().flatten().all(|v|v.is_finite()&&(0.0..=1.).contains(v))),Self::Hdr{exposure_ev,keys,mask,centers}=>exposure_ev.is_finite()&&(-4.0..=4.).contains(exposure_ev)&&crate::compositor::keys_valid(keys,-4.,4.)&&mask.as_ref().is_none_or(Mask::validate)&&crate::tracking::valid(centers)&&(centers.is_empty()||mask.is_some()),Self::HdrAdvanced{exposure_ev,keys,zone_ev,saturation,mask,centers}=>exposure_ev.is_finite()&&(-4.0..=4.).contains(exposure_ev)&&crate::compositor::keys_valid(keys,-4.,4.)&&zone_ev.iter().all(|v|v.is_finite()&&(-2.0..=2.).contains(v))&&saturation.is_finite()&&(0.0..=2.).contains(saturation)&&mask.as_ref().is_none_or(Mask::validate)&&crate::tracking::valid(centers)&&(centers.is_empty()||mask.is_some())}}
+ pub fn prepare(&self,frame:u64)->Prepared<'_>{match self{Self::Sdr{graph,lut}=>Prepared::Sdr{graph:graph.prepare(frame),lut:lut.as_ref()},Self::Hdr{exposure_ev,keys,mask,centers}=>{let mut mask=mask.clone();if let Some(m)=&mut mask{m.center=crate::tracking::center(centers,frame,m.center)}Prepared::Hdr{gain:2f32.powf(animated(keys,frame,*exposure_ev)),mask}},Self::HdrAdvanced{exposure_ev,keys,zone_ev,saturation,mask,centers}=>{let mut mask=mask.clone();if let Some(m)=&mut mask{m.center=crate::tracking::center(centers,frame,m.center)}Prepared::HdrAdvanced{exposure_ev:animated(keys,frame,*exposure_ev),zone_ev:*zone_ev,saturation:*saturation,mask}}}}
 }
+// Continuous three-zone weights in absolute luminance; no display clamp.
+fn smooth(a:f32,b:f32,x:f32)->f32{let t=((x-a)/(b-a)).clamp(0.,1.);t*t*(3.-2.*t)}
+fn luminance(x:[f32;3])->f32{0.2627*x[0]+0.6780*x[1]+0.0593*x[2]}
 impl Prepared<'_>{
  pub fn apply(&self,x:[f32;3],u:f32,v:f32)->[f32;3]{match self{
   Self::Sdr{graph,lut}=>{let x=graph.apply(x,u,v);if let Some(l)=lut{l.sample(x.map(crate::compositor::encode709)).map(|x|douno_color::Transfer::Bt709.decode(x))}else{x}},
-  Self::Hdr{gain,mask}=>{let a=mask.as_ref().map_or(1.,|m|m.coverage(u,v));x.map(|v|v*(1.+a*(gain-1.)))}
+  Self::Hdr{gain,mask}=>{let a=mask.as_ref().map_or(1.,|m|m.coverage(u,v));x.map(|v|v*(1.+a*(gain-1.)))},
+  Self::HdrAdvanced{exposure_ev,zone_ev,saturation,mask}=>{
+   let a=mask.as_ref().map_or(1.,|m|m.coverage(u,v));if a==0.||(*exposure_ev==0.&&*zone_ev==[0.;3]&&*saturation==1.){return x}
+   let y=luminance(x);let nits=y.max(0.)*10000.;let low=1.-smooth(20.,100.,nits);let high=smooth(203.,1000.,nits);let mid=1.-low-high;
+   let gain=2f32.powf(*exposure_ev+low*zone_ev[0]+mid*zone_ev[1]+high*zone_ev[2]);
+   x.map(|v|{let graded=(y+(v-y)* *saturation)*gain;v+a*(graded-v)})
+  }
  }}
 }
 #[cfg(test)]mod tests{use super::*;
  #[test]fn hdr_no_clipping_and_keyframes(){let p=Program::Hdr{exposure_milli_ev:0,exposure_keys:vec![KeyValue{frame:0,value:0},KeyValue{frame:10,value:1000}],region:None}.compile(11).unwrap();assert_eq!(p.prepare(10).apply([0.8,0.4,0.2],0.5,0.5),[1.6,0.8,0.4]);assert!((p.prepare(5).apply([0.1;3],0.5,0.5)[0]-0.1*2f32.sqrt()).abs()<1e-6);}
+ #[test]fn advanced_zones_and_headroom(){let p=Program::HdrAdvanced{exposure_milli_ev:0,exposure_keys:vec![],zone_milli_ev:[1000,0,1000],saturation_ppm:1000000,region:None}.compile(10).unwrap();assert!(p.is_hdr()&&p.valid());let g=p.prepare(0);for (x,y) in [(0.001,0.002),(0.015,0.015),(0.15,0.30),(0.8,1.6)]{assert!((g.apply([x;3],0.5,0.5)[0]-y).abs()<1e-6);}}
+ #[test]fn advanced_neutral_and_saturation(){let make=|saturation_ppm|Program::HdrAdvanced{exposure_milli_ev:0,exposure_keys:vec![],zone_milli_ev:[0;3],saturation_ppm,region:None};let x=[0.4,0.2,-0.01];let p=make(1000000).compile(1).unwrap();assert_eq!(p.prepare(0).apply(x,0.,0.),x);let p=make(0).compile(1).unwrap();let g=p.prepare(0).apply(x,0.,0.);assert_eq!(g,[luminance(x);3]);assert!(make(2000001).compile(1).is_err());}
  #[test]fn cycle_rejected(){assert!(Program::Sdr{nodes:vec![GradeNode::Mix{a:1,b:0,weight_ppm:1000000}],output:1,lut_cube:None}.compile(10).is_err());}
 }
