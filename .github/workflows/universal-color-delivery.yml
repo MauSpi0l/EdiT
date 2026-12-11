@@ -1,7 +1,7 @@
 name: Universal Color Delivery R5
 on:
   push:
-    branches: ['feature/universal-color-delivery-r5', 'feature/hdr-studio-r6-audit', 'feature/native-hdr-interactive-r7', 'feature/gpu-resident-surface-r8', 'feature/async-hdr-av-r9']
+    branches: ['feature/universal-color-delivery-r5', 'feature/hdr-studio-r6-audit', 'feature/native-hdr-interactive-r7', 'feature/gpu-resident-surface-r8', 'feature/async-hdr-av-r9', 'feature/chromium-interactive-r10']
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,6 +22,17 @@ jobs:
       - run: cargo +1.85.0 test --locked -p douno-color -p douno-linear-render --lib
       - run: cargo +1.85.0 test --locked -p douno-studio --lib
       - run: cargo +1.85.0 build --locked -p douno-studio
+      - if: runner.os == 'Windows'
+        name: Build private Chromium pipe launcher beside studio
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw "MSVC not installed" }
+          $vc = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+          $cmd = 'call "' + $vc + '" && cl /nologo /EHsc /std:c++17 /O2 /W4 /utf-8 tools\chromium-pipe\main.cpp /Fo:target\debug\chromium-pipe.obj /Fe:target\debug\edit-chromium-pipe.exe'
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - if: runner.os == 'Linux'
         run: |
           command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
@@ -31,6 +42,7 @@ jobs:
           export EDIT_CHROMIUM_TEST_NO_SANDBOX=1
           python3 tools/craft-media-bridge/chromium_layers_bench.py target/debug/douno-studio "$RUNNER_TEMP/chromium-r2" "$CHROMIUM"
           python3 tools/craft-media-bridge/heterogeneous_hdr_bench.py target/debug/douno-studio "$RUNNER_TEMP/heterogeneous" "$CHROMIUM"
+          python3 tools/craft-media-bridge/chromium_interactive_bench.py target/debug/douno-studio "$RUNNER_TEMP/heterogeneous" "$CHROMIUM"
           python3 tools/craft-media-bridge/universal_delivery_bench.py target/debug/douno-studio "$RUNNER_TEMP/heterogeneous" "$CHROMIUM"
           python3 tools/craft-media-bridge/native_hdr_monitor_bench.py target/debug/douno-studio "$RUNNER_TEMP/heterogeneous" "$CHROMIUM"
           python3 tools/craft-media-bridge/professional_color_bench.py target/debug/douno-studio "$RUNNER_TEMP/pro-color"
@@ -46,6 +58,8 @@ jobs:
           python tools/craft-media-bridge/chromium_layers_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "chromium-r2") $browser
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/craft-media-bridge/heterogeneous_hdr_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "heterogeneous") $browser
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/craft-media-bridge/chromium_interactive_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "heterogeneous") $browser
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/craft-media-bridge/universal_delivery_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "heterogeneous") $browser
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -66,6 +80,7 @@ jobs:
             ${{ runner.temp }}/heterogeneous/heterogeneous-report.json
             ${{ runner.temp }}/heterogeneous/universal-delivery-report.json
             ${{ runner.temp }}/heterogeneous/native-hdr-monitor-report.json
+            ${{ runner.temp }}/heterogeneous/chromium-interactive-report.json
             ${{ runner.temp }}/pro-color/universal-color-delivery-report.json
             ${{ runner.temp }}/pro-color/color-browser-report.json
             ${{ runner.temp }}/pro-color/color-studio.png
@@ -103,10 +118,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & target\native-hdr\edit-hdr-presenter.exe --resident-self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cmd = 'call "' + $vc + '" && cl /nologo /EHsc /std:c++17 /O2 /W4 /utf-8 tools\chromium-pipe\main.cpp /Fo:target\native-hdr\chromium-pipe.obj /Fe:target\native-hdr\edit-chromium-pipe.exe'
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: native-hdr-presenter-windows-x64
-          path: target/native-hdr/edit-hdr-presenter.exe
+          path: |
+            target/native-hdr/edit-hdr-presenter.exe
+            target/native-hdr/edit-chromium-pipe.exe
 
   full-workspace:
     uses: ./.github/workflows/professional-ci.yml
