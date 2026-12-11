@@ -49,6 +49,17 @@ impl Audio{
   }
   Ok((pcm,micros(timer)))
  }
+ /// PCM only for the native HDR monitor; no legacy RGB8 compositor invocation.
+ pub(crate) fn hdr_pcm(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32,mut mix:sequence_audio::Mix)->Result<Vec<u8>>{
+  if !(1..=8).contains(&count)||mix.expected_revision.is_some_and(|v|v!=rev)||mix.expected_document_sha256.as_ref().is_some_and(|v|v!=digest){return Err(err("Invalid HDR A/V request"))}
+  mix.expected_revision=Some(rev);mix.expected_document_sha256=Some(digest.into());
+  let journal=fs::canonicalize(j)?;let identity=key(&(&journal,&mix))?;
+  let(total,doc)=luma_preview::verified_state(&journal,rev,digest)?;let clock=timebase::Clock::new(doc.sequence.profile.fps)?;
+  let end=start.checked_add(count as u64).ok_or("HDR audio range overflow")?;if end>total{return Err(err("HDR audio outside sequence"))}
+  let plan=self.plan();let(pcm,_)=self.pcm(&journal,&identity,start,end,total,&mix,&plan,clock)?;
+  if pcm.len()!=clock.bytes(start,end)?||luma_preview::verified(&journal,rev,digest)?!=total{return Err(err("HDR PCM identity mismatch"))}
+  Ok(pcm)
+ }
  fn run(&mut self,j:&Path,batch:&mut luma_preview::Batch,rev:u64,digest:&str,start:u64,count:u32,mut mix:sequence_audio::Mix)->Result<(Vec<u8>,bool,timebase::Clock)>{
   if !(1..=8).contains(&count){return Err(err("A/V batch requires 1–8 frames"))}
   if mix.expected_revision.is_some_and(|v|v!=rev)||mix.expected_document_sha256.as_ref().is_some_and(|v|v!=digest){return Err(err("Stale A/V mix profile"))}
