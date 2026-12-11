@@ -26,7 +26,7 @@ impl Recipe{
   let c=(color+self.color).clamp(-100,100);
   let s=(softness+self.softness).clamp(-100,100);
   let tint=w*850;
-  VisualGrade{contrast_ppm:(1000000+d*4500)as u32,saturation_ppm:(1000000+c*10000)as u32,
+  VisualGrade{contrast_ppm:(1000000+d*4500+(-s).max(0)*1500)as u32,saturation_ppm:(1000000+c*10000)as u32,
    shoulder_ppm:(s.max(0)*7000)as u32,black_lift_ppm:(s.max(0)*350)as u32,
    tint_ppm:[[-tint/3,0,tint/3],[tint/2,0,-tint/2],[tint,0,-tint]],
    warm_protection_ppm:self.preserve_warm_ppm,protected_colors:self.palette.clone(),
