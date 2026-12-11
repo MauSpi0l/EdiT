@@ -43,16 +43,18 @@ static UINT32 required_profile(bool hevc,bool ten,UINT32 profile){
 }
 
 struct Request{unsigned ordinal;bool seek;LONGLONG pts;};
-struct Plan{unsigned signal=0,full=0;std::vector<Request> frames;std::wstring reference;};
+struct Plan{unsigned signal=0,full=0;std::vector<Request> frames;std::wstring reference;bool indexed=false;};
 static Plan read_plan(const wchar_t* path){
  std::ifstream f{std::filesystem::path(path)};std::string magic;
  Plan p;unsigned n=0;
  unsigned qualify=0;
- require(bool(f>>magic>>p.signal>>p.full>>n>>qualify)&&magic=="R12P2"&&p.signal<=2&&p.full<=1&&n>=1&&n<=600&&qualify<=1,"invalid session plan");
+ require(bool(f>>magic>>p.signal>>p.full>>n>>qualify)&&(magic=="R12P2"||magic=="R13I1")&&p.signal<=2&&p.full<=1&&n>=1&&qualify<=1,"invalid session plan");
+ p.indexed=magic=="R13I1";require(n<=(p.indexed?216000u:600u)&&(!p.indexed||qualify==0),"session plan budget");
  if(qualify){require(n<=8,"reference frame budget");p.reference=std::wstring(path)+L".yuv";}
  for(unsigned i=0;i<n;i++){unsigned ordinal=0,seek=0;LONGLONG pts=0;
   require(bool(f>>ordinal>>seek>>pts)&&seek<=1&&pts>=0&&ordinal<216000,"invalid frame request");
-  require(i==0?(seek==0&&ordinal==0):(seek!=0||ordinal==p.frames.back().ordinal+1),"noncontiguous session plan");
+  if(p.indexed){require(ordinal==i&&(i==0?seek==1:pts>p.frames.back().pts&&pts-p.frames.back().pts>2),"invalid independent timeline index");}
+  else require(i==0?(seek==0&&ordinal==0):(seek!=0||ordinal==p.frames.back().ordinal+1),"noncontiguous session plan");
   p.frames.push_back({ordinal,seek!=0,pts});
  }
  std::string extra;require(!(f>>extra),"extra session commands");return p;
