@@ -744,7 +744,7 @@ function spatialRemember(){const h=spatialSession.history;h.push(spatialSession.
 function spatialPoint(e){const c=$('spatialCanvas'),b=c.getBoundingClientRect();return [Math.max(0,Math.min(c.width-1,Math.floor((e.clientX-b.left)*c.width/b.width))),Math.max(0,Math.min(c.height-1,Math.floor((e.clientY-b.top)*c.height/b.height)))]}
 function spatialPaint(x,y,value){const s=spatialSession,r=Number($('spatialRadius').value);for(let j=Math.max(0,y-r);j<=Math.min(s.h-1,y+r);j++)for(let i=Math.max(0,x-r);i<=Math.min(s.w-1,x+r);i++)if((i-x)**2+(j-y)**2<=r*r)s.trimap[j*s.w+i]=value}
 $('spatialCanvas').onpointerdown=e=>{
- if(!spatialBound()||busy||playing||e.button!==0)return;const [x,y]=spatialPoint(e),tool=$('spatialTool').value;
+ if(!spatialBound()||busy||playing||e.button!==0)return;const [x,y]=spatialPoint(e),tool=$('spatialTool').value;spatialSession.point=[Math.round((x+.5)/spatialSession.w*1e6),Math.round((y+.5)/spatialSession.h*1e6)];
  try{if(tool==='connected'){const t=connectedRegion(spatialSession.rgb,spatialSession.w,spatialSession.h,x,y,Number($('spatialTolerance').value));spatialRemember();spatialSession.trimap=t;spatialInvalidate();drawSpatial();return}
  spatialRemember();spatialInvalidate();spatialStroke={pointer:e.pointerId,x,y,value:Number(tool)};$('spatialCanvas').setPointerCapture(e.pointerId);spatialPaint(x,y,spatialStroke.value);drawSpatial();e.preventDefault()}catch(err){say(err.message)}
 };
@@ -891,5 +891,12 @@ $('hdrGradePreview').onclick=()=>work(async()=>{
  say('Prueba HDR lista; confirma para guardar')
 });
 
+$('semanticClass').onchange=()=>{if(spatialBound())spatialInvalidate();else invalidate()};
+$('semanticSelect').onclick=()=>work(async()=>{
+ if(!spatialBound())throw Error('Carga el fotograma original');if($('spatialSpan').value==='track')throw Error('Proveedor estático: elige fotograma o mantenimiento explícito');
+ const s=spatialSession;invalidate();spatialCandidate=null;const epoch=formEpoch,v=await rpc({method:'semantic_select',revision:s.rev,document_sha256:s.digest,id:s.id,local:s.local,class:$('semanticClass').value,point:s.point||[500000,500000],hold:$('spatialSpan').value==='hold',invert:$('spatialInvert').checked});
+ if(epoch!==formEpoch||!spatialBound()||s!==spatialSession||v.id!==s.id||v.source_sha256!==s.source||v.revision!==s.rev||v.document_sha256!==s.digest||v.frame_local!==s.local)throw Error('Máscara semántica obsoleta');
+ acceptSpatial(v.selection,'Objetivo solicitado: '+v.requested_class+' · '+v.scope)
+});
 $('close').onclick=()=>work(async()=>{await rpc({method:'close'});closed=true;say('Sesión cerrada');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)});
 if(!/^[0-9a-f]{64}$/i.test(token)){say('Abre el enlace de sesión impreso por el motor Rust.');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)}else work(refresh);
