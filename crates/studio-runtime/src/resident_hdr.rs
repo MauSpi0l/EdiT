@@ -18,10 +18,10 @@ fn response(input:&mut impl Read,tag:&[u8;4],frame:Option<u64>)->Result<()>{
 struct Pipe{out:ChildStdin,input:ChildStdout,frame:u64,raw:Vec<u8>,uploads:u64,layers:u64,uniform:u64}
 impl Pipe{
  fn packet(&mut self,tag:&[u8;4],data:&[u8])->Result<()>{self.out.write_all(&header(tag,self.frame,data.len())?)?;self.out.write_all(data)?;Ok(())}
- fn prepare(&mut self,e:&mut linear::Engine<'_>,frame:u64,slot:u32,cfg:&linear::hdr_delivery::Settings,cancel:&AtomicBool)->Result<Value>{
+ fn prepare(&mut self,e:&mut linear::Engine<'_>,frame:u64,slot:u32,cfg:&linear::hdr_delivery::Settings,cancel:&AtomicBool,bands:Option<(&[(usize,&[u8])],&linear::hdr_pipeline::BrowserTransform)>)->Result<Value>{
   let t=Instant::now();self.frame=frame;self.uploads=0;self.layers=0;self.uniform=0;
   let mut p=[0;12];p[..4].copy_from_slice(&slot.to_le_bytes());p[4..8].copy_from_slice(&(cfg.knee_nits as f32).to_le_bytes());p[8..].copy_from_slice(&(cfg.peak_nits as f32).to_le_bytes());
-  self.packet(b"GBEG",&p)?;e.hdr_surface(frame,self,&||cancel.load(Ordering::Acquire))?;
+  self.packet(b"GBEG",&p)?;if let Some((bands,transform))=bands{e.hdr_surface_bands(frame,bands,transform,self,&||cancel.load(Ordering::Acquire))?}else{e.hdr_surface(frame,self,&||cancel.load(Ordering::Acquire))?}
   self.packet(b"GEND",&[])?;self.out.flush()?;response(&mut self.input,b"RDY8",Some(frame))?;
   Ok(json!({"frame":frame,"slot":slot,"source_tile_upload_bytes":self.uploads,"layer_dispatches":self.layers,"uniform_tile_layers":self.uniform,"compositor_gpu_readback_bytes":0,"packed_frame_pipe_bytes":0,"decoder_opens":e.opens,"prepare_ms":t.elapsed().as_millis(),"scope":"GPU texture ready, not physical presentation"}))
  }
@@ -46,7 +46,7 @@ impl HdrSurfaceSink for Pipe{
 enum Work{Render{frame:u64,slot:u32,reply:mpsc::SyncSender<Result<Value>>},Show{frame:u64,slot:u32,reply:mpsc::SyncSender<Result<Value>>}}
 pub(crate) struct Session{child:Child,tx:Option<mpsc::SyncSender<Work>>,thread:Option<std::thread::JoinHandle<()>>,cancel:Arc<AtomicBool>,lru:VecDeque<(u64,u32)>,capacity:usize,frame_bytes:usize}
 impl Session{
- pub(crate) fn new(exe:&Path,j:&Path,rev:u64,digest:&str,w:usize,h:usize)->Result<Self>{
+ pub(crate) fn new(exe:&Path,j:&Path,rev:u64,digest:&str,w:usize,h:usize,scene:Option<chromium_layers::Configured>)->Result<Self>{
   let capacity=slots(w,h);if capacity==0||w>3840||h>2160{return Err(err("GPU resident surface outside budget"))}
   let mut cmd=Command::new(exe);cmd.arg(w.to_string()).arg(h.to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
   #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
@@ -59,9 +59,20 @@ impl Session{
    let(t,style)=match prepared{Ok(v)=>v,Err(e)=>{let _=ready.send(Err(e));return}};
    let mut engine=match linear::Engine::new_hdr_monitor(&t,&style,linear::budget_default(),&cfg){Ok(e)=>e,Err(e)=>{let _=ready.send(Err(e));return}};
    if engine.width as usize!=w||engine.height as usize!=h{let _=ready.send(Err(err("Resident monitor geometry changed")));return}
+   let mut browser=match scene.as_ref().map(chromium_layers::DeliveryWindows::interactive).transpose(){Ok(v)=>v,Err(e)=>{let _=ready.send(Err(e));return}};
+   let transform=match linear::hdr_pipeline::BrowserTransform::new(cfg.white_nits){Ok(v)=>v,Err(e)=>{let _=ready.send(Err(e));return}};
+   let runner=Runner{cancel:stop.clone()};
    if ready.send(Ok(())).is_err(){return}
    while !stop.load(Ordering::Acquire){let Ok(work)=rx.recv()else{break};let(reply,result)=match work{
-    Work::Render{frame,slot,reply}=>(reply,pipe.prepare(&mut engine,frame,slot,&cfg,&stop)),
+    Work::Render{frame,slot,reply}=>(reply,(||->Result<Value>{
+     if let (Some(browser),Some(scene))=(&mut browser,&scene){
+      let t=Instant::now();let raw=browser.frame(frame,&runner)?;
+      let bands:Vec<_>=scene.anchors.iter().map(|(anchor,index)|(*anchor,raw[*index].as_slice())).collect();
+      let capture_ms=t.elapsed().as_millis();
+      let mut v=pipe.prepare(&mut engine,frame,slot,&cfg,&stop,Some((&bands,&transform)))?;
+      v["chromium"]=browser.receipt();v["chromium"]["scene_sha256"]=json!(scene.scene_sha);v["chromium"]["capture_ms"]=json!(capture_ms);Ok(v)
+     }else{pipe.prepare(&mut engine,frame,slot,&cfg,&stop,None)}
+    })()),
     Work::Show{frame,slot,reply}=>(reply,pipe.show(frame,slot))
    };let ok=result.is_ok();if reply.send(result).is_err()||!ok{break}}
   });
