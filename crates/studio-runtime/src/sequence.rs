@@ -27,7 +27,7 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     let seq=&doc.sequence;
     seq.validate()?;
     let clock=timebase::Clock::new(seq.profile.fps)?;clock.check_duration(seq.frames.try_into()?)?;
-    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"|"temporal_mask_v1"|"projective_placement_v1"))||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
+    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"|"color_program_v1"|"temporal_mask_v1"|"projective_placement_v1"))||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
         return Err(err("Unsupported sequence-local effect; no style is silently dropped"));
     }
     let frames=seq.frames as u64;
@@ -67,11 +67,11 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                         style.layers.insert(next,Layer{zoom,position,..Default::default()});
                     }
                     if !i.effects.is_empty(){
-                        if i.effects.len()>2{return Err(err("Only one mask and one motion effect per clip supported"))}
+                        if i.effects.len()>3{return Err(err("Only one mask, motion and grade per clip supported"))}
                         let mut domains=std::collections::BTreeSet::new();
                         for fx_id in &i.effects{
                         let fx=doc.effects.get(fx_id).ok_or("Missing clip effect")?;
-                        if !domains.insert(if fx.domain=="motion_color_v1"{"motion"}else{"mask"}){return Err(err("Duplicate effect family"))}
+                        if !domains.insert(if fx.domain=="motion_color_v1"{"motion"}else if fx.domain=="color_program_v1"{"color"}else{"mask"}){return Err(err("Duplicate effect family"))}
                         if fx.owner!=i.id||fx.digest!=key(&fx.parameters)?{return Err(err("Mask effect integrity mismatch"))}
                         let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;
                         match op{
@@ -85,6 +85,11 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
                          commands::Edit::SetTemporalMask{id:owner,source_sha256,source_start,mask,..} if fx.domain=="temporal_mask_v1"=>{
                           if owner!=i.id||source_sha256!=*id||source_start!=i.source_range.start.ticks||!mask.valid()||mask.frames.len() as u64!=n{return Err(err("Temporal mask timing mismatch"))}
                           style.layers.entry(next).or_default().temporal_mask=Some(mask);
+                         },
+                         commands::Edit::SetColorProgram{id:owner,source_sha256,program} if fx.domain=="color_program_v1"=>{
+                          if owner!=i.id||source_sha256!=*id{return Err(err("Grade source mismatch"))}
+                          let compiled=program.compile(n)?;if compiled.is_hdr()!=hdr.is_some(){return Err(err("Grade domain differs from requested working space"))}
+                          style.layers.entry(next).or_default().color_program=Some(compiled);
                          },
                          commands::Edit::SetMotion{id:owner,source_sha256,motion} if fx.domain=="motion_color_v1"=>{
                           if owner!=i.id||source_sha256!=*id{return Err(err("Motion source mismatch"))}
