@@ -196,3 +196,4 @@ pub mod auto_color;
 pub mod creative_color;
 pub mod spatial_color;
 pub mod color_calibration;
+pub mod color_intelligence;
