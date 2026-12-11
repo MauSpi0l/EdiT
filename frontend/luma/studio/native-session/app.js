@@ -947,5 +947,14 @@ $('temporalRun').onclick=()=>work(()=>runIntelligence(true));
 $('temporalCount').oninput=invalidate;
 $('deliveryColorAudit').onclick=()=>work(async()=>{const d=lastColorDelivery;if(!d||d.revision!==state.status.revision||d.document_sha256!==state.status.document_sha256)throw Error('Exporta la revisión vigente antes de auditar');$('deliveryColorReport').textContent='Comparando archivo decodificado con render comprometido…';const a=await rpc({method:'color_audit_delivery',...d});if(a.delivery_sha256!==d.sha256||a.document_sha256!==d.document_sha256)throw Error('Auditoría obsoleta');$('deliveryColorReport').textContent=JSON.stringify(a,null,2)});
 
+$('spatialPropagate').onclick=()=>work(async()=>{
+ if(!spatialBound()||!spatialCandidate)throw Error('Revisa una máscara primero');
+ const s=spatialSession,sel=spatialCandidate.selection,count=integer('spatialCount');
+ if(sel.hold||sel.start_frame!==s.local||sel.masks.length!==1||count<3||count>12||s.local+count>colorItem().end-colorItem().start)throw Error('Usa una máscara de un fotograma y una ventana válida');
+ if(!confirm('¿Seguir esta máscara revisada? Se detendrá si pierde evidencia.'))return;
+ invalidate();const epoch=formEpoch,v=await rpc({method:'spatial_propagate',revision:s.rev,document_sha256:s.digest,id:s.id,local:s.local,count,seed_sha256:s.seed,mask:sel.masks[0],invert:sel.invert});
+ if(epoch!==formEpoch||s!==spatialSession||!spatialBound()||v.id!==s.id||v.source_sha256!==s.source||v.revision!==s.rev||v.document_sha256!==s.digest||v.seed_sha256!==s.seed)throw Error('Seguimiento obsoleto');
+ const p=v.proposal;acceptSpatial(p.selection,'Alfa revisado conservado · '+p.selection.masks.length+'/'+p.requested+' cuadros válidos · '+(p.stopped_at===null?'ventana completada':'detenido en '+p.stopped_at)+'\n'+v.scope)
+});
 $('close').onclick=()=>work(async()=>{await rpc({method:'close'});closed=true;say('Sesión cerrada');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)});
 if(!/^[0-9a-f]{64}$/i.test(token)){say('Abre el enlace de sesión impreso por el motor Rust.');document.querySelectorAll('button,input,select').forEach(x=>x.disabled=true)}else work(refresh);
