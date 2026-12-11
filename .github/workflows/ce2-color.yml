@@ -21,9 +21,9 @@ jobs:
       - name: CE2 compositor tests
         run: cargo test --locked -p douno-linear-render --lib scene_program
       - name: Constrained color solver
-        run: cargo test --locked -p douno-linear-render --lib color_constraints
+        run: cargo test --locked -p douno-linear-render --lib color_constraints -- --nocapture
       - name: Interactive preview cache tests
-        run: cargo test --locked -p douno-linear-render --lib interactive_color
+        run: cargo test --locked -p douno-linear-render --lib interactive_color -- --nocapture
       - name: Native camera raster tests
         run: cargo test --locked -p douno-linear-render --lib camera_raster
       - name: Explicit camera Log admission tests

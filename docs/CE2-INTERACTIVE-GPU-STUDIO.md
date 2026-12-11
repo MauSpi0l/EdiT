@@ -8,3 +8,7 @@
 - Reuses existing forward/backward consensus tracking on bounded composed SDR preview (up to 61 consecutive frames); keys protect moving rectangle. Stop on ambiguity, no correction outside tracked interval. No semantic tracking claim; no HDR tracking or nonrigid mask.
 ## Measurement limits
 CPU retained bytes are an estimate of cached buffers, not process RSS or VRAM. GPU driver physical validation requires local hardware, no WARP/llvmpipe substitution. No editor comparative physical numbers are claimed. Adaptive resolution only affects advisory preview. SIMD explicit vector kernels, adaptive LUTs, full arbitrary-node fusion and full graph-prefix invalidation remain open.
+
+## Local benchmarks
+`cargo test --release --locked -p douno-linear-render --lib interactive_cache_cpu_bench -- --nocapture` reports 30 paired cold synthetic canvas, warm and exact duplicate timings. This is not a full video benchmark.
+`cargo test --release --locked -p douno-linear-render --features gpu ce2_interactive_physical -- --ignored --nocapture` requires an integrated/discrete GPU, 60 measured samples after 5 warmups, matching RGB8 parity and GPU dispatch receipts. Logs include adapter and driver. No physical monitor measurement, real timeline FPS or commercial-editor comparison implied. WARP resident test is explicitly triggered on the feature branch. FFmpeg-dependent acceptance is distinct from the math gate.

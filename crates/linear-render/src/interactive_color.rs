@@ -35,3 +35,19 @@ impl Cache{
  }
 }
 #[cfg(test)]mod tests{use super::*;use crate::compositor::Pixel;#[test]fn exact_reuse_and_invalidation(){let mut c=Canvas::new(16,8).unwrap();c.pixels.fill(Pixel::from_straight([0.2,0.4,1.2],1.));let k=Key{revision:1,document:"a".into(),frame:0,side:192,source_contract:"native".into()};let mut cache=Cache::default();cache.install(k.clone(),c).unwrap();let p=SceneProgram::default();let a=cache.render(&k,&p,false).unwrap();assert_eq!(a.before,a.after);assert_eq!(a.outside,[0,0,128]);let b=cache.render(&k,&p,false).unwrap();assert!(b.result_hit);assert_eq!(a.after,b.after);let mut stale=k;stale.revision=2;assert!(cache.render(&stale,&p,false).is_err());}}
+
+#[cfg(test)]mod latency_bench{
+ use super::*;
+ use crate::compositor::Pixel;
+ use douno_color::authority::scene::primary::{Control,Influence,Primary,PrimaryStack};
+ fn fixture()->(Key,Canvas){let mut c=Canvas::new(384,216).unwrap();for(i,p)in c.pixels.iter_mut().enumerate(){let x=i as f32/(384.*216.);*p=Pixel::from_straight([x*0.7,0.18,x*0.5],1.);}let k=Key{revision:0,document:"synthetic".into(),frame:0,side:384,source_contract:"synthetic".into()};(k,c)}
+ fn program(i:usize)->SceneProgram{SceneProgram{primaries:PrimaryStack{controls:vec![Control{influence:Influence::All,strength:1.,operations:vec![Primary::Wheel{ev:(i as f32+1.)*0.002,tint:[0.015,0.,-0.015]}]}]},..Default::default()}}
+ fn stats(mut a:Vec<f64>)->serde_json::Value{a.sort_by(f64::total_cmp);serde_json::json!({"n":a.len(),"p50_ms":a[a.len()/2],"p99_ms":a[((a.len()as f64*0.99).ceil()as usize).min(a.len())-1]})}
+ #[test]fn interactive_cache_cpu_bench(){let(k,c)=fixture();let mut cache=Cache::default();cache.install(k.clone(),c).unwrap();let mut cold=vec![];let mut hot=vec![];let mut duplicate=vec![];let mut bytes=0;for i in 0..35{let p=program(i);let t=std::time::Instant::now();let a=cache.render(&k,&p,false).unwrap();let x=t.elapsed().as_secs_f64()*1000.;let t=std::time::Instant::now();let b=cache.render(&k,&p,false).unwrap();let y=t.elapsed().as_secs_f64()*1000.;assert_eq!(a.after,b.after);assert!(b.result_hit);let t=std::time::Instant::now();let(k2,c2)=fixture();let mut other=Cache::default();other.install(k2.clone(),c2).unwrap();let q=other.render(&k2,&p,false).unwrap();let z=t.elapsed().as_secs_f64()*1000.;assert_eq!(a.after,q.after);if i>=5{hot.push(x);duplicate.push(y);cold.push(z);}bytes=a.retained_bytes;}
+ println!("CE2_INTERACTIVE_CPU_BENCH {}",serde_json::json!({"warm":stats(hot),"duplicate":stats(duplicate),"cold_synthetic_canvas":stats(cold),"retained_cpu_bytes_estimate":bytes,"resolution":[384,216],"scope":"synthetic CPU viewport only; not full video decode or hardware display"}));}
+ #[cfg(feature="gpu")]
+ #[test]
+ #[ignore="requires physical integrated/discrete GPU; no software adapter substitution"]
+ fn ce2_interactive_physical(){let(k,c)=fixture();let mut cache=Cache::default();cache.install(k.clone(),c).unwrap();let backend=Backend::new(Provider::Gpu,384*216).unwrap();let adapter=backend.physical_adapter().expect("physical adapter required");cache.backend=Some(backend);let mut cpu=vec![];let mut gpu=vec![];let mut max_code=0u8;for i in 0..65{let p=program(i);let t=std::time::Instant::now();let a=cache.render(&k,&p,false).unwrap();let ct=t.elapsed().as_secs_f64()*1000.;let t=std::time::Instant::now();let b=cache.render(&k,&p,true).unwrap();let gt=t.elapsed().as_secs_f64()*1000.;assert!(b.dispatches>0);for (x,y)in a.after.iter().zip(&b.after){max_code=max_code.max(x.abs_diff(*y));}assert!(max_code<=1);if i>=5{cpu.push(ct);gpu.push(gt);}}
+ println!("CE2_INTERACTIVE_PHYSICAL {}",serde_json::json!({"adapter":adapter,"cpu":stats(cpu),"gpu_including_readback":stats(gpu),"max_rgb8_code_error":max_code,"scope":"physical adapter, cached synthetic viewport, no monitor or full timeline measurement"}));}
+}
