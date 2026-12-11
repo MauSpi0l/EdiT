@@ -4,6 +4,9 @@ on:
     branches: [main]
     paths:
       - 'tools/native-media-ingest/**'
+      - 'tools/native-hdr-presenter/**'
+      - 'crates/linear-render/examples/native_ingest_r12.rs'
+      - 'crates/media-io/src/craft_channel.rs'
       - 'docs/NATIVE-MEDIA-INGESTION-R12.md'
       - '.github/workflows/native-media-ingestion-r12.yml'
   workflow_dispatch:
@@ -26,12 +29,26 @@ jobs:
           if (!$vs) { throw "MSVC not installed" }
           $vc = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
           New-Item -ItemType Directory -Force target\native-ingest | Out-Null
-          $cmd = 'call "' + $vc + '" && cl /nologo /EHsc /std:c++17 /O2 /W4 /utf-8 tools\native-media-ingest\main.cpp /Fo:target\native-ingest\ingest.obj /Fe:target\native-ingest\edit-native-ingest.exe /link d3d11.lib dxgi.lib mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib'
+          $cmd = 'call "' + $vc + '" && cl /nologo /EHsc /std:c++17 /O2 /W4 /utf-8 tools\native-media-ingest\main.cpp /Fo:target\native-ingest\ingest.obj /Fe:target\native-ingest\edit-native-ingest.exe /link d3d11.lib dxgi.lib mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib d3dcompiler.lib'
           cmd.exe /d /c $cmd
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & target\native-ingest\edit-native-ingest.exe --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & target\native-ingest\edit-native-ingest.exe --shader-self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: native-ingest-windows-x64
           path: target/native-ingest/edit-native-ingest.exe
+  native-ingest-contract:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --example native_ingest_r12
+      - run: cargo +1.85.0 build --locked -p douno-linear-render --example native_ingest_r12
