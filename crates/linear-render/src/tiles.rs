@@ -99,14 +99,21 @@ pub trait HdrSurfaceSink{
  fn layer(&mut self,pixels:&[crate::compositor::Pixel])->Result<()>;
  fn end_tile(&mut self)->Result<()>;
 }
-pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,hlg:&[bool],workspace:&mut HdrWorkspace,sink:&mut dyn HdrSurfaceSink,cancel:&dyn Fn()->bool)->Result<()>{
- if hlg.len()!=inputs.len(){return Err("HDR source identity mismatch".into())}
+pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style:&Style,frame:u64,cfg:&crate::hdr_delivery::Settings,bands:&[HdrBand<'_>],transform:Option<&crate::hdr_pipeline::BrowserTransform>,hlg:&[bool],workspace:&mut HdrWorkspace,sink:&mut dyn HdrSurfaceSink,cancel:&dyn Fn()->bool)->Result<()>{
+ if hlg.len()!=inputs.len()||bands.iter().any(|b|b.position>inputs.len()||b.rgba.len()!=w*h*4)||bands.windows(2).any(|b|b[0].position>b[1].position)||!bands.is_empty()&&transform.is_none(){return Err("HDR source/band identity mismatch".into())}
  let source=&mut workspace.canvas;let motion=style.motion.prepare(frame);
  for r in regions(w,h,t,0){
   if cancel(){return Err("HDR surface cancelled".into())}
   sink.begin_tile(r)?;
-  for (pos,i) in inputs.iter().enumerate(){
+  let mut bi=0;
+  for pos in 0..=inputs.len(){
    if cancel(){return Err("HDR surface cancelled".into())}
+   while bi<bands.len()&&bands[bi].position==pos{
+    let band=&bands[bi];let tr=transform.unwrap();source.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
+    for y in 0..r.h{for x in 0..r.w{let i=((r.y+y)*w+r.x+x)*4;source.pixels[y*r.tw+x]=tr.pixel(&band.rgba[i..i+4]);}}
+    if source.pixels.iter().any(|p|p.a>0.){sink.layer(&source.pixels)?;}bi+=1;
+   }
+   let Some(i)=inputs.get(pos)else{continue};
    source.reset_region(w,h,r.ox,r.oy,r.tw,r.th);source.pixels.fill(Default::default());
    if hlg[pos]{source.layer_group_transform(image(i),i.layer,i.local_frame,i.group,crate::hdr_pipeline::hlg_display)}else{source.layer_group(image(i),i.layer,i.local_frame,i.group)}
    if source.pixels.iter().any(|p|p.a>0.){sink.layer(&source.pixels)?;}
@@ -133,7 +140,7 @@ pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],sty
   let raw=vec![255u8;w*h*8];let tab=crate::hdr_pipeline::tables(&cfg).0;let layer=Layer{opacity:0.5,..Default::default()};
   let input=Input{image:Image{raw:&raw,width:w,height:h,transfer:&tab},layer:&layer,local_frame:0,group:&[]};
   let mut ws=HdrWorkspace::new(w,h,t,false).unwrap();let mut reference=Reference{w,out:vec![0;w*h*4],r:None,p:vec![]};let mut packed=vec![];
-  stream_hdr_surface(w,h,t,&[input],&style,18,&cfg,&[false],&mut ws,&mut reference,&||false).unwrap();
+  stream_hdr_surface(w,h,t,&[input],&style,18,&cfg,&[],None,&[false],&mut ws,&mut reference,&||false).unwrap();
   let input=Input{image:Image{raw:&raw,width:w,height:h,transfer:&tab},layer:&layer,local_frame:0,group:&[]};
   render_hdr_bands(w,h,t,&[input],&style,18,&cfg,false,false,true,&[],None,&[false],&mut Backend::cpu(),&mut ws,&mut packed,&||false).unwrap();
   assert_eq!(reference.out,packed);
