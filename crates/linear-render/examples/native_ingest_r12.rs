@@ -6,6 +6,7 @@ use douno_color::authority::{Signal,Matrix,Range,Layout,Alpha,Intent,Chroma,Rout
 use douno_color::craft_full::ColorSpace;
 use serde_json::{Value,json};
 use std::{path::{Path,PathBuf},io::Write,process::Command};
+#[path="r13/client.rs"] mod unified_client;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]struct Request{ordinal:usize,seek:bool,pts:i64}
 fn ticks(i:&Index,p:i64)->Result<i64>{
  let n=i128::from(p)*i128::from(i.num)*10_000_000;
@@ -140,8 +141,8 @@ fn main()->Result<()>{
  let helper=Path::new(&args[0]);let source=Path::new(&args[1]).canonicalize()?;
  let sha=args[2].to_str().ok_or("invalid SHA")?;let plan_path=Path::new(&args[3]);
  if sha.len()!=64||!sha.bytes().all(|c|c.is_ascii_hexdigit()){return Err("invalid source hash".into())}
- let mut reference=false;let mut seek=true;let mut adaptive=false;let mut targets=Vec::new();
- for arg in &args[4..]{let v=arg.to_str().ok_or("invalid target")?;match v{"--reference"=>reference=true,"--sequential"=>seek=false,"--adaptive"=>adaptive=true,_=>targets.push(v.parse::<usize>()?)}}
+ let mut reference=false;let mut seek=true;let mut adaptive=false;let mut unified=false;let mut show=false;let mut targets=Vec::new();
+ for arg in &args[4..]{let v=arg.to_str().ok_or("invalid target")?;match v{"--reference"=>reference=true,"--sequential"=>seek=false,"--adaptive"=>adaptive=true,"--unified"=>unified=true,"--show"=>show=true,_=>targets.push(v.parse::<usize>()?)}}
 
  let cancel=||false;
  let lease=VerifiedMediaLease::open(&source,sha,&cancel)?;
@@ -156,6 +157,14 @@ fn main()->Result<()>{
  // no silent substitution of a nearby frame or FFmpeg fallback.
  let w=t["width"].as_u64().ok_or("source width")?;let h=t["height"].as_u64().ok_or("source height")?;
  if !valid_geometry(w,h){return Err("native geometry outside budget".into())}
+ if show&&!unified{return Err("--show requires --unified".into())}
+ if unified{
+  if reference||adaptive||!cfg!(windows){return Err("unified mode requires Windows, strict native plan and no CPU reference".into())}
+  let helper=helper.canonicalize()?;
+  let receipt=unified_client::run(&helper,&source,plan_path,&requests,mode,full,s.bits,w,h,show,&cancel)?;
+  lease.verify(&cancel)?;
+  println!("{}",serde_json::to_string_pretty(&json!({"source_sha256":sha,"lease_protected":true,"color_authority":s,"receipt":receipt}))?);return Ok(())
+ }
  let mut attempts=Vec::new();
  if !cfg!(windows){
   if !adaptive||reference{return Err("Windows native provider unavailable".into())}
