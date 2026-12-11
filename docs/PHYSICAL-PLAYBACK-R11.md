@@ -1,0 +1,40 @@
+# R11 — Physical playback evidence (input 4 of 4)
+
+## Status
+R10 exact head cdc69fea5fd7672d3d6aa4d321fdd80944c2ceee passed all nine jobs in workflow 48730759175 (Windows/Linux capture, Windows/Linux scheduler, workspace, GPU/audio, native presenter). Dynamic Chromium started once; exact resident CPU-sink parity; PQ10 vs PQ16 delta 0 on both platforms; WARP GPU-shader test delta 0. This is automated qualification, not physical playback. R11 is cumulative; no actual hardware capture exists in hosted CI.
+
+## New evidence paths
+- Native presenter opt-in EDIT_HDR_TRACE_DIR writes create-new present-PID.csv containing editorial frame ID, QPC frequency and pre/post Present call timestamps, native count, resident flag, hardware adapter LUID/vendor/device, monitor token, HDR bits and color space, cumulative successful compute/draw submissions. GetFrameStatistics is supplementary diagnostic only; failure/disjoint does not fabricate screen timestamps. Trace adds I/O and DXGI-query overhead; measure it explicitly in future performance comparisons. Only hardware D3D11 presenter is admitted; WARP is test-only.
+- PresentMon ETW v1 CSV QPCTime + msUntilDisplayed + Dropped is joined strictly one-to-one to native QPC call brackets; process identity, one swapchain, count continuity and zero ETW loss/overflow counters are required. ETW displayed timing is not a photon measurement. No conversion of Present ACK into displayed events.
+- edit-audio-evidence.exe captures default multimedia endpoint loopback PCM with WASAPI IAudioCaptureClient::GetBuffer device position, QPC timestamp (100 ns), flags, and raw bytes. Endpoint mix must be 48 kHz for R11 gate. No substitution of WebAudio currentTime. Offline correlation of known nonrepeating PCM reference against actual samples, normalized FFT, local search with confidence/margin, media clock interpolation, discontinuity and timestamp rejection. This measures endpoint signal timing, not acoustic latency at the listener. Other audio, gain processing, resampling and mismatched endpoint can invalidate results. NumPy is needed only for offline analysis, not Studio.
+- hdr_meter_patches.py sends fixed D65 gray and P3-D65 primary patches to the actual D3D11 resident shader, compensating default PQ mastering shoulder where necessary. Meter measurements are entered by operator and checked for luminance and CIE 1976 u'v' distance (not Delta E). Retain independent instrument export/calibration. Actual panel chromatic performance cannot be inferred from packet parity.
+
+## Controlled physical run on Windows
+1. Build exact R11 head on Windows; install edit-hdr-presenter.exe, edit-chromium-pipe.exe beside douno-studio.exe. Build edit-audio-evidence.exe from tools/audio-evidence/main.cpp with MSVC (link ole32.lib uuid.lib ksuser.lib); CI artifacts contain all three helpers. Use release Studio build for performance. Install PresentMon console build supporting --v1_metrics --qpc_time --track_etw_status (verify command help/source; flag may be hidden). Keep its exact version/hash. See https://github.com/GameTechDev/PresentMon/blob/main/PresentMon/CsvOutput.cpp and https://github.com/GameTechDev/PresentMon/blob/main/PresentMon/CommandLine.cpp .
+2. Enable Windows HDR and set the endpoint to 48 kHz. Use an HDR-capable screen in its calibrated mode, fixed refresh compatible with sequence FPS, no sleep, notifications, other audio or other EdiT presenters. Record actual adapter/driver, monitor, mode, OS, audio endpoint, binary hashes and exact commit. Iris Xe reference hardware must be physically available; hosted runners do not qualify.
+3. Offline tool: python -m pip install numpy==2.2.6. Generate reference: python tools/craft-media-bridge/physical_evidence_r11.py make-reference reference.wav 600 . Use this exact nonrepeating stereo PCM WAV as sole full-span audio in the 600-second editorial fixture, no normalization/dialogue/FX, fixed gain; export/verify intended PCM as necessary. Start at frame 0; no seeks or repeats. A 30 FPS sequence must contain exactly 18000 frames. Test at least 1080p30, then stress 1080p60/4K30 and Chromium mixed scenes as separate runs; each rate/geometry needs its own journal and evidence. Reference duration must match sequence exactly (integer-second generation helper; for fractional rates choose compatible duration or provide verified reference).
+4. Run tools/craft-media-bridge/Start-PhysicalCapture.ps1 with -Studio, -Journal, -PresentMon, -AudioCollector, -NewEvidenceDirectory, optionally -Chromium and -Scene. It starts ETW and WASAPI, enables resident HDR, starts Studio with a fresh local token. Open URL, choose HDR native, play entire sequence once, close Studio after playback. Default capture 900 seconds allows startup and shutdown headroom. Collectors must finish successfully. Do not expose URL token. Keep native window visible and capture from frame zero through final frame. Record runtime / GPU config. No physical claim if capture fails.
+5. Separately run python tools/craft-media-bridge/hdr_meter_patches.py PATH_TO_PRESENTER NEW_COLOR.csv . Use same calibrated HDR monitor mode and instrument. Record independent raw meter export, display model and calibrated measurement conditions (patch size, ambient, ABL, peak capability). An 800-nit target may fail on limited monitors; failure is a real limitation, not to be normalized away.
+6. Make evidence manifest below, using actual measured hardware identity tokens and hashes, not example values. Python analysis invocation:
+   python tools/craft-media-bridge/physical_evidence_r11.py META.json native/present-PID.csv presentmon.csv audio reference.wav color.csv OUT.json
+   This verifies each hash, matches raw native/ETW calls, aligns raw WASAPI PCM to reference, computes full-extent drops including missing head/tail, and checks meter. It does not cryptographically attest the collector's origin; independent review still required.
+   
+Manifest fields (fill only from actual evidence):
+- evidence_kind: physical_capture
+- head_sha: exact 40-character source commit
+- adapter_kind: integrated_gpu or discrete_gpu
+- adapter_name, driver, adapter_luid (from native CSV), monitor_id, monitor_token (from native CSV)
+- audio_endpoint_id, audio_endpoint_token (format.json), meter_id, meter_calibration_id, presentmon_version
+- fps_num, fps_den, expected_frames (integer)
+- sha256 object: native, presentmon, reference, color, audio_format.json, audio_complete.json, audio_packets.csv, audio_audio.raw (actual SHA256 values; PowerShell Get-FileHash). Retain build receipts, binary hashes and independent meter raw export alongside these files.
+
+## Qualification gates (engineering acceptance criteria, not claims of a standard)
+- Planned playback >=600 s; displayed span within two frames of >=600 s.
+- Displayed cadence 99.9–100.1% target; total dropped editorial frames <=0.1% (including omitted end frames).
+- P99 inter-display interval and Present-to-displayed <=1.5 editorial frame periods. At 30 fps <=50 ms.
+- Max absolute endpoint A/V difference <=20 ms, zero captured audio discontinuities/invalid timestamps in measured interval.
+- Actual resident GPU work and no packed CPU fallback; zero ETW loss.
+- Fixed patch luminance error <=max(0.5 nits,5%) and chromaticity distance <=0.005 u'v'. Independent instrument provenance required.
+
+## Automated checks and limits
+Synthetic unit tests exercise the evaluator, strict ETW bracket joins, loss rejection, complete planned extent, color targets and PCM correlation. They are not physical evidence. R11 CI compiles helpers and runs tests on Linux/Windows, with existing R10 regression jobs. No physical GPU, HDR display, endpoint capture or colorimeter available in hosted CI. Certification status remains NOT_MEASURED until a genuine evidence bundle is obtained. No merge based only on R10 or synthetic gate tests. Final additional input: inspect R11 exact-head CI, repair demonstrated regressions, consolidate branch/main promotion policy and obtain physical evidence if hardware becomes available.
