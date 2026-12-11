@@ -9,8 +9,8 @@ struct Job{window:Window,mix:Mix}
 struct Ready{window:Window,pcm:Vec<u8>}
 #[derive(Default)]struct Queue{
  job:Option<Job>,preparing:bool,ready:Option<Ready>,windows:VecDeque<Window>,next:u64,
- show:Option<u64>,showing:bool,receipt:Option<Value>,last_requested:Option<u64>,
- error:Option<String>,stopped:bool,video_us:VecDeque<u64>,present_us:VecDeque<u64>,
+ show:Option<(u64,Instant)>,showing:bool,receipt:Option<Value>,last_requested:Option<u64>,mix_identity:Option<String>,
+ error:Option<String>,stopped:bool,video_us:VecDeque<u64>,present_us:VecDeque<u64>,queue_us:VecDeque<u64>,batch_us:VecDeque<u64>,
  prepared_frames:u64,presented:u64,priority_yields:u64
 }
 struct Shared{q:Mutex<Queue>,wake:Condvar,cancel:AtomicBool}
@@ -28,19 +28,20 @@ impl Queue{
   // A client may release only complete old windows. Keep at most current + next.
   if self.windows.iter().any(|w|release>w.start&&release<w.end){return Err(err("Partial HDR window release"))}
   let remaining=self.windows.iter().filter(|w|w.end>release).count();
-  if remaining>1||self.show.is_some_and(|f|f<release)||self.showing{return Err(err("HDR window still in use"))}
+  if remaining>1||self.show.is_some_and(|(f,_)|f<release)||self.showing{return Err(err("HDR window still in use"))}
+  let identity=key(&mix)?;if self.mix_identity.as_ref().is_some_and(|v|v!=&identity){return Err(err("HDR mix changed; start a new generation"))}self.mix_identity=Some(identity);
   self.windows.retain(|w|w.end>release);self.next=end;self.job=Some(Job{window:Window{start,end},mix});Ok(())
  }
  fn request_show(&mut self,frame:u64)->Result<()>{
   if self.show.is_some()||self.showing||self.receipt.is_some(){return Err(err("HDR presentation queue full"))}
   if !self.windows.iter().any(|w|frame>=w.start&&frame<w.end)||self.last_requested.is_some_and(|f|frame<=f){return Err(err("HDR frame not published or not monotonic"))}
-  self.last_requested=Some(frame);self.show=Some(frame);Ok(())
+  self.last_requested=Some(frame);self.show=Some((frame,Instant::now()));Ok(())
  }
 }
-struct Identity{journal:PathBuf,rev:u64,digest:String,total:u64,w:usize,h:usize,clock:timebase::Clock,cap:u32}
+struct Identity{journal:PathBuf,rev:u64,digest:String,total:u64,w:usize,h:usize,clock:timebase::Clock}
 fn present_one(s:&Shared,id:&Identity,monitor:&mut native_hdr_monitor::Monitor,priority:bool)->Result<bool>{
- live(s)?;let frame={let mut q=s.q.lock().unwrap();let Some(frame)=q.show.take()else{return Ok(false)};q.showing=true;if priority{q.priority_yields+=1;}frame};
- let t=Instant::now();let receipt=monitor.present(&id.journal,id.rev,&id.digest,frame)?;
+ live(s)?;let frame={let mut q=s.q.lock().unwrap();let Some((frame,queued))=q.show.take()else{return Ok(false)};live(s)?;q.showing=true;sample(&mut q.queue_us,micros(queued));if priority{q.priority_yields+=1;}frame};
+ live(s)?;let t=Instant::now();let receipt=monitor.present(&id.journal,id.rev,&id.digest,frame)?;
  live(s)?;let mut q=s.q.lock().unwrap();q.showing=false;q.presented+=1;sample(&mut q.present_us,micros(t));q.receipt=Some(receipt);s.wake.notify_all();Ok(true)
 }
 fn prepare(s:&Shared,id:&Identity,monitor:&mut native_hdr_monitor::Monitor,audio:&mut luma_av::Audio,job:Job)->Result<()>{
@@ -61,8 +62,8 @@ fn prepare(s:&Shared,id:&Identity,monitor:&mut native_hdr_monitor::Monitor,audio
  })?;
  live(s)?;if pcm.len()!=id.clock.bytes(w.start,w.end)?||luma_preview::verified(&id.journal,id.rev,&id.digest)?!=id.total{return Err(err("HDR A/V publication identity changed"))}
  let mut q=s.q.lock().unwrap();if s.cancel.load(Ordering::Acquire){return Err(err("HDR generation cancelled"))}
- q.preparing=false;q.prepared_frames+=u64::from(count);q.windows.push_back(w);q.ready=Some(Ready{window:w,pcm});s.wake.notify_all();
- let _=start;Ok(())
+ q.preparing=false;q.prepared_frames+=u64::from(count);sample(&mut q.batch_us,micros(start));q.ready=Some(Ready{window:w,pcm});s.wake.notify_all();
+ Ok(())
 }
 fn run(s:Arc<Shared>,id:Identity){
  let mut monitor=native_hdr_monitor::Monitor::default();let mut audio=luma_av::Audio::default();
@@ -92,7 +93,7 @@ impl Transport{
   let cap=(native_hdr_monitor::Monitor::batch_limit(w,h)as u32).min(av_scheduler::Plan::detect().max_batch);
   if first>=total||cap==0{return Err(err("HDR generation outside sequence or memory budget"))}
   let clock=timebase::Clock::new(doc.sequence.profile.fps)?;
-  let id=Identity{journal:j.to_path_buf(),rev,digest,total,w,h,clock,cap};
+  let id=Identity{journal:j.to_path_buf(),rev,digest,total,w,h,clock};
   let shared=Arc::new(Shared{q:Mutex::new(Queue{next:first,..Default::default()}),wake:Condvar::new(),cancel:AtomicBool::new(false)});
   let worker=shared.clone();let thread=thread::spawn(move||run(worker,id));
   self.session=Some(Session{generation:generation.clone(),id:shared,thread,total,cap});
@@ -104,11 +105,11 @@ impl Transport{
   let s=self.get(generation)?;live(&s.id)?;let mut q=s.id.q.lock().unwrap();live(&s.id)?;q.reserve(start,count,release,s.total,s.cap,mix)?;s.id.wake.notify_all();Ok(json!({"accepted":start,"count":count}))
  }
  pub(crate) fn status(&self,generation:&str)->Result<Value>{
-  let s=self.get(generation)?;let q=s.id.q.lock().unwrap();Ok(json!({"error":q.error,"stopped":q.stopped,"cancelled":s.id.cancel.load(Ordering::Acquire),"preparing":q.preparing||q.job.is_some(),"ready":q.ready.as_ref().map(|v|json!({"start":v.window.start,"count":v.window.end-v.window.start})),"present_ready":q.receipt.as_ref().and_then(|v|v.get("frame")),"prepared_frames":q.prepared_frames,"present_acknowledgements":q.presented,"priority_yields":q.priority_yields,"video_p95_us":percentile(&q.video_us,95),"video_p99_us":percentile(&q.video_us,99),"present_p99_us":percentile(&q.present_us,99),"scope":"backend preparation and DXGI ACK, not physical display"}))
+  let s=self.get(generation)?;let q=s.id.q.lock().unwrap();Ok(json!({"error":q.error,"stopped":q.stopped,"cancelled":s.id.cancel.load(Ordering::Acquire),"preparing":q.preparing||q.job.is_some(),"ready":q.ready.as_ref().map(|v|json!({"start":v.window.start,"count":v.window.end-v.window.start})),"present_ready":q.receipt.as_ref().and_then(|v|v.get("frame")),"prepared_frames":q.prepared_frames,"present_acknowledgements":q.presented,"priority_yields":q.priority_yields,"video_p95_us":percentile(&q.video_us,95),"video_p99_us":percentile(&q.video_us,99),"present_p99_us":percentile(&q.present_us,99),"present_queue_p99_us":percentile(&q.queue_us,99),"batch_p95_us":percentile(&q.batch_us,95),"batch_p99_us":percentile(&q.batch_us,99),"scope":"backend preparation and DXGI ACK, not physical display"}))
  }
  pub(crate) fn take(&self,generation:&str,start:u64)->Result<Vec<u8>>{
   let s=self.get(generation)?;live(&s.id)?;let mut q=s.id.q.lock().unwrap();live(&s.id)?;
-  if q.ready.as_ref().is_none_or(|v|v.window.start!=start){return Err(err("HDR PCM not ready or wrong ticket"))}Ok(q.ready.take().unwrap().pcm)
+  if q.ready.as_ref().is_none_or(|v|v.window.start!=start){return Err(err("HDR PCM not ready or wrong ticket"))}let ready=q.ready.take().unwrap();q.windows.push_back(ready.window);Ok(ready.pcm)
  }
  pub(crate) fn show(&self,generation:&str,frame:u64)->Result<Value>{let s=self.get(generation)?;live(&s.id)?;let mut q=s.id.q.lock().unwrap();live(&s.id)?;q.request_show(frame)?;s.id.wake.notify_all();Ok(json!({"accepted":frame}))}
  pub(crate) fn take_show(&self,generation:&str,frame:u64)->Result<Value>{
@@ -127,5 +128,6 @@ impl Drop for Transport{fn drop(&mut self){self.cancel();if let Some(s)=self.ses
   q.request_show(10).unwrap();assert!(q.reserve(14,2,12,30,2,Mix::default()).is_err());q.show=None;
   assert!(q.request_show(10).is_err());q.reserve(14,2,12,30,2,Mix::default()).unwrap();assert!(q.request_show(11).is_err());q.request_show(12).unwrap();
  }
+ #[test]fn pending_pcm_cannot_present(){let mut q=Queue{next:2,ready:Some(Ready{window:Window{start:0,end:2},pcm:vec![]}),..Default::default()};assert!(q.request_show(0).is_err());assert!(q.reserve(2,1,0,10,2,Mix::default()).is_err());let r=q.ready.take().unwrap();q.windows.push_back(r.window);q.request_show(0).unwrap();assert!(q.request_show(1).is_err());}
  #[test]fn bounded_latency_samples(){let mut q=VecDeque::new();for n in 0..200{sample(&mut q,n)}assert_eq!(q.len(),128);assert_eq!(percentile(&q,99),Some(198));}
 }
