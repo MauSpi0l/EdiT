@@ -29,3 +29,5 @@ pub mod craft_session;
 pub mod verified_lease;
 
 pub mod temporal_index;
+
+pub mod gpu_decode;

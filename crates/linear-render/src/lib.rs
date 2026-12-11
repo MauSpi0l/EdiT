@@ -58,13 +58,13 @@ use source::{Source,Decoder};
 use douno_core::*;
 use douno_color::{Transfer,advanced::Lut3d};
 use std::{collections::{BTreeMap,BTreeSet},path::Path,time::Instant};
-#[derive(Clone,Debug,serde::Serialize)]pub struct Report{pub width:u32,pub height:u32,pub frames:u64,pub elapsed_ms:u128,pub owned_buffer_budget:u64,pub estimated_peak_bytes:u64,pub decoder_opens:u64,pub provider:&'static str,pub depth:u8,pub audio:&'static str,pub preview_cache_hits:u64,pub preview_cache_misses:u64,pub preview_cache_bytes:usize,pub preview_cache_evictions:u64,pub tile_size:Option<usize>,pub gpu_dispatches:u64,pub gpu_fallbacks:u64,pub compressed_proxy_reads:u64}
+#[derive(Clone,Debug,serde::Serialize)]pub struct Report{pub width:u32,pub height:u32,pub frames:u64,pub elapsed_ms:u128,pub owned_buffer_budget:u64,pub estimated_peak_bytes:u64,pub decoder_opens:u64,pub provider:&'static str,pub depth:u8,pub audio:&'static str,pub preview_cache_hits:u64,pub preview_cache_misses:u64,pub preview_cache_bytes:usize,pub preview_cache_evictions:u64,pub tile_size:Option<usize>,pub gpu_dispatches:u64,pub gpu_fallbacks:u64,pub compressed_proxy_reads:u64,pub hardware_decoded_layers:u64,pub hardware_admission:Vec<douno_media_io::gpu_decode::Admission>}
 pub fn end(p:&Project)->Result<u64>{p.tracks.iter().flat_map(|t|&t.clips).map(|c|c.start_frame+c.frames).max().ok_or_else(||"empty timeline".into())}
 /// Application-owned memory estimate; OS/codec working memory is separate.
 pub fn dimensions(p:&Project,max_side:Option<u32>)->(u32,u32){if let Some(m)=max_side{let a=p.profile.width.max(p.profile.height);let m=m.min(a).max(2);(((p.profile.width as u64*m as u64/a as u64)as u32&!1).max(2),((p.profile.height as u64*m as u64/a as u64)as u32&!1).max(2))}else{(p.profile.width,p.profile.height)}}
 pub fn budget_default()->u64{let available=douno_performance::available_mib().unwrap_or(1024);(available/3).clamp(64,2048)*1024*1024}
 mod craft_timeline;
-pub struct Engine<'a>{craft:Option<craft_timeline::Pool>,craft_frames:u64,p:&'a Project,style:Style,sources:BTreeMap<String,Source>,decoders:BTreeMap<u64,Decoder>,canvas:Option<Canvas>,backend:gpu::Backend,tile_size:Option<usize>,proxy_side:Option<u32>,proxies:BTreeMap<u64,proxy::Reader>,proxy_reads:u64,bt:Vec<f32>,srgb:Vec<f32>,hdr:Option<hdr_delivery::Settings>,hdr_sdr:Vec<f32>,hdr_pq:Vec<f32>,lut:Option<Lut3d>,default_layer:Layer,tracks:Vec<Vec<&'a Clip>>,cache:frame_cache::Cache,cache_frame:Vec<u8>,pub opens:u64,pub budget:u64,pub peak:u64,pub width:u32,pub height:u32,pub end:u64}
+pub struct Engine<'a>{hardware_admission:Vec<douno_media_io::gpu_decode::Admission>,hardware_layers:u64,hardware_in_frame:bool,craft:Option<craft_timeline::Pool>,craft_frames:u64,p:&'a Project,style:Style,sources:BTreeMap<String,Source>,decoders:BTreeMap<u64,Decoder>,canvas:Option<Canvas>,backend:gpu::Backend,tile_size:Option<usize>,proxy_side:Option<u32>,proxies:BTreeMap<u64,proxy::Reader>,proxy_reads:u64,bt:Vec<f32>,srgb:Vec<f32>,hdr:Option<hdr_delivery::Settings>,hdr_sdr:Vec<f32>,hdr_pq:Vec<f32>,lut:Option<Lut3d>,default_layer:Layer,tracks:Vec<Vec<&'a Clip>>,cache:frame_cache::Cache,cache_frame:Vec<u8>,pub opens:u64,pub budget:u64,pub peak:u64,pub width:u32,pub height:u32,pub end:u64}
 impl<'a> Engine<'a>{
  pub fn new(p:&'a Project,style:&'a Style,preview:Option<u32>,budget:u64,assume:bool)->Result<Self>{Self::new_mode(p,style,preview,budget,assume,false,None)}
  pub fn new_tiled(p:&'a Project,style:&'a Style,preview:Option<u32>,budget:u64,assume:bool)->Result<Self>{Self::new_mode(p,style,preview,budget,assume,true,None)}
@@ -77,11 +77,11 @@ impl<'a> Engine<'a>{
   let cap=(tile+2*tiles::halo(style)).min(width as usize)*(tile+2*tiles::halo(style)).min(height as usize);let backend=gpu::Backend::new(provider,cap)?;
   let lut=if let Some(l)=&style.lut_cube{if std::fs::metadata(l)?.len()>32*1024*1024{return Err("LUT file too large".into())}Some(Lut3d::parse(&std::fs::read_to_string(l)?)?)}else{None};
   let(hdr_sdr,hdr_pq)=hdr.as_ref().map(hdr_pipeline::tables).unwrap_or_default();
-  Ok(Self{craft:None,craft_frames:0,p,style:style.clone(),hdr,hdr_sdr,hdr_pq,sources,decoders:BTreeMap::new(),canvas:if tiled{None}else{Some(Canvas::new(width as usize,height as usize)?)},backend,tile_size:tiled.then_some(tile),proxy_side:preview.filter(|_|style.render.proxy_dir.is_some()),proxies:BTreeMap::new(),proxy_reads:0,bt:compositor::transfer_table(Transfer::Bt709),srgb:compositor::transfer_table(Transfer::Srgb),lut,default_layer:Layer::default(),tracks,cache:frame_cache::Cache::new(cache_budget as usize),cache_frame:Vec::new(),opens:0,budget,peak,width,height,end})
+  Ok(Self{hardware_admission:Vec::new(),hardware_layers:0,hardware_in_frame:false,craft:None,craft_frames:0,p,style:style.clone(),hdr,hdr_sdr,hdr_pq,sources,decoders:BTreeMap::new(),canvas:if tiled{None}else{Some(Canvas::new(width as usize,height as usize)?)},backend,tile_size:tiled.then_some(tile),proxy_side:preview.filter(|_|style.render.proxy_dir.is_some()),proxies:BTreeMap::new(),proxy_reads:0,bt:compositor::transfer_table(Transfer::Bt709),srgb:compositor::transfer_table(Transfer::Srgb),lut,default_layer:Layer::default(),tracks,cache:frame_cache::Cache::new(cache_budget as usize),cache_frame:Vec::new(),opens:0,budget,peak,width,height,end})
  }
  fn active_clips(&self,f:u64)->Result<Vec<&'a Clip>>{if f>=self.end{return Err("frame outside timeline".into())}Ok(self.tracks.iter().filter_map(|t|{let i=t.partition_point(|c|c.start_frame<=f);if i==0{return None}let c=t[i-1];(f<c.start_frame+c.frames&&{let l=self.style.layers.get(&c.id).unwrap_or(&self.default_layer);compositor::animated(&l.opacity_keys,f-c.start_frame,l.opacity)>0.}).then_some(c)}).collect())}
  fn retain(&mut self,active:&[&Clip]){let keep:BTreeSet<_>=active.iter().map(|c|c.id).collect();self.decoders.retain(|id,_|keep.contains(id));self.proxies.retain(|id,_|keep.contains(id));}
- pub fn frame(&mut self,f:u64,cancel:&dyn Fn()->bool)->Result<&Canvas>{if cancel(){return Err("frame request cancelled".into())}let active=self.active_clips(f)?;self.retain(&active);if let Some(pool)=&mut self.craft{pool.begin_frame(active.iter().filter(|c|self.sources[&c.asset_id].craft_eligible()).map(|c|c.asset_id.as_str()));}let canvas=self.canvas.as_mut().ok_or("tiled engine requires frame_bytes")?;canvas.clear();
+ pub fn frame(&mut self,f:u64,cancel:&dyn Fn()->bool)->Result<&Canvas>{self.hardware_in_frame=false;if cancel(){return Err("frame request cancelled".into())}let active=self.active_clips(f)?;self.retain(&active);if let Some(pool)=&mut self.craft{pool.begin_frame(active.iter().filter(|c|self.sources[&c.asset_id].craft_eligible()).map(|c|c.asset_id.as_str()));}let canvas=self.canvas.as_mut().ok_or("tiled engine requires frame_bytes")?;canvas.clear();
  for c in active{if cancel(){return Err("frame request cancelled".into())}let s=&self.sources[&c.asset_id];let sample=crate::retime::sample(&self.p.profile,c,self.style.retime.get(&c.id),f-c.start_frame)?;let ordinal=s.ordinal(sample)?;let table=if s.transfer==Transfer::Srgb{&self.srgb}else{&self.bt};let layer=self.style.layers.get(&c.id).unwrap_or(&self.default_layer);let group=self.style.clip_groups.get(&c.id).and_then(|g|self.style.groups.get(g)).map_or(&[][..],Vec::as_slice);
  if let Some(side)=self.proxy_side{if !self.proxies.contains_key(&c.id){self.proxies.insert(c.id,proxy::Reader::open(s,self.style.render.proxy_dir.as_deref().ok_or("proxy root missing")?,side)?);}let d=self.proxies.get_mut(&c.id).unwrap();d.load(ordinal,s.bytes())?;self.proxy_reads+=1;canvas.layer_group(Image{raw:&d.raw,width:s.w,height:s.h,transfer:table},layer,f-c.start_frame,group);continue}
  if let Some(pool)=&mut self.craft{
@@ -94,12 +94,12 @@ impl<'a> Engine<'a>{
    if used{self.craft_frames=self.craft_frames.saturating_add(1);continue}
   }
  }
- if self.cache.get(&c.asset_id,ordinal,&mut self.cache_frame,s.bytes()){canvas.layer_group(Image{raw:&self.cache_frame,width:s.w,height:s.h,transfer:table},layer,f-c.start_frame,group);continue}// Reuse validated intermediate pictures from the current GOP/seek window.
+ if self.cache.get(&c.asset_id,ordinal,&mut self.cache_frame,s.bytes()){self.hardware_in_frame|=s.d3d11;canvas.layer_group(Image{raw:&self.cache_frame,width:s.w,height:s.h,transfer:table},layer,f-c.start_frame,group);continue}// Reuse validated intermediate pictures from the current GOP/seek window.
  // Only this existing preview cache accepts them; proof and export do not.
  let lower=ordinal.saturating_sub(12);let cache=&mut self.cache;
  source::load_at_observed(&mut self.decoders,c.id,s,ordinal,&mut self.opens,cancel,&mut |at,raw|{
  if at>=lower&&at<ordinal{cache.insert(&c.asset_id,at,raw);}
- })?;let d=self.decoders.get_mut(&c.id).ok_or("decoder unavailable")?;self.cache.insert(&c.asset_id,ordinal,&d.raw);canvas.layer_group(Image{raw:&d.raw,width:s.w,height:s.h,transfer:table},layer,f-c.start_frame,group);}
+ })?;if s.d3d11{self.hardware_in_frame=true;self.hardware_layers=self.hardware_layers.saturating_add(1);}let d=self.decoders.get_mut(&c.id).ok_or("decoder unavailable")?;self.cache.insert(&c.asset_id,ordinal,&d.raw);canvas.layer_group(Image{raw:&d.raw,width:s.w,height:s.h,transfer:table},layer,f-c.start_frame,group);}
  canvas.effects(&self.style,self.lut.as_ref(),f);canvas.motion(&self.style.motion,f);if cancel(){return Err("frame request cancelled".into())}Ok(canvas)}
  pub fn frame_bytes(&mut self,f:u64,display:bool,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{let Some(tile)=self.tile_size else{let c=self.frame(f,cancel)?;if display{c.rgb8_display(out)}else{c.rgb48(out)}return Ok(())};let active=self.active_clips(f)?;self.retain(&active);
  let mut shared=BTreeMap::<(&str,usize),u64>::new();let mut owners=BTreeMap::<u64,u64>::new();for c in &active{if cancel(){return Err("frame request cancelled".into())}let s=&self.sources[&c.asset_id];let ordinal=s.ordinal(crate::retime::sample(&self.p.profile,c,self.style.retime.get(&c.id),f-c.start_frame)?)?;if let Some(&id)=shared.get(&(c.asset_id.as_str(),ordinal)){owners.insert(c.id,id);self.decoders.remove(&c.id);self.proxies.remove(&c.id);continue}shared.insert((c.asset_id.as_str(),ordinal),c.id);owners.insert(c.id,c.id);if let Some(side)=self.proxy_side{if !self.proxies.contains_key(&c.id){self.proxies.insert(c.id,proxy::Reader::open(s,self.style.render.proxy_dir.as_deref().ok_or("proxy root missing")?,side)?);}self.proxies.get_mut(&c.id).unwrap().load(ordinal,s.bytes())?;self.proxy_reads+=1;}else{source::load_at(&mut self.decoders,c.id,s,ordinal,&mut self.opens,cancel)?;}}
@@ -108,15 +108,38 @@ impl<'a> Engine<'a>{
  }
  /// Explicit experimental Windows H.264 preview decode; no software fallback.
  pub fn enable_d3d11_preview(&mut self)->Result<()>{if !cfg!(windows)||self.hdr.is_some()||self.proxy_side.is_some()||self.opens!=0||self.sources.is_empty()||self.sources.values().any(|s|!s.allow_seek||!s.hardware_eligible){return Err("D3D11 requires a fresh Windows SDR H264 8-bit preview engine".into())}for s in self.sources.values_mut(){s.d3d11=true;}Ok(())}
+ /// Opt-in original monitor only. Admit at most two sources, after actual hardware
+ /// decode and quality/performance comparison. Failures before admission retain CPU.
+ /// After admission any decoder/PTS failure is propagated, never hidden by CPU fallback.
+ pub fn enable_adaptive_d3d11(&mut self,strict:bool,cancel:&dyn Fn()->bool)->Result<()>{
+  if self.tile_size.is_some()||self.hdr.is_some()||self.proxy_side.is_some()||self.opens!=0||self.craft.is_some()||self.sources.values().any(|s|!s.allow_seek){return Err("adaptive D3D11 requires a fresh original fast preview".into())}
+  if !self.hardware_admission.is_empty(){return Err("hardware admission already configured".into())}
+  let mut admitted=0usize;let mut attempted=0usize;
+  for (id,s) in &mut self.sources{
+   if cancel(){return Err("hardware admission cancelled".into())}
+   let eligible=(s.hardware_eligible||s.hevc_eligible)&&s.original_geometry_within_hardware_budget();
+   let mut a=if !eligible{douno_media_io::gpu_decode::Admission::skipped(id,"ineligible_source")}
+    else if admitted>=2||attempted>=2{douno_media_io::gpu_decode::Admission::skipped(id,"source_limit")}
+    else{attempted+=1;douno_media_io::gpu_decode::qualify(&s.path,&s.hash,id,s.w as u32,s.h as u32,s.index.pts.len().min(3),cancel)?};
+   // Auto only selects hardware when the paired initial sample is faster. Strict
+   // admits quality-qualified hardware for explicit diagnostics, even if slower.
+   if a.quality_pass&&(strict||a.hardware_us.zip(a.cpu_us).is_some_and(|(g,c)|g<c)){s.d3d11=true;a.selected=true;a.reason="admitted".into();admitted+=1;}
+   else if a.quality_pass{a.reason="hardware_not_faster_in_sample".into();}
+   if strict&&eligible&&!a.selected{return Err(format!("strict D3D11 admission refused: {}",a.reason).into())}
+   self.hardware_admission.push(a);
+  }
+  if strict&&admitted==0{return Err("no source qualified for strict hardware preview".into())}Ok(())
+ }
  pub fn reset_decoders(&mut self){self.decoders.clear();self.proxies.clear();if let Some(p)=&mut self.craft{p.clear();}}
  /// Explicit experimental SDR monitor only, never proof, HDR, proxy or tiled export.
  pub fn enable_craft_timeline_preview(&mut self)->Result<()>{if self.tile_size.is_some()||self.hdr.is_some()||self.proxy_side.is_some()||self.opens!=0||self.sources.values().any(|s|!s.allow_seek){return Err("Craft timeline requires fresh original fast-preview engine".into())}if self.craft.is_some(){return Err("Craft preview already configured".into())}let pool=craft_timeline::Pool::new(self.budget.saturating_sub(self.peak))?;self.peak=self.peak.checked_add(pool.reserved()).ok_or("Craft budget overflow")?;self.craft=Some(pool);Ok(())}
  pub fn craft_preview_frames(&self)->u64{self.craft_frames}
+ pub fn hardware_admissions(&self)->&[douno_media_io::gpu_decode::Admission]{&self.hardware_admission}
  pub fn media_providers(&self)->Vec<&'static str>{self.sources.values().map(|s|s.provider.label()).collect::<BTreeSet<_>>().into_iter().collect()}
  pub fn verify_sources(&self)->Result<()> {for s in self.sources.values(){if douno_media_io::hash(&s.path)?!=s.hash{return Err("source changed during processing".into())}}Ok(())}
  pub fn audio_aligned(&self,id:&str)->Option<bool>{self.sources.get(id).map(|s|s.audio_aligned)}
  pub fn frame_file(&mut self,f:u64,path:&Path)->Result<()> {use std::io::Write;let(w,h)=(self.width,self.height);let mut rgb=Vec::new();self.frame_bytes(f,true,&mut rgb,&||false)?;let mut out=std::fs::OpenOptions::new().create_new(true).write(true).open(path)?;write!(out,"P6\n{w} {h}\n255\n")?;out.write_all(&rgb)?;Ok(())}
- pub fn report(&self,frames:u64,t:Instant,depth:u8,audio:&'static str)->Report{Report{width:self.width,height:self.height,frames,elapsed_ms:t.elapsed().as_millis(),owned_buffer_budget:self.budget,estimated_peak_bytes:self.peak,decoder_opens:self.opens,provider:if self.tile_size.is_some(){self.backend.label()}else if self.craft_frames>0{"craft_adaptive_preview"}else{"linear_cpu_reference"},depth,audio,preview_cache_hits:self.cache.hits,preview_cache_misses:self.cache.misses,preview_cache_bytes:self.cache.used(),preview_cache_evictions:self.cache.evictions,tile_size:self.tile_size,gpu_dispatches:self.backend.dispatches,gpu_fallbacks:self.backend.fallbacks,compressed_proxy_reads:self.proxy_reads}}
+ pub fn report(&self,frames:u64,t:Instant,depth:u8,audio:&'static str)->Report{Report{width:self.width,height:self.height,frames,elapsed_ms:t.elapsed().as_millis(),owned_buffer_budget:self.budget,estimated_peak_bytes:self.peak,decoder_opens:self.opens,provider:if self.tile_size.is_some(){self.backend.label()}else if self.hardware_in_frame{"d3d11va_preview"}else if self.craft_frames>0{"craft_adaptive_preview"}else{"linear_cpu_reference"},depth,audio,preview_cache_hits:self.cache.hits,preview_cache_misses:self.cache.misses,preview_cache_bytes:self.cache.used(),preview_cache_evictions:self.cache.evictions,tile_size:self.tile_size,gpu_dispatches:self.backend.dispatches,gpu_fallbacks:self.backend.fallbacks,compressed_proxy_reads:self.proxy_reads,hardware_decoded_layers:self.hardware_layers,hardware_admission:self.hardware_admission.clone()}}
 }
 
 pub mod craft_preview;
