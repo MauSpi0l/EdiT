@@ -444,7 +444,9 @@ pub fn chromium_hdr(journal:&Path,q:&chromium_layers::Request,exe:&Path,out:&Pat
 
 /// Nonmutating before/after proof of one exact SDR grade transaction. Reuse the
 /// sequence adapter and Filmcraft scopes; no synthetic replacement of the frame.
-pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{
+pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
+pub(crate) fn color_preview_visual(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,true)}
+fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,images:bool)->Result<Value>{
  let commands::Action::Edit{ops}=&request.change else{return Err(err("Expected one grade edit"))};
  let [op @ commands::Edit::SetColorProgram{id,program,..}]=ops.as_slice() else{return Err(err("Expected one grade edit"))};
  let(doc,_,status)=commands::render_snapshot(j)?;
@@ -461,7 +463,13 @@ pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Re
  let mut style=p.style.clone();style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);
  linear::proof::frame(&p.timeline,&style,frame,480,linear::budget_default(),p.original.assume_sdr,&b)?;
  let(_,_,end)=commands::render_snapshot(j)?;if end.revision!=status.revision||end.document_sha256!=status.document_sha256||fingerprint(&p.original)?!=p.input_hash{return Err(err("Grade preview dependencies changed"))}
- Ok(json!({"revision":status.revision,"document_sha256":status.document_sha256,"request_sha256":key(request)?,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"applied":false,"before_sha256":hash(&a)?,"after_sha256":hash(&b)?,"before":timeline_scopes::summarize_ppm(&a)?,"after":timeline_scopes::summarize_ppm(&b)?}))
+ let mut result=json!({"revision":status.revision,"document_sha256":status.document_sha256,"request_sha256":key(request)?,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"applied":false,"before_sha256":hash(&a)?,"after_sha256":hash(&b)?,"before":timeline_scopes::summarize_ppm(&a)?,"after":timeline_scopes::summarize_ppm(&b)?});
+ if images{
+  // Encode only bounded actual proof bytes; no arbitrary paths or second rendering.
+  fn encode(path:&Path)->Result<String>{use std::fmt::Write;let bytes=fs::read(path)?;if bytes.len()>700000{return Err(err("Color proof byte limit"))}let mut out=String::with_capacity(bytes.len()*2);for b in bytes{write!(&mut out,"{b:02x}")?;}Ok(out)}
+  result["before_ppm_hex"]=json!(encode(&a)?);result["after_ppm_hex"]=json!(encode(&b)?);
+ }
+ Ok(result)
 }
 
 /// Full sequence export with the same native HDR compositor used by the proof
