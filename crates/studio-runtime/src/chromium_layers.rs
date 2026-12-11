@@ -20,11 +20,13 @@ const MAX_WIRE:u64=9*1024*1024;
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]pub struct Request{pub revision:u64,pub document_sha256:String,pub width:u32,pub height:u32,pub bands:Vec<Band>,pub frames:Vec<u64>}
 fn signal()->Signal{Signal{matrix:authority::Matrix::Rgb,range:authority::Range::Full,layout:authority::Layout::Rgb,bits:8,alpha:authority::Alpha::Straight,intent:authority::Intent::Srgb,chroma:None,peak_nits:None,route:authority::Route::ChromiumSdrLayer}}
-fn validate(q:&Request,d:&migration::Document)->Result<usize>{
+fn validate(q:&Request,d:&migration::Document)->Result<usize>{validate_limit(q,d,MAX_PACKET)}
+const INTERACTIVE_PACKET:usize=32*1024*1024;
+fn validate_limit(q:&Request,d:&migration::Document,limit:usize)->Result<usize>{
  signal().validate()?;let total:u64=d.sequence.frames.try_into()?;
  if q.width<2||q.height<2||q.width>3840||q.height>2160||q.bands.is_empty()||q.bands.len()>8||q.frames.is_empty()||q.frames.len()>64||q.frames.iter().any(|f|*f>=total){return Err(err("Chromium request geometry/range budget"))}
  let bytes=(q.width as usize).checked_mul(q.height as usize).and_then(|v|v.checked_mul(4*q.bands.len())).ok_or("Capture byte overflow")?;
- if bytes>MAX_PACKET{return Err(err("Preview band packet exceeds 4 MiB"))}
+ if bytes>limit{return Err(err("Chromium band packet exceeds route budget"))}
  let mut seen=HashSet::new();let mut n=0;
  for b in &q.bands{
   if !seen.insert(b.after_video_track.as_deref())||b.after_video_track.as_ref().is_some_and(|id|!d.sequence.tracks.iter().any(|t|t.role==Role::Video&&t.id==*id)){return Err(err("Duplicate or unknown graphics band anchor"))}
@@ -290,31 +292,62 @@ pub fn capture(j:&Path,q:&Request,exe:&Path,out:&Path,r:&Runner)->Result<Value>{
 /// Resolve scene band anchors against the exact video track order used by
 /// the native sequence adapter. No path or external manifest is trusted.
 pub(crate) fn anchors(q:&Request,d:&migration::Document)->Result<Vec<(usize,usize)>>{
- validate(q,d)?;let tracks:Vec<_>=d.sequence.tracks.iter().filter(|t|t.role==Role::Video).map(|t|t.id.as_str()).collect();
+ validate(q,d)?;resolve_anchors(q,d)
+}
+fn resolve_anchors(q:&Request,d:&migration::Document)->Result<Vec<(usize,usize)>>{
+ let tracks:Vec<_>=d.sequence.tracks.iter().filter(|t|t.role==Role::Video).map(|t|t.id.as_str()).collect();
  let mut out=vec![];for(i,b)in q.bands.iter().enumerate(){let n=match b.after_video_track.as_deref(){None=>0,Some(t)=>tracks.iter().position(|v|*v==t).ok_or("Unknown video track")?+1};out.push((n,i));}out.sort_unstable();Ok(out)
 }
 
 /// Reusable in-memory window provider for sequential delivery. A static scene
 /// is captured exactly once, then reused without browser starts or disk reads.
 /// Dynamic scenes reuse one authenticated loopback browser across bounded windows.
-pub(crate) struct DeliveryWindows<'a>{q:&'a Request,exe:PathBuf,binary_sha:String,total:u64,window_size:u64,static_scene:bool,cached:Option<Window>,browser:Option<PersistentBrowser>,pub starts:u64,pub hits:u64,pub peak_bytes:usize}
+pub(crate) struct DeliveryWindows<'a>{q:&'a Request,exe:PathBuf,binary_sha:String,total:u64,window_size:u64,static_scene:bool,cached:Option<Window>,browser:Option<PersistentBrowser>,persistent_only:bool,pub starts:u64,pub hits:u64,pub peak_bytes:usize}
 impl<'a> DeliveryWindows<'a>{
  pub fn new(q:&'a Request,d:&migration::Document,exe:&Path)->Result<Self>{
   let bytes=validate(q,d)?;let total:u64=d.sequence.frames.try_into()?;
   let exe=fs::canonicalize(exe)?;if !exe.is_file(){return Err(err("Local Chromium executable required"))}
   let binary_sha=hash(&exe)?;
   let static_scene=q.bands.iter().all(|b|b.graphics.iter().all(|g|g.start==0&&g.end==total&&g.keys.len()==1));
-  Ok(Self{q,exe,binary_sha,total,window_size:(MAX_PACKET/bytes).min(av_scheduler::Plan::detect().max_batch as usize).max(1)as u64,static_scene,cached:None,browser:None,starts:0,hits:0,peak_bytes:0})
+  Ok(Self{q,exe,binary_sha,total,window_size:(MAX_PACKET/bytes).min(av_scheduler::Plan::detect().max_batch as usize).max(1)as u64,static_scene,cached:None,browser:None,persistent_only:false,starts:0,hits:0,peak_bytes:0})
+ }
+ pub(crate) fn interactive(c:&'a Configured)->Result<Self>{
+  if hash(&c.exe)?!=c.binary_sha{return Err(err("Configured Chromium executable changed"))}
+  let q=&c.request;let total=c.total;let static_scene=q.bands.iter().all(|b|b.graphics.iter().all(|g|g.start==0&&g.end==total&&g.keys.len()==1));
+  Ok(Self{q,exe:c.exe.clone(),binary_sha:c.binary_sha.clone(),total,window_size:(INTERACTIVE_PACKET/c.bytes).min(av_scheduler::Plan::detect().max_batch as usize).max(1)as u64,static_scene,cached:None,browser:None,persistent_only:true,starts:0,hits:0,peak_bytes:0})
  }
  pub fn frame(&mut self,f:u64,r:&Runner)->Result<&[Vec<u8>]>{
   if f>=self.total{return Err(err("Delivery frame out of range"))}
   let f=if self.static_scene{0}else{f};
   if self.cached.as_ref().is_some_and(|w|w.start<=f&&f<w.end){self.hits+=1;}else{
    self.cached=None;let start=if self.static_scene{0}else{f/self.window_size*self.window_size};let end=if self.static_scene{1}else{(start+self.window_size).min(self.total)};
-   let w=if self.static_scene{self.starts+=1;window(&self.exe,self.q,start,end,r)?}else{if self.browser.is_none(){self.browser=Some(PersistentBrowser::new(&self.exe,r)?);self.starts+=1;}self.browser.as_mut().unwrap().window(self.q,start,end,r)?};self.peak_bytes=self.peak_bytes.max(w.bytes);self.cached=Some(w);
+   let w=if self.static_scene&&!self.persistent_only{self.starts+=1;window(&self.exe,self.q,start,end,r)?}else{if self.browser.is_none(){self.browser=Some(PersistentBrowser::new(&self.exe,r)?);self.starts+=1;}self.browser.as_mut().unwrap().window(self.q,start,end,r)?};self.peak_bytes=self.peak_bytes.max(w.bytes);self.cached=Some(w);
   }
   let w=self.cached.as_ref().unwrap();let b=self.q.bands.len();let i=(f-w.start)as usize*b;Ok(&w.frames[i..i+b])
  }
  pub fn verify(&self)->Result<()> {if hash(&self.exe)?!=self.binary_sha{return Err(err("Chromium identity changed"))}Ok(())}
  pub fn receipt(&self)->Value{json!({"chromium_sha256":self.binary_sha,"static_scene":self.static_scene,"browser_starts":self.starts,"window_hits":self.hits,"peak_cached_rgba_bytes":self.peak_bytes,"window_frames":self.window_size,"persistent_browser":self.browser.is_some()})}
+}
+
+/// Explicit local launch configuration; the RPC client cannot supply paths or
+/// JavaScript. Scene JSON is read once, validated and bound to the generation.
+#[derive(Clone)]
+pub(crate) struct Configured{pub request:Request,pub anchors:Vec<(usize,usize)>,exe:PathBuf,binary_sha:String,total:u64,bytes:usize,pub scene_sha:String}
+impl Configured{
+ pub(crate) fn from_env(d:&migration::Document,rev:u64,digest:&str)->Result<Option<Self>>{
+  match (env::var_os("EDIT_HDR_CHROMIUM_SCENE"),env::var_os("EDIT_HDR_CHROMIUM_EXE")){
+   (None,None)=>Ok(None),
+   (Some(scene),Some(exe))=>{let f=File::open(scene)?;if f.metadata()?.len()>262144{return Err(err("Interactive scene manifest exceeds budget"))}
+    let q:Request=serde_json::from_reader(BufReader::new(f))?;
+    Ok(Some(Self::new(q,d,rev,digest,Path::new(&exe))?))},
+   _=>Err(err("Set both EDIT_HDR_CHROMIUM_SCENE and EDIT_HDR_CHROMIUM_EXE"))
+  }
+ }
+ pub(crate) fn new(q:Request,d:&migration::Document,rev:u64,digest:&str,exe:&Path)->Result<Self>{
+  if q.revision!=rev||q.document_sha256!=digest||q.width!=d.sequence.profile.width||q.height!=d.sequence.profile.height{return Err(err("Interactive scene revision or native geometry mismatch"))}
+  let bytes=validate_limit(&q,d,INTERACTIVE_PACKET)?;let anchors=resolve_anchors(&q,d)?;let total=d.sequence.frames.try_into()?;
+  let exe=fs::canonicalize(exe)?;if !exe.is_file(){return Err(err("Explicit local Chromium executable required"))}
+  let binary_sha=hash(&exe)?;let scene_sha=key(&("interactive-chromium-cdp-v1",&binary_sha,rev,digest,q.width,q.height,&q.bands))?;
+  Ok(Self{request:q,anchors,exe,binary_sha,total,bytes,scene_sha})
+ }
 }
