@@ -66,9 +66,10 @@ impl Pipe{
   self.packet(b"GEND",&[])?;self.out.flush()?;response(&mut self.input,b"RDY8",Some(frame))?;
   let native=if self.native.is_some(){
    self.packet(b"NINF",&[])?;self.out.flush()?;response(&mut self.input,b"NSTA",Some(frame))?;
-   let logical=get_u64(&mut self.input)?;let usage=get_u64(&mut self.input)?;let budget=get_u64(&mut self.input)?;let opens=get_u64(&mut self.input)?;
+   let logical=get_u64(&mut self.input)?;let usage=get_u64(&mut self.input)?;let budget=get_u64(&mut self.input)?;let opens=get_u64(&mut self.input)?;let issued=get_u64(&mut self.input)?;let hits=get_u64(&mut self.input)?;let discarded=get_u64(&mut self.input)?;
+   if hits.checked_add(discarded).is_none_or(|v|v>issued){return Err(err("native prefetch counter mismatch"))}
    let n=self.native.as_ref().unwrap();if opens!=n.opens as u64||logical>768*1024*1024{return Err(err("native resource statistics mismatch"))}
-   Some(json!({"native_layers":n.layers,"native_advances":n.advances,"native_command_bytes":n.command_bytes+16,"logical_gpu_bytes":logical,"native_decoder_opens":opens,"resident_sources":n.slots.iter().flatten().count(),"source_evictions":n.evictions,"source_ordinal_hits":n.hits,"native_declines":n.declines,"advance_us":n.advance_us,"dxgi_local_usage_bytes":(usage!=u64::MAX).then_some(usage),"dxgi_local_budget_bytes":(budget!=u64::MAX).then_some(budget),"physical":"NOT_MEASURED"}))
+   Some(json!({"native_layers":n.layers,"native_advances":n.advances,"native_command_bytes":n.command_bytes+16,"logical_gpu_bytes":logical,"native_decoder_opens":opens,"resident_sources":n.slots.iter().flatten().count(),"source_evictions":n.evictions,"source_ordinal_hits":n.hits,"prefetch_issued":issued,"prefetch_consumed":hits,"prefetch_discarded":discarded,"native_declines":n.declines,"advance_us":n.advance_us,"dxgi_local_usage_bytes":(usage!=u64::MAX).then_some(usage),"dxgi_local_budget_bytes":(budget!=u64::MAX).then_some(budget),"physical":"NOT_MEASURED"}))
   }else{None};
   Ok(json!({"native":native,"frame":frame,"slot":slot,"source_tile_upload_bytes":self.uploads,"layer_dispatches":self.layers,"uniform_tile_layers":self.uniform,"compositor_gpu_readback_bytes":0,"packed_frame_pipe_bytes":0,"decoder_opens":e.opens,"prepare_ms":t.elapsed().as_millis(),"scope":"GPU texture ready, not physical presentation"}))
  }
@@ -139,6 +140,20 @@ impl HdrSurfaceSink for Pipe{
  fn end_tile(&mut self)->Result<()>{self.packet(b"TEND",&[])}
 }
 enum Work{Render{frame:u64,slot:u32,reply:mpsc::SyncSender<Result<Value>>},Show{frame:u64,slot:u32,reply:mpsc::SyncSender<Result<Value>>}}
+#[derive(Debug)]pub(crate) struct DeviceLost;
+impl std::fmt::Display for DeviceLost{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"native HDR device lost")}}
+impl std::error::Error for DeviceLost{}
+pub(crate) fn device_lost(e:&(dyn std::error::Error+Send+Sync+'static))->bool{e.is::<DeviceLost>()}
+fn classify_child(child:&mut Child,e:Box<dyn std::error::Error+Send+Sync>)->Box<dyn std::error::Error+Send+Sync>{
+ // Pipe EOF can arrive just before the child exit status. Never classify a
+ // timeout, unknown code, source mismatch or arbitrary text as device loss.
+ let until=Instant::now()+Duration::from_millis(300);
+ loop{match child.try_wait(){
+  Ok(Some(s))=>return if s.code()==Some(6){Box::new(DeviceLost)}else{e},
+  Ok(None) if Instant::now()<until=>std::thread::sleep(Duration::from_millis(5)),
+  _=>return e
+ }}
+}
 pub(crate) struct Session{child:Child,tx:Option<mpsc::SyncSender<Work>>,thread:Option<std::thread::JoinHandle<()>>,cancel:Arc<AtomicBool>,lru:VecDeque<(u64,u32)>,capacity:usize,frame_bytes:usize}
 impl Session{
  pub(crate) fn new(exe:&Path,j:&Path,rev:u64,digest:&str,w:usize,h:usize,scene:Option<chromium_layers::Configured>)->Result<Self>{
@@ -171,10 +186,17 @@ impl Session{
     Work::Show{frame,slot,reply}=>(reply,pipe.show(frame,slot))
    };let ok=result.is_ok();if reply.send(result).is_err()||!ok{break}}
   });
-  let s=Self{child,tx:Some(tx),thread:Some(thread),cancel,lru:VecDeque::new(),capacity,frame_bytes:w*h*4};init.recv_timeout(Duration::from_secs(90)).map_err(|_|err("Resident GPU startup timeout"))??;Ok(s)
+  let mut s=Self{child,tx:Some(tx),thread:Some(thread),cancel,lru:VecDeque::new(),capacity,frame_bytes:w*h*4};
+  match init.recv_timeout(Duration::from_secs(90)){
+   Ok(Ok(()))=>Ok(s),Ok(Err(e))=>Err(classify_child(&mut s.child,e)),Err(_)=>Err(err("Resident GPU startup timeout"))
+  }
  }
- fn call(&self,work:impl FnOnce(mpsc::SyncSender<Result<Value>>)->Work,timeout:Duration)->Result<Value>{
-  let(tx,rx)=mpsc::sync_channel(1);self.tx.as_ref().ok_or("Resident GPU closed")?.try_send(work(tx)).map_err(|_|err("Resident GPU queue unavailable"))?;rx.recv_timeout(timeout).map_err(|_|err("Resident GPU deadline"))?
+ fn call(&mut self,work:impl FnOnce(mpsc::SyncSender<Result<Value>>)->Work,timeout:Duration)->Result<Value>{
+  let(tx,rx)=mpsc::sync_channel(1);self.tx.as_ref().ok_or("Resident GPU closed")?.try_send(work(tx)).map_err(|_|err("Resident GPU queue unavailable"))?;match rx.recv_timeout(timeout){
+   Ok(Ok(v))=>Ok(v),Ok(Err(e))=>Err(classify_child(&mut self.child,e)),
+   Err(mpsc::RecvTimeoutError::Disconnected)=>Err(classify_child(&mut self.child,err("Resident GPU response disconnected"))),
+   Err(mpsc::RecvTimeoutError::Timeout)=>Err(err("Resident GPU deadline"))
+  }
  }
  pub(crate) fn prepare(&mut self,start:u64,count:u32)->Result<Value>{
   let t=Instant::now();if count as usize>self.capacity{return Err(err("Resident window exceeds slots"))}
@@ -188,6 +210,7 @@ impl Session{
   }
   Ok(json!({"format":"pq10_rec2020","surface":"d3d11_resident_texture","start":start,"count":count,"cache_bytes":self.lru.len()*self.frame_bytes,"cache_hits":hits,"prepare_ms":t.elapsed().as_millis(),"frames":records,"scope":"GPU surface prepared; physical display not measured"}))
  }
+ pub(crate) fn cached_frames(&self)->Vec<u64>{self.lru.iter().map(|(f,_)|*f).collect()}
  pub(crate) fn show(&mut self,frame:u64)->Result<Value>{let slot=self.lru.iter().find(|e|e.0==frame).ok_or("Resident frame not prepared")?.1;self.call(|reply|Work::Show{frame,slot,reply},Duration::from_secs(4))}
 }
 impl Drop for Session{fn drop(&mut self){self.cancel.store(true,Ordering::Release);let _=self.child.kill();let _=self.child.wait();drop(self.tx.take());if let Some(t)=self.thread.take(){if t.is_finished(){let _=t.join();}}}}
@@ -196,6 +219,7 @@ impl Drop for Session{fn drop(&mut self){self.cancel.store(true,Ordering::Releas
 #[cfg(test)]mod native_timeline_tests{
  use super::*;
  fn index()->douno_media_io::vfr::Index{douno_media_io::vfr::Index{version:1,source:String::new(),width:8,height:6,num:1,den:30000,pts:vec![0,1001,3003,4004],key_ordinals:vec![0,2],end:5005,rgb_hash:String::new(),transfer:"smpte2084".into(),primaries:"bt2020".into(),matrix:"bt2020nc".into(),range:"tv".into()}}
+ #[test]fn device_loss_type_not_message(){assert!(device_lost(&DeviceLost));assert!(!device_lost(err("native HDR device lost").as_ref()));}
  #[test]fn eviction_and_pinning(){
   assert_eq!(choose_slot([Some((7,2)),Some((8,9))],&[7,9],9),Some(1));
   assert_eq!(choose_slot([Some((7,2)),Some((8,9))],&[7,8,9],9),None);
