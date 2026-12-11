@@ -45,6 +45,15 @@ for target,prim,tr,mat in [("pq","bt2020","smpte2084","bt2020nc"),("hlg","bt2020
 assert len({x["report"]["linear_sequence_sha256"] for x in rows})==1
 assert len({x["report"]["master_pcm_sha256"] for x in rows})==1
 assert before==cmd("edit-status",j) and all(sha(p)==h for p,h in sources.items())
+# A dynamic scene must cross several windows without restarting Chromium.
+q["bands"][-1]["graphics"][0]["keys"].append({"frame":89,"rect":[0,0,.5,.5],"opacity":.25})
+scene.write_text(json.dumps(q))
+dynamic=cmd("chromium-deliver",j,scene,browser,cfg,"pq",mix,root/"dynamic-delivery.mp4",cache)
+g=dynamic["graphics"]
+assert g["persistent_browser"] and not g["static_scene"] and g["browser_starts"]==1 and g["window_frames"]<90,g
+assert dynamic["frames"]==90 and dynamic["first_rgb48_sha256"]==ref
+assert dynamic["linear_sequence_sha256"]!=rows[0]["report"]["linear_sequence_sha256"]
+assert dynamic["master_pcm_sha256"]==rows[0]["report"]["master_pcm_sha256"]
 q["revision"]=0;scene.write_text(json.dumps(q));bad=root/"stale-delivery.mp4";assert "Stale" in cmd("chromium-deliver",j,scene,browser,cfg,"pq",mix,bad,cache,ok=False);assert not bad.exists()
-report={"status":"PASS","targets":rows,"same_linear_and_pcm":True,"pq_first_frame_exact_proof":True,"stale_rejected":True,"source_unchanged":True}
+report={"status":"PASS","targets":rows,"same_linear_and_pcm":True,"pq_first_frame_exact_proof":True,"stale_rejected":True,"source_unchanged":True,"dynamic_persistent":dynamic}
 (root/"universal-delivery-report.json").write_text(json.dumps(report,indent=2));print(json.dumps({"status":"PASS","targets":[{k:v for k,v in x.items() if k!="report"}|{"browser_starts":x["report"]["graphics"]["browser_starts"],"window_hits":x["report"]["graphics"]["window_hits"],"render_encode_ms":x["report"]["render_encode_ms"],"total_ms":x["report"]["total_ms"]} for x in rows]}),flush=True)
