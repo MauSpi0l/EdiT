@@ -21,3 +21,5 @@ pub mod craft_interleave;
 pub mod craft_provider;
 
 pub mod craft_channel;
+
+pub mod format_router;
