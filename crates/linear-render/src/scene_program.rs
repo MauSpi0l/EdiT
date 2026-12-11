@@ -52,7 +52,7 @@ impl SceneProgram{
    if c.protection.len()>32||c.protection.iter().any(|p|!p.valid())||!(0.0..=1.).contains(&c.strength)||!keys_valid(&c.keys,0.,1.)||c.region.as_ref().is_some_and(|m|!m.validate()){return Err("Invalid scene curve control".into())}
    curves.push(PreparedCurve{axis:c.axis,coordinates:c.coordinates,curve:c.geometry_at(frame)?.prepare()?,strength:animated(&c.keys,frame,c.strength),region:c.region.clone(),protection:c.protection.clone()});
   }
-  let mut surfaces=Vec::new();for s in &self.surfaces{if matches!(s.x_axis,Axis::Rgb)||matches!(s.y_axis,Axis::Rgb)||!(0.0..=1.).contains(&s.strength){return Err("Invalid transfer surface control".into())}surfaces.push((s.x_axis,s.y_axis,s.target,s.grid.prepare()?,s.strength));}let luma=gamut.luma().map(|v|v as f32);let gpu_passes=self.gpu_plan(&curves,luma,gamut);if self.constraint_layers.len()>8{return Err("Constraint layer budget".into())}let mut constraint_layers=vec![];for l in &self.constraint_layers{if let Some(g)=&l.goal{g.validate()?;}constraint_layers.push((l.primaries.prepare(gamut)?,l.goal.clone()));}Ok(Prepared{constraint_layers,gpu_passes,gamut,luma,primaries:self.primaries.prepare(gamut)?,curves,surfaces,detail:self.detail.filter(|d|d.filter.amount!=0.)})
+  let mut surfaces=Vec::new();for s in &self.surfaces{if matches!(s.x_axis,Axis::Rgb)||matches!(s.y_axis,Axis::Rgb)||!(0.0..=1.).contains(&s.strength){return Err("Invalid transfer surface control".into())}surfaces.push((s.x_axis,s.y_axis,s.target,s.grid.prepare()?,s.strength));}let luma=gamut.luma().map(|v|v as f32);let gpu_passes=self.gpu_plan(&curves,luma,gamut,frame);if self.constraint_layers.len()>8{return Err("Constraint layer budget".into())}let mut constraint_layers=vec![];for l in &self.constraint_layers{if let Some(g)=&l.goal{g.validate()?;}if let Some(g)=&l.goal{if let Some(g)=g.at(frame){constraint_layers.push((l.primaries.prepare(gamut)?,Some(g)));}}else{constraint_layers.push((l.primaries.prepare(gamut)?,None));}}Ok(Prepared{constraint_layers,gpu_passes,gamut,luma,primaries:self.primaries.prepare(gamut)?,curves,surfaces,detail:self.detail.filter(|d|d.filter.amount!=0.)})
  }
 }
 impl PreparedCurve{
@@ -133,13 +133,13 @@ impl Canvas{
 /// A narrowly admitted GPU program. Every other operator requires the CPU
 /// reference, never silent substitution by an SDR-clipping kernel.
 impl SceneProgram{
- fn gpu_plan(&self,curves:&[PreparedCurve],luma:[f32;3],gamut:Gamut)->Option<Vec<GpuPass>>{
+ fn gpu_plan(&self,curves:&[PreparedCurve],luma:[f32;3],gamut:Gamut,frame:u64)->Option<Vec<GpuPass>>{
   if self.detail.is_some()||!self.surfaces.is_empty(){return None}
   let mut passes=Vec::new();for c in &self.primaries.controls{if let Some(pass)=affine_pass(c,None,luma,gamut)?{passes.push(pass);}}
 
   for c in curves{if c.strength==0.{continue}if !matches!(c.coordinates,Coordinates::Linear)||c.region.is_some()||!c.protection.is_empty(){return None}
    let (mut data,extra)=c.curve.gpu_pack()?;data.insert(0,[luma[0],luma[1],luma[2],0.]);let axis=match c.axis{Axis::Rgb=>0,Axis::Red=>1,Axis::Green=>2,Axis::Blue=>3,Axis::Luminance=>4};passes.push(GpuPass::Curve{data,axis,strength:c.strength,extra});
-  }for l in &self.constraint_layers{let [c]=l.primaries.controls.as_slice()else{return None};if c.strength!=1.{return None}if let Some(pass)=affine_pass(c,l.goal.as_ref(),luma,gamut)?{passes.push(pass);}}Some(passes)
+  }for l in &self.constraint_layers{let [c]=l.primaries.controls.as_slice()else{return None};if c.strength!=1.{return None}let goal=match &l.goal{Some(g)=>{let Some(g)=g.at(frame)else{continue};Some(g)},None=>None};if let Some(pass)=affine_pass(c,goal.as_ref(),luma,gamut)?{passes.push(pass);}}Some(passes)
  }
 }
 /// Explicit float RGB camera-log adapter: decode before compositing, preserve

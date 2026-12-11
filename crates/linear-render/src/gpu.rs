@@ -143,6 +143,12 @@ mod native{
      let want=a.iter().map(|p|Pixel{rgb:p.rgb.map(|v|v*(1.-0.67)+c.sample(v as f64).unwrap()as f32*0.67),a:1.}).collect::<Vec<_>>();let error=compare(&got,&want,2e-5);println!("CE2_GPU_CURVE_PARITY {:?} {} max_abs_error={error}",interpolation,extra);
     }
    }
+   // Real affine dispatch with regional mask; CPU reference for each sample.
+   let a=(0..4096).map(|i|Pixel::from_straight([0.12+i as f32/65536.,0.18,0.25],1.)).collect::<Vec<_>>();
+   let data=[[1.2,0.,0.,0.01],[0.,1.2,0.,0.],[0.,0.,1.2,-0.01],[0.212639,0.7151687,0.0721923,1.],[0.,0.,0.,1.],[0.,0.,-1.,-1.],[0.25,0.25,0.5,0.5],[0.,0.,0.,-1.],[0.,1.,0.,0.]];
+   let mut got=a.clone();g.begin(&a).unwrap();g.affine(&data,1.,[64,0,0,64,64]).unwrap();g.finish(&mut got).unwrap();
+   let want=a.iter().enumerate().map(|(i,p)|{let u=(i%64)as f32/64.+0.5/64.;let v=(i/64)as f32/64.+0.5/64.;let dx=(0.25-u).max(u-0.75).max(0.);let dy=(0.25-v).max(v-0.75).max(0.);let t=(dx.hypot(dy)/0.02).clamp(0.,1.);let w=t*t*(3.-2.*t);Pixel{rgb:std::array::from_fn(|k|p.rgb[k]*(1.-w)+(p.rgb[k]*1.2+[0.01,0.,-0.01][k])*w),a:1.}}).collect::<Vec<_>>();
+   let error=compare(&got,&want,2e-5);println!("CE2_GPU_AFFINE_MASK_PARITY max_abs_error={error}");
    // Nontrivial cube: every tetrahedron, non-identity channel interaction, domain endpoints.
    let l=douno_color::advanced::Lut3d{size:3,min:[0.;3],max:[1.;3],data:(0..27).map(|i|{let x=(i%3)as f32/2.;let y=(i/3%3)as f32/2.;let z=(i/9)as f32/2.;[0.1+0.6*x+0.2*y*z,0.05+0.7*y+0.2*x*z,0.1+0.6*z+0.2*x*y]}).collect()};
    let bg=(0..4096).map(|i|Pixel{rgb:[(i%17)as f32/16.,(i/17%17)as f32/16.,(i/289%17)as f32/16.],a:1.}).collect::<Vec<_>>();

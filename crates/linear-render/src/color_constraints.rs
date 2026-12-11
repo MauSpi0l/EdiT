@@ -119,13 +119,14 @@ impl Region{fn valid(self)->bool{[self.x,self.y,self.w,self.h].iter().all(|v|v.i
 pub enum GoalKind{Shadows,Contrast,Saturation,Ambience,Reference,Tonal}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Goal{pub kind:GoalKind,pub amount:f32,pub region:Option<Region>,pub protected_region:Option<Region>,pub protected_color:Option<[f32;3]>,pub color_radius:f32,pub target_rgb:Option<[f32;3]>,pub protect_highlights:bool}
+pub struct Goal{#[serde(default,skip_serializing_if="Vec::is_empty")]pub protected_track:Vec<crate::tracking::MaskKey>,pub kind:GoalKind,pub amount:f32,pub region:Option<Region>,pub protected_region:Option<Region>,pub protected_color:Option<[f32;3]>,pub color_radius:f32,pub target_rgb:Option<[f32;3]>,pub protect_highlights:bool}
 impl Goal{
  pub fn validate(&self)->Result<()>{
-  if !self.amount.is_finite()||!(-1.0..=1.).contains(&self.amount)||self.region.is_some_and(|r|!r.valid())||self.protected_region.is_some_and(|r|!r.valid())||!self.color_radius.is_finite()||self.color_radius<0.||self.target_rgb.iter().chain(self.protected_color.iter()).flatten().any(|x|!x.is_finite()||x.abs()>1024.){return Err("Invalid visual goal".into())}
+  if !crate::tracking::valid(&self.protected_track)||(!self.protected_track.is_empty()&&self.protected_region.is_none())||!self.amount.is_finite()||!(-1.0..=1.).contains(&self.amount)||self.region.is_some_and(|r|!r.valid())||self.protected_region.is_some_and(|r|!r.valid())||!self.color_radius.is_finite()||self.color_radius<0.||self.target_rgb.iter().chain(self.protected_color.iter()).flatten().any(|x|!x.is_finite()||x.abs()>1024.){return Err("Invalid visual goal".into())}
   if matches!(self.kind,GoalKind::Reference|GoalKind::Tonal)&&self.target_rgb.is_none(){return Err("Explicit target color or tonal value required".into())}
   Ok(())
  }
+ pub fn at(&self,frame:u64)->Option<Self>{let mut g=self.clone();if !g.protected_track.is_empty(){if frame<g.protected_track[0].frame||frame>g.protected_track.last()?.frame{return None}let r=g.protected_region.as_mut()?;let c=crate::tracking::center(&g.protected_track,frame,[r.x+r.w/2.,r.y+r.h/2.]);r.x=(c[0]-r.w/2.).clamp(0.,1.-r.w);r.y=(c[1]-r.h/2.).clamp(0.,1.-r.h);g.protected_track.clear();}Some(g)}
  pub fn influence(&self,x:[f32;3],uv:[f32;2],l:[f32;3])->f32{
   let smooth=|t:f32|{let t=t.clamp(0.,1.);t*t*(3.-2.*t)};
   let mut w=1.;if let Some(r)=self.region{if !r.contains(uv){return 0.}let d=(uv[0]-r.x).min(r.x+r.w-uv[0]).min(uv[1]-r.y).min(r.y+r.h-uv[1]);w*=smooth(d/0.02);}
@@ -135,7 +136,7 @@ impl Goal{
  }
  pub fn label(&self,base:&SceneProgram,gamut:Gamut,mut samples:Vec<Sample>)->Result<Vec<Sample>>{
   self.validate()?;let values=eval(base,gamut,&samples)?;let l=gamut.luma().map(|v|v as f32);
-  for (s,x) in samples.iter_mut().zip(values){let y=x[0]*l[0]+x[1]*l[1]+x[2]*l[2];let protected=self.protected_region.is_some_and(|r|r.contains(s.uv))||self.protected_color.is_some_and(|c|norm(c,x)<=self.color_radius as f64)||self.protect_highlights&&y>=0.5||self.region.is_some_and(|r|!r.contains(s.uv));
+  for (s,x) in samples.iter_mut().zip(values){let Some(g)=self.at(s.frame)else{s.protect=true;s.target=None;continue};let y=x[0]*l[0]+x[1]*l[1]+x[2]*l[2];let protected=g.protected_region.is_some_and(|r|r.contains(s.uv))||self.protected_color.is_some_and(|c|norm(c,x)<=self.color_radius as f64)||self.protect_highlights&&y>=0.5||self.region.is_some_and(|r|!r.contains(s.uv));
    s.protect=protected;s.target=if protected{None}else{match self.kind{
     GoalKind::Shadows if y<=0.15=>Some(x.map(|v|v*2f32.powf(self.amount))),
     GoalKind::Shadows=>None,
@@ -169,7 +170,7 @@ pub fn actual_c6(r:&Request,proposal:&mut Proposal,recipe:&crate::creative_color
 
 pub fn neutral_c6_recipe()->crate::creative_color::Recipe{use crate::creative_color::{Recipe,Style};Recipe{version:1,name:"CE2 reference C6 neutral".into(),client:String::new(),style:Style::Natural,second:Style::Natural,mix_ppm:0,intensity_ppm:1000000,depth:0,warmth:0,color:0,softness:0,preserve_warm_ppm:0,adaptive:true,palette:vec![]}}
 
-#[cfg(test)]mod regional_tests{use super::*;#[test]fn preserve_same_color_inside_region(){let g=Goal{kind:GoalKind::Ambience,amount:1.,region:None,protected_region:Some(Region{x:0.4,y:0.4,w:0.2,h:0.2}),protected_color:None,color_radius:0.04,target_rgb:None,protect_highlights:false};let p=candidate(&SceneProgram::default(),[0.,0.,0.,0.,0.05,0.,-0.05],Some(&g)).prepare(0).unwrap();let x=ScenePixel::new([0.3;3],1.,Gamut::Bt709).unwrap();assert_eq!(p.apply(x,0.5,0.5).unwrap(),x);assert_ne!(p.apply(x,0.1,0.1).unwrap(),x);}}
+#[cfg(test)]mod regional_tests{use super::*;#[test]fn preserve_same_color_inside_region(){let g=Goal{protected_track:vec![],kind:GoalKind::Ambience,amount:1.,region:None,protected_region:Some(Region{x:0.4,y:0.4,w:0.2,h:0.2}),protected_color:None,color_radius:0.04,target_rgb:None,protect_highlights:false};let p=candidate(&SceneProgram::default(),[0.,0.,0.,0.,0.05,0.,-0.05],Some(&g)).prepare(0).unwrap();let x=ScenePixel::new([0.3;3],1.,Gamut::Bt709).unwrap();assert_eq!(p.apply(x,0.5,0.5).unwrap(),x);assert_ne!(p.apply(x,0.1,0.1).unwrap(),x);}}
 
 #[cfg(test)]mod c6_comparison_tests{
  use super::*;
