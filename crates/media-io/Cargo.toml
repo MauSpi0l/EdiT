@@ -9,3 +9,5 @@ douno-core.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 serde.workspace = true
+
+memmap2 = "=0.9.12"

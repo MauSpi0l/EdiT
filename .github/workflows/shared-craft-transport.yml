@@ -1,0 +1,58 @@
+name: Shared Craft transport phase 2
+on:
+  push:
+    branches: ['feature/shared-craft-transport']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: craft-shared-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-media-io -p douno-core -p douno-color -p douno-timeline
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --test craft_compositor_channel --no-run
+      - run: cargo +1.85.0 build --locked -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 generate-lockfile --manifest-path tools/craft-media-bridge/Cargo.toml
+      - run: cargo +1.95.0 build --release --locked --manifest-path tools/craft-media-bridge/Cargo.toml
+      - if: runner.os == 'Linux'
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          python3 tools/craft-media-bridge/verify.py tools/craft-media-bridge/target/release/edit-craft-media "$RUNNER_TEMP/fixtures"
+          DOUNO_CRAFT_MEDIA="$PWD/tools/craft-media-bridge/target/release/edit-craft-media" EDIT_CRAFT_FIXTURES="$RUNNER_TEMP/fixtures" cargo +1.85.0 test --locked -p douno-linear-render --test craft_compositor_channel -- --ignored
+          python3 tools/craft-media-bridge/shared_bench.py tools/craft-media-bridge/target/release/edit-craft-media "$RUNNER_TEMP/fixtures" "$RUNNER_TEMP/shared"
+          python3 tools/craft-media-bridge/format_matrix.py tools/craft-media-bridge/target/release/edit-craft-media target/debug/douno-studio "$RUNNER_TEMP/formats"
+          python3 tools/craft-media-bridge/editorial_compat.py target/debug/douno-studio "$RUNNER_TEMP/editorial"
+          cargo +1.85.0 test --locked -p douno-studio --test commands
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $env:Path += ";C:\ProgramData\chocolatey\bin" }
+          $env:DOUNO_CRAFT_MEDIA = (Resolve-Path "tools/craft-media-bridge/target/release/edit-craft-media.exe").Path
+          $env:EDIT_CRAFT_FIXTURES = Join-Path $env:RUNNER_TEMP "fixtures"
+          python tools/craft-media-bridge/verify.py $env:DOUNO_CRAFT_MEDIA $env:EDIT_CRAFT_FIXTURES
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.85.0 test --locked -p douno-linear-render --test craft_compositor_channel -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/craft-media-bridge/shared_bench.py $env:DOUNO_CRAFT_MEDIA $env:EDIT_CRAFT_FIXTURES (Join-Path $env:RUNNER_TEMP "shared")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shared-transport-evidence-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/fixtures/report.json
+            ${{ runner.temp }}/shared/shared-report.json
+            ${{ runner.temp }}/formats/matrix.json
+            ${{ runner.temp }}/editorial/editorial-proof.json

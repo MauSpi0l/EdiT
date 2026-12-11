@@ -34,19 +34,31 @@ pub(crate) fn run_bounded(cmd:&mut Command,max:usize,cancel:&dyn Fn()->bool)->Re
 fn fixed<const N:usize>(data:&[u8],at:usize)->Result<[u8;N]>{data.get(at..at+N).ok_or("truncated Craft packet")?.try_into().map_err(Into::into)}
 #[derive(Debug)]pub struct Frame{pub pts:i64,pub rgba:Vec<u8>}
 #[derive(Debug)]pub struct Batch{pub width:u32,pub height:u32,pub timescale:u32,pub frames:Vec<Frame>,pub ipc_us:u64}
-pub fn parse_video(data:&[u8],index:&crate::vfr::Index,start:usize,count:usize)->Result<Batch>{
+/// Borrowed, fully validated wire payload. No per-frame allocation or pixel copying.
+pub struct BatchView<'a>{pub width:u32,pub height:u32,pub timescale:u32,data:&'a[u8],count:usize,size:usize}
+impl<'a> BatchView<'a>{
+ pub fn frames(&self)->impl Iterator<Item=(i64,&'a[u8])>+'a{
+  let(data,size,count)=(self.data,self.size,self.count);
+  (0..count).map(move|i|{let at=24+i*(size+8);(i64::from_le_bytes(data[at..at+8].try_into().unwrap()),&data[at+8..at+8+size])})
+ }
+ pub fn to_owned(&self)->Batch{Batch{width:self.width,height:self.height,timescale:self.timescale,frames:self.frames().map(|(pts,rgba)|Frame{pts,rgba:rgba.to_vec()}).collect(),ipc_us:0}}
+}
+pub fn parse_video_view<'a>(data:&'a[u8],index:&crate::vfr::Index,start:usize,count:usize)->Result<BatchView<'a>>{
  index.validate()?;
+ parse_video_view_validated(data,index,start,count)
+}
+/// Only for the session-owned, independently prepared immutable index.
+pub(crate) fn parse_video_view_validated<'a>(data:&'a[u8],index:&crate::vfr::Index,start:usize,count:usize)->Result<BatchView<'a>>{
  if data.get(..8)!=Some(b"EDAV0001")||!(1..=8).contains(&count)||start.checked_add(count).is_none_or(|n|n>index.pts.len()){return Err("invalid video request or protocol".into())}
  let n=u32::from_le_bytes(fixed(data,8)?)as usize;let scale=u32::from_le_bytes(fixed(data,12)?);let w=u32::from_le_bytes(fixed(data,16)?);let h=u32::from_le_bytes(fixed(data,20)?);
  if n!=count||scale==0||w==0||h==0||w>7680||h>4320{return Err("invalid video header".into())}
  let size=(w as usize).checked_mul(h as usize).and_then(|n|n.checked_mul(4)).ok_or("size overflow")?;
  if size.checked_mul(count).is_none_or(|n|n>64*1024*1024)||data.len()!=24+count*(size+8){return Err("video length mismatch".into())}
- let mut frames=Vec::with_capacity(count);
- for i in 0..count{let at=24+i*(size+8);let pts=i64::from_le_bytes(fixed(data,at)?);let expected=index.pts[start+i];
- if i128::from(pts)*i128::from(index.den)!=i128::from(expected)*i128::from(index.num)*i128::from(scale){return Err("Craft PTS differs from independent EdiT index".into())}
- frames.push(Frame{pts,rgba:data[at+8..at+8+size].to_vec()});}
- Ok(Batch{width:w,height:h,timescale:scale,frames,ipc_us:0})
+ let view=BatchView{width:w,height:h,timescale:scale,data,count,size};
+ for (i,(pts,_)) in view.frames().enumerate(){let expected=index.pts[start+i];if i128::from(pts)*i128::from(index.den)!=i128::from(expected)*i128::from(index.num)*i128::from(scale){return Err("Craft PTS differs from independent EdiT index".into())}}
+ Ok(view)
 }
+pub fn parse_video(data:&[u8],index:&crate::vfr::Index,start:usize,count:usize)->Result<Batch>{Ok(parse_video_view(data,index,start,count)?.to_owned())}
 /// Verify source once per batch before and after transport, not per frame.
 pub fn video(path:&Path,source_sha:&str,index:&crate::vfr::Index,start:usize,count:usize,cancel:&dyn Fn()->bool)->Result<Batch>{
  if !(1..=8).contains(&count)||start.checked_add(count).is_none_or(|n|n>4096){return Err("Craft batch outside budget".into())}
