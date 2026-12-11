@@ -91,7 +91,7 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     page.locator('#nudgeRight').click();expect(page.locator('#status')).to_contain_text('fuera de rango',timeout=15000)
     assert json.loads(cmd('edit-status',journal))['revision']==1
     page.locator('#snapTimeline').check()
-    page.locator('#frame').fill('15');page.locator('#show').click();expect(page.locator('#status')).to_contain_text('Cuadro nativo · 15',timeout=90000)
+    page.locator('#frame').fill('15');page.locator('#show').click();expect(page.locator('#status')).to_contain_text('Cuadro nativo SDR · 15',timeout=90000)
     rgb=page.locator('#proof').evaluate("c=>Array.from(c.getContext('2d').getImageData(c.width/2|0,c.height/2|0,1,1).data)")
     reference=p/'reference.ppm';cmd('sequence-proof',journal,15,480,reference)
     magic,dimensions,maximum,pixels=reference.read_bytes().split(b'\n',3)
