@@ -33,7 +33,7 @@ impl Signal{
 /// Metadata on the actual admitted legacy raster. Original source tags are recorded
 /// separately by the provider. No claim that an 8-bit source gains information.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
-#[serde(rename_all="snake_case")]pub enum RasterDomain{Legacy709Scene,Srgb,Linear709,Linear2020Relative,Pq2020}
+#[serde(rename_all="snake_case")]pub enum RasterDomain{Legacy709Scene,Srgb,Linear709,Linear2020Relative,Pq2020,Hlg2020}
 impl RasterDomain{
  pub fn legacy(t:Transfer)->Self{match t{Transfer::Bt709=>Self::Legacy709Scene,Transfer::Srgb=>Self::Srgb,Transfer::Linear=>Self::Linear709}}
  pub fn sdr_transfer(self)->Option<Transfer>{match self{Self::Legacy709Scene=>Some(Transfer::Bt709),Self::Srgb=>Some(Transfer::Srgb),Self::Linear709=>Some(Transfer::Linear),_=>None}}
