@@ -81,9 +81,9 @@ fn complexity(x:[f32;7])->f64{x.iter().map(|v|v.abs()as f64).sum()}
 pub fn solve(r:&Request)->Result<Proposal>{
  valid(r)?;let b=eval(&r.base,r.gamut,&r.train)?;let h=eval(&r.base,r.gamut,&r.holdout)?;
  let before=score(r,&r.train,&b,&b,0.);let hb=score(r,&r.holdout,&h,&h,0.);
- let mut x=[0.;7];let mut best=before;let mut evaluated=0;
+ let mut x=[0f32;7];let mut best=before;let mut evaluated=0;
  for step in [0.5,0.25,0.125,0.0625,0.03125]{
-  for _ in 0..2{let mut changed=false;for i in 0..7{let current=x;for sign in [-1.,1.]{let mut a=current;let scale=if i>=4{0.1}else{1.};a[i]=(a[i]+sign*step*scale).clamp(-2.*scale,2.*scale);if a==x{continue}
+  for _ in 0..2{let mut changed=false;for i in 0..7{let current=x;for sign in [-1.,1.]{let mut a=current;let scale:f32=if i>=4{0.1}else{1.};a[i]=(a[i]+sign*step*scale).clamp(-2.*scale,2.*scale);if a==x{continue}
    let p=candidate(&r.base,a);evaluated+=1;if let Ok(out)=eval(&p,r.gamut,&r.train){let s=score(r,&r.train,&b,&out,complexity(a));if feasible(r,s)&&s.total+1e-10<best.total{x=a;best=s;changed=true;}}
   }}if !changed{break}}
  }
@@ -106,3 +106,54 @@ pub fn compare_c6(r:&Request,proposal:&mut Proposal,c6:&[[f32;3]])->Result<()>{
  #[test]fn no_leakage_and_no_change(){let mut r=request();r.holdout=r.train.clone();assert!(solve(&r).is_err());let mut r=request();for s in r.train.iter_mut().chain(&mut r.holdout){if s.target.is_some(){s.target=Some(s.rgb)}}assert!(!solve(&r).unwrap().accepted);}
  #[test]fn disjoint_holdout_veto(){let mut r=request();for s in &mut r.holdout{if s.target.is_some(){s.target=Some(s.rgb.map(|v|v*0.5));}}let p=solve(&r).unwrap();assert!(!p.accepted);assert_eq!(p.parameters,[0.;7]);}
 }
+
+/// Normalized video-space rectangles; the caller deliberately labels the
+/// protected face/product instead of pretending to infer identity.
+#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Region{pub x:f32,pub y:f32,pub w:f32,pub h:f32}
+impl Region{fn valid(self)->bool{[self.x,self.y,self.w,self.h].iter().all(|v|v.is_finite())&&self.x>=0.&&self.y>=0.&&self.w>0.&&self.h>0.&&self.x+self.w<=1.&&self.y+self.h<=1.}fn contains(self,[x,y]:[f32;2])->bool{x>=self.x&&x<=self.x+self.w&&y>=self.y&&y<=self.y+self.h}}
+#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum GoalKind{Shadows,Contrast,Saturation,Ambience,Reference,Tonal}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Goal{pub kind:GoalKind,pub amount:f32,pub region:Option<Region>,pub protected_region:Option<Region>,pub protected_color:Option<[f32;3]>,pub color_radius:f32,pub target_rgb:Option<[f32;3]>,pub protect_highlights:bool}
+impl Goal{
+ pub fn label(&self,base:&SceneProgram,gamut:Gamut,mut samples:Vec<Sample>)->Result<Vec<Sample>>{
+  if !self.amount.is_finite()||!(-1.0..=1.).contains(&self.amount)||self.region.is_some_and(|r|!r.valid())||self.protected_region.is_some_and(|r|!r.valid())||!self.color_radius.is_finite()||self.color_radius<0.||self.target_rgb.iter().chain(self.protected_color.iter()).flatten().any(|x|!x.is_finite()||x.abs()>1024.){return Err("Invalid visual goal".into())}
+  if matches!(self.kind,GoalKind::Reference|GoalKind::Tonal)&&self.target_rgb.is_none(){return Err("Explicit target color or tonal value required".into())}
+  let values=eval(base,gamut,&samples)?;let l=gamut.luma().map(|v|v as f32);
+  for (s,x) in samples.iter_mut().zip(values){let y=x[0]*l[0]+x[1]*l[1]+x[2]*l[2];let protected=self.protected_region.is_some_and(|r|r.contains(s.uv))||self.protected_color.is_some_and(|c|norm(c,x)<=self.color_radius as f64)||self.protect_highlights&&y>=0.5||self.region.is_some_and(|r|!r.contains(s.uv));
+   s.protect=protected;s.target=if protected{None}else{match self.kind{
+    GoalKind::Shadows if y<=0.15=>Some(x.map(|v|v*2f32.powf(self.amount))),
+    GoalKind::Shadows=>None,
+    GoalKind::Contrast=>Some(x.map(|v|v+(y-0.18)*(2f32.powf(self.amount)-1.))),
+    GoalKind::Saturation=>Some(x.map(|v|y+(v-y)*2f32.powf(self.amount))),
+    GoalKind::Ambience=>Some([x[0]+self.amount*0.05,x[1],x[2]-self.amount*0.05]),
+    GoalKind::Reference=>self.target_rgb.map(|t|std::array::from_fn(|i|x[i]+(t[i]-x[i])*self.amount.abs())),
+    GoalKind::Tonal=>self.target_rgb.map(|t|x.map(|v|v+(t[0]-y)*self.amount.abs())),
+   }};
+  }Ok(samples)
+ }
+}
+/// Execute the existing C6 auto + creative workflow on training samples only,
+/// then apply its actual graph to the identical SDR holdout and score it.
+pub fn actual_c6(r:&Request,proposal:&mut Proposal,recipe:&crate::creative_color::Recipe)->Result<bool>{
+ if r.gamut!=Gamut::Bt709{return Ok(false)}
+ let before=eval(&r.base,r.gamut,&r.train)?;let hold=eval(&r.base,r.gamut,&r.holdout)?;
+ if before.iter().chain(&hold).flatten().any(|x|!(0.0..=1.).contains(x)){return Ok(false)}
+ let mut frames=std::collections::BTreeMap::<u64,Vec<[f32;3]>>::new();for (s,x) in r.train.iter().zip(before){frames.entry(s.frame).or_default().push(x);}
+ if frames.len()>5{return Ok(false)}let w=frames.values().next().unwrap().len();if w==0||w>192||frames.values().any(|v|v.len()!=w){return Ok(false)}
+ // C6 uses a rectangular sample raster. For the Studio 16x16 grid,
+ // preserve its actual geometry and sample order (otherwise abstain).
+ let side=(w as f64).sqrt()as usize;if side*side!=w{return Ok(false)}
+ for frame in frames.keys(){let samples=r.train.iter().filter(|p|p.frame==*frame);for (i,p) in samples.enumerate(){let u=(i%side)as f32/side as f32+0.5/side as f32;let v=(i/side)as f32/side as f32+0.5/side as f32;if (p.uv[0]-u).abs()>1e-6||(p.uv[1]-v).abs()>1e-6{return Ok(false)}}}
+ let positions=frames.keys().copied().collect::<Vec<_>>();let samples=frames.into_values().collect::<Vec<_>>();let n=r.train.iter().chain(&r.holdout).map(|s|s.frame).max().unwrap().checked_add(1).ok_or("frame overflow")?;
+ let base=crate::color_program::Program::Sdr{nodes:vec![],output:0,lut_cube:None};
+ let p=crate::color_intelligence::workflow(&base,n,&positions,&samples,side,side,None,recipe,1000000)?;
+ let compiled=p.program.compile(n)?;let out=r.holdout.iter().zip(hold).map(|(s,x)|compiled.prepare(s.frame).apply(x,s.uv[0],s.uv[1])).collect::<Vec<_>>();
+ compare_c6(r,proposal,&out)?;Ok(true)
+}
+
+pub fn neutral_c6_recipe()->crate::creative_color::Recipe{use crate::creative_color::{Recipe,Style};Recipe{version:1,name:"CE2 reference C6 neutral".into(),client:String::new(),style:Style::Natural,second:Style::Natural,mix_ppm:0,intensity_ppm:1000000,depth:0,warmth:0,color:0,softness:0,preserve_warm_ppm:0,adaptive:true,palette:vec![]}}

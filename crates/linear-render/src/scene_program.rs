@@ -135,7 +135,7 @@ impl SceneProgram{
   let mut out=Vec::new();for c in &self.primaries.controls{
    if c.influence!=Influence::All{return None}
    let [Primary::Exposure{ev}]=c.operations.as_slice()else{return None};let g=2f32.powf(*ev);
-   if !g.is_finite()||g<=0.{return None}if g!=1.&&c.strength!=0.{out.push((g,c.strength));}
+   if !(-16.0..=16.).contains(ev)||!g.is_finite()||g<=0.{return None}if g!=1.&&c.strength!=0.{out.push((g,c.strength));}
   }Some(out)
  }
  fn gpu_plan(&self,curves:&[PreparedCurve],luma:[f32;3])->Option<Vec<GpuPass>>{
@@ -196,3 +196,6 @@ pub fn surface_samples(grid:&GridSpec,n:usize)->Result<Vec<f64>>{
 }
 
 impl SceneProgram{pub fn audit_neutral_709(&self,frame:u64,lo:f32,hi:f32,count:usize)->Result<serde_json::Value>{self.audit_neutral(frame,Gamut::Bt709,lo,hi,count,0.5,0.5)}}
+
+pub fn working_hdr_gamut()->Gamut{Gamut::Bt2020}
+pub fn working_sdr_gamut()->Gamut{Gamut::Bt709}
