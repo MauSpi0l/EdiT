@@ -297,6 +297,40 @@ pub fn hdr_monitor_probe(journal:&Path,out:&Path,frames:&[u64],r:&Runner)->Resul
  let report=json!({"scope":"native PQ10 packet only; not physical presentation","revision":p.status.revision,"width":engine.width,"height":engine.height,"decoder_opens":engine.opens,"elapsed_ms":t.elapsed().as_millis(),"frames":records});
  save_new(&stage.0.join("report.json"),&report)?;fs::rename(&stage.0,out)?;Ok(report)
 }
+/// Portable execution of the exact interactive capture and resident sink
+/// contract, with a CPU oracle; no claim about physical GPU presentation.
+pub fn chromium_monitor_probe(journal:&Path,q:&chromium_layers::Request,exe:&Path,out:&Path,r:&Runner)->Result<Value>{
+ use linear::{tiles::{HdrSurfaceSink,Region},compositor::{Pixel,Blend}};
+ struct Oracle{width:usize,cfg:linear::hdr_delivery::Settings,region:Option<Region>,pixels:Vec<Pixel>,out:Vec<u8>}
+ impl HdrSurfaceSink for Oracle{
+  fn begin_tile(&mut self,r:Region)->Result<()>{self.region=Some(r);self.pixels.resize(r.w*r.h,Pixel::default());self.pixels.fill(Pixel{rgb:[0.;3],a:1.});Ok(())}
+  fn layer(&mut self,p:&[Pixel])->Result<()>{if p.len()!=self.pixels.len(){return Err(err("Oracle tile mismatch"))}for(a,b)in p.iter().zip(&mut self.pixels){*b=a.over(*b,Blend::Normal)}Ok(())}
+  fn end_tile(&mut self)->Result<()>{let r=self.region.take().ok_or("Missing oracle tile")?;for y in 0..r.h{for x in 0..r.w{let i=((r.y+y)*self.width+r.x+x)*4;self.out[i..i+4].copy_from_slice(&linear::hdr_pipeline::pq10_word(self.pixels[y*r.w+x].rgb,&self.cfg).to_le_bytes());}}Ok(())}
+ }
+ if out.exists()||q.frames.len()>32{return Err(err("New probe output and <=32 requested frames required"))}
+ let(doc,_,status)=commands::render_snapshot(journal)?;
+ let scene=chromium_layers::Configured::new(q.clone(),&doc,status.revision,&status.document_sha256,exe)?;
+ let cfg=linear::hdr_delivery::Settings::default();let mut p=prepare_mode(journal,r,Some(&cfg))?;p.style.render.provider=linear::tiles::Provider::Cpu;
+ if p.status.revision!=status.revision||p.status.document_sha256!=status.document_sha256{return Err(err("Changed interactive revision"))}
+ let mut browser=chromium_layers::DeliveryWindows::interactive(&scene)?;
+ let mut engine=linear::Engine::new_hdr_monitor(&p.timeline,&p.style,linear::budget_default(),&cfg)?;
+ let transform=linear::hdr_pipeline::BrowserTransform::new(cfg.white_nits)?;
+ let stage=Temp::new(parent(out))?;let mut packed=Vec::new();let mut records=vec![];let mut seen=BTreeMap::new();
+ let mut oracle=Oracle{width:q.width as usize,cfg:cfg.clone(),region:None,pixels:vec![],out:vec![0;q.width as usize*q.height as usize*4]};
+ for (i,&frame) in q.frames.iter().enumerate(){
+  let raw=browser.frame(frame,r)?;let bands:Vec<_>=scene.anchors.iter().map(|(anchor,index)|(*anchor,raw[*index].as_slice())).collect();
+  engine.hdr_surface_bands(frame,&bands,&transform,&mut oracle,&||r.check().is_err())?;
+  engine.hdr_pq10_bands(frame,&bands,&transform,&mut packed,&||r.check().is_err())?;
+  if oracle.out!=packed{return Err(err(format!("Interactive surface parity mismatch at {frame}")))}
+  let digest=format!("{:x}",Sha256::digest(&packed));if let Some(previous)=seen.insert(frame,digest.clone()){if previous!=digest{return Err(err("Interactive repeated frame differs"))}}
+  let name=format!("frame-{i}.pq10");fs::write(stage.0.join(&name),&packed)?;
+  records.push(json!({"frame":frame,"file":name,"sha256":digest,"bytes":packed.len(),"sample_start":timebase::Clock::new(doc.sequence.profile.fps)?.boundary(frame)?}));
+ }
+ browser.verify()?;engine.verify_sources()?;let(_,_,end)=commands::render_snapshot(journal)?;
+ if end.revision!=status.revision||end.document_sha256!=status.document_sha256||fingerprint(&p.original)?!=p.input_hash{return Err(err("Interactive probe identity changed"))}
+ let report=json!({"scope":"real Chromium CDP, exact CPU resident-sink parity; not physical GPU","scene_sha256":scene.scene_sha,"chromium":browser.receipt(),"width":q.width,"height":q.height,"frames":records,"exact_surface_parity":true});
+ save_new(&stage.0.join("report.json"),&report)?;fs::rename(&stage.0,out)?;Ok(report)
+}
 pub fn proof_hdr(journal:&Path,frame:u64,out:&Path,r:&Runner,cfg:&linear::hdr_delivery::Settings)->Result<Value>{
  let p=prepare_mode(journal,r,Some(cfg))?;if out.exists()||frame>=p.frames{return Err(err("New proof and valid frame required"))}
  let mut e=linear::Engine::new_hdr(&p.timeline,&p.style,linear::budget_default(),cfg)?;
