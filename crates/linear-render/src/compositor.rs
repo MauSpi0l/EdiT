@@ -50,6 +50,7 @@ pub fn bt709_table()->Vec<f32>{transfer_table(Transfer::Bt709)}
 pub fn transfer_table(t:Transfer)->Vec<f32>{douno_color::authority::legacy_table(t)}
 pub struct Image<'a>{pub raw:&'a [u8],pub width:usize,pub height:usize,pub transfer:&'a [f32]}
 impl Image<'_>{fn pixel(&self,x:usize,y:usize)->Pixel{
+ if self.width.checked_mul(self.height).and_then(|n|n.checked_mul(16))==Some(self.raw.len()){let i=(y*self.width+x)*16;let f=|j:usize|f32::from_le_bytes(self.raw[i+j*4..i+j*4+4].try_into().unwrap());return Pixel::from_straight([f(0),f(1),f(2)],f(3));}
  if self.width.checked_mul(self.height).and_then(|n|n.checked_mul(4))==Some(self.raw.len()){
   let i=(y*self.width+x)*4;let u=|j|self.raw[i+j]as usize*257;
   return Pixel::from_straight([self.transfer[u(0)],self.transfer[u(1)],self.transfer[u(2)]],self.raw[i+3]as f32/255.)

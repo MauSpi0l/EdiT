@@ -30,7 +30,7 @@ pub struct CurveControl{pub axis:Axis,pub coordinates:Coordinates,pub curve:Curv
 pub struct SurfaceControl{pub x_axis:Axis,pub y_axis:Axis,pub target:Axis,pub grid:GridSpec,pub strength:f32}
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SceneProgram{#[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub camera_sources:std::collections::BTreeMap<String,douno_color::craft_full::ColorSpace>,#[serde(default)]pub detail:Option<DetailControl>,#[serde(default)]pub primaries:PrimaryStack,#[serde(default)]pub curves:Vec<CurveControl>,#[serde(default)]pub surfaces:Vec<SurfaceControl>}
+pub struct SceneProgram{#[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub raw_sources:std::collections::BTreeMap<String,crate::camera_raster::RawSpec>,#[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub camera_sources:std::collections::BTreeMap<String,douno_color::craft_full::ColorSpace>,#[serde(default)]pub detail:Option<DetailControl>,#[serde(default)]pub primaries:PrimaryStack,#[serde(default)]pub curves:Vec<CurveControl>,#[serde(default)]pub surfaces:Vec<SurfaceControl>}
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DetailControl{pub filter:TonalDetail,pub radius:usize}
@@ -41,7 +41,7 @@ impl SceneProgram{
  pub fn halo(&self)->usize{self.detail.filter(|d|d.filter.amount!=0.).map_or(0,|d|d.radius)}
  pub fn prepare(&self,frame:u64)->Result<Prepared>{self.prepare_gamut(frame,Gamut::Bt709)}
  pub fn prepare_gamut(&self,frame:u64,gamut:Gamut)->Result<Prepared>{
-  if self.camera_sources.len()>64||self.camera_sources.iter().any(|(id,s)|id.len()!=64||!id.bytes().all(|b|b.is_ascii_hexdigit())||!s.is_log()){return Err("Invalid camera source interpretation".into())}
+  if self.raw_sources.len()>64||self.raw_sources.iter().any(|(id,s)|id.len()!=64||!id.bytes().all(|b|b.is_ascii_hexdigit())||self.camera_sources.contains_key(id)||s.matrix().is_err()){return Err("Invalid camera RAW interpretation".into())}if self.camera_sources.len()>64||self.camera_sources.iter().any(|(id,s)|id.len()!=64||!id.bytes().all(|b|b.is_ascii_hexdigit())||!s.is_log()){return Err("Invalid camera source interpretation".into())}
   if let Some(d)=self.detail{if !(1..=128).contains(&d.radius){return Err("Invalid scene detail radius".into())}d.filter.apply(ScenePixel::new([0.18;3],1.,gamut)?,0.18)?;}
   if self.curves.len()>32||self.surfaces.len()>16{return Err("Scene curve budget".into())}
   let mut curves=Vec::new();for c in &self.curves{
@@ -112,7 +112,7 @@ impl Canvas{
  use super::*;
  use douno_color::authority::scene::{Extrapolation,curves::Interpolation,primary::{Control,Influence,Primary}};
  #[test]fn compositor_open_domain(){let mut c=Canvas::new(2,1).unwrap();c.pixels[0]=crate::compositor::Pixel::from_straight([-0.25,0.18,4.],0.5);
- let s=SceneProgram{primaries:PrimaryStack{controls:vec![Control{influence:Influence::All,strength:1.,operations:vec![Primary::Exposure{ev:1.}]}]},curves:vec![CurveControl{axis:Axis::Rgb,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,0.],[1.,2.]],interpolation:Interpolation::Linear,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true},strength:1.,keys:vec![],region:None,protection:vec![],geometry_keys:vec![]}],surfaces:vec![],detail:None,camera_sources:Default::default()};
+ let s=SceneProgram{primaries:PrimaryStack{controls:vec![Control{influence:Influence::All,strength:1.,operations:vec![Primary::Exposure{ev:1.}]}]},curves:vec![CurveControl{axis:Axis::Rgb,coordinates:Coordinates::Linear,curve:CurveSpec{points:vec![[0.,0.],[1.,2.]],interpolation:Interpolation::Linear,extrapolation:Extrapolation::Linear,tangents:vec![],periodic:false,monotone:true,no_overshoot:true},strength:1.,keys:vec![],region:None,protection:vec![],geometry_keys:vec![]}],surfaces:vec![],detail:None,camera_sources:Default::default(),raw_sources:Default::default()};
  c.apply_scene_program(&s.prepare(0).unwrap()).unwrap();assert_eq!(c.pixels[0].a,0.5);assert_eq!(c.pixels[0].rgb[0],-0.5);assert_eq!(c.pixels[0].rgb[2],8.);}
 }
 
