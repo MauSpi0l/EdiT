@@ -152,7 +152,7 @@ fn item(d:&migration::Document,id:&str)->douno_core::project_v2::Item{d.sequence
 
 #[test]#[ignore="requires FFmpeg and ffprobe"]
 fn source_mask_report_to_rendered_journal(){
- let f=Fixture::new();let r=douno_studio::Runner::default();let ppm=f.0.join("source.ppm");
+ let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();let ppm=f.0.join("source.ppm");
  let proof=douno_studio::sequence::mask_source_proof(&f.journal(),RED,0,&ppm,&r).unwrap();
  let report=f.0.join("provider.json");let request=f.0.join("mask.json");
  let mut v=serde_json::json!({"schema":1,"provider":"opencv","state":"mask_candidate","applied":false,"grid":proof["grid"],"input_a_sha256":"wrong","polygon":[[0.2,0.2],[0.8,0.2],[0.8,0.8],[0.2,0.8]]});
@@ -181,7 +181,7 @@ fn source_mask_report_to_rendered_journal(){
 
 #[test]#[ignore="requires FFmpeg and ffprobe"]
 fn raster_and_contours_render_and_undo(){
- let f=Fixture::new();let r=douno_studio::Runner::default();let before=f.0.join("base.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&before,&r).unwrap();
+ let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();let before=f.0.join("base.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&before,&r).unwrap();
  let view=commands::view(&f.journal()).unwrap().document;let douno_core::project_v2::Source::Media(sha)=&item(&view,RED).source else{panic!("media")};
  let raster=Edit::SetRasterMask{id:RED.into(),source_sha256:sha.clone(),width:3,height:3,runs_hex:"0004ffff000100000004ffff".into()};
  edit_op(&f,0,"raster-render",raster).unwrap();let after=f.0.join("raster.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&after,&r).unwrap();assert_ne!(fs::read(&before).unwrap(),fs::read(&after).unwrap());
@@ -319,4 +319,34 @@ fn editorial_cut_all_atomic_linked_and_replay() {
     fractional.sequence.profile.fps = douno_core::time::Rate::FPS_29_97;
     assert_eq!(audio_range(&fractional,4,5).unwrap(),(6406,1602));
     assert!(audio_range(&fractional,5,5).is_err());
+}
+
+#[test]
+fn editorial_nodes_preserve_history_and_render(){
+    use douno_studio::editorial::{append_step,LookStep};
+    use douno_studio::{sequence,Runner};
+    let f=Fixture::new_mode(true);
+    let doc=||commands::view(&f.journal()).unwrap().document;
+    let proof=|name:&str|{
+        let path=f.0.join(name);
+        sequence::proof(&f.journal(),0,96,&path,&Runner::default()).unwrap();
+        fs::read(path).unwrap()
+    };
+    let original=proof("original.ppm");
+    let first=append_step(&doc(),RED,LookStep::Monochrome,100).unwrap();
+    edit_op(&f,0,"mono",first).unwrap();
+    let mono=proof("mono.ppm");
+    assert_ne!(mono,original);
+    let one=doc();
+    let second=append_step(&one,RED,LookStep::Light,75).unwrap();
+    edit_op(&f,1,"light",second).unwrap();
+    let two=doc();
+    let a=&one.effects[&format!("color:{RED}")].parameters["program"];
+    let b=&two.effects[&format!("color:{RED}")].parameters["program"];
+    assert_eq!(a["nodes"][0],b["nodes"][0]);
+    assert_eq!(b["nodes"][1]["input"],1);
+    assert_eq!(b["output"],2);
+    assert_ne!(proof("light.ppm"),mono);
+    f.request(2,"restore-mono",Action::Undo).unwrap();
+    assert_eq!(proof("again.ppm"),mono);
 }

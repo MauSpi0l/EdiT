@@ -10,6 +10,7 @@ enum Done { Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), Audio
 enum MixAction { Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 pub struct Workspace {
+ strength:u32,mask_request:String,max_jump:u32,max_ratio:u32,
  source:String,v2:String,journal:String,output:String,cache:PathBuf,
  audio_output:String,audition_output:String,mix_path:String,audio_start:u64,audio_end:u64,mix:studio::sequence_audio::Mix,mix_report:Option<serde_json::Value>, advice:Option<(String,studio::audio_intelligence::Advice)>,voice_intent:bool,
  opened:Option<PathBuf>,view:Option<View>,selection:Option<String>,
@@ -20,7 +21,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{strength:100,mask_request:String::new(),max_jump:15,max_ratio:2,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mix.json").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,monitor:preview::Session::new(),texture:None,waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
@@ -223,7 +224,7 @@ impl Workspace {
  }
  pub fn update(&mut self,ctx:&egui::Context)->bool{
   self.poll(ctx);let busy=self.work.is_some();let mut back=false;
-  let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
+  let mut mask_target=None;let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
   egui::TopBottomPanel::top("v2-header").show(ctx,|ui|ui.horizontal(|ui|{
    ui.label(RichText::new("douno").small());ui.heading("BY MAUCHRYS");ui.separator();ui.label(RichText::new("SEQUENCE STUDIO").color(IRIS));
    if ui.add_enabled(!busy,egui::Button::new("Volver a Compatible")).clicked(){back=true;}
@@ -292,6 +293,43 @@ impl Workspace {
           action=Some(Action::Edit{ops:vec![Edit::MoveDialogueTrack{video_id:id.clone(),track:track.id.clone()}]});
          }
         }
+       }
+      });
+      ui.collapsing("Efectos en cadena · SDR",|ui|{
+       use studio::editorial::{LookStep,append_step};
+       if let Some(fx)=v.document.effects.get(&format!("color:{id}")){
+        let p=&fx.parameters["program"];
+        if let Some(nodes)=p["nodes"].as_array(){
+         ui.small("0 · Original");
+         for (i,n) in nodes.iter().enumerate(){
+          let label=if n["op"]=="mix"{format!("Mezcla {} + {}",n["a"],n["b"])}
+           else{format!("Color desde {}",n["input"])};
+          ui.small(format!("{} · {label}",i+1));
+         }
+         ui.small(format!("Salida {} · los pasos se añaden antes de la LUT",p["output"]));
+        }else{ui.small("Programa HDR · usa los controles HDR");}
+       }
+       ui.add(egui::Slider::new(&mut self.strength,1..=100).text("Intensidad %"));
+       ui.small("Cada clic añade un paso. Deshacer quita el último cambio.");
+       ui.horizontal_wrapped(|ui|{
+        for (name,step) in [("Blanco y negro",LookStep::Monochrome),("Más contraste",LookStep::Contrast),("Más luz",LookStep::Light),("Suavizar color",LookStep::Muted)]{
+         if ui.add_enabled(!item.locked,egui::Button::new(name)).clicked(){
+          match append_step(&v.document,id,step,self.strength){
+           Ok(op)=>action=Some(Action::Edit{ops:vec![op]}),
+           Err(e)=>self.status=e.to_string(),
+          }
+         }
+        }
+       });
+      });
+      ui.collapsing("Seguimiento · revisar máscara",|ui|{
+       ui.small("Ruta del JSON generado por timeline-track-request para este clip.");
+       ui.text_edit_singleline(&mut self.mask_request);
+       ui.add(egui::Slider::new(&mut self.max_jump,1..=142).text("Salto máximo %"));
+       ui.add(egui::Slider::new(&mut self.max_ratio,1..=100).text("Cambio de área ×"));
+       ui.small("Compara cuadros consecutivos. Si falta el objeto o supera un límite, se detiene sin aplicar.");
+       if ui.add_enabled(!item.locked&&!self.mask_request.trim().is_empty(),egui::Button::new("Validar y aplicar máscara")).clicked(){
+        mask_target=Some((id.clone(),v.status.revision));
        }
       });
       ui.collapsing("Movimiento y exposición",|ui|{
@@ -468,6 +506,19 @@ impl Workspace {
   if let Some(id)=picked{self.select(id);}
   if !busy{
    if reload{if let Some(dir)=self.opened.clone(){self.task(ctx,move|_|Ok(Done::Edited(commands::view(&dir)?)));}}
+   else if let (Some((id,revision)),Some(dir))=(mask_target,self.opened.clone()){
+    let path=PathBuf::from(self.mask_request.trim());
+    let (jump,ratio)=(self.max_jump,self.max_ratio);
+    self.task(ctx,move|r|{
+     r.check()?;
+     let req=commands::read_request(&path)?;
+     studio::editorial::reviewed_mask(req.clone(),&id,revision,jump,ratio)?;
+     commands::preview(&dir,&req)?;
+     r.check()?;
+     commands::commit(&dir,req)?;
+     Ok(Done::Edited(commands::view(&dir)?))
+    });
+   }
    else if let Some(a)=action{self.edit(ctx,a);}
    else if render{if let (Some(j),Some(v))=(&self.opened,&self.view){let j=j.clone();let expected=(v.status.revision,v.status.document_sha256.clone());let out=PathBuf::from(&self.output);let cache=self.cache.clone();self.task(ctx,move|r|Ok(Done::Rendered(studio::sequence::render_checked(&j,&out,&cache,&r,2048,Some(expected))?)));}}
    else if let Some(m)=mix_action{match m{MixAction::Wav=>self.export_mix(ctx,false),MixAction::Video=>self.export_mix(ctx,true),MixAction::Audition=>{if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){let cache=self.cache.clone();let blocks=cache.with_extension("mix-blocks");let out=PathBuf::from(&self.audition_output);let mut mix=self.mix.clone();mix.expected_revision=Some(v.status.revision);mix.expected_document_sha256=Some(v.status.document_sha256.clone());let Ok((start,count))=studio::editorial::audio_range(&v.document,self.audio_start,self.audio_end) else {self.status="Intervalo de audio inválido".into();return back};self.task(ctx,move|r|Ok(Done::Auditioned(studio::audio_intelligence::audition_sequence(&j,&out,&cache,&blocks,start,count,&mix,&r)?)));}},MixAction::Analyze=>{if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){let cache=self.cache.clone();let blocks=cache.with_extension("mix-blocks");let mix=self.mix.clone();let Ok((start,count))=studio::editorial::audio_range(&v.document,self.audio_start,self.audio_end) else {self.status="Intervalo de audio inválido".into();return back};let voice=self.voice_intent;self.task(ctx,move|r|{let k=studio::key(&mix)?;let a=studio::audio_intelligence::recommend_sequence(&j,&cache,&blocks,start,count,&mix,voice,&r)?;Ok(Done::Analyzed(k,a))});}},MixAction::Save|MixAction::Load=>{if let Some(j)=self.opened.clone(){let path=PathBuf::from(&self.mix_path);let mix=self.mix.clone();self.task(ctx,move|r|{r.check()?;match m{MixAction::Save=>{studio::sequence_audio::save_profile(&j,&path,&mix)?;Ok(Done::MixSaved)},MixAction::Load=>Ok(Done::MixLoaded(studio::sequence_audio::load_profile(&j,&path)?)),_=>unreachable!()}});}}}}
@@ -477,3 +528,42 @@ impl Workspace {
  }
 }
 impl Drop for Workspace{fn drop(&mut self){self.runner.cancel.store(true,Ordering::Relaxed);self.monitor.clear();}}
+
+#[cfg(test)]
+mod editorial_ui_tests {
+    use super::*;
+    #[test]
+    fn shortcut_from_egui_to_journal() {
+        let folder = std::env::temp_dir().join(format!("edit-egui-{}-{}",std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&folder).unwrap();
+        let demo=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demo");
+        for name in ["red.mp4","blue.mp4","green.mp4","music.wav","production.studio.json"] {
+            std::fs::copy(demo.join(name),folder.join(name)).unwrap();
+        }
+        let journal=folder.join("journal");
+        let doc=folder.join("v2.json");
+        studio::migration::migrate(&folder.join("production.studio.json"),&doc).unwrap();
+        commands::init(&doc,&journal).unwrap();
+        let mut workspace=Workspace::new(String::new(),folder.join("cache"));
+        workspace.opened=Some(journal.clone());
+        workspace.set_view(commands::view(&journal).unwrap());
+        workspace.frame=140;
+        let ctx=egui::Context::default();
+        let modifiers=egui::Modifiers::CTRL|egui::Modifiers::SHIFT;
+        let mut raw=egui::RawInput::default();
+        raw.screen_rect=Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(1440.,900.)));
+        raw.modifiers=modifiers;
+        raw.events.push(egui::Event::Key{key:egui::Key::K,physical_key:None,
+            pressed:true,repeat:false,modifiers});
+        let _=ctx.run(raw,|ctx|{workspace.update(ctx);});
+        let result=workspace.work.take().expect("shortcut dispatched")
+            .recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        let Done::Edited(v)=result else{panic!("expected committed edit")};
+        assert_eq!(v.status.revision,1);
+        assert!(v.document.sequence.tracks.iter().flat_map(|t|&t.items)
+            .any(|i|i.id=="v:all-0-140-0"&&i.timeline.start.ticks==140));
+        drop(workspace);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}
