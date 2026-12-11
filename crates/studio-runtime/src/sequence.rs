@@ -406,3 +406,59 @@ pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Re
  let(_,_,end)=commands::render_snapshot(j)?;if end.revision!=status.revision||end.document_sha256!=status.document_sha256||fingerprint(&p.original)?!=p.input_hash{return Err(err("Grade preview dependencies changed"))}
  Ok(json!({"revision":status.revision,"document_sha256":status.document_sha256,"request_sha256":key(request)?,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"applied":false,"before_sha256":hash(&a)?,"after_sha256":hash(&b)?,"before":timeline_scopes::summarize_ppm(&a)?,"after":timeline_scopes::summarize_ppm(&b)?}))
 }
+
+/// Full sequence export with the same native HDR compositor used by the proof
+/// command. No per-frame intermediate files; one decoder/encoder session.
+/// Scene frames must be [0] to distinguish full delivery from sampled proofs.
+pub fn chromium_delivery(journal:&Path,q:&chromium_layers::Request,exe:&Path,cfg:&linear::hdr_delivery::Settings,target:linear::hdr_pipeline::DeliveryTarget,mix:&sequence_audio::Mix,out:&Path,cache:&Path,r:&Runner)->Result<Value>{
+ let timer=std::time::Instant::now();target.validate(cfg)?;
+ if out.exists()||out.extension().and_then(|x|x.to_str())!=Some("mp4")||q.frames!=[0]{return Err(err("New MP4 and full-sequence scene frames [0] required"))}
+ let(doc,_,status)=commands::render_snapshot(journal)?;
+ if status.revision!=q.revision||status.document_sha256!=q.document_sha256{return Err(err("Stale delivery revision"))}
+ let anchors=chromium_layers::anchors(q,&doc)?;let p=prepare_mode(journal,r,Some(cfg))?;
+ if p.status.revision!=q.revision||p.status.document_sha256!=q.document_sha256||q.width!=p.timeline.profile.width||q.height!=p.timeline.profile.height{return Err(err("Delivery revision or geometry mismatch"))}
+ let clock=timebase::Clock::new(p.timeline.profile.fps)?;let samples=clock.boundary(p.frames)?;
+ let stage=Temp::new(parent(out))?;let dir=&stage.0;
+ let mut mix=mix.clone();if mix.expected_revision.is_some_and(|v|v!=q.revision)||mix.expected_document_sha256.as_ref().is_some_and(|v|v!=&q.document_sha256){return Err(err("Stale mix profile"))}
+ mix.expected_revision=Some(q.revision);mix.expected_document_sha256=Some(q.document_sha256.clone());
+ let audio=sequence_audio::render(journal,&dir.join("master.raw"),cache,0,samples,&mix,r,2048)?;
+ let pcm_sha=hash(&dir.join("master.raw"))?;
+ if audio["input_sha256"]!=p.input_hash||audio["mix"]["output_sha256"]!=pcm_sha||fs::metadata(dir.join("master.raw"))?.len()!=samples*8{return Err(err("PCM source/length/hash mismatch"))}
+ let mut windows=chromium_layers::DeliveryWindows::new(q,&doc,exe)?;
+ let mut engine=linear::Engine::new_hdr(&p.timeline,&p.style,linear::budget_default(),cfg)?;
+ if engine.end!=p.frames{return Err(err("Delivery frame count mismatch"))}
+ let transform=linear::hdr_pipeline::BrowserTransform::new(cfg.white_nits)?;
+ let mut linear_frame=Vec::new();let mut raw_hash=Sha256::new();let mut linear_hash=Sha256::new();let mut max_channel=0f32;let mut first_rgb_sha=String::new();
+ let render_timer=std::time::Instant::now();
+ connector::encode_rgb48(&p.timeline,p.frames,dir,r,Some(target),|f,rgb|{
+   let raw=windows.frame(f,r)?;
+   let bands:Vec<_>=anchors.iter().map(|(anchor,b)|(*anchor,raw[*b].as_slice())).collect();
+   engine.hdr_linear_bands(f,&bands,&transform,&mut linear_frame,&||r.check().is_err())?;
+   linear_hash.update(&linear_frame);rgb.clear();rgb.reserve(linear_frame.len()/2);
+   for pixel in linear_frame.chunks_exact(12){
+    let c=std::array::from_fn(|i|f32::from_le_bytes(pixel[i*4..i*4+4].try_into().unwrap()));
+    if c.iter().any(|v|!v.is_finite()){return Err(err("Nonfinite delivery light"))}
+    for v in c{max_channel=max_channel.max(v)}
+    for v in linear::hdr_pipeline::delivery_rgb(c,cfg,target){rgb.extend_from_slice(&v.to_le_bytes());}
+   }
+   if f==0{first_rgb_sha=format!("{:x}",Sha256::digest(&*rgb));}
+   raw_hash.update(&*rgb);Ok(())
+ })?;
+ let encode_ms=render_timer.elapsed().as_millis();
+ engine.verify_sources()?;windows.verify()?;
+ r.ff(ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac","2","-i","master.raw","-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a","192k","-movflags","+faststart+write_colr","final.mp4"]),Some(dir),false)?;
+ let finalp=dir.join("final.mp4");let info=verify(r,&finalp,p.frames,q.width,q.height)?;
+ let v=stream(&info,"video")?;let (prim,tr,mat)=target.tags();
+ if v["codec_name"]!="hevc"||v["pix_fmt"]!="yuv420p10le"||v["color_primaries"]!=prim||v["color_transfer"]!=tr||v["color_space"]!=mat||v["color_range"]!="tv"{return Err(err(format!("Delivery signal tags failed: {v}")))}
+ let (rn,rd)=v["avg_frame_rate"].as_str().and_then(|s|s.split_once('/')).ok_or("Missing encoded rate")?;
+ if core::Rational::new(rn.parse()?,rd.parse()?)?.reduced()!=clock.rate{return Err(err("Delivery frame rate mismatch"))}
+ let duration=p.frames as f64*f64::from(clock.rate.den)/f64::from(clock.rate.num);
+ let vd=num(&v["duration"]).ok_or("Missing video duration")?;let a=stream(&info,"audio")?;
+ let ad=num(&a["duration"]).ok_or("Missing audio duration")?;
+ if (vd-duration).abs()>0.002||(ad-duration).abs()>0.04||a["sample_rate"]!="48000"||a["channels"]!=2{return Err(err("Delivery A/V duration or format mismatch"))}
+ let(end_doc,_,end)=commands::render_snapshot(journal)?;
+ if end.revision!=q.revision||end.document_sha256!=q.document_sha256||end_doc.dependencies_sha256!=p.input_hash||fingerprint(&p.original)?!=p.input_hash{return Err(err("Delivery dependencies changed"))}
+ r.check()?;let sha=hash(&finalp)?;
+ let report=json!({"schema":1,"target":target,"revision":q.revision,"document_sha256":q.document_sha256,"scene_sha256":key(q)?,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"width":q.width,"height":q.height,"codec":"hevc","pixel_format":"yuv420p10le","primaries":prim,"transfer":tr,"matrix":mat,"range":"tv","static_mastering_metadata":"not asserted","hdr_settings":cfg,"hlg_reference_peak_nits":if target==linear::hdr_pipeline::DeliveryTarget::Hlg{Some(1000)}else{None},"linear_sequence_sha256":format!("{:x}",linear_hash.finalize()),"encoder_rgb48_sha256":format!("{:x}",raw_hash.finalize()),"first_rgb48_sha256":first_rgb_sha,"max_pre_mapping_channel_nits":max_channel*10000.,"master_pcm_sha256":pcm_sha,"sha256":sha,"native_decoder_opens":engine.opens,"graphics":windows.receipt(),"render_encode_ms":encode_ms,"total_ms":timer.elapsed().as_millis(),"audio":audio,"delivery_scope":"mixed HDR working space to selected transfer, HEVC 10-bit; not certified HDR10 mastering metadata or physical monitor"});
+ fs::hard_link(finalp,out)?;Ok(report)
+}
