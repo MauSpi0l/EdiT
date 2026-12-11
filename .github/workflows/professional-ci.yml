@@ -173,3 +173,50 @@ jobs:
           rustup toolchain install 1.85.0 --profile minimal
           rustup override set 1.85.0
       - run: cargo check --locked -p douno -p douno-studio --features douno/gpu,douno/native-audio,douno-studio/gpu,douno-studio/native-audio,douno-studio/desktop
+
+  color-studio-exact:
+    name: Color Studio exact / ${{ matrix.os }}
+    if: github.event_name == 'pull_request' && github.head_ref == 'feature/color-studio-c1'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          echo "qualified_head=$actual"
+          test "$actual" = "$EXPECTED_HEAD"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/test-color-studio-c1.mjs
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib auto_color::
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib pro_color::
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib color_program::
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib filmcraft_scopes::
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib timeline_scopes::
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib timeline_color::
+      - if: runner.os == 'Linux'
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install ffmpeg -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg installation failed' }
+          $bin = Get-ChildItem "$env:ProgramData/chocolatey/lib/ffmpeg/tools" -Filter ffmpeg.exe -Recurse | Select-Object -First 1
+          if (-not $bin) { throw 'FFmpeg executable unavailable' }
+          "DOUNO_FFMPEG=$($bin.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DOUNO_FFPROBE=$(Join-Path $bin.DirectoryName 'ffprobe.exe')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Real color workflow through journal and export
+        run: cargo +1.85.0 test --locked -p douno-studio --test production color_studio_visual_roundtrip -- --ignored --nocapture
