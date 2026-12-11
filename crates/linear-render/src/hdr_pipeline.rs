@@ -2,17 +2,18 @@
 use crate::{compositor::{Style,Blend},hdr_delivery::Settings};
 use douno_core::Result;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Signal { Sdr709, Pq2020 }
+pub enum Signal { Sdr709, Pq2020, Hlg2020 }
 pub fn signal(v:&serde_json::Value)->Result<Signal>{
  let p=v["color_primaries"].as_str().unwrap_or("");
  let t=v["color_transfer"].as_str().unwrap_or("");
  let m=v["color_space"].as_str().unwrap_or("");
  if !matches!(v["color_range"].as_str(),Some("tv"|"pc")) {return Err("HDR requires explicit input range".into())}
- match (p,t,m){("bt709","bt709","bt709")=>Ok(Signal::Sdr709),("bt2020","smpte2084","bt2020nc")=>Ok(Signal::Pq2020),_=>Err(format!("Unsupported HDR timeline signal: {p:?}/{t:?}/{m:?}; no guessing").into())}
+ let pix=v["pix_fmt"].as_str().unwrap_or("");if pix.starts_with("yuva")||pix.starts_with("gbrap")||matches!(pix,"rgba"|"bgra"|"argb"|"abgr"|"rgba64le"|"rgba64be"|"ya8"|"ya16le"|"ya16be"){return Err("HDR native source alpha requires explicit alpha-preserving adapter".into())}
+ match (p,t,m){("bt709","bt709","bt709")=>Ok(Signal::Sdr709),("bt2020","smpte2084","bt2020nc")=>Ok(Signal::Pq2020),("bt2020","arib-std-b67","bt2020nc")=>Ok(Signal::Hlg2020),_=>Err(format!("Unsupported HDR timeline signal: {p:?}/{t:?}/{m:?}; no guessing").into())}
 }
 pub fn input_filter(s:Signal,full:bool)->String{
  let range=if full{"full"}else{"limited"};
- let (prim,transfer,matrix,target)=match s{Signal::Sdr709=>("709","709","709","linear"),Signal::Pq2020=>("2020","smpte2084","2020_ncl","smpte2084")};
+ let (prim,transfer,matrix,target)=match s{Signal::Sdr709=>("709","709","709","linear"),Signal::Pq2020=>("2020","smpte2084","2020_ncl","smpte2084"),Signal::Hlg2020=>("2020","arib-std-b67","2020_ncl","arib-std-b67")};
  format!("showinfo,zscale=pin={prim}:tin={transfer}:min={matrix}:rin={range}:p=2020:t={target}:m=gbr:r=full,format=gbrp16le,format=rgba64le")
 }
 pub fn check_style(cfg:&Settings,style:&Style)->Result<()>{
@@ -54,4 +55,41 @@ pub fn proof_rgb(rgb:[f32;3],cfg:&Settings)->[u8;3]{
  let q=pq_rgb([0.08;3],&c);assert!(crate::hdr::pq_decode(q[0] as f64/65535.)<800.);assert!(map_nits([1.;3],&c).iter().all(|x|*x<=1000.000001));
 }
 #[test]fn strict_tags(){assert!(signal(&serde_json::json!({"color_range":"tv","color_space":"bt709"})).is_err());assert_eq!(signal(&serde_json::json!({"color_range":"tv","color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709"})).unwrap(),Signal::Sdr709);}
+}
+
+/// Prepared per-channel contributions for straight Chromium sRGB8 -> absolute
+/// linear Rec.2020. Reuse Color Authority/ColorBridge, no per-pixel curve or
+/// gamut matrix construction. Reference-white scaling is explicit (80–300 nits).
+pub struct BrowserTransform{lut:[[[f32;3];256];3]}
+impl BrowserTransform{
+ pub fn new(white:f64)->Result<Self>{
+  use douno_color::{authority::*,craft_full::{ColorPipeline,ColorSpace,WorkingSpace}};
+  if !white.is_finite()||!(80.0..=300.).contains(&white){return Err("Invalid graphics reference white".into())}
+  let signal=douno_color::authority::Signal{matrix:Matrix::Rgb,range:Range::Full,layout:Layout::Rgb,bits:8,alpha:Alpha::Straight,intent:Intent::Srgb,chroma:None,peak_nits:None,route:Route::ChromiumSdrLayer};
+  let pipe=ColorPipeline{working:WorkingSpace::Rec2100Pq,..ColorPipeline::REC709};
+  let sandwich=Sandwich::prepare(signal,pipe,ColorSpace::Rec2100Pq,203.)?;
+  let mut lut=[[[0.;3];256];3];for c in 0..3{for i in 0..256{let mut v=[0.;3];v[c]=i as f32/255.;lut[c][i]=sandwich.rgb(v,1.)?.rgb.map(|x|x*(white/203.)as f32);}}
+  Ok(Self{lut})
+ }
+ #[inline]pub fn pixel(&self,p:&[u8])->crate::compositor::Pixel{
+  let a=p[3]as f32/255.;let r=self.lut[0][p[0]as usize];let g=self.lut[1][p[1]as usize];let b=self.lut[2][p[2]as usize];
+  crate::compositor::Pixel{rgb:std::array::from_fn(|i|(r[i]+g[i]+b[i])*a),a}
+ }
+}
+#[cfg(test)]mod browser_tests{use super::*;
+ #[test]fn white_and_alpha_preserve_hdr(){let t=BrowserTransform::new(203.).unwrap();let p=t.pixel(&[255,255,255,128]);let bg=crate::compositor::Pixel{rgb:[0.08;3],a:1.};let v=p.over(bg,Blend::Normal);let want=(203.*128./255.+800.*127./255.)/10000.;for c in v.rgb{assert!((c-want).abs()<1e-6)}assert_eq!(t.pixel(&[255,5,255,0]).over(bg,Blend::Normal),bg);let white=t.pixel(&[255,255,255,255]);assert!(white.rgb.iter().all(|v|(*v-0.0203).abs()<1e-6));}
+ #[test]fn table_matches_existing_graphics_matrix(){for white in [100.,203.,300.]{let t=BrowserTransform::new(white).unwrap();for p in [[255,0,0,255],[0,255,0,128],[0,0,255,255],[45,123,222,173]]{let a=p[3]as f32/255.;let rgb=[p[0],p[1],p[2]].map(|v|douno_color::Transfer::Srgb.decode(v as f32/255.)*a);let expected=graphic(rgb,white);let v=t.pixel(&p);for i in 0..3{assert!((v.rgb[i]-expected[i]).abs()<0.000003);}}}}
+}
+
+/// Fixed BT.2100 reference display (1000 nits, gamma 1.2).
+/// Inverse OETF uses existing Filmcraft math. OOTF is applied to each native
+/// pixel before interpolation, NOT to each channel independently or after blending.
+pub fn hlg_table()->Vec<f32>{(0..=65535).map(|i|douno_color::advanced::hlg_scene(i as f32/65535.)).collect()}
+pub fn hlg_display(p:crate::compositor::Pixel)->crate::compositor::Pixel{
+ let rgb=p.straight();let y=(0.2627*rgb[0]+0.678*rgb[1]+0.0593*rgb[2]).max(0.);
+ let scale=if y>0.{0.1*y.powf(0.2)}else{0.};
+ crate::compositor::Pixel::from_straight(rgb.map(|v|v*scale),p.a)
+}
+#[cfg(test)]mod hlg_tests{use super::*;
+ #[test]fn reference_display_matches_craft(){use douno_color::{authority::*,craft_full::{ColorPipeline,ColorSpace,WorkingSpace}};let s=douno_color::authority::Signal{matrix:Matrix::Rgb,range:Range::Full,layout:Layout::Rgb,bits:16,alpha:Alpha::Opaque,intent:Intent::Managed(ColorSpace::Rec2100Hlg),chroma:None,peak_nits:None,route:Route::NativeHighDepth};let p=ColorPipeline{working:WorkingSpace::Rec2100Pq,..ColorPipeline::REC709};let b=Sandwich::prepare(s,p,ColorSpace::Rec2100Pq,203.).unwrap();let table=hlg_table();for code in [[65535,65535,65535],[49151,49151,49151],[32768,20000,60000],[0,0,0]]{let native=hlg_display(crate::compositor::Pixel::from_straight(code.map(|v|table[v]),1.));let expected=b.rgb(code.map(|v|v as f32/65535.),1.).unwrap();for i in 0..3{assert!((native.rgb[i]-expected.rgb[i]).abs()<0.00001)}}}
 }

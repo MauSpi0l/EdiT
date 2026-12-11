@@ -191,3 +191,5 @@ pub mod media_ingestion;
 pub mod timebase;
 
 mod studio_io;
+
+pub mod chromium_layers;

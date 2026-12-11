@@ -1,0 +1,38 @@
+name: Universal Color Authority R1
+on:
+  push:
+    branches: ['feature/universal-color-pipeline-r1']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: universal-color-r1-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  authority:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-color -p douno-linear-render --lib
+      - run: cargo +1.85.0 build --locked -p douno-studio
+      - if: runner.os == 'Linux'
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          python3 tools/craft-media-bridge/authority_bench.py target/debug/douno-studio "$RUNNER_TEMP/authority"
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $env:Path += ";C:\ProgramData\chocolatey\bin" }
+          python tools/craft-media-bridge/authority_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "authority")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: color-authority-${{ matrix.os }}
+          path: ${{ runner.temp }}/authority/authority-report.json
