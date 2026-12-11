@@ -26,16 +26,17 @@ impl Session{
   self.packet=0;self.ordinal=0;self.flushed=false;self.pending.clear();self.cache.clear();self.bytes=0;
   self.opens=self.opens.checked_add(1).ok_or("decoder counter overflow")?;Ok(())
  }
- fn next(&mut self)->Result<Option<craft_video::frame::VideoFrame>>{
+ fn next(&mut self,packet_ceiling:u64)->Result<Option<craft_video::frame::VideoFrame>>{
   loop{
    if let Some(f)=self.pending.pop_front(){return Ok(Some(f))}
    let t=&self.media.tracks[self.track];
    if self.packet<t.samples.len(){
+    if self.packets>=packet_ceiling{return Err("request decode budget exceeded".into())}
     let s=&t.samples[self.packet];if s.size>MAX_PACKET{return Err("packet exceeds budget".into())}
     let data=self.media.read_sample(&self.file,self.track,self.packet)?;
     self.pending.extend(self.decoder.decode(&data,s.pts)?);self.packet+=1;self.packets=self.packets.checked_add(1).ok_or("packet counter overflow")?;
    }else if !self.flushed{self.pending.extend(self.decoder.flush()?);self.flushed=true;}else{return Ok(None)}
-   if self.pending.len()>32{return Err("decoder output queue exceeds frame budget".into())}
+   if self.pending.len()>32||self.pending.iter().try_fold(0u64,|n,f|n.checked_add(u64::from(f.width())*u64::from(f.height())*16)).is_none_or(|n|n>256*1024*1024){return Err("decoder output queue exceeds frame budget".into())}
   }
  }
  fn convert(&mut self,mut f:craft_video::frame::VideoFrame,n:usize,pts:i64)->Result<()>{
@@ -56,10 +57,9 @@ impl Session{
   if !(1..=8).contains(&count)||end>self.order.len(){return Err("invalid frame batch".into())}
   // A backward cache miss restarts from the beginning; keyframe seeking is a later qualified path.
   if start<self.ordinal&&(start..end.min(self.ordinal)).any(|n|!self.cache.iter().any(|f|f.ordinal==n)){self.reset()?;}
-  let before=self.packets;
+  let packet_ceiling=self.packets.checked_add(4096).ok_or("packet budget overflow")?;
   while self.ordinal<end{
-   if self.packets-before>4096{return Err("request decode budget exceeded".into())}
-   let f=self.next()?.ok_or("missing presentation frame")?;let n=self.ordinal;self.ordinal+=1;
+   let f=self.next(packet_ceiling)?.ok_or("missing presentation frame")?;let n=self.ordinal;self.ordinal+=1;
    let pts=f.pts.ok_or("decoder PTS missing")?;if self.order.get(n).copied()!=Some(pts){return Err("presentation mismatch".into())}
    if n>=start{self.convert(f,n,pts)?;}
   }
