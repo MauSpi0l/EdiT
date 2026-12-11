@@ -167,6 +167,20 @@ pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],sty
 
 #[cfg(test)]mod native_layer_tests{
  use super::*;
+ struct Ordered(Vec<u64>);
+ impl HdrSurfaceSink for Ordered{
+  fn begin_tile(&mut self,_:Region)->Result<()>{Ok(())}
+  fn layer(&mut self,_:&[crate::compositor::Pixel])->Result<()>{self.0.push(0);Ok(())}
+  fn native_layer(&mut self,l:&NativeLayer)->Result<()>{self.0.push(l.clip_id);Ok(())}
+  fn end_tile(&mut self)->Result<()>{Ok(())}
+ }
+ #[test]fn hybrid_sink_preserves_interleaved_order(){
+  let(w,h)=(8,6);let cfg=crate::hdr_delivery::Settings::default();let style=Style::default();let raw=vec![255u8;w*h*8];let tab=crate::hdr_pipeline::tables(&cfg).0;let layer=Layer::default();
+  let inputs:Vec<_>=(0..3).map(|i|Input{image:Image{raw:if i==1{&raw}else{&[]},width:w,height:h,transfer:&tab},layer:&layer,local_frame:0,group:&[]}).collect();
+  let native=[NativeLayer::from_layer(11,0,&layer,0),None,NativeLayer::from_layer(12,0,&layer,0)];
+  let mut ws=HdrWorkspace::new(w,h,32,false).unwrap();let mut out=Ordered(vec![]);
+  stream_hdr_surface(w,h,32,&inputs,&style,0,&cfg,&[],None,&[false;3],&mut ws,&mut out,&native,&||false).unwrap();assert_eq!(out.0,[11,0,12]);
+ }
  #[test]fn native_geometry_and_effect_admission(){
   let l=Layer{opacity:0.5,zoom:2.,position:[0.25,-0.25],rotation_deg:90.,flip:true,exposure_ev:1.,mask:Some(crate::compositor::Mask{shape:crate::compositor::Shape::Ellipse,center:[0.5,0.5],size:[1.,1.],feather:0.2,invert:true}),..Default::default()};
   let n=NativeLayer::from_layer(7,11,&l,0).unwrap();assert_eq!(n.clip_id,7);assert_eq!(n.ordinal,11);assert_eq!(n.params[0],2.);assert_eq!(n.params[4],0.5);assert_eq!(n.params[5],2.);assert_eq!(n.params[7],2.);assert_eq!(n.params[13],1.);
