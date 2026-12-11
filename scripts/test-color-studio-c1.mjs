@@ -7,7 +7,7 @@ const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);
 assert.equal(new Set(ids).size,ids.length);
 for(const m of js.matchAll(/\$\('([^']+)'\)/g))assert.ok(ids.includes(m[1]),m[1]);
 const extract=(a,b,ret)=>{const i=js.indexOf(a),j=js.indexOf(b,i);assert.ok(i>=0&&j>i);return new Function(js.slice(i,j)+'return '+ret)()};
-const {neutralGrade,blankProgram}=extract('const neutralGrade=','function colorItem()','{neutralGrade,blankProgram}');
+const {neutralGrade,blankProgram}=extract('const neutralPrimaries=','function colorItem()','{neutralGrade,blankProgram}');
 const g=neutralGrade();g.tint_ppm[0][0]=100;assert.equal(g.tint_ppm[1][0],0);assert.equal(neutralGrade().tint_ppm[0][0],0);assert.equal(blankProgram().nodes.length,0);
 const decode=extract('function decodeColorProof(hex)','function drawColorProof()','decodeColorProof');
 const p='50360a3120310a3235350aff0080';const image=decode(p);assert.deepEqual([image.w,image.h,...image.rgb],[1,1,255,0,128]);
@@ -20,3 +20,10 @@ assert.equal(add(identity),true);assert.deepEqual(identity.points,[[0,0],[500000
 assert.equal(add(identity),true);assert.ok(identity.points.every(p=>p[0]===p[1]));
 const periodic={i:4,neutral:0,scale:1000,points:[[100000,1000],[900000,3000]]};assert.equal(add(periodic),true);assert.deepEqual(periodic.points,[[100000,1000],[500000,2000],[900000,3000]]);
 console.log('COLOR_C1_CURVE_INSERT: neutral and periodic interpolation');
+
+const insert=new Function(js.slice(js.indexOf('const neutralPrimaries='),js.indexOf('function colorItem()'))+js.slice(js.indexOf('function insertAutoGrade('),js.indexOf("for(const id of ['gradeReference'"))+'return insertAutoGrade')();
+const original={domain:'sdr',nodes:[{op:'visual',input:0,grade:neutralGrade()},{op:'mix',a:0,b:1,weight_ppm:500000}],output:2,lut_cube:null};
+const changed=insert(original,{exposure_milli_ev:400});assert.equal(changed.nodes.length,3);assert.equal(changed.nodes[1].input,1);assert.equal(changed.nodes[2].a,1);assert.equal(changed.nodes[2].b,2);assert.equal(changed.output,3);assert.equal(original.nodes.length,2);
+const revised=insert(changed,{exposure_milli_ev:600});assert.equal(revised.nodes.length,3);assert.equal(revised.nodes[0].grade.exposure_milli_ev,600);
+const a=neutralGrade(),b=neutralGrade();a.primaries.gain_ppm[0]=2000000;assert.equal(b.primaries.gain_ppm[0],1000000);
+console.log('COLOR_C2_UI_CONTRACT: source grade graph rewiring, replacement, independent LGGO state');
