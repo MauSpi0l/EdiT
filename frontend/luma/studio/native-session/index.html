@@ -36,7 +36,7 @@
 <details><summary>Comparación multicámara · medios originales</summary><label>Cámara / toma de referencia<select id="creativeReference"></select></label><button id="creativeCompare" class="button">Comparar dos tomas</button><div class="creative-pair"><div><small>Clip seleccionado</small><canvas id="creativeLeft" width="192" height="108"></canvas><canvas id="creativeLeftScope" width="192" height="100"></canvas></div><div><small>Referencia</small><canvas id="creativeRight" width="192" height="108"></canvas><canvas id="creativeRightScope" width="192" height="100"></canvas></div></div><pre id="creativeMatchReport"></pre><p>Fuentes aisladas sin etalonaje; si coinciden en el timeline, comparación en el mismo fotograma. Usa el modo Inteligente para proponer balance de referencia.</p></details>
 <label>Capa de color<select id="gradeNode"></select></label>
 <div class="color-actions"><button class="button" id="gradeAdd">Añadir ajuste</button><button class="button" id="gradeReset">Restablecer ajuste</button></div>
-<div id="gradeFields" inert>
+<div id="gradeMixEditor" hidden><label>Mezcla profesional (B %)<input type="number" id="gradeMixWeight" min="0" max="100" step=".1" value="50"></label><p id="gradeMixInputs"></p></div><div id="gradeFields" inert>
 <details open><summary>Corrección primaria</summary><div id="gradePrimary"></div></details>
 <details><summary>Primarias · Lift, Gamma, Gain, Offset</summary><div id="gradeLGGO"></div></details>
 <details><summary>Ruedas de tintes · sombras, medios, luces</summary><div id="gradeWheels"></div></details>
