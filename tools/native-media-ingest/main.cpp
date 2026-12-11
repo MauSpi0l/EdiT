@@ -37,6 +37,7 @@ static std::wstring local_mp4(const wchar_t* arg){
  wchar_t full[32768]; DWORD n=GetFullPathNameW(arg,32768,full,nullptr);
  require(n>0&&n<32768,"invalid path");
  std::wstring p(full,n);
+ if(p.rfind(L"\\\\?\\",0)==0)p.erase(0,4);
  require(p.size()>4&&iswalpha(p[0])&&p[1]==L':'&&p[2]==L'\\'&&p.find(L':',2)==std::wstring::npos,"local drive path required");
  wchar_t root[]={p[0],L':',L'\\',0}; auto drive=GetDriveTypeW(root);
  require(drive==DRIVE_FIXED||drive==DRIVE_REMOVABLE,"local disk required");
@@ -68,11 +69,13 @@ static void emit_color(IMFAttributes* a){
 }
 #include "plane_bridge.hpp"
 struct Request{unsigned ordinal;bool seek;LONGLONG pts;};
-struct Plan{unsigned signal=0,full=0;std::vector<Request> frames;};
+struct Plan{unsigned signal=0,full=0;std::vector<Request> frames;std::wstring reference;};
 static Plan read_plan(const wchar_t* path){
  std::ifstream f{std::filesystem::path(path)};std::string magic;
  Plan p;unsigned n=0;
- require(bool(f>>magic>>p.signal>>p.full>>n)&&magic=="R12P1"&&p.signal<=2&&p.full<=1&&n>=1&&n<=600,"invalid session plan");
+ unsigned qualify=0;
+ require(bool(f>>magic>>p.signal>>p.full>>n>>qualify)&&magic=="R12P2"&&p.signal<=2&&p.full<=1&&n>=1&&n<=600&&qualify<=1,"invalid session plan");
+ if(qualify){require(n<=8,"reference frame budget");p.reference=std::wstring(path)+L".yuv";}
  for(unsigned i=0;i<n;i++){unsigned ordinal=0,seek=0;LONGLONG pts=0;
   require(bool(f>>ordinal>>seek>>pts)&&seek<=1&&pts>=0&&ordinal<216000,"invalid frame request");
   require(i==0?(seek==0&&ordinal==0):(seek!=0||ordinal==p.frames.back().ordinal+1),"noncontiguous session plan");
@@ -172,7 +175,8 @@ static int probe(const std::wstring& path,bool ten,unsigned limit,const Plan* pl
  require(actual==fmt,"decoder output subtype mismatch");
  UINT32 ow=0,oh=0;ck(MFGetAttributeSize(current.Get(),MF_MT_FRAME_SIZE,&ow,&oh),"output geometry");
  require(ow==w&&oh==h,"output geometry changed");
- std::unique_ptr<PlaneBridge> bridge;
+ std::unique_ptr<PlaneBridge> bridge;std::ifstream reference;
+ if(plan&&!plan->reference.empty()){reference.open(std::filesystem::path(plan->reference),std::ios::binary);require(bool(reference),"reference file unavailable");}
  if(plan){color_contract(native.Get(),current.Get(),*plan,ten,w,h);bridge=std::make_unique<PlaneBridge>(dev.Get(),ctx.Get(),w,h,ten,plan->signal,plan->full!=0);}
  ComPtr<IUnknown> identity;ck(dev.As(&identity),"device identity");
  LARGE_INTEGER frequency{};require(QueryPerformanceFrequency(&frequency)!=0&&frequency.QuadPart>0,"QPC unavailable");
@@ -212,15 +216,16 @@ static int probe(const std::wstring& path,bool ten,unsigned limit,const Plan* pl
    ComPtr<IUnknown> owner_id;ck(owner.As(&owner_id),"surface device identity");
    require(owner_id.Get()==identity.Get(),"surface device mismatch");
    std::array<UINT,8> audit{};
-   if(bridge)audit=bridge->compose(texture.Get(),sub,count);
+   if(bridge){audit=bridge->compose(texture.Get(),sub,count);if(reference.is_open())bridge->compare_reference(reference);}
    std::cout<<"{\"kind\":\"frame\",\"ordinal\":"<<(plan?plan->frames[count].ordinal:count)<<",\"pts_100ns\":"<<pts
    <<",\"subresource\":"<<sub<<",\"array_size\":"<<desc.ArraySize<<",\"texture_width\":"<<desc.Width
    <<",\"texture_height\":"<<desc.Height<<",\"read_qpc_ticks\":"<<(end.QuadPart-start.QuadPart);
-   if(bridge)std::cout<<",\"gpu_copies\":1,\"pixel_readback_bytes\":0,\"audit_readback_bytes\":32,\"yuv_audit\":["<<audit[0]<<","<<audit[1]<<","<<audit[2]<<","<<audit[3]<<","<<audit[4]<<","<<audit[5]<<","<<audit[6]<<","<<audit[7]<<"],\"resident_pq10\":true";
+   if(bridge)std::cout<<",\"gpu_copies\":1,\"pixel_readback_bytes\":"<<(reference.is_open()?uint64_t(w)*h*3*(ten?2:1)/2:0)
+   <<",\"reference_plane_exact\":"<<(reference.is_open()?"true":"null")<<",\"audit_readback_bytes\":32,\"yuv_audit\":["<<audit[0]<<","<<audit[1]<<","<<audit[2]<<","<<audit[3]<<","<<audit[4]<<","<<audit[5]<<","<<audit[6]<<","<<audit[7]<<"],\"resident_pq10\":true";
    std::cout<<"}\n";
    ++count;
  }
- require(count>0,"no decoded samples");
+ require(count>0,"no decoded samples");if(reference.is_open())require(reference.peek()==std::char_traits<char>::eof(),"extra reference bytes");
  std::cout<<"{\"kind\":\"complete\",\"frames\":"<<count<<",\"eos\":"<<(eos?"true":"false")
  <<",\"surface_contract\":\"passed\",\"physical\":\"NOT_MEASURED\"}\n";
  return 0;
@@ -228,6 +233,12 @@ static int probe(const std::wstring& path,bool ten,unsigned limit,const Plan* pl
 int wmain(int argc,wchar_t** argv){
  try{
   if(argc==2&&std::wstring(argv[1])==L"--self-test")return self_test();
+  if(argc==2&&std::wstring(argv[1])==L"--shader-self-test"){
+   ComPtr<ID3DBlob> code,errors;
+   HRESULT hr=D3DCompile(ingest_hlsl,std::strlen(ingest_hlsl),nullptr,nullptr,nullptr,"cs","cs_5_0",D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_IEEE_STRICTNESS,0,&code,&errors);
+   if(FAILED(hr)&&errors)std::fprintf(stderr,"%.*s\n",int(errors->GetBufferSize()),static_cast<const char*>(errors->GetBufferPointer()));
+   ck(hr,"ingest HLSL self-test");return resident_self_test();
+  }
   if(argc==5&&std::wstring(argv[1])==L"--plan"){
    std::wstring fmt=argv[3];require(fmt==L"nv12"||fmt==L"p010","invalid requested format");
    auto plan=read_plan(argv[4]);return probe(local_mp4(argv[2]),fmt==L"p010",static_cast<unsigned>(plan.frames.size()),&plan);
