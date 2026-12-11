@@ -49,7 +49,7 @@ impl Session{
   let lease=if leased{Some(crate::verified_lease::VerifiedMediaLease::open(&path,sha,cancel)?)}else{None};
   let check=||->Result<()>{if let Some(l)=&lease{l.verify(cancel)}else if cancel()||crate::hash(&path)?!=sha{Err("invalid or cancelled source identity".into())}else{Ok(())}};
   check()?;
-  let index=crate::vfr::inspect(&path)?;index.validate()?;
+  let index=crate::temporal_index::inspect(&path,sha,cancel)?;index.validate()?;
   check()?;
   let bin=std::env::var_os("DOUNO_CRAFT_MEDIA").ok_or("DOUNO_CRAFT_MEDIA is required")?;
   if !Path::new(&bin).is_absolute(){return Err("Craft provider path must be absolute".into())}
