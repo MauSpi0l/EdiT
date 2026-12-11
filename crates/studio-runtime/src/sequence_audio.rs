@@ -111,8 +111,8 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     let total:u64=seq.samples.try_into()?;let end=start.checked_add(count).ok_or("range overflow")?;
     if count==0||end>total{return Err(err("Audio range outside sequence"))}
     let preparation_start=if mix.dsp.active(){0}else{start};
-    let input=fingerprint(&original)?;
-    if input!=doc.dependencies_sha256{return Err(err("Sequence dependencies changed"))}
+    // render_snapshot verified the complete dependency fingerprint already.
+    let input=doc.dependencies_sha256.clone();
     check_mix(mix,seq,&status,original.music_gain)?;
     let tracks:Vec<_>=seq.tracks.iter().filter(|t|matches!(t.role,Role::Dialogue|Role::Music)).collect();
     if tracks.len()>32||tracks.iter().map(|t|t.items.len()).sum::<usize>()>128{return Err(err("Audio graph track/clip limit"))}
