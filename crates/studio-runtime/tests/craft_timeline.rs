@@ -26,6 +26,11 @@ fn actual_monitor_adaptive_craft(){
  assert!(mae<=12.0,"preview deviation too large: {mae}");
  let c=frame(&adaptive,&j,0,&status.document_sha256,1,Mode::Fast);assert_eq!(c.backend,"craft_adaptive_preview");assert_eq!(c.decoder_opens,b.decoder_opens);
  let proof=frame(&adaptive,&j,0,&status.document_sha256,0,Mode::Proof);assert_eq!(proof.backend,"reference_cpu");
+ let doc=commands::view(&j).unwrap().document;
+ let asset=doc.sequence.tracks.iter().flat_map(|t|&t.items).find_map(|i|match &i.source{douno_core::project_v2::Source::Media(id)=>Some(id.clone()),_=>None}).unwrap();
+ let receipt=commands::commit(&j,commands::Request{expected_revision:0,request_id:"duplicate-source-overlay".into(),change:commands::Action::Edit{ops:vec![commands::Edit::AddVideoTrack{id:"V2".into()},commands::Edit::InsertMedia{id:"overlay".into(),asset,video_track:"V2".into(),dialogue_track:None,start_frame:0,frames:3,source_start:0}]}}).unwrap();
+ let multi=frame(&adaptive,&j,1,&receipt.document_sha256,0,Mode::Fast);
+ assert_eq!(multi.backend,"craft_adaptive_preview");assert_eq!(multi.decoder_opens,1,"two layers of same source must share decoder");assert_eq!(multi.rgb,b.rgb);
  println!("CRAFT_TIMELINE_MONITOR {}",serde_json::json!({"geometry":[b.width,b.height],"mae":mae,"baseline_ms":a.elapsed_ms,"craft_ms":b.elapsed_ms,"next_ms":c.elapsed_ms,"decoder_opens":c.decoder_opens,"proof_provider":proof.backend}));
  drop(adaptive);std::env::remove_var("DOUNO_CRAFT_TIMELINE");
 }
