@@ -59,3 +59,18 @@ impl Preview{
   Ok(SourcePreview{width:batch.video.width,height:batch.video.height,pts,timescale:batch.video.timescale,rgb,audio_start:batch.audio.start,stereo,transport_us:batch.elapsed_us})
  }
 }
+
+/// Persist the source decoder across interactive preview requests.
+/// The RGBA8 path is deliberately separate from full precision timeline export.
+pub struct PersistentPreview{preview:Preview,session:craft_channel_session::Session}
+use douno_media_io::craft_session as craft_channel_session;
+pub struct PersistentFrames{pub width:u32,pub height:u32,pub pts:Vec<i64>,pub rgb:Vec<Vec<u8>>,pub decoder_opens:u32,pub packets_decoded:u64,pub request_id:u64,pub ipc_us:u64}
+impl PersistentPreview{
+ pub fn open(path:&Path,sha:&str,cancel:&dyn Fn()->bool)->Result<Self>{Ok(Self{preview:Preview::new()?,session:craft_channel_session::Session::open(path,sha,cancel)?})}
+ pub fn frames(&mut self,start:usize,count:usize,cancel:&dyn Fn()->bool)->Result<PersistentFrames>{
+  let r=self.session.batch(start,count,cancel)?;
+  let mut pts=Vec::with_capacity(count);let mut rgb=Vec::with_capacity(count);
+  for f in &r.batch.frames{if cancel(){return Err("preview cancelled".into())}pts.push(f.pts);rgb.push(self.preview.composite(r.batch.width,r.batch.height,&f.rgba)?);}
+  Ok(PersistentFrames{width:r.batch.width,height:r.batch.height,pts,rgb,decoder_opens:r.decoder_opens,packets_decoded:r.packets_decoded,request_id:r.request_id,ipc_us:r.batch.ipc_us})
+ }
+}
