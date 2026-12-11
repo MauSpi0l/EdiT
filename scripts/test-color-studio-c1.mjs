@@ -61,3 +61,7 @@ const mat=[[900000,0,0],[0,1100000,0],[0,0,1000000]];
 const baseCal={domain:'sdr',nodes:[{op:'visual',input:0,grade:neutralGrade()},{op:'mix',a:0,b:1,weight_ppm:500000}],output:2,lut_cube:null};
 const withCal=calInsert(baseCal,mat);assert.equal(withCal.nodes.length,3);assert.equal(withCal.nodes[1].input,1);assert.equal(withCal.nodes[2].b,2);assert.equal(withCal.output,3);assert.equal(baseCal.nodes.length,2);assert.equal(calInsert(withCal,mat).nodes.length,3);
 console.log('COLOR_C5_UI_CONTRACT: chart ROI, safe graph topology and calibration replacement');
+
+for(const name of ['cameraShare','cameraRemove','intelligenceRun','temporalRun','spatialPropagate','deliveryColorAudit'])assert.ok(html.includes('id="'+name+'"'));
+assert.ok(js.includes("method:'color_intelligence'")&&js.includes("method:'spatial_propagate'")&&js.includes("method:'color_audit_delivery'"));
+console.log('COLOR_C6_UI_CONTRACT: production controls and authenticated proposal paths');
