@@ -15,7 +15,8 @@ impl Plan{
 }
 #[derive(Default)]pub(crate) struct Metrics{samples:VecDeque<u64>,frames:u64,us:u64,parallel:u64,serial:u64,late:u64}
 impl Metrics{
- pub fn observe(&mut self,count:u32,us:u64,parallel:bool){if self.samples.len()==128{self.samples.pop_front();}self.samples.push_back(us);self.frames=self.frames.saturating_add(u64::from(count));self.us=self.us.saturating_add(us);if parallel{self.parallel=self.parallel.saturating_add(1)}else{self.serial=self.serial.saturating_add(1)}if u128::from(us)*30>u128::from(count)*1_000_000{self.late=self.late.saturating_add(1)}}
+ #[cfg(test)]pub fn observe(&mut self,count:u32,us:u64,parallel:bool){self.observe_rate(count,us,parallel,douno_core::Rational::FPS_30)}
+ pub fn observe_rate(&mut self,count:u32,us:u64,parallel:bool,rate:douno_core::Rational){if self.samples.len()==128{self.samples.pop_front();}self.samples.push_back(us);self.frames=self.frames.saturating_add(u64::from(count));self.us=self.us.saturating_add(us);if parallel{self.parallel=self.parallel.saturating_add(1)}else{self.serial=self.serial.saturating_add(1)}if u128::from(us)*u128::from(rate.num)>u128::from(count)*1_000_000*u128::from(rate.den){self.late=self.late.saturating_add(1)}}
  pub fn report(&self)->serde_json::Value{let mut s:Vec<_>=self.samples.iter().copied().collect();s.sort_unstable();let pct=|p:usize|s.get((s.len()*p).div_ceil(100).saturating_sub(1)).copied();serde_json::json!({"scope":"backend_batch_preparation_not_physical_playback","observations":s.len(),"p50_us":pct(50),"p95_us":pct(95),"p99_us":pct(99),"processed_frames":self.frames,"preparation_us":self.us,"processing_fps":if self.us==0{0.0}else{self.frames as f64*1_000_000.0/self.us as f64},"parallel_batches":self.parallel,"serial_batches":self.serial,"batches_over_media_duration":self.late})}
 }
 #[cfg(test)]mod tests{use super::*;

@@ -44,7 +44,7 @@ impl OutputProfile {
  pub fn validate(&self)->Result<()> {
     self.fps.validate()?;
     if self.width==0 || self.height==0 || self.width>7680 || self.height>4320 || self.width%2!=0 || self.height%2!=0 ||
-       !matches!(self.fps.reduced(), Rational::FPS_24 | Rational::FPS_30 | Rational::FPS_60 |
+       !matches!(self.fps.reduced(), Rational::FPS_24 | Rational::FPS_25 | Rational::FPS_30 | Rational::FPS_50 | Rational::FPS_60 |
                  Rational::FPS_23_976 | Rational::FPS_29_97 | Rational::FPS_59_94) {
         return Err("invalid dimensions or unsupported frame rate".into());
     }
@@ -52,7 +52,7 @@ impl OutputProfile {
  }
  pub fn validate_compatible(&self)->Result<()> {
     self.validate()?;
-    if self.fps.den!=1 {return Err("Compatible requires 24/30/60 integer fps".into());}
+    if !matches!(self.fps,Rational::FPS_24|Rational::FPS_30|Rational::FPS_60) {return Err("Compatible requires 24/30/60 integer fps".into());}
     Ok(())
  }
 }

@@ -186,3 +186,8 @@ pub fn batch(jobs:&[Job],journal:&Path,r:&Runner)->Result<Vec<Value>>{if jobs.is
 #[cfg(test)]mod cache_budget_tests{use super::*;#[test]fn evicts_only_owned_entries(){let t=Temp::new(&env::temp_dir()).unwrap();let cache=t.0.join("cache");fs::create_dir(&cache).unwrap();let src=t.0.join("data");fs::write(&src,vec![1u8;2048]).unwrap();fs::write(cache.join("user.txt"),b"keep").unwrap();let a=cache.join(format!("a-{}","a".repeat(64)));let b=cache.join(format!("a-{}","b".repeat(64)));store(&a,"audio.raw",&src,4096,&cache).unwrap();assert!(valid_cache(&a,"audio.raw"));store(&b,"audio.raw",&src,4096,&cache).unwrap();assert!(!a.exists());assert!(valid_cache(&b,"audio.raw"));assert_eq!(fs::read(cache.join("user.txt")).unwrap(),b"keep");}}
 
 pub mod media_conform;
+pub mod media_ingestion;
+
+pub mod timebase;
+
+mod studio_io;

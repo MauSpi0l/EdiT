@@ -11,7 +11,7 @@ fn sample(path:&Path,w:u32,h:u32,n:usize,gpu:bool,cancel:&dyn Fn()->bool)->Resul
  if bytes>32*1024*1024{return Err("GPU sample exceeds budget".into())}
  let mut cmd=crate::ffmpeg();cmd.args(["-hide_banner","-loglevel","error","-nostdin","-copyts","-noautorotate","-threads","1"]);
  if gpu{cmd.args(["-hwaccel","d3d11va","-hwaccel_output_format","d3d11"]);}
- let vf=format!("{}scale={w}:{h}:in_color_matrix=bt709:out_range=pc:flags=bilinear,format=rgba64le",if gpu{"hwdownload,format=nv12,"}else{""});
+ let vf=format!("{}{}",if gpu{"hwdownload,format=nv12,"}else{""},crate::opaque709_rgba64_filter(w as usize,h as usize));
  cmd.arg("-i").arg(path).args(["-map","0:v:0","-an","-sn","-dn","-filter_threads","1","-vf",&vf,"-fps_mode","passthrough","-frames:v",&n.to_string(),"-threads","1","-f","rawvideo","pipe:1"]);
  let(data,us)=crate::craft_channel::run_bounded(&mut cmd,bytes,cancel)?;
  if data.len()!=bytes{return Err("GPU admission sample length mismatch".into())}Ok((data,us))

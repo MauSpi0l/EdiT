@@ -38,6 +38,25 @@ jobs:
           rustup override set 1.85.0
           rustc -Vv
           cargo -V
+      - name: Prepare media tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v ffmpeg || ! command -v ffprobe; then sudo apt-get update && sudo apt-get install -y ffmpeg; fi
+          ffmpeg -version
+          ffprobe -version
+      - name: Prepare media tools (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Media provider installation failed' }
+            $env:Path += ";$env:ProgramData\chocolatey\bin"
+          }
+          ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg unavailable' }
+          ffprobe -version
+          if ($LASTEXITCODE -ne 0) { throw 'FFprobe unavailable' }
       - name: Test all crates with existing lock
         run: cargo test --workspace --locked
   production-windows:

@@ -137,7 +137,7 @@ fn tools()->Value{json!({"tools":[
  }
  fn check_edit(r:&crate::commands::Request)->Result<()>{
  use crate::commands::{Action,Edit};
- match &r.change{Action::Edit{ops} if !ops.is_empty()&&ops.len()<=64&&!ops.iter().any(|o|matches!(o,Edit::SetLocked{..}))=>Ok(()),_=>Err("Only 1–64 native edit operations; lock changes, undo and redo remain local operator actions".into())}
+ match &r.change{Action::Edit{ops} if !ops.is_empty()&&ops.len()<=64&&!ops.iter().any(|o|matches!(o,Edit::SetLocked{..}|Edit::RegisterMedia{..}))=>Ok(()),_=>Err("Only 1–64 native edit operations; media registration, lock changes, undo and redo remain local operator actions".into())}
  }
  fn project_tools(scope:Option<&ProjectScope>)->Value{
  let mut out=tools();if let Some(s)=scope{let a=out["tools"].as_array_mut().unwrap();

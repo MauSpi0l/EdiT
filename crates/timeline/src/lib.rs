@@ -1,8 +1,10 @@
 use douno_core::*;
 use std::collections::BTreeSet;
 
-pub fn validate(p: &Project) -> Result<()> {
-    p.profile.validate_compatible()?;
+pub fn validate(p: &Project) -> Result<()> {p.profile.validate_compatible()?;validate_with_clock(p,1800)}
+/// Native rational compositor only. Legacy compatible exporters keep their old gate.
+pub fn validate_native(p:&Project)->Result<()>{p.profile.validate()?;validate_with_clock(p,7200)}
+fn validate_with_clock(p:&Project,max_seconds:u64)->Result<()> {
     if p.schema != SCHEMA { return Err("unsupported schema".into()); }
     let mut ids = BTreeSet::new();
     let mut tracks = BTreeSet::new();
@@ -15,8 +17,10 @@ pub fn validate(p: &Project) -> Result<()> {
             if !ids.insert(c.id) || c.frames == 0 || c.start_frame < end { return Err("duplicate, empty or overlapping clip".into()); }
             let a = p.assets.iter().find(|a| a.id == c.asset_id).ok_or("unknown asset")?;
             end = c.start_frame.checked_add(c.frames).ok_or("frame overflow")?;
-            if end > p.profile.frame_at(SR * 1800) { return Err("timeline exceeds 30-minute baseline limit".into()); }
-            if c.source_start.checked_add(p.profile.samples_at(c.frames)).ok_or("source overflow")? > a.map.duration { return Err("source range outside asset".into()); }
+            let limit=max_seconds*u64::from(p.profile.fps.num)/u64::from(p.profile.fps.den);
+            if end > limit { return Err("timeline exceeds validated duration limit".into()); }
+            let duration:u64=(p.profile.checked_samples_at(end)?-p.profile.checked_samples_at(c.start_frame)?).try_into()?;
+            if c.source_start.checked_add(duration).ok_or("source overflow")? > a.map.duration { return Err("source range outside asset".into()); }
             if t.kind == TrackKind::Audio && !a.map.has_audio { return Err("audio track requires an audio stream".into()); }
         }
     }
@@ -126,8 +130,9 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!((rows[1].0, rows[1].1, rows[1].2.audio.start.ticks), (1, 2, 48048));
         assert_eq!(p, before);
-        assert!(validate(&p).is_err());
+        assert!(validate(&p).is_err());assert!(validate_native(&p).is_ok());
     }
+    #[test]fn native_late_60fps(){let mut p=project();p.profile.fps=Rational::FPS_60;p.tracks[0].clips=vec![clip(1,60*3601,60)];assert!(validate_native(&p).is_ok());assert!(validate(&p).is_err());p.tracks[0].clips[0].start_frame=60*7200;assert!(validate_native(&p).is_err());}
     fn project()->Project{
         let map=ClipMap{schema:SCHEMA,hash:"asset".into(),analyzer:"fixture".into(),duration:SR*20,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:true};
         Project{schema:SCHEMA,seed:42,tone:"test".into(),profile:OutputProfile{width:320,height:180,fps:Rational{num:30,den:1}},music:"music.wav".into(),music_map:MusicMap{schema:SCHEMA,hash:"music".into(),analyzer:"test".into(),sample_rate:SR,duration:SR*3,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:vec![Asset{id:"asset".into(),path:"clip.y4m".into(),map}],tracks:vec![Track{id:1,kind:TrackKind::Video,clips:vec![clip(1,0,30),clip(2,30,30),clip(3,60,30)]}],commands:vec![],notes:vec![]}

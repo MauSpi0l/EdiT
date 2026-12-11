@@ -1,0 +1,16 @@
+# Professional editor cycle — input 1: dynamic media ingestion
+Base main f9f9ddc0c0ca1269eb7d3979f8313da01fef9e23. 
+## Scope
+Existing schema-2 journal is not regenerated. New RegisterMedia event records source and actual runtime media SHA-256, canonical paths, kind, frame duration and audio presence. Registration is separate from placement; undo/redo preserve managed bytes. Baseline compatibility maintained by reserved settings entry created only for imports. Render snapshot builds a transient extended source projection and effective fingerprint; persisted journal/document hash unchanged except by real journal edits. Commit verifies newly registered/restored records with real sample and timing probes; runtime verifies source identity of all registered runtime media. Direct source originals remain external references; managed derivatives remain in journal/ingested, no automatic garbage collection. Original provenance checked at import/registration, derivative hash used subsequently. Duplicate content registration is a no-op. 
+## Inputs and placement
+CLI:
+  douno-studio media-ingest JOURNAL REV REQUEST_ID video SOURCE
+  douno-studio media-ingest JOURNAL REV REQUEST_ID image SOURCE 150
+  douno-studio media-ingest JOURNAL REV REQUEST_ID audio SOURCE
+  douno-studio media-library JOURNAL
+- Video: single video stream, at most one aligned audio stream, explicit SDR Rec709/sRGB compatible tags, validated PTS/duration, square progressive, existing decoder. Other sources use existing explicit media-conform first. No automatic HDR conversion.
+- Image: opaque sRGB RGB24 PNG / JPEG (limited supported pixel formats), explicit sRGB assumption, up to 3840x2160, fixed 1–1800 frame duration. Managed lossless H264 RGB MOV derivative, exact display clock, retains source, not a native alpha/image layer. ICC profile handling, transparency and animated images not implemented.
+- Audio: single audio stream, stereo PCM24 48kHz managed WAV; source unchanged, explicit resampling/channel conversion. Independent unlinked audio clip on dialogue/mix track, within existing video duration, frame-aligned range; no fabricated video. Audio graph mixes it; legacy delivery refuses unsupported standalone audio, sequence-render-mixed includes it.
+- InsertMedia/InsertAudio/RemoveAudio events with existing transaction/overlap/lock/undo guarantees. Native browser library now shows unused sources and supports preview/commit placement into free tracks; explicit local CLI registration only (no arbitrary-path browser or agent access). Existing proxy set requires rebuilding/reopening for new visual sources. Existing duration and 30fps limits remain. 
+## Qualification
+Generated red baseline, green imported video, blue still, real tone; three imports, duplicate, two video tracks, unlinked audio, actual proofs, exact PCM range, mixed MP4 delivery, undo/redo, baseline unchanged, source hashes unchanged before mutation injection, mutation rejected. Windows/Linux and browser regression. At submission, tests are pending; no guarantee until exact head passes. Remaining professional work: native file picker, alpha/still-native decoding, richer audio editing controls, offline relinking, safe managed media garbage collection, broader format qualification, universal timebase.

@@ -31,3 +31,10 @@ pub mod verified_lease;
 pub mod temporal_index;
 
 pub mod gpu_decode;
+
+/// Opaque SDR YUV -> RGB16 planar -> packed RGBA16. The explicit planar
+/// boundary avoids a corrupt direct YUV-to-RGBA64 path in FFmpeg 8.0.1.
+/// No 8-bit intermediate, no transfer/primaries change. Alpha sources must
+/// use their existing alpha-preserving route, not this opaque-only helper.
+pub fn opaque709_rgba64_filter(w:usize,h:usize)->String{format!("scale={w}:{h}:in_color_matrix=bt709:out_range=pc:flags=bilinear,format=gbrp16le,format=rgba64le")}
+#[cfg(test)]mod opaque709_filter_tests{#[test]fn preserves_planar16_boundary(){assert_eq!(super::opaque709_rgba64_filter(64,48),"scale=64:48:in_color_matrix=bt709:out_range=pc:flags=bilinear,format=gbrp16le,format=rgba64le");}}

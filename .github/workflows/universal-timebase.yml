@@ -1,0 +1,63 @@
+name: Universal timebase R2
+on:
+  push:
+    branches: ['feature/universal-timebase-r2']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: universal-timebase-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-core -p douno-media-io -p douno-linear-render --lib
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib
+      - run: cargo +1.85.0 build --locked -p douno-studio
+      - if: runner.os == 'Linux'
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          python3 tools/craft-media-bridge/timebase_bench.py target/debug/douno-studio "$RUNNER_TEMP/timebase"
+          python3 tools/craft-media-bridge/ingestion_bench.py target/debug/douno-studio "$RUNNER_TEMP/ingestion"
+          cargo +1.85.0 test --locked -p douno-studio --test commands
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $env:Path += ";C:\ProgramData\chocolatey\bin" }
+          python tools/craft-media-bridge/timebase_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "timebase")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/craft-media-bridge/ingestion_bench.py target/debug/douno-studio.exe (Join-Path $env:RUNNER_TEMP "ingestion")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: universal-timebase-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/timebase/timebase-report.json
+            ${{ runner.temp }}/ingestion/ingestion-report.json
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 build --locked -p douno-studio
+      - run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          python3 -m pip install playwright
+          python3 -m playwright install --with-deps chromium
+          export CHROMIUM="$(python3 -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
+          python3 frontend/luma/tests/native_session_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: universal-timebase-browser
+          path: frontend/luma/validation/native-session-report.json

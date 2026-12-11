@@ -7,7 +7,7 @@ const BLOCK:usize=1024;
 const MAX_MANIFEST:u64=1024*1024;
 const MAX_SOURCE:u64=512*1024*1024;
 const MAX_TOTAL_SOURCE:u64=2*1024*1024*1024;
-const MAX_SAMPLES:u64=48_000*60*30;
+const MAX_SAMPLES:u64=48_000*crate::timebase::MAX_SECONDS;
 
 #[derive(Deserialize,Serialize,Debug)]
 #[serde(deny_unknown_fields)]
