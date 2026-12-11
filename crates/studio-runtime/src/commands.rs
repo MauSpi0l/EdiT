@@ -273,7 +273,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 let (t,i) = locate(d,id)?;
                 let ids = related(d,id)?;
                 let original = &d.sequence.tracks[t].items[i];
-                if !original.effects.is_empty(){return Err(err("Trim of clip-local effects needs an explicit timing adapter"))}
+                super::editorial::static_steps(d,original,id)?;
                 if *start_frame < 0 || *end_frame <= *start_frame || *end_frame > d.sequence.frames {
                     return Err(err("Invalid trim interval"));
                 }
@@ -325,18 +325,20 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 let group=format!("split:{new_id}");
                 if d.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.linked_group.as_deref()==Some(group.as_str())){return Err(err("Split group already exists"))}
                 let clock=super::timebase::Clock::new(d.sequence.profile.fps)?;let length:i64=clock.span(old.timeline.start.ticks.try_into()?,(*at_frame).try_into()?)?.try_into()?;let cut=old.source_range.start.ticks.checked_add(length).ok_or("Split overflow")?;
+                let steps=super::editorial::static_steps(d,&old,new_id)?;
                 let mut reown=Vec::new();
                 for t in &mut d.sequence.tracks {
                     let mut added=Vec::new();
                     for item in &mut t.items {
                         if !ids.contains(&item.id){continue}
-                        if item.locked||!item.effects.is_empty(){return Err(err("Split of locked or effect-bearing group is unsupported"))}
+                        if item.locked||(item.id!=*id&&!item.effects.is_empty()){return Err(err("Grupo bloqueado o con efectos vinculados incompatibles"))}
                         if let Source::Composition(c)=&item.source {
                             if item.timeline.start.ticks<*at_frame && item.timeline.end_exclusive.ticks>*at_frame{return Err(err("Split would cut an owned graphic"))}
                             if item.timeline.start.ticks>=*at_frame{reown.push(c.clone());}
                             continue
                         }
                         let mut right=item.clone();
+                        right.effects.clear();
                         right.id=if t.role==Role::Video{new_id.clone()}else{format!("a:{new_id}")};
                         right.timeline.start.ticks=*at_frame;right.source_range.start.ticks=cut;
                         if right.linked_group.is_some(){right.linked_group=Some(group.clone());}
@@ -346,6 +348,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                     t.items.extend(added);
                 }
                 for c in reown {d.sequence.compositions.get_mut(&c).ok_or("Missing composition")?.owner=new_id.clone();}
+                for step in steps {mutate(d,&step)?;}
             }
             Edit::SlipVideo { id, delta_frames } => {
                 advanced_rate(d)?;

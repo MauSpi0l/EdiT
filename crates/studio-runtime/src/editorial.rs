@@ -246,3 +246,61 @@ mod tests {
         assert!(test(&[]).unwrap_err().to_string().contains("Sin objeto"));
     }
 }
+
+/// Only clip-invariant authoring controls may follow an edit without retiming.
+/// A new VisualGrade field must keep its default until explicitly reviewed.
+pub(crate) fn static_steps(
+    doc: &Document,
+    clip: &douno_core::project_v2::Item,
+    target: &str,
+) -> Result<Vec<Edit>> {
+    let mut result = Vec::new();
+    for key in &clip.effects {
+        let fx = doc.effects.get(key).ok_or("Falta el efecto del clip")?;
+        if fx.owner != clip.id {
+            return Err(err("Propietario de efecto inválido"));
+        }
+        let mut op = serde_json::from_value::<Edit>(fx.parameters.clone())?;
+        let (id, sha) = match &mut op {
+            Edit::SetMotion {
+                id,
+                source_sha256,
+                motion,
+            } if motion.opacity_keys.is_empty() => (id, source_sha256),
+            Edit::SetColorProgram {
+                id,
+                source_sha256,
+                program: Program::Sdr { nodes, .. },
+            } if nodes.iter().all(|n| match n {
+                GradeNode::Mix { .. } => true,
+                GradeNode::Visual { grade, .. } => {
+                    **grade
+                        == VisualGrade {
+                            exposure_milli_ev: grade.exposure_milli_ev,
+                            saturation_ppm: grade.saturation_ppm,
+                            contrast_ppm: grade.contrast_ppm,
+                            strength_ppm: grade.strength_ppm,
+                            ..Default::default()
+                        }
+                }
+                _ => false,
+            }) =>
+            {
+                (id, source_sha256)
+            }
+            _ => {
+                return Err(err(
+                    "El efecto requiere adaptar sus tiempos antes de cortar o recortar",
+                ))
+            }
+        };
+        if *id != clip.id
+            || !matches!(&clip.source,douno_core::project_v2::Source::Media(s) if s==sha)
+        {
+            return Err(err("El efecto no corresponde a esta fuente"));
+        }
+        *id = target.into();
+        result.push(op);
+    }
+    Ok(result)
+}

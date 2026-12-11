@@ -350,3 +350,35 @@ fn editorial_nodes_preserve_history_and_render(){
     f.request(2,"restore-mono",Action::Undo).unwrap();
     assert_eq!(proof("again.ppm"),mono);
 }
+
+#[test]
+fn editorial_recut_preserves_pixels_and_rejects_animation() {
+    use douno_studio::{editorial::{append_step,LookStep},sequence,Runner,timeline_effects::{Motion,Opacity}};
+    let f=Fixture::new_mode(true);
+    let doc=||commands::view(&f.journal()).unwrap().document;
+    let proof=|name:&str|{
+        let path=f.0.join(name);
+        sequence::proof(&f.journal(),143,96,&path,&Runner::default()).unwrap();
+        fs::read(path).unwrap()
+    };
+    let douno_core::project_v2::Source::Media(sha)=item(&doc(),RED).source else{panic!()};
+    let motion=|opacity_keys|Edit::SetMotion{id:RED.into(),source_sha256:sha.clone(),
+        motion:Motion{zoom_ppm:1100000,opacity_keys,..Default::default()}};
+    edit_op(&f,0,"contrast",append_step(&doc(),RED,LookStep::Contrast,70).unwrap()).unwrap();
+    edit_op(&f,1,"zoom",motion(vec![])).unwrap();
+    let before=proof("before.ppm");
+    let original=doc();
+    let cut=Edit::SplitVideo{id:RED.into(),at_frame:140,new_id:"part".into()};
+    edit_op(&f,2,"split",cut.clone()).unwrap();
+    assert_eq!(item(&doc(),"part").effects.len(),2);
+    assert_eq!(proof("split.ppm"),before);
+    edit_op(&f,3,"trim",Edit::TrimVideo{id:"part".into(),start_frame:142,end_frame:148}).unwrap();
+    assert_eq!(proof("trim.ppm"),before);
+    f.request(4,"restore-trim",Action::Undo).unwrap();
+    f.request(5,"restore-split",Action::Undo).unwrap();
+    assert_eq!(doc(),original);
+    edit_op(&f,6,"animate",motion(vec![Opacity{frame:145,value_ppm:500000,smooth:false,bezier_ppm:None}])).unwrap();
+    let animated=doc();
+    assert!(edit_op(&f,7,"reject",cut).is_err());
+    assert_eq!(doc(),animated);
+}

@@ -419,8 +419,10 @@ impl Workspace {
          .flat_map(|i|[i.timeline.start.ticks,i.timeline.end_exclusive.ticks]);
      let prev=edges.clone().filter(|&n|n<at).max();
      let next=edges.filter(|&n|n>at&&n<seq.frames).min();
-     for (name,target) in [("Corte anterior",prev),("Corte siguiente",next)]{
-      if ui.add_enabled(!busy&&target.is_some(),egui::Button::new(name)).clicked(){
+     for (name,target,key) in [("Corte anterior",prev,egui::Key::ArrowUp),("Corte siguiente",next,egui::Key::ArrowDown)]{
+      let keyboard=!busy&&self.drag.is_none()&&!ctx.wants_keyboard_input()
+       &&ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,key));
+      if ui.add_enabled(!busy&&target.is_some(),egui::Button::new(name)).on_hover_text("Flechas arriba y abajo").clicked()||keyboard{
        if let Some(n)=target{self.frame=n as u64;seek=true;}
       }
      }
@@ -546,13 +548,24 @@ mod editorial_ui_tests {
         studio::migration::migrate(&folder.join("production.studio.json"),&doc).unwrap();
         commands::init(&doc,&journal).unwrap();
         let mut workspace=Workspace::new(String::new(),folder.join("cache"));
-        workspace.opened=Some(journal.clone());
+
         workspace.set_view(commands::view(&journal).unwrap());
         workspace.frame=140;
         let ctx=egui::Context::default();
         let modifiers=egui::Modifiers::CTRL|egui::Modifiers::SHIFT;
         let mut raw=egui::RawInput::default();
         raw.screen_rect=Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(1440.,900.)));
+        // Navigate without opening a monitor session. Then attach the real journal.
+        for (key,expected) in [(egui::Key::ArrowDown,150),(egui::Key::ArrowUp,0)] {
+            let mut nav=raw.clone();
+            nav.events.push(egui::Event::Key{key,physical_key:None,
+                pressed:true,repeat:false,modifiers:egui::Modifiers::NONE});
+            let _=ctx.run(nav,|ctx|{workspace.update(ctx);});
+            assert_eq!(workspace.frame,expected);
+            assert!(workspace.work.is_none());
+        }
+        workspace.frame=140;
+        workspace.opened=Some(journal.clone());
         raw.modifiers=modifiers;
         raw.events.push(egui::Event::Key{key:egui::Key::K,physical_key:None,
             pressed:true,repeat:false,modifiers});
