@@ -26,7 +26,7 @@ impl Region{
 }
 impl Drop for Region{fn drop(&mut self){drop(self.map.take());let _=fs::remove_file(self.path());let _=fs::remove_dir(&self.dir);}}
 struct Reply{id:u64,opens:u32,packets:u64,len:usize,data:Vec<u8>}
-pub struct Session{child:Child,input:Option<ChildStdin>,rx:Receiver<std::result::Result<Reply,String>>,region:Option<Region>,path:PathBuf,sha:String,index:Index,id:u64,opens:u32,packets:u64,failed:bool}
+pub struct Session{child:Child,input:Option<ChildStdin>,rx:Receiver<std::result::Result<Reply,String>>,region:Option<Region>,lease:Option<crate::verified_lease::VerifiedMediaLease>,path:PathBuf,sha:String,index:Index,id:u64,opens:u32,packets:u64,failed:bool}
 #[derive(Debug,Clone,Copy)]pub struct Stats{pub decoder_opens:u32,pub packets_decoded:u64,pub request_id:u64,pub ipc_us:u64,pub pipe_payload_bytes:usize,pub mapped_payload_bytes:usize}
 #[derive(Debug)]pub struct Receipt{pub batch:Batch,pub decoder_opens:u32,pub packets_decoded:u64,pub request_id:u64}
 fn reply(r:&mut impl Read,mapped:bool)->std::io::Result<Reply>{
@@ -40,13 +40,17 @@ fn reply(r:&mut impl Read,mapped:bool)->std::io::Result<Reply>{
  Ok(Reply{id,opens,packets,len,data})
 }
 impl Session{
- pub fn open(path:&Path,sha:&str,cancel:&dyn Fn()->bool)->Result<Self>{Self::open_mode(path,sha,false,cancel)}
- pub fn open_shared(path:&Path,sha:&str,cancel:&dyn Fn()->bool)->Result<Self>{Self::open_mode(path,sha,true,cancel)}
- fn open_mode(path:&Path,sha:&str,mapped:bool,cancel:&dyn Fn()->bool)->Result<Self>{
+ pub fn open(path:&Path,sha:&str,cancel:&dyn Fn()->bool)->Result<Self>{Self::open_mode(path,sha,false,false,cancel)}
+ pub fn open_shared(path:&Path,sha:&str,cancel:&dyn Fn()->bool)->Result<Self>{Self::open_mode(path,sha,true,false,cancel)}
+ /// Opt-in read lease: Windows sharing denial + identity checks, strict hash elsewhere.
+ pub fn open_leased(path:&Path,sha:&str,mapped:bool,cancel:&dyn Fn()->bool)->Result<Self>{Self::open_mode(path,sha,mapped,true,cancel)}
+ fn open_mode(path:&Path,sha:&str,mapped:bool,leased:bool,cancel:&dyn Fn()->bool)->Result<Self>{
   let path=path.canonicalize()?;
-  if cancel()||crate::hash(&path)?!=sha{return Err("invalid or cancelled source identity".into())}
+  let lease=if leased{Some(crate::verified_lease::VerifiedMediaLease::open(&path,sha,cancel)?)}else{None};
+  let check=||->Result<()>{if let Some(l)=&lease{l.verify(cancel)}else if cancel()||crate::hash(&path)?!=sha{Err("invalid or cancelled source identity".into())}else{Ok(())}};
+  check()?;
   let index=crate::vfr::inspect(&path)?;index.validate()?;
-  if cancel()||crate::hash(&path)?!=sha{return Err("source changed during index preparation".into())}
+  check()?;
   let bin=std::env::var_os("DOUNO_CRAFT_MEDIA").ok_or("DOUNO_CRAFT_MEDIA is required")?;
   if !Path::new(&bin).is_absolute(){return Err("Craft provider path must be absolute".into())}
   let region=if mapped{Some(Region::new()?)}else{None};
@@ -57,15 +61,16 @@ impl Session{
   let Some(mut stdout)=child.stdout.take()else{let _=child.kill();let _=child.wait();return Err("missing session stdout".into())};
   let(tx,rx)=mpsc::sync_channel(1);
   thread::spawn(move||loop{match reply(&mut stdout,mapped){Ok(r)=>{if tx.send(Ok(r)).is_err(){break}},Err(e)=>{let _=tx.send(Err(e.to_string()));break}}});
-  Ok(Self{child,input:Some(input),rx,region,path,sha:sha.into(),index,id:0,opens:0,packets:0,failed:false})
+  Ok(Self{child,input:Some(input),rx,region,lease,path,sha:sha.into(),index,id:0,opens:0,packets:0,failed:false})
  }
  pub fn index(&self)->&Index{&self.index}
  pub fn is_shared(&self)->bool{self.region.is_some()}
- fn stop(&mut self){self.failed=true;drop(self.input.take());let _=self.child.kill();let _=self.child.wait();drop(self.region.take());}
+ fn stop(&mut self){self.failed=true;drop(self.input.take());let _=self.child.kill();let _=self.child.wait();drop(self.region.take());drop(self.lease.take());}
+ fn verify_source(&self,cancel:&dyn Fn()->bool)->Result<()>{if let Some(l)=&self.lease{l.verify(cancel)}else if cancel()||crate::hash(&self.path)?!=self.sha{Err("stale or cancelled source".into())}else{Ok(())}}
  fn request(&mut self,start:usize,count:usize,cancel:&dyn Fn()->bool)->Result<(Reply,Stats)>{
   if self.failed{return Err("session closed".into())}
   if !(1..=8).contains(&count)||start.checked_add(count).is_none_or(|n|n>self.index.pts.len()){return Err("invalid persistent frame request".into())}
-  if cancel()||crate::hash(&self.path)?!=self.sha{return Err("stale or cancelled session".into())}
+  self.verify_source(cancel)?;
   let began=Instant::now();self.id=self.id.checked_add(1).ok_or("request id overflow")?;
   let mut req=[0u8;16];req[..8].copy_from_slice(&self.id.to_le_bytes());req[8..12].copy_from_slice(&u32::try_from(start)?.to_le_bytes());req[12..].copy_from_slice(&u32::try_from(count)?.to_le_bytes());
   self.input.as_mut().ok_or("session input closed")?.write_all(&req)?;
@@ -86,7 +91,7 @@ impl Session{
   // The higher-ranked callback cannot return a borrowed view; no next request
   // is possible through this &mut session while the consumer holds the region.
   let value=consume(view,stats)?;
-  if cancel()||crate::hash(&self.path)?!=self.sha{return Err("source changed during persistent request".into())}
+  self.verify_source(cancel)?;
   Ok(value)
  }
  pub fn with_batch<T>(&mut self,start:usize,count:usize,cancel:&dyn Fn()->bool,consume:impl for<'a> FnOnce(BatchView<'a>,Stats)->Result<T>)->Result<T>{
