@@ -261,3 +261,16 @@ fn raster_and_contours_render_and_undo(){
  assert_eq!(result["video_tracks"],2);assert_eq!(result["dialogue_tracks"],2);
  assert_eq!(result["samples_per_channel"],360*1600);assert!(out.is_file());
 }
+
+#[test]fn verified_insertion_extends_sequence_and_music_atomically(){
+ use douno_core::project_v2::{Role,Source};
+ let f=Fixture::new();let before=commands::view(&f.journal()).unwrap();let seq=&before.document.sequence;
+ let clip=seq.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==RED).unwrap();
+ let Source::Media(asset)=&clip.source else{panic!("media")};
+ let old=seq.frames;let at=old+3;
+ f.request(0,"extend",Action::Edit{ops:vec![Edit::InsertMedia{id:"tail".into(),asset:asset.clone(),video_track:"V1".into(),dialogue_track:None,start_frame:at,frames:12,source_start:0}]}).unwrap();
+ let after=commands::view(&f.journal()).unwrap();let s=&after.document.sequence;
+ assert_eq!((s.frames,s.samples),(old+15,(old+15)*1600));
+ assert!(s.tracks.iter().filter(|t|t.role==Role::Music).flat_map(|t|&t.items).all(|i|i.timeline.end_exclusive.ticks==old+15&&i.source_range.end_exclusive.ticks==(old+15)*1600));
+ f.request(1,"undo-extension",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,before.document);
+}
