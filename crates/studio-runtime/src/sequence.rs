@@ -651,6 +651,31 @@ pub(crate) fn hdr_color_preview(j:&Path,request:&commands::Request,frame:u64,r:&
  Ok(json!({"revision":status.revision,"document_sha256":status.document_sha256,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"before_ppm_hex":hex(&a)?,"after_ppm_hex":hex(&b)?,"before":timeline_scopes::summarize_visual(&a)?,"after":timeline_scopes::summarize_visual(&b)?,"pq10_before_sha256":pq_before,"pq10_after_sha256":pq_after,"settings":cfg,"scope":"absolute linear Rec.2020 HDR processing and PQ10 hashes; downsampled SDR tone-mapped viewing proof, scopes on SDR proof only; no physical HDR calibration"}))
 }
 
+/// Optional locally installed, explicitly configured provider adapter.
+/// RPC never supplies a command, executable path, model path or shell text.
+pub(crate) fn semantic_select(j:&Path,rev:u64,digest:&str,id:&str,local:u64,class:&str,point:[u32;2],hold:bool,invert:bool,r:&Runner)->Result<Value>{
+ if !matches!(class,"person"|"face"|"hair"|"garment"|"product"|"sky"|"background")||point.iter().any(|v|*v>1000000){return Err(err("Invalid semantic request"))}
+ let configured=env::var_os("EDIT_SEMANTIC_PROVIDER_EXE").ok_or("Configure a trusted local EDIT_SEMANTIC_PROVIDER_EXE adapter first")?;
+ let exe=PathBuf::from(configured);if !exe.is_absolute()||!exe.is_file(){return Err(err("Semantic adapter must be an absolute local executable"))}
+ let exe=fs::canonicalize(exe)?;
+ let tmp=Temp::new(&env::temp_dir())?;let input=tmp.0.join("source.ppm");let report=tmp.0.join("report.json");
+ let evidence=mask_source_proof(j,id,local,&input,r)?;if evidence["revision"]!=rev||evidence["document_sha256"]!=digest{return Err(err("Stale semantic request"))}
+ let mut cmd=std::process::Command::new(exe);cmd.current_dir(&tmp.0).arg("--input").arg(&input).arg("--output").arg(&report).arg("--class").arg(class).arg("--point-x-ppm").arg(point[0].to_string()).arg("--point-y-ppm").arg(point[1].to_string()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+ #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
+ let mut child=cmd.spawn()?;let start=std::time::Instant::now();let status=loop{
+  if let Some(s)=child.try_wait()?{break s}
+  if r.check().is_err()||start.elapsed()>std::time::Duration::from_secs(60)||fs::metadata(&report).is_ok_and(|m|m.len()>65536){let _=child.kill();let _=child.wait();return Err(err("Semantic provider cancelled, timed out or exceeded report budget"))}
+  std::thread::sleep(std::time::Duration::from_millis(25));
+ };
+ if !status.success()||!report.is_file()||fs::metadata(&report)?.len()>65536{return Err(err("Semantic adapter did not produce a bounded report"))}
+ let v:Value=serde_json::from_slice(&fs::read(&report)?)?;
+ // Existing source-bound gate redecodes the exact proof. Result is reviewed
+ // before using the color-only selection; no automatic commit.
+ let mut result=spatial_import(j,rev,digest,id,local,v,hold,invert,r)?;
+ result["requested_class"]=json!(class);result["scope"]=json!("configured local provider candidate; requested class is not a certified semantic classification; review mask before applying");
+ Ok(result)
+}
+
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
 pub(crate) fn color_preview_visual(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,true)}
 fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,images:bool)->Result<Value>{
