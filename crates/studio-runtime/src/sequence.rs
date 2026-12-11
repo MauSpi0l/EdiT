@@ -34,8 +34,8 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     let frames=seq.frames as u64;
     let (w,h)=(seq.profile.width,seq.profile.height);
     if dimensions(&original.profile)? != (w,h) {return Err(err("Profile differs from verified source project"))}
-    let input_hash=fingerprint(&original)?;
-    if input_hash!=doc.dependencies_sha256 {return Err(err("Input dependencies changed"))}
+    // render_snapshot has already rebuilt and verified the baseline dependencies.
+    let input_hash=doc.dependencies_sha256.clone();
     // Map identities to the verified original sources, not to arbitrary paths in a journal.
     let mut sources=BTreeMap::<String,&Shot>::new();
     for s in &original.shots {sources.entry(s.sha256.clone()).or_insert(s);}

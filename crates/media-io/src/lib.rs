@@ -25,3 +25,5 @@ pub mod craft_channel;
 pub mod format_router;
 
 pub mod craft_session;
+
+pub mod verified_lease;

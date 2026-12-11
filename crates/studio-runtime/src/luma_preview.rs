@@ -8,16 +8,16 @@ const MAX_COUNT:u32=8;
 const MAX_BYTES:usize=12*1024*1024;
 const MAX_ENTRIES:usize=16;
 const HEADER:usize=32;
-struct Entry{frame:u64,width:u32,height:u32,rgb:Vec<u8>}
+struct Entry{frame:u64,width:u32,height:u32,rgb:Arc<Vec<u8>>}
 #[derive(Default)]
 pub struct Batch{
  key:Option<(u64,String)>,journal:Option<PathBuf>,document:Option<migration::Document>,worker:preview::Session,frames:VecDeque<Entry>,bytes:usize,proxies:Option<Arc<luma_proxy::Set>>,
 }
 fn verified_state(j:&Path,rev:u64,digest:&str)->Result<(u64,migration::Document)>{
- let (doc,original,status)=commands::render_snapshot(j)?;
+ let (doc,_original,status)=commands::render_snapshot(j)?;
  if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale preview revision"))}
  if doc.sequence.profile.fps!=douno_core::Rational::FPS_30{return Err(err("Preview requires 30 fps"))}
- if fingerprint(&original)?!=doc.dependencies_sha256{return Err(err("Preview source dependencies changed"))}
+ // render_snapshot already verifies the complete baseline fingerprint.
  let frames:u64=doc.sequence.frames.try_into()?;
  if !(1..=MAX_FRAMES).contains(&frames){return Err(err("Preview duration exceeds native limit"))}
  Ok((frames,doc))
@@ -28,7 +28,7 @@ impl Batch{
  pub(crate) fn provider(&self)->&'static str{match &self.proxies{Some(p) if p.hardware()=>"verified_h264_proxy_d3d11va",Some(_)=>"verified_h264_proxy",None=>"original"}}
  pub(crate) fn check_proxies(&self)->Result<()>{if let Some(p)=&self.proxies{p.check()?}Ok(())}
  pub fn clear(&mut self){self.worker.clear();self.frames.clear();self.bytes=0;self.key=None;self.journal=None;self.document=None;}
- fn get(&mut self,frame:u64)->Option<(u32,u32,Vec<u8>)>{
+ fn get(&mut self,frame:u64)->Option<(u32,u32,Arc<Vec<u8>>)>{
   let i=self.frames.iter().position(|e|e.frame==frame)?;let e=self.frames.remove(i)?;
   let out=(e.width,e.height,e.rgb.clone());self.frames.push_back(e);Some(out)
  }
@@ -63,7 +63,7 @@ impl Batch{
     };
     if f.frame!=frame||f.mode!=preview::Mode::Fast||!(1..=480).contains(&f.width)||!(1..=480).contains(&f.height)||f.rgb.len()!=f.width*f.height*3{return Err(err("Unexpected preview frame geometry"))}
     let w=f.width as u32;let h=f.height as u32;opens=f.decoder_opens.min(u32::MAX as u64)as u32;
-    self.insert(Entry{frame,width:w,height:h,rgb:f.rgb.clone()});(w,h,f.rgb)
+    let rgb=Arc::new(f.rgb);self.insert(Entry{frame,width:w,height:h,rgb:rgb.clone()});(w,h,rgb)
    };
    if geometry.is_some_and(|v|v!=(w,h)){return Err(err("Preview geometry changed"))}geometry=Some((w,h));
    out.extend_from_slice(&rgb);
@@ -84,5 +84,5 @@ impl Batch{
 }
 #[cfg(test)]mod tests{
  use super::*;
- #[test]fn bounded_lru(){let mut b=Batch::default();for frame in 0..20{b.insert(Entry{frame,width:480,height:270,rgb:vec![frame as u8;480*270*3]});}assert_eq!(b.frames.len(),16);assert!(b.get(0).is_none());assert_eq!(b.get(4).unwrap().2[0],4);b.insert(Entry{frame:20,width:480,height:270,rgb:vec![0;480*270*3]});assert!(b.get(5).is_none());assert!(b.get(4).is_some());assert!(b.bytes<=MAX_BYTES);b.clear();assert_eq!(b.bytes,0);}
+ #[test]fn bounded_lru(){let mut b=Batch::default();for frame in 0..20{b.insert(Entry{frame,width:480,height:270,rgb:Arc::new(vec![frame as u8;480*270*3])});}assert_eq!(b.frames.len(),16);assert!(b.get(0).is_none());assert_eq!(b.get(4).unwrap().2[0],4);b.insert(Entry{frame:20,width:480,height:270,rgb:Arc::new(vec![0;480*270*3])});assert!(b.get(5).is_none());assert!(b.get(4).is_some());assert!(b.bytes<=MAX_BYTES);b.clear();assert_eq!(b.bytes,0);}
 }

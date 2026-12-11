@@ -52,6 +52,8 @@ impl Source {
   Ok(Self{path:a.path.clone(),index,w:sw as usize,h:sh as usize,original_w:w as usize,original_h:h as usize,transfer,audio_aligned,hash:a.id.clone(),allow_seek:preview_side.is_some(),hdr_signal,hdr_filter,provider:Kind::External,d3d11:false,hardware_eligible:!hdr&&v["codec_name"]=="h264"&&v["pix_fmt"]=="yuv420p"&&primaries_direct(&v)})
  }
  pub fn ordinal(&self,sample:u64)->Result<usize>{let i=&self.index;let origin=i.pts[0]as i128;let scale=i.num as i128*SR as i128;let t=sample as i128*i.den as i128;if (i.end as i128-origin)*scale<=t{return Err("source time outside indexed presentation".into())}Ok(i.pts.partition_point(|&p|(p as i128-origin)*scale<=t).saturating_sub(1))}
+ pub(crate) fn craft_geometry(&self)->(usize,usize){(self.original_w,self.original_h)}
+ pub(crate) fn craft_eligible(&self)->bool{self.hardware_eligible&&!self.d3d11&&self.hdr_signal.is_none()&&self.original_w<=1920&&self.original_h<=1080&&self.path.extension().and_then(|x|x.to_str()).is_some_and(|x|x.eq_ignore_ascii_case("mp4")||x.eq_ignore_ascii_case("mov"))}
  pub fn bytes(&self)->usize{self.w*self.h*8}
  pub fn working_bytes(&self)->u64{self.bytes()as u64+if self.provider==Kind::NativeY4m{self.original_w as u64*self.original_h as u64*3/2+self.index.pts.len()as u64*8}else{0}}
 }

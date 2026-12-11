@@ -558,7 +558,9 @@ pub(crate) fn render_snapshot(dir: &Path) -> Result<(migration::Document, super:
     let dir = fs::canonicalize(dir)?;
     let _lock = WriterLock::acquire(&dir)?;
     let state = replay(&dir)?;
-    let (_, original) = migration::verified(&serde_json::to_string(&state.baseline)?, parent(&dir))?;
+    let (verified, original) = migration::verified(&serde_json::to_string(&state.baseline)?, parent(&dir))?;
+    // verified() independently reconstructs baseline and fingerprints all original dependencies.
+    if verified.dependencies_sha256!=state.current.doc.dependencies_sha256{return Err(err("Edited journal dependency identity differs from verified baseline"))}
     let status = state.status()?;
     Ok((state.current.doc, original, status))
 }

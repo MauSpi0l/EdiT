@@ -47,7 +47,12 @@ pub fn encode709(v:f32)->f32{let x=v.clamp(0.,1.);if x<0.018{4.5*x}else{1.099*x.
 pub fn encode_srgb(v:f32)->f32{let x=v.clamp(0.,1.);if x<=0.0031308{12.92*x}else{1.055*x.powf(1./2.4)-0.055}}
 pub fn transfer_table(t:Transfer)->Vec<f32>{(0..=65535).map(|v|t.decode(v as f32/65535.)).collect()}
 pub struct Image<'a>{pub raw:&'a [u8],pub width:usize,pub height:usize,pub transfer:&'a [f32]}
-impl Image<'_>{fn pixel(&self,x:usize,y:usize)->Pixel{let i=(y*self.width+x)*8;let u=|j|u16::from_le_bytes([self.raw[i+j],self.raw[i+j+1]])as usize;Pixel::from_straight([self.transfer[u(0)],self.transfer[u(2)],self.transfer[u(4)]],u(6)as f32/65535.)}fn sample(&self,u:f32,v:f32)->Pixel{if !(0.0..1.).contains(&u)||!(0.0..1.).contains(&v){return Pixel::default()}let x=(u*self.width as f32-0.5).clamp(0.,(self.width-1)as f32);let y=(v*self.height as f32-0.5).clamp(0.,(self.height-1)as f32);let a=x.floor()as usize;let b=y.floor()as usize;let c=(a+1).min(self.width-1);let d=(b+1).min(self.height-1);self.pixel(a,b).mix(self.pixel(c,b),x-a as f32).mix(self.pixel(a,d).mix(self.pixel(c,d),x-a as f32),y-b as f32)}}
+impl Image<'_>{fn pixel(&self,x:usize,y:usize)->Pixel{
+ if self.width.checked_mul(self.height).and_then(|n|n.checked_mul(4))==Some(self.raw.len()){
+  let i=(y*self.width+x)*4;let u=|j|self.raw[i+j]as usize*257;
+  return Pixel::from_straight([self.transfer[u(0)],self.transfer[u(1)],self.transfer[u(2)]],self.raw[i+3]as f32/255.)
+ }
+ let i=(y*self.width+x)*8;let u=|j|u16::from_le_bytes([self.raw[i+j],self.raw[i+j+1]])as usize;Pixel::from_straight([self.transfer[u(0)],self.transfer[u(2)],self.transfer[u(4)]],u(6)as f32/65535.)}fn sample(&self,u:f32,v:f32)->Pixel{if !(0.0..1.).contains(&u)||!(0.0..1.).contains(&v){return Pixel::default()}let x=(u*self.width as f32-0.5).clamp(0.,(self.width-1)as f32);let y=(v*self.height as f32-0.5).clamp(0.,(self.height-1)as f32);let a=x.floor()as usize;let b=y.floor()as usize;let c=(a+1).min(self.width-1);let d=(b+1).min(self.height-1);self.pixel(a,b).mix(self.pixel(c,b),x-a as f32).mix(self.pixel(a,d).mix(self.pixel(c,d),x-a as f32),y-b as f32)}}
 /// Two reusable float buffers. Alpha is composited against an opaque black canvas.
 pub struct Canvas{pub w:usize,pub h:usize,pub(crate) full_w:usize,pub(crate) full_h:usize,pub(crate) ox:usize,pub(crate) oy:usize,pub(crate) pixels:Vec<Pixel>,scratch:Vec<Pixel>}
 impl Canvas{
