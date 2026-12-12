@@ -7,9 +7,9 @@ pub enum Unit{Cluster,Word,Title}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(rename_all="snake_case")]
 pub enum Order{Forward,Reverse,Seeded}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(rename_all="snake_case")]
-pub enum Falloff{Hard,Ramp,Triangle}
+pub enum Falloff{Hard,Ramp,Triangle,SmoothRamp,ReverseRamp}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(rename_all="snake_case")]
-pub enum Ease{Linear,Smooth,CubicOut}
+pub enum Ease{Linear,Smooth,CubicOut,CubicIn,CubicInOut}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
 pub struct Axis{pub tag:String,pub milli:i32}
 #[derive(Clone,Debug,Serialize)]pub struct AxisInfo{pub tag:String,pub min:i32,pub default:i32,pub max:i32}
@@ -17,10 +17,10 @@ pub struct Axis{pub tag:String,pub milli:i32}
 pub struct Animator{pub unit:Unit,pub order:Order,pub seed:u32,pub range:[u16;2],pub falloff:Falloff,pub amount:u16,pub start:u16,pub duration:u16,pub stagger:u16,pub ease:Ease,pub offset:[i32;2],pub scale:u16,pub rotation:i32,pub opacity:u16}
 impl Default for Animator{fn default()->Self{Self{unit:Unit::Cluster,order:Order::Forward,seed:42,range:[0,1000],falloff:Falloff::Hard,amount:1000,start:0,duration:14,stagger:2,ease:Ease::CubicOut,offset:[0,80],scale:1000,rotation:0,opacity:0}}}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
-pub struct Style{pub schema:u32,#[serde(default,skip_serializing_if="Option::is_none")]pub spatial:Option<douno_linear_render::spatial_title::Config>,#[serde(default,skip_serializing_if="Option::is_none")]pub appearance:Option<Appearance>,#[serde(default,skip_serializing_if="Option::is_none")]pub font_sha256:Option<String>,pub rgb:[u8;3],pub plate:u16,pub size:u16,pub tracking:i32,pub position:[i32;2],pub opacity:u16,pub kern:bool,pub liga:bool,pub axes:Vec<Axis>,pub animators:Vec<Animator>}
-impl Default for Style{fn default()->Self{Self{schema:1,spatial:None,appearance:None,font_sha256:None,rgb:[248;3],plate:0,size:64,tracking:0,position:[0,0],opacity:1000,kern:true,liga:true,axes:vec![],animators:vec![]}}}
+pub struct Style{pub schema:u32,#[serde(default,skip_serializing_if="Vec::is_empty")]pub position_keys:Vec<PositionKey>,#[serde(default,skip_serializing_if="Vec::is_empty")]pub features:Vec<String>,#[serde(default,skip_serializing_if="String::is_empty")]pub language:String,#[serde(default,skip_serializing_if="Option::is_none")]pub spatial:Option<douno_linear_render::spatial_title::Config>,#[serde(default,skip_serializing_if="Option::is_none")]pub appearance:Option<Appearance>,#[serde(default,skip_serializing_if="Option::is_none")]pub font_sha256:Option<String>,pub rgb:[u8;3],pub plate:u16,pub size:u16,pub tracking:i32,pub position:[i32;2],pub opacity:u16,pub kern:bool,pub liga:bool,pub axes:Vec<Axis>,pub animators:Vec<Animator>}
+impl Default for Style{fn default()->Self{Self{schema:1,position_keys:vec![],features:vec![],language:String::new(),spatial:None,appearance:None,font_sha256:None,rgb:[248;3],plate:0,size:64,tracking:0,position:[0,0],opacity:1000,kern:true,liga:true,axes:vec![],animators:vec![]}}}
 impl Style{
- pub fn valid(&self)->bool{let mut tags=BTreeSet::new();self.schema==1&&self.spatial.as_ref().is_none_or(|s|s.valid())&&self.appearance.as_ref().is_none_or(Appearance::valid)&&self.font_sha256.as_ref().is_none_or(|s|s.len()==64&&s.bytes().all(|v|v.is_ascii_hexdigit()))&&self.plate<=1000&&(10..=600).contains(&self.size)&&(-50..=300).contains(&self.tracking)&&self.position.iter().all(|v|(-1500..=1500).contains(v))&&self.opacity<=1000&&self.axes.len()<=16&&self.axes.iter().all(|a|a.tag.len()==4&&a.tag.bytes().all(|b|b.is_ascii_alphanumeric()||b==b' ')&&tags.insert(&a.tag)&&(-10000000..=10000000).contains(&a.milli))&&self.animators.len()<=4&&self.animators.iter().all(|a|a.range[0]<a.range[1]&&a.range[1]<=1000&&a.amount<=1000&&a.start<=600&&a.duration>0&&a.duration<=600&&a.stagger<=60&&a.offset.iter().all(|v|(-2000..=2000).contains(v))&&(10..=3000).contains(&a.scale)&&(-360000..=360000).contains(&a.rotation)&&a.opacity<=1000)}
+ pub fn valid(&self)->bool{let mut tags=BTreeSet::new();self.schema==1&&self.position_keys.len()<=32&&self.position_keys.windows(2).all(|w|w[0].frame<w[1].frame)&&self.position_keys.iter().all(|k|k.frame<600&&k.position.iter().all(|x|(-1500..=1500).contains(x)))&&self.features.len()<=FEATURES.len()&&self.features.iter().all(|v|FEATURES.contains(&v.as_str()))&&self.features.iter().collect::<BTreeSet<_>>().len()==self.features.len()&&self.language.len()<=35&&self.language.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')&&self.spatial.as_ref().is_none_or(|s|s.valid())&&self.appearance.as_ref().is_none_or(Appearance::valid)&&self.font_sha256.as_ref().is_none_or(|s|s.len()==64&&s.bytes().all(|v|v.is_ascii_hexdigit()))&&self.plate<=1000&&(10..=600).contains(&self.size)&&(-50..=300).contains(&self.tracking)&&self.position.iter().all(|v|(-1500..=1500).contains(v))&&self.opacity<=1000&&self.axes.len()<=16&&self.axes.iter().all(|a|a.tag.len()==4&&a.tag.bytes().all(|b|b.is_ascii_alphanumeric()||b==b' ')&&tags.insert(&a.tag)&&(-10000000..=10000000).contains(&a.milli))&&self.animators.len()<=4&&self.animators.iter().all(|a|a.range[0]<a.range[1]&&a.range[1]<=1000&&a.amount<=1000&&a.start<=600&&a.duration>0&&a.duration<=600&&a.stagger<=60&&a.offset.iter().all(|v|(-2000..=2000).contains(v))&&(10..=3000).contains(&a.scale)&&(-360000..=360000).contains(&a.rotation)&&a.opacity<=1000)}
 }
 pub fn axes(bytes:&[u8])->Result<Vec<AxisInfo>>{let f=ttf_parser::Face::parse(bytes,0).map_err(|_|err("Invalid font"))?;Ok(f.variation_axes().into_iter().map(|a|AxisInfo{tag:String::from_utf8_lossy(&a.tag.to_bytes()).into_owned(),min:(a.min_value*1000.).ceil()as i32,default:(a.def_value*1000.).round()as i32,max:(a.max_value*1000.).floor()as i32}).collect())}
 pub fn configure(face:&mut ttf_parser::Face<'_>,style:&Style)->Result<()>{
@@ -42,13 +42,13 @@ impl Plan{
  let n=groups.len();let mut order:Vec<_>=(0..n).collect();match a.order{Order::Forward=>{},Order::Reverse=>order.reverse(),Order::Seeded=>order.sort_by_key(|&i|(noise(a.seed^(i as u32)),i))}
  let mut ranks=vec![0;n];for(i,&k)in order.iter().enumerate(){ranks[k]=i;}
  let mut chosen:Vec<_>=(0..n).filter(|&i|{let p=(i as f32+0.5)*1000./n as f32;p>=a.range[0]as f32&&p<a.range[1]as f32}).collect();chosen.sort_by_key(|&i|ranks[i]);let selected:BTreeMap<_,_>=chosen.iter().enumerate().map(|(r,&i)|(i,r)).collect();
- selectors.push(member.iter().map(|&k|{let p=(k as f32+0.5)*1000./n as f32;let q=((p-a.range[0]as f32)/(a.range[1]-a.range[0])as f32).clamp(0.,1.);let weight=if selected.contains_key(&k){(match a.falloff{Falloff::Hard=>1.,Falloff::Ramp=>q,Falloff::Triangle=>1.-(2.*q-1.).abs()})*a.amount as f32/1000.}else{0.};let b=groups[k].1;Selection{rank:*selected.get(&k).unwrap_or(&0),weight,pivot:[(b[0]+b[2])*0.5,(b[1]+b[3])*0.5]}}).collect());
+ selectors.push(member.iter().map(|&k|{let p=(k as f32+0.5)*1000./n as f32;let q=((p-a.range[0]as f32)/(a.range[1]-a.range[0])as f32).clamp(0.,1.);let weight=if selected.contains_key(&k){(match a.falloff{Falloff::Hard=>1.,Falloff::Ramp=>q,Falloff::Triangle=>1.-(2.*q-1.).abs(),Falloff::SmoothRamp=>q*q*(3.-2.*q),Falloff::ReverseRamp=>1.-q})*a.amount as f32/1000.}else{0.};let b=groups[k].1;Selection{rank:*selected.get(&k).unwrap_or(&0),weight,pivot:[(b[0]+b[2])*0.5,(b[1]+b[3])*0.5]}}).collect());
  }Self{selectors}
  }
  pub fn evaluate(&self,style:&Style,i:usize,center:[f32;2],frame:u64)->Transform{
  // Compose each selected transform in animator order; pivot remains in the original title coordinate system.
  let mut t=Transform{center,scale:1.,angle:0.,opacity:1.};
- for(a,sel)in style.animators.iter().zip(&self.selectors){let s=sel[i];if s.weight==0.{continue}let start=u64::from(a.start)+s.rank as u64*u64::from(a.stagger);let u=(frame.saturating_sub(start)as f32/f32::from(a.duration)).clamp(0.,1.);let ease=match a.ease{Ease::Linear=>u,Ease::Smooth=>u*u*(3.-2.*u),Ease::CubicOut=>1.-(1.-u).powi(3)};let k=s.weight*(1.-ease);let scale=1.+(a.scale as f32/1000.-1.)*k;let angle=a.rotation as f32/1000.*k;let (sin,cos)=angle.to_radians().sin_cos();let dx=t.center[0]-s.pivot[0];let dy=t.center[1]-s.pivot[1];t.center=[s.pivot[0]+scale*(cos*dx-sin*dy)+a.offset[0]as f32/1000.*k,s.pivot[1]+scale*(sin*dx+cos*dy)+a.offset[1]as f32/1000.*k];t.scale*=scale;t.angle+=angle;t.opacity*=1.+(a.opacity as f32/1000.-1.)*k;
+ for(a,sel)in style.animators.iter().zip(&self.selectors){let s=sel[i];if s.weight==0.{continue}let start=u64::from(a.start)+s.rank as u64*u64::from(a.stagger);let u=(frame.saturating_sub(start)as f32/f32::from(a.duration)).clamp(0.,1.);let ease=match a.ease{Ease::Linear=>u,Ease::Smooth=>u*u*(3.-2.*u),Ease::CubicOut=>1.-(1.-u).powi(3),Ease::CubicIn=>u.powi(3),Ease::CubicInOut=>if u<0.5{4.*u.powi(3)}else{1.-(-2.*u+2.).powi(3)/2.}};let k=s.weight*(1.-ease);let scale=1.+(a.scale as f32/1000.-1.)*k;let angle=a.rotation as f32/1000.*k;let (sin,cos)=angle.to_radians().sin_cos();let dx=t.center[0]-s.pivot[0];let dy=t.center[1]-s.pivot[1];t.center=[s.pivot[0]+scale*(cos*dx-sin*dy)+a.offset[0]as f32/1000.*k,s.pivot[1]+scale*(sin*dx+cos*dy)+a.offset[1]as f32/1000.*k];t.scale*=scale;t.angle+=angle;t.opacity*=1.+(a.opacity as f32/1000.-1.)*k;
  }t
  }
 }
@@ -67,3 +67,22 @@ pub fn bend(t:Transform,pivot:[f32;2],center:[f32;2],width:f32,angle:i32)->Trans
  if angle==0||width<=1e-6{return t}let a=(angle as f32).to_radians();let radius=width/a;let theta=(pivot[0]-center[0])/radius;let(s,c)=theta.sin_cos();let dx=t.center[0]-pivot[0];let dy=t.center[1]-center[1];Transform{center:[center[0]+radius*s+c*dx-s*dy,center[1]+radius*(1.-c)+s*dx+c*dy],angle:t.angle+theta.to_degrees(),..t}
 }
 #[cfg(test)]mod path_tests{use super::*;#[test]fn shared_arc_pivot(){let t=Transform{center:[0.2,0.1],scale:1.,angle:0.,opacity:1.};let b=bend(t,[0.2,0.],[0.;2],1.,90);let c=bend(Transform{center:[0.2,0.2],..t},[0.2,0.],[0.;2],1.,90);assert!(((c.center[0]-b.center[0]).hypot(c.center[1]-b.center[1])-0.1).abs()<1e-6);assert_eq!(b.angle,c.angle);}}
+
+pub const FEATURES:[&str;6]=["calt","dlig","smcp","onum","tnum","ss01"];
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct PositionKey{pub frame:u16,pub position:[i32;2],pub smooth:bool}
+impl Style{
+ pub fn position_at(&self,frame:f64)->[f64;2]{
+  let k=&self.position_keys;
+  if k.is_empty(){return self.position.map(f64::from)}
+  if frame<=f64::from(k[0].frame){return k[0].position.map(f64::from)}
+  for pair in k.windows(2){let(a,b)=(&pair[0],&pair[1]);if frame<=f64::from(b.frame){let t=(frame-f64::from(a.frame))/f64::from(b.frame-a.frame);let t=if a.smooth{t*t*(3.-2.*t)}else{t};return std::array::from_fn(|i|f64::from(a.position[i])+(f64::from(b.position[i])-f64::from(a.position[i]))*t)}}
+  k.last().unwrap().position.map(f64::from)
+ }
+ pub fn put_position_key(&mut self,frame:u16,position:[i32;2],smooth:bool)->bool{
+  if frame>=600||position.iter().any(|x|!(-1500..=1500).contains(x)){return false}
+  let key=PositionKey{frame,position,smooth};
+  match self.position_keys.binary_search_by_key(&frame,|k|k.frame){Ok(i)=>self.position_keys[i]=key,Err(i)=>{if self.position_keys.len()>=32{return false}self.position_keys.insert(i,key)}}true
+ }
+}
+#[cfg(test)]mod e225_position_tests{use super::*;#[test]fn e225_position_keys(){let mut s=Style::default();assert_eq!(s.position_at(12.),[0.,0.]);assert!(s.put_position_key(20,[400,-200],false));assert!(s.put_position_key(0,[0,0],true));assert_eq!(s.position_at(10.),[200.,-100.]);assert_eq!(s.position_at(5.),[62.5,-31.25]);assert_eq!(s.position_at(40.),[400.,-200.]);assert!(s.put_position_key(20,[200,0],false));assert_eq!(s.position_keys.len(),2);assert!(s.valid());assert!(!s.put_position_key(600,[0,0],false));let j=serde_json::to_value(&s).unwrap();let restored:Style=serde_json::from_value(j).unwrap();assert_eq!(restored.position_keys,s.position_keys);}}
