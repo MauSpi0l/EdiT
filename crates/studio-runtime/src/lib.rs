@@ -31,6 +31,8 @@ pub mod audio_mix;
 pub mod audio_graph;
 pub mod nodal_runtime;
 pub mod audio_dsp;
+pub mod audio_separation;
+pub mod dialogue_restore;
 pub mod audio_intelligence;
 pub mod audio_loudness;
 mod audio_hum;
@@ -203,3 +205,27 @@ pub mod chromium_layers;
 pub mod editorial;
 pub mod otio;
 pub mod editorial_trials;
+
+/// Produce review copies from the same revision-bound mix as the WAV export.
+pub fn audio_copies(journal: &Path, cache: &Path, first: u64, count: u64,
+                    mix: &sequence_audio::Mix, room: bool, r: &Runner) -> Result<PathBuf> {
+    if count == 0 || count > 48_000 * if room { 30 } else { 1800 } {
+        return Err("Elige un intervalo de audio más corto".into());
+    }
+    let home = parent(journal);
+    let stage = Temp::new(home)?;
+    let wav = stage.0.join("mix.wav");
+    let blocks = cache.with_extension("mix-blocks");
+    sequence_audio::render_wav(journal,&wav,cache,first,count,mix,r,2048,&blocks,256)?;
+    r.check()?;
+    let digest = hash(&wav)?;
+    let out = home.join(format!("{}-{}",if room {"Dialogo"} else {"Separacion"},nonce()));
+    if room {
+        let cfg = stage.0.join("room.json");
+        save_new(&cfg,&serde_json::json!({"mode":"delayed_prediction","strength":0.5}))?;
+        dialogue_restore::acoustic(&wav,&digest,&cfg,&out,r)?;
+    } else {
+        audio_separation::run(&wav,&digest,&out,r)?;
+    }
+    Ok(out)
+}

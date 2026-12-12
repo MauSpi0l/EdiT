@@ -3,6 +3,19 @@ use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicUsize,Ordering}};
 const RED:&str="v:8cf4422ae61ce38038243bbb";
 const BLUE:&str="v:bfecacfbe2360231c1f4ce0f";
 struct Fixture(PathBuf);
+
+#[test]
+fn unified_studio_help_lists_each_integrated_route_once() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_douno-studio"))
+        .arg("--help").output().unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for route in ["otio-picture-export", "otio-picture-request", "luma-session",
+        "audio-separate", "audio-separate-semantic", "dialogue-restore",
+        "dialogue-neural", "nodal-gui", "nodal-journal-spatial", "nodal-render"] {
+        assert_eq!(help.lines().filter(|line| line.split_whitespace().nth(1) == Some(route)).count(), 1, "{route}");
+    }
+}
 impl Drop for Fixture {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 impl Fixture {
     fn new()->Self {Self::new_mode(false)}
@@ -703,4 +716,23 @@ fn e234_production_graphics(){
   println!("E234_PRODUCTION_RECEIPT {}",receipt);
   if let Some(dir)=std::env::var_os("E234_RECEIPT_DIR"){let dir=PathBuf::from(dir);fs::create_dir_all(&dir).unwrap();fs::write(dir.join(format!("e234-{}.json",if profile=="4k"{"uhd"}else{"fhd"})),serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();}
  }
+}
+
+#[test]
+#[ignore="requires FFmpeg and ffprobe"]
+fn studio_audio_copies_leave_timeline_intact() {
+    let f=Fixture::new_mode(true);
+    let before=f.status();
+    let mix=douno_studio::sequence_audio::Mix{
+        expected_revision:Some(before.revision),
+        expected_document_sha256:Some(before.document_sha256.clone()),
+        ..Default::default()
+    };
+    for room in [false,true] {
+        let out=douno_studio::audio_copies(&f.journal(),&f.0.join("cache"),0,48000,&mix,room,&Default::default()).unwrap();
+        assert!(out.join("receipt.json").is_file());
+        assert_eq!(std::fs::read_dir(out).unwrap().flatten().filter(|e|e.path().extension().is_some_and(|x|x=="wav")).count(),if room{2}else{4});
+        assert_eq!(before.document_sha256,f.status().document_sha256);
+        assert_eq!(before.revision,f.status().revision);
+    }
 }

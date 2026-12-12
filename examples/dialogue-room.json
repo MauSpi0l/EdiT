@@ -1,0 +1,13 @@
+{
+  "mode": "known_room",
+  "reflections": [
+    {
+      "delay_samples": 960,
+      "gain": 0.28
+    },
+    {
+      "delay_samples": 2112,
+      "gain": -0.18
+    }
+  ]
+}

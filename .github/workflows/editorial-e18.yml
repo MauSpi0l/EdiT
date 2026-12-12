@@ -25,7 +25,7 @@ jobs:
       - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib graphic_matte::'
       - run: cargo +1.85.0 test --locked -p douno-studio --lib translated_subject_and_loss
       - if: runner.os == 'Linux'
-        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+        run: bash scripts/prepare-ubuntu-media.sh
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -33,3 +33,7 @@ jobs:
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands e18_guided_roto_editor_transaction -- --ignored
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands e18_title_matte_range_and_undo -- --ignored
       - run: cargo +1.85.0 check --locked -p douno-studio --features desktop,gpu
+      - name: Verify non-destructive audio copies from the editor
+        run: cargo +1.85.0 test --locked -p douno-studio --test commands studio_audio_copies_leave_timeline_intact -- --ignored
+      - name: Verify native editor shortcuts
+        run: cargo +1.85.0 test --locked -p douno-studio --features desktop,gpu --bin douno-studio editorial_ui_tests
