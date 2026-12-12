@@ -76,6 +76,16 @@ pub fn wide_layout(size: egui::Vec2, restyle: bool) -> bool {
     restyle && size.x >= 1100.0 && size.y >= 720.0
 }
 
+fn instrument_widths(width:f32)->(f32,f32){
+    let max=(width*0.36).min(width-600.).max(220.);
+    ((width*0.25).clamp(220.,max),max)
+}
+
+pub fn instruments_panel(width:f32)->egui::SidePanel{
+    let (default,max)=instrument_widths(width);
+    egui::SidePanel::right("v2-instruments").resizable(true).default_width(default).width_range(220.0..=max)
+}
+
 /// Height bounds for the resizable upper row, leaving the lower timeline usable.
 pub fn upper_heights(available: f32) -> (f32, f32, f32) {
     let min = 220.0_f32.min((available - 180.0).max(80.0));
@@ -86,6 +96,14 @@ pub fn upper_heights(available: f32) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_sequence_instrument_panel_preserves_timeline_width(){
+        for width in [1080.,1280.,1920.,3840.] {
+            let (d,max)=instrument_widths(width);
+            assert!(220.<=d&&d<=max);
+            assert!(width-max>=600.);
+        }
+    }
     #[test]
     fn desktop_sequence_migration_breakpoints_and_upper_bounds() {
         assert!(!wide_layout(egui::vec2(1920.,1080.),false));

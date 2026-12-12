@@ -23,6 +23,8 @@ struct GraphicGesture{tool:GraphicTool,center:Pos2,id:String,revision:u64,frame:
 pub struct Workspace {
  wide_layout:bool,
  ui_samples:crate::desktop_quality::Samples,
+ scopes:crate::desktop_instruments::Scopes,
+ scope_epoch:u64,
  panel:inspector::Panel,
  graphic_gesture:Option<GraphicGesture>,graphic_tool:GraphicTool,pick_scene:Option<studio::graphic_pick::PickScene>,
  style_template:Option<kt::Style>,new_title:String,new_title_frames:i64,title_timing:Option<(String,i64,i64)>,kinetic_edit:Option<(String,kt::Style,Vec<kt::AxisInfo>)>,title_edit:Option<(String,String,String)>,roto_first:u64,roto_end:u64,roto_seed:Option<(Seed,egui::TextureHandle)>,roto_points:Vec<[u32;2]>,roto_draft:Option<studio::timeline_tracking::roto::Draft>,roto_preview:Option<egui::TextureHandle>,roto_at:usize,roto_alpha:bool,roto_soft:bool,roto_reviewed:bool,
@@ -40,7 +42,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{wide_layout:false,ui_samples:Default::default(),panel:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,max_jump:15,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{wide_layout:false,ui_samples:Default::default(),scopes:Default::default(),scope_epoch:0,panel:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,max_jump:15,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mezcla.edit").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,full_resolution:false,monitor:preview::Session::new(),native_graphic:None,hdr_status:String::new(),texture:None,texture_rgb:vec![],texture_dims:[0,0],upload_scratch:vec![],waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
@@ -50,6 +52,7 @@ impl Workspace {
   std::thread::spawn(move||{let _=tx.send(f(r));c.request_repaint();});
  }
  fn set_view(&mut self,v:View){
+  self.scope_epoch=self.scope_epoch.wrapping_add(1);
   self.panel.desk.invalidate();
   if self.view.as_ref().is_none_or(|old|old.status.document_sha256!=v.status.document_sha256){if let Some((cues,shift))=self.panel.desk.history.get(&v.status.document_sha256){self.panel.cues=cues.clone();self.panel.shift=*shift;}}
   self.panel.hits.clear();self.panel.labels.clear();self.panel.depth=None;self.panel.layers=None;self.panel.report.clear();
@@ -138,7 +141,7 @@ impl Workspace {
    self.waiting=false;
    match result{
     Ok(f) if f.frame==self.frame && f.rgb.len()==f.width*f.height*3=>{
-     let dims=[f.width,f.height];if let Some(t)=&mut self.texture{if dims==self.texture_dims{match studio::preview_upload::plan(&self.texture_rgb,&f.rgb,f.width,f.height){studio::preview_upload::Upload::Full=>t.set(egui::ColorImage::from_rgb(dims,&f.rgb),egui::TextureOptions::LINEAR),studio::preview_upload::Upload::Regions(regions)=>{for r in regions{studio::preview_upload::pack(&f.rgb,f.width,r,&mut self.upload_scratch);t.set_partial([r.x,r.y],egui::ColorImage::from_rgb([r.w,r.h],&self.upload_scratch),egui::TextureOptions::LINEAR);}}}}else{t.set(egui::ColorImage::from_rgb(dims,&f.rgb),egui::TextureOptions::LINEAR);}}else{self.texture=Some(ctx.load_texture("sequence-monitor",egui::ColorImage::from_rgb(dims,&f.rgb),egui::TextureOptions::LINEAR));}self.texture_rgb=f.rgb;self.texture_dims=dims;
+     let dims=[f.width,f.height];if let Some(t)=&mut self.texture{if dims==self.texture_dims{match studio::preview_upload::plan(&self.texture_rgb,&f.rgb,f.width,f.height){studio::preview_upload::Upload::Full=>t.set(egui::ColorImage::from_rgb(dims,&f.rgb),egui::TextureOptions::LINEAR),studio::preview_upload::Upload::Regions(regions)=>{for r in regions{studio::preview_upload::pack(&f.rgb,f.width,r,&mut self.upload_scratch);t.set_partial([r.x,r.y],egui::ColorImage::from_rgb([r.w,r.h],&self.upload_scratch),egui::TextureOptions::LINEAR);}}}}else{t.set(egui::ColorImage::from_rgb(dims,&f.rgb),egui::TextureOptions::LINEAR);}}else{self.texture=Some(ctx.load_texture("sequence-monitor",egui::ColorImage::from_rgb(dims,&f.rgb),egui::TextureOptions::LINEAR));}self.texture_rgb=f.rgb;self.texture_dims=dims;self.scope_epoch=self.scope_epoch.wrapping_add(1);
      self.pick_scene=f.pick;self.shown=Some(f.frame);self.status=format!("Cuadro {} · {} × {}",f.frame,f.width,f.height);
      if self.graphic_gesture.is_none()&&self.panel.sample(f.queue_to_ready_ms)&&self.full_resolution&&self.mode!=preview::Mode::Proof{
       self.full_resolution=false;self.status="Vista aligerada para los próximos cuadros. Exportación sin cambios.".into();self.panel.slow=0;
@@ -394,7 +397,7 @@ impl Workspace {
       if let Some(p)=&self.panel.reference{ui.label(p.file_name().unwrap_or_default().to_string_lossy());compare=ui.button("Comparar con el montaje").clicked();}
       ui.label(&self.panel.report);
      });
-     ui.collapsing("Respuesta del visor",|ui|{self.panel.performance(ui);if crate::desktop_ui::enabled(){self.ui_samples.show(ui);}});
+     if !wide_layout{ui.collapsing("Respuesta del visor",|ui|{self.panel.performance(ui);if crate::desktop_ui::enabled(){self.ui_samples.show(ui);}});}
      ui.separator();ui.label("Nombre de pista");ui.text_edit_singleline(&mut self.new_track);
      if ui.button("Añadir pista de video").clicked(){action=Some(Action::Edit{ops:vec![Edit::AddVideoTrack{id:self.new_track.clone()}]});}
      if ui.button("Añadir pista de diálogo").on_hover_text("Usa el nombre escrito arriba, por ejemplo A3").clicked(){
@@ -655,7 +658,9 @@ impl Workspace {
      });
     }
    }else{ui.label("Selecciona un clip de video.");}
-   ui.separator();shell::jump(ui,jump,shell::Destination::Audio);mix_action=self.mixer(ui,busy);
+   if !wide_layout{ui.separator();shell::jump(ui,jump,shell::Destination::Audio);mix_action=self.mixer(ui,busy);
+    if crate::desktop_ui::enabled(){ui.collapsing("Scopes SDR",|ui|{let ready=!busy&&!self.waiting&&self.graphic_gesture.is_none()&&self.drag.is_none()&&self.panel.desk.playing.is_none();self.scopes.show(ui,self.scope_epoch,self.shown,self.frame,&self.texture_rgb,self.texture_dims,ready);});}
+   }
    ui.separator();ui.label("Mover: arrastra un clip a otra pista o posición. Recortar: usa inicio/fin. Los cambios son transacciones y se rechazan si se solapan o rompen un grupo.");
   });
   }}; }
@@ -875,6 +880,16 @@ impl Workspace {
         });
        });
       });
+    shell::instruments_panel(root.available_width()).show_inside(root,|ui|{
+     components::heading(ui,"Instrumentos");
+     egui::ScrollArea::vertical().id_salt("native-instruments-scroll").show(ui,|ui|{
+      shell::jump(ui,jump,shell::Destination::Audio);
+      mix_action=self.mixer(ui,busy);
+      ui.separator();
+      if self.view.is_some(){ui.add_enabled_ui(!busy,|ui|{ui.collapsing("Respuesta del visor",|ui|{self.panel.performance(ui);self.ui_samples.show(ui);});});}
+      ui.collapsing("Scopes SDR",|ui|{let ready=!busy&&!self.waiting&&self.graphic_gesture.is_none()&&self.drag.is_none()&&self.panel.desk.playing.is_none();self.scopes.show(ui,self.scope_epoch,self.shown,self.frame,&self.texture_rgb,self.texture_dims,ready);});
+     });
+    });
     egui::CentralPanel::default().show_inside(root,|ui|{
      components::heading(ui,"Línea de tiempo");
      let width=ui.available_width().max(80.);

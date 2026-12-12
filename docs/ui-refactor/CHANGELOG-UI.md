@@ -24,3 +24,7 @@
 - Movimiento reducido común; semántica y foco para hit targets existentes de video; texto de regla contrastado.
 - Culling de marcadores/propuestas fuera de pantalla, construcción diferida de etiquetas y métricas UI de 120 muestras.
 - Registro de integración y backlog común de Studio, tres pruebas adicionales. Candidato dependiente, no certificado ni fusionado.
+
+## Q02 — instrumentos reales
+- Panel inferior derecho para mixer/diagnóstico existentes; timeline conserva resto. Scopes SDR nativos bajo demanda desde RGB del visor, FilmCraft, worker único y cache de texturas acotada.
+- Tres pruebas nuevas; candidato dependiente, no certificación física ni medidores en vivo.
