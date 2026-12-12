@@ -57,3 +57,6 @@ Candidate dependent on #127 d536546; no main changes. Scope shader samples finis
 
 ## A/V integration
 - Research, implementation and remaining gaps in AV-INTEGRATION.md. Candidate depends on #129. No fusion, no change to main. Physical calibration assistant never manufactures readings or modifies project/ICC. CI pending.
+
+## Q08.1–3
+- Native HDR A/V independent of LUMA interface, explicit CPAL/monitor prerequisites, paired SC03 protocol, all-pixel Y reduction, resident CE2 preview. Tests and limitations in NATIVE-AV-CE2.md. No physical claim or independent fusion.

@@ -88,3 +88,6 @@ Dependent on #128 3f79994. Code is not physical certification. Feature flags and
 
 ## A/V integration and optical workflow
 - See AV-INTEGRATION.md. HDR committed scope plots + logical audio cursor LUFS; AVL energy gate; adaptive costs; independent imported audio transactions; typed CE2 scene controls; optical PQ10 pattern assistant. No physical results, no complete native A/V, SDR A/V LUFS or full CE2 migration. EBU originals pending.
+
+## Q08.1–3 native integration
+- Native CPAL controller over verified HDR transport, bounded PCM ring, committed scopes/LUFS and exclusive owner. All-pixel HDR histogram/maximum GPU reduction SC03 plus spatial sample, adaptive cadence. Resident CE2 post-composite draft hot swap with source/halo admission. See NATIVE-AV-CE2.md. Physical playback, native SDR, interactive grading while playing, original EBU and full LUMA parity open.

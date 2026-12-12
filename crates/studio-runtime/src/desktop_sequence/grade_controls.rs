@@ -79,7 +79,7 @@ use douno_linear_render::scene_program::SceneProgram;
 pub struct SceneDraft{stamp:Option<(u64,String)>,program:Option<SceneProgram>,dirty:bool,invalid:bool,live:bool,last:Option<std::time::Instant>,sent:Option<String>,pending:Option<Option<Edit>>}
 impl SceneDraft{
  pub fn take_preview(&mut self)->Option<Option<Edit>>{self.pending.take()}
- pub fn invalidate_preview(&mut self){self.sent=None;self.pending=None;}
+ pub fn invalidate_preview(&mut self)->bool{let active=self.sent.take().is_some();self.pending=None;active}
  pub fn show(&mut self,ui:&mut egui::Ui,v:&View)->Option<Action>{
   let key=(v.status.revision,v.status.document_sha256.clone());
   if self.stamp.as_ref()!=Some(&key){self.stamp=Some(key);self.dirty=false;self.invalid=false;self.program=None;self.sent=None;self.pending=None;

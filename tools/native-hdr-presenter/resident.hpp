@@ -300,8 +300,9 @@ static int resident_self_test(bool hardware=false){
  // Nonuniform odd-size fixture across four reduction groups, one sparse highlight.
  ResidentGpu sparse(dev.Get(),ctx.Get(),65,67,1);sparse.begin(0,31);
  const float dark[]={.001f,.001f,.001f,1.f};const float bright[]={.09f,.09f,.09f,1.f};
- sparse.begin_tile(0,0,64,67);sparse.solid(dark);sparse.end_tile();
+ sparse.begin_tile(0,0,64,66);sparse.solid(dark);sparse.end_tile();
  sparse.begin_tile(64,0,1,66);sparse.solid(dark);sparse.end_tile();
+ sparse.begin_tile(0,66,64,1);sparse.solid(dark);sparse.end_tile();
  sparse.begin_tile(64,66,1,1);sparse.solid(bright);sparse.end_tile();sparse.finish();
  std::array<UINT,64*36+257> sparseWords{};std::array<uint64_t,5> sparseTiming{};uint64_t sparseId=0;
  require(!sparse.sample_scope(0,31,0,sparseId,sparseWords,sparseTiming),"sparse first request");ctx->Flush();auto sparseDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);

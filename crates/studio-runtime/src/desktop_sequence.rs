@@ -106,7 +106,7 @@ impl Workspace {
   }
  }
  fn request(&mut self,ctx:&egui::Context){
-  self.scene_draft.invalidate_preview();
+  if self.scene_draft.invalidate_preview(){if let Some(h)=&self.native_graphic{h.clear();}self.hdr_status.clear();}
   #[cfg(feature="native-audio")] if self.native_av.is_some(){return}
   if self.work.is_some(){return}
   if let (Some(j),Some(v))=(&self.opened,&self.view){
@@ -421,7 +421,7 @@ impl Workspace {
      let s=av.snapshot();ui.small(format!("A/V HDR · cuadro {} · ACK {} · saltos {} · underruns {} · contención {}",s.frame,s.presented,s.skipped,s.underruns,s.lock_misses));
      if let Some(l)=s.loudness{ui.small(format!("M {:?} · S {:?} · I {:?} LUFS",l.momentary,l.short_term,l.integrated));}
      if ui.button("Detener A/V nativo").clicked(){self.native_av=None;self.status="A/V detenido".into();self.request(ctx);}
-    }else if ui.add_enabled(!busy&&self.opened.is_some()&&self.view.is_some()&&studio::native_av::available(),egui::Button::new("Reproducir A/V HDR nativo")).clicked(){
+    }else if ui.add_enabled(!busy&&self.opened.is_some()&&self.view.is_some()&&studio::native_av::available()&&self.native_graphic.as_ref().is_none_or(|h|!h.pending()),egui::Button::new("Reproducir A/V HDR nativo")).clicked(){
      if let (Some(j),Some(v))=(&self.opened,&self.view){
       self.monitor.clear();if let Some(h)=&self.native_graphic{h.clear();}self.waiting=false;self.graphic_gesture=None;self.drag=None;self.panel.desk.playing=None;self.panel.desk.live=false;
       match studio::native_av::Session::start(j.clone(),v.status.revision,v.status.document_sha256.clone(),self.frame,self.mix.clone()){Ok(av)=>{self.native_av=Some(av);self.status="Preparando A/V HDR nativo".into();ctx.request_repaint_after(Duration::from_millis(16));},Err(e)=>self.status=e.to_string()}

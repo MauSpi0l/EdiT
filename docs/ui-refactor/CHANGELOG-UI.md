@@ -49,3 +49,6 @@
 
 ## A/V integration and optical workflow
 - Committed HDR scopes, audio lane master LUFS with AVL energy index, adaptive instrumentation, standalone imported audio edit, native CE2 primaries and optical measurement helper. No hardware or EBU certification.
+
+## Q08.1–3
+- Rust native HDR A/V controller, GPU full-frame luminance reduction, persistent scene-color updates with explicit provisional UI and gates. Matching presenter rebuild required. Physical and exact CI pending.
