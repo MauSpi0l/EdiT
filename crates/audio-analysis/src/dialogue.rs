@@ -78,3 +78,21 @@ pub fn restore(mut input:impl Read,mut noise:impl Read,mut enhanced:impl Write,m
  #[test]fn known_reflection_inverse(){let mut x=vec![[0.;2];2501];x[0]=[0.5,-0.3];x[400]=[0.25,-0.15];let(a,_,r)=run(&x,&vec![[0.;2];12000],Settings{reduction_db:0.,echo:Some(Reflection{delay_samples:400,gain:0.5})});assert!((a[0]-0.5).abs()<2e-6);assert!(a[2..].iter().all(|v|v.abs()<2e-6));assert_eq!(r.samples_per_channel,2501);}
  #[test]fn invalid_and_cancel(){let z=bytes(&vec![[0.;2];12000]);let s=Settings{reduction_db:12.,echo:None};assert!(restore(&[1u8][..],&z[..],Vec::new(),Vec::new(),s,&||false).is_err());assert!(restore(&[][..],&z[..],Vec::new(),Vec::new(),s,&||true).is_err());}
 }
+
+fn valid(x:&[Stereo])->bool{x.iter().flatten().all(|v|v.is_finite()&&v.abs()<=16.)}
+// Known, aligned interference reference, not blind music separation. Fit two
+// independent calibration halves; refuse poor correlation or gain disagreement.
+#[derive(Debug,Clone,Copy)]pub struct ReferenceFit{pub gains:[f64;2],pub min_correlation:f64}
+pub fn fit_reference(mix:&[Stereo],reference:&[Stereo])->Result<ReferenceFit,String>{
+ if mix.len()!=reference.len()||!(24000..=480000).contains(&mix.len())||!valid(mix)||!valid(reference){return Err("invalid reference calibration extent".into())}
+ let mut gains=[0.;2];let mut corr=1f64;
+ for ch in 0..2{let mut estimates=[0.;2];for h in 0..2{let a=h*mix.len()/2;let b=(h+1)*mix.len()/2;let(mut xx,mut yy,mut xy)=(0.,0.,0.);for i in a..b{let x=f64::from(reference[i][ch]);let y=f64::from(mix[i][ch]);xx+=x*x;yy+=y*y;xy+=x*y;}if xx<1e-6||yy<1e-6{return Err("reference calibration silent".into())}let c=xy/(xx*yy).sqrt();let g=xy/xx;if c<0.98||!(0.05..=2.).contains(&g){return Err("reference calibration not reliably aligned or isolated".into())}corr=corr.min(c);estimates[h]=g;}if (estimates[0]-estimates[1]).abs()>0.05*estimates[0].max(estimates[1]){return Err("reference gain unstable".into())}gains[ch]=(estimates[0]+estimates[1])*0.5;}
+ Ok(ReferenceFit{gains,min_correlation:corr})
+}
+pub fn remove_reference(x:Stereo,reference:Stereo,fit:ReferenceFit)->Result<Stereo,String>{
+ if !valid(&[x,reference])||fit.gains.iter().any(|v|!(0.05..=2.).contains(v)){return Err("invalid reference sample or gain".into())}
+ let y=std::array::from_fn(|ch|(f64::from(x[ch])-fit.gains[ch]*f64::from(reference[ch]))as f32);if !valid(&[y]){return Err("reference output exceeds budget".into())}Ok(y)
+}
+
+#[cfg(test)]mod reference_tests{use super::*;
+ #[test]fn stable_reference_and_rejection(){let a:Vec<_>=(0.0.48000).map(|i|{let x=(i as f32*0.037).sin()*0.2;[x,-x]}).collect();let b:Vec<_>=a.iter().map(|x|[x[0]*0.7,x[1]*0.85]).collect();let f=fit_reference(&b,&a).unwrap();assert!((f.gains[0]-0.7).abs()<1e-6);assert!(remove_reference(b[123],a[123],f).unwrap()[0].abs()<1e-6);let mut bad=b.clone();bad[24000..].iter_mut().for_each(|x|{x[0]*=0.5;x[1]*=0.5;});assert!(fit_reference(&bad,&a).is_err());}}

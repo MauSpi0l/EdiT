@@ -4,7 +4,7 @@ on:
     branches: ['feature/editorial-e15*']
   pull_request:
     branches: [main]
-    paths: ['crates/audio-analysis/**','crates/studio-runtime/src/dialogue_restore.rs','scripts/e15_native_acceptance.py','.github/workflows/editorial-e15.yml']
+    paths: ['crates/audio-analysis/**','crates/studio-runtime/src/dialogue_restore.rs','scripts/e15_native_acceptance.py','scripts/e15_reference_acceptance.py','.github/workflows/editorial-e15.yml']
 permissions:
   contents: read
 jobs:
@@ -34,9 +34,12 @@ jobs:
         run: |
           if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { throw 'ffmpeg failed' } }
       - run: python scripts/e15_native_acceptance.py
+      - run: python scripts/e15_reference_acceptance.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: e15-native-${{ matrix.os }}
-          path: e15-native-receipt.json
+          path: |
+            e15-native-receipt.json
+            e15-reference-receipt.json
           if-no-files-found: warn
