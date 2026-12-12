@@ -5,11 +5,12 @@ fn request<T:DeserializeOwned>(path:&str,limit:u64)->Result<T>{let f=File::open(
 pub fn dispatch(a:&[String])->Result<bool>{
  let cmd=a.first().map(String::as_str).unwrap_or("");
  if cmd=="tracking" {
-  if a.len()<2{return Err("tracking identity|associate|masks|surface|metrics|mask-metrics|scene-depth|scene-geometry|audit ...".into())}
-  let name=match a[1].as_str(){"identity"=>"tracking-identity-e12","associate"=>"multi-track","masks"=>"multi-track-adaptive-masks","surface"=>"surface-track","metrics"=>"mot-metrics","mask-metrics"=>"mask-metrics","scene-depth"=>"scene-depth","scene-geometry"=>"scene-geometry","audit"=>"multi-track-t13",_=>return Err("unknown tracking operation".into())};
+  if a.len()<2{return Err("tracking spatial|identity|associate|masks|surface|metrics|mask-metrics|scene-depth|scene-geometry|audit ...".into())}
+  let name=match a[1].as_str(){"spatial"=>"tracking-spatial-e12","identity"=>"tracking-identity-e12","associate"=>"multi-track","masks"=>"multi-track-adaptive-masks","surface"=>"surface-track","metrics"=>"mot-metrics","mask-metrics"=>"mask-metrics","scene-depth"=>"scene-depth","scene-geometry"=>"scene-geometry","audit"=>"multi-track-t13",_=>return Err("unknown tracking operation".into())};
   let mut args=vec![name.to_owned()];args.extend_from_slice(&a[2..]);return dispatch(&args)
  }
  match cmd{
+ "tracking-spatial-e12" if a.len()==4=>{let q:douno_linear_render::spatial_e12::Request=request(&a[1],16*1024*1024)?;let r=douno_linear_render::spatial_e12::run(q,BufReader::new(File::open(&a[2])?))?;save_new(Path::new(&a[3]),&r)?;},
  "tracking-identity-e12" if a.len()==3=>{let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;let r=douno_linear_render::identity_e12::run(&q)?;save_new(Path::new(&a[2]),&r)?;},
  "scene-geometry" if a.len()==4=>{let q:douno_linear_render::spatial_geometry::Request=request(&a[1],64*1024*1024)?;let result=douno_linear_render::spatial_geometry::run(&q,BufReader::new(File::open(&a[2])?))?;save_new(Path::new(&a[3]),&result)?;},
  "scene-depth" if a.len()==4=>{let q:douno_linear_render::spatial_depth::Request=request(&a[1],64*1024*1024)?;let result=douno_linear_render::spatial_depth::run(&q,BufReader::new(File::open(&a[2])?))?;save_new(Path::new(&a[3]),&result)?;},
@@ -42,6 +43,6 @@ pub fn dispatch(a:&[String])->Result<bool>{
  "multi-track-t13" if a.len()==3=>{let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;let t=std::time::Instant::now();let result=douno_linear_render::tracking_sandwich::run_t13(&q)?;let ms=t.elapsed().as_secs_f64()*1000.;save_new(Path::new(&a[2]),&result)?;println!("{}",serde_json::json!({"profiles":result.profiles.len(),"total_compute_ms":ms,"applied":false}));},
  "multi-track-t12" if a.len()==3=>{let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;let t=std::time::Instant::now();let result=douno_linear_render::tracking_sandwich::run_t12(&q)?;let ms=t.elapsed().as_secs_f64()*1000.;save_new(Path::new(&a[2]),&result)?;println!("{}",serde_json::json!({"profiles":result.profiles.len(),"total_compute_ms":ms,"applied":false}));},
  "multi-track-t11" if a.len()==3=>{let q:douno_linear_render::multi_tracking::Request=request(&a[1],16*1024*1024)?;let t=std::time::Instant::now();let result=douno_linear_render::tracking_sandwich::run_t11(&q)?;let ms=t.elapsed().as_secs_f64()*1000.;save_new(Path::new(&a[2]),&result)?;println!("{}",serde_json::json!({"profiles":result.profiles.len(),"total_compute_ms":ms,"applied":false}));},
- _=>{if ["tracking-identity-e12","scene-geometry","scene-depth","surface-track","mot-metrics","mask-metrics","multi-track-adaptive-masks","multi-track-masks","multi-track-spatial","multi-track-t10","multi-track-t08","multi-track-sandwich","multi-track","multi-track-depth","multi-track-t11","multi-track-t12","multi-track-t13","multi-track-editor-audit"].contains(&cmd){return Err("invalid tracking arguments".into())}return Ok(false)}
+ _=>{if ["tracking-spatial-e12","tracking-identity-e12","scene-geometry","scene-depth","surface-track","mot-metrics","mask-metrics","multi-track-adaptive-masks","multi-track-masks","multi-track-spatial","multi-track-t10","multi-track-t08","multi-track-sandwich","multi-track","multi-track-depth","multi-track-t11","multi-track-t12","multi-track-t13","multi-track-editor-audit"].contains(&cmd){return Err("invalid tracking arguments".into())}return Ok(false)}
  }Ok(true)
 }

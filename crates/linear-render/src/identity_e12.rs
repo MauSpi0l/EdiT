@@ -77,14 +77,20 @@ fn select(edges:&[Edge])->Vec<Edge>{
             && alternative.map_or(true,|v|v-e.cost>=MARGIN){Some(*e)}else{None}
     }).collect()
 }
-pub fn run(req:&mot::Request)->Result<Report,String>{
+pub fn run(req:&mot::Request)->Result<Report,String>{run_inner(req,None)}
+// Offsets derived from verified raster correspondence; None starts a new domain.
+pub(crate) fn run_camera(req:&mot::Request,offsets:&[Option<[f64;2]>])->Result<Report,String>{
+    if offsets.len()!=req.frames.len(){return Err("camera offset count".into())}
+    run_inner(req,Some(offsets))
+}
+fn run_inner(req:&mot::Request,offsets:Option<&[Option<[f64;2]>]>)->Result<Report,String>{
     let native=mot::run_policy(req,Policy::Cooperate)?;
     let mut ts:BTreeMap<u64,Tracklet>=BTreeMap::new();
     let mut shot=0usize;
     let mut prev:Option<u64>=None;
-    for (f,o) in req.frames.iter().zip(&native.frames){
+    for (k,(f,o)) in req.frames.iter().zip(&native.frames).enumerate(){
         // Camera motion splits the recovery domain until a calibrated transform is available.
-        if f.cut || prev.is_some_and(|p|f.frame-p!=1) || f.camera_shift.is_some_and(|v|v!=[0.,0.]){shot+=1;}
+        if f.cut || prev.is_some_and(|p|f.frame-p!=1) || offsets.map_or_else(||f.camera_shift.is_some_and(|v|v!=[0.,0.]),|v|v[k].is_none()){shot+=1;}
         prev=Some(f.frame);
         for obs in &o.observations{
             let (Some(j),Some(b))=(obs.detection_index,obs.bbox) else{continue};
@@ -94,6 +100,8 @@ pub fn run(req:&mot::Request)->Result<Report,String>{
             t.last=f.frame;
             if req.geometry_only || f.flow_supported || obs.state=="partial_observed" || !clean(d,&f.detections,j){continue}
             let Some(hist)=d.appearance.clone() else{continue};
+            let mut b=b;
+            if let Some(s)=offsets.and_then(|v|v[k]){b[0]-=s[0];b[1]-=s[1];}
             let a=Anchor{frame:f.frame,shot,b,hist};
             if t.anchors==0{t.first_anchor=Some(a.clone());}
             if t.anchors==1{t.second_anchor=Some(a.clone());}
