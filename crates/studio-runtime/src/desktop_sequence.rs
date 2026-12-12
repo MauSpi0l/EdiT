@@ -779,6 +779,7 @@ impl Workspace {
       if ui.add_enabled(inside,egui::Button::new("Quitar después y cerrar hueco")).on_hover_text("Mueve también el material posterior de las otras pistas.").clicked(){
        action=Some(Action::Edit{ops:vec![Edit::RippleVideo{id:id.clone(),delta_frames:at-b}]});
       }
+      if let Ok(h)=studio::editorial_tools::handles(&v.document,id){ui.small(format!("Handles de origen: ← {} / → {} muestras · {} cuadros",h.backward_ticks,h.forward_ticks,h.duration_frames));if let Some(end)=h.previous_end{ui.small(format!("Vecino anterior termina en {end}"));}if let Some(start)=h.next_start{ui.small(format!("Vecino siguiente inicia en {start}"));}}
       ui.label("Ajuste fino · cuadros");
       ui.add(egui::DragValue::new(&mut self.delta).range(-54000..=54000).prefix("Δ "));
       if ui.add_enabled(!item.locked&&self.frame as i64>item.timeline.start.ticks&&(self.frame as i64)<item.timeline.end_exclusive.ticks,egui::Button::new("Cortar en cursor")).clicked(){

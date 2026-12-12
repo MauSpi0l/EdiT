@@ -69,6 +69,15 @@ pub fn clip_at<'a>(doc:&'a Document,track:&str,t:i64)->Option<&'a Item>{
  let i=items.partition_point(|x|x.timeline.end_exclusive.ticks<=t);
  items.get(i).filter(|x|x.timeline.start.ticks<=t)
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Handles{pub backward_ticks:i64,pub forward_ticks:i64,pub duration_frames:i64,pub previous_end:Option<i64>,pub next_start:Option<i64>}
+pub fn handles(doc:&Document,id:&str)->Result<Handles>{
+ let track=doc.sequence.tracks.iter().find(|t|t.items.iter().any(|i|i.id==id)).ok_or("Clip desconocido")?;
+ let pos=track.items.iter().position(|i|i.id==id).unwrap();let item=&track.items[pos];
+ let Source::Media(asset)=&item.source else{return Err(err("Handles requieren una fuente de media"))};
+ let limit=doc.sequence.assets.get(asset).and_then(|a|a.available_samples).ok_or("Duración de origen no verificada")?;
+ Ok(Handles{backward_ticks:item.source_range.start.ticks,forward_ticks:limit-item.source_range.end_exclusive.ticks,duration_frames:item.timeline.end_exclusive.ticks-item.timeline.start.ticks,previous_end:pos.checked_sub(1).map(|i|track.items[i].timeline.end_exclusive.ticks),next_start:track.items.get(pos+1).map(|i|i.timeline.start.ticks)})
+}
 pub fn replacement(doc:&Document,id:&str,asset:&str,mark:i64,playhead:i64,alignment:Alignment)->Result<Action>{
  let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Selecciona clip de video")?;
  if !matches!(&item.source,Source::Media(_)){return Err(err("Replace requiere media"))}

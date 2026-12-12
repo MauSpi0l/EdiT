@@ -33,6 +33,8 @@ jobs:
         run: |
           set -o pipefail
           cargo +1.85.0 clippy --locked -p douno-studio --features desktop --bin douno-studio --no-deps 2>&1 | tee ui-clippy.log
+      - name: Editorial exact intent resolver
+        run: cargo +1.85.0 test --locked -p douno-studio --lib editorial_tools
       - name: UI quality tests
         run: cargo +1.85.0 test --locked -p douno-studio --features desktop --bin douno-studio desktop_sequence_quality
       - name: Theme tests including reduced motion

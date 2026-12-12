@@ -879,3 +879,50 @@ fn q083_resident_ce2_warm_cold_parity(){
  assert!(changed);assert_eq!(f.status().document_sha256,rev.document_sha256);
  warm.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);assert_eq!(ready(&warm).rgb,base.rgb,"discard must restore original");
 }
+
+#[test]
+fn editorial_tools_replace_and_ripple_start_preserve_geometry_and_replay(){
+ use douno_core::project_v2::Source;
+ use douno_studio::editorial_tools::{replacement,Alignment,handles};
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;
+ let initial=get();let Source::Media(asset)=item(&initial,RED).source else{panic!("source")};
+ f.request(0,"setup",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::InsertMedia{id:"replace-me".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:None,start_frame:345,frames:10,source_start:3200}]}).unwrap();
+ let base=get();let original=item(&base,"replace-me");let h=handles(&base,"replace-me").unwrap();assert_eq!(h.backward_ticks,3200);assert_eq!(h.duration_frames,10);
+ assert!(replacement(&base,"replace-me",&asset,0,350,Alignment::Reference).is_err());
+ let plan=replacement(&base,"replace-me",&asset,16000,350,Alignment::Reference).unwrap();
+ assert_eq!(get(),base);
+ f.request(1,"replace-reference",plan).unwrap();let replaced=get();let next=item(&replaced,"replace-me");
+ assert_eq!(next.timeline,original.timeline);assert_eq!(next.source_range.start.ticks,8000);assert_eq!(replaced.sequence.frames,base.sequence.frames);
+ f.request(2,"undo-replace",Action::Undo).unwrap();assert_eq!(get(),base);
+ f.request(3,"redo-replace",Action::Redo).unwrap();assert_eq!(get(),replaced);
+ // Original fixture has a video crossing frame 355: use a tail outside it.
+ // Ripple must reject such a crossing atomically.
+ assert!(edit_op(&f,4,"ripple-crossing",Edit::RippleStartVideo{id:"replace-me".into(),delta_frames:2}).is_err());
+ assert_eq!(get(),replaced);
+}
+#[test]
+fn editorial_tools_placement_and_targeted_cut(){
+ use douno_core::project_v2::Source;
+ use douno_studio::{editorial::cut_targeted,editorial_tools::{placement,Policy,Resolved}};
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;
+ let Source::Media(asset)=item(&get(),RED).source else{panic!("source")};
+ f.request(0,"setup-target",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::InsertMedia{id:"overlay".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:None,start_frame:125,frames:25,source_start:0}]}).unwrap();
+ let base=get();let range=Resolved{source_in:0,source_out:8000,timeline_in:140,timeline_out:145};
+ assert!(placement(&base,"put".into(),asset.clone(),"V2".into(),None,vec![],Policy::Reject,range).is_err());assert_eq!(get(),base);
+ let plan=placement(&base,"put".into(),asset,"V2".into(),None,vec![],Policy::Overwrite,range).unwrap();f.request(1,"overwrite",plan).unwrap();
+ assert_eq!(get().sequence.frames,base.sequence.frames);
+ f.request(2,"undo-overwrite",Action::Undo).unwrap();assert_eq!(get(),base);
+ let targets=std::collections::BTreeSet::from(["V2".to_owned()]);let cuts=cut_targeted(&base,140,3,Some(&targets));assert_eq!(cuts.len(),1);
+ f.request(3,"target-cut",Action::Edit{ops:cuts}).unwrap();assert_eq!(item(&get(),BLUE),item(&base,BLUE));
+}
+#[test]
+fn editorial_tools_ripple_start_at_tail_preserves_source_out(){
+ use douno_core::project_v2::Source;
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;
+ let before=get();let Source::Media(asset)=item(&before,RED).source else{panic!()};
+ f.request(0,"tail-setup",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::InsertMedia{id:"tail-edit".into(),asset,video_track:"V2".into(),dialogue_track:None,start_frame:360,frames:10,source_start:3200}]}).unwrap();
+ let base=get();let old=item(&base,"tail-edit");
+ edit_op(&f,1,"ripple-start",Edit::RippleStartVideo{id:"tail-edit".into(),delta_frames:2}).unwrap();
+ let after=get();let n=item(&after,"tail-edit");assert_eq!(n.timeline.start.ticks,360);assert_eq!(n.timeline.end_exclusive.ticks,368);assert_eq!(n.source_range.end_exclusive.ticks,old.source_range.end_exclusive.ticks);assert_eq!(n.source_range.start.ticks,6400);assert_eq!(after.sequence.frames,368);
+ f.request(2,"undo-tail",Action::Undo).unwrap();assert_eq!(get(),base);
+}
