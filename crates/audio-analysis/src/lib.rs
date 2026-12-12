@@ -27,3 +27,5 @@ pub mod recognition;
 pub mod dsp;
 
 pub mod editorial;
+
+pub mod dialogue;

@@ -28,6 +28,7 @@ pub mod preview;
 pub mod audio_mix;
 pub mod audio_graph;
 pub mod audio_dsp;
+pub mod dialogue_restore;
 pub mod audio_intelligence;
 pub mod audio_loudness;
 mod audio_hum;
