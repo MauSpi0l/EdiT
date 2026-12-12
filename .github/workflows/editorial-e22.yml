@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -40,6 +40,9 @@ jobs:
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands e232_visual_transform_transaction -- --ignored
       - run: cargo +1.85.0 test --locked -p douno-linear-render --lib exact_mesh_cache_and_depth_invalidation
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands e233_resident_graphics_parity -- --ignored --nocapture
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib e233r_
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib exact_partial_reconstruction_and_noop
+      - run: cargo +1.85.0 test --locked -p douno-studio --test commands e233r_effects_tile_parity -- --ignored --nocapture
       - run: cargo +1.85.0 test --locked -p douno-studio --lib shared_arc_pivot
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands e22_create_and_graphic_effects -- --ignored
       - run: cargo +1.85.0 test --locked -p douno-linear-render --lib hole_extrusion_and_e17_roi
