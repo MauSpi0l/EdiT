@@ -128,7 +128,7 @@ impl<'a> Engine<'a>{
   let mut mark=|id:&str,tag:u8,bytes:Vec<u8>,bounds:[f64;4]|{
    let mut hash=Sha256::new();hash.update([tag]);hash.update(&bytes);if let Some(m)=mattes.get(id){hash.update(m);}let digest=hash.finalize();
    let r=[(bounds[0].floor()-2.).clamp(0.,w as f64)as usize,(bounds[1].floor()-2.).clamp(0.,h as f64)as usize,(bounds[2].ceil()+2.).clamp(0.,w as f64)as usize,(bounds[3].ceil()+2.).clamp(0.,h as f64)as usize];
-   if r[0]>=r[2]||r[1]>=r[3]{return}for y in r[1]/GRAPHIC_TILE..r[3].div_ceil(GRAPHIC_TILE){for x in r[0]/GRAPHIC_TILE..r[2].div_ceil(GRAPHIC_TILE){keys[y*nx+x].update(digest);}}
+   if r[0]>=r[2]||r[1]>=r[3]{return}for y in r[1]/GRAPHIC_TILE..r[3].div_ceil(GRAPHIC_TILE){for x in r[0]/GRAPHIC_TILE..r[2].div_ceil(GRAPHIC_TILE){keys[y*nx+x].update(&digest);}}
   };
   for l in &style.motion.layers{let bounds=if style.motion.shutter!=0.{[0.,0.,w as f64,h as f64]}else if let Some(b)=l.frame_bounds(frame){[f64::from(b[0])*h as f64+w as f64/2.,f64::from(b[1])*h as f64+h as f64/2.,f64::from(b[2])*h as f64+w as f64/2.,f64::from(b[3])*h as f64+h as f64/2.]}else{continue};mark(&l.id,0,serde_json::to_vec(l)?,bounds);}
   for t in &style.spatial_titles{if let Some((m,a))=t.mesh(frame,w,h)?{if a>0.{mark(&t.id,1,serde_json::to_vec(t)?,m.projected_bounds(frame)?);}}}
@@ -275,3 +275,10 @@ pub fn color_vector_reference(signal:authority::Signal,codes:Option<[u32;3]>,rgb
 pub mod color_program;
 
 pub mod nodal;
+
+#[cfg(test)]mod e233r_tests{
+ use super::*;use douno_motion_graphics::{Layer,Scalar,Shape,Paint};
+ fn tile_layer(id:&str,x:f32,y:f32)->Layer{Layer{id:id.into(),start:0,end:30,shape:Shape::RoundedRect{radius:0.},paint:Paint::Solid{rgb:[1.,0.,0.]},x:Scalar::Constant(x),y:Scalar::Constant(y),width:Scalar::Constant(0.1),height:Scalar::Constant(0.1),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(1.)}}
+ #[test]fn e233r_tile_keys_selective_and_ordered(){let mut s=Style::default();s.motion.layers=vec![tile_layer("a",-0.7,-0.3),tile_layer("b",0.7,0.3)];let a=Engine::graphic_keys(&s,15,512,256).unwrap();s.motion.layers[0].x=Scalar::Constant(-0.4);let b=Engine::graphic_keys(&s,15,512,256).unwrap();let changed=a.iter().zip(&b).enumerate().filter_map(|(i,(a,b))|(a!=b).then_some(i)).collect::<Vec<_>>();assert!(!changed.is_empty());assert!(changed.iter().all(|i|i%8<4));assert!(changed.len()<a.len());s.motion.layers[0]=tile_layer("a",0.7,0.3);let c=Engine::graphic_keys(&s,15,512,256).unwrap();s.motion.layers.swap(0,1);let d=Engine::graphic_keys(&s,15,512,256).unwrap();assert_ne!(c,d);assert!(c.iter().zip(d.iter()).filter(|(a,b)|a!=b).count()<c.len());}
+ #[test]fn e233r_shutter_invalidates_conservatively(){let mut s=Style::default();s.motion.shutter=1.;s.motion.temporal_samples=8;s.motion.layers.push(tile_layer("a",0.,0.));let a=Engine::graphic_keys(&s,15,512,256).unwrap();s.motion.layers[0].x=Scalar::Constant(0.1);let b=Engine::graphic_keys(&s,15,512,256).unwrap();assert!(a.iter().zip(b.iter()).all(|(a,b)|a!=b));}
+}
