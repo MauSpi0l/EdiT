@@ -934,3 +934,14 @@ pub(crate) fn scene_track(j:&Path,rev:u64,digest:&str,start:u64,end:u64,seed:[f3
  e.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest{return Err(err("Track evidence changed"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"keys":keys,"hits":hits,"complete":stopped.is_none(),"stopped_at":stopped,"scope":"composed SDR translation; no correction outside verified key interval"}))
 }
+
+/// Read-only SDR relative-linear post-composite source for a pinned journal revision.
+/// No display encoding/8-bit round trip. This is not an individual timeline layer or HDR.
+pub fn nodal_source(journal:&Path,revision:u64,digest:&str,frame:u64,side:u32,r:&Runner)->Result<(u32,u32,Vec<linear::compositor::Pixel>,commands::Status)>{
+ if !(64..=1920).contains(&side){return Err(err("nodal preview side outside 64..1920"))}
+ let p=prepare(journal,r)?;if p.status.revision!=revision||p.status.document_sha256!=digest||frame>=p.frames{return Err(err("stale journal identity or frame outside sequence"))}
+ let mut style=p.style.clone();style.render.provider=linear::tiles::Provider::Cpu;style.render.proxy_dir=None;
+ let mut engine=linear::Engine::new(&p.timeline,&style,Some(side),linear::budget_default(),p.original.assume_sdr)?;
+ let(w,h)=(engine.width,engine.height);let pixels=engine.frame(frame,&||r.check().is_err())?.linear_pixels().to_vec();engine.verify_sources()?;
+ if fingerprint(&p.original)?!=p.input_hash{return Err(err("journal dependencies changed"))}let now=commands::status(journal)?;if now.revision!=revision||now.document_sha256!=digest{return Err(err("journal changed during nodal source preparation"))}Ok((w,h,pixels,now))
+}

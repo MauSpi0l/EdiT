@@ -57,6 +57,7 @@ fn visit(id:&str,nodes:&BTreeMap<&str,&Node>,marks:&mut BTreeMap<String,u8>,out:
  let n=nodes.get(id).ok_or("missing node")?;marks.insert(id.to_owned(),1);for (dep,_) in n.op.deps(){visit(dep,nodes,marks,out)?;}marks.insert(id.to_owned(),2);out.push(id.to_owned());Ok(())
 }
 impl Graph{
+ pub fn connections(&self)->Vec<(String,String)>{self.nodes.iter().flat_map(|n|n.op.deps().into_iter().map(move |(id,_)|(id.to_owned(),n.id.clone()))).collect()}
  fn nodes(&self)->BTreeMap<&str,&Node>{self.nodes.iter().map(|n|(n.id.as_str(),n)).collect()}
  pub fn plan(&self,frame:u64,budget:u64)->Result<Plan>{
   if self.schema!=1||self.width==0||self.height==0||self.width>8192||self.height>8192||self.nodes.is_empty()||self.nodes.len()>128||!(1..=2*1024*1024*1024).contains(&budget){return Err("invalid nodal schema/dimensions/budget".into())}

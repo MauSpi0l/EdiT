@@ -45,3 +45,26 @@ pub fn batch(p:&Path,out:&Path,r:&Runner)->Result<Value>{
  if hash(p)?!=manifest_sha{return Err(err("batch manifest changed"))}let receipt=json!({"engine":"e16_incremental_region_v2","manifest_sha256":manifest_sha,"options":b.options,"jobs":receipts,"encoding":"premultiplied_rgba_f32le","applied":false,"scope":"session cache only, explicit temporal source indices, no timeline PTS, CPU region operators and optional existing GPU merge"});
  save_new(&temp.0.join("receipt.json"),&receipt)?;fs::create_dir(out)?;let publish=(||->Result<()>{for file in files{fs::hard_link(temp.0.join(&file),out.join(&file))?;}fs::hard_link(temp.0.join("receipt.json"),out.join("receipt.json"))?;Ok(())})();if publish.is_err(){let _=fs::remove_dir_all(out);}publish?;Ok(receipt)
 }
+
+pub fn benchmark(out:&Path,r:&Runner,provider:douno_linear_render::tiles::Provider)->Result<Value>{
+ use douno_linear_render::nodal::{Node,Op,Domain};use douno_linear_render::compositor::{Mask,Shape};
+ if out.exists(){return Err(err("new benchmark receipt required"))}
+ fn summary(v:&mut [u128])->Value{v.sort_unstable();let n=v.len();json!({"samples":n,"p50_us":v[(n*50).div_ceil(100)-1],"p95_us":v[(n*95).div_ceil(100)-1],"p99_us":v[(n*99).div_ceil(100)-1],"max_us":v[n-1]})}
+ fn parity(a:&[Pixel],b:&[Pixel])->Result<f64>{if a.len()!=b.len(){return Err(err("parity extent"))}let mut max=0f64;for(a,b)in a.iter().zip(b){for(x,y)in a.rgb.into_iter().chain([a.a]).zip(b.rgb.into_iter().chain([b.a])){max=max.max((f64::from(x)-f64::from(y)).abs());}}Ok(max)}
+ let mut cases=vec![];let gpu=provider==douno_linear_render::tiles::Provider::Gpu;
+ let sizes=if gpu{vec![(320,180)]}else{vec![(1920,1080),(3840,2160)]};
+ for(w,h)in sizes{r.check()?;let n=w*h;let source=(0..n).map(|i|{let x=(i%w)as f32/w as f32;let y=(i/w)as f32/h as f32;Pixel::from_straight([x*2.-0.2,y*1.5,0.18],1.)}).collect();let src=BTreeMap::from([("a".into(),source)]);
+ let program=serde_json::from_value(json!({"primaries":{"controls":[{"influence":{"kind":"all"},"strength":1.0,"operations":[{"kind":"exposure","ev":0.25}]}]}}))?;
+ let mut g=Graph{schema:1,width:w,height:h,domain:Domain::Linear2020,output:"out".into(),nodes:vec![Node{id:"source".into(),op:Op::Source{source:"a".into()}},Node{id:"grade".into(),op:Op::Grade{input:"source".into(),program:Box::new(program)}},Node{id:"shift".into(),op:Op::Translate{input:"grade".into(),offset:[0.013,-0.019],x_keys:vec![],y_keys:vec![]}},Node{id:"bg".into(),op:Op::Solid{rgb:[0.1,0.2,0.3],alpha:1.}},Node{id:"mask".into(),op:Op::Shape{mask:Mask{shape:Shape::Ellipse,center:[0.5,0.5],size:[0.7,0.8],feather:0.2,invert:false},centers:vec![]}},Node{id:"out".into(),op:Op::Merge{background:"bg".into(),foreground:"shift".into(),mask:Some("mask".into()),opacity:0.8,keys:vec![]}}]};
+ let budget=2*1024*1024*1024u64;let start=std::time::Instant::now();let oracle=nodal::render(&g,0,&src,budget,&||r.check().is_err())?.0;let full_ref_us=start.elapsed().as_micros();
+ let mut s=Session::new(Options{tile:128,workers:if gpu{1}else{4},cache_bytes:if gpu{32*1024*1024}else{768*1024*1024},pixel_budget_bytes:budget,provider})?;
+ let full=Rect{x:0,y:0,w,h};let (first,cold)=s.render(&g,0,full,&src,&||r.check().is_err())?;let err=parity(&first,&oracle)?;drop(first);if err>if gpu{1e-5}else{0.}{return Err(super::err("full nodal parity"))}
+ let (second,warm)=s.render(&g,1,full,&src,&||r.check().is_err())?;if parity(&second,&oracle)?>if gpu{1e-5}else{0.}{return Err(super::err("warm parity"))}drop(second);drop(oracle);
+ let roi=Rect{x:w/4,y:h/4,w:w/2,h:h/2};let (_,roi_cold)=s.render(&g,0,roi,&src,&||r.check().is_err())?;let mut repeats=vec![];let mut edits=vec![];let mut edit_pixels=vec![];let count=if gpu{4}else{20};
+ for i in 0..count{let (_,a)=s.render(&g,0,roi,&src,&||r.check().is_err())?;repeats.push(a.elapsed_us);if let Op::Merge{opacity,..}=&mut g.nodes[5].op{*opacity=0.31+i as f32*0.01;}let (_,a)=s.render(&g,0,roi,&src,&||r.check().is_err())?;edits.push(a.elapsed_us);edit_pixels.push(a.cache.evaluated_pixels);}
+ let (last,last_report)=s.render(&g,0,roi,&src,&||r.check().is_err())?;drop(s);let oracle=nodal::render(&g,0,&src,budget,&||r.check().is_err())?.0;let mut e=0f64;for y in 0..roi.h{e=e.max(parity(&last[y*roi.w..(y+1)*roi.w],&oracle[(roi.y+y)*w+roi.x..(roi.y+y)*w+roi.x+roi.w])?);}if e>if gpu{1e-5}else{0.}{return Err(super::err("edited ROI parity"))}
+ if gpu&&(cold.cache.gpu_dispatches==0||cold.cache.gpu_fallbacks!=0){return Err(super::err("explicit GPU did not dispatch"))}
+ cases.push(json!({"width":w,"height":h,"reference_full_us":full_ref_us,"full_cold":cold,"full_warm":warm,"roi_initial":roi_cold,"roi_repeat_latency":summary(&mut repeats),"roi_edit_latency":summary(&mut edits),"roi_edit_evaluated_pixels":edit_pixels,"final_roi":last_report,"full_max_error":err,"edited_roi_max_error":e}));
+ }
+ let v=json!({"scope":"synthetic CPU FP32 full-frame and 50%-axis ROI; 20 ROI samples per CPU case, nearest-rank P99, source already decoded, source hash included, no physical playback; optional GPU 320x180 only","provider":provider,"cases":cases});save_new(out,&v)?;Ok(v)
+}

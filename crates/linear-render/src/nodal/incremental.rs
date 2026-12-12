@@ -90,7 +90,7 @@ impl Eval<'_>{
   let value=match op{
    Op::Source{source}=>Value::Image(build(n,cancel,|i|Ok(self.sources[source][(r.y+i/r.w)*g.width+r.x+i%r.w]))?),
    Op::Solid{rgb,alpha}=>Value::Image(build(n,cancel,|_|Ok(Pixel::from_straight(*rgb,*alpha)))?),
-   Op::Grade{input,program}=>{let x=self.get(input,r,w)?;let x=iv(&x)?;let p=program.prepare_gamut(frame,g.domain.gamut())?;Value::Image(build(n,cancel,|i|{let q=x[i];if q.a==0.{return Ok(q)}let(u,v)=uv(i,r,g);let a=ScenePixel::new(q.straight(),q.a,g.domain.gamut())?;let b=p.apply(a,u,v)?;Ok(if a==b{q}else{Pixel::from_straight(b.rgb(),b.alpha())})})?)},
+   Op::Grade{input,program}=>{let x=self.get(input,r,w)?;let x=iv(&x)?;let p=program.prepare_gamut(frame,g.domain.gamut())?;if w.backend.enabled()&&p.resident_passes().is_some()&&x.iter().all(|v|v.a==1.){let mut canvas=crate::compositor::Canvas::region(g.width,g.height,r.x,r.y,r.w,r.h)?;canvas.pixels.copy_from_slice(x);crate::tiles::apply_interactive_scene(&mut canvas,&p,&mut w.backend)?;Value::Image(canvas.pixels)}else{Value::Image(build(n,cancel,|i|{let q=x[i];if q.a==0.{return Ok(q)}let(u,v)=uv(i,r,g);let a=ScenePixel::new(q.straight(),q.a,g.domain.gamut())?;let b=p.apply(a,u,v)?;Ok(if a==b{q}else{Pixel::from_straight(b.rgb(),b.alpha())})})?)}},
    Op::Shape{mask,centers}=>{let mut m=mask.clone();m.center=tracking::center(centers,frame,m.center);Value::Mask(build(n,cancel,|i|{let(u,v)=uv(i,r,g);Ok(m.coverage(u,v))})?)},
    Op::Alpha{input}=>{let x=self.get(input,r,w)?;let x=iv(&x)?;Value::Mask(build(n,cancel,|i|Ok(x[i].a))?)},
    Op::Invert{input}=>{let x=self.get(input,r,w)?;let x=mv(&x)?;Value::Mask(build(n,cancel,|i|Ok(1.-x[i]))?)},
