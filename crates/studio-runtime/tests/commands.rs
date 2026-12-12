@@ -3,6 +3,19 @@ use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicUsize,Ordering}};
 const RED:&str="v:8cf4422ae61ce38038243bbb";
 const BLUE:&str="v:bfecacfbe2360231c1f4ce0f";
 struct Fixture(PathBuf);
+
+#[test]
+fn unified_studio_help_lists_each_integrated_route_once() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_douno-studio"))
+        .arg("--help").output().unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for route in ["otio-picture-export", "otio-picture-request", "luma-session",
+        "audio-separate", "audio-separate-semantic", "dialogue-restore",
+        "dialogue-neural", "nodal-gui", "nodal-journal-spatial", "nodal-render"] {
+        assert_eq!(help.lines().filter(|line| line.split_whitespace().nth(1) == Some(route)).count(), 1, "{route}");
+    }
+}
 impl Drop for Fixture {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 impl Fixture {
     fn new()->Self {Self::new_mode(false)}
