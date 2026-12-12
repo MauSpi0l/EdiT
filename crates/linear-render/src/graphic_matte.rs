@@ -29,3 +29,10 @@ impl<'a> Prepared<'a>{
 #[cfg(test)]mod tests{use super::*;use douno_motion_graphics::{Scene,Layer,Shape,Paint,Scalar};
  #[test]fn group_fit_and_fractional(){let mut s=Scene::default();s.layers.push(Layer{id:"title".into(),start:0,end:1,shape:Shape::RoundedRect{radius:0.},paint:Paint::Solid{rgb:[1.,0.,0.]},x:Scalar::Constant(0.),y:Scalar::Constant(0.),width:Scalar::Constant(4.),height:Scalar::Constant(4.),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(1.)});let mask=crate::raster_mask::from_alpha16(3,3,&[32768;9]).unwrap();let m=GraphicMatte{layers:vec!["title".into()],start:0,mask:TemporalMask{frames:vec![mask]},source_size:[1,1],cover:false,inside:false};assert!(valid(&[m.clone()],&s));let ms=[m];let p=Prepared::new(&s,&ms,0);let bg=[0.,0.,1.,1.];let a=p.pixel(4,1,9,3,bg);assert!((a[0]-(1.-32768./65535.)).abs()<1e-6);assert_eq!(p.pixel(0,1,9,3,bg),[1.,0.,0.,1.]);}
 }
+
+/// Owned single-frame matte for picking; same fit and raster sampling as the compositor.
+pub struct PickMatte{raster:RasterMask,alpha:Vec<u16>,source_size:[u32;2],cover:bool,inside:bool}
+impl PickMatte{
+ pub fn new(m:&GraphicMatte,frame:u64)->Option<Self>{let raster=m.mask.at(frame.checked_sub(m.start)?)?.clone();let alpha=raster.decode()?;Some(Self{raster,alpha,source_size:m.source_size,cover:m.cover,inside:m.inside})}
+ pub fn weight(&self,x:usize,y:usize,w:usize,h:usize)->f32{let sw=self.source_size[0]as f32;let sh=self.source_size[1]as f32;let wf=w as f32;let hf=h as f32;let fit=if self.cover{(wf/sw).max(hf/sh)}else{(wf/sw).min(hf/sh)};let u=(x as f32+0.5-wf*0.5)/(sw*fit)+0.5;let v=(y as f32+0.5-hf*0.5)/(sh*fit)+0.5;let a=self.raster.sample(&self.alpha,u,v);if self.inside{a}else{1.-a}}
+}

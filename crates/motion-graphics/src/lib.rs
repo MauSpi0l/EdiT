@@ -85,3 +85,21 @@ impl Prepared<'_>{
  assert_eq!(p.pixel_matted(32,32,64,64,bg,|_|Some((0,0.5))),[0.125,0.25,0.375,1.]);
  }
 }
+
+/// Frame-center geometry for editorial selection; uses the same shape and reveal coverage as rasterization.
+#[derive(Clone,Debug)]
+pub struct HitShape{pub id:String,shape:Shape,paint:Paint,center:[f32;2],size:[f32;2],sin:f32,cos:f32,alpha:f32,time:f64,pub bounds:[f32;4]}
+impl Layer{
+ pub fn hit_shape(&self,frame:u64)->Option<HitShape>{
+  if frame<self.start||frame>=self.end{return None}let t=(frame-self.start)as f64;let size=[self.width.at(t),self.height.at(t)];let alpha=self.opacity.at(t);if alpha<=0.||size.iter().any(|v|!v.is_finite()||*v<=0.){return None}let center=[self.x.at(t),self.y.at(t)];let(sin,cos)=self.rotation.at(t).to_radians().sin_cos();let extent=match &self.shape{Shape::Line{width}=>[0.5+*width*0.5,*width*0.5],_=>[0.5,0.5]};let extra=match &self.shape{Shape::WindingStroke{width,..}=>width*0.5*(sin.abs()+cos.abs()),_=>0.};let ex=cos.abs()*size[0]*extent[0]+sin.abs()*size[1]*extent[1]+extra;let ey=sin.abs()*size[0]*extent[0]+cos.abs()*size[1]*extent[1]+extra;
+  Some(HitShape{id:self.id.clone(),shape:self.shape.clone(),paint:self.paint.clone(),center,size,sin,cos,alpha,time:t,bounds:[center[0]-ex,center[1]-ey,center[0]+ex,center[1]+ey]})
+ }
+}
+impl HitShape{
+ pub fn coverage(&self,p:[f32;2])->f32{
+  if !p.iter().all(|v|v.is_finite())||p[0]<self.bounds[0]||p[0]>self.bounds[2]||p[1]<self.bounds[1]||p[1]>self.bounds[3]{return 0.}
+  let d=[p[0]-self.center[0],p[1]-self.center[1]];let q=[(self.cos*d[0]+self.sin*d[1])/self.size[0],(-self.sin*d[0]+self.cos*d[1])/self.size[1]];
+  if self.shape.covers(q,self.size){self.paint.rgba(q,p,self.time,self.alpha,[0.,0.,0.,1.])[3]}else{0.}
+ }
+}
+#[cfg(test)]mod e232_hit_tests{use super::*;#[test]fn hole_and_rotated_coverage(){let l=Layer{id:"O".into(),start:0,end:30,shape:Shape::WindingPath{contours:vec![vec![[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]],vec![[-0.2,-0.2],[-0.2,0.2],[0.2,0.2],[0.2,-0.2]]]},paint:Paint::Solid{rgb:[1.;3]},x:Scalar::Constant(0.),y:Scalar::Constant(0.),width:Scalar::Constant(0.8),height:Scalar::Constant(0.4),rotation:Scalar::Constant(90.),opacity:Scalar::Constant(1.)};let h=l.hit_shape(10).unwrap();assert_eq!(h.coverage([0.,0.]),0.);assert_eq!(h.coverage([0.,0.3]),1.);assert_eq!(h.coverage([0.3,0.]),0.);assert!(l.hit_shape(30).is_none());}}
