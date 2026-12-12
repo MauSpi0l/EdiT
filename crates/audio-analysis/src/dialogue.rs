@@ -95,4 +95,4 @@ pub fn remove_reference(x:Stereo,reference:Stereo,fit:ReferenceFit)->Result<Ster
 }
 
 #[cfg(test)]mod reference_tests{use super::*;
- #[test]fn stable_reference_and_rejection(){let a:Vec<_>=(0.0.48000).map(|i|{let x=(i as f32*0.037).sin()*0.2;[x,-x]}).collect();let b:Vec<_>=a.iter().map(|x|[x[0]*0.7,x[1]*0.85]).collect();let f=fit_reference(&b,&a).unwrap();assert!((f.gains[0]-0.7).abs()<1e-6);assert!(remove_reference(b[123],a[123],f).unwrap()[0].abs()<1e-6);let mut bad=b.clone();bad[24000..].iter_mut().for_each(|x|{x[0]*=0.5;x[1]*=0.5;});assert!(fit_reference(&bad,&a).is_err());}}
+ #[test]fn stable_reference_and_rejection(){let a:Vec<_>=(0..48000).map(|i|{let x=(i as f32*0.037).sin()*0.2;[x,-x]}).collect();let b:Vec<_>=a.iter().map(|x|[x[0]*0.7,x[1]*0.85]).collect();let f=fit_reference(&b,&a).unwrap();assert!((f.gains[0]-0.7).abs()<1e-6);assert!(remove_reference(b[123],a[123],f).unwrap()[0].abs()<1e-6);let mut bad=b.clone();bad[24000..].iter_mut().for_each(|x|{x[0]*=0.5;x[1]*=0.5;});assert!(fit_reference(&bad,&a).is_err());}}
