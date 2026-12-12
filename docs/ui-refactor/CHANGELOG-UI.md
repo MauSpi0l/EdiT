@@ -1,0 +1,21 @@
+# Changelog UI
+
+## Fase 0
+- Auditoría inicial y mapa propuesto en AUDITORIA.md, sin cambios funcionales.
+
+## Fase 1 — candidato
+- Tema nativo opcional, tokens semánticos, colores ámbar y grises azulados, tipografía y espaciados de controles.
+- Integración mínima con Production Studio, Sequence Studio y Nodal Studio. No cambia lógica de edición, rutas, exportación, audio, renderizado ni contratos.
+- Tres pruebas unitarias de tema. LUMA no modificado. No dependencias nuevas.
+- Para activar: PowerShell `$env:EDIT_UI_RESTYLE = '1'; .\\START-STUDIO.cmd`. Para volver: `Remove-Item Env:EDIT_UI_RESTYLE -ErrorAction SilentlyContinue` y reiniciar.
+- Estado: candidato pendiente de CI exacto, comprobación visual y lint separado. No promoción a main.
+
+## Fase 2 — primer candidato AppShell / componentes
+- Fase 1 pasó CI profesional, editorial y tres pruebas de tema en ambos sistemas; dos workflows CE2 omitidos, sin captura ni lint independiente.
+- Navegación contextual de salto, límites de paneles y espacio para timeline. Componentes nativos: encabezados, botones de acción con transición/foco, lectura temporal, clips por rol y cabezal. Todo opt-in.
+- Dos pruebas de presentación nuevas. Pendiente CI exacto. No layout completo, docking libre, Fase 3 completa ni merge.
+
+## Migración 01 — Sequence Studio / layout ancho
+- Candidato dependiente del AppShell 5c154f2 en rama aislada, sin mover PR #121.
+- Fila superior de tres paneles y timeline inferior ancho con separador horizontal; compact fallback y protección de cambio de modo durante gesto.
+- Dos pruebas nuevas, geometría y corte desde layout ancho contra journal real. Pendientes CI, lint y captura Windows; no es migración de todas las pantallas ni docking completo.
