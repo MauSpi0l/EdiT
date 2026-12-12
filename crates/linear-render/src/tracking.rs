@@ -261,3 +261,20 @@ pub fn source_raster(asset:&douno_core::Asset,sample:u64,assume:bool,cancel:&dyn
  if douno_media_io::hash(&asset.path)?!=asset.id{return Err("Mask source changed".into())}
  Ok((w,h,ppm))
 }
+
+ /// Bounded persistent SDR sample window for source-space color selections.
+ /// Output is explicitly Rec.709 encoded RGB8 (regardless of source transfer).
+ pub fn color_rasters(asset:&douno_core::Asset,samples:&[u64],assume:bool,cancel:&dyn Fn()->bool)->Result<(usize,usize,Vec<Vec<u8>>,u64)>{
+  if samples.is_empty()||samples.len()>12||samples.windows(2).any(|p|p[0]>p[1]){return Err("Color raster window".into())}
+  let lease=douno_media_io::verified_lease::VerifiedMediaLease::open(&asset.path,&asset.id,cancel)?;
+  let source=crate::source::Source::inspect(asset,assume,Some(192))?;
+  let(w,h)=(source.w,source.h);if w.min(h)<3||w.max(h)>192{return Err("Color raster dimensions".into())}
+  let lut=crate::compositor::transfer_table(source.transfer);
+  let mut dec=std::collections::BTreeMap::new();let mut opens=0;let mut output=Vec::with_capacity(samples.len());
+  for &sample in samples{lease.verify(cancel)?;let ordinal=source.ordinal(sample)?;crate::source::load_at(&mut dec,1,&source,ordinal,&mut opens,cancel)?;
+   let raw=&dec[&1].raw;if raw.len()!=w*h*8{return Err("Color raster bytes".into())}
+   let rgb=raw.chunks_exact(8).flat_map(|q|[0,2,4].map(|k|(crate::compositor::encode709(lut[u16::from_le_bytes([q[k],q[k+1]])as usize])*255.).round()as u8)).collect();
+   output.push(rgb);
+  }
+  lease.verify(cancel)?;Ok((w,h,output,opens))
+ }

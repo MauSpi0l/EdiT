@@ -2,6 +2,7 @@
 pub mod compositor;
 pub mod auto_color;
 pub mod creative_color;
+pub mod spatial_color;
 pub mod vfx;
 pub mod matte;
 pub mod raster_mask;

@@ -38,3 +38,13 @@ const recipe={version:1,name:'Editorial cliente',client:'Cliente',style:'cinema'
 assert.deepEqual(validator(JSON.parse(JSON.stringify(recipe))),recipe);
 for(const p of [{...recipe,version:2},{...recipe,mix_ppm:1000001},{...recipe,style:'unknown'},{...recipe,palette:Array(9).fill(recipe.palette[0])},{...recipe,palette:[{...recipe.palette[0],width_deg:0}]},{...recipe,name:''},{...recipe,unknown:true}])assert.throws(()=>validator(p));
 console.log('COLOR_C3_PROFILE_CONTRACT: roundtrip and 7 rejected malformed profiles');
+
+const decodeMask=extract('function decodeSpatialMask(m)','function drawSpatialMask()','decodeSpatialMask');
+assert.deepEqual([...decodeMask({width:3,height:3,runs_hex:'00040000000180000004ffff'})],[0,0,0,0,32768,65535,65535,65535,65535]);
+for(const bad of ['000a0000','0004000000050000','00080000','00000000','0009000G'])assert.throws(()=>decodeMask({width:3,height:3,runs_hex:bad}));
+const connected=extract('function connectedRegion(','function spatialRemember()','connectedRegion');
+const rgb=new Uint8Array(12*12*3);for(let y=2;y<7;y++)for(let x=2;x<7;x++)rgb.fill(180,(y*12+x)*3,(y*12+x)*3+3);
+rgb.fill(180,(10*12+10)*3,(10*12+10)*3+3);
+const trimap=connected(rgb,12,12,4,4,10);assert.equal(trimap[4*12+4],255);assert.equal(trimap[2*12+2],128);assert.equal(trimap[10*12+10],0);
+assert.throws(()=>connected(new Uint8Array(12*12*3),12,12,4,4,10));
+console.log('COLOR_C4_UI_CONTRACT: canonical alpha RLE, bounded connected selection and rejection cases');

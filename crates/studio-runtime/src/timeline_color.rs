@@ -9,7 +9,7 @@ pub struct Adjustment{pub id:String,pub name:String,pub start:u64,pub end:u64,pu
 impl Adjustment{
  pub fn compile(&self,frames:u64)->Result<ColorLayer>{
   if self.id.is_empty()||self.id.len()>128||!self.id.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_:".contains(&b))||self.name.is_empty()||self.name.chars().count()>80||self.name.chars().any(char::is_control)||self.start>=self.end||self.end>frames{return Err(err("Invalid color adjustment interval or identity"))}
-  let mut layer=self.grade.compile(self.end-self.start)?;
+  if self.grade.spatial.is_some(){return Err(err("Source-space color masks cannot be copied to a sequence adjustment"))}let mut layer=self.grade.compile(self.end-self.start)?;
   layer.name=self.name.clone();layer.start_frame=self.start;layer.end_frame=Some(self.end);layer.enabled=self.enabled;
   // Existing mask tracking expects global frame positions for global layers.
   for k in &mut layer.mask_keys{k.frame=k.frame.checked_add(self.start).ok_or("Color adjustment key overflow")?;}
