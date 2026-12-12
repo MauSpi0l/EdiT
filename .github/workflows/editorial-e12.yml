@@ -21,5 +21,5 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib identity_e12::
+      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib identity_e12::'
       - run: cargo +1.85.0 check --locked -p douno-studio
