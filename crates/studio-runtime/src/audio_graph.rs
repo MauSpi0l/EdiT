@@ -25,7 +25,18 @@ pub struct Clip{pub path:PathBuf,pub sha256:String,pub at:u64,pub source_start:u
 pub struct Meter{pub id:String,pub peak:f64,pub rms:f64}
 #[derive(Serialize,Debug)]
 pub struct Receipt{pub dsp_checkpoints:Option<super::DspCheckpointStats>,pub dsp:Option<super::audio_dsp::Report>,pub block_cache:Option<super::AudioBlockCacheStats>,pub provider:&'static str,pub manifest_sha256:String,pub output_sha256:String,pub start:u64,pub frames:u64,pub sample_rate:u32,pub channels:u32,pub tracks:usize,pub buses:usize,pub unique_sources:usize,pub peak:f64,pub rms:f64,pub clipped_samples:u64,pub track_meters:Vec<Meter>,pub bus_meters:Vec<Meter>,pub hardware_tested:bool}
-struct SourceFile{file:File,bytes:u64,expected:String,path:PathBuf}
+struct SourceFile{file:File,bytes:u64,offset:u64,expected:String,path:PathBuf}
+// Explicit E14 float WAV dialect only; do not reinterpret arbitrary WAVs.
+fn wav_source(p:&Path)->bool{p.extension().is_some_and(|x|x.eq_ignore_ascii_case("wav"))}
+fn data_offset(f:&mut File,p:&Path,n:u64)->Result<u64>{
+ if !wav_source(p){return if n%8==0{Ok(0)}else{Err(err("Invalid raw PCM size"))}}
+ let mut h=[0u8;56];f.read_exact(&mut h)?;
+ let u16at=|i:usize|u16::from_le_bytes(h[i..i+2].try_into().unwrap());
+ let u32at=|i:usize|u32::from_le_bytes(h[i..i+4].try_into().unwrap());
+ if &h[..4]!=b"RIFF"||&h[8..16]!=b"WAVEfmt "||u32at(4)as u64+8!=n||u32at(16)!=16||u16at(20)!=3||u16at(22)!=2||u32at(24)!=48000||u32at(28)!=384000||u16at(32)!=8||u16at(34)!=32||&h[36..40]!=b"fact"||u32at(40)!=4||&h[48..52]!=b"data"||u32at(52)as u64+56!=n||u32at(44)as u64*8!=u32at(52)as u64||u32at(44)==0{return Err(err("Unsupported E14 float WAV contract"))}
+ Ok(56)
+}
+
 fn gain(x:f64)->bool{x.is_finite()&&(0.0..=4.0).contains(&x)}
 fn identifier(x:&str)->bool{!x.is_empty()&&x.len()<=64&&x.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')}
 fn valid_hash(x:&str)->bool{x.len()==64&&x.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
@@ -60,17 +71,17 @@ fn block_key(m:&Manifest,at:u64,n:usize,solo:bool,bus_idx:&[usize])->Result<Stri
     let end=at+n as u64;
     let tracks:Vec<_>=m.tracks.iter().enumerate().map(|(ti,t)|{
         let clips:Vec<_>=if t.mute||(solo&&!t.solo){vec![]}else{t.clips.iter().filter(|c|c.at<end&&c.at+c.frames>at)
-          .map(|c|json!([c.sha256,c.at,c.source_start,c.frames,c.gain_start.to_bits(),c.gain_end.to_bits()])).collect()};
+          .map(|c|json!([c.sha256,wav_source(&c.path),c.at,c.source_start,c.frames,c.gain_start.to_bits(),c.gain_end.to_bits()])).collect()};
         if clips.is_empty(){json!([t.id])}else{json!([t.id,bus_idx[ti],t.gain.to_bits(),t.balance.to_bits(),m.buses[bus_idx[ti]].gain.to_bits(),clips])}
     }).collect();
     let buses:Vec<_>=m.buses.iter().map(|b|&b.id).collect();
-    key(&json!(["native_pcm_block_v1",std::env::consts::ARCH,std::env::consts::OS,at,n,m.sample_rate,m.master_gain.to_bits(),buses,tracks]))
+    key(&json!(["native_pcm_block_v2",std::env::consts::ARCH,std::env::consts::OS,at,n,m.sample_rate,m.master_gain.to_bits(),buses,tracks]))
 }
 fn combine(dst:&mut [(f64,f64)],src:&[(f64,f64)]){
     for (d,s) in dst.iter_mut().zip(src){d.0=d.0.max(s.0);d.1+=s.1;}
 }
 /// Explicit range render. Does not mutate existing masters or maintain a cache.
-/// Source inputs are local, predecoded stereo f32le PCM; relative paths resolve
+/// Source inputs are local stereo f32le PCM or exact E14 float WAV; relative paths resolve
 /// to the manifest directory and canonicalized sources must remain inside it.
 pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Receipt>{render_impl(manifest,out,start,count,r,None,None,None)}
 pub fn render_dsp(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,settings:&super::audio_dsp::Settings)->Result<Receipt>{
@@ -113,14 +124,14 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
             if cache.as_deref().is_some_and(|c|c.contains(&path))||checkpoints.as_deref().is_some_and(|c|c.contains(&path)){return Err(err("PCM source must be outside the mix cache"))}
             if !path.starts_with(&root)||!fs::metadata(&path)?.is_file(){return Err(err("PCM path outside graph directory or not a regular file"))}
             let index=if let Some(&i)=paths.get(&path){i}else{
-                let file=File::open(&path)?;let meta=file.metadata()?;let n=meta.len();
-                if !meta.is_file()||n==0||n>MAX_SOURCE||n%8!=0{return Err(err("Invalid PCM source size/type"))}
+                let mut file=File::open(&path)?;let meta=file.metadata()?;let n=meta.len();
+                if !meta.is_file()||n==0||n>MAX_SOURCE{return Err(err("Invalid PCM source size/type"))}
                 total_bytes=total_bytes.checked_add(n).ok_or("source bytes overflow")?;
                 if total_bytes>MAX_TOTAL_SOURCE{return Err(err("Aggregate PCM source budget exceeded"))}
-                let i=sources.len();let mut s=SourceFile{file,bytes:n,expected:c.sha256.clone(),path:path.clone()};verify_source(&mut s,r)?;
+                let offset=data_offset(&mut file,&c.path,n)?;let i=sources.len();let mut s=SourceFile{file,bytes:n,offset,expected:c.sha256.clone(),path:path.clone()};verify_source(&mut s,r)?;
                 sources.push(s);paths.insert(path,i);i
             };
-            if sources[index].expected!=c.sha256||c.source_start+c.frames>sources[index].bytes/8{return Err(err("Clip source hash or bounds mismatch"))}
+            if sources[index].expected!=c.sha256||wav_source(&c.path)!=(sources[index].offset!=0)||c.source_start+c.frames>(sources[index].bytes-sources[index].offset)/8{return Err(err("Clip source hash or bounds mismatch"))}
             row.push(index);
         }
         mapped.push(row);
@@ -168,7 +179,7 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
             for (ci,c) in t.clips.iter().enumerate(){
                 let a=at.max(c.at);let z=block_end.min(c.at+c.frames);if a>=z{continue}
                 let len=(z-a)as usize;let s=&mut sources[mapped[ti][ci]];
-                s.file.seek(SeekFrom::Start((c.source_start+a-c.at)*8))?;s.file.read_exact(&mut raw[..len*8])?;
+                s.file.seek(SeekFrom::Start(s.offset+(c.source_start+a-c.at)*8))?;s.file.read_exact(&mut raw[..len*8])?;
                 for (i,pair) in raw[..len*8].chunks_exact(8).enumerate(){
                     let l=f32::from_le_bytes(pair[..4].try_into().unwrap())as f64;let rr=f32::from_le_bytes(pair[4..].try_into().unwrap())as f64;
                     if !l.is_finite()||!rr.is_finite()||l.abs()>16.||rr.abs()>16.{return Err(err("Nonfinite or out-of-range PCM sample"))}
@@ -210,7 +221,7 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
         let file=File::open(&resolved)?;
         let meta=file.metadata()?;
         if !meta.is_file()||meta.len()!=s.bytes{return Err(err("PCM pathname size/type changed"))}
-        let mut reopened=SourceFile{file,bytes:s.bytes,expected:s.expected.clone(),path:resolved};
+        let mut reopened=SourceFile{file,bytes:s.bytes,offset:s.offset,expected:s.expected.clone(),path:resolved};
         verify_source(&mut reopened,r)?;
     }
     r.check()?;if fs::metadata(&target)?.len()!=count*8{return Err(err("Graph output length mismatch"))}

@@ -1,0 +1,7 @@
+{
+  "calibration_start": 0,
+  "calibration_end": 48000,
+  "noise_start": 48000,
+  "noise_end": 96000,
+  "reduction_db": 18
+}
