@@ -34,3 +34,6 @@
 
 ## Q02.5b–d
 - Corrige E0500 del medidor inicial, agrega diagnóstico de dispositivo, peak hold, resúmenes de pista/bus sincronizados al cursor de envío, análisis acotado de sonoridad/pico interpolado tras escucha. No certificación física ni dBTP normativo. Candidato dependiente.
+
+## Q02.5d–Q03
+- FIR ITU, pruebas EBU sintéticas, scopes SDR adaptativos, captura de instrumentos PQ10 y categorías del inspector real. Candidato dependiente, sin certificación integral o física; ver notas.

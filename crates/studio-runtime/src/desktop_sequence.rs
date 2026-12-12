@@ -13,7 +13,7 @@ const IRIS:Color32=Color32::from_rgb(166,160,244);
 use studio::timeline_tracking::guided::{self,Seed};
 use studio::typography::kinetic as kt;
 use crate::{desktop_components as components, desktop_shell as shell};
-enum Done { Batch(View,usize),Peaks(i64,Vec<f32>),Heard,Reflow(View,Vec<studio::studio_tools::Cue>), Review(studio::rhythm::Review), Depth((usize,usize,Vec<Option<f64>>)), Copies(studio::studio_tools::Layers), Comparison(String), Kinetic(String,kt::Style,Vec<kt::AxisInfo>), RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
+enum Done { HdrScopes(crate::desktop_instruments::HdrReport), Batch(View,usize),Peaks(i64,Vec<f32>),Heard,Reflow(View,Vec<studio::studio_tools::Cue>), Review(studio::rhythm::Review), Depth((usize,usize,Vec<Option<f64>>)), Copies(studio::studio_tools::Layers), Comparison(String), Kinetic(String,kt::Style,Vec<kt::AxisInfo>), RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
 #[derive(Clone,Copy)]
 enum MixAction { Measure, Listen(bool), Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
@@ -25,6 +25,8 @@ pub struct Workspace {
  ui_samples:crate::desktop_quality::Samples,
  scopes:crate::desktop_instruments::Scopes,
  scope_epoch:u64,
+ hdr_scopes:Option<crate::desktop_instruments::HdrReport>,
+ inspector_tab:crate::desktop_contextual::Section,
  #[cfg(feature="native-audio")] live_meter:Option<std::sync::Arc<studio::audio_meter::Meter>>,
  panel:inspector::Panel,
  graphic_gesture:Option<GraphicGesture>,graphic_tool:GraphicTool,pick_scene:Option<studio::graphic_pick::PickScene>,
@@ -43,7 +45,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{wide_layout:false,ui_samples:Default::default(),scopes:Default::default(),scope_epoch:0,#[cfg(feature="native-audio")] live_meter:None,panel:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,max_jump:15,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{wide_layout:false,ui_samples:Default::default(),scopes:Default::default(),scope_epoch:0,hdr_scopes:None,inspector_tab:Default::default(),#[cfg(feature="native-audio")] live_meter:None,panel:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,max_jump:15,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mezcla.edit").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,full_resolution:false,monitor:preview::Session::new(),native_graphic:None,hdr_status:String::new(),texture:None,texture_rgb:vec![],texture_dims:[0,0],upload_scratch:vec![],waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
@@ -109,6 +111,7 @@ impl Workspace {
   if let Some(res)=self.work.as_ref().map(|r|r.try_recv()){
    match res{
     Ok(v)=>{self.work=None;match v{
+     Ok(Done::HdrScopes(report))=>{self.hdr_scopes=Some(report);self.status="Captura PQ10 analizada".into();self.request(ctx);}
      Ok(Done::Kinetic(id,s,axes))=>{self.kinetic_edit=Some((id,s,axes));self.status="Estilo tipográfico preparado".into();self.request(ctx);}
      Ok(Done::RotoSeed(s))=>{let t=ctx.load_texture("roto-source",egui::ColorImage::from_rgb([s.w,s.h],&s.rgb),Default::default());self.roto_seed=Some((s,t));self.roto_points.clear();self.roto_draft=None;self.roto_preview=None;self.roto_reviewed=false;self.status="Marca el contorno del sujeto".into();}
      Ok(Done::RotoDraft(d))=>{self.panel.issues=studio::studio_tools::mask_review(&d.masks);self.roto_at=0;self.roto_alpha=false;self.roto_reviewed=false;self.roto_preview=d.overlay(0,false).ok().map(|rgb|ctx.load_texture("roto-preview",egui::ColorImage::from_rgb([d.width,d.height],&rgb),Default::default()));self.status=format!("{} cuadros calculados · {} ms · revisa antes de aplicar",d.count,d.elapsed_ms);self.roto_draft=Some(d);}
@@ -367,7 +370,7 @@ impl Workspace {
  }
  fn update_layout(&mut self,ctx:&egui::Context,wide_layout:bool)->bool{
   self.poll(ctx);let old_style=self.kinetic_edit.as_ref().filter(|_|self.panel.desk.live).map(|k|k.1.clone());let busy=self.work.is_some();let mut back=false;
-  let mut depth=false;let mut captions=false;let mut compare=false;let mut create_title=None;let mut kinetic_pick=None;let mut title_matte=None;let mut roto_pick=None;let mut roto_run=false;let mut roto_apply=false;let mut ot=None;let mut pick_seed=None;let mut follow=None;let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
+  let mut hdr_request=false;let mut depth=false;let mut captions=false;let mut compare=false;let mut create_title=None;let mut kinetic_pick=None;let mut title_matte=None;let mut roto_pick=None;let mut roto_run=false;let mut roto_apply=false;let mut ot=None;let mut pick_seed=None;let mut follow=None;let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
   egui::TopBottomPanel::top("v2-header").show(ctx,|ui|ui.horizontal(|ui|{
    ui.label(RichText::new("douno").small());ui.heading("BY MAUCHRYS");ui.separator();ui.label(RichText::new("SEQUENCE STUDIO").color(crate::desktop_ui::accent()));
    if ui.add_enabled(!busy,egui::Button::new("Volver al proyecto")).clicked(){back=true;}
@@ -471,11 +474,15 @@ impl Workspace {
   }}; }
   macro_rules! inspector_body { ($u:ident) => {{ let ui=&mut *$u;egui::ScrollArea::vertical().show(ui,|ui|{
    shell::jump(ui,jump,shell::Destination::Inspector);components::heading(ui,"Inspector");
+   let contextual=crate::desktop_ui::enabled();
+   if contextual{ui.add_enabled_ui(!busy&&self.drag.is_none()&&self.graphic_gesture.is_none(),|ui|crate::desktop_contextual::tabs(ui,&mut self.inspector_tab));}
+   let tab=if contextual{self.inspector_tab}else{crate::desktop_contextual::Section::All};
    if let (Some(v),Some(id))=(&self.view,&self.selection){
     if let Some(item)=v.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|&i.id==id){
      ui.small(id);ui.label(format!("Origen: {}–{} muestras",item.source_range.start.ticks,item.source_range.end_exclusive.ticks));
      ui.label(format!("Timeline: {}–{}",item.timeline.start.ticks,item.timeline.end_exclusive.ticks));
      ui.add_enabled_ui(!busy,|ui|{
+      if tab.shows(crate::desktop_contextual::Section::Edit){
       egui::ComboBox::from_id_salt("v2-dest").selected_text(&self.destination).show_ui(ui,|ui|{
        for t in &v.document.sequence.tracks{if t.role==Role::Video{ui.selectable_value(&mut self.destination,t.id.clone(),&t.id);}}
       });
@@ -485,7 +492,8 @@ impl Workspace {
       if ui.add_enabled(!item.locked,egui::Button::new("Recortar grupo A/V")).clicked(){action=Some(Action::Edit{ops:vec![Edit::TrimVideo{id:id.clone(),start_frame:self.start,end_frame:self.end}]});}
       ui.separator();
       if let Source::Media(asset)=&item.source{if let Some(a)=self.tools.place(ui,v,asset,item.source_range.start.ticks,item.timeline.end_exclusive.ticks-item.timeline.start.ticks,&self.destination,self.frame as i64){action=Some(a);}}
-      ui.collapsing("Orden de capas y diálogo",|ui|{
+      }
+      crate::desktop_contextual::group(ui,tab,crate::desktop_contextual::Section::Edit,"Orden de capas y diálogo",|ui|{
        let videos:Vec<_>=v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).collect();
        if let Some(pos)=videos.iter().position(|t|t.items.iter().any(|i|i.id==*id)){
         ui.label(format!("Pista {} · mueve toda la capa",videos[pos].id));
@@ -506,7 +514,7 @@ impl Workspace {
         }
        }
       });
-      ui.collapsing("Efectos en cadena · SDR",|ui|{
+      crate::desktop_contextual::group(ui,tab,crate::desktop_contextual::Section::Color,"Efectos en cadena · SDR",|ui|{
        use studio::editorial::{LookStep,append_step};
        if let Some(fx)=v.document.effects.get(&format!("color:{id}")){
         if let Ok(op)=serde_json::from_value::<Edit>(fx.parameters.clone()){
@@ -528,7 +536,7 @@ impl Workspace {
         }
        });
       });
-      ui.collapsing("Seguir un detalle con luz",|ui|{
+      crate::desktop_contextual::group(ui,tab,crate::desktop_contextual::Section::Color,"Seguir un detalle con luz",|ui|{
        ui.small("Coloca el cursor en la toma y abre la fuente. Pulsa un detalle con textura para seguirlo en ambas direcciones. Hasta 120 cuadros.");
        let at=self.frame as i64-item.timeline.start.ticks;
        let n=item.timeline.end_exclusive.ticks-item.timeline.start.ticks;
@@ -556,7 +564,7 @@ impl Workspace {
         }
        }
       });
-      ui.collapsing("Tipografía y gráficos",|ui|{
+      crate::desktop_contextual::group(ui,tab,crate::desktop_contextual::Section::Graphics,"Tipografía y gráficos",|ui|{
        ui.label("Crear título en el cursor");ui.text_edit_singleline(&mut self.new_title);ui.add(egui::DragValue::new(&mut self.new_title_frames).range(3..=600).suffix(" cuadros"));
        let at=(self.frame as i64).max(item.timeline.start.ticks);let n=self.new_title_frames.min(item.timeline.end_exclusive.ticks-at);
        if ui.add_enabled(!item.locked&&n>=3&&!self.new_title.trim().is_empty(),egui::Button::new("Crear título")).clicked(){create_title=Some((id.clone(),self.new_title.clone(),at,n));}
@@ -615,7 +623,7 @@ impl Workspace {
         if let Some((owner,text,template))=&mut self.title_edit{if owner==&title.id{ui.text_edit_singleline(text);egui::ComboBox::from_id_salt(("title-motion",title.id.as_str())).selected_text(template.as_str()).show_ui(ui,|ui|{for (value,label) in [("rise","Subir"),("slide","Deslizar"),("center","Centrado")]{ui.selectable_value(template,value.into(),label);}});if ui.add_enabled(!title.locked,egui::Button::new("Guardar título")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SetTitleText{id:title.id.clone(),text:text.clone(),template:template.clone()}]});}}}
        }}}}
       });
-      ui.collapsing("Rotoscopia · aislar sujeto",|ui|{
+      crate::desktop_contextual::group(ui,tab,crate::desktop_contextual::Section::Mask,"Rotoscopia · aislar sujeto",|ui|{
        let at=self.frame as i64-item.timeline.start.ticks;let n=item.timeline.end_exclusive.ticks-item.timeline.start.ticks;
        ui.small("1. Coloca el cursor en una imagen clara del sujeto. Selecciona hasta 120 cuadros para el seguimiento.");
        if ui.add_enabled(!item.locked&&(0..n).contains(&at),egui::Button::new("Marcar sujeto")).clicked(){self.roto_first=if n<=120{0}else{at as u64};self.roto_end=if n<=120{n as u64}else{at as u64+1};roto_pick=Some((id.clone(),at as usize));}
@@ -649,7 +657,7 @@ impl Workspace {
         ui.separator();ui.label("Texto y gráficos");ui.small("Conserva el vídeo completo; usa la máscara solo en el intervalo del título. Fuera del intervalo queda normal.");for title in v.document.sequence.tracks.iter().filter(|t|t.role==Role::Graphics).flat_map(|t|&t.items){if let Source::Composition(comp)=&title.source{if let Some(comp)=v.document.sequence.compositions.get(comp){if comp.owner==*id{ui.label(&comp.text);ui.horizontal_wrapped(|ui|{if ui.add_enabled(self.roto_reviewed&&!title.locked,egui::Button::new("Detrás del sujeto")).clicked(){title_matte=Some((title.id.clone(),false));}if ui.add_enabled(self.roto_reviewed&&!title.locked,egui::Button::new("Dentro del sujeto")).clicked(){title_matte=Some((title.id.clone(),true));}});if title.effects.iter().any(|e|e==&format!("graphic-matte:{}",title.id))&&ui.button("Quitar máscara del texto").clicked(){action=Some(Action::Edit{ops:vec![Edit::RemoveGraphicMatte{id:title.id.clone()}]});}}}}}
        }}
       });
-      ui.collapsing("Movimiento y exposición",|ui|{
+      crate::desktop_contextual::group(ui,tab,crate::desktop_contextual::Section::Motion,"Movimiento y exposición",|ui|{
        ui.horizontal_wrapped(|ui|{
         if ui.button("Acercar 15 %").clicked(){self.motion.zoom_ppm=1_150_000;}
         if ui.button("Centrar").clicked(){self.motion.x_ppm=0;self.motion.y_ppm=0;}
@@ -674,6 +682,7 @@ impl Workspace {
         if ui.add_enabled(!item.locked,egui::Button::new("Aplicar al clip")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SetMotion{id:id.clone(),source_sha256:source.clone(),motion:self.motion.clone()}]});}
        }
       });
+      if tab.shows(crate::desktop_contextual::Section::Edit){
       let at=self.frame as i64;
       let (a,b)=(item.timeline.start.ticks,item.timeline.end_exclusive.ticks);
       ui.label("Recortar en el cursor");
@@ -697,12 +706,13 @@ impl Workspace {
       if ui.add_enabled(!item.locked,egui::Button::new("Mover y ajustar vecinos · Slide")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SlideVideo{id:id.clone(),delta_frames:self.delta}]});}
       let right=v.document.sequence.tracks.iter().find(|t|t.role==Role::Video&&t.items.iter().any(|i|i.id==*id)).and_then(|t|t.items.iter().find(|i|i.timeline.start.ticks==item.timeline.end_exclusive.ticks));
       if ui.add_enabled(!item.locked&&right.is_some_and(|i|!i.locked),egui::Button::new("Mover corte compartido · Roll")).clicked(){if let Some(right)=right{action=Some(Action::Edit{ops:vec![Edit::RollVideo{left:id.clone(),right:right.id.clone(),delta_frames:self.delta}]});}}
+      }
       if ui.button(if item.locked{"Desbloquear grupo"}else{"Bloquear grupo"}).clicked(){action=Some(Action::Edit{ops:vec![Edit::SetLocked{id:id.clone(),locked:!item.locked}]});}
      });
     }
    }else{ui.label("Selecciona un clip de video.");}
    if !wide_layout{ui.separator();shell::jump(ui,jump,shell::Destination::Audio);mix_action=self.mixer(ui,busy);
-    if crate::desktop_ui::enabled(){ui.collapsing("Scopes SDR",|ui|{let ready=!busy&&!self.waiting&&self.graphic_gesture.is_none()&&self.drag.is_none()&&self.panel.desk.playing.is_none();self.scopes.show(ui,self.scope_epoch,self.shown,self.frame,&self.texture_rgb,self.texture_dims,ready);});}
+    if crate::desktop_ui::enabled(){ui.collapsing("Scopes SDR",|ui|{let ready=!busy&&!self.waiting&&self.graphic_gesture.is_none()&&self.drag.is_none()&&self.panel.desk.playing.is_none();self.scopes.show(ui,self.scope_epoch,self.shown,self.frame,&self.texture_rgb,self.texture_dims,ready);});ui.collapsing("Instrumentos HDR",|ui|{let revision=self.view.as_ref().map(|v|(v.status.revision,v.status.document_sha256.as_str()));let ready=!busy&&!self.waiting&&self.drag.is_none()&&self.graphic_gesture.is_none()&&self.panel.desk.playing.is_none()&&self.opened.is_some()&&revision.is_some();hdr_request|=crate::desktop_instruments::show_hdr(ui,self.hdr_scopes.as_ref(),revision,self.frame,ready);});}
    }
    ui.separator();ui.label("Mover: arrastra un clip a otra pista o posición. Recortar: usa inicio/fin. Los cambios son transacciones y se rechazan si se solapan o rompen un grupo.");
   });
@@ -930,7 +940,7 @@ impl Workspace {
       mix_action=self.mixer(ui,busy);
       ui.separator();
       if self.view.is_some(){ui.add_enabled_ui(!busy,|ui|{ui.collapsing("Respuesta del visor",|ui|{self.panel.performance(ui);self.ui_samples.show(ui);});});}
-      ui.collapsing("Scopes SDR",|ui|{let ready=!busy&&!self.waiting&&self.graphic_gesture.is_none()&&self.drag.is_none()&&self.panel.desk.playing.is_none();self.scopes.show(ui,self.scope_epoch,self.shown,self.frame,&self.texture_rgb,self.texture_dims,ready);});
+      ui.collapsing("Scopes SDR",|ui|{let ready=!busy&&!self.waiting&&self.graphic_gesture.is_none()&&self.drag.is_none()&&self.panel.desk.playing.is_none();self.scopes.show(ui,self.scope_epoch,self.shown,self.frame,&self.texture_rgb,self.texture_dims,ready);});ui.collapsing("Instrumentos HDR",|ui|{let revision=self.view.as_ref().map(|v|(v.status.revision,v.status.document_sha256.as_str()));let ready=!busy&&!self.waiting&&self.drag.is_none()&&self.graphic_gesture.is_none()&&self.panel.desk.playing.is_none()&&self.opened.is_some()&&revision.is_some();hdr_request|=crate::desktop_instruments::show_hdr(ui,self.hdr_scopes.as_ref(),revision,self.frame,ready);});
      });
     });
     egui::CentralPanel::default().show_inside(root,|ui|{
@@ -986,6 +996,8 @@ impl Workspace {
       studio::assistant_edit::audition(&j,&cache,&mix,a,b,&r)?;Ok(Done::Heard)
      }else{Ok(Done::Peaks(a as i64,studio::assistant_edit::levels(&j,&cache,&mix,a,b,&r)?))});
     }
+   }else if hdr_request{
+    if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){let rev=v.status.revision;let hash=v.status.document_sha256.clone();let frame=self.frame;self.task(ctx,move|r|Ok(Done::HdrScopes(crate::desktop_instruments::capture_hdr(j,rev,hash,frame,&r)?)));}
    }else if depth{
     if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){
      let pair=self.panel.pair;let rev=v.status.revision;

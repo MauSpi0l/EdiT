@@ -159,3 +159,75 @@ mod tests {
         }
     }
 }
+
+// Explicit high-depth reference capture. Not the SDR proof, nor a resident
+// swapchain readback: the packed output is the existing HDR compositor route.
+const HDR_COLS:usize=64;
+const HDR_ROWS:usize=64;
+pub struct HdrReport{pub revision:u64,pub digest:String,pub frame:u64,pub samples:usize,pub dims:[usize;2],pub max:f64,pub mean:f64,pub channel_max:[f64;3],pub above_100:usize,pub above_400:usize,pub above_1000:usize,grid:Vec<u16>,hist:[u32;HDR_ROWS]}
+fn hdr_row(n:f64)->usize{((n.max(0.).ln_1p()/10000f64.ln_1p())*(HDR_ROWS-1)as f64).round().clamp(0.,(HDR_ROWS-1)as f64)as usize}
+fn hdr_report(revision:u64,digest:String,frame:u64,dims:[usize;2],bytes:&[u8])->douno_studio::Result<HdrReport>{
+ let [w,h]=dims;if w==0||h==0||w.checked_mul(h).and_then(|n|n.checked_mul(4))!=Some(bytes.len()){return Err("Invalid PQ10 instrument frame".into())}
+ let lut:[f64;1024]=std::array::from_fn(|i|douno_linear_render::hdr::pq_decode(i as f64/1023.));
+ let mut r=HdrReport{revision,digest,frame,samples:0,dims,max:0.,mean:0.,channel_max:[0.;3],above_100:0,above_400:0,above_1000:0,grid:vec![0;HDR_COLS*HDR_ROWS],hist:[0;HDR_ROWS]};
+ let sx=w.div_ceil(MAX_W);let sy=h.div_ceil(MAX_H);
+ for y in (0..h).step_by(sy){for x in (0..w).step_by(sx){
+  let k=(y*w+x)*4;let p=u32::from_le_bytes(bytes[k..k+4].try_into()?);
+  if p>>30!=3{return Err("Invalid PQ10 alpha tag".into())}
+  let rgb:[f64;3]=std::array::from_fn(|c|lut[((p>>(10*c))&1023)as usize]);
+  for (dst,v) in r.channel_max.iter_mut().zip(rgb){*dst=dst.max(v);}
+  let l=0.2627*rgb[0]+0.6780*rgb[1]+0.0593*rgb[2];
+  r.max=r.max.max(l);r.mean+=l;r.samples+=1;
+  r.above_100+=usize::from(l>100.);r.above_400+=usize::from(l>400.);r.above_1000+=usize::from(l>1000.);
+  let row=hdr_row(l);let col=(x*HDR_COLS/w).min(HDR_COLS-1);r.grid[row*HDR_COLS+col]+=1;r.hist[row]+=1;
+ }}
+ r.mean/=r.samples as f64;Ok(r)
+}
+pub fn capture_hdr(journal:std::path::PathBuf,revision:u64,digest:String,frame:u64,runner:&douno_studio::Runner)->douno_studio::Result<HdrReport>{
+ let worker=douno_studio::preview::Session::new();
+ worker.request_sequence(journal,revision,digest.clone(),frame,douno_studio::preview::Mode::HdrPq10);
+ let started=Instant::now();
+ loop{
+  if let Err(e)=runner.check(){worker.clear();return Err(e)}
+  if started.elapsed()>Duration::from_secs(120){worker.clear();return Err("HDR scope capture timed out".into())}
+  if let Some(result)=worker.take(){let f=result?;
+   if f.frame!=frame||f.mode!=douno_studio::preview::Mode::HdrPq10{return Err("HDR scope frame mismatch".into())}
+   let report=hdr_report(revision,digest,frame,[f.width,f.height],&f.rgb);worker.clear();return report
+  }
+  std::thread::sleep(Duration::from_millis(15));
+ }
+}
+pub fn show_hdr(ui:&mut Ui,report:Option<&HdrReport>,revision:Option<(u64,&str)>,frame:u64,ready:bool)->bool{
+ ui.small("PQ10 Rec.2020 · captura del compositor HDR de referencia, después del mapeo de entrega. No lectura de pantalla ni superficie residente.");
+ let request=crate::desktop_components::action(ui,ready,"Analizar cuadro HDR (PQ10)",true).clicked();
+ if let Some(r)=report{
+  let fresh=revision==Some((r.revision,r.digest.as_str()))&&frame==r.frame;
+  ui.label(format!("Rev {} · cuadro {} · {}×{} · {} muestras{}",r.revision,r.frame,r.dims[0],r.dims[1],r.samples,if fresh{""}else{" · captura anterior"}));
+  ui.label(format!("Y luminancia · máximo {:.1} / promedio {:.1} nits",r.max,r.mean));
+  ui.small(format!("RGB máximo {:.1} / {:.1} / {:.1} nits",r.channel_max[0],r.channel_max[1],r.channel_max[2]));
+  ui.small(format!("Muestras >100 / >400 / >1000 nits: {} / {} / {}",r.above_100,r.above_400,r.above_1000));
+  let width=ui.available_width().clamp(48.,460.);
+  let (rect,_)=ui.allocate_exact_size(egui::vec2(width,135.),egui::Sense::hover());
+  let p=ui.painter();p.rect_filled(rect,3.,Color32::from_rgb(9,11,15));
+  let inner=rect.shrink2(egui::vec2(4.,4.));let step_x=inner.width()/HDR_COLS as f32;let step_y=inner.height()/HDR_ROWS as f32;
+  let peak=r.grid.iter().copied().max().unwrap_or(1).max(1)as f32;
+  for (i,&n) in r.grid.iter().enumerate(){if n==0{continue}let x=i%HDR_COLS;let y=i/HDR_COLS;
+   let pos=egui::pos2(inner.left()+x as f32*step_x,inner.bottom()-(y+1)as f32*step_y);
+   let strength=(n as f32/peak).sqrt();p.rect_filled(egui::Rect::from_min_size(pos,egui::vec2(step_x,step_y)),0.,Color32::from_rgb((40.*strength)as u8,(230.*strength)as u8,(145.*strength)as u8));
+  }
+  ui.small("Waveform Y · eje vertical log(1+nits), 0–10,000 nits; muestreo espacial acotado.");
+  let (rect,_)=ui.allocate_exact_size(egui::vec2(width,65.),egui::Sense::hover());let p=ui.painter();p.rect_filled(rect,3.,Color32::from_rgb(9,11,15));
+  let peak=r.hist.iter().copied().max().unwrap_or(1).max(1)as f32;let dx=rect.width()/HDR_ROWS as f32;
+  for(i,&v)in r.hist.iter().enumerate(){let height=rect.height()*v as f32/peak;p.rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left()+i as f32*dx,rect.bottom()-height),egui::vec2(dx,height)),0.,Color32::from_rgb(242,177,52));}
+  ui.small("Histograma de luminancia · eje horizontal log(1+nits). No calibración física.");
+ }else{ui.small("Sin captura HDR. El análisis se realiza solo bajo demanda, con el montaje detenido.");}
+ request
+}
+#[test]fn desktop_sequence_hdr_instruments_decode_actual_pq10(){
+ let code=(douno_linear_render::hdr::pq_encode(100.)*1023.).round()as u32;
+ let word=(3u32<<30)|code|(code<<10)|(code<<20);let bytes=word.to_le_bytes().repeat(8);
+ let r=hdr_report(7,"digest".into(),19,[4,2],&bytes).unwrap();
+ let expected=douno_linear_render::hdr::pq_decode(code as f64/1023.);
+ assert!((r.mean-expected).abs()<1e-8);assert_eq!(r.samples,8);assert_eq!(r.hist.iter().sum::<u32>(),8);assert_eq!(r.grid.iter().map(|n|u32::from(*n)).sum::<u32>(),8);
+ assert!(hdr_report(0,String::new(),0,[1,1],&[0;4]).is_err());
+}
