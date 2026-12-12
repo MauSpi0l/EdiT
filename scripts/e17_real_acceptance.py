@@ -30,16 +30,16 @@ def run():
   for i,k in enumerate([k0,k1]):
    im=Image.open(d/f'im{i}.png').convert('RGB');assert im.size==(w,h);raw=im.resize((ww,hh),Image.Resampling.LANCZOS).tobytes();p=d/f'{i}.rgb';p.write_bytes(raw);sha=hashlib.sha256(raw).hexdigest();rasters[str(i)]=dict(path=p.name,sha256=sha);views.append(dict(frame=i,intrinsics=k,pose=dict(rotation=rot,translation=[baseline*i,0,0]),raster_sha256=sha))
   q=dict(width=ww,height=hh,source_sha256=provenance['im0.png'],calibration_provenance='calibrated_external',views=views,reference_frame=0,roi=[2,2,ww-4,hh-4],radius=12,max_error_px=1.,stereo=dict(other_frame=1,min_disparity=1,max_disparity=96,step=12,max_relative_jump=.12))
-  p=d/'req.json';p.write_text(json.dumps(dict(request=q,rasters=rasters)));o=d/'out.json';subprocess.run([str(exe),'nodal-auto-spatial',str(p),str(o)],check=True);r=json.loads(o.read_text())['report'];a=r['dense'];errors=[];eligible=0;all_gt=0
+  p=d/'req.json';p.write_text(json.dumps(dict(request=q,rasters=rasters)));o=d/'out.json';subprocess.run([str(exe),'nodal-auto-spatial',str(p),str(o)],check=True);r=json.loads(o.read_text())['report'];a=r['dense'];errors=[];eligible=0;all_gt=0;finite_gt=[]
   for j,y in enumerate(a['sample_y']):
    for i,x in enumerate(a['sample_x']):
     v=float(gt[min(h-1,int((y+.5)/sy)),min(w-1,int((x+.5)/sx))])*sx
     if not math.isfinite(v):continue
-    all_gt+=1
+    all_gt+=1;finite_gt.append(v)
     if not 1<=v<=96:continue
     eligible+=1;z=a['depth_samples'][j*len(a['sample_x'])+i]
     if z is not None:errors.append(abs(k0['fx']*baseline/z-(k1['cx']-k0['cx'])-v))
-  assert eligible>0
-  result=dict(scope='Middlebury Shopvac-perfect, downscaled to <=360, sampled integer disparities; observed download hashes, not official leaderboard',source=BASE,sha256_observed=provenance,eligible=eligible,all_gt=all_gt,accepted_with_gt=len(errors),coverage=len(errors)/eligible,mae_px=float(np.mean(errors)) if errors else None,bad2_fraction=float(np.mean(np.array(errors)>2)) if errors else None,patch_tests=a['patch_tests'],elapsed_us=r['elapsed_us'],promotion=False)
+  result=dict(scope='Middlebury Shopvac-perfect, downscaled to <=360, sampled integer disparities; observed download hashes, not official leaderboard',source=BASE,sha256_observed=provenance,eligible=eligible,all_gt=all_gt,accepted_with_gt=len(errors),coverage=len(errors)/eligible if eligible else None,finite_gt_min=min(finite_gt) if finite_gt else None,finite_gt_max=max(finite_gt) if finite_gt else None,gt_below_search=sum(v<1 for v in finite_gt),gt_above_search=sum(v>96 for v in finite_gt),search_range=[1,96],mae_px=float(np.mean(errors)) if errors else None,bad2_fraction=float(np.mean(np.array(errors)>2)) if errors else None,patch_tests=a['patch_tests'],elapsed_us=r['elapsed_us'],promotion=False)
   P('e17-real-receipt.json').write_text(json.dumps(result,indent=2,allow_nan=False));print(json.dumps(result))
+  assert eligible>0, 'No eligible ground truth; see receipt (gate unchanged)'
 if __name__=='__main__':run()
