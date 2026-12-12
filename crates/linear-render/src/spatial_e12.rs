@@ -111,7 +111,7 @@ pub fn run(mut q:Request,mut packed:impl Read)->Result<Report,String>{
             let mut z=std::array::from_fn(|k|left[k]*(1.-t)+right[k]*t);
             for k in 0..2{z[k]+=o[k]-la[k]*(1.-t)-rb[k]*t;}
             if !valid(z){continue}
-            let others:Vec<_>=frames[i].items.iter().filter(|v|v.stable_id!=link.stable_id).filter_map(|v|v.observed).collect();
+            let others:Vec<_>=frames[i].items.iter().filter(|v|v.stable_id!=link.stable_id&&v.detection_index.is_some_and(|j|q.tracking.frames[i].detections[j].confidence>=0.5)).filter_map(|v|v.observed).collect();
             let covered=coverage(z,&others);
             if let Some(old)=frames[i].items.iter_mut().find(|x|x.stable_id==link.stable_id){
                 if old.observed.is_some(){continue}
@@ -160,4 +160,21 @@ mod tests{
     #[test]fn recovered_gap_is_review_only(){let(q,b)=fixture();let r=run(q,&b[..]).unwrap();assert_eq!(r.identity.links.len(),1);let v=&r.frames[17].items[0];assert_eq!(v.state,"bracketed_gap");assert!(v.observed.is_none());assert_eq!(v.mask_action,"withhold");}
     #[test]fn raster_mismatch_and_cut(){let(q,mut b)=fixture();b[0]=0;assert!(run(q,&b[..]).is_err());let(mut q,b)=fixture();q.tracking.frames[12].cut=true;assert!(run(q,&b[..]).unwrap().identity.links.is_empty());}
     #[test]fn textureless_change_abstains(){let(mut q,mut b)=fixture();let start=12*16*16*3;b[start..start+16*16*3].fill(43);q.raster_sha256[12]=sha(&b[start..start+16*16*3]);let r=run(q,&b[..]).unwrap();assert_eq!(r.camera[12].state,"unresolved");assert!(r.identity.links.is_empty());}
+
+    #[test]fn textured_background_translation(){
+        let(w,h)=(64usize,64usize);let mut a=vec![0u8;w*h*3];let mut rng=193u32;
+        for p in a.chunks_exact_mut(3){rng=rng.wrapping_mul(1664525).wrapping_add(1013904223);p.fill((rng>>24)as u8);}
+        let mut b=vec![0u8;a.len()];
+        for y in 1..h{for x in 2..w{let dst=(y*w+x)*3;let src=((y-1)*w+x-2)*3;b[dst..dst+3].copy_from_slice(&a[src..src+3]);}}
+        let f=|frame|mot::Frame{frame,detections:vec![],camera_shift:None,cut:false,flow_supported:false};
+        let c=camera(&a,&b,&f(0),&f(1),w,h).unwrap();
+        assert_eq!(c.state,"background_translation_candidate");assert_eq!(c.shift,Some([2./w as f64,1./h as f64]));
+    }
+    #[test]fn partial_extent_keeps_measured_visible_box(){
+        let visible=[0.2,0.2,0.1,0.2];let full=[0.2,0.2,0.2,0.2];
+        let o=mot::Observation{id:1,class_id:0,bbox:Some(visible),prediction:None,detection_index:Some(0),state:"partial_observed",confidence:Some(0.9),appearance_updated:false,extent_estimate:Some(full),visible_fraction:Some(0.5),occlusion_direction:Some("right")};
+        let item=classify(&o,1,&[[0.3,0.2,0.1,0.2]]);
+        assert_eq!(item.observed,Some(visible));assert_eq!(item.extent,Some(full));assert_eq!(item.mask_action,"validate_visible_mask_only");
+        assert!((item.covered_fraction.unwrap()-0.5).abs()<1e-10);
+    }
 }
