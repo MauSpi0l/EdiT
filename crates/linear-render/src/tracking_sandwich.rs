@@ -155,6 +155,34 @@ fn anchored(q:&m::Request,base:&[Row])->Profile{
  audit.ms=elapsed(start);Profile{frames:rows,audit}
 }
 pub fn run_t08_anchored(q:&m::Request)->Result<Profile,String>{let(base,ms)=baseline_policy(q,m::Policy::Cooperate)?;let mut p=anchored(q,&base);p.audit.ms+=ms;verify(q,&p)?;Ok(p)}
+
+/// Reuse the online pass, retaining predictions and partial visibility metadata.
+pub(crate) fn restore_anchored(q: &m::Request, report: &mut m::Report) -> Result<(), String> {
+    let rows: Vec<Row> = report.frames.iter().map(|frame| Row {
+        frame: frame.frame,
+        observations: frame.observations.iter().filter_map(|o| Some(Obs {
+            id: o.id, class_id: o.class_id, bbox: o.bbox?, confidence: o.confidence,
+            detection_index: o.detection_index, state: o.state, evidence: "detector",
+        })).collect(),
+    }).collect();
+    let profile = anchored(q, &rows);
+    verify(q, &profile)?;
+    for (frame, row) in report.frames.iter_mut().zip(profile.frames) {
+        for obs in row.observations.iter().filter(|o| o.state == "anchored_measurement") {
+            let slot = frame.observations.iter_mut().find(|o| o.id == obs.id)
+                .ok_or("missing online track for anchored measurement")?;
+            if slot.bbox.is_some() || slot.detection_index.is_some() {
+                return Err("anchored measurement would replace a detector observation".into());
+            }
+            slot.bbox = Some(obs.bbox);
+            slot.detection_index = obs.detection_index;
+            slot.confidence = obs.confidence;
+            slot.state = obs.state;
+        }
+    }
+    report.scope = "T08 online association with offline recovery of measured detections only";
+    Ok(())
+}
 /// Recover only an isolated hole with matching measured identities on both
 /// sides in the two independently run policies. Never rewrite existing IDs.
 fn consensus_holes(q:&m::Request,primary:&Profile,reference:&Profile)->Profile{
