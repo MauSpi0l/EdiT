@@ -171,6 +171,31 @@ pub fn audition(
     .map_err(|_| err("Verifica la salida de audio y el reproductor FFplay de la instalación"))?;
     Ok(())
 }
+/// Native audition of the same revision-bound float32 mix as the export path.
+/// Reuses the existing cache, and streams the verified raw file through CPAL.
+#[cfg(feature="native-audio")]
+pub fn audition_native(
+    j:&Path,cache:&Path,mix:&sequence_audio::Mix,a:u64,b:u64,r:&Runner,
+    meter:Arc<crate::audio_meter::Meter>,
+)->Result<()> {
+    let result=(||->Result<()>{
+        let v=commands::view(j)?;
+        let (first,count)=editorial::audio_range(&v.document,a,b)?;
+        if count>30*48000{return Err(err("Escucha hasta 30 segundos por selección"))}
+        let tmp=Temp::new(&env::temp_dir())?;
+        let raw=tmp.0.join("review.raw");
+        let mut timeline=crate::audio_graph::MeterTimeline::default();
+        let report=sequence_audio::render_cached_metered(j,&raw,cache,first,count,mix,r,2048,&cache.with_extension("mix-blocks"),256,Some(&mut timeline))?;
+        if report["mix"]["output_sha256"].as_str()!=Some(hash(&raw)?.as_str()){return Err(err("Cambió la mezcla"))}
+        let names=|key:&str|report["mix"][key].as_array().into_iter().flatten().map(|m|m["id"].as_str().unwrap_or("").to_owned()).collect::<Vec<_>>();
+        let tracks=names("track_meters").into_iter().map(|id|report["track_map"].as_array().and_then(|a|a.iter().find(|x|x["graph_id"].as_str()==Some(id.as_str()))).and_then(|x|x["journal_track"].as_str()).map(str::to_owned).unwrap_or(id)).collect();
+        meter.prepare(crate::audio_meter::Prepared{timeline,tracks,buses:names("bus_meters")});
+        crate::playback::audition_raw(&raw,count,r,meter.clone())?;
+        meter.analyzing();meter.set_advanced(crate::audio_loudness::measure_raw_excerpt(&raw,count,r)?);Ok(())
+    })();
+    meter.finish();
+    result
+}
 pub fn protected(cues: &[Cue], shift: i64, a: i64, b: i64) -> bool {
     cues.iter()
         .any(|c| c.start.saturating_add(shift) < b && c.end.saturating_add(shift) > a)
