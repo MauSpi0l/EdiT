@@ -859,3 +859,23 @@ fn e40_assembly_matches_manual_otio_and_linked_samples() {
     let v=commands::view(&f.journal()).unwrap();
     assert_eq!(editorial_trials::compare(&v,&reference,&new).unwrap()["match"],true);
 }
+
+#[test]
+#[ignore = "requires real media fixtures and FFmpeg; executed by editorial CI"]
+fn q083_resident_ce2_warm_cold_parity(){
+ use douno_studio::preview::{Session,Mode,Frame};
+ use std::time::{Duration,Instant};
+ fn ready(s:&Session)->Frame{let deadline=Instant::now()+Duration::from_secs(90);loop{if let Some(r)=s.take(){return r.unwrap()}assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}}
+ let f=Fixture::new_mode(true);let rev=f.status();let warm=Session::new();
+ warm.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);let base=ready(&warm);let mut changed=false;
+ for ev in [0.25f32,0.75,-0.25,0.]{
+  let program=douno_linear_render::scene_program::SceneProgram{primaries:douno_color::authority::scene::primary::PrimaryStack{controls:vec![douno_color::authority::scene::primary::Control{influence:douno_color::authority::scene::primary::Influence::All,strength:1.,operations:vec![douno_color::authority::scene::primary::Primary::Exposure{ev}]}]},..Default::default()};
+  let edit=Edit::SetSceneProgram{program:Some(serde_json::to_value(program).unwrap())};
+  warm.request_scene_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,edit.clone(),Mode::Fast,false).unwrap();let w=ready(&warm);
+  let cold=Session::new();cold.request_scene_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,edit,Mode::Fast,false).unwrap();let c=ready(&cold);
+  assert_eq!(w.rgb,c.rgb,"warm/cold CE2 EV {ev}");assert_eq!(w.decoder_opens,base.decoder_opens,"resident color edit must not reopen decoder");changed|=w.rgb!=base.rgb;
+  println!("Q083_CE2 {}",serde_json::json!({"ev":ev,"warm_ms":w.queue_to_ready_ms,"cold_ms":c.queue_to_ready_ms,"decoder_opens":w.decoder_opens,"warm_peak_bytes":w.estimated_engine_peak_bytes,"cold_peak_bytes":c.estimated_engine_peak_bytes}));
+ }
+ assert!(changed);assert_eq!(f.status().document_sha256,rev.document_sha256);
+ warm.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);assert_eq!(ready(&warm).rgb,base.rgb,"discard must restore original");
+}

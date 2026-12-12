@@ -297,5 +297,20 @@ static int resident_self_test(bool hardware=false){
  ctx->Flush();auto scopeDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
  while(!gpu.sample_scope(0,25,0,sampled,compact,scopeTiming)){require(std::chrono::steady_clock::now()<scopeDeadline,"WARP scope timeout");Sleep(1);}
  require(sampled==25&&scopeTiming[4]==0,"scope identity");for(UINT i=0;i<2304;i++)require(compact[i]==second[0],"scope packed PQ parity");UINT total=0;for(UINT i=2304;i<2560;i++)total+=compact[i];require(total==15,"all-pixel histogram conservation");float maximum=0;std::memcpy(&maximum,&compact[2560],4);double expectedMax=0;for(UINT word:second){double rgb[3];for(UINT c=0;c<3;c++){double p=std::pow(double((word>>(10*c))&1023)/1023.,32./2523.);rgb[c]=10000.*std::pow(std::max(0.,p-3424./4096.)/(2413./128.-2392./128.*p),16384./2610.);}expectedMax=std::max(expectedMax,.2627*rgb[0]+.6780*rgb[1]+.0593*rgb[2]);}require(std::abs(maximum-expectedMax)<=.002*std::max(1.,expectedMax),"all-pixel maximum parity");
+ // Nonuniform odd-size fixture across four reduction groups, one sparse highlight.
+ ResidentGpu sparse(dev.Get(),ctx.Get(),65,67,1);sparse.begin(0,31);
+ const float dark[]={.001f,.001f,.001f,1.f};const float bright[]={.09f,.09f,.09f,1.f};
+ sparse.begin_tile(0,0,64,67);sparse.solid(dark);sparse.end_tile();
+ sparse.begin_tile(64,0,1,66);sparse.solid(dark);sparse.end_tile();
+ sparse.begin_tile(64,66,1,1);sparse.solid(bright);sparse.end_tile();sparse.finish();
+ std::array<UINT,64*36+257> sparseWords{};std::array<uint64_t,5> sparseTiming{};uint64_t sparseId=0;
+ require(!sparse.sample_scope(0,31,0,sparseId,sparseWords,sparseTiming),"sparse first request");ctx->Flush();auto sparseDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+ while(!sparse.sample_scope(0,31,0,sparseId,sparseWords,sparseTiming)){require(std::chrono::steady_clock::now()<sparseDeadline,"sparse scope timeout");Sleep(1);}
+ D3D11_TEXTURE2D_DESC sd{};sparse.texture(0,31)->GetDesc(&sd);sd.Usage=D3D11_USAGE_STAGING;sd.BindFlags=0;sd.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+ ComPtr<ID3D11Texture2D> oracle;check(dev->CreateTexture2D(&sd,nullptr,&oracle),"sparse oracle");ctx->CopyResource(oracle.Get(),sparse.texture(0,31));check(ctx->Map(oracle.Get(),0,D3D11_MAP_READ,0,&m),"sparse readback");
+ auto pqY=[](UINT packed){double rgb[3];for(UINT c=0;c<3;c++){double p=std::pow(double((packed>>(10*c))&1023)/1023.,32./2523.);rgb[c]=10000.*std::pow(std::max(0.,p-3424./4096.)/(2413./128.-2392./128.*p),16384./2610.);}return .2627*rgb[0]+.6780*rgb[1]+.0593*rgb[2];};
+ std::array<UINT,256> expectedHist{};double sparseMax=0;for(UINT y=0;y<67;y++)for(UINT x=0;x<65;x++){UINT p;std::memcpy(&p,static_cast<unsigned char*>(m.pData)+y*m.RowPitch+x*4,4);double n=pqY(p);sparseMax=std::max(sparseMax,n);++expectedHist[std::min(255u,UINT(std::floor(std::log2(1+n)*256./std::log2(10001.))))];}ctx->Unmap(oracle.Get(),0);
+ float sparseGpuMax=0;std::memcpy(&sparseGpuMax,&sparseWords[2560],4);require(sparseId==31&&std::abs(sparseGpuMax-sparseMax)<=.002*std::max(1.,sparseMax),"sparse maximum parity");
+ for(UINT i=0;i<256;i++)require(expectedHist[i]==sparseWords[2304+i],"sparse all-pixel histogram parity");
  std::printf("{\"scope\":\"%s\",\"max_pq10_code_delta\":%u,\"resident_slots\":2,\"scope_samples\":2304,\"scope_compile_and_setup_us\":%llu,\"scope_issue_us\":%llu,\"scope_map_us\":%llu,\"scope_dispatch_gpu_ns\":%llu}\n",hardware?"D3D11 hardware offscreen only":"WARP software only",delta,(unsigned long long)scopeTiming[0],(unsigned long long)scopeTiming[1],(unsigned long long)scopeTiming[2],(unsigned long long)scopeTiming[3]);return 0;
 }
