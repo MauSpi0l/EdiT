@@ -1,0 +1,35 @@
+name: PR certification genealogy audit
+on:
+  push:
+    branches: ['audit/pr-certification-ledger']
+    paths: ['scripts/audit_pr_certifications.py','.github/workflows/pr-certification-audit.yml','docs/audit/**']
+  workflow_dispatch:
+    inputs:
+      candidate_pr:
+        description: Cumulative candidate PR number
+        type: string
+        default: '116'
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/audit_pr_certifications.py --self-test
+      - name: All PRs, exact head comparisons, workflow history and failure logs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_PR: ${{ inputs.candidate_pr || '116' }}
+        run: python3 scripts/audit_pr_certifications.py --repo "$GITHUB_REPOSITORY" --candidate-pr "$CANDIDATE_PR" --out audit-pr-results --logs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr-certification-ledger
+          path: audit-pr-results/
+          if-no-files-found: error
