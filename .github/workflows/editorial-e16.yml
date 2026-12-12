@@ -1,7 +1,7 @@
 name: E16 native typed nodal composition
 on:
   push:
-    branches: ['feature/editorial-e16*','feature/editorial-e17*','feature/editorial-e22*']
+    branches: ['feature/editorial-e16*','feature/editorial-e17*','feature/editorial-e22*','feature/editorial-e23*']
   pull_request:
     branches: [main]
     paths: ['crates/linear-render/src/nodal.rs','crates/linear-render/src/nodal/**','scripts/e16_incremental_acceptance.py','scripts/e16_professional.py','crates/studio-runtime/src/desktop_nodal.rs','crates/studio-runtime/src/sequence.rs','crates/studio-runtime/src/nodal_runtime.rs','scripts/e16_nodal_acceptance.py','.github/workflows/editorial-e16.yml']

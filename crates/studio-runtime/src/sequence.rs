@@ -25,6 +25,9 @@ fn prepare(journal: &Path, r: &Runner) -> Result<Prepared> {prepare_mode(journal
 fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>)->Result<Prepared>{prepare_mode_scene(journal,r,hdr,None)}
 fn prepare_mode_scene(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>,scene_override:Option<Option<linear::scene_program::SceneProgram>>)->Result<Prepared>{
     let (doc, original, status)=commands::render_snapshot(journal)?;
+    prepare_snapshot(doc,original,status,r,hdr,scene_override)
+}
+fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::Status,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>,scene_override:Option<Option<linear::scene_program::SceneProgram>>)->Result<Prepared>{
     let seq=&doc.sequence;
     seq.validate()?;
     let clock=timebase::Clock::new(seq.profile.fps)?;clock.check_duration(seq.frames.try_into()?)?;
@@ -277,6 +280,17 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
 pub(crate) fn prepare_preview(journal:&Path, revision:u64, document_hash:&str)->Result<(core::Project,Style,bool)>{
  let p=prepare(journal,&Runner::default())?;
  if p.status.revision!=revision||p.status.document_sha256!=document_hash{return Err(err("Journal changed; reload the timeline"))}
+ Ok((p.timeline,p.style,p.original.assume_sdr))
+}
+
+/// Render-only edit on a verified immutable revision. No journal writes or undo entries.
+pub(crate) fn prepare_graphic_draft(journal:&Path,revision:u64,document_hash:&str,edit:&commands::Edit)->Result<(core::Project,Style,bool)>{
+ let (mut doc,original,status)=commands::render_snapshot(journal)?;
+ if status.revision!=revision||status.document_sha256!=document_hash{return Err(err("Stale graphic draft; reload timeline"))}
+ let commands::Edit::SetTitleStyle{id,style}=edit else{return Err(err("Graphic draft requires one title style"))};
+ let unchanged=commands::title_style(&doc,id)?.as_ref().is_some_and(|old|serde_json::to_value(old).ok()==serde_json::to_value(style).ok());
+ if !unchanged{doc=commands::apply(&doc,std::slice::from_ref(edit))?;}
+ let p=prepare_snapshot(doc,original,status,&Runner::default(),None,None)?;
  Ok((p.timeline,p.style,p.original.assume_sdr))
 }
 
