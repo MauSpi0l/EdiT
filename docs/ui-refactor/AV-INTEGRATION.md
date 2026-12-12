@@ -15,3 +15,6 @@ Parent #129 f5f993684c6f3980dfe584f0f6feb0ce61f5d573. Keep upstream gates; do no
   Keep existing physical_evidence_r11.py for certification, not replaced by manual report. Self-test is digital only.
 ## Gates
 Exact-head CI and new test; use existing physical protocol 600s paired scope on/off, actual display/endpoint trace, driver, RAM/GPU counters; optical capture separate. EBU original cases 15–23 still 0/9; do not treat synthetic as official. Full native A/V, SDR A/V LUFS, track/bus long sessions, complete CE2 UI, GPU reduction of all-pixel histogram, drag/trim graphics and physical calibration remain backlog.
+
+## Independent digital check
+Exact native-session app.js helper was parsed and executed in a mock canvas/DOM through JavaScript: committed sample accepted; future/draft rejected; four selected mode draws; 49,152 byte raster; LUFS only visible at logical sample boundary 4800/9600. This is a helper test, not actual browser rendering, audio or hardware. Reproducible Node test added to CI.
