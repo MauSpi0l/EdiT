@@ -108,3 +108,15 @@ pub(crate) fn measure_raw_excerpt(path:&Path,count:u64,r:&Runner)->Result<Excerp
   let db=20.*p.peak.log10();assert!((target-0.4..=target+0.2).contains(&db),"{} Hz, {} deg: {}",freq,phase,db);
  }
 }
+
+/// Run against the nine original EBU recordings converted without gain, clipping,
+/// resampling or channel remix to raw stereo 48 kHz float32. No audio is played.
+#[test]
+#[ignore = "requires externally supplied EBU test set v5.0, cases 15–23"]
+fn audio_meter_ebu_official_corpus(){
+ let dir=PathBuf::from(env::var_os("EDIT_EBU_TP_DIR").expect("set EDIT_EBU_TP_DIR to the prepared official corpus"));
+ let runner=Runner::default();
+ for i in 15..=23{let path=dir.join(format!("{i}.f32le"));let len=fs::metadata(&path).expect("missing official fixture").len();assert_eq!(len%8,0);
+  let report=measure_raw_excerpt(&path,len/8,&runner).unwrap();let peak=report.estimated_true_peak_db.unwrap();let expected=if i<=18{-6.}else if i==19{3.}else{0.};
+  println!("EBU {i} sha256={} dBTP={peak:.5} expected={expected}",hash(&path).unwrap());assert!((expected-0.4..=expected+0.2).contains(&peak),"EBU case {i}: {peak}");}
+}

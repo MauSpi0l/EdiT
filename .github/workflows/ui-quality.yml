@@ -37,6 +37,10 @@ jobs:
         run: cargo +1.85.0 test --locked -p douno-studio --features desktop --bin douno-studio desktop_sequence_quality
       - name: Theme tests including reduced motion
         run: cargo +1.85.0 test --locked -p douno-studio --features desktop --bin douno-studio desktop_sequence_theme
+      - name: Native instruments and contextual inspector tests
+        run: cargo +1.85.0 test --locked -p douno-studio --features desktop --bin douno-studio desktop_sequence_
+      - name: True Peak synthetic and streamed analysis tests (both systems)
+        run: cargo +1.85.0 test --locked -p douno-studio --lib audio_meter_ebu_3341_synthetic_15_to_19
       - name: Native audio meter tests (Windows)
         if: runner.os == 'Windows'
         run: cargo +1.85.0 test --locked -p douno-studio --features desktop,native-audio --lib audio_meter

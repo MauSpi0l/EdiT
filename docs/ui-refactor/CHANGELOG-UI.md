@@ -37,3 +37,5 @@
 
 ## Q02.5d–Q03
 - FIR ITU, pruebas EBU sintéticas, scopes SDR adaptativos, captura de instrumentos PQ10 y categorías del inspector real. Candidato dependiente, sin certificación integral o física; ver notas.
+
+- Reutilización de texturas, scopes HDR parade/vector y gate oficial EBU explícito; CI adicional para instrumentos/inspector y FIR. Sin resultados físicos.
