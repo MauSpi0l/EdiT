@@ -131,3 +131,5 @@ pub mod incremental;
 pub mod mesh3d;
 
 pub mod reconstruction;
+
+pub mod automatic;
