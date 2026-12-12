@@ -43,6 +43,8 @@ pub fn panel(
     let linear = serial(nodes) && *output == nodes.len();
     let mut changed = false;
     let mut swap = None;
+    let mut bypass = None;
+    let has_room = nodes.len() < 32;
     let mut mix = None;
     ui.small("0 · Original. La intensidad inferior define el siguiente punto o mezcla.");
     for (i, node) in nodes.iter_mut().enumerate() {
@@ -72,15 +74,9 @@ pub fn panel(
                         {
                             swap = Some(i + 1)
                         }
-                        if ui
-                            .button("Omitir")
-                            .on_hover_text("Deshacer recupera la intensidad y sus puntos")
-                            .clicked()
-                        {
-                            grade.strength_ppm = 0;
-                            grade.strength_keys.clear();
-                            changed = true;
-                        }
+                        if ui.add_enabled(has_room,egui::Button::new("Omitir"))
+                            .on_hover_text("Conserva la animación en una mezcla. Usa Restaurar efecto para volver al 100 %.")
+                            .clicked(){bypass=Some(i);}
                         if ui
                             .add_enabled(
                                 grade.strength_keys.is_empty(),
@@ -126,6 +122,7 @@ pub fn panel(
                         i + 1,
                         *weight_ppm / 10000
                     ));
+                    if *weight_ppm==0 && ui.button("Restaurar efecto").clicked(){*weight_ppm=1000000;changed=true;}
                     if ui.button("Usar intensidad").clicked() {
                         *weight_ppm = percent * 10000;
                         changed = true;
@@ -142,6 +139,9 @@ pub fn panel(
     }
     if ui.button("Mezclar con original").clicked() {
         mix = Some(0)
+    }
+    if let Some(index) = bypass {
+        changed = insert_bypass(nodes, output, index);
     }
     if let Some(index) = swap {
         earlier(nodes, index);
@@ -228,6 +228,85 @@ fn e7_reorder_preserves_topology_and_updates_keys() {
         lut_cube: None
     }
     .compile(10)
+    .unwrap()
+    .valid());
+}
+
+// Insert a dry/wet mix immediately after a grade. Preserve keyframes and
+// remap every downstream reference including branches and the final output.
+fn insert_bypass(nodes: &mut Vec<GradeNode>, output: &mut usize, index: usize) -> bool {
+    if nodes.len() >= 32 {
+        return false;
+    }
+    let Some(GradeNode::Visual { input, .. }) = nodes.get(index) else {
+        return false;
+    };
+    let dry = *input;
+    let remap = |slot: &mut usize| {
+        if *slot > index {
+            *slot += 1;
+        }
+    };
+    for node in &mut nodes[index + 1..] {
+        match node {
+            GradeNode::Visual { input, .. } | GradeNode::Grade { input, .. } => remap(input),
+            GradeNode::Mix { a, b, .. } => {
+                remap(a);
+                remap(b);
+            }
+        }
+    }
+    remap(output);
+    nodes.insert(
+        index + 1,
+        GradeNode::Mix {
+            a: dry,
+            b: index + 1,
+            weight_ppm: 0,
+        },
+    );
+    true
+}
+#[test]
+fn e7_bypass_preserves_animation_and_both_branches() {
+    let mut grade = douno_linear_render::color_program::VisualGrade::default();
+    grade.strength_keys = vec![
+        KeyValue {
+            frame: 0,
+            value: 400000,
+        },
+        KeyValue {
+            frame: 3,
+            value: 900000,
+        },
+    ];
+    let original = GradeNode::Visual {
+        input: 0,
+        grade: Box::new(grade),
+    };
+    let mut nodes = vec![
+        original.clone(),
+        GradeNode::Visual {
+            input: 1,
+            grade: Default::default(),
+        },
+        GradeNode::Mix {
+            a: 1,
+            b: 2,
+            weight_ppm: 500000,
+        },
+    ];
+    let mut output = 3;
+    assert!(insert_bypass(&mut nodes, &mut output, 0));
+    assert_eq!(output, 4);
+    assert_eq!(nodes[0], original);
+    assert!(matches!(nodes[3], GradeNode::Mix { a: 2, b: 3, .. }));
+    assert!(Program::Sdr {
+        nodes,
+        output,
+        lut_cube: None
+    }
+    .compile(5)
     .unwrap()
     .valid());
 }
