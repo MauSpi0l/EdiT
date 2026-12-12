@@ -1,7 +1,7 @@
 name: CE2 competitive digital certification
 on:
   push:
-    branches: ['feature/ce2-competitive-certification']
+    branches: ['feature/ce2-competitive-certification','integration/editorial-e11-ce2']
   workflow_dispatch:
 permissions:
   contents: read

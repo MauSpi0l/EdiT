@@ -248,7 +248,7 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     let finalp=t.join("final.mp4");
     let info=verify(r,&finalp,p.frames,w,h)?;
     if hdr.is_some(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt2020"||v["color_space"]!="bt2020nc"||v["color_transfer"]!="smpte2084"||v["pix_fmt"]!="yuv420p10le"||v["color_range"]!="tv"{return Err(err(format!("HDR final tags invalid: {v}")))}}
-    if hdr.is_none(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt709"||v["color_space"]!="bt709"||v["color_transfer"]!="bt709"||v["color_range"]!="tv"{return Err(err("SDR final tags invalid"))}}
+    if hdr.is_none(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt709"||v["color_space"]!="bt709"||v["color_transfer"]!="bt709"||v["color_range"]!="tv"{return Err(err(format!("SDR final tags invalid: {v}")))}}
     let period=f64::from(clock.rate.den)/f64::from(clock.rate.num);let dur=p.frames as f64*period;
     let video=stream(&info,"video")?;let (rn,rd)=video["avg_frame_rate"].as_str().and_then(|s|s.split_once('/')).ok_or("Missing encoded frame rate")?;if core::Rational::new(rn.parse()?,rd.parse()?)?.reduced()!=clock.rate{return Err(err("Encoded rate differs from sequence"))}
     let vd=num(&video["duration"]).ok_or_else(||err("Missing video duration"))?;

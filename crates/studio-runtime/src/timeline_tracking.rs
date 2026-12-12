@@ -153,3 +153,4 @@ fn request_impl(j:&Path,item:&str,track:u64,report:&Path,out:&Path,r:&Runner,alp
  let request=commands::read_request(&req)?;save_new(out,&request)?;
  Ok(json!({"review_sha256":hash(&rb),"primary":id,"mode":mode,"applied":false,"native_review":receipt}))
  }
+pub mod guided;
