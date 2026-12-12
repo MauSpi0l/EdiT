@@ -46,30 +46,27 @@ pub(crate) fn measure_scaled(x:&[[f32;2]],gain:f64,r:&Runner)->Result<Meter>{
 }
 
 // Bounded offline pass after audition. Same K weighting and gating as measure().
-// True peak here is an unqualified 4x windowed-sinc estimate; not Annex 2 compliance.
+// Uses the Annex 2 reference coefficients; full EBU corpus compliance is not yet established.
 #[derive(Clone,Debug)]
 pub struct ExcerptSummary{
  pub integrated_lufs:Option<f64>,pub momentary_max_lufs:Option<f64>,
  pub short_term_max_lufs:Option<f64>,pub estimated_true_peak_db:Option<f64>
 }
-struct InterPeak{history:[[f64;2];32],pos:usize,coeff:[[f64;32];3],peak:f64}
+// ITU-R BS.1770-5 (11/2023), Annex 2, pp.18–19: published numerical
+// 48 coefficient, four-phase interpolator. Float64 needs no integer headroom shift.
+const TP_COEFF:[[f64;12];4]=[
+ [0.001708984375,0.010986328125,-0.0196533203125,0.033203125,-0.0594482421875,0.1373291015625,0.97216796875,-0.102294921875,0.047607421875,-0.026611328125,0.014892578125,-0.00830078125],
+ [-0.0291748046875,0.029296875,-0.0517578125,0.089111328125,-0.16650390625,0.465087890625,0.77978515625,-0.2003173828125,0.1015625,-0.0582275390625,0.0330810546875,-0.0189208984375],
+ [-0.0189208984375,0.0330810546875,-0.0582275390625,0.1015625,-0.2003173828125,0.77978515625,0.465087890625,-0.16650390625,0.089111328125,-0.0517578125,0.029296875,-0.0291748046875],
+ [-0.00830078125,0.014892578125,-0.026611328125,0.047607421875,-0.102294921875,0.97216796875,0.1373291015625,-0.0594482421875,0.033203125,-0.0196533203125,0.010986328125,0.001708984375]
+];
+struct InterPeak{history:[[f64;2];12],pos:usize,peak:f64}
 impl InterPeak{
- fn new()->Self{
-  let coeff=std::array::from_fn(|p|{
-   let frac=(p+1)as f64/4.;
-   let mut c=std::array::from_fn(|k|{
-    let x=k as f64-15.-frac;
-    let sinc=if x.abs()<1e-12{1.}else{(std::f64::consts::PI*x).sin()/(std::f64::consts::PI*x)};
-    if x.abs()>=16.{0.}else{sinc*(0.5+0.5*(std::f64::consts::PI*x/16.).cos())}
-   });
-   let sum=c.iter().sum::<f64>();for v in &mut c{*v/=sum;}c
-  });
-  Self{history:[[0.;2];32],pos:0,coeff,peak:0.}
- }
+ fn new()->Self{Self{history:[[0.;2];12],pos:0,peak:0.}}
  fn step(&mut self,p:[f64;2]){
   self.peak=self.peak.max(p[0].abs()).max(p[1].abs());
-  self.history[self.pos]=p;self.pos=(self.pos+1)%32;
-  for c in &self.coeff{let mut out=[0.;2];for (k,v) in c.iter().enumerate(){let f=self.history[(self.pos+k)%32];out[0]+=v*f[0];out[1]+=v*f[1];}self.peak=self.peak.max(out[0].abs()).max(out[1].abs());}
+  self.history[self.pos]=p;self.pos=(self.pos+1)%12;
+  for c in &TP_COEFF{let mut out=[0.;2];for (k,v) in c.iter().enumerate(){let f=self.history[(self.pos+k)%12];out[0]+=v*f[0];out[1]+=v*f[1];}self.peak=self.peak.max(out[0].abs()).max(out[1].abs());}
  }
 }
 pub(crate) fn measure_raw_excerpt(path:&Path,count:u64,r:&Runner)->Result<ExcerptSummary>{
@@ -85,7 +82,7 @@ pub(crate) fn measure_raw_excerpt(path:&Path,count:u64,r:&Runner)->Result<Excerp
    n+=1;if n%HOP==0{hops.push(seg/HOP as f64);seg=0.;}
   }left-=take;
  }
- for _ in 0..16{peak.step([0.;2]);}
+ for _ in 0..12{peak.step([0.;2]);}
  let blocks:Vec<_>=hops.windows(4).map(|w|w.iter().sum::<f64>()/4.).collect();
  let max_lu=|x:Option<f64>|x.filter(|e|*e>1e-20).map(lu);
  Ok(ExcerptSummary{integrated_lufs:gate(&blocks).0,momentary_max_lufs:max_lu(blocks.iter().copied().max_by(f64::total_cmp)),short_term_max_lufs:max_lu(hops.windows(30).map(|w|w.iter().sum::<f64>()/30.).max_by(f64::total_cmp)),estimated_true_peak_db:(peak.peak>0.).then(||20.*peak.peak.log10())})
@@ -100,4 +97,14 @@ pub(crate) fn measure_raw_excerpt(path:&Path,count:u64,r:&Runner)->Result<Excerp
  let mut f=File::create(&path).unwrap();for p in &x{for s in p{f.write_all(&s.to_le_bytes()).unwrap();}}drop(f);
  let a=measure(&x,&r).unwrap();let b=measure_raw_excerpt(&path,x.len()as u64,&r).unwrap();assert!((a.integrated_lufs.unwrap()-b.integrated_lufs.unwrap()).abs()<1e-10);
  assert_eq!(a.momentary_max_lufs,b.momentary_max_lufs);assert_eq!(a.short_term_max_lufs,b.short_term_max_lufs);
+}
+
+#[test]fn audio_meter_ebu_3341_synthetic_15_to_19(){
+ // Analytically generated versions, not the official downloaded recordings.
+ for (freq,amp,phase,target) in [(12000.,0.5,0.,-6.),(12000.,0.5,45.,-6.),(8000.,0.5,60.,-6.),(6000.,0.5,67.5,-6.),(12000.,1.41,45.,3.)]{
+  let mut p=InterPeak::new();let n=48000usize;
+  for i in 0..n{let fade=(i.min(n-1-i)as f64/480.).min(1.);let x=amp*fade*(2.*std::f64::consts::PI*freq*i as f64/48000.+phase*std::f64::consts::PI/180.).sin();p.step([x,x]);}
+  for _ in 0..12{p.step([0.;2]);}
+  let db=20.*p.peak.log10();assert!((target-0.4..=target+0.2).contains(&db),"{} Hz, {} deg: {}",freq,phase,db);
+ }
 }

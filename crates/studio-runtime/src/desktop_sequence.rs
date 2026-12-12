@@ -354,8 +354,8 @@ impl Workspace {
     ui.small("No latencia física loopback ni tiempo total de callback.");
    });
    if let Some(s)=m.advanced(){ui.collapsing("Análisis del intervalo completo",|ui|{
-    for (label,v) in [("Integrada LUFS",s.integrated_lufs),("Momentánea máxima LUFS",s.momentary_max_lufs),("Corta máxima LUFS",s.short_term_max_lufs),("Pico interpolado 4x · estimación dBTP",s.estimated_true_peak_db)]{if let Some(v)=v{ui.label(format!("{label}: {v:.2}"));}else{ui.small(format!("{label}: no disponible"));}}
-    ui.small("Pico interpolado no cualificado según Annex 2; sonoridad de selección, no medición continua.");
+    for (label,v) in [("Integrada LUFS",s.integrated_lufs),("Momentánea máxima LUFS",s.momentary_max_lufs),("Corta máxima LUFS",s.short_term_max_lufs),("True Peak 4× · dBTP (FIR ITU)",s.estimated_true_peak_db)]{if let Some(v)=v{ui.label(format!("{label}: {v:.2}"));}else{ui.small(format!("{label}: no disponible"));}}
+    ui.small("FIR de referencia BS.1770-5 Annex 2; corpus EBU completo aún no certificado. Sonoridad de selección, no medición continua.");
    });}
   }
   #[cfg(not(feature="native-audio"))]ui.small("Disponible con compilación native-audio; escucha FFplay sin telemetría.");

@@ -2,7 +2,7 @@
 /// bounded and off the UI thread; no decode, disk, readback or journal operation.
 use douno_linear_render::{filmcraft_scopes as fc, compositor::{decode_srgb,encode709}};
 use eframe::egui::{self, Color32, Ui};
-use std::sync::mpsc;
+use std::{sync::mpsc,time::{Duration,Instant}};
 
 const MAX_W:usize=128;
 const MAX_H:usize=72;
@@ -15,7 +15,7 @@ struct Image { size:[usize;2], rgba:Vec<u8> }
 impl From<(usize,usize,Vec<u8>)> for Image {
     fn from((w,h,rgba):(usize,usize,Vec<u8>))->Self { Self{size:[w,h],rgba} }
 }
-struct ResultSet { stamp:Stamp, samples:usize, images:[Image;4] }
+struct ResultSet { stamp:Stamp, samples:usize, images:[Image;4], elapsed:Duration }
 
 fn snapshot(rgb:&[u8], [w,h]:[usize;2])->Option<([usize;2],Vec<u8>)> {
     if w==0||h==0||w.checked_mul(h)?.checked_mul(3)?!=rgb.len(){return None}
@@ -31,6 +31,7 @@ fn snapshot(rgb:&[u8], [w,h]:[usize;2])->Option<([usize;2],Vec<u8>)> {
 }
 
 fn analyze(stamp:Stamp,[w,h]:[usize;2],rgb:&[u8])->ResultSet {
+    let start=Instant::now();
     // Same transfer as the Studio visual proof scope; only nearest-sample
     // decimation changes. These are normalized SDR code values, not nits.
     let lut:[f32;256]=std::array::from_fn(|i|encode709(decode_srgb(i as f32/255.)));
@@ -62,7 +63,7 @@ fn analyze(stamp:Stamp,[w,h]:[usize;2],rgb:&[u8])->ResultSet {
     }
     let v=fc::vectorscope_yuv(&s,&p);
     let vector=fc::paint::vectorscope(&v,[0.35,0.9,0.65],1.,true);
-    ResultSet{stamp,samples:w*h,images:[Image{size:[256,ROWS],rgba:pixels},luma.into(),Image{size:[w*3,ROWS],rgba:joined},vector.into()]}
+    ResultSet{stamp,samples:w*h,images:[Image{size:[256,ROWS],rgba:pixels},luma.into(),Image{size:[w*3,ROWS],rgba:joined},vector.into()],elapsed:start.elapsed()}
 }
 
 #[derive(Default)]
@@ -73,13 +74,14 @@ pub struct Scopes {
     samples:usize,
     mode:usize,
     error:Option<&'static str>,
+    auto:bool,last_start:Option<Instant>,last_requested:Option<Stamp>,last_cost:Duration,
 }
 
 impl Scopes {
     fn poll(&mut self,ctx:&egui::Context) {
         match self.job.as_ref().map(|rx|rx.try_recv()) {
             Some(Ok(r))=>{
-                self.job=None;self.stamp=Some(r.stamp);self.samples=r.samples;
+                self.job=None;self.stamp=Some(r.stamp);self.samples=r.samples;self.last_cost=r.elapsed;
                 self.textures=Some(r.images.map(|i|ctx.load_texture("native-sdr-scope",egui::ColorImage::from_rgba_premultiplied(i.size,&i.rgba),egui::TextureOptions::NEAREST)));
                 self.error=None;
             },
@@ -93,18 +95,25 @@ impl Scopes {
         ui.small("Scopes de la imagen SDR del visor · Rec.709 reconstruido · escala normalizada, no IRE calibrado ni nits");
         let stamp=shown.map(|frame|Stamp{epoch,frame});
         let can=ready&&shown==Some(current)&&self.job.is_none()&&!rgb.is_empty();
-        if crate::desktop_components::action(ui,can,"Analizar cuadro visible",true).clicked(){
+        ui.checkbox(&mut self.auto,"Refresco adaptativo (cuadros estables)");
+        let interval=adaptive_interval(self.last_cost);
+        let manual=crate::desktop_components::action(ui,can,"Analizar cuadro visible",true).clicked();
+        let changed=stamp.is_some()&&stamp!=self.last_requested;
+        let due=self.last_start.is_none_or(|t|t.elapsed()>=interval);
+        if manual||(self.auto&&can&&changed&&due){
             if let (Some(stamp),Some((size,data)))=(stamp,snapshot(rgb,dims)){
                 let (tx,rx)=mpsc::channel();
                 let ctx=ui.ctx().clone();
                 match std::thread::Builder::new().name("edit-sdr-scopes".into()).spawn(move||{
                     let _=tx.send(analyze(stamp,size,&data));ctx.request_repaint();
                 }){
-                    Ok(_)=>{self.job=Some(rx);self.error=None;},
+                    Ok(_)=>{self.job=Some(rx);self.error=None;self.last_start=Some(Instant::now());self.last_requested=Some(stamp);},
                     Err(_)=>self.error=Some("No se pudo iniciar el análisis"),
                 }
             }else{self.error=Some("Imagen del visor no disponible");}
         }
+        if self.auto&&can&&changed&&!due{if let Some(t)=self.last_start{ui.ctx().request_repaint_after(interval.saturating_sub(t.elapsed()));}}
+        if self.auto{ui.small(format!("Intervalo mínimo {} ms · sin cola de cuadros",interval.as_millis()));}
         if self.job.is_some(){ui.small("Calculando captura…");}
         if let Some(error)=self.error {ui.label(error);}
         ui.horizontal_wrapped(|ui|{
@@ -125,9 +134,12 @@ impl Scopes {
     }
 }
 
+fn adaptive_interval(cost:Duration)->Duration{cost.saturating_mul(8).clamp(Duration::from_millis(125),Duration::from_secs(2))}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]fn desktop_sequence_scope_adaptive_limits(){assert_eq!(adaptive_interval(Duration::ZERO),Duration::from_millis(125));assert_eq!(adaptive_interval(Duration::from_millis(50)),Duration::from_millis(400));assert_eq!(adaptive_interval(Duration::from_secs(3)),Duration::from_secs(2));}
     #[test]
     fn desktop_sequence_instruments_snapshot_is_bounded_and_validated(){
         assert!(snapshot(&[],[1,1]).is_none());
