@@ -71,7 +71,7 @@ pub fn run(mut q:Request,mut packed:impl Read)->Result<Report,String>{
     let(w,h)=(q.width,q.height);let n=q.tracking.frames.len();
     if !(16..=192).contains(&w)||!(16..=192).contains(&h)||!(1..=120).contains(&n)||q.raster_sha256.len()!=n{return Err("E12 raster budget".into())}
     // Validate the original tracking contract before any raster geometry operations.
-    mot::run_policy(&q.tracking,mot::Policy::Cooperate)?;
+    mot::validate_request(&q.tracking)?;
     let mut cameras=Vec::new();let mut offsets=Vec::new();let mut domains=Vec::new();let mut domain=0usize;let mut accum=[0.,0.];
     let mut old=Vec::new();
     for i in 0..n{
