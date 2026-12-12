@@ -19,5 +19,13 @@ def run():
   assert (out/'frame-0.rgba32f').read_bytes()==(out/'frame-3.rgba32f').read_bytes()
   m=d/'full.json';m.write_text(json.dumps(dict(graph=g,frame=5,pixel_budget_bytes=64*1024*1024,sources={})));full=d/'full';subprocess.run([str(exe),'nodal-render',str(m),str(full)],check=True);assert raw==(full/'frame.rgba32f').read_bytes()
   jobs[1]['frame']=4;g['nodes'][2]['ranges']=[[4,7]];p.write_text(json.dumps(dict(options=opts,jobs=jobs)));bad=d/'bad';assert subprocess.run([str(exe),'nodal-batch',str(p),str(bad)],capture_output=True).returncode!=0 and not bad.exists()
-  result=dict(scope='synthetic opaque calibrated mesh, z-order and signed FP32; not reconstructed real scene',frames=[0,5,6,7],stats=r,full_tile_parity=True);P('e17-selective-receipt.json').write_text(json.dumps(result,indent=2));print(json.dumps(result))
+  # A deliberately nonexistent media binding is on the inactive branch.
+  g2=copy.deepcopy(g);g2['nodes'][2]['ranges']=[[5,7]];g2['nodes'].append(dict(id='extra',op='source',source='optional'));g2['nodes'].append(dict(id='overlay',op='merge',background='extra',foreground='mesh',opacity=1.));g2['nodes'][2]['spatial']='overlay'
+  missing=dict(path='never-open.raw',sha256='0'*64);job=dict(graph=g2,frame=0,roi=roi,sources={'optional':dict(offset=0,frames={'0':missing})})
+  p.write_text(json.dumps(dict(options=opts,jobs=[job])));inactive=d/'inactive';subprocess.run([str(exe),'nodal-batch',str(p),str(inactive)],check=True)
+  proof=json.loads((inactive/'receipt.json').read_text())['jobs'][0];assert proof['source_frames']=={} and proof['report']['cache']['mesh_pixels']==0
+  # Off-origin ROI must equal corresponding full frame exactly.
+  crop=dict(x=19,y=13,w=37,h=29);job=dict(graph=g,frame=5,roi=crop,sources={});p.write_text(json.dumps(dict(options=opts,jobs=[job])));cropdir=d/'crop';subprocess.run([str(exe),'nodal-batch',str(p),str(cropdir)],check=True)
+  expected=b''.join(raw[((crop['y']+y)*w+crop['x'])*16:((crop['y']+y)*w+crop['x']+crop['w'])*16] for y in range(crop['h']));assert expected==(cropdir/'frame-0.rgba32f').read_bytes()
+  result=dict(scope='synthetic opaque calibrated mesh, z-order and signed FP32; not reconstructed real scene',frames=[0,5,6,7],stats=r,full_tile_parity=True,off_origin_roi_parity=True,inactive_source_not_opened=True);P('e17-selective-receipt.json').write_text(json.dumps(result,indent=2));print(json.dumps(result))
 if __name__=='__main__':run()
