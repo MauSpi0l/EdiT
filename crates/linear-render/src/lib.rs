@@ -31,6 +31,7 @@ pub mod tracking;
 pub mod object_tracking;
 pub mod multi_tracking;
 pub mod identity_e12;
+pub mod spatial_e12;
 pub mod detector_native;
 pub mod temporal_motion;
 pub mod surface_tracking;
