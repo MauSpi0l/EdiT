@@ -60,6 +60,7 @@ def run_sequence(exe,root,number):
         timings=[timed(exe,'tracking',['spatial',q,packed,o])]
         rep=json.loads(o.read_text());assert not rep['applied']
         for n in range(2):timings.append(timed(exe,'tracking',['spatial',q,packed,d/f'repeat-{n}.json']))
+        print(name, {key: rep['identity'][key] for key in ('anchored_tracklets','compared_pairs','viable_pairs','budget_exhausted')}, flush=True)
         raw=measured(rep['identity']['native']);ids={v['raw_id']:v['stable_id'] for v in rep['identity']['identities']};candidate=measured(rep['identity']['native'],ids)
         assert all([(x['bbox'],x['detection_index']) for x in a['observations']]==[(x['bbox'],x['detection_index']) for x in b['observations']] for a,b in zip(raw['frames'],candidate['frames']))
         # Freeze all engine output before reading labels. T08 on same detections and appearance, original camera-free input.

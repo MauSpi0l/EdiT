@@ -19,7 +19,7 @@ pub struct Link { pub from_raw:u64, pub to_raw:u64, pub stable_id:u64,
 pub struct Identity { pub raw_id:u64, pub stable_id:u64, pub class_id:u8 }
 #[derive(Serialize)]
 pub struct Report { pub source_sha256:String, pub native:mot::Report, pub identities:Vec<Identity>,
-    pub links:Vec<Link>, pub compared_pairs:usize, pub budget_exhausted:bool, pub applied:bool, pub scope:&'static str }
+    pub anchored_tracklets:usize, pub viable_pairs:usize, pub links:Vec<Link>, pub compared_pairs:usize, pub budget_exhausted:bool, pub applied:bool, pub scope:&'static str }
 #[derive(Clone,Copy,Debug)]
 struct Edge { from:u64, to:u64, appearance:f64, spatial_error:f64, cost:f64 }
 fn center(b:Box4)->[f64;2]{[b[0]+b[2]*0.5,b[1]+b[3]*0.5]}
@@ -39,22 +39,34 @@ fn clean(d:&mot::Detection, others:&[mot::Detection], j:usize)->bool{
 fn candidate(from:u64,a:&Tracklet,to:u64,b:&Tracklet)->Option<Edge>{
     if from==to || a.class!=b.class || a.last>=b.first || a.anchors<2 || b.anchors<2{return None}
     let gap=b.first-a.last;
-    if !(2..=MAX_GAP).contains(&gap){return None}
+    if !(1..=MAX_GAP).contains(&gap){return None}
     let (p,q,r,s)=(a.previous_anchor.as_ref()?,a.last_anchor.as_ref()?,b.first_anchor.as_ref()?,b.second_anchor.as_ref()?);
     if q.frame!=a.last || r.frame!=b.first || p.shot!=q.shot || q.shot!=r.shot || r.shot!=s.shot{return None}
-    if q.frame-p.frame!=1 || s.frame-r.frame!=1{return None}
+    // Nonconsecutive clean measurements are usable only inside the same shot.
+    let before=q.frame.checked_sub(p.frame)?;
+    let after=s.frame.checked_sub(r.frame)?;
+    if !(1..=3).contains(&before)||!(1..=3).contains(&after){return None}
     let appearance=similarity(q,r).min(similarity(p,r)).min(similarity(q,s));
     if appearance<0.85{return None}
     let (x,y,z)=(center(p.b),center(q.b),center(r.b));
     let dt=gap as f64;
     // Compare stationary and bounded constant-velocity hypotheses. No generated boxes in report.
-    let vx=y[0]-x[0]; let vy=y[1]-x[1];
+    let vx=(y[0]-x[0])/before as f64; let vy=(y[1]-x[1])/before as f64;
     if vx.hypot(vy)>0.025{return None}
     let error=(z[0]-y[0]).hypot(z[1]-y[1]).min((z[0]-y[0]-vx*dt).hypot(z[1]-y[1]-vy*dt));
     let radius=(0.5*q.b[2].hypot(q.b[3])).clamp(0.015,0.10);
     let spatial_error=error/radius;
     let scale=(r.b[2]/q.b[2]).ln().abs().max((r.b[3]/q.b[3]).ln().abs());
     if spatial_error>0.75 || scale>0.30{return None}
+    if gap==1 || before>1 || after>1 {
+        // Require reverse prediction and four-way appearance for fragmented measurements.
+        let w=center(s.b);
+        let ux=(w[0]-z[0])/after as f64;
+        let uy=(w[1]-z[1])/after as f64;
+        let reverse=(z[0]-ux*dt-y[0]).hypot(z[1]-uy*dt-y[1]);
+        if appearance.min(similarity(p,s))<0.90 || ux.hypot(uy)>0.025 ||
+           reverse>radius*0.5 || spatial_error>0.5 || scale>0.2 {return None}
+    }
     let cost=0.55*(1.-appearance)+0.35*spatial_error+0.10*scale;
     Some(Edge{from,to,appearance,spatial_error,cost})
 }
@@ -114,8 +126,8 @@ fn run_inner(req:&mot::Request,offsets:Option<&[Option<[f64;2]>]>)->Result<Repor
     for (&id,t) in &ts{ends.entry(t.last).or_default().push(id);}
     let(mut compared,mut edges,mut exhausted)=(0usize,Vec::new(),false);
     'scan: for (&id,t) in &ts{
-        if t.first<2{continue}
-        for (_,ids) in ends.range(t.first.saturating_sub(MAX_GAP)..=t.first-2){
+        if t.first<1{continue}
+        for (_,ids) in ends.range(t.first.saturating_sub(MAX_GAP)..=t.first-1){
             for &old in ids{
                 if compared==MAX_PAIRS{exhausted=true;break 'scan}
                 compared+=1;
@@ -134,7 +146,7 @@ fn run_inner(req:&mot::Request,offsets:Option<&[Option<[f64;2]>]>)->Result<Repor
             first_frame:ts[&e.to].first,appearance:e.appearance,spatial_error:e.spatial_error,cost:e.cost});
     }
     let identities=ids.into_iter().map(|(raw_id,stable_id)|Identity{raw_id,stable_id,class_id:ts[&raw_id].class}).collect();
-    Ok(Report{source_sha256:req.source_sha256.clone(),native,identities,links,compared_pairs:compared,
+    Ok(Report{anchored_tracklets:ts.values().filter(|t|t.anchors>=2).count(),viable_pairs:edges.len(),source_sha256:req.source_sha256.clone(),native,identities,links,compared_pairs:compared,
         budget_exhausted:exhausted,applied:false,scope:"offline measured-tracklet identity review; no mask, interpolation or journal edit"})
 }
 #[cfg(test)]
@@ -150,6 +162,17 @@ mod tests{
             frames.push(mot::Frame{frame:f,detections,camera_shift:None,cut:cut&&f==12,flow_supported:false});
         }
         mot::Request{source_sha256:"a".repeat(64),frames,geometry_only:false,directional:false,multidirectional:false,adaptive_motion:false}
+    }
+    #[test]fn adjacent_or_sparse_requires_bidirectional_agreement(){
+        fn part(first:u64,last:u64,x:f64)->Tracklet{
+            let anchor=|frame|Some(Anchor{frame,shot:0,b:[if frame==first{0.3}else{x},0.3,0.2,0.2],hist:vec![1.]});
+            Tracklet{class:1,first,last,first_anchor:anchor(first),second_anchor:anchor(last),previous_anchor:anchor(first),last_anchor:anchor(last),anchors:2}
+        }
+        let a=part(0,2,0.3);
+        assert!(candidate(1,&a,2,&part(3,5,0.3)).is_some());
+        assert!(candidate(1,&a,2,&part(3,5,0.6)).is_none());
+        assert!(candidate(1,&a,2,&part(2,4,0.3)).is_none());
+        assert!(candidate(1,&a,2,&part(3,7,0.3)).is_none());
     }
     #[test]fn recovers_beyond_native_retention(){
         let r=run(&request(false,false)).unwrap();
