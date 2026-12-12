@@ -6,13 +6,14 @@ struct Fixture(PathBuf);
 impl Drop for Fixture {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 impl Fixture {
     fn new()->Self {Self::new_mode(false)}
-    fn new_mode(assume_sdr:bool)->Self {
+    fn new_mode(assume_sdr:bool)->Self {Self::new_profile(assume_sdr,"test")}
+    fn new_profile(assume_sdr:bool,profile:&str)->Self {
         static N:AtomicUsize=AtomicUsize::new(0);
         let p=std::env::temp_dir().join(format!("studio-pr004-{}-{}",std::process::id(),N.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&p).unwrap();
         let demo=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
         for f in ["red.mp4","blue.mp4","green.mp4","music.wav","production.studio.json"] {fs::copy(demo.join(f),p.join(f)).unwrap();}
-        if assume_sdr {let file=p.join("production.studio.json");let mut doc:serde_json::Value=serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();doc["assume_sdr"]=serde_json::json!(true);fs::write(file,serde_json::to_vec(&doc).unwrap()).unwrap();}
+        if assume_sdr||profile!="test" {let file=p.join("production.studio.json");let mut doc:serde_json::Value=serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();doc["assume_sdr"]=serde_json::json!(assume_sdr);doc["profile"]=serde_json::json!(profile);fs::write(file,serde_json::to_vec(&doc).unwrap()).unwrap();}
         migration::migrate(&p.join("production.studio.json"),&p.join("v2.json")).unwrap();
         commands::init(&p.join("v2.json"),&p.join("journal")).unwrap();
         Self(p)
@@ -666,4 +667,38 @@ fn e233r_effects_tile_parity(){
  style.appearance=None;style.animators.clear();style.position_keys.clear();style.spatial=Some(douno_linear_render::spatial_title::Config::default());cases.push(style.clone());style.spatial.as_mut().unwrap().yaw=[-30,35];style.spatial.as_mut().unwrap().depth=70;cases.push(style.clone());
  for (i,style) in cases.into_iter().enumerate(){monitor.request_graphic_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();let warm=ready(&monitor);let cold=Session::new();cold.request_graphic_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();let reference=ready(&cold);assert_eq!(warm.rgb,reference.rgb,"effect variant {i}");assert_eq!(warm.decoder_opens,base.decoder_opens);let stats=warm.graphics_stats.unwrap();println!("E233R_EFFECT_RECEIPT {}",serde_json::json!({"case":i,"warm_ms":warm.queue_to_ready_ms,"cold_ms":reference.queue_to_ready_ms,"stats":stats}));}
  monitor.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);assert_eq!(ready(&monitor).rgb,base.rgb);assert_eq!(f.status().document_sha256,rev.document_sha256);
+}
+
+#[test]#[ignore="production resolution qualification; FFmpeg, ffprobe and sufficient RAM"]
+fn e234_production_graphics(){
+ use douno_studio::{preview::{Session,Mode,Frame},typography::kinetic as kt};
+ use douno_linear_render::raster_mask::{from_alpha16,TemporalMask};
+ use std::time::{Instant,Duration};
+ fn ready(s:&Session)->Frame{let deadline=Instant::now()+Duration::from_secs(180);loop{if let Some(v)=s.take(){return v.unwrap()}assert!(Instant::now()<deadline,"production preview deadline");std::thread::sleep(Duration::from_millis(2));}}
+ for (profile,w,h) in [("16:9",1920usize,1080usize),("4k",3840,2160)]{
+  let f=Fixture::new_profile(true,profile);let id="g:e234:masked".to_string();let font=kt::journal_font_digest(&f.journal()).unwrap();
+  edit_op(&f,0,"create-production",Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"O".into(),start_frame:10,frames:60,font_sha256:font.clone()}).unwrap();
+  let owner=item(&commands::view(&f.journal()).unwrap().document,RED);
+  let douno_core::project_v2::Source::Media(source_sha256)=owner.source else{panic!("expected media owner")};
+  let mask=from_alpha16(4,4,&[0,16000,32768,65535,65535,32768,16000,0,0,65535,0,65535,65535,0,65535,0]).unwrap();
+  edit_op(&f,1,"install-matte",Edit::SetGraphicMatte{id:id.clone(),reference_id:RED.into(),source_sha256,source_start:owner.source_range.start.ticks,first:30,evidence_sha256:"a".repeat(64),mask:TemporalMask{frames:vec![mask]},inside:true}).unwrap();
+  let rev=f.status();let monitor=Session::new();monitor.request_sequence_pick_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast,true);
+  let initial=ready(&monitor);assert_eq!((initial.width,initial.height),(w,h));assert_eq!(initial.rgb.len(),w*h*3);
+  let opens=initial.decoder_opens;let mut style=kt::Style::default();style.font_sha256=Some(font);style.size=180;style.rgb=[240,210,170];let mut cases=vec![];
+  for pos in [[-260,0],[180,80]]{style.position=pos;cases.push(style.clone());}
+  style.spatial=Some(douno_linear_render::spatial_title::Config::default());cases.push(style.clone());
+  let final_style=cases.last().unwrap().clone();let mut samples=vec![];let mut final_rgb=vec![];
+  for (i,style) in cases.into_iter().enumerate(){
+   monitor.request_graphic_draft_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style.clone(),Mode::Fast,true).unwrap();let warm=ready(&monitor);
+   let cold=Session::new();cold.request_graphic_draft_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style,Mode::Fast,true).unwrap();let oracle=ready(&cold);
+   assert_eq!((warm.width,warm.height),(w,h));assert_eq!(warm.rgb,oracle.rgb,"pixel parity {profile}/{i}");assert_eq!(warm.pick.as_ref().unwrap().bounds(&id),oracle.pick.as_ref().unwrap().bounds(&id));assert_eq!(warm.decoder_opens,opens);
+   if i==2{final_rgb=warm.rgb.clone();}let peak=warm.estimated_engine_peak_bytes.unwrap();let budget=warm.engine_budget_bytes.unwrap();assert!(peak<=budget);let stats=warm.graphics_stats.unwrap();assert!(stats.dirty_pixels<=stats.full_pixels);
+   samples.push(serde_json::json!({"case":i,"warm_ms":warm.queue_to_ready_ms,"cold_ms":oracle.queue_to_ready_ms,"render_ms":warm.elapsed_ms,"prepare_ms":warm.prepare_ms,"estimated_engine_peak_bytes":peak,"engine_budget_bytes":budget,"decoder_opens":warm.decoder_opens,"stats":stats,"backend":warm.backend}));
+  }
+  monitor.request_sequence_pick_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast,true);assert_eq!(ready(&monitor).rgb,initial.rgb);assert_eq!(f.status().document_sha256,rev.document_sha256);
+  monitor.clear();edit_op(&f,rev.revision,"commit-production",Edit::SetTitleStyle{id:id.clone(),style:final_style}).unwrap();let committed=f.status();monitor.request_sequence_pick_resolution(f.journal(),committed.revision,committed.document_sha256.clone(),30,Mode::Fast,true);assert_eq!(ready(&monitor).rgb,final_rgb,"committed full-resolution output must equal last draft");f.request(committed.revision,"undo-production",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,rev.document_sha256);monitor.clear();
+  let receipt=serde_json::json!({"profile":profile,"width":w,"height":h,"source":"repository synthetic FFmpeg fixtures, output-resolution test, not native UHD footage","samples":samples,"exact_rgb":true,"commit_parity":true,"undo_recovery":true,"journal_isolation":true,"physical_present":false});
+  println!("E234_PRODUCTION_RECEIPT {}",receipt);
+  if let Some(dir)=std::env::var_os("E234_RECEIPT_DIR"){let dir=PathBuf::from(dir);fs::create_dir_all(&dir).unwrap();fs::write(dir.join(format!("e234-{}.json",if profile=="4k"{"uhd"}else{"fhd"})),serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();}
+ }
 }
