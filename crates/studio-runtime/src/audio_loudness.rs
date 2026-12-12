@@ -144,12 +144,46 @@ fn audio_meter_ebu_official_corpus(){
 // Streaming stereo K-weighted analysis on the PCM feeder, never the device callback.
 // Exact 100 ms hops, 400 ms/3 s sliding windows, full-session two-stage gate.
 // Exact gated prefix, bounded by the existing two-hour sequence timebase.
-#[derive(Clone,Copy,Debug,PartialEq)]
+#[derive(Clone,Copy,Debug,PartialEq,Serialize)]
 pub struct LiveReading{pub end_frame:u64,pub momentary:Option<f64>,pub short_term:Option<f64>,pub integrated:Option<f64>}
 pub(crate) const LIVE_MAX:u64=48000*crate::timebase::MAX_SECONDS;
-pub(crate) struct LiveAnalyzer{filters:[[Filter;2];2],sum:f64,frames:u64,hops:std::collections::VecDeque<f64>,blocks:Vec<f64>,absolute_sum:f64}
-impl Default for LiveAnalyzer{fn default()->Self{Self{filters:[[Filter::default();2];2],sum:0.,frames:0,hops:std::collections::VecDeque::with_capacity(30),blocks:Vec::with_capacity((LIVE_MAX as usize)/HOP),absolute_sum:0.}}}
+// AVL order-statistic energy index. Positive finite energies only; duplicate
+// values coalesce. Augmented subtree count/sum makes gated queries O(log n).
+type EnergyTree=Option<Box<EnergyNode>>;
+struct EnergyNode{e:f64,multiplicity:u64,height:i32,count:u64,sum:f64,left:EnergyTree,right:EnergyTree}
+impl EnergyNode{
+ fn height(t:&EnergyTree)->i32{t.as_ref().map_or(0,|n|n.height)}
+ fn aggregate(t:&EnergyTree)->(u64,f64){t.as_ref().map_or((0,0.),|n|(n.count,n.sum))}
+ fn refresh(&mut self){let(a,x)=Self::aggregate(&self.left);let(b,y)=Self::aggregate(&self.right);self.count=a+b+self.multiplicity;self.sum=x+y+self.e*self.multiplicity as f64;self.height=1+Self::height(&self.left).max(Self::height(&self.right));}
+ fn rotate_right(mut n:Box<Self>)->Box<Self>{let mut x=n.left.take().expect("AVL left");n.left=x.right.take();n.refresh();x.right=Some(n);x.refresh();x}
+ fn rotate_left(mut n:Box<Self>)->Box<Self>{let mut x=n.right.take().expect("AVL right");n.right=x.left.take();n.refresh();x.left=Some(n);x.refresh();x}
+ fn insert(t:EnergyTree,e:f64)->Box<Self>{
+  let Some(mut n)=t else{return Box::new(Self{e,multiplicity:1,height:1,count:1,sum:e,left:None,right:None})};
+  match e.total_cmp(&n.e){std::cmp::Ordering::Less=>n.left=Some(Self::insert(n.left.take(),e)),std::cmp::Ordering::Greater=>n.right=Some(Self::insert(n.right.take(),e)),std::cmp::Ordering::Equal=>n.multiplicity+=1}
+  n.refresh();let bal=Self::height(&n.left)-Self::height(&n.right);
+  if bal>1{let l=n.left.as_ref().unwrap();if Self::height(&l.left)<Self::height(&l.right){n.left=Some(Self::rotate_left(n.left.take().unwrap()));}return Self::rotate_right(n)}
+  if bal< -1{let r=n.right.as_ref().unwrap();if Self::height(&r.right)<Self::height(&r.left){n.right=Some(Self::rotate_right(n.right.take().unwrap()));}return Self::rotate_left(n)}
+  n
+ }
+ fn above(t:&EnergyTree,threshold:f64)->(u64,f64){
+  let Some(n)=t else{return(0,0.)};
+  if lu(n.e)<=threshold{return Self::above(&n.right,threshold)}
+  let(a,x)=Self::aggregate(&n.right);let(b,y)=Self::above(&n.left,threshold);
+  (a+b+n.multiplicity,x+y+n.e*n.multiplicity as f64)
+ }
+ fn integrated(t:&EnergyTree)->Option<f64>{let(n,s)=Self::aggregate(t);if n==0{return None}let(k,v)=Self::above(t,lu(s/n as f64)-10.);(k>0).then(||lu(v/k as f64))}
+}
+pub(crate) struct LiveAnalyzer{filters:[[Filter;2];2],sum:f64,frames:u64,hops:std::collections::VecDeque<f64>,blocks:EnergyTree}
+impl Default for LiveAnalyzer{fn default()->Self{Self{filters:[[Filter::default();2];2],sum:0.,frames:0,hops:std::collections::VecDeque::with_capacity(30),blocks:None}}}
 impl LiveAnalyzer{
+ // Feed the existing packed stereo window using fixed stack scratch, not a second PCM allocation.
+ pub(crate) fn feed_bytes(&mut self,at:u64,pcm:&[u8])->Result<Vec<LiveReading>>{
+  if pcm.len()%8!=0||at!=self.frames{return Err(err("Live PCM identity/length mismatch"))}
+  let mut rows=Vec::with_capacity(pcm.len()/8/HOP+1);let mut scratch=[[0f32;2];256];let mut cursor=at;
+  for bytes in pcm.chunks(256*8){let n=bytes.len()/8;for (dst,p) in scratch[..n].iter_mut().zip(bytes.chunks_exact(8)){*dst=[f32::from_le_bytes(p[..4].try_into().unwrap()),f32::from_le_bytes(p[4..].try_into().unwrap())];}
+   if !self.feed(cursor,&scratch[..n],&mut rows){return Err(err("Invalid live PCM samples"))}cursor+=n as u64;
+  }Ok(rows)
+ }
  pub(crate) fn feed(&mut self,at:u64,pcm:&[[f32;2]],out:&mut Vec<LiveReading>)->bool{
   if at!=self.frames||pcm.len() as u64>LIVE_MAX-self.frames||pcm.iter().flatten().any(|x|!x.is_finite()||x.abs()>16.){return false}
   for p in pcm{
@@ -159,9 +193,8 @@ impl LiveAnalyzer{
     if self.hops.len()==30{self.hops.pop_front();}self.hops.push_back(self.sum/HOP as f64);self.sum=0.;
     let n=self.hops.len();let power=|width:usize|if n>=width{Some(self.hops.iter().skip(n-width).sum::<f64>()/width as f64)}else{None};
     let moment=power(4);let short=power(30);
-    if let Some(e)=moment.filter(|e|lu(*e)>-70.){let i=self.blocks.partition_point(|v|*v<=e);self.blocks.insert(i,e);self.absolute_sum+=e;}
-    // Threshold is evaluated in energy space; no repeated log over history.
-    let integrated=if self.blocks.is_empty(){None}else{let threshold=lu(self.absolute_sum/self.blocks.len()as f64)-10.;let i=self.blocks.partition_point(|e|lu(*e)<=threshold);mean(&self.blocks[i..]).map(lu)};
+    if let Some(e)=moment.filter(|e|lu(*e)>-70.){self.blocks=Some(EnergyNode::insert(self.blocks.take(),e));}
+    let integrated=EnergyNode::integrated(&self.blocks);
     let display=|v:Option<f64>|v.filter(|x|*x>1e-20).map(lu);
     out.push(LiveReading{end_frame:self.frames,momentary:display(moment),short_term:display(short),integrated});
    }
@@ -180,3 +213,6 @@ impl LiveAnalyzer{
 #[test]fn audio_meter_live_loudness_exceeds_old_thirty_second_limit(){
  let mut a=LiveAnalyzer::default();let mut out=Vec::new();let pcm=vec![[0.0,0.0];4800];for i in 0..310{assert!(a.feed(i*4800,&pcm,&mut out));}assert_eq!(a.hops.len(),30);assert_eq!(out.last().unwrap().end_frame,31*48000);assert!(out.last().unwrap().integrated.is_none());
 }
+
+#[test]fn audio_meter_live_loudness_tree_matches_reference(){let mut t=None;let mut values=vec![];for i in 0..72000{let e=10f64.powf(-6.+((i*7919)%72000)as f64/12000.);if lu(e)>-70.{values.push(e);t=Some(EnergyNode::insert(t,e));}if [100,1000,10000,71999].contains(&i){let a=EnergyNode::integrated(&t).unwrap();let b=gate(&values).0.unwrap();assert!((a-b).abs()<1e-9);assert!(EnergyNode::height(&t)<40);}}}
+#[test]fn audio_meter_live_loudness_packed_chunks(){let pcm=[0.1f32.to_le_bytes(),(-0.1f32).to_le_bytes()].concat().repeat(19200);let mut a=LiveAnalyzer::default();let rows=a.feed_bytes(0,&pcm).unwrap();assert_eq!(rows.len(),4);assert_eq!(rows[3].end_frame,19200);assert!(rows[3].momentary.is_some());assert!(a.feed_bytes(0,&pcm).is_err());}
