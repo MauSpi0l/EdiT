@@ -67,3 +67,12 @@ pub fn separate(x:&[Stereo])->Result<Output,String>{
  #[test]fn silence_and_nonfinite(){let r=separate(&[[0.;2];3]).unwrap();assert!(r.stems.iter().flatten().flatten().all(|&x|x==0.));assert!(separate(&[[f32::NAN,0.]]).is_err());}
  #[test]fn contextual_blocks_match(){let x=tone(48000,440.);let a=separate(&x).unwrap();let from=16384;let to=32768;let lo=from-CONTEXT;let hi=to+CONTEXT;let b=separate(&x[lo..hi]).unwrap();for s in 0..4{for i in from..to{for ch in 0..2{assert!((a.stems[s][i][ch]-b.stems[s][i-lo][ch]).abs()<2e-6);}}}}
 }
+
+// Keep model estimates untouched; unassigned waveform is not an instrument.
+pub fn reconcile_semantic(x:[f32;2],stems:[[f32;2];6])->Result<([f32;2],f64),String>{
+ if x.iter().chain(stems.iter().flatten()).any(|v|!v.is_finite()||v.abs()>32.){return Err("invalid semantic waveform".into())}
+ let mut residual=[0.;2];let mut max=0f64;
+ for ch in 0..2{let sum=stems.iter().map(|s|f64::from(s[ch])).sum::<f64>();residual[ch]=(f64::from(x[ch])-sum)as f32;max=max.max((sum+f64::from(residual[ch])-f64::from(x[ch])).abs());}
+ Ok((residual,max))
+}
+#[cfg(test)]mod semantic_tests{use super::*;#[test]fn residual_preserves_unassigned(){let x=[0.7,-0.3];let s=[[0.05,-0.02];6];let(r,e)=reconcile_semantic(x,s).unwrap();assert!(e<1e-6);assert!((r[0]-0.4).abs()<1e-6);assert!(reconcile_semantic([f32::NAN,0.],s).is_err());}}
