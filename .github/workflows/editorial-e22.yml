@@ -1,7 +1,7 @@
 name: Typography shaping and vector geometry
 on:
   push:
-    branches: ['feature/editorial-e22*']
+    branches: ['feature/editorial-e22*','feature/editorial-e23*']
   pull_request:
     branches: [main]
     paths: ['crates/studio-runtime/src/typography*','crates/studio-runtime/src/typography/**','crates/motion-graphics/**','.github/workflows/editorial-e22.yml']
@@ -35,6 +35,7 @@ jobs:
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands e22_kinetic_title_transaction -- --ignored
       - run: cargo +1.85.0 test --locked -p douno-studio --lib e225_position_keys
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands e225_position_key_transaction -- --ignored
+      - run: cargo +1.85.0 test --locked -p douno-studio --test commands e231_live_graphic_draft -- --ignored
       - run: cargo +1.85.0 test --locked -p douno-studio --lib shared_arc_pivot
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands e22_create_and_graphic_effects -- --ignored
       - run: cargo +1.85.0 test --locked -p douno-linear-render --lib hole_extrusion_and_e17_roi
