@@ -66,7 +66,7 @@ pub(super) fn apply_splice(d: &mut migration::Document, p: &Splice) -> Result<()
             )?;
         }
     }
-    let moves: Vec<_> = d
+    let mut moves: Vec<_> = d
         .sequence
         .tracks
         .iter()
@@ -120,6 +120,8 @@ pub(super) fn apply_splice(d: &mut migration::Document, p: &Splice) -> Result<()
             d.sequence.samples = samples;
         }
     }
+    // Shift from the tail; no intermediate position becomes a new input.
+    if p.sync.is_some(){moves.sort_by_key(|(_,_,start)|std::cmp::Reverse(*start));}
     for (track, id, start) in moves {
         let op = if p.sync.is_some() {
             Edit::MoveVideo {

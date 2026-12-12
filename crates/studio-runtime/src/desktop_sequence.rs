@@ -487,7 +487,7 @@ impl Workspace {
      });
      ui.collapsing("Profundidad estéreo",|ui|depth=self.panel.depth_ui(ui,self.frame,v.document.sequence.frames.saturating_sub(1) as u64));
      ui.collapsing("Subtítulos",|ui|{captions=self.panel.captions(ui,v,self.frame,self.opened.as_deref());});
-     if let Some(a)=self.panel.desk.media(ui,v,self.frame){action=Some(a)}
+     if let Some(a)=self.panel.desk.media(ui,v,self.frame,self.selection.as_deref()){action=Some(a)}
      if let Some(a)=self.panel.assemble(ui,v){action=Some(a)}
      let old_threshold=self.panel.threshold;
      self.panel.marks(ui,self.frame);
@@ -574,7 +574,7 @@ impl Workspace {
       if ui.add_enabled(!item.locked,egui::Button::new("Mover grupo A/V")).clicked(){action=Some(Action::Edit{ops:vec![Edit::MoveVideo{id:id.clone(),track:self.destination.clone(),start_frame:self.start}]});}
       if ui.add_enabled(!item.locked,egui::Button::new("Recortar grupo A/V")).clicked(){action=Some(Action::Edit{ops:vec![Edit::TrimVideo{id:id.clone(),start_frame:self.start,end_frame:self.end}]});}
       ui.separator();
-      if let Source::Media(asset)=&item.source{if let Some(a)=self.tools.place(ui,v,asset,item.source_range.start.ticks,item.timeline.end_exclusive.ticks-item.timeline.start.ticks,&self.destination,self.frame as i64){action=Some(a);}}
+      if let Source::Media(asset)=&item.source{if let Some(a)=self.tools.place(ui,v,asset,item.source_range.start.ticks,item.timeline.end_exclusive.ticks-item.timeline.start.ticks,&self.destination,self.frame as i64,Some(id.as_str())){action=Some(a);}}
       }
       crate::desktop_contextual::group(ui,tab,crate::desktop_contextual::Section::Edit,"Orden de capas y diálogo",|ui|{
        let videos:Vec<_>=v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).collect();
@@ -787,6 +787,7 @@ impl Workspace {
       }
       if ui.add_enabled(!item.locked,egui::Button::new("Cambiar toma sin moverla · Slip")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SlipVideo{id:id.clone(),delta_frames:self.delta}]});}
       if ui.add_enabled(!item.locked,egui::Button::new("Ajustar fin y mover lo siguiente · Ripple")).clicked(){action=Some(Action::Edit{ops:vec![Edit::RippleVideo{id:id.clone(),delta_frames:self.delta}]});}
+      if ui.add_enabled(!item.locked,egui::Button::new("Ajustar inicio y cerrar/abrir · Ripple")).on_hover_text("Δ positivo consume entrada; conserva el inicio de timeline y el Out de origen. Ripple global.").clicked(){action=Some(Action::Edit{ops:vec![Edit::RippleStartVideo{id:id.clone(),delta_frames:self.delta}]});}
       if ui.add_enabled(!item.locked,egui::Button::new("Mover y ajustar vecinos · Slide")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SlideVideo{id:id.clone(),delta_frames:self.delta}]});}
       let right=v.document.sequence.tracks.iter().find(|t|t.role==Role::Video&&t.items.iter().any(|i|i.id==*id)).and_then(|t|t.items.iter().find(|i|i.timeline.start.ticks==item.timeline.end_exclusive.ticks));
       if ui.add_enabled(!item.locked&&right.is_some_and(|i|!i.locked),egui::Button::new("Mover corte compartido · Roll")).clicked(){if let Some(right)=right{action=Some(Action::Edit{ops:vec![Edit::RollVideo{left:id.clone(),right:right.id.clone(),delta_frames:self.delta}]});}}
@@ -893,7 +894,8 @@ impl Workspace {
     ui.horizontal_wrapped(|ui|{
      ui.add_enabled_ui(!busy&&self.drag.is_none(),|ui|{ui.checkbox(&mut self.trim_edges,"Recortar bordes").on_hover_text("Arrastra la mitad izquierda o derecha. Las dos imágenes muestran la secuencia actual alrededor del borde. Esc cancela.");});
      let at=self.frame as i64;
-     let cuts=studio::editorial::cut_all(&v.document,at,v.status.revision);
+     let targets=self.tools.cut_targets(ui,v);
+     let cuts=studio::editorial::cut_targeted(&v.document,at,v.status.revision,targets);
      let shortcut=self.graphic_gesture.is_none()&&!ctx.wants_keyboard_input()&&ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL|egui::Modifiers::SHIFT,self.panel.cut_key()));
      let enabled=!busy&&!cuts.is_empty()&&cuts.len()<=64&&self.drag.is_none();
      let button=components::action(ui,enabled,format!("Cortar {} pistas de video",cuts.len()),true)

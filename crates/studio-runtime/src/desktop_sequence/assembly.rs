@@ -45,7 +45,7 @@ impl Desk {
         self.playing = None;
         self.live = false;
     }
-    pub fn media(&mut self, ui: &mut egui::Ui, v: &View, frame: u64) -> Option<Action> {
+    pub fn media(&mut self, ui: &mut egui::Ui, v: &View, frame: u64, selected:Option<&str>) -> Option<Action> {
         let mut action = None;
         ui.collapsing(
             format!("Bandeja de medios · {} por importar", self.queue.len()),
@@ -177,6 +177,7 @@ impl Desk {
                             self.length,
                             &self.track,
                             frame as i64,
+                            selected,
                         )
                     }
                 }
