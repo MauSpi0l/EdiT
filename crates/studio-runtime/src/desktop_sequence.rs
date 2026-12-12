@@ -339,7 +339,7 @@ impl Workspace {
      ui.small(format!("RMS {rms:.1} dBFS · Hold {:.1} dBFS",db(m.held()[i])));
     }
     ui.small("Última ventana PCM entregada al dispositivo (20 ms, salvo final). No true peak ni LUFS.");
-   }else{ui.small(match m.phase(){0=>"Preparando mezcla verificada…",1=>"Esperando primera ventana…",2=>"Esperando lectura…",_=>"Escucha finalizada · sin señal en vivo"});}
+   }else{ui.small(match m.phase(){0=>"Preparando mezcla verificada…",1=>"Esperando primera ventana…",2=>"Esperando lectura…",4=>"Analizando sonoridad del intervalo…",_=>"Escucha finalizada · sin señal en vivo"});}
    if let Some(p)=m.prepared(){if let Some(b)=p.timeline.at_submitted(m.submitted()){
     ui.collapsing("Pistas y buses · bloque preparado en posición enviada",|ui|{
      for (label,v) in p.tracks.iter().zip(&b.tracks).chain(p.buses.iter().zip(&b.buses)){ui.label(format!("{label} · pico {:.1} / RMS {:.1} dBFS",db(v[0]as f64),db(v[1]as f64)));}
@@ -353,6 +353,10 @@ impl Workspace {
     if m.submitted()>0{ui.label(format!("Máximo tiempo tap {:.2} µs",ns as f64/1000.));}
     ui.small("No latencia física loopback ni tiempo total de callback.");
    });
+   if let Some(s)=m.advanced(){ui.collapsing("Análisis del intervalo completo",|ui|{
+    for (label,v) in [("Integrada LUFS",s.integrated_lufs),("Momentánea máxima LUFS",s.momentary_max_lufs),("Corta máxima LUFS",s.short_term_max_lufs),("Pico interpolado 4x · estimación dBTP",s.estimated_true_peak_db)]{if let Some(v)=v{ui.label(format!("{label}: {v:.2}"));}else{ui.small(format!("{label}: no disponible"));}}
+    ui.small("Pico interpolado no cualificado según Annex 2; sonoridad de selección, no medición continua.");
+   });}
   }
   #[cfg(not(feature="native-audio"))]ui.small("Disponible con compilación native-audio; escucha FFplay sin telemetría.");
  }

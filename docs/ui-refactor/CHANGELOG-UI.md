@@ -31,3 +31,6 @@
 
 ## Q02.5 — telemetría acústica
 - Escucha nativa V2 opt-in mediante PCM verificado y transporte CPAL existente; tap post-drain, mailbox atómico, peak/RMS L/R, 20 ms nominales. UI distingue escucha real, preparación y fin. Sin medidores de pista vivos, ni telemetría FFplay; pruebas y certificación física pendientes.
+
+## Q02.5b–d
+- Corrige E0500 del medidor inicial, agrega diagnóstico de dispositivo, peak hold, resúmenes de pista/bus sincronizados al cursor de envío, análisis acotado de sonoridad/pico interpolado tras escucha. No certificación física ni dBTP normativo. Candidato dependiente.

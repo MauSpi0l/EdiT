@@ -261,3 +261,16 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
 }
 
 #[test]fn audio_meter_block_alignment(){let mut m=MeterTimeline::default();m.push(0,2,&[(0.5,1.)],&[(0.25,0.25)]).unwrap();m.push(2,1,&[(1.,2.)],&[(0.5,0.5)]).unwrap();assert!(m.at_submitted(0).is_none());assert_eq!(m.at_submitted(2).unwrap().tracks[0],[0.5,0.5]);assert_eq!(m.at_submitted(3).unwrap().buses[0],[0.5,0.5]);assert!(m.at_submitted(4).is_none());}
+
+#[test]fn audio_meter_graph_cache_parity(){
+ let r=Runner::default();let tmp=Temp::new(&env::temp_dir()).unwrap();let dir=&tmp.0;
+ let source=dir.join("src.raw");let mut f=File::create(&source).unwrap();
+ for _ in 0..2048{for x in [0.5f32,-0.5]{f.write_all(&x.to_le_bytes()).unwrap();}}drop(f);
+ let m=Manifest{schema:1,sample_rate:48000,frames:2048,master_gain:1.,buses:vec![Bus{id:"b".into(),gain:0.5}],tracks:vec![Track{id:"t".into(),bus:"b".into(),gain:0.5,balance:0.,mute:false,solo:false,clips:vec![Clip{path:"src.raw".into(),sha256:hash(&source).unwrap(),at:0,source_start:0,frames:2048,gain_start:1.,gain_end:1.}]}]};
+ let manifest=dir.join("m.json");fs::write(&manifest,serde_json::to_vec(&m).unwrap()).unwrap();let cache=dir.join("cache");let mut a=MeterTimeline::default();let mut b=MeterTimeline::default();
+ let ra=render_cached_metered(&manifest,&dir.join("a.raw"),0,2048,&r,&cache,64,Some(&mut a)).unwrap();
+ let rb=render_cached_metered(&manifest,&dir.join("b.raw"),0,2048,&r,&cache,64,Some(&mut b)).unwrap();
+ assert_eq!(ra.output_sha256,rb.output_sha256);assert_eq!(a.blocks.len(),b.blocks.len());
+ assert_eq!(a.blocks[0].tracks,b.blocks[0].tracks);assert_eq!(a.blocks[0].buses,b.blocks[0].buses);
+ assert_eq!(a.blocks[0].tracks[0],[0.25,0.25]);assert_eq!(a.blocks[0].buses[0],[0.125,0.125]);
+}

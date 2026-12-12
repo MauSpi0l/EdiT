@@ -12,6 +12,7 @@ pub struct Meter {
     phase:AtomicU8,
     hold:AtomicU64,submitted:AtomicU64,misses:AtomicU64,underruns:AtomicU64,lag:AtomicU64,tap_max_ns:AtomicU64,first:AtomicU64,
     prepared:OnceLock<Prepared>,
+    advanced:OnceLock<crate::audio_loudness::ExcerptSummary>,
 }
 pub struct Prepared{pub timeline:crate::audio_graph::MeterTimeline,pub tracks:Vec<String>,pub buses:Vec<String>}
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -30,6 +31,9 @@ impl Meter {
      if got!=0{if self.submitted.load(Ordering::Relaxed)==0{self.first.store(first_us.saturating_add(1),Ordering::Relaxed);}self.submitted.fetch_add(got as u64,Ordering::Release);}
     }
     pub fn phase(&self)->u8 { self.phase.load(Ordering::Acquire) }
+    pub fn advanced(&self)->Option<&crate::audio_loudness::ExcerptSummary>{self.advanced.get()}
+    pub(crate) fn set_advanced(&self,p:crate::audio_loudness::ExcerptSummary){let _=self.advanced.set(p);}
+    pub(crate) fn analyzing(&self){self.phase.store(4,Ordering::Release);}
     pub fn finish(&self){self.phase.store(3,Ordering::Release);}
     pub fn reading(&self)->Option<Reading>{
         if self.phase()!=2{return None}
