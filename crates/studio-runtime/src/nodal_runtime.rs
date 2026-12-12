@@ -95,3 +95,21 @@ pub fn auto_spatial(p:&Path,out:&Path,r:&Runner)->Result<Value>{
 pub fn refine_camera(p:&Path,out:&Path,r:&Runner)->Result<Value>{
  if out.exists()||fs::metadata(p)?.len()>4*1024*1024{return Err(err("bounded pose request and new receipt required"))}let digest=hash(p)?;let q:douno_linear_render::nodal::reconstruction::RefineRequest=serde_json::from_reader(BufReader::new(File::open(p)?))?;let report=douno_linear_render::nodal::reconstruction::refine(&q,&||r.check().is_err())?;if hash(p)?!=digest{return Err(err("pose request changed"))}let v=json!({"engine":"e17_pose_refine","request_sha256":digest,"report":report,"applied":false});save_new(out,&v)?;Ok(v)
 }
+
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]
+struct JournalSpatial{revision:u64,document_sha256:String,side:u32,request:douno_linear_render::nodal::automatic::Request}
+/// Only explicitly selected journal frames; audit sidecar, never a timeline mutation.
+pub fn journal_spatial(journal:&Path,p:&Path,out:&Path,r:&Runner)->Result<Value>{
+ if out.exists()||fs::metadata(p)?.len()>4*1024*1024{return Err(err("new bounded journal spatial request required"))}
+ let root=journal.canonicalize()?;if parent(out).canonicalize()?.starts_with(&root){return Err(err("spatial sidecar must be outside journal"))}
+ let input_sha=hash(p)?;let mut cfg:JournalSpatial=serde_json::from_reader(BufReader::new(File::open(p)?))?;
+ let q=&mut cfg.request;if !(64..=384).contains(&cfg.side)||!(2..=16).contains(&q.views.len()){return Err(err("journal spatial selection budget"))}
+ let status=commands::status(&root)?;if status.revision!=cfg.revision||status.document_sha256!=cfg.document_sha256{return Err(err("stale spatial journal revision"))}
+ let mut rasters=BTreeMap::new();for v in &mut q.views{r.check()?;let(w,h,pixels,_)=sequence::nodal_source(&root,cfg.revision,&cfg.document_sha256,v.frame,cfg.side,r)?;if (w as usize,h as usize)!=(q.width,q.height)||pixels.iter().any(|p|p.a!=1.){return Err(err("opaque SDR source and exact calibration extent required"))}
+ let bytes:Vec<u8>=pixels.iter().flat_map(|p|p.rgb.map(|x|(douno_linear_render::compositor::encode_srgb(x)*255.).round()as u8)).collect();use sha2::Digest;v.raster_sha256=format!("{:x}",sha2::Sha256::digest(&bytes));if rasters.insert(v.frame,bytes).is_some(){return Err(err("duplicate journal view"))}}
+ q.source_sha256=cfg.document_sha256.clone();let report=douno_linear_render::nodal::automatic::run(q,&rasters,&||r.check().is_err())?;
+ let graph=report.dense.as_ref().and_then(|d|d.mesh.as_ref()).map(|mesh|json!({"schema":1,"width":q.width,"height":q.height,"domain":"linear709","output":"switch","nodes":[{"id":"source","op":"source","source":"journal"},{"id":"geometry","op":"mesh3d","mesh":mesh},{"id":"preview","op":"merge","background":"source","foreground":"geometry","opacity":1.},{"id":"switch","op":"frame_switch","base":"source","spatial":"preview","ranges":[[q.reference_frame,q.reference_frame.saturating_add(1)]]}]}));
+ let now=commands::status(&root)?;if now.revision!=cfg.revision||now.document_sha256!=cfg.document_sha256||hash(p)?!=input_sha{return Err(err("journal spatial evidence changed"))}
+ let receipt=json!({"engine":"e17_journal_spatial_audition","journal":root,"revision":cfg.revision,"document_sha256":cfg.document_sha256,"request_sha256":input_sha,"side":cfg.side,"selected_frames":q.views.iter().map(|v|v.frame).collect::<Vec<_>>(),"view_raster_sha256":q.views.iter().map(|v|(&v.frame,&v.raster_sha256)).collect::<Vec<_>>(),"report":report,"graph":graph,"applied":false,"scope":"read-only composed SDR snapshot; supplied calibrated camera geometry, not arbitrary footage or timeline delivery"});
+ save_new(out,&receipt)?;Ok(receipt)
+}
