@@ -6,6 +6,7 @@ use eframe::egui::{self,Color32,RichText,Stroke,Vec2,Rect,Pos2};
 use std::{path::PathBuf,sync::{mpsc,atomic::Ordering},time::{Duration,SystemTime,UNIX_EPOCH}};
 mod tools;
 mod trim;
+mod nodes;
 const IRIS:Color32=Color32::from_rgb(166,160,244);
 enum Done { Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
 #[derive(Clone,Copy)]
@@ -302,18 +303,13 @@ impl Workspace {
       ui.collapsing("Efectos en cadena · SDR",|ui|{
        use studio::editorial::{LookStep,append_step};
        if let Some(fx)=v.document.effects.get(&format!("color:{id}")){
-        let p=&fx.parameters["program"];
-        if let Some(nodes)=p["nodes"].as_array(){
-         ui.small("0 · Original");
-         for (i,n) in nodes.iter().enumerate(){
-          let label=if n["op"]=="mix"{format!("Mezcla {} + {}",n["a"],n["b"])}
-           else{format!("Color desde {}",n["input"])};
-          ui.small(format!("{} · {label}",i+1));
-         }
-         ui.small(format!("Salida {} · los pasos se añaden antes de la LUT",p["output"]));
-        }else{ui.small("Programa HDR · usa los controles HDR");}
+        if let Ok(op)=serde_json::from_value::<Edit>(fx.parameters.clone()){
+         let local=(self.frame as i64)-item.timeline.start.ticks;
+         let at=(local>=0&&(self.frame as i64)<item.timeline.end_exclusive.ticks).then_some(local as u64);
+         ui.add_enabled_ui(!item.locked,|ui|{if let Some(a)=nodes::panel(ui,op,at,self.strength){action=Some(a);}});
+        }
        }
-       ui.add(egui::Slider::new(&mut self.strength,1..=100).text("Intensidad %"));
+       ui.add(egui::Slider::new(&mut self.strength,0..=100).text("Intensidad %"));
        ui.small("Cada clic añade un paso. Deshacer quita el último cambio.");
        ui.horizontal_wrapped(|ui|{
         for (name,step) in [("Blanco y negro",LookStep::Monochrome),("Más contraste",LookStep::Contrast),("Más luz",LookStep::Light),("Suavizar color",LookStep::Muted)]{
@@ -354,6 +350,7 @@ impl Workspace {
        if ui.add(egui::DragValue::new(&mut angle).range(-3600.0..=3600.0).suffix("°").prefix("Rotación ")).changed(){m.rotation_mdeg=(angle*1000.).round() as i32;}
        let mut opacity=m.opacity_ppm as f64/10000.;
        if ui.add(egui::Slider::new(&mut opacity,0.0..=100.0).text("Opacidad %")).changed(){m.opacity_ppm=(opacity*10000.).round() as u32;}
+       if (item.timeline.start.ticks..item.timeline.end_exclusive.ticks).contains(&(self.frame as i64)){nodes::opacity(ui,m,self.frame-item.timeline.start.ticks as u64);}
        let mut ev=m.exposure_milli_ev as f64/1000.;
        if ui.add(egui::Slider::new(&mut ev,-4.0..=4.0).text("Luz EV")).changed(){m.exposure_milli_ev=(ev*1000.).round() as i32;}
        if let Source::Media(source)=&item.source{
