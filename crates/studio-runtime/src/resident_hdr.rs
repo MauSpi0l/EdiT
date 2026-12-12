@@ -68,7 +68,7 @@ fn native_receipt_body(input:&mut impl Read,pts:i64,bits:u8,opens:usize)->Result
  if (word(0)as i64).abs_diff(pts)>1||word(8)==0||word(8)>768*1024*1024||word(16)!=opens as u64||c[0]!=0||c[3]>3||c.iter().any(|&x|x>((1u32<<bits)-1))||[(1,2),(4,5),(6,7)].iter().any(|&(x,y)|c[x]>c[y]){return Err(err("native timeline receipt mismatch"))}
  Ok(word(8))
 }
-struct Pipe{out:ChildStdin,input:ChildStdout,frame:u64,raw:Vec<u8>,uploads:u64,layers:u64,uniform:u64,native:Option<NativeState>,last_scope:Option<Instant>}
+struct Pipe{out:ChildStdin,input:ChildStdout,frame:u64,raw:Vec<u8>,uploads:u64,layers:u64,uniform:u64,native:Option<NativeState>,last_scope:Option<Instant>,scope_interval:Duration}
 impl Pipe{
  fn packet(&mut self,tag:&[u8;4],data:&[u8])->Result<()>{self.out.write_all(&header(tag,self.frame,data.len())?)?;self.out.write_all(data)?;Ok(())}
  fn prepare(&mut self,e:&mut linear::Engine<'_>,frame:u64,slot:u32,cfg:&linear::hdr_delivery::Settings,cancel:&AtomicBool,bands:Option<(&[(usize,&[u8])],&linear::hdr_pipeline::BrowserTransform)>)->Result<Value>{
@@ -90,7 +90,7 @@ impl Pipe{
  fn show(&mut self,frame:u64,slot:u32,scopes:bool,draft:bool)->Result<Value>{
   let t=Instant::now();self.frame=frame;self.packet(b"SHOW",&slot.to_le_bytes())?;self.out.flush()?;response(&mut self.input,b"DONE",Some(frame))?;
   let mut receipt=json!({"frame":frame,"present_ack_ms":t.elapsed().as_millis(),"packed_frame_pipe_bytes":0,"scope":"same-device GPU CopyResource then DXGI Present S_OK; not actual display event"});
-  if scopes&&self.last_scope.is_none_or(|at|at.elapsed()>=Duration::from_millis(125)){
+  if scopes&&self.last_scope.is_none_or(|at|at.elapsed()>=self.scope_interval){
    self.last_scope=Some(Instant::now());let scope_start=Instant::now();let mut packet=[0u8;8];packet[..4].copy_from_slice(&slot.to_le_bytes());packet[4..].copy_from_slice(&u32::from(draft).to_le_bytes());self.packet(b"SCOP",&packet)?;self.out.flush()?;response(&mut self.input,b"SC02",Some(frame))?;
    let mut status=[0u8;4];self.input.read_exact(&mut status)?;match u32::from_le_bytes(status){
     0=>{receipt["scope_sample"]=json!({"ready":false,"readback_bytes":0});},
@@ -99,7 +99,8 @@ impl Pipe{
      receipt["scope_sample"]=json!({"ready":true,"frame":sampled,"width":64,"height":36,"readback_bytes":raw.len(),"draft":kind==1,"compile_and_setup_us":compile,"issue_us":issue,"map_us":map,"dispatch_gpu_ns":(gpu!=u64::MAX).then_some(gpu),"words":words});},
     _=>return Err(err("Invalid scope mailbox status"))
    }
-   receipt["scope_sample"]["pipe_roundtrip_us"]=json!(scope_start.elapsed().as_micros());
+   let elapsed=scope_start.elapsed();receipt["scope_sample"]["pipe_roundtrip_us"]=json!(elapsed.as_micros());
+   self.scope_interval=elapsed.saturating_mul(16).clamp(Duration::from_millis(125),Duration::from_secs(2));receipt["scope_sample"]["next_interval_ms"]=json!(self.scope_interval.as_millis());
   }Ok(receipt)
  }
 }
@@ -205,7 +206,7 @@ impl Session{
   let mut child=cmd.spawn()?;let out=child.stdin.take().ok_or("Missing resident input")?;let input=child.stdout.take().ok_or("Missing resident output")?;
   let(tx,rx)=mpsc::sync_channel::<Work>(1);let(ready,init)=mpsc::sync_channel::<Result<()>>(1);let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();let journal=j.to_path_buf();let hash=digest.to_owned();
   let thread=std::thread::spawn(move||{
-   let mut pipe=Pipe{out,input,frame:0,raw:vec![],uploads:0,layers:0,uniform:0,last_scope:None,native:unified.then(||NativeState{slots:[None,None],active:vec![],clock:0,opens:0,evictions:0,hits:0,declines:0,advance_us:0,blocked:HashMap::new(),cancel:stop.clone(),layers:0,advances:0,command_bytes:0,logical_gpu_bytes:0})};
+   let mut pipe=Pipe{out,input,frame:0,raw:vec![],uploads:0,layers:0,uniform:0,last_scope:None,scope_interval:Duration::from_millis(125),native:unified.then(||NativeState{slots:[None,None],active:vec![],clock:0,opens:0,evictions:0,hits:0,declines:0,advance_us:0,blocked:HashMap::new(),cancel:stop.clone(),layers:0,advances:0,command_bytes:0,logical_gpu_bytes:0})};
    let cfg=linear::hdr_delivery::Settings::default();
    let prepared=(||->Result<_>{response(&mut pipe.input,b"OKAY",None)?;let(lease,t,mut style,_,_)=sequence::GraphicLease::open(&journal,rev,&hash,true)?;style.render.provider=linear::tiles::Provider::Cpu;style.render.tile_size=style.render.tile_size.min(512);Ok((lease,t,style))})();
    let(lease,t,style)=match prepared{Ok(v)=>v,Err(e)=>{let _=ready.send(Err(e));return}};

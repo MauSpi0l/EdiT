@@ -181,9 +181,45 @@ $('applyAudio').onclick=()=>work(async()=>{
 
 // Independent bounded preparation and presentation tickets. Audio is scheduled
 // immediately on ready PCM; the displayed frame follows the audio clock.
+
+// Compact committed PQ10 sample only. Reuse bounded density and raster storage.
+const liveScope={sample:null,counts:new Uint16Array(128*96*3),lut:Float64Array.from({length:1024},(_,i)=>{
+ const p=Math.pow(i/1023,32/2523);return 10000*Math.pow(Math.max(p-3424/4096,0)/(2413/128-2392/128*p),16384/2610);
+}),last:-1,image:null};
+function resetAvInstruments(){liveScope.sample=null;liveScope.last=-1;$('liveHdrScopeStatus').textContent='Esperando muestra PQ10 comprometida';$('liveHdrCanvas').getContext('2d').clearRect(0,0,128,96);$('liveLufs').textContent='M — · S — · I —';}
+function drawLiveHdrScope(){
+ if(!$('liveHdrInstruments').open||!liveScope.sample)return;
+ const s=liveScope.sample,mode=$('liveHdrScopeMode').value,W=128,H=96,counts=liveScope.counts;counts.fill(0);
+ const row=n=>Math.max(0,Math.min(H-1,Math.round((1-Math.log1p(Math.max(0,n))/Math.log1p(10000))*(H-1))));
+ const add=(x,y,c)=>{x=Math.max(0,Math.min(W-1,Math.round(x)));y=Math.max(0,Math.min(H-1,Math.round(y)));counts[(y*W+x)*3+c]++;};
+ let max=0,sum=0;
+ for(let i=0;i<s.words.length;i++){const p=s.words[i]>>>0,r=p&1023,g=(p>>>10)&1023,b=(p>>>20)&1023,y=.2627*liveScope.lut[r]+.678*liveScope.lut[g]+.0593*liveScope.lut[b];max=Math.max(max,y);sum+=y;
+  const x=(i%64+.5)*2;
+  if(mode==='wave')add(x,row(y),1);
+  else if(mode==='hist')add(Math.log1p(y)/Math.log1p(10000)*(W-1),0,0);
+  else if(mode==='parade'){add((i%64+.5)/64*W/3,(1-r/1023)*(H-1),0);add((1+(i%64+.5)/64)*W/3,(1-g/1023)*(H-1),1);add((2+(i%64+.5)/64)*W/3,(1-b/1023)*(H-1),2);}
+  else{const l=.2627*r+.678*g+.0593*b,cb=(b-l)/(2*(1-.0593)*1023),cr=(r-l)/(2*(1-.2627)*1023);add((cb+.5)*(W-1),(.5-cr)*(H-1),1);}
+ }
+ const context=$('liveHdrCanvas').getContext('2d');const im=liveScope.image||(liveScope.image=context.createImageData(W,H)),rgba=im.data;
+ let peak=1;for(const v of counts)peak=Math.max(peak,v);
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){const k=y*W+x,off=k*4;rgba[off]=9;rgba[off+1]=11;rgba[off+2]=15;rgba[off+3]=255;
+  if(mode==='hist'){if(H-y<=counts[x*3]/peak*H){rgba[off]=242;rgba[off+1]=177;rgba[off+2]=52;}}
+  else{for(let c=0;c<3;c++)rgba[off+c]=Math.max(rgba[off+c],Math.round(255*Math.sqrt(counts[k*3+c]/peak)));}
+ }
+ context.putImageData(im,0,0);$('liveHdrScopeStatus').textContent='Cuadro '+s.frame+' · '+s.words.length+' muestras · Y máx/prom '+max.toFixed(1)+' / '+(sum/s.words.length).toFixed(1)+' nits · '+({wave:'Y log(1+nits)',hist:'Y log(1+nits)',parade:'RGB código PQ',vector:'Cb/Cr BT.2020 NCL'}[mode])+' · no calibración física';
+}
+function acceptLiveHdrScope(s,at){if(!s?.ready||s.draft!==false||!Number.isInteger(s.frame)||s.frame>at||s.frame<=liveScope.last||s.width!==64||s.height!==36||!Array.isArray(s.words)||s.words.length!==2304||s.words.some(w=>!Number.isInteger(w)||w<0||w>4294967295||(w>>>30)!==3))return;liveScope.last=s.frame;liveScope.sample=s;drawLiveHdrScope();}
+$('liveHdrScopeMode').onchange=drawLiveHdrScope;$('liveHdrInstruments').ontoggle=drawLiveHdrScope;
+function showLiveLufs(b,elapsed,origin){
+ if(!Array.isArray(b.loudness)){if(b.loudness===null)$('liveLufs').textContent='LUFS no disponible · PCM invalidado';return;}
+ const cursor=sampleAt(b.start)-origin+Math.max(0,Math.min(b.audio.length,elapsed));
+ let latest=null;for(const row of b.loudness){if(row.end_frame<=cursor)latest=row;else break;}
+ if(latest&&latest.end_frame!==b.loudnessShown){b.loudnessShown=latest.end_frame;const fmt=v=>Number.isFinite(v)?v.toFixed(1):'—';$('liveLufs').textContent='M '+fmt(latest.momentary)+' · S '+fmt(latest.short_term)+' · I '+fmt(latest.integrated)+' LUFS · reloj WebAudio, no salida física';}
+}
+
 async function playHdrAsync(){
  if(playing||busy||closed||!state)return;
- const stamp=state.status,first=integer('frame'),total=state.frames,mix=currentMix();
+ const stamp=state.status,first=integer('frame'),total=state.frames,mix=currentMix();resetAvInstruments();const origin=sampleAt(first);
  const generation=crypto.randomUUID(),epoch=++playEpoch,controller=new AbortController(),ctx=new AudioContext({latencyHint:'interactive'});
  audioContext=ctx;playAbort=controller;playing=true;invalidate();$('play').disabled=true;$('playAv').disabled=true;$('pause').disabled=false;
  const alive=()=>playing&&epoch===playEpoch&&!document.hidden,active=()=>epoch===playEpoch;
@@ -195,9 +231,9 @@ async function playHdrAsync(){
  const fetchWindow=async(start,release)=>{
   const count=Math.min(batch,total-start),t=performance.now();
   await call('hdr_async_submit',{start,count,release_before:release,mix});
-  await waitStatus(s=>s.ready?.start===start&&s.ready.count===count,180000);
+  const ready=await waitStatus(s=>s.ready?.start===start&&s.ready.count===count,180000);
   const pcm=await call('hdr_async_take',{start},true);
-  const b=hdrAudioDecode(pcm,start,count,ctx);b.start=start;b.ms=performance.now()-t;
+  const b=hdrAudioDecode(pcm,start,count,ctx);b.start=start;b.ms=performance.now()-t;b.loudness=ready.ready.loudness??null;
   timings.push(b.ms/count);if(timings.length>128)timings.shift();sizes.push(count);if(sizes.length>128)sizes.shift();
   const ordered=[...timings].sort((a,b)=>a-b),p95=ordered[Math.ceil(ordered.length*.95)-1],period=1000/fps();
   // Hysteresis: raise lookahead on sustained pressure; shrink only with headroom.
@@ -232,7 +268,7 @@ async function playHdrAsync(){
    let shown=-1;
    while(alive()&&ctx.currentTime<b.end){
     if(ctx.state!=='running')throw Error('Reloj de audio suspendido');
-    const elapsed=Math.floor((ctx.currentTime-b.anchor)*48000);
+    const elapsed=Math.floor((ctx.currentTime-b.anchor)*48000);if(elapsed>=0)showLiveLufs(b,elapsed,origin);
     let i=-1;while(i+1<b.n&&sampleAt(b.start+i+1)-sampleAt(b.start)<=elapsed)i++;
     if(i>=0&&i>shown){
      const at=b.start+i;dropped+=i-shown-1;shown=i;
@@ -243,7 +279,7 @@ async function playHdrAsync(){
      const receipt=await call('hdr_async_take_show',{frame:at});
      if(receipt.frame!==at)throw Error('Identidad de presentación HDR inválida');
      if(!alive())break;if(receipt.skipped){dropped++;continue}presented++;setMonitorFrame(at);if(receipt.active_route)$('monitorMode').textContent='HDR PQ10 · '+receipt.active_route;
-     if(receipt.scope_sample?.ready&&receipt.scope_sample.draft===false&&receipt.revision===stamp.revision&&receipt.document_sha256===stamp.document_sha256){const s=receipt.scope_sample;$('perf').dataset.scopeSample=JSON.stringify({frame:s.frame,readback_bytes:s.readback_bytes,compile_and_setup_us:s.compile_and_setup_us,issue_us:s.issue_us,map_us:s.map_us,dispatch_gpu_ns:s.dispatch_gpu_ns,pipe_roundtrip_us:s.pipe_roundtrip_us});$('monitorMode').textContent+=' · scope '+s.frame+' · '+(s.dispatch_gpu_ns==null?'GPU sin reloj':(s.dispatch_gpu_ns/1e6).toFixed(3)+' ms GPU');}
+     if(receipt.scope_sample?.ready&&receipt.scope_sample.draft===false&&receipt.revision===stamp.revision&&receipt.document_sha256===stamp.document_sha256){const s=receipt.scope_sample;acceptLiveHdrScope(s,at);$('perf').dataset.scopeSample=JSON.stringify({frame:s.frame,readback_bytes:s.readback_bytes,compile_and_setup_us:s.compile_and_setup_us,issue_us:s.issue_us,map_us:s.map_us,dispatch_gpu_ns:s.dispatch_gpu_ns,pipe_roundtrip_us:s.pipe_roundtrip_us});$('monitorMode').textContent+=' · scope '+s.frame+' · '+(s.dispatch_gpu_ns==null?'GPU sin reloj':(s.dispatch_gpu_ns/1e6).toFixed(3)+' ms GPU');}
      if(firstPaint===null)firstPaint=performance.now();
      maxAckLatenessMs=Math.max(maxAckLatenessMs,(ctx.currentTime-b.anchor-(sampleAt(at)-sampleAt(b.start))/48000)*1000);
      say('HDR A/V · '+at+' · saltos '+dropped+' · pausas '+stalls);
@@ -251,6 +287,7 @@ async function playHdrAsync(){
     if(shown===b.n-1)break;await delay(5);
    }
    if(!alive())break;dropped+=Math.max(0,b.n-1-shown);
+   while(alive()&&ctx.currentTime<b.end){showLiveLufs(b,Math.floor((ctx.currentTime-b.anchor)*48000),origin);await delay(5)}if(alive())showLiveLufs(b,b.audio.length,origin);
    // Never force a late final frame after its audio interval.
    if(!pending)break;
    const result=await pending;if(result.error)throw result.error;b=result.b;

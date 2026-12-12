@@ -100,7 +100,7 @@ impl Scopes {
         let stamp=shown.map(|frame|Stamp{epoch,frame});
         let can=ready&&shown==Some(current)&&self.job.is_none()&&!rgb.is_empty();
         ui.checkbox(&mut self.auto,"Refresco adaptativo (cuadros preparados)");
-        let interval=adaptive_interval(self.last_cost);
+        let total=self.last_cost.saturating_add(Duration::from_micros(self.copy_us.min(u64::MAX as u128)as u64)).saturating_add(Duration::from_micros(self.upload_us.min(u64::MAX as u128)as u64));let interval=adaptive_interval(total);
         let manual=crate::desktop_components::action(ui,can,"Analizar cuadro visible",true).clicked();
         let changed=stamp.is_some()&&stamp!=self.last_requested;
         let due=self.last_start.is_none_or(|t|t.elapsed()>=interval);
