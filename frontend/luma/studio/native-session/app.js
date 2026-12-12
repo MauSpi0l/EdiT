@@ -237,7 +237,7 @@ async function playHdrAsync(){
      await waitStatus(s=>s.present_ready===at,120000);
      const receipt=await call('hdr_async_take_show',{frame:at});
      if(receipt.frame!==at)throw Error('Identidad de presentación HDR inválida');
-     if(!alive())break;if(receipt.skipped){dropped++;continue}presented++;setMonitorFrame(at);
+     if(!alive())break;if(receipt.skipped){dropped++;continue}presented++;setMonitorFrame(at);if(receipt.active_route)$('monitorMode').textContent='HDR PQ10 · '+receipt.active_route;
      if(firstPaint===null)firstPaint=performance.now();
      maxAckLatenessMs=Math.max(maxAckLatenessMs,(ctx.currentTime-b.anchor-(sampleAt(at)-sampleAt(b.start))/48000)*1000);
      say('HDR A/V · '+at+' · saltos '+dropped+' · pausas '+stalls);
@@ -252,8 +252,8 @@ async function playHdrAsync(){
   while(alive()&&ctx.currentTime<endTime)await delay(5);
   if(alive()){
    const backend=check(await call('hdr_async_status')),elapsed=Math.max(1,performance.now()-(firstPaint??started));
-   const metrics={scope:'dxgi_present_ack_not_physical',first_frame_ms:firstPaint===null?null:firstPaint-started,elapsed_ms:elapsed,requested_frames:requested,presented_frames:presented,dropped_frames:dropped,rebuffer_events:stalls,rebuffer_ms:rebufferMs,effective_ack_fps:presented*1000/elapsed,max_ack_lateness_ms:maxAckLatenessMs,adaptive_batch_limit:maxBatch,recent_batch_sizes:sizes,backend};
-   $('perf').dataset.metrics=JSON.stringify(metrics);$('perf').textContent=metrics.effective_ack_fps.toFixed(1)+' ACK/s · '+dropped+' saltos · '+stalls+' pausas · P99 video '+(backend.video_p99_us??0)/1000+' ms';
+   const metrics={scope:'dxgi_present_ack_not_physical',revision:stamp.revision,document_sha256:stamp.document_sha256,generation,requested_route:state.native_hdr?.requested_route,first_frame_ms:firstPaint===null?null:firstPaint-started,elapsed_ms:elapsed,requested_frames:requested,presented_frames:presented,dropped_frames:dropped,rebuffer_events:stalls,rebuffer_ms:rebufferMs,effective_ack_fps:presented*1000/elapsed,max_ack_lateness_ms:maxAckLatenessMs,adaptive_batch_limit:maxBatch,recent_batch_sizes:sizes,backend};
+   $('perf').dataset.metrics=JSON.stringify(metrics);const full=backend.e13_full_generation?.video;const p99=full?.p99_upper_us??backend.video_p99_us;$('perf').textContent=metrics.effective_ack_fps.toFixed(1)+' ACK/s · '+dropped+' saltos · '+stalls+' pausas · P99 video '+(p99==null?'N/D':(p99/1000).toFixed(2)+' ms')+' · fuera de plazo '+(full?.over_budget??'N/D')+'/'+(full?.samples??'N/D');
   }
  }catch(e){if(active())say(e.message)}finally{if(active())stopPlayback()}
 }
@@ -293,6 +293,7 @@ async function playAv(){
   if(alive()&&firstPaint!==null){const elapsed=Math.max(1,performance.now()-firstPaint),metrics={scope:hdr?'dxgi_present_ack_not_physical':'logical_canvas_updates_not_physical',first_frame_ms:firstPaint-started,elapsed_ms:elapsed,requested_frames:frame-initialFrame,presented_frames:presented,dropped_frames:dropped,rebuffer_events:stalls,rebuffer_ms:rebufferMs,effective_canvas_fps:presented*1000/elapsed,max_logical_lateness_ms:maxLogicalLatenessMs,rgba_allocations:monitorAllocations-alloc,rgba_reuses:monitorReuses-reuse,adaptive_batch_limit:maxBatch,recent_batch_sizes:sizes};$('perf').dataset.metrics=JSON.stringify(metrics);$('perf').textContent+=' · '+metrics.effective_canvas_fps.toFixed(1)+(hdr?' FPS de ACK DXGI · ':' FPS lógicos · ')+dropped+' saltos · '+rebufferMs.toFixed(0)+' ms buffer';}
  }catch(e){if(active())say(e.message)}finally{if(active())stopPlayback()}
 }
+$('exportPerf').onclick=()=>{const raw=$('perf').dataset.metrics;if(!raw){say('No hay una medición de reproducción terminada');return}const url=URL.createObjectURL(new Blob([raw],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='edit-playback-metrics.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};
 $('playAv').onclick=()=>playAv().catch(e=>{stopPlayback();say(e.message)});
 
 $('play').onclick=()=>{if(!state||closed)return;if(hdrSelected()){hdrPreference=false;updateHdrMode();rpc({method:'hdr_close'}).catch(e=>say(e.message));}play().catch(e=>{stopPlayback();say(e.message)})};

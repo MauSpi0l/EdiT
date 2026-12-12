@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
  [string]$Journal,
- [ValidateSet('Unified','Resident','Reference')][string]$HdrMode = 'Unified'
+ [ValidateSet('Unified','Resident','Reference')][string]$HdrMode = 'Unified',
+ [string]$TraceDirectory
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -18,12 +19,20 @@ foreach ($p in @($config.ffmpeg,$config.ffprobe)) {
 $oldFfmpeg=$env:DOUNO_FFMPEG
 $oldFfprobe=$env:DOUNO_FFPROBE
 $oldHdr=$env:EDIT_HDR_SURFACE
+$oldTrace=$env:EDIT_HDR_TRACE_DIR
+if ($TraceDirectory -and !$Journal) { throw 'HDR trace requires an explicit journal' }
 try {
  $env:DOUNO_FFMPEG = $config.ffmpeg
  $env:DOUNO_FFPROBE = $config.ffprobe
  if ($Journal) {
   $j = (Resolve-Path -LiteralPath $Journal).Path
   $env:EDIT_HDR_SURFACE = $HdrMode.ToLowerInvariant()
+  if ($TraceDirectory) {
+   $trace = [IO.Path]::GetFullPath($TraceDirectory)
+   if (Test-Path -LiteralPath $trace) { throw 'Trace directory must be new' }
+   [IO.Directory]::CreateDirectory($trace) | Out-Null
+   $env:EDIT_HDR_TRACE_DIR = $trace
+  }
   & $exe luma-session $j
  } else {
   & $exe gui
@@ -33,4 +42,5 @@ try {
  $env:DOUNO_FFMPEG=$oldFfmpeg
  $env:DOUNO_FFPROBE=$oldFfprobe
  $env:EDIT_HDR_SURFACE=$oldHdr
+ $env:EDIT_HDR_TRACE_DIR=$oldTrace
 }

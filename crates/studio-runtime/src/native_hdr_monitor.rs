@@ -97,7 +97,7 @@ impl Monitor{
   let timer=Instant::now();
   let _route=resident_hdr::HdrRoute::configured()?;
   let cap=Self::batch_limit(w,h);
-  if !available()||count==0||count as usize>cap||start.checked_add(count as u64).is_none_or(|z|z>total){return Err(err("HDR presenter or frame-window budget unavailable"))}
+  if count==0||count as usize>cap||start.checked_add(count as u64).is_none_or(|z|z>total){return Err(err("HDR presenter or frame-window budget unavailable"))}
   if self.key.as_ref().is_none_or(|(r,d)|*r!=rev||d!=digest)||self.w!=w||self.h!=h{
    self.clear();self.key=Some((rev,digest.into()));self.w=w;self.h=h;
   }
@@ -166,19 +166,19 @@ impl Monitor{
    if let Some(resident)=&mut self.resident{
     let frames=resident.cached_frames();
     match resident.show(frame){
-     Ok(v)=>return Ok(v),
+     Ok(mut v)=>{v["active_route"]=json!(resident.provider());return Ok(v)},
      Err(e) if resident_hdr::device_lost(e.as_ref())=>{
       // Do not replay an uncertain Present. Rebuild other published frames
       // on a fresh device, and explicitly mark this ticket skipped.
       self.recover_resident(j,rev,digest,&frames)?;
-      return Ok(json!({"frame":frame,"skipped":true,"reason":"device_lost","device_restarts":self.restarts,"recovered_frames":frames.len(),"scope":"no replay of uncertain Present; physical NOT_MEASURED"}))
+      return Ok(json!({"frame":frame,"skipped":true,"reason":"device_lost","active_route":"d3d11_resident_texture","device_restarts":self.restarts,"recovered_frames":frames.len(),"scope":"no replay of uncertain Present; physical NOT_MEASURED"}))
      },
      Err(e)=>return Err(e)
     }
    }
    let bytes=self.cache.iter().find(|e|e.frame==frame).ok_or("HDR frame not prepared")?.bytes.clone();
    let t=Instant::now();self.presenter.as_mut().ok_or("HDR presenter not open")?.present(frame,bytes)?;
-   Ok(json!({"frame":frame,"present_ack_ms":t.elapsed().as_millis(),"scope":"DXGI Present returned S_OK; not actual displayed event"}))
+   Ok(json!({"frame":frame,"present_ack_ms":t.elapsed().as_millis(),"active_route":"cpu_pq10_pipe","scope":"DXGI Present returned S_OK; not actual displayed event"}))
   })();match &result{Ok(v)=>self.last_present=Some(v.clone()),Err(_)=>self.clear()}result
  }
  pub(crate) fn stats(&self)->Value{json!({"provider":if let Some(s)=&self.resident{s.provider()}else if self.presenter.is_some(){"cpu_pq10_pipe"}else{"closed"},"device_restarts":self.restarts,"last_prepare":self.last_prepare,"last_present":self.last_present,"physical_certified":false})}

@@ -1,7 +1,7 @@
 name: Unified Native Device R13
 on:
   push:
-    branches: ['feature/ce2-interactive-gpu-studio']
+    branches: ['feature/ce2-interactive-gpu-studio','feature/editorial-e13*']
     paths: ['tools/native-hdr-presenter/**','crates/linear-render/**','crates/studio-runtime/**','.github/workflows/unified-device-r13.yml']
   pull_request:
     branches: [main]
@@ -77,3 +77,7 @@ jobs:
       - run: 'cargo +1.85.0 test --locked -p douno-studio --lib resident_hdr::'
       - run: 'cargo +1.85.0 test --locked -p douno-studio --lib native_hdr_monitor::'
       - run: 'cargo +1.85.0 test --locked -p douno-studio --lib hdr_async::'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check frontend/luma/studio/native-session/app.js
