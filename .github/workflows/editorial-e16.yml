@@ -30,6 +30,7 @@ jobs:
       - run: python scripts/e16_incremental_acceptance.py
       - run: python scripts/e17_selective_acceptance.py
       - run: python scripts/e17_reconstruction_acceptance.py
+      - run: python scripts/e17_auto_acceptance.py
       - run: python -m pip install psutil==6.1.1
       - run: python scripts/e16_professional.py
       - if: runner.os == 'Linux'
@@ -50,4 +51,5 @@ jobs:
             e16-professional-receipt.json
             e17-selective-receipt.json
             e17-reconstruction-receipt.json
+            e17-auto-receipt.json
           if-no-files-found: warn
