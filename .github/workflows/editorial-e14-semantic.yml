@@ -2,10 +2,10 @@ name: E14 semantic inference
 on:
   push:
     branches: ['feature/editorial-e14*']
-    paths: ['providers/audio-semantic/**','scripts/e14_semantic_acceptance.py','crates/studio-runtime/src/audio_separation.rs','.github/workflows/editorial-e14-semantic.yml']
+    paths: ['providers/audio-semantic/**','scripts/e14_semantic_acceptance.py','scripts/e14_trained_model_smoke.py','crates/studio-runtime/src/audio_separation.rs','.github/workflows/editorial-e14-semantic.yml']
   pull_request:
     branches: [main]
-    paths: ['providers/audio-semantic/**','scripts/e14_semantic_acceptance.py','crates/studio-runtime/src/audio_separation.rs','.github/workflows/editorial-e14-semantic.yml']
+    paths: ['providers/audio-semantic/**','scripts/e14_semantic_acceptance.py','scripts/e14_trained_model_smoke.py','crates/studio-runtime/src/audio_separation.rs','.github/workflows/editorial-e14-semantic.yml']
 permissions:
   contents: read
 jobs:
@@ -41,11 +41,14 @@ jobs:
         run: |
           if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { throw 'ffmpeg failed' } }
       - run: python scripts/e14_semantic_acceptance.py
+      - if: runner.os == 'Linux'
+        run: python scripts/e14_trained_model_smoke.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: e14-semantic-${{ matrix.os }}
           path: |
             e14-semantic-receipt.json
+            e14-trained-model-receipt.json
             providers/audio-semantic/Cargo.lock
           if-no-files-found: warn
