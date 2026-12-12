@@ -28,7 +28,7 @@ fn prepare_mode_scene(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::
     let seq=&doc.sequence;
     seq.validate()?;
     let clock=timebase::Clock::new(seq.profile.fps)?;clock.check_duration(seq.frames.try_into()?)?;
-    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"|"color_program_v1"|"temporal_mask_v1"|"projective_placement_v1"|"graphic_matte_v1"))||seq.tracks.iter().filter(|t|!matches!(t.role,Role::Video|Role::Graphics)).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
+    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"|"color_program_v1"|"temporal_mask_v1"|"projective_placement_v1"|"graphic_matte_v1"|"title_style_v1"))||seq.tracks.iter().filter(|t|!matches!(t.role,Role::Video|Role::Graphics)).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
         return Err(err("Unsupported sequence-local effect; no style is silently dropped"));
     }
     let frames=seq.frames as u64;
@@ -153,12 +153,12 @@ fn prepare_mode_scene(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::
                     s.id=i.id.clone();s.frames=n;s.title=comp.text.clone();s.template=comp.template.clone();
                     if n<read_frames(&s.title)||s.title.chars().count()>80||s.title.chars().any(char::is_control)||!matches!(s.template.as_str(),"rise"|"slide"|"center") {return Err(err("Unsupported title interval or template"))}
                     let before=style.motion.layers.len();
-                    typography::append(&original,&s,w,h,&mut style.motion)?;
+                    let title_style=commands::title_style(&doc,&i.id)?;typography::append_styled(&original,&s,w,h,&mut style.motion,title_style.as_ref())?;
                     for layer in &mut style.motion.layers[before..] {
                         if layer.end!=n {return Err(err("Title duration differs from its explicit range"))}
                         layer.start+=at; layer.end+=at;
                     }
-                    for fx_id in &i.effects{let fx=doc.effects.get(fx_id).ok_or("Missing graphic matte")?;if fx.owner!=i.id||fx.domain!="graphic_matte_v1"||fx.digest!=key(&fx.parameters)?{return Err(err("Invalid graphic effect"))}let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;commands::graphic_matte_binding(&doc,&op)?;let commands::Edit::SetGraphicMatte{mask,inside,first,..}=op else{return Err(err("Invalid graphic matte operation"))};let dims=if let Some(v)=geometry_cache.get(asset){*v}else{let v=source_geometry(r,Path::new(&s.path),hdr.is_none()&&original.assume_sdr)?;geometry_cache.insert(asset.clone(),v);v};style.graphic_mattes.push(linear::graphic_matte::GraphicMatte{layers:style.motion.layers[before..].iter().map(|l|l.id.clone()).collect(),start:u64::try_from(owner.timeline.start.ticks)?.checked_add(first).ok_or("Graphic matte range overflow")?,mask,source_size:dims.map(|v|v as u32),cover:original.fit=="cover",inside});}
+                    for fx_id in &i.effects{let fx=doc.effects.get(fx_id).ok_or("Missing graphic matte")?;if fx.domain=="title_style_v1"{continue}if fx.owner!=i.id||fx.domain!="graphic_matte_v1"||fx.digest!=key(&fx.parameters)?{return Err(err("Invalid graphic effect"))}let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;commands::graphic_matte_binding(&doc,&op)?;let commands::Edit::SetGraphicMatte{mask,inside,first,..}=op else{return Err(err("Invalid graphic matte operation"))};let dims=if let Some(v)=geometry_cache.get(asset){*v}else{let v=source_geometry(r,Path::new(&s.path),hdr.is_none()&&original.assume_sdr)?;geometry_cache.insert(asset.clone(),v);v};style.graphic_mattes.push(linear::graphic_matte::GraphicMatte{layers:style.motion.layers[before..].iter().map(|l|l.id.clone()).collect(),start:u64::try_from(owner.timeline.start.ticks)?.checked_add(first).ok_or("Graphic matte range overflow")?,mask,source_size:dims.map(|v|v as u32),cover:original.fit=="cover",inside});}
                 }
             }
         }

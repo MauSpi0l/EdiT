@@ -9,12 +9,13 @@ mod trim;
 mod nodes;
 const IRIS:Color32=Color32::from_rgb(166,160,244);
 use studio::timeline_tracking::guided::{self,Seed};
-enum Done { RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
+use studio::typography::kinetic as kt;
+enum Done { Kinetic(String,kt::Style,Vec<kt::AxisInfo>), RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
 #[derive(Clone,Copy)]
 enum MixAction { Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 pub struct Workspace {
- title_edit:Option<(String,String,String)>,roto_first:u64,roto_end:u64,roto_seed:Option<(Seed,egui::TextureHandle)>,roto_points:Vec<[u32;2]>,roto_draft:Option<studio::timeline_tracking::roto::Draft>,roto_preview:Option<egui::TextureHandle>,roto_at:usize,roto_alpha:bool,roto_soft:bool,roto_reviewed:bool,
+ kinetic_edit:Option<(String,kt::Style,Vec<kt::AxisInfo>)>,title_edit:Option<(String,String,String)>,roto_first:u64,roto_end:u64,roto_seed:Option<(Seed,egui::TextureHandle)>,roto_points:Vec<[u32;2]>,roto_draft:Option<studio::timeline_tracking::roto::Draft>,roto_preview:Option<egui::TextureHandle>,roto_at:usize,roto_alpha:bool,roto_soft:bool,roto_reviewed:bool,
  ot_path:String,angle_len:i64,
  seed:Option<(Seed,egui::TextureHandle)>,proposal:Option<Request>,region_size:u32,
  pair:Option<trim::Pair>,trim_edges:bool,tools:tools::Tools,
@@ -29,7 +30,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,mask_request:String::new(),max_jump:15,max_ratio:2,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,mask_request:String::new(),max_jump:15,max_ratio:2,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mix.json").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,monitor:preview::Session::new(),texture:None,waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
@@ -42,7 +43,7 @@ impl Workspace {
   self.frame=self.frame.min(v.document.sequence.frames.saturating_sub(1) as u64);
   let total=v.document.sequence.frames.max(1) as u64;self.audio_start=self.audio_start.min(total-1);self.audio_end=self.audio_end.clamp(self.audio_start+1,total);
   self.mix.tracks.retain(|id,_|v.document.sequence.tracks.iter().any(|t|&t.id==id&&matches!(t.role,Role::Dialogue|Role::Music)));self.mix.dialogue_envelopes.retain(|id,_|v.document.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id));self.mix_report=None;self.advice=None;
-  self.seed=None;self.proposal=None;self.title_edit=None;self.roto_seed=None;self.roto_draft=None;self.roto_preview=None;self.roto_points.clear();self.roto_reviewed=false;self.view=Some(v);let previous=self.selection.clone();self.selection=None;
+  self.seed=None;self.proposal=None;self.kinetic_edit=None;self.title_edit=None;self.roto_seed=None;self.roto_draft=None;self.roto_preview=None;self.roto_points.clear();self.roto_reviewed=false;self.view=Some(v);let previous=self.selection.clone();self.selection=None;
   if let Some(id)=previous{self.select(id);}
  }
  fn select(&mut self,id:String){
@@ -70,6 +71,7 @@ impl Workspace {
   if let Some(res)=self.work.as_ref().map(|r|r.try_recv()){
    match res{
     Ok(v)=>{self.work=None;match v{
+     Ok(Done::Kinetic(id,s,axes))=>{self.kinetic_edit=Some((id,s,axes));self.status="Estilo tipográfico preparado".into();}
      Ok(Done::RotoSeed(s))=>{let t=ctx.load_texture("roto-source",egui::ColorImage::from_rgb([s.w,s.h],&s.rgb),Default::default());self.roto_seed=Some((s,t));self.roto_points.clear();self.roto_draft=None;self.roto_preview=None;self.roto_reviewed=false;self.status="Marca el contorno del sujeto".into();}
      Ok(Done::RotoDraft(d))=>{self.roto_at=0;self.roto_alpha=false;self.roto_reviewed=false;self.roto_preview=d.overlay(0,false).ok().map(|rgb|ctx.load_texture("roto-preview",egui::ColorImage::from_rgb([d.width,d.height],&rgb),Default::default()));self.status=format!("{} cuadros calculados · {} ms · revisa antes de aplicar",d.count,d.elapsed_ms);self.roto_draft=Some(d);}
      Ok(Done::PictureSaved)=>self.status="Cortes de imagen exportados".into(),
@@ -237,7 +239,7 @@ impl Workspace {
  }
  pub fn update(&mut self,ctx:&egui::Context)->bool{
   self.poll(ctx);let busy=self.work.is_some();let mut back=false;
-  let mut title_matte=None;let mut roto_pick=None;let mut roto_run=false;let mut roto_apply=false;let mut ot=None;let mut pick_seed=None;let mut follow=None;let mut mask_target=None;let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
+  let mut kinetic_pick=None;let mut title_matte=None;let mut roto_pick=None;let mut roto_run=false;let mut roto_apply=false;let mut ot=None;let mut pick_seed=None;let mut follow=None;let mut mask_target=None;let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
   egui::TopBottomPanel::top("v2-header").show(ctx,|ui|ui.horizontal(|ui|{
    ui.label(RichText::new("douno").small());ui.heading("BY MAUCHRYS");ui.separator();ui.label(RichText::new("SEQUENCE STUDIO").color(IRIS));
    if ui.add_enabled(!busy,egui::Button::new("Volver a Compatible")).clicked(){back=true;}
@@ -379,6 +381,23 @@ impl Workspace {
       ui.collapsing("Tipografía y gráficos",|ui|{
        for title in v.document.sequence.tracks.iter().filter(|t|t.role==Role::Graphics).flat_map(|t|&t.items){if let Source::Composition(comp)=&title.source{if let Some(comp)=v.document.sequence.compositions.get(comp){if comp.owner==*id{
         ui.label(&comp.text);
+        if ui.add_enabled(!title.locked,egui::Button::new("Diseño y animadores avanzados")).clicked(){kinetic_pick=Some(title.id.clone());}
+        if title.effects.iter().any(|e|e==&format!("title-style:{}",title.id))&&ui.add_enabled(!title.locked,egui::Button::new("Restablecer estilo")).clicked(){action=Some(Action::Edit{ops:vec![Edit::RemoveTitleStyle{id:title.id.clone()}]});}
+        if let Some((owner,s,axes))=&mut self.kinetic_edit{if owner==&title.id{ui.push_id(("kinetic",owner.as_str()),|ui|{
+         ui.label("Estilo del texto");ui.color_edit_button_srgb(&mut s.rgb);ui.add(egui::Slider::new(&mut s.size,10..=600).text("Altura / 1000"));ui.add(egui::Slider::new(&mut s.tracking,-50..=300).text("Espaciado / em"));ui.add(egui::Slider::new(&mut s.position[0],-1500..=1500).text("Posición X"));ui.add(egui::Slider::new(&mut s.position[1],-1500..=1500).text("Posición Y"));ui.add(egui::Slider::new(&mut s.opacity,0..=1000).text("Opacidad"));ui.add(egui::Slider::new(&mut s.plate,0..=1000).text("Fondo"));ui.checkbox(&mut s.kern,"Kerning");ui.checkbox(&mut s.liga,"Ligaduras");
+         if !axes.is_empty(){ui.collapsing("Fuente variable",|ui|{for a in axes.iter(){let mut val=s.axes.iter().find(|x|x.tag==a.tag).map_or(a.default,|x|x.milli);if ui.add(egui::Slider::new(&mut val,a.min..=a.max).text(&a.tag)).changed(){s.axes.retain(|x|x.tag!=a.tag);if val!=a.default{s.axes.push(kt::Axis{tag:a.tag.clone(),milli:val});}}}});}else{ui.small("La fuente actual no tiene ejes variables.");}
+         ui.horizontal_wrapped(|ui|{if ui.add_enabled(s.animators.len()<4,egui::Button::new("Ascenso por letra")).clicked(){s.animators.push(kt::Animator::default());}if ui.add_enabled(s.animators.len()<4,egui::Button::new("Revelado por palabra")).clicked(){let mut a=kt::Animator::default();a.unit=kt::Unit::Word;a.offset=[0,0];a.stagger=6;s.animators.push(a);}if ui.add_enabled(s.animators.len()<4,egui::Button::new("Giro y escala")).clicked(){let mut a=kt::Animator::default();a.offset=[0,0];a.scale=500;a.rotation=-45000;s.animators.push(a);}});
+         let mut remove=None;for(i,a)in s.animators.iter_mut().enumerate(){ui.push_id(i,|ui|{ui.collapsing(format!("Animador {}",i+1),|ui|{
+          ui.horizontal_wrapped(|ui|{for(u,l)in [(kt::Unit::Cluster,"Letras ligadas"),(kt::Unit::Word,"Palabras"),(kt::Unit::Title,"Título")]{ui.selectable_value(&mut a.unit,u,l);}});
+          ui.horizontal_wrapped(|ui|{for(o,l)in [(kt::Order::Forward,"Normal"),(kt::Order::Reverse,"Inverso"),(kt::Order::Seeded,"Aleatorio")]{ui.selectable_value(&mut a.order,o,l);}});
+          if a.order==kt::Order::Seeded{ui.add(egui::DragValue::new(&mut a.seed).prefix("Semilla "));}
+          ui.horizontal_wrapped(|ui|{for(f,l)in [(kt::Falloff::Hard,"Uniforme"),(kt::Falloff::Ramp,"Rampa"),(kt::Falloff::Triangle,"Triángulo")]{ui.selectable_value(&mut a.falloff,f,l);}});
+          let hi=a.range[1].saturating_sub(1);ui.add(egui::Slider::new(&mut a.range[0],0..=hi).text("Desde"));let lo=a.range[0]+1;ui.add(egui::Slider::new(&mut a.range[1],lo..=1000).text("Hasta"));ui.add(egui::Slider::new(&mut a.amount,0..=1000).text("Intensidad"));
+          ui.add(egui::Slider::new(&mut a.start,0..=135).text("Inicio"));ui.add(egui::Slider::new(&mut a.duration,1..=135).text("Duración"));ui.add(egui::Slider::new(&mut a.stagger,0..=60).text("Retardo"));ui.horizontal_wrapped(|ui|{for(e,l)in [(kt::Ease::Linear,"Lineal"),(kt::Ease::Smooth,"Suave"),(kt::Ease::CubicOut,"Desacelerar")]{ui.selectable_value(&mut a.ease,e,l);}});
+          ui.add(egui::Slider::new(&mut a.offset[0],-2000..=2000).text("Desplazar X"));ui.add(egui::Slider::new(&mut a.offset[1],-2000..=2000).text("Desplazar Y"));ui.add(egui::Slider::new(&mut a.scale,10..=3000).text("Escala"));ui.add(egui::Slider::new(&mut a.rotation,-360000..=360000).text("Giro / 1000°"));ui.add(egui::Slider::new(&mut a.opacity,0..=1000).text("Alfa inicial"));if ui.button("Quitar animador").clicked(){remove=Some(i);}
+         });});}if let Some(i)=remove{s.animators.remove(i);}
+         if ui.add_enabled(!title.locked&&s.valid(),egui::Button::new("Aplicar diseño")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SetTitleStyle{id:title.id.clone(),style:s.clone()}]});}
+        });}}
         if ui.add_enabled(!title.locked,egui::Button::new("Editar texto y animación")).clicked(){self.title_edit=Some((title.id.clone(),comp.text.clone(),comp.template.clone()));}
         if title.effects.iter().any(|e|e==&format!("graphic-matte:{}",title.id))&&ui.add_enabled(!title.locked,egui::Button::new("Quitar máscara gráfica")).clicked(){action=Some(Action::Edit{ops:vec![Edit::RemoveGraphicMatte{id:title.id.clone()}]});}
         if let Some((owner,text,template))=&mut self.title_edit{if owner==&title.id{ui.text_edit_singleline(text);egui::ComboBox::from_id_salt(("title-motion",title.id.as_str())).selected_text(template.as_str()).show_ui(ui,|ui|{for (value,label) in [("rise","Subir"),("slide","Deslizar"),("center","Centrado")]{ui.selectable_value(template,value.into(),label);}});if ui.add_enabled(!title.locked,egui::Button::new("Guardar título")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SetTitleText{id:title.id.clone(),text:text.clone(),template:template.clone()}]});}}}
@@ -623,6 +642,7 @@ impl Workspace {
     self.roto_draft=None;self.roto_preview=None;self.roto_reviewed=false;self.roto_seed=None;self.roto_points.clear();self.task(ctx,move|r|Ok(Done::RotoSeed(guided::pick(&dir,id,at,&r)?)));
    }
    else if roto_run{if let (Some((s,_)),Some(dir))=(&self.roto_seed,self.opened.clone()){let seed=Seed{item:s.item.clone(),revision:s.revision,digest:s.digest.clone(),frame:s.frame,w:s.w,h:s.h,rgb:s.rgb.clone()};let points=self.roto_points.clone();let soft=self.roto_soft;let first=self.roto_first;let end=self.roto_end;self.roto_draft=None;self.roto_preview=None;self.roto_reviewed=false;self.task(ctx,move|r|Ok(Done::RotoDraft(studio::timeline_tracking::roto::draft_range(&dir,&seed,points,soft,first,end,&r)?)));}}
+   else if let (Some(id),Some(dir))=(kinetic_pick,self.opened.clone()){if let Some(v)=&self.view{let s=v.document.effects.get(&format!("title-style:{id}")).and_then(|e|serde_json::from_value::<Edit>(e.parameters.clone()).ok()).and_then(|op|if let Edit::SetTitleStyle{style,..}=op{Some(style)}else{None}).unwrap_or_default();self.task(ctx,move|r|{r.check()?;let axes=kt::journal_axes(&dir)?;r.check()?;Ok(Done::Kinetic(id,s,axes))});}}
    else if let Some((title,inside))=title_matte{if let (Some(d),Some(dir),Some(v))=(&self.roto_draft,self.opened.clone(),&self.view){if self.roto_reviewed&&d.revision==v.status.revision&&d.digest==v.status.document_sha256&&self.selection.as_deref()==Some(d.item.as_str()){match d.title_request(&dir,&title,inside){Ok(q)=>self.task(ctx,move|r|{commands::preview(&dir,&q)?;r.check()?;commands::commit(&dir,q)?;Ok(Done::Edited(commands::view(&dir)?))}),Err(e)=>self.status=e.to_string()}}}}
    else if roto_apply{if let (Some(d),Some(dir),Some(v))=(&self.roto_draft,self.opened.clone(),&self.view){if self.roto_reviewed&&d.revision==v.status.revision&&d.digest==v.status.document_sha256&&self.selection.as_deref()==Some(d.item.as_str()){if let Some(q)=d.request.clone(){self.task(ctx,move|r|{commands::preview(&dir,&q)?;r.check()?;commands::commit(&dir,q)?;Ok(Done::Edited(commands::view(&dir)?))});}}}}
    else if let (Some((id,at)),Some(dir))=(pick_seed,self.opened.clone()){

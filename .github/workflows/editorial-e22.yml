@@ -25,6 +25,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core libharfbuzz-bin
       - run: cargo +1.85.0 test --locked -p douno-motion-graphics --lib
       - run: cargo +1.85.0 test --locked -p douno-studio --lib real_font_layout_contract
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib kinetic_cluster_word_and_range
+      - if: runner.os == 'Linux'
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { throw 'ffmpeg failed' } }
+      - run: cargo +1.85.0 test --locked -p douno-studio --test commands e22_kinetic_title_transaction -- --ignored
       - run: cargo +1.85.0 build --release --locked -p douno-studio
       - if: runner.os == 'Linux'
         run: python scripts/e22_shaping_acceptance.py
