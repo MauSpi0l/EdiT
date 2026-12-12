@@ -70,9 +70,34 @@ pub fn jump(ui: &mut Ui, target: Option<Destination>, section: Destination) {
     if target == Some(section) { ui.scroll_to_cursor(Some(Align::Min)); }
 }
 
+/// Compact windows preserve the existing column layout. The caller freezes the
+/// mode during a clip drag or graphic gesture so widget geometry is not reparented.
+pub fn wide_layout(size: egui::Vec2, restyle: bool) -> bool {
+    restyle && size.x >= 1100.0 && size.y >= 720.0
+}
+
+/// Height bounds for the resizable upper row, leaving the lower timeline usable.
+pub fn upper_heights(available: f32) -> (f32, f32, f32) {
+    let min = 220.0_f32.min((available - 180.0).max(80.0));
+    let max = (available - 180.0).max(min);
+    ((available * 0.58).clamp(min, max), min, max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_sequence_migration_breakpoints_and_upper_bounds() {
+        assert!(!wide_layout(egui::vec2(1920.,1080.),false));
+        assert!(!wide_layout(egui::vec2(900.,600.),true));
+        assert!(!wide_layout(egui::vec2(1280.,719.),true));
+        assert!(wide_layout(egui::vec2(1280.,760.),true));
+        for h in [440.,600.,850.,1200.] {
+            let (d,min,max)=upper_heights(h);
+            assert!(min<=d&&d<=max);
+            assert!(h-max>=179.9);
+        }
+    }
     #[test]
     fn desktop_sequence_shell_reserves_center_and_legacy_monitor() {
         for width in [900.0, 1280.0, 1920.0, 3840.0] {
