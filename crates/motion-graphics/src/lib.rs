@@ -11,11 +11,12 @@ impl Scalar {
  fn valid(&self,lo:f32,hi:f32)->bool {let ok=|v:&f32|v.is_finite()&&(lo..=hi).contains(v);match self {Self::Constant(v)=>ok(v),Self::Animated(k)=>!k.is_empty()&&k.len()<=4096&&k.windows(2).all(|p|p[0].frame<p[1].frame)&&k.iter().all(|x|ok(&x.value)&&x.bezier.iter().all(|v|(0.0..=1.).contains(v)))}}
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]#[serde(tag="kind",rename_all="snake_case")]
-pub enum Shape { RoundedRect{radius:f32},Ellipse,Line{width:f32},Polygon{points:Vec<[f32;2]>},Path{contours:Vec<Vec<[f32;2]>>} }
+pub enum Shape { RoundedRect{radius:f32},Ellipse,Line{width:f32},Polygon{points:Vec<[f32;2]>},Path{contours:Vec<Vec<[f32;2]>>},WindingPath{contours:Vec<Vec<[f32;2]>>} }
 impl Shape {
- fn valid(&self)->bool {match self {Self::RoundedRect{radius}=>(0.0..=0.5).contains(radius),Self::Ellipse=>true,Self::Line{width}=>(0.001..=1.).contains(width),Self::Polygon{points}=> (3..=128).contains(&points.len())&&points.iter().flatten().all(|v|(-0.5..=0.5).contains(v)),Self::Path{contours}=>!contours.is_empty()&&contours.len()<=64&&contours.iter().map(Vec::len).sum::<usize>()<=4096&&contours.iter().all(|p|p.len()>=3&&p.iter().flatten().all(|v|(-0.5..=0.5).contains(v)))}}
- fn inside(&self,p:[f32;2])->bool{match self {Self::RoundedRect{radius}=>geometry::rounded_box(p,*radius)<=0.,Self::Ellipse=>geometry::ellipse(p)<=0.,Self::Line{width}=>geometry::segment(p,[-0.5,0.],[0.5,0.])<=width*0.5,Self::Polygon{points}=>contains(points,p),Self::Path{contours}=>contours.iter().fold(false,|a,c|a^contains(c,p))}}
+ fn valid(&self)->bool {match self {Self::RoundedRect{radius}=>(0.0..=0.5).contains(radius),Self::Ellipse=>true,Self::Line{width}=>(0.001..=1.).contains(width),Self::Polygon{points}=> (3..=128).contains(&points.len())&&points.iter().flatten().all(|v|(-0.5..=0.5).contains(v)),Self::Path{contours}|Self::WindingPath{contours}=>!contours.is_empty()&&contours.len()<=64&&contours.iter().map(Vec::len).sum::<usize>()<=4096&&contours.iter().all(|p|p.len()>=3&&p.iter().flatten().all(|v|(-0.5..=0.5).contains(v)))}}
+ fn inside(&self,p:[f32;2])->bool{match self {Self::RoundedRect{radius}=>geometry::rounded_box(p,*radius)<=0.,Self::Ellipse=>geometry::ellipse(p)<=0.,Self::Line{width}=>geometry::segment(p,[-0.5,0.],[0.5,0.])<=width*0.5,Self::Polygon{points}=>contains(points,p),Self::Path{contours}=>contours.iter().fold(false,|a,c|a^contains(c,p)),Self::WindingPath{contours}=>contours.iter().map(|c|winding(c,p)).sum::<i32>()!=0}}
 }
+fn winding(points:&[[f32;2]],p:[f32;2])->i32{let mut n=0;for(a,b)in points.iter().zip(points.iter().cycle().skip(1)){let cross=(b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0]);if a[1]<=p[1]&&b[1]>p[1]&&cross>0.{n+=1;}else if a[1]>p[1]&&b[1]<=p[1]&&cross<0.{n-=1;}}n}
 fn contains(points:&[[f32;2]],p:[f32;2])->bool{let mut inside=false;for (a,b) in points.iter().zip(points.iter().cycle().skip(1)){if (a[1]>p[1])!=(b[1]>p[1])&&p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0]{inside=!inside;}}inside}
 #[derive(Clone,Debug,Serialize,Deserialize)]#[serde(tag="kind",rename_all="snake_case")]
 pub enum Paint { Solid{rgb:[f32;3]},Linear{from:[f32;3],to:[f32;3],angle:f32} }
@@ -65,3 +66,5 @@ impl Prepared<'_>{
  }
 }
 #[cfg(test)]mod graphic_matte_tests{use super::*;#[test]fn group_mask_once(){let layer=|id:&str,rgb:[f32;3]|Layer{id:id.into(),start:0,end:3,shape:Shape::RoundedRect{radius:0.},paint:Paint::Solid{rgb},x:Scalar::Constant(0.),y:Scalar::Constant(0.),width:Scalar::Constant(1.),height:Scalar::Constant(1.),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(1.)};let mut s=Scene::default();s.layers=vec![layer("plate",[1.,0.,0.]),layer("glyph",[0.,1.,0.])];let p=s.prepare(1);let bg=[0.,0.,1.,1.];assert_eq!(p.pixel_matted(4,4,9,9,bg,|_|Some((0,0.5))),[0.,0.5,0.5,1.]);assert_eq!(p.pixel_matted(4,4,9,9,bg,|_|Some((0,0.))),bg);assert_eq!(p.pixel_matted(4,4,9,9,bg,|_|Some((0,1.))),p.pixel(4,4,9,9,bg));}}
+
+#[cfg(test)]mod winding_tests{use super::*;#[test]fn overlapping_and_holes(){let a=vec![[-0.4,-0.4],[0.4,-0.4],[0.4,0.4],[-0.4,0.4]];let mut b=vec![[-0.2,-0.2],[0.2,-0.2],[0.2,0.2],[-0.2,0.2]];assert!(Shape::WindingPath{contours:vec![a.clone(),b.clone()]}.inside([0.,0.]));assert!(!Shape::Path{contours:vec![a.clone(),b.clone()]}.inside([0.,0.]));b.reverse();assert!(!Shape::WindingPath{contours:vec![a,b]}.inside([0.,0.]));}}

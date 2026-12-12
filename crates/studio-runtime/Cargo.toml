@@ -12,6 +12,9 @@ getrandom = "=0.4.4"
 douno-core.workspace = true
 douno-audio-analysis.workspace = true
 ttf-parser = "=0.25.1"
+rustybuzz = "=0.20.1"
+unicode-bidi = "=0.3.18"
+unicode-script = "=0.5.7"
 douno-linear-render = { path = "../linear-render" }
 douno-media-io.workspace = true
 douno-motion-graphics = { path = "../motion-graphics" }
