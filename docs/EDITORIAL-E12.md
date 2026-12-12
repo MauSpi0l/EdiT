@@ -1,0 +1,8 @@
+# E12.1 — Persistent identity recovery
+
+Parent E11 exact b566cb99054c667d8971123b992114792c782bce. Native T08 (Cooperate) remains unchanged. T13 historical qualification is not a promotion; see TRACKING-T13.md.
+Opt-in CLI: douno-studio tracking identity REQUEST NEW_OUT. Request is the existing multi_tracking::Request; output embeds the unchanged native report plus raw-to-stable identity mapping and proposed link evidence. No automatic application. Never generate observations or masks during gaps.
+Bounded 600 input frames inherited; 48-frame endpoint gap, 250000 candidate comparisons, fail closed if exceeded. Endpoint anchors require two consecutive high-confidence non-overlapping appearance observations on each side. Reject cuts, discontinuous frame numbers, nonzero camera shifts, inconsistent appearance, scale or spatial hypotheses. Geometry-only abstains. Mutual winner and 0.10 runner-up margin at both endpoints; chronological chaining. Original measurement and IDs remain available. Not a calibrated probability nor proof of identity; identical-looking objects may be confused. Shot scope only; not cross-clip/person recognition. Unknown unreported camera motion can still cause errors. Fixed thresholds are initial hypotheses, not tuned on test labels.
+
+E12.2: spatial constraints, occlusion ordering, verified raster binding and explicit editorial correction, with invalidation after source/timeline revisions.
+E12.3: independent holdout paired benchmark using frozen detections, native vs recovery, HOTA/IDF1/AssA, ID switches, gap recovery precision and coverage, time/memory; separate masks and physical playback. No promotion without no-regression gates and CI. 
