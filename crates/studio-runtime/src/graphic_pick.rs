@@ -2,7 +2,7 @@
 use super::*;
 use douno_linear_render::{compositor::Style,graphic_matte::PickMatte,nodal::{mesh3d::Mesh,incremental::Rect}};
 use douno_motion_graphics::HitShape;
-pub(crate) struct Binding{pub id:String,pub layers:std::ops::Range<usize>,pub spatial:Option<usize>}
+#[derive(Clone)]pub(crate) struct Binding{pub id:String,pub layers:std::ops::Range<usize>,pub spatial:Option<usize>}
 pub struct PickScene{pub width:usize,pub height:usize,pub frame:u64,groups:Vec<Group>}
 struct Group{id:String,bounds:[f32;4],shapes:Vec<HitShape>,mesh:Option<(Mesh,f32)>,matte:Option<PickMatte>}
 fn union(a:&mut [f32;4],b:[f32;4]){a[0]=a[0].min(b[0]);a[1]=a[1].min(b[1]);a[2]=a[2].max(b[2]);a[3]=a[3].max(b[3]);}
