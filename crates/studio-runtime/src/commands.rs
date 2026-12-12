@@ -59,6 +59,8 @@ pub enum Edit {
     RollVideo { left: String, right: String, delta_frames: i64 },
     SlideVideo { id: String, delta_frames: i64 },
     RippleVideo { id: String, delta_frames: i64 },
+    RippleStartVideo { id: String, delta_frames: i64 },
+    ReplaceVideo { id:String, asset:String, source_start:i64 },
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -124,7 +126,7 @@ fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
 pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::Document> {
     if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
     if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetRotoMask{..}|Edit::SetRasterMask{..}|Edit::SetContourMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
-    if ops.len()!=1 && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
+    if ops.len()!=1 && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.sequence.validate()?;
     let mut d = document.clone();
     for op in ops {mutate(&mut d,op)?;}
@@ -422,6 +424,32 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 mutate(d,&Edit::TrimVideo{id:l.id.clone(),start_frame:l.timeline.start.ticks,end_frame:start})?;
                 mutate(d,&Edit::TrimVideo{id:r.id.clone(),start_frame:end,end_frame:r.timeline.end_exclusive.ticks})?;
                 mutate(d,&Edit::MoveVideo{id:id.clone(),track:track_id,start_frame:start})?;
+            }
+            Edit::ReplaceVideo { id,asset,source_start } => {
+                let(t,i)=locate(d,id)?;let old=d.sequence.tracks[t].items[i].clone();let ids=related(d,id)?;
+                if *source_start<0||super::media_ingestion::is_audio(d,asset)?{return Err(err("Replace requiere una fuente de imagen válida"))}
+                let a=d.sequence.assets.get(asset).ok_or("Fuente no registrada")?;
+                let duration=old.source_range.end_exclusive.ticks-old.source_range.start.ticks;
+                let end=source_start.checked_add(duration).ok_or("Replace overflow")?;
+                if a.available_samples.is_none_or(|n|end>n)||old.linked_group.is_some()&&!a.audio{return Err(err("La nueva fuente no cubre el intervalo o no tiene audio vinculado"))}
+                // Explicitly reject unqualified effect rebinding; never silently discard.
+                for item in d.sequence.tracks.iter().flat_map(|t|&t.items).filter(|i|ids.contains(&i.id)){
+                    if item.locked||!item.effects.is_empty(){return Err(err("Replace de grupo bloqueado o con efectos requiere revisión explícita"))}
+                }
+                for item in d.sequence.tracks.iter_mut().flat_map(|t|&mut t.items).filter(|i|ids.contains(&i.id)){
+                    if matches!(&item.source,Source::Media(_)){item.source=Source::Media(asset.clone());item.source_range.start.ticks=*source_start;item.source_range.end_exclusive.ticks=end;}
+                }
+            }
+            Edit::RippleStartVideo { id, delta_frames } => {
+                let(t,i)=locate(d,id)?;let old=d.sequence.tracks[t].items[i].clone();let ids=related(d,id)?;
+                if d.sequence.tracks.iter().flat_map(|t|&t.items).filter(|i|ids.contains(&i.id)).any(|i|i.locked||!i.effects.is_empty()||matches!(&i.source,Source::Composition(_))){return Err(err("Ripple inicio requiere grupo sin títulos/efectos y desbloqueado"))}
+                // Use existing global ripple geometry; preserve the original source out.
+                let delta=delta_frames.checked_neg().ok_or("Ripple start overflow")?;
+                mutate(d,&Edit::RippleVideo{id:id.clone(),delta_frames:delta})?;
+                let(t,i)=locate(d,id)?;let next=&d.sequence.tracks[t].items[i];
+                let duration=next.source_range.end_exclusive.ticks-next.source_range.start.ticks;
+                let end=old.source_range.end_exclusive.ticks;let start=end.checked_sub(duration).ok_or("Ripple source overflow")?;
+                for item in d.sequence.tracks.iter_mut().flat_map(|t|&mut t.items).filter(|i|ids.contains(&i.id)){item.source_range.start.ticks=start;item.source_range.end_exclusive.ticks=end;}
             }
             Edit::RippleVideo { id, delta_frames } => {
                 advanced_rate(d)?;
