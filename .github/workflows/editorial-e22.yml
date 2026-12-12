@@ -41,6 +41,7 @@ jobs:
       - run: cargo +1.85.0 test --locked -p douno-linear-render --lib exact_mesh_cache_and_depth_invalidation
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands e233_resident_graphics_parity -- --ignored --nocapture
       - run: cargo +1.85.0 test --locked -p douno-linear-render --lib e233r_
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib e234r_exact_display_rows
       - run: cargo +1.85.0 test --locked -p douno-studio --lib exact_partial_reconstruction_and_noop
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands e233r_effects_tile_parity -- --ignored --nocapture
       - run: cargo +1.85.0 test --locked -p douno-studio --lib shared_arc_pivot

@@ -45,6 +45,12 @@ pub struct Style{#[serde(skip_serializing_if="Option::is_none")]pub scene_progra
 impl Style{pub fn validate(&self)->Result<()> {if self.spatial_titles.len()>8||self.spatial_titles.iter().any(|t|!t.valid()||!self.motion.layers.iter().any(|l|l.id==t.id&&l.start==t.start&&l.end==t.end))||!crate::graphic_matte::valid(&self.graphic_mattes,&self.motion){return Err("invalid graphic matte binding".into())}if let Some(p)=&self.scene_program{let ready=p.prepare(0)?;if (self.render.provider==crate::tiles::Provider::Gpu&&ready.gpu_passes.is_none())||self.render.proxy_dir.is_some()||self.graph.is_some()||self.grade.is_some()||self.lut_cube.is_some()||!self.color_layers.is_empty()||!self.groups.is_empty()||self.spatial.enabled()||self.blur!=0.||self.sharpen!=0.||self.vignette||self.grain!=0||self.optical.grain!=0.||self.layers.values().any(|l|l.color_program.is_some()||l.graph.is_some()||!l.color_layers.is_empty()||l.chroma.is_some()||l.brightness!=0.||l.saturation!=1.||!matches!(l.blend,Blend::Normal)){return Err("CE2 requires supported provider and no legacy color operations".into())}}self.motion.validate().map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;for r in self.retime.values(){r.validate()?;}looks::validate_stack(&self.color_layers)?;if let Some(g)=&self.graph{g.validate()?;}self.audio.validate()?;self.optical.validate()?;self.render.validate()?;if !self.spatial.valid(){return Err("invalid spatial grade".into())}if self.groups.len()>256||self.clip_groups.values().any(|g|!self.groups.contains_key(g)){return Err("invalid shared color group".into())}for group in self.groups.values(){looks::validate_stack(group)?;}if self.layers.values().any(|l|!l.validate())||!self.blur.is_finite()||!(0.0..=10.).contains(&self.blur)||!self.sharpen.is_finite()||!(0.0..=2.).contains(&self.sharpen)||self.grain>20||self.grade.as_ref().is_some_and(|g|!g.validate()||g.input!=Transfer::Bt709){return Err("invalid linear style (Rec.709 grade required)".into())}Ok(())}}
 pub fn encode709(v:f32)->f32{let x=v.clamp(0.,1.);if x<0.018{4.5*x}else{1.099*x.powf(0.45)-0.099}}
 pub fn encode_srgb(v:f32)->f32{let x=v.clamp(0.,1.);if x<=0.0031308{12.92*x}else{1.055*x.powf(1./2.4)-0.055}}
+ /// Exact same float-to-byte path as rgb8_display; destination is a contiguous ROI row.
+ pub(crate) fn encode_display_pixels(pixels:&[Pixel],out:&mut [u8]){
+  assert_eq!(out.len(),pixels.len()*3);
+  for (p,dst) in pixels.iter().zip(out.chunks_exact_mut(3)){for (v,b) in p.rgb.into_iter().zip(dst.iter_mut()){*b=(encode_srgb(v)*255.).round()as u8;}}
+ }
+
 pub fn decode_srgb(v:f32)->f32{Transfer::Srgb.decode(v)}
 pub fn bt709_table()->Vec<f32>{transfer_table(Transfer::Bt709)}
 pub fn transfer_table(t:Transfer)->Vec<f32>{douno_color::authority::legacy_table(t)}
@@ -83,3 +89,11 @@ impl Canvas{
  pub fn rgb8_display(&self,out:&mut Vec<u8>){out.clear();out.reserve(self.pixels.len()*3);for p in &self.pixels{for v in p.rgb{out.push((encode_srgb(v)*255.).round()as u8)}}}
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn over_linear(){let red=Pixel::from_straight([1.,0.,0.],1.);let blue=Pixel::from_straight([0.,0.,1.],0.5);let p=blue.over(red,Blend::Normal);assert_eq!(p.rgb,[0.5,0.,0.5]);assert_eq!(p.a,1.);assert!((encode709(p.rgb[0])-0.7055).abs()<0.001);}#[test]fn transparent_edge(){let a=Pixel::from_straight([1.,0.,0.],0.);let b=Pixel::from_straight([0.,0.,1.],1.);assert_eq!(a.mix(b,0.5).straight(),[0.,0.,1.]);}#[test]fn animation(){let k=[Key{frame:0,value:0.,ease:Ease::Smooth},Key{frame:10,value:1.,ease:Ease::Linear}];assert_eq!(animated(&k,5,1.),0.5);assert_eq!(animated(&k,20,0.),1.);}#[test]fn uniform_blur(){let mut c=Canvas::new(4,3).unwrap();for p in &mut c.pixels{p.rgb=[0.2,0.4,0.6]}c.effects(&Style{blur:10.,..Default::default()},None,0);assert!(c.pixels.iter().all(|p|(p.rgb[0]-0.2).abs()<1e-6&&(p.rgb[2]-0.6).abs()<1e-6));}#[test]fn ellipse(){let m=Mask{shape:Shape::Ellipse,center:[0.5;2],size:[1.;2],feather:0.2,invert:false};assert_eq!(m.coverage(0.5,0.5),1.);assert_eq!(m.coverage(0.,0.),0.);}}
+
+#[cfg(test)]mod e234r_display_tests{use super::*;
+ #[test]fn e234r_exact_display_rows(){
+  let mut c=Canvas::new(257,3).unwrap();for(i,p)in c.pixels.iter_mut().enumerate(){let x=i as f32/768.;*p=Pixel{rgb:[x,1.-x,(x-0.5)*3.],a:1.};}
+  c.pixels[0].rgb=[0.0031308,f32::NAN,f32::INFINITY];
+  let mut full=vec![];c.rgb8_display(&mut full);let mut region=vec![0;full.len()];for (src,dst) in c.pixels.chunks(257).zip(region.chunks_mut(257*3)){encode_display_pixels(src,dst);}assert_eq!(region,full);
+ }
+}

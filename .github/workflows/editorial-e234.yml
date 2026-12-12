@@ -1,7 +1,7 @@
 name: E23.4 production graphics qualification
 on:
   push:
-    branches: ['feature/editorial-e23-certification']
+    branches: ['feature/editorial-e23-certification*']
   pull_request:
     branches: [main]
     paths: ['crates/studio-runtime/src/preview*','crates/studio-runtime/tests/commands.rs','crates/linear-render/**','.github/workflows/editorial-e234.yml']
