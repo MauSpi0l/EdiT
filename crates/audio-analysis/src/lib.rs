@@ -29,3 +29,5 @@ pub mod dsp;
 pub mod editorial;
 
 pub mod dialogue;
+
+pub mod acoustic;

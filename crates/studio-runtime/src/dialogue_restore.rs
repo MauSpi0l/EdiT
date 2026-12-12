@@ -61,3 +61,27 @@ pub fn reference(source:&Path,source_sha:&str,reference:&Path,reference_sha:&str
  let receipt=json!({"engine":"e15_known_reference_v1","source_sha256":source_sha.to_ascii_lowercase(),"reference_sha256":reference_sha.to_ascii_lowercase(),"decoded_source_sha256":hash(&raw)?,"sample_rate":48000,"channels":2,"samples_per_channel":n,"reference_gains":fit.gains,"min_calibration_correlation":fit.min_correlation,"max_reconstruction_error":max,"dialogue_sha256":hash(&clean)?,"removed_sha256":hash(&removed)?,"processing_ms":timer.elapsed().as_millis(),"applied":false,"scope":"known aligned reference with fixed gain, calibrated stationary noise; not blind music isolation"});
  save_new(&temp.0.join("receipt.json"),&receipt)?;fs::create_dir(out)?;let publish=(||->Result<()>{for name in ["dialogue.wav","removed.wav","receipt.json"]{fs::hard_link(temp.0.join(name),out.join(name))?;}Ok(())})();if publish.is_err(){let _=fs::remove_dir_all(out);}publish?;Ok(receipt)
 }
+
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]
+pub struct AcousticConfig{pub mode:String,pub target_start:Option<u64>,pub target_end:Option<u64>,pub other_start:Option<u64>,pub other_end:Option<u64>,pub reflections:Option<Vec<douno_audio_analysis::acoustic::Tap>>}
+pub fn acoustic(source:&Path,source_sha:&str,config:&Path,out:&Path,r:&Runner)->Result<Value>{
+ use douno_audio_analysis::acoustic as ac;
+ if out.exists()||fs::metadata(config)?.len()>8192{return Err(err("new output and bounded config required"))}
+ let cfg:AcousticConfig=serde_json::from_reader(File::open(config)?)?;let s=source.canonicalize()?;let sl=lease(&s,source_sha,r)?;
+ if cfg.mode=="spatial"{let info=r.probe(&s,false)?;let a:Vec<_>=info["streams"].as_array().ok_or("missing streams")?.iter().filter(|v|v["codec_type"]=="audio").collect();if a.len()!=1||a[0]["channels"].as_u64()!=Some(2){return Err(err("spatial demix requires genuine stereo source"))}}
+ let t=Temp::new(parent(out))?;let raw=t.0.join("source.raw");let n=decode(&s,&raw,600,r)?;let mut f=File::open(&raw)?;
+ let mut spatial=None;let mut room=None;
+ let names:Vec<&str>=match cfg.mode.as_str(){
+ "spatial"=>{if cfg.reflections.is_some(){return Err(err("mixed modes unsupported"))}let(a,b)=interval(cfg.target_start.ok_or("target start")?,cfg.target_end.ok_or("target end")?,n,24000)?;let(c,d)=interval(cfg.other_start.ok_or("other start")?,cfg.other_end.ok_or("other end")?,n,24000)?;if a<d&&c<b{return Err(err("isolated intervals overlap"))}spatial=Some(ac::fit(&pairs(&mut f,a,b)?,&pairs(&mut f,c,d)?)?);vec!["target","other","unresolved"]},
+ "known_room"=>{if cfg.target_start.is_some()||cfg.target_end.is_some()||cfg.other_start.is_some()||cfg.other_end.is_some(){return Err(err("mixed modes unsupported"))}room=Some(ac::RoomInverse::new(cfg.reflections.ok_or("known reflections required")?)?);vec!["dialogue","removed"]},_=>return Err(err("unknown acoustic mode"))};
+ f.seek(SeekFrom::Start(0))?;let mut f=BufReader::new(f);let mut writers:Vec<_>=names.iter().map(|name|File::create(t.0.join(format!("{name}.wav"))).map(BufWriter::new)).collect::<std::io::Result<_>>()?;for w in &mut writers{header(w,n)?;}
+ let timer=std::time::Instant::now();let mut max=0f64;
+ for i in 0..n{if i%4096==0{r.check()?}let x=pair_read(&mut f)?;let mut result=[[0.;2];3];
+ if let Some(fit)=&spatial{let(y,res)=ac::separate(x,fit)?;result=[y[0],y[1],res];}else if let Some(inv)=&mut room{let y=inv.sample(x)?;result[0]=y;result[1]=std::array::from_fn(|ch|(f64::from(x[ch])-f64::from(y[ch]))as f32);}
+ for ch in 0..2{max=max.max((result[..names.len()].iter().map(|s|f64::from(s[ch])).sum::<f64>()-f64::from(x[ch])).abs());}for(j,w)in writers.iter_mut().enumerate(){w.write_all(&pair_bytes(result[j]))?;}
+ }
+ if max>1e-5{return Err(err("acoustic reconstruction gate"))}for w in &mut writers{w.flush()?;w.get_ref().sync_all()?;}drop(writers);sl.verify(&||r.check().is_err())?;
+ let outputs:Vec<_>=names.iter().map(|name|->Result<Value>{let file=format!("{name}.wav");let p=t.0.join(&file);if fs::metadata(&p)?.len()!=56+n*8{return Err(err("WAV extent mismatch"))}Ok(json!({"name":name,"file":file,"sha256":hash(&p)?}))}).collect::<Result<_>>()?;
+ let receipt=json!({"engine":"e15_calibrated_acoustic_v1","mode":cfg.mode,"source_sha256":source_sha.to_ascii_lowercase(),"decoded_pcm_sha256":hash(&raw)?,"sample_rate":48000,"channels":2,"samples_per_channel":n,"spatial_fit":spatial,"outputs":outputs,"max_reconstruction_error":max,"processing_ms":timer.elapsed().as_millis(),"applied":false,"scope":"fixed instantaneous spatial mixing or explicitly known stable multipath; not blind speaker identity or blind room estimation"});
+ save_new(&t.0.join("receipt.json"),&receipt)?;fs::create_dir(out)?;let publish=(||->Result<()>{for name in names{let file=format!("{name}.wav");fs::hard_link(t.0.join(&file),out.join(&file))?;}fs::hard_link(t.0.join("receipt.json"),out.join("receipt.json"))?;Ok(())})();if publish.is_err(){let _=fs::remove_dir_all(out);}publish?;Ok(receipt)
+}
