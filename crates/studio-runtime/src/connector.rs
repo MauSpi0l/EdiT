@@ -15,6 +15,7 @@ pub fn style_hash(s:&Shot)->Result<String>{
     style.validate()?;
     Ok(digest)
 }
+pub(crate) fn style_dependencies(s:&Shot)->Result<Vec<PathBuf>>{if s.native_style.is_empty(){return Ok(vec![])}let(style,_)=read_style(s)?;let mut paths=vec![PathBuf::from(&s.native_style)];if let Some(lut)=style.lut_cube{paths.push(lut);}Ok(paths)}
 fn read_style(s:&Shot)->Result<(Style,String)>{
     if s.native_style.is_empty(){return Ok((Style::default(),String::new()))}
     let path=Path::new(&s.native_style);
