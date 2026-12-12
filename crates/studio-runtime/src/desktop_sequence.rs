@@ -191,8 +191,11 @@ impl Workspace {
   let linked=self.selection.as_ref().and_then(|id|v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|&i.id==id))
     .and_then(|item|item.linked_group.as_ref()).and_then(|group|v.document.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).find(|i|i.linked_group.as_ref()==Some(group))).map(|i|i.id.clone());
   let mut action=None;
+  if crate::desktop_ui::enabled(){
+   #[cfg(feature="native-audio")] Self::live_meter_ui(ui,self.live_meter.as_deref());
+   #[cfg(not(feature="native-audio"))] Self::live_meter_ui(ui);
+  }
   ui.collapsing("Mezclador nativo",|ui|{
-   if crate::desktop_ui::enabled(){self.live_meter_ui(ui);}
    ui.add_enabled_ui(!busy,|ui|{
     if ui.button("Restablecer mezcla").clicked(){self.mix=Default::default();self.mix_report=None;}
     ui.add(egui::Slider::new(&mut self.mix.master_gain,0.0..=2.0).text("Master"));
@@ -319,10 +322,10 @@ impl Workspace {
   });
   action
  }
- fn live_meter_ui(&self,ui:&mut egui::Ui){
+ fn live_meter_ui(ui:&mut egui::Ui,#[cfg(feature="native-audio")] meter:Option<&studio::audio_meter::Meter>){
   ui.label(RichText::new("Máster estéreo · escucha nativa").strong());
   #[cfg(feature="native-audio")]{
-   let Some(m)=&self.live_meter else{ui.small("Inactivo · usa Escuchar selección");return};
+   let Some(m)=meter else{ui.small("Inactivo · usa Escuchar selección");return};
    if let Some(read)=m.reading(){
     let db=|x:f64|if x>0.{(20.*x.log10()).max(-90.)}else{-90.};
     for (i,name) in ["L","R"].into_iter().enumerate(){
