@@ -4,12 +4,14 @@ use douno_studio::{self as studio,commands::{self,Action,Edit,Request,View},prev
 use douno_core::project_v2::{Role,Source};
 use eframe::egui::{self,Color32,RichText,Stroke,Vec2,Rect,Pos2};
 use std::{path::PathBuf,sync::{mpsc,atomic::Ordering},time::{Duration,SystemTime,UNIX_EPOCH}};
+mod tools;
 const IRIS:Color32=Color32::from_rgb(166,160,244);
 enum Done { Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
 #[derive(Clone,Copy)]
 enum MixAction { Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 pub struct Workspace {
+ tools:tools::Tools,
  strength:u32,mask_request:String,max_jump:u32,max_ratio:u32,
  source:String,v2:String,journal:String,output:String,cache:PathBuf,
  audio_output:String,audition_output:String,mix_path:String,audio_start:u64,audio_end:u64,mix:studio::sequence_audio::Mix,mix_report:Option<serde_json::Value>, advice:Option<(String,studio::audio_intelligence::Advice)>,voice_intent:bool,
@@ -21,7 +23,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{strength:100,mask_request:String::new(),max_jump:15,max_ratio:2,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{tools:Default::default(),strength:100,mask_request:String::new(),max_jump:15,max_ratio:2,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mix.json").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,monitor:preview::Session::new(),texture:None,waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
@@ -62,7 +64,7 @@ impl Workspace {
   if let Some(res)=self.work.as_ref().map(|r|r.try_recv()){
    match res{
     Ok(v)=>{self.work=None;match v{
-     Ok(Done::Open(path,v))=>{self.audio_start=0;self.audio_end=v.document.sequence.frames.max(1) as u64;self.mix=Default::default();self.audio_output=path.with_extension("sequence.wav").to_string_lossy().into_owned();self.audition_output=path.with_extension("ab.wav").to_string_lossy().into_owned();self.mix_path=path.with_extension("mix.json").to_string_lossy().into_owned();self.opened=Some(path);self.selection=None;self.frame=0;self.set_view(v);self.status="Journal abierto".into();self.request(ctx);}
+     Ok(Done::Open(path,v))=>{self.tools=Default::default();self.audio_start=0;self.audio_end=v.document.sequence.frames.max(1) as u64;self.mix=Default::default();self.audio_output=path.with_extension("sequence.wav").to_string_lossy().into_owned();self.audition_output=path.with_extension("ab.wav").to_string_lossy().into_owned();self.mix_path=path.with_extension("mix.json").to_string_lossy().into_owned();self.opened=Some(path);self.selection=None;self.frame=0;self.set_view(v);self.status="Journal abierto".into();self.request(ctx);}
      Ok(Done::Edited(v))=>{self.set_view(v);self.status="Transacción persistida".into();self.request(ctx);}
      Ok(Done::Rendered(v))=>{if v["audio_provider"]=="native_range_graph"{self.mix_report=Some(v["native_mix"].clone());}self.status=format!("Entrega rev {} · {} frames · SHA {}",v["revision"],v["frames"],v["sha256"]);self.request(ctx);}
      Ok(Done::AudioExported(v))=>{self.status=format!("WAV exportado · revisión {} · {} muestras",v["revision"],v["mix"]["frames"]);self.mix_report=Some(v);self.request(ctx);}
@@ -274,6 +276,7 @@ impl Workspace {
       if ui.add_enabled(!item.locked,egui::Button::new("Mover grupo A/V")).clicked(){action=Some(Action::Edit{ops:vec![Edit::MoveVideo{id:id.clone(),track:self.destination.clone(),start_frame:self.start}]});}
       if ui.add_enabled(!item.locked,egui::Button::new("Recortar grupo A/V")).clicked(){action=Some(Action::Edit{ops:vec![Edit::TrimVideo{id:id.clone(),start_frame:self.start,end_frame:self.end}]});}
       ui.separator();
+      if let Source::Media(asset)=&item.source{if let Some(a)=self.tools.place(ui,v,asset,item.source_range.start.ticks,item.timeline.end_exclusive.ticks-item.timeline.start.ticks,&self.destination,self.frame as i64){action=Some(a);}}
       ui.collapsing("Orden de capas y diálogo",|ui|{
        let videos:Vec<_>=v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).collect();
        if let Some(pos)=videos.iter().position(|t|t.items.iter().any(|i|i.id==*id)){

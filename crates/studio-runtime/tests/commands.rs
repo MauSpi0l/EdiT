@@ -382,3 +382,35 @@ fn editorial_recut_preserves_pixels_and_rejects_animation() {
     assert!(edit_op(&f,7,"reject",cut).is_err());
     assert_eq!(doc(),animated);
 }
+
+#[test]
+fn e5_insert_overwrite_selective_sync_and_atomic_lock(){
+    use commands::Splice;
+    use douno_core::project_v2::Source;
+    let f=Fixture::new();
+    let get=||commands::view(&f.journal()).unwrap().document;
+    let Source::Media(asset)=item(&get(),RED).source else{panic!()};
+    f.request(0,"insert-stack",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},
+        Edit::InsertMedia{id:"overlay".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:None,start_frame:125,frames:25,source_start:0}]}).unwrap();
+    let plan=|track:&str,sync|Edit::Splice{plan:Splice{id:"shot".into(),asset:asset.clone(),track:track.into(),dialogue:None,at:140,frames:5,source_start:0,sync}};
+    let initial=get();
+    assert!(edit_op(&f,1,"locked",plan("V2",Some(vec!["V1".into()]))).is_err());
+    assert_eq!(get(),initial);
+    edit_op(&f,1,"insert",plan("V2",Some(vec![]))).unwrap();
+    assert_eq!(item(&get(),"shot:part:1").timeline.start.ticks,145);
+    assert_eq!(item(&get(),BLUE),item(&initial,BLUE));
+    f.request(2,"back",Action::Undo).unwrap();
+    edit_op(&f,3,"replace",plan("V1",None)).unwrap();
+    let d=get();
+    assert_eq!(d.sequence.frames,360);
+    assert_eq!(item(&d,"shot:part:2").source_range.start.ticks,145*1600);
+    assert_eq!(item(&d,"a:shot:part:2").timeline,item(&d,"shot:part:2").timeline);
+    f.request(4,"back2",Action::Undo).unwrap();
+    assert_eq!(get(),initial);
+    edit_op(&f,5,"free",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
+    edit_op(&f,6,"sync",plan("V2",Some(vec!["V1".into()]))).unwrap();
+    let d=get();
+    assert_eq!(d.sequence.frames,365);
+    assert_eq!(item(&d,BLUE).timeline.start.ticks,155);
+    assert_eq!(item(&d,"music:1").timeline.end_exclusive.ticks,365);
+}
