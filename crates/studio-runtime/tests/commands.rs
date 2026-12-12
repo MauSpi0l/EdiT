@@ -6,13 +6,14 @@ struct Fixture(PathBuf);
 impl Drop for Fixture {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 impl Fixture {
     fn new()->Self {Self::new_mode(false)}
-    fn new_mode(assume_sdr:bool)->Self {
+    fn new_mode(assume_sdr:bool)->Self {Self::new_profile(assume_sdr,"test")}
+    fn new_profile(assume_sdr:bool,profile:&str)->Self {
         static N:AtomicUsize=AtomicUsize::new(0);
         let p=std::env::temp_dir().join(format!("studio-pr004-{}-{}",std::process::id(),N.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&p).unwrap();
         let demo=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
         for f in ["red.mp4","blue.mp4","green.mp4","music.wav","production.studio.json"] {fs::copy(demo.join(f),p.join(f)).unwrap();}
-        if assume_sdr {let file=p.join("production.studio.json");let mut doc:serde_json::Value=serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();doc["assume_sdr"]=serde_json::json!(true);fs::write(file,serde_json::to_vec(&doc).unwrap()).unwrap();}
+        if assume_sdr||profile!="test" {let file=p.join("production.studio.json");let mut doc:serde_json::Value=serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();doc["assume_sdr"]=serde_json::json!(assume_sdr);doc["profile"]=serde_json::json!(profile);fs::write(file,serde_json::to_vec(&doc).unwrap()).unwrap();}
         migration::migrate(&p.join("production.studio.json"),&p.join("v2.json")).unwrap();
         commands::init(&p.join("v2.json"),&p.join("journal")).unwrap();
         Self(p)
