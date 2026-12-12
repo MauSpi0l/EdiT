@@ -1,0 +1,83 @@
+//! Native HDR A/V controller. Reuses the existing verified transport, audio
+//! preparation lane and resident presenter, without HTTP or WebAudio.
+//! The submitted/estimated audible cursor is not an optical measurement.
+use super::*;
+use cpal::traits::{DeviceTrait,StreamTrait};
+use std::{collections::VecDeque,sync::Mutex,time::Instant};
+const CAP:usize=32768;
+#[derive(Clone,Debug,Default)]
+pub struct Snapshot{pub frame:u64,pub presented:u64,pub underruns:u64,pub lock_misses:u64,pub ended:bool,pub error:Option<String>,pub loudness:Option<audio_loudness::LiveReading>}
+struct Audio{queue:VecDeque<[f32;2]>,submitted:u64,audible:u64,lag:u64,started:bool}
+struct Shared{cancel:AtomicBool,fault:AtomicBool,miss:AtomicU64,under:AtomicU64,audio:Mutex<Audio>,status:Mutex<Snapshot>,receipt:Mutex<Option<Value>>}
+pub struct Session{shared:Arc<Shared>}
+pub fn available()->bool{cfg!(windows)&&native_hdr_monitor::available()&&resident_hdr::requested()}
+impl Session{
+ pub fn start(journal:PathBuf,rev:u64,digest:String,first:u64,mix:sequence_audio::Mix)->Result<Self>{
+  if !available(){return Err(err("Native resident HDR presenter unavailable"))}
+  let shared=Arc::new(Shared{cancel:AtomicBool::new(false),fault:AtomicBool::new(false),miss:AtomicU64::new(0),under:AtomicU64::new(0),audio:Mutex::new(Audio{queue:VecDeque::with_capacity(CAP),submitted:0,audible:0,lag:0,started:false}),status:Mutex::new(Snapshot{frame:first,..Default::default()}),receipt:Mutex::new(None)});
+  let s=shared.clone();std::thread::Builder::new().name("edit-native-av".into()).spawn(move||{
+   if let Err(e)=run(&s,&journal,rev,&digest,first,mix){if !s.cancel.load(Ordering::Acquire){s.status.lock().unwrap().error=Some(e.to_string());}}
+  })?;Ok(Self{shared})
+ }
+ pub fn snapshot(&self)->Snapshot{self.shared.status.lock().unwrap().clone()}
+ pub fn take_receipt(&self)->Option<Value>{self.shared.receipt.lock().unwrap().take()}
+}
+impl Drop for Session{fn drop(&mut self){self.shared.cancel.store(true,Ordering::Release);}}
+fn frame_at(clock:timebase::Clock,first:u64,total:u64,cursor:u64)->Result<u64>{
+ let absolute=clock.boundary(first)?.checked_add(cursor).ok_or("Clock overflow")?;
+ let(mut lo,mut hi)=(first,total);while lo+1<hi{let mid=lo+(hi-lo)/2;if clock.boundary(mid)?<=absolute{lo=mid}else{hi=mid}}Ok(lo)
+}
+fn run(s:&Arc<Shared>,j:&Path,rev:u64,digest:&str,first:u64,mix:sequence_audio::Mix)->Result<()>{
+ let (total,doc)=luma_preview::verified_state(j,rev,digest)?;let clock=timebase::Clock::new(doc.sequence.profile.fps)?;let origin=clock.boundary(first)?;let duration=clock.span(first,total)?;
+ let mut transport=hdr_async::Transport::default();let generation="00000000-0000-0000-0000-000000000001";
+ let admission=transport.start(j,rev,digest.into(),generation.into(),first)?;let cap=admission["max_batch"].as_u64().ok_or("Invalid native batch capacity")?.min(4)as u32;
+ if cap==0||duration==0{return Err(err("Empty native A/V"))}
+ let(device,cfg)=playback::output_device()?;let cb=s.clone();let fault=s.clone();
+ let stream=device.build_output_stream(&cfg,move|data:&mut[f32],info:&cpal::OutputCallbackInfo|{
+  data.fill(0.);if cb.cancel.load(Ordering::Acquire)||cb.fault.load(Ordering::Acquire){return}
+  let Ok(mut a)=cb.audio.try_lock()else{cb.miss.fetch_add(1,Ordering::Relaxed);return};
+  if !a.started{return}
+  let lag=info.timestamp().playback.duration_since(&info.timestamp().callback).map(|v|(v.as_secs_f64()*48000.).round()as u64).unwrap_or(0);
+  a.lag=lag;a.audible=a.audible.max(a.submitted.saturating_sub(lag));
+  let want=(data.len()/2).min(duration.saturating_sub(a.submitted)as usize);
+  let mut got=0;for p in data.chunks_exact_mut(2).take(want){let Some(v)=a.queue.pop_front()else{break};p.copy_from_slice(&v);got+=1}
+  a.submitted+=got;if got<want{cb.under.fetch_add(1,Ordering::Relaxed);}
+ },move|_|{fault.fault.store(true,Ordering::Release)},None)?;
+ let mut next=first;let mut release=first;let mut pending=false;let mut windows:VecDeque<(u64,u64)>=VecDeque::new();let mut rows=VecDeque::new();let mut requested=None;let mut last=None;let mut started=false;let mut finished=None;let mut held=None;let mut loudness_invalid=false;let mut progress=Instant::now();
+ loop{
+  if s.cancel.load(Ordering::Acquire){return Ok(())}if s.fault.load(Ordering::Acquire){return Err(err("Native audio device failed"))}
+  if let Some(receipt)=transport.native_receipt(generation)?{requested=None;progress=Instant::now();if receipt["skipped"]!=true{let mut st=s.status.lock().unwrap();st.presented+=1;drop(st);*s.receipt.lock().unwrap()=Some(receipt);}}
+  if pending&&held.is_none(){if let Some(window)=transport.native_take(generation)?{held=Some(window);progress=Instant::now();}}
+  // A decoded window is admitted only when the bounded ring has enough credit.
+  if let Some((start,end,pcm,readings))=held.take(){
+   if pcm.len()!=clock.bytes(start,end)?||pcm.len()/8>CAP{return Err(err("Native PCM window outside ring budget"))}
+   let mut a=s.audio.lock().unwrap();if a.queue.len()+pcm.len()/8>CAP{drop(a);held=Some((start,end,pcm,readings));}
+   else{for p in pcm.chunks_exact(8){let l=f32::from_le_bytes(p[..4].try_into().unwrap());let r=f32::from_le_bytes(p[4..].try_into().unwrap());if !l.is_finite()||!r.is_finite()||l.abs()>1.||r.abs()>1.{return Err(err("Invalid native PCM"))}a.queue.push_back([l,r]);}drop(a);if let Some(r)=readings{rows.extend(r);}else{loudness_invalid=true;rows.clear();}windows.push_back((start,end));pending=false;}
+  }
+  if !started&&(windows.len()>=2||(!windows.is_empty()&&next==total&&!pending)){s.audio.lock().unwrap().started=true;stream.play()?;started=true;}
+  let (submitted,audible,lag,queued)={let a=s.audio.lock().unwrap();(a.submitted,a.audible,a.lag,a.queue.len())};
+  let frame=frame_at(clock,first,total,audible)?;
+  if started&&requested.is_none(){
+   // Retire only complete windows, after any outstanding presentation receipt.
+   while windows.front().is_some_and(|(_,end)|*end<=frame){release=windows.pop_front().unwrap().1;}
+   if windows.iter().any(|(a,b)|*a<=frame&&frame<*b)&&last.is_none_or(|f|frame>f){
+    let left=clock.boundary(frame+1)?.saturating_sub(origin+audible);let ttl=(left*1000/48000).clamp(1,100)as u32;
+    transport.show(generation,frame,ttl)?;requested=Some(frame);last=Some(frame);
+   }
+  }
+  if !pending&&requested.is_none()&&windows.len()<2&&next<total{
+   let count=(total-next).min(cap as u64)as u32;
+   if clock.span(next,next+count as u64)? as usize+queued<=CAP{
+    transport.submit(generation,next,count,release,mix.clone())?;next+=count as u64;pending=true;progress=Instant::now();
+   }
+  }
+  {let mut st=s.status.lock().unwrap();st.frame=frame;st.underruns=s.under.load(Ordering::Relaxed);st.lock_misses=s.miss.load(Ordering::Relaxed);if loudness_invalid{st.loudness=None;}else{while rows.front().is_some_and(|r|r.end_frame<=audible){st.loudness=rows.pop_front();}}}
+  if submitted==duration&&started{
+   let t=*finished.get_or_insert_with(Instant::now);
+   if t.elapsed()>=Duration::from_secs_f64(lag as f64/48000.+0.02){let mut st=s.status.lock().unwrap();st.frame=total-1;st.ended=true;if !loudness_invalid{while rows.front().is_some_and(|r|r.end_frame<=duration){st.loudness=rows.pop_front();}}return Ok(())}
+  }
+  if progress.elapsed()>Duration::from_secs(180){return Err(err("Native A/V preparation or presentation deadline"))}
+  std::thread::sleep(Duration::from_millis(2));
+ }
+}
+#[test]fn native_av_fractional_clock_boundaries(){let c=timebase::Clock::new(douno_core::time::Rate::FPS_29_97).unwrap();let first=17;for f in first+1..100{let at=c.span(first,f).unwrap();assert_eq!(frame_at(c,first,100,at-1).unwrap(),f-1);assert_eq!(frame_at(c,first,100,at).unwrap(),f);}}

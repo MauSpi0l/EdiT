@@ -148,6 +148,15 @@ impl Transport{
  pub(crate) fn status(&self,generation:&str)->Result<Value>{
   let s=self.get(generation)?;let q=s.id.q.lock().unwrap();Ok(json!({"error":q.error,"stopped":q.stopped,"cancelled":s.id.cancel.load(Ordering::Acquire),"preparing":q.preparing||q.job.is_some(),"ready":q.ready.as_ref().map(|v|json!({"start":v.window.start,"count":v.window.end-v.window.start,"loudness":v.loudness})),"present_ready":q.receipt.as_ref().and_then(|v|v.get("frame")),"prepared_frames":q.prepared_frames,"present_acknowledgements":q.presented,"device_recovery_skips":q.recovery_skips,"priority_yields":q.priority_yields,"expired_present_tickets":q.expired,"last_video":q.last_video,"scope_telemetry":{"ready":q.scope_ready,"not_ready":q.scope_pending,"readback_bytes":q.scope_bytes,"compile_and_setup_max_us":(q.scope_ready>0).then_some(q.scope_compile_max_us),"pipe":q.scope_pipe.report(),"gpu_dispatch_us_rounded":q.scope_dispatch.report(),"map":q.scope_map.report(),"issue":q.scope_issue.report()},"video_p95_us":percentile(&q.video_us,95),"video_p99_us":percentile(&q.video_us,99),"present_p99_us":percentile(&q.present_us,99),"present_queue_p99_us":percentile(&q.queue_us,99),"batch_p95_us":percentile(&q.batch_us,95),"batch_p99_us":percentile(&q.batch_us,99),"e13_full_generation":{"frame_budget_us":1_000_000.0*f64::from(s.rate.rate.den)/f64::from(s.rate.rate.num),"rate":s.rate.rate,"width":s.w,"height":s.h,"video":q.full_video.report(),"present_ack":q.full_present.report(),"window_wall":q.full_window.report(),"source_verification":q.full_verify.report(),"physical_certified":false},"scope":"backend preparation and DXGI ACK, not physical display"}))
  }
+ #[cfg(feature="native-audio")]
+ pub(crate) fn native_take(&self,generation:&str)->Result<Option<(u64,u64,Vec<u8>,Option<Vec<audio_loudness::LiveReading>>)>>{
+  let s=self.get(generation)?;let mut q=s.id.q.lock().unwrap();if let Some(e)=&q.error{return Err(err(e.clone()))}live(&s.id)?;
+  Ok(q.ready.take().map(|r|{q.windows.push_back(r.window);(r.window.start,r.window.end,r.pcm,r.loudness)}))
+ }
+ #[cfg(feature="native-audio")]
+ pub(crate) fn native_receipt(&self,generation:&str)->Result<Option<Value>>{
+  let s=self.get(generation)?;let mut q=s.id.q.lock().unwrap();if let Some(e)=&q.error{return Err(err(e.clone()))}live(&s.id)?;Ok(q.receipt.take())
+ }
  pub(crate) fn take(&self,generation:&str,start:u64)->Result<Vec<u8>>{
   let s=self.get(generation)?;live(&s.id)?;let mut q=s.id.q.lock().unwrap();live(&s.id)?;
   if q.ready.as_ref().is_none_or(|v|v.window.start!=start){return Err(err("HDR PCM not ready or wrong ticket"))}let ready=q.ready.take().unwrap();q.windows.push_back(ready.window);Ok(ready.pcm)

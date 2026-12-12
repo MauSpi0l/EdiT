@@ -23,7 +23,7 @@ fn work(p:Arc<Project>,cache:&Path,r:&Runner,state:Arc<Mutex<State>>,drops:Arc<A
  let scratch=Temp::new(&env::temp_dir())?;let pcm=scratch.0.join("playback.raw");if audio_mix::premix(&p,&pcm,cache,r,2048)?!=total{return Err(err("Playback master duration mismatch"))}let file=File::open(pcm)?;
  play_raw(file,r,state,drops,misses,reject,control,total,device,cfg,None,false)
 }
-fn output_device()->Result<(cpal::Device,cpal::StreamConfig)>{
+pub(crate) fn output_device()->Result<(cpal::Device,cpal::StreamConfig)>{
  let device=cpal::default_host().default_output_device().ok_or_else(||err("No audio device"))?;
  let cfg=device.supported_output_configs()?.find(|c|c.channels()==2&&c.sample_format()==cpal::SampleFormat::F32&&c.min_sample_rate().0<=RATE as u32&&c.max_sample_rate().0>=RATE as u32).ok_or_else(||err("Audio device needs 48 kHz stereo f32 support"))?.with_sample_rate(cpal::SampleRate(RATE as u32)).config();
  Ok((device,cfg))
