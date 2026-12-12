@@ -26,3 +26,5 @@
 .native #spatialCanvas,.native #spatialResult{display:block;width:100%;height:auto;background:#10131a;border:1px solid #38404d;border-radius:4px}.native #spatialCanvas{cursor:crosshair;touch-action:none}.native #spatialReport{white-space:pre-wrap;overflow-wrap:anywhere;font-size:10px;max-height:220px;overflow:auto}
 
 .ce2-live-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:12px}.ce2-live-grid canvas{display:block;max-width:100%;height:auto;touch-action:none}.ce2-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.ce2-live-grid section{min-width:0}#ce2LiveScopes{max-width:100%;height:auto}#ce2Wheel{cursor:crosshair}#ce2LiveView{cursor:crosshair}@media(max-width:700px){.ce2-live-grid{grid-template-columns:1fr}}
+
+.native #liveHdrCanvas{display:block;width:100%;max-width:384px;height:auto;image-rendering:pixelated;background:#090b0f;border:1px solid #262b34;border-radius:4px}.native #liveHdrScopeStatus,.native #liveLufs{font-size:11px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}

@@ -112,6 +112,25 @@ impl<'a> Engine<'a>{
   let validated=(||->Result<u64>{self.style.validate()?;if let Some(cfg)=&self.hdr{hdr_pipeline::check_style(cfg,&self.style)?;}let extra=tiles::scene_extra(self.width as usize,self.height as usize,self.tile_size.unwrap_or(self.width.max(self.height)as usize),&self.style);let growth=extra.saturating_sub(self.graphic_extra);if self.peak.checked_add(growth).is_none_or(|n|n>self.budget){return Err("Resident graphic update exceeds compositor budget".into())}Ok(extra)})();
   match validated{Ok(extra)=>{self.peak+=extra.saturating_sub(self.graphic_extra);self.graphic_extra=self.graphic_extra.max(extra);self.graphic_stats.updates+=1;Ok(())},Err(e)=>{self.style.motion=old_motion;self.style.graphic_mattes=old_mattes;self.style.spatial_titles=old_titles;Err(e)}}
  }
+ /// Update only the post-composite scene program. A source interpretation or
+ /// larger halo requires a new admission; never reuse decoders for that change.
+ pub fn replace_scene_program(&mut self,next:Option<scene_program::SceneProgram>)->Result<()>{
+  fn sources(p:Option<&scene_program::SceneProgram>)->Result<serde_json::Value>{Ok(match p{Some(p)=>serde_json::to_value((&p.camera_sources,&p.raw_sources))?,None=>serde_json::json!([{},{}])})}
+  if sources(self.style.scene_program.as_ref())?!=sources(next.as_ref())?{return Err("Resident CE2 source interpretation changed; reopen".into())}
+  let old_halo=tiles::halo(&self.style);
+  let old=std::mem::replace(&mut self.style.scene_program,next);
+  let validated=(||->Result<()>{
+   self.style.validate()?;if let Some(cfg)=&self.hdr{hdr_pipeline::check_style(cfg,&self.style)?;}
+   if tiles::halo(&self.style)>old_halo{return Err("Resident CE2 halo increase requires new admission".into())}
+   let extra=tiles::scene_extra(self.width as usize,self.height as usize,self.tile_size.unwrap_or(self.width.max(self.height)as usize),&self.style);
+   if extra>self.graphic_extra{return Err("Resident CE2 scratch growth requires new admission".into())}Ok(())
+  })();
+  if let Err(e)=validated{self.style.scene_program=old;return Err(e)}
+  // Cached pre-graphics pixels already contain the old grade; invalidate them
+  // without discarding media decoders, source leases or GPU allocations.
+  if let Some(r)=&mut self.graphic_resident{r.frame=None;if let Some(rgb)=&mut r.display{rgb.clear();}}
+  Ok(())
+ }
  /// Read-only view of the exact installed program, including the current draft.
  pub fn graphics_style(&self)->&Style{&self.style}
  pub fn graphics_stats(&self)->GraphicsStats{self.graphic_stats}
