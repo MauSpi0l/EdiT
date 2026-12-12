@@ -2,6 +2,7 @@
 //! Known trimap constraints are eliminated, 5x5 sparse stencil, shifted IC(0) PCG with Jacobi fallback.
 //! Numerical convergence is not semantic confidence or a proof of true alpha.
 use serde::{Deserialize,Serialize};
+pub use douno_color::Transfer;
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]
 pub struct Request{pub width:usize,pub height:usize,pub transfer:douno_color::Transfer,pub rgb16:Vec<[u16;3]>,pub trimap:Vec<u8>}
 #[derive(Serialize,Debug)]

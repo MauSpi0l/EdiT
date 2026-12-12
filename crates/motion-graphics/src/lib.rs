@@ -48,3 +48,20 @@ impl Prepared<'_> {
  let mut next=scene.clone();next.layers.push(Layer{id:id.into(),start,end,shape:Shape::RoundedRect{radius:0.15},paint:Paint::Solid{rgb},x:Scalar::Animated(vec![k(0,-0.28),k(n/3,0.),k(n-1,0.28)]),y:Scalar::Constant(0.38),width:Scalar::Constant(0.42),height:Scalar::Constant(0.018),rotation:Scalar::Constant(0.),opacity:Scalar::Animated(vec![k(0,0.),k(n/3,0.85),k(n-1,0.)])});next.validate()?;*scene=next;Ok(())
  }
  #[cfg(test)]mod accent_tests{use super::*;#[test]fn visible_and_bounded(){let mut s=Scene::default();append_accent(&mut s,"a",0,12,[1.,0.,0.]).unwrap();let p=s.prepare(4);assert_ne!(p.pixel(50,88,100,100,[0.,0.,0.,1.]),[0.,0.,0.,1.]);assert!(s.prepare(12).is_empty());}#[test]fn atomic_duplicate(){let mut s=Scene::default();append_accent(&mut s,"a",0,12,[1.,0.,0.]).unwrap();assert!(append_accent(&mut s,"a",0,12,[1.,0.,0.]).is_err());assert_eq!(s.layers.len(),1);}}
+
+// E18.2: mask a complete contiguous graphic stack, not each glyph/plate separately.
+// Existing unmasked pixel path remains unchanged.
+impl Prepared<'_>{
+ pub fn pixel_matted(&self,x:usize,y:usize,w:usize,h:usize,bg:[f32;4],matte:impl Fn(&str)->Option<(usize,f32)>)->[f32;4]{
+  let mut out=[0.;4];let count=(self.passes.len()*4)as f32;
+  for pass in &self.passes{for [dx,dy] in [[0.25,0.25],[0.75,0.25],[0.25,0.75],[0.75,0.75]]{
+   let p=[(x as f32+dx-w as f32*0.5)/h as f32,(y as f32+dy-h as f32*0.5)/h as f32];let mut dst=bg;let mut group:Option<(usize,f32)>=None;let mut stack=[0.;4];
+   let flush=|dst:&mut [f32;4],stack:&mut [f32;4],group:Option<(usize,f32)>|{if let Some((_,a))=group{*dst=geometry::over(stack.map(|v|v*a),*dst);}*stack=[0.;4];};
+   for l in pass{let next=matte(&l.layer.id);if group.map(|v|v.0)!=next.map(|v|v.0){flush(&mut dst,&mut stack,group);group=next;}
+    let s=l.sample;if s.alpha<=0.||group.is_some_and(|(_,a)|a==0.){continue}let d=[p[0]-s.center[0],p[1]-s.center[1]];if d[0].abs()>s.bounds[0]+1e-6||d[1].abs()>s.bounds[1]+1e-6{continue}
+    let q=[(s.cos*d[0]+s.sin*d[1])/s.size[0],(-s.sin*d[0]+s.cos*d[1])/s.size[1]];if l.layer.shape.inside(q){let c=l.layer.paint.sample(q);let fg=[c[0]*s.alpha,c[1]*s.alpha,c[2]*s.alpha,s.alpha];if group.is_some(){stack=geometry::over(fg,stack)}else{dst=geometry::over(fg,dst)}}
+   }flush(&mut dst,&mut stack,group);for j in 0..4{out[j]+=(dst[j]-bg[j])/count;}
+  }}std::array::from_fn(|j|bg[j]+out[j])
+ }
+}
+#[cfg(test)]mod graphic_matte_tests{use super::*;#[test]fn group_mask_once(){let layer=|id:&str,rgb:[f32;3]|Layer{id:id.into(),start:0,end:3,shape:Shape::RoundedRect{radius:0.},paint:Paint::Solid{rgb},x:Scalar::Constant(0.),y:Scalar::Constant(0.),width:Scalar::Constant(1.),height:Scalar::Constant(1.),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(1.)};let mut s=Scene::default();s.layers=vec![layer("plate",[1.,0.,0.]),layer("glyph",[0.,1.,0.])];let p=s.prepare(1);let bg=[0.,0.,1.,1.];assert_eq!(p.pixel_matted(4,4,9,9,bg,|_|Some((0,0.5))),[0.,0.5,0.5,1.]);assert_eq!(p.pixel_matted(4,4,9,9,bg,|_|Some((0,0.))),bg);assert_eq!(p.pixel_matted(4,4,9,9,bg,|_|Some((0,1.))),p.pixel(4,4,9,9,bg));}}
