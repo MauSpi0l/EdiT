@@ -1,7 +1,7 @@
 {
   "main_sha": "f7e3d28be34c55dab49149b52fa6c73e29079f18",
   "candidate_116": "06f790bc6b5158073d2886ae163ab34169d40c15",
-  "scope": "All 117 returned PR metadata; open heads compared to main and #116; historical merged status only, not proof of current ancestry or current certification. Detailed full audit produced by separate workflow.",
+  "scope": "All 117 PR metadata and main ancestry inspected; all open heads compared with #116. Historical CI deep audit executed by separate workflow; selected failure logs manually inspected. Merge state, ancestry and certification remain separate.",
   "groups": {
     "main": [
       2,
@@ -74,8 +74,9 @@
       "head_sha": "f18f5ef172e4fe88b3723e95d55220e56dae2273",
       "base": "main",
       "base_sha": "155d5542803030d62936ad1d2b2d7dd20221fb14",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 2,
@@ -88,7 +89,8 @@
       "base": "integration/pr003",
       "base_sha": "f18f5ef172e4fe88b3723e95d55220e56dae2273",
       "classification": "main",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 3,
@@ -101,7 +103,8 @@
       "base": "feature/pr004-commands",
       "base_sha": "2953839ee2eab8fe626d32605aa4125f711f7988",
       "classification": "main",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 4,
@@ -114,7 +117,8 @@
       "base": "feature/pr005-sequence",
       "base_sha": "6d51518427fc3f462ce5bd89f50c248ef1306875",
       "classification": "main",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 5,
@@ -127,7 +131,8 @@
       "base": "feature/pr006-timeline",
       "base_sha": "4ce1ca9f92d9f0ff71776a4cbcfee498dcc6ea90",
       "classification": "main",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 6,
@@ -140,7 +145,8 @@
       "base": "feature/pr007-gpu",
       "base_sha": "6c4b9e7d4033533ba6f6db773ff1ea4bb252a5b5",
       "classification": "diverged",
-      "notes": "One unique historical commit; comparison against #116 reports no changed paths, inspect commit/tree before closure."
+      "notes": "One unique historical commit; comparison against #116 reports no changed paths, inspect commit/tree before closure.",
+      "main_ancestral": false
     },
     {
       "number": 7,
@@ -152,8 +158,9 @@
       "head_sha": "f39d7a41239fbf5c010471004079f8960917379d",
       "base": "feature/pr008-hdr",
       "base_sha": "46e61d168511a587b43fde6cec4aa4a4ade43dce",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 8,
@@ -165,8 +172,9 @@
       "head_sha": "79299a06017cc1b246b5ae2eff9a9026354c0172",
       "base": "feature/pr009-media",
       "base_sha": "f39d7a41239fbf5c010471004079f8960917379d",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 9,
@@ -178,8 +186,9 @@
       "head_sha": "a50835ebeceee43449d05507768d0084cb954229",
       "base": "feature/pr009-media",
       "base_sha": "6e1ff1c99b4b567e82a3b81be3e045f2705da187",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 10,
@@ -191,8 +200,9 @@
       "head_sha": "030e9df1944b2ccc665c2fef9cc3f5d4d8307d41",
       "base": "feature/pr010-r2-decouple",
       "base_sha": "a50835ebeceee43449d05507768d0084cb954229",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 11,
@@ -204,8 +214,9 @@
       "head_sha": "ade4adfb23ca32ba697878f7d71b06c399acc75a",
       "base": "feature/pr010-r3-control",
       "base_sha": "030e9df1944b2ccc665c2fef9cc3f5d4d8307d41",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 12,
@@ -217,8 +228,9 @@
       "head_sha": "78c12a872cb6e6034d09af4d04a19a0d446dd1cd",
       "base": "feature/pr010-r3-control",
       "base_sha": "5c6a5473c35dd560899c48469346ecc143a48254",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 13,
@@ -230,8 +242,9 @@
       "head_sha": "1a46b862e60d4490aa16129df99fddf4292ff4c5",
       "base": "feature/pr010-r5-seek",
       "base_sha": "78c12a872cb6e6034d09af4d04a19a0d446dd1cd",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 14,
@@ -243,8 +256,9 @@
       "head_sha": "73069cb102a96f3e53bb55f8cad5f9d6d6c7fc23",
       "base": "feature/pr011-audio-graph",
       "base_sha": "1a46b862e60d4490aa16129df99fddf4292ff4c5",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 15,
@@ -256,8 +270,9 @@
       "head_sha": "a847a85bb9d89cb168ed9bd73ecae31a38023c63",
       "base": "feature/pr011-audio-graph",
       "base_sha": "19d71ddae5a8fef244a6a83e11636cf5fb2494a8",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 16,
@@ -269,8 +284,9 @@
       "head_sha": "331479b85f144d9c767998b3f006bdbcfb5b6818",
       "base": "feature/pr011-audio-graph",
       "base_sha": "2fd9615c374a0dcebbb76856e8e3785f25b6fab6",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_NONANCESTRAL_CONTENT_MATCH",
+      "notes": "Head not ancestor, one changed path audio_block_cache.rs exact blob in main 3b4b4a7eb203bc6136827d89432432d69bc76db3. Historical Professional Rust CI 48001609609 success.",
+      "main_ancestral": false
     },
     {
       "number": 17,
@@ -282,8 +298,9 @@
       "head_sha": "f12498f70823ec23ed3122d23e4a4a5bd5b79926",
       "base": "feature/pr011-d-studio-mix",
       "base_sha": "ff273ed49b674cf6f0275419b6eb01417711495c",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 18,
@@ -295,8 +312,9 @@
       "head_sha": "844fd13f68b9b6a224534f99d76001a15aaf58b5",
       "base": "feature/pr011-e-native-dsp",
       "base_sha": "f12498f70823ec23ed3122d23e4a4a5bd5b79926",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 19,
@@ -308,8 +326,9 @@
       "head_sha": "ec6b578ebe04a71b9bb5c63c6b3c3037ec364249",
       "base": "feature/pr011-f-audio-intelligence",
       "base_sha": "844fd13f68b9b6a224534f99d76001a15aaf58b5",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 20,
@@ -321,8 +340,9 @@
       "head_sha": "1ac811d4798010a3046767be459a72bb4af256f5",
       "base": "feature/pr011-f-audio-intelligence",
       "base_sha": "323e3e09331eadbd99905b36602a3ab594891a26",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 21,
@@ -334,8 +354,9 @@
       "head_sha": "ac4d98e217d859a22d1170e5753d8b45165c4718",
       "base": "feature/pr011-f-audio-intelligence",
       "base_sha": "7a52f7cadf064effc33d447fb9b431fabbd35646",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 22,
@@ -347,8 +368,9 @@
       "head_sha": "0b616c66f0852fc0b5e963b97eb4b9ad6ff8c47b",
       "base": "feature/pr012-b-native-handoff",
       "base_sha": "ac4d98e217d859a22d1170e5753d8b45165c4718",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 23,
@@ -360,8 +382,9 @@
       "head_sha": "9851fea45eac5005a1845cfc88f8e42bf51b86b3",
       "base": "feature/pr012-c-native-session",
       "base_sha": "0b616c66f0852fc0b5e963b97eb4b9ad6ff8c47b",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 24,
@@ -373,8 +396,9 @@
       "head_sha": "3f1ba23145a133b2854542b560240fc5f479db28",
       "base": "feature/pr012-d-persistent-preview",
       "base_sha": "9851fea45eac5005a1845cfc88f8e42bf51b86b3",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 25,
@@ -386,8 +410,9 @@
       "head_sha": "caaa330332c43e2fba982381788efb11e69e9e0d",
       "base": "feature/pr012-e-av-clock",
       "base_sha": "3f1ba23145a133b2854542b560240fc5f479db28",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 26,
@@ -399,8 +424,9 @@
       "head_sha": "5da123cab18ec1a8e8a1eab33f0ed00a77c8b32b",
       "base": "feature/pr012-e-av-clock",
       "base_sha": "fb7b8be51a373a7b125c79a0093c713c3d6006a4",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 27,
@@ -412,8 +438,9 @@
       "head_sha": "abdca76d19608492e1c855ba6e7af85f27cd5f9d",
       "base": "feature/pr012-g-proxy-preview",
       "base_sha": "5da123cab18ec1a8e8a1eab33f0ed00a77c8b32b",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 28,
@@ -426,7 +453,8 @@
       "base": "feature/pr012-g-proxy-preview",
       "base_sha": "98c3d5d60f91838298c323ac9f555f78a707debd",
       "classification": "diverged",
-      "notes": "LUMA browser smoke failed: expected A/V · 59, parallel A/V branch not ancestral. Review luma_av and smoke."
+      "notes": "Main has newer adaptive parallel A/V path; older code and smoke test differ. Evaluate semantics, no old branch merge.",
+      "main_ancestral": false
     },
     {
       "number": 29,
@@ -438,8 +466,9 @@
       "head_sha": "259b90a1d74953f77f40612bfa84e86867745164",
       "base": "feature/pr012-g-proxy-preview",
       "base_sha": "98c3d5d60f91838298c323ac9f555f78a707debd",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 30,
@@ -451,8 +480,9 @@
       "head_sha": "32f51990d53c773ac872d5e5b465226f56b6fce1",
       "base": "feature/pr012-editorial-intelligence",
       "base_sha": "259b90a1d74953f77f40612bfa84e86867745164",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 31,
@@ -464,8 +494,9 @@
       "head_sha": "eca65533c4ad13abcb761ee1f8f792b9bb5a4381",
       "base": "feature/pr013-studio-integration",
       "base_sha": "32f51990d53c773ac872d5e5b465226f56b6fce1",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 32,
@@ -477,8 +508,9 @@
       "head_sha": "c55b01b7755ae988c3a9a69ee2f974d79b28d650",
       "base": "feature/pr013-studio-timeline-r2",
       "base_sha": "eca65533c4ad13abcb761ee1f8f792b9bb5a4381",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 33,
@@ -490,8 +522,9 @@
       "head_sha": "62f1e8fa516e097137d816102d9da2724512e456",
       "base": "feature/pr013-semantic-montage",
       "base_sha": "c55b01b7755ae988c3a9a69ee2f974d79b28d650",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 34,
@@ -503,8 +536,9 @@
       "head_sha": "f3ae067cc665c6c50ca1497b8f36a2c5014acfd7",
       "base": "feature/pr013-composition-atlas-r5",
       "base_sha": "62f1e8fa516e097137d816102d9da2724512e456",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 35,
@@ -516,8 +550,9 @@
       "head_sha": "f8cf09a508ca1195ba1dab1152400b09b256e6e7",
       "base": "feature/pr013-spatial-correspondence-r6",
       "base_sha": "f3ae067cc665c6c50ca1497b8f36a2c5014acfd7",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 36,
@@ -529,8 +564,9 @@
       "head_sha": "a8aead82797202ba8d2cfe36833b28d9940de0f0",
       "base": "feature/pr013-spatial-closure-r8",
       "base_sha": "f8cf09a508ca1195ba1dab1152400b09b256e6e7",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 37,
@@ -542,8 +578,9 @@
       "head_sha": "8bc99478bff0f4d4810a4dac7c03cccf2d3d37be",
       "base": "feature/pr013-spatial-quality-r9",
       "base_sha": "a8aead82797202ba8d2cfe36833b28d9940de0f0",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 38,
@@ -556,7 +593,8 @@
       "base": "feature/pr013-spatial-math-r10",
       "base_sha": "8bc99478bff0f4d4810a4dac7c03cccf2d3d37be",
       "classification": "main",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 39,
@@ -568,8 +606,9 @@
       "head_sha": "9668c0adb4ceaee55e2530852f4d6ebe13d50857",
       "base": "feature/pr015-b-integrated-masks-color",
       "base_sha": "5b5d80ee76b8a33fdbcc672852a212b95e2fdbf8",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 40,
@@ -581,8 +620,9 @@
       "head_sha": "f4d7df3658be738bc1cabd9498f6e26b50dc8430",
       "base": "feature/pr015-b-integrated-masks-color",
       "base_sha": "462c420dc46c530f3b88e6a69fb470f699aa41f0",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 41,
@@ -594,8 +634,9 @@
       "head_sha": "afc65f0ea7fa98b1503adfd5edea5be370160f85",
       "base": "main",
       "base_sha": "155d5542803030d62936ad1d2b2d7dd20221fb14",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 42,
@@ -607,8 +648,9 @@
       "head_sha": "171fa687583029369e3b0046f62cdd5cb94240f6",
       "base": "main",
       "base_sha": "406bbc69fdfaf0624348154a0a3fe6a3474c8419",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 43,
@@ -620,8 +662,9 @@
       "head_sha": "baa40f9dfdd1bc765970309b391183231e0371ce",
       "base": "main",
       "base_sha": "52d9d1e8ea52a957a1e66a46f8d24bf3ebcca71b",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 44,
@@ -633,8 +676,9 @@
       "head_sha": "19fab715082d4ea1723fb048f188a966c4616118",
       "base": "main",
       "base_sha": "3157f9b3176e3264d1da6486e900798c136036ff",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 45,
@@ -646,8 +690,9 @@
       "head_sha": "158bcd55d22a030198368abcba9220d4637fa6ba",
       "base": "main",
       "base_sha": "d05f18d653203d6993c631dfb3cbaf7baa6a6dd7",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 46,
@@ -659,8 +704,9 @@
       "head_sha": "f868106b0809d5c201f1b0350ef5a77e9730f3c9",
       "base": "main",
       "base_sha": "64e075a81382a4c0177e18695a6f307def2d89f6",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 47,
@@ -672,8 +718,9 @@
       "head_sha": "597486b39e3300ab192e2856355dffd52b7869c1",
       "base": "main",
       "base_sha": "7b823d513e9b5682a745bb2952c8da4a69aaa82e",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 48,
@@ -685,8 +732,9 @@
       "head_sha": "9b6be6aaace5aaabaf0218f9d2ae53eff5be2bd2",
       "base": "main",
       "base_sha": "7b823d513e9b5682a745bb2952c8da4a69aaa82e",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 49,
@@ -698,8 +746,9 @@
       "head_sha": "95c9b38b0e1bfe06cb5b2d91f70afe7227a588fe",
       "base": "main",
       "base_sha": "913dffbe56a7ef271a95be7a81a0231f1f5ed428",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 50,
@@ -711,8 +760,9 @@
       "head_sha": "fc0314af721b7f8e869d413edcc8df3acc7b56af",
       "base": "main",
       "base_sha": "630838d0107f936422de901a9091574323a00f48",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 51,
@@ -724,8 +774,9 @@
       "head_sha": "e75b511765c25a50dcaefd4c9bfc4c21f7220a7f",
       "base": "main",
       "base_sha": "630838d0107f936422de901a9091574323a00f48",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 52,
@@ -737,8 +788,9 @@
       "head_sha": "5cbf0895601248aea9991ca0059b9e7208eb7cbe",
       "base": "main",
       "base_sha": "8b51cd625097f6525d1c3982f57c005595986cb6",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 53,
@@ -751,7 +803,8 @@
       "base": "main",
       "base_sha": "f9f9ddc0c0ca1269eb7d3979f8313da01fef9e23",
       "classification": "diverged",
-      "notes": "Ingestion benchmark assertion tuple (0.0, 2.6458333333333335, 53.958333333333336); compare newer #55/R12 implementation."
+      "notes": "All unique changed paths (ingestion_bench.py) exact blob match main; historical run failed assertion; closure after current harness validation.",
+      "main_ancestral": false
     },
     {
       "number": 54,
@@ -764,7 +817,8 @@
       "base": "main",
       "base_sha": "f9f9ddc0c0ca1269eb7d3979f8313da01fef9e23",
       "classification": "diverged",
-      "notes": "Same benchmark assertion; inspect rational timebase and compare with merged #55."
+      "notes": "Timeline and timebase benchmark exact blobs in main; compositor changed since but validate_native call preserved. Verify current timebase acceptance before administrative closure.",
+      "main_ancestral": false
     },
     {
       "number": 55,
@@ -776,8 +830,9 @@
       "head_sha": "0fd766383b0c54c3ff3cce27ec071ef7385ac9a7",
       "base": "main",
       "base_sha": "f9f9ddc0c0ca1269eb7d3979f8313da01fef9e23",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 56,
@@ -789,8 +844,9 @@
       "head_sha": "282e91de9f077940bf04a4db9cf6e780117b4a45",
       "base": "main",
       "base_sha": "3532b2adc0da0fc4457e3563d75e38e361e2bd54",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 57,
@@ -802,8 +858,9 @@
       "head_sha": "cdb4c0b0781f5513fdce7952ee87a77f3e6d3c64",
       "base": "main",
       "base_sha": "3532b2adc0da0fc4457e3563d75e38e361e2bd54",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 58,
@@ -815,8 +872,9 @@
       "head_sha": "145782165383c6320e64090b204ab05117ba3433",
       "base": "main",
       "base_sha": "af975855e90db56166f27b75fdb78d077aed8cc2",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 59,
@@ -828,8 +886,9 @@
       "head_sha": "c07b4cfe92c0f9efc9f43817aa4a7f63a8034597",
       "base": "main",
       "base_sha": "af975855e90db56166f27b75fdb78d077aed8cc2",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 60,
@@ -841,8 +900,9 @@
       "head_sha": "185f99a5be2af2b765a883d53ec52fe07962160b",
       "base": "main",
       "base_sha": "af975855e90db56166f27b75fdb78d077aed8cc2",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 61,
@@ -854,8 +914,9 @@
       "head_sha": "1b38d2e690aaa8936610cf79ad546134b7c897f0",
       "base": "main",
       "base_sha": "af975855e90db56166f27b75fdb78d077aed8cc2",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 62,
@@ -867,8 +928,9 @@
       "head_sha": "e3a20888e28a0d28efe1439ffaae58801e1468a1",
       "base": "main",
       "base_sha": "af975855e90db56166f27b75fdb78d077aed8cc2",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 63,
@@ -880,8 +942,9 @@
       "head_sha": "5e2d4823edfd4e593de225173199f1ac29f354f9",
       "base": "main",
       "base_sha": "af975855e90db56166f27b75fdb78d077aed8cc2",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 64,
@@ -893,8 +956,9 @@
       "head_sha": "cdc69fea5fd7672d3d6aa4d321fdd80944c2ceee",
       "base": "main",
       "base_sha": "af975855e90db56166f27b75fdb78d077aed8cc2",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 65,
@@ -906,8 +970,9 @@
       "head_sha": "7b8c708e9f52468c7c86c412efab0ed229436605",
       "base": "main",
       "base_sha": "af975855e90db56166f27b75fdb78d077aed8cc2",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 66,
@@ -919,8 +984,9 @@
       "head_sha": "4eeda3c50836772f99d4c4579e27c1e3d2e9a955",
       "base": "main",
       "base_sha": "a98751bc734f092d5c1b2fe116c2bb685d958ec3",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 67,
@@ -932,8 +998,9 @@
       "head_sha": "0148fc248a5207a5d8a94d482b5b04ac5bd87796",
       "base": "main",
       "base_sha": "a98751bc734f092d5c1b2fe116c2bb685d958ec3",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 68,
@@ -945,8 +1012,9 @@
       "head_sha": "4d561fb3a2574c5653130e1051a370ea207da95a",
       "base": "main",
       "base_sha": "473d7c628224d528b4c04fb9fa2b951d224d9fb7",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 69,
@@ -958,8 +1026,9 @@
       "head_sha": "54a932b31ef3207d1a61a112fb320042f9be06c1",
       "base": "main",
       "base_sha": "473d7c628224d528b4c04fb9fa2b951d224d9fb7",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 70,
@@ -971,8 +1040,9 @@
       "head_sha": "2920492dcfb4a57085948b6e1c18b24d3ae64cd1",
       "base": "main",
       "base_sha": "473d7c628224d528b4c04fb9fa2b951d224d9fb7",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 71,
@@ -984,8 +1054,9 @@
       "head_sha": "6eb3af60d170d1c8908d48c5a01a2f3f4d6a529c",
       "base": "main",
       "base_sha": "473d7c628224d528b4c04fb9fa2b951d224d9fb7",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 72,
@@ -998,7 +1069,8 @@
       "base": "feature/color-studio-c6",
       "base_sha": "6eb3af60d170d1c8908d48c5a01a2f3f4d6a529c",
       "classification": "main",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 73,
@@ -1011,7 +1083,8 @@
       "base": "feature/ce2-advanced-primaries-qualified-candidate",
       "base_sha": "00816b6c8cf465fb9d764f53c261f982f9324011",
       "classification": "main",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 74,
@@ -1024,7 +1097,8 @@
       "base": "feature/ce2-professional-curves",
       "base_sha": "5ec518e1d2acc554550899075d2fb4c943aec727",
       "classification": "main",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 75,
@@ -1037,7 +1111,8 @@
       "base": "feature/ce2-production-closure",
       "base_sha": "00e3eeeb673a304aa93c479a23b1676ef82fdf4a",
       "classification": "main",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 76,
@@ -1050,7 +1125,8 @@
       "base": "feature/ce2-intelligent-constraints",
       "base_sha": "f8f894e7c92c40f4f94f294a113646f589bb2282",
       "classification": "main",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 77,
@@ -1063,7 +1139,8 @@
       "base": "feature/ce2-interactive-gpu-studio",
       "base_sha": "92152e49d0425b0d5d587b86d2ea94447433a95f",
       "classification": "main",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 78,
@@ -1075,8 +1152,9 @@
       "head_sha": "20c9732bcdac36a28fc8cf1353afde00ee73df16",
       "base": "main",
       "base_sha": "f4d35aee28d03e8c163cd892b83b78325d364c18",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 79,
@@ -1088,8 +1166,9 @@
       "head_sha": "07f440ce879d2a49edd5e5a2922a9f7b9b570376",
       "base": "main",
       "base_sha": "f4d35aee28d03e8c163cd892b83b78325d364c18",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 80,
@@ -1101,8 +1180,9 @@
       "head_sha": "c58b2cdc42cf5fb8810eb944cae68a51ed577558",
       "base": "main",
       "base_sha": "e46bc5e1e9ad0b003fe8b33db9866730bf361909",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 81,
@@ -1114,8 +1194,9 @@
       "head_sha": "b566cb99054c667d8971123b992114792c782bce",
       "base": "main",
       "base_sha": "e46bc5e1e9ad0b003fe8b33db9866730bf361909",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 82,
@@ -1128,7 +1209,8 @@
       "base": "integration/editorial-e11-ce2",
       "base_sha": "b566cb99054c667d8971123b992114792c782bce",
       "classification": "diverged",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 83,
@@ -1141,7 +1223,8 @@
       "base": "feature/editorial-e12-identity",
       "base_sha": "0e9475e3f46909604902a8b98e0f6b4725ade90b",
       "classification": "diverged",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 84,
@@ -1154,7 +1237,8 @@
       "base": "main",
       "base_sha": "5a6991f25b6ba6c56efb35b645db2ffb5d2d9c9f",
       "classification": "diverged",
-      "notes": "MOT17 comparative qualification failed; cumulative #100/#103 still fail."
+      "notes": "MOT17 holdout zero links, ID switches 6→7, nonregression false; exact gate failure 48910890542.",
+      "main_ancestral": false
     },
     {
       "number": 85,
@@ -1167,7 +1251,8 @@
       "base": "main",
       "base_sha": "5a6991f25b6ba6c56efb35b645db2ffb5d2d9c9f",
       "classification": "diverged",
-      "notes": "Windows PowerShell syntax preflight failed; #99 claims installer repair; independently qualify against current main."
+      "notes": "PowerShell preflight failure 48916554904; #99 repair then #103 Professional CI success, not in #116.",
+      "main_ancestral": false
     },
     {
       "number": 86,
@@ -1180,7 +1265,8 @@
       "base": "main",
       "base_sha": "5a6991f25b6ba6c56efb35b645db2ffb5d2d9c9f",
       "classification": "diverged",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 87,
@@ -1193,7 +1279,8 @@
       "base": "feature/editorial-e14-audio-separation",
       "base_sha": "da476b3451f7c01106b7710ad05b77763233164c",
       "classification": "diverged",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 88,
@@ -1206,7 +1293,8 @@
       "base": "main",
       "base_sha": "5a6991f25b6ba6c56efb35b645db2ffb5d2d9c9f",
       "classification": "diverged",
-      "notes": "Exact historical push CI all success; not in #116; integrate via #99 or #103 after reconciliation."
+      "notes": "Exact historical push CI all success; not in #116; integrate via #99 or #103 after reconciliation.",
+      "main_ancestral": false
     },
     {
       "number": 89,
@@ -1219,7 +1307,8 @@
       "base": "main",
       "base_sha": "5a6991f25b6ba6c56efb35b645db2ffb5d2d9c9f",
       "classification": "diverged",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 90,
@@ -1232,7 +1321,8 @@
       "base": "feature/editorial-e15-dialogue",
       "base_sha": "d4adb6ae3ac34ccd18ac7ed76952038ba954b3ef",
       "classification": "diverged",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 91,
@@ -1245,7 +1335,8 @@
       "base": "main",
       "base_sha": "5a6991f25b6ba6c56efb35b645db2ffb5d2d9c9f",
       "classification": "diverged",
-      "notes": "Exact historical push CI all success; not in #116; integrate via #99 or #103 after reconciliation."
+      "notes": "Exact historical push CI all success; not in #116; integrate via #99 or #103 after reconciliation.",
+      "main_ancestral": false
     },
     {
       "number": 92,
@@ -1258,7 +1349,8 @@
       "base": "main",
       "base_sha": "5a6991f25b6ba6c56efb35b645db2ffb5d2d9c9f",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 93,
@@ -1271,7 +1363,8 @@
       "base": "feature/editorial-e16-nodal",
       "base_sha": "d0342a6002631a617a3c07696b597f376ac55767",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 94,
@@ -1284,7 +1377,8 @@
       "base": "main",
       "base_sha": "5a6991f25b6ba6c56efb35b645db2ffb5d2d9c9f",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 95,
@@ -1297,7 +1391,8 @@
       "base": "feature/editorial-e16-professional",
       "base_sha": "cca66cc1c64fc49ab9c47dd9eeff6b6fe2bf4ac4",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 96,
@@ -1310,7 +1405,8 @@
       "base": "feature/editorial-e17-selective",
       "base_sha": "cd37430ae4ab5fcc183f7d77001bb616ed5637ea",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 97,
@@ -1323,7 +1419,8 @@
       "base": "feature/editorial-e17-reconstruction",
       "base_sha": "9e57a8905cd7910d79d62e8cd7c9ef6e9ea408ab",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 98,
@@ -1336,7 +1433,8 @@
       "base": "feature/editorial-e16-professional",
       "base_sha": "cca66cc1c64fc49ab9c47dd9eeff6b6fe2bf4ac4",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 99,
@@ -1349,7 +1447,8 @@
       "base": "main",
       "base_sha": "5a6991f25b6ba6c56efb35b645db2ffb5d2d9c9f",
       "classification": "diverged",
-      "notes": "Includes #85/#88/#91/#98; historical Linux apt 403, #100/#103 Professional CI passed. Reconcile with #116, don't blindly merge."
+      "notes": "Professional CI 48941325990 Linux apt 403; newer #100/#103 Professional CI passed; unique 19 commits relative to #116.",
+      "main_ancestral": false
     },
     {
       "number": 100,
@@ -1362,7 +1461,8 @@
       "base": "main",
       "base_sha": "5a6991f25b6ba6c56efb35b645db2ffb5d2d9c9f",
       "classification": "diverged",
-      "notes": "Cumulative #99+E12; MOT17 gate failed; exact Professional CI succeeded."
+      "notes": "MOT17 holdout ID switches 6→6, zero links; nonregression true but recovery/HOTA gates fail 48941372150.",
+      "main_ancestral": false
     },
     {
       "number": 101,
@@ -1374,8 +1474,9 @@
       "head_sha": "74922b6628fca6d37f9197d933dfe274648cc922",
       "base": "main",
       "base_sha": "5a6991f25b6ba6c56efb35b645db2ffb5d2d9c9f",
-      "classification": "MERGE_REPORTED",
-      "notes": ""
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "",
+      "main_ancestral": true
     },
     {
       "number": 102,
@@ -1388,7 +1489,8 @@
       "base": "feature/editorial-e17-professional",
       "base_sha": "3b54bb033eff2ee92162fb2abaed748fe21080a9",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 103,
@@ -1401,7 +1503,8 @@
       "base": "main",
       "base_sha": "5a6991f25b6ba6c56efb35b645db2ffb5d2d9c9f",
       "classification": "diverged",
-      "notes": "Cumulative #100+#102 plus visual controls; Professional CI passed; E12 annotated gate failed. Unique 28 commits versus #116."
+      "notes": "MOT17 holdout 6→6, zero links, gate failed 48942916536; Professional CI 48942916520 passed. 28 commits outside #116; reconcile after splitting E12 gate.",
+      "main_ancestral": false
     },
     {
       "number": 104,
@@ -1414,7 +1517,8 @@
       "base": "feature/editorial-e18-guided-roto",
       "base_sha": "68b27bddb92c3c3c80eeb608392377dd3ab10deb",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 105,
@@ -1427,7 +1531,8 @@
       "base": "feature/editorial-e18-graphic-matte",
       "base_sha": "0189139f3758ab9b4cb005d33f8278413d08588f",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 106,
@@ -1440,7 +1545,8 @@
       "base": "feature/editorial-e22-shaping",
       "base_sha": "2e4a5feeecf7fe004d562fffafa094253f94bb8a",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 107,
@@ -1453,7 +1559,8 @@
       "base": "feature/editorial-e22-kinetic",
       "base_sha": "136963b03db34e812b1501bf9b4b01b916e5397e",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 108,
@@ -1466,7 +1573,8 @@
       "base": "feature/editorial-e22-graphics",
       "base_sha": "5c36652570fe2f03d807d4702e302bdf7c7f86a4",
       "classification": "covered",
-      "notes": "Historical triangle cap failure corrected in descendant #109; do not merge old head independently."
+      "notes": "Historical triangle cap failure corrected in descendant #109; do not merge old head independently.",
+      "main_ancestral": false
     },
     {
       "number": 109,
@@ -1479,7 +1587,8 @@
       "base": "feature/editorial-e22-spatial",
       "base_sha": "7e88c93b5cf4d5d4f9a28436e7103ee41ea122a8",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 110,
@@ -1492,7 +1601,8 @@
       "base": "feature/editorial-e22-studio",
       "base_sha": "4492a1293293ab4d09dc38cf5e2b58db04726bc4",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 111,
@@ -1505,7 +1615,8 @@
       "base": "feature/editorial-e23-live-draft",
       "base_sha": "0ff8d8cef576a54f37c0ec3d58a7e232cbe1cd9f",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 112,
@@ -1518,7 +1629,8 @@
       "base": "feature/editorial-e23-visual",
       "base_sha": "237d016de387705e57cc0e46e6024cbc38214591",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 113,
@@ -1531,7 +1643,8 @@
       "base": "feature/editorial-e23-resident",
       "base_sha": "134fa66852491ec3baec5868e67b496edc394cc3",
       "classification": "covered",
-      "notes": ""
+      "notes": "",
+      "main_ancestral": false
     },
     {
       "number": 114,
@@ -1544,7 +1657,8 @@
       "base": "feature/editorial-e23-resident-opt",
       "base_sha": "2090a88ca0465e37e6f2957b29d5432f590c52bf",
       "classification": "covered",
-      "notes": "Four exact workflow groups passed, integrated in #116."
+      "notes": "Four exact workflow groups passed, integrated in #116.",
+      "main_ancestral": false
     },
     {
       "number": 115,
@@ -1556,8 +1670,9 @@
       "head_sha": "f7e3d28be34c55dab49149b52fa6c73e29079f18",
       "base": "feature/editorial-e23-certification-integration",
       "base_sha": "57687409826be72c3f320b43f288b1b5d1f0cbaf",
-      "classification": "MERGE_REPORTED",
-      "notes": "Merged MAIN into integration, not promotion into MAIN."
+      "classification": "MERGED_HEAD_IN_MAIN",
+      "notes": "Merged MAIN into integration, not promotion into MAIN.",
+      "main_ancestral": true
     },
     {
       "number": 116,
@@ -1570,7 +1685,8 @@
       "base": "main",
       "base_sha": "f7e3d28be34c55dab49149b52fa6c73e29079f18",
       "classification": "promotion",
-      "notes": "All editorial/production checks passed; unified gate in progress, CE2 competitive dispatch passed."
+      "notes": "CE2 competitive dispatch 49003357730 passed; unified digital gate 49003339730 still running, Professional dispatch 49003354176 queued.",
+      "main_ancestral": false
     },
     {
       "number": 117,
@@ -1583,7 +1699,19 @@
       "base": "feature/editorial-e23-certification-integration",
       "base_sha": "06f790bc6b5158073d2886ae163ab34169d40c15",
       "classification": "optimization",
-      "notes": "Six additional commits; exact RGB encoding CI pending."
+      "notes": "Four exact workflow groups queued/in progress; no new performance claim.",
+      "main_ancestral": false
     }
-  ]
+  ],
+  "summary": {
+    "total": 117,
+    "reported_merged": 68,
+    "open": 49,
+    "main_ancestral": 78,
+    "main_non_ancestral": 39,
+    "merged_head_not_ancestral": [
+      16
+    ],
+    "main_ancestral_includes_115_reverse_merge": true
+  }
 }
