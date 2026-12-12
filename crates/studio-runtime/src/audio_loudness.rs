@@ -44,3 +44,79 @@ pub(crate) fn measure_scaled(x:&[[f32;2]],gain:f64,r:&Runner)->Result<Meter>{
  #[test]fn phase_and_short_silence(){let r=Runner::default();let a=measure(&tone(440.,0.1,1,-1.),&r).unwrap();assert!(a.stereo_correlation.unwrap()< -0.999);assert!(a.mono_fold_loss_db.unwrap()< -100.);assert!(a.integrated_lufs.is_some());let b=measure(&vec![[0.;2];48000],&r).unwrap();assert!(b.integrated_lufs.is_none());assert!(b.stereo_correlation.is_none());assert!(measure(&vec![[0.1;2];19199],&r).unwrap().integrated_lufs.is_none());}
  #[test]fn gates_exclude_quiet(){let r=Runner::default();let mut x=tone(997.,0.1,2,1.);x.extend(tone(997.,0.0001,2,1.));let a=measure(&x,&r).unwrap();assert!(a.relative_gate_blocks<a.complete_blocks);assert!(a.integrated_lufs.unwrap()> -22.);assert!(measure(&[[f32::NAN,0.]],&r).is_err());}
 }
+
+// Bounded offline pass after audition. Same K weighting and gating as measure().
+// Uses the Annex 2 reference coefficients; full EBU corpus compliance is not yet established.
+#[derive(Clone,Debug)]
+pub struct ExcerptSummary{
+ pub integrated_lufs:Option<f64>,pub momentary_max_lufs:Option<f64>,
+ pub short_term_max_lufs:Option<f64>,pub estimated_true_peak_db:Option<f64>
+}
+// ITU-R BS.1770-5 (11/2023), Annex 2, pp.18–19: published numerical
+// 48 coefficient, four-phase interpolator. Float64 needs no integer headroom shift.
+const TP_COEFF:[[f64;12];4]=[
+ [0.001708984375,0.010986328125,-0.0196533203125,0.033203125,-0.0594482421875,0.1373291015625,0.97216796875,-0.102294921875,0.047607421875,-0.026611328125,0.014892578125,-0.00830078125],
+ [-0.0291748046875,0.029296875,-0.0517578125,0.089111328125,-0.16650390625,0.465087890625,0.77978515625,-0.2003173828125,0.1015625,-0.0582275390625,0.0330810546875,-0.0189208984375],
+ [-0.0189208984375,0.0330810546875,-0.0582275390625,0.1015625,-0.2003173828125,0.77978515625,0.465087890625,-0.16650390625,0.089111328125,-0.0517578125,0.029296875,-0.0291748046875],
+ [-0.00830078125,0.014892578125,-0.026611328125,0.047607421875,-0.102294921875,0.97216796875,0.1373291015625,-0.0594482421875,0.033203125,-0.0196533203125,0.010986328125,0.001708984375]
+];
+struct InterPeak{history:[[f64;2];12],pos:usize,peak:f64}
+impl InterPeak{
+ fn new()->Self{Self{history:[[0.;2];12],pos:0,peak:0.}}
+ fn step(&mut self,p:[f64;2]){
+  self.peak=self.peak.max(p[0].abs()).max(p[1].abs());
+  self.history[self.pos]=p;self.pos=(self.pos+1)%12;
+  for c in &TP_COEFF{let mut out=[0.;2];for (k,v) in c.iter().enumerate(){let f=self.history[(self.pos+k)%12];out[0]+=v*f[0];out[1]+=v*f[1];}self.peak=self.peak.max(out[0].abs()).max(out[1].abs());}
+ }
+}
+pub(crate) fn measure_raw_excerpt(path:&Path,count:u64,r:&Runner)->Result<ExcerptSummary>{
+ if count==0||count>MAX as u64||fs::metadata(path)?.len()!=count*8{return Err(err("Invalid raw excerpt"))}
+ let mut f=File::open(path)?;let mut buf=[0u8;4096*8];let mut filters=[[Filter::default();2];2];let mut hops=Vec::with_capacity(count as usize/HOP);
+ let mut peak=InterPeak::new();let(mut seg,mut n)=(0.,0usize);let mut left=count as usize;
+ while left!=0{r.check()?;let take=left.min(4096);f.read_exact(&mut buf[..take*8])?;
+  for b in buf[..take*8].chunks_exact(8){
+   let p=[f32::from_le_bytes(b[..4].try_into()?)as f64,f32::from_le_bytes(b[4..].try_into()?)as f64];
+   if p.iter().any(|v|!v.is_finite()||v.abs()>16.){return Err(err("Invalid meter sample"))}
+   peak.step(p);
+   for (ch,v) in p.into_iter().enumerate(){let y=filters[ch][0].step(v,SHELF);let y=filters[ch][1].step(y,RLB);seg+=y*y;}
+   n+=1;if n%HOP==0{hops.push(seg/HOP as f64);seg=0.;}
+  }left-=take;
+ }
+ for _ in 0..12{peak.step([0.;2]);}
+ let blocks:Vec<_>=hops.windows(4).map(|w|w.iter().sum::<f64>()/4.).collect();
+ let max_lu=|x:Option<f64>|x.filter(|e|*e>1e-20).map(lu);
+ Ok(ExcerptSummary{integrated_lufs:gate(&blocks).0,momentary_max_lufs:max_lu(blocks.iter().copied().max_by(f64::total_cmp)),short_term_max_lufs:max_lu(hops.windows(30).map(|w|w.iter().sum::<f64>()/30.).max_by(f64::total_cmp)),estimated_true_peak_db:(peak.peak>0.).then(||20.*peak.peak.log10())})
+}
+#[test]fn audio_meter_interpolated_peak_detects_intersample(){
+ let mut p=InterPeak::new();for n in 0..2048{let x=0.9*(std::f64::consts::FRAC_PI_2*n as f64+std::f64::consts::FRAC_PI_4).sin();p.step([x,x]);}
+ assert!(p.peak>0.85&&p.peak<1.1,"{}",p.peak);
+}
+#[test]fn audio_meter_streamed_loudness_matches_excerpt(){
+ let r=Runner::default();let tmp=Temp::new(&env::temp_dir()).unwrap();let path=tmp.0.join("meter.raw");
+ let x:Vec<[f32;2]>=(0..48000).map(|i|{let v=(0.1*(2.*std::f64::consts::PI*997.*i as f64/48000.).sin())as f32;[v,v]}).collect();
+ let mut f=File::create(&path).unwrap();for p in &x{for s in p{f.write_all(&s.to_le_bytes()).unwrap();}}drop(f);
+ let a=measure(&x,&r).unwrap();let b=measure_raw_excerpt(&path,x.len()as u64,&r).unwrap();assert!((a.integrated_lufs.unwrap()-b.integrated_lufs.unwrap()).abs()<1e-10);
+ assert_eq!(a.momentary_max_lufs,b.momentary_max_lufs);assert_eq!(a.short_term_max_lufs,b.short_term_max_lufs);
+}
+
+#[test]fn audio_meter_ebu_3341_synthetic_15_to_19(){
+ // Analytically generated versions, not the official downloaded recordings.
+ for (freq,amp,phase,target) in [(12000.,0.5,0.,-6.),(12000.,0.5,45.,-6.),(8000.,0.5,60.,-6.),(6000.,0.5,67.5,-6.),(12000.,1.41,45.,3.)]{
+  let mut p=InterPeak::new();let n=48000usize;
+  for i in 0..n{let fade=(i.min(n-1-i)as f64/480.).min(1.);let x=amp*fade*(2.*std::f64::consts::PI*freq*i as f64/48000.+phase*std::f64::consts::PI/180.).sin();p.step([x,x]);}
+  for _ in 0..12{p.step([0.;2]);}
+  let db=20.*p.peak.log10();assert!((target-0.4..=target+0.2).contains(&db),"{} Hz, {} deg: {}",freq,phase,db);
+ }
+}
+
+/// Run against the nine original EBU recordings converted without gain, clipping,
+/// resampling or channel remix to raw stereo 48 kHz float32. No audio is played.
+#[test]
+#[ignore = "requires externally supplied EBU test set v5.0, cases 15–23"]
+fn audio_meter_ebu_official_corpus(){
+ let dir=PathBuf::from(env::var_os("EDIT_EBU_TP_DIR").expect("set EDIT_EBU_TP_DIR to the prepared official corpus"));
+ let runner=Runner::default();
+ for i in 15..=23{let path=dir.join(format!("{i}.f32le"));let len=fs::metadata(&path).expect("missing official fixture").len();assert_eq!(len%8,0);
+  let report=measure_raw_excerpt(&path,len/8,&runner).unwrap();let peak=report.estimated_true_peak_db.unwrap();let expected=if i<=18{-6.}else if i==19{3.}else{0.};
+  println!("EBU {i} sha256={} dBTP={peak:.5} expected={expected}",hash(&path).unwrap());assert!((expected-0.4..=expected+0.2).contains(&peak),"EBU case {i}: {peak}");}
+}
