@@ -581,3 +581,13 @@ fn e22_create_and_graphic_effects(){
  f.request(3,"delete-title",Action::Edit{ops:vec![Edit::DeleteTitle{id:id.clone()}]}).unwrap();assert!(!commands::view(&f.journal()).unwrap().document.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.id==id));
  for rev in 4..8{f.request(rev,&format!("undo-create-{rev}"),Action::Undo).unwrap();}assert_eq!(f.status().document_sha256,before.document_sha256);
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e22_spatial_title_editor(){
+ use douno_studio::typography::kinetic as kt;let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();let before=f.status();let id="g:3d:test".to_string();let hash=kt::journal_font_digest(&f.journal()).unwrap();
+ f.request(0,"create-spatial",Action::Edit{ops:vec![Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"O".into(),start_frame:10,frames:60,font_sha256:hash.clone()}]}).unwrap();
+ let mut style=kt::Style::default();style.font_sha256=Some(hash);style.size=300;style.rgb=[220,190,100];style.spatial=Some(douno_linear_render::spatial_title::Config::default());
+ let p=f.0.join("spatial-flat.ppm");douno_studio::sequence::proof(&f.journal(),30,160,&p,&r).unwrap();f.request(1,"extrude",Action::Edit{ops:vec![Edit::SetTitleStyle{id:id.clone(),style}]}).unwrap();
+ let q=f.0.join("spatial-extruded.ppm");douno_studio::sequence::proof(&f.journal(),30,160,&q,&r).unwrap();assert_ne!(fs::read(p).unwrap(),fs::read(q).unwrap());
+ f.request(2,"undo-spatial",Action::Undo).unwrap();f.request(3,"undo-create-spatial",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+}
