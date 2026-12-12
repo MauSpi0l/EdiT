@@ -1,0 +1,75 @@
+name: Unified digital certification
+on:
+  push:
+    branches: ['integration/unified-certification-gate', main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+jobs:
+  certify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const sha = context.sha;
+            const ref = context.ref.replace('refs/heads/', '');
+            const repo = context.repo;
+            const required = [
+              'Professional Rust CI',
+              'CE2 mathematical and compositor gate',
+              'CE2 competitive digital certification',
+              'Strict compute execution PR-007',
+              'Unified Native Device R13',
+              'Heterogeneous HDR Sandwich R3',
+              'Studio editorial'
+            ];
+            const workflows = await github.paginate(github.rest.actions.listRepoWorkflows, {...repo, per_page: 100});
+            // Discover complementary workflows by name; absence is a hard failure.
+            for (const [label, pattern] of [['LUMA', /luma.*frontend|frontend.*luma/i], ['MCP external', /mcp.*external|external.*mcp/i]]) {
+              const matches = workflows.filter(w => pattern.test(w.name));
+              if (!matches.length) throw new Error('Missing required workflow: ' + label);
+              for (const w of matches) required.push(w.name);
+            }
+            const selected = [...new Set(required)].map(name => {
+              const matches = workflows.filter(w => w.name === name && w.state === 'active');
+              if (matches.length !== 1) throw new Error('Missing or ambiguous active workflow: ' + name);
+              return matches[0];
+            });
+            const baseline = new Map();
+            for (const w of selected) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {...repo, workflow_id: w.id, head_sha: sha, event: 'workflow_dispatch', per_page: 100});
+              baseline.set(w.id, new Set(runs.map(r => r.id)));
+            }
+            const failures = [];
+            for (const w of selected) {
+              try {
+                await github.rest.actions.createWorkflowDispatch({...repo, workflow_id: w.id, ref});
+              } catch (e) {
+                failures.push(w.name + ': dispatch failed: ' + e.message);
+              }
+            }
+            if (failures.length) throw new Error(failures.join('\n'));
+            const pending = new Map(selected.map(w => [w.id, w]));
+            const deadline = Date.now() + 75 * 60 * 1000;
+            const evidence = [];
+            while (pending.size && Date.now() < deadline) {
+              for (const [id, w] of pending) {
+                const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {...repo, workflow_id: id, head_sha: sha, event: 'workflow_dispatch', per_page: 100});
+                const fresh = runs.filter(r => r.head_sha === sha && r.head_branch === ref && !baseline.get(id).has(r.id));
+                if (fresh.length > 1) throw new Error('Ambiguous concurrent dispatch: ' + w.name);
+                const run = fresh[0];
+                if (!run || run.status !== 'completed') continue;
+                const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {...repo, run_id: run.id, filter: 'latest', per_page: 100});
+                const bad = jobs.filter(j => j.conclusion !== 'success');
+                evidence.push({workflow: w.name, sha, url: run.html_url, conclusion: run.conclusion, jobs: jobs.map(j => ({name:j.name, conclusion:j.conclusion}))});
+                if (run.conclusion !== 'success' || !jobs.length || bad.length) failures.push(w.name + ': ' + run.conclusion + '; non-success jobs: ' + bad.map(j => j.name + '=' + j.conclusion).join(', '));
+                pending.delete(id);
+              }
+              if (pending.size) await new Promise(resolve => setTimeout(resolve, 30000));
+            }
+            for (const w of pending.values()) failures.push(w.name + ': missing or incomplete exact-SHA execution');
+            await core.summary.addHeading('Digital certification — not physical hardware certification').addCodeBlock(JSON.stringify({sha, evidence, failures}, null, 2), 'json').write();
+            if (failures.length) core.setFailed(failures.join('\n'));
