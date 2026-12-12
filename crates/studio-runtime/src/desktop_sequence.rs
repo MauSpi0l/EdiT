@@ -25,6 +25,7 @@ pub struct Workspace {
  ui_samples:crate::desktop_quality::Samples,
  scopes:crate::desktop_instruments::Scopes,
  scope_epoch:u64,
+ #[cfg(feature="native-audio")] live_meter:Option<std::sync::Arc<studio::audio_meter::Meter>>,
  panel:inspector::Panel,
  graphic_gesture:Option<GraphicGesture>,graphic_tool:GraphicTool,pick_scene:Option<studio::graphic_pick::PickScene>,
  style_template:Option<kt::Style>,new_title:String,new_title_frames:i64,title_timing:Option<(String,i64,i64)>,kinetic_edit:Option<(String,kt::Style,Vec<kt::AxisInfo>)>,title_edit:Option<(String,String,String)>,roto_first:u64,roto_end:u64,roto_seed:Option<(Seed,egui::TextureHandle)>,roto_points:Vec<[u32;2]>,roto_draft:Option<studio::timeline_tracking::roto::Draft>,roto_preview:Option<egui::TextureHandle>,roto_at:usize,roto_alpha:bool,roto_soft:bool,roto_reviewed:bool,
@@ -42,7 +43,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{wide_layout:false,ui_samples:Default::default(),scopes:Default::default(),scope_epoch:0,panel:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,max_jump:15,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{wide_layout:false,ui_samples:Default::default(),scopes:Default::default(),scope_epoch:0,#[cfg(feature="native-audio")] live_meter:None,panel:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,max_jump:15,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mezcla.edit").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,full_resolution:false,monitor:preview::Session::new(),native_graphic:None,hdr_status:String::new(),texture:None,texture_rgb:vec![],texture_dims:[0,0],upload_scratch:vec![],waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
@@ -191,6 +192,7 @@ impl Workspace {
     .and_then(|item|item.linked_group.as_ref()).and_then(|group|v.document.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).find(|i|i.linked_group.as_ref()==Some(group))).map(|i|i.id.clone());
   let mut action=None;
   ui.collapsing("Mezclador nativo",|ui|{
+   if crate::desktop_ui::enabled(){self.live_meter_ui(ui);}
    ui.add_enabled_ui(!busy,|ui|{
     if ui.button("Restablecer mezcla").clicked(){self.mix=Default::default();self.mix_report=None;}
     ui.add(egui::Slider::new(&mut self.mix.master_gain,0.0..=2.0).text("Master"));
@@ -316,6 +318,27 @@ impl Workspace {
    }
   });
   action
+ }
+ fn live_meter_ui(&self,ui:&mut egui::Ui){
+  ui.label(RichText::new("Máster estéreo · escucha nativa").strong());
+  #[cfg(feature="native-audio")]{
+   let Some(m)=&self.live_meter else{ui.small("Inactivo · usa Escuchar selección");return};
+   if let Some(read)=m.reading(){
+    let db=|x:f64|if x>0.{(20.*x.log10()).max(-90.)}else{-90.};
+    for (i,name) in ["L","R"].into_iter().enumerate(){
+     let peak=db(read.peak[i]);let rms=db(read.rms[i]);
+     ui.horizontal(|ui|{
+      ui.label(name);
+      ui.add(egui::ProgressBar::new(((peak+60.)/60.).clamp(0.,1.) as f32)
+        .fill(if read.peak[i]>=1.{crate::desktop_ui::tokens::WARNING}else if peak>=-6.{crate::desktop_ui::tokens::ACCENT}else{crate::desktop_ui::tokens::DIALOGUE})
+        .text(format!("{peak:.1} dBFS")));
+     });
+     ui.small(format!("RMS {rms:.1} dBFS"));
+    }
+    ui.small("Última ventana PCM entregada al dispositivo (20 ms, salvo final). No true peak ni LUFS.");
+   }else{ui.small(match m.phase(){0=>"Preparando mezcla verificada…",1=>"Esperando primera ventana…",2=>"Esperando lectura…",_=>"Escucha finalizada · sin señal en vivo"});}
+  }
+  #[cfg(not(feature="native-audio"))]ui.small("Disponible con compilación native-audio; escucha FFplay sin telemetría.");
  }
  pub fn update(&mut self,ctx:&egui::Context)->bool{
   if self.drag.is_none()&&self.graphic_gesture.is_none(){self.wide_layout=shell::wide_layout(ctx.screen_rect().size(),crate::desktop_ui::enabled());}
@@ -935,7 +958,13 @@ impl Workspace {
     if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){
      let mut mix=self.mix.clone();mix.expected_revision=Some(v.status.revision);mix.expected_document_sha256=Some(v.status.document_sha256.clone());
      let cache=self.cache.clone();let listen=self.panel.desk.listen.take();let (a,b)=listen.unwrap_or((self.audio_start,self.audio_end));
-     self.task(ctx,move|r|if listen.is_some(){studio::assistant_edit::audition(&j,&cache,&mix,a,b,&r)?;Ok(Done::Heard)}else{Ok(Done::Peaks(a as i64,studio::assistant_edit::levels(&j,&cache,&mix,a,b,&r)?))});
+     #[cfg(feature="native-audio")]
+     let meter=if listen.is_some()&&crate::desktop_ui::enabled(){let m=std::sync::Arc::new(studio::audio_meter::Meter::default());self.live_meter=Some(m.clone());Some(m)}else{None};
+     self.task(ctx,move|r|if listen.is_some(){
+      #[cfg(feature="native-audio")]
+      if let Some(m)=meter{studio::assistant_edit::audition_native(&j,&cache,&mix,a,b,&r,m)?;return Ok(Done::Heard);}
+      studio::assistant_edit::audition(&j,&cache,&mix,a,b,&r)?;Ok(Done::Heard)
+     }else{Ok(Done::Peaks(a as i64,studio::assistant_edit::levels(&j,&cache,&mix,a,b,&r)?))});
     }
    }else if depth{
     if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){

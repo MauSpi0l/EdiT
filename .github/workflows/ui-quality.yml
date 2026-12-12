@@ -37,6 +37,12 @@ jobs:
         run: cargo +1.85.0 test --locked -p douno-studio --features desktop --bin douno-studio desktop_sequence_quality
       - name: Theme tests including reduced motion
         run: cargo +1.85.0 test --locked -p douno-studio --features desktop --bin douno-studio desktop_sequence_theme
+      - name: Native audio meter tests (Windows)
+        if: runner.os == 'Windows'
+        run: cargo +1.85.0 test --locked -p douno-studio --features desktop,native-audio --lib audio_meter
+      - name: Native audio desktop check (Windows)
+        if: runner.os == 'Windows'
+        run: cargo +1.85.0 check --locked -p douno-studio --features desktop,native-audio --bin douno-studio
       - uses: actions/upload-artifact@v4
         if: always()
         with:

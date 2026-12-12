@@ -171,6 +171,26 @@ pub fn audition(
     .map_err(|_| err("Verifica la salida de audio y el reproductor FFplay de la instalación"))?;
     Ok(())
 }
+/// Native audition of the same revision-bound float32 mix as the export path.
+/// Reuses the existing cache, and streams the verified raw file through CPAL.
+#[cfg(feature="native-audio")]
+pub fn audition_native(
+    j:&Path,cache:&Path,mix:&sequence_audio::Mix,a:u64,b:u64,r:&Runner,
+    meter:Arc<crate::audio_meter::Meter>,
+)->Result<()> {
+    let result=(||->Result<()>{
+        let v=commands::view(j)?;
+        let (first,count)=editorial::audio_range(&v.document,a,b)?;
+        if count>30*48000{return Err(err("Escucha hasta 30 segundos por selección"))}
+        let tmp=Temp::new(&env::temp_dir())?;
+        let raw=tmp.0.join("review.raw");
+        let report=sequence_audio::render_cached(j,&raw,cache,first,count,mix,r,2048,&cache.with_extension("mix-blocks"),256)?;
+        if report["mix"]["output_sha256"].as_str()!=Some(hash(&raw)?.as_str()){return Err(err("Cambió la mezcla"))}
+        crate::playback::audition_raw(&raw,count,r,meter.clone())
+    })();
+    meter.finish();
+    result
+}
 pub fn protected(cues: &[Cue], shift: i64, a: i64, b: i64) -> bool {
     cues.iter()
         .any(|c| c.start.saturating_add(shift) < b && c.end.saturating_add(shift) > a)

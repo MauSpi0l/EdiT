@@ -28,3 +28,6 @@
 ## Q02 — instrumentos reales
 - Panel inferior derecho para mixer/diagnóstico existentes; timeline conserva resto. Scopes SDR nativos bajo demanda desde RGB del visor, FilmCraft, worker único y cache de texturas acotada.
 - Tres pruebas nuevas; candidato dependiente, no certificación física ni medidores en vivo.
+
+## Q02.5 — telemetría acústica
+- Escucha nativa V2 opt-in mediante PCM verificado y transporte CPAL existente; tap post-drain, mailbox atómico, peak/RMS L/R, 20 ms nominales. UI distingue escucha real, preparación y fin. Sin medidores de pista vivos, ni telemetría FFplay; pruebas y certificación física pendientes.
