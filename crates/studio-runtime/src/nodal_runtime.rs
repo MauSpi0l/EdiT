@@ -68,3 +68,11 @@ pub fn benchmark(out:&Path,r:&Runner,provider:douno_linear_render::tiles::Provid
  }
  let v=json!({"scope":"synthetic CPU FP32 full-frame and 50%-axis ROI; 20 ROI samples per CPU case, nearest-rank P99, source already decoded, source hash included, no physical playback; optional GPU 320x180 only","provider":provider,"cases":cases});save_new(out,&v)?;Ok(v)
 }
+
+/// Save an immutable audition sidecar, never inside the transactional journal.
+pub fn save_audition(journal:&Path,revision:u64,digest:&str,frame:u64,graph:&Graph,out:&Path)->Result<()>{
+ if out.exists(){return Err(err("new audition file required"))}let root=journal.canonicalize()?;let dest=parent(out).canonicalize()?;if dest.starts_with(&root){return Err(err("audition sidecar must be outside journal"))}
+ let v=commands::view(&root)?;if v.status.revision!=revision||v.status.document_sha256!=digest||frame>=v.document.sequence.frames as u64{return Err(err("stale audition identity"))}
+ if !matches!(graph.domain,nodal::Domain::Linear709){return Err(err("journal audition requires SDR linear709"))}let plan=graph.plan(frame,512*1024*1024)?;if plan.source_ids!=vec!["journal".to_owned()]{return Err(err("audition must use exactly the journal source"))}
+ save_new(out,&json!({"schema":1,"journal":root,"revision":revision,"document_sha256":digest,"frame":frame,"graph":graph,"applied":false}))
+}
