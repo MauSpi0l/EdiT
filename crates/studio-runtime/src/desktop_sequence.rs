@@ -343,6 +343,12 @@ impl Workspace {
     }
     ui.small("Última ventana PCM entregada al dispositivo (20 ms, salvo final). No true peak ni LUFS.");
    }else{ui.small(match m.phase(){0=>"Preparando mezcla verificada…",1=>"Esperando primera ventana…",2=>"Esperando lectura…",4=>"Analizando sonoridad del intervalo…",_=>"Escucha finalizada · sin señal en vivo"});}
+   ui.collapsing("LUFS continuo · máster de la selección",|ui|{
+    if m.live_loudness_invalid(){ui.small("Medición invalidada: discontinuidad o PCM inválido.");}
+    else if let Some(l)=m.live_loudness(){for (label,value) in [("M · 400 ms",l.momentary),("S · 3 s",l.short_term),("I · integrada hasta cursor",l.integrated)]{ui.label(match value{Some(v)=>format!("{label}: {v:.2} LUFS"),None=>format!("{label}: —")});}ui.small(format!("Hasta muestra {} · actualizaciones de 100 ms",l.end_frame));}
+    else{ui.small("Esperando una ventana completa o resumen del feeder.");}
+    let (miss,under,_,_,_)=m.diagnostics();if miss+under>0{ui.small("Discontinuidades de dispositivo: LUFS mide el contenido PCM enviado, no el silencio insertado ni la salida física.");}
+   });
    if let Some(p)=m.prepared(){if let Some(b)=p.timeline.at_submitted(m.submitted()){
     ui.collapsing("Pistas y buses · bloque preparado en posición enviada",|ui|{
      for (label,v) in p.tracks.iter().zip(&b.tracks).chain(p.buses.iter().zip(&b.buses)){ui.label(format!("{label} · pico {:.1} / RMS {:.1} dBFS",db(v[0]as f64),db(v[1]as f64)));}

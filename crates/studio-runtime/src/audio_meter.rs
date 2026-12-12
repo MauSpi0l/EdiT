@@ -13,6 +13,8 @@ pub struct Meter {
     hold:AtomicU64,submitted:AtomicU64,misses:AtomicU64,underruns:AtomicU64,lag:AtomicU64,tap_max_ns:AtomicU64,first:AtomicU64,
     prepared:OnceLock<Prepared>,
     advanced:OnceLock<crate::audio_loudness::ExcerptSummary>,
+    live:std::sync::Mutex<Vec<crate::audio_loudness::LiveReading>>,
+    live_invalid:AtomicU8,
 }
 pub struct Prepared{pub timeline:crate::audio_graph::MeterTimeline,pub tracks:Vec<String>,pub buses:Vec<String>}
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -29,6 +31,18 @@ impl Meter {
      self.lag.store(lag.map_or(0,|v|v.saturating_add(1)),Ordering::Relaxed);
      self.tap_max_ns.fetch_max(ns,Ordering::Relaxed);
      if got!=0{if self.submitted.load(Ordering::Relaxed)==0{self.first.store(first_us.saturating_add(1),Ordering::Relaxed);}self.submitted.fetch_add(got as u64,Ordering::Release);}
+    }
+    pub(crate) fn feed_loudness(&self,a:&mut crate::audio_loudness::LiveAnalyzer,at:u64,pcm:&[[f32;2]]){
+        // Only the non-real-time PCM feeder takes this lock. UI uses try_lock.
+        if self.live_invalid.load(Ordering::Relaxed)!=0{return}
+        if let Ok(mut rows)=self.live.lock(){if !a.feed(at,pcm,&mut rows){self.live_invalid.store(1,Ordering::Release);}}
+        else{self.live_invalid.store(1,Ordering::Release);}
+    }
+    pub fn live_loudness_invalid(&self)->bool{self.live_invalid.load(Ordering::Acquire)!=0}
+    pub fn live_loudness(&self)->Option<crate::audio_loudness::LiveReading>{
+        if self.live_loudness_invalid(){return None}
+        let n=self.submitted()/4800;let rows=self.live.try_lock().ok()?;
+        rows.get(usize::try_from(n.checked_sub(1)?).ok()?).copied()
     }
     pub fn phase(&self)->u8 { self.phase.load(Ordering::Acquire) }
     pub fn advanced(&self)->Option<&crate::audio_loudness::ExcerptSummary>{self.advanced.get()}

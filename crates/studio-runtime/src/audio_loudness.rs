@@ -120,3 +120,36 @@ fn audio_meter_ebu_official_corpus(){
   let report=measure_raw_excerpt(&path,len/8,&runner).unwrap();let peak=report.estimated_true_peak_db.unwrap();let expected=if i<=18{-6.}else if i==19{3.}else{0.};
   println!("EBU {i} sha256={} dBTP={peak:.5} expected={expected}",hash(&path).unwrap());assert!((expected-0.4..=expected+0.2).contains(&peak),"EBU case {i}: {peak}");}
 }
+
+// Streaming stereo K-weighted analysis on the PCM feeder, never the device callback.
+// Exact 100 ms hops, 400 ms/3 s sliding windows, full-session two-stage gate.
+// Admission is limited to the existing 30 second Sequence audition.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct LiveReading{pub end_frame:u64,pub momentary:Option<f64>,pub short_term:Option<f64>,pub integrated:Option<f64>}
+pub(crate) struct LiveAnalyzer{filters:[[Filter;2];2],sum:f64,frames:u64,hops:Vec<f64>,blocks:Vec<f64>}
+impl Default for LiveAnalyzer{fn default()->Self{Self{filters:[[Filter::default();2];2],sum:0.,frames:0,hops:Vec::with_capacity(MAX/HOP),blocks:Vec::with_capacity(MAX/HOP)}}}
+impl LiveAnalyzer{
+ pub(crate) fn feed(&mut self,at:u64,pcm:&[[f32;2]],out:&mut Vec<LiveReading>)->bool{
+  if at!=self.frames||pcm.len() as u64>MAX as u64-self.frames||pcm.iter().flatten().any(|x|!x.is_finite()||x.abs()>16.){return false}
+  for p in pcm{
+   for (ch,v) in p.iter().enumerate(){let y=self.filters[ch][0].step(*v as f64,SHELF);let y=self.filters[ch][1].step(y,RLB);self.sum+=y*y;}
+   self.frames+=1;
+   if self.frames%HOP as u64==0{
+    self.hops.push(self.sum/HOP as f64);self.sum=0.;
+    let n=self.hops.len();let power=|width:usize|if n>=width{Some(self.hops[n-width..].iter().sum::<f64>()/width as f64)}else{None};
+    let moment=power(4);let short=power(30);
+    if let Some(e)=moment{self.blocks.push(e);}
+    let display=|v:Option<f64>|v.filter(|x|*x>1e-20).map(lu);
+    out.push(LiveReading{end_frame:self.frames,momentary:display(moment),short_term:display(short),integrated:gate(&self.blocks).0});
+   }
+  }true
+ }
+}
+#[test]fn audio_meter_live_loudness_chunk_and_prefix_parity(){
+ let r=Runner::default();let x:Vec<[f32;2]>=(0..192000).map(|i|{let amp=if i<96000{0.1}else{0.025};let v=(amp*(2.*std::f64::consts::PI*997.*i as f64/48000.).sin())as f32;[v,-v]}).collect();
+ let mut a=LiveAnalyzer::default();let mut out=Vec::new();let mut at=0;
+ for chunk in x.chunks(4093){assert!(a.feed(at,chunk,&mut out));at+=chunk.len()as u64;}
+ assert_eq!(out.len(),40);assert!(out[2].momentary.is_none());assert!(out[28].short_term.is_none());
+ for i in [3,19,29,39]{let read=out[i];let prefix=measure(&x[..read.end_frame as usize],&r).unwrap();assert!((read.integrated.unwrap()-prefix.integrated_lufs.unwrap()).abs()<1e-10);}
+ assert!(!a.feed(0,&x[..1],&mut out));assert_eq!(out.len(),40);
+}
