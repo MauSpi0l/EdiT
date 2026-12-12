@@ -461,3 +461,26 @@ fn e9_otio_nested_angles_and_rejection(){
     f.request(3,"reverse",Action::Undo).unwrap();
     assert_eq!(item(&v().document,"angle-1-10").timeline.end_exclusive.ticks,40);
 }
+
+#[test]
+fn e10_native_pcm24_matches_ffmpeg_and_routes_to_mix(){
+    use douno_studio::{media_ingestion as media,sequence_audio as audio,Runner};
+    let f=Fixture::new_mode(true);let j=f.journal();
+    let r=Runner::default();
+    let rec=media::ingest(&j,&f.0.join("music.wav"),media::Kind::Audio,0,0,"audio-import".into(),&r).unwrap();
+    let path=Path::new(rec["media"]["media_path"].as_str().unwrap());
+    let mut decoded=Vec::new();
+    douno_media_io::pcm24::decode(path,123,8193,&mut decoded,||false).unwrap();
+    let reference=std::process::Command::new("ffmpeg").args(["-v","error","-i"]).arg(path)
+        .args(["-af","atrim=start_sample=123:end_sample=8316","-f","f32le","pipe:1"]).output().unwrap();
+    assert!(reference.status.success());
+    assert_eq!(decoded.len(),8193*8);assert!(decoded==reference.stdout);
+    assert!(douno_media_io::pcm24::decode(path,u64::MAX,1,&mut vec![],||false).is_err());
+    assert!(douno_media_io::pcm24::decode(path,0,1,&mut vec![],||true).is_err());
+    f.request(1,"insert-audio",Action::Edit{ops:vec![Edit::AddDialogueTrack{id:"A3".into()},
+        Edit::InsertAudio{id:"standalone".into(),track:"A3".into(),asset:rec["asset"].as_str().unwrap().into(),start_frame:0,source_start:123,frames:6}]}).unwrap();
+    let cache=f.0.join("cache");fs::create_dir(&cache).unwrap();
+    let mut mix=audio::Mix::default();mix.tracks.insert("A3".into(),audio::TrackMix{solo:true,..Default::default()});
+    let report=audio::render(&j,&f.0.join("mix.raw"),&cache,0,8193,&mix,&r,128).unwrap();
+    assert_eq!(report["native_pcm24_ranges"],1);
+}

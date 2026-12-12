@@ -121,7 +121,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     let scratch=Temp::new(parent(out))?;let dir=&scratch.0;
     let mut manifest=audio_graph::Manifest{schema:1,sample_rate:48000,frames:total,master_gain:mix.master_gain,
         buses:vec![audio_graph::Bus{id:"dialogue".into(),gain:mix.dialogue_bus_gain},audio_graph::Bus{id:"music".into(),gain:mix.music_bus_gain.unwrap_or(original.music_gain)}],tracks:vec![]};
-    let mut map=Vec::new();let mut hits=0usize;let mut prepared=0usize;let mut used=0u64;let mut dly=None;
+    let mut pcm24_ranges=0usize;let mut map=Vec::new();let mut hits=0usize;let mut prepared=0usize;let mut used=0u64;let mut dly=None;
     let mut source_alignment=HashSet::new();let mut provider=None;let mut noise_hash=None;
     let music_id=if original.music.is_empty(){None}else{Some(hash(Path::new(&original.music))?)};
     let mut music_items=0usize;
@@ -145,9 +145,10 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
                 let mut s=original.shots.iter().find(|s|&s.sha256==asset).ok_or("Unverified dialogue source")?.clone();
                 if i.linked_group.is_none(){
                     if !media_ingestion::is_audio(&doc,asset)?{return Err(err("Unlinked dialogue requires verified audio-only source"))}
-                    let offset:u64=i.source_range.start.ticks.try_into()?;let end_sample=offset.checked_add(z-a).ok_or("Audio source span overflow")?;let bytes=charge(&mut used,z-a)?;
-                    let filter=format!("atrim=start_sample={offset}:end_sample={end_sample},asetpts=PTS-STARTPTS");
-                    r.ff(ss(&["-i",&s.path,"-map","0:a:0","-vn","-af",&filter,"-ac","2","-ar","48000","-f","f32le",&strpath(&target)?]),None,false)?;
+                    let offset:u64=i.source_range.start.ticks.try_into()?;let bytes=charge(&mut used,z-a)?;
+                    let mut raw=File::create(&target)?;
+                    douno_media_io::pcm24::decode(Path::new(&s.path),offset,z-a,&mut raw,||r.check().is_err())?;
+                    drop(raw);pcm24_ranges+=1;
                     if fs::metadata(&target)?.len()!=bytes{return Err(err("Standalone audio PCM span mismatch"))}
                     let envelope=mix.dialogue_envelopes.get(&i.id);track.clips.push(audio_graph::Clip{path:file.into(),sha256:hash(&target)?,at:a,source_start:0,frames:z-a,gain_start:envelope.map_or(1.,|e|e.start),gain_end:envelope.map_or(1.,|e|e.end)});prepared+=1;continue;
                 }
@@ -206,7 +207,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     let current=commands::status(journal)?;
     if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audio export"))}
     let controls_sha256=key(mix)?;
-    let result=json!({"provider":"journal_v2_native_range_audio","revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.dsp.active(){Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
+    let result=json!({"provider":"journal_v2_native_range_audio","native_pcm24_ranges":pcm24_ranges,"revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.dsp.active(){Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
     r.check()?;fs::hard_link(pcm,out)?;Ok(result)
 }
 
