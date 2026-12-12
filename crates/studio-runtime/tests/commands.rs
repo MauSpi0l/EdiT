@@ -591,3 +591,15 @@ fn e22_spatial_title_editor(){
  let q=f.0.join("spatial-extruded.ppm");douno_studio::sequence::proof(&f.journal(),30,160,&q,&r).unwrap();assert_ne!(fs::read(p).unwrap(),fs::read(q).unwrap());
  f.request(2,"undo-spatial",Action::Undo).unwrap();f.request(3,"undo-create-spatial",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e225_position_key_transaction(){
+ use douno_studio::typography::kinetic as kt;
+ let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();let before=f.status();let id="g:e225:test".to_string();let hash=kt::journal_font_digest(&f.journal()).unwrap();
+ f.request(0,"create-e225",Action::Edit{ops:vec![Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"AV".into(),start_frame:10,frames:60,font_sha256:hash.clone()}]}).unwrap();
+ let p=f.0.join("e225-before.ppm");douno_studio::sequence::proof(&f.journal(),30,160,&p,&r).unwrap();
+ let mut style=kt::Style::default();style.font_sha256=Some(hash);style.size=200;style.language="en".into();style.features=vec!["smcp".into(),"tnum".into()];assert!(style.put_position_key(0,[-300,0],true));assert!(style.put_position_key(40,[300,0],false));
+ f.request(1,"e225-keyframes",Action::Edit{ops:vec![Edit::SetTitleStyle{id:id.clone(),style}]}).unwrap();
+ let q=f.0.join("e225-after.ppm");douno_studio::sequence::proof(&f.journal(),30,160,&q,&r).unwrap();assert_ne!(fs::read(p).unwrap(),fs::read(q).unwrap());
+ f.request(2,"e225-undo-style",Action::Undo).unwrap();f.request(3,"e225-undo-title",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+}
