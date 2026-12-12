@@ -1,0 +1,49 @@
+name: E16 native typed nodal composition
+on:
+  push:
+    branches: ['feature/editorial-e16*']
+  pull_request:
+    branches: [main]
+    paths: ['crates/linear-render/src/nodal.rs','crates/linear-render/src/nodal/**','scripts/e16_incremental_acceptance.py','scripts/e16_professional.py','crates/studio-runtime/src/desktop_nodal.rs','crates/studio-runtime/src/sequence.rs','crates/studio-runtime/src/nodal_runtime.rs','scripts/e16_nodal_acceptance.py','.github/workflows/editorial-e16.yml']
+permissions:
+  contents: read
+jobs:
+  nodal:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib nodal::'
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python scripts/e16_nodal_acceptance.py
+      - run: python scripts/e16_incremental_acceptance.py
+      - run: python -m pip install psutil==6.1.1
+      - run: python scripts/e16_professional.py
+      - if: runner.os == 'Linux'
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { throw 'ffmpeg failed' } }
+      - run: cargo +1.85.0 test --locked -p douno-studio --test commands e16_journal_nodal_audition -- --ignored
+      - run: cargo +1.85.0 check --locked -p douno-studio --features gpu,desktop
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e16-nodal-${{ matrix.os }}
+          path: |
+            e16-nodal-receipt.json
+            e16-incremental-receipt.json
+            e16-professional-receipt.json
+          if-no-files-found: warn
