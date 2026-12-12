@@ -687,16 +687,17 @@ fn e234_production_graphics(){
   let opens=initial.decoder_opens;let mut style=kt::Style::default();style.font_sha256=Some(font);style.size=180;style.rgb=[240,210,170];let mut cases=vec![];
   for pos in [[-260,0],[180,80]]{style.position=pos;cases.push(style.clone());}
   style.spatial=Some(douno_linear_render::spatial_title::Config::default());cases.push(style.clone());
-  let mut samples=vec![];
+  let final_style=cases.last().unwrap().clone();let mut samples=vec![];let mut final_rgb=vec![];
   for (i,style) in cases.into_iter().enumerate(){
    monitor.request_graphic_draft_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style.clone(),Mode::Fast,true).unwrap();let warm=ready(&monitor);
    let cold=Session::new();cold.request_graphic_draft_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style,Mode::Fast,true).unwrap();let oracle=ready(&cold);
    assert_eq!((warm.width,warm.height),(w,h));assert_eq!(warm.rgb,oracle.rgb,"pixel parity {profile}/{i}");assert_eq!(warm.pick.as_ref().unwrap().bounds(&id),oracle.pick.as_ref().unwrap().bounds(&id));assert_eq!(warm.decoder_opens,opens);
-   let peak=warm.estimated_engine_peak_bytes.unwrap();let budget=warm.engine_budget_bytes.unwrap();assert!(peak<=budget);let stats=warm.graphics_stats.unwrap();assert!(stats.dirty_pixels<=stats.full_pixels);
+   if i==2{final_rgb=warm.rgb.clone();}let peak=warm.estimated_engine_peak_bytes.unwrap();let budget=warm.engine_budget_bytes.unwrap();assert!(peak<=budget);let stats=warm.graphics_stats.unwrap();assert!(stats.dirty_pixels<=stats.full_pixels);
    samples.push(serde_json::json!({"case":i,"warm_ms":warm.queue_to_ready_ms,"cold_ms":oracle.queue_to_ready_ms,"render_ms":warm.elapsed_ms,"prepare_ms":warm.prepare_ms,"estimated_engine_peak_bytes":peak,"engine_budget_bytes":budget,"decoder_opens":warm.decoder_opens,"stats":stats,"backend":warm.backend}));
   }
   monitor.request_sequence_pick_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast,true);assert_eq!(ready(&monitor).rgb,initial.rgb);assert_eq!(f.status().document_sha256,rev.document_sha256);
-  let receipt=serde_json::json!({"profile":profile,"width":w,"height":h,"source":"repository synthetic FFmpeg fixtures, output-resolution test, not native UHD footage","samples":samples,"exact_rgb":true,"journal_isolation":true,"physical_present":false});
+  monitor.clear();edit_op(&f,rev.revision,"commit-production",Edit::SetTitleStyle{id:id.clone(),style:final_style}).unwrap();let committed=f.status();monitor.request_sequence_pick_resolution(f.journal(),committed.revision,committed.document_sha256.clone(),30,Mode::Fast,true);assert_eq!(ready(&monitor).rgb,final_rgb,"committed full-resolution output must equal last draft");f.request(committed.revision,"undo-production",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,rev.document_sha256);monitor.clear();
+  let receipt=serde_json::json!({"profile":profile,"width":w,"height":h,"source":"repository synthetic FFmpeg fixtures, output-resolution test, not native UHD footage","samples":samples,"exact_rgb":true,"commit_parity":true,"undo_recovery":true,"journal_isolation":true,"physical_present":false});
   println!("E234_PRODUCTION_RECEIPT {}",receipt);
   if let Some(dir)=std::env::var_os("E234_RECEIPT_DIR"){let dir=PathBuf::from(dir);fs::create_dir_all(&dir).unwrap();fs::write(dir.join(format!("e234-{}.json",if profile=="4k"{"uhd"}else{"fhd"})),serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();}
  }
