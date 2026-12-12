@@ -1,0 +1,42 @@
+name: E14 native audio separation
+on:
+  push:
+    branches: ['feature/editorial-e14*']
+  pull_request:
+    branches: [main]
+    paths: ['crates/audio-analysis/**','crates/studio-runtime/src/audio_separation.rs','.github/workflows/editorial-e14.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: 'cargo +1.85.0 test --locked -p douno-audio-analysis --lib separation::'
+      - run: 'cargo +1.85.0 test --locked -p douno-studio --lib audio_separation::'
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: runner.os == 'Linux'
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { throw 'ffmpeg failed' } }
+      - run: python scripts/e14_native_acceptance.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e14-native-${{ matrix.os }}
+          path: e14-native-receipt.json
+          if-no-files-found: warn
