@@ -89,7 +89,7 @@ pub(crate) fn render_hdr_bands(w:usize,h:usize,t:usize,inputs:&[Input<'_>],style
  }
  if let Some(p)=&scene{apply_scene_backend(canvas,p,style,backend,(cfg.white_nits/10000.)as f32)?;}
  let spatial=motion.spatial_region(r.x,r.y,r.w,r.h,w,h,cancel)?;let graphics=motion.intersects(r.ox,r.oy,r.tw,r.th,w,h)||!spatial.is_empty();
- for y in 0..r.h{for x in 0..r.w{let mut p=canvas.pixels[(r.y-r.oy+y)*r.tw+r.x-r.ox+x];if graphics{let q=motion.pixel(r.x+x,r.y+y,w,h,[0.;4]);let base=crate::compositor::Pixel{rgb:[q[0],q[1],q[2]],a:q[3]};let p=spatial.get(y*r.w+x).map_or(base,|s|s.over(base,crate::compositor::Blend::Normal));let q=[p.rgb[0],p.rgb[1],p.rgb[2],p.a];let g=crate::compositor::Pixel{rgb:crate::hdr_pipeline::graphic([q[0],q[1],q[2]],cfg.white_nits),a:q[3]};p=g.over(p,crate::compositor::Blend::Normal);}let o=((r.y+y)*w+r.x+x)*stride;
+ for y in 0..r.h{for x in 0..r.w{let mut p=canvas.pixels[(r.y-r.oy+y)*r.tw+r.x-r.ox+x];if graphics{let q=motion.pixel(r.x+x,r.y+y,w,h,[0.;4]);let base=crate::compositor::Pixel{rgb:[q[0],q[1],q[2]],a:q[3]};let overlay=spatial.get(y*r.w+x).map_or(base,|s|s.over(base,crate::compositor::Blend::Normal));let q=[overlay.rgb[0],overlay.rgb[1],overlay.rgb[2],overlay.a];let g=crate::compositor::Pixel{rgb:crate::hdr_pipeline::graphic([q[0],q[1],q[2]],cfg.white_nits),a:q[3]};p=g.over(p,crate::compositor::Blend::Normal);}let o=((r.y+y)*w+r.x+x)*stride;
  if packed{out[o..o+4].copy_from_slice(&crate::hdr_pipeline::pq10_word(p.rgb,cfg).to_le_bytes());}else if linear{for c in 0..3{out[o+4*c..o+4*c+4].copy_from_slice(&p.rgb[c].to_le_bytes());}}else if display{out[o..o+3].copy_from_slice(&crate::hdr_pipeline::proof_rgb(p.rgb,cfg));}else{let v=crate::hdr_pipeline::pq_rgb(p.rgb,cfg);for c in 0..3{out[o+2*c..o+2*c+2].copy_from_slice(&v[c].to_le_bytes());}}
  }}
  }Ok(())
@@ -147,7 +147,7 @@ pub(crate) fn stream_hdr_surface(w:usize,h:usize,t:usize,inputs:&[Input<'_>],sty
   for pass in passes{sink.scene_pass(pass,(cfg.white_nits/10000.)as f32)?;}
   let spatial=motion.spatial_region(r.x,r.y,r.w,r.h,w,h,cancel)?;if motion.intersects(r.ox,r.oy,r.tw,r.th,w,h)||!spatial.is_empty(){
    source.reset_region(w,h,r.ox,r.oy,r.tw,r.th);
-   for y in 0..r.h{for x in 0..r.w{let q=motion.pixel(r.x+x,r.y+y,w,h,[0.;4]);let base=crate::compositor::Pixel{rgb:[q[0],q[1],q[2]],a:q[3]};let p=spatial.get(y*r.w+x).map_or(base,|s|s.over(base,crate::compositor::Blend::Normal));let q=[p.rgb[0],p.rgb[1],p.rgb[2],p.a];source.pixels[y*r.tw+x]=crate::compositor::Pixel{rgb:crate::hdr_pipeline::graphic([q[0],q[1],q[2]],cfg.white_nits),a:q[3]};}}
+   for y in 0..r.h{for x in 0..r.w{let q=motion.pixel(r.x+x,r.y+y,w,h,[0.;4]);let base=crate::compositor::Pixel{rgb:[q[0],q[1],q[2]],a:q[3]};let overlay=spatial.get(y*r.w+x).map_or(base,|s|s.over(base,crate::compositor::Blend::Normal));let q=[overlay.rgb[0],overlay.rgb[1],overlay.rgb[2],overlay.a];source.pixels[y*r.tw+x]=crate::compositor::Pixel{rgb:crate::hdr_pipeline::graphic([q[0],q[1],q[2]],cfg.white_nits),a:q[3]};}}
    if source.pixels.iter().any(|p|p.a>0.){sink.layer(&source.pixels)?;}
   }
   sink.end_tile()?;
