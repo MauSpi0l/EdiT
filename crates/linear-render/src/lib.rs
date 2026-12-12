@@ -13,6 +13,7 @@ pub mod camera_raster;
 pub mod vfx;
 pub mod matte;
 pub mod raster_mask;
+pub mod graphic_matte;
 pub mod retime;
 pub mod adaptive_master;
 pub mod framing;
@@ -119,7 +120,7 @@ impl<'a> Engine<'a>{
  source::load_at_observed(&mut self.decoders,c.id,s,ordinal,&mut self.opens,cancel,&mut |at,raw|{
  if at>=lower&&at<ordinal{cache.insert(&c.asset_id,at,raw);}
  })?;if s.d3d11{self.hardware_in_frame=true;self.hardware_layers=self.hardware_layers.saturating_add(1);}let d=self.decoders.get_mut(&c.id).ok_or("decoder unavailable")?;self.cache.insert(&c.asset_id,ordinal,&d.raw);canvas.layer_group(Image{raw:&d.raw,width:s.w,height:s.h,transfer:table},layer,f-c.start_frame,group);}
- canvas.effects(&self.style,self.lut.as_ref(),f);if let Some(p)=&self.style.scene_program{canvas.apply_scene_program(&p.prepare(f)?)?;}canvas.motion(&self.style.motion,f);if cancel(){return Err("frame request cancelled".into())}Ok(canvas)}
+ canvas.effects(&self.style,self.lut.as_ref(),f);if let Some(p)=&self.style.scene_program{canvas.apply_scene_program(&p.prepare(f)?)?;}canvas.motion_style(&self.style,f);if cancel(){return Err("frame request cancelled".into())}Ok(canvas)}
  pub fn frame_bytes(&mut self,f:u64,display:bool,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{self.frame_bytes_inner(f,display,false,false,&[],None,None,out,cancel)}
  /// Absolute linear Rec2020 float32, RGB interleaved little endian, no tone mapping.
  /// Band anchor = number of native video tracks below the band, including gaps.

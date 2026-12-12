@@ -15,10 +15,10 @@ fn estimate(rgb:&[u8],w:usize,h:usize,at:usize,points:&[[u32;2]],soft:bool,r:&Ru
  let seed:Vec<u8>=(0..n).map(|i|u8::from(ContourMask::coverage(&p,[(i%w)as f32/w as f32+0.5/w as f32,(i/w)as f32/h as f32+0.5/h as f32],[w as f32,h as f32])>=0.5)).collect();
  let area=seed.iter().filter(|&&v|v==1).count();if area<32||area>=n-32{return Err(err("Delimita un sujeto con fondo visible"))}
  let grays:Vec<u8>=rgb.chunks_exact(3).map(|p|((54*u32::from(p[0])+183*u32::from(p[1])+19*u32::from(p[2])+128)>>8)as u8).collect();
- let anchor=Anchor::prepare_dense(&grays[at*n..(at+1)*n],&seed,w,h)?;
+ let anchor=if count>1{Some(Anchor::prepare_dense(&grays[at*n..(at+1)*n],&seed,w,h)?)}else{None};
  let mut frames=vec![];
- for i in 0..count{r.check()?;let binary=if i==at{seed.clone()}else{let (v,_)=anchor.propagate_adaptive(&grays[i*n..(i+1)*n],12)?;let m=v.mask.ok_or_else(||err(format!("Cuadro {i}: seguimiento incierto. Corrige el contorno o divide la toma.")))?;let a=m.iter().filter(|&&v|v==1).count();if v.points.len()<6||a<area/2||a>area*2||a>=n-16{return Err(err(format!("Cuadro {i}: evidencia espacial insuficiente")))}m};
- let alpha=if soft{let trimap:Vec<u8>=(0..n).map(|j|{let(x,y)=(j%w,j/w);let edge=(y.saturating_sub(1)..=(y+1).min(h-1)).any(|yy|(x.saturating_sub(1)..=(x+1).min(w-1)).any(|xx|binary[yy*w+xx]!=binary[j]));if edge{128}else{binary[j]*255}}).collect();let q=matte::Request{width:w,height:h,transfer:douno_color::Transfer::Srgb,rgb16:rgb[i*n*3..(i+1)*n*3].chunks_exact(3).map(|p|[u16::from(p[0])*257,u16::from(p[1])*257,u16::from(p[2])*257]).collect(),trimap};let a=matte::solve(&q).map_err(|e|err(format!("Cuadro {i}: borde no resuelto: {e}")))?;let(mut intersection,mut union)=(0usize,0usize);for (&x,&y)in a.alpha16.iter().zip(&binary){intersection+=usize::from(x>=32768&&y==1);union+=usize::from(x>=32768||y==1);}if union==0||100*intersection<95*union{return Err(err(format!("Cuadro {i}: refinamiento altera demasiado el contorno")))}a.alpha16}else{binary.iter().map(|&v|u16::from(v)*65535).collect()};
+ for i in 0..count{r.check()?;let binary=if i==at{seed.clone()}else{let (v,_)=anchor.as_ref().ok_or("missing anchor")?.propagate_adaptive(&grays[i*n..(i+1)*n],12)?;let m=v.mask.ok_or_else(||err(format!("Cuadro {i}: seguimiento incierto. Corrige el contorno o divide la toma.")))?;let a=m.iter().filter(|&&v|v==1).count();if v.points.len()<6||a<area/2||a>area*2||a>=n-16{return Err(err(format!("Cuadro {i}: evidencia espacial insuficiente")))}m};
+ let alpha=if soft{let trimap:Vec<u8>=(0..n).map(|j|{let(x,y)=(j%w,j/w);let edge=(y.saturating_sub(1)..=(y+1).min(h-1)).any(|yy|(x.saturating_sub(1)..=(x+1).min(w-1)).any(|xx|binary[yy*w+xx]!=binary[j]));if edge{128}else{binary[j]*255}}).collect();let q=matte::Request{width:w,height:h,transfer:matte::Transfer::Bt709,rgb16:rgb[i*n*3..(i+1)*n*3].chunks_exact(3).map(|p|[u16::from(p[0])*257,u16::from(p[1])*257,u16::from(p[2])*257]).collect(),trimap};let a=matte::solve(&q).map_err(|e|err(format!("Cuadro {i}: borde no resuelto: {e}")))?;let(mut intersection,mut union)=(0usize,0usize);for (&x,&y)in a.alpha16.iter().zip(&binary){intersection+=usize::from(x>=32768&&y==1);union+=usize::from(x>=32768||y==1);}if union==0||100*intersection<95*union{return Err(err(format!("Cuadro {i}: refinamiento altera demasiado el contorno")))}a.alpha16}else{binary.iter().map(|&v|u16::from(v)*65535).collect()};
  frames.push(from_alpha16(w,h,&alpha).ok_or("Máscara excede presupuesto de almacenamiento")?);
  }
  let mask=TemporalMask{frames};if !mask.valid(){return Err(err("Máscara temporal excede almacenamiento: divide la toma"))}Ok(mask)
@@ -35,4 +35,14 @@ pub fn draft(j:&Path,seed:&guided::Seed,points:Vec<[u32;2]>,soft:bool,r:&Runner)
 }
 #[cfg(test)]mod tests{use super::*;
  #[test]fn translated_subject_and_loss(){let(w,h)=(96,80);let mut bytes=vec![0u8;w*h*3*3];let mut s=123u32;for y in 15..60{for x in 15..70{s=s.wrapping_mul(1664525).wrapping_add(1013904223);let v=(s>>24)as u8;for t in 0..3{let i=(t*w*h+(y+t)*w+x+2*t)*3;bytes[i..i+3].fill(v);}}}let pts=vec![[166667,200000],[718750,200000],[718750,737500],[166667,737500]];let r=Runner::default();let m=estimate(&bytes,w,h,0,&pts,false,&r).unwrap();let a=m.frames[0].decode().unwrap();let b=m.frames[2].decode().unwrap();assert_eq!(a.iter().filter(|&&v|v!=0).count(),b.iter().filter(|&&v|v!=0).count());let mut intersection=0;for y in 0..h-2{for x in 0..w-4{if a[y*w+x]!=0&&b[(y+2)*w+x+4]!=0{intersection+=1;}}}assert!(intersection*100>=a.iter().filter(|&&v|v!=0).count()*95);bytes[2*w*h*3..].fill(0);assert!(estimate(&bytes,w,h,0,&pts,false,&r).is_err());}
+}
+
+impl Draft{
+ pub fn title_request(&self,j:&Path,title:&str,inside:bool)->Result<commands::Request>{
+ let [commands::Edit::SetTemporalMask{id,source_sha256,source_start,evidence_sha256,mask,..}]= (match &self.request.change{commands::Action::Edit{ops}=>ops.as_slice(),_=>return Err("invalid roto draft".into())})else{return Err("invalid roto draft".into())};
+ let v=commands::view(j)?;if v.status.revision!=self.revision||v.status.document_sha256!=self.digest{return Err("La revisión cambió".into())}
+ let op=commands::Edit::SetGraphicMatte{id:title.into(),reference_id:id.clone(),source_sha256:source_sha256.clone(),source_start:*source_start,evidence_sha256:evidence_sha256.clone(),mask:mask.clone(),inside};
+ let req=commands::Request{expected_revision:self.revision,request_id:format!("graphic-matte:{}",key(&(self.revision,&op))?),change:commands::Action::Edit{ops:vec![op]}};
+ commands::preview(j,&req)?;Ok(req)
+ }
 }

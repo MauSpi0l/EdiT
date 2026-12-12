@@ -29,6 +29,8 @@ pub enum Edit {
     InsertMedia { id: String, asset: String, video_track: String, dialogue_track: Option<String>, start_frame: i64, frames: i64, source_start: i64 },
     RemoveMedia { id: String },
     SetProjectivePlacement { id:String, source_sha256:String, source_start:i64, reference_id:String, reference_sha256:String, reference_start:i64, track_id:u64, evidence_sha256:String, quad:douno_linear_render::projective_placement::TemporalQuad },
+    SetGraphicMatte { id:String, reference_id:String, source_sha256:String, source_start:i64, evidence_sha256:String, mask:douno_linear_render::raster_mask::TemporalMask, inside:bool },
+    RemoveGraphicMatte { id:String },
     SetTemporalMask { id:String, source_sha256:String, source_start:i64, track_id:u64, association:String, evidence_sha256:String, mask:douno_linear_render::raster_mask::TemporalMask },
     SetCameraGroup { group:super::timeline_color::CameraGroup },
     RemoveCameraGroup { id:String },
@@ -122,6 +124,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     // A future resampling/retime command must handle that explicitly.
     d.sequence.validate()?;
     super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
+    for fx in d.effects.values().filter(|e|e.domain=="graphic_matte_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;graphic_matte_binding(&d,&op)?;}
     for fx in d.effects.values().filter(|e|e.domain=="projective_placement_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;projective_binding(&d,&op)?;}
     if &d == document { return Err(err("No change")); }
     Ok(d)
@@ -154,6 +157,8 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 projective_binding(d,op)?;let(t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];if item.locked{return Err(err("Locked overlay"))}
                 let fx=format!("projective:{id}");let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"projective_placement_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}
             }
+            Edit::SetGraphicMatte{id,..}=>{graphic_matte_binding(d,op)?;let (t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];if item.locked{return Err(err("Locked title"))}let fx=format!("graphic-matte:{id}");let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"graphic_matte_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}}
+            Edit::RemoveGraphicMatte{id}=>{let(t,i)=locate(d,id)?;let graphics=d.sequence.tracks[t].role==Role::Graphics;let item=&mut d.sequence.tracks[t].items[i];let fx=format!("graphic-matte:{id}");if item.locked||!graphics{return Err(err("Unlocked graphic required"))}item.effects.retain(|e|e!=&fx);d.effects.remove(&fx).ok_or("No graphic matte")?;}
             Edit::SetTemporalMask{id,source_sha256,source_start,track_id,association,evidence_sha256,mask}=>{
                 let (t,i)=locate(d,id)?;if d.sequence.tracks[t].role!=Role::Video{return Err(err("Temporal mask requires video"))}let item=&mut d.sequence.tracks[t].items[i];
                 if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256)||item.source_range.start.ticks!=*source_start||*track_id==0||(association!="guided_roto"&&douno_linear_render::tracking_adaptive_masks::association_profile(association).is_none())||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|v|v.is_ascii_hexdigit())||!mask.valid()||mask.frames.len() as i64!=item.timeline.end_exclusive.ticks-item.timeline.start.ticks{return Err(err("Invalid temporal mask, source range or evidence"))}
@@ -622,3 +627,10 @@ pub(crate) fn render_snapshot(dir: &Path) -> Result<(migration::Document, super:
 #[derive(Clone, Debug)]
 pub struct View { pub document: migration::Document, pub status: Status }
 pub fn view(dir:&Path)->Result<View>{let _lock=WriterLock::acquire(dir)?;let s=replay(dir)?;let status=s.status()?;Ok(View{document:s.current.doc,status})}
+
+pub(crate) fn graphic_matte_binding(d:&migration::Document,op:&Edit)->Result<()>{
+ let Edit::SetGraphicMatte{id,reference_id,source_sha256,source_start,evidence_sha256,mask,..}=op else{return Err(err("Expected graphic matte"))};
+ let(t,i)=locate(d,id)?;let(rt,ri)=locate(d,reference_id)?;let title=&d.sequence.tracks[t].items[i];let reference=&d.sequence.tracks[rt].items[ri];let Source::Composition(comp)=&title.source else{return Err(err("Expected vector title"))};
+ if d.sequence.tracks[t].role!=Role::Graphics||d.sequence.tracks[rt].role!=Role::Video||d.sequence.compositions.get(comp).is_none_or(|c|c.owner!=*reference_id)||!matches!(&reference.source,Source::Media(s) if s==source_sha256)||reference.source_range.start.ticks!=*source_start||title.timeline.start.ticks<reference.timeline.start.ticks||title.timeline.end_exclusive.ticks>reference.timeline.end_exclusive.ticks||!mask.valid()||mask.frames.len()as i64!=reference.timeline.end_exclusive.ticks-reference.timeline.start.ticks||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|b|b.is_ascii_hexdigit())||reference.effects.iter().any(|e|e!=&format!("color:{reference_id}"))||title.effects.iter().any(|e|e!=&format!("graphic-matte:{id}")){return Err(err("Title matte requires its untransformed owner, matching source and full verified range; remove other geometry/masks first"))}
+ Ok(())
+}

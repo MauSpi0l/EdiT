@@ -28,7 +28,7 @@ fn prepare_mode_scene(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::
     let seq=&doc.sequence;
     seq.validate()?;
     let clock=timebase::Clock::new(seq.profile.fps)?;clock.check_duration(seq.frames.try_into()?)?;
-    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"|"color_program_v1"|"temporal_mask_v1"|"projective_placement_v1"))||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
+    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"|"color_program_v1"|"temporal_mask_v1"|"projective_placement_v1"|"graphic_matte_v1"))||seq.tracks.iter().filter(|t|!matches!(t.role,Role::Video|Role::Graphics)).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
         return Err(err("Unsupported sequence-local effect; no style is silently dropped"));
     }
     let frames=seq.frames as u64;
@@ -158,6 +158,7 @@ fn prepare_mode_scene(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::
                         if layer.end!=n {return Err(err("Title duration differs from its explicit range"))}
                         layer.start+=at; layer.end+=at;
                     }
+                    for fx_id in &i.effects{let fx=doc.effects.get(fx_id).ok_or("Missing graphic matte")?;if fx.owner!=i.id||fx.domain!="graphic_matte_v1"||fx.digest!=key(&fx.parameters)?{return Err(err("Invalid graphic effect"))}let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;commands::graphic_matte_binding(&doc,&op)?;let commands::Edit::SetGraphicMatte{mask,inside,..}=op else{return Err(err("Invalid graphic matte operation"))};let dims=if let Some(v)=geometry_cache.get(asset){*v}else{let v=source_geometry(r,Path::new(&s.path),hdr.is_none()&&original.assume_sdr)?;geometry_cache.insert(asset.clone(),v);v};style.graphic_mattes.push(linear::graphic_matte::GraphicMatte{layers:style.motion.layers[before..].iter().map(|l|l.id.clone()).collect(),start:owner.timeline.start.ticks.try_into()?,mask,source_size:dims,cover:original.fit=="cover",inside});}
                 }
             }
         }
