@@ -10,16 +10,16 @@ struct Ready{window:Window,pcm:Vec<u8>}
 // Constant-size full-generation histogram. 100us bins through 1s;
 // overflow quantiles conservatively use the observed maximum, never drop samples.
 #[derive(Debug)]
-struct DeadlineStats{bins:Vec<u64>,count:u64,over:u64,max:u64,total:u128}
-impl Default for DeadlineStats{fn default()->Self{Self{bins:vec![0;10001],count:0,over:0,max:0,total:0}}}
+struct DeadlineStats{bins:std::collections::BTreeMap<u16,u64>,count:u64,over:u64,max:u64,total:u128}
+impl Default for DeadlineStats{fn default()->Self{Self{bins:std::collections::BTreeMap::new(),count:0,over:0,max:0,total:0}}}
 impl DeadlineStats{
  fn observe(&mut self,us:u64,num:u32,den:u32,frames:u32){
-  let bucket=(us.div_ceil(100)).min(10000)as usize;self.bins[bucket]+=1;
+  let bucket=(us.div_ceil(100)).min(10000)as u16;*self.bins.entry(bucket).or_default()+=1;
   self.count+=1;self.max=self.max.max(us);self.total+=u128::from(us);
   if u128::from(us)*u128::from(num)>1_000_000u128*u128::from(den)*u128::from(frames){self.over+=1;}
  }
  fn upper(&self,p:u64)->Option<u64>{if self.count==0{return None}let target=(u128::from(self.count)*u128::from(p)).div_ceil(100);let mut seen=0u128;
-  for(i,&n)in self.bins.iter().enumerate(){seen+=u128::from(n);if seen>=target{return Some(if i==10000{self.max}else{(i as u64*100).min(self.max)})}}None
+  for(&i,&n)in &self.bins{seen+=u128::from(n);if seen>=target{return Some(if i==10000{self.max}else{(i as u64*100).min(self.max)})}}None
  }
  fn report(&self)->Value{json!({"samples":self.count,"over_budget":self.over,"p95_upper_us":self.upper(95),"p99_upper_us":self.upper(99),"max_us":(self.count>0).then_some(self.max),"mean_us":if self.count>0{Some((self.total/self.count as u128)as u64)}else{None}})}
 }
