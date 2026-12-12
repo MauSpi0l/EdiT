@@ -53,3 +53,10 @@ fn run(s:Arc<Shared>){let mut pending=None;while !stopped(&s){let Some(first)=pe
  }if first.sequence.as_ref().and_then(|k|k.proxies.as_ref()).is_some_and(|p|p.hardware()){match &mut engine{Render::Fast(e)=>e.enable_d3d11_preview()?,_=>return Err(err("Hardware proxy requires Fast preview"))}}Ok(engine)}){Ok(v)=>v,Err(e)=>{publish(&s,first.generation,Err(e));continue}};let mut req=first;loop{let result=engine.frame(&req,&s).and_then(|mut f|{if req.pick&&req.mode!=Mode::HdrPq10&&!groups.is_empty(){f.pick=Some(graphic_pick::PickScene::build(&style,&groups,req.frame,f.width,f.height)?);}Ok(f)});if result.is_err(){engine.reset();}publish(&s,req.generation,result);let Some(r)=next(&s)else{break};if !same(&req,&r){pending=Some(r);break}req=r;}}}
 
 #[cfg(test)]mod epoch_tests{use super::*;#[test]fn clear_epoch_forces_engine_replacement(){let p=Arc::new(Project::default());let request=|epoch|Request{pick:false,p:p.clone(),sequence:None,shot:0,frame:0,mode:Mode::Fast,generation:1,epoch};assert!(same(&request(0),&request(0)));assert!(!same(&request(0),&request(1)));}}
+
+ /// Opt-in physical HDR surface adapter. Call from a UI worker, not the event loop.
+ #[derive(Default)]pub struct NativeGraphicMonitor{monitor:native_hdr_monitor::Monitor}
+ impl NativeGraphicMonitor{
+  pub fn present(&mut self,journal:&Path,revision:u64,hash:&str,frame:u64,id:String,style:typography::kinetic::Style)->Result<Value>{self.monitor.present_graphic_draft(journal,revision,hash,frame,commands::Edit::SetTitleStyle{id,style})}
+  pub fn clear(&mut self){self.monitor.clear();}
+ }
