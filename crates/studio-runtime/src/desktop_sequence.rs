@@ -9,11 +9,12 @@ mod trim;
 mod nodes;
 const IRIS:Color32=Color32::from_rgb(166,160,244);
 use studio::timeline_tracking::guided::{self,Seed};
-enum Done { Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
+enum Done { PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
 #[derive(Clone,Copy)]
 enum MixAction { Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 pub struct Workspace {
+ ot_path:String,angle_len:i64,
  seed:Option<(Seed,egui::TextureHandle)>,proposal:Option<Request>,region_size:u32,
  pair:Option<trim::Pair>,trim_edges:bool,tools:tools::Tools,
  strength:u32,mask_request:String,max_jump:u32,max_ratio:u32,
@@ -27,7 +28,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,mask_request:String::new(),max_jump:15,max_ratio:2,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,mask_request:String::new(),max_jump:15,max_ratio:2,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mix.json").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,monitor:preview::Session::new(),texture:None,waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
@@ -68,6 +69,7 @@ impl Workspace {
   if let Some(res)=self.work.as_ref().map(|r|r.try_recv()){
    match res{
     Ok(v)=>{self.work=None;match v{
+     Ok(Done::PictureSaved)=>self.status="Cortes de imagen exportados".into(),
      Ok(Done::Seed(s))=>{let texture=ctx.load_texture("source-pick",egui::ColorImage::from_rgb([s.w,s.h],&s.rgb),Default::default());self.seed=Some((s,texture));self.proposal=None;self.status="Elige un detalle en la imagen de origen".into();}
      Ok(Done::Follow(q))=>{self.proposal=Some(q);self.status="Trayectoria calculada. Confirma para aplicar.".into();}
      Ok(Done::Open(path,v))=>{self.tools=Default::default();self.audio_start=0;self.audio_end=v.document.sequence.frames.max(1) as u64;self.mix=Default::default();self.audio_output=path.with_extension("sequence.wav").to_string_lossy().into_owned();self.audition_output=path.with_extension("ab.wav").to_string_lossy().into_owned();self.mix_path=path.with_extension("mix.json").to_string_lossy().into_owned();self.opened=Some(path);self.selection=None;self.frame=0;self.set_view(v);self.status="Journal abierto".into();self.request(ctx);}
@@ -232,7 +234,7 @@ impl Workspace {
  }
  pub fn update(&mut self,ctx:&egui::Context)->bool{
   self.poll(ctx);let busy=self.work.is_some();let mut back=false;
-  let mut pick_seed=None;let mut follow=None;let mut mask_target=None;let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
+  let mut ot=None;let mut pick_seed=None;let mut follow=None;let mut mask_target=None;let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
   egui::TopBottomPanel::top("v2-header").show(ctx,|ui|ui.horizontal(|ui|{
    ui.label(RichText::new("douno").small());ui.heading("BY MAUCHRYS");ui.separator();ui.label(RichText::new("SEQUENCE STUDIO").color(IRIS));
    if ui.add_enabled(!busy,egui::Button::new("Volver a Compatible")).clicked(){back=true;}
@@ -262,6 +264,23 @@ impl Workspace {
      if ui.button("Añadir pista de diálogo").on_hover_text("Usa el nombre escrito arriba, por ejemplo A3").clicked(){
       action=Some(Action::Edit{ops:vec![Edit::AddDialogueTrack{id:self.new_track.clone()}]});
      }
+     ui.collapsing("OpenTimelineIO · cortes de video",|ui|{
+      ui.small("Solo imagen sin títulos, audio ni efectos. Importar añade capas en el cursor. Las pilas anidadas se abren como pistas.");
+      ui.text_edit_singleline(&mut self.ot_path);
+      if ui.button("Exportar archivo nuevo").clicked(){ot=Some(false);}
+      if ui.button("Añadir pistas desde .otio").clicked(){ot=Some(true);}
+     });
+     ui.collapsing("Multicámara · pistas sincronizadas",|ui|{
+      ui.small("Copia imagen de la fuente a Programa sin cambiar la mezcla. Primero alinea las pistas.");
+      ui.add(egui::DragValue::new(&mut self.angle_len).range(1..=v.document.sequence.frames).suffix(" cuadros"));
+      for t in v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video&&t.id!="Programa"){
+       if ui.button(format!("Tomar {}",t.id)).clicked(){
+        match studio::otio::angle(v,&t.id,self.frame as i64,self.angle_len){
+         Ok(a)=>action=Some(a),Err(e)=>self.status=e.to_string()
+        }
+       }
+      }
+     });
      ui.separator();ui.heading("Entrega");ui.text_edit_singleline(&mut self.output);
      if ui.button("Renderizar revisión V2").clicked(){render=true;}
     }
@@ -550,6 +569,18 @@ impl Workspace {
   if let Some(id)=picked{self.select(id);}
   if !busy{
    if reload{if let Some(dir)=self.opened.clone(){self.task(ctx,move|_|Ok(Done::Edited(commands::view(&dir)?)));}}
+   else if let (Some(import),Some(dir),Some(v))=(ot,self.opened.clone(),self.view.as_ref()){
+    let path=PathBuf::from(self.ot_path.trim());let revision=v.status.revision;let at=self.frame as i64;
+    self.task(ctx,move|r|{
+     let v=commands::view(&dir)?;
+     if revision!=v.status.revision{return Err("Actualiza el proyecto".into())}
+     if !import{studio::save_new(&path,&studio::otio::picture(&v)?)?;return Ok(Done::PictureSaved)}
+     let change=studio::otio::read(&v,&path,at)?;
+     let q=Request{expected_revision:revision,request_id:format!("otio:{}",studio::key(&(revision,&change))?),change};
+     commands::preview_impact(&dir,&q)?;r.check()?;commands::commit(&dir,q)?;
+     Ok(Done::Edited(commands::view(&dir)?))
+    });
+   }
    else if let (Some((id,at)),Some(dir))=(pick_seed,self.opened.clone()){
     self.proposal=None;self.task(ctx,move|r|Ok(Done::Seed(guided::pick(&dir,id,at,&r)?)));
    }

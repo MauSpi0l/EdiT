@@ -198,3 +198,4 @@ mod studio_io;
 
 pub mod chromium_layers;
 pub mod editorial;
+pub mod otio;

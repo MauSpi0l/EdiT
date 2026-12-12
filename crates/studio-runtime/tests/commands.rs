@@ -434,3 +434,30 @@ fn e8_source_to_region_grade_is_reversible(){
     f.request(2,"undo-follow",Action::Undo).unwrap();
     assert_eq!(f.status().document_sha256,before.document_sha256);
 }
+
+#[test]
+fn e9_otio_nested_angles_and_rejection(){
+    use douno_studio::otio;
+    let f=Fixture::new();let v=||commands::view(&f.journal()).unwrap();
+    let mut picture=otio::picture(&v()).unwrap();
+    let mut bad=picture.clone();
+    bad["tracks"]["children"][0]["children"][0]["media_references"]["DEFAULT_MEDIA"]["target_url"]=serde_json::json!("file:///unknown");
+    assert!(otio::import(&v(),&bad,0).is_err());
+    let nested=picture["tracks"].clone();
+    picture["tracks"]["children"][0]["children"]=serde_json::json!([nested]);
+    f.request(0,"nested",otio::import(&v(),&picture,0).unwrap()).unwrap();
+    let imported=v();
+    let track=imported.document.sequence.tracks.iter().find(|t|t.id=="OT-0-1").unwrap();
+    assert_eq!(track.items.len(),3);
+    assert_eq!(track.items[1].source_range,item(&imported.document,BLUE).source_range);
+    f.request(1,"camera1",otio::angle(&v(),"V1",10,30).unwrap()).unwrap();
+    f.request(2,"camera2",otio::angle(&v(),"OT-0-1",20,5).unwrap()).unwrap();
+    let d=v().document;
+    let p=d.sequence.tracks.iter().find(|t|t.id=="Programa").unwrap();
+    assert_eq!(p.items.len(),3);
+    assert_eq!(p.items[1].source_range.start.ticks,32000);
+    assert_eq!(d.sequence.samples,576000);
+    assert!(otio::angle(&v(),"V1",149,2).is_err());
+    f.request(3,"reverse",Action::Undo).unwrap();
+    assert_eq!(item(&v().document,"angle-1-10").timeline.end_exclusive.ticks,40);
+}
