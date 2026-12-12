@@ -187,7 +187,7 @@ impl Workspace {
    }
   }
   self.hdr_scopes.poll_resident(ctx);
-  if let Some(h)=&self.native_graphic{if let Some(result)=h.take(){self.hdr_status=match result{Ok(value)=>{self.hdr_scopes.queue_resident(ctx,&value);"HDR: borrador enviado a superficie nativa (Present, no medición física)".into()},Err(e)=>format!("HDR: {e}")};}if self.graphic_gesture.is_some()||self.waiting{ctx.request_repaint_after(Duration::from_millis(16));}}
+  if let Some(h)=&self.native_graphic{if let Some(result)=h.take(){self.hdr_status=match result{Ok(value)=>{self.hdr_scopes.queue_resident(ctx,&value);"HDR: borrador enviado a superficie nativa (Present, no medición física)".into()},Err(e)=>format!("HDR: {e}")};}if self.graphic_gesture.is_some()||self.waiting||h.pending(){ctx.request_repaint_after(Duration::from_millis(16));}}
   if self.waiting{ctx.request_repaint_after(Duration::from_millis(16));}
  }
  fn open(&mut self,ctx:&egui::Context,create:bool){
@@ -418,7 +418,7 @@ impl Workspace {
    ui.label(RichText::new("douno").small());ui.heading("BY MAUCHRYS");ui.separator();ui.label(RichText::new("SEQUENCE STUDIO").color(crate::desktop_ui::accent()));
    #[cfg(feature="native-audio")] if crate::desktop_ui::enabled(){
     if let Some(av)=&self.native_av{
-     let s=av.snapshot();ui.small(format!("A/V HDR · cuadro {} · ACK {} · underruns {} · contención {}",s.frame,s.presented,s.underruns,s.lock_misses));
+     let s=av.snapshot();ui.small(format!("A/V HDR · cuadro {} · ACK {} · saltos {} · underruns {} · contención {}",s.frame,s.presented,s.skipped,s.underruns,s.lock_misses));
      if let Some(l)=s.loudness{ui.small(format!("M {:?} · S {:?} · I {:?} LUFS",l.momentary,l.short_term,l.integrated));}
      if ui.button("Detener A/V nativo").clicked(){self.native_av=None;self.status="A/V detenido".into();self.request(ctx);}
     }else if ui.add_enabled(!busy&&self.opened.is_some()&&self.view.is_some()&&studio::native_av::available(),egui::Button::new("Reproducir A/V HDR nativo")).clicked(){
@@ -1156,7 +1156,8 @@ impl Workspace {
     if let (Some(j),Some(v))=(&self.opened,&self.view){
      if let Some(edit)=draft{
       self.panel.desk.live=false;self.panel.desk.playing=None;
-      let mode=if self.mode==preview::Mode::Proof{preview::Mode::Fast}else{self.mode};
+      if self.mode==preview::Mode::Proof{self.status="CE2 provisional no se presenta en modo Proof; selecciona Fast o GPU Preview".into();return back}
+      let mode=self.mode;
       match self.monitor.request_scene_draft(j.clone(),v.status.revision,v.status.document_sha256.clone(),self.frame,edit.clone(),mode,self.full_resolution&&mode!=preview::Mode::Proof){
        Ok(())=>{self.waiting=true;self.status="CE2 · borrador residente sin guardar".into();if let Some(h)=&self.native_graphic{h.request_edit(j.clone(),v.status.revision,v.status.document_sha256.clone(),self.frame,edit);}ctx.request_repaint_after(Duration::from_millis(16));},Err(e)=>self.status=e.to_string()
       }

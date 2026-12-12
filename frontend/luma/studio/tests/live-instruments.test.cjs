@@ -12,13 +12,15 @@ const $=id=>{if(!nodes.has(id))nodes.set(id,{open:true,value:'wave',textContent:
 const run=new Function('$','sampleAt','assert',source.slice(start,end)+`
 resetAvInstruments();
 const packed=3*2**30+512+(512<<10)+(512<<20);
-const s={ready:true,draft:false,frame:5,width:64,height:36,words:Array(2304).fill(packed)};
+const full_histogram=Array(256).fill(0);full_histogram[123]=8294400;
+const s={ready:true,draft:false,frame:5,width:64,height:36,words:Array(2304).fill(packed),full_histogram,full_pixels:8294400,full_max_nits:1000};
 acceptLiveHdrScope(s,4);assert.equal(liveScope.sample,null);
 acceptLiveHdrScope({...s,draft:true},5);assert.equal(liveScope.sample,null);
 acceptLiveHdrScope({...s,words:Array(2304).fill(0)},5);assert.equal(liveScope.sample,null);
 acceptLiveHdrScope(s,5);assert.equal(liveScope.last,5);
 acceptLiveHdrScope({...s,frame:4},5);assert.equal(liveScope.last,5);
 for(const m of ['wave','hist','parade','vector']){$('liveHdrScopeMode').value=m;drawLiveHdrScope();}
+assert.match($('liveHdrScopeStatus').textContent,/8294400 píxeles/);
 $('liveHdrInstruments').open=false;drawLiveHdrScope();
 const b={start:0,audio:{length:9600},loudness:[{end_frame:4800,momentary:null,short_term:null,integrated:null},{end_frame:9600,momentary:-23,short_term:null,integrated:-23}]};
 showLiveLufs(b,4799,0);assert.equal(b.loudnessShown,undefined);

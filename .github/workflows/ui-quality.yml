@@ -50,6 +50,9 @@ jobs:
       - name: Native audio meter tests (Windows)
         if: runner.os == 'Windows'
         run: cargo +1.85.0 test --locked -p douno-studio --features desktop,native-audio --lib audio_meter
+      - name: Native A/V clock and exclusive owner (Windows)
+        if: runner.os == 'Windows'
+        run: cargo +1.85.0 test --locked -p douno-studio --features native-audio --lib native_av
       - name: Native audio desktop check (Windows)
         if: runner.os == 'Windows'
         run: cargo +1.85.0 check --locked -p douno-studio --features desktop,native-audio --bin douno-studio

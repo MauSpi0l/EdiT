@@ -67,18 +67,19 @@ fn run(s:Arc<Shared>){let mut pending=None;while !stopped(&s){let Some(first)=pe
 
  /// One in-flight HDR render and one replaceable pending draft. Never blocks egui.
  struct HdrDraftRequest{journal:PathBuf,revision:u64,hash:String,frame:u64,edit:commands::Edit}
- struct HdrDraftState{pending:Option<(u64,HdrDraftRequest)>,result:Option<Result<Value>>,clear:bool,stop:bool}
+ struct HdrDraftState{pending:Option<(u64,HdrDraftRequest)>,result:Option<Result<Value>>,clear:bool,stop:bool,working:bool}
  struct HdrDraftShared{state:Mutex<HdrDraftState>,wake:Condvar,generation:AtomicU64}
  pub struct AsyncNativeGraphic{shared:Arc<HdrDraftShared>}
  impl AsyncNativeGraphic{
   pub fn available()->bool{cfg!(windows)&&native_hdr_monitor::available()&&resident_hdr::requested()}
-  pub fn new()->Self{let shared=Arc::new(HdrDraftShared{state:Mutex::new(HdrDraftState{pending:None,result:None,clear:false,stop:false}),wake:Condvar::new(),generation:AtomicU64::new(0)});let worker=shared.clone();std::thread::spawn(move||{
-    let mut monitor=NativeGraphicMonitor::default();loop{let mut q=worker.state.lock().unwrap();while !q.stop&&!q.clear&&q.pending.is_none(){q=worker.wake.wait(q).unwrap();}if q.stop{break}let clear=std::mem::take(&mut q.clear);let request=q.pending.take();drop(q);if clear{monitor.clear();}let Some((g,r))=request else{continue};
-     let cancel=||worker.generation.load(Ordering::Acquire)!=g;if cancel(){continue}let result=monitor.monitor.present_graphic_draft(&r.journal,r.revision,&r.hash,r.frame,r.edit,&cancel);let mut q=worker.state.lock().unwrap();if !q.stop&&!cancel(){q.result=Some(result);} }
+  pub fn new()->Self{let shared=Arc::new(HdrDraftShared{state:Mutex::new(HdrDraftState{pending:None,result:None,clear:false,stop:false,working:false}),wake:Condvar::new(),generation:AtomicU64::new(0)});let worker=shared.clone();std::thread::spawn(move||{
+    let mut monitor=NativeGraphicMonitor::default();loop{let mut q=worker.state.lock().unwrap();while !q.stop&&!q.clear&&q.pending.is_none(){q=worker.wake.wait(q).unwrap();}if q.stop{break}let clear=std::mem::take(&mut q.clear);let request=q.pending.take();q.working=request.is_some()||clear;drop(q);if clear{monitor.clear();}let Some((g,r))=request else{worker.state.lock().unwrap().working=false;continue};
+     let cancel=||worker.generation.load(Ordering::Acquire)!=g;if cancel(){worker.state.lock().unwrap().working=false;continue}let result=monitor.monitor.present_graphic_draft(&r.journal,r.revision,&r.hash,r.frame,r.edit,&cancel);let mut q=worker.state.lock().unwrap();q.working=false;if !q.stop&&!cancel(){q.result=Some(result);} }
     monitor.clear();
    });Self{shared}}
   pub fn request(&self,journal:PathBuf,revision:u64,hash:String,frame:u64,id:String,style:typography::kinetic::Style){self.request_edit(journal,revision,hash,frame,commands::Edit::SetTitleStyle{id,style});}
   pub fn request_edit(&self,journal:PathBuf,revision:u64,hash:String,frame:u64,edit:commands::Edit){let mut q=self.shared.state.lock().unwrap();let g=self.shared.generation.fetch_add(1,Ordering::AcqRel)+1;q.pending=Some((g,HdrDraftRequest{journal,revision,hash,frame,edit}));q.result=None;self.shared.wake.notify_one();}
+  pub fn pending(&self)->bool{let q=self.shared.state.lock().unwrap();q.working||q.pending.is_some()||q.clear||q.result.is_some()}
   pub fn take(&self)->Option<Result<Value>>{self.shared.state.lock().unwrap().result.take()}
   pub fn clear(&self){let mut q=self.shared.state.lock().unwrap();self.shared.generation.fetch_add(1,Ordering::AcqRel);q.pending=None;q.result=None;q.clear=true;self.shared.wake.notify_one();}
  }

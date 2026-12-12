@@ -187,7 +187,7 @@ impl Monitor{
    if self.key.as_ref().is_none_or(|(r,d)|*r!=rev||d!=digest)||self.w!=w||self.h!=h{self.clear();self.key=Some((rev,digest.into()));self.w=w;self.h=h;}
    if self.resident.is_none(){self.resident=Some(resident_hdr::Session::new(&helper().ok_or("Native HDR presenter not installed")?,j,rev,digest,w,h,self.scene.clone())?);}
    let session=self.resident.as_mut().unwrap();let prepared=session.prepare_graphic_draft(frame,edit)?;if cancel(){return Err(err("HDR draft superseded before presentation"))}Self::checked(j,rev,digest)?;if cancel(){return Err(err("HDR draft superseded before presentation"))}let presented=session.show_graphic_draft(frame)?;Ok(json!({"draft":true,"revision":rev,"document_sha256":digest,"frame":frame,"prepared":prepared,"presented":presented,"physical_certified":false}))
-  })();if result.is_err(){self.clear()}result
+  })();if result.is_err()&&!cancel(){self.clear()}result
  }
  pub(crate) fn stats(&self)->Value{json!({"provider":if let Some(s)=&self.resident{s.provider()}else if self.presenter.is_some(){"cpu_pq10_pipe"}else{"closed"},"device_restarts":self.restarts,"last_prepare":self.last_prepare,"last_present":self.last_present,"physical_certified":false})}
 }

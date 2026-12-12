@@ -118,8 +118,9 @@ fn run(s:Arc<Shared>,mut id:Identity){
  monitor.clear();let mut q=s.q.lock().unwrap();q.stopped=true;q.preparing=false;q.showing=false;s.wake.notify_all();
 }
 struct Session{generation:String,id:Arc<Shared>,thread:JoinHandle<()>,total:u64,cap:u32,rate:timebase::Clock,w:usize,h:usize}
-#[derive(Default)]pub(crate) struct Transport{session:Option<Session>}
+#[derive(Default)]pub(crate) struct Transport{session:Option<Session>,join_on_drop:bool}
 impl Transport{
+ #[cfg(feature="native-audio")]pub(crate) fn native()->Self{Self{session:None,join_on_drop:true}}
  pub(crate) fn active(&self)->bool{self.session.as_ref().is_some_and(|s|!s.thread.is_finished())}
  pub(crate) fn cancel(&mut self){if let Some(s)=&self.session{s.id.cancel.store(true,Ordering::Release);let mut q=s.id.q.lock().unwrap();q.job=None;q.ready=None;q.show=None;q.receipt=None;q.windows.clear();s.id.wake.notify_all();}}
  pub(crate) fn start(&mut self,j:&Path,rev:u64,digest:String,generation:String,first:u64)->Result<Value>{
@@ -167,7 +168,7 @@ impl Transport{
   if q.receipt.as_ref().and_then(|v|v["frame"].as_u64())!=Some(frame){return Err(err("HDR presentation receipt not ready"))}Ok(q.receipt.take().unwrap())
  }
 }
-impl Drop for Transport{fn drop(&mut self){self.cancel();if let Some(s)=self.session.take(){if s.thread.is_finished(){let _=s.thread.join();}}}}
+impl Drop for Transport{fn drop(&mut self){self.cancel();if let Some(s)=self.session.take(){if self.join_on_drop||s.thread.is_finished(){let _=s.thread.join();}}}}
 #[cfg(test)]mod tests{
  use super::*;
  #[test]fn window_credit_and_monotonic_frames(){
