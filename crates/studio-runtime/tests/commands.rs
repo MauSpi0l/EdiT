@@ -511,3 +511,16 @@ fn e11_cut_oracle_rejects_single_frame_and_reused_sessions(){
     assert_eq!(report["match"],false);
     assert_eq!(report["differing_positions"],serde_json::json!([1]));
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e16_journal_nodal_audition(){
+ use douno_linear_render::{nodal::{Graph,incremental::{Session,Options,Rect}},tiles::Provider};
+ let f=Fixture::new_mode(true);let st=f.status();let runner=douno_studio::Runner::default();
+ let(w,h,pixels,got)=douno_studio::sequence::nodal_source(&f.journal(),st.revision,&st.document_sha256,0,160,&runner).unwrap();assert_eq!(got.document_sha256,st.document_sha256);assert_eq!(pixels.len(),w as usize*h as usize);
+ let graph:Graph=serde_json::from_value(serde_json::json!({"schema":1,"width":w,"height":h,"domain":"linear709","output":"grade","nodes":[{"id":"source","op":"source","source":"journal"},{"id":"grade","op":"grade","input":"source","program":{}}]})).unwrap();
+ let src=std::collections::BTreeMap::from([("journal".into(),pixels)]);let roi=Rect{x:0,y:0,w:w as usize,h:h as usize};let mut s=Session::new(Options{tile:32,workers:2,cache_bytes:8*1024*1024,pixel_budget_bytes:64*1024*1024,provider:Provider::Cpu}).unwrap();
+ let (image,_)=s.render(&graph,0,roi,&src,&||false).unwrap();assert_eq!(&image,&src["journal"]);let (_,rep)=s.render(&graph,0,roi,&src,&||false).unwrap();assert_eq!(rep.cache.misses,0);
+ let side=f.0.join("audition.json");douno_studio::nodal_runtime::save_audition(&f.journal(),st.revision,&st.document_sha256,0,&graph,&side).unwrap();assert_eq!(f.status().revision,st.revision);assert!(douno_studio::nodal_runtime::save_audition(&f.journal(),st.revision,&st.document_sha256,0,&graph,&f.journal().join("bad.json")).is_err());assert!(!f.journal().join("bad.json").exists());
+ f.request(st.revision,"nodal-change",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"New".into()}]}).unwrap();
+ assert!(douno_studio::sequence::nodal_source(&f.journal(),st.revision,&st.document_sha256,0,160,&runner).is_err());assert!(douno_studio::nodal_runtime::save_audition(&f.journal(),st.revision,&st.document_sha256,0,&graph,&f.0.join("stale.json")).is_err());
+}
