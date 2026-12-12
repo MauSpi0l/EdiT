@@ -138,5 +138,22 @@ impl Session{
  let (_,b)=s.render(&g,1,roi,&sources,&||false).unwrap();assert_eq!(b.cache.misses,0);assert_eq!(b.cache.hits,a.tile_count as u64);
  if let Op::Merge{opacity,..}=&mut g.nodes[4].op{*opacity=0.4;}let (y,c)=s.render(&g,1,roi,&sources,&||false).unwrap();assert_ne!(x,y);assert_eq!(c.cache.per_node.len(),1);assert_eq!(c.cache.misses,a.tile_count as u64);
  }
+
+ #[test]fn grade_mask_transform_and_source_invalidation(){
+  let mut g=g();g.nodes.push(Node{id:"grade".into(),op:Op::Grade{input:"shift".into(),program:Box::new(SceneProgram::default())}});
+  if let Op::Merge{foreground,..}=&mut g.nodes[4].op{*foreground="grade".into();}
+  let mut sources=BTreeMap::from([("a".into(),(0..g.width*g.height).map(|i|Pixel::from_straight([i as f32/1000.,0.2,0.3],0.7)).collect())]);
+  let opts=Options{tile:32,workers:2,cache_bytes:8*1024*1024,pixel_budget_bytes:64*1024*1024,provider:Provider::Cpu};let mut session=Session::new(opts).unwrap();let roi=Rect{x:3,y:5,w:77,h:59};
+  let (_,cold)=session.render(&g,0,roi,&sources,&||false).unwrap();
+  let check=|s:&mut Session,g:&Graph,src:&BTreeMap<String,Vec<Pixel>>|{let (y,r)=s.render(g,0,roi,src,&||false).unwrap();let x=super::super::render(g,0,src,64*1024*1024,&||false).unwrap().0;for j in 0..roi.h{assert_eq!(&y[j*roi.w..(j+1)*roi.w],&x[(roi.y+j)*g.width+roi.x..(roi.y+j)*g.width+roi.x+roi.w]);}r};
+  if let Op::Grade{program,..}=&mut g.nodes[5].op{**program=serde_json::from_value(serde_json::json!({"primaries":{"controls":[{"influence":{"kind":"all"},"strength":1.0,"operations":[{"kind":"exposure","ev":0.5}]}]}})).unwrap();}
+  let a=check(&mut session,&g,&sources);assert_eq!(a.cache.per_node.keys().map(String::as_str).collect::<Vec<_>>(),vec!["grade","out"]);
+  if let Op::Shape{mask,..}=&mut g.nodes[3].op{mask.center=[0.35,0.6];}
+  let b=check(&mut session,&g,&sources);assert_eq!(b.cache.per_node.keys().map(String::as_str).collect::<Vec<_>>(),vec!["out","shape"]);
+  if let Op::Translate{offset,..}=&mut g.nodes[2].op{*offset=[-0.061,0.044];}
+  let d=check(&mut session,&g,&sources);assert!(d.cache.per_node.contains_key("shift")&&d.cache.per_node.contains_key("grade")&&d.cache.per_node.contains_key("out"));assert!(!d.cache.per_node.contains_key("bg")&&!d.cache.per_node.contains_key("shape"));
+  sources.get_mut("a").unwrap()[300]=Pixel::from_straight([0.4;3],0.7);let e=check(&mut session,&g,&sources);assert!(e.cache.per_node.contains_key("src")&&!e.cache.per_node.contains_key("bg")&&!e.cache.per_node.contains_key("shape"));
+  assert!(a.cache.evaluated_pixels<cold.cache.evaluated_pixels&&b.cache.evaluated_pixels<cold.cache.evaluated_pixels);
+ }
  #[test]fn subgraph(){let mut g=g();g.output="inst".into();let t=Template{ports:vec!["in".into()],nodes:vec![Node{id:"out".into(),op:Op::Translate{input:"in".into(),offset:[0.;2],x_keys:vec![],y_keys:vec![]}}],output:"out".into()};let h=expand(&g,&BTreeMap::from([("t".into(),t)]),&[Instance{id:"inst".into(),template:"t".into(),bindings:BTreeMap::from([("in".into(),"src".into())])}]).unwrap();assert_eq!(validate(&h,0).unwrap(),vec!["src","inst"]);}
 }
