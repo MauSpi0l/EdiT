@@ -46,3 +46,6 @@
 
 ## Production instruments
 - Measured GPU/IPC scope telemetry, committed HDR receipt and generation stats, independent timeline audio/title selection, canonical LUMA grade drafts, full-sequence master LUFS and SDR scope diagnostics. Hardware offscreen test opt-in; physical gate and EBU remain pending.
+
+## A/V integration and optical workflow
+- Committed HDR scopes, audio lane master LUFS with AVL energy index, adaptive instrumentation, standalone imported audio edit, native CE2 primaries and optical measurement helper. No hardware or EBU certification.

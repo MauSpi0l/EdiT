@@ -85,3 +85,6 @@ Dependent on #128 3f79994. Code is not physical certification. Feature flags and
 - Continuous LUFS: full-sequence audio-only master audition in native CPAL, up to existing 7200-second timebase and graph staging limits. K-weighted 100ms hops, rolling 30 hops, sorted absolute-gated energies and exact relative gate, 64 latest summaries; max 72,000 f64 energies (~563 KiB payload). Full prepared PCM is still written to temporary disk by existing renderer (max ~2.76 GB at 2h), not full PCM RAM; startup cost unmeasured. Track/bus prepared timelines and final excerpt true peak only <=30s, master live M/S/I available longer. Does not integrate LUFS into browser A/V or continuous native V2 video playback. Device gaps disclosed. Tests prefix parity and >30s. No normative certification.
 
 - Physical gate protocol: [PRODUCTION-INSTRUMENT-GATE.md](PRODUCTION-INSTRUMENT-GATE.md). Hardware, authorized EBU, continuous A/V LUFS and complete native color workspace remain open.
+
+## A/V integration and optical workflow
+- See AV-INTEGRATION.md. HDR committed scope plots + logical audio cursor LUFS; AVL energy gate; adaptive costs; independent imported audio transactions; typed CE2 scene controls; optical PQ10 pattern assistant. No physical results, no complete native A/V, SDR A/V LUFS or full CE2 migration. EBU originals pending.

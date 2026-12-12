@@ -54,3 +54,6 @@ Candidate dependent on #127 d536546; no main changes. Scope shader samples finis
 
 ## Production instrument gates
 - See PRODUCTION-INSTRUMENT-GATE.md. Committed scope receipts, D3D11 timestamps, SDR timing, direct audio/graphic identity and native canonical color draft, extended full master audition. Scope protocol SC02 requires paired rebuilt helper. No physical results or original EBU, no full timeline video LUFS or full LUMA parity. No merge.
+
+## A/V integration
+- Research, implementation and remaining gaps in AV-INTEGRATION.md. Candidate depends on #129. No fusion, no change to main. Physical calibration assistant never manufactures readings or modifies project/ICC. CI pending.

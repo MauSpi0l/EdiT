@@ -43,6 +43,8 @@ jobs:
         run: cargo +1.85.0 test --locked -p douno-studio --lib audio_meter_ebu_3341_synthetic_15_to_19
       - name: Continuous loudness prefix and partition invariance
         run: cargo +1.85.0 test --locked -p douno-studio --lib audio_meter_live_loudness
+      - name: Optical pattern digital self-test
+        run: python tools/craft-media-bridge/hdr_calibration_session.py --self-test
       - name: Native audio meter tests (Windows)
         if: runner.os == 'Windows'
         run: cargo +1.85.0 test --locked -p douno-studio --features desktop,native-audio --lib audio_meter
