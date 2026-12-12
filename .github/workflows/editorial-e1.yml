@@ -1,0 +1,48 @@
+name: Studio editorial
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/studio-runtime/**'
+      - 'crates/media-io/**'
+      - '.github/workflows/editorial-e1.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: editorial-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  editorial:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify tested commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - if: runner.os == 'Linux'
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - run: ffmpeg -version
+      - run: ffprobe -version
+      - run: cargo +1.85.0 test --locked -p douno-media-io --lib
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib editorial::tests
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib timeline_tracking::guided
+      - run: cargo +1.85.0 test --locked -p douno-studio --test native_media
+      - run: cargo +1.85.0 test --locked -p douno-studio --test commands -- --include-ignored
+      - run: cargo +1.85.0 test --locked -p douno-studio --features desktop --bin douno-studio desktop_sequence

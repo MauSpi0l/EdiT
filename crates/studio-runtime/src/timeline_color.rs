@@ -34,7 +34,77 @@ pub(crate) fn remove(d:&mut migration::Document,id:&str)->Result<()>{
  let mut entries=read(d)?;let n=entries.len();entries.retain(|v|v.id!=id);if entries.len()==n{return Err(err("Unknown timeline color adjustment"))}write(d,entries)
 }
 pub(crate) fn layers(d:&migration::Document)->Result<Vec<ColorLayer>>{let frames=d.sequence.frames.try_into()?;read(d)?.iter().map(|a|a.compile(frames)).collect()}
-pub(crate) fn changed(a:&migration::Document,b:&migration::Document)->bool{a.settings.get(KEY)!=b.settings.get(KEY)}
+pub(crate) fn changed(a:&migration::Document,b:&migration::Document)->bool{a.settings.get(SCENE_KEY)!=b.settings.get(SCENE_KEY)||a.settings.get(KEY)!=b.settings.get(KEY)||a.settings.get(FILM_KEY)!=b.settings.get(FILM_KEY)||a.settings.get(CAMERA_KEY)!=b.settings.get(CAMERA_KEY)}
 #[cfg(test)]mod tests{use super::*;
  #[test]fn bounded_non_destructive_layer(){let a=Adjustment{id:"grade:one".into(),name:"Exposure".into(),start:2,end:4,enabled:true,grade:VisualGrade{exposure_milli_ev:500,..Default::default()}};let l=a.compile(6).unwrap();assert!(l.active(1).is_none()&&l.active(2).is_some()&&l.active(3).is_some()&&l.active(4).is_none());assert!(a.compile(3).is_err());}
+}
+
+const FILM_KEY:&str="_edit_film_finish_v1";
+#[derive(Clone,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(default,deny_unknown_fields)]
+pub struct FilmFinish{pub grain_ppm:u32,pub bloom_ppm:u32,pub halation_ppm:u32,pub threshold_ppm:u32,pub radius:u32,pub seed:u32}
+impl FilmFinish{
+ pub fn validate(&self)->Result<()>{if self.grain_ppm>200000||self.bloom_ppm>1000000||self.halation_ppm>1000000||self.threshold_ppm>1000000||self.radius>64||((self.bloom_ppm!=0||self.halation_ppm!=0)&&self.radius==0){return Err(err("Film finish out of bounds"))}Ok(())}
+ pub fn apply(&self,style:&mut douno_linear_render::compositor::Style)->Result<()>{self.validate()?;style.optical.grain=self.grain_ppm as f32/1e6;style.optical.seed=self.seed as u64;style.spatial.bloom=self.bloom_ppm as f32/1e6;style.spatial.halation=self.halation_ppm as f32/1e6;style.spatial.threshold=self.threshold_ppm as f32/1e6;style.spatial.radius=self.radius.max(1)as usize;Ok(())}
+}
+pub(crate) fn film(d:&migration::Document)->Result<FilmFinish>{let f:FilmFinish=match d.settings.get(FILM_KEY){Some(v)=>serde_json::from_value(v.clone())?,None=>Default::default()};f.validate()?;Ok(f)}
+pub(crate) fn set_film(d:&mut migration::Document,f:&FilmFinish)->Result<()>{f.validate()?;let s=d.settings.as_object_mut().ok_or("Invalid settings")?;if *f==FilmFinish::default(){s.remove(FILM_KEY);}else{s.insert(FILM_KEY.into(),serde_json::to_value(f)?);}Ok(())}
+#[cfg(test)]mod film_tests{use super::*;#[test]fn film_controls_map_existing_engines(){let f=FilmFinish{grain_ppm:30000,bloom_ppm:200000,halation_ppm:100000,threshold_ppm:700000,radius:12,seed:42};let mut s=douno_linear_render::compositor::Style::default();f.apply(&mut s).unwrap();assert!(s.spatial.enabled()&&s.optical.grain==0.03&&s.optical.seed==42);assert!(FilmFinish{radius:65,..f}.validate().is_err());}}
+
+const CAMERA_KEY:&str="_edit_camera_groups_v1";
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CameraGroup{pub id:String,pub name:String,pub sources:Vec<String>,pub matrix_ppm:[[i32;3];3]}
+impl CameraGroup{
+ pub fn layer(&self)->Result<ColorLayer>{
+  if self.id.is_empty()||self.id.len()>80||!self.id.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b))||self.name.trim().is_empty()||self.name.len()>80||self.name.chars().any(char::is_control)||self.sources.is_empty()||self.sources.len()>256||self.sources.iter().any(|s|s.len()!=64||!s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())){return Err(err("Invalid camera group"))}
+  VisualGrade{matrix_ppm:self.matrix_ppm,..Default::default()}.compile(1)
+ }
+}
+pub(crate) fn cameras(d:&migration::Document)->Result<Vec<CameraGroup>>{
+ let groups:Vec<CameraGroup>=match d.settings.get(CAMERA_KEY){Some(v)=>serde_json::from_value(v.clone())?,None=>vec![]};
+ if groups.len()>32{return Err(err("Camera group budget"))}
+ let mut ids=std::collections::BTreeSet::new();let mut sources=std::collections::BTreeSet::new();
+ for g in &groups{g.layer()?;if !ids.insert(&g.id)||g.sources.iter().any(|s|!sources.insert(s)){return Err(err("Camera source may belong to only one group"))}}
+ Ok(groups)
+}
+pub(crate) fn set_camera(d:&mut migration::Document,g:&CameraGroup)->Result<()>{
+ g.layer()?;let mut groups=cameras(d)?;
+ let old=groups.iter().find(|v|v.id==g.id);
+ for t in &d.sequence.tracks{if t.role!=douno_core::project_v2::Role::Video{continue}for i in &t.items{if let douno_core::project_v2::Source::Media(s)=&i.source{if i.locked&&(g.sources.contains(s)||old.is_some_and(|v|v.sources.contains(s))){return Err(err("Camera group would modify locked clip"))}}}}
+ for s in &g.sources{if !d.sequence.tracks.iter().filter(|t|t.role==douno_core::project_v2::Role::Video).flat_map(|t|&t.items).any(|i|matches!(&i.source,douno_core::project_v2::Source::Media(x) if x==s)){return Err(err("Camera group requires a source in sequence"))}}
+ if let Some(i)=groups.iter().position(|v|v.id==g.id){groups[i]=g.clone()}else{groups.push(g.clone())}
+ d.settings.as_object_mut().ok_or("Invalid settings")?.insert(CAMERA_KEY.into(),serde_json::to_value(groups)?);cameras(d)?;Ok(())
+}
+pub(crate) fn remove_camera(d:&mut migration::Document,id:&str)->Result<()>{
+ let mut groups=cameras(d)?;let g=groups.iter().find(|g|g.id==id).ok_or("Unknown camera group")?;
+ if d.sequence.tracks.iter().filter(|t|t.role==douno_core::project_v2::Role::Video).flat_map(|t|&t.items).any(|i|i.locked&&matches!(&i.source,douno_core::project_v2::Source::Media(s) if g.sources.contains(s))){return Err(err("Camera group would modify locked clip"))}
+ groups.retain(|g|g.id!=id);let s=d.settings.as_object_mut().ok_or("Invalid settings")?;if groups.is_empty(){s.remove(CAMERA_KEY);}else{s.insert(CAMERA_KEY.into(),serde_json::to_value(groups)?);}Ok(())
+}
+pub(crate) fn apply_cameras(d:&migration::Document,style:&mut douno_linear_render::compositor::Style)->Result<()>{
+ style.groups.clear();style.clip_groups.clear();
+ for g in cameras(d)?{style.groups.insert(g.id.clone(),vec![g.layer()?]);
+ for (index,item) in d.sequence.tracks.iter().filter(|t|t.role==douno_core::project_v2::Role::Video).flat_map(|t|&t.items).enumerate(){
+ if matches!(&item.source,douno_core::project_v2::Source::Media(s) if g.sources.contains(s)){
+  // Do not silently double-normalize a previously calibrated clip.
+  if let Some(fx)=d.effects.get(&format!("color:{}",item.id)){let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;if let commands::Edit::SetColorProgram{program,..}=op{match program{douno_linear_render::color_program::Program::Sdr{nodes,..}=>{if nodes.iter().any(|n|matches!(n,douno_linear_render::color_program::GradeNode::Visual{grade,..} if grade.calibration_origin)){return Err(err("Remove individual calibration before assigning shared group"))}},_=>return Err(err("Camera groups currently require SDR"))}}}
+  style.clip_groups.insert(index as u64+1,g.id.clone());
+ }}
+ }Ok(())
+}
+
+const SCENE_KEY:&str="_edit_scene_program_v1";
+pub(crate) fn scene(d:&migration::Document)->Result<Option<douno_linear_render::scene_program::SceneProgram>>{
+ let Some(v)=d.settings.get(SCENE_KEY)else{return Ok(None)};
+ let p:douno_linear_render::scene_program::SceneProgram=serde_json::from_value(v.clone())?;
+ p.prepare(0)?;
+ let frames:u64=d.sequence.frames.try_into()?;
+ if p.constraint_layers.iter().any(|l|l.goal.as_ref().is_some_and(|g|g.protected_track.iter().any(|k|k.frame>=frames)))||p.curves.iter().any(|c|c.keys.iter().any(|k|k.frame>=frames)||c.geometry_keys.iter().any(|k|k.frame>=frames)){return Err(err("Scene key outside sequence"))}
+ if d.effects.values().any(|e|e.domain=="color_program_v1")||!read(d)?.is_empty()||d.settings.get(CAMERA_KEY).is_some()||film(d)?!=FilmFinish::default(){return Err(err("Remove legacy color grades before enabling CE2"))}
+ Ok(Some(p))
+}
+pub(crate) fn set_scene(d:&mut migration::Document,v:Option<&serde_json::Value>)->Result<()>{
+ let s=d.settings.as_object_mut().ok_or("Invalid settings")?;
+ if let Some(v)=v{s.insert(SCENE_KEY.into(),v.clone());}else{s.remove(SCENE_KEY);}
+ scene(d)?;Ok(())
 }

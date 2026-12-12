@@ -22,7 +22,8 @@ fn span(item: &Item) -> Result<(u64,u64)> {
         (item.timeline.end_exclusive.ticks-item.timeline.start.ticks).try_into()?))
 }
 fn prepare(journal: &Path, r: &Runner) -> Result<Prepared> {prepare_mode(journal,r,None)}
-fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>)->Result<Prepared>{
+fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>)->Result<Prepared>{prepare_mode_scene(journal,r,hdr,None)}
+fn prepare_mode_scene(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>,scene_override:Option<Option<linear::scene_program::SceneProgram>>)->Result<Prepared>{
     let (doc, original, status)=commands::render_snapshot(journal)?;
     let seq=&doc.sequence;
     seq.validate()?;
@@ -166,8 +167,8 @@ fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settin
     // The native look is a sequence-wide transform, not a per-shot transcode.
     let name=match original.look.as_str() {"neutral"=>None,"editorial"=>Some("editorial"),"vivid"=>Some("vivid"),"mono"=>Some("noir"),"warm"=>Some("golden"),_=>return Err(err("Unknown look"))};
     if let Some(name)=name {style.color_layers=linear::looks::catalog()?.into_iter().find(|p|p.id==name).ok_or_else(||err("Native look missing"))?.layers;}
-    let adjustment_layers=super::timeline_color::layers(&doc)?;if hdr.is_some()&&!adjustment_layers.is_empty(){return Err(err("Timeline adjustment layers currently require SDR"))}style.color_layers.extend(adjustment_layers);
-    style.validate()?;if let Some(cfg)=hdr{linear::hdr_pipeline::check_style(cfg,&style)?;}
+    let adjustment_layers=super::timeline_color::layers(&doc)?;if hdr.is_some()&&!adjustment_layers.is_empty(){return Err(err("Timeline adjustment layers currently require SDR"))}style.color_layers.extend(adjustment_layers);super::timeline_color::film(&doc)?.apply(&mut style)?;super::timeline_color::apply_cameras(&doc,&mut style)?;
+    style.scene_program=match scene_override{Some(p)=>p,None=>super::timeline_color::scene(&doc)?};style.validate()?;if let Some(cfg)=hdr{linear::hdr_pipeline::check_style(cfg,&style)?;}
     let timeline=core::Project{schema:core::SCHEMA,seed:0,tone:original.tone.clone(),profile:seq.profile.clone(),music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"sequence-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:assets.into_values().collect(),tracks,commands:vec![],notes:vec![]};
     // Reject ambiguous audio start timestamps rather than quietly shifting dialogue.
     if !dialogue.is_empty() {
@@ -247,6 +248,7 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     let finalp=t.join("final.mp4");
     let info=verify(r,&finalp,p.frames,w,h)?;
     if hdr.is_some(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt2020"||v["color_space"]!="bt2020nc"||v["color_transfer"]!="smpte2084"||v["pix_fmt"]!="yuv420p10le"||v["color_range"]!="tv"{return Err(err(format!("HDR final tags invalid: {v}")))}}
+    if hdr.is_none(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt709"||v["color_space"]!="bt709"||v["color_transfer"]!="bt709"||v["color_range"]!="tv"{return Err(err(format!("SDR final tags invalid: {v}")))}}
     let period=f64::from(clock.rate.den)/f64::from(clock.rate.num);let dur=p.frames as f64*period;
     let video=stream(&info,"video")?;let (rn,rd)=video["avg_frame_rate"].as_str().and_then(|s|s.split_once('/')).ok_or("Missing encoded frame rate")?;if core::Rational::new(rn.parse()?,rd.parse()?)?.reduced()!=clock.rate{return Err(err("Encoded rate differs from sequence"))}
     let vd=num(&video["duration"]).ok_or_else(||err("Missing video duration"))?;
@@ -266,7 +268,7 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
         if current.revision!=p.status.revision||current.document_sha256!=p.status.document_sha256{return Err(err("Journal changed during native MP4 export"))}
     }
     r.check()?;fs::hard_link(finalp,out)?;
-    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"dialogue_tracks":p.dialogue_tracks,"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"legacy_master"},"native_mix":native_report,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr}))
+    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"dialogue_tracks":p.dialogue_tracks,"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"legacy_master"},"native_mix":native_report,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr,"color_tags_verified":true,"color_tags":{"primaries":video["color_primaries"],"transfer":video["color_transfer"],"matrix":video["color_space"],"range":video["color_range"],"pixel_format":video["pix_fmt"]}}))
 }
 
 /// Prepare exactly the revision requested by the monitor; never display a newer revision under an old label.
@@ -448,7 +450,8 @@ pub fn chromium_hdr(journal:&Path,q:&chromium_layers::Request,exe:&Path,out:&Pat
 /// Isolate verified original media; omit editorial masks, composite, titles and
 /// grades on purpose. Samples are from the clip range, not an unrelated shot.
 fn color_samples(p:&Prepared,doc:&migration::Document,id:&str,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{color_samples_at(p,doc,id,None,r)}
-fn color_samples_at(p:&Prepared,doc:&migration::Document,id:&str,timeline_frame:Option<u64>,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{
+fn color_samples_at(p:&Prepared,doc:&migration::Document,id:&str,timeline_frame:Option<u64>,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{color_samples_window(p,doc,id,timeline_frame,None,r)}
+fn color_samples_window(p:&Prepared,doc:&migration::Document,id:&str,timeline_frame:Option<u64>,window:Option<(u64,u32)>,r:&Runner)->Result<(Vec<Vec<[f32;3]>>,Vec<u64>,String,[usize;2])>{
  let(index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|t.items.iter()).enumerate().find(|(_,i)|i.id==id).ok_or("Unknown color clip")?;
  let Source::Media(sha)=&item.source else{return Err(err("Color analysis requires media"))};
  let clip=p.timeline.tracks.iter().flat_map(|t|&t.clips).find(|c|c.id==index as u64+1).ok_or("Missing color source")?.clone();
@@ -457,7 +460,7 @@ fn color_samples_at(p:&Prepared,doc:&migration::Document,id:&str,timeline_frame:
  // Match the source aspect ratio, avoiding black letterbox statistics.
  let [w,h]=source_geometry(r,&asset.path,p.original.assume_sdr)?;project.profile.width=u32::try_from(w&!1)?;project.profile.height=u32::try_from(h&!1)?;project.profile.validate()?;
  let style=Style::default();let mut engine=linear::Engine::new_tiled(&project,&style,Some(192),linear::budget_default(),p.original.assume_sdr)?;
- let mut positions=if let Some(f)=timeline_frame{let local=f.checked_sub(clip.start_frame).filter(|v|*v<clip.frames).ok_or("Comparison outside clip")?;vec![local]}else{vec![0,clip.frames/4,clip.frames/2,clip.frames.saturating_mul(3)/4,clip.frames-1]};positions.sort_unstable();positions.dedup();
+ let mut positions=if let Some((start,count))=window{if !(3..=12).contains(&count)||start.checked_add(count as u64).is_none_or(|e|e>clip.frames){return Err(err("Temporal window outside clip"))} (start..start+count as u64).collect()}else if let Some(f)=timeline_frame{let local=f.checked_sub(clip.start_frame).filter(|v|*v<clip.frames).ok_or("Comparison outside clip")?;vec![local]}else{vec![0,clip.frames/4,clip.frames/2,clip.frames.saturating_mul(3)/4,clip.frames-1]};positions.sort_unstable();positions.dedup();
  let table=linear::compositor::bt709_table();
  let mut frames=Vec::new();let mut raw=Vec::new();for &f in &positions{
   r.check()?;engine.frame_bytes(clip.start_frame+f,false,&mut raw,&||r.check().is_err())?;
@@ -472,11 +475,11 @@ pub(crate) fn color_advise(j:&Path,rev:u64,digest:&str,id:&str,reference:Option<
  let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown color clip")?;
  if item.locked{return Err(err("Locked color clip"))}
  let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Analysis revision changed"))}
- let(frames,positions,sha,_)=color_samples(&p,&doc,id,r)?;
- let reference_stats=if let Some(id)=reference{let(f,_,_,_)=color_samples(&p,&doc,id,r)?;Some(linear::auto_color::diagnose(&f)?)}else{None};
+ let(mut frames,positions,sha,_)=color_samples(&p,&doc,id,r)?;normalized_samples(&p,&doc,id,&mut frames)?;
+ let reference_stats=if let Some(id)=reference{let(mut f,_,_,_)=color_samples(&p,&doc,id,r)?;normalized_samples(&p,&doc,id,&mut f)?;Some(linear::auto_color::diagnose(&f)?)}else{None};
  let advice=linear::auto_color::propose(&frames,reference_stats.as_ref(),strength,protect_hue)?;
  let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Analysis dependencies changed"))}
- Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"sample_frames_local":positions,"reference":reference,"reference_diagnosis":reference_stats,"advice":advice,"scope":"original isolated SDR source; five bounded sampled frames, static clip correction; not full temporal or semantic certification"}))
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"sample_frames_local":positions,"reference":reference,"reference_diagnosis":reference_stats,"advice":advice,"scope":"isolated SDR source with shared camera stage; five bounded sampled frames, static clip correction; not full temporal or semantic certification"}))
 }
 
 /// Isolated sample proof, not the composite or calibrated display.
@@ -493,7 +496,7 @@ pub(crate) fn creative_propose(j:&Path,rev:u64,digest:&str,id:&str,base:&linear:
  let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown clip")?;if item.locked{return Err(err("Locked clip"))}
  let(_,n)=span(item)?;recipe.validate()?;base.compile(n)?;
  let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Creative revision changed"))}
- let(samples,positions,sha,[w,h])=color_samples(&p,&doc,id,r)?;
+ let(mut samples,positions,sha,[w,h])=color_samples(&p,&doc,id,r)?;normalized_samples(&p,&doc,id,&mut samples)?;
  let proposal=linear::creative_color::propose(recipe,base,n,&positions,&samples,w,h)?;
  let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Creative dependencies changed"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"proposal":proposal,"sample_frames_local":positions,"scope":"isolated source clip graph samples, not whole composition"}))
@@ -582,6 +585,178 @@ pub(crate) fn spatial_import_track(j:&Path,rev:u64,digest:&str,id:&str,track:u64
  Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":source_sha256,"track_id":track,"selection":selection,"scope":"previous full temporal evidence gate, reviewed object identity; no neural accuracy claim"}))
 }
 
+#[derive(Clone,Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CalibrationPair{pub name:String,pub source:linear::color_calibration::Region,pub reference:linear::color_calibration::Region,pub validation:bool}
+fn color_frame_at(p:&Prepared,doc:&migration::Document,id:&str,local:u64,r:&Runner)->Result<(Vec<[f32;3]>,String,[usize;2],u64)>{
+ let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown color clip")?;
+ let(at,n)=span(item)?;if local>=n{return Err(err("Color measurement outside clip"))}
+ let(mut frames,_,sha,dims)=color_samples_at(p,doc,id,Some(at.checked_add(local).ok_or("Frame overflow")?),r)?;
+ Ok((frames.pop().ok_or("No color sample")?,sha,dims,n))
+}
+pub(crate) fn calibration_fit(j:&Path,rev:u64,digest:&str,id:&str,reference:&str,local:u64,reference_local:u64,pairs:&[CalibrationPair],r:&Runner)->Result<Value>{
+ if id==reference||pairs.len()>64{return Err(err("Select distinct calibration clips and up to 64 patch pairs"))}
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale calibration request"))}
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Calibration revision changed"))}
+ let(a,sha,[w,h],_)=color_frame_at(&p,&doc,id,local,r)?;let(b,reference_sha,[rw,rh],_)=color_frame_at(&p,&doc,reference,reference_local,r)?;
+ let mut patches=vec![];let mut measured=vec![];
+ // Disallow spatially overlapping patches, including training/holdout.
+ let overlap=|a:&linear::color_calibration::Region,b:&linear::color_calibration::Region|{let [x,y,X,Y]=a.bounds_ppm;let [u,v,U,V]=b.bounds_ppm;x<U&&u<X&&y<V&&v<Y};
+ for(i,pair)in pairs.iter().enumerate(){
+  if pairs[..i].iter().any(|q|overlap(&q.source,&pair.source)||overlap(&q.reference,&pair.reference)){return Err(err("Calibration regions overlap"))}
+  let x=linear::color_calibration::measure(&a,w,h,&pair.source)?;let y=linear::color_calibration::measure(&b,rw,rh,&pair.reference)?;
+  if x.near_clip_fraction>0.01||y.near_clip_fraction>0.01||x.spread_de76>5.||y.spread_de76>5.{return Err(err(format!("Patch {} contains clipping or nonuniform color",pair.name)))}
+  patches.push(linear::color_calibration::Patch{name:pair.name.clone(),measured:x.rgb,target:y.rgb,validation:pair.validation});measured.push(json!({"name":pair.name,"source":x,"reference":y}));
+ }
+ let fit=linear::color_calibration::fit(&patches)?;
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Calibration dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"reference":reference,"reference_sha256":reference_sha,"local":local,"reference_local":reference_local,"fit":fit,"patches":measured,"scope":"relative camera/shot matching in decoded SDR Rec.709 D65, not sensor characterization or spectrophotometry"}))
+}
+pub(crate) fn brand_measure(j:&Path,rev:u64,digest:&str,id:&str,local:u64,roi:&linear::color_calibration::Region,target_srgb:[u8;3],program:&linear::color_program::Program,r:&Runner)->Result<Value>{
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale brand request"))}
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Brand revision changed"))}
+ let(mut a,sha,[w,h],n)=color_frame_at(&p,&doc,id,local,r)?;normalized_samples(&p,&doc,id,std::slice::from_mut(&mut a))?;
+ let c=program.compile(n)?;if c.is_hdr(){return Err(err("Brand measurement currently requires SDR"))}let g=c.prepare(local);
+ let b:Vec<_>=a.iter().enumerate().map(|(i,&x)|g.apply(x,((i%w)as f32+0.5)/w as f32,((i/w)as f32+0.5)/h as f32)).collect();
+ let before=linear::color_calibration::measure(&a,w,h,roi)?;let after=linear::color_calibration::measure(&b,w,h,roi)?;
+ let target=linear::color_calibration::lab(target_srgb.map(|v|f64::from(linear::compositor::decode_srgb(v as f32/255.))));
+ let d0=linear::color_calibration::delta_e(before.lab,target);let d1=linear::color_calibration::delta_e(after.lab,target);
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Brand dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"local":local,"target_lab_d65":target,"before":before,"after":after,"delta_e00_before":d0,"delta_e00_after":d1,"scope":"regional mean camera-normalized source versus clip color graph including LUT, not full composite/export or physical product measurement"}))
+}
+
+/// Explicit HDR-only proposal. The full-resolution compositor processes
+/// Rec.2020 absolute light; only the displayed proof is downsampled.
+pub(crate) fn hdr_color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{
+ let commands::Action::Edit{ops}=&request.change else{return Err(err("Expected HDR grade edit"))};
+ let [op]=ops.as_slice()else{return Err(err("One HDR grade edit required"))};
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=request.expected_revision{return Err(err("Stale HDR grade request"))}
+ let proposed=commands::apply(&doc,ops)?;let receipt=commands::preview(j,request)?;
+ let cfg=linear::hdr_delivery::Settings::default();
+ let (p,style,scope)=match op{
+  commands::Edit::SetColorProgram{id,program,..}=>{
+   let p=prepare_mode(j,r,Some(&cfg))?;
+   let(index,item)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).enumerate().find(|(_,i)|i.id==*id).ok_or("Unknown HDR clip")?;
+   let(at,n)=span(item)?;if frame<at||frame>=at+n{return Err(err("Frame outside HDR clip"))}let compiled=program.compile(n)?;if !compiled.is_hdr(){return Err(err("HDR program required"))}
+   let mut style=p.style.clone();style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);(p,style,"current grade compared with proposal")
+  },
+  commands::Edit::SetSceneProgram{..}=>{
+   let next=super::timeline_color::scene(&proposed)?;let prior=super::timeline_color::scene(&doc)?;
+   // When interpretation changes, compare a neutral grade using the same admitted source contract.
+   let changed=prior.as_ref().map(|p|(&p.camera_sources,&p.raw_sources))!=next.as_ref().map(|p|(&p.camera_sources,&p.raw_sources));
+   let baseline=if changed{next.as_ref().map(|n|linear::scene_program::SceneProgram{camera_sources:n.camera_sources.clone(),raw_sources:n.raw_sources.clone(),..Default::default()})}else{prior};
+   let p=prepare_mode_scene(j,r,Some(&cfg),Some(baseline))?;if frame>=p.frames{return Err(err("Frame outside sequence"))}
+   let mut style=p.style.clone();style.scene_program=next;(p,style,if changed{"neutral grade with proposed camera interpretation compared with proposal"}else{"current scene grade compared with proposal"})
+  },
+  _=>return Err(err("Unsupported HDR grade edit"))
+ };
+ if p.status.revision!=status.revision||p.status.document_sha256!=status.document_sha256{return Err(err("HDR preview revision changed"))}
+ style.validate()?;linear::hdr_pipeline::check_style(&cfg,&style)?;
+ let tmp=Temp::new(&env::temp_dir())?;let a=tmp.0.join("before.ppm");let b=tmp.0.join("after.ppm");
+ fn render(p:&Prepared,style:&Style,cfg:&linear::hdr_delivery::Settings,frame:u64,path:&Path,r:&Runner)->Result<String>{
+  let mut e=linear::Engine::new_hdr_monitor(&p.timeline,style,linear::budget_default(),cfg)?;
+  let(w,h)=(e.width as usize,e.height as usize);let mut bytes=vec![];e.frame_bytes(frame,true,&mut bytes,&||r.check().is_err())?;
+  if bytes.len()!=w*h*3{return Err(err("Unexpected HDR proof geometry"))}
+  let scale=(480./w.max(h)as f64).min(1.);let (dw,dh)=((w as f64*scale).round().max(1.)as usize,(h as f64*scale).round().max(1.)as usize);
+  let mut ppm=format!("P6\n{dw} {dh}\n255\n").into_bytes();for y in 0..dh{for x in 0..dw{let k=((y*h/dh)*w+x*w/dw)*3;ppm.extend_from_slice(&bytes[k..k+3])}}fs::write(path,ppm)?;
+  bytes.clear();e.hdr_pq10(frame,&mut bytes,&||r.check().is_err())?;if bytes.len()!=w*h*4{return Err(err("Unexpected PQ10 proof geometry"))}
+  e.verify_sources()?;Ok(format!("{:x}",Sha256::digest(&bytes)))
+ }
+ let pq_before=render(&p,&p.style,&cfg,frame,&a,r)?;let pq_after=render(&p,&style,&cfg,frame,&b,r)?;
+ let now=commands::status(j)?;if now.revision!=status.revision||now.document_sha256!=status.document_sha256||fingerprint(&p.original)?!=p.input_hash{return Err(err("HDR proof dependencies changed"))}
+ fn hex(p:&Path)->Result<String>{use std::fmt::Write;let mut s=String::new();for b in fs::read(p)?{write!(&mut s,"{b:02x}")?}Ok(s)}
+ Ok(json!({"revision":status.revision,"document_sha256":status.document_sha256,"proposed_document_sha256":receipt.document_sha256,"frame":frame,"before_ppm_hex":hex(&a)?,"after_ppm_hex":hex(&b)?,"before":timeline_scopes::summarize_visual(&a)?,"after":timeline_scopes::summarize_visual(&b)?,"pq10_before_sha256":pq_before,"pq10_after_sha256":pq_after,"comparison":scope,"settings":cfg,"scope":"absolute linear Rec.2020 HDR processing and PQ10 hashes; downsampled SDR tone-mapped viewing proof, scopes on SDR proof only; no physical HDR calibration"}))
+}
+
+/// Optional locally installed, explicitly configured provider adapter.
+/// RPC never supplies a command, executable path, model path or shell text.
+pub(crate) fn semantic_select(j:&Path,rev:u64,digest:&str,id:&str,local:u64,class:&str,point:[u32;2],hold:bool,invert:bool,r:&Runner)->Result<Value>{
+ if !matches!(class,"person"|"face"|"hair"|"garment"|"product"|"sky"|"background")||point.iter().any(|v|*v>1000000){return Err(err("Invalid semantic request"))}
+ let configured=env::var_os("EDIT_SEMANTIC_PROVIDER_EXE").ok_or("Configure a trusted local EDIT_SEMANTIC_PROVIDER_EXE adapter first")?;
+ let exe=PathBuf::from(configured);if !exe.is_absolute()||!exe.is_file(){return Err(err("Semantic adapter must be an absolute local executable"))}
+ let exe=fs::canonicalize(exe)?;
+ let tmp=Temp::new(&env::temp_dir())?;let input=tmp.0.join("source.ppm");let report=tmp.0.join("report.json");
+ let evidence=mask_source_proof(j,id,local,&input,r)?;if evidence["revision"]!=rev||evidence["document_sha256"]!=digest{return Err(err("Stale semantic request"))}
+ let mut cmd=std::process::Command::new(exe);cmd.current_dir(&tmp.0).arg("--input").arg(&input).arg("--output").arg(&report).arg("--class").arg(class).arg("--point-x-ppm").arg(point[0].to_string()).arg("--point-y-ppm").arg(point[1].to_string()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+ #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
+ let mut child=cmd.spawn()?;let start=std::time::Instant::now();let status=loop{
+  if let Some(s)=child.try_wait()?{break s}
+  if r.check().is_err()||start.elapsed()>std::time::Duration::from_secs(60)||fs::metadata(&report).is_ok_and(|m|m.len()>65536){let _=child.kill();let _=child.wait();return Err(err("Semantic provider cancelled, timed out or exceeded report budget"))}
+  std::thread::sleep(std::time::Duration::from_millis(25));
+ };
+ if !status.success()||!report.is_file()||fs::metadata(&report)?.len()>65536{return Err(err("Semantic adapter did not produce a bounded report"))}
+ let v:Value=serde_json::from_slice(&fs::read(&report)?)?;
+ // Existing source-bound gate redecodes the exact proof. Result is reviewed
+ // before using the color-only selection; no automatic commit.
+ let mut result=spatial_import(j,rev,digest,id,local,v,hold,invert,r)?;
+ result["requested_class"]=json!(class);result["scope"]=json!("configured local provider candidate; requested class is not a certified semantic classification; review mask before applying");
+ Ok(result)
+}
+
+pub(crate) fn regional_match(j:&Path,rev:u64,digest:&str,id:&str,local:u64,roi:&linear::color_calibration::Region,reference:&str,reference_local:u64,reference_roi:Option<&linear::color_calibration::Region>,target_srgb:Option<[u8;3]>,program:&linear::color_program::Program,r:&Runner)->Result<Value>{
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale regional match"))}
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Regional match revision changed"))}
+ let(mut a,sha,[w,h],n)=color_frame_at(&p,&doc,id,local,r)?;normalized_samples(&p,&doc,id,std::slice::from_mut(&mut a))?;
+ let target=if let Some(rgb)=target_srgb{if reference_roi.is_some(){return Err(err("Choose one regional target"))}rgb.map(|v|f64::from(linear::compositor::decode_srgb(v as f32/255.)))}else{let(mut b,_,[rw,rh],_)=color_frame_at(&p,&doc,reference,reference_local,r)?;normalized_samples(&p,&doc,reference,std::slice::from_mut(&mut b))?;linear::color_calibration::measure(&b,rw,rh,reference_roi.ok_or("Missing reference region")?)?.rgb};
+ let proposal=linear::color_calibration::match_region(program,n,local,&a,w,h,roi,target)?;
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Regional match dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"local":local,"proposal":proposal,"scope":"single source-frame soft rectangular selection, actual graph evaluated, not full-clip tracking"}))
+}
+
+/// Apply the same pre-clip shared camera stage used by the compositor.
+fn normalized_samples(p:&Prepared,doc:&migration::Document,id:&str,frames:&mut [Vec<[f32;3]>])->Result<()>{
+ let (index,_)=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).enumerate().find(|(_,i)|i.id==id).ok_or("Unknown clip")?;
+ if let Some(group)=p.style.clip_groups.get(&(index as u64+1)){let layers=p.style.groups.get(group).ok_or("Missing camera group")?;let active=linear::looks::active(layers,0);for f in frames{for x in f{*x=linear::looks::apply_stack(*x,&active,0.5,0.5)}}}Ok(())
+}
+pub(crate) fn color_intelligence(j:&Path,rev:u64,digest:&str,id:&str,reference:Option<&str>,base:&linear::color_program::Program,recipe:Option<&linear::creative_color::Recipe>,window:Option<(u64,u32)>,strength:u32,r:&Runner)->Result<Value>{
+ let(doc,_,status)=commands::render_snapshot(j)?;if status.revision!=rev||status.document_sha256!=digest{return Err(err("Stale color intelligence request"))}
+ let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Unknown clip")?;
+ if item.locked||reference==Some(id)||recipe.is_some()==window.is_some(){return Err(err("Choose unlocked clip and exactly one intelligence mode"))}
+ let(_,n)=span(item)?;let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest{return Err(err("Intelligence revision changed"))}
+ let(mut samples,pos,sha,[w,h])=color_samples_window(&p,&doc,id,None,window,r)?;normalized_samples(&p,&doc,id,&mut samples)?;
+ let proposal=if let Some(recipe)=recipe{
+  let ref_stats=if let Some(id)=reference{let(mut f,_,_,_)=color_samples(&p,&doc,id,r)?;normalized_samples(&p,&doc,id,&mut f)?;Some(linear::auto_color::diagnose(&f)?)}else{None};
+  serde_json::to_value(linear::color_intelligence::workflow(base,n,&pos,&samples,w,h,ref_stats.as_ref(),recipe,strength)?)?
+ }else{serde_json::to_value(linear::color_intelligence::temporal(base,n,&pos,&samples,w,h,strength)?)?};
+ let end=commands::status(j)?;if end.revision!=rev||end.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Color intelligence dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"positions":pos,"proposal":proposal,"scope":"bounded isolated source samples with shared camera stage and actual clip graph; not full composition or physical calibration"}))
+}
+
+/// Optional sampled audit of a specific delivered SDR file. Compare area
+/// means against the full-resolution committed render. No pass threshold is
+/// invented for lossy codecs, chroma subsampling or arbitrary client targets.
+pub fn audit_color_delivery(j:&Path,path:&Path,rev:u64,digest:&str,sha:&str,r:&Runner)->Result<Value>{
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest||hash(path)?!=sha{return Err(err("Stale delivery audit identity"))}
+ let(w,h)=(p.timeline.profile.width as usize,p.timeline.profile.height as usize);
+ if w<16||h<9||w*h>1920*1080||p.frames>300{return Err(err("Sampled audit currently limited to 1080p and 300 timeline frames"))}
+ let info=verify(r,path,p.frames,w as u32,h as u32)?;let v=stream(&info,"video")?;
+ if v["color_primaries"]!="bt709"||v["color_transfer"]!="bt709"||v["color_space"]!="bt709"||v["color_range"]!="tv"{return Err(err("SDR delivery tags differ from Rec.709 limited"))}
+ let mut frames=vec![0,p.frames/2,p.frames-1];frames.sort_unstable();frames.dedup();
+ let mut engine=linear::Engine::new_tiled(&p.timeline,&p.style,None,linear::budget_default(),p.original.assume_sdr)?;
+ let table=linear::compositor::bt709_table();let mut raw=vec![];let mut rows=vec![];
+ for f in frames{
+  r.check()?;engine.frame_bytes(f,false,&mut raw,&||r.check().is_err())?;if raw.len()!=w*h*6{return Err(err("Reference RGB48 geometry"))}
+  // Decode at source resolution first: both paths use identical area bins.
+  let filter=format!("select=eq(n\\,{f}),scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgb48le");
+  let (decoded,_)=r.ff(vec!["-i".into(),strpath(path)?,"-an".into(),"-vf".into(),filter,"-frames:v".into(),"1".into(),"-f".into(),"rawvideo".into(),"-pix_fmt".into(),"rgb48le".into(),"pipe:1".into()],None,false)?;
+  if decoded.len()!=raw.len(){return Err(err("Decoded delivery geometry"))}
+  let mut errors=vec![];let(mut all,mut sum2)=(0f64,0f64);
+  for by in 0..9{for bx in 0..16{let mut a=[0f64;3];let mut b=[0f64;3];let mut n=0f64;
+   for y in by*h/9..(by+1)*h/9{for x in bx*w/16..(bx+1)*w/16{let i=(y*w+x)*6;n+=1.;for k in 0..3{let k2=i+k*2;let v=table[u16::from_le_bytes([raw[k2],raw[k2+1]])as usize]as f64;let z=table[u16::from_le_bytes([decoded[k2],decoded[k2+1]])as usize]as f64;a[k]+=v;b[k]+=z;sum2+=(v-z).powi(2);all+=1.;}}}
+   errors.push(linear::color_calibration::delta_e(linear::color_calibration::lab(a.map(|v|v/n)),linear::color_calibration::lab(b.map(|v|v/n))));
+  }}errors.sort_by(f64::total_cmp);rows.push(json!({"frame":f,"cells":errors.len(),"mean_de00":errors.iter().sum::<f64>()/errors.len()as f64,"p95_de00":errors[(errors.len()-1)*95/100],"max_de00":errors.last(),"linear_rgb_rmse":(sum2/all).sqrt()}));
+ }
+ engine.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest||hash(path)?!=sha||fingerprint(&p.original)?!=p.input_hash{return Err(err("Audit dependencies changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"delivery_sha256":sha,"signal":"Rec.709 limited","frames":rows,"scope":"decoded lossy file vs full-resolution committed compositor, 16x9 regional means; no physical display or universal acceptance threshold"}))
+}
+
+pub(crate) fn spatial_propagate(j:&Path,rev:u64,digest:&str,id:&str,local:u64,count:u32,seed_sha256:&str,mask:&linear::raster_mask::RasterMask,invert:bool,r:&Runner)->Result<Value>{
+ let(sha,w,h,rgb,opens)=spatial_window(j,rev,digest,id,local,count,r)?;
+ if spatial_hash(&rgb[0])!=seed_sha256{return Err(err("Reviewed seed source changed"))}
+ let proposal=linear::spatial_color::propagate_reviewed(&rgb,w,h,local,mask,invert)?;
+ let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest{return Err(err("Tracking revision changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"id":id,"source_sha256":sha,"seed_sha256":seed_sha256,"frame_local":local,"proposal":proposal,"decoder_opens":opens,"scope":"explicit reviewed alpha seed, bounded native geometric propagation; semantic identity not inferred"}))
+}
 pub fn color_preview(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,false)}
 pub(crate) fn color_preview_visual(j:&Path,request:&commands::Request,frame:u64,r:&Runner)->Result<Value>{color_preview_inner(j,request,frame,r,true)}
 fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,images:bool)->Result<Value>{
@@ -600,11 +775,14 @@ fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,im
    let(at,n)=span(item)?;inside|=frame>=at&&frame<at+n;if !seen.insert(id){return Err(err("Duplicate grade target"))}
    let compiled=program.compile(n)?;if compiled.is_hdr(){return Err(err("HDR grade requires explicit HDR composition command"))}style.layers.entry(index as u64+1).or_default().color_program=Some(compiled);
   },
+  commands::Edit::SetSceneProgram{..}=>{inside=frame<p.frames;style.scene_program=super::timeline_color::scene(&proposed)?;},
   commands::Edit::SetTimelineColor{adjustment}=>{
    inside=frame>=adjustment.start&&frame<adjustment.end;
    let n=super::timeline_color::layers(&doc)?.len();let keep=style.color_layers.len().checked_sub(n).ok_or("Color stack mismatch")?;
    style.color_layers.truncate(keep);style.color_layers.extend(super::timeline_color::layers(&proposed)?);
   },
+  commands::Edit::SetCameraGroup{..}|commands::Edit::RemoveCameraGroup{..}=>{inside=frame<p.frames;super::timeline_color::apply_cameras(&proposed,&mut style)?;},
+  commands::Edit::SetFilmFinish{finish}=>{inside=frame<p.frames;finish.apply(&mut style)?;},
   _=>return Err(err("Expected clip or sequence color edit"))
  }}
  if !inside{return Err(err("Choose frame inside a proposed color interval"))}style.validate()?;
@@ -676,4 +854,83 @@ pub fn chromium_delivery(journal:&Path,q:&chromium_layers::Request,exe:&Path,cfg
  r.check()?;let sha=hash(&finalp)?;
  let report=json!({"schema":1,"target":target,"revision":q.revision,"document_sha256":q.document_sha256,"scene_sha256":key(q)?,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"width":q.width,"height":q.height,"codec":"hevc","pixel_format":"yuv420p10le","primaries":prim,"transfer":tr,"matrix":mat,"range":"tv","static_mastering_metadata":"not asserted","hdr_settings":cfg,"hlg_reference_peak_nits":if target==linear::hdr_pipeline::DeliveryTarget::Hlg{Some(1000)}else{None},"linear_sequence_sha256":format!("{:x}",linear_hash.finalize()),"encoder_rgb48_sha256":format!("{:x}",raw_hash.finalize()),"first_rgb48_sha256":first_rgb_sha,"max_pre_mapping_channel_nits":max_channel*10000.,"master_pcm_sha256":pcm_sha,"sha256":sha,"native_decoder_opens":engine.opens,"graphics":windows.receipt(),"render_encode_ms":encode_ms,"total_ms":timer.elapsed().as_millis(),"audio":audio,"delivery_scope":"mixed HDR working space to selected transfer, HEVC 10-bit; not certified HDR10 mastering metadata or physical monitor"});
  fs::hard_link(finalp,out)?;Ok(report)
+}
+
+/// Bounded pre-grade linear sample and histogram from the same CPU compositor.
+pub(crate) fn scene_inspect(j:&Path,rev:u64,digest:&str,frame:u64,u:f64,v:f64,r:&Runner)->Result<Value>{
+ if !(0.0..=1.).contains(&u)||!(0.0..=1.).contains(&v){return Err(err("Invalid scene sample coordinate"))}
+ let p=prepare(j,r)?;if p.status.revision!=rev||p.status.document_sha256!=digest||frame>=p.frames{return Err(err("Stale scene sample"))}
+ let mut style=p.style.clone();style.scene_program=Some(Default::default());style.motion=Default::default();style.validate()?;
+ let mut e=linear::Engine::new(&p.timeline,&style,Some(480),linear::budget_default(),p.original.assume_sdr)?;
+ let c=e.frame(frame,&||false)?;let x=((u*c.w as f64) as usize).min(c.w-1);let y=((v*c.h as f64) as usize).min(c.h-1);
+ let sample=c.linear_pixels()[y*c.w+x].straight();let mut hist=vec![vec![0u64;256];3];let mut under=[0u64;3];let mut over=[0u64;3];
+ for px in c.linear_pixels(){let rgb=px.straight();for i in 0..3{if rgb[i]<0.{under[i]+=1}else if rgb[i]>1.{over[i]+=1}else{hist[i][(rgb[i]*255.).round() as usize]+=1}}}
+ let mut raw=format!("P6\\n{} {}\\n255\\n",c.w,c.h).replace("\\n","\n").into_bytes();let mut rgb=Vec::new();c.rgb8_display(&mut rgb);raw.extend(rgb);let mut hex=String::with_capacity(raw.len()*2);use std::fmt::Write;for b in raw{write!(&mut hex,"{b:02x}")?;}
+ e.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest{return Err(err("Scene sample revision changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"frame":frame,"rgb":sample,"histogram":hist,"under":under,"over":over,"ppm_hex":hex,"scope":"bounded pre-grade relative Rec709 CPU preview; no motion overlay"}))
+}
+
+/// Native verified original sample collection for user-declared constraints.
+/// No project mutation; all candidates require a separate revision-bound proof.
+pub(crate) fn scene_constraints(j:&Path,rev:u64,digest:&str,program:linear::scene_program::SceneProgram,goal:linear::color_constraints::Goal,train:Vec<u64>,holdout:Vec<u64>,hdr:bool,fixed_camera:bool,r:&Runner)->Result<Value>{
+ use linear::color_constraints::{Sample,Request,Limits,Weights};
+ if !(1..=4).contains(&train.len())||!(1..=4).contains(&holdout.len())||train.windows(2).any(|v|v[0]>=v[1])||holdout.windows(2).any(|v|v[0]>=v[1])||train.iter().any(|v|holdout.contains(v)){return Err(err("Disjoint ordered video frames required"))}
+ let cfg=linear::hdr_delivery::Settings::default();let baseline=linear::scene_program::SceneProgram{camera_sources:program.camera_sources.clone(),raw_sources:program.raw_sources.clone(),..Default::default()};
+ let p=prepare_mode_scene(j,r,hdr.then_some(&cfg),Some(Some(baseline)))?;
+ if p.status.revision!=rev||p.status.document_sha256!=digest||train.iter().chain(&holdout).any(|f|*f>=p.frames){return Err(err("Stale constraint request or frame outside sequence"))}
+ let mut style=p.style.clone();style.motion=Default::default();style.render.provider=linear::tiles::Provider::Cpu;style.validate()?;
+ let gamut=if hdr{linear::scene_program::working_hdr_gamut()}else{linear::scene_program::working_sdr_gamut()};
+ let mut engine=if hdr{linear::Engine::new_hdr_monitor(&p.timeline,&style,linear::budget_default(),&cfg)?}else{linear::Engine::new(&p.timeline,&style,Some(192),linear::budget_default(),p.original.assume_sdr)?};
+ let transform=linear::hdr_pipeline::BrowserTransform::new(cfg.white_nits)?;
+ let mut collect=|frames:&[u64]|->Result<Vec<Sample>>{let mut samples=vec![];for &frame in frames{r.check()?;
+  let (w,h)=(engine.width as usize,engine.height as usize);let mut raw=vec![];
+  if hdr{engine.hdr_linear_bands(frame,&[],&transform,&mut raw,&||r.check().is_err())?;if raw.len()!=w*h*12{return Err(err("Unexpected HDR sample geometry"))}}
+  let c=if hdr{None}else{Some(engine.frame(frame,&||r.check().is_err())?)};
+  for y in 0..16{for x in 0..16{let uv=[(x as f32+0.5)/16.,(y as f32+0.5)/16.];let i=((uv[1]*h as f32)as usize).min(h-1)*w+((uv[0]*w as f32)as usize).min(w-1);
+   let rgb=if let Some(c)=c{c.linear_pixels()[i].straight()}else{std::array::from_fn(|k|f32::from_le_bytes(raw[i*12+k*4..i*12+k*4+4].try_into().unwrap())/(cfg.white_nits/10000.)as f32)};
+   samples.push(Sample{frame,uv,rgb,target:None,protect:false,track:fixed_camera.then_some((y*16+x)as u32)});
+  }}
+ }Ok(samples)};
+ let train=goal.label(&program,gamut,collect(&train)?)?;let holdout=goal.label(&program,gamut,collect(&holdout)?)?;
+ let request=Request{goal:Some(goal.clone()),base:program,gamut,train,holdout,limits:Limits{protected_max:0.005,output_low:0.,output_high:if hdr{(cfg.peak_nits/cfg.white_nits)as f32}else{1.},new_clip_max:0,min_improvement:0.0001,temporal_max:0.02},weights:Weights{objective:1.,color:4.,clipping:10.,temporal:1.,complexity:0.0001},require_protection:goal.protected_region.is_some()||goal.protected_color.is_some()||goal.protect_highlights||goal.region.is_some()};
+ let mut proposal=linear::color_constraints::solve(&request)?;
+ let recipe=linear::color_constraints::neutral_c6_recipe();let c6=linear::color_constraints::actual_c6(&request,&mut proposal,&recipe).unwrap_or(false);
+ engine.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest||fingerprint(&p.original)?!=p.input_hash{return Err(err("Constraint evidence changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"proposal":proposal,"c6_executed":c6,"fixed_camera_temporal":fixed_camera,"scope":"disjoint native video frames, 16x16 grid, declared region/color; fixed screen coordinates only if selected; no physical measurement or dense tracking"}))
+}
+
+/// Interactive preview is intentionally advisory, with verified source on
+/// cache fill and full source verification on authoritative proof/commit.
+pub(crate) fn scene_interactive(j:&Path,rev:u64,digest:&str,frame:u64,side:u32,program:linear::scene_program::SceneProgram,gpu:bool,cache:&mut linear::interactive_color::Cache,r:&Runner)->Result<Vec<u8>>{
+ let start=std::time::Instant::now();if ![192,384,768].contains(&side)||!program.camera_sources.is_empty()||!program.raw_sources.is_empty(){return Err(err("Interactive SDR preview only; use native HDR proof for camera sources"))}
+ let status=commands::status(j)?;if status.revision!=rev||status.document_sha256!=digest{cache.clear();return Err(err("Interactive preview stale"))}
+ let k=linear::interactive_color::Key{revision:rev,document:digest.into(),frame,side,source_contract:"verified on fill; authoritative proof revalidates sources; pre-motion SDR".into()};
+ let hit=cache.matches(&k);if !hit{
+  let p=prepare_mode_scene(j,r,None,Some(Some(Default::default())))?;if p.status.revision!=rev||p.status.document_sha256!=digest||frame>=p.frames{return Err(err("Interactive frame outside verified revision"))}
+  let mut style=p.style.clone();style.motion=Default::default();style.render.provider=linear::tiles::Provider::Cpu;style.validate()?;
+  let mut engine=linear::Engine::new(&p.timeline,&style,Some(side),linear::budget_default(),p.original.assume_sdr)?;
+  let c=engine.frame(frame,&||r.check().is_err())?;let mut canvas=linear::compositor::Canvas::new(c.w,c.h)?;canvas.copy_linear_from(c)?;engine.verify_sources()?;cache.install(k.clone(),canvas)?;
+ }
+ let source_us=start.elapsed().as_micros()as u64;let result=cache.render(&k,&program,gpu)?;
+ let status=commands::status(j)?;if status.revision!=rev||status.document_sha256!=digest{cache.clear();return Err(err("Interactive preview changed revision"))}
+ let meta=serde_json::to_vec(&json!({"revision":rev,"document_sha256":digest,"frame":frame,"source_cache_hit":hit,"source_us":source_us,"total_us":start.elapsed().as_micros()as u64,"preview":result,"scope":"advisory cached SDR pre-motion; not export or HDR; reverify media in final proof"}))?;
+ let n=result.width.checked_mul(result.height).and_then(|v|v.checked_mul(3)).ok_or("Interactive geometry overflow")?;if result.before.len()!=n||result.after.len()!=n||meta.len()>65536{return Err(err("Interactive response geometry"))}
+ let mut out=Vec::with_capacity(8+meta.len()+n*2);out.extend(b"SCV1");out.extend((meta.len()as u32).to_le_bytes());out.extend(meta);out.extend(result.before);out.extend(result.after);Ok(out)
+}
+
+/// Reuse existing forward/backward consensus in composed video coordinates.
+/// Abort on ambiguity or scene cuts; do not extrapolate protection.
+pub(crate) fn scene_track(j:&Path,rev:u64,digest:&str,start:u64,end:u64,seed:[f32;2],r:&Runner)->Result<Value>{
+ if end<start||end-start>60||seed.iter().any(|v|!(0.0..=1.).contains(v)){return Err(err("Track window or seed invalid"))}
+ let p=prepare_mode_scene(j,r,None,Some(Some(Default::default())))?;if p.status.revision!=rev||p.status.document_sha256!=digest||end>=p.frames{return Err(err("Stale track request"))}
+ let mut style=p.style.clone();style.motion=Default::default();style.render.provider=linear::tiles::Provider::Cpu;style.validate()?;
+ let mut e=linear::Engine::new(&p.timeline,&style,Some(192),linear::budget_default(),p.original.assume_sdr)?;
+ let mut prev=vec![];let mut keys=vec![];let mut hits=vec![];let(mut x,mut y)=(0,0);let mut stopped=None;
+ for frame in start..=end{r.check()?;let c=e.frame(frame,&||r.check().is_err())?;let(w,h)=(c.w,c.h);if w<24||h<24{return Err(err("Track preview too small"))}let mut rgb=vec![];c.rgb8_display(&mut rgb);let gray=rgb.chunks_exact(3).map(|p|((p[0]as u32*54+p[1]as u32*183+p[2]as u32*19)/256)as u8).collect::<Vec<_>>();
+  if prev.is_empty(){x=(seed[0]*w as f32)as usize;y=(seed[1]*h as f32)as usize;if x<5||y<5||x>=w-5||y>=h-5{return Err(err("Track seed too close to boundary"))}}
+  else{let hit=linear::tracking::consensus(&prev,&gray,w,h,x,y,4,12)?;hits.push(json!({"frame":frame,"score":hit.score,"margin":hit.margin,"accepted":hit.accepted}));if !hit.accepted{stopped=Some(frame);break}(x,y)=(hit.x,hit.y);}
+  keys.push(json!({"frame":frame,"center":[(x as f32+0.5)/w as f32,(y as f32+0.5)/h as f32]}));prev=gray;
+ }
+ e.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest{return Err(err("Track evidence changed"))}
+ Ok(json!({"revision":rev,"document_sha256":digest,"keys":keys,"hits":hits,"complete":stopped.is_none(),"stopped_at":stopped,"scope":"composed SDR translation; no correction outside verified key interval"}))
 }

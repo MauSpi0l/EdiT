@@ -1,0 +1,32 @@
+{
+  "schema": "ce2-real-media-acquisition-v1",
+  "status": "NOT_ACQUIRED",
+  "policy": "Do not redistribute media without permission. Record actual clip hash, frame range, color tags, camera exposure, license and independent holdout split before running.",
+  "sources": [
+    {
+      "category": "log_and_exposure",
+      "provider": "ARRI",
+      "url": "https://www.arri.com/en/learn/camera-systems/camera-sample-footage-reference-image",
+      "selection": "ALEXA 35 LogC4 original and reference image; additional LogC3 clip",
+      "status": "candidate_source_not_downloaded"
+    },
+    {
+      "category": "skin_mixed_light_multicamera",
+      "provider": "Blackmagic Design",
+      "url": "https://www.blackmagicdesign.com/products/davinciresolve/training",
+      "selection": "Colorist and multicamera lesson files, select actual clips after review",
+      "status": "candidate_source_not_downloaded"
+    },
+    {
+      "category": "chart_and_saturated_product",
+      "provider": "local controlled capture",
+      "selection": "calibrated measured chart, product and real skin under daylight/tungsten; bracket exposure and record illuminant, use synchronized cameras",
+      "status": "capture_required"
+    }
+  ],
+  "splits": {
+    "development": "different scenes/cameras or recording sessions",
+    "holdout": "whole shots from separate sessions; frozen before optimization",
+    "no_overlap": true
+  }
+}

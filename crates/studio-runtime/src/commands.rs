@@ -5,6 +5,8 @@ use douno_core::project_v2::{Role, Source, Track};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, io::Write, path::{Path, PathBuf}};
 
+mod splice;
+pub use splice::Splice;
 const MAX_EVENTS: usize = 256;
 const MAX_OPS: usize = 64;
 const MAX_DOCUMENT: u64 = 2 * 1024 * 1024;
@@ -15,6 +17,7 @@ const MAX_REQUEST: u64 = 64 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    Splice { plan: Splice },
     SetSequenceRate { num:u32, den:u32, #[serde(default)] floor_boundaries:bool },
     RegisterMedia { media: super::media_ingestion::Record },
     InsertAudio { id:String, asset:String, track:String, start_frame:i64, frames:i64, source_start:i64 },
@@ -27,6 +30,10 @@ pub enum Edit {
     RemoveMedia { id: String },
     SetProjectivePlacement { id:String, source_sha256:String, source_start:i64, reference_id:String, reference_sha256:String, reference_start:i64, track_id:u64, evidence_sha256:String, quad:douno_linear_render::projective_placement::TemporalQuad },
     SetTemporalMask { id:String, source_sha256:String, source_start:i64, track_id:u64, association:String, evidence_sha256:String, mask:douno_linear_render::raster_mask::TemporalMask },
+    SetCameraGroup { group:super::timeline_color::CameraGroup },
+    RemoveCameraGroup { id:String },
+    SetFilmFinish { finish:super::timeline_color::FilmFinish },
+    SetSceneProgram { program:Option<serde_json::Value> },
     SetTimelineColor { adjustment:super::timeline_color::Adjustment },
     RemoveTimelineColor { id:String },
     SetColorProgram { id:String, source_sha256:String, program:douno_linear_render::color_program::Program },
@@ -106,7 +113,7 @@ fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
 pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::Document> {
     if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
     if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetRotoMask{..}|Edit::SetRasterMask{..}|Edit::SetContourMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
-    if ops.len()!=1 && ops.iter().any(|op|matches!(op,Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
+    if ops.len()!=1 && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Splice{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.sequence.validate()?;
     let mut d = document.clone();
     for op in ops {mutate(&mut d,op)?;}
@@ -114,7 +121,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     // Reject any move that changes exact source-sample duration at fractional rates.
     // A future resampling/retime command must handle that explicitly.
     d.sequence.validate()?;
-    super::timeline_color::read(&d)?;
+    super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
     for fx in d.effects.values().filter(|e|e.domain=="projective_placement_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;projective_binding(&d,&op)?;}
     if &d == document { return Err(err("No change")); }
     Ok(d)
@@ -138,7 +145,8 @@ pub(crate) fn projective_binding(d:&migration::Document,op:&Edit)->Result<()>{
 }
 fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
     match op {
-            Edit::SetSequenceRate{num,den,floor_boundaries}=>{if !super::timeline_color::read(d)?.is_empty(){return Err(err("Remove timeline color intervals before changing sequence rate"))}super::timebase::change(d,*num,*den,*floor_boundaries)?;},
+            Edit::SetSequenceRate{num,den,floor_boundaries}=>{if super::timeline_color::scene(d)?.is_some()||!super::timeline_color::read(d)?.is_empty(){return Err(err("Remove timeline color intervals before changing sequence rate"))}super::timebase::change(d,*num,*den,*floor_boundaries)?;},
+            Edit::Splice{plan}=>splice::apply_splice(d,plan)?,
             Edit::RegisterMedia{media}=>super::media_ingestion::register(d,media)?,
             Edit::InsertAudio{id,asset,track,start_frame,frames,source_start}=>super::media_ingestion::insert_audio(d,id,asset,track,*start_frame,*frames,*source_start)?,
             Edit::RemoveAudio{id}=>super::media_ingestion::remove_audio(d,id)?,
@@ -151,6 +159,10 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256)||item.source_range.start.ticks!=*source_start||*track_id==0||douno_linear_render::tracking_adaptive_masks::association_profile(association).is_none()||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|v|v.is_ascii_hexdigit())||!mask.valid()||mask.frames.len() as i64!=item.timeline.end_exclusive.ticks-item.timeline.start.ticks{return Err(err("Invalid temporal mask, source range or evidence"))}
                 let fx=format!("roto:{id}");if item.effects.iter().any(|x|x!=&fx&&x!=&format!("motion:{id}")&&x!=&format!("color:{id}")){return Err(err("Unsupported existing effects"))}let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"temporal_mask_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}
             }
+            Edit::SetCameraGroup{group}=>super::timeline_color::set_camera(d,group)?,
+            Edit::RemoveCameraGroup{id}=>super::timeline_color::remove_camera(d,id)?,
+            Edit::SetFilmFinish{finish}=>super::timeline_color::set_film(d,finish)?,
+            Edit::SetSceneProgram{program}=>super::timeline_color::set_scene(d,program.as_ref())?,
             Edit::SetTimelineColor{adjustment}=>super::timeline_color::set(d,adjustment)?,
             Edit::RemoveTimelineColor{id}=>super::timeline_color::remove(d,id)?,
             Edit::SetColorProgram{id,source_sha256,program}=>{
@@ -273,7 +285,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 let (t,i) = locate(d,id)?;
                 let ids = related(d,id)?;
                 let original = &d.sequence.tracks[t].items[i];
-                if !original.effects.is_empty(){return Err(err("Trim of clip-local effects needs an explicit timing adapter"))}
+                super::editorial::static_steps(d,original,id)?;
                 if *start_frame < 0 || *end_frame <= *start_frame || *end_frame > d.sequence.frames {
                     return Err(err("Invalid trim interval"));
                 }
@@ -325,18 +337,20 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 let group=format!("split:{new_id}");
                 if d.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.linked_group.as_deref()==Some(group.as_str())){return Err(err("Split group already exists"))}
                 let clock=super::timebase::Clock::new(d.sequence.profile.fps)?;let length:i64=clock.span(old.timeline.start.ticks.try_into()?,(*at_frame).try_into()?)?.try_into()?;let cut=old.source_range.start.ticks.checked_add(length).ok_or("Split overflow")?;
+                let steps=super::editorial::static_steps(d,&old,new_id)?;
                 let mut reown=Vec::new();
                 for t in &mut d.sequence.tracks {
                     let mut added=Vec::new();
                     for item in &mut t.items {
                         if !ids.contains(&item.id){continue}
-                        if item.locked||!item.effects.is_empty(){return Err(err("Split of locked or effect-bearing group is unsupported"))}
+                        if item.locked||(item.id!=*id&&!item.effects.is_empty()){return Err(err("Grupo bloqueado o con efectos vinculados incompatibles"))}
                         if let Source::Composition(c)=&item.source {
                             if item.timeline.start.ticks<*at_frame && item.timeline.end_exclusive.ticks>*at_frame{return Err(err("Split would cut an owned graphic"))}
                             if item.timeline.start.ticks>=*at_frame{reown.push(c.clone());}
                             continue
                         }
                         let mut right=item.clone();
+                        right.effects.clear();
                         right.id=if t.role==Role::Video{new_id.clone()}else{format!("a:{new_id}")};
                         right.timeline.start.ticks=*at_frame;right.source_range.start.ticks=cut;
                         if right.linked_group.is_some(){right.linked_group=Some(group.clone());}
@@ -346,6 +360,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                     t.items.extend(added);
                 }
                 for c in reown {d.sequence.compositions.get_mut(&c).ok_or("Missing composition")?.owner=new_id.clone();}
+                for step in steps {mutate(d,&step)?;}
             }
             Edit::SlipVideo { id, delta_frames } => {
                 advanced_rate(d)?;

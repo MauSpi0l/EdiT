@@ -1,0 +1,319 @@
+{
+  "arch": "x86_64",
+  "cases": [
+    {
+      "actual": {
+        "bytes": 442368,
+        "path": "signed_ramp-edit.rgb32f",
+        "sha256": "ba31e262d8201af91dfacbbcfd2da45c2b49597644432d65eeafcec6574d539f"
+      },
+      "case": "signed_ramp",
+      "components": 110592,
+      "fp32_max_scaled": 1.415040334646273e-7,
+      "fp32_p99_scaled": 1.2799770909542648e-7,
+      "frames": 4,
+      "height": 72,
+      "log_ingress_max_scaled": null,
+      "native_wire": [],
+      "neutral_mismatch": 0,
+      "oracle": {
+        "bytes": 884736,
+        "path": "signed_ramp-oracle.rgb64f",
+        "sha256": "470bc578844ff90f5ee68b570ad5a36f7b7da8552a8bf0a3e160f2cbc218f499"
+      },
+      "origin": "synthetic",
+      "passed": true,
+      "reversible_max_abs": 0.0,
+      "source": {
+        "bytes": 442368,
+        "path": "signed_ramp.rgb32f",
+        "sha256": "fd0e05d8fd0be7e144573a01a3214cc03708ae5f9192bc0cb20fbd06948c2044"
+      },
+      "width": 128
+    },
+    {
+      "actual": {
+        "bytes": 442368,
+        "path": "synthetic_chart-edit.rgb32f",
+        "sha256": "9d53d29286860502841e3679ae1b3511b0a51d6157d3572019e04f2b56ca11b3"
+      },
+      "case": "synthetic_chart",
+      "components": 110592,
+      "fp32_max_scaled": 1.601324636716894e-7,
+      "fp32_p99_scaled": 1.601324636716894e-7,
+      "frames": 4,
+      "height": 72,
+      "log_ingress_max_scaled": null,
+      "native_wire": [],
+      "neutral_mismatch": 0,
+      "oracle": {
+        "bytes": 884736,
+        "path": "synthetic_chart-oracle.rgb64f",
+        "sha256": "ca4d7769c131dd2b21430297701b791e7a4de586666f732e2e14a86e28aba2e3"
+      },
+      "origin": "synthetic",
+      "passed": true,
+      "reversible_max_abs": 0.0,
+      "source": {
+        "bytes": 442368,
+        "path": "synthetic_chart.rgb32f",
+        "sha256": "548722ee656d6a866f9164b4d7ebe9b5b168c576a4e71c57d813401181ed497d"
+      },
+      "width": 128
+    },
+    {
+      "actual": {
+        "bytes": 442368,
+        "path": "log_slog3_yuv-edit.rgb32f",
+        "sha256": "78eeefef881358f5d5f307a96f72f87ee614982655af4dcab7a05bc94db4b29c"
+      },
+      "case": "log_slog3_yuv",
+      "components": 110592,
+      "fp32_max_scaled": 1.4149528477413984e-7,
+      "fp32_p99_scaled": 1.3152251392003468e-7,
+      "frames": 4,
+      "height": 72,
+      "log_ingress_max_scaled": 7.553357536355262e-7,
+      "native_wire": [
+        {
+          "bytes": 55296,
+          "path": "log_slog3_yuv-0.yuv444p10le",
+          "sha256": "c082244fe3c683a60f287e531527bb6015ece7159ecbf2e865983d2c4f2a0e00"
+        },
+        {
+          "bytes": 55296,
+          "path": "log_slog3_yuv-1.yuv444p10le",
+          "sha256": "c082244fe3c683a60f287e531527bb6015ece7159ecbf2e865983d2c4f2a0e00"
+        },
+        {
+          "bytes": 55296,
+          "path": "log_slog3_yuv-2.yuv444p10le",
+          "sha256": "c082244fe3c683a60f287e531527bb6015ece7159ecbf2e865983d2c4f2a0e00"
+        },
+        {
+          "bytes": 55296,
+          "path": "log_slog3_yuv-3.yuv444p10le",
+          "sha256": "c082244fe3c683a60f287e531527bb6015ece7159ecbf2e865983d2c4f2a0e00"
+        }
+      ],
+      "neutral_mismatch": 0,
+      "oracle": {
+        "bytes": 884736,
+        "path": "log_slog3_yuv-oracle.rgb64f",
+        "sha256": "d8f23a8137d26ff655b57bd358f240cd58fbb5ab58f54d42222a579a4e0a2521"
+      },
+      "origin": "synthetic",
+      "passed": true,
+      "reversible_max_abs": 0.0,
+      "source": {
+        "bytes": 442368,
+        "path": "log_slog3_yuv.rgb32f",
+        "sha256": "ed4bedc1de81b04beda6aaf4998c0f608d3af85a27d99380da8974d50d1b1fe0"
+      },
+      "width": 128
+    },
+    {
+      "actual": {
+        "bytes": 442368,
+        "path": "overexposed-edit.rgb32f",
+        "sha256": "4fcba164b1178c2bbccba37ddbd2db5f58b44245fc771db11ba8953d202f5314"
+      },
+      "case": "overexposed",
+      "components": 110592,
+      "fp32_max_scaled": 1.4347441052695146e-7,
+      "fp32_p99_scaled": 1.3368214935797426e-7,
+      "frames": 4,
+      "height": 72,
+      "log_ingress_max_scaled": null,
+      "native_wire": [],
+      "neutral_mismatch": 0,
+      "oracle": {
+        "bytes": 884736,
+        "path": "overexposed-oracle.rgb64f",
+        "sha256": "4f7247a775f32aca6728a2d4d974b1a6b0d1df995b2053e495c1ed089b5237b3"
+      },
+      "origin": "synthetic",
+      "passed": true,
+      "reversible_max_abs": 0.0,
+      "source": {
+        "bytes": 442368,
+        "path": "overexposed.rgb32f",
+        "sha256": "bdcc1fc7fa85ac3e6065fac2ab3bb093dbf8cf783d3f2ea901446852522ddfbe"
+      },
+      "width": 128
+    },
+    {
+      "actual": {
+        "bytes": 442368,
+        "path": "underexposed-edit.rgb32f",
+        "sha256": "2a6d2da35bc7eba01bd1415d8b461dd32898453cea8c18bffce095e81f25ac1e"
+      },
+      "case": "underexposed",
+      "components": 110592,
+      "fp32_max_scaled": 1.1614224200429124e-9,
+      "fp32_p99_scaled": 1.0504009329004305e-9,
+      "frames": 4,
+      "height": 72,
+      "log_ingress_max_scaled": null,
+      "native_wire": [],
+      "neutral_mismatch": 0,
+      "oracle": {
+        "bytes": 884736,
+        "path": "underexposed-oracle.rgb64f",
+        "sha256": "5f7ae78e133690d76bb8da9b3e452ffa9971ecfad8e3e20f07061adadd6d5c7c"
+      },
+      "origin": "synthetic",
+      "passed": true,
+      "reversible_max_abs": 0.0,
+      "source": {
+        "bytes": 442368,
+        "path": "underexposed.rgb32f",
+        "sha256": "433a03b9b7eb00970dfa49a0ccc74b97add53e4793d30159e0a2ca34414825a5"
+      },
+      "width": 128
+    },
+    {
+      "actual": {
+        "bytes": 442368,
+        "path": "skin_proxy-edit.rgb32f",
+        "sha256": "e0c5bfcf2d7babb2e5a481d1a61dcdcfe6049610d76620f475c13ff3e17eeb96"
+      },
+      "case": "skin_proxy",
+      "components": 110592,
+      "fp32_max_scaled": 8.455793809591938e-8,
+      "fp32_p99_scaled": 7.30500057111172e-8,
+      "frames": 4,
+      "height": 72,
+      "log_ingress_max_scaled": null,
+      "native_wire": [],
+      "neutral_mismatch": 0,
+      "oracle": {
+        "bytes": 884736,
+        "path": "skin_proxy-oracle.rgb64f",
+        "sha256": "d03e6526e716851b96bad9e2c1df2cbe3d7e2c058e318f1193baa80b2d9e3ed7"
+      },
+      "origin": "synthetic",
+      "passed": true,
+      "reversible_max_abs": 0.0,
+      "source": {
+        "bytes": 442368,
+        "path": "skin_proxy.rgb32f",
+        "sha256": "60b8cdadd75f8b99f3e61b46fc114f05217f776954a94776252deb8a5382be59"
+      },
+      "width": 128
+    },
+    {
+      "actual": {
+        "bytes": 442368,
+        "path": "saturated_product_proxy-edit.rgb32f",
+        "sha256": "3590d5a992475b209a4b726752bbe978f1254bc7398247caede0e8fb7860c71a"
+      },
+      "case": "saturated_product_proxy",
+      "components": 110592,
+      "fp32_max_scaled": 1.8508381652922134e-8,
+      "fp32_p99_scaled": 1.8508381652922134e-8,
+      "frames": 4,
+      "height": 72,
+      "log_ingress_max_scaled": null,
+      "native_wire": [],
+      "neutral_mismatch": 0,
+      "oracle": {
+        "bytes": 884736,
+        "path": "saturated_product_proxy-oracle.rgb64f",
+        "sha256": "98d641468b37bd8c9fb3e27bc4dadc3830a259ae2983642e135dab0b2a5255d8"
+      },
+      "origin": "synthetic",
+      "passed": true,
+      "reversible_max_abs": 0.0,
+      "source": {
+        "bytes": 442368,
+        "path": "saturated_product_proxy.rgb32f",
+        "sha256": "6cc3426eafa5fcbea526ed81648c2072602252393c0e6aac9299dfe3a22c3b7c"
+      },
+      "width": 128
+    },
+    {
+      "actual": {
+        "bytes": 442368,
+        "path": "mixed_light_gradient-edit.rgb32f",
+        "sha256": "7f1e0eaaa33f8aa63ec50fda723bc7637c8e02f8d6c587a75222dcdf53f24b70"
+      },
+      "case": "mixed_light_gradient",
+      "components": 110592,
+      "fp32_max_scaled": 1.5854950737728199e-7,
+      "fp32_p99_scaled": 8.900430081837385e-8,
+      "frames": 4,
+      "height": 72,
+      "log_ingress_max_scaled": null,
+      "native_wire": [],
+      "neutral_mismatch": 0,
+      "oracle": {
+        "bytes": 884736,
+        "path": "mixed_light_gradient-oracle.rgb64f",
+        "sha256": "76acbf3aacdd3994973b65aba2ef48a93d1505536e0134e41f440fc6aa9ec18d"
+      },
+      "origin": "synthetic",
+      "passed": true,
+      "reversible_max_abs": 0.0,
+      "source": {
+        "bytes": 442368,
+        "path": "mixed_light_gradient.rgb32f",
+        "sha256": "10e564eb5ac2f0f8b9f218f951ea5625c892bbd83169abe978ec2aa15269cdb5"
+      },
+      "width": 128
+    },
+    {
+      "actual": {
+        "bytes": 442368,
+        "path": "multicamera_proxy-edit.rgb32f",
+        "sha256": "20c63919e1614bb78565f7b20bf2d2c6cb238aa2ab58e478c2df6373f34bed5f"
+      },
+      "case": "multicamera_proxy",
+      "components": 110592,
+      "fp32_max_scaled": 9.396557254515159e-8,
+      "fp32_p99_scaled": 7.089059872456005e-8,
+      "frames": 4,
+      "height": 72,
+      "log_ingress_max_scaled": null,
+      "native_wire": [],
+      "neutral_mismatch": 0,
+      "oracle": {
+        "bytes": 884736,
+        "path": "multicamera_proxy-oracle.rgb64f",
+        "sha256": "cb807cffcd0193225c831398a43c585bd4d680fc9110b6131399312b04cfb829"
+      },
+      "origin": "synthetic",
+      "passed": true,
+      "reversible_max_abs": 0.0,
+      "source": {
+        "bytes": 442368,
+        "path": "multicamera_proxy.rgb32f",
+        "sha256": "bfabb68a16a17cbe53bb7c7dffdd5874b140edd029497c0db745f2982a8a9e09"
+      },
+      "width": 128
+    }
+  ],
+  "commit": "2546b92294762e2803fba5f36e542549d7a38745",
+  "competitive": "NOT_MEASURED",
+  "curves": {
+    "monotone_cases": 4,
+    "monotone_passed": 4,
+    "passed": true,
+    "periodic_seam_jump": 0.0,
+    "periodic_slope_difference": 2.2734045757033527e-9
+  },
+  "error_contract": "abs(error)/max(1,abs(FP64 reference)); per case P99 nearest rank",
+  "fixture_version": 1,
+  "gpu": null,
+  "os": "linux",
+  "passed": true,
+  "protection": {
+    "domain": "controlled SDR Rec709 D65; synthetic product proxy",
+    "max_delta_e00": 0.0,
+    "outside_changed": 7544,
+    "passed": true,
+    "protected_pixels": 1672
+  },
+  "schema": "ce2-certification-v1",
+  "scope": "synthetic raster sequence; no camera footage or commercial editors"
+}

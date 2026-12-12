@@ -1,7 +1,7 @@
 name: Heterogeneous HDR Sandwich R3
 on:
   push:
-    branches: ['feature/heterogeneous-hdr-r3']
+    branches: ['feature/heterogeneous-hdr-r3','feature/ce2-intelligent-constraints','feature/ce2-interactive-gpu-studio']
   workflow_dispatch:
 permissions:
   contents: read

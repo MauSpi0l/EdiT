@@ -152,7 +152,7 @@ fn item(d:&migration::Document,id:&str)->douno_core::project_v2::Item{d.sequence
 
 #[test]#[ignore="requires FFmpeg and ffprobe"]
 fn source_mask_report_to_rendered_journal(){
- let f=Fixture::new();let r=douno_studio::Runner::default();let ppm=f.0.join("source.ppm");
+ let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();let ppm=f.0.join("source.ppm");
  let proof=douno_studio::sequence::mask_source_proof(&f.journal(),RED,0,&ppm,&r).unwrap();
  let report=f.0.join("provider.json");let request=f.0.join("mask.json");
  let mut v=serde_json::json!({"schema":1,"provider":"opencv","state":"mask_candidate","applied":false,"grid":proof["grid"],"input_a_sha256":"wrong","polygon":[[0.2,0.2],[0.8,0.2],[0.8,0.8],[0.2,0.8]]});
@@ -181,7 +181,7 @@ fn source_mask_report_to_rendered_journal(){
 
 #[test]#[ignore="requires FFmpeg and ffprobe"]
 fn raster_and_contours_render_and_undo(){
- let f=Fixture::new();let r=douno_studio::Runner::default();let before=f.0.join("base.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&before,&r).unwrap();
+ let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();let before=f.0.join("base.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&before,&r).unwrap();
  let view=commands::view(&f.journal()).unwrap().document;let douno_core::project_v2::Source::Media(sha)=&item(&view,RED).source else{panic!("media")};
  let raster=Edit::SetRasterMask{id:RED.into(),source_sha256:sha.clone(),width:3,height:3,runs_hex:"0004ffff000100000004ffff".into()};
  edit_op(&f,0,"raster-render",raster).unwrap();let after=f.0.join("raster.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&after,&r).unwrap();assert_ne!(fs::read(&before).unwrap(),fs::read(&after).unwrap());
@@ -273,4 +273,241 @@ fn raster_and_contours_render_and_undo(){
  assert_eq!((s.frames,s.samples),(old+15,(old+15)*1600));
  assert!(s.tracks.iter().filter(|t|t.role==Role::Music).flat_map(|t|&t.items).all(|i|i.timeline.end_exclusive.ticks==old+15&&i.source_range.end_exclusive.ticks==(old+15)*1600));
  f.request(1,"undo-extension",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,before.document);
+}
+
+#[test]
+fn editorial_cut_all_atomic_linked_and_replay() {
+    use douno_core::project_v2::Source;
+    use douno_studio::editorial::{audio_range, cut_all};
+    let f = Fixture::new();
+    let doc = || commands::view(&f.journal()).unwrap().document;
+    let Source::Media(asset) = item(&doc(), RED).source else { panic!() };
+    f.request(0, "stack", Action::Edit { ops: vec![
+        Edit::AddVideoTrack{id:"V2".into()}, Edit::AddDialogueTrack{id:"A3".into()},
+        Edit::InsertMedia{id:"overlay".into(),asset,video_track:"V2".into(),
+            dialogue_track:Some("A3".into()),start_frame:130,frames:20,source_start:0}
+    ]}).unwrap();
+    let before = doc();
+    assert_eq!(cut_all(&before,130,1).len(),1);
+    assert!(cut_all(&before,150,1).is_empty());
+    let ops = cut_all(&before,140,1);
+    assert_eq!(ops.len(),2);
+    let mut mixed = ops.clone();
+    if let Edit::SplitVideo {at_frame,..} = &mut mixed[1] { *at_frame += 1; }
+    assert!(commands::apply(&before,&mixed).is_err());
+    edit_op(&f,1,"lock-overlay",Edit::SetLocked{id:"overlay".into(),locked:true}).unwrap();
+    let locked = doc();
+    assert!(f.request(2,"blocked",Action::Edit{ops:ops.clone()}).is_err());
+    assert_eq!(doc(),locked);
+    f.request(2,"restore",Action::Undo).unwrap();
+    f.request(3,"cut-all",Action::Edit{ops}).unwrap();
+    let after = doc();
+    for (index,start) in [224000,16000].into_iter().enumerate(){
+        let v = item(&after,&format!("v:all-1-140-{index}"));
+        let a = item(&after,&format!("a:{}",v.id));
+        assert_eq!(v.source_range.start.ticks,start);
+        assert_eq!(a.source_range,v.source_range);
+        assert_eq!(a.timeline,v.timeline);
+        assert_eq!(v.linked_group,a.linked_group);
+    }
+    assert_eq!(before.sequence.frames,after.sequence.frames);
+    f.request(4,"undo-all",Action::Undo).unwrap();
+    assert_eq!(doc(),before);
+    f.request(5,"redo-all",Action::Redo).unwrap();
+    assert_eq!(doc(),after);
+    let mut fractional = before;
+    fractional.sequence.profile.fps = douno_core::time::Rate::FPS_29_97;
+    assert_eq!(audio_range(&fractional,4,5).unwrap(),(6406,1602));
+    assert!(audio_range(&fractional,5,5).is_err());
+}
+
+#[test]
+fn editorial_nodes_preserve_history_and_render(){
+    use douno_studio::editorial::{append_step,LookStep};
+    use douno_studio::{sequence,Runner};
+    let f=Fixture::new_mode(true);
+    let doc=||commands::view(&f.journal()).unwrap().document;
+    let proof=|name:&str|{
+        let path=f.0.join(name);
+        sequence::proof(&f.journal(),0,96,&path,&Runner::default()).unwrap();
+        fs::read(path).unwrap()
+    };
+    let original=proof("original.ppm");
+    let first=append_step(&doc(),RED,LookStep::Monochrome,100).unwrap();
+    edit_op(&f,0,"mono",first).unwrap();
+    let mono=proof("mono.ppm");
+    assert_ne!(mono,original);
+    let one=doc();
+    let second=append_step(&one,RED,LookStep::Light,75).unwrap();
+    edit_op(&f,1,"light",second).unwrap();
+    let two=doc();
+    let a=&one.effects[&format!("color:{RED}")].parameters["program"];
+    let b=&two.effects[&format!("color:{RED}")].parameters["program"];
+    assert_eq!(a["nodes"][0],b["nodes"][0]);
+    assert_eq!(b["nodes"][1]["input"],1);
+    assert_eq!(b["output"],2);
+    assert_ne!(proof("light.ppm"),mono);
+    f.request(2,"restore-mono",Action::Undo).unwrap();
+    assert_eq!(proof("again.ppm"),mono);
+}
+
+#[test]
+fn editorial_recut_preserves_pixels_and_rejects_animation() {
+    use douno_studio::{editorial::{append_step,LookStep},sequence,Runner,timeline_effects::{Motion,Opacity}};
+    let f=Fixture::new_mode(true);
+    let doc=||commands::view(&f.journal()).unwrap().document;
+    let proof=|name:&str|{
+        let path=f.0.join(name);
+        sequence::proof(&f.journal(),143,96,&path,&Runner::default()).unwrap();
+        fs::read(path).unwrap()
+    };
+    let douno_core::project_v2::Source::Media(sha)=item(&doc(),RED).source else{panic!()};
+    let motion=|opacity_keys|Edit::SetMotion{id:RED.into(),source_sha256:sha.clone(),
+        motion:Motion{zoom_ppm:1100000,opacity_keys,..Default::default()}};
+    edit_op(&f,0,"contrast",append_step(&doc(),RED,LookStep::Contrast,70).unwrap()).unwrap();
+    edit_op(&f,1,"zoom",motion(vec![])).unwrap();
+    let before=proof("before.ppm");
+    let original=doc();
+    let cut=Edit::SplitVideo{id:RED.into(),at_frame:140,new_id:"part".into()};
+    edit_op(&f,2,"split",cut.clone()).unwrap();
+    assert_eq!(item(&doc(),"part").effects.len(),2);
+    assert_eq!(proof("split.ppm"),before);
+    edit_op(&f,3,"trim",Edit::TrimVideo{id:"part".into(),start_frame:142,end_frame:148}).unwrap();
+    assert_eq!(proof("trim.ppm"),before);
+    f.request(4,"restore-trim",Action::Undo).unwrap();
+    f.request(5,"restore-split",Action::Undo).unwrap();
+    assert_eq!(doc(),original);
+    edit_op(&f,6,"animate",motion(vec![Opacity{frame:145,value_ppm:500000,smooth:false,bezier_ppm:None}])).unwrap();
+    let animated=doc();
+    assert!(edit_op(&f,7,"reject",cut).is_err());
+    assert_eq!(doc(),animated);
+}
+
+#[test]
+fn e5_insert_overwrite_selective_sync_and_atomic_lock(){
+    use commands::Splice;
+    use douno_core::project_v2::Source;
+    let f=Fixture::new();
+    let get=||commands::view(&f.journal()).unwrap().document;
+    let Source::Media(asset)=item(&get(),RED).source else{panic!()};
+    f.request(0,"insert-stack",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},
+        Edit::InsertMedia{id:"overlay".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:None,start_frame:125,frames:25,source_start:0}]}).unwrap();
+    let plan=|track:&str,sync|Edit::Splice{plan:Splice{id:"shot".into(),asset:asset.clone(),track:track.into(),dialogue:None,at:140,frames:5,source_start:0,sync}};
+    let initial=get();
+    assert!(edit_op(&f,1,"locked",plan("V2",Some(vec!["V1".into()]))).is_err());
+    assert_eq!(get(),initial);
+    edit_op(&f,1,"insert",plan("V2",Some(vec![]))).unwrap();
+    assert_eq!(item(&get(),"shot:part:1").timeline.start.ticks,145);
+    assert_eq!(item(&get(),BLUE),item(&initial,BLUE));
+    f.request(2,"back",Action::Undo).unwrap();
+    edit_op(&f,3,"replace",plan("V1",None)).unwrap();
+    let d=get();
+    assert_eq!(d.sequence.frames,360);
+    assert_eq!(item(&d,"shot:part:2").source_range.start.ticks,145*1600);
+    assert_eq!(item(&d,"a:shot:part:2").timeline,item(&d,"shot:part:2").timeline);
+    f.request(4,"back2",Action::Undo).unwrap();
+    assert_eq!(get(),initial);
+    edit_op(&f,5,"free",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
+    edit_op(&f,6,"sync",plan("V2",Some(vec!["V1".into()]))).unwrap();
+    let d=get();
+    assert_eq!(d.sequence.frames,365);
+    assert_eq!(item(&d,BLUE).timeline.start.ticks,155);
+    assert_eq!(item(&d,"music:1").timeline.end_exclusive.ticks,365);
+}
+
+#[test]
+fn e8_source_to_region_grade_is_reversible(){
+    use douno_studio::{timeline_tracking::guided,Runner};
+    let f=Fixture::new_mode(true);
+    let j=f.journal();
+    let d=commands::view(&j).unwrap().document;
+    let douno_core::project_v2::Source::Media(asset)=item(&d,RED).source else{panic!()};
+    f.request(0,"solo",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},
+        Edit::InsertMedia{id:"seed".into(),asset,video_track:"V2".into(),dialogue_track:None,start_frame:0,frames:1,source_start:0}]}).unwrap();
+    let before=f.status();
+    let r=Runner::default();
+    let s=guided::pick(&j,"seed".into(),0,&r).unwrap();
+    let req=guided::proposal(&j,&s,[s.w/2,s.h/2],15,25,&r).unwrap();
+    assert_eq!(f.status().revision,1);
+    commands::commit(&j,req).unwrap();
+    assert!(guided::proposal(&j,&s,[s.w/2,s.h/2],15,25,&r).is_err());
+    f.request(2,"undo-follow",Action::Undo).unwrap();
+    assert_eq!(f.status().document_sha256,before.document_sha256);
+}
+
+#[test]
+fn e9_otio_nested_angles_and_rejection(){
+    use douno_studio::otio;
+    let f=Fixture::new();let v=||commands::view(&f.journal()).unwrap();
+    let mut picture=otio::picture(&v()).unwrap();
+    let mut bad=picture.clone();
+    bad["tracks"]["children"][0]["children"][0]["media_references"]["DEFAULT_MEDIA"]["target_url"]=serde_json::json!("file:///unknown");
+    assert!(otio::import(&v(),&bad,0).is_err());
+    let nested=picture["tracks"].clone();
+    picture["tracks"]["children"][0]["children"]=serde_json::json!([nested]);
+    f.request(0,"nested",otio::import(&v(),&picture,0).unwrap()).unwrap();
+    let imported=v();
+    let track=imported.document.sequence.tracks.iter().find(|t|t.id=="OT-0-1").unwrap();
+    assert_eq!(track.items.len(),3);
+    assert_eq!(track.items[1].source_range,item(&imported.document,BLUE).source_range);
+    f.request(1,"camera1",otio::angle(&v(),"V1",10,30).unwrap()).unwrap();
+    f.request(2,"camera2",otio::angle(&v(),"OT-0-1",20,5).unwrap()).unwrap();
+    let d=v().document;
+    let p=d.sequence.tracks.iter().find(|t|t.id=="Programa").unwrap();
+    assert_eq!(p.items.len(),3);
+    assert_eq!(p.items[1].source_range.start.ticks,32000);
+    assert_eq!(d.sequence.samples,576000);
+    assert!(otio::angle(&v(),"V1",149,2).is_err());
+    f.request(3,"reverse",Action::Undo).unwrap();
+    assert_eq!(item(&v().document,"angle-1-10").timeline.end_exclusive.ticks,40);
+}
+
+#[test]
+fn e10_native_pcm24_matches_ffmpeg_and_routes_to_mix(){
+    use douno_studio::{media_ingestion as media,sequence_audio as audio,Runner};
+    let f=Fixture::new_mode(true);let j=f.journal();
+    let r=Runner::default();
+    let rec=media::ingest(&j,&f.0.join("music.wav"),media::Kind::Audio,0,0,"audio-import".into(),&r).unwrap();
+    let path=Path::new(rec["media"]["media_path"].as_str().unwrap());
+    let mut decoded=Vec::new();
+    douno_media_io::pcm24::decode(path,123,8193,&mut decoded,||false).unwrap();
+    let reference=std::process::Command::new("ffmpeg").args(["-v","error","-i"]).arg(path)
+        .args(["-af","atrim=start_sample=123:end_sample=8316","-f","f32le","pipe:1"]).output().unwrap();
+    assert!(reference.status.success());
+    assert_eq!(decoded.len(),8193*8);assert!(decoded==reference.stdout);
+    assert!(douno_media_io::pcm24::decode(path,u64::MAX,1,&mut vec![],||false).is_err());
+    assert!(douno_media_io::pcm24::decode(path,0,1,&mut vec![],||true).is_err());
+    f.request(1,"insert-audio",Action::Edit{ops:vec![Edit::AddDialogueTrack{id:"A3".into()},
+        Edit::InsertAudio{id:"standalone".into(),track:"A3".into(),asset:rec["asset"].as_str().unwrap().into(),start_frame:0,source_start:123,frames:6}]}).unwrap();
+    let cache=f.0.join("cache");fs::create_dir(&cache).unwrap();
+    let mut mix=audio::Mix::default();mix.tracks.insert("A3".into(),audio::TrackMix{solo:true,..Default::default()});
+    let report=audio::render(&j,&f.0.join("mix.raw"),&cache,0,8193,&mix,&r,128).unwrap();
+    assert_eq!(report["native_pcm24_ranges"],1);
+}
+
+#[test]
+fn e11_cut_oracle_rejects_single_frame_and_reused_sessions(){
+    use douno_studio::{otio,editorial_trials as trials};
+    let f=Fixture::new();let v=commands::view(&f.journal()).unwrap();
+    let mut pic=otio::picture(&v).unwrap();
+    let save=|name:&str,x:&serde_json::Value|{let p=f.0.join(name);fs::write(&p,serde_json::to_vec(x).unwrap()).unwrap();p};
+    let reference=save("reference.otio",&pic);
+    let mut pairs=vec![];
+    for i in 0..5{
+        let trial=|name:&str|{
+            let file=format!("{i}-{name}.test");
+            fs::write(f.0.join(&file),file.as_bytes()).unwrap();
+            serde_json::json!({"otio":"reference.otio","recording":file,"elapsed_ms":100,"actions_ms":[10,20,80]})
+        };
+        pairs.push(serde_json::json!({"operator":format!("fixture-{i}"),"edit_first":i%2==0,"edit":trial("a"),"premiere":trial("b")}));
+    }
+    let mut study=serde_json::json!({"hardware":"test","task":"test","edit_build":"fixture","premiere_build":"fixture","reference":"reference.otio","pairs":pairs});
+    assert_eq!(trials::study(&v,&save("test.json",&study)).unwrap()["median_time_reduction_percent"],0.);
+    study["pairs"][0]["edit"]["recording"]=serde_json::json!("0-b.test");
+    assert!(trials::study(&v,&save("test.json",&study)).is_err());
+    pic["tracks"]["children"][0]["children"][1]["source_range"]["start_time"]["value"]=serde_json::json!(6);
+    let candidate=save("candidate.otio",&pic);
+    let report=trials::compare(&v,&reference,&candidate).unwrap();
+    assert_eq!(report["match"],false);
+    assert_eq!(report["differing_positions"],serde_json::json!([1]));
 }

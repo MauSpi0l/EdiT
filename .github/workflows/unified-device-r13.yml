@@ -1,5 +1,8 @@
 name: Unified Native Device R13
 on:
+  push:
+    branches: ['feature/ce2-interactive-gpu-studio']
+    paths: ['tools/native-hdr-presenter/**','crates/linear-render/**','crates/studio-runtime/**','.github/workflows/unified-device-r13.yml']
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]

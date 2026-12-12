@@ -62,3 +62,10 @@ pub(crate) fn deliver(j:&Path,rev:u64,digest:&str,id:&str,mut mix:sequence_audio
 #[cfg(test)]mod tests{use super::*;
  #[test]fn names_cannot_escape(){for n in ["../x.mp4","C:\\x.mp4","a/b.mp4","a\n.mp4","x.exe"]{assert!(filename(n,media_ingestion::Kind::Video).is_err());}assert_eq!(filename("my film.mp4",media_ingestion::Kind::Video).unwrap(),"media-my_film.mp4");assert!(!id_ok("../x"));}
 }
+
+pub(crate) fn audit_delivery(j:&Path,rev:u64,digest:&str,id:&str,sha:&str)->Result<Value>{
+ if !id_ok(id)||sha.len()!=64||!sha.bytes().all(|b|b.is_ascii_hexdigit()){return Err(err("Invalid audit identity"))}
+ stamp(j,rev,digest)?;let root=directory(j,"deliveries")?;let path=root.join(format!("revision-{rev}-{id}.mp4"));
+ if !fs::symlink_metadata(&path)?.file_type().is_file()||fs::canonicalize(&path)?!=path{return Err(err("Managed delivery required"))}
+ sequence::audit_color_delivery(j,&path,rev,digest,sha,&Runner::default())
+}
