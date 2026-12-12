@@ -506,6 +506,7 @@ fn e11_cut_oracle_rejects_single_frame_and_reused_sessions(){
     let mut pic=otio::picture(&v).unwrap();
     let save=|name:&str,x:&serde_json::Value|{let p=f.0.join(name);fs::write(&p,serde_json::to_vec(x).unwrap()).unwrap();p};
     let reference=save("reference.otio",&pic);
+    assert!(douno_studio::studio_tools::compare_current(&f.journal(),v.status.revision,&reference).unwrap().contains("Coinciden"));
     let mut pairs=vec![];
     for i in 0..5{
         let trial=|name:&str|{
@@ -735,4 +736,32 @@ fn studio_audio_copies_leave_timeline_intact() {
         assert_eq!(before.document_sha256,f.status().document_sha256);
         assert_eq!(before.revision,f.status().revision);
     }
+}
+
+#[test]
+#[ignore="requires FFmpeg and ffprobe"]
+fn e243_audio_and_captions() {
+ use douno_studio::{studio_tools::*,sequence_audio::Mix};
+ let f=Fixture::new_mode(true);let j=f.journal();let r=Default::default();
+ let v=commands::view(&j).unwrap();
+ let mix=Mix{expected_revision:Some(v.status.revision),expected_document_sha256:Some(v.status.document_sha256.clone()),..Default::default()};
+ let out=douno_studio::audio_copies(&j,&f.0.join("cache"),0,48000,&mix,false,&r).unwrap();
+ let (nx,ny,z)=Pair{detail:true,..Default::default()}.measure(&j,0,&r).unwrap();assert_eq!(nx*ny,z.len());assert!(z.iter().all(Option::is_none));
+ let mut layers=Layers::read(&out,0,v.status.document_sha256.clone(),0,30).unwrap();
+ for x in &mut layers.files{x.3=true;}
+ let count=v.document.sequence.tracks.len();
+ let mut stale=layers.clone();stale.end=29;assert!(stale.insert(&j,&r).is_err());assert_eq!(f.status().revision,0);
+ let after=layers.insert(&j,&r).unwrap();
+ assert_eq!(after.document.sequence.tracks.len(),count+4);
+ assert!(layers.insert(&j,&r).is_err());
+ f.request(1,"undo-layers",Action::Undo).unwrap();
+ assert_eq!(f.status().document_sha256,v.status.document_sha256);
+ let v=commands::view(&j).unwrap();
+ let track=&v.document.sequence.tracks.iter().find(|t|t.items.iter().any(|i|i.id==RED)).unwrap().id;
+ let font=douno_studio::typography::kinetic::journal_font_digest(&j).unwrap();
+ let action=titles(&v,track,&[Cue{start:20,end:50,text:"Hola".into()},Cue{start:70,end:100,text:"Mundo".into()}],0,font).unwrap();
+ f.request(2,"captions",action).unwrap();
+ assert_eq!(commands::view(&j).unwrap().document.sequence.tracks.len(),count+2);
+ f.request(3,"undo-captions",Action::Undo).unwrap();
+ assert_eq!(f.status().document_sha256,v.status.document_sha256);
 }

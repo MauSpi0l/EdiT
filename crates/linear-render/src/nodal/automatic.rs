@@ -5,7 +5,7 @@ use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use std::collections::BTreeMap;
 #[derive(Clone,Debug,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
-pub struct Stereo{pub other_frame:u64,pub min_disparity:usize,pub max_disparity:usize,pub step:usize,pub max_relative_jump:f64,#[serde(default)]pub texture:bool}
+pub struct Stereo{pub other_frame:u64,pub min_disparity:usize,pub max_disparity:usize,pub step:usize,pub max_relative_jump:f64,#[serde(default)]pub texture:bool,#[serde(default)]pub detail:bool}
 #[derive(Clone,Debug,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
 pub struct Request{pub width:usize,pub height:usize,pub source_sha256:String,pub calibration_provenance:String,pub views:Vec<View>,pub reference_frame:u64,pub roi:[usize;4],pub radius:usize,pub max_error_px:f64,pub stereo:Option<Stereo>}
 #[derive(Serialize)]pub struct Dense{pub grid:[usize;2],pub attempted:usize,pub valid:usize,pub omitted_triangles:usize,pub patch_tests:u64,pub mesh:Option<Mesh>,pub depth_samples:Vec<Option<f64>>,pub sample_x:Vec<usize>,pub sample_y:Vec<usize>,pub scope:&'static str}
@@ -20,6 +20,33 @@ fn disparity(a:&[u8],b:&[u8],w:usize,x:usize,y:usize,sign:i64,min:usize,max:usiz
  for d in min..=max{let xx=x as i64+sign*d as i64;if xx<2||xx>=w as i64-2{continue}*tests+=1;let q=patch(b,w,xx as usize,y);let delta=sum-q.iter().sum::<i32>();let e=p.iter().zip(q).map(|(a,b)|{let v=i64::from(25*(a-b)-delta);v*v}).sum::<i64>();if e<best{second=best;best=e;d0=d}else if e<second{second=e}}
  if second==i64::MAX||best==second||best as f64>0.65*second as f64||best as f64/(25.*625.)>144.{None}else{Some(d0)}
 }
+// E27. Retain exact 5x5 matches. Only retry rejected points with more context.
+// Reject weak texture, ambiguous costs and inconsistent reverse disparities.
+fn wide(a:&[u8],b:&[u8],w:usize,x:usize,y:usize,sign:i64,min:usize,max:usize,tests:&mut u64)->Option<usize>{
+ if x<4||y<4||x+4>=w||y+4>=a.len()/w{return None}
+ let patch=|im:&[u8],cx:usize|-> [i64;81] {std::array::from_fn(|k|im[(y+k/9-4)*w+cx+k%9-4] as i64)};
+ let p=patch(a,x);let sum=p.iter().sum::<i64>();
+ if 81*p.iter().map(|v|v*v).sum::<i64>()-sum*sum < 81*81*36{return None}
+ let(mut best,mut second,mut d0)=(i64::MAX,i64::MAX,0);
+ for d in min..=max{
+  let xx=x as i64+sign*d as i64;
+  if xx<4||xx>=w as i64-4{continue}
+  *tests+=1;
+  let q=patch(b,xx as usize);
+  let delta=sum-q.iter().sum::<i64>();
+  let cost=p.iter().zip(q).map(|(l,r)|{let v=81*(l-r)-delta;v*v}).sum::<i64>();
+  if cost<best{second=best;best=cost;d0=d}else{second=second.min(cost)}
+ }
+ (second!=i64::MAX && best<second && best*100<=second*60 && best<=81*81*81*100).then_some(d0)
+}
+fn checked_disparity(a:&[u8],b:&[u8],w:usize,x:usize,y:usize,s:&Stereo,tests:&mut u64)->Option<usize>{
+ for search in [disparity,wide].into_iter().take(if s.detail{2}else{1}){
+  if let Some(d)=search(a,b,w,x,y,-1,s.min_disparity,s.max_disparity,tests){
+   if search(b,a,w,x-d,y,1,s.min_disparity,s.max_disparity,tests)==Some(d){return Some(d)}
+  }
+ }
+ None
+}
 fn dense(q:&Request,s:&Stereo,views:&BTreeMap<u64,&View>,rasters:&BTreeMap<u64,Vec<u8>>,grays:&BTreeMap<u64,Vec<u8>>,cancel:&dyn Fn()->bool)->Result<Dense>{
  let a=views[&q.reference_frame];let b=views.get(&s.other_frame).ok_or("missing stereo view")?;let k=a.intrinsics;
  let equal=[(k.fx,b.intrinsics.fx),(k.fy,b.intrinsics.fy),(k.cy,b.intrinsics.cy)].iter().all(|(a,b)|(a-b).abs()<1e-8);
@@ -28,7 +55,7 @@ fn dense(q:&Request,s:&Stereo,views:&BTreeMap<u64,&View>,rasters:&BTreeMap<u64,V
  if !(1..=64).contains(&s.min_disparity)||s.max_disparity<=s.min_disparity||s.max_disparity>96||!(2..=32).contains(&s.step)||!(0.01..=0.25).contains(&s.max_relative_jump){return Err("invalid stereo budget".into())}
  let [rx,ry,rw,rh]=q.roi;let xs:Vec<_>=(rx.max(2)..(rx+rw).min(q.width-2)).step_by(s.step).collect();let ys:Vec<_>=(ry.max(2)..(ry+rh).min(q.height-2)).step_by(s.step).collect();let nx=xs.len();let ny=ys.len();if nx<2||ny<2||nx*ny>4096||2*(nx-1)*(ny-1)>2048{return Err("stereo grid exceeds mesh budget; increase step".into())}
  let mut depth=vec![None;nx*ny];let mut index=vec![None;nx*ny];let mut verts=vec![];let mut uv=vec![];let mut tests=0;
- for (j,&y) in ys.iter().enumerate(){if cancel(){return Err("stereo cancelled".into())}for (i,&x) in xs.iter().enumerate(){let Some(d)=disparity(&grays[&a.frame],&grays[&b.frame],q.width,x,y,-1,s.min_disparity,s.max_disparity,&mut tests)else{continue};let Some(back)=disparity(&grays[&b.frame],&grays[&a.frame],q.width,x-d,y,1,s.min_disparity,s.max_disparity,&mut tests)else{continue};if back!=d{continue}
+ for (j,&y) in ys.iter().enumerate(){if cancel(){return Err("stereo cancelled".into())}for (i,&x) in xs.iter().enumerate(){let Some(d)=checked_disparity(&grays[&a.frame],&grays[&b.frame],q.width,x,y,s,&mut tests)else{continue};
  let corrected=d as f64+b.intrinsics.cx-k.cx;if corrected<=0.{continue}let z=k.fx*delta[0]/corrected;if !(0.001..=1e6).contains(&z){continue}let ray=k.ray([x as f64+0.5,y as f64+0.5]);let v=a.pose.rotate(ray.map(|v|v*z));let world=std::array::from_fn(|i|v[i]+a.pose.translation[i]);if world.iter().any(|v|!v.is_finite()||v.abs()>1e6){continue}let p=j*nx+i;depth[p]=Some(z);index[p]=Some(verts.len());verts.push(Vertex{world,rgb:color(&rasters[&a.frame],y*q.width+x)});uv.push([(x as f64+0.5)/q.width as f64,(y as f64+0.5)/q.height as f64]);
  }}
  let mut triangles=vec![];let mut omitted=0;for j in 0..ny-1{for i in 0..nx-1{let p=j*nx+i;for t in [[p,p+1,p+nx],[p+1,p+nx+1,p+nx]]{if let [Some(a),Some(b),Some(c)]=t.map(|k|depth[k]){let lo=a.min(b).min(c);let hi=a.max(b).max(c);if (hi-lo)/lo<=s.max_relative_jump{triangles.push(t.map(|k|index[k].unwrap()));continue}}omitted+=1;}}}

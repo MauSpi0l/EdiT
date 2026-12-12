@@ -37,3 +37,7 @@ jobs:
         run: cargo +1.85.0 test --locked -p douno-studio --test commands studio_audio_copies_leave_timeline_intact -- --ignored
       - name: Verify native editor shortcuts
         run: cargo +1.85.0 test --locked -p douno-studio --features desktop,gpu --bin douno-studio editorial_ui_tests
+      - name: Verify audio layers, depth, captions and undo
+        run: cargo +1.85.0 test --locked -p douno-studio --test commands e243_audio_and_captions -- --ignored
+      - name: Verify SRT and mask review
+        run: cargo +1.85.0 test --locked -p douno-studio --lib studio_tools

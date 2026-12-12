@@ -1,0 +1,40 @@
+{
+  "detail": false,
+  "scope": "Middlebury Shopvac-perfect, downscaled to <=360, sampled integer disparities; observed download hashes, not official leaderboard",
+  "source": "https://vision.middlebury.edu/stereo/data/scenes2014/datasets/Shopvac-perfect/",
+  "sha256_observed": {
+    "calib.txt": "0573717848d9286d9f4b37c05b49e26787b11c5b83c51e96b507464f2eb1b3a2",
+    "im0.png": "7290a612b829c2c9961a9bf0ee62a16d5e745c28f1acb1f2492c80b96f667c7c",
+    "im1.png": "61b5b36e2432c15dae61668cf113723b68d70c1253d45ca88db5d3a03fc4a314",
+    "disp0.pfm": "4d6cbffbf98b892d5c8f2220ed8a51f3bab8b8e779992942ffb5360603799654"
+  },
+  "eligible": 611,
+  "all_gt": 661,
+  "accepted_with_gt": 98,
+  "coverage": 0.16039279869067102,
+  "finite_gt_min": 5.889828330592105,
+  "finite_gt_max": 163.9063349725435,
+  "gt_below_search": 0,
+  "gt_above_search": 50,
+  "search_range": [
+    1,
+    96
+  ],
+  "pfm_header_scale": -0.003922,
+  "pfm_policy": "stored disparity floats in pixels; header sign selects endian",
+  "source_dimensions": [
+    2356,
+    1996
+  ],
+  "evaluation_dimensions": [
+    360,
+    305
+  ],
+  "calibration_ndisp": 1110,
+  "legacy_scaled_eligible": 0,
+  "mae_px": 0.812820520748291,
+  "bad2_fraction": 0.05102040816326531,
+  "patch_tests": 43573,
+  "elapsed_us": 151456,
+  "promotion": false
+}
