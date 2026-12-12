@@ -2,6 +2,7 @@ use super::*;
 use studio::studio_tools::{Cue, Layers};
 #[derive(Default)]
 pub(super) struct Panel {
+    pub desk: assembly::Desk,
     pub pair: studio::studio_tools::Pair,
     pub calibrated: bool,
     pub depth: Option<(usize, usize, Vec<Option<f64>>)>,
@@ -37,7 +38,9 @@ impl Panel {
         for (i, k) in ["K", "B", "X", "D"].iter().enumerate() {
             ui.radio_value(&mut self.cut, i, *k);
         }
-        ui.small("Cambio para esta sesión");
+        ui.small("I / O · Inicio y fin de mezcla");
+        ui.small("Alt + ← / → · Frase anterior y siguiente");
+        ui.small("Alt + Espacio · Escuchar frase");
     }
     pub fn cut_key(&self) -> egui::Key {
         [egui::Key::K, egui::Key::B, egui::Key::X, egui::Key::D][self.cut]
@@ -131,6 +134,26 @@ impl Panel {
         ui.label(&self.note);
         let mut split = None;
         let mut join = None;
+        ui.add(egui::TextEdit::singleline(&mut self.desk.search).hint_text("Buscar en el diálogo"));
+        let search = self.desk.search.to_lowercase();
+        if !search.trim().is_empty() {
+            let matches: Vec<_> = self
+                .cues
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.text.to_lowercase().contains(&search))
+                .map(|(i, _)| i)
+                .collect();
+            if ui
+                .button(format!("Seleccionar {} coincidencias", matches.len()))
+                .clicked()
+            {
+                self.desk.selected = matches.into_iter().collect();
+                self.page = self.desk.selected.first().copied().unwrap_or_default() / 12;
+                self.desk.plan = None;
+            }
+        }
+        ui.small("Selecciona frases y revisa los cortes en Montaje por voz y ritmo.");
         let pages = self.cues.len().div_ceil(12);
         self.page = self.page.min(pages - 1);
         ui.horizontal(|ui| {
@@ -164,7 +187,27 @@ impl Panel {
                                 .prefix("A "),
                         );
                     });
-                    ui.text_edit_singleline(&mut c.text);
+                    if ui.text_edit_singleline(&mut c.text).changed() {
+                        self.desk.plan = None;
+                    }
+                    let mut selected = self.desk.selected.contains(&idx);
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut selected, "Recortar").changed() {
+                            if selected {
+                                self.desk.selected.insert(idx);
+                            } else {
+                                self.desk.selected.remove(&idx);
+                            }
+                            self.desk.plan = None;
+                        }
+                        if ui.small_button("Escuchar").clicked() {
+                            let a = (c.start + self.shift).max(0);
+                            let b = (c.end + self.shift).min(v.document.sequence.frames);
+                            if b > a {
+                                self.desk.listen = Some((a as u64, b as u64))
+                            }
+                        }
+                    });
                     ui.horizontal_wrapped(|ui| {
                         if ui.small_button("Ir").clicked() {
                             self.jump = Some(
@@ -181,6 +224,10 @@ impl Panel {
                     });
                 }
             });
+        if split.is_some() || join.is_some() {
+            self.desk.selected.clear();
+            self.desk.plan = None;
+        }
         if let Some(i) = split {
             self.note = studio::rhythm::split(&mut self.cues, i, cursor as i64 - self.shift)
                 .err()

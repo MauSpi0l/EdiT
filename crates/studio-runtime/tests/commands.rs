@@ -788,3 +788,74 @@ fn e34_rhythm_and_animated_captions() {
     f.request(1,"undo-animation",Action::Undo).unwrap();
     assert_eq!(f.status().document_sha256,v.status.document_sha256);
 }
+
+#[test]
+fn e35_transcript_and_rhythm_atomic(){
+ let f=Fixture::new();let before=commands::view(&f.journal()).unwrap();
+ let plan=|cuts,remove|Edit::Assembly{prefix:"v:rough".into(),cuts,remove};
+ for op in [plan(vec![50],vec![]),plan(vec![140,140],vec![]),plan(vec![],vec![[138,142],[141,146]]),plan(vec![],vec![[1,0]])]{
+ assert!(commands::apply(&before.document,&[op]).is_err());
+ }
+ assert!(edit_op(&f,0,"locked",plan(vec![],vec![[136,139]])).is_err());
+ edit_op(&f,0,"unlock",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
+ let before=commands::view(&f.journal()).unwrap();
+ edit_op(&f,1,"rough",plan(vec![],vec![[136,139],[142,145]])).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;
+ assert_eq!(d.sequence.frames,before.document.sequence.frames-6);
+ assert_eq!(d.sequence.samples,before.document.sequence.samples-9600);
+ let right=item(&d,"v:rough:1");
+ assert_eq!(right.timeline.start.ticks,139);
+ assert_eq!(right.source_range.start.ticks,145*1600);
+ assert_eq!(right.timeline,item(&d,"a:v:rough:1").timeline);
+ f.request(2,"reverse-rough",Action::Undo).unwrap();
+ assert_eq!(commands::view(&f.journal()).unwrap().document,before.document);
+ edit_op(&f,3,"rhythm",plan(vec![137,141,145],vec![])).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;
+ assert_eq!(d.sequence.frames,before.document.sequence.frames);
+ assert_eq!(item(&d,RED).timeline.end_exclusive.ticks,137);
+}
+
+#[test]
+#[ignore="requires FFmpeg and ffprobe"]
+fn e37_batch_ingest_and_levels(){
+ use douno_studio::{assistant_edit::*,sequence_audio::Mix};
+ let f=Fixture::new_mode(true);let j=f.journal();let r=Default::default();
+ let audio=f.0.join("music.wav");let cache=f.0.join("cache");
+ assert!(batch(&j,0,&[audio.clone(),f.0.join("unsupported.xyz")],90,&r).is_err());
+ assert_eq!(f.status().revision,0);
+ let (v,n)=batch(&j,0,&[audio.clone(),audio.clone()],90,&r).unwrap();
+ assert_eq!(n,1);
+ assert!(batch(&j,0,&[audio],90,&r).is_err());
+ let mix=Mix{expected_revision:Some(1),expected_document_sha256:Some(v.status.document_sha256),..Default::default()};
+ assert_eq!(levels(&j,&cache,&mix,5,35,&r).unwrap().len(),30);
+ if std::env::var_os("STUDIO_TEST_PLAYER").is_some(){audition(&j,&cache,&mix,5,20,&r).unwrap()}
+ f.request(1,"undo-batch",Action::Undo).unwrap();
+ assert!(douno_studio::media_ingestion::list(&commands::view(&j).unwrap().document).unwrap().is_empty());
+}
+
+#[test]
+fn e40_assembly_matches_manual_otio_and_linked_samples() {
+    use douno_studio::{editorial_trials, otio};
+    let f=Fixture::new();
+    let save=|name:&str|{
+        let v=commands::view(&f.journal()).unwrap();
+        let p=f.0.join(name);
+        fs::write(&p,serde_json::to_vec(&otio::picture(&v).unwrap()).unwrap()).unwrap();
+        let audio:Vec<_>=v.document.sequence.tracks.iter()
+            .filter(|t|t.role==douno_core::project_v2::Role::Dialogue)
+            .flat_map(|t|&t.items).map(|i|(i.timeline.clone(),i.source.clone(),i.source_range.clone())).collect();
+        (p,audio)
+    };
+    edit_op(&f,0,"unlock",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
+    edit_op(&f,1,"split",Edit::SplitVideo{id:RED.into(),at_frame:144,new_id:"manual".into()}).unwrap();
+    edit_op(&f,2,"remove",Edit::RippleVideo{id:RED.into(),delta_frames:-4}).unwrap();
+    let (reference,a)=save("manual.otio");
+    f.request(3,"undo-remove",Action::Undo).unwrap();
+    f.request(4,"undo-split",Action::Undo).unwrap();
+    edit_op(&f,5,"assemble",Edit::Assembly{prefix:"text".into(),cuts:vec![],remove:vec![[140,144]]}).unwrap();
+    let (new,b)=save("batch.otio");
+    assert!(!a.is_empty());
+    assert_eq!(a,b);
+    let v=commands::view(&f.journal()).unwrap();
+    assert_eq!(editorial_trials::compare(&v,&reference,&new).unwrap()["match"],true);
+}
