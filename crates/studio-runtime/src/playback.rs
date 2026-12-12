@@ -55,3 +55,16 @@ fn play_raw(mut file:File,r:&Runner,state:Arc<Mutex<State>>,drops:Arc<AtomicU64>
  drop(stream);Ok(())
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn seek_flushes_and_reanchors(){let mut queue=AudioQueue::new(CAP);let plan=queue.plan(9,1,2,1).unwrap();let mut bytes=[0u8;8];bytes[..4].copy_from_slice(&0.2f32.to_le_bytes());bytes[4..].copy_from_slice(&0.3f32.to_le_bytes());assert!(queue.commit(plan,9,1,&bytes));let mut s=State{queue,cursor:1,anchor:0,audible:0,epoch:9,ready:true,playing:false,ended:true,started:true,deadline:Some(Instant::now()),error:None};s.seek(3200,true);assert!(s.queue.is_empty());assert_eq!((s.cursor,s.audible,s.anchor,s.epoch),(3200,3200,3200,10));assert!(s.playing&&!s.ended&&!s.started&&s.deadline.is_none());}}
+
+#[cfg(test)]
+#[test]
+fn audio_meter_observes_drained_frames_not_underrun_padding(){
+ let mut queue=AudioQueue::new(4);let plan=queue.plan(0,0,2,2).unwrap();
+ assert!(queue.commit_frames(plan,0,0,&[[0.5,-0.25],[0.5,-0.25]]));
+ let mut out=[0.;8];let got=queue.drain_interleaved(&mut out,4);
+ assert_eq!(got,2);assert_eq!(out,[0.5,-0.25,0.5,-0.25,0.,0.,0.,0.]);
+ let meter=crate::audio_meter::Meter::default();let mut tap=crate::audio_meter::Tap::default();
+ tap.observe(&out[..got*2],&meter,true);let reading=meter.reading().unwrap();
+ assert!((reading.rms[0]-0.5).abs()<1./32767.);assert!((reading.rms[1]-0.25).abs()<1./32767.);
+ assert_eq!(reading.peak,reading.rms);
+}
