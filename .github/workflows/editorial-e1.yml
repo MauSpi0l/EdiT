@@ -22,6 +22,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify tested commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
       - run: rustup toolchain install 1.85.0 --profile minimal
       - if: runner.os == 'Linux'
         run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)

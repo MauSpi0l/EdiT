@@ -3,15 +3,27 @@ on:
   push:
     branches: ['feature/ce2-professional-curves','feature/ce2-production-closure','feature/ce2-intelligent-constraints','feature/ce2-interactive-gpu-studio','integration/**']
     paths: ['crates/**','frontend/luma/studio/native-session/**','.github/workflows/ce2-color.yml']
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - '.github/workflows/ce2-color.yml'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   math:
+    if: github.event_name != 'pull_request' || github.head_ref == 'integration/editorial-e11-ce2'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify tested commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
       - name: Locked Rust toolchain
         run: |
           rustup toolchain install 1.85.0 --profile minimal

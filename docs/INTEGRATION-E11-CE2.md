@@ -1,6 +1,6 @@
 # E11 · Integración editorial y color
 
-Se integraron los árboles de #77 (2546b922), #79 (07f440ce) y #80 (c58b2cdc). La resolución de commands.rs conserva la validación de la escena al cambiar la frecuencia y añade Splice como transacción independiente. La corrección de C6 aplica señalización Rec.709 limitada desde el filtro hasta el contenedor y mantiene la comprobación final. El flujo CE2 ejecuta el corpus digital también al subir esta integración.
+Se integraron los árboles de #77 (2546b922), #79 (07f440ce) y #80 (c58b2cdc). La resolución de commands.rs conserva la validación de la escena al cambiar la frecuencia y añade Splice como transacción independiente. La corrección de C6 aplica señalización Rec.709 limitada desde el filtro hasta el contenedor y mantiene la comprobación final. El flujo CE2 ejecuta el corpus digital también al abrir o actualizar la solicitud de integración.
 
 ## Resultados locales Linux x86_64, Rust 1.85.0
 
