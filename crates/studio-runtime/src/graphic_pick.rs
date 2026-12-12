@@ -10,7 +10,7 @@ impl PickScene{
  pub(crate) fn build(style:&Style,bindings:&[Binding],frame:u64,w:usize,h:usize)->Result<Self>{
   let mut flat=vec![];let mut spatial=vec![];
   for b in bindings{let layers=&style.motion.layers[b.layers.clone()];let mut bounds=[f32::INFINITY,f32::INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY];let mut shapes=vec![];let mut mesh=None;
-   if let Some(i)=b.spatial{if let Some((m,a))=style.spatial_titles[i].mesh(frame,w,h)?{if a<=0.{continue}let pose=m.at(frame)?;for v in &m.vertices{let p=m.intrinsics.project(pose.camera(v.world)).ok_or("Invalid pick projection")?;let x=((p[0]-w as f64*0.5)/h as f64)as f32;let y=((p[1]-h as f64*0.5)/h as f64)as f32;union(&mut bounds,[x,y,x,y]);}mesh=Some((m,a));}}
+   if let Some(i)=b.spatial{if let Some((m,a))=style.spatial_titles[i].mesh(frame,w,h)?{if a<=0.{continue}let p=m.projected_bounds(frame)?;bounds=[((p[0]-w as f64*0.5)/h as f64)as f32,((p[1]-h as f64*0.5)/h as f64)as f32,((p[2]-w as f64*0.5)/h as f64)as f32,((p[3]-h as f64*0.5)/h as f64)as f32];mesh=Some((m,a));}}
    else{for l in layers{if l.id.ends_with("-video-backdrop"){continue}if let Some(s)=l.hit_shape(frame){union(&mut bounds,s.bounds);shapes.push(s);}}}
    if shapes.is_empty()&&mesh.is_none(){continue}
    let matte=layers.first().and_then(|l|style.graphic_mattes.iter().find(|m|m.layers.contains(&l.id))).and_then(|m|PickMatte::new(m,frame));
