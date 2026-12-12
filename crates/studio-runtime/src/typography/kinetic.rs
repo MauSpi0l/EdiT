@@ -98,3 +98,14 @@ impl ObjectTransform{
  }
 }
 #[cfg(test)]mod e232_transform_tests{use super::*;#[test]fn object_pivot_rotation_scale(){let o=ObjectTransform{scale:2000,rotation:90000,pivot:[100,0]};let p=o.map([0.2,0.],[0.,0.],false);assert!((p[0]-0.1).abs()<1e-6&&(p[1]-0.2).abs()<1e-6);assert_eq!(o.map([0.2,0.],[0.,0.],true),[0.4,0.]);assert!(o.valid());}}
+
+impl Style{
+ /// Move an existing key without overwriting another key or reordering its neighbours.
+ pub fn retime_position_key(&mut self,index:usize,frame:u16,duration:u16)->bool{
+  if index>=self.position_keys.len()||duration==0||duration>600{return false}
+  let lo=if index>0{self.position_keys[index-1].frame.saturating_add(1)}else{0};
+  let hi=if index+1<self.position_keys.len(){self.position_keys[index+1].frame.saturating_sub(1).min(duration-1)}else{duration-1};
+  if lo>hi{return false}self.position_keys[index].frame=frame.clamp(lo,hi);true
+ }
+}
+#[cfg(test)]mod e232_retime_tests{use super::*;#[test]fn e232_retime_no_collision(){let mut s=Style::default();s.put_position_key(0,[0,0],false);s.put_position_key(10,[100,0],true);s.put_position_key(20,[200,0],false);assert!(s.retime_position_key(1,30,40));assert_eq!(s.position_keys[1].frame,19);assert!(s.retime_position_key(1,0,40));assert_eq!(s.position_keys[1].frame,1);assert!(s.valid());}}
