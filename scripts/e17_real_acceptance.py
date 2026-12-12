@@ -1,11 +1,15 @@
 """External measured stereo scene, not official full-resolution leaderboard. Diagnostic coverage and error."""
-import hashlib,json,pathlib,subprocess,tempfile,sys,urllib.request,math,re
+import hashlib,json,pathlib,subprocess,tempfile,sys,urllib.request,math,re,time,os,shutil
 import numpy as np
 from PIL import Image
 P=pathlib.Path
 BASE='https://vision.middlebury.edu/stereo/data/scenes2014/datasets/Shopvac-perfect/'
 def download(name,p,cap):
- with urllib.request.urlopen(BASE+name,timeout=90) as r,p.open('wb') as f:
+ local=os.environ.get('E17_CORPUS_DIR')
+ if local:
+  src=P(local)/name;assert src.stat().st_size<=cap;shutil.copyfile(src,p);return hashlib.sha256(p.read_bytes()).hexdigest()
+ req=urllib.request.Request(BASE+name,headers={'User-Agent':'EdiT-research/1.0 (Middlebury stereo evaluation)','Accept':'*/*'})
+ with urllib.request.urlopen(req,timeout=90) as r,p.open('wb') as f:
   n=0
   while True:
    b=r.read(1024*1024)

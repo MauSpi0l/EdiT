@@ -35,6 +35,8 @@ jobs:
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands e22_kinetic_title_transaction -- --ignored
       - run: cargo +1.85.0 test --locked -p douno-studio --lib shared_arc_pivot
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands e22_create_and_graphic_effects -- --ignored
+      - run: cargo +1.85.0 test --locked -p douno-linear-render --lib hole_extrusion_and_e17_roi
+      - run: cargo +1.85.0 test --locked -p douno-studio --test commands e22_spatial_title_editor -- --ignored
       - run: cargo +1.85.0 build --release --locked -p douno-studio
       - if: runner.os == 'Linux'
         run: python scripts/e22_shaping_acceptance.py
