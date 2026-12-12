@@ -25,8 +25,10 @@ def run():
             p=out/s['file'];assert sha(p)==s['sha256'];b=p.read_bytes();assert b[48:52]==b'data' and len(b)==56+n*8
             stems.append([v[0] for v in struct.iter_unpack('<f',b[56:])])
         err=max(abs(sum(v)-x) for v,x in zip(zip(*stems),mix));assert err<=1e-5
+        graph=root/'remix.raw';subprocess.run([str(exe),'audio-graph',str(out/'audio-graph.json'),str(graph),'0',str(n)],check=True)
+        g=[v[0] for v in struct.iter_unpack('<f',graph.read_bytes())];assert len(g)==len(mix);graph_error=max(abs(v-x) for v,x in zip(g,mix));assert graph_error<=1e-5
         quality={name:dict(si_sdr_db=sisdr(stem,truth),mixture_si_sdr_db=sisdr(mix,truth)) for name,stem,truth in zip(['bass_band','harmonic','percussive'],stems,[bass,harm,perc])}
-        report=dict(scope='synthetic known-source stereo fixture; not instrument identity or music corpus',frames=n,reconstruction_max_error=err,quality=quality,process_seconds=elapsed,realtime_factor=elapsed/(n/48000),native_receipt=r)
+        report=dict(scope='synthetic known-source stereo fixture; not instrument identity or music corpus',frames=n,reconstruction_max_error=err,graph_reconstruction_max_error=graph_error,quality=quality,process_seconds=elapsed,realtime_factor=elapsed/(n/48000),native_receipt=r)
         P('e14-native-receipt.json').write_text(json.dumps(report,indent=2,allow_nan=False));print(json.dumps(report))
         assert all(v['si_sdr_db']>v['mixture_si_sdr_db'] for v in quality.values()),'synthetic source separation failed'
         bad=subprocess.run([str(exe),'audio-separate',str(source),'0'*64,str(root/'bad')],capture_output=True);assert bad.returncode!=0 and not (root/'bad').exists()

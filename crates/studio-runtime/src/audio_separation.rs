@@ -36,11 +36,13 @@ pub fn run(input:&Path,expected:&str,out:&Path,r:&Runner)->Result<Value>{
  for w in &mut writers{w.flush()?;w.get_ref().sync_all()?;}drop(writers);
  lease.verify(&||r.check().is_err())?;
  let stems:Vec<_>=sep::NAMES.iter().enumerate().map(|(i,name)|->Result<Value>{let file=format!("{name}.wav");let p=stage.0.join(&file);if fs::metadata(&p)?.len()!=56+n as u64*8{return Err(err("E14 WAV size mismatch"))}Ok(json!({"name":name,"file":file,"sha256":hash(&p)?,"samples_per_channel":n,"peak":peaks[i],"rms":(energy[i]/(2*n)as f64).sqrt()}))}).collect::<Result<_>>()?;
- let receipt=json!({"engine":"native_e14_hpss_v1","source_sha256":expected,"decoded_pcm_sha256":decoded,"source_channels":audio[0]["channels"],"sample_rate":48000,"channels":2,"samples_per_channel":n,"stems":stems,"blocks":blocks,"spectral_frames_including_context":transforms,"max_reconstruction_error":max,"processing_ms":timer.elapsed().as_millis(),"applied":false,"scope":"spectral components, not semantic instruments; exact decoded PCM sample origin, not video PTS"});
+ let graph_supported=n as u64*8+56<=512*1024*1024;
+ if graph_supported{let tracks:Vec<_>=stems.iter().map(|s|json!({"id":s["name"],"bus":"stems","gain":1.,"balance":0.,"mute":false,"solo":false,"clips":[{"path":s["file"],"sha256":s["sha256"],"at":0,"source_start":0,"frames":n,"gain_start":1.,"gain_end":1.}]})).collect();save_new(&stage.0.join("audio-graph.json"),&json!({"schema":1,"sample_rate":48000,"frames":n,"master_gain":1.,"buses":[{"id":"stems","gain":1.}],"tracks":tracks}))?;}
+ let receipt=json!({"audio_graph":if graph_supported{Some("audio-graph.json")}else{None},"engine":"native_e14_hpss_v1","source_sha256":expected,"decoded_pcm_sha256":decoded,"source_channels":audio[0]["channels"],"sample_rate":48000,"channels":2,"samples_per_channel":n,"stems":stems,"blocks":blocks,"spectral_frames_including_context":transforms,"max_reconstruction_error":max,"processing_ms":timer.elapsed().as_millis(),"applied":false,"scope":"spectral components, not semantic instruments; exact decoded PCM sample origin, not video PTS"});
  save_new(&stage.0.join("receipt.json"),&receipt)?;
  // Publication is create-new and receipt last; rollback on any failure.
  fs::create_dir(out)?;
- let publish=(||->Result<()>{for name in sep::NAMES{let file=format!("{name}.wav");fs::hard_link(stage.0.join(&file),out.join(&file))?;}fs::hard_link(stage.0.join("receipt.json"),out.join("receipt.json"))?;Ok(())})();
+ let publish=(||->Result<()>{for name in sep::NAMES{let file=format!("{name}.wav");fs::hard_link(stage.0.join(&file),out.join(&file))?;}if graph_supported{fs::hard_link(stage.0.join("audio-graph.json"),out.join("audio-graph.json"))?;}fs::hard_link(stage.0.join("receipt.json"),out.join("receipt.json"))?;Ok(())})();
  if publish.is_err(){let _=fs::remove_dir_all(out);}publish?;Ok(receipt)
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn float_wav_header(){let mut v=Vec::new();wav_header(&mut v,100).unwrap();assert_eq!(v.len(),56);assert_eq!(&v[..4],b"RIFF");assert_eq!(u32::from_le_bytes(v[4..8].try_into().unwrap()),848);assert_eq!(u32::from_le_bytes(v[52..56].try_into().unwrap()),800);}}
