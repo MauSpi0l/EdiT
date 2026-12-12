@@ -76,8 +76,8 @@ pub fn end(p:&Project)->Result<u64>{p.tracks.iter().flat_map(|t|&t.clips).map(|c
 pub fn dimensions(p:&Project,max_side:Option<u32>)->(u32,u32){if let Some(m)=max_side{let a=p.profile.width.max(p.profile.height);let m=m.min(a).max(2);(((p.profile.width as u64*m as u64/a as u64)as u32&!1).max(2),((p.profile.height as u64*m as u64/a as u64)as u32&!1).max(2))}else{(p.profile.width,p.profile.height)}}
 pub fn budget_default()->u64{let available=douno_performance::available_mib().unwrap_or(1024);(available/3).clamp(64,2048)*1024*1024}
 mod craft_timeline;
-#[derive(Clone,Copy,Debug,Default,serde::Serialize)]pub struct GraphicsStats{pub updates:u64,pub background_builds:u64,pub background_hits:u64,pub dirty_pixels:u64,pub full_pixels:u64,pub dirty_tiles:u64,pub reused_tiles:u64}
-struct GraphicResident{background:Vec<compositor::Pixel>,frame:Option<u64>,keys:Vec<[u8;32]>,scratch:Canvas}
+#[derive(Clone,Copy,Debug,Default,serde::Serialize)]pub struct GraphicsStats{pub updates:u64,pub background_builds:u64,pub background_hits:u64,pub dirty_pixels:u64,pub full_pixels:u64,pub dirty_tiles:u64,pub reused_tiles:u64,pub display_encoded_pixels:u64,pub display_reused_pixels:u64}
+struct GraphicResident{background:Vec<compositor::Pixel>,frame:Option<u64>,keys:Vec<[u8;32]>,scratch:Canvas,display:Option<Vec<u8>>}
 const GRAPHIC_TILE:usize=64;
 pub struct Engine<'a>{graphic_resident:Option<GraphicResident>,graphic_stats:GraphicsStats,graphic_extra:u64,hardware_admission:Vec<douno_media_io::gpu_decode::Admission>,hardware_layers:u64,hardware_in_frame:bool,craft:Option<craft_timeline::Pool>,craft_frames:u64,p:&'a Project,style:Style,sources:BTreeMap<String,Source>,decoders:BTreeMap<u64,Decoder>,canvas:Option<Canvas>,backend:gpu::Backend,tile_size:Option<usize>,proxy_side:Option<u32>,proxies:BTreeMap<u64,proxy::Reader>,proxy_reads:u64,bt:Vec<f32>,srgb:Vec<f32>,hdr:Option<hdr_delivery::Settings>,hdr_sdr:Vec<f32>,hdr_pq:Vec<f32>,hdr_hlg:Vec<f32>,hdr_workspace:Option<tiles::HdrWorkspace>,lut:Option<Lut3d>,default_layer:Layer,tracks:Vec<Vec<&'a Clip>>,cache:frame_cache::Cache,cache_frame:Vec<u8>,pub opens:u64,pub budget:u64,pub peak:u64,pub width:u32,pub height:u32,pub end:u64}
 impl<'a> Engine<'a>{
@@ -116,7 +116,7 @@ impl<'a> Engine<'a>{
  pub fn graphics_style(&self)->&Style{&self.style}
  pub fn graphics_stats(&self)->GraphicsStats{self.graphic_stats}
  /// Optional SDR pre-graphics background cache. Reserve enough for background and worst-case ROI scratch.
- pub fn enable_graphic_residency(&mut self)->bool{if self.tile_size.is_some()||self.hdr.is_some(){return false}if self.graphic_resident.is_some(){return true}let n=u64::from(self.width)*u64::from(self.height);let tiles=(self.width as u64).div_ceil(GRAPHIC_TILE as u64)*(self.height as u64).div_ceil(GRAPHIC_TILE as u64);let extra=n*16+GRAPHIC_TILE as u64*GRAPHIC_TILE as u64*32+tiles*320;let short=extra.saturating_sub(self.budget.saturating_sub(self.peak));if short>self.cache.limit()as u64{return false}if short>0{self.cache.shrink(self.cache.limit()-short as usize);self.peak-=short;}self.peak+=extra;let Ok(scratch)=Canvas::new(1,1)else{return false};self.graphic_resident=Some(GraphicResident{background:vec![],frame:None,keys:vec![],scratch});true}
+ pub fn enable_graphic_residency(&mut self)->bool{if self.tile_size.is_some()||self.hdr.is_some(){return false}if self.graphic_resident.is_some(){return true}let n=u64::from(self.width)*u64::from(self.height);let tiles=(self.width as u64).div_ceil(GRAPHIC_TILE as u64)*(self.height as u64).div_ceil(GRAPHIC_TILE as u64);let extra=n*16+GRAPHIC_TILE as u64*GRAPHIC_TILE as u64*32+tiles*320;let short=extra.saturating_sub(self.budget.saturating_sub(self.peak));if short>self.cache.limit()as u64{return false}if short>0{self.cache.shrink(self.cache.limit()-short as usize);self.peak-=short;}self.peak+=extra;let Ok(scratch)=Canvas::new(1,1)else{return false};let display=if self.peak.checked_add(n*3).is_some_and(|p|p<=self.budget){self.peak+=n*3;Some(vec![])}else{None};self.graphic_resident=Some(GraphicResident{background:vec![],frame:None,keys:vec![],scratch,display});true}
  // Ordered content identity per tile: unchanged layers, masks, or order outside the
  // tile cannot affect its output. Temporal shutter conservatively covers all tiles.
  fn graphic_keys(style:&Style,frame:u64,w:usize,h:usize)->Result<Vec<[u8;32]>>{
@@ -135,13 +135,13 @@ impl<'a> Engine<'a>{
   Ok(keys.into_iter().map(|k|k.finalize().into()).collect())
  }
  fn try_graphic_resident(&mut self,f:u64,cancel:&dyn Fn()->bool)->Result<bool>{
-  let Some(r)=&mut self.graphic_resident else{return Ok(false)};if r.frame!=Some(f){r.frame=None;return Ok(false)}
-  let w=self.width as usize;let h=self.height as usize;let nx=w.div_ceil(GRAPHIC_TILE);let next=Self::graphic_keys(&self.style,f,w,h)?;if next.len()!=r.keys.len(){r.frame=None;return Ok(false)}
+  let Some(r)=&mut self.graphic_resident else{return Ok(false)};if r.frame!=Some(f){r.frame=None;if let Some(rgb)=&mut r.display{rgb.clear();}return Ok(false)}
+  let w=self.width as usize;let h=self.height as usize;let nx=w.div_ceil(GRAPHIC_TILE);let next=Self::graphic_keys(&self.style,f,w,h)?;if next.len()!=r.keys.len(){r.frame=None;if let Some(rgb)=&mut r.display{rgb.clear();}return Ok(false)}
   // A cancelled update must never leave a partially valid cache.
   r.frame=None;
   let canvas=self.canvas.as_mut().ok_or("Resident canvas missing")?;
   let mut prepared=None;
-  for(i,k)in next.iter().enumerate(){if cancel(){return Err("Resident graphic cancelled".into())}if *k==r.keys[i]{self.graphic_stats.reused_tiles+=1;continue}
+  for(i,k)in next.iter().enumerate(){if cancel(){return Err("Resident graphic cancelled".into())}if *k==r.keys[i]{self.graphic_stats.reused_tiles+=1;if r.display.as_ref().is_some_and(|v|v.len()==w*h*3){self.graphic_stats.display_reused_pixels+=(GRAPHIC_TILE.min(w-(i%nx)*GRAPHIC_TILE)*GRAPHIC_TILE.min(h-(i/nx)*GRAPHIC_TILE))as u64;}continue}
    if prepared.is_none(){prepared=Some(graphic_matte::Prepared::with_spatial(&self.style.motion,&self.style.graphic_mattes,&self.style.spatial_titles,f,w,h)?);}
    let x=(i%nx)*GRAPHIC_TILE;let y=(i/nx)*GRAPHIC_TILE;let rw=GRAPHIC_TILE.min(w-x);let rh=GRAPHIC_TILE.min(h-y);
    let roi=&mut r.scratch;roi.reset_region(w,h,x,y,rw,rh);
@@ -149,6 +149,7 @@ impl<'a> Engine<'a>{
    roi.motion_matted(prepared.as_ref().unwrap(),cancel)?;
    if cancel(){return Err("Resident graphic cancelled".into())}
    for j in 0..rh{canvas.pixels[(y+j)*w+x..(y+j)*w+x+rw].copy_from_slice(&roi.pixels[j*rw..(j+1)*rw]);}
+   if let Some(rgb)=&mut r.display{if rgb.len()==w*h*3{for j in 0..rh{let offset=((y+j)*w+x)*3;compositor::encode_display_pixels(&roi.pixels[j*rw..(j+1)*rw],&mut rgb[offset..offset+rw*3]);}self.graphic_stats.display_encoded_pixels+=(rw*rh)as u64;}}
    self.graphic_stats.dirty_pixels+=(rw*rh)as u64;self.graphic_stats.dirty_tiles+=1;
   }
   self.graphic_stats.full_pixels+=(w*h)as u64;self.graphic_stats.background_hits+=1;r.keys=next;r.frame=Some(f);Ok(true)
@@ -208,7 +209,7 @@ impl<'a> Engine<'a>{
   let bytes=bands.iter().map(|(_,b)|b.len()as u64).sum::<u64>();
   if self.peak.checked_add(bytes).is_none_or(|v|v>self.budget){return Err("HDR monitor band budget exceeded".into())}Ok(())
  }
- fn frame_bytes_inner(&mut self,f:u64,display:bool,linear:bool,packed:bool,bands:&[(usize,&[u8])],transform:Option<&hdr_pipeline::BrowserTransform>,sink:Option<&mut dyn tiles::HdrSurfaceSink>,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{let Some(tile)=self.tile_size else{let c=self.frame(f,cancel)?;if display{c.rgb8_display(out)}else{c.rgb48(out)}return Ok(())};let active=self.active_clips(f)?;self.retain(&active);
+ fn frame_bytes_inner(&mut self,f:u64,display:bool,linear:bool,packed:bool,bands:&[(usize,&[u8])],transform:Option<&hdr_pipeline::BrowserTransform>,sink:Option<&mut dyn tiles::HdrSurfaceSink>,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{let Some(tile)=self.tile_size else{self.frame(f,cancel)?;let c=self.canvas.as_ref().ok_or("Canvas missing")?;if display{if let Some(rgb)=self.graphic_resident.as_mut().and_then(|r|r.display.as_mut()){if rgb.len()!=c.pixels.len()*3{c.rgb8_display(rgb);self.graphic_stats.display_encoded_pixels+=c.pixels.len()as u64;}out.clear();out.extend_from_slice(rgb);}else{c.rgb8_display(out);self.graphic_stats.display_encoded_pixels+=c.pixels.len()as u64;}}else{c.rgb48(out)}return Ok(())};let active=self.active_clips(f)?;self.retain(&active);
  if let (Some(s),Some(p))=(sink.as_ref(),self.style.scene_program.as_ref()){let ready=p.prepare_gamut(f,douno_color::craft_full::Gamut::Bt2020)?;let passes=ready.resident_passes().ok_or("CE2 resident HDR requires supported GPU passes")?;if !passes.is_empty()&&!s.supports_scene_passes(){return Err("Resident sink lacks CE2 support".into())}}let mut sink=sink;if let Some(ref mut sink)=sink{sink.begin_native_frame(&active.iter().map(|c|c.id).collect::<Vec<_>>())?;}
  let mut native_layers=BTreeMap::<u64,tiles::NativeLayer>::new();
  let mut shared=BTreeMap::<(&str,usize),u64>::new();let mut owners=BTreeMap::<u64,u64>::new();for c in &active{if cancel(){return Err("frame request cancelled".into())}let s=&self.sources[&c.asset_id];let ordinal=s.ordinal(crate::retime::sample(&self.p.profile,c,self.style.retime.get(&c.id),f-c.start_frame)?)?;
@@ -252,7 +253,7 @@ impl<'a> Engine<'a>{
   }
   if strict&&admitted==0{return Err("no source qualified for strict hardware preview".into())}Ok(())
  }
- pub fn reset_decoders(&mut self){if let Some(r)=&mut self.graphic_resident{r.frame=None;}self.decoders.clear();self.proxies.clear();if let Some(p)=&mut self.craft{p.clear();}}
+ pub fn reset_decoders(&mut self){if let Some(r)=&mut self.graphic_resident{r.frame=None;if let Some(rgb)=&mut r.display{rgb.clear();}}self.decoders.clear();self.proxies.clear();if let Some(p)=&mut self.craft{p.clear();}}
  /// Explicit experimental SDR monitor only, never proof, HDR, proxy or tiled export.
  pub fn enable_craft_timeline_preview(&mut self)->Result<()>{if self.tile_size.is_some()||self.hdr.is_some()||self.proxy_side.is_some()||self.opens!=0||self.sources.values().any(|s|!s.allow_seek){return Err("Craft timeline requires fresh original fast-preview engine".into())}if self.craft.is_some(){return Err("Craft preview already configured".into())}let pool=craft_timeline::Pool::new(self.budget.saturating_sub(self.peak))?;self.peak=self.peak.checked_add(pool.reserved()).ok_or("Craft budget overflow")?;self.craft=Some(pool);Ok(())}
  pub fn craft_preview_frames(&self)->u64{self.craft_frames}
