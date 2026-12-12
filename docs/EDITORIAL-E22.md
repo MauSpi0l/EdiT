@@ -6,3 +6,5 @@ Five cumulative inputs, Rust production, qualified CI and actual editor integrat
 4. E22.4: 3D glyph extrusion with holes/caps, tessellation (evaluate Lyon Rust), E17 calibrated placement/occlusion, material and lighting, selective frames, GPU budgets.
 5. E22.5: editor usability and production qualification, independent font/layout, real footage masks, typography render at 1080p/4K, GPU/CPU parity, export/undo, P50/P95/P99, RSS and reproducible corpus. No competitive superiority claim without comparable measurements.
 References: Adobe text animators and variable font axes, Fusion Follower, Microsoft OpenType GSUB/GPOS, RustyBuzz, Unicode Bidi, Lyon. No imported proprietary editor code. 
+
+E18.2 MCP compilation exposed missing `read_frames` import in commands; qualified `super::read_frames` on cumulative E22.1. E18 regression workflow also runs on E22 push. Prior E18.2 head remains failed; cumulative candidate must certify.
