@@ -129,3 +129,5 @@ pub fn render(g:&Graph,frame:u64,sources:&BTreeMap<String,Vec<Pixel>>,budget:u64
 pub mod incremental;
 
 pub mod mesh3d;
+
+pub mod reconstruction;
