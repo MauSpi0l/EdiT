@@ -3,7 +3,8 @@
 param(
  [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{40}$')][string]$ExpectedCommit,
  [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedExecutableSha256,
- [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64} = (Split-Path $PSScriptRoot -Parent),
+ [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedPresenterSha256,
+ [string]$BundleRoot = (Split-Path $PSScriptRoot -Parent),
  [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'BY-MAUCHRYS\Studio'),
  [Parameter(Mandatory)][string]$Ffmpeg,
  [Parameter(Mandatory)][string]$Ffprobe
