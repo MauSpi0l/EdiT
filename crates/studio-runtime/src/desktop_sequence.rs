@@ -22,6 +22,7 @@ fn shift_pair(a:[i16;2],delta:i16,lo:i16,hi:i16)->[i16;2]{let d=delta.clamp(lo-a
 struct GraphicGesture{tool:GraphicTool,center:Pos2,id:String,revision:u64,frame:u64,original:kt::Style,origin:Pos2,position:[f64;2],last:Option<String>}
 pub struct Workspace {
  wide_layout:bool,
+ ui_samples:crate::desktop_quality::Samples,
  panel:inspector::Panel,
  graphic_gesture:Option<GraphicGesture>,graphic_tool:GraphicTool,pick_scene:Option<studio::graphic_pick::PickScene>,
  style_template:Option<kt::Style>,new_title:String,new_title_frames:i64,title_timing:Option<(String,i64,i64)>,kinetic_edit:Option<(String,kt::Style,Vec<kt::AxisInfo>)>,title_edit:Option<(String,String,String)>,roto_first:u64,roto_end:u64,roto_seed:Option<(Seed,egui::TextureHandle)>,roto_points:Vec<[u32;2]>,roto_draft:Option<studio::timeline_tracking::roto::Draft>,roto_preview:Option<egui::TextureHandle>,roto_at:usize,roto_alpha:bool,roto_soft:bool,roto_reviewed:bool,
@@ -39,7 +40,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{wide_layout:false,panel:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,max_jump:15,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{wide_layout:false,ui_samples:Default::default(),panel:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,max_jump:15,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mezcla.edit").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,full_resolution:false,monitor:preview::Session::new(),native_graphic:None,hdr_status:String::new(),texture:None,texture_rgb:vec![],texture_dims:[0,0],upload_scratch:vec![],waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
@@ -315,7 +316,8 @@ impl Workspace {
  }
  pub fn update(&mut self,ctx:&egui::Context)->bool{
   if self.drag.is_none()&&self.graphic_gesture.is_none(){self.wide_layout=shell::wide_layout(ctx.screen_rect().size(),crate::desktop_ui::enabled());}
-  self.update_layout(ctx,self.wide_layout)
+  if !crate::desktop_ui::enabled(){return self.update_layout(ctx,self.wide_layout);}
+  let started=std::time::Instant::now();let back=self.update_layout(ctx,self.wide_layout);self.ui_samples.record(started.elapsed());back
  }
  fn update_layout(&mut self,ctx:&egui::Context,wide_layout:bool)->bool{
   self.poll(ctx);let old_style=self.kinetic_edit.as_ref().filter(|_|self.panel.desk.live).map(|k|k.1.clone());let busy=self.work.is_some();let mut back=false;
@@ -392,7 +394,7 @@ impl Workspace {
       if let Some(p)=&self.panel.reference{ui.label(p.file_name().unwrap_or_default().to_string_lossy());compare=ui.button("Comparar con el montaje").clicked();}
       ui.label(&self.panel.report);
      });
-     ui.collapsing("Respuesta del visor",|ui|self.panel.performance(ui));
+     ui.collapsing("Respuesta del visor",|ui|{self.panel.performance(ui);if crate::desktop_ui::enabled(){self.ui_samples.show(ui);}});
      ui.separator();ui.label("Nombre de pista");ui.text_edit_singleline(&mut self.new_track);
      if ui.button("Añadir pista de video").clicked(){action=Some(Action::Edit{ops:vec![Edit::AddVideoTrack{id:self.new_track.clone()}]});}
      if ui.button("Añadir pista de diálogo").on_hover_text("Usa el nombre escrito arriba, por ejemplo A3").clicked(){
@@ -784,10 +786,10 @@ impl Workspace {
      let painter=ui.painter();
      let clip=ui.clip_rect();
      let ruler_rect=Rect::from_min_max(egui::pos2(x0,canvas.top()),egui::pos2(canvas.right(),y0));
-     for &(mark,strength) in &self.panel.hits{if strength>=self.panel.threshold{let x=x0+mark as f32*scale;painter.line_segment([egui::pos2(x,y0-8.),egui::pos2(x,y0)],Stroke::new(2.,Color32::GOLD));}}
+     for &(mark,strength) in &self.panel.hits{if strength>=self.panel.threshold{let x=x0+mark as f32*scale;if !crate::desktop_quality::visible_x(clip,x,x){continue}painter.line_segment([egui::pos2(x,y0-8.),egui::pos2(x,y0)],Stroke::new(2.,Color32::GOLD));}}
      if let Some(Edit::Assembly{cuts,remove,..})=&self.panel.desk.plan{
-      for [a,b] in remove{painter.rect_filled(Rect::from_min_max(egui::pos2(x0+*a as f32*scale,canvas.top()),egui::pos2(x0+*b as f32*scale,y0)),0.,Color32::from_rgba_unmultiplied(225,65,55,115));}
-      for at in cuts{let x=x0+*at as f32*scale;painter.line_segment([egui::pos2(x,canvas.top()),egui::pos2(x,y0)],Stroke::new(2.,Color32::LIGHT_GREEN));}
+      for [a,b] in remove{if !crate::desktop_quality::visible_x(clip,x0+*a as f32*scale,x0+*b as f32*scale){continue}painter.rect_filled(Rect::from_min_max(egui::pos2(x0+*a as f32*scale,canvas.top()),egui::pos2(x0+*b as f32*scale,y0)),0.,Color32::from_rgba_unmultiplied(225,65,55,115));}
+      for at in cuts{let x=x0+*at as f32*scale;if !crate::desktop_quality::visible_x(clip,x,x){continue}painter.line_segment([egui::pos2(x,canvas.top()),egui::pos2(x,y0)],Stroke::new(2.,Color32::LIGHT_GREEN));}
      }
      let rr=ui.interact(ruler_rect,ui.id().with("ruler"),egui::Sense::click_and_drag());
      if !busy&&(rr.clicked()||rr.dragged()){if let Some(p)=rr.interact_pointer_pos(){self.frame=(((p.x-x0)/scale).round().max(0.) as u64).min(max);seek=true;}}
@@ -796,7 +798,7 @@ impl Workspace {
      for f in (first..=seq.frames).step_by(step as usize){
       let x=x0+f as f32*scale;if x>clip.right(){break}
       painter.line_segment([egui::pos2(x,canvas.top()),egui::pos2(x,canvas.bottom())],Stroke::new(1.,Color32::from_gray(42)));
-      painter.text(egui::pos2(x+2.,canvas.top()+3.),egui::Align2::LEFT_TOP,format!("{:.1}",f as f64/fps),egui::FontId::monospace(10.),Color32::GRAY);
+      painter.text(egui::pos2(x+2.,canvas.top()+3.),egui::Align2::LEFT_TOP,format!("{:.1}",f as f64/fps),egui::FontId::monospace(10.),crate::desktop_quality::ruler_text());
      }
      for (row,t) in rows.iter().enumerate(){
       let y=y0+row as f32*rh;
@@ -811,11 +813,12 @@ impl Workspace {
        let col=if self.selection.as_ref()==Some(&i.id){crate::desktop_ui::accent()}else{match t.role{Role::Video=>Color32::from_rgb(90,101,144),Role::Graphics=>Color32::from_rgb(135,102,159),Role::Dialogue=>Color32::from_rgb(75,131,115),Role::Music=>Color32::from_rgb(89,115,96)}};
        let role_color=match t.role{Role::Video=>crate::desktop_ui::tokens::VIDEO,Role::Graphics=>crate::desktop_ui::tokens::GRAPHICS,Role::Dialogue=>crate::desktop_ui::tokens::DIALOGUE,Role::Music=>crate::desktop_ui::tokens::AMBIENCE};
        components::paint_clip(painter,r,self.selection.as_ref()==Some(&i.id),col,role_color);
-       let text=match &i.source{Source::Composition(id)=>seq.compositions.get(id).map(|c|c.text.clone()).unwrap_or_else(||i.id.clone()),Source::Media(id)|Source::Loop(id)=>seq.assets.get(id).and_then(|a|std::path::Path::new(&a.path).file_name()).map(|x|x.to_string_lossy().into_owned()).unwrap_or_else(||i.id.clone())};
-       if r.width()>24.{painter.with_clip_rect(r.intersect(clip)).text(r.left_center()+Vec2::new(5.,0.),egui::Align2::LEFT_CENTER,format!("{}{}",if i.locked{"🔒 "}else{""},text),egui::FontId::proportional(11.),Color32::WHITE);}
+       let text=||match &i.source{Source::Composition(id)=>seq.compositions.get(id).map(|c|c.text.clone()).unwrap_or_else(||i.id.clone()),Source::Media(id)|Source::Loop(id)=>seq.assets.get(id).and_then(|a|std::path::Path::new(&a.path).file_name()).map(|x|x.to_string_lossy().into_owned()).unwrap_or_else(||i.id.clone())};
+       if r.width()>24.{painter.with_clip_rect(r.intersect(clip)).text(r.left_center()+Vec2::new(5.,0.),egui::Align2::LEFT_CENTER,format!("{}{}",if i.locked{"🔒 "}else{""},text()),egui::FontId::proportional(11.),Color32::WHITE);}
        if t.role==Role::Video&&!busy{
         if self.trim_edges&&!i.locked{for x in [r.left()+1.,r.right()-1.]{painter.line_segment([egui::pos2(x,r.top()),egui::pos2(x,r.bottom())],Stroke::new(2.,IRIS));}}
         let res=ui.interact(r,ui.id().with(&i.id),egui::Sense::click_and_drag());
+        crate::desktop_quality::describe_clip(&res,painter,||format!("{} · {} · cuadros {} a {}{}",t.id,text(),a,b,if i.locked{" · bloqueado"}else{""}));
         if res.clicked(){picked=Some(i.id.clone());self.frame=a as u64;seek=true;}
         if res.drag_started_by(egui::PointerButton::Primary)&&!i.locked{
          if let Some(origin)=ctx.input(|i|i.pointer.press_origin()){let edge=if !self.trim_edges{0}else if origin.x<r.center().x{-1}else{1};picked=Some(i.id.clone());self.drag=Some(Drag{edge,end:b,id:i.id.clone(),start:a,track:t.id.clone(),destination:t.id.clone(),candidate:if edge==1{b}else{a},origin_x:origin.x,valid:true});}

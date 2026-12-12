@@ -49,6 +49,15 @@ pub fn enabled() -> bool {
     *ENABLED.get_or_init(|| flag_value(std::env::var(FLAG).ok().as_deref()))
 }
 
+pub fn reduced_motion() -> bool {
+    static REDUCED: OnceLock<bool> = OnceLock::new();
+    *REDUCED.get_or_init(|| flag_value(std::env::var("EDIT_UI_REDUCED_MOTION").ok().as_deref()))
+}
+
+fn animation_seconds(reduced: bool) -> f32 {
+    if reduced { 0.0 } else { tokens::TRANSITION_SECONDS }
+}
+
 fn accent_for(restyle: bool) -> Color32 {
     if restyle { tokens::ACCENT } else { LEGACY_ACCENT }
 }
@@ -99,7 +108,7 @@ fn apply_if_enabled(ctx: &egui::Context, restyle: bool) {
     style.text_styles.insert(TextStyle::Button, FontId::proportional(BODY_SIZE));
     style.text_styles.insert(TextStyle::Heading, FontId::proportional(HEADING_SIZE));
     // egui built-in interaction timing only; no perpetual repaint or video animation.
-    style.animation_time = TRANSITION_SECONDS;
+    style.animation_time = animation_seconds(reduced_motion());
     ctx.set_style(style);
 }
 
@@ -137,7 +146,13 @@ mod tests {
         assert_eq!(style.visuals.widgets.inactive.fg_stroke.color, tokens::TEXT);
         assert_eq!(style.visuals.widgets.hovered.bg_fill, tokens::HOVER);
         assert_eq!(style.text_styles.get(&TextStyle::Monospace), before.text_styles.get(&TextStyle::Monospace));
-        assert_eq!(style.animation_time, tokens::TRANSITION_SECONDS);
+        assert_eq!(style.animation_time, animation_seconds(reduced_motion()));
+    }
+
+    #[test]
+    fn desktop_sequence_theme_reduced_motion_has_no_theme_transition() {
+        assert_eq!(animation_seconds(true), 0.0);
+        assert_eq!(animation_seconds(false), tokens::TRANSITION_SECONDS);
     }
 
     fn luminance(c: Color32) -> f64 {

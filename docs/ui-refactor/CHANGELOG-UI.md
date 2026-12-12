@@ -19,3 +19,8 @@
 - Candidato dependiente del AppShell 5c154f2 en rama aislada, sin mover PR #121.
 - Fila superior de tres paneles y timeline inferior ancho con separador horizontal; compact fallback y protección de cambio de modo durante gesto.
 - Dos pruebas nuevas, geometría y corte desde layout ancho contra journal real. Pendientes CI, lint y captura Windows; no es migración de todas las pantallas ni docking completo.
+
+## Q01 — calidad y trazabilidad
+- Movimiento reducido común; semántica y foco para hit targets existentes de video; texto de regla contrastado.
+- Culling de marcadores/propuestas fuera de pantalla, construcción diferida de etiquetas y métricas UI de 120 muestras.
+- Registro de integración y backlog común de Studio, tres pruebas adicionales. Candidato dependiente, no certificado ni fusionado.

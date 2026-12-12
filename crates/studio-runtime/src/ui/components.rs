@@ -1,13 +1,7 @@
 //! Shared presentation adapters around existing egui widgets and painter geometry.
 use crate::desktop_ui::{self, tokens};
 use eframe::egui::{self, Color32, RichText, Stroke, Ui};
-use std::sync::OnceLock;
-
-fn reduced_motion() -> bool {
-    static REDUCED: OnceLock<bool> = OnceLock::new();
-    *REDUCED.get_or_init(|| std::env::var("EDIT_UI_REDUCED_MOTION").ok().as_deref() == Some("1"))
-}
-
+ 
 pub fn heading(ui: &mut Ui, label: &str) -> egui::Response {
     if desktop_ui::enabled() {
         ui.label(RichText::new(label).size(tokens::HEADING_SIZE).strong().color(tokens::TEXT))
@@ -26,7 +20,7 @@ pub fn action(ui: &mut Ui, enabled: bool, label: impl Into<egui::WidgetText>, pr
     let response = ui.add_enabled(enabled, button);
     if desktop_ui::enabled() && enabled && ui.is_enabled() {
         let hover = response.hovered();
-        let t = if reduced_motion() {
+        let t = if desktop_ui::reduced_motion() {
             if hover { 1.0 } else { 0.0 }
         } else {
             ui.ctx().animate_bool_with_time(response.id.with("ui-hover"), hover, tokens::TRANSITION_SECONDS)
