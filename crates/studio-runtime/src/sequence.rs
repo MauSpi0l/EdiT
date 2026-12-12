@@ -7,6 +7,7 @@ use douno_linear_render::{self as linear, compositor::{Style, Layer}};
 use std::collections::BTreeMap;
 
 struct Prepared {
+    groups:Vec<super::graphic_pick::Binding>,
     timeline: core::Project,
     style: Style,
     original: Project,
@@ -45,7 +46,7 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
     let mut assets=BTreeMap::new();
     let mut tracks=Vec::new();
     let mut dialogue=Vec::new();
-    let mut style=Style::default();
+    let mut style=Style::default();let mut groups=vec![];
     if hdr.is_some(){if let Some(v)=std::env::var_os("EDIT_HDR_RENDER_PROVIDER"){style.render.provider=match v.to_str(){Some("cpu")=>linear::tiles::Provider::Cpu,Some("gpu")=>linear::tiles::Provider::Gpu,Some("auto")=>linear::tiles::Provider::Auto,_=>return Err(err("EDIT_HDR_RENDER_PROVIDER must be cpu, auto or gpu"))};}}
     let mut next=1u64;
     let mut music_count=0;
@@ -162,6 +163,7 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
                         layer.start+=at; layer.end+=at;
                     }
                     if let Some(cfg)=title_style.as_ref().filter(|s|s.spatial.is_some()){let t=linear::spatial_title::Title::from_layers(&style.motion.layers[before..],cfg.spatial.as_ref().unwrap(),cfg.rgb,cfg.opacity)?;style.spatial_titles.push(t);for layer in &mut style.motion.layers[before..]{layer.opacity=douno_motion_graphics::Scalar::Constant(0.);}}
+                    groups.push(super::graphic_pick::Binding{id:i.id.clone(),layers:before..style.motion.layers.len(),spatial:title_style.as_ref().filter(|s|s.spatial.is_some()).map(|_|style.spatial_titles.len()-1)});
                     for fx_id in &i.effects{let fx=doc.effects.get(fx_id).ok_or("Missing graphic matte")?;if fx.domain=="title_style_v1"{continue}if fx.owner!=i.id||fx.domain!="graphic_matte_v1"||fx.digest!=key(&fx.parameters)?{return Err(err("Invalid graphic effect"))}let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;commands::graphic_matte_binding(&doc,&op)?;let commands::Edit::SetGraphicMatte{mask,inside,first,..}=op else{return Err(err("Invalid graphic matte operation"))};let dims=if let Some(v)=geometry_cache.get(asset){*v}else{let v=source_geometry(r,Path::new(&s.path),hdr.is_none()&&original.assume_sdr)?;geometry_cache.insert(asset.clone(),v);v};style.graphic_mattes.push(linear::graphic_matte::GraphicMatte{layers:style.motion.layers[before..].iter().map(|l|l.id.clone()).collect(),start:u64::try_from(owner.timeline.start.ticks)?.checked_add(first).ok_or("Graphic matte range overflow")?,mask,source_size:dims.map(|v|v as u32),cover:original.fit=="cover",inside});}
                 }
             }
@@ -180,7 +182,7 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
         let e=if let Some(cfg)=hdr{linear::Engine::new_hdr(&timeline,&style,linear::budget_default(),cfg)?}else{linear::Engine::new_tiled(&timeline,&style,None,linear::budget_default(),original.assume_sdr)?};
         for (_,s) in &dialogue {if e.audio_aligned(&s.sha256)!=Some(true){return Err(err("Dialogue source A/V origins differ or are unknown; conform or sync explicitly"))}}
     }
-    Ok(Prepared{timeline,style,original,dialogue,dialogue_tracks,standalone_audio,status,frames,input_hash})
+    Ok(Prepared{groups,timeline,style,original,dialogue,dialogue_tracks,standalone_audio,status,frames,input_hash})
 }
 pub fn proof(journal:&Path,frame:u64,side:u32,out:&Path,r:&Runner)->Result<Value>{
     let p=prepare(journal,r)?;
@@ -284,15 +286,17 @@ pub(crate) fn prepare_preview(journal:&Path, revision:u64, document_hash:&str)->
 }
 
 /// Render-only edit on a verified immutable revision. No journal writes or undo entries.
-pub(crate) fn prepare_graphic_draft(journal:&Path,revision:u64,document_hash:&str,edit:&commands::Edit)->Result<(core::Project,Style,bool)>{
+pub(crate) fn prepare_graphic_draft(journal:&Path,revision:u64,document_hash:&str,edit:&commands::Edit)->Result<(core::Project,Style,bool,Vec<super::graphic_pick::Binding>)>{
  let (mut doc,original,status)=commands::render_snapshot(journal)?;
  if status.revision!=revision||status.document_sha256!=document_hash{return Err(err("Stale graphic draft; reload timeline"))}
  let commands::Edit::SetTitleStyle{id,style}=edit else{return Err(err("Graphic draft requires one title style"))};
  let unchanged=commands::title_style(&doc,id)?.as_ref().is_some_and(|old|serde_json::to_value(old).ok()==serde_json::to_value(style).ok());
  if !unchanged{doc=commands::apply(&doc,std::slice::from_ref(edit))?;}
  let p=prepare_snapshot(doc,original,status,&Runner::default(),None,None)?;
- Ok((p.timeline,p.style,p.original.assume_sdr))
+ Ok((p.timeline,p.style,p.original.assume_sdr,p.groups))
 }
+
+pub(crate) fn prepare_visual_preview(journal:&Path,revision:u64,document_hash:&str)->Result<(core::Project,Style,bool,Vec<super::graphic_pick::Binding>)>{let p=prepare(journal,&Runner::default())?;if p.status.revision!=revision||p.status.document_sha256!=document_hash{return Err(err("Journal changed; reload timeline"))}Ok((p.timeline,p.style,p.original.assume_sdr,p.groups))}
 
 pub(crate) fn prepare_hdr_monitor(journal:&Path,revision:u64,document_hash:&str)->Result<(core::Project,Style,bool)>{
  let p=prepare_mode(journal,&Runner::default(),Some(&linear::hdr_delivery::Settings::default()))?;
