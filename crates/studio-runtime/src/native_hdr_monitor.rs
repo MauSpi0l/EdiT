@@ -5,10 +5,21 @@ use std::{collections::VecDeque,process::Child,sync::mpsc,time::Instant};
 const WINDOW_BYTES:usize=32*1024*1024;
 const CACHE_BYTES:usize=2*WINDOW_BYTES;
 type FramePacket=(u64,Arc<Vec<u8>>,mpsc::SyncSender<Result<()>>);
+// Installed distributions bind both executables to the same build receipt.
+// Development trees without INSTALL-CONFIG retain the explicit local helper contract.
+fn verified_helper(p:&Path)->Result<()>{
+ let dir=p.parent().ok_or("HDR helper directory")?;let config=dir.join("INSTALL-CONFIG.json");
+ if !config.exists(){return Ok(())}
+ let md=fs::symlink_metadata(&config)?;if !md.is_file()||md.file_type().is_symlink()||md.len()>65536{return Err(err("HDR installation config invalid"))}
+ let bytes=fs::read(config)?;let v:Value=serde_json::from_slice(bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&bytes))?;
+ let expected=v["presenter_sha256"].as_str().ok_or("HDR presenter hash missing")?;
+ if expected.len()!=64||!expected.bytes().all(|v|v.is_ascii_hexdigit())||!hash(p)?.eq_ignore_ascii_case(expected){return Err(err("HDR presenter hash mismatch"))}
+ Ok(())
+}
 fn helper()->Option<PathBuf>{
  if !cfg!(windows){return None}
  let p=std::env::current_exe().ok()?.parent()?.join("edit-hdr-presenter.exe");
- p.is_file().then_some(p)
+ (p.is_file()&&verified_helper(&p).is_ok()).then_some(p)
 }
 pub(crate) fn available()->bool{helper().is_some()}
 pub(crate) fn primary_hdr_candidate()->bool{
@@ -84,6 +95,7 @@ impl Monitor{
  }
  fn prepare_inner(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32,total:u64,w:usize,h:usize)->Result<Value>{
   let timer=Instant::now();
+  let _route=resident_hdr::HdrRoute::configured()?;
   let cap=Self::batch_limit(w,h);
   if !available()||count==0||count as usize>cap||start.checked_add(count as u64).is_none_or(|z|z>total){return Err(err("HDR presenter or frame-window budget unavailable"))}
   if self.key.as_ref().is_none_or(|(r,d)|*r!=rev||d!=digest)||self.w!=w||self.h!=h{
@@ -134,7 +146,7 @@ impl Monitor{
    while self.bytes+e.bytes.len()>CACHE_BYTES||self.cache.len()>=16{if let Some(old)=self.cache.pop_front(){self.bytes-=old.bytes.len()}else{break}}
    self.bytes+=e.bytes.len();self.cache.push_back(e);
   }
-  Ok(json!({"format":"pq10_rec2020","start":start,"count":count,"width":w,"height":h,"cache_bytes":self.bytes,"cache_hits":hits,"decoder_opens":opens,"prepare_ms":timer.elapsed().as_millis(),"scope":"native frame ready; no physical measurement"}))
+  Ok(json!({"format":"pq10_rec2020","start":start,"count":count,"width":w,"height":h,"cache_bytes":self.bytes,"cache_hits":hits,"decoder_opens":opens,"prepare_ms":timer.elapsed().as_millis(),"active_route":"cpu_pq10_pipe","scope":"native frame ready; no physical measurement"}))
  }
  pub(crate) fn prepare_verified(&mut self,j:&Path,rev:u64,digest:&str,start:u64,count:u32,total:u64,w:usize,h:usize)->Result<Value>{
   let result=self.prepare_inner(j,rev,digest,start,count,total,w,h);match &result{Ok(v)=>self.last_prepare=Some(v.clone()),Err(_)=>self.clear()}result
@@ -169,7 +181,7 @@ impl Monitor{
    Ok(json!({"frame":frame,"present_ack_ms":t.elapsed().as_millis(),"scope":"DXGI Present returned S_OK; not actual displayed event"}))
   })();match &result{Ok(v)=>self.last_present=Some(v.clone()),Err(_)=>self.clear()}result
  }
- pub(crate) fn stats(&self)->Value{json!({"provider":if self.resident.is_some(){"d3d11_resident_texture"}else if self.presenter.is_some(){"cpu_pq10_pipe"}else{"closed"},"device_restarts":self.restarts,"last_prepare":self.last_prepare,"last_present":self.last_present,"physical_certified":false})}
+ pub(crate) fn stats(&self)->Value{json!({"provider":if let Some(s)=&self.resident{s.provider()}else if self.presenter.is_some(){"cpu_pq10_pipe"}else{"closed"},"device_restarts":self.restarts,"last_prepare":self.last_prepare,"last_present":self.last_present,"physical_certified":false})}
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn bounded_windows(){assert_eq!(Monitor::batch_limit(1920,1080),4);assert_eq!(Monitor::batch_limit(3840,2160),1);assert_eq!(Monitor::batch_limit(0,0),0);assert_eq!(Monitor::batch_limit(320,180),8);}}
 
@@ -183,3 +195,5 @@ impl Monitor{
   assert!(recovery_frames(vec![],u64::MAX,1,2).is_err());
  }
 }
+
+#[cfg(test)]mod e13_helper_tests{use super::*;#[test]fn installed_helper_hash_contract(){let root=Temp::new(&std::env::temp_dir()).unwrap();let p=root.0.join("edit-hdr-presenter.exe");fs::write(&p,b"presenter").unwrap();assert!(verified_helper(&p).is_ok());let config=root.0.join("INSTALL-CONFIG.json");fs::write(&config,serde_json::to_vec(&json!({"presenter_sha256":hash(&p).unwrap()})).unwrap()).unwrap();assert!(verified_helper(&p).is_ok());fs::write(&p,b"tampered").unwrap();assert!(verified_helper(&p).is_err());}}
