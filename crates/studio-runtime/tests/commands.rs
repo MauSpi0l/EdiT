@@ -603,3 +603,23 @@ fn e225_position_key_transaction(){
  let q=f.0.join("e225-after.ppm");douno_studio::sequence::proof(&f.journal(),30,160,&q,&r).unwrap();assert_ne!(fs::read(p).unwrap(),fs::read(q).unwrap());
  f.request(2,"e225-undo-style",Action::Undo).unwrap();f.request(3,"e225-undo-title",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e231_live_graphic_draft(){
+ use douno_studio::{preview::{Session,Mode,Frame},typography::kinetic as kt};
+ use std::time::{Instant,Duration};
+ fn frame(s:&Session)->Frame{let deadline=Instant::now()+Duration::from_secs(60);loop{if let Some(v)=s.take(){return v.unwrap()}assert!(Instant::now()<deadline,"monitor deadline");std::thread::sleep(Duration::from_millis(5));}}
+ let f=Fixture::new_mode(true);let before=f.status();let id="g:e231:test".to_string();let hash=kt::journal_font_digest(&f.journal()).unwrap();
+ f.request(0,"create-live",Action::Edit{ops:vec![Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"AV".into(),start_frame:10,frames:60,font_sha256:hash.clone()}]}).unwrap();
+ let base=f.status();let monitor=Session::new();monitor.request_sequence(f.journal(),base.revision,base.document_sha256.clone(),30,Mode::Fast);let original=frame(&monitor);
+ let mut style=kt::Style::default();style.font_sha256=Some(hash);style.size=200;style.position=[-250,100];
+ monitor.request_graphic_draft(f.journal(),base.revision,base.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();
+ style.position=[350,-100];monitor.request_graphic_draft(f.journal(),base.revision,base.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();
+ let draft=frame(&monitor);assert_ne!(draft.rgb,original.rgb);assert_eq!(f.status().document_sha256,base.document_sha256);assert_eq!(f.status().revision,base.revision);
+ f.request(1,"commit-live",Action::Edit{ops:vec![Edit::SetTitleStyle{id:id.clone(),style:style.clone()}]}).unwrap();
+ let committed=f.status();monitor.request_sequence(f.journal(),committed.revision,committed.document_sha256.clone(),30,Mode::Fast);assert_eq!(frame(&monitor).rgb,draft.rgb);
+ monitor.request_graphic_draft(f.journal(),base.revision,base.document_sha256.clone(),30,id,style).unwrap();
+ let deadline=Instant::now()+Duration::from_secs(60);loop{if let Some(v)=monitor.take(){assert!(v.is_err());break}assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}
+ f.request(2,"undo-live",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,base.document_sha256);
+ f.request(3,"undo-create-live",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+}
