@@ -43,3 +43,6 @@
 ## Resident telemetry
 - Dynamic LUFS M/S/I aligned to submitted samples; compact GPU resident draft scope sampling with 9 KiB staging and nonblocking readback; existing WARP parity test extended.
 - EBU official local authorized gate hardened; not executed. No physical validation yet.
+
+## Production instruments
+- Measured GPU/IPC scope telemetry, committed HDR receipt and generation stats, independent timeline audio/title selection, canonical LUMA grade drafts, full-sequence master LUFS and SDR scope diagnostics. Hardware offscreen test opt-in; physical gate and EBU remain pending.

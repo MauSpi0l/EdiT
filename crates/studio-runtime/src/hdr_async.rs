@@ -28,6 +28,7 @@ impl DeadlineStats{
  show:Option<(u64,Instant,Duration)>,showing:bool,receipt:Option<Value>,last_requested:Option<u64>,mix_identity:Option<String>,
  error:Option<String>,stopped:bool,video_us:VecDeque<u64>,present_us:VecDeque<u64>,queue_us:VecDeque<u64>,batch_us:VecDeque<u64>,
  full_video:DeadlineStats,full_present:DeadlineStats,full_window:DeadlineStats,full_verify:DeadlineStats,
+ scope_pipe:DeadlineStats,scope_dispatch:DeadlineStats,scope_map:DeadlineStats,scope_issue:DeadlineStats,scope_compile_max_us:u64,scope_ready:u64,scope_pending:u64,scope_bytes:u64,
  prepared_frames:u64,presented:u64,recovery_skips:u64,priority_yields:u64,expired:u64,last_video:Option<Value>
 }
 struct Shared{q:Mutex<Queue>,wake:Condvar,cancel:AtomicBool}
@@ -66,7 +67,14 @@ fn take_present(s:&Shared,priority:bool)->Result<Option<u64>>{
 fn present_one(s:&Shared,id:&Identity,monitor:&mut native_hdr_monitor::Monitor,priority:bool)->Result<bool>{
  let Some(frame)=take_present(s,priority)?else{return Ok(false)};
  live(s)?;let t=Instant::now();let receipt=monitor.present(&id.journal,id.rev,&id.digest,frame)?;
- live(s)?;let mut q=s.q.lock().unwrap();q.showing=false;if receipt["skipped"]==true{q.recovery_skips+=1;}else{q.presented+=1;}let us=micros(t);sample(&mut q.present_us,us);if receipt["skipped"]!=true{q.full_present.observe(us,id.clock.rate.num,id.clock.rate.den,1);}q.receipt=Some(receipt);s.wake.notify_all();Ok(true)
+ live(s)?;let mut q=s.q.lock().unwrap();q.showing=false;if receipt["skipped"]==true{q.recovery_skips+=1;}else{q.presented+=1;}let us=micros(t);sample(&mut q.present_us,us);if receipt["skipped"]!=true{q.full_present.observe(us,id.clock.rate.num,id.clock.rate.den,1);}if let Some(sc)=receipt.get("scope_sample"){let rate=id.clock.rate;
+  if let Some(v)=sc["pipe_roundtrip_us"].as_u64(){q.scope_pipe.observe(v,rate.num,rate.den,1);}
+  if sc["ready"]==true{q.scope_ready+=1;q.scope_bytes+=sc["readback_bytes"].as_u64().unwrap_or(0);q.scope_compile_max_us=q.scope_compile_max_us.max(sc["compile_and_setup_us"].as_u64().unwrap_or(0));
+   if let Some(v)=sc["dispatch_gpu_ns"].as_u64(){q.scope_dispatch.observe(v.div_ceil(1000),rate.num,rate.den,1);}
+   if let Some(v)=sc["map_us"].as_u64(){q.scope_map.observe(v,rate.num,rate.den,1);}
+   if let Some(v)=sc["issue_us"].as_u64(){q.scope_issue.observe(v,rate.num,rate.den,1);}
+  }else{q.scope_pending+=1;}
+ }q.receipt=Some(receipt);s.wake.notify_all();Ok(true)
 }
 fn prepare(s:&Shared,id:&Identity,monitor:&mut native_hdr_monitor::Monitor,audio:&mut luma_av::Audio,job:Job)->Result<()>{
  let w=job.window;let count=(w.end-w.start)as u32;
@@ -132,7 +140,7 @@ impl Transport{
   let s=self.get(generation)?;live(&s.id)?;let mut q=s.id.q.lock().unwrap();live(&s.id)?;q.reserve(start,count,release,s.total,s.cap,mix)?;s.id.wake.notify_all();Ok(json!({"accepted":start,"count":count}))
  }
  pub(crate) fn status(&self,generation:&str)->Result<Value>{
-  let s=self.get(generation)?;let q=s.id.q.lock().unwrap();Ok(json!({"error":q.error,"stopped":q.stopped,"cancelled":s.id.cancel.load(Ordering::Acquire),"preparing":q.preparing||q.job.is_some(),"ready":q.ready.as_ref().map(|v|json!({"start":v.window.start,"count":v.window.end-v.window.start})),"present_ready":q.receipt.as_ref().and_then(|v|v.get("frame")),"prepared_frames":q.prepared_frames,"present_acknowledgements":q.presented,"device_recovery_skips":q.recovery_skips,"priority_yields":q.priority_yields,"expired_present_tickets":q.expired,"last_video":q.last_video,"video_p95_us":percentile(&q.video_us,95),"video_p99_us":percentile(&q.video_us,99),"present_p99_us":percentile(&q.present_us,99),"present_queue_p99_us":percentile(&q.queue_us,99),"batch_p95_us":percentile(&q.batch_us,95),"batch_p99_us":percentile(&q.batch_us,99),"e13_full_generation":{"frame_budget_us":1_000_000.0*f64::from(s.rate.rate.den)/f64::from(s.rate.rate.num),"rate":s.rate.rate,"width":s.w,"height":s.h,"video":q.full_video.report(),"present_ack":q.full_present.report(),"window_wall":q.full_window.report(),"source_verification":q.full_verify.report(),"physical_certified":false},"scope":"backend preparation and DXGI ACK, not physical display"}))
+  let s=self.get(generation)?;let q=s.id.q.lock().unwrap();Ok(json!({"error":q.error,"stopped":q.stopped,"cancelled":s.id.cancel.load(Ordering::Acquire),"preparing":q.preparing||q.job.is_some(),"ready":q.ready.as_ref().map(|v|json!({"start":v.window.start,"count":v.window.end-v.window.start})),"present_ready":q.receipt.as_ref().and_then(|v|v.get("frame")),"prepared_frames":q.prepared_frames,"present_acknowledgements":q.presented,"device_recovery_skips":q.recovery_skips,"priority_yields":q.priority_yields,"expired_present_tickets":q.expired,"last_video":q.last_video,"scope_telemetry":{"ready":q.scope_ready,"not_ready":q.scope_pending,"readback_bytes":q.scope_bytes,"compile_and_setup_max_us":(q.scope_ready>0).then_some(q.scope_compile_max_us),"pipe":q.scope_pipe.report(),"gpu_dispatch_us_rounded":q.scope_dispatch.report(),"map":q.scope_map.report(),"issue":q.scope_issue.report()},"video_p95_us":percentile(&q.video_us,95),"video_p99_us":percentile(&q.video_us,99),"present_p99_us":percentile(&q.present_us,99),"present_queue_p99_us":percentile(&q.queue_us,99),"batch_p95_us":percentile(&q.batch_us,95),"batch_p99_us":percentile(&q.batch_us,99),"e13_full_generation":{"frame_budget_us":1_000_000.0*f64::from(s.rate.rate.den)/f64::from(s.rate.rate.num),"rate":s.rate.rate,"width":s.w,"height":s.h,"video":q.full_video.report(),"present_ack":q.full_present.report(),"window_wall":q.full_window.report(),"source_verification":q.full_verify.report(),"physical_certified":false},"scope":"backend preparation and DXGI ACK, not physical display"}))
  }
  pub(crate) fn take(&self,generation:&str,start:u64)->Result<Vec<u8>>{
   let s=self.get(generation)?;live(&s.id)?;let mut q=s.id.q.lock().unwrap();live(&s.id)?;

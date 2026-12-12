@@ -51,3 +51,6 @@ Mapa de zonas aprobado el 12-12-2026. Prioridad escritorio nativo; ámbar #F2B13
 
 ## Resident telemetry and dynamic loudness
 Candidate dependent on #127 d536546; no main changes. Scope shader samples finished PQ10 resident frame, compact staging only, nonblocking map; optional flag, previous draft identified, initial compile/pipe costs and last sample omissions documented. WARP test added, GPU physical measurements pending. Continuous M/S/I on feeder after accepted PCM block, no callback change, 30s bound. Official EBU ZIP unavailable (DNS/binary), restricted terms; authorized local gate revised to original WAV hashing and memory-only decoding. See CERTIFICACION-INSTRUMENTOS.md. No full certification.
+
+## Production instrument gates
+- See PRODUCTION-INSTRUMENT-GATE.md. Committed scope receipts, D3D11 timestamps, SDR timing, direct audio/graphic identity and native canonical color draft, extended full master audition. Scope protocol SC02 requires paired rebuilt helper. No physical results or original EBU, no full timeline video LUFS or full LUMA parity. No merge.

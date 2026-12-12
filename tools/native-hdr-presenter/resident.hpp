@@ -219,9 +219,9 @@ static uint64_t le64(const unsigned char* p){return uint64_t(le32(p))|(uint64_t(
 static float read_f32(const unsigned char* p){uint32_t u=le32(p);float f;std::memcpy(&f,&u,4);return f;}
 static UINT resident_slots(UINT w,UINT h){return std::min(16u,UINT((64ull*1024*1024)/(uint64_t(w)*h*4)));}
 static unsigned cpu_pq(double n){double p=std::pow(std::max(0.,std::min(1.,n/10000.)),2610./16384.);return unsigned(std::round(std::pow((3424./4096.+2413./128.*p)/(1.+2392./128.*p),2523./32.)*1023.));}
-static int resident_self_test(){
+static int resident_self_test(bool hardware=false){
  ComPtr<ID3D11Device> dev;ComPtr<ID3D11DeviceContext> ctx;D3D_FEATURE_LEVEL fl;
- check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,&fl,&ctx),"WARP test only");
+ check(D3D11CreateDevice(nullptr,hardware?D3D_DRIVER_TYPE_HARDWARE:D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,&fl,&ctx),"resident device test");
  ResidentGpu gpu(dev.Get(),ctx.Get(),5,3,2);
  gpu.begin(0,17);
  for(UINT y=0;y<3;y+=2)for(UINT x=0;x<5;x+=3){
@@ -268,5 +268,5 @@ static int resident_self_test(){
  ctx->Flush();auto scopeDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
  while(!gpu.sample_scope(0,25,0,sampled,compact,scopeTiming)){require(std::chrono::steady_clock::now()<scopeDeadline,"WARP scope timeout");Sleep(1);}
  require(sampled==25&&scopeTiming[4]==0,"scope identity");for(auto word:compact)require(word==second[0],"scope packed PQ parity");
- std::printf("{\"scope\":\"WARP software only\",\"max_pq10_code_delta\":%u,\"resident_slots\":2,\"scope_samples\":2304,\"scope_compile_and_setup_us\":%llu,\"scope_issue_us\":%llu,\"scope_map_us\":%llu,\"scope_dispatch_gpu_ns\":%llu}\n",delta,(unsigned long long)scopeTiming[0],(unsigned long long)scopeTiming[1],(unsigned long long)scopeTiming[2],(unsigned long long)scopeTiming[3]);return 0;
+ std::printf("{\"scope\":\"%s\",\"max_pq10_code_delta\":%u,\"resident_slots\":2,\"scope_samples\":2304,\"scope_compile_and_setup_us\":%llu,\"scope_issue_us\":%llu,\"scope_map_us\":%llu,\"scope_dispatch_gpu_ns\":%llu}\n",hardware?"D3D11 hardware offscreen only":"WARP software only",delta,(unsigned long long)scopeTiming[0],(unsigned long long)scopeTiming[1],(unsigned long long)scopeTiming[2],(unsigned long long)scopeTiming[3]);return 0;
 }

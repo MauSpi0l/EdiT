@@ -70,6 +70,7 @@ static std::wstring utf8_path(const unsigned char* data,UINT n){
 }
 int main(int argc,char** argv){try{
  if(argc==2&&std::strcmp(argv[1],"--resident-self-test")==0)return resident_self_test();
+ if(argc==2&&std::strcmp(argv[1],"--resident-hardware-test")==0)return resident_self_test(true);
  if(argc==2&&std::strcmp(argv[1],"--unified-self-test")==0)return owner_self_test();
  if(argc==2&&std::strcmp(argv[1],"--probe")==0)return primary_hdr()?0:3;
  if(argc==2&&std::strcmp(argv[1],"--self-test")==0){const unsigned char b[]={1,2,3,4};return le32(b)==0x04030201u?0:1;}
