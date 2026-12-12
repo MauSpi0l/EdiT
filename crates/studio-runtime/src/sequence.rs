@@ -151,9 +151,9 @@ fn prepare_mode_scene(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::
                     let mut s=(**sources.get(asset).ok_or_else(||err("Unverified title source"))?).clone();
                     let (at,n)=span(i)?;
                     s.id=i.id.clone();s.frames=n;s.title=comp.text.clone();s.template=comp.template.clone();
-                    if n<read_frames(&s.title)||s.title.chars().count()>80||s.title.chars().any(char::is_control)||!matches!(s.template.as_str(),"rise"|"slide"|"center") {return Err(err("Unsupported title interval or template"))}
+                    let title_style=commands::title_style(&doc,&i.id)?;if (if title_style.is_some(){!(3..=600).contains(&n)}else{n<read_frames(&s.title)})||s.title.chars().count()>80||s.title.chars().any(char::is_control)||!matches!(s.template.as_str(),"rise"|"slide"|"center") {return Err(err("Unsupported title interval or template"))}
                     let before=style.motion.layers.len();
-                    let title_style=commands::title_style(&doc,&i.id)?;typography::append_styled(&original,&s,w,h,&mut style.motion,title_style.as_ref())?;
+                    typography::append_styled(&original,&s,w,h,&mut style.motion,title_style.as_ref())?;
                     for layer in &mut style.motion.layers[before..] {
                         if layer.end!=n {return Err(err("Title duration differs from its explicit range"))}
                         layer.start+=at; layer.end+=at;
