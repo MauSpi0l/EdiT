@@ -9,8 +9,17 @@ use std::collections::{BTreeMap,BTreeSet};
 pub enum Domain{Linear709,Linear2020}
 impl Domain{fn gamut(self)->Gamut{match self{Self::Linear709=>Gamut::Bt709,Self::Linear2020=>Gamut::Bt2020}}}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Kind{Image,Mask}
-#[derive(Clone,Debug,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
+#[derive(Clone,Debug,Serialize)]
 pub struct Node{pub id:String,#[serde(flatten)]pub op:Op}
+impl<'de> Deserialize<'de> for Node{
+ fn deserialize<D:serde::Deserializer<'de>>(d:D)->std::result::Result<Self,D::Error>{
+  use serde::de::Error;
+  let mut fields=serde_json::Map::<String,serde_json::Value>::deserialize(d)?;
+  let id=fields.remove("id").and_then(|v|v.as_str().map(str::to_owned)).ok_or_else(||D::Error::custom("node id required"))?;
+  let op=serde_json::from_value(serde_json::Value::Object(fields)).map_err(D::Error::custom)?;
+  Ok(Self{id,op})
+ }
+}
 #[derive(Clone,Debug,Serialize,Deserialize)]#[serde(tag="op",rename_all="snake_case",deny_unknown_fields)]
 pub enum Op{
  Source{source:String},Solid{rgb:[f32;3],alpha:f32},
@@ -104,6 +113,7 @@ pub fn render(g:&Graph,frame:u64,sources:&BTreeMap<String,Vec<Pixel>>,budget:u64
 #[cfg(test)]mod tests{use super::*;
  fn graph()->Graph{serde_json::from_value(serde_json::json!({"schema":1,"width":2,"height":1,"domain":"linear709","output":"merge","nodes":[{"id":"merge","op":"merge","background":"bg","foreground":"fg","mask":"alpha","opacity":1.0},{"id":"fg","op":"solid","rgb":[2.0,0.0,0.0],"alpha":0.5},{"id":"bg","op":"source","source":"background"},{"id":"alpha","op":"alpha","input":"fg"},{"id":"dead","op":"solid","rgb":[0.0,1.0,0.0],"alpha":1.0}]})).unwrap()}
  #[test]fn typed_dag_and_alpha(){let g=graph();let src=BTreeMap::from([("background".into(),vec![Pixel::from_straight([0.,0.,1.],1.);2])]);let(x,p)=render(&g,0,&src,4096,&||false).unwrap();assert_eq!(x[0],Pixel{rgb:[0.5,0.,0.75],a:1.});assert_eq!(p.pruned_nodes,1);assert!(g.plan(0,p.total_pixel_bytes-1).is_err());assert!(render(&g,0,&src,4096,&||true).is_err());}
+ #[test]fn rejects_unknown_node_field(){assert!(serde_json::from_str::<Node>(r#"{"id":"x","op":"solid","rgb":[0,0,0],"alpha":1,"typo":true}"#).is_err());}
  #[test]fn invalid_graphs(){let mut g=graph();g.nodes[4].op=Op::Invert{input:"dead".into()};assert!(g.plan(0,4096).is_err());let mut g=graph();g.nodes[0].op=Op::ApplyMask{image:"bg".into(),mask:"fg".into()};assert!(g.plan(0,4096).is_err());}
  #[test]fn neutral_scene_preserves_signed_hdr(){let g:Graph=serde_json::from_value(serde_json::json!({"schema":1,"width":1,"height":1,"domain":"linear2020","output":"grade","nodes":[{"id":"grade","op":"grade","input":"s","program":{}},{"id":"s","op":"source","source":"input"}]})).unwrap();let p=Pixel::from_straight([-0.25,4.,1.5],0.5);let src=BTreeMap::from([("input".into(),vec![p])]);assert_eq!(render(&g,0,&src,1024,&||false).unwrap().0,vec![p]);}
 }
