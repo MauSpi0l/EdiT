@@ -230,7 +230,9 @@ impl Session{
   Ok(json!({"format":"pq10_rec2020","surface":"d3d11_resident_texture","start":start,"count":count,"cache_bytes":self.lru.len()*self.frame_bytes,"cache_hits":hits,"prepare_ms":t.elapsed().as_millis(),"frames":records,"scope":"GPU surface prepared; physical display not measured"}))
  }
  pub(crate) fn cached_frames(&self)->Vec<u64>{self.lru.iter().map(|(f,_)|*f).collect()}
- pub(crate) fn show(&mut self,frame:u64)->Result<Value>{let slot=self.lru.iter().find(|e|e.0==frame).ok_or("Resident frame not prepared")?.1;self.call(|reply|Work::Show{frame,slot,reply},Duration::from_secs(4))}
+ pub(crate) fn show_graphic_draft(&mut self,frame:u64)->Result<Value>{if self.draft_key.is_none(){return Err(err("No resident HDR draft"))}self.show_current(frame)}
+ pub(crate) fn show(&mut self,frame:u64)->Result<Value>{if self.draft_key.is_some(){return Err(err("Cannot present draft as committed HDR frame"))}self.show_current(frame)}
+ fn show_current(&mut self,frame:u64)->Result<Value>{let slot=self.lru.iter().find(|e|e.0==frame).ok_or("Resident frame not prepared")?.1;self.call(|reply|Work::Show{frame,slot,reply},Duration::from_secs(4))}
 }
 impl Drop for Session{fn drop(&mut self){self.cancel.store(true,Ordering::Release);let _=self.child.kill();let _=self.child.wait();drop(self.tx.take());if let Some(t)=self.thread.take(){if t.is_finished(){let _=t.join();}}}}
 #[cfg(test)]mod tests{use super::*;#[test]fn wire_and_budget(){assert_eq!(slots(3840,2160),2);assert_eq!(slots(1920,1080),8);assert_eq!(slots(320,180),16);let h=header(b"TILE",27,16).unwrap();assert_eq!(&h[..4],b"TILE");assert_eq!(u32::from_le_bytes(h[4..8].try_into().unwrap()),16);assert_eq!(u64::from_le_bytes(h[8..].try_into().unwrap()),27);assert!(response(&mut &b"DONE\x1b\0\0\0\0\0\0\0"[..],b"DONE",Some(28)).is_err());}}
