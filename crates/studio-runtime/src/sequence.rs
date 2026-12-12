@@ -7,6 +7,7 @@ use douno_linear_render::{self as linear, compositor::{Style, Layer}};
 use std::collections::BTreeMap;
 
 struct Prepared {
+    groups:Vec<super::graphic_pick::Binding>,
     timeline: core::Project,
     style: Style,
     original: Project,
@@ -25,10 +26,13 @@ fn prepare(journal: &Path, r: &Runner) -> Result<Prepared> {prepare_mode(journal
 fn prepare_mode(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>)->Result<Prepared>{prepare_mode_scene(journal,r,hdr,None)}
 fn prepare_mode_scene(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>,scene_override:Option<Option<linear::scene_program::SceneProgram>>)->Result<Prepared>{
     let (doc, original, status)=commands::render_snapshot(journal)?;
+    prepare_snapshot(doc,original,status,r,hdr,scene_override)
+}
+fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::Status,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>,scene_override:Option<Option<linear::scene_program::SceneProgram>>)->Result<Prepared>{
     let seq=&doc.sequence;
     seq.validate()?;
     let clock=timebase::Clock::new(seq.profile.fps)?;clock.check_duration(seq.frames.try_into()?)?;
-    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"|"color_program_v1"|"temporal_mask_v1"|"projective_placement_v1"))||seq.tracks.iter().filter(|t|t.role!=Role::Video).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
+    if doc.effects.values().any(|e|!matches!(e.domain.as_str(),"roto_static_v1"|"raster_static_v1"|"contour_static_v1"|"motion_color_v1"|"color_program_v1"|"temporal_mask_v1"|"projective_placement_v1"|"graphic_matte_v1"|"title_style_v1"))||seq.tracks.iter().filter(|t|!matches!(t.role,Role::Video|Role::Graphics)).flat_map(|t|&t.items).any(|i|!i.effects.is_empty()) {
         return Err(err("Unsupported sequence-local effect; no style is silently dropped"));
     }
     let frames=seq.frames as u64;
@@ -42,7 +46,7 @@ fn prepare_mode_scene(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::
     let mut assets=BTreeMap::new();
     let mut tracks=Vec::new();
     let mut dialogue=Vec::new();
-    let mut style=Style::default();
+    let mut style=Style::default();let mut groups=vec![];
     if hdr.is_some(){if let Some(v)=std::env::var_os("EDIT_HDR_RENDER_PROVIDER"){style.render.provider=match v.to_str(){Some("cpu")=>linear::tiles::Provider::Cpu,Some("gpu")=>linear::tiles::Provider::Gpu,Some("auto")=>linear::tiles::Provider::Auto,_=>return Err(err("EDIT_HDR_RENDER_PROVIDER must be cpu, auto or gpu"))};}}
     let mut next=1u64;
     let mut music_count=0;
@@ -151,13 +155,16 @@ fn prepare_mode_scene(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::
                     let mut s=(**sources.get(asset).ok_or_else(||err("Unverified title source"))?).clone();
                     let (at,n)=span(i)?;
                     s.id=i.id.clone();s.frames=n;s.title=comp.text.clone();s.template=comp.template.clone();
-                    if n<read_frames(&s.title)||s.title.chars().count()>80||s.title.chars().any(char::is_control)||!matches!(s.template.as_str(),"rise"|"slide"|"center") {return Err(err("Unsupported title interval or template"))}
+                    let title_style=commands::title_style(&doc,&i.id)?;if (if title_style.is_some(){!(3..=600).contains(&n)}else{n<read_frames(&s.title)})||s.title.chars().count()>80||s.title.chars().any(char::is_control)||!matches!(s.template.as_str(),"rise"|"slide"|"center") {return Err(err("Unsupported title interval or template"))}
                     let before=style.motion.layers.len();
-                    typography::append(&original,&s,w,h,&mut style.motion)?;
+                    typography::append_styled(&original,&s,w,h,&mut style.motion,title_style.as_ref())?;
                     for layer in &mut style.motion.layers[before..] {
                         if layer.end!=n {return Err(err("Title duration differs from its explicit range"))}
                         layer.start+=at; layer.end+=at;
                     }
+                    if let Some(cfg)=title_style.as_ref().filter(|s|s.spatial.is_some()){let t=linear::spatial_title::Title::from_layers(&style.motion.layers[before..],cfg.spatial.as_ref().unwrap(),cfg.rgb,cfg.opacity)?;style.spatial_titles.push(t);for layer in &mut style.motion.layers[before..]{layer.opacity=douno_motion_graphics::Scalar::Constant(0.);}}
+                    groups.push(super::graphic_pick::Binding{id:i.id.clone(),layers:before..style.motion.layers.len(),spatial:title_style.as_ref().filter(|s|s.spatial.is_some()).map(|_|style.spatial_titles.len()-1)});
+                    for fx_id in &i.effects{let fx=doc.effects.get(fx_id).ok_or("Missing graphic matte")?;if fx.domain=="title_style_v1"{continue}if fx.owner!=i.id||fx.domain!="graphic_matte_v1"||fx.digest!=key(&fx.parameters)?{return Err(err("Invalid graphic effect"))}let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;commands::graphic_matte_binding(&doc,&op)?;let commands::Edit::SetGraphicMatte{mask,inside,first,..}=op else{return Err(err("Invalid graphic matte operation"))};let dims=if let Some(v)=geometry_cache.get(asset){*v}else{let v=source_geometry(r,Path::new(&s.path),hdr.is_none()&&original.assume_sdr)?;geometry_cache.insert(asset.clone(),v);v};style.graphic_mattes.push(linear::graphic_matte::GraphicMatte{layers:style.motion.layers[before..].iter().map(|l|l.id.clone()).collect(),start:u64::try_from(owner.timeline.start.ticks)?.checked_add(first).ok_or("Graphic matte range overflow")?,mask,source_size:dims.map(|v|v as u32),cover:original.fit=="cover",inside});}
                 }
             }
         }
@@ -175,7 +182,7 @@ fn prepare_mode_scene(journal:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::
         let e=if let Some(cfg)=hdr{linear::Engine::new_hdr(&timeline,&style,linear::budget_default(),cfg)?}else{linear::Engine::new_tiled(&timeline,&style,None,linear::budget_default(),original.assume_sdr)?};
         for (_,s) in &dialogue {if e.audio_aligned(&s.sha256)!=Some(true){return Err(err("Dialogue source A/V origins differ or are unknown; conform or sync explicitly"))}}
     }
-    Ok(Prepared{timeline,style,original,dialogue,dialogue_tracks,standalone_audio,status,frames,input_hash})
+    Ok(Prepared{groups,timeline,style,original,dialogue,dialogue_tracks,standalone_audio,status,frames,input_hash})
 }
 pub fn proof(journal:&Path,frame:u64,side:u32,out:&Path,r:&Runner)->Result<Value>{
     let p=prepare(journal,r)?;
@@ -277,6 +284,19 @@ pub(crate) fn prepare_preview(journal:&Path, revision:u64, document_hash:&str)->
  if p.status.revision!=revision||p.status.document_sha256!=document_hash{return Err(err("Journal changed; reload the timeline"))}
  Ok((p.timeline,p.style,p.original.assume_sdr))
 }
+
+/// Render-only edit on a verified immutable revision. No journal writes or undo entries.
+pub(crate) fn prepare_graphic_draft(journal:&Path,revision:u64,document_hash:&str,edit:&commands::Edit)->Result<(core::Project,Style,bool,Vec<super::graphic_pick::Binding>)>{
+ let (mut doc,original,status)=commands::render_snapshot(journal)?;
+ if status.revision!=revision||status.document_sha256!=document_hash{return Err(err("Stale graphic draft; reload timeline"))}
+ let commands::Edit::SetTitleStyle{id,style}=edit else{return Err(err("Graphic draft requires one title style"))};
+ let unchanged=commands::title_style(&doc,id)?.as_ref().is_some_and(|old|serde_json::to_value(old).ok()==serde_json::to_value(style).ok());
+ if !unchanged{doc=commands::apply(&doc,std::slice::from_ref(edit))?;}
+ let p=prepare_snapshot(doc,original,status,&Runner::default(),None,None)?;
+ Ok((p.timeline,p.style,p.original.assume_sdr,p.groups))
+}
+
+pub(crate) fn prepare_visual_preview(journal:&Path,revision:u64,document_hash:&str)->Result<(core::Project,Style,bool,Vec<super::graphic_pick::Binding>)>{let p=prepare(journal,&Runner::default())?;if p.status.revision!=revision||p.status.document_sha256!=document_hash{return Err(err("Journal changed; reload timeline"))}Ok((p.timeline,p.style,p.original.assume_sdr,p.groups))}
 
 pub(crate) fn prepare_hdr_monitor(journal:&Path,revision:u64,document_hash:&str)->Result<(core::Project,Style,bool)>{
  let p=prepare_mode(journal,&Runner::default(),Some(&linear::hdr_delivery::Settings::default()))?;
@@ -933,4 +953,44 @@ pub(crate) fn scene_track(j:&Path,rev:u64,digest:&str,start:u64,end:u64,seed:[f3
  }
  e.verify_sources()?;let now=commands::status(j)?;if now.revision!=rev||now.document_sha256!=digest{return Err(err("Track evidence changed"))}
  Ok(json!({"revision":rev,"document_sha256":digest,"keys":keys,"hits":hits,"complete":stopped.is_none(),"stopped_at":stopped,"scope":"composed SDR translation; no correction outside verified key interval"}))
+}
+
+/// Read-only SDR relative-linear post-composite source for a pinned journal revision.
+/// No display encoding/8-bit round trip. This is not an individual timeline layer or HDR.
+pub fn nodal_source(journal:&Path,revision:u64,digest:&str,frame:u64,side:u32,r:&Runner)->Result<(u32,u32,Vec<linear::compositor::Pixel>,commands::Status)>{
+ if !(64..=1920).contains(&side){return Err(err("nodal preview side outside 64..1920"))}
+ let p=prepare(journal,r)?;if p.status.revision!=revision||p.status.document_sha256!=digest||frame>=p.frames{return Err(err("stale journal identity or frame outside sequence"))}
+ let mut style=p.style.clone();style.render.provider=linear::tiles::Provider::Cpu;style.render.proxy_dir=None;
+ let mut engine=linear::Engine::new(&p.timeline,&style,Some(side),linear::budget_default(),p.original.assume_sdr)?;
+ let(w,h)=(engine.width,engine.height);let pixels=engine.frame(frame,&||r.check().is_err())?.linear_pixels().to_vec();engine.verify_sources()?;
+ if fingerprint(&p.original)?!=p.input_hash{return Err(err("journal dependencies changed"))}let now=commands::status(journal)?;if now.revision!=revision||now.document_sha256!=digest{return Err(err("journal changed during nodal source preparation"))}Ok((w,h,pixels,now))
+}
+
+/// Verified media/sequence lease scoped to one monitor revision. No speculative edit changes media.
+pub(crate) struct GraphicLease{journal:PathBuf,witness:commands::JournalWitness,font_bytes:Option<(Vec<u8>,String)>,doc:migration::Document,original:Project,revision:u64,digest:String,stamps:Vec<(PathBuf,u64,std::time::SystemTime)>,base:Style,groups:Vec<super::graphic_pick::Binding>}
+impl GraphicLease{
+ pub(crate) fn open(journal:&Path,revision:u64,digest:&str,hdr:bool)->Result<(Self,core::Project,Style,bool,Vec<super::graphic_pick::Binding>)>{
+  let witness=commands::journal_witness(journal)?;let (doc,original,status)=commands::render_snapshot(journal)?;if status.revision!=revision||status.document_sha256!=digest{return Err(err("Stale resident graphic revision"))}
+  let mut paths=std::collections::BTreeSet::new();for shot in &original.shots{paths.insert(PathBuf::from(&shot.path));paths.extend(connector::style_dependencies(shot)?);}for p in [&original.music,&original.room_tone]{if !p.is_empty(){paths.insert(PathBuf::from(p));}}let font_path=if doc.sequence.tracks.iter().any(|t|t.role==Role::Graphics&&!t.items.is_empty()){let p=font(&original)?;paths.insert(p.clone());Some(p)}else{None};
+  let mut stamps=vec![];for p in paths{let m=fs::metadata(&p)?;stamps.push((p,m.len(),m.modified()?));}
+  let font_bytes=if let Some(path)=font_path{if fs::metadata(&path)?.len()<=8*MIB{let bytes=fs::read(&path)?;let digest=format!("{:x}",Sha256::digest(&bytes));Some((bytes,digest))}else{None}}else{None};let cfg=hdr.then(linear::hdr_delivery::Settings::default);let p=prepare_snapshot(doc.clone(),original.clone(),status,&Runner::default(),cfg.as_ref(),None)?;
+  let lease=Self{journal:journal.to_path_buf(),witness,font_bytes,doc,original,revision,digest:digest.into(),stamps,base:p.style.clone(),groups:p.groups.clone()};lease.check()?;Ok((lease,p.timeline,p.style,p.original.assume_sdr&&!hdr,p.groups))
+ }
+ pub(crate) fn check(&self)->Result<()>{if commands::journal_witness(&self.journal)?!=self.witness{return Err(err("Resident graphic revision changed; reload"))}for(p,len,modified)in &self.stamps{let m=fs::metadata(p)?;if m.len()!=*len||m.modified()?!=*modified{return Err(err("Resident media metadata changed; reload"))}}Ok(())}
+ pub(crate) fn draft(&self,edit:Option<&commands::Edit>)->Result<(Style,Vec<super::graphic_pick::Binding>)>{
+  self.check()?;let Some(edit)=edit else{return Ok((self.base.clone(),self.groups.clone()))};
+  let commands::Edit::SetTitleStyle{id,style}=edit else{return Err(err("Resident graphics accepts one style edit"))};
+  let old=commands::title_style(&self.doc,id)?;if old.as_ref()==Some(style){return Ok((self.base.clone(),self.groups.clone()))}
+  let d=commands::apply(&self.doc,std::slice::from_ref(edit))?;let item=d.sequence.tracks.iter().filter(|t|t.role==Role::Graphics).flat_map(|t|&t.items).find(|i|i.id==*id).ok_or("Missing resident graphic item")?;
+  let Source::Composition(c)=&item.source else{return Err(err("Expected title composition"))};let comp=d.sequence.compositions.get(c).ok_or("Missing title composition")?;
+  let (at,n)=span(item)?;let mut shot=self.original.shots.first().ok_or("Missing source project")?.clone();shot.id=id.clone();shot.title=comp.text.clone();shot.template=comp.template.clone();shot.frames=n;
+  let mut scene=douno_motion_graphics::Scene::default();if let Some((bytes,digest))=&self.font_bytes{typography::append_styled_verified(&shot,d.sequence.profile.width,d.sequence.profile.height,&mut scene,Some(style),bytes,digest)?;}else{typography::append_styled(&self.original,&shot,d.sequence.profile.width,d.sequence.profile.height,&mut scene,Some(style))?;}
+  for l in &mut scene.layers{if l.end!=n{return Err(err("Invalid resident graphic interval"))}l.start+=at;l.end+=at;}
+  let title=if let Some(c)=&style.spatial{let t=linear::spatial_title::Title::from_layers(&scene.layers,c,style.rgb,style.opacity)?;for l in &mut scene.layers{l.opacity=douno_motion_graphics::Scalar::Constant(0.);}Some(t)}else{None};
+  let mut out=self.base.clone();let old_group=self.groups.iter().find(|g|g.id==*id).ok_or("Missing resident group")?;let old_ids:Vec<_>=self.base.motion.layers[old_group.layers.clone()].iter().map(|l|l.id.clone()).collect();
+  for matte in &mut out.graphic_mattes{if matte.layers==old_ids{matte.layers=scene.layers.iter().map(|l|l.id.clone()).collect();}}
+  out.motion.layers.clear();out.spatial_titles.clear();let mut groups=vec![];
+  for g in &self.groups{let start=out.motion.layers.len();let spatial=if g.id==*id{out.motion.layers.extend(scene.layers.iter().cloned());title.as_ref().map(|t|{out.spatial_titles.push(t.clone());out.spatial_titles.len()-1})}else{out.motion.layers.extend_from_slice(&self.base.motion.layers[g.layers.clone()]);g.spatial.map(|i|{out.spatial_titles.push(self.base.spatial_titles[i].clone());out.spatial_titles.len()-1})};groups.push(super::graphic_pick::Binding{id:g.id.clone(),layers:start..out.motion.layers.len(),spatial});}
+  out.validate()?;Ok((out,groups))
+ }
 }

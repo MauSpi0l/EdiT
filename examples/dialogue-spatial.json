@@ -1,0 +1,7 @@
+{
+  "mode": "spatial",
+  "target_start": 0,
+  "target_end": 48000,
+  "other_start": 48000,
+  "other_end": 96000
+}

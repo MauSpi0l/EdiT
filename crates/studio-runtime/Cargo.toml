@@ -10,8 +10,13 @@ serde_json = "=1.0.145"
 sha2 = "=0.10.9"
 getrandom = "=0.4.4"
 douno-core.workspace = true
+douno-color = { path = "../color" }
 douno-audio-analysis.workspace = true
 ttf-parser = "=0.25.1"
+rustybuzz = "=0.20.1"
+kurbo = "=0.11.3"
+unicode-bidi = "=0.3.18"
+unicode-script = "=0.5.7"
 douno-linear-render = { path = "../linear-render" }
 douno-media-io.workspace = true
 douno-motion-graphics = { path = "../motion-graphics" }

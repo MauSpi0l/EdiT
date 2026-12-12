@@ -1,0 +1,44 @@
+name: E23.4 production graphics qualification
+on:
+  push:
+    branches: ['feature/editorial-e23-certification*']
+  pull_request:
+    branches: [main]
+    paths: ['crates/studio-runtime/src/preview*','crates/studio-runtime/tests/commands.rs','crates/linear-render/**','.github/workflows/editorial-e234.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  output-resolution:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      E234_RECEIPT_DIR: e234-receipts
+      RUST_BACKTRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - if: runner.os == 'Linux'
+        run: bash scripts/prepare-ubuntu-media.sh fonts-dejavu-core
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { throw 'ffmpeg failed' } }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install psutil==6.1.1
+      - run: python scripts/e234_production.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e234-production-${{ matrix.os }}
+          path: e234-receipts/
+          if-no-files-found: error

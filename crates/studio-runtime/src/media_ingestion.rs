@@ -73,6 +73,20 @@ pub(crate) fn extend_project(d:&migration::Document,p:&mut Project)->Result<bool
 pub fn ingest(j:&Path,input:&Path,kind:Kind,image_frames:u64,revision:u64,request_id:String,r:&Runner)->Result<Value>{
  let j=fs::canonicalize(j)?;let input=fs::canonicalize(input)?;
  let state=commands::view(&j)?;if state.status.revision!=revision{return Err(err("Stale import revision"))}
+ let media=prepare(&j,&input,kind,image_frames,None,r)?;
+ let sha=media.source_sha256.clone();
+ let result=(||->Result<Value>{
+  r.check()?;if hash(&input)?!=sha{return Err(err("Original changed during import"))}
+  if state.document.sequence.assets.contains_key(&media.media_sha256){return Ok(json!({"duplicate":true,"asset":media.media_sha256,"revision":revision}))}
+  let receipt=commands::commit(&j,commands::Request{expected_revision:revision,request_id,change:commands::Action::Edit{ops:vec![commands::Edit::RegisterMedia{media:media.clone()}]}})?;
+  Ok(json!({"duplicate":false,"asset":media.media_sha256,"media":media,"receipt":receipt}))
+ })();
+ result
+}
+fn ss_args(s:&[&str])->Vec<String>{s.iter().map(|v|v.to_string()).collect()}
+
+pub(crate) fn prepare(j:&Path,input:&Path,kind:Kind,image_frames:u64,exact_samples:Option<u64>,r:&Runner)->Result<Record>{
+ let input=fs::canonicalize(input)?;
  let proof=douno_media_io::format_router::inspect(&input,&||r.check().is_err())?;
  let sha=proof.source_sha256;let mut media=Record{kind:kind.clone(),source_path:strpath(&input)?,source_sha256:sha.clone(),media_path:strpath(&input)?,media_sha256:sha.clone(),frames:0,has_audio:false};
  if kind==Kind::Video{let(n,a)=video_record(&input,&sha,r)?;media.frames=n;media.has_audio=a;}
@@ -82,7 +96,14 @@ pub fn ingest(j:&Path,input:&Path,kind:Kind,image_frames:u64,revision:u64,reques
   if kind==Kind::Audio{
    if ss.iter().filter(|s|s["codec_type"]=="audio").count()!=1||ss.iter().any(|s|s["codec_type"]=="video"&&s["disposition"]["attached_pic"]!=1){return Err(err("Expected audio-only source or attached artwork"))}
    if !num(&info["format"]["duration"]).is_some_and(|v|v>0.&&v<=1800.){return Err(err("Audio duration outside budget"))}
-   r.ff(ss_args(&["-protocol_whitelist","file,pipe","-format_whitelist",douno_media_io::format_router::LOCAL_FORMATS,"-i",&strpath(&input)?,"-map","0:a:0","-vn","-sn","-dn","-t","1800","-ac","2","-ar","48000","-c:a","pcm_s24le",&strpath(&dest)?]),None,false)?;
+   // Imported assets store whole 1600-sample blocks. Pad only beyond the selected range.
+   let mut filter=String::from("anull");
+   if let Some(n)=exact_samples{
+    let audio=ss.iter().find(|s|s["codec_type"]=="audio").ok_or("Missing audio")?;
+    if audio["time_base"]!="1/48000"||audio["duration_ts"].as_u64()!=Some(n){return Err(err("La copia no coincide con el intervalo seleccionado"))}
+    filter=format!("apad=whole_len={}",n.div_ceil(1600)*1600);
+   }
+   r.ff(ss_args(&["-protocol_whitelist","file,pipe","-format_whitelist",douno_media_io::format_router::LOCAL_FORMATS,"-i",&strpath(&input)?,"-map","0:a:0","-vn","-sn","-dn","-t","1800","-ac","2","-ar","48000","-af",&filter,"-c:a","pcm_s24le",&strpath(&dest)?]),None,false)?;
    media.frames=audio_record(&dest,r)?;media.has_audio=true;
   }else{
    if !(1..=1800).contains(&image_frames)||ss.len()!=1{return Err(err("Still duration must be 1–1800 frames; single image required"))}
@@ -96,12 +117,5 @@ pub fn ingest(j:&Path,input:&Path,kind:Kind,image_frames:u64,revision:u64,reques
   if path.exists(){if hash(&path)?!=media.media_sha256{return Err(err("Managed derivative collision"))}}else{fs::hard_link(&dest,&path)?;}
   media.media_path=strpath(&fs::canonicalize(path)?)?;
  }
- let result=(||->Result<Value>{
-  r.check()?;if hash(&input)?!=sha{return Err(err("Original changed during import"))}
-  if state.document.sequence.assets.contains_key(&media.media_sha256){return Ok(json!({"duplicate":true,"asset":media.media_sha256,"revision":revision}))}
-  let receipt=commands::commit(&j,commands::Request{expected_revision:revision,request_id,change:commands::Action::Edit{ops:vec![commands::Edit::RegisterMedia{media:media.clone()}]}})?;
-  Ok(json!({"duplicate":false,"asset":media.media_sha256,"media":media,"receipt":receipt}))
- })();
- result
+ Ok(media)
 }
-fn ss_args(s:&[&str])->Vec<String>{s.iter().map(|v|v.to_string()).collect()}

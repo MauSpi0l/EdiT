@@ -26,13 +26,32 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     assert page.locator('.clip[data-role=video]').count()==1
     assert page.locator('#assetBin .native-asset').count()>=2
     page.locator('#automationWs').click()
-    page.locator('#loadCatalog').click();expect(page.locator('#status')).to_contain_text('Catálogo nativo verificado',timeout=15000)
-    assert page.locator('#agentOperation option').count()==9
-    page.locator('#agentOperation').select_option('11');page.locator('#addAgentCall').click();page.locator('#addAgentCall').click()
-    page.locator('#runAgent').click();expect(page.locator('#status')).to_contain_text('1 ejecutadas',timeout=15000)
-    agent=json.loads(page.locator('#agentResult').inner_text());assert agent['reused']==1 and agent['results'][0][2]==30 and not agent['applied'],agent
-    page.locator('#runAgent').click();expect(page.locator('#status')).to_contain_text('0 ejecutadas',timeout=15000)
-    assert json.loads(page.locator('#agentResult').inner_text())['session_hits']==1
+    assert page.locator("textarea:visible, #agentArgs, #gradeJsonLoad").count()==0
+    assert page.locator('[data-guide]').count()==6
+    page.locator('[data-guide="ce2Preset"]').click()
+    expect(page.locator('#ce2Preset')).to_be_visible()
+    assert page.locator('textarea:visible').count()==0
+    page.locator('#automationWs').click()
+    page.locator('[data-guide="gradeAuto"]').click()
+    expect(page.locator('#gradeAuto')).to_be_visible(timeout=15000)
+    page.wait_for_function("() => !busy")
+    page.locator('#automationWs').click()
+    for control in ('spatialAnalyze','gradeKeyAdd','ce2Live','analyzeAudio'):
+        page.locator(f'[data-guide="{control}"]').click()
+        expect(page.locator('#'+control)).to_be_visible(timeout=15000)
+        page.wait_for_function("() => !busy")
+        page.locator('#automationWs').click()
+    # Exercise the internal protocol independently of the editor controls.
+    agent,again=page.evaluate("""async () => {
+     const catalog=await rpc({method:'agent_discover'});
+     if(catalog.operations.length!==9) throw Error('catalog');
+     const agreement=await rpc({method:'agent_negotiate',digest:catalog.digest,ids:catalog.operations.map(o=>o.id)});
+     if(!agreement.capabilities.every(row=>row[1])) throw Error('negotiation');
+     const packet={digest:catalog.digest,calls:[[11,48000],[11,48000]]};
+     return [await rpc({method:'agent_execute',packet}),await rpc({method:'agent_execute',packet})];
+    }""")
+    assert agent['executed']==1 and agent['reused']==1 and agent['results'][0][2]==30 and not agent['applied'],agent
+    assert again['executed']==0 and again['session_hits']==1
     assert json.loads(cmd('edit-status',journal))['revision']==0
     (root/'preview').mkdir(exist_ok=True);page.screenshot(path=str(root/'preview/native-automation.png'))
     page.locator('#compositionWs').click();page.locator('#inspectComposition').click();expect(page.locator('#status')).to_contain_text('Composición nativa analizada',timeout=90000)
@@ -46,7 +65,8 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     assert json.loads(cmd('edit-status',journal))['revision']==0
     page.screenshot(path=str(root/'preview/native-composition.png'))
     page.locator('#diagnosticsWs').click();expect(page.locator('#projectMetrics')).to_contain_text('Revisión')
-    page.locator('#readEngineStats').click();expect(page.locator('#engineStats')).to_contain_text('window_hits',timeout=15000)
+    page.locator('#readEngineStats').click();expect(page.locator('#engineStats')).to_contain_text('fragmentos reutilizados',timeout=15000)
+    assert 'window_hits' in page.evaluate("() => rpc({method:'av_stats'})")
     page.locator('#editWs').click();expect(page.locator('.advanced-edit').filter(has_text='Montaje avanzado')).to_be_visible()
     page.locator('#prepareSemantic').click();expect(page.locator('#status')).to_contain_text('Análisis rítmico local',timeout=120000)
     assert json.loads(cmd('edit-status',journal))['revision']==0
@@ -118,7 +138,8 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     cmd('sequence-audio-cached',journal,reference_audio,p/'ref-cache',p/'ref-blocks',30*1600,8*1600,mix)
     assert first['sha']==hashlib.sha256(reference_audio.read_bytes()).hexdigest(),first
     assert stats2['resident_pcm_bytes']<=819200
-    perf=page.locator('#perf').inner_text();assert 'p95' in perf
+    expect(page.locator('#exportPerf')).to_be_hidden()
+    perf=page.locator('#perf').text_content();assert 'p95' in perf
     metrics=json.loads(page.locator('#perf').get_attribute('data-metrics'));assert metrics['requested_frames']==10 and metrics['presented_frames']+metrics['dropped_frames']==10 and metrics['first_frame_ms']>=0 and metrics['scope']=='logical_canvas_updates_not_physical',metrics
     (root/'preview').mkdir(exist_ok=True);page.screenshot(path=str(root/'preview/native-session.png'))
     page.locator('#undo').click();expect(page.locator('#status')).to_contain_text('revisión 2',timeout=15000);assert page.locator('.clip[data-role=video]').count()==1

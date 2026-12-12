@@ -17,14 +17,14 @@ pub struct Analysis{pub frames:u64,pub windows:usize,pub rms_dbfs:f64,pub peak_d
 pub struct Comparison{pub rms_matching_gain_db:f64,pub matched_residual_db:f64,pub matched_peak_dbfs:f64,pub crest_change_db:f64,pub band_fraction_change:[f64;6],pub correlation:f64,pub matched_would_clip:bool,pub loudness_delta_lu:Option<f64>,pub loudness_matching_gain_db:Option<f64>,pub mono_fold_change_db:Option<f64>}
 #[derive(Debug,Serialize)]
 pub struct Advice{pub baseline:Analysis,pub candidate:Option<Settings>,pub processed:Option<Analysis>,pub comparison:Option<Comparison>,pub rationale:Vec<String>,pub warnings:Vec<String>,pub revision:u64,pub document_sha256:String,pub start:u64,pub frames:u64,pub voice_intent:bool,pub diagnostic_track:Option<String>}
-fn fft(re:&mut[f64;N],im:&mut[f64;N]){
+pub(crate) fn fft(re:&mut[f64;N],im:&mut[f64;N]){
     let mut j=0;for i in 1..N{let mut bit=N>>1;while j&bit!=0{j^=bit;bit>>=1;}j^=bit;if i<j{re.swap(i,j);im.swap(i,j);}}
     let mut len=2;while len<=N{let a=-2.*std::f64::consts::PI/len as f64;let (si,co)=a.sin_cos();
         for start in (0..N).step_by(len){let (mut wr,mut wi)=(1.,0.);for k in 0..len/2{let i=start+k;let j=i+len/2;let (r,v)=(re[j]*wr-im[j]*wi,re[j]*wi+im[j]*wr);re[j]=re[i]-r;im[j]=im[i]-v;re[i]+=r;im[i]+=v;(wr,wi)=(wr*co-wi*si,wr*si+wi*co);}}
         len*=2;
     }
 }
-fn load_pcm(path:&Path,r:&Runner)->Result<Vec<[f32;2]>>{
+pub(crate) fn load_pcm(path:&Path,r:&Runner)->Result<Vec<[f32;2]>>{
     if !regular(path){return Err(err("Analysis requires regular PCM file"))}
     let mut f=File::open(path)?;let bytes=f.metadata()?.len();
     if bytes%8!=0||!(N as u64..=MAX).contains(&(bytes/8)){return Err(err("Analysis range must contain 2048 samples to 30 seconds"))}

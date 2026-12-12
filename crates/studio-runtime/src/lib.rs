@@ -25,9 +25,14 @@ pub mod spatial_evidence;
 pub mod region_rank;
 pub mod local_agent;
 pub mod preview;
+pub mod preview_upload;
+pub mod graphic_pick;
 pub mod audio_mix;
 pub mod audio_graph;
+pub mod nodal_runtime;
 pub mod audio_dsp;
+pub mod audio_separation;
+pub mod dialogue_restore;
 pub mod audio_intelligence;
 pub mod audio_loudness;
 mod audio_hum;
@@ -46,7 +51,7 @@ mod hdr_async;
 mod av_scheduler;
 pub mod luma_proxy;
 #[cfg(feature="native-audio")] pub mod playback;
-mod typography;
+pub mod typography;
 mod audio_native;
 pub use connector::VideoBackend;
 pub const FPS: u64 = 30;
@@ -95,7 +100,7 @@ pub struct Project {pub schema:u32,pub profile:String,pub tone:String,pub music:
 fn yes()->bool{true}
 fn noise_default()->f32{10.}
 impl Default for Project {fn default()->Self{Self{schema:1,profile:"16:9".into(),tone:"cine".into(),music:String::new(),font:String::new(),look:"neutral".into(),fit:"contain".into(),music_gain:0.22,normalize:true,clean_dialogue:true,shots:vec![],video_backend:VideoBackend::Compatible,assume_sdr:false,room_tone:String::new(),noise_db:noise_default()}}}
-pub fn dimensions(p:&str)->Result<(u32,u32)>{match p{"16:9"=>Ok((1920,1080)),"9:16"=>Ok((1080,1920)),"1:1"=>Ok((1080,1080)),"720p"=>Ok((1280,720)),"test"=>Ok((320,180)),_=>Err(err("Unknown profile"))}}
+pub fn dimensions(p:&str)->Result<(u32,u32)>{match p{"16:9"=>Ok((1920,1080)),"9:16"=>Ok((1080,1920)),"1:1"=>Ok((1080,1080)),"720p"=>Ok((1280,720)),"4k"=>Ok((3840,2160)),"test"=>Ok((320,180)),_=>Err(err("Unknown profile"))}}
 fn tone(t:&str)->Result<(f64,f64,f64)>{match t{"cine"=>Ok((2.,4.8,7.5)),"balanced"=>Ok((1.4,3.2,5.8)),"hype"=>Ok((0.8,1.8,3.8)),"calm"=>Ok((2.5,5.5,9.)),_=>Err(err("Unknown tone"))}}
 fn look(s:&str)->Result<&'static str>{match s{"neutral"=>Ok(""),"editorial"=>Ok("eq=contrast=1.06:saturation=1.08"),"vivid"=>Ok("eq=contrast=1.09:saturation=1.20"),"mono"=>Ok("hue=s=0"),"warm"=>Ok("colorbalance=rs=.025:bs=-.025:rm=.035:bm=-.025"),_=>Err(err("Unknown look"))}}
 pub fn validate(p:&Project)->Result<u64>{dimensions(&p.profile)?;tone(&p.tone)?;look(&p.look)?;if p.schema!=1||!(0.0..=24.).contains(&p.noise_db)||!matches!(p.fit.as_str(),"contain"|"cover")||!(0.0..=1.).contains(&p.music_gain)||p.shots.is_empty()||p.shots.len()>500{return Err(err("Invalid project settings or shot count"))}let mut ids=HashSet::new();let mut total=0u64;for s in &p.shots{if (!s.native_style.is_empty()&&p.video_backend!=VideoBackend::Native)||s.id.is_empty()||!ids.insert(&s.id)||s.available>MAX_FRAMES||s.frames==0||s.start.checked_add(s.frames).is_none_or(|v|v>s.available)||s.sha256.len()!=64||!s.sha256.bytes().all(|b|b.is_ascii_hexdigit())||s.path.is_empty()||!matches!(s.template.as_str(),"none"|"rise"|"slide"|"center")||s.title.chars().count()>80||s.title.chars().any(char::is_control)||(!s.title.is_empty()&&(s.frames<read_frames(&s.title)||s.template=="none"))||(s.dialogue&&!s.has_audio){return Err(err(format!("Invalid shot {} (source range, title reading time, audio or identity)",s.id)))}total=total.checked_add(s.frames).ok_or_else(||err("Timeline overflow"))?;}if total>MAX_FRAMES{return Err(err("30 minute sequence limit"))}Ok(total)}
@@ -200,3 +205,31 @@ pub mod chromium_layers;
 pub mod editorial;
 pub mod otio;
 pub mod editorial_trials;
+
+/// Produce review copies from the same revision-bound mix as the WAV export.
+pub fn audio_copies(journal: &Path, cache: &Path, first: u64, count: u64,
+                    mix: &sequence_audio::Mix, room: bool, r: &Runner) -> Result<PathBuf> {
+    if count == 0 || count > 48_000 * if room { 30 } else { 1800 } {
+        return Err("Elige un intervalo de audio más corto".into());
+    }
+    let home = parent(journal);
+    let stage = Temp::new(home)?;
+    let wav = stage.0.join("mix.wav");
+    let blocks = cache.with_extension("mix-blocks");
+    sequence_audio::render_wav(journal,&wav,cache,first,count,mix,r,2048,&blocks,256)?;
+    r.check()?;
+    let digest = hash(&wav)?;
+    let out = home.join(format!("{}-{}",if room {"Dialogo"} else {"Separacion"},nonce()));
+    if room {
+        let cfg = stage.0.join("room.json");
+        save_new(&cfg,&serde_json::json!({"mode":"delayed_prediction","strength":0.5}))?;
+        dialogue_restore::acoustic(&wav,&digest,&cfg,&out,r)?;
+    } else {
+        audio_separation::run(&wav,&digest,&out,r)?;
+    }
+    Ok(out)
+}
+pub mod studio_tools;
+pub mod rhythm;
+pub mod assistant_edit;
+pub mod motion_path;

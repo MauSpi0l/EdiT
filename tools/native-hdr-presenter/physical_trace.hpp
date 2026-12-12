@@ -11,7 +11,7 @@ struct PhysicalTrace{
   file=CreateFileW(name.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
   require(file!=INVALID_HANDLE_VALUE,"trace create-new failed");
   require(QueryPerformanceFrequency(&frequency)&&frequency.QuadPart>0,"QPC frequency");
-  write("frame,pid,qpc_hz,qpc_begin,qpc_end,present_count,resident,dispatches_total,adapter_luid,adapter_vendor,adapter_device,monitor_token,bits_per_color,hdr_color_space,stats_hr,stats_present_count,stats_sync_qpc\n");
+  write("frame,pid,qpc_hz,qpc_begin,qpc_end,present_count,resident,dispatches_total,adapter_luid,adapter_vendor,adapter_device,monitor_token,bits_per_color,hdr_color_space,stats_hr,stats_present_count,stats_sync_qpc,width,height,swapchain_format\n");
  }
  ~PhysicalTrace(){if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);}
  bool enabled()const{return file!=INVALID_HANDLE_VALUE;}
@@ -29,10 +29,11 @@ struct PhysicalTrace{
   ComPtr<IDXGIOutput6> advanced;check(output.As(&advanced),"trace output6");DXGI_OUTPUT_DESC1 d{};check(advanced->GetDesc1(&d),"trace output description");
   // Hash the stable Windows display device name for this run, without exporting serial or paths.
   uint64_t monitor=14695981039346656037ull;for(auto c:d.DeviceName){if(!c)break;monitor=(monitor^uint64_t(c))*1099511628211ull;}
-  char row[512];int len=std::snprintf(row,sizeof(row),"%llu,%lu,%lld,%lld,%lld,%u,%u,%llu,%08lx:%08lx,%u,%u,%016llx,%u,%u,%ld,%u,%lld\n",
+  DXGI_SWAP_CHAIN_DESC1 sd{};check(swap->GetDesc1(&sd),"trace swapchain description");
+  char row[512];int len=std::snprintf(row,sizeof(row),"%llu,%lu,%lld,%lld,%lld,%u,%u,%llu,%08lx:%08lx,%u,%u,%016llx,%u,%u,%ld,%u,%lld,%u,%u,%u\n",
    static_cast<unsigned long long>(frame),pid,static_cast<long long>(frequency.QuadPart),static_cast<long long>(begin),static_cast<long long>(end),count,resident?1u:0u,
    static_cast<unsigned long long>(dispatches),static_cast<unsigned long>(adapter.AdapterLuid.HighPart),adapter.AdapterLuid.LowPart,adapter.VendorId,adapter.DeviceId,
-   static_cast<unsigned long long>(monitor),d.BitsPerColor,static_cast<unsigned>(d.ColorSpace),static_cast<long>(st),SUCCEEDED(st)?stats.PresentCount:0u,SUCCEEDED(st)?static_cast<long long>(stats.SyncQPCTime.QuadPart):0ll);
+   static_cast<unsigned long long>(monitor),d.BitsPerColor,static_cast<unsigned>(d.ColorSpace),static_cast<long>(st),SUCCEEDED(st)?stats.PresentCount:0u,SUCCEEDED(st)?static_cast<long long>(stats.SyncQPCTime.QuadPart):0ll,sd.Width,sd.Height,static_cast<unsigned>(sd.Format));
   require(len>0&&len<int(sizeof(row)),"trace format");write(row);++rows;
  }
 };

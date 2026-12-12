@@ -27,3 +27,8 @@ pub mod recognition;
 pub mod dsp;
 
 pub mod editorial;
+
+pub mod separation;
+pub mod dialogue;
+
+pub mod acoustic;

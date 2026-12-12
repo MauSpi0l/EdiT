@@ -3,16 +3,30 @@ use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicUsize,Ordering}};
 const RED:&str="v:8cf4422ae61ce38038243bbb";
 const BLUE:&str="v:bfecacfbe2360231c1f4ce0f";
 struct Fixture(PathBuf);
+
+#[test]
+fn unified_studio_help_lists_each_integrated_route_once() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_douno-studio"))
+        .arg("--help").output().unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for route in ["otio-picture-export", "otio-picture-request", "luma-session",
+        "audio-separate", "audio-separate-semantic", "dialogue-restore",
+        "dialogue-neural", "nodal-gui", "nodal-journal-spatial", "nodal-render"] {
+        assert_eq!(help.lines().filter(|line| line.split_whitespace().nth(1) == Some(route)).count(), 1, "{route}");
+    }
+}
 impl Drop for Fixture {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 impl Fixture {
     fn new()->Self {Self::new_mode(false)}
-    fn new_mode(assume_sdr:bool)->Self {
+    fn new_mode(assume_sdr:bool)->Self {Self::new_profile(assume_sdr,"test")}
+    fn new_profile(assume_sdr:bool,profile:&str)->Self {
         static N:AtomicUsize=AtomicUsize::new(0);
         let p=std::env::temp_dir().join(format!("studio-pr004-{}-{}",std::process::id(),N.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&p).unwrap();
         let demo=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
         for f in ["red.mp4","blue.mp4","green.mp4","music.wav","production.studio.json"] {fs::copy(demo.join(f),p.join(f)).unwrap();}
-        if assume_sdr {let file=p.join("production.studio.json");let mut doc:serde_json::Value=serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();doc["assume_sdr"]=serde_json::json!(true);fs::write(file,serde_json::to_vec(&doc).unwrap()).unwrap();}
+        if assume_sdr||profile!="test" {let file=p.join("production.studio.json");let mut doc:serde_json::Value=serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();doc["assume_sdr"]=serde_json::json!(assume_sdr);doc["profile"]=serde_json::json!(profile);fs::write(file,serde_json::to_vec(&doc).unwrap()).unwrap();}
         migration::migrate(&p.join("production.studio.json"),&p.join("v2.json")).unwrap();
         commands::init(&p.join("v2.json"),&p.join("journal")).unwrap();
         Self(p)
@@ -492,6 +506,7 @@ fn e11_cut_oracle_rejects_single_frame_and_reused_sessions(){
     let mut pic=otio::picture(&v).unwrap();
     let save=|name:&str,x:&serde_json::Value|{let p=f.0.join(name);fs::write(&p,serde_json::to_vec(x).unwrap()).unwrap();p};
     let reference=save("reference.otio",&pic);
+    assert!(douno_studio::studio_tools::compare_current(&f.journal(),v.status.revision,&reference).unwrap().contains("Coinciden"));
     let mut pairs=vec![];
     for i in 0..5{
         let trial=|name:&str|{
@@ -510,4 +525,337 @@ fn e11_cut_oracle_rejects_single_frame_and_reused_sessions(){
     let report=trials::compare(&v,&reference,&candidate).unwrap();
     assert_eq!(report["match"],false);
     assert_eq!(report["differing_positions"],serde_json::json!([1]));
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e16_journal_nodal_audition(){
+ use douno_linear_render::{nodal::{Graph,incremental::{Session,Options,Rect}},tiles::Provider};
+ let f=Fixture::new_mode(true);let st=f.status();let runner=douno_studio::Runner::default();
+ let(w,h,pixels,got)=douno_studio::sequence::nodal_source(&f.journal(),st.revision,&st.document_sha256,0,160,&runner).unwrap();assert_eq!(got.document_sha256,st.document_sha256);assert_eq!(pixels.len(),w as usize*h as usize);
+ let graph:Graph=serde_json::from_value(serde_json::json!({"schema":1,"width":w,"height":h,"domain":"linear709","output":"grade","nodes":[{"id":"source","op":"source","source":"journal"},{"id":"grade","op":"grade","input":"source","program":{}}]})).unwrap();
+ let src=std::collections::BTreeMap::from([("journal".into(),pixels)]);let roi=Rect{x:0,y:0,w:w as usize,h:h as usize};let mut s=Session::new(Options{tile:32,workers:2,cache_bytes:8*1024*1024,pixel_budget_bytes:64*1024*1024,provider:Provider::Cpu}).unwrap();
+ let (image,_)=s.render(&graph,0,roi,&src,&||false).unwrap();assert_eq!(&image,&src["journal"]);let (_,rep)=s.render(&graph,0,roi,&src,&||false).unwrap();assert_eq!(rep.cache.misses,0);
+ let side=f.0.join("audition.json");douno_studio::nodal_runtime::save_audition(&f.journal(),st.revision,&st.document_sha256,0,&graph,&side).unwrap();assert_eq!(f.status().revision,st.revision);assert!(douno_studio::nodal_runtime::save_audition(&f.journal(),st.revision,&st.document_sha256,0,&graph,&f.journal().join("bad.json")).is_err());assert!(!f.journal().join("bad.json").exists());
+ f.request(st.revision,"nodal-change",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"New".into()}]}).unwrap();
+ assert!(douno_studio::sequence::nodal_source(&f.journal(),st.revision,&st.document_sha256,0,160,&runner).is_err());assert!(douno_studio::nodal_runtime::save_audition(&f.journal(),st.revision,&st.document_sha256,0,&graph,&f.0.join("stale.json")).is_err());
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e17_journal_spatial_selected_frames(){
+ let f=Fixture::new_mode(true);let st=f.status();let r=douno_studio::Runner::default();
+ let(w,h,_,_)=douno_studio::sequence::nodal_source(&f.journal(),st.revision,&st.document_sha256,0,160,&r).unwrap();
+ let views:Vec<_>=[0u64,1,2].into_iter().map(|frame|serde_json::json!({"frame":frame,"intrinsics":{"fx":160,"fy":160,"cx":w as f64/2.,"cy":h as f64/2.},"pose":{"rotation":[[1,0,0],[0,1,0],[0,0,1]],"translation":[0,0,0]},"raster_sha256":""})).collect();
+ let q=serde_json::json!({"revision":st.revision,"document_sha256":st.document_sha256,"side":160,"request":{"width":w,"height":h,"source_sha256":"","calibration_provenance":"synthetic","views":views,"reference_frame":0,"roi":[0,0,w,h],"radius":5,"max_error_px":1.,"stereo":null}});
+ let p=f.0.join("spatial.json");fs::write(&p,serde_json::to_vec(&q).unwrap()).unwrap();let out=f.0.join("spatial-receipt.json");let v=douno_studio::nodal_runtime::journal_spatial(&f.journal(),&p,&out,&r).unwrap();assert_eq!(v["selected_frames"],serde_json::json!([0,1,2]));assert_eq!(v["report"]["sparse"]["accepted"],0);assert!(v["graph"].is_null());assert_eq!(f.status().document_sha256,st.document_sha256);assert!(douno_studio::nodal_runtime::journal_spatial(&f.journal(),&p,&f.journal().join("bad-spatial.json"),&r).is_err());
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e18_guided_roto_editor_transaction(){
+ let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();
+ f.request(0,"unlock-roto",Action::Edit{ops:vec![Edit::SetLocked{id:BLUE.into(),locked:false}]}).unwrap();
+ f.request(1,"short-roto",Action::Edit{ops:vec![Edit::TrimVideo{id:BLUE.into(),start_frame:150,end_frame:151}]}).unwrap();
+ let before=f.status();let seed=douno_studio::timeline_tracking::guided::pick(&f.journal(),BLUE.into(),0,&r).unwrap();
+ let d=douno_studio::timeline_tracking::roto::draft(&f.journal(),&seed,vec![[200000,200000],[800000,200000],[800000,800000],[200000,800000]],false,&r).unwrap();
+ assert_eq!(d.count,1);assert_eq!(f.status().document_sha256,before.document_sha256);assert_eq!(d.overlay(0,true).unwrap().len(),d.width*d.height*3);
+ let base=f.0.join("roto-base.ppm");douno_studio::sequence::proof(&f.journal(),150,160,&base,&r).unwrap();commands::commit(&f.journal(),d.request.unwrap()).unwrap();
+ let after=f.0.join("roto-after.ppm");douno_studio::sequence::proof(&f.journal(),150,160,&after,&r).unwrap();assert_ne!(fs::read(&base).unwrap(),fs::read(&after).unwrap());
+ f.request(3,"undo-e18",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+}
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e18_title_matte_range_and_undo(){
+ let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();let title=format!("g:{}",&RED[2..]);let before=f.status();
+ let seed=douno_studio::timeline_tracking::guided::pick(&f.journal(),RED.into(),20,&r).unwrap();
+ let d=douno_studio::timeline_tracking::roto::draft_range(&f.journal(),&seed,vec![[10000,10000],[990000,10000],[990000,990000],[10000,990000]],false,20,21,&r).unwrap();assert!(d.request.is_none());assert_eq!(d.count,1);assert_eq!(f.status().revision,0);
+ let base=f.0.join("title-base.ppm");let base2=f.0.join("title-base2.ppm");douno_studio::sequence::proof(&f.journal(),20,160,&base,&r).unwrap();douno_studio::sequence::proof(&f.journal(),21,160,&base2,&r).unwrap();
+ let q=d.title_request(&f.journal(),&title,false).unwrap();commands::commit(&f.journal(),q).unwrap();let after=f.0.join("title-after.ppm");let after2=f.0.join("title-after2.ppm");douno_studio::sequence::proof(&f.journal(),20,160,&after,&r).unwrap();douno_studio::sequence::proof(&f.journal(),21,160,&after2,&r).unwrap();assert_ne!(fs::read(&base).unwrap(),fs::read(&after).unwrap());assert_eq!(fs::read(&base2).unwrap(),fs::read(&after2).unwrap());
+ let v=commands::view(&f.journal()).unwrap();assert!(item(&v.document,RED).effects.is_empty());assert_eq!(item(&v.document,&title).effects.len(),1);assert!(d.title_request(&f.journal(),&title,false).is_err());
+ f.request(1,"title-edit",Action::Edit{ops:vec![Edit::SetTitleText{id:title.clone(),text:"NUEVO TITULO".into(),template:"center".into()}]}).unwrap();assert_eq!(item(&commands::view(&f.journal()).unwrap().document,&title).effects.len(),1);
+ f.request(2,"undo-text",Action::Undo).unwrap();f.request(3,"undo-matte",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e22_kinetic_title_transaction(){
+ use douno_studio::typography::kinetic as kt;
+ let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();let title=format!("g:{}",&RED[2..]);let before=f.status();
+ let base=f.0.join("kinetic-base.ppm");douno_studio::sequence::proof(&f.journal(),20,160,&base,&r).unwrap();let mut style=kt::Style::default();style.rgb=[255,20,20];style.size=140;style.animators.push(kt::Animator::default());
+ f.request(0,"kinetic-style",Action::Edit{ops:vec![Edit::SetTitleStyle{id:title.clone(),style:style.clone()}]}).unwrap();let out=f.0.join("kinetic-after.ppm");douno_studio::sequence::proof(&f.journal(),20,160,&out,&r).unwrap();assert_ne!(fs::read(&base).unwrap(),fs::read(&out).unwrap());
+ let v=commands::view(&f.journal()).unwrap();assert_eq!(item(&v.document,&title).effects,vec![format!("title-style:{title}")]);assert!(item(&v.document,RED).effects.is_empty());
+ style.axes.push(kt::Axis{tag:"zzzz".into(),milli:1000});assert!(f.request(1,"invalid-axis",Action::Edit{ops:vec![Edit::SetTitleStyle{id:title.clone(),style}]}).is_err());assert_eq!(f.status().revision,1);
+ f.request(1,"undo-kinetic",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e22_create_and_graphic_effects(){
+ use douno_studio::typography::kinetic as kt;
+ let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();let before=f.status();let id="g:new:test".to_string();let hash=kt::journal_font_digest(&f.journal()).unwrap();
+ f.request(0,"create-title",Action::Edit{ops:vec![Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"VIDEO".into(),start_frame:10,frames:50,font_sha256:hash.clone()}]}).unwrap();
+ let mut style=kt::Style::default();style.font_sha256=Some(hash);style.size=200;let mut a=kt::Appearance::default();a.fill=kt::Fill::Video;a.stroke=5;a.shadow=500;a.reveal=kt::Reveal::Left;a.reveal_frames=12;a.arc=20;style.appearance=Some(a);
+ let p=f.0.join("before-effects.ppm");douno_studio::sequence::proof(&f.journal(),30,160,&p,&r).unwrap();
+ f.request(1,"design",Action::Edit{ops:vec![Edit::SetTitleStyle{id:id.clone(),style}]}).unwrap();let q=f.0.join("after-effects.ppm");douno_studio::sequence::proof(&f.journal(),30,160,&q,&r).unwrap();assert_ne!(fs::read(p).unwrap(),fs::read(q).unwrap());
+ f.request(2,"move-title",Action::Edit{ops:vec![Edit::MoveTitle{id:id.clone(),start_frame:20,frames:60}]}).unwrap();
+ f.request(3,"delete-title",Action::Edit{ops:vec![Edit::DeleteTitle{id:id.clone()}]}).unwrap();assert!(!commands::view(&f.journal()).unwrap().document.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.id==id));
+ for rev in 4..8{f.request(rev,&format!("undo-create-{rev}"),Action::Undo).unwrap();}assert_eq!(f.status().document_sha256,before.document_sha256);
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e22_spatial_title_editor(){
+ use douno_studio::typography::kinetic as kt;let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();let before=f.status();let id="g:3d:test".to_string();let hash=kt::journal_font_digest(&f.journal()).unwrap();
+ f.request(0,"create-spatial",Action::Edit{ops:vec![Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"O".into(),start_frame:10,frames:60,font_sha256:hash.clone()}]}).unwrap();
+ let mut style=kt::Style::default();style.font_sha256=Some(hash);style.size=300;style.rgb=[220,190,100];style.spatial=Some(douno_linear_render::spatial_title::Config::default());
+ let p=f.0.join("spatial-flat.ppm");douno_studio::sequence::proof(&f.journal(),30,160,&p,&r).unwrap();f.request(1,"extrude",Action::Edit{ops:vec![Edit::SetTitleStyle{id:id.clone(),style}]}).unwrap();
+ let q=f.0.join("spatial-extruded.ppm");douno_studio::sequence::proof(&f.journal(),30,160,&q,&r).unwrap();assert_ne!(fs::read(p).unwrap(),fs::read(q).unwrap());
+ f.request(2,"undo-spatial",Action::Undo).unwrap();f.request(3,"undo-create-spatial",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e225_position_key_transaction(){
+ use douno_studio::typography::kinetic as kt;
+ let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();let before=f.status();let id="g:e225:test".to_string();let hash=kt::journal_font_digest(&f.journal()).unwrap();
+ f.request(0,"create-e225",Action::Edit{ops:vec![Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"AV".into(),start_frame:10,frames:60,font_sha256:hash.clone()}]}).unwrap();
+ let p=f.0.join("e225-before.ppm");douno_studio::sequence::proof(&f.journal(),30,160,&p,&r).unwrap();
+ let mut style=kt::Style::default();style.font_sha256=Some(hash);style.size=200;style.language="en".into();style.features=vec!["smcp".into(),"tnum".into()];assert!(style.put_position_key(0,[-300,0],true));assert!(style.put_position_key(40,[300,0],false));
+ f.request(1,"e225-keyframes",Action::Edit{ops:vec![Edit::SetTitleStyle{id:id.clone(),style}]}).unwrap();
+ let q=f.0.join("e225-after.ppm");douno_studio::sequence::proof(&f.journal(),30,160,&q,&r).unwrap();assert_ne!(fs::read(p).unwrap(),fs::read(q).unwrap());
+ f.request(2,"e225-undo-style",Action::Undo).unwrap();f.request(3,"e225-undo-title",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e231_live_graphic_draft(){
+ use douno_studio::{preview::{Session,Mode,Frame},typography::kinetic as kt};
+ use std::time::{Instant,Duration};
+ fn frame(s:&Session)->Frame{let deadline=Instant::now()+Duration::from_secs(60);loop{if let Some(v)=s.take(){return v.unwrap()}assert!(Instant::now()<deadline,"monitor deadline");std::thread::sleep(Duration::from_millis(5));}}
+ let f=Fixture::new_mode(true);let before=f.status();let id="g:e231:test".to_string();let hash=kt::journal_font_digest(&f.journal()).unwrap();
+ f.request(0,"create-live",Action::Edit{ops:vec![Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"AV".into(),start_frame:10,frames:60,font_sha256:hash.clone()}]}).unwrap();
+ let base=f.status();let monitor=Session::new();monitor.request_sequence(f.journal(),base.revision,base.document_sha256.clone(),30,Mode::Fast);let original=frame(&monitor);
+ let mut style=kt::Style::default();style.font_sha256=Some(hash);style.size=200;style.position=[-250,100];
+ monitor.request_graphic_draft(f.journal(),base.revision,base.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();
+ style.position=[350,-100];monitor.request_graphic_draft(f.journal(),base.revision,base.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();
+ let draft=frame(&monitor);assert_ne!(draft.rgb,original.rgb);assert_eq!(f.status().document_sha256,base.document_sha256);assert_eq!(f.status().revision,base.revision);
+ f.request(1,"commit-live",Action::Edit{ops:vec![Edit::SetTitleStyle{id:id.clone(),style:style.clone()}]}).unwrap();
+ let committed=f.status();monitor.request_sequence(f.journal(),committed.revision,committed.document_sha256.clone(),30,Mode::Fast);assert_eq!(frame(&monitor).rgb,draft.rgb);
+ monitor.request_graphic_draft(f.journal(),base.revision,base.document_sha256.clone(),30,id,style).unwrap();
+ let deadline=Instant::now()+Duration::from_secs(60);loop{if let Some(v)=monitor.take(){assert!(v.is_err());break}assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}
+ f.request(2,"undo-live",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,base.document_sha256);
+ f.request(3,"undo-create-live",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e232_visual_transform_transaction(){
+ use douno_studio::{preview::{Session,Mode,Frame},typography::kinetic as kt};use std::time::{Instant,Duration};
+ fn frame(s:&Session)->Frame{let deadline=Instant::now()+Duration::from_secs(60);loop{if let Some(v)=s.take(){return v.unwrap()}assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}}
+ let f=Fixture::new_mode(true);let before=f.status();let id="g:e232:test".to_string();let hash=kt::journal_font_digest(&f.journal()).unwrap();
+ f.request(0,"create-visual",Action::Edit{ops:vec![Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"AV".into(),start_frame:10,frames:60,font_sha256:hash.clone()}]}).unwrap();
+ let base=f.status();let monitor=Session::new();monitor.request_sequence_pick(f.journal(),base.revision,base.document_sha256.clone(),30,Mode::Fast);let original=frame(&monitor);assert!(original.pick.as_ref().unwrap().bounds(&id).is_some());
+ let mut style=kt::Style::default();style.font_sha256=Some(hash);style.size=200;style.object=Some(kt::ObjectTransform{scale:1600,rotation:35000,pivot:[50,0]});
+ monitor.request_graphic_draft(f.journal(),base.revision,base.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();let draft=frame(&monitor);assert_ne!(draft.rgb,original.rgb);assert_ne!(draft.pick.as_ref().unwrap().bounds(&id),original.pick.as_ref().unwrap().bounds(&id));assert_eq!(f.status().revision,base.revision);
+ f.request(1,"commit-visual",Action::Edit{ops:vec![Edit::SetTitleStyle{id:id.clone(),style}]}).unwrap();let committed=f.status();monitor.request_sequence_pick(f.journal(),committed.revision,committed.document_sha256.clone(),30,Mode::Fast);let result=frame(&monitor);assert_eq!(result.rgb,draft.rgb);assert_eq!(result.pick.as_ref().unwrap().bounds(&id),draft.pick.as_ref().unwrap().bounds(&id));
+ f.request(2,"undo-visual",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,base.document_sha256);f.request(3,"undo-create-visual",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e233_resident_graphics_parity(){
+ use douno_studio::{preview::{Session,Mode,Frame},typography::kinetic as kt};use std::time::{Instant,Duration};
+ fn frame(s:&Session)->Frame{let deadline=Instant::now()+Duration::from_secs(90);loop{if let Some(v)=s.take(){return v.unwrap()}assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}}
+ let f=Fixture::new_mode(true);let id="g:e233:test".to_string();let hash=kt::journal_font_digest(&f.journal()).unwrap();
+ f.request(0,"create-resident",Action::Edit{ops:vec![Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"AV".into(),start_frame:10,frames:60,font_sha256:hash.clone()}]}).unwrap();
+ let rev=f.status();let monitor=Session::new();monitor.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);let base=frame(&monitor);let mut style=kt::Style::default();style.font_sha256=Some(hash);style.size=180;let mut timings=vec![];
+ for (i,x) in [-300,100,350,-150,0].into_iter().enumerate(){style.position=[x,80];style.object=Some(kt::ObjectTransform{scale:1000+i as u16*100,rotation:i as i32*8000,pivot:[0,0]});monitor.request_graphic_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();let warm=frame(&monitor);
+  let cold=Session::new();cold.request_graphic_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();let exact=frame(&cold);assert_eq!(warm.rgb,exact.rgb,"warm/cold frame {i}");assert_eq!(warm.pick.as_ref().unwrap().bounds(&id),exact.pick.as_ref().unwrap().bounds(&id));assert_eq!(warm.decoder_opens,base.decoder_opens,"decoder reopen on same-frame graphic-only edit");let stats=warm.graphics_stats.unwrap();assert_eq!(stats.updates,(i+1)as u64);if stats.background_hits>0{assert!(stats.dirty_pixels<=stats.full_pixels);}timings.push(serde_json::json!({"warm_ms":warm.queue_to_ready_ms,"cold_ms":exact.queue_to_ready_ms,"prepare_ms":warm.prepare_ms,"render_ms":warm.elapsed_ms,"decoder_opens":warm.decoder_opens,"stats":stats}));
+ }
+ assert_eq!(f.status().document_sha256,rev.document_sha256);monitor.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);assert_eq!(frame(&monitor).rgb,base.rgb,"cancel restores prior background and all graphics");println!("E233_RESIDENT_RECEIPT {}",serde_json::to_string(&timings).unwrap());
+ // A media modification cannot silently reuse the lease.
+ fs::write(f.0.join("red.mp4"),b"changed media").unwrap();monitor.request_graphic_draft(f.journal(),rev.revision,rev.document_sha256,30,id,style).unwrap();let deadline=Instant::now()+Duration::from_secs(90);loop{if let Some(v)=monitor.take(){assert!(v.is_err());break}assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e233r_effects_tile_parity(){
+ use douno_studio::{preview::{Session,Mode,Frame},typography::kinetic as kt};
+ use std::time::{Instant,Duration};
+ fn ready(s:&Session)->Frame{let deadline=Instant::now()+Duration::from_secs(90);loop{if let Some(v)=s.take(){return v.unwrap()}assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}}
+ let f=Fixture::new_mode(true);let id="g:e233r:effects".to_string();let hash=kt::journal_font_digest(&f.journal()).unwrap();
+ f.request(0,"create-effects",Action::Edit{ops:vec![Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"O".into(),start_frame:10,frames:60,font_sha256:hash.clone()}]}).unwrap();
+ let rev=f.status();let monitor=Session::new();monitor.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);let base=ready(&monitor);
+ let mut style=kt::Style::default();style.font_sha256=Some(hash);style.size=180;style.position=[-240,0];let mut appearances=kt::Appearance::default();appearances.stroke=5;appearances.shadow=300;appearances.arc=20;style.appearance=Some(appearances.clone());let mut cases=vec![style.clone()];
+ style.position=[300,0];style.put_position_key(0,[-300,0],true);style.put_position_key(40,[300,80],false);let mut animator=kt::Animator::default();animator.rotation=10000;animator.duration=40;style.animators.push(animator);cases.push(style.clone());
+ appearances.fill=kt::Fill::Video;appearances.reveal=kt::Reveal::Left;appearances.reveal_frames=40;style.appearance=Some(appearances);cases.push(style.clone());
+ style.appearance=None;style.animators.clear();style.position_keys.clear();style.spatial=Some(douno_linear_render::spatial_title::Config::default());cases.push(style.clone());style.spatial.as_mut().unwrap().yaw=[-30,35];style.spatial.as_mut().unwrap().depth=70;cases.push(style.clone());
+ for (i,style) in cases.into_iter().enumerate(){monitor.request_graphic_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();let warm=ready(&monitor);let cold=Session::new();cold.request_graphic_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();let reference=ready(&cold);assert_eq!(warm.rgb,reference.rgb,"effect variant {i}");assert_eq!(warm.decoder_opens,base.decoder_opens);let stats=warm.graphics_stats.unwrap();println!("E233R_EFFECT_RECEIPT {}",serde_json::json!({"case":i,"warm_ms":warm.queue_to_ready_ms,"cold_ms":reference.queue_to_ready_ms,"stats":stats}));}
+ monitor.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);assert_eq!(ready(&monitor).rgb,base.rgb);assert_eq!(f.status().document_sha256,rev.document_sha256);
+}
+
+#[test]#[ignore="production resolution qualification; FFmpeg, ffprobe and sufficient RAM"]
+fn e234_production_graphics(){
+ use douno_studio::{preview::{Session,Mode,Frame},typography::kinetic as kt};
+ use douno_linear_render::raster_mask::{from_alpha16,TemporalMask};
+ use std::time::{Instant,Duration};
+ fn ready(s:&Session)->Frame{let deadline=Instant::now()+Duration::from_secs(180);loop{if let Some(v)=s.take(){return v.unwrap()}assert!(Instant::now()<deadline,"production preview deadline");std::thread::sleep(Duration::from_millis(2));}}
+ for (profile,w,h) in [("16:9",1920usize,1080usize),("4k",3840,2160)]{
+  let f=Fixture::new_profile(true,profile);let id="g:e234:masked".to_string();let font=kt::journal_font_digest(&f.journal()).unwrap();
+  edit_op(&f,0,"create-production",Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"O".into(),start_frame:10,frames:60,font_sha256:font.clone()}).unwrap();
+  let owner=item(&commands::view(&f.journal()).unwrap().document,RED);
+  let douno_core::project_v2::Source::Media(source_sha256)=owner.source else{panic!("expected media owner")};
+  let mask=from_alpha16(4,4,&[0,16000,32768,65535,65535,32768,16000,0,0,65535,0,65535,65535,0,65535,0]).unwrap();
+  edit_op(&f,1,"install-matte",Edit::SetGraphicMatte{id:id.clone(),reference_id:RED.into(),source_sha256,source_start:owner.source_range.start.ticks,first:30,evidence_sha256:"a".repeat(64),mask:TemporalMask{frames:vec![mask]},inside:true}).unwrap();
+  let rev=f.status();let monitor=Session::new();monitor.request_sequence_pick_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast,true);
+  let initial=ready(&monitor);assert_eq!((initial.width,initial.height),(w,h));assert_eq!(initial.rgb.len(),w*h*3);
+  let opens=initial.decoder_opens;assert_eq!(initial.graphics_stats.unwrap().display_encoded_pixels,(w*h)as u64);let mut style=kt::Style::default();style.font_sha256=Some(font);style.size=180;style.rgb=[240,210,170];let mut cases=vec![];
+  for pos in [[-260,0],[180,80]]{style.position=pos;cases.push(style.clone());}
+  style.spatial=Some(douno_linear_render::spatial_title::Config::default());cases.push(style.clone());
+  let final_style=cases.last().unwrap().clone();let mut samples:Vec<serde_json::Value>=vec![];let mut final_rgb=vec![];
+  for (i,style) in cases.into_iter().enumerate(){
+   monitor.request_graphic_draft_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style.clone(),Mode::Fast,true).unwrap();let warm=ready(&monitor);
+   let cold=Session::new();cold.request_graphic_draft_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style,Mode::Fast,true).unwrap();let oracle=ready(&cold);
+   assert_eq!((warm.width,warm.height),(w,h));assert_eq!(warm.rgb,oracle.rgb,"pixel parity {profile}/{i}");assert_eq!(warm.pick.as_ref().unwrap().bounds(&id),oracle.pick.as_ref().unwrap().bounds(&id));assert_eq!(warm.decoder_opens,opens);
+   if i==2{final_rgb=warm.rgb.clone();}let peak=warm.estimated_engine_peak_bytes.unwrap();let budget=warm.engine_budget_bytes.unwrap();assert!(peak<=budget);let stats=warm.graphics_stats.unwrap();assert!(stats.dirty_pixels<=stats.full_pixels);assert_eq!(stats.display_encoded_pixels,(w*h)as u64+stats.dirty_pixels);assert_eq!(stats.display_reused_pixels,stats.full_pixels-stats.dirty_pixels);
+   samples.push(serde_json::json!({"case":i,"warm_ms":warm.queue_to_ready_ms,"cold_ms":oracle.queue_to_ready_ms,"render_ms":warm.elapsed_ms,"prepare_ms":warm.prepare_ms,"estimated_engine_peak_bytes":peak,"engine_budget_bytes":budget,"decoder_opens":warm.decoder_opens,"stats":stats,"backend":warm.backend}));
+  }
+  monitor.request_graphic_draft_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),final_style.clone(),Mode::Fast,true).unwrap();let noop=ready(&monitor);assert_eq!(noop.rgb,final_rgb);assert_eq!(noop.graphics_stats.unwrap().display_encoded_pixels,samples.last().unwrap()["stats"]["display_encoded_pixels"].as_u64().unwrap());
+  monitor.request_sequence_pick_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),31,Mode::Fast,true);let seek=ready(&monitor);let cold=Session::new();cold.request_sequence_pick_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),31,Mode::Fast,true);assert_eq!(seek.rgb,ready(&cold).rgb);drop(cold);
+  monitor.request_sequence_pick_resolution(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast,true);assert_eq!(ready(&monitor).rgb,initial.rgb);assert_eq!(f.status().document_sha256,rev.document_sha256);
+  monitor.clear();edit_op(&f,rev.revision,"commit-production",Edit::SetTitleStyle{id:id.clone(),style:final_style}).unwrap();let committed=f.status();monitor.request_sequence_pick_resolution(f.journal(),committed.revision,committed.document_sha256.clone(),30,Mode::Fast,true);assert_eq!(ready(&monitor).rgb,final_rgb,"committed full-resolution output must equal last draft");f.request(committed.revision,"undo-production",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,rev.document_sha256);monitor.clear();
+  let receipt=serde_json::json!({"profile":profile,"width":w,"height":h,"source":"repository synthetic FFmpeg fixtures, output-resolution test, not native UHD footage","samples":samples,"exact_rgb":true,"commit_parity":true,"display_cache_noop":true,"display_cache_seek_parity":true,"undo_recovery":true,"journal_isolation":true,"physical_present":false});
+  println!("E234_PRODUCTION_RECEIPT {}",receipt);
+  if let Some(dir)=std::env::var_os("E234_RECEIPT_DIR"){let dir=PathBuf::from(dir);fs::create_dir_all(&dir).unwrap();fs::write(dir.join(format!("e234-{}.json",if profile=="4k"{"uhd"}else{"fhd"})),serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();}
+ }
+}
+
+#[test]
+#[ignore="requires FFmpeg and ffprobe"]
+fn studio_audio_copies_leave_timeline_intact() {
+    let f=Fixture::new_mode(true);
+    let before=f.status();
+    let mix=douno_studio::sequence_audio::Mix{
+        expected_revision:Some(before.revision),
+        expected_document_sha256:Some(before.document_sha256.clone()),
+        ..Default::default()
+    };
+    for room in [false,true] {
+        let out=douno_studio::audio_copies(&f.journal(),&f.0.join("cache"),0,48000,&mix,room,&Default::default()).unwrap();
+        assert!(out.join("receipt.json").is_file());
+        assert_eq!(std::fs::read_dir(out).unwrap().flatten().filter(|e|e.path().extension().is_some_and(|x|x=="wav")).count(),if room{2}else{4});
+        assert_eq!(before.document_sha256,f.status().document_sha256);
+        assert_eq!(before.revision,f.status().revision);
+    }
+}
+
+#[test]
+#[ignore="requires FFmpeg and ffprobe"]
+fn e243_audio_and_captions() {
+ use douno_studio::{studio_tools::*,sequence_audio::Mix};
+ let f=Fixture::new_mode(true);let j=f.journal();let r=Default::default();
+ let v=commands::view(&j).unwrap();
+ let mix=Mix{expected_revision:Some(v.status.revision),expected_document_sha256:Some(v.status.document_sha256.clone()),..Default::default()};
+ let out=douno_studio::audio_copies(&j,&f.0.join("cache"),0,48000,&mix,false,&r).unwrap();
+ let (nx,ny,z)=Pair{detail:true,..Default::default()}.measure(&j,0,&r).unwrap();assert_eq!(nx*ny,z.len());assert!(z.iter().all(Option::is_none));
+ let mut layers=Layers::read(&out,0,v.status.document_sha256.clone(),0,30).unwrap();
+ for x in &mut layers.files{x.3=true;}
+ let count=v.document.sequence.tracks.len();
+ let mut stale=layers.clone();stale.end=29;assert!(stale.insert(&j,&r).is_err());assert_eq!(f.status().revision,0);
+ let after=layers.insert(&j,&r).unwrap();
+ assert_eq!(after.document.sequence.tracks.len(),count+4);
+ assert!(layers.insert(&j,&r).is_err());
+ f.request(1,"undo-layers",Action::Undo).unwrap();
+ assert_eq!(f.status().document_sha256,v.status.document_sha256);
+ let v=commands::view(&j).unwrap();
+ let track=&v.document.sequence.tracks.iter().find(|t|t.items.iter().any(|i|i.id==RED)).unwrap().id;
+ let font=douno_studio::typography::kinetic::journal_font_digest(&j).unwrap();
+ let action=titles(&v,track,&[Cue{start:20,end:50,text:"Hola".into()},Cue{start:70,end:100,text:"Mundo".into()}],0,font).unwrap();
+ f.request(2,"captions",action).unwrap();
+ assert_eq!(commands::view(&j).unwrap().document.sequence.tracks.len(),count+2);
+ f.request(3,"undo-captions",Action::Undo).unwrap();
+ assert_eq!(f.status().document_sha256,v.status.document_sha256);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn e34_rhythm_and_animated_captions() {
+    use douno_studio::{rhythm::{review, Review}, sequence_audio::Mix, studio_tools::*};
+    let f = Fixture::new_mode(true);
+    let j = f.journal();
+    let v = commands::view(&j).unwrap();
+    let mix = Mix {
+        expected_revision: Some(v.status.revision),
+        expected_document_sha256: Some(v.status.document_sha256.clone()),
+        ..Default::default()
+    };
+    let analyze = || review(&j, &f.0.join("cache"), 5, 35, &mix, None, &Default::default());
+    assert!(matches!(analyze().unwrap(), Review::Hits(_)));
+    let track = &v.document.sequence.tracks.iter().find(|t|t.items.iter().any(|i|i.id==RED)).unwrap().id;
+    let font = douno_studio::typography::kinetic::journal_font_digest(&j).unwrap();
+    let action = animated_titles(&v, track, &[Cue{start:20,end:50,text:"Diálogo".into()}],0,font,1).unwrap();
+    f.request(0,"animated",action).unwrap();
+    assert!(analyze().is_err());
+    f.request(1,"undo-animation",Action::Undo).unwrap();
+    assert_eq!(f.status().document_sha256,v.status.document_sha256);
+}
+
+#[test]
+fn e35_transcript_and_rhythm_atomic(){
+ let f=Fixture::new();let before=commands::view(&f.journal()).unwrap();
+ let plan=|cuts,remove|Edit::Assembly{prefix:"v:rough".into(),cuts,remove};
+ for op in [plan(vec![50],vec![]),plan(vec![140,140],vec![]),plan(vec![],vec![[138,142],[141,146]]),plan(vec![],vec![[1,0]])]{
+ assert!(commands::apply(&before.document,&[op]).is_err());
+ }
+ assert!(edit_op(&f,0,"locked",plan(vec![],vec![[136,139]])).is_err());
+ edit_op(&f,0,"unlock",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
+ let before=commands::view(&f.journal()).unwrap();
+ edit_op(&f,1,"rough",plan(vec![],vec![[136,139],[142,145]])).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;
+ assert_eq!(d.sequence.frames,before.document.sequence.frames-6);
+ assert_eq!(d.sequence.samples,before.document.sequence.samples-9600);
+ let right=item(&d,"v:rough:1");
+ assert_eq!(right.timeline.start.ticks,139);
+ assert_eq!(right.source_range.start.ticks,145*1600);
+ assert_eq!(right.timeline,item(&d,"a:v:rough:1").timeline);
+ f.request(2,"reverse-rough",Action::Undo).unwrap();
+ assert_eq!(commands::view(&f.journal()).unwrap().document,before.document);
+ edit_op(&f,3,"rhythm",plan(vec![137,141,145],vec![])).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;
+ assert_eq!(d.sequence.frames,before.document.sequence.frames);
+ assert_eq!(item(&d,RED).timeline.end_exclusive.ticks,137);
+}
+
+#[test]
+#[ignore="requires FFmpeg and ffprobe"]
+fn e37_batch_ingest_and_levels(){
+ use douno_studio::{assistant_edit::*,sequence_audio::Mix};
+ let f=Fixture::new_mode(true);let j=f.journal();let r=Default::default();
+ let audio=f.0.join("music.wav");let cache=f.0.join("cache");
+ assert!(batch(&j,0,&[audio.clone(),f.0.join("unsupported.xyz")],90,&r).is_err());
+ assert_eq!(f.status().revision,0);
+ let (v,n)=batch(&j,0,&[audio.clone(),audio.clone()],90,&r).unwrap();
+ assert_eq!(n,1);
+ assert!(batch(&j,0,&[audio],90,&r).is_err());
+ let mix=Mix{expected_revision:Some(1),expected_document_sha256:Some(v.status.document_sha256),..Default::default()};
+ assert_eq!(levels(&j,&cache,&mix,5,35,&r).unwrap().len(),30);
+ if std::env::var_os("STUDIO_TEST_PLAYER").is_some(){audition(&j,&cache,&mix,5,20,&r).unwrap()}
+ f.request(1,"undo-batch",Action::Undo).unwrap();
+ assert!(douno_studio::media_ingestion::list(&commands::view(&j).unwrap().document).unwrap().is_empty());
+}
+
+#[test]
+fn e40_assembly_matches_manual_otio_and_linked_samples() {
+    use douno_studio::{editorial_trials, otio};
+    let f=Fixture::new();
+    let save=|name:&str|{
+        let v=commands::view(&f.journal()).unwrap();
+        let p=f.0.join(name);
+        fs::write(&p,serde_json::to_vec(&otio::picture(&v).unwrap()).unwrap()).unwrap();
+        let audio:Vec<_>=v.document.sequence.tracks.iter()
+            .filter(|t|t.role==douno_core::project_v2::Role::Dialogue)
+            .flat_map(|t|&t.items).map(|i|(i.timeline.clone(),i.source.clone(),i.source_range.clone())).collect();
+        (p,audio)
+    };
+    edit_op(&f,0,"unlock",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
+    edit_op(&f,1,"split",Edit::SplitVideo{id:RED.into(),at_frame:144,new_id:"manual".into()}).unwrap();
+    edit_op(&f,2,"remove",Edit::RippleVideo{id:RED.into(),delta_frames:-4}).unwrap();
+    let (reference,a)=save("manual.otio");
+    f.request(3,"undo-remove",Action::Undo).unwrap();
+    f.request(4,"undo-split",Action::Undo).unwrap();
+    edit_op(&f,5,"assemble",Edit::Assembly{prefix:"text".into(),cuts:vec![],remove:vec![[140,144]]}).unwrap();
+    let (new,b)=save("batch.otio");
+    assert!(!a.is_empty());
+    assert_eq!(a,b);
+    let v=commands::view(&f.journal()).unwrap();
+    assert_eq!(editorial_trials::compare(&v,&reference,&new).unwrap()["match"],true);
 }

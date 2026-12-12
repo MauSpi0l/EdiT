@@ -1,0 +1,43 @@
+name: E18 guided rotoscoping
+on:
+  push:
+    branches: ['feature/editorial-e18*','feature/editorial-e22*','feature/editorial-e23*']
+  pull_request:
+    branches: [main]
+    paths: ['crates/studio-runtime/src/timeline_tracking/roto.rs','crates/studio-runtime/src/desktop_sequence.rs','.github/workflows/editorial-e18.yml']
+permissions:
+  contents: read
+jobs:
+  roto:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-motion-graphics --lib group_mask_once
+      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib graphic_matte::'
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib translated_subject_and_loss
+      - if: runner.os == 'Linux'
+        run: bash scripts/prepare-ubuntu-media.sh
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { throw 'ffmpeg failed' } }
+      - run: cargo +1.85.0 test --locked -p douno-studio --test commands e18_guided_roto_editor_transaction -- --ignored
+      - run: cargo +1.85.0 test --locked -p douno-studio --test commands e18_title_matte_range_and_undo -- --ignored
+      - run: cargo +1.85.0 check --locked -p douno-studio --features desktop,gpu
+      - name: Verify non-destructive audio copies from the editor
+        run: cargo +1.85.0 test --locked -p douno-studio --test commands studio_audio_copies_leave_timeline_intact -- --ignored
+      - name: Verify native editor shortcuts
+        run: cargo +1.85.0 test --locked -p douno-studio --features desktop,gpu --bin douno-studio editorial_ui_tests
+      - name: Verify audio layers, depth, captions and undo
+        run: cargo +1.85.0 test --locked -p douno-studio --test commands e243_audio_and_captions -- --ignored
+      - name: Verify SRT and mask review
+        run: cargo +1.85.0 test --locked -p douno-studio --lib studio_tools
