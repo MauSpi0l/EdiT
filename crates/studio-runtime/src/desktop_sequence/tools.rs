@@ -59,7 +59,7 @@ impl Tools {
    if ui.add_enabled(replace_id.is_some()&&marks.source_in.is_some(),egui::Button::new("Revisar Replace")).clicked(){
     if let (Some(id),Some(mark))=(replace_id,marks.source_in){planned=Some(engine::replacement(&v.document,id,source,mark,at,self.alignment));}
    }
-   if let Some(plan)=planned{self.pending=None;self.error=None;match plan{Ok(action)=>{let summary=match &action{Action::Edit{ops}=>format!("{} comando(s) validado(s) · {:?}",ops.len(),ops.first()),_=>"Plan validado".into()};self.pending=Some((signature.clone(),action,summary));},Err(e)=>self.error=Some(e.to_string())}}
+   if let Some(plan)=planned{self.pending=None;self.error=None;match plan{Ok(action)=>{let summary=match &action{Action::Edit{ops}=>match ops.first(){Some(Edit::ReplaceVideo{id,source_start,..})=>format!("Replace · {id} · origen {source_start} muestras · conserva pista y duración"),Some(Edit::Splice{plan})=>format!("{} · {} cuadros desde {} · {}",if plan.sync.is_some(){"Insert"}else{"Overwrite"},plan.frames,plan.at,plan.track),Some(Edit::InsertMedia{start_frame,frames,video_track,..})=>format!("Colocación sin colisión · {frames} cuadros desde {start_frame} · {video_track}"),_=>"Plan validado".into()},_=>"Plan validado".into()};self.pending=Some((signature.clone(),action,summary));},Err(e)=>self.error=Some(e.to_string())}}
    if let Some(e)=&self.error{ui.label(e);}
    let mut cancel=false;if let Some((_,a,msg))=&self.pending{ui.label(msg);ui.horizontal(|ui|{if ui.button("Confirmar montaje").clicked(){result=Some(a.clone());}if ui.button("Cancelar plan").clicked(){cancel=true;}});}
    if result.is_some()||cancel{self.pending=None;self.error=None;}

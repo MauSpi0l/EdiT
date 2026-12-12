@@ -926,3 +926,18 @@ fn editorial_tools_ripple_start_at_tail_preserves_source_out(){
  let after=get();let n=item(&after,"tail-edit");assert_eq!(n.timeline.start.ticks,360);assert_eq!(n.timeline.end_exclusive.ticks,368);assert_eq!(n.source_range.end_exclusive.ticks,old.source_range.end_exclusive.ticks);assert_eq!(n.source_range.start.ticks,6400);assert_eq!(after.sequence.frames,368);
  f.request(2,"undo-tail",Action::Undo).unwrap();assert_eq!(get(),base);
 }
+
+#[test]
+fn editorial_tools_insert_sync_independent_dialogue(){
+ use douno_core::project_v2::{Role,Source,Track};
+ use douno_studio::editorial_tools::{placement,Policy,Resolved};
+ let f=Fixture::new();let mut doc=commands::view(&f.journal()).unwrap().document;
+ let Source::Media(asset)=item(&doc,RED).source else{panic!()};
+ let mut independent=doc.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).find(|i|i.timeline.start.ticks==0).unwrap().clone();
+ independent.id="independent".into();independent.linked_group=None;independent.locked=false;independent.effects.clear();
+ independent.timeline.start.ticks=150;independent.timeline.end_exclusive.ticks=160;independent.source_range.end_exclusive.ticks=independent.source_range.start.ticks+16000;
+ doc.sequence.tracks.push(Track{id:"A-independent".into(),role:Role::Dialogue,items:vec![independent.clone()]});doc.sequence.tracks.push(Track{id:"V2".into(),role:Role::Video,items:vec![]});doc.sequence.validate().unwrap();
+ let plan=placement(&doc,"sync-put".into(),asset.clone(),"V2".into(),None,vec!["A-independent".into()],Policy::Insert,Resolved{source_in:0,source_out:8000,timeline_in:140,timeline_out:145}).unwrap();
+ let Action::Edit{ops}=plan else{panic!()};let next=commands::apply(&doc,&ops).unwrap();let a=item(&next,"independent");assert_eq!(a.timeline.start.ticks,155);assert_eq!(a.source_range,independent.source_range);
+ assert!(placement(&doc,"cross-put".into(),asset,"V2".into(),None,vec!["A-independent".into()],Policy::Insert,Resolved{source_in:0,source_out:8000,timeline_in:155,timeline_out:160}).is_err());
+}

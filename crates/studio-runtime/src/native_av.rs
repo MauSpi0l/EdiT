@@ -46,8 +46,8 @@ fn run(s:&Arc<Shared>,j:&Path,rev:u64,digest:&str,first:u64,mix:sequence_audio::
   let lag=info.timestamp().playback.duration_since(&info.timestamp().callback).map(|v|(v.as_secs_f64()*48000.).round()as u64).unwrap_or(0);
   let now=Instant::now();a.lag=lag;a.audible=a.audible.max(estimated_audible(a.submitted,a.playout_end,now));
   let want=(data.len()/2).min(duration.saturating_sub(a.submitted)as usize);
-  let mut got=0;for p in data.chunks_exact_mut(2).take(want){let Some(v)=a.queue.pop_front()else{break};p.copy_from_slice(&v);got+=1}
-  a.submitted+=got;if got>0{a.playout_end=Some(now+Duration::from_secs_f64((lag+got as u64)as f64/48000.));}if got<want{cb.under.fetch_add(1,Ordering::Relaxed);}
+  let mut got=0usize;for p in data.chunks_exact_mut(2).take(want){let Some(v)=a.queue.pop_front()else{break};p.copy_from_slice(&v);got+=1}
+  a.submitted+=got as u64;if got>0{a.playout_end=Some(now+Duration::from_secs_f64((lag+got as u64)as f64/48000.));}if got<want{cb.under.fetch_add(1,Ordering::Relaxed);}
  },move|_|{fault.fault.store(true,Ordering::Release)},None)?;
  let mut next=first;let mut release=first;let mut pending=false;let mut windows:VecDeque<(u64,u64)>=VecDeque::new();let mut rows=VecDeque::new();let mut requested=None;let mut last=None;let mut started=false;let mut finished=None;let mut held=None;let mut loudness_invalid=false;let mut progress=Instant::now();
  loop{

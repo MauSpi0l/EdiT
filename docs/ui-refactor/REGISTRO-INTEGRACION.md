@@ -91,3 +91,6 @@ Dependent on #128 3f79994. Code is not physical certification. Feature flags and
 
 ## Q08.1–3 native integration
 - Native CPAL controller over verified HDR transport, bounded PCM ring, committed scopes/LUFS and exclusive owner. All-pixel HDR histogram/maximum GPU reduction SC03 plus spatial sample, adaptive cadence. Resident CE2 post-composite draft hot swap with source/halo admission. See NATIVE-AV-CE2.md. Physical playback, native SDR, interactive grading while playing, original EBU and full LUMA parity open.
+
+## Editorial core authority
+- See EDITORIAL-TOOL-AUTHORITY.md: exact resolver, unified placement, explicit targets, Replace, Ripple start and sync dialogue. Fit to Fill remains ratio-only until schema/render/audio agreement. Inherited native audio compile error corrected in cumulative candidate. Main untouched.
