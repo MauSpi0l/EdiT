@@ -11,10 +11,10 @@ fn segments(text:&str,range:std::ops::Range<usize>)->Vec<std::ops::Range<usize>>
  if previous.is_some_and(|p|p!=s){out.push(start..at);start=at;}previous=Some(s);}
  if start<range.end{out.push(start..range.end)}out
 }
-pub fn layout(bytes:&[u8],text:&str,features:&[Feature])->Result<Layout>{
- if bytes.is_empty()||bytes.len()>32*MIB||text.trim().is_empty()||text.chars().count()>80||text.chars().any(char::is_control){return Err(err("Single-line title/font budget"))}
- let face=rustybuzz::Face::from_slice(bytes,0).ok_or("Unsupported shaping font")?;
- let metrics=ttf_parser::Face::parse(bytes,0).map_err(|_|err("Unsupported font"))?;
+pub fn layout(bytes:&[u8],text:&str,features:&[Feature])->Result<Layout>{layout_styled(bytes,text,features,&super::kinetic::Style::default())}
+pub fn layout_styled(bytes:&[u8],text:&str,features:&[Feature],style:&super::kinetic::Style)->Result<Layout>{
+ if bytes.is_empty()||bytes.len() as u64>32*MIB||text.trim().is_empty()||text.chars().count()>80||text.chars().any(char::is_control){return Err(err("Single-line title/font budget"))}
+ let mut metrics=ttf_parser::Face::parse(bytes,0).map_err(|_|err("Unsupported font"))?;super::kinetic::configure(&mut metrics,style)?;let mut face=rustybuzz::Face::from_face(metrics.clone());let variations:Vec<_>=style.axes.iter().map(|a|rustybuzz::Variation{tag:ttf_parser::Tag::from_bytes(a.tag.as_bytes().try_into().expect("validated four-byte tag")),value:a.milli as f32/1000.}).collect();face.set_variations(&variations);
  let bidi=BidiInfo::new(text,None);if bidi.paragraphs.len()!=1{return Err(err("One paragraph required"))}let para=&bidi.paragraphs[0];let(levels,runs)=bidi.visual_runs(para,para.range.clone());
  let mut glyphs=vec![];let mut pen=0i64;
  for run in runs{if run.is_empty(){continue}let rtl=levels[run.start].is_rtl();let mut items=segments(text,run);if rtl{items.reverse();}
@@ -31,10 +31,11 @@ pub fn layout(bytes:&[u8],text:&str,features:&[Feature])->Result<Layout>{
  if glyphs.is_empty()||pen<=0||pen>i64::from(metrics.units_per_em())*320{return Err(err("Invalid shaped title extent"))}
  Ok(Layout{units_per_em:metrics.units_per_em(),advance:pen,glyphs})
 }
-pub fn inspect(path:&Path,text:&str,features:&[Feature])->Result<Value>{
+pub fn inspect(path:&Path,text:&str,features:&[Feature])->Result<Value>{inspect_styled(path,text,features,&super::kinetic::Style::default())}
+pub fn inspect_styled(path:&Path,text:&str,features:&[Feature],style:&super::kinetic::Style)->Result<Value>{
  if fs::metadata(path)?.len()>32*MIB{return Err(err("Font exceeds 32 MiB"))}
- let bytes=fs::read(path)?;let l=layout(&bytes,text,features)?;
- Ok(json!({"engine":"rustybuzz-0.20.1","font_sha256":format!("{:x}",Sha256::digest(&bytes)),"text":text,"layout":l,"scope":"single-line horizontal OpenType shaping, one font, script and bidi runs, UTF-8 byte clusters"}))
+ let bytes=fs::read(path)?;let l=layout_styled(&bytes,text,features,style)?;
+ Ok(json!({"engine":"rustybuzz-0.20.1","font_sha256":format!("{:x}",Sha256::digest(&bytes)),"text":text,"layout":l,"axes":super::kinetic::axes(&bytes)?,"selected_axes":style.axes,"scope":"single-line horizontal OpenType shaping, one font, script and bidi runs, UTF-8 byte clusters"}))
 }
 #[cfg(test)]mod tests{use super::*;
  fn font_bytes()->Vec<u8>{let p=if cfg!(windows){PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_|"C:/Windows".into())).join("Fonts/segoeui.ttf")}else{PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")};fs::read(p).expect("CI must provide test font")}

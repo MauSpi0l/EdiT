@@ -29,6 +29,8 @@ pub enum Edit {
     InsertMedia { id: String, asset: String, video_track: String, dialogue_track: Option<String>, start_frame: i64, frames: i64, source_start: i64 },
     RemoveMedia { id: String },
     SetProjectivePlacement { id:String, source_sha256:String, source_start:i64, reference_id:String, reference_sha256:String, reference_start:i64, track_id:u64, evidence_sha256:String, quad:douno_linear_render::projective_placement::TemporalQuad },
+    SetTitleStyle { id:String,style:super::typography::kinetic::Style },
+    RemoveTitleStyle { id:String },
     SetTitleText { id:String,text:String,template:String },
     SetGraphicMatte { id:String, reference_id:String, source_sha256:String, source_start:i64,first:u64, evidence_sha256:String, mask:douno_linear_render::raster_mask::TemporalMask, inside:bool },
     RemoveGraphicMatte { id:String },
@@ -101,6 +103,7 @@ fn locate(d: &migration::Document, id: &str) -> Result<(usize, usize)> {
         track.items.iter().position(|i| i.id == id).map(|i| (t,i))
     }).ok_or_else(|| err(format!("Unknown video item: {id}")))
 }
+fn locate_graphic(d:&migration::Document,id:&str)->Result<(usize,usize)>{d.sequence.tracks.iter().enumerate().filter(|(_,t)|t.role==Role::Graphics).find_map(|(t,track)|track.items.iter().position(|i|i.id==id).map(|i|(t,i))).ok_or_else(||err(format!("Unknown graphic item: {id}")))}
 fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
     let (t, i) = locate(d,id)?;
     let group = &d.sequence.tracks[t].items[i].linked_group;
@@ -125,6 +128,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     // A future resampling/retime command must handle that explicitly.
     d.sequence.validate()?;
     super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
+    for fx in d.effects.values().filter(|e|e.domain=="title_style_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;let Edit::SetTitleStyle{id,style}=op else{return Err(err("Invalid title style"))};title_style_binding(&d,&id,&style)?;}
     for fx in d.effects.values().filter(|e|e.domain=="graphic_matte_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;graphic_matte_binding(&d,&op)?;}
     for fx in d.effects.values().filter(|e|e.domain=="projective_placement_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;projective_binding(&d,&op)?;}
     if &d == document { return Err(err("No change")); }
@@ -158,9 +162,11 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 projective_binding(d,op)?;let(t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];if item.locked{return Err(err("Locked overlay"))}
                 let fx=format!("projective:{id}");let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"projective_placement_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}
             }
-            Edit::SetTitleText{id,text,template}=>{let(t,i)=locate(d,id)?;let item=&d.sequence.tracks[t].items[i];let Source::Composition(comp)=&item.source else{return Err(err("Expected vector title"))};let n:u64=(item.timeline.end_exclusive.ticks-item.timeline.start.ticks).try_into()?;if d.sequence.tracks[t].role!=Role::Graphics||item.locked||text.trim().is_empty()||text.chars().count()>80||text.chars().any(char::is_control)||!matches!(template.as_str(),"rise"|"slide"|"center")||n<super::read_frames(text)||n>super::read_frames(text).max(135){return Err(err("Title text or template does not fit existing duration"))}let comp=d.sequence.compositions.get_mut(comp).ok_or("Missing title")?;comp.text=text.clone();comp.template=template.clone();}
-            Edit::SetGraphicMatte{id,..}=>{graphic_matte_binding(d,op)?;let (t,i)=locate(d,id)?;let item=&mut d.sequence.tracks[t].items[i];if item.locked{return Err(err("Locked title"))}let fx=format!("graphic-matte:{id}");let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"graphic_matte_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}}
-            Edit::RemoveGraphicMatte{id}=>{let(t,i)=locate(d,id)?;let graphics=d.sequence.tracks[t].role==Role::Graphics;let item=&mut d.sequence.tracks[t].items[i];let fx=format!("graphic-matte:{id}");if item.locked||!graphics{return Err(err("Unlocked graphic required"))}item.effects.retain(|e|e!=&fx);d.effects.remove(&fx).ok_or("No graphic matte")?;}
+            Edit::SetTitleStyle{id,style}=>{title_style_binding(d,id,style)?;let(t,i)=locate_graphic(d,id)?;let item=&mut d.sequence.tracks[t].items[i];if item.locked{return Err(err("Locked title"))}let fx=format!("title-style:{id}");let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"title_style_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}}
+            Edit::RemoveTitleStyle{id}=>{let(t,i)=locate_graphic(d,id)?;let graphics=d.sequence.tracks[t].role==Role::Graphics;let item=&mut d.sequence.tracks[t].items[i];let fx=format!("title-style:{id}");if item.locked||!graphics{return Err(err("Unlocked title required"))}item.effects.retain(|e|e!=&fx);d.effects.remove(&fx).ok_or("No title style")?;}
+            Edit::SetTitleText{id,text,template}=>{let(t,i)=locate_graphic(d,id)?;let item=&d.sequence.tracks[t].items[i];let Source::Composition(comp)=&item.source else{return Err(err("Expected vector title"))};let n:u64=(item.timeline.end_exclusive.ticks-item.timeline.start.ticks).try_into()?;if d.sequence.tracks[t].role!=Role::Graphics||item.locked||text.trim().is_empty()||text.chars().count()>80||text.chars().any(char::is_control)||!matches!(template.as_str(),"rise"|"slide"|"center")||n<super::read_frames(text)||n>super::read_frames(text).max(135){return Err(err("Title text or template does not fit existing duration"))}let comp=d.sequence.compositions.get_mut(comp).ok_or("Missing title")?;comp.text=text.clone();comp.template=template.clone();}
+            Edit::SetGraphicMatte{id,..}=>{graphic_matte_binding(d,op)?;let (t,i)=locate_graphic(d,id)?;let item=&mut d.sequence.tracks[t].items[i];if item.locked{return Err(err("Locked title"))}let fx=format!("graphic-matte:{id}");let parameters=serde_json::to_value(op)?;let digest=key(&parameters)?;d.effects.insert(fx.clone(),migration::Effect{owner:id.clone(),domain:"graphic_matte_v1".into(),digest,parameters});if !item.effects.contains(&fx){item.effects.push(fx);}}
+            Edit::RemoveGraphicMatte{id}=>{let(t,i)=locate_graphic(d,id)?;let graphics=d.sequence.tracks[t].role==Role::Graphics;let item=&mut d.sequence.tracks[t].items[i];let fx=format!("graphic-matte:{id}");if item.locked||!graphics{return Err(err("Unlocked graphic required"))}item.effects.retain(|e|e!=&fx);d.effects.remove(&fx).ok_or("No graphic matte")?;}
             Edit::SetTemporalMask{id,source_sha256,source_start,track_id,association,evidence_sha256,mask}=>{
                 let (t,i)=locate(d,id)?;if d.sequence.tracks[t].role!=Role::Video{return Err(err("Temporal mask requires video"))}let item=&mut d.sequence.tracks[t].items[i];
                 if item.locked||!matches!(&item.source,Source::Media(sha) if sha==source_sha256)||item.source_range.start.ticks!=*source_start||*track_id==0||(association!="guided_roto"&&douno_linear_render::tracking_adaptive_masks::association_profile(association).is_none())||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|v|v.is_ascii_hexdigit())||!mask.valid()||mask.frames.len() as i64!=item.timeline.end_exclusive.ticks-item.timeline.start.ticks{return Err(err("Invalid temporal mask, source range or evidence"))}
@@ -556,7 +562,7 @@ fn propose(s: &mut State, request: &Request) -> Result<(Receipt, bool)> {
 /// Preflight executes the same validation as commit without publishing an event.
 pub fn preview(dir:&Path, request:&Request)->Result<Receipt>{
     let _lock=WriterLock::acquire(dir)?;
-    Ok(propose(&mut replay(dir)?,request)?.0)
+    let mut s=replay(dir)?;let (receipt,fresh)=propose(&mut s,request)?;if fresh{verify_typography(dir,&s,request)?;}Ok(receipt)
 }
 /// Exact timeline impact from the same native proposal used by commit.
 #[derive(Clone,Debug,Serialize)]
@@ -587,6 +593,7 @@ pub fn commit(dir:&Path, request:Request)->Result<Receipt>{
     if fresh {
         // Structural replay is pure; newly published asset references must be verified against actual files.
         super::media_ingestion::verify_new(&before,&s.current.doc)?;
+        verify_typography(dir,&s,&request)?;
         let event=Event { event_sha256:key(&(&request,&receipt))?, request, receipt:receipt.clone() };
         bounded_write(&dir.join(format!("event-{:06}.json",receipt.revision)),&event,MAX_RECORD)?;
     }
@@ -632,7 +639,21 @@ pub fn view(dir:&Path)->Result<View>{let _lock=WriterLock::acquire(dir)?;let s=r
 
 pub(crate) fn graphic_matte_binding(d:&migration::Document,op:&Edit)->Result<()>{
  let Edit::SetGraphicMatte{id,reference_id,source_sha256,source_start,first,evidence_sha256,mask,..}=op else{return Err(err("Expected graphic matte"))};
- let(t,i)=locate(d,id)?;let(rt,ri)=locate(d,reference_id)?;let title=&d.sequence.tracks[t].items[i];let reference=&d.sequence.tracks[rt].items[ri];let Source::Composition(comp)=&title.source else{return Err(err("Expected vector title"))};
- if d.sequence.tracks[t].role!=Role::Graphics||d.sequence.tracks[rt].role!=Role::Video||d.sequence.compositions.get(comp).is_none_or(|c|c.owner!=*reference_id)||!matches!(&reference.source,Source::Media(s) if s==source_sha256)||reference.source_range.start.ticks!=*source_start||title.timeline.start.ticks<reference.timeline.start.ticks||title.timeline.end_exclusive.ticks>reference.timeline.end_exclusive.ticks||!mask.valid()||first.checked_add(mask.frames.len()as u64).is_none_or(|end|end> (reference.timeline.end_exclusive.ticks-reference.timeline.start.ticks)as u64)||reference.timeline.start.ticks+(*first as i64)>=title.timeline.end_exclusive.ticks||reference.timeline.start.ticks+(*first as i64)+mask.frames.len()as i64<=title.timeline.start.ticks||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|b|b.is_ascii_hexdigit())||reference.effects.iter().any(|e|e!=&format!("color:{reference_id}"))||title.effects.iter().any(|e|e!=&format!("graphic-matte:{id}")){return Err(err("Title matte requires its untransformed owner, matching source and full verified range; remove other geometry/masks first"))}
+ let(t,i)=locate_graphic(d,id)?;let(rt,ri)=locate(d,reference_id)?;let title=&d.sequence.tracks[t].items[i];let reference=&d.sequence.tracks[rt].items[ri];let Source::Composition(comp)=&title.source else{return Err(err("Expected vector title"))};
+ if d.sequence.tracks[t].role!=Role::Graphics||d.sequence.tracks[rt].role!=Role::Video||d.sequence.compositions.get(comp).is_none_or(|c|c.owner!=*reference_id)||!matches!(&reference.source,Source::Media(s) if s==source_sha256)||reference.source_range.start.ticks!=*source_start||title.timeline.start.ticks<reference.timeline.start.ticks||title.timeline.end_exclusive.ticks>reference.timeline.end_exclusive.ticks||!mask.valid()||first.checked_add(mask.frames.len()as u64).is_none_or(|end|end> (reference.timeline.end_exclusive.ticks-reference.timeline.start.ticks)as u64)||reference.timeline.start.ticks+(*first as i64)>=title.timeline.end_exclusive.ticks||reference.timeline.start.ticks+(*first as i64)+mask.frames.len()as i64<=title.timeline.start.ticks||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|b|b.is_ascii_hexdigit())||reference.effects.iter().any(|e|e!=&format!("color:{reference_id}"))||title.effects.iter().any(|e|e!=&format!("graphic-matte:{id}")&&e!=&format!("title-style:{id}")){return Err(err("Title matte requires its untransformed owner, matching source and full verified range; remove other geometry/masks first"))}
  Ok(())
+}
+
+fn title_style_binding(d:&migration::Document,id:&str,style:&super::typography::kinetic::Style)->Result<()>{
+ let(t,i)=locate_graphic(d,id)?;let item=&d.sequence.tracks[t].items[i];if d.sequence.tracks[t].role!=Role::Graphics||!matches!(&item.source,Source::Composition(_))||!style.valid()||item.effects.iter().any(|e|e!=&format!("title-style:{id}")&&e!=&format!("graphic-matte:{id}")){return Err(err("Invalid title style binding"))}Ok(())
+}
+fn verify_typography(dir:&Path,s:&State,q:&Request)->Result<()>{
+ let Action::Edit{ops}=&q.change else{return Ok(())};if !ops.iter().any(|op|matches!(op,Edit::SetTitleStyle{..}|Edit::SetTitleText{..}|Edit::RemoveTitleStyle{..})){return Ok(())}
+ let (_,p)=migration::verified(&serde_json::to_string(&s.baseline)?,parent(dir))?;let d=&s.current.doc;let mut scene=douno_motion_graphics::Scene::default();
+ for track in d.sequence.tracks.iter().filter(|t|t.role==Role::Graphics){for item in &track.items{let Source::Composition(id)=&item.source else{return Err(err("Expected title"))};let comp=&d.sequence.compositions[id];let mut shot=p.shots.first().ok_or("Missing source project")?.clone();shot.id=item.id.clone();shot.title=comp.text.clone();shot.template=comp.template.clone();shot.frames=(item.timeline.end_exclusive.ticks-item.timeline.start.ticks).try_into()?;let style=title_style(d,&item.id)?;super::typography::append_styled(&p,&shot,d.sequence.profile.width,d.sequence.profile.height,&mut scene,style.as_ref())?;}}
+ Ok(())
+}
+pub(crate) fn title_style(d:&migration::Document,id:&str)->Result<Option<super::typography::kinetic::Style>>{
+ let Some(fx)=d.effects.get(&format!("title-style:{id}"))else{return Ok(None)};if fx.owner!=id||fx.domain!="title_style_v1"||fx.digest!=key(&fx.parameters)?{return Err(err("Invalid title style identity"))}
+ let Edit::SetTitleStyle{id:owner,style}=serde_json::from_value(fx.parameters.clone())? else{return Err(err("Invalid title style payload"))};if owner!=id{return Err(err("Title style owner mismatch"))}title_style_binding(d,id,&style)?;Ok(Some(style))
 }

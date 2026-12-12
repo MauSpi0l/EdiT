@@ -557,3 +557,14 @@ fn e18_title_matte_range_and_undo(){
  f.request(1,"title-edit",Action::Edit{ops:vec![Edit::SetTitleText{id:title.clone(),text:"NUEVO TITULO".into(),template:"center".into()}]}).unwrap();assert_eq!(item(&commands::view(&f.journal()).unwrap().document,&title).effects.len(),1);
  f.request(2,"undo-text",Action::Undo).unwrap();f.request(3,"undo-matte",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e22_kinetic_title_transaction(){
+ use douno_studio::typography::kinetic as kt;
+ let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();let title=format!("g:{}",&RED[2..]);let before=f.status();
+ let base=f.0.join("kinetic-base.ppm");douno_studio::sequence::proof(&f.journal(),20,160,&base,&r).unwrap();let mut style=kt::Style::default();style.rgb=[255,20,20];style.size=140;style.animators.push(kt::Animator::default());
+ f.request(0,"kinetic-style",Action::Edit{ops:vec![Edit::SetTitleStyle{id:title.clone(),style:style.clone()}]}).unwrap();let out=f.0.join("kinetic-after.ppm");douno_studio::sequence::proof(&f.journal(),20,160,&out,&r).unwrap();assert_ne!(fs::read(&base).unwrap(),fs::read(&out).unwrap());
+ let v=commands::view(&f.journal()).unwrap();assert_eq!(item(&v.document,&title).effects,vec![format!("title-style:{title}")]);assert!(item(&v.document,RED).effects.is_empty());
+ style.axes.push(kt::Axis{tag:"zzzz".into(),milli:1000});assert!(f.request(1,"invalid-axis",Action::Edit{ops:vec![Edit::SetTitleStyle{id:title.clone(),style}]}).is_err());assert_eq!(f.status().revision,1);
+ f.request(1,"undo-kinetic",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+}
