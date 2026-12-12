@@ -1,7 +1,7 @@
 name: E16 native typed nodal composition
 on:
   push:
-    branches: ['feature/editorial-e16*']
+    branches: ['feature/editorial-e16*','feature/editorial-e17*']
   pull_request:
     branches: [main]
     paths: ['crates/linear-render/src/nodal.rs','crates/linear-render/src/nodal/**','scripts/e16_incremental_acceptance.py','scripts/e16_professional.py','crates/studio-runtime/src/desktop_nodal.rs','crates/studio-runtime/src/sequence.rs','crates/studio-runtime/src/nodal_runtime.rs','scripts/e16_nodal_acceptance.py','.github/workflows/editorial-e16.yml']
@@ -28,6 +28,7 @@ jobs:
           python-version: '3.11'
       - run: python scripts/e16_nodal_acceptance.py
       - run: python scripts/e16_incremental_acceptance.py
+      - run: python scripts/e17_selective_acceptance.py
       - run: python -m pip install psutil==6.1.1
       - run: python scripts/e16_professional.py
       - if: runner.os == 'Linux'
@@ -46,4 +47,5 @@ jobs:
             e16-nodal-receipt.json
             e16-incremental-receipt.json
             e16-professional-receipt.json
+            e17-selective-receipt.json
           if-no-files-found: warn

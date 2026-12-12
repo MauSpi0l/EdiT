@@ -25,6 +25,7 @@ pub fn expand(g:&Graph,templates:&BTreeMap<String,Template>,instances:&[Instance
   if !t.nodes.iter().any(|n|n.id==t.output&&n.op.kind()==Kind::Image){return Err("template output must be internal image".into())}
   let remap=|v:&mut String|->Result<()>{*v=map.get(v).ok_or("unbound template dependency")?.clone();Ok(())};
   for n in &t.nodes{let mut n=n.clone();n.id=map[&n.id].clone();match &mut n.op{
+   Op::FrameSwitch{base,spatial,..}=>{remap(base)?;remap(spatial)?;},
    Op::Source{..}=>return Err("template sources must enter through ports".into()),
    Op::Grade{input,..}|Op::Alpha{input}|Op::Invert{input}|Op::Translate{input,..}=>remap(input)?,
    Op::ApplyMask{image,mask}=>{remap(image)?;remap(mask)?;},
@@ -41,7 +42,7 @@ fn validate(g:&Graph,frame:u64)->Result<Vec<String>>{
  if g.schema!=1||g.width==0||g.height==0||g.width>8192||g.height>8192||g.nodes.is_empty()||g.nodes.len()>128{return Err("invalid graph extent".into())}
  let nodes=g.nodes();if nodes.len()!=g.nodes.len()||g.nodes.iter().any(|n|!identifier(&n.id)){return Err("invalid node IDs".into())}if nodes.get(g.output.as_str()).is_none_or(|n|n.op.kind()!=Kind::Image){return Err("image output required".into())}
  for n in &g.nodes{n.op.validate(g.domain,frame)?;for(d,k)in n.op.deps(){if nodes.get(d).is_none_or(|n|n.op.kind()!=k){return Err("missing/wrong port".into())}}}
- let mut marks=BTreeMap::new();let mut all=vec![];for id in nodes.keys(){visit(id,&nodes,&mut marks,&mut all)?;}let mut order=vec![];visit(&g.output,&nodes,&mut BTreeMap::new(),&mut order)?;Ok(order)
+ let mut marks=BTreeMap::new();let mut all=vec![];for id in nodes.keys(){visit(id,&nodes,&mut marks,&mut all)?;}let mut order=vec![];visit_active(&g.output,&nodes,&mut BTreeSet::new(),&mut order,frame)?;Ok(order)
 }
 fn signatures(g:&Graph,frame:u64,order:&[String],sources:&BTreeMap<String,Vec<Pixel>>)->Result<BTreeMap<String,Digest32>>{
  let nodes=g.nodes();let n=g.width*g.height;let mut ids=BTreeSet::new();for id in order{if let Op::Source{source}=&nodes[id.as_str()].op{ids.insert(source.clone());}}
@@ -51,16 +52,17 @@ fn signatures(g:&Graph,frame:u64,order:&[String],sources:&BTreeMap<String,Vec<Pi
  // Canonicalize animated scalars/centers to their evaluated value; grade
  // uses frame conservatively when any scene program may be time-dependent.
  let mut f=0u64;match &mut canonical{
+ Op::FrameSwitch{base,spatial,ranges}=>{let selected=if ranges.iter().any(|r|r[0]<=frame&&frame<r[1]){spatial.clone()}else{base.clone()};*base=selected.clone();*spatial=selected;ranges.clear();},Op::Mesh3d{mesh}=>mesh.canonical(frame)?,
  Op::Grade{program,..}=>{if !program.constraint_layers.is_empty()||program.curves.iter().any(|c|!c.keys.is_empty()||!c.geometry_keys.is_empty()){f=frame;}},
  Op::Shape{mask,centers}=>{mask.center=tracking::center(centers,frame,mask.center);centers.clear();},
  Op::Merge{opacity,keys,..}=>{*opacity=animated(keys,frame,*opacity);keys.clear();},
  Op::Translate{offset,x_keys,y_keys,..}=>{offset[0]=animated(x_keys,frame,offset[0]);offset[1]=animated(y_keys,frame,offset[1]);x_keys.clear();y_keys.clear();},_=>{}
  }
- let bytes=serde_json::to_vec(&canonical)?;let mut h=Sha256::new();h.update(hash_parts(&[b"edit-nodal-region-v2",&geometry,&bytes,&f.to_le_bytes()]));for(d,_)in op.deps(){h.update(keys[d]);}if let Op::Source{source}=op{h.update(sh[source]);}keys.insert(id.clone(),h.finalize().into());
+ let bytes=serde_json::to_vec(&canonical)?;let mut h=Sha256::new();h.update(hash_parts(&[b"edit-nodal-region-v2",&geometry,&bytes,&f.to_le_bytes()]));for(d,_)in op.active(frame){h.update(keys[d]);}if let Op::Source{source}=op{h.update(sh[source]);}keys.insert(id.clone(),h.finalize().into());
  }Ok(keys)
 }
-#[derive(Default,Clone,Debug,Serialize)]pub struct Stats{pub hits:u64,pub misses:u64,pub evaluated_pixels:u64,pub evictions:u64,pub cached_bytes:u64,pub gpu_dispatches:u64,pub gpu_fallbacks:u64,pub per_node:BTreeMap<String,u64>}
-impl Stats{fn add(&mut self,b:Stats){self.hits+=b.hits;self.misses+=b.misses;self.evaluated_pixels+=b.evaluated_pixels;self.evictions+=b.evictions;self.cached_bytes+=b.cached_bytes;self.gpu_dispatches+=b.gpu_dispatches;self.gpu_fallbacks+=b.gpu_fallbacks;for(k,v)in b.per_node{*self.per_node.entry(k).or_default()+=v;}}}
+#[derive(Default,Clone,Debug,Serialize)]pub struct Stats{pub hits:u64,pub misses:u64,pub evaluated_pixels:u64,pub evictions:u64,pub cached_bytes:u64,pub gpu_dispatches:u64,pub gpu_fallbacks:u64,pub mesh_pixels:u64,pub mesh_candidate_tests:u64,pub per_node:BTreeMap<String,u64>}
+impl Stats{fn add(&mut self,b:Stats){self.mesh_pixels+=b.mesh_pixels;self.mesh_candidate_tests+=b.mesh_candidate_tests;self.hits+=b.hits;self.misses+=b.misses;self.evaluated_pixels+=b.evaluated_pixels;self.evictions+=b.evictions;self.cached_bytes+=b.cached_bytes;self.gpu_dispatches+=b.gpu_dispatches;self.gpu_fallbacks+=b.gpu_fallbacks;for(k,v)in b.per_node{*self.per_node.entry(k).or_default()+=v;}}}
 #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]struct CacheKey(Digest32,Rect);
 struct Entry{value:Arc<Value>,tick:u64,bytes:u64}
 struct Worker{cache:BTreeMap<CacheKey,Entry>,bytes:u64,tick:u64,limit:u64,backend:Backend,stats:Stats}
@@ -88,6 +90,8 @@ impl Eval<'_>{
   w.stats.misses+=1;w.stats.evaluated_pixels+=r.n()as u64;*w.stats.per_node.entry(id.to_owned()).or_default()+=1;
   let op=&self.nodes[id].op;let g=self.g;let n=r.n();let cancel=self.cancel;let frame=self.frame;
   let value=match op{
+   Op::FrameSwitch{..}=>{let d=op.active(frame)[0].0;let a=self.get(d,r,w)?;Value::Image(iv(&a)?.to_vec())},
+   Op::Mesh3d{mesh}=>{let(p,t)=mesh.render(frame,g.width,g.height,r,cancel)?;w.stats.mesh_pixels+=n as u64;w.stats.mesh_candidate_tests+=t;Value::Image(p)},
    Op::Source{source}=>Value::Image(build(n,cancel,|i|Ok(self.sources[source][(r.y+i/r.w)*g.width+r.x+i%r.w]))?),
    Op::Solid{rgb,alpha}=>Value::Image(build(n,cancel,|_|Ok(Pixel::from_straight(*rgb,*alpha)))?),
    Op::Grade{input,program}=>{let x=self.get(input,r,w)?;let x=iv(&x)?;let p=program.prepare_gamut(frame,g.domain.gamut())?;if w.backend.enabled()&&p.resident_passes().is_some()&&x.iter().all(|v|v.a==1.){let mut canvas=crate::compositor::Canvas::region(g.width,g.height,r.x,r.y,r.w,r.h)?;canvas.pixels.copy_from_slice(x);crate::tiles::apply_interactive_scene(&mut canvas,&p,&mut w.backend)?;Value::Image(canvas.pixels)}else{Value::Image(build(n,cancel,|i|{let q=x[i];if q.a==0.{return Ok(q)}let(u,v)=uv(i,r,g);let a=ScenePixel::new(q.straight(),q.a,g.domain.gamut())?;let b=p.apply(a,u,v)?;Ok(if a==b{q}else{Pixel::from_straight(b.rgb(),b.alpha())})})?)}},
@@ -157,3 +161,6 @@ impl Session{
  }
  #[test]fn subgraph(){let mut g=g();g.output="inst".into();let t=Template{ports:vec!["in".into()],nodes:vec![Node{id:"out".into(),op:Op::Translate{input:"in".into(),offset:[0.;2],x_keys:vec![],y_keys:vec![]}}],output:"out".into()};let h=expand(&g,&BTreeMap::from([("t".into(),t)]),&[Instance{id:"inst".into(),template:"t".into(),bindings:BTreeMap::from([("in".into(),"src".into())])}]).unwrap();assert_eq!(validate(&h,0).unwrap(),vec!["src","inst"]);}
 }
+
+/// Only active image sources are required, including temporal branch pruning.
+pub fn active_sources(g:&Graph,frame:u64)->Result<Vec<String>>{let order=validate(g,frame)?;let nodes=g.nodes();Ok(order.iter().filter_map(|id|if let Op::Source{source}=&nodes[id.as_str()].op{Some(source.clone())}else{None}).collect::<BTreeSet<_>>().into_iter().collect())}
