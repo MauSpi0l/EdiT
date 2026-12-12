@@ -154,7 +154,8 @@ impl Workspace {
     Ok(_)=>{},Err(e)=>{self.panel.desk.playing=None;if self.graphic_gesture.is_none(){self.texture=None;self.texture_rgb=vec![];self.upload_scratch=vec![];self.shown=None;}self.status=e.to_string();}
    }
   }
-  if let Some(h)=&self.native_graphic{if let Some(result)=h.take(){self.hdr_status=match result{Ok(_)=>"HDR: borrador enviado a superficie nativa (Present, no medición física)".into(),Err(e)=>format!("HDR: {e}")};}if self.graphic_gesture.is_some(){ctx.request_repaint_after(Duration::from_millis(16));}}
+  self.hdr_scopes.poll_resident(ctx);
+  if let Some(h)=&self.native_graphic{if let Some(result)=h.take(){self.hdr_status=match result{Ok(value)=>{self.hdr_scopes.queue_resident(ctx,&value);"HDR: borrador enviado a superficie nativa (Present, no medición física)".into()},Err(e)=>format!("HDR: {e}")};}if self.graphic_gesture.is_some(){ctx.request_repaint_after(Duration::from_millis(16));}}
   if self.waiting{ctx.request_repaint_after(Duration::from_millis(16));}
  }
  fn open(&mut self,ctx:&egui::Context,create:bool){

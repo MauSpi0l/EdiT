@@ -162,6 +162,7 @@ int main(int argc,char** argv){try{
    else{payload(0);gpu->finish();building=false;ack("RDY8");send_exact(header+8,8);}
    continue;
   }
+  if(is("SCOP")){require(!building&&gpu,"scope requires a finished resident frame");payload(4);std::array<UINT,64*36> words{};uint64_t sampled=0;UINT ready=gpu->sample_scope(le32(bytes.data()),id,sampled,words)?1:0;ack("SC01");send_exact(header+8,8);send_exact(&ready,4);if(ready){send_exact(&sampled,8);send_exact(words.data(),UINT(words.size()*sizeof(UINT)));}continue;}
   require(!building,"presentation before frame completion");ID3D11Texture2D* resident=nullptr;
   if(is("SHOW")){payload(4);require(bool(gpu),"resident surface absent");resident=gpu->texture(le32(bytes.data()),id);}
   else{require(is("PQ10"),"invalid frame packet");payload(size);}

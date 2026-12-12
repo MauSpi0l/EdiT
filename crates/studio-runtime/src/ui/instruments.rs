@@ -166,12 +166,12 @@ mod tests {
 // swapchain readback: the packed output is the existing HDR compositor route.
 const HDR_COLS:usize=64;
 const HDR_ROWS:usize=64;
-pub struct HdrReport{pub revision:u64,pub digest:String,pub frame:u64,pub samples:usize,pub dims:[usize;2],pub max:f64,pub mean:f64,pub channel_max:[f64;3],pub above_100:usize,pub above_400:usize,pub above_1000:usize,grid:Vec<u16>,hist:[u32;HDR_ROWS],images:Option<[Image;4]>}
+pub struct HdrReport{pub resident_draft:bool,pub revision:u64,pub digest:String,pub frame:u64,pub samples:usize,pub dims:[usize;2],pub max:f64,pub mean:f64,pub channel_max:[f64;3],pub above_100:usize,pub above_400:usize,pub above_1000:usize,grid:Vec<u16>,hist:[u32;HDR_ROWS],images:Option<[Image;4]>}
 fn hdr_row(n:f64)->usize{((n.max(0.).ln_1p()/10000f64.ln_1p())*(HDR_ROWS-1)as f64).round().clamp(0.,(HDR_ROWS-1)as f64)as usize}
 fn hdr_report(revision:u64,digest:String,frame:u64,dims:[usize;2],bytes:&[u8])->douno_studio::Result<HdrReport>{
  let [w,h]=dims;if w==0||h==0||w.checked_mul(h).and_then(|n|n.checked_mul(4))!=Some(bytes.len()){return Err("Invalid PQ10 instrument frame".into())}
  let lut:[f64;1024]=std::array::from_fn(|i|douno_linear_render::hdr::pq_decode(i as f64/1023.));
- let mut r=HdrReport{revision,digest,frame,samples:0,dims,max:0.,mean:0.,channel_max:[0.;3],above_100:0,above_400:0,above_1000:0,grid:vec![0;HDR_COLS*HDR_ROWS],hist:[0;HDR_ROWS],images:None};
+ let mut r=HdrReport{resident_draft:false,revision,digest,frame,samples:0,dims,max:0.,mean:0.,channel_max:[0.;3],above_100:0,above_400:0,above_1000:0,grid:vec![0;HDR_COLS*HDR_ROWS],hist:[0;HDR_ROWS],images:None};
  let sx=w.div_ceil(MAX_W);let sy=h.div_ceil(MAX_H);
  let sw=w.div_ceil(sx);let sh=h.div_ceil(sy);let mut codes=Vec::with_capacity(sw*sh);
  for y in (0..h).step_by(sy){for x in (0..w).step_by(sx){
@@ -215,9 +215,20 @@ fn hdr_images(r:&HdrReport,signal:fc::Signal)->[Image;4]{
  [Image{size:[HDR_COLS,HDR_ROWS],rgba:wave},Image{size:[HDR_ROWS,HDR_ROWS],rgba:hist},Image{size:[w*3,p.rows],rgba:joined},fc::paint::vectorscope(&v,[0.35,0.9,0.65],1.,true).into()]
 }
 #[derive(Default)]
-pub struct HdrDisplay{report:Option<HdrReport>,textures:Option<[egui::TextureHandle;4]>,mode:usize}
+pub struct HdrDisplay{report:Option<HdrReport>,textures:Option<[egui::TextureHandle;4]>,mode:usize,resident_job:Option<mpsc::Receiver<douno_studio::Result<HdrReport>>>}
 impl HdrDisplay{
+ pub fn queue_resident(&mut self,ctx:&egui::Context,value:&serde_json::Value){
+  if self.resident_job.is_some(){return}
+  let v=&value["presented"]["scope_sample"];if v["ready"]!=true{return}
+  let (Some(rev),Some(digest),Some(frame),Some(words))=(value["revision"].as_u64(),value["document_sha256"].as_str(),v["frame"].as_u64(),v["words"].as_array())else{return};
+  if v["width"]!=64||v["height"]!=36||v["readback_bytes"]!=9216||words.len()!=64*36{return}
+  let mut raw=Vec::with_capacity(9216);for x in words{let Some(word)=x.as_u64().and_then(|n|u32::try_from(n).ok())else{return};raw.extend_from_slice(&word.to_le_bytes());}
+  let hash=digest.to_owned();let(tx,rx)=mpsc::channel();let ctx=ctx.clone();
+  if std::thread::Builder::new().name("edit-resident-scope".into()).spawn(move||{let result=hdr_report(rev,hash,frame,[64,36],&raw).map(|mut r|{r.resident_draft=true;r});let _=tx.send(result);ctx.request_repaint();}).is_ok(){self.resident_job=Some(rx);}
+ }
+ pub fn poll_resident(&mut self,ctx:&egui::Context){match self.resident_job.as_ref().map(|r|r.try_recv()){Some(Ok(Ok(report)))=>{self.resident_job=None;self.install(ctx,report);},Some(Ok(Err(_)))|Some(Err(mpsc::TryRecvError::Disconnected))=>{self.resident_job=None;},_=>{}}}
  pub fn install(&mut self,ctx:&egui::Context,mut report:HdrReport){
+  self.resident_job=None;
   if let Some(images)=report.images.take(){
    if let Some(t)=&mut self.textures{for (t,i) in t.iter_mut().zip(images){t.set(egui::ColorImage::from_rgba_premultiplied(i.size,&i.rgba),egui::TextureOptions::NEAREST);}}
    else{self.textures=Some(images.map(|i|ctx.load_texture("native-pq10-scope",egui::ColorImage::from_rgba_premultiplied(i.size,&i.rgba),egui::TextureOptions::NEAREST)));}
@@ -225,10 +236,11 @@ impl HdrDisplay{
   self.report=Some(report);
  }
  pub fn show(&mut self,ui:&mut Ui,revision:Option<(u64,&str)>,frame:u64,ready:bool)->bool{
-  ui.small("PQ10 Rec.2020 · captura del compositor HDR de referencia, después del mapeo. No lectura de superficie residente ni pantalla.");
+  ui.small("PQ10 Rec.2020 · referencia o muestra de superficie residente. No medición física de pantalla.");
   let request=crate::desktop_components::action(ui,ready,"Analizar cuadro HDR (PQ10)",true).clicked();
   if let (Some(r),Some(t))=(&self.report,&self.textures){
-   let fresh=revision==Some((r.revision,r.digest.as_str()))&&frame==r.frame;
+   let fresh=!r.resident_draft&&revision==Some((r.revision,r.digest.as_str()))&&frame==r.frame;
+   ui.small(if r.resident_draft{"Superficie residente D3D11 · muestra de borrador anterior 64×36 · no cuadro comprometido"}else{"Captura del compositor de referencia · después del mapeo"});
    ui.label(format!("Rev {} · cuadro {} · {}×{} · {} muestras{}",r.revision,r.frame,r.dims[0],r.dims[1],r.samples,if fresh{""}else{" · captura anterior"}));
    ui.label(format!("Y máximo {:.1} / promedio {:.1} nits",r.max,r.mean));
    ui.small(format!("RGB máximo {:.1} / {:.1} / {:.1} nits",r.channel_max[0],r.channel_max[1],r.channel_max[2]));
