@@ -127,3 +127,10 @@ mod tests {
         assert_eq!(a.reading(),b.reading());
     }
 }
+
+#[test]fn audio_meter_live_loudness_only_exposes_submitted_windows(){
+ let meter=Meter::default();let mut analyzer=crate::audio_loudness::LiveAnalyzer::default();let pcm=vec![[0.1,-0.1];19200];meter.feed_loudness(&mut analyzer,0,&pcm);
+ assert!(meter.live_loudness().is_none());meter.delivery(4800,4800,None,0,0);let first=meter.live_loudness().unwrap();assert_eq!(first.end_frame,4800);assert!(first.momentary.is_none());
+ meter.delivery(14400,14400,None,0,0);assert_eq!(meter.live_loudness().unwrap().end_frame,19200);assert!(meter.live_loudness().unwrap().momentary.is_some());
+ meter.feed_loudness(&mut analyzer,0,&pcm[..1]);assert!(meter.live_loudness_invalid());assert!(meter.live_loudness().is_none());
+}

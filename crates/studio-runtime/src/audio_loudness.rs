@@ -71,7 +71,11 @@ impl InterPeak{
 }
 pub(crate) fn measure_raw_excerpt(path:&Path,count:u64,r:&Runner)->Result<ExcerptSummary>{
  if count==0||count>MAX as u64||fs::metadata(path)?.len()!=count*8{return Err(err("Invalid raw excerpt"))}
- let mut f=File::open(path)?;let mut buf=[0u8;4096*8];let mut filters=[[Filter::default();2];2];let mut hops=Vec::with_capacity(count as usize/HOP);
+ let mut f=File::open(path)?;measure_raw_stream(&mut f,count,r)
+}
+fn measure_raw_stream(f:&mut impl Read,count:u64,r:&Runner)->Result<ExcerptSummary>{
+ if count==0||count>MAX as u64{return Err(err("Invalid raw excerpt length"))}
+ let mut buf=[0u8;4096*8];let mut filters=[[Filter::default();2];2];let mut hops=Vec::with_capacity(count as usize/HOP);
  let mut peak=InterPeak::new();let(mut seg,mut n)=(0.,0usize);let mut left=count as usize;
  while left!=0{r.check()?;let take=left.min(4096);f.read_exact(&mut buf[..take*8])?;
   for b in buf[..take*8].chunks_exact(8){
@@ -109,16 +113,32 @@ pub(crate) fn measure_raw_excerpt(path:&Path,count:u64,r:&Runner)->Result<Excerp
  }
 }
 
-/// Run against the nine original EBU recordings converted without gain, clipping,
-/// resampling or channel remix to raw stereo 48 kHz float32. No audio is played.
+/// Internal, authorized reference recordings only. No files are converted on disk,
+/// no audio is played, and the original recordings never enter CI artifacts.
 #[test]
-#[ignore = "requires externally supplied EBU test set v5.0, cases 15–23"]
+#[ignore = "requires authorized local EBU originals v5.0, cases 15–23, FFmpeg and ffprobe"]
 fn audio_meter_ebu_official_corpus(){
- let dir=PathBuf::from(env::var_os("EDIT_EBU_TP_DIR").expect("set EDIT_EBU_TP_DIR to the prepared official corpus"));
+ use std::process::{Command,Stdio};
+ assert_eq!(env::var("EDIT_EBU_AUTHORIZED").ok().as_deref(),Some("1"),"Confirm permitted internal R&D use or separate EBU permission first");
+ let dir=PathBuf::from(env::var_os("EDIT_EBU_TP_DIR").expect("set EDIT_EBU_TP_DIR to authorized original WAV folder"));
  let runner=Runner::default();
- for i in 15..=23{let path=dir.join(format!("{i}.f32le"));let len=fs::metadata(&path).expect("missing official fixture").len();assert_eq!(len%8,0);
-  let report=measure_raw_excerpt(&path,len/8,&runner).unwrap();let peak=report.estimated_true_peak_db.unwrap();let expected=if i<=18{-6.}else if i==19{3.}else{0.};
-  println!("EBU {i} sha256={} dBTP={peak:.5} expected={expected}",hash(&path).unwrap());assert!((expected-0.4..=expected+0.2).contains(&peak),"EBU case {i}: {peak}");}
+ for i in 15..=23{
+  let prefix=format!("seq-3341-{i}-");
+  let matches:Vec<_>=fs::read_dir(&dir).unwrap().map(|e|e.unwrap().path()).filter(|p|p.file_name().and_then(|n|n.to_str()).is_some_and(|s|s.to_ascii_lowercase().starts_with(&prefix)&&s.to_ascii_lowercase().ends_with(".wav"))).collect();
+  assert_eq!(matches.len(),1,"Missing or ambiguous original EBU case {i}");
+  let path=&matches[0];let source_hash=hash(path).unwrap();
+  let probe=Command::new("ffprobe").args(["-v","error","-select_streams","a:0","-show_entries","stream=codec_name,channels,sample_rate,duration_ts,time_base","-of","json"]).arg(path).output().unwrap();
+  assert!(probe.status.success(),"ffprobe failed");
+  let info:serde_json::Value=serde_json::from_slice(&probe.stdout).unwrap();let s=&info["streams"][0];
+  assert_eq!(s["sample_rate"],"48000");assert_eq!(s["channels"],2);assert_eq!(s["time_base"],"1/48000");assert!(s["codec_name"].as_str().is_some_and(|v|v.starts_with("pcm_")));
+  let count=s["duration_ts"].as_u64().unwrap();assert!(count>0&&count<=MAX as u64);
+  let mut child=Command::new("ffmpeg").args(["-nostdin","-v","error","-i"]).arg(path).args(["-map","0:a:0","-c:a","pcm_f32le","-f","f32le","pipe:1"]).stdout(Stdio::piped()).spawn().unwrap();
+  let report=(||->Result<ExcerptSummary>{let mut stream=child.stdout.take().ok_or("Missing decoded PCM")?;let result=measure_raw_stream(&mut stream,count,&runner)?;let mut tail=[0;1];if stream.read(&mut tail)?!=0{return Err(err("Unexpected decoded PCM length"))}Ok(result)})();
+  if report.is_err(){let _=child.kill();}assert!(child.wait().unwrap().success(),"EBU decoding failed");let report=report.unwrap();
+  assert_eq!(hash(path).unwrap(),source_hash,"Original WAV changed during evaluation");
+  let peak=report.estimated_true_peak_db.unwrap();let expected=if i<=18{-6.}else if i==19{3.}else{0.};
+  println!("EBU case {i} © EBU original_sha256={source_hash} dBTP={peak:.5} expected={expected}");assert!((expected-0.4..=expected+0.2).contains(&peak),"EBU case {i}: {peak}");
+ }
 }
 
 // Streaming stereo K-weighted analysis on the PCM feeder, never the device callback.
