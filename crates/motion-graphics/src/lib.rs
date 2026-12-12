@@ -72,3 +72,16 @@ impl Prepared<'_>{
 #[cfg(test)]mod winding_tests{use super::*;#[test]fn overlapping_and_holes(){let a=vec![[-0.4,-0.4],[0.4,-0.4],[0.4,0.4],[-0.4,0.4]];let mut b=vec![[-0.2,-0.2],[0.2,-0.2],[0.2,0.2],[-0.2,0.2]];assert!(Shape::WindingPath{contours:vec![a.clone(),b.clone()]}.inside([0.,0.]));assert!(!Shape::Path{contours:vec![a.clone(),b.clone()]}.inside([0.,0.]));b.reverse();assert!(!Shape::WindingPath{contours:vec![a,b]}.inside([0.,0.]));}}
 
 #[cfg(test)]mod e22_effects{use super::*;#[test]fn stroke_video_reveal(){let c=vec![vec![[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]]];let s=Shape::WindingStroke{contours:c,width:0.02};assert!(s.covers([0.51,0.],[0.5,1.]));assert!(!s.covers([0.,0.],[0.5,1.]));let bg=[0.2,0.4,0.6,1.];assert_eq!(Paint::Video.rgba([0.;2],[0.;2],0.,0.5,bg),[0.1,0.2,0.3,0.5]);let p=Paint::Reveal{base:Box::new(Paint::Video),axis:0,reverse:false,from:-0.5,to:0.5,frames:10,feather:0.};assert_eq!(p.rgba([0.;2],[0.25,0.],5.,1.,bg),[0.;4]);assert_eq!(p.rgba([0.;2],[-0.25,0.],5.,1.,bg),bg);}}
+
+#[cfg(test)]mod e22_composition_oracle{use super::*;
+ #[test]fn video_inside_text_and_matte_exact(){
+ let layer=|id:&str,shape:Shape,paint:Paint,w:f32,h:f32|Layer{id:id.into(),start:0,end:20,shape,paint,x:Scalar::Constant(0.),y:Scalar::Constant(0.),width:Scalar::Constant(w),height:Scalar::Constant(h),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(1.)};
+ let mut scene=Scene::default();let bg=[0.25,0.5,0.75,1.];let black=[0.,0.,0.,1.];scene.layers.push(layer("backdrop",Shape::RoundedRect{radius:0.},Paint::Solid{rgb:[0.;3]},1.,1.));
+ // A vector O with a true counter (opposite winding).
+ let outer=vec![[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]];let inner=vec![[-0.2,-0.2],[-0.2,0.2],[0.2,0.2],[0.2,-0.2]];
+ scene.layers.push(layer("glyph",Shape::WindingPath{contours:vec![outer,inner]},Paint::Video,0.8,0.8));scene.validate().unwrap();let p=scene.prepare(10);
+ assert_eq!(p.pixel(32,32,64,64,bg),black);assert_eq!(p.pixel(4,32,64,64,bg),black);assert_eq!(p.pixel(16,32,64,64,bg),bg);
+ assert_eq!(p.pixel_matted(16,32,64,64,bg,|_|Some((0,1.))),bg);assert_eq!(p.pixel_matted(32,32,64,64,bg,|_|Some((0,0.))),bg);
+ assert_eq!(p.pixel_matted(32,32,64,64,bg,|_|Some((0,0.5))),[0.125,0.25,0.375,1.]);
+ }
+}
