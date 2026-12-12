@@ -154,3 +154,5 @@ fn request_impl(j:&Path,item:&str,track:u64,report:&Path,out:&Path,r:&Runner,alp
  Ok(json!({"review_sha256":hash(&rb),"primary":id,"mode":mode,"applied":false,"native_review":receipt}))
  }
 pub mod guided;
+
+pub mod roto;

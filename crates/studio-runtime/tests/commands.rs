@@ -533,3 +533,15 @@ fn e17_journal_spatial_selected_frames(){
  let q=serde_json::json!({"revision":st.revision,"document_sha256":st.document_sha256,"side":160,"request":{"width":w,"height":h,"source_sha256":"","calibration_provenance":"synthetic","views":views,"reference_frame":0,"roi":[0,0,w,h],"radius":5,"max_error_px":1.,"stereo":null}});
  let p=f.0.join("spatial.json");fs::write(&p,serde_json::to_vec(&q).unwrap()).unwrap();let out=f.0.join("spatial-receipt.json");let v=douno_studio::nodal_runtime::journal_spatial(&f.journal(),&p,&out,&r).unwrap();assert_eq!(v["selected_frames"],serde_json::json!([0,1,2]));assert_eq!(v["report"]["sparse"]["accepted"],0);assert!(v["graph"].is_null());assert_eq!(f.status().document_sha256,st.document_sha256);assert!(douno_studio::nodal_runtime::journal_spatial(&f.journal(),&p,&f.journal().join("bad-spatial.json"),&r).is_err());
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e18_guided_roto_editor_transaction(){
+ let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();
+ f.request(0,"short-roto",Action::Edit{ops:vec![Edit::TrimVideo{id:RED.into(),start_frame:0,end_frame:1}]}).unwrap();
+ let before=f.status();let seed=douno_studio::timeline_tracking::guided::pick(&f.journal(),RED.into(),0,&r).unwrap();
+ let d=douno_studio::timeline_tracking::roto::draft(&f.journal(),&seed,vec![[200000,200000],[800000,200000],[800000,800000],[200000,800000]],false,&r).unwrap();
+ assert_eq!(d.count,1);assert_eq!(f.status().document_sha256,before.document_sha256);assert_eq!(d.overlay(0,true).unwrap().len(),d.width*d.height*3);
+ let base=f.0.join("roto-base.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&base,&r).unwrap();commands::commit(&f.journal(),d.request).unwrap();
+ let after=f.0.join("roto-after.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&after,&r).unwrap();assert_ne!(fs::read(&base).unwrap(),fs::read(&after).unwrap());
+ f.request(2,"undo-e18",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+}
