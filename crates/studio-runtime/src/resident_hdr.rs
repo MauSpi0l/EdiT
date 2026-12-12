@@ -91,16 +91,16 @@ impl Pipe{
   let t=Instant::now();self.frame=frame;self.packet(b"SHOW",&slot.to_le_bytes())?;self.out.flush()?;response(&mut self.input,b"DONE",Some(frame))?;
   let mut receipt=json!({"frame":frame,"present_ack_ms":t.elapsed().as_millis(),"packed_frame_pipe_bytes":0,"scope":"same-device GPU CopyResource then DXGI Present S_OK; not actual display event"});
   if scopes&&self.last_scope.is_none_or(|at|at.elapsed()>=self.scope_interval){
-   self.last_scope=Some(Instant::now());let scope_start=Instant::now();let mut packet=[0u8;8];packet[..4].copy_from_slice(&slot.to_le_bytes());packet[4..].copy_from_slice(&u32::from(draft).to_le_bytes());self.packet(b"SCOP",&packet)?;self.out.flush()?;response(&mut self.input,b"SC02",Some(frame))?;
+   self.last_scope=Some(Instant::now());let scope_start=Instant::now();let mut packet=[0u8;8];packet[..4].copy_from_slice(&slot.to_le_bytes());packet[4..].copy_from_slice(&u32::from(draft).to_le_bytes());self.packet(b"SCOP",&packet)?;self.out.flush()?;response(&mut self.input,b"SC03",Some(frame))?;
    let mut status=[0u8;4];self.input.read_exact(&mut status)?;match u32::from_le_bytes(status){
     0=>{receipt["scope_sample"]=json!({"ready":false,"readback_bytes":0});},
-    1=>{let sampled=get_u64(&mut self.input)?;let compile=get_u64(&mut self.input)?;let issue=get_u64(&mut self.input)?;let map=get_u64(&mut self.input)?;let gpu=get_u64(&mut self.input)?;let kind=get_u64(&mut self.input)?;if kind>1{return Err(err("Invalid scope sample kind"))}let mut raw=[0u8;64*36*4];self.input.read_exact(&mut raw)?;
-     let words:Vec<u32>=raw.chunks_exact(4).map(|p|u32::from_le_bytes(p.try_into().unwrap())).collect();
-     receipt["scope_sample"]=json!({"ready":true,"frame":sampled,"width":64,"height":36,"readback_bytes":raw.len(),"draft":kind==1,"compile_and_setup_us":compile,"issue_us":issue,"map_us":map,"dispatch_gpu_ns":(gpu!=u64::MAX).then_some(gpu),"words":words});},
+    1=>{let sampled=get_u64(&mut self.input)?;let compile=get_u64(&mut self.input)?;let issue=get_u64(&mut self.input)?;let map=get_u64(&mut self.input)?;let gpu=get_u64(&mut self.input)?;let kind=get_u64(&mut self.input)?;if kind>1{return Err(err("Invalid scope sample kind"))}let mut raw=[0u8;(64*36+257)*4];self.input.read_exact(&mut raw)?;
+     let words:Vec<u32>=raw[..9216].chunks_exact(4).map(|p|u32::from_le_bytes(p.try_into().unwrap())).collect();let histogram:Vec<u32>=raw[9216..10240].chunks_exact(4).map(|p|u32::from_le_bytes(p.try_into().unwrap())).collect();let pixels=histogram.iter().map(|v|u64::from(*v)).sum::<u64>();let max=f32::from_bits(u32::from_le_bytes(raw[10240..].try_into().unwrap()));if pixels==0||pixels>3840*2160||!max.is_finite()||!(0.0..=10001.).contains(&max){return Err(err("Invalid GPU reduction"))}
+     receipt["scope_sample"]=json!({"ready":true,"frame":sampled,"width":64,"height":36,"readback_bytes":raw.len(),"draft":kind==1,"compile_and_setup_us":compile,"issue_us":issue,"map_us":map,"dispatch_gpu_ns":(gpu!=u64::MAX).then_some(gpu),"words":words,"full_histogram":histogram,"full_pixels":pixels,"full_max_nits":max});},
     _=>return Err(err("Invalid scope mailbox status"))
    }
    let elapsed=scope_start.elapsed();receipt["scope_sample"]["pipe_roundtrip_us"]=json!(elapsed.as_micros());
-   self.scope_interval=elapsed.saturating_mul(16).clamp(Duration::from_millis(125),Duration::from_secs(2));receipt["scope_sample"]["next_interval_ms"]=json!(self.scope_interval.as_millis());
+   let gpu=receipt["scope_sample"]["dispatch_gpu_ns"].as_u64().map(Duration::from_nanos).unwrap_or_default();self.scope_interval=elapsed.max(gpu).saturating_mul(16).clamp(Duration::from_millis(125),Duration::from_secs(2));receipt["scope_sample"]["next_interval_ms"]=json!(self.scope_interval.as_millis());
   }Ok(receipt)
  }
 }

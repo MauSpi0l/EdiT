@@ -163,7 +163,7 @@ int main(int argc,char** argv){try{
    else{payload(0);gpu->finish();building=false;ack("RDY8");send_exact(header+8,8);}
    continue;
   }
-  if(is("SCOP")){require(!building&&gpu,"scope requires a finished resident frame");payload(8);std::array<UINT,64*36> words{};std::array<uint64_t,5> timing{};uint64_t sampled=0;UINT kind=le32(bytes.data()+4);require(kind<=1,"scope kind");UINT ready=gpu->sample_scope(le32(bytes.data()),id,kind,sampled,words,timing)?1:0;ack("SC02");send_exact(header+8,8);send_exact(&ready,4);if(ready){send_exact(&sampled,8);send_exact(timing.data(),UINT(timing.size()*sizeof(uint64_t)));send_exact(words.data(),UINT(words.size()*sizeof(UINT)));}continue;}
+  if(is("SCOP")){require(!building&&gpu,"scope requires a finished resident frame");payload(8);std::array<UINT,64*36+257> words{};std::array<uint64_t,5> timing{};uint64_t sampled=0;UINT kind=le32(bytes.data()+4);require(kind<=1,"scope kind");UINT ready=gpu->sample_scope(le32(bytes.data()),id,kind,sampled,words,timing)?1:0;ack("SC03");send_exact(header+8,8);send_exact(&ready,4);if(ready){send_exact(&sampled,8);send_exact(timing.data(),UINT(timing.size()*sizeof(uint64_t)));send_exact(words.data(),UINT(words.size()*sizeof(UINT)));}continue;}
   require(!building,"presentation before frame completion");ID3D11Texture2D* resident=nullptr;
   if(is("SHOW")){payload(4);require(bool(gpu),"resident surface absent");resident=gpu->texture(le32(bytes.data()),id);}
   else{require(is("PQ10"),"invalid frame packet");payload(size);}

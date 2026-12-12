@@ -76,6 +76,31 @@ void scope_cs(uint3 id:SV_DispatchThreadID) {
  uint4 q=(uint4)round(saturate(scopeInput.Load(int3(xy,0)))*float4(1023,1023,1023,3));
  scopeWords[id.y*64+id.x]=q.x|(q.y<<10)|(q.z<<20)|(q.w<<30);
 }
+
+// All-pixel Y reduction, independent of the sparse spatial trace.
+// One 64x64 tile per group; shared bins avoid per-pixel global atomics.
+StructuredBuffer<float> scopePqLut : register(t3);
+groupshared uint scopeHist[256];
+groupshared uint scopeMax;
+[numthreads(16,16,1)]
+void scope_reduce(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID,uint index:SV_GroupIndex){
+ scopeHist[index]=0;if(index==0)scopeMax=0;
+ GroupMemoryBarrierWithGroupSync();
+ uint w,h;scopeInput.GetDimensions(w,h);
+ uint2 base=group.xy*64+local.xy;
+ for(uint y=0;y<4;y++)for(uint x=0;x<4;x++){
+  uint2 p=base+uint2(x*16,y*16);
+  if(p.x<w&&p.y<h){
+   uint3 q=(uint3)round(saturate(scopeInput.Load(int3(p,0)).rgb)*1023.0);
+   float Y=dot(float3(scopePqLut[q.x],scopePqLut[q.y],scopePqLut[q.z]),float3(.2627,.6780,.0593));
+   uint bin=min(255u,(uint)floor(log2(1.0+max(0.0,Y))*(256.0/13.28785664184)));
+   InterlockedAdd(scopeHist[bin],1);InterlockedMax(scopeMax,asuint(max(0.0,Y)));
+  }
+ }
+ GroupMemoryBarrierWithGroupSync();
+ if(scopeHist[index])InterlockedAdd(scopeWords[2304+index],scopeHist[index]);
+ if(index==0)InterlockedMax(scopeWords[2560],scopeMax);
+}
 )HLSL";
 class ResidentGpu {
  struct Params { UINT w,h,x,y,op; float knee,peak,pad; float solid[4]; };
@@ -88,7 +113,7 @@ class ResidentGpu {
  ComPtr<ID3D11UnorderedAccessView> accUav;
  ComPtr<ID3D11ComputeShader> cs; ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps;
  ComPtr<ID3D11Query> fence; ComPtr<ID3D11RasterizerState> raster;
- ComPtr<ID3D11ComputeShader> scopeCs; ComPtr<ID3D11Buffer> scopeBuffer,scopeStage; ComPtr<ID3D11UnorderedAccessView> scopeUav;
+ ComPtr<ID3D11ComputeShader> scopeCs,scopeReduce; ComPtr<ID3D11Buffer> scopeBuffer,scopeStage,scopeLut; ComPtr<ID3D11UnorderedAccessView> scopeUav; ComPtr<ID3D11ShaderResourceView> scopeLutView;
  bool scopePending=false;uint64_t scopeFrame=0;
  ComPtr<ID3D11Query> scopeDisjoint,scopeStart,scopeEnd;
  uint64_t scopeCompileUs=0,scopeIssueUs=0;UINT scopeKind=0;
@@ -189,9 +214,11 @@ public:
  }
  void invalidate_all(){require(!building&&!tile,"cannot invalidate active resident frame");for(auto& s:slots)s.valid=false;}
  // Single staging mailbox. Never wait for a scope readback or queue another while busy.
- bool sample_scope(UINT i,uint64_t id,UINT kind,uint64_t& sampled,std::array<UINT,64*36>& words,std::array<uint64_t,5>& timing){
+ bool sample_scope(UINT i,uint64_t id,UINT kind,uint64_t& sampled,std::array<UINT,64*36+257>& words,std::array<uint64_t,5>& timing){
   texture(i,id);
-  if(!scopeCs){auto compileStart=std::chrono::steady_clock::now();auto code=compile("scope_cs","cs_5_0");check(dev->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&scopeCs),"scope CS");
+  if(!scopeCs){auto compileStart=std::chrono::steady_clock::now();auto code=compile("scope_cs","cs_5_0");check(dev->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&scopeCs),"scope CS");auto reduction=compile("scope_reduce","cs_5_0");check(dev->CreateComputeShader(reduction->GetBufferPointer(),reduction->GetBufferSize(),nullptr,&scopeReduce),"scope reduction CS");
+   std::array<float,1024> lut{};for(UINT i=0;i<1024;i++){double p=std::pow(double(i)/1023.,32./2523.);lut[i]=float(10000.*std::pow(std::max(0.,p-3424./4096.)/(2413./128.-2392./128.*p),16384./2610.));}
+   D3D11_BUFFER_DESC ld{};ld.ByteWidth=UINT(lut.size()*sizeof(float));ld.Usage=D3D11_USAGE_IMMUTABLE;ld.BindFlags=D3D11_BIND_SHADER_RESOURCE;ld.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;ld.StructureByteStride=4;D3D11_SUBRESOURCE_DATA initial{};initial.pSysMem=lut.data();check(dev->CreateBuffer(&ld,&initial,&scopeLut),"scope PQ LUT");D3D11_SHADER_RESOURCE_VIEW_DESC lv{};lv.Format=DXGI_FORMAT_UNKNOWN;lv.ViewDimension=D3D11_SRV_DIMENSION_BUFFER;lv.Buffer.NumElements=1024;check(dev->CreateShaderResourceView(scopeLut.Get(),&lv,&scopeLutView),"scope PQ LUT view");
    D3D11_BUFFER_DESC d{};d.ByteWidth=UINT(words.size()*sizeof(UINT));d.Usage=D3D11_USAGE_DEFAULT;d.BindFlags=D3D11_BIND_UNORDERED_ACCESS;d.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;d.StructureByteStride=4;
    check(dev->CreateBuffer(&d,nullptr,&scopeBuffer),"scope compact buffer");D3D11_UNORDERED_ACCESS_VIEW_DESC u{};u.Format=DXGI_FORMAT_UNKNOWN;u.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;u.Buffer.NumElements=UINT(words.size());check(dev->CreateUnorderedAccessView(scopeBuffer.Get(),&u,&scopeUav),"scope UAV");
    d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;d.MiscFlags=0;d.StructureByteStride=0;check(dev->CreateBuffer(&d,nullptr,&scopeStage),"scope staging");
@@ -209,8 +236,10 @@ public:
   }
   auto issueStart=std::chrono::steady_clock::now();
   if(!slots[i].srv)check(dev->CreateShaderResourceView(slots[i].tex.Get(),nullptr,&slots[i].srv),"scope PQ SRV");
-  ID3D11ShaderResourceView* sv=slots[i].srv.Get();ID3D11UnorderedAccessView* uv=scopeUav.Get();ctx->CSSetShader(scopeCs.Get(),nullptr,0);ctx->CSSetShaderResources(2,1,&sv);ctx->CSSetUnorderedAccessViews(1,1,&uv,nullptr);ctx->Begin(scopeDisjoint.Get());ctx->End(scopeStart.Get());ctx->Dispatch(8,5,1);ctx->End(scopeEnd.Get());ctx->End(scopeDisjoint.Get());
-  ID3D11ShaderResourceView* noSrv=nullptr;ID3D11UnorderedAccessView* noUav=nullptr;ctx->CSSetShaderResources(2,1,&noSrv);ctx->CSSetUnorderedAccessViews(1,1,&noUav,nullptr);
+  ID3D11ShaderResourceView* sv=slots[i].srv.Get();ID3D11UnorderedAccessView* uv=scopeUav.Get();ctx->CSSetShader(scopeCs.Get(),nullptr,0);ctx->CSSetShaderResources(2,1,&sv);ctx->CSSetUnorderedAccessViews(1,1,&uv,nullptr);ctx->Begin(scopeDisjoint.Get());ctx->End(scopeStart.Get());const UINT zero[4]={0,0,0,0};ctx->ClearUnorderedAccessViewUint(scopeUav.Get(),zero);ctx->Dispatch(8,5,1);
+  ID3D11ShaderResourceView* lut=scopeLutView.Get();ctx->CSSetShaderResources(3,1,&lut);ctx->CSSetShader(scopeReduce.Get(),nullptr,0);D3D11_TEXTURE2D_DESC desc{};slots[i].tex->GetDesc(&desc);ctx->Dispatch((desc.Width+63)/64,(desc.Height+63)/64,1);
+  ctx->End(scopeEnd.Get());ctx->End(scopeDisjoint.Get());
+  ID3D11ShaderResourceView* noSrv=nullptr;ID3D11UnorderedAccessView* noUav=nullptr;ctx->CSSetShaderResources(2,1,&noSrv);ctx->CSSetShaderResources(3,1,&noSrv);ctx->CSSetUnorderedAccessViews(1,1,&noUav,nullptr);
   ctx->CopyResource(scopeStage.Get(),scopeBuffer.Get());scopeFrame=id;scopeKind=kind;scopeIssueUs=scope_us(issueStart);scopePending=true;return ready;
  }
  ID3D11Texture2D* texture(UINT i,uint64_t id){require(!building&&i<slots.size()&&slots[i].valid&&slots[i].frame==id,"resident frame identity mismatch");return slots[i].tex.Get();}
@@ -262,11 +291,11 @@ static int resident_self_test(bool hardware=false){
  gpu.begin(0,25);gpu.begin_tile(0,0,5,3);const float ref[]={.04f,.04f,.04f,1};gpu.solid(ref);gpu.end_tile();gpu.finish();
  std::array<UINT,15> first{},second{};ctx->CopyResource(read.Get(),gpu.texture(1,23));check(ctx->Map(read.Get(),0,D3D11_MAP_READ,0,&m),"CE2 WARP first");for(UINT y=0;y<3;y++)for(UINT x=0;x<5;x++)first[y*5+x]=reinterpret_cast<const UINT*>(static_cast<const unsigned char*>(m.pData)+y*m.RowPitch)[x];ctx->Unmap(read.Get(),0);
  ctx->CopyResource(read.Get(),gpu.texture(0,25));check(ctx->Map(read.Get(),0,D3D11_MAP_READ,0,&m),"CE2 WARP reference");for(UINT y=0;y<3;y++)for(UINT x=0;x<5;x++)second[y*5+x]=reinterpret_cast<const UINT*>(static_cast<const unsigned char*>(m.pData)+y*m.RowPitch)[x];ctx->Unmap(read.Get(),0);for(UINT i=0;i<15;i++)for(UINT shift:{0u,10u,20u})require(std::abs(int((first[i]>>shift)&1023)-int((second[i]>>shift)&1023))<=1,"CE2 resident postgrade PQ10 parity");
- std::array<UINT,64*36> compact{};uint64_t sampled=0;std::array<uint64_t,5> scopeTiming{};
+ std::array<UINT,64*36+257> compact{};uint64_t sampled=0;std::array<uint64_t,5> scopeTiming{};
  require(!gpu.sample_scope(0,25,0,sampled,compact,scopeTiming),"scope first request must not be ready");
  // Test-only flush and bounded wait; runtime sample_scope never flushes or waits.
  ctx->Flush();auto scopeDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
  while(!gpu.sample_scope(0,25,0,sampled,compact,scopeTiming)){require(std::chrono::steady_clock::now()<scopeDeadline,"WARP scope timeout");Sleep(1);}
- require(sampled==25&&scopeTiming[4]==0,"scope identity");for(auto word:compact)require(word==second[0],"scope packed PQ parity");
+ require(sampled==25&&scopeTiming[4]==0,"scope identity");for(UINT i=0;i<2304;i++)require(compact[i]==second[0],"scope packed PQ parity");UINT total=0;for(UINT i=2304;i<2560;i++)total+=compact[i];require(total==15,"all-pixel histogram conservation");float maximum=0;std::memcpy(&maximum,&compact[2560],4);double expectedMax=0;for(UINT word:second){double rgb[3];for(UINT c=0;c<3;c++){double p=std::pow(double((word>>(10*c))&1023)/1023.,32./2523.);rgb[c]=10000.*std::pow(std::max(0.,p-3424./4096.)/(2413./128.-2392./128.*p),16384./2610.);}expectedMax=std::max(expectedMax,.2627*rgb[0]+.6780*rgb[1]+.0593*rgb[2]);}require(std::abs(maximum-expectedMax)<=.002*std::max(1.,expectedMax),"all-pixel maximum parity");
  std::printf("{\"scope\":\"%s\",\"max_pq10_code_delta\":%u,\"resident_slots\":2,\"scope_samples\":2304,\"scope_compile_and_setup_us\":%llu,\"scope_issue_us\":%llu,\"scope_map_us\":%llu,\"scope_dispatch_gpu_ns\":%llu}\n",hardware?"D3D11 hardware offscreen only":"WARP software only",delta,(unsigned long long)scopeTiming[0],(unsigned long long)scopeTiming[1],(unsigned long long)scopeTiming[2],(unsigned long long)scopeTiming[3]);return 0;
 }

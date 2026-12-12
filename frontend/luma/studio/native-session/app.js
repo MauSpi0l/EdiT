@@ -189,7 +189,7 @@ const liveScope={sample:null,counts:new Uint16Array(128*96*3),lut:Float64Array.f
 function resetAvInstruments(){liveScope.sample=null;liveScope.last=-1;$('liveHdrScopeStatus').textContent='Esperando muestra PQ10 comprometida';$('liveHdrCanvas').getContext('2d').clearRect(0,0,128,96);$('liveLufs').textContent='M — · S — · I —';}
 function drawLiveHdrScope(){
  if(!$('liveHdrInstruments').open||!liveScope.sample)return;
- const s=liveScope.sample,mode=$('liveHdrScopeMode').value,W=128,H=96,counts=liveScope.counts;counts.fill(0);
+ const s=liveScope.sample,mode=$('liveHdrScopeMode').value,W=128,H=96,counts=liveScope.counts;counts.fill(0);const full=Array.isArray(s.full_histogram)&&s.full_histogram.length===256&&s.full_histogram.every(n=>Number.isInteger(n)&&n>=0)&&s.full_histogram.reduce((a,b)=>a+b,0)===s.full_pixels&&s.full_pixels>0&&s.full_pixels<=3840*2160&&Number.isFinite(s.full_max_nits);const hist=full?new Uint32Array(128):null;if(hist)for(let i=0;i<256;i++)hist[i>>1]+=s.full_histogram[i];
  const row=n=>Math.max(0,Math.min(H-1,Math.round((1-Math.log1p(Math.max(0,n))/Math.log1p(10000))*(H-1))));
  const add=(x,y,c)=>{x=Math.max(0,Math.min(W-1,Math.round(x)));y=Math.max(0,Math.min(H-1,Math.round(y)));counts[(y*W+x)*3+c]++;};
  let max=0,sum=0;
@@ -201,12 +201,12 @@ function drawLiveHdrScope(){
   else{const l=.2627*r+.678*g+.0593*b,cb=(b-l)/(2*(1-.0593)*1023),cr=(r-l)/(2*(1-.2627)*1023);add((cb+.5)*(W-1),(.5-cr)*(H-1),1);}
  }
  const context=$('liveHdrCanvas').getContext('2d');const im=liveScope.image||(liveScope.image=context.createImageData(W,H)),rgba=im.data;
- let peak=1;for(const v of counts)peak=Math.max(peak,v);
+ let peak=1;for(const v of mode==='hist'&&hist?hist:counts)peak=Math.max(peak,v);
  for(let y=0;y<H;y++)for(let x=0;x<W;x++){const k=y*W+x,off=k*4;rgba[off]=9;rgba[off+1]=11;rgba[off+2]=15;rgba[off+3]=255;
-  if(mode==='hist'){if(H-y<=counts[x*3]/peak*H){rgba[off]=242;rgba[off+1]=177;rgba[off+2]=52;}}
+  if(mode==='hist'){if(H-y<=(hist?hist[x]:counts[x*3])/peak*H){rgba[off]=242;rgba[off+1]=177;rgba[off+2]=52;}}
   else{for(let c=0;c<3;c++)rgba[off+c]=Math.max(rgba[off+c],Math.round(255*Math.sqrt(counts[k*3+c]/peak)));}
  }
- context.putImageData(im,0,0);$('liveHdrScopeStatus').textContent='Cuadro '+s.frame+' · '+s.words.length+' muestras · Y máx/prom '+max.toFixed(1)+' / '+(sum/s.words.length).toFixed(1)+' nits · '+({wave:'Y log(1+nits)',hist:'Y log(1+nits)',parade:'RGB código PQ',vector:'Cb/Cr BT.2020 NCL'}[mode])+' · no calibración física';
+ context.putImageData(im,0,0);$('liveHdrScopeStatus').textContent='Cuadro '+s.frame+' · '+s.words.length+' muestras · Y máx/prom '+max.toFixed(1)+' / '+(sum/s.words.length).toFixed(1)+' nits · '+({wave:'Y log(1+nits)',hist:'Y log(1+nits)',parade:'RGB código PQ',vector:'Cb/Cr BT.2020 NCL'}[mode])+(full?' · Y máximo GPU '+s.full_max_nits.toFixed(2)+' nits / '+s.full_pixels+' píxeles':'')+' · no calibración física';
 }
 function acceptLiveHdrScope(s,at){if(!s?.ready||s.draft!==false||!Number.isInteger(s.frame)||s.frame>at||s.frame<=liveScope.last||s.width!==64||s.height!==36||!Array.isArray(s.words)||s.words.length!==2304||s.words.some(w=>!Number.isInteger(w)||w<0||w>4294967295||(w>>>30)!==3))return;liveScope.last=s.frame;liveScope.sample=s;drawLiveHdrScope();}
 $('liveHdrScopeMode').onchange=drawLiveHdrScope;$('liveHdrInstruments').ontoggle=drawLiveHdrScope;

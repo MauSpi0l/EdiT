@@ -171,12 +171,12 @@ mod tests {
 // swapchain readback: the packed output is the existing HDR compositor route.
 const HDR_COLS:usize=64;
 const HDR_ROWS:usize=64;
-pub struct HdrReport{pub timing:Option<[Option<u64>;5]>,pub resident_draft:bool,pub revision:u64,pub digest:String,pub frame:u64,pub samples:usize,pub dims:[usize;2],pub max:f64,pub mean:f64,pub channel_max:[f64;3],pub above_100:usize,pub above_400:usize,pub above_1000:usize,grid:Vec<u16>,hist:[u32;HDR_ROWS],images:Option<[Image;4]>}
+pub struct HdrReport{pub full_reduction:Option<(u64,f64)>,pub timing:Option<[Option<u64>;5]>,pub resident_draft:bool,pub revision:u64,pub digest:String,pub frame:u64,pub samples:usize,pub dims:[usize;2],pub max:f64,pub mean:f64,pub channel_max:[f64;3],pub above_100:usize,pub above_400:usize,pub above_1000:usize,grid:Vec<u16>,hist:[u32;HDR_ROWS],images:Option<[Image;4]>}
 fn hdr_row(n:f64)->usize{((n.max(0.).ln_1p()/10000f64.ln_1p())*(HDR_ROWS-1)as f64).round().clamp(0.,(HDR_ROWS-1)as f64)as usize}
 fn hdr_report(revision:u64,digest:String,frame:u64,dims:[usize;2],bytes:&[u8])->douno_studio::Result<HdrReport>{
  let [w,h]=dims;if w==0||h==0||w.checked_mul(h).and_then(|n|n.checked_mul(4))!=Some(bytes.len()){return Err("Invalid PQ10 instrument frame".into())}
  let lut:[f64;1024]=std::array::from_fn(|i|douno_linear_render::hdr::pq_decode(i as f64/1023.));
- let mut r=HdrReport{timing:None,resident_draft:false,revision,digest,frame,samples:0,dims,max:0.,mean:0.,channel_max:[0.;3],above_100:0,above_400:0,above_1000:0,grid:vec![0;HDR_COLS*HDR_ROWS],hist:[0;HDR_ROWS],images:None};
+ let mut r=HdrReport{full_reduction:None,timing:None,resident_draft:false,revision,digest,frame,samples:0,dims,max:0.,mean:0.,channel_max:[0.;3],above_100:0,above_400:0,above_1000:0,grid:vec![0;HDR_COLS*HDR_ROWS],hist:[0;HDR_ROWS],images:None};
  let sx=w.div_ceil(MAX_W);let sy=h.div_ceil(MAX_H);
  let sw=w.div_ceil(sx);let sh=h.div_ceil(sy);let mut codes=Vec::with_capacity(sw*sh);
  for y in (0..h).step_by(sy){for x in (0..w).step_by(sx){
@@ -228,11 +228,12 @@ impl HdrDisplay{
   if self.resident_job.is_some(){return}
   if v["ready"]!=true||v["draft"]!=draft{return}
   let (Some(rev),Some(digest),Some(frame),Some(words))=(value["revision"].as_u64(),value["document_sha256"].as_str(),v["frame"].as_u64(),v["words"].as_array())else{return};
-  if v["width"]!=64||v["height"]!=36||v["readback_bytes"]!=9216||words.len()!=64*36{return}
+  if v["width"]!=64||v["height"]!=36||v["readback_bytes"]!=10244||words.len()!=64*36{return}
+  let (Some(bins),Some(pixels),Some(max))=(v["full_histogram"].as_array(),v["full_pixels"].as_u64(),v["full_max_nits"].as_f64())else{return};if bins.len()!=256||pixels==0||pixels>3840*2160||!max.is_finite()||!(0.0..=10001.).contains(&max){return}let mut hist=[0u32;64];for(i,b)in bins.iter().enumerate(){let Some(n)=b.as_u64().and_then(|n|u32::try_from(n).ok())else{return};let Some(sum)=hist[i/4].checked_add(n)else{return};hist[i/4]=sum;}if hist.iter().map(|n|u64::from(*n)).sum::<u64>()!=pixels{return}
   let mut raw=Vec::with_capacity(9216);for x in words{let Some(word)=x.as_u64().and_then(|n|u32::try_from(n).ok())else{return};raw.extend_from_slice(&word.to_le_bytes());}
   let timing=["compile_and_setup_us","issue_us","map_us","dispatch_gpu_ns","pipe_roundtrip_us"].map(|key|v[key].as_u64());
   let hash=digest.to_owned();let(tx,rx)=mpsc::channel();let ctx=ctx.clone();
-  if std::thread::Builder::new().name("edit-resident-scope".into()).spawn(move||{let result=hdr_report(rev,hash,frame,[64,36],&raw).map(|mut r|{r.resident_draft=draft;r.timing=Some(timing);r});let _=tx.send(result);ctx.request_repaint();}).is_ok(){self.resident_job=Some(rx);}
+  if std::thread::Builder::new().name("edit-resident-scope".into()).spawn(move||{let result=hdr_report(rev,hash,frame,[64,36],&raw).map(|mut r|{r.resident_draft=draft;r.timing=Some(timing);r.full_reduction=Some((pixels,max));if let Some(images)=&mut r.images{let peak=hist.iter().copied().max().unwrap_or(1).max(1);let mut rgba=vec![0u8;64*64*4];for(x,&n)in hist.iter().enumerate(){let h=(u64::from(n)*64).div_ceil(u64::from(peak))as usize;for y in 64-h..64{let k=(y*64+x)*4;rgba[k..k+4].copy_from_slice(&[242,177,52,255]);}}images[1]=Image{size:[64,64],rgba};}r});let _=tx.send(result);ctx.request_repaint();}).is_ok(){self.resident_job=Some(rx);}
  }
  pub fn poll_resident(&mut self,ctx:&egui::Context){match self.resident_job.as_ref().map(|r|r.try_recv()){Some(Ok(Ok(report)))=>{self.resident_job=None;self.install(ctx,report);},Some(Ok(Err(_)))|Some(Err(mpsc::TryRecvError::Disconnected))=>{self.resident_job=None;},_=>{}}}
  pub fn install(&mut self,ctx:&egui::Context,mut report:HdrReport){
@@ -250,7 +251,7 @@ impl HdrDisplay{
    let fresh=!r.resident_draft&&revision==Some((r.revision,r.digest.as_str()))&&frame==r.frame;
    ui.small(if r.resident_draft{"Superficie residente D3D11 · muestra de borrador anterior 64×36 · no cuadro comprometido"}else if r.timing.is_some(){"Superficie residente D3D11 · muestra comprometida 64×36"}else{"Captura del compositor de referencia · después del mapeo"});
    ui.label(format!("Rev {} · cuadro {} · {}×{} · {} muestras{}",r.revision,r.frame,r.dims[0],r.dims[1],r.samples,if fresh{""}else{" · captura anterior"}));
-   ui.label(format!("Y máximo {:.1} / promedio {:.1} nits",r.max,r.mean));
+   if let Some((pixels,max))=r.full_reduction{ui.label(format!("Y máximo GPU {:.2} nits · {} píxeles · histograma completo",max,pixels));}ui.label(format!("Y muestra máximo {:.1} / promedio {:.1} nits",r.max,r.mean));
    ui.small(format!("RGB máximo {:.1} / {:.1} / {:.1} nits",r.channel_max[0],r.channel_max[1],r.channel_max[2]));
    ui.small(format!("Muestras >100 / >400 / >1000 nits: {} / {} / {}",r.above_100,r.above_400,r.above_1000));
    ui.horizontal_wrapped(|ui|{for(i,name)in ["Waveform Y","Histograma Y","Parade PQ","Vector Cb/Cr"].iter().enumerate(){ui.selectable_value(&mut self.mode,i,*name);}});
