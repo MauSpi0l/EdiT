@@ -176,7 +176,7 @@ jobs:
 
   color-studio-exact:
     name: Color Studio exact / ${{ matrix.os }}
-    if: github.event_name == 'pull_request' && (github.head_ref == 'feature/color-studio-c1' || github.head_ref == 'feature/color-studio-c4' || github.head_ref == 'feature/color-studio-c5' || github.head_ref == 'feature/color-studio-c6')
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/integration/unified-certification-gate' || (github.event_name == 'pull_request' && (github.head_ref == 'integration/unified-certification-gate' || github.head_ref == 'feature/color-studio-c1' || github.head_ref == 'feature/color-studio-c4' || github.head_ref == 'feature/color-studio-c5' || github.head_ref == 'feature/color-studio-c6'))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:
@@ -186,12 +186,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || inputs.source_ref || github.sha }}
           persist-credentials: false
       - name: Verify exact candidate
         shell: bash
         env:
-          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || inputs.source_ref || github.sha }}
         run: |
           actual=$(git rev-parse HEAD)
           echo "qualified_head=$actual"
