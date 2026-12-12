@@ -636,3 +636,18 @@ fn e232_visual_transform_transaction(){
  f.request(1,"commit-visual",Action::Edit{ops:vec![Edit::SetTitleStyle{id:id.clone(),style}]}).unwrap();let committed=f.status();monitor.request_sequence_pick(f.journal(),committed.revision,committed.document_sha256.clone(),30,Mode::Fast);let result=frame(&monitor);assert_eq!(result.rgb,draft.rgb);assert_eq!(result.pick.as_ref().unwrap().bounds(&id),draft.pick.as_ref().unwrap().bounds(&id));
  f.request(2,"undo-visual",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,base.document_sha256);f.request(3,"undo-create-visual",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e233_resident_graphics_parity(){
+ use douno_studio::{preview::{Session,Mode,Frame},typography::kinetic as kt};use std::time::{Instant,Duration};
+ fn frame(s:&Session)->Frame{let deadline=Instant::now()+Duration::from_secs(90);loop{if let Some(v)=s.take(){return v.unwrap()}assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}}
+ let f=Fixture::new_mode(true);let id="g:e233:test".to_string();let hash=kt::journal_font_digest(&f.journal()).unwrap();
+ f.request(0,"create-resident",Action::Edit{ops:vec![Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"AV".into(),start_frame:10,frames:60,font_sha256:hash.clone()}]}).unwrap();
+ let rev=f.status();let monitor=Session::new();monitor.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);let base=frame(&monitor);let mut style=kt::Style::default();style.font_sha256=Some(hash);style.size=180;let mut timings=vec![];
+ for (i,x) in [-300,100,350,-150,0].into_iter().enumerate(){style.position=[x,80];style.object=Some(kt::ObjectTransform{scale:1000+i as u16*100,rotation:i as i32*8000,pivot:[0,0]});monitor.request_graphic_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();let warm=frame(&monitor);
+  let cold=Session::new();cold.request_graphic_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();let exact=frame(&cold);assert_eq!(warm.rgb,exact.rgb,"warm/cold frame {i}");assert_eq!(warm.pick.as_ref().unwrap().bounds(&id),exact.pick.as_ref().unwrap().bounds(&id));assert_eq!(warm.decoder_opens,base.decoder_opens,"decoder reopen on same-frame graphic-only edit");let stats=warm.graphics_stats.unwrap();assert_eq!(stats.updates,(i+1)as u64);if stats.background_hits>0{assert!(stats.dirty_pixels<=stats.full_pixels);}timings.push(serde_json::json!({"warm_ms":warm.queue_to_ready_ms,"cold_ms":exact.queue_to_ready_ms,"prepare_ms":warm.prepare_ms,"render_ms":warm.elapsed_ms,"decoder_opens":warm.decoder_opens,"stats":stats}));
+ }
+ assert_eq!(f.status().document_sha256,rev.document_sha256);monitor.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);assert_eq!(frame(&monitor).rgb,base.rgb,"cancel restores prior background and all graphics");println!("E233_RESIDENT_RECEIPT {}",serde_json::to_string(&timings).unwrap());
+ // A media modification cannot silently reuse the lease.
+ fs::write(f.0.join("red.mp4"),b"changed media").unwrap();monitor.request_graphic_draft(f.journal(),rev.revision,rev.document_sha256,30,id,style).unwrap();let deadline=Instant::now()+Duration::from_secs(90);loop{if let Some(v)=monitor.take(){assert!(v.is_err());break}assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}
+}
