@@ -143,24 +143,27 @@ fn audio_meter_ebu_official_corpus(){
 
 // Streaming stereo K-weighted analysis on the PCM feeder, never the device callback.
 // Exact 100 ms hops, 400 ms/3 s sliding windows, full-session two-stage gate.
-// Admission is limited to the existing 30 second Sequence audition.
+// Exact gated prefix, bounded by the existing two-hour sequence timebase.
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub struct LiveReading{pub end_frame:u64,pub momentary:Option<f64>,pub short_term:Option<f64>,pub integrated:Option<f64>}
-pub(crate) struct LiveAnalyzer{filters:[[Filter;2];2],sum:f64,frames:u64,hops:Vec<f64>,blocks:Vec<f64>}
-impl Default for LiveAnalyzer{fn default()->Self{Self{filters:[[Filter::default();2];2],sum:0.,frames:0,hops:Vec::with_capacity(MAX/HOP),blocks:Vec::with_capacity(MAX/HOP)}}}
+pub(crate) const LIVE_MAX:u64=48000*crate::timebase::MAX_SECONDS;
+pub(crate) struct LiveAnalyzer{filters:[[Filter;2];2],sum:f64,frames:u64,hops:std::collections::VecDeque<f64>,blocks:Vec<f64>,absolute_sum:f64}
+impl Default for LiveAnalyzer{fn default()->Self{Self{filters:[[Filter::default();2];2],sum:0.,frames:0,hops:std::collections::VecDeque::with_capacity(30),blocks:Vec::with_capacity((LIVE_MAX as usize)/HOP),absolute_sum:0.}}}
 impl LiveAnalyzer{
  pub(crate) fn feed(&mut self,at:u64,pcm:&[[f32;2]],out:&mut Vec<LiveReading>)->bool{
-  if at!=self.frames||pcm.len() as u64>MAX as u64-self.frames||pcm.iter().flatten().any(|x|!x.is_finite()||x.abs()>16.){return false}
+  if at!=self.frames||pcm.len() as u64>LIVE_MAX-self.frames||pcm.iter().flatten().any(|x|!x.is_finite()||x.abs()>16.){return false}
   for p in pcm{
    for (ch,v) in p.iter().enumerate(){let y=self.filters[ch][0].step(*v as f64,SHELF);let y=self.filters[ch][1].step(y,RLB);self.sum+=y*y;}
    self.frames+=1;
    if self.frames%HOP as u64==0{
-    self.hops.push(self.sum/HOP as f64);self.sum=0.;
-    let n=self.hops.len();let power=|width:usize|if n>=width{Some(self.hops[n-width..].iter().sum::<f64>()/width as f64)}else{None};
+    if self.hops.len()==30{self.hops.pop_front();}self.hops.push_back(self.sum/HOP as f64);self.sum=0.;
+    let n=self.hops.len();let power=|width:usize|if n>=width{Some(self.hops.iter().skip(n-width).sum::<f64>()/width as f64)}else{None};
     let moment=power(4);let short=power(30);
-    if let Some(e)=moment{self.blocks.push(e);}
+    if let Some(e)=moment.filter(|e|lu(*e)>-70.){let i=self.blocks.partition_point(|v|*v<=e);self.blocks.insert(i,e);self.absolute_sum+=e;}
+    // Threshold is evaluated in energy space; no repeated log over history.
+    let integrated=if self.blocks.is_empty(){None}else{let threshold=lu(self.absolute_sum/self.blocks.len()as f64)-10.;let i=self.blocks.partition_point(|e|lu(*e)<=threshold);mean(&self.blocks[i..]).map(lu)};
     let display=|v:Option<f64>|v.filter(|x|*x>1e-20).map(lu);
-    out.push(LiveReading{end_frame:self.frames,momentary:display(moment),short_term:display(short),integrated:gate(&self.blocks).0});
+    out.push(LiveReading{end_frame:self.frames,momentary:display(moment),short_term:display(short),integrated});
    }
   }true
  }
@@ -172,4 +175,8 @@ impl LiveAnalyzer{
  assert_eq!(out.len(),40);assert!(out[2].momentary.is_none());assert!(out[28].short_term.is_none());
  for i in [3,19,29,39]{let read=out[i];let prefix=measure(&x[..read.end_frame as usize],&r).unwrap();assert!((read.integrated.unwrap()-prefix.integrated_lufs.unwrap()).abs()<1e-10);}
  assert!(!a.feed(0,&x[..1],&mut out));assert_eq!(out.len(),40);
+}
+
+#[test]fn audio_meter_live_loudness_exceeds_old_thirty_second_limit(){
+ let mut a=LiveAnalyzer::default();let mut out=Vec::new();let pcm=vec![[0.0,0.0];4800];for i in 0..310{assert!(a.feed(i*4800,&pcm,&mut out));}assert_eq!(a.hops.len(),30);assert_eq!(out.last().unwrap().end_frame,31*48000);assert!(out.last().unwrap().integrated.is_none());
 }

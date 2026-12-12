@@ -42,7 +42,7 @@ jobs:
       - name: True Peak synthetic and streamed analysis tests (both systems)
         run: cargo +1.85.0 test --locked -p douno-studio --lib audio_meter_ebu_3341_synthetic_15_to_19
       - name: Continuous loudness prefix and partition invariance
-        run: cargo +1.85.0 test --locked -p douno-studio --lib audio_meter_live_loudness_chunk_and_prefix_parity
+        run: cargo +1.85.0 test --locked -p douno-studio --lib audio_meter_live_loudness
       - name: Native audio meter tests (Windows)
         if: runner.os == 'Windows'
         run: cargo +1.85.0 test --locked -p douno-studio --features desktop,native-audio --lib audio_meter

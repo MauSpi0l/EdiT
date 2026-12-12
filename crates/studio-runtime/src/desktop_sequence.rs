@@ -312,6 +312,8 @@ impl Workspace {
     ui.add(egui::DragValue::new(&mut self.audio_end).range(self.audio_start+1..=total).prefix("Fin "));
     if ui.button("Buscar pausas · hasta 30 s").clicked(){action=Some(MixAction::Measure)}
     if ui.button("Escuchar selección").clicked(){self.panel.desk.listen=Some((self.audio_start,self.audio_end))}
+    #[cfg(feature="native-audio")] if crate::desktop_ui::enabled()&&ui.button("Escuchar máster de secuencia completa").clicked(){self.panel.desk.listen=Some((0,total));}
+    #[cfg(feature="native-audio")] if crate::desktop_ui::enabled(){ui.small("Escucha completa: prepara mezcla en disco, LUFS M/S/I; pista/bus y análisis final avanzado solo hasta 30 s.");}
     if ui.button("Detectar golpes · hasta 30 s").clicked(){action=Some(MixAction::Listen(false));}
     ui.horizontal_wrapped(|ui|{for (i,l) in ["Español","Inglés","Detectar idioma"].into_iter().enumerate(){ui.radio_value(&mut self.panel.language,i,l);}});
     ui.checkbox(&mut self.panel.quick,"Modelo ligero");
@@ -368,7 +370,7 @@ impl Workspace {
      });
      ui.small(format!("RMS {rms:.1} dBFS · Hold {:.1} dBFS",db(m.held()[i])));
     }
-    ui.small("Última ventana PCM entregada al dispositivo (20 ms, salvo final). No true peak ni LUFS.");
+    ui.small("Última ventana PCM entregada al dispositivo (20 ms, salvo final). Peak/RMS de muestra; LUFS se mide por separado.");
    }else{ui.small(match m.phase(){0=>"Preparando mezcla verificada…",1=>"Esperando primera ventana…",2=>"Esperando lectura…",4=>"Analizando sonoridad del intervalo…",_=>"Escucha finalizada · sin señal en vivo"});}
    ui.collapsing("LUFS continuo · máster de la selección",|ui|{
     if m.live_loudness_invalid(){ui.small("Medición invalidada: discontinuidad o PCM inválido.");}

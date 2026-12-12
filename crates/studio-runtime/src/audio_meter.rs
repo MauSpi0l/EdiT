@@ -35,14 +35,14 @@ impl Meter {
     pub(crate) fn feed_loudness(&self,a:&mut crate::audio_loudness::LiveAnalyzer,at:u64,pcm:&[[f32;2]]){
         // Only the non-real-time PCM feeder takes this lock. UI uses try_lock.
         if self.live_invalid.load(Ordering::Relaxed)!=0{return}
-        if let Ok(mut rows)=self.live.lock(){if !a.feed(at,pcm,&mut rows){self.live_invalid.store(1,Ordering::Release);}}
+        if let Ok(mut rows)=self.live.lock(){if !a.feed(at,pcm,&mut rows){self.live_invalid.store(1,Ordering::Release);}let excess=rows.len().saturating_sub(64);if excess>0{rows.drain(..excess);}}
         else{self.live_invalid.store(1,Ordering::Release);}
     }
     pub fn live_loudness_invalid(&self)->bool{self.live_invalid.load(Ordering::Acquire)!=0}
     pub fn live_loudness(&self)->Option<crate::audio_loudness::LiveReading>{
         if self.live_loudness_invalid(){return None}
         let n=self.submitted()/4800;let rows=self.live.try_lock().ok()?;
-        rows.get(usize::try_from(n.checked_sub(1)?).ok()?).copied()
+        let end=n.checked_mul(4800)?;rows.binary_search_by_key(&end,|r|r.end_frame).ok().and_then(|i|rows.get(i)).copied()
     }
     pub fn phase(&self)->u8 { self.phase.load(Ordering::Acquire) }
     pub fn advanced(&self)->Option<&crate::audio_loudness::ExcerptSummary>{self.advanced.get()}

@@ -75,6 +75,7 @@ pub struct Scopes {
     mode:usize,
     error:Option<&'static str>,
     auto:bool,last_start:Option<Instant>,last_requested:Option<Stamp>,last_cost:Duration,
+    copy_us:u128,upload_us:u128,texture_bytes:usize,copy_bytes:usize,completed:u64,
 }
 
 impl Scopes {
@@ -82,10 +83,11 @@ impl Scopes {
         match self.job.as_ref().map(|rx|rx.try_recv()) {
             Some(Ok(r))=>{
                 self.job=None;self.stamp=Some(r.stamp);self.samples=r.samples;self.last_cost=r.elapsed;
+                self.completed=self.completed.saturating_add(1);self.texture_bytes=r.images.iter().map(|i|i.rgba.len()).sum();let upload=Instant::now();
                 if let Some(textures)=&mut self.textures{
                     for (t,i) in textures.iter_mut().zip(r.images){t.set(egui::ColorImage::from_rgba_premultiplied(i.size,&i.rgba),egui::TextureOptions::NEAREST);}
                 }else{self.textures=Some(r.images.map(|i|ctx.load_texture("native-sdr-scope",egui::ColorImage::from_rgba_premultiplied(i.size,&i.rgba),egui::TextureOptions::NEAREST)));}
-                self.error=None;
+                self.upload_us=upload.elapsed().as_micros();self.error=None;
             },
             Some(Err(mpsc::TryRecvError::Disconnected))=>{self.job=None;self.error=Some("Análisis de scopes detenido");},
             _=>{}
@@ -103,7 +105,9 @@ impl Scopes {
         let changed=stamp.is_some()&&stamp!=self.last_requested;
         let due=self.last_start.is_none_or(|t|t.elapsed()>=interval);
         if manual||(self.auto&&can&&changed&&due){
+            let copy=Instant::now();
             if let (Some(stamp),Some((size,data)))=(stamp,snapshot(rgb,dims)){
+                self.copy_us=copy.elapsed().as_micros();self.copy_bytes=data.len();
                 let (tx,rx)=mpsc::channel();
                 let ctx=ui.ctx().clone();
                 match std::thread::Builder::new().name("edit-sdr-scopes".into()).spawn(move||{
@@ -116,6 +120,7 @@ impl Scopes {
         }
         if self.auto&&can&&changed&&!due{if let Some(t)=self.last_start{ui.ctx().request_repaint_after(interval.saturating_sub(t.elapsed()));}}
         if self.auto{ui.small(format!("Intervalo mínimo {} ms · sin cola de cuadros",interval.as_millis()));}
+        if self.completed!=0{ui.collapsing("Coste medido · última actualización SDR",|ui|{ui.small(format!("Muestra {} B · copia {} µs",self.copy_bytes,self.copy_us));ui.small(format!("Análisis worker {} µs",self.last_cost.as_micros()));ui.small(format!("Texturas {} B · preparación/envío egui {} µs",self.texture_bytes,self.upload_us));ui.small(format!("{} resultados consumidos · sin medición de memoria total, upload GPU físico ni FPS",self.completed));});}
         if self.job.is_some(){ui.small("Calculando captura…");}
         if let Some(error)=self.error {ui.label(error);}
         ui.horizontal_wrapped(|ui|{
