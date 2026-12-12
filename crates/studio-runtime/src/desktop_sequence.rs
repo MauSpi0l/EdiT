@@ -102,7 +102,7 @@ impl Workspace {
    match result{
     Ok(f) if f.frame==self.frame && f.rgb.len()==f.width*f.height*3=>{
      self.texture=Some(ctx.load_texture("sequence-monitor",egui::ColorImage::from_rgb([f.width,f.height],&f.rgb),egui::TextureOptions::LINEAR));
-     self.pick_scene=f.pick;self.shown=Some(f.frame);self.status=format!("{} {:?} · {} · cuadro {} · {} ms · {} aperturas",if self.graphic_gesture.is_some(){"BORRADOR"}else{"Monitor"},f.mode,f.backend,f.frame,f.elapsed_ms,f.decoder_opens);
+     self.pick_scene=f.pick;self.shown=Some(f.frame);self.status=format!("{} {:?} · {} · cuadro {} · {} ms · {} aperturas",if self.graphic_gesture.is_some(){"BORRADOR"}else{"Monitor"},f.mode,f.backend,f.frame,f.elapsed_ms,f.decoder_opens);if let Some(g)=f.graphics_stats{self.status.push_str(&format!(" · preparación {} ms · {} fondos reutilizados · {} px regionales",f.prepare_ms,g.background_hits,g.dirty_pixels));}
     }
     Ok(_)=>{},Err(e)=>{if self.graphic_gesture.is_none(){self.texture=None;self.shown=None;}self.status=e.to_string();}
    }
@@ -582,7 +582,7 @@ impl Workspace {
     }
    }
    else{ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,if self.waiting{"Procesando fotograma…"}else{"SEQUENCE MONITOR"},egui::FontId::proportional(14.),Color32::GRAY);}
-   if let Some((id,s,_))=&self.kinetic_edit{ui.horizontal_wrapped(|ui|{ui.small(if self.graphic_gesture.is_some(){"BORRADOR · vista rápida provisional · Esc cancela"}else{"Arrastra el ancla: vista provisional y una operación al soltar."});if ui.add_enabled(!busy&&s.valid(),egui::Button::new("Aplicar gráfico")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SetTitleStyle{id:id.clone(),style:s.clone()}]});}});}
+   if let Some((id,s,_))=&self.kinetic_edit{ui.horizontal_wrapped(|ui|{ui.small(if self.graphic_gesture.is_some(){"BORRADOR · composición residente provisional · Esc cancela"}else{"Arrastra el ancla: vista provisional y una operación al soltar."});if ui.add_enabled(!busy&&s.valid(),egui::Button::new("Aplicar gráfico")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SetTitleStyle{id:id.clone(),style:s.clone()}]});}});}
    if let Some(v)=&self.view{
     let seq=&v.document.sequence;
     let max=seq.frames.saturating_sub(1) as u64;
@@ -696,7 +696,7 @@ impl Workspace {
    let released=ctx.input(|i|i.pointer.button_released(egui::PointerButton::Primary));
    let lost=!ctx.input(|i|i.pointer.primary_down())&&!released;
    if cancel||lost||released{let g=self.graphic_gesture.take().unwrap();if let Some((id,s,_))=&mut self.kinetic_edit{if *id==g.id{if cancel||lost{*s=g.original;}else if serde_json::to_value(&*s).ok()!=serde_json::to_value(&g.original).ok()&&s.valid(){action=Some(Action::Edit{ops:vec![Edit::SetTitleStyle{id:id.clone(),style:s.clone()}]});}}}self.monitor.clear();self.pick_scene=None;self.waiting=false;self.texture=None;self.shown=None;seek=true;}
-   else if !self.waiting{if let (Some((id,s,_)),Some(j),Some(v))=(&self.kinetic_edit,&self.opened,&self.view){if *id==g.id&&s.valid(){if let Ok(k)=serde_json::to_string(s){if g.last.as_ref()!=Some(&k){match self.monitor.request_graphic_draft(j.clone(),g.revision,v.status.document_sha256.clone(),g.frame,id.clone(),s.clone()){Ok(())=>{g.last=Some(k);self.waiting=true;ctx.request_repaint_after(Duration::from_millis(16));},Err(e)=>self.status=e.to_string()}}}}}}
+   else if !self.waiting{if let (Some((id,s,_)),Some(j),Some(v))=(&self.kinetic_edit,&self.opened,&self.view){if *id==g.id&&s.valid(){if let Ok(k)=serde_json::to_string(s){if g.last.as_ref()!=Some(&k){match self.monitor.request_graphic_draft_mode(j.clone(),g.revision,v.status.document_sha256.clone(),g.frame,id.clone(),s.clone(),if self.mode==preview::Mode::GpuPreview{self.mode}else{preview::Mode::Fast}){Ok(())=>{g.last=Some(k);self.waiting=true;ctx.request_repaint_after(Duration::from_millis(16));},Err(e)=>self.status=e.to_string()}}}}}}
   }
   if self.drag.is_none(){self.pair=None;}
   if let Some(id)=picked{self.select(id);}
