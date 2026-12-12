@@ -73,7 +73,7 @@ fn run(s:Arc<Shared>){let mut pending=None;while !stopped(&s){let Some(first)=pe
      let cancel=||worker.generation.load(Ordering::Acquire)!=g;if cancel(){continue}let result=monitor.monitor.present_graphic_draft(&r.journal,r.revision,&r.hash,r.frame,commands::Edit::SetTitleStyle{id:r.id,style:r.style},&cancel);let mut q=worker.state.lock().unwrap();if !q.stop&&!cancel(){q.result=Some(result);} }
     monitor.clear();
    });Self{shared}}
-  pub fn request(&self,journal:PathBuf,revision:u64,hash:String,frame:u64,id:String,style:typography::kinetic::Style){let mut q=self.shared.state.lock().unwrap();let g=self.shared.generation.fetch_add(1,Ordering::AcqRel)+1;q.pending=Some((g,HdrDraftRequest{journal,revision,hash,frame,id,style}));q.result=None;self.shared.wake.notify_one();}
+  pub fn request(&self,journal:PathBuf,revision:u64,hash:String,frame:u64,id:String,style:typography::kinetic::Style){let mut q=self.shared.state.lock().unwrap();let g=self.shared.generation.load(Ordering::Acquire);q.pending=Some((g,HdrDraftRequest{journal,revision,hash,frame,id,style}));q.result=None;self.shared.wake.notify_one();}
   pub fn take(&self)->Option<Result<Value>>{self.shared.state.lock().unwrap().result.take()}
   pub fn clear(&self){let mut q=self.shared.state.lock().unwrap();self.shared.generation.fetch_add(1,Ordering::AcqRel);q.pending=None;q.result=None;q.clear=true;self.shared.wake.notify_one();}
  }
