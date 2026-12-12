@@ -1,0 +1,37 @@
+name: Typography shaping and vector geometry
+on:
+  push:
+    branches: ['feature/editorial-e22*']
+  pull_request:
+    branches: [main]
+    paths: ['crates/studio-runtime/src/typography*','crates/studio-runtime/src/typography/**','crates/motion-graphics/**','.github/workflows/editorial-e22.yml']
+permissions:
+  contents: read
+jobs:
+  shaping:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core libharfbuzz-bin
+      - run: cargo +1.85.0 test --locked -p douno-motion-graphics --lib
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib real_font_layout_contract
+      - run: cargo +1.85.0 build --release --locked -p douno-studio
+      - if: runner.os == 'Linux'
+        run: python scripts/e22_shaping_acceptance.py
+      - run: cargo +1.85.0 check --locked -p douno-studio --features desktop,gpu
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Linux'
+        with:
+          name: e22-shaping-receipt
+          path: e22-shaping-receipt.json
+          if-no-files-found: ignore

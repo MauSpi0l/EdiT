@@ -1,7 +1,7 @@
 name: E18 guided rotoscoping
 on:
   push:
-    branches: ['feature/editorial-e18*']
+    branches: ['feature/editorial-e18*','feature/editorial-e22*']
   pull_request:
     branches: [main]
     paths: ['crates/studio-runtime/src/timeline_tracking/roto.rs','crates/studio-runtime/src/desktop_sequence.rs','.github/workflows/editorial-e18.yml']

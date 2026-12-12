@@ -47,7 +47,7 @@ mod hdr_async;
 mod av_scheduler;
 pub mod luma_proxy;
 #[cfg(feature="native-audio")] pub mod playback;
-mod typography;
+pub mod typography;
 mod audio_native;
 pub use connector::VideoBackend;
 pub const FPS: u64 = 30;
