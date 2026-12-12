@@ -15,3 +15,5 @@ Versioned fixed-point style/animators persisted as journal title_style_v1, separ
 Inherited CI on E22.1 confirmed locked dependencies and vector tests compiled, but shaping failed on usize/u64 font length comparison. Cumulative E22.2 fixes type, explicitly sets variations on shaping face and outlines, preserves exact registry lock. Pending new CI.
 
 E22.2 additionally compacts constant/plateau scalar samples without changing linear interpolation, and extends the Linux independent HarfBuzz corpus to both extrema of Inter's actual wght axis (installed package, observed font SHA). CLI accepts optional typed style JSON for diagnostics. This compares shaping only, not outline raster parity for variable fonts.
+
+Exact CI at 535d0b1: Linux vector, font and kinetic unit tests passed; E18 cutout/undo passed; E18 title-matte and E22 style journal tests failed on video-only locate. Added distinct graphic locator for title transactions and validation, retained original video locator for all video operations. Requalification pending.
