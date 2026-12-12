@@ -4,7 +4,7 @@ on:
     branches: ['feature/editorial-e15*']
   pull_request:
     branches: [main]
-    paths: ['crates/audio-analysis/**','crates/studio-runtime/src/dialogue_restore.rs','scripts/e15_native_acceptance.py','scripts/e15_reference_acceptance.py','scripts/e15_acoustic_acceptance.py','.github/workflows/editorial-e15.yml']
+    paths: ['crates/audio-analysis/**','crates/studio-runtime/src/dialogue_restore.rs','scripts/e15_native_acceptance.py','scripts/e15_reference_acceptance.py','scripts/e15_acoustic_acceptance.py','scripts/e15_professional.py','.github/workflows/editorial-e15.yml']
 permissions:
   contents: read
 jobs:
@@ -14,7 +14,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,7 +27,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install numpy==1.26.4 scipy==1.12.0 pystoi==0.4.1
+      - run: python -m pip install numpy==1.26.4 scipy==1.12.0 pystoi==0.4.1 psutil==6.1.1
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg espeak-ng
       - if: runner.os == 'Windows'
@@ -37,6 +37,7 @@ jobs:
       - run: python scripts/e15_native_acceptance.py
       - run: python scripts/e15_reference_acceptance.py
       - run: python scripts/e15_acoustic_acceptance.py
+      - run: python scripts/e15_professional.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -45,4 +46,5 @@ jobs:
             e15-native-receipt.json
             e15-reference-receipt.json
             e15-acoustic-receipt.json
+            e15-professional-receipt.json
           if-no-files-found: warn
