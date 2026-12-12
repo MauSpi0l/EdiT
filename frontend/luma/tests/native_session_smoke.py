@@ -138,7 +138,8 @@ with TemporaryDirectory(prefix='luma-native-') as tmp:
     cmd('sequence-audio-cached',journal,reference_audio,p/'ref-cache',p/'ref-blocks',30*1600,8*1600,mix)
     assert first['sha']==hashlib.sha256(reference_audio.read_bytes()).hexdigest(),first
     assert stats2['resident_pcm_bytes']<=819200
-    perf=page.locator('#perf').inner_text();assert 'p95' in perf
+    expect(page.locator('#exportPerf')).to_be_hidden()
+    perf=page.locator('#perf').text_content();assert 'p95' in perf
     metrics=json.loads(page.locator('#perf').get_attribute('data-metrics'));assert metrics['requested_frames']==10 and metrics['presented_frames']+metrics['dropped_frames']==10 and metrics['first_frame_ms']>=0 and metrics['scope']=='logical_canvas_updates_not_physical',metrics
     (root/'preview').mkdir(exist_ok=True);page.screenshot(path=str(root/'preview/native-session.png'))
     page.locator('#undo').click();expect(page.locator('#status')).to_contain_text('revisión 2',timeout=15000);assert page.locator('.clip[data-role=video]').count()==1
