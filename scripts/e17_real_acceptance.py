@@ -40,7 +40,13 @@ def scene(d):
  return ARCHIVE,hashes
 def pfm(p):
  with p.open('rb') as f:
-  assert f.readline().strip()==b'Pf';w,h=map(int,f.readline().split());s=float(f.readline());a=np.frombuffer(f.read(),dtype='<f4' if s<0 else '>f4').reshape(h,w);return np.flipud(a)*abs(s)
+  if f.readline().strip()!=b'Pf':raise ValueError('expected grayscale Middlebury disparity')
+  w,h=map(int,f.readline().split());s=float(f.readline())
+  if w<=0 or h<=0 or not math.isfinite(s) or s==0:raise ValueError('invalid PFM header')
+  # Middlebury stores disparity directly in pixels. Only the sign selects byte order.
+  # https://vision.middlebury.edu/stereo/data/scenes2014/
+  a=np.frombuffer(f.read(),dtype='<f4' if s<0 else '>f4').reshape(h,w)
+  return np.flipud(a)
 def run():
  exe=(P('target/release')/('douno-studio.exe' if sys.platform=='win32' else 'douno-studio')).resolve()
  with tempfile.TemporaryDirectory() as tmp:
@@ -61,7 +67,7 @@ def run():
     if not 1<=v<=96:continue
     eligible+=1;z=a['depth_samples'][j*len(a['sample_x'])+i]
     if z is not None:errors.append(abs(k0['fx']*baseline/z-(k1['cx']-k0['cx'])-v))
-  assert eligible>0
+  if not eligible or not errors:raise ValueError('no comparable stereo samples')
   result=dict(scope='Middlebury Shopvac-perfect, downscaled to <=360, sampled integer disparities; observed download hashes, not official leaderboard',source=source,sha256_observed=provenance,eligible=eligible,all_gt=all_gt,accepted_with_gt=len(errors),coverage=len(errors)/eligible,mae_px=float(np.mean(errors)) if errors else None,bad2_fraction=float(np.mean(np.array(errors)>2)) if errors else None,patch_tests=a['patch_tests'],elapsed_us=r['elapsed_us'],promotion=False)
   P('e17-real-receipt.json').write_text(json.dumps(result,indent=2,allow_nan=False));print(json.dumps(result))
 if __name__=='__main__':run()
