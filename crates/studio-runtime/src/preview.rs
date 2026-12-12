@@ -13,7 +13,7 @@ pub struct Session{shared:Arc<Shared>}
 impl Default for Session{fn default()->Self{Self::new()}}
 impl Session{
  pub fn new()->Self{let shared=Arc::new(Shared{state:Mutex::new(State{pending:None,result:None,clear:false,stop:false,epoch:0}),wake:Condvar::new(),generation:AtomicU64::new(0)});let worker=shared.clone();std::thread::spawn(move||run(worker));Self{shared}}
- pub fn request(&self,p:Arc<Project>,shot:usize,frame:u64,mode:Mode){let mut s=self.shared.state.lock().unwrap();let generation=self.shared.generation.fetch_add(1,Ordering::AcqRel)+1;s.pending=Some(Request{p,sequence:None,shot,frame,mode,generation,epoch:s.epoch});s.result=None;s.clear=false;self.shared.wake.notify_all();}
+ pub fn request(&self,p:Arc<Project>,shot:usize,frame:u64,mode:Mode){let mut s=self.shared.state.lock().unwrap();let generation=self.shared.generation.fetch_add(1,Ordering::AcqRel)+1;s.pending=Some(Request{pick:false,p,sequence:None,shot,frame,mode,generation,epoch:s.epoch});s.result=None;s.clear=false;self.shared.wake.notify_all();}
  pub fn request_sequence(&self,journal:PathBuf,revision:u64,hash:String,frame:u64,mode:Mode){self.request_sequence_proxy(journal,revision,hash,frame,mode,None)}
  pub(crate) fn request_sequence_proxy(&self,journal:PathBuf,revision:u64,hash:String,frame:u64,mode:Mode,proxies:Option<Arc<luma_proxy::Set>>){let mut s=self.shared.state.lock().unwrap();let generation=self.shared.generation.fetch_add(1,Ordering::AcqRel)+1;s.pending=Some(Request{pick:false,p:Arc::new(Project::default()),sequence:Some(SequenceKey{journal,revision,hash,proxies,draft:None}),shot:0,frame,mode,generation,epoch:s.epoch});s.result=None;s.clear=false;self.shared.wake.notify_all();}
  /// A single ephemeral style proposal, sharing the normal monitor's generation fence.
