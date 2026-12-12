@@ -117,3 +117,5 @@ pub fn render(g:&Graph,frame:u64,sources:&BTreeMap<String,Vec<Pixel>>,budget:u64
  #[test]fn invalid_graphs(){let mut g=graph();g.nodes[4].op=Op::Invert{input:"dead".into()};assert!(g.plan(0,4096).is_err());let mut g=graph();g.nodes[0].op=Op::ApplyMask{image:"bg".into(),mask:"fg".into()};assert!(g.plan(0,4096).is_err());}
  #[test]fn neutral_scene_preserves_signed_hdr(){let g:Graph=serde_json::from_value(serde_json::json!({"schema":1,"width":1,"height":1,"domain":"linear2020","output":"grade","nodes":[{"id":"grade","op":"grade","input":"s","program":{}},{"id":"s","op":"source","source":"input"}]})).unwrap();let p=Pixel::from_straight([-0.25,4.,1.5],0.5);let src=BTreeMap::from([("input".into(),vec![p])]);assert_eq!(render(&g,0,&src,1024,&||false).unwrap().0,vec![p]);}
 }
+
+pub mod incremental;
