@@ -154,3 +154,45 @@ fn request_impl(j:&Path,item:&str,track:u64,report:&Path,out:&Path,r:&Runner,alp
  Ok(json!({"review_sha256":hash(&rb),"primary":id,"mode":mode,"applied":false,"native_review":receipt}))
  }
 pub mod guided;
+
+// E12.2: recompute identity and camera evidence on the current decoded clip.
+// Explicit stable ID, full measured coverage, preview only. No fabricated gap alpha.
+pub fn request_e12(j:&Path,item:&str,stable:u64,tracking:&Path,masks:&Path,out:&Path,r:&Runner)->Result<Value>{
+    fn bounded(p:&Path)->Result<Vec<u8>>{let mut b=Vec::new();File::open(p)?.take(16*1024*1024+1).read_to_end(&mut b)?;if b.len()>16*1024*1024{return Err(err("E12 evidence budget"))}Ok(b)}
+    if stable==0{return Err(err("E12 stable identity"))}
+    let(m,rgb)=collect(j,item,r)?;
+    let tb=bounded(tracking)?;let mb=bounded(masks)?;
+    let q:douno_linear_render::spatial_e12::Request=serde_json::from_slice(&tb)?;
+    if q.tracking.source_sha256!=m.source_sha256||q.width!=m.width||q.height!=m.height||q.raster_sha256!=m.raster_sha256{return Err(err("E12 stale tracking input"))}
+    let s=douno_linear_render::spatial_e12::run(q,&rgb[..])?;
+    let v:Value=serde_json::from_slice(&mb)?;
+    if v["applied"]!=false||v["source_sha256"]!=m.source_sha256||v["width"]!=m.width||v["height"]!=m.height||v["raster_sha256"]!=json!(m.raster_sha256)||douno_linear_render::tracking_adaptive_masks::association_profile(v["association"].as_str().unwrap_or("")).is_none(){return Err(err("E12 stale mask report"))}
+    let f=v["frames"].as_array().ok_or("E12 frames")?;let measured=v["measured"].as_array().ok_or("E12 measurements")?;
+    if f.len()!=s.frames.len()||measured.len()!=f.len(){return Err(err("E12 complete frames required"))}
+    let mut result=Vec::new();
+    for(i,row)in s.frames.iter().enumerate(){
+        if row.frame!=i as u64||f[i]["frame"]!=i||measured[i]["frame"]!=i{return Err(err("E12 frame order"))}
+        let x=row.items.iter().find(|x|x.stable_id==stable).ok_or("E12 selected identity absent")?;
+        let idx=x.detection_index.ok_or("E12 unresolved gap; review or split clip")?;
+        let b=x.observed.ok_or("E12 missing measured box")?;
+        let obs=measured[i]["observations"].as_array().ok_or("E12 observations")?;
+        let mut matches=obs.iter().filter(|o|o["detection_index"]==idx);
+        let mo=matches.next().ok_or("E12 mask measurement absent")?;
+        if matches.next().is_some()||mo["bbox"]!=json!(b){return Err(err("E12 ambiguous or changed measurement"))}
+        let id=mo["id"].as_u64().filter(|&v|v>0).ok_or("E12 mask id")?;
+        let items=f[i]["items"].as_array().ok_or("E12 mask items")?;
+        let mut matches=items.iter().filter(|o|o["id"]==id);
+        let z=matches.next().ok_or("E12 missing visible mask")?;
+        if matches.next().is_some()||z["measured_index"]!=idx||!matches!(z["state"].as_str(),Some("semantic_anchor"|"measured_supported_mask_estimate"|"partial_visible_estimate"))||!z["uncertainty"].as_f64().is_some_and(|u|(0.0..=0.38).contains(&u))||(i==0&&z["state"]!="semantic_anchor"){return Err(err("E12 insufficient mask evidence"))}
+        let runs:Vec<[usize;2]>=serde_json::from_value(z["mask_runs"].clone())?;
+        let others=items.iter().filter(|o|o["id"]!=id&&!o["mask_runs"].is_null()).map(|o|serde_json::from_value::<Vec<[usize;2]>>(o["mask_runs"].clone())).collect::<std::result::Result<Vec<_>,_>>()?;
+        result.push(douno_linear_render::spatial_e12::validate_mask(x,m.width,m.height,&runs,&others)?);
+    }
+    let mask=TemporalMask{frames:result};if !mask.valid(){return Err(err("E12 temporal mask budget"))}
+    let current=commands::view(j)?;if current.status.revision!=m.revision||current.status.document_sha256!=m.document_sha256{return Err(err("E12 journal changed"))}
+    let evidence=key(&(m.revision,&m.document_sha256,stable,format!("{:x}",Sha256::digest(&tb)),format!("{:x}",Sha256::digest(&mb)),&s))?;
+    let op=commands::Edit::SetTemporalMask{id:item.into(),source_sha256:m.source_sha256,source_start:m.source_start,track_id:stable,association:v["association"].as_str().unwrap().into(),evidence_sha256:evidence,mask};
+    let req=commands::Request{expected_revision:m.revision,request_id:format!("e12:{}",key(&(m.revision,&op))?),change:commands::Action::Edit{ops:vec![op]}};
+    let receipt=commands::preview(j,&req)?;save_new(out,&req)?;
+    Ok(json!({"preview":receipt,"stable_id":stable,"frames":f.len(),"applied":false,"scope":"E12 measured mask review; no automatic commit"}))
+}

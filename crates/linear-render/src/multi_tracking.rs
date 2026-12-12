@@ -193,15 +193,23 @@ fn observe_flow(t:&mut Track,d:&Detection,f:u64)->Observation{
 }
 /// Experimental track-centric policies. Historical run remains unchanged.
 #[derive(Clone,Copy,PartialEq,Eq)]pub enum Policy{Baseline,Capacity,Cooperate,Protected,Direction,ActiveFirst,AgeWeighted,Conservative,TemporalSandwich,LocalSandwich,GlobalSandwich,DualLocal,HistoryLocal,ConflictLocal}
-pub fn run(req:&Request)->Result<Report,String>{run_policy(req,Policy::Baseline)}
-pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
- let sandwich=matches!(policy,Policy::TemporalSandwich|Policy::LocalSandwich|Policy::GlobalSandwich|Policy::DualLocal|Policy::HistoryLocal|Policy::ConflictLocal);let dual=matches!(policy,Policy::DualLocal|Policy::HistoryLocal|Policy::ConflictLocal);let protected=matches!(policy,Policy::Protected|Policy::Direction);let staged=matches!(policy,Policy::ActiveFirst|Policy::Conservative|Policy::TemporalSandwich|Policy::LocalSandwich|Policy::DualLocal|Policy::HistoryLocal|Policy::ConflictLocal);let cooperative=policy==Policy::Cooperate||protected||staged||policy==Policy::AgeWeighted||sandwich;let expanded=policy!=Policy::Baseline;
+pub(crate) fn validate_request(req:&Request)->Result<(),String>{
  if req.source_sha256.len()!=64||!req.source_sha256.bytes().all(|c|c.is_ascii_hexdigit())||req.frames.is_empty()||req.frames.len()>600{return Err("source/frame budget".into())}
- let mut tracks=Vec::<Track>::new();let mut next=1u64;let mut previous=None;let mut out=vec![];
+ let mut previous=None;
  for f in &req.frames{
  if f.detections.len()>MAX||f.detections.iter().any(|d|!validate(d))||previous.is_some_and(|p|f.frame<=p){return Err("invalid frame/detection".into())}
  if f.camera_shift.is_some_and(|s|s.iter().any(|v|!v.is_finite()||v.abs()>0.25)){return Err("camera shift budget".into())}
  if f.flow_supported&&(f.cut||previous.is_none_or(|p|f.frame-p!=1)){return Err("flow requires adjacent non-cut frame".into())}
+ previous=Some(f.frame);
+ }
+ Ok(())
+}
+pub fn run(req:&Request)->Result<Report,String>{run_policy(req,Policy::Baseline)}
+pub fn run_policy(req:&Request,policy:Policy)->Result<Report,String>{
+ let sandwich=matches!(policy,Policy::TemporalSandwich|Policy::LocalSandwich|Policy::GlobalSandwich|Policy::DualLocal|Policy::HistoryLocal|Policy::ConflictLocal);let dual=matches!(policy,Policy::DualLocal|Policy::HistoryLocal|Policy::ConflictLocal);let protected=matches!(policy,Policy::Protected|Policy::Direction);let staged=matches!(policy,Policy::ActiveFirst|Policy::Conservative|Policy::TemporalSandwich|Policy::LocalSandwich|Policy::DualLocal|Policy::HistoryLocal|Policy::ConflictLocal);let cooperative=policy==Policy::Cooperate||protected||staged||policy==Policy::AgeWeighted||sandwich;let expanded=policy!=Policy::Baseline;
+ validate_request(req)?;
+ let mut tracks=Vec::<Track>::new();let mut next=1u64;let mut previous=None;let mut out=vec![];
+ for f in &req.frames{
  if f.cut||previous.is_some_and(|p|f.frame-p>1){tracks.clear()}
  previous=Some(f.frame);tracks.retain(|t|f.frame-t.last_detector<=12&&(!expanded||t.hits>=2||f.frame-t.last<=1));
  if let Some(s)=f.camera_shift{for t in &mut tracks{t.b=shift(t.b,s)}}
