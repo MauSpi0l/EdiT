@@ -196,3 +196,4 @@ pub fn request_e12(j:&Path,item:&str,stable:u64,tracking:&Path,masks:&Path,out:&
     let receipt=commands::preview(j,&req)?;save_new(out,&req)?;
     Ok(json!({"preview":receipt,"stable_id":stable,"frames":f.len(),"applied":false,"scope":"E12 measured mask review; no automatic commit"}))
 }
+pub mod roto;

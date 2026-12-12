@@ -41,7 +41,7 @@ jobs:
       - name: Prepare media tools (Linux)
         if: runner.os == 'Linux'
         run: |
-          if ! command -v ffmpeg || ! command -v ffprobe; then sudo apt-get update && sudo apt-get install -y ffmpeg; fi
+          bash scripts/prepare-ubuntu-media.sh
           ffmpeg -version
           ffprobe -version
       - name: Prepare media tools (Windows)
@@ -242,7 +242,7 @@ jobs:
       - run: 'cargo +1.85.0 test --locked -p douno-studio --lib timeline_scopes::'
       - run: 'cargo +1.85.0 test --locked -p douno-studio --lib timeline_color::'
       - if: runner.os == 'Linux'
-        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+        run: bash scripts/prepare-ubuntu-media.sh
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
