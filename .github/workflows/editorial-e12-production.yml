@@ -1,9 +1,9 @@
 name: E12 production certification
 on:
   push:
-    branches: ['feature/editorial-e12-certification']
+    branches: ['feature/editorial-e12-certification','tracking/e242-continuity']
   pull_request:
-    branches: ['main']
+    branches: ['main','fix/e12-anchored']
     paths: ['crates/linear-render/src/identity_e12.rs','crates/linear-render/src/spatial_e12.rs','providers/tracking/e12_certification.py','.github/workflows/editorial-e12-production.yml']
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.85.0 --profile minimal
       - if: runner.os == 'Linux'
-        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+        run: command -v ffmpeg || (sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update && sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- install -y ffmpeg)
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
