@@ -1,0 +1,80 @@
+//! Stereo-linked calibrated speech enhancement. Streaming WOLA, no model, no semantic identity.
+//! Explicit noise-only reference; a known echo inverse is not blind dereverberation.
+#![forbid(unsafe_code)]
+use crate::{fft::Fft,dsp::Echo};
+use std::io::{self,Read,Write};
+const N:usize=1024;
+const H:usize=N/2;
+const K:usize=N/2+1;
+type Stereo=[f32;2];
+#[derive(Clone,Copy,Debug,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings{pub reduction_db:f32,pub echo:Option<Reflection>}
+#[derive(Clone,Copy,Debug,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reflection{pub delay_samples:usize,pub gain:f32}
+#[derive(Debug,Default,serde::Serialize)]
+pub struct Report{pub samples_per_channel:u64,pub calibration_samples:u64,pub spectral_windows:u64,pub input_energy:f64,pub enhanced_energy:f64,pub residual_energy:f64,pub input_peak:f32,pub enhanced_peak:f32,pub residual_peak:f32,pub max_reconstruction_error:f64,pub clipped_input_samples:u64,pub over_unity_output_samples:u64}
+fn bad(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
+fn read_hop(r:&mut impl Read,out:&mut [Stereo])->io::Result<usize>{
+ out.fill([0.;2]);let mut bytes=[0u8;H*8];let mut n=0;
+ while n<out.len()*8{let k=r.read(&mut bytes[n..out.len()*8])?;if k==0{break}n+=k;}
+ if n%8!=0{return Err(bad("partial stereo PCM sample"))}
+ for (dst,b) in out.iter_mut().zip(bytes[..n].chunks_exact(8)){
+  for ch in 0..2{let v=f32::from_le_bytes(b[ch*4..ch*4+4].try_into().unwrap());if !v.is_finite()||v.abs()>16.{return Err(bad("nonfinite or out-of-range PCM"))}dst[ch]=v;}
+ }Ok(n/8)
+}
+fn spectra(fft:&Fft,x:&[Stereo],w:&[f32],z:&mut [Vec<(f32,f32)>;2]){
+ for ch in 0..2{for j in 0..N{z[ch][j]=(x[j][ch]*w[j],0.);}fft.forward(&mut z[ch]);}
+}
+fn power(z:&[Vec<(f32,f32)>;2],k:usize)->f32{let(a,b)=z[0][k];let(c,d)=z[1][k];(a*a+b*b+c*c+d*d)*0.5}
+fn echoes(s:Settings)->io::Result<Option<[Echo;2]>>{s.echo.map(|e|Ok([Echo::new(e.delay_samples,e.gain)?,Echo::new(e.delay_samples,e.gain)?])).transpose()}
+fn apply_echo(x:&mut [Stereo],e:&mut Option<[Echo;2]>)->io::Result<()>{if let Some(e)=e{for v in x{for ch in 0..2{v[ch]=e[ch].sample(v[ch]);if !v[ch].is_finite()||v[ch].abs()>80.{return Err(bad("echo inverse overflow"))}}}}Ok(())}
+pub fn restore(mut input:impl Read,mut noise:impl Read,mut enhanced:impl Write,mut removed:impl Write,settings:Settings,cancel:&dyn Fn()->bool)->io::Result<Report>{
+ if !settings.reduction_db.is_finite()||!(0. ..=24.).contains(&settings.reduction_db){return Err(bad("reduction must be 0..24 dB"))}
+ let mut echo=echoes(settings)?;let mut noise_echo=echoes(settings)?;
+ let fft=Fft::new(N);let w:Vec<_>=(0..N).map(|i|(0.5-0.5*(std::f32::consts::TAU*(i as f32+0.5)/N as f32).cos()).sqrt()).collect();
+ let mut x=vec![[0.;2];N];let mut z:[Vec<(f32,f32)>;2]=std::array::from_fn(|_|vec![(0.,0.);N]);
+ let mut psd=vec![0f64;K];let mut blocks=0u64;let mut count=0u64;
+ // Calibration uses overlapping complete frames and the same known inverse as input.
+ let mut first=true;loop{if cancel(){return Err(bad("cancelled"))}let n=read_hop(&mut noise,&mut x[H..])?;count+=n as u64;if count>480000{return Err(bad("noise calibration exceeds 10 seconds"))}
+  apply_echo(&mut x[H..H+n],&mut noise_echo)?;if n<H{break}
+  if !first{spectra(&fft,&x,&w,&mut z);for k in 0..K{psd[k]+=f64::from(power(&z,k));}blocks+=1;}first=false;x.copy_within(H..N,0);
+ }
+ if count<12000||blocks==0{return Err(bad("noise-only calibration must be 0.25..10 seconds"))}
+ let psd:Vec<f32>=psd.iter().map(|p|(p/blocks as f64)as f32).collect();
+ let floor=10f32.powf(-settings.reduction_db/20.);let mut prior=vec![0f32;K];let mut gain=vec![1f32;K];let mut target=vec![1f32;K];let mut tail=vec![[0.;2];H];let mut prev=vec![[0.;2];H];let mut orig=vec![[0.;2];H];let mut previous=0;let mut report=Report{calibration_samples:count,..Default::default()};x.fill([0.;2]);
+ loop{
+  if cancel(){return Err(bad("cancelled"))}
+  let n=read_hop(&mut input,&mut orig)?;x[H..].copy_from_slice(&orig);apply_echo(&mut x[H..H+n],&mut echo)?;
+  spectra(&fft,&x,&w,&mut z);
+  for k in 0..K{
+   let p=power(&z,k);let noise=psd[k];
+   // Decision-directed Wiener estimate, with rapid onset recovery and a conservative floor.
+   let g=if noise<=1e-16||settings.reduction_db==0.{1.}else{let gamma=p/noise.max(1e-16);let xi=(0.75*prior[k]+0.25*(gamma-1.).max(0.)).min(1e8);let fast=(gamma-1.).max(0.)*0.25;let xi=xi.max(fast);(xi/(1.+xi)).sqrt().clamp(floor,1.)};
+   target[k]=g;
+  }
+  for k in 0..K{let left=target[k.saturating_sub(1)];let right=target[(k+1).min(K-1)];let g=(0.15*left+0.7*target[k]+0.15*right).max(floor);let a=if g>gain[k]{0.9}else{0.65};gain[k]=gain[k]*(1.-a)+g*a;prior[k]=if psd[k]>1e-16{(gain[k]*gain[k]*power(&z,k)/psd[k]).min(1e8)}else{0.};}
+  for ch in 0..2{for k in 0..N{let g=gain[k.min(N-k)];z[ch][k].0*=g;z[ch][k].1*=-g;}fft.forward(&mut z[ch]);}
+  for i in 0..H{
+   let mut y=[0.;2];for ch in 0..2{y[ch]=tail[i][ch]+z[ch][i].0*w[i]/N as f32;tail[i][ch]=z[ch][H+i].0*w[H+i]/N as f32;}
+   if i<previous{for ch in 0..2{let v=prev[i][ch];let a=y[ch];let b=(f64::from(v)-f64::from(a))as f32;if !a.is_finite()||!b.is_finite(){return Err(bad("nonfinite restoration output"))}
+    report.input_energy+=f64::from(v).powi(2);report.enhanced_energy+=f64::from(a).powi(2);report.residual_energy+=f64::from(b).powi(2);
+    report.input_peak=report.input_peak.max(v.abs());report.enhanced_peak=report.enhanced_peak.max(a.abs());report.residual_peak=report.residual_peak.max(b.abs());
+    report.clipped_input_samples+=u64::from(v.abs()>=1.);report.over_unity_output_samples+=u64::from(a.abs()>1.);
+    report.max_reconstruction_error=report.max_reconstruction_error.max((f64::from(a)+f64::from(b)-f64::from(v)).abs());
+    enhanced.write_all(&a.to_le_bytes())?;removed.write_all(&b.to_le_bytes())?;
+   }report.samples_per_channel+=1;}
+  }
+  report.spectral_windows+=1;if n==0{break}x.copy_within(H..N,0);prev.copy_from_slice(&orig);previous=n;
+ }
+ enhanced.flush()?;removed.flush()?;Ok(report)
+}
+#[cfg(test)]mod tests{
+ use super::*;fn bytes(v:&[Stereo])->Vec<u8>{v.iter().flatten().flat_map(|x|x.to_le_bytes()).collect()}
+ fn values(v:&[u8])->Vec<f32>{v.chunks_exact(4).map(|b|f32::from_le_bytes(b.try_into().unwrap())).collect()}
+ fn run(x:&[Stereo],noise:&[Stereo],s:Settings)->(Vec<f32>,Vec<f32>,Report){let(mut a,mut b)=(vec![],vec![]);let r=restore(&bytes(x)[..],&bytes(noise)[..],&mut a,&mut b,s,&||false).unwrap();(values(&a),values(&b),r)}
+ #[test]fn unity_length_stereo_and_residual(){let x:Vec<_>=(0..12345).map(|i|{let v=(i as f32*0.07).sin()*0.3;[v,-v]}).collect();let(a,b,r)=run(&x,&vec![[0.;2];12000],Settings{reduction_db:0.,echo:None});assert_eq!(r.samples_per_channel,12345);for (i,&v) in x.iter().flatten().enumerate(){assert!((a[i]-v).abs()<2e-6);assert!((a[i]+b[i]-v).abs()<2e-6);}assert!(r.max_reconstruction_error<1e-6);}
+ #[test]fn known_reflection_inverse(){let mut x=vec![[0.;2];2501];x[0]=[0.5,-0.3];x[400]=[0.25,-0.15];let(a,_,r)=run(&x,&vec![[0.;2];12000],Settings{reduction_db:0.,echo:Some(Reflection{delay_samples:400,gain:0.5})});assert!((a[0]-0.5).abs()<2e-6);assert!(a[2..].iter().all(|v|v.abs()<2e-6));assert_eq!(r.samples_per_channel,2501);}
+ #[test]fn invalid_and_cancel(){let z=bytes(&vec![[0.;2];12000]);let s=Settings{reduction_db:12.,echo:None};assert!(restore(&[1u8][..],&z[..],Vec::new(),Vec::new(),s,&||false).is_err());assert!(restore(&[][..],&z[..],Vec::new(),Vec::new(),s,&||true).is_err());}
+}
