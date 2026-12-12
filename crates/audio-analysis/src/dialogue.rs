@@ -43,7 +43,7 @@ pub fn restore(mut input:impl Read,mut noise:impl Read,mut enhanced:impl Write,m
  }
  if count<12000||blocks==0{return Err(bad("noise-only calibration must be 0.25..10 seconds"))}
  let psd:Vec<f32>=psd.iter().map(|p|(p/blocks as f64)as f32).collect();
- let floor=10f32.powf(-settings.reduction_db/20.);let mut prior=vec![0f32;K];let mut gain=vec![1f32;K];let mut target=vec![1f32;K];let mut tail=vec![[0.;2];H];let mut prev=vec![[0.;2];H];let mut orig=vec![[0.;2];H];let mut previous=0;let mut report=Report{calibration_samples:count,..Default::default()};x.fill([0.;2]);
+ let floor=10f32.powf(-settings.reduction_db/20.);let mut prior=vec![0f32;K];let mut gain=vec![1f32;K];let mut target=vec![1f32;K];let mut tail=vec![[0.;2];H];let mut prev:Vec<Stereo>=vec![[0.;2];H];let mut orig=vec![[0.;2];H];let mut previous=0;let mut report=Report{calibration_samples:count,..Default::default()};x.fill([0.;2]);
  loop{
   if cancel(){return Err(bad("cancelled"))}
   let n=read_hop(&mut input,&mut orig)?;x[H..].copy_from_slice(&orig);apply_echo(&mut x[H..H+n],&mut echo)?;
