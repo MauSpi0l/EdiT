@@ -1,7 +1,7 @@
 //! E18.1 manual source contour + anchored temporal estimates. No semantic detector claim.
 use super::*;
 use douno_linear_render::{raster_mask::{ContourMask,RasterMask},surface_tracking::Anchor,matte};
-pub struct Draft{pub request:commands::Request,pub width:usize,pub height:usize,pub count:usize,pub item:String,pub revision:u64,pub digest:String,pub rgb:Vec<u8>,pub masks:Vec<RasterMask>,pub elapsed_ms:u128}
+pub struct Draft{pub request:Option<commands::Request>,pub range_start:u64,pub source_sha256:String,pub source_start:i64,pub evidence_sha256:String,pub width:usize,pub height:usize,pub count:usize,pub item:String,pub revision:u64,pub digest:String,pub rgb:Vec<u8>,pub masks:Vec<RasterMask>,pub elapsed_ms:u128}
 impl Draft{
  pub fn overlay(&self,at:usize,alpha_only:bool)->Result<Vec<u8>>{
  let a=self.masks.get(at).and_then(|m|m.decode()).ok_or("Missing mask frame")?;let n=self.width*self.height;let rgb=self.rgb.get(at*n*3..(at+1)*n*3).ok_or("Missing source frame")?;
@@ -24,14 +24,21 @@ fn estimate(rgb:&[u8],w:usize,h:usize,at:usize,points:&[[u32;2]],soft:bool,r:&Ru
  let mask=TemporalMask{frames};if !mask.valid(){return Err(err("Máscara temporal excede almacenamiento: divide la toma"))}Ok(mask)
 }
 pub fn draft(j:&Path,seed:&guided::Seed,points:Vec<[u32;2]>,soft:bool,r:&Runner)->Result<Draft>{
- let start=std::time::Instant::now();let(m,rgb)=collect(j,&seed.item,r)?;
- if m.revision!=seed.revision||m.document_sha256!=seed.digest||(m.width,m.height)!=(seed.w,seed.h)||m.raster_sha256.get(seed.frame)!=Some(&format!("{:x}",Sha256::digest(&seed.rgb))){return Err(err("La revisión o la imagen de origen cambió"))}
- let mask=estimate(&rgb,m.width,m.height,seed.frame,&points,soft,r)?;
- let evidence=key(&(&m,seed.frame,&points,soft,&mask))?;let masks=mask.frames.clone();let count=masks.len();
- let op=commands::Edit::SetTemporalMask{id:m.item.clone(),source_sha256:m.source_sha256,source_start:m.source_start,track_id:1,association:"guided_roto".into(),evidence_sha256:evidence,mask};
+ let v=commands::view(j)?;let item=v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==seed.item).ok_or("Unknown clip")?;
+ draft_range(j,seed,points,soft,0,(item.timeline.end_exclusive.ticks-item.timeline.start.ticks).try_into()?,r)
+}
+pub fn draft_range(j:&Path,seed:&guided::Seed,points:Vec<[u32;2]>,soft:bool,first:u64,end:u64,r:&Runner)->Result<Draft>{
+ let start=std::time::Instant::now();let v=commands::view(j)?;let item=v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==seed.item).ok_or("Unknown clip")?;
+ let total:u64=(item.timeline.end_exclusive.ticks-item.timeline.start.ticks).try_into()?;let at=seed.frame as u64;
+ if !(first..end).contains(&at)||end>total||v.status.revision!=seed.revision||v.status.document_sha256!=seed.digest{return Err(err("La selección debe incluir el cuadro marcado y pertenecer a la revisión actual"))}
+ let(m,rgb)=collect_window(j,&seed.item,first,Some(end),r)?;let local=(at-first)as usize;
+ if m.revision!=seed.revision||m.document_sha256!=seed.digest||(m.width,m.height)!=(seed.w,seed.h)||m.raster_sha256.get(local)!=Some(&format!("{:x}",Sha256::digest(&seed.rgb))){return Err(err("La revisión o la imagen de origen cambió"))}
+ let mask=estimate(&rgb,m.width,m.height,local,&points,soft,r)?;
+ let evidence=key(&(&m,first,end,seed.frame,&points,soft,&mask))?;let masks=mask.frames.clone();let count=masks.len();
+ let op=commands::Edit::SetTemporalMask{id:m.item.clone(),source_sha256:m.source_sha256.clone(),source_start:m.source_start,track_id:1,association:"guided_roto".into(),evidence_sha256:evidence.clone(),mask};
  let request=commands::Request{expected_revision:m.revision,request_id:format!("roto:{}",key(&(m.revision,&op))?),change:commands::Action::Edit{ops:vec![op]}};
- editorial::reviewed_mask(request.clone(),&m.item,m.revision,15,2)?;commands::preview(j,&request)?;r.check()?;
- Ok(Draft{request,width:m.width,height:m.height,count,item:m.item,revision:m.revision,digest:m.document_sha256,rgb,masks,elapsed_ms:start.elapsed().as_millis()})
+ editorial::reviewed_mask(request.clone(),&m.item,m.revision,15,2)?;let request=if first==0&&end==total{commands::preview(j,&request)?;Some(request)}else{None};r.check()?;
+ Ok(Draft{request,range_start:first,source_sha256:m.source_sha256,source_start:m.source_start,evidence_sha256:evidence,width:m.width,height:m.height,count,item:m.item,revision:m.revision,digest:m.document_sha256,rgb,masks,elapsed_ms:start.elapsed().as_millis()})
 }
 #[cfg(test)]mod tests{use super::*;
  #[test]fn translated_subject_and_loss(){let(w,h)=(96,80);let mut bytes=vec![0u8;w*h*3*3];let mut s=123u32;for y in 15..60{for x in 15..70{s=s.wrapping_mul(1664525).wrapping_add(1013904223);let v=(s>>24)as u8;for t in 0..3{let i=(t*w*h+(y+t)*w+x+2*t)*3;bytes[i..i+3].fill(v);}}}let pts=vec![[166667,200000],[718750,200000],[718750,737500],[166667,737500]];let r=Runner::default();let m=estimate(&bytes,w,h,0,&pts,false,&r).unwrap();let a=m.frames[0].decode().unwrap();let b=m.frames[2].decode().unwrap();assert_eq!(a.iter().filter(|&&v|v!=0).count(),b.iter().filter(|&&v|v!=0).count());let mut intersection=0;for y in 0..h-2{for x in 0..w-4{if a[y*w+x]!=0&&b[(y+2)*w+x+4]!=0{intersection+=1;}}}assert!(intersection*100>=a.iter().filter(|&&v|v!=0).count()*95);bytes[2*w*h*3..].fill(0);assert!(estimate(&bytes,w,h,0,&pts,false,&r).is_err());}
@@ -39,9 +46,8 @@ pub fn draft(j:&Path,seed:&guided::Seed,points:Vec<[u32;2]>,soft:bool,r:&Runner)
 
 impl Draft{
  pub fn title_request(&self,j:&Path,title:&str,inside:bool)->Result<commands::Request>{
- let [commands::Edit::SetTemporalMask{id,source_sha256,source_start,evidence_sha256,mask,..}]= (match &self.request.change{commands::Action::Edit{ops}=>ops.as_slice(),_=>return Err("invalid roto draft".into())})else{return Err("invalid roto draft".into())};
  let v=commands::view(j)?;if v.status.revision!=self.revision||v.status.document_sha256!=self.digest{return Err("La revisión cambió".into())}
- let op=commands::Edit::SetGraphicMatte{id:title.into(),reference_id:id.clone(),source_sha256:source_sha256.clone(),source_start:*source_start,evidence_sha256:evidence_sha256.clone(),mask:mask.clone(),inside};
+ let op=commands::Edit::SetGraphicMatte{id:title.into(),reference_id:self.item.clone(),source_sha256:self.source_sha256.clone(),source_start:self.source_start,first:self.range_start,evidence_sha256:self.evidence_sha256.clone(),mask:TemporalMask{frames:self.masks.clone()},inside};
  let req=commands::Request{expected_revision:self.revision,request_id:format!("graphic-matte:{}",key(&(self.revision,&op))?),change:commands::Action::Edit{ops:vec![op]}};
  commands::preview(j,&req)?;Ok(req)
  }

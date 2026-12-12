@@ -14,7 +14,7 @@ enum Done { RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), P
 enum MixAction { Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 pub struct Workspace {
- roto_seed:Option<(Seed,egui::TextureHandle)>,roto_points:Vec<[u32;2]>,roto_draft:Option<studio::timeline_tracking::roto::Draft>,roto_preview:Option<egui::TextureHandle>,roto_at:usize,roto_alpha:bool,roto_soft:bool,roto_reviewed:bool,
+ title_edit:Option<(String,String,String)>,roto_first:u64,roto_end:u64,roto_seed:Option<(Seed,egui::TextureHandle)>,roto_points:Vec<[u32;2]>,roto_draft:Option<studio::timeline_tracking::roto::Draft>,roto_preview:Option<egui::TextureHandle>,roto_at:usize,roto_alpha:bool,roto_soft:bool,roto_reviewed:bool,
  ot_path:String,angle_len:i64,
  seed:Option<(Seed,egui::TextureHandle)>,proposal:Option<Request>,region_size:u32,
  pair:Option<trim::Pair>,trim_edges:bool,tools:tools::Tools,
@@ -29,7 +29,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,mask_request:String::new(),max_jump:15,max_ratio:2,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,mask_request:String::new(),max_jump:15,max_ratio:2,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mix.json").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,monitor:preview::Session::new(),texture:None,waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
@@ -42,7 +42,7 @@ impl Workspace {
   self.frame=self.frame.min(v.document.sequence.frames.saturating_sub(1) as u64);
   let total=v.document.sequence.frames.max(1) as u64;self.audio_start=self.audio_start.min(total-1);self.audio_end=self.audio_end.clamp(self.audio_start+1,total);
   self.mix.tracks.retain(|id,_|v.document.sequence.tracks.iter().any(|t|&t.id==id&&matches!(t.role,Role::Dialogue|Role::Music)));self.mix.dialogue_envelopes.retain(|id,_|v.document.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id));self.mix_report=None;self.advice=None;
-  self.seed=None;self.proposal=None;self.roto_seed=None;self.roto_draft=None;self.roto_preview=None;self.roto_points.clear();self.roto_reviewed=false;self.view=Some(v);let previous=self.selection.clone();self.selection=None;
+  self.seed=None;self.proposal=None;self.title_edit=None;self.roto_seed=None;self.roto_draft=None;self.roto_preview=None;self.roto_points.clear();self.roto_reviewed=false;self.view=Some(v);let previous=self.selection.clone();self.selection=None;
   if let Some(id)=previous{self.select(id);}
  }
  fn select(&mut self,id:String){
@@ -376,10 +376,18 @@ impl Workspace {
         }
        }
       });
+      ui.collapsing("Tipografía y gráficos",|ui|{
+       for title in v.document.sequence.tracks.iter().filter(|t|t.role==Role::Graphics).flat_map(|t|&t.items){if let Source::Composition(comp)=&title.source{if let Some(comp)=v.document.sequence.compositions.get(comp){if comp.owner==*id{
+        ui.label(&comp.text);
+        if ui.add_enabled(!title.locked,egui::Button::new("Editar texto y animación")).clicked(){self.title_edit=Some((title.id.clone(),comp.text.clone(),comp.template.clone()));}
+        if title.effects.iter().any(|e|e==&format!("graphic-matte:{}",title.id))&&ui.add_enabled(!title.locked,egui::Button::new("Quitar máscara gráfica")).clicked(){action=Some(Action::Edit{ops:vec![Edit::RemoveGraphicMatte{id:title.id.clone()}]});}
+        if let Some((owner,text,template))=&mut self.title_edit{if owner==&title.id{ui.text_edit_singleline(text);egui::ComboBox::from_id_salt(("title-motion",title.id.as_str())).selected_text(template.as_str()).show_ui(ui,|ui|{for (value,label) in [("rise","Subir"),("slide","Deslizar"),("center","Centrado")]{ui.selectable_value(template,value.into(),label);}});if ui.add_enabled(!title.locked,egui::Button::new("Guardar título")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SetTitleText{id:title.id.clone(),text:text.clone(),template:template.clone()}]});}}}
+       }}}}
+      });
       ui.collapsing("Rotoscopia · aislar sujeto",|ui|{
        let at=self.frame as i64-item.timeline.start.ticks;let n=item.timeline.end_exclusive.ticks-item.timeline.start.ticks;
-       ui.small("1. Coloca el cursor en una imagen clara del sujeto. Hasta 120 cuadros por toma; divide tomas largas.");
-       if ui.add_enabled(!item.locked&&(0..n).contains(&at)&&n<=120,egui::Button::new("Marcar sujeto")).clicked(){roto_pick=Some((id.clone(),at as usize));}
+       ui.small("1. Coloca el cursor en una imagen clara del sujeto. Selecciona hasta 120 cuadros para el seguimiento.");
+       if ui.add_enabled(!item.locked&&(0..n).contains(&at),egui::Button::new("Marcar sujeto")).clicked(){self.roto_first=if n<=120{0}else{at as u64};self.roto_end=if n<=120{n as u64}else{at as u64+1};roto_pick=Some((id.clone(),at as usize));}
        if let Some((s,t))=&self.roto_seed{if s.item==*id&&s.revision==v.status.revision&&s.digest==v.status.document_sha256{
         ui.small("2. Pulsa puntos alrededor del sujeto; el contorno se cierra al calcular.");
         let size=t.size_vec2();let width=ui.available_width().min(460.);let(rect,response)=ui.allocate_exact_size(size*(width/size.x),egui::Sense::click());ui.painter().image(t.id(),rect,Rect::from_min_max(Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
@@ -388,18 +396,19 @@ impl Workspace {
         if self.roto_points.len()>=3{ui.painter().line_segment([pos(self.roto_points[0]),pos(*self.roto_points.last().unwrap())],Stroke::new(1.,IRIS));}
         let mut changed=false;if response.clicked()&&self.roto_points.len()<64{if let Some(p)=response.interact_pointer_pos(){let uv=(p-rect.min)/rect.size();self.roto_points.push([(uv.x.clamp(0.,1.)*1_000_000.).round()as u32,(uv.y.clamp(0.,1.)*1_000_000.).round()as u32]);changed=true;}}
         ui.horizontal(|ui|{if ui.button("Quitar punto").clicked(){self.roto_points.pop();changed=true;}if ui.button("Limpiar").clicked(){self.roto_points.clear();changed=true;}});
+        ui.label("Intervalo del efecto (cuadros del clip, fin exclusivo)");let anchor=s.frame as u64;ui.horizontal(|ui|{changed|=ui.add(egui::DragValue::new(&mut self.roto_first).range(anchor.saturating_sub(119)..=anchor).prefix("Desde ")).changed();changed|=ui.add(egui::DragValue::new(&mut self.roto_end).range(anchor+1..=(self.roto_first+120).min(n as u64)).prefix("Hasta ")).changed();});self.roto_end=self.roto_end.clamp(anchor+1,(self.roto_first+120).min(n as u64));
         changed|=ui.checkbox(&mut self.roto_soft,"Refinar bordes suaves").changed();
         if changed{self.roto_draft=None;self.roto_preview=None;self.roto_reviewed=false;}
         if ui.add_enabled(!item.locked&&self.roto_points.len()>=3,egui::Button::new("Seguir sujeto")).clicked(){roto_run=true;}
        }}
        if let Some(d)=&self.roto_draft{if d.item==*id&&d.revision==v.status.revision&&d.digest==v.status.document_sha256{
-        ui.small("3. Revisa la máscara de cada cuadro. Verde oscuro: zona eliminada.");
+        ui.small(format!("3. Revisa los cuadros {}–{}. Verde oscuro: zona eliminada.",d.range_start,d.range_start+d.count as u64-1));
         let changed=ui.add(egui::Slider::new(&mut self.roto_at,0..=d.count-1).text("Cuadro")).changed()|ui.checkbox(&mut self.roto_alpha,"Solo máscara").changed();
         if changed||self.roto_preview.is_none(){match d.overlay(self.roto_at,self.roto_alpha){Ok(rgb)=>self.roto_preview=Some(ctx.load_texture("roto-preview",egui::ColorImage::from_rgb([d.width,d.height],&rgb),Default::default())),Err(e)=>self.status=e.to_string()}}
         if let Some(t)=&self.roto_preview{let sz=t.size_vec2();ui.image((t.id(),sz*(ui.available_width().min(460.)/sz.x)));}
         ui.checkbox(&mut self.roto_reviewed,"Revisé el resultado");
-        if ui.add_enabled(!item.locked&&self.roto_reviewed,egui::Button::new("Aplicar máscara al clip")).clicked(){roto_apply=true;}
-        ui.separator();ui.label("Texto y gráficos");ui.small("Conserva el vídeo completo; usa la máscara solo en el título.");for title in v.document.sequence.tracks.iter().filter(|t|t.role==Role::Graphics).flat_map(|t|&t.items){if let Source::Composition(comp)=&title.source{if let Some(comp)=v.document.sequence.compositions.get(comp){if comp.owner==*id{ui.label(&comp.text);ui.horizontal_wrapped(|ui|{if ui.add_enabled(self.roto_reviewed&&!title.locked,egui::Button::new("Detrás del sujeto")).clicked(){title_matte=Some((title.id.clone(),false));}if ui.add_enabled(self.roto_reviewed&&!title.locked,egui::Button::new("Dentro del sujeto")).clicked(){title_matte=Some((title.id.clone(),true));}});if title.effects.iter().any(|e|e==&format!("graphic-matte:{}",title.id))&&ui.button("Quitar máscara del texto").clicked(){action=Some(Action::Edit{ops:vec![Edit::RemoveGraphicMatte{id:title.id.clone()}]});}}}}}
+        if ui.add_enabled(!item.locked&&self.roto_reviewed&&d.request.is_some(),egui::Button::new("Aplicar máscara al clip")).clicked(){roto_apply=true;}
+        ui.separator();ui.label("Texto y gráficos");ui.small("Conserva el vídeo completo; usa la máscara solo en el intervalo del título. Fuera del intervalo queda normal.");for title in v.document.sequence.tracks.iter().filter(|t|t.role==Role::Graphics).flat_map(|t|&t.items){if let Source::Composition(comp)=&title.source{if let Some(comp)=v.document.sequence.compositions.get(comp){if comp.owner==*id{ui.label(&comp.text);ui.horizontal_wrapped(|ui|{if ui.add_enabled(self.roto_reviewed&&!title.locked,egui::Button::new("Detrás del sujeto")).clicked(){title_matte=Some((title.id.clone(),false));}if ui.add_enabled(self.roto_reviewed&&!title.locked,egui::Button::new("Dentro del sujeto")).clicked(){title_matte=Some((title.id.clone(),true));}});if title.effects.iter().any(|e|e==&format!("graphic-matte:{}",title.id))&&ui.button("Quitar máscara del texto").clicked(){action=Some(Action::Edit{ops:vec![Edit::RemoveGraphicMatte{id:title.id.clone()}]});}}}}}
        }}
       });
       ui.collapsing("Seguimiento · revisar máscara",|ui|{
@@ -613,9 +622,9 @@ impl Workspace {
    else if let (Some((id,at)),Some(dir))=(roto_pick,self.opened.clone()){
     self.roto_draft=None;self.roto_preview=None;self.roto_reviewed=false;self.roto_seed=None;self.roto_points.clear();self.task(ctx,move|r|Ok(Done::RotoSeed(guided::pick(&dir,id,at,&r)?)));
    }
-   else if roto_run{if let (Some((s,_)),Some(dir))=(&self.roto_seed,self.opened.clone()){let seed=Seed{item:s.item.clone(),revision:s.revision,digest:s.digest.clone(),frame:s.frame,w:s.w,h:s.h,rgb:s.rgb.clone()};let points=self.roto_points.clone();let soft=self.roto_soft;self.roto_draft=None;self.roto_preview=None;self.roto_reviewed=false;self.task(ctx,move|r|Ok(Done::RotoDraft(studio::timeline_tracking::roto::draft(&dir,&seed,points,soft,&r)?)));}}
+   else if roto_run{if let (Some((s,_)),Some(dir))=(&self.roto_seed,self.opened.clone()){let seed=Seed{item:s.item.clone(),revision:s.revision,digest:s.digest.clone(),frame:s.frame,w:s.w,h:s.h,rgb:s.rgb.clone()};let points=self.roto_points.clone();let soft=self.roto_soft;let first=self.roto_first;let end=self.roto_end;self.roto_draft=None;self.roto_preview=None;self.roto_reviewed=false;self.task(ctx,move|r|Ok(Done::RotoDraft(studio::timeline_tracking::roto::draft_range(&dir,&seed,points,soft,first,end,&r)?)));}}
    else if let Some((title,inside))=title_matte{if let (Some(d),Some(dir),Some(v))=(&self.roto_draft,self.opened.clone(),&self.view){if self.roto_reviewed&&d.revision==v.status.revision&&d.digest==v.status.document_sha256&&self.selection.as_deref()==Some(d.item.as_str()){match d.title_request(&dir,&title,inside){Ok(q)=>self.task(ctx,move|r|{commands::preview(&dir,&q)?;r.check()?;commands::commit(&dir,q)?;Ok(Done::Edited(commands::view(&dir)?))}),Err(e)=>self.status=e.to_string()}}}}
-   else if roto_apply{if let (Some(d),Some(dir),Some(v))=(&self.roto_draft,self.opened.clone(),&self.view){if self.roto_reviewed&&d.revision==v.status.revision&&d.digest==v.status.document_sha256&&self.selection.as_deref()==Some(d.item.as_str()){let q=d.request.clone();self.task(ctx,move|r|{commands::preview(&dir,&q)?;r.check()?;commands::commit(&dir,q)?;Ok(Done::Edited(commands::view(&dir)?))});}}}
+   else if roto_apply{if let (Some(d),Some(dir),Some(v))=(&self.roto_draft,self.opened.clone(),&self.view){if self.roto_reviewed&&d.revision==v.status.revision&&d.digest==v.status.document_sha256&&self.selection.as_deref()==Some(d.item.as_str()){if let Some(q)=d.request.clone(){self.task(ctx,move|r|{commands::preview(&dir,&q)?;r.check()?;commands::commit(&dir,q)?;Ok(Done::Edited(commands::view(&dir)?))});}}}}
    else if let (Some((id,at)),Some(dir))=(pick_seed,self.opened.clone()){
     self.proposal=None;self.task(ctx,move|r|Ok(Done::Seed(guided::pick(&dir,id,at,&r)?)));
    }

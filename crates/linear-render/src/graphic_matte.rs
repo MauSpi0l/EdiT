@@ -7,7 +7,7 @@ pub struct GraphicMatte{pub layers:Vec<String>,pub start:u64,pub mask:TemporalMa
 pub fn valid(mattes:&[GraphicMatte],scene:&douno_motion_graphics::Scene)->bool{
  if mattes.len()>32||mattes.iter().map(|m|m.mask.frames.iter().map(|f|f.runs_hex.len()).sum::<usize>()).sum::<usize>()>768_000{return false}
  let mut used=BTreeSet::new();
- mattes.iter().all(|m|{if m.layers.is_empty()||!m.mask.valid()||m.source_size.iter().any(|&v|v==0||v>16384){return false}let Some(end)=m.start.checked_add(m.mask.frames.len()as u64)else{return false};let ids:BTreeSet<_>=m.layers.iter().map(String::as_str).collect();if ids.len()!=m.layers.len()||ids.iter().any(|&id|!used.insert(id)){return false}let indices:Vec<_>=scene.layers.iter().enumerate().filter_map(|(i,l)|ids.contains(l.id.as_str()).then_some((i,l))).collect();indices.len()==ids.len()&&indices.windows(2).all(|v|v[0].0+1==v[1].0)&&indices.iter().all(|(_,l)|l.start>=m.start&&l.end<=end)})
+ mattes.iter().all(|m|{if m.layers.is_empty()||!m.mask.valid()||m.source_size.iter().any(|&v|v==0||v>16384){return false}let Some(end)=m.start.checked_add(m.mask.frames.len()as u64)else{return false};let ids:BTreeSet<_>=m.layers.iter().map(String::as_str).collect();if ids.len()!=m.layers.len()||ids.iter().any(|&id|!used.insert(id)){return false}let indices:Vec<_>=scene.layers.iter().enumerate().filter_map(|(i,l)|ids.contains(l.id.as_str()).then_some((i,l))).collect();indices.len()==ids.len()&&indices.windows(2).all(|v|v[0].0+1==v[1].0)&&indices.iter().all(|(_,l)|l.start<end&&l.end>m.start)})
 }
 struct Active<'a>{m:&'a GraphicMatte,raster:&'a RasterMask,alpha:Vec<u16>}
 pub struct Prepared<'a>{scene:douno_motion_graphics::Prepared<'a>,groups:Vec<Active<'a>>,ids:BTreeMap<&'a str,usize>}

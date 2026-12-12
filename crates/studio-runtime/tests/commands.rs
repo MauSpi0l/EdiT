@@ -537,11 +537,23 @@ fn e17_journal_spatial_selected_frames(){
 #[test]#[ignore="requires FFmpeg and ffprobe"]
 fn e18_guided_roto_editor_transaction(){
  let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();
- f.request(0,"short-roto",Action::Edit{ops:vec![Edit::TrimVideo{id:RED.into(),start_frame:0,end_frame:1}]}).unwrap();
- let before=f.status();let seed=douno_studio::timeline_tracking::guided::pick(&f.journal(),RED.into(),0,&r).unwrap();
+ f.request(0,"unlock-roto",Action::Edit{ops:vec![Edit::SetLocked{id:BLUE.into(),locked:false}]}).unwrap();
+ f.request(1,"short-roto",Action::Edit{ops:vec![Edit::TrimVideo{id:BLUE.into(),start_frame:150,end_frame:151}]}).unwrap();
+ let before=f.status();let seed=douno_studio::timeline_tracking::guided::pick(&f.journal(),BLUE.into(),0,&r).unwrap();
  let d=douno_studio::timeline_tracking::roto::draft(&f.journal(),&seed,vec![[200000,200000],[800000,200000],[800000,800000],[200000,800000]],false,&r).unwrap();
  assert_eq!(d.count,1);assert_eq!(f.status().document_sha256,before.document_sha256);assert_eq!(d.overlay(0,true).unwrap().len(),d.width*d.height*3);
- let base=f.0.join("roto-base.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&base,&r).unwrap();commands::commit(&f.journal(),d.request).unwrap();
- let after=f.0.join("roto-after.ppm");douno_studio::sequence::proof(&f.journal(),0,160,&after,&r).unwrap();assert_ne!(fs::read(&base).unwrap(),fs::read(&after).unwrap());
- f.request(2,"undo-e18",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+ let base=f.0.join("roto-base.ppm");douno_studio::sequence::proof(&f.journal(),150,160,&base,&r).unwrap();commands::commit(&f.journal(),d.request.unwrap()).unwrap();
+ let after=f.0.join("roto-after.ppm");douno_studio::sequence::proof(&f.journal(),150,160,&after,&r).unwrap();assert_ne!(fs::read(&base).unwrap(),fs::read(&after).unwrap());
+ f.request(3,"undo-e18",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
+}
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e18_title_matte_range_and_undo(){
+ let f=Fixture::new_mode(true);let r=douno_studio::Runner::default();let title=format!("g:{}",&RED[2..]);let before=f.status();
+ let seed=douno_studio::timeline_tracking::guided::pick(&f.journal(),RED.into(),20,&r).unwrap();
+ let d=douno_studio::timeline_tracking::roto::draft_range(&f.journal(),&seed,vec![[10000,10000],[990000,10000],[990000,990000],[10000,990000]],false,20,21,&r).unwrap();assert!(d.request.is_none());assert_eq!(d.count,1);assert_eq!(f.status().revision,0);
+ let base=f.0.join("title-base.ppm");let base2=f.0.join("title-base2.ppm");douno_studio::sequence::proof(&f.journal(),20,160,&base,&r).unwrap();douno_studio::sequence::proof(&f.journal(),21,160,&base2,&r).unwrap();
+ let q=d.title_request(&f.journal(),&title,false).unwrap();commands::commit(&f.journal(),q).unwrap();let after=f.0.join("title-after.ppm");let after2=f.0.join("title-after2.ppm");douno_studio::sequence::proof(&f.journal(),20,160,&after,&r).unwrap();douno_studio::sequence::proof(&f.journal(),21,160,&after2,&r).unwrap();assert_ne!(fs::read(&base).unwrap(),fs::read(&after).unwrap());assert_eq!(fs::read(&base2).unwrap(),fs::read(&after2).unwrap());
+ let v=commands::view(&f.journal()).unwrap();assert!(item(&v.document,RED).effects.is_empty());assert_eq!(item(&v.document,&title).effects.len(),1);assert!(d.title_request(&f.journal(),&title,false).is_err());
+ f.request(1,"title-edit",Action::Edit{ops:vec![Edit::SetTitleText{id:title.clone(),text:"NUEVO TITULO".into(),template:"center".into()}]}).unwrap();assert_eq!(item(&commands::view(&f.journal()).unwrap().document,&title).effects.len(),1);
+ f.request(2,"undo-text",Action::Undo).unwrap();f.request(3,"undo-matte",Action::Undo).unwrap();assert_eq!(f.status().document_sha256,before.document_sha256);
 }
