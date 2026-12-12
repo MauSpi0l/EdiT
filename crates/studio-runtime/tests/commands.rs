@@ -651,3 +651,19 @@ fn e233_resident_graphics_parity(){
  // A media modification cannot silently reuse the lease.
  fs::write(f.0.join("red.mp4"),b"changed media").unwrap();monitor.request_graphic_draft(f.journal(),rev.revision,rev.document_sha256,30,id,style).unwrap();let deadline=Instant::now()+Duration::from_secs(90);loop{if let Some(v)=monitor.take(){assert!(v.is_err());break}assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e233r_effects_tile_parity(){
+ use douno_studio::{preview::{Session,Mode,Frame},typography::kinetic as kt};
+ use std::time::{Instant,Duration};
+ fn ready(s:&Session)->Frame{let deadline=Instant::now()+Duration::from_secs(90);loop{if let Some(v)=s.take(){return v.unwrap()}assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}}
+ let f=Fixture::new_mode(true);let id="g:e233r:effects".to_string();let hash=kt::journal_font_digest(&f.journal()).unwrap();
+ f.request(0,"create-effects",Action::Edit{ops:vec![Edit::CreateTitle{id:id.clone(),owner:RED.into(),text:"O".into(),start_frame:10,frames:60,font_sha256:hash.clone()}]}).unwrap();
+ let rev=f.status();let monitor=Session::new();monitor.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);let base=ready(&monitor);
+ let mut style=kt::Style::default();style.font_sha256=Some(hash);style.size=180;style.position=[-240,0];let mut appearances=kt::Appearance::default();appearances.stroke=5;appearances.shadow=300;appearances.arc=20;style.appearance=Some(appearances.clone());let mut cases=vec![style.clone()];
+ style.position=[300,0];style.put_position_key(0,[-300,0],true);style.put_position_key(40,[300,80],false);let mut animator=kt::Animator::default();animator.rotation=10000;animator.duration=40;style.animators.push(animator);cases.push(style.clone());
+ appearances.fill=kt::Fill::Video;appearances.reveal=kt::Reveal::Left;appearances.reveal_frames=40;style.appearance=Some(appearances);cases.push(style.clone());
+ style.appearance=None;style.animators.clear();style.position_keys.clear();style.spatial=Some(douno_linear_render::spatial_title::Config::default());cases.push(style.clone());style.spatial.as_mut().unwrap().yaw=[-30,35];style.spatial.as_mut().unwrap().depth=70;cases.push(style.clone());
+ for (i,style) in cases.into_iter().enumerate(){monitor.request_graphic_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();let warm=ready(&monitor);let cold=Session::new();cold.request_graphic_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,id.clone(),style.clone()).unwrap();let reference=ready(&cold);assert_eq!(warm.rgb,reference.rgb,"effect variant {i}");assert_eq!(warm.decoder_opens,base.decoder_opens);let stats=warm.graphics_stats.unwrap();println!("E233R_EFFECT_RECEIPT {}",serde_json::json!({"case":i,"warm_ms":warm.queue_to_ready_ms,"cold_ms":reference.queue_to_ready_ms,"stats":stats}));}
+ monitor.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);assert_eq!(ready(&monitor).rgb,base.rgb);assert_eq!(f.status().document_sha256,rev.document_sha256);
+}
