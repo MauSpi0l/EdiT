@@ -22,7 +22,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.85.0 --profile minimal
       - if: runner.os == 'Linux'
-        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+        run: command -v ffmpeg || (sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update && sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- install -y ffmpeg)
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
