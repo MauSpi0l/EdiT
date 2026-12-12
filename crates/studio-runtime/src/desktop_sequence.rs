@@ -12,6 +12,7 @@ mod nodes;
 const IRIS:Color32=Color32::from_rgb(166,160,244);
 use studio::timeline_tracking::guided::{self,Seed};
 use studio::typography::kinetic as kt;
+use crate::{desktop_components as components, desktop_shell as shell};
 enum Done { Batch(View,usize),Peaks(i64,Vec<f32>),Heard,Reflow(View,Vec<studio::studio_tools::Cue>), Review(studio::rhythm::Review), Depth((usize,usize,Vec<Option<f64>>)), Copies(studio::studio_tools::Layers), Comparison(String), Kinetic(String,kt::Style,Vec<kt::AxisInfo>), RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
 #[derive(Clone,Copy)]
 enum MixAction { Measure, Listen(bool), Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
@@ -326,13 +327,14 @@ impl Workspace {
    });
    if busy&&ui.button("Cancelar tarea").clicked(){self.runner.cancel.store(true,Ordering::Relaxed);}
   }));
+  let jump=shell::navigation(ctx,!busy&&self.drag.is_none()&&self.graphic_gesture.is_none(),self.view.is_some());
   egui::TopBottomPanel::bottom("v2-status").show(ctx,|ui|{
    ui.label(&self.status);
    ui.label("Vista previa sin audio · usa Escuchar para revisar la mezcla. Esta vista trabaja en SDR.");
   });
-  egui::SidePanel::left("v2-project").default_width(255.).resizable(true).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{
+  shell::left_panel(ctx).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{
    ui.add_enabled_ui(!busy,|ui|{
-    ui.heading("Proyecto");
+    shell::jump(ui,jump,shell::Destination::Library);components::heading(ui,"Proyecto");
     ui.small("Arrastra aquí un proyecto o una carpeta de montaje.");
     let files=ctx.input(|i|i.raw.dropped_files.iter().filter_map(|f|f.path.clone()).collect::<Vec<_>>());
     if self.view.is_some()&&!files.is_empty()&&files.iter().all(|p|p.is_file()&&!matches!(p.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase().as_str(),"json"|"srt"|"otio")){
@@ -354,7 +356,7 @@ impl Workspace {
     }
     let folder=PathBuf::from(&self.journal);
     ui.label(folder.file_stem().unwrap_or_default().to_string_lossy());
-    if ui.add_enabled(folder.is_dir(),egui::Button::new("Abrir montaje")).clicked(){self.open(ctx,false);}
+    if components::action(ui,folder.is_dir(),"Abrir montaje",true).clicked(){self.open(ctx,false);}
     if ui.add_enabled(PathBuf::from(&self.source).is_file(),egui::Button::new("Crear copia para editar")).clicked(){
      let t=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
      let p=PathBuf::from(&self.source);
@@ -405,13 +407,13 @@ impl Workspace {
        }
       }
      });
-     ui.separator();ui.heading("Entrega");ui.text_edit_singleline(&mut self.output);
-     if ui.button("Exportar video").clicked(){render=true;}
+     ui.separator();shell::jump(ui,jump,shell::Destination::Delivery);components::heading(ui,"Entrega");ui.text_edit_singleline(&mut self.output);
+     if components::action(ui,true,"Exportar video",true).clicked(){render=true;}
     }
    });
   });});
-  egui::SidePanel::right("v2-inspector").default_width(245.).resizable(true).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{
-   ui.heading("Inspector");
+  shell::right_panel(ctx).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{
+   shell::jump(ui,jump,shell::Destination::Inspector);components::heading(ui,"Inspector");
    if let (Some(v),Some(id))=(&self.view,&self.selection){
     if let Some(item)=v.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|&i.id==id){
      ui.small(id);ui.label(format!("Origen: {}–{} muestras",item.source_range.start.ticks,item.source_range.end_exclusive.ticks));
@@ -642,12 +644,12 @@ impl Workspace {
      });
     }
    }else{ui.label("Selecciona un clip de video.");}
-   ui.separator();mix_action=self.mixer(ui,busy);
+   ui.separator();shell::jump(ui,jump,shell::Destination::Audio);mix_action=self.mixer(ui,busy);
    ui.separator();ui.label("Mover: arrastra un clip a otra pista o posición. Recortar: usa inicio/fin. Los cambios son transacciones y se rechazan si se solapan o rompen un grupo.");
   });});
   egui::CentralPanel::default().show(ctx,|ui|{
    ui.horizontal(|ui|{
-    ui.heading("Monitor de secuencia");if let Some(shown)=self.shown{if shown!=self.frame{ui.small(format!("Mostrando {shown}; solicitado {}",self.frame));}}
+    components::heading(ui,"Monitor de secuencia");if let Some(shown)=self.shown{if shown!=self.frame{ui.small(format!("Mostrando {shown}; solicitado {}",self.frame));}}
     ui.add_enabled_ui(!busy,|ui|{
      let before=self.mode;
      ui.selectable_value(&mut self.mode,preview::Mode::Fast,"Rápido");
@@ -660,7 +662,7 @@ impl Workspace {
    if let Some(v)=&self.view{ui.horizontal_wrapped(|ui|{ui.label("Gráficos en cursor:");for title in v.document.sequence.tracks.iter().filter(|t|t.role==Role::Graphics).flat_map(|t|&t.items){if !title.locked&&title.timeline.start.ticks<=self.frame as i64&&(self.frame as i64)<title.timeline.end_exclusive.ticks{if let Source::Composition(comp)=&title.source{if let Some(c)=v.document.sequence.compositions.get(comp){if ui.add_enabled(!busy,egui::Button::new(c.text.as_str())).clicked(){picked=Some(c.owner.clone());kinetic_pick=Some(title.id.clone());}}}}}});}
    ui.horizontal_wrapped(|ui|{for (tool,name) in [(GraphicTool::Move,"Mover"),(GraphicTool::Scale,"Escalar"),(GraphicTool::Rotate,"Girar"),(GraphicTool::Tilt,"Inclinar 3D"),(GraphicTool::Depth,"Profundidad 3D")]{ui.add_enabled_ui(!busy&&self.graphic_gesture.is_none(),|ui|{ui.selectable_value(&mut self.graphic_tool,tool,name);});}ui.small("Alt+clic: recorrer capas · Shift: restricción/ajuste");});
    if preview::AsyncNativeGraphic::available(){let mut enabled=self.native_graphic.is_some();if ui.add_enabled(!busy&&self.graphic_gesture.is_none(),egui::Checkbox::new(&mut enabled,"Salida HDR nativa durante gesto (experimental)")).changed(){if enabled{self.native_graphic=Some(preview::AsyncNativeGraphic::new());self.hdr_status="HDR: habilitado para el próximo gesto".into();}else{self.native_graphic=None;self.hdr_status.clear();}}if !self.hdr_status.is_empty(){ui.small(&self.hdr_status);}}
-   let w=ui.available_width().max(80.);let h=(ui.available_height()*0.42).clamp(100.,300.);
+   let w=ui.available_width().max(80.);let h=shell::monitor_height(ui.available_height());
    let(rect,_)=ui.allocate_exact_size(Vec2::new(w,h),egui::Sense::hover());
    ui.painter().rect_filled(rect,4.,Color32::from_rgb(9,10,13));
    if let (Some(cut),Some(dir),Some(view))=(self.drag.as_ref().filter(|d|d.edge!=0).map(|d|d.candidate),&self.opened,&self.view){
@@ -735,7 +737,7 @@ impl Workspace {
      let cuts=studio::editorial::cut_all(&v.document,at,v.status.revision);
      let shortcut=self.graphic_gesture.is_none()&&!ctx.wants_keyboard_input()&&ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL|egui::Modifiers::SHIFT,self.panel.cut_key()));
      let enabled=!busy&&!cuts.is_empty()&&cuts.len()<=64&&self.drag.is_none();
-     let button=ui.add_enabled(enabled,egui::Button::new(format!("Cortar {} pistas de video",cuts.len())))
+     let button=components::action(ui,enabled,format!("Cortar {} pistas de video",cuts.len()),true)
          .on_hover_text("Ver Atajos · Incluye el diálogo vinculado. Un bloqueo cancela todo.");
      if enabled&&(shortcut||button.clicked()){action=Some(Action::Edit{ops:cuts});}
      let edges=seq.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items)
@@ -753,7 +755,7 @@ impl Workspace {
     });
     ui.horizontal(|ui|{
      if ui.add_enabled(!busy,egui::Slider::new(&mut self.frame,0..=max).text("Cuadro")).changed(){seek=true;}
-     ui.label(format!("{:.2}s",self.frame as f64/fps));
+     components::time_readout(ui,format!("{:.2}s",self.frame as f64/fps));
      ui.add(egui::Slider::new(&mut self.zoom,0.05..=12.).logarithmic(true).text("Zoom"));
      ui.checkbox(&mut self.snap,"Imán");
     });
@@ -792,7 +794,8 @@ impl Workspace {
        let r=Rect::from_min_max(egui::pos2(x0+a as f32*scale,y+3.),egui::pos2((x0+b as f32*scale-1.).max(x0+a as f32*scale+1.),y+rh-5.));
        if !r.intersects(clip){continue}
        let col=if self.selection.as_ref()==Some(&i.id){crate::desktop_ui::accent()}else{match t.role{Role::Video=>Color32::from_rgb(90,101,144),Role::Graphics=>Color32::from_rgb(135,102,159),Role::Dialogue=>Color32::from_rgb(75,131,115),Role::Music=>Color32::from_rgb(89,115,96)}};
-       painter.rect_filled(r,3.,col);
+       let role_color=match t.role{Role::Video=>crate::desktop_ui::tokens::VIDEO,Role::Graphics=>crate::desktop_ui::tokens::GRAPHICS,Role::Dialogue=>crate::desktop_ui::tokens::DIALOGUE,Role::Music=>crate::desktop_ui::tokens::AMBIENCE};
+       components::paint_clip(painter,r,self.selection.as_ref()==Some(&i.id),col,role_color);
        let text=match &i.source{Source::Composition(id)=>seq.compositions.get(id).map(|c|c.text.clone()).unwrap_or_else(||i.id.clone()),Source::Media(id)|Source::Loop(id)=>seq.assets.get(id).and_then(|a|std::path::Path::new(&a.path).file_name()).map(|x|x.to_string_lossy().into_owned()).unwrap_or_else(||i.id.clone())};
        if r.width()>24.{painter.with_clip_rect(r.intersect(clip)).text(r.left_center()+Vec2::new(5.,0.),egui::Align2::LEFT_CENTER,format!("{}{}",if i.locked{"🔒 "}else{""},text),egui::FontId::proportional(11.),Color32::WHITE);}
        if t.role==Role::Video&&!busy{
@@ -834,7 +837,7 @@ impl Workspace {
        }}
       }
      }
-     let x=x0+self.frame as f32*scale;painter.line_segment([egui::pos2(x,canvas.top()),egui::pos2(x,canvas.bottom())],Stroke::new(1.5,Color32::from_rgb(227,185,117)));
+     let x=x0+self.frame as f32*scale;painter.line_segment([egui::pos2(x,canvas.top()),egui::pos2(x,canvas.bottom())],Stroke::new(1.5,components::playhead()));
     });
    }
   });
