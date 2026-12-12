@@ -31,10 +31,11 @@ pub fn layout_styled(bytes:&[u8],text:&str,features:&[Feature],style:&super::kin
  if glyphs.is_empty()||pen<=0||pen>i64::from(metrics.units_per_em())*320{return Err(err("Invalid shaped title extent"))}
  Ok(Layout{units_per_em:metrics.units_per_em(),advance:pen,glyphs})
 }
-pub fn inspect(path:&Path,text:&str,features:&[Feature])->Result<Value>{
+pub fn inspect(path:&Path,text:&str,features:&[Feature])->Result<Value>{inspect_styled(path,text,features,&super::kinetic::Style::default())}
+pub fn inspect_styled(path:&Path,text:&str,features:&[Feature],style:&super::kinetic::Style)->Result<Value>{
  if fs::metadata(path)?.len()>32*MIB{return Err(err("Font exceeds 32 MiB"))}
- let bytes=fs::read(path)?;let l=layout(&bytes,text,features)?;
- Ok(json!({"engine":"rustybuzz-0.20.1","font_sha256":format!("{:x}",Sha256::digest(&bytes)),"text":text,"layout":l,"scope":"single-line horizontal OpenType shaping, one font, script and bidi runs, UTF-8 byte clusters"}))
+ let bytes=fs::read(path)?;let l=layout_styled(&bytes,text,features,style)?;
+ Ok(json!({"engine":"rustybuzz-0.20.1","font_sha256":format!("{:x}",Sha256::digest(&bytes)),"text":text,"layout":l,"axes":super::kinetic::axes(&bytes)?,"selected_axes":style.axes,"scope":"single-line horizontal OpenType shaping, one font, script and bidi runs, UTF-8 byte clusters"}))
 }
 #[cfg(test)]mod tests{use super::*;
  fn font_bytes()->Vec<u8>{let p=if cfg!(windows){PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_|"C:/Windows".into())).join("Fonts/segoeui.ttf")}else{PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")};fs::read(p).expect("CI must provide test font")}

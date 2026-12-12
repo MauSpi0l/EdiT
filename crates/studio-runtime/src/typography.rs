@@ -4,7 +4,7 @@ use douno_motion_graphics::{Key,Layer,Paint,Scalar,Shape,Scene};
 use ttf_parser::{Face,OutlineBuilder,GlyphId};
 mod shaping;
 pub mod kinetic;
-pub use shaping::inspect;
+pub use shaping::{inspect,inspect_styled};
 #[derive(Default)]struct Outline{paths:Vec<Vec<[f32;2]>>,current:Vec<[f32;2]>,last:[f32;2],count:usize,overflow:bool,tolerance:f32}
 impl Outline{fn push(&mut self,p:[f32;2]){self.last=p;if self.count>=4096{self.overflow=true;return}self.count+=1;self.current.push(p)}fn finish(&mut self){if self.current.len()>=3{if self.paths.len()>=64{self.overflow=true;self.current.clear();}else{self.paths.push(std::mem::take(&mut self.current));}}else{self.current.clear();}}}
 impl Outline{
@@ -20,6 +20,7 @@ impl OutlineBuilder for Outline{
  fn curve_to(&mut self,x1:f32,y1:f32,x2:f32,y2:f32,x:f32,y:f32){self.cubic(self.last,[x1,y1],[x2,y2],[x,y],0);}
  fn close(&mut self){self.finish();}
 }
+fn compact(keys:Vec<Key>)->Scalar{if keys.iter().all(|k|k.value==keys[0].value){return Scalar::Constant(keys[0].value)}let mut out=Vec::with_capacity(keys.len());for i in 0..keys.len(){if i==0||i+1==keys.len()||keys[i-1].value!=keys[i].value||keys[i+1].value!=keys[i].value{out.push(keys[i]);}}Scalar::Animated(out)}
 fn anim(keys:&[(u64,f32)])->Scalar{Scalar::Animated(keys.iter().map(|&(frame,value)|Key{frame,value,bezier:[0.25,0.1,0.25,1.]}).collect())}
 pub fn append(p:&Project,s:&Shot,w:u32,h:u32,scene:&mut Scene)->Result<()> {append_styled(p,s,w,h,scene,None)}
 pub fn append_styled(p:&Project,s:&Shot,w:u32,h:u32,scene:&mut Scene,style:Option<&kinetic::Style>)->Result<()> {
@@ -35,7 +36,7 @@ pub fn append_styled(p:&Project,s:&Shot,w:u32,h:u32,scene:&mut Scene,style:Optio
  let boxes:Vec<_>=glyphs.iter().map(|(cluster,_,b,_)|kinetic::GlyphBox{cluster:*cluster,bounds:[left+(b[0]-x0)*scale,top+(y1-b[3])*scale,left+(b[2]-x0)*scale,top+(y1-b[1])*scale]}).collect();let plan=kinetic::Plan::new(&s.title,&boxes,cfg);
  let paint=if style.is_some(){cfg.rgb.map(|v|douno_linear_render::compositor::decode_srgb(f32::from(v)/255.))}else{[0.94;3]};
  for (i,(_,offset,b,paths)) in glyphs.into_iter().enumerate(){let gw=b[2]-b[0];let gh=b[3]-b[1];let cx=(b[0]+b[2])/2.;let cy=(b[1]+b[3])/2.;let contours=paths.into_iter().map(|path|path.into_iter().map(|v|[((v[0]+offset[0]-cx)/gw).clamp(-0.5,0.5),((cy-v[1]-offset[1])/gh).clamp(-0.5,0.5)]).collect()).collect();let center=[left+(cx-x0)*scale,top+(y1-cy)*scale];
- let (xv,yv,ww,hh,rr,aa)=if style.is_some(){let base=opacity(overall);let mut vals:[Vec<Key>;6]=std::array::from_fn(|_|vec![]);for frame in 0..=end{let t=plan.evaluate(cfg,i,center,frame);for(j,v)in [t.center[0],t.center[1],(gw*scale*t.scale).max(0.001),(gh*scale*t.scale).max(0.001),t.angle,base.at(frame as f64)*t.opacity].into_iter().enumerate(){vals[j].push(Key{frame,value:v,bezier:[0.,0.,1.,1.]});}}let [a,b,c,d,e,f]=vals.map(Scalar::Animated);(a,b,c,d,e,f)}else{(x(center[0]),y(center[1]),Scalar::Constant((gw*scale).max(0.001)),Scalar::Constant((gh*scale).max(0.001)),Scalar::Constant(0.),opacity(1.))};
+ let (xv,yv,ww,hh,rr,aa)=if style.is_some(){let base=opacity(overall);let mut vals:[Vec<Key>;6]=std::array::from_fn(|_|vec![]);for frame in 0..=end{let t=plan.evaluate(cfg,i,center,frame);for(j,v)in [t.center[0],t.center[1],(gw*scale*t.scale).max(0.001),(gh*scale*t.scale).max(0.001),t.angle,base.at(frame as f64)*t.opacity].into_iter().enumerate(){vals[j].push(Key{frame,value:v,bezier:[0.,0.,1.,1.]});}}let [a,b,c,d,e,f]=vals.map(compact);(a,b,c,d,e,f)}else{(x(center[0]),y(center[1]),Scalar::Constant((gw*scale).max(0.001)),Scalar::Constant((gh*scale).max(0.001)),Scalar::Constant(0.),opacity(1.))};
  layers.push(Layer{id:format!("{prefix}-{i}"),start:0,end,shape:Shape::WindingPath{contours},paint:Paint::Solid{rgb:paint},x:xv,y:yv,width:ww,height:hh,rotation:rr,opacity:aa});}
  let mut next=scene.clone();next.layers.extend(layers);next.validate().map_err(err)?;*scene=next;Ok(())
 }
