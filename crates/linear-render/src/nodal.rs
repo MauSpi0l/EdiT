@@ -22,6 +22,7 @@ impl<'de> Deserialize<'de> for Node{
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]#[serde(tag="op",rename_all="snake_case",deny_unknown_fields)]
 pub enum Op{
+ FrameSwitch{base:String,spatial:String,ranges:Vec<[u64;2]>},Mesh3d{mesh:Box<mesh3d::Mesh>},
  Source{source:String},Solid{rgb:[f32;3],alpha:f32},
  Grade{input:String,program:Box<SceneProgram>},
  Shape{mask:Mask,#[serde(default)]centers:Vec<MaskKey>},
@@ -34,12 +35,15 @@ pub enum Op{
 impl Op{
  fn kind(&self)->Kind{match self{Self::Shape{..}|Self::Alpha{..}|Self::Invert{..}=>Kind::Mask,_=>Kind::Image}}
  fn deps(&self)->Vec<(&str,Kind)>{use Kind::*;match self{
- Self::Source{..}|Self::Solid{..}|Self::Shape{..}=>vec![],
+ Self::Source{..}|Self::Solid{..}|Self::Shape{..}|Self::Mesh3d{..}=>vec![],
+ Self::FrameSwitch{base,spatial,..}=>vec![(base,Image),(spatial,Image)],
  Self::Grade{input,..}|Self::Alpha{input}|Self::Translate{input,..}=>vec![(input,Image)],
  Self::Invert{input}=>vec![(input,Mask)],Self::ApplyMask{image,mask}=>vec![(image,Image),(mask,Mask)],
  Self::Merge{background,foreground,mask,..}=>vec![(background.as_str(),Image),(foreground.as_str(),Image)].into_iter().chain(mask.iter().map(|m|(m.as_str(),Mask))).collect(),
  Self::Mix{a,b,mask,..}=>vec![(a.as_str(),Image),(b.as_str(),Image)].into_iter().chain(mask.iter().map(|m|(m.as_str(),Mask))).collect()}}
+ fn active(&self,frame:u64)->Vec<(&str,Kind)>{match self{Self::FrameSwitch{base,spatial,ranges}=>vec![(if ranges.iter().any(|r|r[0]<=frame&&frame<r[1]){spatial}else{base},Kind::Image)],_=>self.deps()}}
  fn validate(&self,domain:Domain,frame:u64)->Result<()>{let valid=match self{
+ Self::FrameSwitch{ranges,..}=>ranges.len()<=4096&&ranges.iter().all(|r|r[0]<r[1])&&ranges.windows(2).all(|r|r[0][1]<=r[1][0]),Self::Mesh3d{mesh}=>mesh.valid()&&(mesh.texture.is_none()||matches!(domain,Domain::Linear709)),
  Self::Source{source}=>identifier(source),Self::Solid{rgb,alpha}=>rgb.iter().all(|v|v.is_finite()&&v.abs()<=65504.)&&(0.0..=1.).contains(alpha),
  Self::Grade{program,..}=>{if program.detail.is_some()||!program.camera_sources.is_empty()||!program.raw_sources.is_empty(){return Err("nodal grade only accepts pointwise scene program; source interpretation/spatial detail separate".into())}program.prepare_gamut(frame,domain.gamut())?;true},
  Self::Shape{mask,centers}=>mask.validate()&&tracking::valid(centers),
@@ -56,6 +60,7 @@ fn visit(id:&str,nodes:&BTreeMap<&str,&Node>,marks:&mut BTreeMap<String,u8>,out:
  match marks.get(id).copied(){Some(1)=>return Err(format!("cycle at {id}").into()),Some(2)=>return Ok(()),_=>{}}
  let n=nodes.get(id).ok_or("missing node")?;marks.insert(id.to_owned(),1);for (dep,_) in n.op.deps(){visit(dep,nodes,marks,out)?;}marks.insert(id.to_owned(),2);out.push(id.to_owned());Ok(())
 }
+fn visit_active(id:&str,nodes:&BTreeMap<&str,&Node>,seen:&mut BTreeSet<String>,out:&mut Vec<String>,frame:u64)->Result<()>{if !seen.insert(id.to_owned()){return Ok(())}let n=nodes.get(id).ok_or("missing active node")?;for(d,_)in n.op.active(frame){visit_active(d,nodes,seen,out,frame)?;}out.push(id.to_owned());Ok(())}
 impl Graph{
  pub fn connections(&self)->Vec<(String,String)>{self.nodes.iter().flat_map(|n|n.op.deps().into_iter().map(move |(id,_)|(id.to_owned(),n.id.clone()))).collect()}
  fn nodes(&self)->BTreeMap<&str,&Node>{self.nodes.iter().map(|n|(n.id.as_str(),n)).collect()}
@@ -66,12 +71,12 @@ impl Graph{
   for n in &self.nodes{n.op.validate(self.domain,frame)?;for (id,kind) in n.op.deps(){if nodes.get(id).is_none_or(|d|d.op.kind()!=kind){return Err(format!("missing or wrong port type at {} <- {id}",n.id).into())}}}
   // Validate even unreachable cycles, then compute only output-reachable order.
   let mut marks=BTreeMap::new();let mut all=vec![];for id in nodes.keys(){visit(id,&nodes,&mut marks,&mut all)?;}
-  let mut order=vec![];visit(&self.output,&nodes,&mut BTreeMap::new(),&mut order)?;
+  let mut order=vec![];visit_active(&self.output,&nodes,&mut BTreeSet::new(),&mut order,frame)?;
   let count=(self.width*self.height)as u64;
   let bytes=|id:&str|count*if nodes[id].op.kind()==Kind::Image{16}else{4};
   let mut uses:BTreeMap<String,usize>=order.iter().map(|id|(id.clone(),0)).collect();
-  let mut sources=BTreeSet::new();for id in &order{let n=nodes[id.as_str()];if let Op::Source{source}=&n.op{sources.insert(source.clone());}for(d,_)in n.op.deps(){*uses.get_mut(d).unwrap()+=1;}}
-  let mut live=0u64;let mut peak=0;for id in &order{live+=bytes(id);peak=peak.max(live);for (d,_)in nodes[id.as_str()].op.deps(){let u=uses.get_mut(d).unwrap();*u-=1;if *u==0{live-=bytes(d);}}}
+  let mut sources=BTreeSet::new();for id in &order{let n=nodes[id.as_str()];if let Op::Source{source}=&n.op{sources.insert(source.clone());}for(d,_)in n.op.active(frame){*uses.get_mut(d).unwrap()+=1;}}
+  let mut live=0u64;let mut peak=0;for id in &order{live+=bytes(id);let scratch=if matches!(&nodes[id.as_str()].op,Op::Mesh3d{..}){count*8}else{0};peak=peak.max(live+scratch);for (d,_)in nodes[id.as_str()].op.active(frame){let u=uses.get_mut(d).unwrap();*u-=1;if *u==0{live-=bytes(d);}}}
   let ext=count*16*sources.len()as u64;let total=ext+peak;if total>budget{return Err(format!("nodal pixel budget {total} exceeds {budget}").into())}
   Ok(Plan{pruned_nodes:self.nodes.len()-order.len(),order,source_ids:sources.into_iter().collect(),peak_working_bytes:peak,external_source_bytes:ext,total_pixel_bytes:total})
  }
@@ -90,11 +95,13 @@ fn sample(x:&[Pixel],w:usize,h:usize,u:f32,v:f32)->Pixel{
 pub fn render(g:&Graph,frame:u64,sources:&BTreeMap<String,Vec<Pixel>>,budget:u64,cancel:&dyn Fn()->bool)->Result<(Vec<Pixel>,Plan)>{
  let plan=g.plan(frame,budget)?;let nodes=g.nodes();let n=g.width*g.height;
  if sources.len()!=plan.source_ids.len()||plan.source_ids.iter().any(|id|sources.get(id).is_none_or(|x|x.len()!=n||x.iter().any(|&p|!pixel_valid(p)))){return Err("source set/extent/pixel contract mismatch".into())}
- let mut live=BTreeMap::new();let mut uses:BTreeMap<String,usize>=plan.order.iter().map(|id|(id.clone(),0)).collect();for id in &plan.order{for(d,_)in nodes[id.as_str()].op.deps(){*uses.get_mut(d).unwrap()+=1;}}
+ let mut live=BTreeMap::new();let mut uses:BTreeMap<String,usize>=plan.order.iter().map(|id|(id.clone(),0)).collect();for id in &plan.order{for(d,_)in nodes[id.as_str()].op.active(frame){*uses.get_mut(d).unwrap()+=1;}}
  let uv=|i:usize|((i%g.width)as f32/g.width as f32+0.5/g.width as f32,(i/g.width)as f32/g.height as f32+0.5/g.height as f32);
  for id in &plan.order{
   let op=&nodes[id.as_str()].op;
   let value=match op{
+   Op::FrameSwitch{..}=>{let d=op.active(frame)[0].0;Value::Image(image(&live,d)?.to_vec())},
+   Op::Mesh3d{mesh}=>Value::Image(mesh.render(frame,g.width,g.height,incremental::Rect{x:0,y:0,w:g.width,h:g.height},cancel)?.0),
    Op::Source{source}=>Value::Image(build(n,cancel,|i|Ok(sources[source][i]))?),
    Op::Solid{rgb,alpha}=>Value::Image(build(n,cancel,|_|Ok(Pixel::from_straight(*rgb,*alpha)))?),
    Op::Grade{input,program}=>{let x=image(&live,input)?;let p=program.prepare_gamut(frame,g.domain.gamut())?;Value::Image(build(n,cancel,|i|{let q=x[i];if q.a==0.{return Ok(q)}let(u,v)=uv(i);let a=ScenePixel::new(q.straight(),q.a,g.domain.gamut())?;let b=p.apply(a,u,v)?;Ok(if a==b{q}else{Pixel::from_straight(b.rgb(),b.alpha())})})?)},
@@ -107,7 +114,7 @@ pub fn render(g:&Graph,frame:u64,sources:&BTreeMap<String,Vec<Pixel>>,budget:u64
    Op::Translate{input,offset,x_keys,y_keys}=>{let x=image(&live,input)?;let dx=animated(x_keys,frame,offset[0]);let dy=animated(y_keys,frame,offset[1]);Value::Image(build(n,cancel,|i|{if dx==0.&&dy==0.{return Ok(x[i])}let(u,v)=uv(i);Ok(sample(x,g.width,g.height,u-dx,v-dy))})?)}
   };
   if matches!(&value,Value::Image(x) if x.iter().any(|&p|!pixel_valid(p)))||matches!(&value,Value::Mask(x) if x.iter().any(|v|!(0.0..=1.).contains(v))){return Err(format!("invalid output from node {id}").into())}
-  live.insert(id.clone(),value);for(d,_)in op.deps(){let u=uses.get_mut(d).unwrap();*u-=1;if *u==0{live.remove(d);}}
+  live.insert(id.clone(),value);for(d,_)in op.active(frame){let u=uses.get_mut(d).unwrap();*u-=1;if *u==0{live.remove(d);}}
  }
  match live.remove(&g.output){Some(Value::Image(x))=>Ok((x,plan)),_=>Err("missing image output".into())}
 }
@@ -120,3 +127,9 @@ pub fn render(g:&Graph,frame:u64,sources:&BTreeMap<String,Vec<Pixel>>,budget:u64
 }
 
 pub mod incremental;
+
+pub mod mesh3d;
+
+pub mod reconstruction;
+
+pub mod automatic;

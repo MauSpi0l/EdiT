@@ -524,3 +524,12 @@ fn e16_journal_nodal_audition(){
  f.request(st.revision,"nodal-change",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"New".into()}]}).unwrap();
  assert!(douno_studio::sequence::nodal_source(&f.journal(),st.revision,&st.document_sha256,0,160,&runner).is_err());assert!(douno_studio::nodal_runtime::save_audition(&f.journal(),st.revision,&st.document_sha256,0,&graph,&f.0.join("stale.json")).is_err());
 }
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e17_journal_spatial_selected_frames(){
+ let f=Fixture::new_mode(true);let st=f.status();let r=douno_studio::Runner::default();
+ let(w,h,_,_)=douno_studio::sequence::nodal_source(&f.journal(),st.revision,&st.document_sha256,0,160,&r).unwrap();
+ let views:Vec<_>=[0u64,1,2].into_iter().map(|frame|serde_json::json!({"frame":frame,"intrinsics":{"fx":160,"fy":160,"cx":w as f64/2.,"cy":h as f64/2.},"pose":{"rotation":[[1,0,0],[0,1,0],[0,0,1]],"translation":[0,0,0]},"raster_sha256":""})).collect();
+ let q=serde_json::json!({"revision":st.revision,"document_sha256":st.document_sha256,"side":160,"request":{"width":w,"height":h,"source_sha256":"","calibration_provenance":"synthetic","views":views,"reference_frame":0,"roi":[0,0,w,h],"radius":5,"max_error_px":1.,"stereo":null}});
+ let p=f.0.join("spatial.json");fs::write(&p,serde_json::to_vec(&q).unwrap()).unwrap();let out=f.0.join("spatial-receipt.json");let v=douno_studio::nodal_runtime::journal_spatial(&f.journal(),&p,&out,&r).unwrap();assert_eq!(v["selected_frames"],serde_json::json!([0,1,2]));assert_eq!(v["report"]["sparse"]["accepted"],0);assert!(v["graph"].is_null());assert_eq!(f.status().document_sha256,st.document_sha256);assert!(douno_studio::nodal_runtime::journal_spatial(&f.journal(),&p,&f.journal().join("bad-spatial.json"),&r).is_err());
+}

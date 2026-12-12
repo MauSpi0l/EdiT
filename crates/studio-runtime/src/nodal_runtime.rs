@@ -32,9 +32,9 @@ pub fn batch(p:&Path,out:&Path,r:&Runner)->Result<Value>{
   // Admission before allocating decoded source buffers. Region planner performs
   // stronger working/cache bound before evaluation.
   if graph.width==0||graph.height==0||graph.width>8192||graph.height>8192||j.sources.len()>128{return Err(err("invalid source geometry"))}
-  let n=graph.width*graph.height;if n as u64*16*j.sources.len()as u64>b.options.pixel_budget_bytes{return Err(err("source budget"))}
+  let active=incremental::active_sources(&graph,j.frame)?;let n=graph.width*graph.height;if n as u64*16*active.len()as u64>b.options.pixel_budget_bytes{return Err(err("source budget"))}
   let mut inputs=BTreeMap::new();let mut leases=vec![];let mut provenance=BTreeMap::new();
-  for(id,src)in &j.sources{let at=j.frame.checked_add_signed(src.offset).ok_or("temporal frame out of range")?;let s=src.frames.get(&at).ok_or("missing explicit temporal source frame")?;
+  for id in &active{let src=j.sources.get(id).ok_or("missing active temporal source")?;let at=j.frame.checked_add_signed(src.offset).ok_or("temporal frame out of range")?;let s=src.frames.get(&at).ok_or("missing explicit temporal source frame")?;
    if s.path.is_absolute()||s.sha256.len()!=64||!s.sha256.bytes().all(|v|v.is_ascii_hexdigit()){return Err(err("relative source and SHA required"))}
    let path=root.join(&s.path).canonicalize()?;if !path.starts_with(&root)||fs::metadata(&path)?.len()!=n as u64*16{return Err(err("source path/extent"))}
    let sha=s.sha256.to_ascii_lowercase();let lease=douno_media_io::verified_lease::VerifiedMediaLease::open(&path,&sha,&||r.check().is_err())?;let mut f=BufReader::new(File::open(&path)?);let mut pixels=Vec::new();pixels.try_reserve_exact(n).map_err(|_|err("source allocation"))?;for k in 0..n{if k%4096==0{r.check()?}let mut b=[0u8;16];f.read_exact(&mut b)?;let v=|j:usize|f32::from_le_bytes(b[j*4..j*4+4].try_into().unwrap());pixels.push(Pixel{rgb:[v(0),v(1),v(2)],a:v(3)});}inputs.insert(id.clone(),pixels);leases.push(lease);provenance.insert(id.clone(),json!({"frame":at,"sha256":sha}));
@@ -75,4 +75,41 @@ pub fn save_audition(journal:&Path,revision:u64,digest:&str,frame:u64,graph:&Gra
  let v=commands::view(&root)?;if v.status.revision!=revision||v.status.document_sha256!=digest||frame>=v.document.sequence.frames as u64{return Err(err("stale audition identity"))}
  if !matches!(graph.domain,nodal::Domain::Linear709){return Err(err("journal audition requires SDR linear709"))}let plan=graph.plan(frame,512*1024*1024)?;if plan.source_ids!=vec!["journal".to_owned()]{return Err(err("audition must use exactly the journal source"))}
  save_new(out,&json!({"schema":1,"journal":root,"revision":revision,"document_sha256":digest,"frame":frame,"graph":graph,"applied":false}))
+}
+
+pub fn reconstruct(p:&Path,out:&Path,r:&Runner,camera:bool)->Result<Value>{
+ if out.exists()||fs::metadata(p)?.len()>16*1024*1024{return Err(err("new output and bounded reconstruction request required"))}
+ use sha2::Digest;let raw=fs::read(p)?;let digest=format!("{:x}",sha2::Sha256::digest(&raw));
+ use douno_linear_render::nodal::reconstruction as rec;
+ let report=if camera{let q:rec::CameraRequest=serde_json::from_slice(&raw)?;serde_json::to_value(rec::camera(&q)?)?}else{let q:rec::Request=serde_json::from_slice(&raw)?;serde_json::to_value(rec::run(&q,&||r.check().is_err())?)?};
+ r.check()?;if hash(p)?!=digest{return Err(err("reconstruction input changed"))}let receipt=json!({"engine":"e17_calibrated_reconstruction_v1","request_sha256":digest,"report":report,"applied":false});save_new(out,&receipt)?;Ok(receipt)
+}
+
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct AutoSpatial{request:douno_linear_render::nodal::automatic::Request,rasters:BTreeMap<u64,Source>}
+pub fn auto_spatial(p:&Path,out:&Path,r:&Runner)->Result<Value>{
+ if out.exists()||fs::metadata(p)?.len()>8*1024*1024{return Err(err("bounded automatic reconstruction and new receipt required"))}let request_sha=hash(p)?;let q:AutoSpatial=serde_json::from_reader(BufReader::new(File::open(p)?))?;let root=parent(p).canonicalize()?;let w=q.request.width;let h=q.request.height;if !(16..=384).contains(&w)||!(16..=384).contains(&h)||q.rasters.len()>16{return Err(err("automatic raster budget"))}
+ let mut rasters=BTreeMap::new();let mut leases=vec![];for (&id,s)in &q.rasters{r.check()?;if s.path.is_absolute()||s.sha256.len()!=64||!s.sha256.bytes().all(|b|b.is_ascii_hexdigit()){return Err(err("relative verified raster required"))}let path=root.join(&s.path).canonicalize()?;if !path.starts_with(&root)||fs::metadata(&path)?.len()!=(w*h*3)as u64{return Err(err("RGB8 raster path/extent"))}let sha=s.sha256.to_ascii_lowercase();let lease=douno_media_io::verified_lease::VerifiedMediaLease::open(&path,&sha,&||r.check().is_err())?;let bytes=fs::read(&path)?;rasters.insert(id,bytes);leases.push(lease);}
+ let report=douno_linear_render::nodal::automatic::run(&q.request,&rasters,&||r.check().is_err())?;for l in leases{l.verify(&||r.check().is_err())?;}if hash(p)?!=request_sha{return Err(err("automatic request changed"))}let receipt=json!({"engine":"e17_automatic_calibrated_v1","request_sha256":request_sha,"report":report,"applied":false,"input_encoding":"undistorted sRGB RGB8"});save_new(out,&receipt)?;Ok(receipt)
+}
+
+pub fn refine_camera(p:&Path,out:&Path,r:&Runner)->Result<Value>{
+ if out.exists()||fs::metadata(p)?.len()>4*1024*1024{return Err(err("bounded pose request and new receipt required"))}let digest=hash(p)?;let q:douno_linear_render::nodal::reconstruction::RefineRequest=serde_json::from_reader(BufReader::new(File::open(p)?))?;let report=douno_linear_render::nodal::reconstruction::refine(&q,&||r.check().is_err())?;if hash(p)?!=digest{return Err(err("pose request changed"))}let v=json!({"engine":"e17_pose_refine","request_sha256":digest,"report":report,"applied":false});save_new(out,&v)?;Ok(v)
+}
+
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]
+struct JournalSpatial{revision:u64,document_sha256:String,side:u32,request:douno_linear_render::nodal::automatic::Request}
+/// Only explicitly selected journal frames; audit sidecar, never a timeline mutation.
+pub fn journal_spatial(journal:&Path,p:&Path,out:&Path,r:&Runner)->Result<Value>{
+ if out.exists()||fs::metadata(p)?.len()>4*1024*1024{return Err(err("new bounded journal spatial request required"))}
+ let root=journal.canonicalize()?;if parent(out).canonicalize()?.starts_with(&root){return Err(err("spatial sidecar must be outside journal"))}
+ let input_sha=hash(p)?;let mut cfg:JournalSpatial=serde_json::from_reader(BufReader::new(File::open(p)?))?;
+ let q=&mut cfg.request;if !(64..=384).contains(&cfg.side)||!(2..=16).contains(&q.views.len()){return Err(err("journal spatial selection budget"))}
+ let status=commands::status(&root)?;if status.revision!=cfg.revision||status.document_sha256!=cfg.document_sha256{return Err(err("stale spatial journal revision"))}
+ let mut rasters=BTreeMap::new();for v in &mut q.views{r.check()?;let(w,h,pixels,_)=sequence::nodal_source(&root,cfg.revision,&cfg.document_sha256,v.frame,cfg.side,r)?;if (w as usize,h as usize)!=(q.width,q.height)||pixels.iter().any(|p|p.a!=1.){return Err(err("opaque SDR source and exact calibration extent required"))}
+ let bytes:Vec<u8>=pixels.iter().flat_map(|p|p.rgb.map(|x|(douno_linear_render::compositor::encode_srgb(x)*255.).round()as u8)).collect();use sha2::Digest;v.raster_sha256=format!("{:x}",sha2::Sha256::digest(&bytes));if rasters.insert(v.frame,bytes).is_some(){return Err(err("duplicate journal view"))}}
+ q.source_sha256=cfg.document_sha256.clone();let report=douno_linear_render::nodal::automatic::run(q,&rasters,&||r.check().is_err())?;
+ let graph=report.dense.as_ref().and_then(|d|d.mesh.as_ref()).map(|mesh|json!({"schema":1,"width":q.width,"height":q.height,"domain":"linear709","output":"switch","nodes":[{"id":"source","op":"source","source":"journal"},{"id":"geometry","op":"mesh3d","mesh":mesh},{"id":"preview","op":"merge","background":"source","foreground":"geometry","opacity":1.},{"id":"switch","op":"frame_switch","base":"source","spatial":"preview","ranges":[[q.reference_frame,q.reference_frame.saturating_add(1)]]}]}));
+ let now=commands::status(&root)?;if now.revision!=cfg.revision||now.document_sha256!=cfg.document_sha256||hash(p)?!=input_sha{return Err(err("journal spatial evidence changed"))}
+ let receipt=json!({"engine":"e17_journal_spatial_audition","journal":root,"revision":cfg.revision,"document_sha256":cfg.document_sha256,"request_sha256":input_sha,"side":cfg.side,"selected_frames":q.views.iter().map(|v|v.frame).collect::<Vec<_>>(),"view_raster_sha256":q.views.iter().map(|v|(&v.frame,&v.raster_sha256)).collect::<Vec<_>>(),"report":report,"graph":graph,"applied":false,"scope":"read-only composed SDR snapshot; supplied calibrated camera geometry, not arbitrary footage or timeline delivery"});
+ save_new(out,&receipt)?;Ok(receipt)
 }
