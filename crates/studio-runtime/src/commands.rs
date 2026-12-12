@@ -679,3 +679,12 @@ fn move_title(d:&mut migration::Document,id:&str,start:i64,frames:i64)->Result<(
  let(t,i)=locate_graphic(d,id)?;let item=&d.sequence.tracks[t].items[i];let Source::Composition(comp)=&item.source else{return Err(err("Expected title"))};let owner=&d.sequence.compositions[comp].owner;let(rt,ri)=locate(d,owner)?;let v=&d.sequence.tracks[rt].items[ri];let(timeline,source_range)=title_range(d,start,frames)?;
  if item.locked||start<v.timeline.start.ticks||timeline.end_exclusive.ticks>v.timeline.end_exclusive.ticks||title_style(d,id)?.is_none(){return Err(err("Styled title must remain inside its unlocked owner"))}let item=&mut d.sequence.tracks[t].items[i];item.timeline=timeline;item.source_range=source_range;Ok(())
 }
+
+/// Metadata witness for the already verified read-only interactive lease.
+/// A changed file set or timestamp invalidates it; commit/export still replay and hash.
+#[derive(Clone,Debug,PartialEq,Eq)]pub(crate) struct JournalWitness(Vec<(String,u64,std::time::SystemTime)>);
+pub(crate) fn journal_witness(dir:&Path)->Result<JournalWitness>{
+ let _lock=WriterLock::acquire(dir)?;let mut paths=vec![];
+ for entry in fs::read_dir(dir)?{let entry=entry?;let name=entry.file_name();let name=name.to_str().ok_or("Non UTF-8 journal entry")?;if name=="baseline.json"||name.starts_with("event-"){let m=entry.metadata()?;if !m.is_file(){return Err(err("Invalid journal witness entry"))}paths.push((name.to_owned(),m.len(),m.modified()?));}}
+ paths.sort_by(|a,b|a.0.cmp(&b.0));if paths.len()>MAX_EVENTS+1||paths.first().is_none_or(|p|p.0!="baseline.json"){return Err(err("Invalid journal witness file set"))}Ok(JournalWitness(paths))
+}

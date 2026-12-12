@@ -25,6 +25,7 @@ pub mod spatial_evidence;
 pub mod region_rank;
 pub mod local_agent;
 pub mod preview;
+pub mod preview_upload;
 pub mod graphic_pick;
 pub mod audio_mix;
 pub mod audio_graph;

@@ -90,10 +90,13 @@ impl Prepared<'_>{
 #[derive(Clone,Debug)]
 pub struct HitShape{pub id:String,shape:Shape,paint:Paint,center:[f32;2],size:[f32;2],sin:f32,cos:f32,alpha:f32,time:f64,pub bounds:[f32;4]}
 impl Layer{
- pub fn hit_shape(&self,frame:u64)->Option<HitShape>{
+ pub fn frame_bounds(&self,frame:u64)->Option<[f32;4]>{self.hit_sample(frame).map(|(_,b)|b)}
+ fn hit_sample(&self,frame:u64)->Option<(Sample,[f32;4])>{
   if frame<self.start||frame>=self.end{return None}let t=(frame-self.start)as f64;let size=[self.width.at(t),self.height.at(t)];let alpha=self.opacity.at(t);if alpha<=0.||size.iter().any(|v|!v.is_finite()||*v<=0.){return None}let center=[self.x.at(t),self.y.at(t)];let(sin,cos)=self.rotation.at(t).to_radians().sin_cos();let extent=match &self.shape{Shape::Line{width}=>[0.5+*width*0.5,*width*0.5],_=>[0.5,0.5]};let extra=match &self.shape{Shape::WindingStroke{width,..}=>width*0.5*(sin.abs()+cos.abs()),_=>0.};let ex=cos.abs()*size[0]*extent[0]+sin.abs()*size[1]*extent[1]+extra;let ey=sin.abs()*size[0]*extent[0]+cos.abs()*size[1]*extent[1]+extra;
-  Some(HitShape{id:self.id.clone(),shape:self.shape.clone(),paint:self.paint.clone(),center,size,sin,cos,alpha,time:t,bounds:[center[0]-ex,center[1]-ey,center[0]+ex,center[1]+ey]})
+  Some((Sample{center,size,sin,cos,alpha,bounds:[ex,ey],time:t},[center[0]-ex,center[1]-ey,center[0]+ex,center[1]+ey]))
  }
+ pub fn hit_shape(&self,frame:u64)->Option<HitShape>{let(s,bounds)=self.hit_sample(frame)?;Some(HitShape{id:self.id.clone(),shape:self.shape.clone(),paint:self.paint.clone(),center:s.center,size:s.size,sin:s.sin,cos:s.cos,alpha:s.alpha,time:s.time,bounds})}
+
 }
 impl HitShape{
  pub fn coverage(&self,p:[f32;2])->f32{

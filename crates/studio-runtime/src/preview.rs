@@ -57,6 +57,24 @@ fn run(s:Arc<Shared>){let mut pending=None;while !stopped(&s){let Some(first)=pe
  /// Opt-in physical HDR surface adapter. Call from a UI worker, not the event loop.
  #[derive(Default)]pub struct NativeGraphicMonitor{monitor:native_hdr_monitor::Monitor}
  impl NativeGraphicMonitor{
-  pub fn present(&mut self,journal:&Path,revision:u64,hash:&str,frame:u64,id:String,style:typography::kinetic::Style)->Result<Value>{self.monitor.present_graphic_draft(journal,revision,hash,frame,commands::Edit::SetTitleStyle{id,style})}
+  pub fn present(&mut self,journal:&Path,revision:u64,hash:&str,frame:u64,id:String,style:typography::kinetic::Style)->Result<Value>{self.monitor.present_graphic_draft(journal,revision,hash,frame,commands::Edit::SetTitleStyle{id,style},&||false)}
   pub fn clear(&mut self){self.monitor.clear();}
  }
+
+ /// One in-flight HDR render and one replaceable pending draft. Never blocks egui.
+ struct HdrDraftRequest{journal:PathBuf,revision:u64,hash:String,frame:u64,id:String,style:typography::kinetic::Style}
+ struct HdrDraftState{pending:Option<(u64,HdrDraftRequest)>,result:Option<Result<Value>>,clear:bool,stop:bool}
+ struct HdrDraftShared{state:Mutex<HdrDraftState>,wake:Condvar,generation:AtomicU64}
+ pub struct AsyncNativeGraphic{shared:Arc<HdrDraftShared>}
+ impl AsyncNativeGraphic{
+  pub fn available()->bool{cfg!(windows)&&native_hdr_monitor::available()&&resident_hdr::requested()}
+  pub fn new()->Self{let shared=Arc::new(HdrDraftShared{state:Mutex::new(HdrDraftState{pending:None,result:None,clear:false,stop:false}),wake:Condvar::new(),generation:AtomicU64::new(0)});let worker=shared.clone();std::thread::spawn(move||{
+    let mut monitor=NativeGraphicMonitor::default();loop{let mut q=worker.state.lock().unwrap();while !q.stop&&!q.clear&&q.pending.is_none(){q=worker.wake.wait(q).unwrap();}if q.stop{break}let clear=std::mem::take(&mut q.clear);let request=q.pending.take();drop(q);if clear{monitor.clear();}let Some((g,r))=request else{continue};
+     let cancel=||worker.generation.load(Ordering::Acquire)!=g;if cancel(){continue}let result=monitor.monitor.present_graphic_draft(&r.journal,r.revision,&r.hash,r.frame,commands::Edit::SetTitleStyle{id:r.id,style:r.style},&cancel);let mut q=worker.state.lock().unwrap();if !q.stop&&!cancel(){q.result=Some(result);} }
+    monitor.clear();
+   });Self{shared}}
+  pub fn request(&self,journal:PathBuf,revision:u64,hash:String,frame:u64,id:String,style:typography::kinetic::Style){let mut q=self.shared.state.lock().unwrap();let g=self.shared.generation.load(Ordering::Acquire);q.pending=Some((g,HdrDraftRequest{journal,revision,hash,frame,id,style}));q.result=None;self.shared.wake.notify_one();}
+  pub fn take(&self)->Option<Result<Value>>{self.shared.state.lock().unwrap().result.take()}
+  pub fn clear(&self){let mut q=self.shared.state.lock().unwrap();self.shared.generation.fetch_add(1,Ordering::AcqRel);q.pending=None;q.result=None;q.clear=true;self.shared.wake.notify_one();}
+ }
+ impl Drop for AsyncNativeGraphic{fn drop(&mut self){let mut q=self.shared.state.lock().unwrap();self.shared.generation.fetch_add(1,Ordering::AcqRel);q.stop=true;q.pending=None;self.shared.wake.notify_one();}}

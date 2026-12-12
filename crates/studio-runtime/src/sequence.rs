@@ -967,16 +967,16 @@ pub fn nodal_source(journal:&Path,revision:u64,digest:&str,frame:u64,side:u32,r:
 }
 
 /// Verified media/sequence lease scoped to one monitor revision. No speculative edit changes media.
-pub(crate) struct GraphicLease{journal:PathBuf,doc:migration::Document,original:Project,revision:u64,digest:String,stamps:Vec<(PathBuf,u64,std::time::SystemTime)>,base:Style,groups:Vec<super::graphic_pick::Binding>}
+pub(crate) struct GraphicLease{journal:PathBuf,witness:commands::JournalWitness,font_bytes:Option<(Vec<u8>,String)>,doc:migration::Document,original:Project,revision:u64,digest:String,stamps:Vec<(PathBuf,u64,std::time::SystemTime)>,base:Style,groups:Vec<super::graphic_pick::Binding>}
 impl GraphicLease{
  pub(crate) fn open(journal:&Path,revision:u64,digest:&str,hdr:bool)->Result<(Self,core::Project,Style,bool,Vec<super::graphic_pick::Binding>)>{
-  let (doc,original,status)=commands::render_snapshot(journal)?;if status.revision!=revision||status.document_sha256!=digest{return Err(err("Stale resident graphic revision"))}
-  let mut paths=std::collections::BTreeSet::new();for shot in &original.shots{paths.insert(PathBuf::from(&shot.path));if !shot.native_style.is_empty(){paths.insert(PathBuf::from(&shot.native_style));}}for p in [&original.music,&original.room_tone]{if !p.is_empty(){paths.insert(PathBuf::from(p));}}if doc.sequence.tracks.iter().any(|t|t.role==Role::Graphics&&!t.items.is_empty()){paths.insert(font(&original)?);}
+  let witness=commands::journal_witness(journal)?;let (doc,original,status)=commands::render_snapshot(journal)?;if status.revision!=revision||status.document_sha256!=digest{return Err(err("Stale resident graphic revision"))}
+  let mut paths=std::collections::BTreeSet::new();for shot in &original.shots{paths.insert(PathBuf::from(&shot.path));paths.extend(connector::style_dependencies(shot)?);}for p in [&original.music,&original.room_tone]{if !p.is_empty(){paths.insert(PathBuf::from(p));}}let font_path=if doc.sequence.tracks.iter().any(|t|t.role==Role::Graphics&&!t.items.is_empty()){let p=font(&original)?;paths.insert(p.clone());Some(p)}else{None};
   let mut stamps=vec![];for p in paths{let m=fs::metadata(&p)?;stamps.push((p,m.len(),m.modified()?));}
-  let cfg=hdr.then(linear::hdr_delivery::Settings::default);let p=prepare_snapshot(doc.clone(),original.clone(),status,&Runner::default(),cfg.as_ref(),None)?;
-  let lease=Self{journal:journal.to_path_buf(),doc,original,revision,digest:digest.into(),stamps,base:p.style.clone(),groups:p.groups.clone()};lease.check()?;Ok((lease,p.timeline,p.style,p.original.assume_sdr&&!hdr,p.groups))
+  let font_bytes=if let Some(path)=font_path{if fs::metadata(&path)?.len()<=8*MIB{let bytes=fs::read(&path)?;let digest=format!("{:x}",Sha256::digest(&bytes));Some((bytes,digest))}else{None}}else{None};let cfg=hdr.then(linear::hdr_delivery::Settings::default);let p=prepare_snapshot(doc.clone(),original.clone(),status,&Runner::default(),cfg.as_ref(),None)?;
+  let lease=Self{journal:journal.to_path_buf(),witness,font_bytes,doc,original,revision,digest:digest.into(),stamps,base:p.style.clone(),groups:p.groups.clone()};lease.check()?;Ok((lease,p.timeline,p.style,p.original.assume_sdr&&!hdr,p.groups))
  }
- pub(crate) fn check(&self)->Result<()>{let s=commands::status(&self.journal)?;if s.revision!=self.revision||s.document_sha256!=self.digest{return Err(err("Resident graphic revision changed; reload"))}for(p,len,modified)in &self.stamps{let m=fs::metadata(p)?;if m.len()!=*len||m.modified()?!=*modified{return Err(err("Resident media metadata changed; reload"))}}Ok(())}
+ pub(crate) fn check(&self)->Result<()>{if commands::journal_witness(&self.journal)?!=self.witness{return Err(err("Resident graphic revision changed; reload"))}for(p,len,modified)in &self.stamps{let m=fs::metadata(p)?;if m.len()!=*len||m.modified()?!=*modified{return Err(err("Resident media metadata changed; reload"))}}Ok(())}
  pub(crate) fn draft(&self,edit:Option<&commands::Edit>)->Result<(Style,Vec<super::graphic_pick::Binding>)>{
   self.check()?;let Some(edit)=edit else{return Ok((self.base.clone(),self.groups.clone()))};
   let commands::Edit::SetTitleStyle{id,style}=edit else{return Err(err("Resident graphics accepts one style edit"))};
@@ -984,7 +984,7 @@ impl GraphicLease{
   let d=commands::apply(&self.doc,std::slice::from_ref(edit))?;let item=d.sequence.tracks.iter().filter(|t|t.role==Role::Graphics).flat_map(|t|&t.items).find(|i|i.id==*id).ok_or("Missing resident graphic item")?;
   let Source::Composition(c)=&item.source else{return Err(err("Expected title composition"))};let comp=d.sequence.compositions.get(c).ok_or("Missing title composition")?;
   let (at,n)=span(item)?;let mut shot=self.original.shots.first().ok_or("Missing source project")?.clone();shot.id=id.clone();shot.title=comp.text.clone();shot.template=comp.template.clone();shot.frames=n;
-  let mut scene=douno_motion_graphics::Scene::default();typography::append_styled(&self.original,&shot,d.sequence.profile.width,d.sequence.profile.height,&mut scene,Some(style))?;
+  let mut scene=douno_motion_graphics::Scene::default();if let Some((bytes,digest))=&self.font_bytes{typography::append_styled_verified(&shot,d.sequence.profile.width,d.sequence.profile.height,&mut scene,Some(style),bytes,digest)?;}else{typography::append_styled(&self.original,&shot,d.sequence.profile.width,d.sequence.profile.height,&mut scene,Some(style))?;}
   for l in &mut scene.layers{if l.end!=n{return Err(err("Invalid resident graphic interval"))}l.start+=at;l.end+=at;}
   let title=if let Some(c)=&style.spatial{let t=linear::spatial_title::Title::from_layers(&scene.layers,c,style.rgb,style.opacity)?;for l in &mut scene.layers{l.opacity=douno_motion_graphics::Scalar::Constant(0.);}Some(t)}else{None};
   let mut out=self.base.clone();let old_group=self.groups.iter().find(|g|g.id==*id).ok_or("Missing resident group")?;let old_ids:Vec<_>=self.base.motion.layers[old_group.layers.clone()].iter().map(|l|l.id.clone()).collect();
