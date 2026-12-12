@@ -8,11 +8,13 @@ mod tools;
 mod trim;
 mod nodes;
 const IRIS:Color32=Color32::from_rgb(166,160,244);
-enum Done { Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
+use studio::timeline_tracking::guided::{self,Seed};
+enum Done { Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
 #[derive(Clone,Copy)]
 enum MixAction { Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 pub struct Workspace {
+ seed:Option<(Seed,egui::TextureHandle)>,proposal:Option<Request>,region_size:u32,
  pair:Option<trim::Pair>,trim_edges:bool,tools:tools::Tools,
  strength:u32,mask_request:String,max_jump:u32,max_ratio:u32,
  source:String,v2:String,journal:String,output:String,cache:PathBuf,
@@ -25,7 +27,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{pair:None,trim_edges:false,tools:Default::default(),strength:100,mask_request:String::new(),max_jump:15,max_ratio:2,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,mask_request:String::new(),max_jump:15,max_ratio:2,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mix.json").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,monitor:preview::Session::new(),texture:None,waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
@@ -38,7 +40,7 @@ impl Workspace {
   self.frame=self.frame.min(v.document.sequence.frames.saturating_sub(1) as u64);
   let total=v.document.sequence.frames.max(1) as u64;self.audio_start=self.audio_start.min(total-1);self.audio_end=self.audio_end.clamp(self.audio_start+1,total);
   self.mix.tracks.retain(|id,_|v.document.sequence.tracks.iter().any(|t|&t.id==id&&matches!(t.role,Role::Dialogue|Role::Music)));self.mix.dialogue_envelopes.retain(|id,_|v.document.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id));self.mix_report=None;self.advice=None;
-  self.view=Some(v);let previous=self.selection.clone();self.selection=None;
+  self.seed=None;self.proposal=None;self.view=Some(v);let previous=self.selection.clone();self.selection=None;
   if let Some(id)=previous{self.select(id);}
  }
  fn select(&mut self,id:String){
@@ -66,6 +68,8 @@ impl Workspace {
   if let Some(res)=self.work.as_ref().map(|r|r.try_recv()){
    match res{
     Ok(v)=>{self.work=None;match v{
+     Ok(Done::Seed(s))=>{let texture=ctx.load_texture("source-pick",egui::ColorImage::from_rgb([s.w,s.h],&s.rgb),Default::default());self.seed=Some((s,texture));self.proposal=None;self.status="Elige un detalle en la imagen de origen".into();}
+     Ok(Done::Follow(q))=>{self.proposal=Some(q);self.status="Trayectoria calculada. Confirma para aplicar.".into();}
      Ok(Done::Open(path,v))=>{self.tools=Default::default();self.audio_start=0;self.audio_end=v.document.sequence.frames.max(1) as u64;self.mix=Default::default();self.audio_output=path.with_extension("sequence.wav").to_string_lossy().into_owned();self.audition_output=path.with_extension("ab.wav").to_string_lossy().into_owned();self.mix_path=path.with_extension("mix.json").to_string_lossy().into_owned();self.opened=Some(path);self.selection=None;self.frame=0;self.set_view(v);self.status="Journal abierto".into();self.request(ctx);}
      Ok(Done::Edited(v))=>{self.set_view(v);self.status="Transacción persistida".into();self.request(ctx);}
      Ok(Done::Rendered(v))=>{if v["audio_provider"]=="native_range_graph"{self.mix_report=Some(v["native_mix"].clone());}self.status=format!("Entrega rev {} · {} frames · SHA {}",v["revision"],v["frames"],v["sha256"]);self.request(ctx);}
@@ -228,7 +232,7 @@ impl Workspace {
  }
  pub fn update(&mut self,ctx:&egui::Context)->bool{
   self.poll(ctx);let busy=self.work.is_some();let mut back=false;
-  let mut mask_target=None;let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
+  let mut pick_seed=None;let mut follow=None;let mut mask_target=None;let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
   egui::TopBottomPanel::top("v2-header").show(ctx,|ui|ui.horizontal(|ui|{
    ui.label(RichText::new("douno").small());ui.heading("BY MAUCHRYS");ui.separator();ui.label(RichText::new("SEQUENCE STUDIO").color(IRIS));
    if ui.add_enabled(!busy,egui::Button::new("Volver a Compatible")).clicked(){back=true;}
@@ -321,6 +325,34 @@ impl Workspace {
          }
         }
        });
+      });
+      ui.collapsing("Seguir un detalle con luz",|ui|{
+       ui.small("Coloca el cursor en la toma y abre la fuente. Pulsa un detalle con textura para seguirlo en ambas direcciones. Hasta 120 cuadros.");
+       let at=self.frame as i64-item.timeline.start.ticks;
+       let n=item.timeline.end_exclusive.ticks-item.timeline.start.ticks;
+       if ui.add_enabled(!item.locked&&(0..n).contains(&at)&&n<=120,egui::Button::new("Abrir cuadro de origen")).clicked(){pick_seed=Some((id.clone(),at as usize));}
+       if let Some((seed,texture))=&self.seed{
+        if seed.item==*id&&seed.digest==v.status.document_sha256&&seed.revision==v.status.revision{
+         ui.small(format!("Origen · cuadro local {}",seed.frame));
+         ui.add(egui::Slider::new(&mut self.region_size,5..=80).text("Tamaño %"));
+         ui.add(egui::Slider::new(&mut self.max_jump,1..=142).text("Salto %"));
+         let size=texture.size_vec2();let width=ui.available_width().min(360.);
+         let (rect,response)=ui.allocate_exact_size(size*(width/size.x),egui::Sense::click());
+         ui.painter().image(texture.id(),rect,Rect::from_min_max(Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
+         if let Some(p)=response.hover_pos(){
+          ui.painter().circle_stroke(p,rect.height()*self.region_size as f32/200.,Stroke::new(1.,Color32::WHITE));
+         }
+         if response.clicked(){if let Some(p)=response.interact_pointer_pos(){
+          let uv=(p-rect.min)/rect.size();
+          follow=Some([ (uv.x*size.x)as usize,(uv.y*size.y)as usize ]);
+         }}
+        }
+       }
+       if let Some(q)=&self.proposal{
+        if q.expected_revision==v.status.revision&&matches!(&q.change,Action::Edit{ops} if matches!(ops.as_slice(),[Edit::SetColorProgram{id:owner,..}] if owner==id)){
+         if ui.button("Aplicar luz localizada · +½ paso").clicked(){action=Some(q.change.clone());}
+        }
+       }
       });
       ui.collapsing("Seguimiento · revisar máscara",|ui|{
        ui.small("Ruta del JSON generado por timeline-track-request para este clip.");
@@ -518,6 +550,15 @@ impl Workspace {
   if let Some(id)=picked{self.select(id);}
   if !busy{
    if reload{if let Some(dir)=self.opened.clone(){self.task(ctx,move|_|Ok(Done::Edited(commands::view(&dir)?)));}}
+   else if let (Some((id,at)),Some(dir))=(pick_seed,self.opened.clone()){
+    self.proposal=None;self.task(ctx,move|r|Ok(Done::Seed(guided::pick(&dir,id,at,&r)?)));
+   }
+   else if let (Some(point),Some(dir))=(follow,self.opened.clone()){
+    if let Some((seed,_))=self.seed.take(){
+     let (jump,size)=(self.max_jump,self.region_size);self.proposal=None;
+     self.task(ctx,move|r|Ok(Done::Follow(guided::proposal(&dir,&seed,point,jump,size,&r)?)));
+    }
+   }
    else if let (Some((id,revision)),Some(dir))=(mask_target,self.opened.clone()){
     let path=PathBuf::from(self.mask_request.trim());
     let (jump,ratio)=(self.max_jump,self.max_ratio);

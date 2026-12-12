@@ -414,3 +414,23 @@ fn e5_insert_overwrite_selective_sync_and_atomic_lock(){
     assert_eq!(item(&d,BLUE).timeline.start.ticks,155);
     assert_eq!(item(&d,"music:1").timeline.end_exclusive.ticks,365);
 }
+
+#[test]
+fn e8_source_to_region_grade_is_reversible(){
+    use douno_studio::{timeline_tracking::guided,Runner};
+    let f=Fixture::new_mode(true);
+    let j=f.journal();
+    let d=commands::view(&j).unwrap().document;
+    let douno_core::project_v2::Source::Media(asset)=item(&d,RED).source else{panic!()};
+    f.request(0,"solo",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},
+        Edit::InsertMedia{id:"seed".into(),asset,video_track:"V2".into(),dialogue_track:None,start_frame:0,frames:1,source_start:0}]}).unwrap();
+    let before=f.status();
+    let r=Runner::default();
+    let s=guided::pick(&j,"seed".into(),0,&r).unwrap();
+    let req=guided::proposal(&j,&s,[s.w/2,s.h/2],15,25,&r).unwrap();
+    assert_eq!(f.status().revision,1);
+    commands::commit(&j,req).unwrap();
+    assert!(guided::proposal(&j,&s,[s.w/2,s.h/2],15,25,&r).is_err());
+    f.request(2,"undo-follow",Action::Undo).unwrap();
+    assert_eq!(f.status().document_sha256,before.document_sha256);
+}
