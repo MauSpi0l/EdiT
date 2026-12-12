@@ -76,11 +76,13 @@ impl Draft{
 use douno_color::authority::scene::{GradeCoordinates,primary::{Primary,Control,Influence,Axis as PrimaryAxis,WhitePoint,Adaptation}};
 use douno_linear_render::scene_program::SceneProgram;
 #[derive(Default)]
-pub struct SceneDraft{stamp:Option<(u64,String)>,program:Option<SceneProgram>,dirty:bool,invalid:bool}
+pub struct SceneDraft{stamp:Option<(u64,String)>,program:Option<SceneProgram>,dirty:bool,invalid:bool,live:bool,last:Option<std::time::Instant>,sent:Option<String>,pending:Option<Option<Edit>>}
 impl SceneDraft{
+ pub fn take_preview(&mut self)->Option<Option<Edit>>{self.pending.take()}
+ pub fn invalidate_preview(&mut self){self.sent=None;self.pending=None;}
  pub fn show(&mut self,ui:&mut egui::Ui,v:&View)->Option<Action>{
   let key=(v.status.revision,v.status.document_sha256.clone());
-  if self.stamp.as_ref()!=Some(&key){self.stamp=Some(key);self.dirty=false;self.invalid=false;self.program=None;
+  if self.stamp.as_ref()!=Some(&key){self.stamp=Some(key);self.dirty=false;self.invalid=false;self.program=None;self.sent=None;self.pending=None;
    if let Some(raw)=v.document.settings.get("_edit_scene_program_v1"){match serde_json::from_value::<SceneProgram>(raw.clone()){Ok(p)=>self.program=Some(p),Err(_)=>self.invalid=true}}
   }
   let mut result=None;
@@ -117,10 +119,19 @@ impl SceneDraft{
     });});
     for (i,c) in p.curves.iter_mut().enumerate(){ui.push_id(("ce2-curve",i),|ui|{ui.collapsing(format!("Curva CE2 {}",i+1),|ui|{if c.keys.is_empty(){self.dirty|=ui.add(egui::Slider::new(&mut c.strength,0.0..=1.0).text("Intensidad")).changed();}else{ui.small("Intensidad animada conservada.");}ui.small(format!("{} puntos · {} claves geométricas",c.curve.points.len(),c.geometry_keys.len()));});});}
    }
+   let was_live=self.live;ui.checkbox(&mut self.live,"Previsualización residente CE2");
+   if was_live&&!self.live{self.pending=Some(None);self.sent=None;}
+   if self.live&&self.dirty{
+    if let Some(p)=&self.program{if let Ok(raw)=serde_json::to_value(p){let key=raw.to_string();if self.sent.as_ref()!=Some(&key){
+     if self.last.is_none_or(|t|t.elapsed()>=Duration::from_millis(100)){
+      self.last=Some(std::time::Instant::now());self.sent=Some(key);self.pending=Some(Some(Edit::SetSceneProgram{program:Some(raw)}));
+     }else{ui.ctx().request_repaint_after(Duration::from_millis(100));}
+    }}}
+   }
    if ui.add_enabled(self.dirty,egui::Button::new("Aplicar escena CE2")).clicked(){if let Some(p)=&self.program{
     match serde_json::to_value(p){Ok(raw)=>{let op=Edit::SetSceneProgram{program:Some(raw)};match commands::apply(&v.document,&[op.clone()]){Ok(_)=>result=Some(Action::Edit{ops:vec![op]}),Err(e)=>{ui.label(e.to_string());}}},Err(e)=>{ui.label(e.to_string());}}
    }}
-   if ui.add_enabled(self.dirty,egui::Button::new("Descartar borrador CE2")).clicked(){self.stamp=None;}
+   if ui.add_enabled(self.dirty,egui::Button::new("Descartar borrador CE2")).clicked(){self.stamp=None;self.pending=Some(None);self.sent=None;}
    ui.small("No se modifica calibración, RAW, curvas animadas, máscaras ni restricciones no editadas. Aplicación explícita; previsualización comparativa avanzada permanece en LUMA.");
   });result
  }

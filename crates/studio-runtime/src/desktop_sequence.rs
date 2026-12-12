@@ -106,6 +106,7 @@ impl Workspace {
   }
  }
  fn request(&mut self,ctx:&egui::Context){
+  self.scene_draft.invalidate_preview();
   #[cfg(feature="native-audio")] if self.native_av.is_some(){return}
   if self.work.is_some(){return}
   if let (Some(j),Some(v))=(&self.opened,&self.view){
@@ -186,7 +187,7 @@ impl Workspace {
    }
   }
   self.hdr_scopes.poll_resident(ctx);
-  if let Some(h)=&self.native_graphic{if let Some(result)=h.take(){self.hdr_status=match result{Ok(value)=>{self.hdr_scopes.queue_resident(ctx,&value);"HDR: borrador enviado a superficie nativa (Present, no medición física)".into()},Err(e)=>format!("HDR: {e}")};}if self.graphic_gesture.is_some(){ctx.request_repaint_after(Duration::from_millis(16));}}
+  if let Some(h)=&self.native_graphic{if let Some(result)=h.take(){self.hdr_status=match result{Ok(value)=>{self.hdr_scopes.queue_resident(ctx,&value);"HDR: borrador enviado a superficie nativa (Present, no medición física)".into()},Err(e)=>format!("HDR: {e}")};}if self.graphic_gesture.is_some()||self.waiting{ctx.request_repaint_after(Duration::from_millis(16));}}
   if self.waiting{ctx.request_repaint_after(Duration::from_millis(16));}
  }
  fn open(&mut self,ctx:&egui::Context,create:bool){
@@ -1067,6 +1068,7 @@ impl Workspace {
   if let Some(id)=picked{self.select(id);}
   if let Some(id)=aux_picked{kinetic_pick=self.select_aux(id);}
   if !busy{
+   let scene_preview=self.scene_draft.take_preview();
    if std::mem::take(&mut self.panel.desk.ingest){
     if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){
      let rev=v.status.revision;let files=self.panel.desk.queue.clone();let still=self.panel.desk.still;
@@ -1150,6 +1152,17 @@ impl Workspace {
  }
  },MixAction::Insert=>{if let (Some(l),Some(j))=(self.panel.layers.clone(),self.opened.clone()){self.task(ctx,move|r|Ok(Done::Edited(l.insert(&j,&r)?)));}},MixAction::Separate=>self.export_mix(ctx,false,Some(false)),MixAction::Room=>self.export_mix(ctx,false,Some(true)),MixAction::Wav=>self.export_mix(ctx,false,None),MixAction::Video=>self.export_mix(ctx,true,None),MixAction::Audition=>{if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){let cache=self.cache.clone();let blocks=cache.with_extension("mix-blocks");let out=PathBuf::from(&self.audition_output);let mut mix=self.mix.clone();mix.expected_revision=Some(v.status.revision);mix.expected_document_sha256=Some(v.status.document_sha256.clone());let Ok((start,count))=studio::editorial::audio_range(&v.document,self.audio_start,self.audio_end) else {self.status="Intervalo de audio inválido".into();return back};self.task(ctx,move|r|Ok(Done::Auditioned(studio::audio_intelligence::audition_sequence(&j,&out,&cache,&blocks,start,count,&mix,&r)?)));}},MixAction::Analyze=>{if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){let cache=self.cache.clone();let blocks=cache.with_extension("mix-blocks");let mix=self.mix.clone();let Ok((start,count))=studio::editorial::audio_range(&v.document,self.audio_start,self.audio_end) else {self.status="Intervalo de audio inválido".into();return back};let voice=self.voice_intent;self.task(ctx,move|r|{let k=studio::key(&mix)?;let a=studio::audio_intelligence::recommend_sequence(&j,&cache,&blocks,start,count,&mix,voice,&r)?;Ok(Done::Analyzed(k,a))});}},MixAction::Save|MixAction::Load=>{if let Some(j)=self.opened.clone(){let path=PathBuf::from(&self.mix_path);let mix=self.mix.clone();self.task(ctx,move|r|{r.check()?;match m{MixAction::Save=>{studio::sequence_audio::save_profile(&j,&path,&mix)?;Ok(Done::MixSaved)},MixAction::Load=>Ok(Done::MixLoaded(studio::sequence_audio::load_profile(&j,&path)?)),_=>unreachable!()}});}}}}
    else if seek{self.request(ctx);}
+   else if let Some(draft)=scene_preview{
+    if let (Some(j),Some(v))=(&self.opened,&self.view){
+     if let Some(edit)=draft{
+      self.panel.desk.live=false;self.panel.desk.playing=None;
+      let mode=if self.mode==preview::Mode::Proof{preview::Mode::Fast}else{self.mode};
+      match self.monitor.request_scene_draft(j.clone(),v.status.revision,v.status.document_sha256.clone(),self.frame,edit.clone(),mode,self.full_resolution&&mode!=preview::Mode::Proof){
+       Ok(())=>{self.waiting=true;self.status="CE2 · borrador residente sin guardar".into();if let Some(h)=&self.native_graphic{h.request_edit(j.clone(),v.status.revision,v.status.document_sha256.clone(),self.frame,edit);}ctx.request_repaint_after(Duration::from_millis(16));},Err(e)=>self.status=e.to_string()
+      }
+     }else{if let Some(h)=&self.native_graphic{h.clear();}self.request(ctx);}
+    }
+   }
   }
   back&&!busy
  }

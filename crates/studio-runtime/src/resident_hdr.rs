@@ -217,7 +217,7 @@ impl Session{
    let runner=Runner{cancel:stop.clone()};
    if ready.send(Ok(())).is_err(){return}
    while !stop.load(Ordering::Acquire){let Ok(work)=rx.recv()else{break};let(reply,result)=match work{
-    Work::Graphic{edit,reply}=>(reply,(||->Result<Value>{let(st,_)=lease.draft(edit.as_ref())?;engine.replace_graphics(st.motion,st.graphic_mattes,st.spatial_titles)?;Ok(json!({"revision":rev,"draft":edit.is_some(),"graphics_updates":engine.graphics_stats().updates}))})()),
+    Work::Graphic{edit,reply}=>(reply,(||->Result<Value>{let(st,_)=lease.draft(edit.as_ref())?;let scene_changed=serde_json::to_value(&engine.graphics_style().scene_program)?!=serde_json::to_value(&st.scene_program)?;if scene_changed{engine.replace_scene_program(st.scene_program.clone())?;}if serde_json::to_value((&engine.graphics_style().motion,&engine.graphics_style().graphic_mattes,&engine.graphics_style().spatial_titles))?!=serde_json::to_value((&st.motion,&st.graphic_mattes,&st.spatial_titles))?{engine.replace_graphics(st.motion,st.graphic_mattes,st.spatial_titles)?;}Ok(json!({"revision":rev,"draft":edit.is_some(),"scene_changed":scene_changed,"graphics_updates":engine.graphics_stats().updates}))})()),
     Work::Render{frame,slot,reply}=>(reply,(||->Result<Value>{
      lease.check()?;
      if let (Some(browser),Some(scene))=(&mut browser,&scene){
@@ -244,7 +244,7 @@ impl Session{
   }
  }
  fn install_graphic(&mut self,edit:Option<commands::Edit>)->Result<()> {let key=edit.as_ref().map(serde_json::to_string).transpose()?;if self.draft_key==key{return Ok(())}self.lru.clear();self.call(|reply|Work::Graphic{edit,reply},Duration::from_secs(90))?;self.draft_key=key;Ok(())}
- pub(crate) fn prepare_graphic_draft(&mut self,frame:u64,edit:commands::Edit)->Result<Value>{if !matches!(&edit,commands::Edit::SetTitleStyle{..}){return Err(err("Resident HDR accepts one title-style draft"))}self.install_graphic(Some(edit))?;let mut v=self.prepare_current(frame,1)?;v["draft"]=json!(true);Ok(v)}
+ pub(crate) fn prepare_graphic_draft(&mut self,frame:u64,edit:commands::Edit)->Result<Value>{if !matches!(&edit,commands::Edit::SetTitleStyle{..}|commands::Edit::SetSceneProgram{..}){return Err(err("Resident HDR accepts one title-style or CE2 scene draft"))}self.install_graphic(Some(edit))?;let mut v=self.prepare_current(frame,1)?;v["draft"]=json!(true);Ok(v)}
  pub(crate) fn prepare(&mut self,start:u64,count:u32)->Result<Value>{self.install_graphic(None)?;self.prepare_current(start,count)}
  fn prepare_current(&mut self,start:u64,count:u32)->Result<Value>{
   let t=Instant::now();if count as usize>self.capacity{return Err(err("Resident window exceeds slots"))}

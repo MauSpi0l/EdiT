@@ -979,7 +979,8 @@ impl GraphicLease{
  pub(crate) fn check(&self)->Result<()>{if commands::journal_witness(&self.journal)?!=self.witness{return Err(err("Resident graphic revision changed; reload"))}for(p,len,modified)in &self.stamps{let m=fs::metadata(p)?;if m.len()!=*len||m.modified()?!=*modified{return Err(err("Resident media metadata changed; reload"))}}Ok(())}
  pub(crate) fn draft(&self,edit:Option<&commands::Edit>)->Result<(Style,Vec<super::graphic_pick::Binding>)>{
   self.check()?;let Some(edit)=edit else{return Ok((self.base.clone(),self.groups.clone()))};
-  let commands::Edit::SetTitleStyle{id,style}=edit else{return Err(err("Resident graphics accepts one style edit"))};
+  if matches!(edit,commands::Edit::SetSceneProgram{..}){let d=commands::apply(&self.doc,std::slice::from_ref(edit))?;let mut out=self.base.clone();out.scene_program=super::timeline_color::scene(&d)?;out.validate()?;return Ok((out,self.groups.clone()))}
+  let commands::Edit::SetTitleStyle{id,style}=edit else{return Err(err("Resident draft accepts one title-style or scene-color edit"))};
   let old=commands::title_style(&self.doc,id)?;if old.as_ref()==Some(style){return Ok((self.base.clone(),self.groups.clone()))}
   let d=commands::apply(&self.doc,std::slice::from_ref(edit))?;let item=d.sequence.tracks.iter().filter(|t|t.role==Role::Graphics).flat_map(|t|&t.items).find(|i|i.id==*id).ok_or("Missing resident graphic item")?;
   let Source::Composition(c)=&item.source else{return Err(err("Expected title composition"))};let comp=d.sequence.compositions.get(c).ok_or("Missing title composition")?;
