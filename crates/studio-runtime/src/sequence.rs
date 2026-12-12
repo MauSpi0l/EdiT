@@ -967,16 +967,16 @@ pub fn nodal_source(journal:&Path,revision:u64,digest:&str,frame:u64,side:u32,r:
 }
 
 /// Verified media/sequence lease scoped to one monitor revision. No speculative edit changes media.
-pub(crate) struct GraphicLease{journal:PathBuf,doc:migration::Document,original:Project,revision:u64,digest:String,stamps:Vec<(PathBuf,u64,std::time::SystemTime)>,base:Style,groups:Vec<super::graphic_pick::Binding>}
+pub(crate) struct GraphicLease{journal:PathBuf,witness:commands::JournalWitness,doc:migration::Document,original:Project,revision:u64,digest:String,stamps:Vec<(PathBuf,u64,std::time::SystemTime)>,base:Style,groups:Vec<super::graphic_pick::Binding>}
 impl GraphicLease{
  pub(crate) fn open(journal:&Path,revision:u64,digest:&str,hdr:bool)->Result<(Self,core::Project,Style,bool,Vec<super::graphic_pick::Binding>)>{
-  let (doc,original,status)=commands::render_snapshot(journal)?;if status.revision!=revision||status.document_sha256!=digest{return Err(err("Stale resident graphic revision"))}
+  let witness=commands::journal_witness(journal)?;let (doc,original,status)=commands::render_snapshot(journal)?;if status.revision!=revision||status.document_sha256!=digest{return Err(err("Stale resident graphic revision"))}
   let mut paths=std::collections::BTreeSet::new();for shot in &original.shots{paths.insert(PathBuf::from(&shot.path));if !shot.native_style.is_empty(){paths.insert(PathBuf::from(&shot.native_style));}}for p in [&original.music,&original.room_tone]{if !p.is_empty(){paths.insert(PathBuf::from(p));}}if doc.sequence.tracks.iter().any(|t|t.role==Role::Graphics&&!t.items.is_empty()){paths.insert(font(&original)?);}
   let mut stamps=vec![];for p in paths{let m=fs::metadata(&p)?;stamps.push((p,m.len(),m.modified()?));}
   let cfg=hdr.then(linear::hdr_delivery::Settings::default);let p=prepare_snapshot(doc.clone(),original.clone(),status,&Runner::default(),cfg.as_ref(),None)?;
-  let lease=Self{journal:journal.to_path_buf(),doc,original,revision,digest:digest.into(),stamps,base:p.style.clone(),groups:p.groups.clone()};lease.check()?;Ok((lease,p.timeline,p.style,p.original.assume_sdr&&!hdr,p.groups))
+  let lease=Self{journal:journal.to_path_buf(),witness,doc,original,revision,digest:digest.into(),stamps,base:p.style.clone(),groups:p.groups.clone()};lease.check()?;Ok((lease,p.timeline,p.style,p.original.assume_sdr&&!hdr,p.groups))
  }
- pub(crate) fn check(&self)->Result<()>{let s=commands::status(&self.journal)?;if s.revision!=self.revision||s.document_sha256!=self.digest{return Err(err("Resident graphic revision changed; reload"))}for(p,len,modified)in &self.stamps{let m=fs::metadata(p)?;if m.len()!=*len||m.modified()?!=*modified{return Err(err("Resident media metadata changed; reload"))}}Ok(())}
+ pub(crate) fn check(&self)->Result<()>{if commands::journal_witness(&self.journal)?!=self.witness{return Err(err("Resident graphic revision changed; reload"))}for(p,len,modified)in &self.stamps{let m=fs::metadata(p)?;if m.len()!=*len||m.modified()?!=*modified{return Err(err("Resident media metadata changed; reload"))}}Ok(())}
  pub(crate) fn draft(&self,edit:Option<&commands::Edit>)->Result<(Style,Vec<super::graphic_pick::Binding>)>{
   self.check()?;let Some(edit)=edit else{return Ok((self.base.clone(),self.groups.clone()))};
   let commands::Edit::SetTitleStyle{id,style}=edit else{return Err(err("Resident graphics accepts one style edit"))};
