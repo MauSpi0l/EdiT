@@ -31,6 +31,11 @@ jobs:
       - run: python scripts/e17_selective_acceptance.py
       - run: python scripts/e17_reconstruction_acceptance.py
       - run: python scripts/e17_auto_acceptance.py
+      - run: python scripts/e17_professional_acceptance.py
+      - if: runner.os == 'Linux'
+        run: python -m pip install numpy==1.26.4 Pillow==11.1.0
+      - if: runner.os == 'Linux'
+        run: python scripts/e17_real_acceptance.py
       - run: python -m pip install psutil==6.1.1
       - run: python scripts/e16_professional.py
       - if: runner.os == 'Linux'
@@ -52,4 +57,6 @@ jobs:
             e17-selective-receipt.json
             e17-reconstruction-receipt.json
             e17-auto-receipt.json
+            e17-professional-receipt.json
+            e17-real-receipt.json
           if-no-files-found: warn
