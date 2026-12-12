@@ -32,9 +32,9 @@ pub fn batch(p:&Path,out:&Path,r:&Runner)->Result<Value>{
   // Admission before allocating decoded source buffers. Region planner performs
   // stronger working/cache bound before evaluation.
   if graph.width==0||graph.height==0||graph.width>8192||graph.height>8192||j.sources.len()>128{return Err(err("invalid source geometry"))}
-  let n=graph.width*graph.height;if n as u64*16*j.sources.len()as u64>b.options.pixel_budget_bytes{return Err(err("source budget"))}
+  let active=incremental::active_sources(&graph,j.frame)?;let n=graph.width*graph.height;if n as u64*16*active.len()as u64>b.options.pixel_budget_bytes{return Err(err("source budget"))}
   let mut inputs=BTreeMap::new();let mut leases=vec![];let mut provenance=BTreeMap::new();
-  for(id,src)in &j.sources{let at=j.frame.checked_add_signed(src.offset).ok_or("temporal frame out of range")?;let s=src.frames.get(&at).ok_or("missing explicit temporal source frame")?;
+  for id in &active{let src=j.sources.get(id).ok_or("missing active temporal source")?;let at=j.frame.checked_add_signed(src.offset).ok_or("temporal frame out of range")?;let s=src.frames.get(&at).ok_or("missing explicit temporal source frame")?;
    if s.path.is_absolute()||s.sha256.len()!=64||!s.sha256.bytes().all(|v|v.is_ascii_hexdigit()){return Err(err("relative source and SHA required"))}
    let path=root.join(&s.path).canonicalize()?;if !path.starts_with(&root)||fs::metadata(&path)?.len()!=n as u64*16{return Err(err("source path/extent"))}
    let sha=s.sha256.to_ascii_lowercase();let lease=douno_media_io::verified_lease::VerifiedMediaLease::open(&path,&sha,&||r.check().is_err())?;let mut f=BufReader::new(File::open(&path)?);let mut pixels=Vec::new();pixels.try_reserve_exact(n).map_err(|_|err("source allocation"))?;for k in 0..n{if k%4096==0{r.check()?}let mut b=[0u8;16];f.read_exact(&mut b)?;let v=|j:usize|f32::from_le_bytes(b[j*4..j*4+4].try_into().unwrap());pixels.push(Pixel{rgb:[v(0),v(1),v(2)],a:v(3)});}inputs.insert(id.clone(),pixels);leases.push(lease);provenance.insert(id.clone(),json!({"frame":at,"sha256":sha}));
