@@ -326,8 +326,8 @@ impl Workspace {
   ui.label(RichText::new("Máster estéreo · escucha nativa").strong());
   #[cfg(feature="native-audio")]{
    let Some(m)=meter else{ui.small("Inactivo · usa Escuchar selección");return};
+   let db=|x:f64|if x>0.{(20.*x.log10()).max(-90.)}else{-90.};
    if let Some(read)=m.reading(){
-    let db=|x:f64|if x>0.{(20.*x.log10()).max(-90.)}else{-90.};
     for (i,name) in ["L","R"].into_iter().enumerate(){
      let peak=db(read.peak[i]);let rms=db(read.rms[i]);
      ui.horizontal(|ui|{
@@ -336,10 +336,23 @@ impl Workspace {
         .fill(if read.peak[i]>=1.{crate::desktop_ui::tokens::WARNING}else if peak>=-6.{crate::desktop_ui::tokens::ACCENT}else{crate::desktop_ui::tokens::DIALOGUE})
         .text(format!("{peak:.1} dBFS")));
      });
-     ui.small(format!("RMS {rms:.1} dBFS"));
+     ui.small(format!("RMS {rms:.1} dBFS · Hold {:.1} dBFS",db(m.held()[i])));
     }
     ui.small("Última ventana PCM entregada al dispositivo (20 ms, salvo final). No true peak ni LUFS.");
    }else{ui.small(match m.phase(){0=>"Preparando mezcla verificada…",1=>"Esperando primera ventana…",2=>"Esperando lectura…",_=>"Escucha finalizada · sin señal en vivo"});}
+   if let Some(p)=m.prepared(){if let Some(b)=p.timeline.at_submitted(m.submitted()){
+    ui.collapsing("Pistas y buses · bloque preparado en posición enviada",|ui|{
+     for (label,v) in p.tracks.iter().zip(&b.tracks).chain(p.buses.iter().zip(&b.buses)){ui.label(format!("{label} · pico {:.1} / RMS {:.1} dBFS",db(v[0]as f64),db(v[1]as f64)));}
+     ui.small(format!("{} muestras por canal · post-fader / pre-DSP máster · no medición DAC",b.frames));
+    });
+   }}
+   let (miss,under,lag,ns,first)=m.diagnostics();ui.collapsing("Diagnóstico del dispositivo",|ui|{
+    ui.label(format!("Cuadros PCM enviados {} · underruns {under} · lock misses {miss}",m.submitted()));
+    if let Some(us)=lag{ui.label(format!("Retardo informado CPAL {:.2} ms",us as f64/1000.));}
+    if let Some(us)=first{ui.label(format!("Inicio transporte → primer envío {:.2} ms",us as f64/1000.));}
+    if m.submitted()>0{ui.label(format!("Máximo tiempo tap {:.2} µs",ns as f64/1000.));}
+    ui.small("No latencia física loopback ni tiempo total de callback.");
+   });
   }
   #[cfg(not(feature="native-audio"))]ui.small("Disponible con compilación native-audio; escucha FFplay sin telemetría.");
  }

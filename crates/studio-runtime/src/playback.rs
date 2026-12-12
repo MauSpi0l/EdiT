@@ -38,17 +38,17 @@ pub fn audition_raw(path:&Path,total:u64,r:&Runner,meter:Arc<crate::audio_meter:
 }
 #[allow(clippy::too_many_arguments)]
 fn play_raw(mut file:File,r:&Runner,state:Arc<Mutex<State>>,drops:Arc<AtomicU64>,misses:Arc<AtomicU64>,reject:Arc<AtomicU64>,control:Arc<TransportControl>,total:u64,device:cpal::Device,cfg:cpal::StreamConfig,meter:Option<Arc<crate::audio_meter::Meter>>,stop_at_end:bool)->Result<()> {
- let mut tap=crate::audio_meter::Tap::default();
+ let mut tap=crate::audio_meter::Tap::default();let meter_start=Instant::now();
  let st=state.clone();let fault=control.clone();let cb=control.clone();let cancel=r.cancel.clone();let stream=device.build_output_stream(&cfg,move|data:&mut[f32],info:&cpal::OutputCallbackInfo|{
-  data.fill(0.);if cancel.load(Ordering::Acquire)||cb.device_fault(){return}let Ok(mut q)=st.try_lock()else{misses.fetch_add(1,Ordering::Relaxed);return};if !q.playing{return}
+  data.fill(0.);if cancel.load(Ordering::Acquire)||cb.device_fault(){return}let Ok(mut q)=st.try_lock()else{misses.fetch_add(1,Ordering::Relaxed);if let Some(m)=&meter{m.miss();}return};if !q.playing{return}
   let now=Instant::now();if let Some(end)=q.deadline{if now>=end{q.audible=total;q.playing=false;q.ended=true;}else{q.audible=q.audible.max(total.saturating_sub((end.saturating_duration_since(now).as_secs_f64()*RATE as f64).ceil()as u64));}return}
   if !q.started{if q.queue.len()<(4096usize.min((total-q.cursor)as usize)){return}q.started=true;}
-  let lag=info.timestamp().playback.duration_since(&info.timestamp().callback).unwrap_or_default();let lag_samples=(lag.as_secs_f64()*RATE as f64).round() as u64;
+  let reported_lag=info.timestamp().playback.duration_since(&info.timestamp().callback);let lag=reported_lag.unwrap_or_default();let lag_samples=(lag.as_secs_f64()*RATE as f64).round() as u64;
   q.audible=q.audible.max(q.cursor.saturating_sub(lag_samples).max(q.anchor));let before=q.cursor;
   let want=(data.len()/2).min(usize::try_from(total.saturating_sub(q.cursor)).unwrap_or(usize::MAX));let got=q.queue.drain_interleaved(data,want);q.cursor+=got as u64;cb.record_block(want,got);if got<want{drops.fetch_add(1,Ordering::Relaxed);}
   let final_block=q.cursor==total;
   if final_block{q.deadline=Some(now+lag+Duration::from_secs_f64((q.cursor-before)as f64/RATE as f64));}
-  drop(q);if let Some(meter)=&meter{tap.observe(&data[..got*2],meter,final_block);}
+  drop(q);if let Some(meter)=&meter{let begin=Instant::now();tap.observe(&data[..got*2],meter,final_block);meter.delivery(got,want,reported_lag.map(|d|d.as_micros()as u64),begin.elapsed().as_nanos()as u64,meter_start.elapsed().as_micros()as u64);}
  },move|_|{fault.signal_device_fault();},None)?;
  stream.play()?;state.lock().unwrap().ready=true;let mut bytes=vec![0u8;4096*8];let mut decoded=vec![[0.0;2];4096];
  while !r.cancel.load(Ordering::Acquire){if control.device_fault(){return Err(err("Native audio device failed"))}let plan={let q=state.lock().unwrap();if q.error.is_some()||(stop_at_end&&q.ended){break}q.queue.plan(q.epoch,q.cursor,total,4096)};let Some(plan)=plan else{std::thread::sleep(Duration::from_millis(4));continue};let count=plan.count;file.seek(SeekFrom::Start(plan.at*8))?;file.read_exact(&mut bytes[..count*8])?;if !decode_pcm(&bytes[..count*8],&mut decoded[..count]){return Err(err("Invalid PCM block"))}let mut q=state.lock().unwrap();let(epoch,cursor)=(q.epoch,q.cursor);if !q.queue.commit_frames(plan,epoch,cursor,&decoded[..count]){reject.fetch_add(1,Ordering::Relaxed);}}
