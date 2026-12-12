@@ -1,0 +1,57 @@
+name: E14 semantic inference
+on:
+  push:
+    branches: ['feature/editorial-e14*']
+    paths: ['providers/audio-semantic/**','scripts/e14_semantic_acceptance.py','scripts/e14_trained_model_smoke.py','scripts/e14_independent.py','crates/studio-runtime/src/audio_separation.rs','.github/workflows/editorial-e14-semantic.yml']
+  pull_request:
+    branches: [main]
+    paths: ['providers/audio-semantic/**','scripts/e14_semantic_acceptance.py','scripts/e14_trained_model_smoke.py','scripts/e14_independent.py','crates/studio-runtime/src/audio_separation.rs','.github/workflows/editorial-e14-semantic.yml']
+permissions:
+  contents: read
+jobs:
+  inference:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-audio-analysis --lib semantic_tests
+      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - name: Resolve isolated provider and build
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: |
+          cargo +1.85.0 generate-lockfile --manifest-path providers/audio-semantic/Cargo.toml
+          cargo +1.85.0 build --locked --release --manifest-path providers/audio-semantic/Cargo.toml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install onnx==1.17.0 numpy==1.26.4 psutil==6.1.1
+      - if: runner.os == 'Linux'
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { throw 'ffmpeg failed' } }
+      - run: python scripts/e14_semantic_acceptance.py
+      - if: runner.os == 'Linux'
+        run: python scripts/e14_trained_model_smoke.py
+      - if: runner.os == 'Linux'
+        run: python scripts/e14_independent.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e14-semantic-${{ matrix.os }}
+          path: |
+            e14-semantic-receipt.json
+            e14-trained-model-receipt.json
+            e14-independent-receipt.json
+            providers/audio-semantic/Cargo.lock
+          if-no-files-found: warn

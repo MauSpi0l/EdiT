@@ -5,8 +5,22 @@ use super::*;
 use douno_linear_render::{self as linear,tiles::{HdrSurfaceSink,Region,NativeCandidate,NativeLayer},compositor::Pixel};
 use std::{collections::VecDeque,process::{Child,ChildStdin,ChildStdout},sync::mpsc,time::Instant};
 const CACHE_BYTES:usize=64*1024*1024;
-pub(crate) fn requested()->bool{matches!(env::var("EDIT_HDR_SURFACE").as_deref(),Ok("resident"|"unified"))}
-fn unified_requested()->bool{cfg!(windows)&&env::var("EDIT_HDR_SURFACE").as_deref()==Ok("unified")}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum HdrRoute{Reference,Resident,Unified}
+impl HdrRoute{
+ pub(crate) fn parse(value:Option<&str>)->Result<Self>{match value{
+  None|Some("reference")=>Ok(Self::Reference),Some("resident")=>Ok(Self::Resident),Some("unified")=>Ok(Self::Unified),
+  _=>Err(err("Invalid EDIT_HDR_SURFACE; use reference, resident or unified"))
+ }}
+ pub(crate) fn configured()->Result<Self>{match env::var("EDIT_HDR_SURFACE"){
+  Ok(v)=>Self::parse(Some(&v)),Err(env::VarError::NotPresent)=>Self::parse(None),Err(_)=>Err(err("Invalid HDR route encoding"))
+ }}
+ pub(crate) fn name(self)->&'static str{match self{Self::Reference=>"cpu_pq10_pipe",Self::Resident=>"d3d11_resident_texture",Self::Unified=>"d3d11_mf_unified"}}
+}
+pub(crate) fn route_name()->&'static str{HdrRoute::configured().map(HdrRoute::name).unwrap_or("invalid")}
+pub(crate) fn requested()->bool{matches!(HdrRoute::configured(),Ok(HdrRoute::Resident|HdrRoute::Unified))}
+fn unified_requested()->Result<bool>{Ok(HdrRoute::configured()?==HdrRoute::Unified&&cfg!(windows))}
+
 fn slots(w:usize,h:usize)->usize{w.checked_mul(h).and_then(|n|n.checked_mul(4)).filter(|n|*n>0).map_or(0,|n|(CACHE_BYTES/n).min(16))}
 fn header(tag:&[u8;4],frame:u64,len:usize)->Result<[u8;16]>{
  let mut h=[0;16];h[..4].copy_from_slice(tag);h[4..8].copy_from_slice(&u32::try_from(len)?.to_le_bytes());h[8..].copy_from_slice(&frame.to_le_bytes());Ok(h)
@@ -164,10 +178,10 @@ fn classify_child(child:&mut Child,e:Box<dyn std::error::Error+Send+Sync>)->Box<
   _=>return e
  }}
 }
-pub(crate) struct Session{child:Child,tx:Option<mpsc::SyncSender<Work>>,thread:Option<std::thread::JoinHandle<()>>,cancel:Arc<AtomicBool>,lru:VecDeque<(u64,u32)>,capacity:usize,frame_bytes:usize}
+pub(crate) struct Session{child:Child,tx:Option<mpsc::SyncSender<Work>>,thread:Option<std::thread::JoinHandle<()>>,cancel:Arc<AtomicBool>,lru:VecDeque<(u64,u32)>,capacity:usize,frame_bytes:usize,unified:bool}
 impl Session{
  pub(crate) fn new(exe:&Path,j:&Path,rev:u64,digest:&str,w:usize,h:usize,scene:Option<chromium_layers::Configured>)->Result<Self>{
-  Self::new_mode(exe,j,rev,digest,w,h,scene,unified_requested())
+  Self::new_mode(exe,j,rev,digest,w,h,scene,unified_requested()?)
  }
  pub(crate) fn new_compatible(exe:&Path,j:&Path,rev:u64,digest:&str,w:usize,h:usize,scene:Option<chromium_layers::Configured>)->Result<Self>{Self::new_mode(exe,j,rev,digest,w,h,scene,false)}
  fn new_mode(exe:&Path,j:&Path,rev:u64,digest:&str,w:usize,h:usize,scene:Option<chromium_layers::Configured>,unified:bool)->Result<Self>{
@@ -200,7 +214,7 @@ impl Session{
     Work::Show{frame,slot,reply}=>(reply,pipe.show(frame,slot))
    };let ok=result.is_ok();if reply.send(result).is_err()||!ok{break}}
   });
-  let mut s=Self{child,tx:Some(tx),thread:Some(thread),cancel,lru:VecDeque::new(),capacity,frame_bytes:w*h*4};
+  let mut s=Self{child,tx:Some(tx),thread:Some(thread),cancel,lru:VecDeque::new(),capacity,frame_bytes:w*h*4,unified};
   match init.recv_timeout(Duration::from_secs(90)){
    Ok(Ok(()))=>Ok(s),Ok(Err(e))=>Err(classify_child(&mut s.child,e)),Err(_)=>Err(err("Resident GPU startup timeout"))
   }
@@ -222,8 +236,9 @@ impl Session{
    };
    let receipt=self.call(|reply|Work::Render{frame,slot,reply},Duration::from_secs(90))?;self.lru.push_back((frame,slot));records.push(receipt);
   }
-  Ok(json!({"format":"pq10_rec2020","surface":"d3d11_resident_texture","start":start,"count":count,"cache_bytes":self.lru.len()*self.frame_bytes,"cache_hits":hits,"prepare_ms":t.elapsed().as_millis(),"frames":records,"scope":"GPU surface prepared; physical display not measured"}))
+  Ok(json!({"format":"pq10_rec2020","surface":"d3d11_resident_texture","active_route":self.provider(),"start":start,"count":count,"cache_bytes":self.lru.len()*self.frame_bytes,"cache_hits":hits,"prepare_ms":t.elapsed().as_millis(),"frames":records,"scope":"GPU surface prepared; physical display not measured"}))
  }
+ pub(crate) fn provider(&self)->&'static str{if self.unified{HdrRoute::Unified.name()}else{HdrRoute::Resident.name()}}
  pub(crate) fn cached_frames(&self)->Vec<u64>{self.lru.iter().map(|(f,_)|*f).collect()}
  pub(crate) fn show(&mut self,frame:u64)->Result<Value>{let slot=self.lru.iter().find(|e|e.0==frame).ok_or("Resident frame not prepared")?.1;self.call(|reply|Work::Show{frame,slot,reply},Duration::from_secs(4))}
 }
@@ -261,3 +276,5 @@ impl Drop for Session{fn drop(&mut self){self.cancel.store(true,Ordering::Releas
   assert_eq!(native_receipt(&mut b.as_slice(),17,333666,10,2).unwrap(),65536);assert!(native_receipt(&mut b.as_slice(),18,333666,10,2).is_err());assert!(native_receipt(&mut b.as_slice(),17,333665,10,2).is_err());assert!(native_receipt(&mut b.as_slice(),17,333666,10,1).is_err());b[36]=1;assert!(native_receipt(&mut b.as_slice(),17,333666,10,2).is_err());
  }
 }
+
+#[cfg(test)]mod e13_route_tests{use super::*;#[test]fn route_is_explicit(){assert_eq!(HdrRoute::parse(None).unwrap(),HdrRoute::Reference);assert_eq!(HdrRoute::parse(Some("unified")).unwrap().name(),"d3d11_mf_unified");assert_eq!(HdrRoute::parse(Some("resident")).unwrap().name(),"d3d11_resident_texture");assert!(HdrRoute::parse(Some("typo")).is_err());}}

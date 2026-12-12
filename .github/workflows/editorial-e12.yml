@@ -1,0 +1,26 @@
+name: E12 identity exact
+on:
+  push:
+    branches: ['feature/editorial-e12*']
+  pull_request:
+    branches: ['integration/editorial-e11-ce2','main']
+    paths: ['crates/linear-render/src/identity_e12.rs','crates/linear-render/src/spatial_e12.rs','crates/studio-runtime/src/timeline_tracking.rs','crates/studio-runtime/src/tracking_cli.rs','.github/workflows/editorial-e12.yml']
+permissions:
+  contents: read
+jobs:
+  identity:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib identity_e12::'
+      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib spatial_e12::'
+      - run: cargo +1.85.0 check --locked -p douno-studio

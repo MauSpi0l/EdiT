@@ -14,22 +14,22 @@ fn cross(a:V,b:V)->V{[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0
 fn norm(a:V)->f64{dot(a,a).sqrt()}
 fn hash(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
 fn digest_ok(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
-#[derive(Clone,Copy,Deserialize)]
+#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 pub struct Intrinsics{pub fx:f64,pub fy:f64,pub cx:f64,pub cy:f64}
 impl Intrinsics{
- fn valid(self,w:usize,h:usize)->bool{[self.fx,self.fy,self.cx,self.cy].iter().all(|x|x.is_finite())&&self.fx>=0.1*w as f64&&self.fx<=100.*w as f64&&self.fy>=0.1*h as f64&&self.fy<=100.*h as f64&&(0.0..w as f64).contains(&self.cx)&&(0.0..h as f64).contains(&self.cy)}
- fn ray(self,p:[f64;2])->V{[(p[0]-self.cx)/self.fx,(p[1]-self.cy)/self.fy,1.]}
- fn project(self,p:V)->Option<[f64;2]>{if p[2]<=0.001||!p.iter().all(|v|v.is_finite()){return None}Some([self.fx*p[0]/p[2]+self.cx,self.fy*p[1]/p[2]+self.cy])}
+ pub(crate) fn valid(self,w:usize,h:usize)->bool{[self.fx,self.fy,self.cx,self.cy].iter().all(|x|x.is_finite())&&self.fx>=0.1*w as f64&&self.fx<=100.*w as f64&&self.fy>=0.1*h as f64&&self.fy<=100.*h as f64&&(0.0..w as f64).contains(&self.cx)&&(0.0..h as f64).contains(&self.cy)}
+ pub(crate) fn ray(self,p:[f64;2])->V{[(p[0]-self.cx)/self.fx,(p[1]-self.cy)/self.fy,1.]}
+ pub(crate) fn project(self,p:V)->Option<[f64;2]>{if p[2]<=0.001||!p.iter().all(|v|v.is_finite()){return None}Some([self.fx*p[0]/p[2]+self.cx,self.fy*p[1]/p[2]+self.cy])}
 }
-#[derive(Clone,Copy,Deserialize)]
+#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 pub struct Pose{pub rotation:[[f64;3];3],pub translation:V}
 impl Pose{
- fn valid(self)->bool{self.rotation.iter().flatten().chain(self.translation.iter()).all(|v|v.is_finite()&&v.abs()<=1e6)&&
+ pub(crate) fn valid(self)->bool{self.rotation.iter().flatten().chain(self.translation.iter()).all(|v|v.is_finite()&&v.abs()<=1e6)&&
  (0..3).all(|i|(0..3).all(|j|(dot(self.rotation[i],self.rotation[j])-if i==j{1.}else{0.}).abs()<=1e-6))&&
  (dot(self.rotation[0],cross(self.rotation[1],self.rotation[2]))-1.).abs()<=1e-6}
- fn rotate(self,p:V)->V{self.rotation.map(|r|dot(r,p))}
+ pub(crate) fn rotate(self,p:V)->V{self.rotation.map(|r|dot(r,p))}
  fn world(self,p:V)->V{add(self.rotate(p),self.translation)}
- fn camera(self,p:V)->V{let p=sub(p,self.translation);std::array::from_fn(|i|(0..3).map(|j|self.rotation[j][i]*p[j]).sum())}
+ pub(crate) fn camera(self,p:V)->V{let p=sub(p,self.translation);std::array::from_fn(|i|(0..3).map(|j|self.rotation[j][i]*p[j]).sum())}
 }
 #[derive(Deserialize)]pub struct Map{pub frame:u64,pub raster_sha256:String,pub metric_z_sha256:Option<String>,pub intrinsics:Intrinsics,pub camera_to_world:Option<Pose>,#[serde(default)]pub cut:bool}
 #[derive(Deserialize)]pub struct Anchor{pub frame:u64,pub id:u64,pub corners_px:[[f64;2];4]}

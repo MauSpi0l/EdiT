@@ -30,6 +30,8 @@ pub mod enhance;
 pub mod tracking;
 pub mod object_tracking;
 pub mod multi_tracking;
+pub mod identity_e12;
+pub mod spatial_e12;
 pub mod detector_native;
 pub mod temporal_motion;
 pub mod surface_tracking;
@@ -218,3 +220,5 @@ pub use douno_color::authority;
 pub fn color_vector_reference(signal:authority::Signal,codes:Option<[u32;3]>,rgb:Option<[f32;3]>,alpha:f32)->Result<authority::Vector>{let t=authority::Sandwich::prepare(signal,douno_color::craft_full::ColorPipeline::REC709,douno_color::craft_full::ColorSpace::Rec709,203.)?;match(codes,rgb){(Some(c),None)=>Ok(t.ycbcr(c,alpha)?),(None,Some(c))=>Ok(t.rgb(c,alpha)?),_=>Err("Supply exactly one encoded vector".into())}}
 
 pub mod color_program;
+
+pub mod nodal;

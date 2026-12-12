@@ -41,7 +41,7 @@ jobs:
       - name: Prepare media tools (Linux)
         if: runner.os == 'Linux'
         run: |
-          if ! command -v ffmpeg || ! command -v ffprobe; then sudo apt-get update && sudo apt-get install -y ffmpeg; fi
+          bash scripts/prepare-ubuntu-media.sh
           ffmpeg -version
           ffprobe -version
       - name: Prepare media tools (Windows)
@@ -70,6 +70,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_ref || github.sha }}
+      - name: PowerShell syntax preflight
+        run: |
+          foreach ($script in @('scripts/Install-Studio.ps1','scripts/Launch-Studio.ps1')) {
+            $tokens = $null
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD.Path $script), [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) { $errors | Write-Error; throw 'Invalid portable script syntax' }
+          }
       - name: Toolchain and lock
         run: |
           rustup toolchain install 1.85.0 --profile minimal
@@ -95,6 +103,19 @@ jobs:
         run: cargo test --locked -p douno-studio --features native-audio --lib
       - name: Release build
         run: cargo build --release --locked -p douno-studio --features desktop,native-audio
+      - name: Build actual HDR presenter for portable Studio
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw "MSVC not installed" }
+          $vc = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+          $cmd = 'call "' + $vc + '" && cl /nologo /EHsc /std:c++17 /O2 /W4 /utf-8 tools\native-hdr-presenter\main.cpp /Fo:target\release\presenter.obj /Fe:target\release\edit-hdr-presenter.exe /link d3d11.lib dxgi.lib d3dcompiler.lib user32.lib mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib dxguid.lib'
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($test in @('--self-test','--resident-self-test','--unified-self-test')) {
+            & target\release\edit-hdr-presenter.exe $test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Resolved license metadata inventory
         run: |
           $raw = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc --features douno-studio/desktop,douno-studio/native-audio
@@ -122,7 +143,11 @@ jobs:
       - name: Build receipt
         run: |
           $exe = Get-Item target/release/douno-studio.exe
+          $presenter = Get-Item target/release/edit-hdr-presenter.exe
           $receipt = @{
+            presenter_sha256 = (Get-FileHash $presenter.FullName -Algorithm SHA256).Hash
+            presenter_bytes = $presenter.Length
+            presenter_warp_contract = 'passed; not physical HDR'
             source_commit = (git rev-parse HEAD)
             lock_sha256 = (Get-FileHash Cargo.lock -Algorithm SHA256).Hash
             executable_sha256 = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
@@ -139,11 +164,15 @@ jobs:
         run: |
           $receipt = Get-Content BUILD-RECEIPT.json -Raw | ConvertFrom-Json
           $root = Join-Path $env:RUNNER_TEMP ('studio-install-' + [Guid]::NewGuid().ToString('N'))
-          $dest = & ./scripts/Install-Studio.ps1 -ExpectedCommit $receipt.source_commit -ExpectedExecutableSha256 $receipt.executable_sha256 -BundleRoot $PWD.Path -InstallRoot $root -Ffmpeg $env:DOUNO_FFMPEG -Ffprobe $env:DOUNO_FFPROBE
+          $dest = & ./scripts/Install-Studio.ps1 -ExpectedCommit $receipt.source_commit -ExpectedExecutableSha256 $receipt.executable_sha256 -ExpectedPresenterSha256 $receipt.presenter_sha256 -BundleRoot $PWD.Path -InstallRoot $root -Ffmpeg $env:DOUNO_FFMPEG -Ffprobe $env:DOUNO_FFPROBE
           if ((Get-FileHash (Join-Path $dest 'douno-studio.exe') -Algorithm SHA256).Hash -ne $receipt.executable_sha256) { throw 'Installed hash mismatch' }
           $rejected = $false
-          try { & ./scripts/Install-Studio.ps1 -ExpectedCommit $receipt.source_commit -ExpectedExecutableSha256 ('0' * 64) -BundleRoot $PWD.Path -InstallRoot $root -Ffmpeg $env:DOUNO_FFMPEG -Ffprobe $env:DOUNO_FFPROBE } catch { $rejected = $true }
+          try { & ./scripts/Install-Studio.ps1 -ExpectedCommit $receipt.source_commit -ExpectedExecutableSha256 ('0' * 64) -ExpectedPresenterSha256 $receipt.presenter_sha256 -BundleRoot $PWD.Path -InstallRoot $root -Ffmpeg $env:DOUNO_FFMPEG -Ffprobe $env:DOUNO_FFPROBE } catch { $rejected = $true }
           if (-not $rejected) { throw 'Wrong hash was accepted' }
+          if ((Get-FileHash (Join-Path $dest 'edit-hdr-presenter.exe') -Algorithm SHA256).Hash -ne $receipt.presenter_sha256) { throw 'Installed presenter hash mismatch' }
+          $rejected = $false
+          try { & ./scripts/Install-Studio.ps1 -ExpectedCommit $receipt.source_commit -ExpectedExecutableSha256 $receipt.executable_sha256 -ExpectedPresenterSha256 ('0' * 64) -BundleRoot $PWD.Path -InstallRoot (Join-Path $root 'reject') -Ffmpeg $env:DOUNO_FFMPEG -Ffprobe $env:DOUNO_FFPROBE } catch { $rejected = $true }
+          if (-not $rejected) { throw 'Wrong presenter hash was accepted' }
           Remove-Item -LiteralPath $root -Recurse -Force
       - uses: actions/upload-artifact@v4
         with:
@@ -151,6 +180,7 @@ jobs:
           if-no-files-found: error
           path: |
             target/release/douno-studio.exe
+            target/release/edit-hdr-presenter.exe
             target/mf-dxgi-probe.exe
             BUILD-RECEIPT.json
             LICENSE-INVENTORY.json
@@ -212,7 +242,7 @@ jobs:
       - run: 'cargo +1.85.0 test --locked -p douno-studio --lib timeline_scopes::'
       - run: 'cargo +1.85.0 test --locked -p douno-studio --lib timeline_color::'
       - if: runner.os == 'Linux'
-        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+        run: bash scripts/prepare-ubuntu-media.sh
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |

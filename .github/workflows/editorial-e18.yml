@@ -1,0 +1,32 @@
+name: E18 guided rotoscoping
+on:
+  push:
+    branches: ['feature/editorial-e18*']
+  pull_request:
+    branches: [main]
+    paths: ['crates/studio-runtime/src/timeline_tracking/roto.rs','crates/studio-runtime/src/desktop_sequence.rs','.github/workflows/editorial-e18.yml']
+permissions:
+  contents: read
+jobs:
+  roto:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib translated_subject_and_loss
+      - if: runner.os == 'Linux'
+        run: bash scripts/prepare-ubuntu-media.sh
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { throw 'ffmpeg failed' } }
+      - run: cargo +1.85.0 test --locked -p douno-studio --test commands e18_guided_roto_editor_transaction -- --ignored
+      - run: cargo +1.85.0 check --locked -p douno-studio --features desktop,gpu
