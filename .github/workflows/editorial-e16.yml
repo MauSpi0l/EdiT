@@ -45,6 +45,7 @@ jobs:
         run: |
           if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { throw 'ffmpeg failed' } }
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands e16_journal_nodal_audition -- --ignored
+      - run: cargo +1.85.0 test --locked -p douno-studio --test commands e17_journal_spatial_selected_frames -- --ignored
       - run: cargo +1.85.0 check --locked -p douno-studio --features gpu,desktop
       - uses: actions/upload-artifact@v4
         if: always()

@@ -43,7 +43,7 @@ impl Op{
  Self::Mix{a,b,mask,..}=>vec![(a.as_str(),Image),(b.as_str(),Image)].into_iter().chain(mask.iter().map(|m|(m.as_str(),Mask))).collect()}}
  fn active(&self,frame:u64)->Vec<(&str,Kind)>{match self{Self::FrameSwitch{base,spatial,ranges}=>vec![(if ranges.iter().any(|r|r[0]<=frame&&frame<r[1]){spatial}else{base},Kind::Image)],_=>self.deps()}}
  fn validate(&self,domain:Domain,frame:u64)->Result<()>{let valid=match self{
- Self::FrameSwitch{ranges,..}=>ranges.len()<=4096&&ranges.iter().all(|r|r[0]<r[1])&&ranges.windows(2).all(|r|r[0][1]<=r[1][0]),Self::Mesh3d{mesh}=>mesh.valid(),
+ Self::FrameSwitch{ranges,..}=>ranges.len()<=4096&&ranges.iter().all(|r|r[0]<r[1])&&ranges.windows(2).all(|r|r[0][1]<=r[1][0]),Self::Mesh3d{mesh}=>mesh.valid()&&(mesh.texture.is_none()||matches!(domain,Domain::Linear709)),
  Self::Source{source}=>identifier(source),Self::Solid{rgb,alpha}=>rgb.iter().all(|v|v.is_finite()&&v.abs()<=65504.)&&(0.0..=1.).contains(alpha),
  Self::Grade{program,..}=>{if program.detail.is_some()||!program.camera_sources.is_empty()||!program.raw_sources.is_empty(){return Err("nodal grade only accepts pointwise scene program; source interpretation/spatial detail separate".into())}program.prepare_gamut(frame,domain.gamut())?;true},
  Self::Shape{mask,centers}=>mask.validate()&&tracking::valid(centers),
