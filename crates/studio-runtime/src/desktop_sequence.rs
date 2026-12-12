@@ -15,7 +15,7 @@ enum Done { Kinetic(String,kt::Style,Vec<kt::AxisInfo>), RotoSeed(Seed), RotoDra
 enum MixAction { Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 pub struct Workspace {
- kinetic_edit:Option<(String,kt::Style,Vec<kt::AxisInfo>)>,title_edit:Option<(String,String,String)>,roto_first:u64,roto_end:u64,roto_seed:Option<(Seed,egui::TextureHandle)>,roto_points:Vec<[u32;2]>,roto_draft:Option<studio::timeline_tracking::roto::Draft>,roto_preview:Option<egui::TextureHandle>,roto_at:usize,roto_alpha:bool,roto_soft:bool,roto_reviewed:bool,
+ new_title:String,new_title_frames:i64,title_timing:Option<(String,i64,i64)>,kinetic_edit:Option<(String,kt::Style,Vec<kt::AxisInfo>)>,title_edit:Option<(String,String,String)>,roto_first:u64,roto_end:u64,roto_seed:Option<(Seed,egui::TextureHandle)>,roto_points:Vec<[u32;2]>,roto_draft:Option<studio::timeline_tracking::roto::Draft>,roto_preview:Option<egui::TextureHandle>,roto_at:usize,roto_alpha:bool,roto_soft:bool,roto_reviewed:bool,
  ot_path:String,angle_len:i64,
  seed:Option<(Seed,egui::TextureHandle)>,proposal:Option<Request>,region_size:u32,
  pair:Option<trim::Pair>,trim_edges:bool,tools:tools::Tools,
@@ -30,7 +30,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,mask_request:String::new(),max_jump:15,max_ratio:2,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,mask_request:String::new(),max_jump:15,max_ratio:2,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mix.json").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,monitor:preview::Session::new(),texture:None,waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
@@ -43,7 +43,7 @@ impl Workspace {
   self.frame=self.frame.min(v.document.sequence.frames.saturating_sub(1) as u64);
   let total=v.document.sequence.frames.max(1) as u64;self.audio_start=self.audio_start.min(total-1);self.audio_end=self.audio_end.clamp(self.audio_start+1,total);
   self.mix.tracks.retain(|id,_|v.document.sequence.tracks.iter().any(|t|&t.id==id&&matches!(t.role,Role::Dialogue|Role::Music)));self.mix.dialogue_envelopes.retain(|id,_|v.document.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id));self.mix_report=None;self.advice=None;
-  self.seed=None;self.proposal=None;self.kinetic_edit=None;self.title_edit=None;self.roto_seed=None;self.roto_draft=None;self.roto_preview=None;self.roto_points.clear();self.roto_reviewed=false;self.view=Some(v);let previous=self.selection.clone();self.selection=None;
+  self.seed=None;self.proposal=None;self.title_timing=None;self.kinetic_edit=None;self.title_edit=None;self.roto_seed=None;self.roto_draft=None;self.roto_preview=None;self.roto_points.clear();self.roto_reviewed=false;self.view=Some(v);let previous=self.selection.clone();self.selection=None;
   if let Some(id)=previous{self.select(id);}
  }
  fn select(&mut self,id:String){
@@ -239,7 +239,7 @@ impl Workspace {
  }
  pub fn update(&mut self,ctx:&egui::Context)->bool{
   self.poll(ctx);let busy=self.work.is_some();let mut back=false;
-  let mut kinetic_pick=None;let mut title_matte=None;let mut roto_pick=None;let mut roto_run=false;let mut roto_apply=false;let mut ot=None;let mut pick_seed=None;let mut follow=None;let mut mask_target=None;let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
+  let mut create_title=None;let mut kinetic_pick=None;let mut title_matte=None;let mut roto_pick=None;let mut roto_run=false;let mut roto_apply=false;let mut ot=None;let mut pick_seed=None;let mut follow=None;let mut mask_target=None;let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
   egui::TopBottomPanel::top("v2-header").show(ctx,|ui|ui.horizontal(|ui|{
    ui.label(RichText::new("douno").small());ui.heading("BY MAUCHRYS");ui.separator();ui.label(RichText::new("SEQUENCE STUDIO").color(IRIS));
    if ui.add_enabled(!busy,egui::Button::new("Volver a Compatible")).clicked(){back=true;}
@@ -379,13 +379,29 @@ impl Workspace {
        }
       });
       ui.collapsing("Tipografía y gráficos",|ui|{
+       ui.label("Crear título en el cursor");ui.text_edit_singleline(&mut self.new_title);ui.add(egui::DragValue::new(&mut self.new_title_frames).range(3..=600).suffix(" cuadros"));
+       let at=(self.frame as i64).max(item.timeline.start.ticks);let n=self.new_title_frames.min(item.timeline.end_exclusive.ticks-at);
+       if ui.add_enabled(!item.locked&&n>=3&&!self.new_title.trim().is_empty(),egui::Button::new("Crear título")).clicked(){create_title=Some((id.clone(),self.new_title.clone(),at,n));}
+
        for title in v.document.sequence.tracks.iter().filter(|t|t.role==Role::Graphics).flat_map(|t|&t.items){if let Source::Composition(comp)=&title.source{if let Some(comp)=v.document.sequence.compositions.get(comp){if comp.owner==*id{
         ui.label(&comp.text);
+        ui.horizontal_wrapped(|ui|{if ui.add_enabled(!title.locked,egui::Button::new("Eliminar título")).clicked(){action=Some(Action::Edit{ops:vec![Edit::DeleteTitle{id:title.id.clone()}]});}if ui.add_enabled(!title.locked&&title.effects.iter().any(|e|e==&format!("title-style:{}",title.id)),egui::Button::new("Editar intervalo")).clicked(){self.title_timing=Some((title.id.clone(),title.timeline.start.ticks,title.timeline.end_exclusive.ticks-title.timeline.start.ticks));}});
+        if let Some((owner,at,n))=&mut self.title_timing{if owner==&title.id{ui.add(egui::DragValue::new(at).range(item.timeline.start.ticks..=item.timeline.end_exclusive.ticks-3).prefix("Inicio "));ui.add(egui::DragValue::new(n).range(3..=600).suffix(" cuadros"));if ui.add_enabled(!title.locked,egui::Button::new("Guardar intervalo")).clicked(){action=Some(Action::Edit{ops:vec![Edit::MoveTitle{id:title.id.clone(),start_frame:*at,frames:*n}]});}}}
         if ui.add_enabled(!title.locked,egui::Button::new("Diseño y animadores avanzados")).clicked(){kinetic_pick=Some(title.id.clone());}
-        if title.effects.iter().any(|e|e==&format!("title-style:{}",title.id))&&ui.add_enabled(!title.locked,egui::Button::new("Restablecer estilo")).clicked(){action=Some(Action::Edit{ops:vec![Edit::RemoveTitleStyle{id:title.id.clone()}]});}
+        if title.effects.iter().any(|e|e==&format!("title-style:{}",title.id))&&ui.add_enabled(!title.locked,egui::Button::new("Restablecer estilo")).clicked(){let old=v.document.effects.get(&format!("title-style:{}",title.id)).and_then(|e|serde_json::from_value::<Edit>(e.parameters.clone()).ok());let op=if let Some(Edit::SetTitleStyle{style,..})=old{if let Some(hash)=style.font_sha256{let mut s=kt::Style::default();s.font_sha256=Some(hash);Edit::SetTitleStyle{id:title.id.clone(),style:s}}else{Edit::RemoveTitleStyle{id:title.id.clone()}}}else{Edit::RemoveTitleStyle{id:title.id.clone()}};action=Some(Action::Edit{ops:vec![op]});}
         if let Some((owner,s,axes))=&mut self.kinetic_edit{if owner==&title.id{ui.push_id(("kinetic",owner.as_str()),|ui|{
          ui.label("Estilo del texto");ui.color_edit_button_srgb(&mut s.rgb);ui.add(egui::Slider::new(&mut s.size,10..=600).text("Altura / 1000"));ui.add(egui::Slider::new(&mut s.tracking,-50..=300).text("Espaciado / em"));ui.add(egui::Slider::new(&mut s.position[0],-1500..=1500).text("Posición X"));ui.add(egui::Slider::new(&mut s.position[1],-1500..=1500).text("Posición Y"));ui.add(egui::Slider::new(&mut s.opacity,0..=1000).text("Opacidad"));ui.add(egui::Slider::new(&mut s.plate,0..=1000).text("Fondo"));ui.checkbox(&mut s.kern,"Kerning");ui.checkbox(&mut s.liga,"Ligaduras");
          if !axes.is_empty(){ui.collapsing("Fuente variable",|ui|{for a in axes.iter(){let mut val=s.axes.iter().find(|x|x.tag==a.tag).map_or(a.default,|x|x.milli);if ui.add(egui::Slider::new(&mut val,a.min..=a.max).text(&a.tag)).changed(){s.axes.retain(|x|x.tag!=a.tag);if val!=a.default{s.axes.push(kt::Axis{tag:a.tag.clone(),milli:val});}}}});}else{ui.small("La fuente actual no tiene ejes variables.");}
+         ui.collapsing("Relleno, contorno y revelado",|ui|{
+          let a=s.appearance.get_or_insert_with(kt::Appearance::default);
+          ui.horizontal_wrapped(|ui|{for(f,l)in [(kt::Fill::Solid,"Sólido"),(kt::Fill::Gradient,"Degradado"),(kt::Fill::Video,"Vídeo dentro del texto")]{ui.selectable_value(&mut a.fill,f,l);}});
+          if a.fill==kt::Fill::Gradient{ui.color_edit_button_srgb(&mut a.gradient);ui.add(egui::Slider::new(&mut a.angle,-360..=360).text("Ángulo"));}
+          if a.fill==kt::Fill::Video{ui.label("Fondo del recorte · usa el vídeo compuesto antes de gráficos");ui.color_edit_button_srgb(&mut a.backdrop);}
+          ui.add(egui::Slider::new(&mut a.stroke,0..=40).text("Contorno / 1000"));ui.color_edit_button_srgb(&mut a.stroke_rgb);
+          ui.add(egui::Slider::new(&mut a.shadow,0..=1000).text("Sombra"));ui.color_edit_button_srgb(&mut a.shadow_rgb);ui.add(egui::Slider::new(&mut a.shadow_offset[0],-100..=100).text("Sombra X"));ui.add(egui::Slider::new(&mut a.shadow_offset[1],-100..=100).text("Sombra Y"));
+          ui.horizontal_wrapped(|ui|{for(r,l)in [(kt::Reveal::None,"Sin revelado"),(kt::Reveal::Left,"Izquierda"),(kt::Reveal::Right,"Derecha"),(kt::Reveal::Top,"Arriba"),(kt::Reveal::Bottom,"Abajo")]{ui.selectable_value(&mut a.reveal,r,l);}});
+          ui.add(egui::Slider::new(&mut a.reveal_frames,1..=600).text("Duración revelado"));ui.add(egui::Slider::new(&mut a.feather,0..=100).text("Suavidad"));ui.add(egui::Slider::new(&mut a.arc,-120..=120).text("Arco tipográfico"));
+         });
          ui.horizontal_wrapped(|ui|{if ui.add_enabled(s.animators.len()<4,egui::Button::new("Ascenso por letra")).clicked(){s.animators.push(kt::Animator::default());}if ui.add_enabled(s.animators.len()<4,egui::Button::new("Revelado por palabra")).clicked(){let mut a=kt::Animator::default();a.unit=kt::Unit::Word;a.offset=[0,0];a.stagger=6;s.animators.push(a);}if ui.add_enabled(s.animators.len()<4,egui::Button::new("Giro y escala")).clicked(){let mut a=kt::Animator::default();a.offset=[0,0];a.scale=500;a.rotation=-45000;s.animators.push(a);}});
          let mut remove=None;for(i,a)in s.animators.iter_mut().enumerate(){ui.push_id(i,|ui|{ui.collapsing(format!("Animador {}",i+1),|ui|{
           ui.horizontal_wrapped(|ui|{for(u,l)in [(kt::Unit::Cluster,"Letras ligadas"),(kt::Unit::Word,"Palabras"),(kt::Unit::Title,"Título")]{ui.selectable_value(&mut a.unit,u,l);}});
@@ -642,6 +658,7 @@ impl Workspace {
     self.roto_draft=None;self.roto_preview=None;self.roto_reviewed=false;self.roto_seed=None;self.roto_points.clear();self.task(ctx,move|r|Ok(Done::RotoSeed(guided::pick(&dir,id,at,&r)?)));
    }
    else if roto_run{if let (Some((s,_)),Some(dir))=(&self.roto_seed,self.opened.clone()){let seed=Seed{item:s.item.clone(),revision:s.revision,digest:s.digest.clone(),frame:s.frame,w:s.w,h:s.h,rgb:s.rgb.clone()};let points=self.roto_points.clone();let soft=self.roto_soft;let first=self.roto_first;let end=self.roto_end;self.roto_draft=None;self.roto_preview=None;self.roto_reviewed=false;self.task(ctx,move|r|Ok(Done::RotoDraft(studio::timeline_tracking::roto::draft_range(&dir,&seed,points,soft,first,end,&r)?)));}}
+   else if let (Some((owner,text,at,n)),Some(dir),Some(v))=(create_title,self.opened.clone(),self.view.as_ref()){let revision=v.status.revision;self.task(ctx,move|r|{r.check()?;let font_sha256=kt::journal_font_digest(&dir)?;let change=Action::Edit{ops:vec![Edit::CreateTitle{id:format!("g:new:{revision}"),owner,text,start_frame:at,frames:n,font_sha256}]};let q=Request{expected_revision:revision,request_id:format!("new-title:{}",studio::key(&(revision,&change))?),change};commands::preview(&dir,&q)?;r.check()?;commands::commit(&dir,q)?;Ok(Done::Edited(commands::view(&dir)?))});}
    else if let (Some(id),Some(dir))=(kinetic_pick,self.opened.clone()){if let Some(v)=&self.view{let s=v.document.effects.get(&format!("title-style:{id}")).and_then(|e|serde_json::from_value::<Edit>(e.parameters.clone()).ok()).and_then(|op|if let Edit::SetTitleStyle{style,..}=op{Some(style)}else{None}).unwrap_or_default();self.task(ctx,move|r|{r.check()?;let axes=kt::journal_axes(&dir)?;r.check()?;Ok(Done::Kinetic(id,s,axes))});}}
    else if let Some((title,inside))=title_matte{if let (Some(d),Some(dir),Some(v))=(&self.roto_draft,self.opened.clone(),&self.view){if self.roto_reviewed&&d.revision==v.status.revision&&d.digest==v.status.document_sha256&&self.selection.as_deref()==Some(d.item.as_str()){match d.title_request(&dir,&title,inside){Ok(q)=>self.task(ctx,move|r|{commands::preview(&dir,&q)?;r.check()?;commands::commit(&dir,q)?;Ok(Done::Edited(commands::view(&dir)?))}),Err(e)=>self.status=e.to_string()}}}}
    else if roto_apply{if let (Some(d),Some(dir),Some(v))=(&self.roto_draft,self.opened.clone(),&self.view){if self.roto_reviewed&&d.revision==v.status.revision&&d.digest==v.status.document_sha256&&self.selection.as_deref()==Some(d.item.as_str()){if let Some(q)=d.request.clone(){self.task(ctx,move|r|{commands::preview(&dir,&q)?;r.check()?;commands::commit(&dir,q)?;Ok(Done::Edited(commands::view(&dir)?))});}}}}
