@@ -644,7 +644,7 @@ pub(crate) fn graphic_matte_binding(d:&migration::Document,op:&Edit)->Result<()>
 }
 
 fn title_style_binding(d:&migration::Document,id:&str,style:&super::typography::kinetic::Style)->Result<()>{
- let(t,i)=locate(d,id)?;let item=&d.sequence.tracks[t].items[i];if d.sequence.tracks[t].role!=Role::Graphics||!matches!(item.source,Source::Composition(_))||!style.valid()||item.effects.iter().any(|e|e!=&format!("title-style:{id}")&&e!=&format!("graphic-matte:{id}")){return Err(err("Invalid title style binding"))}Ok(())
+ let(t,i)=locate(d,id)?;let item=&d.sequence.tracks[t].items[i];if d.sequence.tracks[t].role!=Role::Graphics||!matches!(&item.source,Source::Composition(_))||!style.valid()||item.effects.iter().any(|e|e!=&format!("title-style:{id}")&&e!=&format!("graphic-matte:{id}")){return Err(err("Invalid title style binding"))}Ok(())
 }
 fn verify_typography(dir:&Path,s:&State,q:&Request)->Result<()>{
  let Action::Edit{ops}=&q.change else{return Ok(())};if !ops.iter().any(|op|matches!(op,Edit::SetTitleStyle{..}|Edit::SetTitleText{..}|Edit::RemoveTitleStyle{..})){return Ok(())}

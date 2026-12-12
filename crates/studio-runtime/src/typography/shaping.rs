@@ -13,8 +13,8 @@ fn segments(text:&str,range:std::ops::Range<usize>)->Vec<std::ops::Range<usize>>
 }
 pub fn layout(bytes:&[u8],text:&str,features:&[Feature])->Result<Layout>{layout_styled(bytes,text,features,&super::kinetic::Style::default())}
 pub fn layout_styled(bytes:&[u8],text:&str,features:&[Feature],style:&super::kinetic::Style)->Result<Layout>{
- if bytes.is_empty()||bytes.len()>32*MIB||text.trim().is_empty()||text.chars().count()>80||text.chars().any(char::is_control){return Err(err("Single-line title/font budget"))}
- let mut metrics=ttf_parser::Face::parse(bytes,0).map_err(|_|err("Unsupported font"))?;super::kinetic::configure(&mut metrics,style)?;let face=rustybuzz::Face::from_face(metrics.clone());
+ if bytes.is_empty()||bytes.len() as u64>32*MIB||text.trim().is_empty()||text.chars().count()>80||text.chars().any(char::is_control){return Err(err("Single-line title/font budget"))}
+ let mut metrics=ttf_parser::Face::parse(bytes,0).map_err(|_|err("Unsupported font"))?;super::kinetic::configure(&mut metrics,style)?;let mut face=rustybuzz::Face::from_face(metrics.clone());let variations:Vec<_>=style.axes.iter().map(|a|rustybuzz::Variation{tag:ttf_parser::Tag::from_bytes(a.tag.as_bytes().try_into().expect("validated four-byte tag")),value:a.milli as f32/1000.}).collect();face.set_variations(&variations);
  let bidi=BidiInfo::new(text,None);if bidi.paragraphs.len()!=1{return Err(err("One paragraph required"))}let para=&bidi.paragraphs[0];let(levels,runs)=bidi.visual_runs(para,para.range.clone());
  let mut glyphs=vec![];let mut pen=0i64;
  for run in runs{if run.is_empty(){continue}let rtl=levels[run.start].is_rtl();let mut items=segments(text,run);if rtl{items.reverse();}
