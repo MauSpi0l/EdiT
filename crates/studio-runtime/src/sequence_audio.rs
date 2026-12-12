@@ -95,14 +95,15 @@ fn span(i:&douno_core::project_v2::Item)->Result<(u64,u64)>{
     let c=timebase::Clock::new(i.timeline.start.rate())?;Ok((c.boundary(a)?,c.boundary(z)?))
 }
 fn intersects(a:u64,z:u64,start:u64,end:u64)->bool{a<end&&z>start}
-pub fn render(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64)->Result<Value>{render_impl(journal,out,cache,start,count,mix,r,budget_mib,None)}
-pub fn render_cached(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:&Path,block_budget_mib:u64)->Result<Value>{
+pub fn render(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64)->Result<Value>{render_impl(journal,out,cache,start,count,mix,r,budget_mib,None,None)}
+pub fn render_cached(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:&Path,block_budget_mib:u64)->Result<Value>{render_cached_metered(journal,out,cache,start,count,mix,r,budget_mib,blocks,block_budget_mib,None)}
+pub(crate) fn render_cached_metered(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:&Path,block_budget_mib:u64,meter:Option<&mut audio_graph::MeterTimeline>)->Result<Value>{
     fs::create_dir_all(cache)?;fs::create_dir_all(blocks)?;
     let a=fs::canonicalize(cache)?;let b=fs::canonicalize(blocks)?;
     if a.starts_with(&b)||b.starts_with(&a){return Err(err("Source and mix caches must be separate directories"))}
-    render_impl(journal,out,&a,start,count,mix,r,budget_mib,Some((&b,block_budget_mib)))
+    render_impl(journal,out,&a,start,count,mix,r,budget_mib,Some((&b,block_budget_mib)),meter)
 }
-fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:Option<(&Path,u64)>)->Result<Value>{
+fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:Option<(&Path,u64)>,meter:Option<&mut audio_graph::MeterTimeline>)->Result<Value>{
     if out.exists()||!(64..=32768).contains(&budget_mib){return Err(err("New output and valid cache budget required"))}
     r.check()?;
     let (doc,original,status)=commands::render_snapshot(journal)?;
@@ -199,9 +200,9 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
             let mut name=path.as_os_str().to_os_string();name.push(".dsp-state");let state=PathBuf::from(name);
             fs::create_dir_all(&state)?;let state=fs::canonicalize(state)?;
             if state.starts_with(&cache)||cache.starts_with(&state)||state.starts_with(path)||path.starts_with(&state){return Err(err("DSP state cache must be separate"))}
-            audio_graph::render_dsp_checkpointed(&mp,&pcm,start,count,r,&mix.dsp,&state)?
+            audio_graph::render_dsp_checkpointed_metered(&mp,&pcm,start,count,r,&mix.dsp,&state,meter)?
         }else{audio_graph::render_dsp(&mp,&pcm,start,count,r,&mix.dsp)?}
-    }else if let Some((path,budget))=blocks{audio_graph::render_cached(&mp,&pcm,start,count,r,path,budget)?}else{audio_graph::render(&mp,&pcm,start,count,r)?};
+    }else if let Some((path,budget))=blocks{audio_graph::render_cached_metered(&mp,&pcm,start,count,r,path,budget,meter)?}else{audio_graph::render(&mp,&pcm,start,count,r)?};
     r.check()?;
     if fingerprint(&original)?!=input{return Err(err("Sequence dependencies changed during audio export"))}
     let current=commands::status(journal)?;

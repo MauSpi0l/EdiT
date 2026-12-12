@@ -243,6 +243,7 @@ async function playHdrAsync(){
      const receipt=await call('hdr_async_take_show',{frame:at});
      if(receipt.frame!==at)throw Error('Identidad de presentación HDR inválida');
      if(!alive())break;if(receipt.skipped){dropped++;continue}presented++;setMonitorFrame(at);if(receipt.active_route)$('monitorMode').textContent='HDR PQ10 · '+receipt.active_route;
+     if(receipt.scope_sample?.ready&&receipt.scope_sample.draft===false&&receipt.revision===stamp.revision&&receipt.document_sha256===stamp.document_sha256){const s=receipt.scope_sample;$('perf').dataset.scopeSample=JSON.stringify({frame:s.frame,readback_bytes:s.readback_bytes,compile_and_setup_us:s.compile_and_setup_us,issue_us:s.issue_us,map_us:s.map_us,dispatch_gpu_ns:s.dispatch_gpu_ns,pipe_roundtrip_us:s.pipe_roundtrip_us});$('monitorMode').textContent+=' · scope '+s.frame+' · '+(s.dispatch_gpu_ns==null?'GPU sin reloj':(s.dispatch_gpu_ns/1e6).toFixed(3)+' ms GPU');}
      if(firstPaint===null)firstPaint=performance.now();
      maxAckLatenessMs=Math.max(maxAckLatenessMs,(ctx.currentTime-b.anchor-(sampleAt(at)-sampleAt(b.start))/48000)*1000);
      say('HDR A/V · '+at+' · saltos '+dropped+' · pausas '+stalls);
