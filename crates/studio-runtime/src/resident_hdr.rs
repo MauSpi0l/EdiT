@@ -148,7 +148,7 @@ impl HdrSurfaceSink for Pipe{
  }
  fn end_tile(&mut self)->Result<()>{self.packet(b"TEND",&[])}
 }
-enum Work{Render{frame:u64,slot:u32,reply:mpsc::SyncSender<Result<Value>>},Show{frame:u64,slot:u32,reply:mpsc::SyncSender<Result<Value>>}}
+enum Work{Graphic{edit:Option<commands::Edit>,reply:mpsc::SyncSender<Result<Value>>},Render{frame:u64,slot:u32,reply:mpsc::SyncSender<Result<Value>>},Show{frame:u64,slot:u32,reply:mpsc::SyncSender<Result<Value>>}}
 #[derive(Debug)]pub(crate) struct DeviceLost;
 impl std::fmt::Display for DeviceLost{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"native HDR device lost")}}
 impl std::error::Error for DeviceLost{}
@@ -164,7 +164,7 @@ fn classify_child(child:&mut Child,e:Box<dyn std::error::Error+Send+Sync>)->Box<
   _=>return e
  }}
 }
-pub(crate) struct Session{child:Child,tx:Option<mpsc::SyncSender<Work>>,thread:Option<std::thread::JoinHandle<()>>,cancel:Arc<AtomicBool>,lru:VecDeque<(u64,u32)>,capacity:usize,frame_bytes:usize}
+pub(crate) struct Session{child:Child,tx:Option<mpsc::SyncSender<Work>>,thread:Option<std::thread::JoinHandle<()>>,cancel:Arc<AtomicBool>,lru:VecDeque<(u64,u32)>,capacity:usize,frame_bytes:usize,draft_key:Option<String>}
 impl Session{
  pub(crate) fn new(exe:&Path,j:&Path,rev:u64,digest:&str,w:usize,h:usize,scene:Option<chromium_layers::Configured>)->Result<Self>{
   Self::new_mode(exe,j,rev,digest,w,h,scene,unified_requested())
@@ -179,8 +179,8 @@ impl Session{
   let thread=std::thread::spawn(move||{
    let mut pipe=Pipe{out,input,frame:0,raw:vec![],uploads:0,layers:0,uniform:0,native:unified.then(||NativeState{slots:[None,None],active:vec![],clock:0,opens:0,evictions:0,hits:0,declines:0,advance_us:0,blocked:HashMap::new(),cancel:stop.clone(),layers:0,advances:0,command_bytes:0,logical_gpu_bytes:0})};
    let cfg=linear::hdr_delivery::Settings::default();
-   let prepared=(||->Result<_>{response(&mut pipe.input,b"OKAY",None)?;let(t,mut style,_)=sequence::prepare_hdr_monitor(&journal,rev,&hash)?;style.render.provider=linear::tiles::Provider::Cpu;style.render.tile_size=style.render.tile_size.min(512);Ok((t,style))})();
-   let(t,style)=match prepared{Ok(v)=>v,Err(e)=>{let _=ready.send(Err(e));return}};
+   let prepared=(||->Result<_>{response(&mut pipe.input,b"OKAY",None)?;let(lease,t,mut style,_,_)=sequence::GraphicLease::open(&journal,rev,&hash,true)?;style.render.provider=linear::tiles::Provider::Cpu;style.render.tile_size=style.render.tile_size.min(512);Ok((lease,t,style))})();
+   let(lease,t,style)=match prepared{Ok(v)=>v,Err(e)=>{let _=ready.send(Err(e));return}};
    let mut engine=match linear::Engine::new_hdr_monitor(&t,&style,linear::budget_default(),&cfg){Ok(e)=>e,Err(e)=>{let _=ready.send(Err(e));return}};
    if engine.width as usize!=w||engine.height as usize!=h{let _=ready.send(Err(err("Resident monitor geometry changed")));return}
    let mut browser=match scene.as_ref().map(chromium_layers::DeliveryWindows::interactive).transpose(){Ok(v)=>v,Err(e)=>{let _=ready.send(Err(e));return}};
@@ -188,7 +188,9 @@ impl Session{
    let runner=Runner{cancel:stop.clone()};
    if ready.send(Ok(())).is_err(){return}
    while !stop.load(Ordering::Acquire){let Ok(work)=rx.recv()else{break};let(reply,result)=match work{
+    Work::Graphic{edit,reply}=>(reply,(||->Result<Value>{let(st,_)=lease.draft(edit.as_ref())?;engine.replace_graphics(st.motion,st.graphic_mattes,st.spatial_titles)?;Ok(json!({"revision":rev,"draft":edit.is_some(),"graphics_updates":engine.graphics_stats().updates}))})()),
     Work::Render{frame,slot,reply}=>(reply,(||->Result<Value>{
+     lease.check()?;
      if let (Some(browser),Some(scene))=(&mut browser,&scene){
       let t=Instant::now();let raw=browser.frame(frame,&runner)?;
       let bands:Vec<_>=scene.anchors.iter().map(|(anchor,index)|(*anchor,raw[*index].as_slice())).collect();
@@ -200,7 +202,7 @@ impl Session{
     Work::Show{frame,slot,reply}=>(reply,pipe.show(frame,slot))
    };let ok=result.is_ok();if reply.send(result).is_err()||!ok{break}}
   });
-  let mut s=Self{child,tx:Some(tx),thread:Some(thread),cancel,lru:VecDeque::new(),capacity,frame_bytes:w*h*4};
+  let mut s=Self{child,tx:Some(tx),thread:Some(thread),cancel,lru:VecDeque::new(),capacity,frame_bytes:w*h*4,draft_key:None};
   match init.recv_timeout(Duration::from_secs(90)){
    Ok(Ok(()))=>Ok(s),Ok(Err(e))=>Err(classify_child(&mut s.child,e)),Err(_)=>Err(err("Resident GPU startup timeout"))
   }
@@ -212,7 +214,10 @@ impl Session{
    Err(mpsc::RecvTimeoutError::Timeout)=>Err(err("Resident GPU deadline"))
   }
  }
- pub(crate) fn prepare(&mut self,start:u64,count:u32)->Result<Value>{
+ fn install_graphic(&mut self,edit:Option<commands::Edit>)->Result<()> {let key=edit.as_ref().map(serde_json::to_string).transpose()?;if self.draft_key==key{return Ok(())}self.lru.clear();self.call(|reply|Work::Graphic{edit,reply},Duration::from_secs(90))?;self.draft_key=key;Ok(())}
+ pub(crate) fn prepare_graphic_draft(&mut self,frame:u64,edit:commands::Edit)->Result<Value>{if !matches!(&edit,commands::Edit::SetTitleStyle{..}){return Err(err("Resident HDR accepts one title-style draft"))}self.install_graphic(Some(edit))?;let mut v=self.prepare_current(frame,1)?;v["draft"]=json!(true);Ok(v)}
+ pub(crate) fn prepare(&mut self,start:u64,count:u32)->Result<Value>{self.install_graphic(None)?;self.prepare_current(start,count)}
+ fn prepare_current(&mut self,start:u64,count:u32)->Result<Value>{
   let t=Instant::now();if count as usize>self.capacity{return Err(err("Resident window exceeds slots"))}
   let end=start.checked_add(count as u64).ok_or("Resident interval overflow")?;let mut hits=0;let mut records=vec![];
   for frame in start..end{
