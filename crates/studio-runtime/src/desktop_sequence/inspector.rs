@@ -7,6 +7,18 @@ pub(super) struct Panel {
     pub depth: Option<(usize, usize, Vec<Option<f64>>)>,
     pub layers: Option<Layers>,
     pub cut: usize,
+    pub path: studio::motion_path::PathDraft,
+    pub path_note: String,
+    pub hits: Vec<(u64, f64)>,
+    pub threshold: f64,
+    pub labels: std::collections::BTreeMap<u64, (f64, bool)>,
+    pub language: usize,
+    pub quick: bool,
+    pub vocabulary: String,
+    pub motion: u8,
+    pub jump: Option<u64>,
+    pub note: String,
+
     pub cues: Vec<Cue>,
     pub track: String,
     pub shift: i64,
@@ -68,7 +80,13 @@ impl Panel {
             self.slow = 0;
         }
     }
-    pub fn captions(&mut self, ui: &mut egui::Ui, v: &View) -> bool {
+    pub fn captions(
+        &mut self,
+        ui: &mut egui::Ui,
+        v: &View,
+        cursor: u64,
+        journal: Option<&std::path::Path>,
+    ) -> bool {
         ui.small("Arrastra un SRT. Selecciona la pista que acompaña a los subtítulos.");
         for t in v
             .document
@@ -87,6 +105,32 @@ impl Panel {
                 .range(-100000..=100000)
                 .prefix("Desfase (cuadros) "),
         );
+        ui.horizontal_wrapped(|ui| {
+            ui.radio_value(&mut self.motion, 0, "Fijo");
+            ui.radio_value(&mut self.motion, 1, "Subir");
+            ui.radio_value(&mut self.motion, 2, "Entrar de lado");
+        });
+        if ui.button("Guardar SRT junto al montaje").clicked() {
+            let save = || -> Result<String> {
+                use std::io::Write;
+                let raw = studio::rhythm::srt(
+                    &self.cues,
+                    v.document.sequence.profile.fps,
+                    self.shift,
+                    v.document.sequence.frames,
+                )?;
+                let path = journal.ok_or("Falta montaje")?.with_extension(format!(
+                    "{}.srt",
+                    SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
+                ));
+                std::fs::File::create_new(&path)?.write_all(raw.as_bytes())?;
+                Ok(format!("Guardado en {}", path.display()))
+            };
+            self.note = save().unwrap_or_else(|e| e.to_string());
+        }
+        ui.label(&self.note);
+        let mut split = None;
+        let mut join = None;
         let pages = self.cues.len().div_ceil(12);
         self.page = self.page.min(pages - 1);
         ui.horizontal(|ui| {
@@ -101,7 +145,13 @@ impl Panel {
         egui::ScrollArea::vertical()
             .max_height(200.)
             .show(ui, |ui| {
-                for c in self.cues.iter_mut().skip(self.page * 12).take(12) {
+                for (idx, c) in self
+                    .cues
+                    .iter_mut()
+                    .enumerate()
+                    .skip(self.page * 12)
+                    .take(12)
+                {
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::DragValue::new(&mut c.start)
@@ -115,8 +165,43 @@ impl Panel {
                         );
                     });
                     ui.text_edit_singleline(&mut c.text);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Ir").clicked() {
+                            self.jump = Some(
+                                (c.start + self.shift).clamp(0, v.document.sequence.frames - 1)
+                                    as u64,
+                            );
+                        }
+                        if ui.small_button("Dividir aquí").clicked() {
+                            split = Some(idx)
+                        }
+                        if ui.small_button("Unir siguiente").clicked() {
+                            join = Some(idx)
+                        }
+                    });
                 }
             });
+        if let Some(i) = split {
+            self.note = studio::rhythm::split(&mut self.cues, i, cursor as i64 - self.shift)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+        }
+        if let Some(i) = join {
+            if i + 1 < self.cues.len() {
+                let text = format!("{} {}", self.cues[i].text, self.cues[i + 1].text);
+                if text.chars().count() <= 80 {
+                    let right = self.cues.remove(i + 1);
+                    self.cues[i].text = text;
+                    self.cues[i].end = right.end;
+                    self.note.clear();
+                } else {
+                    self.note = "La unión supera 80 caracteres".into()
+                }
+            } else {
+                self.note = "Es la última frase".into()
+            }
+        }
         ui.button("Crear títulos de esta página").clicked()
     }
 }
@@ -270,5 +355,93 @@ impl Panel {
             }
         }
         request
+    }
+}
+
+impl Panel {
+    pub fn marks(&mut self, ui: &mut egui::Ui, frame: u64) {
+        if self.hits.is_empty() {
+            return;
+        }
+        ui.collapsing("Ritmo de la mezcla", |ui| {
+            let max = self.hits.iter().map(|x| x.1).fold(2.1, f64::max);
+            ui.add(
+                egui::Slider::new(&mut self.threshold, 2.0..=max)
+                    .logarithmic(true)
+                    .text("Fuerza mínima"),
+            );
+            let active = || self.hits.iter().filter(|(_, s)| *s >= self.threshold);
+            ui.label(format!("{} sugerencias", active().count()));
+            ui.horizontal(|ui| {
+                if ui.button("Anterior").clicked() {
+                    self.jump = active().rev().find(|x| x.0 < frame).map(|x| x.0)
+                }
+                if ui.button("Siguiente").clicked() {
+                    self.jump = active().find(|x| x.0 > frame).map(|x| x.0)
+                }
+            });
+            if let Some(&(f, score)) = self.hits.iter().find(|x| x.0 == frame) {
+                ui.horizontal_wrapped(|ui| {
+                    for (name, want) in [("Me sirve", true), ("Ignorar", false)] {
+                        if ui
+                            .selectable_label(
+                                self.labels.get(&f).is_some_and(|x| x.1 == want),
+                                name,
+                            )
+                            .clicked()
+                        {
+                            self.labels.insert(f, (score, want));
+                        }
+                    }
+                });
+            }
+            let learned =
+                studio::rhythm::calibrate(&self.labels.values().copied().collect::<Vec<_>>());
+            if ui
+                .add_enabled(
+                    learned.is_some(),
+                    egui::Button::new("Ajustar con mis ejemplos"),
+                )
+                .on_hover_text("Marca al menos un golpe útil y otro que quieras ignorar")
+                .clicked()
+            {
+                self.threshold = learned.unwrap()
+            }
+            if ui.button("Restablecer sugerencias").clicked() {
+                self.threshold = 2.;
+                self.labels.clear()
+            }
+            ui.small("Usa Cortar en la marca elegida. Al editar se borra el análisis.");
+        });
+    }
+    pub fn draw_path(&mut self, ui: &mut egui::Ui, s: &mut kt::Style, duration: u16, start: u64) {
+        use kurbo::ParamCurve;
+        ui.collapsing("Dibujar trayectoria", |ui| {
+ ui.small("Arrastra los extremos y los dos controles interiores. El centro representa el centro del cuadro.");
+ let (rect,_)=ui.allocate_exact_size(Vec2::new(ui.available_width().max(80.),160.),egui::Sense::hover());
+ let paint=ui.painter();paint.rect_filled(rect,3.,Color32::from_gray(24));
+ let screen=|x:f64,y:f64|rect.center()+Vec2::new(x as f32*rect.width(),y as f32*rect.height())/3000.;
+ let pts=self.path.points.map(|[x,y]|screen(x as f64,y as f64));
+ for pair in [[pts[0],pts[1]],[pts[2],pts[3]]]{paint.line_segment(pair,Stroke::new(1.,Color32::GRAY));}
+ let curve=self.path.curve();
+ paint.add(egui::Shape::line((0..=64).map(|i|{let p=curve.eval(i as f64/64.);screen(p.x,p.y)}).collect(),Stroke::new(2.,Color32::LIGHT_BLUE)));
+ for (i,p) in pts.iter().enumerate(){
+ let res=ui.interact(Rect::from_center_size(*p,Vec2::splat(16.)),ui.id().with(("path",i)),egui::Sense::drag());
+ if res.dragged(){if let Some(q)=res.interact_pointer_pos(){let d=q-rect.center();self.path.points[i]=[d.x/rect.width(),d.y/rect.height()].map(|v|(3000.*v).round().clamp(-1500.,1500.) as i32);}}
+ paint.circle_filled(*p,5.,if i==0||i==3{Color32::WHITE}else{Color32::LIGHT_RED});
+ }
+ ui.checkbox(&mut self.path.constant,"Uniformar recorrido");ui.checkbox(&mut self.path.ease,"Arranque y frenado suaves");
+ ui.add(egui::Slider::new(&mut self.path.samples,2..=32).text("Claves"));
+ if ui.button("Invertir trazado").clicked(){self.path.points.reverse()}
+ if ui.button("Restablecer trazado").clicked(){self.path=Default::default()}
+ let marks:Vec<_>=self.hits.iter().filter(|&&(frame,score)|frame>=start && frame<start+u64::from(duration)&&score>=self.threshold).map(|x|(x.0-start) as u16).collect();
+ let manual=ui.button("Reemplazar claves del borrador").clicked();
+ let sync=ui.add_enabled((2..=32).contains(&marks.len()),egui::Button::new(format!("Sincronizar con {} golpes",marks.len()))).on_hover_text("Usa de 2 a 32 golpes dentro del título. Ajusta la fuerza mínima en Ritmo de la mezcla.").clicked();
+ if manual || sync {
+ let ok=if sync{ self.path.on_hits(s,duration,&marks) }else{self.path.apply(s,duration)};
+ self.path_note=if ok{"Confirma el estilo para guardar el movimiento"}else{"Separa los puntos y usa dos cuadros o más"}.into();
+ }
+ ui.small(&self.path_note);
+ });
     }
 }

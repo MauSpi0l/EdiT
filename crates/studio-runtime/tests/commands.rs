@@ -765,3 +765,26 @@ fn e243_audio_and_captions() {
  f.request(3,"undo-captions",Action::Undo).unwrap();
  assert_eq!(f.status().document_sha256,v.status.document_sha256);
 }
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn e34_rhythm_and_animated_captions() {
+    use douno_studio::{rhythm::{review, Review}, sequence_audio::Mix, studio_tools::*};
+    let f = Fixture::new_mode(true);
+    let j = f.journal();
+    let v = commands::view(&j).unwrap();
+    let mix = Mix {
+        expected_revision: Some(v.status.revision),
+        expected_document_sha256: Some(v.status.document_sha256.clone()),
+        ..Default::default()
+    };
+    let analyze = || review(&j, &f.0.join("cache"), 5, 35, &mix, None, &Default::default());
+    assert!(matches!(analyze().unwrap(), Review::Hits(_)));
+    let track = &v.document.sequence.tracks.iter().find(|t|t.items.iter().any(|i|i.id==RED)).unwrap().id;
+    let font = douno_studio::typography::kinetic::journal_font_digest(&j).unwrap();
+    let action = animated_titles(&v, track, &[Cue{start:20,end:50,text:"Diálogo".into()}],0,font,1).unwrap();
+    f.request(0,"animated",action).unwrap();
+    assert!(analyze().is_err());
+    f.request(1,"undo-animation",Action::Undo).unwrap();
+    assert_eq!(f.status().document_sha256,v.status.document_sha256);
+}

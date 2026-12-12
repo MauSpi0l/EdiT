@@ -11,9 +11,9 @@ mod nodes;
 const IRIS:Color32=Color32::from_rgb(166,160,244);
 use studio::timeline_tracking::guided::{self,Seed};
 use studio::typography::kinetic as kt;
-enum Done { Depth((usize,usize,Vec<Option<f64>>)), Copies(studio::studio_tools::Layers), Comparison(String), Kinetic(String,kt::Style,Vec<kt::AxisInfo>), RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
+enum Done { Review(studio::rhythm::Review), Depth((usize,usize,Vec<Option<f64>>)), Copies(studio::studio_tools::Layers), Comparison(String), Kinetic(String,kt::Style,Vec<kt::AxisInfo>), RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
 #[derive(Clone,Copy)]
-enum MixAction { Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
+enum MixAction { Listen(bool), Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 #[derive(Clone,Copy,PartialEq,Eq)]enum GraphicTool{Move,Scale,Rotate,Tilt,Depth}
 fn shift_pair(a:[i16;2],delta:i16,lo:i16,hi:i16)->[i16;2]{let d=delta.clamp(lo-a[0].min(a[1]),hi-a[0].max(a[1]));[a[0]+d,a[1]+d]}
@@ -45,7 +45,7 @@ impl Workspace {
   self.runner=Runner::default();let r=self.runner.clone();let c=ctx.clone();let(tx,rx)=mpsc::channel();self.work=Some(rx);self.status="Procesando…".into();
   std::thread::spawn(move||{let _=tx.send(f(r));c.request_repaint();});
  }
- fn set_view(&mut self,v:View){self.panel.depth=None;self.panel.layers=None;self.panel.report.clear();
+ fn set_view(&mut self,v:View){self.panel.hits.clear();self.panel.labels.clear();self.panel.depth=None;self.panel.layers=None;self.panel.report.clear();
   if let Some(h)=&self.native_graphic{h.clear();}self.graphic_gesture=None;self.pick_scene=None;
   let prior=self.kinetic_edit.take();
   self.frame=self.frame.min(v.document.sequence.frames.saturating_sub(1) as u64);
@@ -92,6 +92,8 @@ impl Workspace {
      Ok(Done::MixLoaded(m))=>{self.mix=m;self.mix_report=None;self.status="Perfil de mezcla cargado".into();self.request(ctx);}
      Ok(Done::Copies(layers))=>{self.panel.layers=Some(layers);self.status="Elige las pistas que deseas añadir en el mezclador.".into();}
      Ok(Done::Depth(d))=>{self.panel.depth=Some(d);self.status="Mapa de profundidad listo".into();}
+     Ok(Done::Review(studio::rhythm::Review::Speech(c)))=>{self.panel.cues=c;self.panel.shift=0;self.panel.page=0;self.panel.note.clear();self.status="Abre Subtítulos para revisar la transcripción".into();}
+     Ok(Done::Review(studio::rhythm::Review::Hits(h)))=>{self.status=format!("{} golpes detectados · revisa Ritmo de la mezcla",h.len());self.panel.hits=h;self.panel.threshold=2.;self.panel.labels.clear();}
      Ok(Done::Comparison(report))=>{self.panel.report=report;self.status="Comparación lista".into();}
      Ok(Done::MixSaved)=>{self.status="Perfil de mezcla guardado".into();self.request(ctx);}
      Ok(Done::Analyzed(k,a))=>{self.advice=Some((k,a));self.status="Análisis acústico completado; revisa la propuesta".into();self.request(ctx);}
@@ -235,11 +237,18 @@ impl Workspace {
     ui.separator();ui.label("Ajuste de mezcla");
     ui.small("El ajuste se guarda junto al proyecto.");
     ui.horizontal(|ui|{if ui.button("Guardar nuevo").clicked(){action=Some(MixAction::Save);}if ui.button("Cargar").clicked(){action=Some(MixAction::Load);}});
-    ui.separator();ui.label("Exportación WAV · rango en cuadros");
+    ui.separator();ui.label("Rango de mezcla · cuadros");
     ui.horizontal(|ui|{if ui.button("Desde cursor").clicked(){self.audio_start=self.frame.min(total-1);self.audio_end=self.audio_end.max(self.audio_start+1);}if ui.button("Todo").clicked(){self.audio_start=0;self.audio_end=total;}});
     ui.add(egui::DragValue::new(&mut self.audio_start).range(0..=total-1).prefix("Inicio "));
     self.audio_end=self.audio_end.clamp(self.audio_start+1,total);
     ui.add(egui::DragValue::new(&mut self.audio_end).range(self.audio_start+1..=total).prefix("Fin "));
+    if ui.button("Detectar golpes · hasta 30 s").clicked(){action=Some(MixAction::Listen(false));}
+    ui.horizontal_wrapped(|ui|{for (i,l) in ["Español","Inglés","Detectar idioma"].into_iter().enumerate(){ui.radio_value(&mut self.panel.language,i,l);}});
+    ui.checkbox(&mut self.panel.quick,"Modelo ligero");
+    ui.add(egui::TextEdit::singleline(&mut self.panel.vocabulary).hint_text("Nombres y términos del diálogo").char_limit(180));
+    if self.panel.cues.is_empty(){
+     if ui.button("Transcribir selección · hasta 10 min").clicked(){action=Some(MixAction::Listen(true));}
+    }else{ui.menu_button("Nueva transcripción",|ui|{if ui.button("Reemplazar borrador de subtítulos").clicked(){action=Some(MixAction::Listen(true));ui.close_menu();}});}
     ui.small("Crear copias junto al proyecto sin cambiar el montaje");
     if ui.button("Separar por sonido · hasta 30 min").on_hover_text("Separa graves, golpes, armonía y resto en archivos de audio").clicked(){action=Some(MixAction::Separate);}
     if ui.button("Reducir reverberación · hasta 30 s").on_hover_text("Guarda el diálogo y el sonido retirado para comparar").clicked(){action=Some(MixAction::Room);}
@@ -299,7 +308,7 @@ impl Workspace {
         if !path.is_file()||path.metadata()?.len()>1048576{return Err("Elige un SRT de hasta 1 MB".into())}
         studio::studio_tools::parse_srt(&std::fs::read_to_string(&path)?,v.document.sequence.profile.fps)
        };
-       self.panel.cues.clear();
+
        match read(){Ok(c)=>{self.panel.cues=c;self.panel.page=0;self.panel.shift=0;self.status="Abre Subtítulos para revisar los textos".into();},Err(e)=>self.status=e.to_string()}
       }else{self.status="Abre el montaje antes de añadir subtítulos".into();}
      }else if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("otio")){self.panel.reference=Some(path.clone());self.ot_path=path.to_string_lossy().into_owned();self.panel.report.clear();}
@@ -324,7 +333,9 @@ impl Workspace {
       if ui.add_enabled(v.status.redo_depth>0,egui::Button::new("Rehacer")).clicked(){action=Some(Action::Redo);}
      });
      ui.collapsing("Profundidad estéreo",|ui|depth=self.panel.depth_ui(ui,self.frame,v.document.sequence.frames.saturating_sub(1) as u64));
-     ui.collapsing("Subtítulos",|ui|{captions=self.panel.captions(ui,v);});
+     ui.collapsing("Subtítulos",|ui|{captions=self.panel.captions(ui,v,self.frame,self.opened.as_deref());});
+     self.panel.marks(ui,self.frame);
+     if let Some(f)=self.panel.jump.take(){self.frame=f;seek=true;}
      ui.collapsing("Comparar cortes",|ui|{
       ui.small("Arrastra un OTIO de referencia. Se comparan los cortes de imagen, sin cambiar el montaje.");
       if let Some(p)=&self.panel.reference{ui.label(p.file_name().unwrap_or_default().to_string_lossy());compare=ui.button("Comparar con el montaje").clicked();}
@@ -460,7 +471,7 @@ impl Workspace {
          ui.label("Estilo del texto");ui.color_edit_button_srgb(&mut s.rgb);ui.add(egui::Slider::new(&mut s.size,10..=600).text("Altura / 1000"));ui.add(egui::Slider::new(&mut s.tracking,-50..=300).text("Espaciado / em"));ui.add(egui::Slider::new(&mut s.position[0],-1500..=1500).text("Posición X"));ui.add(egui::Slider::new(&mut s.position[1],-1500..=1500).text("Posición Y"));ui.add(egui::Slider::new(&mut s.opacity,0..=1000).text("Opacidad"));ui.add(egui::Slider::new(&mut s.plate,0..=1000).text("Fondo"));ui.checkbox(&mut s.kern,"Kerning");ui.checkbox(&mut s.liga,"Ligaduras");ui.collapsing("Transformación de objeto",|ui|{let mut o=s.object.unwrap_or_default();ui.add(egui::Slider::new(&mut o.scale,100..=4000).text("Escala / 1000"));if s.spatial.is_none(){ui.add(egui::Slider::new(&mut o.rotation,-360000..=360000).text("Giro / 1000°"));ui.add(egui::Slider::new(&mut o.pivot[0],-1000..=1000).text("Pivote X"));ui.add(egui::Slider::new(&mut o.pivot[1],-1000..=1000).text("Pivote Y"));}s.object=(o!=kt::ObjectTransform::default()).then_some(o);});
          ui.collapsing("OpenType avanzado",|ui|{ui.label("Idioma BCP 47 (vacío: automático)");ui.text_edit_singleline(&mut s.language);for tag in kt::FEATURES{let mut on=s.features.iter().any(|v|v==tag);if ui.checkbox(&mut on,tag).changed(){s.features.retain(|v|v!=tag);if on{s.features.push(tag.to_string());}}}});
          ui.horizontal_wrapped(|ui|{if ui.button("Copiar diseño a plantilla de sesión").clicked(){self.style_template=Some(s.clone());}if let Some(t)=&self.style_template{if ui.button("Reutilizar diseño").clicked(){let mut next=t.clone();next.font_sha256=s.font_sha256.clone();next.axes.clear();*s=next;}}});
-         ui.collapsing("Fotogramas clave · posición 2D",|ui|{if s.spatial.is_some(){ui.small("Curva 2D conservada; inactiva en 3D.");return}let at=self.frame as i64-title.timeline.start.ticks;if (0..title.timeline.end_exclusive.ticks-title.timeline.start.ticks).contains(&at)&&at<600{let at=at as u16;ui.label(format!("Cuadro local {at}"));if ui.button("Añadir/actualizar clave desde posición X/Y").clicked(){s.put_position_key(at,s.position,true);}if ui.button("Eliminar clave en cursor").clicked(){s.position_keys.retain(|k|k.frame!=at);}}let duration=(title.timeline.end_exclusive.ticks-title.timeline.start.ticks).clamp(1,600) as u16;inspector::curve(ui,s,duration);let (strip,_)=ui.allocate_exact_size(Vec2::new(ui.available_width().max(40.),48.),egui::Sense::hover());let x=|f:u16|strip.left()+4.+(strip.width()-8.)*f as f32/(duration-1).max(1) as f32;let y=strip.center().y;ui.painter().line_segment([egui::pos2(x(0),y),egui::pos2(x(duration-1),y)],Stroke::new(1.,Color32::GRAY));let mut retime=None;for(i,k)in s.position_keys.iter().enumerate(){let p=egui::pos2(x(k.frame.min(duration-1)),y);let r=ui.interact(Rect::from_center_size(p,Vec2::splat(16.)),ui.id().with(("pos-key",i)),egui::Sense::click_and_drag());ui.painter().add(egui::Shape::convex_polygon(vec![p+Vec2::new(0.,-5.),p+Vec2::new(5.,0.),p+Vec2::new(0.,5.),p+Vec2::new(-5.,0.)],IRIS,Stroke::NONE));if r.dragged(){if let Some(p)=r.interact_pointer_pos(){let n=((p.x-strip.left()-4.)/(strip.width()-8.)*(duration-1)as f32).round().clamp(0.,(duration-1)as f32)as u16;retime=Some((i,n));}}else if r.clicked(){self.frame=(title.timeline.start.ticks+k.frame as i64)as u64;seek=true;}}if let Some((i,n))=retime{s.retime_position_key(i,n,duration);}let mut remove=None;for (i,k) in s.position_keys.iter_mut().enumerate(){ui.horizontal_wrapped(|ui|{ui.label(format!("◆ {}",k.frame));ui.add(egui::DragValue::new(&mut k.position[0]).range(-1500..=1500).prefix("X "));ui.add(egui::DragValue::new(&mut k.position[1]).range(-1500..=1500).prefix("Y "));ui.checkbox(&mut k.smooth,"Suave");if ui.button("Ir").clicked(){self.frame=(title.timeline.start.ticks+k.frame as i64) as u64;seek=true;}if ui.button("×").clicked(){remove=Some(i);}});}if let Some(i)=remove{s.position_keys.remove(i);}});
+         ui.collapsing("Fotogramas clave · posición 2D",|ui|{if s.spatial.is_some(){ui.small("Curva 2D conservada; inactiva en 3D.");return}let at=self.frame as i64-title.timeline.start.ticks;if (0..title.timeline.end_exclusive.ticks-title.timeline.start.ticks).contains(&at)&&at<600{let at=at as u16;ui.label(format!("Cuadro local {at}"));if ui.button("Añadir/actualizar clave desde posición X/Y").clicked(){s.put_position_key(at,s.position,true);}if ui.button("Eliminar clave en cursor").clicked(){s.position_keys.retain(|k|k.frame!=at);}}let duration=(title.timeline.end_exclusive.ticks-title.timeline.start.ticks).clamp(1,600) as u16;self.panel.draw_path(ui,s,duration,title.timeline.start.ticks as u64);inspector::curve(ui,s,duration);let (strip,_)=ui.allocate_exact_size(Vec2::new(ui.available_width().max(40.),48.),egui::Sense::hover());let x=|f:u16|strip.left()+4.+(strip.width()-8.)*f as f32/(duration-1).max(1) as f32;let y=strip.center().y;ui.painter().line_segment([egui::pos2(x(0),y),egui::pos2(x(duration-1),y)],Stroke::new(1.,Color32::GRAY));let mut retime=None;for(i,k)in s.position_keys.iter().enumerate(){let p=egui::pos2(x(k.frame.min(duration-1)),y);let r=ui.interact(Rect::from_center_size(p,Vec2::splat(16.)),ui.id().with(("pos-key",i)),egui::Sense::click_and_drag());ui.painter().add(egui::Shape::convex_polygon(vec![p+Vec2::new(0.,-5.),p+Vec2::new(5.,0.),p+Vec2::new(0.,5.),p+Vec2::new(-5.,0.)],IRIS,Stroke::NONE));if r.dragged(){if let Some(p)=r.interact_pointer_pos(){let n=((p.x-strip.left()-4.)/(strip.width()-8.)*(duration-1)as f32).round().clamp(0.,(duration-1)as f32)as u16;retime=Some((i,n));}}else if r.clicked(){self.frame=(title.timeline.start.ticks+k.frame as i64)as u64;seek=true;}}if let Some((i,n))=retime{s.retime_position_key(i,n,duration);}let mut remove=None;for (i,k) in s.position_keys.iter_mut().enumerate(){ui.horizontal_wrapped(|ui|{ui.label(format!("◆ {}",k.frame));ui.add(egui::DragValue::new(&mut k.position[0]).range(-1500..=1500).prefix("X "));ui.add(egui::DragValue::new(&mut k.position[1]).range(-1500..=1500).prefix("Y "));ui.checkbox(&mut k.smooth,"Suave");if ui.button("Ir").clicked(){self.frame=(title.timeline.start.ticks+k.frame as i64) as u64;seek=true;}if ui.button("×").clicked(){remove=Some(i);}});}if let Some(i)=remove{s.position_keys.remove(i);}});
          if !axes.is_empty(){ui.collapsing("Fuente variable",|ui|{for a in axes.iter(){let mut val=s.axes.iter().find(|x|x.tag==a.tag).map_or(a.default,|x|x.milli);if ui.add(egui::Slider::new(&mut val,a.min..=a.max).text(&a.tag)).changed(){s.axes.retain(|x|x.tag!=a.tag);if val!=a.default{s.axes.push(kt::Axis{tag:a.tag.clone(),milli:val});}}}});}else{ui.small("La fuente actual no tiene ejes variables.");}
          ui.collapsing("Texto 3D · geometría y luz",|ui|{
           let mut enabled=s.spatial.is_some();if ui.checkbox(&mut enabled,"Extrusión 3D real").changed(){if enabled{s.spatial=Some(douno_linear_render::spatial_title::Config::default());}else{s.spatial=None;}}
@@ -699,6 +710,7 @@ impl Workspace {
      let painter=ui.painter();
      let clip=ui.clip_rect();
      let ruler_rect=Rect::from_min_max(egui::pos2(x0,canvas.top()),egui::pos2(canvas.right(),y0));
+     for &(mark,strength) in &self.panel.hits{if strength>=self.panel.threshold{let x=x0+mark as f32*scale;painter.line_segment([egui::pos2(x,y0-8.),egui::pos2(x,y0)],Stroke::new(2.,Color32::GOLD));}}
      let rr=ui.interact(ruler_rect,ui.id().with("ruler"),egui::Sense::click_and_drag());
      if !busy&&(rr.clicked()||rr.dragged()){if let Some(p)=rr.interact_pointer_pos(){self.frame=(((p.x-x0)/scale).round().max(0.) as u64).min(max);seek=true;}}
      let step=[1i64,5,15,30,60,150,300,900,1800].into_iter().find(|s|*s as f32*scale>=55.).unwrap_or(1800);
@@ -785,12 +797,12 @@ impl Workspace {
     if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){
      let rev=v.status.revision;
      if captions{
-      let track=self.panel.track.clone();let shift=self.panel.shift;
+      let motion=self.panel.motion;let track=self.panel.track.clone();let shift=self.panel.shift;
       let cues=self.panel.cues.iter().skip(self.panel.page*12).take(12).cloned().collect::<Vec<_>>();
       self.task(ctx,move|r|{
        let v=commands::view(&j)?;
        if v.status.revision!=rev{return Err("El montaje cambió".into())}
-       let change=studio::studio_tools::titles(&v,&track,&cues,shift,kt::journal_font_digest(&j)?)?;
+       let change=studio::studio_tools::animated_titles(&v,&track,&cues,shift,kt::journal_font_digest(&j)?,motion)?;
        let q=Request{expected_revision:rev,request_id:format!("subtitles-{rev}"),change};
        commands::preview_impact(&j,&q)?;r.check()?;commands::commit(&j,q)?;Ok(Done::Edited(commands::view(&j)?))
       });
@@ -831,7 +843,13 @@ impl Workspace {
    }
    else if let Some(a)=action{self.edit(ctx,a);}
    else if render{if let (Some(j),Some(v))=(&self.opened,&self.view){let j=j.clone();let expected=(v.status.revision,v.status.document_sha256.clone());let out=PathBuf::from(&self.output);let cache=self.cache.clone();self.task(ctx,move|r|Ok(Done::Rendered(studio::sequence::render_checked(&j,&out,&cache,&r,2048,Some(expected))?)));}}
-   else if let Some(m)=mix_action{match m{MixAction::Insert=>{if let (Some(l),Some(j))=(self.panel.layers.clone(),self.opened.clone()){self.task(ctx,move|r|Ok(Done::Edited(l.insert(&j,&r)?)));}},MixAction::Separate=>self.export_mix(ctx,false,Some(false)),MixAction::Room=>self.export_mix(ctx,false,Some(true)),MixAction::Wav=>self.export_mix(ctx,false,None),MixAction::Video=>self.export_mix(ctx,true,None),MixAction::Audition=>{if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){let cache=self.cache.clone();let blocks=cache.with_extension("mix-blocks");let out=PathBuf::from(&self.audition_output);let mut mix=self.mix.clone();mix.expected_revision=Some(v.status.revision);mix.expected_document_sha256=Some(v.status.document_sha256.clone());let Ok((start,count))=studio::editorial::audio_range(&v.document,self.audio_start,self.audio_end) else {self.status="Intervalo de audio inválido".into();return back};self.task(ctx,move|r|Ok(Done::Auditioned(studio::audio_intelligence::audition_sequence(&j,&out,&cache,&blocks,start,count,&mix,&r)?)));}},MixAction::Analyze=>{if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){let cache=self.cache.clone();let blocks=cache.with_extension("mix-blocks");let mix=self.mix.clone();let Ok((start,count))=studio::editorial::audio_range(&v.document,self.audio_start,self.audio_end) else {self.status="Intervalo de audio inválido".into();return back};let voice=self.voice_intent;self.task(ctx,move|r|{let k=studio::key(&mix)?;let a=studio::audio_intelligence::recommend_sequence(&j,&cache,&blocks,start,count,&mix,voice,&r)?;Ok(Done::Analyzed(k,a))});}},MixAction::Save|MixAction::Load=>{if let Some(j)=self.opened.clone(){let path=PathBuf::from(&self.mix_path);let mix=self.mix.clone();self.task(ctx,move|r|{r.check()?;match m{MixAction::Save=>{studio::sequence_audio::save_profile(&j,&path,&mix)?;Ok(Done::MixSaved)},MixAction::Load=>Ok(Done::MixLoaded(studio::sequence_audio::load_profile(&j,&path)?)),_=>unreachable!()}});}}}}
+   else if let Some(m)=mix_action{match m{MixAction::Listen(voice)=>{
+ if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){
+ let mut mix=self.mix.clone();mix.expected_revision=Some(v.status.revision);mix.expected_document_sha256=Some(v.status.document_sha256.clone());
+ let cache=self.cache.clone();let (a,b)=(self.audio_start,self.audio_end);let lang=["es","en","auto"][self.panel.language];let vocabulary=self.panel.vocabulary.clone();let quick=self.panel.quick;
+ self.task(ctx,move|r|Ok(Done::Review(studio::rhythm::review(&j,&cache,a,b,&mix,voice.then_some(studio::rhythm::Speech{language:lang,vocabulary:&vocabulary,quick}),&r)?)));
+ }
+ },MixAction::Insert=>{if let (Some(l),Some(j))=(self.panel.layers.clone(),self.opened.clone()){self.task(ctx,move|r|Ok(Done::Edited(l.insert(&j,&r)?)));}},MixAction::Separate=>self.export_mix(ctx,false,Some(false)),MixAction::Room=>self.export_mix(ctx,false,Some(true)),MixAction::Wav=>self.export_mix(ctx,false,None),MixAction::Video=>self.export_mix(ctx,true,None),MixAction::Audition=>{if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){let cache=self.cache.clone();let blocks=cache.with_extension("mix-blocks");let out=PathBuf::from(&self.audition_output);let mut mix=self.mix.clone();mix.expected_revision=Some(v.status.revision);mix.expected_document_sha256=Some(v.status.document_sha256.clone());let Ok((start,count))=studio::editorial::audio_range(&v.document,self.audio_start,self.audio_end) else {self.status="Intervalo de audio inválido".into();return back};self.task(ctx,move|r|Ok(Done::Auditioned(studio::audio_intelligence::audition_sequence(&j,&out,&cache,&blocks,start,count,&mix,&r)?)));}},MixAction::Analyze=>{if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){let cache=self.cache.clone();let blocks=cache.with_extension("mix-blocks");let mix=self.mix.clone();let Ok((start,count))=studio::editorial::audio_range(&v.document,self.audio_start,self.audio_end) else {self.status="Intervalo de audio inválido".into();return back};let voice=self.voice_intent;self.task(ctx,move|r|{let k=studio::key(&mix)?;let a=studio::audio_intelligence::recommend_sequence(&j,&cache,&blocks,start,count,&mix,voice,&r)?;Ok(Done::Analyzed(k,a))});}},MixAction::Save|MixAction::Load=>{if let Some(j)=self.opened.clone(){let path=PathBuf::from(&self.mix_path);let mix=self.mix.clone();self.task(ctx,move|r|{r.check()?;match m{MixAction::Save=>{studio::sequence_audio::save_profile(&j,&path,&mix)?;Ok(Done::MixSaved)},MixAction::Load=>Ok(Done::MixLoaded(studio::sequence_audio::load_profile(&j,&path)?)),_=>unreachable!()}});}}}}
    else if seek{self.request(ctx);}
   }
   back&&!busy

@@ -172,6 +172,16 @@ pub fn parse_srt(raw: &str, fps: douno_core::Rational) -> Result<Vec<Cue>> {
     Ok(cues)
 }
 pub fn titles(v: &View, track: &str, cues: &[Cue], shift: i64, font: String) -> Result<Action> {
+    animated_titles(v, track, cues, shift, font, 0)
+}
+pub fn animated_titles(
+    v: &View,
+    track: &str,
+    cues: &[Cue],
+    shift: i64,
+    font: String,
+    motion: u8,
+) -> Result<Action> {
     let t = v
         .document
         .sequence
@@ -212,6 +222,11 @@ pub fn titles(v: &View, track: &str, cues: &[Cue], shift: i64, font: String) -> 
             style.font_sha256 = Some(font.clone());
             style.position = [0, 340];
             style.size = 42;
+            if motion != 0 && a == c.start + shift {
+                let from = if motion == 1 { [0, 425] } else { [-350, 340] };
+                style.put_position_key(0, from, true);
+                style.put_position_key(((b - a - 1) as u16).min(10), style.position, false);
+            }
             ops.push(Edit::SetTitleStyle { id, style });
             a = b;
         }

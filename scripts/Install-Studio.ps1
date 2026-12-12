@@ -4,6 +4,8 @@ param(
  [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{40}$')][string]$ExpectedCommit,
  [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedExecutableSha256,
  [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedPresenterSha256,
+ [string]$SpeechRoot,
+ [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedSpeechSha256,
  [string]$BundleRoot = (Split-Path $PSScriptRoot -Parent),
  [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'BY-MAUCHRYS\Studio'),
  [Parameter(Mandatory)][string]$Ffmpeg,
@@ -49,6 +51,23 @@ try {
  }
  if ((Get-FileHash -LiteralPath (Join-Path $stage 'douno-studio.exe') -Algorithm SHA256).Hash -ne $ExpectedExecutableSha256) { throw 'Copied executable hash mismatch' }
  if ((Get-FileHash -LiteralPath (Join-Path $stage 'edit-hdr-presenter.exe') -Algorithm SHA256).Hash -ne $ExpectedPresenterSha256) { throw 'Copied presenter hash mismatch' }
+ if ($SpeechRoot -or $ExpectedSpeechSha256) {
+  if (!$SpeechRoot -or !$ExpectedSpeechSha256) { throw 'Missing speech package or executable checksum' }
+  $speech = Join-Path $stage 'speech'
+  [IO.Directory]::CreateDirectory($speech) | Out-Null
+  $checks = @{
+   'whisper-cli.exe' = $ExpectedSpeechSha256
+   'ggml-tiny.bin' = 'be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21'
+   'ggml-base.bin' = '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe'
+   'LICENSE-Whisper' = 'b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d'
+  }
+  foreach ($name in $checks.Keys) {
+   $copy = Join-Path $speech $name
+   Copy-Item -LiteralPath (Regular (Join-Path $SpeechRoot $name)) -Destination $copy
+   if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $checks[$name]) { throw "Invalid speech package file $name" }
+  }
+  Copy-Item -LiteralPath (Regular (Join-Path $SpeechRoot 'LICENSE-ggml')) -Destination $speech
+ }
  [ordered]@{presenter_sha256=$ExpectedPresenterSha256.ToUpperInvariant();source_commit=$ExpectedCommit.ToLowerInvariant();executable_sha256=$ExpectedExecutableSha256.ToUpperInvariant();ffmpeg=$ff;ffprobe=$fp} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage 'INSTALL-CONFIG.json') -Encoding UTF8
  [IO.Directory]::Move($stage,$dest)
 } finally {
