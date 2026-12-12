@@ -4,12 +4,12 @@ param(
  [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{40}$')][string]$ExpectedCommit,
  [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedExecutableSha256,
  [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedPresenterSha256,
- [string]$SpeechRoot,
- [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedSpeechSha256,
  [string]$BundleRoot = (Split-Path $PSScriptRoot -Parent),
  [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'BY-MAUCHRYS\Studio'),
  [Parameter(Mandatory)][string]$Ffmpeg,
- [Parameter(Mandatory)][string]$Ffprobe
+ [Parameter(Mandatory)][string]$Ffprobe,
+ [string]$SpeechRoot,
+ [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedSpeechSha256
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -47,7 +47,7 @@ try {
  Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'douno-studio.exe')
  Copy-Item -LiteralPath $presenter -Destination (Join-Path $stage 'edit-hdr-presenter.exe')
  foreach ($relative in $files) {
-  Copy-Item -LiteralPath (Regular (Join-Path $bundle $relative)) -Destination (Join-Path $stage ([IO.Path]::GetFileName($relative)))
+  Copy-Item -LiteralPath (Regular (Join-Path $bundle $relative)) -Destination (Join-Path $stage (Split-Path -Path $relative -Leaf))
  }
  if ((Get-FileHash -LiteralPath (Join-Path $stage 'douno-studio.exe') -Algorithm SHA256).Hash -ne $ExpectedExecutableSha256) { throw 'Copied executable hash mismatch' }
  if ((Get-FileHash -LiteralPath (Join-Path $stage 'edit-hdr-presenter.exe') -Algorithm SHA256).Hash -ne $ExpectedPresenterSha256) { throw 'Copied presenter hash mismatch' }
