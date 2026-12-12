@@ -58,7 +58,9 @@ fn raw_convert(r:&Runner,input:&Path,output:&Path,from:Option<u32>,to:u32)->Resu
 }
 fn pcm_count(p:&Path)->Result<u64>{let b=fs::metadata(p)?.len();if b==0||b%8!=0{return Err(err("invalid PCM extent"))}Ok(b/8)}
 fn read_pair(f:&mut impl Read)->Result<[f32;2]>{let mut b=[0u8;8];f.read_exact(&mut b)?;Ok([f32::from_le_bytes(b[..4].try_into().unwrap()),f32::from_le_bytes(b[4..].try_into().unwrap())])}
-pub fn semantic(input:&Path,source_sha:&str,provider:&Path,provider_sha:&str,model:&Path,model_sha:&str,out:&Path,r:&Runner)->Result<Value>{
+pub fn semantic(input:&Path,source_sha:&str,provider:&Path,provider_sha:&str,model:&Path,model_sha:&str,out:&Path,r:&Runner)->Result<Value>{semantic_profile(input,source_sha,provider,provider_sha,model,model_sha,out,"baseline",r)}
+pub fn semantic_profile(input:&Path,source_sha:&str,provider:&Path,provider_sha:&str,model:&Path,model_sha:&str,out:&Path,profile:&str,r:&Runner)->Result<Value>{
+ if !matches!(profile,"baseline"|"context"){return Err(err("unknown semantic profile"))}
  if out.exists(){return Err(err("new E14 output directory required"))}
  let source=input.canonicalize()?;let provider=provider.canonicalize()?;let model=model.canonicalize()?;
  let sl=lease_exact(&source,source_sha,r)?;let pl=lease_exact(&provider,provider_sha,r)?;let ml=lease_exact(&model,model_sha,r)?;
@@ -69,10 +71,13 @@ pub fn semantic(input:&Path,source_sha:&str,provider:&Path,provider_sha:&str,mod
  raw_convert(r,&raw,&model_input,Some(48000),44100)?;let n44=pcm_count(&model_input)?;
  if (n44*48000).abs_diff(n*44100)>48000{return Err(err("resampling extent mismatch"))}
  let predicted=base.join("predicted");let timer=std::time::Instant::now();
- let (receipt,_)=r.run(&strpath(&provider)?,&[strpath(&model)?,strpath(&model_input)?,strpath(&predicted)?],Some(&base))?;
- let inference:Value=serde_json::from_slice(&receipt)?;if inference["provider"]!="ort_cpu_1_22"||inference["frames"].as_u64()!=Some(n44){return Err(err("semantic provider receipt mismatch"))}
+ let (receipt,_)=r.run(&strpath(&provider)?,&[strpath(&model)?,strpath(&model_input)?,strpath(&predicted)?,profile.into()],Some(&base))?;
+ let inference:Value=serde_json::from_slice(&receipt)?;if inference["provider"]!="ort_cpu_1_22"||inference["profile"]!=profile||inference["frames"].as_u64()!=Some(n44){return Err(err("semantic provider receipt mismatch"))}
  let mut inputs=Vec::new();let mut lengths=Vec::new();
- for name in &SEMANTIC_NAMES[..6]{let p=predicted.join(format!("{name}.raw"));if pcm_count(&p)?!=n44{return Err(err("semantic model extent mismatch"))}let dst=base.join(format!("{name}48.raw"));raw_convert(r,&p,&dst,Some(44100),48000)?;let len=pcm_count(&dst)?;if len.abs_diff(n)>2{return Err(err("resampled stem extent mismatch"))}lengths.push(len);inputs.push(BufReader::new(File::open(dst)?));}
+ let mut args=Vec::new();for name in &SEMANTIC_NAMES[..6]{let p=predicted.join(format!("{name}.raw"));if pcm_count(&p)?!=n44{return Err(err("semantic model extent mismatch"))}args.extend(ss(&["-f","f32le","-ar","44100","-ac","2","-i"]));args.push(strpath(&p)?);}
+ for(i,name)in SEMANTIC_NAMES[..6].iter().enumerate(){args.push("-map".into());args.push(format!("{i}:a:0"));args.extend(ss(&["-ar","48000","-ac","2","-c:a","pcm_f32le","-f","f32le"]));args.push(strpath(&base.join(format!("{name}48.raw")))?);}
+ let resample=std::time::Instant::now();r.ff(args,None,false)?;let resample_ms=resample.elapsed().as_millis();
+ for name in &SEMANTIC_NAMES[..6]{let dst=base.join(format!("{name}48.raw"));let len=pcm_count(&dst)?;if len.abs_diff(n)>2{return Err(err("resampled stem extent mismatch"))}lengths.push(len);inputs.push(BufReader::new(File::open(dst)?));}
  let mut source_pcm=BufReader::new(File::open(&raw)?);let mut writers:Vec<_>=SEMANTIC_NAMES.iter().map(|s|File::create(base.join(format!("{s}.wav"))).map(BufWriter::new)).collect::<std::io::Result<_>>()?;
  for w in &mut writers{wav_header(w,n)?;}
  let mut peaks=[0f64;7];let mut energies=[0f64;7];let mut input_energy=0f64;let mut max=0f64;let mut audit=Vec::new();
@@ -89,7 +94,7 @@ pub fn semantic(input:&Path,source_sha:&str,provider:&Path,provider_sha:&str,mod
  sl.verify(&||r.check().is_err())?;pl.verify(&||r.check().is_err())?;ml.verify(&||r.check().is_err())?;
  let stems:Vec<_>=SEMANTIC_NAMES.iter().enumerate().map(|(i,name)|->Result<Value>{let file=format!("{name}.wav");let p=base.join(&file);if fs::metadata(&p)?.len()!=56+n*8{return Err(err("semantic WAV size mismatch"))}Ok(json!({"name":name,"file":file,"sha256":hash(&p)?,"samples_per_channel":n,"peak":peaks[i],"rms":(energies[i]/(2*n)as f64).sqrt()}))}).collect::<Result<_>>()?;
  let tracks:Vec<_>=stems.iter().map(|s|json!({"id":s["name"],"bus":"stems","gain":1.,"balance":0.,"mute":false,"solo":false,"clips":[{"path":s["file"],"sha256":s["sha256"],"at":0,"source_start":0,"frames":n,"gain_start":1.,"gain_end":1.}]})).collect();save_new(&base.join("audio-graph.json"),&json!({"schema":1,"sample_rate":48000,"frames":n,"master_gain":1.,"buses":[{"id":"stems","gain":1.}],"tracks":tracks}))?;
- let report=json!({"engine":"e14_semantic_onnx_6s_v1","model_contract":"mix[1,2,343980]->stems[1,6,2,343980]","source_sha256":source_sha.to_ascii_lowercase(),"provider_sha256":provider_sha.to_ascii_lowercase(),"model_sha256":model_sha.to_ascii_lowercase(),"decoded_pcm_sha256":hash(&raw)?,"samples_per_channel":n,"sample_rate":48000,"channels":2,"stems":stems,"inference":inference,"resampled_stem_lengths":lengths,"max_reconstruction_error":max,"residual_energy_ratio":if input_energy>0.{Some(energies[6]/input_energy)}else{None},"first_second_residual_spectral_energy":residual_spectrum,"spectral_diagnostic_order":sep::NAMES,"audio_graph":"audio-graph.json","processing_ms":timer.elapsed().as_millis(),"applied":false,"semantic_quality_certified":false,"scope":"explicit trusted local six-source ONNX estimates; decoded audio origin, not video PTS"});
+ let report=json!({"engine":"e14_semantic_onnx_6s_v1","model_contract":"mix[1,2,343980]->stems[1,6,2,343980]","source_sha256":source_sha.to_ascii_lowercase(),"provider_sha256":provider_sha.to_ascii_lowercase(),"model_sha256":model_sha.to_ascii_lowercase(),"decoded_pcm_sha256":hash(&raw)?,"samples_per_channel":n,"sample_rate":48000,"channels":2,"stems":stems,"inference":inference,"resample_ms":resample_ms,"resample_processes":1,"resampled_stem_lengths":lengths,"max_reconstruction_error":max,"residual_energy_ratio":if input_energy>0.{Some(energies[6]/input_energy)}else{None},"first_second_residual_spectral_energy":residual_spectrum,"spectral_diagnostic_order":sep::NAMES,"audio_graph":"audio-graph.json","processing_ms":timer.elapsed().as_millis(),"applied":false,"semantic_quality_certified":false,"scope":"explicit trusted local six-source ONNX estimates; decoded audio origin, not video PTS"});
  save_new(&base.join("receipt.json"),&report)?;fs::create_dir(out)?;
  let publish=(||->Result<()>{for name in SEMANTIC_NAMES{let file=format!("{name}.wav");fs::hard_link(base.join(&file),out.join(&file))?;}for file in ["audio-graph.json","receipt.json"]{fs::hard_link(base.join(file),out.join(file))?;}Ok(())})();if publish.is_err(){let _=fs::remove_dir_all(out);}publish?;Ok(report)
 }
