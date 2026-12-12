@@ -3,7 +3,7 @@ on:
   push:
     branches: ['feature/editorial-e12-certification','tracking/e242-continuity']
   pull_request:
-    branches: ['main']
+    branches: ['main','fix/e12-anchored']
     paths: ['crates/linear-render/src/identity_e12.rs','crates/linear-render/src/spatial_e12.rs','providers/tracking/e12_certification.py','.github/workflows/editorial-e12-production.yml']
 permissions:
   contents: read
