@@ -166,12 +166,12 @@ mod tests {
 // swapchain readback: the packed output is the existing HDR compositor route.
 const HDR_COLS:usize=64;
 const HDR_ROWS:usize=64;
-pub struct HdrReport{pub resident_draft:bool,pub revision:u64,pub digest:String,pub frame:u64,pub samples:usize,pub dims:[usize;2],pub max:f64,pub mean:f64,pub channel_max:[f64;3],pub above_100:usize,pub above_400:usize,pub above_1000:usize,grid:Vec<u16>,hist:[u32;HDR_ROWS],images:Option<[Image;4]>}
+pub struct HdrReport{pub timing:Option<[Option<u64>;5]>,pub resident_draft:bool,pub revision:u64,pub digest:String,pub frame:u64,pub samples:usize,pub dims:[usize;2],pub max:f64,pub mean:f64,pub channel_max:[f64;3],pub above_100:usize,pub above_400:usize,pub above_1000:usize,grid:Vec<u16>,hist:[u32;HDR_ROWS],images:Option<[Image;4]>}
 fn hdr_row(n:f64)->usize{((n.max(0.).ln_1p()/10000f64.ln_1p())*(HDR_ROWS-1)as f64).round().clamp(0.,(HDR_ROWS-1)as f64)as usize}
 fn hdr_report(revision:u64,digest:String,frame:u64,dims:[usize;2],bytes:&[u8])->douno_studio::Result<HdrReport>{
  let [w,h]=dims;if w==0||h==0||w.checked_mul(h).and_then(|n|n.checked_mul(4))!=Some(bytes.len()){return Err("Invalid PQ10 instrument frame".into())}
  let lut:[f64;1024]=std::array::from_fn(|i|douno_linear_render::hdr::pq_decode(i as f64/1023.));
- let mut r=HdrReport{resident_draft:false,revision,digest,frame,samples:0,dims,max:0.,mean:0.,channel_max:[0.;3],above_100:0,above_400:0,above_1000:0,grid:vec![0;HDR_COLS*HDR_ROWS],hist:[0;HDR_ROWS],images:None};
+ let mut r=HdrReport{timing:None,resident_draft:false,revision,digest,frame,samples:0,dims,max:0.,mean:0.,channel_max:[0.;3],above_100:0,above_400:0,above_1000:0,grid:vec![0;HDR_COLS*HDR_ROWS],hist:[0;HDR_ROWS],images:None};
  let sx=w.div_ceil(MAX_W);let sy=h.div_ceil(MAX_H);
  let sw=w.div_ceil(sx);let sh=h.div_ceil(sy);let mut codes=Vec::with_capacity(sw*sh);
  for y in (0..h).step_by(sy){for x in (0..w).step_by(sx){
@@ -219,12 +219,13 @@ pub struct HdrDisplay{report:Option<HdrReport>,textures:Option<[egui::TextureHan
 impl HdrDisplay{
  pub fn queue_resident(&mut self,ctx:&egui::Context,value:&serde_json::Value){
   if self.resident_job.is_some(){return}
-  let v=&value["presented"]["scope_sample"];if v["ready"]!=true{return}
+  let v=&value["presented"]["scope_sample"];if v["ready"]!=true||v["draft"]!=true{return}
   let (Some(rev),Some(digest),Some(frame),Some(words))=(value["revision"].as_u64(),value["document_sha256"].as_str(),v["frame"].as_u64(),v["words"].as_array())else{return};
   if v["width"]!=64||v["height"]!=36||v["readback_bytes"]!=9216||words.len()!=64*36{return}
   let mut raw=Vec::with_capacity(9216);for x in words{let Some(word)=x.as_u64().and_then(|n|u32::try_from(n).ok())else{return};raw.extend_from_slice(&word.to_le_bytes());}
+  let timing=["compile_and_setup_us","issue_us","map_us","dispatch_gpu_ns","pipe_roundtrip_us"].map(|key|v[key].as_u64());
   let hash=digest.to_owned();let(tx,rx)=mpsc::channel();let ctx=ctx.clone();
-  if std::thread::Builder::new().name("edit-resident-scope".into()).spawn(move||{let result=hdr_report(rev,hash,frame,[64,36],&raw).map(|mut r|{r.resident_draft=true;r});let _=tx.send(result);ctx.request_repaint();}).is_ok(){self.resident_job=Some(rx);}
+  if std::thread::Builder::new().name("edit-resident-scope".into()).spawn(move||{let result=hdr_report(rev,hash,frame,[64,36],&raw).map(|mut r|{r.resident_draft=true;r.timing=Some(timing);r});let _=tx.send(result);ctx.request_repaint();}).is_ok(){self.resident_job=Some(rx);}
  }
  pub fn poll_resident(&mut self,ctx:&egui::Context){match self.resident_job.as_ref().map(|r|r.try_recv()){Some(Ok(Ok(report)))=>{self.resident_job=None;self.install(ctx,report);},Some(Ok(Err(_)))|Some(Err(mpsc::TryRecvError::Disconnected))=>{self.resident_job=None;},_=>{}}}
  pub fn install(&mut self,ctx:&egui::Context,mut report:HdrReport){
@@ -250,6 +251,7 @@ impl HdrDisplay{
    let(rect,_)=ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::hover());let p=ui.painter();p.rect_filled(rect,3.,Color32::from_rgb(9,11,15));
    p.image(t[self.mode].id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
    ui.small(match self.mode{0=>"Y absoluta · eje vertical log(1+nits), 0–10,000 nits",1=>"Y absoluta · eje horizontal log(1+nits), 0–10,000 nits",2=>"R′G′B′ PQ · código normalizado, no eje lineal de nits",_=>"Cb/Cr derivado de R′G′B′ PQ BT.2020 NCL · no diagrama CIE de gamut"});
+   if let Some(t)=r.timing{ui.collapsing("Coste medido de scopes",|ui|{for (label,value) in ["Compilación/configuración µs","Emisión CPU µs","Map/copia µs","Dispatch GPU ns","IPC solicitud actual µs"].into_iter().zip(t){ui.small(match value{Some(v)=>format!("{label}: {v}"),None=>format!("{label}: no disponible")});}});}
    ui.small("Muestreo espacial acotado; no calibración física.");
   }else{ui.small("Sin captura HDR. Analiza un cuadro con el montaje detenido.");}
   request

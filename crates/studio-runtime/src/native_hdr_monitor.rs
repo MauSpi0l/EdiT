@@ -166,7 +166,7 @@ impl Monitor{
    if let Some(resident)=&mut self.resident{
     let frames=resident.cached_frames();
     match resident.show(frame){
-     Ok(mut v)=>{v["active_route"]=json!(resident.provider());return Ok(v)},
+     Ok(mut v)=>{v["active_route"]=json!(resident.provider());v["revision"]=json!(rev);v["document_sha256"]=json!(digest);return Ok(v)},
      Err(e) if resident_hdr::device_lost(e.as_ref())=>{
       // Do not replay an uncertain Present. Rebuild other published frames
       // on a fresh device, and explicitly mark this ticket skipped.
