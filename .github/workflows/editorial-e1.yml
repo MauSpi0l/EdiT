@@ -36,5 +36,7 @@ jobs:
       - run: ffprobe -version
       - run: cargo +1.85.0 test --locked -p douno-media-io --lib
       - run: cargo +1.85.0 test --locked -p douno-studio --lib editorial::tests
+      - run: cargo +1.85.0 test --locked -p douno-studio --lib timeline_tracking::guided
+      - run: cargo +1.85.0 test --locked -p douno-studio --test native_media
       - run: cargo +1.85.0 test --locked -p douno-studio --test commands -- --include-ignored
-      - run: cargo +1.85.0 test --locked -p douno-studio --features desktop --bin douno-studio editorial_ui_tests
+      - run: cargo +1.85.0 test --locked -p douno-studio --features desktop --bin douno-studio desktop_sequence

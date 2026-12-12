@@ -484,3 +484,30 @@ fn e10_native_pcm24_matches_ffmpeg_and_routes_to_mix(){
     let report=audio::render(&j,&f.0.join("mix.raw"),&cache,0,8193,&mix,&r,128).unwrap();
     assert_eq!(report["native_pcm24_ranges"],1);
 }
+
+#[test]
+fn e11_cut_oracle_rejects_single_frame_and_reused_sessions(){
+    use douno_studio::{otio,editorial_trials as trials};
+    let f=Fixture::new();let v=commands::view(&f.journal()).unwrap();
+    let mut pic=otio::picture(&v).unwrap();
+    let save=|name:&str,x:&serde_json::Value|{let p=f.0.join(name);fs::write(&p,serde_json::to_vec(x).unwrap()).unwrap();p};
+    let reference=save("reference.otio",&pic);
+    let mut pairs=vec![];
+    for i in 0..5{
+        let trial=|name:&str|{
+            let file=format!("{i}-{name}.test");
+            fs::write(f.0.join(&file),file.as_bytes()).unwrap();
+            serde_json::json!({"otio":"reference.otio","recording":file,"elapsed_ms":100,"actions_ms":[10,20,80]})
+        };
+        pairs.push(serde_json::json!({"operator":format!("fixture-{i}"),"edit_first":i%2==0,"edit":trial("a"),"premiere":trial("b")}));
+    }
+    let mut study=serde_json::json!({"hardware":"test","task":"test","edit_build":"fixture","premiere_build":"fixture","reference":"reference.otio","pairs":pairs});
+    assert_eq!(trials::study(&v,&save("test.json",&study)).unwrap()["median_time_reduction_percent"],0.);
+    study["pairs"][0]["edit"]["recording"]=serde_json::json!("0-b.test");
+    assert!(trials::study(&v,&save("test.json",&study)).is_err());
+    pic["tracks"]["children"][0]["children"][1]["source_range"]["start_time"]["value"]=serde_json::json!(6);
+    let candidate=save("candidate.otio",&pic);
+    let report=trials::compare(&v,&reference,&candidate).unwrap();
+    assert_eq!(report["match"],false);
+    assert_eq!(report["differing_positions"],serde_json::json!([1]));
+}
