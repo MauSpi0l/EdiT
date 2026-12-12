@@ -8,12 +8,12 @@ use std::collections::BTreeMap;
 pub struct Vertex{pub world:[f64;3],pub rgb:[f32;3]}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Mesh{pub intrinsics:Intrinsics,pub pose:Option<Pose>,#[serde(default)]pub poses:BTreeMap<u64,Pose>,pub vertices:Vec<Vertex>,pub triangles:Vec<[usize;3]>}
+pub struct Mesh{pub intrinsics:Intrinsics,pub pose:Option<Pose>,#[serde(default)]pub poses:BTreeMap<String,Pose>,pub vertices:Vec<Vertex>,pub triangles:Vec<[usize;3]>}
 #[derive(Clone,Copy)]struct Projected{p:[f64;2],z:f64,rgb:[f32;3]}
 impl Mesh{
- pub fn valid(&self)->bool{(self.pose.is_some()^!self.poses.is_empty())&&self.poses.len()<=4096&&self.pose.iter().chain(self.poses.values()).all(|p|p.valid())&&
+ pub fn valid(&self)->bool{(self.pose.is_some()^!self.poses.is_empty())&&self.poses.len()<=4096&&self.poses.keys().all(|k|k.parse::<u64>().is_ok_and(|n|n.to_string()==*k))&&self.pose.iter().chain(self.poses.values()).all(|p|p.valid())&&
  (3..=4096).contains(&self.vertices.len())&&(1..=2048).contains(&self.triangles.len())&&self.vertices.iter().all(|v|v.world.iter().all(|x|x.is_finite()&&x.abs()<=1e6)&&v.rgb.iter().all(|x|x.is_finite()&&x.abs()<=65504.))&&self.triangles.iter().all(|t|t.iter().all(|&i|i<self.vertices.len())&&t[0]!=t[1]&&t[0]!=t[2]&&t[1]!=t[2])}
- pub fn at(&self,frame:u64)->Result<Pose>{self.pose.or_else(||self.poses.get(&frame).copied()).ok_or_else(||"missing exact camera pose for requested 3D frame".into())}
+ pub fn at(&self,frame:u64)->Result<Pose>{self.pose.or_else(||self.poses.get(&frame.to_string()).copied()).ok_or_else(||"missing exact camera pose for requested 3D frame".into())}
  pub fn canonical(&mut self,frame:u64)->Result<()>{self.pose=Some(self.at(frame)?);self.poses.clear();Ok(())}
  pub fn render(&self,frame:u64,w:usize,h:usize,r:super::incremental::Rect,cancel:&dyn Fn()->bool)->Result<(Vec<Pixel>,u64)>{
   if !self.valid()||!self.intrinsics.valid(w,h)||r.w==0||r.h==0||r.x.checked_add(r.w).is_none_or(|x|x>w)||r.y.checked_add(r.h).is_none_or(|y|y>h){return Err("invalid calibrated mesh or ROI".into())}

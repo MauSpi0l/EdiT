@@ -76,3 +76,11 @@ pub fn save_audition(journal:&Path,revision:u64,digest:&str,frame:u64,graph:&Gra
  if !matches!(graph.domain,nodal::Domain::Linear709){return Err(err("journal audition requires SDR linear709"))}let plan=graph.plan(frame,512*1024*1024)?;if plan.source_ids!=vec!["journal".to_owned()]{return Err(err("audition must use exactly the journal source"))}
  save_new(out,&json!({"schema":1,"journal":root,"revision":revision,"document_sha256":digest,"frame":frame,"graph":graph,"applied":false}))
 }
+
+pub fn reconstruct(p:&Path,out:&Path,r:&Runner,camera:bool)->Result<Value>{
+ if out.exists()||fs::metadata(p)?.len()>16*1024*1024{return Err(err("new output and bounded reconstruction request required"))}
+ use sha2::Digest;let raw=fs::read(p)?;let digest=format!("{:x}",sha2::Sha256::digest(&raw));
+ use douno_linear_render::nodal::reconstruction as rec;
+ let report=if camera{let q:rec::CameraRequest=serde_json::from_slice(&raw)?;serde_json::to_value(rec::camera(&q)?)?}else{let q:rec::Request=serde_json::from_slice(&raw)?;serde_json::to_value(rec::run(&q,&||r.check().is_err())?)?};
+ r.check()?;if hash(p)?!=digest{return Err(err("reconstruction input changed"))}let receipt=json!({"engine":"e17_calibrated_reconstruction_v1","request_sha256":digest,"report":report,"applied":false});save_new(out,&receipt)?;Ok(receipt)
+}
