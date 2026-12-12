@@ -3,6 +3,19 @@ use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicUsize,Ordering}};
 const RED:&str="v:8cf4422ae61ce38038243bbb";
 const BLUE:&str="v:bfecacfbe2360231c1f4ce0f";
 struct Fixture(PathBuf);
+
+#[test]
+fn unified_studio_help_lists_each_integrated_route_once() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_douno-studio"))
+        .arg("--help").output().unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for route in ["otio-picture-export", "otio-picture-request", "luma-session",
+        "audio-separate", "audio-separate-semantic", "dialogue-restore",
+        "dialogue-neural", "nodal-gui", "nodal-journal-spatial", "nodal-render"] {
+        assert_eq!(help.lines().filter(|line| line.split_whitespace().nth(1) == Some(route)).count(), 1, "{route}");
+    }
+}
 impl Drop for Fixture {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 impl Fixture {
     fn new()->Self {Self::new_mode(false)}
@@ -510,4 +523,26 @@ fn e11_cut_oracle_rejects_single_frame_and_reused_sessions(){
     let report=trials::compare(&v,&reference,&candidate).unwrap();
     assert_eq!(report["match"],false);
     assert_eq!(report["differing_positions"],serde_json::json!([1]));
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e16_journal_nodal_audition(){
+ use douno_linear_render::{nodal::{Graph,incremental::{Session,Options,Rect}},tiles::Provider};
+ let f=Fixture::new_mode(true);let st=f.status();let runner=douno_studio::Runner::default();
+ let(w,h,pixels,got)=douno_studio::sequence::nodal_source(&f.journal(),st.revision,&st.document_sha256,0,160,&runner).unwrap();assert_eq!(got.document_sha256,st.document_sha256);assert_eq!(pixels.len(),w as usize*h as usize);
+ let graph:Graph=serde_json::from_value(serde_json::json!({"schema":1,"width":w,"height":h,"domain":"linear709","output":"grade","nodes":[{"id":"source","op":"source","source":"journal"},{"id":"grade","op":"grade","input":"source","program":{}}]})).unwrap();
+ let src=std::collections::BTreeMap::from([("journal".into(),pixels)]);let roi=Rect{x:0,y:0,w:w as usize,h:h as usize};let mut s=Session::new(Options{tile:32,workers:2,cache_bytes:8*1024*1024,pixel_budget_bytes:64*1024*1024,provider:Provider::Cpu}).unwrap();
+ let (image,_)=s.render(&graph,0,roi,&src,&||false).unwrap();assert_eq!(&image,&src["journal"]);let (_,rep)=s.render(&graph,0,roi,&src,&||false).unwrap();assert_eq!(rep.cache.misses,0);
+ let side=f.0.join("audition.json");douno_studio::nodal_runtime::save_audition(&f.journal(),st.revision,&st.document_sha256,0,&graph,&side).unwrap();assert_eq!(f.status().revision,st.revision);assert!(douno_studio::nodal_runtime::save_audition(&f.journal(),st.revision,&st.document_sha256,0,&graph,&f.journal().join("bad.json")).is_err());assert!(!f.journal().join("bad.json").exists());
+ f.request(st.revision,"nodal-change",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"New".into()}]}).unwrap();
+ assert!(douno_studio::sequence::nodal_source(&f.journal(),st.revision,&st.document_sha256,0,160,&runner).is_err());assert!(douno_studio::nodal_runtime::save_audition(&f.journal(),st.revision,&st.document_sha256,0,&graph,&f.0.join("stale.json")).is_err());
+}
+
+#[test]#[ignore="requires FFmpeg and ffprobe"]
+fn e17_journal_spatial_selected_frames(){
+ let f=Fixture::new_mode(true);let st=f.status();let r=douno_studio::Runner::default();
+ let(w,h,_,_)=douno_studio::sequence::nodal_source(&f.journal(),st.revision,&st.document_sha256,0,160,&r).unwrap();
+ let views:Vec<_>=[0u64,1,2].into_iter().map(|frame|serde_json::json!({"frame":frame,"intrinsics":{"fx":160,"fy":160,"cx":w as f64/2.,"cy":h as f64/2.},"pose":{"rotation":[[1,0,0],[0,1,0],[0,0,1]],"translation":[0,0,0]},"raster_sha256":""})).collect();
+ let q=serde_json::json!({"revision":st.revision,"document_sha256":st.document_sha256,"side":160,"request":{"width":w,"height":h,"source_sha256":"","calibration_provenance":"synthetic","views":views,"reference_frame":0,"roi":[0,0,w,h],"radius":5,"max_error_px":1.,"stereo":null}});
+ let p=f.0.join("spatial.json");fs::write(&p,serde_json::to_vec(&q).unwrap()).unwrap();let out=f.0.join("spatial-receipt.json");let v=douno_studio::nodal_runtime::journal_spatial(&f.journal(),&p,&out,&r).unwrap();assert_eq!(v["selected_frames"],serde_json::json!([0,1,2]));assert_eq!(v["report"]["sparse"]["accepted"],0);assert!(v["graph"].is_null());assert_eq!(f.status().document_sha256,st.document_sha256);assert!(douno_studio::nodal_runtime::journal_spatial(&f.journal(),&p,&f.journal().join("bad-spatial.json"),&r).is_err());
 }

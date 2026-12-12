@@ -7,10 +7,27 @@ type Mix=sequence_audio::Mix;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]struct Window{start:u64,end:u64}
 struct Job{window:Window,mix:Mix}
 struct Ready{window:Window,pcm:Vec<u8>}
+// Constant-size full-generation histogram. 100us bins through 1s;
+// overflow quantiles conservatively use the observed maximum, never drop samples.
+#[derive(Debug)]
+struct DeadlineStats{bins:std::collections::BTreeMap<u16,u64>,count:u64,over:u64,max:u64,total:u128}
+impl Default for DeadlineStats{fn default()->Self{Self{bins:std::collections::BTreeMap::new(),count:0,over:0,max:0,total:0}}}
+impl DeadlineStats{
+ fn observe(&mut self,us:u64,num:u32,den:u32,frames:u32){
+  let bucket=(us.div_ceil(100)).min(10000)as u16;*self.bins.entry(bucket).or_default()+=1;
+  self.count+=1;self.max=self.max.max(us);self.total+=u128::from(us);
+  if u128::from(us)*u128::from(num)>1_000_000u128*u128::from(den)*u128::from(frames){self.over+=1;}
+ }
+ fn upper(&self,p:u64)->Option<u64>{if self.count==0{return None}let target=(u128::from(self.count)*u128::from(p)).div_ceil(100);let mut seen=0u128;
+  for(&i,&n)in &self.bins{seen+=u128::from(n);if seen>=target{return Some(if i==10000{self.max}else{(i as u64*100).min(self.max)})}}None
+ }
+ fn report(&self)->Value{json!({"samples":self.count,"over_budget":self.over,"p95_upper_us":self.upper(95),"p99_upper_us":self.upper(99),"max_us":(self.count>0).then_some(self.max),"mean_us":if self.count>0{Some((self.total/self.count as u128)as u64)}else{None}})}
+}
 #[derive(Default)]struct Queue{
  job:Option<Job>,preparing:bool,ready:Option<Ready>,windows:VecDeque<Window>,next:u64,
  show:Option<(u64,Instant,Duration)>,showing:bool,receipt:Option<Value>,last_requested:Option<u64>,mix_identity:Option<String>,
  error:Option<String>,stopped:bool,video_us:VecDeque<u64>,present_us:VecDeque<u64>,queue_us:VecDeque<u64>,batch_us:VecDeque<u64>,
+ full_video:DeadlineStats,full_present:DeadlineStats,full_window:DeadlineStats,full_verify:DeadlineStats,
  prepared_frames:u64,presented:u64,recovery_skips:u64,priority_yields:u64,expired:u64,last_video:Option<Value>
 }
 struct Shared{q:Mutex<Queue>,wake:Condvar,cancel:AtomicBool}
@@ -28,7 +45,7 @@ impl Queue{
   // A client may release only complete old windows. Keep at most current + next.
   if self.windows.iter().any(|w|release>w.start&&release<w.end){return Err(err("Partial HDR window release"))}
   let remaining=self.windows.iter().filter(|w|w.end>release).count();
-  if remaining>1||self.show.is_some_and(|(f,_,_)|f<release)||self.showing{return Err(err("HDR window still in use"))}
+  if remaining>1||self.show.is_some_and(|(f,_,_)|f<release)||self.showing||self.receipt.as_ref().and_then(|r|r["frame"].as_u64()).is_some_and(|f|f<release){return Err(err("HDR window still in use"))}
   let identity=key(&mix)?;if self.mix_identity.as_ref().is_some_and(|v|v!=&identity){return Err(err("HDR mix changed; start a new generation"))}self.mix_identity=Some(identity);
   self.windows.retain(|w|w.end>release);self.next=end;self.job=Some(Job{window:Window{start,end},mix});Ok(())
  }
@@ -49,27 +66,27 @@ fn take_present(s:&Shared,priority:bool)->Result<Option<u64>>{
 fn present_one(s:&Shared,id:&Identity,monitor:&mut native_hdr_monitor::Monitor,priority:bool)->Result<bool>{
  let Some(frame)=take_present(s,priority)?else{return Ok(false)};
  live(s)?;let t=Instant::now();let receipt=monitor.present(&id.journal,id.rev,&id.digest,frame)?;
- live(s)?;let mut q=s.q.lock().unwrap();q.showing=false;if receipt["skipped"]==true{q.recovery_skips+=1;}else{q.presented+=1;}sample(&mut q.present_us,micros(t));q.receipt=Some(receipt);s.wake.notify_all();Ok(true)
+ live(s)?;let mut q=s.q.lock().unwrap();q.showing=false;if receipt["skipped"]==true{q.recovery_skips+=1;}else{q.presented+=1;}let us=micros(t);sample(&mut q.present_us,us);if receipt["skipped"]!=true{q.full_present.observe(us,id.clock.rate.num,id.clock.rate.den,1);}q.receipt=Some(receipt);s.wake.notify_all();Ok(true)
 }
 fn prepare(s:&Shared,id:&Identity,monitor:&mut native_hdr_monitor::Monitor,audio:&mut luma_av::Audio,job:Job)->Result<()>{
  let w=job.window;let count=(w.end-w.start)as u32;
  // One authoritative source verification before work, and again before publication.
- live(s)?;if luma_preview::verified(&id.journal,id.rev,&id.digest)?!=id.total{return Err(err("HDR source identity changed"))}
- let start=Instant::now();
+ let start=Instant::now();live(s)?;let verify_start=Instant::now();if luma_preview::verified(&id.journal,id.rev,&id.digest)?!=id.total{return Err(err("HDR source identity changed"))}
+ let verify_before=micros(verify_start);
  let pcm=thread::scope(|scope|->Result<Vec<u8>>{
   let lane=scope.spawn(||audio.hdr_pcm_verified(&id.journal,id.rev,&id.digest,w.start,count,job.mix,id.total,id.clock));
   for frame in w.start..w.end{
    live(s)?;present_one(s,id,monitor,true)?;
    let timer=Instant::now();let receipt=monitor.prepare_verified(&id.journal,id.rev,&id.digest,frame,1,id.total,id.w,id.h)?;
-   {let mut q=s.q.lock().unwrap();sample(&mut q.video_us,micros(timer));q.last_video=Some(receipt);}
+   {let mut q=s.q.lock().unwrap();let us=micros(timer);sample(&mut q.video_us,us);q.full_video.observe(us,id.clock.rate.num,id.clock.rate.den,1);q.last_video=Some(receipt);}
   }
   // Serve ready presentations even if the independent PCM lane is still busy.
   while !lane.is_finished(){live(s)?;if !present_one(s,id,monitor,true)?{let q=s.q.lock().unwrap();let _wait=s.wake.wait_timeout(q,Duration::from_millis(3)).unwrap();}}
   lane.join().map_err(|_|err("HDR audio lane panicked"))?
  })?;
- live(s)?;if pcm.len()!=id.clock.bytes(w.start,w.end)?||luma_preview::verified(&id.journal,id.rev,&id.digest)?!=id.total{return Err(err("HDR A/V publication identity changed"))}
+ live(s)?;let verify_end=Instant::now();if pcm.len()!=id.clock.bytes(w.start,w.end)?||luma_preview::verified(&id.journal,id.rev,&id.digest)?!=id.total{return Err(err("HDR A/V publication identity changed"))}
  let mut q=s.q.lock().unwrap();if s.cancel.load(Ordering::Acquire){return Err(err("HDR generation cancelled"))}
- q.preparing=false;q.prepared_frames+=u64::from(count);sample(&mut q.batch_us,micros(start));q.ready=Some(Ready{window:w,pcm});s.wake.notify_all();
+ q.preparing=false;q.prepared_frames+=u64::from(count);let us=micros(start);sample(&mut q.batch_us,us);q.full_window.observe(us,id.clock.rate.num,id.clock.rate.den,count);q.full_verify.observe(verify_before.saturating_add(micros(verify_end)),id.clock.rate.num,id.clock.rate.den,count);q.ready=Some(Ready{window:w,pcm});s.wake.notify_all();
  Ok(())
 }
 fn run(s:Arc<Shared>,mut id:Identity){
@@ -86,7 +103,7 @@ fn run(s:Arc<Shared>,mut id:Identity){
  if let Err(e)=result{if !s.cancel.load(Ordering::Acquire){fail(&s,e)}}
  monitor.clear();let mut q=s.q.lock().unwrap();q.stopped=true;q.preparing=false;q.showing=false;s.wake.notify_all();
 }
-struct Session{generation:String,id:Arc<Shared>,thread:JoinHandle<()>,total:u64,cap:u32}
+struct Session{generation:String,id:Arc<Shared>,thread:JoinHandle<()>,total:u64,cap:u32,rate:timebase::Clock,w:usize,h:usize}
 #[derive(Default)]pub(crate) struct Transport{session:Option<Session>}
 impl Transport{
  pub(crate) fn active(&self)->bool{self.session.as_ref().is_some_and(|s|!s.thread.is_finished())}
@@ -95,6 +112,7 @@ impl Transport{
   if generation.len()!=36||!generation.bytes().all(|b|b.is_ascii_hexdigit()||b==b'-'){return Err(err("Invalid HDR generation"))}
   if self.active(){return Err(err("Previous HDR generation still draining; retry after stop"))}
   if let Some(old)=self.session.take(){let _=old.thread.join();}
+  resident_hdr::HdrRoute::configured()?;
   if !native_hdr_monitor::available(){return Err(err("Native HDR presenter unavailable"))}
   let(total,doc)=luma_preview::verified_state(j,rev,&digest)?;let(w,h)=(doc.sequence.profile.width as usize,doc.sequence.profile.height as usize);
   let cap=(native_hdr_monitor::Monitor::batch_limit(w,h)as u32).min(av_scheduler::Plan::detect().max_batch);
@@ -105,7 +123,7 @@ impl Transport{
   let id=Identity{journal:j.to_path_buf(),rev,digest,total,w,h,clock,scene};
   let shared=Arc::new(Shared{q:Mutex::new(Queue{next:first,..Default::default()}),wake:Condvar::new(),cancel:AtomicBool::new(false)});
   let worker=shared.clone();let thread=thread::spawn(move||run(worker,id));
-  self.session=Some(Session{generation:generation.clone(),id:shared,thread,total,cap});
+  self.session=Some(Session{generation:generation.clone(),id:shared,thread,total,cap,rate:clock,w,h});
   Ok(json!({"generation":generation,"max_batch":cap,"max_windows":2,"present_priority":"frame_boundary","scope":"logical scheduling, not physical playback"}))
  }
  fn get(&self,generation:&str)->Result<&Session>{let s=self.session.as_ref().ok_or("No HDR generation")?;if s.generation!=generation{return Err(err("Stale HDR generation"))}Ok(s)}
@@ -114,7 +132,7 @@ impl Transport{
   let s=self.get(generation)?;live(&s.id)?;let mut q=s.id.q.lock().unwrap();live(&s.id)?;q.reserve(start,count,release,s.total,s.cap,mix)?;s.id.wake.notify_all();Ok(json!({"accepted":start,"count":count}))
  }
  pub(crate) fn status(&self,generation:&str)->Result<Value>{
-  let s=self.get(generation)?;let q=s.id.q.lock().unwrap();Ok(json!({"error":q.error,"stopped":q.stopped,"cancelled":s.id.cancel.load(Ordering::Acquire),"preparing":q.preparing||q.job.is_some(),"ready":q.ready.as_ref().map(|v|json!({"start":v.window.start,"count":v.window.end-v.window.start})),"present_ready":q.receipt.as_ref().and_then(|v|v.get("frame")),"prepared_frames":q.prepared_frames,"present_acknowledgements":q.presented,"device_recovery_skips":q.recovery_skips,"priority_yields":q.priority_yields,"expired_present_tickets":q.expired,"last_video":q.last_video,"video_p95_us":percentile(&q.video_us,95),"video_p99_us":percentile(&q.video_us,99),"present_p99_us":percentile(&q.present_us,99),"present_queue_p99_us":percentile(&q.queue_us,99),"batch_p95_us":percentile(&q.batch_us,95),"batch_p99_us":percentile(&q.batch_us,99),"scope":"backend preparation and DXGI ACK, not physical display"}))
+  let s=self.get(generation)?;let q=s.id.q.lock().unwrap();Ok(json!({"error":q.error,"stopped":q.stopped,"cancelled":s.id.cancel.load(Ordering::Acquire),"preparing":q.preparing||q.job.is_some(),"ready":q.ready.as_ref().map(|v|json!({"start":v.window.start,"count":v.window.end-v.window.start})),"present_ready":q.receipt.as_ref().and_then(|v|v.get("frame")),"prepared_frames":q.prepared_frames,"present_acknowledgements":q.presented,"device_recovery_skips":q.recovery_skips,"priority_yields":q.priority_yields,"expired_present_tickets":q.expired,"last_video":q.last_video,"video_p95_us":percentile(&q.video_us,95),"video_p99_us":percentile(&q.video_us,99),"present_p99_us":percentile(&q.present_us,99),"present_queue_p99_us":percentile(&q.queue_us,99),"batch_p95_us":percentile(&q.batch_us,95),"batch_p99_us":percentile(&q.batch_us,99),"e13_full_generation":{"frame_budget_us":1_000_000.0*f64::from(s.rate.rate.den)/f64::from(s.rate.rate.num),"rate":s.rate.rate,"width":s.w,"height":s.h,"video":q.full_video.report(),"present_ack":q.full_present.report(),"window_wall":q.full_window.report(),"source_verification":q.full_verify.report(),"physical_certified":false},"scope":"backend preparation and DXGI ACK, not physical display"}))
  }
  pub(crate) fn take(&self,generation:&str,start:u64)->Result<Vec<u8>>{
   let s=self.get(generation)?;live(&s.id)?;let mut q=s.id.q.lock().unwrap();live(&s.id)?;
@@ -150,5 +168,7 @@ impl Drop for Transport{fn drop(&mut self){self.cancel();if let Some(s)=self.ses
   let s=Shared{q:Mutex::new(Queue{show:Some((4,Instant::now()-Duration::from_millis(5),Duration::from_millis(1))),..Default::default()}),wake:Condvar::new(),cancel:AtomicBool::new(false)};
   assert_eq!(take_present(&s,true).unwrap(),None);let q=s.q.lock().unwrap();assert_eq!(q.expired,1);assert_eq!(q.receipt.as_ref().unwrap()["skipped"],true);assert!(!q.showing);
  }
+ #[test]fn full_generation_deadlines_and_overflow(){let mut d=DeadlineStats::default();assert!(d.upper(99).is_none());for _ in 0..198{d.observe(16000,60,1,1);}d.observe(16667,60,1,1);d.observe(2_000_000,60,1,1);assert_eq!(d.count,200);assert_eq!(d.over,2);assert_eq!(d.upper(99),Some(16000));assert_eq!(d.upper(100),Some(2_000_000));let mut w=DeadlineStats::default();w.observe(33333,60,1,2);w.observe(33334,60,1,2);assert_eq!(w.over,1);}
+ #[test]fn unread_receipt_protects_window(){let mut q=Queue{next:4,windows:VecDeque::from([Window{start:0,end:2},Window{start:2,end:4}]),receipt:Some(json!({"frame":1})),..Default::default()};assert!(q.reserve(4,2,2,10,2,Mix::default()).is_err());q.receipt=None;assert!(q.reserve(4,2,2,10,2,Mix::default()).is_ok());}
  #[test]fn bounded_latency_samples(){let mut q=VecDeque::new();for n in 0..200{sample(&mut q,n)}assert_eq!(q.len(),128);assert_eq!(percentile(&q,99),Some(198));}
 }

@@ -252,7 +252,7 @@ impl Workspace {
     ui.label("Journal (carpeta)");ui.text_edit_singleline(&mut self.journal);
     if ui.button("Migrar y crear journal").clicked(){self.open(ctx,true);}
     if ui.button("Abrir journal").clicked(){self.open(ctx,false);}
-    if let Some(j)=&self.opened{ui.separator();ui.small(j.display().to_string());if ui.button("Recargar revisión").clicked(){reload=true;}}
+    if let Some(j)=&self.opened{ui.separator();ui.small(j.display().to_string());if ui.button("Recargar revisión").clicked(){reload=true;}if ui.button("Composición nodal · prueba").clicked(){match std::env::current_exe().and_then(|exe|std::process::Command::new(exe).arg("nodal-gui").arg(j).arg(self.frame.to_string()).spawn()){Ok(_)=>self.status="Ventana nodal de revisión abierta; no modifica journal".into(),Err(e)=>self.status=e.to_string()}}}
     if let Some(v)=&self.view{
      ui.label(format!("Revisión {} · {} cuadros",v.status.revision,v.document.sequence.frames));
      ui.horizontal(|ui|{
