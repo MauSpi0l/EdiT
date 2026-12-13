@@ -11,6 +11,8 @@ pub mod migration;
 pub mod commands;
 pub mod sequence;
 pub mod timeline_effects;
+pub mod transitions;
+pub mod roles;
 pub mod timeline_plan;
 pub mod timeline_tracking;
 pub mod editorial_correlation;
@@ -51,6 +53,9 @@ mod hdr_async;
 mod av_scheduler;
 pub mod luma_proxy;
 #[cfg(feature="native-audio")] pub mod playback;
+#[cfg(feature="native-audio")] pub mod scrub;
+#[cfg(feature="native-audio")] pub mod native_av;
+#[cfg(feature="native-audio")] pub mod audio_meter;
 pub mod typography;
 mod audio_native;
 pub use connector::VideoBackend;
@@ -203,7 +208,14 @@ mod studio_io;
 
 pub mod chromium_layers;
 pub mod editorial;
+pub mod editorial_tools;
+pub mod organization;
 pub mod otio;
+pub mod exchange;
+pub mod strip;
+pub mod captions;
+pub mod usage;
+pub mod voice;
 pub mod editorial_trials;
 
 /// Produce review copies from the same revision-bound mix as the WAV export.

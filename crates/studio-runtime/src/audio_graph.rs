@@ -25,6 +25,21 @@ pub struct Clip{pub path:PathBuf,pub sha256:String,pub at:u64,pub source_start:u
 pub struct Meter{pub id:String,pub peak:f64,pub rms:f64}
 #[derive(Serialize,Debug)]
 pub struct Receipt{pub dsp_checkpoints:Option<super::DspCheckpointStats>,pub dsp:Option<super::audio_dsp::Report>,pub block_cache:Option<super::AudioBlockCacheStats>,pub provider:&'static str,pub manifest_sha256:String,pub output_sha256:String,pub start:u64,pub frames:u64,pub sample_rate:u32,pub channels:u32,pub tracks:usize,pub buses:usize,pub unique_sources:usize,pub peak:f64,pub rms:f64,pub clipped_samples:u64,pub track_meters:Vec<Meter>,pub bus_meters:Vec<Meter>,pub hardware_tested:bool}
+#[derive(Debug)]
+pub struct MeterBlock {pub at:u64,pub frames:usize,pub tracks:Vec<[f32;2]>,pub buses:Vec<[f32;2]>}
+#[derive(Default,Debug)]
+pub struct MeterTimeline {pub blocks:Vec<MeterBlock>}
+impl MeterTimeline {
+ fn push(&mut self,at:u64,n:usize,t:&[(f64,f64)],b:&[(f64,f64)])->Result<()>{
+  if n==0||self.blocks.len()>=1500{return Err(err("Meter timeline bounds"))}
+  let cv=|v:&[(f64,f64)]|v.iter().map(|&(p,s)|[p as f32,(s/(2*n)as f64).sqrt()as f32]).collect();
+  self.blocks.push(MeterBlock{at,frames:n,tracks:cv(t),buses:cv(b)});Ok(())
+ }
+ pub fn at_submitted(&self,submitted:u64)->Option<&MeterBlock>{
+  let at=submitted.checked_sub(1)?;let b=self.blocks.get(self.blocks.partition_point(|b|b.at<=at).checked_sub(1)?)?;
+  (at-b.at<b.frames as u64).then_some(b)
+ }
+}
 struct SourceFile{file:File,bytes:u64,offset:u64,expected:String,path:PathBuf}
 // Explicit E14 float WAV dialect only; do not reinterpret arbitrary WAVs.
 fn wav_source(p:&Path)->bool{p.extension().is_some_and(|x|x.eq_ignore_ascii_case("wav"))}
@@ -83,29 +98,32 @@ fn combine(dst:&mut [(f64,f64)],src:&[(f64,f64)]){
 /// Explicit range render. Does not mutate existing masters or maintain a cache.
 /// Source inputs are local stereo f32le PCM or exact E14 float WAV; relative paths resolve
 /// to the manifest directory and canonicalized sources must remain inside it.
-pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Receipt>{render_impl(manifest,out,start,count,r,None,None,None)}
+pub fn render(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner)->Result<Receipt>{render_impl(manifest,out,start,count,r,None,None,None,None)}
 pub fn render_dsp(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,settings:&super::audio_dsp::Settings)->Result<Receipt>{
     settings.validate()?;if !settings.active(){return render(manifest,out,start,count,r)}
-    render_impl(manifest,out,start,count,r,None,Some(settings),None)
+    render_impl(manifest,out,start,count,r,None,Some(settings),None,None)
 }
-pub fn render_cached(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,cache:&Path,budget_mib:u64)->Result<Receipt>{
+pub fn render_cached(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,cache:&Path,budget_mib:u64)->Result<Receipt>{render_cached_metered(manifest,out,start,count,r,cache,budget_mib,None)}
+pub(crate) fn render_cached_metered(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,cache:&Path,budget_mib:u64,meter:Option<&mut MeterTimeline>)->Result<Receipt>{
     r.check()?;
     if out.exists(){return Err(err("Audio graph output already exists"))}
     let mut cache=super::audio_block_cache::Cache::open(cache,budget_mib)?;
     if cache.contains(&fs::canonicalize(manifest)?){return Err(err("Manifest must be outside the mix cache"))}
     fs::create_dir_all(parent(out))?;
     if cache.contains(&fs::canonicalize(parent(out))?){return Err(err("Output must be outside the mix cache"))}
-    render_impl(manifest,out,start,count,r,Some(&mut cache),None,None)
+    render_impl(manifest,out,start,count,r,Some(&mut cache),None,None,meter)
 }
-pub fn render_dsp_checkpointed(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,settings:&super::audio_dsp::Settings,root:&Path)->Result<Receipt>{
-    settings.validate()?;if !settings.active(){return render(manifest,out,start,count,r)}
+pub fn render_dsp_checkpointed(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,settings:&super::audio_dsp::Settings,root:&Path)->Result<Receipt>{render_dsp_checkpointed_metered(manifest,out,start,count,r,settings,root,None)}
+pub(crate) fn render_dsp_checkpointed_metered(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,settings:&super::audio_dsp::Settings,root:&Path,meter:Option<&mut MeterTimeline>)->Result<Receipt>{
+    settings.validate()?;if !settings.active(){return render_impl(manifest,out,start,count,r,None,None,None,meter)}
     r.check()?;if out.exists(){return Err(err("Audio graph output already exists"))}
     let mut states=super::dsp_checkpoint::Cache::open(root)?;
     fs::create_dir_all(parent(out))?;
     if states.contains(&fs::canonicalize(manifest)?)||states.contains(&fs::canonicalize(parent(out))?){return Err(err("Manifest/output inside DSP checkpoint cache"))}
-    render_impl(manifest,out,start,count,r,None,Some(settings),Some(&mut states))
+    render_impl(manifest,out,start,count,r,None,Some(settings),Some(&mut states),meter)
 }
-fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:Option<&mut super::audio_block_cache::Cache>,settings:Option<&super::audio_dsp::Settings>,mut checkpoints:Option<&mut super::dsp_checkpoint::Cache>)->Result<Receipt>{
+fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:Option<&mut super::audio_block_cache::Cache>,settings:Option<&super::audio_dsp::Settings>,mut checkpoints:Option<&mut super::dsp_checkpoint::Cache>,mut meter:Option<&mut MeterTimeline>)->Result<Receipt>{
+    if meter.is_some()&&count>30*48000{return Err(err("Metered excerpt exceeds 30 seconds"))}
     let mut dsp=settings.map(super::audio_dsp::Chain::new).transpose()?;
     let mut dsp_report=super::audio_dsp::Report::default();
     if out.exists(){return Err(err("Audio graph output already exists"))}
@@ -167,6 +185,7 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
         if let (Some(c),Some(k))=(cache.as_deref_mut(),k.as_deref()){
             if let Some(b)=c.get(k,n,m.tracks.len(),m.buses.len())?{
                 writer.write_all(&b.pcm)?;hash.update(&b.pcm);peak=peak.max(b.peak);sum+=b.sum;clipped+=b.clipped;
+                if let Some(m)=meter.as_deref_mut(){m.push(at-start,n,&b.tracks,&b.buses)?;}
                 combine(&mut track_stats,&b.tracks);combine(&mut bus_stats,&b.buses);at=block_end;continue;
             }
         }
@@ -205,6 +224,7 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
             if let Ok(i)=prefix.binary_search_by_key(&block_end,|v|v.0){c.stage(&prefix[i].1,chain);}
         }
         if !measure{at=block_end;continue;}
+        if let Some(m)=meter.as_deref_mut(){m.push(at-start,n,&block_tracks,&block_buses)?;}
         if let (Some(c),Some(k))=(cache.as_deref_mut(),k.as_deref()){
             r.check()?;
             c.put(k,&super::audio_block_cache::Block{pcm:encoded[..n*8].to_vec(),peak:block_peak,sum:block_sum,clipped:block_clipped,tracks:block_tracks.clone(),buses:block_buses.clone()})?;
@@ -238,4 +258,19 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
     #[test]fn bounds_routes_and_nonfinite_rejected(){
         let mut m=graph();assert!(validate(&m,0,8).is_ok());assert!(validate(&m,u64::MAX,2).is_err());m.tracks[0].bus="missing".into();assert!(validate(&m,0,8).is_err());m.tracks[0].bus="main".into();m.tracks[0].gain=f64::NAN;assert!(validate(&m,0,8).is_err());
     }
+}
+
+#[test]fn audio_meter_block_alignment(){let mut m=MeterTimeline::default();m.push(0,2,&[(0.5,1.)],&[(0.25,0.25)]).unwrap();m.push(2,1,&[(1.,2.)],&[(0.5,0.5)]).unwrap();assert!(m.at_submitted(0).is_none());assert_eq!(m.at_submitted(2).unwrap().tracks[0],[0.5,0.5]);assert_eq!(m.at_submitted(3).unwrap().buses[0],[0.5,0.5]);assert!(m.at_submitted(4).is_none());}
+
+#[test]fn audio_meter_graph_cache_parity(){
+ let r=Runner::default();let tmp=Temp::new(&env::temp_dir()).unwrap();let dir=&tmp.0;
+ let source=dir.join("src.raw");let mut f=File::create(&source).unwrap();
+ for _ in 0..2048{for x in [0.5f32,-0.5]{f.write_all(&x.to_le_bytes()).unwrap();}}drop(f);
+ let m=Manifest{schema:1,sample_rate:48000,frames:2048,master_gain:1.,buses:vec![Bus{id:"b".into(),gain:0.5}],tracks:vec![Track{id:"t".into(),bus:"b".into(),gain:0.5,balance:0.,mute:false,solo:false,clips:vec![Clip{path:"src.raw".into(),sha256:hash(&source).unwrap(),at:0,source_start:0,frames:2048,gain_start:1.,gain_end:1.}]}]};
+ let manifest=dir.join("m.json");fs::write(&manifest,serde_json::to_vec(&m).unwrap()).unwrap();let cache=dir.join("cache");let mut a=MeterTimeline::default();let mut b=MeterTimeline::default();
+ let ra=render_cached_metered(&manifest,&dir.join("a.raw"),0,2048,&r,&cache,64,Some(&mut a)).unwrap();
+ let rb=render_cached_metered(&manifest,&dir.join("b.raw"),0,2048,&r,&cache,64,Some(&mut b)).unwrap();
+ assert_eq!(ra.output_sha256,rb.output_sha256);assert_eq!(a.blocks.len(),b.blocks.len());
+ assert_eq!(a.blocks[0].tracks,b.blocks[0].tracks);assert_eq!(a.blocks[0].buses,b.blocks[0].buses);
+ assert_eq!(a.blocks[0].tracks[0],[0.25,0.25]);assert_eq!(a.blocks[0].buses[0],[0.125,0.125]);
 }
