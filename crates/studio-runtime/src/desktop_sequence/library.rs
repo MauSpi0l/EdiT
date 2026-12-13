@@ -1,0 +1,362 @@
+//! The bin is a derived view. A placement is a journal command, never a second clip model.
+use super::*;
+use crate::desktop_ui::tokens as ink;
+use std::collections::BTreeMap;
+use studio::media_ingestion::{self, Kind};
+
+#[derive(Clone)]
+pub(super) struct Asset {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub source: PathBuf,
+    pub kind: Kind,
+    pub samples: i64,
+    pub audio: bool,
+    pub uses: usize,
+    pub assumed: bool,
+}
+#[derive(Default)]
+pub(super) struct Library {
+    key: String,
+    assets: BTreeMap<String, Asset>,
+    filter: usize,
+    search: String,
+    pub selected: String,
+    pub drag: Option<String>,
+    pub cache: visuals::Cache,
+    pub input: u64,
+    pub output: u64,
+    pub target: String,
+}
+impl Asset {
+    fn tag(&self) -> &'static str {
+        match self.kind {
+            Kind::Video if self.audio => "Video + audio",
+            Kind::Video => "Video",
+            Kind::Image => "Imagen",
+            Kind::Audio => "Audio",
+        }
+    }
+    pub fn count(&self, v: &View) -> u64 {
+        let rate = v.document.sequence.profile.fps;
+        ((self.samples.max(0) as u64) * u64::from(rate.num) / (48000 * u64::from(rate.den))).max(1)
+    }
+}
+impl Library {
+    pub fn is_empty(&self) -> bool {
+        self.assets.is_empty()
+    }
+    pub fn refresh(&mut self, v: &View, base: &std::path::Path) -> Result<()> {
+        if self.key == v.status.document_sha256 {
+            return Ok(());
+        }
+        let seq = &v.document.sequence;
+        let records = media_ingestion::list(&v.document)?;
+        self.assets.clear();
+        for (id, a) in &seq.assets {
+            let Some(samples) = a.available_samples else {
+                continue;
+            };
+            let m = records.get(id);
+            let path = base.join(&a.path);
+            let source = m.map_or_else(|| path.clone(), |r| PathBuf::from(&r.source_path));
+            let name = source
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            self.assets.insert(
+                id.clone(),
+                Asset {
+                    id: id.clone(),
+                    name,
+                    path,
+                    source,
+                    kind: m.map_or(Kind::Video, |r| r.kind),
+                    samples,
+                    audio: a.audio,
+                    uses: 0,
+                    assumed: m.is_some_and(|r| r.assumed_709),
+                },
+            );
+        }
+        for i in seq.tracks.iter().flat_map(|t| &t.items) {
+            if let Source::Media(k) = &i.source {
+                if let Some(a) = self.assets.get_mut(k) {
+                    a.uses += 1
+                }
+            }
+        }
+        self.drag = None;
+        self.key.clone_from(&v.status.document_sha256);
+        if !self.assets.contains_key(&self.selected) {
+            self.selected.clear();
+        }
+        Ok(())
+    }
+    pub fn select(&mut self, k: String, v: &View) {
+        let Some(a) = self.assets.get(&k) else { return };
+        self.input = 0;
+        self.output = a.count(v);
+        self.target = if a.kind == Kind::Audio { "A1" } else { "V1" }.into();
+        self.selected = k;
+    }
+    pub fn current(&self) -> Option<&Asset> {
+        self.assets.get(&self.selected)
+    }
+    pub fn name(&self, k: &str) -> Option<&str> {
+        self.assets.get(k).map(|a| a.name.as_str())
+    }
+    pub fn placement(&self, v: &View, track: &str, at: i64) -> Result<(String, Action)> {
+        let a = self
+            .assets
+            .get(&self.selected)
+            .ok_or("Selecciona un medio")?;
+        let n = (self.output != a.count(v) || self.input != 0)
+            .then_some(self.output.saturating_sub(self.input));
+        studio::cut_room::placement(v, &self.selected, track, at, self.input, n)
+    }
+    pub fn clip(&mut self, ui: &egui::Ui, r: Rect, t: &Role, i: &douno_core::project_v2::Item) {
+        let Source::Media(k) = &i.source else { return };
+        let Some(a) = self.assets.get(k) else { return };
+        if r.width() < 10. || r.height() < 4. {
+            return;
+        }
+        let Some(tex) = self.cache.get(ui.ctx(), a) else {
+            return;
+        };
+        let a0 = i.source_range.start.ticks as f32 / a.samples as f32;
+        let b = i.source_range.end_exclusive.ticks as f32 / a.samples as f32;
+        tex.paint(ui.painter(), r, *t == Role::Dialogue, a0, b, true);
+    }
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        v: &View,
+        frame: u64,
+    ) -> Option<Result<(String, Action)>> {
+        if self.assets.is_empty() {
+            ui.add_space(15.);
+            ui.label("Arrastra videos, fotos o audio.");
+            return None;
+        }
+        let mut command = None;
+        ui.add(
+            egui::TextEdit::singleline(&mut self.search)
+                .hint_text("Buscar en el proyecto")
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
+            for (i, label) in ["Todo", "Video", "Fotos", "Audio", "Sin usar"]
+                .iter()
+                .enumerate()
+            {
+                ui.selectable_value(&mut self.filter, i, *label);
+            }
+        });
+        let query = self.search.trim().to_lowercase();
+        let mut items = self
+            .assets
+            .values()
+            .filter(|a| {
+                (match self.filter {
+                    1 => a.kind == Kind::Video,
+                    2 => a.kind == Kind::Image,
+                    3 => a.kind == Kind::Audio,
+                    4 => a.uses == 0,
+                    _ => true,
+                }) && a.name.to_lowercase().contains(&query)
+            })
+            .collect::<Vec<_>>();
+        items.sort_by_key(|a| &a.name);
+        let mut clicked = None;
+        let mut append = false;
+        if items.is_empty() {
+            ui.small("Sin coincidencias");
+        }
+        let columns = ((ui.available_width() + 6.)
+            / if ui.available_height() < 350. {
+                96.
+            } else {
+                117.
+            })
+        .floor()
+        .clamp(1., 5.) as usize;
+        let width = ((ui.available_width() - 8.) / columns as f32 - 6.).clamp(
+            84.,
+            if ui.available_height() < 330. {
+                105.
+            } else {
+                135.
+            },
+        );
+        let height = (width * 9. / 16. + 23.).round();
+        egui::ScrollArea::vertical()
+            .id_salt("source-grid")
+            .max_height((ui.available_height() - 86.).max(height + 6.))
+            .auto_shrink([false, true])
+            .show_rows(ui, height, items.len().div_ceil(columns), |ui, range| {
+                for row in range {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        for a in items.iter().skip(row * columns).take(columns) {
+                            let (r, res) = ui.allocate_exact_size(
+                                egui::vec2(width, height),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let selected = self.selected == a.id;
+                            let p = ui.painter();
+                            p.rect_filled(
+                                r,
+                                4.,
+                                if selected {
+                                    ink::ACCENT_SURFACE
+                                } else {
+                                    ink::FIELD
+                                },
+                            );
+                            let poster = Rect::from_min_max(
+                                r.min + Vec2::splat(2.),
+                                r.max - egui::vec2(2., 21.),
+                            );
+                            let mut error = None;
+                            if let Some(tex) = self.cache.get(ui.ctx(), a) {
+                                tex.paint(p, poster, a.kind == Kind::Audio, 0., 1., false);
+                                error = tex.error.as_deref();
+                            } else {
+                                p.text(
+                                    poster.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    a.tag(),
+                                    egui::FontId::proportional(11.),
+                                    ink::MUTED,
+                                );
+                            }
+                            let badge = Rect::from_min_size(
+                                poster.right_bottom() - egui::vec2(44., 16.),
+                                egui::vec2(44., 16.),
+                            );
+                            p.rect_filled(badge, 2., Color32::from_black_alpha(190));
+                            p.text(
+                                badge.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!("{:.1} s", a.samples as f32 / 48000.),
+                                egui::FontId::monospace(10.),
+                                Color32::WHITE,
+                            );
+                            p.with_clip_rect(r.shrink(3.)).text(
+                                r.left_bottom() + egui::vec2(5., -10.),
+                                egui::Align2::LEFT_CENTER,
+                                &a.name,
+                                egui::FontId::proportional(11.5),
+                                ink::TEXT,
+                            );
+                            if selected || res.hovered() {
+                                p.rect_stroke(
+                                    r,
+                                    4.,
+                                    Stroke::new(
+                                        1.5,
+                                        if selected { ink::ACCENT } else { ink::MUTED },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if res.clicked() || res.drag_started() || res.double_clicked() {
+                                clicked = Some(a.id.clone());
+                            }
+                            if res.drag_started() {
+                                self.drag = Some(a.id.clone());
+                            }
+                            append |= res.double_clicked();
+                            res.on_hover_text(format!(
+                                "{} · {}{}\n{}\n{}",
+                                a.name,
+                                a.tag(),
+                                if a.assumed {
+                                    " · Rec.709 confirmado"
+                                } else {
+                                    ""
+                                },
+                                a.source.display(),
+                                error.unwrap_or(
+                                    "Doble clic para añadir al final. Arrastra para colocar."
+                                )
+                            ));
+                        }
+                    });
+                }
+            });
+        if let Some(id) = clicked {
+            if self.selected != id {
+                self.select(id, v)
+            }
+        }
+        if let Some(a) = self.assets.get(&self.selected).cloned() {
+            let n = a.count(v);
+            self.input = self.input.min(n - 1);
+            self.output = self.output.clamp(self.input + 1, n);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.input)
+                        .range(0..=self.output - 1)
+                        .prefix("Entrada "),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.output)
+                        .range(self.input + 1..=n)
+                        .prefix("Salida "),
+                );
+                let role = if a.kind == Kind::Audio {
+                    Role::Dialogue
+                } else {
+                    Role::Video
+                };
+                egui::ComboBox::from_id_salt("bin-track")
+                    .width(54.)
+                    .selected_text(&self.target)
+                    .show_ui(ui, |ui| {
+                        for t in &v.document.sequence.tracks {
+                            if t.role == role {
+                                ui.selectable_value(&mut self.target, t.id.clone(), &t.id);
+                            }
+                        }
+                    });
+            });
+            ui.horizontal_wrapped(|ui| {
+                let at = if a.kind == Kind::Audio {
+                    v.document
+                        .sequence
+                        .tracks
+                        .iter()
+                        .find(|t| t.id == self.target)
+                        .and_then(|t| t.items.last())
+                        .map_or(0, |i| i.timeline.end_exclusive.ticks)
+                } else {
+                    v.document
+                        .sequence
+                        .tracks
+                        .iter()
+                        .filter(|t| t.role == Role::Video)
+                        .flat_map(|t| &t.items)
+                        .map(|i| i.timeline.end_exclusive.ticks)
+                        .max()
+                        .unwrap_or(0)
+                };
+                if components::action(ui, true, "+ Al final", true).clicked() || append {
+                    command = Some(self.placement(v, &self.target, at));
+                }
+                if ui.button("En cursor").clicked() {
+                    command = Some(self.placement(v, &self.target, frame as i64));
+                }
+                if ui.small_button("Restablecer").clicked() {
+                    self.input = 0;
+                    self.output = n;
+                }
+            });
+        }
+        command
+    }
+}

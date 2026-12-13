@@ -14,6 +14,11 @@ pub fn batch(
     still: u64,
     r: &Runner,
 ) -> Result<(View, usize)> {
+    batch_with_color(j, revision, files, still, r, false).map(|(v, keys)| (v, keys.len()))
+}
+
+/// Keep source order for the first edit. One reversible registration for the entire batch.
+pub fn batch_with_color(j:&Path, revision:u64, files:&[PathBuf], still:u64, r:&Runner, assume_709:bool) -> Result<(View,Vec<String>)> {
     if files.is_empty() || files.len() > 32 {
         return Err(err("Elige de uno a 32 archivos"));
     }
@@ -25,22 +30,8 @@ pub fn batch(
     let mut ops = vec![];
     for path in files {
         r.check()?;
-        let ext = path
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_ascii_lowercase();
-        let kind = match ext.as_str() {
-            "jpg" | "jpeg" | "png" => media::Kind::Image,
-            "wav" | "m4a" | "mp3" | "flac" | "aac" | "ogg" | "opus" => media::Kind::Audio,
-            "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" => media::Kind::Video,
-            _ => {
-                return Err(err(
-                    "Selecciona solo videos, fotografías o audios compatibles",
-                ))
-            }
-        };
-        let m = media::prepare(j, path, kind, still, None, r).map_err(|e| {
+        let kind = media::kind_for(path).ok_or("Elige videos, fotografías o audios compatibles")?;
+        let m = media::prepare_with_color(j, path, kind, still, None, r, assume_709).map_err(|e| {
             err(format!(
                 "{} · {e}",
                 path.file_name().unwrap_or_default().to_string_lossy()
@@ -50,9 +41,12 @@ pub fn batch(
             ops.push(Edit::RegisterMedia { media: m })
         }
     }
-    let n = ops.len();
-    if n == 0 {
-        return Ok((before, 0));
+    let keys = ops.iter().filter_map(|op| match op {
+        Edit::RegisterMedia { media } => Some(media.media_sha256.clone()),
+        _ => None,
+    }).collect::<Vec<_>>();
+    if keys.is_empty() {
+        return Ok((before, keys));
     }
     r.check()?;
     commands::commit(
@@ -63,7 +57,7 @@ pub fn batch(
             change: Action::Edit { ops },
         },
     )?;
-    Ok((commands::view(j)?, n))
+    Ok((commands::view(j)?, keys))
 }
 
 // Peak in either channel, per exact frame. Keep padding on both edges.

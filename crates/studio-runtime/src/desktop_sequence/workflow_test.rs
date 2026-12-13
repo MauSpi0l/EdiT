@@ -1,0 +1,467 @@
+//! Run with FFmpeg and ffprobe on PATH. Input is sent to the real desktop workspace.
+use super::*;
+use egui::{Event, FullOutput, Key, Modifiers, PointerButton, RawInput};
+use std::time::Instant;
+
+struct Editor {
+    w: Workspace,
+    ctx: egui::Context,
+    size: Vec2,
+    files: Vec<egui::DroppedFile>,
+}
+impl Editor {
+    fn start(dir: &std::path::Path, paths: Vec<PathBuf>) -> Self {
+        let ctx = egui::Context::default();
+        crate::desktop_ui::apply(&ctx);
+        let mut editor = Self {
+            w: Workspace::new(String::new(), dir.join("cache")),
+            ctx,
+            size: Vec2::new(1366., 768.),
+            files: vec![],
+        };
+        editor.draw(vec![]);
+        editor.files = paths
+            .into_iter()
+            .map(|p| egui::DroppedFile {
+                path: Some(p),
+                ..Default::default()
+            })
+            .collect();
+        editor.draw(vec![]);
+        editor
+    }
+    fn draw(&mut self, events: Vec<Event>) -> FullOutput {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            events,
+            dropped_files: std::mem::take(&mut self.files),
+            ..Default::default()
+        };
+        self.ctx.run(raw, |c| {
+            self.w.update(c);
+        })
+    }
+    fn settle(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(100);
+        loop {
+            self.draw(vec![]);
+            if self.w.work.is_none() && !self.w.waiting && !self.w.panel.desk.ingest {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{} · {:?}",
+                self.w.status,
+                self.w.room.error
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fn point(&mut self, label: &str) -> Pos2 {
+        let output = self.draw(vec![]);
+        output
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text() == label
+                        && (!matches!(label, "V1" | "V2" | "A1" | "A2") || t.pos.x < 80.)
+                        && c.clip_rect.contains(t.pos + t.galley.size() * 0.5) =>
+                {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "Missing {label} · {} · {:?}",
+                    self.w.status, self.w.room.error
+                )
+            })
+    }
+    fn click(&mut self, label: &str) {
+        let pos = self.point(label);
+        for pressed in [true, false] {
+            self.draw(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        self.settle();
+    }
+    fn key(&mut self, key: Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            self.draw(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            }]);
+        }
+        self.settle();
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_drop_retry_cut_undo_and_reopen() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tmp = std::env::temp_dir().join(format!(
+        "edit-drop-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let files = [
+        "demo/red.mp4",
+        "demo/music.wav",
+        "frontend/luma/studio/assets/coast.jpg",
+    ]
+    .map(|p| root.join(p))
+    .to_vec();
+    let mut editor = Editor::start(&tmp, files);
+    editor.settle();
+    let j = editor.w.opened.clone().unwrap();
+    assert_eq!(commands::view(&j).unwrap().status.revision, 0);
+    assert_eq!(editor.w.panel.desk.queue.len(), 3);
+    editor.click("Confirmar Rec.709");
+    let v = commands::view(&j).unwrap();
+    assert_eq!(
+        v.document.sequence.assets.len(),
+        3,
+        "{} {:?}",
+        editor.w.status,
+        editor.w.room.error
+    );
+    assert_eq!(studio::cut_room::end(&v), 180);
+    assert_eq!(editor.w.shown, Some(0), "{}", editor.w.status);
+    assert!(editor.w.panel.desk.queue.is_empty());
+    editor.point("Reproducir");
+    editor.point("Cortar");
+    editor.point("+ Al final");
+    editor.w.room.silent = true;
+    editor.key(Key::L, Modifiers::NONE);
+    std::thread::sleep(Duration::from_millis(150));
+    editor.draw(vec![]);
+    editor.key(Key::K, Modifiers::NONE);
+    assert!(editor.w.frame > 0 && editor.w.frame < 180);
+    assert!(editor.w.room.player.is_none());
+    editor.key(Key::K, Modifiers::CTRL);
+    let cut = commands::view(&j).unwrap();
+    assert_eq!(
+        cut.document.sequence.tracks[0].items.len(),
+        2,
+        "{} {:?}",
+        editor.w.status,
+        editor.w.room.error
+    );
+    assert_eq!(cut.document.sequence.tracks[2].items.len(), 2);
+    editor.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(
+        commands::view(&j).unwrap().status.document_sha256,
+        v.status.document_sha256
+    );
+    editor.key(Key::Z, Modifiers::CTRL);
+    let empty = commands::view(&j).unwrap();
+    assert_eq!(studio::cut_room::end(&empty), 0);
+    assert_eq!(empty.document.sequence.assets.len(), 3);
+    editor.key(Key::Y, Modifiers::CTRL);
+    assert_eq!(
+        commands::view(&j).unwrap().status.document_sha256,
+        v.status.document_sha256
+    );
+    drop(editor);
+    let mut editor = Editor::start(&tmp, vec![j.join("baseline.json")]);
+    editor.settle();
+    assert_eq!(editor.w.shown, Some(0));
+    assert_eq!(
+        editor.w.view.as_ref().unwrap().status.document_sha256,
+        v.status.document_sha256
+    );
+    drop(editor);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+impl Editor {
+    fn pointer(&mut self, pos: Pos2, down: Option<bool>, m: Modifiers) {
+        let mut events = vec![Event::PointerMoved(pos)];
+        if let Some(pressed) = down {
+            events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: m,
+            });
+        }
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            events,
+            modifiers: m,
+            ..Default::default()
+        };
+        let _ = self.ctx.run(raw, |ctx| {
+            self.w.update(ctx);
+        });
+    }
+    fn drag(&mut self, from: Pos2, to: Pos2) {
+        self.pointer(from, Some(true), Modifiers::NONE);
+        self.pointer(from + egui::vec2(14., 0.), None, Modifiers::NONE);
+        self.pointer(to, None, Modifiers::NONE);
+        self.pointer(to, Some(false), Modifiers::NONE);
+        self.settle();
+    }
+    fn assert_healthy(&self) {
+        assert!(
+            self.w.room.error.is_none(),
+            "{} {:?}",
+            self.w.status,
+            self.w.room.error
+        );
+    }
+}
+fn fixtures(tmp: &std::path::Path) -> Vec<PathBuf> {
+    let demo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demo");
+    let r = Runner::default();
+    let create = |name: &str, args: &[&str]| {
+        let p = tmp.join(name);
+        let mut a = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        a.push(p.to_str().unwrap().to_owned());
+        r.ff(a, Some(&demo), false).unwrap();
+        p
+    };
+    vec![
+        create(
+            "Toma México.mov",
+            &[
+                "-i",
+                "red.mp4",
+                "-t",
+                "1",
+                "-c:v",
+                "libx264",
+                "-x264-params",
+                "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+                "-c:a",
+                "aac",
+            ],
+        ),
+        create(
+            "Foto 1.png",
+            &[
+                "-i",
+                "blue.mp4",
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "rgb24",
+                "-threads",
+                "1",
+            ],
+        ),
+        create(
+            "Voz.mp3",
+            &["-i", "music.wav", "-t", "1", "-c:a", "libmp3lame"],
+        ),
+    ]
+}
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_source_drag_select_and_deliver() {
+    let tmp = std::env::temp_dir().join(format!(
+        "edit-cut-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let j = tmp.join("project.edit");
+    std::fs::create_dir_all(&tmp).unwrap();
+    commands::create(&j, "test").unwrap();
+    let files = fixtures(&tmp);
+    let hashes = files
+        .iter()
+        .map(|p| studio::hash(p).unwrap())
+        .collect::<Vec<_>>();
+    let mut e = Editor::start(&tmp, vec![j.clone()]);
+    e.settle();
+    e.files = files
+        .iter()
+        .map(|p| egui::DroppedFile {
+            path: Some(p.clone()),
+            ..Default::default()
+        })
+        .collect();
+    e.settle();
+    e.assert_healthy();
+    assert_eq!(e.w.shown, Some(0), "{}", e.w.status);
+    assert_eq!(
+        commands::view(&j).unwrap().document.sequence.assets.len(),
+        3
+    );
+    e.click("Foto 1.png");
+    assert!(e.w.room.source.active);
+    e.w.room.source.frame = 4;
+    e.key(Key::I, Modifiers::NONE);
+    e.w.room.source.frame = 16;
+    e.key(Key::O, Modifiers::NONE);
+    assert_eq!((e.w.room.bin.input, e.w.room.bin.output), (4, 17));
+    let from = e.point("Foto 1.png") - egui::vec2(0., 30.);
+    let target = e.point("V2") + egui::vec2(38., 0.);
+    e.drag(from, target);
+    e.assert_healthy();
+    let view = commands::view(&j).unwrap();
+    let upper = &view.document.sequence.tracks[1].items;
+    assert_eq!(upper.len(), 1, "{}", e.w.status);
+    assert_eq!(
+        upper[0].timeline.end_exclusive.ticks - upper[0].timeline.start.ticks,
+        13
+    );
+    assert_eq!(upper[0].source_range.start.ticks, 6400);
+    assert_eq!(view.document.sequence.tracks[0].items.len(), 1);
+    let lower = e.point("V1") + egui::vec2(125., 0.);
+    for down in [true, false] {
+        e.pointer(lower, Some(down), Modifiers::CTRL);
+    }
+    e.settle();
+    assert_eq!(e.w.tools.ids(e.w.selection.as_deref()).len(), 2);
+    e.key(Key::Delete, Modifiers::NONE);
+    e.assert_healthy();
+    assert_eq!(studio::cut_room::end(&commands::view(&j).unwrap()), 0);
+    e.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(
+        commands::view(&j).unwrap().status.document_sha256,
+        view.status.document_sha256
+    );
+    e.click("Entrega");
+    e.click("Fotograma PNG");
+    e.assert_healthy();
+    let png = PathBuf::from(&e.w.output).with_extension(format!(
+        "r{}-f{}.png",
+        e.w.view.as_ref().unwrap().status.revision,
+        e.w.frame
+    ));
+    assert_eq!(&std::fs::read(png).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
+    e.click("Exportar MP4 SDR Rec.709");
+    e.assert_healthy();
+    let out = PathBuf::from(&e.w.output);
+    let r = Runner::default();
+    let info = r.probe(&out, true).unwrap();
+    assert_eq!(info["streams"][0]["nb_read_frames"], "30");
+    assert_eq!(info["streams"][1]["codec_name"], "aac");
+    r.ff(
+        vec![
+            "-xerror".into(),
+            "-i".into(),
+            e.w.output.clone(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ],
+        None,
+        false,
+    )
+    .unwrap();
+    for (p, h) in files.iter().zip(hashes) {
+        assert_eq!(studio::hash(p).unwrap(), h);
+    }
+    drop(e);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_audio_first_and_extend() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demo");
+    let tmp = std::env::temp_dir().join(format!(
+        "edit-audio-first-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut e = Editor::start(&tmp, vec![base.join("music.wav")]);
+    e.settle();
+    e.assert_healthy();
+    let j = e.w.opened.as_ref().unwrap().clone();
+    let initial = commands::view(&j).unwrap();
+    assert!(e.w.aux_selection.is_some() && !initial.document.has_picture());
+    assert_eq!(studio::cut_room::end(&initial), 60);
+    let start = e.point("A1") + egui::vec2(118., 0.);
+    let finish = e.point("A2") + egui::vec2(118., 0.);
+    e.drag(start, finish);
+    e.assert_healthy();
+    assert_eq!(
+        commands::view(&j).unwrap().document.sequence.tracks[3]
+            .items
+            .len(),
+        1
+    );
+    e.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(
+        commands::view(&j).unwrap().status.document_sha256,
+        initial.status.document_sha256
+    );
+    let file = tmp.join("mix.wav");
+    let r = Runner::default();
+    let render = studio::sequence_audio::render_wav(
+        &j,
+        &file,
+        &tmp.join("cache"),
+        0,
+        96000,
+        &Default::default(),
+        &r,
+        2048,
+        &tmp.join("blocks"),
+        256,
+    )
+    .unwrap();
+    assert!(file.is_file(), "{render}");
+    let mut v =
+        studio::cut_room::import(&j, 4, &[base.join("red.mp4")], 90, true, true, &r).unwrap();
+    assert!(v.first.is_none());
+    let (id, change) =
+        studio::cut_room::placement(&v.view, &v.sources[0], "V1", 0, 0, Some(10)).unwrap();
+    commands::commit(
+        &j,
+        Request {
+            expected_revision: 5,
+            request_id: "insert-first".into(),
+            change,
+        },
+    )
+    .unwrap();
+    v.view = commands::view(&j).unwrap();
+    assert_eq!(v.view.document.sequence.tracks[3].items.len(), 1);
+    let change = Action::Edit {
+        ops: vec![Edit::TrimVideo {
+            id,
+            start_frame: 0,
+            end_frame: 90,
+        }],
+    };
+    commands::commit(
+        &j,
+        Request {
+            expected_revision: 6,
+            request_id: "extend".into(),
+            change,
+        },
+    )
+    .unwrap();
+    let final_view = commands::view(&j).unwrap();
+    assert_eq!(studio::cut_room::end(&final_view), 90);
+    assert_eq!(final_view.document.sequence.samples, 144000);
+    drop(e);
+    std::fs::remove_dir_all(tmp).unwrap();
+}

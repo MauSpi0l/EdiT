@@ -147,7 +147,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
     if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetTrackLocked{..}|Edit::SetRotoMask{..}|Edit::SetRasterMask{..}|Edit::SetContourMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
     if ops.len()!=1 && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..}|Edit::RippleRange{..}|Edit::CompactTrack{..}|Edit::MoveVideoPolicy{..}|Edit::ActivateSequence{..}|Edit::DuplicateSequence{..}|Edit::PermuteVideo{..}|Edit::StackVideo{..}|Edit::CameraCuts{..}|Edit::ChangeCamera{..}|Edit::SetPrimaryStoryline{..}|Edit::SetConnection{..}|Edit::PositionVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
-    document.sequence.validate()?;
+    document.check_edit()?;
     let mut d = document.clone();
     for op in ops {mutate(&mut d,op)?;}
     crate::roles::reconcile(&mut d,ops)?;
@@ -156,7 +156,15 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     for t in &mut d.sequence.tracks { t.items.sort_by_key(|i| i.timeline.start.ticks); }
     // Reject any move that changes exact source-sample duration at fractional rates.
     // A future resampling/retime command must handle that explicitly.
-    d.sequence.validate()?;
+    if d.native_start() {
+        // Simple trims, lifts and moves in a new project follow the last occupied frame.
+        let end=d.sequence.tracks.iter().flat_map(|t| &t.items)
+            .map(|i|i.timeline.end_exclusive.ticks).max().unwrap_or(1);
+        super::timebase::Clock::new(d.sequence.profile.fps)?.check_duration(end.try_into()?)?;
+        d.sequence.frames=end;
+        d.sequence.samples=d.sequence.profile.checked_samples_at(end.try_into()?)?;
+    }
+    d.check_edit()?;
     crate::transitions::plan(&d)?;
     if !switching{ranges::validate_locks(document,&d)?;}
     super::organization::validate_active(&d)?;
@@ -355,7 +363,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 let ids = related(d,id)?;
                 let original = &d.sequence.tracks[t].items[i];
                 super::editorial::static_steps(d,original,id)?;
-                if *start_frame < 0 || *end_frame <= *start_frame || *end_frame > d.sequence.frames {
+                if *start_frame < 0 || *end_frame <= *start_frame || (!d.native_start() && *end_frame > d.sequence.frames) {
                     return Err(err("Invalid trim interval"));
                 }
                 let sample = |f:i64| -> Result<i64> { Ok(d.sequence.profile.checked_samples_at(f.try_into()?)?) };
@@ -598,12 +606,13 @@ impl State {
         if budget > MAX_HISTORY { return Err(err("History exceeds budget; checkpoint support is planned")); }
         Ok(Receipt { revision: revision+1, request_id: request.request_id.clone(), previous_sha256: self.previous.clone(), document_sha256: next_hash, affected_items: changes })
     }
-    fn status(&self) -> Result<Status> { Ok(Status { revision:self.events.len() as u64, document_sha256:key(&self.current.doc)?, undo_depth:self.undo.len(), redo_depth:self.redo.len(), compatible_projection:self.current.doc==self.baseline }) }
+    fn status(&self) -> Result<Status> { Ok(Status { revision:self.events.len() as u64, document_sha256:key(&self.current.doc)?, undo_depth:self.undo.len(), redo_depth:self.redo.len(), compatible_projection:!self.baseline.native_start() && self.current.doc==self.baseline }) }
 }
 fn replay(dir: &Path) -> Result<State> {
     let b: Baseline = read_limited(&dir.join("baseline.json"), MAX_DOCUMENT * 2)?;
     if b.document.schema != 2 || key(&b.document)? != b.sha256 { return Err(err("Baseline integrity failure")); }
-    b.document.sequence.validate()?;
+    if b.document.native_start() { migration::journal_origin(&b.document, parent(dir))?; }
+    b.document.check_edit()?;
     let mut s = State { baseline:b.document.clone(), undo:vec![], redo:vec![], events:vec![], previous:b.sha256, current:Entry::new(b.document)? };
     let mut paths = vec![];
     for ent in fs::read_dir(dir)? { let p = ent?.path(); if let Some(name)=p.file_name().and_then(|v| v.to_str()) { if name.starts_with("event-") { paths.push(p); } } }
@@ -626,6 +635,15 @@ pub fn init(input:&Path, dir:&Path) -> Result<Status> {
     if fs::canonicalize(parent(dir))? != base { return Err(err("Journal must be a sibling of its migrated project")); }
     let raw = String::from_utf8(bytes_limited(&input, MAX_DOCUMENT)?)?;
     let (document,_) = migration::verified(&raw,&base)?;
+    init_document(document,dir)
+}
+/// Create a native project without a V1 file, placeholder footage or sample media.
+pub fn create(dir: &Path, profile: &str) -> Result<Status> {
+    let (document,_) = migration::new_sequence(profile)?;
+    init_document(document,dir)
+}
+
+fn init_document(document: migration::Document, dir: &Path) -> Result<Status> {
     let b = Baseline { sha256:key(&document)?, document };
     fs::create_dir(dir)?;
     if let Err(e)=bounded_write(&dir.join("baseline.json"),&b,MAX_DOCUMENT*2) { let _=fs::remove_dir(dir); return Err(e); }
@@ -692,7 +710,7 @@ pub fn snapshot(dir:&Path,out:&Path)->Result<Status>{
     let _lock=WriterLock::acquire(&dir)?;
     let s=replay(&dir)?;
     // Recheck original dependencies before exporting an authored snapshot.
-    migration::verified(&serde_json::to_string(&s.baseline)?, &base)?;
+    migration::journal_origin(&s.baseline, &base)?;
     super::media_ingestion::verify_all(&s.current.doc)?;
     save_new(out,&s.current.doc)?;
     s.status()
@@ -707,9 +725,9 @@ pub(crate) fn render_snapshot(dir: &Path) -> Result<(migration::Document, super:
     let dir = fs::canonicalize(dir)?;
     let _lock = WriterLock::acquire(&dir)?;
     let state = replay(&dir)?;
-    let (verified, mut original) = migration::verified(&serde_json::to_string(&state.baseline)?, parent(&dir))?;
+    let mut original = migration::journal_origin(&state.baseline, parent(&dir))?;
     // verified() independently reconstructs baseline and fingerprints all original dependencies.
-    if verified.dependencies_sha256!=state.current.doc.dependencies_sha256{return Err(err("Edited journal dependency identity differs from verified baseline"))}
+    if state.baseline.dependencies_sha256!=state.current.doc.dependencies_sha256{return Err(err("Edited journal dependency identity differs from verified baseline"))}
     let status = state.status()?;
     let mut doc=state.current.doc;
     // Render-only projection: immutable journal hash remains status.document_sha256.
@@ -735,7 +753,7 @@ fn title_style_binding(d:&migration::Document,id:&str,style:&super::typography::
 }
 fn verify_typography(dir:&Path,s:&State,q:&Request)->Result<()>{
  let Action::Edit{ops}=&q.change else{return Ok(())};if !ops.iter().any(|op|matches!(op,Edit::SetTitleStyle{..}|Edit::SetTitleText{..}|Edit::RemoveTitleStyle{..}|Edit::CreateTitle{..}|Edit::MoveTitle{..}|Edit::DeleteTitle{..})){return Ok(())}
- let (_,p)=migration::verified(&serde_json::to_string(&s.baseline)?,parent(dir))?;let d=&s.current.doc;let mut scene=douno_motion_graphics::Scene::default();
+ let mut p=migration::journal_origin(&s.baseline,parent(dir))?;let d=&s.current.doc;super::media_ingestion::extend_project(d,&mut p)?;let mut scene=douno_motion_graphics::Scene::default();
  for track in d.sequence.tracks.iter().filter(|t|t.role==Role::Graphics){for item in &track.items{let Source::Composition(id)=&item.source else{return Err(err("Expected title"))};let comp=&d.sequence.compositions[id];let mut shot=p.shots.first().ok_or("Missing source project")?.clone();shot.id=item.id.clone();shot.title=comp.text.clone();shot.template=comp.template.clone();shot.frames=(item.timeline.end_exclusive.ticks-item.timeline.start.ticks).try_into()?;let style=title_style(d,&item.id)?;super::typography::append_styled(&p,&shot,d.sequence.profile.width,d.sequence.profile.height,&mut scene,style.as_ref())?;}}
  Ok(())
 }

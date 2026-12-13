@@ -1,0 +1,249 @@
+//! SDR transport. The sound card clocks forward review, the monotonic clock
+//! clocks silent and reverse review. Never queue new frames behind a slow decode.
+use super::*;
+use std::time::Instant;
+#[derive(Clone, Copy)]
+pub(super) enum Control {
+    Play,
+    Reverse,
+    Stop,
+    Toggle,
+}
+pub(super) struct Player {
+    start: u64,
+    reverse: bool,
+    since: Instant,
+    #[cfg(feature = "native-audio")]
+    sound: Option<Sound>,
+}
+#[cfg(feature = "native-audio")]
+struct Sound {
+    cancel: Runner,
+    meter: std::sync::Arc<studio::audio_meter::Meter>,
+    rx: mpsc::Receiver<std::result::Result<(), String>>,
+    end: u64,
+}
+#[cfg(feature = "native-audio")]
+impl Drop for Sound {
+    fn drop(&mut self) {
+        self.cancel.cancel.store(true, Ordering::Release);
+    }
+}
+pub(super) fn time(n: u64, rate: f64) -> String {
+    let base = rate.round().max(1.) as u64;
+    let s = n / base;
+    format!(
+        "{:02}:{:02}:{:02}:{:02}",
+        s / 3600,
+        s / 60 % 60,
+        s % 60,
+        n % base
+    )
+}
+pub(super) fn shortcuts(ctx: &egui::Context) -> Option<Control> {
+    use egui::{Key as K, Modifiers as M};
+    ctx.input_mut(|i| {
+        for (key, cmd) in [
+            (K::K, Control::Stop),
+            (K::Escape, Control::Stop),
+            (K::L, Control::Play),
+            (K::J, Control::Reverse),
+            (K::Space, Control::Toggle),
+        ] {
+            if i.consume_key(M::NONE, key) {
+                return Some(cmd);
+            }
+        }
+        None
+    })
+}
+impl Workspace {
+    #[cfg(feature = "native-audio")]
+    fn sound(&mut self, ctx: &egui::Context) -> Option<Sound> {
+        let v = self.view.as_ref()?;
+        let j = self.opened.clone()?;
+        let seq = &v.document.sequence;
+        if self.room.silent
+            || !seq
+                .tracks
+                .iter()
+                .any(|t| matches!(t.role, Role::Music | Role::Dialogue) && !t.items.is_empty())
+        {
+            return None;
+        }
+        let start = self.frame;
+        let end = (start + 30 * seq.profile.fps.num as u64 / seq.profile.fps.den as u64)
+            .min(seq.frames as u64);
+        let mut mix = self.mix.clone();
+        mix.expected_revision = Some(v.status.revision);
+        mix.expected_document_sha256 = Some(v.status.document_sha256.clone());
+        let cache = self.cache.clone();
+        let meter = std::sync::Arc::new(studio::audio_meter::Meter::default());
+        self.live_meter = Some(meter.clone());
+        let (tx, rx) = mpsc::channel();
+        let cancel = Runner::default();
+        let r = cancel.clone();
+        let m = meter.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result =
+                studio::assistant_edit::audition_native(&j, &cache, &mix, start, end, &r, m)
+                    .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        Some(Sound {
+            cancel,
+            meter,
+            rx,
+            end,
+        })
+    }
+    pub(super) fn control(&mut self, ctx: &egui::Context, cmd: Control) {
+        let playing = self.room.player.take().is_some();
+        if matches!(cmd, Control::Stop) || playing && matches!(cmd, Control::Toggle) {
+            return;
+        }
+        let Some(v) = &self.view else { return };
+        if studio::cut_room::end(v) == 0 {
+            return;
+        }
+        let last = v.document.sequence.frames as u64 - 1;
+        let reverse = matches!(cmd, Control::Reverse);
+        if reverse && self.frame == 0 {
+            self.frame = last;
+        }
+        if !reverse && self.frame >= last {
+            self.frame = 0;
+        }
+        self.panel.desk.playing = None;
+        self.panel.desk.live = false;
+        #[cfg(feature = "native-audio")]
+        {
+            self.scrub = None;
+        }
+        self.room.player = Some(Player {
+            start: self.frame,
+            reverse,
+            since: Instant::now(),
+            #[cfg(feature = "native-audio")]
+            sound: if reverse { None } else { self.sound(ctx) },
+        });
+        ctx.request_repaint();
+    }
+    pub(super) fn tick(&mut self, ctx: &egui::Context) {
+        let (Some(p), Some(v)) = (&mut self.room.player, &self.view) else {
+            return;
+        };
+        let seq = &v.document.sequence;
+        let rate = seq.profile.fps.num as f64 / seq.profile.fps.den as f64;
+        let last = seq.frames as u64 - 1;
+        #[allow(unused_mut)]
+        let mut elapsed = p.since.elapsed().as_secs_f64();
+        #[cfg(feature = "native-audio")]
+        if let Some(s) = &p.sound {
+            match s.rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.frame = s.end.min(last);
+                    self.room.player = None;
+                    if self.frame < last {
+                        self.control(ctx, Control::Play);
+                    }
+                    self.request(ctx);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    elapsed = s
+                        .meter
+                        .submitted()
+                        .saturating_sub(s.meter.diagnostics().2.unwrap_or(0))
+                        as f64
+                        / 48000.;
+                }
+                failure => {
+                    self.room.error = Some(format!(
+                        "Reproducción sin audio · {}",
+                        failure
+                            .ok()
+                            .and_then(|r| r.err())
+                            .unwrap_or_else(|| "Falló el dispositivo".into())
+                    ));
+                    p.start = self.frame;
+                    p.since = Instant::now();
+                    p.sound = None;
+                    elapsed = 0.;
+                }
+            }
+        }
+        let delta = (elapsed * rate) as u64;
+        let frame = if p.reverse {
+            p.start.saturating_sub(delta)
+        } else {
+            (p.start + delta).min(last)
+        };
+        let done = if p.reverse { frame == 0 } else { frame == last };
+        if !self.waiting {
+            if self.frame != frame || self.shown != Some(frame) && v.document.has_picture() {
+                self.frame = frame;
+                self.request(ctx);
+            }
+            if done {
+                self.room.player = None;
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(10));
+    }
+    pub(super) fn transport(
+        &mut self,
+        ui: &mut egui::Ui,
+        busy: bool,
+        seek: &mut bool,
+        cmd: &mut Option<Control>,
+    ) {
+        let Some(v) = &self.view else { return };
+        let seq = &v.document.sequence;
+        let rate = seq.profile.fps.num as f64 / seq.profile.fps.den as f64;
+        let total = seq.frames as u64;
+        ui.add_enabled_ui(!busy && studio::cut_room::end(v) > 0, |ui| {
+            ui.horizontal(|ui| {
+                components::time_readout(ui, time(self.frame, rate));
+                if ui
+                    .button("−1")
+                    .on_hover_text("Fotograma anterior")
+                    .clicked()
+                {
+                    self.frame = self.frame.saturating_sub(1);
+                    *seek = true;
+                }
+                if ui
+                    .button(if self.room.player.is_some() {
+                        "Pausa"
+                    } else {
+                        "Reproducir"
+                    })
+                    .on_hover_text("Espacio · J atrás, K pausa, L adelante")
+                    .clicked()
+                {
+                    *cmd = Some(Control::Toggle);
+                }
+                if ui
+                    .button("+1")
+                    .on_hover_text("Siguiente fotograma")
+                    .clicked()
+                {
+                    self.frame = (self.frame + 1).min(total - 1);
+                    *seek = true;
+                }
+                ui.small(time(total, rate));
+                #[cfg(feature = "native-audio")]
+                if ui.checkbox(&mut self.room.silent, "Mudo").changed()
+                    && self.room.player.is_some()
+                {
+                    *cmd = Some(Control::Play);
+                }
+                #[cfg(not(feature = "native-audio"))]
+                ui.small("Sin audio");
+            });
+        });
+    }
+}

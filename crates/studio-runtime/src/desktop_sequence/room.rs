@@ -1,0 +1,460 @@
+//! Desktop workspaces use the same document, selection, undo log and monitor.
+use super::*;
+use crate::desktop_contextual::Section;
+use picker::Pick;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Page {
+    Assembly,
+    #[default]
+    Edit,
+    Color,
+    Audio,
+    Graphics,
+    Delivery,
+}
+#[derive(Default)]
+pub(super) struct Room {
+    pub bin: library::Library,
+    pub page: Page,
+    pub pane: u8,
+    pub notice: Option<String>,
+    pub error: Option<String>,
+    pub pending: Option<String>,
+    pub fit: bool,
+    pub assume: bool,
+    pub only_bin: bool,
+    pub player: Option<transport::Player>,
+    pub projects: Option<Vec<PathBuf>>,
+    pub silent: bool,
+    pub source: source::SourceMonitor,
+}
+
+impl Workspace {
+    pub(super) fn new_project(&mut self, ctx: &egui::Context, profile: &'static str) {
+        let root = self.cache.with_file_name("Proyectos");
+        self.task(ctx, move |r| {
+            std::fs::create_dir_all(&root)?;
+            let t = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+            let path = root.join(format!("Montaje-{t}.edit"));
+            r.check()?;
+            commands::create(&path, profile)?;
+            Ok(Done::Open(path.canonicalize()?, commands::view(&path)?))
+        });
+    }
+    fn choose_project(&mut self, ctx: &egui::Context, mut path: PathBuf) {
+        if path
+            .file_name()
+            .is_some_and(|p| p.eq_ignore_ascii_case("baseline.json"))
+        {
+            path.pop();
+        }
+        if path.is_dir() {
+            self.journal = path.to_string_lossy().into_owned();
+            self.open(ctx, false);
+        } else if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            let t = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            self.source = path.to_string_lossy().into_owned();
+            self.v2 = path
+                .with_extension(format!("{t}.v2.json"))
+                .to_string_lossy()
+                .into_owned();
+            self.journal = path
+                .with_extension(format!("{t}.journal"))
+                .to_string_lossy()
+                .into_owned();
+            self.open(ctx, true);
+        } else {
+            self.room.error = Some(
+                "Elige la carpeta de montaje, baseline.json o un proyecto .studio.json".into(),
+            );
+        }
+    }
+    pub(super) fn receive(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        if files.len() == 1 && !supported_media_path(&files[0]) {
+            let path = files[0].clone();
+            if path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("srt"))
+            {
+                self.load_srt(path);
+            } else if path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("otio"))
+            {
+                self.panel.reference = Some(path.clone());
+                self.ot_path = path.to_string_lossy().into_owned();
+                self.panel.report.clear();
+                self.room.pane = 2;
+            } else {
+                self.choose_project(ctx, path);
+            }
+            return;
+        }
+        if let Some(p) = files
+            .iter()
+            .find(|p| !supported_media_path(p) || !p.is_file())
+        {
+            self.room.error = Some(format!(
+                "Archivo inaccesible o formato no admitido · {}",
+                p.display()
+            ));
+            return;
+        }
+        if !stage_media(&mut self.panel.desk.queue, files) {
+            self.room.error = Some("Admite hasta 32 archivos por lote.".into());
+            return;
+        }
+        self.room.assume = false;
+        self.room.pane = 0;
+        if self.room.page == Page::Delivery {
+            self.workspace(Page::Edit);
+        }
+        self.panel.desk.ingest = true;
+        if self.view.is_none() {
+            self.new_project(ctx, "16:9");
+        }
+    }
+    fn load_srt(&mut self, path: PathBuf) {
+        let read = || -> Result<Vec<studio::studio_tools::Cue>> {
+            let v = self
+                .view
+                .as_ref()
+                .ok_or("Abre el montaje antes de añadir subtítulos")?;
+            if !path.is_file() || path.metadata()?.len() > 1048576 {
+                return Err("Elige un SRT de hasta 1 MB".into());
+            }
+            studio::studio_tools::parse_srt(
+                &std::fs::read_to_string(&path)?,
+                v.document.sequence.profile.fps,
+            )
+        };
+        match read() {
+            Ok(c) => {
+                self.panel.desk.invalidate();
+                self.panel.cues = c;
+                self.panel.page = 0;
+                self.panel.shift = 0;
+                self.room.pane = 2;
+                self.status = "Abre Subtítulos para revisar los textos".into();
+            }
+            Err(e) => self.room.error = Some(e.to_string()),
+        }
+    }
+    pub(super) fn browse(&mut self, ctx: &egui::Context, kind: Pick) {
+        self.room.player = None;
+        match picker::choose(kind) {
+            Ok(files) if files.is_empty() => {}
+            Ok(files) if kind == Pick::Output => {
+                self.output = files[0].to_string_lossy().into_owned()
+            }
+            Ok(files) => self.receive(ctx, files),
+            Err(e) => self.room.error = Some(e.to_string()),
+        }
+    }
+    pub(super) fn workspace(&mut self, p: Page) {
+        self.room.page = p;
+        self.room.source.active = false;
+        self.room.pane = 0;
+        self.inspector_tab = match p {
+            Page::Graphics => Section::Graphics,
+            Page::Color => Section::Color,
+            _ => Section::Edit,
+        };
+        if matches!(p, Page::Graphics | Page::Color | Page::Edit) && self.selection.is_none() {
+            if let Some(v) = &self.view {
+                let id = v
+                    .document
+                    .sequence
+                    .tracks
+                    .iter()
+                    .rev()
+                    .filter(|t| t.role == Role::Video)
+                    .flat_map(|t| &t.items)
+                    .find(|i| {
+                        (i.timeline.start.ticks..i.timeline.end_exclusive.ticks)
+                            .contains(&(self.frame as i64))
+                    })
+                    .map(|i| i.id.clone());
+                if let Some(id) = id {
+                    self.select(id);
+                }
+            }
+        }
+    }
+    pub(super) fn menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(
+            RichText::new("EdiT")
+                .strong()
+                .size(21.)
+                .color(crate::desktop_ui::accent()),
+        );
+        ui.separator();
+        ui.menu_button("Nuevo", |ui| {
+            for (name, key) in [
+                ("Horizontal · 1080p", "16:9"),
+                ("Vertical · 1080p", "9:16"),
+                ("Cuadrado · 1080", "1:1"),
+                ("Horizontal · 720p", "720p"),
+                ("Horizontal · 4K", "4k"),
+            ] {
+                if ui.button(name).clicked() {
+                    self.new_project(ctx, key);
+                    ui.close_menu();
+                }
+            }
+        });
+        if ui
+            .button("Abrir")
+            .on_hover_text("Ctrl+O · Selecciona baseline.json o un proyecto .studio.json")
+            .clicked()
+        {
+            self.browse(ctx, Pick::Project);
+        }
+        if components::action(ui, true, "Importar", true)
+            .on_hover_text("Ctrl+I · Video, audio o imágenes")
+            .clicked()
+        {
+            self.browse(ctx, Pick::Import);
+        }
+        ui.separator();
+        for (page, title) in [
+            (Page::Assembly, "Montaje"),
+            (Page::Edit, "Edición"),
+            (Page::Color, "Color"),
+            (Page::Audio, "Audio"),
+            (Page::Graphics, "Gráficos"),
+            (Page::Delivery, "Entrega"),
+        ] {
+            if ui.selectable_label(self.room.page == page, title).clicked() {
+                self.workspace(page);
+            }
+        }
+        ui.separator();
+    }
+    pub(super) fn pending_files(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.panel.desk.queue.is_empty() {
+            return;
+        }
+        ui.label(format!("Pendientes · {}", self.panel.desk.queue.len()));
+        if let Some(reason) = &self.room.error {
+            ui.colored_label(Color32::LIGHT_RED, reason);
+        }
+        let mut remove = None;
+        for (i, p) in self.panel.desk.queue.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Quitar del lote")
+                    .clicked()
+                {
+                    remove = Some(i);
+                }
+                ui.add(
+                    egui::Label::new(p.file_name().unwrap_or_default().to_string_lossy())
+                        .truncate(),
+                )
+                .on_hover_text(p.to_string_lossy());
+            });
+        }
+        if let Some(i) = remove {
+            self.panel.desk.queue.remove(i);
+            self.room.error = None;
+            self.room.assume = false;
+        }
+        if self.panel.desk.queue.is_empty() {
+            return;
+        }
+        if self
+            .room
+            .error
+            .as_ref()
+            .is_some_and(|e| e.contains(studio::media_ingestion::COLOR_CHOICE))
+            && self
+                .view
+                .as_ref()
+                .is_some_and(|v| v.document.native_start())
+        {
+            ui.label(
+                "Confirma solo si todos los videos sin etiquetas de este lote son SDR Rec.709.",
+            );
+            if components::action(ui, true, "Confirmar Rec.709", true).clicked() {
+                self.room.assume = true;
+                self.panel.desk.ingest = true;
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Reintentar").clicked() {
+                self.panel.desk.ingest = true;
+                if self.view.is_none() {
+                    self.new_project(ctx, "16:9");
+                }
+            }
+            if ui.button("Vaciar").clicked() {
+                self.panel.desk.queue.clear();
+                self.panel.desk.ingest = false;
+                self.room.error = None;
+                self.room.assume = false;
+            }
+        });
+        ui.separator();
+    }
+    fn recent(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.room.projects.is_none() {
+            let mut paths = std::fs::read_dir(self.cache.with_file_name("Proyectos"))
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.extension().is_some_and(|s| s == "edit") && p.join("baseline.json").is_file()
+                })
+                .collect::<Vec<_>>();
+            paths.sort_unstable_by(|a, b| b.cmp(a));
+            paths.truncate(6);
+            self.room.projects = Some(paths);
+        }
+        let mut open = None;
+        if let Some(paths) = &self.room.projects {
+            if !paths.is_empty() {
+                ui.separator();
+                ui.small("Montajes recientes");
+            }
+            for path in paths {
+                if ui
+                    .button(path.file_stem().unwrap_or_default().to_string_lossy())
+                    .on_hover_text(path.to_string_lossy())
+                    .clicked()
+                {
+                    open = Some(path.clone());
+                }
+            }
+        }
+        if let Some(path) = open {
+            self.choose_project(ctx, path);
+        }
+    }
+    pub(super) fn import_options(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.opened.is_none() {
+            self.recent(ui, ctx);
+        }
+        if self.opened.is_none()
+            && PathBuf::from("demo/production.studio.json").is_file()
+            && ui.button("Abrir demo").clicked()
+        {
+            self.choose_project(ctx, PathBuf::from("demo/production.studio.json"));
+        }
+        ui.collapsing("Opciones de importación", |ui| {
+            ui.checkbox(&mut self.room.only_bin, "Solo en la bandeja")
+                .on_hover_text(
+                    "Desactiva la colocación automática del primer clip en una secuencia vacía",
+                );
+            if self.panel.desk.still == 0 {
+                self.panel.desk.still = 90;
+            }
+            ui.add(
+                egui::DragValue::new(&mut self.panel.desk.still)
+                    .range(1..=1800)
+                    .prefix("Fotos · ")
+                    .suffix(" cuadros"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.media_path_input)
+                    .hint_text("Ruta del archivo"),
+            );
+            if ui.button("Importar ruta").clicked() {
+                let p = PathBuf::from(self.media_path_input.trim().trim_matches('"'));
+                self.receive(ctx, vec![p]);
+            }
+        });
+    }
+    pub(super) fn select_placed(&mut self, id: String) {
+        let Some(v) = &self.view else { return };
+        if let Some(i) = v
+            .document
+            .sequence
+            .tracks
+            .iter()
+            .flat_map(|t| &t.items)
+            .find(|i| i.id == id)
+        {
+            self.frame = i.timeline.start.ticks as u64;
+            if let Source::Media(k) = &i.source {
+                self.room.bin.select(k.clone(), v);
+            }
+            self.select(id.clone());
+            if self.selection.is_none() {
+                self.select_aux(id);
+            }
+            self.room.fit = true;
+            self.room.source.active = false;
+        }
+    }
+    pub(super) fn install_batch(&mut self, ctx: &egui::Context, b: studio::cut_room::Imported) {
+        self.panel.desk.queue.clear();
+        self.set_view(b.view);
+        if let (Some(id), Some(v)) = (b.sources.first(), self.view.as_ref()) {
+            self.room.bin.select(id.clone(), v);
+        }
+        if let Some(id) = b.first {
+            self.select_placed(id);
+        }
+        self.room.error = b.notice;
+        self.room.notice = Some(match b.sources.len() {
+            0 => "Esos medios ya están en el proyecto.".into(),
+            1 => "Una fuente nueva".into(),
+            n => format!("{n} fuentes nuevas"),
+        });
+        self.request(ctx);
+    }
+    pub(super) fn bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if let Some(path) = &self.opened {
+                if ui.button("Copiar ruta").clicked() {
+                    ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                }
+                ui.small(path.file_stem().unwrap_or_default().to_string_lossy())
+                    .on_hover_text(path.display().to_string());
+            }
+            if let Some(v) = &self.view {
+                let p = &v.document.sequence.profile;
+                ui.small(format!(
+                    "{} × {}   ·   {:.2} fps   ·   Rev. {}",
+                    p.width,
+                    p.height,
+                    p.fps.num as f64 / p.fps.den as f64,
+                    v.status.revision
+                ));
+            }
+            ui.separator();
+            if let Some(e) = self.room.error.clone() {
+                if ui.small_button("×").clicked() {
+                    self.room.error = None;
+                }
+                ui.add(egui::Label::new(RichText::new(&e).color(Color32::LIGHT_RED)).truncate())
+                    .on_hover_text(e);
+            } else if let Some(text) = self.room.notice.clone() {
+                if ui.small_button("×").clicked() {
+                    self.room.notice = None;
+                }
+                ui.add(
+                    egui::Label::new(RichText::new(&text).color(crate::desktop_ui::accent()))
+                        .truncate(),
+                )
+                .on_hover_text(text);
+            } else {
+                ui.add(egui::Label::new(&self.status).truncate())
+                    .on_hover_text(&self.status);
+            }
+        });
+    }
+}

@@ -1,9 +1,6 @@
 //! Presentation-only geometry and navigation for Sequence Studio.
-use eframe::egui::{self, Align, Ui};
+use eframe::egui::{self};
 use crate::desktop_ui;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Destination { Library, Inspector, Audio, Delivery }
 
 #[derive(Clone, Copy, Debug)]
 struct Widths { left: f32, right: f32, left_max: f32, right_max: f32 }
@@ -14,7 +11,7 @@ fn widths(w: f32) -> Widths {
     let right_max = (w * 0.37).min(side_budget * 0.52).max(180.0);
     Widths {
         left: (w * 0.23).clamp(160.0, left_max),
-        right: (w * 0.32).clamp(180.0, right_max),
+        right: (w * 0.26).clamp(180.0, right_max),
         left_max,
         right_max,
     }
@@ -44,36 +41,10 @@ pub fn monitor_height(available: f32) -> f32 {
     monitor_height_for(available, desktop_ui::enabled())
 }
 
-/// Jump to real sections; no fake workspaces or hidden editing handlers.
-pub fn navigation(ctx: &egui::Context, enabled: bool, has_project: bool) -> Option<Destination> {
-    if !desktop_ui::enabled() { return None; }
-    let mut target = None;
-    egui::TopBottomPanel::top("v2-quick-navigation").show(ctx, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.small("Ir a");
-            for (destination, text, available) in [
-                (Destination::Library, "Proyecto", true),
-                (Destination::Inspector, "Inspector", has_project),
-                (Destination::Audio, "Audio", has_project),
-                (Destination::Delivery, "Entrega", has_project),
-            ] {
-                if crate::desktop_components::action(ui, enabled && available, text, false).clicked() {
-                    target = Some(destination);
-                }
-            }
-        });
-    });
-    target
-}
-
-pub fn jump(ui: &mut Ui, target: Option<Destination>, section: Destination) {
-    if target == Some(section) { ui.scroll_to_cursor(Some(Align::Min)); }
-}
-
 /// Compact windows preserve the existing column layout. The caller freezes the
 /// mode during a clip drag or graphic gesture so widget geometry is not reparented.
 pub fn wide_layout(size: egui::Vec2, restyle: bool) -> bool {
-    restyle && size.x >= 1100.0 && size.y >= 720.0
+    restyle && size.x >= 1100.0 && size.y >= 620.0
 }
 
 fn instrument_widths(width:f32)->(f32,f32){
@@ -89,7 +60,7 @@ pub fn instruments_panel(width:f32)->egui::SidePanel{
 /// Height bounds for the resizable upper row, leaving the lower timeline usable.
 pub fn upper_heights(available: f32) -> (f32, f32, f32) {
     let min = 220.0_f32.min((available - 180.0).max(80.0));
-    let max = (available - 180.0).max(min);
+    let max = (available - 262.0).max(min);
     ((available * 0.58).clamp(min, max), min, max)
 }
 
@@ -108,7 +79,7 @@ mod tests {
     fn desktop_sequence_migration_breakpoints_and_upper_bounds() {
         assert!(!wide_layout(egui::vec2(1920.,1080.),false));
         assert!(!wide_layout(egui::vec2(900.,600.),true));
-        assert!(!wide_layout(egui::vec2(1280.,719.),true));
+        assert!(!wide_layout(egui::vec2(1280.,619.),true));
         assert!(wide_layout(egui::vec2(1280.,760.),true));
         for h in [440.,600.,850.,1200.] {
             let (d,min,max)=upper_heights(h);

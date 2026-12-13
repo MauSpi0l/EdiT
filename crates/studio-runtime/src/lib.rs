@@ -11,6 +11,7 @@ pub mod migration;
 pub mod commands;
 pub mod sequence;
 pub mod timeline_effects;
+pub mod cut_room;
 pub mod transitions;
 pub mod roles;
 pub mod timeline_plan;
