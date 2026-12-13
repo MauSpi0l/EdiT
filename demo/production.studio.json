@@ -57,7 +57,7 @@
     }
   ],
   "video_backend": "compatible",
-  "assume_sdr": false,
+  "assume_sdr": true,
   "room_tone": "",
   "noise_db": 10.0,
   "fixture_note": "Synthetic PR-003 regression project"
