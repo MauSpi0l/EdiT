@@ -4,7 +4,7 @@ use douno_core::time::{RationalTime,Rate,Rounding};
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum TrimKind{#[default] In,Out,RippleIn,RippleOut,Roll,Slip,Slide}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub enum NumericMode{#[default] Delta,Absolute,Duration}
+pub enum NumericMode{Delta,#[default] Absolute,Duration}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct DeltaLimits{pub min:i64,pub max:i64}
 impl DeltaLimits{
@@ -99,9 +99,25 @@ pub fn common_gaps(doc:&Document,ignore_music_bed:bool)->Vec<[i64;2]>{
  occupied.sort_unstable();let mut end=0;let mut gaps=vec![];for(a,b)in occupied{if a>end{gaps.push([end,a]);}end=end.max(b);}if end<total{gaps.push([end,total]);}gaps
 }
 pub fn selection_action(doc:&Document,ids:&BTreeSet<String>,delta:Option<i64>)->Result<Action>{
- if ids.is_empty()||ids.len()>64{return Err(err("Selecciona 1–64 clips de video"))}
+ if ids.is_empty()||ids.len()>64{return Err(err("Selecciona 1–64 clips"))}
+ let mut video=BTreeSet::new();let mut aux=vec![];
+ for id in ids{
+  let(t,i)=doc.sequence.tracks.iter().find_map(|t|t.items.iter().find(|i|i.id==*id).map(|i|(t,i))).ok_or("Selección obsoleta")?;
+  if t.role==Role::Video{video.insert(id.clone());}
+  else if t.role==Role::Dialogue&&i.linked_group.is_some(){
+   let owner=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|v|v.linked_group==i.linked_group).ok_or("Grupo sin dueño")?;video.insert(owner.id.clone());
+  }else{aux.push((t,i));}
+ }
  let mut ops=vec![];
- for id in ids{let(t,p)=track_item(doc,id)?;let i=&t.items[p];ops.push(if let Some(d)=delta{Edit::MoveVideo{id:id.clone(),track:t.id.clone(),start_frame:i.timeline.start.ticks.checked_add(d).ok_or("Move overflow")?}}else{Edit::RemoveMedia{id:id.clone()}})}
+ let shifted=|i:&Item,d:i64|->Result<i64>{Ok(i.timeline.start.ticks.checked_add(d).ok_or("Move overflow")?)};
+ for id in &video{let(t,p)=track_item(doc,id)?;let i=&t.items[p];ops.push(if let Some(d)=delta{Edit::MoveVideo{id:id.clone(),track:t.id.clone(),start_frame:shifted(i,d)?}}else{Edit::RemoveMedia{id:id.clone()}});}
+ for (t,i) in aux{match (&t.role,&i.source){
+  (Role::Graphics,Source::Composition(c))=>{if video.contains(&doc.sequence.compositions.get(c).ok_or("Missing owner")?.owner){continue}ops.push(if let Some(d)=delta{Edit::MoveTitle{id:i.id.clone(),start_frame:shifted(i,d)?,frames:i.timeline.end_exclusive.ticks-i.timeline.start.ticks}}else{Edit::DeleteTitle{id:i.id.clone()}});}
+  (Role::Dialogue,Source::Media(asset))=>{if i.locked||!i.effects.is_empty()||!crate::media_ingestion::is_audio(doc,asset)?{return Err(err("Audio independiente requiere fuente importada, sin efectos y desbloqueada"))}
+   ops.push(Edit::RemoveAudio{id:i.id.clone()});if let Some(d)=delta{ops.push(Edit::InsertAudio{id:i.id.clone(),asset:asset.clone(),track:t.id.clone(),start_frame:shifted(i,d)?,frames:i.timeline.end_exclusive.ticks-i.timeline.start.ticks,source_start:i.source_range.start.ticks});}}
+  _=>return Err(err("La cama musical no admite traslado/borrado masivo; exclúyela expresamente"))
+ }}
+ if ops.len()>64{return Err(err("Reduce el lote a 64 comandos"))}
  commands::apply(doc,&ops)?;Ok(Action::Edit{ops})
 }
 #[cfg(test)]mod tests{use super::*;

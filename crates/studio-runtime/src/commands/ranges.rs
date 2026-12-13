@@ -30,7 +30,7 @@ pub(super) fn compact(d:&mut migration::Document,track:&str)->Result<()>{
  let t=d.sequence.tracks.iter().find(|t|t.id==track&&t.role==Role::Video).ok_or("Compact requiere pista de video")?;
  let mut at=0;let mut moves=vec![];
  for i in &t.items{let start=i.timeline.start.ticks;let len=i.timeline.end_exclusive.ticks-start;if start!=at{moves.push(Edit::MoveVideo{id:i.id.clone(),track:track.into(),start_frame:at});}at+=len;}
- for op in moves{mutate(d,&op)?;}Ok(())
+ if moves.len()>4096{return Err(err("Compact move budget"))}for op in moves{mutate(d,&op)?;}Ok(())
 }
 pub(super) fn move_policy(d:&mut migration::Document,id:&str,track:&str,at:i64,policy:Policy,sync:&[String],prefix:&str)->Result<()>{
  let(t,i)=locate(d,id)?;let old=&d.sequence.tracks[t];let item=&old.items[i];let frames=item.timeline.end_exclusive.ticks-item.timeline.start.ticks;

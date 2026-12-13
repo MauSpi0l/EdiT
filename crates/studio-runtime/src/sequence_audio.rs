@@ -10,6 +10,7 @@ const MAX_STAGE:u64=2*1024*1024*1024;
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct TrackMix{pub gain:f64,pub balance:f64,pub mute:bool,pub solo:bool}
+pub fn audible(ctl:&TrackMix,solo:bool)->bool{if solo{ctl.solo}else{!ctl.mute}}
 impl Default for TrackMix{fn default()->Self{Self{gain:1.,balance:0.,mute:false,solo:false}}}
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,7 +132,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
         r.check()?;
         let ctl=mix.tracks.get(&t.id).cloned().unwrap_or_default();
         let id=format!("track_{ti}");map.push(json!({"graph_id":id,"journal_track":t.id,"role":t.role}));
-        let mut track=audio_graph::Track{id,bus:if t.role==Role::Music{"music".into()}else{"dialogue".into()},gain:ctl.gain,balance:ctl.balance,mute:if solo{!ctl.solo}else{ctl.mute},solo:ctl.solo,clips:vec![]};
+        let mut track=audio_graph::Track{id,bus:if t.role==Role::Music{"music".into()}else{"dialogue".into()},gain:ctl.gain,balance:ctl.balance,mute:!audible(&ctl,solo),solo:ctl.solo,clips:vec![]};
         for i in &t.items{
             let (a,z)=span(i)?;
             if t.role==Role::Music{
@@ -139,7 +140,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
                 let Source::Loop(asset)=&i.source else{return Err(err("Expected music loop"))};
                 if music_id.as_ref()!=Some(asset)||a!=0||z!=total{return Err(err("Music must be the verified full-span loop"))}
             }
-            if (if solo{!ctl.solo}else{ctl.mute})||!intersects(a,z,preparation_start,end){continue}
+            if !audible(&ctl,solo)||!intersects(a,z,preparation_start,end){continue}
             let file=format!("source-{prepared}.raw");let target=dir.join(&file);
             if t.role==Role::Dialogue{
                 let Source::Media(asset)=&i.source else{return Err(err("Expected dialogue media"))};
@@ -256,3 +257,5 @@ pub fn render_wav(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&M
         assert!(serde_json::from_str::<TrackMix>("{\"gain\":1,\"typo\":2}").is_err());
     }
 }
+
+#[test]fn editorial_tools_solo_audibility(){let mut t=TrackMix::default();assert!(audible(&t,false));assert!(!audible(&t,true));t.mute=true;assert!(!audible(&t,false));t.solo=true;assert!(audible(&t,true));assert!(!audible(&t,false));}

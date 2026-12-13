@@ -94,3 +94,6 @@ Dependent on #128 3f79994. Code is not physical certification. Feature flags and
 
 ## Editorial core authority
 - See EDITORIAL-TOOL-AUTHORITY.md: exact resolver, unified placement, explicit targets, Replace, Ripple start and sync dialogue. Fit to Fill remains ratio-only until schema/render/audio agreement. Inherited native audio compile error corrected in cumulative candidate. Main untouched.
+
+## Advanced editorial registry
+- [CAPABILITY-REGISTRY.md](CAPABILITY-REGISTRY.md): preserves user 80-map and separate 44-list; ADV01–09 candidate controls and constraints. No invented mapping or implementation for remaining points.

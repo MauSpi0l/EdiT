@@ -141,9 +141,10 @@ impl Tools{
    ui.horizontal_wrapped(|ui|{if ui.button("Seleccionar hacia delante").clicked(){a.selection=engine::track_select(doc,(!a.all_select).then_some(a.track.as_str()),*frame as i64,true);}if ui.button("Hacia atrás").clicked(){a.selection=engine::track_select(doc,(!a.all_select).then_some(a.track.as_str()),*frame as i64,false);}if ui.button("Limpiar").clicked(){a.selection.clear();}});
    ui.small(format!("{} clips seleccionados · no modifica journal",a.selection.len()));
    ui.add(egui::DragValue::new(&mut a.move_delta).range(-seq.frames..=seq.frames).prefix("Mover Δ "));
-   if ui.button("Revisar mover selección").clicked(){proposal=Some(engine::selection_action(doc,&a.selection,Some(a.move_delta)).map(|op|(op,"Mover selección de video con grupos vinculados".into())));}
-   if ui.button("Revisar borrar selección (lift)").clicked(){proposal=Some(engine::selection_action(doc,&a.selection,None).map(|op|(op,"Borrar selección de video; deja hueco".into())));}
-   ui.small("Las acciones masivas de esta ruta admiten video y sus compañeros; selección de otros roles es solo visual.");
+   if ui.button("Revisar mover selección").clicked(){proposal=Some(engine::selection_action(doc,&a.selection,Some(a.move_delta)).map(|op|(op,"Mover selección y grupos vinculados".into())));}
+   if ui.button("Revisar borrar selección (lift)").clicked(){proposal=Some(engine::selection_action(doc,&a.selection,None).map(|op|(op,"Borrar selección; deja hueco".into())));}
+   ui.small("Se deduplican grupos vinculados. Audio importado y títulos independientes usan sus comandos. La cama musical requiere exclusión explícita.");
+   if ui.button("Excluir cama musical de selección").clicked(){a.selection.retain(|id|!seq.tracks.iter().filter(|t|t.role==Role::Music).flat_map(|t|&t.items).any(|i|i.id==*id));}
    if let Some(id)=selected{
     ui.separator();ui.label("Mover clip seleccionado a pista");
     if !seq.tracks.iter().any(|t|t.role==Role::Video&&t.id==a.move_track){a.move_track=seq.tracks.iter().find(|t|t.role==Role::Video).map(|t|t.id.clone()).unwrap_or_default();}
