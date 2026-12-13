@@ -24,6 +24,10 @@ enum Done { Narrated(View),#[cfg(feature="native-audio")] Scrub(studio::scrub::P
 enum MixAction { #[cfg(feature="native-audio")] Scrub,Measure, Listen(bool), Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 #[derive(Clone,Copy,PartialEq,Eq)]enum GraphicTool{Move,Scale,Rotate,Tilt,Depth}
+fn stage_media(queue:&mut Vec<PathBuf>,files:Vec<PathBuf>)->bool{
+ if files.len()>32usize.saturating_sub(queue.len()){return false}
+ queue.extend(files);true
+}
 fn shift_pair(a:[i16;2],delta:i16,lo:i16,hi:i16)->[i16;2]{let d=delta.clamp(lo-a[0].min(a[1]),hi-a[0].max(a[1]));[a[0]+d,a[1]+d]}
 struct GraphicGesture{tool:GraphicTool,center:Pos2,id:String,revision:u64,frame:u64,original:kt::Style,origin:Pos2,position:[f64;2],last:Option<String>}
 pub struct Workspace {
@@ -177,7 +181,7 @@ impl Workspace {
      Ok(Done::Camera(id,digest,stab))=>{if self.selection.as_ref()==Some(&id)&&self.view.as_ref().is_some_and(|v|v.status.document_sha256==digest){self.motion.stabilization=Some(stab);self.status="Estabilización lista · pulsa Aplicar al clip".into();}else{self.status="Cambió la selección o la revisión".into();}}
      Ok(Done::Seed(s))=>{let texture=ctx.load_texture("source-pick",egui::ColorImage::from_rgb([s.w,s.h],&s.rgb),Default::default());self.seed=Some((s,texture));self.proposal=None;self.status="Elige un detalle en la imagen de origen".into();}
      Ok(Done::Follow(q))=>{self.proposal=Some(q);self.status="Trayectoria calculada. Confirma para aplicar.".into();}
-     Ok(Done::Open(path,v))=>{self.deliver_pq=false;self.pq=Default::default();self.panel=inspector::Panel{cut:self.panel.cut,..Default::default()};self.panel.load_preferences();self.tools=Default::default();self.organization=Default::default();self.stem=None;self.solo_video=None;self.audio_start=0;self.audio_end=v.document.sequence.frames.max(1) as u64;self.mix=Default::default();self.audio_output=path.with_extension("sequence.wav").to_string_lossy().into_owned();self.audition_output=path.with_extension("ab.wav").to_string_lossy().into_owned();self.mix_path=path.with_extension("mezcla.edit").to_string_lossy().into_owned();self.opened=Some(path);self.selection=None;self.aux_selection=None;self.audio_edit=None;self.scene_draft=Default::default();self.kinetic_edit=None;self.frame=0;self.set_view(v);self.status="Journal abierto".into();self.request(ctx);}
+     Ok(Done::Open(path,v))=>{let staged=if self.opened.is_none(){std::mem::take(&mut self.panel.desk.queue)}else{Vec::new()};self.deliver_pq=false;self.pq=Default::default();self.panel=inspector::Panel{cut:self.panel.cut,..Default::default()};self.panel.load_preferences();self.panel.desk.queue=staged;self.tools=Default::default();self.organization=Default::default();self.stem=None;self.solo_video=None;self.audio_start=0;self.audio_end=v.document.sequence.frames.max(1) as u64;self.mix=Default::default();self.audio_output=path.with_extension("sequence.wav").to_string_lossy().into_owned();self.audition_output=path.with_extension("ab.wav").to_string_lossy().into_owned();self.mix_path=path.with_extension("mezcla.edit").to_string_lossy().into_owned();self.opened=Some(path);self.selection=None;self.aux_selection=None;self.audio_edit=None;self.scene_draft=Default::default();self.kinetic_edit=None;self.frame=0;self.set_view(v);self.status="Journal abierto".into();self.request(ctx);}
      Ok(Done::Reflow(v,c))=>{self.panel.desk.history.insert(v.status.document_sha256.clone(),(c,0));self.set_view(v);self.panel.page=0;self.status="Montaje y frases ajustados".into();self.request(ctx);}
      Ok(Done::Narrated(v))=>{self.set_view(v);self.request(ctx);self.status="Voz disponible en la bandeja de medios".into();}
      Ok(Done::Batch(v,n))=>{self.panel.desk.queue.clear();self.set_view(v);self.request(ctx);self.status=format!("{n} medios nuevos · duplicados omitidos");}
@@ -514,8 +518,8 @@ impl Workspace {
     shell::jump(ui,jump,shell::Destination::Library);components::heading(ui,"Proyecto");
     ui.small("Arrastra aquí un proyecto o una carpeta de montaje.");
     let files=ctx.input(|i|i.raw.dropped_files.iter().filter_map(|f|f.path.clone()).collect::<Vec<_>>());
-    if self.view.is_some()&&!files.is_empty()&&files.iter().all(|p|p.is_file()&&!matches!(p.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase().as_str(),"json"|"srt"|"otio")){
-     if self.panel.desk.queue.len()+files.len()<=32{self.panel.desk.queue.extend(files);self.status="Abre la bandeja para revisar el lote".into()}else{self.status="Importa hasta 32 medios por lote".into()}
+    if !files.is_empty()&&files.iter().all(|p|p.is_file()&&!matches!(p.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase().as_str(),"json"|"srt"|"otio")){
+     if stage_media(&mut self.panel.desk.queue,files){self.status=if self.view.is_some(){"Revisa los medios pendientes e importa el lote"}else{"Medios en espera: abre un montaje antes de importar"}.into()}else{self.status="Importa hasta 32 medios por lote".into()}
     }else if files.len()>1{self.status="Abre un montaje y arrastra solo medios en cada lote".into()}
     else if let Some(path)=files.into_iter().next(){
      if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("srt")){
@@ -531,7 +535,16 @@ impl Workspace {
      else if path.is_dir(){self.source.clear();self.journal=path.to_string_lossy().into_owned();}
      else{self.source=path.to_string_lossy().into_owned();self.journal=path.with_extension("journal").to_string_lossy().into_owned();}
     }
-    let folder=PathBuf::from(&self.journal);
+    if !self.panel.desk.queue.is_empty(){
+      ui.label(format!("{} medios pendientes",self.panel.desk.queue.len()));
+      if self.view.is_none(){ui.small("Abre un montaje o crea una copia antes de importar. Los archivos se conservan en espera.");}
+      if ui.add_enabled(self.view.is_some(),egui::Button::new("Importar medios pendientes")).clicked(){
+       if self.panel.desk.still==0{self.panel.desk.still=90;}
+       self.panel.desk.ingest=true;
+      }
+      if ui.button("Vaciar medios pendientes").clicked(){self.panel.desk.queue.clear();self.panel.desk.ingest=false;}
+     }
+     let folder=PathBuf::from(&self.journal);
     ui.label(folder.file_stem().unwrap_or_default().to_string_lossy());
     if components::action(ui,folder.is_dir(),"Abrir montaje",true).clicked(){self.open(ctx,false);}
     if ui.add_enabled(PathBuf::from(&self.source).is_file(),egui::Button::new("Crear copia para editar")).clicked(){
@@ -1314,6 +1327,16 @@ impl Drop for Workspace{fn drop(&mut self){self.runner.cancel.store(true,Orderin
 #[cfg(test)]
 mod editorial_ui_tests {
     use super::*;
+    #[test]
+    fn media_staging_is_bounded_and_preserves_existing_batch() {
+        let mut queue=vec![PathBuf::from("first.mp4")];
+        assert!(stage_media(&mut queue,vec![PathBuf::from("second.wav")]));
+        let before=queue.clone();
+        assert!(!stage_media(&mut queue,vec![PathBuf::from("extra.png");31]));
+        assert_eq!(queue,before);
+        assert!(stage_media(&mut queue,vec![PathBuf::from("extra.png");30]));
+        assert_eq!(queue.len(),32);
+    }
     #[test]
     fn wide_layout_dispatches_existing_cut_and_preserves_journal_authority() {
         let folder=std::env::temp_dir().join(format!("edit-wide-{}-{}",std::process::id(),
