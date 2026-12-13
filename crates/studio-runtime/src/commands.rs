@@ -20,6 +20,7 @@ const MAX_REQUEST: u64 = 64 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    SetTransition{a:String,b:String,spec:Option<douno_linear_render::dissolve::Spec>},
     IndexMarker{frame:u64,text:Option<String>},
     DefineRole{id:String,label:crate::roles::Label}, AssignRole{id:String,role:String},
     Assembly { prefix:String, cuts:Vec<i64>, remove:Vec<[i64;2]> },
@@ -156,6 +157,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     // Reject any move that changes exact source-sample duration at fractional rates.
     // A future resampling/retime command must handle that explicitly.
     d.sequence.validate()?;
+    crate::transitions::plan(&d)?;
     if !switching{ranges::validate_locks(document,&d)?;}
     super::organization::validate_active(&d)?;
     super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
@@ -196,6 +198,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::ActivateSequence{id}=>structure::activate(d,id)?,
             Edit::PermuteVideo{track,ids,order}=>structure::permute(d,track,ids,order)?,
             Edit::IndexMarker{frame,text}=>crate::roles::mark(d,*frame,text.as_deref())?,
+            Edit::SetTransition{a,b,spec}=>crate::transitions::set(d,a,b,*spec)?,
             Edit::DefineRole{id,label}=>crate::roles::define(d,id,label)?, Edit::AssignRole{id,role}=>crate::roles::assign(d,id,role)?,
             Edit::StackVideo{id,new_track}=>structure::stack(d,id,new_track)?,
             Edit::CameraCuts{prefix,start,end,angles,cuts}=>structure::camera_cuts(d,prefix,*start,*end,angles,cuts)?,

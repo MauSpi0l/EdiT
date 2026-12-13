@@ -610,7 +610,8 @@ pub fn compose(
                     p
                 }
                 Ramp => mix(smooth((e - 0.44) / 0.12)),
-                Slit | Echo | Flow => mix(e),
+                Slit => mix(front(z)),
+                Echo | Flow => mix(e),
             };
         }
     }

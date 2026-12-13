@@ -60,7 +60,7 @@ pub fn delta_limits(doc:&Document,id:&str,kind:TrimKind)->Result<DeltaLimits>{
  },
  TrimKind::Slip=>DeltaLimits{min:-max_slip(c,h.backward_ticks)?,max:max_slip(c,h.forward_ticks)?},
  TrimKind::RippleOut=>edge_limits(doc,c,i,false)?.intersect(DeltaLimits{min:1-total,max:c.max_frames()as i64-total}),
- TrimKind::RippleIn=>{let max_end=floor_frame(c,boundary(c,a)?.checked_add(i.source_range.end_exclusive.ticks).ok_or("Ripple overflow")?)?;DeltaLimits{min:(b-max_end).max(total-c.max_frames()as i64),max:(b-a-1).min(total-1)}}
+ TrimKind::RippleIn=>{let max_end=floor_frame(c,boundary(c,a)?.checked_add(i.source_range.end_exclusive.ticks).ok_or("Ripple overflow")?)?;DeltaLimits{min:(b-max_end).max(total-c.max_frames()as i64).max(edge_limits(doc,c,i,true)?.min),max:(b-a-1).min(total-1)}}
  };
  if range.min>range.max{return Err(err("No hay delta geométrico permitido"))}Ok(range)
 }

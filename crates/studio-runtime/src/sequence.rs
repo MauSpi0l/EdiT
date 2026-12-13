@@ -47,11 +47,12 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
     let mut tracks=Vec::new();
     let mut dialogue=Vec::new();
     let mut style=Style::default();let mut groups=vec![];
+    let cuts=crate::transitions::plan(&doc)?;style.bridges=cuts.bridges;
     if hdr.is_some(){if let Some(v)=std::env::var_os("EDIT_HDR_RENDER_PROVIDER"){style.render.provider=match v.to_str(){Some("cpu")=>linear::tiles::Provider::Cpu,Some("gpu")=>linear::tiles::Provider::Gpu,Some("auto")=>linear::tiles::Provider::Auto,_=>return Err(err("EDIT_HDR_RENDER_PROVIDER must be cpu, auto or gpu"))};}}
     let mut next=1u64;
     let mut music_count=0;
     let mut dialogue_tracks=0;
-    let mut standalone_audio=false;
+    let mut standalone_audio=!cuts.audio.is_empty();
     let mut latest=0;
     let mut video_count=0;
     let roles=crate::roles::Roles::load(&doc)?;

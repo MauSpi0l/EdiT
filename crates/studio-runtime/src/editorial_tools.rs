@@ -77,7 +77,8 @@ pub fn handles(doc:&Document,id:&str)->Result<Handles>{
  let pos=track.items.iter().position(|i|i.id==id).unwrap();let item=&track.items[pos];
  let Source::Media(asset)=&item.source else{return Err(err("Handles requieren una fuente de media"))};
  let limit=doc.sequence.assets.get(asset).and_then(|a|a.available_samples).ok_or("Duración de origen no verificada")?;
- Ok(Handles{backward_ticks:item.source_range.start.ticks,forward_ticks:limit-item.source_range.end_exclusive.ticks,duration_frames:item.timeline.end_exclusive.ticks-item.timeline.start.ticks,previous_end:pos.checked_sub(1).map(|i|track.items[i].timeline.end_exclusive.ticks),next_start:track.items.get(pos+1).map(|i|i.timeline.start.ticks)})
+ let (pre,post)=crate::transitions::plan(doc)?.reserve.get(id).copied().unwrap_or_default();
+ Ok(Handles{backward_ticks:item.source_range.start.ticks-pre,forward_ticks:limit-item.source_range.end_exclusive.ticks-post,duration_frames:item.timeline.end_exclusive.ticks-item.timeline.start.ticks,previous_end:pos.checked_sub(1).map(|i|track.items[i].timeline.end_exclusive.ticks),next_start:track.items.get(pos+1).map(|i|i.timeline.start.ticks)})
 }
 pub fn replacement(doc:&Document,id:&str,asset:&str,mark:i64,playhead:i64,alignment:Alignment)->Result<Action>{
  let item=doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id).ok_or("Selecciona clip de video")?;

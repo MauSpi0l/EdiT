@@ -1087,3 +1087,26 @@ fn adv_roles_markers_audio_and_visual_replay(){
  f.request(3,"mute",Action::Edit{ops:vec![Edit::DefineRole{id:"audio".into(),label:parent}]}).unwrap();
  assert!(audio("muted.raw").iter().all(|v|*v==0));
 }
+
+#[test]
+fn adv63_transition_proof_handles_and_audio(){
+ use douno_linear_render::dissolve::Spec;
+ use douno_studio::{sequence,sequence_audio,Runner,editorial_tools};
+ let f=Fixture::new_mode(true);let j=f.journal();let r=Runner::default();
+ let op=|duration|Edit::SetTransition{a:RED.into(),b:BLUE.into(),spec:Some(Spec{duration,..Default::default()})};
+ let frame=|i,name:&str|{let path=f.0.join(name);sequence::proof(&j,i,96,&path,&r).unwrap();fs::read(path).unwrap()};
+ assert!(commands::apply(&commands::view(&j).unwrap().document,&[op(10)]).is_err());edit_op(&f,0,"unlock",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
+ let a=frame(145,"a.ppm");let b=frame(154,"b.ppm");
+ let v=commands::view(&j).unwrap();assert!(commands::apply(&v.document,&[op(12)]).is_err());
+ f.request(1,"cut",Action::Edit{ops:vec![op(10)]}).unwrap();
+ let doc=commands::view(&j).unwrap().document;
+ assert_eq!(editorial_tools::handles(&doc,BLUE).unwrap().backward_ticks,0);
+ assert_eq!(a,frame(145,"a2.ppm"));assert_eq!(b,frame(154,"b2.ppm"));
+ let mid=frame(149,"mid.ppm");assert_ne!(mid,a);assert_ne!(mid,b);
+ let cache=f.0.join("pcm");fs::create_dir(&cache).unwrap();
+ let mix=sequence_audio::Mix{raw_dialogue:true,..Default::default()};
+ let audio=|start,n,path:&str|{let out=f.0.join(path);sequence_audio::render(&j,&out,&cache,start,n,&mix,&r,128).unwrap();fs::read(out).unwrap()};
+ let full=audio(145*1600,16000,"whole.raw");let part=audio(145*1600+333,8192,"part.raw");
+ assert_eq!(&full[333*8..(333+8192)*8],part);
+ f.request(2,"undo-cut",Action::Undo).unwrap();assert_ne!(frame(149,"back.ppm"),mid);
+}

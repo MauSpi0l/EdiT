@@ -8,7 +8,7 @@ pub(crate) const CATALOG:&str="_edit_sequence_catalog_v1";
 const SUBCLIPS:&str="_edit_subclips_v1";
 pub(crate) const PRIMARY:&str="_edit_storyline_v1";
 pub(crate) const ANCHORS:&str="_edit_connections_v1";
-pub(crate) const LOCAL_KEYS:[&str;9]=[crate::roles::MARKS,crate::roles::LINKS,"_edit_track_locks_v1","_edit_color_adjustments_v1","_edit_film_finish_v1","_edit_camera_groups_v1","_edit_scene_program_v1",PRIMARY,ANCHORS];
+pub(crate) const LOCAL_KEYS:[&str;10]=[crate::transitions::KEY,crate::roles::MARKS,crate::roles::LINKS,"_edit_track_locks_v1","_edit_color_adjustments_v1","_edit_film_finish_v1","_edit_camera_groups_v1","_edit_scene_program_v1",PRIMARY,ANCHORS];
 pub(crate) fn read<T:serde::de::DeserializeOwned+Default>(doc:&Document,key:&str)->Result<T>{match doc.settings.get(key){None=>Ok(T::default()),Some(v)=>Ok(serde_json::from_value(v.clone())?)}}
 pub(crate) fn put<T:Serialize>(doc:&mut Document,key:&str,value:&T)->Result<()>{doc.settings.as_object_mut().ok_or("Invalid settings")?.insert(key.into(),serde_json::to_value(value)?);Ok(())}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
