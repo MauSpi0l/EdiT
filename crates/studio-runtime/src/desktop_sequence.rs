@@ -24,6 +24,10 @@ enum Done { Narrated(View),#[cfg(feature="native-audio")] Scrub(studio::scrub::P
 enum MixAction { #[cfg(feature="native-audio")] Scrub,Measure, Listen(bool), Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 #[derive(Clone,Copy,PartialEq,Eq)]enum GraphicTool{Move,Scale,Rotate,Tilt,Depth}
+fn supported_media_path(path:&std::path::Path)->bool{
+ matches!(path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase().as_str(),
+ "jpg"|"jpeg"|"png"|"wav"|"m4a"|"mp3"|"flac"|"aac"|"ogg"|"opus"|"mp4"|"mov"|"mkv"|"webm"|"avi"|"m4v")
+}
 fn stage_media(queue:&mut Vec<PathBuf>,files:Vec<PathBuf>)->bool{
  if files.len()>32usize.saturating_sub(queue.len()){return false}
  queue.extend(files);true
@@ -518,7 +522,8 @@ impl Workspace {
     shell::jump(ui,jump,shell::Destination::Library);components::heading(ui,"Proyecto");
     ui.small("Arrastra aquí un proyecto o una carpeta de montaje.");
     let files=ctx.input(|i|i.raw.dropped_files.iter().filter_map(|f|f.path.clone()).collect::<Vec<_>>());
-    if !files.is_empty()&&files.iter().all(|p|p.is_file()&&!matches!(p.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase().as_str(),"json"|"srt"|"otio")){
+    if busy&&!files.is_empty(){self.status="Hay una tarea activa; vuelve a arrastrar los archivos cuando termine.".into();}
+    else if !files.is_empty()&&files.iter().all(|p|p.is_file()&&supported_media_path(p)){
      if stage_media(&mut self.panel.desk.queue,files){self.status=if self.view.is_some(){"Revisa los medios pendientes e importa el lote"}else{"Medios en espera: abre un montaje antes de importar"}.into()}else{self.status="Importa hasta 32 medios por lote".into()}
     }else if files.len()>1{self.status="Abre un montaje y arrastra solo medios en cada lote".into()}
     else if let Some(path)=files.into_iter().next(){
@@ -533,7 +538,8 @@ impl Workspace {
       }else{self.status="Abre el montaje antes de añadir subtítulos".into();}
      }else if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("otio")){self.panel.reference=Some(path.clone());self.ot_path=path.to_string_lossy().into_owned();self.panel.report.clear();}
      else if path.is_dir(){self.source.clear();self.journal=path.to_string_lossy().into_owned();}
-     else{self.source=path.to_string_lossy().into_owned();self.journal=path.with_extension("journal").to_string_lossy().into_owned();}
+     else if path.is_file()&&path.extension().is_some_and(|x|x.eq_ignore_ascii_case("json")){self.source=path.to_string_lossy().into_owned();self.journal=path.with_extension("journal").to_string_lossy().into_owned();}
+     else{self.status="Archivo no compatible: selecciona un proyecto JSON o medios MP4, MOV, WAV, MP3, PNG o JPG.".into();}
     }
     if !self.panel.desk.queue.is_empty(){
       ui.label(format!("{} medios pendientes",self.panel.desk.queue.len()));
@@ -1327,6 +1333,15 @@ impl Drop for Workspace{fn drop(&mut self){self.runner.cancel.store(true,Orderin
 #[cfg(test)]
 mod editorial_ui_tests {
     use super::*;
+    #[test]
+    fn media_path_filter_matches_import_formats() {
+        for ext in ["MP4","mov","WAV","mp3","PNG","jpg","jpeg","mkv","webm","avi","m4v","m4a","flac","aac","ogg","opus"] {
+            assert!(supported_media_path(&PathBuf::from(format!("clip.{ext}"))));
+        }
+        for name in ["project.json","notes.txt","clip.exe","subtitle.srt","reference.otio","no_extension"] {
+            assert!(!supported_media_path(&PathBuf::from(name)));
+        }
+    }
     #[test]
     fn media_staging_is_bounded_and_preserves_existing_batch() {
         let mut queue=vec![PathBuf::from("first.mp4")];
