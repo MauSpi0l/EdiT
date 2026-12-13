@@ -157,3 +157,5 @@ fn request_impl(j:&Path,item:&str,track:u64,report:&Path,out:&Path,r:&Runner,alp
 pub mod guided;
 
 pub mod roto;
+
+pub mod stabilizer;

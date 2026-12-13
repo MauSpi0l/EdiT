@@ -11,10 +11,14 @@ pub struct Splice {
     pub at: i64,
     pub frames: i64,
     pub source_start: i64,
-    /// None replaces only the target. Some opens a gap on target plus named video tracks.
+    /// None replaces only the target. Some opens a gap on target plus named video/dialogue tracks.
     pub sync: Option<Vec<String>>,
 }
 pub(super) fn apply_splice(d: &mut migration::Document, p: &Splice) -> Result<()> {
+    open_or_clear(d,p)?;
+    mutate(d,&Edit::InsertMedia{id:p.id.clone(),asset:p.asset.clone(),video_track:p.track.clone(),dialogue_track:p.dialogue.clone(),start_frame:p.at,frames:p.frames,source_start:p.source_start})
+}
+pub(super) fn open_or_clear(d: &mut migration::Document, p: &Splice) -> Result<()> {
     let end =
         p.at.checked_add(p.frames)
             .ok_or("Intervalo fuera de rango")?;
@@ -35,11 +39,12 @@ pub(super) fn apply_splice(d: &mut migration::Document, p: &Splice) -> Result<()
         !d.sequence
             .tracks
             .iter()
-            .any(|t| t.role == Role::Video && t.id == *id)
+            .any(|t| (t.role == Role::Video || (p.sync.is_some() && t.role == Role::Dialogue)) && t.id == *id)
     }) {
-        return Err(err("Pista de video inexistente"));
+        return Err(err("Pista objetivo o sync lock inexistente"));
     }
     let selected = |t: &Track| t.role == Role::Video && targets.contains(&t.id.as_str());
+    if !d.sequence.tracks.iter().any(|t|t.role==Role::Video&&t.id==p.track){return Err(err("Destino de imagen inválido"));}
     let mut serial = 0;
     for at in [p.at, end] {
         if at == end && p.sync.is_some() {
@@ -66,7 +71,7 @@ pub(super) fn apply_splice(d: &mut migration::Document, p: &Splice) -> Result<()
             )?;
         }
     }
-    let moves: Vec<_> = d
+    let mut moves: Vec<_> = d
         .sequence
         .tracks
         .iter()
@@ -78,7 +83,24 @@ pub(super) fn apply_splice(d: &mut migration::Document, p: &Splice) -> Result<()
         })
         .filter(|(_, _, at)| *at >= p.at && (p.sync.is_some() || *at < end))
         .collect();
-    if moves.len() > 4096 {
+    // Selected independent dialogue shifts without copying media. Linked dialogue
+    // follows its owning video; never shift it twice.
+    let mut audio_moves=std::collections::HashSet::new();
+    if p.sync.is_some(){
+        for track in d.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue&&targets.contains(&t.id.as_str())){
+            for item in &track.items{
+                if item.timeline.end_exclusive.ticks<=p.at{continue}
+                if let Some(group)=&item.linked_group{
+                    if !d.sequence.tracks.iter().filter(|t|selected(t)).flat_map(|t|&t.items).any(|v|v.linked_group.as_ref()==Some(group)){return Err(err("Sync lock de diálogo requiere su pista de video vinculada"))}
+                }else{
+                    if item.timeline.start.ticks<p.at{return Err(err("Audio independiente cruza el punto de inserción; divide antes o desactiva sync lock"))}
+                    if item.locked||!item.effects.is_empty(){return Err(err("Audio independiente bloqueado o con efectos"))}
+                    audio_moves.insert(item.id.clone());
+                }
+            }
+        }
+    }
+    if moves.len()+audio_moves.len() > 4096 {
         return Err(err("Demasiados clips para una sola operación"));
     }
     if p.sync.is_some() {
@@ -93,6 +115,9 @@ pub(super) fn apply_splice(d: &mut migration::Document, p: &Splice) -> Result<()
                     .checked_add(p.frames)
                     .ok_or("Duración excesiva")?,
             );
+        }
+        for item in d.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).filter(|i|audio_moves.contains(&i.id)){
+            total=total.max(item.timeline.end_exclusive.ticks.checked_add(p.frames).ok_or("Duración excesiva")?);
         }
         let clock = super::super::timebase::Clock::new(d.sequence.profile.fps)?;
         clock.check_duration(total.try_into()?)?;
@@ -120,6 +145,8 @@ pub(super) fn apply_splice(d: &mut migration::Document, p: &Splice) -> Result<()
             d.sequence.samples = samples;
         }
     }
+    // Shift from the tail; no intermediate position becomes a new input.
+    if p.sync.is_some(){moves.sort_by_key(|(_,_,start)|std::cmp::Reverse(*start));}
     for (track, id, start) in moves {
         let op = if p.sync.is_some() {
             Edit::MoveVideo {
@@ -132,16 +159,9 @@ pub(super) fn apply_splice(d: &mut migration::Document, p: &Splice) -> Result<()
         };
         mutate(d, &op)?;
     }
-    mutate(
-        d,
-        &Edit::InsertMedia {
-            id: p.id.clone(),
-            asset: p.asset.clone(),
-            video_track: p.track.clone(),
-            dialogue_track: p.dialogue.clone(),
-            start_frame: p.at,
-            frames: p.frames,
-            source_start: p.source_start,
-        },
-    )
+    for item in d.sequence.tracks.iter_mut().filter(|t|t.role==Role::Dialogue).flat_map(|t|&mut t.items).filter(|i|audio_moves.contains(&i.id)){
+        item.timeline.start.ticks=item.timeline.start.ticks.checked_add(p.frames).ok_or("Audio move overflow")?;
+        item.timeline.end_exclusive.ticks=item.timeline.end_exclusive.ticks.checked_add(p.frames).ok_or("Audio move overflow")?;
+    }
+    Ok(())
 }

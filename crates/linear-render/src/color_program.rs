@@ -140,8 +140,9 @@ impl Compiled{
 fn smooth(a:f32,b:f32,x:f32)->f32{let t=((x-a)/(b-a)).clamp(0.,1.);t*t*(3.-2.*t)}
 fn luminance(x:[f32;3])->f32{0.2627*x[0]+0.6780*x[1]+0.0593*x[2]}
 impl Prepared<'_>{
- pub fn apply(&self,x:[f32;3],u:f32,v:f32)->[f32;3]{match self{
-  Self::Sdr{graph,lut}=>{let x=graph.apply(x,u,v);if let Some(l)=lut{l.sample(x.map(crate::compositor::encode709)).map(|x|douno_color::Transfer::Bt709.decode(x))}else{x}},
+ pub fn apply(&self,x:[f32;3],u:f32,v:f32)->[f32;3]{self.apply_lut_strength(x,u,v,1.)}
+ pub fn apply_lut_strength(&self,x:[f32;3],u:f32,v:f32,strength:f32)->[f32;3]{match self{
+  Self::Sdr{graph,lut}=>{let x=graph.apply(x,u,v);if let Some(l)=lut{if strength==0.{return x}let y=l.sample(x.map(crate::compositor::encode709)).map(|x|douno_color::Transfer::Bt709.decode(x));if strength==1.{y}else{std::array::from_fn(|i|x[i]+strength*(y[i]-x[i]))}}else{x}},
   Self::Hdr{gain,mask}=>{let a=mask.as_ref().map_or(1.,|m|m.coverage(u,v));x.map(|v|v*(1.+a*(gain-1.)))},
   Self::HdrAdvanced{exposure_ev,zone_ev,saturation,mask}=>{
    let a=mask.as_ref().map_or(1.,|m|m.coverage(u,v));if a==0.||(*exposure_ev==0.&&*zone_ev==[0.;3]&&*saturation==1.){return x}

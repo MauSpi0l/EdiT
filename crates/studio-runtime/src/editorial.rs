@@ -6,10 +6,14 @@ use douno_core::project_v2::Role;
 /// A track with a gap or a cut exactly at the cursor contributes no command.
 /// Do not silently skip locked groups. The journal rejects the entire plan.
 pub fn cut_all(doc: &Document, frame: i64, revision: u64) -> Vec<Edit> {
+    cut_targeted(doc,frame,revision,None)
+}
+/// None means all video tracks; Some(empty) intentionally means none.
+pub fn cut_targeted(doc:&Document,frame:i64,revision:u64,targets:Option<&std::collections::BTreeSet<String>>)->Vec<Edit>{
     doc.sequence
         .tracks
         .iter()
-        .filter(|track| track.role == Role::Video)
+        .filter(|track| track.role == Role::Video && targets.is_none_or(|set|set.contains(&track.id)))
         .filter_map(|track| {
             track
                 .items
@@ -266,7 +270,7 @@ pub(crate) fn static_steps(
                 id,
                 source_sha256,
                 motion,
-            } if motion.opacity_keys.is_empty() => (id, source_sha256),
+            } if motion.opacity_keys.is_empty()&&motion.channels.is_empty()&&motion.stabilization.is_none()&&motion.paths.iter().all(|p|p.points.len()==1) => (id, source_sha256),
             Edit::SetColorProgram {
                 id,
                 source_sha256,

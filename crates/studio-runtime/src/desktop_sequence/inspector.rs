@@ -21,6 +21,10 @@ pub(super) struct Panel {
     pub note: String,
 
     pub cues: Vec<Cue>,
+    pub script:String,
+    pub line_width:usize,
+    pub takes:Vec<studio::captions::Hit>,
+    pub take_key: String,
     pub track: String,
     pub shift: i64,
     pub report: String,
@@ -113,23 +117,47 @@ impl Panel {
             ui.radio_value(&mut self.motion, 1, "Subir");
             ui.radio_value(&mut self.motion, 2, "Entrar de lado");
         });
-        if ui.button("Guardar SRT junto al montaje").clicked() {
+        if self.line_width==0 {self.line_width=42;}
+        ui.add(egui::Slider::new(&mut self.line_width,12..=80).text("Caracteres por línea"));
+        ui.collapsing("Guion · buscar tomas",|ui|{
+         ui.text_edit_multiline(&mut self.script);
+         if self.script.trim().is_empty(){self.takes.clear();return}
+         ui.small("Una frase por línea. El porcentaje mide coincidencia de palabras sobre los tiempos de los subtítulos.");
+         let key=studio::key(&self.cues.iter().map(|c|(c.start,c.end,&c.text)).collect::<Vec<_>>()).unwrap_or_default();
+         if self.take_key!=key{self.takes.clear();}
+         for line in self.script.lines().filter(|l|!l.trim().is_empty()).take(64){
+           if ui.button(line).clicked(){
+             self.take_key=key.clone();
+             self.takes=studio::captions::takes(line,&self.cues).unwrap_or_else(|e|{self.note=e.to_string();vec![]});
+             if self.takes.is_empty(){self.note="Sin coincidencias suficientes".into();}
+           }
+         }
+         for h in &self.takes{
+            let start=self.cues[h.first].start+self.shift;
+            if ui.button(format!("{}–{} · {} % {}",start,self.cues[h.last].end+self.shift,h.score,if h.complete{""}else{"· incompleta"})).clicked(){
+              self.desk.selected=(h.first..=h.last).collect();self.desk.plan=None;self.page=h.first/12;self.jump=Some(start.max(0) as u64);
+            }
+         }
+        });
+        for extension in ["srt","vtt","ttml"] {
+        if ui.button(format!("Guardar {} junto al montaje",extension.to_uppercase())).clicked() {
             let save = || -> Result<String> {
                 use std::io::Write;
-                let raw = studio::rhythm::srt(
+                let raw = studio::captions::sidecar(
                     &self.cues,
                     v.document.sequence.profile.fps,
                     self.shift,
-                    v.document.sequence.frames,
+                    v.document.sequence.frames,extension,self.line_width,
                 )?;
                 let path = journal.ok_or("Falta montaje")?.with_extension(format!(
-                    "{}.srt",
+                    "{}.{extension}",
                     SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
                 ));
                 std::fs::File::create_new(&path)?.write_all(raw.as_bytes())?;
                 Ok(format!("Guardado en {}", path.display()))
             };
             self.note = save().unwrap_or_else(|e| e.to_string());
+        }
         }
         ui.label(&self.note);
         let mut split = None;
