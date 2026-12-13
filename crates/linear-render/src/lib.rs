@@ -1,6 +1,7 @@
 //! PTS-driven reference runtime: video frames streamed with bounded application-owned buffers.
 pub mod compositor;
 pub mod layer_fx;
+pub mod dissolve;
 pub mod scene_program;
 pub mod auto_color;
 pub mod creative_color;
