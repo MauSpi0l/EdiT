@@ -250,7 +250,7 @@ impl Engine<'_> {
                 && index + 1 < spec.duration as u64
             {
                 let e = spec.progress(index);
-                let taps = u64::from(spec.count.clamp(2, 8));
+                let taps = u64::from(spec.requirements().neighbors[0]);
                 if spec.kind == Kind::Slit {
                     for (side, clip, target) in
                         [(false, *left, &mut ws.a), (true, *right, &mut ws.b)]

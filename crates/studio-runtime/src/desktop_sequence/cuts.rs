@@ -65,19 +65,61 @@ impl Cuts {
                 }
             });
             ui.checkbox(&mut s.reverse, "Invertir tiempo e intercambiar");
-            ui.checkbox(&mut s.mirror, "Espejo horizontal");
+            let req = s.requirements();
+            if req.mirror {
+                ui.checkbox(&mut s.mirror, "Espejo horizontal");
+            }
+            if req.analysis {
+                ui.small("Análisis bidireccional · disolución en zonas sin correspondencia");
+            }
+            if req.retime {
+                ui.small("Rampa temporal de imagen · fundido de audio");
+            }
+            if req.neighbors != [0; 2] {
+                ui.small(format!(
+                    "Muestras adicionales · {} antes y {} después",
+                    req.neighbors[0], req.neighbors[1]
+                ));
+            }
+            if let Ease::Bezier(mut h) = s.ease {
+                ui.collapsing("Curva temporal", |ui| {
+                    for (value, name) in
+                        h.iter_mut()
+                            .zip(["Salida X", "Salida Y", "Entrada X", "Entrada Y"])
+                    {
+                        ui.add(egui::Slider::new(value, 0..=1000000).text(name));
+                    }
+                });
+                s.ease = Ease::Bezier(h);
+            }
             ui.checkbox(
                 &mut s.correlated,
                 "Audio correlacionado · ganancia constante",
             );
-            ui.collapsing("Diseño", |ui| {
-                ui.add(egui::Slider::new(&mut s.width, 0..=1000).text("Suavidad"));
-                ui.add(egui::Slider::new(&mut s.power, 0..=1000).text("Intensidad"));
-                ui.add(egui::Slider::new(&mut s.count, 2..=48).text("Densidad"));
-                ui.add(egui::Slider::new(&mut s.center[0], 0..=1000).text("Centro X"));
-                ui.add(egui::Slider::new(&mut s.center[1], 0..=1000).text("Centro Y"));
-                ui.add(egui::DragValue::new(&mut s.seed).prefix("Semilla "));
-            });
+            if req.softness || req.intensity || req.density || req.center || req.seed {
+                ui.collapsing("Diseño", |ui| {
+                    if req.softness {
+                        ui.add(egui::Slider::new(&mut s.width, 0..=1000).text("Suavidad"));
+                    }
+                    if req.intensity {
+                        ui.add(egui::Slider::new(&mut s.power, 0..=1000).text("Intensidad"));
+                    }
+                    if req.density {
+                        let temporal = req.neighbors != [0; 2];
+                        ui.add(
+                            egui::Slider::new(&mut s.count, 2..=if temporal { 8 } else { 48 })
+                                .text(if temporal { "Muestras" } else { "Densidad" }),
+                        );
+                    }
+                    if req.center {
+                        ui.add(egui::Slider::new(&mut s.center[0], 0..=1000).text("Centro X"));
+                        ui.add(egui::Slider::new(&mut s.center[1], 0..=1000).text("Centro Y"));
+                    }
+                    if req.seed {
+                        ui.add(egui::DragValue::new(&mut s.seed).prefix("Semilla "));
+                    }
+                });
+            }
             let (tail, head) = s.handles();
             ui.small(format!(
                 "Extensión de salida +{tail} · entrada −{head} · SDR CPU"

@@ -108,7 +108,94 @@ impl Default for Spec {
         }
     }
 }
+#[derive(Clone, Copy, Debug)]
+pub struct Requirements {
+    pub neighbors: [u16; 2],
+    pub analysis: bool,
+    pub retime: bool,
+    pub seed: bool,
+    pub density: bool,
+    pub softness: bool,
+    pub intensity: bool,
+    pub center: bool,
+    pub mirror: bool,
+}
 impl Spec {
+    pub fn requirements(self) -> Requirements {
+        let k = self.kind;
+        let taps = self.count.clamp(2, 8);
+        Requirements {
+            neighbors: match k {
+                Slit => [taps, taps],
+                Echo => [taps, 0],
+                _ => [0; 2],
+            },
+            analysis: k == Flow,
+            retime: k == Ramp,
+            seed: matches!(
+                k,
+                Ink | Burn | Paper | Melt | Frost | Dust | Metaballs | Fog | Rain | Shatter | Drop
+            ),
+            density: matches!(
+                k,
+                Ink | Burn
+                    | Paper
+                    | Melt
+                    | Frost
+                    | Dust
+                    | Metaballs
+                    | Fog
+                    | Rain
+                    | Shatter
+                    | Drop
+                    | Hex
+                    | Shock
+                    | Strips
+                    | Slit
+                    | Echo
+            ),
+            softness: matches!(
+                k,
+                Wipe | Ink | Paper | Burn | Metaballs | Shock | Pane | Slit
+            ),
+            intensity: matches!(
+                k,
+                Melt | Hole
+                    | Strips
+                    | Shock
+                    | Droste
+                    | Fog
+                    | Frost
+                    | Bokeh
+                    | Pane
+                    | Dust
+                    | Echo
+                    | Slit
+            ),
+            center: matches!(
+                k,
+                Burn | Hole | Eclipse | Planet | Shock | Droste | Shatter | Hex
+            ),
+            mirror: matches!(
+                k,
+                Wipe | Push
+                    | Slide
+                    | Ink
+                    | Paper
+                    | Burn
+                    | Melt
+                    | Eclipse
+                    | Strips
+                    | Fog
+                    | Frost
+                    | Pane
+                    | Drop
+                    | Hex
+                    | Dust
+                    | Slit
+            ),
+        }
+    }
     pub fn valid(self) -> bool {
         (2..=600).contains(&self.duration)
             && self.width <= 1000
@@ -299,6 +386,31 @@ pub fn compose(
     let pi = std::f32::consts::PI;
     let ratio = w as f32 / h as f32;
     let maxr = (cx.max(1. - cx) * ratio).hypot(cy.max(1. - cy));
+    // Frame constants. Never evaluate the particle trajectories or disk taps per pixel.
+    let mut centers = [[0.; 2]; 48];
+    if s.kind == Metaballs {
+        for (i, c) in centers[..s.count as usize].iter_mut().enumerate() {
+            let k = i as i32;
+            *c = [
+                hash(s.seed, k, 1) + 0.08 * (e * 5. + k as f32).sin(),
+                hash(s.seed, k, 2) + 0.08 * (e * 4. + k as f32).cos(),
+            ];
+        }
+    }
+    let mut disk = [[0.; 2]; 16];
+    if matches!(s.kind, Fog | Frost | Bokeh | Pane) {
+        let radius = (0.001 + 0.06 * power)
+            * if s.kind == Pane {
+                1.
+            } else {
+                1. - (2. * e - 1.).abs()
+            };
+        for (i, xy) in disk.iter_mut().enumerate() {
+            let d = radius * ((i as f32 + 0.5) / 16.).sqrt();
+            let (sn, cs) = (i as f32 * 2.399963).sin_cos();
+            *xy = [cs * d / ratio, sn * d];
+        }
+    }
     let black = Pixel {
         rgb: [0.; 3],
         a: 1.,
@@ -364,9 +476,7 @@ pub fn compose(
                 }
                 Metaballs => {
                     let mut f = 0.;
-                    for k in 0..s.count as i32 {
-                        let x = hash(s.seed, k, 1) + 0.08 * (e * 5. + k as f32).sin();
-                        let y = hash(s.seed, k, 2) + 0.08 * (e * 4. + k as f32).cos();
+                    for &[x, y] in &centers[..s.count as usize] {
                         f += 1. / ((u - x).powi(2) + (v - y).powi(2) + 0.00001);
                     }
                     mix(smooth((f * e.powi(4) / n - 0.35) / (0.02 + width)))
@@ -469,20 +579,26 @@ pub fn compose(
                     if strength == 0. {
                         base
                     } else {
-                        let radius = (0.001 + 0.06 * power) * if s.kind == Pane { 1. } else { q };
                         let mut avg = Pixel::default();
                         let mut weight = 0.;
-                        for tap in 0..16 {
-                            let d = radius * ((tap as f32 + 0.5) / 16.).sqrt();
-                            let (sn, cs) = (tap as f32 * 2.399963).sin_cos();
-                            let xx = u + cs * d / ratio;
-                            let yy = v + sn * d;
-                            let p = sa(xx, yy).mix(
-                                sb(xx, yy),
-                                if s.kind == Pane { smooth(1. - pane) } else { k },
-                            );
+                        let amount = if s.kind == Pane { smooth(1. - pane) } else { k };
+                        for &[x, y] in &disk {
+                            let xx = u + x;
+                            let yy = v + y;
+                            let p = if amount == 0. {
+                                sa(xx, yy)
+                            } else if amount == 1. {
+                                sb(xx, yy)
+                            } else {
+                                sa(xx, yy).mix(sb(xx, yy), amount)
+                            };
                             let gain = if s.kind == Bokeh {
-                                1. + 5. * smooth((p.rgb[1] - 0.8) * 5.)
+                                1. + 5.
+                                    * smooth(
+                                        (0.2126 * p.rgb[0] + 0.7152 * p.rgb[1] + 0.0722 * p.rgb[2]
+                                            - 0.8)
+                                            * 5.,
+                                    )
                             } else {
                                 1.
                             };
