@@ -10,6 +10,7 @@ const MAX_STAGE:u64=2*1024*1024*1024;
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct TrackMix{pub gain:f64,pub balance:f64,pub mute:bool,pub solo:bool}
+pub fn audible(ctl:&TrackMix,solo:bool)->bool{if solo{ctl.solo}else{!ctl.mute}}
 impl Default for TrackMix{fn default()->Self{Self{gain:1.,balance:0.,mute:false,solo:false}}}
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,14 +96,15 @@ fn span(i:&douno_core::project_v2::Item)->Result<(u64,u64)>{
     let c=timebase::Clock::new(i.timeline.start.rate())?;Ok((c.boundary(a)?,c.boundary(z)?))
 }
 fn intersects(a:u64,z:u64,start:u64,end:u64)->bool{a<end&&z>start}
-pub fn render(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64)->Result<Value>{render_impl(journal,out,cache,start,count,mix,r,budget_mib,None)}
-pub fn render_cached(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:&Path,block_budget_mib:u64)->Result<Value>{
+pub fn render(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64)->Result<Value>{render_impl(journal,out,cache,start,count,mix,r,budget_mib,None,None)}
+pub fn render_cached(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:&Path,block_budget_mib:u64)->Result<Value>{render_cached_metered(journal,out,cache,start,count,mix,r,budget_mib,blocks,block_budget_mib,None)}
+pub(crate) fn render_cached_metered(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:&Path,block_budget_mib:u64,meter:Option<&mut audio_graph::MeterTimeline>)->Result<Value>{
     fs::create_dir_all(cache)?;fs::create_dir_all(blocks)?;
     let a=fs::canonicalize(cache)?;let b=fs::canonicalize(blocks)?;
     if a.starts_with(&b)||b.starts_with(&a){return Err(err("Source and mix caches must be separate directories"))}
-    render_impl(journal,out,&a,start,count,mix,r,budget_mib,Some((&b,block_budget_mib)))
+    render_impl(journal,out,&a,start,count,mix,r,budget_mib,Some((&b,block_budget_mib)),meter)
 }
-fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:Option<(&Path,u64)>)->Result<Value>{
+fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:Option<(&Path,u64)>,meter:Option<&mut audio_graph::MeterTimeline>)->Result<Value>{
     if out.exists()||!(64..=32768).contains(&budget_mib){return Err(err("New output and valid cache budget required"))}
     r.check()?;
     let (doc,original,status)=commands::render_snapshot(journal)?;
@@ -125,12 +127,12 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     let mut source_alignment=HashSet::new();let mut provider=None;let mut noise_hash=None;
     let music_id=if original.music.is_empty(){None}else{Some(hash(Path::new(&original.music))?)};
     let mut music_items=0usize;
-    let solo=tracks.iter().any(|t|mix.tracks.get(&t.id).is_some_and(|v|v.solo&&!v.mute));
+    let solo=tracks.iter().any(|t|mix.tracks.get(&t.id).is_some_and(|v|v.solo));
     for (ti,t) in tracks.iter().enumerate(){
         r.check()?;
         let ctl=mix.tracks.get(&t.id).cloned().unwrap_or_default();
         let id=format!("track_{ti}");map.push(json!({"graph_id":id,"journal_track":t.id,"role":t.role}));
-        let mut track=audio_graph::Track{id,bus:if t.role==Role::Music{"music".into()}else{"dialogue".into()},gain:ctl.gain,balance:ctl.balance,mute:ctl.mute,solo:ctl.solo,clips:vec![]};
+        let mut track=audio_graph::Track{id,bus:if t.role==Role::Music{"music".into()}else{"dialogue".into()},gain:ctl.gain,balance:ctl.balance,mute:!audible(&ctl,solo),solo:ctl.solo,clips:vec![]};
         for i in &t.items{
             let (a,z)=span(i)?;
             if t.role==Role::Music{
@@ -138,7 +140,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
                 let Source::Loop(asset)=&i.source else{return Err(err("Expected music loop"))};
                 if music_id.as_ref()!=Some(asset)||a!=0||z!=total{return Err(err("Music must be the verified full-span loop"))}
             }
-            if ctl.mute||(solo&&!ctl.solo)||!intersects(a,z,preparation_start,end){continue}
+            if !audible(&ctl,solo)||!intersects(a,z,preparation_start,end){continue}
             let file=format!("source-{prepared}.raw");let target=dir.join(&file);
             if t.role==Role::Dialogue{
                 let Source::Media(asset)=&i.source else{return Err(err("Expected dialogue media"))};
@@ -199,9 +201,9 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
             let mut name=path.as_os_str().to_os_string();name.push(".dsp-state");let state=PathBuf::from(name);
             fs::create_dir_all(&state)?;let state=fs::canonicalize(state)?;
             if state.starts_with(&cache)||cache.starts_with(&state)||state.starts_with(path)||path.starts_with(&state){return Err(err("DSP state cache must be separate"))}
-            audio_graph::render_dsp_checkpointed(&mp,&pcm,start,count,r,&mix.dsp,&state)?
+            audio_graph::render_dsp_checkpointed_metered(&mp,&pcm,start,count,r,&mix.dsp,&state,meter)?
         }else{audio_graph::render_dsp(&mp,&pcm,start,count,r,&mix.dsp)?}
-    }else if let Some((path,budget))=blocks{audio_graph::render_cached(&mp,&pcm,start,count,r,path,budget)?}else{audio_graph::render(&mp,&pcm,start,count,r)?};
+    }else if let Some((path,budget))=blocks{audio_graph::render_cached_metered(&mp,&pcm,start,count,r,path,budget,meter)?}else{audio_graph::render(&mp,&pcm,start,count,r)?};
     r.check()?;
     if fingerprint(&original)?!=input{return Err(err("Sequence dependencies changed during audio export"))}
     let current=commands::status(journal)?;
@@ -255,3 +257,5 @@ pub fn render_wav(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&M
         assert!(serde_json::from_str::<TrackMix>("{\"gain\":1,\"typo\":2}").is_err());
     }
 }
+
+#[test]fn editorial_tools_solo_audibility(){let mut t=TrackMix::default();assert!(audible(&t,false));assert!(!audible(&t,true));t.mute=true;assert!(!audible(&t,false));t.solo=true;assert!(audible(&t,true));assert!(!audible(&t,false));}

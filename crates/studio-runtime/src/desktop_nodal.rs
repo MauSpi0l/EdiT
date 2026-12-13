@@ -39,7 +39,7 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
  for n in &self.graph.nodes{let p=positions[&n.id];let rr=egui::Rect::from_center_size(p,Vec2::new((cell-12.).max(8.),44.));let response=ui.interact(rr,ui.id().with(&n.id),egui::Sense::click());if response.clicked(){self.selected=n.id.clone();}ui.painter().rect_filled(rr,5.,if self.selected==n.id{Color32::from_rgb(88,78,140)}else{Color32::from_rgb(42,45,55)});ui.painter().text(p,egui::Align2::CENTER_CENTER,node_name(&n.id),egui::FontId::proportional(13.),Color32::WHITE);}
  });
 }}
-pub fn run(j:PathBuf,frame:u64,side:u32)->Result<()>{let mut app=App::new(j,frame,side)?;app.render();eframe::run_native("EdiT · Nodal Studio",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1180.,760.]),..Default::default()},Box::new(move|_|Ok(Box::new(app)))).map_err(|e|std::io::Error::other(e.to_string()).into())}
+pub fn run(j:PathBuf,frame:u64,side:u32)->Result<()>{let mut app=App::new(j,frame,side)?;app.render();eframe::run_native("EdiT · Nodal Studio",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1180.,760.]),..Default::default()},Box::new(move|cc|{crate::desktop_ui::apply(&cc.egui_ctx);Ok(Box::new(app))})).map_err(|e|std::io::Error::other(e.to_string()).into())}
 
 fn node_name(id:&str)->&str{
  match id{"grade"=>"Luz y color","source"=>"Original","shift"=>"Posición","mask"=>"Zona","out"=>"Mezcla",_=>"Ajuste"}
