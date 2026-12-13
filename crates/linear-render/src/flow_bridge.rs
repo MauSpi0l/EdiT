@@ -72,6 +72,24 @@ impl MotionGrid {
         self.key = Some(key);
         Ok(())
     }
+    pub(super) fn advect(
+        &self,
+        a: &[Pixel],
+        b: &[Pixel],
+        w: usize,
+        h: usize,
+        refresh: f32,
+        out: &mut [Pixel],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        if self.v.is_empty() {
+            for (p, q) in out.iter_mut().zip(b) {
+                *p = p.mix(*q, refresh);
+            }
+            return Ok(());
+        }
+        self.remap(a, b, w, h, 1., Some(refresh), out, cancel)
+    }
     pub fn warp(
         &self,
         a: &[Pixel],
@@ -85,6 +103,19 @@ impl MotionGrid {
         if self.v.is_empty() || e <= 0. || e >= 1. {
             return Ok(());
         }
+        self.remap(a, b, w, h, e, None, out, cancel)
+    }
+    fn remap(
+        &self,
+        a: &[Pixel],
+        b: &[Pixel],
+        w: usize,
+        h: usize,
+        e: f32,
+        refresh: Option<f32>,
+        out: &mut [Pixel],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
         for (y, row) in out.chunks_mut(w).enumerate() {
             if cancel() {
                 return Err("Morph cancelled".into());
@@ -104,6 +135,16 @@ impl MotionGrid {
                     line(j) * (1. - yy.fract()) + line(j + 1) * yy.fract()
                 };
                 let (dx, dy, c) = (interp(0), interp(1), interp(2));
+                if let Some(rate) = refresh {
+                    let energy = (dx * w as f32).hypot(dy * h as f32);
+                    let p = if c > 0. {
+                        sample(a, w, h, u - dx * c, v - dy * c)
+                    } else {
+                        a[y * w + x]
+                    };
+                    *d = p.mix(b[y * w + x], rate / (1. + energy * c));
+                    continue;
+                }
                 if c <= 0. {
                     continue;
                 }

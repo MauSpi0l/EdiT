@@ -58,8 +58,7 @@ impl Default for Motion {
 impl Motion {
     pub fn validate(&self, frames: u64) -> Result<()> {
         if frames == 0
-            || self.stack.len() > 16
-            || self.stack.iter().any(|fx| !fx.valid())
+            || !douno_linear_render::clip_fx::valid_stack(&self.stack)
             || self.paths.len() > 4
             || self.paths.iter().any(|p| p.compile(frames).is_none())
         {

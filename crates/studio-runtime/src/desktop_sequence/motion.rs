@@ -381,7 +381,9 @@ fn masks(ui: &mut egui::Ui, m: &mut Motion, at: Option<u64>) {
 }
 
 fn stack(ui: &mut egui::Ui, m: &mut Motion) {
+    use douno_linear_render::clip_fx::Kind::Mosh;
     use douno_linear_render::clip_fx::{Cost, Edge, Fx, Range, MENU};
+    let pinned = usize::from(m.stack.first().is_some_and(|f| f.kind == Mosh));
     ui.collapsing(format!("Efectos de vídeo · {}/16", m.stack.len()), |ui| {
         ui.small("SDR · CPU · después de transformar · fusión normal lineal");
         if m.stack.len() < 16 {
@@ -389,8 +391,9 @@ fn stack(ui: &mut egui::Ui, m: &mut Motion) {
                 .selected_text("+ Añadir efecto")
                 .show_ui(ui, |ui| {
                     for &(kind, name) in MENU {
+                        if kind==Mosh&&pinned!=0{continue;}
                         if ui.selectable_label(false, name).clicked() {
-                            m.stack.push(Fx {
+                            m.stack.insert(if kind==Mosh{0}else{m.stack.len()},Fx {
                                 kind,
                                 ..Default::default()
                             });
@@ -405,10 +408,10 @@ fn stack(ui: &mut egui::Ui, m: &mut Motion) {
                 let name = MENU.iter().find(|x| x.0 == f.kind).unwrap().1;
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut f.enabled, name);
-                    if i > 0 && ui.small_button("↑").clicked() {
+                    if i > pinned && ui.small_button("↑").clicked() {
                         change = Some((i, i - 1));
                     }
-                    if i + 1 < n && ui.small_button("↓").clicked() {
+                    if i >= pinned && i + 1 < n && ui.small_button("↓").clicked() {
                         change = Some((i, i + 1));
                     }
                     if ui.small_button("Quitar").clicked() {
@@ -419,6 +422,10 @@ fn stack(ui: &mut egui::Ui, m: &mut Motion) {
                     ui.add(egui::Slider::new(&mut f.mix, 0..=1000).text("Mezcla ‰"));
                     use douno_linear_render::clip_fx::Kind::*;
                     let kind = f.kind;
+                    if kind==Mosh{
+                      ui.small("Primero en la cadena. Reconstruir desde el inicio puede tardar al saltar.");
+                      ui.add(egui::Slider::new(&mut f.amount,0..=1000).text("Refresco ‰"));
+                    }
                     if matches!(
                         kind,
                         Sharpen
@@ -525,7 +532,7 @@ fn stack(ui: &mut egui::Ui, m: &mut Motion) {
                         }
                     });
                     if f.descriptor(1080).cost != Cost::Point
-                        && !matches!(kind, Mosaic | Ascii | Glitch)
+                        && !matches!(kind, Mosh | Mosaic | Ascii | Glitch)
                     {
                         ui.horizontal_wrapped(|ui| {
                             for (e, label) in [

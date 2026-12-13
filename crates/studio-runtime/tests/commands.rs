@@ -1187,3 +1187,18 @@ fn adv79_usage_all_versions(){
  let used=index.values().find(|u|u.path.ends_with("red.mp4")).unwrap();
  assert_eq!(used.sequences.len(),2);assert_eq!(used.intervals.len(),1);assert!(!used.unused());
 }
+
+#[test]
+fn adv62_temporal_history_replay(){
+ use douno_linear_render::clip_fx::{Fx,Kind};
+ use douno_studio::{sequence,Runner,timeline_effects::Motion};
+ let f=Fixture::new_mode(true);let j=f.journal();
+ let v=commands::view(&j).unwrap();
+ let red=v.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==RED).unwrap();
+ let douno_core::project_v2::Source::Media(source)=&red.source else{panic!()};
+ let mut motion=Motion{stack:vec![Fx{kind:Kind::Mosh,..Default::default()},Fx{kind:Kind::Grain,..Default::default()}],..Default::default()};
+ motion.stack.reverse();assert!(motion.validate(150).is_err());motion.stack.reverse();
+ edit_op(&f,0,"temporal",Edit::SetMotion{id:RED.into(),source_sha256:source.clone(),motion}).unwrap();
+ let frame=|name:&str|{let path=f.0.join(name);sequence::proof(&j,25,96,&path,&Runner::default()).unwrap();fs::read(path).unwrap()};
+ assert_eq!(frame("cold.ppm"),frame("repeat.ppm"));
+}

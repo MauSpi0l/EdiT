@@ -2,6 +2,7 @@
 pub mod compositor;
 pub mod layer_fx;
 pub mod dissolve;
+mod mosh;
 pub mod clip_fx;
 mod bridge;
 mod flow_bridge;
@@ -107,6 +108,7 @@ impl<'a> Engine<'a>{
     extra=decoder_sum+width as u64*height as u64*if tiled{82}else{50};
   }
   let has_fx=style.layers.values().any(|l|l.stack.iter().any(|f|f.active()));
+  if style.layers.values().any(|l|l.stack.first().is_some_and(|f|f.active()&&f.kind==clip_fx::Kind::Mosh)){extra+=width as u64*height as u64*80;}
   if has_fx {
     if hdr.is_some()||style.render.provider==tiles::Provider::Gpu{return Err("Clip filters require SDR CPU composition".into())}
     extra+=width as u64*height as u64*if !style.bridges.is_empty(){32}else if tiled{80}else{48};

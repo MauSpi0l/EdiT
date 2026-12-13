@@ -7,6 +7,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Workspace {
     fx: crate::clip_fx::Scratch,
+    history: crate::mosh::History,
     a: Vec<Pixel>,
     b: Vec<Pixel>,
     mix: Vec<Pixel>,
@@ -147,12 +148,37 @@ impl Engine<'_> {
                 Ok(())
             };
             let mut layer = |clip: &Clip, time: u64, buf: &mut Vec<Pixel>| -> Result<()> {
-                buf.resize(w * h, Pixel::default());
-                buf.fill(Pixel::default());
-                std::mem::swap(&mut canvas.pixels, buf);
-                let r = draw(clip, time, canvas, true);
-                std::mem::swap(&mut canvas.pixels, buf);
-                r?;
+                let mut read = |at: u64, buf: &mut Vec<Pixel>| {
+                    buf.resize(w * h, Pixel::default());
+                    buf.fill(Pixel::default());
+                    std::mem::swap(&mut canvas.pixels, buf);
+                    let r = draw(clip, at, canvas, true);
+                    std::mem::swap(&mut canvas.pixels, buf);
+                    r
+                };
+                let local = time.saturating_sub(clip.start_frame).min(clip.frames - 1);
+                let mosh = self
+                    .style
+                    .layers
+                    .get(&clip.id)
+                    .and_then(|l| l.stack.first())
+                    .filter(|f| f.active() && f.kind == crate::clip_fx::Kind::Mosh);
+                if let Some(fx) = mosh
+                    .filter(|_| time >= clip.start_frame && time < clip.start_frame + clip.frames)
+                {
+                    ws.history.render(
+                        clip.id,
+                        local,
+                        w,
+                        h,
+                        *fx,
+                        buf,
+                        |t, b| read(clip.start_frame + t, b),
+                        cancel,
+                    )?;
+                } else {
+                    read(time, buf)?;
+                }
                 if let Some(l) = self.style.layers.get(&clip.id) {
                     let local = time.saturating_sub(clip.start_frame).min(clip.frames - 1);
                     if l.stack.iter().any(|fx| fx.active())
@@ -164,7 +190,7 @@ impl Engine<'_> {
                     {
                         let fps = &self.p.profile.fps;
                         ws.fx.apply(
-                            &l.stack,
+                            &l.stack[usize::from(mosh.is_some())..],
                             buf,
                             w,
                             h,

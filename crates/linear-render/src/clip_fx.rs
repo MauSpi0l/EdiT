@@ -33,6 +33,7 @@ pub enum Kind {
     Swirl,
     Pinch,
     Glass,
+    Mosh,
     Glitch,
     Vhs,
     Crt,
@@ -73,6 +74,7 @@ pub const MENU: &[(Kind, &str)] = &[
     (Swirl, "Remolino"),
     (Pinch, "Pellizco"),
     (Glass, "Vitral"),
+    (Mosh, "Datamosh"),
     (Glitch, "Glitch"),
     (Vhs, "VHS"),
     (Crt, "CRT"),
@@ -148,6 +150,13 @@ pub struct Descriptor {
     pub post_transform: bool,
     pub grid: bool,
 }
+pub fn valid_stack(stack: &[Fx]) -> bool {
+    stack.len() <= 16
+        && stack
+            .iter()
+            .enumerate()
+            .all(|(i, f)| f.valid() && (i == 0 || f.kind != Mosh))
+}
 impl Fx {
     pub fn valid(&self) -> bool {
         self.mix <= 1000
@@ -160,6 +169,7 @@ impl Fx {
     }
     pub fn descriptor(&self, h: usize) -> Descriptor {
         let cost = match self.kind {
+            Mosh => Cost::Temporal,
             Blur | Sharpen | Bloom | Tilt | Sketch | Shadow | Outline => Cost::Multi,
             Mirror | Kaleido | Barrel | Swirl | Pinch | Wave | Heat | Displace => Cost::Map,
             Vignette | Grain | Flare | Leak | Rain | Snow | Ash | Solid | Gradient | Bars => {
@@ -175,13 +185,13 @@ impl Fx {
                 Cost::Multi => 4 * r + 2,
                 _ => h.max(r),
             },
-            neighbors: [0, 0],
+            neighbors: [usize::from(self.kind == Mosh), 0],
             perceptual: matches!(self.kind, Sharpen | Grain),
             post_transform: true,
             grid: matches!(self.kind, Crt | Grain | Vhs),
         }
     }
-    fn weight(self, l: f32, u: f32, v: f32) -> f32 {
+    pub(super) fn weight(self, l: f32, u: f32, v: f32) -> f32 {
         let tonal = match self.range {
             Range::All => 1.,
             Range::Lights => smooth((l - 0.35) / 0.4),
@@ -196,7 +206,7 @@ impl Fx {
         tonal * mask * self.mix as f32 / 1000.
     }
 }
-fn lum(p: Pixel) -> f32 {
+pub(super) fn lum(p: Pixel) -> f32 {
     let [r, g, b] = p.straight();
     r * 0.2126 + g * 0.7152 + b * 0.0722
 }
@@ -625,6 +635,9 @@ impl Scratch {
             if !s.active() {
                 continue;
             }
+            if s.kind == Mosh {
+                return Err("Datamosh requires a clip source".into());
+            }
             let cost = s.descriptor(h).cost;
             if cost == Cost::Point {
                 let begin = i - 1;
@@ -806,6 +819,9 @@ fn all_filters_seek_and_zero() {
         .collect();
     let mut ws = Scratch::default();
     for &(kind, _) in MENU {
+        if kind == Mosh {
+            continue;
+        }
         let mut f = Fx {
             kind,
             ..Default::default()
