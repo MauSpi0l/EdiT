@@ -7,7 +7,8 @@ use douno_core::project_v2::{Role,Source,Item};
 pub struct Marks{pub source_in:Option<i64>,pub source_out:Option<i64>,pub timeline_in:Option<i64>,pub timeline_out:Option<i64>}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Resolved{pub source_in:i64,pub source_out:i64,pub timeline_in:i64,pub timeline_out:i64}
-#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(rename_all="snake_case")]
 pub enum Policy{Insert,#[default] Overwrite,Reject}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum Alignment{#[default] Start,Reference}
@@ -101,3 +102,6 @@ pub fn fit_ratio(c:Clock,source_ticks:i64,a:i64,b:i64)->Result<(u64,u64)>{
  #[test]fn editorial_tools_default_and_conflict(){let c=Clock::new(Rate::FPS_30).unwrap();let x=resolve(c,8100,10,Marks::default()).unwrap();assert_eq!((x.source_in,x.source_out,x.timeline_in,x.timeline_out),(0,8000,10,15));assert!(resolve(c,48000,0,Marks{source_in:Some(0),source_out:Some(3200),timeline_in:Some(0),timeline_out:Some(3)}).is_err());assert_eq!(fit_ratio(c,4800,0,2).unwrap(),(3,2));}
  #[test]fn editorial_tools_fractional_boundaries(){let c=Clock::new(Rate::FPS_29_97).unwrap();let n=span(c,17,24).unwrap();let r=resolve(c,48000,0,Marks{source_in:Some(5),source_out:Some(5+n),timeline_in:Some(17),timeline_out:None}).unwrap();assert_eq!(r.timeline_out,24);assert!(resolve(c,48000,0,Marks{source_in:Some(5),source_out:Some(6+n),timeline_in:Some(17),timeline_out:None}).is_err());}
 }
+
+mod advanced;
+pub use advanced::*;

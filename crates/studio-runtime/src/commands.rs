@@ -7,6 +7,7 @@ use std::{collections::HashSet, fs, io::Write, path::{Path, PathBuf}};
 
 mod splice;
 mod assembly;
+mod ranges;
 pub use splice::Splice;
 const MAX_EVENTS: usize = 256;
 const MAX_OPS: usize = 64;
@@ -61,6 +62,10 @@ pub enum Edit {
     RippleVideo { id: String, delta_frames: i64 },
     RippleStartVideo { id: String, delta_frames: i64 },
     ReplaceVideo { id:String, asset:String, source_start:i64 },
+    SetTrackLocked { track:String, locked:bool },
+    RippleRange { prefix:String, start:i64, end:i64, tracks:Vec<String> },
+    CompactTrack { track:String },
+    MoveVideoPolicy { id:String, track:String, start_frame:i64, policy:super::editorial_tools::Policy, sync:Vec<String>, prefix:String },
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -125,8 +130,8 @@ fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
 /// Apply on an isolated copy. Validate only the final geometry, so a batch may swap positions.
 pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::Document> {
     if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
-    if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetRotoMask{..}|Edit::SetRasterMask{..}|Edit::SetContourMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
-    if ops.len()!=1 && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
+    if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetTrackLocked{..}|Edit::SetRotoMask{..}|Edit::SetRasterMask{..}|Edit::SetContourMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
+    if ops.len()!=1 && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..}|Edit::RippleRange{..}|Edit::CompactTrack{..}|Edit::MoveVideoPolicy{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.sequence.validate()?;
     let mut d = document.clone();
     for op in ops {mutate(&mut d,op)?;}
@@ -134,6 +139,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     // Reject any move that changes exact source-sample duration at fractional rates.
     // A future resampling/retime command must handle that explicitly.
     d.sequence.validate()?;
+    ranges::validate_locks(document,&d)?;
     super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
     for fx in d.effects.values().filter(|e|e.domain=="title_style_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;let Edit::SetTitleStyle{id,style}=op else{return Err(err("Invalid title style"))};title_style_binding(&d,&id,&style)?;}
     for fx in d.effects.values().filter(|e|e.domain=="graphic_matte_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;graphic_matte_binding(&d,&op)?;}
@@ -163,6 +169,10 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::SetSequenceRate{num,den,floor_boundaries}=>{if super::timeline_color::scene(d)?.is_some()||!super::timeline_color::read(d)?.is_empty(){return Err(err("Remove timeline color intervals before changing sequence rate"))}super::timebase::change(d,*num,*den,*floor_boundaries)?;},
             Edit::Assembly{prefix,cuts,remove}=>assembly::apply_plan(d,prefix,cuts,remove)?,
             Edit::Splice{plan}=>splice::apply_splice(d,plan)?,
+            Edit::SetTrackLocked{track,locked}=>ranges::set_lock(d,track,*locked)?,
+            Edit::RippleRange{prefix,start,end,tracks}=>ranges::ripple_range(d,prefix,*start,*end,tracks)?,
+            Edit::CompactTrack{track}=>ranges::compact(d,track)?,
+            Edit::MoveVideoPolicy{id,track,start_frame,policy,sync,prefix}=>ranges::move_policy(d,id,track,*start_frame,*policy,sync,prefix)?,
             Edit::RegisterMedia{media}=>super::media_ingestion::register(d,media)?,
             Edit::InsertAudio{id,asset,track,start_frame,frames,source_start}=>super::media_ingestion::insert_audio(d,id,asset,track,*start_frame,*frames,*source_start)?,
             Edit::RemoveAudio{id}=>super::media_ingestion::remove_audio(d,id)?,
@@ -414,15 +424,19 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 let track=&d.sequence.tracks[t];
                 let mut ordered=track.items.iter().collect::<Vec<_>>();ordered.sort_by_key(|c|c.timeline.start.ticks);
                 let pos=ordered.iter().position(|c|c.id==*id).ok_or("Unknown slide clip")?;
-                if pos==0||pos+1>=ordered.len(){return Err(err("Slide requires two adjacent neighbors"))}
-                let l=ordered[pos-1].clone();let m=track.items[i].clone();let r=ordered[pos+1].clone();let track_id=track.id.clone();
-                if l.timeline.end_exclusive.ticks!=m.timeline.start.ticks||m.timeline.end_exclusive.ticks!=r.timeline.start.ticks{return Err(err("Slide requires three adjacent clips"))}
+                let l=pos.checked_sub(1).map(|p|(*ordered[p]).clone());let m=track.items[i].clone();let r=ordered.get(pos+1).map(|x|(**x).clone());let track_id=track.id.clone();
                 if !m.effects.is_empty(){return Err(err("Slide of effect-bearing group is unsupported"))}
                 let start=m.timeline.start.ticks.checked_add(*delta_frames).ok_or("Slide overflow")?;
                 let end=m.timeline.end_exclusive.ticks.checked_add(*delta_frames).ok_or("Slide overflow")?;
-                if start<=l.timeline.start.ticks||end>=r.timeline.end_exclusive.ticks{return Err(err("Slide would consume a neighbor"))}
-                mutate(d,&Edit::TrimVideo{id:l.id.clone(),start_frame:l.timeline.start.ticks,end_frame:start})?;
-                mutate(d,&Edit::TrimVideo{id:r.id.clone(),start_frame:end,end_frame:r.timeline.end_exclusive.ticks})?;
+                if start<0||end>d.sequence.frames{return Err(err("Slide outside sequence"))}
+                if let Some(l)=l{if l.timeline.end_exclusive.ticks==m.timeline.start.ticks{
+                    if start<=l.timeline.start.ticks{return Err(err("Slide would consume left neighbor"))}
+                    mutate(d,&Edit::TrimVideo{id:l.id,start_frame:l.timeline.start.ticks,end_frame:start})?;
+                }else if start<l.timeline.end_exclusive.ticks{return Err(err("Slide exceeds left gap"))}}
+                if let Some(r)=r{if r.timeline.start.ticks==m.timeline.end_exclusive.ticks{
+                    if end>=r.timeline.end_exclusive.ticks{return Err(err("Slide would consume right neighbor"))}
+                    mutate(d,&Edit::TrimVideo{id:r.id,start_frame:end,end_frame:r.timeline.end_exclusive.ticks})?;
+                }else if end>r.timeline.start.ticks{return Err(err("Slide exceeds right gap"))}}
                 mutate(d,&Edit::MoveVideo{id:id.clone(),track:track_id,start_frame:start})?;
             }
             Edit::ReplaceVideo { id,asset,source_start } => {

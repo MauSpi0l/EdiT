@@ -15,6 +15,10 @@ pub struct Splice {
     pub sync: Option<Vec<String>>,
 }
 pub(super) fn apply_splice(d: &mut migration::Document, p: &Splice) -> Result<()> {
+    open_or_clear(d,p)?;
+    mutate(d,&Edit::InsertMedia{id:p.id.clone(),asset:p.asset.clone(),video_track:p.track.clone(),dialogue_track:p.dialogue.clone(),start_frame:p.at,frames:p.frames,source_start:p.source_start})
+}
+pub(super) fn open_or_clear(d: &mut migration::Document, p: &Splice) -> Result<()> {
     let end =
         p.at.checked_add(p.frames)
             .ok_or("Intervalo fuera de rango")?;
@@ -159,16 +163,5 @@ pub(super) fn apply_splice(d: &mut migration::Document, p: &Splice) -> Result<()
         item.timeline.start.ticks=item.timeline.start.ticks.checked_add(p.frames).ok_or("Audio move overflow")?;
         item.timeline.end_exclusive.ticks=item.timeline.end_exclusive.ticks.checked_add(p.frames).ok_or("Audio move overflow")?;
     }
-    mutate(
-        d,
-        &Edit::InsertMedia {
-            id: p.id.clone(),
-            asset: p.asset.clone(),
-            video_track: p.track.clone(),
-            dialogue_track: p.dialogue.clone(),
-            start_frame: p.at,
-            frames: p.frames,
-            source_start: p.source_start,
-        },
-    )
+    Ok(())
 }
