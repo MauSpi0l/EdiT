@@ -1128,3 +1128,18 @@ fn adv62_stack_replay_proof(){
  f.request(1,"undo",Action::Undo).unwrap();assert_eq!(before,frame("undo.ppm"));
  f.request(2,"redo",Action::Redo).unwrap();assert_eq!(after,frame("redo.ppm"));
 }
+
+#[test]
+fn adv80_cmx_dissolve_and_report(){
+ let f=Fixture::new_mode(true);
+ edit_op(&f,0,"unlock",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
+ edit_op(&f,1,"transition",Edit::SetTransition{a:RED.into(),b:BLUE.into(),spec:Some(Default::default())}).unwrap();
+ let v=commands::view(&f.journal()).unwrap();
+ let path=f.0.join("cut.edl");
+ let export=||douno_studio::exchange::export(&v,&path);
+ export().unwrap();
+ let text=fs::read_to_string(&path).unwrap();
+ assert!(text.contains("D 010")&&text.contains("00:00:04:25"),"{text}");
+ assert!(path.with_extension("edl.json").exists());
+ assert!(export().is_err());assert_eq!(text,fs::read_to_string(&path).unwrap());
+}

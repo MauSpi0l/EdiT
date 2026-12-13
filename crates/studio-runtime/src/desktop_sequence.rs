@@ -522,8 +522,9 @@ impl Workspace {
      if ui.button("Añadir pista de diálogo").on_hover_text("Usa el nombre escrito arriba, por ejemplo A3").clicked(){
       action=Some(Action::Edit{ops:vec![Edit::AddDialogueTrack{id:self.new_track.clone()}]});
      }
-     ui.collapsing("OpenTimelineIO · cortes de video",|ui|{
+     ui.collapsing("OpenTimelineIO · CMX3600",|ui|{
       ui.small("Solo imagen sin títulos, audio ni efectos. Importar añade capas en el cursor. Las pilas anidadas se abren como pistas.");
+      ui.small("Exporta .otio o .edl (una lista por pista de vídeo más informe JSON).");
       ui.text_edit_singleline(&mut self.ot_path);
       if ui.button("Exportar archivo nuevo").clicked(){ot=Some(false);}
       if ui.button("Añadir pistas desde .otio").clicked(){ot=Some(true);}
@@ -1148,7 +1149,7 @@ impl Workspace {
     self.task(ctx,move|r|{
      let v=commands::view(&dir)?;
      if revision!=v.status.revision{return Err("Actualiza el proyecto".into())}
-     if !import{studio::save_new(&path,&studio::otio::picture(&v)?)?;return Ok(Done::PictureSaved)}
+     if !import{if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("edl")){studio::exchange::export(&v,&path)?;}else{studio::save_new(&path,&studio::otio::picture(&v)?)?;}return Ok(Done::PictureSaved)}
      let change=studio::otio::read(&v,&path,at)?;
      let q=Request{expected_revision:revision,request_id:format!("otio:{}",studio::key(&(revision,&change))?),change};
      commands::preview_impact(&dir,&q)?;r.check()?;commands::commit(&dir,q)?;
