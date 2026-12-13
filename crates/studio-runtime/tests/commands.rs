@@ -1143,3 +1143,20 @@ fn adv80_cmx_dissolve_and_report(){
  assert!(path.with_extension("edl.json").exists());
  assert!(export().is_err());assert_eq!(text,fs::read_to_string(&path).unwrap());
 }
+
+#[test]
+fn adv65_pan_fades_seek(){
+ use douno_studio::{sequence_audio,Runner,strip::Strip};
+ use douno_core::project_v2::Role;
+ let f=Fixture::new_mode(true);let j=f.journal();
+ let cache=f.0.join("pcm");fs::create_dir(&cache).unwrap();
+ let v=commands::view(&j).unwrap();
+ let mut mix=sequence_audio::Mix{raw_dialogue:true,music_bus_gain:Some(0.),..Default::default()};
+ for i in v.document.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items){
+ mix.strips.insert(i.id.clone(),Strip{pan:1000,db_tenths:-30,fade_ms:[100,300],..Default::default()});
+ }
+ let audio=|start,n,path:&str|{let out=f.0.join(path);sequence_audio::render(&j,&out,&cache,start,n,&mix,&Runner::default(),128).unwrap();fs::read(out).unwrap()};
+ let all=audio(0,12000,"full.raw");assert_eq!(audio(222,5000,"seek.raw"),&all[222*8..5222*8]);
+ let frames:Vec<_>=all.chunks_exact(8).map(|p|[f32::from_le_bytes(p[..4].try_into().unwrap()),f32::from_le_bytes(p[4..].try_into().unwrap())]).collect();
+ assert_eq!(frames[0],[0.;2]);assert!(frames.iter().all(|f|f[0]==0.));assert!(frames.iter().any(|f|f[1].abs()>0.0001));
+}

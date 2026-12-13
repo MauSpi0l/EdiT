@@ -76,6 +76,7 @@ impl Workspace {
   let prior=self.kinetic_edit.take();
   self.frame=self.frame.min(v.document.sequence.frames.saturating_sub(1) as u64);
   let total=v.document.sequence.frames.max(1) as u64;self.audio_start=self.audio_start.min(total-1);self.audio_end=self.audio_end.clamp(self.audio_start+1,total);
+  self.mix.strips.retain(|id,_|v.document.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id));
   self.mix.tracks.retain(|id,_|v.document.sequence.tracks.iter().any(|t|&t.id==id&&matches!(t.role,Role::Dialogue|Role::Music)));self.mix.dialogue_envelopes.retain(|id,_|v.document.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id));self.mix_report=None;self.advice=None;
   self.seed=None;self.proposal=None;self.title_timing=None;self.kinetic_edit=None;self.title_edit=None;self.roto_seed=None;self.roto_draft=None;self.roto_preview=None;self.roto_points.clear();self.roto_reviewed=false;self.view=Some(v);if let (Some((id,_,axes)),Some(v))=(prior,&self.view){if let Some(Edit::SetTitleStyle{style,..})=v.document.effects.get(&format!("title-style:{id}")).and_then(|e|serde_json::from_value::<Edit>(e.parameters.clone()).ok()){self.kinetic_edit=Some((id,style,axes));}}let previous=self.selection.clone();let aux=self.aux_selection.take();self.selection=None;self.grade_draft=Default::default();
   if let Some(id)=previous{self.select(id);}
@@ -261,6 +262,21 @@ impl Workspace {
      ui.add(egui::Slider::new(&mut e.start,0.0..=2.0).text("Inicio"));
      ui.add(egui::Slider::new(&mut e.end,0.0..=2.0).text("Final"));
      ui.small("Interpolación lineal durante el clip.");
+     ui.collapsing("Nivel, paneo y fundidos del clip",|ui|{
+       use studio::strip::{Law,Shape};
+       let mut c=self.mix.strips.get(id).copied().unwrap_or_default();
+       let mut db=c.db_tenths as f32/10.;
+       if ui.add(egui::Slider::new(&mut db,-96.0..=12.0).suffix(" dB")).changed(){c.db_tenths=(db*10.).round() as i16;}
+       ui.add(egui::Slider::new(&mut c.pan,-1000..=1000).text("Pan"));
+       ui.horizontal_wrapped(|ui|{for (law,label) in [(Law::Stereo,"Balance"),(Law::Power,"−3 dB"),(Law::Mid,"−4.5 dB"),(Law::Deep,"−6 dB")]{ui.selectable_value(&mut c.law,law,label);}});
+       for (j,label) in ["Entrada","Salida"].iter().enumerate(){ui.push_id(j,|ui|{
+         ui.add(egui::Slider::new(&mut c.fade_ms[j],0..=60000).logarithmic(true).text(*label).suffix(" ms"));
+         ui.horizontal_wrapped(|ui|{for (shape,label) in [(Shape::Linear,"Lineal"),(Shape::Power,"Potencia"),(Shape::Smooth,"S"),(Shape::Exponential,"Exponencial")]{ui.selectable_value(&mut c.shape[j],shape,label);}});
+       });}
+       ui.checkbox(&mut c.micro,"Microfundidos de 5 ms en cortes");
+       if ui.small_button("Restablecer canal").clicked(){c=Default::default();}
+       if c==Default::default(){self.mix.strips.remove(id);}else{self.mix.strips.insert(id.clone(),c);}
+     });
     }
     ui.separator();
     ui.collapsing("DSP de máster",|ui|{
@@ -274,11 +290,21 @@ impl Workspace {
       if let Some(hz)=&mut d.highpass_hz{ui.add(egui::Slider::new(hz,20.0..=500.0).logarithmic(true).suffix(" Hz"));}
       for (i,b) in d.bands.iter_mut().enumerate(){
        ui.label(format!("Banda {}",i+1));
+       use studio::audio_dsp::Filter::*;
+       ui.push_id(i,|ui|ui.horizontal_wrapped(|ui|{for (kind,label) in [(Bell,"Campana"),(HighPass,"Pasa altos"),(LowPass,"Pasa bajos"),(HighShelf,"Estante alto"),(LowShelf,"Estante bajo"),(Notch,"Muesca")]{ui.selectable_value(&mut d.filters[i],kind,label);}}));
        ui.add(egui::Slider::new(&mut b.hz,20.0..=20000.0).logarithmic(true).suffix(" Hz"));
        ui.add(egui::Slider::new(&mut b.q,0.25..=12.0).logarithmic(true).text("Q"));
-       ui.add(egui::Slider::new(&mut b.db,-18.0..=18.0).suffix(" dB"));
+       if matches!(d.filters[i],Bell|LowShelf|HighShelf){ui.add(egui::Slider::new(&mut b.db,-18.0..=18.0).suffix(" dB"));}
       }
      });
+     if d.eq_enabled{if let Ok(curve)=d.eq_curve(){
+        let (rect,_)=ui.allocate_exact_size(Vec2::new(ui.available_width(),72.),egui::Sense::hover());
+        let painter=ui.painter_at(rect);
+        painter.line_segment([rect.left_center(),rect.right_center()],egui::Stroke::new(1.,Color32::GRAY));
+        let points=curve.iter().enumerate().map(|(i,y)|egui::pos2(rect.left()+rect.width()*i as f32/127.,rect.center().y-*y as f32*1.5)).collect();
+        painter.add(egui::Shape::line(points,egui::Stroke::new(1.5,Color32::LIGHT_BLUE)));
+        ui.small("20 Hz – 20 kHz · ±24 dB");
+     }}
      let c=&mut d.compressor;ui.checkbox(&mut c.enabled,"Compresor estéreo");
      ui.add_enabled_ui(c.enabled,|ui|{
       ui.add(egui::Slider::new(&mut c.threshold_db,-60.0..=0.0).text("Umbral dB"));

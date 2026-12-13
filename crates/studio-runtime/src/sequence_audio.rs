@@ -18,6 +18,7 @@ pub struct Envelope{pub start:f64,pub end:f64}
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct Mix{
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")] pub strips:BTreeMap<String,crate::strip::Strip>,
     #[serde(skip_serializing_if="Option::is_none")] pub stem_role:Option<String>,
     pub expected_revision:Option<u64>,
     pub expected_document_sha256:Option<String>,
@@ -29,7 +30,7 @@ pub struct Mix{
     pub tracks:BTreeMap<String,TrackMix>,
     pub dialogue_envelopes:BTreeMap<String,Envelope>,
 }
-impl Default for Mix{fn default()->Self{Self{stem_role:None,expected_revision:None,expected_document_sha256:None,master_gain:1.,raw_dialogue:false,dsp:Default::default(),dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
+impl Default for Mix{fn default()->Self{Self{strips:Default::default(),stem_role:None,expected_revision:None,expected_document_sha256:None,master_gain:1.,raw_dialogue:false,dsp:Default::default(),dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
 pub fn read_mix(path:&Path)->Result<Mix>{
     const LIMIT:u64=1024*1024;
     let f=File::open(path)?;let m=f.metadata()?;
@@ -57,6 +58,7 @@ fn gain(v:f64)->bool{v.is_finite()&&(0.0..=4.0).contains(&v)}
 fn check_mix(m:&Mix,seq:&douno_core::project_v2::Sequence,status:&commands::Status,music_gain:f64)->Result<()>{
     if m.expected_revision.is_some_and(|x|x!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|x|x!=&status.document_sha256){return Err(err("Stale mix controls"))}
     m.dsp.validate()?;
+    if m.strips.len()>128||m.strips.iter().any(|(id,c)|!c.valid()||!seq.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id)){return Err(err("Invalid clip strip"))}
     if !gain(m.master_gain)||!gain(m.dialogue_bus_gain)||!gain(m.music_bus_gain.unwrap_or(music_gain)){return Err(err("Invalid bus/master gain"))}
     if m.tracks.len()>32||m.dialogue_envelopes.len()>128{return Err(err("Mix controls exceed limits"))}
     for (id,t) in &m.tracks{
@@ -139,6 +141,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
         let mut track=audio_graph::Track{id,bus:if t.role==Role::Music{"music".into()}else{"dialogue".into()},gain:ctl.gain,balance:ctl.balance,mute:!audible(&ctl,solo),solo:ctl.solo,clips:vec![]};
         for i in &t.items{
             let (a,z)=span(i)?;
+            let strip=mix.strips.get(&i.id).copied().unwrap_or_default();
             let fades=cut_plan.audio.get(&i.id).copied().unwrap_or_default();
             let (a,z)=(a.checked_sub(fades.pre).ok_or("Audio transition underflow")?,z.checked_add(fades.post).ok_or("Audio transition overflow")?);
             if t.role==Role::Music{
@@ -163,7 +166,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
                     douno_media_io::pcm24::decode(Path::new(&s.path),offset,z-a,&mut raw,||r.check().is_err())?;
                     drop(raw);pcm24_ranges+=1;
                     if fs::metadata(&target)?.len()!=bytes{return Err(err("Standalone audio PCM span mismatch"))}
-                    let digest=apply_fades(&target,z-a,fades,r)?;let envelope=mix.dialogue_envelopes.get(&i.id);track.clips.push(audio_graph::Clip{path:file.into(),sha256:digest,at:a,source_start:0,frames:z-a,gain_start:envelope.map_or(1.,|e|e.start),gain_end:envelope.map_or(1.,|e|e.end)});prepared+=1;continue;
+                    let digest=apply_fades(&target,z-a,fades,strip,r)?;let envelope=mix.dialogue_envelopes.get(&i.id);track.clips.push(audio_graph::Clip{path:file.into(),sha256:digest,at:a,source_start:0,frames:z-a,gain_start:envelope.map_or(1.,|e|e.start),gain_end:envelope.map_or(1.,|e|e.end)});prepared+=1;continue;
                 }
                 let offset=u64::try_from(i.source_range.start.ticks)?.checked_sub(fades.pre).ok_or("Audio handle underflow")?;
                 if !s.has_audio||z<=a{return Err(err("Dialogue requires aligned source with audio"))}
@@ -182,13 +185,13 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
                     let filter=format!("aresample=48000,aformat=channel_layouts=stereo,apad,atrim=start_sample={offset}:end_sample={end_sample},asetpts=PTS-STARTPTS");
                     r.ff(ss(&["-i",&s.path,"-map","0:a:0","-vn","-af",&filter,"-ac","2","-ar","48000","-f","f32le",&strpath(&target)?]),None,false)?;
                     if fs::metadata(&target)?.len()!=bytes{return Err(err("Rational dialogue PCM span mismatch"))}
-                    let digest=apply_fades(&target,z-a,fades,r)?;let envelope=mix.dialogue_envelopes.get(&i.id);track.clips.push(audio_graph::Clip{path:file.into(),sha256:digest,at:a,source_start:0,frames:z-a,gain_start:envelope.map_or(1.,|e|e.start),gain_end:envelope.map_or(1.,|e|e.end)});prepared+=1;continue;
+                    let digest=apply_fades(&target,z-a,fades,strip,r)?;let envelope=mix.dialogue_envelopes.get(&i.id);track.clips.push(audio_graph::Clip{path:file.into(),sha256:digest,at:a,source_start:0,frames:z-a,gain_start:envelope.map_or(1.,|e|e.start),gain_end:envelope.map_or(1.,|e|e.end)});prepared+=1;continue;
                 }
                 if provider.is_none(){provider=Some(key(&r.run(&env::var("DOUNO_FFMPEG").unwrap_or_else(|_|"ffmpeg".into()),&ss(&["-version"]),None)?.0)?);}
                 if noise_hash.is_none(){noise_hash=Some(if original.room_tone.is_empty(){String::new()}else{hash(Path::new(&original.room_tone))?});}
                 let unit=Temp::new(dir)?;
                 let (raw,hit)=audio_mix::cached_shot_mode(&original,&s,&cache,budget_mib*MIB,provider.as_deref().ok_or("missing provider")?,noise_hash.as_deref().ok_or("missing noise hash")?,&unit.0,r,&mut dly,mix.raw_dialogue)?;
-                hits+=usize::from(hit);let mut sha=stage_copy(&raw,&target,bytes,r)?;if fades.incoming.is_some()||fades.outgoing.is_some(){sha=apply_fades(&target,z-a,fades,r)?;}
+                hits+=usize::from(hit);let mut sha=stage_copy(&raw,&target,bytes,r)?;if strip!=Default::default()||fades.incoming.is_some()||fades.outgoing.is_some(){sha=apply_fades(&target,z-a,fades,strip,r)?;}
                 let envelope=mix.dialogue_envelopes.get(&i.id);
                 track.clips.push(audio_graph::Clip{path:file.into(),sha256:sha,at:a,source_start:0,frames:z-a,gain_start:envelope.map_or(1.,|e|e.start),gain_end:envelope.map_or(1.,|e|e.end)});
             }else{
@@ -275,16 +278,17 @@ pub fn render_wav(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&M
 #[test]fn editorial_tools_solo_audibility(){let mut t=TrackMix::default();assert!(audible(&t,false));assert!(!audible(&t,true));t.mute=true;assert!(!audible(&t,false));t.solo=true;assert!(audible(&t,true));assert!(!audible(&t,false));}
 
 /// The staged file is private to this render. Never touch the original or shared PCM cache.
-fn apply_fades(path:&Path,n:u64,f:crate::transitions::Fades,r:&Runner)->Result<String>{
+fn apply_fades(path:&Path,n:u64,f:crate::transitions::Fades,strip:crate::strip::Strip,r:&Runner)->Result<String>{
  use std::io::{Seek,SeekFrom};
- if f.incoming.is_none()&&f.outgoing.is_none(){return hash(path)}
+ let matrix=strip.matrix();
+ if strip==Default::default()&&f.incoming.is_none()&&f.outgoing.is_none(){return hash(path)}
  let mut file=OpenOptions::new().read(true).write(true).open(path)?;
  let mut buf=[0u8;4096];let mut at=0;
  while at<n{
  r.check()?;let len=(n-at).min(512) as usize*8;file.read_exact(&mut buf[..len])?;
  for (i,frame) in buf[..len].chunks_exact_mut(8).enumerate(){
- let gain=f.gain(at+i as u64,n);
- for c in frame.chunks_exact_mut(4){let x=f32::from_le_bytes(c.try_into()?);c.copy_from_slice(&(x*gain).to_le_bytes());}
+ let gain=f.gain(at+i as u64,n)*strip.gain(at+i as u64,n,f);
+ for (c,m) in frame.chunks_exact_mut(4).zip(matrix){let x=f32::from_le_bytes(c.try_into()?);c.copy_from_slice(&(x*gain*m).to_le_bytes());}
  }
  file.seek(SeekFrom::Start(at*8))?;file.write_all(&buf[..len])?;at+=len as u64/8;
  }

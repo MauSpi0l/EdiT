@@ -3,6 +3,7 @@
 //! sample, lookahead, oversampling or physical real-time guarantee.
 #![forbid(unsafe_code)]
 use super::*;
+mod eq;pub use eq::Filter;
 const FS:f64=48_000.;
 fn db(v:f64)->f64{20.*v.max(1e-30).log10()}
 fn amp(d:f64)->f64{10f64.powf(d/20.)}
@@ -21,8 +22,8 @@ pub struct Limiter{pub enabled:bool,pub ceiling_db:f64,pub release_ms:f64}
 impl Default for Limiter{fn default()->Self{Self{enabled:false,ceiling_db:-1.,release_ms:80.}}}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
-pub struct Settings{pub eq_enabled:bool,pub highpass_hz:Option<f64>,pub bands:[Band;3],pub compressor:Compressor,pub limiter:Limiter}
-impl Default for Settings{fn default()->Self{Self{eq_enabled:false,highpass_hz:None,bands:[Band{hz:150.,q:0.707,db:0.},Band{hz:1500.,q:1.,db:0.},Band{hz:6500.,q:0.707,db:0.}],compressor:Default::default(),limiter:Default::default()}}}
+pub struct Settings{#[serde(skip_serializing_if="eq::neutral")]pub filters:[Filter;3],pub eq_enabled:bool,pub highpass_hz:Option<f64>,pub bands:[Band;3],pub compressor:Compressor,pub limiter:Limiter}
+impl Default for Settings{fn default()->Self{Self{filters:Default::default(),eq_enabled:false,highpass_hz:None,bands:[Band{hz:150.,q:0.707,db:0.},Band{hz:1500.,q:1.,db:0.},Band{hz:6500.,q:0.707,db:0.}],compressor:Default::default(),limiter:Default::default()}}}
 impl Settings{
     pub fn active(&self)->bool{self.eq_enabled||self.compressor.enabled||self.limiter.enabled}
     pub fn validate(&self)->Result<()>{
@@ -73,7 +74,7 @@ pub struct Chain{settings:Settings,filters:[Biquad;4],comp_gain_db:f64,limit_gai
 impl Chain{
     pub fn new(s:&Settings)->Result<Self>{
         s.validate()?;
-        Ok(Self{settings:s.clone(),filters:[s.highpass_hz.map_or_else(Biquad::identity,Biquad::highpass),Biquad::peak(s.bands[0]),Biquad::peak(s.bands[1]),Biquad::peak(s.bands[2])],comp_gain_db:0.,limit_gain:1.,attack:smoothing(s.compressor.attack_ms),release:smoothing(s.compressor.release_ms),limit_release:smoothing(s.limiter.release_ms),ceiling:amp(s.limiter.ceiling_db),makeup:amp(s.compressor.makeup_db)})
+        Ok(Self{settings:s.clone(),filters:[s.highpass_hz.map_or_else(Biquad::identity,Biquad::highpass),Biquad::build(s.bands[0],s.filters[0]),Biquad::build(s.bands[1],s.filters[1]),Biquad::build(s.bands[2],s.filters[2])],comp_gain_db:0.,limit_gain:1.,attack:smoothing(s.compressor.attack_ms),release:smoothing(s.compressor.release_ms),limit_release:smoothing(s.limiter.release_ms),ceiling:amp(s.limiter.ceiling_db),makeup:amp(s.compressor.makeup_db)})
     }
     /// Exact IEEE state bits; coefficients are reconstructed from validated settings.
     pub(crate) fn snapshot(&self)->[u64;18]{
