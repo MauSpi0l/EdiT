@@ -1012,3 +1012,12 @@ impl GraphicLease{
   out.validate()?;Ok((out,groups))
  }
 }
+
+pub fn proxy_root(journal:&Path)->PathBuf{journal.join("indexed-preview-v1")}
+pub fn build_indexed(journal:&Path,r:&Runner)->Result<(String,u64)>{
+    let p=prepare(journal,r)?;
+    let report=linear::proxy::build_cancel(&p.timeline,&proxy_root(journal),480,8*1024*MIB,p.original.assume_sdr,&||r.cancel.load(std::sync::atomic::Ordering::Relaxed))?;
+    r.check()?;
+    if commands::view(journal)?.status.document_sha256!=p.status.document_sha256{return Err("Actualiza las copias del montaje".into())}
+    Ok((p.status.document_sha256,report.disk_bytes))
+}

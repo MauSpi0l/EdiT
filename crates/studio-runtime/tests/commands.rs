@@ -1160,3 +1160,13 @@ fn adv65_pan_fades_seek(){
  let frames:Vec<_>=all.chunks_exact(8).map(|p|[f32::from_le_bytes(p[..4].try_into().unwrap()),f32::from_le_bytes(p[4..].try_into().unwrap())]).collect();
  assert_eq!(frames[0],[0.;2]);assert!(frames.iter().all(|f|f[0]==0.));assert!(frames.iter().any(|f|f[1].abs()>0.0001));
 }
+
+#[test]
+fn adv78_indexed_reuse_and_cancel(){
+ use douno_studio::{sequence,Runner};
+ let f=Fixture::new_mode(true);let j=f.journal();let r=Runner::default();
+ let first=sequence::build_indexed(&j,&r).unwrap();assert!(first.1>0);
+ assert_eq!(first,sequence::build_indexed(&j,&r).unwrap());
+ r.cancel.store(true,std::sync::atomic::Ordering::Relaxed);
+ assert!(sequence::build_indexed(&j,&r).is_err());
+}
