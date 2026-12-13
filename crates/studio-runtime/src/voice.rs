@@ -26,6 +26,12 @@ impl Default for Narration {
         }
     }
 }
+fn has_flite(filters: &[u8]) -> bool {
+    String::from_utf8_lossy(filters)
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some("flite"))
+}
+
 impl Narration {
     pub fn generate(&self, j: &Path, revision: u64, r: &Runner) -> Result<commands::View> {
         if self.text.trim().is_empty()
@@ -69,6 +75,17 @@ impl Narration {
                 fs::read_to_string(temp.0.join("name.txt"))?
             }
             preset => {
+                // Query the configured binary only on explicit Flite requests.
+                // Never substitute a different speaker in an authored narration.
+                let (filters, _) = r.ff(ss(&["-filters"]), Some(&temp.0), false)?;
+                if !has_flite(&filters) {
+                    let advice = if cfg!(windows) {
+                        "Selecciona Voz del sistema o usa FFmpeg con libflite."
+                    } else {
+                        "Usa FFmpeg con libflite para generar la narración."
+                    };
+                    return Err(err(format!("FFmpeg no incluye el filtro flite. {advice}")));
+                }
                 let name = format!("{preset:?}").to_ascii_lowercase();
                 args.extend(ss(&[
                     "-f",
@@ -117,5 +134,17 @@ impl Narration {
         }
         let (view, _) = assistant_edit::batch(j, revision, &[dest], 90, r)?;
         Ok(view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adv75_detects_only_an_installed_flite_filter() {
+        assert!(has_flite(b"Filters:\r\n ... flite |->A Synthesize voice\r\n"));
+        assert!(!has_flite(b" ... sine |->A Generate tone\n"));
+        assert!(!has_flite(b" ... other A->A Mentions flite in description"));
     }
 }

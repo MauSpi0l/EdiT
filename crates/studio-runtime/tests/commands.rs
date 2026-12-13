@@ -1204,15 +1204,20 @@ fn adv62_temporal_history_replay(){
 }
 
 #[test]
-#[ignore="requires FFmpeg with Flite"]
+#[ignore="requires FFmpeg and the platform narrator (Windows System.Speech or Flite)"]
 fn adv75_generated_voice_reimport(){
  use douno_studio::{voice::*,media_ingestion,Runner};
  let f=Fixture::new_mode(true);let j=f.journal();
- let n=Narration{text:"Editorial voice test. One two three.".into(),voice:Voice::Slt,speed:105};
+ let n=Narration{text:"Editorial voice test. One two three.".into(),speed:105,..Narration::default()};
+ assert_eq!(n.voice, if cfg!(windows) { Voice::Windows } else { Voice::Slt });
  let v=n.generate(&j,0,&Runner::default()).unwrap();let records=media_ingestion::list(&v.document).unwrap();
  let m=records.values().find(|m|m.source_path.contains("generated-voice")).unwrap();
  let receipt:serde_json::Value=serde_json::from_slice(&fs::read(PathBuf::from(&m.source_path).with_extension("json")).unwrap()).unwrap();
  assert_eq!(receipt["sha256"],m.source_sha256);assert_eq!(receipt["preset"]["text"],n.text);
+ assert_eq!(receipt["preset"]["voice"],serde_json::to_value(n.voice).unwrap());
+ let resolved=receipt["resolved_voice"].as_str().unwrap();
+ assert!(!resolved.trim().is_empty());
+ if n.voice==Voice::Slt { assert_eq!(resolved,"slt"); }
  assert_eq!(receipt["cloned"],false);assert!(m.frames>0);
  assert_eq!(n.generate(&j,1,&Runner::default()).unwrap().status.revision,1);
 }
