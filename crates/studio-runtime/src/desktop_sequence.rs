@@ -12,6 +12,7 @@ mod nodes;
 const IRIS:Color32=Color32::from_rgb(166,160,244);
 use studio::timeline_tracking::guided::{self,Seed};
 use studio::typography::kinetic as kt;
+use crate::{desktop_components as components, desktop_shell as shell};
 enum Done { Batch(View,usize),Peaks(i64,Vec<f32>),Heard,Reflow(View,Vec<studio::studio_tools::Cue>), Review(studio::rhythm::Review), Depth((usize,usize,Vec<Option<f64>>)), Copies(studio::studio_tools::Layers), Comparison(String), Kinetic(String,kt::Style,Vec<kt::AxisInfo>), RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
 #[derive(Clone,Copy)]
 enum MixAction { Measure, Listen(bool), Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
@@ -20,6 +21,7 @@ struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:S
 fn shift_pair(a:[i16;2],delta:i16,lo:i16,hi:i16)->[i16;2]{let d=delta.clamp(lo-a[0].min(a[1]),hi-a[0].max(a[1]));[a[0]+d,a[1]+d]}
 struct GraphicGesture{tool:GraphicTool,center:Pos2,id:String,revision:u64,frame:u64,original:kt::Style,origin:Pos2,position:[f64;2],last:Option<String>}
 pub struct Workspace {
+ wide_layout:bool,
  panel:inspector::Panel,
  graphic_gesture:Option<GraphicGesture>,graphic_tool:GraphicTool,pick_scene:Option<studio::graphic_pick::PickScene>,
  style_template:Option<kt::Style>,new_title:String,new_title_frames:i64,title_timing:Option<(String,i64,i64)>,kinetic_edit:Option<(String,kt::Style,Vec<kt::AxisInfo>)>,title_edit:Option<(String,String,String)>,roto_first:u64,roto_end:u64,roto_seed:Option<(Seed,egui::TextureHandle)>,roto_points:Vec<[u32;2]>,roto_draft:Option<studio::timeline_tracking::roto::Draft>,roto_preview:Option<egui::TextureHandle>,roto_at:usize,roto_alpha:bool,roto_soft:bool,roto_reviewed:bool,
@@ -37,7 +39,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{panel:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,max_jump:15,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{wide_layout:false,panel:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),strength:100,max_jump:15,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mezcla.edit").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,full_resolution:false,monitor:preview::Session::new(),native_graphic:None,hdr_status:String::new(),texture:None,texture_rgb:vec![],texture_dims:[0,0],upload_scratch:vec![],waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
@@ -312,10 +314,14 @@ impl Workspace {
   action
  }
  pub fn update(&mut self,ctx:&egui::Context)->bool{
+  if self.drag.is_none()&&self.graphic_gesture.is_none(){self.wide_layout=shell::wide_layout(ctx.screen_rect().size(),crate::desktop_ui::enabled());}
+  self.update_layout(ctx,self.wide_layout)
+ }
+ fn update_layout(&mut self,ctx:&egui::Context,wide_layout:bool)->bool{
   self.poll(ctx);let old_style=self.kinetic_edit.as_ref().filter(|_|self.panel.desk.live).map(|k|k.1.clone());let busy=self.work.is_some();let mut back=false;
   let mut depth=false;let mut captions=false;let mut compare=false;let mut create_title=None;let mut kinetic_pick=None;let mut title_matte=None;let mut roto_pick=None;let mut roto_run=false;let mut roto_apply=false;let mut ot=None;let mut pick_seed=None;let mut follow=None;let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut mix_action=None;
   egui::TopBottomPanel::top("v2-header").show(ctx,|ui|ui.horizontal(|ui|{
-   ui.label(RichText::new("douno").small());ui.heading("BY MAUCHRYS");ui.separator();ui.label(RichText::new("SEQUENCE STUDIO").color(IRIS));
+   ui.label(RichText::new("douno").small());ui.heading("BY MAUCHRYS");ui.separator();ui.label(RichText::new("SEQUENCE STUDIO").color(crate::desktop_ui::accent()));
    if ui.add_enabled(!busy,egui::Button::new("Volver al proyecto")).clicked(){back=true;}
    ui.menu_button("Atajos",|ui|{
     self.panel.shortcuts(ui);
@@ -326,13 +332,17 @@ impl Workspace {
    });
    if busy&&ui.button("Cancelar tarea").clicked(){self.runner.cancel.store(true,Ordering::Relaxed);}
   }));
+  let jump=shell::navigation(ctx,!busy&&self.drag.is_none()&&self.graphic_gesture.is_none(),self.view.is_some());
   egui::TopBottomPanel::bottom("v2-status").show(ctx,|ui|{
    ui.label(&self.status);
    ui.label("Vista previa sin audio · usa Escuchar para revisar la mezcla. Esta vista trabaja en SDR.");
   });
-  egui::SidePanel::left("v2-project").default_width(255.).resizable(true).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{
+  // Render every existing section exactly once and in its original editorial order.
+  // These local macros keep the legacy path intact and reuse the same source of handlers
+  // in the new nested panels. No journal, selection or gesture state is copied.
+  macro_rules! library_body { ($u:ident) => {{ let ui=&mut *$u;egui::ScrollArea::vertical().show(ui,|ui|{
    ui.add_enabled_ui(!busy,|ui|{
-    ui.heading("Proyecto");
+    shell::jump(ui,jump,shell::Destination::Library);components::heading(ui,"Proyecto");
     ui.small("Arrastra aquí un proyecto o una carpeta de montaje.");
     let files=ctx.input(|i|i.raw.dropped_files.iter().filter_map(|f|f.path.clone()).collect::<Vec<_>>());
     if self.view.is_some()&&!files.is_empty()&&files.iter().all(|p|p.is_file()&&!matches!(p.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase().as_str(),"json"|"srt"|"otio")){
@@ -354,7 +364,7 @@ impl Workspace {
     }
     let folder=PathBuf::from(&self.journal);
     ui.label(folder.file_stem().unwrap_or_default().to_string_lossy());
-    if ui.add_enabled(folder.is_dir(),egui::Button::new("Abrir montaje")).clicked(){self.open(ctx,false);}
+    if components::action(ui,folder.is_dir(),"Abrir montaje",true).clicked(){self.open(ctx,false);}
     if ui.add_enabled(PathBuf::from(&self.source).is_file(),egui::Button::new("Crear copia para editar")).clicked(){
      let t=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
      let p=PathBuf::from(&self.source);
@@ -405,13 +415,14 @@ impl Workspace {
        }
       }
      });
-     ui.separator();ui.heading("Entrega");ui.text_edit_singleline(&mut self.output);
-     if ui.button("Exportar video").clicked(){render=true;}
+     ui.separator();shell::jump(ui,jump,shell::Destination::Delivery);components::heading(ui,"Entrega");ui.text_edit_singleline(&mut self.output);
+     if components::action(ui,true,"Exportar video",true).clicked(){render=true;}
     }
    });
-  });});
-  egui::SidePanel::right("v2-inspector").default_width(245.).resizable(true).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{
-   ui.heading("Inspector");
+  });
+  }}; }
+  macro_rules! inspector_body { ($u:ident) => {{ let ui=&mut *$u;egui::ScrollArea::vertical().show(ui,|ui|{
+   shell::jump(ui,jump,shell::Destination::Inspector);components::heading(ui,"Inspector");
    if let (Some(v),Some(id))=(&self.view,&self.selection){
     if let Some(item)=v.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|&i.id==id){
      ui.small(id);ui.label(format!("Origen: {}–{} muestras",item.source_range.start.ticks,item.source_range.end_exclusive.ticks));
@@ -642,12 +653,13 @@ impl Workspace {
      });
     }
    }else{ui.label("Selecciona un clip de video.");}
-   ui.separator();mix_action=self.mixer(ui,busy);
+   ui.separator();shell::jump(ui,jump,shell::Destination::Audio);mix_action=self.mixer(ui,busy);
    ui.separator();ui.label("Mover: arrastra un clip a otra pista o posición. Recortar: usa inicio/fin. Los cambios son transacciones y se rechazan si se solapan o rompen un grupo.");
-  });});
-  egui::CentralPanel::default().show(ctx,|ui|{
-   ui.horizontal(|ui|{
-    ui.heading("Monitor de secuencia");if let Some(shown)=self.shown{if shown!=self.frame{ui.small(format!("Mostrando {shown}; solicitado {}",self.frame));}}
+  });
+  }}; }
+  macro_rules! monitor_body { ($u:ident,$wide:expr,$height:expr) => {{ let ui=&mut *$u;
+   let header=|ui:&mut egui::Ui|{
+    components::heading(ui,"Monitor de secuencia");if let Some(shown)=self.shown{if shown!=self.frame{ui.small(format!("Mostrando {shown}; solicitado {}",self.frame));}}
     ui.add_enabled_ui(!busy,|ui|{
      let before=self.mode;
      ui.selectable_value(&mut self.mode,preview::Mode::Fast,"Rápido");
@@ -656,11 +668,12 @@ impl Workspace {
      if before!=self.mode{seek=true;}if ui.add_enabled(self.mode!=preview::Mode::Proof&&self.graphic_gesture.is_none(),egui::Checkbox::new(&mut self.full_resolution,"Resolución nativa")).changed(){seek=true;}
      if ui.button("Actualizar").clicked(){seek=true;}
     });
-   });
+   };
+   if $wide {ui.horizontal_wrapped(header);}else{ui.horizontal(header);}
    if let Some(v)=&self.view{ui.horizontal_wrapped(|ui|{ui.label("Gráficos en cursor:");for title in v.document.sequence.tracks.iter().filter(|t|t.role==Role::Graphics).flat_map(|t|&t.items){if !title.locked&&title.timeline.start.ticks<=self.frame as i64&&(self.frame as i64)<title.timeline.end_exclusive.ticks{if let Source::Composition(comp)=&title.source{if let Some(c)=v.document.sequence.compositions.get(comp){if ui.add_enabled(!busy,egui::Button::new(c.text.as_str())).clicked(){picked=Some(c.owner.clone());kinetic_pick=Some(title.id.clone());}}}}}});}
    ui.horizontal_wrapped(|ui|{for (tool,name) in [(GraphicTool::Move,"Mover"),(GraphicTool::Scale,"Escalar"),(GraphicTool::Rotate,"Girar"),(GraphicTool::Tilt,"Inclinar 3D"),(GraphicTool::Depth,"Profundidad 3D")]{ui.add_enabled_ui(!busy&&self.graphic_gesture.is_none(),|ui|{ui.selectable_value(&mut self.graphic_tool,tool,name);});}ui.small("Alt+clic: recorrer capas · Shift: restricción/ajuste");});
    if preview::AsyncNativeGraphic::available(){let mut enabled=self.native_graphic.is_some();if ui.add_enabled(!busy&&self.graphic_gesture.is_none(),egui::Checkbox::new(&mut enabled,"Salida HDR nativa durante gesto (experimental)")).changed(){if enabled{self.native_graphic=Some(preview::AsyncNativeGraphic::new());self.hdr_status="HDR: habilitado para el próximo gesto".into();}else{self.native_graphic=None;self.hdr_status.clear();}}if !self.hdr_status.is_empty(){ui.small(&self.hdr_status);}}
-   let w=ui.available_width().max(80.);let h=(ui.available_height()*0.42).clamp(100.,300.);
+   let w=ui.available_width().max(80.);let h=if $wide {$height}else{shell::monitor_height(ui.available_height())};
    let(rect,_)=ui.allocate_exact_size(Vec2::new(w,h),egui::Sense::hover());
    ui.painter().rect_filled(rect,4.,Color32::from_rgb(9,10,13));
    if let (Some(cut),Some(dir),Some(view))=(self.drag.as_ref().filter(|d|d.edge!=0).map(|d|d.candidate),&self.opened,&self.view){
@@ -705,6 +718,10 @@ impl Workspace {
    }
    else{ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,if self.waiting{"Procesando fotograma…"}else{"SEQUENCE MONITOR"},egui::FontId::proportional(14.),Color32::GRAY);}
    if let Some((id,s,_))=&self.kinetic_edit{ui.horizontal_wrapped(|ui|{ui.small(if self.graphic_gesture.is_some(){"BORRADOR · composición residente provisional · Esc cancela"}else{"Arrastra el ancla: vista provisional y una operación al soltar."});if ui.add_enabled(!busy&&s.valid(),egui::Button::new("Aplicar gráfico")).clicked(){action=Some(Action::Edit{ops:vec![Edit::SetTitleStyle{id:id.clone(),style:s.clone()}]});}});}
+
+   w
+  }}; }
+  macro_rules! timeline_body { ($u:ident,$width:expr) => {{ let ui=&mut *$u;let w=$width;
    if let Some(v)=&self.view{
     let seq=&v.document.sequence;
     let max=seq.frames.saturating_sub(1) as u64;
@@ -735,7 +752,7 @@ impl Workspace {
      let cuts=studio::editorial::cut_all(&v.document,at,v.status.revision);
      let shortcut=self.graphic_gesture.is_none()&&!ctx.wants_keyboard_input()&&ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL|egui::Modifiers::SHIFT,self.panel.cut_key()));
      let enabled=!busy&&!cuts.is_empty()&&cuts.len()<=64&&self.drag.is_none();
-     let button=ui.add_enabled(enabled,egui::Button::new(format!("Cortar {} pistas de video",cuts.len())))
+     let button=components::action(ui,enabled,format!("Cortar {} pistas de video",cuts.len()),true)
          .on_hover_text("Ver Atajos · Incluye el diálogo vinculado. Un bloqueo cancela todo.");
      if enabled&&(shortcut||button.clicked()){action=Some(Action::Edit{ops:cuts});}
      let edges=seq.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items)
@@ -753,7 +770,7 @@ impl Workspace {
     });
     ui.horizontal(|ui|{
      if ui.add_enabled(!busy,egui::Slider::new(&mut self.frame,0..=max).text("Cuadro")).changed(){seek=true;}
-     ui.label(format!("{:.2}s",self.frame as f64/fps));
+     components::time_readout(ui,format!("{:.2}s",self.frame as f64/fps));
      ui.add(egui::Slider::new(&mut self.zoom,0.05..=12.).logarithmic(true).text("Zoom"));
      ui.checkbox(&mut self.snap,"Imán");
     });
@@ -791,8 +808,9 @@ impl Workspace {
        let a=i.timeline.start.ticks;let b=i.timeline.end_exclusive.ticks;
        let r=Rect::from_min_max(egui::pos2(x0+a as f32*scale,y+3.),egui::pos2((x0+b as f32*scale-1.).max(x0+a as f32*scale+1.),y+rh-5.));
        if !r.intersects(clip){continue}
-       let col=if self.selection.as_ref()==Some(&i.id){IRIS}else{match t.role{Role::Video=>Color32::from_rgb(90,101,144),Role::Graphics=>Color32::from_rgb(135,102,159),Role::Dialogue=>Color32::from_rgb(75,131,115),Role::Music=>Color32::from_rgb(89,115,96)}};
-       painter.rect_filled(r,3.,col);
+       let col=if self.selection.as_ref()==Some(&i.id){crate::desktop_ui::accent()}else{match t.role{Role::Video=>Color32::from_rgb(90,101,144),Role::Graphics=>Color32::from_rgb(135,102,159),Role::Dialogue=>Color32::from_rgb(75,131,115),Role::Music=>Color32::from_rgb(89,115,96)}};
+       let role_color=match t.role{Role::Video=>crate::desktop_ui::tokens::VIDEO,Role::Graphics=>crate::desktop_ui::tokens::GRAPHICS,Role::Dialogue=>crate::desktop_ui::tokens::DIALOGUE,Role::Music=>crate::desktop_ui::tokens::AMBIENCE};
+       components::paint_clip(painter,r,self.selection.as_ref()==Some(&i.id),col,role_color);
        let text=match &i.source{Source::Composition(id)=>seq.compositions.get(id).map(|c|c.text.clone()).unwrap_or_else(||i.id.clone()),Source::Media(id)|Source::Loop(id)=>seq.assets.get(id).and_then(|a|std::path::Path::new(&a.path).file_name()).map(|x|x.to_string_lossy().into_owned()).unwrap_or_else(||i.id.clone())};
        if r.width()>24.{painter.with_clip_rect(r.intersect(clip)).text(r.left_center()+Vec2::new(5.,0.),egui::Align2::LEFT_CENTER,format!("{}{}",if i.locked{"🔒 "}else{""},text),egui::FontId::proportional(11.),Color32::WHITE);}
        if t.role==Role::Video&&!busy{
@@ -834,10 +852,40 @@ impl Workspace {
        }}
       }
      }
-     let x=x0+self.frame as f32*scale;painter.line_segment([egui::pos2(x,canvas.top()),egui::pos2(x,canvas.bottom())],Stroke::new(1.5,Color32::from_rgb(227,185,117)));
+     let x=x0+self.frame as f32*scale;painter.line_segment([egui::pos2(x,canvas.top()),egui::pos2(x,canvas.bottom())],Stroke::new(1.5,components::playhead()));
     });
    }
-  });
+
+  }}; }
+  if wide_layout {
+   egui::CentralPanel::default().show(ctx,|root|{
+    let (default_height,min_height,max_height)=shell::upper_heights(root.available_height());
+    egui::TopBottomPanel::top("v2-upper-row").resizable(true)
+      .default_height(default_height).height_range(min_height..=max_height)
+      .show_inside(root,|upper|{
+       shell::left_panel(ctx).show_inside(upper,|ui|library_body!(ui));
+       shell::right_panel(ctx).show_inside(upper,|ui|inspector_body!(ui));
+       egui::CentralPanel::default().show_inside(upper,|ui|{
+        let height=(ui.available_height()*0.64).clamp(72.,520.);
+        egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|{
+         let _=monitor_body!(ui,true,height);
+        });
+       });
+      });
+    egui::CentralPanel::default().show_inside(root,|ui|{
+     components::heading(ui,"Línea de tiempo");
+     let width=ui.available_width().max(80.);
+     timeline_body!(ui,width);
+    });
+   });
+  }else{
+   shell::left_panel(ctx).show(ctx,|ui|library_body!(ui));
+   shell::right_panel(ctx).show(ctx,|ui|inspector_body!(ui));
+   egui::CentralPanel::default().show(ctx,|ui|{
+    let width=monitor_body!(ui,false,0.);
+    timeline_body!(ui,width);
+   });
+  }
   if let Some(g)=self.graphic_gesture.as_mut(){
    let cancel=seek||ctx.input(|i|i.key_pressed(egui::Key::Escape))||self.view.as_ref().is_none_or(|v|v.status.revision!=g.revision)||self.frame!=g.frame||kinetic_pick.is_some()||action.is_some();
    let released=ctx.input(|i|i.pointer.button_released(egui::PointerButton::Primary));
@@ -944,6 +992,53 @@ impl Drop for Workspace{fn drop(&mut self){self.runner.cancel.store(true,Orderin
 #[cfg(test)]
 mod editorial_ui_tests {
     use super::*;
+    #[test]
+    fn wide_layout_dispatches_existing_cut_and_preserves_journal_authority() {
+        let folder=std::env::temp_dir().join(format!("edit-wide-{}-{}",std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&folder).unwrap();
+        let demo=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demo");
+        for name in ["red.mp4","blue.mp4","green.mp4","music.wav","production.studio.json"] {
+            std::fs::copy(demo.join(name),folder.join(name)).unwrap();
+        }
+        let journal=folder.join("journal");
+        let doc=folder.join("v2.json");
+        studio::migration::migrate(&folder.join("production.studio.json"),&doc).unwrap();
+        commands::init(&doc,&journal).unwrap();
+        let mut workspace=Workspace::new(String::new(),folder.join("cache"));
+        workspace.set_view(commands::view(&journal).unwrap());
+        workspace.frame=140;
+        let ctx=egui::Context::default();
+        let mut raw=egui::RawInput::default();
+        raw.screen_rect=Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(1440.,900.)));
+        let first=ctx.run(raw.clone(),|ctx|{workspace.update_layout(ctx,true);});
+        assert!(!first.shapes.is_empty());
+        assert_eq!(workspace.frame,140);
+        assert_eq!(commands::view(&journal).unwrap().status.revision,0);
+        let mut nav=raw.clone();
+        nav.events.push(egui::Event::Key{key:egui::Key::ArrowDown,physical_key:None,
+            pressed:true,repeat:false,modifiers:egui::Modifiers::NONE});
+        let _=ctx.run(nav,|ctx|{workspace.update_layout(ctx,true);});
+        assert_eq!(workspace.frame,150);
+        workspace.frame=140;
+        workspace.opened=Some(journal.clone());
+        workspace.panel.cut=1;
+        let modifiers=egui::Modifiers::CTRL|egui::Modifiers::SHIFT;
+        raw.modifiers=modifiers;
+        raw.events.push(egui::Event::Key{key:egui::Key::B,physical_key:None,
+            pressed:true,repeat:false,modifiers});
+        let _=ctx.run(raw,|ctx|{workspace.update_layout(ctx,true);});
+        let result=workspace.work.take().expect("one shortcut dispatched")
+            .recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        let Done::Edited(v)=result else{panic!("expected committed edit")};
+        assert_eq!(v.status.revision,1);
+        assert_eq!(commands::view(&journal).unwrap().status.revision,1);
+        assert!(v.document.sequence.tracks.iter().flat_map(|t|&t.items)
+            .any(|i|i.id=="v:all-0-140-0"&&i.timeline.start.ticks==140));
+        drop(workspace);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn shortcut_from_egui_to_journal() {
         let folder = std::env::temp_dir().join(format!("edit-egui-{}-{}",std::process::id(),
