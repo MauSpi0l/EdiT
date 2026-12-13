@@ -55,6 +55,7 @@ pub struct Workspace {
  seed:Option<(Seed,egui::TextureHandle)>,proposal:Option<Request>,region_size:u32,
  pair:Option<trim::Pair>,trim_edges:bool,tools:tools::Tools,solo_video:Option<String>,
  strength:u32,max_jump:u32,
+ media_path_input:String,
  source:String,v2:String,journal:String,output:String,deliver_pq:bool,pq:douno_linear_render::hdr_delivery::Settings,cache:PathBuf,
  stem:Option<String>,audio_output:String,audition_output:String,mix_path:String,audio_start:u64,audio_end:u64,mix:studio::sequence_audio::Mix,mix_report:Option<serde_json::Value>, advice:Option<(String,studio::audio_intelligence::Advice)>,voice_intent:bool,
  opened:Option<PathBuf>,view:Option<View>,selection:Option<String>,
@@ -65,7 +66,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{wide_layout:false,ui_samples:Default::default(),scopes:Default::default(),scope_epoch:0,hdr_scopes:Default::default(),inspector_tab:Default::default(),aux_selection:None,#[cfg(feature="native-audio")] scrub:None,#[cfg(feature="native-audio")] native_av:None,grade_draft:Default::default(),scene_draft:Default::default(),audio_edit:None,#[cfg(feature="native-audio")] live_meter:None,panel:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,indexed:None,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,organization:Default::default(),index:Default::default(),cuts:Default::default(),seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),solo_video:None,strength:100,max_jump:15,source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{wide_layout:false,ui_samples:Default::default(),scopes:Default::default(),scope_epoch:0,hdr_scopes:Default::default(),inspector_tab:Default::default(),aux_selection:None,#[cfg(feature="native-audio")] scrub:None,#[cfg(feature="native-audio")] native_av:None,grade_draft:Default::default(),scene_draft:Default::default(),audio_edit:None,#[cfg(feature="native-audio")] live_meter:None,panel:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,indexed:None,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,organization:Default::default(),index:Default::default(),cuts:Default::default(),seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),solo_video:None,strength:100,max_jump:15,media_path_input:String::new(),source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   deliver_pq:false,pq:Default::default(),output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),stem:None,audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mezcla.edit").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,full_resolution:false,monitor:preview::Session::new(),native_graphic:None,hdr_status:String::new(),texture:None,texture_rgb:vec![],texture_dims:[0,0],upload_scratch:vec![],waiting:false,shown:None,work:None,runner:Runner::default(),status:"Abre un journal existente o importa un proyecto V1 como una copia nueva.".into(),drag:None}
  }
@@ -541,8 +542,26 @@ impl Workspace {
      else if path.is_file()&&path.extension().is_some_and(|x|x.eq_ignore_ascii_case("json")){self.source=path.to_string_lossy().into_owned();self.journal=path.with_extension("journal").to_string_lossy().into_owned();}
      else{self.status="Archivo no compatible: selecciona un proyecto JSON o medios MP4, MOV, WAV, MP3, PNG o JPG.".into();}
     }
+    ui.separator();
+    components::heading(ui,"Medios");
+    ui.small("Arrastra archivos o pega una ruta completa.");
+    ui.text_edit_singleline(&mut self.media_path_input);
+    if ui.add_enabled(!busy&&!self.media_path_input.trim().is_empty(),egui::Button::new("Añadir archivo")).clicked(){
+     let path=PathBuf::from(self.media_path_input.trim().trim_matches('"'));
+     if !path.is_file()||!supported_media_path(&path){self.status="Elige un archivo multimedia existente y compatible.".into();}
+     else if stage_media(&mut self.panel.desk.queue,vec![path]){self.media_path_input.clear();self.status="Archivo añadido a medios pendientes.".into();}
+     else{self.status="Importa hasta 32 medios por lote.".into();}
+    }
     if !self.panel.desk.queue.is_empty(){
       ui.label(format!("{} medios pendientes",self.panel.desk.queue.len()));
+      let mut remove=None;
+      for (i,path) in self.panel.desk.queue.iter().enumerate(){
+       ui.horizontal(|ui|{
+        if ui.button("Quitar").clicked(){remove=Some(i);}
+        ui.label(path.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(path.to_string_lossy());
+       });
+      }
+      if let Some(i)=remove{self.panel.desk.queue.remove(i);if self.panel.desk.queue.is_empty(){self.panel.desk.ingest=false;}}
       if self.view.is_none(){ui.small("Abre un montaje o crea una copia antes de importar. Los archivos se conservan en espera.");}
       if ui.add_enabled(self.view.is_some(),egui::Button::new("Importar medios pendientes")).clicked(){
        if self.panel.desk.still==0{self.panel.desk.still=90;}
