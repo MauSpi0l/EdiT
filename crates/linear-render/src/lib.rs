@@ -3,6 +3,7 @@ pub mod compositor;
 pub mod layer_fx;
 pub mod dissolve;
 mod bridge;
+mod flow_bridge;
 pub mod scene_program;
 pub mod auto_color;
 pub mod creative_color;

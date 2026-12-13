@@ -161,7 +161,7 @@ pub(crate) fn plan(d: &Document) -> Result<Plan> {
     Ok(p)
 }
 pub fn exportable(s: Spec) -> bool {
-    s.kind != douno_linear_render::dissolve::Kind::Flow
+    s.valid()
 }
 impl Fades {
     pub fn gain(self, i: u64, n: u64) -> f32 {

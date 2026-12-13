@@ -10,6 +10,7 @@ pub(super) struct Workspace {
     b: Vec<Pixel>,
     mix: Vec<Pixel>,
     fields: Fields,
+    flow: crate::flow_bridge::MotionGrid,
 }
 impl Engine<'_> {
     pub(super) fn active_bridge(&self, f: u64) -> bool {
@@ -162,6 +163,12 @@ impl Engine<'_> {
             } else {
                 (f, f)
             };
+            if spec.kind == Kind::Flow && ws.flow.key != Some((*a, *b, *start)) {
+                layer(left, right.start_frame - 1, &mut ws.a)?;
+                layer(right, right.start_frame, &mut ws.b)?;
+                ws.flow
+                    .estimate((*a, *b, *start), &ws.a, &ws.b, w, h, cancel)?;
+            }
             layer(left, fa, &mut ws.a)?;
             layer(right, fb, &mut ws.b)?;
             if matches!(spec.kind, Kind::Slit | Kind::Echo)
@@ -223,6 +230,17 @@ impl Engine<'_> {
                 &mut ws.fields,
                 cancel,
             )?;
+            if spec.kind == Kind::Flow {
+                ws.flow.warp(
+                    &ws.a,
+                    &ws.b,
+                    w,
+                    h,
+                    spec.progress(index),
+                    &mut ws.mix,
+                    cancel,
+                )?;
+            }
             for (p, d) in ws.mix.iter().zip(&mut canvas.pixels) {
                 *d = p.over(*d, compositor::Blend::Normal);
             }
