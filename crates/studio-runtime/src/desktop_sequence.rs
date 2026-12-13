@@ -488,6 +488,7 @@ impl Workspace {
      ui.collapsing("Profundidad estéreo",|ui|depth=self.panel.depth_ui(ui,self.frame,v.document.sequence.frames.saturating_sub(1) as u64));
      ui.collapsing("Subtítulos",|ui|{captions=self.panel.captions(ui,v,self.frame,self.opened.as_deref());});
      if let Some(a)=self.panel.desk.media(ui,v,self.frame,self.selection.as_deref()){action=Some(a)}
+     if crate::desktop_ui::enabled(){let old=self.frame;if let Some(a)=self.tools.advanced(ui,v,&mut self.frame,self.selection.as_deref()){action=Some(a)}seek|=old!=self.frame;}
      if let Some(a)=self.panel.assemble(ui,v){action=Some(a)}
      let old_threshold=self.panel.threshold;
      self.panel.marks(ui,self.frame);
@@ -950,23 +951,24 @@ impl Workspace {
       if y+rh<clip.top()||y>clip.bottom(){continue}
       let bg=Rect::from_min_max(egui::pos2(canvas.left(),y),egui::pos2(canvas.right(),y+rh-2.));
       painter.rect_filled(bg,2.,Color32::from_gray(27));
-      painter.text(egui::pos2(canvas.left()+6.,y+16.),egui::Align2::LEFT_CENTER,&t.id,egui::FontId::proportional(12.),Color32::LIGHT_GRAY);
+      let track_locked=studio::editorial_tools::track_locked(&v.document,&t.id);
+      painter.text(egui::pos2(canvas.left()+6.,y+16.),egui::Align2::LEFT_CENTER,format!("{}{}",if track_locked{"🔒 "}else{""},t.id),egui::FontId::proportional(12.),Color32::LIGHT_GRAY);
       for i in &t.items{
        let a=i.timeline.start.ticks;let b=i.timeline.end_exclusive.ticks;
        let r=Rect::from_min_max(egui::pos2(x0+a as f32*scale,y+3.),egui::pos2((x0+b as f32*scale-1.).max(x0+a as f32*scale+1.),y+rh-5.));
        if !r.intersects(clip){continue}
-       let selected=self.aux_selection.as_ref().or(self.selection.as_ref())==Some(&i.id);
+       let selected=self.aux_selection.as_ref().or(self.selection.as_ref())==Some(&i.id)||self.tools.selected(&i.id);
        let col=if selected{crate::desktop_ui::accent()}else{match t.role{Role::Video=>Color32::from_rgb(90,101,144),Role::Graphics=>Color32::from_rgb(135,102,159),Role::Dialogue=>Color32::from_rgb(75,131,115),Role::Music=>Color32::from_rgb(89,115,96)}};
        let role_color=match t.role{Role::Video=>crate::desktop_ui::tokens::VIDEO,Role::Graphics=>crate::desktop_ui::tokens::GRAPHICS,Role::Dialogue=>crate::desktop_ui::tokens::DIALOGUE,Role::Music=>crate::desktop_ui::tokens::AMBIENCE};
        components::paint_clip(painter,r,selected,col,role_color);
        let text=||match &i.source{Source::Composition(id)=>seq.compositions.get(id).map(|c|c.text.clone()).unwrap_or_else(||i.id.clone()),Source::Media(id)|Source::Loop(id)=>seq.assets.get(id).and_then(|a|std::path::Path::new(&a.path).file_name()).map(|x|x.to_string_lossy().into_owned()).unwrap_or_else(||i.id.clone())};
        if r.width()>24.{painter.with_clip_rect(r.intersect(clip)).text(r.left_center()+Vec2::new(5.,0.),egui::Align2::LEFT_CENTER,format!("{}{}",if i.locked{"🔒 "}else{""},text()),egui::FontId::proportional(11.),Color32::WHITE);}
        if t.role==Role::Video&&!busy{
-        if self.trim_edges&&!i.locked{for x in [r.left()+1.,r.right()-1.]{painter.line_segment([egui::pos2(x,r.top()),egui::pos2(x,r.bottom())],Stroke::new(2.,IRIS));}}
+        if self.trim_edges&&!i.locked&&!track_locked{for x in [r.left()+1.,r.right()-1.]{painter.line_segment([egui::pos2(x,r.top()),egui::pos2(x,r.bottom())],Stroke::new(2.,IRIS));}}
         let res=ui.interact(r,ui.id().with(&i.id),egui::Sense::click_and_drag());
         crate::desktop_quality::describe_clip(&res,painter,||format!("{} · {} · cuadros {} a {}{}",t.id,text(),a,b,if i.locked{" · bloqueado"}else{""}));
         if res.clicked(){picked=Some(i.id.clone());self.frame=a as u64;seek=true;}
-        if res.drag_started_by(egui::PointerButton::Primary)&&!i.locked{
+        if res.drag_started_by(egui::PointerButton::Primary)&&!i.locked&&!track_locked{
          if let Some(origin)=ctx.input(|i|i.pointer.press_origin()){let edge=if !self.trim_edges{0}else if origin.x<r.center().x{-1}else{1};picked=Some(i.id.clone());self.drag=Some(Drag{edge,end:b,id:i.id.clone(),start:a,track:t.id.clone(),destination:t.id.clone(),candidate:if edge==1{b}else{a},origin_x:origin.x,valid:true});}
         }
        }else if crate::desktop_ui::enabled()&&!busy&&self.drag.is_none()&&self.graphic_gesture.is_none(){
@@ -1068,8 +1070,8 @@ impl Workspace {
    }
   }
   if self.drag.is_none(){self.pair=None;}
-  if let Some(id)=picked{self.select(id);}
-  if let Some(id)=aux_picked{kinetic_pick=self.select_aux(id);}
+  if let Some(id)=picked{self.tools.clear_selection();self.select(id);}
+  if let Some(id)=aux_picked{self.tools.clear_selection();kinetic_pick=self.select_aux(id);}
   if !busy{
    if std::mem::take(&mut self.panel.desk.ingest){
     if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){
