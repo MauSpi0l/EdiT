@@ -19,7 +19,7 @@ const IRIS:Color32=Color32::from_rgb(166,160,244);
 use studio::timeline_tracking::guided::{self,Seed};
 use studio::typography::kinetic as kt;
 use crate::{desktop_components as components, desktop_shell as shell};
-enum Done { #[cfg(feature="native-audio")] Scrub(studio::scrub::Prepared),Indexed(String,u64),Camera(String,String,douno_linear_render::layer_fx::Stabilizer), SyncReport(studio::organization::sync::Report), HdrScopes(crate::desktop_instruments::HdrReport), Batch(View,usize),Peaks(i64,Vec<f32>),Heard,Reflow(View,Vec<studio::studio_tools::Cue>), Review(studio::rhythm::Review), Depth((usize,usize,Vec<Option<f64>>)), Copies(studio::studio_tools::Layers), Comparison(String), Kinetic(String,kt::Style,Vec<kt::AxisInfo>), RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
+enum Done { Narrated(View),#[cfg(feature="native-audio")] Scrub(studio::scrub::Prepared),Indexed(String,u64),Camera(String,String,douno_linear_render::layer_fx::Stabilizer), SyncReport(studio::organization::sync::Report), HdrScopes(crate::desktop_instruments::HdrReport), Batch(View,usize),Peaks(i64,Vec<f32>),Heard,Reflow(View,Vec<studio::studio_tools::Cue>), Review(studio::rhythm::Review), Depth((usize,usize,Vec<Option<f64>>)), Copies(studio::studio_tools::Layers), Comparison(String), Kinetic(String,kt::Style,Vec<kt::AxisInfo>), RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
 #[derive(Clone,Copy)]
 enum MixAction { #[cfg(feature="native-audio")] Scrub,Measure, Listen(bool), Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
@@ -168,6 +168,7 @@ impl Workspace {
      Ok(Done::Follow(q))=>{self.proposal=Some(q);self.status="Trayectoria calculada. Confirma para aplicar.".into();}
      Ok(Done::Open(path,v))=>{self.panel=inspector::Panel{cut:self.panel.cut,..Default::default()};self.panel.load_preferences();self.tools=Default::default();self.organization=Default::default();self.stem=None;self.solo_video=None;self.audio_start=0;self.audio_end=v.document.sequence.frames.max(1) as u64;self.mix=Default::default();self.audio_output=path.with_extension("sequence.wav").to_string_lossy().into_owned();self.audition_output=path.with_extension("ab.wav").to_string_lossy().into_owned();self.mix_path=path.with_extension("mezcla.edit").to_string_lossy().into_owned();self.opened=Some(path);self.selection=None;self.aux_selection=None;self.audio_edit=None;self.scene_draft=Default::default();self.kinetic_edit=None;self.frame=0;self.set_view(v);self.status="Journal abierto".into();self.request(ctx);}
      Ok(Done::Reflow(v,c))=>{self.panel.desk.history.insert(v.status.document_sha256.clone(),(c,0));self.set_view(v);self.panel.page=0;self.status="Montaje y frases ajustados".into();self.request(ctx);}
+     Ok(Done::Narrated(v))=>{self.set_view(v);self.request(ctx);self.status="Voz disponible en la bandeja de medios".into();}
      Ok(Done::Batch(v,n))=>{self.panel.desk.queue.clear();self.set_view(v);self.request(ctx);self.status=format!("{n} medios nuevos · duplicados omitidos");}
      Ok(Done::Heard)=>{self.status="Escucha terminada".into();self.request(ctx);}
      Ok(Done::Peaks(a,p))=>{self.panel.desk.origin=a;self.panel.desk.peaks=p;self.panel.desk.reset_pauses();self.status="Revisa las pausas en Montaje por voz y ritmo".into();self.request(ctx);}
@@ -1141,6 +1142,12 @@ impl Workspace {
   if let Some(id)=aux_picked{self.tools.clear_selection();kinetic_pick=self.select_aux(id);}
   if !busy{
    if proxies{if let Some(j)=self.opened.clone(){self.task(ctx,move|r|{let (hash,bytes)=studio::sequence::build_indexed(&j,&r)?;Ok(Done::Indexed(hash,bytes))});}}
+   else if std::mem::take(&mut self.panel.desk.synthesize){
+     if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){
+       let rev=v.status.revision;let voice=self.panel.desk.narration.clone();
+       self.task(ctx,move|r|Ok(Done::Narrated(voice.generate(&j,rev,&r)?)));
+     }
+   }
    else if std::mem::take(&mut self.panel.desk.ingest){
     if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){
      let rev=v.status.revision;let files=self.panel.desk.queue.clone();let still=self.panel.desk.still;

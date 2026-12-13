@@ -9,6 +9,8 @@ use studio::{
 #[derive(Default)]
 pub(super) struct Desk {
     pub queue: Vec<PathBuf>,
+    pub narration:studio::voice::Narration,
+    pub synthesize:bool,
     usage_key:String,
     usage:Vec<(String,studio::usage::Usage)>,
     unused_only:bool,
@@ -54,6 +56,17 @@ impl Desk {
         ui.collapsing(
             format!("Bandeja de medios · {} por importar", self.queue.len()),
             |ui| {
+                ui.collapsing("Narración local",|ui|{
+                   use studio::voice::Voice;
+                   ui.text_edit_multiline(&mut self.narration.text);
+                   ui.horizontal_wrapped(|ui|{
+                   if cfg!(windows){ui.selectable_value(&mut self.narration.voice,Voice::Windows,"Voz del sistema");}
+                   for (voice,name) in [(Voice::Slt,"SLT"),(Voice::Kal,"Kal"),(Voice::Awb,"AWB")]{ui.selectable_value(&mut self.narration.voice,voice,name);}
+                   });
+                   ui.small("SLT, Kal y AWB requieren FFmpeg con Flite y leen en inglés. Se conservan el texto y la voz junto al audio.");
+                   ui.add(egui::Slider::new(&mut self.narration.speed,85..=115).text("Velocidad %"));
+                   if ui.add_enabled(!self.narration.text.trim().is_empty(),egui::Button::new("Generar e importar voz")).clicked(){self.synthesize=true;}
+                });
                 ui.small("Arrastra video, audio o fotos al montaje. Conserva los originales.");
                 ui.collapsing("Uso de originales en el proyecto",|ui|{
                     if self.usage_key!=v.status.document_sha256 {
@@ -121,6 +134,7 @@ impl Desk {
                     let kind = match m.kind {
                         Kind::Video => "Video",
                         Kind::Image => "Foto",
+                        Kind::Audio if std::path::Path::new(&m.source_path).parent().and_then(|p|p.file_name()).is_some_and(|s|s=="generated-voice") => "Voz generada",
                         Kind::Audio => "Audio",
                     };
                     if ui

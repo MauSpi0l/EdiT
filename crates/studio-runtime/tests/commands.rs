@@ -1202,3 +1202,17 @@ fn adv62_temporal_history_replay(){
  let frame=|name:&str|{let path=f.0.join(name);sequence::proof(&j,25,96,&path,&Runner::default()).unwrap();fs::read(path).unwrap()};
  assert_eq!(frame("cold.ppm"),frame("repeat.ppm"));
 }
+
+#[test]
+#[ignore="requires FFmpeg with Flite"]
+fn adv75_generated_voice_reimport(){
+ use douno_studio::{voice::*,media_ingestion,Runner};
+ let f=Fixture::new_mode(true);let j=f.journal();
+ let n=Narration{text:"Editorial voice test. One two three.".into(),voice:Voice::Slt,speed:105};
+ let v=n.generate(&j,0,&Runner::default()).unwrap();let records=media_ingestion::list(&v.document).unwrap();
+ let m=records.values().find(|m|m.source_path.contains("generated-voice")).unwrap();
+ let receipt:serde_json::Value=serde_json::from_slice(&fs::read(PathBuf::from(&m.source_path).with_extension("json")).unwrap()).unwrap();
+ assert_eq!(receipt["sha256"],m.source_sha256);assert_eq!(receipt["preset"]["text"],n.text);
+ assert_eq!(receipt["cloned"],false);assert!(m.frames>0);
+ assert_eq!(n.generate(&j,1,&Runner::default()).unwrap().status.revision,1);
+}
