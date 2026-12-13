@@ -53,6 +53,7 @@ mod hdr_async;
 mod av_scheduler;
 pub mod luma_proxy;
 #[cfg(feature="native-audio")] pub mod playback;
+#[cfg(feature="native-audio")] pub mod scrub;
 #[cfg(feature="native-audio")] pub mod native_av;
 #[cfg(feature="native-audio")] pub mod audio_meter;
 pub mod typography;
