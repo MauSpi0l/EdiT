@@ -9,7 +9,7 @@ use std::{fs::File, io::Read, path::Path, time::Instant};
 use douno_core::Result;
 use sha2::{Digest, Sha256};
 
-pub const MAX_CAPACITY: usize = 16_384;
+pub const MAX_CAPACITY: usize = 32_768;
 const CHUNK: usize = 4096;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 #[repr(align(64))]
@@ -26,7 +26,7 @@ pub struct Consumer { shared: Arc<Shared>, pos: usize }
 
 pub fn channel(capacity: usize) -> Result<(Producer, Consumer)> {
     if !(2..=MAX_CAPACITY).contains(&capacity) || !capacity.is_power_of_two() {
-        return Err("SPSC capacity must be a power of two from 2 to 16384".into());
+        return Err("SPSC capacity must be a power of two from 2 to 32768".into());
     }
     let shared = Arc::new(Shared {
         slots: (0..capacity).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice(),
@@ -41,6 +41,10 @@ fn pack(frame: [f32; 2]) -> u64 { frame[0].to_bits() as u64 | ((frame[1].to_bits
 fn unpack(bits: u64) -> [f32; 2] { [f32::from_bits(bits as u32), f32::from_bits((bits >> 32) as u32)] }
 
 impl Producer {
+    /// Conservative snapshot. A concurrent consumer can only increase free space.
+    pub fn queued(&self) -> usize {
+        self.pos.wrapping_sub(self.shared.read.0.load(Ordering::Acquire)).min(self.shared.slots.len())
+    }
     pub fn peer_closed(&self) -> bool { self.shared.consumer_closed.load(Ordering::Acquire) }
     /// Returns accepted prefix. Full queue applies backpressure without overwriting.
     /// Peer closure is advisory: an in-flight write may finish during closure.
