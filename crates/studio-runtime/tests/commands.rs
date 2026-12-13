@@ -859,3 +859,204 @@ fn e40_assembly_matches_manual_otio_and_linked_samples() {
     let v=commands::view(&f.journal()).unwrap();
     assert_eq!(editorial_trials::compare(&v,&reference,&new).unwrap()["match"],true);
 }
+
+#[test]
+#[ignore = "requires real media fixtures and FFmpeg; executed by editorial CI"]
+fn q083_resident_ce2_warm_cold_parity(){
+ use douno_studio::preview::{Session,Mode,Frame};
+ use std::time::{Duration,Instant};
+ fn ready(s:&Session)->Frame{let deadline=Instant::now()+Duration::from_secs(90);loop{if let Some(r)=s.take(){return r.unwrap()}assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}}
+ let f=Fixture::new_mode(true);let rev=f.status();let warm=Session::new();
+ warm.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);let base=ready(&warm);let mut changed=false;
+ for ev in [0.25f32,0.75,-0.25,0.]{
+  let program=douno_linear_render::scene_program::SceneProgram{primaries:douno_color::authority::scene::primary::PrimaryStack{controls:vec![douno_color::authority::scene::primary::Control{influence:douno_color::authority::scene::primary::Influence::All,strength:1.,operations:vec![douno_color::authority::scene::primary::Primary::Exposure{ev}]}]},..Default::default()};
+  let edit=Edit::SetSceneProgram{program:Some(serde_json::to_value(program).unwrap())};
+  warm.request_scene_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,edit.clone(),Mode::Fast,false).unwrap();let w=ready(&warm);
+  let cold=Session::new();cold.request_scene_draft(f.journal(),rev.revision,rev.document_sha256.clone(),30,edit,Mode::Fast,false).unwrap();let c=ready(&cold);
+  assert_eq!(w.rgb,c.rgb,"warm/cold CE2 EV {ev}");assert_eq!(w.decoder_opens,base.decoder_opens,"resident color edit must not reopen decoder");changed|=w.rgb!=base.rgb;
+  println!("Q083_CE2 {}",serde_json::json!({"ev":ev,"warm_ms":w.queue_to_ready_ms,"cold_ms":c.queue_to_ready_ms,"decoder_opens":w.decoder_opens,"warm_peak_bytes":w.estimated_engine_peak_bytes,"cold_peak_bytes":c.estimated_engine_peak_bytes}));
+ }
+ assert!(changed);assert_eq!(f.status().document_sha256,rev.document_sha256);
+ warm.request_sequence_pick(f.journal(),rev.revision,rev.document_sha256.clone(),30,Mode::Fast);assert_eq!(ready(&warm).rgb,base.rgb,"discard must restore original");
+}
+
+#[test]
+fn editorial_tools_replace_and_ripple_start_preserve_geometry_and_replay(){
+ use douno_core::project_v2::Source;
+ use douno_studio::editorial_tools::{replacement,Alignment,handles};
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;
+ let initial=get();let Source::Media(asset)=item(&initial,RED).source else{panic!("source")};
+ f.request(0,"setup",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::InsertMedia{id:"replace-me".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:None,start_frame:345,frames:10,source_start:3200}]}).unwrap();
+ let base=get();let original=item(&base,"replace-me");let h=handles(&base,"replace-me").unwrap();assert_eq!(h.backward_ticks,3200);assert_eq!(h.duration_frames,10);
+ assert!(replacement(&base,"replace-me",&asset,0,350,Alignment::Reference).is_err());
+ let plan=replacement(&base,"replace-me",&asset,16000,350,Alignment::Reference).unwrap();
+ assert_eq!(get(),base);
+ f.request(1,"replace-reference",plan).unwrap();let replaced=get();let next=item(&replaced,"replace-me");
+ assert_eq!(next.timeline,original.timeline);assert_eq!(next.source_range.start.ticks,8000);assert_eq!(replaced.sequence.frames,base.sequence.frames);
+ f.request(2,"undo-replace",Action::Undo).unwrap();assert_eq!(get(),base);
+ f.request(3,"redo-replace",Action::Redo).unwrap();assert_eq!(get(),replaced);
+ // Original fixture has a video crossing frame 355: use a tail outside it.
+ // Ripple must reject such a crossing atomically.
+ assert!(edit_op(&f,4,"ripple-crossing",Edit::RippleStartVideo{id:"replace-me".into(),delta_frames:2}).is_err());
+ assert_eq!(get(),replaced);
+}
+#[test]
+fn editorial_tools_placement_and_targeted_cut(){
+ use douno_core::project_v2::Source;
+ use douno_studio::{editorial::cut_targeted,editorial_tools::{placement,Policy,Resolved}};
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;
+ let Source::Media(asset)=item(&get(),RED).source else{panic!("source")};
+ f.request(0,"setup-target",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::InsertMedia{id:"overlay".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:None,start_frame:125,frames:25,source_start:0}]}).unwrap();
+ let base=get();let range=Resolved{source_in:0,source_out:8000,timeline_in:140,timeline_out:145};
+ assert!(placement(&base,"put".into(),asset.clone(),"V2".into(),None,vec![],Policy::Reject,range).is_err());assert_eq!(get(),base);
+ let plan=placement(&base,"put".into(),asset,"V2".into(),None,vec![],Policy::Overwrite,range).unwrap();f.request(1,"overwrite",plan).unwrap();
+ assert_eq!(get().sequence.frames,base.sequence.frames);
+ f.request(2,"undo-overwrite",Action::Undo).unwrap();assert_eq!(get(),base);
+ let targets=std::collections::BTreeSet::from(["V2".to_owned()]);let cuts=cut_targeted(&base,140,3,Some(&targets));assert_eq!(cuts.len(),1);
+ f.request(3,"target-cut",Action::Edit{ops:cuts}).unwrap();assert_eq!(item(&get(),BLUE),item(&base,BLUE));
+}
+#[test]
+fn editorial_tools_ripple_start_at_tail_preserves_source_out(){
+ use douno_core::project_v2::Source;
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;
+ let before=get();let Source::Media(asset)=item(&before,RED).source else{panic!()};
+ f.request(0,"tail-setup",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::InsertMedia{id:"tail-edit".into(),asset,video_track:"V2".into(),dialogue_track:None,start_frame:360,frames:10,source_start:3200}]}).unwrap();
+ let base=get();let old=item(&base,"tail-edit");
+ edit_op(&f,1,"ripple-start",Edit::RippleStartVideo{id:"tail-edit".into(),delta_frames:2}).unwrap();
+ let after=get();let n=item(&after,"tail-edit");assert_eq!(n.timeline.start.ticks,360);assert_eq!(n.timeline.end_exclusive.ticks,368);assert_eq!(n.source_range.end_exclusive.ticks,old.source_range.end_exclusive.ticks);assert_eq!(n.source_range.start.ticks,6400);assert_eq!(after.sequence.frames,368);
+ f.request(2,"undo-tail",Action::Undo).unwrap();assert_eq!(get(),base);
+}
+
+#[test]
+fn editorial_tools_insert_sync_independent_dialogue(){
+ use douno_core::project_v2::{Role,Source,Track};
+ use douno_studio::editorial_tools::{placement,Policy,Resolved};
+ let f=Fixture::new();let mut doc=commands::view(&f.journal()).unwrap().document;
+ let Source::Media(asset)=item(&doc,RED).source else{panic!()};
+ let mut independent=doc.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).find(|i|i.timeline.start.ticks==0).unwrap().clone();
+ independent.id="independent".into();independent.linked_group=None;independent.locked=false;independent.effects.clear();
+ independent.timeline.start.ticks=150;independent.timeline.end_exclusive.ticks=160;independent.source_range.end_exclusive.ticks=independent.source_range.start.ticks+16000;
+ doc.sequence.tracks.push(Track{id:"A-independent".into(),role:Role::Dialogue,items:vec![independent.clone()]});doc.sequence.tracks.push(Track{id:"V2".into(),role:Role::Video,items:vec![]});doc.sequence.validate().unwrap();
+ let plan=placement(&doc,"sync-put".into(),asset.clone(),"V2".into(),None,vec!["A-independent".into()],Policy::Insert,Resolved{source_in:0,source_out:8000,timeline_in:140,timeline_out:145}).unwrap();
+ let Action::Edit{ops}=plan else{panic!()};let next=commands::apply(&doc,&ops).unwrap();let a=item(&next,"independent");assert_eq!(a.timeline.start.ticks,155);assert_eq!(a.source_range,independent.source_range);
+ assert!(placement(&doc,"cross-put".into(),asset,"V2".into(),None,vec!["A-independent".into()],Policy::Insert,Resolved{source_in:0,source_out:8000,timeline_in:155,timeline_out:160}).is_err());
+}
+
+#[test]
+fn editorial_advanced_lock_blocks_empty_destination_and_linked_group(){
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;
+ edit_op(&f,0,"add-v2",Edit::AddVideoTrack{id:"V2".into()}).unwrap();
+ edit_op(&f,1,"lock-v2",Edit::SetTrackLocked{track:"V2".into(),locked:true}).unwrap();let locked=get();
+ assert!(douno_studio::editorial_tools::track_locked(&locked,"V2"));
+ assert!(edit_op(&f,2,"move-locked",Edit::MoveVideo{id:RED.into(),track:"V2".into(),start_frame:0}).is_err());assert_eq!(get(),locked);
+ f.request(2,"undo-lock",Action::Undo).unwrap();assert!(!douno_studio::editorial_tools::track_locked(&get(),"V2"));
+ f.request(3,"redo-lock",Action::Redo).unwrap();assert_eq!(get(),locked);
+ let v=item(&locked,RED);let group=v.linked_group.unwrap();let track=locked.sequence.tracks.iter().find(|t|t.role==douno_core::project_v2::Role::Dialogue&&t.items.iter().any(|i|i.linked_group.as_ref()==Some(&group))).unwrap().id.clone();
+ edit_op(&f,4,"lock-audio",Edit::SetTrackLocked{track,locked:true}).unwrap();let before=get();
+ assert!(edit_op(&f,5,"cut-locked-audio",Edit::SplitVideo{id:RED.into(),at_frame:140,new_id:"blocked".into()}).is_err());assert_eq!(get(),before);
+}
+#[test]
+fn editorial_advanced_slide_gap_and_numeric_clamp(){
+ use douno_core::project_v2::Source;
+ use douno_studio::editorial_tools::{numeric_plan,TrimKind,NumericMode,delta_limits};
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;
+ let Source::Media(asset)=item(&get(),RED).source else{panic!()};
+ f.request(0,"setup-gap",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::InsertMedia{id:"slide-gap".into(),asset,video_track:"V2".into(),dialogue_track:None,start_frame:125,frames:25,source_start:0}]}).unwrap();
+ let before=get();let limits=delta_limits(&before,"slide-gap",TrimKind::Slide).unwrap();assert_eq!((limits.min,limits.max),(-125,210));
+ let (wanted,applied,plan)=numeric_plan(&before,"slide-gap",TrimKind::Slide,"-999",NumericMode::Delta).unwrap();assert_eq!((wanted,applied),(-999,-125));
+ f.request(1,"slide",plan).unwrap();let after=get();assert_eq!(item(&after,"slide-gap").timeline.start.ticks,0);assert_eq!(item(&after,"slide-gap").source_range,item(&before,"slide-gap").source_range);assert_eq!(after.sequence.frames,before.sequence.frames);
+ f.request(2,"undo-slide",Action::Undo).unwrap();assert_eq!(get(),before);
+}
+#[test]
+fn editorial_advanced_scoped_ripple_and_track_select(){
+ use douno_core::project_v2::Source;use douno_studio::editorial_tools::{track_select,edit_points,EdgeKind};
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;
+ let Source::Media(asset)=item(&get(),RED).source else{panic!()};
+ f.request(0,"setup-scope",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::InsertMedia{id:"scope".into(),asset,video_track:"V2".into(),dialogue_track:None,start_frame:125,frames:25,source_start:0}]}).unwrap();
+ let before=get();assert!(track_select(&before,Some("V2"),140,true).contains("scope"));assert!(track_select(&before,Some("V2"),140,false).contains("scope"));assert!(!track_select(&before,Some("V2"),150,true).contains("scope"));
+ assert!(edit_points(&before,Some("V1")).iter().any(|p|p.frame==150&&p.kind==EdgeKind::Both));
+ edit_op(&f,1,"ripple-scope",Edit::RippleRange{prefix:"scope-r".into(),start:130,end:140,tracks:vec!["V2".into()]}).unwrap();
+ let after=get();assert_eq!(item(&after,"scope").timeline.end_exclusive.ticks,130);let right=item(&after,"scope-r:v:1");assert_eq!(right.timeline.start.ticks,130);assert_eq!(right.source_range.start.ticks,15*1600);assert_eq!(item(&after,RED),item(&before,RED));assert_eq!(after.sequence.frames,before.sequence.frames);
+ f.request(2,"undo-ripple-scope",Action::Undo).unwrap();assert_eq!(get(),before);
+ edit_op(&f,3,"compact",Edit::CompactTrack{track:"V2".into()}).unwrap();assert_eq!(item(&get(),"scope").timeline.start.ticks,0);
+}
+#[test]
+fn editorial_advanced_gap_union_and_move_policy(){
+ use douno_core::project_v2::Source;use douno_studio::editorial_tools::{common_gaps,Policy};
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;
+ let Source::Media(asset)=item(&get(),RED).source else{panic!()};
+ f.request(0,"setup-move",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::AddVideoTrack{id:"V3".into()},Edit::InsertMedia{id:"source".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:None,start_frame:365,frames:10,source_start:0},Edit::InsertMedia{id:"target".into(),asset,video_track:"V3".into(),dialogue_track:None,start_frame:120,frames:30,source_start:0}]}).unwrap();
+ let before=get();assert!(common_gaps(&before,false).is_empty());assert_eq!(common_gaps(&before,true),vec![[360,365]]);
+ let op=|policy|Edit::MoveVideoPolicy{id:"source".into(),track:"V3".into(),start_frame:130,policy,sync:vec![],prefix:"mv".into()};
+ assert!(edit_op(&f,1,"reject",op(Policy::Reject)).is_err());assert_eq!(get(),before);
+ edit_op(&f,1,"overwrite",op(Policy::Overwrite)).unwrap();let after=get();assert_eq!(item(&after,"source").timeline.start.ticks,130);assert_eq!(item(&after,"source").source_range,item(&before,"source").source_range);assert_eq!(after.sequence.frames,before.sequence.frames);
+ f.request(2,"undo-move",Action::Undo).unwrap();assert_eq!(get(),before);
+}
+#[test]
+#[ignore="real media fixture; editorial CI"]
+fn editorial_advanced_video_solo_restores_full_monitor(){
+ use douno_core::project_v2::Source;use douno_studio::preview::{Session,Mode,Frame};
+ fn ready(s:&Session)->Frame{let end=std::time::Instant::now()+std::time::Duration::from_secs(90);loop{if let Some(f)=s.take(){return f.unwrap()}assert!(std::time::Instant::now()<end);std::thread::sleep(std::time::Duration::from_millis(5));}}
+ let f=Fixture::new_mode(true);let v=commands::view(&f.journal()).unwrap();let Source::Media(asset)=item(&v.document,BLUE).source else{panic!()};
+ f.request(0,"setup-solo",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::InsertMedia{id:"overlay-solo".into(),asset,video_track:"V2".into(),dialogue_track:None,start_frame:125,frames:25,source_start:0}]}).unwrap();
+ let stamp=f.status();let s=Session::new();s.request_sequence_pick(f.journal(),stamp.revision,stamp.document_sha256.clone(),30,Mode::Fast);let full=ready(&s);
+ s.request_video_solo(f.journal(),stamp.revision,stamp.document_sha256.clone(),30,"V2".into());let solo=ready(&s);assert_ne!(solo.rgb,full.rgb);
+ s.request_sequence_pick(f.journal(),stamp.revision,stamp.document_sha256.clone(),30,Mode::Fast);assert_eq!(ready(&s).rgb,full.rgb);assert_eq!(f.status().document_sha256,stamp.document_sha256);
+}
+
+#[test]
+fn organization_duplicate_activate_and_undo(){
+ let f=Fixture::new();let before=commands::view(&f.journal()).unwrap().document;
+ edit_op(&f,0,"duplicate",Edit::DuplicateSequence{id:"VersionB".into()}).unwrap();
+ let stored=commands::view(&f.journal()).unwrap().document;assert_eq!(stored.sequence,before.sequence);assert_eq!(stored.effects,before.effects);
+ assert_eq!(douno_studio::organization::sequence_names(&stored).unwrap().len(),2);
+ edit_op(&f,1,"activate",Edit::ActivateSequence{id:"VersionB".into()}).unwrap();
+ let active=commands::view(&f.journal()).unwrap().document;assert_eq!(active.sequence.id,"VersionB");assert_eq!(active.sequence.assets,before.sequence.assets);assert_eq!(active.sequence.frames,before.sequence.frames);
+ for(a,b)in before.sequence.tracks.iter().zip(&active.sequence.tracks){assert_eq!(a.role,b.role);assert_ne!(a.id,b.id);for(x,y)in a.items.iter().zip(&b.items){assert_ne!(x.id,y.id);assert_eq!(x.timeline,y.timeline);assert_eq!(x.source_range,y.source_range);}}
+ active.sequence.validate().unwrap();f.request(2,"undo-active",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,stored);
+ f.request(3,"redo-active",Action::Redo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,active);
+ edit_op(&f,4,"open-original",Edit::ActivateSequence{id:before.sequence.id.clone()}).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document.sequence,before.sequence);
+}
+#[test]
+fn organization_subclip_flattening(){
+ use douno_core::project_v2::Source;use douno_studio::organization::{subclips,resolve_subclip};
+ let f=Fixture::new();let d=commands::view(&f.journal()).unwrap().document;let Source::Media(asset)=item(&d,RED).source else{panic!()};
+ edit_op(&f,0,"subclip",Edit::CreateSubclip{id:"sub1".into(),asset:asset.clone(),name:"Take".into(),source_in:1600,source_out:17600}).unwrap();
+ edit_op(&f,1,"sub-of-sub",Edit::CreateSubclip{id:"sub2".into(),asset:"sub1".into(),name:"Detail".into(),source_in:1600,source_out:8000}).unwrap();
+ let next=commands::view(&f.journal()).unwrap().document;let s=subclips(&next).unwrap();assert_eq!(s["sub2"].asset,asset);assert_eq!((s["sub2"].source_in,s["sub2"].source_out),(3200,9600));
+ assert_eq!(resolve_subclip(&next,"sub2",0,6400).unwrap(),(asset,3200,9600));assert!(resolve_subclip(&next,"sub2",0,6401).is_err());assert_eq!(next.sequence,d.sequence);
+ edit_op(&f,2,"remove-parent-sub",Edit::RemoveSubclip{id:"sub1".into()}).unwrap();assert!(subclips(&commands::view(&f.journal()).unwrap().document).unwrap().contains_key("sub2"));
+}
+#[test]
+fn organization_connection_follow_split_detach(){
+ use douno_core::project_v2::Source;use douno_studio::organization::{connections,storyline,StoryItem};
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;let Source::Media(asset)=item(&get(),RED).source else{panic!()};
+ f.request(0,"setup-connected",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::AddVideoTrack{id:"V3".into()},Edit::InsertMedia{id:"parent".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:None,start_frame:20,frames:30,source_start:0},Edit::InsertMedia{id:"child".into(),asset,video_track:"V3".into(),dialogue_track:None,start_frame:25,frames:10,source_start:0}]}).unwrap();
+ edit_op(&f,1,"attach",Edit::SetConnection{child:"child".into(),parent:Some("parent".into()),offset:5}).unwrap();
+ let before=get();assert!(edit_op(&f,2,"child-move",Edit::MoveVideo{id:"child".into(),track:"V3".into(),start_frame:40}).is_err());assert_eq!(get(),before);
+ edit_op(&f,2,"parent-move",Edit::MoveVideo{id:"parent".into(),track:"V2".into(),start_frame:70}).unwrap();assert_eq!(item(&get(),"child").timeline.start.ticks,75);
+ edit_op(&f,3,"split-parent",Edit::SplitVideo{id:"parent".into(),at_frame:73,new_id:"parent-right".into()}).unwrap();assert_eq!(connections(&get()).unwrap()["child"].parent,"parent-right");assert_eq!(connections(&get()).unwrap()["child"].offset,2);
+ edit_op(&f,4,"primary",Edit::SetPrimaryStoryline{track:Some("V2".into())}).unwrap();assert!(matches!(storyline(&get(),"V2").unwrap().first(),Some(StoryItem::Gap{frames:70})));
+ assert!(edit_op(&f,5,"delete-parent",Edit::RemoveMedia{id:"parent-right".into()}).is_err());
+ edit_op(&f,5,"detach",Edit::SetConnection{child:"child".into(),parent:None,offset:0}).unwrap();edit_op(&f,6,"delete-parent-detached",Edit::RemoveMedia{id:"parent-right".into()}).unwrap();assert_eq!(item(&get(),"child").timeline.start.ticks,75);
+}
+#[test]
+fn organization_camera_events_and_permutation(){
+ use douno_core::project_v2::Source;use douno_studio::organization::{CameraCut,shuffle_order};
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;
+ let Source::Media(a)=item(&get(),RED).source else{panic!()};let Source::Media(b)=item(&get(),BLUE).source else{panic!()};
+ f.request(0,"camera-setup",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"CamA".into()},Edit::AddVideoTrack{id:"CamB".into()},Edit::InsertMedia{id:"cam-a".into(),asset:a.clone(),video_track:"CamA".into(),dialogue_track:None,start_frame:0,frames:30,source_start:0},Edit::InsertMedia{id:"cam-b".into(),asset:b.clone(),video_track:"CamB".into(),dialogue_track:None,start_frame:0,frames:30,source_start:0}]}).unwrap();
+ let base=get();edit_op(&f,1,"camera-cuts",Edit::CameraCuts{prefix:"take".into(),start:0,end:30,angles:vec!["CamA".into(),"CamB".into()],cuts:vec![CameraCut{frame:0,angle:0},CameraCut{frame:10,angle:1}]}).unwrap();let next=get();assert_eq!(item(&next,"angle-take-1").source,Source::Media(b));assert_eq!(item(&next,"angle-take-1").source_range.start.ticks,16000);
+ assert_eq!(next.sequence.tracks.iter().filter(|t|t.role!=douno_core::project_v2::Role::Video).collect::<Vec<_>>(),base.sequence.tracks.iter().filter(|t|t.role!=douno_core::project_v2::Role::Video).collect::<Vec<_>>());
+ edit_op(&f,2,"change-camera",Edit::ChangeCamera{id:"angle-take-1".into(),angle:"CamA".into()}).unwrap();assert_eq!(item(&get(),"angle-take-1").source,Source::Media(a));assert_eq!(item(&get(),"angle-take-1").timeline,item(&next,"angle-take-1").timeline);
+ let ids=vec!["angle-take-0".into(),"angle-take-1".into()];let before=get();let order=shuffle_order(&before,"Programa",&ids,7,true).unwrap();assert_eq!(order,shuffle_order(&before,"Programa",&ids,7,true).unwrap());
+ edit_op(&f,3,"permute",Edit::PermuteVideo{track:"Programa".into(),ids,order}).unwrap();assert_eq!(item(&get(),"angle-take-1").timeline.start.ticks,0);assert_eq!(get().sequence.frames,before.sequence.frames);
+}
+#[test]
+fn organization_position_overwrite_and_stacking(){
+ use douno_core::project_v2::Source;
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;let Source::Media(asset)=item(&get(),RED).source else{panic!()};
+ f.request(0,"position-setup",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::InsertMedia{id:"pos-a".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:None,start_frame:10,frames:10,source_start:0},Edit::InsertMedia{id:"pos-b".into(),asset,video_track:"V2".into(),dialogue_track:None,start_frame:30,frames:20,source_start:0}]}).unwrap();
+ edit_op(&f,1,"position",Edit::PositionVideo{id:"pos-a".into(),track:"V2".into(),start_frame:35,prefix:"pos".into()}).unwrap();let d=get();assert_eq!(item(&d,"pos-a").timeline.start.ticks,35);assert_eq!(item(&d,"pos-b").timeline.end_exclusive.ticks,35);
+ edit_op(&f,2,"stack",Edit::StackVideo{id:"pos-a".into(),new_track:"Upper".into()}).unwrap();let n=get();assert_eq!(item(&n,"pos-a").timeline,item(&d,"pos-a").timeline);assert!(n.sequence.tracks.iter().find(|t|t.id=="Upper").unwrap().items.iter().any(|i|i.id=="pos-a"));
+}

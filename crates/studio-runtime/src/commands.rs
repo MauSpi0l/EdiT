@@ -7,6 +7,8 @@ use std::{collections::HashSet, fs, io::Write, path::{Path, PathBuf}};
 
 mod splice;
 mod assembly;
+mod ranges;
+mod structure;
 pub use splice::Splice;
 const MAX_EVENTS: usize = 256;
 const MAX_OPS: usize = 64;
@@ -59,6 +61,23 @@ pub enum Edit {
     RollVideo { left: String, right: String, delta_frames: i64 },
     SlideVideo { id: String, delta_frames: i64 },
     RippleVideo { id: String, delta_frames: i64 },
+    RippleStartVideo { id: String, delta_frames: i64 },
+    ReplaceVideo { id:String, asset:String, source_start:i64 },
+    SetTrackLocked { track:String, locked:bool },
+    RippleRange { prefix:String, start:i64, end:i64, tracks:Vec<String> },
+    CompactTrack { track:String },
+    CreateSubclip { id:String, asset:String, name:String, source_in:i64, source_out:i64 },
+    RemoveSubclip { id:String },
+    DuplicateSequence { id:String },
+    ActivateSequence { id:String },
+    PermuteVideo { track:String, ids:Vec<String>, order:Vec<String> },
+    StackVideo { id:String, new_track:String },
+    CameraCuts { prefix:String, start:i64, end:i64, angles:Vec<String>, cuts:Vec<super::organization::CameraCut> },
+    ChangeCamera { id:String, angle:String },
+    SetPrimaryStoryline { track:Option<String> },
+    PositionVideo { id:String, track:String, start_frame:i64, prefix:String },
+    SetConnection { child:String, parent:Option<String>, offset:i64 },
+    MoveVideoPolicy { id:String, track:String, start_frame:i64, policy:super::editorial_tools::Policy, sync:Vec<String>, prefix:String },
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -123,15 +142,19 @@ fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
 /// Apply on an isolated copy. Validate only the final geometry, so a batch may swap positions.
 pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::Document> {
     if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
-    if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetRotoMask{..}|Edit::SetRasterMask{..}|Edit::SetContourMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
-    if ops.len()!=1 && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
+    if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetTrackLocked{..}|Edit::SetRotoMask{..}|Edit::SetRasterMask{..}|Edit::SetContourMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
+    if ops.len()!=1 && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..}|Edit::RippleRange{..}|Edit::CompactTrack{..}|Edit::MoveVideoPolicy{..}|Edit::ActivateSequence{..}|Edit::DuplicateSequence{..}|Edit::PermuteVideo{..}|Edit::StackVideo{..}|Edit::CameraCuts{..}|Edit::ChangeCamera{..}|Edit::SetPrimaryStoryline{..}|Edit::SetConnection{..}|Edit::PositionVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.sequence.validate()?;
     let mut d = document.clone();
     for op in ops {mutate(&mut d,op)?;}
+    let switching=matches!(ops,[Edit::ActivateSequence{..}]);
+    if !switching{structure::reconcile_connections(document,&mut d,ops)?;}
     for t in &mut d.sequence.tracks { t.items.sort_by_key(|i| i.timeline.start.ticks); }
     // Reject any move that changes exact source-sample duration at fractional rates.
     // A future resampling/retime command must handle that explicitly.
     d.sequence.validate()?;
+    if !switching{ranges::validate_locks(document,&d)?;}
+    super::organization::validate_active(&d)?;
     super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
     for fx in d.effects.values().filter(|e|e.domain=="title_style_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;let Edit::SetTitleStyle{id,style}=op else{return Err(err("Invalid title style"))};title_style_binding(&d,&id,&style)?;}
     for fx in d.effects.values().filter(|e|e.domain=="graphic_matte_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;graphic_matte_binding(&d,&op)?;}
@@ -161,6 +184,21 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::SetSequenceRate{num,den,floor_boundaries}=>{if super::timeline_color::scene(d)?.is_some()||!super::timeline_color::read(d)?.is_empty(){return Err(err("Remove timeline color intervals before changing sequence rate"))}super::timebase::change(d,*num,*den,*floor_boundaries)?;},
             Edit::Assembly{prefix,cuts,remove}=>assembly::apply_plan(d,prefix,cuts,remove)?,
             Edit::Splice{plan}=>splice::apply_splice(d,plan)?,
+            Edit::SetTrackLocked{track,locked}=>ranges::set_lock(d,track,*locked)?,
+            Edit::RippleRange{prefix,start,end,tracks}=>ranges::ripple_range(d,prefix,*start,*end,tracks)?,
+            Edit::CompactTrack{track}=>ranges::compact(d,track)?,
+            Edit::CreateSubclip{id,asset,name,source_in,source_out}=>super::organization::create_subclip(d,id,asset,name,*source_in,*source_out)?,
+            Edit::RemoveSubclip{id}=>super::organization::remove_subclip(d,id)?,
+            Edit::DuplicateSequence{id}=>structure::duplicate(d,id)?,
+            Edit::ActivateSequence{id}=>structure::activate(d,id)?,
+            Edit::PermuteVideo{track,ids,order}=>structure::permute(d,track,ids,order)?,
+            Edit::StackVideo{id,new_track}=>structure::stack(d,id,new_track)?,
+            Edit::CameraCuts{prefix,start,end,angles,cuts}=>structure::camera_cuts(d,prefix,*start,*end,angles,cuts)?,
+            Edit::ChangeCamera{id,angle}=>structure::change_camera(d,id,angle)?,
+            Edit::PositionVideo{id,track,start_frame,prefix}=>structure::position(d,id,track,*start_frame,prefix)?,
+            Edit::SetPrimaryStoryline{track}=>super::organization::set_primary(d,track.as_deref())?,
+            Edit::SetConnection{child,parent,offset}=>super::organization::set_connection(d,child,parent.as_deref(),*offset)?,
+            Edit::MoveVideoPolicy{id,track,start_frame,policy,sync,prefix}=>ranges::move_policy(d,id,track,*start_frame,*policy,sync,prefix)?,
             Edit::RegisterMedia{media}=>super::media_ingestion::register(d,media)?,
             Edit::InsertAudio{id,asset,track,start_frame,frames,source_start}=>super::media_ingestion::insert_audio(d,id,asset,track,*start_frame,*frames,*source_start)?,
             Edit::RemoveAudio{id}=>super::media_ingestion::remove_audio(d,id)?,
@@ -412,16 +450,46 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 let track=&d.sequence.tracks[t];
                 let mut ordered=track.items.iter().collect::<Vec<_>>();ordered.sort_by_key(|c|c.timeline.start.ticks);
                 let pos=ordered.iter().position(|c|c.id==*id).ok_or("Unknown slide clip")?;
-                if pos==0||pos+1>=ordered.len(){return Err(err("Slide requires two adjacent neighbors"))}
-                let l=ordered[pos-1].clone();let m=track.items[i].clone();let r=ordered[pos+1].clone();let track_id=track.id.clone();
-                if l.timeline.end_exclusive.ticks!=m.timeline.start.ticks||m.timeline.end_exclusive.ticks!=r.timeline.start.ticks{return Err(err("Slide requires three adjacent clips"))}
+                let l=pos.checked_sub(1).map(|p|(*ordered[p]).clone());let m=track.items[i].clone();let r=ordered.get(pos+1).map(|x|(**x).clone());let track_id=track.id.clone();
                 if !m.effects.is_empty(){return Err(err("Slide of effect-bearing group is unsupported"))}
                 let start=m.timeline.start.ticks.checked_add(*delta_frames).ok_or("Slide overflow")?;
                 let end=m.timeline.end_exclusive.ticks.checked_add(*delta_frames).ok_or("Slide overflow")?;
-                if start<=l.timeline.start.ticks||end>=r.timeline.end_exclusive.ticks{return Err(err("Slide would consume a neighbor"))}
-                mutate(d,&Edit::TrimVideo{id:l.id.clone(),start_frame:l.timeline.start.ticks,end_frame:start})?;
-                mutate(d,&Edit::TrimVideo{id:r.id.clone(),start_frame:end,end_frame:r.timeline.end_exclusive.ticks})?;
+                if start<0||end>d.sequence.frames{return Err(err("Slide outside sequence"))}
+                if let Some(l)=l{if l.timeline.end_exclusive.ticks==m.timeline.start.ticks{
+                    if start<=l.timeline.start.ticks{return Err(err("Slide would consume left neighbor"))}
+                    mutate(d,&Edit::TrimVideo{id:l.id,start_frame:l.timeline.start.ticks,end_frame:start})?;
+                }else if start<l.timeline.end_exclusive.ticks{return Err(err("Slide exceeds left gap"))}}
+                if let Some(r)=r{if r.timeline.start.ticks==m.timeline.end_exclusive.ticks{
+                    if end>=r.timeline.end_exclusive.ticks{return Err(err("Slide would consume right neighbor"))}
+                    mutate(d,&Edit::TrimVideo{id:r.id,start_frame:end,end_frame:r.timeline.end_exclusive.ticks})?;
+                }else if end>r.timeline.start.ticks{return Err(err("Slide exceeds right gap"))}}
                 mutate(d,&Edit::MoveVideo{id:id.clone(),track:track_id,start_frame:start})?;
+            }
+            Edit::ReplaceVideo { id,asset,source_start } => {
+                let(t,i)=locate(d,id)?;let old=d.sequence.tracks[t].items[i].clone();let ids=related(d,id)?;
+                if *source_start<0||super::media_ingestion::is_audio(d,asset)?{return Err(err("Replace requiere una fuente de imagen válida"))}
+                let a=d.sequence.assets.get(asset).ok_or("Fuente no registrada")?;
+                let duration=old.source_range.end_exclusive.ticks-old.source_range.start.ticks;
+                let end=source_start.checked_add(duration).ok_or("Replace overflow")?;
+                if a.available_samples.is_none_or(|n|end>n)||old.linked_group.is_some()&&!a.audio{return Err(err("La nueva fuente no cubre el intervalo o no tiene audio vinculado"))}
+                // Explicitly reject unqualified effect rebinding; never silently discard.
+                for item in d.sequence.tracks.iter().flat_map(|t|&t.items).filter(|i|ids.contains(&i.id)){
+                    if item.locked||!item.effects.is_empty(){return Err(err("Replace de grupo bloqueado o con efectos requiere revisión explícita"))}
+                }
+                for item in d.sequence.tracks.iter_mut().flat_map(|t|&mut t.items).filter(|i|ids.contains(&i.id)){
+                    if matches!(&item.source,Source::Media(_)){item.source=Source::Media(asset.clone());item.source_range.start.ticks=*source_start;item.source_range.end_exclusive.ticks=end;}
+                }
+            }
+            Edit::RippleStartVideo { id, delta_frames } => {
+                let(t,i)=locate(d,id)?;let old=d.sequence.tracks[t].items[i].clone();let ids=related(d,id)?;
+                if d.sequence.tracks.iter().flat_map(|t|&t.items).filter(|i|ids.contains(&i.id)).any(|i|i.locked||!i.effects.is_empty()||matches!(&i.source,Source::Composition(_))){return Err(err("Ripple inicio requiere grupo sin títulos/efectos y desbloqueado"))}
+                // Use existing global ripple geometry; preserve the original source out.
+                let delta=delta_frames.checked_neg().ok_or("Ripple start overflow")?;
+                mutate(d,&Edit::RippleVideo{id:id.clone(),delta_frames:delta})?;
+                let(t,i)=locate(d,id)?;let next=&d.sequence.tracks[t].items[i];
+                let duration=next.source_range.end_exclusive.ticks-next.source_range.start.ticks;
+                let end=old.source_range.end_exclusive.ticks;let start=end.checked_sub(duration).ok_or("Ripple source overflow")?;
+                for item in d.sequence.tracks.iter_mut().flat_map(|t|&mut t.items).filter(|i|ids.contains(&i.id)){item.source_range.start.ticks=start;item.source_range.end_exclusive.ticks=end;}
             }
             Edit::RippleVideo { id, delta_frames } => {
                 advanced_rate(d)?;

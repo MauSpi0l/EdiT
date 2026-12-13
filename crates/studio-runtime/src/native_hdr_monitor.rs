@@ -166,7 +166,7 @@ impl Monitor{
    if let Some(resident)=&mut self.resident{
     let frames=resident.cached_frames();
     match resident.show(frame){
-     Ok(mut v)=>{v["active_route"]=json!(resident.provider());return Ok(v)},
+     Ok(mut v)=>{v["active_route"]=json!(resident.provider());v["revision"]=json!(rev);v["document_sha256"]=json!(digest);return Ok(v)},
      Err(e) if resident_hdr::device_lost(e.as_ref())=>{
       // Do not replay an uncertain Present. Rebuild other published frames
       // on a fresh device, and explicitly mark this ticket skipped.
@@ -186,8 +186,8 @@ impl Monitor{
   let result=(||->Result<Value>{if cancel(){return Err(err("HDR draft superseded"))}Self::checked(j,rev,digest)?;if !resident_hdr::requested(){return Err(err("Enable resident HDR surface explicitly"))}let v=commands::view(j)?;let(w,h)=(v.document.sequence.profile.width as usize,v.document.sequence.profile.height as usize);if frame>=v.document.sequence.frames as u64||Self::batch_limit(w,h)==0{return Err(err("Draft outside HDR monitor budget"))}
    if self.key.as_ref().is_none_or(|(r,d)|*r!=rev||d!=digest)||self.w!=w||self.h!=h{self.clear();self.key=Some((rev,digest.into()));self.w=w;self.h=h;}
    if self.resident.is_none(){self.resident=Some(resident_hdr::Session::new(&helper().ok_or("Native HDR presenter not installed")?,j,rev,digest,w,h,self.scene.clone())?);}
-   let session=self.resident.as_mut().unwrap();let prepared=session.prepare_graphic_draft(frame,edit)?;if cancel(){return Err(err("HDR draft superseded before presentation"))}Self::checked(j,rev,digest)?;if cancel(){return Err(err("HDR draft superseded before presentation"))}let presented=session.show_graphic_draft(frame)?;Ok(json!({"draft":true,"revision":rev,"frame":frame,"prepared":prepared,"presented":presented,"physical_certified":false}))
-  })();if result.is_err(){self.clear()}result
+   let session=self.resident.as_mut().unwrap();let prepared=session.prepare_graphic_draft(frame,edit)?;if cancel(){return Err(err("HDR draft superseded before presentation"))}Self::checked(j,rev,digest)?;if cancel(){return Err(err("HDR draft superseded before presentation"))}let presented=session.show_graphic_draft(frame)?;Ok(json!({"draft":true,"revision":rev,"document_sha256":digest,"frame":frame,"prepared":prepared,"presented":presented,"physical_certified":false}))
+  })();if result.is_err()&&!cancel(){self.clear()}result
  }
  pub(crate) fn stats(&self)->Value{json!({"provider":if let Some(s)=&self.resident{s.provider()}else if self.presenter.is_some(){"cpu_pq10_pipe"}else{"closed"},"device_restarts":self.restarts,"last_prepare":self.last_prepare,"last_present":self.last_present,"physical_certified":false})}
 }

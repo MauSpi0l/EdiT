@@ -51,6 +51,8 @@ mod hdr_async;
 mod av_scheduler;
 pub mod luma_proxy;
 #[cfg(feature="native-audio")] pub mod playback;
+#[cfg(feature="native-audio")] pub mod native_av;
+#[cfg(feature="native-audio")] pub mod audio_meter;
 pub mod typography;
 mod audio_native;
 pub use connector::VideoBackend;
@@ -203,6 +205,8 @@ mod studio_io;
 
 pub mod chromium_layers;
 pub mod editorial;
+pub mod editorial_tools;
+pub mod organization;
 pub mod otio;
 pub mod editorial_trials;
 
