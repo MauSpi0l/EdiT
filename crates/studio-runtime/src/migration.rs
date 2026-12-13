@@ -55,7 +55,7 @@ fn project(raw: &str, base: &Path) -> Result<(Document, Project)> {
     let samples = profile.checked_samples_at(total)?;
     let deps = fingerprint(&p)?;
     let mut settings: Value = serde_json::from_str(raw)?;
-    if settings.get("_edit_track_locks_v1").is_some()||settings.get("_edit_ingested_v1").is_some()||settings.get("_edit_color_adjustments_v1").is_some()||settings.get("_edit_film_finish_v1").is_some()||settings.get("_edit_camera_groups_v1").is_some(){return Err(err("Reserved journal ingestion field in baseline"))}
+    if ["_edit_sequence_catalog_v1","_edit_subclips_v1","_edit_storyline_v1","_edit_connections_v1"].iter().any(|k|settings.get(*k).is_some())||settings.get("_edit_track_locks_v1").is_some()||settings.get("_edit_ingested_v1").is_some()||settings.get("_edit_color_adjustments_v1").is_some()||settings.get("_edit_film_finish_v1").is_some()||settings.get("_edit_camera_groups_v1").is_some(){return Err(err("Reserved journal ingestion field in baseline"))}
     let shots = settings
         .as_object_mut()
         .ok_or("object required")?

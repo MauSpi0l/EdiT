@@ -206,6 +206,7 @@ mod studio_io;
 pub mod chromium_layers;
 pub mod editorial;
 pub mod editorial_tools;
+pub mod organization;
 pub mod otio;
 pub mod editorial_trials;
 
