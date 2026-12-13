@@ -212,6 +212,7 @@ pub mod organization;
 pub mod otio;
 pub mod exchange;
 pub mod strip;
+pub mod captions;
 pub mod editorial_trials;
 
 /// Produce review copies from the same revision-bound mix as the WAV export.
