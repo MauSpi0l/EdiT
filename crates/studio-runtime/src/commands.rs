@@ -75,6 +75,7 @@ pub enum Edit {
     CameraCuts { prefix:String, start:i64, end:i64, angles:Vec<String>, cuts:Vec<super::organization::CameraCut> },
     ChangeCamera { id:String, angle:String },
     SetPrimaryStoryline { track:Option<String> },
+    PositionVideo { id:String, track:String, start_frame:i64, prefix:String },
     SetConnection { child:String, parent:Option<String>, offset:i64 },
     MoveVideoPolicy { id:String, track:String, start_frame:i64, policy:super::editorial_tools::Policy, sync:Vec<String>, prefix:String },
 }
@@ -142,7 +143,7 @@ fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
 pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::Document> {
     if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
     if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetTrackLocked{..}|Edit::SetRotoMask{..}|Edit::SetRasterMask{..}|Edit::SetContourMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
-    if ops.len()!=1 && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..}|Edit::RippleRange{..}|Edit::CompactTrack{..}|Edit::MoveVideoPolicy{..}|Edit::ActivateSequence{..}|Edit::DuplicateSequence{..}|Edit::PermuteVideo{..}|Edit::StackVideo{..}|Edit::CameraCuts{..}|Edit::ChangeCamera{..}|Edit::SetPrimaryStoryline{..}|Edit::SetConnection{..})){return Err(err("Advanced trim must be its own transaction"))}
+    if ops.len()!=1 && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..}|Edit::RippleRange{..}|Edit::CompactTrack{..}|Edit::MoveVideoPolicy{..}|Edit::ActivateSequence{..}|Edit::DuplicateSequence{..}|Edit::PermuteVideo{..}|Edit::StackVideo{..}|Edit::CameraCuts{..}|Edit::ChangeCamera{..}|Edit::SetPrimaryStoryline{..}|Edit::SetConnection{..}|Edit::PositionVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.sequence.validate()?;
     let mut d = document.clone();
     for op in ops {mutate(&mut d,op)?;}
@@ -194,6 +195,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::StackVideo{id,new_track}=>structure::stack(d,id,new_track)?,
             Edit::CameraCuts{prefix,start,end,angles,cuts}=>structure::camera_cuts(d,prefix,*start,*end,angles,cuts)?,
             Edit::ChangeCamera{id,angle}=>structure::change_camera(d,id,angle)?,
+            Edit::PositionVideo{id,track,start_frame,prefix}=>structure::position(d,id,track,*start_frame,prefix)?,
             Edit::SetPrimaryStoryline{track}=>super::organization::set_primary(d,track.as_deref())?,
             Edit::SetConnection{child,parent,offset}=>super::organization::set_connection(d,child,parent.as_deref(),*offset)?,
             Edit::MoveVideoPolicy{id,track,start_frame,policy,sync,prefix}=>ranges::move_policy(d,id,track,*start_frame,*policy,sync,prefix)?,

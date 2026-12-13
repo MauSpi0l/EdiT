@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 pub(super) struct Tools {
     sync:BTreeSet<String>, with_dialogue:Option<String>,
     pending:Option<(String,Action,String)>, error:Option<String>, intent:Option<String>,
-    policy:Policy, custom:bool, marks:Marks, source_key:Option<(String,i64,i64)>,
+    policy:Policy, custom:bool, marks:Marks, source_key:Option<(String,i64,i64,String,bool)>,
     alignment:Alignment, target_all:bool, targets:Option<BTreeSet<String>>,
     advanced:Advanced,
 }
@@ -31,8 +31,8 @@ impl Tools {
    let Ok(clock)=studio::timebase::Clock::new(seq.profile.fps)else{return};
    let Some(available)=seq.assets.get(source).and_then(|a|a.available_samples)else{ui.label("Fuente sin duración verificada");return};
    let Some(end)=at.checked_add(length)else{return};let Ok(n)=clock.span(at as u64,end as u64)else{return};let Some(out)=offset.checked_add(n as i64)else{return};
-   let key=(source.to_owned(),offset,length);
-   if self.source_key.as_ref()!=Some(&key){self.source_key=Some(key);self.marks=Marks{source_in:Some(offset),source_out:Some(out),timeline_in:None,timeline_out:None};self.pending=None;self.error=None;}
+   let magnetic=studio::organization::primary(&v.document).ok().flatten().as_deref()==Some(target);let key=(source.to_owned(),offset,length,target.to_owned(),magnetic);
+   if self.source_key.as_ref()!=Some(&key){self.source_key=Some(key);if magnetic{self.policy=Policy::Insert;}self.marks=Marks{source_in:Some(offset),source_out:Some(out),timeline_in:None,timeline_out:None};self.pending=None;self.error=None;}
    ui.small(format!("Origen: {}–{} muestras a 48 kHz · destino {}",offset,out,target));
    ui.checkbox(&mut self.custom,"Marcas de tres puntos");
    if self.custom{

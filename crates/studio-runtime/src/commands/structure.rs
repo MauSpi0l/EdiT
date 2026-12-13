@@ -100,3 +100,18 @@ pub(super) fn reconcile_connections(old:&migration::Document,d:&mut migration::D
  }
  if after!=before{org::put(d,org::ANCHORS,&after)?;}Ok(())
 }
+
+pub(super) fn position(d:&mut migration::Document,id:&str,track:&str,at:i64,prefix:&str)->Result<()>{
+ let(from,idx)=locate(d,id)?;let to=d.sequence.tracks.iter().position(|t|t.role==Role::Video&&t.id==track).ok_or("Invalid destination")?;
+ let old=d.sequence.tracks[from].items[idx].clone();let n=old.timeline.end_exclusive.ticks-old.timeline.start.ticks;
+ if at<0||at.checked_add(n).is_none_or(|b|b>d.sequence.frames){return Err(err("Position Tool stays inside current sequence"))}
+ if !valid_id(prefix)||prefix.len()>48{return Err(err("Invalid position prefix"))}
+ let Source::Media(asset)=&old.source else{return Err(err("Position requires media"))};
+ let group=related(d,id)?;let mut saved=vec![];
+ for (t,lane) in d.sequence.tracks.iter_mut().enumerate(){let mut kept=vec![];for i in lane.items.drain(..){if group.contains(&i.id){if i.locked{return Err(err("Locked position group"))}saved.push((t,i));}else{kept.push(i);}}lane.items=kept;}
+ let p=Splice{id:prefix.into(),asset:asset.clone(),track:track.into(),dialogue:None,at,frames:n,source_start:old.source_range.start.ticks,sync:None};
+ splice::open_or_clear(d,&p)?;
+ let delta=at-old.timeline.start.ticks;
+ for (t,mut i) in saved{i.timeline.start.ticks=i.timeline.start.ticks.checked_add(delta).ok_or("Position overflow")?;i.timeline.end_exclusive.ticks=i.timeline.end_exclusive.ticks.checked_add(delta).ok_or("Position overflow")?;let dest=if i.id==id{to}else{t};d.sequence.tracks[dest].items.push(i);}
+ Ok(())
+}
