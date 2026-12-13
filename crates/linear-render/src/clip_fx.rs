@@ -265,15 +265,22 @@ fn mapped(s: Fx, u: f32, v: f32, ratio: f32, t: f32) -> [f32; 2] {
     };
     [cx + x / ratio, cy + y]
 }
-fn point(s: Fx, p: Pixel, u: f32, v: f32, ratio: f32, frame: u64, t: f32) -> Pixel {
+fn point(
+    s: Fx,
+    color: [f32; 3],
+    p: Pixel,
+    u: f32,
+    v: f32,
+    ratio: f32,
+    frame: u64,
+    t: f32,
+) -> Pixel {
     let [cx, cy] = s.center.map(|x| x as f32 / 1000.);
     let x = (u - cx) * ratio;
     let y = v - cy;
     let a = s.amount as f32 / 1000.;
     let seed = s.seed;
-    let color = s
-        .color
-        .map(|c| crate::compositor::decode_srgb(c as f32 / 255.));
+
     match s.kind {
         Vignette => shade(
             p,
@@ -435,10 +442,6 @@ fn neighborhood(s: Fx, p: &[Pixel], w: usize, h: usize, u: f32, v: f32, frame: u
         (d(1.) - d(-1.)).hypot(e(1.) - e(-1.))
     };
     match s.kind {
-        Displace => {
-            let [red, green, _] = q.straight();
-            get(u + (red - 0.5) * r * a / ratio, v + (green - 0.5) * r * a)
-        }
         Aberration => {
             let k = a * r * 4. * ((x * ratio).powi(2) + y * y);
             let mut rgb = q.straight();
@@ -605,6 +608,15 @@ impl Scratch {
         {
             return Err("Invalid effect stack".into());
         }
+        if !fx.iter().any(|f| f.active()) {
+            return Ok(());
+        }
+        let mut colors = [[0.; 3]; 16];
+        for (dst, f) in colors.iter_mut().zip(fx) {
+            *dst = f
+                .color
+                .map(|c| crate::compositor::decode_srgb(c as f32 / 255.));
+        }
         let ratio = w as f32 / h as f32;
         let mut i = 0;
         while i < fx.len() {
@@ -626,10 +638,10 @@ impl Scratch {
                     for (x, z) in row.iter_mut().enumerate() {
                         let u = (x as f32 + 0.5) / w as f32;
                         let v = (y as f32 + 0.5) / h as f32;
-                        for &f in &fx[begin..i] {
+                        for (&f, &color) in fx[begin..i].iter().zip(&colors[begin..i]) {
                             if f.active() {
                                 let k = f.weight(lum(*z), u, v);
-                                *z = z.mix(point(f, *z, u, v, ratio, frame, t), k);
+                                *z = z.mix(point(f, color, *z, u, v, ratio, frame, t), k);
                             }
                         }
                     }
@@ -709,10 +721,6 @@ impl Scratch {
                     let original = p[j];
                     let l = lum(original);
                     let soft = self.result[j];
-                    let color = || {
-                        s.color
-                            .map(|c| crate::compositor::decode_srgb(c as f32 / 255.))
-                    };
                     let q = match s.kind {
                         Blur | Mosaic | Ascii => soft,
                         Sharpen => {
@@ -747,7 +755,7 @@ impl Scratch {
                                 ((soft.a - original.a) * 4.).clamp(0., 1.)
                             };
                             original.over(
-                                Pixel::from_straight(color(), alpha * k.abs()),
+                                Pixel::from_straight(colors[begin], alpha * k.abs()),
                                 crate::compositor::Blend::Normal,
                             )
                         }
@@ -762,7 +770,13 @@ impl Scratch {
                                 if !g.active() {
                                     continue;
                                 }
-                                let z = mapped(g, uv[0], uv[1], ratio, t);
+                                let z = if g.kind == Displace {
+                                    let [red, green, _] = original.straight();
+                                    let k = g.radius as f32 * g.amount as f32 * 1e-6;
+                                    [uv[0] + (red - 0.5) * k / ratio, uv[1] + (green - 0.5) * k]
+                                } else {
+                                    mapped(g, uv[0], uv[1], ratio, t)
+                                };
                                 let weight = g.weight(l, u, v);
                                 for c in 0..2 {
                                     uv[c] += (z[c] - uv[c]) * weight;
@@ -798,6 +812,9 @@ fn all_filters_seek_and_zero() {
         };
         let mut a = src.clone();
         ws.apply(&[f], &mut a, 16, 16, 19, 0.8, &|| false).unwrap();
+        if kind == Displace {
+            assert_ne!(a, src);
+        }
         assert!(a
             .iter()
             .all(|p| p.a.is_finite() && p.rgb.iter().all(|v| v.is_finite())));

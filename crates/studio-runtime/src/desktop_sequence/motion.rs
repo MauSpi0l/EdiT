@@ -417,15 +417,103 @@ fn stack(ui: &mut egui::Ui, m: &mut Motion) {
                 });
                 ui.collapsing("Ajustes", |ui| {
                     ui.add(egui::Slider::new(&mut f.mix, 0..=1000).text("Mezcla ‰"));
-                    ui.add(egui::Slider::new(&mut f.amount, -1000..=1000).text("Intensidad"));
-                    ui.add(egui::Slider::new(&mut f.radius, 0..=250).text("Tamaño"));
+                    use douno_linear_render::clip_fx::Kind::*;
+                    let kind = f.kind;
+                    if matches!(
+                        kind,
+                        Sharpen
+                            | Vignette
+                            | Grain
+                            | Bloom
+                            | Shadow
+                            | Outline
+                            | Kaleido
+                            | Aberration
+                            | Barrel
+                            | Flare
+                            | Rays
+                            | Leak
+                            | Rain
+                            | Snow
+                            | Ash
+                            | Wave
+                            | Heat
+                            | Displace
+                            | Swirl
+                            | Pinch
+                            | Glitch
+                            | Vhs
+                    ) {
+                        ui.add(egui::Slider::new(&mut f.amount, -1000..=1000).text("Intensidad"));
+                    }
+                    if kind == Kaleido {
+                        ui.add(egui::Slider::new(&mut f.radius, 2..=32).text("Segmentos"));
+                    } else if matches!(
+                        kind,
+                        Blur | Sharpen
+                            | Vignette
+                            | Grain
+                            | Bloom
+                            | Shadow
+                            | Outline
+                            | Mosaic
+                            | Aberration
+                            | Tilt
+                            | Displace
+                            | Swirl
+                            | Pinch
+                            | Glass
+                            | Glitch
+                            | Oil
+                            | Watercolor
+                            | Sketch
+                            | Ascii
+                    ) {
+                        ui.add(egui::Slider::new(&mut f.radius, 1..=250).text("Tamaño"));
+                    }
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut f.mask, "Máscara radial");
-                        ui.color_edit_button_srgb(&mut f.color);
-                        ui.add(egui::DragValue::new(&mut f.seed).prefix("Semilla "));
+                        if matches!(
+                            kind,
+                            Shadow | Outline | Flare | Leak | Ash | Solid | Gradient
+                        ) {
+                            ui.color_edit_button_srgb(&mut f.color);
+                        }
+                        if matches!(
+                            kind,
+                            Grain | Rain | Snow | Ash | Heat | Glass | Glitch | Vhs | Watercolor
+                        ) {
+                            ui.add(egui::DragValue::new(&mut f.seed).prefix("Semilla "));
+                        }
                     });
-                    for (v, axis) in f.center.iter_mut().zip(["Centro X ‰", "Centro Y ‰"]) {
-                        ui.add(egui::Slider::new(v, 0..=1000).text(axis));
+                    if f.mask
+                        || matches!(
+                            kind,
+                            Vignette
+                                | Mirror
+                                | Kaleido
+                                | Aberration
+                                | Tilt
+                                | Barrel
+                                | Flare
+                                | Rays
+                                | Wave
+                                | Heat
+                                | Swirl
+                                | Pinch
+                                | Crt
+                        )
+                    {
+                        for (i, (v, axis)) in f
+                            .center
+                            .iter_mut()
+                            .zip(["Centro X ‰", "Centro Y ‰"])
+                            .enumerate()
+                        {
+                            if f.mask || !(kind == Tilt && i == 0 || kind == Mirror && i == 1) {
+                                ui.add(egui::Slider::new(v, 0..=1000).text(axis));
+                            }
+                        }
                     }
                     ui.horizontal_wrapped(|ui| {
                         for (r, label) in [
@@ -436,7 +524,9 @@ fn stack(ui: &mut egui::Ui, m: &mut Motion) {
                             ui.selectable_value(&mut f.range, r, label);
                         }
                     });
-                    if f.descriptor(1080).cost != Cost::Point {
+                    if f.descriptor(1080).cost != Cost::Point
+                        && !matches!(kind, Mosaic | Ascii | Glitch)
+                    {
                         ui.horizontal_wrapped(|ui| {
                             for (e, label) in [
                                 (Edge::Clamp, "Repetir"),
