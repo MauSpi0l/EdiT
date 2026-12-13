@@ -34,7 +34,7 @@ impl Tools {
    let magnetic=studio::organization::primary(&v.document).ok().flatten().as_deref()==Some(target);let key=(source.to_owned(),offset,length,target.to_owned(),magnetic);
    if self.source_key.as_ref()!=Some(&key){self.source_key=Some(key);if magnetic{self.policy=Policy::Insert;}self.marks=Marks{source_in:Some(offset),source_out:Some(out),timeline_in:None,timeline_out:None};self.pending=None;self.error=None;}
    ui.small(format!("Origen: {}–{} muestras a 48 kHz · destino {}",offset,out,target));
-   ui.checkbox(&mut self.custom,"Marcas de tres puntos");
+   ui.checkbox(&mut self.custom,"Marcas de tres o cuatro puntos");
    if self.custom{
     mark(ui,"Origen In (muestras)",&mut self.marks.source_in,offset);mark(ui,"Origen Out (muestras)",&mut self.marks.source_out,out);
     mark(ui,"Destino In (cuadros)",&mut self.marks.timeline_in,at);mark(ui,"Destino Out (cuadros)",&mut self.marks.timeline_out,end);
@@ -47,20 +47,28 @@ impl Tools {
     egui::ComboBox::from_id_salt("place-dialogue").selected_text(self.with_dialogue.as_deref().unwrap_or("Solo imagen")).show_ui(ui,|ui|{ui.selectable_value(&mut self.with_dialogue,None,"Solo imagen");for t in seq.tracks.iter().filter(|t|t.role==Role::Dialogue){ui.selectable_value(&mut self.with_dialogue,Some(t.id.clone()),&t.id);}});
    }else{self.with_dialogue=None;}
    let resolved=engine::resolve(clock,available,at,marks);
-   match &resolved{Ok(x)=>{ui.small(format!("Plan: origen {}–{} muestras → destino {}–{} cuadros",x.source_in,x.source_out,x.timeline_in,x.timeline_out));},Err(e)=>{ui.label(e.to_string());if let (Some(a),Some(b),Some(c),Some(d))=(marks.source_in,marks.source_out,marks.timeline_in,marks.timeline_out){if let Some(n)=b.checked_sub(a){if let Ok((p,q))=engine::fit_ratio(clock,n,c,d){ui.small(format!("Fit to Fill requerido: {p}/{q}×. Retiming V2 aún no admitido."));}}}}}
+   match &resolved{Ok(x)=>{ui.small(format!("Plan: origen {}–{} muestras → destino {}–{} cuadros",x.source_in,x.source_out,x.timeline_in,x.timeline_out));},Err(e)=>{ui.label(e.to_string());if let (Some(a),Some(b),Some(c),Some(d))=(marks.source_in,marks.source_out,marks.timeline_in,marks.timeline_out){if let Some(n)=b.checked_sub(a){if let Ok((p,q))=engine::fit_ratio(clock,n,c,d){ui.small(format!("Fit to Fill · {p}/{q}×"));}}}}}
    let sync:Vec<_>=self.sync.iter().filter(|id|id.as_str()!=target&&seq.tracks.iter().any(|t|matches!(t.role,Role::Video|Role::Dialogue)&&t.id==**id)).cloned().collect();
    let replace_id=selected.or_else(||engine::clip_at(&v.document,target,at).map(|i|i.id.as_str()));
    ui.horizontal_wrapped(|ui|{ui.selectable_value(&mut self.alignment,Alignment::Start,"Replace · alinear inicio");ui.selectable_value(&mut self.alignment,Alignment::Reference,"Alinear referencia al cursor");});
    let signature=format!("{:?}",(v.status.revision,&v.status.document_sha256,source,target,at,marks,self.policy,&sync,&self.with_dialogue,replace_id,self.alignment));
    if self.intent.as_ref()!=Some(&signature){self.intent=Some(signature.clone());self.pending=None;self.error=None;}
    let mut planned=None;
+   if let (Some(si),Some(so),Some(ti),Some(to))=(marks.source_in,marks.source_out,marks.timeline_in,marks.timeline_out){
+    if so>si && si>=0 && so<=available && ti>=0 && to>ti && engine::fit_ratio(clock,so-si,ti,to).is_ok() && resolved.is_err(){
+     ui.small("Fit to Fill · solo imagen, sin colisión. Crea un corte por cuadro (máx. 64), sin interpolación. Para cámara lenta deja un cuadro de margen al final del medio.");
+     if ui.add_enabled(self.policy==Policy::Reject && self.with_dialogue.is_none() && !magnetic && to-ti<=64,egui::Button::new("Revisar Fit to Fill")).on_disabled_hover_text("Elige Solo imagen y Sin colisión en una pista no magnética, hasta 64 cuadros.").clicked(){
+      planned=Some(engine::fit_picture(&v.document,&format!("fit-{}-{ti}",v.status.revision),source,target,marks));
+     }
+    }
+   }
    if ui.add_enabled(resolved.is_ok(),egui::Button::new("Revisar colocación")).clicked(){
     planned=Some(resolved.and_then(|x|engine::placement(&v.document,format!("take-{}-{}",v.status.revision,x.timeline_in),source.into(),target.into(),self.with_dialogue.clone(),sync.clone(),self.policy,x)));
    }
    if ui.add_enabled(replace_id.is_some()&&marks.source_in.is_some(),egui::Button::new("Revisar Replace")).clicked(){
     if let (Some(id),Some(mark))=(replace_id,marks.source_in){planned=Some(engine::replacement(&v.document,id,source,mark,at,self.alignment));}
    }
-   if let Some(plan)=planned{self.pending=None;self.error=None;match plan{Ok(action)=>{let summary=match &action{Action::Edit{ops}=>match ops.first(){Some(Edit::ReplaceVideo{id,source_start,..})=>format!("Replace · {id} · origen {source_start} muestras · conserva pista y duración"),Some(Edit::Splice{plan})=>format!("{} · {} cuadros desde {} · {}",if plan.sync.is_some(){"Insert"}else{"Overwrite"},plan.frames,plan.at,plan.track),Some(Edit::InsertMedia{start_frame,frames,video_track,..})=>format!("Colocación sin colisión · {frames} cuadros desde {start_frame} · {video_track}"),_=>"Plan validado".into()},_=>"Plan validado".into()};self.pending=Some((signature.clone(),action,summary));},Err(e)=>self.error=Some(e.to_string())}}
+   if let Some(plan)=planned{self.pending=None;self.error=None;match plan{Ok(action)=>{let summary=match &action{Action::Edit{ops} if ops.len()>1=>format!("Fit to Fill · {} cortes de imagen en {} · una operación de deshacer",ops.len(),target),Action::Edit{ops}=>match ops.first(){Some(Edit::ReplaceVideo{id,source_start,..})=>format!("Replace · {id} · origen {source_start} muestras · conserva pista y duración"),Some(Edit::Splice{plan})=>format!("{} · {} cuadros desde {} · {}",if plan.sync.is_some(){"Insert"}else{"Overwrite"},plan.frames,plan.at,plan.track),Some(Edit::InsertMedia{start_frame,frames,video_track,..})=>format!("Colocación sin colisión · {frames} cuadros desde {start_frame} · {video_track}"),_=>"Plan validado".into()},_=>"Plan validado".into()};self.pending=Some((signature.clone(),action,summary));},Err(e)=>self.error=Some(e.to_string())}}
    if let Some(e)=&self.error{ui.label(e);}
    let mut cancel=false;if let Some((_,a,msg))=&self.pending{ui.label(msg);ui.horizontal(|ui|{if ui.button("Confirmar montaje").clicked(){result=Some(a.clone());}if ui.button("Cancelar plan").clicked(){cancel=true;}});}
    if result.is_some()||cancel{self.pending=None;self.error=None;}

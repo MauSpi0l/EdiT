@@ -90,8 +90,7 @@ pub fn replacement(doc:&Document,id:&str,asset:&str,mark:i64,playhead:i64,alignm
  validated(doc,Edit::ReplaceVideo{id:id.into(),asset:asset.into(),source_start:start})
 }
 pub fn validated(doc:&Document,op:Edit)->Result<Action>{commands::apply(doc,std::slice::from_ref(&op))?;Ok(Action::Edit{ops:vec![op]})}
-/// Rational Fit-to-Fill proposal only. Schema 2 currently enforces 1:1
-/// source duration; never expose a commit until the render and audio agree.
+/// Exact source-to-target speed, independent of the playback provider.
 pub fn fit_ratio(c:Clock,source_ticks:i64,a:i64,b:i64)->Result<(u64,u64)>{
  let target=span(c,a,b)?;if source_ticks<=0||target<=0{return Err(err("Duración no válida"))}
  let(mut x,mut y)=(source_ticks as u64,target as u64);if u128::from(x)>8*u128::from(y)||u128::from(y)>8*u128::from(x){return Err(err("Velocidad fuera de 1/8–8x"))}
@@ -106,3 +105,36 @@ pub fn fit_ratio(c:Clock,source_ticks:i64,a:i64,b:i64)->Result<(u64,u64)>{
 
 mod advanced;
 pub use advanced::*;
+
+/// Bake a short, video-only fit into native frame edits. The journal, preview,
+/// export and undo use exactly the same mapping without changing schema 2.
+pub fn fit_picture(doc: &Document, id: &str, asset: &str, track: &str, marks: Marks) -> Result<Action> {
+    let (Some(si), Some(so), Some(start), Some(end)) =
+        (marks.source_in, marks.source_out, marks.timeline_in, marks.timeline_out)
+    else { return Err(err("Se requieren cuatro marcas")); };
+    let available = doc.sequence.assets.get(asset).and_then(|a| a.available_samples)
+        .ok_or("Duración de origen desconocida")?;
+    let clock = Clock::new(doc.sequence.profile.fps)?;
+    if si < 0 || so <= si || so > available || start < 0 || end <= start
+        || end > clock.max_frames() as i64 || end - start > 64 {
+        return Err(err("Verifica el origen y selecciona de 1 a 64 cuadros de destino"));
+    }
+    let (p,q) = fit_ratio(clock, so-si, start, end)?;
+    let mut ops = Vec::new();
+    for frame in start..end {
+        let elapsed = span(clock, start, frame)?;
+        let offset = (i128::from(elapsed) * i128::from(p) / i128::from(q)) as i64;
+        let sample = si + offset;
+        // No reads past the asset. Each schema-2 item must have a full
+        // frame of source handles even when slowing down the last frame.
+        if available - sample < span(clock,frame,frame+1)? {
+            return Err(err("Falta margen de origen para el último cuadro"));
+        }
+        ops.push(Edit::InsertMedia {
+            id: format!("{id}-{}",frame-start), asset: asset.into(), video_track: track.into(),
+            dialogue_track: None, start_frame: frame, frames: 1, source_start: sample,
+        });
+    }
+    commands::apply(doc, &ops)?;
+    Ok(Action::Edit { ops })
+}

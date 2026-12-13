@@ -1216,3 +1216,90 @@ fn adv75_generated_voice_reimport(){
  assert_eq!(receipt["cloned"],false);assert!(m.frames>0);
  assert_eq!(n.generate(&j,1,&Runner::default()).unwrap().status.revision,1);
 }
+
+#[test]
+fn fit_picture_is_atomic_and_recoverable() {
+    use douno_studio::editorial_tools::{fit_picture, Marks};
+    use douno_core::project_v2::Source;
+    let f = Fixture::new();
+    f.request(0,"track-fit",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()}]}).unwrap();
+    let view = || commands::view(&f.journal()).unwrap().document;
+    let d = view();
+    let Source::Media(asset) = &item(&d,RED).source else { panic!() };
+    let marks = Marks{source_in:Some(100),source_out:Some(12900),timeline_in:Some(1),timeline_out:Some(5)};
+    let plan = |m| fit_picture(&d,"fit",asset,"V2",m);
+    for bad in [Marks{timeline_out:Some(66),..marks}, Marks{source_in:Some(-1),..marks},
+                Marks{source_out:None,..marks}, Marks{source_out:Some(i64::MAX),..marks}] {
+        assert!(plan(bad).is_err());
+    }
+    assert!(fit_picture(&d,"fit",asset,"V1",marks).is_err());
+    f.request(1,"fit-picture",plan(marks).unwrap()).unwrap();
+    let fitted = view();
+    let clips = &fitted.sequence.tracks.iter().find(|t| t.id=="V2").unwrap().items;
+    assert_eq!(clips.iter().map(|x| x.source_range.start.ticks).collect::<Vec<_>>(), [100,3300,6500,9700]);
+    f.request(2,"undo-fit",Action::Undo).unwrap();
+    assert_eq!(view(),d);
+    f.request(3,"redo-fit",Action::Redo).unwrap();
+    assert_eq!(view(),fitted);
+}
+
+#[test]
+#[ignore="requires FFmpeg, ffprobe and a system font"]
+fn studio_unified_reopen_export() {
+    use douno_core::project_v2::{Role, Source};
+    use douno_studio::{sequence, sequence_audio, strip::Strip, timeline_effects::Motion,
+        typography::kinetic, Runner};
+    let f = Fixture::new_mode(true);
+    let j = f.journal();
+    let r = Runner::default();
+    let doc = commands::view(&j).unwrap().document;
+    let Source::Media(asset) = &item(&doc, RED).source else { panic!() };
+    let proof = |name: &str| {
+        let path = f.0.join(name);
+        sequence::proof(&j,20,160,&path,&r).unwrap();
+        fs::read(path).unwrap()
+    };
+    let initial = proof("initial.ppm");
+    let motion = Motion { zoom_ppm:1000000, opacity_ppm:1000000,
+        exposure_milli_ev:-800, ..Default::default() };
+    f.request(0,"grade",Action::Edit{ops:vec![Edit::SetMotion{
+        id:RED.into(),source_sha256:asset.clone(),motion}]}).unwrap();
+    let graded = proof("graded.ppm");
+    assert_ne!(initial,graded);
+    f.request(1,"matte",Action::Edit{ops:vec![Edit::SetRotoMask{
+        id:RED.into(),source_sha256:asset.clone(),feather_ppm:0,
+        points_ppm:vec![[200000,200000],[800000,200000],[800000,800000],[200000,800000]]}]}).unwrap();
+    let masked = proof("masked.ppm");
+    assert_ne!(graded,masked);
+    let font = kinetic::journal_font_digest(&j).unwrap();
+    let receipt = f.request(2,"text",Action::Edit{ops:vec![Edit::CreateTitle{
+        id:"g:new:studio".into(),owner:RED.into(),text:"MONTAJE".into(),
+        start_frame:10,frames:50,font_sha256:font}]}).unwrap();
+    let titled = proof("titled.ppm");
+    assert_ne!(masked,titled);
+    f.request(3,"undo",Action::Undo).unwrap();
+    assert_eq!(proof("undone.ppm"),masked);
+    f.request(4,"redo",Action::Redo).unwrap();
+    let reopened = commands::view(&f.journal()).unwrap();
+    assert_eq!(reopened.status.document_sha256,receipt.document_sha256);
+    assert_eq!(proof("reopened.ppm"),titled);
+    let mut mix = sequence_audio::Mix{raw_dialogue:true,..Default::default()};
+    for clip in reopened.document.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items){
+        mix.strips.insert(clip.id.clone(),Strip{db_tenths:-30,fade_ms:[100,300],..Default::default()});
+    }
+    assert!(!mix.strips.is_empty());
+    let out=f.0.join("studio.mp4");
+    let blocks=f.0.join("blocks");
+    let cache=f.0.join("cache");
+    for dir in [&blocks,&cache] { fs::create_dir(dir).unwrap(); }
+    let report=sequence::render_mixed(&j,&out,&cache,&r,128,&mix,&blocks,32).unwrap();
+    assert_eq!(report["samples_per_channel"],360*1600);
+    let probe=std::process::Command::new("ffprobe").args(["-v","error","-count_frames",
+        "-show_entries","stream=codec_type,nb_read_frames,sample_rate","-of","json"]).arg(out).output().unwrap();
+    assert!(probe.status.success());
+    let data:serde_json::Value=serde_json::from_slice(&probe.stdout).unwrap();
+    let streams=data["streams"].as_array().unwrap();
+    assert!(streams.iter().any(|s|s["codec_type"]=="video" && s["nb_read_frames"]=="360"));
+    assert!(streams.iter().any(|s|s["codec_type"]=="audio" && s["sample_rate"]=="48000"
+        && s["nb_read_frames"].as_str().unwrap().parse::<u64>().unwrap()>0));
+}
