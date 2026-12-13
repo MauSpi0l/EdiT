@@ -1110,3 +1110,21 @@ fn adv63_transition_proof_handles_and_audio(){
  assert_eq!(&full[333*8..(333+8192)*8],part);
  f.request(2,"undo-cut",Action::Undo).unwrap();assert_ne!(frame(149,"back.ppm"),mid);
 }
+
+#[test]
+fn adv62_stack_replay_proof(){
+ use douno_linear_render::clip_fx::{Fx,Kind};
+ use douno_studio::{sequence,Runner,timeline_effects::Motion};
+ let f=Fixture::new_mode(true);let j=f.journal();
+ let frame=|name:&str|{let path=f.0.join(name);sequence::proof(&j,45,96,&path,&Runner::default()).unwrap();fs::read(path).unwrap()};
+ let before=frame("before.ppm");
+ let view=commands::view(&j).unwrap();
+ let item=view.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==RED).unwrap();
+ let douno_core::project_v2::Source::Media(source)=&item.source else{panic!("media")};
+ let motion=Motion{stack:[Kind::Gradient,Kind::Grain,Kind::Blur].map(|kind|Fx{kind,..Default::default()}).to_vec(),..Default::default()};
+ let op=Edit::SetMotion{id:RED.into(),source_sha256:source.clone(),motion};
+ f.request(0,"filters",Action::Edit{ops:vec![op]}).unwrap();
+ let after=frame("filters.ppm");assert_ne!(after,before);
+ f.request(1,"undo",Action::Undo).unwrap();assert_eq!(before,frame("undo.ppm"));
+ f.request(2,"redo",Action::Redo).unwrap();assert_eq!(after,frame("redo.ppm"));
+}

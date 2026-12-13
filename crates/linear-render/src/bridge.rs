@@ -6,6 +6,7 @@ use crate::{
 };
 #[derive(Default)]
 pub(super) struct Workspace {
+    fx: crate::clip_fx::Scratch,
     a: Vec<Pixel>,
     b: Vec<Pixel>,
     mix: Vec<Pixel>,
@@ -15,6 +16,19 @@ pub(super) struct Workspace {
 impl Engine<'_> {
     pub(super) fn active_bridge(&self, f: u64) -> bool {
         self.style.bridges.iter().any(|b| b.active(b.a, f))
+            || self.has_fx
+                && self.tracks.iter().any(|track| {
+                    let i = track.partition_point(|c| c.start_frame <= f);
+                    i > 0 && {
+                        let c = track[i - 1];
+                        f < c.start_frame + c.frames
+                            && self
+                                .style
+                                .layers
+                                .get(&c.id)
+                                .is_some_and(|l| l.stack.iter().any(|fx| fx.active()))
+                    }
+                })
     }
     pub(super) fn pair_frame(&mut self, f: u64, cancel: &dyn Fn() -> bool) -> Result<&Canvas> {
         let mut active = self.active_clips(f)?;
@@ -132,8 +146,50 @@ impl Engine<'_> {
                 );
                 Ok(())
             };
+            let mut layer = |clip: &Clip, time: u64, buf: &mut Vec<Pixel>| -> Result<()> {
+                buf.resize(w * h, Pixel::default());
+                buf.fill(Pixel::default());
+                std::mem::swap(&mut canvas.pixels, buf);
+                let r = draw(clip, time, canvas, true);
+                std::mem::swap(&mut canvas.pixels, buf);
+                r?;
+                if let Some(l) = self.style.layers.get(&clip.id) {
+                    let local = time.saturating_sub(clip.start_frame).min(clip.frames - 1);
+                    if l.stack.iter().any(|fx| fx.active())
+                        && compositor::animated(
+                            &l.opacity_keys,
+                            local.saturating_add(l.key_offsets[4]),
+                            l.opacity,
+                        ) > 0.
+                    {
+                        let fps = &self.p.profile.fps;
+                        ws.fx.apply(
+                            &l.stack,
+                            buf,
+                            w,
+                            h,
+                            local,
+                            local as f32 * fps.den as f32 / fps.num as f32,
+                            cancel,
+                        )?;
+                    }
+                }
+                Ok(())
+            };
             let Some(Bridge { a, b, start, spec }) = tr else {
-                draw(c, f, canvas, false)?;
+                if self
+                    .style
+                    .layers
+                    .get(&c.id)
+                    .is_some_and(|l| l.stack.iter().any(|fx| fx.active()))
+                {
+                    layer(c, f, &mut ws.a)?;
+                    for (p, d) in ws.a.iter().zip(&mut canvas.pixels) {
+                        *d = p.over(*d, compositor::Blend::Normal);
+                    }
+                } else {
+                    draw(c, f, canvas, false)?;
+                }
                 continue;
             };
             let left = track
@@ -146,14 +202,6 @@ impl Engine<'_> {
                 .ok_or("Missing incoming clip")?;
             let index = f - start;
             let len = (spec.duration - 1) as f64;
-            let mut layer = |clip: &Clip, time: u64, buf: &mut Vec<Pixel>| -> Result<()> {
-                buf.resize(w * h, Pixel::default());
-                buf.fill(Pixel::default());
-                std::mem::swap(&mut canvas.pixels, buf);
-                let r = draw(clip, time, canvas, true);
-                std::mem::swap(&mut canvas.pixels, buf);
-                r
-            };
             let (fa, fb) = if spec.kind == Kind::Ramp {
                 let t = index as f64 / len;
                 (

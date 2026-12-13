@@ -73,6 +73,7 @@ fn easing(ui: &mut egui::Ui, e: &mut E) {
 }
 pub fn show(ui: &mut egui::Ui, m: &mut Motion, at: Option<u64>, n: u64, source: u64) {
     masks(ui, m, at);
+    stack(ui, m);
     ui.collapsing("Ancla · PiP · Ken Burns", |ui| {
         for (i, name) in ["Ancla X", "Ancla Y"].iter().enumerate() {
             let mut v = m.optics.anchor[i] as f32 / 10000.;
@@ -375,6 +376,86 @@ fn masks(ui: &mut egui::Ui, m: &mut Motion, at: Option<u64>) {
         }
         if let Some(i) = remove {
             m.paths.remove(i);
+        }
+    });
+}
+
+fn stack(ui: &mut egui::Ui, m: &mut Motion) {
+    use douno_linear_render::clip_fx::{Cost, Edge, Fx, Range, MENU};
+    ui.collapsing(format!("Efectos de vídeo · {}/16", m.stack.len()), |ui| {
+        ui.small("SDR · CPU · después de transformar · fusión normal lineal");
+        if m.stack.len() < 16 {
+            egui::ComboBox::from_id_salt("new_filter")
+                .selected_text("+ Añadir efecto")
+                .show_ui(ui, |ui| {
+                    for &(kind, name) in MENU {
+                        if ui.selectable_label(false, name).clicked() {
+                            m.stack.push(Fx {
+                                kind,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                });
+        }
+        let n = m.stack.len();
+        let mut change = None;
+        for (i, f) in m.stack.iter_mut().enumerate() {
+            ui.push_id(i, |ui| {
+                let name = MENU.iter().find(|x| x.0 == f.kind).unwrap().1;
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut f.enabled, name);
+                    if i > 0 && ui.small_button("↑").clicked() {
+                        change = Some((i, i - 1));
+                    }
+                    if i + 1 < n && ui.small_button("↓").clicked() {
+                        change = Some((i, i + 1));
+                    }
+                    if ui.small_button("Quitar").clicked() {
+                        change = Some((i, i));
+                    }
+                });
+                ui.collapsing("Ajustes", |ui| {
+                    ui.add(egui::Slider::new(&mut f.mix, 0..=1000).text("Mezcla ‰"));
+                    ui.add(egui::Slider::new(&mut f.amount, -1000..=1000).text("Intensidad"));
+                    ui.add(egui::Slider::new(&mut f.radius, 0..=250).text("Tamaño"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut f.mask, "Máscara radial");
+                        ui.color_edit_button_srgb(&mut f.color);
+                        ui.add(egui::DragValue::new(&mut f.seed).prefix("Semilla "));
+                    });
+                    for (v, axis) in f.center.iter_mut().zip(["Centro X ‰", "Centro Y ‰"]) {
+                        ui.add(egui::Slider::new(v, 0..=1000).text(axis));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for (r, label) in [
+                            (Range::All, "Todo"),
+                            (Range::Lights, "Luces"),
+                            (Range::Darks, "Sombras"),
+                        ] {
+                            ui.selectable_value(&mut f.range, r, label);
+                        }
+                    });
+                    if f.descriptor(1080).cost != Cost::Point {
+                        ui.horizontal_wrapped(|ui| {
+                            for (e, label) in [
+                                (Edge::Clamp, "Repetir"),
+                                (Edge::Mirror, "Espejo"),
+                                (Edge::Transparent, "Transparente"),
+                            ] {
+                                ui.selectable_value(&mut f.edge, e, label);
+                            }
+                        });
+                    }
+                });
+            });
+        }
+        if let Some((i, j)) = change {
+            if i == j {
+                m.stack.remove(i);
+            } else {
+                m.stack.swap(i, j);
+            }
         }
     });
 }

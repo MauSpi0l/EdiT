@@ -21,6 +21,8 @@ pub struct Motion {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub channels: BTreeMap<Param, Curve>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack: Vec<douno_linear_render::clip_fx::Fx>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<PathDraft>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stabilization: Option<douno_linear_render::layer_fx::Stabilizer>,
@@ -47,6 +49,7 @@ impl Default for Motion {
             opacity_keys: vec![],
             optics: Default::default(),
             channels: Default::default(),
+            stack: vec![],
             paths: vec![],
             stabilization: None,
         }
@@ -55,6 +58,8 @@ impl Default for Motion {
 impl Motion {
     pub fn validate(&self, frames: u64) -> Result<()> {
         if frames == 0
+            || self.stack.len() > 16
+            || self.stack.iter().any(|fx| !fx.valid())
             || self.paths.len() > 4
             || self.paths.iter().any(|p| p.compile(frames).is_none())
         {
@@ -117,6 +122,7 @@ impl Motion {
         let fit = l.zoom;
         let origin = l.position;
         l.optics = self.optics;
+        l.stack.clone_from(&self.stack);
         l.paths = self
             .paths
             .iter()

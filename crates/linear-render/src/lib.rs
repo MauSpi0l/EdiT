@@ -2,6 +2,7 @@
 pub mod compositor;
 pub mod layer_fx;
 pub mod dissolve;
+pub mod clip_fx;
 mod bridge;
 mod flow_bridge;
 pub mod scene_program;
@@ -83,7 +84,7 @@ mod craft_timeline;
 #[derive(Clone,Copy,Debug,Default,serde::Serialize)]pub struct GraphicsStats{pub updates:u64,pub background_builds:u64,pub background_hits:u64,pub dirty_pixels:u64,pub full_pixels:u64,pub dirty_tiles:u64,pub reused_tiles:u64,pub display_encoded_pixels:u64,pub display_reused_pixels:u64}
 struct GraphicResident{background:Vec<compositor::Pixel>,frame:Option<u64>,keys:Vec<[u8;32]>,scratch:Canvas,display:Option<Vec<u8>>}
 const GRAPHIC_TILE:usize=64;
-pub struct Engine<'a>{pair:bridge::Workspace,graphic_resident:Option<GraphicResident>,graphic_stats:GraphicsStats,graphic_extra:u64,hardware_admission:Vec<douno_media_io::gpu_decode::Admission>,hardware_layers:u64,hardware_in_frame:bool,craft:Option<craft_timeline::Pool>,craft_frames:u64,p:&'a Project,style:Style,sources:BTreeMap<String,Source>,decoders:BTreeMap<u64,Decoder>,canvas:Option<Canvas>,backend:gpu::Backend,tile_size:Option<usize>,proxy_side:Option<u32>,proxies:BTreeMap<u64,proxy::Reader>,proxy_reads:u64,bt:Vec<f32>,srgb:Vec<f32>,hdr:Option<hdr_delivery::Settings>,hdr_sdr:Vec<f32>,hdr_pq:Vec<f32>,hdr_hlg:Vec<f32>,hdr_workspace:Option<tiles::HdrWorkspace>,lut:Option<Lut3d>,default_layer:Layer,tracks:Vec<Vec<&'a Clip>>,cache:frame_cache::Cache,cache_frame:Vec<u8>,pub opens:u64,pub budget:u64,pub peak:u64,pub width:u32,pub height:u32,pub end:u64}
+pub struct Engine<'a>{has_fx:bool,pair:bridge::Workspace,graphic_resident:Option<GraphicResident>,graphic_stats:GraphicsStats,graphic_extra:u64,hardware_admission:Vec<douno_media_io::gpu_decode::Admission>,hardware_layers:u64,hardware_in_frame:bool,craft:Option<craft_timeline::Pool>,craft_frames:u64,p:&'a Project,style:Style,sources:BTreeMap<String,Source>,decoders:BTreeMap<u64,Decoder>,canvas:Option<Canvas>,backend:gpu::Backend,tile_size:Option<usize>,proxy_side:Option<u32>,proxies:BTreeMap<u64,proxy::Reader>,proxy_reads:u64,bt:Vec<f32>,srgb:Vec<f32>,hdr:Option<hdr_delivery::Settings>,hdr_sdr:Vec<f32>,hdr_pq:Vec<f32>,hdr_hlg:Vec<f32>,hdr_workspace:Option<tiles::HdrWorkspace>,lut:Option<Lut3d>,default_layer:Layer,tracks:Vec<Vec<&'a Clip>>,cache:frame_cache::Cache,cache_frame:Vec<u8>,pub opens:u64,pub budget:u64,pub peak:u64,pub width:u32,pub height:u32,pub end:u64}
 impl<'a> Engine<'a>{
  pub fn new(p:&'a Project,style:&Style,preview:Option<u32>,budget:u64,assume:bool)->Result<Self>{Self::new_mode(p,style,preview,budget,assume,false,None)}
  pub fn new_tiled(p:&'a Project,style:&Style,preview:Option<u32>,budget:u64,assume:bool)->Result<Self>{Self::new_mode(p,style,preview,budget,assume,true,None)}
@@ -105,6 +106,11 @@ impl<'a> Engine<'a>{
     }
     extra=decoder_sum+width as u64*height as u64*if tiled{82}else{50};
   }
+  let has_fx=style.layers.values().any(|l|l.stack.iter().any(|f|f.active()));
+  if has_fx {
+    if hdr.is_some()||style.render.provider==tiles::Provider::Gpu{return Err("Clip filters require SDR CPU composition".into())}
+    extra+=width as u64*height as u64*if !style.bridges.is_empty(){32}else if tiled{80}else{48};
+  }
   let fixed=extra+decoder_sum+index_bytes+8*1024*1024+lut_budget+if hdr.is_some(){width as u64*height as u64*6}else{0};let provider=if tiled{style.render.provider}else{tiles::Provider::Cpu};let mut tile=style.render.tile_size;
   if tiled{while tile>32&&fixed+tiles::bytes(width as usize,height as usize,tile,tiles::halo(style),provider)+tiles::scene_extra(width as usize,height as usize,tile,style)>budget{tile=(tile/2).max(32);}}
   let base=fixed+if tiled{tiles::bytes(width as usize,height as usize,tile,tiles::halo(style),provider)+tiles::scene_extra(width as usize,height as usize,tile,style)}else{width as u64*height as u64*38+tiles::scene_extra(width as usize,height as usize,(width.max(height))as usize,style)};let max_source=sources.values().map(|s|s.bytes()as u64).max().unwrap_or(0);let reserve=max_source.saturating_mul(4);let cache_budget=if !tiled&&preview.is_some()&&style.render.proxy_dir.is_none()&&budget.saturating_sub(base)>reserve{(budget-base-reserve).min(douno_performance::detect().cache_mib*1048576)}else{0};let peak=base+if cache_budget>0{reserve+cache_budget}else{0};if peak>budget{return Err(format!("estimated application-owned buffers require {} MiB; budget {} MiB; final quality never reduced",peak.div_ceil(1048576),budget/1048576).into())}
@@ -113,7 +119,7 @@ impl<'a> Engine<'a>{
   let hdr_workspace=if hdr.is_some(){Some(tiles::HdrWorkspace::new(width as usize,height as usize,tile+2*tiles::halo(style),backend.enabled())?)}else{None};
   let(hdr_sdr,hdr_pq)=hdr.as_ref().map(hdr_pipeline::tables).unwrap_or_default();let hdr_hlg=if sources.values().any(|s|s.hdr_signal==Some(hdr_pipeline::Signal::Hlg2020)){hdr_pipeline::hlg_table()}else{vec![]};
   let mut stored=style.clone();if let Some(cfg)=&hdr{for clips in &tracks{for clip in clips{if let Some(camera)=&sources[&clip.asset_id].camera_log{let scale=(cfg.white_nits/10000.)as f32;stored.layers.entry(clip.id).or_default().camera_matrix=Some(camera.matrix.map(|r|r.map(|v|v*scale)));}}}}
-   Ok(Self{pair:Default::default(),graphic_resident:None,graphic_stats:GraphicsStats::default(),graphic_extra:tiles::scene_extra(width as usize,height as usize,if tiled{tile}else{width.max(height)as usize},style),hardware_admission:Vec::new(),hardware_layers:0,hardware_in_frame:false,craft:None,craft_frames:0,p,style:stored,hdr,hdr_sdr,hdr_pq,hdr_hlg,hdr_workspace,sources,decoders:BTreeMap::new(),canvas:if tiled{None}else{Some(Canvas::new(width as usize,height as usize)?)},backend,tile_size:tiled.then_some(tile),proxy_side:preview.filter(|_|style.render.proxy_dir.is_some()),proxies:BTreeMap::new(),proxy_reads:0,bt:compositor::transfer_table(Transfer::Bt709),srgb:compositor::transfer_table(Transfer::Srgb),lut,default_layer:Layer::default(),tracks,cache:frame_cache::Cache::new(cache_budget as usize),cache_frame:Vec::new(),opens:0,budget,peak,width,height,end})
+   Ok(Self{has_fx,pair:Default::default(),graphic_resident:None,graphic_stats:GraphicsStats::default(),graphic_extra:tiles::scene_extra(width as usize,height as usize,if tiled{tile}else{width.max(height)as usize},style),hardware_admission:Vec::new(),hardware_layers:0,hardware_in_frame:false,craft:None,craft_frames:0,p,style:stored,hdr,hdr_sdr,hdr_pq,hdr_hlg,hdr_workspace,sources,decoders:BTreeMap::new(),canvas:if tiled{None}else{Some(Canvas::new(width as usize,height as usize)?)},backend,tile_size:tiled.then_some(tile),proxy_side:preview.filter(|_|style.render.proxy_dir.is_some()),proxies:BTreeMap::new(),proxy_reads:0,bt:compositor::transfer_table(Transfer::Bt709),srgb:compositor::transfer_table(Transfer::Srgb),lut,default_layer:Layer::default(),tracks,cache:frame_cache::Cache::new(cache_budget as usize),cache_frame:Vec::new(),opens:0,budget,peak,width,height,end})
  }
  /// Only the graphic overlay is replaceable; all video/color/decoder state stays resident.
  pub fn replace_graphics(&mut self,motion:douno_motion_graphics::Scene,mattes:Vec<graphic_matte::GraphicMatte>,titles:Vec<spatial_title::Title>)->Result<()>{
