@@ -180,7 +180,7 @@ fn mixed_hdr_sequence_delivery(){
  let proof=dir.join("proof.ppm");sequence::proof_hdr(&journal,40,&proof,&r,&cfg).unwrap();assert!(fs::read(proof).unwrap().starts_with(b"P6\n320 180\n255\n"));
  let view=commands::view(&journal).unwrap();let item=view.document.sequence.tracks.iter().find(|t|t.role==douno_core::project_v2::Role::Video).unwrap().items.first().unwrap();
  let douno_core::project_v2::Source::Media(source)=&item.source else{panic!("media")};
- let motion=timeline_effects::Motion{zoom_ppm:1000000,x_ppm:0,y_ppm:0,rotation_mdeg:0,opacity_ppm:1000000,exposure_milli_ev:1000,opacity_keys:vec![]};
+ let motion=timeline_effects::Motion{zoom_ppm:1000000,x_ppm:0,y_ppm:0,rotation_mdeg:0,opacity_ppm:1000000,exposure_milli_ev:1000,opacity_keys:vec![],..Default::default()};
  commands::commit(&journal,commands::Request{expected_revision:0,request_id:"hdr-motion".into(),change:commands::Action::Edit{ops:vec![commands::Edit::SetMotion{id:item.id.clone(),source_sha256:source.clone(),motion}]}}).unwrap();
  commands::commit(&journal,commands::Request{expected_revision:1,request_id:"hdr-mask".into(),change:commands::Action::Edit{ops:vec![commands::Edit::SetRotoMask{id:item.id.clone(),source_sha256:source.clone(),points_ppm:vec![[0,0],[750000,0],[750000,1000000],[0,1000000]],feather_ppm:0}]}}).unwrap();
  let edited=dir.join("edited-pq.mp4");let edited_rep=sequence::render_hdr(&journal,&edited,&cache,&r,128,&cfg).unwrap();assert_eq!(edited_rep["revision"],2);assert_eq!(edited_rep["frames"],60);assert_eq!(edited_rep["samples_per_channel"],96000);

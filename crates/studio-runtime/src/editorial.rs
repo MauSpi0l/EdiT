@@ -270,7 +270,7 @@ pub(crate) fn static_steps(
                 id,
                 source_sha256,
                 motion,
-            } if motion.opacity_keys.is_empty() => (id, source_sha256),
+            } if motion.opacity_keys.is_empty()&&motion.channels.is_empty()&&motion.stabilization.is_none()&&motion.paths.iter().all(|p|p.points.len()==1) => (id, source_sha256),
             Edit::SetColorProgram {
                 id,
                 source_sha256,

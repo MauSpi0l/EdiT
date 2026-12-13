@@ -11,14 +11,33 @@ impl Drop for Admission{fn drop(&mut self){OWNER.store(false,Ordering::Release);
 fn admit()->Result<Admission>{OWNER.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).map_err(|_|err("Previous native A/V session still draining"))?;Ok(Admission)}
 #[derive(Clone,Debug,Default)]
 pub struct Snapshot{pub frame:u64,pub presented:u64,pub skipped:u64,pub underruns:u64,pub lock_misses:u64,pub ended:bool,pub error:Option<String>,pub loudness:Option<audio_loudness::LiveReading>}
-struct Audio{queue:VecDeque<[f32;2]>,submitted:u64,audible:u64,lag:u64,started:bool,playout_end:Option<Instant>}
-struct Shared{cancel:AtomicBool,fault:AtomicBool,miss:AtomicU64,under:AtomicU64,audio:Mutex<Audio>,status:Mutex<Snapshot>,receipt:Mutex<Option<Value>>}
+#[derive(Default)]
+struct Cursor {generation:AtomicU64,submitted:AtomicU64,end_ns:AtomicU64,lag:AtomicU64}
+impl Cursor{
+ // Only the device callback publishes. Readers skip a torn snapshot.
+ fn publish(&self,submitted:u64,end:Duration,lag:u64){
+    self.generation.fetch_add(1,Ordering::SeqCst);
+    self.submitted.store(submitted,Ordering::SeqCst);
+    self.end_ns.store(end.as_nanos().min(u64::MAX as u128) as u64,Ordering::SeqCst);
+    self.lag.store(lag,Ordering::SeqCst);
+    self.generation.fetch_add(1,Ordering::SeqCst);
+ }
+ fn read(&self,epoch:Instant)->Option<(u64,Instant,u64)>{
+    let before=self.generation.load(Ordering::SeqCst);
+    if before&1!=0{return None}
+    let submitted=self.submitted.load(Ordering::SeqCst);
+    let end=epoch.checked_add(Duration::from_nanos(self.end_ns.load(Ordering::SeqCst)))?;
+    let lag=self.lag.load(Ordering::SeqCst);
+    (before==self.generation.load(Ordering::SeqCst)).then_some((submitted,end,lag))
+ }
+}
+struct Shared{cancel:AtomicBool,fault:AtomicBool,under:AtomicU64,cursor:Cursor,status:Mutex<Snapshot>,receipt:Mutex<Option<Value>>}
 pub struct Session{shared:Arc<Shared>}
 pub fn available()->bool{cfg!(windows)&&native_hdr_monitor::available()&&resident_hdr::requested()&&!OWNER.load(Ordering::Acquire)}
 impl Session{
  pub fn start(journal:PathBuf,rev:u64,digest:String,first:u64,mix:sequence_audio::Mix)->Result<Self>{
   if !available(){return Err(err("Native resident HDR unavailable or previous session draining"))}let admission=admit()?;
-  let shared=Arc::new(Shared{cancel:AtomicBool::new(false),fault:AtomicBool::new(false),miss:AtomicU64::new(0),under:AtomicU64::new(0),audio:Mutex::new(Audio{queue:VecDeque::with_capacity(CAP),submitted:0,audible:0,lag:0,started:false,playout_end:None}),status:Mutex::new(Snapshot{frame:first,..Default::default()}),receipt:Mutex::new(None)});
+  let shared=Arc::new(Shared{cancel:AtomicBool::new(false),fault:AtomicBool::new(false),under:AtomicU64::new(0),cursor:Default::default(),status:Mutex::new(Snapshot{frame:first,..Default::default()}),receipt:Mutex::new(None)});
   let s=shared.clone();std::thread::Builder::new().name("edit-native-av".into()).spawn(move||{
    let _admission=admission;
    if let Err(e)=run(&s,&journal,rev,&digest,first,mix){if !s.cancel.load(Ordering::Acquire){s.status.lock().unwrap().error=Some(e.to_string());}}
@@ -39,15 +58,19 @@ fn run(s:&Arc<Shared>,j:&Path,rev:u64,digest:&str,first:u64,mix:sequence_audio::
  let admission=transport.start(j,rev,digest.into(),generation.into(),first)?;let cap=admission["max_batch"].as_u64().ok_or("Invalid native batch capacity")?.min(4)as u32;
  if cap==0||duration==0{return Err(err("Empty native A/V"))}
  let(device,cfg)=playback::output_device()?;let cb=s.clone();let fault=s.clone();
+ let (mut writer,mut reader)=douno_linear_render::spsc_pcm::channel(CAP)?;
+ let epoch=Instant::now();let mut sent=0u64;let mut audible=0u64;
  let stream=device.build_output_stream(&cfg,move|data:&mut[f32],info:&cpal::OutputCallbackInfo|{
   data.fill(0.);if cb.cancel.load(Ordering::Acquire)||cb.fault.load(Ordering::Acquire){return}
-  let Ok(mut a)=cb.audio.try_lock()else{cb.miss.fetch_add(1,Ordering::Relaxed);return};
-  if !a.started{return}
   let lag=info.timestamp().playback.duration_since(&info.timestamp().callback).map(|v|(v.as_secs_f64()*48000.).round()as u64).unwrap_or(0);
-  let now=Instant::now();a.lag=lag;a.audible=a.audible.max(estimated_audible(a.submitted,a.playout_end,now));
-  let want=(data.len()/2).min(duration.saturating_sub(a.submitted)as usize);
-  let mut got=0usize;for p in data.chunks_exact_mut(2).take(want){let Some(v)=a.queue.pop_front()else{break};p.copy_from_slice(&v);got+=1}
-  a.submitted+=got as u64;if got>0{a.playout_end=Some(now+Duration::from_secs_f64((lag+got as u64)as f64/48000.));}if got<want{cb.under.fetch_add(1,Ordering::Relaxed);}
+  let want=(data.len()/2).min(duration.saturating_sub(sent)as usize);
+  let got=reader.pop_interleaved(&mut data[..want*2]);
+  if got>0{
+   sent+=got as u64;
+   let end=epoch.elapsed()+Duration::from_secs_f64((lag+got as u64)as f64/48000.);
+   cb.cursor.publish(sent,end,lag);
+  }
+  if got<want{cb.under.fetch_add(1,Ordering::Relaxed);}
  },move|_|{fault.fault.store(true,Ordering::Release)},None)?;
  let mut next=first;let mut release=first;let mut pending=false;let mut windows:VecDeque<(u64,u64)>=VecDeque::new();let mut rows=VecDeque::new();let mut requested=None;let mut last=None;let mut started=false;let mut finished=None;let mut held=None;let mut loudness_invalid=false;let mut progress=Instant::now();
  loop{
@@ -57,11 +80,13 @@ fn run(s:&Arc<Shared>,j:&Path,rev:u64,digest:&str,first:u64,mix:sequence_audio::
   // A decoded window is admitted only when the bounded ring has enough credit.
   if let Some((start,end,pcm,readings))=held.take(){
    if pcm.len()!=clock.bytes(start,end)?||pcm.len()/8>CAP{return Err(err("Native PCM window outside ring budget"))}
-   let credit=s.audio.lock().unwrap().queue.len()+pcm.len()/8<=CAP;if !credit{held=Some((start,end,pcm,readings));}
-   else{let mut scratch=[[0f32;2];256];for chunk in pcm.chunks(2048){let count=chunk.len()/8;for (dst,p) in scratch[..count].iter_mut().zip(chunk.chunks_exact(8)){let l=f32::from_le_bytes(p[..4].try_into().unwrap());let r=f32::from_le_bytes(p[4..].try_into().unwrap());if !l.is_finite()||!r.is_finite()||l.abs()>1.||r.abs()>1.{return Err(err("Invalid native PCM"))}*dst=[l,r];}let mut a=s.audio.lock().unwrap();a.queue.extend(scratch[..count].iter().copied());}if let Some(r)=readings{rows.extend(r);}else{loudness_invalid=true;rows.clear();}windows.push_back((start,end));pending=false;}
+   let credit=writer.queued()+pcm.len()/8<=CAP;if !credit{held=Some((start,end,pcm,readings));}
+   else{let mut scratch=[[0f32;2];256];for chunk in pcm.chunks(2048){let count=chunk.len()/8;for (dst,p) in scratch[..count].iter_mut().zip(chunk.chunks_exact(8)){let l=f32::from_le_bytes(p[..4].try_into().unwrap());let r=f32::from_le_bytes(p[4..].try_into().unwrap());if !l.is_finite()||!r.is_finite()||l.abs()>1.||r.abs()>1.{return Err(err("Invalid native PCM"))}*dst=[l,r];}if writer.push(&scratch[..count])!=count{return Err(err("Native PCM queue closed"))}}if let Some(r)=readings{rows.extend(r);}else{loudness_invalid=true;rows.clear();}windows.push_back((start,end));pending=false;}
   }
-  if !started&&(windows.len()>=2||(!windows.is_empty()&&next==total&&!pending)){s.audio.lock().unwrap().started=true;stream.play()?;started=true;}
-  let (submitted,audible,lag,queued)={let mut a=s.audio.lock().unwrap();a.audible=a.audible.max(estimated_audible(a.submitted,a.playout_end,Instant::now()));(a.submitted,a.audible,a.lag,a.queue.len())};
+  if !started&&(windows.len()>=2||(!windows.is_empty()&&next==total&&!pending)){stream.play()?;started=true;}
+  let Some((submitted,end,lag))=s.cursor.read(epoch)else{std::thread::yield_now();continue};
+  audible=audible.max(estimated_audible(submitted,Some(end),Instant::now()));
+  let queued=writer.queued();
   let frame=frame_at(clock,first,total,audible)?;
   if started&&requested.is_none(){
    // Retire only complete windows, after any outstanding presentation receipt.
@@ -77,7 +102,7 @@ fn run(s:&Arc<Shared>,j:&Path,rev:u64,digest:&str,first:u64,mix:sequence_audio::
     transport.submit(generation,next,count,release,mix.clone())?;next+=count as u64;pending=true;progress=Instant::now();
    }
   }
-  {let mut st=s.status.lock().unwrap();st.frame=frame;st.underruns=s.under.load(Ordering::Relaxed);st.lock_misses=s.miss.load(Ordering::Relaxed);if loudness_invalid{st.loudness=None;}else{while rows.front().is_some_and(|r|r.end_frame<=audible){st.loudness=rows.pop_front();}}}
+  {let mut st=s.status.lock().unwrap();st.frame=frame;st.underruns=s.under.load(Ordering::Relaxed);st.lock_misses=0;if loudness_invalid{st.loudness=None;}else{while rows.front().is_some_and(|r|r.end_frame<=audible){st.loudness=rows.pop_front();}}}
   if submitted==duration&&started{
    let t=*finished.get_or_insert_with(Instant::now);
    if t.elapsed()>=Duration::from_secs_f64(lag as f64/48000.+0.02){let mut st=s.status.lock().unwrap();st.frame=total-1;st.ended=true;if !loudness_invalid{while rows.front().is_some_and(|r|r.end_frame<=duration){st.loudness=rows.pop_front();}}return Ok(())}
@@ -91,3 +116,17 @@ fn run(s:&Arc<Shared>,j:&Path,rev:u64,digest:&str,first:u64,mix:sequence_audio::
 #[test]fn native_av_admission_is_exclusive(){let a=admit().unwrap();assert!(admit().is_err());drop(a);let b=admit().unwrap();drop(b);}
 
 #[test]fn native_av_audible_tail_advances_without_new_pcm(){let now=Instant::now();let end=now+Duration::from_millis(100);assert_eq!(estimated_audible(4800,Some(end),now),0);assert!((estimated_audible(4800,Some(end),now+Duration::from_millis(50))as i64-2400).abs()<=1);assert_eq!(estimated_audible(4800,Some(end),end),4800);}
+
+#[test]
+fn native_clock_and_callback_ring(){
+ let epoch=Instant::now();let cursor=Cursor::default();
+ let (mut tx,mut rx)=douno_linear_render::spsc_pcm::channel(CAP).unwrap();
+ assert_eq!(tx.push(&[[0.25,-0.25];512]),512);
+ let mut data=[0.;2048];let got=rx.pop_interleaved(&mut data);
+ assert_eq!(got,512);assert_eq!(tx.queued(),0);
+ assert!(data[1024..].iter().all(|v|*v==0.));
+ cursor.publish(got as u64,Duration::from_millis(12),64);
+ let (n,end,lag)=cursor.read(epoch).unwrap();
+ assert_eq!((n,lag),(512,64));assert_eq!(estimated_audible(n,Some(end),end),512);
+ cursor.generation.store(3,Ordering::SeqCst);assert!(cursor.read(epoch).is_none());
+}
