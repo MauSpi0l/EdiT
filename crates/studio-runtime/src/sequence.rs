@@ -212,6 +212,27 @@ pub fn render_hdr_checked(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_m
 pub fn render_mixed(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,mix:&sequence_audio::Mix,blocks:&Path,block_budget_mib:u64)->Result<Value>{
     render_mode(journal,out,cache,r,budget_mib,None,None,Some((mix,blocks,block_budget_mib)))
 }
+/// Studio full-program delivery. Monitor solo and WAV stem selection must
+/// never leak into an MP4. Both color paths bind the same audio snapshot.
+pub fn render_program(
+    journal: &Path, out: &Path, cache: &Path, r: &Runner, budget_mib: u64,
+    mix: &sequence_audio::Mix, blocks: &Path, block_budget_mib: u64,
+    hdr: Option<&linear::hdr_delivery::Settings>, expected: (u64, String),
+) -> Result<Value> {
+    if let Some(cfg) = hdr {
+        cfg.validate()?;
+        if cfg.mode != "pq" || cfg.white_nits > cfg.peak_nits {
+            return Err(err("HDR requires PQ and diffuse white at or below peak"));
+        }
+    }
+    let mut program = mix.clone();
+    program.stem_role = None;
+    for track in program.tracks.values_mut() {
+        track.solo = false;
+    }
+    render_mode(journal, out, cache, r, budget_mib, Some(expected), hdr,
+        Some((&program, blocks, block_budget_mib)))
+}
 fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>,hdr:Option<&linear::hdr_delivery::Settings>,native:Option<(&sequence_audio::Mix,&Path,u64)>)->Result<Value>{
     if out.exists()||out.extension().and_then(|v|v.to_str())!=Some("mp4")||!(64..=32768).contains(&budget_mib){return Err(err("New MP4 and valid cache budget required"))}
     let p=prepare_mode(journal,r,hdr)?;
