@@ -1167,6 +1167,23 @@ fn adv78_indexed_reuse_and_cancel(){
  let f=Fixture::new_mode(true);let j=f.journal();let r=Runner::default();
  let first=sequence::build_indexed(&j,&r).unwrap();assert!(first.1>0);
  assert_eq!(first,sequence::build_indexed(&j,&r).unwrap());
+ let session=douno_studio::preview::Session::new();
+ let rgb=|indexed|{
+ session.request_indexed(j.clone(),0,first.0.clone(),45,douno_studio::preview::Mode::Fast,false,indexed);
+ for _ in 0..3000{if let Some(frame)=session.take(){return frame.unwrap().rgb;}std::thread::sleep(std::time::Duration::from_millis(10));}
+ panic!("timeout")
+ };
+ assert_eq!(rgb(false),rgb(true));
  r.cancel.store(true,std::sync::atomic::Ordering::Relaxed);
  assert!(sequence::build_indexed(&j,&r).is_err());
+}
+
+#[test]
+fn adv79_usage_all_versions(){
+ let f=Fixture::new();
+ edit_op(&f,0,"duplicate",Edit::DuplicateSequence{id:"VersionB".into()}).unwrap();
+ let d=commands::view(&f.journal()).unwrap().document;
+ let index=douno_studio::usage::index(&d,4800).unwrap();
+ let used=index.values().find(|u|u.path.ends_with("red.mp4")).unwrap();
+ assert_eq!(used.sequences.len(),2);assert_eq!(used.intervals.len(),1);assert!(!used.unused());
 }

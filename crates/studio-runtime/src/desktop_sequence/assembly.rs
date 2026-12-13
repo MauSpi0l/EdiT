@@ -9,6 +9,10 @@ use studio::{
 #[derive(Default)]
 pub(super) struct Desk {
     pub queue: Vec<PathBuf>,
+    usage_key:String,
+    usage:Vec<(String,studio::usage::Usage)>,
+    unused_only:bool,
+    usage_error:String,
     pub still: u64,
     pub ingest: bool,
     pub listen: Option<(u64, u64)>,
@@ -51,6 +55,28 @@ impl Desk {
             format!("Bandeja de medios · {} por importar", self.queue.len()),
             |ui| {
                 ui.small("Arrastra video, audio o fotos al montaje. Conserva los originales.");
+                ui.collapsing("Uso de originales en el proyecto",|ui|{
+                    if self.usage_key!=v.status.document_sha256 {
+                        self.usage_key.clone_from(&v.status.document_sha256);
+                        self.usage.clear();self.usage_error.clear();
+                        match studio::usage::index(&v.document,0){
+                            Ok(index)=>self.usage=index.into_iter().collect(),
+                            Err(e)=>self.usage_error=e.to_string(),
+                        }
+                        self.usage.sort_by_key(|(_,u)|!u.unused());
+                    }
+                    if !self.usage_error.is_empty(){ui.label(&self.usage_error);return;}
+                    let unused=self.usage.partition_point(|(_,u)|u.unused());
+                    ui.checkbox(&mut self.unused_only,format!("Sólo sin usar · {unused} de {}",self.usage.len()));
+                    let n=if self.unused_only{unused}else{self.usage.len()};
+                    egui::ScrollArea::vertical().max_height(180.).show_rows(ui,22.,n,|ui,range|{
+                        for (id,u) in &self.usage[range]{
+                            let name=std::path::Path::new(&u.path).file_name().unwrap_or_default().to_string_lossy();
+                            ui.add(egui::Label::new(format!("{} sec. · {} subclips · {name}",u.sequences.len(),u.subclips.len())).truncate())
+                             .on_hover_text(format!("{}\n{}\n{}\n{} intervalos de fuente",u.path,id,u.sequences.iter().cloned().collect::<Vec<_>>().join(", "),u.intervals.len()));
+                        }
+                    });
+                });
                 if !self.queue.is_empty() {
                     if self.still == 0 {
                         self.still = 90
