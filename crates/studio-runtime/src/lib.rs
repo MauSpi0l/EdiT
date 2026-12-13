@@ -11,6 +11,7 @@ pub mod migration;
 pub mod commands;
 pub mod sequence;
 pub mod timeline_effects;
+pub mod roles;
 pub mod timeline_plan;
 pub mod timeline_tracking;
 pub mod editorial_correlation;

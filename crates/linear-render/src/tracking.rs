@@ -278,3 +278,42 @@ pub fn source_raster(asset:&douno_core::Asset,sample:u64,assume:bool,cancel:&dyn
   }
   lease.verify(cancel)?;Ok((w,h,output,opens))
  }
+
+/// Sequential working set of two proxy planes, one decoder map for the whole range.
+pub fn camera_path(asset:&douno_core::Asset,samples:&[u64],assume:bool,cancel:&dyn Fn()->bool)->Result<Vec<[f64;2]>>{
+ if !(2..=120).contains(&samples.len())||samples.windows(2).any(|w|w[0]>=w[1]){return Err("Invalid camera analysis window".into())}
+ let lease=douno_media_io::verified_lease::VerifiedMediaLease::open(&asset.path,&asset.id,cancel)?;
+ let source=crate::source::Source::inspect(asset,assume,Some(192))?;
+ let(w,h)=(source.w,source.h);
+ if w.min(h)<32||w.max(h)>192{return Err("Invalid camera proxy".into())}
+ let mut dec=std::collections::BTreeMap::new();let mut opens=0;let mut prev=Vec::new();let mut path=vec![[0.,0.]];
+ for &sample in samples{
+ lease.verify(cancel)?;crate::source::load_at(&mut dec,1,&source,source.ordinal(sample)?,&mut opens,cancel)?;
+ let raw=&dec[&1].raw;if raw.len()!=w*h*8{return Err("Invalid camera raster".into())}
+ let gray:Vec<u8>=raw.chunks_exact(8).map(|q|((54*q[1] as u32+183*q[3] as u32+19*q[5] as u32)>>8)as u8).collect();
+ if !prev.is_empty(){
+ let [dx,dy]=camera_shift(&prev,&gray,w,h)?;
+ let p=path.last().unwrap();path.push([p[0]+dx/w as f64,p[1]+dy/h as f64]);
+ }
+ prev=gray;
+ }
+ lease.verify(cancel)?;Ok(path)
+}
+fn camera_shift(a:&[u8],b:&[u8],w:usize,h:usize)->Result<[f64;2]>{
+ let mut votes=vec![];
+ for j in 1..=4{for i in 1..=5{
+ let(x,y)=(i*w/6,j*h/5);
+ let hit=locate(a,b,w,h,x,y,4,6)?;
+ if hit.accepted{votes.push([hit.x as f64-x as f64,hit.y as f64-y as f64]);}
+ }}
+ let close=|p:&[f64;2],q:&[f64;2]|(p[0]-q[0]).hypot(p[1]-q[1])<=1.5;
+ let center=votes.iter().max_by_key(|p|votes.iter().filter(|q|close(p,q)).count()).ok_or("No reliable camera points")?;
+ let inliers:Vec<_>=votes.iter().filter(|q|close(center,q)).collect();
+ if inliers.len()<5||inliers.len()*2<=votes.len(){return Err("Ambiguous camera motion".into())}
+ Ok(std::array::from_fn(|k|inliers.iter().map(|v|v[k]).sum::<f64>()/inliers.len() as f64))
+}
+#[test]fn robust_translation(){
+ let mut a=vec![0u8;96*72];let mut b=a.clone();
+ for y in 0..70{for x in 0..93{a[y*96+x]=((x*67+y*103+x*y*29)%251)as u8;b[(y+2)*96+x+3]=a[y*96+x];}}
+ assert_eq!(camera_shift(&a,&b,96,72).unwrap(),[3.,2.]);assert!(camera_shift(&a,&vec![0;96*72],96,72).is_err());
+}

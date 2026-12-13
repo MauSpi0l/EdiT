@@ -20,6 +20,7 @@ fn region(ui:&mut egui::Ui,r:&mut Option<Region>){
  if let Some(r)=r{ui.checkbox(&mut r.ellipse,"Elipse");for (i,label) in ["X","Y"].into_iter().enumerate(){ui.add(egui::Slider::new(&mut r.center_ppm[i],0..=1000000).text(format!("Centro {label} ppm")));ui.add(egui::Slider::new(&mut r.size_ppm[i],1000..=4000000).text(format!("Tamaño {label} ppm")));}ui.add(egui::Slider::new(&mut r.feather_ppm,0..=1000000).text("Suavidad ppm"));ui.small(format!("{} claves de centro conservadas",r.centers.len()));}
 }
 fn visual(ui:&mut egui::Ui,g:&mut VisualGrade){
+ super::wheels::show(ui,&mut g.primaries);
  ui.add(egui::Slider::new(&mut g.exposure_milli_ev,-4000..=4000).text("Exposición mEV"));
  ui.add(egui::Slider::new(&mut g.saturation_ppm,0..=3000000).text("Saturación ppm"));
  ui.add(egui::Slider::new(&mut g.contrast_ppm,400000..=2500000).text("Contraste ppm"));

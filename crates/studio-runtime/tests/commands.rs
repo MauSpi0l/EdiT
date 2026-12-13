@@ -210,7 +210,7 @@ fn raster_and_contours_render_and_undo(){
  let f=Fixture::new();let before=douno_studio::timeline_plan::plan(&f.journal(),0,12).unwrap();let view=commands::view(&f.journal()).unwrap();
  let item=view.document.sequence.tracks.iter().flat_map(|t|&t.items).find(|i|i.id==RED).unwrap();
  let douno_core::project_v2::Source::Media(source)=&item.source else{panic!("media")};
- let motion=douno_studio::timeline_effects::Motion{zoom_ppm:1000000,x_ppm:0,y_ppm:0,rotation_mdeg:0,opacity_ppm:1000000,exposure_milli_ev:1000,opacity_keys:vec![]};
+ let motion=douno_studio::timeline_effects::Motion{zoom_ppm:1000000,x_ppm:0,y_ppm:0,rotation_mdeg:0,opacity_ppm:1000000,exposure_milli_ev:1000,opacity_keys:vec![],..Default::default()};
  let op=Edit::SetMotion{id:RED.into(),source_sha256:source.clone(),motion};
  f.request(0,"motion",Action::Edit{ops:vec![op]}).unwrap();
  let after=douno_studio::timeline_plan::plan(&f.journal(),0,12).unwrap();
@@ -1059,4 +1059,31 @@ fn organization_position_overwrite_and_stacking(){
  f.request(0,"position-setup",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::InsertMedia{id:"pos-a".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:None,start_frame:10,frames:10,source_start:0},Edit::InsertMedia{id:"pos-b".into(),asset,video_track:"V2".into(),dialogue_track:None,start_frame:30,frames:20,source_start:0}]}).unwrap();
  edit_op(&f,1,"position",Edit::PositionVideo{id:"pos-a".into(),track:"V2".into(),start_frame:35,prefix:"pos".into()}).unwrap();let d=get();assert_eq!(item(&d,"pos-a").timeline.start.ticks,35);assert_eq!(item(&d,"pos-b").timeline.end_exclusive.ticks,35);
  edit_op(&f,2,"stack",Edit::StackVideo{id:"pos-a".into(),new_track:"Upper".into()}).unwrap();let n=get();assert_eq!(item(&n,"pos-a").timeline,item(&d,"pos-a").timeline);assert!(n.sequence.tracks.iter().find(|t|t.id=="Upper").unwrap().items.iter().any(|i|i.id=="pos-a"));
+}
+
+#[test]
+fn adv_roles_markers_audio_and_visual_replay(){
+ use douno_studio::{roles::{Roles,Label,markers},sequence,sequence_audio,Runner};
+ use douno_core::project_v2::Role;
+ let f=Fixture::new_mode(true);let j=f.journal();let r=Runner::default();
+ let doc=||commands::view(&j).unwrap().document;
+ let mut label=Label{name:"Entrevista".into(),color:[100,77,91],parent:Some("video".into()),enabled:true};
+ let set=|l:Label|Edit::DefineRole{id:"interview".into(),label:l};
+ let proof=|name:&str|{let path=f.0.join(name);sequence::proof(&j,20,96,&path,&r).unwrap();fs::read(path).unwrap()};
+ let original=proof("original.ppm");
+ f.request(0,"roles",Action::Edit{ops:vec![set(label.clone()),Edit::AssignRole{id:RED.into(),role:"interview".into()},Edit::IndexMarker{frame:20,text:Some("Toma".into())}]}).unwrap();
+ assert_eq!(markers(&doc()).unwrap()[&20],"Toma");
+ let mut cycle=label.clone();cycle.parent=Some("interview".into());assert!(commands::apply(&doc(),&[set(cycle)]).is_err());
+ label.name="Plano".into();label.enabled=false;
+ f.request(1,"disable",Action::Edit{ops:vec![set(label)]}).unwrap();
+ let roles=Roles::load(&doc()).unwrap();assert_eq!(roles.path(roles.id(RED,&Role::Video)),"Video › Plano");
+ assert_ne!(original,proof("hidden.ppm"));
+ f.request(2,"restore",Action::Undo).unwrap();assert_eq!(original,proof("restored.ppm"));
+ let cache=f.0.join("cache");fs::create_dir(&cache).unwrap();
+ let mix=sequence_audio::Mix{stem_role:Some("music".into()),raw_dialogue:true,..Default::default()};
+ let audio=|name:&str|{let out=f.0.join(name);sequence_audio::render(&j,&out,&cache,16000,16000,&mix,&r,128).unwrap();fs::read(out).unwrap()};
+ assert!(audio("music.raw").iter().any(|v|*v!=0));
+ let mut parent=roles.labels["audio"].clone();parent.enabled=false;
+ f.request(3,"mute",Action::Edit{ops:vec![Edit::DefineRole{id:"audio".into(),label:parent}]}).unwrap();
+ assert!(audio("muted.raw").iter().all(|v|*v==0));
 }

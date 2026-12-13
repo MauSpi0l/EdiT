@@ -13,11 +13,11 @@ impl Pixel {
  pub fn straight(self)->[f32;3]{if self.a>1e-8{self.rgb.map(|v|v/self.a)}else{[0.;3]}}
  pub fn opacity(self,a:f32)->Self{Self{rgb:self.rgb.map(|v|v*a),a:self.a*a}}
  pub fn over(self,b:Self,mode:Blend)->Self{
-  if self.a<=0.{return b}if matches!(mode,Blend::Normal){return Self{rgb:std::array::from_fn(|i|self.rgb[i]+b.rgb[i]*(1.-self.a)),a:self.a+b.a*(1.-self.a)}}let s=self.straight();let d=b.straight();let rgb=std::array::from_fn(|i|{let blend=match mode{Blend::Normal=>s[i],Blend::Multiply=>s[i]*d[i],Blend::Screen=>1.-(1.-s[i])*(1.-d[i]),Blend::Overlay=>if d[i]<=0.5{2.*s[i]*d[i]}else{1.-2.*(1.-s[i])*(1.-d[i])},Blend::Add=>(s[i]+d[i]).min(1.)};(1.-b.a)*self.rgb[i]+(1.-self.a)*b.rgb[i]+self.a*b.a*blend});Self{rgb,a:self.a+b.a*(1.-self.a)}
+  if self.a<=0.{return b}if matches!(mode,Blend::Normal){return Self{rgb:std::array::from_fn(|i|self.rgb[i]+b.rgb[i]*(1.-self.a)),a:self.a+b.a*(1.-self.a)}}let s=self.straight();let d=b.straight();let values=crate::layer_fx::blend(mode,s,d);let rgb=std::array::from_fn(|i|{let blend=values[i];(1.-b.a)*self.rgb[i]+(1.-self.a)*b.rgb[i]+self.a*b.a*blend});Self{rgb,a:self.a+b.a*(1.-self.a)}
  }
 }
-#[derive(Clone,Copy,Debug,Default,Serialize,Deserialize)]#[serde(rename_all="snake_case")]
-pub enum Blend {#[default] Normal,Multiply,Screen,Overlay,Add}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]#[serde(rename_all="snake_case")]
+pub enum Blend {#[default] Normal,Multiply,Screen,Overlay,Add,Difference,Darken,Lighten,Hue,Saturation,Color,Luminosity}
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]#[serde(rename_all="snake_case")]
 pub enum Shape{Rectangle,Ellipse}
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -26,16 +26,16 @@ impl Mask {
  pub(crate) fn validate(&self)->bool{self.center.iter().all(|v|v.is_finite()&&v.abs()<=2.)&&self.size.iter().all(|v|v.is_finite()&&(0.001..=4.).contains(v))&&self.feather.is_finite()&&(0.0..=1.).contains(&self.feather)}
  pub fn coverage(&self,u:f32,v:f32)->f32{let x=(u-self.center[0])*2./self.size[0];let y=(v-self.center[1])*2./self.size[1];let d=match self.shape{Shape::Rectangle=>x.abs().max(y.abs()),Shape::Ellipse=>(x*x+y*y).sqrt()};let a=if self.feather==0.{if d<=1.{1.}else{0.}}else{let t=((1.-d)/self.feather).clamp(0.,1.);t*t*(3.-2.*t)};if self.invert{1.-a}else{a}}
 }
-#[derive(Clone,Copy,Debug,Serialize,Deserialize)]#[serde(rename_all="snake_case")]
-pub enum Ease{Linear,Smooth,Hold}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(rename_all="snake_case")]
+pub enum Ease{Linear,Smooth,Hold,Bezier([u32;4]),Bounce,Elastic}
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 pub struct Key{pub frame:u64,pub value:f32,pub ease:Ease}
-pub(crate) fn keys_valid(keys:&[Key],lo:f32,hi:f32)->bool{keys.len()<=4096&&keys.windows(2).all(|w|w[0].frame<w[1].frame)&&keys.iter().all(|k|k.value.is_finite()&&(lo..=hi).contains(&k.value))}
-pub fn animated(keys:&[Key],frame:u64,default:f32)->f32{if keys.is_empty(){return default}let i=keys.partition_point(|k|k.frame<=frame);if i==0{return keys[0].value}if i==keys.len(){return keys[i-1].value}let(a,b)=(keys[i-1],keys[i]);let t=(frame-a.frame)as f32/(b.frame-a.frame)as f32;let t=match a.ease{Ease::Linear=>t,Ease::Smooth=>t*t*(3.-2.*t),Ease::Hold=>0.};a.value+(b.value-a.value)*t}
+pub(crate) fn keys_valid(keys:&[Key],lo:f32,hi:f32)->bool{keys.len()<=4096&&keys.windows(2).all(|w|w[0].frame<w[1].frame)&&keys.iter().all(|k|!matches!(k.ease,Ease::Bezier(p) if p.iter().any(|&v|v>1000000))&&k.value.is_finite()&&(lo..=hi).contains(&k.value))}
+pub fn animated(keys:&[Key],frame:u64,default:f32)->f32{if keys.is_empty(){return default}let i=keys.partition_point(|k|k.frame<=frame);if i==0{return keys[0].value}if i==keys.len(){return keys[i-1].value}let(a,b)=(keys[i-1],keys[i]);let t=(frame-a.frame)as f32/(b.frame-a.frame)as f32;let t=crate::layer_fx::progress(a.ease,t);a.value+(b.value-a.value)*t}
 #[derive(Clone,Debug,Serialize,Deserialize)]#[serde(default)]
-pub struct Layer{#[serde(skip)]pub camera_matrix:Option<[[f32;3];3]>,#[serde(skip_serializing_if="Option::is_none")]pub color_program:Option<crate::color_program::Compiled>,#[serde(skip_serializing_if="Option::is_none")]pub projective:Option<crate::projective_placement::TemporalQuad>,pub chroma:Option<crate::vfx::Chroma>,pub roto:Option<crate::vfx::Roto>,pub raster_mask:Option<crate::raster_mask::RasterMask>,pub temporal_mask:Option<crate::raster_mask::TemporalMask>,pub contour_mask:Option<crate::raster_mask::ContourMask>,pub graph:Option<crate::graph::Graph>,pub mask_keys:Vec<crate::tracking::MaskKey>,pub color_layers:Vec<ColorLayer>,pub opacity:f32,pub blend:Blend,pub brightness:f32,pub exposure_ev:f32,pub saturation:f32,pub zoom:f32,pub flip:bool,pub position:[f32;2],pub rotation_deg:f32,pub mask:Option<Mask>,pub opacity_keys:Vec<Key>,pub zoom_keys:Vec<Key>,pub x_keys:Vec<Key>,pub y_keys:Vec<Key>,pub rotation_keys:Vec<Key>}
-impl Default for Layer{fn default()->Self{Self{camera_matrix:None,color_program:None,projective:None,chroma:None,roto:None,raster_mask:None,temporal_mask:None,contour_mask:None,graph:None,mask_keys:vec![],color_layers:vec![],opacity:1.,blend:Blend::Normal,brightness:0.,exposure_ev:0.,saturation:1.,zoom:1.,flip:false,position:[0.;2],rotation_deg:0.,mask:None,opacity_keys:vec![],zoom_keys:vec![],x_keys:vec![],y_keys:vec![],rotation_keys:vec![]}}}
-impl Layer{fn validate(&self)->bool{self.color_program.as_ref().is_none_or(|p|p.valid())&&self.projective.as_ref().is_none_or(|q|q.valid()&&self.zoom==1.&&self.position==[0.;2]&&self.rotation_deg==0.&&!self.flip&&self.zoom_keys.is_empty()&&self.x_keys.is_empty()&&self.y_keys.is_empty()&&self.rotation_keys.is_empty())&&self.chroma.as_ref().is_none_or(|v|v.valid())&&self.roto.as_ref().is_none_or(|v|v.valid())&&self.raster_mask.as_ref().is_none_or(|v|v.valid())&&self.temporal_mask.as_ref().is_none_or(|m|m.valid()&&self.raster_mask.is_none()&&self.roto.is_none()&&self.contour_mask.is_none())&&self.contour_mask.as_ref().is_none_or(|v|v.prepare().is_some())&&self.graph.as_ref().is_none_or(|g|g.validate().is_ok())&&crate::tracking::valid(&self.mask_keys)&&(self.mask_keys.is_empty()||self.mask.is_some())&&looks::validate_stack(&self.color_layers).is_ok()&&self.opacity.is_finite()&&(0.0..=1.).contains(&self.opacity)&&self.brightness.is_finite()&&(-1.0..=1.).contains(&self.brightness)&&self.exposure_ev.is_finite()&&(-4.0..=4.).contains(&self.exposure_ev)&&self.saturation.is_finite()&&(0.0..=4.).contains(&self.saturation)&&self.zoom.is_finite()&&(0.05..=8.).contains(&self.zoom)&&self.position.iter().all(|v|v.is_finite()&&v.abs()<=4.)&&self.rotation_deg.is_finite()&&self.rotation_deg.abs()<=3600.&&self.mask.as_ref().is_none_or(Mask::validate)&&keys_valid(&self.opacity_keys,0.,1.)&&keys_valid(&self.zoom_keys,0.05,8.)&&keys_valid(&self.x_keys,-4.,4.)&&keys_valid(&self.y_keys,-4.,4.)&&keys_valid(&self.rotation_keys,-3600.,3600.)}}
+pub struct Layer{#[serde(skip_serializing_if="Vec::is_empty")]pub paths:Vec<crate::layer_fx::PathMask>,#[serde(skip_serializing_if="Option::is_none")]pub stabilization:Option<crate::layer_fx::Stabilizer>,#[serde(skip_serializing_if="crate::layer_fx::zero_offsets")]pub key_offsets:[u64;5],#[serde(skip_serializing_if="crate::layer_fx::Optics::neutral")]pub optics:crate::layer_fx::Optics,#[serde(skip)]pub camera_matrix:Option<[[f32;3];3]>,#[serde(skip_serializing_if="Option::is_none")]pub color_program:Option<crate::color_program::Compiled>,#[serde(skip_serializing_if="Option::is_none")]pub projective:Option<crate::projective_placement::TemporalQuad>,pub chroma:Option<crate::vfx::Chroma>,pub roto:Option<crate::vfx::Roto>,pub raster_mask:Option<crate::raster_mask::RasterMask>,pub temporal_mask:Option<crate::raster_mask::TemporalMask>,pub contour_mask:Option<crate::raster_mask::ContourMask>,pub graph:Option<crate::graph::Graph>,pub mask_keys:Vec<crate::tracking::MaskKey>,pub color_layers:Vec<ColorLayer>,pub opacity:f32,pub blend:Blend,pub brightness:f32,pub exposure_ev:f32,pub saturation:f32,pub zoom:f32,pub flip:bool,pub position:[f32;2],pub rotation_deg:f32,pub mask:Option<Mask>,pub opacity_keys:Vec<Key>,pub zoom_keys:Vec<Key>,pub x_keys:Vec<Key>,pub y_keys:Vec<Key>,pub rotation_keys:Vec<Key>}
+impl Default for Layer{fn default()->Self{Self{paths:vec![],stabilization:None,key_offsets:[0;5],optics:Default::default(),camera_matrix:None,color_program:None,projective:None,chroma:None,roto:None,raster_mask:None,temporal_mask:None,contour_mask:None,graph:None,mask_keys:vec![],color_layers:vec![],opacity:1.,blend:Blend::Normal,brightness:0.,exposure_ev:0.,saturation:1.,zoom:1.,flip:false,position:[0.;2],rotation_deg:0.,mask:None,opacity_keys:vec![],zoom_keys:vec![],x_keys:vec![],y_keys:vec![],rotation_keys:vec![]}}}
+impl Layer{fn validate(&self)->bool{self.paths.len()<=4&&self.paths.iter().all(|m|m.valid())&&self.stabilization.as_ref().is_none_or(|s|s.valid()&&self.projective.is_none())&&self.optics.valid()&&self.color_program.as_ref().is_none_or(|p|p.valid())&&self.projective.as_ref().is_none_or(|q|q.valid()&&self.optics.neutral()&&self.zoom==1.&&self.position==[0.;2]&&self.rotation_deg==0.&&!self.flip&&self.zoom_keys.is_empty()&&self.x_keys.is_empty()&&self.y_keys.is_empty()&&self.rotation_keys.is_empty())&&self.chroma.as_ref().is_none_or(|v|v.valid())&&self.roto.as_ref().is_none_or(|v|v.valid())&&self.raster_mask.as_ref().is_none_or(|v|v.valid())&&self.temporal_mask.as_ref().is_none_or(|m|m.valid()&&self.raster_mask.is_none()&&self.roto.is_none()&&self.contour_mask.is_none())&&self.contour_mask.as_ref().is_none_or(|v|v.prepare().is_some())&&self.graph.as_ref().is_none_or(|g|g.validate().is_ok())&&crate::tracking::valid(&self.mask_keys)&&(self.mask_keys.is_empty()||self.mask.is_some())&&looks::validate_stack(&self.color_layers).is_ok()&&self.opacity.is_finite()&&(0.0..=1.).contains(&self.opacity)&&self.brightness.is_finite()&&(-1.0..=1.).contains(&self.brightness)&&self.exposure_ev.is_finite()&&(-4.0..=4.).contains(&self.exposure_ev)&&self.saturation.is_finite()&&(0.0..=4.).contains(&self.saturation)&&self.zoom.is_finite()&&(0.05..=8.).contains(&self.zoom)&&self.position.iter().all(|v|v.is_finite()&&v.abs()<=4.)&&self.rotation_deg.is_finite()&&self.rotation_deg.abs()<=3600.&&self.mask.as_ref().is_none_or(Mask::validate)&&keys_valid(&self.opacity_keys,0.,1.)&&keys_valid(&self.zoom_keys,0.05,8.)&&keys_valid(&self.x_keys,-4.,4.)&&keys_valid(&self.y_keys,-4.,4.)&&keys_valid(&self.rotation_keys,-3600.,3600.)}}
 #[derive(Clone,Debug,Serialize,Deserialize)]#[serde(default)]
 pub struct Spatial{pub radius:usize,pub detail:f32,pub bloom:f32,pub halation:f32,pub threshold:f32}
 impl Default for Spatial{fn default()->Self{Self{radius:12,detail:0.,bloom:0.,halation:0.,threshold:0.65}}}
@@ -73,7 +73,260 @@ impl Canvas{
  pub fn clear(&mut self){self.pixels.fill(Pixel{rgb:[0.;3],a:1.})}
  pub fn layer(&mut self,image:Image<'_>,l:&Layer,frame:u64){self.layer_group(image,l,frame,&[])}
  pub(crate) fn layer_group(&mut self,image:Image<'_>,l:&Layer,frame:u64,group:&[ColorLayer]){self.layer_group_transform(image,l,frame,group,|p|p)}
- pub(crate) fn layer_group_transform(&mut self,image:Image<'_>,l:&Layer,frame:u64,group:&[ColorLayer],transform:impl Fn(Pixel)->Pixel){let transform=|p:Pixel|{let p=transform(p);if let Some(m)=&l.camera_matrix{Pixel{rgb:douno_color::craft_full::spaces::apply3(m,p.rgb),a:p.a}}else{p}};let projective=if let Some(q)=&l.projective{let Some(w)=q.at(frame)else{return};Some(w)}else{None};let roto=l.roto.as_ref().map(|r|(r,r.at(frame)));let raster_source=if let Some(t)=&l.temporal_mask{let Some(m)=t.at(frame)else{return};Some(m)}else{l.raster_mask.as_ref()};let raster=raster_source.and_then(|m|m.decode().map(|a|(m,a)));if raster_source.is_some()&&raster.is_none(){return}let contours=l.contour_mask.as_ref().and_then(|m|m.prepare());if l.contour_mask.is_some()&&contours.is_none(){return}let graph=l.graph.as_ref().map(|g|g.prepare(frame));let program=l.color_program.as_ref().map(|p|p.prepare(frame));let mut mask=l.mask.clone();if let Some(m)=&mut mask{m.center=crate::tracking::center(&l.mask_keys,frame,m.center);}let a=animated(&l.opacity_keys,frame,l.opacity);if a<=0.{return}let gain=2f32.powf(l.exposure_ev);let mut colors=looks::active(group,frame);colors.extend(looks::active(&l.color_layers,frame));let z=animated(&l.zoom_keys,frame,l.zoom);let x=animated(&l.x_keys,frame,l.position[0]);let y=animated(&l.y_keys,frame,l.position[1]);let r=animated(&l.rotation_keys,frame,l.rotation_deg).to_radians();let (s,c)=r.sin_cos();let fit=(self.full_w as f32/image.width as f32).min(self.full_h as f32/image.height as f32)*z;let fw=image.width as f32*fit;let fh=image.height as f32*fit;if projective.is_none()&&image.width==self.full_w&&image.height==self.full_h&&z==1.&&x==0.&&y==0.&&r==0.&&!l.flip&&l.mask.is_none()&&l.chroma.is_none()&&l.roto.is_none()&&raster_source.is_none()&&l.contour_mask.is_none()&&l.brightness==0.&&l.exposure_ev==0.&&l.saturation==1.&&colors.is_empty()&&graph.is_none()&&program.is_none() {for (i,d) in self.pixels.iter_mut().enumerate(){*d=transform(image.pixel(self.ox+i%self.w,self.oy+i/self.w)).opacity(a).over(*d,l.blend);}return}for (i,d) in self.pixels.iter_mut().enumerate(){let dx=(self.ox+i%self.w)as f32+0.5-self.full_w as f32*(0.5+x);let dy=(self.oy+i/self.w)as f32+0.5-self.full_h as f32*(0.5+y);let (u,v)=if let Some(p)=&projective{let Some([u,v])=p.uv([(self.ox+i%self.w)as f64/self.full_w as f64+0.5/self.full_w as f64,(self.oy+i/self.w)as f64/self.full_h as f64+0.5/self.full_h as f64])else{continue};(u,v)}else{((c*dx+s*dy)/fw+0.5,(-s*dx+c*dy)/fh+0.5)};let u=if l.flip{1.-u}else{u};let mut p=image.sample_transform(u,v,&transform);if p.a==0.{continue}let mut rgb=p.straight();if let Some(k)=&l.chroma{let (c,a)=k.apply(rgb);rgb=c;p=Pixel::from_straight(rgb,p.a*a);}if let Some((r,points))=&roto{p=p.opacity(if r.feather==0.{r.hard_coverage_pixels(points,[u,v],[fw,fh])}else{r.coverage(points,[u,v])});}if let Some((m,alpha))=&raster{p=p.opacity(m.sample(alpha,u,v));}if let Some(loops)=&contours{p=p.opacity(crate::raster_mask::ContourMask::coverage(loops,[u,v],[fw,fh]));}if p.a<=0.{continue}if l.saturation!=1.||l.brightness!=0.{let lum=0.2126*rgb[0]+0.7152*rgb[1]+0.0722*rgb[2];rgb=rgb.map(|v|(lum+(v-lum)*l.saturation+l.brightness).clamp(0.,1.));}if l.exposure_ev!=0.{rgb=rgb.map(|v|v*gain);}rgb=looks::apply_stack(rgb,&colors,u,v);if let Some(g)=&graph{rgb=g.apply(rgb,u,v); }if let Some(p)=&program{rgb=p.apply(rgb,u,v);}p=Pixel::from_straight(rgb,p.a).opacity(a*mask.as_ref().map_or(1.,|m|m.coverage(u,v)));*d=p.over(*d,l.blend);}}
+    pub(crate) fn layer_group_transform(
+        &mut self,
+        image: Image<'_>,
+        l: &Layer,
+        frame: u64,
+        group: &[ColorLayer],
+        transform: impl Fn(Pixel) -> Pixel,
+    ) {
+        let a = animated(
+            &l.opacity_keys,
+            frame.saturating_add(l.key_offsets[4]),
+            l.opacity,
+        )
+        .clamp(0., 1.);
+        if a <= 0. {
+            return;
+        }
+        let transform = |p: Pixel| {
+            let p = transform(p);
+            if let Some(m) = &l.camera_matrix {
+                Pixel {
+                    rgb: douno_color::craft_full::spaces::apply3(m, p.rgb),
+                    a: p.a,
+                }
+            } else {
+                p
+            }
+        };
+        let projective = if let Some(q) = &l.projective {
+            let Some(w) = q.at(frame) else { return };
+            Some(w)
+        } else {
+            None
+        };
+        let roto = l.roto.as_ref().map(|r| (r, r.at(frame)));
+        let raster_source = if let Some(t) = &l.temporal_mask {
+            let Some(m) = t.at(frame) else { return };
+            Some(m)
+        } else {
+            l.raster_mask.as_ref()
+        };
+        let raster = raster_source.and_then(|m| m.decode().map(|a| (m, a)));
+        if raster_source.is_some() && raster.is_none() {
+            return;
+        }
+        let contours = l.contour_mask.as_ref().and_then(|m| m.prepare());
+        if l.contour_mask.is_some() && contours.is_none() {
+            return;
+        }
+        let graph = l.graph.as_ref().map(|g| g.prepare(frame));
+        let program = l.color_program.as_ref().map(|p| p.prepare(frame));
+        let mut mask = l.mask.clone();
+        if let Some(m) = &mut mask {
+            m.center = crate::tracking::center(&l.mask_keys, frame, m.center);
+        }
+        let gain = 2f32.powf(l.exposure_ev);
+        let mut colors = looks::active(group, frame);
+        colors.extend(looks::active(&l.color_layers, frame));
+        let z =
+            animated(&l.zoom_keys, frame.saturating_add(l.key_offsets[2]), l.zoom).clamp(0.05, 8.);
+        let [ax, ay] = l.optics.anchor.map(|v| v as f32 / 1e6);
+        let matte = l.optics.matte.map(|m| m.prepare());
+        let x = animated(
+            &l.x_keys,
+            frame.saturating_add(l.key_offsets[0]),
+            l.position[0],
+        );
+        let y = animated(
+            &l.y_keys,
+            frame.saturating_add(l.key_offsets[1]),
+            l.position[1],
+        );
+        let r = animated(
+            &l.rotation_keys,
+            frame.saturating_add(l.key_offsets[3]),
+            l.rotation_deg,
+        )
+        .to_radians();
+        let (s, c) = r.sin_cos();
+        let fit = (self.full_w as f32 / image.width as f32)
+            .min(self.full_h as f32 / image.height as f32)
+            * z;
+        let fw = image.width as f32 * fit;
+        let fh = image.height as f32 * fit;
+        let paths = l.paths.iter().map(|m| m.prepare(frame)).collect::<Vec<_>>();
+        let correction = l.stabilization.as_ref().map(|s| {
+            (
+                s.offsets
+                    .get(frame as usize)
+                    .copied()
+                    .unwrap_or([0; 2])
+                    .map(|x| x as f32 / 1e6),
+                1e6 / s.zoom_ppm as f32,
+            )
+        });
+        if paths.is_empty()
+            && correction.is_none()
+            && l.optics.anchor == [500000; 2]
+            && !l.optics.gamma && l.optics.matte.is_none() && l.optics.lens.is_none()
+            && projective.is_none()
+            && image.width == self.full_w
+            && image.height == self.full_h
+            && z == 1.
+            && x == 0.
+            && y == 0.
+            && r == 0.
+            && !l.flip
+            && l.mask.is_none()
+            && l.chroma.is_none()
+            && l.roto.is_none()
+            && raster_source.is_none()
+            && l.contour_mask.is_none()
+            && l.brightness == 0.
+            && l.exposure_ev == 0.
+            && l.saturation == 1.
+            && colors.is_empty()
+            && graph.is_none()
+            && program.is_none()
+        {
+            for (i, d) in self.pixels.iter_mut().enumerate() {
+                *d = transform(image.pixel(self.ox + i % self.w, self.oy + i / self.w))
+                    .opacity(a)
+                    .over(*d, l.blend);
+            }
+            return;
+        }
+        // Rotated source rectangle, clipped to the current tile including its halo.
+        let cx = self.full_w as f32 * (0.5 + x);
+        let cy = self.full_h as f32 * (0.5 + y);
+        let [left, top, right, bottom] = if projective.is_some() {
+            [0, 0, self.w, self.h]
+        } else {
+            let mx = cx + c * fw * (0.5 - ax) - s * fh * (0.5 - ay) - self.ox as f32;
+            let my = cy + s * fw * (0.5 - ax) + c * fh * (0.5 - ay) - self.oy as f32;
+            let rx = (c.abs() * fw + s.abs() * fh) * 0.5 + 1.;
+            let ry = (s.abs() * fw + c.abs() * fh) * 0.5 + 1.;
+            [
+                (mx - rx) as usize,
+                (my - ry) as usize,
+                ((mx + rx).ceil() as usize).min(self.w),
+                ((my + ry).ceil() as usize).min(self.h),
+            ]
+        };
+        if left >= right || top >= bottom {
+            return;
+        }
+        for row in top..bottom {
+            let py = self.oy + row;
+            let dy = py as f32 + 0.5 - cy;
+            for (col, d) in self.pixels[row * self.w + left..row * self.w + right]
+                .iter_mut()
+                .enumerate()
+            {
+                let px = self.ox + left + col;
+                let dx = px as f32 + 0.5 - cx;
+                let (u, v) = if let Some(p) = &projective {
+                    let Some([u, v]) = p.uv([
+                        px as f64 / self.full_w as f64 + 0.5 / self.full_w as f64,
+                        py as f64 / self.full_h as f64 + 0.5 / self.full_h as f64,
+                    ]) else {
+                        continue;
+                    };
+                    (u, v)
+                } else {
+                    ((c * dx + s * dy) / fw + ax, (-s * dx + c * dy) / fh + ay)
+                };
+                let u = if l.flip { 1. - u } else { u };
+                let (u, v) = if let Some(([x, y], scale)) = correction {
+                    if !(0.0..=1.).contains(&u) || !(0.0..=1.).contains(&v) {
+                        continue;
+                    }
+                    ((u - 0.5) * scale + 0.5 + x, (v - 0.5) * scale + 0.5 + y)
+                } else {
+                    (u, v)
+                };
+                if l.optics.lens.is_some() && (!(0.0..1.).contains(&u) || !(0.0..1.).contains(&v)) {
+                    continue;
+                }
+                let (su, sv, boost) = l.optics.lens.map_or((u, v, 1.), |lens| lens.map(u, v));
+                let mut p = image.sample_transform(su, sv, &transform);
+                if p.a == 0. {
+                    continue;
+                }
+                let mut rgb = p.straight();
+                if boost != 1. {
+                    rgb = rgb.map(|x| x * boost);
+                }
+                if let Some(key) = &matte {
+                    let (c, alpha) = key(rgb);
+                    rgb = c;
+                    p = Pixel::from_straight(rgb, p.a * alpha);
+                }
+                if let Some(k) = &l.chroma {
+                    let (c, a) = k.apply(rgb);
+                    rgb = c;
+                    p = Pixel::from_straight(rgb, p.a * a);
+                }
+                if let Some((r, points)) = &roto {
+                    p = p.opacity(if r.feather == 0. {
+                        r.hard_coverage_pixels(points, [u, v], [fw, fh])
+                    } else {
+                        r.coverage(points, [u, v])
+                    });
+                }
+                if let Some((m, alpha)) = &raster {
+                    p = p.opacity(m.sample(alpha, u, v));
+                }
+                if let Some(loops) = &contours {
+                    p = p.opacity(crate::raster_mask::ContourMask::coverage(
+                        loops,
+                        [u, v],
+                        [fw, fh],
+                    ));
+                }
+                let [clip, local] = if paths.is_empty() {
+                    [1., 1.]
+                } else {
+                    crate::layer_fx::coverage(&paths, u, v)
+                };
+                p = p.opacity(clip);
+                let original = rgb;
+                if p.a <= 0. {
+                    continue;
+                }
+                if l.saturation != 1. || l.brightness != 0. {
+                    let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                    rgb =
+                        rgb.map(|v| (lum + (v - lum) * l.saturation + l.brightness).clamp(0., 1.));
+                }
+                if l.exposure_ev != 0. {
+                    rgb = rgb.map(|v| v * gain);
+                }
+                rgb = looks::apply_stack(rgb, &colors, u, v);
+                if let Some(g) = &graph {
+                    rgb = g.apply(rgb, u, v);
+                }
+                if let Some(p) = &program {
+                    rgb = p.apply_lut_strength(rgb, u, v, l.optics.lut_strength as f32 / 1000.);
+                }
+                if local != 1. {
+                    rgb = std::array::from_fn(|j| original[j] + local * (rgb[j] - original[j]));
+                }
+                p = Pixel::from_straight(rgb, p.a)
+                    .opacity(a * mask.as_ref().map_or(1., |m| m.coverage(u, v)));
+                *d = if l.optics.gamma {
+                    let enc = |v: Pixel| Pixel::from_straight(v.straight().map(encode_srgb), v.a);
+                    let q = enc(p).over(enc(*d), l.blend);
+                    Pixel::from_straight(q.straight().map(decode_srgb), q.a)
+                } else {
+                    p.over(*d, l.blend)
+                };
+            }
+        }
+    }
  // Separable box blur, deterministic reference; radius in output pixels.
  fn blur_into(&mut self,r:usize){if r==0{return}for y in 0..self.h{let mut sum=[0f64;3];let mut lo=0usize;let mut hi=r.min(self.w-1);for xx in lo..=hi{for c in 0..3{sum[c]+=self.pixels[y*self.w+xx].rgb[c] as f64}}for x in 0..self.w{let next_lo=x.saturating_sub(r);let next_hi=(x+r).min(self.w-1);while lo<next_lo{for c in 0..3{sum[c]-=self.pixels[y*self.w+lo].rgb[c] as f64}lo+=1;}while hi<next_hi{hi+=1;for c in 0..3{sum[c]+=self.pixels[y*self.w+hi].rgb[c] as f64}}self.scratch[y*self.w+x]=Pixel{rgb:sum.map(|v|(v/(hi-lo+1)as f64) as f32),a:1.};}}}
  pub fn effects(&mut self,style:&Style,lut:Option<&Lut3d>,frame:u64){self.effects_remaining(style,lut,frame,false,false)}

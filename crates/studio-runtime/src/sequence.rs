@@ -54,6 +54,7 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
     let mut standalone_audio=false;
     let mut latest=0;
     let mut video_count=0;
+    let roles=crate::roles::Roles::load(&doc)?;
     let mut geometry_cache=BTreeMap::new();
     for track in &seq.tracks {
         r.check()?;
@@ -99,7 +100,8 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
                          },
                          commands::Edit::SetMotion{id:owner,source_sha256,motion} if fx.domain=="motion_color_v1"=>{
                           if owner!=i.id||source_sha256!=*id{return Err(err("Motion source mismatch"))}
-                          motion.apply(style.layers.entry(next).or_default(),n)?;
+                          if motion.stabilization.as_ref().is_some_and(|s|s.start_sample!=start){return Err(err("Camera analysis origin changed"))}
+                          motion.apply_at(style.layers.entry(next).or_default(),n,super::timeline_effects::content_frame(start,seq.profile.fps))?;
                          },
                          commands::Edit::SetRotoMask{id:owner,source_sha256,points_ppm,feather_ppm} if fx.domain=="roto_static_v1"=>{
                           if owner!=i.id||source_sha256!=*id{return Err(err("Mask source mismatch"))}
@@ -118,6 +120,7 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
                         }
                         }
                     }
+                    if !roles.enabled(&i.id,&track.role){let l=style.layers.entry(next).or_default();l.opacity=0.;l.opacity_keys.clear();}
                     clips.push(core::Clip{id:next,asset_id:id.clone(),start_frame:at,frames:n,source_start:start,locked:i.locked});
                     next+=1; video_count+=1; latest=latest.max(at+n);
                 }
@@ -126,6 +129,7 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
             Role::Dialogue => {
                 dialogue_tracks+=usize::from(!track.items.is_empty());
                 for i in &track.items {
+                    if !roles.enabled(&i.id,&track.role)||roles.bus(&i.id,&track.role)!="dialogue"{standalone_audio=true;continue}
                     let Source::Media(id)=&i.source else{return Err(err("Expected dialogue media"))};
                     if i.linked_group.is_none(){if !media_ingestion::is_audio(&doc,id)?{return Err(err("Unlinked dialogue requires verified audio-only import"))}standalone_audio=true;continue}
                     let mut s=(**sources.get(id).ok_or_else(||err("Unverified dialogue source"))?).clone();
@@ -140,6 +144,7 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
             Role::Music => {
                 for i in &track.items {
                     music_count+=1;
+                    if !roles.enabled(&i.id,&track.role)||roles.bus(&i.id,&track.role)!="music"{standalone_audio=true;}
                     let Source::Loop(id)=&i.source else{return Err(err("Expected music loop"))};
                     if original.music.is_empty() || hash(Path::new(&original.music))?!=*id || span(i)?!=(0,frames) {
                         return Err(err("Music must be the verified original full-span loop"));
@@ -148,6 +153,7 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
             }
             Role::Graphics => {
                 for i in &track.items {
+                    if !roles.enabled(&i.id,&track.role){continue}
                     let Source::Composition(id)=&i.source else{return Err(err("Expected vector title"))};
                     let comp=&seq.compositions[id];
                     let owner=seq.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|v|v.id==comp.owner).ok_or_else(||err("Missing title owner"))?;

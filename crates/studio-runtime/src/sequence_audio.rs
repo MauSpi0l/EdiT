@@ -18,6 +18,7 @@ pub struct Envelope{pub start:f64,pub end:f64}
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct Mix{
+    #[serde(skip_serializing_if="Option::is_none")] pub stem_role:Option<String>,
     pub expected_revision:Option<u64>,
     pub expected_document_sha256:Option<String>,
     pub master_gain:f64,
@@ -28,7 +29,7 @@ pub struct Mix{
     pub tracks:BTreeMap<String,TrackMix>,
     pub dialogue_envelopes:BTreeMap<String,Envelope>,
 }
-impl Default for Mix{fn default()->Self{Self{expected_revision:None,expected_document_sha256:None,master_gain:1.,raw_dialogue:false,dsp:Default::default(),dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
+impl Default for Mix{fn default()->Self{Self{stem_role:None,expected_revision:None,expected_document_sha256:None,master_gain:1.,raw_dialogue:false,dsp:Default::default(),dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
 pub fn read_mix(path:&Path)->Result<Mix>{
     const LIMIT:u64=1024*1024;
     let f=File::open(path)?;let m=f.metadata()?;
@@ -126,12 +127,14 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     let mut pcm24_ranges=0usize;let mut map=Vec::new();let mut hits=0usize;let mut prepared=0usize;let mut used=0u64;let mut dly=None;
     let mut source_alignment=HashSet::new();let mut provider=None;let mut noise_hash=None;
     let music_id=if original.music.is_empty(){None}else{Some(hash(Path::new(&original.music))?)};
+    let roles=crate::roles::Roles::load(&doc)?;
+    if let Some(k)=&mix.stem_role{if !tracks.iter().any(|t|t.items.iter().any(|i|roles.ancestors(roles.id(&i.id,&t.role)).any(|p|p==k))){return Err(err("No audio for selected stem"))}}
     let mut music_items=0usize;
     let solo=tracks.iter().any(|t|mix.tracks.get(&t.id).is_some_and(|v|v.solo));
     for (ti,t) in tracks.iter().enumerate(){
         r.check()?;
         let ctl=mix.tracks.get(&t.id).cloned().unwrap_or_default();
-        let id=format!("track_{ti}");map.push(json!({"graph_id":id,"journal_track":t.id,"role":t.role}));
+        let id=format!("track_{ti}");let mut routed=BTreeMap::new();
         let mut track=audio_graph::Track{id,bus:if t.role==Role::Music{"music".into()}else{"dialogue".into()},gain:ctl.gain,balance:ctl.balance,mute:!audible(&ctl,solo),solo:ctl.solo,clips:vec![]};
         for i in &t.items{
             let (a,z)=span(i)?;
@@ -140,7 +143,12 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
                 let Source::Loop(asset)=&i.source else{return Err(err("Expected music loop"))};
                 if music_id.as_ref()!=Some(asset)||a!=0||z!=total{return Err(err("Music must be the verified full-span loop"))}
             }
-            if !audible(&ctl,solo)||!intersects(a,z,preparation_start,end){continue}
+            if mix.stem_role.as_ref().is_some_and(|k|!roles.ancestors(roles.id(&i.id,&t.role)).any(|p|p==k))||!roles.enabled(&i.id,&t.role)||!audible(&ctl,solo)||!intersects(a,z,preparation_start,end){continue}
+            let bus=roles.bus(&i.id,&t.role);
+            let track=if bus==track.bus{&mut track}else{
+                if bus=="effects"&&!manifest.buses.iter().any(|b|b.id==bus){manifest.buses.push(audio_graph::Bus{id:bus.into(),gain:1.});}
+                routed.entry(bus).or_insert_with(||audio_graph::Track{id:format!("track_{ti}_{bus}"),bus:bus.into(),gain:ctl.gain,balance:ctl.balance,mute:false,solo:ctl.solo,clips:vec![]})
+            };
             let file=format!("source-{prepared}.raw");let target=dir.join(&file);
             if t.role==Role::Dialogue{
                 let Source::Media(asset)=&i.source else{return Err(err("Expected dialogue media"))};
@@ -191,7 +199,10 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
             }
             prepared+=1;
         }
-        manifest.tracks.push(track);
+        for lane in std::iter::once(track).chain(routed.into_values()){
+            map.push(json!({"graph_id":lane.id,"journal_track":t.id,"role":t.role}));
+            manifest.tracks.push(lane);
+        }
     }
     if music_items!=usize::from(music_id.is_some()){return Err(err("Music loop differs from verified original"))}
     if manifest.tracks.is_empty(){manifest.tracks.push(audio_graph::Track{id:"silence".into(),bus:"dialogue".into(),gain:1.,balance:0.,mute:false,solo:false,clips:vec![]});}
