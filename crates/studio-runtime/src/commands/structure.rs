@@ -21,7 +21,7 @@ pub(super) fn duplicate(d:&mut migration::Document,id:&str)->Result<()>{
   fx.owner=new.clone();fx.digest=key(&fx.parameters)?;let name=format!("{prefix}{new}");fxmap.insert(old,name.clone());effects.insert(name,fx);
  }
  s.effects=effects;
- for t in &mut s.sequence.tracks{t.id=tracks[&t.id].clone();for i in &mut t.items{i.id=items[&i.id].clone();if let Source::Composition(c)=&mut i.source{*c=comps[c].clone();}if let Some(g)=&mut i.linked_group{*g=links[g].clone();}for e in &mut i.effects{*e=fxmap.get(e).ok_or("Missing remapped effect")?.clone();}}}
+ for t in &mut s.sequence.tracks{t.id=tracks[&t.id].clone();for i in &mut t.items{i.id=items[&i.id].clone();if let Source::Composition(c)=&mut i.source{*c=comps.get(c.as_str()).ok_or("Missing composition")?.clone();}if let Some(g)=&mut i.linked_group{*g=links.get(g.as_str()).ok_or("Missing link")?.clone();}for e in &mut i.effects{*e=fxmap.get(e).ok_or("Missing remapped effect")?.clone();}}}
  s.sequence.compositions=std::mem::take(&mut s.sequence.compositions).into_iter().map(|(k,mut c)|{c.owner=items[&c.owner].clone();(comps[&k].clone(),c)}).collect();
  if let Some(v)=s.local.get_mut("_edit_track_locks_v1"){let old:BTreeSet<String>=serde_json::from_value(v.clone())?;*v=serde_json::to_value(old.iter().map(|id|tracks.get(id).cloned().ok_or("Invalid lock")).collect::<std::result::Result<BTreeSet<_>,_>>()?)?;}
  if let Some(v)=s.local.get_mut(org::PRIMARY){if let Some(p)=v.as_str(){*v=serde_json::to_value(tracks.get(p).ok_or("Invalid primary")?)?;}}

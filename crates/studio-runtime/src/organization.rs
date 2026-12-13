@@ -106,7 +106,7 @@ pub fn shuffle_order(d:&Document,track:&str,ids:&[String],seed:u64,smart:bool)->
  for _ in 0..if smart{64}else{1}{
   let mut p:Vec<_>=(0..ids.len()).collect();for i in (1..p.len()).rev(){state^=state<<13;state^=state>>7;state^=state<<17;p.swap(i,(state%(i as u64+1))as usize);}
   if p.iter().copied().eq(0..p.len()){continue}
-  let score=p.windows(2).map(|x|usize::from(x[0].abs_diff(x[1])==1)+2*usize::from(items[x[0]].source==items[x[1]].source)).sum();
+  let score=p.windows(2).map(|x|(x[0].abs_diff(x[1])==1)as usize+2*(items[x[0]].source==items[x[1]].source)as usize).sum();
   if score<best.0{best=(score,p);}
  }
  if best.1.is_empty(){best.1=(0..ids.len()).rev().collect();}Ok(best.1.into_iter().map(|i|ids[i].clone()).collect())
@@ -114,3 +114,5 @@ pub fn shuffle_order(d:&Document,track:&str,ids:&[String],seed:u64,smart:bool)->
 #[cfg(test)]mod tests{use super::*;
  #[test]fn organization_graph_and_camera_events(){let mut a=BTreeMap::from([("b".into(),Connection{parent:"a".into(),offset:0}),("c".into(),Connection{parent:"b".into(),offset:0})]);assert_eq!(dependency_order(&a).unwrap(),vec!["b","c"]);a.insert("a".into(),Connection{parent:"c".into(),offset:0});assert!(dependency_order(&a).is_err());let mut c=vec![];record_cut(&mut c,10,63,2,0,20,64).unwrap();record_cut(&mut c,10,1,2,0,20,64).unwrap();assert_eq!(c,vec![CameraCut{frame:8,angle:1}]);assert_eq!(camera_page(64,3,16).unwrap(),48..64);}
 }
+
+pub mod sync;
