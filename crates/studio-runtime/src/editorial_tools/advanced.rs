@@ -30,7 +30,7 @@ pub fn parse_numeric(c:Clock,text:&str,mode:NumericMode,anchor:i64,duration:i64,
  match mode{NumericMode::Delta=>Ok(value),NumericMode::Absolute=>value.checked_sub(anchor).ok_or_else(||err("Delta overflow")),
  NumericMode::Duration=>{if value<1{return Err(err("Duración mínima 1 cuadro"))}match kind{TrimKind::In|TrimKind::RippleIn=>duration.checked_sub(value).ok_or_else(||err("Delta overflow")),TrimKind::Out|TrimKind::RippleOut=>value.checked_sub(duration).ok_or_else(||err("Delta overflow")),_=>Err(err("Duración solo para Trim/Ripple"))}}}
 }
-fn at_or_after(c:Clock,s:i64)->Result<i64>{let f=floor_frame(c,s.max(0))?;Ok(f+i64::from(boundary(c,f)?<s))}
+fn at_or_after(c:Clock,s:i64)->Result<i64>{let f=floor_frame(c,s.max(0))?;Ok(f+if boundary(c,f)?<s{1}else{0})}
 fn track_item<'a>(doc:&'a Document,id:&str)->Result<(&'a douno_core::project_v2::Track,usize)>{
  doc.sequence.tracks.iter().filter(|t|t.role==Role::Video).find_map(|t|t.items.iter().position(|i|i.id==id).map(|i|(t,i))).ok_or_else(||err("Selecciona video"))
 }

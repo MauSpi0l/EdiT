@@ -298,6 +298,16 @@ pub(crate) fn prepare_graphic_draft(journal:&Path,revision:u64,document_hash:&st
 
 pub(crate) fn prepare_visual_preview(journal:&Path,revision:u64,document_hash:&str)->Result<(core::Project,Style,bool,Vec<super::graphic_pick::Binding>)>{let p=prepare(journal,&Runner::default())?;if p.status.revision!=revision||p.status.document_sha256!=document_hash{return Err(err("Journal changed; reload timeline"))}Ok((p.timeline,p.style,p.original.assume_sdr,p.groups))}
 
+pub(crate) fn prepare_video_solo(journal:&Path,revision:u64,hash:&str,track:&str)->Result<(core::Project,Style,bool,Vec<super::graphic_pick::Binding>)>{
+ let v=commands::view(journal)?;if v.status.revision!=revision||v.status.document_sha256!=hash{return Err(err("Journal changed; reload Solo"))}
+ let pos=v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).position(|t|t.id==track).ok_or("Unknown Solo video track")?;
+ let(mut p,mut style,assume,_)=prepare_visual_preview(journal,revision,hash)?;
+ if pos>=p.tracks.len(){return Err(err("Solo track mapping mismatch"))}
+ for (i,t) in p.tracks.iter_mut().enumerate(){if i!=pos{t.clips.clear();}}
+ let used:std::collections::BTreeSet<_>=p.tracks.iter().flat_map(|t|&t.clips).map(|c|c.id).collect();
+ style.layers.retain(|id,_|used.contains(id));style.clip_groups.retain(|id,_|used.contains(id));style.retime.retain(|id,_|used.contains(id));style.motion=Default::default();style.graphic_mattes.clear();style.spatial_titles.clear();
+ style.validate()?;Ok((p,style,assume,vec![]))
+}
 pub(crate) fn prepare_hdr_monitor(journal:&Path,revision:u64,document_hash:&str)->Result<(core::Project,Style,bool)>{
  let p=prepare_mode(journal,&Runner::default(),Some(&linear::hdr_delivery::Settings::default()))?;
  if p.status.revision!=revision||p.status.document_sha256!=document_hash{return Err(err("Journal changed; reload HDR monitor"))}

@@ -126,12 +126,12 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     let mut source_alignment=HashSet::new();let mut provider=None;let mut noise_hash=None;
     let music_id=if original.music.is_empty(){None}else{Some(hash(Path::new(&original.music))?)};
     let mut music_items=0usize;
-    let solo=tracks.iter().any(|t|mix.tracks.get(&t.id).is_some_and(|v|v.solo&&!v.mute));
+    let solo=tracks.iter().any(|t|mix.tracks.get(&t.id).is_some_and(|v|v.solo));
     for (ti,t) in tracks.iter().enumerate(){
         r.check()?;
         let ctl=mix.tracks.get(&t.id).cloned().unwrap_or_default();
         let id=format!("track_{ti}");map.push(json!({"graph_id":id,"journal_track":t.id,"role":t.role}));
-        let mut track=audio_graph::Track{id,bus:if t.role==Role::Music{"music".into()}else{"dialogue".into()},gain:ctl.gain,balance:ctl.balance,mute:ctl.mute,solo:ctl.solo,clips:vec![]};
+        let mut track=audio_graph::Track{id,bus:if t.role==Role::Music{"music".into()}else{"dialogue".into()},gain:ctl.gain,balance:ctl.balance,mute:if solo{!ctl.solo}else{ctl.mute},solo:ctl.solo,clips:vec![]};
         for i in &t.items{
             let (a,z)=span(i)?;
             if t.role==Role::Music{
@@ -139,7 +139,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
                 let Source::Loop(asset)=&i.source else{return Err(err("Expected music loop"))};
                 if music_id.as_ref()!=Some(asset)||a!=0||z!=total{return Err(err("Music must be the verified full-span loop"))}
             }
-            if ctl.mute||(solo&&!ctl.solo)||!intersects(a,z,preparation_start,end){continue}
+            if (if solo{!ctl.solo}else{ctl.mute})||!intersects(a,z,preparation_start,end){continue}
             let file=format!("source-{prepared}.raw");let target=dir.join(&file);
             if t.role==Role::Dialogue{
                 let Source::Media(asset)=&i.source else{return Err(err("Expected dialogue media"))};
