@@ -97,3 +97,6 @@ Dependent on #128 3f79994. Code is not physical certification. Feature flags and
 
 ## Advanced editorial registry
 - [CAPABILITY-REGISTRY.md](CAPABILITY-REGISTRY.md): preserves user 80-map and separate 44-list; ADV01–09 candidate controls and constraints. No invented mapping or implementation for remaining points.
+
+## Organization ADV10–22
+- See ORGANIZATION-STRUCTURE.md and CAPABILITY-REGISTRY.md. Catalog, subclips, duplication, camera events/FFT/TC, permutation, stacking and magnetic policy candidates. True nested/compound renderer, 64-camera multiview and recursive storyline remain gaps.

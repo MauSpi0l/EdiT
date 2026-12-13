@@ -1003,3 +1003,60 @@ fn editorial_advanced_video_solo_restores_full_monitor(){
  s.request_video_solo(f.journal(),stamp.revision,stamp.document_sha256.clone(),30,"V2".into());let solo=ready(&s);assert_ne!(solo.rgb,full.rgb);
  s.request_sequence_pick(f.journal(),stamp.revision,stamp.document_sha256.clone(),30,Mode::Fast);assert_eq!(ready(&s).rgb,full.rgb);assert_eq!(f.status().document_sha256,stamp.document_sha256);
 }
+
+#[test]
+fn organization_duplicate_activate_and_undo(){
+ let f=Fixture::new();let before=commands::view(&f.journal()).unwrap().document;
+ edit_op(&f,0,"duplicate",Edit::DuplicateSequence{id:"VersionB".into()}).unwrap();
+ let stored=commands::view(&f.journal()).unwrap().document;assert_eq!(stored.sequence,before.sequence);assert_eq!(stored.effects,before.effects);
+ assert_eq!(douno_studio::organization::sequence_names(&stored).unwrap().len(),2);
+ edit_op(&f,1,"activate",Edit::ActivateSequence{id:"VersionB".into()}).unwrap();
+ let active=commands::view(&f.journal()).unwrap().document;assert_eq!(active.sequence.id,"VersionB");assert_eq!(active.sequence.assets,before.sequence.assets);assert_eq!(active.sequence.frames,before.sequence.frames);
+ for(a,b)in before.sequence.tracks.iter().zip(&active.sequence.tracks){assert_eq!(a.role,b.role);assert_ne!(a.id,b.id);for(x,y)in a.items.iter().zip(&b.items){assert_ne!(x.id,y.id);assert_eq!(x.timeline,y.timeline);assert_eq!(x.source_range,y.source_range);}}
+ active.sequence.validate().unwrap();f.request(2,"undo-active",Action::Undo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,stored);
+ f.request(3,"redo-active",Action::Redo).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document,active);
+ edit_op(&f,4,"open-original",Edit::ActivateSequence{id:before.sequence.id.clone()}).unwrap();assert_eq!(commands::view(&f.journal()).unwrap().document.sequence,before.sequence);
+}
+#[test]
+fn organization_subclip_flattening(){
+ use douno_core::project_v2::Source;use douno_studio::organization::{subclips,resolve_subclip};
+ let f=Fixture::new();let d=commands::view(&f.journal()).unwrap().document;let Source::Media(asset)=item(&d,RED).source else{panic!()};
+ edit_op(&f,0,"subclip",Edit::CreateSubclip{id:"sub1".into(),asset:asset.clone(),name:"Take".into(),source_in:1600,source_out:17600}).unwrap();
+ edit_op(&f,1,"sub-of-sub",Edit::CreateSubclip{id:"sub2".into(),asset:"sub1".into(),name:"Detail".into(),source_in:1600,source_out:8000}).unwrap();
+ let next=commands::view(&f.journal()).unwrap().document;let s=subclips(&next).unwrap();assert_eq!(s["sub2"].asset,asset);assert_eq!((s["sub2"].source_in,s["sub2"].source_out),(3200,9600));
+ assert_eq!(resolve_subclip(&next,"sub2",0,6400).unwrap(),(asset,3200,9600));assert!(resolve_subclip(&next,"sub2",0,6401).is_err());assert_eq!(next.sequence,d.sequence);
+ edit_op(&f,2,"remove-parent-sub",Edit::RemoveSubclip{id:"sub1".into()}).unwrap();assert!(subclips(&commands::view(&f.journal()).unwrap().document).unwrap().contains_key("sub2"));
+}
+#[test]
+fn organization_connection_follow_split_detach(){
+ use douno_core::project_v2::Source;use douno_studio::organization::{connections,storyline,StoryItem};
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;let Source::Media(asset)=item(&get(),RED).source else{panic!()};
+ f.request(0,"setup-connected",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::AddVideoTrack{id:"V3".into()},Edit::InsertMedia{id:"parent".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:None,start_frame:20,frames:30,source_start:0},Edit::InsertMedia{id:"child".into(),asset,video_track:"V3".into(),dialogue_track:None,start_frame:25,frames:10,source_start:0}]}).unwrap();
+ edit_op(&f,1,"attach",Edit::SetConnection{child:"child".into(),parent:Some("parent".into()),offset:5}).unwrap();
+ let before=get();assert!(edit_op(&f,2,"child-move",Edit::MoveVideo{id:"child".into(),track:"V3".into(),start_frame:40}).is_err());assert_eq!(get(),before);
+ edit_op(&f,2,"parent-move",Edit::MoveVideo{id:"parent".into(),track:"V2".into(),start_frame:70}).unwrap();assert_eq!(item(&get(),"child").timeline.start.ticks,75);
+ edit_op(&f,3,"split-parent",Edit::SplitVideo{id:"parent".into(),at_frame:73,new_id:"parent-right".into()}).unwrap();assert_eq!(connections(&get()).unwrap()["child"].parent,"parent-right");assert_eq!(connections(&get()).unwrap()["child"].offset,2);
+ edit_op(&f,4,"primary",Edit::SetPrimaryStoryline{track:Some("V2".into())}).unwrap();assert!(matches!(storyline(&get(),"V2").unwrap().first(),Some(StoryItem::Gap{frames:70})));
+ assert!(edit_op(&f,5,"delete-parent",Edit::RemoveMedia{id:"parent-right".into()}).is_err());
+ edit_op(&f,5,"detach",Edit::SetConnection{child:"child".into(),parent:None,offset:0}).unwrap();edit_op(&f,6,"delete-parent-detached",Edit::RemoveMedia{id:"parent-right".into()}).unwrap();assert_eq!(item(&get(),"child").timeline.start.ticks,75);
+}
+#[test]
+fn organization_camera_events_and_permutation(){
+ use douno_core::project_v2::Source;use douno_studio::organization::{CameraCut,shuffle_order};
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;
+ let Source::Media(a)=item(&get(),RED).source else{panic!()};let Source::Media(b)=item(&get(),BLUE).source else{panic!()};
+ f.request(0,"camera-setup",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"CamA".into()},Edit::AddVideoTrack{id:"CamB".into()},Edit::InsertMedia{id:"cam-a".into(),asset:a.clone(),video_track:"CamA".into(),dialogue_track:None,start_frame:0,frames:30,source_start:0},Edit::InsertMedia{id:"cam-b".into(),asset:b.clone(),video_track:"CamB".into(),dialogue_track:None,start_frame:0,frames:30,source_start:0}]}).unwrap();
+ let base=get();edit_op(&f,1,"camera-cuts",Edit::CameraCuts{prefix:"take".into(),start:0,end:30,angles:vec!["CamA".into(),"CamB".into()],cuts:vec![CameraCut{frame:0,angle:0},CameraCut{frame:10,angle:1}]}).unwrap();let next=get();assert_eq!(item(&next,"angle-take-1").source,Source::Media(b));assert_eq!(item(&next,"angle-take-1").source_range.start.ticks,16000);
+ assert_eq!(next.sequence.tracks.iter().filter(|t|t.role!=douno_core::project_v2::Role::Video).collect::<Vec<_>>(),base.sequence.tracks.iter().filter(|t|t.role!=douno_core::project_v2::Role::Video).collect::<Vec<_>>());
+ edit_op(&f,2,"change-camera",Edit::ChangeCamera{id:"angle-take-1".into(),angle:"CamA".into()}).unwrap();assert_eq!(item(&get(),"angle-take-1").source,Source::Media(a));assert_eq!(item(&get(),"angle-take-1").timeline,item(&next,"angle-take-1").timeline);
+ let ids=vec!["angle-take-0".into(),"angle-take-1".into()];let before=get();let order=shuffle_order(&before,"Programa",&ids,7,true).unwrap();assert_eq!(order,shuffle_order(&before,"Programa",&ids,7,true).unwrap());
+ edit_op(&f,3,"permute",Edit::PermuteVideo{track:"Programa".into(),ids,order}).unwrap();assert_eq!(item(&get(),"angle-take-1").timeline.start.ticks,0);assert_eq!(get().sequence.frames,before.sequence.frames);
+}
+#[test]
+fn organization_position_overwrite_and_stacking(){
+ use douno_core::project_v2::Source;
+ let f=Fixture::new();let get=||commands::view(&f.journal()).unwrap().document;let Source::Media(asset)=item(&get(),RED).source else{panic!()};
+ f.request(0,"position-setup",Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()},Edit::InsertMedia{id:"pos-a".into(),asset:asset.clone(),video_track:"V2".into(),dialogue_track:None,start_frame:10,frames:10,source_start:0},Edit::InsertMedia{id:"pos-b".into(),asset,video_track:"V2".into(),dialogue_track:None,start_frame:30,frames:20,source_start:0}]}).unwrap();
+ edit_op(&f,1,"position",Edit::PositionVideo{id:"pos-a".into(),track:"V2".into(),start_frame:35,prefix:"pos".into()}).unwrap();let d=get();assert_eq!(item(&d,"pos-a").timeline.start.ticks,35);assert_eq!(item(&d,"pos-b").timeline.end_exclusive.ticks,35);
+ edit_op(&f,2,"stack",Edit::StackVideo{id:"pos-a".into(),new_track:"Upper".into()}).unwrap();let n=get();assert_eq!(item(&n,"pos-a").timeline,item(&d,"pos-a").timeline);assert!(n.sequence.tracks.iter().find(|t|t.id=="Upper").unwrap().items.iter().any(|i|i.id=="pos-a"));
+}

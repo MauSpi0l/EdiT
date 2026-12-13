@@ -11,7 +11,7 @@ pub(super) fn duplicate(d:&mut migration::Document,id:&str)->Result<()>{
  let links:BTreeMap<_,_>=s.sequence.tracks.iter().flat_map(|t|&t.items).filter_map(|i|i.linked_group.clone()).collect::<BTreeSet<_>>().into_iter().enumerate().map(|(n,g)|(g,format!("{id}:av:{n}"))).collect();
  let mut fxmap=BTreeMap::new();let mut effects=BTreeMap::new();
  for (old,mut fx) in std::mem::take(&mut s.effects){
-  let new=items.get(&fx.owner).ok_or("Missing effect owner")?.clone();let prefix=old.strip_suffix(&fx.owner).ok_or("Unrecognized effect identity")?;
+  let new=items.get(&fx.owner).ok_or("Missing effect owner")?.clone();let prefix=old.strip_suffix(fx.owner.as_str()).ok_or("Unrecognized effect identity")?;
   if !["roto:","motion:","color:","projective:","title-style:","graphic-matte:"].contains(&prefix){return Err(err("Unsupported effect remap"))}
   let obj=fx.parameters.as_object_mut().ok_or("Invalid effect parameters")?;
   if obj.get("id").and_then(|v|v.as_str())!=Some(fx.owner.as_str()){return Err(err("Effect owner mismatch"))}
@@ -22,7 +22,7 @@ pub(super) fn duplicate(d:&mut migration::Document,id:&str)->Result<()>{
  }
  s.effects=effects;
  for t in &mut s.sequence.tracks{t.id=tracks[&t.id].clone();for i in &mut t.items{i.id=items[&i.id].clone();if let Source::Composition(c)=&mut i.source{*c=comps.get(c.as_str()).ok_or("Missing composition")?.clone();}if let Some(g)=&mut i.linked_group{*g=links.get(g.as_str()).ok_or("Missing link")?.clone();}for e in &mut i.effects{*e=fxmap.get(e).ok_or("Missing remapped effect")?.clone();}}}
- s.sequence.compositions=std::mem::take(&mut s.sequence.compositions).into_iter().map(|(k,mut c)|{c.owner=items[&c.owner].clone();(comps[&k].clone(),c)}).collect();
+ let mut compositions=BTreeMap::new();for(k,mut c)in std::mem::take(&mut s.sequence.compositions){c.owner=items.get(&c.owner).ok_or("Missing composition owner")?.clone();compositions.insert(comps.get(&k).ok_or("Missing composition identity")?.clone(),c);}s.sequence.compositions=compositions;
  if let Some(v)=s.local.get_mut("_edit_track_locks_v1"){let old:BTreeSet<String>=serde_json::from_value(v.clone())?;*v=serde_json::to_value(old.iter().map(|id|tracks.get(id).cloned().ok_or("Invalid lock")).collect::<std::result::Result<BTreeSet<_>,_>>()?)?;}
  if let Some(v)=s.local.get_mut(org::PRIMARY){if let Some(p)=v.as_str(){*v=serde_json::to_value(tracks.get(p).ok_or("Invalid primary")?)?;}}
  if let Some(v)=s.local.get_mut(org::ANCHORS){let old:BTreeMap<String,org::Connection>=serde_json::from_value(v.clone())?;let mapped=old.into_iter().map(|(child,a)|Ok((items.get(&child).ok_or("Missing child")?.clone(),org::Connection{parent:items.get(&a.parent).ok_or("Missing parent")?.clone(),offset:a.offset}))).collect::<std::result::Result<BTreeMap<_,_>,Box<dyn std::error::Error+Send+Sync>>>()?;*v=serde_json::to_value(mapped)?;}

@@ -81,7 +81,7 @@ impl Panel{
    }ui.small("Anclas en pistas existentes; borrado de padre o cortes ambiguos requieren desconectar.");
   });
   ui.collapsing("Multicámara · eventos y sincronización",|ui|{
-   ui.small(format!("{} ángulos alineados · Programa conserva mezcla",self.angles.len()));
+   ui.small(format!("{} pistas candidatas · requieren alineación · Programa conserva mezcla",self.angles.len()));
    ui.horizontal(|ui|{for n in [4,9,16]{if ui.selectable_value(&mut self.page_size,n,n.to_string()).changed(){self.page=0;}}});
    ui.horizontal(|ui|{if self.page>0&&ui.button("←").clicked(){self.page-=1;}ui.small(format!("Página {}",self.page+1));if(self.page+1)*self.page_size<self.angles.len()&&ui.button("→").clicked(){self.page+=1;}});
    ui.add(egui::DragValue::new(&mut self.cam_start).range(0..=seq.frames-1).prefix("In "));ui.add(egui::DragValue::new(&mut self.cam_end).range(1..=seq.frames).prefix("Out "));ui.add(egui::DragValue::new(&mut self.delay).range(0..=30).prefix("Compensación cuadros "));
@@ -94,7 +94,7 @@ impl Panel{
    ui.horizontal(|ui|{if ui.button("Analizar onda").clicked(){*sync_job=Some((self.sync_ref.clone(),self.sync_target.clone(),Method::Waveform,self.search));}if ui.button("Leer timecode").clicked(){*sync_job=Some((self.sync_ref.clone(),self.sync_target.clone(),Method::Timecode,self.search));}});
    if let Some(r)=&self.report{if r.reference==self.sync_ref&&r.target==self.sync_target&&r.digest==v.status.document_sha256{ui.small(format!("{} · offset {:?} muestras · deriva {:?} ppm · {} anclas",r.status,r.offset_ticks,r.drift_ppm,r.anchors.len()));if matches!(r.status.as_str(),"constant"|"timecode"){if let Some(n)=r.offset_ticks{if ui.button("Revisar alineación").clicked(){match org::sync::plan(doc,&r.reference,&r.target,n){Ok((f,res,a))=>self.pending=Some((v.status.revision,a,format!("Mover a {f} · residual {res} muestras"))),Err(e)=>self.msg=e.to_string()}}}}else{ui.small("Revisión manual; no se altera velocidad.");}}}
   });
-  if let Some(op)=op{self.pending=None;match studio::editorial_tools::validated(doc,op.clone()){Ok(a)=>{self.msg.clear();self.pending=Some((v.status.revision,a,format!("{op:?}")));},Err(e)=>self.msg=e.to_string()}}
+  if let Some(op)=op{self.pending=None;match studio::editorial_tools::validated(doc,op.clone()){Ok(a)=>{self.msg.clear();self.pending=Some((v.status.revision,a,match op{Edit::CameraCuts{cuts,..}=>format!("{} cortes · Programa, audio original",cuts.len()),Edit::DuplicateSequence{id}=>format!("Duplicar a {id}"),Edit::ActivateSequence{id}=>format!("Abrir {id}"),Edit::PermuteVideo{order,..}=>format!("Reordenar {} unidades",order.len()),_=>"Plan validado · confirma para aplicar".into()}));},Err(e)=>self.msg=e.to_string()}}
   if self.pending.as_ref().is_some_and(|(rev,_,_)|*rev!=v.status.revision){self.pending=None;}
   if !self.msg.is_empty(){ui.label(&self.msg);}
   let mut clear=false;if let Some((_,a,msg))=&self.pending{ui.label(msg);ui.horizontal(|ui|{if ui.button("Confirmar organización").clicked(){result=Some(a.clone());clear=true;}if ui.button("Cancelar plan").clicked(){clear=true;}});}

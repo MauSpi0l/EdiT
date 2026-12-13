@@ -39,3 +39,23 @@ All nine have candidate code, not nine production certifications. No GPU or new 
 - Track Select uses exact half-open criteria; selected IDs clear on document change. Batch deduplicates linked video/dialogue, skips title only when owner already selected, independently edits title/imported effectless audio via existing commands; max 64 commands. Full-span music explicitly excluded by user or rejected. No new multi-drag.
 ## Validation
 Exact-head CI required. Tests: numeric NDF, bounds, gaps, lock rollback including linked audio, scoped ripple and replay, move policy, selection boundaries, audio audibility, real-media solo restoration. Existing editorial CI runs commands incl ignored media fixtures. No new dependency or local Rust build claim. Parent #132 UI quality success; other gates still require checking. Prior retiming, temporal keyframe split, full source monitor, independent graphics, HDR/optical/EBU backlog remains recorded; do not divert from editorial tools.
+
+
+## Organization and magnetic policies (ADV10–22)
+| ID | Function | Candidate coverage |
+|---|---|---|
+| ADV10 | Nested sequences | Catalog foundation only; no renderable nested source |
+| ADV11 | Compound clips | Pending true container, inverse and compositing |
+| ADV12 | Multicam | Integer event capture, atomic program cuts and angle replacement; fixed original audio |
+| ADV13 | Synchronization | Existing FFT analyzer reused, cached multi-anchor drift/ambiguity, embedded TC including DF, reviewed alignment |
+| ADV14 | 64 cameras | Logical event model 64, 4/9/16 selector pages; actual simultaneous decode and proxy grid pending |
+| ADV15 | Subclips | Named flattened parent ranges, use via placement, full-parent handles |
+| ADV16 | Duplicate sequence | Deep structure, IDs remapped, shared media, activation and undo |
+| ADV17 | Swap/Shuffle | Permutation of clip+following gap units, deterministic seed, bounded smart score |
+| ADV18 | Stacking | Move to next upper track or create track; reject collision |
+| ADV19 | Magnetic timeline | Primary track policy, insert default, ripple trim/delete, derived gap view; not independent timeline |
+| ADV20 | Connected clip | DAG of video anchors, move propagation, direct split reanchor, reject ambiguity |
+| ADV21 | Primary storyline | Named primary, cumulative read-only units, not recursive/sole duration authority |
+| ADV22 | Position tool | Alt during drag on primary: atomic absolute overwrite, source gap |
+
+See ORGANIZATION-STRUCTURE.md.
