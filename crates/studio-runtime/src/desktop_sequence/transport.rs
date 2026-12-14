@@ -116,6 +116,10 @@ impl Workspace {
         if !reverse && self.frame >= last {
             self.frame = 0;
         }
+        self.start_transport(ctx, reverse);
+    }
+    // Internal continuation must not apply the user-facing restart-at-end rule.
+    fn start_transport(&mut self, ctx: &egui::Context, reverse: bool) {
         self.panel.desk.playing = None;
         self.panel.desk.live = false;
         #[cfg(feature = "native-audio")]
@@ -144,10 +148,11 @@ impl Workspace {
         if let Some(s) = &p.sound {
             match s.rx.try_recv() {
                 Ok(Ok(())) => {
+                    let next = continuation(s.end, seq.frames as u64);
                     self.frame = s.end.min(last);
                     self.room.player = None;
-                    if self.frame < last {
-                        self.control(ctx, Control::Play);
+                    if next.is_some() {
+                        self.start_transport(ctx, false);
                     }
                     self.request(ctx);
                     return;
@@ -181,7 +186,13 @@ impl Workspace {
         } else {
             (p.start + delta).min(last)
         };
-        let done = if p.reverse { frame == 0 } else { frame == last };
+        // Reaching the last picture is not proof that the last audio samples
+        // have played. Let the audio worker report completion or failure.
+        #[cfg(feature = "native-audio")]
+        let audio_active = p.sound.is_some();
+        #[cfg(not(feature = "native-audio"))]
+        let audio_active = false;
+        let done = transport_done(p.reverse, frame, last, audio_active);
         if !self.waiting {
             if self.frame != frame || self.shown != Some(frame) && v.document.has_picture() {
                 self.frame = frame;
@@ -245,5 +256,39 @@ impl Workspace {
                 ui.small("Sin audio");
             });
         });
+    }
+}
+
+#[cfg(feature = "native-audio")]
+fn continuation(end_exclusive: u64, total: u64) -> Option<u64> {
+    (end_exclusive < total).then_some(end_exclusive)
+}
+
+fn transport_done(reverse: bool, frame: u64, last: u64, audio_active: bool) -> bool {
+    if reverse {
+        frame == 0
+    } else {
+        frame == last && !audio_active
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    #[test]
+    fn last_picture_does_not_cancel_active_audio() {
+        assert!(!transport_done(false, 900, 900, true));
+        assert!(transport_done(false, 900, 900, false));
+        assert!(!transport_done(false, 899, 900, false));
+        assert!(transport_done(true, 0, 900, false));
+    }
+
+    #[cfg(feature = "native-audio")]
+    #[test]
+    fn exclusive_segment_end_preserves_single_frame_tail() {
+        assert_eq!(continuation(900, 901), Some(900));
+        assert_eq!(continuation(900, 900), None);
+        assert_eq!(continuation(900, 1800), Some(900));
     }
 }
