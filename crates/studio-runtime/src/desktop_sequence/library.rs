@@ -90,8 +90,18 @@ impl Library {
         }
         self.drag = None;
         self.key.clone_from(&v.status.document_sha256);
-        if !self.assets.contains_key(&self.selected) {
+        if let Some(a) = self.assets.get(&self.selected) {
+            (self.input, self.output) = bounded_range(self.input, self.output, a.count(v));
+            let role = if a.kind == Kind::Audio { Role::Dialogue } else { Role::Video };
+            if !seq.tracks.iter().any(|t| t.id == self.target && t.role == role) {
+                self.target = seq.tracks.iter().find(|t| t.role == role)
+                    .map(|t| t.id.clone()).unwrap_or_default();
+            }
+        } else {
             self.selected.clear();
+            self.input = 0;
+            self.output = 0;
+            self.target.clear();
         }
         Ok(())
     }
@@ -99,7 +109,9 @@ impl Library {
         let Some(a) = self.assets.get(&k) else { return };
         self.input = 0;
         self.output = a.count(v);
-        self.target = if a.kind == Kind::Audio { "A1" } else { "V1" }.into();
+        let role = if a.kind == Kind::Audio { Role::Dialogue } else { Role::Video };
+        self.target = v.document.sequence.tracks.iter().find(|t| t.role == role)
+            .map(|t| t.id.clone()).unwrap_or_default();
         self.selected = k;
     }
     pub fn current(&self) -> Option<&Asset> {
@@ -296,8 +308,7 @@ impl Library {
         }
         if let Some(a) = self.assets.get(&self.selected).cloned() {
             let n = a.count(v);
-            self.input = self.input.min(n - 1);
-            self.output = self.output.clamp(self.input + 1, n);
+            (self.input, self.output) = bounded_range(self.input, self.output, n);
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::DragValue::new(&mut self.input)
@@ -358,5 +369,28 @@ impl Library {
             });
         }
         command
+    }
+}
+
+fn bounded_range(input: u64, output: u64, count: u64) -> (u64, u64) {
+    let count = count.max(1);
+    let input = input.min(count - 1);
+    (input, output.clamp(input + 1, count))
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::bounded_range;
+
+    #[test]
+    fn preserves_valid_source_marks() {
+        assert_eq!(bounded_range(3, 12, 20), (3, 12));
+    }
+
+    #[test]
+    fn clamps_marks_after_duration_change() {
+        assert_eq!(bounded_range(30, 40, 10), (9, 10));
+        assert_eq!(bounded_range(3, 2, 10), (3, 4));
+        assert_eq!(bounded_range(u64::MAX, 0, 0), (0, 1));
     }
 }
