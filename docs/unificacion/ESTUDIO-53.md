@@ -128,3 +128,7 @@ cargo check --locked -p douno-studio --features desktop,native-audio,gpu --bin d
 El recorrido de color prueba que el resultado en blanco y negro coincide píxel por píxel con el borrador, persiste al reabrir y recupera la imagen original al deshacer. Otros ensayos ejercitan el formato vertical desde el inicio, el menú contextual, la vuelta a Origen, la selección por rectángulo, el borrado sin duplicar el audio vinculado, los botones M/S y el desplazamiento por cuadro. Las pruebas de M/S comprueban los valores de mezcla. No reproducen en una tarjeta de sonido física.
 
 La certificación de Windows requiere abrir el selector en el sistema, reproducir con salida física, comprobar la sincronización tras saltos y en el límite de 30 segundos, y medir FPS efectivos, cuadros perdidos y latencia P99 en la Iris Xe. El objetivo de 60 fps y respuesta inferior a 50 ms permanece pendiente. La ejecución de las pruebas locales no sustituye la CI del commit publicado.
+
+### Continuidad de producto · monitor de origen
+
+La identidad de la lectura de origen incluye medio, ruta efectiva, cuadro y frecuencia del proyecto. Un resultado de una solicitud anterior no debe pintarse mientras se espera el cuadro actual; se conserva un único lector en vuelo. Un lector desconectado registra el fallo en vez de relanzarse indefinidamente. Los atajos I/O no alteran marcas durante una tarea activa. Se añade una prueba unitaria de identidad de lectura; queda pendiente el recorrido interactivo con cambios de fuente, frecuencia y proyecto, así como la certificación de Windows.

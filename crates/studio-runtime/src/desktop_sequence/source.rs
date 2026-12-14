@@ -4,8 +4,27 @@ use super::*;
 use library::Asset;
 use studio::media_ingestion::Kind;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceKey {
+    asset: String,
+    path: PathBuf,
+    frame: u64,
+    rate_bits: u64,
+}
+
+impl SourceKey {
+    fn new(asset: &str, path: &std::path::Path, frame: u64, rate: f64) -> Self {
+        Self {
+            asset: asset.to_owned(),
+            path: path.to_path_buf(),
+            frame,
+            rate_bits: rate.to_bits(),
+        }
+    }
+}
+
 struct Reading {
-    key: (String, u64),
+    key: SourceKey,
     r: Runner,
     rx: mpsc::Receiver<Result<Vec<u8>>>,
 }
@@ -20,13 +39,20 @@ pub(super) struct SourceMonitor {
     pub active: bool,
     pub frame: u64,
     job: Option<Reading>,
-    ready: Option<(String, u64)>,
+    ready: Option<SourceKey>,
     texture: Option<egui::TextureHandle>,
     error: Option<String>,
 }
 impl SourceMonitor {
     fn read(&mut self, ctx: &egui::Context, asset: &Asset, rate: f64) {
-        let key = (asset.id.clone(), self.frame);
+        let key = SourceKey::new(&asset.id, &asset.path, self.frame, rate);
+        // A previous result must not be presented as the requested frame.
+        // Keep at most one worker in flight, but hide obsolete pixels immediately.
+        if self.ready.as_ref() != Some(&key) {
+            self.ready = None;
+            self.texture = None;
+            self.error = None;
+        }
         if let Some(job) = &self.job {
             match job.rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {
@@ -48,7 +74,10 @@ impl SourceMonitor {
                         Err(e) => self.error = Some(e.to_string()),
                     }
                 }
-                Err(_) => self.error = Some("No se pudo abrir el origen".into()),
+                Err(mpsc::TryRecvError::Disconnected) if job.key == key => {
+                    self.ready = Some(key.clone());
+                    self.error = Some("No se pudo abrir el origen".into());
+                }
                 _ => {}
             }
             self.job = None;
@@ -105,7 +134,7 @@ impl SourceMonitor {
                     Color32::WHITE,
                 );
             }
-            if self.job.is_some() || self.error.is_some() {
+            if self.texture.is_none() || self.error.is_some() {
                 ui.painter().with_clip_rect(rect).text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -121,7 +150,8 @@ impl SourceMonitor {
                 components::time_readout(ui, transport::time(self.frame, rate));
                 ui.add(egui::Slider::new(&mut self.frame, 0..=count - 1).show_value(false));
                 let key = |k| {
-                    !ui.ctx().wants_keyboard_input()
+                    !busy
+                        && !ui.ctx().wants_keyboard_input()
                         && ui
                             .ctx()
                             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, k))
@@ -166,4 +196,20 @@ fn frame(a: &Asset, seconds: f64, r: &Runner) -> Result<Vec<u8>> {
         return Err("Fotograma de origen no disponible".into());
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod source_key_tests {
+    use super::SourceKey;
+    use std::path::Path;
+
+    #[test]
+    fn distinguishes_requested_media_frame_and_timebase() {
+        let key = SourceKey::new("asset", Path::new("one.mp4"), 24, 24.);
+        assert_eq!(key, SourceKey::new("asset", Path::new("one.mp4"), 24, 24.));
+        assert_ne!(key, SourceKey::new("asset", Path::new("one.mp4"), 24, 30.));
+        assert_ne!(key, SourceKey::new("asset", Path::new("two.mp4"), 24, 24.));
+        assert_ne!(key, SourceKey::new("other", Path::new("one.mp4"), 24, 24.));
+        assert_ne!(key, SourceKey::new("asset", Path::new("one.mp4"), 25, 24.));
+    }
 }
