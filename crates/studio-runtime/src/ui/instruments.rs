@@ -79,6 +79,7 @@ pub struct Scopes {
 }
 
 impl Scopes {
+    pub fn begin_grading(&mut self){self.auto=true;}
     fn poll(&mut self,ctx:&egui::Context) {
         match self.job.as_ref().map(|rx|rx.try_recv()) {
             Some(Ok(r))=>{
@@ -96,12 +97,12 @@ impl Scopes {
 
     pub fn show(&mut self,ui:&mut Ui,epoch:u64,shown:Option<u64>,current:u64,rgb:&[u8],dims:[usize;2],ready:bool) {
         self.poll(ui.ctx());
-        ui.small("Scopes de la imagen SDR del visor · Rec.709 reconstruido · escala normalizada, no IRE calibrado ni nits");
+        ui.small("Visor SDR · Rec.709 reconstruido · Escala relativa");
         let stamp=shown.map(|frame|Stamp{epoch,frame});
         let can=ready&&shown==Some(current)&&self.job.is_none()&&!rgb.is_empty();
-        ui.checkbox(&mut self.auto,"Refresco adaptativo (cuadros preparados)");
+        ui.checkbox(&mut self.auto,"Actualizar al cambiar de cuadro");
         let total=self.last_cost.saturating_add(Duration::from_micros(self.copy_us.min(u64::MAX as u128)as u64)).saturating_add(Duration::from_micros(self.upload_us.min(u64::MAX as u128)as u64));let interval=adaptive_interval(total);
-        let manual=crate::desktop_components::action(ui,can,"Analizar cuadro visible",true).clicked();
+        let manual=crate::desktop_components::action(ui,can,"Medir ahora",true).clicked();
         let changed=stamp.is_some()&&stamp!=self.last_requested;
         let due=self.last_start.is_none_or(|t|t.elapsed()>=interval);
         if manual||(self.auto&&can&&changed&&due){
@@ -120,7 +121,7 @@ impl Scopes {
         }
         if self.auto&&can&&changed&&!due{if let Some(t)=self.last_start{ui.ctx().request_repaint_after(interval.saturating_sub(t.elapsed()));}}
         if self.auto{ui.small(format!("Intervalo mínimo {} ms · sin cola de cuadros",interval.as_millis()));}
-        if self.completed!=0{ui.collapsing("Coste medido · última actualización SDR",|ui|{ui.small(format!("Muestra {} B · copia {} µs",self.copy_bytes,self.copy_us));ui.small(format!("Análisis worker {} µs",self.last_cost.as_micros()));ui.small(format!("Texturas {} B · preparación/envío egui {} µs",self.texture_bytes,self.upload_us));ui.small(format!("{} resultados consumidos · sin medición de memoria total, upload GPU físico ni FPS",self.completed));});}
+        if self.completed!=0{ui.collapsing("Rendimiento",|ui|{ui.small(format!("Muestra {} B · copia {} µs",self.copy_bytes,self.copy_us));ui.small(format!("Análisis worker {} µs",self.last_cost.as_micros()));ui.small(format!("Texturas {} B · preparación/envío egui {} µs",self.texture_bytes,self.upload_us));ui.small(format!("{} resultados consumidos · sin medición de memoria total, upload GPU físico ni FPS",self.completed));});}
         if self.job.is_some(){ui.small("Calculando captura…");}
         if let Some(error)=self.error {ui.label(error);}
         ui.horizontal_wrapped(|ui|{

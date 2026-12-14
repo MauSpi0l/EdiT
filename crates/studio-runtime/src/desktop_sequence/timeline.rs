@@ -188,3 +188,120 @@ pub(super) fn sound_edit(v: &View, d: &Drag) -> Result<Option<Action>> {
     ];
     Ok(Some(Action::Edit { ops }))
 }
+
+use std::collections::BTreeSet;
+
+#[derive(Default)]
+pub(super) struct Marquee {
+    origin: Option<Pos2>,
+    area: Option<Rect>,
+    ids: BTreeSet<String>,
+    finished: bool,
+}
+
+impl Marquee {
+    pub(super) fn start(&mut self, ui: &egui::Ui, bounds: Rect, enabled: bool) -> Option<Pos2> {
+        self.area = None;
+        self.finished = false;
+        self.ids.clear();
+        if !enabled || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.origin = None;
+            return None;
+        }
+        let res = ui.interact(
+            bounds,
+            ui.id().with("box-select"),
+            egui::Sense::click_and_drag(),
+        );
+        if res.clicked() {
+            return res.interact_pointer_pos();
+        }
+        if res.drag_started_by(egui::PointerButton::Primary) {
+            self.origin = ui.input(|i| i.pointer.press_origin());
+        }
+        let p = self.origin?;
+        if let Some(to) = res.interact_pointer_pos() {
+            self.area = Some(
+                Rect::from_two_pos(p, to)
+                    .intersect(ui.clip_rect())
+                    .intersect(bounds),
+            );
+        }
+        self.finished = res.drag_stopped_by(egui::PointerButton::Primary);
+        if self.finished || !ui.input(|i| i.pointer.primary_down()) {
+            self.origin = None;
+        }
+        None
+    }
+    pub(super) fn include(
+        &mut self,
+        v: &View,
+        t: &Role,
+        i: &douno_core::project_v2::Item,
+        r: Rect,
+        locked: bool,
+    ) {
+        if locked || i.locked || *t == Role::Music || !self.area.is_some_and(|a| a.intersects(r)) {
+            return;
+        }
+        if *t == Role::Dialogue && i.linked_group.is_some() {
+            for track in v
+                .document
+                .sequence
+                .tracks
+                .iter()
+                .filter(|t| t.role == Role::Video)
+            {
+                if let Some(owner) = track
+                    .items
+                    .iter()
+                    .find(|p| p.linked_group == i.linked_group)
+                {
+                    if !owner.locked && !engine::track_locked(&v.document, &track.id) {
+                        self.ids.insert(owner.id.clone());
+                    }
+                    return;
+                }
+            }
+        }
+        self.ids.insert(i.id.clone());
+    }
+    pub(super) fn finish(&mut self, p: &egui::Painter) -> Option<BTreeSet<String>> {
+        let r = self.area?;
+        let ink = crate::desktop_ui::accent();
+        p.rect_filled(r, 2., ink.linear_multiply(0.16));
+        p.rect_stroke(r, 2., Stroke::new(1., ink), egui::StrokeKind::Inside);
+        if !self.finished {
+            return None;
+        }
+        Some(std::mem::take(&mut self.ids))
+    }
+}
+impl Workspace {
+    pub(super) fn select_box(&mut self, ctx: &egui::Context, mut ids: BTreeSet<String>) {
+        if ctx.input(|i| i.modifiers.ctrl || i.modifiers.shift) {
+            ids.extend(
+                self.tools
+                    .ids(self.aux_selection.as_deref().or(self.selection.as_deref())),
+            );
+        }
+        if ids.len() > 64 {
+            self.room.error = Some("Selecciona hasta 64 clips por operación.".into());
+            return;
+        }
+        self.aux_selection = None;
+        self.selection = None;
+        self.kinetic_edit = None;
+        self.panel.desk.live = false;
+        self.panel.desk.playing = None;
+        if let Some(id) = ids.first() {
+            self.select(id.clone());
+            if self.selection.is_none() {
+                self.select_aux(id.clone());
+            }
+        }
+        if let Some(v) = &self.view {
+            self.tools.set_selection(v, ids);
+        }
+    }
+}

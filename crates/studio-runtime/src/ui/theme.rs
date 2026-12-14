@@ -33,9 +33,9 @@ pub mod tokens {
     pub const PANEL_RADIUS: u8 = 10;
     pub const CONTROL_RADIUS: u8 = 6;
     pub const BORDER_WIDTH: f32 = 1.0;
-    pub const BODY_SIZE: f32 = 12.0;
+    pub const BODY_SIZE: f32 = 13.0;
     pub const SMALL_SIZE: f32 = 11.0;
-    pub const HEADING_SIZE: f32 = 14.0;
+    pub const HEADING_SIZE: f32 = 15.0;
     pub const TIMECODE_SIZE: f32 = 24.0;
     pub const TRANSITION_SECONDS: f32 = 0.14;
 }

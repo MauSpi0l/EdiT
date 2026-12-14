@@ -313,6 +313,26 @@ pub(crate) fn prepare_preview(journal:&Path, revision:u64, document_hash:&str)->
  Ok((p.timeline,p.style,p.original.assume_sdr))
 }
 
+/// Clip-level A/B preview uses the same validation and layer compilation as
+/// delivery. The trial document never reaches commit or the source registry.
+pub(crate) fn prepare_clip_draft(journal:&Path,revision:u64,document_hash:&str,edit:&commands::Edit)
+ ->Result<(core::Project,Style,bool,Vec<super::graphic_pick::Binding>)>{
+ let (doc,original,status)=commands::render_snapshot(journal)?;
+ if status.revision!=revision||status.document_sha256!=document_hash{
+  return Err(err("Stale clip draft; reload timeline"))
+ }
+ if !matches!(edit,commands::Edit::SetMotion{..}|commands::Edit::SetColorProgram{..}){
+  return Err(err("Only clip motion and color can be previewed here"))
+ }
+ let trial=commands::apply(&doc,std::slice::from_ref(edit))?;
+ let p=prepare_snapshot(trial,original,status,&Runner::default(),None,None)?;
+ let now=commands::status(journal)?;
+ if now.revision!=revision||now.document_sha256!=document_hash{
+  return Err(err("Clip changed during preview"))
+ }
+ Ok((p.timeline,p.style,p.original.assume_sdr,p.groups))
+}
+
 /// Render-only edit on a verified immutable revision. No journal writes or undo entries.
 pub(crate) fn prepare_graphic_draft(journal:&Path,revision:u64,document_hash:&str,edit:&commands::Edit)->Result<(core::Project,Style,bool,Vec<super::graphic_pick::Binding>)>{
  let (mut doc,original,status)=commands::render_snapshot(journal)?;

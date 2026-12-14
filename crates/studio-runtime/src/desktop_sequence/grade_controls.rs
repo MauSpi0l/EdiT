@@ -40,12 +40,51 @@ fn visual(ui:&mut egui::Ui,g:&mut VisualGrade){
  ui.add(egui::Slider::new(&mut g.strength_ppm,0..=1000000).text("Intensidad ppm"));
  ui.small("Se conservan claves, LUT, máscaras raster, curvas selectivas y warper existentes que no se editan aquí.");
 }
+fn basics(ui:&mut egui::Ui,g:&mut VisualGrade){
+ use super::direct::amount;
+ super::wheels::compact(ui,&mut g.primaries);
+ ui.horizontal_wrapped(|ui|{
+  if ui.small_button("B y N").on_hover_text("Saturación a cero").clicked(){g.saturation_ppm=0;}
+  if ui.small_button("+ ½ EV").on_hover_text("Subir medio paso").clicked(){g.exposure_milli_ev=(g.exposure_milli_ev+500).min(4000);}
+  if ui.small_button("Contraste +").clicked(){g.contrast_ppm=(g.contrast_ppm+100000).min(2500000);}
+ });
+ if let Some(n)=amount(ui,"Exposición",g.exposure_milli_ev as f64/1000.,-4.,4.," EV",0.){g.exposure_milli_ev=(n*1000.).round()as i32;}
+ if let Some(n)=amount(ui,"Saturación",g.saturation_ppm as f64/10000.,0.,300.," %",100.){g.saturation_ppm=(n*10000.).round()as u32;}
+ if let Some(n)=amount(ui,"Contraste",g.contrast_ppm as f64/10000.,40.,250.," %",100.){g.contrast_ppm=(n*10000.).round()as u32;}
+}
 impl Draft{
+ pub(super) fn changed_sdr(&self,id:&str)->Option<&Program>{
+  if self.key.as_ref()?.2!=id||self.program==self.original{return None}
+  self.program.as_ref().filter(|p|matches!(p,Program::Sdr{..}))
+ }
  pub fn show(&mut self,ui:&mut egui::Ui,v:&View,id:&str,source:&str,frames:u64)->Option<Action>{
   let key=(v.status.revision,v.status.document_sha256.clone(),id.to_owned());
   if self.key.as_ref()!=Some(&key){self.key=Some(key);self.node=0;self.program=v.document.effects.get(&format!("color:{id}")).and_then(|fx|serde_json::from_value::<Edit>(fx.parameters.clone()).ok()).and_then(|op|if let Edit::SetColorProgram{id:owner,source_sha256,program}=op{(owner==id&&source_sha256==source).then_some(program)}else{None});self.original=self.program.clone();}
   let mut action=None;
-  ui.collapsing("Color profesional · programa LUMA",|ui|{
+  let unrecoverable=self.program.is_none()&&v.document.effects.contains_key(&format!("color:{id}"));
+  if !unrecoverable{
+   let mut fresh=new_sdr();
+   let draft=self.program.as_mut().unwrap_or(&mut fresh);
+   if let Program::Sdr{nodes,..}=draft{
+    if let Some(GradeNode::Visual{grade,..})=nodes.get_mut(self.node){
+     ui.small(format!("Primarias SDR   ·   Nodo {}",self.node+1));
+     basics(ui,grade);
+    }
+   }
+   if self.program.is_none()&&fresh!=new_sdr(){self.program=Some(fresh);}
+   let changed=self.program!=self.original;
+   ui.horizontal_wrapped(|ui|{
+    if ui.add_enabled(changed,super::direct::primary("Aplicar color")).clicked(){
+     if let Some(p)=&self.program{match p.compile(frames){
+      Ok(c) if c.valid()=>action=Some(Action::Edit{ops:vec![Edit::SetColorProgram{id:id.into(),source_sha256:source.into(),program:p.clone()}]}),
+      Ok(_)=>{ui.label("Revisa la corrección.");},Err(e)=>{ui.label(e.to_string());}
+     }}
+    }
+    if ui.add_enabled(changed,egui::Button::new("Descartar")).clicked(){self.program=self.original.clone();self.node=0;}
+    if changed{ui.small("Borrador");}
+   });
+  }
+  ui.collapsing("Curvas, LUT y HDR",|ui|{
    if self.program.is_none(){if v.document.effects.contains_key(&format!("color:{id}")){ui.label("Programa existente no reconocido; no se reemplaza.");return}
     ui.horizontal_wrapped(|ui|{if ui.button("Iniciar SDR").clicked(){self.program=Some(new_sdr());}if ui.button("Iniciar HDR avanzado").clicked(){self.program=Some(new_hdr());}});
    }
@@ -59,10 +98,7 @@ impl Draft{
     Program::Hdr{exposure_milli_ev,region:r,..}=>{ui.small("HDR lineal Rec.2020");ui.add(egui::Slider::new(exposure_milli_ev,-4000..=4000).text("Exposición mEV"));region(ui,r);}
     Program::HdrAdvanced{exposure_milli_ev,zone_milli_ev,saturation_ppm,region:r,..}=>{ui.small("HDR lineal Rec.2020 · no SDR");ui.add(egui::Slider::new(exposure_milli_ev,-4000..=4000).text("Exposición mEV"));for(i,z)in zone_milli_ev.iter_mut().enumerate(){ui.add(egui::Slider::new(z,-2000..=2000).text(["Sombras mEV","Medios mEV","Altas luces mEV"][i]));}ui.add(egui::Slider::new(saturation_ppm,0..=2000000).text("Saturación ppm"));region(ui,r);}
    }}
-   let changed=self.program!=self.original;ui.small(if changed{"Borrador sin guardar"}else{"Programa sin cambios"});
-   if ui.add_enabled(changed,egui::Button::new("Aplicar corrección")).clicked(){if let Some(p)=&self.program{match p.compile(frames){Ok(c) if c.valid()=>action=Some(Action::Edit{ops:vec![Edit::SetColorProgram{id:id.into(),source_sha256:source.into(),program:p.clone()}]}),Ok(_)=>{ui.label("Programa compilado no válido");},Err(e)=>{ui.label(e.to_string());}}}}
-   if ui.add_enabled(changed,egui::Button::new("Descartar borrador")).clicked(){self.program=self.original.clone();}
-   ui.small("La aplicación crea una sola transacción del journal. No previsualización por cada movimiento.");
+   ui.small("Pulsa Aplicar color para actualizar el visor. Ctrl+Z deshace el cambio.");
   });action
  }
 }
@@ -79,6 +115,7 @@ use douno_linear_render::scene_program::SceneProgram;
 #[derive(Default)]
 pub struct SceneDraft{stamp:Option<(u64,String)>,program:Option<SceneProgram>,dirty:bool,invalid:bool,live:bool,last:Option<std::time::Instant>,sent:Option<String>,pending:Option<Option<Edit>>}
 impl SceneDraft{
+ pub(super) fn viewing(&self)->bool{self.live&&self.dirty}
  pub fn take_preview(&mut self)->Option<Option<Edit>>{self.pending.take()}
  pub fn invalidate_preview(&mut self)->bool{let active=self.sent.take().is_some();self.pending=None;active}
  pub fn show(&mut self,ui:&mut egui::Ui,v:&View)->Option<Action>{

@@ -23,6 +23,7 @@ pub(super) struct Library {
     filter: usize,
     search: String,
     pub selected: String,
+    pub preview: bool,
     pub drag: Option<String>,
     pub cache: visuals::Cache,
     pub input: u64,
@@ -92,10 +93,22 @@ impl Library {
         self.key.clone_from(&v.status.document_sha256);
         if let Some(a) = self.assets.get(&self.selected) {
             (self.input, self.output) = bounded_range(self.input, self.output, a.count(v));
-            let role = if a.kind == Kind::Audio { Role::Dialogue } else { Role::Video };
-            if !seq.tracks.iter().any(|t| t.id == self.target && t.role == role) {
-                self.target = seq.tracks.iter().find(|t| t.role == role)
-                    .map(|t| t.id.clone()).unwrap_or_default();
+            let role = if a.kind == Kind::Audio {
+                Role::Dialogue
+            } else {
+                Role::Video
+            };
+            if !seq
+                .tracks
+                .iter()
+                .any(|t| t.id == self.target && t.role == role)
+            {
+                self.target = seq
+                    .tracks
+                    .iter()
+                    .find(|t| t.role == role)
+                    .map(|t| t.id.clone())
+                    .unwrap_or_default();
             }
         } else {
             self.selected.clear();
@@ -109,9 +122,19 @@ impl Library {
         let Some(a) = self.assets.get(&k) else { return };
         self.input = 0;
         self.output = a.count(v);
-        let role = if a.kind == Kind::Audio { Role::Dialogue } else { Role::Video };
-        self.target = v.document.sequence.tracks.iter().find(|t| t.role == role)
-            .map(|t| t.id.clone()).unwrap_or_default();
+        let role = if a.kind == Kind::Audio {
+            Role::Dialogue
+        } else {
+            Role::Video
+        };
+        self.target = v
+            .document
+            .sequence
+            .tracks
+            .iter()
+            .find(|t| t.role == role)
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
         self.selected = k;
     }
     pub fn current(&self) -> Option<&Asset> {
@@ -148,6 +171,7 @@ impl Library {
         v: &View,
         frame: u64,
     ) -> Option<Result<(String, Action)>> {
+        self.preview = false;
         if self.assets.is_empty() {
             ui.add_space(15.);
             ui.label("Arrastra videos, fotos o audio.");
@@ -282,7 +306,33 @@ impl Library {
                             if res.drag_started() {
                                 self.drag = Some(a.id.clone());
                             }
-                            append |= res.double_clicked();
+                            let add = Rect::from_min_size(
+                                poster.right_top() + egui::vec2(-23., 3.),
+                                Vec2::splat(20.),
+                            );
+                            let on_add = res.hover_pos().is_some_and(|p| add.contains(p));
+                            if selected || res.hovered() {
+                                p.rect_filled(
+                                    add,
+                                    5.,
+                                    if on_add {
+                                        ink::ACCENT
+                                    } else {
+                                        Color32::from_black_alpha(195)
+                                    },
+                                );
+                                let line =
+                                    Stroke::new(1.8, if on_add { ink::CANVAS } else { ink::TEXT });
+                                for d in [egui::vec2(5., 0.), egui::vec2(0., 5.)] {
+                                    p.line_segment([add.center() - d, add.center() + d], line);
+                                }
+                            }
+                            append |= res.double_clicked() || res.clicked() && on_add;
+                            self.preview |= res.clicked() && !append;
+                            if on_add {
+                                res.on_hover_text("Añadir al final");
+                                continue;
+                            }
                             res.on_hover_text(format!(
                                 "{} · {}{}\n{}\n{}",
                                 a.name,
@@ -362,7 +412,11 @@ impl Library {
                 if ui.button("En cursor").clicked() {
                     command = Some(self.placement(v, &self.target, frame as i64));
                 }
-                if ui.small_button("Restablecer").clicked() {
+                if ui
+                    .small_button("Todo el clip")
+                    .on_hover_text("Eliminar las marcas de entrada y salida")
+                    .clicked()
+                {
                     self.input = 0;
                     self.output = n;
                 }

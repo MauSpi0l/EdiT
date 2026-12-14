@@ -99,6 +99,11 @@ impl Tools{
     self.advanced.pending=None;
     next
  }
+ pub(super) fn set_selection(&mut self,v:&View,ids:BTreeSet<String>){
+    self.advanced.selection=ids;
+    self.advanced.selection_digest.clone_from(&v.status.document_sha256);
+    self.advanced.pending=None;
+ }
  pub(super) fn selected(&self,id:&str)->bool{self.advanced.selection.contains(id)}
  pub(super) fn clear_selection(&mut self){self.advanced.selection.clear();self.advanced.pending=None;}
  pub(super) fn advanced(&mut self,ui:&mut egui::Ui,v:&View,frame:&mut u64,selected:Option<&str>)->Option<Action>{

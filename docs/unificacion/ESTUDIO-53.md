@@ -21,8 +21,26 @@ En el punto de partida, arrastrar archivos solo los dejaba pendientes, hacía fa
 3. Si falta información de color, revisa el nombre del archivo y confirma Rec.709 únicamente para material SDR conocido. La confirmación se aplica a las fuentes ambiguas de ese lote de un proyecto nativo nuevo. Elimina del lote cualquier archivo dudoso. Una señal conocida incompatible o HDR se rechaza. En proyectos migrados sigue vigente la política de color original.
 4. Selecciona otra fuente y usa **Origen** para consultar la imagen o la onda de audio. Marca con **I** y **O**. El campo Salida indica el primer cuadro excluido. El botón Salida incluye el cuadro que estás viendo. Arrastra a una pista, haz doble clic para añadir al final o coloca en el cursor. Los solapamientos se rechazan. Las opciones de inserción y sustitución están en el inspector.
 5. Usa **Espacio**, **J** atrás en silencio, **K** pausa y **L** adelante. Clic en la regla o el clip para buscar. **Ctrl** o **Mayús** más clic modifica la selección. Arrastra el cuerpo para mover, los extremos para recortar y pulsa el encabezado de una pista para bloquearla. **Ctrl+K** limita el corte al video seleccionado cuando hay selección. **Cortar** usa las pistas objetivo. **Supr** deja hueco. **Cerrar hueco** actúa sobre el intervalo libre común en el cursor y admite la cama musical continua.
-6. **Entrega** ofrece destino MP4, fotograma PNG de referencia SDR y controles HDR. Elige un archivo nuevo. El panel **Audio** incluye la mezcla y WAV. Cambiar o cerrar un proyecto puede perder borradores sin aplicar y ajustes de mezcla sin guardar. Guarda el perfil de mezcla por separado.
+6. **Exportar** o **Ctrl+E** abre Entrega y ofrece destino MP4, fotograma PNG de referencia SDR y controles HDR. Elige un archivo nuevo. El panel **Audio** incluye la mezcla y WAV. Cambiar o cerrar un proyecto puede perder borradores sin aplicar y ajustes de mezcla sin guardar. Guarda el perfil de mezcla por separado.
 7. Cada operación confirmada crea una revisión local en `%LOCALAPPDATA%\BY-MAUCHRYS\Proyectos\Montaje-….edit`. Reabre los recientes o usa **Abrir** con el archivo `baseline.json` dentro de la carpeta. Para respaldar copia la carpeta completa y conserva los originales en sus rutas. El proyecto aún contiene referencias absolutas.
+
+## Cómo editar con la nueva interfaz
+
+En el inicio puedes crear un proyecto vacío con una de las cinco tarjetas de formato. También puedes abrir una carpeta de montaje desde la línea de comandos con `douno-studio gui RUTA` o pasar varios archivos para importarlos. El selector de Windows admite varios medios con espacios y acentos.
+
+| Necesidad | Gesto o control | Resultado y límite |
+|---|---|---|
+| Añadir una toma | Pulsa **+** en la miniatura o haz doble clic. | Usa las marcas de la bandeja y el destino elegido. Para colocarla en otro punto, arrástrala. |
+| Volver al original | Selecciona la instancia y pulsa **F** o usa **Ver en origen** con clic derecho. | Recupera el intervalo fuente y sitúa el visor en el cuadro equivalente. La posición se estima de forma proporcional si cambia la velocidad. Origen muestra cuadros y ondas. La reproducción continua es de Programa. |
+| Seleccionar varios clips | Arrastra un rectángulo desde una zona vacía. Mantén Mayús o Ctrl para sumar. | El audio vinculado se cuenta con su video. El rectángulo excluye clips y pistas bloqueados y la cama musical. Se admiten hasta 64 instancias. |
+| Desplazar con precisión | **Mayús + ← o →** | Mueve la selección un cuadro y valida las colisiones. Prueba **Ctrl+Z** para revertir el gesto. |
+| Cortar o ajustar | Clic derecho sobre el cuadro deseado. | Divide, quita lo anterior o posterior, bloquea o borra la instancia. **Clip → Recorte avanzado** conserva Slip, Slide, Ripple y Roll. |
+| Reencuadrar | Selecciona el video y abre **Clip**. | Cambia escala, posición, giro, opacidad y exposición. Doble clic en la etiqueta devuelve el valor neutro. Las propiedades animadas se ajustan en **Movimiento**. |
+| Graduar | **Color → Primarias** | Mueve Lift, Gamma o Gain y ajusta exposición, saturación y contraste. La pestaña Señal muestra histograma, luma, parade o vector del visor SDR. Las lecturas son relativas y muestreadas. Activa **Curvas, LUT y HDR** para controles avanzados. |
+| Comparar | **Ver original / Ver cambio**, luego **Aplicar al clip** o **Aplicar color**. | El motor valida un ajuste provisional en una copia de la revisión. Al soltar, renderiza en segundo plano y conserva como máximo una solicitud pendiente. El cambio aplicado crea una revisión. |
+| Escuchar una pista | **M** silencia. **S** aísla la pista. | Usa los controles de pista de la mezcla. Solo sirve para monitorizar. La exportación incluye el estado de silencio. Guarda el perfil de mezcla de forma independiente. |
+
+La comparación funciona con el visor de Programa detenido sobre el clip, en modo Rápido o GPU Preview, sin solo de video ni otra previsualización de escena. La comparación presenta el ajuste de la pestaña activa. Aplica los cambios antes de pasar a otra toma. Los borradores pendientes no entran en la exportación. La actualización puede tardar mientras se validan los medios. El render del borrador usa los originales.
 
 ## Interpretación de las 53 entradas
 
@@ -57,7 +75,7 @@ En el punto de partida, arrastrar archivos solo los dejaba pendientes, hacía fa
 | 25 | Separar hablantes | Pendiente | La separación de componentes de audio no acredita voces simultáneas por persona. |
 | 26 | Ducking automático | Parcial | Envolventes y automatización de volumen. La mezcla nativa no hereda el ducking del máster anterior. |
 | 27 | Música y efectos por texto | Pendiente | Existe narración con proveedores locales. Falta síntesis musical por instrucciones. |
-| 28 | Exposición y balance | Interfaz | Color, controles primarios y programas sobre el clip. Requiere validación del monitor físico. |
+| 28 | Exposición y balance | Interfaz | Ruedas, exposición, saturación y contraste en el inspector. Se comprobó el cambio de saturación A/B. Pendiente evaluar balance de blancos y monitor físico. |
 | 29 | Curvas y ruedas | Interfaz | grade_controls y wheels conectados al programa de color. La profundidad de la ruta depende del modo. |
 | 30 | Scopes | Interfaz | Histograma, forma de onda y vectorscopio en instrumentos. El análisis de la previsualización SDR no certifica HDR. |
 | 31 | Estilos de color | Parcial | Programas de gradación y LUT. Falta un catálogo de estilos con comparación inmediata. |
@@ -91,6 +109,8 @@ En el punto de partida, arrastrar archivos solo los dejaba pendientes, hacía fa
 - [Origen](../../crates/studio-runtime/src/desktop_sequence/source.rs), [gestos](../../crates/studio-runtime/src/desktop_sequence/timeline.rs) y [transporte](../../crates/studio-runtime/src/desktop_sequence/transport.rs). Las tiras reutilizan hasta tres imágenes por fuente. La onda es una envolvente de origen reducida, previa a efectos y mezcla. La revisión de origen es por posición. En Programa el audio se prepara en tramos de hasta 30 segundos, con posible espera al arrancar y en los límites. El reloj usa las muestras enviadas y la latencia que esté disponible. Si no hay dispositivo, se avisa y se continúa en silencio.
 - [Color](../../crates/studio-runtime/src/desktop_sequence/grade_controls.rs), [instrumentos](../../crates/studio-runtime/src/ui/instruments.rs), [mezcla](../../crates/studio-runtime/src/sequence_audio.rs), [gráficos](../../crates/studio-runtime/src/desktop_sequence/inspector.rs), [sincronización](../../crates/studio-runtime/src/organization/sync.rs) e [intercambio](../../crates/studio-runtime/src/timeline_interchange.rs) conservan sus motores.
 
+- [Inspector y acciones directas](../../crates/studio-runtime/src/desktop_sequence/direct.rs), [selección y pistas](../../crates/studio-runtime/src/desktop_sequence/timeline.rs), [comparación de borradores](../../crates/studio-runtime/src/desktop_sequence/trial.rs) y [visor](../../crates/studio-runtime/src/preview.rs) reutilizan las mismas operaciones de proyecto.
+
 ## Cómo repetir la comprobación
 
 Con Rust 1.85 y FFmpeg con ffprobe, libx264 y codificación MP3 en PATH. Los ensayos de escritorio envían eventos a egui, usan archivos reales y leen la salida con FFmpeg. En Linux, la compilación de audio requiere cabeceras ALSA.
@@ -104,5 +124,7 @@ cargo check --locked -p douno-studio --features desktop,native-audio,gpu --bin d
 ```
 
 [Pruebas de recorrido](../../crates/studio-runtime/src/desktop_sequence/workflow_test.rs) cubren arranque vacío, error de color y reintento, MP4/WAV/JPG, proyecto de audio, desplazamiento de A1 a A2, MOV/PNG/MP3 con espacios y acentos, entrada/salida, arrastre a V2, multiselección, borrado, deshacer, rehacer, reapertura, PNG y entrega MP4. Comprueban las huellas de los originales en el último recorrido. Los ensayos de reproducción visual usan silencio.
+
+El recorrido de color prueba que el resultado en blanco y negro coincide píxel por píxel con el borrador, persiste al reabrir y recupera la imagen original al deshacer. Otros ensayos ejercitan el formato vertical desde el inicio, el menú contextual, la vuelta a Origen, la selección por rectángulo, el borrado sin duplicar el audio vinculado, los botones M/S y el desplazamiento por cuadro. Las pruebas de M/S comprueban los valores de mezcla. No reproducen en una tarjeta de sonido física.
 
 La certificación de Windows requiere abrir el selector en el sistema, reproducir con salida física, comprobar la sincronización tras saltos y en el límite de 30 segundos, y medir FPS efectivos, cuadros perdidos y latencia P99 en la Iris Xe. El objetivo de 60 fps y respuesta inferior a 50 ms permanece pendiente. La ejecución de las pruebas locales no sustituye la CI del commit publicado.

@@ -218,6 +218,7 @@ impl Workspace {
         ui.add_enabled_ui(!busy && studio::cut_room::end(v) > 0, |ui| {
             ui.horizontal(|ui| {
                 components::time_readout(ui, time(self.frame, rate));
+                ui.add_space((ui.available_width()*0.5-178.).max(0.));
                 if ui
                     .button("−1")
                     .on_hover_text("Fotograma anterior")

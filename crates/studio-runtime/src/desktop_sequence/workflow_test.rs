@@ -341,7 +341,7 @@ fn desktop_source_drag_select_and_deliver() {
         commands::view(&j).unwrap().status.document_sha256,
         view.status.document_sha256
     );
-    e.click("Entrega");
+    e.click("Exportar");
     e.click("Fotograma PNG");
     e.assert_healthy();
     let png = PathBuf::from(&e.w.output).with_extension(format!(
@@ -462,6 +462,240 @@ fn desktop_audio_first_and_extend() {
     let final_view = commands::view(&j).unwrap();
     assert_eq!(studio::cut_room::end(&final_view), 90);
     assert_eq!(final_view.document.sequence.samples, 144000);
+    drop(e);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+fn short_project(name: &str) -> (PathBuf, PathBuf, Editor) {
+    let tmp = std::env::temp_dir().join(format!(
+        "edit-{name}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let j = tmp.join("project.edit");
+    std::fs::create_dir_all(&tmp).unwrap();
+    commands::create(&j, "test").unwrap();
+    let mut e = Editor::start(&tmp, vec![j.clone()]);
+    e.settle();
+    e.files = fixtures(&tmp)
+        .into_iter()
+        .map(|path| egui::DroppedFile {
+            path: Some(path),
+            ..Default::default()
+        })
+        .collect();
+    e.settle();
+    e.assert_healthy();
+    (tmp, j, e)
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_apply_transform_color_reopen_and_undo() {
+    let (tmp, j, mut e) = short_project("grade");
+    let base = commands::view(&j).unwrap();
+    let base_rgb = e.w.texture_rgb.clone();
+    assert!(!base_rgb.is_empty());
+    e.click("115 %");
+    assert_eq!(e.w.motion.zoom_ppm, 1_150_000);
+    assert_eq!(
+        commands::view(&j).unwrap().status.revision,
+        base.status.revision
+    );
+    e.click("Aplicar al clip");
+    e.assert_healthy();
+    let scaled = commands::view(&j).unwrap();
+    assert_eq!(scaled.status.revision, base.status.revision + 1);
+    e.click("Color");
+    assert!(e.w.room.page == Page::Color && e.w.room.pane == 3);
+    let before = e.w.texture_rgb.clone();
+    e.click("B y N");
+    assert!(e.w.room.trial.shown.is_some(), "{}", e.w.status);
+    let trial = e.w.texture_rgb.clone();
+    assert!(!trial.is_empty() && trial != before, "{}", e.w.status);
+    e.click("Ver original");
+    assert!(e.w.texture_rgb == before);
+    e.click("Ver cambio");
+    assert!(e.w.texture_rgb == trial);
+    assert_eq!(
+        commands::view(&j).unwrap().status.revision,
+        scaled.status.revision
+    );
+    e.click("Aplicar color");
+    e.assert_healthy();
+    let graded = commands::view(&j).unwrap();
+    assert_eq!(graded.status.revision, scaled.status.revision + 1);
+    let image = e.w.texture_rgb.clone();
+    assert!(image == trial);
+    assert_ne!(base_rgb.as_slice().get(..3), image.as_slice().get(..3));
+    let px = &image[..3];
+    assert!(
+        px[0].abs_diff(px[1]) <= 2 && px[1].abs_diff(px[2]) <= 2,
+        "{px:?}"
+    );
+    drop(e);
+    let mut e = Editor::start(&tmp, vec![j.clone()]);
+    e.settle();
+    assert!(e.w.texture_rgb == image);
+    e.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(
+        commands::view(&j).unwrap().status.document_sha256,
+        scaled.status.document_sha256
+    );
+    e.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(
+        commands::view(&j).unwrap().status.document_sha256,
+        base.status.document_sha256
+    );
+    assert!(e.w.texture_rgb == base_rgb);
+    drop(e);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_right_click_match_frame_and_export_shortcut() {
+    let (tmp, j, mut e) = short_project("match");
+    e.size = Vec2::new(1280., 720.);
+    e.w.room.fit = true;
+    e.draw(vec![]);
+    let at = e.point("V1") + egui::vec2(285., 0.);
+    for pressed in [true, false] {
+        e.draw(vec![
+            Event::PointerMoved(at),
+            Event::PointerButton {
+                pos: at,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    e.settle();
+    assert!(e.w.frame > 0);
+    let cut = e.w.frame;
+    e.click("Dividir aquí");
+    e.assert_healthy();
+    let view = commands::view(&j).unwrap();
+    assert_eq!(view.document.sequence.tracks[0].items.len(), 2);
+    let pos = at + egui::vec2(130., 0.);
+    for pressed in [true, false] {
+        e.pointer(pos, Some(pressed), Modifiers::NONE);
+    }
+    e.settle();
+    e.key(Key::F, Modifiers::NONE);
+    assert!(e.w.room.source.active);
+    assert_eq!(e.w.room.bin.input, cut);
+    assert_eq!(e.w.room.source.frame, e.w.frame);
+    e.click("Programa");
+    e.click("Toma México.mov");
+    assert!(e.w.room.source.active);
+    e.key(Key::E, Modifiers::CTRL);
+    assert!(e.w.room.page == Page::Delivery);
+    e.point("Exportar MP4 SDR Rec.709");
+    assert_eq!(
+        commands::view(&j).unwrap().status.revision,
+        view.status.revision
+    );
+    drop(e);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_marquee_audio_track_buttons_and_nudge() {
+    let (tmp, j, mut e) = short_project("marquee");
+    let base = commands::view(&j).unwrap();
+    e.click("M");
+    assert!(e.w.mix.tracks["A1"].mute);
+    e.click("S");
+    assert!(e.w.mix.tracks["A1"].solo && !e.w.mix.tracks["A1"].mute);
+    e.click("S");
+    assert!(!e.w.mix.tracks["A1"].solo);
+    assert_eq!(
+        commands::view(&j).unwrap().status.revision,
+        base.status.revision
+    );
+    let split = e.point("V1") + egui::vec2(310., 0.);
+    for pressed in [true, false] {
+        e.pointer(split, Some(pressed), Modifiers::NONE);
+    }
+    e.settle();
+    e.key(Key::K, Modifiers::CTRL);
+    let after = commands::view(&j).unwrap();
+    assert_eq!(after.document.sequence.tracks[0].items.len(), 2);
+    let from = e.point("V2") + egui::vec2(100., 0.);
+    let to = e.point("A1") + egui::vec2(620., 0.);
+    e.drag(from, to);
+    assert_eq!(e.w.tools.ids(None).len(), 2, "{}", e.w.status);
+    e.key(Key::Delete, Modifiers::NONE);
+    e.assert_healthy();
+    let empty = commands::view(&j).unwrap();
+    assert_eq!(studio::cut_room::end(&empty), 0);
+    e.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(
+        commands::view(&j).unwrap().status.document_sha256,
+        after.status.document_sha256
+    );
+    e.key(Key::Z, Modifiers::CTRL);
+    let at = e.point("V1") + egui::vec2(124., 0.);
+    for pressed in [true, false] {
+        e.pointer(at, Some(pressed), Modifiers::NONE);
+    }
+    e.settle();
+    e.key(Key::ArrowRight, Modifiers::SHIFT);
+    e.assert_healthy();
+    let moved = commands::view(&j).unwrap();
+    for index in [0, 2] {
+        assert_eq!(
+            moved.document.sequence.tracks[index].items[0]
+                .timeline
+                .start
+                .ticks,
+            1
+        );
+    }
+    e.key(Key::ArrowLeft, Modifiers::SHIFT);
+    e.assert_healthy();
+    let back = commands::view(&j).unwrap();
+    for index in [0, 2] {
+        assert_eq!(
+            back.document.sequence.tracks[index].items[0]
+                .timeline
+                .start
+                .ticks,
+            0
+        );
+    }
+    drop(e);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn desktop_starts_empty_and_creates_vertical_from_canvas() {
+    let tmp = std::env::temp_dir().join(format!(
+        "edit-start-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut e = Editor::start(&tmp, vec![]);
+    e.size = Vec2::new(1280., 720.);
+    e.draw(vec![]);
+    e.point("Importar medios");
+    assert!(e.point("Exportar").x > 1100.);
+    assert!(e.w.view.is_none());
+    e.click("Vertical");
+    e.assert_healthy();
+    let v = commands::view(e.w.opened.as_ref().unwrap()).unwrap();
+    let p = &v.document.sequence.profile;
+    assert_eq!((p.width, p.height), (1080, 1920));
+    assert_eq!(studio::cut_room::end(&v), 0);
     drop(e);
     std::fs::remove_dir_all(tmp).unwrap();
 }

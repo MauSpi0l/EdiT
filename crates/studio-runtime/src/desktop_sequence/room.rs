@@ -16,6 +16,8 @@ pub(super) enum Page {
 #[derive(Default)]
 pub(super) struct Room {
     pub bin: library::Library,
+    pub trial: super::trial::Trial,
+    pub marquee: timeline::Marquee,
     pub page: Page,
     pub pane: u8,
     pub notice: Option<String>,
@@ -77,7 +79,7 @@ impl Workspace {
             );
         }
     }
-    pub(super) fn receive(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
+    pub(crate) fn receive(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
         if files.is_empty() {
             return;
         }
@@ -163,9 +165,12 @@ impl Workspace {
         }
     }
     pub(super) fn workspace(&mut self, p: Page) {
+        if p == Page::Color && self.room.page != Page::Color {
+            self.scopes.begin_grading();
+        }
         self.room.page = p;
         self.room.source.active = false;
-        self.room.pane = 0;
+        self.room.pane = if p == Page::Color { 3 } else { 0 };
         self.inspector_tab = match p {
             Page::Graphics => Section::Graphics,
             Page::Color => Section::Color,
@@ -199,6 +204,13 @@ impl Workspace {
                 .size(21.)
                 .color(crate::desktop_ui::accent()),
         );
+        if ctx.screen_rect().width() > 1080. {
+            ui.label(
+                RichText::new("BY MAUCHRYS")
+                    .size(10.)
+                    .color(crate::desktop_ui::tokens::MUTED),
+            );
+        }
         ui.separator();
         ui.menu_button("Nuevo", |ui| {
             for (name, key) in [
@@ -228,13 +240,15 @@ impl Workspace {
             self.browse(ctx, Pick::Import);
         }
         ui.separator();
+        ui.add_space(
+            (ctx.screen_rect().width() * 0.5 - ui.next_widget_position().x - 168.).max(0.),
+        );
         for (page, title) in [
             (Page::Assembly, "Montaje"),
             (Page::Edit, "Edición"),
             (Page::Color, "Color"),
             (Page::Audio, "Audio"),
             (Page::Graphics, "Gráficos"),
-            (Page::Delivery, "Entrega"),
         ] {
             if ui.selectable_label(self.room.page == page, title).clicked() {
                 self.workspace(page);
