@@ -137,7 +137,10 @@ impl Workspace {
             if aux {
                 return self.select_aux(id);
             }
-            self.select(id);
+            // Scrubbing inside the same clip must preserve its unapplied motion/color.
+            if self.aux_selection.is_some() || self.selection.as_deref() != Some(id.as_str()) {
+                self.select(id);
+            }
         }
         None
     }

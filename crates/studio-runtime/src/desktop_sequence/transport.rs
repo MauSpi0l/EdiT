@@ -40,6 +40,57 @@ pub(super) fn time(n: u64, rate: f64) -> String {
         n % base
     )
 }
+// Use the same non-drop frame counter as the program monitor.
+// Validate fields before arithmetic so a typo never jumps to the last frame.
+fn parse_frame(text: &str, rate: f64, total: u64) -> Option<u64> {
+    let parse = |s: &str| {
+        if s.bytes().all(|n| n.is_ascii_digit()) {
+            s.parse::<u64>().ok()
+        } else {
+            None
+        }
+    };
+    let text = text.trim();
+    if !text.contains(':') {
+        return parse(text).filter(|&n| n < total);
+    }
+    let base = rate.round().max(1.) as u64;
+    let mut parts = text.split(':');
+    let h = parse(parts.next()?)?;
+    let m = parse(parts.next()?)?;
+    let s = parse(parts.next()?)?;
+    let f = parse(parts.next()?)?;
+    if parts.next().is_some() || m >= 60 || s >= 60 || f >= base {
+        return None;
+    }
+    h.checked_mul(3600)?
+        .checked_add(m * 60 + s)?
+        .checked_mul(base)?
+        .checked_add(f)
+        .filter(|&n| n < total)
+}
+
+#[test]
+fn program_counter_roundtrips_and_rejects_invalid_locations() {
+    for fps in [24., 25., 30000. / 1001., 30., 60.] {
+        for n in [0, 1, 23, 54_321, 220_090] {
+            assert_eq!(parse_frame(&time(n, fps), fps, 220_091), Some(n));
+        }
+    }
+    assert_eq!(parse_frame(" 164 ", 30., 300), Some(164));
+    for text in [
+        "300",
+        "00:00:00:30",
+        "0:60:0:0",
+        "00:00:60:00",
+        "00:10:20",
+        "-1",
+        "18446744073709551615:00:00:00",
+    ] {
+        assert_eq!(parse_frame(text, 30., 300), None);
+    }
+}
+
 pub(super) fn shortcuts(ctx: &egui::Context) -> Option<Control> {
     use egui::{Key as K, Modifiers as M};
     ctx.input_mut(|i| {
@@ -217,7 +268,16 @@ impl Workspace {
         let total = seq.frames as u64;
         ui.add_enabled_ui(!busy && studio::cut_room::end(v) > 0, |ui| {
             ui.horizontal(|ui| {
-                components::time_readout(ui, time(self.frame, rate));
+                let tc=ui.scope(|ui|{
+                    ui.visuals_mut().override_text_color=Some(crate::desktop_ui::accent());
+                    ui.add(egui::DragValue::new(&mut self.frame)
+                        .range(0..=total.saturating_sub(1))
+                        .speed(0.25).update_while_editing(false)
+                        .custom_formatter(|n,_| time(n as u64,rate))
+                        .custom_parser(|s| parse_frame(s,rate,total).map(|n| n as f64)))
+                        .on_hover_text("Arrastra para buscar o escribe HH:MM:SS:FF o un número de cuadro. Confirma con Intro.")
+                });
+                *seek |= tc.inner.changed();
                 ui.add_space((ui.available_width()*0.5-178.).max(0.));
                 if ui
                     .button("−1")

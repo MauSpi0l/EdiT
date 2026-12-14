@@ -505,6 +505,23 @@ fn desktop_apply_transform_color_reopen_and_undo() {
         commands::view(&j).unwrap().status.revision,
         base.status.revision
     );
+    let where_to = e.point("V1") + egui::vec2(221., 0.);
+    for pressed in [true, false] {
+        e.pointer(where_to, Some(pressed), Modifiers::NONE);
+    }
+    e.settle();
+    assert!(e.w.frame > 0);
+    assert_eq!(e.w.motion.zoom_ppm, 1_150_000);
+    e.key(Key::Home, Modifiers::NONE);
+    e.click("Descartar");
+    assert!(e.w.motion == e.w.room.trial.saved);
+    assert!(e.w.room.trial.shown.is_none());
+    assert!(e.w.texture_rgb == base_rgb);
+    assert_eq!(
+        commands::view(&j).unwrap().status.revision,
+        base.status.revision
+    );
+    e.click("115 %");
     e.click("Aplicar al clip");
     e.assert_healthy();
     let scaled = commands::view(&j).unwrap();
@@ -696,6 +713,51 @@ fn desktop_starts_empty_and_creates_vertical_from_canvas() {
     let p = &v.document.sequence.profile;
     assert_eq!((p.width, p.height), (1080, 1920));
     assert_eq!(studio::cut_room::end(&v), 0);
+    drop(e);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_zoom_follows_seeks_and_preserves_the_mix_and_journal() {
+    let (tmp, j, mut e) = short_project("viewport");
+    e.size = egui::vec2(1280., 720.);
+    e.key(Key::Z, Modifiers::SHIFT);
+    let fit = e.w.zoom;
+    let track = e.point("V1");
+    let rev = commands::view(&j).unwrap().status.revision;
+    e.key(Key::Plus, Modifiers::NONE);
+    assert!(e.w.zoom > fit, "{} vs {}", e.w.zoom, fit);
+    e.key(Key::End, Modifiers::NONE);
+    assert!(e.w.room.nav.offset > 0.);
+    assert!((e.point("V1").x - track.x).abs() < 1.);
+    e.click("M");
+    assert!(e.w.mix.tracks["A1"].mute);
+    e.click("M");
+    assert!(!e.w.mix.tracks["A1"].mute);
+    e.key(Key::Home, Modifiers::NONE);
+    assert_eq!(e.w.room.nav.offset, 0.);
+    e.key(Key::Z, Modifiers::SHIFT);
+    assert!((e.w.zoom - fit).abs() < 0.01);
+    assert_eq!(commands::view(&j).unwrap().status.revision, rev);
+    let pos = e.point("V1") + egui::vec2(800., 0.);
+    for pressed in [true, false] {
+        e.pointer(pos, Some(pressed), Modifiers::NONE);
+    }
+    e.settle();
+    e.key(Key::K, Modifiers::CTRL);
+    e.assert_healthy();
+    assert_eq!(commands::view(&j).unwrap().status.revision, rev + 1);
+    for pressed in [true, false] {
+        e.pointer(pos + egui::vec2(80., 0.), Some(pressed), Modifiers::NONE);
+    }
+    e.settle();
+    e.key(Key::Z, Modifiers::NONE);
+    assert!(e.w.zoom > fit && e.w.room.nav.offset > 0.);
+    e.click("Ajustar");
+    assert!((e.w.zoom - fit).abs() < 0.01);
+    assert_eq!(e.w.room.nav.offset, 0.);
+    assert_eq!(commands::view(&j).unwrap().status.revision, rev + 1);
     drop(e);
     std::fs::remove_dir_all(tmp).unwrap();
 }

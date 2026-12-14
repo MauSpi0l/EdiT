@@ -6,6 +6,7 @@ use eframe::egui::{self,Color32,RichText,Stroke,Vec2,Rect,Pos2};
 use std::{path::PathBuf,sync::{mpsc,atomic::Ordering},time::{Duration,SystemTime,UNIX_EPOCH}};
 #[cfg(test)] mod workflow_test;
 mod timeline;
+mod viewport;
 mod direct;
 mod trial;
 mod source;
@@ -550,7 +551,7 @@ impl Workspace {
    if ui.add_enabled(!busy,egui::Button::new("Clásico")).clicked(){back=true;}
    if self.room.page==Page::Assembly{if let Some(v)=&self.view{self.organization.capture_header(ui,ctx,v,self.frame);}}
    ui.menu_button("Atajos",|ui|{
-    for help in ["Ctrl+I   Importar","Ctrl+O   Abrir proyecto","Ctrl+E   Exportar","Clic derecho   Opciones del clip","F   Buscar la toma en Origen","Espacio   Reproducir / pausar","J / K / L   Atrás sin audio / pausa / adelante","Ctrl+K   Cortar en el cursor","Ctrl o Mayús + clic   Selección múltiple","Arrastrar en vacío   Selección por área","Mayús + ← / →   Mover un cuadro","Supr   Borrar la selección"]{ui.label(help);}
+    for help in ["Ctrl+I   Importar","Ctrl+O   Abrir proyecto","Ctrl+E   Exportar","Clic derecho   Opciones del clip","F   Buscar la toma en Origen","Espacio   Reproducir / pausar","J / K / L   Atrás sin audio / pausa / adelante","Ctrl+K   Cortar en el cursor","Ctrl o Mayús + clic   Selección múltiple","Arrastrar en vacío   Selección por área","Mayús + ← / →   Mover un cuadro","Supr   Borrar la selección","Z   Ver la selección","Mayús + Z   Ver todo","− / +   Zoom en el cabezal","Tiempo   Escribe HH:MM:SS:FF o un cuadro"]{ui.label(help);}
     self.panel.shortcuts(ui);
     if ui.button("Guardar atajos, voz y sensibilidad").clicked(){
      self.status=match self.panel.save_preferences(){Ok(())=>"Preferencias guardadas".into(),Err(e)=>e.to_string()};
@@ -759,7 +760,7 @@ impl Workspace {
       if tab.shows(crate::desktop_contextual::Section::Edit){
       if contextual&&tab==crate::desktop_contextual::Section::Edit{
        if let Source::Media(k)=&item.source{
-        if let Some(a)=direct::transform(ui,&mut self.motion,item.locked,id,k){action=Some(a);}
+        if let Some(a)=direct::transform(ui,&mut self.motion,&self.room.trial.saved,item.locked,id,k){action=Some(a);}
        }
       }
       ui.separator();
@@ -1178,10 +1179,10 @@ impl Workspace {
      }
      ui.separator();
      if ui.add_enabled(!busy,egui::DragValue::new(&mut self.frame).range(0..=max).prefix("F ")).on_hover_text("Ir al fotograma").changed(){seek=true;}
-     if ui.button("Ajustar").clicked(){self.room.fit=true;}
-     if self.room.fit{self.zoom=((w-102.)/seq.frames.max(1) as f32).clamp(0.001,36.);self.room.fit=false;}
-     ui.spacing_mut().slider_width=76.;
-     ui.add(egui::Slider::new(&mut self.zoom,0.001..=36.).logarithmic(true).show_value(false).text("Zoom"));
+     ui.add_enabled_ui(self.drag.is_none()&&self.room.bin.drag.is_none(),|ui|{
+      self.room.nav.controls(ui,&mut self.zoom,&mut self.room.fit,w,v,&focus,self.frame);
+     });
+     ui.separator();
      ui.checkbox(&mut self.snap,"Imán");
      ui.menu_button("+ Pista",|ui|{
       for (role,name,prefix) in [(Role::Video,"Video","V"),(Role::Dialogue,"Audio","A")]{
@@ -1196,30 +1197,38 @@ impl Workspace {
      });
     });
     let rows=seq.tracks.iter().filter(|t|t.role==Role::Graphics).chain(seq.tracks.iter().filter(|t|t.role==Role::Video).rev()).chain(seq.tracks.iter().filter(|t|matches!(t.role,Role::Dialogue|Role::Music))).collect::<Vec<_>>();
-    let scale=self.zoom;let label=72.;let rh=((ui.available_height()-36.)/rows.len().max(1)as f32).clamp(34.,65.);let ruler=23.;
-    egui::ScrollArea::both().auto_shrink([false,false]).show(ui,|ui|{
+    let scale=self.zoom;let label=viewport::LABEL;let rh=((ui.available_height()-36.)/rows.len().max(1)as f32).clamp(34.,65.);let ruler=23.;
+    let viewport=ui.available_rect_before_wrap();
+    let pan=self.drag.is_some()||self.room.bin.drag.is_some()||ctx.input(|i|i.pointer.primary_down());
+    let scrolled=self.room.nav.scroll(self.frame,scale,w,pan).show(ui,|ui|{
      let width=(seq.frames as f32*scale+label+18.).max(w-2.);
      let height=ruler+rh*rows.len() as f32+8.;
      let (canvas,_)=ui.allocate_exact_size(Vec2::new(width,height),egui::Sense::hover());
      let x0=canvas.left()+label;let y0=canvas.top()+ruler;
-     let painter=ui.painter();
-     let clip=ui.clip_rect();
-     let ruler_rect=Rect::from_min_max(egui::pos2(x0,canvas.top()),egui::pos2(canvas.right(),y0));
-     for &(mark,strength) in &self.panel.hits{if strength>=self.panel.threshold{let x=x0+mark as f32*scale;if !crate::desktop_quality::visible_x(clip,x,x){continue}painter.line_segment([egui::pos2(x,y0-8.),egui::pos2(x,y0)],Stroke::new(2.,Color32::GOLD));}}
+     let screen=ui.clip_rect().intersect(viewport);
+     let head=screen.left()+label;
+     let top=screen.top();
+     let divider=top+ruler;
+     let ruler_rect=Rect::from_min_max(egui::pos2(head,top),egui::pos2(screen.right(),divider));
+     let clip=Rect::from_min_max(egui::pos2(head,divider),screen.max);
+     let ruler_paint=ui.painter().with_clip_rect(ruler_rect);
+     let painter=&ruler_paint;
+     viewport::ruler(painter,ruler_rect,x0,scale,fps,seq.frames);
+     ui.painter().text(egui::pos2(screen.left()+4.,top+8.),egui::Align2::LEFT_CENTER,
+         format!("{fps:.2} fps"),egui::FontId::monospace(10.),crate::desktop_quality::ruler_text());
+     for &(mark,strength) in &self.panel.hits{if strength>=self.panel.threshold{let x=x0+mark as f32*scale;if !crate::desktop_quality::visible_x(clip,x,x){continue}painter.line_segment([egui::pos2(x,divider-8.),egui::pos2(x,divider)],Stroke::new(2.,Color32::GOLD));}}
      if let Some(Edit::Assembly{cuts,remove,..})=&self.panel.desk.plan{
-      for [a,b] in remove{if !crate::desktop_quality::visible_x(clip,x0+*a as f32*scale,x0+*b as f32*scale){continue}painter.rect_filled(Rect::from_min_max(egui::pos2(x0+*a as f32*scale,canvas.top()),egui::pos2(x0+*b as f32*scale,y0)),0.,Color32::from_rgba_unmultiplied(225,65,55,115));}
-      for at in cuts{let x=x0+*at as f32*scale;if !crate::desktop_quality::visible_x(clip,x,x){continue}painter.line_segment([egui::pos2(x,canvas.top()),egui::pos2(x,y0)],Stroke::new(2.,Color32::LIGHT_GREEN));}
+      for [a,b] in remove{if !crate::desktop_quality::visible_x(clip,x0+*a as f32*scale,x0+*b as f32*scale){continue}painter.rect_filled(Rect::from_min_max(egui::pos2(x0+*a as f32*scale,top),egui::pos2(x0+*b as f32*scale,divider)),0.,Color32::from_rgba_unmultiplied(225,65,55,115));}
+      for at in cuts{let x=x0+*at as f32*scale;if !crate::desktop_quality::visible_x(clip,x,x){continue}painter.line_segment([egui::pos2(x,top),egui::pos2(x,divider)],Stroke::new(2.,Color32::LIGHT_GREEN));}
      }
      let rr=ui.interact(ruler_rect,ui.id().with("ruler"),egui::Sense::click_and_drag());
      if !busy&&(rr.clicked()||rr.dragged()){if let Some(p)=rr.interact_pointer_pos(){self.frame=(((p.x-x0)/scale).round().max(0.) as u64).min(max);seek=true;}}
-     let step=[1i64,5,15,30,60,150,300,900,1800].into_iter().find(|s|*s as f32*scale>=83.).unwrap_or(1800);
-     let first=(((clip.left()-x0)/scale).max(0.) as i64/step)*step;
-     for f in (first..=seq.frames).step_by(step as usize){
-      let x=x0+f as f32*scale;if x>clip.right(){break}
-      painter.line_segment([egui::pos2(x,canvas.top()),egui::pos2(x,canvas.bottom())],Stroke::new(1.,Color32::from_gray(42)));
-      painter.text(egui::pos2(x+2.,canvas.top()+3.),egui::Align2::LEFT_TOP,transport::time(f as u64,fps),egui::FontId::monospace(10.),crate::desktop_quality::ruler_text());
-     }
-     let area=Rect::from_min_max(egui::pos2(x0,y0),canvas.max);
+     let painter=&ui.painter().with_clip_rect(clip);
+     let area=Rect::from_min_max(egui::pos2(x0,y0),canvas.max).intersect(clip);
+     let selected_group=self.aux_selection.as_ref().or(self.selection.as_ref())
+       .and_then(|id|seq.tracks.iter().flat_map(|t|&t.items).find(|i|&i.id==id))
+       .and_then(|i|i.linked_group.as_ref());
+     let track_clip=Rect::from_min_max(egui::pos2(screen.left(),divider),egui::pos2(head,screen.bottom()));
      if let Some(pos)=self.room.marquee.start(ui,area,!busy&&self.drag.is_none()&&self.room.bin.drag.is_none()){
       box_selection=Some(Default::default());
       self.frame=(((pos.x-x0)/scale).floor().max(0.) as u64).min(max);
@@ -1231,23 +1240,27 @@ impl Workspace {
       let bg=Rect::from_min_max(egui::pos2(canvas.left(),y),egui::pos2(canvas.right(),y+rh-2.));
       painter.rect_filled(bg,2.,Color32::from_gray(27));
       let track_locked=studio::editorial_tools::track_locked(&v.document,&t.id);
-      let label_rect=Rect::from_min_max(bg.min,bg.min+egui::vec2(label-4.,rh-2.));
+      let label_rect=Rect::from_min_size(egui::pos2(screen.left(),y),egui::vec2(label-4.,rh-2.));
+      ui.set_clip_rect(track_clip);
+      let header=ui.painter().clone();
       let sound=matches!(t.role,Role::Dialogue|Role::Music);
       let lock_hit=if sound{Rect::from_min_max(egui::pos2(label_rect.right()-13.,label_rect.top()),label_rect.max)}else{label_rect};
       let click=ui.interact(lock_hit,ui.id().with(("track",&t.id)),egui::Sense::click()).on_hover_text(if track_locked{"Desbloquear pista"}else{"Bloquear pista"});
       if click.clicked()&&!busy{action=Some(Action::Edit{ops:vec![Edit::SetTrackLocked{track:t.id.clone(),locked:!track_locked}]});}
-      painter.rect_filled(label_rect,3.,if track_locked{Color32::from_rgb(78,56,20)}else if click.hovered(){Color32::from_gray(61)}else{crate::desktop_ui::tokens::FIELD});
-      direct::track_label(&painter.with_clip_rect(label_rect.intersect(clip)),label_rect,track_locked,&t.id,sound);
+      header.rect_filled(label_rect,3.,if track_locked{Color32::from_rgb(78,56,20)}else if click.hovered(){Color32::from_gray(61)}else{crate::desktop_ui::tokens::FIELD});
+      direct::track_label(&header.with_clip_rect(label_rect.intersect(track_clip)),label_rect,track_locked,&t.id,sound);
       if sound&&direct::audio_switches(ui,label_rect,&t.id,&mut self.mix,busy){
        self.mix_report=None;
        if self.room.player.is_some(){transport=Some(transport::Control::Play);}
       }
+      ui.set_clip_rect(clip);
       for i in &t.items{
        let a=i.timeline.start.ticks;let b=i.timeline.end_exclusive.ticks;
        let r=Rect::from_min_max(egui::pos2(x0+a as f32*scale,y+3.),egui::pos2((x0+b as f32*scale-1.).max(x0+a as f32*scale+1.),y+rh-5.));
        if !r.intersects(clip){continue}
        self.room.marquee.include(v,&t.role,i,r,track_locked);
        let selected=self.aux_selection.as_ref().or(self.selection.as_ref())==Some(&i.id)||self.tools.selected(&i.id);
+       let linked=!selected&&selected_group.is_some()&&i.linked_group.as_ref()==selected_group;
        let col=if selected{crate::desktop_ui::accent()}else{match t.role{Role::Video=>Color32::from_rgb(90,101,144),Role::Graphics=>Color32::from_rgb(135,102,159),Role::Dialogue=>Color32::from_rgb(75,131,115),Role::Music=>Color32::from_rgb(89,115,96)}};
        let role_color=match t.role{Role::Video=>crate::desktop_ui::tokens::VIDEO,Role::Graphics=>crate::desktop_ui::tokens::GRAPHICS,Role::Dialogue=>crate::desktop_ui::tokens::DIALOGUE,Role::Music=>crate::desktop_ui::tokens::AMBIENCE};
        let role_color=self.index.tint(&i.id,&t.role).unwrap_or(role_color);
@@ -1255,11 +1268,15 @@ impl Workspace {
        let inner=Rect::from_min_max(r.min+Vec2::new(3.,15.),r.max-Vec2::splat(3.));
        self.room.bin.clip(ui,inner,&t.role,i);
        let text=||match &i.source{Source::Composition(id)=>seq.compositions.get(id).map(|c|c.text.clone()).unwrap_or_else(||i.id.clone()),Source::Media(id)|Source::Loop(id)=>self.room.bin.name(id).map(str::to_owned).or_else(||seq.assets.get(id).and_then(|a|std::path::Path::new(&a.path).file_name()).map(|x|x.to_string_lossy().into_owned())).unwrap_or_else(||i.id.clone())};
-       if r.width()>24.{painter.with_clip_rect(r.intersect(clip)).text(r.left_top()+Vec2::new(5.,8.),egui::Align2::LEFT_CENTER,format!("{}{}",if i.locked{"🔒 "}else{""},text()),egui::FontId::proportional(11.),Color32::WHITE);}
+       if linked && r.width()>24.{viewport::linked(painter,r);}
+       let mut title_rect=r;
+       if linked { title_rect.min.x=title_rect.min.x.max(clip.left())+8.; }
+       if r.width()>24.{viewport::clip_title(painter,title_rect,format!("{}{}",if i.locked{"🔒 "}else{""},text()),b-a,fps,selected);}
        let independent=t.role==Role::Dialogue&&i.linked_group.is_none()&&i.effects.is_empty();
        if (t.role==Role::Video||independent)&&!busy{
         if self.trim_edges&&!i.locked&&!track_locked{for x in [r.left()+1.,r.right()-1.]{painter.line_segment([egui::pos2(x,r.top()),egui::pos2(x,r.bottom())],Stroke::new(2.,IRIS));}}
         let res=ui.interact(r,ui.id().with(&i.id),egui::Sense::click_and_drag());
+        viewport::grips(painter,r,(selected||res.hovered())&&!i.locked&&!track_locked&&self.drag.is_none());
         crate::desktop_quality::describe_clip(&res,painter,||format!("{} · {} · cuadros {} a {}{}",t.id,text(),a,b,if i.locked{" · bloqueado"}else{""}));
         if !track_locked&&!i.locked&&res.hovered()&&ui.input(|i|i.pointer.hover_pos().is_some_and(|p|self.trim_edges||r.width()>20.&&(p.x-r.left()<7.||r.right()-p.x<7.))){ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);}
         if direct::clip_menu(&res,v,i,self.frame as i64,!independent,track_locked,&mut action,&mut self.room.error)||res.double_clicked(){
@@ -1296,7 +1313,7 @@ impl Workspace {
         let left=if d.edge==1{d.start}else{d.candidate};
         let duration=match d.edge{-1=>d.end-left,1=>d.candidate-left,_=>d.end-d.start};
         let r=Rect::from_min_size(egui::pos2(x0+left as f32*scale,y0+row as f32*rh+3.),Vec2::new(duration as f32*scale,rh-8.));
-        painter.rect_filled(r,2.,if d.valid{IRIS.linear_multiply(0.55)}else{Color32::from_rgb(118,55,62)});
+        viewport::ghost(painter,r,p,d,duration,fps);
        }
       }
       if ctx.input(|i|i.key_pressed(egui::Key::Escape)){self.drag=None;}
@@ -1311,9 +1328,13 @@ impl Workspace {
        }}
       }
      }
-     let x=x0+self.frame as f32*scale;painter.line_segment([egui::pos2(x,canvas.top()),egui::pos2(x,canvas.bottom())],Stroke::new(1.5,components::playhead()));
-     painter.add(egui::Shape::convex_polygon(vec![egui::pos2(x-5.,canvas.top()),egui::pos2(x+5.,canvas.top()),egui::pos2(x,canvas.top()+8.)],components::playhead(),Stroke::NONE));
+     ui.set_clip_rect(screen);
+     let x=x0+self.frame as f32*scale;
+     let marker=ui.painter().with_clip_rect(Rect::from_min_max(egui::pos2(head-5.,top),screen.max));
+     marker.line_segment([egui::pos2(x,top+7.),egui::pos2(x,canvas.bottom())],Stroke::new(1.5,components::playhead()));
+     marker.add(egui::Shape::convex_polygon(vec![egui::pos2(x-5.,top),egui::pos2(x+5.,top),egui::pos2(x+5.,top+7.),egui::pos2(x,top+12.),egui::pos2(x-5.,top+7.)],components::playhead(),Stroke::NONE));
     });
+    self.room.nav.offset=scrolled.state.offset.x;
    }
    else{ui.add_enabled_ui(!busy,|ui|self.presets(ui,ctx));}
 

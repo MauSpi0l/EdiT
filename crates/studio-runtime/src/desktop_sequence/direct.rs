@@ -58,6 +58,7 @@ pub(super) fn amount(
 pub(super) fn transform(
     ui: &mut egui::Ui,
     m: &mut Motion,
+    saved: &Motion,
     locked: bool,
     id: &str,
     source: &str,
@@ -140,19 +141,28 @@ pub(super) fn transform(
         ) {
             m.exposure_milli_ev = (v * 1000.).round() as i32;
         }
-        if ui
-            .add(primary("Aplicar al clip"))
-            .on_hover_text("Guarda estos ajustes juntos · Ctrl+Z para deshacer")
-            .clicked()
-        {
-            command = Some(Action::Edit {
-                ops: vec![Edit::SetMotion {
-                    id: id.into(),
-                    source_sha256: source.into(),
-                    motion: m.clone(),
-                }],
-            });
-        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(*m != *saved, primary("Aplicar al clip"))
+                .on_hover_text("Guarda estos ajustes juntos · Ctrl+Z para deshacer")
+                .clicked()
+            {
+                command = Some(Action::Edit {
+                    ops: vec![Edit::SetMotion {
+                        id: id.into(),
+                        source_sha256: source.into(),
+                        motion: m.clone(),
+                    }],
+                });
+            }
+            if ui
+                .add_enabled(*m != *saved, egui::Button::new("Descartar"))
+                .on_hover_text("Volver al último ajuste guardado del clip")
+                .clicked()
+            {
+                *m = saved.clone();
+            }
+        });
     });
     command
 }

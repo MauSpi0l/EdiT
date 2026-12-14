@@ -98,7 +98,7 @@ impl Draft{
     Program::Hdr{exposure_milli_ev,region:r,..}=>{ui.small("HDR lineal Rec.2020");ui.add(egui::Slider::new(exposure_milli_ev,-4000..=4000).text("Exposición mEV"));region(ui,r);}
     Program::HdrAdvanced{exposure_milli_ev,zone_milli_ev,saturation_ppm,region:r,..}=>{ui.small("HDR lineal Rec.2020 · no SDR");ui.add(egui::Slider::new(exposure_milli_ev,-4000..=4000).text("Exposición mEV"));for(i,z)in zone_milli_ev.iter_mut().enumerate(){ui.add(egui::Slider::new(z,-2000..=2000).text(["Sombras mEV","Medios mEV","Altas luces mEV"][i]));}ui.add(egui::Slider::new(saturation_ppm,0..=2000000).text("Saturación ppm"));region(ui,r);}
    }}
-   ui.small("Pulsa Aplicar color para actualizar el visor. Ctrl+Z deshace el cambio.");
+   ui.small("Aplica el color para guardarlo en el montaje. Ctrl+Z deshace el cambio.");
   });action
  }
 }

@@ -24,6 +24,7 @@ pub(super) struct Room {
     pub error: Option<String>,
     pub pending: Option<String>,
     pub fit: bool,
+    pub nav: viewport::Navigation,
     pub assume: bool,
     pub only_bin: bool,
     pub player: Option<transport::Player>,
