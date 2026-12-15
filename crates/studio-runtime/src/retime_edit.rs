@@ -73,7 +73,7 @@ pub fn apply(j:&Path,id:&str,revision:u64,digest:&str,settings:Settings,r:&Runne
     }else{"fps=60:round=near"};
     let vf=format!("setpts=PTS-STARTPTS,trim=start={}:end={},setpts=(PTS-STARTPTS)*1000/{speed},{sampler},trim=end_frame={count},setpts=PTS-STARTPTS",seconds(first),seconds(limit));
     let mut args=crate::ss(&["-protocol_whitelist","file,pipe","-format_whitelist",douno_media_io::format_router::LOCAL_FORMATS,"-i",&crate::strpath(&source)?,
-        "-map","0:v:0","-vf",&vf,"-frames:v",&count.to_string(),"-c:v","libx264","-preset","fast","-crf","0","-pix_fmt","yuv420p",
+        "-map","0:v:0","-vf",&vf,"-c:v","libx264","-preset","fast","-crf","0","-pix_fmt","yuv420p",
         "-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",
         "-video_track_timescale","48000","-use_editlist","0"]);
     if asset.audio {
