@@ -51,3 +51,5 @@ pub mod native_parameters;
 pub mod native_reconstruct;
 
 pub mod native_surface;
+
+pub mod native_cavlc;
