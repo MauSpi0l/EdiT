@@ -81,15 +81,41 @@ pub fn effect_tile(ui:&mut Ui,k:clip_fx::Kind,name:&str)->bool{
         }
     });clicked
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Family { All, Detail, Light, Spatial, Atmosphere, Style, Generator, Temporal }
+impl Family {
+    const MENU:[(Self,&'static str);8]=[(Self::All,"Todos"),(Self::Detail,"Detalle"),(Self::Light,"Luz"),(Self::Spatial,"Óptica"),(Self::Atmosphere,"Atmósfera"),(Self::Style,"Estilo"),(Self::Generator,"Generadores"),(Self::Temporal,"Temporal")];
+    fn of(k:clip_fx::Kind)->Self {
+        use clip_fx::Kind::*;
+        match k {
+            Blur|Sharpen|Vignette|Grain=>Self::Detail,
+            Bloom|Shadow|Outline|Flare|Rays|Leak|Neon=>Self::Light,
+            Mosaic|Mirror|Kaleido|Aberration|Tilt|Barrel|Wave|Heat|Displace|Swirl|Pinch|Glass=>Self::Spatial,
+            Rain|Snow|Ash=>Self::Atmosphere,
+            Glitch|Vhs|Crt|Oil|Watercolor|Comic|Sketch|Ascii=>Self::Style,
+            Solid|Gradient|Bars=>Self::Generator,
+            Mosh=>Self::Temporal,
+        }
+    }
+}
 pub fn effect_library(ui:&mut Ui, enabled:bool,pinned:bool)->Option<clip_fx::Kind>{
     let mut chosen=None;
     let id=ui.id().with("luma-library-search");
     let mut search=ui.ctx().data(|d|d.get_temp::<String>(id)).unwrap_or_default();
     ui.add(egui::TextEdit::singleline(&mut search).hint_text("Buscar en efectos"));
     ui.ctx().data_mut(|d|d.insert_temp(id,search.clone()));
+    let family_id=ui.id().with("luma-family");
+    let mut family=ui.ctx().data(|d|d.get_temp::<Family>(family_id)).unwrap_or(Family::All);
+    ui.horizontal_wrapped(|ui|{
+        for (f,label) in Family::MENU {
+            if ui.selectable_label(family==f,label).clicked(){family=f;}
+        }
+    });
+    ui.ctx().data_mut(|d|d.insert_temp(family_id,family));
     ui.add_enabled_ui(enabled,|ui|{
         ui.horizontal_wrapped(|ui|{
             for &(kind,name) in clip_fx::MENU{
+                if family!=Family::All&&Family::of(kind)!=family{continue;}
                 if (kind==clip_fx::Kind::Mosh&&pinned)||!name.to_lowercase().contains(&search.to_lowercase()){continue;}
                 if effect_tile(ui,kind,name){chosen=Some(kind);}
             }
@@ -108,4 +134,5 @@ pub fn decision(ui:&mut Ui,label:&str,ready:bool,can_reject:bool)->(bool,bool){
 }
 #[test]fn catalogs_are_native(){
     assert_eq!(dissolve::MENU.len(),30);assert_eq!(clip_fx::MENU.len(),38);
+    assert!(clip_fx::MENU.iter().all(|(k,_)|Family::of(*k)!=Family::All));
 }
