@@ -211,20 +211,36 @@ impl Track{
  assert!(map_edit(&e,1000,48000,1000).is_err());
 }
 
-/// Read one verified compressed access unit from the original. Bounded to 64 MiB.
-/// The track index is rebuilt under the same lease, so arbitrary offsets from
-/// an untrusted caller cannot be substituted for a validated sample location.
-pub fn read_access_unit(path:&Path,sha:&str,track:usize,ordinal:u64,cancel:&dyn Fn()->bool)->Result<Vec<u8>>{
- let lease=crate::verified_lease::VerifiedMediaLease::open(path,sha,cancel)?;
- let tracks=inspect(path)?;let t=tracks.get(track).ok_or("Invalid track index")?;
- let(offset,size)=t.physical.sample(ordinal)?;
- if size==0||size>64*1024*1024||cancel(){return Err("Access unit outside budget or cancelled".into());}
- let mut f=std::fs::File::open(path)?;f.seek(SeekFrom::Start(offset))?;
- let mut data=vec![0;size as usize];
- for part in data.chunks_mut(65536){if cancel(){return Err("Access unit cancelled".into());}f.read_exact(part)?;}
- if let Some(config)=t.decoder_config()?{
-  let codec=if matches!(&t.codec,b"avc1"|b"avc3"){crate::native_nal::Codec::Avc}else{crate::native_nal::Codec::Hevc};
-  crate::native_nal::length_prefixed(codec,&data,config.length_width)?;
+/// Persistent compressed sample session. Keeps the existing lease and parsed
+/// index instead of re-opening and parsing the container for every picture.
+pub struct AccessSession{
+ path:std::path::PathBuf,lease:crate::verified_lease::VerifiedMediaLease,
+ file:std::fs::File,pub tracks:Vec<Track>,
+}
+impl AccessSession{
+ pub fn open(path:&Path,sha:&str,cancel:&dyn Fn()->bool)->Result<Self>{
+  let path=path.canonicalize()?;
+  let lease=crate::verified_lease::VerifiedMediaLease::open(&path,sha,cancel)?;
+  let tracks=inspect(&path)?;let file=std::fs::File::open(&path)?;
+  lease.verify(cancel)?;Ok(Self{path,lease,file,tracks})
  }
- lease.verify(cancel)?;Ok(data)
+ pub fn read(&mut self,track:usize,ordinal:u64,cancel:&dyn Fn()->bool)->Result<Vec<u8>>{
+  let t=self.tracks.get(track).ok_or("Invalid track index")?;
+  let(offset,size)=t.physical.sample(ordinal)?;
+  if size==0||size>64*1024*1024||cancel(){return Err("Access unit outside budget or cancelled".into());}
+  // Non-Windows or unprotected sources retain strict content verification.
+  self.lease.verify(cancel)?;
+  self.file.seek(SeekFrom::Start(offset))?;
+  let mut data=vec![0;size as usize];
+  for part in data.chunks_mut(65536){if cancel(){return Err("Access unit cancelled".into());}self.file.read_exact(part)?;}
+  if let Some(config)=t.decoder_config()?{
+   let codec=if matches!(&t.codec,b"avc1"|b"avc3"){crate::native_nal::Codec::Avc}else{crate::native_nal::Codec::Hevc};
+   crate::native_nal::length_prefixed(codec,&data,config.length_width)?;
+  }
+  self.lease.verify(cancel)?;Ok(data)
+ }
+ pub fn path(&self)->&Path{&self.path}
+}
+pub fn read_access_unit(path:&Path,sha:&str,track:usize,ordinal:u64,cancel:&dyn Fn()->bool)->Result<Vec<u8>>{
+ AccessSession::open(path,sha,cancel)?.read(track,ordinal,cancel)
 }
