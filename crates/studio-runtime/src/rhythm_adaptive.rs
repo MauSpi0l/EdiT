@@ -209,7 +209,19 @@ pub fn review(j:&std::path::Path, cache:&std::path::Path, start:u64,end:u64,
     let super::Review::Hits(hits)=super::review(j,cache,start,end,mix,None,r)? else {
         return Err(err("Expected spectral hits"));
     };
-    let analysis=analyze(&hits,rate,start,end,protected,options,r)?;
+    // Always preserve locked material. Caller adds dialogue/transcript protection.
+    let mut guards=protected.to_vec();
+    for t in &v.document.sequence.tracks {
+        let locked=crate::editorial_tools::track_locked(&v.document,&t.id);
+        for i in &t.items {
+            if locked || i.locked {
+                let a=u64::try_from(i.timeline.start.ticks)?;
+                let b=u64::try_from(i.timeline.end_exclusive.ticks)?;
+                if a<end && b>start { guards.push([a,b]); }
+            }
+        }
+    }
+    let analysis=analyze(&hits,rate,start,end,&guards,options,r)?;
     let current=crate::commands::view(j)?.status;
     if current.revision!=v.status.revision || current.document_sha256!=v.status.document_sha256 {
         return Err(err("Timeline changed; regenerate rhythm proposal"));
