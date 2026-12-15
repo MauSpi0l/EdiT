@@ -36,3 +36,27 @@ Tests added: regular 120 BPM, silence/sparse attacks, tempo change, protected in
 cargo test --locked -p douno-studio --lib rhythm::adaptive
 ```
 Rust toolchain unavailable in this authoring environment; tests are added, not locally executed. Require CI for exact candidate SHA and annotated musical corpus before promotion. Next: expose proposal review in existing native Studio workspace; merge dialogue guards with actual transcript, add long-track streaming analysis with overlap, section segmentation and confidence calibration, apply validated edit/bridge transactions atomically, and compare against manual reference.
+
+## R2 · Rhythm Director, five cooperating Rust planners
+
+`rhythm::director::review` shares the verified 48 kHz PCM with R1 via `review_with_pcm`. No additional decoder, external model or paid service. The proposal includes the revision, document digest, exact PCM digest and descriptor/feedback request digest. All edits remain proposals.
+
+| Planner | Implemented | Explicit limit |
+|---|---|---|
+| Musical structure | Stereo spectral band distribution and log RMS per approximately one-second block; novelty peak selection with minimum spacing; repeated section family clustering; 3/4 attack-group phase contrast with abstention | Anonymous A/B/A families, not reliable verse/chorus labels; no chroma/key or full-song meter/beat tracking; 30-second E31 window |
+| Semantic shot matching | Global dynamic programming over verified source intervals, supplied motion/energy scores and explicit tags; adjacent reuse penalty; protected or infeasible segments unassigned | No pixel/semantic feature extraction, visual embeddings or unique-source constraint yet; no automatic journal placement |
+| Adaptive speed | Rate knots centered on an observed confident pulse; tempo and energy-based rate within 0.75–1.45x; sample-domain integration, neutral fallback if insufficient duration | No actual temporal resampling, optical flow, or pitch preservation; audio-bearing assets cannot request a ramp |
+| Motion | Candidate scale pulse and title-opacity envelopes at selected beats/group transitions, bounded by next cut and protected region | No application to a real title/graphics track or compositor parity yet |
+| Creative learning | Contextual accept/reject counts (energy class and transition style), Beta prior, bounded ranking preference for hard cut vs baseline | Explicit local examples only; not neural training; no implicit data collection or automatic permanent profile |
+
+Command:
+```
+douno-studio rhythm-direct JOURNAL CACHE START END REQUEST_JSON NEW_REPORT [MIX_JSON]
+```
+Start/end are frames, end exclusive. Request JSON shape:
+```json
+{"protected":[],"shots":[],"desired_tags":[],"feedback":[]}
+```
+A shot has asset_id (registered media SHA), source_start_sample, source_end_sample, motion and energy in [0,1], tags (strings), allow_visual_retime (boolean; only for silent visual assets). A feedback entry has energetic (boolean), style (Cut, Dissolve, Wipe or Push), accepted (boolean). Source samples use the existing 48 kHz coordinate system. Dialogue and locked timeline regions are protected automatically. Explicit exclusions may be added. Empty shot list allows structure and rhythm review without selecting footage. Output is a new JSON report, not a journal action, and does not change originals. Caller must validate actual media identity, handles, timeline adjacency and audio links before any commit. Candidate must be re-evaluated if journal or mix changes.
+
+Seven R2 tests added: section recurrence, speed bounds, contextual feedback, protected assignment, stereo texture, 4-beat phase, meter abstention. Run `cargo test --locked -p douno-studio --lib rhythm::director` plus `cargo test --locked -p douno-studio --lib rhythm::adaptive`. No Rust compiler was available in the authoring runtime. These are tests added, not results certified. Exact-SHA CI, real audio corpus and native UI integration remain acceptance gates.
