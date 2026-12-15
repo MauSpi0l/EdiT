@@ -77,3 +77,39 @@ pub fn hevc_vps_identity(nal:&[u8])->Result<(u8,u32)>{
  b.read(2)?;b.read(6)?;let sub=bound(b.read(3)?,6)?;Ok((id,sub+1))
 }
 #[test]fn pps_prefix(){assert_eq!(picture(Codec::Avc,&[0x68,0xe0]).unwrap(),Picture{id:0,sps:0,cabac:true});assert!(picture(Codec::Avc,&[0x67,0xe0]).is_err());}
+
+/// Common AAC AudioSpecificConfig prefix, including explicit sample rates.
+/// Extension AOT/SBR/PS and program configuration are deliberately rejected.
+#[derive(Debug,PartialEq,Eq)]pub struct AacConfig{pub object_type:u32,pub rate:u32,pub channel_config:u32}
+pub fn aac_config(data:&[u8])->Result<AacConfig>{
+ let mut b=Bits::new(data);let mut a=b.read(5)?;if a==31{a=32+b.read(6)?;}
+ let index=b.read(4)?;let rates=[96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350];
+ let rate=if index==15{b.read(24)?}else{*rates.get(index as usize).ok_or("Reserved AAC rate")?};
+ let ch=b.read(4)?;
+ if a!=2||rate==0||!(1..=7).contains(&ch){return Err("Unsupported AAC configuration".into());}
+ Ok(AacConfig{object_type:a,rate,channel_config:ch})
+}
+/// Static HDR SEI payloads: preserve exact integer units and declared coordinates.
+/// AVC SEI type 6; HEVC prefix/suffix types 39/40.
+#[derive(Debug,Default,PartialEq,Eq)]pub struct HdrSei{pub mastering:Option<[u8;24]>,pub light:Option<[u8;4]>}
+pub fn hdr_sei(codec:Codec,nal:&[u8])->Result<HdrSei>{
+ let k=native_nal::nal(codec,nal)?.kind;
+ if !(codec==Codec::Avc&&k==6||codec==Codec::Hevc&&matches!(k,39|40)){return Err("Expected SEI NAL".into());}
+ let raw=native_nal::rbsp(&nal[if codec==Codec::Avc{1}else{2}..])?;
+ let mut p=0;let mut out=HdrSei::default();
+ fn field(x:&[u8],p:&mut usize)->Result<usize>{
+  let mut n=0usize;loop{let b=*x.get(*p).ok_or("Truncated SEI")?;*p+=1;n=n.checked_add(usize::from(b)).ok_or("SEI overflow")?;if b!=255{return Ok(n);}}
+ }
+ while p<raw.len(){
+  if raw[p..]==[0x80]{return Ok(out);}
+  let ty=field(&raw,&mut p)?;let n=field(&raw,&mut p)?;
+  let end=p.checked_add(n).ok_or("SEI overflow")?;let data=raw.get(p..end).ok_or("SEI extent")?;
+  match ty{137=>{if out.mastering.is_some(){return Err("Duplicate mastering SEI".into());}out.mastering=Some(data.try_into()?);},144=>{if out.light.is_some(){return Err("Duplicate light SEI".into());}out.light=Some(data.try_into()?);},_=>{}}
+  p=end;
+ }
+ Err("Missing SEI trailing bits".into())
+}
+#[test]fn aac_and_hdr_prefix(){
+ assert_eq!(aac_config(&[0x12,0x10]).unwrap(),AacConfig{object_type:2,rate:44100,channel_config:2});
+ assert_eq!(hdr_sei(Codec::Hevc,&[78,1,144,4,1,2,3,4,0x80]).unwrap().light,Some([1,2,3,4]));
+}
