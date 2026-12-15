@@ -295,3 +295,37 @@ pub fn hevc_inverse_dct(coeff:&[i32],out:&mut[i32],scratch:&mut[i32],n:usize,bit
  hevc_inverse_dct(&c,&mut o,&mut s,4,8).unwrap();assert_eq!(o,hevc_inverse4x4(c,8).unwrap());
  assert_eq!((0..8).map(|x|hevc_matrix(8,1,x)).collect::<Vec<_>>(),vec![89,75,50,18,-18,-50,-75,-89]);
 }
+
+/// HEVC initialization uses the normative packed initValue and clipped SliceQpY.
+/// Caller supplies the syntax-specific initValue; no generic context defaults.
+impl Context{
+ pub fn hevc_init(init_value:u8,slice_qp:i32)->Result<Self>{
+  let m=5*i32::from(init_value>>4)-45;
+  let n=8*i32::from(init_value&15)-16;
+  Self::avc_init(m as i8,n as i8,slice_qp.clamp(0,51)as u8)
+ }
+}
+impl Arithmetic<'_>{
+ /// Decode fixed-length bypass binarization with a bounded width.
+ pub fn bypass_bits(&mut self,n:u8)->Result<u32>{
+  if n>32||self.terminated{return Err("Invalid bypass request".into());}
+  let mut value=0u32;for _ in 0..n{value=(value<<1)|u32::from(self.bypass()?);}Ok(value)
+ }
+ /// Context-selected truncated unary. Caller supplies the normative sequence
+ /// of context indices. The final provided context is reused for further bins.
+ pub fn truncated_unary(&mut self,contexts:&mut[Context],indices:&[usize],max:u32)->Result<u32>{
+  if indices.is_empty()||indices.iter().any(|&i|i>=contexts.len())||max>4096||self.terminated{return Err("Invalid CABAC unary request".into());}
+  for n in 0..max{
+   let i=indices[(n as usize).min(indices.len()-1)];
+   if !self.regular(&mut contexts[i])?{return Ok(n);}
+  }Ok(max)
+ }
+}
+#[test]fn cabac_init_and_binarizations(){
+ assert_eq!(Context::hevc_init(154,26).unwrap().state(),(0,true));
+ let mut a=Arithmetic::new(&[0;8]).unwrap();
+ assert_eq!(a.bypass_bits(8).unwrap(),0);
+ let mut c=[Context::avc_init(0,63,26).unwrap()];
+ assert_eq!(a.truncated_unary(&mut c,&[0],5).unwrap(),0);
+ assert!(a.truncated_unary(&mut c,&[1],5).is_err());
+}
