@@ -50,3 +50,30 @@ impl<'a> Arithmetic<'a>{
  #[test]fn transform_and_reconstruct(){let mut c=[0;16];c[0]=64;assert_eq!(avc_inverse4x4(c).unwrap(),[1;16]);assert_eq!(reconstruct4([1023;16],[1;16],10).unwrap(),[1023;16]);assert_eq!(avc_intra_dc4(None,None,10).unwrap(),[512;16]);}
  #[test]fn integer_and_bypass(){assert_eq!(inter_integer4(&[7],1,1,-3,4,8).unwrap(),[7;16]);let mut a=Arithmetic::new(&[0,0,0]).unwrap();assert!(!a.bypass().unwrap());assert!(!a.terminate().unwrap());assert!(Arithmetic::new(&[255,255]).is_err());}
 }
+
+/// Exact comparison of tightly packed, unshifted planar 4:2:0 decoded samples.
+/// NV12/P010 adapters must normalize their storage layout first. A passing
+/// comparison establishes equality only for the supplied trusted reference.
+#[derive(Debug,PartialEq,Eq)]pub struct FrameProof{pub samples:u64,pub max_delta:u16,pub squared_error:u128}
+pub fn compare_420(actual:[&[u16];3],reference:[&[u16];3],width:usize,height:usize,bits:u8)->Result<FrameProof>{
+ let max=peak(bits)?;
+ if width==0||height==0||width>8192||height>8192{return Err("Invalid decoded geometry".into());}
+ let y=width.checked_mul(height).ok_or("Plane size overflow")?;
+ let uv=width.div_ceil(2).checked_mul(height.div_ceil(2)).ok_or("Chroma size overflow")?;
+ let mut proof=FrameProof{samples:0,max_delta:0,squared_error:0};
+ for (p,n) in [y,uv,uv].into_iter().enumerate(){
+  if actual[p].len()!=n||reference[p].len()!=n{return Err("Decoded plane length mismatch".into());}
+  for (&a,&b) in actual[p].iter().zip(reference[p]){
+   if a>max||b>max{return Err("Decoded sample depth mismatch".into());}
+   let d=a.abs_diff(b);proof.max_delta=proof.max_delta.max(d);
+   proof.squared_error+=u128::from(d)*u128::from(d);proof.samples+=1;
+  }
+ }
+ Ok(proof)
+}
+#[test]fn decoded_plane_contract(){
+ let y=[64,64,64,64];let u=[512];let v=[512];
+ let p=compare_420([&y,&u,&v],[&y,&u,&v],2,2,10).unwrap();
+ assert_eq!(p,FrameProof{samples:6,max_delta:0,squared_error:0});
+ assert!(compare_420([&y,&u,&v],[&y,&u,&v],2,2,8).is_err());
+}
