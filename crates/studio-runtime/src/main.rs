@@ -5,6 +5,7 @@ use std::{env,fs::File,io::BufReader,path::{Path,PathBuf}};
 #[cfg(feature="desktop")] mod portable_entry;
 #[cfg(feature="desktop")] mod desktop_nodal;
 #[cfg(feature="desktop")] #[path="ui/theme.rs"] mod desktop_ui;
+#[cfg(feature="desktop")] #[path="ui/luma.rs"] mod desktop_luma;
 #[cfg(feature="desktop")] #[path="ui/shell.rs"] mod desktop_shell;
 #[cfg(feature="desktop")] #[path="ui/components.rs"] mod desktop_components;
 #[cfg(feature="desktop")] #[path="ui/quality.rs"] mod desktop_quality;
