@@ -41,11 +41,11 @@ impl Preference {
     fn learn(examples:&[Feedback])->Self {
         let mut p=Self{accepted:[[0;4];2],rejected:[[0;4];2]};
         for e in examples {let table=if e.accepted {&mut p.accepted}else{&mut p.rejected};
-            table[usize::from(e.energetic)][e.style.index()]+=1;}
+            table[e.energetic as usize][e.style.index()]+=1;}
         p
     }
     fn bonus(&self, energetic:bool, style:Style)->f64 {
-        let i=usize::from(energetic); let k=style.index();
+        let i=energetic as usize; let k=style.index();
         let a=f64::from(self.accepted[i][k]);let b=f64::from(self.rejected[i][k]);
         // Beta(4,4) prior; shrink sparse feedback, bound influence.
         (a-b)/(a+b+8.)*0.25
@@ -235,8 +235,20 @@ pub fn review(j:&Path,cache:&Path,start:u64,end:u64,mix:&crate::sequence_audio::
         let asset=v.document.sequence.assets.get(&s.asset_id).ok_or("Unknown shot asset")?;
         let available=asset.available_samples.ok_or("Unverified shot duration")?;
         if s.source_end_sample>u64::try_from(available)?{return Err(err("Shot exceeds verified media duration"));}
+        if s.allow_visual_retime&&asset.audio{return Err(err("Audio-bearing assets cannot be retimed in this candidate"));}
+        if crate::media_ingestion::is_audio(&v.document,&s.asset_id){return Err(err("Audio-only media is not a visual shot"));}
     }
-    let (rhythm,pcm,mix_sha256,guards)=adaptive::review_with_pcm(j,cache,start,end,mix,&req.protected,Options::default(),r)?;
+    let mut protection=req.protected.clone();
+    for track in &v.document.sequence.tracks {
+        if track.role==douno_core::project_v2::Role::Dialogue {
+            for item in &track.items {
+                let a=u64::try_from(item.timeline.start.ticks)?;
+                let b=u64::try_from(item.timeline.end_exclusive.ticks)?;
+                if a<end&&b>start{protection.push([a,b]);}
+            }
+        }
+    }
+    let (rhythm,pcm,mix_sha256,guards)=adaptive::review_with_pcm(j,cache,start,end,mix,&protection,Options::default(),r)?;
     if v.status.revision!=rhythm.revision||v.status.document_sha256!=rhythm.document_sha256{return Err(err("Timeline changed"));}
     let clock=Clock::new(rhythm.rate)?;
     let textures=textures(&pcm,clock,start,end,r)?;
