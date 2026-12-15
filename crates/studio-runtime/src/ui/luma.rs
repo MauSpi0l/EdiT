@@ -1,6 +1,7 @@
 //! Native LUMA presentation primitives. No webview, media writes or journal authority.
 //! Catalog identity comes directly from the Rust compositor, not a parallel HTML index.
 use eframe::egui::{self, Color32, RichText, Ui};
+pub(crate) use crate::{desktop_components as components, desktop_shell as shell};
 use douno_linear_render::{clip_fx, compositor::Pixel, dissolve};
 const W:usize=64;
 const H:usize=36;
@@ -80,12 +81,28 @@ pub fn effect_tile(ui:&mut Ui,k:clip_fx::Kind,name:&str)->bool{
         }
     });clicked
 }
-pub fn decision(ui:&mut Ui,label:&str,ready:bool)->(bool,bool){
+pub fn effect_library(ui:&mut Ui, enabled:bool,pinned:bool)->Option<clip_fx::Kind>{
+    let mut chosen=None;
+    let id=ui.id().with("luma-library-search");
+    let mut search=ui.ctx().data(|d|d.get_temp::<String>(id)).unwrap_or_default();
+    ui.add(egui::TextEdit::singleline(&mut search).hint_text("Buscar en efectos"));
+    ui.ctx().data_mut(|d|d.insert_temp(id,search.clone()));
+    ui.add_enabled_ui(enabled,|ui|{
+        ui.horizontal_wrapped(|ui|{
+            for &(kind,name) in clip_fx::MENU{
+                if (kind==clip_fx::Kind::Mosh&&pinned)||!name.to_lowercase().contains(&search.to_lowercase()){continue;}
+                if effect_tile(ui,kind,name){chosen=Some(kind);}
+            }
+        });
+    });
+    chosen
+}
+pub fn decision(ui:&mut Ui,label:&str,ready:bool,can_reject:bool)->(bool,bool){
     let mut keep=false;let mut reject=false;
     ui.horizontal_wrapped(|ui|{
         ui.label(RichText::new(label).strong().color(crate::desktop_ui::tokens::ACCENT));
         keep=crate::desktop_components::action(ui,ready,"Sí, conservar",true).clicked();
-        reject=ui.add_enabled(ready,egui::Button::new("No, deshacer")).clicked();
+        reject=ui.add_enabled(can_reject,egui::Button::new("No, deshacer")).clicked();
         if !ready{ui.colored_label(Color32::GRAY,"Mostrando el resultado…");}
     });(keep,reject)
 }
