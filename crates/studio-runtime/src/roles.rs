@@ -166,6 +166,18 @@ pub(crate) fn reconcile(d: &mut Document, ops: &[crate::commands::Edit]) -> Resu
     put(d, LINKS, &links)
 }
 pub(crate) const MARKS: &str = "_edit_index_markers_v1";
+/// Bind feedback to the cut, but let two reviewers return notes independently.
+pub fn review_fingerprint(d: &Document) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut settings = d.settings.clone();
+    if let Some(fields) = settings.as_object_mut() {
+        fields.remove(MARKS);
+    }
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &(&d.sequence, &d.effects, settings))?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 pub fn markers(d: &Document) -> Result<BTreeMap<u64, String>> {
     let raw: BTreeMap<String, String> = read(d, MARKS)?;
     raw.into_iter().map(|(k, v)| Ok((k.parse()?, v))).collect()

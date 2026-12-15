@@ -6,6 +6,14 @@ pub(super) enum Pick {
     Import,
     Project,
     Output,
+    Review,
+    Notes,
+}
+
+impl Pick {
+    fn saving(self) -> bool {
+        matches!(self, Self::Output | Self::Review)
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -36,10 +44,16 @@ pub(super) fn choose(kind: Pick) -> Result<Vec<PathBuf>> {
     let (title,filter)=match kind {
         Pick::Import=>("Importar medios","Video, audio e imágenes\0*.mp4;*.mov;*.m4v;*.mkv;*.avi;*.webm;*.wav;*.mp3;*.m4a;*.aac;*.flac;*.opus;*.ogg;*.png;*.jpg;*.jpeg\0Todos\0*.*\0\0"),
         Pick::Project=>("Abrir proyecto de EdiT","Proyecto de EdiT\0baseline.json;*.studio.json\0JSON\0*.json\0\0"),
+        Pick::Review=>("Crear revisión para navegador","Revisión de EdiT\0*.html\0\0"),
+        Pick::Notes=>("Recibir notas","Notas de EdiT\0*.editmarks\0\0"),
         Pick::Output=>("Exportar a un archivo nuevo","Video MP4\0*.mp4\0\0"),
     };
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
-    let (filter, title, ext) = (wide(filter), wide(title), wide("mp4"));
+    let (filter, title, ext) = (
+        wide(filter),
+        wide(title),
+        wide(if kind == Pick::Review { "html" } else { "mp4" }),
+    );
     let mut buf = vec![0u16; 65536];
     // SAFETY: OPENFILENAMEW accepts a zero initial value. All fields pointing into
     // vectors are valid for the complete modal call. nMaxFile counts UTF-16 units.
@@ -55,13 +69,13 @@ pub(super) fn choose(kind: Pick) -> Result<Vec<PathBuf>> {
     if kind == Pick::Import {
         spec.Flags |= OFN_ALLOWMULTISELECT;
     }
-    if kind == Pick::Output {
+    if kind.saving() {
         spec.lpstrDefExt = ext.as_ptr();
     } else {
         spec.Flags |= OFN_FILEMUSTEXIST;
     }
     let ok = unsafe {
-        if kind == Pick::Output {
+        if kind.saving() {
             GetSaveFileNameW(&mut spec)
         } else {
             GetOpenFileNameW(&mut spec)
@@ -75,7 +89,7 @@ pub(super) fn choose(kind: Pick) -> Result<Vec<PathBuf>> {
         return Err(format!("No se pudo abrir el selector de Windows ({code})").into());
     }
     let files = paths(&buf)?;
-    if kind == Pick::Output && files[0].exists() {
+    if kind.saving() && files[0].exists() {
         return Err("Ese archivo ya existe. Elige otro nombre.".into());
     }
     Ok(files)
@@ -85,7 +99,7 @@ pub(super) fn choose(kind: Pick) -> Result<Vec<PathBuf>> {
 pub(super) fn choose(kind: Pick) -> Result<Vec<PathBuf>> {
     let mut cmd = std::process::Command::new("zenity");
     cmd.arg("--file-selection");
-    if kind == Pick::Output {
+    if kind.saving() {
         cmd.arg("--save");
     }
     if kind == Pick::Import {

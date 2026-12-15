@@ -897,3 +897,61 @@ fn desktop_split_drag_is_visual_only_and_refreshes_on_seek() {
     drop(e);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn review_import_keeps_local_marks_and_undoes_one_batch() {
+    let (dir, j, mut e) = short_project("notes");
+    let before = commands::view(&j).unwrap();
+    let cut = studio::roles::review_fingerprint(&before.document).unwrap();
+    let fps = before.document.sequence.profile.fps;
+    let file = dir.join("Revisión del día.editmarks");
+    let packet = serde_json::json!({
+        "format":"edit-review-1","cut":cut,"frames":before.document.sequence.frames,
+        "num":fps.num,"den":fps.den,"notes":[
+            {"frame":0,"text":"No debe reemplazar el original"},
+            {"frame":3,"text":"Revisar exposición"},
+            {"frame":1,"text":"Bajar música"}
+        ]
+    });
+    std::fs::write(&file, packet.to_string()).unwrap();
+    e.key(Key::M, Modifiers::NONE);
+    let prior = e.w.index.markers.clone();
+    assert_eq!(prior.len(), 1);
+    let load = |e: &mut Editor| {
+        e.files = vec![egui::DroppedFile {
+            path: Some(file.clone()),
+            ..Default::default()
+        }];
+        e.draw(vec![]);
+        e.draw(vec![]);
+        assert!(e.w.room.inbox.is_some(), "{:?}", e.w.room.error);
+    };
+    load(&mut e);
+    e.click("Cerrar");
+    assert_eq!(e.w.index.markers, prior);
+    load(&mut e);
+    e.click("Añadir marcas");
+    assert_eq!(e.w.index.markers.len(), 3, "{:?}", e.w.room.error);
+    assert_eq!(e.w.index.markers[&0], prior[&0]);
+    assert_eq!(e.w.index.markers[&1], "Bajar música");
+    assert_eq!(e.w.index.markers[&3], "Revisar exposición");
+    let applied = commands::view(&j).unwrap();
+    assert_eq!(applied.status.revision, before.status.revision + 2);
+    let page = review_file::page(&applied, true).unwrap();
+    assert!(page.contains("Revisar exposición"));
+    assert!(!page.contains(dir.to_str().unwrap()));
+    assert!(!review_file::page(&applied, false)
+        .unwrap()
+        .contains("Bajar música"));
+    load(&mut e);
+    e.point("Todos los cuadros ya tienen marca.");
+    e.click("Cerrar");
+    e.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(e.w.index.markers, prior);
+    e.key(Key::Y, Modifiers::CTRL);
+    assert_eq!(e.w.index.markers.len(), 3);
+    e.assert_healthy();
+    drop(e);
+    std::fs::remove_dir_all(dir).unwrap();
+}

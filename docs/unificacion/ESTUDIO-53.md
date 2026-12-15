@@ -2,6 +2,19 @@
 
 Revisión de producto del 14 de diciembre de 2026. Se partió de `43966cdf509d205a07f741e2c6159121e5de4223` en `fix/studio-product-recovery`. El destino del PR es `integration/studio-unico`. Esta evaluación corresponde a la revisión de este archivo. Las listas anteriores de 44 y 80 capacidades siguen teniendo su propia numeración.
 
+## Suite R3.1 · Recibir comentarios de un corte
+
+Esta iteración sigue a `4a267c0e222ca75342aa9b0d9affa2820719ae66` y mantiene el proyecto y el historial de R3. En Windows, el programa busca FFmpeg y FFprobe primero en la configuración explícita y luego en su carpeta `bin`, junto al ejecutable o en PATH. Al soltar medios sobre `douno-studio.exe` en el Explorador entra por el mismo flujo de importación de la ventana. Se respeta la comprobación de color de cada fuente.
+
+1. Aplica tus ajustes y exporta el **MP4 completo**. Abre **Marcas → Crear revisión** y elige una ruta HTML nueva. Activa **Incluir marcas en la página** solo si quieres que se lean los textos de las marcas existentes.
+2. Entrega a la otra persona ese HTML y el MP4 correspondiente. El HTML contiene el reproductor, la duración, la frecuencia de cuadros, un identificador y las marcas que hayas autorizado. Los medios y sus rutas quedan fuera. La página funciona sin conexión en un navegador compatible. El video debe tener una duración compatible con el corte. Un video distinto de igual duración puede pasar esta comprobación. Confirma visualmente la toma.
+3. En la página abre el video, usa las flechas para localizar el cuadro, pulsa **M**, escribe y presiona **Intro**. Puedes guardar una referencia PNG, corregir un texto, deshacer y descargar una lista CSV. **Guardar notas** crea un archivo `.editmarks` con los comentarios nuevos. Se puede reabrir en la misma página. Cerrar sin guardar puede perder las notas.
+4. En el escritorio abre el montaje que originó la revisión. Arrastra el archivo de notas o elige **Marcas → Recibir notas**. Revisa las coincidencias, desmarca las que quieras omitir y pulsa **Añadir marcas**. Usa **Mayús+M** para saltar entre ellas. **Ctrl+Z** y **Ctrl+Y** actúan sobre el lote entero.
+
+Cada archivo admite hasta 64 notas nuevas, una por cuadro, de 160 bytes UTF-8 cada una. El escritorio comprueba la identidad del montaje, efectos y ajustes, además de la duración y la frecuencia racional. El identificador ignora las marcas para aceptar las respuestas independientes al mismo corte. Se conserva la marca existente si llega otro texto en el mismo cuadro. Si el montaje cambió vuelve a la versión revisada o solicita comentarios sobre una nueva exportación. El identificador permite detectar archivos incompatibles y no autentica a la persona que comenta. Esta función local no conecta con Frame.io.
+
+El [intercambio de notas](../../crates/studio-runtime/src/desktop_sequence/review_file.rs), la [página de revisión](../../crates/studio-runtime/src/desktop_sequence/review.html) y la [entrada del Explorador](../../crates/studio-runtime/src/portable_entry.rs) se compilan dentro de la aplicación. El navegador interpreta el código de tiempo nominal sin descarte, igual que Programa. El PNG sale del decodificador del navegador.
+
 ## Suite R3 · Uso diario
 
 Esta revisión continúa sobre `506a60af0b058bba871fc1fbf9a9b69ea2d26b90` del PR 138. El escritorio Rust mantiene un único documento y un único historial. Las vistas comparten el cabezal y la selección.
@@ -130,7 +143,7 @@ La comparación funciona con el visor de Programa detenido sobre el clip, en mod
 | 48 | Secuencia de imágenes | Pendiente | No se acreditó exportación por rango numerada desde la interfaz. |
 | 49 | Intercambio | Parcial | OTIO y EDL con restricciones. XML FCP7 estructural bajo condiciones estrictas en la CLI. Falta AAF y retorno certificado en otros editores. |
 | 50 | RAW, ProRes y DNxHD | Parcial | El proveedor instalado determina la detección y decodificación. Faltan pruebas por códec y profundidad en el flujo de edición nativo. |
-| 51 | Revisión Frame.io | Pendiente | Sin panel con comentarios y aprobaciones sincronizadas. |
+| 51 | Revisión Frame.io | Pendiente | Revisión local por HTML y marcas. Faltan la conexión con Frame.io y las aprobaciones sincronizadas. |
 | 52 | Dynamic Link | Pendiente | Sin sesión enlazada con After Effects. |
 | 53 | Extensiones de terceros | Pendiente | Módulos internos y proveedores específicos. Falta un anfitrión general VST3, AU o efectos de terceros. |
 

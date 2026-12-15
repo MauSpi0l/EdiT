@@ -18,6 +18,7 @@ pub(super) struct Room {
     pub bin: library::Library,
     pub suite: suite::Suite,
     pub review: review::Review,
+    pub inbox: Option<review_file::Inbox>,
     pub trial: super::trial::Trial,
     pub marquee: timeline::Marquee,
     pub page: Page,
@@ -90,6 +91,13 @@ impl Workspace {
         self.room.suite.page(self.room.page).library = true;
         if files.len() == 1 && !supported_media_path(&files[0]) {
             let path = files[0].clone();
+            if path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("editmarks"))
+            {
+                self.receive_notes(&path);
+                return;
+            }
             if path
                 .extension()
                 .is_some_and(|x| x.eq_ignore_ascii_case("srt"))

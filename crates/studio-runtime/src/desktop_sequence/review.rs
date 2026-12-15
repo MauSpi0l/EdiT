@@ -9,6 +9,7 @@ pub(super) struct Review {
     pub looping: bool,
     target: Option<(u64, u64)>,
     note: String,
+    include_marks: bool,
 }
 pub(super) enum Intent {
     Mark(Option<String>),
@@ -21,6 +22,8 @@ pub(super) enum Intent {
     Clip,
     Clear,
     Toggle,
+    Share(bool),
+    Import,
 }
 
 fn adjacent(m: &Marks, f: u64, back: bool) -> Option<u64> {
@@ -114,6 +117,29 @@ impl Review {
                 mark_list(ui, marks, frame, fps, intent);
             }
             ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Crear revisión")
+                    .on_hover_text(
+                        "Guarda una página HTML para revisar el MP4 sin subirlo a internet.",
+                    )
+                    .clicked()
+                {
+                    *intent = Some(Intent::Share(self.include_marks));
+                    self.include_marks = false;
+                    ui.close_menu();
+                }
+                if ui.button("Recibir notas").on_hover_text(
+                    "Abre un archivo .editmarks para elegir los comentarios que quieres añadir."
+                ).clicked() {
+                    *intent = Some(Intent::Import);
+                    ui.close_menu();
+                }
+            });
+            if !marks.is_empty() {
+                ui.checkbox(&mut self.include_marks, "Incluir marcas en la página");
+            }
+            ui.separator();
             ui.small("Intervalo de revisión y de audio");
             ui.horizontal(|ui| {
                 let [a, b] = io;
@@ -202,6 +228,8 @@ impl Workspace {
         let frame = self.frame;
         use Intent::*;
         match intent {
+            Share(include) => return self.share_review(include),
+            Import => return self.pick_notes(),
             Quick | Mark(_) => {
                 if self.has_unsaved_clip() || self.panel.desk.live || self.scene_draft.viewing() {
                     self.room.error =

@@ -16,6 +16,7 @@ mod visuals;
 mod room;
 mod suite;
 mod review;
+mod review_file;
 mod transport;
 use room::Page;
 mod inspector;
@@ -38,7 +39,7 @@ enum Done { Still(PathBuf), Narrated(View),#[cfg(feature="native-audio")] Scrub(
 enum MixAction { #[cfg(feature="native-audio")] Scrub,Measure, Listen(bool), Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 #[derive(Clone,Copy,PartialEq,Eq)]enum GraphicTool{Move,Scale,Rotate,Tilt,Depth}
-fn supported_media_path(path:&std::path::Path)->bool{
+pub(crate) fn supported_media_path(path:&std::path::Path)->bool{
  matches!(path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase().as_str(),
  "jpg"|"jpeg"|"png"|"wav"|"m4a"|"mp3"|"flac"|"aac"|"ogg"|"opus"|"mp4"|"mov"|"mkv"|"webm"|"avi"|"m4v")
 }
@@ -525,7 +526,7 @@ impl Workspace {
   self.room.bin.cache.poll(ctx);
   self.tick(ctx);
   #[cfg(feature="native-audio")] if let Some(av)=&self.native_av{let s=av.snapshot();self.frame=s.frame;if let Some(receipt)=av.take_receipt(){self.hdr_scopes.queue_committed(ctx,&receipt);}if let Some(e)=s.error{self.status=e;self.native_av=None;self.request(ctx);}else if s.ended{self.status="Reproducción A/V finalizada".into();self.native_av=None;self.request(ctx);}else{ctx.request_repaint_after(Duration::from_millis(16));}}
-  let old_style=self.kinetic_edit.as_ref().filter(|_|self.panel.desk.live).map(|k|k.1.clone());let busy=self.work.is_some()||{#[cfg(feature="native-audio")] {self.native_av.is_some()} #[cfg(not(feature="native-audio"))] {false}};let mut back=false;
+  let old_style=self.kinetic_edit.as_ref().filter(|_|self.panel.desk.live).map(|k|k.1.clone());let busy=self.room.inbox.is_some()||self.work.is_some()||{#[cfg(feature="native-audio")] {self.native_av.is_some()} #[cfg(not(feature="native-audio"))] {false}};let mut back=false;
   let mut sync_job=None;
   let mut proxies=false;let mut camera=None;let mut hdr_request=false;let mut depth=false;let mut captions=false;let mut compare=false;let mut create_title=None;let mut kinetic_pick=None;let mut title_matte=None;let mut roto_pick=None;let mut roto_run=false;let mut roto_apply=false;let mut ot=None;let mut pick_seed=None;let mut follow=None;let mut action=None;let mut seek=false;let mut reload=false;let mut render=false;let mut picked=None;let mut aux_picked=None;let mut mix_action=None;
   let mut placement=None;
@@ -536,7 +537,7 @@ impl Workspace {
   {
    let files=ctx.input_mut(|i|std::mem::take(&mut i.raw.dropped_files).into_iter().filter_map(|f|f.path).collect::<Vec<_>>());
    if !files.is_empty(){if busy{self.room.error=Some("Espera a que termine la tarea para importar".into());}else{self.receive(ctx,files);}}
-   if !busy&&!ctx.wants_keyboard_input()&&self.drag.is_none()&&self.graphic_gesture.is_none(){
+   if !busy&&self.room.inbox.is_none()&&!ctx.wants_keyboard_input()&&self.drag.is_none()&&self.graphic_gesture.is_none(){
     if self.room.bin.drag.is_none()&&!ctx.is_using_pointer(){self.studio_keys(ctx);}
     if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::I)){self.browse(ctx,picker::Pick::Import);}
     else if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::O)){self.browse(ctx,picker::Pick::Project);}
@@ -546,7 +547,7 @@ impl Workspace {
     }else{transport=transport::shortcuts(ctx);}
    }
   }
-  let busy=busy||self.work.is_some();
+  let busy=busy||self.work.is_some()||self.room.inbox.is_some();
   egui::TopBottomPanel::top("v2-header").show(ctx,|ui|ui.horizontal_wrapped(|ui|{
    ui.set_row_height(34.);
    ui.add_enabled_ui(!busy&&self.drag.is_none()&&self.graphic_gesture.is_none(),|ui|self.menu(ui,ctx));
@@ -572,7 +573,7 @@ impl Workspace {
     }
     for label in ["F6 / F7   Visor / pistas · Esc restaura","F8   Doble visor","M   Añadir marca · Mayús+M   Siguiente","I / O   Entrada y salida · B   Bucle","← / →   Un fotograma","↑ / ↓   Corte anterior o siguiente","Inicio / Fin   Extremos","Ctrl + Z   Deshacer","Ctrl + Y   Rehacer","Esc   Cancelar arrastre"]{ui.label(label);}
    });
-   if busy&&ui.button("Cancelar tarea").clicked(){self.runner.cancel.store(true,Ordering::Relaxed);}
+   if self.work.is_some()&&ui.button("Cancelar tarea").clicked(){self.runner.cancel.store(true,Ordering::Relaxed);}
    ui.add_space((ui.max_rect().right()-ui.next_widget_position().x-105.).max(0.));
    if ui.add_enabled(!busy&&self.drag.is_none()&&self.graphic_gesture.is_none(),direct::primary("Exportar")).on_hover_text("Ctrl+E · Abrir las opciones de salida").clicked(){self.workspace(Page::Delivery);}
   }));
@@ -1595,6 +1596,7 @@ impl Workspace {
     }
    }
   }
+  if self.room.inbox.is_some(){self.review_notes_dialog(ctx);return false;}
   back&&!busy
  }
 }

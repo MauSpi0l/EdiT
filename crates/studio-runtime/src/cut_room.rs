@@ -32,7 +32,7 @@ pub fn import(
         let program = std::env::var(key).unwrap_or_else(|_| name.to_string());
         if let Err(e) = r.run(&program, &["-version".to_string()], None) {
             r.check()?;
-            return Err(format!("Falta {name} o no se puede ejecutar. Comprueba FFmpeg y FFprobe en PATH o junto a Studio. {e}").into());
+            return Err(format!("Falta {name} o no se puede ejecutar. Coloca ffmpeg.exe y ffprobe.exe en la carpeta bin de EdiT o en PATH y vuelve a abrir Studio. {e}").into());
         }
     }
     let (view, sources) = assistant_edit::batch_with_color(j, rev, files, still, r, assume)?;
