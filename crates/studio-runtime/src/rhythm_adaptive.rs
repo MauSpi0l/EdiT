@@ -263,6 +263,22 @@ mod tests {
             if let Some(s)=c.transition {let (tail,head)=s.handles();assert!(!overlaps(c.frame-head,c.frame+tail,&[[50,120]]));}
         }
     }
+    #[test] fn fft_stereo_to_adaptive_proposal(){
+        let r=Runner::default();
+        let mut pcm=vec![[0.;2];48000*6];
+        for i in 1..12 {pcm[i*24000]=[0.8,-0.8];}
+        let hits=super::super::hits(&pcm,rate(),0,180,&r).unwrap();
+        assert_eq!(hits.len(),11);
+        let a=analyze(&hits,rate(),0,180,&[],Options::default(),&r).unwrap();
+        assert!(!a.cuts.is_empty());
+        assert!(a.events.iter().filter_map(|e|e.pulse).any(|p|(p.bpm-120.).abs()<=8.));
+    }
+    #[test] fn occasional_missed_pulse_keeps_period(){
+        let h=[(15,5.),(30,5.),(45,5.),(75,5.),(90,5.),(105,5.),(120,5.)];
+        let a=analyze(&h,rate(),0,150,&[],Options::default(),&Runner::default()).unwrap();
+        assert!(a.events.iter().filter_map(|e|e.pulse).all(|p|(p.bpm-120.).abs()<1e-6));
+        assert!(a.events.iter().any(|e|e.pulse.is_some()));
+    }
     #[test] fn invalid_and_cancelled(){
         let r=Runner::default();
         assert!(analyze(&[(10,f64::NAN)],rate(),0,20,&[],Options::default(),&r).is_err());
