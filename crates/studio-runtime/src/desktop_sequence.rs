@@ -36,7 +36,7 @@ use studio::typography::kinetic as kt;
 use crate::{desktop_components as components, desktop_shell as shell};
 enum Done { Still(PathBuf), Narrated(View),#[cfg(feature="native-audio")] Scrub(studio::scrub::Prepared),Indexed(String,u64),Camera(String,String,douno_linear_render::layer_fx::Stabilizer), SyncReport(studio::organization::sync::Report), HdrScopes(crate::desktop_instruments::HdrReport), Batch(studio::cut_room::Imported),Peaks(i64,Vec<f32>),Heard,Reflow(View,Vec<studio::studio_tools::Cue>), Review(studio::rhythm::Review), Depth((usize,usize,Vec<Option<f64>>)), Copies(studio::studio_tools::Layers), Comparison(String), Kinetic(String,kt::Style,Vec<kt::AxisInfo>), RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
 #[derive(Clone,Copy)]
-enum MixAction { #[cfg(feature="native-audio")] Scrub,Measure, Listen(bool), Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
+enum MixAction { #[cfg(feature="native-audio")] Scrub,Measure, Listen(bool), RhythmCut(u8), Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 #[derive(Clone,Copy,PartialEq,Eq)]enum GraphicTool{Move,Scale,Rotate,Tilt,Depth}
 pub(crate) fn supported_media_path(path:&std::path::Path)->bool{
@@ -431,7 +431,29 @@ impl Workspace {
     if ui.button("Escuchar selección").clicked(){self.panel.desk.listen=Some((self.audio_start,self.audio_end))}
     #[cfg(feature="native-audio")] if crate::desktop_ui::enabled()&&ui.button("Escuchar máster de secuencia completa").clicked(){self.panel.desk.listen=Some((0,total));}
     #[cfg(feature="native-audio")] if crate::desktop_ui::enabled(){ui.small("Escucha completa: prepara mezcla en disco, LUFS M/S/I; pista/bus y análisis final avanzado solo hasta 30 s.");}
-    if ui.button("Detectar golpes · hasta 30 s").clicked(){action=Some(MixAction::Listen(false));}
+    ui.separator();
+    ui.heading("Montaje musical");
+    ui.small("Edita directamente los clips de imagen del rango seleccionado. La música, el diálogo protegido y los efectos no se modifican.");
+    for (density,title,help) in [
+        (1u8,"Enérgico","Corta en cada pulso fiable. Adecuado para montaje rápido."),
+        (2u8,"Equilibrado","Alterna pulsos para conservar continuidad."),
+        (4u8,"Narrativo","Mantiene tomas más largas para un montaje pausado.")
+    ] {
+        ui.horizontal(|ui|{
+            let (rect,_) = ui.allocate_exact_size(egui::vec2(56.,24.),egui::Sense::hover());
+            let painter=ui.painter_at(rect);
+            let color=Color32::from_rgb(242,177,52);
+            let count=8/usize::from(density);
+            for i in 0..count {
+                let x=rect.left()+rect.width()*(i as f32+0.5)/count as f32;
+                painter.line_segment([egui::pos2(x,rect.top()+3.),egui::pos2(x,rect.bottom()-3.)],egui::Stroke::new(1.5,color));
+            }
+            if ui.button(title).on_hover_text(help).clicked(){action=Some(MixAction::RhythmCut(density));}
+            ui.small(help);
+        });
+    }
+    ui.small("Cada botón analiza la mezcla actual, realiza los cortes y los guarda juntos en Deshacer. No requiere subtítulos.");
+    if ui.button("Detectar golpes · hasta 30 s").on_hover_text("Solo muestra marcas, sin editar.").clicked(){action=Some(MixAction::Listen(false));}
     ui.horizontal_wrapped(|ui|{for (i,l) in ["Español","Inglés","Detectar idioma"].into_iter().enumerate(){ui.radio_value(&mut self.panel.language,i,l);}});
     ui.checkbox(&mut self.panel.quick,"Modelo ligero");
     ui.add(egui::TextEdit::singleline(&mut self.panel.vocabulary).hint_text("Nombres y términos del diálogo").char_limit(180));
@@ -1574,7 +1596,19 @@ impl Workspace {
     MixAction::Scrub=>{if let Some(j)=self.opened.clone(){let cache=self.cache.clone();let mix=self.mix.clone();let (a,b)=(self.audio_start,self.audio_end);
        self.task(ctx,move|r|Ok(Done::Scrub(studio::scrub::prepare(&j,&cache,&mix,a,b,&r)?)));
     }},
-    MixAction::Measure=>(),MixAction::Listen(voice)=>{
+    MixAction::Measure=>(),MixAction::RhythmCut(density)=>{
+     if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){
+      let revision=v.status.revision;let digest=v.status.document_sha256.clone();
+      let mut mix=self.mix.clone();mix.expected_revision=Some(revision);mix.expected_document_sha256=Some(digest.clone());
+      let cache=self.cache.clone();let (a,b)=(self.audio_start,self.audio_end);
+      let shift=self.panel.shift;let guards:Vec<[u64;2]>=self.panel.cues.iter().filter_map(|c|{
+        let l=c.start.saturating_add(shift).max(0) as u64;
+        let h=c.end.saturating_add(shift).max(0) as u64;
+        (l<h&&l<b&&h>a).then_some([l,h])
+      }).collect();
+      self.task(ctx,move|r|Ok(Done::Edited(studio::rhythm::adaptive::commit_cuts(&j,&cache,a,b,&mix,revision,&digest,&guards,density,&r)?)));
+     }
+    },MixAction::Listen(voice)=>{
  if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){
  let mut mix=self.mix.clone();mix.expected_revision=Some(v.status.revision);mix.expected_document_sha256=Some(v.status.document_sha256.clone());
  let cache=self.cache.clone();let (a,b)=(self.audio_start,self.audio_end);let lang=["es","en","auto"][self.panel.language];let vocabulary=self.panel.vocabulary.clone();let quick=self.panel.quick;
