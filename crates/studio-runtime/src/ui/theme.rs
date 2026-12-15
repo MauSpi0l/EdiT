@@ -33,9 +33,9 @@ pub mod tokens {
     pub const PANEL_RADIUS: u8 = 10;
     pub const CONTROL_RADIUS: u8 = 6;
     pub const BORDER_WIDTH: f32 = 1.0;
-    pub const BODY_SIZE: f32 = 12.0;
+    pub const BODY_SIZE: f32 = 13.0;
     pub const SMALL_SIZE: f32 = 11.0;
-    pub const HEADING_SIZE: f32 = 14.0;
+    pub const HEADING_SIZE: f32 = 15.0;
     pub const TIMECODE_SIZE: f32 = 24.0;
     pub const TRANSITION_SECONDS: f32 = 0.14;
 }
@@ -44,9 +44,13 @@ fn flag_value(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+fn restyle_value(value: Option<&str>) -> bool {
+    value.is_none() || flag_value(value)
+}
+
 pub fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| flag_value(std::env::var(FLAG).ok().as_deref()))
+    *ENABLED.get_or_init(|| restyle_value(std::env::var(FLAG).ok().as_deref()))
 }
 
 pub fn reduced_motion() -> bool {
@@ -122,6 +126,10 @@ mod tests {
 
     #[test]
     fn desktop_sequence_theme_flag_is_explicit_and_legacy_is_untouched() {
+        assert!(restyle_value(None));
+        assert!(restyle_value(Some("1")));
+        assert!(!restyle_value(Some("0")));
+        assert!(!restyle_value(Some("invalid")));
         for value in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
             assert!(!flag_value(value));
         }

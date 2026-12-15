@@ -21,7 +21,7 @@ pub(crate) fn change(d:&mut migration::Document,num:u32,den:u32,floor:bool)->Res
  if old.rate==next.rate{return Err(err("Sequence already uses requested rate"))}
  // Frame-indexed effects and graphics require dedicated retiming, never silent conversion.
  if !d.effects.is_empty()||!d.sequence.compositions.is_empty()||d.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.locked){return Err(err("Rate conversion requires unlocked sequence without frame-indexed effects or graphics"))}
- let frames=old.convert(d.sequence.frames,next,floor)?;next.check_duration(frames.try_into()?)?;
+ let frames=if d.native_start() && d.sequence.tracks.iter().all(|t|t.items.is_empty()){1}else{old.convert(d.sequence.frames,next,floor)?};next.check_duration(frames.try_into()?)?;
  for t in &mut d.sequence.tracks{for i in &mut t.items{
   let a=old.convert(i.timeline.start.ticks,next,floor)?;let b=old.convert(i.timeline.end_exclusive.ticks,next,floor)?;
   if a<0||b<=a{return Err(err("Rate conversion collapses clip interval"))}
@@ -31,7 +31,7 @@ pub(crate) fn change(d:&mut migration::Document,num:u32,den:u32,floor:bool)->Res
   i.source_range.end_exclusive.ticks=i.source_range.start.ticks.checked_add(n).ok_or("Source duration overflow")?;
  }}
  d.sequence.profile.fps=next.rate;d.sequence.frames=frames;d.sequence.samples=next.boundary(frames.try_into()?)?.try_into()?;
- d.sequence.validate()?;Ok(())
+ d.check_edit()?;Ok(())
 }
 pub fn report(rate:Rate,start:u64,count:u64)->Result<Value>{let c=Clock::new(rate)?;let end=start.checked_add(count).ok_or("Range overflow")?;c.check_duration(end)?;if count==0{return Err(err("Empty timebase range"))}Ok(json!({"rate":c.rate,"start_frame":start,"frames":count,"sample_start":c.boundary(start)?,"sample_end":c.boundary(end)?,"samples":c.span(start,end)?,"max_sequence_frames":c.max_frames(),"max_sequence_seconds":MAX_SECONDS}))}
 #[cfg(test)]mod tests{use super::*;

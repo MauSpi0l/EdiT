@@ -25,6 +25,9 @@ eframe = { version = "=0.31.1", default-features = false, features = ["glow", "d
 cpal = { version = "=0.15.3", optional = true }
 [features]
 default = []
-desktop = ["dep:eframe"]
+desktop = ["dep:eframe", "dep:windows-sys"]
 gpu = ["douno-linear-render/gpu"]
 native-audio = ["douno-linear-render/native-audio", "dep:cpal"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.59.0", optional = true, features = ["Win32_Foundation", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse"] }

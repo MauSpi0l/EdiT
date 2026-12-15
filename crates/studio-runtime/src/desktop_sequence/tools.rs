@@ -15,7 +15,7 @@ fn mark(ui:&mut egui::Ui,name:&str,m:&mut Option<i64>,default:i64){
 impl Tools {
  pub(super) fn cut_targets(&mut self,ui:&mut egui::Ui,v:&View)->Option<&BTreeSet<String>>{
   self.target_all=self.targets.is_none();
-  ui.menu_button("Pistas objetivo",|ui|{
+  ui.menu_button("Pistas",|ui|{
    if ui.checkbox(&mut self.target_all,"Todas las pistas de video").changed(){self.targets=if self.target_all{None}else{Some(v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).map(|t|t.id.clone()).collect())};}
    if let Some(set)=&mut self.targets{
     set.retain(|id|v.document.sequence.tracks.iter().any(|t|t.role==Role::Video&&t.id==*id));
@@ -26,7 +26,7 @@ impl Tools {
  }
  pub(super) fn place(&mut self,ui:&mut egui::Ui,v:&View,source:&str,offset:i64,length:i64,target:&str,at:i64,selected:Option<&str>)->Option<Action>{
   let mut result=None;
-  ui.collapsing("Colocación · Insert / Overwrite / Replace",|ui|{
+  ui.collapsing("Insertar o sustituir",|ui|{
    let seq=&v.document.sequence;
    let Ok(clock)=studio::timebase::Clock::new(seq.profile.fps)else{return};
    let Some(available)=seq.assets.get(source).and_then(|a|a.available_samples)else{ui.label("Fuente sin duración verificada");return};
@@ -86,6 +86,24 @@ struct Advanced{
  pending:Option<(String,Action,String)>,intent:String,msg:String,
 }
 impl Tools{
+ pub(super) fn ids(&self,primary:Option<&str>)->BTreeSet<String>{
+    let mut set=self.advanced.selection.clone();
+    if set.is_empty(){if let Some(id)=primary{set.insert(id.into());}}
+    set
+ }
+ pub(super) fn toggle(&mut self,v:&View,primary:Option<&str>,id:String)->Option<String>{
+    let mut set=self.ids(primary);
+    let next=if set.remove(&id){set.iter().next().cloned()}else{set.insert(id.clone());Some(id)};
+    self.advanced.selection=set;
+    self.advanced.selection_digest.clone_from(&v.status.document_sha256);
+    self.advanced.pending=None;
+    next
+ }
+ pub(super) fn set_selection(&mut self,v:&View,ids:BTreeSet<String>){
+    self.advanced.selection=ids;
+    self.advanced.selection_digest.clone_from(&v.status.document_sha256);
+    self.advanced.pending=None;
+ }
  pub(super) fn selected(&self,id:&str)->bool{self.advanced.selection.contains(id)}
  pub(super) fn clear_selection(&mut self){self.advanced.selection.clear();self.advanced.pending=None;}
  pub(super) fn advanced(&mut self,ui:&mut egui::Ui,v:&View,frame:&mut u64,selected:Option<&str>)->Option<Action>{

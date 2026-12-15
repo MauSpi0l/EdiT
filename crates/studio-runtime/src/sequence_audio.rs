@@ -111,7 +111,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     if out.exists()||!(64..=32768).contains(&budget_mib){return Err(err("New output and valid cache budget required"))}
     r.check()?;
     let (doc,original,status)=commands::render_snapshot(journal)?;
-    let seq=&doc.sequence;seq.validate()?;
+    let seq=&doc.sequence;doc.check_edit()?;
     timebase::Clock::new(seq.profile.fps)?.check_duration(seq.frames.try_into()?)?;
     let total:u64=seq.samples.try_into()?;let end=start.checked_add(count).ok_or("range overflow")?;
     if count==0||end>total{return Err(err("Audio range outside sequence"))}

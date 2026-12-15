@@ -7,7 +7,19 @@ const FIELD:&str="_edit_ingested_v1";
 #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]pub enum Kind{Video,Image,Audio}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
-#[serde(deny_unknown_fields)]pub struct Record{pub kind:Kind,pub source_path:String,pub source_sha256:String,pub media_path:String,pub media_sha256:String,pub frames:u64,pub has_audio:bool}
+#[serde(deny_unknown_fields)]pub struct Record{
+ #[serde(default, skip_serializing_if = "is_false")]
+ pub assumed_709:bool,
+ pub kind:Kind,pub source_path:String,pub source_sha256:String,pub media_path:String,pub media_sha256:String,pub frames:u64,pub has_audio:bool}
+fn is_false(v:&bool)->bool{!*v}
+pub fn kind_for(path:&Path) -> Option<Kind> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "jpg"|"jpeg"|"png" => Some(Kind::Image),
+        "wav"|"m4a"|"mp3"|"flac"|"aac"|"ogg"|"opus" => Some(Kind::Audio),
+        "mp4"|"mov"|"mkv"|"webm"|"avi"|"m4v" => Some(Kind::Video),
+        _=>None,
+    }
+}
 fn digest_ok(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_hexdigit())}
 fn records(d:&migration::Document)->Result<BTreeMap<String,Record>>{match d.settings.get(FIELD){None=>Ok(BTreeMap::new()),Some(v)=>Ok(serde_json::from_value(v.clone())?)}}
 pub fn list(d:&migration::Document)->Result<BTreeMap<String,Record>>{records(d)}
@@ -18,7 +30,11 @@ fn structural(m:&Record)->Result<()>{
  Ok(())
 }
 pub(crate) fn register(d:&mut migration::Document,m:&Record)->Result<()>{
- structural(m)?;let mut items=records(d)?;
+ structural(m)?;
+ if m.assumed_709 && (!d.native_start() || m.kind!=Kind::Video){
+    return Err(err("La interpretación SDR por archivo requiere un proyecto nuevo de Studio"));
+ }
+ let mut items=records(d)?;
  if items.len()>=256||d.sequence.assets.contains_key(&m.media_sha256){return Err(err("Duplicate asset identity or import budget exceeded"))}
  d.sequence.assets.insert(m.media_sha256.clone(),Asset{path:m.media_path.clone(),audio:m.has_audio,available_samples:Some(i64::try_from(m.frames*SPF)?)});
  items.insert(m.media_sha256.clone(),m.clone());d.settings.as_object_mut().ok_or("Invalid project settings")?.insert(FIELD.into(),serde_json::to_value(items)?);Ok(())
@@ -27,7 +43,7 @@ fn range(a:i64,b:i64,rate:Rate)->Result<TimeRange>{Ok(TimeRange::new_timeline(Ra
 pub(crate) fn insert_audio(d:&mut migration::Document,id:&str,asset:&str,track:&str,start:i64,frames:i64,offset:i64)->Result<()>{
  if id.is_empty()||id.len()>100||!id.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_: .".contains(&b))||!is_audio(d,asset)?||start<0||frames<=0||offset<0{return Err(err("Invalid standalone audio insertion"))}
  let end=start.checked_add(frames).ok_or("Timeline overflow")?;let duration:i64=super::timebase::Clock::new(d.sequence.profile.fps)?.span(start.try_into()?,end.try_into()?)?.try_into()?;let source_end=offset.checked_add(duration).ok_or("Audio span overflow")?;
- if end>d.sequence.frames||d.sequence.assets[asset].available_samples.is_none_or(|n|source_end>n)||d.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.id==id){return Err(err("Audio outside video or source bounds, or duplicate ID"))}
+ if (end>d.sequence.frames && !d.native_start())||d.sequence.assets[asset].available_samples.is_none_or(|n|source_end>n)||d.sequence.tracks.iter().flat_map(|t|&t.items).any(|i|i.id==id){return Err(err("El audio supera los límites de la fuente o del montaje, o ya está registrado"))}
  let t=d.sequence.tracks.iter_mut().find(|t|t.role==Role::Dialogue&&t.id==track).ok_or("Unknown audio track")?;
  t.items.push(Item{id:id.into(),source:Source::Media(asset.into()),timeline:range(start,end,d.sequence.profile.fps)?,source_range:range(offset,source_end,Rate::AUDIO_48K)?,linked_group:None,locked:false,effects:vec![]});Ok(())
 }
@@ -35,17 +51,42 @@ pub(crate) fn remove_audio(d:&mut migration::Document,id:&str)->Result<()>{
  let (ti,ii)=d.sequence.tracks.iter().enumerate().filter(|(_,t)|t.role==Role::Dialogue).find_map(|(ti,t)|t.items.iter().position(|i|i.id==id&&i.linked_group.is_none()&&!i.locked).map(|ii|(ti,ii))).ok_or("Unknown or locked standalone audio")?;
  let i=&d.sequence.tracks[ti].items[ii];let Source::Media(asset)=&i.source else{return Err(err("Invalid audio source"))};if !is_audio(d,asset)?{return Err(err("Not an imported audio asset"))}d.sequence.tracks[ti].items.remove(ii);Ok(())
 }
-fn video_record(path:&Path,sha:&str,r:&Runner)->Result<(u64,bool)>{
+pub const COLOR_CHOICE:&str="Faltan etiquetas de color";
+fn sdr_choice(v:&Value,allow:bool)->Result<bool>{
+ let mut missing=false;
+ for (key,options) in [
+    ("color_primaries",&["bt709"][..]),
+    ("color_transfer",&["bt709","iec61966-2-1"][..]),
+    ("color_space",&["bt709","gbr"][..]),
+ ] {
+    let tag=v[key].as_str().unwrap_or("unknown");
+    if matches!(tag,"unknown"|"unspecified"|"reserved"){missing=true}
+    else if !options.contains(&tag){
+        return Err(err(format!("Color {tag} incompatible con la entrada SDR. Convierte una copia a Rec.709.")));
+    }
+ }
+ if v["side_data_list"].as_array().is_some_and(|a|a.iter().any(|x|{
+     let name=x["side_data_type"].as_str().unwrap_or("").to_lowercase();
+     ["mastering display","content light","dovi","dolby vision","hdr"].iter().any(|n| name.contains(n))
+ })){
+     return Err(err("La fuente declara HDR. Usa el flujo HDR o convierte una copia a SDR."));
+ }
+ if missing&&!allow{return Err(err(format!("{COLOR_CHOICE}. Confirma Rec.709 solo si conoces el origen SDR.")))}
+ Ok(missing)
+}
+fn video_record(path:&Path,sha:&str,r:&Runner,allow:bool)->Result<(u64,bool,bool)>{
  let info=r.probe(path,false)?;let streams=info["streams"].as_array().ok_or("Missing streams")?;
  let video=streams.iter().filter(|s|s["codec_type"]=="video").collect::<Vec<_>>();let audio=streams.iter().filter(|s|s["codec_type"]=="audio").collect::<Vec<_>>();
- if video.len()!=1||audio.len()>1||video[0]["disposition"]["attached_pic"]==1{return Err(err("Select/conform ambiguous source streams first"))}
- let v=video[0];if v["color_primaries"]!="bt709"||!matches!(v["color_space"].as_str(),Some("bt709"|"gbr"))||!matches!(v["color_transfer"].as_str(),Some("bt709"|"iec61966-2-1"))||!matches!(v["sample_aspect_ratio"].as_str(),None|Some("1:1"|"0:1"|"N/A"))||!matches!(v["field_order"].as_str(),None|Some("progressive"|"unknown"))||v["tags"]["rotate"].as_str().is_some_and(|v|v!="0")||v["side_data_list"].as_array().is_some_and(|a|a.iter().any(|v|v["side_data_type"]=="Display Matrix")){return Err(err("Video requires explicit SDR color/geometry conform"))}
+ if video.len()!=1||audio.len()>1||video[0]["disposition"]["attached_pic"]==1{return Err(err("Selecciona una sola pista de video y como máximo una de audio."))}
+ let v=video[0];
+ let assumed=sdr_choice(v,allow)?;
+ if !matches!(v["sample_aspect_ratio"].as_str(),None|Some("1:1"|"0:1"|"N/A"))||!matches!(v["field_order"].as_str(),None|Some("progressive"|"unknown"))||v["tags"]["rotate"].as_str().is_some_and(|v|v!="0")||v["side_data_list"].as_array().is_some_and(|a|a.iter().any(|v|v["side_data_type"]=="Display Matrix")){return Err(err("Normaliza orientación, entrelazado o proporción de píxel del video."))}
  let w=v["width"].as_u64().unwrap_or(0);let h=v["height"].as_u64().unwrap_or(0);if !(2..=7680).contains(&w)||!(2..=4320).contains(&h){return Err(err("Video geometry outside budget"))}
  let idx=douno_media_io::temporal_index::inspect(path,sha,&||r.check().is_err())?;
  let span=i128::from(idx.end)-i128::from(idx.pts[0]);let frames:u64=(span*i128::from(idx.num)*30/i128::from(idx.den)).try_into()?;
  if !(1..=MAX_FRAMES).contains(&frames){return Err(err("Video duration outside editorial budget"))}
- if let Some(a)=audio.first(){if !douno_linear_render::audio_origin_matches(&idx,a){return Err(err("Video/audio origins differ; conform source first"))}}
- Ok((frames,!audio.is_empty()))
+ if let Some(a)=audio.first(){if !douno_linear_render::audio_origin_matches(&idx,a){return Err(err("El video y el audio comienzan en tiempos distintos. Sincroniza una copia antes de importar."))}}
+ Ok((frames,!audio.is_empty(),assumed))
 }
 fn audio_record(path:&Path,r:&Runner)->Result<u64>{
  let info=r.probe(path,false)?;let ss=info["streams"].as_array().ok_or("Missing streams")?;if ss.len()!=1{return Err(err("Expected single PCM audio stream"))}let a=&ss[0];
@@ -55,8 +96,8 @@ fn audio_record(path:&Path,r:&Runner)->Result<u64>{
 fn verify_record(m:&Record,r:&Runner)->Result<()>{
  structural(m)?;if hash(Path::new(&m.source_path))?!=m.source_sha256{return Err(err("Original import provenance changed"))}let p=Path::new(&m.media_path);if fs::canonicalize(p)?!=p||!p.is_file()||hash(p)?!=m.media_sha256{return Err(err("Imported media identity changed"))}
  let proof=douno_media_io::format_router::inspect(p,&||r.check().is_err())?;if proof.source_sha256!=m.media_sha256||!proof.streams.iter().filter(|s|matches!(s.kind.as_str(),"video"|"audio")).all(|s|s.status=="decoded_sample"){return Err(err("Imported media sample failed"))}
- let (n,a)=match m.kind{Kind::Audio=>(audio_record(p,r)?,true),_=>video_record(p,&m.media_sha256,r)?};
- if n!=m.frames||a!=m.has_audio{return Err(err("Imported media metadata mismatch"))}Ok(())
+ let (n,a,assumed)=match m.kind{Kind::Audio=>(audio_record(p,r)?,true,false),_=>video_record(p,&m.media_sha256,r,m.assumed_709)?};
+ if n!=m.frames||a!=m.has_audio||assumed!=m.assumed_709{return Err(err("Imported media metadata mismatch"))}Ok(())
 }
 pub(crate) fn verify_new(before:&migration::Document,after:&migration::Document)->Result<()>{
  let old=records(before)?;for(id,m)in records(after)?{if old.get(&id)!=Some(&m){verify_record(&m,&Runner::default())?}}Ok(())
@@ -65,6 +106,11 @@ pub(crate) fn verify_all(d:&migration::Document)->Result<()>{for m in records(d)
 pub(crate) fn extend_project(d:&migration::Document,p:&mut Project)->Result<bool>{
  let imports=records(d)?;for(id,m)in &imports{structural(m)?;let a=d.sequence.assets.get(id).ok_or("Missing imported asset")?;
  if id!=&m.media_sha256||a.path!=m.media_path||a.audio!=m.has_audio||a.available_samples!=Some(i64::try_from(m.frames*SPF)?){return Err(err("Imported asset contract mismatch"))}
+ // Only verified imports populate an initially empty native project.
+ if m.assumed_709 {
+    if !d.native_start()||m.kind!=Kind::Video{return Err(err("Invalid SDR declaration"))}
+    p.assume_sdr=true;
+ }
  p.shots.push(Shot{path:m.media_path.clone(),available:m.frames,has_audio:m.has_audio,sha256:id.clone(),id:format!("import:{id}"),start:0,frames:1,locked:false,dialogue:false,title:String::new(),template:"none".into(),reason:"journal import".into(),native_style:String::new()});
  }Ok(!imports.is_empty())
 }
@@ -86,10 +132,13 @@ pub fn ingest(j:&Path,input:&Path,kind:Kind,image_frames:u64,revision:u64,reques
 fn ss_args(s:&[&str])->Vec<String>{s.iter().map(|v|v.to_string()).collect()}
 
 pub(crate) fn prepare(j:&Path,input:&Path,kind:Kind,image_frames:u64,exact_samples:Option<u64>,r:&Runner)->Result<Record>{
+ prepare_with_color(j,input,kind,image_frames,exact_samples,r,false)
+}
+pub(crate) fn prepare_with_color(j:&Path,input:&Path,kind:Kind,image_frames:u64,exact_samples:Option<u64>,r:&Runner,assume:bool)->Result<Record>{
  let input=fs::canonicalize(input)?;
  let proof=douno_media_io::format_router::inspect(&input,&||r.check().is_err())?;
- let sha=proof.source_sha256;let mut media=Record{kind:kind.clone(),source_path:strpath(&input)?,source_sha256:sha.clone(),media_path:strpath(&input)?,media_sha256:sha.clone(),frames:0,has_audio:false};
- if kind==Kind::Video{let(n,a)=video_record(&input,&sha,r)?;media.frames=n;media.has_audio=a;}
+ let sha=proof.source_sha256;let mut media=Record{assumed_709:false,kind:kind.clone(),source_path:strpath(&input)?,source_sha256:sha.clone(),media_path:strpath(&input)?,media_sha256:sha.clone(),frames:0,has_audio:false};
+ if kind==Kind::Video{let(n,a,used)=video_record(&input,&sha,r,assume)?;media.assumed_709=used;media.frames=n;media.has_audio=a;}
  else{
   let info=r.probe(&input,false)?;let ss=info["streams"].as_array().ok_or("Missing streams")?;
   let stage=Temp::new(&j)?;let dest=if kind==Kind::Audio{stage.0.join("audio.wav")}else{stage.0.join("still.mov")};
@@ -118,4 +167,21 @@ pub(crate) fn prepare(j:&Path,input:&Path,kind:Kind,image_frames:u64,exact_sampl
   media.media_path=strpath(&fs::canonicalize(path)?)?;
  }
  Ok(media)
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_709_only_resolves_missing_fields(){
+    use serde_json::json;
+    let good=json!({"color_primaries":"bt709","color_space":"bt709","color_transfer":"bt709"});
+    assert!(!sdr_choice(&good,false).unwrap());
+    assert!(sdr_choice(&json!({}),false).is_err());
+    assert!(sdr_choice(&json!({}),true).unwrap());
+    for invalid in [
+        json!({"color_transfer":"smpte2084"}), json!({"color_transfer":"arib-std-b67"}),
+        json!({"color_primaries":"bt2020"}), json!({"color_space":"bt2020nc"}),
+        json!({"side_data_list":[{"side_data_type":"DOVI configuration record"}]}),
+    ] {
+        assert!(sdr_choice(&invalid,true).is_err());
+    }
 }

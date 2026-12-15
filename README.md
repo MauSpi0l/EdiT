@@ -4,17 +4,23 @@
 
 **Migration to Rust, with an optional native graphical interface.** The new `douno-studio` executable replaces Python/Tkinter as the entry point. All previous Rust engines and historical research/scripts remain in this cumulative workspace. The new route uses FFmpeg as a temporary media provider and does not yet invoke all the previous Rust rendering engines.
 
-## Windows
+## Windows · candidato de EdiT Studio
 
-1. Install Rust with MSVC Build Tools, and FFmpeg (ffmpeg, ffprobe, ffplay with libx264 and drawtext).
-2. Run `BUILD-STUDIO.cmd` (compiles Rust).
-3. Run `START-STUDIO.cmd` (starts the native application). Open `demo/production.studio.json`.
+Consulta el [flujo de escritorio, matriz de 53 funciones y pruebas reproducibles](docs/unificacion/ESTUDIO-53.md). El [registro de recuperación](docs/unificacion/RECUPERACION-PRODUCTO.md) distingue las pruebas de interfaz de la certificación en hardware.
 
-No Python or server required for the new Studio. An OpenGL-compatible graphics driver is required by the optional desktop interface. CLI works without the UI dependency.
+1. En el código fuente, usa Rust 1.85 MSVC con Visual Studio Build Tools y ejecuta `BUILD-STUDIO.cmd`. El paquete compilado se puede abrir directamente.
+2. Usa FFmpeg y FFprobe con libx264 en PATH. Activa un controlador compatible con OpenGL. El ejecutable de escritorio se inicia con `START-STUDIO.cmd` desde el repositorio.
+3. Importa con **Ctrl+I** o arrastra archivos. **Nuevo** permite elegir el formato antes de importar. **Abrir** reconoce el archivo `baseline.json` del montaje y proyectos V1 como copia. Los cambios aplicados se guardan en revisiones locales.
 
-`cargo build --release -p douno-studio --features desktop`
+```sh
+cargo build --release --locked -p douno-studio --features desktop,native-audio
+```
 
-CLI only: `cargo build --release -p douno-studio`.
+La CLI también se puede compilar sin la interfaz.
+
+```sh
+cargo build --release --locked -p douno-studio
+```
 
 ## Testing and migration
 

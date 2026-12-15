@@ -43,3 +43,7 @@ The older historical dependency notes above are not a current resolved inventory
 
 - [Kurbo 0.11.3](https://github.com/linebender/kurbo), MIT OR Apache-2.0. Bézier evaluation and arc length for title keyframes.
 - Optional offline speech package includes [whisper.cpp v1.7.6](https://github.com/ggml-org/whisper.cpp/tree/v1.7.6), MIT, and [Whisper multilingual Base and Tiny](https://github.com/openai/whisper), MIT, converted to [GGML](https://huggingface.co/ggerganov/whisper.cpp). The distribution includes LICENSE-ggml and LICENSE-Whisper in the speech directory.
+
+## Desktop file selection
+
+Windows builds with the desktop feature use windows-sys 0.59.0 (MIT OR Apache-2.0) for the system common dialogs and owner window. The version was already present in Cargo.lock. FFmpeg and ffprobe remain independently installed media providers. On other desktops the file chooser can use Zenity if installed. Drag and drop and path input work independently of Zenity.

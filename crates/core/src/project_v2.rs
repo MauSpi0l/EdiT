@@ -66,6 +66,19 @@ pub struct Sequence {
 }
 impl Sequence {
     pub fn validate(&self) -> Result<()> {
+        self.validate_tracks(true)
+    }
+
+    /// New editorial sessions can have an empty bin or audio before the first picture.
+    /// The normal delivery and migration contract still requires a video item.
+    pub fn validate_authoring(&self) -> Result<()> {
+        if !self.tracks.iter().any(|track| track.role == Role::Video) {
+            return Err("missing video track".into());
+        }
+        self.validate_tracks(false)
+    }
+
+    fn validate_tracks(&self, require_video: bool) -> Result<()> {
         self.profile.validate()?;
         let fps = self.profile.fps;
         if self.id.is_empty()
@@ -159,7 +172,7 @@ impl Sequence {
                 }
             }
         }
-        if videos.is_empty() {
+        if require_video && videos.is_empty() {
             return Err("missing video".into());
         }
         for pair in links.values() {

@@ -20,6 +20,7 @@ pub struct Index {
     filter: String,
     draft: Option<(String, Label)>,
     marker: String,
+    pub markers: std::collections::BTreeMap<u64, String>,
     drag: Option<String>,
     group: bool,
 }
@@ -36,6 +37,7 @@ impl Index {
         }
         let d = &v.document;
         self.roles = Roles::load(d)?;
+        let records = studio::media_ingestion::list(d)?;
         self.rows.clear();
         self.draft = None;
         self.drag = None;
@@ -47,7 +49,7 @@ impl Index {
                         d.sequence.compositions.get(k).map(|v| v.text.clone())
                     }
                     Source::Loop(k) | Source::Media(k) => d.sequence.assets.get(k).and_then(|a| {
-                        PathBuf::from(&a.path)
+                        PathBuf::from(records.get(k).map_or(&a.path, |m| &m.source_path))
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                     }),
@@ -69,18 +71,18 @@ impl Index {
                 });
             }
         }
-        for (frame, label) in studio::roles::markers(d)? {
-            if frame < d.sequence.frames as u64 {
+        self.markers=studio::roles::markers(d)?;
+        self.markers.retain(|frame,_| *frame < d.sequence.frames as u64);
+        for (&frame, label) in &self.markers {
                 self.rows.push(Row {
                     frame,
                     kind: 4,
                     id: String::new(),
                     track: String::new(),
                     search: label.to_lowercase(),
-                    label,
+                    label:label.clone(),
                     role: String::new(),
                 });
-            }
         }
         self.hash = v.status.document_sha256.clone();
         self.filter_rows();
@@ -124,7 +126,7 @@ impl Index {
     ) -> (Option<Action>, Option<(u64, String, usize)>) {
         let mut op = None;
         let mut jump = None;
-        ui.collapsing("Índice · roles y marcadores",|ui|{
+        ui.scope(|ui|{
  let mut changed=ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Buscar clip, rol o marcador")).changed();
  ui.horizontal_wrapped(|ui|{for (i,s) in ["Todo","Video","Gráficos","Audio","Marcas"].iter().enumerate(){changed|=ui.selectable_value(&mut self.kind,i,*s).changed();}});
  changed|=ui.checkbox(&mut self.group,"Agrupar por rol").changed();

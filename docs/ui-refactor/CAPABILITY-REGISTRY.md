@@ -1,6 +1,10 @@
 # Capability registry — editorial functions
 Source: user-provided 80-function subsystem map and subsequent 44-point specification (2026-12-12).
 Use two distinct namespaces until an explicit crosswalk is supplied. The 80-map includes cross-list membership 60 (Color/View), 68 (Audio/Job); item 71 is not shown. Do not invent a name or completed status for unprovided items. The 44-list text identifies A01–A09 and several aliases; do not assume other details.
+## Desktop recovery
+
+See the [separate 53-entry desktop review](../unificacion/ESTUDIO-53.md) for the user workflow, native editor entry points, test commands and limits. IDs in that list do not reassign the names below.
+
 ## Subsystems from the 80-map
 | Subsystem | Original numbers | Kind |
 |---|---|---|

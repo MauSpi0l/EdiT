@@ -42,6 +42,64 @@ fn track(id: &str, role: Role) -> Track {
 fn digest(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
 }
+// This sentinel cannot be a V1 JSON document. Only the journal accepts it.
+const NEW_SEQUENCE: &str = "edit:empty-sequence:1";
+
+impl Document {
+    pub fn native_start(&self) -> bool {
+        self.original_v1 == NEW_SEQUENCE
+    }
+
+    pub(crate) fn check_edit(&self) -> Result<()> {
+        if self.native_start() {
+            self.sequence.validate_authoring()?;
+        } else {
+            self.sequence.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn has_picture(&self) -> bool {
+        self.sequence.tracks.iter().any(|t| t.role == Role::Video && !t.items.is_empty())
+    }
+}
+
+/// Keep the positive clock invariant without creating a clip, asset or output frame.
+pub(crate) fn new_sequence(profile: &str) -> Result<(Document, Project)> {
+    let (width, height) = dimensions(profile)?;
+    let p = Project {
+        profile: profile.into(), video_backend: VideoBackend::Native,
+        normalize: false, clean_dialogue: false, ..Default::default()
+    };
+    let mut settings = serde_json::to_value(&p)?;
+    settings.as_object_mut().ok_or("Invalid project settings")?.remove("shots");
+    let sequence = Sequence {
+        id: "sequence:1".into(),
+        profile: OutputProfile {width, height, fps: Rate::FPS_30},
+        frames: 1, samples: SPF as i64,
+        tracks: vec![track("V1",Role::Video),track("V2",Role::Video),
+                     track("A1",Role::Dialogue),track("A2",Role::Dialogue),track("G1",Role::Graphics)],
+        assets: BTreeMap::new(), compositions: BTreeMap::new(),
+    };
+    sequence.validate_authoring()?;
+    Ok((Document {
+        schema: 2, sequence, settings, effects: BTreeMap::new(),
+        original_v1: NEW_SEQUENCE.into(), original_sha256: digest(NEW_SEQUENCE),
+        dependencies_sha256: fingerprint(&p)?, warnings: vec![],
+    },p))
+}
+
+pub(crate) fn journal_origin(doc: &Document, base: &Path) -> Result<Project> {
+    if !doc.native_start() {
+        return verified(&serde_json::to_string(doc)?, base).map(|(_,p)|p);
+    }
+    let (expected, p) = new_sequence(doc.settings["profile"].as_str().ok_or("Missing profile")?)?;
+    if doc != &expected {
+        return Err(err("Altered new project baseline"));
+    }
+    Ok(p)
+}
+
 fn project(raw: &str, base: &Path) -> Result<(Document, Project)> {
     let p = resolve_v1(raw, base)?;
     let original: Project = serde_json::from_str(raw)?;
