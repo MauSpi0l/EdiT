@@ -36,7 +36,7 @@ use studio::typography::kinetic as kt;
 use crate::{desktop_components as components, desktop_shell as shell};
 enum Done { Still(PathBuf), Narrated(View),#[cfg(feature="native-audio")] Scrub(studio::scrub::Prepared),Indexed(String,u64),Camera(String,String,douno_linear_render::layer_fx::Stabilizer), SyncReport(studio::organization::sync::Report), HdrScopes(crate::desktop_instruments::HdrReport), Batch(studio::cut_room::Imported),Peaks(i64,Vec<f32>),Heard,Reflow(View,Vec<studio::studio_tools::Cue>), Review(studio::rhythm::Review), Depth((usize,usize,Vec<Option<f64>>)), Copies(studio::studio_tools::Layers), Comparison(String), Kinetic(String,kt::Style,Vec<kt::AxisInfo>), RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
 #[derive(Clone,Copy)]
-enum MixAction { #[cfg(feature="native-audio")] Scrub,Measure, Listen(bool), RhythmCut(u8), Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
+enum MixAction { #[cfg(feature="native-audio")] Scrub,Measure, Listen(bool), RhythmCut(u8), Retime(u32,bool), Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
 struct Drag { edge:i8,end:i64, id:String, start:i64, track:String, destination:String, candidate:i64,origin_x:f32,valid:bool }
 #[derive(Clone,Copy,PartialEq,Eq)]enum GraphicTool{Move,Scale,Rotate,Tilt,Depth}
 pub(crate) fn supported_media_path(path:&std::path::Path)->bool{
@@ -677,6 +677,31 @@ impl Workspace {
       if let Some(a)=self.organization.show(ui,v,self.frame,self.selection.as_deref(),&mut sync_job){action=Some(a);}
       let previous=self.solo_video.clone();ui.collapsing("Solo de video · vista SDR",|ui|{ui.radio_value(&mut self.solo_video,None,"Montaje completo");for t in v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video){ui.radio_value(&mut self.solo_video,Some(t.id.clone()),&t.id);}ui.small("Aísla imagen, sin gráficos; solo visor SDR, no exportación ni prueba HDR.");});if previous!=self.solo_video{self.panel.desk.live=false;self.panel.desk.playing=None;self.graphic_gesture=None;self.monitor.clear();if let Some(h)=&self.native_graphic{h.clear();}seek=true;}
       if let Some(t)=&self.solo_video{ui.label(format!("SOLO VISOR SDR · {t}"));}
+     }
+     ui.separator();
+     ui.heading("Velocidad del clip");
+     ui.small("Conserva la duración del montaje. Crea una copia retimada; el original permanece intacto.");
+     if self.selection.is_none(){ui.small("Selecciona un clip de imagen en la línea de tiempo.");}
+     let optical_id=egui::Id::new("retime-optical");
+     let mut optical=ui.ctx().data(|d|d.get_temp::<bool>(optical_id)).unwrap_or(true);
+     ui.checkbox(&mut optical,"Interpolación óptica").on_hover_text("Reconstruye fotogramas con compensación de movimiento. Desactívala para muestreo por fotogramas. No es un efecto de transición.");
+     ui.ctx().data_mut(|d|d.insert_temp(optical_id,optical));
+     ui.small("Audio mono/estéreo: mantiene el tono mediante time-stretch. Ruta inicial SDR hasta 1080p, máx. 30 s.");
+     for (speed,title,help) in [
+        (750u32,"0.75× · Lento","Consume menos material, manteniendo la duración del clip."),
+        (1250u32,"1.25× · Ágil","Consume más material de la fuente y conserva la duración."),
+        (1500u32,"1.50× · Rápido","Requiere más margen de fuente después del punto de entrada.")
+     ] {
+        ui.horizontal(|ui|{
+            let (rect,response)=ui.allocate_exact_size(egui::vec2(62.,28.),egui::Sense::hover());
+            let p=ui.painter_at(rect);
+            let color=Color32::from_rgb(242,177,52);
+            let y=rect.bottom()-4.-(speed as f32/2000.)*(rect.height()-8.);
+            p.line_segment([egui::pos2(rect.left()+2.,y),egui::pos2(rect.right()-2.,y)],egui::Stroke::new(1.5,color));
+            if response.hovered(){let phase=ui.ctx().input(|i|i.time as f32).rem_euclid(1.);p.circle_filled(egui::pos2(rect.left()+phase*rect.width(),y),3.,color);ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));}
+            response.on_hover_text("Diagrama de velocidad constante; no es una vista previa del video.");
+            if ui.add_enabled(self.selection.is_some()&&!busy,egui::Button::new(title)).on_hover_text(help).clicked(){mix_action=Some(MixAction::Retime(speed,optical));}
+        });
      }
      if let Some(a)=self.panel.assemble(ui,v){action=Some(a)}
      let old_threshold=self.panel.threshold;
@@ -1596,7 +1621,12 @@ impl Workspace {
     MixAction::Scrub=>{if let Some(j)=self.opened.clone(){let cache=self.cache.clone();let mix=self.mix.clone();let (a,b)=(self.audio_start,self.audio_end);
        self.task(ctx,move|r|Ok(Done::Scrub(studio::scrub::prepare(&j,&cache,&mix,a,b,&r)?)));
     }},
-    MixAction::Measure=>(),MixAction::RhythmCut(density)=>{
+    MixAction::Measure=>(),MixAction::Retime(speed,optical)=>{
+     if let (Some(j),Some(v),Some(id))=(self.opened.clone(),self.view.as_ref(),self.selection.clone()){
+      let revision=v.status.revision;let digest=v.status.document_sha256.clone();
+      self.task(ctx,move|r|Ok(Done::Edited(studio::retime_edit::apply(&j,&id,revision,&digest,studio::retime_edit::Settings{rate_permille:speed,optical},&r)?)));
+     }
+    },MixAction::RhythmCut(density)=>{
      if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){
       let revision=v.status.revision;let digest=v.status.document_sha256.clone();
       let mut mix=self.mix.clone();mix.expected_revision=Some(revision);mix.expected_document_sha256=Some(digest.clone());
