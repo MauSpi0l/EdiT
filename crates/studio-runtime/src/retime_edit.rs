@@ -73,7 +73,7 @@ pub fn apply(j:&Path,id:&str,revision:u64,digest:&str,settings:Settings,r:&Runne
     }else{"fps=60:round=near"};
     let vf=format!("setpts=PTS-STARTPTS,trim=start={}:end={},setpts=(PTS-STARTPTS)*1000/{speed},{sampler},trim=end_frame={count},setpts=PTS-STARTPTS",seconds(first),seconds(limit));
     let mut args=crate::ss(&["-protocol_whitelist","file,pipe","-format_whitelist",douno_media_io::format_router::LOCAL_FORMATS,"-i",&crate::strpath(&source)?,
-        "-map","0:v:0","-vf",&vf,"-c:v","libx264","-preset","fast","-crf","0","-pix_fmt","yuv420p",
+        "-map","0:v:0","-vf",&vf,"-r","60","-fps_mode","cfr","-c:v","libx264","-preset","fast","-crf","0","-pix_fmt","yuv420p",
         "-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",
         "-video_track_timescale","48000","-use_editlist","0"]);
     if asset.audio {
@@ -89,7 +89,10 @@ pub fn apply(j:&Path,id:&str,revision:u64,digest:&str,settings:Settings,r:&Runne
     let streams=proof["streams"].as_array().ok_or("Missing derived streams")?;
     let picture=streams.iter().find(|s|s["codec_type"]=="video").ok_or("Missing derived video")?;
     let frames=picture["nb_read_frames"].as_str().and_then(|s|s.parse::<u64>().ok());
-    if frames!=Some(count){return Err(err("La interpolación no cubrió todos los cuadros; no se aplicó"));}
+    let ticks=picture["duration_ts"].as_u64().or_else(||picture["duration_ts"].as_str()?.parse().ok());
+    if frames!=Some(count)||picture["time_base"]!="1/48000"||ticks!=Some(output)||picture["start_pts"].as_i64()!=Some(0){
+        return Err(err("La interpolación no cubrió exactamente todos los cuadros y tiempos; no se aplicó"));
+    }
     if asset.audio{
         let sound=streams.iter().find(|s|s["codec_type"]=="audio").ok_or("Missing derived audio")?;
         let n=sound["duration_ts"].as_u64().or_else(||sound["duration_ts"].as_str()?.parse().ok());
