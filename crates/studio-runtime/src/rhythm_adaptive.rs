@@ -247,6 +247,46 @@ pub(super) fn review_with_pcm(j:&std::path::Path, cache:&std::path::Path, start:
     Ok((BoundProposal{revision:current.revision,document_sha256:current.document_sha256,rate,analysis},pcm,digest,guards))
 }
 
+
+/// Apply actual hard cuts to existing video, in one undoable journal transaction.
+/// Effects, graphics and retiming are deliberately excluded. A fresh mix is
+/// analyzed at click time; all dialogue and locked material are guarded.
+pub fn commit_cuts(j:&std::path::Path, cache:&std::path::Path, start:u64,end:u64,
+    mix:&crate::sequence_audio::Mix, expected_revision:u64, expected_digest:&str,
+    protected:&[[u64;2]], attacks_per_cut:u8,r:&Runner)->Result<crate::commands::View>{
+    use crate::commands::{self,Action,Edit,Request};
+    use douno_core::project_v2::Role;
+    let v=commands::view(j)?;
+    if v.status.revision!=expected_revision||v.status.document_sha256!=expected_digest {
+        return Err(err("El montaje cambió; vuelve a ejecutar Ritmo"));
+    }
+    let mut guards=protected.to_vec();
+    for t in &v.document.sequence.tracks {
+        if t.role==Role::Dialogue {
+            for i in &t.items {
+                let a=u64::try_from(i.timeline.start.ticks)?;
+                let b=u64::try_from(i.timeline.end_exclusive.ticks)?;
+                if a<end&&b>start {guards.push([a,b]);}
+            }
+        }
+    }
+    let options=Options{attacks_per_cut,adaptive_transitions:false,..Options::default()};
+    let p=review(j,cache,start,end,mix,&guards,options,r)?;
+    if p.revision!=expected_revision||p.document_sha256!=expected_digest {
+        return Err(err("El montaje cambió durante el análisis"));
+    }
+    let cuts:Vec<i64>=p.analysis.cuts.iter().map(|c|c.frame as i64)
+        .filter(|&at|!crate::editorial::cut_all(&v.document,at,expected_revision).is_empty())
+        .take(32).collect();
+    if cuts.is_empty(){return Err(err("No hay pulsos fiables dentro de clips de imagen editables"));}
+    let change=Action::Edit{ops:vec![Edit::Assembly{prefix:format!("rhythm-{}",expected_revision),cuts,remove:vec![]}]};
+    let q=Request{expected_revision,request_id:format!("rhythm:{}",crate::key(&(expected_revision,&change))?),change};
+    commands::preview(j,&q)?;
+    r.check()?;
+    commands::commit(j,q)?;
+    commands::view(j)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
