@@ -33,7 +33,7 @@ mod organization;
 const IRIS:Color32=Color32::from_rgb(166,160,244);
 use studio::timeline_tracking::guided::{self,Seed};
 use studio::typography::kinetic as kt;
-use crate::{desktop_components as components, desktop_shell as shell};
+use crate::desktop_luma::{components,shell};
 enum Done { ReviewEdit(View,u64,&'static str), Still(PathBuf), Narrated(View),#[cfg(feature="native-audio")] Scrub(studio::scrub::Prepared),Indexed(String,u64),Camera(String,String,douno_linear_render::layer_fx::Stabilizer), SyncReport(studio::organization::sync::Report), HdrScopes(crate::desktop_instruments::HdrReport), Batch(studio::cut_room::Imported),Peaks(i64,Vec<f32>),Heard,Reflow(View,Vec<studio::studio_tools::Cue>), Review(studio::rhythm::Review), Depth((usize,usize,Vec<Option<f64>>)), Copies(studio::studio_tools::Layers), Comparison(String), Kinetic(String,kt::Style,Vec<kt::AxisInfo>), RotoSeed(Seed), RotoDraft(studio::timeline_tracking::roto::Draft), PictureSaved, Seed(Seed),Follow(Request), Open(PathBuf,View), Edited(View), Rendered(serde_json::Value), AudioExported(serde_json::Value), MixLoaded(studio::sequence_audio::Mix), MixSaved, Analyzed(String,studio::audio_intelligence::Advice), Auditioned(studio::audio_intelligence::Audition) }
 #[derive(Clone,Copy)]
 enum MixAction { #[cfg(feature="native-audio")] Scrub,Measure, Listen(bool), RhythmCut(u8), Retime(u32,bool), Insert, Separate, Room, Wav, Video, Save, Load, Analyze, Audition }
@@ -610,7 +610,7 @@ impl Workspace {
    let ready=valid&&!busy&&!self.waiting&&self.shown==Some(self.frame)&&self.texture.is_some()&&!self.room.source.active;
    let (mut keep,mut reject,mut jump)=(false,false,false);
    egui::TopBottomPanel::top("luma-edit-review").show(ctx,|ui|{
-    (keep,reject)=crate::desktop_luma::decision(ui,p.label,ready);
+    (keep,reject)=crate::desktop_luma::decision(ui,p.label,ready,valid&&!busy);
     jump=ui.add_enabled(!busy,egui::Button::new("Ir al resultado")).on_hover_text("Vuelve al inicio de la edición para reproducirla en Programa").clicked();
    });
    if keep||!valid{self.edit_review=None;}
@@ -625,7 +625,7 @@ impl Workspace {
     if self.room.page!=Page::Delivery{
      ui.horizontal_wrapped(|ui|{
       if self.room.page==Page::Color{ui.selectable_value(&mut self.room.pane,3,"Señal");}
-      for (n,label) in [(0,"Medios"),(1,"Índice"),(2,"Proyecto")]{ui.selectable_value(&mut self.room.pane,n,label);}
+      for (n,label) in [(0,"Medios"),(1,"Índice"),(2,"Proyecto"),(4,"Efectos")]{ui.selectable_value(&mut self.room.pane,n,label);}
      });
      ui.separator();
      self.pending_files(ui,ctx);
@@ -639,6 +639,23 @@ impl Workspace {
        let ready=!busy&&!self.waiting&&self.graphic_gesture.is_none()&&self.drag.is_none();
        hdr_request|=self.hdr_scopes.show(ui,revision,self.frame,ready&&self.panel.desk.playing.is_none()&&self.opened.is_some()&&revision.is_some());
       });
+     }else if self.room.pane==4{
+      components::heading(ui,"Biblioteca de efectos");
+      ui.small("Selecciona un clip. Pasa el cursor para ver la muestra; clic para preparar un ajuste, no para aplicarlo.");
+      let target=self.view.as_ref().and_then(|v|self.selection.as_ref().and_then(|id|v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|&i.id==id&&!i.locked))).map(|i|i.timeline.start.ticks.max(0) as u64);
+      let pinned=self.motion.stack.first().is_some_and(|x|x.kind==douno_linear_render::clip_fx::Kind::Mosh);
+      if let Some(kind)=crate::desktop_luma::effect_library(ui,target.is_some()&&self.motion.stack.len()<16,pinned){
+       if let Some(at)=target{
+        use douno_linear_render::clip_fx::{Fx,Kind};
+        let pos=if kind==Kind::Mosh{0}else{self.motion.stack.len()};
+        self.motion.stack.insert(pos,Fx{kind,..Default::default()});
+        self.room.page=Page::Edit;self.room.suite.page(Page::Edit).inspector=true;
+        self.inspector_tab=crate::desktop_contextual::Section::Motion;
+        self.room.source.active=false;self.room.player=None;self.room.trial.before=false;
+        self.frame=at;self.mode=preview::Mode::Fast;seek=true;
+       }
+      }
+      if target.is_none(){ui.small("Selecciona un clip de vídeo desbloqueado para preparar un efecto.");}
      }else if self.room.pane==0{
       if let Some(v)=&self.view{
        let selected=self.room.bin.selected.clone();
@@ -1629,7 +1646,12 @@ impl Workspace {
      self.task(ctx,move|r|Ok(Done::Follow(guided::proposal(&dir,&seed,point,jump,size,&r)?)));
     }
    }
-   else if let Some(a)=action{self.edit(ctx,a);}
+   else if let Some(a)=action{
+    let requires_review=matches!(&a,Action::Edit{ops} if matches!(ops.as_slice(),[Edit::SetMotion{motion,..}] if motion.stack!=self.room.trial.saved.stack));
+    let reviewed=matches!(&a,Action::Edit{ops} if ops.len()==1&&self.room.trial.shown.as_ref()==ops.first())&&!self.waiting&&!self.room.trial.clean&&!self.room.trial.before&&self.shown==Some(self.frame)&&self.texture.is_some();
+    if requires_review&&!reviewed{self.status="Previsualiza el efecto sobre el clip real antes de aplicarlo".into();}
+    else{self.edit(ctx,a);}
+   }
    else if let Some((reference,target,method,search))=sync_job{if let (Some(j),Some(v))=(self.opened.clone(),self.view.as_ref()){let rev=v.status.revision;let hash=v.status.document_sha256.clone();self.task(ctx,move|r|Ok(Done::SyncReport(studio::organization::sync::analyze(&j,rev,&hash,&reference,&target,method,search,&r)?)));}}
    else if render{if let (Some(j),Some(v))=(&self.opened,&self.view){let j=j.clone();let expected=(v.status.revision,v.status.document_sha256.clone());let out=PathBuf::from(&self.output);let cache=self.cache.clone();self.task(ctx,move|r|Ok(Done::Rendered(studio::sequence::render_checked(&j,&out,&cache,&r,2048,Some(expected))?)));}}
    else if let Some(m)=mix_action{match m{
