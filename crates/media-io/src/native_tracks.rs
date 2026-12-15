@@ -215,7 +215,7 @@ impl Track{
 /// index instead of re-opening and parsing the container for every picture.
 pub struct AccessSession{
  path:std::path::PathBuf,lease:crate::verified_lease::VerifiedMediaLease,
- file:std::fs::File,pub tracks:Vec<Track>,
+ file:std::fs::File,tracks:Vec<Track>,
 }
 impl AccessSession{
  pub fn open(path:&Path,sha:&str,cancel:&dyn Fn()->bool)->Result<Self>{
@@ -240,6 +240,7 @@ impl AccessSession{
   self.lease.verify(cancel)?;Ok(data)
  }
  pub fn path(&self)->&Path{&self.path}
+ pub fn tracks(&self)->&[Track]{&self.tracks}
 }
 pub fn read_access_unit(path:&Path,sha:&str,track:usize,ordinal:u64,cancel:&dyn Fn()->bool)->Result<Vec<u8>>{
  AccessSession::open(path,sha,cancel)?.read(track,ordinal,cancel)
