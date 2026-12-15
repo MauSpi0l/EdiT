@@ -120,14 +120,16 @@ fn textures(pcm:&[[f32;2]],clock:Clock,start:u64,end:u64,r:&Runner)->Result<Vec<
 /// are anonymous A/B-like section labels, not claims of verse or chorus.
 pub fn sections(t:&[Texture])->Vec<Section>{
     if t.is_empty(){return vec![];}
-    let mut boundaries=vec![0];
+    let mut novelty=vec![0.;t.len()];
     for i in 2..t.len().saturating_sub(1) {
-        let novelty=distance(mean(&t[i-2..i]),mean(&t[i..(i+2).min(t.len())]));
-        if novelty>=0.20 && i-boundaries.last().copied().unwrap_or(0)>=3 && t.len()-i>=2 {
-            boundaries.push(i);
-        }
+        novelty[i]=distance(mean(&t[i-2..i]),mean(&t[i..(i+2).min(t.len())]));
     }
-    boundaries.push(t.len());
+    let mut peaks:Vec<usize>=(2..t.len().saturating_sub(1)).filter(|&i|
+        novelty[i]>=0.20&&novelty[i]>=novelty[i-1]&&novelty[i]>novelty[i+1]).collect();
+    peaks.sort_by(|&a,&b|novelty[b].total_cmp(&novelty[a]).then(a.cmp(&b)));
+    let mut boundaries=vec![0,t.len()];
+    for i in peaks {if boundaries.iter().all(|&b|b.abs_diff(i)>=3){boundaries.push(i);}}
+    boundaries.sort_unstable();
     let mut centers:Vec<(f64,[f64;6])>=Vec::new();let mut out=Vec::new();
     for w in boundaries.windows(2) {
         let chunk=&t[w[0]..w[1]];let v=mean(chunk);
@@ -153,13 +155,13 @@ fn meter(events:&[adaptive::Event])->Option<MeterCandidate>{
 }
 /// Integrate a triangular rate envelope on the exact audio sample clock.
 /// Return monotone source offsets; neutral fallback if the source lacks room.
-fn speed(clock:Clock,a:u64,b:u64,shot:&Shot,energy:f64)->Result<Option<Vec<SpeedKnot>>>{
+fn speed(clock:Clock,a:u64,b:u64,shot:&Shot,energy:f64,tempo:Option<f64>)->Result<Option<Vec<SpeedKnot>>>{
     let n=b-a;let base=clock.span(a,b)?;
     let available=shot.source_end_sample-shot.source_start_sample;
     let neutral=||vec![SpeedKnot{frame:a,rate_permille:1000,source_offset_sample:0},
         SpeedKnot{frame:b,rate_permille:1000,source_offset_sample:base}];
-    if shot.allow_visual_retime&&n>=4 {
-        let mid=a+n/2;let peak=(800.+energy*600.).round() as u32;
+    if shot.allow_visual_retime&&n>=4&&tempo.is_some() {
+        let mid=a+n/2;let bpm=tempo.unwrap_or(120.);let peak=(1000.*(bpm/120.).clamp(0.8,1.3)+(energy-0.5)*200.).clamp(750.,1450.).round() as u32;
         let left=clock.span(a,mid)?;let right=clock.span(mid,b)?;
         let scale=|samples:u64|->u64{((u128::from(samples)*u128::from(1000+peak)+1000)/2000) as u64};
         let x=scale(left);let y=x+scale(right);
@@ -189,9 +191,10 @@ fn montage(rhythm:&BoundProposal,t:&[Texture],req:&Request,guards:&[[u64;2]],r:&
     let n=req.shots.len();let states=n+1;let mut prev=vec![0.;states];let mut back=Vec::new();let mut options=Vec::new();
     for w in bounds.windows(2) {
         r.check()?;let (a,b)=(w[0],w[1]);let e=energy_at(t,a,b);let blocked=protected(a,b,guards);
+        let tempo=rhythm.analysis.events.iter().filter(|p|p.frame>=a&&p.frame<b).filter_map(|p|p.pulse.filter(|p|p.confidence>=0.65)).max_by(|a,b|a.confidence.total_cmp(&b.confidence)).map(|p|p.bpm);
         let mut row=Vec::new();let mut costs=vec![f64::INFINITY;states];
         for (i,s) in req.shots.iter().enumerate(){
-            let knots=if blocked{None}else{speed(clock,a,b,s,e)?};
+            let knots=if blocked{None}else{speed(clock,a,b,s,e,tempo)?};
             if knots.is_some(){
                 let tags=if req.desired_tags.is_empty(){0.}else{
                     1.-req.desired_tags.iter().filter(|tag|s.tags.contains(tag)).count() as f64/req.desired_tags.len() as f64
@@ -277,10 +280,10 @@ mod tests{
     fn shot(allow:bool)->Shot{Shot{asset_id:"x".into(),source_start_sample:0,source_end_sample:96000,motion:0.5,energy:0.5,tags:vec![],allow_visual_retime:allow}}
     #[test]fn speed_bounds_and_neutral_audio(){
         let c=Clock::new(Rational{num:30000,den:1001}).unwrap();
-        let s=speed(c,0,30,&shot(true),1.).unwrap().unwrap();
+        let s=speed(c,0,30,&shot(true),1.,Some(150.)).unwrap().unwrap();
         assert_eq!(s.len(),3);assert!(s.windows(2).all(|w|w[0].source_offset_sample<w[1].source_offset_sample));
         assert!(s.last().unwrap().source_offset_sample<=96000);
-        let n=speed(c,0,30,&shot(false),1.).unwrap().unwrap();assert_eq!(n.len(),2);assert_eq!(n[1].source_offset_sample,c.span(0,30).unwrap());
+        let n=speed(c,0,30,&shot(false),1.,Some(150.)).unwrap().unwrap();assert_eq!(n.len(),2);assert_eq!(n[1].source_offset_sample,c.span(0,30).unwrap());
     }
     #[test]fn feedback_is_contextual_and_bounded(){
         let p=Preference::learn(&vec![Feedback{energetic:true,style:Style::Push,accepted:true};100]);
