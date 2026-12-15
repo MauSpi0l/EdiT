@@ -163,7 +163,7 @@ fn physical_index(st:&[Atom<'_>],samples:u64,mdat:&[(u64,u64)])->Result<Physical
   let offset=if wide{u64::from_be_bytes(offsets[8+i*8..16+i*8].try_into()?)}else{u64::from(u32at(offsets,8+i*4)?)};
   let bytes=if fixed_size!=0{u64::from(fixed_size)*u64::from(per)}else{sizes[ordinal as usize..next as usize].iter().map(|v|u64::from(*v)).sum()};
   let end=offset.checked_add(bytes).ok_or("Chunk extent overflow")?;
-  if bytes==0||!mdat.iter().any(|&(a,b)|offset>=a&&end<=b){return Err("Chunk outside local media data".into());}
+  if bytes==0||!mdat.get(mdat.partition_point(|&(a,_)|a<=offset).saturating_sub(1)).is_some_and(|&(a,b)|offset>=a&&end<=b){return Err("Chunk outside local media data".into());}
   chunks.push(Chunk{first_sample:ordinal,count:per,offset});ordinal=next;
  }
  if ordinal!=samples{return Err("Incomplete sample coverage".into());}
@@ -209,4 +209,22 @@ impl Track{
  assert_eq!(map_edit(&e,1000,48000,99).unwrap(),None);
  assert_eq!(map_edit(&e,1000,48000,101).unwrap(),Some((2448000,1000)));
  assert!(map_edit(&e,1000,48000,1000).is_err());
+}
+
+/// Read one verified compressed access unit from the original. Bounded to 64 MiB.
+/// The track index is rebuilt under the same lease, so arbitrary offsets from
+/// an untrusted caller cannot be substituted for a validated sample location.
+pub fn read_access_unit(path:&Path,sha:&str,track:usize,ordinal:u64,cancel:&dyn Fn()->bool)->Result<Vec<u8>>{
+ let lease=crate::verified_lease::VerifiedMediaLease::open(path,sha,cancel)?;
+ let tracks=inspect(path)?;let t=tracks.get(track).ok_or("Invalid track index")?;
+ let(offset,size)=t.physical.sample(ordinal)?;
+ if size==0||size>64*1024*1024||cancel(){return Err("Access unit outside budget or cancelled".into());}
+ let mut f=std::fs::File::open(path)?;f.seek(SeekFrom::Start(offset))?;
+ let mut data=vec![0;size as usize];
+ for part in data.chunks_mut(65536){if cancel(){return Err("Access unit cancelled".into());}f.read_exact(part)?;}
+ if let Some(config)=t.decoder_config()?{
+  let codec=if matches!(&t.codec,b"avc1"|b"avc3"){crate::native_nal::Codec::Avc}else{crate::native_nal::Codec::Hevc};
+  crate::native_nal::length_prefixed(codec,&data,config.length_width)?;
+ }
+ lease.verify(cancel)?;Ok(data)
 }
