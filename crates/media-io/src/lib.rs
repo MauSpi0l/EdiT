@@ -41,3 +41,5 @@ pub fn opaque709_rgba64_filter(w:usize,h:usize)->String{format!("scale={w}:{h}:i
 pub mod pcm24;
 
 pub mod native_inspector;
+
+pub mod native_tracks;
