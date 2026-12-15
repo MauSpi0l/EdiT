@@ -82,3 +82,28 @@ pub fn inspect(path:&Path)->Result<Vec<Track>>{
  if tracks.is_empty(){return Err("No tracks".into());}Ok(tracks)
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn rejects_bad_boxes(){assert!(boxes(&[0,0,0,4,b'm',b'o',b'o',b'v']).is_err());assert!(table(&[0;8],8).is_ok());assert!(table(&[0,0,0,0,0,0,0,1],8).is_err());}}
+
+/// Timestamp in the track's own timescale. Ordinal is zero-based decode order.
+#[derive(Debug,PartialEq,Eq)]
+pub struct SampleTime{pub dts:u64,pub pts:i128,pub duration:u32,pub sync:bool}
+impl Track{
+ pub fn sample_time(&self,ordinal:u64)->Result<SampleTime>{
+  if ordinal>=self.samples{return Err("Sample outside track".into());}
+  let(mut left,mut dts)=(ordinal,0u64);let mut duration=None;
+  for &(n,d) in &self.decode_runs{
+   let take=left.min(u64::from(n));
+   dts=dts.checked_add(take.checked_mul(u64::from(d)).ok_or("DTS overflow")?).ok_or("DTS overflow")?;
+   if left<u64::from(n){duration=Some(d);break;}left-=u64::from(n);
+  }
+  let duration=duration.ok_or("Incomplete decode table")?;
+  let mut offset=0i64;let mut left=ordinal;
+  for &(n,d) in &self.composition_runs{if left<u64::from(n){offset=d;break;}left-=u64::from(n);}
+  let sync=match &self.sync_samples{None=>true,Some(v)=>u32::try_from(ordinal+1).ok().is_some_and(|n|v.binary_search(&n).is_ok())};
+  Ok(SampleTime{dts,pts:i128::from(dts)+i128::from(offset),duration,sync})
+ }
+ pub fn decoder_config(&self)->Result<Option<crate::native_nal::Config<'_>>>{
+  use crate::native_nal::{Codec,configuration};
+  let codec=match &self.codec{b"avc1"|b"avc3"=>Codec::Avc,b"hvc1"|b"hev1"=>Codec::Hevc,_=>return Ok(None)};
+  self.codec_config.as_ref().map(|x|configuration(codec,x)).transpose()
+ }
+}
