@@ -108,3 +108,36 @@ pub fn decode(
     }
     Ok(())
 }
+
+/// Explicit uncompressed PCM sample storage. No inferred endian or packing.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PcmFormat{I16Le,I16Be,I24Le,I24Be,I32Le,I32Be,F32Le,F32Be}
+impl PcmFormat{fn width(self)->usize{match self{Self::I16Le|Self::I16Be=>2,Self::I24Le|Self::I24Be=>3,_=>4}}}
+/// Convert interleaved whole sample frames into caller-owned f32 workspace.
+/// Channel order and sample rate are unchanged. Float PCM is not silently clipped.
+pub fn unpack_interleaved(src:&[u8],dst:&mut[f32],channels:usize,format:PcmFormat)->Result<usize>{
+ let w=format.width();
+ if !(1..=32).contains(&channels)||src.len()%(w*channels)!=0||dst.len()!=src.len()/w{return Err("Invalid PCM layout".into());}
+ for (x,y) in src.chunks_exact(w).zip(dst){
+  use PcmFormat::*;
+  *y=match format{
+   I16Le=>i16::from_le_bytes(x.try_into()?)as f32/32768.,
+   I16Be=>i16::from_be_bytes(x.try_into()?)as f32/32768.,
+   I24Le=>(i32::from_le_bytes([0,x[0],x[1],x[2]])>>8)as f32/8388608.,
+   I24Be=>(i32::from_be_bytes([x[0],x[1],x[2],0])>>8)as f32/8388608.,
+   I32Le=>i32::from_le_bytes(x.try_into()?)as f32/2147483648.,
+   I32Be=>i32::from_be_bytes(x.try_into()?)as f32/2147483648.,
+   F32Le=>f32::from_le_bytes(x.try_into()?),
+   F32Be=>f32::from_be_bytes(x.try_into()?),
+  };
+  if !y.is_finite(){return Err("Non-finite PCM sample".into());}
+ }
+ Ok(dst.len()/channels)
+}
+#[test]fn pcm_packing_vectors(){
+ let mut out=[0.;2];assert_eq!(unpack_interleaved(&[0,0,128,255,255,127],&mut out,2,PcmFormat::I24Le).unwrap(),1);
+ assert_eq!(out,[-1.,8388607./8388608.]);
+ unpack_interleaved(&[128,0,0,127,255,255],&mut out,2,PcmFormat::I24Be).unwrap();
+ assert_eq!(out,[-1.,8388607./8388608.]);
+ assert!(unpack_interleaved(&f32::NAN.to_le_bytes(),&mut out[..1],1,PcmFormat::F32Le).is_err());
+}
