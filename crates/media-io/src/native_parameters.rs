@@ -172,3 +172,46 @@ pub fn slice_prefix(codec:Codec,nal:&[u8])->Result<SlicePrefix>{
  assert_eq!(slice_prefix(Codec::Avc,&[0x65,0xb8]).unwrap(),SlicePrefix{pps:0,first:true,slice_type:Some(2)});
  assert_eq!(slice_prefix(Codec::Hevc,&[38,1,0xa0]).unwrap().pps,0);
 }
+
+/// Extract the DecoderSpecificInfo from a version-zero MP4 ES descriptor.
+/// Descriptors are nested, length-coded and bounded, not scanned for magic bytes.
+pub fn aac_esds(data:&[u8])->Result<AacConfig>{
+ fn desc(x:&[u8])->Result<(u8,&[u8],&[u8])>{
+  let tag=*x.first().ok_or("Missing descriptor")?;
+  let mut n=0usize;let mut p=1;
+  for _ in 0..4{
+   let b=*x.get(p).ok_or("Truncated descriptor length")?;p+=1;n=(n<<7)|usize::from(b&127);
+   if b&128==0{let end=p.checked_add(n).ok_or("Descriptor overflow")?;return Ok((tag,x.get(p..end).ok_or("Descriptor extent")?,x.get(end..).ok_or("Descriptor extent")?));}
+  }Err("Invalid descriptor length".into())
+ }
+ if data.len()>65536||data.get(..4)!=Some(&[0,0,0,0]){return Err("Invalid esds".into());}
+ let(tag,es,tail)=desc(&data[4..])?;if tag!=3||!tail.is_empty()||es.len()<3{return Err("Invalid ES descriptor".into());}
+ let flags=es[2];let mut p=3usize;if flags&128!=0{p+=2;}
+ if flags&64!=0{p+=1+usize::from(*es.get(p).ok_or("Truncated URL length")?);}
+ if flags&32!=0{p+=2;}
+ let mut rest=es.get(p..).ok_or("ES optional fields extent")?;let mut found=None;
+ while !rest.is_empty(){
+  let(tag,dc,next)=desc(rest)?;rest=next;if tag!=4{continue;}
+  if dc.len()<13||dc[0]!=0x40||(dc[1]>>2)!=5{return Err("Unsupported AAC decoder descriptor".into());}
+  let mut children=&dc[13..];while !children.is_empty(){
+   let(tag,asc,next)=desc(children)?;children=next;if tag==5{if found.is_some(){return Err("Duplicate AAC config".into());}found=Some(aac_config(asc)?);}
+  }
+ }
+ found.ok_or_else(||"Missing AAC DecoderSpecificInfo".into())
+}
+/// Normalize mastering display metadata without floating-point unit ambiguity.
+#[derive(Debug,PartialEq,Eq)]pub struct MasteringDisplay{
+ pub primaries:[[u16;2];3],pub white:[u16;2],pub max_luminance_1e4:u32,pub min_luminance_1e4:u32
+}
+pub fn mastering_display(x:&[u8;24])->Result<MasteringDisplay>{
+ let c=|i:usize|u16::from_be_bytes([x[i],x[i+1]]);
+ let primaries=[[c(0),c(2)],[c(4),c(6)],[c(8),c(10)]];let white=[c(12),c(14)];
+ let max=u32::from_be_bytes(x[16..20].try_into()?);let min=u32::from_be_bytes(x[20..24].try_into()?);
+ if primaries.iter().chain(std::iter::once(&white)).any(|p|u32::from(p[0])+u32::from(p[1])>50000)||max==0||min>max{return Err("Invalid mastering metadata".into());}
+ Ok(MasteringDisplay{primaries,white,max_luminance_1e4:max,min_luminance_1e4:min})
+}
+#[test]fn esds_nested_config(){
+ let mut d=vec![0,0,0,0,3,22,0,1,0,4,17,0x40,0x15];d.extend([0;11]);d.extend([5,2,0x12,0x10]);
+ assert_eq!(aac_esds(&d).unwrap(),AacConfig{object_type:2,rate:44100,channel_config:2});
+ assert!(aac_esds(&d[..d.len()-1]).is_err());
+}
