@@ -48,3 +48,37 @@ pub fn avc_sps_identity(x:&[u8])->Result<(u8,u8,u32)>{
  #[test]fn framing_and_rbsp(){assert_eq!(length_prefixed(Codec::Avc,&[0,2,0x67,0x80],2).unwrap()[0].kind,7);assert!(length_prefixed(Codec::Avc,&[0,5,0x67],2).is_err());assert_eq!(rbsp(&[0,0,3,1]).unwrap(),vec![0,0,1]);assert!(rbsp(&[0,0,3,4]).is_err());}
  #[test]fn bits_and_sps(){let mut b=Bits::new(&[0b1010_0110]);assert_eq!(b.ue().unwrap(),0);assert_eq!(b.ue().unwrap(),1);assert_eq!(b.ue().unwrap(),2);assert_eq!(avc_sps_identity(&[0x67,100,0,40,128]).unwrap(),(100,40,0));}
 }
+
+/// Decoder configuration records; returns borrowed parameter sets only.
+#[derive(Debug)]pub struct Config<'a>{pub length_width:usize,pub profile:u8,pub level:u8,pub bit_depth:Option<u8>,pub sets:Vec<Nal<'a>>}
+fn take<'a>(x:&mut &'a[u8],n:usize)->Result<&'a[u8]>{if n>x.len(){return Err("Truncated codec configuration".into());}let(a,b)=x.split_at(n);*x=b;Ok(a)}
+fn read_set<'a>(codec:Codec,x:&mut &'a[u8],kind:u8)->Result<Nal<'a>>{
+ let n=u16::from_be_bytes(take(x,2)?.try_into()?) as usize;let u=nal(codec,take(x,n)?)?;
+ if u.kind!=kind{return Err("Parameter set type mismatch".into());}Ok(u)
+}
+pub fn configuration(codec:Codec,x:&[u8])->Result<Config<'_>>{
+ if x.len()>65536||x.first()!=Some(&1){return Err("Invalid decoder configuration".into());}
+ let mut sets=Vec::new();
+ match codec{
+  Codec::Avc=>{
+   if x.len()<7{return Err("Short avcC".into());}
+   let width=usize::from(x[4]&3)+1;if width==3{return Err("Reserved AVC length width".into());}
+   let mut tail=&x[6..];for _ in 0..x[5]&31{sets.push(read_set(codec,&mut tail,7)?);}
+   let n=take(&mut tail,1)?[0];for _ in 0..n{sets.push(read_set(codec,&mut tail,8)?);}
+   if !sets.iter().any(|n|n.kind==7)||!sets.iter().any(|n|n.kind==8){return Err("Missing AVC parameter sets".into());}
+   Ok(Config{length_width:width,profile:x[1],level:x[3],bit_depth:None,sets})
+  }
+  Codec::Hevc=>{
+   if x.len()<23{return Err("Short hvcC".into());}
+   let mut tail=&x[23..];for _ in 0..x[22]{
+    let kind=take(&mut tail,1)?[0]&63;
+    let count=u16::from_be_bytes(take(&mut tail,2)?.try_into()?);
+    if sets.len()+usize::from(count)>1024{return Err("Parameter set budget".into());}
+    for _ in 0..count{sets.push(read_set(codec,&mut tail,kind)?);}
+   }
+   if !tail.is_empty(){return Err("Trailing HEVC configuration".into());}
+   Ok(Config{length_width:usize::from(x[21]&3)+1,profile:x[1]&31,level:x[12],bit_depth:Some(8+(x[17]&7)),sets})
+  }
+ }
+}
+#[test]fn avcc_configuration(){let x=[1,100,0,40,255,225,0,2,0x67,0x80,1,0,2,0x68,0x80];let c=configuration(Codec::Avc,&x).unwrap();assert_eq!(c.length_width,4);assert_eq!(c.sets.len(),2);assert!(configuration(Codec::Avc,&x[..13]).is_err());}
