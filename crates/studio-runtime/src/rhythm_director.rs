@@ -68,7 +68,14 @@ pub struct Assignment {
     pub speed:Vec<SpeedKnot>,
 }
 #[derive(Clone, Debug, Serialize)]
-pub struct MotionCue {pub frame:u64,pub sample:u64,pub settle_frame:u64,pub scale_permille:u32,pub confidence:f64}
+pub struct MotionCue {
+    pub frame:u64,pub sample:u64,pub settle_frame:u64,pub scale_permille:u32,pub confidence:f64,
+    pub target:MotionTarget,pub keys:Vec<MotionKey>,
+}
+#[derive(Clone, Copy, Debug, Serialize)]
+pub enum MotionTarget { GraphicScale, TitleOpacity }
+#[derive(Clone, Debug, Serialize)]
+pub struct MotionKey {pub frame:u64,pub value_permille:u32}
 #[derive(Clone, Debug, Serialize)]
 pub struct Direction {
     pub rhythm:BoundProposal,pub mix_sha256:String,pub request_sha256:String,
@@ -155,13 +162,13 @@ fn meter(events:&[adaptive::Event])->Option<MeterCandidate>{
 }
 /// Integrate a triangular rate envelope on the exact audio sample clock.
 /// Return monotone source offsets; neutral fallback if the source lacks room.
-fn speed(clock:Clock,a:u64,b:u64,shot:&Shot,energy:f64,tempo:Option<f64>)->Result<Option<Vec<SpeedKnot>>>{
+fn speed(clock:Clock,a:u64,b:u64,shot:&Shot,energy:f64,tempo:Option<(f64,u64)>)->Result<Option<Vec<SpeedKnot>>>{
     let n=b-a;let base=clock.span(a,b)?;
     let available=shot.source_end_sample-shot.source_start_sample;
     let neutral=||vec![SpeedKnot{frame:a,rate_permille:1000,source_offset_sample:0},
         SpeedKnot{frame:b,rate_permille:1000,source_offset_sample:base}];
-    if shot.allow_visual_retime&&n>=4&&tempo.is_some() {
-        let mid=a+n/2;let bpm=tempo.unwrap_or(120.);let peak=(1000.*(bpm/120.).clamp(0.8,1.3)+(energy-0.5)*200.).clamp(750.,1450.).round() as u32;
+    if let Some((bpm,mid))=tempo.filter(|&(_,f)|shot.allow_visual_retime&&n>=4&&f>a&&f<b) {
+        let peak=(1000.*(bpm/120.).clamp(0.8,1.3)+(energy-0.5)*200.).clamp(750.,1450.).round() as u32;
         let left=clock.span(a,mid)?;let right=clock.span(mid,b)?;
         let scale=|samples:u64|->u64{((u128::from(samples)*u128::from(1000+peak)+1000)/2000) as u64};
         let x=scale(left);let y=x+scale(right);
@@ -191,7 +198,10 @@ fn montage(rhythm:&BoundProposal,t:&[Texture],req:&Request,guards:&[[u64;2]],r:&
     let n=req.shots.len();let states=n+1;let mut prev=vec![0.;states];let mut back=Vec::new();let mut options=Vec::new();
     for w in bounds.windows(2) {
         r.check()?;let (a,b)=(w[0],w[1]);let e=energy_at(t,a,b);let blocked=protected(a,b,guards);
-        let tempo=rhythm.analysis.events.iter().filter(|p|p.frame>=a&&p.frame<b).filter_map(|p|p.pulse.filter(|p|p.confidence>=0.65)).max_by(|a,b|a.confidence.total_cmp(&b.confidence)).map(|p|p.bpm);
+        let middle=a+(b-a)/2;
+        let tempo=rhythm.analysis.events.iter().filter(|e|e.frame>a&&e.frame<b)
+            .filter_map(|e|e.pulse.filter(|p|p.confidence>=0.65).map(|p|(p.bpm,e.frame)))
+            .min_by_key(|&(_,frame)|frame.abs_diff(middle));
         let mut row=Vec::new();let mut costs=vec![f64::INFINITY;states];
         for (i,s) in req.shots.iter().enumerate(){
             let knots=if blocked{None}else{speed(clock,a,b,s,e,tempo)?};
@@ -269,7 +279,13 @@ pub fn review(j:&Path,cache:&Path,start:u64,end:u64,mix:&crate::sequence_audio::
         let next=rhythm.analysis.cuts.iter().find(|n|n.frame>c.frame).map_or(end,|n|n.frame);
         let settle=(c.frame+(f64::from(clock.rate.num)/f64::from(clock.rate.den)*0.18).round().max(1.) as u64).min(next);
         if settle>c.frame&&!protected(c.frame,settle,&guards){
-            motion.push(MotionCue{frame:c.frame,sample:c.sample,settle_frame:settle,scale_permille:(1000.+e*80.).round() as u32,confidence:c.confidence});
+            let scale=(1000.+e*80.).round() as u32;
+            motion.push(MotionCue{frame:c.frame,sample:c.sample,settle_frame:settle,scale_permille:scale,confidence:c.confidence,
+                target:MotionTarget::GraphicScale,keys:vec![MotionKey{frame:c.frame,value_permille:scale},MotionKey{frame:settle,value_permille:1000}]});
+            if c.reason==adaptive::Reason::GroupBoundary||c.reason==adaptive::Reason::TempoChange {
+                motion.push(MotionCue{frame:c.frame,sample:c.sample,settle_frame:settle,scale_permille:1000,confidence:c.confidence,
+                    target:MotionTarget::TitleOpacity,keys:vec![MotionKey{frame:c.frame,value_permille:0},MotionKey{frame:settle,value_permille:1000}]});
+            }
         }
     }
     let current=crate::commands::view(j)?.status;
@@ -292,15 +308,28 @@ mod tests{
     fn shot(allow:bool)->Shot{Shot{asset_id:"x".into(),source_start_sample:0,source_end_sample:96000,motion:0.5,energy:0.5,tags:vec![],allow_visual_retime:allow}}
     #[test]fn speed_bounds_and_neutral_audio(){
         let c=Clock::new(Rational{num:30000,den:1001}).unwrap();
-        let s=speed(c,0,30,&shot(true),1.,Some(150.)).unwrap().unwrap();
+        let s=speed(c,0,30,&shot(true),1.,Some((150.,15))).unwrap().unwrap();
         assert_eq!(s.len(),3);assert!(s.windows(2).all(|w|w[0].source_offset_sample<w[1].source_offset_sample));
         assert!(s.last().unwrap().source_offset_sample<=96000);
-        let n=speed(c,0,30,&shot(false),1.,Some(150.)).unwrap().unwrap();assert_eq!(n.len(),2);assert_eq!(n[1].source_offset_sample,c.span(0,30).unwrap());
+        let n=speed(c,0,30,&shot(false),1.,Some((150.,15))).unwrap().unwrap();assert_eq!(n.len(),2);assert_eq!(n[1].source_offset_sample,c.span(0,30).unwrap());
     }
     #[test]fn feedback_is_contextual_and_bounded(){
         let p=Preference::learn(&vec![Feedback{energetic:true,style:Style::Push,accepted:true};100]);
         assert!(p.bonus(true,Style::Push)>0.2&&p.bonus(true,Style::Push)<0.25);
         assert_eq!(p.bonus(false,Style::Push),0.);
+    }
+    #[test]fn assignment_respects_protection_and_source_bounds(){
+        let hits:Vec<_>=(1..10).map(|i|(i*15,5.)).collect();
+        let rate=Rational{num:30,den:1};
+        let analysis=adaptive::analyze(&hits,rate,0,160,&[],Options::default(),&Runner::default()).unwrap();
+        let p=BoundProposal{revision:1,document_sha256:"fixture".into(),rate,analysis};
+        let req=Request{protected:vec![[0,20]],shots:vec![shot(false)],desired_tags:vec![],feedback:vec![]};
+        let t=vec![Texture{start:0,end:160,energy:0.5,bands:[0.;6]}];
+        let m=montage(&p,&t,&req,&req.protected,&Runner::default()).unwrap();
+        assert_eq!(m.first().unwrap().start,0);assert_eq!(m.last().unwrap().end,160);
+        assert!(m.iter().filter(|x|protected(x.start,x.end,&req.protected)).all(|x|x.shot_index.is_none()));
+        assert!(m.iter().filter_map(|x|x.source_end_sample).all(|x|x<=96000));
+        assert!(m.windows(2).all(|w|w[0].end==w[1].start));
     }
     #[test]fn equal_accents_abstain_from_meter(){
         let hits:Vec<_>=(1..20).map(|i|(i*15,5.)).collect();
