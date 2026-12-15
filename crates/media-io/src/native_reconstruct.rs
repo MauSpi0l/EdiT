@@ -194,3 +194,40 @@ impl Arithmetic<'_>{
  let mut a=Arithmetic::new(&[0xf0,0,0]).unwrap();let mut c=Context::avc_init(0,63,26).unwrap();
  assert!(a.regular(&mut c).unwrap());assert_eq!(c.state(),(0,true));
 }
+
+/// HEVC Main/Main10 inverse 4x4 DCT-II, after inverse quantization.
+/// This is not the intra-luma DST or transform-skip route.
+pub fn hevc_inverse4x4(coeff:[i32;16],bits:u8)->Result<[i32;16]>{
+ if !(8..=10).contains(&bits)||coeff.iter().any(|&v|!(-32768..=32767).contains(&v)){return Err("Unsupported HEVC transform domain".into());}
+ let m:[[i64;4];4]=[[64,64,64,64],[83,36,-36,-83],[64,-64,-64,64],[36,-83,83,-36]];
+ let mut tmp=[0i64;16];let mut out=[0i32;16];
+ for x in 0..4{for y in 0..4{
+  let sum=(0..4).map(|k|m[k][y]*i64::from(coeff[k*4+x])).sum::<i64>();
+  tmp[y*4+x]=((sum+64)>>7).clamp(-32768,32767);
+ }}
+ let shift=20-bits;
+ for y in 0..4{for x in 0..4{
+  let sum=(0..4).map(|k|m[k][x]*tmp[y*4+k]).sum::<i64>();
+  out[y*4+x]=((sum+(1i64<<(shift-1)))>>shift).clamp(-32768,32767)as i32;
+ }}Ok(out)
+}
+/// Bounded decoded-picture reference storage. The slice parser must resolve
+/// reference marking, POC wrap, RPS/MMCO and output order before using this API.
+pub struct References<T>{entries:Vec<(i64,usize,T)>,bytes:usize,limit:usize,max_frames:usize}
+impl<T> References<T>{
+ pub fn new(max_frames:usize,limit:usize)->Result<Self>{
+  if !(1..=16).contains(&max_frames)||limit==0||limit>512*1024*1024{return Err("Invalid reference budget".into());}
+  Ok(Self{entries:Vec::new(),bytes:0,limit,max_frames})
+ }
+ pub fn insert(&mut self,poc:i64,bytes:usize,frame:T)->Result<()>{
+  if bytes==0||self.entries.len()>=self.max_frames||self.entries.iter().any(|e|e.0==poc)||self.bytes.checked_add(bytes).is_none_or(|n|n>self.limit){return Err("Reference identity or budget".into());}
+  self.entries.push((poc,bytes,frame));self.bytes+=bytes;Ok(())
+ }
+ pub fn get(&self,poc:i64)->Option<&T>{self.entries.iter().find(|e|e.0==poc).map(|e|&e.2)}
+ pub fn retain(&mut self,pocs:&[i64]){self.entries.retain(|e|pocs.contains(&e.0));self.bytes=self.entries.iter().map(|e|e.1).sum();}
+ pub fn bytes(&self)->usize{self.bytes}
+}
+#[test]fn hevc_transform_and_reference_budget(){
+ let mut c=[0;16];c[0]=128;assert_eq!(hevc_inverse4x4(c,8).unwrap(),[1;16]);assert_eq!(hevc_inverse4x4(c,10).unwrap(),[4;16]);
+ let mut r=References::new(2,8).unwrap();r.insert(0,4,7).unwrap();r.insert(2,4,9).unwrap();assert!(r.insert(3,1,1).is_err());r.retain(&[2]);assert_eq!(r.bytes(),4);assert_eq!(r.get(2),Some(&9));
+}
