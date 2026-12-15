@@ -261,3 +261,37 @@ pub fn cavlc_levels(bits:&mut Bits<'_>,total:u8,trailing:u8)->Result<Vec<i32>>{
  assert_eq!(cavlc_levels(&mut Bits::new(&[0x40]),1,0).unwrap(),vec![-2]);
  assert!(cavlc_levels(&mut Bits::new(&[]),17,0).is_err());
 }
+
+/// Integer HEVC DCT-II matrix represented by a quarter-wave table. Reuses
+/// coefficients across all normative transform sizes; no floating-point cosine.
+fn hevc_matrix(n:usize,k:usize,x:usize)->i64{
+ if k==0{return 64;}
+ const Q:[i64;33]=[90,90,90,90,89,88,87,85,83,82,80,78,75,73,70,67,64,61,57,54,50,46,43,38,36,31,25,22,18,13,9,4,0];
+ let mut a=((2*x+1)*k*(32/n))%128;
+ if a>64{a=128-a;}
+ if a>32{-Q[64-a]}else{Q[a]}
+}
+/// HEVC Main/Main10 inverse DCT-II, pre-scaled coefficients, 4/8/16/32.
+/// Separable reference implementation with reusable caller-provided workspace.
+pub fn hevc_inverse_dct(coeff:&[i32],out:&mut[i32],scratch:&mut[i32],n:usize,bits:u8)->Result<()>{
+ if !matches!(n,4|8|16|32)||!matches!(bits,8|10)||coeff.len()!=n*n||out.len()!=n*n||scratch.len()<n*n||coeff.iter().any(|v|!(-32768..=32767).contains(v)){return Err("Unsupported HEVC transform domain".into());}
+ for x in 0..n{for y in 0..n{
+  let s=(0..n).map(|k|hevc_matrix(n,k,y)*i64::from(coeff[k*n+x])).sum::<i64>();
+  scratch[y*n+x]=((s+64)>>7).clamp(-32768,32767)as i32;
+ }}
+ let shift=20-bits;
+ for y in 0..n{for x in 0..n{
+  let s=(0..n).map(|k|hevc_matrix(n,k,x)*i64::from(scratch[y*n+k])).sum::<i64>();
+  out[y*n+x]=((s+(1i64<<(shift-1)))>>shift).clamp(-32768,32767)as i32;
+ }}Ok(())
+}
+#[test]fn hevc_all_transform_sizes(){
+ for n in [4,8,16,32]{
+  let mut c=vec![0;n*n];c[0]=128;
+  let mut o=vec![0;n*n];let mut s=o.clone();
+  hevc_inverse_dct(&c,&mut o,&mut s,n,10).unwrap();assert!(o.iter().all(|v|*v==4));
+ }
+ let c=std::array::from_fn(|i|(i as i32-8)*31);let mut o=[0;16];let mut s=[0;16];
+ hevc_inverse_dct(&c,&mut o,&mut s,4,8).unwrap();assert_eq!(o,hevc_inverse4x4(c,8).unwrap());
+ assert_eq!((0..8).map(|x|hevc_matrix(8,1,x)).collect::<Vec<_>>(),vec![89,75,50,18,-18,-50,-75,-89]);
+}
