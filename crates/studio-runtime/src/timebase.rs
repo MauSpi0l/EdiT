@@ -38,3 +38,31 @@ pub fn report(rate:Rate,start:u64,count:u64)->Result<Value>{let c=Clock::new(rat
  #[test]fn all_rates_and_telescoping(){for r in RATES{let c=Clock::new(r).unwrap();let max=c.max_frames();let mut sum=0;for f in 0..max{sum+=c.span(f,f+1).unwrap();}assert_eq!(sum,c.boundary(max).unwrap());assert!(sum<=MAX_SECONDS*48000);assert!(c.check_duration(max+1).is_err());}}
  #[test]fn ntsc_absolute_boundaries(){let c=Clock::new(Rate::FPS_29_97).unwrap();assert_eq!(c.boundary(1).unwrap(),1601);assert_eq!(c.boundary(5).unwrap(),8008);assert_eq!(c.span(4,5).unwrap(),1602);let a=Clock::new(Rate::FPS_30).unwrap();let b=Clock::new(Rate::FPS_60).unwrap();assert_eq!(a.convert(31,b,false).unwrap(),62);assert!(a.convert(1,c,false).is_err());assert_eq!(a.convert(30,c,true).unwrap(),29);}
 }
+
+/// Exact constant-rate timestamp transform, anchored at source origin.
+/// Signed input supports negative source PTS; output uses mathematical floor.
+pub fn retime_pts(pts:i64,origin:i64,speed_num:u32,speed_den:u32)->Result<i64>{
+    if speed_num==0||speed_den==0{return Err(err("Invalid speed ratio"));}
+    let delta=i128::from(pts)-i128::from(origin);
+    Ok((delta*i128::from(speed_den)).div_euclid(i128::from(speed_num)).try_into()?)
+}
+/// Inverse mapping on the 48k clock, retaining fractional source sample phase.
+pub fn source_phase(clock:Clock,frame:u64,origin:u64,speed_num:u32,speed_den:u32)->Result<(u64,u64,u64)>{
+    if speed_num==0||speed_den==0||frame>clock.max_frames(){return Err(err("Invalid temporal mapping"));}
+    let den=u128::from(clock.rate.num)*u128::from(speed_den);
+    let num=u128::from(frame)*48000*u128::from(clock.rate.den)*u128::from(speed_num);
+    let whole=u64::try_from(num/den)?;
+    Ok((origin.checked_add(whole).ok_or("Source overflow")?,(num%den).try_into()?,den.try_into()?))
+}
+#[cfg(test)]mod native_pts_tests{
+    use super::*;
+    #[test]fn signed_and_exact(){
+        assert_eq!(retime_pts(900,100,5,4).unwrap(),640);
+        assert_eq!(retime_pts(99,100,5,4).unwrap(),-1);
+        assert!(retime_pts(0,0,0,1).is_err());
+        let c=Clock::new(Rate::FPS_29_97).unwrap();
+        let (whole,rem,den)=source_phase(c,1,0,1,1).unwrap();
+        assert_eq!(whole,1601);assert_eq!(rem*5,den*3);
+        assert_eq!(source_phase(c,30000,0,1,1).unwrap().0,48048000);
+    }
+}
