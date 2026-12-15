@@ -245,3 +245,21 @@ impl AccessSession{
 pub fn read_access_unit(path:&Path,sha:&str,track:usize,ordinal:u64,cancel:&dyn Fn()->bool)->Result<Vec<u8>>{
  AccessSession::open(path,sha,cancel)?.read(track,ordinal,cancel)
 }
+
+/// Interpretation of admitted track configuration; never substitute defaults
+/// for an unsupported configuration or missing codec parameter.
+impl Track{
+ pub fn parameter_bank(&self)->Result<Option<crate::native_parameters::ParameterBank>>{
+  let codec=match &self.codec{b"avc1"|b"avc3"=>crate::native_nal::Codec::Avc,b"hvc1"|b"hev1"=>crate::native_nal::Codec::Hevc,_=>return Ok(None)};
+  let config=self.decoder_config()?.ok_or("Missing video decoder configuration")?;
+  Ok(Some(crate::native_parameters::ParameterBank::from_config(codec,&config)?))
+ }
+ pub fn aac_configuration(&self)->Result<Option<crate::native_parameters::AacConfig>>{
+  if &self.codec!=b"mp4a"{return Ok(None);}
+  let x=self.codec_config.as_ref().ok_or("Missing AAC ES descriptor")?;
+  Ok(Some(crate::native_parameters::aac_esds(x)?))
+ }
+ pub fn mastering_metadata(&self)->Result<Option<crate::native_parameters::MasteringDisplay>>{
+  self.mastering_display.as_ref().map(crate::native_parameters::mastering_display).transpose()
+ }
+}
