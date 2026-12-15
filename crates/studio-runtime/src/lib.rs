@@ -34,6 +34,7 @@ pub mod audio_mix;
 pub mod audio_graph;
 pub mod nodal_runtime;
 pub mod audio_dsp;
+pub mod pcm_native;
 pub mod audio_separation;
 pub mod dialogue_restore;
 pub mod audio_intelligence;
