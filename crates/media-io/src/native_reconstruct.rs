@@ -77,3 +77,69 @@ pub fn compare_420(actual:[&[u16];3],reference:[&[u16];3],width:usize,height:usi
  assert_eq!(p,FrameProof{samples:6,max_delta:0,squared_error:0});
  assert!(compare_420([&y,&u,&v],[&y,&u,&v],2,2,8).is_err());
 }
+
+/// AVC luma half-pel, six-tap separable interpolation. Coordinates in half pixels.
+/// Diagonal filtering retains intermediate precision until the final shift.
+pub fn avc_halfpel(plane:&[u16],w:usize,h:usize,x2:i64,y2:i64,bits:u8)->Result<u16>{
+ let max=peak(bits)?;
+ if w==0||h==0||w>16384||h>16384||w.checked_mul(h)!=Some(plane.len()){return Err("Invalid plane".into());}
+ let x=x2.div_euclid(2);let y=y2.div_euclid(2);
+ let read=|a:i64,b:i64|->Result<i64>{
+  let v=plane[b.clamp(0,h as i64-1)as usize*w+a.clamp(0,w as i64-1)as usize];
+  if v>max{return Err("Sample exceeds depth".into());}Ok(i64::from(v))
+ };
+ let weights=[1i64,-5,20,20,-5,1];
+ let horizontal=|row:i64|->Result<i64>{let mut s=0;for(i,k)in weights.iter().enumerate(){s+=k*read(x.saturating_add(i as i64-2),row)?;}Ok(s)};
+ let value=match(x2.rem_euclid(2),y2.rem_euclid(2)){
+  (0,0)=>read(x,y)?,
+  (1,0)=>(horizontal(y)?+16)>>5,
+  (0,1)=>{let mut s=0;for(i,k)in weights.iter().enumerate(){s+=k*read(x,y.saturating_add(i as i64-2))?;}(s+16)>>5},
+  _=>{let mut s=0;for(i,k)in weights.iter().enumerate(){s+=k*horizontal(y.saturating_add(i as i64-2))?;}(s+512)>>10}
+ };
+ Ok(value.clamp(0,i64::from(max))as u16)
+}
+/// HEVC band offset primitive. Offsets are already decoded and scaled.
+/// Source and destination are distinct to prevent feedback.
+pub fn sao_band(src:&[u16],dst:&mut[u16],bits:u8,start_band:u8,offsets:[i16;4])->Result<()>{
+ let max=peak(bits)?;
+ if src.len()!=dst.len()||start_band>=32||src.iter().any(|&x|x>max){return Err("Invalid SAO band input".into());}
+ for(&x,y)in src.iter().zip(dst){
+  let band=(x>>(bits-5))as u8;let index=(band+32-start_band)%32;
+  *y=if index<4{(i32::from(x)+i32::from(offsets[index as usize])).clamp(0,i32::from(max))as u16}else{x};
+ }Ok(())
+}
+/// HEVC edge offset for an admitted region. Caller supplies boundary availability
+/// via a mask; unavailable neighbors leave the sample unchanged. No cross-tile reads.
+pub fn sao_edge(src:&[u16],dst:&mut[u16],w:usize,h:usize,bits:u8,direction:u8,offsets:[i16;5],available:&[bool])->Result<()>{
+ let max=peak(bits)?;
+ if w==0||h==0||w.checked_mul(h)!=Some(src.len())||src.len()!=dst.len()||src.len()!=available.len()||offsets[2]!=0||src.iter().any(|&x|x>max){return Err("Invalid SAO edge input".into());}
+ let(dx,dy)=match direction{0=>(1,0),1=>(0,1),2=>(1,1),3=>(1,-1),_=>return Err("Invalid SAO direction".into())};
+ dst.copy_from_slice(src);
+ for y in 0..h{for x in 0..w{
+  let i=y*w+x;if !available[i]{continue;}
+  let(a,b,c,d)=(x as i64-dx,y as i64-dy,x as i64+dx,y as i64+dy);
+  if a<0||b<0||c<0||d<0||a>=w as i64||c>=w as i64||b>=h as i64||d>=h as i64{continue;}
+  let p=src[b as usize*w+a as usize];let q=src[d as usize*w+c as usize];let v=i32::from(src[i]);
+  let cat=(v-i32::from(p)).signum()+(v-i32::from(q)).signum()+2;
+  dst[i]=(v+i32::from(offsets[cat as usize])).clamp(0,i32::from(max))as u16;
+ }}Ok(())
+}
+/// AVC normal luma deblocking edge (bS 1..3). Caller provides already scaled
+/// alpha/beta/tc0; boundary strength derivation and strong filtering are separate.
+pub fn avc_deblock_normal(edge:[u16;6],bits:u8,alpha:u16,beta:u16,tc0:u16)->Result<[u16;6]>{
+ let max=peak(bits)?;if edge.iter().any(|&v|v>max){return Err("Invalid edge sample".into());}
+ let [p2,p1,p0,q0,q1,q2]=edge.map(i32::from);
+ if (p0-q0).abs()>=i32::from(alpha)||(p1-p0).abs()>=i32::from(beta)||(q1-q0).abs()>=i32::from(beta){return Ok(edge);}
+ let ap=(p2-p0).abs()<i32::from(beta);let aq=(q2-q0).abs()<i32::from(beta);
+ let t=i32::from(tc0);let tc=t+i32::from(ap)+i32::from(aq);
+ let delta=(((q0-p0)*4+(p1-q1)+4)>>3).clamp(-tc,tc);
+ let clip=|v:i32|v.clamp(0,i32::from(max))as u16;
+ let avg=(p0+q0+1)>>1;
+ Ok([edge[0],clip(p1+if ap{((p2+avg-2*p1)>>1).clamp(-t,t)}else{0}),clip(p0+delta),clip(q0-delta),clip(q1+if aq{((q2+avg-2*q1)>>1).clamp(-t,t)}else{0}),edge[5]])
+}
+#[test]fn native_filters_and_subpel(){
+ let p=[511u16;16];for y in -2..8{for x in -2..8{assert_eq!(avc_halfpel(&p,4,4,x,y,10).unwrap(),511);}}
+ let mut d=[0;4];sao_band(&[0,32,128,1023],&mut d,10,0,[1,2,3,4]).unwrap();assert_eq!(d,[1,34,128,1023]);
+ let edge=[100,100,100,104,104,104];let z=avc_deblock_normal(edge,8,20,10,2).unwrap();assert!(z[2]>100&&z[3]<104);
+ assert_eq!(avc_deblock_normal(edge,8,1,10,2).unwrap(),edge);
+}
