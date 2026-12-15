@@ -66,3 +66,60 @@ pub fn source_phase(clock:Clock,frame:u64,origin:u64,speed_num:u32,speed_den:u32
         assert_eq!(source_phase(c,30000,0,1,1).unwrap().0,48048000);
     }
 }
+
+/// Decoded PCM window, in sample frames (not scalar channel samples).
+/// No allocation, no timestamp rebasing, exclusive end.
+pub fn trim_pcm<T>(pcm:&[T],channels:usize,start:usize,end:usize)->Result<&[T]>{
+    if channels==0||channels>32||pcm.len()%channels!=0||start>end||end>pcm.len()/channels{
+        return Err(err("Invalid PCM window"));
+    }
+    Ok(&pcm[start*channels..end*channels])
+}
+/// Presentation-ordered decoded video timestamps, in a common timebase.
+/// Duplicate or unordered PTS are rejected, not silently repaired.
+pub struct FrameIndex<'a>{pts:&'a [i64],end:i64}
+impl<'a> FrameIndex<'a>{
+    pub fn new(pts:&'a [i64],end:i64)->Result<Self>{
+        if pts.is_empty()||pts.windows(2).any(|p|p[0]>=p[1])||end<=pts[pts.len()-1]{
+            return Err(err("Invalid presentation index"));
+        }
+        Ok(Self{pts,end})
+    }
+    pub fn trim(&self,start:i64,end:i64)->Result<std::ops::Range<usize>>{
+        if start>end{return Err(err("Inverted picture window"));}
+        Ok(self.pts.partition_point(|p|*p<start)..self.pts.partition_point(|p|*p<end))
+    }
+    /// Sample at an exact rational timestamp. No implicit padding outside source.
+    /// Returns bracketing frame indices and fractional interpolation weight.
+    pub fn sample(&self,num:i128,den:u64)->Result<(usize,usize,f64)>{
+        if den==0{return Err(err("Invalid timestamp denominator"));}
+        let d=i128::from(den);
+        if num<i128::from(self.pts[0])*d||num>=i128::from(self.end)*d{
+            return Err(err("Outside picture coverage"));
+        }
+        let a=self.pts.partition_point(|p|i128::from(*p)*d<=num)-1;
+        let b=(a+1).min(self.pts.len()-1);
+        let fraction=if a==b{0.}else{
+            (num-i128::from(self.pts[a])*d) as f64/((i128::from(self.pts[b])-i128::from(self.pts[a]))*d) as f64
+        };
+        Ok((a,b,fraction))
+    }
+    /// CFR output frame mapped to source 48k PTS without accumulated rounding.
+    pub fn cfr(&self,clock:Clock,frame:u64,origin:u64,speed_num:u32,speed_den:u32)->Result<(usize,usize,f64)>{
+        let (whole,rem,den)=source_phase(clock,frame,origin,speed_num,speed_den)?;
+        let num=i128::from(whole).checked_mul(i128::from(den)).and_then(|n|n.checked_add(i128::from(rem))).ok_or("PTS overflow")?;
+        self.sample(num,den)
+    }
+}
+#[cfg(test)]mod native_window_tests{
+    use super::*;
+    #[test]fn pcm_window(){assert_eq!(trim_pcm(&[1,2,3,4,5,6],2,1,3).unwrap(),&[3,4,5,6]);assert!(trim_pcm(&[1,2,3],2,0,1).is_err());}
+    #[test]fn vfr_and_cfr(){
+        let p=FrameIndex::new(&[0,1600,4000,4800],6400).unwrap();
+        assert_eq!(p.trim(1600,4800).unwrap(),1..3);
+        assert_eq!(p.sample(2800,1).unwrap(),(1,2,0.5));
+        assert!(p.sample(6400,1).is_err());
+        assert_eq!(p.cfr(Clock::new(Rate::FPS_60).unwrap(),1,0,1,1).unwrap(),(0,1,0.5));
+        assert!(FrameIndex::new(&[0,0],1).is_err());
+    }
+}
