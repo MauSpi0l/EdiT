@@ -45,7 +45,7 @@ impl Cuts {
                 ui.horizontal_wrapped(|ui|{
                     for &(kind,label) in MENU {
                         if !label.to_lowercase().contains(&self.search.to_lowercase()) {continue;}
-                        if ui.selectable_label(s.kind==kind,label).on_hover_text(crate::desktop_luma::transition_help(kind)).clicked(){s.kind=kind;}
+                        if crate::desktop_luma::transition_tile(ui,kind,label,s.kind==kind){s.kind=kind;}
                     }
                 });
             });
