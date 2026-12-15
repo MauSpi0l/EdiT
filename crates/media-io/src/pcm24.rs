@@ -118,7 +118,7 @@ impl PcmFormat{fn width(self)->usize{match self{Self::I16Le|Self::I16Be=>2,Self:
 pub fn unpack_interleaved(src:&[u8],dst:&mut[f32],channels:usize,format:PcmFormat)->Result<usize>{
  let w=format.width();
  if !(1..=32).contains(&channels)||src.len()%(w*channels)!=0||dst.len()!=src.len()/w{return Err("Invalid PCM layout".into());}
- for (x,y) in src.chunks_exact(w).zip(dst){
+ for (x,y) in src.chunks_exact(w).zip(dst.iter_mut()){
   use PcmFormat::*;
   *y=match format{
    I16Le=>i16::from_le_bytes(x.try_into()?)as f32/32768.,
