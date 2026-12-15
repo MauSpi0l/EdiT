@@ -204,12 +204,30 @@ pub fn analyze(hits:&[(u64,f64)], rate:Rational, start:u64, end:u64,
 pub fn review(j:&std::path::Path, cache:&std::path::Path, start:u64,end:u64,
               mix:&crate::sequence_audio::Mix, protected:&[[u64;2]],options:Options,
               r:&Runner) -> Result<BoundProposal> {
+    review_with_pcm(j,cache,start,end,mix,protected,options,r).map(|(p,_,_,_)|p)
+}
+
+/// Share one verified mix with the structural analyzer. No second audio decode.
+pub(super) fn review_with_pcm(j:&std::path::Path, cache:&std::path::Path, start:u64,end:u64,
+              mix:&crate::sequence_audio::Mix, protected:&[[u64;2]],options:Options,
+              r:&Runner) -> Result<(BoundProposal,Vec<[f32;2]>,String,Vec<[u64;2]>)> {
     let v=crate::commands::view(j)?;
     let rate=v.document.sequence.profile.fps;
-    let super::Review::Hits(hits)=super::review(j,cache,start,end,mix,None,r)? else {
-        return Err(err("Expected spectral hits"));
-    };
-    // Always preserve locked material. Caller adds dialogue/transcript protection.
+    let (first,count)=crate::editorial::audio_range(&v.document,start,end)?;
+    if !(2048..=30*48000).contains(&count) {
+        return Err(err("Select 0.05 to 30 seconds"));
+    }
+    let temp=crate::Temp::new(&std::env::temp_dir())?;
+    let raw=temp.0.join("rhythm.raw");
+    let report=crate::sequence_audio::render_cached(j,&raw,cache,first,count,mix,r,2048,
+        &cache.with_extension("mix-blocks"),256)?;
+    let digest=crate::hash(&raw)?;
+    if report["mix"]["output_sha256"].as_str()!=Some(digest.as_str()) {
+        return Err(err("Rhythm mix changed"));
+    }
+    let pcm=crate::audio_intelligence::load_pcm(&raw,r)?;
+    if pcm.len() as u64 != count {return Err(err("Incomplete rhythm mix"));}
+    let hits=super::hits(&pcm,rate,start,end,r)?;
     let mut guards=protected.to_vec();
     for t in &v.document.sequence.tracks {
         let locked=crate::editorial_tools::track_locked(&v.document,&t.id);
@@ -226,7 +244,7 @@ pub fn review(j:&std::path::Path, cache:&std::path::Path, start:u64,end:u64,
     if current.revision!=v.status.revision || current.document_sha256!=v.status.document_sha256 {
         return Err(err("Timeline changed; regenerate rhythm proposal"));
     }
-    Ok(BoundProposal{revision:current.revision,document_sha256:current.document_sha256,rate,analysis})
+    Ok((BoundProposal{revision:current.revision,document_sha256:current.document_sha256,rate,analysis},pcm,digest,guards))
 }
 
 #[cfg(test)]
