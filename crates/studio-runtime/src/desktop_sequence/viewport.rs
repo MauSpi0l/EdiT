@@ -12,6 +12,7 @@ pub(super) struct Navigation {
     pub offset: f32,
     pub last_frame: Option<u64>,
     focus: Option<f32>,
+    last_fit: Option<f32>,
 }
 
 fn scale_for(width: f32, frames: i64) -> f32 {
@@ -47,6 +48,10 @@ impl Navigation {
         let space = (width - LABEL - 30.).max(1.);
         let full = scale_for(space, v.document.sequence.frames);
         let minimum = (full * 0.5).max(MIN_ZOOM);
+        // Keep a fitted timeline fitted on resize. Never override a manual zoom.
+        if self.last_fit.replace(full) == Some(*zoom) {
+            *zoom = full;
+        }
         let whole = ui
             .button("Ajustar")
             .on_hover_text("Mayús+Z · Ver toda la secuencia")
@@ -301,6 +306,7 @@ mod tests {
             offset: 1500.,
             last_frame: Some(12),
             focus: None,
+            last_fit: None,
         };
         assert_eq!(nav.offset_for(12, 3., 1100., false), None);
         assert_eq!(nav.offset_for(0, 3., 1100., false), Some(0.));

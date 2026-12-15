@@ -24,6 +24,7 @@ pub(super) struct Library {
     search: String,
     pub selected: String,
     pub preview: bool,
+    last_press: Option<(String, Pos2)>,
     pub drag: Option<String>,
     pub cache: visuals::Cache,
     pub input: u64,
@@ -90,6 +91,7 @@ impl Library {
             }
         }
         self.drag = None;
+        self.last_press = None;
         self.key.clone_from(&v.status.document_sha256);
         if let Some(a) = self.assets.get(&self.selected) {
             (self.input, self.output) = bounded_range(self.input, self.output, a.count(v));
@@ -180,7 +182,7 @@ impl Library {
         let mut command = None;
         ui.add(
             egui::TextEdit::singleline(&mut self.search)
-                .hint_text("Buscar en el proyecto")
+                .hint_text(format!("Buscar en medios   ·   {}",self.assets.len()))
                 .desired_width(f32::INFINITY),
         );
         ui.horizontal_wrapped(|ui| {
@@ -213,7 +215,7 @@ impl Library {
             ui.small("Sin coincidencias");
         }
         let columns = ((ui.available_width() + 6.)
-            / if ui.available_height() < 350. {
+            / if ui.available_height() < 350. || (ui.available_width()>310. && items.len()>=6) {
                 96.
             } else {
                 117.
@@ -327,7 +329,21 @@ impl Library {
                                     p.line_segment([add.center() - d, add.center() + d], line);
                                 }
                             }
-                            append |= res.double_clicked() || res.clicked() && on_add;
+                            // egui counts rapid clicks across widgets. Switching workspaces
+                            // and then selecting a source must never append it by accident.
+                            let same = self.last_press.as_ref().is_some_and(|(id, pos)| {
+                                id == &a.id
+                                    && res
+                                        .interact_pointer_pos()
+                                        .is_some_and(|p| p.distance(*pos) <= 6.)
+                            });
+                            append |= res.double_clicked() && same || res.clicked() && on_add;
+                            if res.clicked() {
+                                self.last_press = res
+                                    .interact_pointer_pos()
+                                    .filter(|_| !append)
+                                    .map(|pos| (a.id.clone(), pos));
+                            }
                             self.preview |= res.clicked() && !append;
                             if on_add {
                                 res.on_hover_text("Añadir al final");

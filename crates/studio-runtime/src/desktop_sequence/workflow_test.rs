@@ -761,3 +761,139 @@ fn desktop_zoom_follows_seeks_and_preserves_the_mix_and_journal() {
     drop(e);
     std::fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_suite_dual_focus_and_independent_io() {
+    use super::suite::Focus;
+    let (dir, j, mut e) = short_project("dual");
+    let rev = commands::view(&j).unwrap().status.revision;
+    e.size = egui::vec2(1280., 720.);
+    e.click("Montaje");
+    e.click("Toma México.mov");
+    assert!(e.w.room.suite.dual_now);
+    e.point("Origen");
+    e.point("Programa");
+    e.point("Reproducir");
+    e.w.room.source.frame = 4;
+    e.key(Key::I, Modifiers::NONE);
+    assert_eq!(e.w.room.bin.input, 4);
+    assert_eq!(e.w.audio_start, 0);
+    e.w.room.source.frame = 10;
+    e.key(Key::O, Modifiers::NONE);
+    assert_eq!(e.w.room.bin.output, 11);
+    e.key(Key::F6, Modifiers::NONE);
+    assert_eq!(e.w.room.suite.focus, Focus::Picture);
+    assert!(!e.w.room.suite.dual_now);
+    e.point("Reproducir");
+    e.key(Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(e.w.frame, 1);
+    e.key(Key::F7, Modifiers::NONE);
+    e.point("V1");
+    assert_eq!(e.w.room.suite.focus, Focus::Tracks);
+    e.key(Key::Escape, Modifiers::NONE);
+    assert!(e.w.room.suite.dual_now);
+    e.key(Key::F8, Modifiers::NONE);
+    assert!(!e.w.room.suite.dual_now);
+    e.click("Edición");
+    e.key(Key::F7, Modifiers::NONE);
+    e.key(Key::E, Modifiers::CTRL);
+    assert!(e.w.room.page == Page::Delivery);
+    assert_eq!(e.w.room.suite.focus, Focus::Desk);
+    assert_eq!(commands::view(&j).unwrap().status.revision, rev);
+    e.assert_healthy();
+    drop(e);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_review_marks_loop_undo_and_reopen() {
+    let (dir, j, mut e) = short_project("review");
+    let rev = commands::view(&j).unwrap().status.revision;
+    e.key(Key::ArrowRight, Modifiers::NONE);
+    e.key(Key::I, Modifiers::NONE);
+    e.key(Key::M, Modifiers::NONE);
+    e.key(Key::M, Modifiers::NONE);
+    assert_eq!(commands::view(&j).unwrap().status.revision, rev + 1);
+    e.key(Key::ArrowRight, Modifiers::NONE);
+    e.key(Key::ArrowRight, Modifiers::NONE);
+    e.key(Key::O, Modifiers::NONE);
+    e.key(Key::M, Modifiers::NONE);
+    assert_eq!([e.w.audio_start, e.w.audio_end], [1, 4]);
+    e.key(Key::M, Modifiers::SHIFT);
+    assert_eq!(e.w.frame, 1);
+    e.key(Key::M, Modifiers::CTRL | Modifiers::SHIFT);
+    assert_eq!(e.w.frame, 3);
+    e.key(Key::B, Modifiers::NONE);
+    assert!(e.w.room.review.looping);
+    e.w.room.silent = true;
+    e.key(Key::L, Modifiers::NONE);
+    std::thread::sleep(Duration::from_millis(250));
+    e.draw(vec![]);
+    assert!(e.w.room.player.is_some());
+    assert!((1..4).contains(&e.w.frame));
+    e.key(Key::K, Modifiers::NONE);
+    e.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(e.w.index.markers.len(), 1);
+    e.key(Key::Y, Modifiers::CTRL);
+    assert_eq!(e.w.index.markers.len(), 2);
+    e.assert_healthy();
+    drop(e);
+    let mut e = Editor::start(&dir, vec![j.clone()]);
+    e.settle();
+    assert!(!e.w.room.review.looping);
+    assert_eq!(
+        e.w.index.markers.keys().copied().collect::<Vec<_>>(),
+        vec![1, 3]
+    );
+    assert_eq!(commands::view(&j).unwrap().status.revision, rev + 4);
+    drop(e);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_split_drag_is_visual_only_and_refreshes_on_seek() {
+    let (dir, j, mut e) = short_project("split");
+    let rev = commands::view(&j).unwrap().status.revision;
+    e.click("Color");
+    let original = e.w.texture.as_ref().unwrap().id();
+    e.click("B y N");
+    e.click("Dividir");
+    assert_eq!(e.w.room.trial.reference.as_ref().unwrap().id(), original);
+    let draft = e.w.texture.as_ref().unwrap().id();
+    assert_ne!(draft, original);
+    let pos = e.point("Original");
+    let end = e.point("Ajuste");
+    let from = egui::pos2((pos.x + end.x) * 0.5, pos.y + 30.);
+    e.drag(from, from + egui::vec2(80., 0.));
+    assert!(e.w.room.trial.fraction.unwrap() > 0.55);
+    assert_eq!(draft, e.w.texture.as_ref().unwrap().id());
+    let output = e.ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, e.size)),
+            modifiers: Modifiers::ALT,
+            events: vec![Event::PointerMoved(from)],
+            ..Default::default()
+        },
+        |ctx| {
+            e.w.update(ctx);
+        },
+    );
+    assert!(output.shapes.iter().any(
+        |c| matches!(&c.shape,egui::Shape::Text(t) if t.galley.text()=="RGB 8 bits · vista SDR")
+    ));
+    assert!(e.w.room.trial.reference_pixels.is_some());
+    e.key(Key::ArrowRight, Modifiers::NONE);
+    e.settle();
+    assert_eq!(e.w.frame, 1);
+    assert_ne!(original, e.w.room.trial.reference.as_ref().unwrap().id());
+    e.click("Ver original");
+    assert!(e.w.room.trial.reference.is_none());
+    assert!(!e.w.room.trial.split);
+    e.assert_healthy();
+    assert_eq!(commands::view(&j).unwrap().status.revision, rev);
+    drop(e);
+    std::fs::remove_dir_all(dir).unwrap();
+}

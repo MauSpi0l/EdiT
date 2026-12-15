@@ -2,6 +2,35 @@
 
 Revisión de producto del 14 de diciembre de 2026. Se partió de `43966cdf509d205a07f741e2c6159121e5de4223` en `fix/studio-product-recovery`. El destino del PR es `integration/studio-unico`. Esta evaluación corresponde a la revisión de este archivo. Las listas anteriores de 44 y 80 capacidades siguen teniendo su propia numeración.
 
+## Suite R3 · Uso diario
+
+Esta revisión continúa sobre `506a60af0b058bba871fc1fbf9a9b69ea2d26b90` del PR 138. El escritorio Rust mantiene un único documento y un único historial. Las vistas comparten el cabezal y la selección.
+
+| Tarea | Operación | Qué conserva |
+|---|---|---|
+| Ver dos tomas | En **Montaje**, selecciona una miniatura. A la izquierda aparece Origen y a la derecha Programa. **F8** cambia el modo. Si no caben, vuelve al visor con pestañas. | La tira inferior de Origen usa miniaturas de la fuente. Arrastra los extremos ámbar o pulsa **I** y **O** para delimitar el fragmento. La reproducción continua es de Programa. |
+| Trabajar sin distracciones | **F6** amplía el visor. **F7** amplía las pistas. **Esc** devuelve la distribución. En F6 puedes usar las flechas horizontales para comparar fotogramas. | El foco es temporal. Cambiar de espacio tampoco crea otra copia de la secuencia. |
+| Personalizar los paneles | Cambia la altura de las pistas, arrastra divisores y activa los paneles que uses. **Paneles → Guardar distribución** guarda los seis espacios. | Se conserva en `%LOCALAPPDATA%\BY-MAUCHRYS\studio-layout-v1.json`. **Restablecer este espacio** recupera sus valores iniciales. Guárdalos de nuevo si quieres que persistan. |
+| Señalar un corte | Pulsa **M**. En **Marcas** puedes nombrar o borrar la nota. Usa **Mayús+M** para avanzar y **Ctrl+Mayús+M** para volver. Pulsa el rombo de la regla para ir al fotograma exacto. | Cada marca de secuencia es una acción del índice con deshacer y rehacer. **M** en el encabezado de audio es el botón de silencio. |
+| Revisar en bucle | En Programa con un solo visor, marca **I** y **O**. También puedes elegir **Marcas → Usar clip**. Pulsa **B** y luego **Espacio**. **Marcas → Todo el montaje** limpia el intervalo. | El intervalo comparte los límites de audio. La salida visible es inclusiva y el motor usa un final exclusivo. El MP4 conserva toda la secuencia. En doble visor, I y O se destinan al origen. |
+| Comparar con precisión | En pausa sobre un clip, ajusta **Color** o **Transformar**. Pulsa **Dividir** y arrastra el separador. Un doble clic lo centra. Usa **Guías** para activar tercios y márgenes. | Original y ajuste usan el mismo fotograma. Dividir el visor no corta el clip. Mover el separador no vuelve a decodificar la fuente. Las guías permanecen fuera del archivo exportado. |
+| Medir la señal | **Color → Señal → Mosaico** enseña cuatro instrumentos de una sola captura. Pulsa cualquiera para verlo ampliado. Mantén **Alt** sobre la imagen para ver RGB de 8 bits de la previsualización y, si existe, del original. | Los instrumentos analizan el ajuste completo en SDR Rec.709 reconstruido, aunque solo se vea una parte. El muestreo es de la vista previa, no una medida física de la pantalla. |
+
+La prueba de referencia usa **Paisajes**. En el cuadro 164 selecciona Bosque en V1 y abre **Color**. Prueba **B y N**, compara con **Dividir** y vuelve con **Descartar**. En **Edición** marca desde 164 hasta 208. El bucle debe abarcar 45 fotogramas. Si necesitas revisar el audio, ten presente que el dispositivo puede tardar en reabrir la salida al repetir el rango. El retorno de audio sin pausas sigue pendiente de medición física.
+
+### Integración y pruebas
+
+- [Distribución y navegación](../../crates/studio-runtime/src/desktop_sequence/suite.rs), [origen](../../crates/studio-runtime/src/desktop_sequence/source.rs) y [bandeja](../../crates/studio-runtime/src/desktop_sequence/library.rs). Un clic rápido al cambiar de panel ya no cuenta como doble clic sobre otra fuente.
+- [Identidades de clips](../../crates/studio-runtime/src/cut_room.rs). Las inserciones comprueban también los identificadores de audio y grupos vinculados, incluso si un montaje por lotes creó varios clips en una sola revisión.
+- [Marcas](../../crates/studio-runtime/src/desktop_sequence/review.rs), [transporte](../../crates/studio-runtime/src/desktop_sequence/transport.rs), [comparación](../../crates/studio-runtime/src/desktop_sequence/trial.rs) e [instrumentos](../../crates/studio-runtime/src/ui/instruments.rs). El visor suelta la referencia al buscar otro cuadro o cambiar la revisión.
+- [Pruebas del escritorio](../../crates/studio-runtime/src/desktop_sequence/workflow_test.rs). Los casos de interfaz inyectan teclado, puntero y archivos en la aplicación egui. Usan FFmpeg y FFprobe en PATH. No abren el diálogo nativo de Windows ni certifican los tiempos de una GPU real.
+
+```text
+cargo test --locked -p douno-studio --features desktop,native-audio --bin douno-studio -- --include-ignored --test-threads=2
+cargo test --locked -p douno-studio --lib cut_room
+cargo check --locked -p douno-studio --features desktop,native-audio,gpu --bin douno-studio --target x86_64-pc-windows-msvc
+```
+
 ## Qué se abre al ejecutar Studio
 
 | Entrada examinada | Qué hace | Qué se reutiliza |
@@ -41,7 +70,7 @@ En el inicio puedes crear un proyecto vacío con una de las cinco tarjetas de fo
 | Reencuadrar | Selecciona el video y abre **Clip**. | Cambia escala, posición, giro, opacidad y exposición. Doble clic en la etiqueta devuelve el valor neutro. Las propiedades animadas se ajustan en **Movimiento**. Puedes buscar dentro del mismo clip sin perder este borrador. **Descartar** recupera el ajuste guardado. Aplica los cambios antes de pasar a otro clip. |
 | Graduar | **Color → Primarias** | Mueve Lift, Gamma o Gain y ajusta exposición, saturación y contraste. La pestaña Señal muestra histograma, luma, parade o vector del visor SDR. Las lecturas son relativas y muestreadas. Activa **Curvas, LUT y HDR** para controles avanzados. |
 | Comparar | **Ver original / Ver cambio**, luego **Aplicar al clip** o **Aplicar color**. | El motor valida un ajuste provisional en una copia de la revisión. Al soltar, renderiza en segundo plano y conserva como máximo una solicitud pendiente. El cambio aplicado crea una revisión. |
-| Escuchar una pista | **M** silencia. **S** aísla la pista. | Usa los controles de pista de la mezcla. Solo sirve para monitorizar. La exportación incluye el estado de silencio. Guarda el perfil de mezcla de forma independiente. |
+| Escuchar una pista | El botón **M** silencia. El botón **S** aísla la pista. | Usa los controles de pista de la mezcla. Solo sirve para monitorizar. La exportación incluye el estado de silencio. Guarda el perfil de mezcla de forma independiente. |
 
 La comparación funciona con el visor de Programa detenido sobre el clip, en modo Rápido o GPU Preview, sin solo de video ni otra previsualización de escena. La comparación presenta el ajuste de la pestaña activa. Aplica los cambios antes de pasar a otra toma. Los borradores pendientes no entran en la exportación. La actualización puede tardar mientras se validan los medios. El render del borrador usa los originales.
 
@@ -80,7 +109,7 @@ La comparación funciona con el visor de Programa detenido sobre el clip, en mod
 | 27 | Música y efectos por texto | Pendiente | Existe narración con proveedores locales. Falta síntesis musical por instrucciones. |
 | 28 | Exposición y balance | Interfaz | Ruedas, exposición, saturación y contraste en el inspector. Se comprobó el cambio de saturación A/B. Pendiente evaluar balance de blancos y monitor físico. |
 | 29 | Curvas y ruedas | Interfaz | grade_controls y wheels conectados al programa de color. La profundidad de la ruta depende del modo. |
-| 30 | Scopes | Interfaz | Histograma, forma de onda y vectorscopio en instrumentos. El análisis de la previsualización SDR no certifica HDR. |
+| 30 | Scopes | Interfaz | Histograma, forma de onda, parade RGB y vectorscopio simultáneos en Mosaico. El análisis de la previsualización SDR no certifica HDR. |
 | 31 | Estilos de color | Parcial | Programas de gradación y LUT. Falta un catálogo de estilos con comparación inmediata. |
 | 32 | Gradación global | Parcial | Programa de escena CE2. Falta una pista de ajustes delimitada por intervalos. |
 | 33 | Plantillas de títulos | Parcial | Plantillas internas y tipografía cinética. No se acreditó importación de MOGRT. |

@@ -79,7 +79,10 @@ pub struct Scopes {
 }
 
 impl Scopes {
-    pub fn begin_grading(&mut self){self.auto=true;}
+    pub fn begin_grading(&mut self){
+        if !self.auto && self.completed==0 { self.mode=4; }
+        self.auto=true;
+    }
     fn poll(&mut self,ctx:&egui::Context) {
         match self.job.as_ref().map(|rx|rx.try_recv()) {
             Some(Ok(r))=>{
@@ -100,9 +103,14 @@ impl Scopes {
         ui.small("Visor SDR · Rec.709 reconstruido · Escala relativa");
         let stamp=shown.map(|frame|Stamp{epoch,frame});
         let can=ready&&shown==Some(current)&&self.job.is_none()&&!rgb.is_empty();
-        ui.checkbox(&mut self.auto,"Actualizar al cambiar de cuadro");
+        let manual=ui.horizontal_wrapped(|ui|{
+            ui.checkbox(&mut self.auto,"Auto").on_hover_text("Actualizar al cambiar de cuadro");
+            let click=crate::desktop_components::action(ui,can,"Medir ahora",true).clicked();
+            ui.selectable_value(&mut self.mode,4,"Mosaico");
+            click
+        }).inner;
         let total=self.last_cost.saturating_add(Duration::from_micros(self.copy_us.min(u64::MAX as u128)as u64)).saturating_add(Duration::from_micros(self.upload_us.min(u64::MAX as u128)as u64));let interval=adaptive_interval(total);
-        let manual=crate::desktop_components::action(ui,can,"Medir ahora",true).clicked();
+
         let changed=stamp.is_some()&&stamp!=self.last_requested;
         let due=self.last_start.is_none_or(|t|t.elapsed()>=interval);
         if manual||(self.auto&&can&&changed&&due){
@@ -120,16 +128,20 @@ impl Scopes {
             }else{self.error=Some("Imagen del visor no disponible");}
         }
         if self.auto&&can&&changed&&!due{if let Some(t)=self.last_start{ui.ctx().request_repaint_after(interval.saturating_sub(t.elapsed()));}}
-        if self.auto{ui.small(format!("Intervalo mínimo {} ms · sin cola de cuadros",interval.as_millis()));}
-        if self.completed!=0{ui.collapsing("Rendimiento",|ui|{ui.small(format!("Muestra {} B · copia {} µs",self.copy_bytes,self.copy_us));ui.small(format!("Análisis worker {} µs",self.last_cost.as_micros()));ui.small(format!("Texturas {} B · preparación/envío egui {} µs",self.texture_bytes,self.upload_us));ui.small(format!("{} resultados consumidos · sin medición de memoria total, upload GPU físico ni FPS",self.completed));});}
+        if self.completed!=0{ui.collapsing("Rendimiento",|ui|{ui.small(format!("Intervalo mínimo {} ms · sin cola de cuadros",interval.as_millis()));ui.small(format!("Muestra {} B · copia {} µs",self.copy_bytes,self.copy_us));ui.small(format!("Análisis worker {} µs",self.last_cost.as_micros()));ui.small(format!("Texturas {} B · preparación/envío egui {} µs",self.texture_bytes,self.upload_us));ui.small(format!("{} resultados consumidos · sin medición de memoria total, upload GPU físico ni FPS",self.completed));});}
         if self.job.is_some(){ui.small("Calculando captura…");}
         if let Some(error)=self.error {ui.label(error);}
         ui.horizontal_wrapped(|ui|{
+            ui.spacing_mut().item_spacing.x=2.;
             for (i,name) in ["Histograma","Luma","Parade RGB","Vector YUV"].iter().enumerate(){ui.selectable_value(&mut self.mode,i,*name);}
         });
         if let (Some(t),Some(s))=(&self.textures,self.stamp){
             let fresh=ready&&stamp==Some(s)&&shown==Some(current);
             ui.label(format!("Cuadro {} · {} muestras{}",s.frame,self.samples,if fresh{""}else{" · captura anterior"}));
+            if self.mode==4{
+                if let Some(i)=scope_mosaic(ui,t){self.mode=i;}
+                return;
+            }
             let tex=&t[self.mode];
             let width=ui.available_width().clamp(16.,440.);
             let h=if self.mode==3{width.min(180.)}else{100.};
@@ -140,6 +152,45 @@ impl Scopes {
             if self.mode!=3{ui.small(if self.mode==0{"R / G / B · bins 0–255"}else{"Nivel normalizado 0–100 · posición horizontal"});}
         }else{ui.small("Sin captura de scopes. Analiza un cuadro preparado.");}
     }
+}
+
+/// The four views come from the same sample, stamp and background job.
+fn scope_mosaic(ui:&mut Ui,textures:&[egui::TextureHandle;4])->Option<usize>{
+    use crate::desktop_ui::tokens as ink;
+    let mut selected=None;
+    let w=((ui.available_width()-6.)*0.5).clamp(36.,255.);
+    let h=(w*0.65).clamp(64.,145.);
+    for row in 0..2 {
+        ui.horizontal(|ui|{
+            ui.spacing_mut().item_spacing.x=6.;
+            for i in row*2..row*2+2 {
+                let (rect,r)=ui.allocate_exact_size(egui::vec2(w,h+20.),egui::Sense::click());
+                let p=ui.painter();
+                p.rect_filled(rect,5.,ink::CANVAS);
+                let area=egui::Rect::from_min_max(rect.min+egui::vec2(5.,20.),rect.max-egui::vec2(5.,5.));
+                let size=if i==3{egui::Vec2::splat(area.height().min(area.width()))}else{area.size()};
+                let plot=egui::Rect::from_center_size(area.center(),size);
+                p.image(textures[i].id(),plot,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
+                if i!=3{
+                    for l in [0.25,0.5,0.75]{
+                        p.hline(plot.x_range(),plot.top()+plot.height()*l,egui::Stroke::new(1.,Color32::from_rgba_premultiplied(23,29,37,65)));
+                    }
+                }
+                if i==3{
+                    let guide=egui::Stroke::new(1.,Color32::from_rgba_premultiplied(38,45,54,88));
+                    for f in [0.25,0.48]{p.circle_stroke(plot.center(),plot.height()*f,guide);}
+                    p.vline(plot.center().x,plot.y_range(),guide);
+                    p.hline(plot.x_range(),plot.center().y,guide);
+                }
+                let name=["Histograma RGB","Luma","Parade RGB","Vector YUV"][i];
+                let color=if r.hovered(){ink::ACCENT}else{ink::MUTED};
+                p.text(rect.min+egui::vec2(6.,9.),egui::Align2::LEFT_CENTER,name,egui::FontId::proportional(11.),color);
+                p.rect_stroke(rect,4.,egui::Stroke::new(1.,if r.hovered(){ink::ACCENT_BORDER}else{ink::BORDER}),egui::StrokeKind::Inside);
+                if r.on_hover_text("Ampliar este instrumento").clicked(){selected=Some(i);}
+            }
+        });
+    }
+    selected
 }
 
 fn adaptive_interval(cost:Duration)->Duration{cost.saturating_mul(8).clamp(Duration::from_millis(125),Duration::from_secs(2))}

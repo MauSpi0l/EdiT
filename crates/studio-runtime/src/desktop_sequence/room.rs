@@ -16,6 +16,8 @@ pub(super) enum Page {
 #[derive(Default)]
 pub(super) struct Room {
     pub bin: library::Library,
+    pub suite: suite::Suite,
+    pub review: review::Review,
     pub trial: super::trial::Trial,
     pub marquee: timeline::Marquee,
     pub page: Page,
@@ -84,6 +86,8 @@ impl Workspace {
         if files.is_empty() {
             return;
         }
+        self.room.suite.focus = suite::Focus::Desk;
+        self.room.suite.page(self.room.page).library = true;
         if files.len() == 1 && !supported_media_path(&files[0]) {
             let path = files[0].clone();
             if path
@@ -122,6 +126,7 @@ impl Workspace {
         self.room.pane = 0;
         if self.room.page == Page::Delivery {
             self.workspace(Page::Edit);
+            self.room.suite.page(Page::Edit).library = true;
         }
         self.panel.desk.ingest = true;
         if self.view.is_none() {
@@ -169,6 +174,10 @@ impl Workspace {
         if p == Page::Color && self.room.page != Page::Color {
             self.scopes.begin_grading();
         }
+        self.room.suite.focus = suite::Focus::Desk;
+        if p == Page::Delivery {
+            self.room.suite.page(p).library = true;
+        }
         self.room.page = p;
         self.room.source.active = false;
         self.room.pane = if p == Page::Color { 3 } else { 0 };
@@ -199,19 +208,7 @@ impl Workspace {
         }
     }
     pub(super) fn menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(
-            RichText::new("EdiT")
-                .strong()
-                .size(21.)
-                .color(crate::desktop_ui::accent()),
-        );
-        if ctx.screen_rect().width() > 1080. {
-            ui.label(
-                RichText::new("BY MAUCHRYS")
-                    .size(10.)
-                    .color(crate::desktop_ui::tokens::MUTED),
-            );
-        }
+        suite::brand(ui);
         ui.separator();
         ui.menu_button("Nuevo", |ui| {
             for (name, key) in [
@@ -242,7 +239,7 @@ impl Workspace {
         }
         ui.separator();
         ui.add_space(
-            (ctx.screen_rect().width() * 0.5 - ui.next_widget_position().x - 168.).max(0.),
+            (ctx.screen_rect().width() * 0.5 - ui.next_widget_position().x - 224.).max(0.),
         );
         for (page, title) in [
             (Page::Assembly, "Montaje"),
@@ -251,7 +248,7 @@ impl Workspace {
             (Page::Audio, "Audio"),
             (Page::Graphics, "Gráficos"),
         ] {
-            if ui.selectable_label(self.room.page == page, title).clicked() {
+            if suite::tab(ui, page, title, self.room.page == page).clicked() {
                 self.workspace(page);
             }
         }

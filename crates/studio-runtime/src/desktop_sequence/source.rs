@@ -100,6 +100,86 @@ impl SourceMonitor {
             ctx.request_repaint();
         });
     }
+    fn strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        bin: &mut library::Library,
+        a: &Asset,
+        r: Rect,
+        count: u64,
+    ) {
+        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
+        p.rect_filled(r, 3., crate::desktop_ui::tokens::FIELD);
+        if let Some(data) = bin.cache.get(ui.ctx(), a) {
+            data.paint(&p, r, a.kind == Kind::Audio, 0., 1., true);
+        }
+        let at = |n: u64| r.left() + r.width() * n as f32 / count as f32;
+        let to_frame = |x: f32| {
+            ((x - r.left()) / r.width() * count as f32)
+                .round()
+                .clamp(0., count as f32) as u64
+        };
+        let bar = ui.interact(
+            r,
+            ui.id().with("source-band"),
+            egui::Sense::click_and_drag(),
+        );
+        if bar.clicked() || bar.dragged() {
+            if let Some(pos) = bar.interact_pointer_pos() {
+                self.frame = to_frame(pos.x).min(count - 1);
+            }
+        }
+        let old = [bin.input, bin.output];
+        for (i, frame) in old.into_iter().enumerate() {
+            let x = at(frame);
+            let dx = if old[1] - old[0] < 3 {
+                if i == 0 {
+                    -4.
+                } else {
+                    4.
+                }
+            } else {
+                0.
+            };
+            let hit = Rect::from_center_size(
+                egui::pos2(x + dx, r.center().y),
+                Vec2::new(15., r.height()),
+            )
+            .intersect(r);
+            let handle = ui
+                .interact(hit, ui.id().with(("source-mark", i)), egui::Sense::drag())
+                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            if handle.dragged() {
+                if let Some(pos) = handle.interact_pointer_pos() {
+                    self.frame =
+                        drag_limit(i, to_frame(pos.x), &mut bin.input, &mut bin.output, count);
+                }
+            }
+        }
+        let left = at(bin.input);
+        let right = at(bin.output);
+        let dark = Color32::from_black_alpha(172);
+        p.rect_filled(
+            Rect::from_min_max(r.min, egui::pos2(left, r.bottom())),
+            0.,
+            dark,
+        );
+        p.rect_filled(
+            Rect::from_min_max(egui::pos2(right, r.top()), r.max),
+            0.,
+            dark,
+        );
+        let range = Rect::from_min_max(egui::pos2(left, r.top()), egui::pos2(right, r.bottom()));
+        let color = crate::desktop_ui::accent();
+        p.rect_stroke(range, 2., Stroke::new(1.5, color), egui::StrokeKind::Inside);
+        for x in [left + 2., right - 2.] {
+            p.vline(x, r.y_range(), Stroke::new(4., color));
+        }
+        p.vline(at(self.frame), r.y_range(), Stroke::new(2., Color32::WHITE));
+        bar.on_hover_text(
+            "Busca en la tira o arrastra los extremos ámbar para delimitar el origen.",
+        );
+    }
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -115,6 +195,19 @@ impl SourceMonitor {
         let rate = fps.num as f64 / fps.den as f64;
         let count = a.count(v);
         self.frame = self.frame.min(count - 1);
+        let rect = if rect.height() >= 165. && rect.width() >= 240. && !busy {
+            let h = if rect.height() >= 345. { 38. } else { 26. };
+            let band = Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - h), rect.max);
+            self.strip(ui, bin, &a, band, count);
+            let margin = (rect.height() - rect.width() * 9. / 16.) * 0.5;
+            if margin >= h + 4. && a.kind != Kind::Audio {
+                rect
+            } else {
+                Rect::from_min_max(rect.min, egui::pos2(rect.right(), band.top() - 4.))
+            }
+        } else {
+            rect
+        };
         if a.kind == Kind::Audio {
             if let Some(data) = bin.cache.get(ui.ctx(), &a) {
                 data.paint(ui.painter(), rect, true, 0., 1., false);
@@ -179,6 +272,27 @@ impl SourceMonitor {
             })
         });
     }
+}
+
+fn drag_limit(edge: usize, n: u64, start: &mut u64, end: &mut u64, total: u64) -> u64 {
+    if edge == 0 {
+        *start = n.min(*end - 1);
+        *start
+    } else {
+        *end = n.clamp(*start + 1, total);
+        *end - 1
+    }
+}
+#[test]
+fn source_drag_limits_preserve_nonempty_exclusive_range() {
+    let (mut a, mut b) = (0, 20);
+    assert_eq!(drag_limit(0, 26, &mut a, &mut b, 30), 19);
+    assert_eq!(drag_limit(1, 0, &mut a, &mut b, 30), 19);
+    assert_eq!(drag_limit(1, 32, &mut a, &mut b, 30), 29);
+    assert_eq!((a, b), (19, 30));
+    assert_eq!(drag_limit(0, 7, &mut a, &mut b, 30), 7);
+    assert_eq!(drag_limit(1, 16, &mut a, &mut b, 30), 15);
+    assert_eq!((a, b), (7, 16));
 }
 
 fn frame(a: &Asset, seconds: f64, r: &Runner) -> Result<Vec<u8>> {

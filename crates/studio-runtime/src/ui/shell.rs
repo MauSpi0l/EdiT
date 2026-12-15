@@ -31,6 +31,17 @@ pub fn right_panel(ctx: &egui::Context) -> egui::SidePanel {
     panel.width_range(180.0..=w.right_max).default_width(w.right)
 }
 
+/// Use task-specific IDs so egui keeps each resize gesture in its own space.
+pub fn task_panel(id: egui::Id, screen: f32, fraction: f32, left: bool) -> egui::SidePanel {
+    let w = widths(screen);
+    let (panel, range) = if left {
+        (egui::SidePanel::left(id.with("library")), 160.0..=w.left_max)
+    } else {
+        (egui::SidePanel::right(id.with("inspector")), 180.0..=w.right_max)
+    };
+    panel.default_width(screen * fraction).width_range(range).resizable(true)
+}
+
 fn monitor_height_for(available: f32, restyle: bool) -> f32 {
     if !restyle { return (available * 0.42).clamp(100.0, 300.0); }
     // Keep room for the existing editing toolbar and timeline; no change to frame math.

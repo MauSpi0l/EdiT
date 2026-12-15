@@ -20,6 +20,7 @@ pub struct Index {
     filter: String,
     draft: Option<(String, Label)>,
     marker: String,
+    pub markers: std::collections::BTreeMap<u64, String>,
     drag: Option<String>,
     group: bool,
 }
@@ -70,18 +71,18 @@ impl Index {
                 });
             }
         }
-        for (frame, label) in studio::roles::markers(d)? {
-            if frame < d.sequence.frames as u64 {
+        self.markers=studio::roles::markers(d)?;
+        self.markers.retain(|frame,_| *frame < d.sequence.frames as u64);
+        for (&frame, label) in &self.markers {
                 self.rows.push(Row {
                     frame,
                     kind: 4,
                     id: String::new(),
                     track: String::new(),
                     search: label.to_lowercase(),
-                    label,
+                    label:label.clone(),
                     role: String::new(),
                 });
-            }
         }
         self.hash = v.status.document_sha256.clone();
         self.filter_rows();

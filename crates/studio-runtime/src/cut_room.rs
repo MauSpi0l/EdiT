@@ -119,6 +119,33 @@ fn linked_lane(v: &View, at: i64, end: i64) -> Result<String> {
         .ok_or_else(|| "Añade una pista de audio libre para conservar el sonido del video.".into())
 }
 
+// A journal event can insert multiple items. Its revision alone is not a
+// unique clip ID, particularly after importing or opening a batch edit.
+fn placement_id<'a>(
+    revision: u64,
+    items: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+) -> String {
+    let mut used = std::collections::HashSet::new();
+    for (id, group) in items {
+        used.insert(id.strip_prefix("a:").unwrap_or(id));
+        if let Some(id) = group.and_then(|g| g.strip_prefix("insert:")) {
+            used.insert(id);
+        }
+    }
+    let base = format!("clip-{revision}");
+    if !used.contains(base.as_str()) {
+        return base;
+    }
+    let mut suffix = 1;
+    loop {
+        let id = format!("{base}-{suffix}");
+        if !used.contains(id.as_str()) {
+            return id;
+        }
+        suffix += 1;
+    }
+}
+
 /// Source in and duration are in sequence frames. Reuse the sample clock and collision validator.
 pub fn placement(
     v: &View,
@@ -151,7 +178,13 @@ pub fn placement(
     };
     let range = editorial_tools::resolve(c, available, at, marks)?;
     let audio = media_ingestion::is_audio(d, asset)?;
-    let id = format!("clip-{}", v.status.revision);
+    let id = placement_id(
+        v.status.revision,
+        seq.tracks
+            .iter()
+            .flat_map(|t| &t.items)
+            .map(|i| (i.id.as_str(), i.linked_group.as_deref())),
+    );
     let action = if audio {
         let frames = range.timeline_out - at;
         editorial_tools::validated(
@@ -230,4 +263,15 @@ fn authoring_keeps_empty_delivery_invalid() {
         assert!(d.check_edit().is_err());
         assert!(crate::migration::journal_origin(&d, Path::new(".")).is_err());
     }
+}
+
+#[test]
+fn batch_placement_avoids_visual_audio_and_group_collisions() {
+    let used = [
+        ("clip-2", None),
+        ("a:clip-2-1", None),
+        ("other", Some("insert:clip-2-2")),
+    ];
+    assert_eq!(placement_id(2, used.into_iter()), "clip-2-3");
+    assert_eq!(placement_id(3, used.into_iter()), "clip-3");
 }
