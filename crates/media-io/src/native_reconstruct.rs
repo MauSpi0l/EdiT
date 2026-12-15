@@ -231,3 +231,33 @@ impl<T> References<T>{
  let mut c=[0;16];c[0]=128;assert_eq!(hevc_inverse4x4(c,8).unwrap(),[1;16]);assert_eq!(hevc_inverse4x4(c,10).unwrap(),[4;16]);
  let mut r=References::new(2,8).unwrap();r.insert(0,4,7).unwrap();r.insert(2,4,9).unwrap();assert!(r.insert(3,1,1).is_err());r.retain(&[2]);assert_eq!(r.bytes(),4);assert_eq!(r.get(2),Some(&9));
 }
+
+/// CAVLC trailing-one signs and adaptive level suffix decoding, in reverse
+/// scan order. Caller supplies TotalCoeff/TrailingOnes from coeff_token.
+/// coeff_token, total_zeros and run_before VLC tables remain separate.
+pub fn cavlc_levels(bits:&mut Bits<'_>,total:u8,trailing:u8)->Result<Vec<i32>>{
+ if total>16||trailing>3||trailing>total{return Err("Invalid CAVLC coefficient counts".into());}
+ let mut levels=Vec::with_capacity(total as usize);
+ for _ in 0..trailing{levels.push(if bits.read(1)?==0{1}else{-1});}
+ let mut suffix=if total>10&&trailing<3{1u8}else{0};
+ for i in trailing..total{
+  let mut prefix=0u8;
+  while bits.read(1)?==0{prefix+=1;if prefix>28{return Err("CAVLC level prefix budget".into());}}
+  let size=if prefix==14&&suffix==0{4}else if prefix>=15{prefix-3}else{suffix};
+  let mut code=(i64::from(prefix.min(15))<<suffix)+i64::from(bits.read(size)?);
+  if prefix>=15&&suffix==0{code+=15;}
+  if prefix>=16{code+=(1i64<<(prefix-3))-4096;}
+  if i==trailing&&trailing<3{code+=2;}
+  let level=if code%2==0{(code+2)/2}else{-(code+1)/2};
+  levels.push(i32::try_from(level)?);
+  if suffix==0{suffix=1;}
+  if suffix<6&&level.abs()>(3i64<<(suffix-1)){suffix+=1;}
+ }
+ Ok(levels)
+}
+#[test]fn cavlc_level_vectors(){
+ assert_eq!(cavlc_levels(&mut Bits::new(&[0b0100_0000]),2,2).unwrap(),vec![1,-1]);
+ assert_eq!(cavlc_levels(&mut Bits::new(&[0x80]),1,0).unwrap(),vec![2]);
+ assert_eq!(cavlc_levels(&mut Bits::new(&[0x40]),1,0).unwrap(),vec![-2]);
+ assert!(cavlc_levels(&mut Bits::new(&[]),17,0).is_err());
+}
