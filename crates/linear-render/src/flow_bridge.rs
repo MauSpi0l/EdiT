@@ -72,6 +72,27 @@ impl MotionGrid {
         self.key = Some(key);
         Ok(())
     }
+    /// Interpolate a verified adjacent source pair. Low-confidence motion uses
+    /// nearest-frame fallback rather than ghosting across a potential scene cut.
+    pub fn interpolate(&mut self,key:(u64,u64,u64),a:&[Pixel],b:&[Pixel],
+        w:usize,h:usize,fraction:f32,out:&mut [Pixel],cancel:&dyn Fn()->bool)->Result<bool>{
+        let n=w.checked_mul(h).ok_or("Picture size overflow")?;
+        if w==0||h==0||n>16_777_216||a.len()!=n||b.len()!=n||out.len()!=n
+            ||!fraction.is_finite()||!(0.0..=1.0).contains(&fraction){
+            return Err("Invalid interpolation input".into());
+        }
+        if cancel(){return Err("Interpolation cancelled".into());}
+        out.copy_from_slice(if fraction<0.5{a}else{b});
+        if fraction==0.||fraction==1.{return Ok(false);}
+        if self.key!=Some(key){self.estimate(key,a,b,w,h,cancel)?;}
+        if self.v.is_empty(){return Ok(false);}
+        for (i,p) in out.iter_mut().enumerate(){
+            if i%w==0&&cancel(){return Err("Interpolation cancelled".into());}
+            *p=a[i].mix(b[i],fraction);
+        }
+        self.warp(a,b,w,h,fraction,out,cancel)?;
+        Ok(true)
+    }
     pub(super) fn advect(
         &self,
         a: &[Pixel],
@@ -174,4 +195,16 @@ fn resolve_and_reject() {
     b.fill(Pixel::default());
     m.estimate((1, 3, 4), &a, &b, w, h, &|| false).unwrap();
     assert!(m.v.is_empty());
+}
+
+#[test]
+fn interpolation_contract(){
+    let mut m=MotionGrid::default();
+    let a=vec![Pixel::from_straight([0.2;3],1.);64*64];
+    let b=vec![Pixel::from_straight([0.8;3],1.);64*64];
+    let mut out=a.clone();
+    assert!(!m.interpolate((1,2,3),&a,&b,64,64,1.,&mut out,&||false).unwrap());
+    assert_eq!(out[0].rgb,b[0].rgb);
+    assert!(m.interpolate((1,2,3),&a,&b,64,64,f32::NAN,&mut out,&||false).is_err());
+    assert!(m.interpolate((1,2,3),&a,&b,64,64,0.5,&mut out,&||true).is_err());
 }
