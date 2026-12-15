@@ -246,7 +246,7 @@ pub fn review(j:&Path,cache:&Path,start:u64,end:u64,mix:&crate::sequence_audio::
         let available=asset.available_samples.ok_or("Unverified shot duration")?;
         if s.source_end_sample>u64::try_from(available)?{return Err(err("Shot exceeds verified media duration"));}
         if s.allow_visual_retime&&asset.audio{return Err(err("Audio-bearing assets cannot be retimed in this candidate"));}
-        if crate::media_ingestion::is_audio(&v.document,&s.asset_id){return Err(err("Audio-only media is not a visual shot"));}
+        if crate::media_ingestion::is_audio(&v.document,&s.asset_id)?{return Err(err("Audio-only media is not a visual shot"));}
     }
     let mut protection=req.protected.clone();
     for track in &v.document.sequence.tracks {
@@ -330,6 +330,17 @@ mod tests{
         assert!(m.iter().filter(|x|protected(x.start,x.end,&req.protected)).all(|x|x.shot_index.is_none()));
         assert!(m.iter().filter_map(|x|x.source_end_sample).all(|x|x<=96000));
         assert!(m.windows(2).all(|w|w[0].end==w[1].start));
+    }
+    #[test]fn stereo_texture_detects_frequency_and_energy(){
+        let c=Clock::new(Rational{num:30,den:1}).unwrap();
+        let pcm:Vec<_>=(0..48000).map(|i|{let x=(std::f64::consts::TAU*220.*i as f64/48000.).sin() as f32*0.5;[x,-x]}).collect();
+        let t=textures(&pcm,c,0,30,&Runner::default()).unwrap();
+        assert_eq!(t.len(),1);assert!(t[0].energy>0.);assert!(t[0].bands[1]>0.8);
+    }
+    #[test]fn distinct_accents_support_four_beat_group(){
+        let hits:Vec<_>=(1..=24).map(|i|(i*15,if (i-1)%4==0{20.}else{5.})).collect();
+        let a=adaptive::analyze(&hits,Rational{num:30,den:1},0,380,&[],Options::default(),&Runner::default()).unwrap();
+        let m=meter(&a.events).unwrap();assert_eq!(m.beats,4);assert_eq!(m.phase,0);
     }
     #[test]fn equal_accents_abstain_from_meter(){
         let hits:Vec<_>=(1..20).map(|i|(i*15,5.)).collect();
