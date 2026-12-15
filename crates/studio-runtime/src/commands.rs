@@ -27,6 +27,7 @@ pub enum Edit {
     Splice { plan: Splice },
     SetSequenceRate { num:u32, den:u32, #[serde(default)] floor_boundaries:bool },
     RegisterMedia { media: super::media_ingestion::Record },
+    ReplaceWithDerivative { id:String, media:super::media_ingestion::Record },
     InsertAudio { id:String, asset:String, track:String, start_frame:i64, frames:i64, source_start:i64 },
     RemoveAudio { id:String },
     AddVideoTrack { id: String },
@@ -146,7 +147,7 @@ fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
 pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::Document> {
     if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
     if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetTrackLocked{..}|Edit::SetRotoMask{..}|Edit::SetRasterMask{..}|Edit::SetContourMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
-    if ops.len()!=1 && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..}|Edit::RippleRange{..}|Edit::CompactTrack{..}|Edit::MoveVideoPolicy{..}|Edit::ActivateSequence{..}|Edit::DuplicateSequence{..}|Edit::PermuteVideo{..}|Edit::StackVideo{..}|Edit::CameraCuts{..}|Edit::ChangeCamera{..}|Edit::SetPrimaryStoryline{..}|Edit::SetConnection{..}|Edit::PositionVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
+    if ops.len()!=1 && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..}|Edit::ReplaceWithDerivative{..}|Edit::RippleRange{..}|Edit::CompactTrack{..}|Edit::MoveVideoPolicy{..}|Edit::ActivateSequence{..}|Edit::DuplicateSequence{..}|Edit::PermuteVideo{..}|Edit::StackVideo{..}|Edit::CameraCuts{..}|Edit::ChangeCamera{..}|Edit::SetPrimaryStoryline{..}|Edit::SetConnection{..}|Edit::PositionVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.check_edit()?;
     let mut d = document.clone();
     for op in ops {mutate(&mut d,op)?;}
@@ -216,6 +217,15 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::SetConnection{child,parent,offset}=>super::organization::set_connection(d,child,parent.as_deref(),*offset)?,
             Edit::MoveVideoPolicy{id,track,start_frame,policy,sync,prefix}=>ranges::move_policy(d,id,track,*start_frame,*policy,sync,prefix)?,
             Edit::RegisterMedia{media}=>super::media_ingestion::register(d,media)?,
+            Edit::ReplaceWithDerivative{id,media}=>{
+                if media.kind!=super::media_ingestion::Kind::Video{return Err(err("Expected video derivative"))}
+                if !d.sequence.assets.contains_key(&media.media_sha256){
+                    super::media_ingestion::register(d,media)?;
+                }else if super::media_ingestion::list(d)?.get(&media.media_sha256)!=Some(media){
+                    return Err(err("Derivative identity conflicts with existing media"));
+                }
+                mutate(d,&Edit::ReplaceVideo{id:id.clone(),asset:media.media_sha256.clone(),source_start:0})?;
+            },
             Edit::InsertAudio{id,asset,track,start_frame,frames,source_start}=>super::media_ingestion::insert_audio(d,id,asset,track,*start_frame,*frames,*source_start)?,
             Edit::RemoveAudio{id}=>super::media_ingestion::remove_audio(d,id)?,
             Edit::SetProjectivePlacement{id,..}=>{
