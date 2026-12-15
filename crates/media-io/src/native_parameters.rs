@@ -5,7 +5,7 @@ use douno_core::Result;
 #[derive(Debug,PartialEq,Eq)]pub struct Sequence{
  pub id:u32,pub vps:Option<u8>,pub profile:u8,pub level:u8,pub chroma:u32,
  pub luma_bits:u32,pub chroma_bits:u32,pub coded_width:u32,pub coded_height:u32,
- pub width:u32,pub height:u32,pub progressive_only:Option<bool>,
+ pub width:u32,pub height:u32,pub progressive_only:Option<bool>,pub vui:Option<Vui>,
 }
 fn bound(n:u32,max:u32)->Result<u32>{if n>max{return Err("Parameter outside supported domain".into());}Ok(n)}
 fn crop(w:u32,h:u32,sub_x:u32,sub_y:u32,b:&mut Bits<'_>)->Result<(u32,u32)>{
@@ -40,7 +40,8 @@ pub fn avc_sequence(nal:&[u8])->Result<Sequence>{
  let cat=if separate{0}else{chroma};
  let (sx,sy)=match cat{1=>(2,2),2=>(2,1),_=>(1,1)};
  let(width,height)=crop(w,h,sx,sy*factor,&mut b)?;
- Ok(Sequence{id,vps:None,profile,level,chroma,luma_bits,chroma_bits,coded_width:w,coded_height:h,width,height,progressive_only:Some(frame_only)})
+ let vui=if b.read(1)?!=0{Some(avc_vui(&mut b)?)}else{None};
+ Ok(Sequence{id,vps:None,profile,level,chroma,luma_bits,chroma_bits,coded_width:w,coded_height:h,width,height,progressive_only:Some(frame_only),vui})
 }
 fn skip(b:&mut Bits<'_>,mut n:u32)->Result<()>{while n>0{let k=n.min(32);b.read(k as u8)?;n-=k;}Ok(())}
 fn ptl(b:&mut Bits<'_>,sub:u32)->Result<(u8,u8)>{
@@ -61,7 +62,7 @@ pub fn hevc_sequence(nal:&[u8])->Result<Sequence>{
  let(sx,sy)=if separate{(1,1)}else{match chroma{1=>(2,2),2=>(2,1),_=>(1,1)}};
  let(width,height)=crop(w,h,sx,sy,&mut b)?;
  let luma_bits=8+bound(b.ue()?,8)?;let chroma_bits=8+bound(b.ue()?,8)?;
- Ok(Sequence{id,vps:Some(vps),profile,level,chroma,luma_bits,chroma_bits,coded_width:w,coded_height:h,width,height,progressive_only:None})
+ Ok(Sequence{id,vps:Some(vps),profile,level,chroma,luma_bits,chroma_bits,coded_width:w,coded_height:h,width,height,progressive_only:None,vui:None})
 }
 #[derive(Debug,PartialEq,Eq)]pub struct Picture{pub id:u32,pub sps:u32,pub cabac:bool}
 pub fn picture(codec:Codec,nal:&[u8])->Result<Picture>{
@@ -112,4 +113,62 @@ pub fn hdr_sei(codec:Codec,nal:&[u8])->Result<HdrSei>{
 #[test]fn aac_and_hdr_prefix(){
  assert_eq!(aac_config(&[0x12,0x10]).unwrap(),AacConfig{object_type:2,rate:44100,channel_config:2});
  assert_eq!(hdr_sei(Codec::Hevc,&[78,1,144,4,1,2,3,4,0x80]).unwrap().light,Some([1,2,3,4]));
+}
+
+/// AVC VUI fields preceding HRD. HRD and bitstream restrictions are not yet parsed.
+#[derive(Debug,PartialEq,Eq)]pub struct Vui{
+ pub aspect_ratio:Option<(u16,u16)>,pub full_range:Option<bool>,
+ pub color:Option<(u8,u8,u8)>,pub chroma_location:Option<(u32,u32)>,
+ pub timing:Option<(u32,u32,bool)>
+}
+fn avc_vui(b:&mut Bits<'_>)->Result<Vui>{
+ let aspect_ratio=if b.read(1)?!=0{
+  let id=b.read(8)?;
+  let a=match id{0=>None,255=>{let x=b.read(16)? as u16;let y=b.read(16)? as u16;if x==0||y==0{return Err("Invalid extended SAR".into());}Some((x,y))},
+  1..=16=>Some([(1,1),(12,11),(10,11),(16,11),(40,33),(24,11),(20,11),(32,11),(80,33),(18,11),(15,11),(64,33),(160,99),(4,3),(3,2),(2,1)][id as usize-1]),
+  _=>return Err("Reserved SAR".into())};a
+ }else{None};
+ if b.read(1)?!=0{b.read(1)?;}
+ let(mut full_range,mut color)=(None,None);
+ if b.read(1)?!=0{b.read(3)?;full_range=Some(b.read(1)?!=0);if b.read(1)?!=0{color=Some((b.read(8)? as u8,b.read(8)? as u8,b.read(8)? as u8));}}
+ let chroma_location=if b.read(1)?!=0{Some((bound(b.ue()?,5)?,bound(b.ue()?,5)?))}else{None};
+ let timing=if b.read(1)?!=0{let n=b.read(32)?;let t=b.read(32)?;let fixed=b.read(1)?!=0;if n==0||t==0{return Err("Invalid VUI timing".into());}Some((n,t,fixed))}else{None};
+ Ok(Vui{aspect_ratio,full_range,color,chroma_location,timing})
+}
+#[derive(Debug)]pub struct ParameterBank{pub sequences:Vec<Sequence>,pub pictures:Vec<Picture>,pub vps:Vec<(u8,u32)>}
+impl ParameterBank{
+ pub fn from_config(codec:Codec,config:&native_nal::Config<'_>)->Result<Self>{
+  let mut bank=Self{sequences:Vec::new(),pictures:Vec::new(),vps:Vec::new()};
+  for n in &config.sets{
+   match (codec,n.kind){
+    (Codec::Avc,7)|(Codec::Hevc,33)=>{let s=if codec==Codec::Avc{avc_sequence(n.bytes)?}else{hevc_sequence(n.bytes)?};if bank.sequences.iter().any(|x|x.id==s.id){return Err("Duplicate SPS identity".into());}bank.sequences.push(s);}
+    (Codec::Avc,8)|(Codec::Hevc,34)=>{let p=picture(codec,n.bytes)?;if bank.pictures.iter().any(|x|x.id==p.id){return Err("Duplicate PPS identity".into());}bank.pictures.push(p);}
+    (Codec::Hevc,32)=>{let v=hevc_vps_identity(n.bytes)?;if bank.vps.iter().any(|x|x.0==v.0){return Err("Duplicate VPS identity".into());}bank.vps.push(v);}
+    _=>{}
+   }
+  }
+  if bank.pictures.is_empty()||bank.sequences.is_empty(){return Err("Missing parameter sets".into());}
+  for s in &bank.sequences{if let Some(v)=s.vps{if !bank.vps.iter().any(|x|x.0==v){return Err("Unresolved VPS".into());}}}
+  for p in &bank.pictures{if !bank.sequences.iter().any(|s|s.id==p.sps){return Err("Unresolved SPS".into());}}
+  Ok(bank)
+ }
+ pub fn resolve(&self,id:u32)->Result<(&Picture,&Sequence)>{
+  let p=self.pictures.iter().find(|x|x.id==id).ok_or("Unresolved PPS")?;
+  Ok((p,self.sequences.iter().find(|s|s.id==p.sps).ok_or("Unresolved SPS")?))
+ }
+}
+#[derive(Debug,PartialEq,Eq)]pub struct SlicePrefix{pub pps:u32,pub first:bool,pub slice_type:Option<u8>}
+pub fn slice_prefix(codec:Codec,nal:&[u8])->Result<SlicePrefix>{
+ let k=native_nal::nal(codec,nal)?.kind;
+ let data=native_nal::rbsp(&nal[if codec==Codec::Avc{1}else{2}..])?;let mut b=Bits::new(&data);
+ match codec{
+ Codec::Avc if matches!(k,1|5)=>{let first=b.ue()?==0;let ty=bound(b.ue()?,9)? as u8%5;let pps=bound(b.ue()?,255)?;Ok(SlicePrefix{pps,first,slice_type:Some(ty)})}
+ Codec::Hevc if k<=31=>{let first=b.read(1)?!=0;if (16..=23).contains(&k){b.read(1)?;}let pps=bound(b.ue()?,63)?;Ok(SlicePrefix{pps,first,slice_type:None})}
+ _=>Err("Unsupported slice NAL".into())
+ }
+}
+#[test]fn vui_and_slice_prefix(){
+ let mut b=Bits::new(&[0]);assert_eq!(avc_vui(&mut b).unwrap().color,None);
+ assert_eq!(slice_prefix(Codec::Avc,&[0x65,0xb8]).unwrap(),SlicePrefix{pps:0,first:true,slice_type:Some(2)});
+ assert_eq!(slice_prefix(Codec::Hevc,&[38,1,0xa0]).unwrap().pps,0);
 }
