@@ -39,3 +39,5 @@ pub mod gpu_decode;
 pub fn opaque709_rgba64_filter(w:usize,h:usize)->String{format!("scale={w}:{h}:in_color_matrix=bt709:out_range=pc:flags=bilinear,format=gbrp16le,format=rgba64le")}
 #[cfg(test)]mod opaque709_filter_tests{#[test]fn preserves_planar16_boundary(){assert_eq!(super::opaque709_rgba64_filter(64,48),"scale=64:48:in_color_matrix=bt709:out_range=pc:flags=bilinear,format=gbrp16le,format=rgba64le");}}
 pub mod pcm24;
+
+pub mod native_inspector;
