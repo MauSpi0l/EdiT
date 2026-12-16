@@ -55,3 +55,6 @@ pub mod native_surface;
 pub mod native_cavlc;
 
 pub mod native_slice;
+
+#[cfg(all(windows, feature="native-mf"))]
+pub mod native_mf;
