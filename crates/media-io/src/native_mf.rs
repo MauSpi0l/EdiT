@@ -42,6 +42,7 @@ impl Session{
   if cancel(){return Err("MF open cancelled".into());}
   let path=path.canonicalize()?;
   let lease=VerifiedMediaLease::open(&path,sha,cancel)?;
+  if !lease.uses_share_denial(){return Err("Native MF requires a protected source lease".into());}
   let tracks=crate::native_tracks::inspect(&path)?;
   let mut videos=tracks.iter().filter(|t|&t.handler==b"vide");
   let t=videos.next().ok_or("Missing MF video track")?;
@@ -119,5 +120,27 @@ impl Session{
    }
   }
   Err("MF produced no picture within read budget".into())
+ }
+}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test]
+ #[ignore = "requires physical Windows GPU and explicitly supplied encoded sources"]
+ fn native_mf_physical_surfaces(){
+  for (var,expected) in [("EDIT_MF_AVC",Format::Nv12),("EDIT_MF_HEVC10",Format::P010)]{
+   let p=std::path::PathBuf::from(std::env::var_os(var).expect("Supply actual source"));
+   let sha=crate::hash(&p).unwrap();let mut s=Session::open(&p,&sha,&||false).unwrap();
+   let mut n=0;
+   for _ in 0..60{
+    if !s.next(&||false,|frame|{
+     assert_eq!(frame.format,expected);assert!(frame.width>0&&frame.height>0);
+     n+=1;Ok(())
+    }).unwrap(){break;}
+   }
+   assert!(n>=30,"Expected at least 30 actual DXGI surfaces");
+   s.verify_source(&||false).unwrap();
+  }
  }
 }
