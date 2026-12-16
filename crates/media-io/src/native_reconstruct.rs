@@ -35,15 +35,15 @@ pub fn reconstruct4(prediction:[u16;16],residual:[i32;16],bits:u8)->Result<[u16;
  Ok(std::array::from_fn(|i|(i64::from(prediction[i])+i64::from(residual[i])).clamp(0,i64::from(max)) as u16))
 }
 /// CABAC arithmetic bypass/termination primitives only; no context-coded bins yet.
-pub struct Arithmetic<'a>{bits:Bits<'a>,range:u32,offset:u32,terminated:bool}
+pub struct Arithmetic<'a>{bits:Bits<'a>,range:u32,offset:u32,terminated:bool,failed:bool}
 impl<'a> Arithmetic<'a>{
  /// Caller supplies byte-aligned CABAC payload after slice header.
- pub fn new(data:&'a[u8])->Result<Self>{let mut bits=Bits::new(data);let offset=bits.read(9)?;if offset>=510{return Err("Invalid CABAC initial offset".into());}Ok(Self{bits,range:510,offset,terminated:false})}
- pub fn bypass(&mut self)->Result<bool>{if self.terminated{return Err("CABAC terminated".into());}self.offset=(self.offset<<1)|self.bits.read(1)?;let bin=self.offset>=self.range;if bin{self.offset-=self.range;}Ok(bin)}
+ pub fn new(data:&'a[u8])->Result<Self>{let mut bits=Bits::new(data);let offset=bits.read(9)?;if offset>=510{return Err("Invalid CABAC initial offset".into());}Ok(Self{bits,range:510,offset,terminated:false,failed:false})}
+ pub fn bypass(&mut self)->Result<bool>{if self.terminated||self.failed{return Err("CABAC unavailable".into());}self.offset=(self.offset<<1)|self.next_bit()?;let bin=self.offset>=self.range;if bin{self.offset-=self.range;}Ok(bin)}
  pub fn terminate(&mut self)->Result<bool>{
-  if self.terminated{return Err("CABAC terminated".into());}self.range-=2;
+  if self.terminated||self.failed{return Err("CABAC unavailable".into());}self.range-=2;
   if self.offset>=self.range{self.terminated=true;return Ok(true);}
-  while self.range<256{self.range<<=1;self.offset=(self.offset<<1)|self.bits.read(1)?;}Ok(false)
+  while self.range<256{self.range<<=1;self.offset=(self.offset<<1)|self.next_bit()?;}Ok(false)
  }
 }
 #[cfg(test)]mod tests{use super::*;
@@ -177,14 +177,14 @@ const LPS:[[u8;4];64]=[
 const NEXT_LPS:[u8;64]=[0,0,1,2,2,4,4,5,6,7,8,9,9,11,11,12,13,13,15,15,16,16,18,18,19,19,21,21,22,22,23,24,24,25,26,26,27,27,28,29,29,30,30,30,31,32,32,33,33,33,34,34,35,35,35,36,36,36,37,37,37,38,38,63];
 impl Arithmetic<'_>{
  pub fn regular(&mut self,ctx:&mut Context)->Result<bool>{
-  if self.terminated||!(256..=510).contains(&self.range)||self.offset>=self.range{return Err("Invalid CABAC arithmetic state".into());}
+  if self.terminated||self.failed||!(256..=510).contains(&self.range)||self.offset>=self.range{return Err("Invalid CABAC arithmetic state".into());}
   let lps=u32::from(LPS[ctx.state as usize][((self.range>>6)&3)as usize]);
   self.range-=lps;
   let bin=if self.offset>=self.range{
    self.offset-=self.range;self.range=lps;
    let bin=!ctx.mps;if ctx.state==0{ctx.mps=!ctx.mps;}ctx.state=NEXT_LPS[ctx.state as usize];bin
   }else{ctx.state=if ctx.state==63{63}else{(ctx.state+1).min(62)};ctx.mps};
-  while self.range<256{self.range<<=1;self.offset=(self.offset<<1)|self.bits.read(1)?;}
+  while self.range<256{self.range<<=1;self.offset=(self.offset<<1)|self.next_bit()?;}
   Ok(bin)
  }
 }
@@ -308,13 +308,13 @@ impl Context{
 impl Arithmetic<'_>{
  /// Decode fixed-length bypass binarization with a bounded width.
  pub fn bypass_bits(&mut self,n:u8)->Result<u32>{
-  if n>32||self.terminated{return Err("Invalid bypass request".into());}
+  if n>32||self.terminated||self.failed{return Err("Invalid bypass request".into());}
   let mut value=0u32;for _ in 0..n{value=(value<<1)|u32::from(self.bypass()?);}Ok(value)
  }
  /// Context-selected truncated unary. Caller supplies the normative sequence
  /// of context indices. The final provided context is reused for further bins.
  pub fn truncated_unary(&mut self,contexts:&mut[Context],indices:&[usize],max:u32)->Result<u32>{
-  if indices.is_empty()||indices.iter().any(|&i|i>=contexts.len())||max>4096||self.terminated{return Err("Invalid CABAC unary request".into());}
+  if indices.is_empty()||indices.iter().any(|&i|i>=contexts.len())||max>4096||self.terminated||self.failed{return Err("Invalid CABAC unary request".into());}
   for n in 0..max{
    let i=indices[(n as usize).min(indices.len()-1)];
    if !self.regular(&mut contexts[i])?{return Ok(n);}
@@ -328,4 +328,21 @@ impl Arithmetic<'_>{
  let mut c=[Context::avc_init(0,63,26).unwrap()];
  assert_eq!(a.truncated_unary(&mut c,&[0],5).unwrap(),0);
  assert!(a.truncated_unary(&mut c,&[1],5).is_err());
+}
+
+impl Arithmetic<'_>{
+ fn next_bit(&mut self)->Result<u32>{
+  match self.bits.read(1){Ok(v)=>Ok(v),Err(e)=>{self.failed=true;Err(e)}}
+ }
+ pub fn is_terminated(&self)->bool{self.terminated}
+ pub fn is_failed(&self)->bool{self.failed}
+}
+#[test]fn cabac_truncation_is_terminal(){
+ let mut a=Arithmetic::new(&[0,0]).unwrap();
+ assert_eq!(a.bypass_bits(7).unwrap(),0);
+ assert!(a.bypass().is_err());assert!(a.is_failed());
+ let mut c=Context::avc_init(0,63,26).unwrap();
+ assert!(a.regular(&mut c).is_err());assert!(a.terminate().is_err());
+ let mut z=Arithmetic::new(&[0xfe,0x80]).unwrap(); // 509
+ assert!(z.terminate().unwrap());assert!(z.is_terminated());assert!(z.bypass().is_err());
 }
