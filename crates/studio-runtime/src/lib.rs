@@ -248,3 +248,5 @@ pub mod rhythm;
 pub mod retime_edit;
 pub mod assistant_edit;
 pub mod motion_path;
+
+pub mod av_native;
