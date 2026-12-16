@@ -79,7 +79,7 @@ pub fn apply(j:&Path,id:&str,revision:u64,digest:&str,settings:Settings,r:&Runne
         let a=audio[0];let rate=a["sample_rate"].as_str().and_then(|v|v.parse::<u32>().ok()).ok_or("Missing native audio rate")?;
         let ch=a["channels"].as_u64().ok_or("Missing channel count")? as usize;
         let native=stage.0.join("retimed.f32");
-        let timing=crate::av_native::Plan::new(Clock::new(douno_core::Rate::FPS_60)?,count,first,speed,limit)?;
+        let timing=crate::av_native::Plan::new(Clock::new(douno_core::time::Rate::FPS_60)?,count,first,speed,limit)?;
         prepare_native_audio(&source,&stage.0,&native,first,limit,&timing,rate,ch,r)?;
         args.extend(crate::ss(&["-f","f32le","-ar","48000","-ac",&ch.to_string(),"-i",&crate::strpath(&native)?]));
     }
@@ -167,7 +167,7 @@ fn prepare_native_audio(source:&Path,stage:&Path,dest:&Path,first:u64,limit:u64,
     let r=Runner::default();let stage=Temp::new(&std::env::temp_dir()).unwrap();
     let source=stage.0.join("tone.wav");let dest=stage.0.join("out.f32");
     r.ff(crate::ss(&["-f","lavfi","-i","sine=frequency=440:sample_rate=44100:duration=2","-c:a","pcm_s16le",&crate::strpath(&source).unwrap()]),None,false).unwrap();
-    let plan=crate::av_native::Plan::new(Clock::new(douno_core::Rate::FPS_60).unwrap(),60,0,1250,72000).unwrap();
+    let plan=crate::av_native::Plan::new(Clock::new(douno_core::time::Rate::FPS_60).unwrap(),60,0,1250,72000).unwrap();
     prepare_native_audio(&source,&stage.0,&dest,0,72000,&plan,44100,1,&r).unwrap();
     let raw=std::fs::read(dest).unwrap();assert_eq!(raw.len(),48000*4);
     let samples:Vec<f32>=raw.chunks_exact(4).map(|x|f32::from_le_bytes(x.try_into().unwrap())).collect();
