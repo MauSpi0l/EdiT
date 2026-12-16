@@ -6,6 +6,7 @@ mod mosh;
 pub mod clip_fx;
 mod bridge;
 mod flow_bridge;
+pub use flow_bridge::MotionGrid;
 pub mod scene_program;
 pub mod auto_color;
 pub mod creative_color;
