@@ -144,3 +144,101 @@ mod tests{
   }
  }
 }
+
+/// Direct MF Sink Writer, initial restricted AVC SDR route. Input is packed
+/// NV12 in limited-range BT.709; caller is responsible for its color authority.
+/// No audio, HDR conversion, or claim that the encoder selected hardware.
+#[derive(Clone,Copy,Debug)]
+pub struct AvcExport{pub width:u32,pub height:u32,pub fps_num:u32,pub fps_den:u32,pub frames:u32,pub bitrate:u32}
+impl AvcExport{
+ fn validate(self)->Result<usize>{
+  if !(16..=1920).contains(&self.width)||!(16..=1080).contains(&self.height)||self.width%2!=0||self.height%2!=0
+  ||self.fps_den==0||self.fps_num>60000||self.fps_den>1001||u64::from(self.fps_num)<24*u64::from(self.fps_den)||u64::from(self.fps_num)>60*u64::from(self.fps_den)
+  ||!(1..=1800).contains(&self.frames)||!(100_000..=100_000_000).contains(&self.bitrate){return Err("Unsupported native AVC export settings".into());}
+  Ok(self.width as usize*self.height as usize*3/2)
+ }
+ fn boundary(self,frame:u32)->Result<i64>{
+  Ok(i64::try_from(u128::from(frame)*10_000_000*u128::from(self.fps_den)/u128::from(self.fps_num))?)
+ }
+}
+struct ExportStage(std::path::PathBuf);
+impl Drop for ExportStage{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+fn export_stage(parent:&Path)->Result<ExportStage>{
+ use std::sync::atomic::{AtomicU64,Ordering};
+ static SERIAL:AtomicU64=AtomicU64::new(0);
+ for _ in 0..64{
+  let path=parent.join(format!(".edit-mf-{}-{}",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed)));
+  match std::fs::create_dir(&path){Ok(())=>return Ok(ExportStage(path)),Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.into())}
+ }Err("Native export staging collision".into())
+}
+/// Encode a video-only MP4 to an exclusive new path. Stage and inspect before
+/// publication. Each callback fills one reused packed NV12 buffer.
+pub fn encode_avc_nv12(out:&Path,cfg:AvcExport,mut fill:impl FnMut(u32,&mut[u8])->Result<()>,cancel:&dyn Fn()->bool)->Result<()>{
+ let bytes=cfg.validate()?;
+ if cancel()||out.exists()||!out.extension().is_some_and(|s|s.eq_ignore_ascii_case("mp4")){return Err("New MP4 output required".into());}
+ let parent=out.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
+ let stage=export_stage(&parent)?;let file=stage.0.join("video.mp4");
+ let mut wide:Vec<u16>=file.as_os_str().encode_wide().collect();if wide.contains(&0){return Err("Invalid output path".into());}wide.push(0);
+ let _runtime=Runtime::start()?;
+ unsafe{
+  let mut attrs=None;MFCreateAttributes(&mut attrs,1)?;let attrs=attrs.ok_or("Missing sink attributes")?;
+  attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,1)?;
+  let writer=MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()),None::<&IMFByteStream>,&attrs)?;
+  let make=|compressed:bool|->Result<IMFMediaType>{
+   let ty=MFCreateMediaType()?;
+   ty.SetGUID(&MF_MT_MAJOR_TYPE,&MFMediaType_Video)?;
+   ty.SetGUID(&MF_MT_SUBTYPE,if compressed{&MFVideoFormat_H264}else{&MFVideoFormat_NV12})?;
+   ty.SetUINT64(&MF_MT_FRAME_SIZE,(u64::from(cfg.width)<<32)|u64::from(cfg.height))?;
+   ty.SetUINT64(&MF_MT_FRAME_RATE,(u64::from(cfg.fps_num)<<32)|u64::from(cfg.fps_den))?;
+   ty.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO,(1u64<<32)|1)?;
+   ty.SetUINT32(&MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive.0 as u32)?;
+   ty.SetUINT32(&MF_MT_VIDEO_PRIMARIES,MFVideoPrimaries_BT709.0 as u32)?;
+   ty.SetUINT32(&MF_MT_TRANSFER_FUNCTION,MFVideoTransFunc_709.0 as u32)?;
+   ty.SetUINT32(&MF_MT_YUV_MATRIX,MFVideoTransferMatrix_BT709.0 as u32)?;
+   ty.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE,MFNominalRange_16_235.0 as u32)?;
+   if compressed{ty.SetUINT32(&MF_MT_AVG_BITRATE,cfg.bitrate)?;}else{
+    ty.SetUINT32(&MF_MT_DEFAULT_STRIDE,cfg.width)?;
+    ty.SetUINT32(&MF_MT_SAMPLE_SIZE,bytes as u32)?;
+    ty.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES,1)?;
+    ty.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT,1)?;
+   }Ok(ty)
+  };
+  let stream=writer.AddStream(&make(true)?)?;
+  writer.SetInputMediaType(stream,&make(false)?,None::<&IMFAttributes>)?;
+  writer.BeginWriting()?;
+  let mut input=vec![0u8;bytes];
+  for i in 0..cfg.frames{
+   if cancel(){return Err("Native AVC export cancelled".into());}
+   fill(i,&mut input)?;
+   let buffer=MFCreateMemoryBuffer(bytes as u32)?;
+   let mut ptr=std::ptr::null_mut();let mut capacity=0;
+   buffer.Lock(&mut ptr,Some(&mut capacity),None)?;
+   if ptr.is_null()||capacity<bytes as u32{let _=buffer.Unlock();return Err("Invalid MF encode buffer".into());}
+   std::ptr::copy_nonoverlapping(input.as_ptr(),ptr,bytes);
+   buffer.Unlock()?;buffer.SetCurrentLength(bytes as u32)?;
+   let sample=MFCreateSample()?;sample.AddBuffer(&buffer)?;
+   let t=cfg.boundary(i)?;sample.SetSampleTime(t)?;sample.SetSampleDuration(cfg.boundary(i+1)?-t)?;
+   writer.WriteSample(stream,&sample)?;
+  }
+  writer.Finalize()?;drop(writer);
+ }
+ if cancel(){return Err("Native AVC export cancelled".into());}
+ let tracks=crate::native_tracks::inspect(&file)?;
+ if tracks.len()!=1{return Err("Unexpected MF output tracks".into());}
+ let t=&tracks[0];if !matches!(&t.codec,b"avc1"|b"avc3")||t.samples!=u64::from(cfg.frames){return Err("Native AVC output sample contract failed".into());}
+ let bank=t.parameter_bank()?.ok_or("Missing output SPS")?;
+ if bank.sequences.iter().any(|s|s.width!=cfg.width||s.height!=cfg.height||s.luma_bits!=8||s.chroma!=1){return Err("Native AVC output geometry failed".into());}
+ std::fs::hard_link(&file,out)?;Ok(())
+}
+#[test]fn native_avc_export_clock(){
+ let cfg=AvcExport{width:96,height:64,fps_num:30000,fps_den:1001,frames:30,bitrate:1_000_000};
+ assert_eq!(cfg.validate().unwrap(),9216);assert_eq!(cfg.boundary(30).unwrap(),10_010_000);
+}
+#[test]
+#[ignore = "requires Windows Media Foundation AVC encoder; no hardware assertion"]
+fn native_mf_encode_avc_file(){
+ let dir=export_stage(&std::env::temp_dir()).unwrap();let path=dir.0.join("native.mp4");
+ let cfg=AvcExport{width:96,height:64,fps_num:30,fps_den:1,frames:30,bitrate:1_000_000};
+ encode_avc_nv12(&path,cfg,|i,p|{p[..6144].fill(16+i as u8);p[6144..].fill(128);Ok(())},&||false).unwrap();
+ assert!(path.is_file());
+}
