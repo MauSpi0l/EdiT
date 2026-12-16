@@ -30,7 +30,7 @@ impl Session{
  pub fn request_clip_draft(&self,journal:PathBuf,revision:u64,hash:String,frame:u64,
      edit:&commands::Edit,mode:Mode,full_resolution:bool)->Result<()> {
   if !matches!(mode,Mode::Fast|Mode::GpuPreview)||!matches!(edit,
-      commands::Edit::SetMotion{..}|commands::Edit::SetColorProgram{..}|commands::Edit::SetTransition{..}){
+      commands::Edit::SetMotion{..}|commands::Edit::SetColorProgram{..}|commands::Edit::SetTimelineColor{..}|commands::Edit::SetTransition{..}){
    return Err(err("Expected clip transform, SDR color or transition"))
   }
   let draft=Some(serde_json::to_string(edit)?);

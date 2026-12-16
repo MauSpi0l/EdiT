@@ -16,7 +16,7 @@ impl Adjustment{
   if !layer.validate(){return Err(err("Invalid timeline color adjustment"))}Ok(layer)
  }
 }
-pub(crate) fn read(d:&migration::Document)->Result<Vec<Adjustment>>{
+pub fn read(d:&migration::Document)->Result<Vec<Adjustment>>{
  let entries:Vec<Adjustment>=match d.settings.get(KEY){Some(v)=>serde_json::from_value(v.clone())?,None=>vec![]};
  if entries.len()>16{return Err(err("Timeline color adjustment budget: 16"))}
  let mut ids=std::collections::BTreeSet::new();let frames:u64=d.sequence.frames.try_into()?;

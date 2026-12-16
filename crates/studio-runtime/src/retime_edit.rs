@@ -41,7 +41,7 @@ pub fn apply(j:&Path,id:&str,revision:u64,digest:&str,settings:Settings,r:&Runne
     if item.source_range.end_exclusive.ticks-item.source_range.start.ticks!=i64::try_from(duration)?{
         return Err(err("El clip ya utiliza un mapa temporal no admitido"));
     }
-    let (output,consumed,input)=plan(duration,settings.rate_permille)?;
+    let (output,_consumed,input)=plan(duration,settings.rate_permille)?;
     let limit=first.checked_add(input).ok_or("Retime source overflow")?;
     if asset.available_samples.is_none_or(|n|u64::try_from(n).map_or(true,|n|limit>n)){
         return Err(err("Falta material después del clip para esta velocidad. Acorta el clip o selecciona una velocidad menor."));
@@ -65,6 +65,12 @@ pub fn apply(j:&Path,id:&str,revision:u64,digest:&str,settings:Settings,r:&Runne
     if audio.first().is_some_and(|a|!matches!(a["channels"].as_u64(),Some(1|2))){
         return Err(err("Esta ruta admite audio mono o estéreo"));
     }
+    if let Some(sound)=audio.first(){
+        // The filters reset both timestamps. Never silently discard an A/V offset.
+        if video["start_pts"].as_i64()!=Some(0)||sound["start_pts"].as_i64()!=Some(0){
+            return Err(err("Velocidad requiere video y audio con origen común en cero."));
+        }
+    }
     let stage=Temp::new(&j)?;
     let dest=stage.0.join("retimed.mov");
     let speed=settings.rate_permille;
@@ -84,6 +90,7 @@ pub fn apply(j:&Path,id:&str,revision:u64,digest:&str,settings:Settings,r:&Runne
         args.extend(crate::ss(&["-f","f32le","-ar","48000","-ac",&ch.to_string(),"-i",&crate::strpath(&native)?]));
     }
     args.extend(crate::ss(&["-map","0:v:0","-vf",&vf,"-r","60","-fps_mode","cfr","-c:v","libx264","-preset","fast","-crf","0","-pix_fmt","yuv420p",
+        "-x264-params","colorprim=bt709:transfer=bt709:colormatrix=bt709",
         "-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",
         "-video_track_timescale","48000","-use_editlist","0"]));
     if asset.audio {
@@ -104,13 +111,20 @@ pub fn apply(j:&Path,id:&str,revision:u64,digest:&str,settings:Settings,r:&Runne
     let picture=streams.iter().find(|s|s["codec_type"]=="video").ok_or("Missing derived video")?;
     let frames=picture["nb_read_frames"].as_str().and_then(|s|s.parse::<u64>().ok());
     let ticks=picture["duration_ts"].as_u64().or_else(||picture["duration_ts"].as_str()?.parse().ok());
+    if picture["color_primaries"]!="bt709" || picture["color_transfer"]!="bt709"
+        || picture["color_space"]!="bt709" || picture["color_range"]!="tv"
+        || picture["pix_fmt"]!="yuv420p" || picture["field_order"]!="progressive" {
+        return Err(err("La copia no conservó la señal SDR Rec.709. No se aplicó el cambio."));
+    }
     if frames!=Some(count)||picture["time_base"]!="1/48000"||ticks!=Some(output)||picture["start_pts"].as_i64()!=Some(0){
         return Err(err("La interpolación no cubrió exactamente todos los cuadros y tiempos; no se aplicó"));
     }
     if asset.audio{
         let sound=streams.iter().find(|s|s["codec_type"]=="audio").ok_or("Missing derived audio")?;
         let n=sound["duration_ts"].as_u64().or_else(||sound["duration_ts"].as_str()?.parse().ok());
-        if sound["time_base"]!="1/48000"||n!=Some(output){return Err(err("La duración de audio no coincide; no se aplicó"));}
+        if sound["start_pts"].as_i64()!=Some(0)||sound["channels"]!=audio[0]["channels"]||
+            sound["codec_name"]!="pcm_s24le"||sound["sample_rate"]!="48000"||
+            sound["time_base"]!="1/48000"||n!=Some(output){return Err(err("La duración de audio no coincide; no se aplicó"));}
     }
     if hash(&source)?!=*asset_id{return Err(err("Cambió el original durante el procesamiento"));}
     let sha=hash(&dest)?;

@@ -55,10 +55,16 @@ fn data_offset(f:&mut File,p:&Path,n:u64)->Result<u64>{
 fn gain(x:f64)->bool{x.is_finite()&&(0.0..=4.0).contains(&x)}
 fn identifier(x:&str)->bool{!x.is_empty()&&x.len()<=64&&x.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')}
 fn valid_hash(x:&str)->bool{x.len()==64&&x.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
-fn verify_source(s:&mut SourceFile,r:&Runner)->Result<()>{
+fn verify_source(s:&mut SourceFile,r:&Runner,mut prefixes:Option<&mut Vec<[u8;32]>>)->Result<()>{
     if s.file.metadata()?.len()!=s.bytes{return Err(err("PCM size changed"))}
     s.file.seek(SeekFrom::Start(0))?;let mut remaining=s.bytes;let mut hash=Sha256::new();let mut b=[0u8;32768];
-    while remaining>0{r.check()?;let n=remaining.min(b.len() as u64)as usize;s.file.read_exact(&mut b[..n])?;hash.update(&b[..n]);remaining-=n as u64;}
+    while remaining>0{r.check()?;let n=remaining.min(b.len() as u64)as usize;s.file.read_exact(&mut b[..n])?;hash.update(&b[..n]);remaining-=n as u64;
+        // Save a copy of the running digest while already verifying the PCM.
+        // The last staged sample of a music loop varies with the export range.
+        if (s.bytes-remaining)%(super::dsp_checkpoint::STEP*8)==0 {
+            if let Some(v)=prefixes.as_mut(){v.push(hash.clone().finalize().into());}
+        }
+    }
     let mut extra=[0u8;1];if s.file.read(&mut extra)?!=0||format!("{:x}",hash.finalize())!=s.expected{return Err(err("PCM SHA-256 mismatch"))}
     // Verify pathname still resolves to the same contents before publication.
     if fs::metadata(&s.path)?.len()!=s.bytes{return Err(err("PCM path changed"))}
@@ -82,11 +88,26 @@ fn validate(m:&Manifest,start:u64,count:u64)->Result<()>{
 // Version this domain whenever sample arithmetic or cache semantics change.
 // Paths, journal revision and non-overlapping clips are deliberately excluded.
 // IEEE bit patterns retain exact control values; order preserves accumulation.
-fn block_key(m:&Manifest,at:u64,n:usize,solo:bool,bus_idx:&[usize])->Result<String>{
+type Prefixes<'a>=(&'a [Vec<usize>],&'a [Vec<[u8;32]>]);
+fn clip_identity(c:&Clip,ti:usize,ci:usize,end:u64,source:Option<Prefixes<'_>>)->Value{
+    // A constant-gain raw source starting at the origin has identical history
+    // up to this point regardless of its staged tail. Ramps need full duration.
+    if let Some((map,digests))=source {
+        let step=super::dsp_checkpoint::STEP;
+        if c.at==0 && c.source_start==0 && !wav_source(&c.path) && end<=c.frames
+            && end>=step && end%step==0 && c.gain_start.to_bits()==c.gain_end.to_bits() {
+            if let Some(sum)=digests[map[ti][ci]].get((end/step-1) as usize) {
+                return json!(["raw_prefix",sum,end,c.gain_start.to_bits()]);
+            }
+        }
+    }
+    json!([c.sha256,wav_source(&c.path),c.at,c.source_start,c.frames,c.gain_start.to_bits(),c.gain_end.to_bits()])
+}
+fn block_key(m:&Manifest,at:u64,n:usize,solo:bool,bus_idx:&[usize],source:Option<Prefixes<'_>>)->Result<String>{
     let end=at+n as u64;
     let tracks:Vec<_>=m.tracks.iter().enumerate().map(|(ti,t)|{
-        let clips:Vec<_>=if t.mute||(solo&&!t.solo){vec![]}else{t.clips.iter().filter(|c|c.at<end&&c.at+c.frames>at)
-          .map(|c|json!([c.sha256,wav_source(&c.path),c.at,c.source_start,c.frames,c.gain_start.to_bits(),c.gain_end.to_bits()])).collect()};
+        let clips:Vec<_>=if t.mute||(solo&&!t.solo){vec![]}else{t.clips.iter().enumerate().filter(|(_,c)|c.at<end&&c.at+c.frames>at)
+          .map(|(ci,c)|clip_identity(c,ti,ci,end,source)).collect()};
         if clips.is_empty(){json!([t.id])}else{json!([t.id,bus_idx[ti],t.gain.to_bits(),t.balance.to_bits(),m.buses[bus_idx[ti]].gain.to_bits(),clips])}
     }).collect();
     let buses:Vec<_>=m.buses.iter().map(|b|&b.id).collect();
@@ -132,6 +153,7 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
     if bytes.len() as u64>MAX_MANIFEST{return Err(err("Manifest too large"))}
     let m:Manifest=serde_json::from_slice(&bytes)?;validate(&m,start,count)?;
     let root=fs::canonicalize(parent(manifest))?;
+    let mut digests=Vec::new();
     let mut sources=Vec::<SourceFile>::new();let mut paths=HashMap::<PathBuf,usize>::new();let mut mapped=Vec::<Vec<usize>>::new();let mut total_bytes=0u64;
     for t in &m.tracks{
         let mut row=Vec::new();
@@ -146,7 +168,9 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
                 if !meta.is_file()||n==0||n>MAX_SOURCE{return Err(err("Invalid PCM source size/type"))}
                 total_bytes=total_bytes.checked_add(n).ok_or("source bytes overflow")?;
                 if total_bytes>MAX_TOTAL_SOURCE{return Err(err("Aggregate PCM source budget exceeded"))}
-                let offset=data_offset(&mut file,&c.path,n)?;let i=sources.len();let mut s=SourceFile{file,bytes:n,offset,expected:c.sha256.clone(),path:path.clone()};verify_source(&mut s,r)?;
+                let offset=data_offset(&mut file,&c.path,n)?;let i=sources.len();let mut s=SourceFile{file,bytes:n,offset,expected:c.sha256.clone(),path:path.clone()};let mut sums=Vec::new();
+                verify_source(&mut s,r,checkpoints.is_some().then_some(&mut sums))?;
+                digests.push(sums);
                 sources.push(s);paths.insert(path,i);i
             };
             if sources[index].expected!=c.sha256||wav_source(&c.path)!=(sources[index].offset!=0)||c.source_start+c.frames>(sources[index].bytes-sources[index].offset)/8{return Err(err("Clip source hash or bounds mismatch"))}
@@ -157,6 +181,10 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
     if let Some(c)=cache.as_deref_mut(){c.enforce_budget()?;}
     let bus_idx:Vec<usize>=m.tracks.iter().map(|t|m.buses.iter().position(|b|b.id==t.bus).unwrap()).collect();
     let solo=m.tracks.iter().any(|t|t.solo&&!t.mute);
+    let dialogue=m.buses.iter().position(|b|b.id=="dialogue");
+    let music=m.buses.iter().position(|b|b.id=="music");
+    let assist=settings.is_some_and(|s|s.dialogue.active());
+    let mut min_music=1f64;
     let scratch=Temp::new(parent(out))?;let target=scratch.0.join("mix.raw");
     let mut writer=BufWriter::new(File::create(&target)?);
     let block_size=if cache.is_some(){super::audio_block_cache::BLOCK}else{BLOCK};
@@ -171,7 +199,7 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
         let step=super::dsp_checkpoint::STEP;
         let mut pos=0;
         while pos+step<=end{
-            r.check()?;let b=block_key(&m,pos,step as usize,solo,&bus_idx)?;
+            r.check()?;let b=block_key(&m,pos,step as usize,solo,&bus_idx,Some((&mapped,&digests)))?;
             k=key(&(&k,b))?;pos+=step;prefix.push((pos,k.clone()));
         }
         for (pos,k) in prefix.iter().rev().filter(|(p,_)|*p<=start){
@@ -181,7 +209,7 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
     while at<end{
         r.check()?;let boundary=if at<start{start}else{end};let n=(boundary-at).min(block_size as u64-at%block_size as u64)as usize;let block_end=at+n as u64;
         let measure=at>=start;
-        let k=if cache.is_some(){Some(block_key(&m,at,n,solo,&bus_idx)?)}else{None};
+        let k=if cache.is_some(){Some(block_key(&m,at,n,solo,&bus_idx,None)?)}else{None};
         if let (Some(c),Some(k))=(cache.as_deref_mut(),k.as_deref()){
             if let Some(b)=c.get(k,n,m.tracks.len(),m.buses.len())?{
                 writer.write_all(&b.pcm)?;hash.update(&b.pcm);peak=peak.max(b.peak);sum+=b.sum;clipped+=b.clipped;
@@ -212,7 +240,26 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
             for (dst,src) in buses[bus_idx[ti]][..n].iter_mut().zip(&track[..n]){let l=src[0]*t.gain*left;let rr=src[1]*t.gain*right;block_tracks[ti].0=block_tracks[ti].0.max(l.abs()).max(rr.abs());block_tracks[ti].1+=l*l+rr*rr;dst[0]+=l;dst[1]+=rr;}
         }
         for i in 0..n{
-            let mut frame=[0f64;2];for (bi,b) in buses.iter().enumerate(){let l=b[i][0]*m.buses[bi].gain;let rr=b[i][1]*m.buses[bi].gain;block_buses[bi].0=block_buses[bi].0.max(l.abs()).max(rr.abs());block_buses[bi].1+=l*l+rr*rr;frame[0]+=l;frame[1]+=rr;}
+            let mut frame=[0f64;2];
+            let processed=if assist {
+                dialogue.zip(dsp.as_mut()).map(|(j,c)|c.dialogue(buses[j][i].map(|x|x*m.buses[j].gain)))
+            }else{None};
+            for (bi,b) in buses.iter().enumerate(){
+                let mut values=b[i].map(|x|x*m.buses[bi].gain);
+                if let Some((voice,attenuation))=processed{
+                    if Some(bi)==dialogue {values=voice;}
+                    if Some(bi)==music {
+                        if measure && attenuation<0.999999 && values!=[0.;2] {
+                            min_music=min_music.min(attenuation);
+                            dsp_report.ducked_frames+=1;
+                        }
+                        values=values.map(|x|x*attenuation);
+                    }
+                }
+                let [l,rr]=values;
+                block_buses[bi].0=block_buses[bi].0.max(l.abs()).max(rr.abs());
+                block_buses[bi].1+=l*l+rr*rr;frame[0]+=l;frame[1]+=rr;
+            }
             frame[0]*=m.master_gain;frame[1]*=m.master_gain;
             if let Some(chain)=dsp.as_mut(){frame=chain.process(frame,&mut dsp_report,measure)?;}
             for ch in 0..2{let v=frame[ch];block_peak=block_peak.max(v.abs());if v.abs()>1.{block_clipped+=1;}
@@ -233,16 +280,17 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
         combine(&mut track_stats,&block_tracks);combine(&mut bus_stats,&block_buses);
         writer.write_all(&encoded[..n*8])?;hash.update(&encoded[..n*8]);at=block_end;
     }
+    dsp_report.max_music_reduction_db=-20.*min_music.log10();
     writer.flush()?;writer.get_ref().sync_all()?;drop(writer);
     for s in &mut sources{
-        verify_source(s,r)?;
+        verify_source(s,r,None)?;
         let resolved=fs::canonicalize(&s.path)?;
         if resolved!=s.path||!resolved.starts_with(&root)||!fs::metadata(&resolved)?.is_file(){return Err(err("PCM pathname changed"))}
         let file=File::open(&resolved)?;
         let meta=file.metadata()?;
         if !meta.is_file()||meta.len()!=s.bytes{return Err(err("PCM pathname size/type changed"))}
         let mut reopened=SourceFile{file,bytes:s.bytes,offset:s.offset,expected:s.expected.clone(),path:resolved};
-        verify_source(&mut reopened,r)?;
+        verify_source(&mut reopened,r,None)?;
     }
     r.check()?;if fs::metadata(&target)?.len()!=count*8{return Err(err("Graph output length mismatch"))}
     if let Some(c)=cache.as_deref_mut(){r.check()?;c.commit()?;}

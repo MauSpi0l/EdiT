@@ -3,6 +3,10 @@
 //! sample, lookahead, oversampling or physical real-time guarantee.
 #![forbid(unsafe_code)]
 use super::*;
+mod dialogue;
+pub use dialogue::{Dialogue,Mains};
+pub(crate) const STATE: usize = 30;
+fn zero(n:&f64)->bool{*n==0.}
 mod eq;pub use eq::Filter;
 const FS:f64=48_000.;
 fn db(v:f64)->f64{20.*v.max(1e-30).log10()}
@@ -22,11 +26,16 @@ pub struct Limiter{pub enabled:bool,pub ceiling_db:f64,pub release_ms:f64}
 impl Default for Limiter{fn default()->Self{Self{enabled:false,ceiling_db:-1.,release_ms:80.}}}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
-pub struct Settings{#[serde(skip_serializing_if="eq::neutral")]pub filters:[Filter;3],pub eq_enabled:bool,pub highpass_hz:Option<f64>,pub bands:[Band;3],pub compressor:Compressor,pub limiter:Limiter}
-impl Default for Settings{fn default()->Self{Self{filters:Default::default(),eq_enabled:false,highpass_hz:None,bands:[Band{hz:150.,q:0.707,db:0.},Band{hz:1500.,q:1.,db:0.},Band{hz:6500.,q:0.707,db:0.}],compressor:Default::default(),limiter:Default::default()}}}
+pub struct Settings{
+    #[serde(skip_serializing_if="Dialogue::neutral")] pub dialogue:Dialogue,
+    #[serde(skip_serializing_if="zero")] pub output_trim_db:f64,
+    #[serde(skip_serializing_if="eq::neutral")]pub filters:[Filter;3],pub eq_enabled:bool,pub highpass_hz:Option<f64>,pub bands:[Band;3],pub compressor:Compressor,pub limiter:Limiter}
+impl Default for Settings{fn default()->Self{Self{dialogue:Default::default(),output_trim_db:0.,filters:Default::default(),eq_enabled:false,highpass_hz:None,bands:[Band{hz:150.,q:0.707,db:0.},Band{hz:1500.,q:1.,db:0.},Band{hz:6500.,q:0.707,db:0.}],compressor:Default::default(),limiter:Default::default()}}}
 impl Settings{
-    pub fn active(&self)->bool{self.eq_enabled||self.compressor.enabled||self.limiter.enabled}
+    pub fn active(&self)->bool{self.dialogue.active()||self.output_trim_db!=0.||self.eq_enabled||self.compressor.enabled||self.limiter.enabled}
     pub fn validate(&self)->Result<()>{
+        self.dialogue.validate()?;
+        if !within(self.output_trim_db,-48.,24.){return Err(err("Invalid master output trim"))}
         if self.highpass_hz.is_some_and(|v|!within(v,20.,500.))||self.bands.iter().any(|b|!within(b.hz,20.,20000.)||!within(b.q,0.25,12.)||!within(b.db,-18.,18.)){return Err(err("Invalid DSP EQ parameters"))}
         let c=&self.compressor;let l=&self.limiter;
         if !within(c.threshold_db,-60.,0.)||!within(c.ratio,1.,20.)||!within(c.knee_db,0.,24.)||!within(c.attack_ms,0.1,200.)||!within(c.release_ms,5.,2000.)||!within(c.makeup_db,-12.,18.)||!within(l.ceiling_db,-24.,0.)||!within(l.release_ms,5.,2000.){return Err(err("Invalid DSP dynamics parameters"))}Ok(())
@@ -69,25 +78,27 @@ fn reduction(level:f64,c:&Compressor)->f64{
     if over<=-k/2.{0.}else if over>=k/2.{-slope*over}else{-slope*(over+k/2.).powi(2)/(2.*k)}
 }
 #[derive(Debug,Default,Serialize)]
-pub struct Report{pub processed_frames:u64,pub preroll_frames:u64,pub input_peak:f64,pub output_peak:f64,pub max_compressor_reduction_db:f64,pub max_limiter_reduction_db:f64,pub limiter_active_frames:u64}
-pub struct Chain{settings:Settings,filters:[Biquad;4],comp_gain_db:f64,limit_gain:f64,attack:f64,release:f64,limit_release:f64,ceiling:f64,makeup:f64}
+pub struct Report{pub max_music_reduction_db:f64,pub ducked_frames:u64,pub processed_frames:u64,pub preroll_frames:u64,pub input_peak:f64,pub output_peak:f64,pub max_compressor_reduction_db:f64,pub max_limiter_reduction_db:f64,pub limiter_active_frames:u64}
+pub struct Chain{sidechain:dialogue::Sidechain,trim:f64,settings:Settings,filters:[Biquad;4],comp_gain_db:f64,limit_gain:f64,attack:f64,release:f64,limit_release:f64,ceiling:f64,makeup:f64}
 impl Chain{
     pub fn new(s:&Settings)->Result<Self>{
         s.validate()?;
-        Ok(Self{settings:s.clone(),filters:[s.highpass_hz.map_or_else(Biquad::identity,Biquad::highpass),Biquad::build(s.bands[0],s.filters[0]),Biquad::build(s.bands[1],s.filters[1]),Biquad::build(s.bands[2],s.filters[2])],comp_gain_db:0.,limit_gain:1.,attack:smoothing(s.compressor.attack_ms),release:smoothing(s.compressor.release_ms),limit_release:smoothing(s.limiter.release_ms),ceiling:amp(s.limiter.ceiling_db),makeup:amp(s.compressor.makeup_db)})
+        Ok(Self{sidechain:dialogue::Sidechain::new(&s.dialogue),trim:amp(s.output_trim_db),settings:s.clone(),filters:[s.highpass_hz.map_or_else(Biquad::identity,Biquad::highpass),Biquad::build(s.bands[0],s.filters[0]),Biquad::build(s.bands[1],s.filters[1]),Biquad::build(s.bands[2],s.filters[2])],comp_gain_db:0.,limit_gain:1.,attack:smoothing(s.compressor.attack_ms),release:smoothing(s.compressor.release_ms),limit_release:smoothing(s.limiter.release_ms),ceiling:amp(s.limiter.ceiling_db),makeup:amp(s.compressor.makeup_db)})
     }
     /// Exact IEEE state bits; coefficients are reconstructed from validated settings.
-    pub(crate) fn snapshot(&self)->[u64;18]{
-        let mut bits=[0u64;18];let mut n=0;
+    pub(crate) fn snapshot(&self)->[u64;STATE]{
+        let mut bits=[0u64;STATE];let mut n=0;
         for f in &self.filters{for channel in &f.z{for v in channel{bits[n]=v.to_bits();n+=1;}}}
-        bits[16]=self.comp_gain_db.to_bits();bits[17]=self.limit_gain.to_bits();bits
+        bits[16]=self.comp_gain_db.to_bits();bits[17]=self.limit_gain.to_bits();self.sidechain.save(&mut bits[18..]);bits
     }
-    pub(crate) fn restore(&mut self,bits:[u64;18])->Result<()>{
+    pub(crate) fn restore(&mut self,bits:[u64;STATE])->Result<()>{
         let v=bits.map(f64::from_bits);
         if v.iter().any(|x|!x.is_finite()||x.abs()>1e15)||!(-1000.0..=0.).contains(&v[16])||!(0.0..=1.).contains(&v[17]){return Err(err("Invalid DSP checkpoint state"))}
+        self.sidechain.load(&v[18..])?;
         let mut n=0;for f in &mut self.filters{for channel in &mut f.z{for z in channel{*z=v[n];n+=1;}}}
         self.comp_gain_db=v[16];self.limit_gain=v[17];Ok(())
     }
+    pub(crate) fn dialogue(&mut self,x:[f64;2])->([f64;2],f64){self.sidechain.process(x)}
     /// Shared gain for both channels preserves their relative balance.
     /// Limiter has instantaneous downward gain and smoothed recovery; bounds
     /// sample peaks, not reconstructed intersample/true peaks or AAC output.
@@ -106,6 +117,14 @@ impl Chain{
             let recovery=self.limit_release*self.limit_gain+(1.-self.limit_release);
             self.limit_gain=desired.min(recovery);
             x[0]*=self.limit_gain;x[1]*=self.limit_gain;
+        }
+        // Last, linear makeup for a measured mix. The sample ceiling is
+        // still binding if the user already has a limiter enabled.
+        if self.trim != 1. {
+            let g=if self.settings.limiter.enabled {
+                self.trim.min(self.ceiling/peak(x).max(1e-30))
+            }else{self.trim};
+            x=x.map(|v|v*g);
         }
         if x.iter().any(|v|!v.is_finite()){return Err(err("Nonfinite DSP output"))}
         if measure{

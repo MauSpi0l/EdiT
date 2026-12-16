@@ -955,3 +955,128 @@ fn review_import_keeps_local_marks_and_undoes_one_batch() {
     drop(e);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_mastering_layer_grade_and_range() {
+    let (tmp, j, mut e) = short_project("layers");
+    let base = commands::view(&j).unwrap();
+    e.click("Color");
+    e.click("Capas");
+    e.w.audio_start = 2;
+    e.w.audio_end = 8;
+    e.w.frame = 4;
+    e.w.request(&e.ctx);
+    e.settle();
+    let before = e.w.texture_rgb.clone();
+    assert!(!before.is_empty());
+    e.click("+ Capa");
+    e.assert_healthy();
+    let trial = e.w.texture_rgb.clone();
+    assert!(before != trial && !trial.is_empty(), "{}", e.w.status);
+    e.click("Ver original");
+    assert!(before == e.w.texture_rgb);
+    e.click("Ver cambio");
+    assert!(trial == e.w.texture_rgb);
+    assert_eq!(commands::status(&j).unwrap().revision, base.status.revision);
+    e.click("Aplicar capa");
+    e.assert_healthy();
+    let v = commands::view(&j).unwrap();
+    let layers = studio::timeline_color::read(&v.document).unwrap();
+    assert_eq!(layers.len(), 1);
+    assert_eq!((layers[0].start, layers[0].end), (2, 8));
+    assert!(trial == e.w.texture_rgb);
+    let mut loaded = Editor::start(&tmp, vec![j.clone()]);
+    loaded.settle();
+    loaded.w.frame = 4;
+    loaded.w.request(&loaded.ctx);
+    loaded.settle();
+    assert!(trial == loaded.w.texture_rgb);
+    e.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(
+        commands::status(&j).unwrap().document_sha256,
+        base.status.document_sha256
+    );
+    drop(loaded);
+    drop(e);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_mastering_looks_replace_preview_without_stacking() {
+    let (tmp, j, mut e) = short_project("styles");
+    e.click("Color");
+    let before = e.w.texture_rgb.clone();
+    e.click("Estilos");
+    e.click("Cine");
+    e.assert_healthy();
+    let cinema = e.w.texture_rgb.clone();
+    assert!(!cinema.is_empty() && cinema != before);
+    e.click("Cine");
+    e.click("Noir");
+    let trial = e.w.texture_rgb.clone();
+    assert!(cinema != trial && !trial.is_empty());
+    e.click("Aplicar color");
+    e.assert_healthy();
+    let v = commands::view(&j).unwrap();
+    let grade = v
+        .document
+        .effects
+        .values()
+        .find(|f| f.domain == "color_program_v1")
+        .unwrap();
+    assert_eq!(
+        grade.parameters["program"]["nodes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(e.w.texture_rgb == trial);
+    drop(e);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_mastering_clean_duck_match_and_revert() {
+    let (tmp, j, mut e) = short_project("match");
+    let before = commands::status(&j).unwrap();
+    e.click("Audio");
+    e.click("Limpiar voz");
+    assert_eq!(e.w.mix.dsp.dialogue.hum, studio::audio_dsp::Mains::Hz60);
+    e.click("Bajar música");
+    assert_eq!(e.w.mix.dsp.dialogue.duck_db, 12.);
+    e.click("Igualar clips");
+    assert_eq!(e.w.mix.match_dialogue_lufs, Some(-23));
+    e.click("Igualar máster");
+    e.assert_healthy();
+    assert!(e.w.mastering.result.is_some(), "{}", e.w.status);
+    e.click("Deshacer igualado");
+    assert_eq!(e.w.mix.dsp.output_trim_db, 0.);
+    e.click("Guardar mezcla");
+    e.assert_healthy();
+    assert_eq!(e.w.mastering.version, 1);
+    e.click("Limpiar voz");
+    e.click("Guardar mezcla");
+    assert_eq!(e.w.mastering.version, 2);
+    let mut loaded = Editor::start(&tmp, vec![j.clone()]);
+    loaded.settle();
+    assert_eq!(loaded.w.mastering.version, 2);
+    assert_eq!(loaded.w.mix.match_dialogue_lufs, Some(-23));
+    assert_eq!(loaded.w.mix.dsp.dialogue.hum, studio::audio_dsp::Mains::Off);
+    assert_eq!(loaded.w.mix.dsp.dialogue.duck_db, 12.);
+    loaded.click("Audio");
+    loaded.click("Versiones · 2");
+    loaded.click("Mezcla 1");
+    loaded.assert_healthy();
+    assert_eq!(
+        loaded.w.mix.dsp.dialogue.hum,
+        studio::audio_dsp::Mains::Hz60
+    );
+    drop(loaded);
+    assert_eq!(commands::status(&j).unwrap().revision, before.revision);
+    drop(e);
+    std::fs::remove_dir_all(tmp).unwrap();
+}

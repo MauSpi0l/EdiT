@@ -18,9 +18,10 @@ pub(super) struct Trial {
 
 impl Workspace {
     pub(super) fn has_unsaved_clip(&self) -> bool {
-        self.selection.as_ref().is_some_and(|id| {
-            self.room.trial.saved != self.motion || self.grade_draft.changed_sdr(id).is_some()
-        })
+        self.layers.pending().is_some()
+            || self.selection.as_ref().is_some_and(|id| {
+                self.room.trial.saved != self.motion || self.grade_draft.changed_sdr(id).is_some()
+            })
     }
     fn trial_allowed(&self) -> bool {
         self.room.player.is_none()
@@ -34,6 +35,18 @@ impl Workspace {
             && self.drag.is_none()
             && self.graphic_gesture.is_none()
     }
+    fn layer_active(&self) -> bool {
+        self.room.page == Page::Color && self.layers.open && self.aux_selection.is_none()
+    }
+
+    fn can_compare(&self) -> bool {
+        if self.layer_active() {
+            self.trial_allowed() && !self.deliver_pq && self.layers.valid_preview().is_some()
+        } else {
+            self.trial_item().is_some()
+        }
+    }
+
     fn trial_item(&self) -> Option<(&str, &str)> {
         if !self.trial_allowed() {
             return None;
@@ -64,7 +77,7 @@ impl Workspace {
         }
     }
     pub(super) fn compare_clip(&mut self, ui: &mut egui::Ui) {
-        if self.has_unsaved_clip() && self.trial_item().is_some() {
+        if self.has_unsaved_clip() && self.can_compare() {
             let before = self.room.trial.before;
             if ui
                 .selectable_label(before, if before { "Ver cambio" } else { "Ver original" })
@@ -94,7 +107,7 @@ impl Workspace {
             || self.work.is_some()
             || self.shown != Some(self.frame)
             || self.room.trial.shown.is_none()
-            || self.trial_item().is_none()
+            || !self.can_compare()
             || self.next_trial().is_some()
         {
             return;
@@ -176,6 +189,16 @@ impl Workspace {
     }
 
     fn next_trial(&self) -> Option<Edit> {
+        if self.layer_active() {
+            let a = self.layers.valid_preview()?;
+            if matches!(&self.room.trial.shown,Some(Edit::SetTimelineColor{adjustment}) if adjustment==a)
+            {
+                return None;
+            }
+            return Some(Edit::SetTimelineColor {
+                adjustment: a.clone(),
+            });
+        }
         let (id, source) = self.trial_item()?;
         let shown = self.room.trial.shown.as_ref();
         if self.inspector_tab == Section::Color {
@@ -203,7 +226,7 @@ impl Workspace {
         if self.waiting || self.work.is_some() || ctx.input(|i| i.pointer.primary_down()) {
             return false;
         }
-        if self.room.trial.before || !self.has_unsaved_clip() || self.trial_item().is_none() {
+        if self.room.trial.before || !self.has_unsaved_clip() || !self.can_compare() {
             if self.room.trial.shown.is_some() {
                 self.request(ctx);
                 return true;

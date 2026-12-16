@@ -45,7 +45,7 @@ impl Workspace {
             let path = root.join(format!("Montaje-{t}.edit"));
             r.check()?;
             commands::create(&path, profile)?;
-            Ok(Done::Open(path.canonicalize()?, commands::view(&path)?))
+            Ok(Done::Open(path.canonicalize()?, commands::view(&path)?, Ok(None)))
         });
     }
     fn choose_project(&mut self, ctx: &egui::Context, mut path: PathBuf) {

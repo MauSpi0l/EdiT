@@ -3,7 +3,7 @@
 use super::*;
 use douno_linear_render::color_program::{Program,GradeNode,VisualGrade,Region,VisualQualifier};
 #[derive(Default)]
-pub struct Draft{key:Option<(u64,String,String)>,program:Option<Program>,original:Option<Program>,node:usize}
+pub struct Draft{style:super::color_layers::Swatch,key:Option<(u64,String,String)>,program:Option<Program>,original:Option<Program>,node:usize}
 fn new_sdr()->Program{Program::Sdr{nodes:vec![GradeNode::Visual{input:0,grade:Box::default()}],output:1,lut_cube:None}}
 fn new_hdr()->Program{Program::HdrAdvanced{exposure_milli_ev:0,exposure_keys:vec![],zone_milli_ev:[0;3],saturation_ppm:1000000,region:None}}
 fn curve(ui:&mut egui::Ui,name:&str,p:&mut Vec<[u32;2]>){
@@ -40,7 +40,7 @@ fn visual(ui:&mut egui::Ui,g:&mut VisualGrade){
  ui.add(egui::Slider::new(&mut g.strength_ppm,0..=1000000).text("Intensidad ppm"));
  ui.small("Se conservan claves, LUT, máscaras raster, curvas selectivas y warper existentes que no se editan aquí.");
 }
-fn basics(ui:&mut egui::Ui,g:&mut VisualGrade){
+pub(super) fn basics(ui:&mut egui::Ui,g:&mut VisualGrade){
  use super::direct::amount;
  super::wheels::compact(ui,&mut g.primaries);
  ui.horizontal_wrapped(|ui|{
@@ -59,15 +59,15 @@ impl Draft{
  }
  pub fn show(&mut self,ui:&mut egui::Ui,v:&View,id:&str,source:&str,frames:u64)->Option<Action>{
   let key=(v.status.revision,v.status.document_sha256.clone(),id.to_owned());
-  if self.key.as_ref()!=Some(&key){self.key=Some(key);self.node=0;self.program=v.document.effects.get(&format!("color:{id}")).and_then(|fx|serde_json::from_value::<Edit>(fx.parameters.clone()).ok()).and_then(|op|if let Edit::SetColorProgram{id:owner,source_sha256,program}=op{(owner==id&&source_sha256==source).then_some(program)}else{None});self.original=self.program.clone();}
+  if self.key.as_ref()!=Some(&key){self.key=Some(key);self.node=0;self.style=Default::default();self.program=v.document.effects.get(&format!("color:{id}")).and_then(|fx|serde_json::from_value::<Edit>(fx.parameters.clone()).ok()).and_then(|op|if let Edit::SetColorProgram{id:owner,source_sha256,program}=op{(owner==id&&source_sha256==source).then_some(program)}else{None});self.original=self.program.clone();}
   let mut action=None;
   let unrecoverable=self.program.is_none()&&v.document.effects.contains_key(&format!("color:{id}"));
   if !unrecoverable{
    let mut fresh=new_sdr();
    let draft=self.program.as_mut().unwrap_or(&mut fresh);
+   self.style.show(ui,draft,frames,&mut self.node);
    if let Program::Sdr{nodes,..}=draft{
     if let Some(GradeNode::Visual{grade,..})=nodes.get_mut(self.node){
-     ui.small(format!("Primarias SDR   ·   Nodo {}",self.node+1));
      basics(ui,grade);
     }
    }
@@ -80,7 +80,7 @@ impl Draft{
       Ok(_)=>{ui.label("Revisa la corrección.");},Err(e)=>{ui.label(e.to_string());}
      }}
     }
-    if ui.add_enabled(changed,egui::Button::new("Descartar")).clicked(){self.program=self.original.clone();self.node=0;}
+    if ui.add_enabled(changed,egui::Button::new("Descartar")).clicked(){self.program=self.original.clone();self.node=0;self.style=Default::default();}
     if changed{ui.small("Borrador");}
    });
   }

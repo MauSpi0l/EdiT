@@ -40,6 +40,14 @@ jobs:
           cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio av_native
       - name: Real native retime audio provider acceptance
         run: cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio native_retime_audio_provider
+      - name: Dialogue, color, mix history and retime delivery
+        run: |
+          cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio audio_dsp
+          cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio clip_level
+          cargo +1.85.0 test --locked -p douno-studio --test audio_dsp --test audio_graph --test audio_block_cache
+          cargo +1.85.0 test --locked -p douno-studio --test commands --features native-retime-audio mastering_ -- --ignored --test-threads=2
+      - name: Native workspace with real local media and simulated input
+        run: cargo +1.85.0 test --locked -p douno-studio --bin douno-studio --features desktop,native-retime-audio desktop_mastering -- --ignored --test-threads=2
   native-mf-windows:
     if: github.head_ref == 'feat/rhythm-studio-r0'
     runs-on: windows-latest
@@ -63,4 +71,4 @@ jobs:
       - name: Rust toolchain
         run: rustup toolchain install 1.85.0 --profile minimal
       - name: Check Studio desktop integration with native audio candidate
-        run: cargo +1.85.0 check --locked -p douno-studio --features desktop,native-retime-audio
+        run: cargo +1.85.0 check --locked -p douno-studio --features desktop,native-audio,native-retime-audio
