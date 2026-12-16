@@ -33,3 +33,10 @@ jobs:
         run: cargo +1.85.0 test --locked -p douno-media-io --lib pcm_packing_vectors
       - name: Motion interpolation tests
         run: cargo +1.85.0 test --locked -p douno-linear-render --lib flow_bridge
+      - name: Native audiovisual clock and DSP
+        run: |
+          cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio pcm_native
+          cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio timebase
+          cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio av_native
+      - name: Real native retime audio provider acceptance
+        run: cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio native_retime_audio_provider
