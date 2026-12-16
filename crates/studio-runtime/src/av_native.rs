@@ -80,3 +80,41 @@ impl VideoSampler{
   assert_eq!(calls,3);assert_eq!(o[0].rgb,[2.;3]);
  }
 }
+
+/// File-level acceptance of the native clock, nearest sampling, PCM retime
+/// and native storage. No provider process and no compressed codec claim.
+#[test]fn native_av_file_roundtrip(){
+ use std::io::Write;
+ use douno_core::time::Rate;
+ use douno_media_io::{native::Y4m,pcm24};
+ let stage=crate::Temp::new(&std::env::temp_dir()).unwrap();
+ let video=stage.0.join("source.y4m");let audio=stage.0.join("source.wav");
+ let mut f=std::fs::File::create(&video).unwrap();
+ f.write_all(b"YUV4MPEG2 W32 H32 F30:1 Ip A1:1 C420jpeg\n").unwrap();
+ for i in 0..60u8{f.write_all(b"FRAME\n").unwrap();f.write_all(&[16+i;1024]).unwrap();f.write_all(&[128;512]).unwrap();}
+ drop(f);
+ let pcm:Vec<f32>=(0..96000).flat_map(|i|{let x=0.5*(i as f64*440.*std::f64::consts::TAU/48000.).sin()as f32;[x,-x]}).collect();
+ pcm24::write_stereo(&mut std::fs::File::create(&audio).unwrap(),&pcm).unwrap();
+ let mut v=Y4m::open_strict(&video).unwrap();
+ let pts:Vec<i64>=(0..v.frame_count()).map(|i|i as i64*1600).collect();
+ let index=FrameIndex::new(&pts,v.duration()as i64).unwrap();
+ let plan=Plan::new(Clock::new(Rate::FPS_60).unwrap(),60,0,1250,v.duration()).unwrap();
+ let out_video=stage.0.join("out.y4m");let mut f=std::fs::File::create(&out_video).unwrap();
+ f.write_all(b"YUV4MPEG2 W32 H32 F60:1 Ip A1:1 C420jpeg\n").unwrap();
+ let mut buf=Vec::new();
+ for i in 0..plan.frames(){
+  let(a,b,t)=plan.picture(&index,i).unwrap();v.read_ordinal(if t<0.5{a}else{b},&mut buf).unwrap();
+  f.write_all(b"FRAME\n").unwrap();f.write_all(&buf).unwrap();
+ }
+ drop(f);
+ let mut raw=Vec::new();pcm24::decode(&audio,0,72000,&mut raw,||false).unwrap();
+ let decoded:Vec<f32>=raw.chunks_exact(4).map(|x|f32::from_le_bytes(x.try_into().unwrap())).collect();
+ let samples=plan.audio(&decoded,2,48000,&||false).unwrap();
+ let out_audio=stage.0.join("out.wav");pcm24::write_stereo(&mut std::fs::File::create(&out_audio).unwrap(),&samples).unwrap();
+ let mut picture=Y4m::open_strict(&out_video).unwrap();assert_eq!(picture.frame_count(),60);assert_eq!(picture.duration(),48000);
+ picture.read_ordinal(59,&mut buf).unwrap();assert_eq!(buf[0],53);
+ let mut result=Vec::new();pcm24::decode(&out_audio,0,48000,&mut result,||false).unwrap();assert_eq!(result.len(),48000*8);
+ assert!(pcm24::decode(&out_audio,48000,1,&mut Vec::new(),||false).is_err());
+ let v:Vec<f32>=result.chunks_exact(8).map(|x|f32::from_le_bytes(x[..4].try_into().unwrap())).collect();
+ let count=v.windows(2).filter(|p|p[0]<=0.&&p[1]>0.).count();assert!((count as i32-440).abs()<10);
+}
