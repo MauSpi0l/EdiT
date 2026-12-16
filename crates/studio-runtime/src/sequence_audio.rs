@@ -126,7 +126,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     let scratch=Temp::new(parent(out))?;let dir=&scratch.0;
     let mut manifest=audio_graph::Manifest{schema:1,sample_rate:48000,frames:total,master_gain:mix.master_gain,
         buses:vec![audio_graph::Bus{id:"dialogue".into(),gain:mix.dialogue_bus_gain},audio_graph::Bus{id:"music".into(),gain:mix.music_bus_gain.unwrap_or(original.music_gain)}],tracks:vec![]};
-    let mut pcm24_ranges=0usize;let mut map=Vec::new();let mut hits=0usize;let mut prepared=0usize;let mut used=0u64;let mut dly=None;
+    let mut pcm24_ranges=0usize;let mut native_music_ranges=0usize;let mut map=Vec::new();let mut hits=0usize;let mut prepared=0usize;let mut used=0u64;let mut dly=None;
     let mut source_alignment=HashSet::new();let mut provider=None;let mut noise_hash=None;
     let music_id=if original.music.is_empty(){None}else{Some(hash(Path::new(&original.music))?)};
     let roles=crate::roles::Roles::load(&doc)?;
@@ -198,8 +198,14 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
                 // Decode from the loop origin, then trim in the output sample domain.
                 // This retains the same loop phase for partial exports; no legacy fade/ducking.
                 let a=a.max(preparation_start);let z=z.min(end);let bytes=charge(&mut used,z-a)?;
+                if cfg!(feature="native-retime-audio")&&douno_media_io::pcm24::supports_loop(Path::new(&original.music)){
+                    let mut raw=File::create(&target)?;
+                    douno_media_io::pcm24::decode_loop(Path::new(&original.music),a,z-a,&mut raw,||r.check().is_err())?;
+                    drop(raw);native_music_ranges+=1;
+                }else{
                 let filter=format!("aresample=48000,aformat=channel_layouts=stereo,atrim=start_sample={a}:end_sample={z},asetpts=PTS-STARTPTS");
                 r.ff(ss(&["-stream_loop","-1","-i",&original.music,"-map","0:a:0","-vn","-af",&filter,"-t",&format!("{:.9}",(z-a)as f64/48000.),"-ac","2","-ar","48000","-f","f32le",&strpath(&target)?]),None,false)?;
+                }
                 if fs::metadata(&target)?.len()!=bytes{return Err(err("Music loop range length mismatch"))}
                 track.clips.push(audio_graph::Clip{path:file.into(),sha256:hash(&target)?,at:a,source_start:0,frames:z-a,gain_start:1.,gain_end:1.});
             }
@@ -226,7 +232,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     let current=commands::status(journal)?;
     if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audio export"))}
     let controls_sha256=key(mix)?;
-    let result=json!({"provider":"journal_v2_native_range_audio","native_pcm24_ranges":pcm24_ranges,"revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.dsp.active(){Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
+    let result=json!({"provider":"journal_v2_native_range_audio","native_pcm24_ranges":pcm24_ranges,"native_music_ranges":native_music_ranges,"revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.dsp.active(){Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
     r.check()?;fs::hard_link(pcm,out)?;Ok(result)
 }
 
