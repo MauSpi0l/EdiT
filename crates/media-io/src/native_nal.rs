@@ -34,6 +34,9 @@ impl<'a> Bits<'a>{
   if n>32||self.pos.checked_add(n as usize).is_none_or(|end|end>self.data.len().saturating_mul(8)){return Err("Bitstream exhausted".into());}
   let mut v=0;for _ in 0..n{v=(v<<1)|u32::from((self.data[self.pos/8]>>(7-self.pos%8))&1);self.pos+=1;}Ok(v)
  }
+ pub fn position(&self)->usize{self.pos}
+ pub fn remaining(&self)->usize{self.data.len().saturating_mul(8).saturating_sub(self.pos)}
+ pub fn trailing_bits(&mut self)->Result<()>{if self.read(1)?!=1{return Err("Missing RBSP stop bit".into());}while self.pos%8!=0{if self.read(1)?!=0{return Err("Invalid RBSP alignment".into());}}if self.remaining()!=0{return Err("Unexpected RBSP data".into());}Ok(())}
  pub fn ue(&mut self)->Result<u32>{let mut z=0;while self.read(1)?==0{z+=1;if z>31{return Err("Exp-Golomb overflow".into());}}Ok(((1u32<<z)-1)+self.read(z)?)}
  pub fn se(&mut self)->Result<i32>{let n=self.ue()?;let m=i32::try_from((u64::from(n)+1)/2)?;Ok(if n%2==0{-m}else{m})}
 }
