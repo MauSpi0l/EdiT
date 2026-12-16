@@ -63,7 +63,7 @@ impl VideoSampler{
  }
 }
 #[cfg(test)]mod tests{
- use super::*;use douno_core::Rate;
+ use super::*;use douno_core::time::Rate;
  #[test]fn native_av_exact_ntsc(){
   let c=Clock::new(Rate::FPS_29_97).unwrap();let p=Plan::new(c,30,0,1250,100000).unwrap();
   assert_eq!(p.output_samples(),48048);assert_eq!(p.consumed_samples(),60060);
