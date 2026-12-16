@@ -1,6 +1,7 @@
 //! Local retimed derivative. Rust owns identity, rational timing, cancellation,
 //! media admission and one atomic edit. The existing FFmpeg provider performs
-//! motion-compensated interpolation and pitch-preserving audio time stretch.
+//! motion-compensated interpolation; native-retime-audio optionally stages Rust DSP.
+//! FFmpeg remains the decoder and encoder for this candidate.
 //! Only explicitly tagged 8-bit SDR 4:2:0 is admitted in this first route.
 use crate::{commands::{self,Action,Edit,Request,View}, err, hash, media_ingestion, timebase::Clock, Result, Runner, Temp};
 use douno_core::project_v2::{Role,Source};
@@ -72,15 +73,28 @@ pub fn apply(j:&Path,id:&str,revision:u64,digest:&str,settings:Settings,r:&Runne
         "minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
     }else{"fps=60:round=near"};
     let vf=format!("setpts=PTS-STARTPTS,trim=start={}:end={},setpts=(PTS-STARTPTS)*1000/{speed},{sampler},trim=end_frame={count},setpts=PTS-STARTPTS",seconds(first),seconds(limit));
-    let mut args=crate::ss(&["-protocol_whitelist","file,pipe","-format_whitelist",douno_media_io::format_router::LOCAL_FORMATS,"-i",&crate::strpath(&source)?,
-        "-map","0:v:0","-vf",&vf,"-r","60","-fps_mode","cfr","-c:v","libx264","-preset","fast","-crf","0","-pix_fmt","yuv420p",
+    let mut args=crate::ss(&["-protocol_whitelist","file,pipe","-format_whitelist",douno_media_io::format_router::LOCAL_FORMATS,"-i",&crate::strpath(&source)?]);
+    #[cfg(feature="native-retime-audio")]
+    if asset.audio {
+        let a=audio[0];let rate=a["sample_rate"].as_str().and_then(|v|v.parse::<u32>().ok()).ok_or("Missing native audio rate")?;
+        let ch=a["channels"].as_u64().ok_or("Missing channel count")? as usize;
+        let native=stage.0.join("retimed.f32");
+        let timing=crate::av_native::Plan::new(Clock::new(douno_core::Rate::FPS_60)?,count,first,speed,limit)?;
+        prepare_native_audio(&source,&stage.0,&native,first,limit,&timing,rate,ch,r)?;
+        args.extend(crate::ss(&["-f","f32le","-ar","48000","-ac",&ch.to_string(),"-i",&crate::strpath(&native)?]));
+    }
+    args.extend(crate::ss(&["-map","0:v:0","-vf",&vf,"-r","60","-fps_mode","cfr","-c:v","libx264","-preset","fast","-crf","0","-pix_fmt","yuv420p",
         "-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",
-        "-video_track_timescale","48000","-use_editlist","0"]);
+        "-video_track_timescale","48000","-use_editlist","0"]));
     if asset.audio {
         // atempo preserves pitch rather than changing the sample playback rate.
         // Bounded padding accommodates filter latency, never an unbounded tail.
+        #[cfg(not(feature="native-retime-audio"))]
         let af=format!("asetpts=PTS-STARTPTS,atrim=start={}:end={},asetpts=PTS-STARTPTS,aresample=48000,atempo={:.6},apad=pad_len=4800,atrim=end_sample={output},asetpts=PTS-STARTPTS",seconds(first),seconds(first+consumed),speed as f64/1000.);
+        #[cfg(not(feature="native-retime-audio"))]
         args.extend(crate::ss(&["-map","0:a:0","-af",&af,"-c:a","pcm_s24le","-ar","48000"]));
+        #[cfg(feature="native-retime-audio")]
+        args.extend(crate::ss(&["-map","1:a:0","-c:a","pcm_s24le","-ar","48000"]));
     }else{args.push("-an".into());}
     args.push(crate::strpath(&dest)?);
     r.ff(args,None,false)?;
@@ -120,4 +134,42 @@ mod tests{
         assert_eq!(plan(48001,1250).unwrap(),(49600,62000,74000));
         assert!(plan(0,1000).is_err());assert!(plan(48000,2001).is_err());
     }
+}
+
+#[cfg(feature="native-retime-audio")]
+fn prepare_native_audio(source:&Path,stage:&Path,dest:&Path,first:u64,limit:u64,plan:&crate::av_native::Plan,rate:u32,ch:usize,r:&Runner)->Result<()>{
+    use std::io::{Read,Write};
+    if !(8000..=192000).contains(&rate)||!(1..=2).contains(&ch)||limit<=first{return Err(err("Unsupported native audio window"));}
+    let a=u128::from(first)*u128::from(rate);
+    if a%48000!=0{return Err(err("Source audio origin is not sample aligned"));}
+    let a=u64::try_from(a/48000)?;
+    let b=u64::try_from((u128::from(limit)*u128::from(rate)).div_ceil(48000))?;
+    let frames=b.checked_sub(a).ok_or("Audio window overflow")?;
+    let samples=usize::try_from(frames)?.checked_mul(ch).ok_or("PCM window overflow")?;
+    if samples>16_000_000{return Err(err("PCM window budget"));}
+    let raw=stage.join("source-window.f32");
+    // Provider decodes native-rate samples, without resampling or tempo filters.
+    let af=format!("asetpts=PTS-STARTPTS,atrim=start_sample={a}:end_sample={b}");
+    r.ff(crate::ss(&["-protocol_whitelist","file,pipe","-format_whitelist",douno_media_io::format_router::LOCAL_FORMATS,
+        "-i",&crate::strpath(source)?,"-map","0:a:0","-vn","-af",&af,"-c:a","pcm_f32le","-f","f32le",&crate::strpath(&raw)?]),None,false)?;
+    let mut file=std::fs::File::open(&raw)?;
+    if file.metadata()?.len()!=samples as u64*4{return Err(err("Decoded PCM window incomplete"));}
+    let mut pcm=Vec::with_capacity(samples);let mut buf=[0u8;8192];let mut left=samples*4;
+    while left>0{r.check()?;let n=left.min(buf.len());file.read_exact(&mut buf[..n])?;for x in buf[..n].chunks_exact(4){pcm.push(f32::from_le_bytes(x.try_into()?));}left-=n;}
+    let out=plan.audio(&pcm,ch,rate,&||r.check().is_err())?;
+    if out.len()!=usize::try_from(plan.output_samples())?*ch{return Err(err("Native audio duration mismatch"));}
+    let mut file=std::io::BufWriter::new(std::fs::File::create(dest)?);
+    for block in out.chunks(2048){r.check()?;for v in block{file.write_all(&v.to_le_bytes())?;}}
+    file.flush()?;Ok(())
+}
+#[cfg(all(test,feature="native-retime-audio"))]
+#[test]fn native_retime_audio_provider(){
+    let r=Runner::default();let stage=Temp::new(&std::env::temp_dir()).unwrap();
+    let source=stage.0.join("tone.wav");let dest=stage.0.join("out.f32");
+    r.ff(crate::ss(&["-f","lavfi","-i","sine=frequency=440:sample_rate=44100:duration=2","-c:a","pcm_s16le",&crate::strpath(&source).unwrap()]),None,false).unwrap();
+    let plan=crate::av_native::Plan::new(Clock::new(douno_core::Rate::FPS_60).unwrap(),60,0,1250,72000).unwrap();
+    prepare_native_audio(&source,&stage.0,&dest,0,72000,&plan,44100,1,&r).unwrap();
+    let raw=std::fs::read(dest).unwrap();assert_eq!(raw.len(),48000*4);
+    let samples:Vec<f32>=raw.chunks_exact(4).map(|x|f32::from_le_bytes(x.try_into().unwrap())).collect();
+    let n=samples.windows(2).filter(|x|x[0]<=0.&&x[1]>0.).count();assert!((n as i32-440).abs()<10);
 }
