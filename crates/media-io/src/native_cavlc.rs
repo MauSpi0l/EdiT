@@ -43,7 +43,12 @@ const RUNS:&[&[u32]]=&[&[3,2],
 
 fn vlc(b:&mut Bits<'_>,table:&[u32])->Result<usize>{
  let mut code=1u32;
- for _ in 0..16{code=(code<<1)|b.read(1)?;if let Some(i)=table.iter().position(|&v|v==code){return Ok(i);}}
+ for _ in 0..16{
+  code=(code<<1)|b.read(1)?;
+  if let Some(i)=table.iter().position(|&v|v==code){return Ok(i);}
+  let width=32-code.leading_zeros();
+  if !table.iter().any(|&v|{let n=32-v.leading_zeros();n>width&&(v>>(n-width))==code}){return Err("Invalid CAVLC prefix".into());}
+ }
  Err("Invalid CAVLC VLC".into())
 }
 pub fn neighbor_context(a:Option<u8>,b:Option<u8>)->Result<i8>{
@@ -93,4 +98,39 @@ pub fn residual(b:&mut Bits<'_>,nc:i8,max:u8)->Result<([i32;16],u8)>{
  assert!(residual(&mut Bits::new(&[]),0,16).is_err());
  assert_eq!(coeff_token(&mut Bits::new(&[0b00001100]),8).unwrap(),(0,0));
  }
+}
+
+/// Neighbor counts for a raster block grid. Slice boundaries are represented
+/// by unavailable entries, including when another slice has decoded that block.
+pub struct NeighborGrid{width:usize,height:usize,counts:Vec<Option<u8>>}
+impl NeighborGrid{
+ pub fn new(width:usize,height:usize)->Result<Self>{
+  let n=width.checked_mul(height).ok_or("CAVLC grid overflow")?;
+  if n==0||n>1_048_576{return Err("CAVLC grid budget".into());}
+  Ok(Self{width,height,counts:vec![None;n]})
+ }
+ pub fn context(&self,x:usize,y:usize)->Result<i8>{
+  if x>=self.width||y>=self.height{return Err("Block outside CAVLC grid".into());}
+  let i=y*self.width+x;
+  neighbor_context(if x>0{self.counts[i-1]}else{None},if y>0{self.counts[i-self.width]}else{None})
+ }
+ pub fn decode(&mut self,b:&mut Bits<'_>,x:usize,y:usize,max:u8)->Result<[i32;16]>{
+  let nc=self.context(x,y)?;let i=y*self.width+x;
+  if self.counts[i].is_some(){return Err("Duplicate residual block".into());}
+  let (out,n)=residual(b,nc,max)?;self.counts[i]=Some(n);Ok(out)
+ }
+ pub fn mark_zero(&mut self,x:usize,y:usize)->Result<()>{
+  self.context(x,y)?;let i=y*self.width+x;
+  if self.counts[i].is_some(){return Err("Duplicate residual block".into());}self.counts[i]=Some(0);Ok(())
+ }
+ pub fn reset_slice(&mut self){self.counts.fill(None);}
+}
+#[test]fn native_cavlc_grid_and_multiblock(){
+ let mut g=NeighborGrid::new(2,2).unwrap();
+ let mut b=Bits::new(&[0b01001010]); // first block: +1 at scan position 2, next empty.
+ assert_eq!(g.decode(&mut b,0,0,16).unwrap()[2],1);
+ assert_eq!(g.context(1,0).unwrap(),1);
+ assert_eq!(g.decode(&mut b,1,0,16).unwrap(),[0;16]);
+ assert_eq!(g.context(1,1).unwrap(),0);
+ assert!(g.mark_zero(1,0).is_err());g.reset_slice();assert_eq!(g.context(1,0).unwrap(),0);
 }
