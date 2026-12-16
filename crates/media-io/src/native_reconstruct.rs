@@ -346,3 +346,65 @@ impl Arithmetic<'_>{
  let mut z=Arithmetic::new(&[0xfe,0x80]).unwrap(); // 509
  assert!(z.terminate().unwrap());assert!(z.is_terminated());assert!(z.bypass().is_err());
 }
+
+/// AVC quarter-luma prediction, using the normative six-tap half-pel
+/// kernel and rounded averages. Coordinates are in quarter samples.
+pub fn avc_qpel(p:&[u16],w:usize,h:usize,x4:i64,y4:i64,bits:u8)->Result<u16>{
+ let x=x4.div_euclid(2);let y=y4.div_euclid(2);
+ let get=|a,b|avc_halfpel(p,w,h,a,b,bits);
+ let avg=|a:u16,b:u16|((u32::from(a)+u32::from(b)+1)>>1)as u16;
+ match(x4.rem_euclid(2),y4.rem_euclid(2)){
+  (0,0)=>get(x,y),
+  (1,0)=>Ok(avg(get(x,y)?,get(x+1,y)?)),
+  (0,1)=>Ok(avg(get(x,y)?,get(x,y+1)?)),
+  _=>{
+   let hx=x4.div_euclid(4)*2+1;let hy=y4.div_euclid(4)*2+1;
+   let ix=x4.div_euclid(4)*2+if x4.rem_euclid(4)==3{2}else{0};
+   let iy=y4.div_euclid(4)*2+if y4.rem_euclid(4)==3{2}else{0};
+   Ok(avg(get(hx,iy)?,get(ix,hy)?))
+  }
+ }
+}
+/// AVC 4:2:0 chroma prediction. Coordinates in eighth chroma samples.
+pub fn avc_chroma_eighth(p:&[u16],w:usize,h:usize,x8:i64,y8:i64,bits:u8)->Result<u16>{
+ let max=peak(bits)?;
+ if w==0||h==0||w>16384||h>16384||w.checked_mul(h)!=Some(p.len()){return Err("Invalid chroma plane".into());}
+ let x=x8.div_euclid(8);let y=y8.div_euclid(8);
+ let fx=x8.rem_euclid(8);let fy=y8.rem_euclid(8);
+ let get=|a:i64,b:i64|->Result<i64>{let v=p[b.clamp(0,h as i64-1)as usize*w+a.clamp(0,w as i64-1)as usize];if v>max{return Err("Invalid chroma sample".into());}Ok(i64::from(v))};
+ Ok((((8-fx)*(8-fy)*get(x,y)?+fx*(8-fy)*get(x+1,y)?+(8-fx)*fy*get(x,y+1)?+fx*fy*get(x+1,y+1)?+32)>>6)as u16)
+}
+// H.265 inter-prediction filter coefficients, all phases sum to 64.
+const HEVC_LUMA:[[i64;8];4]=[
+ [0,0,0,64,0,0,0,0],[-1,4,-10,58,17,-5,1,0],
+ [-1,4,-11,40,40,-11,4,-1],[0,1,-5,17,58,-10,4,-1]];
+const HEVC_CHROMA:[[i64;4];8]=[
+ [0,64,0,0],[-2,58,10,-2],[-4,54,16,-2],[-6,46,28,-4],
+ [-4,36,36,-4],[-4,28,46,-6],[-2,16,54,-4],[-2,10,58,-2]];
+/// HEVC unweighted single-reference prediction, Main/Main10.
+/// Coordinates in quarter luma or eighth chroma samples. Internal precision
+/// is retained between passes. Weighted/bi-prediction is not covered.
+pub fn hevc_fractional(p:&[u16],w:usize,h:usize,x:i64,y:i64,bits:u8,chroma:bool)->Result<u16>{
+ if !matches!(bits,8|10)||w==0||h==0||w>16384||h>16384||w.checked_mul(h)!=Some(p.len()){return Err("Invalid HEVC interpolation domain".into());}
+ let max=peak(bits)?;let phase=if chroma{8}else{4};let (ix,iy)=(x.div_euclid(phase),y.div_euclid(phase));
+ let (fx,fy)=(x.rem_euclid(phase)as usize,y.rem_euclid(phase)as usize);
+ let (kx,ky,origin):(&[i64],&[i64],i64)=if chroma{(&HEVC_CHROMA[fx],&HEVC_CHROMA[fy],-1)}else{(&HEVC_LUMA[fx],&HEVC_LUMA[fy],-3)};
+ let shift=bits-8;let final_shift=12-shift;
+ let mut sum=0i64;
+ for(j,&wy)in ky.iter().enumerate(){if wy==0{continue;}let row=(iy+j as i64+origin).clamp(0,h as i64-1)as usize;let mut v=0i64;
+  for(i,&wx)in kx.iter().enumerate(){if wx==0{continue;}let col=(ix+i as i64+origin).clamp(0,w as i64-1)as usize;let z=p[row*w+col];if z>max{return Err("Invalid HEVC reference sample".into());}v+=wx*i64::from(z);}
+  sum+=wy*(v>>shift);
+ }
+ Ok(((sum+(1i64<<(final_shift-1)))>>final_shift).clamp(0,i64::from(max))as u16)
+}
+#[test]fn native_fractional_prediction_vectors(){
+ let flat=[511;16];for y in -8..20{for x in -8..20{
+ assert_eq!(avc_qpel(&flat,4,4,x,y,10).unwrap(),511);
+ assert_eq!(hevc_fractional(&flat,4,4,x,y,10,false).unwrap(),511);
+ assert_eq!(hevc_fractional(&flat,4,4,x,y,10,true).unwrap(),511);
+ }}
+ let p=[0,64,128,192];assert_eq!(avc_chroma_eighth(&p,2,2,4,4,8).unwrap(),96);
+ let ramp:Vec<u16>=(0..16).flat_map(|_|(0..16).map(|x|x*16)).collect();
+ for f in 0..4{assert_eq!(hevc_fractional(&ramp,16,16,28+f,28,8,false).unwrap(),(112+4*f)as u16);}
+ assert!(hevc_fractional(&[1024],1,1,0,0,10,false).is_err());
+}
