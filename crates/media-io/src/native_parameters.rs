@@ -257,3 +257,20 @@ pub fn avc_slice_identity(nal:&[u8],s:&Sequence,p:&AvcPictureTools)->Result<AvcS
  if p.redundant{bound(b.ue()?,127)?;}
  Ok(AvcSliceIdentity{first_mb,slice_type,pps,frame_num,field,bottom,idr_id,poc_lsb,delta_poc,header_prefix_bits:b.position()})
 }
+
+/// Progressive AVC I-slice header, including reference marking and deblocking.
+/// Non-IDR reference marking (MMCO), SI and field pictures are rejected here.
+#[derive(Debug,PartialEq,Eq)]pub struct AvcIntraHeader{pub identity:AvcSliceIdentity,pub qp:i32,pub deblock_idc:Option<u32>,pub data_bit:usize}
+pub fn avc_idr_intra_header(nal:&[u8],s:&Sequence,p:&AvcPictureTools)->Result<AvcIntraHeader>{
+ let identity=avc_slice_identity(nal,s,p)?;
+ if native_nal::nal(Codec::Avc,nal)?.kind!=5||identity.slice_type!=2||identity.field||s.progressive_only!=Some(true)||identity.frame_num!=0{return Err("Unsupported AVC intra header domain".into());}
+ if nal[0]&0x60==0{return Err("IDR must be reference picture".into());}
+ let data=native_nal::rbsp(&nal[1..])?;let mut b=Bits::new(&data);
+ skip(&mut b,u32::try_from(identity.header_prefix_bits)?)?;
+ b.read(1)?;b.read(1)?; // no_output_of_prior_pics_flag, long_term_reference_flag
+ let qp=26i32.checked_add(p.init_qp_minus26).and_then(|v|v.checked_add(b.se().ok()?)).ok_or("Invalid slice QP")?;
+ let min_qp=-6*(s.luma_bits as i32-8);if !(min_qp..=51).contains(&qp){return Err("Slice QP outside depth".into());}
+ let deblock_idc=if p.deblocking{let idc=bound(b.ue()?,2)?;if idc!=1{for _ in 0..2{if !(-6..=6).contains(&b.se()?){return Err("Invalid deblocking offset".into());}}}Some(idc)}else{None};
+ if p.cabac{while b.position()%8!=0{if b.read(1)?!=1{return Err("Invalid CABAC alignment".into());}}}
+ Ok(AvcIntraHeader{identity,qp,deblock_idc,data_bit:b.position()})
+}
