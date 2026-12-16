@@ -447,3 +447,38 @@ pub fn reconstruct_block(plane:&mut[u16],stride:usize,x:usize,y:usize,w:usize,h:
  assert_eq!(d,[1,2,2,2,2,3,4,5,2,4,5,6,2,5,6,7]);
  let mut p=[0;16];reconstruct_block(&mut p,4,1,1,2,2,&[100;4],&[-101,0,20,999],8).unwrap();assert_eq!(p,[0,0,0,0,0,0,100,0,0,120,255,0,0,0,0,0]);
 }
+
+/// Strong AVC luma deblocking for bS=4. Caller supplies normative thresholds
+/// and determines edge eligibility, including slice boundary restrictions.
+pub fn avc_deblock_strong(edge:[u16;8],bits:u8,alpha:u16,beta:u16)->Result<[u16;8]>{
+ let max=peak(bits)?;if edge.iter().any(|&v|v>max){return Err("Invalid edge sample".into());}
+ let [p3,p2,p1,p0,q0,q1,q2,q3]=edge.map(i32::from);
+ let a=i32::from(alpha);let b=i32::from(beta);
+ if (p0-q0).abs()>=a||(p1-p0).abs()>=b||(q1-q0).abs()>=b{return Ok(edge);}
+ let smooth=(p0-q0).abs()<((a>>2)+2);
+ let sp=smooth&&(p2-p0).abs()<b;let sq=smooth&&(q2-q0).abs()<b;
+ let mut out=edge;
+ out[3]=if sp{((p2+2*p1+2*p0+2*q0+q1+4)>>3)as u16}else{((2*p1+p0+q1+2)>>2)as u16};
+ out[4]=if sq{((q2+2*q1+2*q0+2*p0+p1+4)>>3)as u16}else{((2*q1+q0+p1+2)>>2)as u16};
+ if sp{out[1]=((2*p3+3*p2+p1+p0+q0+4)>>3)as u16;out[2]=((p2+p1+p0+q0+2)>>2)as u16;}
+ if sq{out[6]=((2*q3+3*q2+q1+q0+p0+4)>>3)as u16;out[5]=((q2+q1+q0+p0+2)>>2)as u16;}
+ Ok(out)
+}
+/// HEVC normal luma edge filter for a caller-admitted edge. The enclosing
+/// decoder must derive beta/tC, boundary strength, segment decision and
+/// side eligibility from the actual coding syntax.
+pub fn hevc_deblock_normal(edge:[u16;6],bits:u8,tc:u16,second_p:bool,second_q:bool)->Result<[u16;6]>{
+ let max=peak(bits)?;if edge.iter().any(|&v|v>max){return Err("Invalid edge sample".into());}
+ let [p2,p1,p0,q0,q1,q2]=edge.map(i32::from);let tc=i32::from(tc);
+ let d=(9*(q0-p0)-3*(q1-p1)+8)>>4;
+ if d.abs()>=10*tc{return Ok(edge);}
+ let d=d.clamp(-tc,tc);let t=tc>>1;let clip=|v:i32|v.clamp(0,i32::from(max))as u16;
+ let dp=((((p2+p0+1)>>1)-p1+d)>>1).clamp(-t,t);
+ let dq=((((q2+q0+1)>>1)-q1-d)>>1).clamp(-t,t);
+ Ok([edge[0],clip(p1+if second_p{dp}else{0}),clip(p0+d),clip(q0-d),clip(q1+if second_q{dq}else{0}),edge[5]])
+}
+#[test]fn native_deblock_strong_normal(){
+ let flat=[512;8];assert_eq!(avc_deblock_strong(flat,10,40,20).unwrap(),flat);
+ let edge=[100,100,100,100,104,104,104,104];let out=avc_deblock_strong(edge,8,40,20).unwrap();assert_eq!(out,[100,101,101,102,103,103,104,104]);
+ let e=[100,100,100,104,104,104];assert_eq!(hevc_deblock_normal(e,8,4,true,true).unwrap(),[100,100,102,102,103,104]);
+}
