@@ -53,3 +53,5 @@ pub mod native_reconstruct;
 pub mod native_surface;
 
 pub mod native_cavlc;
+
+pub mod native_slice;
