@@ -24,7 +24,14 @@ fn fixture(name:&str,codec:&str,pix:&str)->PathBuf{
    let bytes=s.read(vi,i,&||false).unwrap();let units=native_nal::length_prefixed(codec,&bytes,width).unwrap();
    let mut slices=0;for u in units{
     if (codec==Codec::Avc&&matches!(u.kind,1|5))||(codec==Codec::Hevc&&u.kind<=31){
-     let prefix=native_parameters::slice_prefix(codec,u.bytes).unwrap();bank.resolve(prefix.pps).unwrap();slices+=1;
+     let prefix=native_parameters::slice_prefix(codec,u.bytes).unwrap();let (_,seq)=bank.resolve(prefix.pps).unwrap();slices+=1;
+     if codec==Codec::Avc&&u.kind==5{
+      let config=s.tracks()[vi].decoder_config().unwrap().unwrap();
+      let pps=config.sets.iter().filter(|n|n.kind==8).map(|n|native_parameters::avc_picture_tools(n.bytes).unwrap()).find(|p|p.id==prefix.pps).unwrap();
+      let header=native_parameters::avc_idr_intra_header(u.bytes,seq,&pps).unwrap();
+      assert_eq!(header.identity.frame_num,0);assert_eq!(header.identity.slice_type,2);
+      assert!(header.data_bit>header.identity.header_prefix_bits);
+     }
     }
    }assert!(slices>0);
   }
