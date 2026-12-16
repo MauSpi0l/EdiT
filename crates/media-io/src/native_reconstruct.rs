@@ -480,5 +480,35 @@ pub fn hevc_deblock_normal(edge:[u16;6],bits:u8,tc:u16,second_p:bool,second_q:bo
 #[test]fn native_deblock_strong_normal(){
  let flat=[512;8];assert_eq!(avc_deblock_strong(flat,10,40,20).unwrap(),flat);
  let edge=[100,100,100,100,104,104,104,104];let out=avc_deblock_strong(edge,8,40,20).unwrap();assert_eq!(out,[100,101,101,102,103,103,104,104]);
- let e=[100,100,100,104,104,104];assert_eq!(hevc_deblock_normal(e,8,4,true,true).unwrap(),[100,100,102,102,103,104]);
+ let e=[100,100,100,104,104,104];assert_eq!(hevc_deblock_normal(e,8,4,true,true).unwrap(),[100,101,102,102,103,104]);
+}
+
+/// Flat scaling matrix AVC ordinary 4x4 residual. QP is QP' (including
+/// bit-depth offset). Intra16 DC, chroma DC and custom scaling lists require
+/// their own normative paths and must not be routed through this function.
+pub fn avc_flat_dequant4(scan:[i32;16],qp_prime:u8)->Result<[i32;16]>{
+ if qp_prime>75{return Err("Invalid AVC QP prime".into());}
+ const ZIG:[usize;16]=[0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15];
+ const V:[[i64;3];6]=[[10,13,16],[11,14,18],[13,16,20],[14,18,23],[16,20,25],[18,23,29]];
+ let mut out=[0;16];let q=usize::from(qp_prime/6);let row=V[usize::from(qp_prime%6)];
+ for (i,&v) in scan.iter().enumerate(){
+  let k=ZIG[i];let category=(k%4)%2+(k/4)%2;
+  let scaled=i64::from(v)*row[category]*(1i64<<q);
+  out[k]=i32::try_from(scaled)?;
+ }Ok(out)
+}
+/// Ordinary 4x4 CAVLC residual -> inverse scaling -> inverse transform ->
+/// reconstructed block. Caller supplies the resolved prediction and flat
+/// scaling-matrix admission. No slice type or transform flags are inferred.
+pub fn reconstruct_cavlc4(bits:&mut Bits<'_>,nc:i8,qp_prime:u8,prediction:[u16;16],depth:u8)->Result<([u16;16],u8)>{
+ if !(0..=16).contains(&nc)||!matches!(depth,8|10)||qp_prime>51+6*(depth-8){return Err("Unsupported CAVLC reconstruction domain".into());}
+ let (scan,total)=crate::native_cavlc::residual(bits,nc,16)?;
+ let residual=avc_inverse4x4(avc_flat_dequant4(scan,qp_prime)?)?;
+ Ok((reconstruct4(prediction,residual,depth)?,total))
+}
+#[test]fn native_cavlc_reconstruction_chain(){
+ let mut b=Bits::new(&[0b01010000]); // one trailing +1, total_zeros=0
+ let (p,n)=reconstruct_cavlc4(&mut b,0,18,[100;16],8).unwrap();
+ assert_eq!(n,1);assert_eq!(p,[101;16]);
+ let mut b=Bits::new(&[128]);assert_eq!(reconstruct_cavlc4(&mut b,0,18,[100;16],8).unwrap(),([100;16],0));
 }
