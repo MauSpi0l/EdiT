@@ -5,7 +5,7 @@ use douno_core::Result;
 #[derive(Debug,PartialEq,Eq)]pub struct Sequence{
  pub id:u32,pub vps:Option<u8>,pub profile:u8,pub level:u8,pub chroma:u32,
  pub luma_bits:u32,pub chroma_bits:u32,pub coded_width:u32,pub coded_height:u32,
- pub width:u32,pub height:u32,pub progressive_only:Option<bool>,pub vui:Option<Vui>,
+ pub width:u32,pub height:u32,pub progressive_only:Option<bool>,pub vui:Option<Vui>,pub avc_order:Option<AvcOrder>,
 }
 fn bound(n:u32,max:u32)->Result<u32>{if n>max{return Err("Parameter outside supported domain".into());}Ok(n)}
 fn crop(w:u32,h:u32,sub_x:u32,sub_y:u32,b:&mut Bits<'_>)->Result<(u32,u32)>{
@@ -31,9 +31,11 @@ pub fn avc_sequence(nal:&[u8])->Result<Sequence>{
   luma_bits=8+bound(b.ue()?,6)?;chroma_bits=8+bound(b.ue()?,6)?;b.read(1)?;
   if b.read(1)?!=0{for i in 0..if chroma==3{12}else{8}{if b.read(1)?!=0{scaling_list(&mut b,if i<6{16}else{64})?;}}}
  }else if !matches!(profile,66|77|88){return Err("Unsupported AVC profile prefix".into());}
- bound(b.ue()?,12)?;
- match bound(b.ue()?,2)?{0=>{bound(b.ue()?,12)?;},1=>{b.read(1)?;b.se()?;b.se()?;for _ in 0..bound(b.ue()?,255)?{b.se()?;}},_=>{}}
- bound(b.ue()?,16)?;b.read(1)?;
+ let frame_num_bits=4+bound(b.ue()?,12)?;
+ let poc_type=bound(b.ue()?,2)?;
+ let mut poc_bits=None;let mut delta_always_zero=false;
+ match poc_type{0=>{poc_bits=Some(4+bound(b.ue()?,12)?);},1=>{delta_always_zero=b.read(1)?!=0;b.se()?;b.se()?;for _ in 0..bound(b.ue()?,255)?{b.se()?;}},_=>{}}
+ let max_refs=bound(b.ue()?,16)?;b.read(1)?;
  let w=(bound(b.ue()?,1023)?+1)*16;let mh=bound(b.ue()?,1023)?+1;
  let frame_only=b.read(1)?!=0;if !frame_only{b.read(1)?;}
  let factor=if frame_only{1}else{2};let h=mh*16*factor;b.read(1)?;
@@ -41,7 +43,7 @@ pub fn avc_sequence(nal:&[u8])->Result<Sequence>{
  let (sx,sy)=match cat{1=>(2,2),2=>(2,1),_=>(1,1)};
  let(width,height)=crop(w,h,sx,sy*factor,&mut b)?;
  let vui=if b.read(1)?!=0{Some(avc_vui(&mut b)?)}else{None};
- Ok(Sequence{id,vps:None,profile,level,chroma,luma_bits,chroma_bits,coded_width:w,coded_height:h,width,height,progressive_only:Some(frame_only),vui})
+ Ok(Sequence{id,vps:None,profile,level,chroma,luma_bits,chroma_bits,coded_width:w,coded_height:h,width,height,progressive_only:Some(frame_only),vui,avc_order:Some(AvcOrder{frame_num_bits,poc_type,poc_bits,delta_always_zero,max_refs,separate})})
 }
 fn skip(b:&mut Bits<'_>,mut n:u32)->Result<()>{while n>0{let k=n.min(32);b.read(k as u8)?;n-=k;}Ok(())}
 fn ptl(b:&mut Bits<'_>,sub:u32)->Result<(u8,u8)>{
@@ -62,7 +64,7 @@ pub fn hevc_sequence(nal:&[u8])->Result<Sequence>{
  let(sx,sy)=if separate{(1,1)}else{match chroma{1=>(2,2),2=>(2,1),_=>(1,1)}};
  let(width,height)=crop(w,h,sx,sy,&mut b)?;
  let luma_bits=8+bound(b.ue()?,8)?;let chroma_bits=8+bound(b.ue()?,8)?;
- Ok(Sequence{id,vps:Some(vps),profile,level,chroma,luma_bits,chroma_bits,coded_width:w,coded_height:h,width,height,progressive_only:None,vui:None})
+ Ok(Sequence{id,vps:Some(vps),profile,level,chroma,luma_bits,chroma_bits,coded_width:w,coded_height:h,width,height,progressive_only:None,vui:None,avc_order:None})
 }
 #[derive(Debug,PartialEq,Eq)]pub struct Picture{pub id:u32,pub sps:u32,pub cabac:bool}
 pub fn picture(codec:Codec,nal:&[u8])->Result<Picture>{
@@ -214,4 +216,44 @@ pub fn mastering_display(x:&[u8;24])->Result<MasteringDisplay>{
  let mut d=vec![0,0,0,0,3,22,0,1,0,4,17,0x40,0x15];d.extend([0;11]);d.extend([5,2,0x12,0x10]);
  assert_eq!(aac_esds(&d).unwrap(),AacConfig{object_type:2,rate:44100,channel_config:2});
  assert!(aac_esds(&d[..d.len()-1]).is_err());
+}
+
+#[derive(Debug,PartialEq,Eq)]pub struct AvcOrder{pub frame_num_bits:u32,pub poc_type:u32,pub poc_bits:Option<u32>,pub delta_always_zero:bool,pub max_refs:u32,pub separate:bool}
+#[derive(Debug,PartialEq,Eq)]pub struct AvcPictureTools{
+ pub id:u32,pub sps:u32,pub cabac:bool,pub bottom_poc:bool,pub ref_l0:u32,pub ref_l1:u32,
+ pub weighted_pred:bool,pub weighted_bipred:u32,pub init_qp_minus26:i32,pub deblocking:bool,pub redundant:bool
+}
+pub fn avc_picture_tools(nal:&[u8])->Result<AvcPictureTools>{
+ if native_nal::nal(Codec::Avc,nal)?.kind!=8{return Err("Expected AVC PPS".into());}
+ let x=native_nal::rbsp(&nal[1..])?;let mut b=Bits::new(&x);
+ let id=bound(b.ue()?,255)?;let sps=bound(b.ue()?,31)?;let cabac=b.read(1)?!=0;let bottom_poc=b.read(1)?!=0;
+ if b.ue()?!=0{return Err("AVC FMO unsupported".into());}
+ let ref_l0=1+bound(b.ue()?,31)?;let ref_l1=1+bound(b.ue()?,31)?;
+ let weighted_pred=b.read(1)?!=0;let weighted_bipred=bound(b.read(2)?,2)?;
+ let init_qp_minus26=b.se()?;if !(-62..=25).contains(&init_qp_minus26){return Err("Invalid PPS QP".into());}
+ let _qs=b.se()?;let _chroma=b.se()?;let deblocking=b.read(1)?!=0;let _constrained=b.read(1)?;let redundant=b.read(1)?!=0;
+ Ok(AvcPictureTools{id,sps,cabac,bottom_poc,ref_l0,ref_l1,weighted_pred,weighted_bipred,init_qp_minus26,deblocking,redundant})
+}
+/// AVC slice identity through POC and redundant picture count. The remaining
+/// reference marking, weights, QP and deblocking syntax are not consumed.
+#[derive(Debug,PartialEq,Eq)]pub struct AvcSliceIdentity{
+ pub first_mb:u32,pub slice_type:u8,pub pps:u32,pub frame_num:u32,pub field:bool,pub bottom:bool,
+ pub idr_id:Option<u32>,pub poc_lsb:Option<u32>,pub delta_poc:[i32;2],pub header_prefix_bits:usize
+}
+pub fn avc_slice_identity(nal:&[u8],s:&Sequence,p:&AvcPictureTools)->Result<AvcSliceIdentity>{
+ let k=native_nal::nal(Codec::Avc,nal)?.kind;if !matches!(k,1|5)||s.id!=p.sps{return Err("Unresolved AVC slice configuration".into());}
+ let o=s.avc_order.as_ref().ok_or("Missing AVC ordering parameters")?;
+ let data=native_nal::rbsp(&nal[1..])?;let mut b=Bits::new(&data);
+ let first_mb=b.ue()?;let slice_type=bound(b.ue()?,9)? as u8%5;let pps=bound(b.ue()?,255)?;
+ if pps!=p.id{return Err("Slice PPS mismatch".into());}
+ if o.separate{b.read(2)?;}
+ let frame_num=b.read(o.frame_num_bits as u8)?;
+ let field=if s.progressive_only==Some(false){b.read(1)?!=0}else{false};
+ let bottom=field&&b.read(1)?!=0;
+ let idr_id=if k==5{Some(bound(b.ue()?,65535)?)}else{None};
+ let mut poc_lsb=None;let mut delta_poc=[0;2];
+ if o.poc_type==0{poc_lsb=Some(b.read(o.poc_bits.ok_or("Missing POC width")? as u8)?);if p.bottom_poc&&!field{delta_poc[0]=b.se()?;}}
+ if o.poc_type==1&&!o.delta_always_zero{delta_poc[0]=b.se()?;if p.bottom_poc&&!field{delta_poc[1]=b.se()?;}}
+ if p.redundant{bound(b.ue()?,127)?;}
+ Ok(AvcSliceIdentity{first_mb,slice_type,pps,frame_num,field,bottom,idr_id,poc_lsb,delta_poc,header_prefix_bits:b.position()})
 }
