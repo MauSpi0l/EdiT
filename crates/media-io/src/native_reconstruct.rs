@@ -512,3 +512,52 @@ pub fn reconstruct_cavlc4(bits:&mut Bits<'_>,nc:i8,qp_prime:u8,prediction:[u16;1
  assert_eq!(n,1);assert_eq!(p,[101;16]);
  let mut b=Bits::new(&[128]);assert_eq!(reconstruct_cavlc4(&mut b,0,18,[100;16],8).unwrap(),([100;16],0));
 }
+
+/// Progressive AVC type-0 POC MSB derivation. Caller supplies the previous
+/// reference picture state after applying MMCO5/IDR resets. No state is
+/// implicitly advanced for non-reference pictures.
+pub fn avc_poc_type0(prev_msb:i64,prev_lsb:u32,lsb:u32,width:u8,idr:bool)->Result<i64>{
+ if !(4..=16).contains(&width){return Err("Invalid POC width".into());}
+ let max=1u32<<width;if lsb>=max||prev_lsb>=max{return Err("Invalid POC LSB".into());}
+ let msb=if idr{0}else if lsb<prev_lsb&&prev_lsb-lsb>=max/2{
+  prev_msb.checked_add(i64::from(max)).ok_or("POC overflow")?
+ }else if lsb>prev_lsb&&lsb-prev_lsb>max/2{
+  prev_msb.checked_sub(i64::from(max)).ok_or("POC overflow")?
+ }else{prev_msb};
+ msb.checked_add(i64::from(lsb)).ok_or_else(||"POC overflow".into())
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ShortReference{pub poc:i64,pub frame_num:u32}
+/// Default AVC progressive short-term reference lists, before any slice-list
+/// modifications. Long-term references, fields and adaptive marking remain
+/// separate. Output values are POCs, to be resolved by the reference store.
+pub fn avc_short_lists(refs:&[ShortReference],frame_num:u32,max_frame_num:u32,current_poc:i64,b_slice:bool)->Result<(Vec<i64>,Vec<i64>)>{
+ if refs.len()>16||!(16..=65536).contains(&max_frame_num)||!max_frame_num.is_power_of_two()||frame_num>=max_frame_num{return Err("Invalid reference-list domain".into());}
+ for (i,r) in refs.iter().enumerate(){if r.frame_num>=max_frame_num||refs[..i].iter().any(|p|p.poc==r.poc||p.frame_num==r.frame_num)||(b_slice&&r.poc==current_poc){return Err("Invalid short-term reference identity".into());}}
+ let mut a=refs.to_vec();
+ if !b_slice{
+  a.sort_by_key(|r|std::cmp::Reverse(i64::from(r.frame_num)-if r.frame_num>frame_num{i64::from(max_frame_num)}else{0}));
+  return Ok((a.iter().map(|r|r.poc).collect(),Vec::new()));
+ }
+ let mut before:Vec<i64>=a.iter().filter(|r|r.poc<current_poc).map(|r|r.poc).collect();
+ let mut after:Vec<i64>=a.iter().filter(|r|r.poc>current_poc).map(|r|r.poc).collect();
+ before.sort_unstable_by(|a,b|b.cmp(a));after.sort_unstable();
+ let l0:Vec<i64>=before.iter().chain(&after).copied().collect();
+ let mut l1:Vec<i64>=after.iter().chain(&before).copied().collect();
+ if l1==l0&&l1.len()>1{l1.swap(0,1);}
+ Ok((l0,l1))
+}
+/// AVC 4x4 vertical/horizontal prediction from an available boundary.
+pub fn avc_intra_axis4(edge:[u16;4],vertical:bool,bits:u8)->Result<[u16;16]>{
+ let max=peak(bits)?;if edge.iter().any(|&n|n>max){return Err("Invalid intra reference".into());}
+ Ok(std::array::from_fn(|i|edge[if vertical{i%4}else{i/4}]))
+}
+#[test]fn native_poc_and_reference_lists(){
+ assert_eq!(avc_poc_type0(0,14,1,4,false).unwrap(),17);
+ assert_eq!(avc_poc_type0(16,1,14,4,false).unwrap(),14);
+ let refs=[ShortReference{poc:0,frame_num:14},ShortReference{poc:4,frame_num:15},ShortReference{poc:8,frame_num:0}];
+ assert_eq!(avc_short_lists(&refs,1,16,6,false).unwrap().0,vec![8,4,0]);
+ assert_eq!(avc_short_lists(&refs,1,16,6,true).unwrap(),(vec![4,0,8],vec![8,4,0]));
+ assert_eq!(avc_short_lists(&refs[..2],1,16,6,true).unwrap(),(vec![4,0],vec![0,4]));
+ assert_eq!(avc_intra_axis4([1,2,3,4],false,8).unwrap(),[1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4]);
+}
