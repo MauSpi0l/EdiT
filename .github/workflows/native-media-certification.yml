@@ -45,6 +45,7 @@ jobs:
           cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio audio_dsp
           cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio clip_level
           cargo +1.85.0 test --locked -p douno-studio --test audio_dsp --test audio_graph --test audio_block_cache
+          cargo +1.85.0 test --locked -p douno-studio --test commands mastering_retime -- --ignored
           cargo +1.85.0 test --locked -p douno-studio --test commands --features native-retime-audio mastering_ -- --ignored --test-threads=2
       - name: Native workspace with real local media and simulated input
         run: cargo +1.85.0 test --locked -p douno-studio --bin douno-studio --features desktop,native-retime-audio desktop_mastering -- --ignored --test-threads=2

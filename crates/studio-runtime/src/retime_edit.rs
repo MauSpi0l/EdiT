@@ -41,7 +41,7 @@ pub fn apply(j:&Path,id:&str,revision:u64,digest:&str,settings:Settings,r:&Runne
     if item.source_range.end_exclusive.ticks-item.source_range.start.ticks!=i64::try_from(duration)?{
         return Err(err("El clip ya utiliza un mapa temporal no admitido"));
     }
-    let (output,_consumed,input)=plan(duration,settings.rate_permille)?;
+    let (output,consumed,input)=plan(duration,settings.rate_permille)?;
     let limit=first.checked_add(input).ok_or("Retime source overflow")?;
     if asset.available_samples.is_none_or(|n|u64::try_from(n).map_or(true,|n|limit>n)){
         return Err(err("Falta material después del clip para esta velocidad. Acorta el clip o selecciona una velocidad menor."));
@@ -86,6 +86,9 @@ pub fn apply(j:&Path,id:&str,revision:u64,digest:&str,settings:Settings,r:&Runne
         let ch=a["channels"].as_u64().ok_or("Missing channel count")? as usize;
         let native=stage.0.join("retimed.f32");
         let timing=crate::av_native::Plan::new(Clock::new(douno_core::time::Rate::FPS_60)?,count,first,speed,limit)?;
+        if timing.consumed_samples()!=consumed||timing.output_samples()!=output{
+            return Err(err("El reloj de audio no coincide con el plan de velocidad"));
+        }
         prepare_native_audio(&source,&stage.0,&native,first,limit,&timing,rate,ch,r)?;
         args.extend(crate::ss(&["-f","f32le","-ar","48000","-ac",&ch.to_string(),"-i",&crate::strpath(&native)?]));
     }
