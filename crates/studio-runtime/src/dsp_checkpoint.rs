@@ -1,14 +1,15 @@
 //! Verified prefix-state cache. Cache is not an authentication boundary.
 #![forbid(unsafe_code)]
 use super::*;
+use super::audio_dsp::STATE;
 pub const STEP:u64=65536;
-const MAGIC:&[u8;8]=b"BYMDSP01";
-const SIZE:usize=8+32+18*8;
+const MAGIC:&[u8;8]=b"BYMDSP02";
+const SIZE:usize=8+32+STATE*8;
 const MAX_ENTRIES:usize=4096;
 const MAX_BYTES:u64=4*1024*1024;
 #[derive(Debug,Default,Serialize)]
 pub struct Stats{pub restored_frames:u64,pub written:u64,pub corrupt:u64,pub skipped_writes:u64,pub candidates:u64}
-pub struct Cache{root:PathBuf,_lock:Lock,entries:usize,bytes:u64,pending:Vec<(String,[u64;18])>,pub stats:Stats}
+pub struct Cache{root:PathBuf,_lock:Lock,entries:usize,bytes:u64,pending:Vec<(String,[u64;STATE])>,pub stats:Stats}
 impl Cache{
     pub fn open(root:&Path)->Result<Self>{
         if root.exists()&&!fs::symlink_metadata(root)?.file_type().is_dir(){return Err(err("DSP cache must be a real directory"))}
@@ -21,13 +22,13 @@ impl Cache{
         Ok(Self{root,_lock:lock,entries,bytes,pending:vec![],stats:Default::default()})
     }
     pub fn contains(&self,p:&Path)->bool{p.starts_with(&self.root)}
-    fn path(&self,k:&str)->PathBuf{self.root.join(format!("dsp-v1-{k}.bin"))}
+    fn path(&self,k:&str)->PathBuf{self.root.join(format!("dsp-v2-{k}.bin"))}
     fn checksum(k:&str,p:&[u8])->[u8;32]{let mut h=Sha256::new();h.update(k.as_bytes());h.update(p);h.finalize().into()}
-    fn decode(k:&str,p:&Path)->Result<[u64;18]>{
+    fn decode(k:&str,p:&Path)->Result<[u64;STATE]>{
         if !regular(p)||fs::metadata(p)?.len()!=SIZE as u64{return Err(err("DSP checkpoint type/size"))}
         let mut b=[0u8;SIZE];let mut f=File::open(p)?;f.read_exact(&mut b)?;let mut extra=[0];if f.read(&mut extra)?!=0{return Err(err("DSP checkpoint length changed"))}
         if &b[..8]!=MAGIC||Self::checksum(k,&b[40..])[..]!=b[8..40]{return Err(err("DSP checkpoint integrity"))}
-        let mut bits=[0;18];for (i,c) in b[40..].chunks_exact(8).enumerate(){bits[i]=u64::from_le_bytes(c.try_into().unwrap());}Ok(bits)
+        let mut bits=[0;STATE];for (i,c) in b[40..].chunks_exact(8).enumerate(){bits[i]=u64::from_le_bytes(c.try_into().unwrap());}Ok(bits)
     }
     pub fn restore(&mut self,k:&str,chain:&mut audio_dsp::Chain)->bool{
         self.stats.candidates+=1;let p=self.path(k);if !p.exists(){return false}
@@ -48,7 +49,7 @@ impl Cache{
                 if Self::decode(&k,&p).is_ok(){continue}
                 fs::remove_file(&p)?;
             }
-            let mut payload=[0u8;18*8];for (i,v) in bits.iter().enumerate(){payload[i*8..i*8+8].copy_from_slice(&v.to_le_bytes());}
+            let mut payload=[0u8;STATE*8];for (i,v) in bits.iter().enumerate(){payload[i*8..i*8+8].copy_from_slice(&v.to_le_bytes());}
             let t=Temp::new(&self.root)?;let file=t.0.join("state");let mut f=File::create(&file)?;
             f.write_all(MAGIC)?;f.write_all(&Self::checksum(&k,&payload))?;f.write_all(&payload)?;f.sync_all()?;drop(f);
             fs::hard_link(&file,&p)?;self.stats.written+=1;
@@ -58,5 +59,5 @@ impl Cache{
 /// Hash the actual executable to avoid using floating-point state from another
 /// build. A prefix key is a rolling digest of every canonical dependency block.
 pub fn initial(settings:&audio_dsp::Settings)->Result<String>{
-    key(&("dsp_prefix_v1",std::env::consts::OS,std::env::consts::ARCH,hash(&env::current_exe()?)?,settings))
+    key(&("dsp_prefix_v2",std::env::consts::OS,std::env::consts::ARCH,hash(&env::current_exe()?)?,settings))
 }

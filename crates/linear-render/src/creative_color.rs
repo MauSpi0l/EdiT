@@ -13,6 +13,29 @@ pub struct Recipe{
  pub mix_ppm:u32,pub intensity_ppm:u32,pub depth:i32,pub warmth:i32,pub color:i32,pub softness:i32,
  pub preserve_warm_ppm:u32,pub adaptive:bool,pub palette:Vec<PaletteColor>
 }
+impl Style {
+pub fn recipe(self, name:&str)->Recipe {
+    let style=self;
+    Recipe {
+        version: 1,
+        name: name.into(),
+        client: String::new(),
+        style,
+        second: style,
+        mix_ppm: 0,
+        intensity_ppm: 1_000_000,
+        depth: 0,
+        warmth: 0,
+        color: 0,
+        softness: 0,
+        preserve_warm_ppm: 0,
+        adaptive: false,
+        palette: Vec::new(),
+    }
+}
+
+pub fn grade(self)->VisualGrade{self.recipe("SDR").grade(self,1_000_000)}
+}
 impl Recipe{
  pub fn validate(&self)->Result<()>{
   if self.version!=1||self.name.trim().is_empty()||self.name.chars().count()>80||self.client.chars().count()>80||self.name.chars().chain(self.client.chars()).any(char::is_control)||self.mix_ppm>1000000||self.intensity_ppm>1000000||self.preserve_warm_ppm>1000000||[self.depth,self.warmth,self.color,self.softness].iter().any(|v|!(-100..=100).contains(v))||self.palette.len()>8||self.palette.iter().any(|p|p.hue_deg>360||!(1..=90).contains(&p.width_deg)||!(1000..=500000).contains(&p.min_chroma_ppm)){return Err("Invalid creative recipe".into())}Ok(())

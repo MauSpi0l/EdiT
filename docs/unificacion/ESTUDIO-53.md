@@ -89,6 +89,8 @@ La comparación funciona con el visor de Programa detenido sobre el clip, en mod
 
 ## Interpretación de las 53 entradas
 
+El [candidato de color y audio del PR 139](../COLOR-AUDIO-139.md) actualiza las entradas 13, 19, 21, 22, 23, 26, 31 y 32. Las capturas y el paquete R3.1 corresponden a la entrega anterior.
+
 **Probado** indica una operación recorrida en esta revisión con medios locales. **Interfaz** indica que hay controles conectados según el código y aún falta una prueba completa del alcance solicitado. **Parcial** indica una función de alcance menor o un motor que aún necesita integración. **Pendiente** indica que no se acreditó una ruta utilizable de extremo a extremo. Las referencias repetidas 14 y 43, y 16 y 42, describen dos funciones. El catálogo contiene 51 objetivos distintos. Se probaron dos salidas de entrega, ocho objetivos tienen interfaz conectada, 27 están parcialmente cubiertos y 14 siguen pendientes. La importación local y los recorridos de edición básicos se evalúan aparte porque la entrada 1 exige proveedores externos. Su tamaño y complejidad difieren demasiado para derivar un porcentaje competitivo.
 
 | N.º | Objetivo | Estado | Evidencia y alcance |
@@ -105,26 +107,26 @@ La comparación funciona con el visor de Programa detenido sobre el clip, en mod
 | 10 | Multicámara | Parcial | Sincronización por forma de onda o código de tiempo y cortes de programa. Falta comprobar la reproducción simultánea de ángulos y su mezcla. |
 | 11 | Anidamiento | Parcial | Hay catálogo, duplicación y activación de secuencias. Falta la fuente de secuencia recursiva con composición y audio propios. |
 | 12 | Editar por texto | Parcial | Subtítulos, pausas, frases y remapeo de tiempos. Falta una edición completa mediante portapapeles de texto. |
-| 13 | Curvas de velocidad | Parcial | Hay ajuste de duración con restricciones. Falta remapeo general con curvas, interpolación y audio compensado. |
+| 13 | Curvas de velocidad | Parcial | Cambio de velocidad constante con fuente derivada, prueba 1.25×, deshacer y rehacer con audio. Falta una curva de velocidad variable. |
 | 14 | Detectar cortes de escena | Pendiente | No se acreditó un detector visual que divida una toma en el escritorio. Los cortes por ritmo tienen otra función. |
 | 15 | Más de 100 efectos y transiciones | Parcial | Hay transiciones entre cortes y efectos con parámetros. Falta verificar un catálogo de ese tamaño con previsualización por fuente. |
 | 16 | Máscara de objeto por IA | Parcial | Seguimiento, semillas y borradores de rotoscopia revisables. Falta acreditar segmentación automática robusta de contornos finos. |
 | 17 | Máscara geométrica seguida | Parcial | Máscaras, curvas y seguimiento tienen límites de aplicación y de movimiento. |
 | 18 | Animar cualquier parámetro | Parcial | Existen claves de movimiento, estilo y color. No se cubre cada parámetro de cada módulo. |
-| 19 | Capas de ajuste | Parcial | Composición multipista y efectos por clip. Falta una capa temporal reutilizable que afecte a todas las inferiores. |
+| 19 | Capas de ajuste | Parcial | Capas temporales sobre la composición para corrección SDR. Quedan pendientes efectos arbitrarios por capa. |
 | 20 | Estabilización | Interfaz | Estimación de cámara, revisión y aplicación mediante movimiento. Sin comparativa con Warp Stabilizer. |
-| 21 | Clasificación de audio | Parcial | Roles jerárquicos y mezcla por pista. Falta clasificación automática fiable de todo el material. |
-| 22 | Igualar volumen | Parcial | Medición, ganancia y análisis de sonoridad. La entrega nativa no garantiza igualado automático. |
-| 23 | Ruido y zumbido | Parcial | DSP, análisis del zumbido y restauración de diálogo. Pendiente validar el recorrido de un solo control en el escritorio. |
+| 21 | Clasificación de audio | Parcial | En Audio, el clip se puede enviar a Diálogo, Música o Efectos. La asignación es manual. |
+| 22 | Igualar volumen | Probado | Igualar clips analiza las tomas de Diálogo. Igualar máster mide y verifica la suma PCM. Hay límites por pico y ganancia. |
+| 23 | Ruido y zumbido | Probado | Limpiar voz aplica rechazo de red a 50 o 60 Hz, segundo armónico y atenuación del fondo en pausas. No elimina todo el ruido durante el habla. |
 | 24 | Mejorar voz | Parcial | Análisis, recomendaciones y comparación de audio. Pendiente comprobar inteligibilidad en un corpus de voces. |
 | 25 | Separar hablantes | Pendiente | La separación de componentes de audio no acredita voces simultáneas por persona. |
-| 26 | Ducking automático | Parcial | Envolventes y automatización de volumen. La mezcla nativa no hereda el ducking del máster anterior. |
+| 26 | Ducking automático | Probado | El bus Diálogo controla la ganancia de Música. Se verifican ataque, retorno, silencio, caché y exportación por intervalo. |
 | 27 | Música y efectos por texto | Pendiente | Existe narración con proveedores locales. Falta síntesis musical por instrucciones. |
 | 28 | Exposición y balance | Interfaz | Ruedas, exposición, saturación y contraste en el inspector. Se comprobó el cambio de saturación A/B. Pendiente evaluar balance de blancos y monitor físico. |
 | 29 | Curvas y ruedas | Interfaz | grade_controls y wheels conectados al programa de color. La profundidad de la ruta depende del modo. |
 | 30 | Scopes | Interfaz | Histograma, forma de onda, parade RGB y vectorscopio simultáneos en Mosaico. El análisis de la previsualización SDR no certifica HDR. |
-| 31 | Estilos de color | Parcial | Programas de gradación y LUT. Falta un catálogo de estilos con comparación inmediata. |
-| 32 | Gradación global | Parcial | Programa de escena CE2. Falta una pista de ajustes delimitada por intervalos. |
+| 31 | Estilos de color | Probado | Seis recetas SDR editables, comparación de estilos sobre el mismo plano y una confirmación en el historial. |
+| 32 | Gradación global | Probado | Color → Capas en SDR. Intervalos con entrada y salida, intensidad, ruedas, activación, comparación y entrega. Incompatible con el modo de escena CE2 y HDR. |
 | 33 | Plantillas de títulos | Parcial | Plantillas internas y tipografía cinética. No se acreditó importación de MOGRT. |
 | 34 | Estilo de texto | Interfaz | Estilo, contorno, sombra, degradado y animación de títulos. Hay requisitos de fuente y composición. |
 | 35 | Alineación y guías | Parcial | Ancla, transformación y selección en el monitor. Falta distribución inteligente entre varias capas y formatos. |

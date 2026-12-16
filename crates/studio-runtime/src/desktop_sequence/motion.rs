@@ -387,19 +387,22 @@ fn stack(ui: &mut egui::Ui, m: &mut Motion) {
     ui.collapsing(format!("Efectos de vídeo · {}/16", m.stack.len()), |ui| {
         ui.small("SDR · CPU · después de transformar · fusión normal lineal");
         if m.stack.len() < 16 {
-            egui::ComboBox::from_id_salt("new_filter")
-                .selected_text("+ Añadir efecto")
-                .show_ui(ui, |ui| {
-                    for &(kind, name) in MENU {
+            let search_id=ui.id().with("luma-effect-search");
+            let mut search=ui.ctx().data(|d|d.get_temp::<String>(search_id)).unwrap_or_default();
+            ui.add(egui::TextEdit::singleline(&mut search).hint_text("Buscar efecto"));
+            ui.ctx().data_mut(|d|d.insert_temp(search_id,search.clone()));
+            egui::ScrollArea::vertical().id_salt("luma-effect-gallery").max_height(190.).show(ui,|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    for &(kind,name) in MENU {
                         if kind==Mosh&&pinned!=0{continue;}
-                        if ui.selectable_label(false, name).clicked() {
-                            m.stack.insert(if kind==Mosh{0}else{m.stack.len()},Fx {
-                                kind,
-                                ..Default::default()
-                            });
+                        if !name.to_lowercase().contains(&search.to_lowercase()){continue;}
+                        if crate::desktop_luma::effect_tile(ui,kind,name){
+                            m.stack.insert(if kind==Mosh{0}else{m.stack.len()},Fx{kind,..Default::default()});
+                            break;
                         }
                     }
                 });
+            });
         }
         let n = m.stack.len();
         let mut change = None;

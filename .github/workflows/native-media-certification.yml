@@ -1,0 +1,75 @@
+name: Native media certification
+on:
+  pull_request:
+    branches: [fix/studio-product-recovery]
+    paths:
+      - 'crates/media-io/**'
+      - 'crates/core/**'
+      - 'crates/linear-render/**'
+      - 'crates/studio-runtime/**'
+      - 'Cargo.lock'
+      - '.github/workflows/native-media-certification.yml'
+permissions:
+  contents: read
+concurrency:
+  group: native-media-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  native-media:
+    if: github.head_ref == 'feat/rhythm-studio-r0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup toolchain install 1.85.0 --profile minimal
+      - name: Native media unit tests
+        run: cargo +1.85.0 test --locked -p douno-media-io --lib native_
+      - name: Real encoded media fixtures (test oracle only)
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          cargo +1.85.0 test --locked -p douno-media-io --test native_media_files
+      - name: Native PCM packing
+        run: cargo +1.85.0 test --locked -p douno-media-io --lib pcm_packing_vectors
+      - name: Motion interpolation tests
+        run: cargo +1.85.0 test --locked -p douno-linear-render --lib flow_bridge
+      - name: Native audiovisual clock and DSP
+        run: |
+          cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio pcm_native
+          cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio timebase
+          cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio av_native
+      - name: Real native retime audio provider acceptance
+        run: cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio native_retime_audio_provider
+      - name: Dialogue, color, mix history and retime delivery
+        run: |
+          cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio audio_dsp
+          cargo +1.85.0 test --locked -p douno-studio --lib --features native-retime-audio clip_level
+          cargo +1.85.0 test --locked -p douno-studio --test audio_dsp --test audio_graph --test audio_block_cache
+          cargo +1.85.0 test --locked -p douno-studio --test commands mastering_retime -- --ignored
+          cargo +1.85.0 test --locked -p douno-studio --test commands --features native-retime-audio mastering_ -- --ignored --test-threads=2
+      - name: Native workspace with real local media and simulated input
+        run: cargo +1.85.0 test --locked -p douno-studio --bin douno-studio --features desktop,native-retime-audio desktop_mastering -- --ignored --test-threads=2
+  native-mf-windows:
+    if: github.head_ref == 'feat/rhythm-studio-r0'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup toolchain install 1.85.0 --profile minimal
+      - name: Compile direct Media Foundation and DXGI provider
+        run: cargo +1.85.0 test --locked -p douno-media-io --features native-mf --lib --no-run
+      - name: Portable native surface tests on Windows
+        run: cargo +1.85.0 test --locked -p douno-media-io --features native-mf --lib native_surface
+      - name: Native MF AVC encoder file acceptance
+        run: cargo +1.85.0 test --locked -p douno-media-io --features native-mf --lib native_mf_encode_avc_file -- --ignored --nocapture
+  studio-windows-check:
+    if: github.head_ref == 'feat/rhythm-studio-r0'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup toolchain install 1.85.0 --profile minimal
+      - name: Check Studio desktop integration with native audio candidate
+        run: cargo +1.85.0 check --locked -p douno-studio --features desktop,native-audio,native-retime-audio

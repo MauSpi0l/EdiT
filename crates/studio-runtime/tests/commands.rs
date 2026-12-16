@@ -1308,3 +1308,123 @@ fn studio_unified_reopen_export() {
     assert!(streams.iter().any(|s|s["codec_type"]=="audio" && s["sample_rate"]=="48000"
         && s["nb_read_frames"].as_str().unwrap().parse::<u64>().unwrap()>0));
 }
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn mastering_dialogue_ranges_match_wav_and_profile() {
+    use douno_studio::{audio_dsp::Mains, sequence_audio as audio, Runner};
+    let f=Fixture::new_mode(true);
+    let j=f.journal();
+    let r=Runner::default();
+    let cache=f.0.join("sources");
+    let blocks=f.0.join("blocks");
+    let mut mix=audio::Mix{raw_dialogue:true,..Default::default()};
+    mix.dsp.dialogue.hum=Mains::Hz60;
+    mix.match_dialogue_lufs=Some(-23);
+    mix.dsp.dialogue.quiet_db=12.;
+    mix.dsp.dialogue.duck_db=15.;
+    mix.dsp.dialogue.threshold_db=-48.;
+    mix.dsp.compressor.enabled=true;
+    let wav=f.0.join("output.wav");
+    let report=audio::render_wav(&j,&wav,&cache,0,152000,&mix,&r,128,&blocks,128).unwrap();
+    assert!(report["mix"]["dsp"]["max_music_reduction_db"].as_f64().unwrap()>14.);
+    assert_eq!(report["clip_match"]["matched"],1);
+    let profile=f.0.join("profile.json");
+    audio::save_profile(&j,&profile,&mix).unwrap();
+    let mut saved=audio::load_profile(&j,&profile).unwrap();
+    let range=f.0.join("excerpt.raw");
+    let receipt=audio::render_cached(&j,&range,&cache,84237,17003,&saved,&r,128,&blocks,128).unwrap();
+    assert_eq!(receipt["mix"]["dsp_checkpoints"]["restored_frames"],65536);
+    let pcm=fs::read(wav).unwrap();
+    assert_eq!(&pcm[56+84237*8..56+101240*8],fs::read(&range).unwrap());
+    saved.dialogue_bus_gain=0.;
+    let other=audio::render_cached(&j,&f.0.join("other.raw"),&cache,84237,17003,&saved,&r,128,&blocks,128).unwrap();
+    assert_eq!(other["mix"]["dsp_checkpoints"]["restored_frames"],0);
+    assert_eq!(other["mix"]["dsp"]["ducked_frames"],0);
+    assert_eq!(f.status().revision,0);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn mastering_two_pass_matches_and_protects_silence_and_revision() {
+    use douno_studio::{sequence_audio as audio,Runner};
+    let f=Fixture::new_mode(true);
+    let j=f.journal();
+    let r=Runner::default();
+    let cache=f.0.join("sources");
+    let mut mix=audio::Mix{raw_dialogue:true,..Default::default()};
+    let m=audio::match_loudness(&j,&cache,&mix,-23.,&r).unwrap();
+    assert!((m.after_lufs+23.).abs()<0.1 && m.peak_dbtp< -1. && !m.limited,"{m:?}");
+    assert_eq!(m.revision,0);
+    mix.master_gain=0.;
+    assert!(audio::match_loudness(&j,&cache,&mix,-23.,&r).is_err());
+    mix.expected_revision=Some(1);
+    assert!(audio::match_loudness(&j,&cache,&mix,-16.,&r).is_err());
+    assert_eq!(f.status().revision,0);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn mastering_retime_and_sdr_layer_real_delivery() {
+    use douno_linear_render::color_program::VisualGrade;
+    use douno_studio::{cut_room,retime_edit,sequence,sequence_audio as audio,timeline_color,Runner};
+    use std::process::Command;
+    let scratch=Fixture::new();
+    let dir=&scratch.0;
+    let r=Runner::default();
+    let j=dir.join("Cámara 1.edit");
+    let src=dir.join("prueba color y audio.mp4");
+    let made=Command::new("ffmpeg").args(["-v","error","-f","lavfi","-i","testsrc2=size=160x96:rate=30",
+        "-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","4","-c:v","libx264","-pix_fmt","yuv420p",
+        "-x264-params","colorprim=bt709:transfer=bt709:colormatrix=bt709",
+        "-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv","-c:a","aac"])
+        .arg(&src).status().unwrap();
+    assert!(made.success());
+    let original=fs::read(&src).unwrap();
+    commands::create(&j,"test").unwrap();
+    let registered=cut_room::import(&j,0,&[src.clone()],90,false,false,&r).unwrap();
+    let (id,change)=cut_room::placement(&registered.view,&registered.sources[0],"V1",0,0,Some(60)).unwrap();
+    let commit=|expected_revision,req:&str,change|commands::commit(&j,Request{expected_revision,request_id:req.into(),change}).unwrap();
+    let added=commit(1,"insert",change);
+    let speed=retime_edit::Settings{rate_permille:1250,optical:false};
+    let v=retime_edit::apply(&j,&id,2,&added.document_sha256,speed,&r).unwrap();
+    assert_eq!(v.status.revision,3);
+    assert_eq!(v.document.sequence.samples,96000);
+    assert!(retime_edit::apply(&j,&id,2,&added.document_sha256,speed,&r).is_err());
+    assert_eq!(commit(3,"undo",Action::Undo).document_sha256,added.document_sha256);
+    assert_eq!(commit(4,"redo",Action::Redo).document_sha256,v.status.document_sha256);
+
+    let frames=[11,12,35,36];
+    let proof=|label:&str,f:u64|{
+        let path=dir.join(format!("{label}-{f}.ppm"));
+        sequence::proof(&j,f,96,&path,&r).unwrap();
+        fs::read(path).unwrap()
+    };
+    let baseline=frames.map(|f|proof("before",f));
+    let adjustment=timeline_color::Adjustment{id:"color:range".into(),name:"Mono".into(),start:12,end:36,
+        enabled:true,grade:VisualGrade{saturation_ppm:0,..Default::default()}};
+    commit(5,"range",Action::Edit{ops:vec![Edit::SetTimelineColor{adjustment}]});
+    let graded=frames.map(|f|proof("graded",f));
+    for i in 0..4{assert_eq!(graded[i]!=baseline[i],i==1||i==2,"frame {}",frames[i]);}
+    let cache=dir.join("acache");
+    let mut mix=audio::Mix{raw_dialogue:true,..Default::default()};
+    mix.dsp.dialogue.hum=douno_studio::audio_dsp::Mains::Hz60;
+    let level=audio::match_loudness(&j,&cache,&mix,-18.,&r).unwrap();
+    mix.dsp.output_trim_db=level.trim_db;
+    let out=dir.join("final.mp4");
+    let result=sequence::render_mixed(&j,&out,&cache,&r,128,&mix,&dir.join("blocks"),64).unwrap();
+    assert_eq!(result["samples_per_channel"],96000);
+    let checked=Command::new("ffprobe").args(["-v","error","-count_frames","-show_streams","-of","json"]).arg(&out).output().unwrap();
+    let info:serde_json::Value=serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(info["streams"][0]["nb_read_frames"],"60");
+    assert_eq!(info["streams"][0]["color_space"],"bt709");
+    assert_eq!(info["streams"][1]["sample_rate"],"48000");
+    assert_eq!(info["streams"][1]["duration_ts"],96000);
+    let sound=Command::new("ffmpeg").args(["-v","error","-i"]).arg(&out)
+        .args(["-vn","-ac","1","-ar","48000","-f","f32le","pipe:1"]).output().unwrap();
+    assert!(sound.status.success());
+    let x:Vec<_>=sound.stdout.chunks_exact(4).map(|p|f32::from_le_bytes(p.try_into().unwrap())).collect();
+    let cycles=x[24000..72000].windows(2).filter(|p|p[0]<=0. && p[1]>0.).count();
+    assert!((437..=443).contains(&cycles),"{cycles} Hz");
+    assert_eq!(original,fs::read(src).unwrap());
+}

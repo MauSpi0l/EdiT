@@ -190,3 +190,18 @@ impl Index {
             });
     }
 }
+
+impl Index {
+    pub(super) fn audio_bus(&self,ui:&mut egui::Ui,id:&str)->Option<String>{
+        let current=self.roles.bus(id,&Role::Dialogue);
+        let mut next=None;
+        ui.horizontal_wrapped(|ui|{
+            for (key,name) in [("dialogue","Diálogo"),("music","Música"),("effects","Efectos")]{
+                if ui.selectable_label(key==current,name).on_hover_text("Enviar este clip al bus y guardar el rol en la secuencia").clicked() && key!=current{
+                    next=Some(key.into());
+                }
+            }
+        });
+        next
+    }
+}

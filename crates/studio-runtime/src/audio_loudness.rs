@@ -73,8 +73,8 @@ pub(crate) fn measure_raw_excerpt(path:&Path,count:u64,r:&Runner)->Result<Excerp
  if count==0||count>MAX as u64||fs::metadata(path)?.len()!=count*8{return Err(err("Invalid raw excerpt"))}
  let mut f=File::open(path)?;measure_raw_stream(&mut f,count,r)
 }
-fn measure_raw_stream(f:&mut impl Read,count:u64,r:&Runner)->Result<ExcerptSummary>{
- if count==0||count>MAX as u64{return Err(err("Invalid raw excerpt length"))}
+pub(crate) fn measure_raw_stream(f:&mut impl Read,count:u64,r:&Runner)->Result<ExcerptSummary>{
+ if count==0||count>LIVE_MAX{return Err(err("Invalid raw excerpt length"))}
  let mut buf=[0u8;4096*8];let mut filters=[[Filter::default();2];2];let mut hops=Vec::with_capacity(count as usize/HOP);
  let mut peak=InterPeak::new();let(mut seg,mut n)=(0.,0usize);let mut left=count as usize;
  while left!=0{r.check()?;let take=left.min(4096);f.read_exact(&mut buf[..take*8])?;

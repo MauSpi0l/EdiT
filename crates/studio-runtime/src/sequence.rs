@@ -321,8 +321,8 @@ pub(crate) fn prepare_clip_draft(journal:&Path,revision:u64,document_hash:&str,e
  if status.revision!=revision||status.document_sha256!=document_hash{
   return Err(err("Stale clip draft; reload timeline"))
  }
- if !matches!(edit,commands::Edit::SetMotion{..}|commands::Edit::SetColorProgram{..}){
-  return Err(err("Only clip motion and color can be previewed here"))
+ if !matches!(edit,commands::Edit::SetMotion{..}|commands::Edit::SetColorProgram{..}|commands::Edit::SetTimelineColor{..}|commands::Edit::SetTransition{..}){
+  return Err(err("Expected clip motion, SDR color or transition"))
  }
  let trial=commands::apply(&doc,std::slice::from_ref(edit))?;
  let p=prepare_snapshot(trial,original,status,&Runner::default(),None,None)?;

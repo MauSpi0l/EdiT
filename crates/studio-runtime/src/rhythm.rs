@@ -6,6 +6,11 @@ use crate::{
 };
 use douno_core::Rational;
 
+#[path = "rhythm_adaptive.rs"]
+pub mod adaptive;
+#[path = "rhythm_director.rs"]
+pub mod director;
+
 pub enum Review {
     Speech(Vec<Cue>),
     Hits(Vec<(u64, f64)>),

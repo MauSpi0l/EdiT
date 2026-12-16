@@ -25,6 +25,8 @@ eframe = { version = "=0.31.1", default-features = false, features = ["glow", "d
 cpal = { version = "=0.15.3", optional = true }
 [features]
 default = []
+# Keep the new audio path opt-in until physical A/V acceptance.
+native-retime-audio = []
 desktop = ["dep:eframe", "dep:windows-sys"]
 gpu = ["douno-linear-render/gpu"]
 native-audio = ["douno-linear-render/native-audio", "dep:cpal"]

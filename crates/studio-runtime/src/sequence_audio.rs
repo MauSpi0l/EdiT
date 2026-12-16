@@ -1,7 +1,12 @@
 //! Journal V2 -> bounded PCM graph. Explicit alternate audio-only export;
-//! never substitutes the legacy video/audio master, normalization or ducking.
+//! The optional native dialogue path is independent of the legacy master.
 #![forbid(unsafe_code)]
 use super::*;
+mod level;
+mod clip_level;
+mod versions;
+pub use versions::{save_version,restore_version};
+pub use level::{match_loudness,Matched};
 use douno_core::project_v2::{Role,Source};
 use std::collections::BTreeMap;
 
@@ -18,6 +23,7 @@ pub struct Envelope{pub start:f64,pub end:f64}
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct Mix{
+    #[serde(skip_serializing_if="Option::is_none")] pub match_dialogue_lufs:Option<i32>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")] pub strips:BTreeMap<String,crate::strip::Strip>,
     #[serde(skip_serializing_if="Option::is_none")] pub stem_role:Option<String>,
     pub expected_revision:Option<u64>,
@@ -30,7 +36,7 @@ pub struct Mix{
     pub tracks:BTreeMap<String,TrackMix>,
     pub dialogue_envelopes:BTreeMap<String,Envelope>,
 }
-impl Default for Mix{fn default()->Self{Self{strips:Default::default(),stem_role:None,expected_revision:None,expected_document_sha256:None,master_gain:1.,raw_dialogue:false,dsp:Default::default(),dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
+impl Default for Mix{fn default()->Self{Self{match_dialogue_lufs:None,strips:Default::default(),stem_role:None,expected_revision:None,expected_document_sha256:None,master_gain:1.,raw_dialogue:false,dsp:Default::default(),dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
 pub fn read_mix(path:&Path)->Result<Mix>{
     const LIMIT:u64=1024*1024;
     let f=File::open(path)?;let m=f.metadata()?;
@@ -58,6 +64,9 @@ fn gain(v:f64)->bool{v.is_finite()&&(0.0..=4.0).contains(&v)}
 fn check_mix(m:&Mix,seq:&douno_core::project_v2::Sequence,status:&commands::Status,music_gain:f64)->Result<()>{
     if m.expected_revision.is_some_and(|x|x!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|x|x!=&status.document_sha256){return Err(err("Stale mix controls"))}
     m.dsp.validate()?;
+    if m.match_dialogue_lufs.is_some_and(|t|!(-36..=-10).contains(&t)){
+        return Err(err("Invalid dialogue match target"));
+    }
     if m.strips.len()>128||m.strips.iter().any(|(id,c)|!c.valid()||!seq.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id)){return Err(err("Invalid clip strip"))}
     if !gain(m.master_gain)||!gain(m.dialogue_bus_gain)||!gain(m.music_bus_gain.unwrap_or(music_gain)){return Err(err("Invalid bus/master gain"))}
     if m.tracks.len()>32||m.dialogue_envelopes.len()>128{return Err(err("Mix controls exceed limits"))}
@@ -126,7 +135,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     let scratch=Temp::new(parent(out))?;let dir=&scratch.0;
     let mut manifest=audio_graph::Manifest{schema:1,sample_rate:48000,frames:total,master_gain:mix.master_gain,
         buses:vec![audio_graph::Bus{id:"dialogue".into(),gain:mix.dialogue_bus_gain},audio_graph::Bus{id:"music".into(),gain:mix.music_bus_gain.unwrap_or(original.music_gain)}],tracks:vec![]};
-    let mut pcm24_ranges=0usize;let mut map=Vec::new();let mut hits=0usize;let mut prepared=0usize;let mut used=0u64;let mut dly=None;
+    let mut pcm24_ranges=0usize;let mut native_music_ranges=0usize;let mut map=Vec::new();let mut hits=0usize;let mut prepared=0usize;let mut used=0u64;let mut dly=None;
     let mut source_alignment=HashSet::new();let mut provider=None;let mut noise_hash=None;
     let music_id=if original.music.is_empty(){None}else{Some(hash(Path::new(&original.music))?)};
     let roles=crate::roles::Roles::load(&doc)?;
@@ -198,8 +207,14 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
                 // Decode from the loop origin, then trim in the output sample domain.
                 // This retains the same loop phase for partial exports; no legacy fade/ducking.
                 let a=a.max(preparation_start);let z=z.min(end);let bytes=charge(&mut used,z-a)?;
+                if cfg!(feature="native-retime-audio")&&douno_media_io::pcm24::supports_loop(Path::new(&original.music)){
+                    let mut raw=File::create(&target)?;
+                    douno_media_io::pcm24::decode_loop(Path::new(&original.music),a,z-a,&mut raw,||r.check().is_err())?;
+                    drop(raw);native_music_ranges+=1;
+                }else{
                 let filter=format!("aresample=48000,aformat=channel_layouts=stereo,atrim=start_sample={a}:end_sample={z},asetpts=PTS-STARTPTS");
                 r.ff(ss(&["-stream_loop","-1","-i",&original.music,"-map","0:a:0","-vn","-af",&filter,"-t",&format!("{:.9}",(z-a)as f64/48000.),"-ac","2","-ar","48000","-f","f32le",&strpath(&target)?]),None,false)?;
+                }
                 if fs::metadata(&target)?.len()!=bytes{return Err(err("Music loop range length mismatch"))}
                 track.clips.push(audio_graph::Clip{path:file.into(),sha256:hash(&target)?,at:a,source_start:0,frames:z-a,gain_start:1.,gain_end:1.});
             }
@@ -212,6 +227,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     }
     if music_items!=usize::from(music_id.is_some()){return Err(err("Music loop differs from verified original"))}
     if manifest.tracks.is_empty(){manifest.tracks.push(audio_graph::Track{id:"silence".into(),bus:"dialogue".into(),gain:1.,balance:0.,mute:false,solo:false,clips:vec![]});}
+    let clip_match=clip_level::apply(dir,&mut manifest,mix.match_dialogue_lufs,r)?;
     let mp=dir.join("graph.json");save_new(&mp,&manifest)?;
     let pcm=dir.join("result.raw");let receipt=if mix.dsp.active(){
         if let Some((path,_))=blocks{
@@ -226,7 +242,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     let current=commands::status(journal)?;
     if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audio export"))}
     let controls_sha256=key(mix)?;
-    let result=json!({"provider":"journal_v2_native_range_audio","native_pcm24_ranges":pcm24_ranges,"revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.dsp.active(){Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
+    let result=json!({"clip_match":clip_match,"provider":"journal_v2_native_range_audio","native_pcm24_ranges":pcm24_ranges,"native_music_ranges":native_music_ranges,"revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.dsp.active(){Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
     r.check()?;fs::hard_link(pcm,out)?;Ok(result)
 }
 
