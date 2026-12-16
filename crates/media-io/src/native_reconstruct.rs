@@ -408,3 +408,42 @@ pub fn hevc_fractional(p:&[u16],w:usize,h:usize,x:i64,y:i64,bits:u8,chroma:bool)
  for f in 0..4{assert_eq!(hevc_fractional(&ramp,16,16,28+f,28,8,false).unwrap(),(112+4*f)as u16);}
  assert!(hevc_fractional(&[1024],1,1,0,0,10,false).is_err());
 }
+
+/// AVC High 8x8 integer inverse transform, inverse-scaled coefficients.
+fn avc_pass8(d:[i64;8])->[i64;8]{
+ let a0=d[0]+d[4];let a2=d[0]-d[4];let a4=(d[2]>>1)-d[6];let a6=d[2]+(d[6]>>1);
+ let a1=-d[3]+d[5]-d[7]-(d[7]>>1);let a3=d[1]+d[7]-d[3]-(d[3]>>1);
+ let a5=-d[1]+d[7]+d[5]+(d[5]>>1);let a7=d[3]+d[5]+d[1]+(d[1]>>1);
+ let b0=a0+a6;let b2=a2+a4;let b4=a2-a4;let b6=a0-a6;
+ let b1=a1+(a7>>2);let b3=a3+(a5>>2);let b5=(a3>>2)-a5;let b7=a7-(a1>>2);
+ [b0+b7,b2+b5,b4+b3,b6+b1,b6-b1,b4-b3,b2-b5,b0-b7]
+}
+pub fn avc_inverse8x8(coeff:[i32;64])->Result<[i32;64]>{
+ let mut tmp=[0i64;64];let mut out=[0i32;64];
+ for y in 0..8{tmp[y*8..y*8+8].copy_from_slice(&avc_pass8(std::array::from_fn(|x|i64::from(coeff[y*8+x]))));}
+ for x in 0..8{let v=avc_pass8(std::array::from_fn(|y|tmp[y*8+x]));for y in 0..8{out[y*8+x]=i32::try_from((v[y]+32)>>6)?;}}
+ Ok(out)
+}
+/// HEVC intra-luma 4x4 inverse DST, Main/Main10. Already inverse-scaled.
+pub fn hevc_inverse_dst4(coeff:[i32;16],bits:u8)->Result<[i32;16]>{
+ if !matches!(bits,8|10)||coeff.iter().any(|v|!(-32768..=32767).contains(v)){return Err("Unsupported DST domain".into());}
+ let m=[[29i64,55,74,84],[74,74,0,-74],[84,-29,-74,55],[55,-84,74,-29]];
+ let mut tmp=[0i64;16];let mut out=[0i32;16];
+ for x in 0..4{for y in 0..4{let sum=(0..4).map(|k|m[k][y]*i64::from(coeff[k*4+x])).sum::<i64>();tmp[y*4+x]=((sum+64)>>7).clamp(-32768,32767);}}
+ let shift=20-bits;
+ for y in 0..4{for x in 0..4{let sum=(0..4).map(|k|m[k][x]*tmp[y*4+k]).sum::<i64>();out[y*4+x]=((sum+(1i64<<(shift-1)))>>shift).clamp(-32768,32767)as i32;}}
+ Ok(out)
+}
+/// Reconstruct a rectangular block directly in the destination plane.
+pub fn reconstruct_block(plane:&mut[u16],stride:usize,x:usize,y:usize,w:usize,h:usize,pred:&[u16],res:&[i32],bits:u8)->Result<()>{
+ let max=peak(bits)?;
+ if stride==0||plane.len()%stride!=0||w==0||h==0||w>64||h>64||x.checked_add(w).is_none_or(|z|z>stride)||y.checked_add(h).is_none_or(|z|z>plane.len()/stride)||pred.len()!=w*h||res.len()!=w*h||pred.iter().any(|&v|v>max){return Err("Invalid reconstruction block".into());}
+ for j in 0..h{for i in 0..w{let k=j*w+i;plane[(y+j)*stride+x+i]=(i64::from(pred[k])+i64::from(res[k])).clamp(0,i64::from(max))as u16;}}
+ Ok(())
+}
+#[test]fn native_additional_transforms(){
+ let mut c=[0;64];c[0]=64;assert_eq!(avc_inverse8x8(c).unwrap(),[1;64]);
+ let mut c=[0;16];c[0]=128;let d=hevc_inverse_dst4(c,10).unwrap();
+ assert_eq!(d,[1,2,2,2,2,3,4,5,2,4,5,6,2,5,6,7]);
+ let mut p=[0;16];reconstruct_block(&mut p,4,1,1,2,2,&[100;4],&[-101,0,20,999],8).unwrap();assert_eq!(p,[0,0,0,0,0,0,100,0,0,120,255,0,0,0,0,0]);
+}
