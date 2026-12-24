@@ -169,9 +169,9 @@ fn speed(clock:Clock,a:u64,b:u64,shot:&Shot,energy:f64,tempo:Option<(f64,u64)>)-
         SpeedKnot{frame:b,rate_permille:1000,source_offset_sample:base}];
     if let Some((bpm,mid))=tempo.filter(|&(_,f)|shot.allow_visual_retime&&n>=4&&f>a&&f<b) {
         let peak=(1000.*(bpm/120.).clamp(0.8,1.3)+(energy-0.5)*200.).clamp(750.,1450.).round() as u32;
-        let left=clock.span(a,mid)?;let right=clock.span(mid,b)?;
-        let scale=|samples:u64|->u64{((u128::from(samples)*u128::from(1000+peak)+1000)/2000) as u64};
-        let x=scale(left);let y=x+scale(right);
+        // One shared sample-domain ramp; no independently rounded segment sums.
+        let ramp=crate::timebase::SpeedRamp::new(clock,&[(a,1000),(mid,peak),(b,1000)])?;
+        let x=ramp.coverage_through_frame(mid)?;let y=ramp.consumed_samples()?;
         if y<=available{return Ok(Some(vec![SpeedKnot{frame:a,rate_permille:1000,source_offset_sample:0},
             SpeedKnot{frame:mid,rate_permille:peak,source_offset_sample:x},SpeedKnot{frame:b,rate_permille:1000,source_offset_sample:y}]));}
     }
@@ -346,5 +346,180 @@ mod tests{
         let hits:Vec<_>=(1..20).map(|i|(i*15,5.)).collect();
         let a=adaptive::analyze(&hits,Rational{num:30,den:1},0,310,&[],Options::default(),&Runner::default()).unwrap();
         assert!(meter(&a.events).is_none());
+    }
+}
+
+
+/// EXP-P2: explicit selection of Rhythm Director segments to place on a free
+/// non-magnetic video lane. No overwrite or implicit audio/retime in this stage.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementSelection {
+    pub target_track: String,
+    pub segments: Vec<usize>,
+}
+#[derive(Serialize)]
+pub struct PlacementPreview {
+    pub approval_sha256: String,
+    pub mix_sha256: String,
+    pub director_request_sha256: String,
+    pub request: crate::commands::Request,
+    pub impact: crate::commands::Impact,
+}
+fn placement_action(doc: &crate::migration::Document, assignments: &[Assignment],
+                    selection: &PlacementSelection, prefix: &str, protected_ranges: &[[u64;2]])
+                    -> Result<crate::commands::Action> {
+    use crate::commands::{self,Action};
+    use crate::editorial_tools::{self,Policy,Resolved};
+    use douno_core::project_v2::Role;
+    if !(1..=64).contains(&selection.segments.len())
+        || selection.segments.windows(2).any(|w|w[0]>=w[1]) {
+        return Err(err("Select 1–64 distinct segments in chronological order"));
+    }
+    let target = doc.sequence.tracks.iter().find(|t|t.id==selection.target_track && t.role==Role::Video)
+        .ok_or("Unknown video track")?;
+    if editorial_tools::track_locked(doc,&target.id)
+        || crate::organization::primary(doc)?.as_deref()==Some(target.id.as_str()) {
+        return Err(err("Placement requires an unlocked non-magnetic video lane"));
+    }
+    let clock=Clock::new(doc.sequence.profile.fps)?;
+    let mut ops=Vec::new();
+    let mut previous_end=0u64;
+    for &index in &selection.segments {
+        let a=assignments.get(index).ok_or("Unknown montage segment")?;
+        let asset_id=a.asset_id.as_ref().ok_or("Unassigned or protected segment")?;
+        let (Some(si),Some(so))=(a.source_start_sample,a.source_end_sample) else {
+            return Err(err("Missing verified source range"));
+        };
+        if a.shot_index.is_none() || a.start>=a.end || a.start<previous_end
+            || a.end>u64::try_from(doc.sequence.frames)?
+            || protected(a.start,a.end,protected_ranges) {
+            return Err(err("Protected, unordered or out-of-range placement"));
+        }
+        previous_end=a.end;
+        let duration=clock.span(a.start,a.end)?;
+        if so.checked_sub(si)!=Some(duration) || a.speed.len()!=2
+            || a.speed[0].frame!=a.start || a.speed[1].frame!=a.end
+            || a.speed[0].source_offset_sample!=0 || a.speed[1].source_offset_sample!=duration
+            || a.speed.iter().any(|k|k.rate_permille!=1000) {
+            return Err(err("Variable speed placement requires a separately verified derivative"));
+        }
+        let asset=doc.sequence.assets.get(asset_id).ok_or("Source not registered")?;
+        if asset.audio || crate::media_ingestion::is_audio(doc,asset_id)? {
+            return Err(err("First placement route accepts silent visuals only"));
+        }
+        let (start,end)=(i64::try_from(a.start)?,i64::try_from(a.end)?);
+        if target.items.iter().any(|i|i.timeline.start.ticks<end && i.timeline.end_exclusive.ticks>start)
+            || doc.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue)
+                .flat_map(|t|&t.items).any(|i|i.timeline.start.ticks<end && i.timeline.end_exclusive.ticks>start) {
+            return Err(err("Placement would intersect existing target media or dialogue"));
+        }
+        let action=editorial_tools::placement(doc,format!("{prefix}:{index}"),asset_id.clone(),
+            target.id.clone(),None,vec![],Policy::Reject,Resolved{
+                source_in:si.try_into()?,source_out:so.try_into()?,timeline_in:start,timeline_out:end})?;
+        let Action::Edit{ops: individual}=action else {return Err(err("Expected native placement edit"));};
+        ops.extend(individual);
+    }
+    // All selected placements must pass native validation together.
+    commands::apply(doc,&ops)?;
+    Ok(Action::Edit{ops})
+}
+fn verify_selected_media(doc: &crate::migration::Document, assignments: &[Assignment],
+                         selection: &PlacementSelection, r: &Runner) -> Result<()> {
+    let records=crate::media_ingestion::list(doc)?;
+    let mut seen=BTreeSet::new();
+    for &i in &selection.segments {
+        r.check()?;
+        let id=assignments.get(i).and_then(|a|a.asset_id.as_ref()).ok_or("Missing placement asset")?;
+        if !seen.insert(id) {continue;}
+        let record=records.get(id).ok_or("Placement requires a verified imported media record")?;
+        if &record.media_sha256!=id || crate::hash(Path::new(&record.media_path))?!=*id {
+            return Err(err("Placement media changed or digest mismatch"));
+        }
+    }
+    Ok(())
+}
+/// Re-run direction against the exact current document and mix, then expose
+/// the native journal's before/after geometry. No event is published here.
+pub fn placement_preview(j:&Path, cache:&Path, start:u64, end:u64,
+                         mix:&crate::sequence_audio::Mix, req:&Request,
+                         selection:&PlacementSelection, r:&Runner) -> Result<PlacementPreview> {
+    let d=review(j,cache,start,end,mix,req,r)?;
+    let v=crate::commands::view(j)?;
+    if v.status.revision!=d.rhythm.revision || v.status.document_sha256!=d.rhythm.document_sha256 {
+        return Err(err("Timeline changed before placement preview"));
+    }
+    let identity=crate::key(&(d.rhythm.revision,&d.rhythm.document_sha256,&d.mix_sha256,
+                             &d.request_sha256,selection))?;
+    let action=placement_action(&v.document,&d.montage,selection,&format!("rhythm-{}",&identity[..20]),&req.protected)?;
+    verify_selected_media(&v.document,&d.montage,selection,r)?;
+    let request=crate::commands::Request{expected_revision:v.status.revision,
+        request_id:format!("rhythm-place:{identity}"),change:action};
+    let impact=crate::commands::preview_impact(j,&request)?;
+    let approval_sha256=crate::key(&(&request,&impact.receipt,&d.mix_sha256,&d.request_sha256))?;
+    Ok(PlacementPreview{approval_sha256,mix_sha256:d.mix_sha256,
+        director_request_sha256:d.request_sha256,request,impact})
+}
+/// Explicit approval of the exact preview digest. Recompute rather than
+/// trusting a caller-supplied action or stale montage report.
+pub fn placement_commit(j:&Path,cache:&Path,start:u64,end:u64,mix:&crate::sequence_audio::Mix,
+                        req:&Request,selection:&PlacementSelection,approval:&str,r:&Runner)
+                        ->Result<crate::commands::Receipt> {
+    let p=placement_preview(j,cache,start,end,mix,req,selection,r)?;
+    if p.approval_sha256!=approval {return Err(err("Placement changed; review the new preview"));}
+    r.check()?;
+    crate::commands::commit(j,p.request)
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use crate::{commands::{self,Action,Edit},media_ingestion::{self,Kind,Record}};
+    fn fixture()->(crate::migration::Document,String) {
+        let (mut doc,_)=crate::migration::new_sequence("16:9").unwrap();
+        let id="a".repeat(64);
+        let path=std::env::temp_dir().join("edit-placement-test.mov").to_string_lossy().into_owned();
+        media_ingestion::register(&mut doc,&Record{assumed_709:false,kind:Kind::Video,
+            source_path:path.clone(),source_sha256:id.clone(),media_path:path,
+            media_sha256:id.clone(),frames:90,has_audio:false}).unwrap();
+        let d=commands::apply(&doc,&[Edit::InsertMedia{id:"base".into(),asset:id.clone(),
+            video_track:"V1".into(),dialogue_track:None,start_frame:0,frames:30,source_start:0}]).unwrap();
+        (d,id)
+    }
+    fn assignment(id:&str,start:u64,end:u64)->Assignment {
+        let duration=(end-start)*1600;
+        Assignment{start,end,shot_index:Some(0),asset_id:Some(id.into()),
+            source_start_sample:Some(1600),source_end_sample:Some(1600+duration),
+            speed:vec![SpeedKnot{frame:start,rate_permille:1000,source_offset_sample:0},
+                       SpeedKnot{frame:end,rate_permille:1000,source_offset_sample:duration}]}
+    }
+    fn selected(track:&str,segments:Vec<usize>)->PlacementSelection {
+        PlacementSelection{target_track:track.into(),segments}
+    }
+    #[test]
+    fn batch_uses_native_validator_and_leaves_original_unchanged() {
+        let (doc,id)=fixture();
+        let a=[assignment(&id,0,10),assignment(&id,10,20)];
+        let Action::Edit{ops}=placement_action(&doc,&a,&selected("V2",vec![0,1]),"test",&[]).unwrap()
+            else {panic!("expected edit");};
+        assert_eq!(ops.len(),2);
+        let after=commands::apply(&doc,&ops).unwrap();
+        assert!(doc.sequence.tracks[1].items.is_empty());
+        assert_eq!(after.sequence.tracks[1].items.len(),2);
+        assert_eq!(after.sequence.tracks[0].items,doc.sequence.tracks[0].items);
+    }
+    #[test]
+    fn rejects_protected_collision_retime_and_bad_handles() {
+        let (doc,id)=fixture();
+        let mut a=vec![assignment(&id,0,10)];
+        assert!(placement_action(&doc,&a,&selected("V1",vec![0]),"t",&[]).is_err());
+        assert!(placement_action(&doc,&a,&selected("V2",vec![0]),"t",&[[5,6]]).is_err());
+        assert!(placement_action(&doc,&a,&selected("V2",vec![0,0]),"t",&[]).is_err());
+        a[0].speed[0].rate_permille=1250;
+        assert!(placement_action(&doc,&a,&selected("V2",vec![0]),"t",&[]).is_err());
+        a[0]=assignment(&id,0,10);
+        a[0].source_start_sample=Some(144000);
+        a[0].source_end_sample=Some(160000);
+        assert!(placement_action(&doc,&a,&selected("V2",vec![0]),"t",&[]).is_err());
     }
 }
