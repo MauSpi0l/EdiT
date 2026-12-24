@@ -169,9 +169,9 @@ fn speed(clock:Clock,a:u64,b:u64,shot:&Shot,energy:f64,tempo:Option<(f64,u64)>)-
         SpeedKnot{frame:b,rate_permille:1000,source_offset_sample:base}];
     if let Some((bpm,mid))=tempo.filter(|&(_,f)|shot.allow_visual_retime&&n>=4&&f>a&&f<b) {
         let peak=(1000.*(bpm/120.).clamp(0.8,1.3)+(energy-0.5)*200.).clamp(750.,1450.).round() as u32;
-        let left=clock.span(a,mid)?;let right=clock.span(mid,b)?;
-        let scale=|samples:u64|->u64{((u128::from(samples)*u128::from(1000+peak)+1000)/2000) as u64};
-        let x=scale(left);let y=x+scale(right);
+        // One shared sample-domain ramp; no independently rounded segment sums.
+        let ramp=crate::timebase::SpeedRamp::new(clock,&[(a,1000),(mid,peak),(b,1000)])?;
+        let x=ramp.coverage_through_frame(mid)?;let y=ramp.consumed_samples()?;
         if y<=available{return Ok(Some(vec![SpeedKnot{frame:a,rate_permille:1000,source_offset_sample:0},
             SpeedKnot{frame:mid,rate_permille:peak,source_offset_sample:x},SpeedKnot{frame:b,rate_permille:1000,source_offset_sample:y}]));}
     }
