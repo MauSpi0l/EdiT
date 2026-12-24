@@ -123,3 +123,118 @@ impl<'a> FrameIndex<'a>{
         assert!(FrameIndex::new(&[0,0],1).is_err());
     }
 }
+
+
+/// Experimental piecewise-linear playback speed, anchored to the existing
+/// absolute editorial clock. Rates are per mille. Integral is accumulated in
+/// 1/2000 sample units at knots; never round each segment independently.
+/// This maps time only: no decoding, audio stretch, journal edit or rendering.
+#[derive(Clone, Debug)]
+pub struct SpeedRamp {
+    clock: Clock,
+    first_frame: u64,
+    last_frame: u64,
+    samples: Vec<(u64, u32, u128)>,
+}
+impl SpeedRamp {
+    pub fn new(clock: Clock, knots: &[(u64, u32)]) -> Result<Self> {
+        if !(2..=64).contains(&knots.len())
+            || knots.iter().any(|k| !(500..=2000).contains(&k.1))
+            || knots.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return Err(err("Invalid speed ramp knots"));
+        }
+        let (first_frame, last_frame) = (knots[0].0, knots[knots.len()-1].0);
+        clock.check_duration(last_frame)?;
+        let duration = clock.span(first_frame, last_frame)?;
+        if duration == 0 || duration > 30*48000 {
+            return Err(err("Speed ramp exceeds 30-second sample budget"));
+        }
+        let mut samples = Vec::with_capacity(knots.len());
+        let mut prefix = 0u128;
+        for (i, &(frame, rate)) in knots.iter().enumerate() {
+            let sample = clock.span(first_frame, frame)?;
+            if i > 0 {
+                let (prev_sample, prev_rate, _): (u64, u32, u128) = samples[i-1];
+                prefix += u128::from(sample-prev_sample)*u128::from(prev_rate+rate);
+            }
+            samples.push((sample, rate, prefix));
+        }
+        Ok(Self {clock, first_frame, last_frame, samples})
+    }
+    /// Exact source offset in sample units (whole, numerator, denominator).
+    pub fn phase_at_frame(&self, frame: u64) -> Result<(u64, u64, u64)> {
+        if frame < self.first_frame || frame > self.last_frame {
+            return Err(err("Frame outside speed ramp"));
+        }
+        self.phase_at_sample(self.clock.span(self.first_frame, frame)?)
+    }
+    pub fn phase_at_sample(&self, sample: u64) -> Result<(u64, u64, u64)> {
+        let last = self.samples.last().ok_or("Missing speed ramp")?;
+        if sample > last.0 {return Err(err("Sample outside speed ramp"));}
+        let i = self.samples.partition_point(|k| k.0 <= sample)-1;
+        let (a, ra, prefix) = self.samples[i];
+        let (num, den) = if i+1 == self.samples.len() {
+            (prefix, 2000u128)
+        } else {
+            let (b, rb, _) = self.samples[i+1];
+            let d = u128::from(b-a);
+            let x = u128::from(sample-a);
+            // Integral over a linear segment, positive even for deceleration.
+            (prefix*d + x*(u128::from(ra)*(2*d-x)+u128::from(rb)*x), 2000*d)
+        };
+        Ok((u64::try_from(num/den)?,u64::try_from(num%den)?,u64::try_from(den)?))
+    }
+    /// Conservative exclusive coverage: reserve a fractional last sample.
+    pub fn coverage_through_frame(&self, frame: u64) -> Result<u64> {
+        let (whole, rem, _) = self.phase_at_frame(frame)?;
+        Ok(whole+u64::from(rem != 0))
+    }
+    pub fn consumed_samples(&self) -> Result<u64> {
+        self.coverage_through_frame(self.last_frame)
+    }
+    /// Query existing presentation index without creating a second decoder.
+    /// The exclusive end is not a renderable output frame.
+    pub fn picture(&self, index: &FrameIndex<'_>, frame: u64, origin: u64) -> Result<(usize,usize,f64)> {
+        if frame >= self.last_frame {return Err(err("Outside ramp picture range"));}
+        let (whole, rem, den) = self.phase_at_frame(frame)?;
+        let absolute = origin.checked_add(whole).ok_or("Ramp source overflow")?;
+        index.sample(i128::from(absolute)*i128::from(den)+i128::from(rem), den)
+    }
+}
+
+#[cfg(test)]
+mod progressive_speed_tests {
+    use super::*;
+    #[test]
+    fn linear_acceleration_and_deceleration() {
+        let c = Clock::new(Rate::FPS_30).unwrap();
+        let r = SpeedRamp::new(c, &[(0,1000),(30,2000)]).unwrap();
+        assert_eq!(r.phase_at_frame(15).unwrap().0,30000);
+        assert_eq!(r.consumed_samples().unwrap(),72000);
+        let d = SpeedRamp::new(c, &[(0,2000),(30,1000)]).unwrap();
+        assert_eq!(d.phase_at_frame(15).unwrap().0,42000);
+        assert_eq!(d.consumed_samples().unwrap(),72000);
+    }
+    #[test]
+    fn fractional_coverage_no_segment_rounding() {
+        let c = Clock::new(Rate::FPS_29_97).unwrap();
+        let r = SpeedRamp::new(c, &[(1,1000),(2,1001),(3,1000)]).unwrap();
+        let n = c.span(1,3).unwrap();
+        assert_eq!(r.consumed_samples().unwrap(),(n*2001).div_ceil(2000));
+        let flat = SpeedRamp::new(c, &[(1,1000),(3,1000)]).unwrap();
+        assert_eq!(flat.consumed_samples().unwrap(),n);
+        assert!(r.phase_at_frame(0).is_err());
+        assert!(r.phase_at_frame(4).is_err());
+    }
+    #[test]
+    fn picture_and_invalid_inputs() {
+        let c = Clock::new(Rate::FPS_60).unwrap();
+        let r = SpeedRamp::new(c, &[(0,1000),(2,2000)]).unwrap();
+        let p = FrameIndex::new(&[0,800,1600,2400],3200).unwrap();
+        assert_eq!(r.picture(&p,1,0).unwrap(),(1,2,0.25));
+        assert!(r.picture(&p,2,0).is_err());
+        assert!(SpeedRamp::new(c,&[(0,1000),(0,2000)]).is_err());
+        assert!(SpeedRamp::new(c,&[(0,499),(2,1000)]).is_err());
+        assert!(SpeedRamp::new(c,&[(0,1000),(1801,1000)]).is_err());
+    }
+}
