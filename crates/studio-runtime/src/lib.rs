@@ -21,6 +21,7 @@ pub mod timeline_scopes;
 pub mod timeline_color;
 pub mod primitivas;
 pub mod panel;
+pub mod ingenieria_compositiva;
 pub mod panel3d;
 pub mod panel_motor;
 pub mod cuentagotas;

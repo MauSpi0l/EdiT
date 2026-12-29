@@ -1658,11 +1658,11 @@ pub fn catalogo() -> Value {
         // con nombre visible, sin desplegables ni texto infinito.
         // Cada modelado abre su superficie; el detalle vive ahí.
         "modelados": [
-            {"nombre": "Escenas", "piezas": ["Plantilla de escena", "Compartir plantillas", "Estilo por referencia", "Corrientes"]},
+            {"nombre": "Escenas", "piezas": ["Plantilla de escena", "Compartir plantillas", "Estilo por referencia", "Corrientes", "Importar flujo autorizado"]},
             {"nombre": "Color", "piezas": ["Color profesional", "Cuentagotas de escena", "Capas de ajuste", "Igualar cámaras"]},
             {"nombre": "Efectos", "piezas": ["Recorte por color", "Máscaras", "Seguimiento", "Transiciones", "Pila de efectos"]},
-            {"nombre": "Movimiento", "piezas": ["Estilo animado", "Plantilla motion", "Expresiones y enlaces", "Escena 3D"]},
-            {"nombre": "Sonido", "piezas": ["Limpieza de diálogo", "Volumen de la mezcla", "Subtítulos"]},
+            {"nombre": "Movimiento", "piezas": ["Estilo animado", "Plantilla motion", "Expresiones y enlaces", "Escena 3D", "Composición por fotograma"]},
+            {"nombre": "Sonido", "piezas": ["Limpieza de diálogo", "Volumen de la mezcla", "Subtítulos", "Alinear texto a la voz"]},
             {"nombre": "Entrega", "piezas": ["Entregar todo", "Presets con control de calidad", "Medición"]},
         ],
         "easing": EASINGS,
@@ -1774,6 +1774,7 @@ pub fn catalogo() -> Value {
             entrada("color_profesional","Color profesional (primarias, curvas y secundaria)","panel Color profesional","ruedas primarias, curvas de tono/saturación/luminosidad, cualificador por color y ventana con seguimiento, looks componibles en el mismo grafo de la entrega; scopes de control de calidad sobre el cuadro producido".into(),true,"señal declarada distinta del perfil de trabajo o nodo fuera de cotas: se abstiene nombrándolo, no convierte a ciegas"),
             entrada("plantilla_escena","Plantilla de escena ajustable y compartible","panel-op plantilla_escena","escena por partes medidas que puedes mover si algo no ajusta, con velocidad y paleta del plan de adaptación; se comparte entre usuarios como archivo propio firmado, sin cuenta ni nube, y al importarla la personalizas con inventario de lo que se conserva".into(),true,"parte fija, movimiento fuera del cuadro medido o archivo alterado: se abstiene nombrándolo, nunca se pierde un elemento en silencio"),
             entrada("scene3d","Escena 3D (cámara, luces y materiales)","panel-op scene3d","objetos y modelos importados con materiales físicos, jerarquía padre-hijo, claves y expresiones por canal, sombras y suavizado de bordes".into(),true,"escena fuera de presupuesto, expresión que se sale de cotas o pieza fuera de la secuencia"),
+            entrada("ingenieria_compositiva","Composición por fotograma, texto a la voz y flujo autorizado","ingenieria_compositiva: interpolar/resorte/secuencia, alinear_texto_voz, grafo tipado, manifiesto HLS/DASH","un elemento entra con resorte e interpolación por fotograma en su secuencia; un texto ya transcrito se alinea a la voz medida palabra a palabra sin reconocer habla; las operaciones se ordenan como grafo tipado fusionando las puntuales en una pasada; un flujo propio o autorizado se importa eligiendo rendición con el motivo a la vista".into(),true,"sin voz medida no se inventan tiempos; grafo con ciclo o puertos mezclados se nombra; flujo protegido se rechaza y se ofrece importarlo como archivo por la vía oficial"),
             entrada("tipografia_cinetica","Tipografía cinética","panel de gráficos","texto animado por palabra y letra con curvas propias, compuesto igual en revisión y entrega".into(),true,"fuente o texto que no se puede componer tal cual: se nombra antes de aplicar"),
             entrada("nodal","Composición nodal","vista nodal del editor","compone por nodos con reconstrucción y cámara estimadas desde el material, con su recibo de medición".into(),false,"material sin evidencia suficiente para reconstruir: se abstiene en vez de inventar geometría"),
             entrada("multicamara","Multicámara sincronizada","organización: pistas sincronizadas","ángulos sincronizados por sonido, cortes entre cámaras revisables antes de aplicar".into(),false,"ángulos sin sincronía medible o cortes fuera del tramo revisado"),
