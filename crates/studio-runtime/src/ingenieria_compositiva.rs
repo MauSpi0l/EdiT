@@ -81,6 +81,88 @@ pub fn alinear_texto_voz(
     Ok(out.into_iter().map(Option::unwrap).collect())
 }
 
+
+// ------------------------------------- complemento propio de Whisper
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CueVoz {
+    pub inicio_s: f64,
+    pub fin_s: f64,
+    pub texto: String,
+    pub turno: usize,
+}
+
+/// Segmenta palabras con tiempo en cues por programación dinámica
+/// (Bellman): minimiza coste de lectura sujeto a duración, caracteres
+/// y caracteres por segundo. Determinista; nunca parte una palabra.
+pub fn segmentar_cues_dp(palabras: &[PalabraTiempo]) -> Result<Vec<CueVoz>> {
+    if palabras.is_empty() || palabras.len() > 8192 {
+        return Err(err("Subtítulos: entre 1 y 8192 palabras con tiempo"));
+    }
+    let n = palabras.len();
+    let mut coste = vec![f64::INFINITY; n + 1];
+    let mut padre = vec![usize::MAX; n + 1];
+    coste[0] = 0.0;
+    for i in 0..n {
+        if !coste[i].is_finite() { continue; }
+        let mut chars = 0usize;
+        for j in i..n.min(i + 24) {
+            chars += palabras[j].palabra.chars().count() + usize::from(j > i);
+            let dur = palabras[j].fin_s - palabras[i].inicio_s;
+            if dur <= 0.0 || dur > 7.0 || chars > 84 { break; }
+            let cps = chars as f64 / dur.max(0.4);
+            if cps > 25.0 && j > i { continue; }
+            let pausa = if j + 1 < n { (palabras[j + 1].inicio_s - palabras[j].fin_s).max(0.0) } else { 1.0 };
+            let puntuacion = palabras[j].palabra.ends_with(['.', '?', '!', '…']);
+            let c = coste[i] + 1.0 + (cps - 17.0).max(0.0).powi(2) * 0.05
+                + (1.2 - dur).max(0.0) - pausa.min(1.0) * 0.8
+                - if puntuacion { 0.7 } else { 0.0 };
+            if c < coste[j + 1] { coste[j + 1] = c; padre[j + 1] = i; }
+        }
+    }
+    if padre[n] == usize::MAX { return Err(err("Subtítulos: no hay segmentación legible para esas palabras")); }
+    let mut rangos = Vec::new();
+    let mut fin = n;
+    while fin > 0 { let ini = padre[fin]; rangos.push((ini, fin)); fin = ini; }
+    rangos.reverse();
+    // Turnos deterministas: pausa larga abre turno nuevo; no afirma
+    // identidad de hablante, solo cambio de turno para revisión.
+    let mut turno = 1usize;
+    let mut anterior_fin: Option<f64> = None;
+    Ok(rangos.into_iter().map(|(a, b)| {
+        if let Some(f) = anterior_fin {
+            if palabras[a].inicio_s - f >= 1.2 { turno += 1; }
+        }
+        anterior_fin = Some(palabras[b - 1].fin_s);
+        CueVoz {
+            inicio_s: palabras[a].inicio_s,
+            fin_s: palabras[b - 1].fin_s,
+            texto: palabras[a..b].iter().map(|p| p.palabra.as_str()).collect::<Vec<_>>().join(" "),
+            turno,
+        }
+    }).collect())
+}
+
+/// Tasa de error de palabra (WER) por distancia de Levenshtein sobre
+/// palabras normalizadas en español (minúsculas, sin puntuación).
+pub fn tasa_error_palabras(referencia: &str, hipotesis: &str) -> f64 {
+    fn norm(t: &str) -> Vec<String> {
+        t.split_whitespace().map(|p| p.chars().filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase).collect::<String>())
+            .filter(|p| !p.is_empty()).collect()
+    }
+    let (r, h) = (norm(referencia), norm(hipotesis));
+    if r.is_empty() { return if h.is_empty() { 0.0 } else { 1.0 }; }
+    let mut prev: Vec<usize> = (0..=h.len()).collect();
+    for (i, rw) in r.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, hw) in h.iter().enumerate() {
+            cur.push((prev[j] + usize::from(rw != hw)).min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[h.len()] as f64 / r.len() as f64
+}
+
 // ------------------------------------------------- grafo de filtros DAG
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Puerto {
@@ -442,5 +524,19 @@ mod tests {
         let dash = "<MPD><AdaptationSet><Representation id=\"v1\" mimeType=\"video/mp4\" width=\"1280\" height=\"720\" bandwidth=\"2500000\"/></AdaptationSet></MPD>";
         assert_eq!(analizar_dash(dash).unwrap()[0].alto, Some(720));
         assert!(analizar_dash("<MPD><ContentProtection/></MPD>").is_err());
+    }
+
+    #[test]
+    fn cues_dp_turnos_y_wer_espanol() {
+        let palabras = alinear_texto_voz(
+            "hola mundo esto es una prueba. otra voz responde aquí ahora",
+            &[(0.0, 3.0), (5.0, 8.0)],
+        ).unwrap();
+        let cues = segmentar_cues_dp(&palabras).unwrap();
+        assert!(!cues.is_empty());
+        assert!(cues.iter().all(|c| c.fin_s > c.inicio_s && c.texto.chars().count() <= 84));
+        assert!(cues.last().unwrap().turno >= 2, "pausa larga abre turno: {cues:?}");
+        assert_eq!(tasa_error_palabras("Hola, mundo.", "hola mundo"), 0.0);
+        assert!((tasa_error_palabras("el arco iris", "el arco botas") - 1.0/3.0).abs() < 1e-9);
     }
 }
