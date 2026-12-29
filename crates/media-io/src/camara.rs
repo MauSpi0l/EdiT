@@ -43,11 +43,39 @@
 //!   YUV→RGB usa coeficientes 601/709/2020 y rango limitado/completo
 //!   según esa autoridad (antes: 601 limitado fijo).
 //!
+//! Paquete C (2026-12-29) A10-A13, medido contra FFmpeg 9.1 con
+//! la sonda `hash_cuadros_decodificados`/`primer_cuadro_planos`
+//! (gate `tests/paquete_c_corpus.rs`):
+//! - **A13 ProRes**: los 6 sabores (Proxy/LT/422/422 HQ/4444/4444
+//!   XQ) decodifican 25/25 cuadros a planos 4:4:4 12-bit; contra
+//!   FFmpeg `yuv444p12le` dif. máx. 12-bit: 4444/XQ ≤1 LSB,
+//!   422/HQ ≤3, Proxy/LT luma ≤3 y croma ≤15 (filtro de subida
+//!   4:2:2→4:4:4 distinto, declarado). El alfa 4444 no viaja al
+//!   canónico: declarado en `capacidad`, no silencioso.
+//! - **A11 PCM-en-MOV**: s16be/s24le/s24be/s32le/f32le/u8 exactos
+//!   (96 000 muestras, pico idéntico). DTS/TrueHD: reconocidos y
+//!   nombrados, abstención declarada (sin decodificador propio ni
+//!   licencia verificada; ver frontera legal en el parte).
+//! - **A12**: AAC/AC-3 5.1 exactos (6 canales × 96 000); la mezcla
+//!   baja a estéreo con downmix ITU declarado (antes se tomaban
+//!   los 2 primeros canales en silencio). Priming: edit list y
+//!   CodecDelay recortan exacto en el corpus (96 000/96 000).
+//!   HE-AAC no medido: sin codificador de referencia en la máquina.
+//! - **A10**: FFV1 completo por decodificador propio desde RFC 9043
+//!   (`ffv1.rs`: v0/1/3, range/Golomb, inter con estado conservado,
+//!   slices, RCT/alfa), bit-exacto contra FFmpeg por ser sin
+//!   pérdida. DV 25/50 Mb/s (IEC 61834/SMPTE 314M) por el módulo
+//!   `dv` de craft-video (misma licencia MIT OR Apache-2.0);
+//!   contra FFmpeg en el corpus DV 625/50: 25/25 cuadros, dif.
+//!   máx. luma 2 / croma 1 (redondeo IDCT, declarado).
+//!   DVCPRO HD y VC-1 reconocidos y nombrados, abstención
+//!   declarada.
+//!
 //! Fuera de la tabla medida se abstiene con motivo; nunca sustituye
 //! en silencio. La superficie no nombra esta plomería.
 
 use craft_media::{ByteSource, CodecId};
-use craft_video::frame::{Plane, VideoFrame};
+use craft_video::frame::{ColorFamily, Plane, Samples, Subsampling, VideoFrame};
 use douno_core::{Result, SR};
 use std::io::Write;
 use std::path::Path;
@@ -65,6 +93,12 @@ pub struct InfoCamara {
     pub duracion_muestras: u64,
     pub tiene_audio: bool,
     pub codec_audio: Option<String>,
+    /// Sabor/variante declarada del vídeo (ProRes 422 HQ, 4444 con
+    /// alfa, FFV1 inter/Golomb…) o nombre del códec fuera de tabla
+    /// (DV, VC-1…): la abstención siempre dice qué es (A10-A13).
+    pub detalle_video: Option<String>,
+    /// Nombre del audio fuera de tabla (DTS, TrueHD…) si lo hay.
+    pub detalle_audio: Option<String>,
     /// Autoridad de color declarada/inferida, en lenguaje de editor.
     pub color: String,
     /// La misma autoridad en datos (matriz/primarias/transferencia
@@ -522,6 +556,9 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                 if let Some(e) = t.edits.iter().find(|e| e.media_time > 0) {
                     pista.salto_muestras = a_muestras(e.media_time, 1, ts).max(0) as u64;
                 }
+                if pista.params.codec == CodecId::Unknown {
+                    pista.motivo = nombre_fuera_tabla(pista.params.tag, None);
+                }
                 pista
             })
             .collect();
@@ -567,6 +604,10 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                         });
                 let es_video = t.kind == craft_media::matroska::TrackKind::Video;
                 let mut pista = Pista::nueva(params, muestras, es_video, color);
+                if pista.params.codec == CodecId::Unknown {
+                    pista.motivo =
+                        nombre_fuera_tabla(pista.params.tag, Some(&t.codec_id));
+                }
                 // CodecDelay: priming/pre-skip declarado no presentado.
                 pista.salto_muestras =
                     (u128::from(t.codec_delay_ns) * u128::from(SR) / 1_000_000_000) as u64;
@@ -679,12 +720,18 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                         Muestra::simple(c.offset, c.size, pts, dur, c.key)
                     })
                     .collect();
-                Pista::nueva(
+                let mut pista = Pista::nueva(
                     st.codec_params(),
                     muestras,
                     st.kind == StreamKind::Video,
                     None,
-                )
+                );
+                if pista.params.codec == CodecId::Unknown {
+                    pista.motivo =
+                        nombre_fuera_tabla(Some(st.handler), None)
+                            .or_else(|| nombre_fuera_tabla(pista.params.tag, None));
+                }
+                pista
             })
             .collect();
         return Ok((
@@ -899,6 +946,97 @@ fn video_medida(codec: CodecId) -> bool {
     )
 }
 
+/// DV en tabla medida: 25 Mb/s (dvsd/dvcp/dvpp/dvsl) y DVCPRO50
+/// (dv5n/dv5p). DVCPRO HD (dvh5/dvh6) abstiene nombrado.
+fn es_dv(pista: &Pista) -> bool {
+    pista.es_video
+        && matches!(
+            pista.params.tag.as_ref().map(|t| t.as_slice()),
+            Some(b"dvsd" | b"dvcp" | b"dvpp" | b"dv5n" | b"dv5p" | b"dvsl" | b"DVSD")
+        )
+}
+
+fn pista_video_medida(pista: &Pista) -> bool {
+    pista.es_video && (video_medida(pista.params.codec) || es_dv(pista))
+}
+
+/// Decodificador de vídeo de la tabla medida: craft para la tabla
+/// histórica, propio para FFV1 (RFC 9043) y módulo DV de craft.
+enum DecodificadorVideo {
+    Craft(craft_video::TrackDecoder),
+    Dv,
+    Ffv1(Box<super::ffv1::DecodificadorFfv1>),
+}
+
+impl DecodificadorVideo {
+    fn nuevo(pista: &Pista) -> std::result::Result<Self, String> {
+        if es_dv(pista) {
+            return Ok(Self::Dv);
+        }
+        if pista.params.codec == CodecId::Ffv1 {
+            let dec = super::ffv1::DecodificadorFfv1::nuevo(
+                pista.params.width.unwrap_or(0),
+                pista.params.height.unwrap_or(0),
+                &pista.params.extradata,
+            )?;
+            return Ok(Self::Ffv1(Box::new(dec)));
+        }
+        craft_video::TrackDecoder::new(&pista.params)
+            .map(Self::Craft)
+            .map_err(|e| format!("{e:?}"))
+    }
+    fn decodificar(&mut self, pkt: &[u8], pts: i64) -> Result<Vec<VideoFrame>> {
+        match self {
+            Self::Craft(dec) => dec
+                .decode(pkt, pts)
+                .map_err(|e| format!("decodificación de cámara: {e:?}").into()),
+            Self::Dv => {
+                let pic = craft_video::dv::decode(pkt)
+                    .map_err(|e| format!("DV fuera de la tabla medida: {e:?}"))?;
+                let (sub, cw, ch) = match pic.layout {
+                    craft_video::dv::Layout::Yuv411 => {
+                        (Subsampling { x: 2, y: 0 }, pic.width / 4, pic.height)
+                    }
+                    craft_video::dv::Layout::Yuv420 => {
+                        (Subsampling::S420, pic.width / 2, pic.height / 2)
+                    }
+                    craft_video::dv::Layout::Yuv422 => {
+                        (Subsampling::S422, pic.width / 2, pic.height)
+                    }
+                };
+                let plano = |datos: Vec<u8>, w: usize, h: usize| {
+                    Plane::packed(w as u32, h as u32, 8, Samples::U8(datos))
+                        .map_err(|e| format!("DV plano: {e:?}"))
+                };
+                let mut frame = VideoFrame::new(
+                    pic.width as u32,
+                    pic.height as u32,
+                    ColorFamily::YCbCr,
+                    sub,
+                    vec![
+                        plano(pic.y, pic.width, pic.height)?,
+                        plano(pic.cb, cw, ch)?,
+                        plano(pic.cr, cw, ch)?,
+                    ],
+                    None,
+                )
+                .map_err(|e| format!("DV cuadro: {e:?}"))?;
+                frame.sar = Some(pic.sample_aspect);
+                Ok(vec![frame])
+            }
+            Self::Ffv1(dec) => Ok(vec![dec.decodificar(pkt)?]),
+        }
+    }
+    fn vaciar(&mut self) -> Result<Vec<VideoFrame>> {
+        match self {
+            Self::Craft(dec) => dec
+                .flush()
+                .map_err(|e| format!("decodificación de cámara: {e:?}").into()),
+            Self::Dv | Self::Ffv1(_) => Ok(Vec::new()),
+        }
+    }
+}
+
 /// Tabla medida de audio, misma regla que `video_medida`.
 fn audio_medida(codec: CodecId) -> bool {
     matches!(
@@ -914,6 +1052,83 @@ fn audio_medida(codec: CodecId) -> bool {
             | CodecId::Flac
             | CodecId::Pcm
     )
+}
+
+/// Nombre editorial de un códec fuera de la tabla medida, desde el
+/// fourcc del contenedor o el CodecID Matroska. `None` si no se
+/// reconoce: la abstención dirá el fourcc crudo, nunca «Unknown».
+fn nombre_fuera_tabla(tag: Option<[u8; 4]>, codec_id: Option<&str>) -> Option<String> {
+    let id = codec_id.unwrap_or("");
+    let tag_s = tag.map(|t| String::from_utf8_lossy(&t).into_owned());
+    let t = tag_s.as_deref().unwrap_or("");
+    let nombre = match (id, t) {
+        ("A_DTS", _) | (_, "dtsc" | "dtse" | "dtsh" | "dtsl" | "DTS " | "dts ") => {
+            "DTS (DCA)"
+        }
+        ("A_TRUEHD", _) | (_, "mlpa") => "Dolby TrueHD (MLP)",
+        ("V_MS/VFW/FOURCC", "WVC1") | (_, "WVC1" | "wvc1" | "vc-1" | "VC-1") => {
+            "VC-1 (SMPTE 421M)"
+        }
+        (_, "dvsd" | "dvcp" | "dvpp" | "dv5n" | "dv5p" | "dvh5" | "dvh6" | "dvsl" | "DVSD") => {
+            "DV (IEC 61834/SMPTE 314M)"
+        }
+        ("A_MS/ACM", _) => "audio ACM de Windows",
+        _ if id.starts_with("V_") || id.starts_with("A_") => return Some(id.to_string()),
+        _ if !t.trim().is_empty() => return Some(format!("fourcc «{t}»")),
+        _ => return None,
+    };
+    Some(nombre.to_string())
+}
+
+/// Sabor ProRes declarado por fourcc (A13): tabla medida completa
+/// Proxy/LT/422/422 HQ/4444/4444 XQ el 2026-12-29 contra FFmpeg.
+fn sabor_prores(tag: Option<[u8; 4]>) -> Option<&'static str> {
+    match tag.as_ref().map(|t| t.as_slice()) {
+        Some(b"apco") => Some("ProRes 422 Proxy"),
+        Some(b"apcs") => Some("ProRes 422 LT"),
+        Some(b"apcn") => Some("ProRes 422"),
+        Some(b"apch") => Some("ProRes 422 HQ"),
+        Some(b"ap4h") => Some("ProRes 4444 (con alfa)"),
+        Some(b"ap4x") => Some("ProRes 4444 XQ (con alfa)"),
+        _ => None,
+    }
+}
+
+/// Sabor ProRes escaneando el moov acotado por el fourcc de la
+/// entrada de muestra (solo etiqueta editorial, no decide ruta).
+fn sabor_prores_moov(path: &Path) -> Option<&'static str> {
+    let file = std::fs::File::open(path).ok()?;
+    let total = file.len();
+    let mut pos = 0u64;
+    let mut cab = [0u8; 16];
+    while pos + 8 <= total {
+        file.read_at(pos, &mut cab[..8]).ok()?;
+        let mut size = u64::from(u32::from_be_bytes(cab[..4].try_into().ok()?));
+        let tipo: [u8; 4] = cab[4..8].try_into().ok()?;
+        let mut header = 8u64;
+        if size == 1 {
+            file.read_at(pos + 8, &mut cab[8..16]).ok()?;
+            size = u64::from_be_bytes(cab[8..16].try_into().ok()?);
+            header = 16;
+        } else if size == 0 {
+            size = total - pos;
+        }
+        if size < header || pos + size > total {
+            return None;
+        }
+        if &tipo == b"moov" && size <= 256 * 1024 * 1024 {
+            let mut moov = vec![0u8; size as usize];
+            file.read_at(pos, &mut moov).ok()?;
+            for tag in [b"apco", b"apcs", b"apcn", b"apch", b"ap4h", b"ap4x"] {
+                if moov.windows(4).any(|w| w == tag) {
+                    return sabor_prores(Some(*tag));
+                }
+            }
+            return None;
+        }
+        pos += size;
+    }
+    None
 }
 
 fn es_vfr(pista: &Pista) -> bool {
@@ -951,13 +1166,48 @@ pub fn inspeccionar(path: &Path) -> std::result::Result<InfoCamara, String> {
         .unwrap_or_else(|| ColorAutoridad::inferida(alto));
     Ok(InfoCamara {
         contenedor: fuente.contenedor,
-        codec_video: video.map(|p| format!("{:?}", p.params.codec)),
+        codec_video: video.map(|p| {
+            if p.params.codec == CodecId::Unknown {
+                p.motivo
+                    .clone()
+                    .unwrap_or_else(|| "desconocido".to_string())
+            } else {
+                format!("{:?}", p.params.codec)
+            }
+        }),
         ancho: video.and_then(|p| p.params.width).map(|w| w as usize),
         alto: video.and_then(|p| p.params.height).map(|h| h as usize),
         cuadros: video.map(|p| p.muestras.len()).unwrap_or(0),
         duracion_muestras: duracion,
         tiene_audio: audio.is_some(),
-        codec_audio: audio.map(|p| format!("{:?}", p.params.codec)),
+        codec_audio: audio.map(|p| {
+            if p.params.codec == CodecId::Unknown {
+                p.motivo
+                    .clone()
+                    .unwrap_or_else(|| "desconocido".to_string())
+            } else {
+                format!("{:?}", p.params.codec)
+            }
+        }),
+        detalle_video: video.and_then(|p| {
+            sabor_prores(p.params.tag)
+                .or_else(|| {
+                    (p.params.codec == CodecId::ProRes)
+                        .then(|| sabor_prores_moov(path))
+                        .flatten()
+                })
+                .map(str::to_string)
+                .or_else(|| {
+                    (p.params.codec == CodecId::Unknown)
+                        .then(|| p.motivo.clone())
+                        .flatten()
+                })
+        }),
+        detalle_audio: audio.and_then(|p| {
+            (p.params.codec == CodecId::Unknown)
+                .then(|| p.motivo.clone())
+                .flatten()
+        }),
         color: color.descripcion(),
         color_autoridad: color,
         hdr: color.senal_hdr().map(str::to_owned),
@@ -989,24 +1239,36 @@ pub fn capacidad(op: super::motor::Operacion, path: &Path) -> std::result::Resul
         Gris5 | ProxyPreview | VideoRgb => match video {
             // En tabla pero variante no soportada (p. ej. FFV1
             // Golomb-Rice): abstención con motivo, no promesa falsa.
-            Some(p) if video_medida(p.params.codec) && !larga => {
-                // FFV1 medido solo intra (range coder): con cuadros
-                // inter el contenedor lo declara en sus flags sync.
-                if p.params.codec == CodecId::Ffv1 && p.muestras.iter().any(|m| !m.sync) {
-                    return Err(
-                        "códec de vídeo Ffv1 con cuadros inter fuera de la tabla medida                          (solo intra con range coder)"
-                            .into(),
-                    );
-                }
-                match craft_video::TrackDecoder::new(&p.params) {
+            Some(p) if pista_video_medida(p) && !larga => {
+                match DecodificadorVideo::nuevo(p) {
                     Ok(_) => Ok(format!(
-                        "material de cámara {} {}×{}: se decodifica en el motor propio, sin proveedor externo",
+                        "material de cámara {} {}×{}: se decodifica en el motor propio, sin proveedor externo{}",
                         fuente.contenedor.to_uppercase(),
                         p.params.width.unwrap_or(0),
-                        p.params.height.unwrap_or(0)
+                        p.params.height.unwrap_or(0),
+                        if es_dv(p) {
+                            " (DV 25/50 Mb/s IEC 61834/SMPTE 314M; DVCPRO HD abstiene)".into()
+                        } else if p.params.codec == CodecId::Ffv1 {
+                            match super::ffv1::DecodificadorFfv1::nuevo(
+                                p.params.width.unwrap_or(0),
+                                p.params.height.unwrap_or(0),
+                                &p.params.extradata,
+                            ) {
+                                Ok(d) => format!(" ({}; decodificador propio RFC 9043)", d.descripcion),
+                                Err(_) => String::new(),
+                            }
+                        } else {
+                            match sabor_prores(p.params.tag).or_else(|| sabor_prores_moov(path)) {
+                                Some(sabor) if sabor.contains("4444") => format!(
+                                    " ({sabor}; el alfa no viaja al canónico 4:2:0, declarado)"
+                                ),
+                                Some(sabor) => format!(" ({sabor})"),
+                                None => String::new(),
+                            }
+                        }
                     )),
                     Err(e) => Err(format!(
-                        "códec de vídeo {:?} en variante fuera de la tabla medida: {e:?}",
+                        "códec de vídeo {:?} en variante fuera de la tabla medida: {e}",
                         p.params.codec
                     )),
                 }
@@ -1024,8 +1286,14 @@ pub fn capacidad(op: super::motor::Operacion, path: &Path) -> std::result::Resul
         },
         AudioMono48 | AudioEstereo48 => match audio {
             Some(p) if audio_medida(p.params.codec) && !larga => Ok(format!(
-                "audio de cámara {}: se decodifica en el motor propio, sin proveedor externo",
-                p.params.codec.name()
+                "audio de cámara {}: se decodifica en el motor propio, sin proveedor externo{}",
+                p.params.codec.name(),
+                match p.params.channels {
+                    Some(c) if c > 2 => format!(
+                        " ({c} canales: downmix ITU declarado a estéreo, LFE fuera)"
+                    ),
+                    _ => String::new(),
+                }
             )),
             Some(_p) if larga => Err(format!(
                 "material de más de {MAX_SEGUNDOS} s: el audio nativo se abstiene por presupuesto declarado"
@@ -1074,33 +1342,46 @@ fn decodificar_desde(
     let pista = fuente
         .pistas
         .iter()
-        .find(|p| p.es_video && video_medida(p.params.codec))
+        .find(|p| pista_video_medida(p))
         .ok_or("sin pista de vídeo en la tabla medida")?;
     // PTS de presentación ordenados: el decodificador emite en orden
     // de presentación; se empareja con los PTS ordenados desde `desde`.
     let mut pts_ordenados: Vec<i64> = pista.muestras.iter().map(|m| m.pts).collect();
     pts_ordenados.sort_unstable();
-    let mut dec = craft_video::TrackDecoder::new(&pista.params)
-        .map_err(|e| format!("decodificador de cámara: {e:?}"))?;
+    let mut dec = DecodificadorVideo::nuevo(pista)
+        .map_err(|e| format!("decodificador de cámara: {e}"))?;
+    // Seek en FFV1 inter / DV: cada cuadro DV es independiente;
+    // FFV1 inter conserva estado entrópico, así que si `desde` no
+    // es sync se decodifica desde la sync anterior descartando
+    // la salida hasta `desde` (nunca estado inventado).
+    let arranque = if pista.params.codec == CodecId::Ffv1 && desde > 0 {
+        pista
+            .muestras
+            .iter()
+            .take(desde + 1)
+            .rposition(|m| m.sync)
+            .unwrap_or(0)
+    } else {
+        desde
+    };
     let mut emitidos = 0usize;
     let mut pkt = Vec::new();
-    for m in pista.muestras.iter().skip(desde) {
+    for m in pista.muestras.iter().skip(arranque) {
         leer_muestra(&file, &fuente, pista, m, &mut pkt)?;
-        let frames = dec
-            .decode(&pkt, m.pts)
-            .map_err(|e| format!("decodificación de cámara: {e:?}"))?;
+        let frames = dec.decodificar(&pkt, m.pts)?;
         for frame in &frames {
-            let pts = pts_ordenados
-                .get(desde + emitidos)
-                .copied()
-                .unwrap_or(m.pts);
-            sink(desde + emitidos, pts, frame)?;
+            if arranque + emitidos >= desde {
+                let pts = pts_ordenados
+                    .get(arranque + emitidos)
+                    .copied()
+                    .unwrap_or(m.pts);
+                sink(arranque + emitidos, pts, frame)?;
+            }
             emitidos += 1;
         }
     }
-    let frames = dec
-        .flush()
-        .map_err(|e| format!("decodificación de cámara: {e:?}"))?;
+    emitidos = emitidos.saturating_sub(desde - arranque);
+    let frames = dec.vaciar()?;
     for frame in &frames {
         let pts = pts_ordenados
             .get(desde + emitidos)
@@ -1123,6 +1404,93 @@ pub fn contar_cuadros_decodificados(path: &Path) -> Result<usize> {
     decodificar(path, &mut |_, _| Ok(()))
 }
 
+/// Geometría de planos del primer cuadro decodificado
+/// (ancho, alto, profundidad por plano): sonda de conformidad.
+pub fn geometria_planos(path: &Path) -> Result<Vec<(u32, u32, u32)>> {
+    let mut geo = Vec::new();
+    decodificar(path, &mut |i, frame| {
+        if i == 0 {
+            geo = frame
+                .planes()
+                .iter()
+                .map(|p| (p.width(), p.height(), u32::from(p.bit_depth())))
+                .collect();
+        }
+        Ok(())
+    })?;
+    Ok(geo)
+}
+
+/// Planos del primer cuadro como muestras u16 (8-bit expandido
+/// ×257 no: valor crudo): sonda de conformidad contra referencia.
+pub fn primer_cuadro_planos(path: &Path) -> Result<Vec<Vec<u16>>> {
+    let mut planos = Vec::new();
+    decodificar(path, &mut |i, frame| {
+        if i == 0 {
+            planos = frame
+                .planes()
+                .iter()
+                .map(|p| {
+                    let mut v = Vec::with_capacity((p.width() * p.height()) as usize);
+                    for fila in 0..p.height() {
+                        if let Some(row) = p.row_u8(fila) {
+                            v.extend(row.iter().map(|&x| u16::from(x)));
+                        } else if let Some(row) = p.row_u16(fila) {
+                            v.extend_from_slice(row);
+                        }
+                    }
+                    v
+                })
+                .collect();
+        }
+        Ok(())
+    })?;
+    Ok(planos)
+}
+
+/// Hash FNV-1a 64 por cuadro decodificado (geometría, profundidad
+/// y muestras de cada plano en orden): la sonda de conformidad con
+/// la que se mide la tabla contra la referencia FFmpeg sin
+/// materializar cuadros. No es identidad de archivo ni de journal.
+pub fn hash_cuadros_decodificados(path: &Path) -> Result<Vec<u64>> {
+    let mut hashes = Vec::new();
+    decodificar(path, &mut |_, frame| {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mezcla = |b: u8| {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for v in [frame.width(), frame.height()] {
+            for b in v.to_le_bytes() {
+                mezcla(b);
+            }
+        }
+        for plano in frame.planes() {
+            for v in [plano.width(), plano.height(), u32::from(plano.bit_depth())] {
+                for b in v.to_le_bytes() {
+                    mezcla(b);
+                }
+            }
+            for fila in 0..plano.height() {
+                if let Some(row) = plano.row_u8(fila) {
+                    for &b in row {
+                        mezcla(b);
+                    }
+                } else if let Some(row) = plano.row_u16(fila) {
+                    for &v in row {
+                        for b in v.to_le_bytes() {
+                            mezcla(b);
+                        }
+                    }
+                }
+            }
+        }
+        hashes.push(h);
+        Ok(())
+    })?;
+    Ok(hashes)
+}
+
 /// Extrae un cuadro como YUV420 8-bit BT.709 rango limitado (el
 /// perfil canónico del editor): planos directos si la fuente ya es
 /// 709 limitado; si no, conversión por RGB con la autoridad de
@@ -1134,7 +1502,27 @@ fn extraer_yuv420(frame: &VideoFrame, color: ColorAutoridad, buf: &mut Vec<u8>) 
     let planes = frame.planes();
     buf.clear();
     buf.resize(w * h * 3 / 2, 128);
-    if color.matriz == 1 && !color.rango_completo && planes.len() >= 3 {
+    if frame.family() == ColorFamily::Gray {
+        // Mono (p. ej. FFV1 gray): luma al rango limitado
+        // canónico y croma neutro (buf ya nace en 128).
+        let y = &planes[0];
+        for fila in 0..h {
+            for col in 0..w {
+                let v = muestra8(y, col, fila);
+                buf[fila * w + col] = if color.rango_completo {
+                    (16. + 219. * f32::from(v) / 255.).round() as u8
+                } else {
+                    v
+                };
+            }
+        }
+        return;
+    }
+    if color.matriz == 1
+        && !color.rango_completo
+        && frame.family() == ColorFamily::YCbCr
+        && planes.len() >= 3
+    {
         let (y, u, v) = (&planes[0], &planes[1], &planes[2]);
         for fila in 0..h {
             for col in 0..w {
@@ -1157,21 +1545,32 @@ fn extraer_yuv420(frame: &VideoFrame, color: ColorAutoridad, buf: &mut Vec<u8>) 
         return;
     }
     // Conversión por RGB: Y por píxel, Cb/Cr promediados 2×2.
+    // Familia RGB (p. ej. FFV1 RCT): los planos ya son R,G,B en
+    // rango completo; YCbCr pasa por la autoridad de color.
     let (y, u, v) = (&planes[0], &planes[1], &planes[2]);
+    let es_rgb = frame.family() == ColorFamily::Rgb;
     let rgb_en = |col: usize, fila: usize| {
-        color.a_rgb(
-            muestra8(y, col, fila),
-            muestra8(
-                u,
-                col * u.width() as usize / w.max(1),
-                fila * u.height() as usize / h.max(1),
-            ),
-            muestra8(
-                v,
-                col * v.width() as usize / w.max(1),
-                fila * v.height() as usize / h.max(1),
-            ),
-        )
+        if es_rgb {
+            (
+                muestra8(y, col, fila),
+                muestra8(u, col, fila),
+                muestra8(v, col, fila),
+            )
+        } else {
+            color.a_rgb(
+                muestra8(y, col, fila),
+                muestra8(
+                    u,
+                    col * u.width() as usize / w.max(1),
+                    fila * u.height() as usize / h.max(1),
+                ),
+                muestra8(
+                    v,
+                    col * v.width() as usize / w.max(1),
+                    fila * v.height() as usize / h.max(1),
+                ),
+            )
+        }
     };
     let yuv709 = |(r, g, b): (u8, u8, u8)| {
         let (r, g, b) = (r as f32 / 255., g as f32 / 255., b as f32 / 255.);
@@ -1220,7 +1619,7 @@ pub struct LectorCamara {
     pub inicio_muestras: u64,
     pub cuadros: usize,
     pts_ordenados: Vec<i64>,
-    dec: craft_video::TrackDecoder,
+    dec: DecodificadorVideo,
     siguiente_paquete: usize,
     emitidos: usize,
     pendientes: std::collections::VecDeque<(i64, Vec<u8>)>,
@@ -1243,7 +1642,7 @@ impl LectorCamara {
         let pista = fuente
             .pistas
             .iter()
-            .position(|p| p.es_video && video_medida(p.params.codec))
+            .position(|p| pista_video_medida(p))
             .ok_or("sin pista de vídeo en la tabla medida")?;
         let p = &fuente.pistas[pista];
         let (ancho, alto) = (
@@ -1256,8 +1655,8 @@ impl LectorCamara {
         let color = p.color.unwrap_or_else(|| ColorAutoridad::inferida(alto));
         let mut pts_ordenados: Vec<i64> = p.muestras.iter().map(|m| m.pts).collect();
         pts_ordenados.sort_unstable();
-        let dec = craft_video::TrackDecoder::new(&p.params)
-            .map_err(|e| format!("decodificador de cámara: {e:?}"))?;
+        let dec = DecodificadorVideo::nuevo(p)
+            .map_err(|e| format!("decodificador de cámara: {e}"))?;
         Ok(Self {
             file,
             duracion_muestras: p.duracion_muestras,
@@ -1280,8 +1679,8 @@ impl LectorCamara {
 
     fn reiniciar(&mut self, desde_paquete: usize) -> Result<()> {
         let p = &self.fuente.pistas[self.pista];
-        self.dec = craft_video::TrackDecoder::new(&p.params)
-            .map_err(|e| format!("decodificador de cámara: {e:?}"))?;
+        self.dec = DecodificadorVideo::nuevo(p)
+            .map_err(|e| format!("decodificador de cámara: {e}"))?;
         self.siguiente_paquete = desde_paquete;
         self.emitidos = desde_paquete;
         self.pendientes.clear();
@@ -1296,10 +1695,7 @@ impl LectorCamara {
         while self.pendientes.is_empty() && !self.fin {
             let p = &self.fuente.pistas[self.pista];
             if self.siguiente_paquete >= p.muestras.len() {
-                let frames = self
-                    .dec
-                    .flush()
-                    .map_err(|e| format!("decodificación de cámara: {e:?}"))?;
+                let frames = self.dec.vaciar()?;
                 for frame in &frames {
                     let pts = self
                         .pts_ordenados
@@ -1318,10 +1714,7 @@ impl LectorCamara {
             let pts_paquete = m.pts;
             leer_muestra(&self.file, &self.fuente, p, m, &mut pkt)?;
             self.siguiente_paquete += 1;
-            let frames = self
-                .dec
-                .decode(&pkt, pts_paquete)
-                .map_err(|e| format!("decodificación de cámara: {e:?}"))?;
+            let frames = self.dec.decodificar(&pkt, pts_paquete)?;
             for frame in &frames {
                 let pts = self
                     .pts_ordenados
@@ -1499,7 +1892,7 @@ fn muestrear<T: Clone>(
     let pista = fuente
         .pistas
         .iter()
-        .find(|p| p.es_video && video_medida(p.params.codec))
+        .find(|p| pista_video_medida(p))
         .ok_or("sin pista de vídeo en la tabla medida")?;
     // Índice de presentación objetivo por instante.
     let mut pts_ordenados: Vec<i64> = pista.muestras.iter().map(|m| m.pts).collect();

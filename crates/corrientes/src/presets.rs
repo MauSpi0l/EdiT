@@ -84,6 +84,21 @@ fn preset(
     bitrate_video_kbps: u32,
     caracteres: usize,
 ) -> PresetEntrega {
+    preset_fps(id, familia, ancho, alto, 30, 1, objetivo_lufs, bitrate_video_kbps, caracteres)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preset_fps(
+    id: &str,
+    familia: Familia,
+    ancho: u32,
+    alto: u32,
+    fps_num: u32,
+    fps_den: u32,
+    objetivo_lufs: f64,
+    bitrate_video_kbps: u32,
+    caracteres: usize,
+) -> PresetEntrega {
     PresetEntrega {
         schema: PRESET_SCHEMA.to_string(),
         version: PRESET_VERSION,
@@ -91,7 +106,10 @@ fn preset(
         familia,
         ancho,
         alto,
-        fps: Rational { num: 30, den: 1 },
+        fps: Rational {
+            num: fps_num,
+            den: fps_den,
+        },
         objetivo_lufs,
         tolerancia_lufs: 1.0,
         techo_dbtp: -1.0,
@@ -110,6 +128,9 @@ fn preset(
 /// Catálogo v1. Los objetivos LUFS siguen la convención ya declarada en
 /// `entrega::PerfilDestino` (-14 horizontal/vertical, -16 cuadrado); el 4K
 /// comparte objetivo con el 1080p horizontal y solo cambia geometría/bitrate.
+/// Variantes de cadencia reales (24/25/60) en las familias principales:
+/// bitrate escalado declarado (60 fps ≈1,5× el de 30; 24/25 ≈0,85×),
+/// mismo objetivo y QC de fps exacto.
 pub fn catalogo() -> Vec<PresetEntrega> {
     vec![
         preset(
@@ -159,6 +180,85 @@ pub fn catalogo() -> Vec<PresetEntrega> {
             1080,
             -16.0,
             10_000,
+            36,
+        ),
+        // Cadencias de cine/TV y alta cadencia, misma geometría y
+        // objetivo que su familia a 30.
+        preset_fps(
+            "horizontal-1080p24",
+            Familia::Horizontal16x9,
+            1920,
+            1080,
+            24,
+            1,
+            -14.0,
+            10_000,
+            42,
+        ),
+        preset_fps(
+            "horizontal-1080p25",
+            Familia::Horizontal16x9,
+            1920,
+            1080,
+            25,
+            1,
+            -14.0,
+            10_000,
+            42,
+        ),
+        preset_fps(
+            "horizontal-1080p60",
+            Familia::Horizontal16x9,
+            1920,
+            1080,
+            60,
+            1,
+            -14.0,
+            18_000,
+            42,
+        ),
+        preset_fps(
+            "horizontal-4k60",
+            Familia::Horizontal16x9,
+            3840,
+            2160,
+            60,
+            1,
+            -14.0,
+            68_000,
+            42,
+        ),
+        preset_fps(
+            "vertical-1080x1920-60",
+            Familia::Vertical9x16,
+            1080,
+            1920,
+            60,
+            1,
+            -14.0,
+            15_000,
+            32,
+        ),
+        preset_fps(
+            "vertical-720x1280-60",
+            Familia::Vertical9x16,
+            720,
+            1280,
+            60,
+            1,
+            -14.0,
+            9_000,
+            32,
+        ),
+        preset_fps(
+            "cuadrado-1080-60",
+            Familia::Cuadrado1x1,
+            1080,
+            1080,
+            60,
+            1,
+            -16.0,
+            15_000,
             36,
         ),
     ]
@@ -474,7 +574,7 @@ mod tests {
     #[test]
     fn catalogo_valido_y_versionado() {
         let cat = catalogo();
-        assert_eq!(cat.len(), 5);
+        assert_eq!(cat.len(), 12);
         for p in &cat {
             p.validar().unwrap();
             assert_eq!(p.schema, PRESET_SCHEMA);
@@ -492,6 +592,23 @@ mod tests {
         assert!(buscar("vertical-720x1280-30").is_some());
         assert!(buscar("cuadrado-1080-30").is_some());
         assert!(buscar("no-existe").is_none());
+        // Cadencias reales con fps exacto en el dato.
+        for (id, num) in [
+            ("horizontal-1080p24", 24),
+            ("horizontal-1080p25", 25),
+            ("horizontal-1080p60", 60),
+            ("horizontal-4k60", 60),
+            ("vertical-1080x1920-60", 60),
+            ("vertical-720x1280-60", 60),
+            ("cuadrado-1080-60", 60),
+        ] {
+            let p = buscar(id).unwrap_or_else(|| panic!("falta {id}"));
+            assert_eq!((p.fps.num, p.fps.den), (num, 1), "{id}");
+            p.validar().unwrap();
+        }
+        let cadencias: std::collections::BTreeSet<u32> =
+            cat.iter().map(|p| p.fps.num).collect();
+        assert_eq!(cadencias, [24, 25, 30, 60].into_iter().collect());
     }
 
     #[test]

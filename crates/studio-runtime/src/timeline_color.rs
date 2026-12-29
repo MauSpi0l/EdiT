@@ -189,5 +189,16 @@ pub fn nodal_huella(d:&migration::Document)->Result<Option<u64>>{Ok(nodal(d)?.ma
 /// nunca sustituye por otro grade en silencio.
 pub fn aplicar_nodal(d:&migration::Document,pixeles:&mut Vec<douno_linear_render::compositor::Pixel>,ancho:&mut usize,alto:&mut usize,precision:douno_performance::planificador::Precision)->Result<f32>{
  let g=nodal(d)?.ok_or("Sin grafo nodal de color en la secuencia")?;
- g.ejecutar_precision(pixeles,ancho,alto,precision).map_err(err)
+ if precision==douno_performance::planificador::Precision::Fp16{
+  // FP16 nodal medido en CPU (cuantización por nodo declarada).
+  return g.ejecutar_precision(pixeles,ancho,alto,precision).map_err(err);
+ }
+ // FP32: grafo completo residente, Roofline medido decide CPU/GPU
+ // con backend oculto; sin adaptador real, abstención nombrada.
+ let capacidad=pixeles.len();
+ douno_linear_render::gpu::con_backend_residente(capacidad,|backend|{
+  g.ejecutar_residente(pixeles,ancho,alto,backend)
+   .map(|_|0.0f32)
+   .map_err(|e|->Box<dyn std::error::Error+Send+Sync>{e.into()})
+ }).map_err(|e|err(e.to_string()))
 }

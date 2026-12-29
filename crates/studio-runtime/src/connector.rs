@@ -22,7 +22,8 @@ fn read_style(s:&Shot)->Result<(Style,String)>{
     if fs::metadata(path)?.len()>4*MIB{return Err(err("Style exceeds 4 MiB"))}
     let bytes=fs::read(path)?;
     let mut st:Style=serde_json::from_slice(&bytes)?;
-    if st.render.provider!=linear::tiles::Provider::Cpu{return Err(err("Native Studio cache uses verified CPU route; GPU acceptance is separate"))}
+    // Auto es el defecto del programa (planificador medido, backend
+    // oculto); cpu/gpu explícitos en el estilo también se aceptan.
     if st.render.proxy_dir.is_some(){return Err(err("Studio export uses originals, not proxy paths"))}
     if st.retime.keys().any(|id|*id!=1)||(!st.retime.is_empty()&&s.dialogue){return Err(err("Studio retime is supported for clip 1 without retained dialogue; retime audio separately"))}
     if st.audio.enabled{return Err(err("Studio owns audio mixing; remove audio processing from native shot style"))}

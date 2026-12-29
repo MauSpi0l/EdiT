@@ -125,7 +125,15 @@ fn proyecto(dir: &Path, dos_clips: bool) -> Project {
 fn cuadros(path: &Path) -> Vec<Vec<u8>> {
     let bytes = std::fs::read(path).unwrap();
     let cabecera = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
-    let tam = W * H * 3 / 2;
+    let texto = String::from_utf8_lossy(&bytes[..cabecera]).into_owned();
+    let dim = |letra: char| -> usize {
+        texto
+            .split_whitespace()
+            .find_map(|t| t.strip_prefix(letra))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(if letra == 'W' { W } else { H })
+    };
+    let tam = dim('W') * dim('H') * 3 / 2;
     let mut salida = Vec::new();
     let mut pos = cabecera;
     while pos < bytes.len() {
@@ -329,5 +337,98 @@ fn abstenciones_sin_crear_archivos() {
     .unwrap_err();
     assert!(err.to_string().contains("sin fronteras"), "{err}");
     assert!(!out.exists() && !out.with_extension("wav").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Clip con patrón móvil de 90 cuadros: vecinos/flujo/rampa se
+/// distinguen del par de cuadros del corte.
+fn clip_patron(dir: &Path, nombre: &str, base: u8) -> PathBuf {
+    // 144x80: escala 1 en la rejilla de flujo (nx=144), patrón hash
+    // que se desplaza 2 px/cuadro para que Flow estime vectores.
+    const W: usize = 144;
+    const H: usize = 80;
+    let mut bytes = format!("YUV4MPEG2 W{W} H{H} F30:1 Ip A1:1 C420jpeg\n").into_bytes();
+    for f in 0..90usize {
+        bytes.extend(b"FRAME\n");
+        for y in 0..H {
+            for x in 0..W {
+                let bx = x as i32 - (f * 2) as i32;
+                let mut n = 3u32
+                    ^ (bx as u32).wrapping_mul(0x9e37_79b9)
+                    ^ (y as u32).wrapping_mul(0x85eb_ca6b);
+                n = (n ^ (n >> 16)).wrapping_mul(0x7feb_352d);
+                n = (n ^ (n >> 15)).wrapping_mul(0x846c_a68b);
+                let h = (n ^ (n >> 16)) as f32 / u32::MAX as f32;
+                bytes.push(base + (h * 160.0) as u8);
+            }
+        }
+        bytes.extend(vec![128u8; W * H / 4]);
+        bytes.extend(vec![128u8; W * H / 4]);
+    }
+    let path = dir.join(nombre);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn menu_entero_32_de_32_compone_en_salida() {
+    use douno_export::TransicionNativa;
+    use douno_linear_render::dissolve::{Kind, Spec, MENU};
+    let dir = tmpdir("menu32");
+    let mut p = proyecto(&dir, true);
+    // Fuentes con handles reales: 90 cuadros, entrante desde el 30.
+    p.assets[0].path = clip_patron(&dir, "pa.y4m", 30);
+    p.assets[1].path = clip_patron(&dir, "pb.y4m", 30);
+    for a in &mut p.assets {
+        a.map.duration = 144_000;
+    }
+    p.tracks[0].clips[1].source_start = 48_000;
+    p.profile.width = 144;
+    p.profile.height = 80;
+    let base = dir.join("base.y4m");
+    render_nativo_con(&p, &base, false, &OpcionesNativas::default()).unwrap();
+    let cuadros_base = cuadros(&base);
+    let mut medios = std::collections::BTreeMap::new();
+    for (kind, nombre) in MENU {
+        let salida = dir.join(format!("{nombre}.y4m"));
+        let informe = render_nativo_con(
+            &p,
+            &salida,
+            false,
+            &OpcionesNativas {
+                transiciones: vec![TransicionNativa {
+                    corte: 30,
+                    spec: Spec {
+                        kind: *kind,
+                        duration: 11,
+                        ..Default::default()
+                    },
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{nombre}: {e}"));
+        assert_eq!(informe.transiciones, 1, "{nombre}");
+        let cs = cuadros(&salida);
+        assert_eq!(cs.len(), 60, "{nombre}");
+        // Extremos de la ventana 25..36 byte a byte y fuera intacto.
+        assert_eq!(cs[25], cuadros_base[25], "{nombre} inicio");
+        assert_eq!(cs[35], cuadros_base[35], "{nombre} fin");
+        for t in (0..25).chain(36..60) {
+            assert_eq!(cs[t], cuadros_base[t], "{nombre} cuadro {t}");
+        }
+        medios.insert(format!("{kind:?}"), cs[30].clone());
+    }
+    assert_eq!(medios.len(), 32);
+    // Los cuatro que exigían vecinos/análisis/retime no son un
+    // dissolve disfrazado: su cuadro medio difiere del Dissolve.
+    for kind in [Kind::Slit, Kind::Echo, Kind::Flow, Kind::Ramp] {
+        assert_ne!(
+            medios[&format!("{kind:?}")],
+            medios["Dissolve"],
+            "{kind:?} debe componer su semántica, no el par"
+        );
+    }
+    println!("transiciones en salida nativa: 32/32, extremos exactos");
     std::fs::remove_dir_all(dir).unwrap();
 }

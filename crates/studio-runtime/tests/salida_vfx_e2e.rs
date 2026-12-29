@@ -372,7 +372,7 @@ fn e2e_tracked_estabilizacion_transicion_a_salida_nativa() {
     let _ = rev;
 
     let view = commands::view(&f.journal()).unwrap();
-    let opciones = primitivas::opciones_nativas(&view.document, FRAMES, None).unwrap();
+    let opciones = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
     assert_eq!(opciones.efectos.len(), 1);
     assert!(opciones.efectos[0].mascara_trackeada.is_some());
     assert_eq!(opciones.estabilizaciones.len(), 1);
@@ -402,8 +402,14 @@ fn e2e_tracked_estabilizacion_transicion_a_salida_nativa() {
     let con = lumas(&out);
 
     // Baselines: sin ninguna primitiva y sin solo la transición.
+    // Baseline con los títulos horneados (E2) pero sin las
+    // primitivas bajo prueba: byte a byte comparable.
+    let mut opciones_base = opciones.clone();
+    opciones_base.efectos.clear();
+    opciones_base.estabilizaciones.clear();
+    opciones_base.transiciones.clear();
     let sin_todo = f.0.join("sin-todo.y4m");
-    douno_export::render_nativo_con(&p, &sin_todo, false, &Default::default()).unwrap();
+    douno_export::render_nativo_con(&p, &sin_todo, false, &opciones_base).unwrap();
     let base = lumas(&sin_todo);
     let mut opciones_sin_transicion = opciones.clone();
     opciones_sin_transicion.transiciones.clear();
@@ -425,7 +431,14 @@ fn e2e_tracked_estabilizacion_transicion_a_salida_nativa() {
     assert!((i32::from(con[10][fila + 50]) - 90).abs() <= 3);
     assert!(con[10][fila + 150] <= 17);
     assert!(base[10][fila + 150] >= 185);
-    assert!(media_y(&con[5]) <= 17.0, "frame perdido no se compone");
+    // Frame perdido: negro salvo el título gráfico del demo que
+    // ahora sí se hornea en salida (E2); la fracción clara es
+    // solo el texto, no la capa trackeada compuesta.
+    let claros_5 = con[5].iter().filter(|&&y| y > 17).count();
+    assert!(
+        claros_5 < W * H / 20,
+        "frame perdido no se compone (claros {claros_5})"
+    );
     assert!(media_y(&base[5]) > 100.0);
 
     // Estabilización, cuadro 200 (BLUE): las franjas se desplazan
@@ -473,18 +486,17 @@ fn e2e_abstenciones_nombradas_sin_archivos() {
     f.unlock_blue();
     let mut rev = 1;
 
-    // Morfosis exige análisis de flujo: el puente la entrega y el
-    // motor se abstiene nombrándola, sin crear archivos.
+    // Morfosis (Flow) compone en salida con flujo estimado en el
+    // corte (E1: menú 32/32); antes se abstenía nombrándola.
     rev = f.paso(rev, registro_transicion(&f, Kind::Flow));
     let view = commands::view(&f.journal()).unwrap();
-    let opciones = primitivas::opciones_nativas(&view.document, FRAMES, None).unwrap();
+    let opciones = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
     assert_eq!(opciones.transiciones.len(), 1);
     let p = proyecto_nativo(&f.0);
     let out = f.0.join("morfosis.y4m");
-    let err = douno_export::render_nativo_con(&p, &out, false, &opciones).unwrap_err();
-    println!("abstención morfosis: {err}");
-    assert!(err.to_string().contains("Morfosis"), "{err}");
-    assert!(!out.exists() && !out.with_extension("wav").exists());
+    let informe = douno_export::render_nativo_con(&p, &out, false, &opciones).unwrap();
+    assert_eq!(informe.transiciones, 1, "Flow compone en salida");
+    assert!(out.exists());
     rev = f.paso(rev, Edit::RemovePrimitive { id: "trans:red-blue".into() });
 
     // Fundido de entrega + transición aprobada: doble transición.
@@ -503,8 +515,8 @@ fn e2e_abstenciones_nombradas_sin_archivos() {
     assert!(err.to_string().contains("doble transición"), "{err}");
     rev = f.paso(rev, Edit::RemovePrimitive { id: "entrega:nativa".into() });
 
-    // Keyframes de título gráfico: la ruta nativa no compone la
-    // capa de título; abstención nombrando el item.
+    // Keyframes de título gráfico: sin proyecto original el
+    // puente se abstiene nombrando el item; con él, hornea.
     use douno_linear_render::title_keyframes::{Interp, ParamKey, TitleKeyframes};
     let title = format!("g:{}", &RED[2..]);
     let n = f.frames(&title);
@@ -522,4 +534,9 @@ fn e2e_abstenciones_nombradas_sin_archivos() {
     println!("abstención título: {err}");
     assert!(err.to_string().contains("keyframes del título gráfico"), "{err}");
     assert!(err.to_string().contains(&title), "{err}");
+    let opciones = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
+    assert!(
+        !opciones.capas_motion.is_empty(),
+        "título gráfico con keyframes horneado como capas motion"
+    );
 }

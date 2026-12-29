@@ -565,3 +565,258 @@ fn e2e_gltf_textura_base_color_ida_y_vuelta_y_png_comprimido() {
     assert!(objetos[0].material.textura.is_none());
     assert!(inv.abstiene.iter().any(|a| a.contains("JPEG")), "{inv:?}");
 }
+
+#[test]
+fn e2e_obj_mtl_texturas_entregadas_ida_y_vuelta() {
+    // F4: map_Kd con opciones MTL y ruta, norm y map_Bump
+    // entregados en PNG; map_Ks sin ranura se abstiene nombrado.
+    let png = interop::png_codificar_rgba(
+        2,
+        2,
+        &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 128],
+    )
+    .unwrap();
+    let mtl = "\
+newmtl Rojo
+Kd 0.8 0.1 0.1
+map_Kd -s 2 2 1 texturas/textura.png
+norm relieve.png
+map_Ks especular.png
+";
+    let mut entregadas = std::collections::BTreeMap::new();
+    entregadas.insert("textura.png".to_string(), png.clone());
+    entregadas.insert("relieve.png".to_string(), png.clone());
+    let (objetos, inv) =
+        interop::importar_obj_mtl_con_texturas(OBJ, Some(mtl), &entregadas).unwrap();
+    let textura = objetos[0].material.textura.clone().unwrap();
+    assert_eq!((textura.ancho, textura.alto), (2, 2));
+    assert!(objetos[0].material.textura_normal.is_some());
+    assert!(
+        inv.conserva.iter().any(|c| c.contains("map_Kd")),
+        "{inv:?}"
+    );
+    assert!(
+        inv.transforma.iter().any(|t| t.contains("-s 2 2 1")),
+        "{inv:?}"
+    );
+    assert!(
+        inv.abstiene.iter().any(|a| a.contains("map_Ks")),
+        "{inv:?}"
+    );
+    // Op journalada con texturas: digest exacto o no entra.
+    assert!(interop::op_importar_obj_con_texturas(
+        "esc:obj",
+        OBJ,
+        Some(mtl),
+        &entregadas,
+        0,
+        90,
+        &"0".repeat(64)
+    )
+    .is_err());
+    interop::op_importar_obj_con_texturas("esc:obj", OBJ, Some(mtl), &entregadas, 0, 90, &inv.digest)
+        .unwrap();
+    // Exportar entregando PNG y reimportar: píxeles exactos.
+    let escena = Escena {
+        start: 0,
+        end: 90,
+        objetos,
+        ..Default::default()
+    };
+    let (obj2, mtl2, archivos, inv2) = interop::exportar_obj_mtl_con_texturas(&escena).unwrap();
+    assert_eq!(archivos.len(), 2, "{inv2:?}");
+    assert!(mtl2.contains("map_Kd"), "{mtl2}");
+    assert!(mtl2.contains("norm"), "{mtl2}");
+    let mapa: std::collections::BTreeMap<String, Vec<u8>> = archivos.into_iter().collect();
+    let (vuelta, _) = interop::importar_obj_mtl_con_texturas(&obj2, Some(&mtl2), &mapa).unwrap();
+    assert_eq!(
+        vuelta[0].material.textura.as_ref().unwrap().rgba().unwrap(),
+        textura.rgba().unwrap()
+    );
+    assert!(vuelta[0].material.textura_normal.is_some());
+    // Altura map_Bump → relieve Sobel declarado.
+    let mtl_bump = "newmtl Rojo\nKd 1 1 1\nmap_Bump -bm 2 altura.png\n";
+    let mut ent2 = std::collections::BTreeMap::new();
+    ent2.insert("altura.png".to_string(), png);
+    let (objetos, inv) = interop::importar_obj_mtl_con_texturas(OBJ, Some(mtl_bump), &ent2).unwrap();
+    assert!(objetos[0].material.textura_normal.is_some());
+    assert!(
+        inv.transforma.iter().any(|t| t.contains("Sobel")),
+        "{inv:?}"
+    );
+}
+
+#[test]
+fn e2e_gltf_ancho_multiprimitiva_tipos_matriz_y_jpeg() {
+    // F5: dos primitivas, strip sin índices, TEXCOORD_0 u16
+    // normalizado, posición/normal entrelazadas (byteStride),
+    // sparse, nodo con matriz y textura JPEG embebida.
+    fn b64(datos: &[u8]) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in datos.chunks(3) {
+            let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+            out.push(T[(b[0] >> 2) as usize] as char);
+            out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+            out.push(if c.len() > 1 {
+                T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if c.len() > 2 {
+                T[(b[2] & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut vistas = Vec::new();
+    let mut vista = |buffer: &mut Vec<u8>, datos: &[u8], stride: Option<usize>| {
+        while !buffer.len().is_multiple_of(4) {
+            buffer.push(0);
+        }
+        let offset = buffer.len();
+        buffer.extend_from_slice(datos);
+        let mut v = serde_json::json!({"buffer":0,"byteOffset":offset,"byteLength":datos.len()});
+        if let Some(s) = stride {
+            v["byteStride"] = serde_json::json!(s);
+        }
+        vistas.push(v);
+        vistas.len() - 1
+    };
+    // Primitiva 0: quad strip 4 vértices pos+normal entrelazados.
+    let mut entrelazado = Vec::new();
+    for (x, y) in [(-1f32, -1f32), (1., -1.), (-1., 1.), (1., 1.)] {
+        for v in [x, y, 0., 0., 0., 1.] {
+            entrelazado.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let v_pos = vista(&mut buffer, &entrelazado, Some(24));
+    let mut uv_bytes = Vec::new();
+    for (u, v) in [(0u16, 0u16), (65535, 0), (0, 65535), (65535, 65535)] {
+        uv_bytes.extend_from_slice(&u.to_le_bytes());
+        uv_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let v_uv = vista(&mut buffer, &uv_bytes, None);
+    // Primitiva 1: triángulo sin NORMAL, índices u8, sparse en pos.
+    let mut pos2 = Vec::new();
+    for p in [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
+        for v in p {
+            pos2.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let v_pos2 = vista(&mut buffer, &pos2, None);
+    let v_idx = vista(&mut buffer, &[0u8, 1, 2], None);
+    let v_sparse_idx = vista(&mut buffer, &[2u8], None);
+    let mut sparse_val = Vec::new();
+    for v in [0f32, 2., 0.] {
+        sparse_val.extend_from_slice(&v.to_le_bytes());
+    }
+    let v_sparse_val = vista(&mut buffer, &sparse_val, None);
+    let jpeg: [u8; 225] = [
+        255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 2, 0, 0, 1, 0, 1, 0, 0, 255, 254, 0,
+        16, 76, 97, 118, 99, 54, 51, 46, 50, 52, 46, 49, 48, 48, 0, 255, 219, 0, 67, 0, 8, 4, 4,
+        4, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 8, 8, 8, 7,
+        7, 7, 6, 6, 7, 7, 8, 8, 8, 8, 9, 9, 9, 8, 8, 8, 8, 9, 9, 10, 10, 10, 12, 12, 11, 11, 14,
+        14, 14, 17, 17, 20, 255, 196, 0, 76, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 6, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 7, 16, 1, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        255, 192, 0, 17, 8, 0, 4, 0, 4, 3, 1, 34, 0, 2, 17, 0, 3, 17, 0, 255, 218, 0, 12, 3, 1,
+        0, 2, 17, 3, 17, 0, 63, 0, 139, 0, 77, 127, 127, 255, 217,
+    ];
+    let v_jpeg = vista(&mut buffer, &jpeg, None);
+    let doc = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "buffers": [{"uri": format!("data:application/octet-stream;base64,{}", b64(&buffer)), "byteLength": buffer.len()}],
+        "bufferViews": vistas,
+        "accessors": [
+            {"bufferView": v_pos, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": v_pos, "byteOffset": 12, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": v_uv, "componentType": 5123, "normalized": true, "count": 4, "type": "VEC2"},
+            {"bufferView": v_pos2, "componentType": 5126, "count": 3, "type": "VEC3",
+             "sparse": {"count": 1,
+                        "indices": {"bufferView": v_sparse_idx, "componentType": 5121},
+                        "values": {"bufferView": v_sparse_val}}},
+            {"bufferView": v_idx, "componentType": 5121, "count": 3, "type": "SCALAR"}
+        ],
+        "images": [{"name": "rojo", "mimeType": "image/jpeg", "bufferView": v_jpeg}],
+        "textures": [{"source": 0}],
+        "materials": [
+            {"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}},
+            {"pbrMetallicRoughness": {"baseColorFactor": [0.0, 1.0, 0.0, 1.0]}}
+        ],
+        "meshes": [{"primitives": [
+            {"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "mode": 5, "material": 0},
+            {"attributes": {"POSITION": 3}, "indices": 4, "material": 1}
+        ]}],
+        "nodes": [{"name": "Cartel", "mesh": 0,
+                   "matrix": [2,0,0,0, 0,2,0,0, 0,0,2,0, 1,2,3,1]}]
+    });
+    let (objetos, inv) = interop::importar_gltf(&doc.to_string(), 30.0).unwrap();
+    assert_eq!(objetos.len(), 2, "{inv:?}");
+    assert_eq!(objetos[0].transform.pos, [1.0, 2.0, 3.0]);
+    assert_eq!(objetos[0].transform.scale, [2.0, 2.0, 2.0]);
+    assert_eq!(objetos[1].padre.as_deref(), Some(objetos[0].id.as_str()));
+    let Geometria::Malla { indices, uv, .. } = objetos[0].geometria.as_ref().unwrap() else {
+        panic!("malla")
+    };
+    assert_eq!(indices.len(), 2, "strip → 2 triángulos");
+    assert_eq!(uv[3], [1.0, 1.0], "u16 normalizado");
+    let textura = objetos[0].material.textura.as_ref().unwrap();
+    assert_eq!((textura.ancho, textura.alto), (4, 4), "JPEG embebido");
+    let Geometria::Malla {
+        posiciones,
+        normales,
+        ..
+    } = objetos[1].geometria.as_ref().unwrap()
+    else {
+        panic!("malla")
+    };
+    assert_eq!(posiciones[2], [0.0, 2.0, 0.0], "sparse override");
+    assert!((normales[0][2] - 1.0).abs() < 1e-9, "normal calculada");
+    assert!(
+        inv.transforma.iter().any(|t| t.contains("matriz")),
+        "{inv:?}"
+    );
+}
+
+#[test]
+fn e2e_ae_mapeo_exacto_ampliado() {
+    // F6: solo equivalencias exactas; el resto abstiene nombrado.
+    for (ae, esperado) in [
+        ("time", "t"),
+        ("Math.sin(time * Math.PI)", "sin(t * pi)"),
+        (
+            "linear(time, 0, 2, 0.2, 0.8)",
+            "lerp(0.2, 0.8, clamp((t - (0)) / ((2) - (0)), 0, 1))",
+        ),
+        (
+            "ease(time, 0, 1, 0, 1)",
+            "lerp(0, 1, smoothstep(0, 1, t))",
+        ),
+        ("degreesToRadians(180)", "((180 * pi) / 180)"),
+        ("timeToFrames()", "frame"),
+        ("framesToTime(frame)", "(frame / 30)"),
+        ("0.5 + wiggle(2, 0.15)", "0.5 + 0.5 + wiggle(2, 0.15, 7)"),
+        ("clamp(time, 0, 1)", "clamp(t, 0, 1)"),
+    ] {
+        assert_eq!(
+            interop::mapear_expresion_ae(ae).unwrap(),
+            esperado,
+            "{ae}"
+        );
+    }
+    for ae in [
+        "value + 0.1",
+        "random(0, 1)",
+        "loopOut('cycle')",
+        "ease(time, 1, 0, 0, 1)",
+        "wiggle(2, 0.1, 3)",
+        "thisLayer.transform.opacity",
+        "posterizeTime(12)",
+    ] {
+        assert!(interop::mapear_expresion_ae(ae).is_err(), "{ae}");
+    }
+}

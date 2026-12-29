@@ -509,6 +509,16 @@ pub struct Plan {
     pub cuello: Cuello,
 }
 
+/// Informe de ejecución residente con denominador (nodos/despachos).
+#[derive(Clone, Debug, Serialize)]
+pub struct InformeResidente {
+    pub ruta: Ruta,
+    pub motivo: String,
+    pub despachos: usize,
+    pub envios: u64,
+    pub nodos: usize,
+}
+
 impl Grafo {
     pub fn validar(&self) -> Result<(), String> {
         self.entrada.validar()?;
@@ -645,6 +655,113 @@ impl Grafo {
     ) -> Result<(), String> {
         self.ejecutar_precision(pixeles, ancho, alto, Precision::Fp32)
             .map(|_| ())
+    }
+
+    /// Segmentos fusionados del grafo (puntuales en un programa).
+    pub fn segmentos(&self) -> Vec<crate::programa_residente::Segmento> {
+        crate::programa_residente::compilar_segmentos(&self.nodos)
+    }
+
+    /// Ejecuta el grafo completo residente: el planificador Roofline
+    /// del backend decide CPU universal o GPU residente con medición
+    /// real que aprende (EWMA). Sin adaptador real la abstención va
+    /// nombrada en el informe y corre la CPU fusionada; nunca se
+    /// sustituye en silencio ni se baja calidad. Backend oculto: el
+    /// informe habla en lenguaje de editor.
+    pub fn ejecutar_residente(
+        &self,
+        pixeles: &mut Vec<Pixel>,
+        ancho: &mut usize,
+        alto: &mut usize,
+        backend: &mut crate::gpu::Backend,
+    ) -> Result<InformeResidente, String> {
+        self.validar()?;
+        if pixeles.len() != *ancho * *alto {
+            return Err("fotograma residente no casa con su geometría".into());
+        }
+        let segmentos = self.segmentos();
+        let operaciones = self.nodos.iter().map(Nodo::contar).sum::<usize>().max(1);
+        let clase = if self
+            .nodos
+            .iter()
+            .any(|n| n.clase() == ClaseOp::VecindadLineal)
+        {
+            ClaseOp::VecindadLineal
+        } else if self
+            .nodos
+            .iter()
+            .any(|n| n.clase() == ClaseOp::DominioDeclarado)
+        {
+            ClaseOp::DominioDeclarado
+        } else {
+            ClaseOp::PuntualLineal
+        };
+        let decision = backend.decidir(pixeles.len(), operaciones, clase);
+        let inicio = std::time::Instant::now();
+        let quiere_gpu = backend.enabled()
+            && (backend.estricto() || decision.ruta == Ruta::GpuResidente);
+        if quiere_gpu {
+            match backend.ejecutar_grafo(&segmentos, pixeles, ancho, alto) {
+                Ok((despachos, envios)) => {
+                    backend.observar(
+                        pixeles.len(),
+                        operaciones,
+                        clase,
+                        Ruta::GpuResidente,
+                        inicio.elapsed().as_nanos() as f64,
+                    );
+                    return Ok(InformeResidente {
+                        ruta: Ruta::GpuResidente,
+                        motivo: decision.motivo,
+                        despachos,
+                        envios,
+                        nodos: operaciones,
+                    });
+                }
+                Err(e) if backend.estricto() => return Err(e.to_string()),
+                Err(e) => {
+                    // Abstención nombrada: el grafo corre entero en CPU.
+                    let motivo = format!(
+                        "aceleración no disponible para este grafo ({e}); ruta universal"
+                    );
+                    crate::programa_residente::ejecutar_segmentos_cpu(
+                        &segmentos, pixeles, ancho, alto,
+                    )?;
+                    backend.observar(
+                        pixeles.len(),
+                        operaciones,
+                        clase,
+                        Ruta::Cpu,
+                        inicio.elapsed().as_nanos() as f64,
+                    );
+                    return Ok(InformeResidente {
+                        ruta: Ruta::Cpu,
+                        motivo,
+                        despachos: segmentos.iter().map(|s| s.despachos()).sum(),
+                        envios: 0,
+                        nodos: operaciones,
+                    });
+                }
+            }
+        }
+        crate::programa_residente::ejecutar_segmentos_cpu(&segmentos, pixeles, ancho, alto)?;
+        backend.observar(
+            pixeles.len(),
+            operaciones,
+            clase,
+            Ruta::Cpu,
+            inicio.elapsed().as_nanos() as f64,
+        );
+        Ok(InformeResidente {
+            ruta: Ruta::Cpu,
+            motivo: backend
+                .abstencion()
+                .map(str::to_string)
+                .unwrap_or(decision.motivo),
+            despachos: segmentos.iter().map(|s| s.despachos()).sum(),
+            envios: 0,
+            nodos: operaciones,
+        })
     }
 
     /// Ejecuta con la precisión nodal elegida. En FP16 cada salida
@@ -977,7 +1094,7 @@ fn aplicar_nodo(
     }
 }
 
-fn desenfocar(pixeles: &[Pixel], ancho: usize, alto: usize, radio: usize) -> Vec<Pixel> {
+pub(crate) fn desenfocar(pixeles: &[Pixel], ancho: usize, alto: usize, radio: usize) -> Vec<Pixel> {
     if radio == 0 {
         return pixeles.to_vec();
     }
@@ -1032,7 +1149,7 @@ fn desenfocar(pixeles: &[Pixel], ancho: usize, alto: usize, radio: usize) -> Vec
     out
 }
 
-fn escalar(pixeles: &[Pixel], ancho: usize, alto: usize, na: usize, nal: usize) -> Vec<Pixel> {
+pub(crate) fn escalar(pixeles: &[Pixel], ancho: usize, alto: usize, na: usize, nal: usize) -> Vec<Pixel> {
     let mut out = Vec::with_capacity(na * nal);
     for y in 0..nal {
         let fy = (y as f32 + 0.5) * alto as f32 / nal as f32 - 0.5;
@@ -1056,41 +1173,10 @@ fn escalar(pixeles: &[Pixel], ancho: usize, alto: usize, na: usize, nal: usize) 
     out
 }
 
-/// Shaders del relleno residente: puntual fusionado + desenfoque
-/// separable ping-pong. Contrato compilable WGSL; la certificación
-/// en GPU física (paridad ≤ tolerancia declarada) queda pendiente
-/// y se declara, no se afirma desde este entorno sin GPU.
-pub const WGSL_RELLENO: &str = r#"
-struct Params { n: u32, ancho: u32, radio: u32, ganancia: f32 }
-@group(0) @binding(0) var<storage, read> entrada: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read_write> salida: array<vec4<f32>>;
-@group(0) @binding(2) var<uniform> params: Params;
-
-@compute @workgroup_size(64)
-fn puntual_fusionado(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x >= params.n) { return; }
-  var p = entrada[id.x];
-  p = vec4<f32>(p.rgb * params.ganancia, p.a);
-  salida[id.x] = p;
-}
-
-@compute @workgroup_size(64)
-fn desenfoque_h(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x >= params.n) { return; }
-  let x = i32(id.x % params.ancho);
-  let y = i32(id.x / params.ancho);
-  let radio = i32(params.radio);
-  var acc = vec4<f32>(0.0);
-  var suma = 0.0;
-  for (var d = -radio; d <= radio; d++) {
-    let sx = clamp(x + d, 0, i32(params.ancho) - 1);
-    let w = f32(radio + 1 - abs(d));
-    acc += entrada[u32(y) * params.ancho + u32(sx)] * w;
-    suma += w;
-  }
-  salida[id.x] = acc / suma;
-}
-"#;
+/// Shaders del relleno residente: el mismo WGSL que despacha el
+/// backend (programa fusionado modo 11, desenfoque H/V, escala y
+/// mezcladores). Ya no es un contrato aparte: es el código ejecutado.
+pub const WGSL_RELLENO: &str = include_str!("../shaders/tile_blend.wgsl");
 
 /// ¿Hay GPU física certificable en este entorno? Sin ella, la ruta
 /// residente se abstiene declarada y corre la CPU universal.
@@ -1330,8 +1416,8 @@ mod tests {
 
     #[test]
     fn wgsl_contrato_compilable_en_forma() {
-        assert!(WGSL_RELLENO.contains("puntual_fusionado"));
-        assert!(WGSL_RELLENO.contains("desenfoque_h"));
+        assert!(WGSL_RELLENO.contains("programa_apply"));
+        assert!(WGSL_RELLENO.contains("p.mode==12u"));
         assert_eq!(
             WGSL_RELLENO.matches('{').count(),
             WGSL_RELLENO.matches('}').count()

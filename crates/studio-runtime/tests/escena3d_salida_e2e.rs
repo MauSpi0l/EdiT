@@ -219,7 +219,7 @@ fn e2e_escena3d_en_salida_con_qc() {
     .unwrap();
 
     let view = commands::view(&f.journal()).unwrap();
-    let opciones = primitivas::opciones_nativas(&view.document, FRAMES, None).unwrap();
+    let opciones = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
     assert_eq!(
         opciones.escenas3d.len(),
         1,

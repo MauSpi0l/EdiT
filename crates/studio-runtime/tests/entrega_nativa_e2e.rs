@@ -296,9 +296,9 @@ fn e2e_journal_a_salida_nativa_con_qc() {
     let _ = rev;
 
     let view = commands::view(&f.journal()).unwrap();
-    let opciones = primitivas::opciones_nativas(&view.document, FRAMES, None).unwrap();
+    let opciones = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
     assert_eq!(opciones.efectos.len(), 1, "keying del journal");
-    assert_eq!(opciones.capas_motion.len(), 1, "sólido del journal");
+    assert!(opciones.capas_motion.len() > 1, "sólido + títulos gráficos del journal: {}", opciones.capas_motion.len());
     assert_eq!(opciones.fundido_cruzado_cuadros, 9);
     assert_eq!(opciones.titulos.len(), 1);
     assert!(opciones.loudness.is_some() && opciones.limpieza.is_some());
@@ -319,7 +319,7 @@ fn e2e_journal_a_salida_nativa_con_qc() {
     assert_eq!((informe.cuadros, informe.muestras), (360, 576_000));
     assert_eq!(informe.transiciones, 1);
     assert_eq!(informe.titulos_quemados, 1);
-    assert_eq!(informe.capas_motion, 1);
+    assert_eq!(informe.capas_motion, opciones.capas_motion.len());
     assert_eq!(informe.efectos_vfx, 1);
     assert!(informe.loudness.is_some());
     assert_eq!(
@@ -366,7 +366,7 @@ fn e2e_preset_mp4_y_cues_quemados_desde_journal() {
     assert!(
         catalogo.contains("MP4 máster sin comprimir") && catalogo.contains("Entrega profesional")
     );
-    let opciones = primitivas::opciones_nativas(&view.document, FRAMES, None).unwrap();
+    let opciones = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
     assert_eq!(opciones.subtitulos.len(), 2, "cues del journal");
     assert!(opciones.subtitulos_quemados);
     let preset_nombre = primitivas::preset_entrega_nativa(&view.document)
@@ -417,7 +417,7 @@ fn e2e_preset_distribucion_desde_journal() {
     let view = commands::view(&f.journal()).unwrap();
     let catalogo = panel::catalogo().to_string();
     assert!(catalogo.contains("MP4 de distribución (comprimido)"));
-    let opciones = primitivas::opciones_nativas(&view.document, FRAMES, None).unwrap();
+    let opciones = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
     let preset_nombre = primitivas::preset_entrega_nativa(&view.document)
         .unwrap()
         .expect("preset journalado");
@@ -507,7 +507,7 @@ fn e2e_entrega_unificada_desde_journal() {
             .unwrap()
             .is_none()
     );
-    let opciones = primitivas::opciones_nativas(&view.document, FRAMES, None).unwrap();
+    let opciones = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
     assert_eq!(opciones.subtitulos.len(), 2, "cues del journal");
     assert!(opciones.subtitulos_quemados && opciones.fundido_cruzado_cuadros == 9);
 
@@ -572,4 +572,131 @@ fn e2e_entrega_unificada_desde_journal() {
     assert_eq!(informe.informe.transiciones, 1, "fundido del journal");
     assert!(destino.join("entrega.json").is_file());
     assert_eq!(informe.recibo.sha256.len(), 64);
+}
+
+/// E3: capa de color no diagonal y parcial (matriz cruzada R↔B +
+/// exposición, tramo 90..180) journalada con undo exacto compone
+/// en la salida nativa solo dentro de su tramo; fuera, byte a byte
+/// la salida sin capa. QC del Y4M producido.
+#[test]
+fn e2e_capa_color_no_diagonal_parcial_en_salida() {
+    let f = Fixture::new();
+    let grade = douno_linear_render::color_program::VisualGrade {
+        matrix_ppm: [
+            [500_000, 0, 500_000],
+            [0, 1_000_000, 0],
+            [500_000, 0, 500_000],
+        ],
+        exposure_milli_ev: 300,
+        ..Default::default()
+    };
+    let rev = f.paso(
+        0,
+        Edit::SetTimelineColor {
+            adjustment: douno_studio::timeline_color::Adjustment {
+                id: "grade:cruzada".into(),
+                name: "Cruzada parcial".into(),
+                start: 90,
+                end: 180,
+                enabled: true,
+                grade,
+            },
+        },
+    );
+    let _ = rev;
+    let view = commands::view(&f.journal()).unwrap();
+    let opciones = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
+    assert_eq!(opciones.capas_color.len(), 1, "pila del editor en salida");
+    assert!(opciones.balances_tramo.is_empty());
+
+    let p = proyecto_nativo(&f.0);
+    // Base: las mismas opciones (títulos del journal incluidos)
+    // sin la capa de color, para aislar su tramo.
+    let mut sin_capa = opciones.clone();
+    sin_capa.capas_color.clear();
+    let base = f.0.join("base.y4m");
+    douno_export::render_nativo_con(&p, &base, false, &sin_capa).unwrap();
+    let salida = f.0.join("cruzada.y4m");
+    let informe = douno_export::render_nativo_con(&p, &salida, false, &opciones).unwrap();
+    assert_eq!(informe.cuadros, FRAMES);
+    assert!(
+        informe
+            .color
+            .as_deref()
+            .is_some_and(|c| c.contains("capas de color")),
+        "informe declara la capa: {:?}",
+        informe.color
+    );
+    let cuadros = |path: &Path| -> Vec<Vec<u8>> {
+        let bytes = fs::read(path).unwrap();
+        let cabecera = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let tam = 160 * 90 * 3 / 2;
+        let mut out = Vec::new();
+        let mut pos = cabecera;
+        while pos < bytes.len() {
+            assert_eq!(&bytes[pos..pos + 6], b"FRAME\n");
+            pos += 6;
+            out.push(bytes[pos..pos + tam].to_vec());
+            pos += tam;
+        }
+        out
+    };
+    let (a, b) = (cuadros(&base), cuadros(&salida));
+    assert_eq!(a.len(), 360);
+    for t in (0..90).chain(180..360) {
+        assert_eq!(a[t], b[t], "fuera del tramo intacto, cuadro {t}");
+    }
+    assert_ne!(a[120], b[120], "dentro del tramo la matriz cruzada actúa");
+    let y4m = douno_media_io::native::Y4m::open(&salida).unwrap();
+    assert_eq!(y4m.frame_count(), 360);
+    println!("E3: capa no diagonal parcial 90..180 compone en salida, fuera byte a byte");
+}
+
+/// E2: título gráfico con keyframes journalados (undo exacto por
+/// paso) se hornea en las opciones de salida: las capas del título
+/// llevan la animación de posición/opacidad/escala, distintas de
+/// las del mismo título sin keyframes. Sin proyecto, abstención.
+#[test]
+fn e2e_titulo_grafico_keyframes_en_salida() {
+    use douno_linear_render::title_keyframes::{Interp, ParamKey, TitleKeyframes};
+    let f = Fixture::new();
+    let title = format!("g:{}", &RED[2..]);
+    let view = commands::view(&f.journal()).unwrap();
+    let item = view
+        .document
+        .sequence
+        .tracks
+        .iter()
+        .flat_map(|t| &t.items)
+        .find(|i| i.id == title)
+        .unwrap();
+    let n = (item.timeline.end_exclusive.ticks - item.timeline.start.ticks) as u64;
+    let sin = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
+    assert!(!sin.capas_motion.is_empty(), "títulos del journal horneados");
+    // Sin proyecto original: abstención nombrada, no pérdida.
+    assert!(primitivas::opciones_nativas(&view.document, FRAMES, None).is_err());
+
+    let key = |frame, value_milli, interp| ParamKey {
+        frame,
+        value_milli,
+        interp,
+    };
+    let keys = TitleKeyframes {
+        x: vec![key(0, -300, Interp::Linear), key(n - 1, 300, Interp::Linear)],
+        y: vec![key(0, 100, Interp::Smooth), key(n - 1, -100, Interp::Linear)],
+        opacity: vec![key(0, 200, Interp::Smooth), key(n - 1, 1000, Interp::Linear)],
+        scale: vec![key(0, 500, Interp::Smooth), key(n - 1, 1500, Interp::Linear)],
+    };
+    let rev = f.paso(0, primitivas::op_titulo_keyframes(&title, &keys).unwrap());
+    let _ = rev;
+    let con = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
+    assert_eq!(con.capas_motion.len(), sin.capas_motion.len());
+    let difieren = con
+        .capas_motion
+        .iter()
+        .zip(&sin.capas_motion)
+        .filter(|(a, b)| format!("{a:?}") != format!("{b:?}"))
+        .count();
+    assert!(difieren > 0, "los keyframes animan las capas del título");
+    println!("E2: título con keyframes horneado, {difieren} capa(s) animadas");
 }

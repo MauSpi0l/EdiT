@@ -659,10 +659,11 @@ pub struct EfectoNativo {
 /// `[corte − head, corte + tail)` debe caber en los dos segmentos y
 /// no solapar otra transición, y los handles deben existir en la
 /// fuente: si no, abstención nombrando el corte antes de crear
-/// archivos. Los tipos que exigen más que los dos cuadros del par
-/// —`Slit`/`Echo` (cuadros vecinos), `Flow` (análisis de flujo) y
-/// `Ramp` (retime de la ventana)— se abstienen nombrando el tipo;
-/// el resto del menú compone exacto. Los extremos de la ventana
+/// archivos. El menú entero (32/32) compone con la misma semántica
+/// del puente del editor: `Slit`/`Echo` leen los cuadros vecinos
+/// reales clampados al segmento, `Flow` estima el flujo entre los
+/// cuadros del corte y deforma la mezcla, y `Ramp` remuestrea la
+/// ventana con el retime del puente. Los extremos de la ventana
 /// son el saliente/entrante byte a byte (el `compose` del editor
 /// también los copia exactos en luz lineal; aquí se evita además
 /// la ida y vuelta YUV).
@@ -805,6 +806,13 @@ pub struct OpcionesNativas {
     /// en su ventana de cuadros, tras grade/LUT y antes de motion.
     /// Varios tramos solapados componen multiplicando ganancias.
     pub balances_tramo: Vec<BalanceTramo>,
+    /// Capas de color de la pila del editor (matriz no diagonal,
+    /// exposición/saturación/máscara/qualifier, tramo parcial):
+    /// se aplican en luz lineal con la misma pila del compositor
+    /// (`looks::apply_stack`), tras grade/LUT y balances, antes de
+    /// grafos de color y motion. Solo los cuadros dentro del
+    /// intervalo de cada capa se tocan.
+    pub capas_color: Vec<douno_linear_render::looks::ColorLayer>,
 }
 
 /// Balance diagonal de color de un tramo de la secuencia.
@@ -1004,6 +1012,37 @@ fn aplicar_balances_tramo(
     }
 }
 
+/// Pila de capas de color del editor sobre un cuadro YUV420, en
+/// luz lineal y con coordenadas centradas en píxel, igual que el
+/// compositor. Sin capa activa en el cuadro no se toca un byte.
+fn aplicar_capas_color(
+    frame: &mut [u8],
+    w: usize,
+    h: usize,
+    t: u64,
+    capas: &[douno_linear_render::looks::ColorLayer],
+    croma: &mut Vec<f32>,
+) -> bool {
+    let activas = douno_linear_render::looks::active(capas, t);
+    if activas.is_empty() {
+        return false;
+    }
+    let mut pixels = yuv_a_lineal(frame, w, h);
+    for yy in 0..h {
+        for xx in 0..w {
+            let i = yy * w + xx;
+            pixels[i] = douno_linear_render::looks::apply_stack(
+                pixels[i],
+                &activas,
+                (xx as f32 + 0.5) / w as f32,
+                (yy as f32 + 0.5) / h as f32,
+            );
+        }
+    }
+    lineal_a_yuv(&pixels, frame, w, h, croma);
+    true
+}
+
 fn aplicar_grafos_color(frame: &mut [u8], w: usize, h: usize, grafos: &[Grafo]) -> Result<String> {
     use douno_linear_render::residencia::{Matriz, Rango, Transferencia};
 
@@ -1029,6 +1068,7 @@ fn aplicar_grafos_color(frame: &mut [u8], w: usize, h: usize, grafos: &[Grafo]) 
         let plan = grafo
             .compilar(w, h, &mut planificador)
             .map_err(|e| format!("abstención de motor: {e}"))?;
+        let _ = &plan;
         let mut pixeles: Vec<compositor::Pixel> = Vec::with_capacity(w * h);
         for yy in 0..h {
             for xx in 0..w {
@@ -1049,9 +1089,14 @@ fn aplicar_grafos_color(frame: &mut [u8], w: usize, h: usize, grafos: &[Grafo]) 
             }
         }
         let (mut gw, mut gh) = (w, h);
-        grafo
-            .ejecutar_cpu(&mut pixeles, &mut gw, &mut gh)
-            .map_err(|e| format!("abstención de motor: {e}"))?;
+        // Grafo completo residente: Roofline medido decide CPU/GPU;
+        // sin adaptador real, abstención nombrada y CPU fusionada.
+        let informe = douno_linear_render::gpu::con_backend_residente(w * h, |backend| {
+            grafo
+                .ejecutar_residente(&mut pixeles, &mut gw, &mut gh, backend)
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })
+        })
+        .map_err(|e| format!("abstención de motor: {e}"))?;
         if (gw, gh) != (w, h) {
             return Err(
                 "abstención de motor: el grafo de color cambia la geometría de la secuencia; el escalado va en el conform, no en el color"
@@ -1082,8 +1127,8 @@ fn aplicar_grafos_color(frame: &mut [u8], w: usize, h: usize, grafos: &[Grafo]) 
             "color profesional {} nodos, {} pasadas, ruta {:?} ({}), scopes luma {:.3}..{:.3} media {:.3}, recorte luces {:.3}, legal {}",
             grafo.nodos.len(),
             plan.pasadas,
-            plan.ruta,
-            plan.motivo,
+            informe.ruta,
+            informe.motivo,
             scopes.luma_min,
             scopes.luma_max,
             scopes.luma_media,
@@ -1426,6 +1471,10 @@ struct MezclaTransicion {
     seg_entrante: usize,
     indice: u64,
     spec: dissolve::Spec,
+    /// Corte e inicio de ventana: `Flow` estima entre los cuadros
+    /// del corte y `Ramp` remuestrea desde el inicio, como el puente.
+    corte: u64,
+    inicio: u64,
 }
 
 /// Muestra de fuente (ticks) del cuadro de línea de tiempo `t` en
@@ -1442,10 +1491,13 @@ fn muestra_handle(p: &Project, seg: &douno_timeline::VideoSegment, t: u64) -> Op
 
 /// Valida las transiciones journaladas contra el programa y las
 /// fuentes y devuelve el plan por cuadro. Abstención antes de
-/// crear archivos, nombrando corte y tipo: tipo que exige vecinos/
-/// análisis/retime, corte sin frontera de segmentos contiguos,
-/// ventana que se sale de los segmentos o solapa otra, handle que
-/// la fuente no tiene, o fundido de entrega pedido a la vez.
+/// crear archivos, nombrando corte y tipo: corte sin frontera de
+/// segmentos contiguos, ventana que se sale de los segmentos o
+/// solapa otra, handle que la fuente no tiene, o fundido de
+/// entrega pedido a la vez. Los vecinos de `Slit`/`Echo` se
+/// clampan al segmento y el remuestreo de `Ramp` cae dentro de la
+/// ventana, así que los handles validados aquí cubren también
+/// esas lecturas; `Flow` solo lee los dos cuadros del corte.
 fn validar_transiciones(
     p: &Project,
     opciones: &OpcionesNativas,
@@ -1468,21 +1520,6 @@ fn validar_transiciones(
         if !spec.valid() {
             return Err(format!(
                 "abstención de motor: transición en el corte {corte} fuera de cotas"
-            )
-            .into());
-        }
-        let exige = match spec.kind {
-            dissolve::Kind::Slit | dissolve::Kind::Echo => Some("cuadros vecinos de la ventana"),
-            dissolve::Kind::Flow => Some("análisis de flujo entre los cuadros del corte"),
-            dissolve::Kind::Ramp => Some("retime de la ventana"),
-            _ => None,
-        };
-        if let Some(exige) = exige {
-            return Err(format!(
-                "abstención de motor: la transición «{}» del corte {corte} exige {exige} y esta \
-                 salida compone el par de cuadros con handles; no se aproxima en silencio, \
-                 cambia el tipo o usa la ruta del compositor",
-                nombre_transicion(spec.kind)
             )
             .into());
         }
@@ -1551,6 +1588,8 @@ fn validar_transiciones(
                         seg_entrante: i + 1,
                         indice,
                         spec,
+                        corte,
+                        inicio,
                     },
                 )
                 .is_some()
@@ -2192,6 +2231,20 @@ fn lineal_a_yuv(pixels: &[[f32; 3]], frame: &mut [u8], w: usize, h: usize, croma
 /// dentro de la línea de tiempo, primitivas dentro de cotas y
 /// escena motion válida. Devuelve la escena lista para componer.
 fn validar_vfx_motion(opciones: &OpcionesNativas, cuadros: u64) -> Result<Option<motion::Scene>> {
+    douno_linear_render::looks::validate_stack(&opciones.capas_color).map_err(|e| {
+        format!("abstención de motor: pila de capas de color inválida: {e}")
+    })?;
+    for capa in &opciones.capas_color {
+        if capa.start_frame >= cuadros || capa.end_frame.is_some_and(|fin| fin > cuadros) {
+            return Err(format!(
+                "abstención de motor: capa de color «{}» con intervalo [{}, {}) fuera de la línea de tiempo ({cuadros} cuadros); no se recorta en silencio",
+                capa.name,
+                capa.start_frame,
+                capa.end_frame.unwrap_or(cuadros)
+            )
+            .into());
+        }
+    }
     for (i, efecto) in opciones.efectos.iter().enumerate() {
         if efecto.inicio >= efecto.fin || efecto.fin > cuadros {
             return Err(format!(
@@ -3049,25 +3102,42 @@ pub fn render_con(
     // Campos de ruido de las transiciones journaladas, cacheados
     // entre cuadros como en el puente del editor.
     let mut campos_transicion = dissolve::Fields::default();
+    // Vecino de Slit/Echo y flujo de Flow, como el puente del editor.
+    let mut buf_vecino = vec![0; w * h * 3 / 2];
+    let mut flujo_transicion = douno_linear_render::MotionGrid::default();
     for (si, seg) in segments.iter().enumerate() {
         for i in 0..seg.frames {
             let t = seg.start + i;
             // Estabilización por clip sobre cada lado antes de
             // mezclar, como la capa del editor dentro del puente.
-            let estabilizar =
-                |buf: &mut [u8], seg: &douno_timeline::VideoSegment, croma: &mut Vec<f32>| {
-                    if let Some(estab) = estabilizaciones.get(&seg.start) {
-                        aplicar_estabilizacion(buf, w, h, estab, local_clampado(seg, t), croma);
-                    }
-                };
+            let estabilizar = |buf: &mut [u8],
+                               seg: &douno_timeline::VideoSegment,
+                               tiempo: u64,
+                               croma: &mut Vec<f32>| {
+                if let Some(estab) = estabilizaciones.get(&seg.start) {
+                    aplicar_estabilizacion(buf, w, h, estab, local_clampado(seg, tiempo), croma);
+                }
+            };
             if let Some(mezcla) = plan_transicion.get(&t) {
                 debug_assert!(mezcla.seg_saliente == si || mezcla.seg_entrante == si);
                 let saliente = &segments[mezcla.seg_saliente];
                 let entrante = &segments[mezcla.seg_entrante];
+                // Ramp remuestrea la ventana como el puente: el
+                // saliente desacelera y el entrante acelera.
+                let (ta, tb) = if mezcla.spec.kind == dissolve::Kind::Ramp {
+                    let len = f64::from(mezcla.spec.duration - 1);
+                    let u = mezcla.indice as f64 / len;
+                    (
+                        mezcla.inicio + ((u - u * u * 0.5) * len).round() as u64,
+                        mezcla.inicio + ((0.5 + u * u * 0.5) * len).round() as u64,
+                    )
+                } else {
+                    (t, t)
+                };
                 cuadro_en_timeline(
                     p,
                     saliente,
-                    t,
+                    ta,
                     retimes.get(&saliente.start).map(|r| &r.ramp),
                     &mut readers,
                     &mut src,
@@ -3078,7 +3148,7 @@ pub fn render_con(
                 cuadro_en_timeline(
                     p,
                     entrante,
-                    t,
+                    tb,
                     retimes.get(&entrante.start).map(|r| &r.ramp),
                     &mut readers,
                     &mut src,
@@ -3086,21 +3156,138 @@ pub fn render_con(
                     w,
                     h,
                 )?;
-                estabilizar(&mut buf_saliente, saliente, &mut croma);
-                estabilizar(&mut buf_entrante, entrante, &mut croma);
+                estabilizar(&mut buf_saliente, saliente, ta, &mut croma);
+                estabilizar(&mut buf_entrante, entrante, tb, &mut croma);
                 if mezcla.indice == 0 {
                     dst.copy_from_slice(&buf_saliente);
                 } else if mezcla.indice + 1 == u64::from(mezcla.spec.duration) {
                     dst.copy_from_slice(&buf_entrante);
                 } else {
-                    let a: Vec<compositor::Pixel> = yuv_a_lineal(&buf_saliente, w, h)
-                        .into_iter()
-                        .map(|rgb| compositor::Pixel { rgb, a: 1.0 })
-                        .collect();
-                    let b: Vec<compositor::Pixel> = yuv_a_lineal(&buf_entrante, w, h)
-                        .into_iter()
-                        .map(|rgb| compositor::Pixel { rgb, a: 1.0 })
-                        .collect();
+                    let a_lineal = |buf: &[u8]| -> Vec<compositor::Pixel> {
+                        yuv_a_lineal(buf, w, h)
+                            .into_iter()
+                            .map(|rgb| compositor::Pixel { rgb, a: 1.0 })
+                            .collect()
+                    };
+                    let mut a = a_lineal(&buf_saliente);
+                    let mut b = a_lineal(&buf_entrante);
+                    // Flow: flujo estimado una vez entre los cuadros
+                    // del corte (saliente corte-1, entrante corte).
+                    if mezcla.spec.kind == dissolve::Kind::Flow {
+                        let clave = (
+                            mezcla.seg_saliente as u64,
+                            mezcla.seg_entrante as u64,
+                            mezcla.inicio,
+                        );
+                        if flujo_transicion.key != Some(clave) {
+                            cuadro_en_timeline(
+                                p,
+                                saliente,
+                                mezcla.corte - 1,
+                                retimes.get(&saliente.start).map(|r| &r.ramp),
+                                &mut readers,
+                                &mut src,
+                                &mut buf_vecino,
+                                w,
+                                h,
+                            )?;
+                            estabilizar(&mut buf_vecino, saliente, mezcla.corte - 1, &mut croma);
+                            let fa = a_lineal(&buf_vecino);
+                            cuadro_en_timeline(
+                                p,
+                                entrante,
+                                mezcla.corte,
+                                retimes.get(&entrante.start).map(|r| &r.ramp),
+                                &mut readers,
+                                &mut src,
+                                &mut buf_vecino,
+                                w,
+                                h,
+                            )?;
+                            estabilizar(&mut buf_vecino, entrante, mezcla.corte, &mut croma);
+                            let fb = a_lineal(&buf_vecino);
+                            flujo_transicion.estimate(clave, &fa, &fb, w, h, &|| false)?;
+                        }
+                    }
+                    // Slit/Echo: vecinos reales clampados al segmento,
+                    // misma mezcla por columna/peso que el puente.
+                    if matches!(
+                        mezcla.spec.kind,
+                        dissolve::Kind::Slit | dissolve::Kind::Echo
+                    ) {
+                        let e = mezcla.spec.progress(mezcla.indice);
+                        let taps = u64::from(mezcla.spec.requirements().neighbors[0]);
+                        if mezcla.spec.kind == dissolve::Kind::Slit {
+                            for lado in 0..2 {
+                                let (seg_lado, destino) = if lado == 0 {
+                                    (saliente, &mut a)
+                                } else {
+                                    (entrante, &mut b)
+                                };
+                                for k in 1..=taps {
+                                    let at = if lado == 1 {
+                                        (t + k).min(seg_lado.start + seg_lado.frames - 1)
+                                    } else {
+                                        t.saturating_sub(k).max(seg_lado.start)
+                                    };
+                                    cuadro_en_timeline(
+                                        p,
+                                        seg_lado,
+                                        at,
+                                        retimes.get(&seg_lado.start).map(|r| &r.ramp),
+                                        &mut readers,
+                                        &mut src,
+                                        &mut buf_vecino,
+                                        w,
+                                        h,
+                                    )?;
+                                    estabilizar(&mut buf_vecino, seg_lado, at, &mut croma);
+                                    let vecino = a_lineal(&buf_vecino);
+                                    for x in 0..w {
+                                        let mut u = (x as f32 + 0.5) / w as f32;
+                                        if mezcla.spec.mirror ^ mezcla.spec.reverse {
+                                            u = 1. - u;
+                                        }
+                                        let delay =
+                                            (u - e).abs() * taps as f32 * mezcla.spec.power as f32
+                                                / 1000.
+                                                * (std::f32::consts::PI * e).sin();
+                                        let peso = (delay - (k - 1) as f32).clamp(0., 1.);
+                                        if peso > 0. {
+                                            for j in (x..w * h).step_by(w) {
+                                                destino[j] = destino[j].mix(vecino[j], peso);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut suma = 1.;
+                            for k in 1..=taps {
+                                let at = t.saturating_sub(k).max(saliente.start);
+                                cuadro_en_timeline(
+                                    p,
+                                    saliente,
+                                    at,
+                                    retimes.get(&saliente.start).map(|r| &r.ramp),
+                                    &mut readers,
+                                    &mut src,
+                                    &mut buf_vecino,
+                                    w,
+                                    h,
+                                )?;
+                                estabilizar(&mut buf_vecino, saliente, at, &mut croma);
+                                let vecino = a_lineal(&buf_vecino);
+                                let peso = (0.35 + mezcla.spec.power as f32 * 0.0006)
+                                    .powi(k as i32)
+                                    * (std::f32::consts::PI * e).sin();
+                                suma += peso;
+                                for (px, q) in a.iter_mut().zip(&vecino) {
+                                    *px = px.mix(*q, peso / suma);
+                                }
+                            }
+                        }
+                    }
                     let mut mezcla_px = vec![compositor::Pixel::default(); w * h];
                     dissolve::compose(
                         mezcla.spec,
@@ -3113,6 +3300,17 @@ pub fn render_con(
                         &mut campos_transicion,
                         &|| false,
                     )?;
+                    if mezcla.spec.kind == dissolve::Kind::Flow {
+                        flujo_transicion.warp(
+                            &a,
+                            &b,
+                            w,
+                            h,
+                            mezcla.spec.progress(mezcla.indice),
+                            &mut mezcla_px,
+                            &|| false,
+                        )?;
+                    }
                     let rgb: Vec<[f32; 3]> = mezcla_px.iter().map(|px| px.rgb).collect();
                     lineal_a_yuv(&rgb, &mut dst, w, h, &mut croma);
                 }
@@ -3147,11 +3345,13 @@ pub fn render_con(
                 estabilizar(
                     &mut buf_saliente,
                     &segments[mezcla.seg_saliente],
+                    t,
                     &mut croma,
                 );
                 estabilizar(
                     &mut buf_entrante,
                     &segments[mezcla.seg_entrante],
+                    t,
                     &mut croma,
                 );
                 mezclar_cuadros(
@@ -3173,7 +3373,7 @@ pub fn render_con(
                     w,
                     h,
                 )?;
-                estabilizar(&mut dst, seg, &mut croma);
+                estabilizar(&mut dst, seg, t, &mut croma);
             }
             // Orden declarado: segmento/estabilización/transición
             // → VFX
@@ -3193,6 +3393,15 @@ pub fn render_con(
                         opciones.balances_tramo.len()
                     ));
                 }
+            }
+            if !opciones.capas_color.is_empty()
+                && aplicar_capas_color(&mut dst, w, h, t, &opciones.capas_color, &mut croma)
+                && descripcion_color.is_none()
+            {
+                descripcion_color = Some(format!(
+                    "capas de color del editor: {} capa(s) en su tramo, pila en luz lineal",
+                    opciones.capas_color.len()
+                ));
             }
             if !opciones.grafos_color.is_empty() {
                 let descripcion = aplicar_grafos_color(&mut dst, w, h, &opciones.grafos_color)?;
@@ -4135,16 +4344,14 @@ mod tests {
         );
         assert_eq!(plan[&25].indice, 0);
         assert_eq!(plan[&35].indice, 10);
-        // Tipos que exigen más que el par: abstención nombrándolos.
-        for (kind, nombre) in [
-            (dissolve::Kind::Flow, "Morfosis"),
-            (dissolve::Kind::Slit, "Rebanado temporal"),
-            (dissolve::Kind::Echo, "Estela"),
-            (dissolve::Kind::Ramp, "Rampa temporal"),
-        ] {
-            let err = validar_transiciones(&p, &opciones(spec(kind, 11)), &segmentos, &readers)
-                .unwrap_err();
-            assert!(err.to_string().contains(nombre), "{kind:?}: {err}");
+        // Menú entero 32/32: también los que exigen vecinos,
+        // análisis de flujo o retime de ventana validan su plan.
+        for (kind, nombre) in dissolve::MENU {
+            let plan = validar_transiciones(&p, &opciones(spec(*kind, 11)), &segmentos, &readers)
+                .unwrap_or_else(|e| panic!("{nombre}: {e}"));
+            assert_eq!(plan.len(), 11, "{nombre}");
+            assert_eq!(plan[&30].corte, 30, "{nombre}");
+            assert_eq!(plan[&30].inicio, 25, "{nombre}");
         }
         // Ventana más larga que los segmentos: abstención.
         let err = validar_transiciones(

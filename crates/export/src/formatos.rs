@@ -4,10 +4,10 @@
 //! `sowt`), con parser propio para QC sobre el archivo producido.
 //!
 //! Declarado sin disfraz:
-//! - El PNG escrito usa zlib con bloques DEFLATE *stored* (sin
-//!   compresión): píxeles exactos, archivo mayor, máster de
-//!   intercambio. El decoder propio compartido sí infla PNG ajeno
-//!   comprimido (fijo/dinámico) con CRC/adler verificados.
+//! - El PNG escrito usa filtros por fila + DEFLATE LZ77/Huffman
+//!   fijo propio (stored solo si comprimir no gana): píxeles
+//!   exactos y archivo ligero. El decoder propio compartido infla
+//!   PNG ajeno comprimido (fijo/dinámico) con CRC/adler verificados.
 //! - El MP4 no lleva encoder de vídeo con pérdida: cada cuadro es
 //!   RGB24 crudo (`raw `, depth 24) y el audio PCM16 little-endian
 //!   (`sowt`) a 48 kHz. Es máster reproducible sin códecs con
@@ -52,7 +52,7 @@ pub const CAPACIDADES: &[CapacidadFormato] = &[
         id: "png_escribir",
         nombre_editor: "Imagen PNG por cuadro",
         descripcion: "cada cuadro como PNG exacto, sin pérdida, para composición y archivo",
-        abstencion: "archivo mayor que un PNG comprimido: es máster de intercambio, no distribución",
+        abstencion: "sin pérdida: en ruido incompresible el archivo crece como el crudo y se declara; no es distribución con pérdida",
     },
     CapacidadFormato {
         id: "png_leer_qc",
@@ -70,7 +70,7 @@ pub const CAPACIDADES: &[CapacidadFormato] = &[
         id: "mp4_distribucion",
         nombre_editor: "MP4 de distribución (comprimido)",
         descripcion: "un solo archivo ligero con imagen y sonido, listo para publicar o compartir, verificado re-decodificándolo antes de entregarlo",
-        abstencion: "geometría impar, mayor que 3840×2160 o más de 120 fps: se declara antes de crear el archivo",
+        abstencion: "geometría impar, mayor que 7680×4320 o más de 120 fps: se declara antes de crear el archivo",
     },
     CapacidadFormato {
         id: "mp4_parse_qc",
@@ -81,8 +81,8 @@ pub const CAPACIDADES: &[CapacidadFormato] = &[
     CapacidadFormato {
         id: "mp4_subtitulos_dentro",
         nombre_editor: "Subtítulos dentro del MP4",
-        descripcion: "la pista de subtítulos viaja dentro del archivo MP4 máster, cue a cue, además de los archivos de subtítulos aparte",
-        abstencion: "texto plano sin estilo por cue dentro del archivo: el estilo fino queda en los archivos de subtítulos aparte y en los quemados; en el MP4 comprimido aún viajan aparte y se declara",
+        descripcion: "la pista de subtítulos viaja dentro del archivo MP4/MOV (máster y comprimido) y del MKV, cue a cue, además de los archivos de subtítulos aparte",
+        abstencion: "texto plano sin estilo por cue dentro del archivo: el estilo fino queda en los archivos de subtítulos aparte y en los quemados; en WebM/HDR/GIF aún viajan aparte y se declara",
     },
     CapacidadFormato {
         id: "mp4_comprimido_bitrate_fijo",
@@ -100,13 +100,13 @@ pub const CAPACIDADES: &[CapacidadFormato] = &[
         id: "mov_distribucion",
         nombre_editor: "MOV de distribución (comprimido)",
         descripcion: "un solo archivo ligero con imagen y sonido para intercambio profesional, verificado re-decodificándolo",
-        abstencion: "geometría impar, mayor que 3840×2160 o más de 120 fps: se declara antes de crear el archivo",
+        abstencion: "geometría impar, mayor que 7680×4320 o más de 120 fps: se declara antes de crear el archivo",
     },
     CapacidadFormato {
         id: "mkv_distribucion",
         nombre_editor: "MKV de distribución (comprimido)",
         descripcion: "un solo archivo ligero con imagen, sonido y subtítulos dentro, verificado re-decodificándolo",
-        abstencion: "geometría impar, mayor que 3840×2160 o más de 120 fps: se declara antes de crear el archivo",
+        abstencion: "geometría impar, mayor que 7680×4320 o más de 120 fps: se declara antes de crear el archivo",
     },
     CapacidadFormato {
         id: "mp4_hdr10",
@@ -168,9 +168,7 @@ pub fn yuv420_a_rgb(frame: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
 // ---------------------------------------------------------------- PNG
 
 /// Escribe un PNG RGB24 (8 bit, color tipo 2, sin entrelazar) con
-/// zlib stored: filtro 0 por fila, bloques DEFLATE stored de
-/// ≤65 535 bytes. Píxeles exactos; tamaño declarado mayor que un
-/// PNG comprimido.
+/// filtros por fila y DEFLATE propio. Píxeles exactos.
 pub fn escribir_png(w: &mut impl Write, rgb: &[u8], ancho: u32, alto: u32) -> Result<()> {
     w.write_all(&douno_media_io::png::codificar(ancho, alto, rgb, 3)?)?;
     Ok(())
@@ -1023,11 +1021,43 @@ pub fn parsear_mp4_bytes(datos: &[u8]) -> Result<InformeMp4> {
         } else {
             return Err("abstención de motor: sin stco/co64".into());
         };
-        if offsets.len() != tamanos.len() {
-            return Err(
-                "abstención de motor: chunks ≠ muestras (perfil propio: 1 muestra/chunk)".into(),
-            );
+        // Offsets por muestra vía stsc (muestras por chunk): el
+        // mux propio escribe 1/chunk y el de distribución agrupa;
+        // ambos se leen exactos, sin asumir el perfil.
+        let stsc = buscar(&stbl_cajas, b"stsc").ok_or("abstención de motor: sin stsc")?;
+        let mut entradas_stsc: Vec<(u32, u32)> = Vec::new();
+        for i in 0..be32(stsc, 4)? as usize {
+            entradas_stsc.push((be32(stsc, 8 + i * 12)?, be32(stsc, 12 + i * 12)?));
         }
+        let mut offsets_muestra: Vec<u64> = Vec::with_capacity(tamanos.len());
+        let mut muestra = 0usize;
+        for (chunk, &offset_chunk) in offsets.iter().enumerate() {
+            let por_chunk = entradas_stsc
+                .iter()
+                .rev()
+                .find(|(desde, _)| *desde <= chunk as u32 + 1)
+                .map(|(_, n)| *n as usize)
+                .ok_or("abstención de motor: stsc sin entrada para un chunk")?;
+            let mut cursor = offset_chunk;
+            for _ in 0..por_chunk {
+                let Some(&tamano) = tamanos.get(muestra) else {
+                    return Err(
+                        "abstención de motor: stsc declara más muestras que stsz".into()
+                    );
+                };
+                offsets_muestra.push(cursor);
+                cursor += tamano;
+                muestra += 1;
+            }
+        }
+        if muestra != tamanos.len() {
+            return Err(format!(
+                "abstención de motor: stsc cubre {muestra} muestras ≠ {} de stsz",
+                tamanos.len()
+            )
+            .into());
+        }
+        let offsets = offsets_muestra;
         let mut bytes_muestras = 0u64;
         for (offset, tamano) in offsets.iter().zip(&tamanos) {
             if offset + tamano > datos.len() as u64 {

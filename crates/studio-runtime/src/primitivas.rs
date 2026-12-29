@@ -152,7 +152,7 @@ pub struct EntregaNativa {
 
 /// Presets de entrega nativa que el journal acepta; el puente los
 /// resuelve con `douno_export::PresetNativo::desde_nombre`.
-pub const PRESETS_ENTREGA_NATIVA: [&str; 9] = [
+pub const PRESETS_ENTREGA_NATIVA: [&str; 12] = [
     "master_y4m_wav",
     "mp4_pcm",
     "png_wav",
@@ -162,6 +162,9 @@ pub const PRESETS_ENTREGA_NATIVA: [&str; 9] = [
     "gif_animado",
     "mp4_hdr10",
     "webm_distribucion",
+    "mp4_hevc",
+    "mp4_hevc10",
+    "mp4_hlg",
 ];
 
 fn validar_entrega_nativa(e: &EntregaNativa) -> Result<()> {
@@ -2420,6 +2423,40 @@ pub fn opciones_nativas(
     cuadros: u64,
     perfil_ruido: Option<Vec<[f32; 2]>>,
 ) -> Result<douno_export::OpcionesNativas> {
+    opciones_nativas_interna(d, cuadros, perfil_ruido, None)
+}
+
+/// Como `opciones_nativas`, con el proyecto original verificado:
+/// los títulos gráficos de pista (con o sin keyframes journalados)
+/// se hornean como capas motion con la misma tipografía y la
+/// misma evaluación en τ del clip dueño que el compositor. Título
+/// espacial o con matte gráfico: abstención nombrada.
+pub fn opciones_nativas_con_proyecto(
+    d: &migration::Document,
+    cuadros: u64,
+    perfil_ruido: Option<Vec<[f32; 2]>>,
+    original: &Project,
+) -> Result<douno_export::OpcionesNativas> {
+    opciones_nativas_interna(d, cuadros, perfil_ruido, Some(original))
+}
+
+/// Puerta del programa: snapshot verificado del journal →
+/// opciones de salida con títulos gráficos horneados.
+pub fn opciones_nativas_journal(
+    journal: &Path,
+    cuadros: u64,
+    perfil_ruido: Option<Vec<[f32; 2]>>,
+) -> Result<douno_export::OpcionesNativas> {
+    let (doc, original, _) = commands::render_snapshot(journal)?;
+    opciones_nativas_con_proyecto(&doc, cuadros, perfil_ruido, &original)
+}
+
+fn opciones_nativas_interna(
+    d: &migration::Document,
+    cuadros: u64,
+    perfil_ruido: Option<Vec<[f32; 2]>>,
+    original: Option<&Project>,
+) -> Result<douno_export::OpcionesNativas> {
     use douno_export::{
         CueNativo, EfectoNativo, EstabilizacionNativa, LimpiezaNativa, ObjetivoLoudness,
         OpcionesNativas, RetimeNativo, TituloNativo, TransicionNativa,
@@ -2448,8 +2485,7 @@ pub fn opciones_nativas(
     };
     let mut loudness_limpieza: Option<ObjetivoLoudness> = None;
     // Capas de color: las del cuentagotas componen como balance
-    // diagonal; cualquier otra capa activa se abstiene nombrándola
-    // en vez de perderse en silencio en esta salida.
+    // diagonal por su registro; las del editor, ver abajo.
     let ids_cuentagotas: std::collections::BTreeSet<&str> = registros
         .iter()
         .filter(|r| r.clase == "cuentagotas")
@@ -2457,44 +2493,57 @@ pub fn opciones_nativas(
         .collect();
     let mut balance = [1.0f32; 3];
     let mut hay_cuentagotas = false;
-    for capa in crate::timeline_color::read(d)? {
-        if !capa.enabled || ids_cuentagotas.contains(capa.id.as_str()) {
-            continue;
-        }
-        // Balance diagonal a secuencia completa (capa Iris de
-        // corrientes): compone exacto como grade. Otra cosa se
-        // abstiene nombrándola, nunca se pierde en silencio.
+    // Capas de color del editor: si toda la pila activa es balance
+    // diagonal, viaja por la ruta histórica exacta (grade a
+    // secuencia completa / balance por tramo). Si alguna capa no
+    // es diagonal (matriz cruzada, exposición, máscara, qualifier)
+    // o no cubre la secuencia, la pila entera viaja en orden como
+    // capas de color en luz lineal, igual que en el compositor:
+    // ninguna capa aprobada se descarta ni se reordena en silencio.
+    let capas_editor: Vec<_> = crate::timeline_color::read(d)?
+        .into_iter()
+        .filter(|c| c.enabled && !ids_cuentagotas.contains(c.id.as_str()))
+        .collect();
+    let es_diagonal = |capa: &crate::timeline_color::Adjustment| {
         let diagonal = douno_linear_render::color_program::VisualGrade {
             matrix_ppm: capa.grade.matrix_ppm,
             ..Default::default()
         };
-        let es_diagonal = capa.grade == diagonal
+        capa.grade == diagonal
             && capa.grade.matrix_ppm[0][1] == 0
             && capa.grade.matrix_ppm[0][2] == 0
             && capa.grade.matrix_ppm[1][0] == 0
             && capa.grade.matrix_ppm[1][2] == 0
             && capa.grade.matrix_ppm[2][0] == 0
-            && capa.grade.matrix_ppm[2][1] == 0;
-        if capa.start == 0 && capa.end == cuadros && es_diagonal {
-            hay_cuentagotas = true;
-            for i in 0..3 {
-                balance[i] *= capa.grade.matrix_ppm[i][i] as f32 / 1_000_000.0;
+            && capa.grade.matrix_ppm[2][1] == 0
+    };
+    if capas_editor.iter().all(|c| es_diagonal(c)) {
+        for capa in &capas_editor {
+            if capa.start == 0 && capa.end == cuadros {
+                hay_cuentagotas = true;
+                for i in 0..3 {
+                    balance[i] *= capa.grade.matrix_ppm[i][i] as f32 / 1_000_000.0;
+                }
+            } else if capa.start < capa.end && capa.end <= cuadros {
+                // Color por plano/tramo: balance diagonal solo en su
+                // ventana, compone en la entrega propia.
+                opciones.balances_tramo.push(douno_export::BalanceTramo {
+                    inicio: capa.start,
+                    fin: capa.end,
+                    ganancias: std::array::from_fn(|i| {
+                        capa.grade.matrix_ppm[i][i] as f32 / 1_000_000.0
+                    }),
+                });
+            } else {
+                return Err(err(format!(
+                    "La capa de color «{}» ({}) cubre los cuadros {}..{} fuera de la secuencia de {}: se abstiene en vez de recortarla en silencio",
+                    capa.name, capa.id, capa.start, capa.end, cuadros
+                )));
             }
-        } else if es_diagonal && capa.start < capa.end && capa.end <= cuadros {
-            // Color por plano/tramo: balance diagonal solo en su
-            // ventana, compone en la entrega propia.
-            opciones.balances_tramo.push(douno_export::BalanceTramo {
-                inicio: capa.start,
-                fin: capa.end,
-                ganancias: std::array::from_fn(|i| {
-                    capa.grade.matrix_ppm[i][i] as f32 / 1_000_000.0
-                }),
-            });
-        } else {
-            return Err(err(format!(
-                "La salida aún no compone la capa de color «{}» ({}): se abstiene en vez de descartarla en silencio; apágala o usa la ruta del compositor",
-                capa.name, capa.id
-            )));
+        }
+    } else {
+        for capa in &capas_editor {
+            opciones.capas_color.push(capa.compile(cuadros)?);
         }
     }
     for r in registros.iter().filter(|r| r.enabled) {
@@ -2665,11 +2714,16 @@ pub fn opciones_nativas(
                 // como tracked_mask/temporal), no compone nada.
             }
             "title_keyframes" => {
-                return Err(err(format!(
-                    "La salida nativa aún no compone los keyframes del título gráfico «{}» ({}): la capa de título del documento no se renderiza en esta ruta y no se descarta en silencio; quítalos o usa la ruta del compositor",
-                    r.item.as_deref().unwrap_or("?"),
-                    r.id
-                )));
+                // Con proyecto original se hornean abajo junto a su
+                // título; sin él no hay tipografía verificada y se
+                // abstiene nombrándolo, nunca en silencio.
+                if original.is_none() {
+                    return Err(err(format!(
+                        "La salida nativa aún no compone los keyframes del título gráfico «{}» ({}) sin el proyecto original: no se descarta en silencio; entrega desde el programa o usa la ruta del compositor",
+                        r.item.as_deref().unwrap_or("?"),
+                        r.id
+                    )));
+                }
             }
             "freeze_reverse" => {
                 let item = r.item.as_deref().ok_or("Retime sin item")?;
@@ -2776,6 +2830,163 @@ pub fn opciones_nativas(
             },
             ..Default::default()
         });
+    }
+    // Títulos gráficos de pista: con proyecto original se hornean
+    // como capas motion (misma tipografía, plantilla y τ que el
+    // compositor); sin él, abstención nombrada si hay alguno
+    // habilitado. Espacial/matte: abstención nombrada.
+    {
+        let roles = crate::roles::Roles::load(d)?;
+        let seq = &d.sequence;
+        let titulos: Vec<&douno_core::project_v2::Item> = seq
+            .tracks
+            .iter()
+            .filter(|t| t.role == Role::Graphics)
+            .flat_map(|t| &t.items)
+            .filter(|i| roles.enabled(&i.id, &Role::Graphics))
+            .collect();
+        if !titulos.is_empty() {
+            let Some(original) = original else {
+                return Err(err(format!(
+                    "{} título(s) gráfico(s) de pista habilitado(s) sin proyecto original en esta ruta: no se descartan en silencio; entrega desde el programa o usa la ruta del compositor",
+                    titulos.len()
+                )));
+            };
+            let (w, h) = (seq.profile.width, seq.profile.height);
+            for i in titulos {
+                let Source::Composition(comp_id) = &i.source else {
+                    return Err(err(format!(
+                        "El título gráfico «{}» no es una composición vectorial: se abstiene en vez de descartarlo",
+                        i.id
+                    )));
+                };
+                let comp = seq.compositions.get(comp_id).ok_or_else(|| {
+                    err(format!("Composición del título «{}» ausente", i.id))
+                })?;
+                let owner = seq
+                    .tracks
+                    .iter()
+                    .filter(|t| t.role == Role::Video)
+                    .flat_map(|t| &t.items)
+                    .find(|v| v.id == comp.owner)
+                    .ok_or_else(|| err(format!("Título «{}» sin clip dueño", i.id)))?;
+                let Source::Media(asset) = &owner.source else {
+                    return Err(err(format!("Título «{}» sin fuente de medio", i.id)));
+                };
+                let base = original
+                    .shots
+                    .iter()
+                    .find(|s| &s.sha256 == asset)
+                    .ok_or_else(|| {
+                        err(format!(
+                            "Fuente del título «{}» no verificada en el proyecto original",
+                            i.id
+                        ))
+                    })?;
+                let at: u64 = i.timeline.start.ticks.try_into()?;
+                let n: u64 = (i.timeline.end_exclusive.ticks - i.timeline.start.ticks)
+                    .try_into()?;
+                let mut shot = base.clone();
+                shot.id = i.id.clone();
+                shot.frames = n;
+                shot.title = comp.text.clone();
+                shot.template = comp.template.clone();
+                let title_style = commands::title_style(d, &i.id)?;
+                if title_style.as_ref().is_some_and(|s| s.spatial.is_some()) {
+                    return Err(err(format!(
+                        "El título gráfico «{}» es espacial (3D): la entrega propia aún no lo hornea y no lo aplana en silencio; usa la ruta del compositor",
+                        i.id
+                    )));
+                }
+                if i.effects.iter().any(|fx| {
+                    d.effects
+                        .get(fx)
+                        .is_some_and(|e| e.domain == "graphic_matte_v1")
+                }) {
+                    return Err(err(format!(
+                        "El título gráfico «{}» lleva matte gráfico: la entrega propia aún no lo hornea y no lo descarta en silencio; usa la ruta del compositor",
+                        i.id
+                    )));
+                }
+                if (if title_style.is_some() {
+                    !(3..=600).contains(&n)
+                } else {
+                    n < read_frames(&shot.title)
+                }) || shot.title.chars().count() > 80
+                    || shot.title.chars().any(char::is_control)
+                    || !matches!(shot.template.as_str(), "rise" | "slide" | "center")
+                {
+                    return Err(err(format!(
+                        "Título gráfico «{}» con intervalo o plantilla no representable en la entrega propia",
+                        i.id
+                    )));
+                }
+                let mut escena = douno_motion_graphics::Scene::default();
+                typography::append_styled(
+                    original,
+                    &shot,
+                    w,
+                    h,
+                    &mut escena,
+                    title_style.as_ref(),
+                )?;
+                let kf: Vec<_> = registros
+                    .iter()
+                    .filter(|r| {
+                        r.enabled
+                            && r.clase == "title_keyframes"
+                            && r.item.as_deref() == Some(i.id.as_str())
+                    })
+                    .collect();
+                if kf.len() > 1 {
+                    return Err(err(format!(
+                        "Keyframes duplicados del título «{}»",
+                        i.id
+                    )));
+                }
+                if let Some(r) = kf.first() {
+                    let keys: douno_linear_render::title_keyframes::TitleKeyframes =
+                        serde_json::from_value(r.payload.clone())?;
+                    let owner_at: u64 = owner.timeline.start.ticks.try_into()?;
+                    let offset = at.checked_sub(owner_at).ok_or_else(|| {
+                        err(format!(
+                            "El título «{}» empieza antes que su clip dueño",
+                            i.id
+                        ))
+                    })?;
+                    let ramp = registros
+                        .iter()
+                        .find(|p| {
+                            p.enabled
+                                && p.clase == "freeze_reverse"
+                                && p.item.as_deref() == Some(owner.id.as_str())
+                        })
+                        .map(|p| {
+                            serde_json::from_value::<douno_linear_render::retime::Ramp>(
+                                p.payload.clone(),
+                            )
+                        })
+                        .transpose()?;
+                    let tau0 = ramp.as_ref().map_or(0., |r| r.integral(offset as f64));
+                    let tau_of = |f: u64| {
+                        ramp.as_ref()
+                            .map_or(f as f64, |r| r.integral((offset + f) as f64) - tau0)
+                    };
+                    keys.apply_to_layers(&mut escena.layers, n, tau_of)?;
+                }
+                for layer in &mut escena.layers {
+                    if layer.end != n {
+                        return Err(err(format!(
+                            "La duración del título «{}» no casa su rango explícito",
+                            i.id
+                        )));
+                    }
+                    layer.start += at;
+                    layer.end += at;
+                }
+                opciones.capas_motion.extend(escena.layers);
+            }
+        }
     }
     match (opciones.loudness, loudness_limpieza) {
         (Some(_), Some(_)) => Err(err(

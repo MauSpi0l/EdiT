@@ -17,13 +17,13 @@ pub fn native_header(path:&Path)->Result<()>{
  (&mut r).take(1024).read_until(b'\n',&mut b)?;
  if !b.ends_with(b"\n"){return Err("Invalid Y4M header".into())}
  let h=std::str::from_utf8(&b)?;
- if !h.starts_with("YUV4MPEG2 ")||!h.split_whitespace().any(|t|PerfilY4m::TODOS.iter().any(|p|p.etiqueta()==t)||t=="C420"){return Err("Native decode requires a declared Y4M profile (C420jpeg base or C422/C420p10/C422p10 extended)".into())}
+ if !h.starts_with("YUV4MPEG2 ")||!h.split_whitespace().any(|t|PerfilY4m::TODOS_ENTRADA.iter().any(|p|p.etiqueta()==t)||t=="C420"){return Err("Native decode requires a declared Y4M profile (C420/C422/C444/mono, 8/10/12/14/16-bit)".into())}
  // Do not reinterpret full range, unknown color extensions or other chroma siting.
  let mut tags=std::collections::BTreeSet::new();
  for t in h.split_whitespace().skip(1){
   let k=t.as_bytes()[0];if !matches!(k,b'W'|b'H'|b'F'|b'I'|b'A'|b'C'|b'X')||!tags.insert(k){return Err("Unsupported or repeated Y4M header tag".into())}
-  if t.starts_with('X')&&t!="XCOLORRANGE=LIMITED"{return Err(format!("Unsupported Y4M extension {t}").into())}
-  if t.starts_with('C')&&t!="C420"&&!PerfilY4m::TODOS.iter().any(|p|p.etiqueta()==t){return Err("Conflicting Y4M chroma".into())}
+  if t.starts_with('X')&&!matches!(t,"XCOLORRANGE=LIMITED"|"XCOLORRANGE=FULL"){return Err(format!("Unsupported Y4M extension {t}").into())}
+  if t.starts_with('C')&&t!="C420"&&!PerfilY4m::TODOS_ENTRADA.iter().any(|p|p.etiqueta()==t){return Err("Conflicting Y4M chroma".into())}
  }
  Ok(())
 }

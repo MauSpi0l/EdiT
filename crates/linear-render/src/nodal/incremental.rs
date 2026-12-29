@@ -114,7 +114,7 @@ pub struct Session{options:Options,workers:Vec<Worker>}
 #[derive(Debug,Serialize)]pub struct Report{pub roi:Rect,pub tile_count:usize,pub workers:usize,pub logical_pixel_bound:u64,pub cache:Stats,pub elapsed_us:u128,pub physical_adapter:Option<serde_json::Value>}
 impl Session{
  pub fn new(o:Options)->Result<Self>{
-  if !(32..=512).contains(&o.tile)||!(1..=8).contains(&o.workers)||o.cache_bytes>1024*1024*1024||o.pixel_budget_bytes>2*1024*1024*1024||o.cache_bytes>=o.pixel_budget_bytes||o.provider==Provider::Auto||(o.provider==Provider::Gpu&&o.workers!=1){return Err("invalid incremental options; explicit GPU requires one worker".into())}
+  if !(32..=512).contains(&o.tile)||!(1..=8).contains(&o.workers)||o.cache_bytes>1024*1024*1024||o.pixel_budget_bytes>2*1024*1024*1024||o.cache_bytes>=o.pixel_budget_bytes||(o.provider==Provider::Gpu&&o.workers!=1){return Err("invalid incremental options; explicit GPU requires one worker".into())}
   // Translation expands requests by at most one pixel per edge per operation.
   let capacity=(o.tile+256)*(o.tile+256);let mut workers=vec![];for _ in 0..o.workers{workers.push(Worker::new(o.cache_bytes/o.workers as u64,o.provider,capacity)?);}Ok(Self{options:o,workers})
  }

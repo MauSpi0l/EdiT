@@ -513,7 +513,7 @@ fn bateria_total_un_journal_entrega_preset_qc() {
     let registros = primitivas::read(&view.document).unwrap();
     println!("batería: {} registros en un journal", registros.len());
     assert!(registros.len() >= 12);
-    let opciones = primitivas::opciones_nativas(&view.document, FRAMES, None).unwrap();
+    let opciones = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
     assert_eq!(opciones.efectos.len(), 1);
     assert!(
         opciones.capas_motion.len() >= 5,
@@ -631,7 +631,7 @@ fn bateria_corrientes_aplicado_compone_en_puente() {
     // El puente ya no se abstiene: procedencia + Iris diagonal + τ.
     let view = commands::view(&f.journal()).unwrap();
     let frames = view.document.sequence.frames as u64;
-    let opciones = primitivas::opciones_nativas(&view.document, frames, None).unwrap();
+    let opciones = primitivas::opciones_nativas_journal(&f.journal(), frames, None).unwrap();
     assert!(opciones.grade.is_some(), "capa Iris compone como balance");
     println!(
         "corrientes puente: frames {frames} retimes {} balance {:?}",

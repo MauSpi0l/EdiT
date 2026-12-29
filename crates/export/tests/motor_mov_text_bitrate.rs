@@ -205,7 +205,7 @@ fn mp4_master_sin_cues_no_inventa_pista_de_texto() {
 }
 
 #[test]
-fn distribucion_declara_subtitulos_aparte() {
+fn distribucion_lleva_subtitulos_dentro_y_aparte() {
     let dir = tmpdir("distribucion");
     let p = proyecto(&dir);
     let out = dir.join("entrega.mp4");
@@ -222,7 +222,7 @@ fn distribucion_declara_subtitulos_aparte() {
         informe
             .qc
             .detalle
-            .contains("subtítulos (2 cues) como archivo aparte"),
+            .contains("subtítulos (2 cues) dentro del archivo como pista de texto"),
         "{}",
         informe.qc.detalle
     );

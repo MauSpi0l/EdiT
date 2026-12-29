@@ -233,7 +233,9 @@ fn camara_10bit_422_importa_analiza_y_exporta_sin_ffmpeg() {
 fn perfil_no_declarado_se_abstiene_nombrando() {
     let fx = Fixture::new();
     let path = fx.0.join("fuera.y4m");
-    std::fs::write(&path, b"YUV4MPEG2 W160 H90 F30:1 Ip A1:1 C444\nFRAME\n").unwrap();
+    // C444 ya entra con conform declarado (Paquete C, C1); el
+    // perfil no declarado de verdad es C411.
+    std::fs::write(&path, b"YUV4MPEG2 W160 H90 F30:1 Ip A1:1 C411\nFRAME\n").unwrap();
     let materiales = vec![("fuera.y4m".to_string(), path)];
     let filas = panel_motor::filas(Solicitud::Solo(Motor::Nativo), &materiales);
     let fila = filas
@@ -241,6 +243,6 @@ fn perfil_no_declarado_se_abstiene_nombrando() {
         .find(|f| f.material == "fuera.y4m" && f.operacion == "probe")
         .unwrap();
     assert_eq!(fila.motor, None, "debió abstenerse: {}", fila.motivo);
-    assert!(fila.motivo.contains("C444"), "{}", fila.motivo);
+    assert!(fila.motivo.contains("C411"), "{}", fila.motivo);
     assert!(!fila.excepcion);
 }

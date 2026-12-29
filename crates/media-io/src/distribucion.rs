@@ -17,8 +17,11 @@
 //!   señalizado; metadatos HDR (ST 2086 + MaxCLL/MaxFALL)
 //!   verificados en sonda, aún sin ruta de producto HDR.
 //! - VFR: con B-frames el encoder se abstiene con error ante
-//!   pts irregulares (BadTimestamp); sin B-frames los acepta.
-//!   Esta ruta es CFR (el render del editor es CFR).
+//!   pts irregulares (BadTimestamp); el modo VFR propio
+//!   (`crear_vfr` + `cuadro_en`, sin B-frames) muxa duraciones
+//!   variables reales en MP4/MOV/MKV. El render del editor es
+//!   CFR, así que aún no hay superficie de journal VFR: motor
+//!   listo y probado, superficie pendiente declarada.
 //! - Velocidad (4 núcleos compartidos): 34,8 fps a 720p y
 //!   15,9 fps a 1080p en equilibrado; AAC 5 s en 0,05 s.
 //! - Roundtrip: lo codificado decodifica bit-exacto igual con
@@ -47,7 +50,7 @@
 //!
 //! Tabla declarada de esta ruta (fuera de ella, abstención con
 //! motivo antes de crear el archivo): geometría par
-//! 16×16..=3840×2160, fps racional positivo ≤120, audio PCM16
+//! 16×16..=7680×4320, fps racional positivo ≤120, audio PCM16
 //! 48 kHz mono o estéreo. Calidad de entrega: CRF 20 con
 //! preset de calidad (RD; medición en la cabecera) y AAC-LC
 //! 192 kbps estéreo / 96 kbps mono. La superficie del editor
@@ -61,8 +64,14 @@ use craft_video::h264::{Encoder, EncoderConfig, PacketFormat, Preset, RateContro
 use douno_core::{Result, SR};
 use std::path::Path;
 
-pub const ANCHO_MAX: u32 = 3840;
-pub const ALTO_MAX: u32 = 2160;
+/// Geometría máxima de distribución MP4/MOV/MKV/HEVC/HDR10:
+/// 7680×4320, el máximo del perfil de secuencia. Medido
+/// 2026-12-29 (debug, CPU compartida, cuadro plano): H.264
+/// acepta 5120×2880 y 7680×4320 (21/43 s por cuadro en debug) y
+/// HEVC igual (63/156 s); en release es la ruta de entrega, no
+/// vista previa. WebM VP9 se queda en 3840×2160 sin medir >4K.
+pub const ANCHO_MAX: u32 = 7680;
+pub const ALTO_MAX: u32 = 4320;
 /// Tolerancia QC de muestras de audio decodificadas: priming
 /// (1024) + padding del último paquete AAC, declarada.
 pub const TOLERANCIA_MUESTRAS_AUDIO: usize = 2048;
@@ -99,6 +108,11 @@ pub struct CodificadorDistribucion {
     fps_den: u32,
     cuadros: u64,
     audio_kbps: Option<u32>,
+    /// PTS de presentación VFR en muestras a 48 kHz por cuadro
+    /// (`None` = CFR de siempre). Sin B-frames: el orden de
+    /// decodificación es el de presentación y las duraciones
+    /// variables viajan en el contenedor (stts / bloque MKV).
+    pts_vfr: Option<Vec<u64>>,
 }
 
 impl std::fmt::Debug for CodificadorDistribucion {
@@ -126,6 +140,25 @@ impl CodificadorDistribucion {
         fps_den: u32,
         bitrate: Option<(u32, u32)>,
     ) -> Result<Self> {
+        Self::crear_interna(ancho, alto, fps_num, fps_den, bitrate, false)
+    }
+
+    /// Codificador VFR: cadencia nominal para el encoder y PTS
+    /// reales por cuadro con `cuadro_en` (muestras a 48 kHz,
+    /// monótonos desde 0). Sin B-frames, declarado: con B-frames
+    /// el encoder se abstiene ante PTS irregulares.
+    pub fn crear_vfr(ancho: u32, alto: u32, fps_num: u32, fps_den: u32) -> Result<Self> {
+        Self::crear_interna(ancho, alto, fps_num, fps_den, None, true)
+    }
+
+    fn crear_interna(
+        ancho: u32,
+        alto: u32,
+        fps_num: u32,
+        fps_den: u32,
+        bitrate: Option<(u32, u32)>,
+        vfr: bool,
+    ) -> Result<Self> {
         if !ancho.is_multiple_of(2)
             || !alto.is_multiple_of(2)
             || !(16..=ANCHO_MAX).contains(&ancho)
@@ -152,7 +185,7 @@ impl CodificadorDistribucion {
             Some((video_kbps, _)) => RateControl::Cbr { kbps: video_kbps },
             None => RateControl::Crf(20.0),
         };
-        cfg.bframes = 2;
+        cfg.bframes = if vfr { 0 } else { 2 };
         // Keyframe cada ~2 s (GOP de distribución estándar).
         cfg.keyint = ((2 * u64::from(fps_num)) / u64::from(fps_den)).max(1) as u32;
         cfg.format = PacketFormat::LengthPrefixed;
@@ -169,11 +202,20 @@ impl CodificadorDistribucion {
             fps_den,
             cuadros: 0,
             audio_kbps: bitrate.map(|(_, a)| a),
+            pts_vfr: vfr.then(Vec::new),
         })
     }
 
     /// Un cuadro YUV420p exacto (`ancho*alto*3/2` bytes).
     pub fn cuadro(&mut self, yuv420: &[u8]) -> Result<()> {
+        if let Some(pts) = &self.pts_vfr
+            && pts.len() as u64 != self.cuadros + 1
+        {
+            return Err(
+                "abstención de motor: cuadro VFR sin PTS; usa cuadro_en con su tiempo real"
+                    .into(),
+            );
+        }
         let esperado = (self.ancho * self.alto * 3 / 2) as usize;
         if yuv420.len() != esperado {
             return Err(format!(
@@ -206,6 +248,35 @@ impl CodificadorDistribucion {
         Ok(())
     }
 
+    /// Un cuadro VFR con su PTS de presentación en muestras a
+    /// 48 kHz: el primero en 0 y estrictamente creciente; la
+    /// duración de cada cuadro es el delta al siguiente y la del
+    /// último, hasta el fin del audio al cerrar.
+    pub fn cuadro_en(&mut self, yuv420: &[u8], pts_muestras: u64) -> Result<()> {
+        let Some(pts) = &mut self.pts_vfr else {
+            return Err(
+                "abstención de motor: cuadro con PTS en codificador CFR; usa crear_vfr".into(),
+            );
+        };
+        match pts.last() {
+            None if pts_muestras != 0 => {
+                return Err(format!(
+                    "abstención de motor: VFR empieza en {pts_muestras} muestras, no en 0; no se desplaza en silencio"
+                )
+                .into());
+            }
+            Some(&ultimo) if pts_muestras <= ultimo => {
+                return Err(format!(
+                    "abstención de motor: PTS VFR {pts_muestras} no crece tras {ultimo}"
+                )
+                .into());
+            }
+            _ => {}
+        }
+        pts.push(pts_muestras);
+        self.cuadro(yuv420)
+    }
+
     /// Cierra con el audio PCM16 entrelazado 48 kHz (mono o
     /// estéreo) y escribe el MP4 en `out` (no debe existir: lo
     /// garantiza el llamador; aquí se crea/trunca el staging).
@@ -219,9 +290,9 @@ impl CodificadorDistribucion {
     }
 
     /// Cierra en el contenedor pedido. `cues` (inicio_s, fin_s,
-    /// texto) solo viajan dentro del MKV como pista de subtítulos
-    /// propia; en MP4/MOV el llamador los entrega sidecar y lo
-    /// declara (sin pérdida silenciosa).
+    /// texto) viajan dentro del archivo: pista propia en MKV y
+    /// pista `tx3g` (`mov_text`) inyectada en MP4/MOV, además de
+    /// los sidecars que el llamador entregue.
     pub fn finalizar_en(
         mut self,
         contenedor: ContenedorDistribucion,
@@ -265,6 +336,28 @@ impl CodificadorDistribucion {
         let asc = aenc.audio_specific_config();
         let priming = aenc.priming_samples();
         let muestras = pcm16.len() / canales as usize;
+        // Duraciones VFR en muestras: delta al siguiente PTS y la
+        // última hasta el fin del audio; si el último PTS no cabe
+        // en el audio, abstención antes de muxar.
+        let duraciones_vfr: Option<Vec<u64>> = match &self.pts_vfr {
+            None => None,
+            Some(pts) => {
+                if pts.len() as u64 != self.cuadros
+                    || pts.last().is_some_and(|&u| u >= muestras as u64)
+                {
+                    return Err(format!(
+                        "abstención de motor: VFR con {} PTS para {} cuadros y último PTS {:?} fuera del audio de {muestras} muestras",
+                        pts.len(),
+                        self.cuadros,
+                        pts.last()
+                    )
+                    .into());
+                }
+                let mut d: Vec<u64> = pts.windows(2).map(|w| w[1] - w[0]).collect();
+                d.push(muestras as u64 - pts.last().copied().unwrap_or(0));
+                Some(d)
+            }
+        };
         let mut planar: Vec<Vec<f32>> = vec![Vec::with_capacity(muestras); canales as usize];
         for (i, &v) in pcm16.iter().enumerate() {
             planar[i % canales as usize].push(v as f32 / 32768.0);
@@ -291,6 +384,11 @@ impl CodificadorDistribucion {
                 let avc = AvcConfig::parse(&self.avcc)
                     .map_err(|e| format!("configuración de vídeo de distribución: {e:?}"))?;
                 let ticks = i64::from(self.fps_den) * 100;
+                let timescale_video = if duraciones_vfr.is_some() {
+                    SR as u32
+                } else {
+                    self.fps_num * 100
+                };
                 let mut vcfg = TrackConfig::new(
                     SampleEntry::video(
                         FourCc(*b"avc1"),
@@ -298,9 +396,13 @@ impl CodificadorDistribucion {
                         self.ancho as u16,
                         self.alto as u16,
                     ),
-                    self.fps_num * 100,
+                    timescale_video,
                 );
-                vcfg.media_start = self.paquetes.iter().map(|p| (p.1 - p.2) * ticks).min();
+                vcfg.media_start = if duraciones_vfr.is_some() {
+                    Some(0)
+                } else {
+                    self.paquetes.iter().map(|p| (p.1 - p.2) * ticks).min()
+                };
                 let vt = wr
                     .add_track(vcfg)
                     .map_err(|e| format!("mux de distribución: {e:?}"))?;
@@ -316,8 +418,13 @@ impl CodificadorDistribucion {
                 let (mut vi, mut ai) = (0usize, 0usize);
                 while vi < self.paquetes.len() || ai < paquetes_a.len() {
                     let tv = if vi < self.paquetes.len() {
-                        self.paquetes[vi].2 as f64 * f64::from(self.fps_den)
-                            / f64::from(self.fps_num)
+                        match &self.pts_vfr {
+                            Some(pts) => pts[vi] as f64 / SR as f64,
+                            None => {
+                                self.paquetes[vi].2 as f64 * f64::from(self.fps_den)
+                                    / f64::from(self.fps_num)
+                            }
+                        }
                     } else {
                         f64::INFINITY
                     };
@@ -328,12 +435,16 @@ impl CodificadorDistribucion {
                     };
                     if tv <= ta {
                         let (data, pts, dts, key) = &self.paquetes[vi];
+                        let (duration, composition_offset) = match &duraciones_vfr {
+                            Some(d) => (d[vi] as u32, 0),
+                            None => (ticks as u32, ((pts - dts) * ticks) as i32),
+                        };
                         wr.write_sample(
                             vt,
                             WriteSample {
                                 data,
-                                duration: ticks as u32,
-                                composition_offset: ((pts - dts) * ticks) as i32,
+                                duration,
+                                composition_offset,
                                 is_sync: *key,
                             },
                         )
@@ -355,6 +466,25 @@ impl CodificadorDistribucion {
                 }
                 wr.finish_faststart()
                     .map_err(|e| format!("mux de distribución: {e:?}"))?;
+                if !cues.is_empty() {
+                    let cues_ticks: Vec<(u64, u64, String)> = cues
+                        .iter()
+                        .map(|(inicio, fin, texto)| {
+                            (
+                                (inicio * SR as f64).round() as u64,
+                                (fin * SR as f64).round() as u64,
+                                texto.clone(),
+                            )
+                        })
+                        .collect();
+                    inyectar_pista_texto_mp4(
+                        out,
+                        &cues_ticks,
+                        muestras as u64,
+                        self.ancho,
+                        self.alto,
+                    )?;
+                }
             }
             ContenedorDistribucion::Mkv => {
                 use craft_media::matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
@@ -393,7 +523,11 @@ impl CodificadorDistribucion {
                     1_000_000_000i64 * i64::from(self.fps_den) / i64::from(self.fps_num);
                 let mut eventos: Vec<(i64, u8, usize)> = Vec::new();
                 for (i, p) in self.paquetes.iter().enumerate() {
-                    eventos.push((p.2 * dur_ns, 0, i));
+                    let t = match &self.pts_vfr {
+                        Some(pts) => (pts[i] as i64 * 1_000_000_000) / SR as i64,
+                        None => p.2 * dur_ns,
+                    };
+                    eventos.push((t, 0, i));
                 }
                 for i in 0..paquetes_a.len() {
                     eventos.push(((i as i64 * 1024 * 1_000_000_000) / SR as i64, 1, i));
@@ -402,7 +536,14 @@ impl CodificadorDistribucion {
                 for (_, tipo, i) in eventos {
                     if tipo == 0 {
                         let (data, pts, _, key) = &self.paquetes[i];
-                        wr.write_frame(vt, pts * dur_ns, *key, data, Some(dur_ns as u64))
+                        let (pts_ns, dur) = match (&self.pts_vfr, &duraciones_vfr) {
+                            (Some(p), Some(d)) => (
+                                (p[i] as i64 * 1_000_000_000) / SR as i64,
+                                (d[i] as i64 * 1_000_000_000 / SR as i64) as u64,
+                            ),
+                            _ => (pts * dur_ns, dur_ns as u64),
+                        };
+                        wr.write_frame(vt, pts_ns, *key, data, Some(dur))
                             .map_err(|e| format!("mux MKV de distribución: {e:?}"))?;
                     } else {
                         let pts_ns = (i as i64 * 1024 * 1_000_000_000) / SR as i64;
@@ -424,7 +565,11 @@ impl CodificadorDistribucion {
         }
         let bytes_v: usize = self.paquetes.iter().map(|p| p.0.len()).sum();
         let bytes_a: usize = paquetes_a.iter().map(|p| p.len()).sum();
-        let dur_v = self.cuadros as f64 * f64::from(self.fps_den) / f64::from(self.fps_num);
+        let dur_v = if duraciones_vfr.is_some() {
+            muestras as f64 / SR as f64
+        } else {
+            self.cuadros as f64 * f64::from(self.fps_den) / f64::from(self.fps_num)
+        };
         let dur_a = muestras as f64 / SR as f64;
         Ok(InformeDistribucion {
             cuadros: self.cuadros,
@@ -437,6 +582,493 @@ impl CodificadorDistribucion {
                 0.0
             },
         })
+    }
+}
+
+
+// ---- Pista de subtítulos tx3g en MP4/MOV comprimidos (D5) ----
+
+fn caja_mp4(tipo: &[u8; 4], cuerpo: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + cuerpo.len());
+    out.extend_from_slice(&((8 + cuerpo.len()) as u32).to_be_bytes());
+    out.extend_from_slice(tipo);
+    out.extend_from_slice(cuerpo);
+    out
+}
+
+fn caja_full_mp4(tipo: &[u8; 4], version: u8, flags: u32, cuerpo: &[u8]) -> Vec<u8> {
+    let mut c = Vec::with_capacity(4 + cuerpo.len());
+    c.push(version);
+    c.extend_from_slice(&flags.to_be_bytes()[1..]);
+    c.extend_from_slice(cuerpo);
+    caja_mp4(tipo, &c)
+}
+
+/// Caja ISO-BMFF localizada en el archivo: inicio, tamaño total y
+/// tamaño de cabecera (8 o 16 con largesize).
+#[derive(Debug, Clone, Copy)]
+struct CajaLocalizada {
+    inicio: u64,
+    tamano: u64,
+    cabecera: u64,
+}
+
+fn leer_cajas(
+    f: &mut std::fs::File,
+    desde: u64,
+    hasta: u64,
+) -> Result<Vec<([u8; 4], CajaLocalizada)>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut cajas = Vec::new();
+    let mut pos = desde;
+    while pos + 8 <= hasta {
+        f.seek(SeekFrom::Start(pos))?;
+        let mut cab = [0u8; 16];
+        f.read_exact(&mut cab[..8])?;
+        let tam32 = u32::from_be_bytes(cab[..4].try_into().unwrap());
+        let tipo: [u8; 4] = cab[4..8].try_into().unwrap();
+        let (tamano, cabecera) = if tam32 == 1 {
+            f.read_exact(&mut cab[8..16])?;
+            (u64::from_be_bytes(cab[8..16].try_into().unwrap()), 16)
+        } else if tam32 == 0 {
+            (hasta - pos, 8)
+        } else {
+            (u64::from(tam32), 8)
+        };
+        if tamano < cabecera || pos + tamano > hasta {
+            return Err(format!(
+                "abstención de motor: caja {} corrupta en {pos} ({tamano} bytes) al inyectar subtítulos",
+                String::from_utf8_lossy(&tipo)
+            )
+            .into());
+        }
+        cajas.push((
+            tipo,
+            CajaLocalizada {
+                inicio: pos,
+                tamano,
+                cabecera,
+            },
+        ));
+        pos += tamano;
+    }
+    Ok(cajas)
+}
+
+fn leer_u32(f: &mut std::fs::File, pos: u64) -> Result<u32> {
+    use std::io::{Read, Seek, SeekFrom};
+    f.seek(SeekFrom::Start(pos))?;
+    let mut b = [0u8; 4];
+    f.read_exact(&mut b)?;
+    Ok(u32::from_be_bytes(b))
+}
+
+/// Inyecta una pista de subtítulos `tx3g` (`mov_text`, handler
+/// `text`) en un MP4/MOV ya muxado: muestras nuevas en un `mdat`
+/// al final (ningún chunk existente se mueve de sitio lógico) y
+/// `trak` nuevo dentro de `moov`, parcheando tamaño de `moov`,
+/// `mvhd.next_track_id` y los `stco`/`co64` que apuntan tras el
+/// punto de inserción (faststart: `moov` antes de `mdat`).
+/// Reescritura en flujo a temporal + rename; si algo no casa, el
+/// archivo original queda intacto y se abstiene nombrándolo.
+/// Cues en ticks de 48 kHz, huecos como muestras vacías: la
+/// pista cubre `[0, duracion_ticks)` sin edit list.
+pub fn inyectar_pista_texto_mp4(
+    path: &Path,
+    cues: &[(u64, u64, String)],
+    duracion_ticks: u64,
+    ancho: u32,
+    alto: u32,
+) -> Result<()> {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    if cues.is_empty() {
+        return Err("abstención de motor: pista de subtítulos sin cues".into());
+    }
+    if duracion_ticks == 0 || duracion_ticks > u64::from(u32::MAX) {
+        return Err(format!(
+            "abstención de motor: duración de subtítulos {duracion_ticks} ticks fuera de perfil"
+        )
+        .into());
+    }
+    if ancho == 0 || alto == 0 || ancho > 32_767 || alto > 32_767 {
+        return Err(format!(
+            "abstención de motor: caja de texto {ancho}×{alto} fuera de perfil tx3g"
+        )
+        .into());
+    }
+    // Muestras validadas antes de tocar el archivo.
+    let mut muestras: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut cursor = 0u64;
+    for (i, (inicio, fin, texto)) in cues.iter().enumerate() {
+        let mal = |m: String| -> Box<dyn std::error::Error + Send + Sync> {
+            format!("abstención de motor: cue {i} de subtítulos {m}").into()
+        };
+        if fin <= inicio {
+            return Err(mal(format!("con fin {fin} ≤ inicio {inicio}")));
+        }
+        if *inicio < cursor {
+            return Err(mal(format!(
+                "solapa o desordena la pista (inicio {inicio} < cursor {cursor})"
+            )));
+        }
+        if *fin > duracion_ticks {
+            return Err(mal(format!(
+                "termina en {fin} fuera de la duración {duracion_ticks}; no se recorta en silencio"
+            )));
+        }
+        if texto.trim().is_empty()
+            || texto.chars().any(|c| c.is_control() && c != '\n')
+        {
+            return Err(mal("sin texto o con caracteres de control".into()));
+        }
+        if texto.len() > u16::MAX as usize {
+            return Err(mal(format!(
+                "de {} bytes, sobre el límite u16 de mov_text",
+                texto.len()
+            )));
+        }
+        if *inicio > cursor {
+            muestras.push(((inicio - cursor) as u32, vec![0, 0]));
+        }
+        let mut muestra = Vec::with_capacity(2 + texto.len());
+        muestra.extend_from_slice(&(texto.len() as u16).to_be_bytes());
+        muestra.extend_from_slice(texto.as_bytes());
+        muestras.push(((fin - inicio) as u32, muestra));
+        cursor = *fin;
+    }
+    if cursor < duracion_ticks {
+        muestras.push(((duracion_ticks - cursor) as u32, vec![0, 0]));
+    }
+
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let top = leer_cajas(&mut f, 0, len)?;
+    let moov = top
+        .iter()
+        .find(|(t, _)| t == b"moov")
+        .map(|(_, c)| *c)
+        .ok_or("abstención de motor: MP4 sin moov al inyectar subtítulos")?;
+    let hijos = leer_cajas(
+        &mut f,
+        moov.inicio + moov.cabecera,
+        moov.inicio + moov.tamano,
+    )?;
+    let mvhd = hijos
+        .iter()
+        .find(|(t, _)| t == b"mvhd")
+        .map(|(_, c)| *c)
+        .ok_or("abstención de motor: MP4 sin mvhd al inyectar subtítulos")?;
+    let version = {
+        f.seek(SeekFrom::Start(mvhd.inicio + mvhd.cabecera))?;
+        let mut b = [0u8; 1];
+        f.read_exact(&mut b)?;
+        b[0]
+    };
+    let mv_contenido = mvhd.inicio + mvhd.cabecera;
+    let (pos_timescale, pos_next_id) = if version == 1 {
+        (mv_contenido + 4 + 16, mv_contenido + 108)
+    } else {
+        (mv_contenido + 4 + 8, mv_contenido + 96)
+    };
+    let mv_timescale = leer_u32(&mut f, pos_timescale)?;
+    let next_id = leer_u32(&mut f, pos_next_id)?;
+    if mv_timescale == 0 || next_id == 0 {
+        return Err("abstención de motor: mvhd con timescale/next_track_id inválidos".into());
+    }
+    // stco/co64 existentes: posiciones y valores a parchear si
+    // apuntan tras el punto de inserción (fin de moov).
+    let insercion = moov.inicio + moov.tamano;
+    let mut parches: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    fn buscar_offsets(
+        f: &mut std::fs::File,
+        desde: u64,
+        hasta: u64,
+        insercion: u64,
+        delta: u64,
+        parches: &mut std::collections::BTreeMap<u64, Vec<u8>>,
+        profundidad: u32,
+    ) -> Result<()> {
+        if profundidad > 6 {
+            return Ok(());
+        }
+        for (tipo, caja) in leer_cajas(f, desde, hasta)? {
+            let contenido = caja.inicio + caja.cabecera;
+            match &tipo {
+                b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" => {
+                    buscar_offsets(
+                        f,
+                        contenido,
+                        caja.inicio + caja.tamano,
+                        insercion,
+                        delta,
+                        parches,
+                        profundidad + 1,
+                    )?;
+                }
+                b"stco" | b"co64" => {
+                    let cuenta = leer_u32(f, contenido + 4)?;
+                    let ancho_entrada = if &tipo == b"stco" { 4 } else { 8 };
+                    for i in 0..u64::from(cuenta) {
+                        let pos = contenido + 8 + i * ancho_entrada;
+                        let valor = if ancho_entrada == 4 {
+                            u64::from(leer_u32(f, pos)?)
+                        } else {
+                            use std::io::{Read, Seek, SeekFrom};
+                            f.seek(SeekFrom::Start(pos))?;
+                            let mut b = [0u8; 8];
+                            f.read_exact(&mut b)?;
+                            u64::from_be_bytes(b)
+                        };
+                        if valor >= insercion {
+                            let nuevo = valor + delta;
+                            if ancho_entrada == 4 {
+                                if nuevo > u64::from(u32::MAX) {
+                                    return Err(
+                                        "abstención de motor: chunk tras inyectar subtítulos supera stco de 32 bits"
+                                            .into(),
+                                    );
+                                }
+                                parches.insert(pos, (nuevo as u32).to_be_bytes().to_vec());
+                            } else {
+                                parches.insert(pos, nuevo.to_be_bytes().to_vec());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    // trak tx3g con offsets del mdat final (tras la inserción).
+    let dur_ms = ((duracion_ticks * u64::from(mv_timescale) + SR / 2) / SR) as u32;
+    let construir_trak = |offsets: &[u64]| -> Vec<u8> {
+        let mut entrada = Vec::new();
+        entrada.extend_from_slice(&[0; 6]);
+        entrada.extend_from_slice(&1u16.to_be_bytes());
+        entrada.extend_from_slice(&0u32.to_be_bytes()); // displayFlags
+        entrada.push(1); // centro horizontal
+        entrada.push(0xFF); // abajo
+        entrada.extend_from_slice(&[0, 0, 0, 0]);
+        entrada.extend_from_slice(&0u16.to_be_bytes());
+        entrada.extend_from_slice(&0u16.to_be_bytes());
+        entrada.extend_from_slice(&(alto as u16).to_be_bytes());
+        entrada.extend_from_slice(&(ancho as u16).to_be_bytes());
+        entrada.extend_from_slice(&1u16.to_be_bytes()); // fontID
+        entrada.push(0);
+        entrada.push((alto / 20).clamp(12, 72) as u8);
+        entrada.extend_from_slice(&[255, 255, 255, 255]);
+        let mut ftab = Vec::new();
+        ftab.extend_from_slice(&1u16.to_be_bytes());
+        ftab.extend_from_slice(&1u16.to_be_bytes());
+        ftab.push(4);
+        ftab.extend_from_slice(b"Sans");
+        entrada.extend_from_slice(&caja_mp4(b"ftab", &ftab));
+        let mut stsd_cuerpo = Vec::new();
+        stsd_cuerpo.extend_from_slice(&1u32.to_be_bytes());
+        stsd_cuerpo.extend_from_slice(&caja_mp4(b"tx3g", &entrada));
+        let stsd = caja_full_mp4(b"stsd", 0, 0, &stsd_cuerpo);
+        let mut deltas: Vec<(u32, u32)> = Vec::new();
+        for (delta, _) in &muestras {
+            match deltas.last_mut() {
+                Some((cuenta, d)) if *d == *delta => *cuenta += 1,
+                _ => deltas.push((1, *delta)),
+            }
+        }
+        let mut stts = Vec::new();
+        stts.extend_from_slice(&(deltas.len() as u32).to_be_bytes());
+        for (cuenta, delta) in &deltas {
+            stts.extend_from_slice(&cuenta.to_be_bytes());
+            stts.extend_from_slice(&delta.to_be_bytes());
+        }
+        let mut stsc = Vec::new();
+        for v in [1u32, 1, 1, 1] {
+            stsc.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut stsz = Vec::new();
+        stsz.extend_from_slice(&0u32.to_be_bytes());
+        stsz.extend_from_slice(&(muestras.len() as u32).to_be_bytes());
+        for (_, m) in &muestras {
+            stsz.extend_from_slice(&(m.len() as u32).to_be_bytes());
+        }
+        let offsets_caja = if offsets.iter().all(|o| *o <= u64::from(u32::MAX)) {
+            let mut stco = Vec::new();
+            stco.extend_from_slice(&(offsets.len() as u32).to_be_bytes());
+            for o in offsets {
+                stco.extend_from_slice(&(*o as u32).to_be_bytes());
+            }
+            caja_full_mp4(b"stco", 0, 0, &stco)
+        } else {
+            let mut co64 = Vec::new();
+            co64.extend_from_slice(&(offsets.len() as u32).to_be_bytes());
+            for o in offsets {
+                co64.extend_from_slice(&o.to_be_bytes());
+            }
+            caja_full_mp4(b"co64", 0, 0, &co64)
+        };
+        let mut stbl = stsd;
+        stbl.extend_from_slice(&caja_full_mp4(b"stts", 0, 0, &stts));
+        stbl.extend_from_slice(&caja_full_mp4(b"stsc", 0, 0, &stsc));
+        stbl.extend_from_slice(&caja_full_mp4(b"stsz", 0, 0, &stsz));
+        stbl.extend_from_slice(&offsets_caja);
+        let url = caja_full_mp4(b"url ", 0, 1, &[]);
+        let mut dref = Vec::new();
+        dref.extend_from_slice(&1u32.to_be_bytes());
+        dref.extend_from_slice(&url);
+        let dinf = caja_mp4(b"dinf", &caja_full_mp4(b"dref", 0, 0, &dref));
+        let mut minf = caja_full_mp4(b"nmhd", 0, 0, &[]);
+        minf.extend_from_slice(&dinf);
+        minf.extend_from_slice(&caja_mp4(b"stbl", &stbl));
+        let mut mdhd = Vec::new();
+        mdhd.extend_from_slice(&0u32.to_be_bytes());
+        mdhd.extend_from_slice(&0u32.to_be_bytes());
+        mdhd.extend_from_slice(&(SR as u32).to_be_bytes());
+        mdhd.extend_from_slice(&(duracion_ticks as u32).to_be_bytes());
+        mdhd.extend_from_slice(&0x55C4u16.to_be_bytes()); // und
+        mdhd.extend_from_slice(&0u16.to_be_bytes());
+        let mut hdlr = Vec::new();
+        hdlr.extend_from_slice(&0u32.to_be_bytes());
+        hdlr.extend_from_slice(b"text");
+        hdlr.extend_from_slice(&[0; 12]);
+        hdlr.extend_from_slice(b"TextHandler\0");
+        let mut mdia = caja_full_mp4(b"mdhd", 0, 0, &mdhd);
+        mdia.extend_from_slice(&caja_full_mp4(b"hdlr", 0, 0, &hdlr));
+        mdia.extend_from_slice(&caja_mp4(b"minf", &minf));
+        let mut tkhd = Vec::new();
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+        tkhd.extend_from_slice(&next_id.to_be_bytes());
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+        tkhd.extend_from_slice(&dur_ms.to_be_bytes());
+        tkhd.extend_from_slice(&[0; 8]);
+        tkhd.extend_from_slice(&0u16.to_be_bytes()); // layer
+        tkhd.extend_from_slice(&0u16.to_be_bytes()); // alternate group
+        tkhd.extend_from_slice(&0u16.to_be_bytes()); // volume
+        tkhd.extend_from_slice(&0u16.to_be_bytes());
+        for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+            tkhd.extend_from_slice(&v.to_be_bytes());
+        }
+        tkhd.extend_from_slice(&(ancho << 16).to_be_bytes());
+        tkhd.extend_from_slice(&(alto << 16).to_be_bytes());
+        let mut trak = caja_full_mp4(b"tkhd", 0, 7, &tkhd);
+        trak.extend_from_slice(&caja_mp4(b"mdia", &mdia));
+        caja_mp4(b"trak", &trak)
+    };
+    // El tamaño del trak no depende de los offsets salvo stco/co64;
+    // se fija con el caso grande y se verifica al construir.
+    let trak_len = construir_trak(&vec![u64::MAX; muestras.len()]).len() as u64;
+    let nuevo_len = len + trak_len;
+    let mdat_inicio = nuevo_len;
+    let mut offsets = Vec::with_capacity(muestras.len());
+    let mut pos_muestra = mdat_inicio + 8;
+    for (_, m) in &muestras {
+        offsets.push(pos_muestra);
+        pos_muestra += m.len() as u64;
+    }
+    let trak = construir_trak(&offsets);
+    // Si stco basta, el trak es más corto: recalcular una vez.
+    let (trak, delta) = if (trak.len() as u64) != trak_len {
+        let delta = trak.len() as u64;
+        let mut offsets2 = Vec::with_capacity(muestras.len());
+        let mut p = len + delta + 8;
+        for (_, m) in &muestras {
+            offsets2.push(p);
+            p += m.len() as u64;
+        }
+        (construir_trak(&offsets2), delta)
+    } else {
+        (trak, trak_len)
+    };
+    buscar_offsets(
+        &mut f,
+        moov.inicio + moov.cabecera,
+        insercion,
+        insercion,
+        delta,
+        &mut parches,
+        0,
+    )?;
+    // Parche de tamaño de moov y next_track_id.
+    if moov.cabecera == 16 {
+        parches.insert(
+            moov.inicio + 8,
+            (moov.tamano + delta).to_be_bytes().to_vec(),
+        );
+    } else {
+        let nuevo = moov.tamano + delta;
+        if nuevo > u64::from(u32::MAX) {
+            return Err(
+                "abstención de motor: moov supera 32 bits al inyectar subtítulos".into(),
+            );
+        }
+        parches.insert(moov.inicio, (nuevo as u32).to_be_bytes().to_vec());
+    }
+    parches.insert(pos_next_id, (next_id + 1).to_be_bytes().to_vec());
+
+    // Reescritura en flujo: copia con parches, inserta el trak al
+    // final de moov y añade el mdat de muestras al final.
+    let temporal = path.with_extension("tx3g-tmp");
+    let resultado = (|| -> Result<()> {
+        let mut salida = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temporal)?;
+        f.seek(SeekFrom::Start(0))?;
+        let mut escritos: u64 = 0;
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut parche_iter = parches.iter().peekable();
+        let mut insertado = false;
+        loop {
+            if !insertado && escritos == insercion {
+                salida.write_all(&trak)?;
+                insertado = true;
+            }
+            let limite = if insertado { len } else { insercion };
+            if escritos >= limite {
+                if insertado {
+                    break;
+                }
+                continue;
+            }
+            let quiero = ((limite - escritos) as usize).min(buffer.len());
+            f.read_exact(&mut buffer[..quiero])?;
+            // Aplicar parches que caen en este tramo.
+            while let Some((pos, bytes)) = parche_iter.peek().map(|(p, b)| (**p, *b)) {
+                if pos >= escritos + quiero as u64 {
+                    break;
+                }
+                let desde = (pos - escritos) as usize;
+                buffer[desde..desde + bytes.len()].copy_from_slice(bytes);
+                parche_iter.next();
+            }
+            salida.write_all(&buffer[..quiero])?;
+            escritos += quiero as u64;
+        }
+        let mdat_len: u64 = 8 + muestras.iter().map(|(_, m)| m.len() as u64).sum::<u64>();
+        if mdat_len > u64::from(u32::MAX) {
+            return Err("abstención de motor: mdat de subtítulos supera 32 bits".into());
+        }
+        salida.write_all(&(mdat_len as u32).to_be_bytes())?;
+        salida.write_all(b"mdat")?;
+        for (_, m) in &muestras {
+            salida.write_all(m)?;
+        }
+        salida.flush()?;
+        Ok(())
+    })();
+    drop(f);
+    match resultado {
+        Ok(()) => {
+            std::fs::rename(&temporal, path)?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&temporal);
+            Err(e)
+        }
     }
 }
 
@@ -459,9 +1091,9 @@ pub struct InformeHdr10 {
 /// 9/16/9, `mdcv` ST 2086, `clli` MaxCLL/MaxFALL medidos y
 /// SEI prefix 137/144 inyectado en cada IDR. Entrada: planos
 /// YUV420p10 PQ limitado (Y 64..=940, croma 64..=960).
-/// Tabla: geometría par 16×16..=3840×2160, fps ≤120, audio
+/// Tabla: geometría par 16×16..=7680×4320, fps ≤120, audio
 /// PCM16 48 kHz mono/estéreo. HLG y Dolby Vision/HDR10+ se
-/// abstienen declarados (HLG: siguiente paso; DV: licencia).
+/// abstienen declarados (HLG: preset propio `mp4_hlg`; DV: licencia).
 pub struct CodificadorHdr10 {
     enc: craft_video::hevc::Encoder,
     hvcc: Vec<u8>,
@@ -687,6 +1319,393 @@ pub fn verificar_hdr10(path: &Path, esperado: &InformeHdr10) -> Result<String> {
     ))
 }
 
+// ---- HEVC de distribución: SDR 8/10-bit y HLG (D12/D7) ----
+
+/// Señal HEVC de distribución.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SenalHevc {
+    /// HEVC Main 8-bit BT.709 limitado.
+    Sdr8,
+    /// HEVC Main10 10-bit BT.709 limitado (entrada 8-bit expandida
+    /// exacta `v<<2`: profundidad de entrega, sin inventar detalle).
+    Sdr10,
+    /// HEVC Main10 BT.2020/HLG (transfer 18), sin metadata PQ:
+    /// HLG no lleva ST 2086/MaxCLL y no se finge.
+    Hlg,
+}
+
+impl SenalHevc {
+    fn perfil(self) -> craft_video::hevc::Profile {
+        match self {
+            Self::Sdr8 => craft_video::hevc::Profile::Main,
+            Self::Sdr10 | Self::Hlg => craft_video::hevc::Profile::Main10,
+        }
+    }
+    fn color(self) -> (u8, u8, u8) {
+        match self {
+            Self::Sdr8 | Self::Sdr10 => (1, 1, 1),
+            Self::Hlg => (9, 18, 9),
+        }
+    }
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Self::Sdr8 => "HEVC Main 8-bit BT.709",
+            Self::Sdr10 => "HEVC Main10 10-bit BT.709",
+            Self::Hlg => "HEVC Main10 BT.2020 HLG",
+        }
+    }
+}
+
+/// Codificador HEVC de distribución propio + AAC-LC, MP4 faststart
+/// con `colr` nclx de la señal y subtítulos `tx3g` dentro si hay
+/// cues. Entrada SDR: YUV420p 8-bit BT.709 limitado; HLG: planos
+/// YUV420p10 BT.2020/HLG limitado ya convertidos por el llamador
+/// en luz lineal. Tabla: geometría par 16×16..=7680×4320, fps
+/// ≤120, audio PCM16 48 kHz mono/estéreo. AV1 encode no está en
+/// el pin como ruta medida: frontera declarada, no se finge.
+pub struct CodificadorHevc {
+    enc: craft_video::hevc::Encoder,
+    hvcc: Vec<u8>,
+    paquetes: Vec<(Vec<u8>, bool)>,
+    ancho: u32,
+    alto: u32,
+    fps_num: u32,
+    fps_den: u32,
+    cuadros: u64,
+    senal: SenalHevc,
+}
+
+impl std::fmt::Debug for CodificadorHevc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodificadorHevc")
+            .field("senal", &self.senal)
+            .field("ancho", &self.ancho)
+            .field("alto", &self.alto)
+            .field("cuadros", &self.cuadros)
+            .finish()
+    }
+}
+
+impl CodificadorHevc {
+    pub fn crear(
+        ancho: u32,
+        alto: u32,
+        fps_num: u32,
+        fps_den: u32,
+        senal: SenalHevc,
+    ) -> Result<Self> {
+        if !ancho.is_multiple_of(2)
+            || !alto.is_multiple_of(2)
+            || !(16..=ANCHO_MAX).contains(&ancho)
+            || !(16..=ALTO_MAX).contains(&alto)
+        {
+            return Err(format!(
+                "abstención de motor: la entrega {} cubre geometría par 16×16..={ANCHO_MAX}×{ALTO_MAX}, no {ancho}×{alto}",
+                senal.nombre()
+            )
+            .into());
+        }
+        if fps_num == 0 || fps_den == 0 || u64::from(fps_num) > 120 * u64::from(fps_den) {
+            return Err(format!(
+                "abstención de motor: la entrega {} cubre fps racional positivo ≤120, no {fps_num}/{fps_den}",
+                senal.nombre()
+            )
+            .into());
+        }
+        let (primaries, transfer, matrix) = senal.color();
+        let mut cfg = craft_video::hevc::EncoderConfig::new(ancho, alto, fps_num, fps_den);
+        cfg.profile = senal.perfil();
+        // QP constante de calidad de entrega, como HDR10; el
+        // bitrate fijo de destino sigue en la ruta H.264 medida.
+        cfg.rate = craft_video::hevc::RateControl::ConstantQp(20);
+        cfg.keyint = ((2 * u64::from(fps_num)) / u64::from(fps_den)).max(1) as u32;
+        cfg.colour_primaries = primaries;
+        cfg.transfer_characteristics = transfer;
+        cfg.matrix_coeffs = matrix;
+        cfg.full_range = false;
+        let enc = craft_video::hevc::Encoder::new(cfg)
+            .map_err(|e| format!("codificador {}: {e:?}", senal.nombre()))?;
+        let hvcc = enc.hvcc();
+        Ok(Self {
+            enc,
+            hvcc,
+            paquetes: Vec::new(),
+            ancho,
+            alto,
+            fps_num,
+            fps_den,
+            cuadros: 0,
+            senal,
+        })
+    }
+
+    fn codificar_planos(&mut self, y: &[u16], u: &[u16], v: &[u16]) -> Result<()> {
+        let (w, h) = (self.ancho as usize, self.alto as usize);
+        if y.len() != w * h || u.len() != w * h / 4 || v.len() != w * h / 4 {
+            return Err(format!(
+                "cuadro {} con planos {}/{}/{} ≠ {}/{}/{}",
+                self.senal.nombre(),
+                y.len(),
+                u.len(),
+                v.len(),
+                w * h,
+                w * h / 4,
+                w * h / 4
+            )
+            .into());
+        }
+        let pkt = self
+            .enc
+            .encode(&craft_video::hevc::Frame {
+                y,
+                u,
+                v,
+                y_stride: w,
+                uv_stride: w / 2,
+            })
+            .map_err(|e| format!("codificador {}: {e:?}", self.senal.nombre()))?;
+        self.paquetes.push((pkt.data, pkt.keyframe));
+        self.cuadros += 1;
+        Ok(())
+    }
+
+    /// Un cuadro SDR YUV420p 8-bit BT.709 limitado. En Main10 se
+    /// expande exacto `v<<2` (profundidad declarada, sin detalle
+    /// inventado).
+    pub fn cuadro_sdr(&mut self, yuv420: &[u8]) -> Result<()> {
+        if self.senal == SenalHevc::Hlg {
+            return Err(
+                "abstención de motor: cuadro SDR en codificador HLG; convierte en luz lineal primero"
+                    .into(),
+            );
+        }
+        let (w, h) = (self.ancho as usize, self.alto as usize);
+        if yuv420.len() != w * h * 3 / 2 {
+            return Err(format!(
+                "cuadro {} con {} bytes ≠ {}",
+                self.senal.nombre(),
+                yuv420.len(),
+                w * h * 3 / 2
+            )
+            .into());
+        }
+        let desplazamiento = if self.senal == SenalHevc::Sdr10 { 2 } else { 0 };
+        let plano = |desde: usize, n: usize| -> Vec<u16> {
+            yuv420[desde..desde + n]
+                .iter()
+                .map(|&v| u16::from(v) << desplazamiento)
+                .collect()
+        };
+        let y = plano(0, w * h);
+        let u = plano(w * h, w * h / 4);
+        let v = plano(w * h + w * h / 4, w * h / 4);
+        self.codificar_planos(&y, &u, &v)
+    }
+
+    /// Un cuadro HLG YUV420p10 BT.2020 limitado en planos u16.
+    pub fn cuadro_hlg(&mut self, y: &[u16], u: &[u16], v: &[u16]) -> Result<()> {
+        if self.senal != SenalHevc::Hlg {
+            return Err(
+                "abstención de motor: cuadro HLG en codificador SDR; usa la señal HLG".into(),
+            );
+        }
+        self.codificar_planos(y, u, v)
+    }
+
+    pub fn finalizar(
+        self,
+        out: &Path,
+        pcm16: &[i16],
+        canales: u16,
+        cues: &[(f64, f64, String)],
+    ) -> Result<InformeDistribucion> {
+        if self.cuadros == 0 {
+            return Err(format!(
+                "abstención de motor: entrega {} sin cuadros",
+                self.senal.nombre()
+            )
+            .into());
+        }
+        if !matches!(canales, 1 | 2) || !pcm16.len().is_multiple_of(canales as usize) {
+            return Err(format!(
+                "abstención de motor: la entrega {} cubre audio mono/estéreo 48 kHz, no {canales} canales",
+                self.senal.nombre()
+            )
+            .into());
+        }
+        let bps = if canales == 2 { 192_000 } else { 96_000 };
+        let mut aenc = craft_audio::aac::Encoder::new(craft_audio::aac::EncoderConfig::cbr(
+            SR as u32,
+            canales as usize,
+            bps,
+        ))
+        .map_err(|e| format!("codificador de audio {}: {e:?}", self.senal.nombre()))?;
+        let asc = aenc.audio_specific_config();
+        let priming = aenc.priming_samples();
+        let muestras = pcm16.len() / canales as usize;
+        let mut planar: Vec<Vec<f32>> = vec![Vec::with_capacity(muestras); canales as usize];
+        for (i, &v) in pcm16.iter().enumerate() {
+            planar[i % canales as usize].push(v as f32 / 32768.0);
+        }
+        let refs: Vec<&[f32]> = planar.iter().map(|c| c.as_slice()).collect();
+        let mut paquetes_a = aenc.encode(&refs);
+        paquetes_a.extend(aenc.flush());
+
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(out)?;
+        let mut wr = Mp4Writer::new(f, WriterOptions::new(Brand::Mp4))
+            .map_err(|e| format!("mux {}: {e:?}", self.senal.nombre()))?;
+        let hvc = craft_media::isobmff::HevcConfig::parse(&self.hvcc)
+            .map_err(|e| format!("configuración HEVC {}: {e:?}", self.senal.nombre()))?;
+        let mut entrada = SampleEntry::video(
+            FourCc(*b"hvc1"),
+            CodecConfig::Hevc(hvc),
+            self.ancho as u16,
+            self.alto as u16,
+        );
+        let (primaries, transfer, matrix) = self.senal.color();
+        if let Some(video) = entrada.video.as_mut() {
+            video.color = Some(craft_media::isobmff::ColorInfo::Nclx {
+                primaries: u16::from(primaries),
+                transfer: u16::from(transfer),
+                matrix: u16::from(matrix),
+                full_range: false,
+            });
+        }
+        let ticks = i64::from(self.fps_den) * 100;
+        let vcfg = TrackConfig::new(entrada, self.fps_num * 100);
+        let vt = wr
+            .add_track(vcfg)
+            .map_err(|e| format!("mux {}: {e:?}", self.senal.nombre()))?;
+        let mut acfg = TrackConfig::new(
+            SampleEntry::aac(asc, u32::from(canales), SR as u32),
+            SR as u32,
+        );
+        acfg.media_start = Some(i64::from(priming));
+        acfg.roll_distance = Some(-1);
+        let at = wr
+            .add_track(acfg)
+            .map_err(|e| format!("mux {}: {e:?}", self.senal.nombre()))?;
+        let (mut vi, mut ai) = (0usize, 0usize);
+        while vi < self.paquetes.len() || ai < paquetes_a.len() {
+            let tv = if vi < self.paquetes.len() {
+                vi as f64 * f64::from(self.fps_den) / f64::from(self.fps_num)
+            } else {
+                f64::INFINITY
+            };
+            let ta = if ai < paquetes_a.len() {
+                ai as f64 * 1024.0 / SR as f64
+            } else {
+                f64::INFINITY
+            };
+            if tv <= ta {
+                let (data, key) = &self.paquetes[vi];
+                wr.write_sample(
+                    vt,
+                    WriteSample {
+                        data,
+                        duration: ticks as u32,
+                        composition_offset: 0,
+                        is_sync: *key,
+                    },
+                )
+                .map_err(|e| format!("mux {}: {e:?}", self.senal.nombre()))?;
+                vi += 1;
+            } else {
+                wr.write_sample(
+                    at,
+                    WriteSample {
+                        data: &paquetes_a[ai],
+                        duration: 1024,
+                        composition_offset: 0,
+                        is_sync: true,
+                    },
+                )
+                .map_err(|e| format!("mux {}: {e:?}", self.senal.nombre()))?;
+                ai += 1;
+            }
+        }
+        wr.finish_faststart()
+            .map_err(|e| format!("mux {}: {e:?}", self.senal.nombre()))?;
+        if !cues.is_empty() {
+            let cues_ticks: Vec<(u64, u64, String)> = cues
+                .iter()
+                .map(|(inicio, fin, texto)| {
+                    (
+                        (inicio * SR as f64).round() as u64,
+                        (fin * SR as f64).round() as u64,
+                        texto.clone(),
+                    )
+                })
+                .collect();
+            inyectar_pista_texto_mp4(out, &cues_ticks, muestras as u64, self.ancho, self.alto)?;
+        }
+        let bytes_v: usize = self.paquetes.iter().map(|p| p.0.len()).sum();
+        let bytes_a: usize = paquetes_a.iter().map(|p| p.len()).sum();
+        let dur_v = self.cuadros as f64 * f64::from(self.fps_den) / f64::from(self.fps_num);
+        let dur_a = muestras as f64 / SR as f64;
+        Ok(InformeDistribucion {
+            cuadros: self.cuadros,
+            paquetes_audio: paquetes_a.len() as u64,
+            bytes: std::fs::metadata(out)?.len(),
+            kbps_video: bytes_v as f64 * 8.0 / dur_v / 1000.0,
+            kbps_audio: if dur_a > 0.0 {
+                bytes_a as f64 * 8.0 / dur_a / 1000.0
+            } else {
+                0.0
+            },
+        })
+    }
+}
+
+/// QC HEVC releyendo lo producido: códec HEVC, cuadros y audio
+/// decodificados, y señal declarada en `colr` (primarias/transfer/
+/// matriz exactos de la señal pedida; HLG sin cajas PQ fingidas).
+pub fn verificar_hevc(
+    path: &Path,
+    senal: SenalHevc,
+    cuadros_esperados: u64,
+) -> Result<String> {
+    let (info, cuadros, audio) = verificar(path)?;
+    if info.codec_video.as_deref() != Some("Hevc") || cuadros as u64 != cuadros_esperados {
+        return Err(format!(
+            "QC {}: códec/cuadros no casan: {info:?} cuadros={cuadros} vs {cuadros_esperados}",
+            senal.nombre()
+        )
+        .into());
+    }
+    let bytes = std::fs::read(path)?;
+    let (primaries, transfer, matrix) = senal.color();
+    // colr nclx: 'colr' + 'nclx' + primaries/transfer/matrix u16 + rango.
+    let mut aguja = Vec::new();
+    aguja.extend_from_slice(b"colrnclx");
+    for v in [primaries, transfer, matrix] {
+        aguja.extend_from_slice(&u16::from(v).to_be_bytes());
+    }
+    if !bytes.windows(aguja.len()).any(|w| w == aguja.as_slice()) {
+        return Err(format!(
+            "QC {}: señal colr {primaries}/{transfer}/{matrix} no aparece en lo producido",
+            senal.nombre()
+        )
+        .into());
+    }
+    if senal == SenalHevc::Hlg
+        && (bytes.windows(4).any(|w| w == b"mdcv") || bytes.windows(4).any(|w| w == b"clli"))
+    {
+        return Err("QC HLG: metadata PQ (mdcv/clli) fingida en una entrega HLG".into());
+    }
+    Ok(format!(
+        "{} verificado re-decodificando: {} cuadros HEVC, {} muestras de sonido, señal {primaries}/{transfer}/{matrix} limitada en colr",
+        senal.nombre(),
+        cuadros,
+        audio.first().map(|c| c.len()).unwrap_or(0)
+    ))
+}
+
 // ---- WebM de producto (nativo) ----
 
 /// Codificador WebM propio: VP9 perfil 0 8-bit 4:2:0 BT.709
@@ -719,9 +1738,9 @@ impl std::fmt::Debug for CodificadorWebm {
 impl CodificadorWebm {
     pub fn crear(ancho: u32, alto: u32, fps_num: u32, fps_den: u32) -> Result<Self> {
         if !ancho.is_multiple_of(2) || !alto.is_multiple_of(2)
-            || !(16..=ANCHO_MAX).contains(&ancho) || !(16..=ALTO_MAX).contains(&alto)
+            || !(16..=3840).contains(&ancho) || !(16..=2160).contains(&alto)
         {
-            return Err(format!("abstención de motor: la entrega WebM cubre geometría par 16×16..={ANCHO_MAX}×{ALTO_MAX}, no {ancho}×{alto}").into());
+            return Err(format!("abstención de motor: la entrega WebM cubre geometría par 16×16..=3840×2160, no {ancho}×{alto}").into());
         }
         if fps_num == 0 || fps_den == 0 || u64::from(fps_num) > 120 * u64::from(fps_den) {
             return Err(format!("abstención de motor: la entrega WebM cubre fps racional positivo ≤120, no {fps_num}/{fps_den}").into());
@@ -913,6 +1932,175 @@ mod tests {
     }
 
     #[test]
+    fn distribucion_mp4_mov_subtitulos_dentro_tx3g() {
+        // D5: cues dentro del MP4/MOV comprimidos como pista tx3g,
+        // sin romper el roundtrip de vídeo/audio decodificado.
+        for (contenedor, nombre) in [
+            (ContenedorDistribucion::Mp4, "cues-dentro.mp4"),
+            (ContenedorDistribucion::Mov, "cues-dentro.mov"),
+        ] {
+            let out = tmp(nombre);
+            let _ = std::fs::remove_file(&out);
+            let mut cod = CodificadorDistribucion::crear(320, 180, 30, 1).unwrap();
+            for frame in sintetico(320, 180, 60) {
+                cod.cuadro(&frame).unwrap();
+            }
+            let cues = vec![
+                (0.5, 1.0, "Hola ñandú".to_string()),
+                (1.25, 1.75, "Segunda línea\ncon salto".to_string()),
+            ];
+            cod.finalizar_en(contenedor, &out, &seno(96_000, 2), 2, &cues)
+                .unwrap();
+            let (info, cuadros, audio) = verificar(&out).unwrap();
+            assert_eq!(cuadros, 60, "{nombre} decodifica tras inyectar");
+            assert_eq!(audio.len(), 2);
+            assert_eq!(info.codec_video.as_deref(), Some("H264"));
+            let bytes = std::fs::read(&out).unwrap();
+            assert!(
+                bytes.windows(4).any(|w| w == b"tx3g"),
+                "{nombre} sin entrada tx3g"
+            );
+            assert!(
+                bytes
+                    .windows("Hola ñandú".len())
+                    .any(|w| w == "Hola ñandú".as_bytes()),
+                "{nombre} sin muestra de texto"
+            );
+            // Cajas de primer nivel suman el archivo exacto.
+            let mut pos = 0usize;
+            while pos + 8 <= bytes.len() {
+                let tam = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                assert!(tam >= 8 && pos + tam <= bytes.len(), "{nombre} caja en {pos}");
+                pos += tam;
+            }
+            assert_eq!(pos, bytes.len(), "{nombre} cajas exactas");
+            std::fs::remove_file(&out).unwrap();
+        }
+        // Cue fuera de duración: abstención nombrada, sin tocar.
+        let out = tmp("cues-fuera.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut cod = CodificadorDistribucion::crear(320, 180, 30, 1).unwrap();
+        for frame in sintetico(320, 180, 30) {
+            cod.cuadro(&frame).unwrap();
+        }
+        let err = cod
+            .finalizar_en(
+                ContenedorDistribucion::Mp4,
+                &out,
+                &seno(48_000, 2),
+                2,
+                &[(0.5, 2.0, "tarde".to_string())],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("fuera de la duración"), "{err}");
+        let _ = std::fs::remove_file(&out);
+        println!("D5: tx3g dentro de MP4/MOV comprimidos, roundtrip intacto");
+    }
+
+    #[test]
+    fn hevc_sdr8_sdr10_hlg_roundtrip_y_senal() {
+        // D12/D7: HEVC Main 8-bit y Main10 SDR BT.709 y HLG
+        // BT.2020 con cues tx3g dentro; QC re-decodificando y
+        // señal colr exacta, HLG sin metadata PQ.
+        for (senal, nombre) in [
+            (SenalHevc::Sdr8, "hevc8.mp4"),
+            (SenalHevc::Sdr10, "hevc10.mp4"),
+            (SenalHevc::Hlg, "hlg.mp4"),
+        ] {
+            let out = tmp(nombre);
+            let _ = std::fs::remove_file(&out);
+            let mut cod = CodificadorHevc::crear(320, 180, 30, 1, senal).unwrap();
+            for frame in sintetico(320, 180, 45) {
+                if senal == SenalHevc::Hlg {
+                    let (w, h) = (320usize, 180usize);
+                    let plano = |desde: usize, n: usize| -> Vec<u16> {
+                        frame[desde..desde + n]
+                            .iter()
+                            .map(|&v| u16::from(v) << 2)
+                            .collect()
+                    };
+                    cod.cuadro_hlg(
+                        &plano(0, w * h),
+                        &plano(w * h, w * h / 4),
+                        &plano(w * h + w * h / 4, w * h / 4),
+                    )
+                    .unwrap();
+                } else {
+                    cod.cuadro_sdr(&frame).unwrap();
+                }
+            }
+            let cues = vec![(0.25, 1.0, "Dentro también".to_string())];
+            let informe = cod.finalizar(&out, &seno(72_000, 2), 2, &cues).unwrap();
+            assert_eq!(informe.cuadros, 45);
+            let detalle = verificar_hevc(&out, senal, 45).unwrap();
+            println!("{detalle}");
+            let bytes = std::fs::read(&out).unwrap();
+            assert!(bytes.windows(4).any(|w| w == b"tx3g"), "{nombre} sin tx3g");
+            std::fs::remove_file(&out).unwrap();
+        }
+        // Señal cruzada se abstiene nombrada.
+        let mut cod = CodificadorHevc::crear(320, 180, 30, 1, SenalHevc::Hlg).unwrap();
+        assert!(cod.cuadro_sdr(&vec![128u8; 320 * 180 * 3 / 2]).is_err());
+        println!("D12/D7: HEVC 8/10-bit SDR y HLG verificados");
+    }
+
+    #[test]
+    fn distribucion_vfr_duraciones_reales_en_mp4_y_mkv() {
+        // D10: PTS irregulares (0, 0.5s, 0.75s, 1.5s) con audio
+        // de 2 s: duraciones variables en el contenedor y
+        // roundtrip decodificado exacto en cuadros.
+        let pts = [0u64, 24_000, 36_000, 72_000];
+        for (contenedor, nombre) in [
+            (ContenedorDistribucion::Mp4, "vfr.mp4"),
+            (ContenedorDistribucion::Mkv, "vfr.mkv"),
+        ] {
+            let out = tmp(nombre);
+            let _ = std::fs::remove_file(&out);
+            let mut cod = CodificadorDistribucion::crear_vfr(320, 180, 30, 1).unwrap();
+            for (frame, pts) in sintetico(320, 180, 4).iter().zip(pts) {
+                cod.cuadro_en(frame, pts).unwrap();
+            }
+            cod.finalizar_en(contenedor, &out, &seno(96_000, 2), 2, &[])
+                .unwrap();
+            let (_, cuadros, audio) = verificar(&out).unwrap();
+            assert_eq!(cuadros, 4, "{nombre} VFR decodifica");
+            assert_eq!(audio.len(), 2);
+            if contenedor == ContenedorDistribucion::Mp4 {
+                // stts de vídeo: duraciones 24000/12000/36000/24000
+                // a timescale 48000, leídas de las cajas producidas.
+                let bytes = std::fs::read(&out).unwrap();
+                let pos = bytes
+                    .windows(4)
+                    .position(|w| w == b"stts")
+                    .expect("stts presente");
+                let cuenta =
+                    u32::from_be_bytes(bytes[pos + 8..pos + 12].try_into().unwrap());
+                let mut duraciones = Vec::new();
+                for i in 0..cuenta as usize {
+                    let base = pos + 12 + i * 8;
+                    let n = u32::from_be_bytes(bytes[base..base + 4].try_into().unwrap());
+                    let d =
+                        u32::from_be_bytes(bytes[base + 4..base + 8].try_into().unwrap());
+                    duraciones.extend(std::iter::repeat_n(d, n as usize));
+                }
+                assert_eq!(
+                    duraciones,
+                    vec![24_000, 12_000, 36_000, 24_000],
+                    "stts VFR exacto"
+                );
+            }
+            std::fs::remove_file(&out).unwrap();
+        }
+        // PTS no monótono / sin PTS: abstención nombrada.
+        let mut cod = CodificadorDistribucion::crear_vfr(320, 180, 30, 1).unwrap();
+        let frame = sintetico(320, 180, 1).pop().unwrap();
+        assert!(cod.cuadro(&frame).is_err());
+        cod.cuadro_en(&frame, 0).unwrap();
+        assert!(cod.cuadro_en(&frame, 0).is_err());
+        println!("D10: VFR con duraciones reales en MP4/MKV");
+    }
+
+    #[test]
     fn distribucion_mono_y_fps_racional() {
         let out = tmp("mono.mp4");
         let _ = std::fs::remove_file(&out);
@@ -978,7 +2166,7 @@ mod tests {
             (321, 180, 30, 1),
             (320, 181, 30, 1),
             (8, 8, 30, 1),
-            (7680, 4320, 30, 1),
+            (8192, 4320, 30, 1),
             (320, 180, 0, 1),
             (320, 180, 240, 1),
         ] {

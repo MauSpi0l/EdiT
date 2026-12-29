@@ -81,8 +81,43 @@ struct MaterialMtl {
     ns: Option<f32>,
     opacidad: Option<f32>,
     ke: Option<[f32; 3]>,
-    textura: Option<String>,
+    /// (clave, archivo citado, opciones MTL declaradas).
+    textura_difusa: Option<(String, String, Vec<String>)>,
+    textura_normal: Option<(String, String, Vec<String>)>,
+    textura_altura: Option<(String, String, Vec<String>)>,
+    texturas_sin_ranura: Vec<String>,
     otros: Vec<String>,
+}
+
+/// Nombre de archivo de una clave map_*: consume las opciones
+/// MTL conocidas (con su aridad) y el resto es el archivo, que
+/// puede llevar espacios. Opción desconocida: se declara y el
+/// archivo es el último token.
+fn archivo_mapa(p: &[&str]) -> (String, Vec<String>) {
+    let aridad = |op: &str| -> Option<usize> {
+        match op {
+            "-s" | "-o" | "-t" => Some(3),
+            "-mm" => Some(2),
+            "-bm" | "-texres" | "-clamp" | "-blendu" | "-blendv" | "-imfchan" | "-type"
+            | "-cc" | "-value" => Some(1),
+            _ => None,
+        }
+    };
+    let mut opciones = Vec::new();
+    let mut i = 1;
+    while i < p.len() && p[i].starts_with('-') {
+        match aridad(p[i]) {
+            Some(n) if i + n < p.len() => {
+                opciones.push(p[i..=i + n].join(" "));
+                i += n + 1;
+            }
+            _ => {
+                opciones.push(format!("{} (opción no reconocida)", p[i]));
+                return (p[p.len() - 1].to_string(), opciones);
+            }
+        }
+    }
+    (p[i..].join(" "), opciones)
 }
 
 fn parsear_mtl(texto: &str) -> Result<BTreeMap<String, MaterialMtl>> {
@@ -137,8 +172,22 @@ fn parsear_mtl(texto: &str) -> Result<BTreeMap<String, MaterialMtl>> {
                     "Ns" => m.ns = Some(nums(&p, 1, linea)?[0]),
                     "d" => m.opacidad = Some(nums(&p, 1, linea)?[0]),
                     "Tr" => m.opacidad = Some(1.0 - nums(&p, 1, linea)?[0]),
-                    "map_Kd" | "map_Ks" | "map_Bump" | "bump" | "norm" => {
-                        m.textura = Some(format!("{clave} {}", p.get(1).copied().unwrap_or("")));
+                    "map_Kd" => {
+                        let (archivo, opciones) = archivo_mapa(&p);
+                        m.textura_difusa = Some((clave.into(), archivo, opciones));
+                    }
+                    "norm" => {
+                        let (archivo, opciones) = archivo_mapa(&p);
+                        m.textura_normal = Some((clave.into(), archivo, opciones));
+                    }
+                    "map_Bump" | "bump" => {
+                        let (archivo, opciones) = archivo_mapa(&p);
+                        m.textura_altura = Some((clave.into(), archivo, opciones));
+                    }
+                    "map_Ks" | "map_Ka" | "map_Ke" | "map_d" | "map_Ns" | "disp" | "decal"
+                    | "refl" => {
+                        let (archivo, _) = archivo_mapa(&p);
+                        m.texturas_sin_ranura.push(format!("{clave} {archivo}"));
                     }
                     otro => m.otros.push(otro.to_string()),
                 }
@@ -153,6 +202,96 @@ fn parsear_mtl(texto: &str) -> Result<BTreeMap<String, MaterialMtl>> {
 /// por el lector OBJ existente (índices negativos, abanico, normales
 /// suaves); el material se mapea declarado.
 pub fn importar_obj_mtl(obj: &str, mtl: Option<&str>) -> Result<(Vec<Objeto>, Inventario)> {
+    importar_obj_mtl_con_texturas(obj, mtl, &BTreeMap::new())
+}
+
+/// Decodifica una textura entregada (PNG propio o JPEG propio)
+/// a TexturaImagen; otro formato se abstiene nombrado.
+fn textura_entregada(
+    nombre: &str,
+    datos: &[u8],
+    inv: &mut Inventario,
+    contexto: &str,
+) -> Option<TexturaImagen> {
+    if datos.starts_with(&[0xFF, 0xD8]) {
+        match douno_media_io::jpeg::jpeg_decodificar_rgb(datos) {
+            Ok(j) => {
+                let mut rgba = Vec::with_capacity(j.rgb.len() / 3 * 4);
+                for px in j.rgb.chunks_exact(3) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+                for nota in &j.notas {
+                    inv.transforma.push(format!("{contexto}: JPEG {nota}"));
+                }
+                match TexturaImagen::desde_rgba(nombre, j.ancho, j.alto, &rgba) {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        inv.abstiene.push(format!("{contexto} no entra: {e}"));
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                inv.abstiene.push(format!("{contexto} no entra: {e}"));
+                None
+            }
+        }
+    } else {
+        match textura_desde_png(nombre, datos) {
+            Ok((t, notas)) => {
+                for nota in notas {
+                    inv.transforma.push(format!("{contexto}: {nota}"));
+                }
+                Some(t)
+            }
+            Err(e) => {
+                inv.abstiene.push(format!(
+                    "{contexto} no entra ({e}); entrégala en PNG o JPEG"
+                ));
+                None
+            }
+        }
+    }
+}
+
+/// Mapa de altura → normal tangente por Sobel determinista
+/// (transformación declarada; la fuerza -bm escala el gradiente).
+fn altura_a_normal(t: &TexturaImagen, fuerza: f32) -> Result<TexturaImagen> {
+    let rgba = t.rgba()?;
+    let (w, h) = (t.ancho as usize, t.alto as usize);
+    let lum = |x: usize, y: usize| -> f32 {
+        let i = (y.min(h - 1) * w + x.min(w - 1)) * 4;
+        (0.2126 * f32::from(rgba[i]) + 0.7152 * f32::from(rgba[i + 1])
+            + 0.0722 * f32::from(rgba[i + 2]))
+            / 255.0
+    };
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (lum(x + 1, y) - lum(x.saturating_sub(1), y)) * fuerza;
+            let dy = (lum(x, y + 1) - lum(x, y.saturating_sub(1))) * fuerza;
+            let n = [-dx, dy, 1.0f32];
+            let len = (n[0] * n[0] + n[1] * n[1] + 1.0).sqrt();
+            for c in n {
+                out.push(((c / len * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8);
+            }
+            out.push(255);
+        }
+    }
+    TexturaImagen::desde_rgba(&t.nombre, t.ancho, t.alto, &out)
+}
+
+/// Como `importar_obj_mtl`, entregando además las imágenes
+/// citadas en el MTL (nombre citado o basename → bytes PNG/JPEG):
+/// map_Kd entra como textura de color, norm como relieve y
+/// map_Bump/bump como relieve derivado por Sobel declarado.
+/// Opciones MTL (-s/-o/-bm…) se declaran en el inventario; las
+/// que el material no representa no se aplican en silencio.
+pub fn importar_obj_mtl_con_texturas(
+    obj: &str,
+    mtl: Option<&str>,
+    texturas: &BTreeMap<String, Vec<u8>>,
+) -> Result<(Vec<Objeto>, Inventario)> {
     if obj.len() > 4 * 1024 * 1024 {
         return Err(err("OBJ: presupuesto 4 MiB"));
     }
@@ -249,9 +388,82 @@ pub fn importar_obj_mtl(obj: &str, mtl: Option<&str>) -> Result<(Vec<Objeto>, In
                         inv.conserva
                             .push(format!("material «{mn}»: emisivo Ke exacto"));
                     }
-                    if let Some(t) = &m.textura {
+                    let buscar = |archivo: &str| -> Option<&Vec<u8>> {
+                        texturas.get(archivo).or_else(|| {
+                            let base = archivo.rsplit(['/', '\\']).next().unwrap_or(archivo);
+                            texturas.get(base)
+                        })
+                    };
+                    let mut ranura = |clave: &str,
+                                      archivo: &str,
+                                      opciones: &[String],
+                                      inv: &mut Inventario|
+                     -> Option<TexturaImagen> {
+                        for op in opciones {
+                            inv.transforma.push(format!(
+                                "material «{mn}»: opción MTL {op} de {clave} no se aplica (sin equivalente en el material), declarado"
+                            ));
+                        }
+                        match buscar(archivo) {
+                            None => {
+                                inv.abstiene.push(format!(
+                                    "material «{mn}»: textura {clave} {archivo} citada en el MTL pero la imagen no se entregó con el OBJ; entrégala en PNG/JPEG y se muestrea en el material; el color difuso sí entra"
+                                ));
+                                None
+                            }
+                            Some(datos) => textura_entregada(
+                                archivo,
+                                datos,
+                                inv,
+                                &format!("material «{mn}»: textura {clave} {archivo}"),
+                            ),
+                        }
+                    };
+                    if let Some((clave, archivo, opciones)) = &m.textura_difusa {
+                        if let Some(t) = ranura(clave, archivo, opciones, &mut inv) {
+                            inv.conserva.push(format!(
+                                "material «{mn}»: textura map_Kd «{archivo}» {}×{} entregada y muestreada",
+                                t.ancho, t.alto
+                            ));
+                            material.textura = Some(t);
+                        }
+                    }
+                    if let Some((clave, archivo, opciones)) = &m.textura_normal {
+                        if let Some(t) = ranura(clave, archivo, opciones, &mut inv) {
+                            inv.conserva.push(format!(
+                                "material «{mn}»: relieve norm «{archivo}» {}×{} entregado",
+                                t.ancho, t.alto
+                            ));
+                            material.textura_normal = Some(t);
+                        }
+                    }
+                    if let Some((clave, archivo, opciones)) = &m.textura_altura {
+                        let fuerza = opciones
+                            .iter()
+                            .find_map(|o| o.strip_prefix("-bm "))
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .unwrap_or(1.0);
+                        if material.textura_normal.is_some() {
+                            inv.abstiene.push(format!(
+                                "material «{mn}»: {clave} {archivo} no entra porque ya hay relieve norm, declarado"
+                            ));
+                        } else if let Some(t) = ranura(clave, archivo, opciones, &mut inv) {
+                            match altura_a_normal(&t, fuerza) {
+                                Ok(n) => {
+                                    inv.transforma.push(format!(
+                                        "material «{mn}»: altura {clave} «{archivo}» → relieve por Sobel determinista (fuerza {fuerza}), declarado"
+                                    ));
+                                    material.textura_normal = Some(n);
+                                }
+                                Err(e) => inv.abstiene.push(format!(
+                                    "material «{mn}»: altura {clave} {archivo} no entra: {e}"
+                                )),
+                            }
+                        }
+                    }
+                    for t in &m.texturas_sin_ranura {
                         inv.abstiene.push(format!(
-                            "material «{mn}»: textura {t} citada en el MTL pero la imagen no se entregó con el OBJ; entrégala en PNG o por glTF embebido y se muestrea en el material; el color difuso sí entra"
+                            "material «{mn}»: textura {t} sin ranura en el material (especular/alfa/emisivo), declarado"
                         ));
                     }
                     if !m.otros.is_empty() {
@@ -289,7 +501,21 @@ pub fn op_importar_obj(
     end: u64,
     inventario_digest: &str,
 ) -> Result<commands::Edit> {
-    let (objetos, inv) = importar_obj_mtl(obj, mtl)?;
+    op_importar_obj_con_texturas(id, obj, mtl, &BTreeMap::new(), start, end, inventario_digest)
+}
+
+/// Como `op_importar_obj`, con las imágenes del MTL entregadas.
+#[allow(clippy::too_many_arguments)]
+pub fn op_importar_obj_con_texturas(
+    id: &str,
+    obj: &str,
+    mtl: Option<&str>,
+    texturas: &BTreeMap<String, Vec<u8>>,
+    start: u64,
+    end: u64,
+    inventario_digest: &str,
+) -> Result<commands::Edit> {
+    let (objetos, inv) = importar_obj_mtl_con_texturas(obj, mtl, texturas)?;
     if inv.digest != inventario_digest {
         return Err(err(
             "Interop: el inventario cambió desde la revisión; aprueba qué se conserva, transforma y abstiene antes de importar",
@@ -376,6 +602,23 @@ fn mundo(escena: &Escena, o: &Objeto, p: [f64; 3], profundidad: usize) -> Result
 /// (declarado). Primitivas sin malla: abstención nombrándolas, sin
 /// exportación parcial silenciosa.
 pub fn exportar_obj_mtl(escena: &Escena) -> Result<(String, String, Inventario)> {
+    let (obj, mtl, _archivos, inv) = exportar_obj_mtl_impl(escena, false)?;
+    Ok((obj, mtl, inv))
+}
+
+/// Como `exportar_obj_mtl`, entregando además los PNG de las
+/// texturas (map_Kd y norm citados en el MTL): ida y vuelta con
+/// `importar_obj_mtl_con_texturas` sin perder píxeles.
+pub fn exportar_obj_mtl_con_texturas(
+    escena: &Escena,
+) -> Result<(String, String, Vec<(String, Vec<u8>)>, Inventario)> {
+    exportar_obj_mtl_impl(escena, true)
+}
+
+fn exportar_obj_mtl_impl(
+    escena: &Escena,
+    entregar_texturas: bool,
+) -> Result<(String, String, Vec<(String, Vec<u8>)>, Inventario)> {
     let mut inv = Inventario::default();
     let primitivas: Vec<&str> = escena
         .objetos
@@ -391,6 +634,7 @@ pub fn exportar_obj_mtl(escena: &Escena) -> Result<(String, String, Inventario)>
     }
     let mut obj = String::from("# EdiT · douno — exportado con inventario\nmtllib escena.mtl\n");
     let mut mtl = String::new();
+    let mut archivos: Vec<(String, Vec<u8>)> = Vec::new();
     let mut base = 0usize;
     for o in &escena.objetos {
         let Some(Geometria::Malla {
@@ -469,16 +713,55 @@ pub fn exportar_obj_mtl(escena: &Escena) -> Result<(String, String, Inventario)>
                 "material de «{nombre}»: metalness/checker/doble cara sin equivalente MTL clásico, declarado"
             ));
         }
-        if let Some(t) = &o.material.textura {
-            inv.abstiene.push(format!(
-                "material de «{nombre}»: textura «{}» {}×{} no viaja en OBJ+MTL (sería un archivo suelto); expórtala por glTF embebido, declarado",
-                t.nombre, t.ancho, t.alto
-            ));
+        for (ranura, textura) in [
+            ("map_Kd", &o.material.textura),
+            ("norm", &o.material.textura_normal),
+        ] {
+            let Some(t) = textura else { continue };
+            if entregar_texturas {
+                let base = if t.nombre.is_empty() {
+                    format!("{mat}_{ranura}")
+                } else {
+                    t.nombre
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(&t.nombre)
+                        .trim_end_matches(".png")
+                        .trim_end_matches(".jpg")
+                        .trim_end_matches(".jpeg")
+                        .to_string()
+                };
+                let archivo = format!("{base}.png");
+                let png = png_codificar_rgba(t.ancho, t.alto, &t.rgba()?)?;
+                mtl.push_str(&format!("{ranura} {archivo}\n"));
+                if !archivos.iter().any(|(n, _)| n == &archivo) {
+                    archivos.push((archivo.clone(), png));
+                }
+                inv.conserva.push(format!(
+                    "material de «{nombre}»: textura {ranura} «{archivo}» {}×{} entregada en PNG",
+                    t.ancho, t.alto
+                ));
+                if t.envoltura_s != EnvolturaTextura::Repetir
+                    || t.envoltura_t != EnvolturaTextura::Repetir
+                    || t.desplazamiento_uv != [0., 0.]
+                    || t.escala_uv != [1., 1.]
+                    || t.rotacion_uv_deg != 0.
+                {
+                    inv.abstiene.push(format!(
+                        "material de «{nombre}»: envoltura/transformación UV de {ranura} sin equivalente MTL clásico, declarado; los píxeles sí viajan"
+                    ));
+                }
+            } else {
+                inv.abstiene.push(format!(
+                    "material de «{nombre}»: textura «{}» {}×{} no viaja en OBJ+MTL sin entregar archivos; usa la exportación con texturas o glTF embebido, declarado",
+                    t.nombre, t.ancho, t.alto
+                ));
+            }
         }
     }
     inv.transforma
         .push("rugosidad → Ns con la inversa de la aproximación declarada".into());
-    Ok((obj, mtl, inv.firmar()?))
+    Ok((obj, mtl, archivos, inv.firmar()?))
 }
 
 // ---------------------------------------------------------------- glTF
@@ -1211,15 +1494,7 @@ fn importar_textura_gltf(
         }
     } else if let Some(uri) = imagen["uri"].as_str() {
         match uri.split_once("base64,") {
-            Some((cabecera, b64)) if cabecera.starts_with("data:") => {
-                if cabecera.contains("image/jpeg") {
-                    inv.abstiene.push(format!(
-                        "textura «{nombre}» de «{objeto}»: JPEG no se decodifica todavía, declarado; expórtala en PNG"
-                    ));
-                    return Ok(None);
-                }
-                base64_decodificar(b64)?
-            }
+            Some((cabecera, b64)) if cabecera.starts_with("data:") => base64_decodificar(b64)?,
             _ => {
                 inv.abstiene.push(format!(
                     "textura «{nombre}» de «{objeto}»: URI externa «{uri}» no se lee en silencio; embébela en el glTF"
@@ -1233,24 +1508,43 @@ fn importar_textura_gltf(
         ));
         return Ok(None);
     };
-    if mime == "image/jpeg" || bytes.starts_with(&[0xFF, 0xD8]) {
-        inv.abstiene.push(format!(
-            "textura «{nombre}» de «{objeto}»: JPEG no se decodifica todavía, declarado; expórtala en PNG"
-        ));
-        return Ok(None);
-    }
-    let png = match png_decodificar_rgba(&bytes) {
-        Ok(p) => p,
-        Err(e) => {
-            inv.abstiene
-                .push(format!("textura «{nombre}» de «{objeto}» no entra: {e}"));
-            return Ok(None);
+    let _ = mime;
+    // PNG o JPEG, ambos con decodificador propio.
+    let (ancho_img, alto_img, rgba_img) = if bytes.starts_with(&[0xFF, 0xD8]) {
+        match douno_media_io::jpeg::jpeg_decodificar_rgb(&bytes) {
+            Ok(j) => {
+                for nota in &j.notas {
+                    inv.transforma
+                        .push(format!("textura «{nombre}» de «{objeto}»: JPEG {nota}"));
+                }
+                let mut rgba = Vec::with_capacity(j.rgb.len() / 3 * 4);
+                for px in j.rgb.chunks_exact(3) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+                (j.ancho, j.alto, rgba)
+            }
+            Err(e) => {
+                inv.abstiene
+                    .push(format!("textura «{nombre}» de «{objeto}» no entra: {e}"));
+                return Ok(None);
+            }
+        }
+    } else {
+        match png_decodificar_rgba(&bytes) {
+            Ok(p) => {
+                for nota in &p.notas {
+                    inv.transforma
+                        .push(format!("textura «{nombre}» de «{objeto}»: {nota}"));
+                }
+                (p.ancho, p.alto, p.rgba)
+            }
+            Err(e) => {
+                inv.abstiene
+                    .push(format!("textura «{nombre}» de «{objeto}» no entra: {e}"));
+                return Ok(None);
+            }
         }
     };
-    for nota in &png.notas {
-        inv.transforma
-            .push(format!("textura «{nombre}» de «{objeto}»: {nota}"));
-    }
     // Sampler: envoltura exacta; filtrado bilineal propio declarado
     // si el glTF pide nearest o mipmaps.
     let (mut envoltura_s, mut envoltura_t) = (EnvolturaTextura::Repetir, EnvolturaTextura::Repetir);
@@ -1280,9 +1574,9 @@ fn importar_textura_gltf(
     }
     let mut t = TexturaImagen::desde_rgba(
         &nombre,
-        png.ancho,
-        png.alto,
-        &invertir_filas(&png.rgba, png.ancho, png.alto),
+        ancho_img,
+        alto_img,
+        &invertir_filas(&rgba_img, ancho_img, alto_img),
     )?;
     t.envoltura_s = envoltura_s;
     t.envoltura_t = envoltura_t;
@@ -1307,8 +1601,8 @@ fn importar_textura_gltf(
         ));
     }
     inv.conserva.push(format!(
-        "{ranura} de «{objeto}»: «{nombre}» {}×{} PNG embebido, envoltura {:?}/{:?} (filas invertidas en la frontera glTF, reversible)",
-        png.ancho, png.alto, envoltura_s, envoltura_t
+        "{ranura} de «{objeto}»: «{nombre}» {}×{} embebido, envoltura {:?}/{:?} (filas invertidas en la frontera glTF, reversible)",
+        ancho_img, alto_img, envoltura_s, envoltura_t
     ));
     Ok(Some((t, indice_imagen as usize)))
 }
@@ -1335,58 +1629,129 @@ pub fn importar_gltf(texto: &str, fps: f64) -> Result<(Vec<Objeto>, Inventario)>
         .map(|(_, b)| b)
         .ok_or("glTF: buffer externo no se lee en silencio; embébelo en base64")?;
     let buffer = base64_decodificar(b64)?;
-    let leer = |accesor: usize| -> Result<Vec<f64>> {
+    // Accesores glTF completos: componentTypes 5120-5126,
+    // normalized, byteStride entrelazado, sin bufferView (ceros)
+    // y sparse con override exacto.
+    fn leer_accesor(doc: &Value, buffer: &[u8], accesor: usize) -> Result<Vec<f64>> {
         let a = &doc["accessors"][accesor];
-        let vista = &doc["bufferViews"][a["bufferView"].as_u64().unwrap_or(0) as usize];
-        let offset = vista["byteOffset"].as_u64().unwrap_or(0) as usize
-            + a["byteOffset"].as_u64().unwrap_or(0) as usize;
         let cuenta = a["count"].as_u64().unwrap_or(0) as usize;
         let componentes = match a["type"].as_str() {
             Some("SCALAR") => 1,
             Some("VEC2") => 2,
             Some("VEC3") => 3,
             Some("VEC4") => 4,
+            Some("MAT4") => 16,
             _ => return Err(err("glTF: tipo de accesor no soportado")),
         };
-        let mut out = Vec::with_capacity(cuenta * componentes);
-        match a["componentType"].as_u64() {
-            Some(5126) => {
-                for i in 0..cuenta * componentes {
-                    let p = offset + i * 4;
-                    let bytes: [u8; 4] = buffer
-                        .get(p..p + 4)
-                        .ok_or("glTF: accesor fuera del buffer")?
-                        .try_into()
-                        .unwrap();
-                    out.push(f32::from_le_bytes(bytes) as f64);
-                }
-            }
-            Some(5125) => {
-                for i in 0..cuenta * componentes {
-                    let p = offset + i * 4;
-                    let bytes: [u8; 4] = buffer
-                        .get(p..p + 4)
-                        .ok_or("glTF: accesor fuera del buffer")?
-                        .try_into()
-                        .unwrap();
-                    out.push(u32::from_le_bytes(bytes) as f64);
-                }
-            }
-            Some(5123) => {
-                for i in 0..cuenta * componentes {
-                    let p = offset + i * 2;
-                    let bytes: [u8; 2] = buffer
-                        .get(p..p + 2)
-                        .ok_or("glTF: accesor fuera del buffer")?
-                        .try_into()
-                        .unwrap();
-                    out.push(u16::from_le_bytes(bytes) as f64);
-                }
-            }
+        let tipo = a["componentType"].as_u64().unwrap_or(0);
+        let tam = match tipo {
+            5120 | 5121 => 1,
+            5122 | 5123 => 2,
+            5125 | 5126 => 4,
             _ => return Err(err("glTF: componentType no soportado en la ruta abierta")),
+        };
+        let normalizado = a["normalized"].as_bool().unwrap_or(false);
+        let mut out = vec![0.0f64; cuenta * componentes];
+        if let Some(vista_idx) = a["bufferView"].as_u64() {
+            let vista = &doc["bufferViews"][vista_idx as usize];
+            if vista["buffer"].as_u64().unwrap_or(0) != 0 {
+                return Err(err("glTF: accesor en un buffer que no es el embebido"));
+            }
+            let base = vista["byteOffset"].as_u64().unwrap_or(0) as usize
+                + a["byteOffset"].as_u64().unwrap_or(0) as usize;
+            let stride = vista["byteStride"]
+                .as_u64()
+                .map(|v| v as usize)
+                .unwrap_or(componentes * tam);
+            for i in 0..cuenta {
+                for c in 0..componentes {
+                    let p = base + i * stride + c * tam;
+                    let b = buffer
+                        .get(p..p + tam)
+                        .ok_or("glTF: accesor fuera del buffer")?;
+                    out[i * componentes + c] = match tipo {
+                        5120 => {
+                            let v = b[0] as i8 as f64;
+                            if normalizado { (v / 127.0).max(-1.0) } else { v }
+                        }
+                        5121 => {
+                            let v = b[0] as f64;
+                            if normalizado { v / 255.0 } else { v }
+                        }
+                        5122 => {
+                            let v = i16::from_le_bytes([b[0], b[1]]) as f64;
+                            if normalizado { (v / 32767.0).max(-1.0) } else { v }
+                        }
+                        5123 => {
+                            let v = u16::from_le_bytes([b[0], b[1]]) as f64;
+                            if normalizado { v / 65535.0 } else { v }
+                        }
+                        5125 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+                        _ => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+                    };
+                }
+            }
+        }
+        if a["sparse"].is_object() {
+            let sparse = &a["sparse"];
+            let n = sparse["count"].as_u64().unwrap_or(0) as usize;
+            let leer_parte = |parte: &Value, tipo_parte: u64, comps: usize| -> Result<Vec<f64>> {
+                let vista = &doc["bufferViews"][parte["bufferView"].as_u64().unwrap_or(0) as usize];
+                let base = vista["byteOffset"].as_u64().unwrap_or(0) as usize
+                    + parte["byteOffset"].as_u64().unwrap_or(0) as usize;
+                let tam_p = match tipo_parte {
+                    5121 => 1,
+                    5123 => 2,
+                    5125 => 4,
+                    5126 => 4,
+                    5120 => 1,
+                    5122 => 2,
+                    _ => return Err(err("glTF: sparse con componentType no soportado")),
+                };
+                let mut v = Vec::with_capacity(n * comps);
+                for i in 0..n * comps {
+                    let p = base + i * tam_p;
+                    let b = buffer.get(p..p + tam_p).ok_or("glTF: sparse fuera del buffer")?;
+                    v.push(match tipo_parte {
+                        5120 => b[0] as i8 as f64,
+                        5121 => b[0] as f64,
+                        5122 => i16::from_le_bytes([b[0], b[1]]) as f64,
+                        5123 => u16::from_le_bytes([b[0], b[1]]) as f64,
+                        5125 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+                        _ => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+                    });
+                }
+                Ok(v)
+            };
+            let indices = leer_parte(
+                &sparse["indices"],
+                sparse["indices"]["componentType"].as_u64().unwrap_or(0),
+                1,
+            )?;
+            let valores = leer_parte(&sparse["values"], tipo, componentes)?;
+            for (k, &idx) in indices.iter().enumerate() {
+                let idx = idx as usize;
+                if idx >= cuenta {
+                    return Err(err("glTF: índice sparse fuera de rango"));
+                }
+                for c in 0..componentes {
+                    let mut v = valores[k * componentes + c];
+                    if normalizado {
+                        v = match tipo {
+                            5120 => (v / 127.0).max(-1.0),
+                            5121 => v / 255.0,
+                            5122 => (v / 32767.0).max(-1.0),
+                            5123 => v / 65535.0,
+                            _ => v,
+                        };
+                    }
+                    out[idx * componentes + c] = v;
+                }
+            }
         }
         Ok(out)
-    };
+    }
+    let leer = |accesor: usize| leer_accesor(&doc, &buffer, accesor);
     for clave in ["skins", "cameras"] {
         if doc[clave].as_array().is_some_and(|a| !a.is_empty()) {
             inv.abstiene.push(format!(
@@ -1417,13 +1782,10 @@ pub fn importar_gltf(texto: &str, fps: f64) -> Result<(Vec<Objeto>, Inventario)>
         let nombre = n["name"].as_str().unwrap_or("nodo");
         format!("gltf:{nombre}:{i}")
     };
-    let mut objetos = Vec::new();
+    let mut objetos: Vec<Objeto> = Vec::new();
+    let mut mapa_nodo_objeto: Vec<usize> = Vec::new();
     for (i, n) in nodos.iter().enumerate() {
-        if n.get("matrix").is_some() {
-            return Err(err(format!(
-                "glTF nodo {i} con matriz en vez de TRS: se abstiene en vez de descomponer en silencio"
-            )));
-        }
+        mapa_nodo_objeto.push(objetos.len());
         if n.get("skin").is_some()
             || n["mesh"].is_number()
                 && doc["meshes"][n["mesh"].as_u64().unwrap_or(0) as usize]["primitives"][0]
@@ -1457,89 +1819,277 @@ pub fn importar_gltf(texto: &str, fps: f64) -> Result<(Vec<Objeto>, Inventario)>
                 ])
             })
             .unwrap_or([0.0; 3]);
+        // Matriz de nodo (column-major glTF): descomposición TRS
+        // exacta si no hay cizalla; con cizalla se abstiene
+        // nombrado en vez de aproximar en silencio.
+        let transform_nodo = if let Some(m) = n["matrix"].as_array() {
+            if m.len() != 16 {
+                return Err(err(format!("glTF nodo {i}: matriz sin 16 valores")));
+            }
+            let v: Vec<f64> = m.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
+            let col = |c: usize| [v[c * 4], v[c * 4 + 1], v[c * 4 + 2]];
+            let mut escala = [0.0f64; 3];
+            let mut ejes = [[0.0f64; 3]; 3];
+            for c in 0..3 {
+                escala[c] = (col(c)[0].powi(2) + col(c)[1].powi(2) + col(c)[2].powi(2)).sqrt();
+                if escala[c] < 1e-12 {
+                    return Err(err(format!(
+                        "glTF nodo {i}: matriz con escala cero, abstención declarada"
+                    )));
+                }
+                ejes[c] = col(c).map(|x| x / escala[c]);
+            }
+            let punto = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            if punto(ejes[0], ejes[1]).abs() > 1e-6
+                || punto(ejes[0], ejes[2]).abs() > 1e-6
+                || punto(ejes[1], ejes[2]).abs() > 1e-6
+            {
+                return Err(err(format!(
+                    "glTF nodo {i}: matriz con cizalla sin equivalente TRS exacto, abstención declarada"
+                )));
+            }
+            // Determinante negativo: espejo en el eje X.
+            let cruz = [
+                ejes[1][1] * ejes[2][2] - ejes[1][2] * ejes[2][1],
+                ejes[1][2] * ejes[2][0] - ejes[1][0] * ejes[2][2],
+                ejes[1][0] * ejes[2][1] - ejes[1][1] * ejes[2][0],
+            ];
+            if punto(ejes[0], cruz) < 0.0 {
+                escala[0] = -escala[0];
+                ejes[0] = ejes[0].map(|x| -x);
+            }
+            // R (filas) desde ejes columna → cuaternión → Euler.
+            let r = [
+                [ejes[0][0], ejes[1][0], ejes[2][0]],
+                [ejes[0][1], ejes[1][1], ejes[2][1]],
+                [ejes[0][2], ejes[1][2], ejes[2][2]],
+            ];
+            let traza = r[0][0] + r[1][1] + r[2][2];
+            let q = if traza > 0.0 {
+                let s_ = (traza + 1.0).sqrt() * 2.0;
+                [
+                    (r[2][1] - r[1][2]) / s_,
+                    (r[0][2] - r[2][0]) / s_,
+                    (r[1][0] - r[0][1]) / s_,
+                    s_ / 4.0,
+                ]
+            } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
+                let s_ = (1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt() * 2.0;
+                [
+                    s_ / 4.0,
+                    (r[0][1] + r[1][0]) / s_,
+                    (r[0][2] + r[2][0]) / s_,
+                    (r[2][1] - r[1][2]) / s_,
+                ]
+            } else if r[1][1] > r[2][2] {
+                let s_ = (1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt() * 2.0;
+                [
+                    (r[0][1] + r[1][0]) / s_,
+                    s_ / 4.0,
+                    (r[1][2] + r[2][1]) / s_,
+                    (r[0][2] - r[2][0]) / s_,
+                ]
+            } else {
+                let s_ = (1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt() * 2.0;
+                [
+                    (r[0][2] + r[2][0]) / s_,
+                    (r[1][2] + r[2][1]) / s_,
+                    s_ / 4.0,
+                    (r[1][0] - r[0][1]) / s_,
+                ]
+            };
+            inv.transforma.push(format!(
+                "nodo {i}: matriz descompuesta en TRS exacto (sin cizalla)"
+            ));
+            Transform {
+                pos: [v[12], v[13], v[14]],
+                rot_deg: cuat_a_euler(q),
+                scale: escala,
+            }
+        } else {
+            Transform {
+                pos: v3("translation", [0.0; 3]),
+                rot_deg: rot,
+                scale: v3("scale", [1.0; 3]),
+            }
+        };
         let mut objeto = Objeto {
             id: id_de(i, n),
             nombre: n["name"].as_str().unwrap_or("").into(),
             padre: padre_de.get(&i).map(|p| id_de(*p, &nodos[*p])),
             geometria: None,
             material: Material::default(),
-            transform: Transform {
-                pos: v3("translation", [0.0; 3]),
-                rot_deg: rot,
-                scale: v3("scale", [1.0; 3]),
-            },
+            transform: transform_nodo,
             claves: vec![],
             visible: true,
             proyecta_sombra: true,
             recibe_sombra: true,
         };
+        let mut extras: Vec<Objeto> = Vec::new();
         if let Some(mesh) = n["mesh"].as_u64() {
-            let prim = &doc["meshes"][mesh as usize]["primitives"][0];
-            if doc["meshes"][mesh as usize]["primitives"]
-                .as_array()
-                .is_some_and(|p| p.len() > 1)
-            {
+          let primitivas = doc["meshes"][mesh as usize]["primitives"]
+              .as_array()
+              .cloned()
+              .unwrap_or_default();
+          if primitivas.len() > 1 {
+              inv.transforma.push(format!(
+                  "nodo {i}: malla con {} primitivas; cada una entra como objeto hijo con su material",
+                  primitivas.len()
+              ));
+          }
+          for (pi, prim) in primitivas.iter().enumerate() {
+            let destino: &mut Objeto = if pi == 0 {
+                &mut objeto
+            } else {
+                extras.push(Objeto {
+                    id: format!("{}:p{pi}", objeto.id),
+                    nombre: objeto.nombre.clone(),
+                    padre: Some(objeto.id.clone()),
+                    geometria: None,
+                    material: Material::default(),
+                    transform: Transform::default(),
+                    claves: vec![],
+                    visible: true,
+                    proyecta_sombra: true,
+                    recibe_sombra: true,
+                });
+                extras.last_mut().unwrap()
+            };
+            if prim.get("targets").is_some() {
                 inv.abstiene.push(format!(
-                    "nodo {i}: malla con varias primitivas; entra la primera, declarado"
+                    "nodo {i} primitiva {pi}: morph targets no entran; la malla base sí, declarada"
                 ));
             }
+            for atributo in prim["attributes"].as_object().map(|o| o.keys().collect::<Vec<_>>()).unwrap_or_default() {
+                if !matches!(atributo.as_str(), "POSITION" | "NORMAL" | "TEXCOORD_0" | "TANGENT") {
+                    inv.abstiene.push(format!(
+                        "nodo {i} primitiva {pi}: atributo {atributo} sin equivalente, declarado"
+                    ));
+                }
+            }
             let pos = leer(prim["attributes"]["POSITION"].as_u64().unwrap_or(0) as usize)?;
-            let nor = leer(prim["attributes"]["NORMAL"].as_u64().unwrap_or(0) as usize)
+            let nor = prim["attributes"]["NORMAL"]
+                .as_u64()
+                .map(|a| leer(a as usize))
+                .transpose()?
                 .unwrap_or_default();
             let uvv = prim["attributes"]["TEXCOORD_0"]
                 .as_u64()
                 .map(|a| leer(a as usize))
                 .transpose()?
                 .unwrap_or_default();
-            let idx = leer(prim["indices"].as_u64().unwrap_or(0) as usize)?;
             let posiciones: Vec<[f64; 3]> =
                 pos.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
-            let normales: Vec<[f64; 3]> = if nor.len() == pos.len() {
+            // Índices: sin accessor, secuenciales (glTF); mode
+            // strip/fan se convierte a triángulos exacto.
+            let secuencia: Vec<u32> = match prim["indices"].as_u64() {
+                Some(a) => leer(a as usize)?.iter().map(|v| *v as u32).collect(),
+                None => (0..posiciones.len() as u32).collect(),
+            };
+            let mode = prim["mode"].as_u64().unwrap_or(4);
+            let indices: Vec<[u32; 3]> = match mode {
+                4 => secuencia
+                    .chunks_exact(3)
+                    .map(|c| [c[0], c[1], c[2]])
+                    .collect(),
+                5 => secuencia
+                    .windows(3)
+                    .enumerate()
+                    .map(|(k, c)| {
+                        if k % 2 == 0 {
+                            [c[0], c[1], c[2]]
+                        } else {
+                            [c[1], c[0], c[2]]
+                        }
+                    })
+                    .collect(),
+                6 => (1..secuencia.len().saturating_sub(1))
+                    .map(|k| [secuencia[0], secuencia[k], secuencia[k + 1]])
+                    .collect(),
+                otro => {
+                    inv.abstiene.push(format!(
+                        "nodo {i} primitiva {pi}: mode {otro} (puntos/líneas) sin equivalente de malla, declarado"
+                    ));
+                    Vec::new()
+                }
+            };
+            let normales: Vec<[f64; 3]> = if nor.len() == pos.len() && !nor.is_empty() {
                 nor.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
             } else {
-                vec![[0.0, 1.0, 0.0]; posiciones.len()]
+                // Sin NORMAL: normales suaves por área, declaradas.
+                let mut acum = vec![[0.0f64; 3]; posiciones.len()];
+                for tri in &indices {
+                    let (a, b, c) = (
+                        posiciones[tri[0] as usize],
+                        posiciones[tri[1] as usize],
+                        posiciones[tri[2] as usize],
+                    );
+                    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let nrm = [
+                        u[1] * v[2] - u[2] * v[1],
+                        u[2] * v[0] - u[0] * v[2],
+                        u[0] * v[1] - u[1] * v[0],
+                    ];
+                    for &idx in tri {
+                        for k in 0..3 {
+                            acum[idx as usize][k] += nrm[k];
+                        }
+                    }
+                }
+                inv.transforma.push(format!(
+                    "nodo {i} primitiva {pi}: sin NORMAL; normales suaves calculadas por área, declarado"
+                ));
+                acum.iter()
+                    .map(|nrm| {
+                        let len = (nrm[0].powi(2) + nrm[1].powi(2) + nrm[2].powi(2)).sqrt();
+                        if len > 1e-12 {
+                            [nrm[0] / len, nrm[1] / len, nrm[2] / len]
+                        } else {
+                            [0.0, 1.0, 0.0]
+                        }
+                    })
+                    .collect()
             };
             let uv: Vec<[f64; 2]> = uvv.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
-            let indices: Vec<[u32; 3]> = idx
-                .chunks_exact(3)
-                .map(|c| [c[0] as u32, c[1] as u32, c[2] as u32])
-                .collect();
             inv.conserva.push(format!(
                 "nodo «{}»: {} triángulos con posiciones/normales/UV",
-                objeto.id,
+                destino.id,
                 indices.len()
             ));
             let sin_uv = uv.is_empty();
-            objeto.geometria = Some(Geometria::Malla {
-                posiciones,
-                normales,
-                uv,
-                indices,
-            });
+            if !indices.is_empty() {
+                destino.geometria = Some(Geometria::Malla {
+                    posiciones,
+                    normales,
+                    uv,
+                    indices,
+                });
+            }
             if let Some(mat) = prim["material"].as_u64() {
                 let m = &doc["materials"][mat as usize];
                 let pbr = &m["pbrMetallicRoughness"];
                 if let Some(f) = pbr["baseColorFactor"].as_array() {
-                    objeto.material.base = [
+                    destino.material.base = [
                         srgb_a_lineal(f[0].as_f64().unwrap_or(1.0) as f32),
                         srgb_a_lineal(f[1].as_f64().unwrap_or(1.0) as f32),
                         srgb_a_lineal(f[2].as_f64().unwrap_or(1.0) as f32),
                     ];
-                    objeto.material.opacidad = f[3].as_f64().unwrap_or(1.0) as f32;
+                    destino.material.opacidad = f[3].as_f64().unwrap_or(1.0) as f32;
                 }
-                objeto.material.metalness = pbr["metallicFactor"].as_f64().unwrap_or(0.0) as f32;
-                objeto.material.roughness = pbr["roughnessFactor"].as_f64().unwrap_or(0.5) as f32;
+                destino.material.metalness = pbr["metallicFactor"].as_f64().unwrap_or(0.0) as f32;
+                destino.material.roughness = pbr["roughnessFactor"].as_f64().unwrap_or(0.5) as f32;
                 if let Some(e) = m["emissiveFactor"].as_array() {
-                    objeto.material.emisivo = [
+                    destino.material.emisivo = [
                         e[0].as_f64().unwrap_or(0.0) as f32,
                         e[1].as_f64().unwrap_or(0.0) as f32,
                         e[2].as_f64().unwrap_or(0.0) as f32,
                     ];
                 }
-                objeto.material.doble_cara = m["doubleSided"].as_bool().unwrap_or(false);
+                destino.material.doble_cara = m["doubleSided"].as_bool().unwrap_or(false);
                 inv.conserva.push(format!(
                     "material de «{}»: PBR metálico-rugoso exacto",
-                    objeto.id
+                    destino.id
                 ));
                 // Textura de color base y demás ranuras: la primera
                 // entra; el resto se abstiene nombrado.
@@ -1547,17 +2097,17 @@ pub fn importar_gltf(texto: &str, fps: f64) -> Result<(Vec<Objeto>, Inventario)>
                     if sin_uv {
                         inv.abstiene.push(format!(
                             "textura de «{}»: la malla no trae TEXCOORD_0 y no se muestrea en silencio, declarado",
-                            objeto.id
+                            destino.id
                         ));
                     } else if let Some((textura, imagen)) = importar_textura_gltf(
                         &doc,
                         &buffer,
                         &pbr["baseColorTexture"],
-                        &objeto.id.clone(),
+                        &destino.id.clone(),
                         "textura",
                         &mut inv,
                     )? {
-                        objeto.material.textura = Some(textura);
+                        destino.material.textura = Some(textura);
                         imagenes_usadas.insert(imagen);
                     }
                 }
@@ -1570,27 +2120,27 @@ pub fn importar_gltf(texto: &str, fps: f64) -> Result<(Vec<Objeto>, Inventario)>
                     if sin_uv {
                         inv.abstiene.push(format!(
                             "relieve de «{}»: la malla no trae TEXCOORD_0 y no se muestrea en silencio, declarado",
-                            objeto.id
+                            destino.id
                         ));
                     } else if !fuerza.is_finite() || !(0.0..=8.0).contains(&fuerza) {
                         inv.abstiene.push(format!(
                             "relieve de «{}»: fuerza (scale) {fuerza} fuera de cotas 0..=8, declarado; el resto del material sí entra",
-                            objeto.id
+                            destino.id
                         ));
                     } else if let Some((textura, imagen)) = importar_textura_gltf(
                         &doc,
                         &buffer,
                         &m["normalTexture"],
-                        &objeto.id.clone(),
+                        &destino.id.clone(),
                         "relieve",
                         &mut inv,
                     )? {
-                        objeto.material.textura_normal = Some(textura);
-                        objeto.material.fuerza_normal = fuerza as f32;
+                        destino.material.textura_normal = Some(textura);
+                        destino.material.fuerza_normal = fuerza as f32;
                         imagenes_usadas.insert(imagen);
                         inv.conserva.push(format!(
                             "relieve de «{}»: fuerza {fuerza} exacta (normalTexture)",
-                            objeto.id
+                            destino.id
                         ));
                     }
                 }
@@ -1602,25 +2152,27 @@ pub fn importar_gltf(texto: &str, fps: f64) -> Result<(Vec<Objeto>, Inventario)>
                     if donde[ranura].is_object() {
                         inv.abstiene.push(format!(
                             "material de «{}»: {ranura} no entra todavía (color base y relieve sí), declarado",
-                            objeto.id
+                            destino.id
                         ));
                     }
                 }
                 match m["alphaMode"].as_str() {
                     Some("MASK") => inv.abstiene.push(format!(
                         "material de «{}»: alphaMode MASK (corte por alfa {}) entra como mezcla, declarado",
-                        objeto.id,
+                        destino.id,
                         m["alphaCutoff"].as_f64().unwrap_or(0.5)
                     )),
                     Some("BLEND") | Some("OPAQUE") | None => {}
                     Some(otro) => inv.abstiene.push(format!(
                         "material de «{}»: alphaMode {otro} desconocido, declarado",
-                        objeto.id
+                        destino.id
                     )),
                 }
             }
         }
+        }
         objetos.push(objeto);
+        objetos.extend(extras);
     }
     if let Some(imagenes) = doc["images"].as_array() {
         for (i, imagen) in imagenes.iter().enumerate() {
@@ -1670,9 +2222,9 @@ pub fn importar_gltf(texto: &str, fps: f64) -> Result<(Vec<Objeto>, Inventario)>
                     }
                     let mut clave = scene3d::ClaveObjeto {
                         frame: frame as u64,
-                        pos: objetos[nodo].transform.pos,
-                        rot_deg: objetos[nodo].transform.rot_deg,
-                        scale: objetos[nodo].transform.scale,
+                        pos: objetos[mapa_nodo_objeto[nodo]].transform.pos,
+                        rot_deg: objetos[mapa_nodo_objeto[nodo]].transform.rot_deg,
+                        scale: objetos[mapa_nodo_objeto[nodo]].transform.scale,
                         bezier: [0.0, 0.0, 1.0, 1.0],
                         modo: if *hold {
                             scene3d::Interpolacion::Hold
@@ -1708,10 +2260,10 @@ pub fn importar_gltf(texto: &str, fps: f64) -> Result<(Vec<Objeto>, Inventario)>
                 }
                 inv.conserva.push(format!(
                     "animación de «{}»: {} claves TRS",
-                    objetos[nodo].id,
+                    objetos[mapa_nodo_objeto[nodo]].id,
                     claves.len()
                 ));
-                objetos[nodo].claves = claves;
+                objetos[mapa_nodo_objeto[nodo]].claves = claves;
             }
         }
     }
@@ -1752,37 +2304,224 @@ pub struct DocumentoAe {
 /// subconjunto exacto; el resto se abstiene nombrando la expresión.
 pub fn mapear_expresion_ae(expr: &str) -> std::result::Result<String, String> {
     let e = expr.trim().trim_end_matches(';').trim();
-    // wiggle(freq, amp) de AE → wiggle(freq, amp, semilla) del panel.
-    if let Some(inner) = e.strip_prefix("wiggle(").and_then(|s| s.strip_suffix(')')) {
-        let args: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if args.len() == 2
-            && args
-                .iter()
-                .all(|a| a.parse::<f64>().is_ok_and(|v| v.is_finite()))
-        {
-            return Ok(format!("0.5 + wiggle({}, {}, 7)", args[0], args[1]));
-        }
+    if e.contains("value")
+        || e.contains("thisComp.layer")
+        || e.contains("thisLayer")
+        || e.contains("random")
+        || e.contains("loopIn")
+        || e.contains("loopOut")
+        || e.contains("seedRandom")
+        || e.contains("posterizeTime")
+    {
         return Err(format!(
-            "expresión AE «{expr}»: wiggle solo mapea con freq/amp numéricos"
+            "expresión AE «{expr}»: referencias entre capas/value/aleatorio/loop sin mapeo exacto (solo el pick-whip de opacidad thisComp.layer(\"Nombre\").transform.opacity entra como enlace), declarado"
         ));
     }
-    // time de AE (segundos) → t del panel; value no tiene equivalente.
-    if e == "time" {
-        return Ok("t".into());
-    }
-    if e.contains("value") || e.contains("thisComp") || e.contains("thisLayer") {
-        return Err(format!(
-            "expresión AE «{expr}»: referencias entre capas/value sin mapeo exacto (solo el pick-whip de opacidad thisComp.layer(\"Nombre\").transform.opacity entra como enlace), declarado"
-        ));
-    }
-    // Aritmética con time/frame/pi: mismo lenguaje seguro.
-    let candidata = e.replace("time", "t");
+    let candidata = transformar_ae(e).ok_or_else(|| {
+        format!("expresión AE «{expr}» sin mapeo exacto al lenguaje seguro del panel, declarada")
+    })?;
     match panel::compilar_expresion(&candidata) {
         Ok(_) => Ok(candidata),
         Err(_) => Err(format!(
             "expresión AE «{expr}» sin mapeo exacto al lenguaje seguro del panel, declarada"
         )),
     }
+}
+
+/// Argumentos de una llamada AE separados por comas de nivel
+/// superior; None si los paréntesis no cierran.
+fn argumentos_ae(inner: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut nivel = 0i32;
+    let mut actual = String::new();
+    for c in inner.chars() {
+        match c {
+            '(' => {
+                nivel += 1;
+                actual.push(c);
+            }
+            ')' => {
+                nivel -= 1;
+                if nivel < 0 {
+                    return None;
+                }
+                actual.push(c);
+            }
+            ',' if nivel == 0 => {
+                args.push(actual.trim().to_string());
+                actual = String::new();
+            }
+            _ => actual.push(c),
+        }
+    }
+    if nivel != 0 {
+        return None;
+    }
+    if !actual.trim().is_empty() || !args.is_empty() {
+        args.push(actual.trim().to_string());
+    }
+    Some(args)
+}
+
+/// Transformación sintáctica AE → panel solo donde es exacta:
+/// time→t, Math.*→función del panel, Math.PI→pi,
+/// linear/ease de 5 argumentos → lerp+clamp/smoothstep,
+/// degreesToRadians/radiansToDegrees, timeToFrames/framesToTime
+/// (el panel vive a 30 fps: t = frame/30),
+/// thisComp.frameDuration→1/30, thisComp.duration→dur/30 y
+/// wiggle(freq, amp) → 0.5 + wiggle(freq, amp, 7) declarado.
+fn transformar_ae(e: &str) -> Option<String> {
+    let e = e.trim();
+    // Llamada completa nombre(args) con paréntesis equilibrados.
+    let llamada = |nombre: &str| -> Option<Vec<String>> {
+        let inner = e.strip_prefix(nombre)?.strip_prefix('(')?.strip_suffix(')')?;
+        // El cierre debe ser el de la llamada, no uno interior.
+        let mut nivel = 0i32;
+        for (i, c) in inner.char_indices() {
+            match c {
+                '(' => nivel += 1,
+                ')' => {
+                    nivel -= 1;
+                    if nivel < 0 || (nivel == 0 && i + 1 < inner.len()) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        argumentos_ae(inner)
+    };
+    let args_transformados = |args: &[String]| -> Option<Vec<String>> {
+        args.iter().map(|a| transformar_ae(a)).collect()
+    };
+    if let Some(args) = llamada("wiggle") {
+        if args.len() == 2 {
+            let a = args_transformados(&args)?;
+            return Some(format!("0.5 + wiggle({}, {}, 7)", a[0], a[1]));
+        }
+        return None;
+    }
+    if let Some(args) = llamada("linear") {
+        if args.len() == 5 {
+            let a = args_transformados(&args)?;
+            return Some(format!(
+                "lerp({}, {}, clamp(({} - ({})) / (({}) - ({})), 0, 1))",
+                a[3], a[4], a[0], a[1], a[2], a[1]
+            ));
+        }
+        return None;
+    }
+    if let Some(args) = llamada("ease") {
+        if args.len() == 5 {
+            // ease AE = Hermite cúbica con tangentes cero =
+            // smoothstep del panel, solo con tMin < tMax.
+            if let (Ok(min), Ok(max)) = (args[1].parse::<f64>(), args[2].parse::<f64>()) {
+                if min >= max {
+                    return None;
+                }
+            }
+            let a = args_transformados(&args)?;
+            return Some(format!(
+                "lerp({}, {}, smoothstep({}, {}, {}))",
+                a[3], a[4], a[1], a[2], a[0]
+            ));
+        }
+        return None;
+    }
+    if let Some(args) = llamada("degreesToRadians") {
+        if args.len() == 1 {
+            let a = args_transformados(&args)?;
+            return Some(format!("(({} * pi) / 180)", a[0]));
+        }
+        return None;
+    }
+    if let Some(args) = llamada("radiansToDegrees") {
+        if args.len() == 1 {
+            let a = args_transformados(&args)?;
+            return Some(format!("(({} * 180) / pi)", a[0]));
+        }
+        return None;
+    }
+    if let Some(args) = llamada("timeToFrames") {
+        return match args.len() {
+            0 => Some("frame".into()),
+            1 if args[0] == "time" => Some("frame".into()),
+            1 => Some(format!("({} * 30)", transformar_ae(&args[0])?)),
+            _ => None,
+        };
+    }
+    if let Some(args) = llamada("framesToTime") {
+        return match args.len() {
+            1 => Some(format!("({} / 30)", transformar_ae(&args[0])?)),
+            _ => None,
+        };
+    }
+    // Resto: sustituciones por token, sin tocar identificadores
+    // que contengan el nombre (p. ej. `timeout` no es `time`).
+    let mut out = String::new();
+    let bytes = e.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let ini = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
+                i += 1;
+            }
+            let token = &e[ini..i];
+            // Llamadas AE especiales también dentro de una
+            // expresión mayor: se reescribe la llamada completa.
+            if matches!(
+                token,
+                "wiggle"
+                    | "linear"
+                    | "ease"
+                    | "degreesToRadians"
+                    | "radiansToDegrees"
+                    | "timeToFrames"
+                    | "framesToTime"
+            ) && bytes.get(i) == Some(&b'(')
+            {
+                let mut nivel = 0i32;
+                let mut j = i;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'(' => nivel += 1,
+                        b')' => {
+                            nivel -= 1;
+                            if nivel == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                out.push_str(&transformar_ae(&e[ini..=j])?);
+                i = j + 1;
+                continue;
+            }
+            out.push_str(match token {
+                "time" => "t",
+                "Math.PI" => "pi",
+                "Math.sin" => "sin",
+                "Math.cos" => "cos",
+                "Math.abs" => "abs",
+                "Math.sqrt" => "sqrt",
+                "Math.min" => "min",
+                "Math.max" => "max",
+                "thisComp.frameDuration" => "(1 / 30)",
+                "thisComp.duration" => "(dur / 30)",
+                otro => otro,
+            });
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    Some(out)
 }
 
 

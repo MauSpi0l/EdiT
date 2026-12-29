@@ -1,6 +1,8 @@
 //! PNG propio compartido: decoder con inflate completo
 //! (stored/fijo/dinámico, cinco filtros, 8/16-bit, paleta y
-//! tRNS) para motor, QC de entrega e interop. Adam7 se abstiene
+//! tRNS) y encoder con filtros por fila + DEFLATE LZ77/Huffman
+//! fijo propio (stored solo si comprimir no gana, declarado por
+//! tamaño) para motor, QC de entrega e interop. Adam7 se abstiene
 //! nombrado. Instrumentación: CRC por chunk y adler32 verificados;
 //! notas de transformación declaradas (16→8, ICC ignorado).
 
@@ -512,11 +514,274 @@ mod tests {
     fn firma_invalida_se_abstiene() {
         assert!(png_decodificar_rgba(b"no png").is_err());
     }
+
+    #[test]
+    fn encoder_comprime_y_roundtrip_exacto() {
+        // Degradado fotográfico 320x180: filtros + LZ77 ganan de
+        // largo al stored y el decoder propio devuelve el píxel exacto.
+        let (w, h) = (320u32, 180u32);
+        let mut rgb = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                rgb.extend_from_slice(&[
+                    (x * 255 / w) as u8,
+                    (y * 255 / h) as u8,
+                    ((x + y) * 255 / (w + h)) as u8,
+                ]);
+            }
+        }
+        let png = codificar(w, h, &rgb, 3).unwrap();
+        let stored = rgb.len() + h as usize;
+        println!(
+            "PNG 320x180 degradado: {} bytes frente a ~{} stored ({:.1}%)",
+            png.len(),
+            stored,
+            png.len() as f64 * 100.0 / stored as f64
+        );
+        assert!(png.len() < stored / 4, "{} bytes", png.len());
+        let leido = png_decodificar_rgba(&png).unwrap();
+        assert_eq!((leido.ancho, leido.alto), (w, h));
+        for (px, esperado) in leido.rgba.chunks_exact(4).zip(rgb.chunks_exact(3)) {
+            assert_eq!(&px[..3], esperado);
+            assert_eq!(px[3], 255);
+        }
+        // Ruido incompresible: no crece sobre el stored declarado.
+        let mut ruido = Vec::new();
+        let mut estado = 0x1234_5678u32;
+        for _ in 0..64 * 64 * 4 {
+            estado = estado.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ruido.push((estado >> 24) as u8);
+        }
+        let png_ruido = codificar(64, 64, &ruido, 4).unwrap();
+        assert!(png_ruido.len() <= ruido.len() + 64 + 128, "{}", png_ruido.len());
+        let leido = png_decodificar_rgba(&png_ruido).unwrap();
+        assert_eq!(leido.rgba, ruido);
+        // Determinista: mismos píxeles, mismos bytes.
+        assert_eq!(codificar(w, h, &rgb, 3).unwrap(), png);
+    }
 }
 
-/// Encoder PNG único (RGB24 o RGBA8, zlib stored: píxeles
-/// exactos, determinista). Lo usan entrega e interop; antes
-/// había dos copias del mismo stored.
+
+// ---------------------------------------------------------------- DEFLATE propio
+
+struct EscritorBits {
+    out: Vec<u8>,
+    acc: u32,
+    nbits: u32,
+}
+impl EscritorBits {
+    fn bits(&mut self, valor: u32, n: u32) {
+        self.acc |= valor << self.nbits;
+        self.nbits += n;
+        while self.nbits >= 8 {
+            self.out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.nbits -= 8;
+        }
+    }
+    /// Código Huffman: se escribe bit a bit desde el más significativo.
+    fn huffman(&mut self, codigo: u32, n: u32) {
+        self.bits(codigo.reverse_bits() >> (32 - n), n);
+    }
+    fn literal(&mut self, simbolo: u16) {
+        let (codigo, n) = match simbolo {
+            0..=143 => (0x30 + u32::from(simbolo), 8),
+            144..=255 => (0x190 + u32::from(simbolo - 144), 9),
+            256..=279 => (u32::from(simbolo - 256), 7),
+            _ => (0xC0 + u32::from(simbolo - 280), 8),
+        };
+        self.huffman(codigo, n);
+    }
+    fn cerrar(mut self) -> Vec<u8> {
+        if self.nbits > 0 {
+            self.out.push(self.acc as u8);
+        }
+        self.out
+    }
+}
+
+/// DEFLATE (RFC 1951) en un bloque Huffman fijo: LZ77 con hash de
+/// 3 bytes y cadenas acotadas (64 candidatos, ventana 32 KiB,
+/// match ≤258), determinista. Simétrico al inflate propio.
+fn deflate_fijo(datos: &[u8]) -> Vec<u8> {
+    let mut w = EscritorBits {
+        out: Vec::with_capacity(datos.len() / 2 + 16),
+        acc: 0,
+        nbits: 0,
+    };
+    w.bits(1, 1); // BFINAL
+    w.bits(1, 2); // BTYPE=01 fijo
+    const HASH_BITS: u32 = 15;
+    let hash = |i: usize| -> usize {
+        let v = u32::from(datos[i]) << 16 | u32::from(datos[i + 1]) << 8 | u32::from(datos[i + 2]);
+        ((v.wrapping_mul(0x9E37_79B1)) >> (32 - HASH_BITS)) as usize
+    };
+    let mut cabeza = vec![-1i64; 1 << HASH_BITS];
+    let mut previo = vec![-1i64; datos.len()];
+    let insertar = |cabeza: &mut [i64], previo: &mut [i64], i: usize| {
+        if i + 2 < datos.len() {
+            let h = hash(i);
+            previo[i] = cabeza[h];
+            cabeza[h] = i as i64;
+        }
+    };
+    let mut i = 0usize;
+    while i < datos.len() {
+        let mut mejor_long = 0usize;
+        let mut mejor_dist = 0usize;
+        if i + 2 < datos.len() {
+            let mut candidato = cabeza[hash(i)];
+            let mut intentos = 0;
+            while candidato >= 0 && intentos < 64 {
+                let c = candidato as usize;
+                if i - c > 32_768 {
+                    break;
+                }
+                let maximo = (datos.len() - i).min(258);
+                let mut long = 0usize;
+                while long < maximo && datos[c + long] == datos[i + long] {
+                    long += 1;
+                }
+                if long >= 3 && long > mejor_long {
+                    mejor_long = long;
+                    mejor_dist = i - c;
+                    if long >= 128 {
+                        break;
+                    }
+                }
+                candidato = previo[c];
+                intentos += 1;
+            }
+        }
+        if mejor_long >= 3 {
+            let simbolo = LONG_BASE
+                .iter()
+                .rposition(|&base| base <= mejor_long)
+                .unwrap();
+            w.literal(257 + simbolo as u16);
+            if LONG_EXTRA[simbolo] > 0 {
+                w.bits(
+                    (mejor_long - LONG_BASE[simbolo]) as u32,
+                    LONG_EXTRA[simbolo],
+                );
+            }
+            let ds = DIST_BASE
+                .iter()
+                .rposition(|&base| base <= mejor_dist)
+                .unwrap();
+            w.huffman(ds as u32, 5);
+            if DIST_EXTRA[ds] > 0 {
+                w.bits(
+                    (mejor_dist - DIST_BASE[ds]) as u32,
+                    DIST_EXTRA[ds],
+                );
+            }
+            for j in i..i + mejor_long {
+                insertar(&mut cabeza, &mut previo, j);
+            }
+            i += mejor_long;
+        } else {
+            w.literal(u16::from(datos[i]));
+            insertar(&mut cabeza, &mut previo, i);
+            i += 1;
+        }
+    }
+    w.literal(256);
+    w.cerrar()
+}
+
+/// Filas PNG con el filtro (0..=4) de menor suma de residuos con
+/// signo por fila: determinista, empate al filtro menor.
+fn filtrar(pixeles: &[u8], fila: usize, alto: usize, bpp: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity((fila + 1) * alto);
+    for y in 0..alto {
+        let actual = &pixeles[y * fila..(y + 1) * fila];
+        let previa: &[u8] = if y == 0 {
+            &[]
+        } else {
+            &pixeles[(y - 1) * fila..y * fila]
+        };
+        let mut mejor: Option<(u64, u8, Vec<u8>)> = None;
+        for filtro in 0..=4u8 {
+            let mut datos = Vec::with_capacity(fila);
+            let mut coste = 0u64;
+            for x in 0..fila {
+                let a = if x >= bpp { actual[x - bpp] } else { 0 };
+                let b = previa.get(x).copied().unwrap_or(0);
+                let c = if x >= bpp {
+                    previa.get(x - bpp).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let prediccion = match filtro {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                    _ => {
+                        let p = i32::from(a) + i32::from(b) - i32::from(c);
+                        let (pa, pb, pc) = (
+                            (p - i32::from(a)).abs(),
+                            (p - i32::from(b)).abs(),
+                            (p - i32::from(c)).abs(),
+                        );
+                        if pa <= pb && pa <= pc {
+                            a
+                        } else if pb <= pc {
+                            b
+                        } else {
+                            c
+                        }
+                    }
+                };
+                let residuo = actual[x].wrapping_sub(prediccion);
+                coste += u64::from((residuo as i8).unsigned_abs());
+                datos.push(residuo);
+            }
+            if mejor.as_ref().is_none_or(|(c, _, _)| coste < *c) {
+                mejor = Some((coste, filtro, datos));
+            }
+        }
+        let (_, filtro, datos) = mejor.unwrap();
+        out.push(filtro);
+        out.extend_from_slice(&datos);
+    }
+    out
+}
+
+/// zlib del PNG: DEFLATE fijo si gana, stored si no (ruido
+/// incompresible no crece más que la cabecera stored).
+fn zlib_png(crudo: &[u8]) -> Vec<u8> {
+    let comprimido = deflate_fijo(crudo);
+    let mut stored = Vec::with_capacity(crudo.len() + crudo.len() / 65_535 * 5 + 11);
+    stored.extend_from_slice(&[0x78, 0x01]);
+    let mut resto = crudo;
+    loop {
+        let n = resto.len().min(65_535);
+        stored.push(u8::from(n == resto.len()));
+        stored.extend_from_slice(&(n as u16).to_le_bytes());
+        stored.extend_from_slice(&(!(n as u16)).to_le_bytes());
+        stored.extend_from_slice(&resto[..n]);
+        resto = &resto[n..];
+        if resto.is_empty() {
+            break;
+        }
+    }
+    stored.extend_from_slice(&adler32(crudo).to_be_bytes());
+    if comprimido.len() + 6 < stored.len() {
+        let mut zlib = Vec::with_capacity(comprimido.len() + 6);
+        zlib.extend_from_slice(&[0x78, 0x9C]);
+        zlib.extend_from_slice(&comprimido);
+        zlib.extend_from_slice(&adler32(crudo).to_be_bytes());
+        zlib
+    } else {
+        stored
+    }
+}
+
+/// Encoder PNG único (RGB24 o RGBA8, filtros por fila + DEFLATE
+/// propio: píxeles exactos, determinista). Lo usan entrega e
+/// interop; antes había dos copias del mismo stored.
 pub fn codificar(ancho: u32, alto: u32, pixeles: &[u8], canales: usize) -> Result<Vec<u8>> {
     if ancho == 0
         || alto == 0
@@ -544,26 +809,8 @@ pub fn codificar(ancho: u32, alto: u32, pixeles: &[u8], canales: usize) -> Resul
     ihdr.extend_from_slice(&[8, if canales == 4 { 6 } else { 2 }, 0, 0, 0]);
     chunk(&mut out, b"IHDR", &ihdr);
     let fila = ancho as usize * canales;
-    let mut crudo = Vec::with_capacity((fila + 1) * alto as usize);
-    for y in 0..alto as usize {
-        crudo.push(0);
-        crudo.extend_from_slice(&pixeles[y * fila..(y + 1) * fila]);
-    }
-    let mut zlib = vec![0x78, 0x01];
-    let mut resto = &crudo[..];
-    loop {
-        let n = resto.len().min(65_535);
-        zlib.push(u8::from(n == resto.len()));
-        zlib.extend_from_slice(&(n as u16).to_le_bytes());
-        zlib.extend_from_slice(&(!(n as u16)).to_le_bytes());
-        zlib.extend_from_slice(&resto[..n]);
-        resto = &resto[n..];
-        if resto.is_empty() {
-            break;
-        }
-    }
-    zlib.extend_from_slice(&adler32(&crudo).to_be_bytes());
-    chunk(&mut out, b"IDAT", &zlib);
+    let crudo = filtrar(pixeles, fila, alto as usize, canales);
+    chunk(&mut out, b"IDAT", &zlib_png(&crudo));
     chunk(&mut out, b"IEND", &[]);
     Ok(out)
 }

@@ -226,7 +226,7 @@ fn e2e_cuentagotas_capa_salida_y_qc() {
     }
 
     // Salida con QC: el balance compone y el archivo se verifica.
-    let opciones = primitivas::opciones_nativas(&view.document, FRAMES, None).unwrap();
+    let opciones = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
     let grade = opciones.grade.clone().expect("balance del cuentagotas");
     for i in 0..3 {
         assert!(
@@ -333,7 +333,7 @@ fn e2e_cuentagotas_abstenciones() {
         cuentagotas::op_cuentagotas("cuenta:parcial", &parcial).unwrap(),
     );
     let view = commands::view(&f.journal()).unwrap();
-    let opciones = primitivas::opciones_nativas(&view.document, FRAMES, None).unwrap();
+    let opciones = primitivas::opciones_nativas_journal(&f.journal(), FRAMES, None).unwrap();
     assert_eq!(opciones.balances_tramo.len(), 1);
     assert_eq!(
         (opciones.balances_tramo[0].inicio, opciones.balances_tramo[0].fin),

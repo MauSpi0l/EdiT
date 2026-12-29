@@ -597,7 +597,16 @@ fn desde_camara(path: &Path) -> Option<InfoReconocida> {
         let codec = nombre_codec_camara(codec_debug);
         let en_tabla = matches!(
             codec_debug.as_str(),
-            "H264" | "Hevc" | "ProRes" | "Mpeg2Video"
+            "H264"
+                | "Hevc"
+                | "ProRes"
+                | "Mpeg2Video"
+                | "Vp8"
+                | "Vp9"
+                | "Av1"
+                | "Dnxhd"
+                | "Mjpeg"
+                | "Ffv1"
         );
         let mut p =
             PistaReconocida::nueva(TipoPista::Video, codec.clone(), estado(&codec, en_tabla));
@@ -617,7 +626,10 @@ fn desde_camara(path: &Path) -> Option<InfoReconocida> {
     if info.tiene_audio {
         let codec_debug = info.codec_audio.clone().unwrap_or_default();
         let codec = nombre_codec_camara(&codec_debug);
-        let en_tabla = codec_debug == "Aac";
+        let en_tabla = matches!(
+            codec_debug.as_str(),
+            "Aac" | "Opus" | "Mp3" | "Mp2" | "Ac3" | "Eac3" | "Alac" | "Vorbis" | "Flac" | "Pcm"
+        );
         out.pistas.push(PistaReconocida::nueva(
             TipoPista::Audio,
             codec.clone(),
@@ -644,6 +656,11 @@ fn nombre_codec_camara(debug: &str) -> String {
         "Ac3" => "Dolby Digital (AC-3)".into(),
         "Eac3" => "Dolby Digital Plus (E-AC-3)".into(),
         "Dts" => "DTS".into(),
+        "Ffv1" => "FFV1".into(),
+        "Dnxhd" => "DNxHD/DNxHR".into(),
+        "Mjpeg" => "Motion JPEG".into(),
+        "Mp2" => "MP2".into(),
+        "Alac" => "ALAC".into(),
         "Pcm" => "PCM".into(),
         "" => "códec sin nombre en la cabecera".into(),
         otro => otro.to_string(),
@@ -879,19 +896,27 @@ fn reconocer_png(b: &[u8]) -> InfoReconocida {
 fn reconocer_wav(path: &Path, cab: &Cabecera) -> InfoReconocida {
     let b = &cab.datos;
     let mut info = InfoReconocida::nueva("audio WAV", "wav", Familia::Audio, Some(Kind::Wav));
-    if let Ok((canales, frames, rate)) = native::wav_info48(path) {
-        info.duracion_segundos = Some(frames as f64 / f64::from(rate.max(1)));
-        let mut p = PistaReconocida::nueva(
-            TipoPista::Audio,
-            "PCM lineal",
-            EstadoPista::DecodificableNativo,
-        );
-        p.canales = Some(canales);
-        p.frecuencia_hz = Some(rate);
-        p.bits = Some(16);
-        if rate != 48_000 {
-            p.detalle = Some("conform propio a 48 kHz declarado".into());
-        }
+    if let Ok(sondeo) = native::wav_sondear(path) {
+        info.duracion_segundos = Some(sondeo.frames as f64 / f64::from(sondeo.rate.max(1)));
+        let codec = if sondeo.flotante {
+            "PCM flotante"
+        } else {
+            "PCM lineal"
+        };
+        let mut p =
+            PistaReconocida::nueva(TipoPista::Audio, codec, EstadoPista::DecodificableNativo);
+        p.canales = Some(sondeo.canales);
+        p.frecuencia_hz = Some(sondeo.rate);
+        p.bits = Some(sondeo.bits);
+        p.detalle = sondeo.conform.map(|c| {
+            if sondeo.flotante {
+                format!("coma flotante; conform declarado: {c}")
+            } else if sondeo.canales > 2 {
+                format!("{} canales; conform declarado: {c}", sondeo.canales)
+            } else {
+                format!("conform declarado: {c}")
+            }
+        });
         info.pistas.push(p);
         return info;
     }
@@ -3497,12 +3522,17 @@ mod tests {
         assert_eq!((p.frecuencia_hz, p.canales), (Some(48_000), Some(2)));
         assert_eq!(info.duracion_segundos, Some(1.0));
 
-        // WAV flotante y multicanal: reconocidos, no genéricos.
+        // WAV flotante y multicanal: decodificables nativos desde
+        // C3/C4, con el conform nombrado en el detalle.
         let info = ok("musica.wav", &wav_formato(3, 2, 48_000, 32));
-        assert!(motivo(pista(&info, "flotante")).contains("coma flotante"));
+        let p = pista(&info, "flotante");
+        assert_eq!(p.estado, EstadoPista::DecodificableNativo);
+        assert!(p.detalle.as_deref().unwrap().contains("coma flotante"));
         assert_eq!(info.duracion_segundos, Some(1.0));
         let info = ok("surround.wav", &wav_formato(1, 6, 48_000, 16));
-        assert!(motivo(pista(&info, "PCM")).contains("6 canales"));
+        let p = pista(&info, "PCM");
+        assert_eq!(p.estado, EstadoPista::DecodificableNativo);
+        assert!(p.detalle.as_deref().unwrap().contains("6 canales"));
     }
 
     #[test]

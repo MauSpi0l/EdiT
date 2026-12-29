@@ -313,14 +313,18 @@ fn capacidad_nativa(op: Operacion, path: &Path) -> std::result::Result<String, S
     if let Ok((canales, frames, rate)) = native::wav_info48(path) {
         return match op {
             Operacion::Probe | Operacion::AudioMono48 | Operacion::AudioEstereo48 => {
-                Ok(if rate == 48_000 {
-                    format!(
-                        "WAV PCM16 48 kHz, {canales} canal(es), {frames} muestras: perfil nativo"
-                    )
-                } else {
-                    format!(
-                        "WAV PCM16 {rate} Hz, {canales} canal(es): conform propio sinc-Blackman a 48 kHz ({frames} muestras), perfil nativo"
-                    )
+                Ok(match native::wav_sondear(path) {
+                    Ok(info) => format!(
+                        "WAV {} {}-bit {rate} Hz, {canales} canal(es), {frames} muestras a 48 kHz: perfil nativo{}",
+                        if info.flotante { "float" } else { "PCM" },
+                        info.bits,
+                        info.conform
+                            .map(|c| format!(" (conform declarado: {c})"))
+                            .unwrap_or_default()
+                    ),
+                    Err(_) => format!(
+                        "WAV {rate} Hz, {canales} canal(es), {frames} muestras: perfil nativo"
+                    ),
                 })
             }
             Operacion::Gris5 | Operacion::ProxyPreview | Operacion::VideoRgb => {
@@ -331,7 +335,7 @@ fn capacidad_nativa(op: Operacion, path: &Path) -> std::result::Result<String, S
     if let Ok(frames) = pcm24::info(path) {
         return match op {
             Operacion::Probe | Operacion::AudioMono48 | Operacion::AudioEstereo48 => Ok(format!(
-                "WAV PCM24 estéreo 48 kHz, {frames} muestras: perfil nativo"
+                "WAV PCM24 48 kHz, {frames} muestras por canal: perfil nativo"
             )),
             Operacion::Gris5 | Operacion::ProxyPreview | Operacion::VideoRgb => {
                 Err("WAV no lleva imagen: no hay fotogramas que analizar".into())
@@ -681,28 +685,41 @@ pub fn audio_mono48(path: &Path, solicitud: Solicitud) -> Result<Vec<f32>> {
     let decision = decidir(Operacion::AudioMono48, path, solicitud)?;
     match decision.motor {
         Motor::Nativo => {
-            if native::wav_info48(path).is_ok() {
-                native::wav_mono48(path)
-            } else if pcm24::info(path).is_ok() {
-                // PCM24 estéreo: decodifica exacto y promedia canales,
-                // misma regla de downmix que PCM16 (media aritmética).
-                let frames = pcm24::info(path)?;
-                let mut bytes = Vec::with_capacity(frames as usize * 8);
+            if pcm24::info(path).is_ok() {
+                // PCM24 exacto f32 (sin cuantizar a i16): mono =
+                // media de canales tras downmix declarado si >2.
+                let (frames, canales, mascara) = pcm24::info_canales(path)?;
+                let mut bytes = Vec::new();
                 pcm24::decode(path, 0, frames, &mut bytes, || false)?;
-                Ok(bytes
-                    .chunks_exact(8)
-                    .map(|f| {
-                        let l = f32::from_le_bytes(f[..4].try_into().unwrap());
-                        let r = f32::from_le_bytes(f[4..].try_into().unwrap());
-                        (l + r) / 2.0
-                    })
-                    .collect())
+                let muestras: Vec<f32> = bytes
+                    .chunks_exact(4)
+                    .map(|f| f32::from_le_bytes(f.try_into().unwrap()))
+                    .collect();
+                if canales > 2 {
+                    let pcm = native::Pcm {
+                        channels: canales,
+                        data: muestras
+                            .iter()
+                            .map(|v| (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+                            .collect(),
+                    };
+                    Ok(native::downmix_estereo(&pcm, mascara).mono())
+                } else {
+                    Ok(muestras
+                        .chunks_exact(usize::from(canales))
+                        .map(|f| f.iter().sum::<f32>() / f32::from(canales))
+                        .collect())
+                }
+            } else if native::wav_info48(path).is_ok() {
+                native::wav_mono48(path)
             } else {
-                // Audio de cámara AAC en tabla medida.
+                // Audio de cámara en tabla medida; multicanal con
+                // downmix ITU declarado antes de mono (A12), nunca
+                // media con LFE ni canales descartados en silencio.
                 let canales = camara::audio48(path)?;
-                let frames = canales.first().map(|c| c.len()).unwrap_or(0);
-                Ok((0..frames)
-                    .map(|i| canales.iter().map(|c| c[i]).sum::<f32>() / canales.len() as f32)
+                Ok(native::downmix_estereo_f32(&canales, 0)
+                    .iter()
+                    .map(|[l, r]| (l + r) / 2.0)
                     .collect())
             }
         }
@@ -754,7 +771,39 @@ pub fn audio_estereo48(path: &Path, solicitud: Solicitud) -> Result<(Vec<[f32; 2
     let decision = decidir(Operacion::AudioEstereo48, path, solicitud)?;
     let muestras = match decision.motor {
         Motor::Nativo => {
-            if native::wav_info48(path).is_ok() {
+            if pcm24::info(path).is_ok() {
+                // PCM24 exacto f32; multicanal downmix ITU declarado.
+                let (frames, canales, mascara) = pcm24::info_canales(path)?;
+                let mut bytes = Vec::new();
+                pcm24::decode(path, 0, frames, &mut bytes, || false)?;
+                let muestras: Vec<f32> = bytes
+                    .chunks_exact(4)
+                    .map(|f| f32::from_le_bytes(f.try_into().unwrap()))
+                    .collect();
+                match canales {
+                    1 => muestras.iter().map(|&x| [x, x]).collect(),
+                    2 => muestras
+                        .chunks_exact(2)
+                        .map(|c| [c[0], c[1]])
+                        .collect(),
+                    _ => {
+                        let pcm = native::Pcm {
+                            channels: canales,
+                            data: muestras
+                                .iter()
+                                .map(|v| {
+                                    (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+                                })
+                                .collect(),
+                        };
+                        native::downmix_estereo(&pcm, mascara)
+                            .data
+                            .chunks_exact(2)
+                            .map(|c| [c[0] as f32 / 32768.0, c[1] as f32 / 32768.0])
+                            .collect()
+                    }
+                }
+            } else if native::wav_info48(path).is_ok() {
                 let pcm = native::read_wav48(path)?;
                 match pcm.channels {
                     1 => pcm
@@ -771,31 +820,11 @@ pub fn audio_estereo48(path: &Path, solicitud: Solicitud) -> Result<(Vec<[f32; 2
                         .map(|c| [c[0] as f32 / 32768.0, c[1] as f32 / 32768.0])
                         .collect(),
                 }
-            } else if pcm24::info(path).is_ok() {
-                let frames = pcm24::info(path)?;
-                let mut bytes = Vec::with_capacity(frames as usize * 8);
-                pcm24::decode(path, 0, frames, &mut bytes, || false)?;
-                bytes
-                    .chunks_exact(8)
-                    .map(|f| {
-                        [
-                            f32::from_le_bytes(f[..4].try_into().unwrap()),
-                            f32::from_le_bytes(f[4..].try_into().unwrap()),
-                        ]
-                    })
-                    .collect()
             } else {
-                // Audio de cámara AAC: mono duplicado declarado si
-                // viene un canal; estéreo tal cual si vienen dos.
+                // Audio de cámara: mono duplicado declarado,
+                // estéreo tal cual, multicanal downmix ITU (A12).
                 let canales = camara::audio48(path)?;
-                let frames = canales.first().map(|c| c.len()).unwrap_or(0);
-                (0..frames)
-                    .map(|i| {
-                        let l = canales[0][i];
-                        let r = if canales.len() > 1 { canales[1][i] } else { l };
-                        [l, r]
-                    })
-                    .collect()
+                native::downmix_estereo_f32(&canales, 0)
             }
         }
         Motor::Craft => {

@@ -95,7 +95,7 @@ fn cli_exportar_ayuda_en_espanol_y_presets() {
     );
     let catalogo: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let presets = catalogo["presets"].as_array().unwrap();
-    assert_eq!(presets.len(), 5, "{catalogo}");
+    assert_eq!(presets.len(), 12, "{catalogo}");
     let h = presets
         .iter()
         .find(|p| p["id"] == "horizontal-1080p30")

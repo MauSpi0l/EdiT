@@ -10,11 +10,12 @@
 //! - El preset sale del argumento o del registro `entrega_nativa`
 //!   journalado (incluida «Entregar todo»); si no hay ninguno, se
 //!   abstiene nombrando el catálogo, no elige por la persona.
-//! - Lo que esta ruta no representa del journal (títulos gráficos
-//!   de pista, efectos por clip, huecos, varias pistas de vídeo,
-//!   clips deshabilitados) es abstención con motivos y sin
-//!   archivo, nunca pérdida en silencio; para eso sigue
-//!   `sequence-render`, el compositor completo.
+//! - Lo que esta ruta no representa del journal (título espacial,
+//!   efectos por clip, huecos, varias pistas de vídeo, clips
+//!   deshabilitados) es abstención con motivos y sin archivo,
+//!   nunca pérdida en silencio; para eso sigue
+//!   `sequence-render`, el compositor completo. Los títulos
+//!   gráficos de pista se hornean con tipografía y keyframes.
 //! - Las opciones journaladas (fundido, títulos de entrega,
 //!   subtítulos, limpieza, volumen, capas motion/VFX/3D, preset)
 //!   viajan por el puente `primitivas::opciones_nativas`, el
@@ -55,7 +56,7 @@ calidad sobre lo producido (cuadros, muestras, volumen y huella).
 Sin IA y sin red.
 
 Abstención con motivos y sin archivo si el journal trae algo que
-esta ruta no representa (títulos de pista, efectos por clip,
+esta ruta no representa (título espacial, efectos por clip,
 huecos, varias pistas de vídeo) o si el material está fuera de la
 tabla medida; nunca se entrega otra cosa en silencio.
 ";
@@ -108,17 +109,25 @@ fn revisar(doc: &migration::Document, original: &Project) -> Result<Revision> {
             dominios.join(", ")
         ));
     }
-    let titulos = seq
+    // Títulos gráficos de pista: se hornean con su tipografía y
+    // keyframes journalados (puente con proyecto). El espacial
+    // (3D) aún no: abstención nombrada, nunca aplanado en silencio.
+    for i in seq
         .tracks
         .iter()
         .filter(|t| t.role == Role::Graphics)
         .flat_map(|t| &t.items)
         .filter(|i| roles.enabled(&i.id, &Role::Graphics))
-        .count();
-    if titulos > 0 {
-        motivos.push(format!(
-            "{titulos} título(s) gráfico(s) de pista habilitado(s) no se hornean en la entrega propia; usa los títulos de entrega del panel o sequence-render"
-        ));
+    {
+        if commands::title_style(doc, &i.id)?
+            .as_ref()
+            .is_some_and(|s| s.spatial.is_some())
+        {
+            motivos.push(format!(
+                "el título gráfico «{}» es espacial (3D) y la entrega propia aún no lo hornea; usa sequence-render",
+                i.id
+            ));
+        }
     }
 
     let mut sources: BTreeMap<&str, &Shot> = BTreeMap::new();
@@ -308,7 +317,7 @@ pub fn entregar(journal: &Path, preset_id: Option<&str>, salida: &Path) -> Resul
     let (doc, original, status) = commands::render_snapshot(journal)?;
     let revision = revisar(&doc, &original)?;
     let cuadros: u64 = doc.sequence.frames.try_into().unwrap_or(0);
-    let opciones = primitivas::opciones_nativas(&doc, cuadros, None)?;
+    let opciones = primitivas::opciones_nativas_con_proyecto(&doc, cuadros, None, &original)?;
 
     enum Destino {
         Preset(douno_export::PresetNativo),

@@ -257,24 +257,23 @@ fn corpus_ffmpeg_conforme() {
     }
     assert!(fallos.is_empty(), "fuera de conformidad: {fallos:?}");
 
-    // FFV1 intra con Golomb-Rice (coder default de FFmpeg): fuera de la tabla
-    // medida; capacidad abstiene con el motivo exacto y el audio
-    // FLAC del mismo archivo sigue decodificando.
+    // FFV1 intra Golomb-Rice e inter range (Paquete C, A10):
+    // decodificador propio RFC 9043; capacidad OK desde el
+    // programa y el audio FLAC sigue decodificando.
     let golomb = PathBuf::from(&dir).join("mkv_ffv1golombintra_flac.mkv");
     if golomb.exists() {
         use douno_media_io::motor::Operacion;
-        let err = camara::capacidad(Operacion::Gris5, &golomb).unwrap_err();
-        println!("ffv1 golomb abstención: {err}");
-        assert!(err.contains("Golomb"), "{err}");
+        let ok = camara::capacidad(Operacion::Gris5, &golomb).unwrap();
+        println!("ffv1 golomb capacidad: {ok}");
+        assert!(ok.contains("Golomb"), "{ok}");
         assert_eq!(camara::audio48(&golomb).unwrap()[0].len(), 96_000);
     }
-    // FFV1 inter (range coder, GOP abierto): abstención declarada.
     let inter = PathBuf::from(&dir).join("mkv_ffv1rc_flac.mkv");
     if inter.exists() {
         use douno_media_io::motor::Operacion;
-        let err = camara::capacidad(Operacion::Gris5, &inter).unwrap_err();
-        println!("ffv1 inter abstención: {err}");
-        assert!(err.contains("inter"), "{err}");
+        let ok = camara::capacidad(Operacion::Gris5, &inter).unwrap();
+        println!("ffv1 inter capacidad: {ok}");
+        assert!(ok.contains("FFV1"), "{ok}");
     }
 }
 
