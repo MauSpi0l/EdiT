@@ -16,10 +16,16 @@ fn main(){
  #[cfg(all(windows,feature="desktop"))]
  portable_entry::configure();
  if let Err(e)=run(){eprintln!("BY MAUCHRYS: {e}");std::process::exit(1);}}
+fn read_json(path:&str)->Result<serde_json::Value>{
+ let f=File::open(path)?;
+ if f.metadata()?.len()>1048576{return Err("JSON input exceeds 1 MiB budget".into())}
+ Ok(serde_json::from_reader(BufReader::new(f))?)
+}
+fn read_op(path:&str)->Result<commands::Edit>{Ok(serde_json::from_value(read_json(path)?)?)}
 fn run()->Result<()>{let a:Vec<String>=env::args().skip(1).collect();
  #[cfg(feature="desktop")]
  if let Some(files)=portable_entry::dropped(&a){return desktop::run(files)}
- let usage="douno-studio: gui [JOURNAL | FILE...] | edit-new JOURNAL PROFILE | edit-import JOURNAL REV strict|assume709 bin|first FILE... | typography-shape FONT TEXT [STYLE_JSON] | nodal-auto-spatial REQUEST NEW_RECEIPT | nodal-reconstruct REQUEST NEW_RECEIPT | nodal-camera REQUEST NEW_RECEIPT | nodal-refine-camera REQUEST NEW_RECEIPT | nodal-plan MANIFEST | nodal-render MANIFEST NEW_DIR | nodal-batch BATCH NEW_DIR | nodal-benchmark NEW_RECEIPT cpu|gpu | nodal-journal-spatial JOURNAL CONFIG NEW_RECEIPT | nodal-gui JOURNAL FRAME [SIDE] | rhythm-direct JOURNAL CACHE START END REQUEST_JSON NEW_REPORT [MIX_JSON] | rhythm-place-preview JOURNAL CACHE START END REQUEST_JSON SELECTION_JSON NEW_REPORT [MIX_JSON] | rhythm-place-commit JOURNAL CACHE START END REQUEST_JSON SELECTION_JSON APPROVAL_SHA256 [MIX_JSON] | rhythm-review JOURNAL CACHE START END PROTECTED_JSON NEW_REPORT [MIX_JSON] | timebase NUM DEN START COUNT | sequence-rate JOURNAL REV REQUEST_ID NUM DEN exact|floor | media-ingest JOURNAL REV REQUEST_ID video|audio|image SOURCE [IMAGE_FRAMES] | media-library JOURNAL | chromium-deliver JOURNAL SCENE CHROMIUM HDR_CONFIG sdr|pq|hlg MIX_JSON OUT_MP4 CACHE | color-preview JOURNAL REQUEST_JSON FRAME | chromium-hdr JOURNAL REQUEST_JSON CHROMIUM_EXE HDR_CONFIG NEW_DIR | chromium-capture JOURNAL REQUEST_JSON CHROMIUM_EXE NEW_DIR | color-vector REQUEST_JSON | temporal-index SOURCE | media-preflight SOURCE | media-conform SOURCE NEW_DIR VIDEO_STREAM AUDIO_STREAM_OR_- strict|assume709 | matte-cf-profile REQUEST_JSON | matte-cf REQUEST_JSON NEW_OUT [SIGNAL_JSON] | mask-source-proof JOURNAL ITEM LOCAL_FRAME OUT | mask-request JOURNAL ITEM LOCAL_FRAME REV REPORT NEW_REQUEST --hold | mask-layers PROJECT SHOT CONFIG_JSON NEW_OUT_DIR | object-track PROJECT SHOT X Y WIDTH HEIGHT OUT_DIR [--reframe] | tracking associate|masks|surface|metrics|audit ... | aesthetic-delivery | aesthetic-dynamic OUT_DIR REFERENCE MUSIC_OR_- PROFILE CONFIG_JSON CLIP... | editorial-correlate BUNDLE PCM CONFIG NEW_OUT | region-rank-ppm SOURCE_PPM | aesthetic-composition-batch SOURCE full|selective|rank FRAME... | aesthetic-composition SOURCE FRAME | aesthetic-profiles | aesthetic-describe REFERENCE | aesthetic-plan OUT REFERENCE MUSIC_OR_- PROFILE CLIP... | mcp-stdio [JOURNAL [--allow-edits]] | agent-batch REQUEST_JSON | agent-compact REQUEST_JSON | agent-discover REQUEST_JSON | auto-plan OUT MUSIC_OR_- TONE TITLE CLIP... | plan-hdr OUT MUSIC_OR_- TONE TITLE CLIP... | sequence-hdr-render JOURNAL SETTINGS OUT CACHE | sequence-hdr-proof JOURNAL SETTINGS FRAME OUT | sequence-proof JOURNAL FRAME SIDE OUT | sequence-render JOURNAL OUT CACHE | luma-audit PROJECT | luma-import PROJECT BINDINGS NEW_DIR | luma-session JOURNAL | luma-session-proxy JOURNAL ROOT | luma-session-proxy-d3d11 JOURNAL ROOT | luma-proxy SOURCE NEW_DIR SIDE | luma-proxy-check SOURCE DIR | edit-init V2 JOURNAL | sequence-plan JOURNAL START COUNT NEW_OUT | sequence-scopes JOURNAL FRAME NEW_OUT | sequence-fcp7 JOURNAL NEW_XML | timeline-track-source JOURNAL ITEM NEW_DIR | timeline-track-request JOURNAL ITEM TRACK REPORT NEW_REQUEST | timeline-track-alpha-request JOURNAL ITEM TRACK REPORT NEW_REQUEST | timeline-projective-request JOURNAL REFERENCE OVERLAY TRACK REPORT NEW_REQUEST | timeline-depth-request JOURNAL ITEM NEAR FAR MASK_REPORT DEPTH_REPORT NEW_REQUEST | timeline-composition-request JOURNAL BUNDLE REVIEW MASKS MODE AUX_OR_- TARGET_OR_- NEW_REQUEST | edit-status JOURNAL | edit-preview JOURNAL REQUEST_JSON | edit-commit JOURNAL REQUEST_JSON | edit-snapshot JOURNAL NEW_V2 | migrate INPUT NEW_V2 | restore INPUT NEW_V1 | gui | plan OUT MUSIC_OR_- TONE TITLE CLIP... | render PROJECT OUT CACHE REPORT | publish PROJECT REVIEW REPORT OUT | batch JOBS JOURNAL | check PROJECT | adaptive PROJECT DIR STRENGTH | premix PROJECT PCM CACHE | transport-check PCM CAPACITY | transport-seek-check PCM CAPACITY | transport-bench CAPACITY FRAMES | transport-concurrent CAPACITY FRAMES | audio-graph MANIFEST OUT START COUNT | audio-graph-cached MANIFEST OUT BLOCK_CACHE START COUNT | sequence-audio JOURNAL OUT CACHE START COUNT [MIX_JSON] | sequence-audio-cached JOURNAL OUT CACHE BLOCK_CACHE START COUNT [MIX_JSON] | sequence-wav JOURNAL OUT CACHE BLOCK_CACHE START COUNT [MIX_JSON] | sequence-analyze JOURNAL CACHE BLOCK_CACHE START COUNT voice|mix [MIX_JSON] | sequence-audition JOURNAL OUT CACHE BLOCK_CACHE START COUNT MIX_JSON | sequence-audition-loudness JOURNAL OUT CACHE BLOCK_CACHE START COUNT MIX_JSON | sequence-match JOURNAL CACHE NEW_PROFILE LUFS [MIX] | sequence-render-mixed JOURNAL OUT CACHE BLOCK_CACHE [MIX_JSON] | hdr-conform INPUT SETTINGS OUT | proof PROJECT SHOT_INDEX FRAME SIDE OUT | otio-picture-export JOURNAL NEW_OTIO | otio-picture-request JOURNAL OTIO AT NEW_REQUEST | editorial-compare JOURNAL REFERENCE CANDIDATE | editorial-study JOURNAL INPUT | audio-separate SOURCE SHA256 NEW_DIR | audio-separate-semantic SOURCE SHA256 PROVIDER PROVIDER_SHA MODEL MODEL_SHA NEW_DIR [baseline|context] | dialogue-restore SOURCE SOURCE_SHA NOISE NOISE_SHA CONFIG NEW_DIR | dialogue-reference SOURCE SOURCE_SHA REFERENCE REFERENCE_SHA CONFIG NEW_DIR | dialogue-acoustic SOURCE SOURCE_SHA CONFIG NEW_DIR | dialogue-neural SOURCE SHA PROVIDER SHA MODEL SHA NEW_DIR";if tracking_cli::dispatch(&a)?{return Ok(())}let r=Runner::default();let cmd=a.first().map(String::as_str).unwrap_or("gui");match cmd{
+ let usage="douno-studio: gui [JOURNAL | FILE...] | edit-new JOURNAL PROFILE | edit-import JOURNAL REV strict|assume709 bin|first FILE... | typography-shape FONT TEXT [STYLE_JSON] | nodal-auto-spatial REQUEST NEW_RECEIPT | nodal-reconstruct REQUEST NEW_RECEIPT | nodal-camera REQUEST NEW_RECEIPT | nodal-refine-camera REQUEST NEW_RECEIPT | nodal-plan MANIFEST | nodal-render MANIFEST NEW_DIR | nodal-batch BATCH NEW_DIR | nodal-benchmark NEW_RECEIPT cpu|gpu | nodal-journal-spatial JOURNAL CONFIG NEW_RECEIPT | nodal-gui JOURNAL FRAME [SIDE] | rhythm-direct JOURNAL CACHE START END REQUEST_JSON NEW_REPORT [MIX_JSON] | rhythm-place-preview JOURNAL CACHE START END REQUEST_JSON SELECTION_JSON NEW_REPORT [MIX_JSON] | rhythm-place-commit JOURNAL CACHE START END REQUEST_JSON SELECTION_JSON APPROVAL_SHA256 [MIX_JSON] | rhythm-review JOURNAL CACHE START END PROTECTED_JSON NEW_REPORT [MIX_JSON] | timebase NUM DEN START COUNT | sequence-rate JOURNAL REV REQUEST_ID NUM DEN exact|floor | media-ingest JOURNAL REV REQUEST_ID video|audio|image SOURCE [IMAGE_FRAMES] | media-library JOURNAL | chromium-deliver JOURNAL SCENE CHROMIUM HDR_CONFIG sdr|pq|hlg MIX_JSON OUT_MP4 CACHE | color-preview JOURNAL REQUEST_JSON FRAME | chromium-hdr JOURNAL REQUEST_JSON CHROMIUM_EXE HDR_CONFIG NEW_DIR | chromium-capture JOURNAL REQUEST_JSON CHROMIUM_EXE NEW_DIR | color-vector REQUEST_JSON | temporal-index SOURCE | media-preflight SOURCE | media-conform SOURCE NEW_DIR VIDEO_STREAM AUDIO_STREAM_OR_- strict|assume709 | matte-cf-profile REQUEST_JSON | matte-cf REQUEST_JSON NEW_OUT [SIGNAL_JSON] | mask-source-proof JOURNAL ITEM LOCAL_FRAME OUT | mask-request JOURNAL ITEM LOCAL_FRAME REV REPORT NEW_REQUEST --hold | mask-layers PROJECT SHOT CONFIG_JSON NEW_OUT_DIR | object-track PROJECT SHOT X Y WIDTH HEIGHT OUT_DIR [--reframe] | tracking associate|masks|surface|metrics|audit ... | aesthetic-delivery | aesthetic-dynamic OUT_DIR REFERENCE MUSIC_OR_- PROFILE CONFIG_JSON CLIP... | editorial-correlate BUNDLE PCM CONFIG NEW_OUT | region-rank-ppm SOURCE_PPM | aesthetic-composition-batch SOURCE full|selective|rank FRAME... | aesthetic-composition SOURCE FRAME | aesthetic-profiles | aesthetic-describe REFERENCE | aesthetic-plan OUT REFERENCE MUSIC_OR_- PROFILE CLIP... | mcp-stdio [JOURNAL [--allow-edits]] | agent-batch REQUEST_JSON | agent-compact REQUEST_JSON | agent-discover REQUEST_JSON | auto-plan OUT MUSIC_OR_- TONE TITLE CLIP... | plan-hdr OUT MUSIC_OR_- TONE TITLE CLIP... | sequence-hdr-render JOURNAL SETTINGS OUT CACHE | sequence-hdr-proof JOURNAL SETTINGS FRAME OUT | sequence-proof JOURNAL FRAME SIDE OUT | sequence-render JOURNAL OUT CACHE | luma-audit PROJECT | luma-import PROJECT BINDINGS NEW_DIR | luma-session JOURNAL | luma-session-proxy JOURNAL ROOT | luma-session-proxy-d3d11 JOURNAL ROOT | luma-proxy SOURCE NEW_DIR SIDE | luma-proxy-check SOURCE DIR | edit-init V2 JOURNAL | sequence-plan JOURNAL START COUNT NEW_OUT | sequence-scopes JOURNAL FRAME NEW_OUT | sequence-fcp7 JOURNAL NEW_XML | timeline-track-source JOURNAL ITEM NEW_DIR | timeline-track-request JOURNAL ITEM TRACK REPORT NEW_REQUEST | timeline-track-alpha-request JOURNAL ITEM TRACK REPORT NEW_REQUEST | timeline-projective-request JOURNAL REFERENCE OVERLAY TRACK REPORT NEW_REQUEST | timeline-depth-request JOURNAL ITEM NEAR FAR MASK_REPORT DEPTH_REPORT NEW_REQUEST | timeline-composition-request JOURNAL BUNDLE REVIEW MASKS MODE AUX_OR_- TARGET_OR_- NEW_REQUEST | panel-catalogo | panel-op SOLICITUD_JSON | panel-motor JOURNAL | primitivas-list JOURNAL | primitivas-preview JOURNAL OP_JSON | primitivas-commit JOURNAL OP_JSON APPROVAL_SHA256 | primitivas-aplicar-preview JOURNAL OP_JSON | primitivas-aplicar-commit JOURNAL OP_JSON APPROVAL_SHA256 | primitivas-limpieza-dialogo | primitivas-estilo PROFILE_JSON MATERIAL_JSON | primitivas-corrientes REFERENCIA_JSON MATERIAL_JSON horizontal|vertical|cuadrado | primitivas-limpieza-preview PCM_F32LE RUIDO_F32LE_O_- [CLEANUP_JSON] | primitivas-mascara-trackeada JOURNAL ITEM [SEMILLA_JSON] | corrientes-flujo JOURNAL REFERENCIA_JSON MATERIAL_JSON horizontal|vertical|cuadrado [OP_SALIDA_JSON] | corrientes-flujo --help | corrientes-exportar JOURNAL PRESET_ID AUDIO_LIMPIO_O_- SUBTITULOS_O_- SALIDA_MP4 [OPCIONES_JSON] | corrientes-exportar --help | corrientes-exportar --presets | corrientes-medir VIDEO referencia|material SALIDA_JSON | corrientes-medir --help | edit-status JOURNAL | edit-preview JOURNAL REQUEST_JSON | edit-commit JOURNAL REQUEST_JSON | edit-snapshot JOURNAL NEW_V2 | migrate INPUT NEW_V2 | restore INPUT NEW_V1 | gui | plan OUT MUSIC_OR_- TONE TITLE CLIP... | render PROJECT OUT CACHE REPORT | publish PROJECT REVIEW REPORT OUT | batch JOBS JOURNAL | check PROJECT | adaptive PROJECT DIR STRENGTH | premix PROJECT PCM CACHE | transport-check PCM CAPACITY | transport-seek-check PCM CAPACITY | transport-bench CAPACITY FRAMES | transport-concurrent CAPACITY FRAMES | audio-graph MANIFEST OUT START COUNT | audio-graph-cached MANIFEST OUT BLOCK_CACHE START COUNT | sequence-audio JOURNAL OUT CACHE START COUNT [MIX_JSON] | sequence-audio-cached JOURNAL OUT CACHE BLOCK_CACHE START COUNT [MIX_JSON] | sequence-wav JOURNAL OUT CACHE BLOCK_CACHE START COUNT [MIX_JSON] | sequence-analyze JOURNAL CACHE BLOCK_CACHE START COUNT voice|mix [MIX_JSON] | sequence-audition JOURNAL OUT CACHE BLOCK_CACHE START COUNT MIX_JSON | sequence-audition-loudness JOURNAL OUT CACHE BLOCK_CACHE START COUNT MIX_JSON | sequence-match JOURNAL CACHE NEW_PROFILE LUFS [MIX] | sequence-render-mixed JOURNAL OUT CACHE BLOCK_CACHE [MIX_JSON] | hdr-conform INPUT SETTINGS OUT | proof PROJECT SHOT_INDEX FRAME SIDE OUT | otio-picture-export JOURNAL NEW_OTIO | otio-picture-request JOURNAL OTIO AT NEW_REQUEST | editorial-compare JOURNAL REFERENCE CANDIDATE | editorial-study JOURNAL INPUT | audio-separate SOURCE SHA256 NEW_DIR | audio-separate-semantic SOURCE SHA256 PROVIDER PROVIDER_SHA MODEL MODEL_SHA NEW_DIR [baseline|context] | dialogue-restore SOURCE SOURCE_SHA NOISE NOISE_SHA CONFIG NEW_DIR | dialogue-reference SOURCE SOURCE_SHA REFERENCE REFERENCE_SHA CONFIG NEW_DIR | dialogue-acoustic SOURCE SOURCE_SHA CONFIG NEW_DIR | dialogue-neural SOURCE SHA PROVIDER SHA MODEL SHA NEW_DIR | primitivas-limpieza-escribir PCM_F32LE RUIDO_F32LE_O_- SALIDA_WAV [CLEANUP_JSON] | primitivas-limpieza-escribir --help";if tracking_cli::dispatch(&a)?{return Ok(())}let r=Runner::default();let cmd=a.first().map(String::as_str).unwrap_or("gui");match cmd{
  "edit-new" if a.len()==3=>println!("{}",serde_json::to_string(&commands::create(Path::new(&a[1]),&a[2])?)?),
  "edit-import" if a.len()>=6=>{
     let assume=match a[3].as_str(){"strict"=>false,"assume709"=>true,_=>return Err("Expected strict or assume709".into())};
@@ -110,6 +116,120 @@ fn run()->Result<()>{let a:Vec<String>=env::args().skip(1).collect();
  "timeline-composition-request" if a.len()==9=>{println!("{}",timeline_tracking::request_composition(Path::new(&a[1]),Path::new(&a[2]),Path::new(&a[3]),Path::new(&a[4]),&a[5],&a[6],&a[7],Path::new(&a[8]),&r)?);},
  "timeline-depth-request" if a.len()==8=>{println!("{}",timeline_tracking::request_depth(Path::new(&a[1]),&a[2],a[3].parse()?,a[4].parse()?,Path::new(&a[5]),Path::new(&a[6]),Path::new(&a[7]),&r)?);},
  "sequence-plan" if a.len()==5=>{let v=timeline_plan::plan(Path::new(&a[1]),a[2].parse()?,a[3].parse()?)?;save_new(Path::new(&a[4]),&v)?;},
+ "panel-catalogo" if a.len()==1=>{println!("{}",serde_json::to_string_pretty(&panel::catalogo())?);},
+ "panel-op" if a.len()==2=>{let q=read_json(&a[1])?;let id=q["id"].as_str().ok_or("panel-op: id")?;let clase=q["clase"].as_str().ok_or("panel-op: clase")?;let op=match clase{"solid"=>panel::op_solido(id,&serde_json::from_value(q["payload"].clone())?)?,"motion_template"=>panel::op_plantilla(id,&serde_json::from_value(q["payload"].clone())?)?,"expression"=>panel::op_expresion(id,&serde_json::from_value(q["payload"].clone())?)?,"scene3d"=>panel3d::op_escena3d(id,&serde_json::from_value(q["payload"].clone())?)?,"entrega_nativa"=>primitivas::op_entrega_nativa(&serde_json::from_value(q["payload"].clone())?)?,"motor"=>panel_motor::op_motor(q["payload"]["solicitud"].as_str().ok_or("panel-op motor: payload.solicitud")?)?,_=>return Err(format!("panel-op: clase desconocida {clase}").into())};println!("{}",serde_json::to_string_pretty(&op)?);},
+ "panel-motor" if a.len()==2=>{let v=commands::view(Path::new(&a[1]))?;println!("{}",serde_json::to_string_pretty(&panel_motor::vista(&v.document)?)?);},
+ "panel3d-obj" if a.len()==2=>{println!("{}",serde_json::to_string_pretty(&panel3d::cli_obj(Path::new(&a[1]))?)?);},
+ "panel3d-render" if a.len()==6=>{let pieza:panel3d::PiezaEscena3d=serde_json::from_value(read_json(&a[1])?)?;println!("{}",serde_json::to_string_pretty(&panel3d::cli_render(&pieza,a[2].parse()?,a[3].parse()?,a[4].parse()?,Path::new(&a[5]))?)?);},
+ "panel3d-seleccionar" if a.len()==7=>{let pieza:panel3d::PiezaEscena3d=serde_json::from_slice(&std::fs::read(&a[1])?)?;println!("{}",serde_json::to_string_pretty(&panel3d::viewport_seleccionar(&pieza,a[2].parse()?,a[3].parse()?,a[4].parse()?,a[5].parse()?,a[6].parse()?)?)?);},
+ "panel3d-gizmo" if a.len()==4=>{let pieza:panel3d::PiezaEscena3d=serde_json::from_slice(&std::fs::read(&a[2])?)?;let arrastre:panel3d::ArrastreGizmo=serde_json::from_slice(&std::fs::read(&a[3])?)?;println!("{}",serde_json::to_string_pretty(&panel3d::op_gizmo(&a[1],&pieza,&arrastre)?)?);},
+ "panel3d-textura" if a.len()==3=>{let (textura,notas)=interop::textura_desde_png(&a[2],&std::fs::read(&a[1])?)?;println!("{}",serde_json::to_string_pretty(&serde_json::json!({"textura":textura,"notas":notas}))?);},
+ "primitivas-list" if a.len()==2=>{println!("{}",serde_json::to_string_pretty(&primitivas::list(Path::new(&a[1]))?)?);},
+ "primitivas-preview" if a.len()==3=>{let op=read_op(&a[2])?;println!("{}",serde_json::to_string_pretty(&primitivas::preview(Path::new(&a[1]),&op)?)?);},
+ "primitivas-commit" if a.len()==4=>{let op=read_op(&a[2])?;println!("{}",serde_json::to_string_pretty(&primitivas::commit(Path::new(&a[1]),op,&a[3])?)?);},
+ "primitivas-aplicar-preview" if a.len()==3=>{let op=read_op(&a[2])?;println!("{}",serde_json::to_string_pretty(&primitivas::preview_aplicar(Path::new(&a[1]),&op)?)?);},
+ "primitivas-aplicar-commit" if a.len()==4=>{let op=read_op(&a[2])?;println!("{}",serde_json::to_string_pretty(&primitivas::commit_aplicar(Path::new(&a[1]),op,&a[3])?)?);},
+ "primitivas-limpieza-dialogo" if a.len()==1=>{println!("{}",serde_json::to_string_pretty(&primitivas::op_limpieza_dialogo()?)?);},
+ "primitivas-estilo" if a.len()==3=>{println!("{}",serde_json::to_string_pretty(&primitivas::op_estilo(&read_json(&a[1])?,&read_json(&a[2])?)?)?);},
+ "primitivas-corrientes" if a.len()==4=>{println!("{}",serde_json::to_string_pretty(&primitivas::op_corrientes(&read_json(&a[1])?,&read_json(&a[2])?,&a[3])?)?);},
+ "primitivas-limpieza-preview" if a.len()==3||a.len()==4=>{
+    let cleanup=if a.len()==4{serde_json::from_value(read_json(&a[3])?)?}else{audio_cleanup::Cleanup::dialogue()};
+    let ruido=if a[2]=="-"{None}else{Some(Path::new(&a[2]))};
+    println!("{}",serde_json::to_string_pretty(&primitivas::limpieza_preview(Path::new(&a[1]),ruido,&cleanup,&r)?)?);
+ },
+ "primitivas-limpieza-escribir" if a.len()==2&&(a[1]=="--help"||a[1]=="-h")=>{
+    print!("{}",primitivas::AYUDA_LIMPIEZA_ESCRIBIR);
+ },
+ "primitivas-limpieza-escribir" if a.len()==4||a.len()==5=>{
+    // Productor del audio limpio que corrientes-exportar exige: misma
+    // cadena del preview, escrita a WAV nuevo. Abstención imprime el
+    // JSON con motivos y sale con error: no se crea archivo.
+    let cleanup=if a.len()==5{serde_json::from_value(read_json(&a[4])?)?}else{audio_cleanup::Cleanup::dialogue()};
+    let ruido=if a[2]=="-"{None}else{Some(Path::new(&a[2]))};
+    let salida=primitivas::limpieza_escribir(Path::new(&a[1]),ruido,Path::new(&a[3]),&cleanup,&r)?;
+    if let Some(motivos)=salida["motivos_abstencion"].as_array(){
+        for m in motivos{if let Some(m)=m.as_str(){eprintln!("abstención: {m}");}}
+    }
+    println!("{}",serde_json::to_string_pretty(&salida)?);
+    if salida["escrito"]!=serde_json::json!(true){
+        return Err("primitivas-limpieza-escribir: abstencion — no se escribió archivo (motivos en el JSON)".into());
+    }
+ },
+ "primitivas-mascara-trackeada" if a.len()==3||a.len()==4=>{
+    let semilla:primitivas::SemillaMascara=if a.len()==4{serde_json::from_value(read_json(&a[3])?)?}else{Default::default()};
+    let op=primitivas::op_mascara_trackeada_desde_clip(Path::new(&a[1]),&a[2],&semilla,&r)?;
+    if let commands::Edit::SetPrimitive{registro}=&op{for m in &registro.motivos{eprintln!("motivo: {m}");}}
+    println!("{}",serde_json::to_string_pretty(&op)?);
+ },
+ "corrientes-flujo" if a.len()==2&&(a[1]=="--help"||a[1]=="-h")=>{
+    print!("{}",primitivas::AYUDA_FLUJO);
+ },
+ "corrientes-flujo" if a.len()==5||a.len()==6=>{
+    // Flujo guiado: propuesta + vista previa con motivos en una llamada.
+    // No publica nada; el commit por digest es el paso explícito siguiente.
+    let op_path=a.get(5).map(PathBuf::from);
+    let mut salida=primitivas::flujo_guiado(Path::new(&a[1]),&read_json(&a[2])?,&read_json(&a[3])?,&a[4],op_path.as_deref())?;
+    if let Some(p)=&op_path{
+        let op:commands::Edit=serde_json::from_value(salida["op"].clone())?;
+        save_new(p,&op)?;
+        salida["op_path"]=serde_json::json!(p.display().to_string());
+    }
+    if let Some(motivos)=salida["motivos"].as_array(){
+        for m in motivos{if let Some(m)=m.as_str(){eprintln!("motivo: {m}");}}
+    }
+    if salida["califica"]!=serde_json::json!(true){
+        if let Some(motivos)=salida["motivos_abstencion"].as_array(){
+            for m in motivos{if let Some(m)=m.as_str(){eprintln!("abstención: {m}");}}
+        }
+    }
+    eprintln!("siguiente paso: {}",salida["siguiente_paso"].as_str().unwrap_or(""));
+    println!("{}",serde_json::to_string_pretty(&salida)?);
+ },
+ "corrientes-exportar" if a.len()==2&&(a[1]=="--help"||a[1]=="-h")=>{
+    print!("{}",entrega_cli::AYUDA_EXPORTAR);
+ },
+ "corrientes-exportar" if a.len()==2&&a[1]=="--presets"=>{
+    println!("{}",serde_json::to_string_pretty(&entrega_cli::presets_json())?);
+ },
+ "corrientes-exportar" if a.len()==6||a.len()==7=>{
+    // Paso 5 del flujo guiado: exportar con preset y QC desde la
+    // superficie de producto. Abstención o QC fallido imprimen el JSON
+    // con motivos y salen con error: no se crea archivo.
+    let audio=if a[3]=="-"{None}else{Some(Path::new(&a[3]))};
+    let subtitulos=if a[4]=="-"{None}else{Some(Path::new(&a[4]))};
+    let opciones=if a.len()==7{read_json(&a[6])?}else{serde_json::json!({})};
+    let salida=entrega_cli::exportar(Path::new(&a[1]),&a[2],audio,subtitulos,Path::new(&a[5]),&opciones)?;
+    if let Some(motivos)=salida["motivos_abstencion"].as_array(){
+        for m in motivos{if let Some(m)=m.as_str(){eprintln!("abstención: {m}");}}
+    }
+    if let Some(notas)=salida["notas"].as_array(){
+        for n in notas{if let Some(n)=n.as_str(){eprintln!("nota: {n}");}}
+    }
+    if let Some(resumen)=salida["qc"]["resumen"].as_str(){eprint!("{resumen}");}
+    println!("{}",serde_json::to_string_pretty(&salida)?);
+    if salida["publicado"]!=serde_json::json!(true){
+        return Err(format!("corrientes-exportar: {} — no se publicó archivo (motivos en el JSON)",salida["estado"].as_str().unwrap_or("sin publicar")).into());
+    }
+ },
+ "corrientes-medir" if a.len()==2&&(a[1]=="--help"||a[1]=="-h")=>{
+    print!("{}",corrientes_medir::AYUDA_MEDIR);
+ },
+ "corrientes-medir" if a.len()==4=>{
+    // Productor de referencia/material: mide el vídeo con FFmpeg y
+    // escribe el JSON que consumen primitivas-corrientes/corrientes-flujo.
+    // Abstención: JSON con motivos, sin archivo y exit != 0.
+    let salida=corrientes_medir::medir(Path::new(&a[1]),&a[2],Path::new(&a[3]))?;
+    if let Some(motivos)=salida["motivos_abstencion"].as_array(){
+        for m in motivos{if let Some(m)=m.as_str(){eprintln!("abstención: {m}");}}
+    }
+    if let Some(abstenciones)=salida["evidencia"]["abstenciones"].as_array(){
+        for m in abstenciones{if let Some(m)=m.as_str(){eprintln!("nota: {m}");}}
+    }
+    println!("{}",serde_json::to_string_pretty(&salida)?);
+    if salida["estado"]!=serde_json::json!("medido"){
+        return Err("corrientes-medir: abstención — no se escribió archivo (motivos en el JSON)".into());
+    }
+ },
  "edit-status" if a.len()==2=>{println!("{}",serde_json::to_string_pretty(&commands::status(Path::new(&a[1]))?)?);},
  "edit-preview" if a.len()==3=>{let request=commands::read_request(Path::new(&a[2]))?;println!("{}",serde_json::to_string_pretty(&commands::preview(Path::new(&a[1]),&request)?)?);},
  "edit-commit" if a.len()==3=>{let request=commands::read_request(Path::new(&a[2]))?;println!("{}",serde_json::to_string_pretty(&commands::commit(Path::new(&a[1]),request)?)?);},

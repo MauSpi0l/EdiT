@@ -125,7 +125,7 @@ pub fn review(
     let v = commands::view(j)?;
     let fps = v.document.sequence.profile.fps;
     let (first, count) = editorial::audio_range(&v.document, start, end)?;
-    let limit = if lang.is_some() { 600 } else { 30 };
+    let limit = 600;
     if count > limit * 48000 || count < 2048 {
         return Err(format!("Selecciona entre 0.05 y {limit} segundos").into());
     }
@@ -149,10 +149,10 @@ pub fn review(
         let report = sequence_audio::render_cached(
             j, &raw, cache, first, count, mix, r, 2048, &blocks, 256,
         )?;
-        if report["mix"]["output_sha256"].as_str() != Some(hash(&raw)?.as_str()) {
+        if sequence_audio::output_sha256(&report) != Some(hash(&raw)?.as_str()) {
             return Err("La mezcla cambió".into());
         }
-        let samples = audio_intelligence::load_pcm(&raw, r)?;
+        let samples = audio_intelligence::load_pcm_budgeted(&raw, r, limit * 48000)?;
         Review::Hits(hits(&samples, fps, start, end, r)?)
     };
     r.check()?;

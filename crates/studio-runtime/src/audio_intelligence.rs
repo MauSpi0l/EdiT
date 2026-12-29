@@ -25,9 +25,15 @@ pub(crate) fn fft(re:&mut[f64;N],im:&mut[f64;N]){
     }
 }
 pub(crate) fn load_pcm(path:&Path,r:&Runner)->Result<Vec<[f32;2]>>{
+    load_pcm_budgeted(path,r,MAX)
+}
+/// Same verified loader with an explicit sample budget for callers whose
+/// design scales past the 30-second analysis excerpt (rhythm review).
+/// The budget is the caller's declared memory bound, never implicit.
+pub(crate) fn load_pcm_budgeted(path:&Path,r:&Runner,max_samples:u64)->Result<Vec<[f32;2]>>{
     if !regular(path){return Err(err("Analysis requires regular PCM file"))}
     let mut f=File::open(path)?;let bytes=f.metadata()?.len();
-    if bytes%8!=0||!(N as u64..=MAX).contains(&(bytes/8)){return Err(err("Analysis range must contain 2048 samples to 30 seconds"))}
+    if bytes%8!=0||!(N as u64..=max_samples).contains(&(bytes/8)){return Err(err("Analysis range outside declared sample budget"))}
     let mut out=Vec::with_capacity((bytes/8)as usize);let mut b=[0u8;8192];
     let mut left=bytes;while left>0{r.check()?;let n=left.min(b.len()as u64)as usize;f.read_exact(&mut b[..n])?;
         for c in b[..n].chunks_exact(8){let x=[f32::from_le_bytes(c[..4].try_into().unwrap()),f32::from_le_bytes(c[4..].try_into().unwrap())];if x.iter().any(|v|!v.is_finite()||v.abs()>16.){return Err(err("Invalid analysis sample"))}out.push(x);}
@@ -137,14 +143,14 @@ pub fn recommend_sequence(journal:&Path,cache:&Path,blocks:&Path,start:u64,count
     m.expected_revision=Some(status.revision);m.expected_document_sha256=Some(status.document_sha256.clone());m.dsp=Default::default();
     let t=Temp::new(&env::temp_dir())?;let before=t.0.join("before.raw");let after=t.0.join("after.raw");
     let baseline_report=sequence_audio::render_cached(journal,&before,cache,start,count,&m,r,budget,blocks,block_budget)?;
-    let x=load_pcm(&before,r)?;if x.len()as u64!=count||baseline_report["mix"]["output_sha256"].as_str()!=Some(hash(&before)?.as_str()){return Err(err("Baseline PCM identity mismatch"))}let baseline=analyze(&x,r)?;
+    let x=load_pcm(&before,r)?;if x.len()as u64!=count||sequence_audio::output_sha256(&baseline_report)!=Some(hash(&before)?.as_str()){return Err(err("Baseline PCM identity mismatch"))}let baseline=analyze(&x,r)?;
     let (mut candidate,mut rationale)=recommend(&baseline,voice);
     if baseline_report["mix"]["clipped_samples"].as_u64().unwrap_or(0)>0{candidate=None;rationale.push("Pre-clamp graph overload detected; lower gain first".into());}
     let mut processed=None;let mut comparison=None;
     if let Some(s)=&candidate{
         m.dsp=s.clone();let report=sequence_audio::render_cached(journal,&after,cache,start,count,&m,r,budget,blocks,block_budget)?;
         if report["input_sha256"]!=baseline_report["input_sha256"]{return Err(err("Sources changed between comparisons"))}
-        let y=load_pcm(&after,r)?;if y.len()as u64!=count||report["mix"]["output_sha256"].as_str()!=Some(hash(&after)?.as_str()){return Err(err("Candidate PCM identity mismatch"))}let a=analyze(&y,r)?;
+        let y=load_pcm(&after,r)?;if y.len()as u64!=count||sequence_audio::output_sha256(&report)!=Some(hash(&after)?.as_str()){return Err(err("Candidate PCM identity mismatch"))}let a=analyze(&y,r)?;
         if a.clipped_samples>0||report["mix"]["clipped_samples"].as_u64().unwrap_or(0)>0||a.rms_dbfs< -65.{
             candidate=None;rationale.push("Candidate rejected: overload or insufficient output signal; original mix preserved".into());processed=Some(a);
         }else{
@@ -223,7 +229,7 @@ fn audition_mode(journal:&Path,out:&Path,cache:&Path,blocks:&Path,start:u64,coun
     m.dsp=settings;let br=sequence_audio::render_cached(journal,&bp,cache,start,count,&m,r,2048,blocks,256)?;
     if ar["input_sha256"]!=br["input_sha256"]||ar["mix"]["clipped_samples"].as_u64()!=Some(0)||br["mix"]["clipped_samples"].as_u64()!=Some(0){return Err(err("Sources changed or mix clipped; no audition published"))}
     let a=load_pcm(&ap,r)?;let b=load_pcm(&bp,r)?;
-    if a.len()as u64!=count||b.len()as u64!=count||ar["mix"]["output_sha256"].as_str()!=Some(hash(&ap)?.as_str())||br["mix"]["output_sha256"].as_str()!=Some(hash(&bp)?.as_str()){return Err(err("Audition PCM identity mismatch"))}
+    if a.len()as u64!=count||b.len()as u64!=count||sequence_audio::output_sha256(&ar)!=Some(hash(&ap)?.as_str())||sequence_audio::output_sha256(&br)!=Some(hash(&bp)?.as_str()){return Err(err("Audition PCM identity mismatch"))}
     let aa=analyze(&a,r)?;let bb=analyze(&b,r)?;
     let comparison=compare(&a,&b,&aa,&bb,r)?;let (ga,gb)=if lufs{loudness_gains(&aa,&bb)?}else{audition_gains(&aa,&bb)?};
     let (ra,rb,peak)=audition_wav(&wav,&a,&b,ga,gb,r)?;

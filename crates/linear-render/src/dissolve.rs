@@ -40,6 +40,13 @@ pub enum Kind {
     Echo,
     Ramp,
     Flow,
+    /// Reveal ordered by the outgoing frame's luminance (dark first,
+    /// or bright first with `mirror`).
+    LumaWipe,
+    /// Reveal front travelling at constant proper velocity along
+    /// geodesics of the hyperbolic (Poincaré disk) metric centred on
+    /// `center`: the front accelerates toward the frame edges.
+    Geodesic,
 }
 use Kind::*;
 pub const MENU: &[(Kind, &str)] = &[
@@ -73,6 +80,8 @@ pub const MENU: &[(Kind, &str)] = &[
     (Echo, "Estela"),
     (Ramp, "Rampa temporal"),
     (Flow, "Morfosis"),
+    (LumaWipe, "Barrido por luminancia"),
+    (Geodesic, "Barrido geodésico"),
 ];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -156,7 +165,7 @@ impl Spec {
             ),
             softness: matches!(
                 k,
-                Wipe | Ink | Paper | Burn | Metaballs | Shock | Pane | Slit
+                Wipe | Ink | Paper | Burn | Metaballs | Shock | Pane | Slit | LumaWipe | Geodesic
             ),
             intensity: matches!(
                 k,
@@ -174,7 +183,7 @@ impl Spec {
             ),
             center: matches!(
                 k,
-                Burn | Hole | Eclipse | Planet | Shock | Droste | Shatter | Hex
+                Burn | Hole | Eclipse | Planet | Shock | Droste | Shatter | Hex | Geodesic
             ),
             mirror: matches!(
                 k,
@@ -193,6 +202,8 @@ impl Spec {
                     | Hex
                     | Dust
                     | Slit
+                    | LumaWipe
+                    | Geodesic
             ),
         }
     }
@@ -344,6 +355,46 @@ impl Fields {
         Ok(())
     }
 }
+/// Straight-light Rec.709 luma of a premultiplied pixel, clamped to 0..=1.
+/// Transparent pixels read as black (they reveal first in a luma wipe).
+pub fn pixel_luma(p: Pixel) -> f32 {
+    if p.a <= 1e-8 {
+        return 0.;
+    }
+    let s = p.straight();
+    (0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2]).clamp(0., 1.)
+}
+
+/// Normalized geodesic distance from `center` in the Poincaré disk model,
+/// in aspect-corrected frame coordinates. This is the τ coordinate of the
+/// Corriente Geodésica sweep: the reveal front is the level set
+/// `geodesic_field = progress`, so it travels at constant proper velocity
+/// along geodesics and accelerates (in frame coordinates) toward the
+/// edges, where hyperbolic distance grows without bound. 0 at the centre,
+/// 1 at the farthest corner.
+pub fn geodesic_field(u: f32, v: f32, center: [f32; 2], ratio: f32) -> f32 {
+    // Aspect-corrected coordinates, scaled so every frame point lies
+    // strictly inside the unit disk (factor 1.05 of the corner radius).
+    let scale = 1.05 * (0.25 * ratio * ratio + 0.25).sqrt();
+    let disk = |u: f32, v: f32| [(u - 0.5) * ratio / scale, (v - 0.5) / scale];
+    let c = disk(center[0], center[1]);
+    let dist = |p: [f32; 2]| {
+        let d2 = (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2);
+        let denom = (1. - (p[0].powi(2) + p[1].powi(2))).max(1e-6)
+            * (1. - (c[0].powi(2) + c[1].powi(2))).max(1e-6);
+        (1. + 2. * d2 / denom).acosh()
+    };
+    let max = [(0., 0.), (1., 0.), (0., 1.), (1., 1.)]
+        .iter()
+        .map(|&(cu, cv)| dist(disk(cu, cv)))
+        .fold(0., f32::max);
+    if max <= 0. {
+        0.
+    } else {
+        (dist(disk(u, v)) / max).clamp(0., 1.)
+    }
+}
+
 pub fn compose(
     s: Spec,
     i: u64,
@@ -728,6 +779,14 @@ pub fn compose(
                 Ramp => mix(smooth((e - 0.44) / 0.12)),
                 Slit => mix(front(z)),
                 Echo | Flow => mix(e),
+                LumaWipe => {
+                    let y = pixel_luma(a[j]);
+                    mix(front(if s.mirror { 1. - y } else { y }))
+                }
+                Geodesic => {
+                    let d = geodesic_field(u, v, [cx, cy], ratio);
+                    mix(front(if s.mirror { 1. - d } else { d }))
+                }
             };
         }
     }
@@ -771,5 +830,112 @@ mod tests {
                 assert!(out.iter().flat_map(|p| p.rgb).all(f32::is_finite));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod luma_geodesic_tests {
+    use super::*;
+
+    fn spec(kind: Kind) -> Spec {
+        Spec {
+            kind,
+            duration: 11,
+            width: 0,
+            ease: Ease::Linear,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn luma_wipe_reveals_dark_first_exact() {
+        // Outgoing: black | gray | white columns. Incoming: solid red.
+        let a: Vec<Pixel> = [0., 0.5, 1.]
+            .iter()
+            .map(|y| Pixel::from_straight([*y; 3], 1.))
+            .collect();
+        let b = vec![Pixel::from_straight([1., 0., 0.], 1.); 3];
+        let mut out = vec![Pixel::default(); 3];
+        let mut cache = Fields::default();
+        // Progress 0.3 (frame 3 of 11, linear): only black (luma 0) revealed.
+        compose(spec(LumaWipe), 3, 3, 1, &a, &b, &mut out, &mut cache, &|| false).unwrap();
+        assert_eq!(out[0], b[0]);
+        assert_eq!(out[1], a[1]);
+        assert_eq!(out[2], a[2]);
+        // Progress 0.6: black and gray revealed, white not yet.
+        compose(spec(LumaWipe), 6, 3, 1, &a, &b, &mut out, &mut cache, &|| false).unwrap();
+        assert_eq!(out[1], b[1]);
+        assert_eq!(out[2], a[2]);
+        // Mirror reveals bright first.
+        let mirrored = Spec { mirror: true, ..spec(LumaWipe) };
+        compose(mirrored, 3, 3, 1, &a, &b, &mut out, &mut cache, &|| false).unwrap();
+        assert_eq!(out[2], b[2]);
+        assert_eq!(out[0], a[0]);
+        // Softness: width 200 (0.2), progress 0.5, gray luma 0.5 sits at
+        // smooth((0.5*1.2-0.5)/0.2)=smooth(0.5)=0.5 exactly.
+        let soft = Spec { width: 200, ..spec(LumaWipe) };
+        compose(soft, 5, 3, 1, &a, &b, &mut out, &mut cache, &|| false).unwrap();
+        assert!((out[1].rgb[0] - 0.75).abs() < 1e-6 && (out[1].rgb[1] - 0.25).abs() < 1e-6);
+        // Monotonic coverage: revealed fraction never decreases with time
+        // on a luma gradient.
+        let grad: Vec<Pixel> = (0..64)
+            .map(|i| Pixel::from_straight([i as f32 / 63.; 3], 1.))
+            .collect();
+        let red = vec![Pixel::from_straight([1., 0., 0.], 1.); 64];
+        let mut prev = 0usize;
+        for frame in 0..11 {
+            let mut o = vec![Pixel::default(); 64];
+            compose(spec(LumaWipe), frame, 64, 1, &grad, &red, &mut o, &mut cache, &|| false)
+                .unwrap();
+            let revealed = o.iter().filter(|p| **p == red[0]).count();
+            assert!(revealed >= prev, "frame {frame}: {revealed} < {prev}");
+            prev = revealed;
+        }
+        assert_eq!(prev, 64);
+    }
+
+    #[test]
+    fn geodesic_field_properties_measured() {
+        let ratio = 16. / 9.;
+        let center = [0.5, 0.5];
+        assert_eq!(geodesic_field(0.5, 0.5, center, ratio), 0.);
+        // Farthest corner is exactly 1 (all corners equal from centre).
+        for (u, v) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.)] {
+            assert!((geodesic_field(u, v, center, ratio) - 1.).abs() < 1e-6);
+        }
+        // Symmetry left/right and monotonicity along a ray to the corner.
+        let mut prev = 0.;
+        for i in 0..=10 {
+            let t = i as f32 / 10.;
+            let d = geodesic_field(0.5 + 0.5 * t, 0.5 + 0.5 * t, center, ratio);
+            let mirrored = geodesic_field(0.5 - 0.5 * t, 0.5 + 0.5 * t, center, ratio);
+            assert!((d - mirrored).abs() < 1e-6);
+            assert!(d >= prev, "not monotonic at {t}");
+            prev = d;
+        }
+        // Proper-time signature: at half the frame distance to the corner,
+        // the geodesic field is well below the Euclidean fraction 0.5 —
+        // the front covers the outer half faster in frame coordinates.
+        let half = geodesic_field(0.75, 0.75, center, ratio);
+        eprintln!("GEODESIC field at half-distance to corner = {half:.4} (euclidean 0.5)");
+        assert!(half < 0.42, "geodesic field {half} should lag euclidean");
+        // Reveal order in compose: centre first, corners last.
+        let a = vec![Pixel::from_straight([0., 0., 0.], 1.); 9];
+        let b = vec![Pixel::from_straight([1., 1., 1.], 1.); 9];
+        let mut out = vec![Pixel::default(); 9];
+        let mut cache = Fields::default();
+        compose(spec(Geodesic), 2, 3, 3, &a, &b, &mut out, &mut cache, &|| false).unwrap();
+        assert_eq!(out[4], b[4], "centre revealed first");
+        assert_eq!(out[0], a[0], "corner not yet");
+        // Corner pixel centre has field ~0.40, so by progress 0.5 it is in.
+        compose(spec(Geodesic), 5, 3, 3, &a, &b, &mut out, &mut cache, &|| false).unwrap();
+        assert_eq!(out[0], b[0]);
+        compose(spec(Geodesic), 10, 3, 3, &a, &b, &mut out, &mut cache, &|| false).unwrap();
+        assert_eq!(out, b);
+        // Requirements advertise the controls these kinds actually use.
+        assert!(spec(LumaWipe).requirements().softness);
+        assert!(spec(LumaWipe).requirements().mirror);
+        assert!(spec(Geodesic).requirements().center);
+        assert!(spec(Geodesic).requirements().softness);
     }
 }

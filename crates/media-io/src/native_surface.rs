@@ -4,7 +4,7 @@ use douno_core::Result;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Format{Nv12,P010}
 #[derive(Debug)]pub struct Planes{pub y:Vec<u16>,pub u:Vec<u16>,pub v:Vec<u16>,pub bits:u8}
 pub fn unpack(format:Format,width:usize,height:usize,y:&[u8],yp:usize,uv:&[u8],uvp:usize)->Result<Planes>{
- if width==0||height==0||width>8192||height>8192||width%2!=0||height%2!=0{return Err("Unsupported 420 surface geometry".into());}
+ if width==0||height==0||width>8192||height>8192||!width.is_multiple_of(2)||!height.is_multiple_of(2){return Err("Unsupported 420 surface geometry".into());}
  let b=if format==Format::Nv12{1}else{2};let row=width*b;
  if yp<row||uvp<row||yp.checked_mul(height).is_none_or(|n|n>y.len())||uvp.checked_mul(height/2).is_none_or(|n|n>uv.len()){return Err("Invalid surface pitch or extent".into());}
  let sample=|x:&[u8],p:usize|->Result<u16>{if b==1{Ok(u16::from(x[p]))}else{let v=u16::from_le_bytes([x[p],x[p+1]]);if v&63!=0{return Err("P010 padding bits not zero".into());}Ok(v>>6)}};

@@ -1,4 +1,7 @@
 # Craft full engines R2
+
+> **Nota de obsolescencia (2026-12-28):** este documento describe la arquitectura dual Rust 1.85/1.95. Desde la migración a Rust 1.95.0 + edition 2024 hay un solo toolchain para todo el workspace; lo aquí descrito sobre convivencia/separación de toolchains ya no aplica. Se conserva como registro histórico. Ver docs/CORRIENTES.md.
+
 Based on certified R1 merge 3157f9b3176e3264d1da6486e900798c136036ff. No changes to root Cargo.lock or Rust 1.85 toolchain.
 
 ## Color

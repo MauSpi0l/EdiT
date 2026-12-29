@@ -158,9 +158,8 @@ impl<T> Interleaver<T> {
         if s.ended {
             return Err(InterleaveError::Ended(stream));
         }
-        if let Some(previous) = s.last {
-            if order < previous { return Err(InterleaveError::OutOfOrder { stream, order, previous }); }
-        }
+        if let Some(previous) = s.last
+            && order < previous { return Err(InterleaveError::OutOfOrder { stream, order, previous }); }
         s.last = Some(order);
         s.queue.push_back((order, value));
         self.held += 1;
@@ -187,9 +186,8 @@ impl<T> Interleaver<T> {
     pub fn pop(&mut self) -> Result<Option<Released<T>>, InterleaveError> {
         let mut next: Option<(usize, i64)> = None;
         for (i, s) in self.streams.iter().enumerate() {
-            if let Some(&(order, _)) = s.queue.front() {
-                if next.is_none_or(|(_, best)| order < best) { next = Some((i, order)); }
-            }
+            if let Some(&(order, _)) = s.queue.front()
+                && next.is_none_or(|(_, best)| order < best) { next = Some((i, order)); }
         }
         let Some((pick, order)) = next else { return Ok(None) };
         // A stream with nothing queued that has not ended can still deliver a packet at its last

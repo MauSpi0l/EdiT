@@ -46,14 +46,14 @@ fn mutate(p: &mut Project, cmd: &Command) -> Result<()> {
     match cmd {
         Command::Insert{clip,..} => t.clips.push(clip.clone()),
         Command::Remove{id,..} => { let i=index(t,*id)?; guard(&t.clips[i])?; t.clips.remove(i); },
-        Command::Move{id,start_frame,..} => { let i=index(t,*id)?; guard(&t.clips[i])?; t.clips[i].start_frame=*start_frame; },
-        Command::Trim{id,source_start,frames,..} => { let i=index(t,*id)?; guard(&t.clips[i])?; t.clips[i].source_start=*source_start; t.clips[i].frames=*frames; },
-        Command::Lock{id,locked,..} => { let i=index(t,*id)?; t.clips[i].locked=*locked; },
+        Command::Move{id,start_frame,..} => { let i=index(t,*id)?; guard(&t.clips[i])?; t.clips[i].start_frame = *start_frame; },
+        Command::Trim{id,source_start,frames,..} => { let i=index(t,*id)?; guard(&t.clips[i])?; t.clips[i].source_start = *source_start; t.clips[i].frames = *frames; },
+        Command::Lock{id,locked,..} => { let i=index(t,*id)?; t.clips[i].locked = *locked; },
         Command::Split{id,at_frame,new_id,..} => {
             let i=index(t,*id)?; let mut right=t.clips[i].clone(); guard(&right)?;
             let n=at_frame.checked_sub(right.start_frame).ok_or("split before clip")?;
             if n==0 || n>=right.frames { return Err("split outside interior".into()); }
-            t.clips[i].frames=n; right.id=*new_id; right.start_frame=*at_frame;
+            t.clips[i].frames=n; right.id = *new_id; right.start_frame = *at_frame;
             right.source_start=right.source_start.checked_add(profile.samples_at(n)).ok_or("source overflow")?; right.frames-=n; t.clips.push(right);
         },
         Command::RippleTrim{id,delta_frames,..} => {

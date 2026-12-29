@@ -14,8 +14,11 @@ const MAX_EVENTS: usize = 256;
 const MAX_OPS: usize = 64;
 const MAX_DOCUMENT: u64 = 2 * 1024 * 1024;
 const MAX_HISTORY: usize = 32 * 1024 * 1024;
-const MAX_RECORD: u64 = 256 * 1024;
-const MAX_REQUEST: u64 = 64 * 1024;
+// Una propuesta aprobada (estilo con LUT 17³, corrientes con cues) no cabe
+// en 64 KiB; los presupuestos siguen acotados y los journals previos se
+// leen igual (solo se admiten registros mayores, nunca se reinterpretan).
+const MAX_RECORD: u64 = 1024 * 1024;
+const MAX_REQUEST: u64 = 256 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -25,6 +28,11 @@ pub enum Edit {
     DefineRole{id:String,label:crate::roles::Label}, AssignRole{id:String,role:String},
     Assembly { prefix:String, cuts:Vec<i64>, remove:Vec<[i64;2]> },
     Splice { plan: Splice },
+    /// Varios splices en una sola transacción (ripple/overwrite
+    /// multi-segmento): se aplican en orden, con `at` estrictamente
+    /// creciente y la misma política sync; puede seguirle solo
+    /// `SetTransition` entre los segmentos colocados.
+    SpliceBatch { plans: Vec<Splice> },
     SetSequenceRate { num:u32, den:u32, #[serde(default)] floor_boundaries:bool },
     RegisterMedia { media: super::media_ingestion::Record },
     ReplaceWithDerivative { id:String, media:super::media_ingestion::Record },
@@ -52,6 +60,17 @@ pub enum Edit {
     SetSceneProgram { program:Option<serde_json::Value> },
     SetTimelineColor { adjustment:super::timeline_color::Adjustment },
     RemoveTimelineColor { id:String },
+    MoveTimelineColor { id:String, position:usize },
+    DuplicateTimelineColor { id:String, new_id:String },
+    SetPrimitive { registro:super::primitivas::Registro },
+    /// Aplica de verdad un plan aprobado de estilo/corrientes (cortes +
+    /// LUT/grade + ganancia de mezcla) en una sola transacción; si no
+    /// califica, abstención sin publicar nada parcial.
+    ApplyPrimitivePlan { registro:super::primitivas::Registro },
+    RemovePrimitive { id:String },
+    MovePrimitive { id:String, position:usize },
+    DuplicatePrimitive { id:String, new_id:String },
+    SetPrimitiveEnabled { id:String, enabled:bool },
     SetColorProgram { id:String, source_sha256:String, program:douno_linear_render::color_program::Program },
     SetMotion { id:String, source_sha256:String, motion:super::timeline_effects::Motion },
     SetContourMask { id:String, source_sha256:String, loops_ppm:Vec<Vec<[u32;2]>> },
@@ -147,7 +166,9 @@ fn related(d: &migration::Document, id: &str) -> Result<HashSet<String>> {
 pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::Document> {
     if ops.is_empty() || ops.len() > MAX_OPS { return Err(err("Transaction must contain 1–64 operations")); }
     if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetTrackLocked{..}|Edit::SetRotoMask{..}|Edit::SetRasterMask{..}|Edit::SetContourMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
-    if ops.len()!=1 && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..}|Edit::ReplaceWithDerivative{..}|Edit::RippleRange{..}|Edit::CompactTrack{..}|Edit::MoveVideoPolicy{..}|Edit::ActivateSequence{..}|Edit::DuplicateSequence{..}|Edit::PermuteVideo{..}|Edit::StackVideo{..}|Edit::CameraCuts{..}|Edit::ChangeCamera{..}|Edit::SetPrimaryStoryline{..}|Edit::SetConnection{..}|Edit::PositionVideo{..})){return Err(err("Advanced trim must be its own transaction"))}
+    let splice_batch_transitions=matches!(ops.first(),Some(Edit::SpliceBatch{..}))
+        && ops[1..].iter().all(|op|matches!(op,Edit::SetTransition{..}));
+    if ops.len()!=1 && !splice_batch_transitions && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SpliceBatch{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..}|Edit::ReplaceWithDerivative{..}|Edit::RippleRange{..}|Edit::CompactTrack{..}|Edit::MoveVideoPolicy{..}|Edit::ActivateSequence{..}|Edit::DuplicateSequence{..}|Edit::PermuteVideo{..}|Edit::StackVideo{..}|Edit::CameraCuts{..}|Edit::ChangeCamera{..}|Edit::SetPrimaryStoryline{..}|Edit::SetConnection{..}|Edit::PositionVideo{..}|Edit::ApplyPrimitivePlan{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.check_edit()?;
     let mut d = document.clone();
     for op in ops {mutate(&mut d,op)?;}
@@ -169,6 +190,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     crate::transitions::plan(&d)?;
     if !switching{ranges::validate_locks(document,&d)?;}
     super::organization::validate_active(&d)?;
+    super::primitivas::validate_all(&d)?;
     super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
     for fx in d.effects.values().filter(|e|e.domain=="title_style_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;let Edit::SetTitleStyle{id,style}=op else{return Err(err("Invalid title style"))};title_style_binding(&d,&id,&style)?;}
     for fx in d.effects.values().filter(|e|e.domain=="graphic_matte_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;graphic_matte_binding(&d,&op)?;}
@@ -198,6 +220,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::SetSequenceRate{num,den,floor_boundaries}=>{if super::timeline_color::scene(d)?.is_some()||!super::timeline_color::read(d)?.is_empty(){return Err(err("Remove timeline color intervals before changing sequence rate"))}super::timebase::change(d,*num,*den,*floor_boundaries)?;},
             Edit::Assembly{prefix,cuts,remove}=>assembly::apply_plan(d,prefix,cuts,remove)?,
             Edit::Splice{plan}=>splice::apply_splice(d,plan)?,
+            Edit::SpliceBatch{plans}=>splice::apply_splice_batch(d,plans)?,
             Edit::SetTrackLocked{track,locked}=>ranges::set_lock(d,track,*locked)?,
             Edit::RippleRange{prefix,start,end,tracks}=>ranges::ripple_range(d,prefix,*start,*end,tracks)?,
             Edit::CompactTrack{track}=>ranges::compact(d,track)?,
@@ -251,6 +274,14 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::SetSceneProgram{program}=>super::timeline_color::set_scene(d,program.as_ref())?,
             Edit::SetTimelineColor{adjustment}=>super::timeline_color::set(d,adjustment)?,
             Edit::RemoveTimelineColor{id}=>super::timeline_color::remove(d,id)?,
+            Edit::MoveTimelineColor{id,position}=>super::timeline_color::reorder(d,id,*position)?,
+            Edit::DuplicateTimelineColor{id,new_id}=>super::timeline_color::duplicate(d,id,new_id)?,
+            Edit::SetPrimitive{registro}=>super::primitivas::set(d,registro)?,
+            Edit::ApplyPrimitivePlan{registro}=>super::primitivas::aplicar_plan(d,registro)?,
+            Edit::RemovePrimitive{id}=>super::primitivas::remove(d,id)?,
+            Edit::MovePrimitive{id,position}=>super::primitivas::reorder(d,id,*position)?,
+            Edit::DuplicatePrimitive{id,new_id}=>super::primitivas::duplicate(d,id,new_id)?,
+            Edit::SetPrimitiveEnabled{id,enabled}=>super::primitivas::set_enabled(d,id,*enabled)?,
             Edit::SetColorProgram{id,source_sha256,program}=>{
                 let(t,i)=locate(d,id)?;if d.sequence.tracks[t].role!=Role::Video{return Err(err("Grade requires video"))}
                 let item=&mut d.sequence.tracks[t].items[i];
@@ -557,6 +588,7 @@ fn affected(a: &migration::Document, b: &migration::Document) -> Vec<String> {
     }
     let old = index(a); let new = index(b);
     let color_changed=super::timeline_color::changed(a,b);
+    let primitivas_changed=super::primitivas::changed(a,b);
     let video_order=|d:&migration::Document|d.sequence.tracks.iter().filter(|t|t.role==Role::Video).map(|t|t.id.clone()).collect::<Vec<_>>();
     let old_order=video_order(a);let new_order=video_order(b);
     let stack_changed=old_order.len()==new_order.len()&&old_order!=new_order&&old_order.iter().all(|id|new_order.contains(id));
@@ -564,6 +596,7 @@ fn affected(a: &migration::Document, b: &migration::Document) -> Vec<String> {
     ids.into_iter().filter(|id| {
         if old.get(id)!=new.get(id){return true}
         if color_changed&&new.get(id).is_some_and(|(track,_)|b.sequence.tracks.iter().any(|t|t.role==Role::Video&&t.id==*track)){return true}
+        if primitivas_changed.iter().any(|x|x==id){return true}
         if stack_changed&&new.get(id).is_some_and(|(track,_)|b.sequence.tracks.iter().any(|t|t.role==Role::Video&&t.id==*track)){return true}
         // Ownership changes matter for an intact graphic moved by Split, even when its interval is unchanged.
         if let Some((_,item))=new.get(id){if item.effects.iter().any(|fx|a.effects.get(fx)!=b.effects.get(fx)){return true}if let Source::Composition(c)=&item.source{return a.sequence.compositions.get(c)!=b.sequence.compositions.get(c)}}

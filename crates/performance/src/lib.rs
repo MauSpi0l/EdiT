@@ -12,3 +12,5 @@ pub fn detect()->Policy{choose(std::thread::available_parallelism().map(|v|v.get
 #[derive(Clone,Debug,Serialize)]pub struct Governor{pub policy:Policy,pub ewma_ms:Option<f64>,pub slow:u32,pub fast:u32,pub observations:u64}
 impl Governor{pub fn new(policy:Policy)->Self{Self{policy,ewma_ms:None,slow:0,fast:0,observations:0}}pub fn observe(&mut self,ms:f64,target:f64){if !ms.is_finite()||ms<0.||!target.is_finite()||target<=0.{return}let ew=self.ewma_ms.map_or(ms,|old|old*0.85+ms*0.15);self.ewma_ms=Some(ew);self.observations+=1;if ew>target*1.2{self.slow=self.slow.saturating_add(1);self.fast=0;}else if ew<target*0.55{self.fast=self.fast.saturating_add(1);self.slow=0;}else{self.fast=0;self.slow=0;}let old=self.policy.preview_max_side;self.policy.adapt_preview(ew,target,self.slow.max(self.fast));if old!=self.policy.preview_max_side{self.fast=0;self.slow=0;}}}
 #[cfg(test)]mod governor_tests{use super::*;#[test]fn sustained(){let mut g=Governor::new(choose(8,Some(8192)));for _ in 0..7{g.observe(100.,33.);}assert_eq!(g.policy.preview_max_side,960);g.observe(100.,33.);assert_eq!(g.policy.preview_max_side,640);}}
+
+pub mod planificador;

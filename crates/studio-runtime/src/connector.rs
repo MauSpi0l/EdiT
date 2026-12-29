@@ -114,7 +114,7 @@ pub(crate) fn encode_rgb48(timeline:&core::Project,frames:u64,dir:&Path,r:&Runne
     let mut child=Encoder(Some(cmd.spawn()?));let mut pipe=child.0.as_mut().unwrap().stdin.take().ok_or_else(||err("Encoder stdin unavailable"))?;
     let mut rgb=Vec::new();let bytes=w as usize*h as usize*6;
     for f in 0..frames{r.check()?;frame(f,&mut rgb)?;if rgb.len()!=bytes{return Err(err("Invalid encoder frame length"))}pipe.write_all(&rgb)?;}
-    drop(pipe);let status=loop{r.check()?;if let Some(s)=child.0.as_mut().unwrap().try_wait()?{break s}std::thread::sleep(Duration::from_millis(25));};child.0.take();
+    drop(pipe);let began=std::time::Instant::now();let status=loop{r.check()?;if let Some(s)=child.0.as_mut().unwrap().try_wait()?{break s}if began.elapsed()>r.timeout{return Err(err(format!("Native encoding timed out after {}s",r.timeout.as_secs())))}std::thread::sleep(Duration::from_millis(25));};child.0.take();
     if !status.success(){return Err(err(format!("Native encoding failed: {}",fs::read_to_string(log).unwrap_or_default())))}Ok(())
 }
 

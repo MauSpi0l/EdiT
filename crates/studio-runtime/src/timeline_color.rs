@@ -8,13 +8,28 @@ const KEY:&str="_edit_color_adjustments_v1";
 pub struct Adjustment{pub id:String,pub name:String,pub start:u64,pub end:u64,pub enabled:bool,pub grade:VisualGrade}
 impl Adjustment{
  pub fn compile(&self,frames:u64)->Result<ColorLayer>{
-  if self.id.is_empty()||self.id.len()>128||!self.id.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_:".contains(&b))||self.name.is_empty()||self.name.chars().count()>80||self.name.chars().any(char::is_control)||self.start>=self.end||self.end>frames{return Err(err("Invalid color adjustment interval or identity"))}
+  if self.id.is_empty()||self.id.len()>128||!self.id.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_:".contains(&b))||self.name.trim().is_empty()||self.name.chars().count()>80||self.name.chars().any(char::is_control)||self.start>=self.end||self.end>frames{return Err(err("Invalid color adjustment interval or identity"))}
   if self.grade.spatial.is_some(){return Err(err("Source-space color masks cannot be copied to a sequence adjustment"))}let mut layer=self.grade.compile(self.end-self.start)?;
   layer.name=self.name.clone();layer.start_frame=self.start;layer.end_frame=Some(self.end);layer.enabled=self.enabled;
   // Existing mask tracking expects global frame positions for global layers.
   for k in &mut layer.mask_keys{k.frame=k.frame.checked_add(self.start).ok_or("Color adjustment key overflow")?;}
   if !layer.validate(){return Err(err("Invalid timeline color adjustment"))}Ok(layer)
  }
+}
+/// A layer as a shareable look file (`.editlook`): grade only, no interval.
+/// Layers with clip-bound grade parts are rejected by look validation.
+pub fn look_of(a:&Adjustment)->Result<douno_linear_render::look_file::LookFile>{
+ let look=douno_linear_render::look_file::LookFile::new(a.name.clone(),a.grade.clone());
+ look.validate()?;Ok(look)
+}
+/// A shared look as a new adjustment layer over `[start,end)`. A look with an
+/// embedded LUT is rejected here: sequence layers carry grades, and silently
+/// dropping the LUT would change the look.
+pub fn adjustment_from_look(look:&douno_linear_render::look_file::LookFile,id:&str,start:u64,end:u64,frames:u64)->Result<Adjustment>{
+ look.validate()?;
+ if look.lut_cube.is_some(){return Err(err("Look with LUT cannot become a sequence layer yet"))}
+ let a=Adjustment{id:id.into(),name:look.name.clone(),start,end,enabled:true,grade:look.grade.clone()};
+ a.compile(frames)?;Ok(a)
 }
 pub fn read(d:&migration::Document)->Result<Vec<Adjustment>>{
  let entries:Vec<Adjustment>=match d.settings.get(KEY){Some(v)=>serde_json::from_value(v.clone())?,None=>vec![]};
@@ -33,10 +48,51 @@ pub(crate) fn set(d:&mut migration::Document,a:&Adjustment)->Result<()>{
 pub(crate) fn remove(d:&mut migration::Document,id:&str)->Result<()>{
  let mut entries=read(d)?;let n=entries.len();entries.retain(|v|v.id!=id);if entries.len()==n{return Err(err("Unknown timeline color adjustment"))}write(d,entries)
 }
+/// Layer order is application order (the last layer applies last), so moving a
+/// layer is a real edit, journaled like any other. `position` is the final
+/// index in the stack, 0 = applied first.
+pub(crate) fn reorder(d:&mut migration::Document,id:&str,position:usize)->Result<()>{
+ let mut entries=read(d)?;reorder_entries(&mut entries,id,position)?;write(d,entries)
+}
+fn reorder_entries(entries:&mut Vec<Adjustment>,id:&str,position:usize)->Result<()>{
+ let i=entries.iter().position(|v|v.id==id).ok_or("Unknown timeline color adjustment")?;
+ if position>=entries.len(){return Err(err("Color adjustment position out of range"))}
+ let a=entries.remove(i);entries.insert(position,a);Ok(())
+}
+/// Duplicate a layer directly above the original (applied right after it),
+/// with a fresh id supplied by the caller. The copy keeps interval, grade
+/// and enabled state; the name gains a suffix within the 80-char budget.
+pub(crate) fn duplicate(d:&mut migration::Document,id:&str,new_id:&str)->Result<()>{
+ let mut entries=read(d)?;duplicate_entry(&mut entries,id,new_id)?;
+ entries.iter().find(|v|v.id==new_id).unwrap().compile(d.sequence.frames.try_into()?)?;
+ write(d,entries)
+}
+fn duplicate_entry(entries:&mut Vec<Adjustment>,id:&str,new_id:&str)->Result<()>{
+ if entries.len()>=16{return Err(err("Timeline color adjustment budget"))}
+ let i=entries.iter().position(|v|v.id==id).ok_or("Unknown timeline color adjustment")?;
+ if entries.iter().any(|v|v.id==new_id){return Err(err("Duplicate color adjustment"))}
+ let mut copy=entries[i].clone();copy.id=new_id.into();
+ let suffix=" copia";let room=80usize.saturating_sub(suffix.chars().count());
+ copy.name=format!("{}{suffix}",copy.name.chars().take(room).collect::<String>().trim_end());
+ entries.insert(i+1,copy);Ok(())
+}
 pub(crate) fn layers(d:&migration::Document)->Result<Vec<ColorLayer>>{let frames=d.sequence.frames.try_into()?;read(d)?.iter().map(|a|a.compile(frames)).collect()}
 pub(crate) fn changed(a:&migration::Document,b:&migration::Document)->bool{a.settings.get(SCENE_KEY)!=b.settings.get(SCENE_KEY)||a.settings.get(KEY)!=b.settings.get(KEY)||a.settings.get(FILM_KEY)!=b.settings.get(FILM_KEY)||a.settings.get(CAMERA_KEY)!=b.settings.get(CAMERA_KEY)}
 #[cfg(test)]mod tests{use super::*;
  #[test]fn bounded_non_destructive_layer(){let a=Adjustment{id:"grade:one".into(),name:"Exposure".into(),start:2,end:4,enabled:true,grade:VisualGrade{exposure_milli_ev:500,..Default::default()}};let l=a.compile(6).unwrap();assert!(l.active(1).is_none()&&l.active(2).is_some()&&l.active(3).is_some()&&l.active(4).is_none());assert!(a.compile(3).is_err());}
+ #[test]fn reorder_and_duplicate_layers(){let mk=|id:&str,name:&str|Adjustment{id:id.into(),name:name.into(),start:0,end:4,enabled:true,grade:VisualGrade::default()};let mut v=vec![mk("grade:1","A"),mk("grade:2","B"),mk("grade:3","C")];
+  reorder_entries(&mut v,"grade:1",2).unwrap();assert_eq!(v.iter().map(|a|a.id.as_str()).collect::<Vec<_>>(),["grade:2","grade:3","grade:1"]);
+  assert!(reorder_entries(&mut v,"grade:1",3).is_err());assert!(reorder_entries(&mut v,"grade:x",0).is_err());
+  duplicate_entry(&mut v,"grade:3","grade:4").unwrap();assert_eq!(v.iter().map(|a|a.id.as_str()).collect::<Vec<_>>(),["grade:2","grade:3","grade:4","grade:1"]);assert_eq!(v[2].name,"C copia");
+  assert!(duplicate_entry(&mut v,"grade:3","grade:4").is_err());
+  let mut full:Vec<_>=(0..16).map(|i|mk(&format!("grade:{i}"),"X")).collect();assert!(duplicate_entry(&mut full,"grade:0","grade:99").is_err());}
+ #[test]fn layer_look_bridge_roundtrips(){let a=Adjustment{id:"grade:1".into(),name:"Noche".into(),start:2,end:9,enabled:true,grade:VisualGrade{exposure_milli_ev:-300,saturation_ppm:800000,..Default::default()}};
+  let look=look_of(&a).unwrap();let json=look.to_json().unwrap();
+  let back=douno_linear_render::look_file::LookFile::from_json(&json).unwrap();
+  let layer=adjustment_from_look(&back,"grade:2",0,12,12).unwrap();
+  assert_eq!(layer.grade,a.grade);assert_eq!(layer.name,"Noche");
+  let mut with_lut=back.clone();with_lut.lut_cube=Some("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n".into());
+  assert!(adjustment_from_look(&with_lut,"grade:3",0,12,12).is_err());}
 }
 
 const FILM_KEY:&str="_edit_film_finish_v1";

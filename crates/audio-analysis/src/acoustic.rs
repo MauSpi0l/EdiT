@@ -11,7 +11,7 @@ fn direction(x:&[Stereo])->Result<([f64;2],f64),String>{
  let trace=a+d;if trace<1e-4{return Err("silent calibration".into())}
  let disc=(a-d).hypot(2.*b);let l=(trace+disc)*0.5;let err=(trace-l).max(0.)/trace;
  if err>0.01{return Err("calibration not rank one; moving or mixed speaker".into())}
- let theta=0.5*(2.*b).atan2(a-d);let(mut u,mut v)=(theta.cos(),theta.sin());if u.abs()>=v.abs(){if u<0.{u=-u;v=-v;}}else if v<0.{u=-u;v=-v;}
+ let theta=0.5*(2.*b).atan2(a-d);let(mut u,mut v)=(theta.cos(),theta.sin());if u.abs()>=v.abs(){if u<0.{u = -u; v = -v;}}else if v<0.{u = -u; v = -v;}
  Ok(([u,v],err))
 }
 pub fn fit(a:&[Stereo],b:&[Stereo])->Result<SpatialFit,String>{
@@ -73,7 +73,7 @@ pub fn delayed_prediction(x:&[Stereo],strength:f32,cancel:&dyn Fn()->bool)->Resu
     let mut a=[[0f64;DIM];DIM];let mut b=[0f64;DIM];
     for f in DELAY+TAPS-1..frames{
      let (yr,yi)=z[f*BINS+k];let (er,ei)=clean[f*BINS+k];let wt=1./(f64::from(er).powi(2)+f64::from(ei).powi(2)).max(mean*0.03);
-     let mut r=[0.;DIM];let mut im=[0.;DIM];for t in 0..TAPS{let (u,v)=z[(f-DELAY-t)*BINS+k];r[2*t]=f64::from(u);r[2*t+1]=-f64::from(v);im[2*t]=f64::from(v);im[2*t+1]=f64::from(u);}
+     let mut r=[0.;DIM];let mut im=[0.;DIM];for t in 0..TAPS{let (u,v)=z[(f-DELAY-t)*BINS+k];r[2*t]=f64::from(u);r[2*t+1] = -f64::from(v);im[2*t]=f64::from(v);im[2*t+1]=f64::from(u);}
      for i in 0..DIM{b[i]+=wt*(r[i]*f64::from(yr)+im[i]*f64::from(yi));for j in 0..DIM{a[i][j]+=wt*(r[i]*r[j]+im[i]*im[j]);}}
     }
     let ridge=(0..DIM).map(|i|a[i][i]).sum::<f64>()*0.02/DIM as f64+1e-8;for i in 0..DIM{a[i][i]+=ridge;}

@@ -50,7 +50,7 @@ pub fn frames_to_fields(frame:i64,rate:Rate,df:bool)->Result<Fields,Error>{
 /// Adapted inverse with rejection of nonexistent drop-frame labels and overflow.
 pub fn fields_to_frames(f:Fields,rate:Rate,df:bool)->Result<i64,Error>{
  let(base,drop)=params(rate,df)?;
- if f.minutes>=60||f.seconds>=60||i128::from(f.frames)>=base||(drop!=0&&f.minutes%10!=0&&f.seconds==0&&i128::from(f.frames)<drop){return Err(Error::InvalidFields)}
+ if f.minutes>=60||f.seconds>=60||i128::from(f.frames)>=base||(drop!=0&&!f.minutes.is_multiple_of(10)&&f.seconds==0&&i128::from(f.frames)<drop){return Err(Error::InvalidFields)}
  let minutes=i128::from(f.hours)*60+i128::from(f.minutes);
  let n=(minutes*60+i128::from(f.seconds))*base+i128::from(f.frames)-drop*(minutes-minutes/10);
  i64::try_from(if f.negative{-n}else{n}).map_err(|_|Error::Overflow)

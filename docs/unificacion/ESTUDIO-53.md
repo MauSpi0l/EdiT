@@ -160,7 +160,7 @@ El [candidato de color y audio del PR 139](../COLOR-AUDIO-139.md) actualiza las 
 
 ## Cómo repetir la comprobación
 
-Con Rust 1.85 y FFmpeg con ffprobe, libx264 y codificación MP3 en PATH. Los ensayos de escritorio envían eventos a egui, usan archivos reales y leen la salida con FFmpeg. En Linux, la compilación de audio requiere cabeceras ALSA.
+Con Rust 1.95 y FFmpeg con ffprobe, libx264 y codificación MP3 en PATH. Los ensayos de escritorio envían eventos a egui, usan archivos reales y leen la salida con FFmpeg. En Linux, la compilación de audio requiere cabeceras ALSA.
 
 ```sh
 cargo test --locked -p douno-core

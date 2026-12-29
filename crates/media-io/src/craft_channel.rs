@@ -42,7 +42,7 @@ fn fixed<const N:usize>(data:&[u8],at:usize)->Result<[u8;N]>{data.get(at..at+N).
 /// Borrowed, fully validated wire payload. No per-frame allocation or pixel copying.
 pub struct BatchView<'a>{pub width:u32,pub height:u32,pub timescale:u32,data:&'a[u8],count:usize,size:usize}
 impl<'a> BatchView<'a>{
- pub fn frames(&self)->impl Iterator<Item=(i64,&'a[u8])>+'a{
+ pub fn frames(&self)->impl Iterator<Item=(i64,&'a[u8])>+'a + use<'a>{
   let(data,size,count)=(self.data,self.size,self.count);
   (0..count).map(move|i|{let at=24+i*(size+8);(i64::from_le_bytes(data[at..at+8].try_into().unwrap()),&data[at+8..at+8+size])})
  }

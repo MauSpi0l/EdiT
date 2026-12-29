@@ -125,16 +125,21 @@ impl<'a> FrameIndex<'a>{
 }
 
 
-/// Experimental piecewise-linear playback speed, anchored to the existing
-/// absolute editorial clock. Rates are per mille. Integral is accumulated in
-/// 1/2000 sample units at knots; never round each segment independently.
-/// This maps time only: no decoding, audio stretch, journal edit or rendering.
+/// Editorial admission policy over the single τ(t) authority
+/// (`douno_core::tau::Tau`): piecewise-linear playback speed anchored to
+/// absolute editorial frame boundaries on the 48 kHz clock. Rates are per
+/// mille, restricted to 0.5x–2x with 2–64 knots so the map is strictly
+/// monotone and invertible. There is no duration window below the
+/// two-hour editorial budget: a ten-minute ramp is the same map, evaluated
+/// segment by segment, never rounded per segment. This maps time only:
+/// no decoding, audio stretch, journal edit or rendering.
 #[derive(Clone, Debug)]
 pub struct SpeedRamp {
     clock: Clock,
     first_frame: u64,
     last_frame: u64,
-    samples: Vec<(u64, u32, u128)>,
+    knots: Vec<(u64, u32)>,
+    tau: douno_core::tau::Tau,
 }
 impl SpeedRamp {
     pub fn new(clock: Clock, knots: &[(u64, u32)]) -> Result<Self> {
@@ -145,22 +150,20 @@ impl SpeedRamp {
         }
         let (first_frame, last_frame) = (knots[0].0, knots[knots.len()-1].0);
         clock.check_duration(last_frame)?;
-        let duration = clock.span(first_frame, last_frame)?;
-        if duration == 0 || duration > 30*48000 {
-            return Err(err("Speed ramp exceeds 30-second sample budget"));
+        if clock.span(first_frame, last_frame)? == 0 {
+            return Err(err("Invalid speed ramp knots"));
         }
-        let mut samples = Vec::with_capacity(knots.len());
-        let mut prefix = 0u128;
-        for (i, &(frame, rate)) in knots.iter().enumerate() {
-            let sample = clock.span(first_frame, frame)?;
-            if i > 0 {
-                let (prev_sample, prev_rate, _): (u64, u32, u128) = samples[i-1];
-                prefix += u128::from(sample-prev_sample)*u128::from(prev_rate+rate);
-            }
-            samples.push((sample, rate, prefix));
-        }
-        Ok(Self {clock, first_frame, last_frame, samples})
+        let admitted: Vec<(u64, i32)> =
+            knots.iter().map(|&(f, r)| (f, r as i32)).collect();
+        let tau = douno_core::tau::Tau::from_frame_knots(clock.rate, &admitted)?;
+        Ok(Self { clock, first_frame, last_frame, knots: knots.to_vec(), tau })
     }
+    /// The underlying τ map: one authority for phase, rate and inverse.
+    pub fn tau(&self) -> &douno_core::tau::Tau { &self.tau }
+    /// Admitted knots as `(frame, rate_permille)`, in order.
+    pub fn knots(&self) -> &[(u64, u32)] { &self.knots }
+    pub fn first_frame(&self) -> u64 { self.first_frame }
+    pub fn last_frame(&self) -> u64 { self.last_frame }
     /// Exact source offset in sample units (whole, numerator, denominator).
     pub fn phase_at_frame(&self, frame: u64) -> Result<(u64, u64, u64)> {
         if frame < self.first_frame || frame > self.last_frame {
@@ -169,25 +172,28 @@ impl SpeedRamp {
         self.phase_at_sample(self.clock.span(self.first_frame, frame)?)
     }
     pub fn phase_at_sample(&self, sample: u64) -> Result<(u64, u64, u64)> {
-        let last = self.samples.last().ok_or("Missing speed ramp")?;
-        if sample > last.0 {return Err(err("Sample outside speed ramp"));}
-        let i = self.samples.partition_point(|k| k.0 <= sample)-1;
-        let (a, ra, prefix) = self.samples[i];
-        let (num, den) = if i+1 == self.samples.len() {
-            (prefix, 2000u128)
-        } else {
-            let (b, rb, _) = self.samples[i+1];
-            let d = u128::from(b-a);
-            let x = u128::from(sample-a);
-            // Integral over a linear segment, positive even for deceleration.
-            (prefix*d + x*(u128::from(ra)*(2*d-x)+u128::from(rb)*x), 2000*d)
-        };
-        Ok((u64::try_from(num/den)?,u64::try_from(num%den)?,u64::try_from(den)?))
+        let (whole, rem, den) = self.tau.phase_at(sample)?;
+        Ok((u64::try_from(whole)?, rem, den))
+    }
+    /// Exact instantaneous rate r(frame) in per mille as a rational
+    /// `(numerator, denominator)`: the derivative of τ, never sampled
+    /// from finite differences.
+    pub fn rate_permille_at_frame(&self, frame: u64) -> Result<(i64, u64)> {
+        if frame < self.first_frame || frame > self.last_frame {
+            return Err(err("Frame outside speed ramp"));
+        }
+        let (num, den) = self.tau.rate_at(self.clock.span(self.first_frame, frame)?)?;
+        Ok((num, den.checked_mul(1_000_000).ok_or("Rate denominator overflow")?))
+    }
+    /// τ⁻¹ floor: largest timeline sample offset whose exact phase is at
+    /// or below `phase_num / phase_den` source samples.
+    pub fn sample_at_phase(&self, phase_num: i128, phase_den: u128) -> Result<u64> {
+        Ok(self.tau.inverse_floor(phase_num, phase_den)?)
     }
     /// Conservative exclusive coverage: reserve a fractional last sample.
     pub fn coverage_through_frame(&self, frame: u64) -> Result<u64> {
         let (whole, rem, _) = self.phase_at_frame(frame)?;
-        Ok(whole+u64::from(rem != 0))
+        Ok(whole + u64::from(rem != 0))
     }
     pub fn consumed_samples(&self) -> Result<u64> {
         self.coverage_through_frame(self.last_frame)
@@ -235,6 +241,27 @@ mod progressive_speed_tests {
         assert!(r.picture(&p,2,0).is_err());
         assert!(SpeedRamp::new(c,&[(0,1000),(0,2000)]).is_err());
         assert!(SpeedRamp::new(c,&[(0,499),(2,1000)]).is_err());
-        assert!(SpeedRamp::new(c,&[(0,1000),(1801,1000)]).is_err());
+        assert!(SpeedRamp::new(c,&[(0,1000),(1801,1000)]).is_ok());
+        assert!(SpeedRamp::new(c,&[(0,1000),(432001,1000)]).is_err());
+    }
+
+    #[test]
+    fn ten_minute_ramp_no_window() {
+        // 10 minutes at 30 fps: 1x -> 1.5x -> 1x, mean rate 1.25x over
+        // 28_800_000 timeline samples consumes exactly 36_000_000.
+        let c = Clock::new(Rate::FPS_30).unwrap();
+        let r = SpeedRamp::new(c, &[(0,1000),(9000,1500),(18000,1000)]).unwrap();
+        assert_eq!(r.consumed_samples().unwrap(), 36_000_000);
+        assert_eq!(r.coverage_through_frame(9000).unwrap(), 18_000_000);
+        // Derivative at the peak knot is exactly 1500 permille.
+        let (num, den) = r.rate_permille_at_frame(9000).unwrap();
+        assert_eq!(num, 1500 * den as i64);
+        // Inverse of the exact midpoint phase returns the midpoint sample.
+        let (whole, rem, den) = r.phase_at_frame(9000).unwrap();
+        let num = i128::from(whole) * i128::from(den) + i128::from(rem);
+        assert_eq!(r.sample_at_phase(num, u128::from(den)).unwrap(), 14_400_000);
+        // Spec roundtrip: the ramp is a persistable editorial decision.
+        let spec = r.tau().to_spec();
+        assert_eq!(douno_core::tau::Tau::from_spec(&spec).unwrap(), *r.tau());
     }
 }

@@ -117,7 +117,7 @@ impl Lut3d {
     }
 
     pub fn to_cube(&self) -> String {
-        Lut { title: self.title.clone(), shaper: None, cube: Some(self.clone()) }.to_cube()
+        Lut { title: self.title.clone(), cube: Some(self.clone()), ..Default::default() }.to_cube()
     }
 
     /// Normalised grid coordinate (0..size-1) of an input value.
@@ -180,11 +180,24 @@ impl Lut3d {
 }
 
 /// A LUT file: an optional 1D table (alone, or as a shaper) and an optional 3D cube.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// `.cube` round-trip is exact: `Lut::parse_cube(&lut.to_cube()) == lut` for every
+/// finite table/domain/title, and writing is idempotent. Data and domain values are
+/// written with the shortest decimal that parses back to the same `f32` bits (the
+/// conventional 6-decimal form when that is already exact). Comments and unknown
+/// vendor keywords are preserved verbatim (hoisted to the header on write; their
+/// original position is not). Two things the Cube spec cannot express — a title
+/// containing `"`/control characters, and a per-channel cube domain next to a 1D
+/// shaper — ride in `#EDIT_…` comment extensions that other readers ignore.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lut {
     pub title: String,
     pub shaper: Option<Lut1d>,
     pub cube: Option<Lut3d>,
+    /// Comment texts (after the `#`), in file order.
+    pub comments: Vec<String>,
+    /// Unknown keyword lines (vendor extensions), verbatim, in file order.
+    pub extensions: Vec<String>,
 }
 
 /// File formats [`Lut::parse`] understands.
@@ -217,7 +230,7 @@ fn floats(line: &str) -> Result<Vec<f32>, String> {
 
 impl Lut {
     pub fn from_cube(cube: Lut3d) -> Self {
-        Lut { title: cube.title.clone(), shaper: None, cube: Some(cube) }
+        Lut { title: cube.title.clone(), cube: Some(cube), ..Default::default() }
     }
 
     /// Parse by format (sniffs `LUT_*_SIZE` for `.cube` when the format is unknown).
@@ -240,8 +253,45 @@ impl Lut {
         let mut range1: Option<[f32; 2]> = None;
         let mut range3: Option<[f32; 2]> = None;
         let mut rows: Vec<[f32; 3]> = Vec::new();
+        let mut comments: Vec<String> = Vec::new();
+        let mut extensions: Vec<String> = Vec::new();
+        let mut title_hex: Option<String> = None;
+        let mut cube_dom: Option<([f32; 3], [f32; 3])> = None;
         for (ln, raw) in text.lines().enumerate() {
-            let line = raw.split('#').next().unwrap_or("").trim();
+            // Split off the comment, except a '#' inside a quoted TITLE.
+            let trimmed = raw.trim_start();
+            let (code, comment) = if trimmed.get(..5).is_some_and(|k| k.eq_ignore_ascii_case("TITLE")) {
+                match trimmed[5..].trim_start().strip_prefix('"').and_then(|q| q.split_once('"')) {
+                    Some((_, after)) => match after.split_once('#') {
+                        Some((_, c)) => (&raw[..raw.len() - c.len() - 1], Some(c)),
+                        None => (raw, None),
+                    },
+                    None => match raw.split_once('#') {
+                        Some((a, c)) => (a, Some(c)),
+                        None => (raw, None),
+                    },
+                }
+            } else {
+                match raw.split_once('#') {
+                    Some((a, c)) => (a, Some(c)),
+                    None => (raw, None),
+                }
+            };
+            if let Some(c) = comment {
+                let c = c.strip_suffix('\r').unwrap_or(c);
+                if let Some(hex) = c.trim().strip_prefix("EDIT_TITLE_HEX ") {
+                    title_hex = Some(hex.trim().to_string());
+                } else if let Some(v) = c.trim().strip_prefix("EDIT_CUBE_DOMAIN ") {
+                    let v = floats(v).map_err(|e| format!("line {}: {e}", ln + 1))?;
+                    if v.len() != 6 {
+                        return Err(format!("line {}: EDIT_CUBE_DOMAIN needs 6 values", ln + 1));
+                    }
+                    cube_dom = Some(([v[0], v[1], v[2]], [v[3], v[4], v[5]]));
+                } else {
+                    comments.push(c.to_string());
+                }
+            }
+            let line = code.trim();
             if line.is_empty() {
                 continue;
             }
@@ -292,8 +342,9 @@ impl Lut {
                         let r = Some([v[0], v[1]]);
                         if key == "LUT_1D_INPUT_RANGE" { range1 = r } else { range3 = r }
                     }
-                    // unknown keywords (vendor extensions) are ignored, as the spec allows
-                    _ => {}
+                    // unknown keywords (vendor extensions) are kept verbatim, as
+                    // the spec allows readers to ignore them; we re-emit them.
+                    _ => extensions.push(line.to_string()),
                 }
                 continue;
             }
@@ -325,18 +376,48 @@ impl Lut {
             let (lo, hi) = dom(range1, true);
             Lut1d { domain_min: lo, domain_max: hi, data: rows[..size1].to_vec() }
         });
+        if let Some(hex) = &title_hex {
+            title = decode_hex_title(hex).ok_or("bad EDIT_TITLE_HEX")?;
+        }
         let cube = (size3 > 0).then(|| {
             // with a shaper in front, the cube sees the shaper's output (0..1 unless stated)
-            let (lo, hi) = dom(range3, !both);
+            let (lo, hi) = cube_dom.unwrap_or_else(|| dom(range3, !both));
             Lut3d { title: title.clone(), size: size3, domain_min: lo, domain_max: hi, data: rows[size1..].to_vec() }
         });
-        Ok(Lut { title, shaper, cube })
+        if let Some(c) = &cube {
+            for d in 0..3 {
+                if c.domain_max[d] <= c.domain_min[d] {
+                    return Err("cube domain maximum must exceed its minimum".into());
+                }
+            }
+        }
+        Ok(Lut { title, shaper, cube, comments, extensions })
     }
 
     pub fn to_cube(&self) -> String {
         let mut s = String::new();
+        for c in &self.comments {
+            for line in c.lines() {
+                let _ = writeln!(s, "#{line}");
+            }
+            if c.is_empty() {
+                let _ = writeln!(s, "#");
+            }
+        }
         if !self.title.is_empty() {
-            let _ = writeln!(s, "TITLE \"{}\"", self.title.replace('"', "'"));
+            if self.title.chars().any(|c| c == '"' || c.is_control()) {
+                // Not expressible in the spec's quoted TITLE; keep a readable
+                // approximation for other tools plus the exact title in hex.
+                let readable: String = self.title.chars().map(|c| if c == '"' || c.is_control() { '\'' } else { c }).collect();
+                let _ = writeln!(s, "TITLE \"{readable}\"");
+                let hex: String = self.title.bytes().map(|b| format!("{b:02x}")).collect();
+                let _ = writeln!(s, "#EDIT_TITLE_HEX {hex}");
+            } else {
+                let _ = writeln!(s, "TITLE \"{}\"", self.title);
+            }
+        }
+        for e in &self.extensions {
+            let _ = writeln!(s, "{e}");
         }
         let both = self.shaper.is_some() && self.cube.is_some();
         if let Some(sh) = &self.shaper {
@@ -347,7 +428,7 @@ impl Lut {
                     // with both tables, DOMAIN_MIN/DOMAIN_MAX belong to the shaper
                     write_domain(&mut s, sh.domain_min, sh.domain_max);
                 } else if sh.domain_min != [0.0; 3] || sh.domain_max != [1.0; 3] {
-                    let _ = writeln!(s, "LUT_1D_INPUT_RANGE {} {}", sh.domain_min[0], sh.domain_max[0]);
+                    let _ = writeln!(s, "LUT_1D_INPUT_RANGE {} {}", fmt_exact(sh.domain_min[0]), fmt_exact(sh.domain_max[0]));
                 }
             } else {
                 write_domain(&mut s, sh.domain_min, sh.domain_max);
@@ -356,15 +437,29 @@ impl Lut {
         if let Some(c) = &self.cube {
             let _ = writeln!(s, "LUT_3D_SIZE {}", c.size);
             if both {
-                if c.domain_min != [0.0; 3] || c.domain_max != [1.0; 3] {
-                    let _ = writeln!(s, "LUT_3D_INPUT_RANGE {} {}", c.domain_min[0], c.domain_max[0]);
+                let uniform = c.domain_min.iter().all(|v| *v == c.domain_min[0]) && c.domain_max.iter().all(|v| *v == c.domain_max[0]);
+                if !uniform {
+                    // DOMAIN_* belong to the shaper and INPUT_RANGE is uniform-only,
+                    // so a per-channel cube domain rides in a comment extension.
+                    let _ = writeln!(
+                        s,
+                        "#EDIT_CUBE_DOMAIN {} {} {} {} {} {}",
+                        fmt_exact(c.domain_min[0]),
+                        fmt_exact(c.domain_min[1]),
+                        fmt_exact(c.domain_min[2]),
+                        fmt_exact(c.domain_max[0]),
+                        fmt_exact(c.domain_max[1]),
+                        fmt_exact(c.domain_max[2])
+                    );
+                } else if c.domain_min != [0.0; 3] || c.domain_max != [1.0; 3] {
+                    let _ = writeln!(s, "LUT_3D_INPUT_RANGE {} {}", fmt_exact(c.domain_min[0]), fmt_exact(c.domain_max[0]));
                 }
             } else {
                 write_domain(&mut s, c.domain_min, c.domain_max);
             }
         }
         for d in self.shaper.iter().flat_map(|l| &l.data).chain(self.cube.iter().flat_map(|l| &l.data)) {
-            let _ = writeln!(s, "{} {} {}", fmt6(d[0]), fmt6(d[1]), fmt6(d[2]));
+            let _ = writeln!(s, "{} {} {}", fmt_exact(d[0]), fmt_exact(d[1]), fmt_exact(d[2]));
         }
         s
     }
@@ -444,7 +539,7 @@ impl Lut {
             Lut1d { domain_min: [0.0; 3], domain_max: [1.0; 3], data }
         });
         let (dmin, dmax) = if uniform { ([lo; 3], [hi; 3]) } else { ([0.0; 3], [1.0; 3]) };
-        Ok(Lut { title: String::new(), shaper, cube: Some(Lut3d { title: String::new(), size: n, domain_min: dmin, domain_max: dmax, data }) })
+        Ok(Lut { shaper, cube: Some(Lut3d { title: String::new(), size: n, domain_min: dmin, domain_max: dmax, data }), ..Default::default() })
     }
 
     /// Write a `.3dl` (10-bit input mesh, 12-bit output). Shapers are baked into the cube.
@@ -493,14 +588,30 @@ impl Lut {
 
 fn write_domain(s: &mut String, lo: [f32; 3], hi: [f32; 3]) {
     if lo != [0.0; 3] || hi != [1.0; 3] {
-        let _ = writeln!(s, "DOMAIN_MIN {} {} {}", lo[0], lo[1], lo[2]);
-        let _ = writeln!(s, "DOMAIN_MAX {} {} {}", hi[0], hi[1], hi[2]);
+        let _ = writeln!(s, "DOMAIN_MIN {} {} {}", fmt_exact(lo[0]), fmt_exact(lo[1]), fmt_exact(lo[2]));
+        let _ = writeln!(s, "DOMAIN_MAX {} {} {}", fmt_exact(hi[0]), fmt_exact(hi[1]), fmt_exact(hi[2]));
     }
 }
 
-fn fmt6(v: f32) -> String {
+/// Exact decimal for an `f32`: the conventional 6-decimal form when it already
+/// parses back to the same bits, otherwise Rust's shortest round-trip decimal.
+/// Either way `fmt_exact(v).parse::<f32>()` is bit-identical to `v` (incl. -0.0).
+fn fmt_exact(v: f32) -> String {
     let s = format!("{v:.6}");
-    if s == "-0.000000" { "0.000000".into() } else { s }
+    if s.parse::<f32>().is_ok_and(|p| p.to_bits() == v.to_bits()) {
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s.is_empty() || s == "-" { "0".into() } else { s.into() }
+    } else {
+        format!("{v}")
+    }
+}
+
+fn decode_hex_title(hex: &str) -> Option<String> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect();
+    String::from_utf8(bytes?).ok()
 }
 
 /// Full-scale value of the smallest common integer depth that holds `v`.
@@ -631,12 +742,13 @@ mod tests {
             title: String::new(),
             shaper: Some(Lut1d { domain_min: [0.0; 3], domain_max: [1.0; 3], data: (0..1024).map(|i| [(i as f32 / 1023.0).powf(2.2); 3]).collect() }),
             cube: None,
+            ..Default::default()
         };
         let back = Lut::parse_cube(&one.to_cube()).unwrap();
         assert_eq!(back.shaper.as_ref().unwrap().size(), 1024);
         assert!((back.apply([0.5; 3])[0] - 0.5f32.powf(2.2)).abs() < 1e-4);
         // shaper + cube
-        let both = Lut { title: "s".into(), shaper: one.shaper.clone(), cube: Some(Lut3d::identity(9)) };
+        let both = Lut { title: "s".into(), shaper: one.shaper.clone(), cube: Some(Lut3d::identity(9)), ..Default::default() };
         let back = Lut::parse_cube(&both.to_cube()).unwrap();
         assert!(back.shaper.is_some() && back.cube.is_some());
         assert!((back.apply([0.5; 3])[1] - 0.5f32.powf(2.2)).abs() < 1e-3);
@@ -726,5 +838,50 @@ mod tests {
         let a = Lut::parse_cube(&format!("\u{feff}TITLE \"x\"\nLUT_3D_SIZE 2\n{rows}")).unwrap();
         assert_eq!(a.title, "x");
         assert!(Lut::parse_cube(&format!("\u{feff}# c\nLUT_3D_SIZE 2\n{rows}")).is_ok());
+    }
+
+    #[test]
+    fn cube_roundtrip_is_bit_exact() {
+        // Values that 6 decimals cannot represent, plus -0.0 and extremes.
+        let mut cube = wild(5);
+        cube.title = "Geodésica \"noche\" #1".into();
+        cube.domain_min = [-0.12345679, 0.0, -1.0 / 3.0];
+        cube.domain_max = [1.0 / 3.0, 2.5, 123456.79];
+        cube.data[0] = [-0.0, 1.0 / 3.0, 0.12345679];
+        cube.data[1] = [1e-7, -2.5e-5, 3.4028235e38];
+        let lut = Lut {
+            title: cube.title.clone(),
+            shaper: Some(Lut1d {
+                domain_min: [-0.5, -0.25, 0.0],
+                domain_max: [1.5, 1.25, 1.0],
+                data: vec![[0.0, -0.0, 1.0 / 7.0], [1.0 / 3.0, 0.5, 2.0 / 3.0], [1.0, 1.0, 1.0]],
+            }),
+            cube: Some(cube),
+            comments: vec![" look propio, sin tienda".into(), "".into(), "segunda línea".into()],
+            extensions: vec!["VENDOR_KEY algo 42".into()],
+        };
+        let text = lut.to_cube();
+        let back = Lut::parse_cube(&text).unwrap();
+        assert_eq!(back, lut);
+        // Writing is idempotent: a second round-trip changes no byte.
+        assert_eq!(back.to_cube(), text);
+        // 1D-only and 3D-only are exact too.
+        for only in [
+            Lut { shaper: lut.shaper.clone(), ..Default::default() },
+            Lut { title: lut.title.clone(), cube: lut.cube.clone(), ..Default::default() },
+        ] {
+            assert_eq!(Lut::parse_cube(&only.to_cube()).unwrap(), only);
+        }
+    }
+
+    #[test]
+    fn cube_comments_and_extensions_survive_parse_write() {
+        let text = "# cabecera\n#\nTITLE \"t\" # nota\nVENDOR_X 1 2\nLUT_3D_SIZE 2 # dos\n0 0 0 # negro\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n# cierre\n";
+        let a = Lut::parse_cube(text).unwrap();
+        assert_eq!(a.comments, [" cabecera", "", " nota", " dos", " negro", " cierre"]);
+        assert_eq!(a.extensions, ["VENDOR_X 1 2"]);
+        let b = Lut::parse_cube(&a.to_cube()).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(b.to_cube(), a.to_cube());
     }
 }

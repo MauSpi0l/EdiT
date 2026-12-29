@@ -1,0 +1,1976 @@
+//! Panel VFX · Motion Graphics experto (fase panel, 2026-12-28).
+//!
+//! Superficie del editor sobre lo que ya existe, sin rehacer la UI:
+//! keying/despill, máscaras feather/trackeadas, tracking, estabilización,
+//! transiciones, freeze/reverse, keyframes de título τ(t), limpieza de
+//! audio, modos de fusión del compositor de clip (`SetMotion`) y capas de
+//! ajuste de color (`SetTimelineColor`) ya entran por el journal con
+//! motivos, digest de aprobación y undo/redo exactos. Este módulo añade
+//! las tres piezas deterministas que faltaban, como clases nuevas del
+//! mismo registro journalado (`primitivas`):
+//!
+//! - `solid`: sólido de color con blend, opacidad por keyframes y easing
+//!   propio, compuesto en la escena motion del render/export.
+//! - `motion_template`: plantilla motion compartible (precomp equivalente):
+//!   capas forma/texto-vectorial con tiempos relativos, easing y
+//!   expresiones opcionales, firmada por digest; se instancia en un frame
+//!   y se compone igual en preview y export.
+//! - `expression`: expresión matemática segura (sin código arbitrario, sin
+//!   bucles, presupuestos duros) que gobierna un parámetro por frame en
+//!   τ local; se muestrea determinista al preparar el render. O, en su
+//!   lugar, un enlace pick-whip: el parámetro sigue al de otra pieza
+//!   del panel (sólido o expresión) con factor y desplazamiento
+//!   declarados, resuelto en cadena sin ciclos y validado contra el
+//!   documento en cada transacción.
+//!
+//! Todo es reversible: quitar el registro o deshacer la transacción
+//! restaura el documento exacto. Nada se hornea en el medio. Si algo no
+//! valida (expresión fuera de cotas, digest alterado, rango imposible),
+//! abstención con motivo: nunca se aplica otra cosa en silencio.
+use super::{commands, err, key, primitivas, Result};
+use douno_motion_graphics as motion;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// Clases nuevas del panel; multi-instancia (varios sólidos/plantillas/
+/// expresiones conviven, a diferencia de las propuestas de secuencia
+/// únicas como corrientes o la pista de subtítulos).
+pub const CLASES_PANEL: [&str; 6] = [
+    "solid",
+    "motion_template",
+    "expression",
+    "scene3d",
+    "cuentagotas",
+    "estilo_animado",
+];
+const MAX_DURACION: u64 = 3600; // 2 min a 30 fps por pieza del panel
+const MAX_CAPAS_PLANTILLA: usize = 64;
+
+// ---------------------------------------------------------------- easing
+/// Easing propio del panel. `geodesica` aproxima la curva hiperbólica
+/// sinh(2t)/sinh(2) —frente que acelera hacia fuera, como la transición
+/// geodésica— con error máximo medido 0.0038 frente a la curva exacta.
+pub fn easing(nombre: &str) -> Option<[f32; 4]> {
+    Some(match nombre {
+        "lineal" => [0., 0., 1., 1.],
+        "suave" => [0.42, 0., 0.58, 1.],
+        "entrada" => [0.42, 0., 1., 1.],
+        "salida" => [0., 0., 0.58, 1.],
+        "geodesica" => [0.7, 0.35, 0.9, 0.8],
+        "geodesica_inversa" => [0.1, 0.2, 0.3, 0.65],
+        _ => return None,
+    })
+}
+pub const EASINGS: [&str; 6] = [
+    "lineal",
+    "suave",
+    "entrada",
+    "salida",
+    "geodesica",
+    "geodesica_inversa",
+];
+/// Curva geodésica exacta sinh(2t)/sinh(2), t en [0,1].
+pub fn ease_geodesica(t: f64) -> f64 {
+    (2.0 * t.clamp(0., 1.)).sinh() / 2.0f64.sinh()
+}
+
+// ------------------------------------------------------------ expresiones
+/// Expresión matemática segura: aritmética, funciones acotadas y ruido
+/// determinista `wiggle`. Sin acceso a nada fuera de sus variables:
+/// `frame` y `tau` (τ local en frames), `t` (segundos a 30 fps), `dur`
+/// (frames) y `pi`. Presupuestos: 512 caracteres, 128 nodos, profundidad
+/// 32; división por cero o resultado no finito = abstención, no un valor
+/// inventado.
+#[derive(Clone, Debug, PartialEq)]
+enum Nodo {
+    Num(f64),
+    Var(&'static str),
+    Neg(Box<Nodo>),
+    Bin(char, Box<Nodo>, Box<Nodo>),
+    Fn(&'static str, Vec<Nodo>),
+}
+
+pub struct ExpresionCompilada {
+    raiz: Nodo,
+    pub nodos: usize,
+}
+
+struct Parser<'a> {
+    s: &'a [u8],
+    i: usize,
+    nodos: usize,
+}
+
+impl Parser<'_> {
+    fn ws(&mut self) {
+        while self.i < self.s.len() && self.s[self.i] == b' ' {
+            self.i += 1;
+        }
+    }
+    fn nodo(&mut self, n: Nodo) -> Result<Nodo> {
+        self.nodos += 1;
+        if self.nodos > 128 {
+            return Err(err("Expresión: presupuesto de 128 nodos"));
+        }
+        Ok(n)
+    }
+    fn expr(&mut self, prof: usize) -> Result<Nodo> {
+        if prof > 32 {
+            return Err(err("Expresión: profundidad máxima 32"));
+        }
+        let mut a = self.termino(prof)?;
+        loop {
+            self.ws();
+            match self.s.get(self.i) {
+                Some(b @ (b'+' | b'-')) => {
+                    let op = *b as char;
+                    self.i += 1;
+                    let b = self.termino(prof)?;
+                    a = self.nodo(Nodo::Bin(op, Box::new(a), Box::new(b)))?;
+                }
+                _ => return Ok(a),
+            }
+        }
+    }
+    fn termino(&mut self, prof: usize) -> Result<Nodo> {
+        let mut a = self.factor(prof)?;
+        loop {
+            self.ws();
+            match self.s.get(self.i) {
+                Some(b @ (b'*' | b'/' | b'%')) => {
+                    let op = *b as char;
+                    self.i += 1;
+                    let b = self.factor(prof)?;
+                    a = self.nodo(Nodo::Bin(op, Box::new(a), Box::new(b)))?;
+                }
+                _ => return Ok(a),
+            }
+        }
+    }
+    fn factor(&mut self, prof: usize) -> Result<Nodo> {
+        let a = self.unario(prof)?;
+        self.ws();
+        if self.s.get(self.i) == Some(&b'^') {
+            self.i += 1;
+            let b = self.factor(prof + 1)?;
+            return self.nodo(Nodo::Bin('^', Box::new(a), Box::new(b)));
+        }
+        Ok(a)
+    }
+    fn unario(&mut self, prof: usize) -> Result<Nodo> {
+        self.ws();
+        if self.s.get(self.i) == Some(&b'-') {
+            self.i += 1;
+            let a = self.unario(prof + 1)?;
+            return self.nodo(Nodo::Neg(Box::new(a)));
+        }
+        self.atomo(prof)
+    }
+    fn atomo(&mut self, prof: usize) -> Result<Nodo> {
+        self.ws();
+        match self.s.get(self.i) {
+            Some(b'(') => {
+                self.i += 1;
+                let a = self.expr(prof + 1)?;
+                self.ws();
+                if self.s.get(self.i) != Some(&b')') {
+                    return Err(err("Expresión: falta )"));
+                }
+                self.i += 1;
+                Ok(a)
+            }
+            Some(b) if b.is_ascii_digit() || *b == b'.' => {
+                let ini = self.i;
+                while self.i < self.s.len()
+                    && (self.s[self.i].is_ascii_digit() || self.s[self.i] == b'.')
+                {
+                    self.i += 1;
+                }
+                let txt = std::str::from_utf8(&self.s[ini..self.i]).unwrap();
+                let v: f64 = txt
+                    .parse()
+                    .map_err(|_| err(format!("Expresión: número inválido {txt}")))?;
+                if !v.is_finite() || v.abs() > 1e6 {
+                    return Err(err("Expresión: número fuera de cotas"));
+                }
+                self.nodo(Nodo::Num(v))
+            }
+            Some(b) if b.is_ascii_alphabetic() || *b == b'_' => {
+                let ini = self.i;
+                while self.i < self.s.len()
+                    && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
+                {
+                    self.i += 1;
+                }
+                let nombre = std::str::from_utf8(&self.s[ini..self.i]).unwrap();
+                self.ws();
+                if self.s.get(self.i) == Some(&b'(') {
+                    self.i += 1;
+                    let mut args = vec![self.expr(prof + 1)?];
+                    loop {
+                        self.ws();
+                        if self.s.get(self.i) == Some(&b',') {
+                            self.i += 1;
+                            args.push(self.expr(prof + 1)?);
+                        } else {
+                            break;
+                        }
+                    }
+                    self.ws();
+                    if self.s.get(self.i) != Some(&b')') {
+                        return Err(err("Expresión: falta ) en función"));
+                    }
+                    self.i += 1;
+                    let (f, aridad): (&'static str, usize) = match nombre {
+                        "sin" => ("sin", 1),
+                        "cos" => ("cos", 1),
+                        "abs" => ("abs", 1),
+                        "sqrt" => ("sqrt", 1),
+                        "min" => ("min", 2),
+                        "max" => ("max", 2),
+                        "clamp" => ("clamp", 3),
+                        "lerp" => ("lerp", 3),
+                        "smoothstep" => ("smoothstep", 3),
+                        "wiggle" => ("wiggle", 3),
+                        _ => return Err(err(format!("Expresión: función desconocida {nombre}"))),
+                    };
+                    if args.len() != aridad {
+                        return Err(err(format!(
+                            "Expresión: {f} exige {aridad} argumentos"
+                        )));
+                    }
+                    self.nodo(Nodo::Fn(f, args))
+                } else {
+                    let v: &'static str = match nombre {
+                        "frame" => "frame",
+                        "tau" => "tau",
+                        "t" => "t",
+                        "dur" => "dur",
+                        "pi" => "pi",
+                        _ => return Err(err(format!("Expresión: variable desconocida {nombre}"))),
+                    };
+                    self.nodo(Nodo::Var(v))
+                }
+            }
+            _ => Err(err("Expresión: carácter inesperado")),
+        }
+    }
+}
+
+pub fn compilar_expresion(texto: &str) -> Result<ExpresionCompilada> {
+    if texto.is_empty() || texto.len() > 512 || texto.chars().any(char::is_control) {
+        return Err(err("Expresión: 1..=512 caracteres sin controles"));
+    }
+    let mut p = Parser {
+        s: texto.as_bytes(),
+        i: 0,
+        nodos: 0,
+    };
+    let raiz = p.expr(0)?;
+    p.ws();
+    if p.i != p.s.len() {
+        return Err(err("Expresión: sobra texto al final"));
+    }
+    Ok(ExpresionCompilada {
+        raiz,
+        nodos: p.nodos,
+    })
+}
+
+/// Ruido de valor determinista: hash entero de (semilla, celda), suavizado
+/// cúbico entre celdas. Mismo resultado en cada máquina y corrida.
+fn wiggle(freq: f64, amp: f64, seed: f64, t: f64) -> f64 {
+    let celda = |k: i64| -> f64 {
+        let mut h = (seed as i64 as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (k as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        h ^= h >> 29;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 32;
+        (h % 20001) as f64 / 10000.0 - 1.0
+    };
+    let x = t * freq;
+    let k = x.floor() as i64;
+    let f = x - k as f64;
+    let s = f * f * (3. - 2. * f);
+    amp * (celda(k) + (celda(k + 1) - celda(k)) * s)
+}
+
+impl ExpresionCompilada {
+    /// Evalúa en el frame local `frame` de una pieza de `dur` frames.
+    /// τ local = frame (la pieza vive en tiempo de secuencia; el τ del
+    /// clip dueño ya gobierna los keyframes de título).
+    pub fn eval(&self, frame: u64, dur: u64) -> Result<f64> {
+        fn ev(n: &Nodo, frame: u64, dur: u64) -> Result<f64> {
+            let v = match n {
+                Nodo::Num(v) => *v,
+                Nodo::Var("frame" | "tau") => frame as f64,
+                Nodo::Var("t") => frame as f64 / 30.,
+                Nodo::Var("dur") => dur as f64,
+                Nodo::Var(_) => std::f64::consts::PI,
+                Nodo::Neg(a) => -ev(a, frame, dur)?,
+                Nodo::Bin(op, a, b) => {
+                    let (a, b) = (ev(a, frame, dur)?, ev(b, frame, dur)?);
+                    match op {
+                        '+' => a + b,
+                        '-' => a - b,
+                        '*' => a * b,
+                        '/' if b != 0. => a / b,
+                        '%' if b != 0. => a % b,
+                        '^' if a.abs() <= 1e4 && b.abs() <= 64. => a.powf(b),
+                        _ => return Err(err("Expresión: operación fuera de cotas")),
+                    }
+                }
+                Nodo::Fn(f, args) => {
+                    let a: Vec<f64> = args
+                        .iter()
+                        .map(|x| ev(x, frame, dur))
+                        .collect::<Result<_>>()?;
+                    match *f {
+                        "sin" => a[0].sin(),
+                        "cos" => a[0].cos(),
+                        "abs" => a[0].abs(),
+                        "sqrt" if a[0] >= 0. => a[0].sqrt(),
+                        "min" => a[0].min(a[1]),
+                        "max" => a[0].max(a[1]),
+                        "clamp" if a[1] <= a[2] => a[0].clamp(a[1], a[2]),
+                        "lerp" => a[0] + (a[1] - a[0]) * a[2],
+                        "smoothstep" if a[0] < a[1] => {
+                            let x = ((a[2] - a[0]) / (a[1] - a[0])).clamp(0., 1.);
+                            x * x * (3. - 2. * x)
+                        }
+                        "wiggle"
+                            if (0. ..=100.).contains(&a[0])
+                                && a[1].abs() <= 1e4
+                                && a[2].abs() <= 1e6 =>
+                        {
+                            wiggle(a[0], a[1], a[2], frame as f64 / 30.)
+                        }
+                        _ => return Err(err(format!("Expresión: {f} fuera de cotas"))),
+                    }
+                }
+            };
+            if v.is_finite() && v.abs() <= 1e9 {
+                Ok(v)
+            } else {
+                Err(err("Expresión: resultado no finito o fuera de cotas"))
+            }
+        }
+        ev(&self.raiz, frame, dur)
+    }
+    /// Muestrea `dur` frames y acota a [lo, hi] (rango declarado del
+    /// parámetro): el clamp es parte del contrato visible, no un arreglo.
+    pub fn muestrear(&self, dur: u64, lo: f64, hi: f64) -> Result<Vec<f32>> {
+        (0..dur)
+            .map(|f| Ok(self.eval(f, dur)?.clamp(lo, hi) as f32))
+            .collect()
+    }
+}
+
+// ----------------------------------------------------------------- tipos
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClaveMilli {
+    /// Frame relativo al inicio de la pieza.
+    pub frame: u64,
+    pub valor_milli: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Solido {
+    pub start: u64,
+    pub end: u64,
+    /// RGB lineal en milésimas 0..=1000.
+    pub rgb_milli: [u16; 3],
+    pub blend: String,
+    pub easing: String,
+    /// Opacidad 0..=1000 por keyframe relativo; al menos una clave.
+    pub opacity_keys: Vec<ClaveMilli>,
+}
+
+/// Estilo animado programable: un elemento que se mete y se anima
+/// por programa determinista (entrada/salida con easing propio,
+/// pulso de ritmo opcional y seguimiento de la trayectoria
+/// predicha del sujeto). Sin IA: mismo programa y mismo cuadro →
+/// mismo estado, en preview y en entrega. Journalado con motivos
+/// y digest como el resto del panel; deshacer restaura exacto.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EstiloAnimado {
+    pub start: u64,
+    pub end: u64,
+    /// Nombre visible del elemento (título, forma, marca…).
+    pub elemento: String,
+    /// RGB lineal en milésimas 0..=1000.
+    pub rgb_milli: [u16; 3],
+    pub blend: String,
+    pub easing: String,
+    /// Cuadros de entrada y de salida del programa.
+    pub entrada: u64,
+    pub salida: u64,
+    /// Desplazamiento de entrada en milésimas de cuadro [-1000,1000].
+    pub desde_milli: [i32; 2],
+    /// Escala inicial y final en milésimas [100, 4000].
+    pub escala_milli: [u32; 2],
+    /// Pulso de ritmo en BPM (0 = sin pulso); amplitud en milésimas.
+    pub ritmo_bpm: u32,
+    pub pulso_milli: u32,
+    /// Seguir la trayectoria predicha del sujeto (tracking).
+    pub sigue_sujeto: bool,
+}
+
+/// Estado evaluado del programa en un cuadro relativo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EstadoEstilo {
+    pub desplazamiento: [f64; 2],
+    pub escala: f64,
+    pub opacidad: f64,
+}
+
+impl EstiloAnimado {
+    /// Evalúa el programa en el cuadro relativo `rel` (0 = start).
+    /// Determinista y sin estado: preview y entrega coinciden.
+    pub fn evaluar(&self, rel: u64) -> EstadoEstilo {
+        let dur = (self.end - self.start).max(1) as f64;
+        let t_in = if self.entrada == 0 {
+            1.0
+        } else {
+            (rel as f64 / self.entrada as f64).clamp(0.0, 1.0)
+        };
+        let t_out = if self.salida == 0 {
+            1.0
+        } else {
+            (((self.end - self.start).saturating_sub(rel)) as f64 / self.salida as f64)
+                .clamp(0.0, 1.0)
+        };
+        let curva = |t: f64| {
+            if self.easing == "geodesica" {
+                ease_geodesica(t)
+            } else {
+                // Suave por defecto para el resto de easings del panel:
+                // la forma exacta por bezier vive en la escena motion.
+                t * t * (3.0 - 2.0 * t)
+            }
+        };
+        let entrada = curva(t_in);
+        let salida = curva(t_out);
+        let pulso = if self.ritmo_bpm > 0 {
+            // 30 fps de referencia del panel: fase por cuadro.
+            let fase = rel as f64 * self.ritmo_bpm as f64 / 1800.0;
+            1.0 + (self.pulso_milli as f64 / 1000.0) * (fase * std::f64::consts::TAU).sin()
+        } else {
+            1.0
+        };
+        let _ = dur;
+        EstadoEstilo {
+            desplazamiento: [
+                self.desde_milli[0] as f64 / 1000.0 * (1.0 - entrada),
+                self.desde_milli[1] as f64 / 1000.0 * (1.0 - entrada),
+            ],
+            escala: (self.escala_milli[0] as f64
+                + (self.escala_milli[1] as f64 - self.escala_milli[0] as f64) * entrada)
+                / 1000.0
+                * pulso,
+            opacidad: entrada.min(salida),
+        }
+    }
+}
+
+fn validar_estilo_animado(e: &EstiloAnimado) -> Result<()> {
+    if e.start >= e.end
+        || e.end - e.start > MAX_DURACION
+        || e.elemento.is_empty()
+        || e.elemento.chars().count() > 80
+        || e.rgb_milli.iter().any(|v| *v > 1000)
+        || motion::Blend::desde_nombre(&e.blend).is_none()
+        || easing(&e.easing).is_none()
+        || e.entrada > e.end - e.start
+        || e.salida > e.end - e.start
+        || e.desde_milli.iter().any(|v| !(-1000..=1000).contains(v))
+        || e.escala_milli.iter().any(|v| !(100..=4000).contains(v))
+        || e.ritmo_bpm > 300
+        || e.pulso_milli > 500
+    {
+        return Err(err(
+            "Estilo animado fuera de cotas (programa/ritmo/escala)",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ExpresionCapa {
+    pub parametro: String,
+    pub expresion: String,
+    pub rango_milli: [i32; 2],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CapaPlantilla {
+    /// Capa motion con tiempos relativos a la plantilla (start/end y
+    /// keyframes de sus Scalar son locales a la capa, como siempre).
+    pub capa: motion::Layer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expresion: Option<ExpresionCapa>,
+}
+
+/// Plantilla motion compartible: JSON versionado firmado por digest.
+/// Compartir = copiar el JSON; importar verifica el digest exacto.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Plantilla {
+    pub nombre: String,
+    pub version: u32,
+    pub duracion: u64,
+    pub capas: Vec<CapaPlantilla>,
+    pub digest: String,
+}
+
+impl Plantilla {
+    pub fn nueva(nombre: String, duracion: u64, capas: Vec<CapaPlantilla>) -> Result<Self> {
+        let mut p = Self {
+            nombre,
+            version: 1,
+            duracion,
+            capas,
+            digest: String::new(),
+        };
+        p.digest = p.digest_calculado()?;
+        p.validar()?;
+        Ok(p)
+    }
+    pub fn digest_calculado(&self) -> Result<String> {
+        key(&(
+            "edit-motion-template-v1",
+            &self.nombre,
+            self.version,
+            self.duracion,
+            &self.capas,
+        ))
+    }
+    pub fn validar(&self) -> Result<()> {
+        if self.version != 1
+            || self.nombre.trim().is_empty()
+            || self.nombre.chars().count() > 80
+            || self.nombre.chars().any(char::is_control)
+            || self.duracion == 0
+            || self.duracion > MAX_DURACION
+            || self.capas.is_empty()
+            || self.capas.len() > MAX_CAPAS_PLANTILLA
+        {
+            return Err(err("Plantilla motion fuera de cotas"));
+        }
+        if self.digest != self.digest_calculado()? {
+            return Err(err(
+                "Digest de plantilla alterado: importa la plantilla exacta o refírmala",
+            ));
+        }
+        let escena = motion::Scene {
+            layers: self.capas.iter().map(|c| c.capa.clone()).collect(),
+            ..Default::default()
+        };
+        escena.validate().map_err(err)?;
+        for c in &self.capas {
+            if c.capa.end > self.duracion {
+                return Err(err("Capa de plantilla fuera de su duración"));
+            }
+            if let Some(e) = &c.expresion {
+                validar_expresion_capa(e, c.capa.end - c.capa.start)?;
+            }
+        }
+        Ok(())
+    }
+    /// JSON compartible (con digest) y su lectura verificada.
+    pub fn exportar(&self) -> Result<String> {
+        self.validar()?;
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+    pub fn importar(texto: &str) -> Result<Self> {
+        if texto.len() > 512 * 1024 {
+            return Err(err("Plantilla motion: presupuesto 512 KiB"));
+        }
+        let p: Self = serde_json::from_str(texto)?;
+        p.validar()?;
+        Ok(p)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct InstanciaPlantilla {
+    pub start: u64,
+    pub plantilla: Plantilla,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FormaBase {
+    pub shape: motion::Shape,
+    pub paint: motion::Paint,
+    pub x_milli: i32,
+    pub y_milli: i32,
+    pub width_milli: i32,
+    pub height_milli: i32,
+    pub rotation_milli: i32,
+    pub opacity_milli: i32,
+    pub blend: String,
+}
+
+/// Enlace pick-whip: un parámetro de esta pieza sigue al parámetro
+/// de otra pieza del panel, cuadro a cuadro en tiempo de secuencia:
+/// `destino = origen · factor + desplazamiento` (milésimas). El
+/// origen es un registro `solid` o `expression` (las plantillas
+/// tienen varias capas y no son un origen único: se abstiene
+/// nombrado). Fuera de su tramo, el origen mantiene el valor de su
+/// borde, como en After Effects. Cadenas sí (A sigue a B sigue a
+/// C); ciclos y auto-enlace se abstienen al aprobar, no al
+/// entregar. El valor resuelto debe caber en `rango_milli` en
+/// todos los cuadros o la transacción se abstiene nombrando el
+/// cuadro: nunca se recorta en silencio.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EnlacePickWhip {
+    /// Parámetro gobernado en esta pieza.
+    pub parametro: String,
+    /// Id del registro origen en el journal.
+    pub registro_origen: String,
+    /// Parámetro que se sigue en el origen.
+    pub parametro_origen: String,
+    pub factor_milli: i32,
+    pub desplazamiento_milli: i32,
+    pub rango_milli: [i32; 2],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PiezaExpresion {
+    pub start: u64,
+    pub end: u64,
+    pub forma: FormaBase,
+    /// Exactamente uno de `expresion` (fórmula) o `enlace`
+    /// (pick-whip). Los payloads antiguos traen solo `expresion` y
+    /// serializan bit-idénticos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expresion: Option<ExpresionCapa>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enlace: Option<EnlacePickWhip>,
+}
+
+/// Nombre del parámetro en lenguaje de editor (superficie
+/// principal); el nombre canónico queda en el detalle técnico.
+pub fn etiqueta_parametro(p: &str) -> &'static str {
+    match p {
+        "opacity" => "opacidad",
+        "x" => "posición horizontal",
+        "y" => "posición vertical",
+        "width" => "ancho",
+        "height" => "alto",
+        "rotation" => "rotación",
+        _ => "parámetro",
+    }
+}
+
+/// Cotas del parámetro gobernado, en milésimas (las de la escena motion).
+fn cotas_parametro(p: &str) -> Option<[i32; 2]> {
+    Some(match p {
+        "opacity" => [0, 1000],
+        "x" | "y" => [-4000, 4000],
+        "width" | "height" => [1, 8000],
+        "rotation" => [-3_600_000, 3_600_000],
+        _ => return None,
+    })
+}
+
+fn validar_expresion_capa(e: &ExpresionCapa, dur: u64) -> Result<()> {
+    let cotas = cotas_parametro(&e.parametro)
+        .ok_or_else(|| err(format!("Parámetro de expresión desconocido: {}", e.parametro)))?;
+    if e.rango_milli[0] > e.rango_milli[1]
+        || e.rango_milli[0] < cotas[0]
+        || e.rango_milli[1] > cotas[1]
+    {
+        return Err(err(format!(
+            "Rango de {} fuera de cotas {:?}",
+            e.parametro, cotas
+        )));
+    }
+    // Muestreo completo en validación: una expresión que explota en el
+    // frame 900 se abstiene al aprobar, no a mitad del export.
+    compilar_expresion(&e.expresion)?.muestrear(
+        dur,
+        e.rango_milli[0] as f64 / 1000.,
+        e.rango_milli[1] as f64 / 1000.,
+    )?;
+    Ok(())
+}
+
+fn aplicar_expresion(capa: &mut motion::Layer, e: &ExpresionCapa) -> Result<()> {
+    let dur = capa.end - capa.start;
+    let valores = compilar_expresion(&e.expresion)?.muestrear(
+        dur,
+        e.rango_milli[0] as f64 / 1000.,
+        e.rango_milli[1] as f64 / 1000.,
+    )?;
+    let scalar = motion::Scalar::Animated(
+        valores
+            .into_iter()
+            .enumerate()
+            .map(|(f, value)| motion::Key {
+                frame: f as u64,
+                value,
+                bezier: [0., 0., 1., 1.],
+            })
+            .collect(),
+    );
+    asignar_parametro(capa, &e.parametro, scalar)
+}
+
+fn asignar_parametro(capa: &mut motion::Layer, parametro: &str, scalar: motion::Scalar) -> Result<()> {
+    match parametro {
+        "opacity" => capa.opacity = scalar,
+        "x" => capa.x = scalar,
+        "y" => capa.y = scalar,
+        "width" => capa.width = scalar,
+        "height" => capa.height = scalar,
+        "rotation" => capa.rotation = scalar,
+        _ => return Err(err("Parámetro de expresión desconocido")),
+    }
+    Ok(())
+}
+
+fn scalar_de<'a>(capa: &'a motion::Layer, parametro: &str) -> Option<&'a motion::Scalar> {
+    Some(match parametro {
+        "opacity" => &capa.opacity,
+        "x" => &capa.x,
+        "y" => &capa.y,
+        "width" => &capa.width,
+        "height" => &capa.height,
+        "rotation" => &capa.rotation,
+        _ => return None,
+    })
+}
+
+/// Validación local del enlace (sin documento): parámetros
+/// conocidos, rango dentro de cotas y factor/desplazamiento
+/// acotados. La parte cruzada (origen existe, sin ciclos, valores
+/// en rango cuadro a cuadro) la hace `validar_enlaces` contra el
+/// documento en cada transacción.
+fn validar_enlace_local(e: &EnlacePickWhip) -> Result<()> {
+    let cotas = cotas_parametro(&e.parametro)
+        .ok_or_else(|| err(format!("Parámetro de enlace desconocido: {}", e.parametro)))?;
+    if cotas_parametro(&e.parametro_origen).is_none() {
+        return Err(err(format!(
+            "Parámetro de origen de enlace desconocido: {}",
+            e.parametro_origen
+        )));
+    }
+    if e.registro_origen.trim().is_empty() || e.registro_origen.chars().count() > 128 {
+        return Err(err("Enlace sin registro origen válido"));
+    }
+    if e.rango_milli[0] > e.rango_milli[1]
+        || e.rango_milli[0] < cotas[0]
+        || e.rango_milli[1] > cotas[1]
+        || !(-1_000_000..=1_000_000).contains(&e.factor_milli)
+        || !(-3_600_000..=3_600_000).contains(&e.desplazamiento_milli)
+    {
+        return Err(err(format!(
+            "Enlace de {} fuera de cotas (rango {:?}, factor {}, desplazamiento {})",
+            e.parametro, e.rango_milli, e.factor_milli, e.desplazamiento_milli
+        )));
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------- validación
+pub fn validar_payload(clase: &str, payload: &Value) -> Result<()> {
+    match clase {
+        "solid" => {
+            let s: Solido = serde_json::from_value(payload.clone())?;
+            validar_solido(&s)
+        }
+        "motion_template" => {
+            let i: InstanciaPlantilla = serde_json::from_value(payload.clone())?;
+            if i.start > MAX_DURACION * 60 {
+                return Err(err("Instancia de plantilla fuera de la secuencia"));
+            }
+            i.plantilla.validar()
+        }
+        "expression" => {
+            let p: PiezaExpresion = serde_json::from_value(payload.clone())?;
+            validar_pieza(&p)
+        }
+        "scene3d" => super::panel3d::validar_payload(payload),
+        "cuentagotas" => super::cuentagotas::validar_payload(payload),
+        "estilo_animado" => {
+            let e: EstiloAnimado = serde_json::from_value(payload.clone())?;
+            validar_estilo_animado(&e)
+        }
+        _ => Err(err(format!("Clase de panel desconocida: {clase}"))),
+    }
+}
+
+fn validar_solido(s: &Solido) -> Result<()> {
+    if s.start >= s.end
+        || s.end - s.start > MAX_DURACION
+        || s.rgb_milli.iter().any(|v| *v > 1000)
+        || motion::Blend::desde_nombre(&s.blend).is_none()
+        || easing(&s.easing).is_none()
+        || s.opacity_keys.is_empty()
+        || s.opacity_keys.len() > 256
+        || s.opacity_keys
+            .windows(2)
+            .any(|p| p[0].frame >= p[1].frame)
+        || s.opacity_keys
+            .iter()
+            .any(|k| k.frame >= s.end - s.start || !(0..=1000).contains(&k.valor_milli))
+    {
+        return Err(err("Sólido fuera de cotas (blend/easing/claves)"));
+    }
+    Ok(())
+}
+
+fn validar_pieza(p: &PiezaExpresion) -> Result<()> {
+    if p.start >= p.end || p.end - p.start > MAX_DURACION {
+        return Err(err("Pieza de expresión fuera de cotas"));
+    }
+    if motion::Blend::desde_nombre(&p.forma.blend).is_none() {
+        return Err(err("Blend de expresión desconocido"));
+    }
+    match (&p.expresion, &p.enlace) {
+        (Some(e), None) => validar_expresion_capa(e, p.end - p.start)?,
+        (None, Some(enlace)) => validar_enlace_local(enlace)?,
+        _ => {
+            return Err(err(
+                "La pieza lleva exactamente una fórmula o un enlace, no ambos ni ninguno",
+            ));
+        }
+    }
+    let capa = capa_de_pieza("validacion", p)?;
+    motion::Scene {
+        layers: vec![capa],
+        ..Default::default()
+    }
+    .validate()
+    .map_err(err)?;
+    Ok(())
+}
+
+fn capa_de_pieza(id: &str, p: &PiezaExpresion) -> Result<motion::Layer> {
+    let f = &p.forma;
+    let mut capa = motion::Layer {
+        id: id.into(),
+        start: p.start,
+        end: p.end,
+        shape: f.shape.clone(),
+        paint: f.paint.clone(),
+        x: motion::Scalar::Constant(f.x_milli as f32 / 1000.),
+        y: motion::Scalar::Constant(f.y_milli as f32 / 1000.),
+        width: motion::Scalar::Constant(f.width_milli as f32 / 1000.),
+        height: motion::Scalar::Constant(f.height_milli as f32 / 1000.),
+        rotation: motion::Scalar::Constant(f.rotation_milli as f32 / 1000.),
+        opacity: motion::Scalar::Constant(f.opacity_milli as f32 / 1000.),
+        blend: motion::Blend::desde_nombre(&f.blend)
+            .ok_or_else(|| err("Blend desconocido"))?,
+    };
+    if let Some(e) = &p.expresion {
+        aplicar_expresion(&mut capa, e)?;
+    }
+    // Con enlace, el parámetro queda en su valor base hasta que
+    // `capas_de_registros` lo resuelve contra el origen; la
+    // validación local de la pieza no inventa el valor enlazado.
+    Ok(capa)
+}
+
+// -------------------------------------------------------------- consumo
+/// Capas motion que los registros del panel aportan a la secuencia.
+/// Lo consume `sequence::prepare` (preview y export comparten la misma
+/// preparación: paridad por construcción, medida en las pruebas).
+/// Registro fuera de la duración total = abstención, no recorte silencioso.
+pub fn capas_de_registros(
+    registros: &[primitivas::Registro],
+    frames: u64,
+) -> Result<Vec<motion::Layer>> {
+    let mut capas: Vec<motion::Layer> = Vec::new();
+    // Orígenes posibles de enlace (una sola capa: sólido o
+    // expresión) y enlaces por resolver en segunda pasada, para
+    // que el orden de los registros no mande sobre el resultado.
+    let mut indice_origen: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut enlaces: Vec<(String, usize, PiezaExpresion)> = Vec::new();
+    for r in registros.iter().filter(|r| r.enabled) {
+        match r.clase.as_str() {
+            "solid" => {
+                let s: Solido = serde_json::from_value(r.payload.clone())?;
+                validar_solido(&s)?;
+                if s.end > frames {
+                    return Err(err(format!(
+                        "Sólido {} fuera de la secuencia ({} > {} frames)",
+                        r.id, s.end, frames
+                    )));
+                }
+                let bezier = easing(&s.easing).unwrap();
+                capas.push(motion::Layer {
+                    id: format!("panel:{}", r.id),
+                    start: s.start,
+                    end: s.end,
+                    shape: motion::Shape::RoundedRect { radius: 0. },
+                    paint: motion::Paint::Solid {
+                        rgb: s.rgb_milli.map(|v| v as f32 / 1000.),
+                    },
+                    x: motion::Scalar::Constant(0.),
+                    y: motion::Scalar::Constant(0.),
+                    // Cubre cualquier aspecto hasta 4:1 en unidades de alto.
+                    width: motion::Scalar::Constant(4.),
+                    height: motion::Scalar::Constant(4.),
+                    rotation: motion::Scalar::Constant(0.),
+                    opacity: motion::Scalar::Animated(
+                        s.opacity_keys
+                            .iter()
+                            .map(|k| motion::Key {
+                                frame: k.frame,
+                                value: k.valor_milli as f32 / 1000.,
+                                bezier,
+                            })
+                            .collect(),
+                    ),
+                    blend: motion::Blend::desde_nombre(&s.blend).unwrap(),
+                });
+                indice_origen.insert(r.id.clone(), capas.len() - 1);
+            }
+            "motion_template" => {
+                let i: InstanciaPlantilla = serde_json::from_value(r.payload.clone())?;
+                i.plantilla.validar()?;
+                let fin = i
+                    .start
+                    .checked_add(i.plantilla.duracion)
+                    .ok_or_else(|| err("Plantilla: desbordamiento de frames"))?;
+                if fin > frames {
+                    return Err(err(format!(
+                        "Plantilla {} fuera de la secuencia ({} > {} frames)",
+                        r.id, fin, frames
+                    )));
+                }
+                for c in &i.plantilla.capas {
+                    let mut capa = c.capa.clone();
+                    if let Some(e) = &c.expresion {
+                        aplicar_expresion(&mut capa, e)?;
+                    }
+                    capa.id = format!("panel:{}:{}", r.id, capa.id);
+                    capa.start += i.start;
+                    capa.end += i.start;
+                    capas.push(capa);
+                }
+            }
+            "expression" => {
+                let p: PiezaExpresion = serde_json::from_value(r.payload.clone())?;
+                validar_pieza(&p)?;
+                if p.end > frames {
+                    return Err(err(format!(
+                        "Expresión {} fuera de la secuencia ({} > {} frames)",
+                        r.id, p.end, frames
+                    )));
+                }
+                capas.push(capa_de_pieza(&format!("panel:{}", r.id), &p)?);
+                indice_origen.insert(r.id.clone(), capas.len() - 1);
+                if p.enlace.is_some() {
+                    enlaces.push((r.id.clone(), capas.len() - 1, p));
+                }
+            }
+            _ => {}
+        }
+    }
+    resolver_enlaces(registros, &indice_origen, &enlaces, &mut capas)?;
+    Ok(capas)
+}
+
+/// Segunda pasada del pick-whip: resuelve cada enlace contra la
+/// capa origen ya construida (cadenas en orden de dependencia, con
+/// detección de ciclos). El valor se muestrea cuadro a cuadro en
+/// tiempo de secuencia y debe caber en el rango declarado: fuera
+/// de rango se abstiene nombrando pieza, cuadro y valor.
+fn resolver_enlaces(
+    registros: &[primitivas::Registro],
+    indice_origen: &std::collections::BTreeMap<String, usize>,
+    enlaces: &[(String, usize, PiezaExpresion)],
+    capas: &mut [motion::Layer],
+) -> Result<()> {
+    if enlaces.is_empty() {
+        return Ok(());
+    }
+    let por_id: std::collections::BTreeMap<&str, &primitivas::Registro> =
+        registros.iter().map(|r| (r.id.as_str(), r)).collect();
+    let enlace_de: std::collections::BTreeMap<&str, &(String, usize, PiezaExpresion)> =
+        enlaces.iter().map(|e| (e.0.as_str(), e)).collect();
+    fn resolver(
+        id: &str,
+        por_id: &std::collections::BTreeMap<&str, &primitivas::Registro>,
+        indice_origen: &std::collections::BTreeMap<String, usize>,
+        enlace_de: &std::collections::BTreeMap<&str, &(String, usize, PiezaExpresion)>,
+        capas: &mut [motion::Layer],
+        resueltos: &mut std::collections::BTreeSet<String>,
+        cadena: &mut Vec<String>,
+    ) -> Result<()> {
+        if resueltos.contains(id) {
+            return Ok(());
+        }
+        if cadena.iter().any(|c| c == id) {
+            return Err(err(format!(
+                "Enlace en ciclo: {} → {id}; rompe el ciclo quitando un enlace",
+                cadena.join(" → ")
+            )));
+        }
+        let Some((_, indice_capa, pieza)) = enlace_de.get(id) else {
+            return Ok(());
+        };
+        let (indice_capa, pieza) = (*indice_capa, pieza.clone());
+        let enlace = pieza.enlace.as_ref().unwrap();
+        if enlace.registro_origen == id {
+            return Err(err(format!(
+                "La pieza «{id}» se enlaza a sí misma; elige otra pieza como origen"
+            )));
+        }
+        // El origen se resuelve antes si también es un enlace.
+        cadena.push(id.to_string());
+        let previo = resolver(
+            &enlace.registro_origen,
+            por_id,
+            indice_origen,
+            enlace_de,
+            capas,
+            resueltos,
+            cadena,
+        );
+        cadena.pop();
+        previo?;
+        let Some(&indice_origen_capa) = indice_origen.get(&enlace.registro_origen) else {
+            return Err(err(match por_id.get(enlace.registro_origen.as_str()) {
+                None => format!(
+                    "La pieza «{id}» sigue a «{}», que no existe en el documento; crea primero el origen o quita el enlace",
+                    enlace.registro_origen
+                ),
+                Some(r) if !r.enabled => format!(
+                    "La pieza «{id}» sigue a «{}», que está apagada; enciéndela o quita el enlace",
+                    enlace.registro_origen
+                ),
+                Some(r) => format!(
+                    "La pieza «{id}» sigue a «{}» ({}), que no es una pieza única de sólido o expresión; elige una de esas como origen",
+                    enlace.registro_origen, r.clase
+                ),
+            }));
+        };
+        let (scalar_origen, inicio_origen) = {
+            let capa_origen = &capas[indice_origen_capa];
+            (
+                scalar_de(capa_origen, &enlace.parametro_origen)
+                    .ok_or_else(|| err("Parámetro de origen de enlace desconocido"))?
+                    .clone(),
+                capa_origen.start,
+            )
+        };
+        let factor = enlace.factor_milli as f64 / 1000.;
+        let desplazamiento = enlace.desplazamiento_milli as f64 / 1000.;
+        let (minimo, maximo) = (
+            enlace.rango_milli[0] as f64 / 1000.,
+            enlace.rango_milli[1] as f64 / 1000.,
+        );
+        let mut claves = Vec::with_capacity((pieza.end - pieza.start) as usize);
+        for frame in pieza.start..pieza.end {
+            // Tiempo de secuencia: fuera de su tramo el origen
+            // mantiene el valor de su borde (Scalar::at acota).
+            let origen = f64::from(scalar_origen.at(frame as f64 - inicio_origen as f64));
+            let valor = origen * factor + desplazamiento;
+            if !valor.is_finite() || valor < minimo - 1e-6 || valor > maximo + 1e-6 {
+                return Err(err(format!(
+                    "El enlace de «{id}» se sale de su rango en el cuadro {frame}: {} = {valor:.3} fuera de [{minimo:.3}, {maximo:.3}]; ajusta factor, desplazamiento o rango",
+                    etiqueta_parametro(&enlace.parametro)
+                )));
+            }
+            claves.push(motion::Key {
+                frame: frame - pieza.start,
+                value: valor as f32,
+                bezier: [0., 0., 1., 1.],
+            });
+        }
+        asignar_parametro(
+            &mut capas[indice_capa],
+            &enlace.parametro,
+            motion::Scalar::Animated(claves),
+        )?;
+        resueltos.insert(id.to_string());
+        Ok(())
+    }
+    let mut resueltos = std::collections::BTreeSet::new();
+    for (id, _, _) in enlaces {
+        resolver(
+            id,
+            &por_id,
+            indice_origen,
+            &enlace_de,
+            capas,
+            &mut resueltos,
+            &mut Vec::new(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Validación cruzada de enlaces contra el documento completo:
+/// corre en cada transacción (`primitivas::validate_all`), así un
+/// enlace a un origen inexistente/apagado, un ciclo o un valor
+/// fuera de rango se abstienen al aprobar, no a mitad de la
+/// entrega. Sin enlaces activos no cuesta nada.
+pub fn validar_enlaces(registros: &[primitivas::Registro]) -> Result<()> {
+    let hay_enlace = registros.iter().filter(|r| r.enabled && r.clase == "expression").any(|r| {
+        serde_json::from_value::<PiezaExpresion>(r.payload.clone())
+            .is_ok_and(|p| p.enlace.is_some())
+    });
+    if !hay_enlace {
+        return Ok(());
+    }
+    capas_de_registros(registros, u64::MAX / 2).map(|_| ())
+}
+
+// ------------------------------------------------------------ motivos/op
+pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
+    match clase {
+        "solid" => serde_json::from_value::<Solido>(payload.clone()).map_or(vec![], |s| {
+            vec![format!(
+                "sólido rgb{:?}/1000 blend {} frames {}..{} opacidad {} claves easing {}",
+                s.rgb_milli,
+                s.blend,
+                s.start,
+                s.end,
+                s.opacity_keys.len(),
+                s.easing
+            )]
+        }),
+        "motion_template" => {
+            serde_json::from_value::<InstanciaPlantilla>(payload.clone()).map_or(vec![], |i| {
+                vec![format!(
+                    "plantilla «{}» v{} {} capas {} frames desde {} digest {}…",
+                    i.plantilla.nombre,
+                    i.plantilla.version,
+                    i.plantilla.capas.len(),
+                    i.plantilla.duracion,
+                    i.start,
+                    &i.plantilla.digest[..12.min(i.plantilla.digest.len())]
+                )]
+            })
+        }
+        "expression" => {
+            serde_json::from_value::<PiezaExpresion>(payload.clone()).map_or(vec![], |p| {
+                if let Some(enlace) = &p.enlace {
+                    vec![format!(
+                        "enlace: la {} sigue a la {} de «{}» (×{} {:+}), acotada a {:?}/1000, cuadros {}..{}",
+                        etiqueta_parametro(&enlace.parametro),
+                        etiqueta_parametro(&enlace.parametro_origen),
+                        enlace.registro_origen,
+                        enlace.factor_milli as f64 / 1000.,
+                        enlace.desplazamiento_milli as f64 / 1000.,
+                        enlace.rango_milli,
+                        p.start,
+                        p.end
+                    )]
+                } else if let Some(e) = &p.expresion {
+                    vec![format!(
+                        "expresión {} = {} acotada a {:?}/1000 frames {}..{}",
+                        e.parametro, e.expresion, e.rango_milli, p.start, p.end
+                    )]
+                } else {
+                    vec![]
+                }
+            })
+        }
+        "scene3d" => super::panel3d::motivos_de(payload),
+        "cuentagotas" => super::cuentagotas::motivos_de(payload),
+        "estilo_animado" => {
+            serde_json::from_value::<EstiloAnimado>(payload.clone()).map_or(vec![], |e| {
+                let mut m = vec![format!(
+                    "estilo animado «{}»: entra en {} cuadros con curva {}, sale en {}, cuadros {}..{}",
+                    e.elemento, e.entrada, e.easing, e.salida, e.start, e.end
+                )];
+                if e.ritmo_bpm > 0 {
+                    m.push(format!(
+                        "pulso de ritmo a {} BPM (amplitud {}/1000), determinista por cuadro",
+                        e.ritmo_bpm, e.pulso_milli
+                    ));
+                }
+                if e.sigue_sujeto {
+                    m.push(
+                        "sigue la trayectoria predicha del sujeto; si la predicción se abstiene, el elemento se retiene y lo dice"
+                            .into(),
+                    );
+                }
+                m
+            })
+        }
+        _ => vec![],
+    }
+}
+
+pub(crate) fn op_registro(id: &str, clase: &str, payload: Value) -> Result<commands::Edit> {
+    validar_payload(clase, &payload)?;
+    let motivos = motivos_de(clase, &payload);
+    if motivos.is_empty() {
+        return Err(err("Panel: sin motivos visibles no entra al journal"));
+    }
+    Ok(commands::Edit::SetPrimitive {
+        registro: primitivas::Registro::nuevo(
+            id.into(),
+            clase.into(),
+            None,
+            None,
+            payload,
+            motivos,
+        )?,
+    })
+}
+
+pub fn op_estilo_animado(id: &str, e: &EstiloAnimado) -> Result<commands::Edit> {
+    op_registro(id, "estilo_animado", serde_json::to_value(e)?)
+}
+pub fn op_solido(id: &str, s: &Solido) -> Result<commands::Edit> {
+    op_registro(id, "solid", serde_json::to_value(s)?)
+}
+pub fn op_plantilla(id: &str, i: &InstanciaPlantilla) -> Result<commands::Edit> {
+    op_registro(id, "motion_template", serde_json::to_value(i)?)
+}
+pub fn op_expresion(id: &str, p: &PiezaExpresion) -> Result<commands::Edit> {
+    op_registro(id, "expression", serde_json::to_value(p)?)
+}
+
+/// Enlaza una pieza a otra desde el panel (pick-whip): la pieza
+/// destino lleva `enlace` y ninguna fórmula. La validación cruzada
+/// contra el documento corre al aprobar (`validar_enlaces`).
+pub fn op_pick_whip(id: &str, p: &PiezaExpresion) -> Result<commands::Edit> {
+    if p.enlace.is_none() || p.expresion.is_some() {
+        return Err(err(
+            "El enlace lleva destino y origen, sin fórmula: usa la expresión para fórmulas",
+        ));
+    }
+    op_registro(id, "expression", serde_json::to_value(p)?)
+}
+
+// -------------------------------------------------------------- catálogo
+/// Catálogo del panel experto: qué se puede ejecutar desde la superficie
+/// del editor, con qué parámetros, keyframes τ(t), preview/digest/undo y
+/// cuándo se abstiene. Lo consumen la GUI (sección Panel VFX · Motion) y
+/// el CLI `panel-catalogo`; las pruebas de contrato lo mantienen honesto
+/// contra las clases reales del journal.
+pub fn catalogo() -> Value {
+    // Superficie principal en lenguaje de editor: nombre, parámetros
+    // y abstención se leen sin jerga de backend. La clase del journal
+    // y la superficie técnica viven en `detalle_avanzado` de cada
+    // fila. Ámbito y pertenencia al journal se derivan de las
+    // enumeraciones canónicas de `primitivas`, no se escriben a mano.
+    let entrada = |clase: &str,
+                   nombre: &str,
+                   superficie: &str,
+                   parametros: String,
+                   tau: bool,
+                   abstencion: &str| {
+        let ambito = primitivas::ambito_de(clase);
+        json!({
+            "clase": clase, "nombre": nombre,
+            "parametros": parametros, "keyframes_tau": tau,
+            "preview_digest_undo": true, "abstencion": abstencion,
+            "ambito": ambito.unwrap_or("superficie"),
+            "en_journal": ambito.is_some(),
+            "detalle_avanzado": {
+                "clase_journal": if ambito.is_some() { json!(clase) } else { Value::Null },
+                "superficie": superficie,
+            },
+        })
+    };
+    // Corrientes derivadas del registro canónico: nombres y métricas
+    // salen del contrato; una corriente nueva aparece sin tocar esto.
+    let corrientes = douno_corrientes::registro();
+    let nombres_corrientes = corrientes
+        .iter()
+        .map(|d| d.nombre)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let subtitulos = douno_export::FormatoSubtitulos::TODOS
+        .iter()
+        .map(|f| f.extension().to_uppercase())
+        .collect::<Vec<_>>()
+        .join("/");
+    // Fusiones motion derivadas de su enumeración canónica, en
+    // lenguaje de editor: un modo nuevo aparece sin tocar el texto.
+    let fusiones_motion = motion::Blend::TODOS
+        .iter()
+        .map(|b| b.etiqueta().to_lowercase())
+        .collect::<Vec<_>>()
+        .join(", ");
+    json!({
+        "panel": "Efectos · Motion Graphics · Color · Sonido · Entrega",
+        "marca": "douno · BY MAUCHRYS",
+        "easing": EASINGS,
+        "blend_motion": motion::Blend::TODOS.iter().map(|b| b.nombre()).collect::<Vec<_>>(),
+        "motores": crate::panel_motor::OPCIONES,
+        // Inventario derivado del contrato (P-INT-02): corrientes,
+        // operaciones de material y formatos salen de sus
+        // enumeraciones canónicas; la prueba de contrato exige fila
+        // para cada clase del journal y cada capacidad de
+        // formatos/motor, así el inventario no deriva en silencio.
+        "corrientes": corrientes.iter().map(|d| json!({
+            "nombre": d.nombre,
+            "se_mide": d.metrica.nombre,
+            "unidad": d.metrica.unidad,
+            "promete": d.invariantes,
+        })).collect::<Vec<_>>(),
+        "operaciones_material": douno_media_io::motor::Operacion::TODAS.iter().map(|op| json!({
+            "operacion": op.nombre(),
+            "descripcion": op.descripcion_editor(),
+        })).collect::<Vec<_>>(),
+        "formatos": {
+            "entregas": douno_export::PresetNativo::TODOS.iter().map(|preset| json!({
+                "id": preset.nombre(),
+                "nombre": preset.nombre_producto(),
+                "descripcion": preset.descripcion(),
+                "volumen_final_lufs": preset.loudness().objetivo_lufs,
+                "techo_dbtp": preset.loudness().techo_dbtp,
+            })).collect::<Vec<_>>(),
+            "capacidades": douno_export::formatos::CAPACIDADES.iter().map(|c| json!({
+                "id": c.id,
+                "nombre": c.nombre_editor,
+                "descripcion": c.descripcion,
+                "abstencion": c.abstencion,
+            })).collect::<Vec<_>>(),
+            "subtitulos": douno_export::FormatoSubtitulos::TODOS.iter().map(|f| json!({
+                "id": f.extension(),
+                "nombre": format!("Subtítulos {}", f.extension().to_uppercase()),
+                "descripcion": "ida y vuelta exacta: lo que entra es lo que sale, cue a cue",
+            })).collect::<Vec<_>>(),
+        },
+        // Entrega como función profesional: derivada del contrato
+        // de presets, no texto fijo; sin jerga de motor en la
+        // superficie principal (detalle en `detalle_avanzado`).
+        "entrega_profesional": {
+            "titulo": "Entregar",
+            "presets": douno_export::PresetNativo::TODOS.iter().map(|preset| json!({
+                "nombre": preset.nombre_producto(),
+                "descripcion": preset.descripcion(),
+                "volumen_final_lufs": preset.loudness().objetivo_lufs,
+                "techo_dbtp": preset.loudness().techo_dbtp,
+                "control_calidad": "duración, cuadros, muestras, volumen y huella del archivo verificados tras entregar",
+            })).collect::<Vec<_>>(),
+            "subtitulos": format!("quemados en pantalla en su momento, o como archivos {subtitulos} junto a la entrega"),
+            // Un solo gesto, todos los formatos del perfil: filas
+            // derivadas de la enumeración canónica, con el control
+            // de calidad de cada formato y las abstenciones
+            // declaradas antes de crear archivos.
+            "entrega_completa": {
+                "titulo": "Entregar todo",
+                "descripcion": "un solo gesto entrega todos los formatos del perfil en una carpeta nueva, cada uno verificado tras producirse; lo que no aplica se declara antes de crear archivos y nada se pierde en silencio",
+                "formatos": douno_export::FormatoEntrega::TODOS.iter().map(|f| json!({
+                    "id": f.id(),
+                    "nombre": f.nombre_editor(),
+                    "descripcion": f.descripcion(),
+                    "destino": f.destino_relativo(),
+                    "control_calidad": "geometría, duración, volumen y pico, subtítulos cue a cue y huella de cada archivo, verificados sobre lo producido",
+                })).collect::<Vec<_>>(),
+                "no_aplica": douno_export::FORMATOS_NO_APLICABLES.iter().map(|(id, nombre, motivo)| json!({
+                    "id": id,
+                    "nombre": nombre,
+                    "motivo": motivo,
+                })).collect::<Vec<_>>(),
+                "recibo": "entrega.json en la carpeta, con el resultado de cada formato y la huella de cada archivo",
+            },
+        },
+        "detalle_avanzado": {
+            "clase_journal": "entrega_nativa",
+            "clases_journal": primitivas::CLASES_CLIP.iter()
+                .chain(primitivas::CLASES_GRAFICO.iter())
+                .chain(primitivas::CLASES_SECUENCIA.iter())
+                .collect::<Vec<_>>(),
+            "presets": douno_export::PresetNativo::TODOS.iter().map(|p| p.nombre()).collect::<Vec<_>>(),
+            "motor": "muxer ISO-BMFF propio raw RGB24 + sowt PCM16, PNG zlib stored, loudness BS.1770 propio; distribución H.264/AAC propia medida (preset mp4_distribucion)",
+        },
+        "operaciones": [
+            entrada("corrientes","Corrientes: el montaje completo en un clic","primitivas-corrientes / corrientes-flujo",
+                format!("las {} corrientes como un sistema que compone: {nombres_corrientes}. Una decisión aprueba la propuesta completa; las excepciones vienen ordenadas por impacto para corregir solo lo que importa", corrientes.len()),
+                true,"si el material o la referencia no se pueden medir, la corriente afectada se abstiene nombrándola y el resto no se aplica a medias"),
+            entrada("style_reference","Estilo por referencia","primitivas-estilo",
+                "trae un vídeo de referencia y tu material toma su ritmo de planos, su paleta de color, su volumen y su formato como perfil de estilo compartible; nunca su contenido ni su música".into(),
+                true,"sin referencia medible o con material que no casa con el perfil, se dice qué falta en vez de inventar un estilo"),
+            entrada("keying","Recorte por color (keying)","primitivas-preview/commit","color de pantalla, umbral y suavidad del recorte, limpieza del borde teñido y contracción del matte".into(),false,"parámetros fuera de cotas o recorte duplicado en el plano"),
+            entrada("feather_mask","Máscara con borde suave","primitivas-preview/commit","forma de la máscara con claves en el tiempo del plano y suavidad del borde en píxeles reales".into(),true,"conflicto con otra máscara del mismo plano"),
+            entrada("tracked_mask","Máscara que sigue al sujeto","primitivas-mascara-trackeada","sigue el punto marcado cuadro a cuadro con evidencia; si se pierde, retiene la última posición y lo marca".into(),true,"sin evidencia o plano sin textura: se abstiene, no inventa posición"),
+            entrada("tracking","Seguimiento de un punto","primitivas-preview/commit","marca un punto y lo sigue con precisión de fracción de píxel, con su evidencia guardada".into(),true,"marca o evidencia inválidas"),
+            entrada("stabilization","Estabilización","primitivas-preview/commit","compensa el temblor cuadro a cuadro con zoom de seguridad y medición del temblor antes y después".into(),true,"la compensación no cubre el plano cuadro a cuadro"),
+            entrada("transition","Transiciones entre planos","primitivas-preview/commit","32 formas de pasar de un plano al siguiente, incluidas las de luma y la geodésica".into(),false,"los planos ya no son vecinos como cuando se aprobó"),
+            entrada("freeze_reverse","Congelar, invertir y velocidad","primitivas-preview/commit","curva de velocidad en el tiempo propio del plano: congelar, invertir y acelerar con la voz ajustada".into(),true,"diálogo vinculado sin ajuste de audio equivalente"),
+            entrada("title_keyframes","Título animado","primitivas-preview/commit","posición, escala y opacidad del título con claves en el tiempo de su plano".into(),true,"claves fuera de la duración del título"),
+            entrada("blend_clip","Modos de fusión del plano (12)","panel Motion del clip","Normal, multiplicar, pantalla, superponer, sumar, diferencia, oscurecer, aclarar, tono, saturación, color y luminosidad".into(),true,"con pila de efectos activa el plano debe quedar en Normal"),
+            entrada("adjustment_layer","Capa de ajuste de color","panel Color","corrección de color por tramo, reordenable y duplicable, con look compartible".into(),true,"tramo fuera de la secuencia o máscara espacial no representable"),
+            entrada("film_finish","Acabado de película","panel Color (acabado)","grano, brillo suave y halo de luces con semilla fija: el mismo acabado en cada revisión y entrega".into(),false,"valores fuera de cotas o brillo sin radio: se dice el límite en vez de recortar en silencio"),
+            entrada("camera_groups","Igualar cámaras","panel Color (grupos de cámara)","agrupa las fuentes de cada cámara y les aplica una misma matriz de igualación; una fuente, un solo grupo".into(),false,"fuente fuera de la secuencia, plano bloqueado o calibración individual previa que se duplicaría"),
+            entrada("cuentagotas","Cuentagotas de color de escena","panel Color: señalar el cuadro y elegir destino","muestra el color del punto (1 px, 3×3 o 9×9) y lo convierte en capa de color que neutraliza el parche o lo iguala a un color objetivo, o en color de elemento; la capa se reordena, duplica y apaga como las demás".into(),false,"parche recortado en luces/sombras, mezcla de colores o casi negro: no corrige a ciegas y lo dice; el color tal cual sí puede tomarse como color de elemento"),
+            entrada("solid","Sólido con fusión y claves","panel-op solid",format!("color, {} modos de fusión ({fusiones_motion}) y opacidad con claves y curva de entrada/salida propia",motion::Blend::TODOS.len()),true,"fuera de la secuencia o claves fuera de cotas"),
+            entrada("motion_template","Plantilla motion compartible","panel-op motion_template","composición reutilizable de capas con tiempos relativos, curvas y expresiones; se comparte como archivo firmado y se instancia donde quieras".into(),true,"archivo alterado o instancia fuera de la secuencia"),
+            entrada("expression","Expresión segura y enlace entre piezas","panel-op expression","un parámetro gobernado por una fórmula del cuadro y su tiempo, o enlazado a otro parámetro de otra pieza (sigue su opacidad, posición, tamaño o rotación con factor y desplazamiento); acotado y comprobado cuadro a cuadro antes de aprobar".into(),true,"la fórmula o el enlace se salen de cotas en algún cuadro, el origen no existe o hay un ciclo: se abstiene al aprobar, no a mitad de la entrega"),
+            entrada("estilo_animado","Estilo animado programable","panel-op estilo_animado","un elemento que se mete y se anima por programa: entrada y salida con curva propia, pulso de ritmo y seguimiento de la trayectoria predicha del sujeto; mismo estado en revisión y entrega".into(),true,"programa fuera de cotas o predicción que se abstiene: el elemento se retiene y lo dice, nunca inventa trayectoria"),
+            entrada("scene3d","Escena 3D (cámara, luces y materiales)","panel-op scene3d","objetos y modelos importados con materiales físicos, jerarquía padre-hijo, claves y expresiones por canal, sombras y suavizado de bordes".into(),true,"escena fuera de presupuesto, expresión que se sale de cotas o pieza fuera de la secuencia"),
+            entrada("tipografia_cinetica","Tipografía cinética","panel de gráficos","texto animado por palabra y letra con curvas propias, compuesto igual en revisión y entrega".into(),true,"fuente o texto que no se puede componer tal cual: se nombra antes de aplicar"),
+            entrada("nodal","Composición nodal","vista nodal del editor","compone por nodos con reconstrucción y cámara estimadas desde el material, con su recibo de medición".into(),false,"material sin evidencia suficiente para reconstruir: se abstiene en vez de inventar geometría"),
+            entrada("multicamara","Multicámara sincronizada","organización: pistas sincronizadas","ángulos sincronizados por sonido, cortes entre cámaras revisables antes de aplicar".into(),false,"ángulos sin sincronía medible o cortes fuera del tramo revisado"),
+            entrada("pila_efectos","Pila de efectos y plantillas","panel de efectos: montar, reordenar, duplicar, apagar sin borrar","el orden de la pila es el orden de montaje; aplicar una plantilla muestra antes qué entra, qué sale y qué se conserva, en modo añadir, sustituir o fusionar".into(),true,"efecto único en conflicto al añadir, presupuesto de efectos o inventario cambiado desde la revisión: no se aplica nada a medias ni se pierde un elemento en silencio"),
+            entrada("interop","Blender y After Effects sin perder elementos","importar/exportar desde el editor con inventario previo","Blender por OBJ con materiales o glTF; After Effects por JSON de claves y expresiones, LUT de color y plantilla firmada; antes de tocar el montaje ves qué se conserva, qué se transforma y qué no entra".into(),true,"formatos propietarios de proyecto no se abren: se dice y se ofrece la ruta abierta; texturas, skinning o expresiones sin equivalente quedan nombrados en el inventario, nunca perdidos en silencio"),
+            entrada("intercambio_timeline","Intercambio de montaje (OTIO/EDL)","exportar/importar montaje","cortes de imagen hacia y desde otros editores, con los avisos de lo que no viaja mostrados antes de exportar".into(),false,"lo que el formato no representa (sonido, títulos, efectos) se nombra en los avisos, nunca se pierde en silencio"),
+            entrada("motor","Cómo se procesa tu material","selector en el inspector","automático por defecto: trabaja el nuestro y la compatibilidad solo aparece donde aún no llegamos, declarada por material y operación".into(),false,"pedir una vía concreta que no cubre tu material se abstiene con el motivo; nunca se sustituye en silencio"),
+            entrada("medicion","Medición del material y del cuadro","inspector: medición por material; scopes del cuadro compuesto","duración, tamaño, cuadros y canales de cada material; volumen y picos del sonido; histograma, forma de onda y vectorscopio del cuadro tal como se verá".into(),false,"material no localizado, solo cabecera legible o volumen bajo el suelo de medición: se dice qué no se midió"),
+            entrada("audio_cleanup","Limpieza de diálogo","primitivas-limpieza-dialogo","quita clics, zumbido de red, sibilancia y ruido, con volumen final y techo de picos".into(),false,"sin medición no se adivina la ganancia"),
+            entrada("mezcla","Volumen de la mezcla del plan","plan aplicado de corrientes/estilo","la ganancia de volumen que fijó el plan aprobado, aplicada sobre la mezcla y deshacible con su transacción".into(),false,"ganancia fuera de cotas o plan que ya no es el aprobado"),
+            entrada("subtitle_track","Pista de subtítulos","primitivas-preview/commit",format!("subtítulos {subtitulos} con ida y vuelta exacta, cue a cue"),false,"lo no representable sin pérdida se rechaza nombrándolo"),
+            entrada("entrega_nativa","Entrega profesional (fundido, títulos, subtítulos, volumen)","panel de entrega","fundido entre planos, títulos y subtítulos quemados en pantalla, volumen final medido, preset de entrega con control de calidad del archivo y Entregar todo: un solo gesto produce todos los formatos del perfil (máster, MP4 máster, imágenes, sonido solo y subtítulos), cada uno verificado; compone efectos, plantillas, velocidad, limpieza y subtítulos de la secuencia".into(),false,"si algo no se puede entregar tal cual (efecto aún no compuesto en la salida, subtítulo que se solapa o carácter no disponible, destino que no casa con el preset) se avisa nombrándolo antes de crear archivos y se sugiere la corrección; nunca se entrega otra cosa en silencio"),
+        ],
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expresion_aritmetica_y_variables() {
+        let e = compilar_expresion("0.5 + 0.5*sin(pi*t)").unwrap();
+        assert!((e.eval(0, 90).unwrap() - 0.5).abs() < 1e-12);
+        assert!((e.eval(15, 90).unwrap() - 1.0).abs() < 1e-9);
+        let e = compilar_expresion("clamp(frame/dur, 0, 1)^2").unwrap();
+        assert!((e.eval(45, 90).unwrap() - 0.25).abs() < 1e-12);
+        let e = compilar_expresion("smoothstep(0, 30, tau) * lerp(0.2, 0.8, 0.5)").unwrap();
+        assert!((e.eval(30, 90).unwrap() - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn expresion_abstenciones() {
+        for mala in [
+            "",
+            "frame +",
+            "sistema(frame)",
+            "frame; rm",
+            "1/0",
+            "sqrt(-1)",
+            "wiggle(1000, 1, 1)",
+            &"1+".repeat(300),
+            &"(".repeat(40),
+        ] {
+            let r = compilar_expresion(mala).and_then(|e| e.muestrear(30, 0., 1.));
+            assert!(r.is_err(), "debió abstenerse: {mala:?}");
+        }
+        // Explota solo en un frame intermedio: el muestreo lo caza.
+        let e = compilar_expresion("1/(frame-15)").unwrap();
+        assert!(e.muestrear(30, 0., 1.).is_err());
+    }
+
+    #[test]
+    fn wiggle_determinista_y_acotado() {
+        let e = compilar_expresion("wiggle(2, 0.1, 7)").unwrap();
+        let a = e.muestrear(90, -1., 1.).unwrap();
+        let b = e.muestrear(90, -1., 1.).unwrap();
+        assert_eq!(a, b);
+        assert!(a.iter().all(|v| v.abs() <= 0.1001));
+        assert!(a.iter().any(|v| v.abs() > 0.01), "wiggle plano: {a:?}");
+    }
+
+    #[test]
+    fn easing_geodesica_aproxima_la_curva_exacta() {
+        let bezier = easing("geodesica").unwrap();
+        let mut max = 0f64;
+        for i in 0..=100 {
+            let t = i as f32 / 100.;
+            let aprox = motion::geometry::ease(t, bezier) as f64;
+            max = max.max((aprox - ease_geodesica(t as f64)).abs());
+        }
+        println!("easing geodesica: error máximo {max:.5}");
+        assert!(max < 0.01, "error {max}");
+        assert_eq!(ease_geodesica(0.), 0.);
+        assert!((ease_geodesica(1.) - 1.).abs() < 1e-12);
+        // Acelera hacia fuera: a mitad de camino va por debajo de lineal.
+        assert!(ease_geodesica(0.5) < 0.35);
+    }
+
+    fn solido() -> Solido {
+        Solido {
+            start: 0,
+            end: 60,
+            rgb_milli: [1000, 0, 0],
+            blend: "multiply".into(),
+            easing: "geodesica".into(),
+            opacity_keys: vec![
+                ClaveMilli { frame: 0, valor_milli: 0 },
+                ClaveMilli { frame: 59, valor_milli: 1000 },
+            ],
+        }
+    }
+
+    #[test]
+    fn solido_capa_y_abstencion_fuera_de_secuencia() {
+        let op = op_solido("sol:1", &solido()).unwrap();
+        let commands::Edit::SetPrimitive { registro } = op else {
+            panic!("op de panel")
+        };
+        let capas = capas_de_registros(&[registro.clone()], 90).unwrap();
+        assert_eq!(capas.len(), 1);
+        assert_eq!(capas[0].blend, motion::Blend::Multiply);
+        assert!(capas_de_registros(&[registro], 30).is_err());
+        let mut malo = solido();
+        malo.blend = "inventado".into();
+        assert!(op_solido("sol:2", &malo).is_err());
+    }
+
+    #[test]
+    fn solido_fusion_tono_color_luminosidad_journal_a_salida() {
+        // Journal → salida: los 4 modos nuevos entran por el registro
+        // del panel, se componen en la escena motion y el píxel de
+        // salida es el blend esperado (no Normal en silencio).
+        let bg = [0.25, 0.5, 0.75, 1.];
+        for (nombre, modo) in [
+            ("hue", motion::Blend::Hue),
+            ("saturation", motion::Blend::Saturation),
+            ("color", motion::Blend::Color),
+            ("luminosity", motion::Blend::Luminosity),
+        ] {
+            let mut s = solido();
+            s.blend = nombre.into();
+            s.opacity_keys = vec![ClaveMilli { frame: 0, valor_milli: 1000 }];
+            let op = op_solido("sol:hsl", &s).unwrap();
+            let commands::Edit::SetPrimitive { registro } = op else {
+                panic!("op de panel")
+            };
+            let capas = capas_de_registros(&[registro], 90).unwrap();
+            assert_eq!(capas[0].blend, modo, "{nombre}");
+            let escena = motion::Scene { layers: capas, ..Default::default() };
+            escena.validate().unwrap();
+            let got = escena.prepare(0).pixel(4, 4, 9, 9, bg);
+            let want = motion::geometry::blend_over(modo, [1., 0., 0., 1.], bg);
+            for i in 0..4 {
+                assert!((got[i] - want[i]).abs() < 1e-6, "{nombre}[{i}] {got:?} vs {want:?}");
+            }
+            assert_ne!(got, [1., 0., 0., 1.], "{nombre} no debe caer a Normal");
+        }
+    }
+
+    #[test]
+    fn plantilla_compartible_digest_y_expresion() {
+        let capa = motion::Layer {
+            id: "barra".into(),
+            start: 0,
+            end: 45,
+            shape: motion::Shape::RoundedRect { radius: 0.15 },
+            paint: motion::Paint::Solid { rgb: [0.65, 0.63, 0.96] },
+            x: motion::Scalar::Constant(0.),
+            y: motion::Scalar::Constant(0.38),
+            width: motion::Scalar::Constant(0.42),
+            height: motion::Scalar::Constant(0.018),
+            rotation: motion::Scalar::Constant(0.),
+            opacity: motion::Scalar::Constant(0.85),
+            blend: motion::Blend::Screen,
+        };
+        let p = Plantilla::nueva(
+            "Iris inferior".into(),
+            45,
+            vec![CapaPlantilla {
+                capa,
+                expresion: Some(ExpresionCapa {
+                    parametro: "x".into(),
+                    expresion: "-0.28 + 0.56*smoothstep(0, 44, frame)".into(),
+                    rango_milli: [-400, 400],
+                }),
+            }],
+        )
+        .unwrap();
+        let texto = p.exportar().unwrap();
+        assert_eq!(Plantilla::importar(&texto).unwrap(), p);
+        let alterada = texto.replace("0.85", "0.86");
+        assert!(Plantilla::importar(&alterada).is_err(), "digest debe rechazar");
+        // Instancia desplazada con expresión muestreada en τ local.
+        let op = op_plantilla(
+            "tpl:1",
+            &InstanciaPlantilla { start: 30, plantilla: p },
+        )
+        .unwrap();
+        let commands::Edit::SetPrimitive { registro } = op else {
+            panic!("op de panel")
+        };
+        let capas = capas_de_registros(&[registro], 90).unwrap();
+        assert_eq!((capas[0].start, capas[0].end), (30, 75));
+        let motion::Scalar::Animated(k) = &capas[0].x else {
+            panic!("x gobernada por expresión")
+        };
+        assert_eq!(k.len(), 45);
+        assert!((k[0].value + 0.28).abs() < 1e-6);
+        assert!((k[44].value - 0.28).abs() < 1e-6);
+    }
+
+    fn pieza_enlace(origen: &str, factor_milli: i32, rango_milli: [i32; 2]) -> PiezaExpresion {
+        PiezaExpresion {
+            start: 0,
+            end: 60,
+            forma: FormaBase {
+                shape: motion::Shape::Ellipse,
+                paint: motion::Paint::Solid { rgb: [1., 1., 1.] },
+                x_milli: 0,
+                y_milli: 0,
+                width_milli: 100,
+                height_milli: 100,
+                rotation_milli: 0,
+                opacity_milli: 1000,
+                blend: "normal".into(),
+            },
+            expresion: None,
+            enlace: Some(EnlacePickWhip {
+                parametro: "rotation".into(),
+                registro_origen: origen.into(),
+                parametro_origen: "opacity".into(),
+                factor_milli,
+                desplazamiento_milli: 0,
+                rango_milli,
+            }),
+        }
+    }
+    fn registro_de(op: commands::Edit) -> primitivas::Registro {
+        let commands::Edit::SetPrimitive { registro } = op else {
+            panic!("op de panel")
+        };
+        registro
+    }
+
+    #[test]
+    fn enlace_pick_whip_sigue_al_origen_en_cadena() {
+        // Sólido con opacidad 0→1 en 60 cuadros; la rotación de la
+        // pieza enlazada lo sigue ×360°, y una tercera pieza sigue
+        // a la segunda (cadena): su opacidad = rotación/360.
+        let origen = registro_de(op_solido("sol:1", &solido()).unwrap());
+        let enlazada = registro_de(
+            op_pick_whip("expr:giro", &pieza_enlace("sol:1", 360_000, [0, 360_000])).unwrap(),
+        );
+        let mut tercera = pieza_enlace("expr:giro", 0, [0, 1000]);
+        tercera.enlace = Some(EnlacePickWhip {
+            parametro: "opacity".into(),
+            registro_origen: "expr:giro".into(),
+            parametro_origen: "rotation".into(),
+            factor_milli: 2,
+            desplazamiento_milli: 0,
+            rango_milli: [0, 1000],
+        });
+        // factor 2/1000: opacidad eco = rotación × 0.002.
+        let tercera = registro_de(op_pick_whip("expr:eco", &tercera).unwrap());
+        // Orden inverso de registros: la resolución no depende de él.
+        let registros = vec![tercera, enlazada, origen];
+        validar_enlaces(&registros).unwrap();
+        let capas = capas_de_registros(&registros, 90).unwrap();
+        let giro = capas.iter().find(|c| c.id == "panel:expr:giro").unwrap();
+        let eco = capas.iter().find(|c| c.id == "panel:expr:eco").unwrap();
+        // Opacidad del sólido en el cuadro 59 = 1 → rotación 360.
+        assert!((giro.rotation.at(59.) - 360.).abs() < 0.01, "{:?}", giro.rotation.at(59.));
+        assert!(giro.rotation.at(0.).abs() < 0.01);
+        // Cadena: opacidad eco = 360 × 0.002 = 0.72 en el cuadro 59.
+        assert!((eco.opacity.at(59.) - 0.72).abs() < 0.01, "{:?}", eco.opacity.at(59.));
+    }
+
+    #[test]
+    fn enlace_abstenciones_nombradas() {
+        let origen = registro_de(op_solido("sol:1", &solido()).unwrap());
+        // Fuera de rango en algún cuadro: se nombra pieza y cuadro.
+        let fuera = registro_de(
+            op_pick_whip("expr:giro", &pieza_enlace("sol:1", 360_000, [0, 180_000])).unwrap(),
+        );
+        let e = validar_enlaces(&[origen.clone(), fuera]).unwrap_err().to_string();
+        assert!(e.contains("expr:giro") && e.contains("cuadro"), "{e}");
+        // Origen inexistente.
+        let huerfana = registro_de(
+            op_pick_whip("expr:giro", &pieza_enlace("no:existe", 1000, [0, 360_000])).unwrap(),
+        );
+        let e = validar_enlaces(&[huerfana]).unwrap_err().to_string();
+        assert!(e.contains("no existe"), "{e}");
+        // Auto-enlace.
+        let auto = registro_de(
+            op_pick_whip("expr:giro", &pieza_enlace("expr:giro", 1000, [0, 360_000])).unwrap(),
+        );
+        let e = validar_enlaces(&[auto]).unwrap_err().to_string();
+        assert!(e.contains("sí misma"), "{e}");
+        // Ciclo A→B→A.
+        let a = registro_de(
+            op_pick_whip("expr:a", &pieza_enlace("expr:b", 1000, [0, 360_000])).unwrap(),
+        );
+        let b = registro_de(
+            op_pick_whip("expr:b", &pieza_enlace("expr:a", 1000, [0, 360_000])).unwrap(),
+        );
+        let e = validar_enlaces(&[a, b]).unwrap_err().to_string();
+        assert!(e.contains("ciclo"), "{e}");
+        // Origen apagado.
+        let mut apagado = origen.clone();
+        apagado.enabled = false;
+        let enlazada = registro_de(
+            op_pick_whip("expr:giro", &pieza_enlace("sol:1", 360_000, [0, 360_000])).unwrap(),
+        );
+        let e = validar_enlaces(&[apagado, enlazada]).unwrap_err().to_string();
+        assert!(e.contains("apagada"), "{e}");
+        // Fórmula y enlace a la vez / ninguno: abstención local.
+        let mut ambas = pieza_enlace("sol:1", 1000, [0, 360_000]);
+        ambas.expresion = Some(ExpresionCapa {
+            parametro: "opacity".into(),
+            expresion: "0.5".into(),
+            rango_milli: [0, 1000],
+        });
+        assert!(op_expresion("expr:x", &ambas).is_err());
+        let mut ninguna = pieza_enlace("sol:1", 1000, [0, 360_000]);
+        ninguna.enlace = None;
+        assert!(op_expresion("expr:x", &ninguna).is_err());
+        // Payload antiguo (solo fórmula) entra y serializa igual.
+        let antigua: PiezaExpresion = serde_json::from_value(json!({
+            "start": 0, "end": 60,
+            "forma": {
+                "shape": {"kind": "ellipse"},
+                "paint": {"kind": "solid", "rgb": [1.0, 1.0, 1.0]},
+                "x_milli": 0, "y_milli": 0, "width_milli": 100,
+                "height_milli": 100, "rotation_milli": 0,
+                "opacity_milli": 1000, "blend": "normal"
+            },
+            "expresion": {"parametro": "opacity", "expresion": "0.5", "rango_milli": [0, 1000]}
+        }))
+        .unwrap();
+        assert!(antigua.enlace.is_none());
+        let texto = serde_json::to_string(&antigua).unwrap();
+        assert!(!texto.contains("enlace"), "{texto}");
+    }
+
+    #[test]
+    fn superficie_entrega_sin_jerga_de_backend() {
+        // Contrato de superficie (orden de Mau): la entrega se usa
+        // como función profesional; motor/digest/plomería solo en
+        // la sección avanzada declarada.
+        let c = catalogo();
+        let entrega = c["entrega_profesional"].to_string().to_lowercase();
+        // Solo los campos que lee la persona (nombre/parámetros/
+        // abstención); la clase y el contrato de aprobación son
+        // detalle avanzado.
+        let entrada = c["operaciones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["clase"] == "entrega_nativa")
+            .unwrap();
+        let entrada_entrega = format!(
+            "{} {} {}",
+            entrada["nombre"].as_str().unwrap(),
+            entrada["parametros"].as_str().unwrap(),
+            entrada["abstencion"].as_str().unwrap()
+        )
+        .to_lowercase();
+        for jerga in ["ffmpeg", "nativo", "digest", "backend", "sowt", "muxer"] {
+            assert!(!entrega.contains(jerga), "jerga {jerga} en entrega_profesional");
+            assert!(
+                !entrada_entrega.contains(jerga),
+                "jerga {jerga} en la entrada de entrega"
+            );
+        }
+        // Derivada del contrato: un preset por cada PresetNativo.
+        let presets = c["entrega_profesional"]["presets"].as_array().unwrap();
+        assert_eq!(presets.len(), douno_export::PresetNativo::TODOS.len());
+        for (fila, preset) in presets.iter().zip(douno_export::PresetNativo::TODOS) {
+            assert_eq!(fila["nombre"], preset.nombre_producto());
+            assert_eq!(
+                fila["volumen_final_lufs"].as_f64().unwrap(),
+                preset.loudness().objetivo_lufs
+            );
+        }
+        // Entregar todo: una fila por formato de la enumeración
+        // canónica y abstenciones declaradas, sin jerga.
+        let completa = &c["entrega_profesional"]["entrega_completa"];
+        assert_eq!(completa["titulo"], "Entregar todo");
+        let formatos = completa["formatos"].as_array().unwrap();
+        assert_eq!(formatos.len(), douno_export::FormatoEntrega::TODOS.len());
+        for (fila, formato) in formatos.iter().zip(douno_export::FormatoEntrega::TODOS) {
+            assert_eq!(fila["id"], formato.id());
+            assert_eq!(fila["nombre"], formato.nombre_editor());
+        }
+        let no_aplica = completa["no_aplica"].as_array().unwrap();
+        assert_eq!(no_aplica.len(), douno_export::FORMATOS_NO_APLICABLES.len());
+        assert!(no_aplica.iter().all(|f| !f["motivo"].as_str().unwrap().is_empty()));
+        // El detalle técnico existe, pero solo en avanzado.
+        assert!(c["detalle_avanzado"]["motor"].as_str().unwrap().contains("H.264/AAC propia"));
+    }
+
+    #[test]
+    fn catalogo_contra_clases_reales() {
+        // Contrato P-INT-02: el catálogo es el inventario completo y
+        // derivado. Falla si una clase del journal no tiene fila, si
+        // una capacidad de formatos/motor no tiene fila, o si la
+        // superficie principal vuelve a hablar en jerga de backend.
+        let c = catalogo();
+        let ops = c["operaciones"].as_array().unwrap();
+        let clases: Vec<&str> = ops.iter().map(|o| o["clase"].as_str().unwrap()).collect();
+        let mut unicas = clases.clone();
+        unicas.sort_unstable();
+        unicas.dedup();
+        assert_eq!(clases.len(), unicas.len(), "filas duplicadas: {clases:?}");
+        // Toda clase del journal, de las enumeraciones canónicas.
+        for clase in primitivas::CLASES_CLIP
+            .iter()
+            .chain(primitivas::CLASES_GRAFICO.iter())
+            .chain(primitivas::CLASES_SECUENCIA.iter())
+        {
+            let fila = ops
+                .iter()
+                .find(|o| o["clase"] == *clase)
+                .unwrap_or_else(|| panic!("clase del journal sin fila en catálogo: {clase}"));
+            assert_eq!(fila["en_journal"], true, "{clase}");
+            assert_eq!(
+                fila["ambito"],
+                primitivas::ambito_de(clase).unwrap(),
+                "{clase}"
+            );
+            assert_eq!(fila["detalle_avanzado"]["clase_journal"], *clase);
+        }
+        for clase in CLASES_PANEL {
+            assert!(clases.contains(&clase), "catálogo sin {clase}");
+        }
+        // Toda capacidad de formatos y de motor, de su enumeración.
+        let capacidades = c["formatos"]["capacidades"].as_array().unwrap();
+        for cap in douno_export::formatos::CAPACIDADES {
+            assert!(
+                capacidades.iter().any(|f| f["id"] == cap.id),
+                "capacidad de formatos sin fila: {}",
+                cap.id
+            );
+        }
+        let entregas = c["formatos"]["entregas"].as_array().unwrap();
+        for preset in douno_export::PresetNativo::TODOS {
+            assert!(
+                entregas.iter().any(|f| f["id"] == preset.nombre()),
+                "preset sin fila: {}",
+                preset.nombre()
+            );
+        }
+        let subs = c["formatos"]["subtitulos"].as_array().unwrap();
+        for formato in douno_export::FormatoSubtitulos::TODOS {
+            assert!(
+                subs.iter().any(|f| f["id"] == formato.extension()),
+                "formato de subtítulos sin fila: {}",
+                formato.extension()
+            );
+        }
+        let operaciones_material = c["operaciones_material"].as_array().unwrap();
+        for op in douno_media_io::motor::Operacion::TODAS {
+            let fila = operaciones_material
+                .iter()
+                .find(|f| f["operacion"] == op.nombre())
+                .unwrap_or_else(|| panic!("operación de motor sin fila: {}", op.nombre()));
+            assert_eq!(fila["descripcion"], op.descripcion_editor());
+        }
+        // Corrientes derivadas del registro canónico, completas.
+        let corrientes = c["corrientes"].as_array().unwrap();
+        assert_eq!(corrientes.len(), douno_corrientes::registro().len());
+        for d in douno_corrientes::registro() {
+            assert!(
+                corrientes.iter().any(|f| f["nombre"] == d.nombre),
+                "corriente sin fila: {}",
+                d.nombre
+            );
+        }
+        // Blend derivado de su enumeración: los 12 modos, en orden, y
+        // la fila del sólido los nombra en lenguaje de editor.
+        let blend_motion: Vec<&str> = c["blend_motion"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            blend_motion,
+            motion::Blend::TODOS.iter().map(|b| b.nombre()).collect::<Vec<_>>()
+        );
+        assert_eq!(blend_motion.len(), 12);
+        let fila_solido = ops.iter().find(|o| o["clase"] == "solid").unwrap();
+        let parametros = fila_solido["parametros"].as_str().unwrap();
+        for b in motion::Blend::TODOS {
+            assert!(
+                parametros.contains(&b.etiqueta().to_lowercase()),
+                "sólido sin etiqueta de fusión {}: {parametros}",
+                b.etiqueta()
+            );
+        }
+        // Superficie principal sin jerga de backend en ninguna fila;
+        // el detalle técnico existe, pero solo en detalle_avanzado.
+        for o in ops {
+            assert_eq!(o["preview_digest_undo"], true);
+            assert!(!o["abstencion"].as_str().unwrap().is_empty());
+            assert!(
+                !o["detalle_avanzado"]["superficie"]
+                    .as_str()
+                    .unwrap()
+                    .is_empty(),
+                "{} sin superficie técnica en avanzado",
+                o["clase"]
+            );
+            let principal = format!(
+                "{} {} {}",
+                o["nombre"].as_str().unwrap(),
+                o["parametros"].as_str().unwrap(),
+                o["abstencion"].as_str().unwrap()
+            )
+            .to_lowercase();
+            for jerga in [
+                "ffmpeg",
+                "backend",
+                "digest",
+                "journal",
+                "primitivas-",
+                "panel-op",
+                "sha256",
+                "sowt",
+                "muxer",
+                "setmotion",
+                "settimelinecolor",
+            ] {
+                assert!(
+                    !principal.contains(jerga),
+                    "jerga {jerga} en la superficie principal de {}",
+                    o["clase"]
+                );
+            }
+        }
+    }
+    #[test]
+    fn estilo_animado_programa_determinista_y_journalado() {
+        let e = EstiloAnimado {
+            start: 0,
+            end: 90,
+            elemento: "Título que respira".into(),
+            rgb_milli: [900, 850, 800],
+            blend: "normal".into(),
+            easing: "geodesica".into(),
+            entrada: 15,
+            salida: 15,
+            desde_milli: [0, 200],
+            escala_milli: [800, 1000],
+            ritmo_bpm: 120,
+            pulso_milli: 50,
+            sigue_sujeto: true,
+        };
+        validar_estilo_animado(&e).unwrap();
+        // Entra desplazado y transparente; asentado a mitad; sale.
+        assert_eq!(e.evaluar(0).opacidad, 0.0);
+        assert!((e.evaluar(0).desplazamiento[1] - 0.2).abs() < 1e-9);
+        assert!((e.evaluar(45).opacidad - 1.0).abs() < 1e-9);
+        assert!(e.evaluar(89).opacidad < 0.2);
+        // Determinista: mismo cuadro, mismo estado.
+        assert_eq!(e.evaluar(30), e.evaluar(30));
+        // Pulso: la escala oscila con el ritmo sin salirse de cotas.
+        let escalas: Vec<f64> = (15..75).map(|f| e.evaluar(f).escala).collect();
+        assert!(escalas.iter().cloned().fold(0.0f64, f64::max) > 1.0);
+        // Entra al journal con motivos visibles.
+        let payload = serde_json::to_value(&e).unwrap();
+        validar_payload("estilo_animado", &payload).unwrap();
+        assert!(!motivos_de("estilo_animado", &payload).is_empty());
+        assert!(op_estilo_animado("estilo-1", &e).is_ok());
+        // Fuera de cotas se abstiene nombrando.
+        let mut mal = e.clone();
+        mal.ritmo_bpm = 999;
+        assert!(validar_estilo_animado(&mal).is_err());
+    }
+}

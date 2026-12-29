@@ -19,6 +19,15 @@ pub mod timeline_tracking;
 pub mod editorial_correlation;
 pub mod timeline_scopes;
 pub mod timeline_color;
+pub mod primitivas;
+pub mod panel;
+pub mod panel3d;
+pub mod panel_motor;
+pub mod cuentagotas;
+pub mod pila;
+pub mod interop;
+pub mod entrega_cli;
+pub mod corrientes_medir;
 mod filmcraft_xml;
 pub mod timeline_interchange;
 pub mod automation;
@@ -33,12 +42,14 @@ pub mod graphic_pick;
 pub mod audio_mix;
 pub mod audio_graph;
 pub mod nodal_runtime;
-pub mod audio_dsp;
+pub use douno_audio_analysis::audio_dsp;
 pub mod pcm_native;
 pub mod audio_separation;
 pub mod dialogue_restore;
 pub mod audio_intelligence;
 pub mod audio_loudness;
+pub mod audio_cleanup;
+pub use douno_audio_analysis::audio_stretch;
 mod audio_hum;
 mod dsp_checkpoint;
 pub use dsp_checkpoint::Stats as DspCheckpointStats;
@@ -113,9 +124,19 @@ fn look(s:&str)->Result<&'static str>{match s{"neutral"=>Ok(""),"editorial"=>Ok(
 pub fn validate(p:&Project)->Result<u64>{dimensions(&p.profile)?;tone(&p.tone)?;look(&p.look)?;if p.schema!=1||!(0.0..=24.).contains(&p.noise_db)||!matches!(p.fit.as_str(),"contain"|"cover")||!(0.0..=1.).contains(&p.music_gain)||p.shots.is_empty()||p.shots.len()>500{return Err(err("Invalid project settings or shot count"))}let mut ids=HashSet::new();let mut total=0u64;for s in &p.shots{if (!s.native_style.is_empty()&&p.video_backend!=VideoBackend::Native)||s.id.is_empty()||!ids.insert(&s.id)||s.available>MAX_FRAMES||s.frames==0||s.start.checked_add(s.frames).is_none_or(|v|v>s.available)||s.sha256.len()!=64||!s.sha256.bytes().all(|b|b.is_ascii_hexdigit())||s.path.is_empty()||!matches!(s.template.as_str(),"none"|"rise"|"slide"|"center")||s.title.chars().count()>80||s.title.chars().any(char::is_control)||(!s.title.is_empty()&&(s.frames<read_frames(&s.title)||s.template=="none"))||(s.dialogue&&!s.has_audio){return Err(err(format!("Invalid shot {} (source range, title reading time, audio or identity)",s.id)))}total=total.checked_add(s.frames).ok_or_else(||err("Timeline overflow"))?;}if total>MAX_FRAMES{return Err(err("30 minute sequence limit"))}Ok(total)}
 /// Reading budget: 2.6 s minimum; ~18 characters per second plus entry/exit.
 pub fn read_frames(text:&str)->u64{if text.is_empty(){0}else{78.max(21+(text.chars().count() as u64 * 5).div_ceil(3))}}
+/// Tope al cargar un proyecto: ≤500 planos y schema 2 con el original
+/// incrustado caben de sobra; antes se leía sin límite (auditoría).
+pub const MAX_PROJECT_BYTES: u64 = 16 * MIB;
+fn read_bounded(path:&Path,max:u64)->Result<String>{
+ if fs::metadata(path)?.len()>max{return Err(err("Project file too large"))}
+ let mut bytes=Vec::new();
+ File::open(path)?.take(max+1).read_to_end(&mut bytes)?;
+ if bytes.len() as u64>max{return Err(err("Project file too large"))}
+ Ok(String::from_utf8(bytes)?)
+}
 pub fn load(path:&Path)->Result<Project>{
  let path=fs::canonicalize(path)?;
- let raw=fs::read_to_string(&path)?;
+ let raw=read_bounded(&path,MAX_PROJECT_BYTES)?;
  #[derive(Deserialize)] struct Header { schema:u32 }
  match serde_json::from_str::<Header>(&raw)?.schema {
   1=>resolve_v1(&raw,parent(&path)),
@@ -129,14 +150,21 @@ fn resolve_v1(raw:&str,b:&Path)->Result<Project>{
  for v in [&mut p.music,&mut p.font,&mut p.room_tone]{if !v.is_empty(){*v=strpath(&resolve(b,Path::new(v))?)?;}}for s in &mut p.shots{s.path=strpath(&resolve(b,Path::new(&s.path))?)?;if !s.native_style.is_empty(){s.native_style=strpath(&resolve(b,Path::new(&s.native_style))?)?;}}Ok(p)}
 /// Non-destructive transaction: locked clips retain content AND timeline position.
 pub fn edit(p:&Project,mut next:Project)->Result<Project>{validate(&next)?;let mut pos=0;let mut old=HashMap::new();for s in &p.shots{if s.locked{old.insert(s.id.as_str(),(pos,s));}pos+=s.frames;}pos=0;for s in &mut next.shots{if let Some((at,prior))=old.remove(s.id.as_str()){let mut candidate=s.clone();candidate.locked=true;if pos!=at||&candidate!=prior{return Err(err("Locked shot would change; unlock it in a separate transaction"));}}pos+=s.frames;}if !old.is_empty(){return Err(err("Locked shot removed"))}Ok(next)}
-#[derive(Clone,Default)]pub struct Runner{pub cancel:Arc<AtomicBool>}
+/// Ejecuta procesos externos (FFmpeg/ffprobe) con cancelación, timeout
+/// y topes de salida en vuelo. Antes solo había cancelación manual:
+/// un FFmpeg colgado bloqueaba hasta que la persona cancelara
+/// (hallazgo de auditoría). El timeout por defecto es generoso porque
+/// también codifica; los probes usan uno corto vía `with_timeout`.
+#[derive(Clone)]pub struct Runner{pub cancel:Arc<AtomicBool>,pub timeout:Duration}
+impl Default for Runner{fn default()->Self{Self{cancel:Arc::default(),timeout:Duration::from_secs(3600)}}}
 impl Runner{
+ pub fn with_timeout(&self,timeout:Duration)->Self{Self{cancel:self.cancel.clone(),timeout}}
  pub fn check(&self)->Result<()>{if self.cancel.load(Ordering::Relaxed){Err(err("Cancelled"))}else{Ok(())}}
  pub fn run(&self,program:&str,args:&[String],cwd:Option<&Path>)->Result<(Vec<u8>,String)>{self.check()?;let t=Temp::new(&env::temp_dir())?;let stdout=t.0.join("stdout");let stderr=t.0.join("stderr");let mut cmd=Command::new(program);cmd.args(args).stdin(Stdio::null()).stdout(File::create(&stdout)?).stderr(File::create(&stderr)?);if let Some(p)=cwd{cmd.current_dir(p);}
  #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
- let mut child=cmd.spawn()?;let status=loop{if let Some(s)=child.try_wait()?{break s}if self.check().is_err(){let _=child.kill();let _=child.wait();return Err(err("Cancelled"))}std::thread::sleep(Duration::from_millis(25));};let mut ef=File::open(&stderr)?;let len=ef.metadata()?.len();ef.seek(SeekFrom::Start(len.saturating_sub(65536)))?;let mut bytes=vec![];ef.take(65536).read_to_end(&mut bytes)?;let e=String::from_utf8_lossy(&bytes).into_owned();if !status.success(){return Err(err(format!("{program}: {e}")))}if fs::metadata(&stdout)?.len()>16*MIB{return Err(err("Provider diagnostic output too large"))}Ok((fs::read(stdout)?,e))}
+ let mut child=cmd.spawn()?;let began=std::time::Instant::now();let status=loop{if let Some(s)=child.try_wait()?{break s}if self.check().is_err(){let _=child.kill();let _=child.wait();return Err(err("Cancelled"))}if began.elapsed()>self.timeout{let _=child.kill();let _=child.wait();return Err(err(format!("{program}: timed out after {}s",self.timeout.as_secs())))}if fs::metadata(&stdout).is_ok_and(|m|m.len()>16*MIB)||fs::metadata(&stderr).is_ok_and(|m|m.len()>16*MIB){let _=child.kill();let _=child.wait();return Err(err("Provider diagnostic output too large"))}std::thread::sleep(Duration::from_millis(25));};let mut ef=File::open(&stderr)?;let len=ef.metadata()?.len();ef.seek(SeekFrom::Start(len.saturating_sub(65536)))?;let mut bytes=vec![];ef.take(65536).read_to_end(&mut bytes)?;let e=String::from_utf8_lossy(&bytes).into_owned();if !status.success(){return Err(err(format!("{program}: {e}")))}if fs::metadata(&stdout)?.len()>16*MIB{return Err(err("Provider diagnostic output too large"))}Ok((fs::read(stdout)?,e))}
  pub fn ff(&self,args:Vec<String>,cwd:Option<&Path>,verbose:bool)->Result<(Vec<u8>,String)>{let mut a=ss(&["-hide_banner","-nostdin","-loglevel",if verbose{"info"}else{"error"},"-y","-filter_threads","1","-filter_complex_threads","1"]);a.extend(args);self.run(&env::var("DOUNO_FFMPEG").unwrap_or_else(|_|"ffmpeg".into()),&a,cwd)}
- pub fn probe(&self,p:&Path,count:bool)->Result<Value>{let mut a=ss(&["-v","error"]);if count{a.push("-count_frames".into())}a.extend(ss(&["-show_streams","-show_format","-of","json"]));a.push(strpath(p)?);let (b,_)=self.run(&env::var("DOUNO_FFPROBE").unwrap_or_else(|_|"ffprobe".into()),&a,None)?;Ok(serde_json::from_slice(&b)?)}
+ pub fn probe(&self,p:&Path,count:bool)->Result<Value>{let mut a=ss(&["-v","error"]);if count{a.push("-count_frames".into())}a.extend(ss(&["-show_streams","-show_format","-of","json"]));a.push(strpath(p)?);let (b,_)=self.with_timeout(Duration::from_secs(if count{600}else{120})).run(&env::var("DOUNO_FFPROBE").unwrap_or_else(|_|"ffprobe".into()),&a,None)?;Ok(serde_json::from_slice(&b)?)}
 }
 fn ss(s:&[&str])->Vec<String>{s.iter().map(|s|s.to_string()).collect()}
 fn num(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).filter(|n|n.is_finite())}
@@ -197,7 +225,9 @@ pub fn publish_review(p:&Project,review:&Path,report:&Report,out:&Path)->Result<
 #[derive(Clone,Debug,Serialize,Deserialize)]pub struct Job{pub project:PathBuf,pub out:PathBuf,pub cache:PathBuf,#[serde(default="budget")]pub budget_mib:u64}fn budget()->u64{2048}
 /// Durable per-job receipts. Successful jobs are reused only if the project, provider and output still match.
 pub fn batch(jobs:&[Job],journal:&Path,r:&Runner)->Result<Vec<Value>>{if jobs.is_empty()||jobs.len()>1000{return Err(err("1–1000 jobs required"))}let _lock=Lock::new(journal)?;let provider=r.run(&env::var("DOUNO_FFMPEG").unwrap_or_else(|_|"ffmpeg".into()),&ss(&["-version"]),None)?.0;let mut results=vec![];for j in jobs{if r.check().is_err(){break}let result=(||->Result<Value>{let p=load(&j.project)?;let k=key(&(VERSION,&provider,j,&p,fingerprint(&p)?))?;let receipt=journal.join(format!("{k}.json"));if receipt.exists(){let old:Report=serde_json::from_reader(BufReader::new(File::open(receipt)?))?;if hash(&j.out).ok().as_ref()==Some(&old.sha256){return Ok(json!({"status":"ok","resumed":true,"report":old}))}return Err(err("Prior output missing or damaged; use new destination and job key"))}let rep=render(&p,&j.out,&j.cache,r,j.budget_mib)?;save_new(&receipt,&rep)?;Ok(json!({"status":"ok","resumed":false,"report":rep}))})();results.push(result.unwrap_or_else(|e|json!({"status":"error","project":j.project,"error":e.to_string()})));}Ok(results)}
-#[cfg(test)]mod tests{use super::*;#[test]fn read_budget(){assert_eq!(read_frames("Hi"),78);assert!(read_frames(&"A".repeat(80))>120);}#[test]fn limits(){assert!(validate(&Project::default()).is_err());assert!(dimensions("8k").is_err());}#[test]fn cancellation(){let r=Runner::default();r.cancel.store(true,Ordering::Relaxed);assert!(r.check().is_err());}#[test]fn no_overwrite(){let t=Temp::new(&env::temp_dir()).unwrap();let p=t.0.join("x.json");save_new(&p,&json!(1)).unwrap();assert!(save_new(&p,&json!(2)).is_err());assert_eq!(serde_json::from_reader::<_,Value>(File::open(p).unwrap()).unwrap(),json!(1));}}
+#[cfg(test)]mod tests{use super::*;#[test]fn read_budget(){assert_eq!(read_frames("Hi"),78);assert!(read_frames(&"A".repeat(80))>120);}#[test]fn limits(){assert!(validate(&Project::default()).is_err());assert!(dimensions("8k").is_err());}#[test]fn cancellation(){let r=Runner::default();r.cancel.store(true,Ordering::Relaxed);assert!(r.check().is_err());}#[test]fn no_overwrite(){let t=Temp::new(&env::temp_dir()).unwrap();let p=t.0.join("x.json");save_new(&p,&json!(1)).unwrap();assert!(save_new(&p,&json!(2)).is_err());assert_eq!(serde_json::from_reader::<_,Value>(File::open(p).unwrap()).unwrap(),json!(1));}
+#[test]fn load_rejects_oversized_project(){let t=Temp::new(&env::temp_dir()).unwrap();let p=t.0.join("big.json");fs::write(&p,vec![b' ';(MAX_PROJECT_BYTES+1)as usize]).unwrap();assert!(load(&p).unwrap_err().to_string().contains("too large"));let q=t.0.join("small.json");fs::write(&q,"{\"schema\":99}").unwrap();assert!(load(&q).unwrap_err().to_string().contains("Unsupported schema"));}
+#[cfg(unix)]#[test]fn runner_times_out(){let r=Runner::default().with_timeout(Duration::from_millis(200));let began=std::time::Instant::now();let e=r.run("/bin/sh",&["-c".into(),"sleep 30".into()],None).unwrap_err();assert!(e.to_string().contains("timed out"),"{e}");assert!(began.elapsed()<Duration::from_secs(5));let (out,_)=Runner::default().run("/bin/sh",&["-c".into(),"printf hola".into()],None).unwrap();assert_eq!(out,b"hola");}}
 
 #[cfg(test)]mod cache_budget_tests{use super::*;#[test]fn evicts_only_owned_entries(){let t=Temp::new(&env::temp_dir()).unwrap();let cache=t.0.join("cache");fs::create_dir(&cache).unwrap();let src=t.0.join("data");fs::write(&src,vec![1u8;2048]).unwrap();fs::write(cache.join("user.txt"),b"keep").unwrap();let a=cache.join(format!("a-{}","a".repeat(64)));let b=cache.join(format!("a-{}","b".repeat(64)));store(&a,"audio.raw",&src,4096,&cache).unwrap();assert!(valid_cache(&a,"audio.raw"));store(&b,"audio.raw",&src,4096,&cache).unwrap();assert!(!a.exists());assert!(valid_cache(&b,"audio.raw"));assert_eq!(fs::read(cache.join("user.txt")).unwrap(),b"keep");}}
 
@@ -216,6 +246,7 @@ pub mod otio;
 pub mod exchange;
 pub mod strip;
 pub mod captions;
+pub mod subtitles;
 pub mod usage;
 pub mod voice;
 pub mod editorial_trials;

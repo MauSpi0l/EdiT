@@ -10,6 +10,7 @@ pub use flow_bridge::MotionGrid;
 pub mod scene_program;
 pub mod auto_color;
 pub mod creative_color;
+pub mod look_file;
 pub mod spatial_color;
 pub mod color_calibration;
 pub mod color_intelligence;
@@ -18,10 +19,17 @@ pub mod interactive_color;
 pub mod competitive_color;
 pub mod camera_raster;
 pub mod vfx;
+pub mod keying;
+pub mod mask_fx;
+pub mod tracked_mask;
+pub mod title_keyframes;
+pub mod stabilize;
+pub mod time_fx;
 pub mod matte;
 pub mod raster_mask;
 pub mod graphic_matte;
 pub mod spatial_title;
+pub mod scene3d;
 pub mod retime;
 pub mod adaptive_master;
 pub mod framing;
@@ -54,7 +62,9 @@ pub mod tracking_adaptive_masks;
 pub mod mask_metrics;
 pub mod assignment_dual;
 pub mod filmcraft_geom;
-pub mod filmcraft_color;
+/// Single source: the color engine lives in `douno-color` (`craft_full`);
+/// this alias keeps the historical `filmcraft_color` path working.
+pub use douno_color::craft_full as filmcraft_color;
 pub mod filmcraft_scopes;
 pub mod filmcraft_keyframe;
 pub mod surface_sequence;
@@ -84,8 +94,38 @@ pub fn dimensions(p:&Project,max_side:Option<u32>)->(u32,u32){if let Some(m)=max
 pub fn budget_default()->u64{let available=douno_performance::available_mib().unwrap_or(1024);(available/3).clamp(64,2048)*1024*1024}
 mod craft_timeline;
 #[derive(Clone,Copy,Debug,Default,serde::Serialize)]pub struct GraphicsStats{pub updates:u64,pub background_builds:u64,pub background_hits:u64,pub dirty_pixels:u64,pub full_pixels:u64,pub dirty_tiles:u64,pub reused_tiles:u64,pub display_encoded_pixels:u64,pub display_reused_pixels:u64}
-struct GraphicResident{background:Vec<compositor::Pixel>,frame:Option<u64>,keys:Vec<[u8;32]>,scratch:Canvas,display:Option<Vec<u8>>}
+struct GraphicResident{
+ /// Pre-graphics background as linear RGB. Alpha is not stored: the canvas
+ /// is cleared opaque and every pre-graphics stage preserves alpha, so a
+ /// snapshot is only taken when every alpha is exactly 1 (otherwise
+ /// residency is skipped for that frame, never approximated).
+ background:Vec<[f32;3]>,frame:Option<u64>,keys:Vec<[u8;32]>,scratch:Canvas,display:Option<Vec<u8>>}
 const GRAPHIC_TILE:usize=64;
+/// Scene/spatial transient for an engine: tiled engines bound both by their
+/// render tile; the full-frame engine runs the scene program on the whole
+/// canvas but composites graphics in GRAPHIC_TILE tiles.
+fn scene_extra(w:usize,h:usize,tile:Option<usize>,style:&Style)->u64{
+ match tile{Some(t)=>tiles::scene_extra(w,h,t,t,style),None=>tiles::scene_extra(w,h,w.max(h),GRAPHIC_TILE,style)}
+}
+/// Owned full-frame buffers of the non-tiled engine, bytes: canvas 16 B/px
+/// plus packed output 6 B/px (rgb48, or display cache 3 + rgb8 out 3, which
+/// never coexist with rgb48: see frame_bytes_inner), plus the 16 B/px canvas
+/// scratch only when blur/sharpen/spatial-grade will allocate it, plus the
+/// scene/spatial transient. Before this accounting every 4K frame was
+/// charged 38 B/px + a full-frame spatial transient (48 B/px) even when no
+/// scratch or spatial buffer of that size ever existed.
+fn full_frame_bytes(w:usize,h:usize,style:&Style)->u64{
+ let n=w as u64*h as u64;
+ n*(22+if style.needs_scratch(){16}else{0})+scene_extra(w,h,None,style)
+}
+/// Resident graphics extra: RGB background 12 B/px, one ROI tile canvas
+/// 16 B/px, per-tile keys and bookkeeping. The display cache is not extra:
+/// it replaces half of the 6 B/px output charge above.
+fn resident_extra(w:usize,h:usize)->u64{
+ let n=w as u64*h as u64;
+ let tiles=(w as u64).div_ceil(GRAPHIC_TILE as u64)*(h as u64).div_ceil(GRAPHIC_TILE as u64);
+ n*12+GRAPHIC_TILE as u64*GRAPHIC_TILE as u64*16+tiles*320
+}
 pub struct Engine<'a>{has_fx:bool,pair:bridge::Workspace,graphic_resident:Option<GraphicResident>,graphic_stats:GraphicsStats,graphic_extra:u64,hardware_admission:Vec<douno_media_io::gpu_decode::Admission>,hardware_layers:u64,hardware_in_frame:bool,craft:Option<craft_timeline::Pool>,craft_frames:u64,p:&'a Project,style:Style,sources:BTreeMap<String,Source>,decoders:BTreeMap<u64,Decoder>,canvas:Option<Canvas>,backend:gpu::Backend,tile_size:Option<usize>,proxy_side:Option<u32>,proxies:BTreeMap<u64,proxy::Reader>,proxy_reads:u64,bt:Vec<f32>,srgb:Vec<f32>,hdr:Option<hdr_delivery::Settings>,hdr_sdr:Vec<f32>,hdr_pq:Vec<f32>,hdr_hlg:Vec<f32>,hdr_workspace:Option<tiles::HdrWorkspace>,lut:Option<Lut3d>,default_layer:Layer,tracks:Vec<Vec<&'a Clip>>,cache:frame_cache::Cache,cache_frame:Vec<u8>,pub opens:u64,pub budget:u64,pub peak:u64,pub width:u32,pub height:u32,pub end:u64}
 impl<'a> Engine<'a>{
  pub fn new(p:&'a Project,style:&Style,preview:Option<u32>,budget:u64,assume:bool)->Result<Self>{Self::new_mode(p,style,preview,budget,assume,false,None)}
@@ -115,14 +155,14 @@ impl<'a> Engine<'a>{
     extra+=width as u64*height as u64*if !style.bridges.is_empty(){32}else if tiled{80}else{48};
   }
   let fixed=extra+decoder_sum+index_bytes+8*1024*1024+lut_budget+if hdr.is_some(){width as u64*height as u64*6}else{0};let provider=if tiled{style.render.provider}else{tiles::Provider::Cpu};let mut tile=style.render.tile_size;
-  if tiled{while tile>32&&fixed+tiles::bytes(width as usize,height as usize,tile,tiles::halo(style),provider)+tiles::scene_extra(width as usize,height as usize,tile,style)>budget{tile=(tile/2).max(32);}}
-  let base=fixed+if tiled{tiles::bytes(width as usize,height as usize,tile,tiles::halo(style),provider)+tiles::scene_extra(width as usize,height as usize,tile,style)}else{width as u64*height as u64*38+tiles::scene_extra(width as usize,height as usize,(width.max(height))as usize,style)};let max_source=sources.values().map(|s|s.bytes()as u64).max().unwrap_or(0);let reserve=max_source.saturating_mul(4);let cache_budget=if !tiled&&preview.is_some()&&style.render.proxy_dir.is_none()&&budget.saturating_sub(base)>reserve{(budget-base-reserve).min(douno_performance::detect().cache_mib*1048576)}else{0};let peak=base+if cache_budget>0{reserve+cache_budget}else{0};if peak>budget{return Err(format!("estimated application-owned buffers require {} MiB; budget {} MiB; final quality never reduced",peak.div_ceil(1048576),budget/1048576).into())}
+  if tiled{while tile>32&&fixed+tiles::bytes(width as usize,height as usize,tile,tiles::halo(style),provider,style.needs_scratch())+scene_extra(width as usize,height as usize,Some(tile),style)>budget{tile=(tile/2).max(32);}}
+  let base=fixed+if tiled{tiles::bytes(width as usize,height as usize,tile,tiles::halo(style),provider,style.needs_scratch())+scene_extra(width as usize,height as usize,Some(tile),style)}else{full_frame_bytes(width as usize,height as usize,style)};let max_source=sources.values().map(|s|s.bytes()as u64).max().unwrap_or(0);let reserve=max_source.saturating_mul(4);let cache_budget=if !tiled&&preview.is_some()&&style.render.proxy_dir.is_none()&&budget.saturating_sub(base)>reserve{(budget-base-reserve).min(douno_performance::detect().cache_mib*1048576)}else{0};let peak=base+if cache_budget>0{reserve+cache_budget}else{0};if peak>budget{return Err(format!("estimated application-owned buffers require {} MiB; budget {} MiB; final quality never reduced",peak.div_ceil(1048576),budget/1048576).into())}
   let cap=(tile+2*tiles::halo(style)).min(width as usize)*(tile+2*tiles::halo(style)).min(height as usize);let backend=gpu::Backend::new(provider,cap)?;
   let lut=if let Some(l)=&style.lut_cube{if std::fs::metadata(l)?.len()>32*1024*1024{return Err("LUT file too large".into())}Some(Lut3d::parse(&std::fs::read_to_string(l)?)?)}else{None};
   let hdr_workspace=if hdr.is_some(){Some(tiles::HdrWorkspace::new(width as usize,height as usize,tile+2*tiles::halo(style),backend.enabled())?)}else{None};
   let(hdr_sdr,hdr_pq)=hdr.as_ref().map(hdr_pipeline::tables).unwrap_or_default();let hdr_hlg=if sources.values().any(|s|s.hdr_signal==Some(hdr_pipeline::Signal::Hlg2020)){hdr_pipeline::hlg_table()}else{vec![]};
   let mut stored=style.clone();if let Some(cfg)=&hdr{for clips in &tracks{for clip in clips{if let Some(camera)=&sources[&clip.asset_id].camera_log{let scale=(cfg.white_nits/10000.)as f32;stored.layers.entry(clip.id).or_default().camera_matrix=Some(camera.matrix.map(|r|r.map(|v|v*scale)));}}}}
-   Ok(Self{has_fx,pair:Default::default(),graphic_resident:None,graphic_stats:GraphicsStats::default(),graphic_extra:tiles::scene_extra(width as usize,height as usize,if tiled{tile}else{width.max(height)as usize},style),hardware_admission:Vec::new(),hardware_layers:0,hardware_in_frame:false,craft:None,craft_frames:0,p,style:stored,hdr,hdr_sdr,hdr_pq,hdr_hlg,hdr_workspace,sources,decoders:BTreeMap::new(),canvas:if tiled{None}else{Some(Canvas::new(width as usize,height as usize)?)},backend,tile_size:tiled.then_some(tile),proxy_side:preview.filter(|_|style.render.proxy_dir.is_some()),proxies:BTreeMap::new(),proxy_reads:0,bt:compositor::transfer_table(Transfer::Bt709),srgb:compositor::transfer_table(Transfer::Srgb),lut,default_layer:Layer::default(),tracks,cache:frame_cache::Cache::new(cache_budget as usize),cache_frame:Vec::new(),opens:0,budget,peak,width,height,end})
+   Ok(Self{has_fx,pair:Default::default(),graphic_resident:None,graphic_stats:GraphicsStats::default(),graphic_extra:scene_extra(width as usize,height as usize,tiled.then_some(tile),style),hardware_admission:Vec::new(),hardware_layers:0,hardware_in_frame:false,craft:None,craft_frames:0,p,style:stored,hdr,hdr_sdr,hdr_pq,hdr_hlg,hdr_workspace,sources,decoders:BTreeMap::new(),canvas:if tiled{None}else{Some(Canvas::new(width as usize,height as usize)?)},backend,tile_size:tiled.then_some(tile),proxy_side:preview.filter(|_|style.render.proxy_dir.is_some()),proxies:BTreeMap::new(),proxy_reads:0,bt:compositor::transfer_table(Transfer::Bt709),srgb:compositor::transfer_table(Transfer::Srgb),lut,default_layer:Layer::default(),tracks,cache:frame_cache::Cache::new(cache_budget as usize),cache_frame:Vec::new(),opens:0,budget,peak,width,height,end})
  }
  /// Only the graphic overlay is replaceable; all video/color/decoder state stays resident.
  pub fn replace_graphics(&mut self,motion:douno_motion_graphics::Scene,mattes:Vec<graphic_matte::GraphicMatte>,titles:Vec<spatial_title::Title>)->Result<()>{
@@ -130,7 +170,7 @@ impl<'a> Engine<'a>{
   let old_motion=std::mem::replace(&mut self.style.motion,motion);
   let old_mattes=std::mem::replace(&mut self.style.graphic_mattes,mattes);
   let old_titles=std::mem::replace(&mut self.style.spatial_titles,titles);
-  let validated=(||->Result<u64>{self.style.validate()?;if let Some(cfg)=&self.hdr{hdr_pipeline::check_style(cfg,&self.style)?;}let extra=tiles::scene_extra(self.width as usize,self.height as usize,self.tile_size.unwrap_or(self.width.max(self.height)as usize),&self.style);let growth=extra.saturating_sub(self.graphic_extra);if self.peak.checked_add(growth).is_none_or(|n|n>self.budget){return Err("Resident graphic update exceeds compositor budget".into())}Ok(extra)})();
+  let validated=(||->Result<u64>{self.style.validate()?;if let Some(cfg)=&self.hdr{hdr_pipeline::check_style(cfg,&self.style)?;}let extra=scene_extra(self.width as usize,self.height as usize,self.tile_size,&self.style);let growth=extra.saturating_sub(self.graphic_extra);if self.peak.checked_add(growth).is_none_or(|n|n>self.budget){return Err("Resident graphic update exceeds compositor budget".into())}Ok(extra)})();
   match validated{Ok(extra)=>{self.peak+=extra.saturating_sub(self.graphic_extra);self.graphic_extra=self.graphic_extra.max(extra);self.graphic_stats.updates+=1;Ok(())},Err(e)=>{self.style.motion=old_motion;self.style.graphic_mattes=old_mattes;self.style.spatial_titles=old_titles;Err(e)}}
  }
  /// Update only the post-composite scene program. A source interpretation or
@@ -143,7 +183,7 @@ impl<'a> Engine<'a>{
   let validated=(||->Result<()>{
    self.style.validate()?;if let Some(cfg)=&self.hdr{hdr_pipeline::check_style(cfg,&self.style)?;}
    if tiles::halo(&self.style)>old_halo{return Err("Resident CE2 halo increase requires new admission".into())}
-   let extra=tiles::scene_extra(self.width as usize,self.height as usize,self.tile_size.unwrap_or(self.width.max(self.height)as usize),&self.style);
+   let extra=scene_extra(self.width as usize,self.height as usize,self.tile_size,&self.style);
    if extra>self.graphic_extra{return Err("Resident CE2 scratch growth requires new admission".into())}Ok(())
   })();
   if let Err(e)=validated{self.style.scene_program=old;return Err(e)}
@@ -156,7 +196,20 @@ impl<'a> Engine<'a>{
  pub fn graphics_style(&self)->&Style{&self.style}
  pub fn graphics_stats(&self)->GraphicsStats{self.graphic_stats}
  /// Optional SDR pre-graphics background cache. Reserve enough for background and worst-case ROI scratch.
- pub fn enable_graphic_residency(&mut self)->bool{if self.tile_size.is_some()||self.hdr.is_some(){return false}if self.graphic_resident.is_some(){return true}let n=u64::from(self.width)*u64::from(self.height);let tiles=(self.width as u64).div_ceil(GRAPHIC_TILE as u64)*(self.height as u64).div_ceil(GRAPHIC_TILE as u64);let extra=n*16+GRAPHIC_TILE as u64*GRAPHIC_TILE as u64*32+tiles*320;let short=extra.saturating_sub(self.budget.saturating_sub(self.peak));if short>self.cache.limit()as u64{return false}if short>0{self.cache.shrink(self.cache.limit()-short as usize);self.peak-=short;}self.peak+=extra;let Ok(scratch)=Canvas::new(1,1)else{return false};let display=if self.peak.checked_add(n*3).is_some_and(|p|p<=self.budget){self.peak+=n*3;Some(vec![])}else{None};self.graphic_resident=Some(GraphicResident{background:vec![],frame:None,keys:vec![],scratch,display});true}
+ pub fn enable_graphic_residency(&mut self)->bool{
+  if self.tile_size.is_some()||self.hdr.is_some(){return false}
+  if self.graphic_resident.is_some(){return true}
+  let extra=resident_extra(self.width as usize,self.height as usize);
+  let short=extra.saturating_sub(self.budget.saturating_sub(self.peak));
+  if short>self.cache.limit()as u64{return false}
+  if short>0{self.cache.shrink(self.cache.limit()-short as usize);self.peak-=short;}
+  self.peak+=extra;
+  let Ok(scratch)=Canvas::new(1,1)else{return false};
+  // Display cache shares the 6 B/px output charge (3 cache + 3 out); it is
+  // released before any rgb48 output so the two never coexist.
+  self.graphic_resident=Some(GraphicResident{background:vec![],frame:None,keys:vec![],scratch,display:Some(vec![])});
+  true
+ }
  // Ordered content identity per tile: unchanged layers, masks, or order outside the
  // tile cannot affect its output. Temporal shutter conservatively covers all tiles.
  fn graphic_keys(style:&Style,frame:u64,w:usize,h:usize)->Result<Vec<[u8;32]>>{
@@ -172,20 +225,21 @@ impl<'a> Engine<'a>{
   };
   for l in &style.motion.layers{let bounds=if style.motion.shutter!=0.{[0.,0.,w as f64,h as f64]}else if let Some(b)=l.frame_bounds(frame){[f64::from(b[0])*h as f64+w as f64/2.,f64::from(b[1])*h as f64+h as f64/2.,f64::from(b[2])*h as f64+w as f64/2.,f64::from(b[3])*h as f64+h as f64/2.]}else{continue};mark(&l.id,0,serde_json::to_vec(l)?,bounds);}
   for t in &style.spatial_titles{if let Some((m,a))=t.mesh(frame,w,h)?{if a>0.{mark(&t.id,1,serde_json::to_vec(t)?,m.projected_bounds(frame)?);}}}
+  for e in &style.escenas3d{if frame>=e.start&&frame<e.end{mark("escena3d",2,serde_json::to_vec(&(e,frame))?,[0.,0.,w as f64,h as f64]);}}
   Ok(keys.into_iter().map(|k|k.finalize().into()).collect())
  }
  fn try_graphic_resident(&mut self,f:u64,cancel:&dyn Fn()->bool)->Result<bool>{
-  let Some(r)=&mut self.graphic_resident else{return Ok(false)};if r.frame!=Some(f){r.frame=None;if let Some(rgb)=&mut r.display{rgb.clear();}return Ok(false)}
+  let Some(r)=&mut self.graphic_resident else{return Ok(false)};if r.background.len()!=self.width as usize*self.height as usize{r.frame=None;return Ok(false)}if r.frame!=Some(f){r.frame=None;if let Some(rgb)=&mut r.display{rgb.clear();}return Ok(false)}
   let w=self.width as usize;let h=self.height as usize;let nx=w.div_ceil(GRAPHIC_TILE);let next=Self::graphic_keys(&self.style,f,w,h)?;if next.len()!=r.keys.len(){r.frame=None;if let Some(rgb)=&mut r.display{rgb.clear();}return Ok(false)}
   // A cancelled update must never leave a partially valid cache.
   r.frame=None;
   let canvas=self.canvas.as_mut().ok_or("Resident canvas missing")?;
   let mut prepared=None;
   for(i,k)in next.iter().enumerate(){if cancel(){return Err("Resident graphic cancelled".into())}if *k==r.keys[i]{self.graphic_stats.reused_tiles+=1;if r.display.as_ref().is_some_and(|v|v.len()==w*h*3){self.graphic_stats.display_reused_pixels+=(GRAPHIC_TILE.min(w-(i%nx)*GRAPHIC_TILE)*GRAPHIC_TILE.min(h-(i/nx)*GRAPHIC_TILE))as u64;}continue}
-   if prepared.is_none(){prepared=Some(graphic_matte::Prepared::with_spatial(&self.style.motion,&self.style.graphic_mattes,&self.style.spatial_titles,f,w,h)?);}
+   if prepared.is_none(){prepared=Some(graphic_matte::Prepared::with_spatial(&self.style.motion,&self.style.graphic_mattes,&self.style.spatial_titles,&self.style.escenas3d,f,w,h)?);}
    let x=(i%nx)*GRAPHIC_TILE;let y=(i/nx)*GRAPHIC_TILE;let rw=GRAPHIC_TILE.min(w-x);let rh=GRAPHIC_TILE.min(h-y);
    let roi=&mut r.scratch;roi.reset_region(w,h,x,y,rw,rh);
-   for j in 0..rh{roi.pixels[j*rw..(j+1)*rw].copy_from_slice(&r.background[(y+j)*w+x..(y+j)*w+x+rw]);}
+   for j in 0..rh{for i in 0..rw{roi.pixels[j*rw+i]=compositor::Pixel{rgb:r.background[(y+j)*w+x+i],a:1.};}}
    roi.motion_matted(prepared.as_ref().unwrap(),cancel)?;
    if cancel(){return Err("Resident graphic cancelled".into())}
    for j in 0..rh{canvas.pixels[(y+j)*w+x..(y+j)*w+x+rw].copy_from_slice(&roi.pixels[j*rw..(j+1)*rw]);}
@@ -215,7 +269,18 @@ impl<'a> Engine<'a>{
  source::load_at_observed(&mut self.decoders,c.id,s,ordinal,&mut self.opens,cancel,&mut |at,raw|{
  if at>=lower&&at<ordinal{cache.insert(&c.asset_id,at,raw);}
  })?;if s.d3d11{self.hardware_in_frame=true;self.hardware_layers=self.hardware_layers.saturating_add(1);}let d=self.decoders.get_mut(&c.id).ok_or("decoder unavailable")?;self.cache.insert(&c.asset_id,ordinal,&d.raw);canvas.layer_group(Image{raw:&d.raw,width:s.w,height:s.h,transfer:table},layer,f-c.start_frame,group);}
- canvas.effects(&self.style,self.lut.as_ref(),f);if let Some(p)=&self.style.scene_program{canvas.apply_scene_program(&p.prepare(f)?)?;}if let Some(r)=&mut self.graphic_resident{r.background.clone_from(&canvas.pixels);r.keys=Self::graphic_keys(&self.style,f,self.width as usize,self.height as usize)?;self.graphic_stats.background_builds+=1;}canvas.motion_style(&self.style,f,cancel)?;if cancel(){return Err("frame request cancelled".into())}if let Some(r)=&mut self.graphic_resident{r.frame=Some(f);}Ok(canvas)}
+ canvas.effects(&self.style,self.lut.as_ref(),f);if let Some(p)=&self.style.scene_program{canvas.apply_scene_program(&p.prepare(f)?)?;}let mut resident_frame=None;
+  if let Some(r)=&mut self.graphic_resident{
+   if canvas.pixels.iter().all(|p|p.a==1.){
+    r.background.clear();r.background.extend(canvas.pixels.iter().map(|p|p.rgb));
+    r.keys=Self::graphic_keys(&self.style,f,self.width as usize,self.height as usize)?;
+    self.graphic_stats.background_builds+=1;resident_frame=Some(f);
+   }else{r.background.clear();r.frame=None;}
+  }
+  canvas.motion_style(&self.style,f,cancel)?;
+  if cancel(){return Err("frame request cancelled".into())}
+  if let Some(r)=&mut self.graphic_resident{r.frame=resident_frame;}
+  Ok(canvas)}
  pub fn frame_bytes(&mut self,f:u64,display:bool,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{self.frame_bytes_inner(f,display,false,false,&[],None,None,out,cancel)}
  /// Absolute linear Rec2020 float32, RGB interleaved little endian, no tone mapping.
  /// Band anchor = number of native video tracks below the band, including gaps.
@@ -249,7 +314,12 @@ impl<'a> Engine<'a>{
   let bytes=bands.iter().map(|(_,b)|b.len()as u64).sum::<u64>();
   if self.peak.checked_add(bytes).is_none_or(|v|v>self.budget){return Err("HDR monitor band budget exceeded".into())}Ok(())
  }
- fn frame_bytes_inner(&mut self,f:u64,display:bool,linear:bool,packed:bool,bands:&[(usize,&[u8])],transform:Option<&hdr_pipeline::BrowserTransform>,sink:Option<&mut dyn tiles::HdrSurfaceSink>,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{let Some(tile)=self.tile_size.filter(|_|!self.active_bridge(f)) else{self.frame(f,cancel)?;let c=self.canvas.as_ref().ok_or("Canvas missing")?;if display{if let Some(rgb)=self.graphic_resident.as_mut().and_then(|r|r.display.as_mut()){if rgb.len()!=c.pixels.len()*3{c.rgb8_display(rgb);self.graphic_stats.display_encoded_pixels+=c.pixels.len()as u64;}out.clear();out.extend_from_slice(rgb);}else{c.rgb8_display(out);self.graphic_stats.display_encoded_pixels+=c.pixels.len()as u64;}}else{c.rgb48(out)}return Ok(())};let active=self.active_clips(f)?;self.retain(&active);
+ fn frame_bytes_inner(&mut self,f:u64,display:bool,linear:bool,packed:bool,bands:&[(usize,&[u8])],transform:Option<&hdr_pipeline::BrowserTransform>,sink:Option<&mut dyn tiles::HdrSurfaceSink>,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{
+  // The display cache and an rgb48 output share one 6 B/px charge; release
+  // the cache (it re-encodes in full on the next display frame) before a
+  // non-display output so they never coexist.
+  if !display&&self.tile_size.is_none(){if let Some(rgb)=self.graphic_resident.as_mut().and_then(|r|r.display.as_mut()){rgb.clear();rgb.shrink_to_fit();}}
+  let Some(tile)=self.tile_size.filter(|_|!self.active_bridge(f)) else{self.frame(f,cancel)?;let c=self.canvas.as_ref().ok_or("Canvas missing")?;if display{if let Some(rgb)=self.graphic_resident.as_mut().and_then(|r|r.display.as_mut()){if rgb.len()!=c.pixels.len()*3{c.rgb8_display(rgb);self.graphic_stats.display_encoded_pixels+=c.pixels.len()as u64;}out.clear();out.extend_from_slice(rgb);}else{c.rgb8_display(out);self.graphic_stats.display_encoded_pixels+=c.pixels.len()as u64;}}else{c.rgb48(out)}return Ok(())};let active=self.active_clips(f)?;self.retain(&active);
  if let (Some(s),Some(p))=(sink.as_ref(),self.style.scene_program.as_ref()){let ready=p.prepare_gamut(f,douno_color::craft_full::Gamut::Bt2020)?;let passes=ready.resident_passes().ok_or("CE2 resident HDR requires supported GPU passes")?;if !passes.is_empty()&&!s.supports_scene_passes(){return Err("Resident sink lacks CE2 support".into())}}let mut sink=sink;if let Some(ref mut sink)=sink{sink.begin_native_frame(&active.iter().map(|c|c.id).collect::<Vec<_>>())?;}
  let mut native_layers=BTreeMap::<u64,tiles::NativeLayer>::new();
  let mut shared=BTreeMap::<(&str,usize),u64>::new();let mut owners=BTreeMap::<u64,u64>::new();for c in &active{if cancel(){return Err("frame request cancelled".into())}let s=&self.sources[&c.asset_id];let ordinal=s.ordinal(crate::retime::sample(&self.p.profile,c,self.style.retime.get(&c.id),f-c.start_frame)?)?;
@@ -319,7 +389,49 @@ pub mod nodal;
 
 #[cfg(test)]mod e233r_tests{
  use super::*;use douno_motion_graphics::{Layer,Scalar,Shape,Paint};
- fn tile_layer(id:&str,x:f32,y:f32)->Layer{Layer{id:id.into(),start:0,end:30,shape:Shape::RoundedRect{radius:0.},paint:Paint::Solid{rgb:[1.,0.,0.]},x:Scalar::Constant(x),y:Scalar::Constant(y),width:Scalar::Constant(0.1),height:Scalar::Constant(0.1),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(1.)}}
+ fn tile_layer(id:&str,x:f32,y:f32)->Layer{Layer{id:id.into(),start:0,end:30,shape:Shape::RoundedRect{radius:0.},paint:Paint::Solid{rgb:[1.,0.,0.]},x:Scalar::Constant(x),y:Scalar::Constant(y),width:Scalar::Constant(0.1),height:Scalar::Constant(0.1),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(1.),blend:Default::default()}}
  #[test]fn e233r_tile_keys_selective_and_ordered(){let mut s=Style::default();s.motion.layers=vec![tile_layer("a",-0.7,-0.3),tile_layer("b",0.7,0.3)];let a=Engine::graphic_keys(&s,15,512,256).unwrap();s.motion.layers[0].x=Scalar::Constant(-0.4);let b=Engine::graphic_keys(&s,15,512,256).unwrap();let changed=a.iter().zip(&b).enumerate().filter_map(|(i,(a,b))|(a!=b).then_some(i)).collect::<Vec<_>>();assert!(!changed.is_empty());assert!(changed.iter().all(|i|i%8<4));assert!(changed.len()<a.len());s.motion.layers[0]=tile_layer("a",0.7,0.3);let c=Engine::graphic_keys(&s,15,512,256).unwrap();s.motion.layers.swap(0,1);let d=Engine::graphic_keys(&s,15,512,256).unwrap();assert_ne!(c,d);assert!(c.iter().zip(d.iter()).filter(|(a,b)|a!=b).count()<c.len());}
  #[test]fn e233r_shutter_invalidates_conservatively(){let mut s=Style::default();s.motion.shutter=1.;s.motion.temporal_samples=8;s.motion.layers.push(tile_layer("a",0.,0.));let a=Engine::graphic_keys(&s,15,512,256).unwrap();s.motion.layers[0].x=Scalar::Constant(0.1);let b=Engine::graphic_keys(&s,15,512,256).unwrap();assert!(a.iter().zip(b.iter()).all(|(a,b)|a!=b));}
 }
+
+#[cfg(test)]mod e234_budget_tests{
+ use super::*;
+ use douno_motion_graphics::{Layer,Scalar,Shape,Paint};
+ fn spatial_style()->Style{
+  let layer=Layer{id:"ring".into(),start:0,end:30,
+   shape:Shape::WindingPath{contours:vec![vec![[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]]]},
+   paint:Paint::Solid{rgb:[1.;3]},x:Scalar::Constant(0.),y:Scalar::Constant(0.),
+   width:Scalar::Constant(0.8),height:Scalar::Constant(0.8),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(0.),blend:Default::default()};
+  let mut s=Style::default();
+  s.spatial_titles.push(spatial_title::Title::from_layers(&[layer.clone()],&spatial_title::Config::default(),[240,210,170],1000).unwrap());
+  s.motion.layers=vec![layer];s
+ }
+ #[test]fn e234_peak_estimate_fits_observed_287_mib_budget(){
+  // Regression: at 4K the old estimate charged 38 B/px (canvas+scratch+out)
+  // plus a 48 B/px full-frame spatial transient = 309 MiB before residency,
+  // against a 287 MiB budget, although no scratch/spatial buffer of that
+  // size existed. The corrected peak includes residency and the spatial
+  // draft growth, plus the engine's fixed 8 MiB allowance.
+  let fixed=8*1024*1024u64;let budget=287*1024*1024u64;
+  for (w,h) in [(1920usize,1080usize),(3840,2160)]{
+   let plain=Style::default();let spatial=spatial_style();
+   let growth=scene_extra(w,h,None,&spatial)-scene_extra(w,h,None,&plain);
+   assert_eq!(growth,64*64*48+2*1024*1024,"spatial transient is tile-bounded at {w}x{h}");
+   let peak=fixed+full_frame_bytes(w,h,&plain)+resident_extra(w,h)+growth;
+   assert!(peak<=budget,"{w}x{h} peak {peak} over {budget}");
+   // Committed spatial style: same total through the creation path.
+   let committed=fixed+full_frame_bytes(w,h,&spatial)+resident_extra(w,h);
+   assert_eq!(committed,peak);
+  }
+  let (w,h)=(3840usize,2160usize);let n=w as u64*h as u64;
+  assert_eq!(full_frame_bytes(w,h,&Style::default()),n*22);
+  assert_eq!(resident_extra(w,h),n*12+64*64*16+2040*320);
+  // Scratch is charged exactly when an effect will allocate it.
+  let blur=Style{blur:4.,..Default::default()};
+  assert_eq!(full_frame_bytes(w,h,&blur),n*38);
+ }
+}
+
+pub mod residencia;
+pub mod prediccion;
+pub mod color_pro;

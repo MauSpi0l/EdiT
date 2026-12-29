@@ -12,4 +12,20 @@ douno-timeline.workspace = true
 douno-color = { path = "../color" }
 douno-performance = { path = "../performance" }
 serde.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
+douno-corrientes = { path = "../corrientes" }
+douno-motion-graphics = { path = "../motion-graphics" }
+douno-linear-render = { path = "../linear-render" }
+douno-audio-analysis.workspace = true
+
+[dev-dependencies]
+douno-color = { path = "../color" }
+douno-core.workspace = true
+douno-media-io.workspace = true
+douno-studio = { path = "../studio-runtime" }
+douno-style-reference = { path = "../style-reference" }
+serde_json.workspace = true
+douno-linear-render = { path = "../linear-render" }
+douno-motion-graphics = { path = "../motion-graphics" }
+douno-audio-analysis.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "douno-edit-analysis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic, offline editing analysis: reviewable proposals, multicam sync, scene detection and proxy LOD policy. No AI models."
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

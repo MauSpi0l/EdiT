@@ -8,7 +8,7 @@
 
 Consulta el [flujo de escritorio, matriz de 53 funciones y pruebas reproducibles](docs/unificacion/ESTUDIO-53.md). El [registro de recuperación](docs/unificacion/RECUPERACION-PRODUCTO.md) distingue las pruebas de interfaz de la certificación en hardware.
 
-1. En el código fuente, usa Rust 1.85 MSVC con Visual Studio Build Tools y ejecuta `BUILD-STUDIO.cmd`. El paquete compilado se puede abrir directamente.
+1. En el código fuente, usa Rust 1.95 MSVC con Visual Studio Build Tools y ejecuta `BUILD-STUDIO.cmd`. El paquete compilado se puede abrir directamente.
 2. Usa FFmpeg y FFprobe con libx264 en PATH. Activa un controlador compatible con OpenGL. El ejecutable de escritorio se inicia con `START-STUDIO.cmd` desde el repositorio.
 3. Importa con **Ctrl+I** o arrastra archivos. **Nuevo** permite elegir el formato antes de importar. **Abrir** reconoce el archivo `baseline.json` del montaje y proyectos V1 como copia. Los cambios aplicados se guardan en revisiones locales.
 

@@ -16,7 +16,10 @@ fn plan(duration:u64,rate:u32)->Result<(u64,u64,u64)>{
         return Err(err("Velocidad 0.5–2x y duración entre 1 cuadro de 30 fps y 30 s"));
     }
     let output=duration.div_ceil(1600)*1600;
-    let consumed=(u128::from(output)*u128::from(rate)).div_ceil(1000) as u64;
+    // Constant-rate τ(t) over the output window; one ceiling at coverage.
+    let tau=douno_core::tau::Tau::from_permille(douno_core::tau::TauUnit::Samples48k,
+        &[(0,rate as i32),(output,rate as i32)])?;
+    let consumed=u64::try_from(tau.consumed_ceil()?)?;
     // Additional input pictures for motion estimation. No silent frame padding.
     let input=consumed.checked_add(12000).ok_or("Retime overflow")?;
     Ok((output,consumed,input))

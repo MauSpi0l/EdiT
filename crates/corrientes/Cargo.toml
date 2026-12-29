@@ -1,0 +1,15 @@
+[package]
+name = "douno-corrientes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sistema de corrientes componibles de EdiT: capas deterministas, reversibles y explicables con flujo de un clic y métrica DPM."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+douno-core = { path = "../core" }
+douno-color = { path = "../color" }
+

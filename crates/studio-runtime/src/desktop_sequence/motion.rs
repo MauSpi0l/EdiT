@@ -11,7 +11,7 @@ fn graph(ui: &mut egui::Ui, e: E) {
         let (r, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.), egui::Sense::hover());
         let p = ui.painter_at(r);
-        p.rect_filled(r, 3., Color32::from_gray(21));
+        p.rect_filled(r, 3., crate::desktop_ui::tokens::GRAFITO_3);
         let values: Vec<_> = (0..=96)
             .map(|i| {
                 let t = i as f32 / 96.;
@@ -27,14 +27,14 @@ fn graph(ui: &mut egui::Ui, e: E) {
         let lo = values.iter().copied().fold(0., f32::min);
         let hi = values.iter().copied().fold(1., f32::max);
         let y = |v: f32| r.bottom() - 3. - (v - lo) / (hi - lo) * (r.height() - 6.);
-        p.hline(r.x_range(), y(0.), Stroke::new(1., Color32::DARK_GRAY));
+        p.hline(r.x_range(), y(0.), Stroke::new(1., crate::desktop_ui::tokens::GRAFITO_BORDE));
         p.add(egui::Shape::line(
             values
                 .iter()
                 .enumerate()
                 .map(|(i, v)| egui::pos2(r.left() + r.width() * i as f32 / 96., y(*v)))
                 .collect(),
-            Stroke::new(1.6, IRIS),
+            Stroke::new(1.6, crate::desktop_ui::tokens::IRIS),
         ));
     }
 }
@@ -71,7 +71,205 @@ fn easing(ui: &mut egui::Ui, e: &mut E) {
     }
     graph(ui, *e);
 }
-pub fn show(ui: &mut egui::Ui, m: &mut Motion, at: Option<u64>, n: u64, source: u64) {
+/// Sección del panel experto: catálogo vivo (la misma fuente que el CLI
+/// `panel-catalogo`), con la abstención de cada operación a la vista.
+/// Superficie principal en lenguaje de editor; clase y superficie
+/// técnica solo en el detalle avanzado desplegable.
+fn panel_experto(ui: &mut egui::Ui) {
+    use crate::desktop_ui::tokens;
+    ui.collapsing("Todo lo que puedes hacer", |ui| {
+        ui.small(tokens::MARCA);
+        let catalogo = studio::panel::catalogo();
+        if let Some(ops) = catalogo["operaciones"].as_array() {
+            for op in ops {
+                ui.colored_label(
+                    tokens::IRIS,
+                    op["nombre"].as_str().unwrap_or_default(),
+                );
+                ui.small(op["parametros"].as_str().unwrap_or_default());
+                ui.colored_label(
+                    tokens::MUTED,
+                    format!(
+                        "se abstiene si: {}",
+                        op["abstencion"].as_str().unwrap_or_default()
+                    ),
+                );
+            }
+            ui.collapsing("Detalle técnico avanzado", |ui| {
+                for op in ops {
+                    ui.small(format!(
+                        "{} · {} · {}",
+                        op["clase"].as_str().unwrap_or_default(),
+                        op["ambito"].as_str().unwrap_or_default(),
+                        op["detalle_avanzado"]["superficie"]
+                            .as_str()
+                            .unwrap_or_default()
+                    ));
+                }
+            });
+        }
+        ui.small("Cada operación se previsualiza con sus motivos antes de aprobarla y se puede deshacer exacta.");
+    });
+}
+
+/// Cómo se procesa el material, en el inspector: opciones en
+/// lenguaje de editor, medición visible por material y abstención
+/// de la opción vigente. Nombres canónicos, filas por operación y
+/// digest viven en el detalle técnico desplegable (backend atrás).
+/// Cambiar emite la op journalada (motivos + digest; undo exacto).
+/// Filas y medición se cachean por solicitud + identidad del
+/// material (ruta, tamaño, mtime): decidir y medir leen el material
+/// y no deben correr en cada frame de la GUI.
+fn selector_motor(
+    ui: &mut egui::Ui,
+    estado: &studio::panel_motor::EstadoMotor,
+    materiales: &[(String, std::path::PathBuf)],
+) -> Option<studio::commands::Edit> {
+    use crate::desktop_ui::tokens;
+    let mut op = None;
+    let etiqueta_de = |nombre: &str| -> String {
+        douno_media_io::motor::Motor::TODOS
+            .iter()
+            .find(|m| m.nombre() == nombre)
+            .map(|m| m.etiqueta_editor().to_string())
+            .unwrap_or_else(|| "Automático".into())
+    };
+    let titulo = format!(
+        "Cómo se procesa tu material · {}",
+        etiqueta_de(estado.solicitud.nombre())
+    );
+    ui.collapsing(titulo, |ui| {
+        ui.small(tokens::MARCA);
+        ui.horizontal_wrapped(|ui| {
+            for nombre in studio::panel_motor::OPCIONES {
+                let seleccionada = nombre == estado.solicitud.nombre();
+                let texto = etiqueta_de(nombre);
+                let etiqueta = if seleccionada {
+                    egui::RichText::new(texto).color(tokens::IRIS).strong()
+                } else {
+                    egui::RichText::new(texto)
+                };
+                if ui.selectable_label(seleccionada, etiqueta).clicked() && !seleccionada {
+                    match studio::panel_motor::op_motor(nombre) {
+                        Ok(edit) => op = Some(edit),
+                        Err(e) => {
+                            ui.colored_label(tokens::WARNING, e.to_string());
+                        }
+                    }
+                }
+            }
+        });
+        let (desc, abst) = studio::panel_motor::descripcion(estado.solicitud.nombre());
+        ui.small(desc);
+        ui.colored_label(tokens::MUTED, format!("se abstiene: {abst}"));
+        // Filas y medición, cacheadas por identidad del material.
+        let clave = {
+            let mut clave = estado.solicitud.nombre().to_string();
+            for (_, ruta) in materiales {
+                let meta = std::fs::metadata(ruta).ok();
+                clave.push_str(&format!(
+                    "|{}:{}:{}",
+                    ruta.display(),
+                    meta.as_ref().map_or(0, |m| m.len()),
+                    meta.and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs())
+                ));
+            }
+            clave
+        };
+        type Cache = (
+            String,
+            Vec<studio::panel_motor::FilaMotor>,
+            Vec<serde_json::Value>,
+        );
+        let cache_id = ui.id().with("selector-motor-filas");
+        let cache = ui.ctx().data(|d| d.get_temp::<Cache>(cache_id));
+        let (filas, medicion) = match cache {
+            Some((k, filas, medicion)) if k == clave => (filas, medicion),
+            _ => {
+                let filas = studio::panel_motor::filas(estado.solicitud, materiales);
+                let medicion = studio::panel_motor::medicion(materiales);
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(cache_id, (clave, filas.clone(), medicion.clone()))
+                });
+                (filas, medicion)
+            }
+        };
+        // Medición visible: qué es cada material, en lenguaje de editor.
+        if materiales.is_empty() {
+            ui.small("Sin material en la secuencia: al importar verás aquí su medición; la entrega ya se decide abajo.");
+        }
+        for m in &medicion {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    tokens::IRIS,
+                    m["material"].as_str().unwrap_or_default(),
+                );
+                ui.small(m["resumen"].as_str().unwrap_or_default());
+            });
+        }
+        let excepciones = filas.iter().filter(|f| f.excepcion).count();
+        if excepciones > 0 {
+            ui.colored_label(
+                tokens::WARNING,
+                format!(
+                    "{excepciones} operación(es) pasan por compatibilidad, declaradas en el detalle técnico"
+                ),
+            );
+        }
+        ui.small("Nada cambia de manos en silencio: pedir una vía concreta o trabaja esa vía o se abstiene con motivo, y el cambio se puede deshacer.");
+        ui.collapsing("Detalle técnico avanzado", |ui| {
+            ui.small(format!(
+                "solicitud {} · {}",
+                estado.solicitud.nombre(),
+                if estado.journalado {
+                    "registrada"
+                } else {
+                    "automática por defecto, sin registro"
+                }
+            ));
+            if let Some(digest) = &estado.digest {
+                ui.small(format!(
+                    "digest {}…",
+                    &digest[..12.min(digest.len())]
+                ));
+            }
+            for fila in &filas {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(format!("{} · {}", fila.material, fila.operacion));
+                    match &fila.motor {
+                        Some(motor) if fila.excepcion => {
+                            ui.colored_label(
+                                tokens::WARNING,
+                                format!("→ {motor} (excepción declarada)"),
+                            );
+                        }
+                        Some(motor) => {
+                            ui.colored_label(tokens::IRIS, format!("→ {motor}"));
+                        }
+                        None => {
+                            ui.colored_label(tokens::WARNING, "→ se abstiene");
+                        }
+                    }
+                });
+                ui.colored_label(tokens::MUTED, &fila.motivo);
+            }
+        });
+    });
+    op
+}
+pub fn show(
+    ui: &mut egui::Ui,
+    m: &mut Motion,
+    at: Option<u64>,
+    n: u64,
+    source: u64,
+    motor: &studio::panel_motor::EstadoMotor,
+    materiales: &[(String, std::path::PathBuf)],
+) -> Option<studio::commands::Edit> {
+    let op = selector_motor(ui, motor, materiales);
+    panel_experto(ui);
     masks(ui, m, at);
     stack(ui, m);
     ui.collapsing("Ancla · PiP · Ken Burns", |ui| {
@@ -300,6 +498,7 @@ pub fn show(ui: &mut egui::Ui, m: &mut Motion, at: Option<u64>, n: u64, source: 
             ui.add(egui::Slider::new(&mut l.vignette, -1000..=1000).text("Viñeta ‰"));
         }
     });
+    op
 }
 fn masks(ui: &mut egui::Ui, m: &mut Motion, at: Option<u64>) {
     use studio::timeline_effects::{Combine, PathDraft};

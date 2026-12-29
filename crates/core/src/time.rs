@@ -106,13 +106,9 @@ impl Rate {
     /// Fracción irreducible (60000/2002 → 30000/1001). No cambia el valor.
     pub fn reduced(self) -> Rate {
         let g = gcd(self.num, self.den);
-        if g == 0 {
-            self
-        } else {
-            Rate {
-                num: self.num / g,
-                den: self.den / g,
-            }
+        match (self.num.checked_div(g), self.den.checked_div(g)) {
+            (Some(num), Some(den)) => Rate { num, den },
+            _ => self,
         }
     }
 }

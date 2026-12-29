@@ -35,7 +35,7 @@ impl Audio{
   let receipt=sequence_audio::render_cached(j,&raw,&root.join("sources"),clock.boundary(a)?,samples,mix,&Runner::default(),plan.audio_cache_mib,&root.join("blocks"),plan.block_cache_mib)?;
   if receipt["revision"].as_u64()!=mix.expected_revision||receipt["document_sha256"].as_str()!=mix.expected_document_sha256.as_deref()||fs::metadata(&raw)?.len()!=samples*8{return Err(err("A/V PCM identity or length mismatch"))}
   let pcm=fs::read(&raw)?;let sha=format!("{:x}",Sha256::digest(&pcm));
-  if pcm.len()!=samples as usize*8||receipt["mix"]["output_sha256"].as_str()!=Some(sha.as_str())||pcm.chunks_exact(4).any(|x|{let v=f32::from_le_bytes(x.try_into().unwrap());!v.is_finite()||v.abs()>1.}){return Err(err("A/V PCM failed integrity or amplitude check"))}
+  if pcm.len()!=samples as usize*8||sequence_audio::output_sha256(&receipt)!=Some(sha.as_str())||pcm.chunks_exact(4).any(|x|{let v=f32::from_le_bytes(x.try_into().unwrap());!v.is_finite()||v.abs()>1.}){return Err(err("A/V PCM failed integrity or amplitude check"))}
   while self.windows.len()>=MAX_WINDOWS{self.windows.pop_front();}
   self.windows.push_back(Window{start:a,end:z,identity:identity.into(),pcm});
   self.stats.window_renders=self.stats.window_renders.saturating_add(1);self.stats.render_us=self.stats.render_us.saturating_add(micros(timer));Ok(())

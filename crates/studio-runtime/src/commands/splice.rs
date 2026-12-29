@@ -14,6 +14,34 @@ pub struct Splice {
     /// None replaces only the target. Some opens a gap on target plus named video/dialogue tracks.
     pub sync: Option<Vec<String>>,
 }
+/// Multi-segment ripple/overwrite as one journal transaction. Plans
+/// apply in order; `at` must be strictly increasing (callers express
+/// later segments in coordinates already shifted by earlier runs) and
+/// every plan must share the same sync policy, so the batch has one
+/// declared semantics: all-insert (ripple) or all-overwrite. The
+/// whole batch is validated on the isolated copy by `commands::apply`
+/// and undone as a single request.
+pub(super) fn apply_splice_batch(d: &mut migration::Document, plans: &[Splice]) -> Result<()> {
+    if plans.is_empty() || plans.len() > 64 {
+        return Err(err("Splice batch must contain 1-64 plans"));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for (i, plan) in plans.iter().enumerate() {
+        if !ids.insert(plan.id.as_str()) {
+            return Err(err("Splice batch ids must be distinct"));
+        }
+        if plan.sync != plans[0].sync {
+            return Err(err("Splice batch must share one sync policy"));
+        }
+        if i > 0 && plan.at <= plans[i - 1].at {
+            return Err(err("Splice batch positions must increase"));
+        }
+    }
+    for plan in plans {
+        apply_splice(d, plan)?;
+    }
+    Ok(())
+}
 pub(super) fn apply_splice(d: &mut migration::Document, p: &Splice) -> Result<()> {
     open_or_clear(d,p)?;
     mutate(d,&Edit::InsertMedia{id:p.id.clone(),asset:p.asset.clone(),video_track:p.track.clone(),dialogue_track:p.dialogue.clone(),start_frame:p.at,frames:p.frames,source_start:p.source_start})

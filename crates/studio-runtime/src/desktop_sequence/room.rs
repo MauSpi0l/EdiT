@@ -100,7 +100,12 @@ impl Workspace {
             }
             if path
                 .extension()
-                .is_some_and(|x| x.eq_ignore_ascii_case("srt"))
+                .is_some_and(|x| {
+                    x.eq_ignore_ascii_case("srt")
+                        || x.eq_ignore_ascii_case("vtt")
+                        || x.eq_ignore_ascii_case("ttml")
+                        || x.eq_ignore_ascii_case("dfxp")
+                })
             {
                 self.load_srt(path);
             } else if path
@@ -148,12 +153,13 @@ impl Workspace {
                 .as_ref()
                 .ok_or("Abre el montaje antes de añadir subtítulos")?;
             if !path.is_file() || path.metadata()?.len() > 1048576 {
-                return Err("Elige un SRT de hasta 1 MB".into());
+                return Err("Elige un SRT, VTT o TTML de hasta 1 MB".into());
             }
-            studio::studio_tools::parse_srt(
-                &std::fs::read_to_string(&path)?,
-                v.document.sequence.profile.fps,
-            )
+            // SRT, WebVTT y TTML por el modelo completo; el panel heredado
+            // recibe fotogramas y texto plano (pérdida declarada en
+            // subtitles::to_legacy).
+            let doc = studio::subtitles::parse_auto(&std::fs::read_to_string(&path)?)?;
+            studio::subtitles::to_legacy(&doc.cues, v.document.sequence.profile.fps)
         };
         match read() {
             Ok(c) => {

@@ -1,9 +1,9 @@
 [package]
 name = "douno-studio"
-version = "0.9.3"
-edition = "2021"
-rust-version = "1.85"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 [dependencies]
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.145"
@@ -12,6 +12,7 @@ getrandom = "=0.4.4"
 douno-core.workspace = true
 douno-color = { path = "../color" }
 douno-audio-analysis.workspace = true
+douno-voice-detect.workspace = true
 ttf-parser = "=0.25.1"
 rustybuzz = "=0.20.1"
 kurbo = "=0.11.3"
@@ -19,6 +20,9 @@ unicode-bidi = "=0.3.18"
 unicode-script = "=0.5.7"
 douno-linear-render = { path = "../linear-render" }
 douno-media-io.workspace = true
+douno-corrientes = { path = "../corrientes" }
+douno-export.workspace = true
+douno-style-reference = { path = "../style-reference" }
 douno-motion-graphics = { path = "../motion-graphics" }
 douno-performance = { path = "../performance" }
 eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts", "x11"], optional = true }

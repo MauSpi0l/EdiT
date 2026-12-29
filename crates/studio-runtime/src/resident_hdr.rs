@@ -214,7 +214,7 @@ impl Session{
    if engine.width as usize!=w||engine.height as usize!=h{let _=ready.send(Err(err("Resident monitor geometry changed")));return}
    let mut browser=match scene.as_ref().map(chromium_layers::DeliveryWindows::interactive).transpose(){Ok(v)=>v,Err(e)=>{let _=ready.send(Err(e));return}};
    let transform=match linear::hdr_pipeline::BrowserTransform::new(cfg.white_nits){Ok(v)=>v,Err(e)=>{let _=ready.send(Err(e));return}};
-   let runner=Runner{cancel:stop.clone()};
+   let runner=Runner{cancel:stop.clone(),..Default::default()};
    if ready.send(Ok(())).is_err(){return}
    while !stop.load(Ordering::Acquire){let Ok(work)=rx.recv()else{break};let(reply,result)=match work{
     Work::Graphic{edit,reply}=>(reply,(||->Result<Value>{let(st,_)=lease.draft(edit.as_ref())?;let scene_changed=serde_json::to_value(&engine.graphics_style().scene_program)?!=serde_json::to_value(&st.scene_program)?;if scene_changed{engine.replace_scene_program(st.scene_program.clone())?;}if serde_json::to_value((&engine.graphics_style().motion,&engine.graphics_style().graphic_mattes,&engine.graphics_style().spatial_titles))?!=serde_json::to_value((&st.motion,&st.graphic_mattes,&st.spatial_titles))?{engine.replace_graphics(st.motion,st.graphic_mattes,st.spatial_titles)?;}Ok(json!({"revision":rev,"draft":edit.is_some(),"scene_changed":scene_changed,"graphics_updates":engine.graphics_stats().updates}))})()),

@@ -78,7 +78,7 @@ fn move_red()->Action {Action::Edit{ops:vec![Edit::AddVideoTrack{id:"V2".into()}
     let f=Fixture::new(); let req=Request{expected_revision:0,request_id:"preview".into(),change:move_red()};
     let receipt=commands::preview(&f.journal(),&req).unwrap();assert_eq!(f.status().revision,0);assert!(!f.journal().join("event-000001.json").exists());
     assert_eq!(commands::commit(&f.journal(),req).unwrap(),receipt);
-    let path=f.0.join("oversize.json");fs::write(&path,vec![b' ';65537]).unwrap();assert!(commands::read_request(&path).is_err());
+    let path=f.0.join("oversize.json");fs::write(&path,vec![b' ';256*1024+1]).unwrap();assert!(commands::read_request(&path).is_err());
 }
 
 #[test] fn trim_linked_group_and_preserve_title(){

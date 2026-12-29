@@ -11,4 +11,15 @@ pub fn run(mode:&str,o:&BTreeMap<String,String>)->Result<bool>{match mode{
  _=>return Ok(false)}Ok(true)}
 
 // Explicitly assume both images are sRGB; conversion to linear light, sampled at 128x128.
-fn read_rgb(p:&Path)->Result<Vec<[f32;3]>>{let o=douno_media_io::checked(douno_media_io::ffmpeg().args(["-v","error","-nostdin","-i"]).arg(p).args(["-frames:v","1","-vf","scale=128:128","-pix_fmt","rgb48le","-f","rawvideo","-threads","1","pipe:1"]))?;if o.stdout.len()!=128*128*6{return Err("reference frame read failed".into())}let t=douno_color::Transfer::Srgb;Ok(o.stdout.chunks_exact(6).map(|v|std::array::from_fn(|i|t.decode(u16::from_le_bytes([v[i*2],v[i*2+1]])as f32/65535.))).collect())}
+fn read_rgb(p:&Path)->Result<Vec<[f32;3]>>{
+ // Motor nuestro por defecto: Y4M en perfil se lee nativo (primer
+ // fotograma RGB24); imágenes/MP4 son excepción declarada FFmpeg
+ // (sin decodificador de imagen nativo hoy).
+ let d=douno_media_io::motor::decidir(douno_media_io::motor::Operacion::VideoRgb,p,douno_media_io::motor::Solicitud::Auto)?;
+ if d.motor==douno_media_io::motor::Motor::Nativo{
+  let (rgb,_)=douno_media_io::motor::video_rgb(p,douno_media_io::motor::Solicitud::Solo(douno_media_io::motor::Motor::Nativo),128,128,5)?;
+  if rgb.len()<128*128*3{return Err("reference frame read failed".into())}
+  let t=douno_color::Transfer::Srgb;
+  return Ok(rgb[..128*128*3].chunks_exact(3).map(|v|std::array::from_fn(|i|t.decode(v[i] as f32/255.))).collect());
+ }
+ let o=douno_media_io::checked(douno_media_io::ffmpeg().args(["-v","error","-nostdin","-i"]).arg(p).args(["-frames:v","1","-vf","scale=128:128","-pix_fmt","rgb48le","-f","rawvideo","-threads","1","pipe:1"]))?;if o.stdout.len()!=128*128*6{return Err("reference frame read failed".into())}let t=douno_color::Transfer::Srgb;Ok(o.stdout.chunks_exact(6).map(|v|std::array::from_fn(|i|t.decode(u16::from_le_bytes([v[i*2],v[i*2+1]])as f32/65535.))).collect())}

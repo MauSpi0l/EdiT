@@ -1,0 +1,182 @@
+{
+ "start": 0,
+ "end": 90,
+ "escena": {
+  "start": 0,
+  "end": 90,
+  "camara": {
+   "pos": [
+    0,
+    1.2,
+    7
+   ],
+   "target": [
+    0,
+    0,
+    0
+   ],
+   "fov_deg": 45,
+   "claves": [
+    {
+     "frame": 0,
+     "pos": [
+      0,
+      1.2,
+      7
+     ],
+     "target": [
+      0,
+      0,
+      0
+     ],
+     "fov_deg": 45
+    },
+    {
+     "frame": 89,
+     "pos": [
+      3,
+      2,
+      5.5
+     ],
+     "target": [
+      0,
+      0,
+      0
+     ],
+     "fov_deg": 38
+    }
+   ]
+  },
+  "luces": [
+   {
+    "id": "sol",
+    "tipo": "direccional",
+    "dir": [
+     -0.5,
+     -1,
+     -0.4
+    ],
+    "color": [
+     1,
+     0.95,
+     0.9
+    ],
+    "intensidad": 1.3,
+    "sombra": true
+   },
+   {
+    "id": "ambiente",
+    "tipo": "ambiente",
+    "color": [
+     1,
+     1,
+     1
+    ],
+    "intensidad": 0.08
+   }
+  ],
+  "objetos": [
+   {
+    "id": "toro",
+    "geometria": {
+     "tipo": "toro",
+     "mayor": 0.7,
+     "menor": 0.28,
+     "segmentos": 48,
+     "anillos": 24
+    },
+    "material": {
+     "base": [
+      0.65,
+      0.63,
+      0.96
+     ],
+     "metalness": 1.0,
+     "roughness": 0.2
+    },
+    "transform": {
+     "pos": [
+      0,
+      0,
+      0
+     ],
+     "rot_deg": [
+      70,
+      0,
+      0
+     ]
+    }
+   },
+   {
+    "id": "esfera",
+    "geometria": {
+     "tipo": "esfera",
+     "radio": 0.45,
+     "segmentos": 32,
+     "anillos": 24
+    },
+    "material": {
+     "base": [
+      0.9,
+      0.4,
+      0.2
+     ],
+     "roughness": 0.35
+    },
+    "transform": {
+     "pos": [
+      1.7,
+      0.2,
+      0
+     ]
+    }
+   },
+   {
+    "id": "suelo",
+    "geometria": {
+     "tipo": "plano",
+     "tamano": [
+      12,
+      12
+     ],
+     "subdiv": 1
+    },
+    "material": {
+     "base": [
+      0.35,
+      0.35,
+      0.35
+     ],
+     "checker": {
+      "color2": [
+       0.2,
+       0.2,
+       0.25
+      ],
+      "escala": 6
+     }
+    },
+    "transform": {
+     "pos": [
+      0,
+      -1.1,
+      0
+     ]
+    }
+   }
+  ],
+  "muestras": 2,
+  "res_sombra": 1024
+ },
+ "expresiones": [
+  {
+   "objeto": "esfera",
+   "canal": "pos.y",
+   "expresion": "0.2 + 0.5*sin(pi*t)",
+   "rango_milli": [
+    -1000,
+    1000
+   ]
+  }
+ ]
+}

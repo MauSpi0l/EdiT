@@ -1,4 +1,7 @@
 # R4 source A/V consolidation (PR44)
+
+> **Nota de obsolescencia (2026-12-28):** este documento describe la arquitectura dual Rust 1.85/1.95. Desde la migración a Rust 1.95.0 + edition 2024 hay un solo toolchain para todo el workspace; lo aquí descrito sobre convivencia/separación de toolchains ya no aplica. Se conserva como registro histórico. Ver docs/CORRIENTES.md.
+
 ## Prior evidence
 Run 48675522831: root Windows/Linux passed; standalone Rust 1.95 provider built on both; Linux media test failed at frame conversion because container and decoder both reported unspecified color fields. Linux root totals 103 passed (51 color,22 core,5 clock,23 media I/O,2 preview). No claim of integral runtime qualification.
 ## R4 changes

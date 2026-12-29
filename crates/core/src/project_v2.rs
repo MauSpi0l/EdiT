@@ -140,9 +140,8 @@ impl Sequence {
                     }
                     (Role::Video | Role::Dialogue, Source::Media(id)) => {
                         let media = self.assets.get(id).ok_or("unknown media")?;
-                        if !media
-                            .available_samples
-                            .is_some_and(|limit| s.end_exclusive.ticks <= limit)
+                        if media
+                            .available_samples.is_none_or(|limit| s.end_exclusive.ticks > limit)
                             || (t.role == Role::Dialogue
                                 && !media.audio)
                         {

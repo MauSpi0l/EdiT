@@ -26,6 +26,10 @@ pub struct Mix{
     #[serde(skip_serializing_if="Option::is_none")] pub match_dialogue_lufs:Option<i32>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")] pub strips:BTreeMap<String,crate::strip::Strip>,
     #[serde(skip_serializing_if="Option::is_none")] pub stem_role:Option<String>,
+    /// Perfil de ruido (0,25–10 s, medio o PCM f32le `.raw`) para la etapa
+    /// espectral de la limpieza aprobada. Sin él se usa el room tone del
+    /// proyecto; sin ninguno, la etapa espectral se abstiene en el export.
+    #[serde(default,skip_serializing_if="Option::is_none")] pub cleanup_noise:Option<String>,
     pub expected_revision:Option<u64>,
     pub expected_document_sha256:Option<String>,
     pub master_gain:f64,
@@ -36,7 +40,7 @@ pub struct Mix{
     pub tracks:BTreeMap<String,TrackMix>,
     pub dialogue_envelopes:BTreeMap<String,Envelope>,
 }
-impl Default for Mix{fn default()->Self{Self{match_dialogue_lufs:None,strips:Default::default(),stem_role:None,expected_revision:None,expected_document_sha256:None,master_gain:1.,raw_dialogue:false,dsp:Default::default(),dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
+impl Default for Mix{fn default()->Self{Self{match_dialogue_lufs:None,strips:Default::default(),stem_role:None,cleanup_noise:None,expected_revision:None,expected_document_sha256:None,master_gain:1.,raw_dialogue:false,dsp:Default::default(),dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
 pub fn read_mix(path:&Path)->Result<Mix>{
     const LIMIT:u64=1024*1024;
     let f=File::open(path)?;let m=f.metadata()?;
@@ -124,18 +128,63 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     timebase::Clock::new(seq.profile.fps)?.check_duration(seq.frames.try_into()?)?;
     let total:u64=seq.samples.try_into()?;let end=start.checked_add(count).ok_or("range overflow")?;
     if count==0||end>total{return Err(err("Audio range outside sequence"))}
-    let preparation_start=if mix.dsp.active(){0}else{start};
     // render_snapshot verified the complete dependency fingerprint already.
     let input=doc.dependencies_sha256.clone();
     check_mix(mix,seq,&status,original.music_gain)?;
+    // Ganancia LUFS del plan aprobado (mezcla journalada): se aplica sobre
+    // el master del grafo, antes de la limpieza aprobada. Fuera del
+    // presupuesto del grafo se abstiene explícita, nunca se recorta.
+    let mezcla=super::primitivas::mezcla(&doc)?;
+    let master_gain=match &mezcla{
+        Some(m)=>{
+            let g=mix.master_gain*10f64.powf(m.gain_db/20.);
+            if !(0.0..=4.0).contains(&g){return Err(err(format!("Abstención de export: master {:.2} x ganancia del plan {:+.2} dB = {g:.2} fuera del presupuesto 0..4 del grafo",mix.master_gain,m.gain_db)))}
+            g
+        }
+        None=>mix.master_gain,
+    };
+    // Limpieza de audio journalada aprobada por digest. Solo cadena DSP:
+    // es el DSP efectivo del grafo (como hasta ahora). Con etapas de
+    // excerpt (de-click/de-hum/espectral/de-esser/normalización, incluido
+    // el preset de diálogo completo) el export completo la ejecuta por
+    // streaming con memoria acotada (`clean_stream`, bit-exacto salvo el
+    // umbral de de-click y la ganancia LUFS declarados) sobre la mezcla
+    // ya renderizada: el grafo va sin DSP —la cadena DSP viaja dentro de
+    // la limpieza, sin duplicar— y el diálogo va crudo, porque la cadena
+    // aprobada sustituye a la restauración legacy en vez de sumarse a ella.
+    let limpieza=super::primitivas::read(&doc)?.into_iter().find(|r|r.enabled&&r.clase=="audio_cleanup");
+    let cleanup:Option<super::audio_cleanup::Cleanup>=match &limpieza{
+        Some(r)=>Some(serde_json::from_value(r.payload.clone())?),
+        None=>None,
+    };
+    let streaming=cleanup.as_ref().is_some_and(|c|c.declick.is_some()||c.dehum.is_some()||c.deesser.is_some()||c.noise_reduction_db.is_some()||c.target_lufs.is_some());
+    if streaming&&count>super::audio_cleanup::MAX_STREAM_FRAMES{return Err(err("Limpieza por streaming: el rango supera el límite de 2 h"))}
+    // Estiramiento τ journalado del plan de corrientes: la geometría ya
+    // vive en el dominio de salida y cada clip de diálogo consume
+    // τ(z) − τ(a) muestras de fuente, estiradas con WSOLA determinista
+    // hasta su span de salida. La restauración legacy por shot es
+    // indexada a frames del material, así que el diálogo va crudo
+    // (declarado en el informe), como con la limpieza por streaming.
+    let estiramiento=super::primitivas::estiramiento(&doc)?;
+    let mapa_tau=match &estiramiento{Some(e)=>Some(e.mapa()?),None=>None};
+    let raw_forced=(streaming||mapa_tau.is_some())&&!mix.raw_dialogue;
+    let mix_owned;
+    let mix=if cleanup.is_some()||mapa_tau.is_some(){
+        if let Some(c)=&cleanup{
+            if mix.dsp.active()&&serde_json::to_value(&mix.dsp)?!=serde_json::to_value(&c.dsp)?{return Err(err("Conflicto: el mix trae DSP propio y el journal una limpieza aprobada; elige uno"))}
+        }
+        mix_owned=Mix{dsp:cleanup.as_ref().map_or_else(||mix.dsp.clone(),|c|c.dsp.clone()),raw_dialogue:mix.raw_dialogue||streaming||mapa_tau.is_some(),..mix.clone()};
+        &mix_owned
+    }else{mix};
+    let preparation_start=if mix.dsp.active()&&!streaming{0}else{start};
     let tracks:Vec<_>=seq.tracks.iter().filter(|t|matches!(t.role,Role::Dialogue|Role::Music)).collect();
     if tracks.len()>32||tracks.iter().map(|t|t.items.len()).sum::<usize>()>128{return Err(err("Audio graph track/clip limit"))}
     if tracks.iter().flat_map(|t|&t.items).any(|i|!i.effects.is_empty()){return Err(err("Audio effects not adapted; cannot silently omit"))}
     let _lock=Lock::new(cache)?;let cache=fs::canonicalize(cache)?;
     let scratch=Temp::new(parent(out))?;let dir=&scratch.0;
-    let mut manifest=audio_graph::Manifest{schema:1,sample_rate:48000,frames:total,master_gain:mix.master_gain,
+    let mut manifest=audio_graph::Manifest{schema:1,sample_rate:48000,frames:total,master_gain,
         buses:vec![audio_graph::Bus{id:"dialogue".into(),gain:mix.dialogue_bus_gain},audio_graph::Bus{id:"music".into(),gain:mix.music_bus_gain.unwrap_or(original.music_gain)}],tracks:vec![]};
-    let mut pcm24_ranges=0usize;let mut native_music_ranges=0usize;let mut map=Vec::new();let mut hits=0usize;let mut prepared=0usize;let mut used=0u64;let mut dly=None;
+    let mut pcm24_ranges=0usize;let mut native_music_ranges=0usize;let mut map=Vec::new();let mut hits=0usize;let mut prepared=0usize;let mut used=0u64;let mut dly=None;let mut estirados=0usize;
     let mut source_alignment=HashSet::new();let mut provider=None;let mut noise_hash=None;
     let music_id=if original.music.is_empty(){None}else{Some(hash(Path::new(&original.music))?)};
     let roles=crate::roles::Roles::load(&doc)?;
@@ -168,13 +217,24 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
             if t.role==Role::Dialogue{
                 let Source::Media(asset)=&i.source else{return Err(err("Expected dialogue media"))};
                 let mut s=original.shots.iter().find(|s|&s.sha256==asset).ok_or("Unverified dialogue source")?.clone();
+                // Recorte local de τ para este clip: consume
+                // τ(z) − τ(a) muestras de fuente y produce z − a.
+                let local_tau=match &mapa_tau{
+                    Some(m)=>{
+                        if fades.pre>0||fades.post>0{return Err(err(format!("Abstención de export: el diálogo {} tiene handles de transición sobre un τ aplicado; esa composición no está cableada y no se aproxima en silencio",i.id)))}
+                        Some(m.recorte(a,z).map_err(|e|err(format!("Abstención de export: diálogo {} no estirable con WSOLA: {e}",i.id)))?)
+                    }
+                    None=>None,
+                };
+                let consumida=local_tau.as_ref().map_or(z-a,|m|m.duracion_fuente());
                 if i.linked_group.is_none(){
                     if !media_ingestion::is_audio(&doc,asset)?{return Err(err("Unlinked dialogue requires verified audio-only source"))}
-                    let offset=u64::try_from(i.source_range.start.ticks)?.checked_sub(fades.pre).ok_or("Audio handle underflow")?;let bytes=charge(&mut used,z-a)?;
+                    let offset=u64::try_from(i.source_range.start.ticks)?.checked_sub(fades.pre).ok_or("Audio handle underflow")?;let _bytes=charge(&mut used,consumida.max(z-a))?;
                     let mut raw=File::create(&target)?;
-                    douno_media_io::pcm24::decode(Path::new(&s.path),offset,z-a,&mut raw,||r.check().is_err())?;
+                    douno_media_io::pcm24::decode(Path::new(&s.path),offset,consumida,&mut raw,||r.check().is_err())?;
                     drop(raw);pcm24_ranges+=1;
-                    if fs::metadata(&target)?.len()!=bytes{return Err(err("Standalone audio PCM span mismatch"))}
+                    if fs::metadata(&target)?.len()!=consumida*8{return Err(err("Standalone audio PCM span mismatch"))}
+                    if let Some(m)=&local_tau{estirar_archivo(&target,m,r)?;estirados+=1;}
                     let digest=apply_fades(&target,z-a,fades,strip,r)?;let envelope=mix.dialogue_envelopes.get(&i.id);track.clips.push(audio_graph::Clip{path:file.into(),sha256:digest,at:a,source_start:0,frames:z-a,gain_start:envelope.map_or(1.,|e|e.start),gain_end:envelope.map_or(1.,|e|e.end)});prepared+=1;continue;
                 }
                 let offset=u64::try_from(i.source_range.start.ticks)?.checked_sub(fades.pre).ok_or("Audio handle underflow")?;
@@ -185,6 +245,19 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
                     r.check()?;let index=douno_media_io::vfr::inspect(Path::new(&s.path))?;let info=r.probe(Path::new(&s.path),false)?;
                     if !douno_linear_render::audio_origin_matches(&index,stream(&info,"audio")?){return Err(err("Dialogue A/V origins differ or are unknown"))}
                     source_alignment.insert(asset.clone());
+                }
+                if let Some(m)=&local_tau{
+                    // τ aplicado: decodificación exacta en muestras de
+                    // la fuente consumida y WSOLA hasta el span de
+                    // salida; sin restauración legacy (diálogo crudo
+                    // forzado y declarado en el informe).
+                    let _bytes=charge(&mut used,consumida.max(z-a))?;
+                    let end_sample=offset.checked_add(consumida).ok_or("Audio source span overflow")?;
+                    let filter=format!("aresample=48000,aformat=channel_layouts=stereo,apad,atrim=start_sample={offset}:end_sample={end_sample},asetpts=PTS-STARTPTS");
+                    r.ff(ss(&["-i",&s.path,"-map","0:a:0","-vn","-af",&filter,"-ac","2","-ar","48000","-f","f32le",&strpath(&target)?]),None,false)?;
+                    if fs::metadata(&target)?.len()!=consumida*8{return Err(err("Dialogue PCM span mismatch before WSOLA stretch"))}
+                    estirar_archivo(&target,m,r)?;estirados+=1;
+                    let digest=apply_fades(&target,z-a,fades,strip,r)?;let envelope=mix.dialogue_envelopes.get(&i.id);track.clips.push(audio_graph::Clip{path:file.into(),sha256:digest,at:a,source_start:0,frames:z-a,gain_start:envelope.map_or(1.,|e|e.start),gain_end:envelope.map_or(1.,|e|e.end)});prepared+=1;continue;
                 }
                 if offset%SPF!=0||(z-a)%SPF!=0{
                     // Preserve exact 48k source span. Existing shot DSP is 30fps-
@@ -229,7 +302,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     if manifest.tracks.is_empty(){manifest.tracks.push(audio_graph::Track{id:"silence".into(),bus:"dialogue".into(),gain:1.,balance:0.,mute:false,solo:false,clips:vec![]});}
     let clip_match=clip_level::apply(dir,&mut manifest,mix.match_dialogue_lufs,r)?;
     let mp=dir.join("graph.json");save_new(&mp,&manifest)?;
-    let pcm=dir.join("result.raw");let receipt=if mix.dsp.active(){
+    let pcm=dir.join("result.raw");let receipt=if mix.dsp.active()&&!streaming{
         if let Some((path,_))=blocks{
             let mut name=path.as_os_str().to_os_string();name.push(".dsp-state");let state=PathBuf::from(name);
             fs::create_dir_all(&state)?;let state=fs::canonicalize(state)?;
@@ -238,12 +311,113 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
         }else{audio_graph::render_dsp(&mp,&pcm,start,count,r,&mix.dsp)?}
     }else if let Some((path,budget))=blocks{audio_graph::render_cached_metered(&mp,&pcm,start,count,r,path,budget,meter)?}else{audio_graph::render(&mp,&pcm,start,count,r)?};
     r.check()?;
+    // Limpieza aprobada por streaming sobre la mezcla del rango. La
+    // salida limpia vive en el scratch hasta verificar journal y
+    // dependencias: un error a mitad descarta el parcial explícito y el
+    // export no se publica (nunca un prefijo limpio como si fuera total).
+    let mut final_pcm=pcm.clone();
+    let mut cleanup_report:Value=Value::Null;
+    if streaming{
+        let c=cleanup.as_ref().expect("streaming implies cleanup");
+        let (profile,profile_info)=if c.noise_reduction_db.is_some(){
+            let (path,origin)=match &mix.cleanup_noise{
+                Some(p)=>(PathBuf::from(p),"mix.cleanup_noise"),
+                None if !original.room_tone.is_empty()=>(PathBuf::from(&original.room_tone),"room_tone"),
+                None=>return Err(err("Abstención de export: la limpieza aprobada incluye reducción espectral y no hay perfil de ruido (mix.cleanup_noise ni room tone del proyecto); no se publica nada parcial")),
+            };
+            let frames=noise_profile(&path,dir,r)?;
+            let info=json!({"origin":origin,"path":strpath(&path)?,"sha256":hash(&path)?,"frames":frames.len()});
+            (Some(frames),info)
+        }else{(None,Value::Null)};
+        let cleaned=dir.join("cleaned.raw");
+        let report=run_cleanup_stream(&pcm,&cleaned,count,profile.as_deref(),c,r)
+            .map_err(|e|err(format!("Limpieza aprobada por streaming falló ({e}); salida parcial descartada, no se publicó export")))?;
+        cleanup_report=json!({
+            "registro":limpieza.as_ref().map(|r|json!({"id":r.id,"digest":r.digest,"motivos":r.motivos})),
+            "mode":"streaming_bounded_memory",
+            "range_start":start,"frames":count,
+            "noise_profile":profile_info,
+            "raw_dialogue_forced":raw_forced,
+            "meter_scope":"pistas/buses de la mezcla antes de la limpieza master",
+            "report":report,
+        });
+        final_pcm=cleaned;
+    }
     if fingerprint(&original)?!=input{return Err(err("Sequence dependencies changed during audio export"))}
     let current=commands::status(journal)?;
     if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audio export"))}
     let controls_sha256=key(mix)?;
-    let result=json!({"clip_match":clip_match,"provider":"journal_v2_native_range_audio","native_pcm24_ranges":pcm24_ranges,"native_music_ranges":native_music_ranges,"revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.dsp.active(){Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
-    r.check()?;fs::hard_link(pcm,out)?;Ok(result)
+    let output_sha256=hash(&final_pcm)?;
+    let result=json!({"audio_cleanup_registro":limpieza.as_ref().map(|r|json!({"id":r.id,"digest":r.digest,"motivos":r.motivos})),"audio_cleanup":cleanup_report,"mezcla_aplicada":mezcla.as_ref().map(|m|json!({"gain_db":m.gain_db,"ceiling_dbtp":m.ceiling_dbtp,"origen":m.origen,"digest":m.digest,"master_gain_efectivo":master_gain,"orden":"antes_de_la_limpieza_aprobada"})),"estiramiento_aplicado":estiramiento.as_ref().map(|e|json!({"nodos":e.nodos,"origen":e.origen,"digest":e.digest,"velocidad_media":mapa_tau.as_ref().map(|m|m.velocidad_media()),"clips_dialogo_estirados":estirados,"metodo":"WSOLA determinista (granos 1024, salto 256, rango seguro [0,5x, 2x])","raw_dialogue_forced":raw_forced})),"output_sha256":output_sha256,"clip_match":clip_match,"provider":"journal_v2_native_range_audio","native_pcm24_ranges":pcm24_ranges,"native_music_ranges":native_music_ranges,"revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.dsp.active()&&!streaming{Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
+    r.check()?;fs::hard_link(final_pcm,out)?;Ok(result)
+}
+
+/// SHA-256 del PCM realmente publicado por un export de audio: con
+/// limpieza por streaming es el PCM limpio; sin ella, el del grafo
+/// (`mix.output_sha256`). Los consumidores verifican contra esto.
+pub fn output_sha256(report:&Value)->Option<&str>{
+    report["output_sha256"].as_str().or_else(||output_sha256(&report))
+}
+
+/// Bloques PCM f32le estéreo releídos del scratch en cada pasada de
+/// `clean_stream`: memoria acotada por bloque, nunca por duración.
+struct PcmBlocks{file:BufReader<File>,remaining:u64}
+impl Iterator for PcmBlocks{
+    type Item=Result<Vec<[f32;2]>>;
+    fn next(&mut self)->Option<Self::Item>{
+        if self.remaining==0{return None}
+        let n=self.remaining.min(48000) as usize;
+        let mut bytes=vec![0u8;n*8];
+        match self.file.read_exact(&mut bytes){
+            Ok(())=>{self.remaining-=n as u64;Some(Ok(bytes.chunks_exact(8).map(|c|[f32::from_le_bytes(c[..4].try_into().unwrap()),f32::from_le_bytes(c[4..].try_into().unwrap())]).collect()))}
+            Err(e)=>{self.remaining=0;Some(Err(Box::new(e)))}
+        }
+    }
+}
+
+/// Ejecuta la limpieza aprobada por streaming de `input` a `cleaned`.
+/// Ante cualquier error borra la salida parcial antes de propagar: el
+/// llamador nunca puede publicar un prefijo como export completo.
+fn run_cleanup_stream(input:&Path,cleaned:&Path,count:u64,noise:Option<&[[f32;2]]>,c:&super::audio_cleanup::Cleanup,r:&Runner)->Result<super::audio_cleanup::CleanupStreamReport>{
+    let run=||->Result<super::audio_cleanup::CleanupStreamReport>{
+        if fs::metadata(input)?.len()!=count*8{return Err(err("PCM de mezcla con longitud inesperada antes de limpiar"))}
+        let mut writer=io::BufWriter::new(OpenOptions::new().create_new(true).write(true).open(cleaned)?);
+        let mut written=0u64;
+        let report=super::audio_cleanup::clean_stream(
+            ||Ok(PcmBlocks{file:BufReader::new(File::open(input)?),remaining:count}),
+            noise,c,r,
+            |block|{
+                let mut bytes=Vec::with_capacity(block.len()*8);
+                for f in block{bytes.extend_from_slice(&f[0].to_le_bytes());bytes.extend_from_slice(&f[1].to_le_bytes());}
+                writer.write_all(&bytes)?;
+                written+=block.len() as u64;
+                Ok(())
+            },
+        )?;
+        writer.flush()?;writer.get_ref().sync_all()?;
+        if written!=count||report.frames!=count||fs::metadata(cleaned)?.len()!=count*8{return Err(err("La limpieza por streaming cambió la longitud del programa"))}
+        Ok(report)
+    };
+    match run(){
+        Ok(report)=>Ok(report),
+        Err(e)=>{let _=fs::remove_file(cleaned);Err(e)}
+    }
+}
+
+/// Perfil de ruido 0,25–10 s: PCM f32le `.raw` directo o medio decodificado
+/// a estéreo 48 kHz (mismo contrato que el room tone legacy).
+fn noise_profile(path:&Path,dir:&Path,r:&Runner)->Result<Vec<[f32;2]>>{
+    let raw=if path.extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("raw")){
+        fs::read(path)?
+    }else{
+        let decoded=dir.join("cleanup-noise.raw");
+        r.ff(ss(&["-i",&strpath(path)?,"-map","0:a:0","-vn","-af","aresample=48000,aformat=channel_layouts=stereo","-t","10.001","-ac","2","-ar","48000","-f","f32le",&strpath(&decoded)?]),None,false)?;
+        fs::read(&decoded)?
+    };
+    if raw.is_empty()||raw.len()%8!=0{return Err(err("Perfil de ruido PCM f32le estéreo inválido"))}
+    let frames:Vec<[f32;2]>=raw.chunks_exact(8).map(|c|[f32::from_le_bytes(c[..4].try_into().unwrap()),f32::from_le_bytes(c[4..].try_into().unwrap())]).collect();
+    if !(12000..=480000).contains(&frames.len())||frames.iter().flatten().any(|v|!v.is_finite()){return Err(err("Perfil de ruido fuera de 0,25–10 s o con muestras inválidas"))}
+    Ok(frames)
 }
 
 /// Export a standards-compatible IEEE float stereo WAV from the actual cached
@@ -268,7 +442,7 @@ pub fn render_wav(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&M
     while remaining>0{r.check()?;let n=remaining.min(buf.len()as u64)as usize;f.read_exact(&mut buf[..n])?;digest.update(&buf[..n]);w.write_all(&buf[..n])?;remaining-=n as u64;}
     let mut extra=[0u8;1];
     let pcm_sha=format!("{:x}",digest.finalize());
-    if f.read(&mut extra)?!=0||report["mix"]["output_sha256"].as_str()!=Some(pcm_sha.as_str()){return Err(err("WAV PCM integrity mismatch"))}
+    if f.read(&mut extra)?!=0||output_sha256(&report)!=Some(pcm_sha.as_str()){return Err(err("WAV PCM integrity mismatch"))}
     w.flush()?;w.get_ref().sync_all()?;drop(w);
     let sha=hash(&path)?;let current=commands::status(journal)?;
     if report["revision"].as_u64()!=Some(current.revision)||report["document_sha256"].as_str()!=Some(current.document_sha256.as_str()){return Err(err("Journal changed during WAV export"))}
@@ -284,6 +458,21 @@ pub fn render_wav(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&M
         assert!(charge(&mut n,MAX_SOURCE/8+1).is_err());
         let mut n=MAX_STAGE;assert!(charge(&mut n,1).is_err());
     }
+    #[test]fn cleanup_stream_error_descarta_salida_parcial(){
+        // Muestra inválida a mitad de programa: clean_stream ya escribió un
+        // prefijo en el sink; el parcial se borra y el error se propaga.
+        let dir=std::env::temp_dir().join(format!("seq-audio-cleanup-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);fs::create_dir(&dir).unwrap();
+        let input=dir.join("in.raw");let cleaned=dir.join("cleaned.raw");
+        let mut x=vec![[0.1f32,0.1];96000];x[70000]=[f32::NAN,0.];
+        let bytes:Vec<u8>=x.iter().flat_map(|f|f.iter().flat_map(|v|v.to_le_bytes())).collect();
+        fs::write(&input,&bytes).unwrap();
+        let profile=vec![[0.01f32,0.01];48000];
+        let r=Runner::default();
+        assert!(run_cleanup_stream(&input,&cleaned,96000,Some(&profile),&super::audio_cleanup::Cleanup::dialogue(),&r).is_err());
+        assert!(!cleaned.exists(),"salida parcial descartada");
+        let _=fs::remove_dir_all(&dir);
+    }
     #[test]fn controls_defaults_and_unknown_fields(){
         let m:Mix=serde_json::from_str("{}").unwrap();assert_eq!(m.master_gain,1.);assert!(m.music_bus_gain.is_none());
         assert!(serde_json::from_str::<Mix>("{\"unexpected\":1}").is_err());
@@ -292,6 +481,25 @@ pub fn render_wav(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&M
 }
 
 #[test]fn editorial_tools_solo_audibility(){let mut t=TrackMix::default();assert!(audible(&t,false));assert!(!audible(&t,true));t.mute=true;assert!(!audible(&t,false));t.solo=true;assert!(audible(&t,true));assert!(!audible(&t,false));}
+
+/// Estira en sitio el PCM f32le estéreo staged de un clip de diálogo
+/// según su recorte local de τ (WSOLA determinista). La longitud de
+/// salida es exacta; cualquier abstención del DSP se propaga como error
+/// de export, nunca como truncamiento silencioso.
+fn estirar_archivo(path:&Path,mapa:&super::audio_stretch::Mapa,r:&Runner)->Result<()>{
+    r.check()?;
+    let raw=fs::read(path)?;
+    if raw.len()%8!=0{return Err(err("PCM de diálogo inválido antes del stretch WSOLA"))}
+    let x:Vec<[f32;2]>=raw.chunks_exact(8).map(|c|[f32::from_le_bytes(c[..4].try_into().unwrap()),f32::from_le_bytes(c[4..].try_into().unwrap())]).collect();
+    let y=super::audio_stretch::estirar(&x,mapa)
+        .map_err(|e|err(format!("Abstención de export: time-stretch WSOLA no aplicado: {e}")))?;
+    r.check()?;
+    let mut bytes=Vec::with_capacity(y.len()*8);
+    for f in &y{bytes.extend_from_slice(&f[0].to_le_bytes());bytes.extend_from_slice(&f[1].to_le_bytes());}
+    fs::write(path,&bytes)?;
+    if fs::metadata(path)?.len()!=mapa.duracion_salida()*8{return Err(err("El stretch WSOLA cambió la longitud esperada del clip"))}
+    Ok(())
+}
 
 /// The staged file is private to this render. Never touch the original or shared PCM cache.
 fn apply_fades(path:&Path,n:u64,f:crate::transitions::Fades,strip:crate::strip::Strip,r:&Runner)->Result<String>{

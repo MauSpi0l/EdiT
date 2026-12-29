@@ -198,7 +198,7 @@ pub fn map_edit(edits:&[EditSegment],movie_scale:u32,media_scale:u32,tick:u64)->
 impl Track{
  pub fn movie_to_media(&self,tick:u64)->Result<Option<(i128,u32)>>{
   let mapped=map_edit(&self.edits,self.movie_timescale,self.timescale,tick)?;
-  if let Some((n,d))=mapped{if n<0||n>=i128::from(self.duration)*i128::from(d){return Err("Outside media duration".into());}}
+  if let Some((n,d))=mapped&& (n<0||n>=i128::from(self.duration)*i128::from(d)){return Err("Outside media duration".into());}
   Ok(mapped)
  }
 }

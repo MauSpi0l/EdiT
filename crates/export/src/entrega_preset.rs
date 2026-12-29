@@ -1,0 +1,666 @@
+//! Preset de entrega nativa + QC sobre el archivo producido, sin
+//! FFmpeg: máster Y4M+WAV, MP4 máster (vídeo `raw ` RGB24 + audio
+//! PCM `sowt`, ver `formatos`) o secuencia PNG + WAV. El preset
+//! aporta el objetivo loudness propio si el journal no fijó otro
+//! (el journal manda), y la entrega se abstiene antes de crear
+//! archivos si la ruta/extensión no casa con el preset o ya
+//! existe la salida. Tras producir, QC reparsea lo producido
+//! (parser propio Y4M/WAV/MP4/PNG), mide loudness/true-peak sobre
+//! el audio final y hashea cada archivo (SHA-256); si el QC no
+//! casa con lo prometido, se retira la salida y se devuelve el
+//! motivo, nunca se publica una entrega que no verifica.
+
+use crate::formatos::{
+    CueTextoMp4, InfoAudioMp4, InfoTextoMp4, InfoVideoMp4, MuxerMp4, escribir_png, leer_png,
+    parsear_mp4, yuv420_a_rgb,
+};
+use crate::loudness::{MedicionLoudness, ObjetivoLoudness, medir_loudness};
+use crate::native::{CueNativo, InformeNativo, OpcionesNativas, render_con};
+use douno_core::{Project, Result};
+use douno_media_io::native::{self, Y4m};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{BufWriter, Read},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresetNativo {
+    /// Máster Y4M + WAV sidecar (salida `.y4m`).
+    MasterY4mWav,
+    /// MP4 máster sin comprimir (salida `.mp4`): RGB24 + PCM16.
+    Mp4Pcm,
+    /// Secuencia PNG + WAV en un directorio nuevo.
+    PngWav,
+    /// MP4 de distribución comprimido (salida `.mp4`): imagen y
+    /// sonido comprimidos por el motor propio, archivo ligero
+    /// para publicar/compartir (ver `douno_media_io::distribucion`
+    /// para la tabla medida y sus límites declarados).
+    Mp4Distribucion,
+}
+
+impl PresetNativo {
+    pub fn desde_nombre(nombre: &str) -> Result<Self> {
+        match nombre {
+            "master_y4m_wav" => Ok(Self::MasterY4mWav),
+            "mp4_pcm" => Ok(Self::Mp4Pcm),
+            "png_wav" => Ok(Self::PngWav),
+            "mp4_distribucion" => Ok(Self::Mp4Distribucion),
+            otro => Err(format!(
+                "abstención de motor: preset de entrega nativa desconocido {otro:?}; usa master_y4m_wav, mp4_pcm, png_wav o mp4_distribucion"
+            )
+            .into()),
+        }
+    }
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Self::MasterY4mWav => "master_y4m_wav",
+            Self::Mp4Pcm => "mp4_pcm",
+            Self::PngWav => "png_wav",
+            Self::Mp4Distribucion => "mp4_distribucion",
+        }
+    }
+    /// Nombre de producto para la superficie del editor: función
+    /// profesional, sin jerga de motor (el detalle técnico vive en
+    /// el inspector avanzado).
+    pub fn nombre_producto(self) -> &'static str {
+        match self {
+            Self::MasterY4mWav => "Máster de archivo (Y4M + WAV)",
+            Self::Mp4Pcm => "MP4 máster sin comprimir",
+            Self::PngWav => "Secuencia de imágenes PNG + WAV",
+            Self::Mp4Distribucion => "MP4 de distribución (comprimido)",
+        }
+    }
+    pub fn descripcion(self) -> &'static str {
+        match self {
+            Self::MasterY4mWav => "máster sin pérdida para archivo e intercambio, audio WAV aparte",
+            Self::Mp4Pcm => {
+                "un solo archivo MP4 sin comprimir: imagen y audio exactos, listo para archivo o revisión de máxima calidad"
+            }
+            Self::PngWav => {
+                "un PNG por cuadro más el audio WAV, para composición y archivo cuadro a cuadro"
+            }
+            Self::Mp4Distribucion => {
+                "un solo archivo ligero con imagen y sonido, listo para publicar o compartir"
+            }
+        }
+    }
+    /// Objetivo loudness del preset si el journal no fijó otro:
+    /// −14 LUFS / −1 dBTP (entrega en línea), déficit ≤0,5 LU.
+    pub fn loudness(self) -> ObjetivoLoudness {
+        ObjetivoLoudness::nuevo(-14.0, -1.0)
+    }
+    pub const TODOS: [Self; 4] = [
+        Self::MasterY4mWav,
+        Self::Mp4Pcm,
+        Self::PngWav,
+        Self::Mp4Distribucion,
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivoQc {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct QcEntrega {
+    pub cuadros: u64,
+    pub muestras: usize,
+    pub duracion_s: f64,
+    pub ancho: u32,
+    pub alto: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    /// Loudness/true-peak medidos sobre el audio final producido.
+    pub medicion: MedicionLoudness,
+    /// Detalle del reparseo (pistas MP4, PNG contados, …).
+    pub detalle: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct InformeEntregaNativa {
+    pub preset: PresetNativo,
+    pub informe: InformeNativo,
+    pub archivos: Vec<ArchivoQc>,
+    pub qc: QcEntrega,
+}
+
+fn sha256_archivo(path: &Path) -> Result<ArchivoQc> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut bytes = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        bytes += n as u64;
+    }
+    Ok(ArchivoQc {
+        path: path.to_path_buf(),
+        bytes,
+        sha256: format!("{:x}", hasher.finalize()),
+    })
+}
+
+fn extension_es(out: &Path, ext: &str) -> bool {
+    out.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+/// Entrega con preset desde las opciones del journal/panel. Todo
+/// lo validable se valida antes de crear archivos; la ruta
+/// MP4/PNG renderiza a un staging Y4M+WAV hermano (mismo
+/// compositor, misma paridad) y convierte en flujo cuadro a
+/// cuadro, retirando el staging al cerrar o al fallar.
+pub fn exportar_preset_nativo(
+    p: &Project,
+    out: &Path,
+    draft: bool,
+    opciones: &OpcionesNativas,
+    preset: PresetNativo,
+) -> Result<InformeEntregaNativa> {
+    exportar_preset_interno(p, out, draft, opciones, preset, None)
+}
+
+fn exportar_preset_interno(
+    p: &Project,
+    out: &Path,
+    draft: bool,
+    opciones: &OpcionesNativas,
+    preset: PresetNativo,
+    bitrate: Option<BitrateFijo>,
+) -> Result<InformeEntregaNativa> {
+    // --- abstención antes de crear nada ---
+    match preset {
+        PresetNativo::MasterY4mWav if !extension_es(out, "y4m") => {
+            return Err(format!(
+                "abstención de motor: preset {} espera salida .y4m, no {}",
+                preset.nombre(),
+                out.display()
+            )
+            .into());
+        }
+        PresetNativo::Mp4Pcm | PresetNativo::Mp4Distribucion if !extension_es(out, "mp4") => {
+            return Err(format!(
+                "abstención de motor: preset {} espera salida .mp4, no {}",
+                preset.nombre(),
+                out.display()
+            )
+            .into());
+        }
+        PresetNativo::PngWav if out.extension().is_some() => {
+            return Err(format!(
+                "abstención de motor: preset {} espera un directorio nuevo sin extensión, no {}",
+                preset.nombre(),
+                out.display()
+            )
+            .into());
+        }
+        _ => {}
+    }
+    if out.exists() {
+        return Err(format!(
+            "abstención de motor: la salida {} ya existe; elige una ruta nueva",
+            out.display()
+        )
+        .into());
+    }
+    let mut opciones = opciones.clone();
+    if opciones.loudness.is_none() {
+        opciones.loudness = Some(preset.loudness());
+    }
+    let padre = out.parent().filter(|d| !d.as_os_str().is_empty());
+    let stem = out
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "entrega".into());
+    let staging = padre
+        .map(|d| d.join(format!(".{stem}.staging-{}.y4m", std::process::id())))
+        .unwrap_or_else(|| PathBuf::from(format!(".{stem}.staging-{}.y4m", std::process::id())));
+    let staging_wav = staging.with_extension("wav");
+    if preset != PresetNativo::MasterY4mWav && (staging.exists() || staging_wav.exists()) {
+        return Err("abstención de motor: staging de entrega ya existe".into());
+    }
+
+    let resultado = entregar(p, out, draft, &opciones, preset, &staging, bitrate);
+    // El staging nunca sobrevive a la entrega, salga bien o mal.
+    if preset != PresetNativo::MasterY4mWav {
+        let _ = std::fs::remove_file(&staging);
+        let _ = std::fs::remove_file(&staging_wav);
+        for ext in ["srt", "vtt", "ttml"] {
+            let _ = std::fs::remove_file(staging.with_extension(ext));
+        }
+    }
+    resultado
+}
+
+/// Bitrate fijo pedido para la entrega comprimida (imagen +
+/// sonido, kbps), como lo fijan los perfiles de destino de
+/// `douno_corrientes::presets`. Perfil declarado de esta
+/// superficie: imagen 200..=50 000 kbps, sonido 48..=320 kbps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitrateFijo {
+    pub video_kbps: u32,
+    pub audio_kbps: u32,
+}
+
+/// Tolerancia QC declarada para un bitrate fijo ya honrado:
+/// el medido sobre el archivo producido debe caer dentro de
+/// ±10 % del pedido (el control de tasa por GOP no clava el
+/// promedio al bit; fingir exactitud sería humo).
+pub const TOLERANCIA_BITRATE_FIJO: f64 = 0.10;
+
+impl BitrateFijo {
+    pub fn validar(self) -> Result<Self> {
+        if !(200..=50_000).contains(&self.video_kbps) || !(48..=320).contains(&self.audio_kbps) {
+            return Err(format!(
+                "abstención de motor: bitrate fijo {}/{} kbps fuera del perfil declarado (imagen 200..=50000, sonido 48..=320)",
+                self.video_kbps, self.audio_kbps
+            )
+            .into());
+        }
+        Ok(self)
+    }
+    /// ¿El bitrate medido sobre lo producido honra el pedido
+    /// dentro de la tolerancia declarada?
+    pub fn honrado_por(self, kbps_video_medido: f64, kbps_audio_medido: f64) -> bool {
+        let dentro = |medido: f64, pedido: u32| {
+            medido.is_finite()
+                && (medido - f64::from(pedido)).abs() <= f64::from(pedido) * TOLERANCIA_BITRATE_FIJO
+        };
+        dentro(kbps_video_medido, self.video_kbps) && dentro(kbps_audio_medido, self.audio_kbps)
+    }
+}
+
+/// Entrega con preset y bitrate fijo pedido, sin FFmpeg: el
+/// control de tasa constante del encoder propio honra el pedido
+/// y el QC verifica el kbps medido sobre lo producido dentro de
+/// ±10 % declarado ([`BitrateFijo::honrado_por`]); si no casa, la
+/// entrega se retira y se dice. Presets sin compresión se
+/// abstienen nombrando dónde sí aplica. `None` = entrega normal.
+pub fn exportar_preset_nativo_con_bitrate(
+    p: &Project,
+    out: &Path,
+    draft: bool,
+    opciones: &OpcionesNativas,
+    preset: PresetNativo,
+    bitrate: Option<BitrateFijo>,
+) -> Result<InformeEntregaNativa> {
+    if let Some(bitrate) = bitrate {
+        let bitrate = bitrate.validar()?;
+        if preset != PresetNativo::Mp4Distribucion {
+            return Err(format!(
+                "abstención de motor: el preset {} no comprime; un bitrate fijo de {}/{} kbps no tiene dónde aplicarse (pide mp4_distribucion)",
+                preset.nombre(),
+                bitrate.video_kbps,
+                bitrate.audio_kbps
+            )
+            .into());
+        }
+        return exportar_preset_interno(p, out, draft, opciones, preset, Some(bitrate));
+    }
+    exportar_preset_nativo(p, out, draft, opciones, preset)
+}
+
+/// Cues del documento a cues de la pista `tx3g`: misma unidad
+/// (muestras a 48 kHz = timescale de la pista), cero redondeo.
+pub(crate) fn cues_texto_mp4(cues: &[CueNativo]) -> Vec<CueTextoMp4> {
+    cues.iter()
+        .map(|c| CueTextoMp4 {
+            inicio: c.inicio,
+            fin: c.fin,
+            lineas: c.lineas.clone(),
+        })
+        .collect()
+}
+
+/// QC de la pista de subtítulos dentro del MP4 producido: la
+/// pista `text`/`tx3g` existe y sus cues releídos son cue a cue
+/// los del documento (inicio, fin y texto exactos).
+pub(crate) fn verificar_pista_texto(
+    parseado: &crate::formatos::InformeMp4,
+    cues: &[CueNativo],
+    muestras: usize,
+) -> Result<()> {
+    let pista = parseado
+        .pistas
+        .iter()
+        .find(|p| p.handler == "text" && p.codec == "tx3g")
+        .ok_or_else(|| format!("QC de entrega: MP4 sin pista de subtítulos tx3g: {parseado:?}"))?;
+    if pista.timescale != 48_000 || pista.duracion != muestras as u64 {
+        return Err(format!(
+            "QC de entrega: pista tx3g timescale {} duración {} ≠ 48000/{muestras}",
+            pista.timescale, pista.duracion
+        )
+        .into());
+    }
+    if pista.cues_texto.len() != cues.len()
+        || pista.cues_texto.iter().zip(cues).any(|(leido, cue)| {
+            leido.inicio != cue.inicio
+                || leido.fin != cue.fin
+                || leido.texto != cue.lineas.join("\n")
+        })
+    {
+        return Err(format!(
+            "QC de entrega: cues tx3g releídos no casan cue a cue: {:?} vs {cues:?}",
+            pista.cues_texto
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn entregar(
+    p: &Project,
+    out: &Path,
+    draft: bool,
+    opciones: &OpcionesNativas,
+    preset: PresetNativo,
+    staging: &Path,
+    bitrate: Option<BitrateFijo>,
+) -> Result<InformeEntregaNativa> {
+    // Archivos finales creados, para retirarlos si el QC no casa.
+    let mut creados: Vec<PathBuf> = Vec::new();
+    let intento = (|| -> Result<InformeEntregaNativa> {
+        let destino_render = if preset == PresetNativo::MasterY4mWav {
+            out.to_path_buf()
+        } else {
+            staging.to_path_buf()
+        };
+        let informe = render_con(p, &destino_render, draft, opciones)?;
+        let wav_render = destino_render.with_extension("wav");
+        let pcm = native::read_wav48(&wav_render)?;
+        let muestras = pcm.data.len() / pcm.channels as usize;
+        if muestras != informe.muestras {
+            return Err(format!(
+                "QC de entrega: WAV con {muestras} muestras ≠ {} prometidas",
+                informe.muestras
+            )
+            .into());
+        }
+        let mut medicion = medir_loudness(&pcm, muestras);
+        let mut y4m = Y4m::open(&destino_render)?;
+        let (ancho, alto) = (y4m.width as u32, y4m.height as u32);
+        if y4m.frame_count() as u64 != informe.cuadros {
+            return Err(format!(
+                "QC de entrega: Y4M con {} cuadros ≠ {} prometidos",
+                y4m.frame_count(),
+                informe.cuadros
+            )
+            .into());
+        }
+        let (fps_num, fps_den) = (y4m.fps_num as u32, y4m.fps_den as u32);
+        let mut detalle = String::new();
+        match preset {
+            PresetNativo::MasterY4mWav => {
+                creados.push(out.to_path_buf());
+                creados.push(wav_render.clone());
+                creados.extend(informe.sidecars_subtitulos.iter().cloned());
+                detalle = format!(
+                    "Y4M {ancho}×{alto} {} cuadros + WAV {} muestras reparseados",
+                    informe.cuadros, muestras
+                );
+            }
+            PresetNativo::Mp4Pcm => {
+                // Con cues en la secuencia, la pista de subtítulos
+                // viaja DENTRO del MP4 (tx3g/mov_text propio),
+                // además de los sidecars pedidos: nada se pierde
+                // y nada se sustituye en silencio.
+                let con_texto = !opciones.subtitulos.is_empty();
+                let mut mux = MuxerMp4::crear_con_texto(
+                    out,
+                    Some(InfoVideoMp4 {
+                        ancho,
+                        alto,
+                        fps_num,
+                        fps_den,
+                    }),
+                    Some(InfoAudioMp4 {
+                        canales: pcm.channels,
+                        sample_rate: 48_000,
+                    }),
+                    con_texto.then_some(InfoTextoMp4 {
+                        ancho,
+                        alto,
+                        timescale: 48_000,
+                    }),
+                )?;
+                creados.push(out.to_path_buf());
+                let mut frame = Vec::new();
+                for i in 0..y4m.frame_count() {
+                    y4m.read_ordinal(i, &mut frame)?;
+                    let rgb = yuv420_a_rgb(&frame, ancho as usize, alto as usize)?;
+                    mux.escribir_cuadro_rgb(&rgb)?;
+                }
+                mux.escribir_audio(&pcm.data)?;
+                if con_texto {
+                    mux.escribir_cues_texto(
+                        &cues_texto_mp4(&opciones.subtitulos),
+                        muestras as u64,
+                    )?;
+                }
+                let (cuadros, muestras_mp4) = mux.finalizar()?;
+                if cuadros != informe.cuadros || muestras_mp4 as usize != muestras {
+                    return Err("QC de entrega: MP4 no casa con lo renderizado".into());
+                }
+                let parseado = parsear_mp4(out)?;
+                let (v, a) = (&parseado.pistas[0], &parseado.pistas[1]);
+                if v.codec != "raw "
+                    || a.codec != "sowt"
+                    || v.muestras != informe.cuadros
+                    || a.duracion as usize != muestras
+                    || (v.ancho, v.alto) != (ancho, alto)
+                    || parseado.pistas.len() != if con_texto { 3 } else { 2 }
+                {
+                    return Err(format!("QC de entrega: reparseo MP4 no casa: {parseado:?}").into());
+                }
+                detalle = format!(
+                    "MP4 reparseado: vide raw {}×{} {} cuadros @ {fps_num}/{fps_den}, soun sowt {} muestras {} canales",
+                    v.ancho, v.alto, v.muestras, a.duracion, a.canales
+                );
+                if con_texto {
+                    verificar_pista_texto(&parseado, &opciones.subtitulos, muestras)?;
+                    detalle.push_str(&format!(
+                        ", text tx3g {} cues dentro del archivo verificados cue a cue",
+                        opciones.subtitulos.len()
+                    ));
+                }
+                mover_sidecars(&informe, out, &mut creados)?;
+            }
+            PresetNativo::Mp4Distribucion => {
+                let mut cod =
+                    douno_media_io::distribucion::CodificadorDistribucion::crear_con_bitrate(
+                        ancho,
+                        alto,
+                        fps_num,
+                        fps_den,
+                        bitrate.map(|b| (b.video_kbps, b.audio_kbps)),
+                    )?;
+                let mut frame = Vec::new();
+                for i in 0..y4m.frame_count() {
+                    y4m.read_ordinal(i, &mut frame)?;
+                    cod.cuadro(&frame)?;
+                }
+                let informe_cod = cod.finalizar(out, &pcm.data, pcm.channels)?;
+                creados.push(out.to_path_buf());
+                if informe_cod.cuadros != informe.cuadros {
+                    return Err("QC de entrega: distribución no casa con lo renderizado".into());
+                }
+                if let Some(bitrate) = bitrate {
+                    if !bitrate.honrado_por(informe_cod.kbps_video, informe_cod.kbps_audio) {
+                        return Err(format!(
+                            "QC de entrega: bitrate fijo pedido {}/{} kbps no honrado dentro de ±10 % (medido {:.0}/{:.0} kbps); entrega retirada",
+                            bitrate.video_kbps,
+                            bitrate.audio_kbps,
+                            informe_cod.kbps_video,
+                            informe_cod.kbps_audio
+                        )
+                        .into());
+                    }
+                }
+                // QC con el probe/decoder propios sobre lo
+                // producido: cuadros exactos decodificados,
+                // geometría y muestras dentro de la tolerancia
+                // declarada de priming/padding del códec.
+                let (info, cuadros_dec, audio_dec) = douno_media_io::distribucion::verificar(out)?;
+                let muestras_dec = audio_dec.first().map(|c| c.len()).unwrap_or(0);
+                if info.contenedor != "mp4"
+                    || info.codec_video.as_deref() != Some("H264")
+                    || info.codec_audio.as_deref() != Some("Aac")
+                    || (info.ancho, info.alto) != (Some(ancho as usize), Some(alto as usize))
+                    || cuadros_dec as u64 != informe.cuadros
+                    || audio_dec.len() != pcm.channels as usize
+                    || muestras_dec.abs_diff(muestras)
+                        > douno_media_io::distribucion::TOLERANCIA_MUESTRAS_AUDIO
+                {
+                    return Err(format!(
+                        "QC de entrega: reparseo de distribución no casa: {info:?} cuadros_dec={cuadros_dec} muestras_dec={muestras_dec} vs {}/{muestras}",
+                        informe.cuadros
+                    )
+                    .into());
+                }
+                // Volumen medido sobre el sonido ya comprimido y
+                // re-decodificado, no sobre el máster: lo que se
+                // publica es lo que se mide.
+                let mut data_dec = Vec::with_capacity(muestras_dec * audio_dec.len());
+                for i in 0..muestras_dec {
+                    for canal in &audio_dec {
+                        data_dec.push((canal[i].clamp(-1.0, 1.0) * 32767.0) as i16);
+                    }
+                }
+                medicion = medir_loudness(
+                    &native::Pcm {
+                        channels: pcm.channels,
+                        data: data_dec,
+                    },
+                    muestras_dec,
+                );
+                detalle = format!(
+                    "archivo único comprimido verificado: {ancho}×{alto}, {} cuadros decodificados, {muestras_dec} muestras de sonido, {:.0} kbps imagen + {:.0} kbps sonido, {} bytes",
+                    informe.cuadros,
+                    informe_cod.kbps_video,
+                    informe_cod.kbps_audio,
+                    informe_cod.bytes
+                );
+                if !opciones.subtitulos.is_empty() {
+                    // Frontera declarada, no pérdida silenciosa: el
+                    // muxer de la ruta comprimida (media-io) aún no
+                    // expone pista de texto; dentro del archivo sí
+                    // viajan en el MP4 máster (tx3g propio).
+                    detalle.push_str(&format!(
+                        "; subtítulos ({} cues) como archivo aparte: la pista dentro del MP4 comprimido aún no está en esa ruta",
+                        opciones.subtitulos.len()
+                    ));
+                }
+                mover_sidecars(&informe, out, &mut creados)?;
+            }
+            PresetNativo::PngWav => {
+                std::fs::create_dir(out)?;
+                creados.push(out.to_path_buf());
+                let mut frame = Vec::new();
+                for i in 0..y4m.frame_count() {
+                    y4m.read_ordinal(i, &mut frame)?;
+                    let rgb = yuv420_a_rgb(&frame, ancho as usize, alto as usize)?;
+                    let png = out.join(format!("cuadro_{i:06}.png"));
+                    let mut f = BufWriter::new(
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&png)?,
+                    );
+                    escribir_png(&mut f, &rgb, ancho, alto)?;
+                    use std::io::Write;
+                    f.flush()?;
+                    creados.push(png);
+                }
+                // QC: primer y último PNG releyidos con el decoder
+                // propio, píxeles contra el render.
+                for i in [0, y4m.frame_count() - 1] {
+                    let datos = std::fs::read(out.join(format!("cuadro_{i:06}.png")))?;
+                    let (w, h, rgb) = leer_png(&datos)?;
+                    y4m.read_ordinal(i, &mut frame)?;
+                    let esperado = yuv420_a_rgb(&frame, ancho as usize, alto as usize)?;
+                    if (w, h) != (ancho, alto) || rgb != esperado {
+                        return Err(format!(
+                            "QC de entrega: PNG {i} no casa con el cuadro renderizado"
+                        )
+                        .into());
+                    }
+                }
+                let wav_final = out.join("audio.wav");
+                std::fs::copy(&wav_render, &wav_final)?;
+                creados.push(wav_final);
+                for sidecar in &informe.sidecars_subtitulos {
+                    let nombre = sidecar.file_name().expect("sidecar con nombre");
+                    // El sidecar del staging lleva su stem; en el
+                    // directorio final se nombra por extensión.
+                    let ext = sidecar.extension().expect("sidecar con extensión");
+                    let destino = out.join(format!("subtitulos.{}", ext.to_string_lossy()));
+                    let _ = nombre;
+                    std::fs::copy(sidecar, &destino)?;
+                    creados.push(destino);
+                }
+                detalle = format!(
+                    "{} PNG {ancho}×{alto} + WAV {muestras} muestras; primero/último releyidos exactos",
+                    informe.cuadros
+                );
+            }
+        }
+        let archivos = creados
+            .iter()
+            .filter(|path| path.is_file())
+            .map(|path| sha256_archivo(path))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(InformeEntregaNativa {
+            preset,
+            qc: QcEntrega {
+                cuadros: informe.cuadros,
+                muestras,
+                duracion_s: muestras as f64 / 48_000.0,
+                ancho,
+                alto,
+                fps_num,
+                fps_den,
+                medicion,
+                detalle,
+            },
+            informe,
+            archivos,
+        })
+    })();
+    if intento.is_err() {
+        // Sin entrega a medias: retirar lo creado (directorio PNG
+        // entero si lo creamos nosotros).
+        for path in creados.iter().rev() {
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    intento
+}
+
+fn mover_sidecars(informe: &InformeNativo, out: &Path, creados: &mut Vec<PathBuf>) -> Result<()> {
+    for sidecar in &informe.sidecars_subtitulos {
+        let ext = sidecar.extension().expect("sidecar con extensión");
+        let destino = out.with_extension(ext);
+        if destino.exists() {
+            return Err(format!(
+                "abstención de motor: sidecar {} ya existe",
+                destino.display()
+            )
+            .into());
+        }
+        std::fs::copy(sidecar, &destino)?;
+        creados.push(destino);
+    }
+    Ok(())
+}

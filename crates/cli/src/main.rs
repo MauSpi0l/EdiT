@@ -13,6 +13,51 @@ mod studio_087;
 fn write_new(path:&Path,data:&[u8])->Result<()>{use std::io::Write;let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;f.write_all(data)?;f.sync_all()?;Ok(())}
 fn run()->Result<()> {let mut args=std::env::args().skip(1);let mode=args.next().unwrap_or_default();let mut opts=BTreeMap::new();while let Some(k)=args.next(){if !k.starts_with("--"){return Err("expected --option value".into());}opts.insert(k,args.next().ok_or("missing option value")?);}let get=|k:&str|opts.get(k).map(String::as_str).ok_or_else(||format!("missing {k}"));
  if studio_087::run(&mode,&opts)?||audio_studio::run(&mode,&opts)?||production::run(&mode,&opts)?||consolidated::run(&mode,&opts)?||precision::run(&mode,&opts)?||linear::run(&mode,&opts)?||studio::run(&mode,&opts)?||advanced::run(&mode,&opts)?||runtime::run(&mode,&opts)?{return Ok(());}
+ if mode=="motor"{
+  // Superficie del motor de medios: decide sin fallback silencioso y
+  // lo declara en JSON. `--motor nativo` sobre material fuera de
+  // perfil se abstiene con motivo (exit 1), no usa FFmpeg a escondidas.
+  let input=Path::new(get("--in")?);
+  let solicitud=douno_media_io::motor::Solicitud::parse(opts.get("--motor").map(String::as_str).unwrap_or("auto"))?;
+  let op=douno_media_io::motor::Operacion::parse(opts.get("--op").map(String::as_str).unwrap_or("probe"))?;
+  let decision=douno_media_io::motor::decidir(op,input,solicitud)?;
+  let mut informe=serde_json::json!({"operacion":op.nombre(),"motor":decision.motor.nombre(),"excepcion":decision.excepcion,"motivo":decision.motivo,"entrada":input.display().to_string()});
+  match op{
+   douno_media_io::motor::Operacion::Probe=>{
+    if decision.motor==douno_media_io::motor::Motor::Nativo{
+     let n=douno_media_io::motor::probe_nativo(input)?;
+     informe["probe"]=serde_json::json!({"formato":n.formato,"duracion_muestras_48k":n.duracion_muestras,"tiene_audio":n.tiene_audio,"tiene_video":n.tiene_video,"ancho":n.ancho,"alto":n.alto,"fps_num":n.fps_num,"fps_den":n.fps_den,"cuadros":n.cuadros,"canales":n.canales,"solo_cabecera":n.solo_cabecera});
+    }else{
+     let (duracion,tiene_audio)=douno_media_io::probe(input)?;
+     informe["probe"]=serde_json::json!({"duracion_muestras_48k":duracion,"tiene_audio":tiene_audio,"solo_cabecera":false});
+    }
+   }
+   douno_media_io::motor::Operacion::AudioMono48=>{
+    let pcm=douno_media_io::motor::audio_mono48(input,solicitud)?;
+    let pico=pcm.iter().fold(0f32,|a,&v|a.max(v.abs()));
+    informe["audio"]=serde_json::json!({"muestras_mono_48k":pcm.len(),"pico":pico});
+   }
+   douno_media_io::motor::Operacion::Gris5=>{
+    let gris=douno_media_io::motor::gris5(input,solicitud)?;
+    informe["gris"]=serde_json::json!({"bytes":gris.len(),"fotogramas_96x54":gris.len()/(96*54)});
+   }
+   douno_media_io::motor::Operacion::AudioEstereo48=>{
+    let (pcm,_)=douno_media_io::motor::audio_estereo48(input,solicitud)?;
+    let pico=pcm.iter().fold(0f32,|a,f|a.max(f[0].abs()).max(f[1].abs()));
+    informe["estereo"]=serde_json::json!({"muestras_48k":pcm.len(),"pico":pico});
+   }
+   douno_media_io::motor::Operacion::VideoRgb=>{
+    let (rgb,_)=douno_media_io::motor::video_rgb(input,solicitud,64,36,5)?;
+    informe["rgb"]=serde_json::json!({"bytes":rgb.len(),"fotogramas_64x36":rgb.len()/(64*36*3)});
+   }
+   douno_media_io::motor::Operacion::ProxyPreview=>{
+    // Solo decisión: el proxy se construye en preview con su Spec.
+    informe["proxy"]=serde_json::json!({"decision_solo":true});
+   }
+  }
+  println!("{}",serde_json::to_string_pretty(&informe)?);
+  return Ok(());
+ }
  if mode=="fixture"{return fixture::generate(Path::new(get("--out")?));}
  if mode=="verify"{
   let p:Project=serde_json::from_slice(&std::fs::read(get("--project")?)?)?;douno_timeline::validate(&p)?;let out=Path::new(get("--out")?);let end=p.tracks.iter().flat_map(|t|t.clips.iter()).map(|c|c.start_frame+c.frames).max().ok_or("empty timeline")?;let expected=p.profile.samples_at(end);let (w,h)=douno_export::dimensions(&p.profile,opts.get("--draft").map(String::as_str)==Some("true"));
@@ -20,7 +65,39 @@ fn run()->Result<()> {let mut args=std::env::args().skip(1);let mode=args.next()
   else{let mut cmd=std::process::Command::new(std::env::var_os("DOUNO_FFPROBE").unwrap_or_else(||"ffprobe".into()));let o=douno_media_io::checked(cmd.args(["-v","error","-count_frames","-show_streams","-show_format","-of","json"]).arg(out))?;let m:serde_json::Value=serde_json::from_slice(&o.stdout)?;let streams=m["streams"].as_array().ok_or("no streams")?;let v=streams.iter().find(|s|s["codec_type"]=="video").ok_or("no video")?;let count=v["nb_read_frames"].as_str().ok_or("frame count missing")?.parse::<u64>()?;let duration=m["format"]["duration"].as_str().ok_or("duration missing")?.parse::<f64>()?;if count!=end||v["width"].as_u64()!=Some(w as u64)||v["height"].as_u64()!=Some(h as u64)||!duration.is_finite()||(duration-expected as f64/SR as f64).abs()>0.05||!streams.iter().any(|s|s["codec_type"]=="audio"){return Err("compressed output verification failed".into())}}
   println!("Verified {} frames; expected {} audio samples/channel",end,expected);return Ok(());
  }
- if mode=="render"{let p:Project=serde_json::from_slice(&std::fs::read(get("--project")?)?)?;let out=Path::new(get("--out")?);let backend=douno_export::Backend::select(out,opts.get("--backend").map(String::as_str).unwrap_or("auto"))?;return douno_export::render_with(&p,out,opts.get("--draft").map(String::as_str)==Some("true"),backend,opts.get("--codec").map(String::as_str).unwrap_or("mpeg4"));}
+ if mode=="render"{
+  let p:Project=serde_json::from_slice(&std::fs::read(get("--project")?)?)?;
+  let out=Path::new(get("--out")?);
+  let backend=douno_export::Backend::select(out,opts.get("--backend").map(String::as_str).unwrap_or("auto"))?;
+  let draft=opts.get("--draft").map(String::as_str)==Some("true");
+  // Color/subtítulos en la salida nativa: grade JSON (PreviewGrade),
+  // LUT .cube y cues SRT → sidecars SRT/VTT/TTML del motor propio.
+  // Pedirlos con backend ffmpeg se abstiene: esa ruta los lleva por
+  // la entrega con preset, no se ignoran en silencio.
+  let mut opciones=douno_export::OpcionesNativas::default();
+  if let Some(path)=opts.get("--grade-json"){opciones.grade=Some(serde_json::from_slice(&std::fs::read(path)?)?);}
+  if let Some(path)=opts.get("--lut-cube"){opciones.lut_cube=Some(PathBuf::from(path));}
+  if let Some(path)=opts.get("--subtitulos"){opciones.subtitulos=douno_export::parse_srt_cues(&std::fs::read_to_string(path)?)?;}
+  if let Some(formatos)=opts.get("--formatos-subtitulos"){for f in formatos.split(','){opciones.formatos_subtitulos.push(douno_export::FormatoSubtitulos::desde_nombre(f.trim())?);}}
+  // Fundido cruzado y título quemado del motor propio:
+  // --fundido-cuadros N (ventana centrada en cada corte) y
+  // --titulo inicio:fin:texto (muestras a 48 kHz, \n = línea nueva).
+  if let Some(n)=opts.get("--fundido-cuadros"){opciones.fundido_cruzado_cuadros=n.parse().map_err(|_|format!("--fundido-cuadros inválido: {n:?}"))?;}
+  if let Some(t)=opts.get("--titulo"){let mut partes=t.splitn(3,':');let inicio:u64=partes.next().unwrap_or("").parse().map_err(|_|format!("--titulo inicio inválido: {t:?} (inicio:fin:texto)"))?;let fin:u64=partes.next().unwrap_or("").parse().map_err(|_|format!("--titulo fin inválido: {t:?} (inicio:fin:texto)"))?;let texto=partes.next().ok_or("--titulo sin texto (inicio:fin:texto)")?.replace("\\n","\n");opciones.titulos.push(douno_export::TituloNativo{inicio,fin,texto});}
+  // Loudness propio BS.1770: --loudness LUFS[:techo_dbtp] (defecto -1,5).
+  // Perfil de imagen de la salida nativa: base (defecto) o
+  // extendido (color-detallado/profundidad-alta/color-y-profundidad).
+  if let Some(v)=opts.get("--perfil-salida"){opciones.perfil_salida=douno_export::PerfilY4m::desde_nombre(v)?;}
+  if let Some(v)=opts.get("--loudness"){let mut partes=v.splitn(2,':');let lufs:f64=partes.next().unwrap_or("").parse().map_err(|_|format!("--loudness inválido: {v:?} (LUFS[:techo_dbtp])"))?;let techo:f64=match partes.next(){Some(s)=>s.parse().map_err(|_|format!("--loudness techo inválido: {v:?}"))?,None=>-1.5};opciones.loudness=Some(douno_export::ObjetivoLoudness::nuevo(lufs,techo));}
+  let con_opciones=opciones.perfil_salida.es_extendido()||opciones.loudness.is_some()||opciones.grade.is_some()||opciones.lut_cube.is_some()||!opciones.subtitulos.is_empty()||!opciones.formatos_subtitulos.is_empty()||opciones.fundido_cruzado_cuadros>0||!opciones.titulos.is_empty();
+  if con_opciones&&backend!=douno_export::Backend::Native{return Err("abstención de motor: --grade-json/--lut-cube/--subtitulos/--fundido-cuadros/--titulo/--loudness/--perfil-salida son de la entrega nativa (salida .y4m); con FFmpeg usa la entrega con preset".into());}
+  if backend==douno_export::Backend::Native{
+   let informe=douno_export::render_nativo_con(&p,out,draft,&opciones)?;
+   println!("Nativo: {} cuadros, {} muestras, color {}, sidecars {}, transiciones {}, títulos {}, perfil {}, loudness {}",informe.cuadros,informe.muestras,informe.color.as_deref().unwrap_or("sin tocar"),informe.sidecars_subtitulos.len(),informe.transiciones,informe.titulos_quemados,informe.perfil_salida,informe.loudness.as_ref().map(|l|format!("{:.2}→{:.2} LUFS, TP {:.2} dBTP",l.antes.integrada_lufs.unwrap_or(f64::NAN),l.despues.integrada_lufs.unwrap_or(f64::NAN),l.despues.true_peak_dbtp.unwrap_or(f64::NAN))).unwrap_or_else(||"sin tocar".into()));
+   return Ok(());
+  }
+  return douno_export::render_with(&p,out,draft,backend,opts.get("--codec").map(String::as_str).unwrap_or("mpeg4"));
+ }
  if mode=="edit"{let path=get("--project")?;let mut p:Project=serde_json::from_slice(&std::fs::read(path)?)?;let data=std::fs::read(get("--command")?)?;let value:serde_json::Value=serde_json::from_slice(&data)?;let cmds:Vec<douno_core::Command>=if value.is_array(){serde_json::from_value(value)?}else{vec![serde_json::from_value(value)?]};douno_timeline::apply_batch(&mut p,&cmds)?;write_new(Path::new(get("--out")?),&serde_json::to_vec_pretty(&p)?)?;return Ok(());}
  if mode!="autocut"&&mode!="init"{return Err("usage: fixture --out fixtures; autocut --music a.wav --clips ./media --tone hype --out v.y4m; init --music ... --clips ... --out v.mp4; render/edit --project ... --out ...".into());}
  let music=std::fs::canonicalize(get("--music")?)?;let dir=PathBuf::from(get("--clips")?);let out=PathBuf::from(get("--out")?);let tone=opts.get("--tone").map(String::as_str).unwrap_or("hype");let backend=douno_export::Backend::select(&out,opts.get("--backend").map(String::as_str).unwrap_or("auto"))?;let native=backend==douno_export::Backend::Native;let codec=opts.get("--codec").map(String::as_str).unwrap_or("mpeg4");if native&&!douno_media_io::native::is_wav(&music){return Err("native mode requires PCM16 WAV music".into())}let config=match tone{"hype"=>include_str!("../../../tones/hype.toml"),"tranquilo"=>include_str!("../../../tones/tranquilo.toml"),"cine"=>include_str!("../../../tones/cine.toml"),"prueba"=>include_str!("../../../tones/prueba.toml"),_=>return Err("unknown tone".into())};let mut r=douno_rules::Rule::parse(config)?;if let Some(s)=opts.get("--seed"){r.seed=s.parse()?;}

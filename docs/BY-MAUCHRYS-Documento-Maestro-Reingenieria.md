@@ -1,5 +1,8 @@
 # BY MAUCHRYS — Documento maestro de reingeniería
 
+> **Nota de obsolescencia (2026-12-28):** este documento describe la arquitectura dual Rust 1.85/1.95. Desde la migración a Rust 1.95.0 + edition 2024 hay un solo toolchain para todo el workspace; lo aquí descrito sobre convivencia/separación de toolchains ya no aplica. Se conserva como registro histórico. Ver docs/CORRIENTES.md.
+
+
 > **Producto:** douno · BY MAUCHRYS  
 > **Base técnica:** 0.9.3 R2, cierre operativo SDR del tiempo 2  
 > **Fecha de auditoría:** 7 de diciembre de 2026  

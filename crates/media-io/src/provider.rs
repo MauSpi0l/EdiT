@@ -1,25 +1,29 @@
 //! Provider contract for exact indexed frames. No process or network in NativeY4m.
-//! 8-bit progressive centered 4:2:0, limited-range Rec.709 explicitly assumed.
-use crate::{native::Y4m,vfr::Index};
+//! Progressive limited-range Rec.709 explicitly assumed; base
+//! 8-bit centered 4:2:0 plus the declared extended profile
+//! (4:2:2 / 10-bit) conformed to canonical frames by
+//! `native::Y4m` — this reader only ever sees canonical planes.
+use crate::{native::{PerfilY4m,Y4m},vfr::Index};
 use douno_core::Result;
 use std::{path::Path,fs::File,io::{BufRead,BufReader}};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Kind{External,NativeY4m}
 impl Kind{pub fn label(self)->&'static str{match self{Self::External=>"ffmpeg",Self::NativeY4m=>"native_y4m_709_v1"}}}
-/// Strict subset: centered 4:2:0 and explicit agreement to the SDR assumption.
+/// Strict subset: a declared native profile (base or extended)
+/// and explicit agreement to the SDR assumption.
 pub fn native_header(path:&Path)->Result<()>{
  let mut r=BufReader::new(File::open(path)?);let mut b=Vec::new();
  use std::io::Read;
  (&mut r).take(1024).read_until(b'\n',&mut b)?;
  if !b.ends_with(b"\n"){return Err("Invalid Y4M header".into())}
  let h=std::str::from_utf8(&b)?;
- if !h.starts_with("YUV4MPEG2 ")||!h.split_whitespace().any(|t|t=="C420jpeg"){return Err("Native decode requires C420jpeg centered chroma".into())}
+ if !h.starts_with("YUV4MPEG2 ")||!h.split_whitespace().any(|t|PerfilY4m::TODOS.iter().any(|p|p.etiqueta()==t)||t=="C420"){return Err("Native decode requires a declared Y4M profile (C420jpeg base or C422/C420p10/C422p10 extended)".into())}
  // Do not reinterpret full range, unknown color extensions or other chroma siting.
  let mut tags=std::collections::BTreeSet::new();
  for t in h.split_whitespace().skip(1){
   let k=t.as_bytes()[0];if !matches!(k,b'W'|b'H'|b'F'|b'I'|b'A'|b'C'|b'X')||!tags.insert(k){return Err("Unsupported or repeated Y4M header tag".into())}
   if t.starts_with('X')&&t!="XCOLORRANGE=LIMITED"{return Err(format!("Unsupported Y4M extension {t}").into())}
-  if t.starts_with('C')&&t!="C420jpeg"{return Err("Conflicting Y4M chroma".into())}
+  if t.starts_with('C')&&t!="C420"&&!PerfilY4m::TODOS.iter().any(|p|p.etiqueta()==t){return Err("Conflicting Y4M chroma".into())}
  }
  Ok(())
 }

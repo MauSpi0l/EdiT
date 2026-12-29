@@ -53,7 +53,7 @@ fn vlc(b:&mut Bits<'_>,table:&[u32])->Result<usize>{
 }
 pub fn neighbor_context(a:Option<u8>,b:Option<u8>)->Result<i8>{
  if a.into_iter().chain(b).any(|n|n>16){return Err("Invalid neighbor coefficient count".into());}
- Ok(match(a,b){(Some(x),Some(y))=>(x+y+1)/2,(Some(x),None)|(None,Some(x))=>x,_=>0}as i8)
+ Ok(match(a,b){(Some(x),Some(y))=>(x + y).div_ceil(2),(Some(x),None)|(None,Some(x))=>x,_=>0}as i8)
 }
 pub fn coeff_token(b:&mut Bits<'_>,nc:i8)->Result<(u8,u8)>{
  if (8..=16).contains(&nc){

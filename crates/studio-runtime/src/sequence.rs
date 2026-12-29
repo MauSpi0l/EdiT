@@ -56,6 +56,13 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
     let mut latest=0;
     let mut video_count=0;
     let roles=crate::roles::Roles::load(&doc)?;
+    let primitivas=super::primitivas::read(&doc)?;
+    // Con τ aplicado, el diálogo lo estira la mezcla journalada
+    // (WSOLA): la ruta legacy de shots no sabe hacerlo, así que el
+    // audio es standalone y el freeze_reverse del plan sí puede
+    // convivir con diálogo vinculado (su retime de audio existe).
+    let estiramiento=super::primitivas::estiramiento(&doc)?;
+    if estiramiento.is_some(){standalone_audio=true;}
     let mut geometry_cache=BTreeMap::new();
     for track in &seq.tracks {
         r.check()?;
@@ -121,6 +128,47 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
                         }
                         }
                     }
+                    // Primitivas journaladas del clip: se consumen aquí o se
+                    // rechazan; nunca se descartan en silencio.
+                    for r in primitivas.iter().filter(|r|r.enabled&&r.item.as_deref()==Some(i.id.as_str())){
+                        match r.clase.as_str(){
+                            "keying"=>{
+                                let l=style.layers.entry(next).or_default();
+                                if l.keyer.is_some()||l.chroma.is_some(){return Err(err("Keying duplicado o en conflicto con chroma"))}
+                                l.keyer=Some(serde_json::from_value(r.payload.clone())?);
+                            }
+                            "feather_mask"=>{
+                                let l=style.layers.entry(next).or_default();
+                                if l.feather_mask.is_some()||l.roto.is_some()||l.raster_mask.is_some()||l.contour_mask.is_some()||l.temporal_mask.is_some(){return Err(err("Máscara feather en conflicto con otra máscara del clip"))}
+                                l.feather_mask=Some(serde_json::from_value(r.payload.clone())?);
+                            }
+                            "tracked_mask"=>{
+                                let m:linear::tracked_mask::TrackedMask=serde_json::from_value(r.payload.clone())?;
+                                if !m.valid()||m.steps.len() as u64!=n{return Err(err("Máscara trackeada no cubre el clip frame a frame"))}
+                                let l=style.layers.entry(next).or_default();
+                                if l.tracked_mask.is_some()||l.feather_mask.is_some()||l.roto.is_some()||l.raster_mask.is_some()||l.contour_mask.is_some()||l.temporal_mask.is_some(){return Err(err("Máscara trackeada en conflicto con otra máscara del clip"))}
+                                l.tracked_mask=Some(m);
+                            }
+                            "stabilization"=>{
+                                #[derive(serde::Deserialize)]
+                                struct Estab{offsets:Vec<[i32;2]>,zoom_ppm:u32}
+                                let e:Estab=serde_json::from_value(r.payload.clone())?;
+                                let l=style.layers.entry(next).or_default();
+                                if l.stabilization.is_some(){return Err(err("Estabilización duplicada: motion y primitiva"))}
+                                l.stabilization=Some(linear::layer_fx::Stabilizer{start_sample:start,offsets:e.offsets,zoom_ppm:e.zoom_ppm});
+                            }
+                            "freeze_reverse"=>{
+                                if estiramiento.is_none()&&i.linked_group.is_some()&&seq.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|a|a.linked_group==i.linked_group){return Err(err("Freeze/reverse con diálogo vinculado requiere retime de audio; separa el diálogo primero"))}
+                                let ramp:linear::retime::Ramp=serde_json::from_value(r.payload.clone())?;
+                                ramp.validate()?;
+                                if style.retime.insert(next,ramp).is_some(){return Err(err("Retime duplicado"))}
+                            }
+                            // tracking: semilla+evidencia de análisis; la
+                            // máscara resultante entra como temporal_mask.
+                            // transition: ya consumida vía bridges.
+                            _=>{}
+                        }
+                    }
                     if !roles.enabled(&i.id,&track.role){let l=style.layers.entry(next).or_default();l.opacity=0.;l.opacity_keys.clear();}
                     clips.push(core::Clip{id:next,asset_id:id.clone(),start_frame:at,frames:n,source_start:start,locked:i.locked});
                     next+=1; video_count+=1; latest=latest.max(at+n);
@@ -165,11 +213,34 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
                     let title_style=commands::title_style(&doc,&i.id)?;if (if title_style.is_some(){!(3..=600).contains(&n)}else{n<read_frames(&s.title)})||s.title.chars().count()>80||s.title.chars().any(char::is_control)||!matches!(s.template.as_str(),"rise"|"slide"|"center") {return Err(err("Unsupported title interval or template"))}
                     let before=style.motion.layers.len();
                     typography::append_styled(&original,&s,w,h,&mut style.motion,title_style.as_ref())?;
+                    // Keyframes journalados del título, evaluados en
+                    // τ(t) del clip dueño (freeze congela, reverse
+                    // retrocede): sin título espacial se hornean en las
+                    // capas locales; con título espacial la transformada
+                    // animada entra en la malla (Animation), no se
+                    // hornea en capas que la extrusión muestrea una vez.
+                    let kf:Vec<_>=primitivas.iter().filter(|r|r.enabled&&r.clase=="title_keyframes"&&r.item.as_deref()==Some(i.id.as_str())).collect();
+                    if kf.len()>1{return Err(err("Keyframes de título duplicados"))}
+                    let mut kf_espacial=None;
+                    if let Some(r)=kf.first(){
+                        let keys:linear::title_keyframes::TitleKeyframes=serde_json::from_value(r.payload.clone())?;
+                        let (owner_at,_)=span(owner)?;
+                        let offset=at.checked_sub(owner_at).ok_or("Title starts before its owner clip")?;
+                        let ramp=primitivas.iter().find(|p|p.enabled&&p.clase=="freeze_reverse"&&p.item.as_deref()==Some(owner.id.as_str())).map(|p|serde_json::from_value::<linear::retime::Ramp>(p.payload.clone())).transpose()?;
+                        let tau0=ramp.as_ref().map_or(0.,|r|r.integral(offset as f64));
+                        let tau_of=|f:u64|ramp.as_ref().map_or(f as f64,|r|r.integral((offset+f) as f64)-tau0);
+                        if title_style.as_ref().is_some_and(|s|s.spatial.is_some()){
+                            if !keys.valid(Some(n)){return Err(err("Keyframes de título espacial fuera de duración"))}
+                            kf_espacial=Some((keys,(0..n).map(|f|(tau_of(f)*1000.).round() as i64).collect::<Vec<_>>()));
+                        }else{
+                            keys.apply_to_layers(&mut style.motion.layers[before..],n,tau_of)?;
+                        }
+                    }
                     for layer in &mut style.motion.layers[before..] {
                         if layer.end!=n {return Err(err("Title duration differs from its explicit range"))}
                         layer.start+=at; layer.end+=at;
                     }
-                    if let Some(cfg)=title_style.as_ref().filter(|s|s.spatial.is_some()){let t=linear::spatial_title::Title::from_layers(&style.motion.layers[before..],cfg.spatial.as_ref().unwrap(),cfg.rgb,cfg.opacity)?;style.spatial_titles.push(t);for layer in &mut style.motion.layers[before..]{layer.opacity=douno_motion_graphics::Scalar::Constant(0.);}}
+                    if let Some(cfg)=title_style.as_ref().filter(|s|s.spatial.is_some()){let mut t=linear::spatial_title::Title::from_layers(&style.motion.layers[before..],cfg.spatial.as_ref().unwrap(),cfg.rgb,cfg.opacity)?;if let Some((keys,tau_milli))=kf_espacial.take(){t=t.with_tau(keys,tau_milli)?;}style.spatial_titles.push(t);for layer in &mut style.motion.layers[before..]{layer.opacity=douno_motion_graphics::Scalar::Constant(0.);}}
                     groups.push(super::graphic_pick::Binding{id:i.id.clone(),layers:before..style.motion.layers.len(),spatial:title_style.as_ref().filter(|s|s.spatial.is_some()).map(|_|style.spatial_titles.len()-1)});
                     for fx_id in &i.effects{let fx=doc.effects.get(fx_id).ok_or("Missing graphic matte")?;if fx.domain=="title_style_v1"{continue}if fx.owner!=i.id||fx.domain!="graphic_matte_v1"||fx.digest!=key(&fx.parameters)?{return Err(err("Invalid graphic effect"))}let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;commands::graphic_matte_binding(&doc,&op)?;let commands::Edit::SetGraphicMatte{mask,inside,first,..}=op else{return Err(err("Invalid graphic matte operation"))};let dims=if let Some(v)=geometry_cache.get(asset){*v}else{let v=source_geometry(r,Path::new(&s.path),hdr.is_none()&&original.assume_sdr)?;geometry_cache.insert(asset.clone(),v);v};style.graphic_mattes.push(linear::graphic_matte::GraphicMatte{layers:style.motion.layers[before..].iter().map(|l|l.id.clone()).collect(),start:u64::try_from(owner.timeline.start.ticks)?.checked_add(first).ok_or("Graphic matte range overflow")?,mask,source_size:dims.map(|v|v as u32),cover:original.fit=="cover",inside});}
                 }
@@ -181,6 +252,11 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
     // The native look is a sequence-wide transform, not a per-shot transcode.
     let name=match original.look.as_str() {"neutral"=>None,"editorial"=>Some("editorial"),"vivid"=>Some("vivid"),"mono"=>Some("noir"),"warm"=>Some("golden"),_=>return Err(err("Unknown look"))};
     if let Some(name)=name {style.color_layers=linear::looks::catalog()?.into_iter().find(|p|p.id==name).ok_or_else(||err("Native look missing"))?.layers;}
+    // Panel VFX · Motion: sólidos, plantillas y expresiones journaladas
+    // se componen en la misma escena motion (preview = export).
+    style.motion.layers.extend(super::panel::capas_de_registros(&primitivas,frames)?);
+    // Escenas 3D journaladas: misma preparación preview/export.
+    style.escenas3d.extend(super::panel3d::escenas_de_registros(&primitivas,frames)?);
     let adjustment_layers=super::timeline_color::layers(&doc)?;if hdr.is_some()&&!adjustment_layers.is_empty(){return Err(err("Timeline adjustment layers currently require SDR"))}style.color_layers.extend(adjustment_layers);super::timeline_color::film(&doc)?.apply(&mut style)?;super::timeline_color::apply_cameras(&doc,&mut style)?;
     style.scene_program=match scene_override{Some(p)=>p,None=>super::timeline_color::scene(&doc)?};style.validate()?;if let Some(cfg)=hdr{linear::hdr_pipeline::check_style(cfg,&style)?;}
     let timeline=core::Project{schema:core::SCHEMA,seed:0,tone:original.tone.clone(),profile:seq.profile.clone(),music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"sequence-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:assets.into_values().collect(),tracks,commands:vec![],notes:vec![]};
@@ -298,7 +374,7 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     let sha=hash(&finalp)?;
     let pcm_sha=hash(&t.join("master.raw"))?;
     if let Some(rep)=&native_report{
-        if rep["mix"]["output_sha256"].as_str()!=Some(pcm_sha.as_str()){return Err(err("Native PCM master hash mismatch"))}
+        if sequence_audio::output_sha256(&rep)!=Some(pcm_sha.as_str()){return Err(err("Native PCM master hash mismatch"))}
         let current=commands::status(journal)?;
         if current.revision!=p.status.revision||current.document_sha256!=p.status.document_sha256{return Err(err("Journal changed during native MP4 export"))}
     }
@@ -859,6 +935,11 @@ fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,im
    let n=super::timeline_color::layers(&doc)?.len();let keep=style.color_layers.len().checked_sub(n).ok_or("Color stack mismatch")?;
    style.color_layers.truncate(keep);style.color_layers.extend(super::timeline_color::layers(&proposed)?);
   },
+  commands::Edit::MoveTimelineColor{..}|commands::Edit::DuplicateTimelineColor{..}|commands::Edit::RemoveTimelineColor{..}=>{
+   inside=super::timeline_color::read(&doc)?.iter().chain(super::timeline_color::read(&proposed)?.iter()).any(|a|frame>=a.start&&frame<a.end);
+   let n=super::timeline_color::layers(&doc)?.len();let keep=style.color_layers.len().checked_sub(n).ok_or("Color stack mismatch")?;
+   style.color_layers.truncate(keep);style.color_layers.extend(super::timeline_color::layers(&proposed)?);
+  },
   commands::Edit::SetCameraGroup{..}|commands::Edit::RemoveCameraGroup{..}=>{inside=frame<p.frames;super::timeline_color::apply_cameras(&proposed,&mut style)?;},
   commands::Edit::SetFilmFinish{finish}=>{inside=frame<p.frames;finish.apply(&mut style)?;},
   _=>return Err(err("Expected clip or sequence color edit"))
@@ -893,7 +974,7 @@ pub fn chromium_delivery(journal:&Path,q:&chromium_layers::Request,exe:&Path,cfg
  mix.expected_revision=Some(q.revision);mix.expected_document_sha256=Some(q.document_sha256.clone());
  let audio=sequence_audio::render(journal,&dir.join("master.raw"),cache,0,samples,&mix,r,2048)?;
  let pcm_sha=hash(&dir.join("master.raw"))?;
- if audio["input_sha256"]!=p.input_hash||audio["mix"]["output_sha256"]!=pcm_sha||fs::metadata(dir.join("master.raw"))?.len()!=samples*8{return Err(err("PCM source/length/hash mismatch"))}
+ if audio["input_sha256"]!=p.input_hash||sequence_audio::output_sha256(&audio)!=Some(pcm_sha.as_str())||fs::metadata(dir.join("master.raw"))?.len()!=samples*8{return Err(err("PCM source/length/hash mismatch"))}
  let mut windows=chromium_layers::DeliveryWindows::new(q,&doc,exe)?;
  let encoder_bytes=u64::from(q.width)*u64::from(q.height)*6;let budget=linear::budget_default().checked_sub(encoder_bytes).ok_or("Encoder buffer exceeds budget")?;
  let mut engine=linear::Engine::new_hdr(&p.timeline,&p.style,budget,cfg)?;
@@ -1044,8 +1125,28 @@ impl GraphicLease{
   let Source::Composition(c)=&item.source else{return Err(err("Expected title composition"))};let comp=d.sequence.compositions.get(c).ok_or("Missing title composition")?;
   let (at,n)=span(item)?;let mut shot=self.original.shots.first().ok_or("Missing source project")?.clone();shot.id=id.clone();shot.title=comp.text.clone();shot.template=comp.template.clone();shot.frames=n;
   let mut scene=douno_motion_graphics::Scene::default();if let Some((bytes,digest))=&self.font_bytes{typography::append_styled_verified(&shot,d.sequence.profile.width,d.sequence.profile.height,&mut scene,Some(style),bytes,digest)?;}else{typography::append_styled(&self.original,&shot,d.sequence.profile.width,d.sequence.profile.height,&mut scene,Some(style))?;}
+  // Keyframes journalados del título: el draft reconstruye las capas,
+  // así que reaplica la transformada (horneada o en la malla espacial)
+  // en τ(t) del clip dueño en vez de perderla en la vista previa.
+  let primitivas=super::primitivas::read(&d)?;
+  let mut kf_espacial=None;
+  if let Some(r)=primitivas.iter().find(|r|r.enabled&&r.clase=="title_keyframes"&&r.item.as_deref()==Some(id.as_str())){
+   let keys:linear::title_keyframes::TitleKeyframes=serde_json::from_value(r.payload.clone())?;
+   let owner=d.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|v|v.id==comp.owner).ok_or("Missing title owner")?;
+   let (owner_at,_)=span(owner)?;
+   let offset=at.checked_sub(owner_at).ok_or("Title starts before its owner clip")?;
+   let ramp=primitivas.iter().find(|p|p.enabled&&p.clase=="freeze_reverse"&&p.item.as_deref()==Some(owner.id.as_str())).map(|p|serde_json::from_value::<linear::retime::Ramp>(p.payload.clone())).transpose()?;
+   let tau0=ramp.as_ref().map_or(0.,|r|r.integral(offset as f64));
+   let tau_of=|f:u64|ramp.as_ref().map_or(f as f64,|r|r.integral((offset+f) as f64)-tau0);
+   if style.spatial.is_some(){
+    if !keys.valid(Some(n)){return Err(err("Keyframes de título espacial fuera de duración"))}
+    kf_espacial=Some((keys,(0..n).map(|f|(tau_of(f)*1000.).round() as i64).collect::<Vec<_>>()));
+   }else{
+    keys.apply_to_layers(&mut scene.layers,n,tau_of)?;
+   }
+  }
   for l in &mut scene.layers{if l.end!=n{return Err(err("Invalid resident graphic interval"))}l.start+=at;l.end+=at;}
-  let title=if let Some(c)=&style.spatial{let t=linear::spatial_title::Title::from_layers(&scene.layers,c,style.rgb,style.opacity)?;for l in &mut scene.layers{l.opacity=douno_motion_graphics::Scalar::Constant(0.);}Some(t)}else{None};
+  let title=if let Some(c)=&style.spatial{let mut t=linear::spatial_title::Title::from_layers(&scene.layers,c,style.rgb,style.opacity)?;if let Some((keys,tau_milli))=kf_espacial.take(){t=t.with_tau(keys,tau_milli)?;}for l in &mut scene.layers{l.opacity=douno_motion_graphics::Scalar::Constant(0.);}Some(t)}else{None};
   let mut out=self.base.clone();let old_group=self.groups.iter().find(|g|g.id==*id).ok_or("Missing resident group")?;let old_ids:Vec<_>=self.base.motion.layers[old_group.layers.clone()].iter().map(|l|l.id.clone()).collect();
   for matte in &mut out.graphic_mattes{if matte.layers==old_ids{matte.layers=scene.layers.iter().map(|l|l.id.clone()).collect();}}
   out.motion.layers.clear();out.spatial_titles.clear();let mut groups=vec![];

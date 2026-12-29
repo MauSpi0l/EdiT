@@ -10,6 +10,8 @@ pub fn transition_help(k:dissolve::Kind)->&'static str {
     match k {
         Dissolve=>"Mezcla gradualmente dos tomas. Útil para continuidad suave.",
         Wipe|Push|Slide=>"Desplaza o revela la toma siguiente mediante una dirección espacial.",
+        LumaWipe=>"Revela la toma siguiente ordenada por la luminancia de la saliente: primero las sombras (o las luces, espejado).",
+        Geodesic=>"Frente de revelado a velocidad propia constante desde el centro: acelera hacia los bordes (Corriente Geodésica).",
         Black=>"Pasa por negro para separar escenas.",
         Ink|Metaballs|Melt|Fog|Frost|Rain|Paper|Burn|Dust=>"Revela la siguiente toma con un patrón procedural. Ajusta diseño e intensidad.",
         Shatter|Drop|Hex|Strips=>"Divide la imagen en piezas y revela la toma siguiente.",
@@ -133,6 +135,6 @@ pub fn decision(ui:&mut Ui,label:&str,ready:bool,can_reject:bool)->(bool,bool){
     });(keep,reject)
 }
 #[test]fn catalogs_are_native(){
-    assert_eq!(dissolve::MENU.len(),30);assert_eq!(clip_fx::MENU.len(),38);
+    assert_eq!(dissolve::MENU.len(),32);assert_eq!(clip_fx::MENU.len(),38);
     assert!(clip_fx::MENU.iter().all(|(k,_)|Family::of(*k)!=Family::All));
 }

@@ -163,19 +163,23 @@ fn meter(events:&[adaptive::Event])->Option<MeterCandidate>{
 /// Integrate a triangular rate envelope on the exact audio sample clock.
 /// Return monotone source offsets; neutral fallback if the source lacks room.
 fn speed(clock:Clock,a:u64,b:u64,shot:&Shot,energy:f64,tempo:Option<(f64,u64)>)->Result<Option<Vec<SpeedKnot>>>{
+    if a>=b{return Ok(None);}
     let n=b-a;let base=clock.span(a,b)?;
     let available=shot.source_end_sample-shot.source_start_sample;
-    let neutral=||vec![SpeedKnot{frame:a,rate_permille:1000,source_offset_sample:0},
-        SpeedKnot{frame:b,rate_permille:1000,source_offset_sample:base}];
+    // SpeedKnot is a serialized view of the one τ(t) authority, never a
+    // second integrator: offsets are coverage ceilings read off the ramp.
+    let knots=|ramp:&crate::timebase::SpeedRamp|->Result<Vec<SpeedKnot>>{
+        ramp.knots().iter().map(|&(frame,rate_permille)|Ok(SpeedKnot{
+            frame,rate_permille,source_offset_sample:ramp.coverage_through_frame(frame)?})).collect()
+    };
     if let Some((bpm,mid))=tempo.filter(|&(_,f)|shot.allow_visual_retime&&n>=4&&f>a&&f<b) {
         let peak=(1000.*(bpm/120.).clamp(0.8,1.3)+(energy-0.5)*200.).clamp(750.,1450.).round() as u32;
-        // One shared sample-domain ramp; no independently rounded segment sums.
         let ramp=crate::timebase::SpeedRamp::new(clock,&[(a,1000),(mid,peak),(b,1000)])?;
-        let x=ramp.coverage_through_frame(mid)?;let y=ramp.consumed_samples()?;
-        if y<=available{return Ok(Some(vec![SpeedKnot{frame:a,rate_permille:1000,source_offset_sample:0},
-            SpeedKnot{frame:mid,rate_permille:peak,source_offset_sample:x},SpeedKnot{frame:b,rate_permille:1000,source_offset_sample:y}]));}
+        if ramp.consumed_samples()?<=available{return Ok(Some(knots(&ramp)?));}
     }
-    Ok((base<=available).then(neutral))
+    if base>available{return Ok(None);}
+    let neutral=crate::timebase::SpeedRamp::new(clock,&[(a,1000),(b,1000)])?;
+    Ok(Some(knots(&neutral)?))
 }
 fn valid(req:&Request)->bool{
     let mut keys=BTreeSet::new();
@@ -350,13 +354,46 @@ mod tests{
 }
 
 
-/// EXP-P2: explicit selection of Rhythm Director segments to place on a free
-/// non-magnetic video lane. No overwrite or implicit audio/retime in this stage.
+/// EXP-P2: explicit selection of Rhythm Director segments to place on a
+/// non-magnetic video lane. Policies are explicit and never implicit:
+/// `Reject` places a batch on free space, `Insert` ripples the selected
+/// segments open (shifting the target and named sync tracks),
+/// `Overwrite` clears each segment's interval on the target. Multi-
+/// segment Insert semantics: contiguous runs of segments insert as one
+/// block at the run start; material between runs keeps its content and
+/// shifts by the runs before it, so a segment's final start is its
+/// montage start plus the total duration of earlier runs. Linked audio
+/// is placed only
+/// when the selection names a dialogue track; an audio-bearing asset
+/// without one is rejected rather than silently muted. Transitions are
+/// opt-in and validated against real source handles. Variable speed
+/// still requires a separately verified derivative. The whole batch is
+/// one reversible journal transaction behind the approval digest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementPolicy {
+    #[default]
+    Reject,
+    Insert,
+    Overwrite,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementSelection {
     pub target_track: String,
     pub segments: Vec<usize>,
+    /// Dialogue lane for linked audio. Required when any selected asset
+    /// carries audio; silent assets in a mixed batch place video only.
+    #[serde(default)]
+    pub dialogue_track: Option<String>,
+    #[serde(default)]
+    pub policy: PlacementPolicy,
+    /// Extra video/dialogue lanes shifted with an `Insert` ripple.
+    #[serde(default)]
+    pub sync_tracks: Vec<String>,
+    /// Apply the director's transition at each adjacent segment junction.
+    #[serde(default)]
+    pub transitions: bool,
 }
 #[derive(Serialize)]
 pub struct PlacementPreview {
@@ -367,14 +404,18 @@ pub struct PlacementPreview {
     pub impact: crate::commands::Impact,
 }
 fn placement_action(doc: &crate::migration::Document, assignments: &[Assignment],
-                    selection: &PlacementSelection, prefix: &str, protected_ranges: &[[u64;2]])
+                    selection: &PlacementSelection, prefix: &str, protected_ranges: &[[u64;2]],
+                    transition_specs: &[(u64, Option<douno_linear_render::dissolve::Spec>)])
                     -> Result<crate::commands::Action> {
-    use crate::commands::{self,Action};
+    use crate::commands::{self,Action,Edit};
     use crate::editorial_tools::{self,Policy,Resolved};
     use douno_core::project_v2::Role;
     if !(1..=64).contains(&selection.segments.len())
         || selection.segments.windows(2).any(|w|w[0]>=w[1]) {
         return Err(err("Select 1–64 distinct segments in chronological order"));
+    }
+    if selection.policy!=PlacementPolicy::Insert && !selection.sync_tracks.is_empty() {
+        return Err(err("Sync tracks apply only to Insert placement"));
     }
     let target = doc.sequence.tracks.iter().find(|t|t.id==selection.target_track && t.role==Role::Video)
         .ok_or("Unknown video track")?;
@@ -382,9 +423,35 @@ fn placement_action(doc: &crate::migration::Document, assignments: &[Assignment]
         || crate::organization::primary(doc)?.as_deref()==Some(target.id.as_str()) {
         return Err(err("Placement requires an unlocked non-magnetic video lane"));
     }
+    if let Some(dialogue)=&selection.dialogue_track {
+        let track=doc.sequence.tracks.iter().find(|t|&t.id==dialogue && t.role==Role::Dialogue)
+            .ok_or("Unknown dialogue track")?;
+        if editorial_tools::track_locked(doc,&track.id) {
+            return Err(err("Placement dialogue lane is locked"));
+        }
+    }
+    {
+        let mut seen=BTreeSet::new();
+        for id in &selection.sync_tracks {
+            let track=doc.sequence.tracks.iter().find(|t|&t.id==id
+                && matches!(t.role,Role::Video|Role::Dialogue)).ok_or("Unknown sync track")?;
+            if !seen.insert(id) || id==&selection.target_track
+                || editorial_tools::track_locked(doc,&track.id) {
+                return Err(err("Sync tracks must be distinct, unlocked and not the target"));
+            }
+        }
+    }
     let clock=Clock::new(doc.sequence.profile.fps)?;
     let mut ops=Vec::new();
+    let mut plans:Vec<commands::Splice>=Vec::new();
+    // id, final start, final end, si, so, asset, montage end
+    let mut placed:Vec<(String,u64,u64,u64,u64,String,u64)>=Vec::new();
     let mut previous_end=0u64;
+    // Insert ripple: offset accumulates whole runs of adjacent
+    // segments; a new run starts where a gap separates segments.
+    let mut run_offset=0u64;
+    let mut run_duration=0u64;
+    let mut prev_segment_end:Option<u64>=None;
     for &index in &selection.segments {
         let a=assignments.get(index).ok_or("Unknown montage segment")?;
         let asset_id=a.asset_id.as_ref().ok_or("Unassigned or protected segment")?;
@@ -405,20 +472,120 @@ fn placement_action(doc: &crate::migration::Document, assignments: &[Assignment]
             return Err(err("Variable speed placement requires a separately verified derivative"));
         }
         let asset=doc.sequence.assets.get(asset_id).ok_or("Source not registered")?;
-        if asset.audio || crate::media_ingestion::is_audio(doc,asset_id)? {
-            return Err(err("First placement route accepts silent visuals only"));
+        if crate::media_ingestion::is_audio(doc,asset_id)? {
+            return Err(err("Audio-only media is not a visual shot"));
         }
-        let (start,end)=(i64::try_from(a.start)?,i64::try_from(a.end)?);
-        if target.items.iter().any(|i|i.timeline.start.ticks<end && i.timeline.end_exclusive.ticks>start)
-            || doc.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue)
-                .flat_map(|t|&t.items).any(|i|i.timeline.start.ticks<end && i.timeline.end_exclusive.ticks>start) {
-            return Err(err("Placement would intersect existing target media or dialogue"));
+        if asset.audio && selection.dialogue_track.is_none() {
+            return Err(err("Asset carries audio: name a dialogue track for linked placement"));
         }
-        let action=editorial_tools::placement(doc,format!("{prefix}:{index}"),asset_id.clone(),
-            target.id.clone(),None,vec![],Policy::Reject,Resolved{
-                source_in:si.try_into()?,source_out:so.try_into()?,timeline_in:start,timeline_out:end})?;
-        let Action::Edit{ops: individual}=action else {return Err(err("Expected native placement edit"));};
-        ops.extend(individual);
+        if asset.available_samples.is_none_or(|n|i64::try_from(so).map_or(true,|so|so>n)) {
+            return Err(err("Placement exceeds verified source handles"));
+        }
+        if selection.policy==PlacementPolicy::Insert
+            && prev_segment_end.is_some_and(|e|a.start>e) {
+            run_offset+=run_duration;
+            run_duration=0;
+        }
+        if selection.policy==PlacementPolicy::Insert {
+            run_duration+=a.end-a.start;
+        }
+        let final_start=if selection.policy==PlacementPolicy::Insert {
+            a.start+run_offset
+        } else { a.start };
+        let final_end=final_start+(a.end-a.start);
+        let (start,end)=(i64::try_from(final_start)?,i64::try_from(final_end)?);
+        let overlaps=|t:&douno_core::project_v2::Track|
+            t.items.iter().any(|i|i.timeline.start.ticks<end && i.timeline.end_exclusive.ticks>start);
+        if selection.policy==PlacementPolicy::Reject && overlaps(target) {
+            return Err(err("Placement would intersect existing target media"));
+        }
+        // Existing dialogue is protected in final coordinates: only the
+        // named dialogue lane may receive linked audio, and only where
+        // it is free. Dialogue on a sync track ripples with the insert
+        // (the splice itself rejects independent audio crossing an
+        // insertion point or linked audio whose video is not synced);
+        // dialogue anywhere else must not intersect the final interval.
+        for t in doc.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue) {
+            let rippled=selection.policy==PlacementPolicy::Insert
+                && selection.sync_tracks.iter().any(|id|id==&t.id);
+            if rippled {
+                continue;
+            }
+            if Some(&t.id)==selection.dialogue_track.as_ref() {
+                if asset.audio && overlaps(t) {
+                    return Err(err("Linked audio would intersect existing dialogue"));
+                }
+            } else if overlaps(t) {
+                return Err(err("Placement would intersect existing dialogue"));
+            }
+        }
+        let policy=match selection.policy{
+            PlacementPolicy::Reject=>Policy::Reject,
+            PlacementPolicy::Insert=>Policy::Insert,
+            PlacementPolicy::Overwrite=>Policy::Overwrite,
+        };
+        let dialogue=asset.audio.then(||selection.dialogue_track.clone()).flatten();
+        let id=format!("{prefix}:{index}");
+        if selection.policy!=PlacementPolicy::Reject && selection.segments.len()>1 {
+            // One SpliceBatch transaction: plans in final coordinates,
+            // applied in order so each run opens its own gap.
+            plans.push(commands::Splice{
+                id:id.clone(),asset:asset_id.clone(),track:target.id.clone(),
+                dialogue,at:start,frames:end-start,
+                source_start:si.try_into()?,
+                sync:(selection.policy==PlacementPolicy::Insert)
+                    .then(||selection.sync_tracks.clone())});
+        } else {
+            let action=editorial_tools::placement(doc,id.clone(),asset_id.clone(),
+                target.id.clone(),dialogue,selection.sync_tracks.clone(),policy,Resolved{
+                    source_in:si.try_into()?,source_out:so.try_into()?,timeline_in:start,timeline_out:end})?;
+            let Action::Edit{ops: individual}=action else {return Err(err("Expected native placement edit"));};
+            ops.extend(individual);
+        }
+        placed.push((id,final_start,final_end,si,so,asset_id.clone(),a.end));
+        prev_segment_end=Some(a.end);
+    }
+    if !plans.is_empty() {
+        ops.push(Edit::SpliceBatch{plans});
+    }
+    if selection.transitions {
+        let mut junctions=0usize;
+        for pair in placed.windows(2) {
+            let (left,right)=(&pair[0],&pair[1]);
+            if left.2!=right.1 { continue; }
+            junctions+=1;
+            let cut=left.2;
+            let montage_cut=left.6;
+            // Director suggestion for this cut; a junction the director
+            // did not propose gets the default dissolve, a proposed hard
+            // cut stays a hard cut.
+            let spec=match transition_specs.iter().find(|(f,_)|*f==montage_cut) {
+                Some((_,spec))=>*spec,
+                None=>Some(douno_linear_render::dissolve::Spec::default()),
+            };
+            let Some(spec)=spec else { continue };
+            if !spec.valid() || !crate::transitions::exportable(spec) {
+                return Err(err("Invalid transition specification"));
+            }
+            let (tail,head)=spec.handles();
+            if head>left.2-left.1 || tail>right.2-right.1 {
+                return Err(err("Transition exceeds placed segment duration"));
+            }
+            // Real handles: outgoing post-roll and incoming pre-roll in
+            // exact 48 kHz samples, checked before anything is published.
+            let post=clock.span(cut,cut+tail)?;
+            let pre=clock.span(cut-head,cut)?;
+            let available=|asset:&str|doc.sequence.assets.get(asset)
+                .and_then(|a|a.available_samples).unwrap_or(0);
+            if i64::try_from(left.4+post).map_or(true,|n|n>available(&left.5))
+                || right.3<pre {
+                return Err(err("Insufficient source handles for transition"));
+            }
+            ops.push(Edit::SetTransition{a:left.0.clone(),b:right.0.clone(),spec:Some(spec)});
+        }
+        if junctions==0 {
+            return Err(err("Transitions require an adjacent segment pair"));
+        }
     }
     // All selected placements must pass native validation together.
     commands::apply(doc,&ops)?;
@@ -451,7 +618,12 @@ pub fn placement_preview(j:&Path, cache:&Path, start:u64, end:u64,
     }
     let identity=crate::key(&(d.rhythm.revision,&d.rhythm.document_sha256,&d.mix_sha256,
                              &d.request_sha256,selection))?;
-    let action=placement_action(&v.document,&d.montage,selection,&format!("rhythm-{}",&identity[..20]),&req.protected)?;
+    let specs:Vec<(u64,Option<douno_linear_render::dissolve::Spec>)>=d.rhythm.analysis.cuts.iter()
+        .map(|c|{
+            let preferred=d.preferred_styles.iter().find(|(f,_)|*f==c.frame).map(|(_,s)|*s);
+            (c.frame,if preferred==Some(Style::Cut){None}else{c.transition})
+        }).collect();
+    let action=placement_action(&v.document,&d.montage,selection,&format!("rhythm-{}",&identity[..20]),&req.protected,&specs)?;
     verify_selected_media(&v.document,&d.montage,selection,r)?;
     let request=crate::commands::Request{expected_revision:v.status.revision,
         request_id:format!("rhythm-place:{identity}"),change:action};
@@ -475,33 +647,42 @@ pub fn placement_commit(j:&Path,cache:&Path,start:u64,end:u64,mix:&crate::sequen
 mod placement_tests {
     use super::*;
     use crate::{commands::{self,Action,Edit},media_ingestion::{self,Kind,Record}};
-    fn fixture()->(crate::migration::Document,String) {
+    fn fixture_audio(has_audio:bool)->(crate::migration::Document,String) {
         let (mut doc,_)=crate::migration::new_sequence("16:9").unwrap();
         let id="a".repeat(64);
         let path=std::env::temp_dir().join("edit-placement-test.mov").to_string_lossy().into_owned();
         media_ingestion::register(&mut doc,&Record{assumed_709:false,kind:Kind::Video,
             source_path:path.clone(),source_sha256:id.clone(),media_path:path,
-            media_sha256:id.clone(),frames:90,has_audio:false}).unwrap();
+            media_sha256:id.clone(),frames:90,has_audio}).unwrap();
         let d=commands::apply(&doc,&[Edit::InsertMedia{id:"base".into(),asset:id.clone(),
-            video_track:"V1".into(),dialogue_track:None,start_frame:0,frames:30,source_start:0}]).unwrap();
+            video_track:"V1".into(),dialogue_track:has_audio.then(||"A1".into()),
+            start_frame:0,frames:30,source_start:0}]).unwrap();
         (d,id)
     }
-    fn assignment(id:&str,start:u64,end:u64)->Assignment {
+    fn fixture()->(crate::migration::Document,String) { fixture_audio(false) }
+    fn assignment_at(id:&str,start:u64,end:u64,si:u64)->Assignment {
         let duration=(end-start)*1600;
         Assignment{start,end,shot_index:Some(0),asset_id:Some(id.into()),
-            source_start_sample:Some(1600),source_end_sample:Some(1600+duration),
+            source_start_sample:Some(si),source_end_sample:Some(si+duration),
             speed:vec![SpeedKnot{frame:start,rate_permille:1000,source_offset_sample:0},
                        SpeedKnot{frame:end,rate_permille:1000,source_offset_sample:duration}]}
     }
+    fn assignment(id:&str,start:u64,end:u64)->Assignment { assignment_at(id,start,end,1600) }
     fn selected(track:&str,segments:Vec<usize>)->PlacementSelection {
-        PlacementSelection{target_track:track.into(),segments}
+        PlacementSelection{target_track:track.into(),segments,dialogue_track:None,
+            policy:PlacementPolicy::Reject,sync_tracks:vec![],transitions:false}
+    }
+    fn place(doc:&crate::migration::Document,a:&[Assignment],sel:&PlacementSelection)
+        ->Result<Vec<Edit>> {
+        let Action::Edit{ops}=placement_action(doc,a,sel,"test",&[],&[])? else {
+            return Err(err("expected edit"));};
+        Ok(ops)
     }
     #[test]
     fn batch_uses_native_validator_and_leaves_original_unchanged() {
         let (doc,id)=fixture();
         let a=[assignment(&id,0,10),assignment(&id,10,20)];
-        let Action::Edit{ops}=placement_action(&doc,&a,&selected("V2",vec![0,1]),"test",&[]).unwrap()
-            else {panic!("expected edit");};
+        let ops=place(&doc,&a,&selected("V2",vec![0,1])).unwrap();
         assert_eq!(ops.len(),2);
         let after=commands::apply(&doc,&ops).unwrap();
         assert!(doc.sequence.tracks[1].items.is_empty());
@@ -512,14 +693,426 @@ mod placement_tests {
     fn rejects_protected_collision_retime_and_bad_handles() {
         let (doc,id)=fixture();
         let mut a=vec![assignment(&id,0,10)];
-        assert!(placement_action(&doc,&a,&selected("V1",vec![0]),"t",&[]).is_err());
-        assert!(placement_action(&doc,&a,&selected("V2",vec![0]),"t",&[[5,6]]).is_err());
-        assert!(placement_action(&doc,&a,&selected("V2",vec![0,0]),"t",&[]).is_err());
+        assert!(place(&doc,&a,&selected("V1",vec![0])).is_err());
+        assert!(placement_action(&doc,&a,&selected("V2",vec![0]),"t",&[[5,6]],&[]).is_err());
+        assert!(place(&doc,&a,&selected("V2",vec![0,0])).is_err());
         a[0].speed[0].rate_permille=1250;
-        assert!(placement_action(&doc,&a,&selected("V2",vec![0]),"t",&[]).is_err());
+        assert!(place(&doc,&a,&selected("V2",vec![0])).is_err());
         a[0]=assignment(&id,0,10);
         a[0].source_start_sample=Some(144000);
         a[0].source_end_sample=Some(160000);
-        assert!(placement_action(&doc,&a,&selected("V2",vec![0]),"t",&[]).is_err());
+        assert!(place(&doc,&a,&selected("V2",vec![0])).is_err());
+    }
+    #[test]
+    fn linked_audio_requires_named_dialogue_lane() {
+        // Base clip carries linked dialogue on A1 over [0,30).
+        let (doc,id)=fixture_audio(true);
+        let a=[assignment(&id,0,10)];
+        // No dialogue lane named: never silently mute the asset.
+        assert!(place(&doc,&a,&selected("V2",vec![0])).is_err());
+        // Named lane occupied by existing dialogue: collision.
+        let mut sel=selected("V2",vec![0]); sel.dialogue_track=Some("A1".into());
+        assert!(place(&doc,&a,&sel).is_err());
+        // Free lane A2, but existing dialogue on A1 is still protected.
+        sel.dialogue_track=Some("A2".into());
+        assert!(place(&doc,&a,&sel).is_err());
+        // Beyond the base dialogue the same placement links cleanly:
+        // extend the sequence first with a silent-range base extension.
+        let doc=commands::apply(&doc,&[Edit::InsertMedia{id:"tail".into(),asset:id.clone(),
+            video_track:"V1".into(),dialogue_track:None,start_frame:30,frames:30,
+            source_start:48000}]).unwrap();
+        let a=[assignment_at(&id,30,40,48000)];
+        let ops=place(&doc,&a,&sel).unwrap();
+        let after=commands::apply(&doc,&ops).unwrap();
+        let v2=&after.sequence.tracks.iter().find(|t|t.id=="V2").unwrap().items;
+        let a2=&after.sequence.tracks.iter().find(|t|t.id=="A2").unwrap().items;
+        assert_eq!(v2.len(),1); assert_eq!(a2.len(),1);
+        assert_eq!(a2[0].id,format!("a:{}",v2[0].id));
+        assert_eq!(v2[0].linked_group,a2[0].linked_group);
+        assert!(v2[0].linked_group.is_some());
+        assert_eq!(v2[0].timeline,a2[0].timeline);
+        assert_eq!(v2[0].source_range,a2[0].source_range);
+    }
+    #[test]
+    fn transitions_validate_real_handles() {
+        let (doc,id)=fixture();
+        // Default dissolve: 10 frames centered, 5 head + 5 tail handles.
+        let mut sel=selected("V2",vec![0,1]); sel.transitions=true;
+        // Incoming pre-roll is only 1600 samples < 8000 needed.
+        let a=[assignment(&id,0,10),assignment(&id,10,20)];
+        assert!(place(&doc,&a,&sel).is_err());
+        // With real handles on both sides the junction is placed.
+        let a=[assignment_at(&id,0,10,16000),assignment_at(&id,10,20,48000)];
+        let ops=place(&doc,&a,&sel).unwrap();
+        assert_eq!(ops.len(),3);
+        let after=commands::apply(&doc,&ops).unwrap();
+        let cuts=crate::transitions::cuts(&after).unwrap();
+        assert_eq!(cuts.len(),1);
+        let (b,spec)=cuts.values().next().unwrap();
+        assert_eq!(b,"test:1"); assert_eq!(spec.duration,10);
+        // Non-adjacent segments have no junction to transition.
+        let a=[assignment_at(&id,0,10,16000),assignment_at(&id,20,30,48000)];
+        assert!(place(&doc,&a,&sel).is_err());
+        // A director hard cut at the junction stays a hard cut.
+        let a=[assignment_at(&id,0,10,16000),assignment_at(&id,10,20,48000)];
+        let Action::Edit{ops}=placement_action(&doc,&a,&sel,"test",&[],&[(10,None)]).unwrap()
+            else {panic!("expected edit");};
+        assert_eq!(ops.len(),2);
+    }
+    #[test]
+    fn insert_ripples_and_overwrite_clears_one_segment() {
+        let (doc,id)=fixture();
+        // Occupy V2 [10,20) so ripple/overwrite have something to move.
+        let doc=commands::apply(&doc,&[Edit::InsertMedia{id:"old".into(),asset:id.clone(),
+            video_track:"V2".into(),dialogue_track:None,start_frame:10,frames:10,
+            source_start:0}]).unwrap();
+        let a=[assignment(&id,0,10)];
+        let mut sel=selected("V2",vec![0]);
+        sel.policy=PlacementPolicy::Insert; sel.sync_tracks=vec!["V1".into()];
+        let ops=place(&doc,&a,&sel).unwrap();
+        let after=commands::apply(&doc,&ops).unwrap();
+        let span=|doc:&crate::migration::Document,track:&str,id:&str|{
+            let i=doc.sequence.tracks.iter().find(|t|t.id==track).unwrap()
+                .items.iter().find(|i|i.id==id).unwrap();
+            (i.timeline.start.ticks,i.timeline.end_exclusive.ticks)};
+        assert_eq!(span(&after,"V2","test:0"),(0,10));
+        assert_eq!(span(&after,"V2","old"),(20,30));
+        assert_eq!(span(&after,"V1","base"),(10,40));
+        // Overwrite clears only the target interval, splitting neighbours.
+        let a=[assignment(&id,5,15)];
+        sel.policy=PlacementPolicy::Overwrite; sel.sync_tracks=vec![];
+        let ops=place(&doc,&a,&sel).unwrap();
+        let after=commands::apply(&doc,&ops).unwrap();
+        let v2:Vec<_>=after.sequence.tracks.iter().find(|t|t.id=="V2").unwrap()
+            .items.iter().map(|i|(i.timeline.start.ticks,i.timeline.end_exclusive.ticks)).collect();
+        assert_eq!(v2,vec![(5,15),(15,20)]);
+        assert_eq!(span(&after,"V1","base"),(0,30));
+    }
+    #[test]
+    fn selection_json_backward_compatible() {
+        let old:PlacementSelection=serde_json::from_str(
+            r#"{"target_track":"V2","segments":[0,2]}"#).unwrap();
+        assert_eq!(old.policy,PlacementPolicy::Reject);
+        assert!(old.dialogue_track.is_none()&&!old.transitions);
+        let new:PlacementSelection=serde_json::from_str(
+            r#"{"target_track":"V2","segments":[0],"dialogue_track":"A2","policy":"insert","sync_tracks":["V1"],"transitions":true}"#).unwrap();
+        assert_eq!(new.policy,PlacementPolicy::Insert);
+    }
+
+    fn span_of(doc:&crate::migration::Document,track:&str,id:&str)->(i64,i64){
+        let i=doc.sequence.tracks.iter().find(|t|t.id==track).unwrap()
+            .items.iter().find(|i|i.id==id).unwrap();
+        (i.timeline.start.ticks,i.timeline.end_exclusive.ticks)
+    }
+    fn spans_of(doc:&crate::migration::Document,track:&str)->Vec<(String,i64,i64)>{
+        let mut v:Vec<_>=doc.sequence.tracks.iter().find(|t|t.id==track).unwrap()
+            .items.iter().map(|i|(i.id.clone(),i.timeline.start.ticks,i.timeline.end_exclusive.ticks)).collect();
+        v.sort_by_key(|(_,start,_)|*start);
+        v
+    }
+    #[test]
+    fn multi_insert_adjacent_run_and_gap_run() {
+        let (doc,id)=fixture();
+        let doc=commands::apply(&doc,&[Edit::InsertMedia{id:"old".into(),asset:id.clone(),
+            video_track:"V2".into(),dialogue_track:None,start_frame:10,frames:10,
+            source_start:0}]).unwrap();
+        // Adjacent run [0,10)+[10,20) inserts as one block at 0,
+        // displacing old and the sync track by the whole run (20).
+        let a=[assignment(&id,0,10),assignment(&id,10,20)];
+        let mut sel=selected("V2",vec![0,1]);
+        sel.policy=PlacementPolicy::Insert; sel.sync_tracks=vec!["V1".into()];
+        let ops=place(&doc,&a,&sel).unwrap();
+        assert_eq!(ops.len(),1);
+        assert!(matches!(&ops[0],Edit::SpliceBatch{plans} if plans.len()==2));
+        let after=commands::apply(&doc,&ops).unwrap();
+        assert_eq!(span_of(&after,"V2","test:0"),(0,10));
+        assert_eq!(span_of(&after,"V2","test:1"),(10,20));
+        assert_eq!(span_of(&after,"V2","old"),(30,40));
+        assert_eq!(span_of(&after,"V1","base"),(20,50));
+        assert_eq!(after.sequence.frames,50);
+        // Original document untouched (apply works on a copy; the
+        // journal undo of this one transaction restores it exactly).
+        assert_eq!(span_of(&doc,"V2","old"),(10,20));
+        // Deterministic ops: the approval digest input is stable, and a
+        // different selection produces different ops.
+        assert_eq!(place(&doc,&a,&sel).unwrap(),ops);
+        let mut other=sel.clone(); other.segments=vec![0];
+        assert_ne!(place(&doc,&a,&other).unwrap(),ops);
+        // The batch survives journal serialization round-trip.
+        let json=serde_json::to_string(&ops).unwrap();
+        let back:Vec<Edit>=serde_json::from_str(&json).unwrap();
+        assert_eq!(back,ops);
+        // Non-adjacent segments: material in the gap keeps its place
+        // between them, shifted only by the first run.
+        let a=[assignment(&id,0,10),assignment(&id,20,30)];
+        let ops=place(&doc,&a,&sel).unwrap();
+        let after=commands::apply(&doc,&ops).unwrap();
+        assert_eq!(span_of(&after,"V2","test:0"),(0,10));
+        assert_eq!(span_of(&after,"V2","old"),(20,30));
+        assert_eq!(span_of(&after,"V2","test:1"),(30,40));
+        // Sync base [0,30) shifts by run 1, then splits at the second
+        // insertion point: [10,30) + [40,50).
+        let base:Vec<_>=spans_of(&after,"V1").into_iter()
+            .map(|(_,s,e)|(s,e)).collect();
+        assert_eq!(base,vec![(10,30),(40,50)]);
+        // Three segments, two runs: [0,10)+[10,20) and [25,30).
+        let a=[assignment(&id,0,10),assignment(&id,10,20),assignment(&id,25,30)];
+        let mut sel3=sel.clone(); sel3.segments=vec![0,1,2];
+        let ops=place(&doc,&a,&sel3).unwrap();
+        let after=commands::apply(&doc,&ops).unwrap();
+        assert_eq!(span_of(&after,"V2","test:0"),(0,10));
+        assert_eq!(span_of(&after,"V2","test:1"),(10,20));
+        // Third segment final start = 25 + first run duration 20.
+        assert_eq!(span_of(&after,"V2","test:2"),(45,50));
+        assert_eq!(span_of(&after,"V2","old"),(30,40));
+    }
+    #[test]
+    fn multi_overwrite_clears_each_interval() {
+        let (doc,id)=fixture();
+        let doc=commands::apply(&doc,&[Edit::InsertMedia{id:"old".into(),asset:id.clone(),
+            video_track:"V2".into(),dialogue_track:None,start_frame:10,frames:10,
+            source_start:0}]).unwrap();
+        let a=[assignment(&id,5,15),assignment(&id,15,25)];
+        let mut sel=selected("V2",vec![0,1]);
+        sel.policy=PlacementPolicy::Overwrite;
+        let ops=place(&doc,&a,&sel).unwrap();
+        assert!(matches!(&ops[0],Edit::SpliceBatch{plans} if plans.len()==2
+            && plans.iter().all(|p|p.sync.is_none())));
+        let after=commands::apply(&doc,&ops).unwrap();
+        assert_eq!(spans_of(&after,"V2"),
+            vec![("test:0".to_string(),5,15),("test:1".to_string(),15,25)]);
+        assert_eq!(span_of(&after,"V1","base"),(0,30));
+        assert_eq!(after.sequence.frames,30);
+        // Sync tracks with overwrite are still rejected.
+        sel.sync_tracks=vec!["V1".into()];
+        assert!(place(&doc,&a,&sel).is_err());
+    }
+    #[test]
+    fn multi_insert_linked_dialogue_and_protection() {
+        // Base carries linked dialogue on A1 over [0,30); tail extends
+        // the sequence to 60 without dialogue.
+        let (doc,id)=fixture_audio(true);
+        let doc=commands::apply(&doc,&[Edit::InsertMedia{id:"tail".into(),asset:id.clone(),
+            video_track:"V1".into(),dialogue_track:None,start_frame:30,frames:30,
+            source_start:48000}]).unwrap();
+        let a=[assignment_at(&id,30,40,48000),assignment_at(&id,40,50,64000)];
+        let mut sel=selected("V2",vec![0,1]);
+        sel.policy=PlacementPolicy::Insert;
+        sel.dialogue_track=Some("A2".into());
+        sel.sync_tracks=vec!["V1".into()];
+        let ops=place(&doc,&a,&sel).unwrap();
+        let after=commands::apply(&doc,&ops).unwrap();
+        assert_eq!(span_of(&after,"V2","test:0"),(30,40));
+        assert_eq!(span_of(&after,"V2","test:1"),(40,50));
+        // Linked audio follows each segment on A2, same groups.
+        for seg in ["test:0","test:1"] {
+            let v=after.sequence.tracks.iter().find(|t|t.id=="V2").unwrap()
+                .items.iter().find(|i|i.id==seg).unwrap();
+            let audio_id=format!("a:{seg}");
+            let au=after.sequence.tracks.iter().find(|t|t.id=="A2").unwrap()
+                .items.iter().find(|i|i.id==audio_id).unwrap();
+            assert_eq!(v.timeline,au.timeline);
+            assert_eq!(v.linked_group,au.linked_group);
+            assert!(v.linked_group.is_some());
+        }
+        // Existing dialogue on A1 is not synced and not intersected.
+        assert_eq!(spans_of(&after,"A1").len(),1);
+        assert_eq!(span_of(&after,"A1","a:base"),(0,30));
+        // Segments whose final interval intersects protected dialogue
+        // on a non-sync track are rejected before anything publishes.
+        let a=[assignment_at(&id,20,30,48000),assignment_at(&id,30,40,64000)];
+        assert!(place(&doc,&a,&sel).is_err());
+        // Without a dialogue lane, audio-bearing segments still refuse.
+        let mut sel2=sel.clone(); sel2.dialogue_track=None;
+        let a=[assignment_at(&id,30,40,48000),assignment_at(&id,40,50,64000)];
+        assert!(place(&doc,&a,&sel2).is_err());
+    }
+    #[test]
+    fn multi_insert_transitions_and_handles() {
+        let (doc,id)=fixture();
+        let mut sel=selected("V2",vec![0,1]);
+        sel.policy=PlacementPolicy::Insert;
+        sel.sync_tracks=vec!["V1".into()];
+        sel.transitions=true;
+        // Insufficient incoming pre-roll rejects the whole batch.
+        let a=[assignment(&id,0,10),assignment(&id,10,20)];
+        assert!(place(&doc,&a,&sel).is_err());
+        // With real handles: one batch op plus the transition, segments
+        // adjacent in final coordinates, cut registered between them.
+        let a=[assignment_at(&id,0,10,16000),assignment_at(&id,10,20,48000)];
+        let ops=place(&doc,&a,&sel).unwrap();
+        assert_eq!(ops.len(),2);
+        assert!(matches!(&ops[0],Edit::SpliceBatch{..}));
+        assert!(matches!(&ops[1],Edit::SetTransition{..}));
+        let after=commands::apply(&doc,&ops).unwrap();
+        assert_eq!(span_of(&after,"V2","test:0"),(0,10));
+        assert_eq!(span_of(&after,"V2","test:1"),(10,20));
+        let cuts=crate::transitions::cuts(&after).unwrap();
+        assert_eq!(cuts.len(),1);
+        // A director hard cut at the montage junction stays hard.
+        let Action::Edit{ops}=placement_action(&doc,&a,&sel,"test",&[],&[(10,None)]).unwrap()
+            else {panic!("expected edit");};
+        assert_eq!(ops.len(),1);
+    }
+    #[test]
+    fn splice_batch_validation() {
+        let (doc,id)=fixture();
+        let plan=|id:&str,at:i64,sync:Option<Vec<String>>|commands::Splice{
+            id:id.into(),asset:id_asset(&doc),track:"V2".into(),dialogue:None,
+            at,frames:10,source_start:0,sync};
+        fn id_asset(doc:&crate::migration::Document)->String{
+            doc.sequence.assets.keys().next().unwrap().clone()
+        }
+        let _=id;
+        // Mixed sync policies, non-increasing positions, duplicate ids
+        // and empty batches are rejected as a whole.
+        assert!(commands::apply(&doc,&[Edit::SpliceBatch{plans:vec![
+            plan("x",0,Some(vec![])),plan("y",10,None)]}]).is_err());
+        assert!(commands::apply(&doc,&[Edit::SpliceBatch{plans:vec![
+            plan("x",10,Some(vec![])),plan("y",10,Some(vec![]))]}]).is_err());
+        assert!(commands::apply(&doc,&[Edit::SpliceBatch{plans:vec![
+            plan("x",0,Some(vec![])),plan("x",10,Some(vec![]))]}]).is_err());
+        assert!(commands::apply(&doc,&[Edit::SpliceBatch{plans:vec![]}]).is_err());
+        // A batch followed by anything but SetTransition is not a
+        // transaction.
+        assert!(commands::apply(&doc,&[
+            Edit::SpliceBatch{plans:vec![plan("x",0,Some(vec![]))]},
+            Edit::RemoveMedia{id:"base".into()}]).is_err());
+    }
+
+    #[test]
+    fn multi_insert_journal_commit_undo_redo_exact() {
+        // One SpliceBatch request through the journal: preview impact,
+        // commit, undo restores the exact prior document, redo the
+        // exact posterior. A stale expected revision publishes nothing
+        // (the same guard the approval digest recomputation relies on).
+        let r=Runner::default();
+        let stage=crate::Temp::new(&std::env::temp_dir()).unwrap();
+        let source=stage.0.join("source.mov");
+        r.ff(crate::ss(&["-f","lavfi","-i","testsrc2=size=320x180:rate=30:duration=4",
+            "-vf","setsar=1,format=yuv420p",
+            "-c:v","libx264","-preset","ultrafast","-crf","18",
+            "-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709",
+            "-color_range","tv","-x264-params","colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            "-video_track_timescale","48000","-use_editlist","0","-an",
+            &crate::strpath(&source).unwrap()]),None,false).unwrap();
+        let journal=stage.0.join("journal");
+        commands::create(&journal,"16:9").unwrap();
+        let imported=media_ingestion::ingest(&journal,&source,Kind::Video,0,0,
+            "multi:ingest".into(),&r).unwrap();
+        let asset=imported["asset"].as_str().unwrap().to_string();
+        let mut revision=commands::view(&journal).unwrap().status.revision;
+        let mut commit=|change:Action,id:&str|{
+            let receipt=commands::commit(&journal,commands::Request{
+                expected_revision:revision,request_id:id.into(),change}).unwrap();
+            revision=receipt.revision;
+            receipt
+        };
+        commit(Action::Edit{ops:vec![Edit::InsertMedia{id:"base".into(),asset:asset.clone(),
+            video_track:"V1".into(),dialogue_track:None,start_frame:0,frames:30,
+            source_start:0}]},"multi:base");
+        commit(Action::Edit{ops:vec![Edit::InsertMedia{id:"old".into(),asset:asset.clone(),
+            video_track:"V2".into(),dialogue_track:None,start_frame:10,frames:10,
+            source_start:0}]},"multi:old");
+        let before=commands::view(&journal).unwrap();
+        assert_eq!(before.status.revision,revision);
+        let a=[assignment(&asset,0,10),assignment(&asset,10,20)];
+        let mut sel=selected("V2",vec![0,1]);
+        sel.policy=PlacementPolicy::Insert;
+        sel.sync_tracks=vec!["V1".into()];
+        let ops=place(&before.document,&a,&sel).unwrap();
+        let request=commands::Request{expected_revision:revision,
+            request_id:"multi:ripple".into(),change:Action::Edit{ops}};
+        let impact=commands::preview_impact(&journal,&request).unwrap();
+        assert_eq!((impact.before_frames,impact.after_frames),(30,50));
+        // Stale revision: nothing publishes.
+        let stale=commands::Request{expected_revision:revision+9,
+            request_id:"multi:stale".into(),change:request.change.clone()};
+        assert!(commands::commit(&journal,stale).is_err());
+        assert_eq!(commands::view(&journal).unwrap().status.revision,revision);
+        let receipt=commands::commit(&journal,request).unwrap();
+        assert_eq!(receipt.revision,revision+1);
+        let after=commands::view(&journal).unwrap();
+        assert_eq!(span_of(&after.document,"V2","old"),(30,40));
+        assert_eq!(span_of(&after.document,"V1","base"),(20,50));
+        commands::commit(&journal,commands::Request{
+            expected_revision:receipt.revision,request_id:"multi:undo".into(),
+            change:Action::Undo}).unwrap();
+        let undone=commands::view(&journal).unwrap();
+        assert_eq!(undone.document,before.document);
+        commands::commit(&journal,commands::Request{
+            expected_revision:undone.status.revision,request_id:"multi:redo".into(),
+            change:Action::Redo}).unwrap();
+        let redone=commands::view(&journal).unwrap();
+        assert_eq!(redone.document,after.document);
+        assert_eq!(crate::hash(&source).unwrap(),asset);
+    }
+    /// Real-media fixture: generated source with audio, verified ingest,
+    /// director preview behind an approval digest, linked-audio commit,
+    /// wrong-digest rejection, and undo/redo of the whole placement.
+    #[test]
+    fn real_media_preview_commit_undo() {
+        let r=Runner::default();
+        let stage=crate::Temp::new(&std::env::temp_dir()).unwrap();
+        let source=stage.0.join("source.mov");
+        r.ff(crate::ss(&["-f","lavfi","-i","testsrc2=size=320x180:rate=30:duration=4",
+            "-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=4",
+            "-map","0:v","-map","1:a","-vf","setsar=1,format=yuv420p",
+            "-c:v","libx264","-preset","ultrafast","-crf","18",
+            "-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709",
+            "-color_range","tv","-x264-params","colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            "-video_track_timescale","48000","-use_editlist","0",
+            "-c:a","pcm_s16le","-ar","48000","-ac","2",
+            &crate::strpath(&source).unwrap()]),None,false).unwrap();
+        let journal=stage.0.join("journal");
+        commands::create(&journal,"16:9").unwrap();
+        let imported=media_ingestion::ingest(&journal,&source,Kind::Video,0,0,
+            "ingest:fixture".into(),&r).unwrap();
+        let asset=imported["asset"].as_str().unwrap().to_string();
+        let frames=imported["media"]["frames"].as_u64().unwrap();
+        assert!(frames>=90, "fixture frames {frames}");
+        assert_eq!(imported["media"]["has_audio"],true);
+        commands::commit(&journal,commands::Request{expected_revision:1,
+            request_id:"fixture:base".into(),change:Action::Edit{ops:vec![
+                Edit::InsertMedia{id:"base".into(),asset:asset.clone(),
+                    video_track:"V1".into(),dialogue_track:None,
+                    start_frame:0,frames:60,source_start:0}]}}).unwrap();
+        let req=Request{protected:vec![],desired_tags:vec![],feedback:vec![],
+            shots:vec![Shot{asset_id:asset.clone(),source_start_sample:0,
+                source_end_sample:frames*1600,motion:0.5,energy:0.5,tags:vec![],
+                allow_visual_retime:false}]};
+        let mut sel=selected("V2",vec![0]);
+        sel.dialogue_track=Some("A2".into());
+        let cache=stage.0.join("mix-cache.raw");
+        let mix=crate::sequence_audio::Mix::default();
+        let preview=placement_preview(&journal,&cache,0,60,&mix,&req,&sel,&r).unwrap();
+        assert_eq!(preview.approval_sha256.len(),64);
+        let revision=commands::view(&journal).unwrap().status.revision;
+        // A wrong digest publishes nothing.
+        assert!(placement_commit(&journal,&cache,0,60,&mix,&req,&sel,
+            &"0".repeat(64),&r).is_err());
+        assert_eq!(commands::view(&journal).unwrap().status.revision,revision);
+        let receipt=placement_commit(&journal,&cache,0,60,&mix,&req,&sel,
+            &preview.approval_sha256,&r).unwrap();
+        assert_eq!(receipt.revision,revision+1);
+        let view=commands::view(&journal).unwrap();
+        let items=|track:&str|view.document.sequence.tracks.iter()
+            .find(|t|t.id==track).unwrap().items.len();
+        assert_eq!(items("V2"),1);
+        assert_eq!(items("A2"),1);
+        // One undo reverses video and linked audio together; redo restores.
+        commands::commit(&journal,commands::Request{expected_revision:receipt.revision,
+            request_id:"fixture:undo".into(),change:Action::Undo}).unwrap();
+        let view=commands::view(&journal).unwrap();
+        assert!(view.document.sequence.tracks.iter()
+            .filter(|t|t.id=="V2"||t.id=="A2").all(|t|t.items.is_empty()));
+        commands::commit(&journal,commands::Request{
+            expected_revision:view.status.revision,
+            request_id:"fixture:redo".into(),change:Action::Redo}).unwrap();
+        let view=commands::view(&journal).unwrap();
+        assert_eq!(view.document.sequence.tracks.iter()
+            .find(|t|t.id=="V2").unwrap().items.len(),1);
+        // Original media untouched by the whole cycle.
+        assert_eq!(crate::hash(&source).unwrap(),asset);
     }
 }

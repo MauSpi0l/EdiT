@@ -5,24 +5,39 @@ use std::sync::OnceLock;
 pub const FLAG: &str = "EDIT_UI_RESTYLE";
 const LEGACY_ACCENT: Color32 = Color32::from_rgb(166, 160, 244);
 
-/// Shared semantic palette. Data colors are reserved for later timeline work.
+/// Paleta semántica única de la casa: grafito (superficies) + iris
+/// (acento, el mismo 166,160,244 histórico del editor y de la plantilla
+/// motion «Iris») bajo la marca douno · BY MAUCHRYS. Las superficies
+/// nuevas consumen estos tokens; nada de colores sueltos por panel.
 #[allow(dead_code)]
 pub mod tokens {
     use eframe::egui::Color32;
-    pub const CANVAS: Color32 = Color32::from_rgb(9, 11, 15);
-    pub const APP: Color32 = Color32::from_rgb(13, 15, 20);
-    pub const PANEL: Color32 = Color32::from_rgb(20, 23, 29);
-    pub const FIELD: Color32 = Color32::from_rgb(26, 30, 38);
-    pub const HOVER: Color32 = Color32::from_rgb(32, 37, 48);
-    pub const BORDER: Color32 = Color32::from_rgb(38, 43, 52);
+    pub const MARCA: &str = "douno · BY MAUCHRYS";
+    // Grafito: escala de superficies de más profunda a más cercana.
+    pub const GRAFITO_0: Color32 = Color32::from_rgb(9, 11, 15);
+    pub const GRAFITO_1: Color32 = Color32::from_rgb(13, 15, 20);
+    pub const GRAFITO_2: Color32 = Color32::from_rgb(20, 23, 29);
+    pub const GRAFITO_3: Color32 = Color32::from_rgb(26, 30, 38);
+    pub const GRAFITO_4: Color32 = Color32::from_rgb(32, 37, 48);
+    pub const GRAFITO_BORDE: Color32 = Color32::from_rgb(38, 43, 52);
+    // Iris: acento único (selección, foco, curvas, gráficos).
+    pub const IRIS: Color32 = Color32::from_rgb(166, 160, 244);
+    pub const IRIS_SUPERFICIE: Color32 = Color32::from_rgb(44, 42, 72);
+    pub const IRIS_BORDE: Color32 = Color32::from_rgb(110, 104, 180);
+    pub const CANVAS: Color32 = GRAFITO_0;
+    pub const APP: Color32 = GRAFITO_1;
+    pub const PANEL: Color32 = GRAFITO_2;
+    pub const FIELD: Color32 = GRAFITO_3;
+    pub const HOVER: Color32 = GRAFITO_4;
+    pub const BORDER: Color32 = GRAFITO_BORDE;
     pub const TEXT: Color32 = Color32::from_rgb(230, 232, 236);
     pub const MUTED: Color32 = Color32::from_rgb(139, 147, 161);
     pub const DISABLED: Color32 = Color32::from_rgb(90, 97, 112);
-    pub const ACCENT: Color32 = Color32::from_rgb(242, 177, 52);
-    pub const ACCENT_SURFACE: Color32 = Color32::from_rgb(58, 48, 32);
-    pub const ACCENT_BORDER: Color32 = Color32::from_rgb(153, 115, 47);
-    pub const GRAPHICS: Color32 = Color32::from_rgb(108, 75, 214);
-    pub const TITLE: Color32 = Color32::from_rgb(122, 82, 224);
+    pub const ACCENT: Color32 = IRIS;
+    pub const ACCENT_SURFACE: Color32 = IRIS_SUPERFICIE;
+    pub const ACCENT_BORDER: Color32 = IRIS_BORDE;
+    pub const GRAPHICS: Color32 = IRIS;
+    pub const TITLE: Color32 = IRIS;
     pub const DIALOGUE: Color32 = Color32::from_rgb(47, 143, 78);
     pub const AMBIENCE: Color32 = Color32::from_rgb(44, 122, 123);
     pub const VIDEO: Color32 = Color32::from_rgb(46, 111, 216);
@@ -163,6 +178,25 @@ mod tests {
         assert_eq!(animation_seconds(false), tokens::TRANSITION_SECONDS);
     }
 
+    #[test]
+    fn grafito_iris_jerarquia_y_marca() {
+        use tokens::*;
+        // Grafito monótono en luminancia: la jerarquía se lee sin texto.
+        let escala = [GRAFITO_0, GRAFITO_1, GRAFITO_2, GRAFITO_3, GRAFITO_4];
+        for par in escala.windows(2) {
+            assert!(luminance(par[0]) < luminance(par[1]));
+        }
+        // Un solo acento: selección, gráficos y títulos son el mismo iris.
+        assert_eq!(ACCENT, IRIS);
+        assert_eq!(GRAPHICS, IRIS);
+        assert_eq!(TITLE, IRIS);
+        assert_eq!(MARCA, "douno · BY MAUCHRYS");
+        // Tipografía jerárquica y rejilla de 4 pt.
+        assert!(SMALL_SIZE < BODY_SIZE && BODY_SIZE < HEADING_SIZE);
+        assert_eq!(GUTTER, 2.0 * GRID);
+        assert_eq!(PANEL_PADDING, 3.0 * GRID);
+    }
+
     fn luminance(c: Color32) -> f64 {
         fn linear(v: u8) -> f64 {
             let x = f64::from(v) / 255.0;
@@ -174,7 +208,7 @@ mod tests {
     #[test]
     fn desktop_sequence_theme_normal_text_token_contrast() {
         use tokens::*;
-        for (fg, bg) in [(TEXT, PANEL), (TEXT, FIELD), (TEXT, HOVER), (MUTED, PANEL), (MUTED, APP), (ACCENT, ACCENT_SURFACE)] {
+        for (fg, bg) in [(TEXT, PANEL), (TEXT, FIELD), (TEXT, HOVER), (MUTED, PANEL), (MUTED, APP), (ACCENT, ACCENT_SURFACE), (IRIS, PANEL), (IRIS, APP), (WARNING, PANEL)] {
             let (a, b) = (luminance(fg), luminance(bg));
             assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
         }

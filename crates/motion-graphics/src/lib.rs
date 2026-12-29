@@ -1,16 +1,16 @@
 //! Time-addressed procedural graphics in linear light. Output geometry uses canvas-height units.
 pub mod geometry;
 use serde::{Deserialize,Serialize};
-#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
+#[derive(Clone,Copy,Debug,PartialEq,Serialize,Deserialize)]
 pub struct Key { pub frame:u64,pub value:f32,#[serde(default="default_ease")] pub bezier:[f32;4] }
 fn default_ease()->[f32;4]{[0.,0.,1.,1.]}
-#[derive(Clone,Debug,Serialize,Deserialize)]#[serde(untagged)]
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]#[serde(untagged)]
 pub enum Scalar { Constant(f32),Animated(Vec<Key>) }
 impl Scalar {
  pub fn at(&self,t:f64)->f32 {match self {Self::Constant(v)=>*v,Self::Animated(k)=>{if k.is_empty(){return 0.}let i=k.partition_point(|x|x.frame as f64<=t);if i==0{return k[0].value}if i==k.len(){return k[i-1].value}let(a,b)=(k[i-1],k[i]);let f=geometry::ease(((t-a.frame as f64)/(b.frame-a.frame)as f64)as f32,a.bezier);a.value+(b.value-a.value)*f}}}
  fn valid(&self,lo:f32,hi:f32)->bool {let ok=|v:&f32|v.is_finite()&&(lo..=hi).contains(v);match self {Self::Constant(v)=>ok(v),Self::Animated(k)=>!k.is_empty()&&k.len()<=4096&&k.windows(2).all(|p|p[0].frame<p[1].frame)&&k.iter().all(|x|ok(&x.value)&&x.bezier.iter().all(|v|(0.0..=1.).contains(v)))}}
 }
-#[derive(Clone,Debug,Serialize,Deserialize)]#[serde(tag="kind",rename_all="snake_case")]
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]#[serde(tag="kind",rename_all="snake_case")]
 pub enum Shape { RoundedRect{radius:f32},Ellipse,Line{width:f32},Polygon{points:Vec<[f32;2]>},Path{contours:Vec<Vec<[f32;2]>>},WindingPath{contours:Vec<Vec<[f32;2]>>},WindingStroke{contours:Vec<Vec<[f32;2]>>,width:f32} }
 impl Shape {
  fn valid(&self)->bool {match self {Self::RoundedRect{radius}=>(0.0..=0.5).contains(radius),Self::Ellipse=>true,Self::Line{width}=>(0.001..=1.).contains(width),Self::Polygon{points}=> (3..=128).contains(&points.len())&&points.iter().flatten().all(|v|(-0.5..=0.5).contains(v)),Self::WindingStroke{contours,width}=> (0.0001..=0.04).contains(width)&&Self::WindingPath{contours:contours.clone()}.valid(),Self::Path{contours}|Self::WindingPath{contours}=>!contours.is_empty()&&contours.len()<=64&&contours.iter().map(Vec::len).sum::<usize>()<=4096&&contours.iter().all(|p|p.len()>=3&&p.iter().flatten().all(|v|(-0.5..=0.5).contains(v)))}}
@@ -18,14 +18,29 @@ impl Shape {
 }
 impl Shape{fn covers(&self,p:[f32;2],size:[f32;2])->bool{if let Self::WindingStroke{contours,width}=self{let map=|q:[f32;2]|[q[0]*size[0],q[1]*size[1]];let p=map(p);contours.iter().any(|c|c.iter().zip(c.iter().cycle().skip(1)).any(|(a,b)|geometry::segment(p,map(*a),map(*b))<=*width*0.5))}else{self.inside(p)}}}
 fn winding(points:&[[f32;2]],p:[f32;2])->i32{let mut n=0;for(a,b)in points.iter().zip(points.iter().cycle().skip(1)){let cross=(b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0]);if a[1]<=p[1]&&b[1]>p[1]&&cross>0.{n+=1;}else if a[1]>p[1]&&b[1]<=p[1]&&cross<0.{n-=1;}}n}
-fn contains(points:&[[f32;2]],p:[f32;2])->bool{let mut inside=false;for (a,b) in points.iter().zip(points.iter().cycle().skip(1)){if (a[1]>p[1])!=(b[1]>p[1])&&p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0]{inside=!inside;}}inside}
-#[derive(Clone,Debug,Serialize,Deserialize)]#[serde(tag="kind",rename_all="snake_case")]
+fn contains(points:&[[f32;2]],p:[f32;2])->bool{let mut inside=false;for (a,b) in points.iter().zip(points.iter().cycle().skip(1)){if (a[1]>p[1])!=(b[1]>p[1])&&p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0]{inside = !inside;}}inside}
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]#[serde(tag="kind",rename_all="snake_case")]
 pub enum Paint { Solid{rgb:[f32;3]},Linear{from:[f32;3],to:[f32;3],angle:f32},Video,Reveal{base:Box<Paint>,axis:u8,reverse:bool,from:f32,to:f32,frames:u64,feather:f32} }
 impl Paint {fn valid(&self)->bool {let good=|v:&[f32;3]|v.iter().all(|x|(0.0..=1.).contains(x));match self{Self::Video=>true,Self::Reveal{base,axis,from,to,frames,feather,..}=>!matches!(base.as_ref(),Self::Reveal{..})&&base.valid()&&*axis<2&&from.is_finite()&&to.is_finite()&&from<to&&from.abs()<=8.&&to.abs()<=8.&&(1..=600).contains(frames)&&(0.0..=0.1).contains(feather),Self::Solid{rgb}=>good(rgb),Self::Linear{from,to,angle}=>good(from)&&good(to)&&angle.is_finite()&&angle.abs()<=3600.}}
  fn sample(&self,p:[f32;2])->[f32;3]{match self{Self::Video=>[0.;3],Self::Reveal{base,..}=>base.sample(p),Self::Solid{rgb}=>*rgb,Self::Linear{from,to,angle}=>{let(s,c)=angle.to_radians().sin_cos();let a=(0.5+p[0]*c+p[1]*s).clamp(0.,1.);std::array::from_fn(|i|from[i]+a*(to[i]-from[i]))}}}}
 impl Paint{pub fn uses_video(&self)->bool{match self{Self::Video=>true,Self::Reveal{base,..}=>base.uses_video(),_=>false}}fn rgba(&self,q:[f32;2],p:[f32;2],t:f64,a:f32,bg:[f32;4])->[f32;4]{match self{Self::Video=>bg.map(|v|v*a),Self::Reveal{base,axis,reverse,from,to,frames,feather}=>{let f=(t/(*frames as f64)).clamp(0.,1.)as f32;let u=if *reverse{*to-p[*axis as usize]}else{p[*axis as usize]-*from};let cutoff=f*(*to-*from+*feather)-*feather;let a=if *feather==0.{if u<=cutoff{a}else{0.}}else{a*((cutoff+*feather-u)/ *feather).clamp(0.,1.)};base.rgba(q,p,t,a,bg)},_=>{let c=self.sample(q);[c[0]*a,c[1]*a,c[2]*a,a]}}}}
-#[derive(Clone,Debug,Serialize,Deserialize)]
-pub struct Layer {pub id:String,pub start:u64,pub end:u64,pub shape:Shape,pub paint:Paint,pub x:Scalar,pub y:Scalar,pub width:Scalar,pub height:Scalar,pub rotation:Scalar,pub opacity:Scalar}
+/// Blend mode of a motion layer over the stack below it (panel VFX).
+/// Serialized snake_case; absent in old scenes means Normal.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum Blend {#[default] Normal,Multiply,Screen,Overlay,Add,Difference,Darken,Lighten,Hue,Saturation,Color,Luminosity}
+impl Blend {
+ /// Enumeración canónica: el catálogo del editor deriva de aquí.
+ /// Los 4 modos de tono/saturación/color/luminosidad van al final:
+ /// los payloads antiguos serializan bit-idénticos.
+ pub const TODOS:[Self;12]=[Self::Normal,Self::Multiply,Self::Screen,Self::Overlay,Self::Add,Self::Difference,Self::Darken,Self::Lighten,Self::Hue,Self::Saturation,Self::Color,Self::Luminosity];
+ pub fn nombre(&self)->&'static str{match self{Self::Normal=>"normal",Self::Multiply=>"multiply",Self::Screen=>"screen",Self::Overlay=>"overlay",Self::Add=>"add",Self::Difference=>"difference",Self::Darken=>"darken",Self::Lighten=>"lighten",Self::Hue=>"hue",Self::Saturation=>"saturation",Self::Color=>"color",Self::Luminosity=>"luminosity"}}
+ /// Etiqueta en lenguaje de editor, la misma que la fusión del plano.
+ pub fn etiqueta(&self)->&'static str{match self{Self::Normal=>"Normal",Self::Multiply=>"Multiplicar",Self::Screen=>"Pantalla",Self::Overlay=>"Superponer",Self::Add=>"Sumar",Self::Difference=>"Diferencia",Self::Darken=>"Oscurecer",Self::Lighten=>"Aclarar",Self::Hue=>"Tono",Self::Saturation=>"Saturación",Self::Color=>"Color",Self::Luminosity=>"Luminosidad"}}
+ pub fn desde_nombre(n:&str)->Option<Self>{Self::TODOS.into_iter().find(|b|b.nombre()==n)}
+}
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
+pub struct Layer {pub id:String,pub start:u64,pub end:u64,pub shape:Shape,pub paint:Paint,pub x:Scalar,pub y:Scalar,pub width:Scalar,pub height:Scalar,pub rotation:Scalar,pub opacity:Scalar,#[serde(default)] pub blend:Blend}
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]#[serde(default)]
 pub struct Scene {pub layers:Vec<Layer>,pub shutter:f32,pub temporal_samples:u8}
 #[derive(Clone,Copy,Debug)]pub struct Sample {center:[f32;2],size:[f32;2],sin:f32,cos:f32,alpha:f32,bounds:[f32;2],time:f64}
@@ -39,7 +54,7 @@ impl Prepared<'_> {
  pub fn is_empty(&self)->bool{self.passes.iter().all(Vec::is_empty)}
  pub fn intersects(&self,ox:usize,oy:usize,w:usize,h:usize,fw:usize,fh:usize)->bool{let n=fh as f32;let x0=(ox as f32-fw as f32*0.5)/n;let y0=(oy as f32-fh as f32*0.5)/n;let x1=((ox+w)as f32-fw as f32*0.5)/n;let y1=((oy+h)as f32-fh as f32*0.5)/n;self.passes.iter().flatten().any(|l|{let s=l.sample;s.alpha>0.&&s.center[0]+s.bounds[0]+1e-6>=x0&&s.center[0]-s.bounds[0]-1e-6<=x1&&s.center[1]+s.bounds[1]+1e-6>=y0&&s.center[1]-s.bounds[1]-1e-6<=y1})}
  /// Evaluate four fixed spatial subsamples, average complete stacks over shutter samples.
- pub fn pixel(&self,x:usize,y:usize,w:usize,h:usize,bg:[f32;4])->[f32;4]{let mut out=[0.;4];let count=(self.passes.len()*4)as f32;for pass in &self.passes{for [dx,dy] in [[0.25,0.25],[0.75,0.25],[0.25,0.75],[0.75,0.75]]{let p=[(x as f32+dx-w as f32*0.5)/h as f32,(y as f32+dy-h as f32*0.5)/h as f32];let mut dst=bg;for l in pass{let s=l.sample;if s.alpha<=0.{continue}let d=[p[0]-s.center[0],p[1]-s.center[1]];if d[0].abs()>s.bounds[0]+1e-6||d[1].abs()>s.bounds[1]+1e-6{continue}let q=[(s.cos*d[0]+s.sin*d[1])/s.size[0],(-s.sin*d[0]+s.cos*d[1])/s.size[1]];if l.layer.shape.covers(q,s.size){dst=geometry::over(l.layer.paint.rgba(q,p,s.time,s.alpha,bg),dst);}}for c in 0..4{out[c]+=(dst[c]-bg[c])/count;}}}std::array::from_fn(|c|bg[c]+out[c])}
+ pub fn pixel(&self,x:usize,y:usize,w:usize,h:usize,bg:[f32;4])->[f32;4]{let mut out=[0.;4];let count=(self.passes.len()*4)as f32;for pass in &self.passes{for [dx,dy] in [[0.25,0.25],[0.75,0.25],[0.25,0.75],[0.75,0.75]]{let p=[(x as f32+dx-w as f32*0.5)/h as f32,(y as f32+dy-h as f32*0.5)/h as f32];let mut dst=bg;for l in pass{let s=l.sample;if s.alpha<=0.{continue}let d=[p[0]-s.center[0],p[1]-s.center[1]];if d[0].abs()>s.bounds[0]+1e-6||d[1].abs()>s.bounds[1]+1e-6{continue}let q=[(s.cos*d[0]+s.sin*d[1])/s.size[0],(-s.sin*d[0]+s.cos*d[1])/s.size[1]];if l.layer.shape.covers(q,s.size){dst=geometry::blend_over(l.layer.blend,l.layer.paint.rgba(q,p,s.time,s.alpha,bg),dst);}}for c in 0..4{out[c]+=(dst[c]-bg[c])/count;}}}std::array::from_fn(|c|bg[c]+out[c])}
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn empty(){let s=Scene::default();assert!(s.validate().is_ok());let p=s.prepare(0);assert!(p.is_empty());assert_eq!(p.pixel(0,0,2,2,[0.25,0.5,0.,1.]),[0.25,0.5,0.,1.]);}#[test]fn animation(){let a=Scalar::Animated(vec![Key{frame:0,value:0.,bezier:default_ease()},Key{frame:20,value:1.,bezier:default_ease()}]);assert!((a.at(10.)-0.5).abs()<1e-6);}}
 
@@ -48,7 +63,7 @@ impl Prepared<'_> {
  pub fn append_accent(scene:&mut Scene,id:&str,start:u64,end:u64,rgb:[f32;3])->Result<(),String>{
  if end.checked_sub(start).is_none_or(|n|n<6){return Err("accent duration below six frames".into())}
  let n=end-start;let ease=[0.25,0.1,0.25,1.];let k=|frame,value|Key{frame,value,bezier:ease};
- let mut next=scene.clone();next.layers.push(Layer{id:id.into(),start,end,shape:Shape::RoundedRect{radius:0.15},paint:Paint::Solid{rgb},x:Scalar::Animated(vec![k(0,-0.28),k(n/3,0.),k(n-1,0.28)]),y:Scalar::Constant(0.38),width:Scalar::Constant(0.42),height:Scalar::Constant(0.018),rotation:Scalar::Constant(0.),opacity:Scalar::Animated(vec![k(0,0.),k(n/3,0.85),k(n-1,0.)])});next.validate()?;*scene=next;Ok(())
+ let mut next=scene.clone();next.layers.push(Layer{id:id.into(),start,end,shape:Shape::RoundedRect{radius:0.15},paint:Paint::Solid{rgb},x:Scalar::Animated(vec![k(0,-0.28),k(n/3,0.),k(n-1,0.28)]),y:Scalar::Constant(0.38),width:Scalar::Constant(0.42),height:Scalar::Constant(0.018),rotation:Scalar::Constant(0.),opacity:Scalar::Animated(vec![k(0,0.),k(n/3,0.85),k(n-1,0.)]),blend:Default::default()});next.validate()?;*scene=next;Ok(())
  }
  #[cfg(test)]mod accent_tests{use super::*;#[test]fn visible_and_bounded(){let mut s=Scene::default();append_accent(&mut s,"a",0,12,[1.,0.,0.]).unwrap();let p=s.prepare(4);assert_ne!(p.pixel(50,88,100,100,[0.,0.,0.,1.]),[0.,0.,0.,1.]);assert!(s.prepare(12).is_empty());}#[test]fn atomic_duplicate(){let mut s=Scene::default();append_accent(&mut s,"a",0,12,[1.,0.,0.]).unwrap();assert!(append_accent(&mut s,"a",0,12,[1.,0.,0.]).is_err());assert_eq!(s.layers.len(),1);}}
 
@@ -62,12 +77,12 @@ impl Prepared<'_>{
    let flush=|dst:&mut [f32;4],stack:&mut [f32;4],group:Option<(usize,f32)>|{if let Some((_,a))=group{*dst=geometry::over(stack.map(|v|v*a),*dst);}*stack=[0.;4];};
    for l in pass{let next=matte(&l.layer.id);if group.map(|v|v.0)!=next.map(|v|v.0){flush(&mut dst,&mut stack,group);group=next;}
     let s=l.sample;if s.alpha<=0.||group.is_some_and(|(_,a)|a==0.){continue}let d=[p[0]-s.center[0],p[1]-s.center[1]];if d[0].abs()>s.bounds[0]+1e-6||d[1].abs()>s.bounds[1]+1e-6{continue}
-    let q=[(s.cos*d[0]+s.sin*d[1])/s.size[0],(-s.sin*d[0]+s.cos*d[1])/s.size[1]];if l.layer.shape.covers(q,s.size){let fg=l.layer.paint.rgba(q,p,s.time,s.alpha,bg);if group.is_some(){stack=geometry::over(fg,stack)}else{dst=geometry::over(fg,dst)}}
+    let q=[(s.cos*d[0]+s.sin*d[1])/s.size[0],(-s.sin*d[0]+s.cos*d[1])/s.size[1]];if l.layer.shape.covers(q,s.size){let fg=l.layer.paint.rgba(q,p,s.time,s.alpha,bg);if group.is_some(){stack=geometry::blend_over(l.layer.blend,fg,stack)}else{dst=geometry::blend_over(l.layer.blend,fg,dst)}}
    }flush(&mut dst,&mut stack,group);for j in 0..4{out[j]+=(dst[j]-bg[j])/count;}
   }}std::array::from_fn(|j|bg[j]+out[j])
  }
 }
-#[cfg(test)]mod graphic_matte_tests{use super::*;#[test]fn group_mask_once(){let layer=|id:&str,rgb:[f32;3]|Layer{id:id.into(),start:0,end:3,shape:Shape::RoundedRect{radius:0.},paint:Paint::Solid{rgb},x:Scalar::Constant(0.),y:Scalar::Constant(0.),width:Scalar::Constant(1.),height:Scalar::Constant(1.),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(1.)};let mut s=Scene::default();s.layers=vec![layer("plate",[1.,0.,0.]),layer("glyph",[0.,1.,0.])];let p=s.prepare(1);let bg=[0.,0.,1.,1.];assert_eq!(p.pixel_matted(4,4,9,9,bg,|_|Some((0,0.5))),[0.,0.5,0.5,1.]);assert_eq!(p.pixel_matted(4,4,9,9,bg,|_|Some((0,0.))),bg);assert_eq!(p.pixel_matted(4,4,9,9,bg,|_|Some((0,1.))),p.pixel(4,4,9,9,bg));}}
+#[cfg(test)]mod graphic_matte_tests{use super::*;#[test]fn group_mask_once(){let layer=|id:&str,rgb:[f32;3]|Layer{id:id.into(),start:0,end:3,shape:Shape::RoundedRect{radius:0.},paint:Paint::Solid{rgb},x:Scalar::Constant(0.),y:Scalar::Constant(0.),width:Scalar::Constant(1.),height:Scalar::Constant(1.),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(1.),blend:Default::default()};let s=Scene{layers:vec![layer("plate",[1.,0.,0.]),layer("glyph",[0.,1.,0.])],..Default::default()};let p=s.prepare(1);let bg=[0.,0.,1.,1.];assert_eq!(p.pixel_matted(4,4,9,9,bg,|_|Some((0,0.5))),[0.,0.5,0.5,1.]);assert_eq!(p.pixel_matted(4,4,9,9,bg,|_|Some((0,0.))),bg);assert_eq!(p.pixel_matted(4,4,9,9,bg,|_|Some((0,1.))),p.pixel(4,4,9,9,bg));}}
 
 #[cfg(test)]mod winding_tests{use super::*;#[test]fn overlapping_and_holes(){let a=vec![[-0.4,-0.4],[0.4,-0.4],[0.4,0.4],[-0.4,0.4]];let mut b=vec![[-0.2,-0.2],[0.2,-0.2],[0.2,0.2],[-0.2,0.2]];assert!(Shape::WindingPath{contours:vec![a.clone(),b.clone()]}.inside([0.,0.]));assert!(!Shape::Path{contours:vec![a.clone(),b.clone()]}.inside([0.,0.]));b.reverse();assert!(!Shape::WindingPath{contours:vec![a,b]}.inside([0.,0.]));}}
 
@@ -75,7 +90,7 @@ impl Prepared<'_>{
 
 #[cfg(test)]mod e22_composition_oracle{use super::*;
  #[test]fn video_inside_text_and_matte_exact(){
- let layer=|id:&str,shape:Shape,paint:Paint,w:f32,h:f32|Layer{id:id.into(),start:0,end:20,shape,paint,x:Scalar::Constant(0.),y:Scalar::Constant(0.),width:Scalar::Constant(w),height:Scalar::Constant(h),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(1.)};
+ let layer=|id:&str,shape:Shape,paint:Paint,w:f32,h:f32|Layer{id:id.into(),start:0,end:20,shape,paint,x:Scalar::Constant(0.),y:Scalar::Constant(0.),width:Scalar::Constant(w),height:Scalar::Constant(h),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(1.),blend:Default::default()};
  let mut scene=Scene::default();let bg=[0.25,0.5,0.75,1.];let black=[0.,0.,0.,1.];scene.layers.push(layer("backdrop",Shape::RoundedRect{radius:0.},Paint::Solid{rgb:[0.;3]},1.,1.));
  // A vector O with a true counter (opposite winding).
  let outer=vec![[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]];let inner=vec![[-0.2,-0.2],[-0.2,0.2],[0.2,0.2],[0.2,-0.2]];
@@ -105,4 +120,107 @@ impl HitShape{
   if self.shape.covers(q,self.size){self.paint.rgba(q,p,self.time,self.alpha,[0.,0.,0.,1.])[3]}else{0.}
  }
 }
-#[cfg(test)]mod e232_hit_tests{use super::*;#[test]fn hole_and_rotated_coverage(){let l=Layer{id:"O".into(),start:0,end:30,shape:Shape::WindingPath{contours:vec![vec![[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]],vec![[-0.2,-0.2],[-0.2,0.2],[0.2,0.2],[0.2,-0.2]]]},paint:Paint::Solid{rgb:[1.;3]},x:Scalar::Constant(0.),y:Scalar::Constant(0.),width:Scalar::Constant(0.8),height:Scalar::Constant(0.4),rotation:Scalar::Constant(90.),opacity:Scalar::Constant(1.)};let h=l.hit_shape(10).unwrap();assert_eq!(h.coverage([0.,0.]),0.);assert_eq!(h.coverage([0.,0.3]),1.);assert_eq!(h.coverage([0.3,0.]),0.);assert!(l.hit_shape(30).is_none());}}
+#[cfg(test)]mod e232_hit_tests{use super::*;#[test]fn hole_and_rotated_coverage(){let l=Layer{id:"O".into(),start:0,end:30,shape:Shape::WindingPath{contours:vec![vec![[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]],vec![[-0.2,-0.2],[-0.2,0.2],[0.2,0.2],[0.2,-0.2]]]},paint:Paint::Solid{rgb:[1.;3]},x:Scalar::Constant(0.),y:Scalar::Constant(0.),width:Scalar::Constant(0.8),height:Scalar::Constant(0.4),rotation:Scalar::Constant(90.),opacity:Scalar::Constant(1.),blend:Default::default()};let h=l.hit_shape(10).unwrap();assert_eq!(h.coverage([0.,0.]),0.);assert_eq!(h.coverage([0.,0.3]),1.);assert_eq!(h.coverage([0.3,0.]),0.);assert!(l.hit_shape(30).is_none());}}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::*;
+    fn capa(blend: Blend, rgb: [f32; 3], opacity: f32) -> Layer {
+        Layer {
+            id: "b".into(), start: 0, end: 10,
+            shape: Shape::RoundedRect { radius: 0. },
+            paint: Paint::Solid { rgb },
+            x: Scalar::Constant(0.), y: Scalar::Constant(0.),
+            width: Scalar::Constant(2.), height: Scalar::Constant(2.),
+            rotation: Scalar::Constant(0.), opacity: Scalar::Constant(opacity),
+            blend,
+        }
+    }
+    #[test]
+    fn blend_algebra_matches_clip_compositor_formula() {
+        // bg opaco (0.25,0.5,0.75); src opaco (1,0,0): multiply=(0.25,0,0),
+        // screen=(1,0.5,0.75), difference=(0.75,0.5,0.75), add=(1,0.5,0.75).
+        let bg = [0.25, 0.5, 0.75, 1.];
+        for (mode, want) in [
+            (Blend::Multiply, [0.25, 0., 0., 1.]),
+            (Blend::Screen, [1., 0.5, 0.75, 1.]),
+            (Blend::Difference, [0.75, 0.5, 0.75, 1.]),
+            (Blend::Add, [1., 0.5, 0.75, 1.]),
+            (Blend::Darken, [0.25, 0., 0., 1.]),
+            (Blend::Lighten, [1., 0.5, 0.75, 1.]),
+            (Blend::Normal, [1., 0., 0., 1.]),
+        ] {
+            let s = Scene { layers: vec![capa(mode, [1., 0., 0.], 1.)], ..Default::default() };
+            assert_eq!(s.prepare(0).pixel(4, 4, 9, 9, bg), want, "{mode:?}");
+        }
+    }
+    #[test]
+    fn blend_semitransparent_and_serde_default() {
+        // Opacidad 0.5 multiply: (1-a)*dst + a*da*blend = 0.5*bg+0.5*(0.25,0,0).
+        let bg = [0.25, 0.5, 0.75, 1.];
+        let s = Scene { layers: vec![capa(Blend::Multiply, [1., 0., 0.], 0.5)], ..Default::default() };
+        assert_eq!(s.prepare(0).pixel(4, 4, 9, 9, bg), [0.25, 0.25, 0.375, 1.]);
+        // Escenas viejas sin campo blend cargan como Normal.
+        let old: Layer = serde_json::from_str(
+            r#"{"id":"x","start":0,"end":5,"shape":{"kind":"ellipse"},"paint":{"kind":"solid","rgb":[1,0,0]},"x":0,"y":0,"width":1,"height":1,"rotation":0,"opacity":1}"#,
+        ).unwrap();
+        assert_eq!(old.blend, Blend::Normal);
+        assert_eq!(Blend::desde_nombre("overlay"), Some(Blend::Overlay));
+        assert_eq!(Blend::desde_nombre("inventado"), None);
+    }
+    #[test]
+    fn blend_tono_saturacion_color_luminosidad_referencia() {
+        // Referencia W3C HSL del compositor de plano (lum 0.3/0.59/0.11,
+        // sat/set_lum con recorte), calculada fuera del código bajo
+        // prueba. src opaco (1,0,0) sobre bg opaco (0.25,0.5,0.75):
+        // lum(src)=0.3, lum(bg)=0.4525. Tolerancia declarada: 1e-6
+        // (la paridad exacta contra Pixel::over se mide en
+        // linear-render, que depende de ambos).
+        let bg = [0.25, 0.5, 0.75, 1.];
+        for (mode, want) in [
+            (Blend::Hue, [0.8025, 0.3025, 0.3025, 1.]),
+            (Blend::Saturation, [0.0798319, 0.5399160, 1., 1.]),
+            (Blend::Color, [1., 0.2178571, 0.2178571, 1.]),
+            (Blend::Luminosity, [0.0975, 0.3475, 0.5975, 1.]),
+        ] {
+            let s = Scene { layers: vec![capa(mode, [1., 0., 0.], 1.)], ..Default::default() };
+            let got = s.prepare(0).pixel(4, 4, 9, 9, bg);
+            for i in 0..4 {
+                assert!((got[i] - want[i]).abs() < 1e-6, "{mode:?}[{i}] {got:?} != {want:?}");
+            }
+        }
+        // Invariantes: color/tono/saturación conservan la luminosidad
+        // del fondo; luminosidad toma la del sólido. Segundo par sin
+        // recorte (src 0.8,0.2,0.3 / bg 0.2,0.6,0.3).
+        let lum = |c: [f32; 4]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+        let bg2 = [0.2, 0.6, 0.3, 1.];
+        for mode in [Blend::Hue, Blend::Saturation, Blend::Color] {
+            let s = Scene { layers: vec![capa(mode, [0.8, 0.2, 0.3], 1.)], ..Default::default() };
+            assert!((lum(s.prepare(0).pixel(4, 4, 9, 9, bg2)) - lum(bg2)).abs() < 1e-6, "{mode:?}");
+        }
+        let s = Scene { layers: vec![capa(Blend::Luminosity, [0.8, 0.2, 0.3], 1.)], ..Default::default() };
+        assert!((lum(s.prepare(0).pixel(4, 4, 9, 9, bg2)) - 0.391).abs() < 1e-6);
+        // Semitransparente: misma álgebra premultiplicada que el resto
+        // (1-a)*dst + a*da*blend con a=0.5, da=1.
+        let s = Scene { layers: vec![capa(Blend::Color, [1., 0., 0.], 0.5)], ..Default::default() };
+        let got = s.prepare(0).pixel(4, 4, 9, 9, bg);
+        for (i, want) in [0.625, 0.3589286, 0.4839286, 1.].into_iter().enumerate() {
+            assert!((got[i] - want).abs() < 1e-6, "color 0.5[{i}] {got:?}");
+        }
+    }
+    #[test]
+    fn blend_doce_modos_nombres_y_payloads_antiguos() {
+        assert_eq!(Blend::TODOS.len(), 12);
+        for b in Blend::TODOS {
+            assert_eq!(Blend::desde_nombre(b.nombre()), Some(b));
+            assert!(!b.etiqueta().is_empty());
+            // Ida y vuelta serde con el nombre snake_case canónico.
+            let texto = serde_json::to_string(&b).unwrap();
+            assert_eq!(texto, format!("\"{}\"", b.nombre()));
+            assert_eq!(serde_json::from_str::<Blend>(&texto).unwrap(), b);
+        }
+        // Los 8 nombres antiguos no cambian (payload bit-idéntico).
+        let antiguos: Vec<_> = Blend::TODOS[..8].iter().map(|b| b.nombre()).collect();
+        assert_eq!(antiguos, ["normal", "multiply", "screen", "overlay", "add", "difference", "darken", "lighten"]);
+    }
+}

@@ -1,4 +1,7 @@
 # FilmCraft foundations R1
+
+> **Nota de obsolescencia (2026-12-28):** este documento describe la arquitectura dual Rust 1.85/1.95. Desde la migración a Rust 1.95.0 + edition 2024 hay un solo toolchain para todo el workspace; lo aquí descrito sobre convivencia/separación de toolchains ya no aplica. Se conserva como registro histórico. Ver docs/CORRIENTES.md.
+
 Base EdiT: 52d9d1e8ea52a957a1e66a46f8d24bf3ebcca71b (PR018 evidence closure). Independent of in-progress PR019; do not merge until exact-head Windows/Linux CI and review, then reconcile with PR019 before production use.
 
 ## Provenance

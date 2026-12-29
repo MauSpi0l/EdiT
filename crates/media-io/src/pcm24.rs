@@ -74,6 +74,8 @@ fn layout(f: &mut File) -> Result<(u64, u64)> {
     }
     data.ok_or_else(|| "Faltan muestras".into())
 }
+/// Probe PCM24 estéreo sin decodificar: muestras por canal.
+pub fn info(path:&Path)->Result<u64>{let mut f=File::open(path)?;Ok(layout(&mut f)?.1)}
 pub fn decode(
     path: &Path,
     first: u64,
@@ -117,7 +119,7 @@ impl PcmFormat{fn width(self)->usize{match self{Self::I16Le|Self::I16Be=>2,Self:
 /// Channel order and sample rate are unchanged. Float PCM is not silently clipped.
 pub fn unpack_interleaved(src:&[u8],dst:&mut[f32],channels:usize,format:PcmFormat)->Result<usize>{
  let w=format.width();
- if !(1..=32).contains(&channels)||src.len()%(w*channels)!=0||dst.len()!=src.len()/w{return Err("Invalid PCM layout".into());}
+ if !(1..=32).contains(&channels)||!src.len().is_multiple_of(w * channels)||dst.len()!=src.len()/w{return Err("Invalid PCM layout".into());}
  for (x,y) in src.chunks_exact(w).zip(dst.iter_mut()){
   use PcmFormat::*;
   *y=match format{
@@ -167,7 +169,7 @@ pub fn supports_loop(path:&Path)->bool{
 }
 /// Exact packed 24-bit stereo WAVE writer. No silent saturation or padding.
 pub fn write_stereo(w:&mut impl Write,samples:&[f32])->Result<()>{
- if samples.is_empty()||samples.len()%2!=0||samples.iter().any(|&v|!v.is_finite()||!(-1.0..=1.0).contains(&v)){return Err("Invalid PCM24 output".into());}
+ if samples.is_empty()||!samples.len().is_multiple_of(2)||samples.iter().any(|&v|!v.is_finite()||!(-1.0..=1.0).contains(&v)){return Err("Invalid PCM24 output".into());}
  let size=u32::try_from(samples.len().checked_mul(3).ok_or("PCM24 size overflow")?)?;
  let riff=size.checked_add(36).ok_or("RIFF overflow")?;
  w.write_all(b"RIFF")?;w.write_all(&riff.to_le_bytes())?;w.write_all(b"WAVEfmt ")?;

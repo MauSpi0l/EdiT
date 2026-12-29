@@ -1,5 +1,8 @@
 # Montaje en Timeline V2 · E1–E4
 
+> **Nota de obsolescencia (2026-12-28):** este documento describe la arquitectura dual Rust 1.85/1.95. Desde la migración a Rust 1.95.0 + edition 2024 hay un solo toolchain para todo el workspace; lo aquí descrito sobre convivencia/separación de toolchains ya no aplica. Se conserva como registro histórico. Ver docs/CORRIENTES.md.
+
+
 Base examinada f4d35aee28d03e8c163cd892b83b78325d364c18. Alcance del [PR 78](https://github.com/MauSpi0l/EdiT/pull/78).
 
 ## Cómo usarlo

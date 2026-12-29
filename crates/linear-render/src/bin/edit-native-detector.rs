@@ -7,7 +7,7 @@ use sha2::{Digest,Sha256};
 use std::{fs::{File,OpenOptions},io::{Read,BufReader,BufWriter,Write},path::Path,time::Instant,ffi::{c_char,c_void,CStr}};
 #[link(name="edit_ort_bridge",kind="static")]
 #[link(name="onnxruntime")]
-extern "C"{
+unsafe extern "C"{
  fn edit_ort_open(model:*const u8,bytes:usize,threads:i32,input:*mut f32,output:*mut f32,err:*mut c_char,n:usize)->*mut c_void;
  fn edit_ort_run(s:*mut c_void,err:*mut c_char,n:usize)->i32;
  fn edit_ort_close(s:*mut c_void);

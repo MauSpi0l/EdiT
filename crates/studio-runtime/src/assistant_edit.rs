@@ -105,7 +105,7 @@ pub fn levels(
         &cache.with_extension("mix-blocks"),
         256,
     )?;
-    if report["mix"]["output_sha256"].as_str() != Some(hash(&raw)?.as_str()) {
+    if sequence_audio::output_sha256(&report) != Some(hash(&raw)?.as_str()) {
         return Err(err("Cambió la mezcla"));
     }
     let pcm = audio_intelligence::load_pcm(&raw, r)?;
@@ -180,7 +180,7 @@ pub fn audition_native(
         let raw=tmp.0.join("review.raw");
         let mut timeline=crate::audio_graph::MeterTimeline::default();
         let report=sequence_audio::render_cached_metered(j,&raw,cache,first,count,mix,r,2048,&cache.with_extension("mix-blocks"),256,(count<=30*48000).then_some(&mut timeline))?;
-        if report["mix"]["output_sha256"].as_str()!=Some(hash(&raw)?.as_str()){return Err(err("Cambió la mezcla"))}
+        if sequence_audio::output_sha256(&report)!=Some(hash(&raw)?.as_str()){return Err(err("Cambió la mezcla"))}
         let names=|key:&str|report["mix"][key].as_array().into_iter().flatten().map(|m|m["id"].as_str().unwrap_or("").to_owned()).collect::<Vec<_>>();
         let tracks=names("track_meters").into_iter().map(|id|report["track_map"].as_array().and_then(|a|a.iter().find(|x|x["graph_id"].as_str()==Some(id.as_str()))).and_then(|x|x["journal_track"].as_str()).map(str::to_owned).unwrap_or(id)).collect();
         if count<=30*48000{meter.prepare(crate::audio_meter::Prepared{timeline,tracks,buses:names("bus_meters")});}

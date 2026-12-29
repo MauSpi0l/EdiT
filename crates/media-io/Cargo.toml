@@ -11,6 +11,11 @@ sha2.workspace = true
 serde.workspace = true
 
 memmap2 = "=0.9.12"
+# Códecs/contenedores de cámara FilmCraft/craft-libs (MIT OR Apache-2.0),
+# pin exacto; conformidad medida 2026-12-28, avisos en third_party/filmcraft/.
+craft-media = { git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f", default-features = false, features = ["isobmff", "matroska", "mxf"] }
+craft-video = { git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f", default-features = false, features = ["h264-decode", "h264-encode", "hevc-decode", "prores", "mpeg2-decode"] }
+craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f", default-features = false, features = ["decode-native", "aac-encode"] }
 
 [target.'cfg(windows)'.dependencies]
 same-file = "=1.0.6"
