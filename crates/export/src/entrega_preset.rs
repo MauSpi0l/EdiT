@@ -38,6 +38,15 @@ pub enum PresetNativo {
     /// para publicar/compartir (ver `douno_media_io::distribucion`
     /// para la tabla medida y sus límites declarados).
     Mp4Distribucion,
+    /// MOV de distribución comprimido (salida `.mov`): mismos
+    /// paquetes medidos, marca QuickTime.
+    MovDistribucion,
+    /// MKV de distribución comprimido (salida `.mkv`): imagen,
+    /// sonido y subtítulos dentro del archivo.
+    MkvDistribucion,
+    /// GIF animado (salida `.gif`): paleta 256 declarada, sin
+    /// sonido; distribución ligera, no máster.
+    GifAnimado,
 }
 
 impl PresetNativo {
@@ -47,8 +56,11 @@ impl PresetNativo {
             "mp4_pcm" => Ok(Self::Mp4Pcm),
             "png_wav" => Ok(Self::PngWav),
             "mp4_distribucion" => Ok(Self::Mp4Distribucion),
+            "mov_distribucion" => Ok(Self::MovDistribucion),
+            "mkv_distribucion" => Ok(Self::MkvDistribucion),
+            "gif_animado" => Ok(Self::GifAnimado),
             otro => Err(format!(
-                "abstención de motor: preset de entrega nativa desconocido {otro:?}; usa master_y4m_wav, mp4_pcm, png_wav o mp4_distribucion"
+                "abstención de motor: preset de entrega nativa desconocido {otro:?}; usa master_y4m_wav, mp4_pcm, png_wav, mp4_distribucion, mov_distribucion, mkv_distribucion o gif_animado"
             )
             .into()),
         }
@@ -59,6 +71,9 @@ impl PresetNativo {
             Self::Mp4Pcm => "mp4_pcm",
             Self::PngWav => "png_wav",
             Self::Mp4Distribucion => "mp4_distribucion",
+            Self::MovDistribucion => "mov_distribucion",
+            Self::MkvDistribucion => "mkv_distribucion",
+            Self::GifAnimado => "gif_animado",
         }
     }
     /// Nombre de producto para la superficie del editor: función
@@ -70,6 +85,9 @@ impl PresetNativo {
             Self::Mp4Pcm => "MP4 máster sin comprimir",
             Self::PngWav => "Secuencia de imágenes PNG + WAV",
             Self::Mp4Distribucion => "MP4 de distribución (comprimido)",
+            Self::MovDistribucion => "MOV de distribución (comprimido)",
+            Self::MkvDistribucion => "MKV de distribución (comprimido)",
+            Self::GifAnimado => "GIF animado",
         }
     }
     pub fn descripcion(self) -> &'static str {
@@ -84,6 +102,15 @@ impl PresetNativo {
             Self::Mp4Distribucion => {
                 "un solo archivo ligero con imagen y sonido, listo para publicar o compartir"
             }
+            Self::MovDistribucion => {
+                "un solo archivo ligero MOV con imagen y sonido, para intercambio profesional"
+            }
+            Self::MkvDistribucion => {
+                "un solo archivo ligero MKV con imagen, sonido y subtítulos dentro"
+            }
+            Self::GifAnimado => {
+                "animación ligera en bucle para compartir; paleta de 256 colores y sin sonido, declarado"
+            }
         }
     }
     /// Objetivo loudness del preset si el journal no fijó otro:
@@ -91,11 +118,14 @@ impl PresetNativo {
     pub fn loudness(self) -> ObjetivoLoudness {
         ObjetivoLoudness::nuevo(-14.0, -1.0)
     }
-    pub const TODOS: [Self; 4] = [
+    pub const TODOS: [Self; 7] = [
         Self::MasterY4mWav,
         Self::Mp4Pcm,
         Self::PngWav,
         Self::Mp4Distribucion,
+        Self::MovDistribucion,
+        Self::MkvDistribucion,
+        Self::GifAnimado,
     ];
 }
 
@@ -129,7 +159,7 @@ pub struct InformeEntregaNativa {
     pub qc: QcEntrega,
 }
 
-fn sha256_archivo(path: &Path) -> Result<ArchivoQc> {
+pub(crate) fn sha256_archivo(path: &Path) -> Result<ArchivoQc> {
     let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65_536];
@@ -181,6 +211,30 @@ fn exportar_preset_interno(
         PresetNativo::MasterY4mWav if !extension_es(out, "y4m") => {
             return Err(format!(
                 "abstención de motor: preset {} espera salida .y4m, no {}",
+                preset.nombre(),
+                out.display()
+            )
+            .into());
+        }
+        PresetNativo::MovDistribucion if !extension_es(out, "mov") => {
+            return Err(format!(
+                "abstención de motor: preset {} espera salida .mov, no {}",
+                preset.nombre(),
+                out.display()
+            )
+            .into());
+        }
+        PresetNativo::MkvDistribucion if !extension_es(out, "mkv") => {
+            return Err(format!(
+                "abstención de motor: preset {} espera salida .mkv, no {}",
+                preset.nombre(),
+                out.display()
+            )
+            .into());
+        }
+        PresetNativo::GifAnimado if !extension_es(out, "gif") => {
+            return Err(format!(
+                "abstención de motor: preset {} espera salida .gif, no {}",
                 preset.nombre(),
                 out.display()
             )
@@ -294,9 +348,9 @@ pub fn exportar_preset_nativo_con_bitrate(
 ) -> Result<InformeEntregaNativa> {
     if let Some(bitrate) = bitrate {
         let bitrate = bitrate.validar()?;
-        if preset != PresetNativo::Mp4Distribucion {
+        if !matches!(preset, PresetNativo::Mp4Distribucion | PresetNativo::MovDistribucion | PresetNativo::MkvDistribucion) {
             return Err(format!(
-                "abstención de motor: el preset {} no comprime; un bitrate fijo de {}/{} kbps no tiene dónde aplicarse (pide mp4_distribucion)",
+                "abstención de motor: el preset {} no comprime; un bitrate fijo de {}/{} kbps no tiene dónde aplicarse (pide un preset de distribución comprimido)",
                 preset.nombre(),
                 bitrate.video_kbps,
                 bitrate.audio_kbps
@@ -473,7 +527,7 @@ fn entregar(
                 }
                 mover_sidecars(&informe, out, &mut creados)?;
             }
-            PresetNativo::Mp4Distribucion => {
+            PresetNativo::Mp4Distribucion | PresetNativo::MovDistribucion | PresetNativo::MkvDistribucion => {
                 let mut cod =
                     douno_media_io::distribucion::CodificadorDistribucion::crear_con_bitrate(
                         ancho,
@@ -487,7 +541,33 @@ fn entregar(
                     y4m.read_ordinal(i, &mut frame)?;
                     cod.cuadro(&frame)?;
                 }
-                let informe_cod = cod.finalizar(out, &pcm.data, pcm.channels)?;
+                let contenedor = match preset {
+                    PresetNativo::MovDistribucion => {
+                        douno_media_io::distribucion::ContenedorDistribucion::Mov
+                    }
+                    PresetNativo::MkvDistribucion => {
+                        douno_media_io::distribucion::ContenedorDistribucion::Mkv
+                    }
+                    _ => douno_media_io::distribucion::ContenedorDistribucion::Mp4,
+                };
+                let cues_mkv: Vec<(f64, f64, String)> =
+                    if preset == PresetNativo::MkvDistribucion {
+                        opciones
+                            .subtitulos
+                            .iter()
+                            .map(|c| {
+                                (
+                                    c.inicio as f64 / 48_000.0,
+                                    c.fin as f64 / 48_000.0,
+                                    c.lineas.join("\n"),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let informe_cod =
+                    cod.finalizar_en(contenedor, out, &pcm.data, pcm.channels, &cues_mkv)?;
                 creados.push(out.to_path_buf());
                 if informe_cod.cuadros != informe.cuadros {
                     return Err("QC de entrega: distribución no casa con lo renderizado".into());
@@ -510,7 +590,12 @@ fn entregar(
                 // declarada de priming/padding del códec.
                 let (info, cuadros_dec, audio_dec) = douno_media_io::distribucion::verificar(out)?;
                 let muestras_dec = audio_dec.first().map(|c| c.len()).unwrap_or(0);
-                if info.contenedor != "mp4"
+                if info.contenedor
+                    != match preset {
+                        PresetNativo::MovDistribucion => "mov",
+                        PresetNativo::MkvDistribucion => "mkv",
+                        _ => "mp4",
+                    }
                     || info.codec_video.as_deref() != Some("H264")
                     || info.codec_audio.as_deref() != Some("Aac")
                     || (info.ancho, info.alto) != (Some(ancho as usize), Some(alto as usize))
@@ -549,12 +634,76 @@ fn entregar(
                     informe_cod.bytes
                 );
                 if !opciones.subtitulos.is_empty() {
-                    // Frontera declarada, no pérdida silenciosa: el
-                    // muxer de la ruta comprimida (media-io) aún no
-                    // expone pista de texto; dentro del archivo sí
-                    // viajan en el MP4 máster (tx3g propio).
+                    if preset == PresetNativo::MkvDistribucion {
+                        detalle.push_str(&format!(
+                            "; subtítulos ({} cues) dentro del MKV como pista propia",
+                            opciones.subtitulos.len()
+                        ));
+                    } else {
+                        detalle.push_str(&format!(
+                            "; subtítulos ({} cues) como archivo aparte: la pista dentro del comprimido viaja en MKV y en el MP4 máster",
+                            opciones.subtitulos.len()
+                        ));
+                    }
+                }
+                mover_sidecars(&informe, out, &mut creados)?;
+            }
+            PresetNativo::GifAnimado => {
+                // Retardo en centésimas desde fps racional: si el
+                // fps no cabe (retardo <2 cs), abstención declarada.
+                let retardo = (100u64 * u64::from(fps_den) / u64::from(fps_num)) as u16;
+                if retardo < 2 {
+                    return Err(format!(
+                        "abstención de motor: GIF a {fps_num}/{fps_den} fps pide retardo menor de 2 centésimas; baja la cadencia o entrega en otro formato"
+                    )
+                    .into());
+                }
+                let mut cuadros_rgb = Vec::with_capacity(y4m.frame_count());
+                let mut frame = Vec::new();
+                for i in 0..y4m.frame_count() {
+                    y4m.read_ordinal(i, &mut frame)?;
+                    cuadros_rgb.push(yuv420_a_rgb(&frame, ancho as usize, alto as usize)?);
+                }
+                {
+                    let mut f = BufWriter::new(
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(out)?,
+                    );
+                    crate::formatos::escribir_gif(&mut f, &cuadros_rgb, ancho, alto, retardo)?;
+                    use std::io::Write;
+                    f.flush()?;
+                }
+                creados.push(out.to_path_buf());
+                // QC releyendo lo producido con el decoder propio:
+                // cuadros, geometría, retardos y píxeles
+                // cuantizados exactos contra el render.
+                let leido = crate::formatos::leer_gif(&std::fs::read(out)?)?;
+                if (leido.ancho, leido.alto) != (ancho, alto)
+                    || leido.cuadros.len() as u64 != informe.cuadros
+                    || leido.retardos_cs.iter().any(|&r| r != retardo)
+                {
+                    return Err("QC de entrega: GIF releyido no casa con lo renderizado".into());
+                }
+                for (indices, rgb) in leido.cuadros.iter().zip(&cuadros_rgb) {
+                    let esperado: Vec<u8> = rgb
+                        .chunks_exact(3)
+                        .map(|c| ((c[0] >> 5) << 5) | ((c[1] >> 5) << 2) | (c[2] >> 6))
+                        .collect();
+                    if *indices != esperado {
+                        return Err(
+                            "QC de entrega: píxeles GIF cuantizados no casan con el render".into(),
+                        );
+                    }
+                }
+                detalle = format!(
+                    "GIF animado {ancho}×{alto}, {} cuadros releyidos exactos, retardo {retardo} cs, paleta 256 declarada; el sonido ({muestras} muestras) no viaja en GIF",
+                    informe.cuadros
+                );
+                if !opciones.subtitulos.is_empty() {
                     detalle.push_str(&format!(
-                        "; subtítulos ({} cues) como archivo aparte: la pista dentro del MP4 comprimido aún no está en esa ruta",
+                        "; subtítulos ({} cues) como archivo aparte",
                         opciones.subtitulos.len()
                     ));
                 }

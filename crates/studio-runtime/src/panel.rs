@@ -35,13 +35,14 @@ use serde_json::{json, Value};
 /// Clases nuevas del panel; multi-instancia (varios sólidos/plantillas/
 /// expresiones conviven, a diferencia de las propuestas de secuencia
 /// únicas como corrientes o la pista de subtítulos).
-pub const CLASES_PANEL: [&str; 6] = [
+pub const CLASES_PANEL: [&str; 7] = [
     "solid",
     "motion_template",
     "expression",
     "scene3d",
     "cuentagotas",
     "estilo_animado",
+    "color_profesional",
 ];
 const MAX_DURACION: u64 = 3600; // 2 min a 30 fps por pieza del panel
 const MAX_CAPAS_PLANTILLA: usize = 64;
@@ -478,6 +479,13 @@ impl EstiloAnimado {
 }
 
 fn validar_estilo_animado(e: &EstiloAnimado) -> Result<()> {
+    if e.sigue_sujeto {
+        // Declarado, no fingido: el payload no trae trayectoria
+        // del sujeto; conectar predicción es el siguiente cierre.
+        return Err(err(
+            "Estilo animado con seguimiento del sujeto: aún no aporta trayectoria en esta capa; se abstiene en vez de inventarla",
+        ));
+    }
     if e.start >= e.end
         || e.end - e.start > MAX_DURACION
         || e.elemento.is_empty()
@@ -495,6 +503,33 @@ fn validar_estilo_animado(e: &EstiloAnimado) -> Result<()> {
         return Err(err(
             "Estilo animado fuera de cotas (programa/ritmo/escala)",
         ));
+    }
+    Ok(())
+}
+
+/// Grafo de color profesional journalado: primarias, curvas,
+/// cualificador/ventana y looks componibles del grafo residente,
+/// con scopes como QC en la entrega. La señal de entrada/salida
+/// debe ser la del perfil de trabajo (709 limitado 8-bit): otra
+/// señal se abstiene nombrándola, no se convierte a ciegas.
+pub fn validar_color_profesional(
+    g: &douno_linear_render::residencia::Grafo,
+) -> Result<()> {
+    use douno_linear_render::residencia::{Matriz, Rango, Transferencia};
+    g.validar().map_err(err)?;
+    let perfil = |s: &douno_linear_render::residencia::Senal| {
+        s.bits == 8
+            && s.matriz == Matriz::Bt709
+            && s.rango == Rango::Limitado
+            && s.transferencia == Transferencia::Bt709
+    };
+    if !perfil(&g.entrada) || !perfil(&g.salida) {
+        return Err(err(
+            "Color profesional: la señal declarada no es la del perfil de trabajo (709 limitado 8-bit); se abstiene en vez de convertir a ciegas",
+        ));
+    }
+    if g.nodos.is_empty() {
+        return Err(err("Color profesional sin nodos: nada que aplicar"));
     }
     Ok(())
 }
@@ -807,6 +842,11 @@ pub fn validar_payload(clase: &str, payload: &Value) -> Result<()> {
             let e: EstiloAnimado = serde_json::from_value(payload.clone())?;
             validar_estilo_animado(&e)
         }
+        "color_profesional" => {
+            let g: douno_linear_render::residencia::Grafo =
+                serde_json::from_value(payload.clone())?;
+            validar_color_profesional(&g)
+        }
         _ => Err(err(format!("Clase de panel desconocida: {clase}"))),
     }
 }
@@ -977,6 +1017,49 @@ pub fn capas_de_registros(
                 if p.enlace.is_some() {
                     enlaces.push((r.id.clone(), capas.len() - 1, p));
                 }
+            }
+            "estilo_animado" => {
+                let e: EstiloAnimado = serde_json::from_value(r.payload.clone())?;
+                validar_estilo_animado(&e)?;
+                if e.end > frames {
+                    return Err(err(format!(
+                        "Estilo animado {} fuera de la secuencia ({} > {} frames)",
+                        r.id, e.end, frames
+                    )));
+                }
+                // El programa se muestrea cuadro a cuadro a claves
+                // motion: mismo estado en revisión y entrega por
+                // construcción (la capa es la instrumentación del
+                // estilo, journalada y deshacible).
+                let dur = e.end - e.start;
+                let claves = |f: &dyn Fn(EstadoEstilo) -> f64| {
+                    motion::Scalar::Animated(
+                        (0..dur)
+                            .map(|rel| motion::Key {
+                                frame: rel,
+                                value: f(e.evaluar(rel)) as f32,
+                                bezier: [0., 0., 1., 1.],
+                            })
+                            .collect(),
+                    )
+                };
+                capas.push(motion::Layer {
+                    id: format!("panel:{}", r.id),
+                    start: e.start,
+                    end: e.end,
+                    shape: motion::Shape::RoundedRect { radius: 0.03 },
+                    paint: motion::Paint::Solid {
+                        rgb: e.rgb_milli.map(|v| v as f32 / 1000.),
+                    },
+                    x: claves(&|st| st.desplazamiento[0]),
+                    y: claves(&|st| 0.32 + st.desplazamiento[1]),
+                    width: claves(&|st| 0.42 * st.escala),
+                    height: claves(&|st| 0.12 * st.escala),
+                    rotation: motion::Scalar::Constant(0.),
+                    opacity: claves(&|st| st.opacidad),
+                    blend: motion::Blend::desde_nombre(&e.blend).unwrap(),
+                });
+                indice_origen.insert(r.id.clone(), capas.len() - 1);
             }
             _ => {}
         }
@@ -1199,12 +1282,21 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
                 }
                 if e.sigue_sujeto {
                     m.push(
-                        "sigue la trayectoria predicha del sujeto; si la predicción se abstiene, el elemento se retiene y lo dice"
+                        "seguimiento del sujeto pedido: se abstiene declarado hasta conectar la trayectoria predicha"
                             .into(),
                     );
                 }
                 m
             })
+        }
+        "color_profesional" => {
+            serde_json::from_value::<douno_linear_render::residencia::Grafo>(payload.clone())
+                .map_or(vec![], |g| {
+                    vec![format!(
+                        "color profesional: {} nodos componibles (primarias/curvas/secundaria/look) en el grafo de la entrega, con scopes de control de calidad sobre lo producido",
+                        g.nodos.len()
+                    )]
+                })
         }
         _ => vec![],
     }
@@ -1230,6 +1322,12 @@ pub(crate) fn op_registro(id: &str, clase: &str, payload: Value) -> Result<comma
 
 pub fn op_estilo_animado(id: &str, e: &EstiloAnimado) -> Result<commands::Edit> {
     op_registro(id, "estilo_animado", serde_json::to_value(e)?)
+}
+pub fn op_color_profesional(
+    id: &str,
+    g: &douno_linear_render::residencia::Grafo,
+) -> Result<commands::Edit> {
+    op_registro(id, "color_profesional", serde_json::to_value(g)?)
 }
 pub fn op_solido(id: &str, s: &Solido) -> Result<commands::Edit> {
     op_registro(id, "solid", serde_json::to_value(s)?)
@@ -1412,7 +1510,8 @@ pub fn catalogo() -> Value {
             entrada("solid","Sólido con fusión y claves","panel-op solid",format!("color, {} modos de fusión ({fusiones_motion}) y opacidad con claves y curva de entrada/salida propia",motion::Blend::TODOS.len()),true,"fuera de la secuencia o claves fuera de cotas"),
             entrada("motion_template","Plantilla motion compartible","panel-op motion_template","composición reutilizable de capas con tiempos relativos, curvas y expresiones; se comparte como archivo firmado y se instancia donde quieras".into(),true,"archivo alterado o instancia fuera de la secuencia"),
             entrada("expression","Expresión segura y enlace entre piezas","panel-op expression","un parámetro gobernado por una fórmula del cuadro y su tiempo, o enlazado a otro parámetro de otra pieza (sigue su opacidad, posición, tamaño o rotación con factor y desplazamiento); acotado y comprobado cuadro a cuadro antes de aprobar".into(),true,"la fórmula o el enlace se salen de cotas en algún cuadro, el origen no existe o hay un ciclo: se abstiene al aprobar, no a mitad de la entrega"),
-            entrada("estilo_animado","Estilo animado programable","panel-op estilo_animado","un elemento que se mete y se anima por programa: entrada y salida con curva propia, pulso de ritmo y seguimiento de la trayectoria predicha del sujeto; mismo estado en revisión y entrega".into(),true,"programa fuera de cotas o predicción que se abstiene: el elemento se retiene y lo dice, nunca inventa trayectoria"),
+            entrada("estilo_animado","Estilo animado programable","panel-op estilo_animado","un elemento que se mete y se anima por programa: entrada y salida con curva propia, pulso de ritmo; mismo estado en revisión y entrega (el seguimiento del sujeto se abstiene declarado hasta conectar su trayectoria)".into(),true,"programa fuera de cotas o seguimiento del sujeto pedido: se abstiene nombrándolo, nunca inventa trayectoria"),
+            entrada("color_profesional","Color profesional (primarias, curvas y secundaria)","panel Color profesional","ruedas primarias, curvas de tono/saturación/luminosidad, cualificador por color y ventana con seguimiento, looks componibles en el mismo grafo de la entrega; scopes de control de calidad sobre el cuadro producido".into(),true,"señal declarada distinta del perfil de trabajo o nodo fuera de cotas: se abstiene nombrándolo, no convierte a ciegas"),
             entrada("scene3d","Escena 3D (cámara, luces y materiales)","panel-op scene3d","objetos y modelos importados con materiales físicos, jerarquía padre-hijo, claves y expresiones por canal, sombras y suavizado de bordes".into(),true,"escena fuera de presupuesto, expresión que se sale de cotas o pieza fuera de la secuencia"),
             entrada("tipografia_cinetica","Tipografía cinética","panel de gráficos","texto animado por palabra y letra con curvas propias, compuesto igual en revisión y entrega".into(),true,"fuente o texto que no se puede componer tal cual: se nombra antes de aplicar"),
             entrada("nodal","Composición nodal","vista nodal del editor","compone por nodos con reconstrucción y cámara estimadas desde el material, con su recibo de medición".into(),false,"material sin evidencia suficiente para reconstruir: se abstiene en vez de inventar geometría"),
@@ -1950,9 +2049,13 @@ mod tests {
             escala_milli: [800, 1000],
             ritmo_bpm: 120,
             pulso_milli: 50,
-            sigue_sujeto: true,
+            sigue_sujeto: false,
         };
         validar_estilo_animado(&e).unwrap();
+        // Con seguimiento pedido se abstiene declarado (sin trayectoria).
+        let mut con_seguimiento = e.clone();
+        con_seguimiento.sigue_sujeto = true;
+        assert!(validar_estilo_animado(&con_seguimiento).is_err());
         // Entra desplazado y transparente; asentado a mitad; sale.
         assert_eq!(e.evaluar(0).opacidad, 0.0);
         assert!((e.evaluar(0).desplazamiento[1] - 0.2).abs() < 1e-9);
@@ -1968,6 +2071,14 @@ mod tests {
         validar_payload("estilo_animado", &payload).unwrap();
         assert!(!motivos_de("estilo_animado", &payload).is_empty());
         assert!(op_estilo_animado("estilo-1", &e).is_ok());
+        // Compone en revisión y entrega: capa motion muestreada
+        // del programa (opacidad del cuadro 45 = 1, fuera abstiene).
+        let registro = registro_de(op_estilo_animado("estilo-1", &e).unwrap());
+        let capas = capas_de_registros(&[registro.clone()], 90).unwrap();
+        assert_eq!(capas.len(), 1);
+        assert!((capas[0].opacity.at(45.) - 1.0).abs() < 1e-6);
+        assert!(capas[0].opacity.at(0.).abs() < 1e-6);
+        assert!(capas_de_registros(&[registro], 60).is_err());
         // Fuera de cotas se abstiene nombrando.
         let mut mal = e.clone();
         mal.ritmo_bpm = 999;

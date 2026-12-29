@@ -60,10 +60,8 @@ pub fn descripcion(nombre: &str) -> (String, String) {
             "Cada material declara quién lo procesa y por qué; nada cambia de manos en silencio.".into(),
         ),
         "nativo" => (
-            format!(
-                "Dentro del editor, sin salir a otro programa: reconocer, previsualizar, medir y entregar {entregas}, con volumen medido y archivo verificado."
-            ),
-            "El material de cámara comprimido solo se reconoce por su cabecera; entregarlo comprimido queda como excepción de compatibilidad declarada.".into(),
+            format!("Dentro del editor: reconocer, medir y entregar {entregas}."),
+            "Fuera de la tabla medida se abstiene diciendo el motivo; la compatibilidad solo entra declarada.".into(),
         ),
         "ffmpeg" => (
             "Compatibilidad para el material y la entrega comprimida de cámara, solo donde el nuestro aún no llega.".into(),
@@ -549,7 +547,7 @@ mod tests {
         let nativo_mp4 = fila(&f, "camara.mp4", "audio");
         assert_eq!(nativo_mp4.motor, None);
         assert!(
-            nativo_mp4.motivo.contains("solo lee la cabecera"),
+            nativo_mp4.motivo.contains("fuera de la tabla medida"),
             "{}",
             nativo_mp4.motivo
         );

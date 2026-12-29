@@ -20,7 +20,7 @@
 //!
 //! Lo que el perfil no entrega se declara en el plan como
 //! abstención nombrada (subtítulos sin pista o no pedidos, y los
-//! contenedores MOV/MKV/WebM/GIF, frontera declarada), antes de
+//! contenedor WebM, frontera declarada), antes de
 //! crear archivos. El MP4 de distribución comprimido se entrega
 //! desde 2026-12-28 (encoders propios medidos, ver
 //! `douno_media_io::distribucion`) con QC por re-decodificación.
@@ -51,6 +51,9 @@ pub enum FormatoEntrega {
     MasterArchivo,
     Mp4Master,
     Mp4Distribucion,
+    MovDistribucion,
+    MkvDistribucion,
+    GifAnimado,
     ImagenesPng,
     AudioSolo,
     SubtitulosSrt,
@@ -59,10 +62,13 @@ pub enum FormatoEntrega {
 }
 
 impl FormatoEntrega {
-    pub const TODOS: [Self; 8] = [
+    pub const TODOS: [Self; 11] = [
         Self::MasterArchivo,
         Self::Mp4Master,
         Self::Mp4Distribucion,
+        Self::MovDistribucion,
+        Self::MkvDistribucion,
+        Self::GifAnimado,
         Self::ImagenesPng,
         Self::AudioSolo,
         Self::SubtitulosSrt,
@@ -74,6 +80,9 @@ impl FormatoEntrega {
             Self::MasterArchivo => "master_archivo",
             Self::Mp4Master => "mp4_master",
             Self::Mp4Distribucion => "mp4_distribucion",
+            Self::MovDistribucion => "mov_distribucion",
+            Self::MkvDistribucion => "mkv_distribucion",
+            Self::GifAnimado => "gif_animado",
             Self::ImagenesPng => "imagenes_png",
             Self::AudioSolo => "audio_solo",
             Self::SubtitulosSrt => "subtitulos_srt",
@@ -88,6 +97,9 @@ impl FormatoEntrega {
             Self::MasterArchivo => "Máster de archivo (Y4M + WAV)",
             Self::Mp4Master => "MP4 máster sin comprimir",
             Self::Mp4Distribucion => "MP4 de distribución (comprimido)",
+            Self::MovDistribucion => "MOV de distribución (comprimido)",
+            Self::MkvDistribucion => "MKV de distribución (comprimido)",
+            Self::GifAnimado => "GIF animado",
             Self::ImagenesPng => "Secuencia de imágenes PNG + sonido",
             Self::AudioSolo => "Sonido solo (WAV)",
             Self::SubtitulosSrt => "Subtítulos SRT",
@@ -106,6 +118,15 @@ impl FormatoEntrega {
             Self::Mp4Distribucion => {
                 "un solo archivo ligero con imagen y sonido, listo para publicar o compartir"
             }
+            Self::MovDistribucion => {
+                "un solo archivo ligero MOV con imagen y sonido, para intercambio profesional"
+            }
+            Self::MkvDistribucion => {
+                "un solo archivo ligero MKV con imagen, sonido y subtítulos dentro"
+            }
+            Self::GifAnimado => {
+                "animación ligera en bucle para compartir; paleta de 256 colores y sin sonido, declarado"
+            }
             Self::ImagenesPng => {
                 "una imagen exacta por cuadro más el sonido, para composición y archivo cuadro a cuadro"
             }
@@ -123,6 +144,9 @@ impl FormatoEntrega {
             Self::MasterArchivo => "master.y4m",
             Self::Mp4Master => "master.mp4",
             Self::Mp4Distribucion => "distribucion.mp4",
+            Self::MovDistribucion => "distribucion.mov",
+            Self::MkvDistribucion => "distribucion.mkv",
+            Self::GifAnimado => "animacion.gif",
             Self::ImagenesPng => "imagenes",
             Self::AudioSolo => "audio.wav",
             Self::SubtitulosSrt => "subtitulos.srt",
@@ -143,28 +167,11 @@ impl FormatoEntrega {
 /// Formatos que este perfil no entrega: se declaran en el plan
 /// con su motivo, nunca se omiten en silencio. (id, nombre de
 /// editor, motivo de la abstención)
-pub const FORMATOS_NO_APLICABLES: &[(&str, &str, &str)] = &[
-    (
-        "mov",
-        "MOV",
-        "contenedor aún no propio: el máster y el MP4 máster cubren archivo e intercambio sin perder elementos",
-    ),
-    (
-        "mkv",
-        "MKV",
-        "contenedor aún no propio: se declara en vez de entregar otro formato fingiendo este",
-    ),
-    (
-        "webm",
-        "WebM",
-        "códecs de distribución aún no propios: se declara en vez de comprimir con otra vía en silencio",
-    ),
-    (
-        "gif",
-        "GIF animado",
-        "formato de distribución aún no propio: la secuencia de imágenes cubre el cuadro a cuadro exacto",
-    ),
-];
+pub const FORMATOS_NO_APLICABLES: &[(&str, &str, &str)] = &[(
+    "webm",
+    "WebM",
+    "códecs de distribución aún no propios (VP9/AV1 + Opus): se declara en vez de comprimir con otra vía en silencio",
+)];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EstadoFila {
@@ -312,23 +319,7 @@ pub struct InformeEntregaUnificada {
 }
 
 fn sha256_archivo(path: &Path) -> Result<ArchivoQc> {
-    let mut f = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65_536];
-    let mut bytes = 0u64;
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        bytes += n as u64;
-    }
-    Ok(ArchivoQc {
-        path: path.to_path_buf(),
-        bytes,
-        sha256: format!("{:x}", hasher.finalize()),
-    })
+    crate::entrega_preset::sha256_archivo(path)
 }
 
 fn qc_error(motivo: String) -> Box<dyn std::error::Error + Send + Sync> {
@@ -507,7 +498,7 @@ fn entregar_con_plan(
                     ..base
                 }
             }
-            FormatoEntrega::Mp4Distribucion => {
+            FormatoEntrega::Mp4Distribucion | FormatoEntrega::MovDistribucion | FormatoEntrega::MkvDistribucion => {
                 let out = &fila.destino;
                 let mut cod = douno_media_io::distribucion::CodificadorDistribucion::crear(
                     ancho, alto, fps_num, fps_den,
@@ -517,7 +508,33 @@ fn entregar_con_plan(
                     y4m.read_ordinal(i, &mut frame)?;
                     cod.cuadro(&frame)?;
                 }
-                let informe_cod = cod.finalizar(out, &pcm.data, pcm.channels)?;
+                let contenedor = match fila.formato {
+                    FormatoEntrega::MovDistribucion => {
+                        douno_media_io::distribucion::ContenedorDistribucion::Mov
+                    }
+                    FormatoEntrega::MkvDistribucion => {
+                        douno_media_io::distribucion::ContenedorDistribucion::Mkv
+                    }
+                    _ => douno_media_io::distribucion::ContenedorDistribucion::Mp4,
+                };
+                let cues_mkv: Vec<(f64, f64, String)> =
+                    if fila.formato == FormatoEntrega::MkvDistribucion {
+                        opciones
+                            .subtitulos
+                            .iter()
+                            .map(|c| {
+                                (
+                                    c.inicio as f64 / 48_000.0,
+                                    c.fin as f64 / 48_000.0,
+                                    c.lineas.join("\n"),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let informe_cod =
+                    cod.finalizar_en(contenedor, out, &pcm.data, pcm.channels, &cues_mkv)?;
                 if informe_cod.cuadros != cuadros {
                     return Err(qc_error(format!(
                         "distribución con {} cuadros ≠ {cuadros} del máster",
@@ -530,7 +547,12 @@ fn entregar_con_plan(
                 // producido (no heredado del máster).
                 let (info, cuadros_dec, audio_dec) = douno_media_io::distribucion::verificar(out)?;
                 let muestras_dec = audio_dec.first().map(|c| c.len()).unwrap_or(0);
-                if info.contenedor != "mp4"
+                if info.contenedor
+                    != match fila.formato {
+                        FormatoEntrega::MovDistribucion => "mov",
+                        FormatoEntrega::MkvDistribucion => "mkv",
+                        _ => "mp4",
+                    }
                     || info.codec_video.as_deref() != Some("H264")
                     || info.codec_audio.as_deref() != Some("Aac")
                     || (info.ancho, info.alto) != (Some(ancho as usize), Some(alto as usize))
@@ -577,8 +599,83 @@ fn entregar_con_plan(
                         if opciones.subtitulos.is_empty() {
                             String::new()
                         } else {
+                            if fila.formato == FormatoEntrega::MkvDistribucion {
+                                format!(
+                                    "; subtítulos ({} cues) dentro del MKV como pista propia",
+                                    opciones.subtitulos.len()
+                                )
+                            } else {
+                                format!(
+                                    "; subtítulos ({} cues) como archivo aparte: dentro del archivo viajan en MKV y en el MP4 máster",
+                                    opciones.subtitulos.len()
+                                )
+                            }
+                        }
+                    ),
+                    ..base
+                }
+            }
+            FormatoEntrega::GifAnimado => {
+                let out = &fila.destino;
+                let retardo = (100u64 * u64::from(fps_den) / u64::from(fps_num)) as u16;
+                if retardo < 2 {
+                    return Err(qc_error(format!(
+                        "GIF a {fps_num}/{fps_den} fps pide retardo menor de 2 centésimas; se declara, no se entrega otro formato fingiendo este"
+                    )));
+                }
+                let mut cuadros_rgb = Vec::with_capacity(y4m.frame_count());
+                let mut frame = Vec::new();
+                for i in 0..y4m.frame_count() {
+                    y4m.read_ordinal(i, &mut frame)?;
+                    cuadros_rgb.push(yuv420_a_rgb(&frame, ancho as usize, alto as usize)?);
+                }
+                {
+                    let mut f = BufWriter::new(
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(out)?,
+                    );
+                    crate::formatos::escribir_gif(&mut f, &cuadros_rgb, ancho, alto, retardo)?;
+                    f.flush()?;
+                }
+                let leido = crate::formatos::leer_gif(&std::fs::read(out)?)?;
+                if (leido.ancho, leido.alto) != (ancho, alto)
+                    || leido.cuadros.len() as u64 != cuadros
+                    || leido.retardos_cs.iter().any(|&r| r != retardo)
+                {
+                    return Err(qc_error(
+                        "GIF releyido no casa con el máster".into(),
+                    ));
+                }
+                for (indices, rgb) in leido.cuadros.iter().zip(&cuadros_rgb) {
+                    let esperado: Vec<u8> = rgb
+                        .chunks_exact(3)
+                        .map(|c| ((c[0] >> 5) << 5) | ((c[1] >> 5) << 2) | (c[2] >> 6))
+                        .collect();
+                    if *indices != esperado {
+                        return Err(qc_error(
+                            "píxeles GIF cuantizados no casan con el máster".into(),
+                        ));
+                    }
+                }
+                QcFormato {
+                    cuadros: Some(cuadros),
+                    muestras: None,
+                    duracion_s: Some(qc.duracion_s),
+                    ancho: Some(ancho),
+                    alto: Some(alto),
+                    fps_num: Some(fps_num),
+                    fps_den: Some(fps_den),
+                    medicion: None,
+                    archivos: vec![sha256_archivo(out)?],
+                    detalle: format!(
+                        "GIF animado releyido exacto: {ancho}×{alto}, {cuadros} cuadros, retardo {retardo} cs, paleta 256 declarada; el sonido no viaja en GIF y queda en los demás formatos{}",
+                        if opciones.subtitulos.is_empty() {
+                            String::new()
+                        } else {
                             format!(
-                                "; subtítulos ({} cues) como archivo aparte: la pista dentro del MP4 comprimido aún no está en esa ruta",
+                                "; subtítulos ({} cues) como archivo aparte",
                                 opciones.subtitulos.len()
                             )
                         }
@@ -741,7 +838,7 @@ fn entregar_con_plan(
         let volumen_no_casa = fila.medicion.as_ref().is_some_and(|m| {
             match (m.integrada_lufs, medicion.integrada_lufs) {
                 (Some(a), Some(b)) => {
-                    if fila.formato == FormatoEntrega::Mp4Distribucion {
+                    if fila.formato.id().ends_with("_distribucion") {
                         (a - b).abs() > 1.0
                     } else {
                         a != b

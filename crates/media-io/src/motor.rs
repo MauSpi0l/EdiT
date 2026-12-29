@@ -261,10 +261,37 @@ fn capacidad_nativa(op: Operacion, path: &Path) -> std::result::Result<String, S
             }
         };
     }
-    // Material de cámara en tabla medida: decodificación nativa.
-    if let Ok(motivo) = camara::capacidad(op, path) {
-        return Ok(motivo);
+    // Imagen PNG (también comprimida ajena): decoder propio
+    // compartido con inflate completo; Adam7 se abstiene nombrado.
+    if std::fs::read(path).is_ok_and(|d| d.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])) {
+        let datos = std::fs::read(path).map_err(|e| e.to_string())?;
+        return match crate::png::png_decodificar_rgba(&datos) {
+            Ok(png) => match op {
+                Operacion::Probe | Operacion::VideoRgb | Operacion::Gris5
+                | Operacion::ProxyPreview => Ok(format!(
+                    "imagen PNG {}×{} decodificada por el motor propio (inflate completo, CRC verificado{})",
+                    png.ancho,
+                    png.alto,
+                    if png.notas.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", png.notas.join("; "))
+                    }
+                )),
+                Operacion::AudioMono48 | Operacion::AudioEstereo48 => {
+                    Err("la imagen PNG no lleva sonido: no se inventa una pista".into())
+                }
+            },
+            Err(e) => Err(format!("imagen PNG fuera de perfil: {e}")),
+        };
     }
+    // Material de cámara en tabla medida: decodificación nativa.
+    // El motivo de rechazo viaja tal cual (códec/duración), no un
+    // genérico falso: la persona lee por qué no entra.
+    let rechazo_camara = match camara::capacidad(op, path) {
+        Ok(motivo) => return Ok(motivo),
+        Err(motivo) => motivo,
+    };
     // ISO-BMFF fuera de tabla: cabecera sí, decodificación no.
     if let Ok(kind) = filmcraft_sniff::inspect(path) {
         if matches!(
@@ -290,15 +317,15 @@ fn capacidad_nativa(op: Operacion, path: &Path) -> std::result::Result<String, S
                 | Operacion::ProxyPreview
                 | Operacion::VideoRgb
                 | Operacion::AudioEstereo48 => {
-                    Err("ISO-BMFF (MP4/MOV): el motor nativo solo lee la cabecera; \
-                     decodificar H.264/HEVC/AAC es hoy de FFmpeg o Craft"
-                        .into())
+                    Err(format!(
+                        "material de cámara fuera de la tabla medida: {rechazo_camara}"
+                    ))
                 }
             };
         }
         if let Some(kind) = kind {
             return Err(format!(
-                "formato {:?} fuera del perfil nativo (Y4M base/extendido / WAV PCM16·24 48 kHz)",
+                "formato {:?} fuera del perfil nativo: {rechazo_camara}",
                 kind
             ));
         }
@@ -444,6 +471,25 @@ pub fn probe_nativo(path: &Path) -> std::result::Result<ProbeNativo, Abstencion>
             fps_den: None,
             cuadros: None,
             canales: Some(2),
+            solo_cabecera: false,
+        });
+    }
+    if let Ok(datos) = std::fs::read(path)
+        && datos.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
+    {
+        let png = crate::png::png_decodificar_rgba(&datos)
+            .map_err(|e| abstencion(e.to_string()))?;
+        return Ok(ProbeNativo {
+            formato: "png",
+            duracion_muestras: 0,
+            tiene_audio: false,
+            tiene_video: true,
+            ancho: Some(png.ancho as usize),
+            alto: Some(png.alto as usize),
+            fps_num: None,
+            fps_den: None,
+            cuadros: Some(1),
+            canales: None,
             solo_cabecera: false,
         });
     }
@@ -801,7 +847,7 @@ mod tests {
         let err =
             decidir(Operacion::AudioMono48, &mp4, Solicitud::Solo(Motor::Nativo)).unwrap_err();
         assert!(
-            err.motivo.contains("solo lee la cabecera"),
+            err.motivo.contains("fuera de la tabla medida"),
             "{}",
             err.motivo
         );

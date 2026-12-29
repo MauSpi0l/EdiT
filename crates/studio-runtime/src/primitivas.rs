@@ -47,7 +47,7 @@ pub const CLASES_CLIP: [&str; 6] = [
 /// Clases atadas a un item gráfico (título/composición), sin fuente de
 /// medio: el item es la identidad y su duración acota los keyframes.
 pub const CLASES_GRAFICO: [&str; 1] = ["title_keyframes"];
-pub const CLASES_SECUENCIA: [&str; 13] = [
+pub const CLASES_SECUENCIA: [&str; 14] = [
     "audio_cleanup",
     "transition",
     "style_reference",
@@ -72,6 +72,8 @@ pub const CLASES_SECUENCIA: [&str; 13] = [
     // Estilo animado programable (ver `panel::EstiloAnimado`):
     // multi-instancia; programa determinista journalado.
     "estilo_animado",
+    // Color profesional (grafo residente journalado): multi-instancia.
+    "color_profesional",
 ];
 
 /// Ámbito de una clase del journal, derivado de las enumeraciones
@@ -146,7 +148,15 @@ pub struct EntregaNativa {
 
 /// Presets de entrega nativa que el journal acepta; el puente los
 /// resuelve con `douno_export::PresetNativo::desde_nombre`.
-pub const PRESETS_ENTREGA_NATIVA: [&str; 4] = ["master_y4m_wav", "mp4_pcm", "png_wav", "mp4_distribucion"];
+pub const PRESETS_ENTREGA_NATIVA: [&str; 7] = [
+    "master_y4m_wav",
+    "mp4_pcm",
+    "png_wav",
+    "mp4_distribucion",
+    "mov_distribucion",
+    "mkv_distribucion",
+    "gif_animado",
+];
 
 fn validar_entrega_nativa(e: &EntregaNativa) -> Result<()> {
     if e.fundido_cruzado_cuadros > 3600 || e.titulos.len() > 64 {
@@ -1142,7 +1152,7 @@ fn validar_payload(r: &Registro, frames: Option<u64>) -> Result<()> {
             let p: PistaSubtitulos = serde_json::from_value(r.payload.clone())?;
             validar_pista(&p)?;
         }
-        "solid" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" => {
+        "solid" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" => {
             crate::panel::validar_payload(&r.clase, &r.payload)?;
         }
         "motor" => {
@@ -1690,7 +1700,7 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
             };
             motivos_pista(&p)
         }
-        "solid" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" => crate::panel::motivos_de(clase, payload),
+        "solid" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" => crate::panel::motivos_de(clase, payload),
         "motor" => crate::panel_motor::motivos_de(payload),
         "entrega_nativa" => {
             let Ok(e) = serde_json::from_value::<EntregaNativa>(payload.clone()) else {
@@ -1734,9 +1744,15 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
                     .map(|f| f.nombre_editor())
                     .collect::<Vec<_>>()
                     .join(", ");
+                // Dos motivos acotados: la lista completa de
+                // formatos sin pasar el presupuesto por motivo.
+                let mitad = formatos.len() / 2;
+                let corte = formatos[..mitad].rfind(", ").unwrap_or(mitad);
                 m.push(format!(
-                    "entrega completa en un solo gesto: {formatos}"
+                    "entrega completa en un solo gesto: {}",
+                    &formatos[..corte]
                 ));
+                m.push(format!("y también: {}", &formatos[corte + 2..]));
                 m.push(
                     "cada formato se verifica tras producirse (geometría, duración, volumen y pico, subtítulos cue a cue, huella de cada archivo); lo que no aplica se declara antes de crear archivos, sin perder elementos"
                         .into(),
@@ -2467,7 +2483,13 @@ pub fn opciones_nativas(
     }
     for r in registros.iter().filter(|r| r.enabled) {
         match r.clase.as_str() {
-            "solid" | "motion_template" | "expression" | "motor" | "scene3d" => {}
+            "solid" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" => {}
+            "color_profesional" => {
+                let g: douno_linear_render::residencia::Grafo =
+                    serde_json::from_value(r.payload.clone())?;
+                crate::panel::validar_color_profesional(&g)?;
+                opciones.grafos_color.push(g);
+            }
             "corrientes" | "style_reference" => {
                 // Plan aplicado: sus efectos ya viven en cortes, capa
                 // Iris, mezcla, τ y pista; el registro es procedencia.

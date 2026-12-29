@@ -4,12 +4,10 @@
 //! `sowt`), con parser propio para QC sobre el archivo producido.
 //!
 //! Declarado sin disfraz:
-//! - El PNG usa zlib con bloques DEFLATE *stored* (sin compresión):
-//!   píxeles exactos, archivo mayor. Es un máster/intercambio, no
-//!   un formato de distribución; comprimir (LZ77+Huffman) es el
-//!   siguiente paso si el tamaño importa. El decoder propio solo
-//!   infla bloques stored (los nuestros); un PNG ajeno comprimido
-//!   se abstiene nombrándolo, nunca se finge leído.
+//! - El PNG escrito usa zlib con bloques DEFLATE *stored* (sin
+//!   compresión): píxeles exactos, archivo mayor, máster de
+//!   intercambio. El decoder propio compartido sí infla PNG ajeno
+//!   comprimido (fijo/dinámico) con CRC/adler verificados.
 //! - El MP4 no lleva encoder de vídeo con pérdida: cada cuadro es
 //!   RGB24 crudo (`raw `, depth 24) y el audio PCM16 little-endian
 //!   (`sowt`) a 48 kHz. Es máster reproducible sin códecs con
@@ -60,7 +58,7 @@ pub const CAPACIDADES: &[CapacidadFormato] = &[
         id: "png_leer_qc",
         nombre_editor: "Verificar las imágenes entregadas",
         descripcion: "relee los PNG producidos y comprueba píxel a píxel que son los prometidos",
-        abstencion: "un PNG ajeno comprimido no se finge leído: se dice y no se verifica a medias",
+        abstencion: "PNG entrelazado (Adam7) se abstiene nombrado; el comprimido normal se lee y verifica entero",
     },
     CapacidadFormato {
         id: "mp4_mux",
@@ -93,6 +91,24 @@ pub const CAPACIDADES: &[CapacidadFormato] = &[
         abstencion: "aún no propio: el ajuste de bitrate fijo no está expuesto por la ruta comprimida, así que se declara antes de crear el archivo y no se entrega otro ajuste fingiendo el pedido",
     },
     CapacidadFormato {
+        id: "gif_animado",
+        nombre_editor: "GIF animado",
+        descripcion: "animación ligera en bucle para compartir, verificada releyendo cada cuadro",
+        abstencion: "paleta de 256 colores declarada: es distribución ligera, no máster; el sonido no viaja en GIF y se declara",
+    },
+    CapacidadFormato {
+        id: "mov_distribucion",
+        nombre_editor: "MOV de distribución (comprimido)",
+        descripcion: "un solo archivo ligero con imagen y sonido para intercambio profesional, verificado re-decodificándolo",
+        abstencion: "geometría impar, mayor que 3840×2160 o más de 120 fps: se declara antes de crear el archivo",
+    },
+    CapacidadFormato {
+        id: "mkv_distribucion",
+        nombre_editor: "MKV de distribución (comprimido)",
+        descripcion: "un solo archivo ligero con imagen, sonido y subtítulos dentro, verificado re-decodificándolo",
+        abstencion: "geometría impar, mayor que 3840×2160 o más de 120 fps: se declara antes de crear el archivo",
+    },
+    CapacidadFormato {
         id: "yuv420_a_rgb",
         nombre_editor: "Color del máster a imagen revisable",
         descripcion: "convierte el color del máster a imagen exacta para PNG y MP4 máster",
@@ -102,25 +118,7 @@ pub const CAPACIDADES: &[CapacidadFormato] = &[
 
 // ---------------------------------------------------------------- CRC/Adler
 
-fn crc32(datos: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in datos {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32).wrapping_sub(crc & 1));
-        }
-    }
-    !crc
-}
 
-fn adler32(datos: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &x in datos {
-        a = (a + u32::from(x)) % 65_521;
-        b = (b + a) % 65_521;
-    }
-    (b << 16) | a
-}
 
 /// YUV420 (convención del perfil nativo: BT.709 rango limitado) a
 /// RGB24 empaquetado, misma conversión que el color en salida
@@ -157,226 +155,28 @@ pub fn yuv420_a_rgb(frame: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
 
 // ---------------------------------------------------------------- PNG
 
-const FIRMA_PNG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-
-fn chunk_png(w: &mut impl Write, tipo: &[u8; 4], datos: &[u8]) -> Result<()> {
-    w.write_all(&u32::try_from(datos.len())?.to_be_bytes())?;
-    w.write_all(tipo)?;
-    w.write_all(datos)?;
-    let mut crc_datos = Vec::with_capacity(4 + datos.len());
-    crc_datos.extend_from_slice(tipo);
-    crc_datos.extend_from_slice(datos);
-    w.write_all(&crc32(&crc_datos).to_be_bytes())?;
-    Ok(())
-}
-
 /// Escribe un PNG RGB24 (8 bit, color tipo 2, sin entrelazar) con
 /// zlib stored: filtro 0 por fila, bloques DEFLATE stored de
 /// ≤65 535 bytes. Píxeles exactos; tamaño declarado mayor que un
 /// PNG comprimido.
 pub fn escribir_png(w: &mut impl Write, rgb: &[u8], ancho: u32, alto: u32) -> Result<()> {
-    if ancho == 0 || alto == 0 || rgb.len() != ancho as usize * alto as usize * 3 {
-        return Err(format!(
-            "abstención de motor: PNG {ancho}×{alto} con {} bytes RGB no casa",
-            rgb.len()
-        )
-        .into());
-    }
-    w.write_all(&FIRMA_PNG)?;
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&ancho.to_be_bytes());
-    ihdr.extend_from_slice(&alto.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8 bit, RGB, deflate, filtro, no entrelazado
-    chunk_png(w, b"IHDR", &ihdr)?;
-    // Datos crudos con byte de filtro 0 por fila.
-    let fila = ancho as usize * 3;
-    let mut crudo = Vec::with_capacity((fila + 1) * alto as usize);
-    for y in 0..alto as usize {
-        crudo.push(0);
-        crudo.extend_from_slice(&rgb[y * fila..(y + 1) * fila]);
-    }
-    let mut zlib = Vec::with_capacity(crudo.len() + crudo.len() / 65_535 * 5 + 6);
-    zlib.extend_from_slice(&[0x78, 0x01]); // zlib, sin compresión declarada
-    let mut resto = &crudo[..];
-    loop {
-        let n = resto.len().min(65_535);
-        let ultimo = n == resto.len();
-        zlib.push(u8::from(ultimo)); // BFINAL, BTYPE=00, alineado a byte
-        zlib.extend_from_slice(&(n as u16).to_le_bytes());
-        zlib.extend_from_slice(&(!(n as u16)).to_le_bytes());
-        zlib.extend_from_slice(&resto[..n]);
-        resto = &resto[n..];
-        if ultimo {
-            break;
-        }
-    }
-    zlib.extend_from_slice(&adler32(&crudo).to_be_bytes());
-    chunk_png(w, b"IDAT", &zlib)?;
-    chunk_png(w, b"IEND", &[])?;
+    w.write_all(&douno_media_io::png::codificar(ancho, alto, rgb, 3)?)?;
     Ok(())
 }
 
-/// Decoder PNG propio para QC: verifica firma, CRC de cada chunk,
-/// IHDR (8 bit RGB/RGBA/gris, no entrelazado) e infla bloques
-/// stored; deshace los cinco filtros. Un PNG con DEFLATE
-/// comprimido se abstiene con motivo (frontera declarada).
-/// Devuelve (ancho, alto, RGB24).
+/// Decoder PNG propio para QC y PNG ajeno: inflate completo
+/// compartido (`douno_media_io::png`: stored/fijo/dinámico, cinco
+/// filtros, 8/16-bit, paleta/tRNS), CRC y adler verificados.
+/// Adam7 se abstiene nombrado. Devuelve (ancho, alto, RGB24);
+/// el alfa se descarta en esta superficie RGB declarada.
 pub fn leer_png(datos: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    if datos.len() < 8 || datos[..8] != FIRMA_PNG {
-        return Err("abstención de motor: no es un PNG (firma)".into());
-    }
-    let (mut ancho, mut alto, mut tipo_color) = (0u32, 0u32, 255u8);
-    let mut idat = Vec::new();
-    let mut pos = 8usize;
-    let mut visto_iend = false;
-    while pos + 12 <= datos.len() {
-        let len = u32::from_be_bytes(datos[pos..pos + 4].try_into().unwrap()) as usize;
-        let tipo: [u8; 4] = datos[pos + 4..pos + 8].try_into().unwrap();
-        let fin = pos + 12 + len;
-        if fin > datos.len() {
-            return Err("abstención de motor: chunk PNG truncado".into());
-        }
-        let cuerpo = &datos[pos + 8..pos + 8 + len];
-        let crc = u32::from_be_bytes(datos[pos + 8 + len..fin].try_into().unwrap());
-        let mut crc_datos = Vec::with_capacity(4 + len);
-        crc_datos.extend_from_slice(&tipo);
-        crc_datos.extend_from_slice(cuerpo);
-        if crc32(&crc_datos) != crc {
-            return Err(format!(
-                "abstención de motor: CRC PNG incorrecto en {}",
-                String::from_utf8_lossy(&tipo)
-            )
-            .into());
-        }
-        match &tipo {
-            b"IHDR" => {
-                if len != 13 || cuerpo[8] != 8 || cuerpo[12] != 0 {
-                    return Err(
-                        "abstención de motor: PNG fuera de perfil (8 bit, no entrelazado)".into(),
-                    );
-                }
-                ancho = u32::from_be_bytes(cuerpo[0..4].try_into().unwrap());
-                alto = u32::from_be_bytes(cuerpo[4..8].try_into().unwrap());
-                tipo_color = cuerpo[9];
-                if !matches!(tipo_color, 0 | 2 | 6) {
-                    return Err(format!(
-                        "abstención de motor: tipo de color PNG {tipo_color} fuera de perfil (gris/RGB/RGBA)"
-                    )
-                    .into());
-                }
-            }
-            b"IDAT" => idat.extend_from_slice(cuerpo),
-            b"IEND" => {
-                visto_iend = true;
-                break;
-            }
-            _ => {}
-        }
-        pos = fin;
-    }
-    if ancho == 0 || !visto_iend || idat.len() < 6 {
-        return Err("abstención de motor: PNG incompleto (IHDR/IDAT/IEND)".into());
-    }
-    // zlib: cabecera de 2 bytes + bloques stored + adler32.
-    if idat[0] & 0x0F != 8 || (u16::from(idat[0]) << 8 | u16::from(idat[1])) % 31 != 0 {
-        return Err("abstención de motor: cabecera zlib PNG inválida".into());
-    }
-    let mut crudo = Vec::new();
-    let mut p = 2usize;
-    loop {
-        if p + 5 > idat.len() {
-            return Err("abstención de motor: DEFLATE PNG truncado".into());
-        }
-        let cabecera = idat[p];
-        if cabecera >> 1 != 0 {
-            return Err(
-                "abstención de motor: PNG con DEFLATE comprimido; el decoder propio solo \
-                 infla bloques stored (los de la secuencia propia)"
-                    .into(),
-            );
-        }
-        let n = u16::from_le_bytes(idat[p + 1..p + 3].try_into().unwrap()) as usize;
-        let n_inv = u16::from_le_bytes(idat[p + 3..p + 5].try_into().unwrap());
-        if n as u16 != !n_inv || p + 5 + n > idat.len() {
-            return Err("abstención de motor: bloque stored PNG corrupto".into());
-        }
-        crudo.extend_from_slice(&idat[p + 5..p + 5 + n]);
-        p += 5 + n;
-        if cabecera & 1 == 1 {
-            break;
-        }
-    }
-    if p + 4 != idat.len()
-        || u32::from_be_bytes(idat[p..p + 4].try_into().unwrap()) != adler32(&crudo)
-    {
-        return Err("abstención de motor: adler32 PNG no casa".into());
-    }
-    let bpp = match tipo_color {
-        0 => 1,
-        2 => 3,
-        _ => 4,
-    };
-    let fila = ancho as usize * bpp;
-    if crudo.len() != (fila + 1) * alto as usize {
-        return Err("abstención de motor: datos PNG no casan con IHDR".into());
-    }
-    // Deshacer filtros por fila.
-    let mut pix = vec![0u8; fila * alto as usize];
-    for y in 0..alto as usize {
-        let filtro = crudo[y * (fila + 1)];
-        let src = &crudo[y * (fila + 1) + 1..(y + 1) * (fila + 1)];
-        let (antes, fila_dst) = pix.split_at_mut(y * fila);
-        let previa: &[u8] = if y == 0 {
-            &[]
-        } else {
-            &antes[(y - 1) * fila..]
-        };
-        for x in 0..fila {
-            let izq = if x >= bpp { fila_dst[x - bpp] } else { 0 };
-            let arr = if y == 0 { 0 } else { previa[x] };
-            let arr_izq = if y == 0 || x < bpp {
-                0
-            } else {
-                previa[x - bpp]
-            };
-            let pred = match filtro {
-                0 => 0,
-                1 => izq,
-                2 => arr,
-                3 => ((u16::from(izq) + u16::from(arr)) / 2) as u8,
-                4 => {
-                    let p = i32::from(izq) + i32::from(arr) - i32::from(arr_izq);
-                    let (pa, pb, pc) = (
-                        (p - i32::from(izq)).abs(),
-                        (p - i32::from(arr)).abs(),
-                        (p - i32::from(arr_izq)).abs(),
-                    );
-                    if pa <= pb && pa <= pc {
-                        izq
-                    } else if pb <= pc {
-                        arr
-                    } else {
-                        arr_izq
-                    }
-                }
-                otro => {
-                    return Err(
-                        format!("abstención de motor: filtro PNG {otro} desconocido").into(),
-                    );
-                }
-            };
-            fila_dst[x] = src[x].wrapping_add(pred);
-        }
-    }
-    let rgb = match tipo_color {
-        2 => pix,
-        0 => pix.iter().flat_map(|&g| [g, g, g]).collect(),
-        _ => pix
-            .chunks_exact(4)
-            .flat_map(|c| [c[0], c[1], c[2]])
-            .collect(),
-    };
-    Ok((ancho, alto, rgb))
+    let png = douno_media_io::png::png_decodificar_rgba(datos)?;
+    let rgb = png
+        .rgba
+        .chunks_exact(4)
+        .flat_map(|c| [c[0], c[1], c[2]])
+        .collect();
+    Ok((png.ancho, png.alto, rgb))
 }
 
 // ---------------------------------------------------------------- MP4 muxer
@@ -1511,5 +1311,386 @@ mod tests {
                 .is_err()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------- GIF
+// GIF89a propio: paleta uniforme 3-3-2 declarada (256 colores,
+// cuantización determinista sin dither), LZW propio, retardo por
+// cuadro en centésimas y bucle infinito. Es distribución ligera,
+// no máster: la cuantización se declara y el QC relee con el
+// decoder propio comprobando cuadros, geometría, retardo y los
+// píxeles cuantizados exactos.
+
+pub struct GifLeido {
+    pub ancho: u32,
+    pub alto: u32,
+    pub retardos_cs: Vec<u16>,
+    /// Índices de paleta por cuadro.
+    pub cuadros: Vec<Vec<u8>>,
+}
+
+fn indice_gif(rgb: [u8; 3]) -> u8 {
+    ((rgb[0] >> 5) << 5) | ((rgb[1] >> 5) << 2) | (rgb[2] >> 6)
+}
+fn paleta_gif() -> Vec<u8> {
+    let mut p = Vec::with_capacity(768);
+    for i in 0..256u16 {
+        let r = ((i >> 5) & 7) as u8;
+        let g = ((i >> 2) & 7) as u8;
+        let b = (i & 3) as u8;
+        p.extend_from_slice(&[(u16::from(r) * 255 / 7) as u8, (u16::from(g) * 255 / 7) as u8, (u16::from(b) * 255 / 3) as u8]);
+    }
+    p
+}
+
+fn lzw_gif(indices: &[u8]) -> Vec<u8> {
+    // Código mínimo 8: clear=256, fin=257, diccionario desde 258.
+    let mut out: Vec<u8> = Vec::new();
+    let (mut acumulador, mut bits) = (0u32, 0u32);
+    let mut emitir = |out: &mut Vec<u8>, codigo: u32, ancho: u32, acumulador: &mut u32, bits: &mut u32| {
+        *acumulador |= codigo << *bits;
+        *bits += ancho;
+        while *bits >= 8 {
+            out.push((*acumulador & 0xFF) as u8);
+            *acumulador >>= 8;
+            *bits -= 8;
+        }
+    };
+    let mut diccionario: std::collections::HashMap<Vec<u8>, u32> = std::collections::HashMap::new();
+    let mut siguiente = 258u32;
+    let mut ancho = 9u32;
+    emitir(&mut out, 256, ancho, &mut acumulador, &mut bits);
+    let mut actual: Vec<u8> = Vec::new();
+    for &px in indices {
+        let mut candidato = actual.clone();
+        candidato.push(px);
+        if candidato.len() == 1 || diccionario.contains_key(&candidato) {
+            actual = candidato;
+            continue;
+        }
+        let codigo = if actual.len() == 1 {
+            u32::from(actual[0])
+        } else {
+            diccionario[&actual]
+        };
+        emitir(&mut out, codigo, ancho, &mut acumulador, &mut bits);
+        if siguiente < 4096 {
+            diccionario.insert(candidato, siguiente);
+            siguiente += 1;
+            if siguiente > (1 << ancho) && ancho < 12 {
+                ancho += 1;
+            }
+        } else {
+            emitir(&mut out, 256, ancho, &mut acumulador, &mut bits);
+            diccionario.clear();
+            siguiente = 258;
+            ancho = 9;
+        }
+        actual = vec![px];
+    }
+    if !actual.is_empty() {
+        let codigo = if actual.len() == 1 {
+            u32::from(actual[0])
+        } else {
+            diccionario[&actual]
+        };
+        emitir(&mut out, codigo, ancho, &mut acumulador, &mut bits);
+    }
+    emitir(&mut out, 257, ancho, &mut acumulador, &mut bits);
+    if bits > 0 {
+        out.push((acumulador & 0xFF) as u8);
+    }
+    out
+}
+
+/// Escribe GIF89a animado desde cuadros RGB24. Retardo en
+/// centésimas (2..=65535); geometría 1..=65535 por lado.
+pub fn escribir_gif(
+    w: &mut impl Write,
+    cuadros_rgb: &[Vec<u8>],
+    ancho: u32,
+    alto: u32,
+    retardo_cs: u16,
+) -> Result<()> {
+    if ancho == 0 || alto == 0 || ancho > 65_535 || alto > 65_535 || cuadros_rgb.is_empty() {
+        return Err(format!(
+            "abstención de motor: GIF {ancho}×{alto} con {} cuadros fuera de perfil",
+            cuadros_rgb.len()
+        )
+        .into());
+    }
+    if retardo_cs < 2 {
+        return Err("abstención de motor: retardo GIF menor de 2 centésimas no se honra en reproductores; se declara".into());
+    }
+    let esperado = ancho as usize * alto as usize * 3;
+    if cuadros_rgb.iter().any(|c| c.len() != esperado) {
+        return Err("abstención de motor: cuadro GIF que no casa con la geometría".into());
+    }
+    w.write_all(b"GIF89a")?;
+    w.write_all(&(ancho as u16).to_le_bytes())?;
+    w.write_all(&(alto as u16).to_le_bytes())?;
+    w.write_all(&[0xF7, 0, 0])?; // paleta global 256, fondo 0
+    w.write_all(&paleta_gif())?;
+    // Bucle infinito NETSCAPE2.0.
+    w.write_all(&[0x21, 0xFF, 11])?;
+    w.write_all(b"NETSCAPE2.0")?;
+    w.write_all(&[3, 1, 0, 0, 0])?;
+    for cuadro in cuadros_rgb {
+        // Graphic Control Extension: retardo, sin transparencia.
+        w.write_all(&[0x21, 0xF9, 4, 0])?;
+        w.write_all(&retardo_cs.to_le_bytes())?;
+        w.write_all(&[0, 0])?;
+        // Image Descriptor sin paleta local.
+        w.write_all(&[0x2C, 0, 0, 0, 0])?;
+        w.write_all(&(ancho as u16).to_le_bytes())?;
+        w.write_all(&(alto as u16).to_le_bytes())?;
+        w.write_all(&[0])?;
+        let indices: Vec<u8> = cuadro
+            .chunks_exact(3)
+            .map(|c| indice_gif([c[0], c[1], c[2]]))
+            .collect();
+        w.write_all(&[8])?; // código LZW mínimo
+        for bloque in lzw_gif(&indices).chunks(255) {
+            w.write_all(&[bloque.len() as u8])?;
+            w.write_all(bloque)?;
+        }
+        w.write_all(&[0])?;
+    }
+    w.write_all(&[0x3B])?;
+    Ok(())
+}
+
+fn deshacer_lzw_gif(datos: &[u8], minimo: u8, esperado: usize) -> Result<Vec<u8>> {
+    if minimo != 8 {
+        return Err(format!(
+            "abstención de motor: GIF con código LZW mínimo {minimo} fuera de perfil (8)"
+        )
+        .into());
+    }
+    let (mut pos, mut bit) = (0usize, 0u32);
+    let mut leer = |ancho: u32, pos: &mut usize, bit: &mut u32| -> Option<u32> {
+        let mut v = 0u32;
+        for i in 0..ancho {
+            if *pos >= datos.len() {
+                return None;
+            }
+            v |= u32::from((datos[*pos] >> *bit) & 1) << i;
+            *bit += 1;
+            if *bit == 8 {
+                *bit = 0;
+                *pos += 1;
+            }
+        }
+        Some(v)
+    };
+    let mut salida: Vec<u8> = Vec::with_capacity(esperado);
+    let mut diccionario: Vec<Vec<u8>> = (0..256).map(|i| vec![i as u8]).collect();
+    diccionario.push(Vec::new()); // 256 clear
+    diccionario.push(Vec::new()); // 257 fin
+    let mut ancho = 9u32;
+    let mut anterior: Option<Vec<u8>> = None;
+    loop {
+        let Some(codigo) = leer(ancho, &mut pos, &mut bit) else {
+            return Err("abstención de motor: GIF LZW truncado".into());
+        };
+        match codigo {
+            256 => {
+                diccionario.truncate(258);
+                ancho = 9;
+                anterior = None;
+            }
+            257 => break,
+            _ => {
+                let entrada = if (codigo as usize) < diccionario.len()
+                    && !diccionario[codigo as usize].is_empty()
+                {
+                    diccionario[codigo as usize].clone()
+                } else if codigo as usize == diccionario.len() {
+                    let prev = anterior
+                        .as_ref()
+                        .ok_or("abstención de motor: GIF LZW sin anterior")?;
+                    let mut e = prev.clone();
+                    e.push(prev[0]);
+                    e
+                } else {
+                    return Err("abstención de motor: GIF LZW código fuera de diccionario".into());
+                };
+                salida.extend_from_slice(&entrada);
+                if salida.len() > esperado {
+                    return Err("abstención de motor: GIF con más píxeles que su geometría".into());
+                }
+                if let Some(prev) = &anterior
+                    && diccionario.len() < 4096
+                {
+                    let mut nueva = prev.clone();
+                    nueva.push(entrada[0]);
+                    diccionario.push(nueva);
+                    if diccionario.len() >= (1usize << ancho) && ancho < 12 {
+                        ancho += 1;
+                    }
+                }
+                anterior = Some(entrada);
+            }
+        }
+    }
+    if salida.len() != esperado {
+        return Err(format!(
+            "abstención de motor: GIF con {} píxeles ≠ {esperado} de su geometría",
+            salida.len()
+        )
+        .into());
+    }
+    Ok(salida)
+}
+
+/// Relee un GIF producido (o compatible en perfil): geometría,
+/// retardos y píxeles índice exactos por cuadro.
+pub fn leer_gif(datos: &[u8]) -> Result<GifLeido> {
+    if datos.len() < 13 || &datos[0..6] != b"GIF89a" && &datos[0..6] != b"GIF87a" {
+        return Err("abstención de motor: no es un GIF (firma)".into());
+    }
+    let ancho = u32::from(u16::from_le_bytes([datos[6], datos[7]]));
+    let alto = u32::from(u16::from_le_bytes([datos[8], datos[9]]));
+    let empaquetado = datos[10];
+    let mut pos = 13usize;
+    if empaquetado & 0x80 != 0 {
+        pos += 3 * (1usize << ((empaquetado & 7) + 1));
+    }
+    let mut retardos = Vec::new();
+    let mut cuadros = Vec::new();
+    let mut retardo = 0u16;
+    loop {
+        let Some(&marca) = datos.get(pos) else {
+            return Err("abstención de motor: GIF truncado sin terminador".into());
+        };
+        pos += 1;
+        match marca {
+            0x3B => break,
+            0x21 => {
+                let etiqueta = *datos
+                    .get(pos)
+                    .ok_or("abstención de motor: extensión GIF truncada")?;
+                pos += 1;
+                if etiqueta == 0xF9 {
+                    let n = *datos.get(pos).ok_or("abstención de motor: GCE truncado")? as usize;
+                    if n >= 3 && pos + 1 + n <= datos.len() {
+                        retardo = u16::from_le_bytes([datos[pos + 2], datos[pos + 3]]);
+                    }
+                    pos += 1 + n;
+                    if datos.get(pos) != Some(&0) {
+                        return Err("abstención de motor: GCE GIF sin terminador".into());
+                    }
+                    pos += 1;
+                } else {
+                    loop {
+                        let n = *datos
+                            .get(pos)
+                            .ok_or("abstención de motor: extensión GIF truncada")?
+                            as usize;
+                        pos += 1;
+                        if n == 0 {
+                            break;
+                        }
+                        pos += n;
+                        if pos > datos.len() {
+                            return Err("abstención de motor: extensión GIF fuera del archivo".into());
+                        }
+                    }
+                }
+            }
+            0x2C => {
+                if pos + 9 > datos.len() {
+                    return Err("abstención de motor: descriptor GIF truncado".into());
+                }
+                let (iw, ih) = (
+                    u32::from(u16::from_le_bytes([datos[pos + 4], datos[pos + 5]])),
+                    u32::from(u16::from_le_bytes([datos[pos + 6], datos[pos + 7]])),
+                );
+                let local = datos[pos + 8];
+                pos += 9;
+                if local & 0x80 != 0 {
+                    pos += 3 * (1usize << ((local & 7) + 1));
+                }
+                if local & 0x40 != 0 {
+                    return Err("abstención de motor: GIF entrelazado fuera de perfil".into());
+                }
+                let minimo = *datos
+                    .get(pos)
+                    .ok_or("abstención de motor: GIF sin código LZW")?;
+                pos += 1;
+                let mut comprimido = Vec::new();
+                loop {
+                    let n = *datos
+                        .get(pos)
+                        .ok_or("abstención de motor: bloques GIF truncados")?
+                        as usize;
+                    pos += 1;
+                    if n == 0 {
+                        break;
+                    }
+                    if pos + n > datos.len() {
+                        return Err("abstención de motor: bloque GIF fuera del archivo".into());
+                    }
+                    comprimido.extend_from_slice(&datos[pos..pos + n]);
+                    pos += n;
+                }
+                if (iw, ih) != (ancho, alto) {
+                    return Err("abstención de motor: cuadro GIF con geometría distinta de la cabecera".into());
+                }
+                cuadros.push(deshacer_lzw_gif(
+                    &comprimido,
+                    minimo,
+                    ancho as usize * alto as usize,
+                )?);
+                retardos.push(retardo);
+            }
+            otro => {
+                return Err(format!(
+                    "abstención de motor: marca GIF {otro:#04x} desconocida"
+                )
+                .into());
+            }
+        }
+    }
+    if cuadros.is_empty() {
+        return Err("abstención de motor: GIF sin cuadros".into());
+    }
+    Ok(GifLeido {
+        ancho,
+        alto,
+        retardos_cs: retardos,
+        cuadros,
+    })
+}
+
+#[cfg(test)]
+mod tests_gif {
+    use super::*;
+    #[test]
+    fn gif_ida_y_vuelta_exacto_con_ruido() {
+        // Ruido determinista: fuerza diccionario LZW ancho.
+        let (w, h, n) = (64u32, 48u32, 6usize);
+        let cuadros: Vec<Vec<u8>> = (0..n)
+            .map(|f| {
+                (0..(w * h * 3) as usize)
+                    .map(|i| ((i.wrapping_mul(37) + f * 91) % 256) as u8)
+                    .collect()
+            })
+            .collect();
+        let mut buf = Vec::new();
+        escribir_gif(&mut buf, &cuadros, w, h, 4).unwrap();
+        let leido = leer_gif(&buf).unwrap();
+        assert_eq!((leido.ancho, leido.alto), (w, h));
+        assert_eq!(leido.retardos_cs, vec![4; n]);
+        for (indices, rgb) in leido.cuadros.iter().zip(&cuadros) {
+            let esperado: Vec<u8> = rgb
+                .chunks_exact(3)
+                .map(|c| ((c[0] >> 5) << 5) | ((c[1] >> 5) << 2) | (c[2] >> 6))
+                .collect();
+            assert_eq!(*indices, esperado);
+        }
+        // Truncado se abstiene, no pánico.
+        assert!(leer_gif(&buf[..buf.len() / 2]).is_err());
     }
 }

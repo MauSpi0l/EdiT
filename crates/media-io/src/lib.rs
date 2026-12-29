@@ -2,6 +2,7 @@ pub mod rust_nativo;
 pub mod camara;
 pub mod distribucion;
 pub mod motor;
+pub mod png;
 pub mod native;
 pub mod preview;
 use douno_core::*;

@@ -20,8 +20,9 @@ use crate::loudness::{InformeLoudness, ObjetivoLoudness, normalizar_loudness};
 use douno_color::{PreviewGrade, advanced::Lut3d};
 use douno_core::*;
 use douno_linear_render::{
-    compositor, dissolve, keying::Keyer, layer_fx::Stabilizer, mask_fx::FeatherMask, retime::Ramp,
-    scene3d::Escena, tracked_mask::TrackedMask,
+    color_pro::scopes_qc, compositor, dissolve, keying::Keyer, layer_fx::Stabilizer,
+    mask_fx::FeatherMask, residencia::Grafo, retime::Ramp, scene3d::Escena,
+    tracked_mask::TrackedMask,
 };
 use douno_media_io::native::{self, PerfilY4m, Pcm, Y4m};
 use douno_motion_graphics as motion;
@@ -701,6 +702,13 @@ pub struct OpcionesNativas {
     /// `native::expandir_desde_canonico` (10-bit exacto `v<<2`,
     /// 4:2:2 replica filas de croma: no inventa detalle).
     pub perfil_salida: PerfilY4m,
+    /// Grafos de color profesional journalados (primarias/curvas/
+    /// secundaria/look del grafo residente), aplicados en orden
+    /// tras grade/LUT y antes de motion, con scopes QC medidos
+    /// sobre el cuadro producido. Señal distinta del perfil de
+    /// trabajo (709 limitado 8-bit) = abstención antes de crear
+    /// archivos.
+    pub grafos_color: Vec<Grafo>,
 }
 
 /// Lo que la entrega nativa publicó, para el informe del llamador.
@@ -830,6 +838,103 @@ fn aplicar_lut(frame: &mut [u8], w: usize, h: usize, lut: &Lut3d, croma: &mut Ve
             .round()
             .clamp(0.0, 255.0) as u8;
     }
+}
+
+/// Aplica los grafos de color profesional a un cuadro YUV420
+/// (709 limitado): pan inferior una vez (normalizar por la señal
+/// declarada), relleno residente en CPU universal tras el
+/// planificador (sin GPU física se abstiene de esa ruta y corre
+/// CPU, declarado en el informe), pan superior una vez con
+/// dither ordenado. Devuelve la descripción con scopes QC del
+/// cuadro producido (instrumentación propia codificada).
+fn aplicar_grafos_color(
+    frame: &mut [u8],
+    w: usize,
+    h: usize,
+    grafos: &[Grafo],
+) -> Result<String> {
+    use douno_linear_render::residencia::{Matriz, Rango, Transferencia};
+    
+    let (cw, ch) = (w / 2, h / 2);
+    let mut descripcion = Vec::new();
+    for grafo in grafos {
+        grafo.validar().map_err(|e| format!("abstención de motor: {e}"))?;
+        let perfil = |s: &douno_linear_render::residencia::Senal| {
+            s.bits == 8
+                && s.matriz == Matriz::Bt709
+                && s.rango == Rango::Limitado
+                && s.transferencia == Transferencia::Bt709
+        };
+        if !perfil(&grafo.entrada) || !perfil(&grafo.salida) {
+            return Err(
+                "abstención de motor: color profesional con señal distinta del perfil de trabajo (709 limitado 8-bit); no se convierte a ciegas"
+                    .into(),
+            );
+        }
+        let mut planificador = douno_linear_render::residencia::planificador_por_defecto();
+        let plan = grafo
+            .compilar(w, h, &mut planificador)
+            .map_err(|e| format!("abstención de motor: {e}"))?;
+        let mut pixeles: Vec<compositor::Pixel> = Vec::with_capacity(w * h);
+        for yy in 0..h {
+            for xx in 0..w {
+                let i = yy * w + xx;
+                let ci = (yy / 2) * cw + xx / 2;
+                let lineal = grafo
+                    .entrada
+                    .normalizar([
+                        u32::from(frame[i]),
+                        u32::from(frame[w * h + ci]),
+                        u32::from(frame[w * h + cw * ch + ci]),
+                    ])
+                    .map_err(|e| format!("abstención de motor: {e}"))?;
+                pixeles.push(compositor::Pixel { rgb: lineal, a: 1.0 });
+            }
+        }
+        let (mut gw, mut gh) = (w, h);
+        grafo
+            .ejecutar_cpu(&mut pixeles, &mut gw, &mut gh)
+            .map_err(|e| format!("abstención de motor: {e}"))?;
+        if (gw, gh) != (w, h) {
+            return Err(
+                "abstención de motor: el grafo de color cambia la geometría de la secuencia; el escalado va en el conform, no en el color"
+                    .into(),
+            );
+        }
+        let scopes = scopes_qc(&pixeles, "entrega");
+        // Pan superior: codificar por píxel y promediar croma 2×2.
+        let mut croma = vec![[0f64; 2]; cw * ch];
+        for yy in 0..h {
+            for xx in 0..w {
+                let i = yy * w + xx;
+                let ci = (yy / 2) * cw + xx / 2;
+                let codigo = grafo
+                    .salida
+                    .codificar(pixeles[i].rgb, xx, yy)
+                    .map_err(|e| format!("abstención de motor: {e}"))?;
+                frame[i] = codigo[0] as u8;
+                croma[ci][0] += f64::from(codigo[1]) / 4.0;
+                croma[ci][1] += f64::from(codigo[2]) / 4.0;
+            }
+        }
+        for ci in 0..cw * ch {
+            frame[w * h + ci] = croma[ci][0].round().clamp(0.0, 255.0) as u8;
+            frame[w * h + cw * ch + ci] = croma[ci][1].round().clamp(0.0, 255.0) as u8;
+        }
+        descripcion.push(format!(
+            "color profesional {} nodos, {} pasadas, ruta {:?} ({}), scopes luma {:.3}..{:.3} media {:.3}, recorte luces {:.3}, legal {}",
+            grafo.nodos.len(),
+            plan.pasadas,
+            plan.ruta,
+            plan.motivo,
+            scopes.luma_min,
+            scopes.luma_max,
+            scopes.luma_media,
+            scopes.recorte_luces,
+            scopes.legal
+        ));
+    }
+    Ok(descripcion.join("; "))
 }
 
 // -------------------------------------------------------- subtítulos
@@ -2675,6 +2780,12 @@ pub fn render_con(
     // Color, subtítulos, fundido y títulos también se validan
     // antes de crear nada.
     let lut = lut_compuesta(opciones)?;
+    // Color profesional validado antes de crear archivos.
+    for grafo in &opciones.grafos_color {
+        grafo
+            .validar()
+            .map_err(|e| format!("abstención de motor: {e}"))?;
+    }
     let formatos = validar_cues(opciones, samples as u64)?;
     let (plan_fundido, fronteras_fundido) = validar_fundido(opciones, &segments)?;
     let plan_transicion = validar_transiciones(p, opciones, &segments, &readers)?;
@@ -2746,6 +2857,7 @@ pub fn render_con(
     )?;
     let mut src = Vec::new();
     let mut dst = vec![0; w * h * 3 / 2];
+    let mut descripcion_color: Option<String> = None;
     // Búfer de expansión solo si la salida es perfil extendido:
     // en base se escribe `dst` tal cual, byte a byte histórico.
     let mut expandido: Vec<u8> = Vec::new();
@@ -2893,6 +3005,12 @@ pub fn render_con(
             if let Some((lut, _)) = &lut {
                 aplicar_lut(&mut dst, w, h, lut, &mut croma);
             }
+            if !opciones.grafos_color.is_empty() {
+                let descripcion = aplicar_grafos_color(&mut dst, w, h, &opciones.grafos_color)?;
+                if descripcion_color.is_none() {
+                    descripcion_color = Some(descripcion);
+                }
+            }
             if let Some(escena) = &escena_motion {
                 aplicar_motion(&mut dst, w, h, t, escena, &mut croma);
             }
@@ -2943,7 +3061,10 @@ pub fn render_con(
     Ok(InformeNativo {
         cuadros: end,
         muestras: samples,
-        color: lut.map(|(_, descripcion)| descripcion),
+        color: match (lut.map(|(_, descripcion)| descripcion), descripcion_color) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.or(b),
+        },
         sidecars_subtitulos: sidecars,
         transiciones,
         estabilizaciones: opciones.estabilizaciones.len(),
@@ -3897,4 +4018,31 @@ mod tests {
         assert!(frame[0] > 190, "izquierda conserva imagen: {}", frame[0]);
         assert!(frame[w - 1] <= 17, "derecha negra: {}", frame[w - 1]);
     }
+    #[test]
+    fn grafo_color_profesional_aplica_con_scopes_y_abstiene() {
+        use douno_linear_render::residencia::{Matriz, Nodo, Rango, Senal, Transferencia};
+        let senal = Senal {
+            bits: 8,
+            matriz: Matriz::Bt709,
+            rango: Rango::Limitado,
+            transferencia: Transferencia::Bt709,
+        };
+        let grafo = Grafo {
+            entrada: senal,
+            nodos: vec![Nodo::Exposicion { ev: 1.0 }],
+            salida: senal,
+        };
+        // Gris medio 100 -> exposición +1 EV sube la luma.
+        let mut frame = vec![100u8; 16 * 16];
+        frame.extend(vec![128u8; 16 * 16 / 2]);
+        let desc = aplicar_grafos_color(&mut frame, 16, 16, &[grafo.clone()]).unwrap();
+        assert!(frame[0] > 100, "luma tras +1EV: {}", frame[0]);
+        assert!(desc.contains("scopes") && desc.contains("pasadas"), "{desc}");
+        // Señal distinta: abstención nombrada, sin convertir a ciegas.
+        let mut mal = grafo;
+        mal.entrada.bits = 10;
+        let mut frame2 = vec![100u8; 16 * 16 * 3 / 2];
+        assert!(aplicar_grafos_color(&mut frame2, 16, 16, &[mal]).is_err());
+    }
+
 }

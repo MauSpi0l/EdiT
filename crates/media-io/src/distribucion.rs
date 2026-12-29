@@ -47,6 +47,15 @@ pub const ALTO_MAX: u32 = 2160;
 /// (1024) + padding del último paquete AAC, declarada.
 pub const TOLERANCIA_MUESTRAS_AUDIO: usize = 2048;
 
+/// Contenedor de distribución: mismos paquetes medidos
+/// (H.264/AAC), marca/estructura propia por formato.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContenedorDistribucion {
+    Mp4,
+    Mov,
+    Mkv,
+}
+
 #[derive(Debug, Clone)]
 pub struct InformeDistribucion {
     pub cuadros: u64,
@@ -177,10 +186,25 @@ impl CodificadorDistribucion {
     /// estéreo) y escribe el MP4 en `out` (no debe existir: lo
     /// garantiza el llamador; aquí se crea/trunca el staging).
     pub fn finalizar(
-        mut self,
+        self,
         out: &Path,
         pcm16: &[i16],
         canales: u16,
+    ) -> Result<InformeDistribucion> {
+        self.finalizar_en(ContenedorDistribucion::Mp4, out, pcm16, canales, &[])
+    }
+
+    /// Cierra en el contenedor pedido. `cues` (inicio_s, fin_s,
+    /// texto) solo viajan dentro del MKV como pista de subtítulos
+    /// propia; en MP4/MOV el llamador los entrega sidecar y lo
+    /// declara (sin pérdida silenciosa).
+    pub fn finalizar_en(
+        mut self,
+        contenedor: ContenedorDistribucion,
+        out: &Path,
+        pcm16: &[i16],
+        canales: u16,
+        cues: &[(f64, f64, String)],
     ) -> Result<InformeDistribucion> {
         if self.cuadros == 0 {
             return Err("abstención de motor: entrega comprimida sin cuadros".into());
@@ -225,83 +249,155 @@ impl CodificadorDistribucion {
         let mut paquetes_a = aenc.encode(&refs);
         paquetes_a.extend(aenc.flush());
 
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(out)?;
-        let mut wr = Mp4Writer::new(f, WriterOptions::new(Brand::Mp4))
-            .map_err(|e| format!("mux de distribución: {e:?}"))?;
-        let avc = AvcConfig::parse(&self.avcc)
-            .map_err(|e| format!("configuración de vídeo de distribución: {e:?}"))?;
-        // Timescale = fps_num*100: duración por cuadro fps_den*100.
-        let ticks = i64::from(self.fps_den) * 100;
-        let mut vcfg = TrackConfig::new(
-            SampleEntry::video(
-                FourCc(*b"avc1"),
-                CodecConfig::Avc(avc),
-                self.ancho as u16,
-                self.alto as u16,
-            ),
-            self.fps_num * 100,
-        );
-        // Edit list: la presentación arranca en 0 pese al reorden B.
-        vcfg.media_start = self.paquetes.iter().map(|p| (p.1 - p.2) * ticks).min();
-        let vt = wr
-            .add_track(vcfg)
-            .map_err(|e| format!("mux de distribución: {e:?}"))?;
-        let mut acfg = TrackConfig::new(
-            SampleEntry::aac(asc, u32::from(canales), SR as u32),
-            SR as u32,
-        );
-        acfg.media_start = Some(i64::from(priming));
-        acfg.roll_distance = Some(-1);
-        let at = wr
-            .add_track(acfg)
-            .map_err(|e| format!("mux de distribución: {e:?}"))?;
-        // Interleave por tiempo de decodificación.
-        let (mut vi, mut ai) = (0usize, 0usize);
-        while vi < self.paquetes.len() || ai < paquetes_a.len() {
-            let tv = if vi < self.paquetes.len() {
-                self.paquetes[vi].2 as f64 * f64::from(self.fps_den) / f64::from(self.fps_num)
-            } else {
-                f64::INFINITY
-            };
-            let ta = if ai < paquetes_a.len() {
-                ai as f64 * 1024.0 / SR as f64
-            } else {
-                f64::INFINITY
-            };
-            if tv <= ta {
-                let (data, pts, dts, key) = &self.paquetes[vi];
-                wr.write_sample(
-                    vt,
-                    WriteSample {
-                        data,
-                        duration: ticks as u32,
-                        composition_offset: ((pts - dts) * ticks) as i32,
-                        is_sync: *key,
-                    },
-                )
-                .map_err(|e| format!("mux de distribución: {e:?}"))?;
-                vi += 1;
-            } else {
-                wr.write_sample(
-                    at,
-                    WriteSample {
-                        data: &paquetes_a[ai],
-                        duration: 1024,
-                        composition_offset: 0,
-                        is_sync: true,
-                    },
-                )
-                .map_err(|e| format!("mux de distribución: {e:?}"))?;
-                ai += 1;
+        match contenedor {
+            ContenedorDistribucion::Mp4 | ContenedorDistribucion::Mov => {
+                let brand = if contenedor == ContenedorDistribucion::Mov {
+                    Brand::Mov
+                } else {
+                    Brand::Mp4
+                };
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(out)?;
+                let mut wr = Mp4Writer::new(f, WriterOptions::new(brand))
+                    .map_err(|e| format!("mux de distribución: {e:?}"))?;
+                let avc = AvcConfig::parse(&self.avcc)
+                    .map_err(|e| format!("configuración de vídeo de distribución: {e:?}"))?;
+                let ticks = i64::from(self.fps_den) * 100;
+                let mut vcfg = TrackConfig::new(
+                    SampleEntry::video(
+                        FourCc(*b"avc1"),
+                        CodecConfig::Avc(avc),
+                        self.ancho as u16,
+                        self.alto as u16,
+                    ),
+                    self.fps_num * 100,
+                );
+                vcfg.media_start = self.paquetes.iter().map(|p| (p.1 - p.2) * ticks).min();
+                let vt = wr
+                    .add_track(vcfg)
+                    .map_err(|e| format!("mux de distribución: {e:?}"))?;
+                let mut acfg = TrackConfig::new(
+                    SampleEntry::aac(asc.clone(), u32::from(canales), SR as u32),
+                    SR as u32,
+                );
+                acfg.media_start = Some(i64::from(priming));
+                acfg.roll_distance = Some(-1);
+                let at = wr
+                    .add_track(acfg)
+                    .map_err(|e| format!("mux de distribución: {e:?}"))?;
+                let (mut vi, mut ai) = (0usize, 0usize);
+                while vi < self.paquetes.len() || ai < paquetes_a.len() {
+                    let tv = if vi < self.paquetes.len() {
+                        self.paquetes[vi].2 as f64 * f64::from(self.fps_den)
+                            / f64::from(self.fps_num)
+                    } else {
+                        f64::INFINITY
+                    };
+                    let ta = if ai < paquetes_a.len() {
+                        ai as f64 * 1024.0 / SR as f64
+                    } else {
+                        f64::INFINITY
+                    };
+                    if tv <= ta {
+                        let (data, pts, dts, key) = &self.paquetes[vi];
+                        wr.write_sample(
+                            vt,
+                            WriteSample {
+                                data,
+                                duration: ticks as u32,
+                                composition_offset: ((pts - dts) * ticks) as i32,
+                                is_sync: *key,
+                            },
+                        )
+                        .map_err(|e| format!("mux de distribución: {e:?}"))?;
+                        vi += 1;
+                    } else {
+                        wr.write_sample(
+                            at,
+                            WriteSample {
+                                data: &paquetes_a[ai],
+                                duration: 1024,
+                                composition_offset: 0,
+                                is_sync: true,
+                            },
+                        )
+                        .map_err(|e| format!("mux de distribución: {e:?}"))?;
+                        ai += 1;
+                    }
+                }
+                wr.finish_faststart()
+                    .map_err(|e| format!("mux de distribución: {e:?}"))?;
+            }
+            ContenedorDistribucion::Mkv => {
+                use craft_media::matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(out)?;
+                let mut opciones = MuxOptions::default();
+                opciones.timestamp_scale = 1_000; // ticks de microsegundo
+                opciones.title = Some("EdiT".into());
+                opciones.writing_app = "EdiT".into();
+                let mut v = TrackSpec::new(TrackKind::Video, "V_MPEG4/ISO/AVC");
+                v.codec_private = self.avcc.clone();
+                v.video_size = Some((self.ancho, self.alto));
+                v.default_duration_ns =
+                    Some(1_000_000_000u64 * u64::from(self.fps_den) / u64::from(self.fps_num));
+                let mut a = TrackSpec::new(TrackKind::Audio, "A_AAC");
+                a.codec_private = asc.clone();
+                a.audio = Some((SR as f64, u64::from(canales), None));
+                a.codec_delay_ns = u64::from(priming as u32) * 1_000_000_000 / SR;
+                let mut pistas = vec![v, a];
+                if !cues.is_empty() {
+                    let mut t = TrackSpec::new(TrackKind::Subtitle, "S_TEXT/UTF8");
+                    t.language = Some("spa".into());
+                    pistas.push(t);
+                }
+                let mut wr = MkvWriter::new(f, pistas, opciones)
+                    .map_err(|e| format!("mux MKV de distribución: {e:?}"))?;
+                let (vt, at) = (0usize, 1usize);
+                let st = if cues.is_empty() { None } else { Some(2usize) };
+                // Orden de decodificación con PTS de presentación:
+                // el reorden B viaja en el timestamp del bloque.
+                let dur_ns =
+                    1_000_000_000i64 * i64::from(self.fps_den) / i64::from(self.fps_num);
+                let mut eventos: Vec<(i64, u8, usize)> = Vec::new();
+                for (i, p) in self.paquetes.iter().enumerate() {
+                    eventos.push((p.2 * dur_ns, 0, i));
+                }
+                for i in 0..paquetes_a.len() {
+                    eventos.push(((i as i64 * 1024 * 1_000_000_000) / SR as i64, 1, i));
+                }
+                eventos.sort_by_key(|e| (e.0, e.1));
+                for (_, tipo, i) in eventos {
+                    if tipo == 0 {
+                        let (data, pts, _, key) = &self.paquetes[i];
+                        wr.write_frame(vt, pts * dur_ns, *key, data, Some(dur_ns as u64))
+                            .map_err(|e| format!("mux MKV de distribución: {e:?}"))?;
+                    } else {
+                        let pts_ns = (i as i64 * 1024 * 1_000_000_000) / SR as i64;
+                        wr.write_frame(at, pts_ns, true, &paquetes_a[i], None)
+                            .map_err(|e| format!("mux MKV de distribución: {e:?}"))?;
+                    }
+                }
+                if let Some(st) = st {
+                    for (inicio, fin, texto) in cues {
+                        let pts_ns = (inicio * 1e9) as i64;
+                        let dur = ((fin - inicio) * 1e9).max(1.0) as u64;
+                        wr.write_frame(st, pts_ns, true, texto.as_bytes(), Some(dur))
+                            .map_err(|e| format!("mux MKV de distribución: {e:?}"))?;
+                    }
+                }
+                wr.finish()
+                    .map_err(|e| format!("mux MKV de distribución: {e:?}"))?;
             }
         }
-        wr.finish_faststart()
-            .map_err(|e| format!("mux de distribución: {e:?}"))?;
         let bytes_v: usize = self.paquetes.iter().map(|p| p.0.len()).sum();
         let bytes_a: usize = paquetes_a.iter().map(|p| p.len()).sum();
         let dur_v = self.cuadros as f64 * f64::from(self.fps_den) / f64::from(self.fps_num);

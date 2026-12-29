@@ -133,14 +133,14 @@ fn un_gesto_entrega_todos_los_formatos_con_qc_por_formato() {
     let p = proyecto(&dir);
     let destino = dir.join("entrega");
     let opciones = opciones_con_cues();
-    // Plan antes de crear nada: 8 formatos entregables (incluido
-    // el MP4 de distribución comprimido propio) y los contenedores
-    // aún no propios declarados como abstención.
+    // Plan antes de crear nada: 11 formatos entregables (MP4/MOV/
+    // MKV de distribución y GIF propios) y solo WebM declarado
+    // como abstención.
     let plan = plan_entrega_unificada(&destino, &opciones).unwrap();
     assert_eq!(plan.entregables().count(), FormatoEntrega::TODOS.len());
     assert!(!destino.exists(), "el plan no crea archivos");
     let abstenciones = plan.abstenciones();
-    for id in ["mov", "mkv", "webm", "gif"] {
+    for id in ["webm"] {
         assert!(
             abstenciones.iter().any(|(a, _, _)| a == id),
             "abstención declarada {id}"
@@ -177,8 +177,8 @@ fn un_gesto_entrega_todos_los_formatos_con_qc_por_formato() {
         .collect();
     assert_eq!(
         con_imagen.len(),
-        4,
-        "máster, MP4 máster, distribución e imágenes"
+        7,
+        "máster, MP4 máster, MP4/MOV/MKV distribución, GIF e imágenes"
     );
     assert!(con_imagen.iter().all(|f| f.cuadros == Some(60)));
     assert!(
@@ -193,8 +193,8 @@ fn un_gesto_entrega_todos_los_formatos_con_qc_por_formato() {
         .collect();
     assert_eq!(
         con_sonido.len(),
-        5,
-        "máster, MP4 máster, distribución, imágenes y sonido solo"
+        7,
+        "máster, MP4 máster, MP4/MOV/MKV distribución, imágenes y sonido solo (GIF sin sonido, declarado)"
     );
     assert!(con_sonido.iter().all(|f| f.muestras == Some(96_000)));
     let lufs: Vec<f64> = con_sonido
@@ -205,7 +205,7 @@ fn un_gesto_entrega_todos_los_formatos_con_qc_por_formato() {
     // su volumen tras re-decodificar y casa dentro de 1 LU.
     for fila in &con_sonido {
         let l = fila.medicion.as_ref().unwrap().integrada_lufs.unwrap();
-        if fila.formato.id() == "mp4_distribucion" {
+        if fila.formato.id().ends_with("_distribucion") {
             assert!(
                 (l - lufs[0]).abs() <= 1.0,
                 "distribución {l} vs máster {}",
@@ -231,6 +231,9 @@ fn un_gesto_entrega_todos_los_formatos_con_qc_por_formato() {
         "master.wav",
         "master.mp4",
         "distribucion.mp4",
+        "distribucion.mov",
+        "distribucion.mkv",
+        "animacion.gif",
         "audio.wav",
         "subtitulos.srt",
         "subtitulos.vtt",
@@ -261,7 +264,7 @@ fn abstenciones_declaradas_antes_de_crear_archivos() {
     let destino = dir.join("entrega");
     let opciones = OpcionesNativas::default();
     let plan = plan_entrega_unificada(&destino, &opciones).unwrap();
-    assert_eq!(plan.entregables().count(), 5);
+    assert_eq!(plan.entregables().count(), 8);
     assert!(!destino.exists());
     let informe = entregar_todo(&p, &destino, false, &opciones).unwrap();
     for fila in &informe.filas {
