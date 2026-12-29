@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 /// Clases nuevas del panel; multi-instancia (varios sólidos/plantillas/
 /// expresiones conviven, a diferencia de las propuestas de secuencia
 /// únicas como corrientes o la pista de subtítulos).
-pub const CLASES_PANEL: [&str; 9] = [
+pub const CLASES_PANEL: [&str; 11] = [
     "solid",
     "humo_titulo",
     "motion_template",
@@ -45,6 +45,9 @@ pub const CLASES_PANEL: [&str; 9] = [
     "estilo_animado",
     "color_profesional",
     "plantilla_escena",
+    // Paquete D: anuncio de mapa y anuncio de producto programables.
+    "motion_mapa",
+    "motion_anuncio",
 ];
 const MAX_DURACION: u64 = 3600; // 2 min a 30 fps por pieza del panel
 const MAX_CAPAS_PLANTILLA: usize = 64;
@@ -1226,6 +1229,14 @@ pub fn validar_payload(clase: &str, payload: &Value) -> Result<()> {
             let p: PlantillaEscena = serde_json::from_value(payload.clone())?;
             validar_plantilla_escena(&p)
         }
+        "motion_mapa" => {
+            let a: AnuncioMapa = serde_json::from_value(payload.clone())?;
+            validar_anuncio_mapa(&a)
+        }
+        "motion_anuncio" => {
+            let a: AnuncioProductoPanel = serde_json::from_value(payload.clone())?;
+            validar_anuncio_producto(&a)
+        }
         _ => Err(err(format!("Clase de panel desconocida: {clase}"))),
     }
 }
@@ -1477,6 +1488,44 @@ pub fn capas_de_registros(
                         opacity: motion::Scalar::Constant(1.),
                         blend: motion::Blend::desde_nombre(&parte.blend).unwrap(),
                     });
+                }
+            }
+            "motion_mapa" => {
+                let a: AnuncioMapa = serde_json::from_value(r.payload.clone())?;
+                validar_anuncio_mapa(&a)?;
+                let fin = a.start.checked_add(a.escena.duracion)
+                    .ok_or_else(|| err("Anuncio de mapa: desbordamiento de frames"))?;
+                if fin > frames {
+                    return Err(err(format!(
+                        "Anuncio de mapa {} fuera de la secuencia ({fin} > {frames} frames)",
+                        r.id
+                    )));
+                }
+                let (escena, _) = a.escena.generar().map_err(err)?;
+                for mut capa in escena.layers {
+                    capa.id = format!("panel:{}:{}", r.id, capa.id);
+                    capa.start += a.start;
+                    capa.end += a.start;
+                    capas.push(capa);
+                }
+            }
+            "motion_anuncio" => {
+                let a: AnuncioProductoPanel = serde_json::from_value(r.payload.clone())?;
+                validar_anuncio_producto(&a)?;
+                let fin = a.start.checked_add(a.anuncio.duracion)
+                    .ok_or_else(|| err("Anuncio de producto: desbordamiento de frames"))?;
+                if fin > frames {
+                    return Err(err(format!(
+                        "Anuncio de producto {} fuera de la secuencia ({fin} > {frames} frames)",
+                        r.id
+                    )));
+                }
+                let (escena, _) = a.anuncio.generar().map_err(err)?;
+                for mut capa in escena.layers {
+                    capa.id = format!("panel:{}:{}", r.id, capa.id);
+                    capa.start += a.start;
+                    capa.end += a.start;
+                    capas.push(capa);
                 }
             }
             _ => {}
@@ -1740,6 +1789,54 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
                 )]
             })
         }
+        "motion_mapa" => {
+            serde_json::from_value::<AnuncioMapa>(payload.clone()).map_or(vec![], |a| {
+                let informe = a.escena.generar().map(|(_, i)| i).ok();
+                vec![
+                    format!(
+                        "anuncio de mapa hacia «{}»: buscador que teclea, ruta luminosa, tarjetas flotantes y lema «{}», {:.0} s a {} BPM desde el cuadro {}",
+                        a.escena.destino,
+                        a.escena.lema,
+                        a.escena.duracion as f64 / a.escena.fps as f64,
+                        a.escena.bpm,
+                        a.start
+                    ),
+                    informe.map_or_else(
+                        || "sin informe de calidad".into(),
+                        |i| format!(
+                            "{} capas, cortes en los cuadros {:?} al ritmo (error máx. {:.0} ms), contraste de texto {:.1}:1",
+                            i.capas, i.cortes, i.error_ritmo_max_ms, i.contraste_texto
+                        ),
+                    ),
+                ]
+            })
+        }
+        "motion_anuncio" => {
+            serde_json::from_value::<AnuncioProductoPanel>(payload.clone()).map_or(vec![], |a| {
+                let revision = a.anuncio.generar().ok().map(|(escena, _)| {
+                    motion::director::revisar_diseno(&escena, a.anuncio.ancho, a.anuncio.fps)
+                });
+                vec![
+                    format!(
+                        "anuncio de «{}» desde logo y {} fotos: producto 3D que gira, beneficios y llamada «{}», {:.0} s a {} BPM desde el cuadro {}",
+                        a.anuncio.marca,
+                        a.anuncio.fotos.len(),
+                        a.anuncio.llamada,
+                        a.anuncio.duracion as f64 / a.anuncio.fps as f64,
+                        a.anuncio.bpm,
+                        a.start
+                    ),
+                    revision.map_or_else(
+                        || "sin revisión de diseño".into(),
+                        |r| format!(
+                            "revisión de diseño determinista: {}/100 con {} hallazgos",
+                            r.puntaje,
+                            r.hallazgos.len()
+                        ),
+                    ),
+                ]
+            })
+        }
         _ => vec![],
     }
 }
@@ -1797,6 +1894,51 @@ pub fn op_pick_whip(id: &str, p: &PiezaExpresion) -> Result<commands::Edit> {
         ));
     }
     op_registro(id, "expression", serde_json::to_value(p)?)
+}
+
+
+// ------------------------------------------------- anuncio de mapa/producto
+/// Anuncio de mapa programable (paquete D): pin propio, buscador
+/// con tecleo, mapa procedural, ruta luminosa, tarjetas flotantes,
+/// cámara orbital y lema al ritmo. Parámetros journalados; la
+/// escena se genera determinista al componer, igual en revisión y
+/// entrega, y deshacer restaura el documento exacto.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AnuncioMapa {
+    pub start: u64,
+    pub escena: motion::mapa::MapaMotion,
+}
+
+/// Anuncio de producto desde logo+fotos (paquete D): hook de marca,
+/// producto 3D procedural orbitando, fotos con beneficio y llamada,
+/// con director de timing y revisión de diseño determinista.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AnuncioProductoPanel {
+    pub start: u64,
+    pub anuncio: motion::director::AnuncioProducto,
+}
+
+pub fn validar_anuncio_mapa(a: &AnuncioMapa) -> Result<()> {
+    a.escena.validar().map_err(err)?;
+    // Genera una vez para abstener al aprobar, no al entregar.
+    a.escena.generar().map_err(err)?;
+    Ok(())
+}
+
+pub fn validar_anuncio_producto(a: &AnuncioProductoPanel) -> Result<()> {
+    a.anuncio.validar().map_err(err)?;
+    a.anuncio.generar().map_err(err)?;
+    Ok(())
+}
+
+pub fn op_mapa(id: &str, a: &AnuncioMapa) -> Result<commands::Edit> {
+    op_registro(id, "motion_mapa", serde_json::to_value(a)?)
+}
+
+pub fn op_anuncio(id: &str, a: &AnuncioProductoPanel) -> Result<commands::Edit> {
+    op_registro(id, "motion_anuncio", serde_json::to_value(a)?)
 }
 
 // -------------------------------------------------------------- catálogo
@@ -1860,7 +2002,7 @@ pub fn catalogo() -> Value {
             {"nombre": "Escenas", "piezas": ["Plantilla de escena", "Compartir plantillas", "Estilo por referencia", "Corrientes", "Importar flujo autorizado"]},
             {"nombre": "Color", "piezas": ["Color profesional", "Cuentagotas de escena", "Capas de ajuste", "Igualar cámaras"]},
             {"nombre": "Efectos", "piezas": ["Recorte por color", "Máscaras", "Seguimiento", "Transiciones", "Pila de efectos"]},
-            {"nombre": "Movimiento", "piezas": ["Estilo animado", "Plantilla motion", "Expresiones y enlaces", "Escena 3D", "Composición por fotograma"]},
+            {"nombre": "Movimiento", "piezas": ["Estilo animado", "Plantilla motion", "Anuncio de mapa", "Anuncio de producto", "Expresiones y enlaces", "Escena 3D", "Composición por fotograma"]},
             {"nombre": "Sonido", "piezas": ["Limpieza de diálogo", "Volumen de la mezcla", "Subtítulos", "Transcribir voz a texto", "Alinear texto a la voz"]},
             {"nombre": "Entrega", "piezas": ["Entregar todo", "Presets con control de calidad", "Medición"]},
         ],
@@ -1973,6 +2115,8 @@ pub fn catalogo() -> Value {
             entrada("estilo_animado","Estilo animado programable","panel-op estilo_animado","un elemento que se mete y se anima por programa: entrada y salida con curva propia, pulso de ritmo; mismo estado en revisión y entrega (el seguimiento del sujeto se abstiene declarado hasta conectar su trayectoria)".into(),true,"programa fuera de cotas o seguimiento del sujeto pedido: se abstiene nombrándolo, nunca inventa trayectoria"),
             entrada("color_profesional","Color profesional (primarias, curvas y secundaria)","panel Color profesional","ruedas primarias, curvas de tono/saturación/luminosidad, cualificador por color y ventana con seguimiento, looks componibles en el mismo grafo de la entrega; scopes de control de calidad sobre el cuadro producido".into(),true,"señal declarada distinta del perfil de trabajo o nodo fuera de cotas: se abstiene nombrándolo, no convierte a ciegas"),
             entrada("plantilla_escena","Plantilla de escena ajustable y compartible","panel-op plantilla_escena","escena por partes medidas que puedes mover si algo no ajusta, con velocidad y paleta del plan de adaptación; se comparte entre usuarios como archivo propio firmado, sin cuenta ni nube, y al importarla la personalizas con inventario de lo que se conserva".into(),true,"parte fija, movimiento fuera del cuadro medido o archivo alterado: se abstiene nombrándolo, nunca se pierde un elemento en silencio"),
+            entrada("motion_mapa","Anuncio de mapa","panel-op motion_mapa","pin propio, barra de búsqueda que teclea el destino, mapa estilizado que se genera solo, ruta luminosa que se dibuja, tarjetas flotantes, cámara que orbita y lema al ritmo de la música; cambias destino, textos, colores, duración y ritmo y se rehace entero, igual en revisión y entrega".into(),true,"destino o textos fuera de cotas, carácter sin glifo en la fuente propia o anuncio fuera de la secuencia: se abstiene nombrándolo"),
+            entrada("motion_anuncio","Anuncio de producto desde logo y fotos","panel-op motion_anuncio","con tu marca, tus fotos y tres beneficios arma el anuncio vertical completo: entrada de logo, producto en 3D que gira con su etiqueta, fotos con movimiento y botón final, todo cortado al ritmo y revisado por reglas de diseño medibles antes de aprobar".into(),true,"textos o fotos fuera de cotas, producto imposible o anuncio fuera de la secuencia: se abstiene nombrándolo"),
             entrada("scene3d","Escena 3D (cámara, luces y materiales)","panel-op scene3d","objetos y modelos importados con materiales físicos, jerarquía padre-hijo, claves y expresiones por canal, sombras y suavizado de bordes".into(),true,"escena fuera de presupuesto, expresión que se sale de cotas o pieza fuera de la secuencia"),
             entrada("ingenieria_compositiva","Composición por fotograma, texto a la voz y flujo autorizado","ingenieria_compositiva: interpolar/resorte/secuencia, alinear_texto_voz, grafo tipado, manifiesto HLS/DASH","un elemento entra con resorte e interpolación por fotograma en su secuencia; la voz del video se transcribe a texto en español con proveedor local opcional y cues por programación dinámica con turnos para revisión; un texto ya transcrito se alinea a la voz medida palabra a palabra; las operaciones se ordenan como grafo tipado fusionando las puntuales en una pasada; un flujo propio o autorizado se importa eligiendo rendición con el motivo a la vista".into(),true,"sin voz medida no se inventan tiempos; grafo con ciclo o puertos mezclados se nombra; flujo protegido se rechaza y se ofrece importarlo como archivo por la vía oficial"),
             entrada("tipografia_cinetica","Tipografía cinética","panel de gráficos","texto animado por palabra y letra con curvas propias, compuesto igual en revisión y entrega".into(),true,"fuente o texto que no se puede componer tal cual: se nombra antes de aplicar"),

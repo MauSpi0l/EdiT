@@ -47,7 +47,7 @@ pub const CLASES_CLIP: [&str; 6] = [
 /// Clases atadas a un item gráfico (título/composición), sin fuente de
 /// medio: el item es la identidad y su duración acota los keyframes.
 pub const CLASES_GRAFICO: [&str; 1] = ["title_keyframes"];
-pub const CLASES_SECUENCIA: [&str; 16] = [
+pub const CLASES_SECUENCIA: [&str; 18] = [
     "audio_cleanup",
     "transition",
     "style_reference",
@@ -78,6 +78,10 @@ pub const CLASES_SECUENCIA: [&str; 16] = [
     // Plantilla de escena ajustable/compartible (ver `panel`):
     // multi-instancia, partes medidas movibles.
     "plantilla_escena",
+    // Anuncio de mapa y de producto programables (paquete D):
+    // multi-instancia; la escena se genera al componer.
+    "motion_mapa",
+    "motion_anuncio",
 ];
 
 /// Ámbito de una clase del journal, derivado de las enumeraciones
@@ -1161,7 +1165,7 @@ fn validar_payload(r: &Registro, frames: Option<u64>) -> Result<()> {
             let p: PistaSubtitulos = serde_json::from_value(r.payload.clone())?;
             validar_pista(&p)?;
         }
-        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" => {
+        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" => {
             crate::panel::validar_payload(&r.clase, &r.payload)?;
         }
         "motor" => {
@@ -1709,7 +1713,7 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
             };
             motivos_pista(&p)
         }
-        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" => crate::panel::motivos_de(clase, payload),
+        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" => crate::panel::motivos_de(clase, payload),
         "motor" => crate::panel_motor::motivos_de(payload),
         "entrega_nativa" => {
             let Ok(e) = serde_json::from_value::<EntregaNativa>(payload.clone()) else {
@@ -2548,7 +2552,7 @@ fn opciones_nativas_interna(
     }
     for r in registros.iter().filter(|r| r.enabled) {
         match r.clase.as_str() {
-            "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" => {}
+            "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" => {}
             "color_profesional" => {
                 let g: douno_linear_render::residencia::Grafo =
                     serde_json::from_value(r.payload.clone())?;
