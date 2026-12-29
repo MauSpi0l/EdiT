@@ -10,7 +10,7 @@ on:
     branches: ['main','integration/**','development/**','feature/**','release/**']
     paths: ['.github/workflows/professional-ci.yml','docs/SPATIAL-R11.md','crates/**','Cargo.toml','Cargo.lock','demo/**','examples/**']
   pull_request:
-    branches: ['main','integration/**']
+    branches: ['main','integration/**','experimental/progressive-timing']
 permissions:
   contents: read
 concurrency:
@@ -34,8 +34,8 @@ jobs:
           ref: ${{ inputs.source_ref || github.sha }}
       - name: Install verified toolchain
         run: |
-          rustup toolchain install 1.85.0 --profile minimal
-          rustup override set 1.85.0
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup override set 1.95.0
           rustc -Vv
           cargo -V
       - name: Prepare media tools (Linux)
@@ -80,8 +80,8 @@ jobs:
           }
       - name: Toolchain and lock
         run: |
-          rustup toolchain install 1.85.0 --profile minimal
-          rustup override set 1.85.0
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup override set 1.95.0
           rustc -Vv
           cargo -V
       - name: Install media provider and resolve direct executable
@@ -200,8 +200,8 @@ jobs:
         with:
           ref: ${{ inputs.source_ref || github.sha }}
       - run: |
-          rustup toolchain install 1.85.0 --profile minimal
-          rustup override set 1.85.0
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup override set 1.95.0
       - run: cargo check --locked -p douno -p douno-studio --features douno/gpu,douno/native-audio,douno-studio/gpu,douno-studio/native-audio,douno-studio/desktop
 
   color-studio-exact:
@@ -230,17 +230,17 @@ jobs:
         with:
           node-version: 22
       - run: node scripts/test-color-studio-c1.mjs
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib color_intelligence::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib color_calibration::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib spatial_color::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib creative_color::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib auto_color::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib pro_color::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib color_program::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib filmcraft_scopes::'
-      - run: 'cargo +1.85.0 test --locked -p douno-studio --lib timeline_scopes::'
-      - run: 'cargo +1.85.0 test --locked -p douno-studio --lib timeline_color::'
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib color_intelligence::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib color_calibration::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib spatial_color::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib creative_color::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib auto_color::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib pro_color::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib color_program::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib filmcraft_scopes::'
+      - run: 'cargo +1.95.0 test --locked -p douno-studio --lib timeline_scopes::'
+      - run: 'cargo +1.95.0 test --locked -p douno-studio --lib timeline_color::'
       - if: runner.os == 'Linux'
         run: bash scripts/prepare-ubuntu-media.sh
       - if: runner.os == 'Windows'
@@ -253,4 +253,4 @@ jobs:
           "DOUNO_FFMPEG=$($bin.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "DOUNO_FFPROBE=$(Join-Path $bin.DirectoryName 'ffprobe.exe')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Real color workflow through journal and export
-        run: cargo +1.85.0 test --locked -p douno-studio --test production color_studio_visual_roundtrip -- --ignored --nocapture
+        run: cargo +1.95.0 test --locked -p douno-studio --test production color_studio_visual_roundtrip -- --ignored --nocapture
