@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::{HashMap, HashSet}, env, fs::{self, File, OpenOptions}, io::{self, Read, Write, BufReader, Seek, SeekFrom}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, SystemTime, UNIX_EPOCH}};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-pub const VERSION: &str = "0.9.3";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod connector;
 pub mod migration;
 pub mod commands;
