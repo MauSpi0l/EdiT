@@ -151,7 +151,7 @@ pub struct EntregaNativa {
 
 /// Presets de entrega nativa que el journal acepta; el puente los
 /// resuelve con `douno_export::PresetNativo::desde_nombre`.
-pub const PRESETS_ENTREGA_NATIVA: [&str; 7] = [
+pub const PRESETS_ENTREGA_NATIVA: [&str; 9] = [
     "master_y4m_wav",
     "mp4_pcm",
     "png_wav",
@@ -159,6 +159,8 @@ pub const PRESETS_ENTREGA_NATIVA: [&str; 7] = [
     "mov_distribucion",
     "mkv_distribucion",
     "gif_animado",
+    "mp4_hdr10",
+    "webm_distribucion",
 ];
 
 fn validar_entrega_nativa(e: &EntregaNativa) -> Result<()> {

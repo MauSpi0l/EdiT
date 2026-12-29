@@ -31,6 +31,7 @@ pub(super) struct Panel {
     pub reference: Option<PathBuf>,
     pub page: usize,
     pub samples: std::collections::VecDeque<u128>,
+    pub predictor: douno_performance::planificador::Predictor,
     pub issues: Vec<usize>,
     pub automatic: bool,
     pub limit: u128,
@@ -54,12 +55,21 @@ impl Panel {
             self.samples.pop_front();
         }
         self.samples.push_back(ms);
+        self.predictor.observar(ms as f64);
         self.slow = if ms > self.limit.max(80) {
             self.slow.saturating_add(1)
         } else {
             0
         };
-        self.automatic && self.slow >= 3
+        // Predictivo: un cuadro lento + tendencia que supera el
+        // límite aligera ya, sin esperar a encadenar tres lentos.
+        let anticipado = self.predictor.observaciones >= 5
+            && self.slow >= 1
+            && self
+                .predictor
+                .predecir()
+                .is_some_and(|p| p > self.limit.max(80) as f64);
+        self.automatic && (self.slow >= 3 || anticipado)
     }
     pub fn performance(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(&mut self.automatic, "Aligerar vista si tarda demasiado");
@@ -71,7 +81,22 @@ impl Panel {
             self.limit = ms.into();
             self.slow = 0;
         }
-        ui.small("Tras tres cuadros lentos se desactiva la resolución nativa del visor. La exportación conserva su calidad.");
+        ui.small("Si la tendencia anticipa cuadros lentos se desactiva la resolución nativa del visor antes de encadenarlos. La exportación conserva su calidad.");
+        if let Some(predicho) = self.predictor.predecir() {
+            let precision = self.predictor.precision().map_or_else(
+                || "sin error medido todavía".to_string(),
+                |(n, medio, p95)| {
+                    format!(
+                        "error medio {:.0} % · P95 {:.0} % en {n} vistas",
+                        medio * 100.0,
+                        p95 * 100.0
+                    )
+                },
+            );
+            ui.label(format!(
+                "Siguiente vista ≈ {predicho:.0} ms · {precision}"
+            ));
+        }
         let mut xs: Vec<_> = self.samples.iter().copied().collect();
         xs.sort_unstable();
         if !xs.is_empty() {
@@ -84,6 +109,7 @@ impl Panel {
         }
         if ui.button("Reiniciar medición").clicked() {
             self.samples.clear();
+            self.predictor = Default::default();
             self.slow = 0;
         }
     }

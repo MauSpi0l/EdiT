@@ -1,5 +1,5 @@
-//! Material de cámara (MP4/MOV/MKV/MXF) decodificado por el motor
-//! propio sin FFmpeg.
+//! Material de cámara (MP4/MOV/MKV/WebM/MXF/AVI/MPEG-TS/PS/Ogg)
+//! decodificado por el motor propio sin FFmpeg.
 //!
 //! Códecs/contenedores: crates `craft-media`, `craft-video` y
 //! `craft-audio` de FilmCraft/craft-libs (MIT OR Apache-2.0, pin en
@@ -7,14 +7,30 @@
 //! medida contra FFmpeg el 2026-12-28: H.264/HEVC bit-exactos
 //! 8/10-bit 4:2:0 y 4:2:2, ProRes ±1 LSB, AAC-LC, MKV, MXF MPEG-2.
 //!
+//! Reconocimiento universal 2026-12-28 (corpus FFmpeg 2 s/50 cuadros/
+//! 96 000 muestras, gate `tests/codecs_universal.rs` con
+//! `EDit_CODECS_DIR`): contenedores AVI, MPEG-TS, MPEG-PS y Ogg
+//! además de MP4/MOV/MKV/WebM (por DocType EBML)/MXF; vídeo VP8,
+//! VP9, AV1, DNxHD/DNxHR, MJPEG y FFV1 (solo intra con range coder:
+//! inter y Golomb-Rice abstienen con motivo en `capacidad`); audio
+//! Opus, MP3, MP2, AC-3, E-AC-3, ALAC, Vorbis, FLAC y PCM además de
+//! AAC, en contenedor y suelto. Cuadros y muestras exactos contra
+//! ffprobe/ffmpeg en todo el corpus (la cuantización de trama
+//! MP2/AC-3/E-AC-3 y el padding MP3-en-AVI/AAC-en-TS coinciden con
+//! lo que entrega FFmpeg). El formato se elige por contenido
+//! (magic/demux), nunca por extensión. Sin symphonia (MPL): FLAC y
+//! Vorbis-en-Matroska van por paquetes propios.
+//!
 //! Profesionalización 2026-12-28 (rechazos cerrados):
 //! - **Memoria acotada**: el demux lee por rangos (`ByteSource`
 //!   sobre `File`); ya no se carga el archivo entero a RAM. Cada
-//!   muestra se lee con seek al decodificarla. Excepción declarada:
-//!   `audio48` usa `craft_audio::decode(&[u8])`, API de slice.
+//!   muestra se lee con seek al decodificarla (unidades MPEG por
+//!   `read_unit`, paquetes Ogg por rangos). Excepción declarada: la
+//!   ruta de archivo de `audio48` usa `craft_audio::decode(&[u8])`.
 //! - **VFR real**: cada muestra lleva PTS/duración normalizados a
 //!   muestras de 48 kHz desde la escala del contenedor (timescale
-//!   ISO-BMFF, timebase Matroska, edit rate MXF). El muestreo
+//!   ISO-BMFF, timebase Matroska, edit rate MXF, scale/rate AVI,
+//!   PTS 90 kHz MPEG con origen común A/V, granule Ogg). El muestreo
 //!   gris/RGB/proxy elige el cuadro cuyo PTS cubre cada instante,
 //!   no un índice CFR supuesto. MKV/MXF ya reportan duración real
 //!   (antes 0: el tope de 1800 s no les aplicaba).
@@ -26,6 +42,7 @@
 //!   infiere por geometría y se declara la inferencia. La conversión
 //!   YUV→RGB usa coeficientes 601/709/2020 y rango limitado/completo
 //!   según esa autoridad (antes: 601 limitado fijo).
+//!
 //! Fuera de la tabla medida se abstiene con motivo; nunca sustituye
 //! en silencio. La superficie no nombra esta plomería.
 
@@ -50,6 +67,10 @@ pub struct InfoCamara {
     pub codec_audio: Option<String>,
     /// Autoridad de color declarada/inferida, en lenguaje de editor.
     pub color: String,
+    /// Señal HDR completa declarada (PQ/HLG BT.2020), si el
+    /// contenedor la declara entera; `None` = SDR o señal
+    /// incompleta (nunca se infiere HDR por geometría).
+    pub hdr: Option<String>,
     /// true si los PTS no son uniformes (VFR detectado por señal).
     pub vfr: bool,
 }
@@ -82,8 +103,13 @@ impl ColorAutoridad {
             9 => "BT.2020",
             _ => "BT.601",
         };
+        let hdr = match (self.primarias, self.transferencia, self.matriz) {
+            (Some(9), Some(16), 9) => " HDR PQ",
+            (Some(9), Some(18), 9) => " HDR HLG",
+            _ => "",
+        };
         format!(
-            "{m} rango {} · {}",
+            "{m}{hdr} rango {} · {}",
             if self.rango_completo {
                 "completo"
             } else {
@@ -91,6 +117,16 @@ impl ColorAutoridad {
             },
             self.fuente
         )
+    }
+    /// Señal HDR completa y declarada (primarias 2020 +
+    /// transferencia PQ/HLG + matriz 2020). Incompleta = None:
+    /// la ruta HDR se abstiene nombrándolo, no adivina.
+    pub fn senal_hdr(&self) -> Option<&'static str> {
+        match (self.primarias, self.transferencia, self.matriz) {
+            (Some(9), Some(16), 9) => Some("HDR PQ BT.2020"),
+            (Some(9), Some(18), 9) => Some("HDR HLG BT.2020"),
+            _ => None,
+        }
     }
     /// YUV 8-bit → RGB con la matriz/rango de la autoridad.
     fn a_rgb(&self, y: u8, u: u8, v: u8) -> (u8, u8, u8) {
@@ -120,7 +156,7 @@ impl ColorAutoridad {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Muestra {
     offset: u64,
     size: u32,
@@ -128,6 +164,24 @@ struct Muestra {
     pts: i64,
     dur: u64,
     sync: bool,
+    /// Rangos físicos cuando la muestra no es contigua (paquete Ogg
+    /// que cruza páginas). Vacío: un solo rango `offset..offset+size`.
+    /// En MPEG-TS/PS `offset` es el índice de unidad dentro de su
+    /// pista y la lectura va por `mpegts::File::read_unit`.
+    partes: Vec<(u64, u32)>,
+}
+
+impl Muestra {
+    fn simple(offset: u64, size: u32, pts: i64, dur: u64, sync: bool) -> Self {
+        Self {
+            offset,
+            size,
+            pts,
+            dur,
+            sync,
+            partes: Vec::new(),
+        }
+    }
 }
 
 struct Pista {
@@ -136,11 +190,77 @@ struct Pista {
     es_video: bool,
     duracion_muestras: u64,
     color: Option<ColorAutoridad>,
+    /// Muestras 48 kHz de priming/pre-skip que el contenedor declara
+    /// no presentadas (CodecDelay MKV, edit inicial ISO-BMFF).
+    salto_muestras: u64,
+    /// Índice de stream en `Fuente::mpeg` (solo MPEG-TS/PS).
+    mpeg: Option<usize>,
+    /// Nombre del códec cuando `params.codec` es `Unknown` (DTS…),
+    /// para que la abstención diga qué es.
+    motivo: Option<String>,
+}
+
+impl Pista {
+    fn nueva(
+        params: craft_media::CodecParams,
+        muestras: Vec<Muestra>,
+        es_video: bool,
+        color: Option<ColorAutoridad>,
+    ) -> Self {
+        let duracion_muestras = muestras
+            .iter()
+            .map(|m| m.pts.max(0) as u64 + m.dur)
+            .max()
+            .unwrap_or(0);
+        Self {
+            params,
+            muestras,
+            es_video,
+            duracion_muestras,
+            color,
+            salto_muestras: 0,
+            mpeg: None,
+            motivo: None,
+        }
+    }
 }
 
 struct Fuente {
     contenedor: &'static str,
     pistas: Vec<Pista>,
+    /// Demux MPEG-TS/PS retenido: sus unidades no son rangos
+    /// contiguos del archivo y se leen con `read_unit`.
+    mpeg: Option<Box<craft_media::mpegts::File>>,
+}
+
+/// Lee los bytes de una muestra (rango, partes Ogg o unidad MPEG).
+fn leer_muestra(
+    file: &std::fs::File,
+    fuente: &Fuente,
+    pista: &Pista,
+    m: &Muestra,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
+    buf.clear();
+    if let (Some(mpeg), Some(stream)) = (&fuente.mpeg, pista.mpeg) {
+        *buf = mpeg
+            .read_unit(file, stream, m.offset as usize)
+            .map_err(|e| format!("unidad MPEG ilegible: {e:?}"))?;
+        return Ok(());
+    }
+    if m.partes.is_empty() {
+        buf.resize(m.size as usize, 0);
+        file.read_at(m.offset, buf)
+            .map_err(|e| format!("muestra fuera del archivo: {e}"))?;
+    } else {
+        for &(offset, size) in &m.partes {
+            let desde = buf.len();
+            buf.resize(desde + size as usize, 0);
+            file.read_at(offset, &mut buf[desde..])
+                .map_err(|e| format!("muestra fuera del archivo: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Escala ticks→muestras 48 kHz con aritmética entera exacta.
@@ -371,33 +491,35 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                 let muestras: Vec<Muestra> = t
                     .samples
                     .iter()
-                    .map(|s| Muestra {
-                        offset: s.offset,
-                        size: s.size,
-                        pts: a_muestras(s.pts, 1, ts),
-                        dur: a_muestras(i64::from(s.duration), 1, ts).max(0) as u64,
-                        sync: s.is_sync,
+                    .map(|s| {
+                        Muestra::simple(
+                            s.offset,
+                            s.size,
+                            a_muestras(s.pts, 1, ts),
+                            a_muestras(i64::from(s.duration), 1, ts).max(0) as u64,
+                            s.is_sync,
+                        )
                     })
                     .collect();
-                let duracion = muestras
-                    .iter()
-                    .map(|m| m.pts.max(0) as u64 + m.dur)
-                    .max()
-                    .unwrap_or(0);
-                Pista {
-                    params: t.codec_params(),
+                let color = colr.or_else(|| {
+                    let params = t.codec_params();
+                    if params.codec == CodecId::H264 {
+                        color_sps_h264(&params.extradata)
+                    } else {
+                        None
+                    }
+                });
+                let mut pista = Pista::nueva(
+                    t.codec_params(),
                     muestras,
-                    es_video: matches!(t.kind, craft_media::isobmff::TrackKind::Video),
-                    duracion_muestras: duracion,
-                    color: colr.or_else(|| {
-                        let params = t.codec_params();
-                        if params.codec == CodecId::H264 {
-                            color_sps_h264(&params.extradata)
-                        } else {
-                            None
-                        }
-                    }),
+                    matches!(t.kind, craft_media::isobmff::TrackKind::Video),
+                    color,
+                );
+                // Edit inicial con media_time > 0: priming no presentado.
+                if let Some(e) = t.edits.iter().find(|e| e.media_time > 0) {
+                    pista.salto_muestras = a_muestras(e.media_time, 1, ts).max(0) as u64;
                 }
+                pista
             })
             .collect();
         return Ok((
@@ -405,6 +527,7 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
             Fuente {
                 contenedor: if movie.is_quicktime { "mov" } else { "mp4" },
                 pistas,
+                mpeg: None,
             },
         ));
     }
@@ -418,19 +541,16 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                 let muestras: Vec<Muestra> = t
                     .samples
                     .iter()
-                    .map(|s| Muestra {
-                        offset: s.offset,
-                        size: s.size,
-                        pts: a_muestras(s.pts, num, den),
-                        dur: a_muestras(s.duration as i64, num, den).max(0) as u64,
-                        sync: s.keyframe,
+                    .map(|s| {
+                        Muestra::simple(
+                            s.offset,
+                            s.size,
+                            a_muestras(s.pts, num, den),
+                            a_muestras(s.duration as i64, num, den).max(0) as u64,
+                            s.keyframe,
+                        )
                     })
                     .collect();
-                let duracion = muestras
-                    .iter()
-                    .map(|m| m.pts.max(0) as u64 + m.dur)
-                    .max()
-                    .unwrap_or(0);
                 let color =
                     t.video
                         .as_ref()
@@ -442,20 +562,21 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                             transferencia: c.transfer_characteristics.map(|p| p as u8),
                             fuente: "declarado en el contenedor (Colour)",
                         });
-                Pista {
-                    es_video: params.codec.is_video(),
-                    params,
-                    muestras,
-                    duracion_muestras: duracion,
-                    color,
-                }
+                let es_video = t.kind == craft_media::matroska::TrackKind::Video;
+                let mut pista = Pista::nueva(params, muestras, es_video, color);
+                // CodecDelay: priming/pre-skip declarado no presentado.
+                pista.salto_muestras =
+                    (u128::from(t.codec_delay_ns) * u128::from(SR) / 1_000_000_000) as u64;
+                pista
             })
             .collect();
         return Ok((
             file,
             Fuente {
-                contenedor: "mkv",
+                // DocType EBML manda: webm es el subconjunto, no otro demux.
+                contenedor: if f.is_webm() { "webm" } else { "mkv" },
                 pistas,
+                mpeg: None,
             },
         ));
     }
@@ -470,29 +591,37 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                     u64::try_from(t.edit_rate.den).unwrap_or(1).max(1),
                     u64::try_from(t.edit_rate.num).unwrap_or(1).max(1),
                 );
-                let muestras: Vec<Muestra> = t
-                    .samples
-                    .iter()
-                    .map(|s| Muestra {
-                        offset: s.offset,
-                        size: s.size,
-                        pts: a_muestras(s.pts, num, den),
-                        dur: a_muestras(1, num, den).max(0) as u64,
-                        sync: s.key,
-                    })
-                    .collect();
-                let duracion = muestras
-                    .iter()
-                    .map(|m| m.pts.max(0) as u64 + m.dur)
-                    .max()
-                    .unwrap_or(0);
-                Pista {
-                    es_video: params.codec.is_video(),
-                    params,
-                    muestras,
-                    duracion_muestras: duracion,
-                    color: None,
-                }
+                // Imagen en `samples` (edit units); sonido en
+                // `chunks` contiguos con su primer sample frame.
+                let rate = u64::from(params.sample_rate.unwrap_or(48_000).max(1));
+                let muestras: Vec<Muestra> = if t.samples.is_empty() && !t.chunks.is_empty() {
+                    t.chunks
+                        .iter()
+                        .map(|c| Muestra {
+                            offset: c.offset,
+                            size: u32::try_from(c.size).unwrap_or(u32::MAX),
+                            pts: a_muestras(c.first_sample as i64, 1, rate),
+                            dur: a_muestras(c.samples as i64, 1, rate).max(0) as u64,
+                            sync: true,
+                            partes: Vec::new(),
+                        })
+                        .collect()
+                } else {
+                    t.samples
+                        .iter()
+                        .map(|s| {
+                            Muestra::simple(
+                                s.offset,
+                                s.size,
+                                a_muestras(s.pts, num, den),
+                                a_muestras(1, num, den).max(0) as u64,
+                                s.key,
+                            )
+                        })
+                        .collect()
+                };
+                let es_video = t.kind == craft_media::mxf::TrackKind::Picture;
+                Pista::nueva(params, muestras, es_video, None)
             })
             .collect();
         return Ok((
@@ -500,16 +629,287 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
             Fuente {
                 contenedor: "mxf",
                 pistas,
+                mpeg: None,
             },
         ));
     }
-    Err("contenedor no reconocido como MP4/MOV/MKV/MXF".into())
+    if let Ok(f) = craft_media::avi::open(&file) {
+        use craft_media::avi::StreamKind;
+        let pistas = f
+            .streams
+            .iter()
+            .filter(|st| matches!(st.kind, StreamKind::Video | StreamKind::Audio))
+            .map(|st| {
+                // Segundos = unidades * scale/rate. Vídeo: un chunk por
+                // unidad. Audio: los chunks reparten `length` unidades
+                // en proporción a sus bytes (duración real del strh).
+                let (scale, rate) = (u64::from(st.scale.max(1)), u64::from(st.rate.max(1)));
+                let total_bytes: u64 = st.chunks.iter().map(|c| u64::from(c.size)).sum();
+                let mut cum_bytes = 0u64;
+                let muestras: Vec<Muestra> = st
+                    .chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let pts = if st.kind == StreamKind::Video || total_bytes == 0 {
+                            a_muestras(i64::from(st.start) + i as i64, scale, rate)
+                        } else {
+                            let unidades = i128::from(st.start) * i128::from(total_bytes)
+                                + i128::from(st.length) * i128::from(cum_bytes);
+                            let v = unidades * i128::from(scale) * i128::from(SR)
+                                / (i128::from(total_bytes) * i128::from(rate));
+                            v.clamp(0, i128::from(i64::MAX)) as i64
+                        };
+                        cum_bytes += u64::from(c.size);
+                        let dur = if st.kind == StreamKind::Video {
+                            a_muestras(1, scale, rate).max(0) as u64
+                        } else if total_bytes > 0 {
+                            let v = i128::from(st.length)
+                                * i128::from(c.size)
+                                * i128::from(scale)
+                                * i128::from(SR)
+                                / (i128::from(total_bytes) * i128::from(rate));
+                            v.max(0) as u64
+                        } else {
+                            0
+                        };
+                        Muestra::simple(c.offset, c.size, pts, dur, c.key)
+                    })
+                    .collect();
+                Pista::nueva(
+                    st.codec_params(),
+                    muestras,
+                    st.kind == StreamKind::Video,
+                    None,
+                )
+            })
+            .collect();
+        return Ok((
+            file,
+            Fuente {
+                contenedor: "avi",
+                pistas,
+                mpeg: None,
+            },
+        ));
+    }
+    if let Ok(f) = craft_media::mpegts::open(&file) {
+        use craft_media::mpegts::{Format, Kind};
+        // Origen común: el PTS (90 kHz) menor de las pistas A/V, para
+        // que la línea de tiempo arranque ~0 conservando el sync A/V.
+        let origen = f
+            .streams
+            .iter()
+            .filter(|st| matches!(st.kind(), Kind::Video | Kind::Audio))
+            .flat_map(|st| st.units.iter().filter_map(|u| u.pts))
+            .min()
+            .unwrap_or(0);
+        let mut pistas = Vec::new();
+        for (idx, st) in f.streams.iter().enumerate() {
+            if !matches!(st.kind(), Kind::Video | Kind::Audio) || st.units.is_empty() {
+                continue;
+            }
+            // Duración por unidad: paso mediano entre anclas PTS
+            // dividido por las unidades que separan (un PES puede
+            // llevar varias tramas AAC y solo la primera trae PTS).
+            let anclas: Vec<(usize, i64)> = st
+                .units
+                .iter()
+                .enumerate()
+                .filter_map(|(i, u)| u.pts.map(|p| (i, p)))
+                .collect();
+            // Con PTS en todas las unidades (vídeo con B-frames) el
+            // paso sale de los PTS ordenados; con anclas escasas
+            // (audio en PES) se divide por las unidades que separan.
+            let mut pasos: Vec<i64> = if anclas.len() == st.units.len() {
+                let mut ordenados: Vec<i64> = anclas.iter().map(|a| a.1).collect();
+                ordenados.sort_unstable();
+                ordenados
+                    .windows(2)
+                    .map(|w| w[1] - w[0])
+                    .filter(|d| *d > 0)
+                    .collect()
+            } else {
+                anclas
+                    .windows(2)
+                    .filter_map(|w| {
+                        let (di, dp) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+                        (di > 0 && dp > 0).then(|| dp / di as i64)
+                    })
+                    .collect()
+            };
+            pasos.sort_unstable();
+            let delta = pasos.get(pasos.len() / 2).copied().unwrap_or(3600).max(1);
+            let dur = a_muestras(delta, 1, 90_000).max(1) as u64;
+            let mut ultimo = origen - delta;
+            let muestras: Vec<Muestra> = st
+                .units
+                .iter()
+                .enumerate()
+                .map(|(i, u)| {
+                    let pts90 = u.pts.unwrap_or_else(|| ultimo + delta);
+                    ultimo = pts90;
+                    Muestra::simple(
+                        i as u64,
+                        u.size,
+                        a_muestras(pts90 - origen, 1, 90_000),
+                        dur,
+                        u.key,
+                    )
+                })
+                .collect();
+            let mut params = st.codec_params();
+            // MPEG audio: la capa va en la cabecera de trama, no en el
+            // PMT (codec_id dice Mp2 siempre). Se refina por contenido.
+            if st.codec == craft_media::mpegts::Codec::MpegAudio
+                && let Ok(bytes) = f.read_unit(&file, idx, 0)
+                && bytes.len() >= 2
+                && bytes[0] == 0xFF
+                && bytes[1] & 0xE0 == 0xE0
+            {
+                params.codec = match (bytes[1] >> 1) & 0x3 {
+                    3 => CodecId::Mp1,
+                    2 => CodecId::Mp2,
+                    1 => CodecId::Mp3,
+                    _ => params.codec,
+                };
+            }
+            let mut pista = Pista::nueva(params, muestras, st.kind() == Kind::Video, None);
+            pista.mpeg = Some(idx);
+            if pista.params.codec == CodecId::Unknown {
+                pista.motivo = Some(st.codec.name());
+            }
+            pistas.push(pista);
+        }
+        let contenedor = match f.format {
+            Format::Ts { .. } => "mpegts",
+            Format::Ps { .. } => "mpegps",
+        };
+        return Ok((
+            file,
+            Fuente {
+                contenedor,
+                pistas,
+                mpeg: Some(Box::new(f)),
+            },
+        ));
+    }
+    if let Ok(f) = craft_media::ogg::open(&file) {
+        let pistas = f
+            .streams
+            .iter()
+            .map(|st| {
+                let params = st.codec_params();
+                // Granule = posición final del último paquete de la
+                // página. Opus cuenta a 48 kHz con pre-skip incluido;
+                // Vorbis/FLAC a su frecuencia. Entre anclas de granule
+                // el fin de cada paquete se interpola por índice
+                // (sync aproximado declarado; el audio se decodifica
+                // por la ruta de archivo que aplica pre-skip exacto).
+                let rate = u64::from(params.sample_rate.unwrap_or(48_000).max(1));
+                let preskip: i64 = if params.codec == CodecId::Opus && params.extradata.len() >= 12
+                {
+                    i64::from(u16::from_le_bytes([
+                        params.extradata[10],
+                        params.extradata[11],
+                    ]))
+                } else {
+                    0
+                };
+                let a48 = |granule: i64| -> i64 {
+                    if params.codec == CodecId::Opus {
+                        (granule - preskip).max(0)
+                    } else {
+                        a_muestras(granule, 1, rate).max(0)
+                    }
+                };
+                let n = st.packets.len();
+                let mut fines = vec![0i64; n];
+                let (mut desde, mut base) = (0usize, 0i64);
+                for (i, pk) in st.packets.iter().enumerate() {
+                    if let Some(g) = pk.granule {
+                        let fin = a48(g);
+                        let span = (i + 1 - desde) as i64;
+                        for (k, slot) in fines.iter_mut().enumerate().take(i + 1).skip(desde) {
+                            *slot = base + (fin - base) * (k + 1 - desde) as i64 / span.max(1);
+                        }
+                        desde = i + 1;
+                        base = fin;
+                    }
+                }
+                // Cola sin granule: 20 ms por paquete (estimación).
+                for slot in fines.iter_mut().skip(desde) {
+                    base += 960;
+                    *slot = base;
+                }
+                let mut anterior = 0i64;
+                let muestras: Vec<Muestra> = st
+                    .packets
+                    .iter()
+                    .zip(&fines)
+                    .map(|(pk, &fin)| {
+                        let pts = anterior;
+                        anterior = fin;
+                        Muestra {
+                            offset: pk.parts.first().map(|p| p.0).unwrap_or(0),
+                            size: pk.size,
+                            pts,
+                            dur: (fin - pts).max(0) as u64,
+                            // Audio: todo sync. Theora: bit 0x40 del
+                            // primer byte marca inter-frame.
+                            sync: params.codec != CodecId::Theora || pk.prefix[0] & 0x40 == 0,
+                            partes: pk.parts.clone(),
+                        }
+                    })
+                    .collect();
+                let es_video = params.codec.is_video();
+                Pista::nueva(params, muestras, es_video, None)
+            })
+            .collect();
+        return Ok((
+            file,
+            Fuente {
+                contenedor: "ogg",
+                pistas,
+                mpeg: None,
+            },
+        ));
+    }
+    Err("contenedor no reconocido como MP4/MOV/MKV/WebM/MXF/AVI/MPEG-TS/PS/Ogg".into())
 }
 
+/// Tabla medida de vídeo: solo entra lo que decodificó conforme
+/// contra FFmpeg (cuadros exactos) en el corpus 2026-12-28.
 fn video_medida(codec: CodecId) -> bool {
     matches!(
         codec,
-        CodecId::H264 | CodecId::Hevc | CodecId::ProRes | CodecId::Mpeg2Video
+        CodecId::H264
+            | CodecId::Hevc
+            | CodecId::ProRes
+            | CodecId::Mpeg2Video
+            | CodecId::Vp8
+            | CodecId::Vp9
+            | CodecId::Av1
+            | CodecId::Dnxhd
+            | CodecId::Mjpeg
+            | CodecId::Ffv1
+    )
+}
+
+/// Tabla medida de audio, misma regla que `video_medida`.
+fn audio_medida(codec: CodecId) -> bool {
+    matches!(
+        codec,
+        CodecId::Aac
+            | CodecId::Opus
+            | CodecId::Mp3
+            | CodecId::Mp2
+            | CodecId::Ac3
+            | CodecId::Eac3
+            | CodecId::Alac
+            | CodecId::Vorbis
+            | CodecId::Flac
+            | CodecId::Pcm
     )
 }
 
@@ -532,7 +932,10 @@ fn es_vfr(pista: &Pista) -> bool {
 pub fn inspeccionar(path: &Path) -> std::result::Result<InfoCamara, String> {
     let (_file, fuente) = abrir(path)?;
     let video = fuente.pistas.iter().find(|p| p.es_video);
-    let audio = fuente.pistas.iter().find(|p| !p.es_video);
+    let audio = fuente
+        .pistas
+        .iter()
+        .find(|p| !p.es_video && (p.params.codec.is_audio() || p.motivo.is_some()));
     let duracion = fuente
         .pistas
         .iter()
@@ -553,6 +956,7 @@ pub fn inspeccionar(path: &Path) -> std::result::Result<InfoCamara, String> {
         tiene_audio: audio.is_some(),
         codec_audio: audio.map(|p| format!("{:?}", p.params.codec)),
         color: color.descripcion(),
+        hdr: color.senal_hdr().map(str::to_owned),
         vfr: video.is_some_and(es_vfr),
     })
 }
@@ -561,14 +965,17 @@ pub fn capacidad(op: super::motor::Operacion, path: &Path) -> std::result::Resul
     use super::motor::Operacion::*;
     let (_file, fuente) = abrir(path)?;
     let video = fuente.pistas.iter().find(|p| p.es_video);
-    let audio = fuente.pistas.iter().find(|p| !p.es_video);
+    let audio = fuente
+        .pistas
+        .iter()
+        .find(|p| !p.es_video && (p.params.codec.is_audio() || p.motivo.is_some()));
     let duracion = fuente
         .pistas
         .iter()
         .map(|p| p.duracion_muestras)
         .max()
         .unwrap_or(0);
-    let larga = duracion > MAX_SEGUNDOS * u64::from(SR);
+    let larga = duracion > MAX_SEGUNDOS * SR;
     match op {
         Probe => Ok(format!(
             "material de cámara {}: {} pista(s) legibles por el motor propio",
@@ -576,32 +983,54 @@ pub fn capacidad(op: super::motor::Operacion, path: &Path) -> std::result::Resul
             fuente.pistas.len()
         )),
         Gris5 | ProxyPreview | VideoRgb => match video {
-            Some(p) if video_medida(p.params.codec) && !larga => Ok(format!(
-                "material de cámara {} {}×{}: se decodifica en el motor propio, sin proveedor externo",
-                fuente.contenedor.to_uppercase(),
-                p.params.width.unwrap_or(0),
-                p.params.height.unwrap_or(0)
-            )),
+            // En tabla pero variante no soportada (p. ej. FFV1
+            // Golomb-Rice): abstención con motivo, no promesa falsa.
+            Some(p) if video_medida(p.params.codec) && !larga => {
+                // FFV1 medido solo intra (range coder): con cuadros
+                // inter el contenedor lo declara en sus flags sync.
+                if p.params.codec == CodecId::Ffv1 && p.muestras.iter().any(|m| !m.sync) {
+                    return Err(
+                        "códec de vídeo Ffv1 con cuadros inter fuera de la tabla medida                          (solo intra con range coder)"
+                            .into(),
+                    );
+                }
+                match craft_video::TrackDecoder::new(&p.params) {
+                    Ok(_) => Ok(format!(
+                        "material de cámara {} {}×{}: se decodifica en el motor propio, sin proveedor externo",
+                        fuente.contenedor.to_uppercase(),
+                        p.params.width.unwrap_or(0),
+                        p.params.height.unwrap_or(0)
+                    )),
+                    Err(e) => Err(format!(
+                        "códec de vídeo {:?} en variante fuera de la tabla medida: {e:?}",
+                        p.params.codec
+                    )),
+                }
+            }
             Some(_p) if larga => Err(format!(
                 "material de cámara de más de {MAX_SEGUNDOS} s: el análisis nativo se abstiene por presupuesto declarado"
             )),
             Some(p) => Err(format!(
-                "códec de vídeo {:?} fuera de la tabla medida del motor propio",
-                p.params.codec
+                "códec de vídeo {} fuera de la tabla medida del motor propio",
+                p.motivo
+                    .clone()
+                    .unwrap_or_else(|| format!("{:?}", p.params.codec))
             )),
             None => Err("el material no lleva pista de imagen".into()),
         },
         AudioMono48 | AudioEstereo48 => match audio {
-            Some(p) if p.params.codec == CodecId::Aac && !larga => Ok(
-                "audio de cámara AAC: se decodifica en el motor propio, sin proveedor externo"
-                    .into(),
-            ),
+            Some(p) if audio_medida(p.params.codec) && !larga => Ok(format!(
+                "audio de cámara {}: se decodifica en el motor propio, sin proveedor externo",
+                p.params.codec.name()
+            )),
             Some(_p) if larga => Err(format!(
                 "material de más de {MAX_SEGUNDOS} s: el audio nativo se abstiene por presupuesto declarado"
             )),
             Some(p) => Err(format!(
-                "códec de audio {:?} fuera de la tabla medida del motor propio",
-                p.params.codec
+                "códec de audio {} fuera de la tabla medida del motor propio",
+                p.motivo
+                    .clone()
+                    .unwrap_or_else(|| format!("{:?}", p.params.codec))
             )),
             None => Err("el material no lleva pista de sonido".into()),
         },
@@ -652,10 +1081,7 @@ fn decodificar_desde(
     let mut emitidos = 0usize;
     let mut pkt = Vec::new();
     for m in pista.muestras.iter().skip(desde) {
-        pkt.clear();
-        pkt.resize(m.size as usize, 0);
-        file.read_at(m.offset, &mut pkt)
-            .map_err(|e| format!("muestra fuera del archivo: {e}"))?;
+        leer_muestra(&file, &fuente, pista, m, &mut pkt)?;
         let frames = dec
             .decode(&pkt, m.pts)
             .map_err(|e| format!("decodificación de cámara: {e:?}"))?;
@@ -691,6 +1117,61 @@ fn decodificar(
 
 pub fn contar_cuadros_decodificados(path: &Path) -> Result<usize> {
     decodificar(path, &mut |_, _| Ok(()))
+}
+
+/// Luminancia PQ medida sobre lo decodificado, sin truncar a
+/// 8-bit: (MaxCLL, MaxFALL) en cd/m² desde el plano Y 10-bit
+/// rango limitado (código 64..=940 → PQ normalizado → EOTF
+/// ST 2084). Es la medición propia que el QC HDR contrasta
+/// contra la metadata declarada en el archivo producido.
+pub fn luminancia_pq_medida(path: &Path) -> Result<(f64, f64)> {
+    let (mut maxcll, mut maxfall) = (0.0f64, 0.0f64);
+    decodificar(path, &mut |_, frame| {
+        let y = &frame.planes()[0];
+        let (w, h) = (y.width() as usize, y.height() as usize);
+        let mut suma = 0.0f64;
+        for fila in 0..h {
+            if let Some(row) = y.row_u16(fila as u32) {
+                for &v in &row[..w.min(row.len())] {
+                    let nits = pq_nits(f64::from(v));
+                    suma += nits;
+                    if nits > maxcll {
+                        maxcll = nits;
+                    }
+                }
+            }
+        }
+        let media = suma / (w * h).max(1) as f64;
+        if media > maxfall {
+            maxfall = media;
+        }
+        Ok(())
+    })?;
+    Ok((maxcll, maxfall))
+}
+
+/// Código Y 10-bit limitado → nits por EOTF PQ (ST 2084).
+pub fn pq_nits(codigo10: f64) -> f64 {
+    let e = ((codigo10 - 64.0) / 876.0).clamp(0.0, 1.0);
+    let (m1, m2) = (2610.0 / 16384.0, 2523.0 / 4096.0 * 128.0);
+    let (c1, c2, c3) = (3424.0 / 4096.0, 2413.0 / 4096.0 * 32.0, 2392.0 / 4096.0 * 32.0);
+    let ep = e.powf(1.0 / m2);
+    let num = (ep - c1).max(0.0);
+    let den = c2 - c3 * ep;
+    if den <= 0.0 {
+        return 10_000.0;
+    }
+    10_000.0 * (num / den).powf(1.0 / m1)
+}
+
+/// Nits → código Y 10-bit limitado PQ (inversa de `pq_nits`).
+pub fn pq_codigo10(nits: f64) -> u16 {
+    let y = (nits / 10_000.0).clamp(0.0, 1.0);
+    let (m1, m2) = (2610.0 / 16384.0, 2523.0 / 4096.0 * 128.0);
+    let (c1, c2, c3) = (3424.0 / 4096.0, 2413.0 / 4096.0 * 32.0, 2392.0 / 4096.0 * 32.0);
+    let ym = y.powf(m1);
+    let e = ((c1 + c2 * ym) / (1.0 + c3 * ym)).powf(m2);
+    (64.0 + 876.0 * e).round().clamp(64.0, 940.0) as u16
 }
 
 /// Instantes de muestreo (muestras 48 kHz) para `fps` salidas.
@@ -889,37 +1370,147 @@ pub fn proxy_y4m(
     Ok(())
 }
 
-/// Audio de cámara AAC → canales f32 a 48 kHz. Excepción declarada
-/// de memoria: `craft_audio::decode` toma slice (archivo entero);
-/// el vídeo ya no. Cierre: API por rangos en craft-audio.
-pub fn audio48(path: &Path) -> Result<Vec<Vec<f32>>> {
-    let bytes = std::fs::read(path)?;
-    let ext = path.extension().and_then(|e| e.to_str());
-    let (_info, buf) =
-        craft_audio::decode(&bytes, ext).map_err(|e| format!("audio de cámara: {e:?}"))?;
-    if u64::from(buf.sample_rate) == SR {
-        return Ok(buf.channels);
+/// Canales f32 a la frecuencia del decodificador → 48 kHz.
+fn a_48(canales: Vec<Vec<f32>>, sample_rate: u32) -> Result<Vec<Vec<f32>>> {
+    if u64::from(sample_rate) == SR || sample_rate == 0 {
+        return Ok(canales);
     }
-    let canales = buf.channels.len().max(1);
-    let frames = buf.channels.first().map(|c| c.len()).unwrap_or(0);
-    let mut data = Vec::with_capacity(frames * canales);
+    let n_canales = canales.len().max(1);
+    let frames = canales.first().map(|c| c.len()).unwrap_or(0);
+    let mut data = Vec::with_capacity(frames * n_canales);
     for i in 0..frames {
-        for c in &buf.channels {
+        for c in &canales {
             data.push((c[i].clamp(-1.0, 1.0) * 32767.0) as i16);
         }
     }
     let pcm = super::native::Pcm {
-        channels: canales as u16,
+        channels: n_canales as u16,
         data,
     };
-    let conformado = super::native::resample_a_48000(&pcm, buf.sample_rate);
-    let mut canales_out = vec![Vec::new(); canales];
-    for frame in conformado.data.chunks_exact(canales) {
+    let conformado = super::native::resample_a_48000(&pcm, sample_rate);
+    let mut canales_out = vec![Vec::new(); n_canales];
+    for frame in conformado.data.chunks_exact(n_canales) {
         for (c, &v) in frame.iter().enumerate() {
             canales_out[c].push(v as f32 / 32768.0);
         }
     }
     Ok(canales_out)
+}
+
+/// Audio por paquetes de la pista demuxada por `abrir`, con el
+/// decodificador de pista de craft-audio. Recorta el priming que el
+/// contenedor declara (`salto_muestras`) y el exceso sobre la
+/// duración presentada de la pista; sin silencio inicial añadido.
+fn audio_paquetes(file: &std::fs::File, fuente: &Fuente, pista: &Pista) -> Result<Vec<Vec<f32>>> {
+    let mut lookahead: Vec<Vec<u8>> = Vec::new();
+    let mut buf = Vec::new();
+    for m in pista.muestras.iter().take(craft_audio::LOOKAHEAD_PACKETS) {
+        leer_muestra(file, fuente, pista, m, &mut buf)?;
+        lookahead.push(buf.clone());
+    }
+    let refs: Vec<&[u8]> = lookahead.iter().map(Vec::as_slice).collect();
+    let mut dec = craft_audio::TrackDecoder::new(&pista.params, &refs)
+        .map_err(|e| format!("audio de cámara: {e:?}"))?;
+    let rate = dec.sample_rate();
+    let mut canales: Vec<Vec<f32>> = Vec::new();
+    for m in &pista.muestras {
+        leer_muestra(file, fuente, pista, m, &mut buf)?;
+        let bloque = match dec.decode(&buf) {
+            Ok(b) => b,
+            // Paquete dañado: concealment de su longitud, el tiempo se conserva.
+            Err(_) => dec
+                .conceal(Some(&buf))
+                .map_err(|e| format!("audio de cámara: {e:?}"))?,
+        };
+        if canales.is_empty() {
+            canales = vec![Vec::new(); bloque.channels.len()];
+        }
+        if bloque.channels.len() == canales.len() {
+            for (dst, src) in canales.iter_mut().zip(bloque.channels) {
+                dst.extend(src);
+            }
+        } else {
+            let n = bloque.frames();
+            for dst in &mut canales {
+                dst.resize(dst.len() + n, 0.0);
+            }
+        }
+    }
+    // Recorte a la presentación: salto inicial y duración de pista,
+    // convertidos de muestras 48 kHz a la frecuencia del decodificador.
+    let a_rate = |m48: u64| (u128::from(m48) * u128::from(rate) / u128::from(SR)) as usize;
+    let salto = a_rate(pista.salto_muestras);
+    let primer_pts = pista
+        .muestras
+        .first()
+        .map(|m| m.pts.max(0) as u64)
+        .unwrap_or(0);
+    let presentado = pista.duracion_muestras.saturating_sub(primer_pts);
+    let limite = salto.saturating_add(a_rate(presentado));
+    for c in &mut canales {
+        if salto > 0 {
+            c.drain(..salto.min(c.len()));
+        }
+        // Solo se recorta el exceso de cuantización de trama final
+        // (una trama), nunca audio presentado de verdad.
+        let exceso_max = a_rate(4096);
+        if presentado > 0
+            && c.len() > limite.saturating_sub(salto)
+            && c.len() - (limite - salto) <= exceso_max
+        {
+            c.truncate(limite - salto);
+        }
+    }
+    a_48(canales, rate)
+}
+
+/// Audio de cámara → canales f32 a 48 kHz. El formato se elige por
+/// contenido, nunca por extensión: `abrir` demuxa por magic y la
+/// ruta de archivo de craft-audio recibe `ext_hint = None` (sniff).
+/// MP4/MOV/MKV/WebM/Ogg usan esa ruta (aplica priming/pre-skip y
+/// recorte exactos), salvo FLAC y Vorbis-en-Matroska, que craft-audio
+/// deja a symphonia — fuera por licencia — y aquí van por paquetes.
+/// AVI/MPEG-TS/PS/MXF van siempre por paquetes de `abrir`.
+/// Excepción declarada de memoria: la ruta de archivo toma slice
+/// (archivo entero); la de paquetes lee por rangos.
+pub fn audio48(path: &Path) -> Result<Vec<Vec<f32>>> {
+    if let Ok((file, fuente)) = abrir(path) {
+        let pista = fuente
+            .pistas
+            .iter()
+            .find(|p| !p.es_video && audio_medida(p.params.codec));
+        if let Some(pista) = pista {
+            let por_paquetes = matches!(fuente.contenedor, "avi" | "mpegts" | "mpegps" | "mxf")
+                || pista.params.codec == CodecId::Flac
+                || (pista.params.codec == CodecId::Vorbis
+                    && matches!(fuente.contenedor, "mkv" | "webm"));
+            if por_paquetes {
+                return audio_paquetes(&file, &fuente, pista);
+            }
+            let bytes = std::fs::read(path)?;
+            let (_info, buf) =
+                craft_audio::decode(&bytes, None).map_err(|e| format!("audio de cámara: {e:?}"))?;
+            return a_48(buf.channels, buf.sample_rate);
+        }
+    }
+    // Sin contenedor de cámara: audio suelto por sniff de magic.
+    let bytes = std::fs::read(path)?;
+    if bytes.starts_with(b"fLaC") {
+        // FLAC nativo sin symphonia: decodificador propio de craft-audio.
+        let dec =
+            craft_audio::flac::decode(&bytes).map_err(|e| format!("audio de cámara: {e:?}"))?;
+        let bits = dec.info.bits_per_sample.max(1);
+        let escala = 1.0f32 / (1u32 << (bits - 1)) as f32;
+        let canales: Vec<Vec<f32>> = dec
+            .channels
+            .iter()
+            .map(|c| c.iter().map(|&v| v as f32 * escala).collect())
+            .collect();
+        return a_48(canales, dec.info.sample_rate);
+    }
+    let (_info, buf) =
+        craft_audio::decode(&bytes, None).map_err(|e| format!("audio de cámara: {e:?}"))?;
+    a_48(buf.channels, buf.sample_rate)
 }
 
 #[cfg(test)]
@@ -971,22 +1562,200 @@ mod tests {
         assert_eq!(a_muestras(1000, 1, 30000), 1600);
         // MXF edit rate 25/1: 25 cuadros = 1 s.
         assert_eq!(a_muestras(25, 1, 25), 48000);
-        let pista = Pista {
-            params: craft_media::CodecParams::new(CodecId::H264),
-            muestras: [0, 1600, 3200, 8000, 9600]
+        let pista = Pista::nueva(
+            craft_media::CodecParams::new(CodecId::H264),
+            [0, 1600, 3200, 8000, 9600]
                 .iter()
-                .map(|&pts| Muestra {
-                    offset: 0,
-                    size: 0,
-                    pts,
-                    dur: 1600,
-                    sync: false,
-                })
+                .map(|&pts| Muestra::simple(0, 0, pts, 1600, false))
                 .collect(),
-            es_video: true,
-            duracion_muestras: 11200,
-            color: None,
-        };
+            true,
+            None,
+        );
         assert!(es_vfr(&pista));
+    }
+
+    fn temporal(nombre: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join("edit-camara-sintetico");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(nombre);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn avi_sintetico_reconocido() {
+        use craft_media::avi::{AudioSpec, AviWriter, MuxOptions, StreamSpec, VideoSpec};
+        let mut w = AviWriter::new(
+            std::io::Cursor::new(Vec::new()),
+            vec![
+                StreamSpec::Video(VideoSpec::new(*b"MJPG", 320, 240, 25, 1)),
+                StreamSpec::Audio(AudioSpec::pcm(48_000, 2, 16)),
+            ],
+            MuxOptions::default(),
+        )
+        .unwrap();
+        for _ in 0..50 {
+            w.write_chunk(0, &[0xFF, 0xD8, 0xFF, 0xD9], true).unwrap();
+            w.write_chunk(1, &vec![0u8; 1920 * 4], true).unwrap();
+        }
+        let bytes = w.finish().unwrap().into_inner();
+        let path = temporal("sintetico.avi", &bytes);
+        let info = inspeccionar(&path).unwrap();
+        assert_eq!(info.contenedor, "avi");
+        assert_eq!(info.codec_video.as_deref(), Some("Mjpeg"));
+        assert_eq!(info.codec_audio.as_deref(), Some("Pcm"));
+        assert_eq!(info.cuadros, 50);
+        assert_eq!(info.duracion_muestras, 96_000);
+        // PCM por paquetes: 2 s de silencio exactos.
+        assert_eq!(audio48(&path).unwrap()[0].len(), 96_000);
+    }
+
+    #[test]
+    fn mpegts_sintetico_reconocido() {
+        use craft_media::mpegts::mux::{Codec, Config, Frame, Muxer, Stream};
+        let mut mux = Muxer::new(
+            Vec::new(),
+            Config::default(),
+            &[
+                Stream::new(0x100, Codec::H264),
+                Stream::new(
+                    0x101,
+                    Codec::Aac {
+                        object_type: 2,
+                        sample_rate_index: 3,
+                        channels: 2,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        // AUD + slice dummy: reconocimiento, no decode.
+        let au = [0, 0, 0, 1, 9, 0x10, 0, 0, 0, 1, 0x65, 0x88];
+        for i in 0..50i64 {
+            mux.write_frame(
+                0,
+                &Frame {
+                    data: &au,
+                    pts: 90_000 + i * 3600,
+                    dts: None,
+                    key: i == 0,
+                },
+            )
+            .unwrap();
+            mux.write_frame(
+                1,
+                &Frame {
+                    data: &[0u8; 20],
+                    pts: 90_000 + i * 3600,
+                    dts: None,
+                    key: true,
+                },
+            )
+            .unwrap();
+        }
+        let bytes = mux.finish().unwrap();
+        let path = temporal("sintetico.ts", &bytes);
+        let info = inspeccionar(&path).unwrap();
+        assert_eq!(info.contenedor, "mpegts");
+        assert_eq!(info.codec_video.as_deref(), Some("H264"));
+        assert_eq!(info.codec_audio.as_deref(), Some("Aac"));
+        assert_eq!(info.cuadros, 50);
+        assert_eq!(info.duracion_muestras, 96_000);
+    }
+
+    #[test]
+    fn webm_sintetico_por_doctype() {
+        use craft_media::matroska::TrackKind;
+        use craft_media::matroska::{MkvWriter, MuxOptions, TrackSpec};
+        let mut video = TrackSpec::new(TrackKind::Video, "V_VP9");
+        video.video_size = Some((320, 240));
+        let mut audio = TrackSpec::new(TrackKind::Audio, "A_OPUS");
+        audio.codec_private = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00".to_vec();
+        audio.audio = Some((48_000.0, 2, None));
+        let opts = MuxOptions {
+            doc_type: "webm".into(),
+            ..MuxOptions::default()
+        };
+        let mut w =
+            MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![video, audio], opts).unwrap();
+        for i in 0..50i64 {
+            w.write_frame(0, i * 40_000_000, i == 0, &[0x82, 0, 0], Some(40_000_000))
+                .unwrap();
+            w.write_frame(
+                1,
+                i * 40_000_000,
+                true,
+                &[0xF8, 0xFF, 0xFE],
+                Some(40_000_000),
+            )
+            .unwrap();
+        }
+        let bytes = w.finish().unwrap().into_inner();
+        let path = temporal("sintetico.webm", &bytes);
+        let info = inspeccionar(&path).unwrap();
+        assert_eq!(info.contenedor, "webm");
+        assert_eq!(info.codec_video.as_deref(), Some("Vp9"));
+        assert_eq!(info.codec_audio.as_deref(), Some("Opus"));
+        assert_eq!(info.cuadros, 50);
+    }
+
+    #[test]
+    fn ogg_opus_sintetico_reconocido() {
+        // Páginas Ogg a mano: OpusHead (pre-skip 312), OpusTags y
+        // 100 paquetes de 20 ms; granule final 96 312 → 96 000 útiles.
+        fn crc(datos: &[u8]) -> u32 {
+            let mut crc = 0u32;
+            for &b in datos {
+                crc ^= u32::from(b) << 24;
+                for _ in 0..8 {
+                    crc = if crc & 0x8000_0000 != 0 {
+                        (crc << 1) ^ 0x04c1_1db7
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+        fn pagina(seq: u32, granule: i64, tipo: u8, paquetes: &[&[u8]]) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(b"OggS\x00");
+            p.push(tipo);
+            p.extend_from_slice(&granule.to_le_bytes());
+            p.extend_from_slice(&0x1234u32.to_le_bytes());
+            p.extend_from_slice(&seq.to_le_bytes());
+            p.extend_from_slice(&[0; 4]); // CRC placeholder
+            let mut segmentos = Vec::new();
+            for pk in paquetes {
+                let mut resto = pk.len();
+                while resto >= 255 {
+                    segmentos.push(255u8);
+                    resto -= 255;
+                }
+                segmentos.push(resto as u8);
+            }
+            p.push(segmentos.len() as u8);
+            p.extend_from_slice(&segmentos);
+            for pk in paquetes {
+                p.extend_from_slice(pk);
+            }
+            let c = crc(&p);
+            p[22..26].copy_from_slice(&c.to_le_bytes());
+            p
+        }
+        let head: &[u8] = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00";
+        let tags: &[u8] = b"OpusTags\x00\x00\x00\x00\x00\x00\x00\x00";
+        let mut bytes = pagina(0, 0, 0x02, &[head]);
+        bytes.extend(pagina(1, 0, 0x00, &[tags]));
+        for i in 0..100i64 {
+            let granule = 312 + (i + 1) * 960;
+            let tipo = if i == 99 { 0x04 } else { 0x00 };
+            bytes.extend(pagina(2 + i as u32, granule, tipo, &[&[0xF8, 0xFF, 0xFE]]));
+        }
+        let path = temporal("sintetico.opus", &bytes);
+        let info = inspeccionar(&path).unwrap();
+        assert_eq!(info.contenedor, "ogg");
+        assert_eq!(info.codec_audio.as_deref(), Some("Opus"));
+        assert_eq!(info.duracion_muestras, 96_000);
     }
 }

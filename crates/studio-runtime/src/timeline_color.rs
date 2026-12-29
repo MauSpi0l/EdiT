@@ -77,7 +77,7 @@ fn duplicate_entry(entries:&mut Vec<Adjustment>,id:&str,new_id:&str)->Result<()>
  entries.insert(i+1,copy);Ok(())
 }
 pub(crate) fn layers(d:&migration::Document)->Result<Vec<ColorLayer>>{let frames=d.sequence.frames.try_into()?;read(d)?.iter().map(|a|a.compile(frames)).collect()}
-pub(crate) fn changed(a:&migration::Document,b:&migration::Document)->bool{a.settings.get(SCENE_KEY)!=b.settings.get(SCENE_KEY)||a.settings.get(KEY)!=b.settings.get(KEY)||a.settings.get(FILM_KEY)!=b.settings.get(FILM_KEY)||a.settings.get(CAMERA_KEY)!=b.settings.get(CAMERA_KEY)}
+pub(crate) fn changed(a:&migration::Document,b:&migration::Document)->bool{a.settings.get(SCENE_KEY)!=b.settings.get(SCENE_KEY)||a.settings.get(KEY)!=b.settings.get(KEY)||a.settings.get(FILM_KEY)!=b.settings.get(FILM_KEY)||a.settings.get(CAMERA_KEY)!=b.settings.get(CAMERA_KEY)||a.settings.get(NODAL_KEY)!=b.settings.get(NODAL_KEY)}
 #[cfg(test)]mod tests{use super::*;
  #[test]fn bounded_non_destructive_layer(){let a=Adjustment{id:"grade:one".into(),name:"Exposure".into(),start:2,end:4,enabled:true,grade:VisualGrade{exposure_milli_ev:500,..Default::default()}};let l=a.compile(6).unwrap();assert!(l.active(1).is_none()&&l.active(2).is_some()&&l.active(3).is_some()&&l.active(4).is_none());assert!(a.compile(3).is_err());}
  #[test]fn reorder_and_duplicate_layers(){let mk=|id:&str,name:&str|Adjustment{id:id.into(),name:name.into(),start:0,end:4,enabled:true,grade:VisualGrade::default()};let mut v=vec![mk("grade:1","A"),mk("grade:2","B"),mk("grade:3","C")];
@@ -163,4 +163,31 @@ pub(crate) fn set_scene(d:&mut migration::Document,v:Option<&serde_json::Value>)
  let s=d.settings.as_object_mut().ok_or("Invalid settings")?;
  if let Some(v)=v{s.insert(SCENE_KEY.into(),v.clone());}else{s.remove(SCENE_KEY);}
  scene(d)?;Ok(())
+}
+
+const NODAL_KEY:&str="_edit_nodal_color_v1";
+/// Grafo nodal de color de la secuencia (serial/paralelo/capa,
+/// FP16/FP32, ACES): vive en el documento y entra por el journal
+/// con undo/redo como el resto del color. El backend queda oculto:
+/// la superficie es el grafo de nodos en lenguaje de color, sin
+/// motores ni rutas. `None` = sin grafo nodal (no se inventa uno).
+pub(crate) fn nodal(d:&migration::Document)->Result<Option<douno_linear_render::residencia::Grafo>>{
+ let Some(v)=d.settings.get(NODAL_KEY)else{return Ok(None)};
+ let g:douno_linear_render::residencia::Grafo=serde_json::from_value(v.clone())?;
+ g.validar().map_err(err)?;
+ Ok(Some(g))
+}
+pub(crate) fn set_nodal(d:&mut migration::Document,v:Option<&serde_json::Value>)->Result<()>{
+ let s=d.settings.as_object_mut().ok_or("Invalid settings")?;
+ if let Some(v)=v{s.insert(NODAL_KEY.into(),v.clone());}else{s.remove(NODAL_KEY);}
+ nodal(d)?;Ok(())
+}
+/// Huella del grafo nodal vigente (digest para journal/QC).
+pub fn nodal_huella(d:&migration::Document)->Result<Option<u64>>{Ok(nodal(d)?.map(|g|g.huella()))}
+/// Ejecuta el grafo nodal sobre píxeles lineales premultiplicados
+/// con la precisión declarada; sin grafo se abstiene nombrando,
+/// nunca sustituye por otro grade en silencio.
+pub fn aplicar_nodal(d:&migration::Document,pixeles:&mut Vec<douno_linear_render::compositor::Pixel>,ancho:&mut usize,alto:&mut usize,precision:douno_performance::planificador::Precision)->Result<f32>{
+ let g=nodal(d)?.ok_or("Sin grafo nodal de color en la secuencia")?;
+ g.ejecutar_precision(pixeles,ancho,alto,precision).map_err(err)
 }

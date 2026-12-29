@@ -582,6 +582,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-jpeg"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=cdc0c31a0585ae0f2d9fe5b9409499134720c44f#cdc0c31a0585ae0f2d9fe5b9409499134720c44f"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-media"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=cdc0c31a0585ae0f2d9fe5b9409499134720c44f#cdc0c31a0585ae0f2d9fe5b9409499134720c44f"
@@ -596,6 +604,7 @@ name = "craft-video"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=cdc0c31a0585ae0f2d9fe5b9409499134720c44f#cdc0c31a0585ae0f2d9fe5b9409499134720c44f"
 dependencies = [
+ "craft-jpeg",
  "craft-media",
  "thiserror 2.0.21",
 ]
@@ -743,6 +752,7 @@ name = "douno-audio-analysis"
 version = "0.9.3"
 dependencies = [
  "douno-core",
+ "douno-nucleos",
  "serde",
  "serde_json",
 ]
@@ -751,6 +761,7 @@ dependencies = [
 name = "douno-color"
 version = "0.9.3"
 dependencies = [
+ "douno-nucleos",
  "serde",
 ]
 
@@ -839,6 +850,7 @@ name = "douno-motion-analysis"
 version = "0.9.3"
 dependencies = [
  "douno-core",
+ "douno-nucleos",
 ]
 
 [[package]]
@@ -847,6 +859,13 @@ version = "0.9.3"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "douno-nucleos"
+version = "0.9.3"
+dependencies = [
+ "sha2",
 ]
 
 [[package]]

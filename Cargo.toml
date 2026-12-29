@@ -20,6 +20,7 @@ douno-voice-detect = { path = "crates/voice-detect" }
 douno-rules = { path = "crates/rules" }
 douno-export = { path = "crates/export" }
 douno-corrientes = { path = "crates/corrientes" }
+douno-nucleos = { path = "crates/nucleos" }
 [profile.release]
 lto = "thin"
 codegen-units = 1

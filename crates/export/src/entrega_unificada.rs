@@ -54,6 +54,8 @@ pub enum FormatoEntrega {
     MovDistribucion,
     MkvDistribucion,
     GifAnimado,
+    Mp4Hdr10,
+    WebmDistribucion,
     ImagenesPng,
     AudioSolo,
     SubtitulosSrt,
@@ -62,13 +64,15 @@ pub enum FormatoEntrega {
 }
 
 impl FormatoEntrega {
-    pub const TODOS: [Self; 11] = [
+    pub const TODOS: [Self; 13] = [
         Self::MasterArchivo,
         Self::Mp4Master,
         Self::Mp4Distribucion,
         Self::MovDistribucion,
         Self::MkvDistribucion,
         Self::GifAnimado,
+        Self::Mp4Hdr10,
+        Self::WebmDistribucion,
         Self::ImagenesPng,
         Self::AudioSolo,
         Self::SubtitulosSrt,
@@ -83,6 +87,8 @@ impl FormatoEntrega {
             Self::MovDistribucion => "mov_distribucion",
             Self::MkvDistribucion => "mkv_distribucion",
             Self::GifAnimado => "gif_animado",
+            Self::Mp4Hdr10 => "mp4_hdr10",
+            Self::WebmDistribucion => "webm_distribucion",
             Self::ImagenesPng => "imagenes_png",
             Self::AudioSolo => "audio_solo",
             Self::SubtitulosSrt => "subtitulos_srt",
@@ -100,6 +106,8 @@ impl FormatoEntrega {
             Self::MovDistribucion => "MOV de distribución (comprimido)",
             Self::MkvDistribucion => "MKV de distribución (comprimido)",
             Self::GifAnimado => "GIF animado",
+            Self::Mp4Hdr10 => "MP4 HDR10 (PQ)",
+            Self::WebmDistribucion => "WebM de distribución (comprimido)",
             Self::ImagenesPng => "Secuencia de imágenes PNG + sonido",
             Self::AudioSolo => "Sonido solo (WAV)",
             Self::SubtitulosSrt => "Subtítulos SRT",
@@ -127,6 +135,12 @@ impl FormatoEntrega {
             Self::GifAnimado => {
                 "animación ligera en bucle para compartir; paleta de 256 colores y sin sonido, declarado"
             }
+            Self::Mp4Hdr10 => {
+                "HDR10 PQ BT.2020 10 bits con metadata de luminancia medida; blanco SDR 203 cd/m² declarado"
+            }
+            Self::WebmDistribucion => {
+                "un solo archivo WebM ligero con imagen y sonido, listo para web"
+            }
             Self::ImagenesPng => {
                 "una imagen exacta por cuadro más el sonido, para composición y archivo cuadro a cuadro"
             }
@@ -147,6 +161,8 @@ impl FormatoEntrega {
             Self::MovDistribucion => "distribucion.mov",
             Self::MkvDistribucion => "distribucion.mkv",
             Self::GifAnimado => "animacion.gif",
+            Self::Mp4Hdr10 => "hdr10.mp4",
+            Self::WebmDistribucion => "distribucion.webm",
             Self::ImagenesPng => "imagenes",
             Self::AudioSolo => "audio.wav",
             Self::SubtitulosSrt => "subtitulos.srt",
@@ -167,11 +183,7 @@ impl FormatoEntrega {
 /// Formatos que este perfil no entrega: se declaran en el plan
 /// con su motivo, nunca se omiten en silencio. (id, nombre de
 /// editor, motivo de la abstención)
-pub const FORMATOS_NO_APLICABLES: &[(&str, &str, &str)] = &[(
-    "webm",
-    "WebM",
-    "códecs de distribución aún no propios (VP9/AV1 + Opus): se declara en vez de comprimir con otra vía en silencio",
-)];
+pub const FORMATOS_NO_APLICABLES: &[(&str, &str, &str)] = &[];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EstadoFila {
@@ -612,6 +624,85 @@ fn entregar_con_plan(
                             }
                         }
                     ),
+                    ..base
+                }
+            }
+            FormatoEntrega::WebmDistribucion => {
+                let out = &fila.destino;
+                let mut cod = douno_media_io::distribucion::CodificadorWebm::crear(
+                    ancho, alto, fps_num, fps_den,
+                )?;
+                let mut frame = Vec::new();
+                for i in 0..y4m.frame_count() {
+                    y4m.read_ordinal(i, &mut frame)?;
+                    cod.cuadro(&frame)?;
+                }
+                let informe_cod = cod.finalizar(out, &pcm.data, pcm.channels)?;
+                if informe_cod.cuadros != cuadros {
+                    return Err(qc_error(format!(
+                        "WebM con {} cuadros ≠ {cuadros} del máster", informe_cod.cuadros)));
+                }
+                let (info, cuadros_dec, audio_dec) = douno_media_io::distribucion::verificar(out)?;
+                let muestras_dec = audio_dec.first().map(|c| c.len()).unwrap_or(0);
+                if info.contenedor != "webm"
+                    || info.codec_video.as_deref() != Some("Vp9")
+                    || info.codec_audio.as_deref() != Some("Opus")
+                    || cuadros_dec as u64 != cuadros
+                    || muestras_dec.abs_diff(muestras) > 4096
+                {
+                    return Err(qc_error(format!(
+                        "reparseo WebM no casa: {info:?} cuadros_dec={cuadros_dec} muestras_dec={muestras_dec} vs {cuadros}/{muestras}")));
+                }
+                QcFormato {
+                    cuadros: Some(cuadros),
+                    muestras: Some(muestras),
+                    duracion_s: Some(qc.duracion_s),
+                    ancho: Some(ancho),
+                    alto: Some(alto),
+                    fps_num: Some(fps_num),
+                    fps_den: Some(fps_den),
+                    medicion: Some(medicion.clone()),
+                    archivos: vec![sha256_archivo(out)?],
+                    detalle: format!(
+                        "WebM re-decodificado: {ancho}×{alto}, {cuadros_dec} cuadros, {muestras_dec} muestras de sonido, {:.0} kbps imagen + {:.0} kbps sonido, {} bytes{}",
+                        informe_cod.kbps_video, informe_cod.kbps_audio, informe_cod.bytes,
+                        if opciones.subtitulos.is_empty() { String::new() } else {
+                            format!("; subtítulos ({} cues) como archivo aparte", opciones.subtitulos.len())
+                        }),
+                    ..base
+                }
+            }
+            FormatoEntrega::Mp4Hdr10 => {
+                let out = &fila.destino;
+                let mut cod = douno_media_io::distribucion::CodificadorHdr10::crear(
+                    ancho, alto, fps_num, fps_den, 1000,
+                )?;
+                let mut frame = Vec::new();
+                for i in 0..y4m.frame_count() {
+                    y4m.read_ordinal(i, &mut frame)?;
+                    let (y, u, v, cll, fall) = crate::entrega_preset::cuadro_sdr_a_hdr10(
+                        &frame, ancho as usize, alto as usize);
+                    cod.declarar_luminancia(cll, fall);
+                    cod.cuadro(&y, &u, &v)?;
+                }
+                let informe_hdr = cod.finalizar(out, &pcm.data, pcm.channels)?;
+                if informe_hdr.cuadros != cuadros {
+                    return Err(qc_error(format!(
+                        "HDR10 con {} cuadros ≠ {cuadros} del máster", informe_hdr.cuadros)));
+                }
+                let detalle = douno_media_io::distribucion::verificar_hdr10(out, &informe_hdr)
+                    .map_err(|e| qc_error(e.to_string()))?;
+                QcFormato {
+                    cuadros: Some(cuadros),
+                    muestras: Some(muestras),
+                    duracion_s: Some(qc.duracion_s),
+                    ancho: Some(ancho),
+                    alto: Some(alto),
+                    fps_num: Some(fps_num),
+                    fps_den: Some(fps_den),
+                    medicion: Some(medicion.clone()),
+                    archivos: vec![sha256_archivo(out)?],
+                    detalle: format!("{detalle}; conversión SDR→HDR en luz lineal, blanco 203 cd/m² declarado"),
                     ..base
                 }
             }

@@ -109,6 +109,18 @@ pub const CAPACIDADES: &[CapacidadFormato] = &[
         abstencion: "geometría impar, mayor que 3840×2160 o más de 120 fps: se declara antes de crear el archivo",
     },
     CapacidadFormato {
+        id: "mp4_hdr10",
+        nombre_editor: "MP4 HDR10 (PQ)",
+        descripcion: "HDR10 PQ BT.2020 10 bits con metadata de luminancia medida, verificado re-decodificándolo",
+        abstencion: "HLG y Dolby Vision/HDR10+ se abstienen declarados; blanco SDR 203 cd/m² declarado, sin inventar rango",
+    },
+    CapacidadFormato {
+        id: "webm_distribucion",
+        nombre_editor: "WebM de distribución (comprimido)",
+        descripcion: "un solo archivo WebM ligero con imagen y sonido, verificado re-decodificándolo",
+        abstencion: "alfa, Vorbis y subtítulos dentro del WebM se abstienen declarados; los subtítulos viajan aparte",
+    },
+    CapacidadFormato {
         id: "yuv420_a_rgb",
         nombre_editor: "Color del máster a imagen revisable",
         descripcion: "convierte el color del máster a imagen exacta para PNG y MP4 máster",

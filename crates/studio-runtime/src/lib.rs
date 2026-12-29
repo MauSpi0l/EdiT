@@ -89,7 +89,11 @@ pub fn hash(path:&Path)->Result<String>{let mut f=File::open(path)?;let mut h=Sh
 pub fn key(v:&impl Serialize)->Result<String>{Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(v)?)))}
 fn parent(p:&Path)->&Path{p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new("."))}
 /// Explicit unbuffered reference for paired performance audits; not the default.
-#[doc(hidden)]pub fn save_new_unbuffered(p:&Path,v:&impl Serialize)->Result<()> {let t=Temp::new(parent(p))?;let f=t.0.join("document");let mut w=File::create(&f)?;serde_json::to_writer_pretty(&mut w,v)?;w.sync_all()?;drop(w);fs::hard_link(f,p)?;Ok(())}
+/// Durability of the directory entry itself, not only the file:
+/// without it a power cut can lose a published journal event whose
+/// bytes were synced. Unix only; Windows has no std equivalent.
+fn sync_parent(p:&Path)->Result<()> {#[cfg(unix)]{File::open(parent(p))?.sync_all()?;}Ok(())}
+#[doc(hidden)]pub fn save_new_unbuffered(p:&Path,v:&impl Serialize)->Result<()> {let t=Temp::new(parent(p))?;let f=t.0.join("document");let mut w=File::create(&f)?;serde_json::to_writer_pretty(&mut w,v)?;w.sync_all()?;drop(w);fs::hard_link(f,p)?;sync_parent(p)}
 /// Shared runtime R8: bounded buffering of the exact same pretty JSON format.
  /// Preserve flush, durable file sync, temp cleanup and no-overwrite publication.
 pub fn save_new(p:&Path,v:&impl Serialize)->Result<()> {save_new_buffered(p,v)}
@@ -97,7 +101,7 @@ pub fn save_new_buffered(p:&Path,v:&impl Serialize)->Result<()> {
  let t=Temp::new(parent(p))?;let f=t.0.join("document");
  let mut w=io::BufWriter::with_capacity(64*1024,File::create(&f)?);
  serde_json::to_writer_pretty(&mut w,v)?;w.flush()?;w.get_ref().sync_all()?;drop(w);
- fs::hard_link(f,p)?;Ok(())
+ fs::hard_link(f,p)?;sync_parent(p)
 }
 #[cfg(test)]mod buffered_tracking_tests{use super::*;
  #[test]fn exact_bytes_and_no_overwrite(){

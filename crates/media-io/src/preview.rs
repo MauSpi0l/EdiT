@@ -50,6 +50,33 @@ fn build_proxy_nativo(a:&Asset,s:Spec,out:&Path)->Result<()>{
  }
  f.flush()?;Ok(())
 }
+/// Proxy de foto (PNG/JPEG decodificada en casa): el mismo cuadro
+/// repetido a la duración del asset, letterbox con negro limitado.
+/// Conversión RGB rango completo -> YUV420 limitado BT.601.
+fn build_proxy_foto(a:&Asset,s:Spec,out:&Path)->Result<()>{
+ let foto=super::motor::foto_nativa(&a.path).ok_or("proxy de foto sin foto")??;
+ let (w,h)=(s.width as usize,s.height as usize);
+ let (sw,sh)=(foto.ancho as usize,foto.alto as usize);
+ let frames=((a.map.duration as u128*s.fps as u128).div_ceil(SR as u128)).max(1) as u64;
+ let (fw,fh)=if sw*h>sh*w{(w,(sh*w/sw).max(2)&!1)}else{((sw*h/sh).max(2)&!1,h)};
+ let mut y=vec![16u8;w*h];let mut u=vec![128u8;w*h/4];let mut v=vec![128u8;w*h/4];
+ for row in 0..fh{for col in 0..fw{
+  let i=((row*sh/fh)*sw+col*sw/fw)*3;
+  let (r,g,b)=(i32::from(foto.rgb[i]),i32::from(foto.rgb[i+1]),i32::from(foto.rgb[i+2]));
+  y[(row+(h-fh)/2)*w+col+(w-fw)/2]=((66*r+129*g+25*b+128>>8)+16).clamp(16,235) as u8;
+ }}
+ for row in 0..fh/2{for col in 0..fw/2{
+  let i=(((2*row+1)*sh/fh)*sw+(2*col+1)*sw/fw)*3;
+  let (r,g,b)=(i32::from(foto.rgb[i]),i32::from(foto.rgb[i+1]),i32::from(foto.rgb[i+2]));
+  let d=(row+(h-fh)/4)*(w/2)+col+(w-fw)/4;
+  u[d]=((-38*r-74*g+112*b+128>>8)+128).clamp(16,240) as u8;
+  v[d]=((112*r-94*g-18*b+128>>8)+128).clamp(16,240) as u8;
+ }}
+ let mut f=std::io::BufWriter::new(fs::File::create(out)?);
+ write!(f,"YUV4MPEG2 W{w} H{h} F{}:1 Ip A1:1 C420jpeg\n",s.fps)?;
+ for _ in 0..frames{f.write_all(b"FRAME\n")?;f.write_all(&y)?;f.write_all(&u)?;f.write_all(&v)?;}
+ f.flush()?;Ok(())
+}
 /// Generate an indexed, uncompressed, low-resolution proxy. Motor
 /// nuestro por defecto: Y4M en perfil se proxea nativo sin FFmpeg;
 /// otro material es excepción declarada del contrato
@@ -64,7 +91,7 @@ pub fn build_proxy(root:&Path,a:&Asset,s:Spec,budget:u64)->Result<PathBuf>{
  let used=cache_bytes(root)?;if estimate+used as u128>budget as u128{return Err("proxy would exceed cache budget; increase --disk-mib or remove unused cache entries".into())}
  let stage=root.join("writer.lock").join("staging");fs::create_dir(&stage)?;let out=stage.join("video.y4m");
  let decision=super::motor::decidir(super::motor::Operacion::ProxyPreview,&a.path,super::motor::Solicitud::Auto)?;
- if decision.motor==super::motor::Motor::Nativo{if super::native::is_y4m(&a.path){build_proxy_nativo(a,s,&out)?;}else{super::camara::proxy_y4m(&a.path,s.width as usize,s.height as usize,s.fps,a.map.duration,&out)?;}}else{
+ if decision.motor==super::motor::Motor::Nativo{if super::native::is_y4m(&a.path){build_proxy_nativo(a,s,&out)?;}else if super::motor::foto_nativa(&a.path).is_some(){build_proxy_foto(a,s,&out)?;}else{super::camara::proxy_y4m(&a.path,s.width as usize,s.height as usize,s.fps,a.map.duration,&out)?;}}else{
  let vf=format!("fps={},{},format=yuv420p,setparams=chroma_location=center:range=limited",s.fps,filter(s).replace(":force_original_aspect_ratio",":out_range=tv:out_h_chr_pos=128:out_v_chr_pos=128:force_original_aspect_ratio"));
  super::checked(super::ffmpeg().args(["-v","error","-nostdin","-n","-i"]).arg(&a.path).args(["-map","0:v:0","-an","-sn","-dn","-vf",&vf,"-threads","1","-chroma_sample_location","center","-f","yuv4mpegpipe"]).arg(&out))?;
  }

@@ -47,6 +47,12 @@ pub enum PresetNativo {
     /// GIF animado (salida `.gif`): paleta 256 declarada, sin
     /// sonido; distribución ligera, no máster.
     GifAnimado,
+    /// MP4 HDR10 PQ (salida `.mp4`): HEVC Main10 BT.2020/PQ con
+    /// metadata ST 2086/MaxCLL medida; el máster SDR se convierte
+    /// en luz lineal con blanco de referencia 203 cd/m² declarado.
+    Mp4Hdr10,
+    /// WebM de distribución (salida `.webm`): VP9 + Opus propios.
+    WebmDistribucion,
 }
 
 impl PresetNativo {
@@ -59,8 +65,10 @@ impl PresetNativo {
             "mov_distribucion" => Ok(Self::MovDistribucion),
             "mkv_distribucion" => Ok(Self::MkvDistribucion),
             "gif_animado" => Ok(Self::GifAnimado),
+            "mp4_hdr10" => Ok(Self::Mp4Hdr10),
+            "webm_distribucion" => Ok(Self::WebmDistribucion),
             otro => Err(format!(
-                "abstención de motor: preset de entrega nativa desconocido {otro:?}; usa master_y4m_wav, mp4_pcm, png_wav, mp4_distribucion, mov_distribucion, mkv_distribucion o gif_animado"
+                "abstención de motor: preset de entrega nativa desconocido {otro:?}; usa master_y4m_wav, mp4_pcm, png_wav, mp4_distribucion, mov_distribucion, mkv_distribucion, gif_animado, mp4_hdr10 o webm_distribucion"
             )
             .into()),
         }
@@ -74,6 +82,8 @@ impl PresetNativo {
             Self::MovDistribucion => "mov_distribucion",
             Self::MkvDistribucion => "mkv_distribucion",
             Self::GifAnimado => "gif_animado",
+            Self::Mp4Hdr10 => "mp4_hdr10",
+            Self::WebmDistribucion => "webm_distribucion",
         }
     }
     /// Nombre de producto para la superficie del editor: función
@@ -88,6 +98,8 @@ impl PresetNativo {
             Self::MovDistribucion => "MOV de distribución (comprimido)",
             Self::MkvDistribucion => "MKV de distribución (comprimido)",
             Self::GifAnimado => "GIF animado",
+            Self::Mp4Hdr10 => "MP4 HDR10 (PQ)",
+            Self::WebmDistribucion => "WebM de distribución (comprimido)",
         }
     }
     pub fn descripcion(self) -> &'static str {
@@ -111,6 +123,12 @@ impl PresetNativo {
             Self::GifAnimado => {
                 "animación ligera en bucle para compartir; paleta de 256 colores y sin sonido, declarado"
             }
+            Self::Mp4Hdr10 => {
+                "HDR10 PQ BT.2020 10 bits con metadata de luminancia medida; blanco SDR de referencia 203 cd/m² declarado"
+            }
+            Self::WebmDistribucion => {
+                "un solo archivo WebM ligero con imagen y sonido, listo para web"
+            }
         }
     }
     /// Objetivo loudness del preset si el journal no fijó otro:
@@ -118,7 +136,7 @@ impl PresetNativo {
     pub fn loudness(self) -> ObjetivoLoudness {
         ObjetivoLoudness::nuevo(-14.0, -1.0)
     }
-    pub const TODOS: [Self; 7] = [
+    pub const TODOS: [Self; 9] = [
         Self::MasterY4mWav,
         Self::Mp4Pcm,
         Self::PngWav,
@@ -126,6 +144,8 @@ impl PresetNativo {
         Self::MovDistribucion,
         Self::MkvDistribucion,
         Self::GifAnimado,
+        Self::Mp4Hdr10,
+        Self::WebmDistribucion,
     ];
 }
 
@@ -224,6 +244,14 @@ fn exportar_preset_interno(
             )
             .into());
         }
+        PresetNativo::WebmDistribucion if !extension_es(out, "webm") => {
+            return Err(format!(
+                "abstención de motor: preset {} espera salida .webm, no {}",
+                preset.nombre(),
+                out.display()
+            )
+            .into());
+        }
         PresetNativo::MkvDistribucion if !extension_es(out, "mkv") => {
             return Err(format!(
                 "abstención de motor: preset {} espera salida .mkv, no {}",
@@ -240,7 +268,7 @@ fn exportar_preset_interno(
             )
             .into());
         }
-        PresetNativo::Mp4Pcm | PresetNativo::Mp4Distribucion if !extension_es(out, "mp4") => {
+        PresetNativo::Mp4Pcm | PresetNativo::Mp4Distribucion | PresetNativo::Mp4Hdr10 if !extension_es(out, "mp4") => {
             return Err(format!(
                 "abstención de motor: preset {} espera salida .mp4, no {}",
                 preset.nombre(),
@@ -409,6 +437,74 @@ pub(crate) fn verificar_pista_texto(
     }
     Ok(())
 }
+
+/// Cuadro máster YUV420 BT.709 limitado 8-bit → planos
+/// YUV420p10 PQ BT.2020 limitado, en luz lineal: RGB709 →
+/// lineal (EOTF sRGB declarada) → primarias 2020 → escala
+/// blanco de referencia 203 cd/m² → PQ por canal → YCbCr 2020.
+/// Sin inventar rango: el blanco SDR queda en 203, no en 10000.
+pub(crate) fn cuadro_sdr_a_hdr10(frame: &[u8], ancho: usize, alto: usize) -> (Vec<u16>, Vec<u16>, Vec<u16>, f64, f64) {
+    let (y0, resto) = frame.split_at(ancho * alto);
+    let (u0, v0) = resto.split_at(ancho * alto / 4);
+    let pq = |nits: f64| -> f64 {
+        let y = (nits / 10_000.0).clamp(0.0, 1.0);
+        let (m1, m2) = (2610.0 / 16384.0, 2523.0 / 4096.0 * 128.0);
+        let (c1, c2, c3) = (3424.0 / 4096.0, 2413.0 / 4096.0 * 32.0, 2392.0 / 4096.0 * 32.0);
+        let ym = y.powf(m1);
+        ((c1 + c2 * ym) / (1.0 + c3 * ym)).powf(m2)
+    };
+    let lineal = |c: f64| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    let (mut maxcll, mut suma_lum) = (0.0f64, 0.0f64);
+    let mut rp = vec![0.0f64; ancho * alto];
+    let mut gp = vec![0.0f64; ancho * alto];
+    let mut bp = vec![0.0f64; ancho * alto];
+    for fila in 0..alto {
+        for col in 0..ancho {
+            let i = fila * ancho + col;
+            let yy = (f64::from(y0[i]) - 16.0) / 219.0;
+            let uu = (f64::from(u0[(fila / 2) * (ancho / 2) + col / 2]) - 128.0) / 224.0;
+            let vv = (f64::from(v0[(fila / 2) * (ancho / 2) + col / 2]) - 128.0) / 224.0;
+            let r = (yy + 1.5748 * vv).clamp(0.0, 1.0);
+            let b = (yy + 1.8556 * uu).clamp(0.0, 1.0);
+            let g = ((yy - 0.2126 * r - 0.0722 * b) / 0.7152).clamp(0.0, 1.0);
+            let (rl, gl, bl) = (lineal(r), lineal(g), lineal(b));
+            // RGB709 lineal -> RGB2020 lineal (matriz declarada).
+            let r2 = 0.6274 * rl + 0.3293 * gl + 0.0433 * bl;
+            let g2 = 0.0691 * rl + 0.9195 * gl + 0.0114 * bl;
+            let b2 = 0.0164 * rl + 0.0880 * gl + 0.8956 * bl;
+            let lum = (0.2627 * r2 + 0.6780 * g2 + 0.0593 * b2) * 203.0;
+            suma_lum += lum;
+            maxcll = maxcll.max(r2.max(g2).max(b2) * 203.0);
+            rp[i] = pq(r2 * 203.0);
+            gp[i] = pq(g2 * 203.0);
+            bp[i] = pq(b2 * 203.0);
+        }
+    }
+    let mut y = vec![0u16; ancho * alto];
+    for i in 0..ancho * alto {
+        let yy = 0.2627 * rp[i] + 0.6780 * gp[i] + 0.0593 * bp[i];
+        y[i] = (64.0 + 876.0 * yy).round().clamp(64.0, 940.0) as u16;
+    }
+    let mut u = vec![0u16; ancho * alto / 4];
+    let mut v = vec![0u16; ancho * alto / 4];
+    for fila in 0..alto / 2 {
+        for col in 0..ancho / 2 {
+            let (mut rs, mut gs, mut bs) = (0.0, 0.0, 0.0);
+            for df in 0..2 { for dc in 0..2 {
+                let i = (2 * fila + df) * ancho + 2 * col + dc;
+                rs += rp[i]; gs += gp[i]; bs += bp[i];
+            }}
+            let (r, g, b) = (rs / 4.0, gs / 4.0, bs / 4.0);
+            let yy = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+            let cb = (b - yy) / 1.8814;
+            let cr = (r - yy) / 1.4746;
+            u[fila * (ancho / 2) + col] = (512.0 + 896.0 * cb).round().clamp(64.0, 960.0) as u16;
+            v[fila * (ancho / 2) + col] = (512.0 + 896.0 * cr).round().clamp(64.0, 960.0) as u16;
+        }
+    }
+    (y, u, v, maxcll, suma_lum / (ancho * alto).max(1) as f64)
+}
+
 
 fn entregar(
     p: &Project,
@@ -645,6 +741,73 @@ fn entregar(
                             opciones.subtitulos.len()
                         ));
                     }
+                }
+                mover_sidecars(&informe, out, &mut creados)?;
+            }
+            PresetNativo::WebmDistribucion => {
+                let mut cod = douno_media_io::distribucion::CodificadorWebm::crear(
+                    ancho, alto, fps_num, fps_den,
+                )?;
+                let mut frame = Vec::new();
+                for i in 0..y4m.frame_count() {
+                    y4m.read_ordinal(i, &mut frame)?;
+                    cod.cuadro(&frame)?;
+                }
+                let informe_cod = cod.finalizar(out, &pcm.data, pcm.channels)?;
+                creados.push(out.to_path_buf());
+                if informe_cod.cuadros != informe.cuadros {
+                    return Err("QC de entrega: WebM no casa con lo renderizado".into());
+                }
+                let (info, cuadros_dec, audio_dec) = douno_media_io::distribucion::verificar(out)?;
+                let muestras_dec = audio_dec.first().map(|c| c.len()).unwrap_or(0);
+                if info.contenedor != "webm"
+                    || info.codec_video.as_deref() != Some("Vp9")
+                    || info.codec_audio.as_deref() != Some("Opus")
+                    || (info.ancho, info.alto) != (Some(ancho as usize), Some(alto as usize))
+                    || cuadros_dec as u64 != informe.cuadros
+                    || audio_dec.len() != pcm.channels as usize
+                    || muestras_dec.abs_diff(muestras) > 4096
+                {
+                    return Err(format!(
+                        "QC de entrega: reparseo WebM no casa: {info:?} cuadros_dec={cuadros_dec} muestras_dec={muestras_dec} vs {}/{muestras}",
+                        informe.cuadros
+                    ).into());
+                }
+                detalle = format!(
+                    "WebM verificado re-decodificando: {ancho}×{alto}, {} cuadros, {muestras_dec} muestras de sonido, {:.0} kbps imagen + {:.0} kbps sonido, {} bytes",
+                    informe.cuadros, informe_cod.kbps_video, informe_cod.kbps_audio, informe_cod.bytes
+                );
+                if !opciones.subtitulos.is_empty() {
+                    detalle.push_str(&format!(
+                        "; subtítulos ({} cues) como archivo aparte: dentro del archivo viajan en MKV y en el MP4 máster",
+                        opciones.subtitulos.len()
+                    ));
+                }
+                mover_sidecars(&informe, out, &mut creados)?;
+            }
+            PresetNativo::Mp4Hdr10 => {
+                let mut cod = douno_media_io::distribucion::CodificadorHdr10::crear(
+                    ancho, alto, fps_num, fps_den, 1000,
+                )?;
+                let mut frame = Vec::new();
+                for i in 0..y4m.frame_count() {
+                    y4m.read_ordinal(i, &mut frame)?;
+                    let (y, u, v, cll, fall) = cuadro_sdr_a_hdr10(&frame, ancho as usize, alto as usize);
+                    cod.declarar_luminancia(cll, fall);
+                    cod.cuadro(&y, &u, &v)?;
+                }
+                let informe_hdr = cod.finalizar(out, &pcm.data, pcm.channels)?;
+                creados.push(out.to_path_buf());
+                if informe_hdr.cuadros != informe.cuadros {
+                    return Err("QC de entrega: HDR10 no casa con lo renderizado".into());
+                }
+                detalle = douno_media_io::distribucion::verificar_hdr10(out, &informe_hdr)?;
+                detalle.push_str("; conversión SDR→HDR en luz lineal, blanco 203 cd/m² declarado");
+                if !opciones.subtitulos.is_empty() {
+                    detalle.push_str(&format!(
+                        "; subtítulos ({} cues) como archivo aparte",
+                        opciones.subtitulos.len()
+                    ));
                 }
                 mover_sidecars(&informe, out, &mut creados)?;
             }

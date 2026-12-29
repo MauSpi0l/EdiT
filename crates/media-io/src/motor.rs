@@ -20,6 +20,13 @@
 //!   cámara MP4/MOV/MKV/MXF en la tabla medida de `camara`
 //!   (H.264/HEVC/ProRes/MPEG-2 + AAC, conformidad 2026-12-28).
 //!   Fuera de tabla: abstención declarada, nunca sustitución.
+//! - Reconocer no es decodificar: el probe nativo reconoce todo
+//!   material válido por contenido (`reconocimiento`, 34 formatos
+//!   de media por firma más Y4M/MXF) con pistas, códecs nombrados
+//!   y duración/color de cabecera; ninguna operación de
+//!   decodificación fuera de tabla devuelve un «no reconocido»
+//!   genérico, sino el motivo exacto por códec/contenedor y su
+//!   ruta de cierre.
 //!
 //! Mapa completo por códec/formato/operación y migración:
 //! `docs/MOTOR-NATIVO-Y-FFMPEG.md`.
@@ -28,7 +35,7 @@ use douno_core::{Result, SR};
 use std::fmt;
 use std::path::Path;
 
-use crate::{camara, filmcraft_sniff, native, native_inspector, pcm24};
+use crate::{camara, filmcraft_sniff, native, native_inspector, pcm24, reconocimiento};
 
 /// Motor que ejecuta una operación de medios.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +151,10 @@ impl Operacion {
             "proxy" => Ok(Operacion::ProxyPreview),
             "rgb" => Ok(Operacion::VideoRgb),
             "estereo" => Ok(Operacion::AudioEstereo48),
-            otro => Err(format!("operación desconocida {otro:?}: usa probe, audio, gris, proxy, rgb o estereo").into()),
+            otro => Err(format!(
+                "operación desconocida {otro:?}: usa probe, audio, gris, proxy, rgb o estereo"
+            )
+            .into()),
         }
     }
     pub fn nombre(self) -> &'static str {
@@ -200,6 +210,73 @@ fn es_y4m_contenido(path: &Path) -> bool {
     std::fs::File::open(path)
         .and_then(|mut f| f.read_exact(&mut buf))
         .is_ok_and(|()| &buf == b"YUV4MPEG2")
+}
+
+/// Foto decodificada por el motor propio (PNG o JPEG), RGB24 de
+/// rango completo: la superficie del editor (probe/gris/RGB/proxy)
+/// trabaja sobre esto sin saber el formato de origen.
+pub struct FotoNativa {
+    pub formato: &'static str,
+    pub ancho: u32,
+    pub alto: u32,
+    pub rgb: Vec<u8>,
+    /// Descripción en lenguaje de editor para el motivo de decisión.
+    pub descripcion: String,
+}
+
+/// `None` si el contenido no es foto PNG/JPEG; `Some(Err)` con la
+/// abstención exacta si lo es pero sale de la tabla medida.
+pub fn foto_nativa(path: &Path) -> Option<Result<FotoNativa>> {
+    let datos = std::fs::read(path).ok()?;
+    if datos.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        return Some(crate::png::png_decodificar_rgba(&datos).map(|png| {
+            let descripcion = format!(
+                "imagen PNG {}×{} decodificada por el motor propio (inflate completo, CRC verificado{})",
+                png.ancho,
+                png.alto,
+                if png.notas.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {}", png.notas.join("; "))
+                }
+            );
+            FotoNativa {
+                formato: "png",
+                ancho: png.ancho,
+                alto: png.alto,
+                rgb: png
+                    .rgba
+                    .chunks_exact(4)
+                    .flat_map(|p| [p[0], p[1], p[2]])
+                    .collect(),
+                descripcion,
+            }
+        }));
+    }
+    if datos.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(crate::jpeg::jpeg_decodificar_rgb(&datos).map(|jpg| {
+            let descripcion = format!(
+                "foto JPEG{} {}×{} {} decodificada por el motor propio (Huffman, IDCT propio{})",
+                if jpg.progresivo { " progresiva" } else { "" },
+                jpg.ancho,
+                jpg.alto,
+                jpg.muestreo,
+                if jpg.notas.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {}", jpg.notas.join("; "))
+                }
+            );
+            FotoNativa {
+                formato: "jpeg",
+                ancho: jpg.ancho,
+                alto: jpg.alto,
+                rgb: jpg.rgb,
+                descripcion,
+            }
+        }));
+    }
+    None
 }
 
 /// Capacidad nativa exacta para (operación, material):
@@ -261,29 +338,51 @@ fn capacidad_nativa(op: Operacion, path: &Path) -> std::result::Result<String, S
             }
         };
     }
-    // Imagen PNG (también comprimida ajena): decoder propio
-    // compartido con inflate completo; Adam7 se abstiene nombrado.
-    if std::fs::read(path).is_ok_and(|d| d.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])) {
-        let datos = std::fs::read(path).map_err(|e| e.to_string())?;
-        return match crate::png::png_decodificar_rgba(&datos) {
-            Ok(png) => match op {
-                Operacion::Probe | Operacion::VideoRgb | Operacion::Gris5
-                | Operacion::ProxyPreview => Ok(format!(
-                    "imagen PNG {}×{} decodificada por el motor propio (inflate completo, CRC verificado{})",
-                    png.ancho,
-                    png.alto,
-                    if png.notas.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; {}", png.notas.join("; "))
+    // Foto PNG/JPEG: decodificador propio compartido. Fuera de
+    // tabla (Adam7, JPEG aritmético/sin pérdida/12-bit/CMYK) la
+    // abstención nombra la variante exacta.
+    if let Some(foto) = foto_nativa(path) {
+        match foto {
+            Ok(foto) => {
+                return match op {
+                    Operacion::Probe
+                    | Operacion::VideoRgb
+                    | Operacion::Gris5
+                    | Operacion::ProxyPreview => Ok(foto.descripcion),
+                    Operacion::AudioMono48 | Operacion::AudioEstereo48 => Err(format!(
+                        "la {} no lleva sonido: no se inventa una pista",
+                        if foto.formato == "jpeg" {
+                            "foto JPEG"
+                        } else {
+                            "imagen PNG"
+                        }
+                    )),
+                };
+            }
+            Err(e) => {
+                // Fuera de tabla: decodificar se abstiene con la
+                // variante exacta; el probe sigue reconociendo por
+                // cabecera universal (abajo) y el audio nombra la
+                // ausencia de pista, no el fallo de decodificación.
+                match op {
+                    Operacion::Probe => {}
+                    Operacion::AudioMono48 | Operacion::AudioEstereo48 => {
+                        let es_jpeg =
+                            std::fs::read(path).is_ok_and(|d| d.starts_with(&[0xFF, 0xD8, 0xFF]));
+                        return Err(format!(
+                            "la {} no lleva sonido: no se inventa una pista",
+                            if es_jpeg { "foto JPEG" } else { "imagen PNG" }
+                        ));
                     }
-                )),
-                Operacion::AudioMono48 | Operacion::AudioEstereo48 => {
-                    Err("la imagen PNG no lleva sonido: no se inventa una pista".into())
+                    _ => {
+                        return Err(e
+                            .to_string()
+                            .trim_start_matches("abstención de motor: ")
+                            .to_string());
+                    }
                 }
-            },
-            Err(e) => Err(format!("imagen PNG fuera de perfil: {e}")),
-        };
+            }
+        }
     }
     // Material de cámara en tabla medida: decodificación nativa.
     // El motivo de rechazo viaja tal cual (códec/duración), no un
@@ -292,49 +391,47 @@ fn capacidad_nativa(op: Operacion, path: &Path) -> std::result::Result<String, S
         Ok(motivo) => return Ok(motivo),
         Err(motivo) => motivo,
     };
-    // ISO-BMFF fuera de tabla: cabecera sí, decodificación no.
-    if let Ok(kind) = filmcraft_sniff::inspect(path) {
-        if matches!(
-            kind,
-            Some(
-                filmcraft_sniff::Kind::Mp4
-                    | filmcraft_sniff::Kind::QuickTime
-                    | filmcraft_sniff::Kind::ThreeGp
-                    | filmcraft_sniff::Kind::M4a
-            )
-        ) {
-            return match op {
-                Operacion::Probe => match native_inspector::inspect(path) {
-                    Ok(h) => Ok(format!(
-                        "ISO-BMFF: probe nativo solo de cabecera moov/mvhd \
-                         ({} pistas, duración {}/{} s); códecs sin decodificar",
-                        h.tracks, h.duration, h.timescale
-                    )),
-                    Err(e) => Err(format!("ISO-BMFF sin cabecera legible nativamente: {e}")),
-                },
-                Operacion::AudioMono48
-                | Operacion::Gris5
-                | Operacion::ProxyPreview
-                | Operacion::VideoRgb
-                | Operacion::AudioEstereo48 => {
-                    Err(format!(
-                        "material de cámara fuera de la tabla medida: {rechazo_camara}"
-                    ))
-                }
-            };
-        }
-        if let Some(kind) = kind {
-            return Err(format!(
-                "formato {:?} fuera del perfil nativo: {rechazo_camara}",
-                kind
-            ));
+    // Reconocimiento universal por contenido: el probe siempre
+    // reconoce el material válido (34 formatos de media por firma
+    // más Y4M/MXF y firmas propias) con pistas y códecs nombrados;
+    // decodificar fuera de tabla se abstiene con el motivo exacto
+    // por códec/contenedor y su ruta de cierre. Solo lo que no es
+    // material de edición devuelve Err, y nombra lo que sí es.
+    match reconocimiento::reconocer(path) {
+        Ok(info) => match op {
+            Operacion::Probe => Ok(format!(
+                "reconocido por contenido: {}",
+                info.descripcion_editor()
+            )),
+            Operacion::AudioMono48 | Operacion::AudioEstereo48 => {
+                Err(info.motivo_no_decodificable(false))
+            }
+            Operacion::Gris5 | Operacion::ProxyPreview | Operacion::VideoRgb => {
+                Err(info.motivo_no_decodificable(true))
+            }
+        },
+        Err(motivo) => {
+            // Si es contenedor de cámara, el rechazo medido de
+            // camara es más exacto que el de reconocimiento.
+            if matches!(
+                filmcraft_sniff::inspect(path),
+                Ok(Some(
+                    filmcraft_sniff::Kind::Mp4
+                        | filmcraft_sniff::Kind::QuickTime
+                        | filmcraft_sniff::Kind::ThreeGp
+                        | filmcraft_sniff::Kind::M4a
+                        | filmcraft_sniff::Kind::WebM
+                        | filmcraft_sniff::Kind::Matroska
+                ))
+            ) {
+                Err(format!(
+                    "material de cámara fuera de la tabla medida: {rechazo_camara}"
+                ))
+            } else {
+                Err(motivo)
+            }
         }
     }
-    Err(
-        "formato no reconocido por firma ni dentro del perfil nativo \
-         (Y4M base/extendido / WAV PCM16·24 48 kHz)"
-            .into(),
-    )
 }
 
 /// Capacidad Craft: puente opt-in con binario absoluto existente.
@@ -412,7 +509,7 @@ pub fn decidir(
 /// Probe nativo con su alcance declarado. `solo_cabecera` distingue el
 /// probe ISO-BMFF (duración/pistas de `mvhd`, códecs sin tocar) del
 /// probe completo Y4M/WAV, para que nadie lo lea como decodificación.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProbeNativo {
     pub formato: &'static str,
     pub duracion_muestras: u64,
@@ -425,6 +522,10 @@ pub struct ProbeNativo {
     pub cuadros: Option<usize>,
     pub canales: Option<u16>,
     pub solo_cabecera: bool,
+    /// Reconocimiento completo cuando el probe sale de la cabecera
+    /// universal (material válido fuera de las rutas completas):
+    /// pistas, códecs nombrados, estado y ruta por pista.
+    pub reconocimiento: Option<reconocimiento::InfoReconocida>,
 }
 
 pub fn probe_nativo(path: &Path) -> std::result::Result<ProbeNativo, Abstencion> {
@@ -442,6 +543,7 @@ pub fn probe_nativo(path: &Path) -> std::result::Result<ProbeNativo, Abstencion>
             cuadros: Some(v.frame_count()),
             canales: None,
             solo_cabecera: false,
+            reconocimiento: None,
         });
     }
     if let Ok((canales, frames, _rate)) = native::wav_info48(path) {
@@ -457,6 +559,7 @@ pub fn probe_nativo(path: &Path) -> std::result::Result<ProbeNativo, Abstencion>
             cuadros: None,
             canales: Some(canales),
             solo_cabecera: false,
+            reconocimiento: None,
         });
     }
     if let Ok(frames) = pcm24::info(path) {
@@ -472,25 +575,23 @@ pub fn probe_nativo(path: &Path) -> std::result::Result<ProbeNativo, Abstencion>
             cuadros: None,
             canales: Some(2),
             solo_cabecera: false,
+            reconocimiento: None,
         });
     }
-    if let Ok(datos) = std::fs::read(path)
-        && datos.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
-    {
-        let png = crate::png::png_decodificar_rgba(&datos)
-            .map_err(|e| abstencion(e.to_string()))?;
+    if let Some(Ok(foto)) = foto_nativa(path) {
         return Ok(ProbeNativo {
-            formato: "png",
+            formato: foto.formato,
             duracion_muestras: 0,
             tiene_audio: false,
             tiene_video: true,
-            ancho: Some(png.ancho as usize),
-            alto: Some(png.alto as usize),
+            ancho: Some(foto.ancho as usize),
+            alto: Some(foto.alto as usize),
             fps_num: None,
             fps_den: None,
             cuadros: Some(1),
             canales: None,
             solo_cabecera: false,
+            reconocimiento: None,
         });
     }
     if let Ok(info) = camara::inspeccionar(path) {
@@ -507,6 +608,7 @@ pub fn probe_nativo(path: &Path) -> std::result::Result<ProbeNativo, Abstencion>
                 cuadros: Some(info.cuadros),
                 canales: None,
                 solo_cabecera: false,
+                reconocimiento: None,
             });
         }
     }
@@ -535,13 +637,42 @@ pub fn probe_nativo(path: &Path) -> std::result::Result<ProbeNativo, Abstencion>
             cuadros: None,
             canales: None,
             solo_cabecera: true,
+            reconocimiento: None,
         });
     }
-    Err(abstencion(
-        capacidad_nativa(Operacion::Probe, path)
-            .err()
-            .unwrap_or_else(|| "sin probe nativo para este material".into()),
-    ))
+    // Reconocimiento universal: todo material válido tiene probe
+    // nativo de cabecera con pistas y códecs nombrados, aunque su
+    // decodificación aún no esté en la tabla medida. Solo lo que
+    // no es material de edición se abstiene, nombrando lo que es.
+    match reconocimiento::reconocer(path) {
+        Ok(info) => {
+            let imagen = info.pistas.iter().find(|p| {
+                matches!(
+                    p.tipo,
+                    reconocimiento::TipoPista::Video | reconocimiento::TipoPista::Imagen
+                )
+            });
+            let audio = info
+                .pistas
+                .iter()
+                .find(|p| p.tipo == reconocimiento::TipoPista::Audio);
+            Ok(ProbeNativo {
+                formato: info.formato_corto,
+                duracion_muestras: info.duracion_muestras48().unwrap_or(0),
+                tiene_audio: info.tiene_audio(),
+                tiene_video: info.tiene_imagen(),
+                ancho: imagen.and_then(|p| p.ancho).map(|v| v as usize),
+                alto: imagen.and_then(|p| p.alto).map(|v| v as usize),
+                fps_num: None,
+                fps_den: None,
+                cuadros: None,
+                canales: audio.and_then(|p| p.canales),
+                solo_cabecera: !info.todo_decodificable(),
+                reconocimiento: Some(info),
+            })
+        }
+        Err(motivo) => Err(abstencion(motivo)),
+    }
 }
 
 /// Audio mono 48 kHz con el motor decidido. La decisión se toma aquí
@@ -587,6 +718,23 @@ pub fn gris5(path: &Path, solicitud: Solicitud) -> Result<Vec<u8>> {
         Motor::Nativo => {
             if es_y4m_contenido(path) {
                 native::gray(path)
+            } else if let Some(foto) = foto_nativa(path) {
+                // Foto: un cuadro gris 96×54 (luma BT.601 rango completo).
+                let foto = foto?;
+                let (sw, sh) = (foto.ancho as usize, foto.alto as usize);
+                let mut out = Vec::with_capacity(96 * 54);
+                for y in 0..54 {
+                    for x in 0..96 {
+                        let i = ((y * sh / 54) * sw + x * sw / 96) * 3;
+                        let (r, g, b) = (
+                            u32::from(foto.rgb[i]),
+                            u32::from(foto.rgb[i + 1]),
+                            u32::from(foto.rgb[i + 2]),
+                        );
+                        out.push(((299 * r + 587 * g + 114 * b + 500) / 1000) as u8);
+                    }
+                }
+                Ok(out)
             } else {
                 camara::gris5(path)
             }
@@ -599,14 +747,10 @@ pub fn gris5(path: &Path, solicitud: Solicitud) -> Result<Vec<u8>> {
     }
 }
 
-
 /// Audio estéreo f32 48 kHz con el motor decidido (medición).
 /// Nativo: WAV PCM16 mono (duplicado, declarado) / estéreo y PCM24
 /// estéreo, exacto. FFmpeg: excepción declarada fuera de perfil.
-pub fn audio_estereo48(
-    path: &Path,
-    solicitud: Solicitud,
-) -> Result<(Vec<[f32; 2]>, Decision)> {
+pub fn audio_estereo48(path: &Path, solicitud: Solicitud) -> Result<(Vec<[f32; 2]>, Decision)> {
     let decision = decidir(Operacion::AudioEstereo48, path, solicitud)?;
     let muestras = match decision.motor {
         Motor::Nativo => {
@@ -658,13 +802,18 @@ pub fn audio_estereo48(
             return Err(abstencion(
                 "Craft no tiene contrato de audio estéreo; no se sustituye por otro motor",
             )
-            .into())
+            .into());
         }
         Motor::Ffmpeg => {
-            let o = crate::checked(crate::ffmpeg().args(["-v", "error", "-nostdin", "-i"]).arg(path).args([
-                "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", "-t", "1800", "-f", "f32le",
-                "pipe:1",
-            ]))?;
+            let o = crate::checked(
+                crate::ffmpeg()
+                    .args(["-v", "error", "-nostdin", "-i"])
+                    .arg(path)
+                    .args([
+                        "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", "-t", "1800", "-f",
+                        "f32le", "pipe:1",
+                    ]),
+            )?;
             o.stdout
                 .chunks_exact(8)
                 .map(|f| {
@@ -695,42 +844,56 @@ pub fn video_rgb(
         return Err("video_rgb: geometría/fps deben ser positivos".into());
     }
     let decision = decidir(Operacion::VideoRgb, path, solicitud)?;
-    let frames = match decision.motor {
-        Motor::Nativo if !es_y4m_contenido(path) => camara::video_rgb(path, ancho, alto, fps)?,
-        Motor::Nativo => {
-            let mut v = native::Y4m::open(path)?;
-            let mut yuv = Vec::new();
-            let mut out = Vec::new();
-            let paso = (SR as u64 / fps).max(1);
-            for sample in (0..v.duration()).step_by(paso as usize) {
-                v.frame_at(sample, &mut yuv)?;
-                out.extend(yuv420_a_rgb24(&yuv, v.width, v.height, ancho, alto));
+    let frames =
+        match decision.motor {
+            Motor::Nativo if !es_y4m_contenido(path) && foto_nativa(path).is_none() => {
+                camara::video_rgb(path, ancho, alto, fps)?
             }
-            out
-        }
-        Motor::Craft => {
-            return Err(abstencion(
+            Motor::Nativo if !es_y4m_contenido(path) => {
+                // Foto: un cuadro RGB estirado a la geometría pedida.
+                let foto = foto_nativa(path).expect("foto comprobada")?;
+                let (sw, sh) = (foto.ancho as usize, foto.alto as usize);
+                let mut out = Vec::with_capacity(ancho * alto * 3);
+                for y in 0..alto {
+                    for x in 0..ancho {
+                        let i = ((y * sh / alto) * sw + x * sw / ancho) * 3;
+                        out.extend_from_slice(&foto.rgb[i..i + 3]);
+                    }
+                }
+                out
+            }
+            Motor::Nativo => {
+                let mut v = native::Y4m::open(path)?;
+                let mut yuv = Vec::new();
+                let mut out = Vec::new();
+                let paso = (SR as u64 / fps).max(1);
+                for sample in (0..v.duration()).step_by(paso as usize) {
+                    v.frame_at(sample, &mut yuv)?;
+                    out.extend(yuv420_a_rgb24(&yuv, v.width, v.height, ancho, alto));
+                }
+                out
+            }
+            Motor::Craft => return Err(abstencion(
                 "Craft no tiene contrato de vídeo RGB muestreado; no se sustituye por otro motor",
             )
-            .into())
-        }
-        Motor::Ffmpeg => {
-            let vf = format!("fps={fps},scale={ancho}:{alto},format=rgb24");
-            let o = crate::checked(
-                crate::ffmpeg()
-                    .args(["-v", "error", "-nostdin", "-i"])
-                    .arg(path)
-                    .args([
-                        "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", &vf, "-threads", "1", "-t",
-                        "1800", "-f", "rawvideo", "pipe:1",
-                    ]),
-            )?;
-            let tam = ancho * alto * 3;
-            let mut bytes = o.stdout;
-            bytes.truncate(bytes.len() / tam * tam);
-            bytes
-        }
-    };
+            .into()),
+            Motor::Ffmpeg => {
+                let vf = format!("fps={fps},scale={ancho}:{alto},format=rgb24");
+                let o = crate::checked(
+                    crate::ffmpeg()
+                        .args(["-v", "error", "-nostdin", "-i"])
+                        .arg(path)
+                        .args([
+                            "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", &vf, "-threads", "1",
+                            "-t", "1800", "-f", "rawvideo", "pipe:1",
+                        ]),
+                )?;
+                let tam = ancho * alto * 3;
+                let mut bytes = o.stdout;
+                bytes.truncate(bytes.len() / tam * tam);
+                bytes
+            }
+        };
     Ok((frames, decision))
 }
 
@@ -832,7 +995,11 @@ mod tests {
         );
         let d = decidir(Operacion::AudioMono48, &mp4, Solicitud::Auto).unwrap();
         assert_eq!(d.motor, Motor::Ffmpeg);
-        assert!(d.excepcion && d.motivo.contains("excepción declarada"), "{}", d.motivo);
+        assert!(
+            d.excepcion && d.motivo.contains("excepción declarada"),
+            "{}",
+            d.motivo
+        );
         for p in [wav, video, mp4] {
             std::fs::remove_file(p).unwrap();
         }
@@ -931,25 +1098,117 @@ mod tests {
     #[test]
     fn auto_nuestro_por_defecto_y_excepcion_solo_en_frontera() {
         let wav = temp("musica.wav", &wav_estereo());
-        for op in [Operacion::Probe, Operacion::AudioMono48, Operacion::AudioEstereo48] {
+        for op in [
+            Operacion::Probe,
+            Operacion::AudioMono48,
+            Operacion::AudioEstereo48,
+        ] {
             let d = decidir(op, &wav, Solicitud::Auto).unwrap();
             assert_eq!(d.motor, Motor::Nativo, "{op:?}");
             assert!(!d.excepcion, "{op:?}: {}", d.motivo);
         }
         let video = temp("clip.y4m", &y4m());
-        for op in [Operacion::Probe, Operacion::Gris5, Operacion::ProxyPreview, Operacion::VideoRgb] {
+        for op in [
+            Operacion::Probe,
+            Operacion::Gris5,
+            Operacion::ProxyPreview,
+            Operacion::VideoRgb,
+        ] {
             let d = decidir(op, &video, Solicitud::Auto).unwrap();
             assert_eq!(d.motor, Motor::Nativo, "{op:?}");
             assert!(!d.excepcion, "{op:?}");
         }
         // MP4/H.264: auto declara excepción; pedir ffmpeg no es excepción.
-        let mp4 = temp("camara.mp4", b"\0\0\0\x18ftypisom\0\0\0\0isommp42\0\0\0\x08free");
+        let mp4 = temp(
+            "camara.mp4",
+            b"\0\0\0\x18ftypisom\0\0\0\0isommp42\0\0\0\x08free",
+        );
         let d = decidir(Operacion::AudioMono48, &mp4, Solicitud::Auto).unwrap();
         assert_eq!(d.motor, Motor::Ffmpeg);
         assert!(d.excepcion);
         let d = decidir(Operacion::AudioMono48, &mp4, Solicitud::Solo(Motor::Ffmpeg)).unwrap();
         assert!(!d.excepcion);
-        for p in [wav, video, mp4] { std::fs::remove_file(p).unwrap(); }
+        for p in [wav, video, mp4] {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+
+    #[test]
+    fn probe_universal_reconoce_y_decodificar_abstiene_con_motivo_exacto() {
+        // JPEG solo cabecera (sin barrido): el probe reconoce con
+        // geometría; gris se abstiene nombrando lo que falta,
+        // nunca «no reconocido». La foto JPEG completa decodifica
+        // en casa (tests/jpeg_nativo.rs).
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0x01, 0xE0, 0x02, 0x80, 3];
+        jpeg.extend([1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        let foto = temp("foto.jpg", &jpeg);
+        let d = decidir(Operacion::Probe, &foto, Solicitud::Solo(Motor::Nativo)).unwrap();
+        assert!(
+            d.motivo.contains("JPEG") && d.motivo.contains("640×480"),
+            "{}",
+            d.motivo
+        );
+        let probe = probe_nativo(&foto).unwrap();
+        assert_eq!(probe.formato, "jpeg");
+        assert!(probe.reconocimiento.is_some());
+        let err = decidir(Operacion::Gris5, &foto, Solicitud::Solo(Motor::Nativo)).unwrap_err();
+        assert!(
+            err.motivo.contains("JPEG") && err.motivo.contains("sin barrido"),
+            "{}",
+            err.motivo
+        );
+        assert!(!err.motivo.contains("no reconocido"), "{}", err.motivo);
+        // Sin sonido: motivo exacto, no invento.
+        let err = decidir(
+            Operacion::AudioMono48,
+            &foto,
+            Solicitud::Solo(Motor::Nativo),
+        )
+        .unwrap_err();
+        assert!(err.motivo.contains("no lleva sonido"), "{}", err.motivo);
+        // Auto decodificando: excepción declarada con el motivo exacto dentro.
+        let d = decidir(Operacion::Gris5, &foto, Solicitud::Auto).unwrap();
+        assert_eq!(d.motor, Motor::Ffmpeg);
+        assert!(d.excepcion && d.motivo.contains("JPEG"), "{}", d.motivo);
+        // Auto en probe: motor nuestro, sin excepción.
+        let d = decidir(Operacion::Probe, &foto, Solicitud::Auto).unwrap();
+        assert_eq!(d.motor, Motor::Nativo);
+        assert!(!d.excepcion);
+
+        // FLAC: duración exacta de cabecera en el probe.
+        let mut flac = b"fLaC".to_vec();
+        flac.extend([0x80, 0, 0, 34]);
+        let mut streaminfo = [0u8; 34];
+        let packed: u64 = (48_000u64 << 44) | (1 << 41) | (15 << 36) | 144_000;
+        streaminfo[10..18].copy_from_slice(&packed.to_be_bytes());
+        flac.extend(streaminfo);
+        let musica = temp("musica.flac", &flac);
+        let probe = probe_nativo(&musica).unwrap();
+        assert_eq!(probe.formato, "flac");
+        assert_eq!(probe.duracion_muestras, 144_000);
+        assert!(probe.tiene_audio && !probe.tiene_video);
+        let err = decidir(
+            Operacion::AudioMono48,
+            &musica,
+            Solicitud::Solo(Motor::Nativo),
+        )
+        .unwrap_err();
+        assert!(
+            err.motivo.contains("FLAC") && !err.motivo.contains("no reconocido"),
+            "{}",
+            err.motivo
+        );
+        let err = decidir(Operacion::Gris5, &musica, Solicitud::Solo(Motor::Nativo)).unwrap_err();
+        assert!(err.motivo.contains("no lleva imagen"), "{}", err.motivo);
+
+        // Lo que no es material se nombra: PDF, no «no reconocido».
+        let pdf = temp("doc.pdf", b"%PDF-1.7\n");
+        let err = decidir(Operacion::Probe, &pdf, Solicitud::Solo(Motor::Nativo)).unwrap_err();
+        assert!(err.motivo.contains("PDF"), "{}", err.motivo);
+        assert!(probe_nativo(&pdf).is_err());
+        for p in [foto, musica, pdf] {
+            std::fs::remove_file(p).unwrap();
+        }
     }
 
     #[test]
@@ -963,6 +1222,8 @@ mod tests {
         let (rgb, d) = video_rgb(&video, Solicitud::Auto, 2, 2, 5).unwrap();
         assert_eq!(d.motor, Motor::Nativo);
         assert_eq!(rgb.len(), 2 * 2 * 3); // 2 cuadros a 30fps = 1 muestra a 5fps
-        for p in [wav, video] { std::fs::remove_file(p).unwrap(); }
+        for p in [wav, video] {
+            std::fs::remove_file(p).unwrap();
+        }
     }
 }

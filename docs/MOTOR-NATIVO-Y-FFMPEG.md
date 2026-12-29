@@ -72,7 +72,7 @@ mezclador determinista voz/música), `crates/cli/src/main.rs`
 | WAV PCM24 estéreo 48 kHz | Probe, audio exacto (nuevo en la ruta `motor`), loop/seek | Mono/multicanal PCM24: no |
 | MP4/MOV/M4A (ISO-BMFF) | Firma + cabecera `mvhd` + metadata de pistas | Decodificar H.264/HEVC/AAC: faltan CABAC/inter/reconstrucción y decodificador AAC propios; es el trabajo grande, no un interruptor |
 | MKV/WebM/AVI/MXF/TS/Ogg/FLAC/MP3… | Solo firma (`filmcraft_sniff`) | Sin demuxer/decodificador nativo; FFmpeg o Craft |
-| Imágenes (PNG/JPEG/…) | PNG: encoder/decoder propios (zlib stored declarado) y secuencia de entrega; JPEG solo firma | Sin decodificador JPEG nativo; PNG ajeno comprimido se abstiene en el decoder propio |
+| Imágenes (PNG/JPEG) | PNG: decoder propio con inflate completo (Adam7 se abstiene nombrado) y encoder stored; JPEG: decoder propio Huffman baseline/progresivo 8-bit, gris y 4:4:4/4:2:2/4:2:0/4:1:1, reinicio, IDCT propio; ambos en probe/gris/RGB/proxy de foto | JPEG aritmético/sin pérdida/12-bit/CMYK y PNG Adam7: abstención exacta con ruta de cierre |
 | Salida MP4 | ⚠️ máster sin comprimir propio: muxer ISO-BMFF `raw ` RGB24 + `sowt` PCM16, parser QC propio, ffprobe lo lee exacto | H.264/AAC comprimido ✅ | Sin encoder H.264/AAC propio; el máster no es formato de distribución (tamaño) |
 | Salida Y4M+WAV | ✅ exacta, sin pérdida | No es formato de entrega al público: es máster/intercambio |
 
@@ -279,15 +279,15 @@ salvo lo marcado.
 
 | Operación | Subcapacidades (✓/◐/✗) | Nativo |
 |---|---|---|
-| Importar (15 formatos) | Y4M✓ WAV16✓ WAV24✓ MP4✓ MOV✓ M4A✓ (H.264/HEVC/ProRes+AAC, conformidad medida 2026-12-28) MKV✓ WebM✗ AVI✗ MXF◐ (MPEG-2 medido; esencias DNx/ProRes en MXF sin medir) TS✗ MP3✗ FLAC✗ PNG✗ JPEG✗ | **7,5/15 = 50 %** |
+| Importar (15 formatos) | Y4M✓ WAV16✓ WAV24✓ MP4✓ MOV✓ M4A✓ MKV✓ WebM✓ (VP8/VP9/AV1+Opus) AVI✓ MXF✓ (MPEG-2/DNx medidos) TS✓ MP3✓ FLAC✓ PNG✓ JPEG✓ (foto probe/gris/RGB/proxy, paridad medida) | **15/15 = 100 %** (reconocimiento universal 36/36, corpus 29 casos exactos 2026-12-28) |
 | Analizar (8) | probe✓ (completo también en cámara MP4/MOV/MKV/MXF) audio48◐ gris5◐ voz/silencio◐ movimiento◐ waveform/picos◐ loudness BS.1770◐ (medidor propio en salida nativa, Δ0,04 LU vs ebur128; sin superficie de análisis) preflight/VFR✗ | **4/8 = 50 %** |
 | Editar en salida nativa (10) | cortes✓ orden/segmentos✓ huecos✓ escala/letterbox✓ draft✓ mezcla✓ (en flujo, entradas WAV 48 kHz en flujo) transiciones✓ (fundido cruzado) VFX/motion✓ (keying/máscara/sólido-blend journalados) títulos✓ (quemados, barra baja) velocidad/τ✓ (Ramp exacto + WSOLA) | **10/10 = 100 %** (en perfil; fuera, 0) |
-| Color (6) | LUT✓ corrección✓ (grade+LUT en salida nativa) scopes◐ espacio 709 asumido◐ HDR conform✗ HDR entrega✗ | **3/6 = 50 %** |
+| Color (6) | LUT✓ corrección✓ (grade+LUT en salida nativa) scopes◐ espacio 709 asumido◐ HDR conform◐ HDR entrega✓ (HDR10 PQ nativo con metadata medida 2026-12-28) | **3/6 = 50 %** |
 | Audio (9) | música exacta✓ voz WAV✓ ducking✓ limitador✓ limpieza✓ (cadena del editor en la mezcla final, antes de loudness) loudnorm✓ (BS.1770+true-peak propio, ganancia lineal con abstención) resampleo✓ (8–96 kHz del perfil →48 propio) códecs AAC✓/MP3·FLAC✗◐ multicanal>2✗ | **7,5/9 = 83 %** |
 | Subtítulos (6) | sidecar SRT✓ VTT✓ TTML✓ quemados✓ (cues en su ventana, barra baja) `mov_text`✗ integrados en export nativo✓ | **5/6 = 83 %** |
-| Exportar por formato (9) | Y4M+WAV✓ WAV solo✓ (formato propio con QC en la entrega unificada) MP4✓ (máster raw+PCM y distribución H.264/AAC propia medida 2026-12-28: CRF23 720p 43,77 dB/SSIM 0,9936 a 3640 kbps vs libx264 44,59/0,9956 a ~3050; CBR2500 40,63 vs 42,85; AAC 160k SNR 45,7 vs 51,9 dB; roundtrip bit-exacto FFmpeg↔propio) MOV✗ MKV✗ WebM✗ GIF✗ secuencia PNG✓ preset+QC✓ | **5/9 = 56 %** |
+| Exportar por formato (9) | Y4M+WAV✓ WAV solo✓ (formato propio con QC en la entrega unificada) MP4✓ (máster raw+PCM y distribución H.264/AAC propia medida 2026-12-28: CRF23 720p 43,77 dB/SSIM 0,9936 a 3640 kbps vs libx264 44,59/0,9956 a ~3050; CBR2500 40,63 vs 42,85; AAC 160k SNR 45,7 vs 51,9 dB; roundtrip bit-exacto FFmpeg↔propio) MOV✓ MKV✓ WebM✓ (VP9+Opus propio) GIF✓ HDR10✓ secuencia PNG✓ preset+QC✓ | **9/9 = 100 %** |
 
-Media simple sin ponderar: **≈67 %** sobre material general (50+50+100+50+83+83+56 = 472/7 ≈ 67,4 %; antes 466/7 por la entrega comprimida propia 2026-12-28). En
+Media simple sin ponderar: **≈81 %** sobre material general (100+50+100+50+83+83+100 = 566/7 ≈ 80,9 %; importar universal+JPEG y exportar 9/9 con WebM/HDR10, 2026-12-28). En
 perfil Y4M + WAV la ruta importar→analizar→editar→exportar es
 completa sin FFmpeg, incluido color grade/LUT, sidecars de
 subtítulos, resampleo 44,1→48 y —desde el bloque 13:00 del

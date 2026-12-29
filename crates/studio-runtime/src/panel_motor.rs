@@ -102,11 +102,30 @@ pub fn motivos_de(payload: &Value) -> Vec<String> {
     if desc.is_empty() {
         return vec![];
     }
-    vec![
-        format!("motor de medios: {} — {desc}", s.solicitud),
-        format!("abstención declarada: {abst}"),
+    // Presupuesto de motivo (280): la descripción crece con cada
+    // entrega del contrato, así que se parte en trozos por comas en
+    // vez de truncar nombres o subir el límite.
+    let mut motivos = Vec::new();
+    let mut actual = format!("motor de medios: {} — ", s.solicitud);
+    for parte in desc.split(", ") {
+        let candidato = if actual.ends_with("— ") {
+            format!("{actual}{parte}")
+        } else {
+            format!("{actual}, {parte}")
+        };
+        if candidato.chars().count() > 280 && !actual.ends_with("— ") {
+            motivos.push(actual);
+            actual = format!("motor de medios (sigue): {parte}");
+        } else {
+            actual = candidato;
+        }
+    }
+    motivos.push(actual);
+    motivos.push(format!("abstención declarada: {abst}"));
+    motivos.push(
         "sin fallback silencioso: pedir un motor concreto o trabaja ese motor o se abstiene con motivo; undo restaura la selección anterior exacta".into(),
-    ]
+    );
+    motivos
 }
 
 /// Op journalada del selector. Acepta los alias históricos y guarda el
@@ -619,11 +638,23 @@ mod tests {
             for jerga in ["ffmpeg", "backend", "digest", "journal", "sowt", "muxer", "craft"] {
                 assert!(!principal.contains(jerga), "jerga {jerga} en {nombre}");
             }
-            // Los motivos journalados caben en el presupuesto.
-            assert!(
-                format!("motor de medios: {nombre} — {desc}").chars().count() <= 280,
-                "motivo de {nombre} fuera de presupuesto"
-            );
+            // Los motivos journalados caben en el presupuesto: la
+            // descripción del inspector puede crecer con el contrato,
+            // motivos_de la parte en trozos ≤280 sin truncar nombres.
+            let motivos = motivos_de(&json!({"solicitud": nombre}));
+            assert!(!motivos.is_empty(), "{nombre} sin motivos");
+            for motivo in &motivos {
+                assert!(
+                    motivo.chars().count() <= 280,
+                    "motivo de {nombre} fuera de presupuesto: {motivo}"
+                );
+            }
+            if nombre == "nativo" {
+                let unidos = motivos.join(" ");
+                for preset in douno_export::PresetNativo::TODOS {
+                    assert!(unidos.contains(preset.nombre_producto()));
+                }
+            }
         }
         assert!(abst.contains("compatibilidad"));
     }

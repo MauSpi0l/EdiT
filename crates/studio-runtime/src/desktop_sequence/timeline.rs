@@ -75,6 +75,7 @@ pub(super) fn drop_here(
     ui: &egui::Ui,
     v: &View,
     bin: &library::Library,
+    indice: &super::fluidez::Indice,
     track: &str,
     row: Rect,
     x0: f32,
@@ -87,19 +88,10 @@ pub(super) fn drop_here(
     if p.x < x0 || !row.intersect(ui.clip_rect()).contains(p) {
         return None;
     }
-    let seq = &v.document.sequence;
     let mut at = (((p.x - x0) / scale).round() as i64).clamp(0, studio::cut_room::end(v));
     if snap {
         let threshold = (8. / scale).ceil().clamp(1., 60.) as i64;
-        if let Some(edge) = seq
-            .tracks
-            .iter()
-            .flat_map(|t| &t.items)
-            .flat_map(|i| [i.timeline.start.ticks, i.timeline.end_exclusive.ticks])
-            .chain([0])
-            .filter(|&n| (at - n).abs() <= threshold)
-            .min_by_key(|&n| (at - n).abs())
-        {
+        if let Some(edge) = indice.borde_cercano(at, threshold, None) {
             at = edge;
         }
     }

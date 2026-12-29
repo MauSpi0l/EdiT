@@ -10,7 +10,16 @@ mod assembly;
 mod ranges;
 mod structure;
 pub use splice::Splice;
+/// Eventos por segmento entre checkpoints. Al llegar aquí, el
+/// siguiente commit escribe un checkpoint (documento actual +
+/// pilas undo/redo + recibos archivados) y retira los eventos del
+/// segmento: el journal ya no se llena ni congela la edición, la
+/// revisión sigue contando y deshacer cruza el checkpoint.
 const MAX_EVENTS: usize = 256;
+const CHECKPOINT_AT: usize = 192;
+const MAX_CHECKPOINT: u64 = 48 * 1024 * 1024;
+/// Ventana de idempotencia archivada (recibos tras el checkpoint).
+const MAX_ARCHIVED: usize = 1024;
 const MAX_OPS: usize = 64;
 const MAX_DOCUMENT: u64 = 2 * 1024 * 1024;
 const MAX_HISTORY: usize = 32 * 1024 * 1024;
@@ -58,6 +67,8 @@ pub enum Edit {
     RemoveCameraGroup { id:String },
     SetFilmFinish { finish:super::timeline_color::FilmFinish },
     SetSceneProgram { program:Option<serde_json::Value> },
+    /// Grafo nodal de color (serial/paralelo/capa) de la secuencia.
+    SetNodalColor { grafo:Option<serde_json::Value> },
     SetTimelineColor { adjustment:super::timeline_color::Adjustment },
     RemoveTimelineColor { id:String },
     MoveTimelineColor { id:String, position:usize },
@@ -123,6 +134,43 @@ struct Event { request: Request, receipt: Receipt, event_sha256: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Baseline { document: migration::Document, sha256: String }
+/// Recibo archivado en el checkpoint: repetir el mismo request_id
+/// con la misma petición devuelve el recibo original aunque el
+/// evento ya no esté en disco.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Archived { request_sha256: String, receipt: Receipt }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint {
+    revision: u64,
+    previous_sha256: String,
+    current: migration::Document,
+    undo: Vec<migration::Document>,
+    redo: Vec<migration::Document>,
+    /// Tamaños serializados cubiertos por el digest: replay no
+    /// re-serializa cada documento histórico para medirlo.
+    current_bytes: usize,
+    undo_bytes: Vec<usize>,
+    redo_bytes: Vec<usize>,
+    archived: Vec<Archived>,
+    sha256: String,
+}
+impl Checkpoint {
+    fn digest(&self) -> Result<String> {
+        key(&(
+            self.revision,
+            &self.previous_sha256,
+            &self.current,
+            &self.undo,
+            &self.redo,
+            self.current_bytes,
+            &self.undo_bytes,
+            &self.redo_bytes,
+            &self.archived,
+        ))
+    }
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct Status { pub revision: u64, pub document_sha256: String, pub undo_depth: usize, pub redo_depth: usize, pub compatible_projection: bool }
 
@@ -191,7 +239,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     if !switching{ranges::validate_locks(document,&d)?;}
     super::organization::validate_active(&d)?;
     super::primitivas::validate_all(&d)?;
-    super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
+    super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::nodal(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
     for fx in d.effects.values().filter(|e|e.domain=="title_style_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;let Edit::SetTitleStyle{id,style}=op else{return Err(err("Invalid title style"))};title_style_binding(&d,&id,&style)?;}
     for fx in d.effects.values().filter(|e|e.domain=="graphic_matte_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;graphic_matte_binding(&d,&op)?;}
     for fx in d.effects.values().filter(|e|e.domain=="projective_placement_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;projective_binding(&d,&op)?;}
@@ -272,6 +320,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::RemoveCameraGroup{id}=>super::timeline_color::remove_camera(d,id)?,
             Edit::SetFilmFinish{finish}=>super::timeline_color::set_film(d,finish)?,
             Edit::SetSceneProgram{program}=>super::timeline_color::set_scene(d,program.as_ref())?,
+            Edit::SetNodalColor{grafo}=>super::timeline_color::set_nodal(d,grafo.as_ref())?,
             Edit::SetTimelineColor{adjustment}=>super::timeline_color::set(d,adjustment)?,
             Edit::RemoveTimelineColor{id}=>super::timeline_color::remove(d,id)?,
             Edit::MoveTimelineColor{id,position}=>super::timeline_color::reorder(d,id,*position)?,
@@ -607,11 +656,69 @@ struct WriterLock(PathBuf);
 impl WriterLock {
     fn acquire(dir: &Path) -> Result<Self> {
         let path = dir.join(".edit.lock");
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| err(format!("Journal locked; verify writer is stopped before manual recovery: {e}")))?;
-        let lock = Self(path);
-        writeln!(f,"{}",std::process::id())?;
+        match Self::create(&path) {
+            Ok(lock) => Ok(lock),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Recuperación: un lock cuyo proceso ya no existe es
+                // huérfano (cierre abrupto) y se retira atómicamente
+                // por renombrado; un lock vivo nunca se toca.
+                if !Self::stale(&path) {
+                    return Err(err(
+                        "Journal locked; verify writer is stopped before manual recovery",
+                    ));
+                }
+                let aside = dir.join(format!(
+                    ".edit.lock.stale-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                ));
+                fs::rename(&path, &aside).map_err(|_| {
+                    err("Journal locked; verify writer is stopped before manual recovery")
+                })?;
+                let lock = Self::create(&path).map_err(|_| {
+                    err("Journal locked; verify writer is stopped before manual recovery")
+                })?;
+                let _ = fs::remove_file(&aside);
+                Ok(lock)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn create(path: &Path) -> std::io::Result<Self> {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+        let lock = Self(path.to_path_buf());
+        writeln!(f, "{}", std::process::id())?;
         f.sync_all()?;
         Ok(lock)
+    }
+    fn stale(path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            let pid = fs::read_to_string(path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            match pid {
+                Some(pid) => {
+                    pid != std::process::id()
+                        && !Path::new(&format!("/proc/{pid}")).exists()
+                }
+                // Sin pid legible puede ser un escritor entre crear
+                // y escribir: solo es huérfano si es viejo.
+                None => fs::metadata(path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(120)),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            false
+        }
     }
 }
 impl Drop for WriterLock { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
@@ -619,14 +726,20 @@ struct Entry { doc: migration::Document, bytes: usize }
 impl Entry {
     fn new(doc: migration::Document) -> Result<Self> {
         let bytes = serde_json::to_vec(&doc)?.len();
+        Self::con_bytes(doc, bytes)
+    }
+    fn con_bytes(doc: migration::Document, bytes: usize) -> Result<Self> {
         if bytes as u64 > MAX_DOCUMENT { return Err(err("Document exceeds 2 MiB editing budget")); }
         Ok(Self { doc, bytes })
     }
 }
-struct State { baseline: migration::Document, undo: Vec<Entry>, redo: Vec<Entry>, events: Vec<Event>, previous: String, current: Entry }
+struct State { baseline: migration::Document, undo: Vec<Entry>, redo: Vec<Entry>, events: Vec<Event>, previous: String, current: Entry, base_revision: u64, archived: Vec<Archived> }
 impl State {
+    fn revision(&self) -> u64 {
+        self.base_revision + self.events.len() as u64
+    }
     fn step(&mut self, request: &Request) -> Result<Receipt> {
-        let revision = self.events.len() as u64;
+        let revision = self.revision();
         if request.expected_revision != revision { return Err(err(format!("Stale revision: expected {}, current {revision}",request.expected_revision))); }
         if !valid_id(&request.request_id) { return Err(err("Invalid request ID")); }
         if serde_json::to_vec(request)?.len() as u64 > MAX_REQUEST { return Err(err("Request exceeds budget")); }
@@ -645,31 +758,171 @@ impl State {
             _ => self.undo.push(old),
         }
         if clear_redo { self.redo.clear(); }
-        let budget = self.undo.iter().chain(&self.redo).chain(std::iter::once(&self.current)).try_fold(0usize, |sum,e| sum.checked_add(e.bytes).ok_or("History overflow"))?;
-        if budget > MAX_HISTORY { return Err(err("History exceeds budget; checkpoint support is planned")); }
+        // Memoria acotada sin congelar la edición: si el historial
+        // supera el presupuesto se retira lo más antiguo de las
+        // pilas (la profundidad resultante es la que declara
+        // status), nunca se rechaza la edición por historial lleno.
+        let mut budget = self.undo.iter().chain(&self.redo).chain(std::iter::once(&self.current)).try_fold(0usize, |sum,e| sum.checked_add(e.bytes).ok_or("History overflow"))?;
+        while self.undo.len() > 512 {
+            budget -= self.undo.remove(0).bytes;
+        }
+        while budget > MAX_HISTORY && self.undo.len() > 1 {
+            budget -= self.undo.remove(0).bytes;
+        }
+        while budget > MAX_HISTORY && self.redo.len() > 1 {
+            budget -= self.redo.remove(0).bytes;
+        }
         Ok(Receipt { revision: revision+1, request_id: request.request_id.clone(), previous_sha256: self.previous.clone(), document_sha256: next_hash, affected_items: changes })
     }
-    fn status(&self) -> Result<Status> { Ok(Status { revision:self.events.len() as u64, document_sha256:key(&self.current.doc)?, undo_depth:self.undo.len(), redo_depth:self.redo.len(), compatible_projection:!self.baseline.native_start() && self.current.doc==self.baseline }) }
+    fn status(&self) -> Result<Status> { Ok(Status { revision:self.revision(), document_sha256:key(&self.current.doc)?, undo_depth:self.undo.len(), redo_depth:self.redo.len(), compatible_projection:!self.baseline.native_start() && self.current.doc==self.baseline }) }
 }
 fn replay(dir: &Path) -> Result<State> {
     let b: Baseline = read_limited(&dir.join("baseline.json"), MAX_DOCUMENT * 2)?;
     if b.document.schema != 2 || key(&b.document)? != b.sha256 { return Err(err("Baseline integrity failure")); }
     if b.document.native_start() { migration::journal_origin(&b.document, parent(dir))?; }
     b.document.check_edit()?;
-    let mut s = State { baseline:b.document.clone(), undo:vec![], redo:vec![], events:vec![], previous:b.sha256, current:Entry::new(b.document)? };
+    let mut s = State { baseline:b.document.clone(), undo:vec![], redo:vec![], events:vec![], previous:b.sha256, current:Entry::new(b.document)?, base_revision:0, archived:vec![] };
+    // Checkpoint verificado: estado completo hasta su revisión.
+    // Los eventos ≤ revisión que aún queden en disco (cierre entre
+    // publicar el checkpoint y retirarlos) se ignoran, no se
+    // reaplican.
+    let checkpoint_path = dir.join("checkpoint.json");
+    if checkpoint_path.exists() {
+        let c: Checkpoint = read_limited(&checkpoint_path, MAX_CHECKPOINT)?;
+        if c.digest()? != c.sha256 { return Err(err("Checkpoint integrity failure")); }
+        if c.archived.len() > MAX_ARCHIVED { return Err(err("Checkpoint archive exceeds budget")); }
+        if let Some(last) = c.archived.last() {
+            if last.receipt.revision != c.revision
+                || last.receipt.document_sha256 != key(&c.current)?
+            {
+                return Err(err("Checkpoint chain mismatch"));
+            }
+        } else if c.revision != 0 {
+            return Err(err("Checkpoint chain mismatch"));
+        }
+        c.current.check_edit()?;
+        if c.undo.len() != c.undo_bytes.len() || c.redo.len() != c.redo_bytes.len() {
+            return Err(err("Checkpoint integrity failure"));
+        }
+        s.undo = c
+            .undo
+            .into_iter()
+            .zip(c.undo_bytes)
+            .map(|(doc, bytes)| Entry::con_bytes(doc, bytes))
+            .collect::<Result<Vec<_>>>()?;
+        s.redo = c
+            .redo
+            .into_iter()
+            .zip(c.redo_bytes)
+            .map(|(doc, bytes)| Entry::con_bytes(doc, bytes))
+            .collect::<Result<Vec<_>>>()?;
+        s.current = Entry::con_bytes(c.current, c.current_bytes)?;
+        s.previous = c.previous_sha256;
+        s.base_revision = c.revision;
+        s.archived = c.archived;
+    }
     let mut paths = vec![];
-    for ent in fs::read_dir(dir)? { let p = ent?.path(); if let Some(name)=p.file_name().and_then(|v| v.to_str()) { if name.starts_with("event-") { paths.push(p); } } }
+    for ent in fs::read_dir(dir)? {
+        let p = ent?.path();
+        if let Some(name) = p.file_name().and_then(|v| v.to_str()) {
+            if name.starts_with("checkpoint.tmp-") {
+                // Temporal de un checkpoint interrumpido: nunca se
+                // publicó; se retira bajo el lock del escritor.
+                let _ = fs::remove_file(&p);
+            } else if name.starts_with("event-") {
+                paths.push(p);
+            }
+        }
+    }
     paths.sort();
-    if paths.len() > MAX_EVENTS { return Err(err("Journal event limit")); }
+    let mut segment = 0usize;
     for p in paths {
-        if p.file_name().and_then(|v|v.to_str()) != Some(format!("event-{:06}.json",s.events.len()+1).as_str()) { return Err(err("Journal sequence gap")); }
-        let e:Event = read_limited(&p, MAX_RECORD)?;
-        if s.events.iter().any(|x| x.request.request_id == e.request.request_id) { return Err(err("Duplicate request in journal")); }
+        let name = p.file_name().and_then(|v| v.to_str()).unwrap_or_default();
+        let number: u64 = name
+            .strip_prefix("event-")
+            .and_then(|n| n.strip_suffix(".json"))
+            .and_then(|n| n.parse().ok())
+            .ok_or("Journal sequence gap")?;
+        if number <= s.base_revision {
+            continue;
+        }
+        segment += 1;
+        if segment > MAX_EVENTS { return Err(err("Journal event limit")); }
+        if name != format!("event-{:06}.json", s.revision() + 1) {
+            return Err(err("Journal sequence gap"));
+        }
+        let e: Event = read_limited(&p, MAX_RECORD)?;
+        if s.events.iter().any(|x| x.request.request_id == e.request.request_id)
+            || s.archived.iter().any(|x| x.receipt.request_id == e.request.request_id)
+        {
+            return Err(err("Duplicate request in journal"));
+        }
         let receipt = s.step(&e.request)?;
-        if receipt != e.receipt || key(&(&e.request,&e.receipt))? != e.event_sha256 { return Err(err("Journal chain mismatch")); }
-        s.previous=e.event_sha256.clone(); s.events.push(e);
+        if receipt != e.receipt || key(&(&e.request, &e.receipt))? != e.event_sha256 {
+            return Err(err("Journal chain mismatch"));
+        }
+        s.previous = e.event_sha256.clone();
+        s.events.push(e);
     }
     Ok(s)
+}
+
+/// Publica el checkpoint del estado actual y retira los eventos del
+/// segmento. Orden seguro ante cierre abrupto: temporal sincronizado
+/// → renombrado atómico → retirada de eventos; cualquier corte deja
+/// un journal legible (replay ignora eventos ya archivados).
+fn checkpoint(dir: &Path, s: &State) -> Result<()> {
+    let mut archived = s.archived.clone();
+    for e in &s.events {
+        archived.push(Archived {
+            request_sha256: key(&e.request)?,
+            receipt: e.receipt.clone(),
+        });
+    }
+    if archived.len() > MAX_ARCHIVED {
+        archived.drain(..archived.len() - MAX_ARCHIVED);
+    }
+    let mut c = Checkpoint {
+        revision: s.revision(),
+        previous_sha256: s.previous.clone(),
+        current: s.current.doc.clone(),
+        undo: s.undo.iter().map(|e| e.doc.clone()).collect(),
+        redo: s.redo.iter().map(|e| e.doc.clone()).collect(),
+        current_bytes: s.current.bytes,
+        undo_bytes: s.undo.iter().map(|e| e.bytes).collect(),
+        redo_bytes: s.redo.iter().map(|e| e.bytes).collect(),
+        archived,
+        sha256: String::new(),
+    };
+    c.sha256 = c.digest()?;
+    let bytes = serde_json::to_vec_pretty(&c)?;
+    if bytes.len() as u64 > MAX_CHECKPOINT {
+        return Err(err("Checkpoint exceeds journal budget"));
+    }
+    let tmp = dir.join(format!("checkpoint.tmp-{}", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, dir.join("checkpoint.json"))?;
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    for ent in fs::read_dir(dir)? {
+        let p = ent?.path();
+        if let Some(name) = p.file_name().and_then(|v| v.to_str()) {
+            let number = name
+                .strip_prefix("event-")
+                .and_then(|n| n.strip_suffix(".json"))
+                .and_then(|n| n.parse::<u64>().ok());
+            if number.is_some_and(|n| n <= c.revision) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 /// Create a new journal adjacent to the migrated V2 JSON. Never overwrite anything.
 pub fn init(input:&Path, dir:&Path) -> Result<Status> {
@@ -700,7 +953,10 @@ fn propose(s: &mut State, request: &Request) -> Result<(Receipt, bool)> {
         if &e.request==request { return Ok((e.receipt.clone(),false)); }
         return Err(err("Idempotency key already used for a different request"));
     }
-    if s.events.len()>=MAX_EVENTS { return Err(err("Journal full; preserve it until checkpoint support")); }
+    if let Some(a)=s.archived.iter().find(|a|a.receipt.request_id==request.request_id) {
+        if a.request_sha256==key(request)? { return Ok((a.receipt.clone(),false)); }
+        return Err(err("Idempotency key already used for a different request"));
+    }
     let receipt=s.step(request)?;
     let event=Event { event_sha256:key(&(request,&receipt))?, request:request.clone(), receipt:receipt.clone() };
     if serde_json::to_vec_pretty(&event)?.len() as u64 > MAX_RECORD { return Err(err("Event exceeds journal budget")); }
@@ -720,7 +976,7 @@ pub fn preview_impact(dir:&Path,request:&Request)->Result<Impact>{
     let _lock=WriterLock::acquire(dir)?;
     let mut s=replay(dir)?;
     // An idempotent historical receipt is not a preview of the current state.
-    if request.expected_revision!=s.events.len() as u64||s.events.iter().any(|e|e.request.request_id==request.request_id){return Err(err("Impact requires a fresh request at the current revision"))}
+    if request.expected_revision!=s.revision()||s.events.iter().any(|e|e.request.request_id==request.request_id)||s.archived.iter().any(|a|a.receipt.request_id==request.request_id){return Err(err("Impact requires a fresh request at the current revision"))}
     let geometry=|d:&migration::Document|->Vec<Geometry>{d.sequence.tracks.iter().flat_map(|t|t.items.iter().map(move|i|Geometry{id:i.id.clone(),track:t.id.clone(),role:t.role.clone(),start:i.timeline.start.ticks,end:i.timeline.end_exclusive.ticks,source_start:i.source_range.start.ticks,locked:i.locked})).collect()};
     let before_frames=s.current.doc.sequence.frames;
     let mut before=geometry(&s.current.doc);
@@ -735,6 +991,14 @@ pub fn preview_impact(dir:&Path,request:&Request)->Result<Impact>{
 pub fn commit(dir:&Path, request:Request)->Result<Receipt>{
     let _lock=WriterLock::acquire(dir)?;
     let mut s=replay(dir)?;
+    // Segmento lleno: checkpoint antes de publicar, para que el
+    // journal nunca rechace una edición por historial acumulado.
+    let known = s.events.iter().any(|e|e.request.request_id==request.request_id)
+        || s.archived.iter().any(|a|a.receipt.request_id==request.request_id);
+    if !known && s.events.len() >= CHECKPOINT_AT {
+        checkpoint(dir, &s)?;
+        s = replay(dir)?;
+    }
     let before=s.current.doc.clone();
     let (receipt,fresh)=propose(&mut s,&request)?;
     if fresh {
@@ -826,6 +1090,198 @@ fn move_title(d:&mut migration::Document,id:&str,start:i64,frames:i64)->Result<(
 #[derive(Clone,Debug,PartialEq,Eq)]pub(crate) struct JournalWitness(Vec<(String,u64,std::time::SystemTime)>);
 pub(crate) fn journal_witness(dir:&Path)->Result<JournalWitness>{
  let _lock=WriterLock::acquire(dir)?;let mut paths=vec![];
- for entry in fs::read_dir(dir)?{let entry=entry?;let name=entry.file_name();let name=name.to_str().ok_or("Non UTF-8 journal entry")?;if name=="baseline.json"||name.starts_with("event-"){let m=entry.metadata()?;if !m.is_file(){return Err(err("Invalid journal witness entry"))}paths.push((name.to_owned(),m.len(),m.modified()?));}}
- paths.sort_by(|a,b|a.0.cmp(&b.0));if paths.len()>MAX_EVENTS+1||paths.first().is_none_or(|p|p.0!="baseline.json"){return Err(err("Invalid journal witness file set"))}Ok(JournalWitness(paths))
+ for entry in fs::read_dir(dir)?{let entry=entry?;let name=entry.file_name();let name=name.to_str().ok_or("Non UTF-8 journal entry")?;if name=="baseline.json"||name=="checkpoint.json"||name.starts_with("event-"){let m=entry.metadata()?;if !m.is_file(){return Err(err("Invalid journal witness entry"))}paths.push((name.to_owned(),m.len(),m.modified()?));}}
+ paths.sort_by(|a,b|a.0.cmp(&b.0));if paths.len()>MAX_EVENTS+2||paths.first().is_none_or(|p|p.0!="baseline.json"){return Err(err("Invalid journal witness file set"))}Ok(JournalWitness(paths))
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    fn temp_journal() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "edit-journal-checkpoint-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = dir.join("proyecto.journal");
+        create(&journal, "test").unwrap();
+        journal
+    }
+
+    fn marker(revision: u64, id: &str, text: &str) -> Request {
+        Request {
+            expected_revision: revision,
+            request_id: id.into(),
+            change: Action::Edit {
+                ops: vec![Edit::IndexMarker {
+                    frame: 0,
+                    text: Some(text.into()),
+                }],
+            },
+        }
+    }
+
+    #[test]
+    fn journal_no_se_congela_tras_256_ediciones_y_deshace_cruzando_checkpoint() {
+        let journal = temp_journal();
+        let mut first_event = Vec::new();
+        for revision in 0..300u64 {
+            let text = if revision % 2 == 0 { "a" } else { "b" };
+            let receipt =
+                commit(&journal, marker(revision, &format!("req-{revision}"), text))
+                    .unwrap();
+            assert_eq!(receipt.revision, revision + 1);
+            if revision == 0 {
+                first_event = fs::read(journal.join("event-000001.json")).unwrap();
+            }
+        }
+        // Denominador: 300 ediciones > 256 del límite anterior.
+        assert!(journal.join("checkpoint.json").exists());
+        let events = fs::read_dir(&journal)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("event-")
+            })
+            .count();
+        assert!(events <= CHECKPOINT_AT, "eventos en disco {events}");
+        let head = view(&journal).unwrap();
+        assert_eq!(head.status.revision, 300);
+        assert!(head.status.undo_depth >= 300);
+        // Cierre abrupto simulado: un evento ya archivado reaparece;
+        // replay lo ignora en vez de reaplicarlo o fallar.
+        fs::write(journal.join("event-000001.json"), &first_event).unwrap();
+        assert_eq!(view(&journal).unwrap().status.revision, 300);
+        fs::remove_file(journal.join("event-000001.json")).unwrap();
+        // Idempotencia archivada: repetir la petición 10 devuelve su
+        // recibo original sin publicar nada.
+        let repeated = commit(&journal, marker(9, "req-9", "b")).unwrap();
+        assert_eq!(repeated.revision, 10);
+        assert_eq!(view(&journal).unwrap().status.revision, 300);
+        // Deshacer/rehacer cruzan el checkpoint con digest exacto.
+        for revision in 300..305u64 {
+            commit(
+                &journal,
+                Request {
+                    expected_revision: revision,
+                    request_id: format!("undo-{revision}"),
+                    change: Action::Undo,
+                },
+            )
+            .unwrap();
+        }
+        assert_ne!(
+            view(&journal).unwrap().status.document_sha256,
+            head.status.document_sha256
+        );
+        for revision in 305..310u64 {
+            commit(
+                &journal,
+                Request {
+                    expected_revision: revision,
+                    request_id: format!("redo-{revision}"),
+                    change: Action::Redo,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            view(&journal).unwrap().status.document_sha256,
+            head.status.document_sha256
+        );
+        let _ = fs::remove_dir_all(journal.parent().unwrap());
+    }
+
+    #[test]
+    fn lock_huerfano_se_recupera_y_lock_vivo_se_respeta() {
+        let journal = temp_journal();
+        // Lock vivo (este proceso): se respeta.
+        fs::write(journal.join(".edit.lock"), format!("{}\n", std::process::id()))
+            .unwrap();
+        assert!(status(&journal).is_err());
+        fs::remove_file(journal.join(".edit.lock")).unwrap();
+        // Lock huérfano (proceso terminado): se recupera solo.
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let pid = child.id();
+            child.wait().unwrap();
+            fs::write(journal.join(".edit.lock"), format!("{pid}\n")).unwrap();
+            assert!(status(&journal).is_ok());
+            assert!(!journal.join(".edit.lock").exists());
+        }
+        let _ = fs::remove_dir_all(journal.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod nodal_color_tests {
+    use super::*;
+    #[test]
+    fn grafo_nodal_entra_por_journal_con_undo_redo_y_digest() {
+        let dir = std::env::temp_dir().join(format!(
+            "edit-nodal-color-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = dir.join("proyecto.journal");
+        create(&journal, "test").unwrap();
+        let grafo = serde_json::json!({"entrada":{"bits":10,"matriz":"bt709","rango":"limitado","transferencia":"bt709"},
+            "nodos":[{"nodo":"capa","base":[],"capa":[{"nodo":"paralelo","ramas":[{"nodos":[{"nodo":"aces","exposicion_ev":1.0}],"peso":1.0},{"nodos":[],"peso":1.0}]}],"modo":"normal","opacidad":0.75}],
+            "salida":{"bits":10,"matriz":"bt709","rango":"limitado","transferencia":"pq"}});
+        let req = |revision: u64, id: &str, change: Action| Request {
+            expected_revision: revision,
+            request_id: id.into(),
+            change,
+        };
+        commit(
+            &journal,
+            req(0, "nodal-1", Action::Edit { ops: vec![Edit::SetNodalColor { grafo: Some(grafo) }] }),
+        )
+        .unwrap();
+        let con_grafo = view(&journal).unwrap();
+        let huella = crate::timeline_color::nodal_huella(&con_grafo.document)
+            .unwrap()
+            .expect("grafo nodal presente");
+        assert_ne!(huella, 0);
+        // Ejecución desde la superficie del editor (FP16 medido).
+        let mut px = vec![douno_linear_render::compositor::Pixel::from_straight([0.2, 0.4, 0.6], 1.0)];
+        let (mut w, mut h) = (1, 1);
+        let error = crate::timeline_color::aplicar_nodal(
+            &con_grafo.document, &mut px, &mut w, &mut h,
+            douno_performance::planificador::Precision::Fp16,
+        )
+        .unwrap();
+        assert!(error <= 0.002 && px[0].rgb.iter().all(|v| v.is_finite()));
+        // Undo retira el grafo; redo lo devuelve con digest exacto.
+        commit(&journal, req(1, "nodal-undo", Action::Undo)).unwrap();
+        let sin = view(&journal).unwrap();
+        assert!(crate::timeline_color::nodal_huella(&sin.document).unwrap().is_none());
+        commit(&journal, req(2, "nodal-redo", Action::Redo)).unwrap();
+        let vuelta = view(&journal).unwrap();
+        assert_eq!(vuelta.status.document_sha256, con_grafo.status.document_sha256);
+        assert_eq!(crate::timeline_color::nodal_huella(&vuelta.document).unwrap(), Some(huella));
+        // Grafo inválido (escalar en rama) se abstiene al entrar.
+        let malo = serde_json::json!({"entrada":{"bits":10,"matriz":"bt709","rango":"limitado","transferencia":"bt709"},
+            "nodos":[{"nodo":"paralelo","ramas":[{"nodos":[{"nodo":"escalar","ancho":2,"alto":2}],"peso":1.0},{"nodos":[],"peso":1.0}]}],
+            "salida":{"bits":10,"matriz":"bt709","rango":"limitado","transferencia":"pq"}});
+        assert!(commit(
+            &journal,
+            req(3, "nodal-malo", Action::Edit { ops: vec![Edit::SetNodalColor { grafo: Some(malo) }] }),
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

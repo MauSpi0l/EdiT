@@ -15,7 +15,23 @@ struct Image { size:[usize;2], rgba:Vec<u8> }
 impl From<(usize,usize,Vec<u8>)> for Image {
     fn from((w,h,rgba):(usize,usize,Vec<u8>))->Self { Self{size:[w,h],rgba} }
 }
-struct ResultSet { stamp:Stamp, samples:usize, images:[Image;4], elapsed:Duration }
+struct ResultSet { stamp:Stamp, samples:usize, images:[Image;5], elapsed:Duration, exposicion:Exposicion }
+/// Lectura de exposición de la muestra: recorte alto/bajo e IRE
+/// medio, con denominador (muestras) en la superficie.
+#[derive(Clone,Copy,Default)]
+struct Exposicion { recorte_alto:usize, recorte_bajo:usize, ire_medio:f64 }
+/// Falso color por luma de código: morado sombras, azul, verde
+/// medios, rosa piel, amarillo, rojo recorte. Bandas declaradas.
+fn falso_color(luma:f64)->[u8;3]{
+    match luma {
+        x if x<16. => [128,0,255],
+        x if x<64. => [0,64,255],
+        x if x<112. => [0,160,64],
+        x if x<160. => [255,160,180],
+        x if x<224. => [255,220,0],
+        _ => [255,0,0],
+    }
+}
 
 fn snapshot(rgb:&[u8], [w,h]:[usize;2])->Option<([usize;2],Vec<u8>)> {
     if w==0||h==0||w.checked_mul(h)?.checked_mul(3)?!=rgb.len(){return None}
@@ -63,13 +79,26 @@ fn analyze(stamp:Stamp,[w,h]:[usize;2],rgb:&[u8])->ResultSet {
     }
     let v=fc::vectorscope_yuv(&s,&p);
     let vector=fc::paint::vectorscope(&v,[0.35,0.9,0.65],1.,true);
-    ResultSet{stamp,samples:w*h,images:[Image{size:[256,ROWS],rgba:pixels},luma.into(),Image{size:[w*3,ROWS],rgba:joined},vector.into()],elapsed:start.elapsed()}
+    let mut falso=vec![0u8;w*h*4];
+    let mut exposicion=Exposicion::default();
+    for i in 0..w*h{
+        let k=i*3;
+        let luma=0.2126*rgb[k] as f64+0.7152*rgb[k+1] as f64+0.0722*rgb[k+2] as f64;
+        exposicion.ire_medio+=luma/255.*100.;
+        exposicion.recorte_alto+=usize::from(rgb[k..k+3].iter().any(|&c|c>=250));
+        exposicion.recorte_bajo+=usize::from(rgb[k..k+3].iter().all(|&c|c<=5));
+        falso[i*4..i*4+3].copy_from_slice(&falso_color(luma));
+        falso[i*4+3]=255;
+    }
+    if w*h>0{exposicion.ire_medio/=(w*h) as f64;}
+    ResultSet{stamp,samples:w*h,images:[Image{size:[256,ROWS],rgba:pixels},luma.into(),Image{size:[w*3,ROWS],rgba:joined},vector.into(),Image{size:[w,h],rgba:falso}],elapsed:start.elapsed(),exposicion}
 }
 
 #[derive(Default)]
 pub struct Scopes {
     job:Option<mpsc::Receiver<ResultSet>>,
-    textures:Option<[egui::TextureHandle;4]>,
+    textures:Option<[egui::TextureHandle;5]>,
+    exposicion:Exposicion,
     stamp:Option<Stamp>,
     samples:usize,
     mode:usize,
@@ -86,7 +115,7 @@ impl Scopes {
     fn poll(&mut self,ctx:&egui::Context) {
         match self.job.as_ref().map(|rx|rx.try_recv()) {
             Some(Ok(r))=>{
-                self.job=None;self.stamp=Some(r.stamp);self.samples=r.samples;self.last_cost=r.elapsed;
+                self.job=None;self.stamp=Some(r.stamp);self.samples=r.samples;self.exposicion=r.exposicion;self.last_cost=r.elapsed;
                 self.completed=self.completed.saturating_add(1);self.texture_bytes=r.images.iter().map(|i|i.rgba.len()).sum();let upload=Instant::now();
                 if let Some(textures)=&mut self.textures{
                     for (t,i) in textures.iter_mut().zip(r.images){t.set(egui::ColorImage::from_rgba_premultiplied(i.size,&i.rgba),egui::TextureOptions::NEAREST);}
@@ -133,29 +162,33 @@ impl Scopes {
         if let Some(error)=self.error {ui.label(error);}
         ui.horizontal_wrapped(|ui|{
             ui.spacing_mut().item_spacing.x=2.;
-            for (i,name) in ["Histograma","Luma","Parade RGB","Vector YUV"].iter().enumerate(){ui.selectable_value(&mut self.mode,i,*name);}
+            for (i,name) in [(0,"Histograma"),(1,"Luma"),(2,"Parade RGB"),(3,"Vector YUV"),(5,"Falso color")]{ui.selectable_value(&mut self.mode,i,name);}
         });
         if let (Some(t),Some(s))=(&self.textures,self.stamp){
             let fresh=ready&&stamp==Some(s)&&shown==Some(current);
             ui.label(format!("Cuadro {} · {} muestras{}",s.frame,self.samples,if fresh{""}else{" · captura anterior"}));
+            if self.samples>0{
+                let pct=|n:usize|n as f64*100./self.samples as f64;
+                ui.small(format!("IRE medio {:.1} · recorte alto {:.2} % · negro {:.2} % de {} muestras",self.exposicion.ire_medio,pct(self.exposicion.recorte_alto),pct(self.exposicion.recorte_bajo),self.samples));
+            }
             if self.mode==4{
                 if let Some(i)=scope_mosaic(ui,t){self.mode=i;}
                 return;
             }
-            let tex=&t[self.mode];
+            let tex=&t[if self.mode==5{4}else{self.mode}];
             let width=ui.available_width().clamp(16.,440.);
             let h=if self.mode==3{width.min(180.)}else{100.};
             let size=if self.mode==3{egui::vec2(h,h)}else{egui::vec2(width,h)};
             let (rect,_)=ui.allocate_exact_size(size,egui::Sense::hover());
             ui.painter().rect_filled(rect,4.,Color32::from_rgb(9,11,15));
             ui.painter().image(tex.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
-            if self.mode!=3{ui.small(if self.mode==0{"R / G / B · bins 0–255"}else{"Nivel normalizado 0–100 · posición horizontal"});}
+            if self.mode==5{ui.small("Morado sombras · azul · verde medios · rosa piel · amarillo · rojo recorte");}else if self.mode!=3{ui.small(if self.mode==0{"R / G / B · bins 0–255"}else{"Nivel normalizado 0–100 · posición horizontal"});}
         }else{ui.small("Sin captura de scopes. Analiza un cuadro preparado.");}
     }
 }
 
 /// The four views come from the same sample, stamp and background job.
-fn scope_mosaic(ui:&mut Ui,textures:&[egui::TextureHandle;4])->Option<usize>{
+fn scope_mosaic(ui:&mut Ui,textures:&[egui::TextureHandle;5])->Option<usize>{
     use crate::desktop_ui::tokens as ink;
     let mut selected=None;
     let w=((ui.available_width()-6.)*0.5).clamp(36.,255.);
@@ -212,7 +245,7 @@ mod tests {
     fn desktop_sequence_instruments_real_scope_images_for_flat_signal(){
         let out=analyze(Stamp{epoch:2,frame:19},[8,4],&[128;8*4*3]);
         assert_eq!(out.samples,32);assert_eq!(out.stamp.frame,19);
-        for (im,dim) in out.images.iter().zip([[256,64],[8,64],[24,64],[63,63]]){
+        for (im,dim) in out.images.iter().zip([[256,64],[8,64],[24,64],[63,63],[8,4]]){
             assert_eq!(im.size,dim);assert_eq!(im.rgba.len(),dim[0]*dim[1]*4);
             assert!(im.rgba.chunks_exact(4).any(|px|px[3]>0));
         }
@@ -305,7 +338,7 @@ impl HdrDisplay{
    ui.label(format!("Rev {} · cuadro {} · {}×{} · {} muestras{}",r.revision,r.frame,r.dims[0],r.dims[1],r.samples,if fresh{""}else{" · captura anterior"}));
    if let Some((pixels,max))=r.full_reduction{ui.label(format!("Y máximo GPU {:.2} nits · {} píxeles · histograma completo",max,pixels));}ui.label(format!("Y muestra máximo {:.1} / promedio {:.1} nits",r.max,r.mean));
    ui.small(format!("RGB máximo {:.1} / {:.1} / {:.1} nits",r.channel_max[0],r.channel_max[1],r.channel_max[2]));
-   ui.small(format!("Muestras >100 / >400 / >1000 nits: {} / {} / {}",r.above_100,r.above_400,r.above_1000));
+   ui.small(format!("Muestras >100 / >400 / >1000 nits: {} / {} / {} ({:.2} % / {:.2} % / {:.2} % de {})",r.above_100,r.above_400,r.above_1000,r.above_100 as f64*100./r.samples.max(1) as f64,r.above_400 as f64*100./r.samples.max(1) as f64,r.above_1000 as f64*100./r.samples.max(1) as f64,r.samples));
    ui.horizontal_wrapped(|ui|{for(i,name)in ["Waveform Y","Histograma Y","Parade PQ","Vector Cb/Cr"].iter().enumerate(){ui.selectable_value(&mut self.mode,i,*name);}});
    let width=ui.available_width().clamp(48.,460.);let height=if self.mode==3{width.min(180.)}else{135.};let width=if self.mode==3{height}else{width};
    let(rect,_)=ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::hover());let p=ui.painter();p.rect_filled(rect,3.,Color32::from_rgb(9,11,15));

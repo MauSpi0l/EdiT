@@ -230,6 +230,7 @@ impl Workspace {
     }
     // Internal continuation must not apply the user-facing restart-at-end rule.
     fn start_transport(&mut self, ctx: &egui::Context, reverse: bool, range: ReviewRange) {
+        self.saltados = 0;
         self.panel.desk.playing = None;
         self.panel.desk.live = false;
         #[cfg(feature = "native-audio")]
@@ -305,14 +306,18 @@ impl Workspace {
         let audio_active = false;
         let frame = range.frame(p.start, delta, p.reverse, audio_active);
         let done = !range.looping && transport_done(p.reverse, frame, last, audio_active);
-        if !self.waiting {
-            if self.frame != frame || self.shown != Some(frame) && v.document.has_picture() {
-                self.frame = frame;
-                self.request(ctx);
-            }
-            if done {
-                self.room.player = None;
-            }
+        // El cursor sigue al reloj (audio/monotónico) aunque la
+        // decodificación tarde: nunca se congela tras un cuadro
+        // lento ni se encolan fotogramas viejos; se pide el actual
+        // y los saltados se cuentan y se declaran.
+        let decision = decidir_tick(frame, self.shown, self.waiting, done);
+        self.saltados = self.saltados.saturating_add(decision.saltados);
+        self.frame = decision.frame_ui;
+        if decision.pedir.is_some() && v.document.has_picture() {
+            self.request(ctx);
+        }
+        if decision.terminado {
+            self.room.player = None;
         }
         ctx.request_repaint_after(Duration::from_millis(10));
     }
@@ -364,6 +369,7 @@ impl Workspace {
                     *seek = true;
                 }
                 if ui.available_width()>121.{ui.small(time(total, rate));}
+                if self.saltados>0{ui.small(format!("{} cuadros saltados",self.saltados)).on_hover_text("La decodificación no siguió al reloj; el cursor no se congeló y no se encolaron cuadros viejos.");}
                 #[cfg(feature = "native-audio")]
                 if ui.checkbox(&mut self.room.silent, "Mudo").changed()
                     && self.room.player.is_some()
@@ -428,6 +434,36 @@ fn continuation(end_exclusive: u64, total: u64) -> Option<u64> {
     (end_exclusive < total).then_some(end_exclusive)
 }
 
+/// Decisión pura de un tick de transporte: el cursor de la
+/// interfaz siempre es el del reloj; solo se pide fotograma si no
+/// hay uno en vuelo y el mostrado no es ya el actual.
+#[derive(Debug, PartialEq, Eq)]
+struct TickDecision {
+    frame_ui: u64,
+    pedir: Option<u64>,
+    saltados: u64,
+    terminado: bool,
+}
+
+fn decidir_tick(
+    frame_reloj: u64,
+    mostrado: Option<u64>,
+    esperando: bool,
+    fin_reloj: bool,
+) -> TickDecision {
+    let pedir = (!esperando && mostrado != Some(frame_reloj)).then_some(frame_reloj);
+    let saltados = match (pedir, mostrado) {
+        (Some(actual), Some(previo)) => actual.abs_diff(previo).saturating_sub(1),
+        _ => 0,
+    };
+    TickDecision {
+        frame_ui: frame_reloj,
+        pedir,
+        saltados,
+        terminado: fin_reloj && !esperando,
+    }
+}
+
 fn transport_done(reverse: bool, frame: u64, last: u64, audio_active: bool) -> bool {
     if reverse {
         frame == 0
@@ -475,6 +511,28 @@ mod boundary_tests {
         assert_eq!(r.resume(931), Some(30));
         assert_eq!(ReviewRange::new(931, 30, 931, false).resume(931), None);
     }
+    #[test]
+    fn tick_no_congela_cursor_tras_decodificacion_lenta() {
+        // Esperando el cuadro 10, el reloj va por el 14: el cursor
+        // avanza a 14 y no se pide nada encolado.
+        let d = decidir_tick(14, Some(9), true, false);
+        assert_eq!(d.frame_ui, 14);
+        assert_eq!(d.pedir, None);
+        // Al liberarse se pide el actual (15) y se cuentan los
+        // saltados 10..14 con denominador.
+        let d = decidir_tick(15, Some(9), false, false);
+        assert_eq!(d.pedir, Some(15));
+        assert_eq!(d.saltados, 5);
+        // Sin salto en reproducción fluida ni en reversa.
+        assert_eq!(decidir_tick(10, Some(9), false, false).saltados, 0);
+        assert_eq!(decidir_tick(8, Some(9), false, false).saltados, 0);
+        assert_eq!(decidir_tick(5, Some(9), false, false).saltados, 3);
+        // Ya mostrado: no se repide. Fin solo sin vuelo.
+        assert_eq!(decidir_tick(9, Some(9), false, false).pedir, None);
+        assert!(!decidir_tick(99, Some(9), true, true).terminado);
+        assert!(decidir_tick(99, Some(9), false, true).terminado);
+    }
+
     #[test]
     fn last_picture_does_not_cancel_active_audio() {
         assert!(!transport_done(false, 900, 900, true));
