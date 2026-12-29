@@ -7,6 +7,7 @@
 
 pub mod proposal;
 
+pub mod huella;
 pub mod multicam;
 pub mod proxy_lod;
 pub mod scenes;

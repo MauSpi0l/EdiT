@@ -35,7 +35,7 @@ use serde_json::{json, Value};
 /// Clases nuevas del panel; multi-instancia (varios sólidos/plantillas/
 /// expresiones conviven, a diferencia de las propuestas de secuencia
 /// únicas como corrientes o la pista de subtítulos).
-pub const CLASES_PANEL: [&str; 7] = [
+pub const CLASES_PANEL: [&str; 8] = [
     "solid",
     "motion_template",
     "expression",
@@ -43,6 +43,7 @@ pub const CLASES_PANEL: [&str; 7] = [
     "cuentagotas",
     "estilo_animado",
     "color_profesional",
+    "plantilla_escena",
 ];
 const MAX_DURACION: u64 = 3600; // 2 min a 30 fps por pieza del panel
 const MAX_CAPAS_PLANTILLA: usize = 64;
@@ -388,6 +389,203 @@ pub struct Solido {
     pub easing: String,
     /// Opacidad 0..=1000 por keyframe relativo; al menos una clave.
     pub opacity_keys: Vec<ClaveMilli>,
+}
+
+/// Parte medida de una plantilla de escena: pieza con posición,
+/// tamaño y tiempo medidos, movible por el usuario cuando algo no
+/// ajusta (como las plantillas de CapCut, con nuestra
+/// instrumentación: cada ajuste queda journalado y deshacible).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ParteEscena {
+    pub nombre: String,
+    /// Inicio y duración relativos a la plantilla, en cuadros.
+    pub inicio: u64,
+    pub duracion: u64,
+    /// Centro y tamaño en milésimas de cuadro.
+    pub x_milli: i32,
+    pub y_milli: i32,
+    pub ancho_milli: u32,
+    pub alto_milli: u32,
+    pub rgb_milli: [u16; 3],
+    pub blend: String,
+    /// Si el usuario puede moverla al personalizar la plantilla.
+    pub ajustable: bool,
+}
+
+/// Plantilla de escena ajustable y compartible: partes medidas,
+/// factor de velocidad y ganancia de paleta del plan de adaptación.
+/// Se comparte como archivo propio firmado por digest, sin cuenta
+/// ni nube obligatoria; al importarla se personaliza moviendo sus
+/// partes ajustables, con inventario de lo que se conserva.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlantillaEscena {
+    pub start: u64,
+    pub end: u64,
+    pub nombre: String,
+    pub partes: Vec<ParteEscena>,
+    /// Velocidad de la escena en milésimas (1000 = velocidad natural).
+    pub factor_velocidad_milli: u32,
+    /// Ganancia de paleta por canal en milésimas (1000 = sin cambio).
+    pub ganancia_rgb_milli: [u32; 3],
+}
+
+pub fn validar_plantilla_escena(p: &PlantillaEscena) -> Result<()> {
+    if p.start >= p.end
+        || p.end - p.start > MAX_DURACION
+        || p.nombre.trim().is_empty()
+        || p.nombre.chars().count() > 80
+        || p.partes.is_empty()
+        || p.partes.len() > MAX_CAPAS_PLANTILLA
+        || !(100..=8000).contains(&p.factor_velocidad_milli)
+        || p.ganancia_rgb_milli.iter().any(|g| !(250..=4000).contains(g))
+    {
+        return Err(err("Plantilla de escena fuera de cotas"));
+    }
+    let mut nombres = std::collections::BTreeSet::new();
+    for parte in &p.partes {
+        if parte.nombre.trim().is_empty()
+            || parte.nombre.chars().count() > 60
+            || !nombres.insert(parte.nombre.clone())
+            || parte.duracion == 0
+            || parte.inicio + parte.duracion > p.end - p.start
+            || !(-1000..=1000).contains(&parte.x_milli)
+            || !(-1000..=1000).contains(&parte.y_milli)
+            || !(10..=4000).contains(&parte.ancho_milli)
+            || !(10..=4000).contains(&parte.alto_milli)
+            || parte.rgb_milli.iter().any(|v| *v > 1000)
+            || motion::Blend::desde_nombre(&parte.blend).is_none()
+        {
+            return Err(err(format!(
+                "Parte de escena «{}» fuera de cotas o duplicada",
+                parte.nombre
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl PlantillaEscena {
+    /// Mueve una parte ajustable en milésimas de cuadro. Parte no
+    /// ajustable o fuera de cotas = abstención nombrándola; nunca
+    /// se recorta el movimiento en silencio.
+    pub fn mover_parte(&mut self, nombre: &str, dx_milli: i32, dy_milli: i32) -> Result<()> {
+        let parte = self
+            .partes
+            .iter_mut()
+            .find(|p| p.nombre == nombre)
+            .ok_or_else(|| err(format!("La plantilla no tiene una parte «{nombre}»")))?;
+        if !parte.ajustable {
+            return Err(err(format!(
+                "La parte «{nombre}» está fija en esta plantilla; elige una parte ajustable"
+            )));
+        }
+        let (nx, ny) = (parte.x_milli + dx_milli, parte.y_milli + dy_milli);
+        if !(-1000..=1000).contains(&nx) || !(-1000..=1000).contains(&ny) {
+            return Err(err(format!(
+                "Mover «{nombre}» a ({nx}, {ny}) sale del cuadro medido; reduce el desplazamiento"
+            )));
+        }
+        parte.x_milli = nx;
+        parte.y_milli = ny;
+        Ok(())
+    }
+
+    /// Inventario al aplicar/compartir: qué se conserva, qué se
+    /// transforma y qué se abstiene. Nada se pierde en silencio.
+    pub fn inventario(&self) -> Value {
+        json!({
+            "conserva": self.partes.iter().map(|p| p.nombre.clone()).collect::<Vec<_>>(),
+            "transforma": [
+                format!("velocidad ×{:.2}", self.factor_velocidad_milli as f64 / 1000.0),
+                format!("paleta ganancia {:?}/1000", self.ganancia_rgb_milli),
+            ],
+            "abstiene": [],
+            "partes_ajustables": self.partes.iter().filter(|p| p.ajustable).map(|p| p.nombre.clone()).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Archivo compartible de plantilla de escena entre usuarios de
+/// EdiT: JSON propio versionado y firmado por digest. Compartir =
+/// mandar el archivo; importar verifica el digest exacto y deja
+/// personalizar las partes ajustables antes de aplicar.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ArchivoPlantillaEscena {
+    pub formato: String,
+    pub version: u32,
+    pub autor: String,
+    pub plantilla: PlantillaEscena,
+    pub digest: String,
+}
+
+impl ArchivoPlantillaEscena {
+    pub fn nuevo(autor: String, plantilla: PlantillaEscena) -> Result<Self> {
+        let mut a = Self {
+            formato: "edit-plantilla-escena".into(),
+            version: 1,
+            autor,
+            plantilla,
+            digest: String::new(),
+        };
+        a.digest = a.digest_calculado()?;
+        a.validar()?;
+        Ok(a)
+    }
+    fn digest_calculado(&self) -> Result<String> {
+        key(&(
+            "edit-plantilla-escena-v1",
+            &self.autor,
+            self.version,
+            &self.plantilla,
+        ))
+    }
+    pub fn validar(&self) -> Result<()> {
+        if self.formato != "edit-plantilla-escena"
+            || self.version != 1
+            || self.autor.trim().is_empty()
+            || self.autor.chars().count() > 80
+        {
+            return Err(err("Archivo de plantilla de escena no reconocido o fuera de cotas"));
+        }
+        validar_plantilla_escena(&self.plantilla)?;
+        if self.digest != self.digest_calculado()? {
+            return Err(err(
+                "Digest de plantilla de escena alterado: importa el archivo exacto o refírmalo al personalizar",
+            ));
+        }
+        Ok(())
+    }
+    pub fn exportar(&self) -> Result<String> {
+        self.validar()?;
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+    pub fn importar(texto: &str) -> Result<Self> {
+        if texto.len() > 512 * 1024 {
+            return Err(err("Plantilla de escena: presupuesto 512 KiB"));
+        }
+        let a: Self = serde_json::from_str(texto)?;
+        a.validar()?;
+        Ok(a)
+    }
+    /// Personaliza al importar: mueve partes ajustables y refirma
+    /// con el nuevo autor, dejando inventario de lo conservado.
+    pub fn personalizar(
+        mut self,
+        autor: String,
+        ajustes: &[(&str, i32, i32)],
+    ) -> Result<(Self, Value)> {
+        for (nombre, dx, dy) in ajustes {
+            self.plantilla.mover_parte(nombre, *dx, *dy)?;
+        }
+        let inventario = self.plantilla.inventario();
+        self.autor = autor;
+        self.digest = self.digest_calculado()?;
+        self.validar()?;
+        Ok((self, inventario))
+    }
 }
 
 /// Estilo animado programable: un elemento que se mete y se anima
@@ -847,6 +1045,10 @@ pub fn validar_payload(clase: &str, payload: &Value) -> Result<()> {
                 serde_json::from_value(payload.clone())?;
             validar_color_profesional(&g)
         }
+        "plantilla_escena" => {
+            let p: PlantillaEscena = serde_json::from_value(payload.clone())?;
+            validar_plantilla_escena(&p)
+        }
         _ => Err(err(format!("Clase de panel desconocida: {clase}"))),
     }
 }
@@ -1060,6 +1262,37 @@ pub fn capas_de_registros(
                     blend: motion::Blend::desde_nombre(&e.blend).unwrap(),
                 });
                 indice_origen.insert(r.id.clone(), capas.len() - 1);
+            }
+            "plantilla_escena" => {
+                let p: PlantillaEscena = serde_json::from_value(r.payload.clone())?;
+                validar_plantilla_escena(&p)?;
+                if p.end > frames {
+                    return Err(err(format!(
+                        "Plantilla de escena {} fuera de la secuencia ({} > {} frames)",
+                        r.id, p.end, frames
+                    )));
+                }
+                // Cada parte medida compone como capa en su sitio
+                // medido: moverla en la plantilla la mueve aquí,
+                // igual en revisión y entrega.
+                for parte in &p.partes {
+                    capas.push(motion::Layer {
+                        id: format!("panel:{}:{}", r.id, parte.nombre),
+                        start: p.start + parte.inicio,
+                        end: p.start + parte.inicio + parte.duracion,
+                        shape: motion::Shape::RoundedRect { radius: 0.03 },
+                        paint: motion::Paint::Solid {
+                            rgb: parte.rgb_milli.map(|v| v as f32 / 1000.),
+                        },
+                        x: motion::Scalar::Constant(parte.x_milli as f32 / 1000.),
+                        y: motion::Scalar::Constant(parte.y_milli as f32 / 1000.),
+                        width: motion::Scalar::Constant(parte.ancho_milli as f32 / 1000.),
+                        height: motion::Scalar::Constant(parte.alto_milli as f32 / 1000.),
+                        rotation: motion::Scalar::Constant(0.),
+                        opacity: motion::Scalar::Constant(1.),
+                        blend: motion::Blend::desde_nombre(&parte.blend).unwrap(),
+                    });
+                }
             }
             _ => {}
         }
@@ -1298,6 +1531,19 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
                     )]
                 })
         }
+        "plantilla_escena" => {
+            serde_json::from_value::<PlantillaEscena>(payload.clone()).map_or(vec![], |p| {
+                vec![format!(
+                    "plantilla de escena «{}»: {} partes medidas ({} ajustables), velocidad ×{:.2}, cuadros {}..{}",
+                    p.nombre,
+                    p.partes.len(),
+                    p.partes.iter().filter(|x| x.ajustable).count(),
+                    p.factor_velocidad_milli as f64 / 1000.0,
+                    p.start,
+                    p.end
+                )]
+            })
+        }
         _ => vec![],
     }
 }
@@ -1328,6 +1574,9 @@ pub fn op_color_profesional(
     g: &douno_linear_render::residencia::Grafo,
 ) -> Result<commands::Edit> {
     op_registro(id, "color_profesional", serde_json::to_value(g)?)
+}
+pub fn op_plantilla_escena(id: &str, p: &PlantillaEscena) -> Result<commands::Edit> {
+    op_registro(id, "plantilla_escena", serde_json::to_value(p)?)
 }
 pub fn op_solido(id: &str, s: &Solido) -> Result<commands::Edit> {
     op_registro(id, "solid", serde_json::to_value(s)?)
@@ -1405,6 +1654,17 @@ pub fn catalogo() -> Value {
     json!({
         "panel": "Efectos · Motion Graphics · Color · Sonido · Entrega",
         "marca": "douno · BY MAUCHRYS",
+        // Menú sencillo por modelados importantes: grupos cortos
+        // con nombre visible, sin desplegables ni texto infinito.
+        // Cada modelado abre su superficie; el detalle vive ahí.
+        "modelados": [
+            {"nombre": "Escenas", "piezas": ["Plantilla de escena", "Compartir plantillas", "Estilo por referencia", "Corrientes"]},
+            {"nombre": "Color", "piezas": ["Color profesional", "Cuentagotas de escena", "Capas de ajuste", "Igualar cámaras"]},
+            {"nombre": "Efectos", "piezas": ["Recorte por color", "Máscaras", "Seguimiento", "Transiciones", "Pila de efectos"]},
+            {"nombre": "Movimiento", "piezas": ["Estilo animado", "Plantilla motion", "Expresiones y enlaces", "Escena 3D"]},
+            {"nombre": "Sonido", "piezas": ["Limpieza de diálogo", "Volumen de la mezcla", "Subtítulos"]},
+            {"nombre": "Entrega", "piezas": ["Entregar todo", "Presets con control de calidad", "Medición"]},
+        ],
         "easing": EASINGS,
         "blend_motion": motion::Blend::TODOS.iter().map(|b| b.nombre()).collect::<Vec<_>>(),
         "motores": crate::panel_motor::OPCIONES,
@@ -1512,6 +1772,7 @@ pub fn catalogo() -> Value {
             entrada("expression","Expresión segura y enlace entre piezas","panel-op expression","un parámetro gobernado por una fórmula del cuadro y su tiempo, o enlazado a otro parámetro de otra pieza (sigue su opacidad, posición, tamaño o rotación con factor y desplazamiento); acotado y comprobado cuadro a cuadro antes de aprobar".into(),true,"la fórmula o el enlace se salen de cotas en algún cuadro, el origen no existe o hay un ciclo: se abstiene al aprobar, no a mitad de la entrega"),
             entrada("estilo_animado","Estilo animado programable","panel-op estilo_animado","un elemento que se mete y se anima por programa: entrada y salida con curva propia, pulso de ritmo; mismo estado en revisión y entrega (el seguimiento del sujeto se abstiene declarado hasta conectar su trayectoria)".into(),true,"programa fuera de cotas o seguimiento del sujeto pedido: se abstiene nombrándolo, nunca inventa trayectoria"),
             entrada("color_profesional","Color profesional (primarias, curvas y secundaria)","panel Color profesional","ruedas primarias, curvas de tono/saturación/luminosidad, cualificador por color y ventana con seguimiento, looks componibles en el mismo grafo de la entrega; scopes de control de calidad sobre el cuadro producido".into(),true,"señal declarada distinta del perfil de trabajo o nodo fuera de cotas: se abstiene nombrándolo, no convierte a ciegas"),
+            entrada("plantilla_escena","Plantilla de escena ajustable y compartible","panel-op plantilla_escena","escena por partes medidas que puedes mover si algo no ajusta, con velocidad y paleta del plan de adaptación; se comparte entre usuarios como archivo propio firmado, sin cuenta ni nube, y al importarla la personalizas con inventario de lo que se conserva".into(),true,"parte fija, movimiento fuera del cuadro medido o archivo alterado: se abstiene nombrándolo, nunca se pierde un elemento en silencio"),
             entrada("scene3d","Escena 3D (cámara, luces y materiales)","panel-op scene3d","objetos y modelos importados con materiales físicos, jerarquía padre-hijo, claves y expresiones por canal, sombras y suavizado de bordes".into(),true,"escena fuera de presupuesto, expresión que se sale de cotas o pieza fuera de la secuencia"),
             entrada("tipografia_cinetica","Tipografía cinética","panel de gráficos","texto animado por palabra y letra con curvas propias, compuesto igual en revisión y entrega".into(),true,"fuente o texto que no se puede componer tal cual: se nombra antes de aplicar"),
             entrada("nodal","Composición nodal","vista nodal del editor","compone por nodos con reconstrucción y cámara estimadas desde el material, con su recibo de medición".into(),false,"material sin evidencia suficiente para reconstruir: se abstiene en vez de inventar geometría"),
