@@ -16,7 +16,7 @@ pub use entrega_unificada::{
 };
 pub use loudness::{InformeLoudness, MedicionLoudness, ObjetivoLoudness};
 pub use native::{
-    CueNativo, EfectoNativo, EstabilizacionNativa, FormatoSubtitulos, InformeNativo,
+    BalanceTramo, CueNativo, EfectoNativo, EstabilizacionNativa, FormatoSubtitulos, InformeNativo,
     LimpiezaNativa, OpcionesNativas, RetimeNativo, TituloNativo, TransicionNativa,
     escribir_subtitulos, parse_srt_cues,
 };

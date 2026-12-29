@@ -22,13 +22,15 @@ BIN=target/debug/douno-studio        # en Windows: target\debug\douno-studio.exe
 mkdir demo-corrientes && cd demo-corrientes
 $BIN corrientes-flujo --help         # ayuda en español del flujo guiado
 $BIN corrientes-exportar --help      # ayuda en español de la entrega
-$BIN corrientes-exportar --presets   # catálogo: 4 presets con digest
+$BIN corrientes-exportar --presets   # catálogo: 5 presets con digest
 $BIN corrientes-medir --help         # ayuda del productor referencia/material
 ```
 
 Presets del catálogo (corrida real): `horizontal-1080p30`
 (1920×1080, −14 LUFS, techo −1 dBTP), `horizontal-4k30` (3840×2160,
-−14 LUFS), `vertical-1080x1920-30` (−14 LUFS) y `cuadrado-1080-30`
+−14 LUFS), `vertical-1080x1920-30` (−14 LUFS), `vertical-720x1280-30`
+(720×1280, −14 LUFS, para material que no cubre 1080×1920 sin upscale)
+y `cuadrado-1080-30`
 (1080×1080, −16 LUFS); todos 30/1 fps, tolerancia ±1 LUFS,
 `upscale_max` 1.0 (no se inventan píxeles).
 

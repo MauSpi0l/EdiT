@@ -139,6 +139,19 @@ pub fn catalogo() -> Vec<PresetEntrega> {
             10_000,
             32,
         ),
+        // Vertical ligero para material que no llega a 1080×1920 sin
+        // inventar píxeles: misma familia y objetivo, geometría
+        // 720×1280 y upscale_max 1.0 como todo el catálogo — si la
+        // fuente útil no cubre 720×1280, evaluar se abstiene igual.
+        preset(
+            "vertical-720x1280-30",
+            Familia::Vertical9x16,
+            720,
+            1280,
+            -14.0,
+            6_000,
+            32,
+        ),
         preset(
             "cuadrado-1080-30",
             Familia::Cuadrado1x1,
@@ -461,7 +474,7 @@ mod tests {
     #[test]
     fn catalogo_valido_y_versionado() {
         let cat = catalogo();
-        assert_eq!(cat.len(), 4);
+        assert_eq!(cat.len(), 5);
         for p in &cat {
             p.validar().unwrap();
             assert_eq!(p.schema, PRESET_SCHEMA);
@@ -476,6 +489,7 @@ mod tests {
         assert!(buscar("horizontal-1080p30").is_some());
         assert!(buscar("horizontal-4k30").is_some());
         assert!(buscar("vertical-1080x1920-30").is_some());
+        assert!(buscar("vertical-720x1280-30").is_some());
         assert!(buscar("cuadrado-1080-30").is_some());
         assert!(buscar("no-existe").is_none());
     }
@@ -540,6 +554,56 @@ mod tests {
             evaluar(&p4k, &material_ok()),
             Decision::Abstencion(_)
         ));
+    }
+
+    #[test]
+    fn vertical_720_sin_upscale_ni_pixeles_inventados() {
+        let p = buscar("vertical-720x1280-30").unwrap();
+        assert_eq!((p.ancho, p.alto, p.upscale_max), (720, 1280, 1.0));
+        assert_eq!(p.familia, Familia::Vertical9x16);
+        assert_eq!(p.objetivo_lufs, -14.0);
+        // Fuente exacta 720×1280: escala 1, acepta.
+        let mut m = material_ok();
+        m.ancho = 720;
+        m.alto = 1280;
+        match evaluar(&p, &m) {
+            Decision::Aceptado(plan) => assert_eq!(plan.escala, 1.0),
+            Decision::Abstencion(motivos) => panic!("debió aceptar: {motivos:?}"),
+        }
+        // Fuente mayor 1080×1920: baja de escala, nunca sube.
+        m.ancho = 1080;
+        m.alto = 1920;
+        match evaluar(&p, &m) {
+            Decision::Aceptado(plan) => assert!(plan.escala < 1.0, "{}", plan.escala),
+            Decision::Abstencion(motivos) => panic!("debió aceptar: {motivos:?}"),
+        }
+        // Fuente menor 540×960: exigiría upscale 1,33×, abstención.
+        m.ancho = 540;
+        m.alto = 960;
+        match evaluar(&p, &m) {
+            Decision::Abstencion(motivos) => {
+                assert!(motivos.iter().any(|x| x.contains("upscale")), "{motivos:?}")
+            }
+            _ => panic!("debió abstenerse por upscale"),
+        }
+        // Horizontal 1280×720 cubriendo 9:16 también inventaría
+        // píxeles en vertical (escala cover 1,78×): abstención, no
+        // recorte con upscale silencioso.
+        m.ancho = 1280;
+        m.alto = 720;
+        assert!(matches!(evaluar(&p, &m), Decision::Abstencion(_)));
+        // QC: la geometría entregada es exactamente 720×1280.
+        let salida = SalidaMedida {
+            ancho: 720,
+            alto: 1280,
+            fps: Rational { num: 30, den: 1 },
+            duracion_s: 12.0,
+            duracion_esperada_s: 12.0,
+            lufs_integrado: Some(-14.2),
+            true_peak_dbtp: Some(-1.4),
+            subtitulos_presentes: true,
+        };
+        assert!(verificar_salida(&p, &salida).pasa_todo());
     }
 
     #[test]

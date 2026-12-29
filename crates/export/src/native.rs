@@ -24,7 +24,7 @@ use douno_linear_render::{
     mask_fx::FeatherMask, residencia::Grafo, retime::Ramp, scene3d::Escena,
     tracked_mask::TrackedMask,
 };
-use douno_media_io::native::{self, PerfilY4m, Pcm, Y4m};
+use douno_media_io::native::{self, Pcm, PerfilY4m, Y4m};
 use douno_motion_graphics as motion;
 use std::{
     collections::BTreeMap,
@@ -108,6 +108,13 @@ struct Voz {
 enum FuenteAudio {
     Pcm(Pcm),
     Flujo(native::WavFlujo),
+    /// Sin pista de música declarada (ruta vacía en el proyecto):
+    /// silencio estéreo exacto, la mezcla la hacen las voces de
+    /// los clips. Una ruta no vacía ilegible sigue siendo error.
+    Silencio,
+    /// PCM decodificado compartido entre clips del mismo asset
+    /// (audio embebido de cámara): una decodificación por asset.
+    Compartido(std::rc::Rc<Pcm>),
 }
 
 impl From<Pcm> for FuenteAudio {
@@ -118,6 +125,9 @@ impl From<Pcm> for FuenteAudio {
 
 impl FuenteAudio {
     fn abrir(path: &Path) -> Result<Self> {
+        if path.as_os_str().is_empty() {
+            return Ok(Self::Silencio);
+        }
         match native::WavFlujo::abrir(path)? {
             Some(flujo) => Ok(Self::Flujo(flujo)),
             None => Ok(Self::Pcm(native::read_wav48(path)?)),
@@ -127,6 +137,8 @@ impl FuenteAudio {
         match self {
             Self::Pcm(pcm) => pcm.channels,
             Self::Flujo(flujo) => flujo.channels,
+            Self::Silencio => 2,
+            Self::Compartido(pcm) => pcm.channels,
         }
     }
     fn muestra(&mut self, frame: usize, canal: usize) -> Result<i16> {
@@ -137,6 +149,12 @@ impl FuenteAudio {
                 .copied()
                 .unwrap_or(0)),
             Self::Flujo(flujo) => flujo.muestra(frame, canal),
+            Self::Silencio => Ok(0),
+            Self::Compartido(pcm) => Ok(pcm
+                .data
+                .get(frame * pcm.channels as usize + canal)
+                .copied()
+                .unwrap_or(0)),
         }
     }
     fn estereo_en(&mut self, muestra: usize) -> Result<(f64, f64)> {
@@ -175,6 +193,43 @@ impl FuenteAudio {
             data.push((r * 32768.0).round().clamp(-32768.0, 32767.0) as i16);
         }
         Ok(Pcm { channels: 2, data })
+    }
+}
+
+/// Lector de vídeo de un asset de la entrega: Y4M del perfil
+/// nativo o material de cámara decodificado por el motor propio
+/// (HEVC/H.264/ProRes… en la tabla medida) como YUV420 BT.709
+/// limitado. Fuera de la tabla, abstención con motivo antes de
+/// crear archivos: nunca se sustituye por otro motor en silencio.
+enum LectorVideo {
+    Y4m(Y4m),
+    Camara(douno_media_io::camara::LectorCamara),
+}
+
+impl LectorVideo {
+    fn ancho(&self) -> usize {
+        match self {
+            Self::Y4m(v) => v.width,
+            Self::Camara(l) => l.ancho,
+        }
+    }
+    fn alto(&self) -> usize {
+        match self {
+            Self::Y4m(v) => v.height,
+            Self::Camara(l) => l.alto,
+        }
+    }
+    fn duracion(&self) -> u64 {
+        match self {
+            Self::Y4m(v) => v.duration(),
+            Self::Camara(l) => l.duracion_muestras,
+        }
+    }
+    fn cuadro_en(&mut self, muestra: u64, buf: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Self::Y4m(v) => v.frame_at(muestra, buf),
+            Self::Camara(l) => l.cuadro_en(muestra, buf),
+        }
     }
 }
 
@@ -421,6 +476,9 @@ fn escribir_musica_wav(
 /// crear ningún archivo: nunca se omite la voz en silencio.
 fn voces_del_proyecto(p: &Project) -> Result<Vec<Voz>> {
     let mut voces = Vec::new();
+    // Audio embebido decodificado una vez por asset (varios clips
+    // del mismo material comparten el PCM).
+    let mut embebidos: BTreeMap<PathBuf, std::rc::Rc<Pcm>> = BTreeMap::new();
     for track in &p.tracks {
         for clip in &track.clips {
             let asset = p
@@ -437,23 +495,56 @@ fn voces_del_proyecto(p: &Project) -> Result<Vec<Voz>> {
             if !activo {
                 continue;
             }
-            if !native::is_wav(&asset.path) {
-                return Err(format!(
-                    "abstención de motor: la mezcla nativa exige audio WAV PCM16 44,1/48 kHz; \
-                     el clip {} apunta a {} (audio embebido o códec sin decodificador propio); \
-                     usa --backend ffmpeg o una pista de audio WAV",
-                    clip.id,
-                    asset.path.display()
-                )
-                .into());
-            }
-            let audio = FuenteAudio::abrir(&asset.path).map_err(|e| {
-                format!(
-                    "abstención de motor: audio del clip {} fuera del perfil nativo \
-                     (WAV PCM16 44,1/48 kHz mono/estéreo): {e}",
-                    clip.id
-                )
-            })?;
+            let audio = if native::is_wav(&asset.path) {
+                FuenteAudio::abrir(&asset.path).map_err(|e| {
+                    format!(
+                        "abstención de motor: audio del clip {} fuera del perfil nativo \
+                         (WAV PCM16 44,1/48 kHz mono/estéreo): {e}",
+                        clip.id
+                    )
+                })?
+            } else {
+                // Audio embebido de cámara (AAC/Opus/… en la tabla
+                // medida) decodificado por el motor propio a 48 kHz.
+                // Fuera de la tabla: abstención con el motivo del
+                // decodificador, nunca voz omitida en silencio.
+                if !embebidos.contains_key(&asset.path) {
+                    let canales = douno_media_io::camara::audio48(&asset.path).map_err(|e| {
+                        format!(
+                            "abstención de motor: audio embebido del clip {} ({}) fuera de la tabla medida propia: {e}",
+                            clip.id,
+                            asset.path.display()
+                        )
+                    })?;
+                    if canales.is_empty() || canales.len() > 2 {
+                        return Err(format!(
+                            "abstención de motor: audio embebido del clip {} con {} canales; la mezcla propia es mono/estéreo",
+                            clip.id,
+                            canales.len()
+                        )
+                        .into());
+                    }
+                    let n = canales[0].len();
+                    let mut data = Vec::with_capacity(n * canales.len());
+                    for i in 0..n {
+                        for canal in &canales {
+                            data.push(
+                                (canal[i].clamp(-1., 1.) * 32767.)
+                                    .round()
+                                    .clamp(-32768., 32767.) as i16,
+                            );
+                        }
+                    }
+                    embebidos.insert(
+                        asset.path.clone(),
+                        std::rc::Rc::new(Pcm {
+                            channels: canales.len() as u16,
+                            data,
+                        }),
+                    );
+                }
+                FuenteAudio::Compartido(embebidos[&asset.path].clone())
+            };
             voces.push(Voz {
                 inicio_cuadro: clip.start_frame,
                 inicio: usize::try_from(p.profile.samples_at(clip.start_frame))?,
@@ -709,6 +800,19 @@ pub struct OpcionesNativas {
     /// trabajo (709 limitado 8-bit) = abstención antes de crear
     /// archivos.
     pub grafos_color: Vec<Grafo>,
+    /// Color por plano/tramo: balances diagonales RGB journalados
+    /// (capa de ajuste o cuentagotas de un tramo) aplicados solo
+    /// en su ventana de cuadros, tras grade/LUT y antes de motion.
+    /// Varios tramos solapados componen multiplicando ganancias.
+    pub balances_tramo: Vec<BalanceTramo>,
+}
+
+/// Balance diagonal de color de un tramo de la secuencia.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BalanceTramo {
+    pub inicio: u64,
+    pub fin: u64,
+    pub ganancias: [f32; 3],
 }
 
 /// Lo que la entrega nativa publicó, para el informe del llamador.
@@ -847,18 +951,68 @@ fn aplicar_lut(frame: &mut [u8], w: usize, h: usize, lut: &Lut3d, croma: &mut Ve
 /// CPU, declarado en el informe), pan superior una vez con
 /// dither ordenado. Devuelve la descripción con scopes QC del
 /// cuadro producido (instrumentación propia codificada).
-fn aplicar_grafos_color(
+/// Balance diagonal por tramo (color por plano): ganancias RGB
+/// de los tramos que cubren el cuadro, compuestas multiplicando.
+fn aplicar_balances_tramo(
     frame: &mut [u8],
     w: usize,
     h: usize,
-    grafos: &[Grafo],
-) -> Result<String> {
+    t: u64,
+    tramos: &[BalanceTramo],
+    croma: &mut Vec<f32>,
+) {
+    let mut ganancias = [1.0f32; 3];
+    let mut activo = false;
+    for tramo in tramos {
+        if tramo.inicio <= t && t < tramo.fin {
+            activo = true;
+            for i in 0..3 {
+                ganancias[i] *= tramo.ganancias[i];
+            }
+        }
+    }
+    if !activo {
+        return;
+    }
+    let (cw, ch) = (w / 2, h / 2);
+    croma.clear();
+    croma.resize(cw * ch * 2, 0.0);
+    let (y_plane, uv) = frame.split_at_mut(w * h);
+    for yy in 0..h {
+        for xx in 0..w {
+            let i = yy * w + xx;
+            let ci = (yy / 2) * cw + xx / 2;
+            let y = (f32::from(y_plane[i]) - 16.0) / 219.0;
+            let cb = (f32::from(uv[ci]) - 128.0) / 224.0;
+            let cr = (f32::from(uv[cw * ch + ci]) - 128.0) / 224.0;
+            let r = (y + 1.5748 * cr) * ganancias[0];
+            let g = (y - 0.1873 * cb - 0.4681 * cr) * ganancias[1];
+            let b = (y + 1.8556 * cb) * ganancias[2];
+            let yl = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            y_plane[i] = (16.0 + 219.0 * yl).round().clamp(0.0, 255.0) as u8;
+            croma[ci * 2] += (b - yl) / 1.8556;
+            croma[ci * 2 + 1] += (r - yl) / 1.5748;
+        }
+    }
+    for ci in 0..cw * ch {
+        uv[ci] = (128.0 + 224.0 * croma[ci * 2] / 4.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        uv[cw * ch + ci] = (128.0 + 224.0 * croma[ci * 2 + 1] / 4.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+    }
+}
+
+fn aplicar_grafos_color(frame: &mut [u8], w: usize, h: usize, grafos: &[Grafo]) -> Result<String> {
     use douno_linear_render::residencia::{Matriz, Rango, Transferencia};
-    
+
     let (cw, ch) = (w / 2, h / 2);
     let mut descripcion = Vec::new();
     for grafo in grafos {
-        grafo.validar().map_err(|e| format!("abstención de motor: {e}"))?;
+        grafo
+            .validar()
+            .map_err(|e| format!("abstención de motor: {e}"))?;
         let perfil = |s: &douno_linear_render::residencia::Senal| {
             s.bits == 8
                 && s.matriz == Matriz::Bt709
@@ -888,7 +1042,10 @@ fn aplicar_grafos_color(
                         u32::from(frame[w * h + cw * ch + ci]),
                     ])
                     .map_err(|e| format!("abstención de motor: {e}"))?;
-                pixeles.push(compositor::Pixel { rgb: lineal, a: 1.0 });
+                pixeles.push(compositor::Pixel {
+                    rgb: lineal,
+                    a: 1.0,
+                });
             }
         }
         let (mut gw, mut gh) = (w, h);
@@ -1293,7 +1450,7 @@ fn validar_transiciones(
     p: &Project,
     opciones: &OpcionesNativas,
     segments: &[douno_timeline::VideoSegment],
-    readers: &BTreeMap<String, Y4m>,
+    readers: &BTreeMap<String, LectorVideo>,
 ) -> Result<BTreeMap<u64, MezclaTransicion>> {
     let mut plan = BTreeMap::new();
     if opciones.transiciones.is_empty() {
@@ -1368,7 +1525,7 @@ fn validar_transiciones(
             let clip = seg.clip.as_ref().expect("frontera validada");
             let duracion = readers
                 .get(&clip.asset_id)
-                .map(|r| r.duration() as i128)
+                .map(|r| r.duracion() as i128)
                 .ok_or("reader missing")?;
             for t in desde..hasta {
                 let muestra = muestra_handle(p, seg, t).expect("clip presente");
@@ -2656,7 +2813,7 @@ fn cuadro_segmento(
     seg: &douno_timeline::VideoSegment,
     i: u64,
     ramp: Option<&Ramp>,
-    readers: &mut BTreeMap<String, Y4m>,
+    readers: &mut BTreeMap<String, LectorVideo>,
     src: &mut Vec<u8>,
     dst: &mut [u8],
     w: usize,
@@ -2678,8 +2835,8 @@ fn cuadro_segmento(
                 .checked_add(p.profile.samples_at(i))
                 .ok_or("source overflow")?,
         };
-        r.frame_at(s, src)?;
-        scale(src, dst, r.width, r.height, w, h);
+        r.cuadro_en(s, src)?;
+        scale(src, dst, r.ancho(), r.alto(), w, h);
     } else {
         dst[..w * h].fill(16);
         dst[w * h..].fill(128);
@@ -2698,7 +2855,7 @@ fn cuadro_en_timeline(
     seg: &douno_timeline::VideoSegment,
     t: u64,
     ramp: Option<&Ramp>,
-    readers: &mut BTreeMap<String, Y4m>,
+    readers: &mut BTreeMap<String, LectorVideo>,
     src: &mut Vec<u8>,
     dst: &mut [u8],
     w: usize,
@@ -2712,8 +2869,8 @@ fn cuadro_en_timeline(
     let muestra = u64::try_from(muestra)
         .map_err(|_| "abstención de motor: handle de transición antes del inicio de la fuente")?;
     let r = readers.get_mut(&clip.asset_id).ok_or("reader missing")?;
-    r.frame_at(muestra, src)?;
-    scale(src, dst, r.width, r.height, w, h);
+    r.cuadro_en(muestra, src)?;
+    scale(src, dst, r.ancho(), r.alto(), w, h);
     Ok(())
 }
 
@@ -2752,14 +2909,37 @@ pub fn render_con(
                 .iter()
                 .find(|a| a.id == c.asset_id)
                 .ok_or("asset missing")?;
-            if !native::is_y4m(&a.path) {
-                return Err("native export requires Y4M assets".into());
-            }
-            let v = Y4m::open(&a.path)?;
-            if v.duration() != a.map.duration {
-                return Err("source duration changed".into());
-            }
-            readers.insert(c.asset_id.clone(), v);
+            let lector = if native::is_y4m(&a.path) {
+                let v = Y4m::open(&a.path)?;
+                if v.duration() != a.map.duration {
+                    return Err("source duration changed".into());
+                }
+                LectorVideo::Y4m(v)
+            } else {
+                // Material de cámara (HEVC/H.264/ProRes…): lector
+                // propio secuencial. La duración del mapa viene del
+                // journal (cuadros del montaje); el contenedor puede
+                // declarar priming de más, pero nunca menos material
+                // del que el mapa promete (tolerancia 1 s de cola).
+                let lector = douno_media_io::camara::LectorCamara::abrir(&a.path).map_err(|e| {
+                    format!(
+                        "abstención de motor: asset {} ({}) fuera de la tabla medida propia: {e}",
+                        a.id,
+                        a.path.display()
+                    )
+                })?;
+                if lector.cuadros == 0 || a.map.duration > lector.duracion_muestras + SR {
+                    return Err(format!(
+                        "abstención de motor: la fuente {} dura {} muestras y el mapa promete {}; no se entrega material que no está",
+                        a.path.display(),
+                        lector.duracion_muestras,
+                        a.map.duration
+                    )
+                    .into());
+                }
+                LectorVideo::Camara(lector)
+            };
+            readers.insert(c.asset_id.clone(), lector);
         }
     }
     // Todo el audio se valida y decodifica antes de crear archivos:
@@ -3004,6 +3184,15 @@ pub fn render_con(
             }
             if let Some((lut, _)) = &lut {
                 aplicar_lut(&mut dst, w, h, lut, &mut croma);
+            }
+            if !opciones.balances_tramo.is_empty() {
+                aplicar_balances_tramo(&mut dst, w, h, t, &opciones.balances_tramo, &mut croma);
+                if descripcion_color.is_none() {
+                    descripcion_color = Some(format!(
+                        "color por tramo: {} balance(s) diagonal(es) journalado(s)",
+                        opciones.balances_tramo.len()
+                    ));
+                }
             }
             if !opciones.grafos_color.is_empty() {
                 let descripcion = aplicar_grafos_color(&mut dst, w, h, &opciones.grafos_color)?;
@@ -3486,6 +3675,31 @@ mod tests {
     }
 
     #[test]
+    fn balance_por_tramo_solo_en_su_ventana() {
+        // Gris neutro Y=128, croma neutro: ganancia roja 2x en
+        // cuadros 10..20 tiñe solo dentro de la ventana.
+        let (w, h) = (16, 16);
+        let base = {
+            let mut f = vec![128u8; w * h * 3 / 2];
+            f[w * h..].fill(128);
+            f
+        };
+        let tramos = [BalanceTramo {
+            inicio: 10,
+            fin: 20,
+            ganancias: [2.0, 1.0, 1.0],
+        }];
+        let mut croma = Vec::new();
+        let mut fuera = base.clone();
+        aplicar_balances_tramo(&mut fuera, w, h, 5, &tramos, &mut croma);
+        assert_eq!(fuera, base, "fuera del tramo no se toca");
+        let mut dentro = base.clone();
+        aplicar_balances_tramo(&mut dentro, w, h, 15, &tramos, &mut croma);
+        assert_ne!(dentro, base);
+        assert!(dentro[w * h + w * h / 4] > 128, "Cr sube con ganancia roja");
+    }
+
+    #[test]
     fn composicion_grade_mas_lut_contra_serie() {
         let grade = PreviewGrade {
             grade: douno_color::Grade {
@@ -3898,7 +4112,7 @@ mod tests {
         let path = dir.join("a.y4m");
         std::fs::write(&path, bytes).unwrap();
         let mut readers = BTreeMap::new();
-        readers.insert("a".to_string(), Y4m::open(&path).unwrap());
+        readers.insert("a".to_string(), LectorVideo::Y4m(Y4m::open(&path).unwrap()));
         let mut segmentos = vec![segmento(0, 30, true), segmento(30, 30, true)];
         // Saliente con cola (fuente desde 0, dura 90) y entrante con
         // material previo (fuente desde el cuadro 30).
@@ -3915,7 +4129,10 @@ mod tests {
             &readers,
         )
         .unwrap();
-        assert_eq!(plan.keys().copied().collect::<Vec<_>>(), (25..36).collect::<Vec<_>>());
+        assert_eq!(
+            plan.keys().copied().collect::<Vec<_>>(),
+            (25..36).collect::<Vec<_>>()
+        );
         assert_eq!(plan[&25].indice, 0);
         assert_eq!(plan[&35].indice, 10);
         // Tipos que exigen más que el par: abstención nombrándolos.
@@ -3937,7 +4154,10 @@ mod tests {
             &readers,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("se sale de los segmentos"), "{err}");
+        assert!(
+            err.to_string().contains("se sale de los segmentos"),
+            "{err}"
+        );
         // Corte sin frontera contigua: abstención.
         let mut opciones_corte = opciones(spec(dissolve::Kind::Dissolve, 11));
         opciones_corte.transiciones[0].corte = 31;
@@ -3965,8 +4185,8 @@ mod tests {
     #[test]
     fn estabilizacion_plan_identidad_y_desplazamiento() {
         let segmentos = vec![segmento(0, 30, true), segmento(30, 30, true)];
-        let estab = |inicio: u64, fin: u64, offsets: Vec<[i32; 2]>, zoom_ppm: u32| {
-            OpcionesNativas {
+        let estab =
+            |inicio: u64, fin: u64, offsets: Vec<[i32; 2]>, zoom_ppm: u32| OpcionesNativas {
                 estabilizaciones: vec![EstabilizacionNativa {
                     inicio,
                     fin,
@@ -3974,8 +4194,7 @@ mod tests {
                     zoom_ppm,
                 }],
                 ..Default::default()
-            }
-        };
+            };
         // Casa el segmento exacto.
         assert!(
             validar_estabilizaciones(&estab(30, 60, vec![[0; 2]; 30], 1_050_000), &segmentos)
@@ -3991,8 +4210,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            validar_estabilizaciones(&estab(0, 30, vec![[0; 2]; 30], 900_000), &segmentos)
-                .is_err()
+            validar_estabilizaciones(&estab(0, 30, vec![[0; 2]; 30], 900_000), &segmentos).is_err()
         );
         // Identidad exacta: el cuadro no se toca byte a byte.
         let (w, h) = (16usize, 8usize);
@@ -4037,12 +4255,14 @@ mod tests {
         frame.extend(vec![128u8; 16 * 16 / 2]);
         let desc = aplicar_grafos_color(&mut frame, 16, 16, &[grafo.clone()]).unwrap();
         assert!(frame[0] > 100, "luma tras +1EV: {}", frame[0]);
-        assert!(desc.contains("scopes") && desc.contains("pasadas"), "{desc}");
+        assert!(
+            desc.contains("scopes") && desc.contains("pasadas"),
+            "{desc}"
+        );
         // Señal distinta: abstención nombrada, sin convertir a ciegas.
         let mut mal = grafo;
         mal.entrada.bits = 10;
         let mut frame2 = vec![100u8; 16 * 16 * 3 / 2];
         assert!(aplicar_grafos_color(&mut frame2, 16, 16, &[mal]).is_err());
     }
-
 }

@@ -20,10 +20,11 @@ impl Shape{fn covers(&self,p:[f32;2],size:[f32;2])->bool{if let Self::WindingStr
 fn winding(points:&[[f32;2]],p:[f32;2])->i32{let mut n=0;for(a,b)in points.iter().zip(points.iter().cycle().skip(1)){let cross=(b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0]);if a[1]<=p[1]&&b[1]>p[1]&&cross>0.{n+=1;}else if a[1]>p[1]&&b[1]<=p[1]&&cross<0.{n-=1;}}n}
 fn contains(points:&[[f32;2]],p:[f32;2])->bool{let mut inside=false;for (a,b) in points.iter().zip(points.iter().cycle().skip(1)){if (a[1]>p[1])!=(b[1]>p[1])&&p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0]{inside = !inside;}}inside}
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]#[serde(tag="kind",rename_all="snake_case")]
-pub enum Paint { Solid{rgb:[f32;3]},Linear{from:[f32;3],to:[f32;3],angle:f32},Video,Reveal{base:Box<Paint>,axis:u8,reverse:bool,from:f32,to:f32,frames:u64,feather:f32} }
-impl Paint {fn valid(&self)->bool {let good=|v:&[f32;3]|v.iter().all(|x|(0.0..=1.).contains(x));match self{Self::Video=>true,Self::Reveal{base,axis,from,to,frames,feather,..}=>!matches!(base.as_ref(),Self::Reveal{..})&&base.valid()&&*axis<2&&from.is_finite()&&to.is_finite()&&from<to&&from.abs()<=8.&&to.abs()<=8.&&(1..=600).contains(frames)&&(0.0..=0.1).contains(feather),Self::Solid{rgb}=>good(rgb),Self::Linear{from,to,angle}=>good(from)&&good(to)&&angle.is_finite()&&angle.abs()<=3600.}}
- fn sample(&self,p:[f32;2])->[f32;3]{match self{Self::Video=>[0.;3],Self::Reveal{base,..}=>base.sample(p),Self::Solid{rgb}=>*rgb,Self::Linear{from,to,angle}=>{let(s,c)=angle.to_radians().sin_cos();let a=(0.5+p[0]*c+p[1]*s).clamp(0.,1.);std::array::from_fn(|i|from[i]+a*(to[i]-from[i]))}}}}
-impl Paint{pub fn uses_video(&self)->bool{match self{Self::Video=>true,Self::Reveal{base,..}=>base.uses_video(),_=>false}}fn rgba(&self,q:[f32;2],p:[f32;2],t:f64,a:f32,bg:[f32;4])->[f32;4]{match self{Self::Video=>bg.map(|v|v*a),Self::Reveal{base,axis,reverse,from,to,frames,feather}=>{let f=(t/(*frames as f64)).clamp(0.,1.)as f32;let u=if *reverse{*to-p[*axis as usize]}else{p[*axis as usize]-*from};let cutoff=f*(*to-*from+*feather)-*feather;let a=if *feather==0.{if u<=cutoff{a}else{0.}}else{a*((cutoff+*feather-u)/ *feather).clamp(0.,1.)};base.rgba(q,p,t,a,bg)},_=>{let c=self.sample(q);[c[0]*a,c[1]*a,c[2]*a,a]}}}}
+pub enum Paint { Solid{rgb:[f32;3]},Linear{from:[f32;3],to:[f32;3],angle:f32},Video,Reveal{base:Box<Paint>,axis:u8,reverse:bool,from:f32,to:f32,frames:u64,feather:f32},/// Humo difuso determinista: ruido de valor fBm con semilla fija y caída radial suave; sin IA, mismo cuadro en revisión y entrega.
+ Humo{rgb:[f32;3],densidad:f32,semilla:u32} }
+impl Paint {fn valid(&self)->bool {let good=|v:&[f32;3]|v.iter().all(|x|(0.0..=1.).contains(x));match self{Self::Video=>true,Self::Reveal{base,axis,from,to,frames,feather,..}=>!matches!(base.as_ref(),Self::Reveal{..})&&base.valid()&&*axis<2&&from.is_finite()&&to.is_finite()&&from<to&&from.abs()<=8.&&to.abs()<=8.&&(1..=600).contains(frames)&&(0.0..=0.1).contains(feather),Self::Solid{rgb}=>good(rgb),Self::Linear{from,to,angle}=>good(from)&&good(to)&&angle.is_finite()&&angle.abs()<=3600.,Self::Humo{rgb,densidad,..}=>good(rgb)&&(0.05..=1.).contains(densidad)}}
+ fn sample(&self,p:[f32;2])->[f32;3]{match self{Self::Video=>[0.;3],Self::Reveal{base,..}=>base.sample(p),Self::Solid{rgb}|Self::Humo{rgb,..}=>*rgb,Self::Linear{from,to,angle}=>{let(s,c)=angle.to_radians().sin_cos();let a=(0.5+p[0]*c+p[1]*s).clamp(0.,1.);std::array::from_fn(|i|from[i]+a*(to[i]-from[i]))}}}}
+impl Paint{pub fn uses_video(&self)->bool{match self{Self::Video=>true,Self::Reveal{base,..}=>base.uses_video(),_=>false}}fn rgba(&self,q:[f32;2],p:[f32;2],t:f64,a:f32,bg:[f32;4])->[f32;4]{match self{Self::Video=>bg.map(|v|v*a),Self::Reveal{base,axis,reverse,from,to,frames,feather}=>{let f=(t/(*frames as f64)).clamp(0.,1.)as f32;let u=if *reverse{*to-p[*axis as usize]}else{p[*axis as usize]-*from};let cutoff=f*(*to-*from+*feather)-*feather;let a=if *feather==0.{if u<=cutoff{a}else{0.}}else{a*((cutoff+*feather-u)/ *feather).clamp(0.,1.)};base.rgba(q,p,t,a,bg)},Self::Humo{rgb,densidad,semilla}=>{let alfa=a*alfa_humo(q,t,*densidad,*semilla);[rgb[0]*alfa,rgb[1]*alfa,rgb[2]*alfa,alfa]},_=>{let c=self.sample(q);[c[0]*a,c[1]*a,c[2]*a,a]}}}}
 /// Blend mode of a motion layer over the stack below it (panel VFX).
 /// Serialized snake_case; absent in old scenes means Normal.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
@@ -223,4 +224,63 @@ mod blend_tests {
         let antiguos: Vec<_> = Blend::TODOS[..8].iter().map(|b| b.nombre()).collect();
         assert_eq!(antiguos, ["normal", "multiply", "screen", "overlay", "add", "difference", "darken", "lighten"]);
     }
+}
+
+/// Alfa del humo en el punto normalizado `q` (-0.5..0.5) y tiempo
+/// local `t` (cuadros): caída radial suave al borde multiplicada
+/// por fBm de ruido de valor con semilla fija y deriva lenta. Es
+/// función pura de (q, t, densidad, semilla): paridad exacta entre
+/// revisión y entrega, sin estado ni azar de ejecución.
+fn alfa_humo(q:[f32;2],t:f64,densidad:f32,semilla:u32)->f32{
+ let r=(q[0]*q[0]*4.+q[1]*q[1]*4.).sqrt();
+ if r>=1.{return 0.}
+ let caida=(1.-r*r)*(1.-r*r);
+ let deriva=(t as f32)*0.011;
+ let n=fbm(q[0]*3.1+deriva,q[1]*3.1-deriva*0.6,semilla);
+ (densidad*caida*(0.25+0.75*n)).clamp(0.,1.)
+}
+fn fbm(x:f32,y:f32,semilla:u32)->f32{
+ let mut suma=0.;let mut peso=0.55;let mut frec=1.;
+ for octava in 0..4u32{
+  suma+=peso*ruido_valor(x*frec,y*frec,semilla.wrapping_add(octava.wrapping_mul(0x9E3779B9)));
+  frec*=2.03;peso*=0.5;
+ }
+ (suma/1.03125).clamp(0.,1.)
+}
+fn ruido_valor(x:f32,y:f32,semilla:u32)->f32{
+ let (xi,yi)=(x.floor(),y.floor());
+ let (xf,yf)=(x-xi,y-yi);
+ let suaviza=|v:f32|v*v*(3.-2.*v);
+ let (u,v)=(suaviza(xf),suaviza(yf));
+ let esquina=|dx:i32,dy:i32|{
+  let mut h=semilla^((xi as i32).wrapping_add(dx) as u32).wrapping_mul(0x85EBCA6B);
+  h^=((yi as i32).wrapping_add(dy) as u32).wrapping_mul(0xC2B2AE35);
+  h^=h>>13;h=h.wrapping_mul(0x27D4EB2F);h^=h>>15;
+  (h>>8) as f32/16_777_216.
+ };
+ let a=esquina(0,0);let b=esquina(1,0);let c=esquina(0,1);let d=esquina(1,1);
+ a+(b-a)*u+(c-a)*v+(a-b-c+d)*u*v
+}
+#[cfg(test)]
+mod humo_tests{
+ use super::*;
+ fn escena()->Scene{Scene{layers:vec![Layer{id:"humo".into(),start:0,end:90,shape:Shape::Ellipse,paint:Paint::Humo{rgb:[0.9,0.9,0.95],densidad:0.85,semilla:7},x:Scalar::Constant(0.),y:Scalar::Constant(0.25),width:Scalar::Constant(1.2),height:Scalar::Constant(0.45),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(0.9),blend:Blend::Screen}],..Default::default()}}
+ #[test]
+ fn humo_difuso_determinista_y_acotado(){
+  let s=escena();s.validate().unwrap();
+  let bg=[0.,0.,0.,1.];
+  // Centro con humo visible, esquina intacta, borde difuso (no corte duro).
+  let centro=s.prepare(30).pixel(80,90,160,120,bg);
+  assert!(centro[0]>0.05,"centro con humo: {centro:?}");
+  assert_eq!(s.prepare(30).pixel(2,2,160,120,bg),bg);
+  // Determinista: mismo cuadro, mismo píxel; y evoluciona con el tiempo.
+  assert_eq!(centro,s.prepare(30).pixel(80,90,160,120,bg));
+  assert_ne!(centro,s.prepare(60).pixel(80,90,160,120,bg));
+  // Fuera de rango no compone.
+  assert!(s.prepare(90).is_empty());
+  // Densidad fuera de cotas no valida.
+  let mut mala=escena();
+  mala.layers[0].paint=Paint::Humo{rgb:[1.,1.,1.],densidad:2.,semilla:1};
+  assert!(mala.validate().is_err());
+ }
 }

@@ -317,8 +317,8 @@ fn e2e_cuentagotas_abstenciones() {
     let view = commands::view(&f.journal()).unwrap();
     assert!(timeline_color::read(&view.document).unwrap().is_empty());
 
-    // Capa parcial: válida en el editor, abstención nombrada en esta
-    // salida en vez de aplicarla a toda la secuencia.
+    // Capa parcial: válida en el editor y compone en esta salida
+    // solo en su tramo (color por plano), no a toda la secuencia.
     let cuadro: Vec<u8> = [180u8, 140, 100]
         .iter()
         .copied()
@@ -333,6 +333,12 @@ fn e2e_cuentagotas_abstenciones() {
         cuentagotas::op_cuentagotas("cuenta:parcial", &parcial).unwrap(),
     );
     let view = commands::view(&f.journal()).unwrap();
-    let e = primitivas::opciones_nativas(&view.document, FRAMES, None).unwrap_err();
-    assert!(e.to_string().contains("cuenta:parcial"), "{e}");
+    let opciones = primitivas::opciones_nativas(&view.document, FRAMES, None).unwrap();
+    assert_eq!(opciones.balances_tramo.len(), 1);
+    assert_eq!(
+        (opciones.balances_tramo[0].inicio, opciones.balances_tramo[0].fin),
+        (0, 90),
+        "el balance vive solo en su tramo"
+    );
+    assert!(opciones.grade.is_none(), "no se aplica a toda la secuencia");
 }

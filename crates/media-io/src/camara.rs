@@ -67,6 +67,9 @@ pub struct InfoCamara {
     pub codec_audio: Option<String>,
     /// Autoridad de color declarada/inferida, en lenguaje de editor.
     pub color: String,
+    /// La misma autoridad en datos (matriz/primarias/transferencia
+    /// y fuente), para decidir SDR/HDR sin parsear la descripción.
+    pub color_autoridad: ColorAutoridad,
     /// Señal HDR completa declarada (PQ/HLG BT.2020), si el
     /// contenedor la declara entera; `None` = SDR o señal
     /// incompleta (nunca se infiere HDR por geometría).
@@ -956,6 +959,7 @@ pub fn inspeccionar(path: &Path) -> std::result::Result<InfoCamara, String> {
         tiene_audio: audio.is_some(),
         codec_audio: audio.map(|p| format!("{:?}", p.params.codec)),
         color: color.descripcion(),
+        color_autoridad: color,
         hdr: color.senal_hdr().map(str::to_owned),
         vfr: video.is_some_and(es_vfr),
     })
@@ -1119,6 +1123,297 @@ pub fn contar_cuadros_decodificados(path: &Path) -> Result<usize> {
     decodificar(path, &mut |_, _| Ok(()))
 }
 
+/// Extrae un cuadro como YUV420 8-bit BT.709 rango limitado (el
+/// perfil canónico del editor): planos directos si la fuente ya es
+/// 709 limitado; si no, conversión por RGB con la autoridad de
+/// color declarada/inferida (601/2020 SDR, rango completo), croma
+/// promediado 2×2 al bajar. HDR no entra aquí: el llamador se
+/// abstiene antes (la entrega SDR no lo reinterpreta).
+fn extraer_yuv420(frame: &VideoFrame, color: ColorAutoridad, buf: &mut Vec<u8>) {
+    let (w, h) = (frame.width() as usize, frame.height() as usize);
+    let planes = frame.planes();
+    buf.clear();
+    buf.resize(w * h * 3 / 2, 128);
+    if color.matriz == 1 && !color.rango_completo && planes.len() >= 3 {
+        let (y, u, v) = (&planes[0], &planes[1], &planes[2]);
+        for fila in 0..h {
+            for col in 0..w {
+                buf[fila * w + col] = muestra8(y, col, fila);
+            }
+        }
+        for i in 0..2 {
+            let plano = if i == 0 { u } else { v };
+            let base = w * h + i * w * h / 4;
+            for fila in 0..h / 2 {
+                for col in 0..w / 2 {
+                    buf[base + fila * (w / 2) + col] = muestra8(
+                        plano,
+                        col * plano.width() as usize / (w / 2).max(1),
+                        fila * plano.height() as usize / (h / 2).max(1),
+                    );
+                }
+            }
+        }
+        return;
+    }
+    // Conversión por RGB: Y por píxel, Cb/Cr promediados 2×2.
+    let (y, u, v) = (&planes[0], &planes[1], &planes[2]);
+    let rgb_en = |col: usize, fila: usize| {
+        color.a_rgb(
+            muestra8(y, col, fila),
+            muestra8(
+                u,
+                col * u.width() as usize / w.max(1),
+                fila * u.height() as usize / h.max(1),
+            ),
+            muestra8(
+                v,
+                col * v.width() as usize / w.max(1),
+                fila * v.height() as usize / h.max(1),
+            ),
+        )
+    };
+    let yuv709 = |(r, g, b): (u8, u8, u8)| {
+        let (r, g, b) = (r as f32 / 255., g as f32 / 255., b as f32 / 255.);
+        let yy = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        (
+            (16. + 219. * yy).round().clamp(16., 235.) as u8,
+            (128. + 224. * (b - yy) / 1.8556).round().clamp(16., 240.) as u8,
+            (128. + 224. * (r - yy) / 1.5748).round().clamp(16., 240.) as u8,
+        )
+    };
+    for fila in 0..h {
+        for col in 0..w {
+            buf[fila * w + col] = yuv709(rgb_en(col, fila)).0;
+        }
+    }
+    for fila in 0..h / 2 {
+        for col in 0..w / 2 {
+            let mut suma = [0u32; 2];
+            for (dc, df) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let (_, cb, cr) = yuv709(rgb_en(col * 2 + dc, fila * 2 + df));
+                suma[0] += cb as u32;
+                suma[1] += cr as u32;
+            }
+            buf[w * h + fila * (w / 2) + col] = (suma[0] / 4) as u8;
+            buf[w * h + w * h / 4 + fila * (w / 2) + col] = (suma[1] / 4) as u8;
+        }
+    }
+}
+
+/// Lector secuencial de material de cámara para la entrega: el
+/// cuadro que cubre cada instante (muestras 48 kHz) como YUV420
+/// BT.709 limitado, decodificando en orden de presentación con
+/// memoria O(cuadro + GOP en vuelo). Retroceder antes del cuadro
+/// actual reinicia desde la sync anterior (seek declarado, como
+/// `muestrear`); avanzar es el camino del render.
+pub struct LectorCamara {
+    file: std::fs::File,
+    fuente: Fuente,
+    pista: usize,
+    color: ColorAutoridad,
+    pub ancho: usize,
+    pub alto: usize,
+    pub duracion_muestras: u64,
+    /// Primer PTS presentado (muestras 48 kHz): la duración
+    /// presentada es duracion_muestras - inicio_muestras.
+    pub inicio_muestras: u64,
+    pub cuadros: usize,
+    pts_ordenados: Vec<i64>,
+    dec: craft_video::TrackDecoder,
+    siguiente_paquete: usize,
+    emitidos: usize,
+    pendientes: std::collections::VecDeque<(i64, Vec<u8>)>,
+    actual: Option<(i64, Vec<u8>)>,
+    fin: bool,
+}
+
+impl LectorCamara {
+    pub fn abrir(path: &Path) -> Result<Self> {
+        let info = inspeccionar(path)
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        if let Some(hdr) = &info.hdr {
+            return Err(format!(
+                "abstención de motor: material {hdr}; la entrega SDR no lo reinterpreta sin tone mapping declarado"
+            )
+            .into());
+        }
+        let (file, fuente) =
+            abrir(path).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        let pista = fuente
+            .pistas
+            .iter()
+            .position(|p| p.es_video && video_medida(p.params.codec))
+            .ok_or("sin pista de vídeo en la tabla medida")?;
+        let p = &fuente.pistas[pista];
+        let (ancho, alto) = (
+            p.params.width.unwrap_or(0) as usize,
+            p.params.height.unwrap_or(0) as usize,
+        );
+        if ancho < 2 || alto < 2 || ancho % 2 != 0 || alto % 2 != 0 {
+            return Err("geometría de cámara fuera del perfil de entrega".into());
+        }
+        let color = p.color.unwrap_or_else(|| ColorAutoridad::inferida(alto));
+        let mut pts_ordenados: Vec<i64> = p.muestras.iter().map(|m| m.pts).collect();
+        pts_ordenados.sort_unstable();
+        let dec = craft_video::TrackDecoder::new(&p.params)
+            .map_err(|e| format!("decodificador de cámara: {e:?}"))?;
+        Ok(Self {
+            file,
+            duracion_muestras: p.duracion_muestras,
+            inicio_muestras: pts_ordenados.first().copied().unwrap_or(0).max(0) as u64,
+            cuadros: p.muestras.len(),
+            fuente,
+            pista,
+            color,
+            ancho,
+            alto,
+            pts_ordenados,
+            dec,
+            siguiente_paquete: 0,
+            emitidos: 0,
+            pendientes: std::collections::VecDeque::new(),
+            actual: None,
+            fin: false,
+        })
+    }
+
+    fn reiniciar(&mut self, desde_paquete: usize) -> Result<()> {
+        let p = &self.fuente.pistas[self.pista];
+        self.dec = craft_video::TrackDecoder::new(&p.params)
+            .map_err(|e| format!("decodificador de cámara: {e:?}"))?;
+        self.siguiente_paquete = desde_paquete;
+        self.emitidos = desde_paquete;
+        self.pendientes.clear();
+        self.actual = None;
+        self.fin = false;
+        Ok(())
+    }
+
+    /// Decodifica hasta tener un cuadro pendiente o llegar al fin.
+    fn avanzar(&mut self) -> Result<()> {
+        let mut pkt = Vec::new();
+        while self.pendientes.is_empty() && !self.fin {
+            let p = &self.fuente.pistas[self.pista];
+            if self.siguiente_paquete >= p.muestras.len() {
+                let frames = self
+                    .dec
+                    .flush()
+                    .map_err(|e| format!("decodificación de cámara: {e:?}"))?;
+                for frame in &frames {
+                    let pts = self
+                        .pts_ordenados
+                        .get(self.emitidos)
+                        .copied()
+                        .unwrap_or_else(|| self.pts_ordenados.last().copied().unwrap_or(0));
+                    let mut buf = Vec::new();
+                    extraer_yuv420(frame, self.color, &mut buf);
+                    self.pendientes.push_back((pts, buf));
+                    self.emitidos += 1;
+                }
+                self.fin = true;
+                break;
+            }
+            let m = &p.muestras[self.siguiente_paquete];
+            let pts_paquete = m.pts;
+            leer_muestra(&self.file, &self.fuente, p, m, &mut pkt)?;
+            self.siguiente_paquete += 1;
+            let frames = self
+                .dec
+                .decode(&pkt, pts_paquete)
+                .map_err(|e| format!("decodificación de cámara: {e:?}"))?;
+            for frame in &frames {
+                let pts = self
+                    .pts_ordenados
+                    .get(self.emitidos)
+                    .copied()
+                    .unwrap_or(pts_paquete);
+                let mut buf = Vec::new();
+                extraer_yuv420(frame, self.color, &mut buf);
+                self.pendientes.push_back((pts, buf));
+                self.emitidos += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Cuadro que cubre `muestra` (el último con PTS ≤ muestra; si
+    /// precede al primero, el primero; tras el último, el último).
+    pub fn cuadro_en(&mut self, muestra: u64, buf: &mut Vec<u8>) -> Result<()> {
+        let objetivo = muestra as i64;
+        if let Some((pts, _)) = &self.actual
+            && objetivo < *pts
+        {
+            // Retroceso: seek a la sync anterior al objetivo.
+            let indice = self
+                .pts_ordenados
+                .partition_point(|p| *p <= objetivo)
+                .saturating_sub(1);
+            let p = &self.fuente.pistas[self.pista];
+            let desde = p
+                .muestras
+                .iter()
+                .take(indice + 1)
+                .rposition(|m| m.sync)
+                .unwrap_or(0);
+            self.reiniciar(desde)?;
+        }
+        loop {
+            self.avanzar()?;
+            match self.pendientes.front() {
+                Some((pts, _)) if *pts <= objetivo || self.actual.is_none() => {
+                    self.actual = self.pendientes.pop_front();
+                }
+                _ => break,
+            }
+        }
+        let (_, cuadro) = self
+            .actual
+            .as_ref()
+            .ok_or("sin cuadros decodificables en el material de cámara")?;
+        buf.clone_from(cuadro);
+        Ok(())
+    }
+}
+
+/// Prueba de muestra decodificada con el motor propio (la que la
+/// importación exige antes de registrar): primer cuadro de vídeo
+/// decodificado y, si hay audio en la tabla medida, primer paquete
+/// de audio decodificado. Sin FFmpeg.
+pub fn probar_muestra(path: &Path) -> Result<()> {
+    let mut lector = LectorCamara::abrir(path)?;
+    let mut buf = Vec::new();
+    lector.cuadro_en(0, &mut buf)?;
+    if buf.len() != lector.ancho * lector.alto * 3 / 2 {
+        return Err("muestra de vídeo decodificada con geometría inesperada".into());
+    }
+    let (file, fuente) =
+        abrir(path).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+    if let Some(pista) = fuente
+        .pistas
+        .iter()
+        .find(|p| !p.es_video && audio_medida(p.params.codec))
+    {
+        let mut lookahead: Vec<Vec<u8>> = Vec::new();
+        let mut paquete = Vec::new();
+        for m in pista.muestras.iter().take(craft_audio::LOOKAHEAD_PACKETS) {
+            leer_muestra(&file, &fuente, pista, m, &mut paquete)?;
+            lookahead.push(paquete.clone());
+        }
+        let refs: Vec<&[u8]> = lookahead.iter().map(Vec::as_slice).collect();
+        let mut dec = craft_audio::TrackDecoder::new(&pista.params, &refs)
+            .map_err(|e| format!("audio de cámara: {e:?}"))?;
+        let primero = pista
+            .muestras
+            .first()
+            .ok_or("pista de audio sin paquetes")?;
+        leer_muestra(&file, &fuente, pista, primero, &mut paquete)?;
+        dec.decode(&paquete)
+            .map_err(|e| format!("audio de cámara: {e:?}"))?;
+    }
+    Ok(())
+}
+
 /// Luminancia PQ medida sobre lo decodificado, sin truncar a
 /// 8-bit: (MaxCLL, MaxFALL) en cd/m² desde el plano Y 10-bit
 /// rango limitado (código 64..=940 → PQ normalizado → EOTF
@@ -1154,7 +1449,11 @@ pub fn luminancia_pq_medida(path: &Path) -> Result<(f64, f64)> {
 pub fn pq_nits(codigo10: f64) -> f64 {
     let e = ((codigo10 - 64.0) / 876.0).clamp(0.0, 1.0);
     let (m1, m2) = (2610.0 / 16384.0, 2523.0 / 4096.0 * 128.0);
-    let (c1, c2, c3) = (3424.0 / 4096.0, 2413.0 / 4096.0 * 32.0, 2392.0 / 4096.0 * 32.0);
+    let (c1, c2, c3) = (
+        3424.0 / 4096.0,
+        2413.0 / 4096.0 * 32.0,
+        2392.0 / 4096.0 * 32.0,
+    );
     let ep = e.powf(1.0 / m2);
     let num = (ep - c1).max(0.0);
     let den = c2 - c3 * ep;
@@ -1168,7 +1467,11 @@ pub fn pq_nits(codigo10: f64) -> f64 {
 pub fn pq_codigo10(nits: f64) -> u16 {
     let y = (nits / 10_000.0).clamp(0.0, 1.0);
     let (m1, m2) = (2610.0 / 16384.0, 2523.0 / 4096.0 * 128.0);
-    let (c1, c2, c3) = (3424.0 / 4096.0, 2413.0 / 4096.0 * 32.0, 2392.0 / 4096.0 * 32.0);
+    let (c1, c2, c3) = (
+        3424.0 / 4096.0,
+        2413.0 / 4096.0 * 32.0,
+        2392.0 / 4096.0 * 32.0,
+    );
     let ym = y.powf(m1);
     let e = ((c1 + c2 * ym) / (1.0 + c3 * ym)).powf(m2);
     (64.0 + 876.0 * e).round().clamp(64.0, 940.0) as u16

@@ -55,7 +55,9 @@ Uso:
                   corrientes, ya aprobado con primitivas-aplicar-commit.
   PRESET_ID       preset de destino del catálogo (ver --presets):
                   horizontal-1080p30, horizontal-4k30,
-                  vertical-1080x1920-30, cuadrado-1080-30.
+                  vertical-1080x1920-30, vertical-720x1280-30,
+                  cuadrado-1080-30. Ninguno inventa píxeles: si la
+                  fuente no cubre la geometría, abstención con motivo.
   AUDIO_LIMPIO    audio ya limpio que sustituye a la mezcla del journal
                   (PCM f32le estéreo 48 kHz o contenedor decodificable);
                   «-» declara que no hay: abstención con motivo.

@@ -29,6 +29,7 @@ pub mod pila;
 pub mod interop;
 pub mod entrega_cli;
 pub mod corrientes_medir;
+pub mod entrega_propia;
 mod filmcraft_xml;
 pub mod timeline_interchange;
 pub mod automation;

@@ -47,7 +47,7 @@ pub const CLASES_CLIP: [&str; 6] = [
 /// Clases atadas a un item gráfico (título/composición), sin fuente de
 /// medio: el item es la identidad y su duración acota los keyframes.
 pub const CLASES_GRAFICO: [&str; 1] = ["title_keyframes"];
-pub const CLASES_SECUENCIA: [&str; 15] = [
+pub const CLASES_SECUENCIA: [&str; 16] = [
     "audio_cleanup",
     "transition",
     "style_reference",
@@ -56,6 +56,7 @@ pub const CLASES_SECUENCIA: [&str; 15] = [
     // Panel VFX · Motion (ver `panel`): sólido, plantilla compartible y
     // expresión segura; multi-instancia en `set`.
     "solid",
+    "humo_titulo",
     "motion_template",
     "expression",
     // Escena 3D (ver `panel3d`): multi-instancia en `set`.
@@ -1157,7 +1158,7 @@ fn validar_payload(r: &Registro, frames: Option<u64>) -> Result<()> {
             let p: PistaSubtitulos = serde_json::from_value(r.payload.clone())?;
             validar_pista(&p)?;
         }
-        "solid" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" => {
+        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" => {
             crate::panel::validar_payload(&r.clase, &r.payload)?;
         }
         "motor" => {
@@ -1705,7 +1706,7 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
             };
             motivos_pista(&p)
         }
-        "solid" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" => crate::panel::motivos_de(clase, payload),
+        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" => crate::panel::motivos_de(clase, payload),
         "motor" => crate::panel_motor::motivos_de(payload),
         "entrega_nativa" => {
             let Ok(e) = serde_json::from_value::<EntregaNativa>(payload.clone()) else {
@@ -2479,6 +2480,16 @@ pub fn opciones_nativas(
             for i in 0..3 {
                 balance[i] *= capa.grade.matrix_ppm[i][i] as f32 / 1_000_000.0;
             }
+        } else if es_diagonal && capa.start < capa.end && capa.end <= cuadros {
+            // Color por plano/tramo: balance diagonal solo en su
+            // ventana, compone en la entrega propia.
+            opciones.balances_tramo.push(douno_export::BalanceTramo {
+                inicio: capa.start,
+                fin: capa.end,
+                ganancias: std::array::from_fn(|i| {
+                    capa.grade.matrix_ppm[i][i] as f32 / 1_000_000.0
+                }),
+            });
         } else {
             return Err(err(format!(
                 "La salida aún no compone la capa de color «{}» ({}): se abstiene en vez de descartarla en silencio; apágala o usa la ruta del compositor",
@@ -2488,7 +2499,7 @@ pub fn opciones_nativas(
     }
     for r in registros.iter().filter(|r| r.enabled) {
         match r.clase.as_str() {
-            "solid" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" => {}
+            "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" => {}
             "color_profesional" => {
                 let g: douno_linear_render::residencia::Grafo =
                     serde_json::from_value(r.payload.clone())?;
@@ -2514,15 +2525,26 @@ pub fn opciones_nativas(
                     serde_json::from_value(r.payload.clone())?;
                 c.validar()?;
                 if c.destino != "color_elemento" {
-                    if c.inicio != 0 || c.fin != cuadros {
+                    if c.inicio == 0 && c.fin == cuadros {
+                        hay_cuentagotas = true;
+                        for i in 0..3 {
+                            balance[i] *= c.ganancias_ppm[i] as f32 / 1_000_000.0;
+                        }
+                    } else if c.inicio < c.fin && c.fin <= cuadros {
+                        // Cuentagotas de un plano: balance solo en
+                        // su tramo (color por plano journalado).
+                        opciones.balances_tramo.push(douno_export::BalanceTramo {
+                            inicio: c.inicio,
+                            fin: c.fin,
+                            ganancias: c
+                                .ganancias_ppm
+                                .map(|v| v as f32 / 1_000_000.0),
+                        });
+                    } else {
                         return Err(err(format!(
-                            "La capa del cuentagotas «{}» cubre los cuadros {}..{} y esta salida compone el balance a secuencia completa: se abstiene en vez de aplicarla a todo; extiende la capa a {} cuadros o usa la ruta del compositor",
+                            "La capa del cuentagotas «{}» cubre los cuadros {}..{} fuera de la secuencia de {}: se abstiene en vez de recortarla en silencio",
                             r.id, c.inicio, c.fin, cuadros
                         )));
-                    }
-                    hay_cuentagotas = true;
-                    for i in 0..3 {
-                        balance[i] *= c.ganancias_ppm[i] as f32 / 1_000_000.0;
                     }
                 }
             }

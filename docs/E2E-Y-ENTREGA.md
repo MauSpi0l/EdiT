@@ -17,6 +17,7 @@ subtítulo. Catálogo v1:
 | `horizontal-1080p30` | 1920×1080 | −14 ±1 | −1 dBTP | 12 000 kbps |
 | `horizontal-4k30` | 3840×2160 | −14 ±1 | −1 dBTP | 45 000 kbps |
 | `vertical-1080x1920-30` | 1080×1920 | −14 ±1 | −1 dBTP | 10 000 kbps |
+| `vertical-720x1280-30` | 720×1280 | −14 ±1 | −1 dBTP | 6 000 kbps |
 | `cuadrado-1080-30` | 1080×1080 | −16 ±1 | −1 dBTP | 10 000 kbps |
 
 Dos decisiones con evidencia, nunca un aprobado opaco:

@@ -27,16 +27,17 @@
 //! restaura el documento exacto. Nada se hornea en el medio. Si algo no
 //! valida (expresión fuera de cotas, digest alterado, rango imposible),
 //! abstención con motivo: nunca se aplica otra cosa en silencio.
-use super::{commands, err, key, primitivas, Result};
+use super::{Result, commands, err, key, primitivas};
 use douno_motion_graphics as motion;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Clases nuevas del panel; multi-instancia (varios sólidos/plantillas/
 /// expresiones conviven, a diferencia de las propuestas de secuencia
 /// únicas como corrientes o la pista de subtítulos).
-pub const CLASES_PANEL: [&str; 8] = [
+pub const CLASES_PANEL: [&str; 9] = [
     "solid",
+    "humo_titulo",
     "motion_template",
     "expression",
     "scene3d",
@@ -237,9 +238,7 @@ impl Parser<'_> {
                         _ => return Err(err(format!("Expresión: función desconocida {nombre}"))),
                     };
                     if args.len() != aridad {
-                        return Err(err(format!(
-                            "Expresión: {f} exige {aridad} argumentos"
-                        )));
+                        return Err(err(format!("Expresión: {f} exige {aridad} argumentos")));
                     }
                     self.nodo(Nodo::Fn(f, args))
                 } else {
@@ -283,8 +282,7 @@ pub fn compilar_expresion(texto: &str) -> Result<ExpresionCompilada> {
 /// cúbico entre celdas. Mismo resultado en cada máquina y corrida.
 fn wiggle(freq: f64, amp: f64, seed: f64, t: f64) -> f64 {
     let celda = |k: i64| -> f64 {
-        let mut h = (seed as i64 as u64)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        let mut h = (seed as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ (k as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
         h ^= h >> 29;
         h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -391,6 +389,173 @@ pub struct Solido {
     pub opacity_keys: Vec<ClaveMilli>,
 }
 
+/// Humo/título difuso Motion: capas de humo deterministas (ruido
+/// fBm con semilla fija, sin IA) que entran deslizándose, se
+/// asientan tras el título y se disuelven al salir. El texto se
+/// quema con los títulos de entrega del panel; el humo es la
+/// atmósfera difusa que lo envuelve, journalada y deshacible.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HumoTitulo {
+    pub start: u64,
+    pub end: u64,
+    /// Texto del título que el humo envuelve (para el motivo y la
+    /// revisión; el quemado es de los títulos de entrega).
+    pub titulo: String,
+    /// Color del humo, RGB lineal en milésimas 0..=1000.
+    pub rgb_milli: [u16; 3],
+    /// Densidad 50..=1000.
+    pub densidad_milli: u16,
+    /// Semilla del ruido: mismo humo en revisión y entrega.
+    pub semilla: u32,
+    /// Cuadros de entrada deslizante (1..=duración/2).
+    pub entrada: u64,
+    /// Cuadros de disolución de salida (1..=duración/2).
+    pub salida: u64,
+    /// Altura del centro en milésimas de alto (-500..=500).
+    pub y_milli: i32,
+    /// Ancho del banco de humo en milésimas de alto (200..=3000).
+    pub ancho_milli: u32,
+}
+
+fn validar_humo(h: &HumoTitulo) -> Result<()> {
+    let dur = h.end.saturating_sub(h.start);
+    if h.start >= h.end
+        || dur > MAX_DURACION
+        || dur < 12
+        || h.titulo.trim().is_empty()
+        || h.titulo.chars().count() > 120
+        || h.rgb_milli.iter().any(|v| *v > 1000)
+        || !(50..=1000).contains(&h.densidad_milli)
+        || h.entrada == 0
+        || h.salida == 0
+        || h.entrada + h.salida >= dur
+        || !(-500..=500).contains(&h.y_milli)
+        || !(200..=3000).contains(&h.ancho_milli)
+    {
+        return Err(err(
+            "Humo de título fuera de cotas (duración ≥12, entrada+salida < duración, densidad/ancho/altura)",
+        ));
+    }
+    Ok(())
+}
+
+/// Capas del humo: cinco bocanadas elípticas escalonadas que
+/// entran deslizándose desde la izquierda con curva suave, se
+/// expanden al asentarse y se disuelven en la salida. Todo es
+/// función del registro: misma composición en revisión y entrega.
+fn capas_humo(id: &str, h: &HumoTitulo) -> Vec<motion::Layer> {
+    let dur = h.end - h.start;
+    let rgb = h.rgb_milli.map(|v| v as f32 / 1000.);
+    let densidad = h.densidad_milli as f32 / 1000.;
+    let ancho = h.ancho_milli as f32 / 1000.;
+    let y = h.y_milli as f32 / 1000.;
+    let suave = easing("suave").unwrap();
+    // (desfase x, desfase y, escala, peso de opacidad) por bocanada.
+    let bocanadas = [
+        (-0.30, 0.02, 0.72, 0.75),
+        (-0.15, -0.03, 0.92, 0.95),
+        (0.0, 0.0, 1.0, 1.0),
+        (0.15, 0.03, 0.92, 0.95),
+        (0.30, -0.02, 0.72, 0.75),
+    ];
+    bocanadas
+        .iter()
+        .enumerate()
+        .map(|(i, (dx, dy, escala, peso))| {
+            let retraso = (i as u64 * 3).min(h.entrada / 2);
+            let entra = (h.entrada - retraso).max(1);
+            let x_destino = dx * ancho;
+            motion::Layer {
+                id: format!("panel:{id}:humo{i}"),
+                start: h.start,
+                end: h.end,
+                shape: motion::Shape::Ellipse,
+                paint: motion::Paint::Humo {
+                    rgb,
+                    densidad,
+                    semilla: h.semilla.wrapping_add(i as u32 * 7919),
+                },
+                x: motion::Scalar::Animated(vec![
+                    motion::Key {
+                        frame: 0,
+                        value: x_destino - 0.55,
+                        bezier: suave,
+                    },
+                    motion::Key {
+                        frame: entra,
+                        value: x_destino,
+                        bezier: suave,
+                    },
+                    motion::Key {
+                        frame: dur - 1,
+                        value: x_destino + 0.08,
+                        bezier: suave,
+                    },
+                ]),
+                y: motion::Scalar::Animated(vec![
+                    motion::Key {
+                        frame: 0,
+                        value: y + dy + 0.04,
+                        bezier: suave,
+                    },
+                    motion::Key {
+                        frame: entra,
+                        value: y + dy,
+                        bezier: suave,
+                    },
+                    motion::Key {
+                        frame: dur - 1,
+                        value: y + dy - 0.03,
+                        bezier: suave,
+                    },
+                ]),
+                width: motion::Scalar::Animated(vec![
+                    motion::Key {
+                        frame: 0,
+                        value: ancho * escala * 0.7,
+                        bezier: suave,
+                    },
+                    motion::Key {
+                        frame: entra,
+                        value: ancho * escala,
+                        bezier: suave,
+                    },
+                    motion::Key {
+                        frame: dur - 1,
+                        value: ancho * escala * 1.18,
+                        bezier: suave,
+                    },
+                ]),
+                height: motion::Scalar::Constant(ancho * escala * 0.34),
+                rotation: motion::Scalar::Constant(0.),
+                opacity: motion::Scalar::Animated(vec![
+                    motion::Key {
+                        frame: 0,
+                        value: 0.,
+                        bezier: suave,
+                    },
+                    motion::Key {
+                        frame: entra,
+                        value: 0.85 * peso,
+                        bezier: suave,
+                    },
+                    motion::Key {
+                        frame: dur - h.salida,
+                        value: 0.85 * peso,
+                        bezier: suave,
+                    },
+                    motion::Key {
+                        frame: dur - 1,
+                        value: 0.,
+                        bezier: suave,
+                    },
+                ]),
+                blend: motion::Blend::Screen,
+            }
+        })
+        .collect()
+}
+
 /// Parte medida de una plantilla de escena: pieza con posición,
 /// tamaño y tiempo medidos, movible por el usuario cuando algo no
 /// ajusta (como las plantillas de CapCut, con nuestra
@@ -439,7 +604,9 @@ pub fn validar_plantilla_escena(p: &PlantillaEscena) -> Result<()> {
         || p.partes.is_empty()
         || p.partes.len() > MAX_CAPAS_PLANTILLA
         || !(100..=8000).contains(&p.factor_velocidad_milli)
-        || p.ganancia_rgb_milli.iter().any(|g| !(250..=4000).contains(g))
+        || p.ganancia_rgb_milli
+            .iter()
+            .any(|g| !(250..=4000).contains(g))
     {
         return Err(err("Plantilla de escena fuera de cotas"));
     }
@@ -548,7 +715,9 @@ impl ArchivoPlantillaEscena {
             || self.autor.trim().is_empty()
             || self.autor.chars().count() > 80
         {
-            return Err(err("Archivo de plantilla de escena no reconocido o fuera de cotas"));
+            return Err(err(
+                "Archivo de plantilla de escena no reconocido o fuera de cotas",
+            ));
         }
         validar_plantilla_escena(&self.plantilla)?;
         if self.digest != self.digest_calculado()? {
@@ -698,9 +867,7 @@ fn validar_estilo_animado(e: &EstiloAnimado) -> Result<()> {
         || e.ritmo_bpm > 300
         || e.pulso_milli > 500
     {
-        return Err(err(
-            "Estilo animado fuera de cotas (programa/ritmo/escala)",
-        ));
+        return Err(err("Estilo animado fuera de cotas (programa/ritmo/escala)"));
     }
     Ok(())
 }
@@ -710,9 +877,7 @@ fn validar_estilo_animado(e: &EstiloAnimado) -> Result<()> {
 /// con scopes como QC en la entrega. La señal de entrada/salida
 /// debe ser la del perfil de trabajo (709 limitado 8-bit): otra
 /// señal se abstiene nombrándola, no se convierte a ciegas.
-pub fn validar_color_profesional(
-    g: &douno_linear_render::residencia::Grafo,
-) -> Result<()> {
+pub fn validar_color_profesional(g: &douno_linear_render::residencia::Grafo) -> Result<()> {
     use douno_linear_render::residencia::{Matriz, Rango, Transferencia};
     g.validar().map_err(err)?;
     let perfil = |s: &douno_linear_render::residencia::Senal| {
@@ -918,8 +1083,12 @@ fn cotas_parametro(p: &str) -> Option<[i32; 2]> {
 }
 
 fn validar_expresion_capa(e: &ExpresionCapa, dur: u64) -> Result<()> {
-    let cotas = cotas_parametro(&e.parametro)
-        .ok_or_else(|| err(format!("Parámetro de expresión desconocido: {}", e.parametro)))?;
+    let cotas = cotas_parametro(&e.parametro).ok_or_else(|| {
+        err(format!(
+            "Parámetro de expresión desconocido: {}",
+            e.parametro
+        ))
+    })?;
     if e.rango_milli[0] > e.rango_milli[1]
         || e.rango_milli[0] < cotas[0]
         || e.rango_milli[1] > cotas[1]
@@ -960,7 +1129,11 @@ fn aplicar_expresion(capa: &mut motion::Layer, e: &ExpresionCapa) -> Result<()> 
     asignar_parametro(capa, &e.parametro, scalar)
 }
 
-fn asignar_parametro(capa: &mut motion::Layer, parametro: &str, scalar: motion::Scalar) -> Result<()> {
+fn asignar_parametro(
+    capa: &mut motion::Layer,
+    parametro: &str,
+    scalar: motion::Scalar,
+) -> Result<()> {
     match parametro {
         "opacity" => capa.opacity = scalar,
         "x" => capa.x = scalar,
@@ -1023,6 +1196,10 @@ pub fn validar_payload(clase: &str, payload: &Value) -> Result<()> {
             let s: Solido = serde_json::from_value(payload.clone())?;
             validar_solido(&s)
         }
+        "humo_titulo" => {
+            let h: HumoTitulo = serde_json::from_value(payload.clone())?;
+            validar_humo(&h)
+        }
         "motion_template" => {
             let i: InstanciaPlantilla = serde_json::from_value(payload.clone())?;
             if i.start > MAX_DURACION * 60 {
@@ -1061,9 +1238,7 @@ fn validar_solido(s: &Solido) -> Result<()> {
         || easing(&s.easing).is_none()
         || s.opacity_keys.is_empty()
         || s.opacity_keys.len() > 256
-        || s.opacity_keys
-            .windows(2)
-            .any(|p| p[0].frame >= p[1].frame)
+        || s.opacity_keys.windows(2).any(|p| p[0].frame >= p[1].frame)
         || s.opacity_keys
             .iter()
             .any(|k| k.frame >= s.end - s.start || !(0..=1000).contains(&k.valor_milli))
@@ -1113,8 +1288,7 @@ fn capa_de_pieza(id: &str, p: &PiezaExpresion) -> Result<motion::Layer> {
         height: motion::Scalar::Constant(f.height_milli as f32 / 1000.),
         rotation: motion::Scalar::Constant(f.rotation_milli as f32 / 1000.),
         opacity: motion::Scalar::Constant(f.opacity_milli as f32 / 1000.),
-        blend: motion::Blend::desde_nombre(&f.blend)
-            .ok_or_else(|| err("Blend desconocido"))?,
+        blend: motion::Blend::desde_nombre(&f.blend).ok_or_else(|| err("Blend desconocido"))?,
     };
     if let Some(e) = &p.expresion {
         aplicar_expresion(&mut capa, e)?;
@@ -1180,6 +1354,17 @@ pub fn capas_de_registros(
                     blend: motion::Blend::desde_nombre(&s.blend).unwrap(),
                 });
                 indice_origen.insert(r.id.clone(), capas.len() - 1);
+            }
+            "humo_titulo" => {
+                let h: HumoTitulo = serde_json::from_value(r.payload.clone())?;
+                validar_humo(&h)?;
+                if h.end > frames {
+                    return Err(err(format!(
+                        "Humo de título {} fuera de la secuencia ({} > {} frames)",
+                        r.id, h.end, frames
+                    )));
+                }
+                capas.extend(capas_humo(&r.id, &h));
             }
             "motion_template" => {
                 let i: InstanciaPlantilla = serde_json::from_value(r.payload.clone())?;
@@ -1438,10 +1623,13 @@ fn resolver_enlaces(
 /// fuera de rango se abstienen al aprobar, no a mitad de la
 /// entrega. Sin enlaces activos no cuesta nada.
 pub fn validar_enlaces(registros: &[primitivas::Registro]) -> Result<()> {
-    let hay_enlace = registros.iter().filter(|r| r.enabled && r.clase == "expression").any(|r| {
-        serde_json::from_value::<PiezaExpresion>(r.payload.clone())
-            .is_ok_and(|p| p.enlace.is_some())
-    });
+    let hay_enlace = registros
+        .iter()
+        .filter(|r| r.enabled && r.clase == "expression")
+        .any(|r| {
+            serde_json::from_value::<PiezaExpresion>(r.payload.clone())
+                .is_ok_and(|p| p.enlace.is_some())
+        });
     if !hay_enlace {
         return Ok(());
     }
@@ -1462,6 +1650,14 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
                 s.easing
             )]
         }),
+        "humo_titulo" => {
+            serde_json::from_value::<HumoTitulo>(payload.clone()).map_or(vec![], |h| {
+                vec![format!(
+                    "humo difuso tras el título «{}»: entra deslizándose en {} cuadros, se disuelve en {}, densidad {}/1000, cuadros {}..{} (el texto se quema con los títulos de entrega)",
+                    h.titulo, h.entrada, h.salida, h.densidad_milli, h.start, h.end
+                )]
+            })
+        }
         "motion_template" => {
             serde_json::from_value::<InstanciaPlantilla>(payload.clone()).map_or(vec![], |i| {
                 vec![format!(
@@ -1580,6 +1776,9 @@ pub fn op_plantilla_escena(id: &str, p: &PlantillaEscena) -> Result<commands::Ed
 }
 pub fn op_solido(id: &str, s: &Solido) -> Result<commands::Edit> {
     op_registro(id, "solid", serde_json::to_value(s)?)
+}
+pub fn op_humo_titulo(id: &str, h: &HumoTitulo) -> Result<commands::Edit> {
+    op_registro(id, "humo_titulo", serde_json::to_value(h)?)
 }
 pub fn op_plantilla(id: &str, i: &InstanciaPlantilla) -> Result<commands::Edit> {
     op_registro(id, "motion_template", serde_json::to_value(i)?)
@@ -1768,6 +1967,7 @@ pub fn catalogo() -> Value {
             entrada("camera_groups","Igualar cámaras","panel Color (grupos de cámara)","agrupa las fuentes de cada cámara y les aplica una misma matriz de igualación; una fuente, un solo grupo".into(),false,"fuente fuera de la secuencia, plano bloqueado o calibración individual previa que se duplicaría"),
             entrada("cuentagotas","Cuentagotas de color de escena","panel Color: señalar el cuadro y elegir destino","muestra el color del punto (1 px, 3×3 o 9×9) y lo convierte en capa de color que neutraliza el parche o lo iguala a un color objetivo, o en color de elemento; la capa se reordena, duplica y apaga como las demás".into(),false,"parche recortado en luces/sombras, mezcla de colores o casi negro: no corrige a ciegas y lo dice; el color tal cual sí puede tomarse como color de elemento"),
             entrada("solid","Sólido con fusión y claves","panel-op solid",format!("color, {} modos de fusión ({fusiones_motion}) y opacidad con claves y curva de entrada/salida propia",motion::Blend::TODOS.len()),true,"fuera de la secuencia o claves fuera de cotas"),
+            entrada("humo_titulo","Humo difuso de título","panel-op humo_titulo","capas de humo deterministas con semilla fija que entran deslizándose tras el título, se asientan y se disuelven; mismo humo en revisión y entrega, sin IA".into(),true,"fuera de la secuencia o entrada+salida que no caben en la duración"),
             entrada("motion_template","Plantilla motion compartible","panel-op motion_template","composición reutilizable de capas con tiempos relativos, curvas y expresiones; se comparte como archivo firmado y se instancia donde quieras".into(),true,"archivo alterado o instancia fuera de la secuencia"),
             entrada("expression","Expresión segura y enlace entre piezas","panel-op expression","un parámetro gobernado por una fórmula del cuadro y su tiempo, o enlazado a otro parámetro de otra pieza (sigue su opacidad, posición, tamaño o rotación con factor y desplazamiento); acotado y comprobado cuadro a cuadro antes de aprobar".into(),true,"la fórmula o el enlace se salen de cotas en algún cuadro, el origen no existe o hay un ciclo: se abstiene al aprobar, no a mitad de la entrega"),
             entrada("estilo_animado","Estilo animado programable","panel-op estilo_animado","un elemento que se mete y se anima por programa: entrada y salida con curva propia, pulso de ritmo; mismo estado en revisión y entrega (el seguimiento del sujeto se abstiene declarado hasta conectar su trayectoria)".into(),true,"programa fuera de cotas o seguimiento del sujeto pedido: se abstiene nombrándolo, nunca inventa trayectoria"),
@@ -1861,8 +2061,14 @@ mod tests {
             blend: "multiply".into(),
             easing: "geodesica".into(),
             opacity_keys: vec![
-                ClaveMilli { frame: 0, valor_milli: 0 },
-                ClaveMilli { frame: 59, valor_milli: 1000 },
+                ClaveMilli {
+                    frame: 0,
+                    valor_milli: 0,
+                },
+                ClaveMilli {
+                    frame: 59,
+                    valor_milli: 1000,
+                },
             ],
         }
     }
@@ -1896,19 +2102,28 @@ mod tests {
         ] {
             let mut s = solido();
             s.blend = nombre.into();
-            s.opacity_keys = vec![ClaveMilli { frame: 0, valor_milli: 1000 }];
+            s.opacity_keys = vec![ClaveMilli {
+                frame: 0,
+                valor_milli: 1000,
+            }];
             let op = op_solido("sol:hsl", &s).unwrap();
             let commands::Edit::SetPrimitive { registro } = op else {
                 panic!("op de panel")
             };
             let capas = capas_de_registros(&[registro], 90).unwrap();
             assert_eq!(capas[0].blend, modo, "{nombre}");
-            let escena = motion::Scene { layers: capas, ..Default::default() };
+            let escena = motion::Scene {
+                layers: capas,
+                ..Default::default()
+            };
             escena.validate().unwrap();
             let got = escena.prepare(0).pixel(4, 4, 9, 9, bg);
             let want = motion::geometry::blend_over(modo, [1., 0., 0., 1.], bg);
             for i in 0..4 {
-                assert!((got[i] - want[i]).abs() < 1e-6, "{nombre}[{i}] {got:?} vs {want:?}");
+                assert!(
+                    (got[i] - want[i]).abs() < 1e-6,
+                    "{nombre}[{i}] {got:?} vs {want:?}"
+                );
             }
             assert_ne!(got, [1., 0., 0., 1.], "{nombre} no debe caer a Normal");
         }
@@ -1921,7 +2136,9 @@ mod tests {
             start: 0,
             end: 45,
             shape: motion::Shape::RoundedRect { radius: 0.15 },
-            paint: motion::Paint::Solid { rgb: [0.65, 0.63, 0.96] },
+            paint: motion::Paint::Solid {
+                rgb: [0.65, 0.63, 0.96],
+            },
             x: motion::Scalar::Constant(0.),
             y: motion::Scalar::Constant(0.38),
             width: motion::Scalar::Constant(0.42),
@@ -1946,11 +2163,17 @@ mod tests {
         let texto = p.exportar().unwrap();
         assert_eq!(Plantilla::importar(&texto).unwrap(), p);
         let alterada = texto.replace("0.85", "0.86");
-        assert!(Plantilla::importar(&alterada).is_err(), "digest debe rechazar");
+        assert!(
+            Plantilla::importar(&alterada).is_err(),
+            "digest debe rechazar"
+        );
         // Instancia desplazada con expresión muestreada en τ local.
         let op = op_plantilla(
             "tpl:1",
-            &InstanciaPlantilla { start: 30, plantilla: p },
+            &InstanciaPlantilla {
+                start: 30,
+                plantilla: p,
+            },
         )
         .unwrap();
         let commands::Edit::SetPrimitive { registro } = op else {
@@ -2026,10 +2249,18 @@ mod tests {
         let giro = capas.iter().find(|c| c.id == "panel:expr:giro").unwrap();
         let eco = capas.iter().find(|c| c.id == "panel:expr:eco").unwrap();
         // Opacidad del sólido en el cuadro 59 = 1 → rotación 360.
-        assert!((giro.rotation.at(59.) - 360.).abs() < 0.01, "{:?}", giro.rotation.at(59.));
+        assert!(
+            (giro.rotation.at(59.) - 360.).abs() < 0.01,
+            "{:?}",
+            giro.rotation.at(59.)
+        );
         assert!(giro.rotation.at(0.).abs() < 0.01);
         // Cadena: opacidad eco = 360 × 0.002 = 0.72 en el cuadro 59.
-        assert!((eco.opacity.at(59.) - 0.72).abs() < 0.01, "{:?}", eco.opacity.at(59.));
+        assert!(
+            (eco.opacity.at(59.) - 0.72).abs() < 0.01,
+            "{:?}",
+            eco.opacity.at(59.)
+        );
     }
 
     #[test]
@@ -2039,7 +2270,9 @@ mod tests {
         let fuera = registro_de(
             op_pick_whip("expr:giro", &pieza_enlace("sol:1", 360_000, [0, 180_000])).unwrap(),
         );
-        let e = validar_enlaces(&[origen.clone(), fuera]).unwrap_err().to_string();
+        let e = validar_enlaces(&[origen.clone(), fuera])
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("expr:giro") && e.contains("cuadro"), "{e}");
         // Origen inexistente.
         let huerfana = registro_de(
@@ -2068,7 +2301,9 @@ mod tests {
         let enlazada = registro_de(
             op_pick_whip("expr:giro", &pieza_enlace("sol:1", 360_000, [0, 360_000])).unwrap(),
         );
-        let e = validar_enlaces(&[apagado, enlazada]).unwrap_err().to_string();
+        let e = validar_enlaces(&[apagado, enlazada])
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("apagada"), "{e}");
         // Fórmula y enlace a la vez / ninguno: abstención local.
         let mut ambas = pieza_enlace("sol:1", 1000, [0, 360_000]);
@@ -2123,7 +2358,10 @@ mod tests {
         )
         .to_lowercase();
         for jerga in ["ffmpeg", "nativo", "digest", "backend", "sowt", "muxer"] {
-            assert!(!entrega.contains(jerga), "jerga {jerga} en entrega_profesional");
+            assert!(
+                !entrega.contains(jerga),
+                "jerga {jerga} en entrega_profesional"
+            );
             assert!(
                 !entrada_entrega.contains(jerga),
                 "jerga {jerga} en la entrada de entrega"
@@ -2151,9 +2389,18 @@ mod tests {
         }
         let no_aplica = completa["no_aplica"].as_array().unwrap();
         assert_eq!(no_aplica.len(), douno_export::FORMATOS_NO_APLICABLES.len());
-        assert!(no_aplica.iter().all(|f| !f["motivo"].as_str().unwrap().is_empty()));
+        assert!(
+            no_aplica
+                .iter()
+                .all(|f| !f["motivo"].as_str().unwrap().is_empty())
+        );
         // El detalle técnico existe, pero solo en avanzado.
-        assert!(c["detalle_avanzado"]["motor"].as_str().unwrap().contains("H.264/AAC propia"));
+        assert!(
+            c["detalle_avanzado"]["motor"]
+                .as_str()
+                .unwrap()
+                .contains("H.264/AAC propia")
+        );
     }
 
     #[test]
@@ -2243,7 +2490,10 @@ mod tests {
             .collect();
         assert_eq!(
             blend_motion,
-            motion::Blend::TODOS.iter().map(|b| b.nombre()).collect::<Vec<_>>()
+            motion::Blend::TODOS
+                .iter()
+                .map(|b| b.nombre())
+                .collect::<Vec<_>>()
         );
         assert_eq!(blend_motion.len(), 12);
         let fila_solido = ops.iter().find(|o| o["clase"] == "solid").unwrap();

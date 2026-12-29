@@ -95,7 +95,7 @@ fn cli_exportar_ayuda_en_espanol_y_presets() {
     );
     let catalogo: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let presets = catalogo["presets"].as_array().unwrap();
-    assert_eq!(presets.len(), 4, "{catalogo}");
+    assert_eq!(presets.len(), 5, "{catalogo}");
     let h = presets
         .iter()
         .find(|p| p["id"] == "horizontal-1080p30")
@@ -103,6 +103,12 @@ fn cli_exportar_ayuda_en_espanol_y_presets() {
     assert_eq!(h["geometria"], serde_json::json!([1920, 1080]));
     assert_eq!(h["lufs_objetivo"], -14.0);
     assert_eq!(h["digest"].as_str().unwrap().len(), 64);
+    let v720 = presets
+        .iter()
+        .find(|p| p["id"] == "vertical-720x1280-30")
+        .unwrap();
+    assert_eq!(v720["geometria"], serde_json::json!([720, 1280]));
+    assert_eq!(v720["upscale_max"], 1.0, "sin upscale: no inventa píxeles");
 }
 
 #[test]

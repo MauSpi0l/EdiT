@@ -28,8 +28,8 @@
 //! declarado de 1800 s o si el color es HDR (paleta lineal no medible
 //! sin tone mapping declarado). Abstenciones parciales viajan en
 //! `evidencia.abstenciones`: referencia sin audio (pausas no medibles),
-//! vídeo plano sin cortes detectables (un solo plano), sin onsets
-//! medibles (distancia_beat neutra constante), frases vacías (sin ASR:
+//! vídeo plano sin cortes detectables (un solo plano), sin tempo
+//! medible (distancia_beat a onsets o neutra constante), frases vacías (sin ASR:
 //! la actividad protege candidatos pero no transcribe).
 //!
 //! La salida nunca sobrescribe `SALIDA_JSON`. El JSON producido es
@@ -63,13 +63,14 @@ Uso:
 
 Mide de verdad, sin IA: vídeo a 5 fps 64×36 (cortes/planos y paleta
 mediana lineal), audio estéreo 48 kHz en streaming (LUFS BS.1770, pico,
-DC, pausas, onsets, actividad acústica que protege el diálogo). Tiempos
+DC, pausas, beats/frases por flujo de transitorios + autocorrelación
+de tempo + DP sobre saltos de 20 ms, actividad que protege el diálogo). Tiempos
 en muestras a 48 kHz. Tope declarado: 1800 s.
 
 Abstenciones con motivo y sin archivo si no hay pista de vídeo, si el
 material no tiene audio (LUFS/pico/DC no se inventan), si supera el
 tope o si el color es HDR. Las parciales (referencia sin audio, vídeo
-plano sin cortes, sin onsets, frases sin transcribir) viajan en
+plano sin cortes, sin tempo medible, frases sin transcribir) viajan en
 evidencia.abstenciones del JSON producido.
 
 Después: douno-studio primitivas-corrientes referencia.json material.json horizontal
@@ -257,9 +258,204 @@ fn pausas_medidas(audio: &AudioMedido) -> Vec<u64> {
     pausas
 }
 
+/// Ritmo medido sobre la envolvente RMS en streaming (saltos de
+/// 20 ms): beats y frases en muestras a 48 kHz, tempo y confianza
+/// de la autocorrelación. Sin IA: flujo de transitorios,
+/// autocorrelación de tempo y programación dinámica, la misma
+/// familia de método que `douno_audio_analysis` aplica a la señal
+/// completa, aquí sobre la envolvente que la medición ya produce
+/// en streaming (la memoria no crece con la duración).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RitmoMedido {
+    pub bpm: f64,
+    /// Autocorrelación normalizada en el periodo elegido, 0..=1.
+    pub confianza: f64,
+    pub beats: Vec<u64>,
+    /// Inicios de frase/compás: cada 4 beats desde la fase de
+    /// mayor acento (jerarquía beat → compás/frase → sección).
+    pub frases: Vec<u64>,
+    /// Inicios de sección: frases donde la energía media cambia
+    /// de régimen (ratio ≥1,8× o ≤0,55× frente a la frase
+    /// anterior), con al menos 2 frases entre secciones. Es la
+    /// frontera editorial fuerte (estrofa→estribillo) medida, no
+    /// una etiqueta de emoción inventada.
+    pub secciones: Vec<u64>,
+}
+
+/// Detector de beats/frases. `None` = sin tempo medible (tono
+/// continuo, silencio, material sin periodicidad): el llamador se
+/// abstiene de inventar beats y cae a onsets o a distancia neutra,
+/// declarado. Periodo buscado: 40–200 BPM (15–75 saltos de 20 ms).
+fn ritmo_medido(audio: &AudioMedido) -> Option<RitmoMedido> {
+    let rms = &audio.rms_saltos;
+    if rms.len() < 150 {
+        return None; // < 3 s: no hay tempo que medir con evidencia
+    }
+    // Flujo de transitorios: subida logarítmica de RMS por salto,
+    // acotada para que un golpe aislado no mande sobre el patrón.
+    let mut flujo = vec![0f64; rms.len()];
+    for i in 1..rms.len() {
+        let antes = (rms[i - 1] as f64).max(1e-5);
+        let ahora = (rms[i] as f64).max(1e-5);
+        flujo[i] = (ahora / antes).ln().clamp(0., 3.);
+        if rms[i] < 0.004 {
+            flujo[i] = 0.; // subida dentro del ruido no es transitorio
+        }
+    }
+    let flujo_max = flujo.iter().copied().fold(0., f64::max);
+    let energia: f64 = flujo.iter().map(|f| f * f).sum();
+    if flujo_max < 0.35 || energia <= 0. {
+        return None;
+    }
+    // Autocorrelación del flujo por periodo candidato, con prior
+    // suave hacia 120 BPM que resuelve la ambigüedad de octava
+    // (el doble/mitad de periodo también correlaciona).
+    let mut mejor: Option<(usize, f64, f64)> = None;
+    for lag in 15..=75usize {
+        let corr: f64 = (lag..flujo.len())
+            .map(|i| flujo[i] * flujo[i - lag])
+            .sum::<f64>()
+            / energia;
+        let bpm = 3_000. / lag as f64;
+        let prior = (-0.5 * ((bpm / 120.).ln() / 0.6).powi(2)).exp();
+        let puntuacion = corr * (0.55 + 0.45 * prior);
+        if mejor.is_none_or(|(_, p, _)| puntuacion > p) {
+            mejor = Some((lag, puntuacion, corr));
+        }
+    }
+    let (lag, _puntuacion, confianza) = mejor?;
+    if confianza < 0.18 {
+        return None;
+    }
+    // DP de beats: recompensa = flujo normalizado en el salto,
+    // coste por desviarse del periodo (ventana ±25 %).
+    let d_min = (lag * 3 / 4).max(1);
+    let d_max = lag * 5 / 4;
+    let mut score = vec![f64::NEG_INFINITY; flujo.len()];
+    let mut back: Vec<Option<usize>> = vec![None; flujo.len()];
+    for i in 0..flujo.len() {
+        let recompensa = flujo[i] / flujo_max;
+        let mut mejor_score = recompensa;
+        let mut mejor_prev = None;
+        for d in d_min..=d_max {
+            if i < d || !score[i - d].is_finite() {
+                continue;
+            }
+            let desvio = (d as f64 - lag as f64) / lag as f64;
+            let candidato = score[i - d] - 2. * desvio * desvio + recompensa;
+            if candidato > mejor_score {
+                mejor_score = candidato;
+                mejor_prev = Some(i - d);
+            }
+        }
+        score[i] = mejor_score;
+        back[i] = mejor_prev;
+    }
+    // Cierre en el último tramo (la rejilla llega hasta el final
+    // audible, no se queda en el máximo histórico).
+    let desde = flujo.len().saturating_sub(2 * lag);
+    let mut i = (desde..flujo.len())
+        .max_by(|a, b| score[*a].total_cmp(&score[*b]))
+        .unwrap_or(flujo.len() - 1);
+    let mut saltos_beat = Vec::new();
+    loop {
+        saltos_beat.push(i);
+        match back[i] {
+            Some(prev) => i = prev,
+            None => break,
+        }
+    }
+    saltos_beat.reverse();
+    // Fuera beats sin señal alrededor (rejilla extrapolada en
+    // silencio de cabecera/cola no es un beat medido).
+    saltos_beat.retain(|&s| {
+        let a = s.saturating_sub(2);
+        let b = (s + 3).min(rms.len());
+        rms[a..b].iter().any(|r| *r >= UMBRAL_ACTIVIDAD)
+    });
+    if saltos_beat.len() < 4 {
+        return None;
+    }
+    let beats: Vec<u64> = saltos_beat.iter().map(|s| *s as u64 * SALTO).collect();
+    let mut intervalos: Vec<u64> = beats.windows(2).map(|w| w[1] - w[0]).collect();
+    intervalos.sort_unstable();
+    let mediana = intervalos[intervalos.len() / 2] as f64;
+    if mediana <= 0. {
+        return None;
+    }
+    let bpm = 60. * 48_000. / mediana;
+    // Frases: fase de mayor acento cada 4 beats. El acento se mide
+    // por nivel RMS en el beat, no por flujo: el flujo acotado
+    // satura y un golpe acentuado y uno normal dan el mismo salto
+    // logarítmico desde el silencio.
+    let frases = if saltos_beat.len() >= 8 {
+        let fase = (0..4)
+            .max_by(|a, b| {
+                let suma = |p: usize| {
+                    saltos_beat
+                        .iter()
+                        .skip(p)
+                        .step_by(4)
+                        .map(|s| rms[*s] as f64)
+                        .sum::<f64>()
+                };
+                suma(*a).total_cmp(&suma(*b))
+            })
+            .unwrap_or(0);
+        let frases: Vec<u64> = beats.iter().skip(fase).step_by(4).copied().collect();
+        if frases.len() >= 2 {
+            frases
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    // Secciones: cambio de régimen de energía entre frases.
+    let energia_frase = |desde: u64, hasta: u64| -> f64 {
+        let a = (desde / SALTO) as usize;
+        let b = ((hasta / SALTO) as usize).min(rms.len());
+        if a >= b {
+            return 0.;
+        }
+        (rms[a..b]
+            .iter()
+            .map(|r| (*r as f64).powi(2))
+            .sum::<f64>()
+            / (b - a) as f64)
+            .sqrt()
+    };
+    let mut secciones = Vec::new();
+    if frases.len() >= 4 {
+        let energias: Vec<f64> = frases
+            .windows(2)
+            .map(|v| energia_frase(v[0], v[1]))
+            .collect();
+        let mut ultima = 0usize;
+        for i in 1..energias.len() {
+            let (antes, ahora) = (energias[i - 1], energias[i]);
+            if antes > 0.004
+                && ahora > 0.004
+                && (ahora / antes >= 1.8 || ahora / antes <= 0.55)
+                && i - ultima >= 2
+            {
+                secciones.push(frases[i]);
+                ultima = i;
+            }
+        }
+    }
+    Some(RitmoMedido {
+        bpm,
+        confianza: confianza.clamp(0., 1.),
+        beats,
+        frases,
+        secciones,
+    })
+}
+
 /// Onsets medidos: saltos de RMS de ≥ +6 dB sobre el salto anterior con
-/// nivel apreciable, separación mínima 0,25 s. Es el «beat» medible sin
-/// detector de tempo: distancia al onset más cercano.
+/// nivel apreciable, separación mínima 0,25 s. Respaldo declarado
+/// cuando no hay tempo medible: distancia al onset más cercano.
 fn onsets_medidos(audio: &AudioMedido) -> Vec<u64> {
     let mut onsets = Vec::new();
     for i in 1..audio.rms_saltos.len() {
@@ -383,12 +579,24 @@ pub fn construir_material(
     let por_frame = muestras_por_frame();
     let duracion = senal.duracion_muestras;
     let tramos = tramos_actividad(audio);
+    let ritmo = ritmo_medido(audio);
     let onsets = onsets_medidos(audio);
-    if onsets.is_empty() {
-        abstenciones.push(
-            "sin onsets medibles (saltos de RMS >= +6 dB): distancia_beat constante neutra de 48000 para todos los candidatos; el término beat no discrimina"
+    match (&ritmo, onsets.is_empty()) {
+        (Some(r), _) if r.frases.is_empty() => abstenciones.push(format!(
+            "tempo medido {:.1} BPM (confianza {:.2}, {} beats) sin frases medibles (hacen falta 8 beats con acento cada 4): candidatos en beat, sin candidatos de frase",
+            r.bpm,
+            r.confianza,
+            r.beats.len()
+        )),
+        (None, false) => abstenciones.push(
+            "sin tempo medible (autocorrelación de transitorios bajo umbral): distancia_beat al onset más cercano, sin beats ni frases inventados"
                 .into(),
-        );
+        ),
+        (None, true) => abstenciones.push(
+            "sin tempo ni onsets medibles: distancia_beat constante neutra de 48000 para todos los candidatos; el término beat no discrimina"
+                .into(),
+        ),
+        _ => {}
     }
     abstenciones.push(
         "frases vacías: sin transcripción (sin IA); la actividad acústica modulada protege candidatos pero no produce texto"
@@ -400,26 +608,59 @@ pub fn construir_material(
                 .into(),
         );
     }
-    // Candidatos: rejilla de 0,5 s + cortes detectados (fusionados si
-    // caen a menos de 0,1 s de un punto de rejilla, gana el corte).
-    let mut puntos: Vec<(u64, bool)> = Vec::new();
+    // Candidatos: rejilla de 0,5 s + beats + inicios de frase +
+    // cortes detectados. Fusionados a menos de 0,1 s gana la clase
+    // mayor (corte > frase > beat > rejilla) y el candidato queda
+    // en la muestra exacta de la clase ganadora: un candidato de
+    // beat/frase está sobre el beat medido (distancia 0), no cerca.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Clase {
+        Rejilla,
+        Beat,
+        Frase,
+        Seccion,
+        Corte,
+    }
+    let mut puntos: Vec<(u64, Clase)> = Vec::new();
+    let mut agregar = |puntos: &mut Vec<(u64, Clase)>, muestra: u64, clase: Clase| {
+        if muestra == 0 || muestra >= duracion {
+            return;
+        }
+        if let Some(existente) = puntos.iter_mut().find(|(p, _)| p.abs_diff(muestra) < 4_800) {
+            if clase > existente.1 {
+                *existente = (muestra, clase);
+            }
+            return;
+        }
+        puntos.push((muestra, clase));
+    };
     let mut m = 24_000u64;
     while m < duracion {
-        puntos.push((m, false));
+        agregar(&mut puntos, m, Clase::Rejilla);
         m += 24_000;
     }
-    for inicio in &analisis.inicios_plano {
-        let muestra = *inicio as u64 * por_frame;
-        if muestra == 0 || muestra >= duracion {
-            continue;
+    if let Some(r) = &ritmo {
+        for beat in &r.beats {
+            agregar(&mut puntos, *beat, Clase::Beat);
         }
-        puntos.retain(|(p, _)| p.abs_diff(muestra) >= 4_800);
-        puntos.push((muestra, true));
+        for frase in &r.frases {
+            agregar(&mut puntos, *frase, Clase::Frase);
+        }
+        for seccion in &r.secciones {
+            agregar(&mut puntos, *seccion, Clase::Seccion);
+        }
+    }
+    for inicio in &analisis.inicios_plano {
+        agregar(&mut puntos, *inicio as u64 * por_frame, Clase::Corte);
     }
     puntos.sort_by_key(|(p, _)| *p);
+    let referencias_beat: &[u64] = match &ritmo {
+        Some(r) => &r.beats,
+        None => &onsets,
+    };
     let candidatos: Vec<Value> = puntos
         .iter()
-        .map(|(muestra, es_corte)| {
+        .map(|(muestra, clase)| {
             let frame = ((*muestra / por_frame) as usize).min(analisis.frames - 1);
             let salto = (analisis.diffs.get(frame).copied().unwrap_or(0.) / 0.5).clamp(0., 1.);
             let antes = rms_en(audio, muestra.saturating_sub(4_800), *muestra);
@@ -447,11 +688,17 @@ pub fn construir_material(
             let distancia_color =
                 ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
             let repeticion = (1. - (distancia_color / 0.5).clamp(0., 1.)).clamp(0., 1.);
-            let confianza = if *es_corte { 0.6 + 0.4 * salto } else { 0.5 };
-            let distancia_beat = if onsets.is_empty() {
+            let confianza = match clase {
+                Clase::Corte => 0.6 + 0.4 * salto,
+                Clase::Seccion => 0.9,
+                Clase::Frase => 0.8,
+                Clase::Beat => 0.65,
+                Clase::Rejilla => 0.5,
+            };
+            let distancia_beat = if referencias_beat.is_empty() {
                 48_000
             } else {
-                onsets
+                referencias_beat
                     .iter()
                     .map(|o| o.abs_diff(*muestra))
                     .min()
@@ -501,6 +748,18 @@ pub fn construir_material(
                 "dc": audio.dc,
             },
             "frases": [],
+            // Evidencia de ritmo (el consumidor de corrientes lo
+            // ignora al deserializar; distancia_beat ya lo lleva
+            // aplicado a cada candidato). null = sin tempo medible.
+            "ritmo_medido": ritmo.as_ref().map(|r| json!({
+                "bpm": r.bpm,
+                "confianza": r.confianza,
+                "beats": r.beats,
+                "compases": r.frases,
+                "frases": r.frases,
+                "secciones": r.secciones,
+                "resolucion_muestras": SALTO,
+            })),
         }),
         abstenciones,
     ))
@@ -516,20 +775,32 @@ struct Sonda {
     alto: u64,
 }
 
+/// Sonda desde el probe nativo completo (Y4M/WAV y material de
+/// cámara en la tabla medida, p. ej. HEVC+AAC): las pistas que el
+/// probe midió se respetan tal cual — declarar «sin audio» un
+/// material cuyo probe vio la pista AAC era abstenerse mintiendo.
+/// Solo cabecera o sin vídeo: `None` y manda la excepción ffprobe.
+fn sonda_desde_probe(n: &douno_media_io::motor::ProbeNativo) -> Option<Sonda> {
+    if n.solo_cabecera || !n.tiene_video {
+        return None;
+    }
+    Some(Sonda {
+        duracion_s: n.duracion_muestras as f64 / 48_000.,
+        tiene_audio: n.tiene_audio,
+        transferencia: "unknown".into(),
+        ancho: n.ancho.unwrap_or(0) as u64,
+        alto: n.alto.unwrap_or(0) as u64,
+    })
+}
+
 fn sondear(video: &Path) -> Result<Sonda> {
-    // Motor nuestro por defecto: Y4M en perfil se sondea nativo sin
-    // ffprobe (sin audio que inventar; transferencia desconocida
-    // declarada, paleta asume sRGB/BT.709 como hasta ahora).
-    if let Ok(n) = douno_media_io::motor::probe_nativo(video) {
-        if !n.solo_cabecera && n.tiene_video {
-            return Ok(Sonda {
-                duracion_s: n.duracion_muestras as f64 / 48_000.,
-                tiene_audio: false,
-                transferencia: "unknown".into(),
-                ancho: n.ancho.unwrap_or(0) as u64,
-                alto: n.alto.unwrap_or(0) as u64,
-            });
-        }
+    // Motor nuestro por defecto: el material en perfil se sondea
+    // nativo sin ffprobe (transferencia desconocida declarada,
+    // paleta asume sRGB/BT.709 como hasta ahora).
+    if let Ok(n) = douno_media_io::motor::probe_nativo(video)
+        && let Some(sonda) = sonda_desde_probe(&n)
+    {
+        return Ok(sonda);
     }
     // Excepción declarada: ffprobe para el resto (MP4/H.264…).
     let salida = douno_media_io::checked_timeout(
@@ -674,7 +945,9 @@ fn decodificar_video(video: &Path) -> Result<Vec<u8>> {
             ALTO as usize,
             FPS_MUESTREO,
         )?;
-        if frames.len() / (ANCHO * ALTO * 3) as usize > MAX_SEGUNDOS as usize * FPS_MUESTREO as usize + 2 {
+        if frames.len() / (ANCHO * ALTO * 3) as usize
+            > MAX_SEGUNDOS as usize * FPS_MUESTREO as usize + 2
+        {
             return Err(err(format!(
                 "el vídeo supera el tope declarado de {MAX_SEGUNDOS:.0} s"
             )));
@@ -845,7 +1118,7 @@ pub fn medir(video: &Path, tipo: &str, salida: &Path) -> Result<Value> {
             "metodo": {
                 "video": format!("motor nuestro por defecto (Y4M nativo rgb24; resto excepción FFmpeg fps={FPS_MUESTREO} scale={ANCHO}x{ALTO} rgb24); cortes/planos con analyze_reference (style-reference); paleta mediana por canal sRGB->lineal sobre píxeles muestreados"),
                 "audio": "motor nuestro por defecto (WAV PCM nativo exacto; resto excepción FFmpeg estéreo 48 kHz en streaming); LUFS/pico/DC con StreamingMeter BS.1770; RMS por saltos de 20 ms para pausas/onsets/actividad (criterio voice-detect)",
-                "candidatos": "rejilla 0,5 s + cortes detectados; confianza 0,5 rejilla, 0,6+0,4·salto en corte; diálogo protegido = interior de actividad modulada",
+                "candidatos": "rejilla 0,5 s + beats/frases medidos + cortes detectados (fusión <0,1 s: corte>frase>beat>rejilla, candidato en la muestra exacta ganadora); confianza 0,5 rejilla, 0,65 beat, 0,8 frase, 0,6+0,4·salto en corte; distancia_beat al beat medido (sin tempo: al onset; sin onsets: neutra declarada); diálogo protegido = interior de actividad modulada",
                 "resolucion_corte_muestras": muestras_por_frame(),
                 "tope_segundos": MAX_SEGUNDOS,
             },
@@ -893,10 +1166,22 @@ pub fn medir(video: &Path, tipo: &str, salida: &Path) -> Result<Value> {
     } else {
         None
     };
+    // La duración declarada es la muestreada de vídeo, no la del
+    // contenedor: el priming/padding AAC infla la del contenedor
+    // (6,037 s medidos en un sintético de 6,000 s) y los planos
+    // saldrían con una cola que ningún fotograma respalda.
+    let fotogramas = frames_rgb.len() / (ANCHO * ALTO * 3) as usize;
+    let muestreada = fotogramas as u64 * muestras_por_frame();
+    let del_contenedor = (sonda.duracion_s * 48_000.).round() as u64;
+    let duracion_muestras = if muestreada > 0 {
+        del_contenedor.min(muestreada)
+    } else {
+        del_contenedor
+    };
     let senal = SenalMedida {
         frames_rgb,
         audio,
-        duracion_muestras: (sonda.duracion_s * 48_000.).round() as u64,
+        duracion_muestras,
     };
     let construido = if tipo == "referencia" {
         construir_referencia(&senal)
@@ -907,6 +1192,11 @@ pub fn medir(video: &Path, tipo: &str, salida: &Path) -> Result<Value> {
         Ok(v) => v,
         Err(motivos) => return Ok(abstencion(motivos)),
     };
+    if del_contenedor > duracion_muestras {
+        abstenciones.push(format!(
+            "el contenedor declara {del_contenedor} muestras y el vídeo muestreado a {FPS_MUESTREO} fps cubre {duracion_muestras}; se declara la duración muestreada (el exceso suele ser priming/padding de audio, no planos)"
+        ));
+    }
     if sonda.transferencia == "unknown" || sonda.transferencia == "unspecified" {
         abstenciones.push(
             "color sin metadatos de transferencia: paleta medida asumiendo sRGB/BT.709 en la conversión de FFmpeg a rgb24"
@@ -1052,6 +1342,171 @@ mod tests {
         assert!(abstenciones.iter().any(|a| a.contains("frases vacías")));
     }
 
+    /// Click track con verdad conocida: golpes cada 0,5 s (120 BPM)
+    /// desde 0,5 s, acento cada 4 golpes (frase de 2 s), 12 s.
+    fn senal_clicks() -> SenalMedida {
+        let saltos = 12 * 50;
+        let mut rms_saltos = vec![0.002f32; saltos];
+        for golpe in 1..24usize {
+            let salto = golpe * 25;
+            rms_saltos[salto] = if golpe % 4 == 1 { 0.45 } else { 0.3 };
+            rms_saltos[salto + 1] = 0.08;
+        }
+        SenalMedida {
+            frames_rgb: frames_planos(&[([120, 120, 120], 60)]),
+            audio: Some(AudioMedido {
+                muestras: 12 * 48_000,
+                rms_saltos,
+                integrado_lufs: Some(-18.),
+                pico_dbfs: Some(-6.),
+                dc: [0., 0.],
+            }),
+            duracion_muestras: 12 * 48_000,
+        }
+    }
+
+    #[test]
+    fn beats_y_frases_medidos_con_verdad_conocida() {
+        let senal = senal_clicks();
+        let ritmo = ritmo_medido(senal.audio.as_ref().unwrap())
+            .expect("click track de 120 BPM tiene tempo medible");
+        assert!((ritmo.bpm - 120.).abs() <= 2., "bpm {}", ritmo.bpm);
+        assert!(ritmo.confianza >= 0.18, "confianza {}", ritmo.confianza);
+        // Cada beat medido cae a ≤1 salto (20 ms) de un golpe real.
+        assert!(ritmo.beats.len() >= 20, "beats {:?}", ritmo.beats);
+        for beat in &ritmo.beats {
+            let resto = beat % 24_000;
+            let error_ms = resto.min(24_000 - resto) as f64 / 48.;
+            assert!(error_ms <= 20., "beat {beat} a {error_ms:.1} ms del golpe");
+        }
+        // Frases cada 2 s desde el acento (0,5 s, 2,5 s, …).
+        assert!(ritmo.frases.len() >= 4, "frases {:?}", ritmo.frases);
+        for frase in &ritmo.frases {
+            let resto = (frase + 72_000) % 96_000;
+            let error_ms = resto.min(96_000 - resto) as f64 / 48.;
+            assert!(
+                error_ms <= 20.,
+                "frase {frase} a {error_ms:.1} ms del acento"
+            );
+        }
+        // Candidatos sobre el beat exacto y de frase con confianza.
+        let (doc, _abstenciones) = construir_material(&senal).unwrap();
+        assert_eq!(
+            doc["ritmo_medido"]["beats"].as_array().unwrap().len(),
+            ritmo.beats.len()
+        );
+        let candidatos = doc["candidatos"].as_array().unwrap();
+        let en_frase = candidatos
+            .iter()
+            .find(|c| c["muestra"] == ritmo.frases[1])
+            .expect("candidato en inicio de frase");
+        assert_eq!(en_frase["distancia_beat"], 0, "{en_frase}");
+        assert_eq!(en_frase["confianza"], 0.8, "{en_frase}");
+        assert!(
+            candidatos
+                .iter()
+                .filter(|c| c["distancia_beat"] == 0)
+                .count()
+                >= 20,
+            "candidatos alineados al beat"
+        );
+    }
+
+    #[test]
+    fn seccion_por_cambio_de_energia_entre_frases() {
+        // Click 120 BPM con acento cada 4; energía baja los
+        // primeros 6 s y alta después: la sección cae en la frase
+        // de 6,5 s (acento), no en cualquier beat.
+        let saltos = 12 * 50;
+        let mut rms_saltos = vec![0.002f32; saltos];
+        for golpe in 1..24usize {
+            let salto = golpe * 25;
+            let base = if golpe < 13 { 0.12 } else { 0.42 };
+            rms_saltos[salto] = if golpe % 4 == 1 { base * 1.4 } else { base };
+            rms_saltos[salto + 1] = base * 0.27;
+        }
+        let audio = AudioMedido {
+            muestras: 12 * 48_000,
+            rms_saltos,
+            integrado_lufs: Some(-18.),
+            pico_dbfs: Some(-6.),
+            dc: [0., 0.],
+        };
+        let ritmo = ritmo_medido(&audio).expect("tempo medible");
+        assert_eq!(ritmo.secciones.len(), 1, "secciones {:?}", ritmo.secciones);
+        let error_ms = ritmo.secciones[0].abs_diff(13 * 24_000) as f64 / 48.;
+        assert!(error_ms <= 40., "sección a {error_ms:.1} ms de 6,5 s");
+        // Sin cambio de régimen no se inventan secciones.
+        let plano = ritmo_medido(senal_clicks().audio.as_ref().unwrap()).unwrap();
+        assert!(plano.secciones.is_empty(), "{:?}", plano.secciones);
+    }
+
+    #[test]
+    fn cortes_propuestos_alineados_al_beat_en_ms() {
+        // Referencia de planos de 2 s (la frase) sobre el click
+        // track: los cortes que propone la Geodésica caen sobre
+        // beats medidos, error en ms acotado por el salto de 20 ms.
+        let (material, _) = construir_material(&senal_clicks()).unwrap();
+        let referencia = json!({
+            "ritmo": {
+                "duraciones_plano": [96_000, 96_000, 96_000],
+                "pausas": [],
+                "energia": [0.5, 0.5, 0.5],
+            },
+            "paleta": { "mediana_lineal": [0.2, 0.2, 0.2] },
+            "duracion": 12 * 48_000,
+        });
+        let op = crate::primitivas::op_corrientes(&referencia, &material, "horizontal")
+            .expect("propuesta de corrientes sobre material con beats");
+        let crate::commands::Edit::SetPrimitive { registro } = op else {
+            panic!("op de corrientes")
+        };
+        let cortes = registro.payload["geodesica"]["datos"]["cortes"]
+            .as_array()
+            .expect("cortes propuestos")
+            .clone();
+        assert!(!cortes.is_empty(), "sin cortes: {}", registro.payload);
+        let beats: Vec<u64> = material["ritmo_medido"]["beats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b.as_u64().unwrap())
+            .collect();
+        for corte in &cortes {
+            let corte = corte["muestra"].as_u64().unwrap();
+            let error_ms = beats.iter().map(|b| b.abs_diff(corte)).min().unwrap() as f64 / 48.;
+            assert!(
+                error_ms <= 40.,
+                "corte {corte} a {error_ms:.1} ms del beat más cercano"
+            );
+        }
+    }
+
+    #[test]
+    fn tono_continuo_sin_tempo_no_inventa_beats() {
+        let mut senal = senal_clicks();
+        senal.audio = Some(AudioMedido {
+            rms_saltos: vec![0.2; 600],
+            ..senal.audio.take().unwrap()
+        });
+        assert!(ritmo_medido(senal.audio.as_ref().unwrap()).is_none());
+        let (doc, abstenciones) = construir_material(&senal).unwrap();
+        assert!(doc["ritmo_medido"].is_null(), "{doc}");
+        assert!(
+            abstenciones
+                .iter()
+                .any(|a| a.contains("sin tempo ni onsets")),
+            "{abstenciones:?}"
+        );
+        assert!(
+            doc["candidatos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["distancia_beat"] == 48_000)
+        );
+    }
+
     #[test]
     fn json_producido_alimenta_primitivas_corrientes() {
         // Material con tono continuo quieto: sin protección, camino viable.
@@ -1108,6 +1563,43 @@ mod tests {
         assert!(construir_referencia(&vacia).is_err());
     }
 
+    #[test]
+    fn sonda_nativa_respeta_la_pista_de_audio_medida() {
+        // Regresión: HEVC+AAC en la tabla medida sondea nativo con
+        // tiene_audio=true; la sonda lo descartaba y corrientes-medir
+        // se abstenía diciendo «no tiene pista de audio».
+        let probe = douno_media_io::motor::ProbeNativo {
+            formato: "mp4",
+            duracion_muestras: 4 * 48_000,
+            tiene_audio: true,
+            tiene_video: true,
+            ancho: Some(320),
+            alto: Some(180),
+            fps_num: None,
+            fps_den: None,
+            cuadros: Some(120),
+            canales: None,
+            solo_cabecera: false,
+            reconocimiento: None,
+        };
+        let sonda = sonda_desde_probe(&probe).expect("probe completo con vídeo");
+        assert!(sonda.tiene_audio, "la pista AAC medida no se niega");
+        assert_eq!(sonda.duracion_s, 4.);
+        assert_eq!((sonda.ancho, sonda.alto), (320, 180));
+        // Y4M sin audio sigue sin audio: no se inventa pista.
+        let mut sin_audio = probe.clone();
+        sin_audio.tiene_audio = false;
+        assert!(!sonda_desde_probe(&sin_audio).unwrap().tiene_audio);
+        // Solo cabecera: no afirma pistas, manda ffprobe.
+        let mut cabecera = probe.clone();
+        cabecera.solo_cabecera = true;
+        assert!(sonda_desde_probe(&cabecera).is_none());
+        // Sin vídeo no hay planos ni paleta que medir por esta ruta.
+        let mut solo_audio = probe;
+        solo_audio.tiene_video = false;
+        assert!(sonda_desde_probe(&solo_audio).is_none());
+    }
+
     /// E2E con FFmpeg real: planos de colores/duraciones conocidos y
     /// ráfagas de audio; el JSON alimenta primitivas-corrientes y la
     /// salida nunca se sobrescribe. Ignorada por defecto (exige ffmpeg
@@ -1158,6 +1650,49 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&salida_mat).unwrap()).unwrap();
         crate::primitivas::op_corrientes(&referencia, &material, "horizontal")
             .expect("el JSON medido de un vídeo real alimenta las corrientes");
+        // Regresión HEVC+AAC: el probe nativo ve la pista AAC y
+        // corrientes-medir ya no se abstiene negándola; mide de
+        // verdad (LUFS presente, candidatos, tiene_audio=true).
+        let hevc = dir.join("hevc-aac.mp4");
+        let estado = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y"])
+            .args(["-f", "lavfi", "-i", "color=c=0xC84028:s=320x180:r=30:d=2"])
+            .args(["-f", "lavfi", "-i", "color=c=0x2840C8:s=320x180:r=30:d=2"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=4",
+            ])
+            .args([
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0[v];[2:a]volume=0.3,aformat=channel_layouts=stereo[a]",
+                "-map",
+                "[v]",
+                "-map",
+                "[a]",
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-x265-params",
+                "log-level=none",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&hevc)
+            .status()
+            .unwrap();
+        assert!(estado.success());
+        let salida_hevc = dir.join("material-hevc.json");
+        let mat_hevc = medir(&hevc, "material", &salida_hevc).unwrap();
+        assert_eq!(mat_hevc["estado"], "medido", "{mat_hevc}");
+        assert_eq!(
+            mat_hevc["evidencia"]["mediciones"]["tiene_audio"], true,
+            "{mat_hevc}"
+        );
+        assert!(mat_hevc["medicion"]["integrado_lufs"].as_f64().is_some());
+        assert!(!mat_hevc["candidatos"].as_array().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
