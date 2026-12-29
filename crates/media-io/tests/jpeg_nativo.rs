@@ -189,16 +189,25 @@ SLzMA14B4s8TTCR+tefXfiGV5D1qxp+oyTMMk12mjQ+djJrp10pdo5Ff/9k=
 
 
 fn temp(nombre: &str, bytes: &[u8]) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "jpeg-nativo-{}-{}-{nombre}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::write(&p, bytes).unwrap();
-    p
+    use std::io::{ErrorKind, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // Dos hilos pueden observar el mismo instante en Windows. Reservar
+    // en exclusiva protege también contra residuos de un PID reutilizado.
+    static SIGUIENTE: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let id = SIGUIENTE.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "jpeg-nativo-{}-{id}-{nombre}", std::process::id()
+        ));
+        match std::fs::File::create_new(&p) {
+            Ok(mut archivo) => {
+                archivo.write_all(bytes).unwrap();
+                return p;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("No se pudo reservar {p:?}: {e}"),
+        }
+    }
 }
 
 #[test]
