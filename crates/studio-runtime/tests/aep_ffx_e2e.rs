@@ -657,8 +657,8 @@ fn e2e_rifx_rechazos_nombrados() {
     assert!(aep::leer_aep(b"no es rifx").is_err());
     assert!(aep::leer_ffx(&aep_sintetico()).is_err());
     assert!(aep::leer_aep(&ffx_sintetico()).is_err());
-    // .aep/.ffx ya no son abstención de formato; .blend sí.
+    // .aep/.ffx/.blend ya no son abstención de formato: entran con inventario.
     assert!(interop::abstencion_formato("proyecto.aep").is_none());
     assert!(interop::abstencion_formato("preset.ffx").is_none());
-    assert!(interop::abstencion_formato("escena.blend").is_some());
+    assert!(interop::abstencion_formato("escena.blend").is_none());
 }
