@@ -94,7 +94,7 @@ fn video_record_nativo(path:&Path,allow:bool)->Option<Result<(u64,bool,bool)>>{
  if !(1..=MAX_FRAMES).contains(&frames)||lector.cuadros==0{return None}
  let assumed=info.color_autoridad.fuente.starts_with("inferido")||info.color_autoridad.primarias.is_none()||info.color_autoridad.transferencia.is_none();
  if assumed&&!allow{return Some(Err(err(format!("{COLOR_CHOICE}. Confirma Rec.709 solo si conoces el origen SDR."))))}
- if let Err(e)=douno_media_io::camara::probar_muestra(path){return Some(Err(err(format!("Muestra del material no decodificable con el motor propio: {e}"))))}
+ if douno_media_io::camara::probar_muestra(path).is_err(){return None}
  Some(Ok((frames,info.tiene_audio,assumed)))
 }
 /// ¿Este vídeo se importa entero con el motor propio? Lo usa la
