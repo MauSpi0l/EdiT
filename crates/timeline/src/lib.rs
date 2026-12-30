@@ -1,3 +1,5 @@
+pub mod edl;
+
 use douno_core::*;
 use std::collections::BTreeSet;
 

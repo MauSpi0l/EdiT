@@ -41,3 +41,7 @@ pub mod ir_unificado;
 
 /// Orquestación adaptativa hardware/RAM/Pareto sin degradar calidad final.
 pub mod adaptativo;
+
+/// Telemetría física: memoria libre real, Apple/Metal, kernels SIMD
+/// medidos, cola transversal y Pareto con RAPL o NOT_MEASURED.
+pub mod fisico;

@@ -1,5 +1,7 @@
 //! Time-addressed procedural graphics in linear light. Output geometry uses canvas-height units.
 pub mod geometry;
+pub mod expresiones;
+pub mod profundidad_campo;
 pub mod director;
 pub mod mapa;
 pub mod html;

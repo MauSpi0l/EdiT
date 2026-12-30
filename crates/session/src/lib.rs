@@ -1,17 +1,26 @@
 //! Immutable revisions. One writer per directory; failed edits never publish a revision.
+//!
+//! Dos superficies de UX/extensibilidad sobre el mismo journal:
+//! [`busqueda`] (búsqueda universal de operaciones con ranking
+//! determinista y abstenciones nombradas) e [`integridad`]
+//! (verificación sin lock y recuperación del prefijo válido sin
+//! tocar el origen). Luma y DOUNO comparten este motor; la
+//! superficie solo pinta lo que aquí se decide.
+pub mod busqueda;
+pub mod integridad;
 use douno_core::{Command, Project, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs::{self, OpenOptions}, io::Write, path::{Path, PathBuf}};
-const FORMAT: u32 = 1;
-const MAX_EVENT: u64 = 64 * 1024 * 1024;
+pub(crate) const FORMAT: u32 = 1;
+pub(crate) const MAX_EVENT: u64 = 64 * 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag="kind", rename_all="snake_case")]
-enum Action { Base { project: Project }, Edit { commands: Vec<Command> }, Undo, Redo, Snapshot { project: Project, batches: Vec<Vec<Command>>, cursor: usize } }
+pub(crate) enum Action { Base { project: Project }, Edit { commands: Vec<Command> }, Undo, Redo, Snapshot { project: Project, batches: Vec<Vec<Command>>, cursor: usize } }
 #[derive(Debug, Serialize, Deserialize)]
-struct Record { format: u32, seq: u64, parent: String, action: Action }
-fn digest(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
-fn name(seq: u64) -> String { format!("{seq:020}.json") }
+pub(crate) struct Record { pub(crate) format: u32, pub(crate) seq: u64, pub(crate) parent: String, pub(crate) action: Action }
+pub(crate) fn digest(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
+pub(crate) fn name(seq: u64) -> String { format!("{seq:020}.json") }
 struct Lock(PathBuf);
 impl Lock {
     fn acquire(root: &Path) -> Result<Self> {
@@ -40,15 +49,15 @@ fn publish(root: &Path, record: &Record) -> Result<String> {
     #[cfg(unix)] { std::fs::File::open(root)?.sync_all()?; }
     Ok(digest(&bytes))
 }
-struct State { base: Project, batches: Vec<Vec<Command>>, cursor: usize, project: Project }
+pub(crate) struct State { pub(crate) base: Project, pub(crate) batches: Vec<Vec<Command>>, pub(crate) cursor: usize, pub(crate) project: Project }
 impl State {
-    fn new(base: Project) -> Result<Self> { douno_timeline::validate(&base)?; Ok(Self { project:base.clone(),base,batches:vec![],cursor:0 }) }
+    pub(crate) fn new(base: Project) -> Result<Self> { douno_timeline::validate(&base)?; Ok(Self { project:base.clone(),base,batches:vec![],cursor:0 }) }
     fn rebuild(&self, cursor: usize) -> Result<Project> {
         let mut p=self.base.clone();
         for batch in &self.batches[..cursor] { douno_timeline::apply_batch(&mut p,batch)?; }
         Ok(p)
     }
-    fn apply(&mut self, action: Action) -> Result<()> {
+    pub(crate) fn apply(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Base{..} => return Err("unexpected base revision".into()),
             Action::Edit{commands} => {
@@ -72,7 +81,7 @@ impl State {
     }
 }
 pub struct Session { root: PathBuf, _lock: Lock, seq: u64, head: String, state: State, poisoned: bool, snapshots: usize }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Status { pub revision: u64, pub cursor: usize, pub undo: usize, pub redo: usize, pub head: String, pub snapshots: usize }
 impl Session {
     pub fn create(root: &Path, project: Project) -> Result<Self> {
@@ -84,24 +93,16 @@ impl Session {
     }
     pub fn open(root: &Path) -> Result<Self> {
         let lock=Lock::acquire(root)?;
-        let mut revisions=Vec::new();
-        for item in fs::read_dir(root)? {
-            let item=item?; let n=item.file_name(); let n=n.to_string_lossy();
-            if n.len()==25 && n.ends_with(".json") && n.as_bytes()[..20].iter().all(|b|b.is_ascii_digit()) { revisions.push(n[..20].parse::<u64>()?); }
-        }
-        revisions.sort_unstable();
-        let mut head=String::new(); let mut state:Option<State>=None; let mut snapshots=0usize;
-        for (i,seq) in revisions.iter().copied().enumerate() {
-            if seq!=i as u64 {return Err("missing revision in session".into());}
-            let path=root.join(name(seq));
-            if fs::metadata(&path)?.len()>MAX_EVENT {return Err("oversized revision".into());}
-            let bytes=fs::read(path)?; let r:Record=serde_json::from_slice(&bytes)?;
-            if r.format!=FORMAT || r.seq!=seq || r.parent!=head {return Err("revision chain mismatch".into());}
-            head=digest(&bytes); if matches!(r.action,Action::Snapshot{..}){snapshots+=1;}
-            if let Some(s)=state.as_mut(){s.apply(r.action)?;}else if let Action::Base{project}=r.action{state=Some(State::new(project)?);}else{return Err("missing base revision".into());}
-        }
-        let seq=*revisions.last().ok_or("empty session")?;
-        Ok(Self{root:root.into(),_lock:lock,seq,head,state:state.ok_or("missing state")?,poisoned:false,snapshots})
+        // Mismo escaneo que verificar/recuperar: una sola
+        // implementación de la cadena, sin duplicar criterios.
+        // Abrir sigue siendo todo-o-nada (nada se sustituye en
+        // silencio); el diagnóstico y el rescate viven en
+        // integridad::{verificar, recuperar}.
+        let escaneo=integridad::escanear(root)?;
+        if escaneo.en_disco==0 {return Err("empty session".into());}
+        if let Some(fallo)=escaneo.fallo {return Err(fallo.mensaje.into());}
+        let seq=escaneo.validas-1;
+        Ok(Self{root:root.into(),_lock:lock,seq,head:escaneo.head,state:escaneo.state.ok_or("missing state")?,poisoned:false,snapshots:escaneo.snapshots})
     }
     fn commit(&mut self, action: Action) -> Result<()> {
         if self.poisoned{return Err("session write failed; close and reopen before continuing".into());}

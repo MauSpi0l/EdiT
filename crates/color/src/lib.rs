@@ -48,3 +48,11 @@ pub mod ciencia;
 /// Validación evolutiva ACES/OCIO: ΔE2000 por etapa, presupuesto con
 /// abstención nombrada y equivalencia preview/export medida.
 pub mod validacion_evolucion;
+
+/// Scopes profesionales medidos (waveform/parade/vectorscope/histograma
+/// sobre señal f32 con rango IRE, objetivos de barras y estadísticas).
+pub mod scopes_pro;
+
+/// Reducción de ruido temporal adaptativa + bilateral espacial en luz
+/// lineal, con medición PSNR/σ (Immerkäer).
+pub mod reduccion_ruido;
