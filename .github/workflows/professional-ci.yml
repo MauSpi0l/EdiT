@@ -188,6 +188,7 @@ jobs:
             LICENSE-MIT
             LICENSE-APACHE
             THIRD_PARTY.md
+            third_party/**
             docs/INSTALL-WINDOWS.md
             scripts/Install-Studio.ps1
             scripts/Launch-Studio.ps1
