@@ -251,6 +251,7 @@ impl DominioExperto {
                 "stabilization",
                 "freeze_reverse",
                 "transition",
+                "morphing",
             ],
             Self::Motion => &[
                 "title_keyframes",
@@ -262,10 +263,11 @@ impl DominioExperto {
                 "plantilla_escena",
                 "motion_mapa",
                 "motion_anuncio",
+                "composicion_html",
             ],
             Self::Color => &["color_profesional", "cuentagotas"],
             Self::Audio => &["audio_cleanup", "subtitle_track"],
-            Self::TresD => &["scene3d"],
+            Self::TresD => &["scene3d", "video_3d", "forma_rapida"],
         }
     }
 
@@ -284,7 +286,7 @@ impl DominioExperto {
 
 /// Clases del journal que no viven en los paneles expertos, con el
 /// motivo en lenguaje de editor. Nada queda sin sitio en silencio.
-pub const CLASES_FUERA_DE_PANELES: [(&str, &str); 4] = [
+pub const CLASES_FUERA_DE_PANELES: [(&str, &str); 5] = [
     ("corrientes", "Vive en Luma: el montaje completo en un clic"),
     (
         "style_reference",
@@ -293,6 +295,10 @@ pub const CLASES_FUERA_DE_PANELES: [(&str, &str); 4] = [
     (
         "motor",
         "No es una herramienta de edición: cómo se procesa el material se declara en el inspector",
+    ),
+    (
+        "raw_frontera",
+        "Vive en Importar: material RAW de cámara y cine con inventario",
     ),
     (
         "entrega_nativa",
@@ -1519,10 +1525,19 @@ impl TimelineDouno {
             if clip.inicio >= fin {
                 clip.inicio -= ancho;
             } else if clip.inicio < fin && clip.fin() > inicio {
-                return Err(err(format!(
-                    "El rango cruzaría «{}»: córtalo en los bordes antes de eliminarlo",
-                    clip.nombre
-                )));
+                if pistas_video.contains(&clip.pista) {
+                    return Err(err(format!(
+                        "El rango cruzaría «{}»: córtalo en los bordes antes de eliminarlo",
+                        clip.nombre
+                    )));
+                }
+                // Pistas no vídeo (música, títulos): el rango se
+                // recorta de su duración, sin perder el clip.
+                let solape = clip.fin().min(fin) - clip.inicio.max(inicio);
+                clip.duracion -= solape;
+                if clip.inicio > inicio {
+                    clip.inicio = inicio;
+                }
             }
         }
         previa.validar()?;
