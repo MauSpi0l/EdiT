@@ -16,6 +16,7 @@ pub fn transition_help(k:dissolve::Kind)->&'static str {
         Ink|Metaballs|Melt|Fog|Frost|Rain|Paper|Burn|Dust=>"Revela la siguiente toma con un patrón procedural. Ajusta diseño e intensidad.",
         Shatter|Drop|Hex|Strips=>"Divide la imagen en piezas y revela la toma siguiente.",
         Hole|Eclipse|Planet|Bokeh|Pane|Shock|Drum|Droste=>"Transformación óptica estilizada. Revisa el resultado sobre tus clips.",
+        Morphing=>"Transforma la forma saliente en la entrante con malla y zonas de cambio.",
         Slit|Echo|Ramp|Flow=>"Utiliza información temporal o análisis de movimiento. Requiere previsualización con medios reales.",
     }
 }
