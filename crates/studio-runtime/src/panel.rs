@@ -2160,13 +2160,13 @@ pub fn catalogo() -> Value {
         // con nombre visible, sin desplegables ni texto infinito.
         // Cada modelado abre su superficie; el detalle vive ahí.
         "modelados": [
-            {"nombre": "Escenas", "piezas": ["Plantilla de escena", "Compartir plantillas", "Estilo por referencia", "Corrientes", "Importar flujo autorizado", "RAW de cámara y cine"]},
+            {"nombre": "Escenas", "piezas": ["Plantilla de escena", "Compartir plantillas", "Estilo por referencia", "Corrientes", "RAW de cámara y cine"]},
             {"nombre": "Color", "piezas": ["Color profesional", "Cuentagotas de escena", "Capas de ajuste", "Igualar cámaras"]},
             {"nombre": "Efectos", "piezas": ["Recorte por color", "Máscaras", "Seguimiento", "Transiciones", "Pila de efectos"]},
             {"nombre": "Movimiento", "piezas": ["Estilo animado", "Plantilla motion", "Expresiones y enlaces", "Escena 3D", "Composición por fotograma"]},
             {"nombre": "Anuncios", "piezas": ["Anuncio de mapa", "Anuncio de producto"]},
             {"nombre": "Sonido", "piezas": ["Limpieza de diálogo", "Volumen de la mezcla", "Subtítulos", "Transcribir voz a texto", "Alinear texto a la voz"]},
-            {"nombre": "Entrega", "piezas": ["Entregar todo", "Presets con control de calidad", "Medición"]},
+            {"nombre": "Entrega", "piezas": ["Entregar todo", "Presets con control de calidad", "Medición", "Importar flujo autorizado"]},
         ],
         "easing": EASINGS,
         "blend_motion": motion::Blend::TODOS.iter().map(|b| b.nombre()).collect::<Vec<_>>(),
