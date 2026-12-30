@@ -19,6 +19,8 @@ impl Estado {
 #[derive(Clone, Debug)]
 pub struct PlanVendor {
     pub vendor: &'static str,
+    /// API gráfica a certificar en ese vendor (Vulkan/DX12/Metal).
+    pub api: &'static str,
     pub estado: Estado,
     pub motivo: String,
     pub requisitos: Vec<&'static str>,
@@ -32,7 +34,7 @@ pub fn hay_gpu() -> bool {
         || std::env::var_os("CUDA_VISIBLE_DEVICES").is_some_and(|v| !v.is_empty())
 }
 
-fn plan(vendor: &'static str, requisitos: Vec<&'static str>) -> PlanVendor {
+fn plan(vendor: &'static str, api: &'static str, requisitos: Vec<&'static str>) -> PlanVendor {
     let estado = if hay_gpu() {
         // Aunque hubiera /dev/dri, este paquete no ejecuta kernels: sigue
         // NOT_MEASURED hasta correr la batería en la máquina física.
@@ -42,11 +44,19 @@ fn plan(vendor: &'static str, requisitos: Vec<&'static str>) -> PlanVendor {
     };
     PlanVendor {
         vendor,
+        api,
         estado,
-        motivo: "NOT_MEASURED: sin hardware GPU en este entorno (/dev/dri ausente, \
-                 sin CUDA_VISIBLE_DEVICES); la certificación exige máquina física \
-                 con el adaptador, no CI ni emulación CPU"
-            .into(),
+        motivo: format!(
+            "NOT_MEASURED: sin batería GPU ejecutada en este entorno \
+             (/dev/dri {}, CUDA_VISIBLE_DEVICES {}); la certificación exige \
+             máquina física con el adaptador {api}, no CI ni emulación CPU",
+            if hay_gpu() { "presente" } else { "ausente" },
+            if std::env::var_os("CUDA_VISIBLE_DEVICES").is_some_and(|v| !v.is_empty()) {
+                "presente"
+            } else {
+                "ausente"
+            }
+        ),
         requisitos,
         pasos: vec![
             "Identificar adaptador, driver y API (wgpu/Vulkan/DX12) y registrarlos en el parte",
@@ -71,6 +81,7 @@ pub fn planes_gpu() -> Vec<PlanVendor> {
     vec![
         plan(
             "NVIDIA",
+            "Vulkan/DX12",
             vec![
                 "GPU NVIDIA física (serie RTX o equivalente) con driver WHQL registrado",
                 "Windows 11 y Linux con Vulkan; anotar versión de driver y de wgpu",
@@ -78,6 +89,7 @@ pub fn planes_gpu() -> Vec<PlanVendor> {
         ),
         plan(
             "AMD",
+            "Vulkan/DX12",
             vec![
                 "GPU AMD física (serie RX o APU RDNA) con driver Adrenalin registrado",
                 "Windows 11 y Linux (Mesa/RADV) con Vulkan; anotar versiones",
@@ -85,9 +97,18 @@ pub fn planes_gpu() -> Vec<PlanVendor> {
         ),
         plan(
             "Intel",
+            "Vulkan/DX12",
             vec![
                 "GPU Intel física (Arc o iGPU Iris Xe) con driver registrado",
                 "Windows 11 y Linux (Mesa/ANV) con Vulkan; anotar versiones",
+            ],
+        ),
+        plan(
+            "Apple",
+            "Metal",
+            vec![
+                "Mac físico Apple Silicon (M-series) con macOS y versión de Metal registrados",
+                "Memoria unificada: presupuesto desde vm_stat/sysctl, no VRAM separada",
             ],
         ),
     ]

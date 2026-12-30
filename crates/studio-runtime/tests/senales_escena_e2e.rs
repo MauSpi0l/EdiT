@@ -149,7 +149,7 @@ fn plantilla_compartida_personalizada_y_journalada() {
 fn menu_sencillo_por_modelados() {
     let catalogo = panel::catalogo();
     let modelados = catalogo["modelados"].as_array().unwrap();
-    assert_eq!(modelados.len(), 7);
+    assert_eq!(modelados.len(), 8);
     assert!(modelados
         .iter()
         .any(|m| m["nombre"] == "Anuncios"

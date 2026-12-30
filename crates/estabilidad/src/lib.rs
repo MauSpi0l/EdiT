@@ -159,6 +159,7 @@ pub fn informe_completo() -> serde_json::Value {
     let plan_json = |vendor: &str| {
         let plan = planes.iter().find(|p| p.vendor == vendor).unwrap();
         serde_json::json!({
+            "api": plan.api,
             "estado": plan.estado.nombre(),
             "motivo": plan.motivo,
             "requisitos": plan.requisitos,
@@ -227,7 +228,8 @@ pub fn informe_completo() -> serde_json::Value {
             "hay_gpu": certificacion::hay_gpu(),
             "nvidia": plan_json("NVIDIA"),
             "amd": plan_json("AMD"),
-            "intel": plan_json("Intel")
+            "intel": plan_json("Intel"),
+            "apple": plan_json("Apple")
         }
     })
 }

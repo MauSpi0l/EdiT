@@ -612,9 +612,10 @@ fn resistencia_8h_latencias_y_fugas() {
 #[test]
 fn certificacion_gpu_not_measured_sin_hardware() {
     let planes = certificacion::planes_gpu();
-    assert_eq!(planes.len(), 3);
+    assert_eq!(planes.len(), 4);
     let vendors: Vec<&str> = planes.iter().map(|p| p.vendor).collect();
-    assert_eq!(vendors, vec!["NVIDIA", "AMD", "Intel"]);
+    assert_eq!(vendors, vec!["NVIDIA", "AMD", "Intel", "Apple"]);
+    assert_eq!(planes[3].api, "Metal");
     if !certificacion::hay_gpu() {
         for plan in &planes {
             assert_eq!(plan.estado, Estado::NotMeasured, "{}", plan.vendor);

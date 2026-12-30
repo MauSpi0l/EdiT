@@ -2077,14 +2077,50 @@ fn contar_claves(p: &PropiedadAe) -> usize {
     total
 }
 
+/// Clasifica una expresión AE contra el motor propio de
+/// expresiones (`motion::expresiones`): la abstención deja de ser
+/// genérica y nombra el motivo concreto por propiedad. Nunca se
+/// ejecuta a ciegas: la semántica AE (`value`, `time` en segundos,
+/// vectores, `thisComp`) no es equivalente a la del panel (cuadro
+/// local, escalar), y ejecutarla «parecida» movería la animación
+/// sin decirlo. El valor guardado se conserva siempre.
+pub(crate) fn clasificar_expresion_ae(expr: &str, habilitada: bool) -> String {
+    if !habilitada {
+        return "desactivada en el origen; se conserva sin ejecutar".into();
+    }
+    match motion::expresiones::Expresion::analizar(expr.trim()) {
+        Ok(analizada) if analizada.referencias().is_empty() => {
+            "dentro del subconjunto aritmético propio, pero la semántica AE \
+             (value/time en segundos) no equivale a la del panel (cuadro local): \
+             no se ejecuta a ciegas; el valor guardado se conserva y puede \
+             recrearse como expresión del panel"
+                .into()
+        }
+        Ok(analizada) => format!(
+            "depende de propiedades sin enlace equivalente ({}) y la semántica AE \
+             no equivale a la del panel: no se ejecuta; el valor guardado se conserva",
+            analizada
+                .referencias()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Err(e) => format!(
+            "fuera del subconjunto propio ({e}): no se ejecuta; el valor guardado se conserva"
+        ),
+    }
+}
+
 fn recoger_expresiones(p: &PropiedadAe, ruta: &str, salida: &mut Vec<String>) {
     if let Some(f) = p.flujo()
         && let Some(expr) = &f.expresion
     {
         let primera = expr.lines().next().unwrap_or("").trim();
         salida.push(format!(
-            "expresión en {ruta} «{}»: «{primera}» no se ejecuta (sin motor de expresiones AE); el valor guardado se conserva",
-            f.match_name
+            "expresión en {ruta} «{}»: «{primera}» {}",
+            f.match_name,
+            clasificar_expresion_ae(expr, f.expresion_habilitada)
         ));
     }
     for h in p.hijos() {
@@ -3075,4 +3111,25 @@ pub fn op_importar_ffx(
         }],
     )?;
     panel::op_plantilla(id, &panel::InstanciaPlantilla { start, plantilla })
+}
+
+#[cfg(test)]
+mod tests_expresiones_ae {
+    use super::clasificar_expresion_ae;
+
+    #[test]
+    fn clasificacion_nombra_el_motivo_concreto() {
+        // Subconjunto aritmético: abstención por semántica, no genérica.
+        let m = clasificar_expresion_ae("0.5 + 0.5*sin(pi*tiempo)", true);
+        assert!(m.contains("subconjunto aritmético"), "{m}");
+        // Referencias a otras propiedades: nombradas.
+        let m = clasificar_expresion_ae("titulo.x * 2", true);
+        assert!(m.contains("titulo.x"), "{m}");
+        // JS de AE fuera del subconjunto: error nombrado con posición.
+        let m = clasificar_expresion_ae("wiggle(2, 30); value", true);
+        assert!(m.contains("fuera del subconjunto"), "{m}");
+        // Desactivada en el origen: se dice.
+        let m = clasificar_expresion_ae("value", false);
+        assert!(m.contains("desactivada"), "{m}");
+    }
 }

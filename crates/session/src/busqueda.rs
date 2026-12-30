@@ -84,6 +84,10 @@ pub enum Categoria {
     Historia,
     Proyecto,
     Pistas,
+    /// Sonido y generación de audio (superficie Luma/DOUNO).
+    Sonido,
+    /// Efectos, movimiento y color del panel experto.
+    Efectos,
 }
 
 /// Coste computacional declarado de la operación, para que la

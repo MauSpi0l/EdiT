@@ -25,6 +25,9 @@ douno-corrientes = { path = "../corrientes" }
 douno-export.workspace = true
 douno-style-reference = { path = "../style-reference" }
 douno-motion-graphics = { path = "../motion-graphics" }
+douno-timeline.workspace = true
+douno-gen-audio.workspace = true
+douno-session = { path = "../session" }
 douno-performance = { path = "../performance" }
 eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts", "x11"], optional = true }
 cpal = { version = "=0.15.3", optional = true }

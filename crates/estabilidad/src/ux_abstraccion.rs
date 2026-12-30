@@ -373,6 +373,16 @@ pub fn registro_actual() -> RegistroCapacidades {
         0.65,
         "Vive en Luma: crear la forma sin modelar a mano",
     );
+    alta(
+        "grafo_creativo",
+        "Acoplar dominios (grafo creativo)",
+        TipoElemento::Asistente,
+        AlcanceEspacio::Luma,
+        Zona::Asistentes,
+        0.70,
+        0.65,
+        "Vive en Luma: acoplar frecuencia, montaje, voz, física, color y tracking en un clic (catálogo de nucleos::grafo_creativo)",
+    );
 
     // DOUNO: paneles expertos en pestañas a la derecha, en el orden
     // de Alt+1..5 de la superficie real.
@@ -425,6 +435,16 @@ pub fn registro_actual() -> RegistroCapacidades {
         0.86,
         0.54,
         "Pestaña Alt+5: escena 3D con cámara, luces y materiales",
+    );
+    alta(
+        "panel_grafo_creativo",
+        "Panel del grafo creativo",
+        TipoElemento::Panel,
+        AlcanceEspacio::Douno,
+        Zona::Paneles,
+        0.86,
+        0.63,
+        "Panel experto tras los Alt+1..5: curvas, ganancias y sensibilidad de los acoplamientos entre dominios (nucleos::grafo_creativo)",
     );
 
     // DOUNO: estructura y acciones del montaje.
@@ -1148,6 +1168,12 @@ mod tests {
         assert!(luma.contiene("corrientes"));
         assert!(douno.contiene("panel_color"));
         assert!(!douno.contiene("corrientes"));
+        // El grafo creativo vive en ambos espacios con su forma:
+        // asistente en Luma, panel experto en DOUNO, sin filtrarse.
+        assert!(luma.contiene("grafo_creativo"));
+        assert!(!luma.contiene("panel_grafo_creativo"));
+        assert!(douno.contiene("panel_grafo_creativo"));
+        assert!(!douno.contiene("grafo_creativo"));
         // Lo compartido está en ambas, en el mismo sitio.
         assert_eq!(
             luma.ubicacion("conmutador_espacio"),

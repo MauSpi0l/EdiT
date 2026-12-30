@@ -6,10 +6,10 @@ preview/tiempo, nunca calidad final silenciosa.
 
 | Área | Estado en código | Frontera honesta |
 |---|---|---|
-| Adaptativo CPU/GPU, SIMD SSE/AVX2/AVX-512/NEON, x86_64/ARM64 | `performance::adaptativo` detección runtime + presupuestos; `performance::fisico` memoria libre real con histéresis, kernels SIMD ejecutados y medidos (ruta elegida por p95 medido), cola transversal color/VFX/audio/render con aging | Metal/DX12/Vulkan físicos NOT_MEASURED (código macOS/Metal real tras cfg, sin compilar aquí: solo target Linux instalado) |
+| Adaptativo CPU/GPU, SIMD SSE/AVX2/AVX-512/NEON, x86_64/ARM64 | `performance::adaptativo` detección runtime + presupuestos | Metal/DX12/Vulkan físicos NOT_MEASURED |
 | RAM 2–32 GB, 16 GB profesional | niveles con caché/arena/tile/proxy/preview; tests | certificación en equipos reales pendiente |
 | Edición/color/VFX/Motion/web-3D/audio/UX | módulos existentes conectados por IR/DAG/RenderPlan | AAF/XML/EDL fidelidad parcial declarada; fluidos/volumétrico parcial |
-| Multiobjetivo tiempo/memoria/energía | frente Pareto bajo presupuesto, final_escala=1; `fisico::pareto_fisico` con latencias medidas p50/p95/p99 y energía RAPL si legible | RAPL NOT_MEASURED en esta VM (powercap vacío); el Pareto de `adaptativo` sigue siendo modelo determinista |
+| Multiobjetivo tiempo/memoria/energía | frente Pareto bajo presupuesto, final_escala=1 | modelo determinista, no medición energética física |
 | Certificación | suite + fuzz/property/diferencial existentes | Windows/macOS/GPU/HDR físicos NOT_MEASURED |
 
 Parche CI autodiagnóstico: preparado, NO subido por decisión de Mau.
@@ -28,4 +28,15 @@ se indica: capacidad de crate medida ≠ sentida en escritorio.
 | Audio | Limitador true-peak oversampling 4× + reverb algorítmica RT60 derivado | peor caso −3.01 dBFS→−0.0000 dBTP; RT60 medido ±5 %; 0 asignaciones callback | dispositivo físico y post-codec NOT_MEASURED; reverb no es convolución/IR real |
 | Web-3D | — (auditado: sin Gaussian Splatting/fotogrametría/SDF-ARAP/profundidad monocular en studio-runtime) | grep sin resultados reales | frente siguiente completo |
 | UX/extensibilidad | Búsqueda universal/paleta determinista explicable + verificación/recuperación de integridad de proyecto sin lock | ranking/acentos/abstenciones; recuperación prefijo válido byte-idéntica, undo exacto | superficie no pinta paleta ni diálogo aún; accesibilidad física NOT_MEASURED |
-| Telemetría/planificador | Memoria libre en tiempo real (Linux MemAvailable+cgroup medido; Windows GlobalMemoryStatusEx y macOS host_statistics64 FFI tras cfg), presión con histéresis y presupuesto dinámico, Apple Silicon/Metal tras cfg, kernels escalar/SSE/AVX2/AVX-512 bit-exactos medidos en AMD EPYC 9D25 (AVX-512 p50 0.057/p95 0.068 ms por 1M f32 release, ruta elegida por medición), cola transversal con prioridades/deadlines/backpressure/aging, Pareto físico con RAPL o NOT_MEASURED | macOS/Windows/Metal/NEON y RAPL NOT_MEASURED aquí; sin cablear a superficie Luma/DOUNO; p99 contaminado por contención de la VM |
+
+## Consolidación de superficie (paquete B, 2026-12-30)
+
+Parciales conocidos cerrados cableando lo existente, sin reconstruir
+ni duplicar motores:
+
+| Parcial | Cierre | Evidencia | Frontera que queda |
+|---|---|---|---|
+| EDL sin cablear a journal/UI | `edl_import` + CLI `edl-request`: petición revisable del journal (impacto, commit, deshacer exacto), informe de fidelidad, disolución conservada como transición, pérdidas solo con aceptación explícita | tests `edl_import::` (geometría inversa del exportador propio, wipe nombrado, reel/tasa abstienen) | dialectos Premiere/DaVinci/Avid reales NOT_MEASURED; AAF/FCPXML import siguen sin existir; >64 operaciones por transacción se abstiene nombrado |
+| Expresiones sin cablear a .aep/UI | panel ya tenía expresión/enlace; .aep ahora clasifica cada expresión contra el motor propio y nombra el motivo concreto (subconjunto/semántica/referencias/desactivada) en el inventario | test `tests_expresiones_ae` | semántica AE completa (vectores, thisComp) no ejecutada a ciegas; valor guardado conservado |
+| Paleta/búsqueda no pintada ni accionable | `paleta` unifica sesión + panel real + gen-audio/EdiT Voice + importar EDL con el ranking determinista existente; cada resultado lleva siguiente paso y abstención nombrada; CLI `paleta` | tests `paleta::` (voz/EDL desde Luma, experto revelado, ajeno nombrado) | pintado en GUI física NOT_MEASURED; la superficie consume `buscar_paleta` tal cual |
+| Gen-audio/EdiT Voice sin superficie | `superficie_gen_audio` + CLI `gen-audio`: banda sonora por escenas, Foley y narración por formantes a WAV nuevo con recibo y semilla; filas en catálogo del panel, dominio Sonido de DOUNO y paleta Luma/DOUNO | tests `superficie_gen_audio::` (determinismo bit a bit, neuronal abstiene nombrada, cotas) | voz neuronal sin pesos autorizados (abstención nombrada); entrada al journal por la vía existente de registro de material |

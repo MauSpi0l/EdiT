@@ -207,6 +207,307 @@ impl<T> ColaAcotada<T> {
     }
 }
 
+// ------------------------------------------------- presupuesto continuo
+// Cierre de la brecha «escalones estáticos»: el presupuesto responde a
+// la memoria LIBRE real en tiempo de ejecución (interpolación continua
+// entre las anclas 2..32 GB de `presupuesto`), no solo a la instalada.
+// Invariante intacto: final_escala siempre 1.0; degrada preview/proxy.
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct PresupuestoContinuo {
+    /// Memoria libre real usada; `None` = NOT_MEASURED (se asume el
+    /// suelo conservador y se declara en `fuente`).
+    pub disponible_mib: Option<u64>,
+    pub nivel_equivalente_gb: f64,
+    pub cache_mib: u64,
+    pub arena_mib: u64,
+    pub tile_px: u32,
+    pub preview_escala: f64,
+    pub proxy: bool,
+    pub hilos: usize,
+    /// critica (<1 GiB libre) / alta (<2) / media (<4) / baja / desconocida.
+    pub presion: &'static str,
+    pub final_escala: f64,
+    pub fuente: &'static str,
+}
+
+/// Anclas (GB libres equivalentes, caché MiB, preview, tile) = niveles
+/// de `presupuesto`; entre anclas se interpola, no se salta de escalón.
+const ANCLAS: [(f64, f64, f64, u32); 8] = [
+    (2.0, 128.0, 0.25, 256),
+    (4.0, 384.0, 0.375, 384),
+    (6.0, 768.0, 0.5, 512),
+    (8.0, 1536.0, 0.5, 512),
+    (12.0, 3072.0, 0.75, 768),
+    (16.0, 6144.0, 1.0, 1024),
+    (24.0, 10240.0, 1.0, 1024),
+    (32.0, 16384.0, 1.0, 2048),
+];
+
+pub fn presupuesto_desde_disponible(
+    disponible_mib: Option<u64>,
+    nucleos: usize,
+) -> PresupuestoContinuo {
+    let (mib, fuente) = match disponible_mib {
+        Some(m) => (m, "memoria_libre_real"),
+        None => (1024, "NOT_MEASURED_suelo_conservador_1gib"),
+    };
+    let gb = (mib as f64 / 1024.0).clamp(0.0, 64.0);
+    let (cache, preview, tile) = if gb <= ANCLAS[0].0 {
+        (ANCLAS[0].1, ANCLAS[0].2, ANCLAS[0].3)
+    } else if gb >= ANCLAS[7].0 {
+        (ANCLAS[7].1, ANCLAS[7].2, ANCLAS[7].3)
+    } else {
+        let i = ANCLAS.windows(2).position(|w| gb < w[1].0).unwrap_or(6);
+        let (a, b) = (ANCLAS[i], ANCLAS[i + 1]);
+        let t = (gb - a.0) / (b.0 - a.0);
+        (
+            a.1 + t * (b.1 - a.1),
+            a.2 + t * (b.2 - a.2),
+            if t < 0.5 { a.3 } else { b.3 },
+        )
+    };
+    PresupuestoContinuo {
+        disponible_mib,
+        nivel_equivalente_gb: gb,
+        // La caché jamás promete más de la mitad de lo libre real.
+        cache_mib: (cache as u64).min(mib / 2).max(32),
+        arena_mib: ((gb * 64.0) as u64).min(2048).min(mib / 8).max(16),
+        tile_px: tile,
+        preview_escala: preview,
+        proxy: gb < 7.0,
+        hilos: nucleos.max(1).min((gb.ceil() as usize).max(1)),
+        presion: match disponible_mib {
+            None => "desconocida",
+            Some(m) if m < 1024 => "critica",
+            Some(m) if m < 2048 => "alta",
+            Some(m) if m < 4096 => "media",
+            Some(_) => "baja",
+        },
+        final_escala: 1.0,
+        fuente,
+    }
+}
+
+/// Muestra real de esta máquina: hardware detectado + memoria total y
+/// libre medidas + RSS/CPU del proceso (Linux `/proc`; `None` fuera =
+/// NOT_MEASURED) + presupuesto continuo derivado de lo libre.
+#[derive(Clone, Debug, Serialize)]
+pub struct MuestraReal {
+    pub hardware: Hardware,
+    pub total_mib: Option<u64>,
+    pub rss_bytes: Option<u64>,
+    pub cpu_proceso_ms: Option<f64>,
+    pub presupuesto: PresupuestoContinuo,
+}
+
+pub fn muestra_real() -> MuestraReal {
+    let hardware = detectar();
+    MuestraReal {
+        presupuesto: presupuesto_desde_disponible(hardware.ram_disponible_mib, hardware.nucleos),
+        hardware,
+        total_mib: super::total_mib(),
+        rss_bytes: super::telemetria::rss_bytes(),
+        cpu_proceso_ms: super::telemetria::cpu_proceso_ms(),
+    }
+}
+
+// ------------------------------------------- Pareto con telemetría real
+// El frente teórico (`candidatos`/`pareto`) sigue como modelo; este es
+// el medido: tiempo p95 de muestras reales, memoria declarada/medida y
+// energía SOLO si un sensor entregó vatios (si no, NOT_MEASURED y la
+// dominancia se decide en tiempo/memoria, sin inventar julios).
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct CandidatoMedido {
+    pub tile_px: u32,
+    pub hilos: usize,
+    pub preview_escala: f64,
+    pub final_escala: f64,
+    pub muestras: usize,
+    pub tiempo_p95_ms: f64,
+    pub memoria_mib: f64,
+    /// Julios por fotograma a p95 si hubo sensor; `None` NOT_MEASURED.
+    pub energia_j: Option<f64>,
+}
+
+pub fn candidato_medido(
+    tile_px: u32,
+    hilos: usize,
+    preview_escala: f64,
+    muestras_ms: &[f64],
+    memoria_mib: f64,
+    consumo_sensor_w: Option<f64>,
+) -> Option<CandidatoMedido> {
+    let mut ok: Vec<f64> = muestras_ms
+        .iter()
+        .copied()
+        .filter(|m| m.is_finite() && *m >= 0.0)
+        .collect();
+    if ok.is_empty() || !memoria_mib.is_finite() || memoria_mib < 0.0 {
+        return None;
+    }
+    ok.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p95 = ok[((ok.len() as f64 * 0.95).ceil() as usize).clamp(1, ok.len()) - 1];
+    Some(CandidatoMedido {
+        tile_px,
+        hilos,
+        preview_escala,
+        final_escala: 1.0,
+        muestras: ok.len(),
+        tiempo_p95_ms: p95,
+        memoria_mib,
+        energia_j: consumo_sensor_w
+            .filter(|w| w.is_finite() && *w >= 0.0)
+            .map(|w| w * p95 / 1000.0),
+    })
+}
+
+pub fn pareto_medido(cs: &[CandidatoMedido], memoria_max_mib: f64) -> Vec<CandidatoMedido> {
+    let ok: Vec<_> = cs
+        .iter()
+        .copied()
+        .filter(|c| c.memoria_mib <= memoria_max_mib && c.final_escala == 1.0)
+        .collect();
+    ok.iter()
+        .copied()
+        .filter(|a| {
+            !ok.iter().any(|b| {
+                let energia_ok = match (b.energia_j, a.energia_j) {
+                    (Some(be), Some(ae)) => be <= ae,
+                    _ => true,
+                };
+                let energia_mejor = match (b.energia_j, a.energia_j) {
+                    (Some(be), Some(ae)) => be < ae,
+                    _ => false,
+                };
+                b.tiempo_p95_ms <= a.tiempo_p95_ms
+                    && b.memoria_mib <= a.memoria_mib
+                    && energia_ok
+                    && (b.tiempo_p95_ms < a.tiempo_p95_ms
+                        || b.memoria_mib < a.memoria_mib
+                        || energia_mejor)
+            })
+        })
+        .collect()
+}
+
+// ------------------------------------------------ matriz de certificación
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FilaCertificacion {
+    pub objetivo: &'static str,
+    pub api: &'static str,
+    /// DETECTADO (presente, sin batería ejecutada) o NOT_MEASURED.
+    /// MEDIDO solo lo declara quien ejecutó la batería con evidencia.
+    pub estado: &'static str,
+    pub motivo: String,
+    pub requisito: &'static str,
+}
+
+/// Vendor CPU desde texto `/proc/cpuinfo` (puro, testeable).
+pub fn vendor_cpu_desde_cpuinfo(texto: &str) -> &'static str {
+    if texto.contains("AuthenticAMD") || texto.contains("AMD") {
+        "AMD"
+    } else if texto.contains("GenuineIntel") || texto.contains("Intel") {
+        "Intel"
+    } else if texto.contains("Apple") {
+        "Apple"
+    } else {
+        "desconocido"
+    }
+}
+
+pub fn vendor_cpu() -> &'static str {
+    if let Ok(s) = std::fs::read_to_string("/proc/cpuinfo") {
+        return vendor_cpu_desde_cpuinfo(&s);
+    }
+    if std::env::consts::OS == "macos" && std::env::consts::ARCH == "aarch64" {
+        return "Apple";
+    }
+    "desconocido"
+}
+
+/// Matriz honesta Intel/AMD/Apple × Metal/Vulkan/DX12 en ESTE entorno:
+/// GPU/API jamás se certifican desde detección; sin adaptador
+/// enumerado y batería ejecutada quedan NOT_MEASURED nombradas.
+pub fn matriz_certificacion() -> Vec<FilaCertificacion> {
+    let hw = detectar();
+    let vendor = vendor_cpu();
+    let hay_dri = std::path::Path::new("/dev/dri").exists();
+    let fila_cpu = |objetivo: &'static str, v: &'static str| FilaCertificacion {
+        objetivo,
+        api: "CPU",
+        estado: if vendor == v {
+            "DETECTADO"
+        } else {
+            "NOT_MEASURED"
+        },
+        motivo: if vendor == v {
+            format!(
+                "CPU {v} detectada ({} {}, {} núcleos, SIMD {:?}); kernel ejecutado y banco en el ejemplo certificacion_adaptativa",
+                hw.arch, hw.os, hw.nucleos, hw.simd
+            )
+        } else {
+            format!("NOT_MEASURED: vendor presente = {vendor}, no {v}")
+        },
+        requisito: "máquina física del vendor con batería banco_4k60 + checksum de paridad escalar/SIMD",
+    };
+    let fila_gpu = |objetivo: &'static str, api: &'static str, requisito: &'static str| {
+        FilaCertificacion {
+            objetivo,
+            api,
+            estado: "NOT_MEASURED",
+            motivo: format!(
+                "NOT_MEASURED: sin adaptador GPU enumerado ni batería ejecutada en este entorno (/dev/dri {}, SO {})",
+                if hay_dri { "presente" } else { "ausente" },
+                hw.os
+            ),
+            requisito,
+        }
+    };
+    vec![
+        fila_cpu("CPU Intel x86_64 (SSE/AVX2/AVX-512)", "Intel"),
+        fila_cpu("CPU AMD x86_64 (SSE/AVX2/AVX-512)", "AMD"),
+        fila_cpu("CPU Apple Silicon ARM64 (NEON)", "Apple"),
+        fila_gpu(
+            "GPU NVIDIA",
+            "Vulkan/DX12",
+            "RTX física + driver registrado; paridad GPU/CPU y p99 4K",
+        ),
+        fila_gpu(
+            "GPU AMD",
+            "Vulkan/DX12",
+            "RX/APU RDNA física + driver registrado; paridad y p99 4K",
+        ),
+        fila_gpu(
+            "GPU Intel",
+            "Vulkan/DX12",
+            "Arc/Iris Xe física + driver registrado; paridad y p99 4K",
+        ),
+        fila_gpu(
+            "GPU Apple Silicon",
+            "Metal",
+            "Mac físico Apple Silicon; paridad Metal/CPU, memoria unificada y p99 4K",
+        ),
+        fila_gpu(
+            "API DX12",
+            "DX12",
+            "Windows físico con adaptador DX12; WARP no certifica hardware",
+        ),
+        fila_gpu(
+            "API Vulkan",
+            "Vulkan",
+            "adaptador Vulkan físico (Linux/Windows) con driver registrado",
+        ),
+        fila_gpu(
+            "API Metal",
+            "Metal",
+            "macOS físico; memoria disponible vm_stat + batería Metal",
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +544,70 @@ mod tests {
     fn hardware_detectado() {
         let h = detectar();
         assert!(h.nucleos >= 1 && !h.arch.is_empty());
+    }
+    #[test]
+    fn continuo_responde_a_libre_real_no_a_escalones() {
+        // Entre anclas interpola: 10 GiB libres no salta al escalón 12.
+        let p10 = presupuesto_desde_disponible(Some(10 * 1024), 16);
+        let p12 = presupuesto_desde_disponible(Some(12 * 1024), 16);
+        let p8 = presupuesto_desde_disponible(Some(8 * 1024), 16);
+        assert!(p8.cache_mib < p10.cache_mib && p10.cache_mib < p12.cache_mib);
+        assert!(p8.preview_escala < p10.preview_escala && p10.preview_escala < p12.preview_escala);
+        // Presión real: 1,1 GiB libres en máquina grande => crítica/alta,
+        // caché acotada a la mitad de lo libre, final intacta.
+        let presion = presupuesto_desde_disponible(Some(1141), 4);
+        assert_eq!(presion.presion, "alta");
+        assert!(presion.cache_mib <= 1141 / 2 && presion.proxy);
+        assert_eq!(presion.final_escala, 1.0);
+        // 2..32 GiB libres: monótono y final siempre 1.
+        let mut anterior = 0;
+        for gb in [2u64, 4, 6, 8, 12, 16, 24, 32] {
+            let p = presupuesto_desde_disponible(Some(gb * 1024), 16);
+            assert!(p.cache_mib >= anterior && p.final_escala == 1.0);
+            anterior = p.cache_mib;
+        }
+        let sin = presupuesto_desde_disponible(None, 4);
+        assert_eq!(sin.presion, "desconocida");
+        assert!(sin.fuente.contains("NOT_MEASURED"));
+    }
+    #[test]
+    fn pareto_medido_sin_sensor_no_inventa_energia() {
+        let rapido = candidato_medido(512, 4, 0.5, &[10.0; 20], 256.0, None).unwrap();
+        let lento = candidato_medido(512, 1, 0.5, &[30.0; 20], 256.0, None).unwrap();
+        let ligero = candidato_medido(256, 1, 0.25, &[30.0; 20], 64.0, None).unwrap();
+        assert!(rapido.energia_j.is_none());
+        let frente = pareto_medido(&[rapido, lento, ligero], 1024.0);
+        assert_eq!(frente.len(), 2);
+        assert!(frente.iter().all(|c| c.final_escala == 1.0));
+        let con_sensor = candidato_medido(512, 4, 0.5, &[10.0; 20], 256.0, Some(65.0)).unwrap();
+        assert!((con_sensor.energia_j.unwrap() - 0.65).abs() < 1e-12);
+        assert!(candidato_medido(512, 4, 0.5, &[], 1.0, None).is_none());
+    }
+    #[test]
+    fn matriz_honesta_y_vendor() {
+        assert_eq!(
+            vendor_cpu_desde_cpuinfo("vendor_id : AuthenticAMD\nmodel name: AMD EPYC"),
+            "AMD"
+        );
+        assert_eq!(
+            vendor_cpu_desde_cpuinfo("vendor_id : GenuineIntel"),
+            "Intel"
+        );
+        let m = matriz_certificacion();
+        assert_eq!(m.len(), 10);
+        for fila in &m {
+            assert!(
+                fila.estado == "DETECTADO" || fila.estado == "NOT_MEASURED",
+                "{} {}",
+                fila.objetivo,
+                fila.estado
+            );
+            if fila.api != "CPU" {
+                assert_eq!(fila.estado, "NOT_MEASURED", "{}", fila.objetivo);
+            }
+        }
+        assert!(m.iter().any(|f| f.api == "Metal"));
+        assert!(m.iter().any(|f| f.api == "DX12"));
+        assert!(m.iter().any(|f| f.api == "Vulkan"));
     }
 }

@@ -233,7 +233,7 @@ impl DominioExperto {
             Self::Vfx => "Recorte por color, máscaras, seguimiento, estabilización y transiciones",
             Self::Motion => "Títulos, sólidos, plantillas, expresiones y anuncios programables",
             Self::Color => "Primarias, curvas, secundaria, cuentagotas y capas de ajuste",
-            Self::Audio => "Limpieza de diálogo, mezcla y pista de subtítulos",
+            Self::Audio => "Limpieza de diálogo, mezcla, subtítulos y generación de audio: banda sonora, Foley y EdiT Voice",
             Self::TresD => "Escena 3D con cámara, luces y materiales, y composición nodal",
         }
     }
@@ -278,7 +278,7 @@ impl DominioExperto {
             Self::Vfx => &["blend_clip", "pila_efectos", "multicamara"],
             Self::Motion => &["tipografia_cinetica", "ingenieria_compositiva"],
             Self::Color => &["adjustment_layer", "film_finish", "camera_groups"],
-            Self::Audio => &["mezcla"],
+            Self::Audio => &["mezcla", "gen_audio", "edit_voice"],
             Self::TresD => &["nodal", "interop"],
         }
     }

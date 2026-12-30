@@ -40,6 +40,14 @@
 //! SPSC sin bloqueos, convolución particionada streaming sin
 //! asignaciones, FIR con estado y multicanal sample-accurate.
 //!
+//! Grafo creativo multidimensional: [`grafo_creativo`] acopla
+//! dominios (frecuencia→tipografía/partículas, montaje→música,
+//! fonemas→labial, física 3D→Foley, color→textura acústica,
+//! tracking→máscara/luz/espacialización) con curvas, detección de
+//! ciclos con camino, orden topológico estable, sensibilidad
+//! analítica encadenada y evaluación determinista; su catálogo
+//! declara el espacio Luma/DOUNO de cada acoplamiento.
+//!
 //! VFX nodal tipado, tracking por correlación con consenso de
 //! flujo e inpainting difusivo reversible: [`vfx_nodal`].
 //! Foto→geometría y Gaussian Splatting: [`foto3d`] silueta/profundidad
@@ -75,6 +83,7 @@ pub mod ejecucion;
 pub mod flujo;
 pub mod foto3d;
 pub mod geometria;
+pub mod grafo_creativo;
 pub mod grafo_opt;
 pub mod inteligencia;
 pub mod metricas;

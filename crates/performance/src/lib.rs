@@ -1,7 +1,89 @@
 //! Conservative budgets; no changes to project or export resolution.
 use serde::Serialize;
 #[derive(Clone,Debug,Serialize)]pub struct Policy{pub logical_threads:usize,pub available_mib:Option<u64>,pub worker_threads:usize,pub preview_max_side:u32,pub cache_mib:u64,pub proxy_mib:u64,pub reason:&'static str}
-pub fn available_mib()->Option<u64>{#[cfg(target_os="linux")]{let s=std::fs::read_to_string("/proc/meminfo").ok()?;let host=s.lines().find(|l|l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok()?/1024;let cg=std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok().and_then(|s|s.trim().parse::<u64>().ok());let current=std::fs::read_to_string("/sys/fs/cgroup/memory.current").ok().and_then(|s|s.trim().parse::<u64>().ok());return Some(match(cg,current){(Some(a),Some(b))=>host.min(a.saturating_sub(b)/1048576),_=>host});}#[cfg(target_os="windows")]{let o=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command","(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory"]).output().ok()?;if !o.status.success(){return None}return Some(String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok()?/1024);}#[allow(unreachable_code)]None}
+pub fn available_mib()->Option<u64>{#[cfg(target_os="linux")]{let s=std::fs::read_to_string("/proc/meminfo").ok()?;let host=s.lines().find(|l|l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok()?/1024;let cg=std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok().and_then(|s|s.trim().parse::<u64>().ok());let current=std::fs::read_to_string("/sys/fs/cgroup/memory.current").ok().and_then(|s|s.trim().parse::<u64>().ok());return Some(match(cg,current){(Some(a),Some(b))=>host.min(a.saturating_sub(b)/1048576),_=>host});}#[cfg(target_os="windows")]{let o=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command","(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory"]).output().ok()?;if !o.status.success(){return None}return Some(String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok()?/1024);}#[cfg(target_os="macos")]{let o=std::process::Command::new("vm_stat").output().ok()?;if !o.status.success(){return None}return parse_vm_stat_mib(&String::from_utf8_lossy(&o.stdout));}#[allow(unreachable_code)]None}
+
+/// RAM total en MiB (Linux `MemTotal` acotado por cgroup si es finito;
+/// Windows `TotalVisibleMemorySize`; macOS `sysctl hw.memsize`).
+/// `None` = NOT_MEASURED en esta plataforma, nunca estimado.
+pub fn total_mib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let host = parse_meminfo_mib(&s, "MemTotal:")?;
+        let cg = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        return Some(match cg {
+            Some(bytes) => host.min(bytes / 1_048_576),
+            None => host,
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let o = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                   "(Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize"])
+            .output().ok()?;
+        if !o.status.success() { return None; }
+        return Some(String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok()? / 1024);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let o = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+        if !o.status.success() { return None; }
+        return Some(String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok()? / 1_048_576);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Valor KiB de una clave de `/proc/meminfo`, en MiB.
+pub fn parse_meminfo_mib(texto: &str, clave: &str) -> Option<u64> {
+    texto.lines().find(|l| l.starts_with(clave))?
+        .split_whitespace().nth(1)?.parse::<u64>().ok().map(|kib| kib / 1024)
+}
+
+/// Disponible macOS desde `vm_stat`: páginas libres + inactivas +
+/// especulativas (reutilizables sin swap), por tamaño de página de la
+/// cabecera. Sin cabecera legible: `None` (NOT_MEASURED).
+pub fn parse_vm_stat_mib(texto: &str) -> Option<u64> {
+    let cabecera = texto.lines().next()?;
+    let pagina: u64 = cabecera.split("page size of ").nth(1)?
+        .split_whitespace().next()?.parse().ok()?;
+    let paginas = |clave: &str| -> Option<u64> {
+        texto.lines().find(|l| l.starts_with(clave))?
+            .rsplit(':').next()?.trim().trim_end_matches('.').parse().ok()
+    };
+    let total = paginas("Pages free")?
+        .checked_add(paginas("Pages inactive")?)?
+        .checked_add(paginas("Pages speculative")?)?;
+    Some(total.checked_mul(pagina)? / 1_048_576)
+}
+
+#[cfg(test)]
+mod memoria_tests {
+    use super::*;
+    #[test]
+    fn parsers_memoria_linux_y_macos() {
+        let meminfo = "MemTotal:        8189768 kB\nMemAvailable:    1169152 kB\n";
+        assert_eq!(parse_meminfo_mib(meminfo, "MemTotal:"), Some(7997));
+        assert_eq!(parse_meminfo_mib(meminfo, "MemAvailable:"), Some(1141));
+        assert_eq!(parse_meminfo_mib(meminfo, "SwapTotal:"), None);
+        let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+                  Pages free:                              100000.\n\
+                  Pages active:                            200000.\n\
+                  Pages inactive:                           50000.\n\
+                  Pages speculative:                        10000.\n";
+        assert_eq!(parse_vm_stat_mib(vm), Some(2500));
+        assert_eq!(parse_vm_stat_mib("basura"), None);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(total_mib().unwrap() > 0);
+            assert!(available_mib().unwrap() <= total_mib().unwrap());
+        }
+    }
+}
 pub fn choose(threads:usize,ram:Option<u64>)->Policy{let n=threads.max(1);let m=ram.unwrap_or(1024);let(side,cache,proxy,reason)=if m<1024||n<=2{(320,32,512,"constrained")}else if m<4096||n<=4{(480,96,1024,"balanced")}else{(960,256,2048,"roomy")};Policy{logical_threads:n,available_mib:ram,worker_threads:(n.saturating_sub(1)).clamp(1,8).min((m/512).max(1)as usize),preview_max_side:side,cache_mib:cache,proxy_mib:proxy,reason}}
 impl Policy{/// Hysteresis: change preview tier after sustained observations, never export.
  pub fn adapt_preview(&mut self,frame_ms:f64,target_ms:f64,consecutive:u32){if !frame_ms.is_finite()||!target_ms.is_finite()||target_ms<=0.{return}if consecutive>=8&&frame_ms>target_ms*1.2{self.preview_max_side=match self.preview_max_side{961.. =>960,641.. =>640,481.. =>480,321.. =>320,_=>self.preview_max_side};}else if consecutive>=90&&frame_ms<target_ms*0.55{let cap=choose(self.logical_threads,self.available_mib).preview_max_side;if self.preview_max_side<cap{self.preview_max_side=(self.preview_max_side+160).min(cap);}}}}
@@ -41,7 +123,3 @@ pub mod ir_unificado;
 
 /// Orquestación adaptativa hardware/RAM/Pareto sin degradar calidad final.
 pub mod adaptativo;
-
-/// Telemetría física: memoria libre real, Apple/Metal, kernels SIMD
-/// medidos, cola transversal y Pareto con RAPL o NOT_MEASURED.
-pub mod fisico;
