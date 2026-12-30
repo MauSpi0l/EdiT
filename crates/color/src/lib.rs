@@ -41,3 +41,6 @@ pub mod authority;
 pub mod half;
 /// ACES verdadero AP0/AP1 con RRT/ODT; Narkowicz nombrada como tal.
 pub mod aces;
+
+/// Ciencia de color: álgebra f64, Bradford, Lab, ΔE2000, PQ/HLG y OCIO (subconjunto declarado).
+pub mod ciencia;

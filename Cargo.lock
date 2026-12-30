@@ -957,6 +957,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "douno-estabilidad"
+version = "0.9.3"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "douno-export"
 version = "0.9.3"
 dependencies = [
@@ -1038,7 +1046,10 @@ dependencies = [
 name = "douno-performance"
 version = "0.9.3"
 dependencies = [
+ "douno-color",
+ "douno-nucleos",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3792,16 +3803,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "target-features"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
-
-[[package]]
 name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
+
+[[package]]
+name = "target-features"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
 
 [[package]]
 name = "termcolor"

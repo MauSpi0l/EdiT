@@ -32,6 +32,14 @@
 //! declarada; la inteligencia, frente de Pareto multiobjetivo y
 //! preferencias locales por conteo con decaimiento, sin IA.
 //!
+//! Paquete B (composición+audio): [`geometria`] cuaterniones y álgebra
+//! proyectiva (DLT), [`flujo`] LK piramidal con warping y segmentación
+//! temporal exacta por DP, [`particulas_pbr`] partículas deterministas
+//! SoA y BRDF GGX con prueba furnace, [`grafo_opt`] optimización de
+//! grafos (muertos/CSE/identidades/cadenas fusionables) y [`audio_rt`]
+//! SPSC sin bloqueos, convolución particionada streaming sin
+//! asignaciones, FIR con estado y multicanal sample-accurate.
+//!
 //! Ejecución estilo Halide: [`ejecucion`] separa algoritmo de schedule —
 //! tiling, fusión de operaciones puntuales en una pasada, pool propio con
 //! work stealing sobre `std::thread`, y SIMD AVX2 tras `cfg` con detección
@@ -53,13 +61,18 @@
 //!   `audio-analysis::sync` (ventanas acotadas y normalización local propias).
 
 pub mod audio;
+pub mod audio_rt;
 pub mod cache;
 pub mod color;
 pub mod dag;
 pub mod ejecucion;
+pub mod flujo;
+pub mod geometria;
+pub mod grafo_opt;
 pub mod inteligencia;
 pub mod metricas;
 pub mod movimiento;
+pub mod particulas_pbr;
 pub mod planificacion;
 pub mod sincronizacion;
 pub mod video;

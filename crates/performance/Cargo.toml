@@ -6,3 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 [dependencies]
 serde.workspace = true
+[dev-dependencies]
+douno-nucleos.workspace = true
+douno-color = { path = "../color" }
+serde_json.workspace = true

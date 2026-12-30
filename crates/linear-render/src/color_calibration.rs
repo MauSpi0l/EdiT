@@ -6,21 +6,8 @@ pub fn lab(rgb:[f64;3])->[f64;3]{
  let f=|v:f64|if v>216./24389.{v.cbrt()}else{(24389./27.*v+16.)/116.};
  let [x,y,z]=[f(xyz[0]/0.9504559271),f(xyz[1]),f(xyz[2]/1.0890577508)];[116.*y-16.,500.*(x-y),200.*(y-z)]
 }
-/// CIEDE2000, unit parametric factors. Sharma/Wu/Dalal (2005).
-pub fn delta_e(a:[f64;3],b:[f64;3])->f64{
- let [l1,a1,b1]=a;let [l2,a2,b2]=b;let c1=a1.hypot(b1);let c2=a2.hypot(b2);let c=(c1+c2)/2.;
- let ratio=|c:f64|{let t=(c/25.).powi(7);(t/(1.+t)).sqrt()};
- let g=0.5*(1.-ratio(c));let a1=(1.+g)*a1;let a2=(1.+g)*a2;let c1=a1.hypot(b1);let c2=a2.hypot(b2);
- let hue=|a:f64,b:f64|if a==0.&&b==0.{0.}else{b.atan2(a).to_degrees().rem_euclid(360.)};
- let h1=hue(a1,b1);let h2=hue(a2,b2);let dh=if c1*c2==0.{0.}else if (h2-h1).abs()<=180.{h2-h1}else if h2<=h1{h2-h1+360.}else{h2-h1-360.};
- let dl=l2-l1;let dc=c2-c1;let dh=2.*(c1*c2).sqrt()*(dh/2.).to_radians().sin();
- let l=(l1+l2)/2.;let c=(c1+c2)/2.;
- let h=if c1*c2==0.{h1+h2}else if (h1-h2).abs()<=180.{(h1+h2)/2.}else if h1+h2<360.{(h1+h2+360.)/2.}else{(h1+h2-360.)/2.};
- let cos=|v:f64|v.to_radians().cos();let t=1.-0.17*cos(h-30.)+0.24*cos(2.*h)+0.32*cos(3.*h+6.)-0.20*cos(4.*h-63.);
- let sl=1.+0.015*(l-50.).powi(2)/(20.+(l-50.).powi(2)).sqrt();let sc=1.+0.045*c;let sh=1.+0.015*c*t;
- let rt=-2.*ratio(c)*(60.*(-((h-275.)/25.).powi(2)).exp()).to_radians().sin();
- let (x,y,z)=(dl/sl,dc/sc,dh/sh);(x*x+y*y+z*z+rt*y*z).max(0.).sqrt()
-}
+/// CIEDE2000: única implementación en `douno_color::ciencia`.
+pub fn delta_e(a:[f64;3],b:[f64;3])->f64{douno_color::ciencia::delta_e_2000(a,b)}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Patch{pub name:String,pub measured:[f64;3],pub target:[f64;3],pub validation:bool}

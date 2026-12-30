@@ -17,3 +17,20 @@ pub mod planificador;
 
 /// Presupuesto VRAM: caché LRU, tiles ante OOM, recibo NOT_MEASURED.
 pub mod vram;
+
+/// Planificación por dependencias, pool persistente asíncrono,
+/// ejecución de grafos, pool de búferes zero-copy y banco p95/p99.
+pub mod ejecutor;
+/// Caché multinivel L1/L2 y memoria GPU adaptativa (NOT_MEASURED
+/// sin GPU física).
+pub mod memoria;
+/// IR del proyecto: optimización de redundantes, fusión de kernels,
+/// shaders WGSL especializados, planificación predictiva y precarga
+/// especulativa.
+pub mod ir;
+/// Telemetría CPU/GPU y bancos reproducibles FPS/latencia/consumo.
+pub mod telemetria;
+
+/// IR+optimización paquete D: racional/Bézier/IK, event sourcing,
+/// plugins WASM y banco reproducible (NOT_MEASURED ajeno).
+pub mod ir_optimizacion;

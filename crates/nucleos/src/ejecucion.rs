@@ -298,6 +298,150 @@ pub fn avx2_disponible() -> bool {
     }
 }
 
+/// Matriz 3×3 + ganancia + desplazamiento fusionados sobre planos
+/// R/G/B separados, in-place (zero-copy: el grafo residente no copia
+/// el fotograma). La ganancia se pliega en las filas de la matriz y
+/// el desplazamiento antes del bucle: una sola pasada, 9 FMA/píxel.
+/// AVX2+FMA si la CPU los tiene (8 píxeles por iteración), escalar
+/// en caso contrario; la ruta SIMD puede diferir en el último ulp
+/// por el orden FMA (declarado, como `producto_punto`).
+pub fn aplicar_matriz_planos(
+    r: &mut [f32],
+    g: &mut [f32],
+    b: &mut [f32],
+    matriz: Matriz3x3,
+    ganancia: [f32; 3],
+    desplazamiento: [f32; 3],
+) {
+    assert_eq!(r.len(), g.len());
+    assert_eq!(r.len(), b.len());
+    let m = matriz.0;
+    let filas: [[f32; 4]; 3] = std::array::from_fn(|i| {
+        [
+            m[i][0] * ganancia[i],
+            m[i][1] * ganancia[i],
+            m[i][2] * ganancia[i],
+            desplazamiento[i] * ganancia[i],
+        ]
+    });
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA detectados; accesos dentro de r/g/b.
+            unsafe { aplicar_matriz_planos_avx2(r, g, b, &filas) };
+            return;
+        }
+    }
+    aplicar_matriz_planos_escalar(r, g, b, &filas);
+}
+
+/// Referencia escalar de [`aplicar_matriz_planos`] (fallback y base
+/// de medición); `filas[i] = [m00,m01,m02,desplazamiento]` ya plegados.
+pub fn aplicar_matriz_planos_escalar(
+    r: &mut [f32],
+    g: &mut [f32],
+    b: &mut [f32],
+    filas: &[[f32; 4]; 3],
+) {
+    for i in 0..r.len() {
+        let (x, y, z) = (r[i], g[i], b[i]);
+        r[i] = filas[0][0] * x + filas[0][1] * y + filas[0][2] * z + filas[0][3];
+        g[i] = filas[1][0] * x + filas[1][1] * y + filas[1][2] * z + filas[1][3];
+        b[i] = filas[2][0] * x + filas[2][1] * y + filas[2][2] * z + filas[2][3];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn aplicar_matriz_planos_avx2(
+    r: &mut [f32],
+    g: &mut [f32],
+    b: &mut [f32],
+    filas: &[[f32; 4]; 3],
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: ver llamada; punteros dentro de r/g/b (bloques de 8 +
+    // resto escalar).
+    unsafe {
+        let coef: [[__m256; 4]; 3] =
+            std::array::from_fn(|i| std::array::from_fn(|j| _mm256_set1_ps(filas[i][j])));
+        let n8 = r.len() / 8 * 8;
+        let mut i = 0;
+        while i < n8 {
+            let x = _mm256_loadu_ps(r.as_ptr().add(i));
+            let y = _mm256_loadu_ps(g.as_ptr().add(i));
+            let z = _mm256_loadu_ps(b.as_ptr().add(i));
+            let salida: [__m256; 3] = std::array::from_fn(|f| {
+                _mm256_fmadd_ps(
+                    coef[f][0],
+                    x,
+                    _mm256_fmadd_ps(coef[f][1], y, _mm256_fmadd_ps(coef[f][2], z, coef[f][3])),
+                )
+            });
+            _mm256_storeu_ps(r.as_mut_ptr().add(i), salida[0]);
+            _mm256_storeu_ps(g.as_mut_ptr().add(i), salida[1]);
+            _mm256_storeu_ps(b.as_mut_ptr().add(i), salida[2]);
+            i += 8;
+        }
+        if n8 < r.len() {
+            aplicar_matriz_planos_escalar(&mut r[n8..], &mut g[n8..], &mut b[n8..], filas);
+        }
+    }
+}
+
+/// [`aplicar_matriz_planos`] repartido en tiras entre hilos (cola
+/// compartida de rebanadas mutables, sin copias). `hilos = 0` →
+/// paralelismo del SO.
+pub fn aplicar_matriz_planos_paralelo(
+    r: &mut [f32],
+    g: &mut [f32],
+    b: &mut [f32],
+    matriz: Matriz3x3,
+    ganancia: [f32; 3],
+    desplazamiento: [f32; 3],
+    hilos: usize,
+) {
+    assert_eq!(r.len(), g.len());
+    assert_eq!(r.len(), b.len());
+    let hilos = if hilos == 0 {
+        std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1)
+    } else {
+        hilos
+    };
+    // Tiras de ~256 Ki píxeles por plano: suficientes para repartir,
+    // grandes para amortizar el cerrojo.
+    let tira = 262_144usize;
+    if hilos <= 1 || r.len() <= tira {
+        aplicar_matriz_planos(r, g, b, matriz, ganancia, desplazamiento);
+        return;
+    }
+    let tiras_r: Vec<&mut [f32]> = r.chunks_mut(tira).collect();
+    let tiras_g: Vec<&mut [f32]> = g.chunks_mut(tira).collect();
+    let tiras_b: Vec<&mut [f32]> = b.chunks_mut(tira).collect();
+    let cola = Mutex::new(VecDeque::from(
+        tiras_r
+            .into_iter()
+            .zip(tiras_g)
+            .zip(tiras_b)
+            .map(|((r, g), b)| (r, g, b))
+            .collect::<Vec<_>>(),
+    ));
+    std::thread::scope(|ambito| {
+        for _ in 0..hilos.min(cola.lock().unwrap().len()) {
+            let cola = &cola;
+            ambito.spawn(move || {
+                loop {
+                    let tira = { cola.lock().unwrap().pop_front() };
+                    let Some((r, g, b)) = tira else { break };
+                    aplicar_matriz_planos(r, g, b, matriz, ganancia, desplazamiento);
+                }
+            });
+        }
+    });
+}
+
 /// Mide el mínimo de `repeticiones` ejecuciones (el mínimo, no la media:
 /// es el coste sin ruido del SO). Devuelve también el último resultado
 /// para que el compilador no elimine el trabajo.
@@ -374,6 +518,65 @@ mod pruebas {
         assert_eq!(mapa_paralelo(n, 4, trabajo), secuencial);
         assert_eq!(mapa_paralelo(n, 1, trabajo), secuencial);
         assert_eq!(mapa_paralelo(0, 4, trabajo), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn matriz_planos_simd_y_paralelo_igualan_escalar() {
+        let n = 100_003; // no múltiplo de 8 ni de la tira
+        let base: Vec<f32> = (0..n)
+            .map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0)
+            .collect();
+        let matriz = Matriz3x3([[0.9, 0.1, 0.0], [0.0, 1.1, -0.05], [0.02, 0.0, 0.8]]);
+        let ganancia = [1.2, 0.9, 1.0];
+        let desplazamiento = [0.01, -0.02, 0.0];
+        let filas: [[f32; 4]; 3] = std::array::from_fn(|i| {
+            [
+                matriz.0[i][0] * ganancia[i],
+                matriz.0[i][1] * ganancia[i],
+                matriz.0[i][2] * ganancia[i],
+                desplazamiento[i] * ganancia[i],
+            ]
+        });
+        let (mut r1, mut g1, mut b1) = (base.clone(), base.clone(), base.clone());
+        aplicar_matriz_planos_escalar(&mut r1, &mut g1, &mut b1, &filas);
+        let (mut r2, mut g2, mut b2) = (base.clone(), base.clone(), base.clone());
+        aplicar_matriz_planos(&mut r2, &mut g2, &mut b2, matriz, ganancia, desplazamiento);
+        let (mut r3, mut g3, mut b3) = (base.clone(), base.clone(), base);
+        aplicar_matriz_planos_paralelo(
+            &mut r3,
+            &mut g3,
+            &mut b3,
+            matriz,
+            ganancia,
+            desplazamiento,
+            4,
+        );
+        for (a, b) in [
+            (&r1, &r2),
+            (&g1, &g2),
+            (&b1, &b2),
+            (&r1, &r3),
+            (&g1, &g3),
+            (&b1, &b3),
+        ] {
+            let max_err = a
+                .iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-6, "error máximo {max_err}");
+        }
+        // Identidad exacta.
+        let (mut r, mut g, mut b) = (vec![0.25f32; 16], vec![0.5; 16], vec![0.75; 16]);
+        aplicar_matriz_planos(
+            &mut r,
+            &mut g,
+            &mut b,
+            Matriz3x3::IDENTIDAD,
+            [1.0; 3],
+            [0.0; 3],
+        );
+        assert_eq!(r, vec![0.25; 16]);
     }
 
     #[test]

@@ -99,6 +99,50 @@ impl Matriz3x3 {
         self.0
             .map(|f| f[0] * rgb[0] + f[1] * rgb[1] + f[2] * rgb[2])
     }
+    pub fn transpuesta(&self) -> Self {
+        let m = self.0;
+        Self([
+            [m[0][0], m[1][0], m[2][0]],
+            [m[0][1], m[1][1], m[2][1]],
+            [m[0][2], m[1][2], m[2][2]],
+        ])
+    }
+    pub fn determinante(&self) -> f32 {
+        let m = self.0;
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    }
+    /// Inversa por adjugado; `None` si es singular o no finita
+    /// (abstención nombrada, nunca una inversa inventada).
+    pub fn inversa(&self) -> Option<Self> {
+        let m = self.0;
+        if m.iter().flatten().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let det = self.determinante();
+        if !det.is_finite() || det.abs() < 1e-12 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        Some(Self([
+            [
+                (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv_det,
+                (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv_det,
+                (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv_det,
+            ],
+            [
+                (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * inv_det,
+                (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv_det,
+                (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv_det,
+            ],
+            [
+                (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv_det,
+                (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv_det,
+                (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv_det,
+            ],
+        ]))
+    }
     /// Composición: `self ∘ otra` (primero `otra`, después `self`).
     pub fn componer(&self, otra: &Self) -> Self {
         let mut out = [[0.0f32; 3]; 3];
@@ -253,6 +297,36 @@ mod pruebas {
         let x = [0.1, 0.2, 0.3];
         assert_eq!(compuesta.aplicar(x), escala.aplicar(permuta.aplicar(x)));
         assert_eq!(Matriz3x3::IDENTIDAD.aplicar(x), x);
+    }
+
+    #[test]
+    fn matriz_inversa_transpuesta_determinante() {
+        let m = Matriz3x3([
+            [0.4124, 0.3576, 0.1805],
+            [0.2126, 0.7152, 0.0722],
+            [0.0193, 0.1192, 0.9505],
+        ]);
+        let inv = m.inversa().unwrap();
+        let producto = m.componer(&inv);
+        for i in 0..3 {
+            for j in 0..3 {
+                let esperado = if i == j { 1.0 } else { 0.0 };
+                assert!((producto.0[i][j] - esperado).abs() < 1e-5);
+            }
+        }
+        assert_eq!(m.transpuesta().transpuesta(), m);
+        assert!((Matriz3x3::IDENTIDAD.determinante() - 1.0).abs() < 1e-7);
+        // Singular (filas dependientes) y no finita: abstención.
+        assert!(
+            Matriz3x3([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [0.0, 1.0, 0.0]])
+                .inversa()
+                .is_none()
+        );
+        assert!(
+            Matriz3x3([[f32::NAN, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+                .inversa()
+                .is_none()
+        );
     }
 
     #[test]

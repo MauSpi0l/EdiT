@@ -38,18 +38,8 @@ fn fixture(case:usize,frame:usize)->Result<(Canvas,Option<Vec<u8>>,f64)>{
 }
 fn raw(c:&Canvas)->Vec<u8>{c.linear_pixels().iter().flat_map(|p|p.rgb.into_iter().flat_map(f32::to_le_bytes)).collect()}
 fn quantile(v:&mut[f64],q:f64)->f64{v.sort_by(f64::total_cmp);v[((q*v.len()as f64).ceil()as usize).clamp(1,v.len())-1]}
-/// CIEDE2000, unit parametric factors. Lab coordinates share a reference white.
-pub fn delta_e00(a:[f64;3],b:[f64;3])->f64{
- let [l1,a1,b1]=a;let [l2,a2,b2]=b;let c1=a1.hypot(b1);let c2=a2.hypot(b2);let c=(c1+c2)/2.;let g=0.5*(1.-(c.powi(7)/(c.powi(7)+25f64.powi(7))).sqrt());
- let a1=(1.+g)*a1;let a2=(1.+g)*a2;let c1=a1.hypot(b1);let c2=a2.hypot(b2);let hue=|a:f64,b:f64|if a==0.&&b==0.{0.}else{b.atan2(a).to_degrees().rem_euclid(360.)};let h1=hue(a1,b1);let h2=hue(a2,b2);
- let dh=if c1*c2==0.{0.}else if (h2-h1).abs()<=180.{h2-h1}else if h2<=h1{h2-h1+360.}else{h2-h1-360.};
- let hm=if c1*c2==0.{h1+h2}else if (h1-h2).abs()<=180.{(h1+h2)/2.}else if h1+h2<360.{(h1+h2+360.)/2.}else{(h1+h2-360.)/2.};
- let lm=(l1+l2)/2.;let cm=(c1+c2)/2.;let cos=|x:f64|x.to_radians().cos();
- let t=1.-0.17*cos(hm-30.)+0.24*cos(2.*hm)+0.32*cos(3.*hm+6.)-0.20*cos(4.*hm-63.);
- let sl=1.+0.015*(lm-50.).powi(2)/(20.+(lm-50.).powi(2)).sqrt();let sc=1.+0.045*cm;let sh=1.+0.015*cm*t;
- let rt=-2.*(cm.powi(7)/(cm.powi(7)+25f64.powi(7))).sqrt()*(60.*(-((hm-275.)/25.).powi(2)).exp()).to_radians().sin();
- let dl=(l2-l1)/sl;let dc=(c2-c1)/sc;let dh=2.*(c1*c2).sqrt()*(dh/2.).to_radians().sin()/sh;(dl*dl+dc*dc+dh*dh+rt*dc*dh).max(0.).sqrt()
-}
+/// CIEDE2000: única implementación en `douno_color::ciencia`.
+pub fn delta_e00(a:[f64;3],b:[f64;3])->f64{douno_color::ciencia::delta_e_2000(a,b)}
 /// Only for controlled in-gamut SDR Rec709 relative linear samples (D65).
 pub fn lab(rgb:[f32;3])->[f64;3]{let [r,g,b]=rgb.map(|v|v as f64);let x=(0.4123908*r+0.3575843*g+0.1804808*b)/0.9504559;let y=0.2126390*r+0.7151687*g+0.0721923*b;let z=(0.0193308*r+0.1191948*g+0.9505322*b)/1.0890578;let f=|v:f64|if v>216./24389.{v.cbrt()}else{(24389./27.*v+16.)/116.};[116.*f(y)-16.,500.*(f(x)-f(y)),200.*(f(y)-f(z))]}
 fn curve_checks()->Result<Value>{
