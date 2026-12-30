@@ -6,8 +6,10 @@
 //! documentado, LUT `.cube`, plantilla firmada de la pila). Todo
 //! importar/exportar produce primero un inventario
 //! conserva/transforma/abstiene firmado por digest: la persona
-//! aprueba el inventario exacto o no se toca el journal. `.aep`,
-//! `.ffx` y `.blend` son abstención declarada con la ruta abierta.
+//! aprueba el inventario exacto o no se toca el journal. `.aep` y
+//! `.ffx` se leen con el lector nativo RIFX (ver `aep`); `.blend`
+//! entra por el parser SDNA propio (`blend`), con Geometry Nodes,
+//! modificadores, shaders y física como abstención nombrada.
 
 use super::{Result, commands, err, key, panel, panel3d, primitivas};
 use douno_linear_render::scene3d::{
@@ -16,6 +18,9 @@ use douno_linear_render::scene3d::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+mod blend;
+pub use blend::importar_blend;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -27,7 +32,10 @@ pub struct Inventario {
 }
 
 impl Inventario {
-    fn firmar(mut self) -> Result<Self> {
+    pub fn firmar_publico(self) -> Result<Self> {
+        self.firmar()
+    }
+    pub(crate) fn firmar(mut self) -> Result<Self> {
         self.digest = key(&(
             "edit-interop-inventario-v1",
             &self.conserva,
@@ -59,16 +67,9 @@ impl Inventario {
 /// la superficie, con la alternativa, antes de intentar nada.
 pub fn abstencion_formato(nombre: &str) -> Option<String> {
     let n = nombre.to_lowercase();
-    if n.ends_with(".aep") || n.ends_with(".ffx") {
-        Some(
-            "After Effects .aep/.ffx es binario propietario y no se abre aquí; exporta desde AE el JSON de keyframes/expresiones, la LUT .cube o la plantilla, y entra por la ruta abierta con inventario"
-                .into(),
-        )
-    } else if n.ends_with(".blend") {
-        Some(
-            ".blend es el formato interno de Blender y no se lee ni se escribe; exporta OBJ+MTL o glTF desde Blender y entra por la ruta abierta con inventario"
-                .into(),
-        )
+    let _ = &n;
+    if false {
+        Some(String::new())
     } else {
         None
     }
@@ -547,6 +548,106 @@ pub fn op_importar_obj_con_texturas(
             motivos,
         )?,
     })
+}
+
+
+// ------------------------------------------------- importar forma (P5)
+/// Operación del editor: importar glTF como pieza 3D journalada,
+/// solo con el inventario firmado aprobado (como OBJ).
+pub fn op_importar_gltf(
+    id: &str,
+    texto: &str,
+    fps: f64,
+    start: u64,
+    end: u64,
+    inventario_digest: &str,
+) -> Result<commands::Edit> {
+    let (objetos, inv) = importar_gltf(texto, fps)?;
+    op_importar_objetos(id, objetos, &inv, "importar glTF", start, end, inventario_digest)
+}
+
+/// Operación del editor: importar `.blend` (lector SDNA propio,
+/// ver `blend`) como pieza 3D journalada con inventario aprobado.
+pub fn op_importar_blend(
+    id: &str,
+    datos: &[u8],
+    start: u64,
+    end: u64,
+    inventario_digest: &str,
+) -> Result<commands::Edit> {
+    let (escena, inv) = blend::importar_blend(datos, 30.)?;
+    let objetos = escena.objetos;
+    op_importar_objetos(id, objetos, &inv, "importar de Blender (.blend)", start, end, inventario_digest)
+}
+
+fn op_importar_objetos(
+    id: &str,
+    objetos: Vec<Objeto>,
+    inv: &Inventario,
+    cabecera: &str,
+    start: u64,
+    end: u64,
+    inventario_digest: &str,
+) -> Result<commands::Edit> {
+    if inv.digest != inventario_digest {
+        return Err(err(
+            "Interop: el inventario cambió desde la revisión; aprueba qué se conserva, transforma y abstiene antes de importar",
+        ));
+    }
+    if start >= end {
+        return Err(err("Interop: intervalo de importación vacío"));
+    }
+    let pieza = panel3d::PiezaEscena3d {
+        start,
+        end,
+        escena: Escena {
+            start: 0,
+            end: end - start,
+            objetos,
+            ..Default::default()
+        },
+        expresiones: vec![],
+    };
+    panel3d::validar_pieza(&pieza)?;
+    let payload = serde_json::to_value(&pieza)?;
+    let mut motivos = inv.motivos(cabecera);
+    motivos.extend(panel3d::motivos_de(&payload));
+    motivos.truncate(32);
+    Ok(commands::Edit::SetPrimitive {
+        registro: primitivas::Registro::nuevo(
+            id.into(),
+            "scene3d".into(),
+            None,
+            None,
+            payload,
+            motivos,
+        )?,
+    })
+}
+
+/// Importación unificada de forma por extensión (OBJ/glTF/.blend):
+/// devuelve objetos e inventario firmado para revisión previa.
+/// Formato propietario sin ruta: abstención declarada.
+pub fn importar_forma(nombre: &str, datos: &[u8]) -> Result<(Vec<Objeto>, Inventario)> {
+    if let Some(motivo) = abstencion_formato(nombre) {
+        return Err(err(motivo));
+    }
+    let n = nombre.to_lowercase();
+    if n.ends_with(".blend") {
+        blend::importar_blend(datos, 30.).map(|(escena, inv)| (escena.objetos, inv))
+    } else if n.ends_with(".gltf") {
+        let texto = std::str::from_utf8(datos)
+            .map_err(|_| err("glTF: el archivo no es texto UTF-8"))?;
+        importar_gltf(texto, 30.)
+    } else if n.ends_with(".obj") {
+        let texto = std::str::from_utf8(datos)
+            .map_err(|_| err("OBJ: el archivo no es texto UTF-8"))?;
+        importar_obj_mtl(texto, None)
+    } else {
+        Err(err(format!(
+            "forma «{nombre}»: extensión no reconocida; entra OBJ, glTF o .blend con inventario"
+        )))
+    }
 }
 
 fn rotar(rot_deg: [f64; 3], p: [f64; 3]) -> [f64; 3] {

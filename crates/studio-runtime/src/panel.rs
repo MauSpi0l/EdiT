@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 /// Clases nuevas del panel; multi-instancia (varios sólidos/plantillas/
 /// expresiones conviven, a diferencia de las propuestas de secuencia
 /// únicas como corrientes o la pista de subtítulos).
-pub const CLASES_PANEL: [&str; 11] = [
+pub const CLASES_PANEL: [&str; 15] = [
     "solid",
     "humo_titulo",
     "motion_template",
@@ -48,6 +48,12 @@ pub const CLASES_PANEL: [&str; 11] = [
     // Paquete D: anuncio de mapa y anuncio de producto programables.
     "motion_mapa",
     "motion_anuncio",
+    // Paquete 4: HTML declarativo y video 3D a profundidad.
+    "composicion_html",
+    "video_3d",
+    // Paquete 5: morphing con malla y forma rápida sin modelar fuera.
+    "morphing",
+    "forma_rapida",
 ];
 const MAX_DURACION: u64 = 3600; // 2 min a 30 fps por pieza del panel
 const MAX_CAPAS_PLANTILLA: usize = 64;
@@ -1237,6 +1243,20 @@ pub fn validar_payload(clase: &str, payload: &Value) -> Result<()> {
             let a: AnuncioProductoPanel = serde_json::from_value(payload.clone())?;
             validar_anuncio_producto(&a)
         }
+        "composicion_html" => {
+            let c: ComposicionHtmlPanel = serde_json::from_value(payload.clone())?;
+            validar_composicion_html(&c)
+        }
+        "video_3d" => {
+            let v: Video3dPanel = serde_json::from_value(payload.clone())?;
+            validar_video_3d(&v)
+        }
+        "morphing" => {
+            let p: super::morph_formas::PiezaMorphing =
+                serde_json::from_value(payload.clone())?;
+            super::morph_formas::validar_morphing(&p)
+        }
+        "forma_rapida" => super::morph_formas::validar_forma(payload),
         _ => Err(err(format!("Clase de panel desconocida: {clase}"))),
     }
 }
@@ -1493,7 +1513,9 @@ pub fn capas_de_registros(
             "motion_mapa" => {
                 let a: AnuncioMapa = serde_json::from_value(r.payload.clone())?;
                 validar_anuncio_mapa(&a)?;
-                let fin = a.start.checked_add(a.escena.duracion)
+                let fin = a
+                    .start
+                    .checked_add(a.escena.duracion)
                     .ok_or_else(|| err("Anuncio de mapa: desbordamiento de frames"))?;
                 if fin > frames {
                     return Err(err(format!(
@@ -1512,7 +1534,9 @@ pub fn capas_de_registros(
             "motion_anuncio" => {
                 let a: AnuncioProductoPanel = serde_json::from_value(r.payload.clone())?;
                 validar_anuncio_producto(&a)?;
-                let fin = a.start.checked_add(a.anuncio.duracion)
+                let fin = a
+                    .start
+                    .checked_add(a.anuncio.duracion)
                     .ok_or_else(|| err("Anuncio de producto: desbordamiento de frames"))?;
                 if fin > frames {
                     return Err(err(format!(
@@ -1525,6 +1549,26 @@ pub fn capas_de_registros(
                     capa.id = format!("panel:{}:{}", r.id, capa.id);
                     capa.start += a.start;
                     capa.end += a.start;
+                    capas.push(capa);
+                }
+            }
+            "composicion_html" => {
+                let c: ComposicionHtmlPanel = serde_json::from_value(r.payload.clone())?;
+                let comp = compilar_html_panel(&c)?;
+                let fin = c
+                    .start
+                    .checked_add(comp.duracion_frames)
+                    .ok_or_else(|| err("Composición HTML: desbordamiento de frames"))?;
+                if fin > frames {
+                    return Err(err(format!(
+                        "Composición HTML {} fuera de la secuencia ({fin} > {frames} frames)",
+                        r.id
+                    )));
+                }
+                for mut capa in comp.escena.layers {
+                    capa.id = format!("panel:{}:{}", r.id, capa.id);
+                    capa.start += c.start;
+                    capa.end += c.start;
                     capas.push(capa);
                 }
             }
@@ -1837,6 +1881,46 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
                 ]
             })
         }
+        "composicion_html" => {
+            serde_json::from_value::<ComposicionHtmlPanel>(payload.clone()).map_or(vec![], |c| {
+                match compilar_html_panel(&c) {
+                    Ok(comp) => {
+                        let i = comp.informe();
+                        vec![
+                            format!(
+                                "composición HTML {}x{} a {} fps: {} elementos, {} capas, {:.1} s desde el cuadro {} (seek por fotograma, igual en revisión y entrega)",
+                                i.ancho, i.alto, i.fps, i.elementos, i.capas,
+                                i.duracion_frames as f64 / i.fps as f64, c.start
+                            ),
+                            format!(
+                                "inventario: {} transformaciones declaradas, 0 abstenciones; contraste mínimo {:.1}:1; factor HDR máximo {:.2}",
+                                i.transformaciones, i.contraste_min, i.factor_hdr_max
+                            ),
+                        ]
+                    }
+                    Err(e) => vec![format!("composición HTML no compilable: {e}")],
+                }
+            })
+        }
+        "video_3d" => {
+            serde_json::from_value::<Video3dPanel>(payload.clone()).map_or(vec![], |v| {
+                match v.video.generar() {
+                    Ok((_, i)) => vec![
+                        format!(
+                            "video 3D «{}»: producto procedural con cámara orbital de {:.0} grados, {} tarjetas UI 3D, {:.1} s desde el cuadro {}",
+                            v.video.etiqueta, i.orbita_deg, i.tarjetas, i.duracion_s, v.start
+                        ),
+                        format!(
+                            "{} objetos, {} triángulos, {} claves de animación; materiales físicos y sombras del motor propio; factor HDR {:.2}",
+                            i.objetos, i.triangulos, i.claves_totales, i.factor_hdr
+                        ),
+                    ],
+                    Err(e) => vec![format!("video 3D no generable: {e}")],
+                }
+            })
+        }
+        "morphing" => super::morph_formas::motivos_morphing(payload),
+        "forma_rapida" => super::morph_formas::motivos_forma(payload),
         _ => vec![],
     }
 }
@@ -1896,7 +1980,6 @@ pub fn op_pick_whip(id: &str, p: &PiezaExpresion) -> Result<commands::Edit> {
     op_registro(id, "expression", serde_json::to_value(p)?)
 }
 
-
 // ------------------------------------------------- anuncio de mapa/producto
 /// Anuncio de mapa programable (paquete D): pin propio, buscador
 /// con tecleo, mapa procedural, ruta luminosa, tarjetas flotantes,
@@ -1939,6 +2022,84 @@ pub fn op_mapa(id: &str, a: &AnuncioMapa) -> Result<commands::Edit> {
 
 pub fn op_anuncio(id: &str, a: &AnuncioProductoPanel) -> Result<commands::Edit> {
     op_registro(id, "motion_anuncio", serde_json::to_value(a)?)
+}
+
+/// Composición HTML declarativa (paquete 4): el journal guarda el
+/// HTML/CSS; la timeline determinista se compila al componer con
+/// parser propio (sin Chromium ni JavaScript). Si el inventario
+/// trae abstenciones, se abstiene nombrándolas: nada se pierde en
+/// silencio. Plantillas anuncio/mapa en `motion::html`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ComposicionHtmlPanel {
+    pub start: u64,
+    pub html: String,
+    #[serde(default = "ancho_html_defecto")]
+    pub ancho: u32,
+    #[serde(default = "alto_html_defecto")]
+    pub alto: u32,
+    #[serde(default = "fps_html_defecto")]
+    pub fps: u32,
+    #[serde(default = "duracion_html_defecto")]
+    pub duracion_s: f64,
+}
+fn ancho_html_defecto() -> u32 {
+    1080
+}
+fn alto_html_defecto() -> u32 {
+    1920
+}
+fn fps_html_defecto() -> u32 {
+    30
+}
+fn duracion_html_defecto() -> f64 {
+    10.
+}
+
+pub fn compilar_html_panel(c: &ComposicionHtmlPanel) -> Result<motion::html::ComposicionHtml> {
+    let comp =
+        motion::html::compilar(&c.html, c.ancho, c.alto, c.fps, c.duracion_s).map_err(err)?;
+    let abstenciones = comp.abstenciones();
+    if !abstenciones.is_empty() {
+        let lista: Vec<String> = abstenciones
+            .iter()
+            .take(6)
+            .map(|e| format!("{}: {}", e.elemento, e.motivo))
+            .collect();
+        return Err(err(format!(
+            "Composición HTML con {} abstenciones ({}); corrígelas o quítalas, no se sustituyen en silencio",
+            abstenciones.len(),
+            lista.join("; ")
+        )));
+    }
+    Ok(comp)
+}
+
+pub fn validar_composicion_html(c: &ComposicionHtmlPanel) -> Result<()> {
+    compilar_html_panel(c).map(|_| ())
+}
+
+pub fn op_composicion_html(id: &str, c: &ComposicionHtmlPanel) -> Result<commands::Edit> {
+    op_registro(id, "composicion_html", serde_json::to_value(c)?)
+}
+
+/// Video 3D programable (paquete 4): parámetros journalados; la
+/// escena del motor 3D propio se genera al componer (cámara
+/// orbital, producto procedural PBR, tarjetas UI 3D, τ horneado).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Video3dPanel {
+    pub start: u64,
+    pub video: douno_linear_render::video3d::Video3d,
+}
+
+pub fn validar_video_3d(v: &Video3dPanel) -> Result<()> {
+    v.video.generar().map_err(err)?;
+    Ok(())
+}
+
+pub fn op_video_3d(id: &str, v: &Video3dPanel) -> Result<commands::Edit> {
+    op_registro(id, "video_3d", serde_json::to_value(v)?)
 }
 
 // -------------------------------------------------------------- catálogo
@@ -1999,10 +2160,11 @@ pub fn catalogo() -> Value {
         // con nombre visible, sin desplegables ni texto infinito.
         // Cada modelado abre su superficie; el detalle vive ahí.
         "modelados": [
-            {"nombre": "Escenas", "piezas": ["Plantilla de escena", "Compartir plantillas", "Estilo por referencia", "Corrientes", "Importar flujo autorizado"]},
+            {"nombre": "Escenas", "piezas": ["Plantilla de escena", "Compartir plantillas", "Estilo por referencia", "Corrientes", "Importar flujo autorizado", "RAW de cámara y cine"]},
             {"nombre": "Color", "piezas": ["Color profesional", "Cuentagotas de escena", "Capas de ajuste", "Igualar cámaras"]},
             {"nombre": "Efectos", "piezas": ["Recorte por color", "Máscaras", "Seguimiento", "Transiciones", "Pila de efectos"]},
-            {"nombre": "Movimiento", "piezas": ["Estilo animado", "Plantilla motion", "Anuncio de mapa", "Anuncio de producto", "Expresiones y enlaces", "Escena 3D", "Composición por fotograma"]},
+            {"nombre": "Movimiento", "piezas": ["Estilo animado", "Plantilla motion", "Expresiones y enlaces", "Escena 3D", "Composición por fotograma"]},
+            {"nombre": "Anuncios", "piezas": ["Anuncio de mapa", "Anuncio de producto"]},
             {"nombre": "Sonido", "piezas": ["Limpieza de diálogo", "Volumen de la mezcla", "Subtítulos", "Transcribir voz a texto", "Alinear texto a la voz"]},
             {"nombre": "Entrega", "piezas": ["Entregar todo", "Presets con control de calidad", "Medición"]},
         ],
@@ -2020,6 +2182,7 @@ pub fn catalogo() -> Value {
             "unidad": d.metrica.unidad,
             "promete": d.invariantes,
         })).collect::<Vec<_>>(),
+        "raw": crate::raw_editor::inventario_frontera(),
         "operaciones_material": douno_media_io::motor::Operacion::TODAS.iter().map(|op| json!({
             "operacion": op.nombre(),
             "descripcion": op.descripcion_editor(),
@@ -2100,7 +2263,7 @@ pub fn catalogo() -> Value {
             entrada("tracked_mask","Máscara que sigue al sujeto","primitivas-mascara-trackeada","sigue el punto marcado cuadro a cuadro con evidencia; si se pierde, retiene la última posición y lo marca".into(),true,"sin evidencia o plano sin textura: se abstiene, no inventa posición"),
             entrada("tracking","Seguimiento de un punto","primitivas-preview/commit","marca un punto y lo sigue con precisión de fracción de píxel, con su evidencia guardada".into(),true,"marca o evidencia inválidas"),
             entrada("stabilization","Estabilización","primitivas-preview/commit","compensa el temblor cuadro a cuadro con zoom de seguridad y medición del temblor antes y después".into(),true,"la compensación no cubre el plano cuadro a cuadro"),
-            entrada("transition","Transiciones entre planos","primitivas-preview/commit","32 formas de pasar de un plano al siguiente, incluidas las de luma y la geodésica".into(),false,"los planos ya no son vecinos como cuando se aprobó"),
+            entrada("transition","Transiciones entre planos","primitivas-preview/commit","33 formas de pasar de un plano al siguiente, incluidas las de luma, la geodésica y el morphing con malla".into(),false,"los planos ya no son vecinos como cuando se aprobó"),
             entrada("freeze_reverse","Congelar, invertir y velocidad","primitivas-preview/commit","curva de velocidad en el tiempo propio del plano: congelar, invertir y acelerar con la voz ajustada".into(),true,"diálogo vinculado sin ajuste de audio equivalente"),
             entrada("title_keyframes","Título animado","primitivas-preview/commit","posición, escala y opacidad del título con claves en el tiempo de su plano".into(),true,"claves fuera de la duración del título"),
             entrada("blend_clip","Modos de fusión del plano (12)","panel Motion del clip","Normal, multiplicar, pantalla, superponer, sumar, diferencia, oscurecer, aclarar, tono, saturación, color y luminosidad".into(),true,"con pila de efectos activa el plano debe quedar en Normal"),
@@ -2117,6 +2280,10 @@ pub fn catalogo() -> Value {
             entrada("plantilla_escena","Plantilla de escena ajustable y compartible","panel-op plantilla_escena","escena por partes medidas que puedes mover si algo no ajusta, con velocidad y paleta del plan de adaptación; se comparte entre usuarios como archivo propio firmado, sin cuenta ni nube, y al importarla la personalizas con inventario de lo que se conserva".into(),true,"parte fija, movimiento fuera del cuadro medido o archivo alterado: se abstiene nombrándolo, nunca se pierde un elemento en silencio"),
             entrada("motion_mapa","Anuncio de mapa","panel-op motion_mapa","pin propio, barra de búsqueda que teclea el destino, mapa estilizado que se genera solo, ruta luminosa que se dibuja, tarjetas flotantes, cámara que orbita y lema al ritmo de la música; cambias destino, textos, colores, duración y ritmo y se rehace entero, igual en revisión y entrega".into(),true,"destino o textos fuera de cotas, carácter sin glifo en la fuente propia o anuncio fuera de la secuencia: se abstiene nombrándolo"),
             entrada("motion_anuncio","Anuncio de producto desde logo y fotos","panel-op motion_anuncio","con tu marca, tus fotos y tres beneficios arma el anuncio vertical completo: entrada de logo, producto en 3D que gira con su etiqueta, fotos con movimiento y botón final, todo cortado al ritmo y revisado por reglas de diseño medibles antes de aprobar".into(),true,"textos o fotos fuera de cotas, producto imposible o anuncio fuera de la secuencia: se abstiene nombrándolo"),
+            entrada("composicion_html","Composición desde HTML","panel-op composicion_html","escribe la composición como página declarativa (elementos con inicio, duración y pista; animaciones CSS) y EdiT la compila sin navegador a una timeline determinista: seek por fotograma exacto, plantillas de anuncio y de mapa listas, HDR por elemento sin recorte y el mismo cuadro en revisión y entrega".into(),true,"script, recurso externo o propiedad que no se puede honrar: se abstiene nombrándolo en el inventario, nunca se sustituye en silencio"),
+            entrada("video_3d","Video 3D de producto","panel-op video_3d","producto procedural (caja, bolsa, botella, esfera o toro) con materiales físicos y etiqueta generada, cámara orbital, tarjetas de interfaz flotantes en 3D, pedestal con sombras y animación en tiempo propio; cambias forma, textos, colores y órbita y se rehace entero".into(),true,"textos, duración, cámara o material fuera de cotas, o pieza fuera de la secuencia: se abstiene nombrándolo"),
+            entrada("morphing","Morphing entre planos","panel-op morphing","la forma del plano saliente se deforma hasta la del entrante con mallas por zona: correspondencia de puntos a mano o propuesta automática editable, máscara con borde suave por zona, recorte del área, interpolación en el tiempo propio con curva propia y seguimiento de los puntos durante el corte; fuera de las zonas solo disolución declarada".into(),true,"malla que se pliega, correspondencia sin evidencia o clips que ya no son vecinos: se abstiene nombrándolo, nunca disuelve en silencio"),
+            entrada("forma_rapida","Forma rápida: la forma que no existe","panel-op forma_rapida","biblioteca procedural de formas (estrella, corazón, engranaje, cápsula…), modelado desde una silueta dibujada o desde una foto sin IA, importación OBJ/glTF/.blend con inventario y plantillas compartibles firmadas; la forma nace en el editor, gira si quieres y se compone igual en revisión y entrega".into(),true,"silueta que se cruza, foto que no separa sujeto de fondo, plantilla alterada o modelo fuera de presupuesto: se abstiene con el motivo y el inventario de lo que no entra"),
             entrada("scene3d","Escena 3D (cámara, luces y materiales)","panel-op scene3d","objetos y modelos importados con materiales físicos, jerarquía padre-hijo, claves y expresiones por canal, sombras y suavizado de bordes".into(),true,"escena fuera de presupuesto, expresión que se sale de cotas o pieza fuera de la secuencia"),
             entrada("ingenieria_compositiva","Composición por fotograma, texto a la voz y flujo autorizado","ingenieria_compositiva: interpolar/resorte/secuencia, alinear_texto_voz, grafo tipado, manifiesto HLS/DASH","un elemento entra con resorte e interpolación por fotograma en su secuencia; la voz del video se transcribe a texto en español con proveedor local opcional y cues por programación dinámica con turnos para revisión; un texto ya transcrito se alinea a la voz medida palabra a palabra; las operaciones se ordenan como grafo tipado fusionando las puntuales en una pasada; un flujo propio o autorizado se importa eligiendo rendición con el motivo a la vista".into(),true,"sin voz medida no se inventan tiempos; grafo con ciclo o puertos mezclados se nombra; flujo protegido se rechaza y se ofrece importarlo como archivo por la vía oficial"),
             entrada("tipografia_cinetica","Tipografía cinética","panel de gráficos","texto animado por palabra y letra con curvas propias, compuesto igual en revisión y entrega".into(),true,"fuente o texto que no se puede componer tal cual: se nombra antes de aplicar"),
@@ -2126,6 +2293,7 @@ pub fn catalogo() -> Value {
             entrada("interop","Blender y After Effects sin perder elementos","importar/exportar desde el editor con inventario previo","Blender por OBJ con materiales o glTF; After Effects por JSON de claves y expresiones, LUT de color y plantilla firmada; antes de tocar el montaje ves qué se conserva, qué se transforma y qué no entra".into(),true,"formatos propietarios de proyecto no se abren: se dice y se ofrece la ruta abierta; texturas, skinning o expresiones sin equivalente quedan nombrados en el inventario, nunca perdidos en silencio"),
             entrada("intercambio_timeline","Intercambio de montaje (OTIO/EDL)","exportar/importar montaje","cortes de imagen hacia y desde otros editores, con los avisos de lo que no viaja mostrados antes de exportar".into(),false,"lo que el formato no representa (sonido, títulos, efectos) se nombra en los avisos, nunca se pierde en silencio"),
             entrada("motor","Cómo se procesa tu material","selector en el inspector","automático por defecto: trabaja el nuestro y la compatibilidad solo aparece donde aún no llegamos, declarada por material y operación".into(),false,"pedir una vía concreta que no cubre tu material se abstiene con el motivo; nunca se sustituye en silencio"),
+            entrada("raw_frontera","RAW de cámara y cine","importar RAW / inspeccionar RAW","foto RAW de Canon, Nikon, Sony, Fujifilm y Panasonic (CR2/CR3, NEF, ARW, RAF, RW2 y DNG) decodificada en el editor con demosaic propio a RGB16 lineal, con inventario firmado y control de calidad; RAW de cine Blackmagic, RED y Canon se reconoce y se inventaría el SDK propietario que instales tú, sin copiarlo".into(),false,"cámara o modo nuevo no cubierto, patrón de sensor fuera del demosaic propio o RAW de cine sin tu SDK instalado: se abstiene nombrándolo y nunca usa la vista previa incrustada en silencio"),
             entrada("medicion","Medición del material y del cuadro","inspector: medición por material; scopes del cuadro compuesto","duración, tamaño, cuadros y canales de cada material; volumen y picos del sonido; histograma, forma de onda y vectorscopio del cuadro tal como se verá".into(),false,"material no localizado, solo cabecera legible o volumen bajo el suelo de medición: se dice qué no se midió"),
             entrada("audio_cleanup","Limpieza de diálogo","primitivas-limpieza-dialogo","quita clics, zumbido de red, sibilancia y ruido, con volumen final y techo de picos".into(),false,"sin medición no se adivina la ganancia"),
             entrada("mezcla","Volumen de la mezcla del plan","plan aplicado de corrientes/estilo","la ganancia de volumen que fijó el plan aprobado, aplicada sobre la mezcla y deshacible con su transacción".into(),false,"ganancia fuera de cotas o plan que ya no es el aprobado"),
@@ -2739,5 +2907,42 @@ mod tests {
         let mut mal = e.clone();
         mal.ritmo_bpm = 999;
         assert!(validar_estilo_animado(&mal).is_err());
+    }
+
+    #[test]
+    fn html_y_video3d_journalados_y_componen() {
+        // HTML: plantilla anuncio compilada a capas motion con offset.
+        let c = ComposicionHtmlPanel {
+            start: 30,
+            html: motion::html::plantilla_anuncio_html("EdiT", &["Rapido"], "Pruébalo"),
+            ancho: 1080,
+            alto: 1920,
+            fps: 30,
+            duracion_s: 10.,
+        };
+        let registro = registro_de(op_composicion_html("html-1", &c).unwrap());
+        assert_eq!(registro.clase, "composicion_html");
+        assert!(!registro.motivos.is_empty());
+        let capas = capas_de_registros(&[registro.clone()], 330).unwrap();
+        assert!(capas.len() >= 6 && capas.iter().all(|l| l.start >= 30));
+        assert!(capas_de_registros(&[registro], 100).is_err());
+        // Script = abstención nombrada al aprobar, no sustitución.
+        let mut malo = c.clone();
+        malo.html = "<div><script>x()</script></div>".into();
+        assert!(op_composicion_html("html-2", &malo).is_err());
+        // Video 3D: escena del motor propio por escenas_de_registros.
+        let v = Video3dPanel {
+            start: 10,
+            video: douno_linear_render::video3d::Video3d {
+                duracion: 90,
+                ..Default::default()
+            },
+        };
+        let registro = registro_de(op_video_3d("v3d-1", &v).unwrap());
+        assert_eq!(registro.clase, "video_3d");
+        let escenas = crate::panel3d::escenas_de_registros(&[registro.clone()], 100).unwrap();
+        assert_eq!(escenas.len(), 1);
+        assert_eq!((escenas[0].start, escenas[0].end), (10, 100));
+        assert!(crate::panel3d::escenas_de_registros(&[registro], 50).is_err());
     }
 }

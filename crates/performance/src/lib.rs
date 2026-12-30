@@ -14,3 +14,6 @@ impl Governor{pub fn new(policy:Policy)->Self{Self{policy,ewma_ms:None,slow:0,fa
 #[cfg(test)]mod governor_tests{use super::*;#[test]fn sustained(){let mut g=Governor::new(choose(8,Some(8192)));for _ in 0..7{g.observe(100.,33.);}assert_eq!(g.policy.preview_max_side,960);g.observe(100.,33.);assert_eq!(g.policy.preview_max_side,640);}}
 
 pub mod planificador;
+
+/// Presupuesto VRAM: caché LRU, tiles ante OOM, recibo NOT_MEASURED.
+pub mod vram;

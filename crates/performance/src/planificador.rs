@@ -182,7 +182,7 @@ pub fn estimar_con(
             Some(computo + transferencia_ns + c.despacho_gpu_ns),
             Some(computo),
             Some(
-                s.pixeles.saturating_mul(16 * s.clase.planos(true))
+                s.pixeles.saturating_mul(Precision::Fp32.bytes_per_pixel() * s.clase.planos(true))
                     + if frontera == Frontera::ZeroCopyDxgi {
                         0
                     } else {
@@ -208,7 +208,7 @@ pub fn estimar_con(
         } else {
             0.0
         },
-        memoria_cpu_bytes: s.pixeles.saturating_mul(16 * s.clase.planos(false)),
+        memoria_cpu_bytes: s.pixeles.saturating_mul(Precision::Fp32.bytes_per_pixel() * s.clase.planos(false)),
         memoria_gpu_bytes,
         ancho_banda_bytes_s: if transferencia_ns > 0.0 {
             bytes as f64 * 1e9 / transferencia_ns
@@ -216,7 +216,7 @@ pub fn estimar_con(
             0.0
         },
         intensidad_aritmetica: {
-            let movidos = s.pixeles.saturating_mul(16 * s.clase.planos(false));
+            let movidos = s.pixeles.saturating_mul(Precision::Fp32.bytes_per_pixel() * s.clase.planos(false));
             if movidos > 0 {
                 trabajo / movidos as f64
             } else {
@@ -227,7 +227,7 @@ pub fn estimar_con(
             .roofline_cpu()
             .evaluar(
                 trabajo,
-                s.pixeles.saturating_mul(16 * s.clase.planos(false)),
+                s.pixeles.saturating_mul(Precision::Fp32.bytes_per_pixel() * s.clase.planos(false)),
             )
             .2,
         cuello_gpu: gpu_disponible.then(|| {
@@ -256,6 +256,13 @@ pub struct Presupuesto {
 impl Presupuesto {
     /// Plazo de vista: fracción del intervalo de fotograma que el
     /// grafo puede ocupar (el resto es decodificación y presentación).
+    /// Presupuesto VRAM equivalente (reserva declarada aparte);
+    /// `None` si no hay límite GPU declarado.
+    pub fn vram_budget(&self, reserved_bytes: u64) -> Option<crate::vram::VramBudget> {
+        self.memoria_gpu_max
+            .map(|cap| crate::vram::VramBudget::new(cap, reserved_bytes))
+    }
+
     pub fn vista(fps: f64, fraccion: f64) -> Self {
         Self {
             plazo_ns: (fps > 0.0 && fraccion > 0.0).then(|| 1e9 / fps * fraccion),
@@ -320,6 +327,22 @@ impl Costos {
 pub enum Precision {
     Fp16,
     Fp32,
+}
+
+impl Precision {
+    /// Bytes reales por píxel RGBA residente: FP16 es binary16
+    /// (8 B/px, `rgba16float`), no cuantización simulada sobre f32.
+    pub const fn bytes_per_pixel(self) -> u64 {
+        match self {
+            Precision::Fp16 => 8,
+            Precision::Fp32 => 16,
+        }
+    }
+    /// Memoria residente de `planos` planos de `pixeles` en esta
+    /// precisión: la cifra que el presupuesto VRAM debe admitir.
+    pub fn memoria_residente(self, pixeles: u64, planos: u64) -> u64 {
+        pixeles.saturating_mul(self.bytes_per_pixel() * planos.max(1))
+    }
 }
 
 pub fn elegir_precision(clase: ClaseOp, operaciones: u32, hdr: bool) -> Precision {

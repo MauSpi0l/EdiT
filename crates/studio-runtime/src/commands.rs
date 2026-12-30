@@ -32,7 +32,7 @@ const MAX_REQUEST: u64 = 256 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
-    SetTransition{a:String,b:String,spec:Option<douno_linear_render::dissolve::Spec>},
+    SetTransition{a:String,b:String,spec:Option<douno_linear_render::dissolve::Spec>,#[serde(default,skip_serializing_if="Option::is_none")]morph:Option<Box<douno_linear_render::morphing::Morph>>},
     IndexMarker{frame:u64,text:Option<String>},
     DefineRole{id:String,label:crate::roles::Label}, AssignRole{id:String,role:String},
     Assembly { prefix:String, cuts:Vec<i64>, remove:Vec<[i64;2]> },
@@ -278,7 +278,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::ActivateSequence{id}=>structure::activate(d,id)?,
             Edit::PermuteVideo{track,ids,order}=>structure::permute(d,track,ids,order)?,
             Edit::IndexMarker{frame,text}=>crate::roles::mark(d,*frame,text.as_deref())?,
-            Edit::SetTransition{a,b,spec}=>crate::transitions::set(d,a,b,*spec)?,
+            Edit::SetTransition{a,b,spec,morph}=>crate::transitions::set_morph(d,a,b,*spec,morph.clone())?,
             Edit::DefineRole{id,label}=>crate::roles::define(d,id,label)?, Edit::AssignRole{id,role}=>crate::roles::assign(d,id,role)?,
             Edit::StackVideo{id,new_track}=>structure::stack(d,id,new_track)?,
             Edit::CameraCuts{prefix,start,end,angles,cuts}=>structure::camera_cuts(d,prefix,*start,*end,angles,cuts)?,

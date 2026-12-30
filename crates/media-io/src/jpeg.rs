@@ -775,7 +775,10 @@ fn plano_componente(c: &Componente, quant: &[i32; 64]) -> Vec<u8> {
 }
 
 fn tabla<'a>(tablas: &'a [Option<Huffman>; 4], id: usize, clase: &str) -> Result<&'a Huffman> {
-    tablas[id].as_ref().ok_or_else(|| {
+    // El SOS declara la tabla en un nibble (0–15) pero solo existen
+    // 4: un archivo hostil con id ≥4 debe abstenerse nombrado, no
+    // panicar por índice (hallazgo del fuzz del paquete 3).
+    tablas.get(id).and_then(|t| t.as_ref()).ok_or_else(|| {
         err_jpeg(format!(
             "JPEG: el barrido usa la tabla Huffman {clase} {id}, que el archivo no define (DHT)"
         ))

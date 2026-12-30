@@ -1,9 +1,12 @@
 # Portable deployment: no admin, download, global PATH change or policy bypass.
+# No hashes typed by the user: identity is verified internally against
+# BUILD-RECEIPT.json inside the bundle. The Expected* parameters stay
+# only as an optional extra check for automation that already has them.
 [CmdletBinding()]
 param(
- [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{40}$')][string]$ExpectedCommit,
- [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedExecutableSha256,
- [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedPresenterSha256,
+ [ValidatePattern('^[a-fA-F0-9]{40}$')][string]$ExpectedCommit,
+ [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedExecutableSha256,
+ [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedPresenterSha256,
  [string]$BundleRoot = (Split-Path $PSScriptRoot -Parent),
  [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'BY-MAUCHRYS\Studio'),
  [Parameter(Mandatory)][string]$Ffmpeg,
@@ -23,6 +26,13 @@ $exe = Regular (Join-Path $bundle 'target\release\douno-studio.exe')
 $presenter = Regular (Join-Path $bundle 'target\release\edit-hdr-presenter.exe')
 $receiptPath = Regular (Join-Path $bundle 'BUILD-RECEIPT.json')
 $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+# Internal verification: the receipt inside the bundle declares the
+# identity; the user never types a commit or a hash. Anything the
+# receipt does not declare in the expected shape stops the install.
+if ([string]$receipt.source_commit -notmatch '^[a-fA-F0-9]{40}$' -or [string]$receipt.executable_sha256 -notmatch '^[a-fA-F0-9]{64}$' -or [string]$receipt.presenter_sha256 -notmatch '^[a-fA-F0-9]{64}$' -or [string]$receipt.lock_sha256 -notmatch '^[a-fA-F0-9]{64}$') { throw 'Build receipt does not declare a verifiable identity' }
+if (-not $ExpectedCommit) { $ExpectedCommit = [string]$receipt.source_commit }
+if (-not $ExpectedExecutableSha256) { $ExpectedExecutableSha256 = [string]$receipt.executable_sha256 }
+if (-not $ExpectedPresenterSha256) { $ExpectedPresenterSha256 = [string]$receipt.presenter_sha256 }
 $actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
 if ($receipt.source_commit -ne $ExpectedCommit -or $receipt.executable_sha256 -ne $ExpectedExecutableSha256 -or $actual -ne $ExpectedExecutableSha256) { throw 'Build identity or executable hash mismatch' }
 if ((Get-Item -LiteralPath $exe).Length -ne [long]$receipt.executable_bytes) { throw 'Executable size mismatch' }
@@ -36,6 +46,16 @@ $files = @('BUILD-RECEIPT.json','LICENSE-INVENTORY.json','Cargo.lock','LICENSE-M
 foreach ($relative in $files) { $null = Regular (Join-Path $bundle $relative) }
 $inventory = Get-Content -LiteralPath (Join-Path $bundle 'LICENSE-INVENTORY.json') -Raw | ConvertFrom-Json
 if ($inventory.source_commit -ne $ExpectedCommit) { throw 'License inventory identity mismatch' }
+# Third-party license texts travel with the install, not just the
+# THIRD_PARTY.md index: the whole third_party tree must be present.
+$thirdParty = Join-Path $bundle 'third_party'
+$thirdPartyItem = Get-Item -LiteralPath $thirdParty -ErrorAction Stop
+if (-not $thirdPartyItem.PSIsContainer -or ($thirdPartyItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'third_party license tree missing from bundle' }
+$licenseFiles = @(Get-ChildItem -LiteralPath $thirdParty -Recurse -File)
+if ($licenseFiles.Count -eq 0) { throw 'third_party license tree is empty' }
+foreach ($licenseFile in $licenseFiles) {
+ if ($licenseFile.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "License file is a reparse point: $($licenseFile.FullName)" }
+}
 $root = [IO.Path]::GetFullPath($InstallRoot)
 [IO.Directory]::CreateDirectory($root) | Out-Null
 if ((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Installation root is a reparse point' }
@@ -49,18 +69,27 @@ try {
  foreach ($relative in $files) {
   Copy-Item -LiteralPath (Regular (Join-Path $bundle $relative)) -Destination (Join-Path $stage (Split-Path -Path $relative -Leaf))
  }
+ foreach ($licenseFile in $licenseFiles) {
+  $relativeLicense = $licenseFile.FullName.Substring($bundle.Length).TrimStart('\','/')
+  $licenseDest = Join-Path $stage $relativeLicense
+  [IO.Directory]::CreateDirectory((Split-Path -Path $licenseDest -Parent)) | Out-Null
+  Copy-Item -LiteralPath $licenseFile.FullName -Destination $licenseDest
+ }
  if ((Get-FileHash -LiteralPath (Join-Path $stage 'douno-studio.exe') -Algorithm SHA256).Hash -ne $ExpectedExecutableSha256) { throw 'Copied executable hash mismatch' }
  if ((Get-FileHash -LiteralPath (Join-Path $stage 'edit-hdr-presenter.exe') -Algorithm SHA256).Hash -ne $ExpectedPresenterSha256) { throw 'Copied presenter hash mismatch' }
- if ($SpeechRoot -or $ExpectedSpeechSha256) {
-  if (!$SpeechRoot -or !$ExpectedSpeechSha256) { throw 'Missing speech package or executable checksum' }
+ if ($ExpectedSpeechSha256 -and !$SpeechRoot) { throw 'Speech checksum given without speech package' }
+ if ($SpeechRoot) {
   $speech = Join-Path $stage 'speech'
   [IO.Directory]::CreateDirectory($speech) | Out-Null
+  # Known model/license hashes are verified internally; the speech
+  # executable hash is only checked when automation supplies it.
   $checks = @{
-   'whisper-cli.exe' = $ExpectedSpeechSha256
    'ggml-tiny.bin' = 'be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21'
    'ggml-base.bin' = '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe'
    'LICENSE-Whisper' = 'b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d'
   }
+  if ($ExpectedSpeechSha256) { $checks['whisper-cli.exe'] = $ExpectedSpeechSha256 }
+  else { Copy-Item -LiteralPath (Regular (Join-Path $SpeechRoot 'whisper-cli.exe')) -Destination (Join-Path $speech 'whisper-cli.exe') }
   foreach ($name in $checks.Keys) {
    $copy = Join-Path $speech $name
    Copy-Item -LiteralPath (Regular (Join-Path $SpeechRoot $name)) -Destination $copy

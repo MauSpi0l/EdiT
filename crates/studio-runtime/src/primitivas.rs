@@ -47,7 +47,7 @@ pub const CLASES_CLIP: [&str; 6] = [
 /// Clases atadas a un item gráfico (título/composición), sin fuente de
 /// medio: el item es la identidad y su duración acota los keyframes.
 pub const CLASES_GRAFICO: [&str; 1] = ["title_keyframes"];
-pub const CLASES_SECUENCIA: [&str; 18] = [
+pub const CLASES_SECUENCIA: [&str; 23] = [
     "audio_cleanup",
     "transition",
     "style_reference",
@@ -82,6 +82,16 @@ pub const CLASES_SECUENCIA: [&str; 18] = [
     // multi-instancia; la escena se genera al componer.
     "motion_mapa",
     "motion_anuncio",
+    // RAW foto importado (ver `raw_editor`): multi-instancia;
+    // procedencia, QC e inventario firmado, sin hornear píxeles.
+    "raw_frontera",
+    // Paquete 4: composición HTML declarativa y video 3D programable.
+    "composicion_html",
+    "video_3d",
+    // Paquete 5 (ver `morph_formas`): morphing atado al clip
+    // saliente como transition; forma rápida multi-instancia.
+    "morphing",
+    "forma_rapida",
 ];
 
 /// Ámbito de una clase del journal, derivado de las enumeraciones
@@ -1133,8 +1143,21 @@ fn validar_payload(r: &Registro, frames: Option<u64>) -> Result<()> {
             if t.a.is_empty() || t.b.is_empty() || t.a == t.b || !t.spec.valid() {
                 return Err(err("Transición inválida"));
             }
+            if t.spec.kind == douno_linear_render::dissolve::Kind::Morphing {
+                return Err(err(
+                    "El morphing entra por su clase con la malla aprobada, no como transición sin correspondencia",
+                ));
+            }
             if r.item.as_deref() != Some(t.a.as_str()) {
                 return Err(err("La transición se ata a su clip saliente"));
+            }
+        }
+        "morphing" => {
+            let p: crate::morph_formas::PiezaMorphing =
+                serde_json::from_value(r.payload.clone())?;
+            crate::morph_formas::validar_morphing(&p)?;
+            if r.item.as_deref() != Some(p.a.as_str()) {
+                return Err(err("El morphing se ata a su clip saliente"));
             }
         }
         "style_reference" => {
@@ -1165,11 +1188,12 @@ fn validar_payload(r: &Registro, frames: Option<u64>) -> Result<()> {
             let p: PistaSubtitulos = serde_json::from_value(r.payload.clone())?;
             validar_pista(&p)?;
         }
-        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" => {
-            crate::panel::validar_payload(&r.clase, &r.payload)?;
-        }
-        "motor" => {
+        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "forma_rapida" => {
+                "motor" => {
             crate::panel_motor::validar_payload(&r.payload)?;
+        }
+        "raw_frontera" => {
+            crate::raw_editor::validar_payload(&r.payload)?;
         }
         "entrega_nativa" => {
             let e: EntregaNativa = serde_json::from_value(r.payload.clone())?;
@@ -1257,7 +1281,7 @@ pub fn validar(d: &migration::Document, r: &Registro, exigir_desbloqueado: bool)
         ));
     }
     let mut frames = None;
-    if r.es_de_clip() || r.clase == "transition" {
+    if r.es_de_clip() || r.clase == "transition" || r.clase == "morphing" {
         let id = r.item.as_deref().ok_or("Primitiva de clip sin item")?;
         let item = d
             .sequence
@@ -1369,7 +1393,7 @@ pub fn validate_all(d: &migration::Document) -> Result<()> {
                 }
             }
         }
-        if r.clase == "transition" {
+        if r.clase == "transition" || r.clase == "morphing" {
             // El puente real debe seguir siendo el aprobado: cambiar la
             // transición por otra vía invalida el registro en vez de
             // dejar un motivo mintiendo sobre el montaje.
@@ -1378,10 +1402,17 @@ pub fn validate_all(d: &migration::Document) -> Result<()> {
                 a: String,
                 b: String,
                 spec: douno_linear_render::dissolve::Spec,
+                #[serde(default)]
+                morph: Option<Box<douno_linear_render::morphing::Morph>>,
             }
             let t: Transicion = serde_json::from_value(r.payload.clone())?;
             let cuts = crate::transitions::cuts(d)?;
-            if cuts.get(&t.a) != Some(&(t.b, t.spec)) {
+            let esperado = crate::transitions::Corte {
+                b: t.b,
+                spec: t.spec,
+                morph: t.morph,
+            };
+            if cuts.get(&t.a) != Some(&esperado) {
                 return Err(err(
                     "La transición aprobada ya no es el puente del montaje; quita o reaprueba el registro",
                 ));
@@ -1401,20 +1432,23 @@ pub(crate) fn set(d: &mut migration::Document, r: &Registro) -> Result<()> {
             && !(e.clase == r.clase
                 && e.item == r.item
                 && r.clase != "transition"
+                && r.clase != "morphing"
                 && !crate::panel::CLASES_PANEL.contains(&r.clase.as_str()))
     });
     if entries.len() >= MAX_REGISTROS {
         return Err(err("Presupuesto de primitivas: 64"));
     }
-    if r.clase == "transition" {
+    if r.clase == "transition" || r.clase == "morphing" {
         #[derive(Deserialize)]
         struct Transicion {
             a: String,
             b: String,
             spec: douno_linear_render::dissolve::Spec,
+            #[serde(default)]
+            morph: Option<Box<douno_linear_render::morphing::Morph>>,
         }
         let t: Transicion = serde_json::from_value(r.payload.clone())?;
-        crate::transitions::set(d, &t.a, &t.b, Some(t.spec))?;
+        crate::transitions::set_morph(d, &t.a, &t.b, Some(t.spec), t.morph)?;
     }
     if r.clase == "subtitle_track" {
         // La pista aprobada se escribe en la misma transacción, citada
@@ -1462,14 +1496,17 @@ pub(crate) fn remove(d: &mut migration::Document, id: &str) -> Result<()> {
             }
         }
     }
-    if r.clase == "transition" {
+    if r.clase == "transition" || r.clase == "morphing" {
         #[derive(Deserialize)]
         struct Transicion {
             a: String,
             b: String,
             spec: douno_linear_render::dissolve::Spec,
+            #[serde(default)]
+            morph: Option<Box<douno_linear_render::morphing::Morph>>,
         }
         let t: Transicion = serde_json::from_value(r.payload.clone())?;
+        let _ = t.morph;
         crate::transitions::set(d, &t.a, &t.b, None)?;
     }
     if r.clase == "cuentagotas" {
@@ -1515,6 +1552,7 @@ pub(crate) fn duplicate(d: &mut migration::Document, id: &str, new_id: &str) -> 
     let original = entries[i].clone();
     if crate::pila::CLASES_UNICAS.contains(&original.clase.as_str())
         || original.clase == "transition"
+        || original.clase == "morphing"
     {
         return Err(err(format!(
             "«{}» es único en su ámbito y no se duplica; reaplica la función para sustituirlo declarando el cambio",
@@ -1544,7 +1582,7 @@ pub(crate) fn set_enabled(d: &mut migration::Document, id: &str, enabled: bool) 
         .ok_or_else(|| err(format!("Efecto desconocido en la pila: {id}")))?;
     if matches!(
         r.clase.as_str(),
-        "subtitle_track" | "transition" | "motor" | "style_reference" | "corrientes"
+        "subtitle_track" | "transition" | "morphing" | "motor" | "style_reference" | "corrientes" | "raw_frontera"
     ) {
         return Err(err(format!(
             "«{}» no se apaga con bypass porque su efecto ya vive en el montaje; quítalo o deshaz su transacción",
@@ -1713,8 +1751,10 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
             };
             motivos_pista(&p)
         }
-        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" => crate::panel::motivos_de(clase, payload),
+        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" => crate::panel::motivos_de(clase, payload),
+        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "morphing" | "forma_rapida" => crate::panel::motivos_de(clase, payload),
         "motor" => crate::panel_motor::motivos_de(payload),
+        "raw_frontera" => crate::raw_editor::motivos_de(payload),
         "entrega_nativa" => {
             let Ok(e) = serde_json::from_value::<EntregaNativa>(payload.clone()) else {
                 return vec![];
@@ -2552,7 +2592,9 @@ fn opciones_nativas_interna(
     }
     for r in registros.iter().filter(|r| r.enabled) {
         match r.clase.as_str() {
-            "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" => {}
+            "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "raw_frontera" | "composicion_html" | "video_3d" => {}
+            "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "forma_rapida" => {}
+            "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "forma_rapida" => {}
             "color_profesional" => {
                 let g: douno_linear_render::residencia::Grafo =
                     serde_json::from_value(r.payload.clone())?;
@@ -2690,13 +2732,15 @@ fn opciones_nativas_interna(
                     zoom_ppm: e.zoom_ppm,
                 });
             }
-            "transition" => {
+            "transition" | "morphing" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Transicion {
                     a: String,
                     b: String,
                     spec: douno_linear_render::dissolve::Spec,
+                    #[serde(default)]
+                    morph: Option<Box<douno_linear_render::morphing::Morph>>,
                 }
                 let t: Transicion = serde_json::from_value(r.payload.clone())?;
                 let (_, fin_a) = rango_item(&t.a)?;
@@ -2710,6 +2754,7 @@ fn opciones_nativas_interna(
                 opciones.transiciones.push(TransicionNativa {
                     corte: inicio_b,
                     spec: t.spec,
+                    morph: t.morph,
                 });
             }
             "tracking" => {

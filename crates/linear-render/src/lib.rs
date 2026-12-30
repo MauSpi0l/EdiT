@@ -2,6 +2,8 @@
 pub mod compositor;
 pub mod layer_fx;
 pub mod dissolve;
+pub mod morphing;
+pub mod formas;
 mod mosh;
 pub mod clip_fx;
 mod bridge;
@@ -30,6 +32,7 @@ pub mod raster_mask;
 pub mod graphic_matte;
 pub mod spatial_title;
 pub mod scene3d;
+pub mod video3d;
 pub mod retime;
 pub mod adaptive_master;
 pub mod framing;

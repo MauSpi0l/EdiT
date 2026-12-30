@@ -8,6 +8,7 @@ description = "Deterministic, offline editing analysis: reviewable proposals, mu
 
 [dependencies]
 serde.workspace = true
+douno-motion-graphics = { path = "../motion-graphics" }
 
 [dev-dependencies]
 serde_json.workspace = true

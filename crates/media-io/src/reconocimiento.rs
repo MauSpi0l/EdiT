@@ -21,6 +21,13 @@
 //! Para el material de cámara que `camara::inspeccionar` ya
 //! demuxa (MP4/MOV/MKV/MXF y derivados) se delega en él; su
 //! tabla medida decide qué pistas son decodificables nativas.
+//!
+//! RAW foto (CR2/CR3/NEF/ARW/RAF/RW2/DNG) y RAW de cine
+//! (BRAW/R3D/Cinema RAW Light) se reconocen antes que el sniff
+//! genérico —un CR2 es TIFF y un CRM es ISO-BMFF— delegando en
+//! la frontera aislada `douno-raw-frontera`: la foto se decodifica
+//! en el editor con demosaic propio y el RAW de cine se abstiene
+//! nombrando el SDK propietario que la persona debe instalar.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -398,6 +405,21 @@ fn le64(b: &[u8], at: usize) -> Option<u64> {
 pub fn reconocer(path: &Path) -> Result<InfoReconocida, String> {
     let cab = Cabecera::abrir(path)?;
     let b = &cab.datos;
+    // RAW antes que el sniff genérico: CR2/NEF/ARW/RW2/DNG son
+    // TIFF, CR3/CRM son ISO-BMFF y BRAW es QuickTime sin ftyp.
+    // La cola acotada solo se lee si la cabeza sugiere índice al
+    // final (crx o wide+mdat), vía reconocer_path.
+    let raw = if (b.get(4..8) == Some(b"ftyp".as_slice())
+        && b.get(8..12) == Some(b"crx ".as_slice()))
+        || (b.get(4..8) == Some(b"wide".as_slice()) && b.get(12..16) == Some(b"mdat".as_slice()))
+    {
+        douno_raw_frontera::reconocer_path(path)
+    } else {
+        douno_raw_frontera::reconocer_bytes(b, &[])
+    };
+    if let Some(raw) = raw {
+        return Ok(reconocer_raw(raw));
+    }
     if b.starts_with(b"YUV4MPEG2") {
         return Ok(reconocer_y4m(path, b));
     }
@@ -434,6 +456,83 @@ pub fn reconocer(path: &Path) -> Result<InfoReconocida, String> {
             )
         }),
     }
+}
+
+/// RAW foto/cine desde la frontera aislada, en el vocabulario del
+/// reconocimiento universal. La foto entra como decodificable en
+/// el editor (demosaic propio); el RAW de cine se abstiene
+/// nombrando el SDK propietario instalado por la persona.
+fn reconocer_raw(raw: douno_raw_frontera::ReconocimientoRaw) -> InfoReconocida {
+    let foto = raw.formato.es_foto();
+    let mut info = InfoReconocida::nueva(
+        raw.formato.nombre_editor(),
+        raw.formato.id(),
+        if foto {
+            Familia::Imagen
+        } else {
+            Familia::Video
+        },
+        None,
+    );
+    let codec = match raw.formato {
+        douno_raw_frontera::FormatoRaw::Braw => "Blackmagic RAW",
+        douno_raw_frontera::FormatoRaw::R3d => "REDCODE RAW",
+        douno_raw_frontera::FormatoRaw::Crm => "Canon Cinema RAW Light (CRX)",
+        f => f.nombre_editor(),
+    };
+    let estado = if foto && douno_raw_frontera::FRONTERA_FOTO_COMPILADA {
+        EstadoPista::DecodificableNativo
+    } else if foto {
+        EstadoPista::reconocido(
+            format!(
+                "{} reconocido por contenido; esta compilación no trae la frontera de decodificación RAW foto",
+                raw.formato.nombre_editor()
+            ),
+            "compilar con la frontera RAW foto (rawler LGPL-2.1 aislado, aviso en third_party/rawler/)",
+        )
+    } else {
+        let sdk = raw.formato.sdk().expect("RAW de cine con SDK");
+        EstadoPista::reconocido(
+            format!(
+                "{} reconocido por contenido; decodificarlo exige tu {} instalado por ti ({}), que EdiT no copia ni redistribuye",
+                raw.formato.nombre_editor(),
+                sdk.nombre_editor(),
+                sdk.variable_entorno()
+            ),
+            format!(
+                "instalar el {} desde el fabricante y declarar su carpeta en {}; el puente se certifica por plataforma con el SDK real",
+                sdk.nombre_editor(),
+                sdk.variable_entorno()
+            ),
+        )
+    };
+    let mut pista = PistaReconocida::nueva(
+        if foto {
+            TipoPista::Imagen
+        } else {
+            TipoPista::Video
+        },
+        codec,
+        estado,
+    );
+    pista.ancho = raw.ancho;
+    pista.alto = raw.alto;
+    pista.detalle = raw.detalle.clone();
+    info.pistas.push(pista);
+    // En RAW de cine no se enumeran audio/código de tiempo sin el
+    // SDK: la ausencia de esas pistas no se afirma.
+    info.pistas_completas = foto;
+    if let (Some(marca), Some(modelo)) = (&raw.marca, &raw.modelo) {
+        info.notas.push(format!("cámara {marca} {modelo}"));
+    }
+    info.notas.push(format!("evidencia: {}", raw.evidencia));
+    if foto {
+        info.notas.push(
+            "demosaic propio (Bayer/X-Trans) sobre el plano del sensor; RGB16 lineal de cámara"
+                .into(),
+        );
+    }
+    info
 }
 
 fn reconocer_kind(path: &Path, cab: &Cabecera, kind: Kind) -> Result<InfoReconocida, String> {

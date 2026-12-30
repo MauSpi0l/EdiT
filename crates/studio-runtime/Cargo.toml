@@ -20,6 +20,7 @@ unicode-bidi = "=0.3.18"
 unicode-script = "=0.5.7"
 douno-linear-render = { path = "../linear-render" }
 douno-media-io.workspace = true
+douno-raw-frontera = { path = "../raw-frontera" }
 douno-corrientes = { path = "../corrientes" }
 douno-export.workspace = true
 douno-style-reference = { path = "../style-reference" }

@@ -2,6 +2,8 @@
 pub mod geometry;
 pub mod director;
 pub mod mapa;
+pub mod html;
+pub mod render_rgb;
 use serde::{Deserialize,Serialize};
 #[derive(Clone,Copy,Debug,PartialEq,Serialize,Deserialize)]
 pub struct Key { pub frame:u64,pub value:f32,#[serde(default="default_ease")] pub bezier:[f32;4] }

@@ -659,7 +659,7 @@ pub struct EfectoNativo {
 /// `[corte − head, corte + tail)` debe caber en los dos segmentos y
 /// no solapar otra transición, y los handles deben existir en la
 /// fuente: si no, abstención nombrando el corte antes de crear
-/// archivos. El menú entero (32/32) compone con la misma semántica
+/// archivos. El menú entero (33/33) compone con la misma semántica
 /// del puente del editor: `Slit`/`Echo` leen los cuadros vecinos
 /// reales clampados al segmento, `Flow` estima el flujo entre los
 /// cuadros del corte y deforma la mezcla, y `Ramp` remuestrea la
@@ -671,6 +671,8 @@ pub struct EfectoNativo {
 pub struct TransicionNativa {
     pub corte: u64,
     pub spec: dissolve::Spec,
+    /// Malla de morphing cuando `spec.kind == Morphing`.
+    pub morph: Option<Box<douno_linear_render::morphing::Morph>>,
 }
 
 /// Estabilización journalada (`stabilization`) del segmento que
@@ -1471,6 +1473,7 @@ struct MezclaTransicion {
     seg_entrante: usize,
     indice: u64,
     spec: dissolve::Spec,
+    morph: Option<Box<douno_linear_render::morphing::Morph>>,
     /// Corte e inicio de ventana: `Flow` estima entre los cuadros
     /// del corte y `Ramp` remuestrea desde el inicio, como el puente.
     corte: u64,
@@ -1517,6 +1520,19 @@ fn validar_transiciones(
     }
     for transicion in &opciones.transiciones {
         let (corte, spec) = (transicion.corte, transicion.spec);
+        if spec.kind == dissolve::Kind::Morphing {
+            match &transicion.morph {
+                Some(m) => m.validar().map_err(|e| {
+                    format!("abstención de motor: morphing en el corte {corte}: {e}")
+                })?,
+                None => {
+                    return Err(format!(
+                        "abstención de motor: morphing en el corte {corte} sin malla aprobada; no se disuelve en silencio"
+                    )
+                    .into());
+                }
+            }
+        }
         if !spec.valid() {
             return Err(format!(
                 "abstención de motor: transición en el corte {corte} fuera de cotas"
@@ -1588,6 +1604,7 @@ fn validar_transiciones(
                         seg_entrante: i + 1,
                         indice,
                         spec,
+                        morph: transicion.morph.clone(),
                         corte,
                         inicio,
                     },
@@ -3003,13 +3020,10 @@ pub fn render_con(
     if samples > SR as usize * 1800 {
         return Err("native export duration limit".into());
     }
-    let (mut w, mut h) = (p.profile.width as usize, p.profile.height as usize);
-    if draft {
-        while w.max(h) > 640 {
-            w = (w / 2).max(2) & !1;
-            h = (h / 2).max(2) & !1;
-        }
-    }
+    // Misma regla de calidad que acuña el RenderPlan: preview
+    // (borrador) y export no pueden divergir en dimensiones.
+    let calidad = crate::render_plan::Calidad::desde_perfil(&p.profile, draft);
+    let (w, h) = (calidad.ancho as usize, calidad.alto as usize);
     // Color, subtítulos, fundido y títulos también se validan
     // antes de crear nada.
     let lut = lut_compuesta(opciones)?;
@@ -3289,17 +3303,43 @@ pub fn render_con(
                         }
                     }
                     let mut mezcla_px = vec![compositor::Pixel::default(); w * h];
-                    dissolve::compose(
-                        mezcla.spec,
-                        mezcla.indice,
-                        w,
-                        h,
-                        &a,
-                        &b,
-                        &mut mezcla_px,
-                        &mut campos_transicion,
-                        &|| false,
-                    )?;
+                    if mezcla.spec.kind == dissolve::Kind::Morphing {
+                        let morph = mezcla.morph.as_deref().ok_or(
+                            "abstención de motor: morphing sin malla aprobada",
+                        )?;
+                        let progreso = if mezcla.spec.duration > 1 {
+                            mezcla.indice as f32 / (mezcla.spec.duration - 1) as f32
+                        } else {
+                            1.
+                        };
+                        let (saliente, entrante, progreso) = if mezcla.spec.reverse {
+                            (&b, &a, 1. - progreso)
+                        } else {
+                            (&a, &b, progreso)
+                        };
+                        douno_linear_render::morphing::componer_morph(
+                            morph,
+                            progreso,
+                            w,
+                            h,
+                            saliente,
+                            entrante,
+                            &mut mezcla_px,
+                            &|| false,
+                        )?;
+                    } else {
+                        dissolve::compose(
+                            mezcla.spec,
+                            mezcla.indice,
+                            w,
+                            h,
+                            &a,
+                            &b,
+                            &mut mezcla_px,
+                            &mut campos_transicion,
+                            &|| false,
+                        )?;
+                    }
                     if mezcla.spec.kind == dissolve::Kind::Flow {
                         flujo_transicion.warp(
                             &a,
@@ -4327,7 +4367,12 @@ mod tests {
         // material previo (fuente desde el cuadro 30).
         segmentos[1].clip.as_mut().unwrap().source_start = 48_000;
         let opciones = |spec: dissolve::Spec| OpcionesNativas {
-            transiciones: vec![TransicionNativa { corte: 30, spec }],
+            transiciones: vec![TransicionNativa {
+                corte: 30,
+                morph: (spec.kind == dissolve::Kind::Morphing)
+                    .then(|| Box::new(douno_linear_render::morphing::Morph::defecto())),
+                spec,
+            }],
             ..Default::default()
         };
         // Dissolve 11 centrada: ventana 25..36, índices 0..11.
@@ -4344,7 +4389,7 @@ mod tests {
         );
         assert_eq!(plan[&25].indice, 0);
         assert_eq!(plan[&35].indice, 10);
-        // Menú entero 32/32: también los que exigen vecinos,
+        // Menú entero 33/33: también los que exigen vecinos,
         // análisis de flujo o retime de ventana validan su plan.
         for (kind, nombre) in dissolve::MENU {
             let plan = validar_transiciones(&p, &opciones(spec(*kind, 11)), &segmentos, &readers)

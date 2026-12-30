@@ -2,6 +2,7 @@ pub mod entrega_preset;
 pub mod entrega_unificada;
 pub mod formatos;
 pub mod loudness;
+pub mod render_plan;
 mod native;
 use douno_core::*;
 pub use douno_media_io::native::PerfilY4m;
@@ -9,6 +10,10 @@ use douno_media_io::{checked, ffmpeg};
 pub use entrega_preset::{
     ArchivoQc, BitrateFijo, InformeEntregaNativa, PresetNativo, QcEntrega, TOLERANCIA_BITRATE_FIJO,
     exportar_preset_nativo, exportar_preset_nativo_con_bitrate,
+    exportar_preset_nativo_con_revision,
+};
+pub use render_plan::{
+    Calidad, IdentidadDocumento, IdentidadMezcla, ParityReceipt, RenderPlan, recibo_paridad,
 };
 pub use entrega_unificada::{
     EstadoFila, FORMATOS_NO_APLICABLES, FilaPlan, FormatoEntrega, InformeEntregaUnificada,

@@ -36,3 +36,8 @@ pub mod craft_full;
 pub mod craft_bridge;
 
 pub mod authority;
+
+/// FP16 real (binary16, 8 B/px RGBA) y su gate de error.
+pub mod half;
+/// ACES verdadero AP0/AP1 con RRT/ODT; Narkowicz nombrada como tal.
+pub mod aces;

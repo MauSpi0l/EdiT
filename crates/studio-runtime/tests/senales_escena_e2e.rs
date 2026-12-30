@@ -149,7 +149,12 @@ fn plantilla_compartida_personalizada_y_journalada() {
 fn menu_sencillo_por_modelados() {
     let catalogo = panel::catalogo();
     let modelados = catalogo["modelados"].as_array().unwrap();
-    assert_eq!(modelados.len(), 6);
+    assert_eq!(modelados.len(), 7);
+    assert!(modelados
+        .iter()
+        .any(|m| m["nombre"] == "Anuncios"
+            && m["piezas"].as_array().unwrap().iter().any(|p| p == "Anuncio de mapa")
+            && m["piezas"].as_array().unwrap().iter().any(|p| p == "Anuncio de producto")));
     for m in modelados {
         let piezas = m["piezas"].as_array().unwrap();
         assert!(!piezas.is_empty() && piezas.len() <= 5, "modelado infinito: {m}");

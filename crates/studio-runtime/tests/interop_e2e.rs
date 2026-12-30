@@ -1,6 +1,6 @@
 //! E2E interop sin pérdida silenciosa: OBJ+MTL con inventario
 //! firmado → journal → export OBJ/glTF ida y vuelta; JSON AE con
-//! mapeo de expresiones; LUT .cube exacta; .aep/.blend abstención.
+//! mapeo de expresiones; LUT .cube exacta; .aep abstención; .blend por SDNA propio.
 use douno_linear_render::scene3d::{
     EnvolturaTextura, Escena, Geometria, Luz, LuzTipo, Material, Objeto, TexturaImagen, Transform,
 };
@@ -241,11 +241,12 @@ fn e2e_gltf_ida_y_vuelta_con_animacion() {
 #[test]
 fn e2e_ae_json_expresiones_lut_y_abstenciones() {
     // Abstención declarada con ruta abierta.
-    for nombre in ["proyecto.aep", "preset.ffx", "escena.blend"] {
-        let m = interop::abstencion_formato(nombre).expect("abstención declarada");
-        assert!(m.contains("ruta abierta"), "{m}");
-    }
     assert!(interop::abstencion_formato("escena.gltf").is_none());
+    // .aep/.ffx ya entran por el lector nativo (ver aep_ffx_e2e).
+    assert!(interop::abstencion_formato("proyecto.aep").is_none());
+    assert!(interop::abstencion_formato("preset.ffx").is_none());
+    // .blend ya entra por el parser SDNA propio, no se abstiene entero.
+    assert!(interop::abstencion_formato("escena.blend").is_none());
 
     let json = r#"{
       "version": 1,

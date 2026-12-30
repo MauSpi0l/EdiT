@@ -223,6 +223,7 @@ pub fn inventario_impacto(
                     || (!es_unica(&e.clase)
                         && !super::panel::CLASES_PANEL.contains(&e.clase.as_str())
                         && e.clase != "transition"
+                        && e.clase != "morphing"
                         && r.clase == e.clase
                         && r.item == e.item)
             })

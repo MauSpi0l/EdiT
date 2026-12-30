@@ -5,7 +5,7 @@ use douno_color::{authority::scene::ScenePixel,craft_full::Gamut};
 use douno_core::Result;
 use serde::{Deserialize,Serialize};
 use std::collections::{BTreeMap,BTreeSet};
-#[derive(Clone,Copy,Debug,Serialize,Deserialize)]#[serde(rename_all="snake_case")]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(rename_all="snake_case")]
 pub enum Domain{Linear709,Linear2020}
 impl Domain{fn gamut(self)->Gamut{match self{Self::Linear709=>Gamut::Bt709,Self::Linear2020=>Gamut::Bt2020}}}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Kind{Image,Mask}
@@ -55,7 +55,9 @@ impl Op{
 fn identifier(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')}
 #[derive(Clone,Debug,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
 pub struct Graph{pub schema:u32,pub width:usize,pub height:usize,pub domain:Domain,pub nodes:Vec<Node>,pub output:String}
-#[derive(Clone,Debug,Serialize)]pub struct Plan{pub order:Vec<String>,pub source_ids:Vec<String>,pub pruned_nodes:usize,pub peak_working_bytes:u64,pub external_source_bytes:u64,pub total_pixel_bytes:u64}
+#[derive(Clone,Debug,Serialize)]pub struct Plan{pub order:Vec<String>,pub source_ids:Vec<String>,pub pruned_nodes:usize,pub peak_working_bytes:u64,pub external_source_bytes:u64,pub total_pixel_bytes:u64,/// DAG único tipado del orden activo (ver `spec`): la misma
+/// descripción que consumen preview y export.
+pub specs:Vec<spec::NodeSpec>}
 fn visit(id:&str,nodes:&BTreeMap<&str,&Node>,marks:&mut BTreeMap<String,u8>,out:&mut Vec<String>)->Result<()>{
  match marks.get(id).copied(){Some(1)=>return Err(format!("cycle at {id}").into()),Some(2)=>return Ok(()),_=>{}}
  let n=nodes.get(id).ok_or("missing node")?;marks.insert(id.to_owned(),1);for (dep,_) in n.op.deps(){visit(dep,nodes,marks,out)?;}marks.insert(id.to_owned(),2);out.push(id.to_owned());Ok(())
@@ -78,7 +80,8 @@ impl Graph{
   let mut sources=BTreeSet::new();for id in &order{let n=nodes[id.as_str()];if let Op::Source{source}=&n.op{sources.insert(source.clone());}for(d,_)in n.op.active(frame){*uses.get_mut(d).unwrap()+=1;}}
   let mut live=0u64;let mut peak=0;for id in &order{live+=bytes(id);let scratch=if matches!(&nodes[id.as_str()].op,Op::Mesh3d{..}){count*8}else{0};peak=peak.max(live+scratch);for (d,_)in nodes[id.as_str()].op.active(frame){let u=uses.get_mut(d).unwrap();*u-=1;if *u==0{live-=bytes(d);}}}
   let ext=count*16*sources.len()as u64;let total=ext+peak;if total>budget{return Err(format!("nodal pixel budget {total} exceeds {budget}").into())}
-  Ok(Plan{pruned_nodes:self.nodes.len()-order.len(),order,source_ids:sources.into_iter().collect(),peak_working_bytes:peak,external_source_bytes:ext,total_pixel_bytes:total})
+  let specs=self.node_specs(frame)?;
+  Ok(Plan{pruned_nodes:self.nodes.len()-order.len(),order,source_ids:sources.into_iter().collect(),peak_working_bytes:peak,external_source_bytes:ext,total_pixel_bytes:total,specs})
  }
 }
 enum Value{Image(Vec<Pixel>),Mask(Vec<f32>)}
@@ -125,6 +128,9 @@ pub fn render(g:&Graph,frame:u64,sources:&BTreeMap<String,Vec<Pixel>>,budget:u64
  #[test]fn invalid_graphs(){let mut g=graph();g.nodes[4].op=Op::Invert{input:"dead".into()};assert!(g.plan(0,4096).is_err());let mut g=graph();g.nodes[0].op=Op::ApplyMask{image:"bg".into(),mask:"fg".into()};assert!(g.plan(0,4096).is_err());}
  #[test]fn neutral_scene_preserves_signed_hdr(){let g:Graph=serde_json::from_value(serde_json::json!({"schema":1,"width":1,"height":1,"domain":"linear2020","output":"grade","nodes":[{"id":"grade","op":"grade","input":"s","program":{}},{"id":"s","op":"source","source":"input"}]})).unwrap();let p=Pixel::from_straight([-0.25,4.,1.5],0.5);let src=BTreeMap::from([("input".into(),vec![p])]);assert_eq!(render(&g,0,&src,1024,&||false).unwrap().0,vec![p]);}
 }
+
+pub mod spec;
+pub use spec::{Alpha,Cost,DomainSpec,Invalidation,NodeSpec,OpKind,Precision,RoiKind,Units,invalidate,required_regions,validate_specs};
 
 pub mod incremental;
 

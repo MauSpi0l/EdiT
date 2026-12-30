@@ -1,0 +1,127 @@
+{
+  "corpus": "sintetico",
+  "regla": "regenerar con fuzz_bancos::corpus() debe reproducir bytes y sha256 exactos; ningun video ni binario en el arbol",
+  "semillas": [
+    {
+      "bytes": 93,
+      "formato": "png",
+      "nombre": "png-16x16",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "cba7c719ae1a21700113367485f223565ec9e25e45243749a3d0a2b4fb9e4fbc",
+      "split": "banco"
+    },
+    {
+      "bytes": 1004,
+      "formato": "wav",
+      "nombre": "wav-pcm16-48k",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "664447613b38ceb082e8766aadc9d06a5ac351327ce80c4924b984f28f68e9b4",
+      "split": "banco"
+    },
+    {
+      "bytes": 220,
+      "formato": "mp4",
+      "nombre": "mp4-ftyp-moov",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "d0f59b7e561f0294ee1ffd1fc351d8c1ea655441dcad36debbb37fc94e5869c6",
+      "split": "fuzz"
+    },
+    {
+      "bytes": 64,
+      "formato": "mkv",
+      "nombre": "mkv-ebml",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "aaa81c5c95d94ef49d4902789233c8a7c0c815b4fe9c6400fb317c8551b96a6d",
+      "split": "fuzz"
+    },
+    {
+      "bytes": 148,
+      "formato": "jpeg",
+      "nombre": "jpeg-cabecera",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "3a5d4b33f843ffa9a881828c29a97fdd88c125870cf38f6cf9e9916078217358",
+      "split": "fuzz"
+    },
+    {
+      "bytes": 29,
+      "formato": "gif",
+      "nombre": "gif89a-8x8",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "0e5c2841088cb848f4545d9ef7caf7b1894a15c964ca7a68cab304a26018e7fc",
+      "split": "holdout"
+    },
+    {
+      "bytes": 50,
+      "formato": "flac",
+      "nombre": "flac-streaminfo",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "565f73535cbb229bbd46e814eafa64bd662e7c5c82ec098b06702a6e5de210b7",
+      "split": "holdout"
+    },
+    {
+      "bytes": 36,
+      "formato": "h264",
+      "nombre": "nal-avc-largo",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "0d4e268741370f43179be1e6e7d8d7eef68e9a93be3c3b4ccfc593b027cb33dc",
+      "split": "fuzz"
+    },
+    {
+      "bytes": 29,
+      "formato": "h264",
+      "nombre": "avcc-config",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "b33df1281cb97ff9a5876a563c87c02e86a5212214ff861816ebda0a968f4477",
+      "split": "fuzz"
+    },
+    {
+      "bytes": 431,
+      "formato": "y4m",
+      "nombre": "y4m-16x16",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "9b75e655d6f2a4c16bcc338ac7c214b0a9c93afeb5a5ea3214f40980f8bc1a91",
+      "split": "banco"
+    },
+    {
+      "bytes": 238,
+      "formato": "mp3",
+      "nombre": "mp3-id3",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "790a221e12a36aaed1108d74bc7683800ed35340bb1821d8e4ba6de804cf4f57",
+      "split": "holdout"
+    },
+    {
+      "bytes": 36,
+      "formato": "avi",
+      "nombre": "avi-riff",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "32c4455b91570466d2718b96435487cafcc2b081cd32c97d2dc5221e204add1f",
+      "split": "holdout"
+    },
+    {
+      "bytes": 38,
+      "formato": "tiff",
+      "nombre": "tiff-ifd",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "8ce22e924ab8f3aa4b26ba60fb43aacc5d2becf15e2805baa25b202697ab6dc7",
+      "split": "holdout"
+    },
+    {
+      "bytes": 256,
+      "formato": "ffv1",
+      "nombre": "ffv1-paquete",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "6c8e3b8e784da98c83baf3a04a3ec62106cb541b1ee393db7009588b3220fda4",
+      "split": "fuzz"
+    },
+    {
+      "bytes": 512,
+      "formato": "desconocido",
+      "nombre": "basura-512",
+      "origen": "sintetico-determinista (fuzz_bancos::corpus)",
+      "sha256": "9c65d9c3a561b2bb9a8536fc014c081de6eb59cb62ec4a42bdb8230e70c46ff1",
+      "split": "fuzz"
+    }
+  ],
+  "version": 1
+}

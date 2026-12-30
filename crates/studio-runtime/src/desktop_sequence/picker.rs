@@ -1,4 +1,7 @@
 //! Windows Explorer file dialogs. No shell, path splitting on spaces or cwd changes.
+//! El filtro de importar sale de la puerta única
+//! (`superficie_importar::EXTENSIONES_IMPORTAR`): medios, RAW
+//! foto/vídeo, .aep/.ffx/.blend, .obj/.gltf, .html y .srt/.vtt.
 use super::*;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -41,8 +44,9 @@ fn paths(buffer: &[u16]) -> Result<Vec<PathBuf>> {
 #[cfg(windows)]
 pub(super) fn choose(kind: Pick) -> Result<Vec<PathBuf>> {
     use windows_sys::Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::GetActiveWindow};
+    let importar = studio::superficie_importar::filtro_windows_importar();
     let (title,filter)=match kind {
-        Pick::Import=>("Importar medios","Video, audio e imágenes\0*.mp4;*.mov;*.m4v;*.mkv;*.avi;*.webm;*.wav;*.mp3;*.m4a;*.aac;*.flac;*.opus;*.ogg;*.png;*.jpg;*.jpeg\0Todos\0*.*\0\0"),
+        Pick::Import=>("Importar material y proyectos",importar.as_str()),
         Pick::Project=>("Abrir proyecto de EdiT","Proyecto de EdiT\0baseline.json;*.studio.json\0JSON\0*.json\0\0"),
         Pick::Review=>("Crear revisión para navegador","Revisión de EdiT\0*.html\0\0"),
         Pick::Notes=>("Recibir notas","Notas de EdiT\0*.editmarks\0\0"),
@@ -104,6 +108,11 @@ pub(super) fn choose(kind: Pick) -> Result<Vec<PathBuf>> {
     }
     if kind == Pick::Import {
         cmd.args(["--multiple", "--separator=\n"]);
+        cmd.arg(format!(
+            "--file-filter={}",
+            studio::superficie_importar::filtro_zenity_importar()
+        ));
+        cmd.arg("--file-filter=Todos | *");
     }
     let out = cmd
         .output()

@@ -1,3 +1,5 @@
+pub mod descriptor;
+pub mod domain;
 pub mod normalization;
 pub mod project_v2;
 pub mod tau;

@@ -371,10 +371,10 @@ fn clip_patron(dir: &Path, nombre: &str, base: u8) -> PathBuf {
 }
 
 #[test]
-fn menu_entero_32_de_32_compone_en_salida() {
+fn menu_entero_33_de_33_compone_en_salida() {
     use douno_export::TransicionNativa;
     use douno_linear_render::dissolve::{Kind, Spec, MENU};
-    let dir = tmpdir("menu32");
+    let dir = tmpdir("menu33");
     let mut p = proyecto(&dir, true);
     // Fuentes con handles reales: 90 cuadros, entrante desde el 30.
     p.assets[0].path = clip_patron(&dir, "pa.y4m", 30);
@@ -403,6 +403,14 @@ fn menu_entero_32_de_32_compone_en_salida() {
                         duration: 11,
                         ..Default::default()
                     },
+                    morph: (*kind == Kind::Morphing).then(|| {
+                        // Malla real desplazada: no una disolución.
+                        let mut m = douno_linear_render::morphing::Morph::defecto();
+                        let centro = m.zonas[0].malla.puntos.len() / 2;
+                        m.zonas[0].malla.puntos[centro].a_milli = [380, 500];
+                        m.zonas[0].malla.puntos[centro].b_milli = [620, 500];
+                        Box::new(m)
+                    }),
                 }],
                 ..Default::default()
             },
@@ -419,16 +427,16 @@ fn menu_entero_32_de_32_compone_en_salida() {
         }
         medios.insert(format!("{kind:?}"), cs[30].clone());
     }
-    assert_eq!(medios.len(), 32);
+    assert_eq!(medios.len(), 33);
     // Los cuatro que exigían vecinos/análisis/retime no son un
     // dissolve disfrazado: su cuadro medio difiere del Dissolve.
-    for kind in [Kind::Slit, Kind::Echo, Kind::Flow, Kind::Ramp] {
+    for kind in [Kind::Slit, Kind::Echo, Kind::Flow, Kind::Ramp, Kind::Morphing] {
         assert_ne!(
             medios[&format!("{kind:?}")],
             medios["Dissolve"],
             "{kind:?} debe componer su semántica, no el par"
         );
     }
-    println!("transiciones en salida nativa: 32/32, extremos exactos");
+    println!("transiciones en salida nativa: 33/33, extremos exactos");
     std::fs::remove_dir_all(dir).unwrap();
 }

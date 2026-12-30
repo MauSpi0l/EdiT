@@ -40,6 +40,11 @@ pub enum Kind {
     Echo,
     Ramp,
     Flow,
+    /// Morphing completo con malla deformable, zonas con
+    /// máscara/feather, recorte y correspondencia de puntos
+    /// (ver `morphing`): el puente compone la malla; sin payload
+    /// de morphing se abstiene en el plan, no disuelve en silencio.
+    Morphing,
     /// Reveal ordered by the outgoing frame's luminance (dark first,
     /// or bright first with `mirror`).
     LumaWipe,
@@ -80,6 +85,7 @@ pub const MENU: &[(Kind, &str)] = &[
     (Echo, "Estela"),
     (Ramp, "Rampa temporal"),
     (Flow, "Morfosis"),
+    (Morphing, "Morphing con malla"),
     (LumaWipe, "Barrido por luminancia"),
     (Geodesic, "Barrido geodésico"),
 ];
@@ -165,7 +171,7 @@ impl Spec {
             ),
             softness: matches!(
                 k,
-                Wipe | Ink | Paper | Burn | Metaballs | Shock | Pane | Slit | LumaWipe | Geodesic
+                Wipe | Ink | Paper | Burn | Metaballs | Shock | Pane | Slit | LumaWipe | Geodesic | Morphing
             ),
             intensity: matches!(
                 k,
@@ -242,6 +248,9 @@ pub struct Bridge {
     pub b: u64,
     pub start: u64,
     pub spec: Spec,
+    /// Payload de morphing cuando `spec.kind == Morphing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub morph: Option<Box<crate::morphing::Morph>>,
 }
 impl Bridge {
     pub fn active(&self, id: u64, f: u64) -> bool {
@@ -778,7 +787,7 @@ pub fn compose(
                 }
                 Ramp => mix(smooth((e - 0.44) / 0.12)),
                 Slit => mix(front(z)),
-                Echo | Flow => mix(e),
+                Echo | Flow | Morphing => mix(e),
                 LumaWipe => {
                     let y = pixel_luma(a[j]);
                     mix(front(if s.mirror { 1. - y } else { y }))

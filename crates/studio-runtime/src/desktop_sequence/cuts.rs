@@ -1,12 +1,14 @@
 use super::*;
 use douno_linear_render::{
     compositor::Ease,
-    dissolve::{Align, Spec, MENU},
+    dissolve::{Align, Kind, Spec, MENU},
+    morphing::Morph,
 };
 #[derive(Default)]
 pub struct Cuts {
     key: Option<(String, String, u64)>,
     draft: Spec,
+    morph: Option<Morph>,
     search: String,
     preview: Option<studio::preview::Session>,
     requested: Option<(Edit,u64)>,
@@ -36,10 +38,11 @@ impl Cuts {
             if self.key.as_ref() != Some(&k) {
                 self.preview=None;self.requested=None;self.approved_frame=None;self.image=None;self.error.clear();self.scrub=0;self.playing=false;self.last_step=None;
                 self.key = Some(k);
-                self.draft = studio::transitions::cuts(&v.document)
+                let corte = studio::transitions::cuts(&v.document)
                     .ok()
-                    .and_then(|m| m.get(id).map(|p| p.1))
-                    .unwrap_or_default();
+                    .and_then(|m| m.get(id).cloned());
+                self.draft = corte.as_ref().map(|c| c.spec).unwrap_or_default();
+                self.morph = corte.and_then(|c| c.morph.map(|m| *m));
             }
             let s = &mut self.draft;
             ui.small("Biblioteca LUMA · selecciona para configurar, no para aplicar");
@@ -132,11 +135,37 @@ impl Cuts {
                     }
                 });
             }
+            if s.kind == Kind::Morphing {
+                // Morphing con malla: zona principal editable aquí
+                // (feather, peso, easing τ y desplazamiento del
+                // punto central); el editor de puntos completo y
+                // las zonas extra entran por panel-op morphing con
+                // el mismo payload journalado.
+                let morph = self.morph.get_or_insert_with(Morph::defecto);
+                ui.small("Morphing: malla deformable con correspondencia de puntos; fuera de la zona, disolución declarada");
+                if let Some(zona) = morph.zonas.first_mut() {
+                    ui.add(egui::Slider::new(&mut zona.feather_milli, 0..=500).text("Feather de la zona /1000"));
+                    ui.add(egui::Slider::new(&mut zona.peso_milli, 0..=1000).text("Peso de la zona /1000"));
+                    let centro = zona.malla.puntos.len() / 2;
+                    if let Some(punto) = zona.malla.puntos.get_mut(centro) {
+                        ui.add(egui::Slider::new(&mut punto.b_milli[0], 0..=1000).text("Punto central destino X /1000"));
+                        ui.add(egui::Slider::new(&mut punto.b_milli[1], 0..=1000).text("Punto central destino Y /1000"));
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for nombre in douno_linear_render::morphing::EASINGS_MORPH {
+                        ui.selectable_value(&mut morph.easing, nombre.to_string(), nombre);
+                    }
+                });
+                if let Err(e) = morph.validar() {
+                    ui.colored_label(Color32::LIGHT_RED, e.to_string());
+                }
+            }
             let (tail, head) = s.handles();
             ui.small(format!(
                 "Extensión de salida +{tail} · entrada −{head} · SDR CPU"
             ));
-            let edit=Edit::SetTransition{a:id.into(),b:pair[1].id.clone(),spec:Some(*s)};
+            let edit=Edit::SetTransition{a:id.into(),b:pair[1].id.clone(),spec:Some(*s),morph:if s.kind==Kind::Morphing{self.morph.clone().map(Box::new)}else{None}};
             if self.requested.as_ref().is_some_and(|(e,_)|e!=&edit){
                 if let Some(p)=&self.preview{p.clear();}
                 self.requested=None;self.approved_frame=None;self.image=None;self.error.clear();self.playing=false;
@@ -191,10 +220,10 @@ impl Cuts {
             if ui.button("Cancelar borrador").clicked(){
                 if let Some(p)=&self.preview{p.clear();}
                 self.requested=None;self.approved_frame=None;self.image=None;self.error.clear();self.playing=false;
-                self.draft=studio::transitions::cuts(&v.document).ok().and_then(|m|m.get(id).map(|p|p.1)).unwrap_or_default();
+                self.draft=studio::transitions::cuts(&v.document).ok().and_then(|m|m.get(id).map(|p|p.spec)).unwrap_or_default();
             }
             if studio::transitions::cuts(&v.document).ok().is_some_and(|m|m.contains_key(id))&&ui.button("Retirar transición guardada").clicked(){
-                op=Some(Action::Edit{ops:vec![Edit::SetTransition{a:id.into(),b:pair[1].id.clone(),spec:None}]});
+                op=Some(Action::Edit{ops:vec![Edit::SetTransition{a:id.into(),b:pair[1].id.clone(),spec:None,morph:None}]});
             }
         });
         op

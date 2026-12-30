@@ -241,7 +241,7 @@ fn transicion_aprobada_escribe_puente_y_se_quita() {
     let view = commands::view(&f.journal()).unwrap();
     assert_eq!(
         douno_studio::transitions::cuts(&view.document).unwrap().get(RED),
-        Some(&(BLUE.to_string(), spec)),
+        Some(&douno_studio::transitions::Corte { b: BLUE.to_string(), spec, morph: None }),
         "el puente real es el aprobado"
     );
     f.aplicar_undo_redo(4, Edit::RemovePrimitive { id: "trans:red-blue".into() });

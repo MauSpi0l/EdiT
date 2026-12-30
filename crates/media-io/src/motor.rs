@@ -212,8 +212,9 @@ fn es_y4m_contenido(path: &Path) -> bool {
         .is_ok_and(|()| &buf == b"YUV4MPEG2")
 }
 
-/// Foto decodificada por el motor propio (PNG o JPEG), RGB24 de
-/// rango completo: la superficie del editor (probe/gris/RGB/proxy)
+/// Foto decodificada en el editor (PNG/JPEG propios o RAW foto de
+/// la frontera aislada con demosaic propio), RGB24 de rango
+/// completo: la superficie del editor (probe/gris/RGB/proxy)
 /// trabaja sobre esto sin saber el formato de origen.
 pub struct FotoNativa {
     pub formato: &'static str,
@@ -224,9 +225,33 @@ pub struct FotoNativa {
     pub descripcion: String,
 }
 
-/// `None` si el contenido no es foto PNG/JPEG; `Some(Err)` con la
-/// abstención exacta si lo es pero sale de la tabla medida.
+/// `None` si el contenido no es foto PNG/JPEG/RAW; `Some(Err)` con
+/// la abstención exacta si lo es pero sale de la tabla medida
+/// (modo RAW no cubierto, cámara fuera de la base medida…).
 pub fn foto_nativa(path: &Path) -> Option<Result<FotoNativa>> {
+    // RAW foto por contenido, sin leer el archivo entero dos veces:
+    // la frontera reconoce por cabecera/cola acotadas y decodifica.
+    if let Some(raw) = douno_raw_frontera::reconocer_path(path) {
+        if raw.formato.es_foto() {
+            return Some(
+                douno_raw_frontera::decodificar_foto(path)
+                    .map(|foto| FotoNativa {
+                        formato: foto.formato.id(),
+                        ancho: foto.ancho,
+                        alto: foto.alto,
+                        rgb: foto.rgb8_srgb(),
+                        descripcion: format!(
+                            "{}; superficie en sRGB declarado desde el RGB16 lineal",
+                            foto.descripcion_editor()
+                        ),
+                    })
+                    .map_err(|e| e.to_string().into()),
+            );
+        }
+        // RAW de cine no es foto: sigue el reconocimiento general,
+        // que se abstiene nombrando el SDK propietario.
+        return None;
+    }
     let datos = std::fs::read(path).ok()?;
     if datos.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         return Some(crate::png::png_decodificar_rgba(&datos).map(|png| {
@@ -355,10 +380,10 @@ fn capacidad_nativa(op: Operacion, path: &Path) -> std::result::Result<String, S
                     | Operacion::ProxyPreview => Ok(foto.descripcion),
                     Operacion::AudioMono48 | Operacion::AudioEstereo48 => Err(format!(
                         "la {} no lleva sonido: no se inventa una pista",
-                        if foto.formato == "jpeg" {
-                            "foto JPEG"
-                        } else {
-                            "imagen PNG"
+                        match foto.formato {
+                            "jpeg" => "foto JPEG",
+                            "png" => "imagen PNG",
+                            _ => "foto RAW",
                         }
                     )),
                 };
@@ -373,9 +398,17 @@ fn capacidad_nativa(op: Operacion, path: &Path) -> std::result::Result<String, S
                     Operacion::AudioMono48 | Operacion::AudioEstereo48 => {
                         let es_jpeg =
                             std::fs::read(path).is_ok_and(|d| d.starts_with(&[0xFF, 0xD8, 0xFF]));
+                        let es_raw = douno_raw_frontera::reconocer_path(path)
+                            .is_some_and(|r| r.formato.es_foto());
                         return Err(format!(
                             "la {} no lleva sonido: no se inventa una pista",
-                            if es_jpeg { "foto JPEG" } else { "imagen PNG" }
+                            if es_raw {
+                                "foto RAW"
+                            } else if es_jpeg {
+                                "foto JPEG"
+                            } else {
+                                "imagen PNG"
+                            }
                         ));
                     }
                     _ => {
@@ -616,8 +649,14 @@ pub fn probe_nativo(path: &Path) -> std::result::Result<ProbeNativo, Abstencion>
             });
         }
     }
+    // RAW de cine (BRAW wide+mdat, CRM crx) no es ISO-BMFF de
+    // cabecera genérica: su probe es el reconocimiento de la
+    // frontera, con la abstención del SDK nombrada.
+    let es_raw_cine = douno_raw_frontera::reconocer_path(path)
+        .is_some_and(|r| !r.formato.es_foto());
     // Solo cabecera ISO-BMFF, declarado como tal.
-    if matches!(
+    if !es_raw_cine
+        && matches!(
         filmcraft_sniff::inspect(path),
         Ok(Some(
             filmcraft_sniff::Kind::Mp4

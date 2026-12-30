@@ -232,10 +232,32 @@ pub fn escenas_de_registros(
     frames: u64,
 ) -> Result<Vec<Escena>> {
     let mut escenas = Vec::new();
-    for r in registros
-        .iter()
-        .filter(|r| r.clase == "scene3d" && r.enabled)
-    {
+    for r in registros.iter().filter(|r| r.enabled) {
+        // Paquete 4: el video 3D programable genera su escena del
+        // motor propio y entra por el mismo camino que scene3d.
+        if r.clase == "video_3d" {
+            let v: panel::Video3dPanel = serde_json::from_value(r.payload.clone())?;
+            panel::validar_video_3d(&v)?;
+            let fin = v
+                .start
+                .checked_add(v.video.duracion)
+                .ok_or_else(|| err("Video 3D: desbordamiento de frames"))?;
+            if fin > frames {
+                return Err(err(format!(
+                    "Video 3D {} fuera de la secuencia ({fin} > {frames} frames)",
+                    r.id
+                )));
+            }
+            let (mut escena, _) = v.video.generar().map_err(err)?;
+            escena.start = v.start;
+            escena.end = fin;
+            escena.validar()?;
+            escenas.push(escena);
+            continue;
+        }
+        if r.clase != "scene3d" {
+            continue;
+        }
         let p: PiezaEscena3d = serde_json::from_value(r.payload.clone())?;
         validar_pieza(&p)?;
         if p.end > frames {
@@ -252,6 +274,10 @@ pub fn escenas_de_registros(
         escena.validar()?;
         escenas.push(escena);
     }
+    // Formas rápidas (paquete 5): misma preparación y presupuesto.
+    escenas.extend(super::morph_formas::escenas_forma_de_registros(
+        registros, frames,
+    )?);
     if escenas.len() > 8 {
         return Err(err("Presupuesto de escenas 3D simultáneas: 8"));
     }

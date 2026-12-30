@@ -135,6 +135,6 @@ pub fn decision(ui:&mut Ui,label:&str,ready:bool,can_reject:bool)->(bool,bool){
     });(keep,reject)
 }
 #[test]fn catalogs_are_native(){
-    assert_eq!(dissolve::MENU.len(),32);assert_eq!(clip_fx::MENU.len(),38);
+    assert_eq!(dissolve::MENU.len(),33);assert_eq!(clip_fx::MENU.len(),38);
     assert!(clip_fx::MENU.iter().all(|(k,_)|Family::of(*k)!=Family::All));
 }

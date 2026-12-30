@@ -1093,7 +1093,7 @@ fn adv63_transition_proof_handles_and_audio(){
  use douno_linear_render::dissolve::Spec;
  use douno_studio::{sequence,sequence_audio,Runner,editorial_tools};
  let f=Fixture::new_mode(true);let j=f.journal();let r=Runner::default();
- let op=|duration|Edit::SetTransition{a:RED.into(),b:BLUE.into(),spec:Some(Spec{duration,..Default::default()})};
+ let op=|duration|Edit::SetTransition{a:RED.into(),b:BLUE.into(),spec:Some(Spec{duration,..Default::default()}),morph:None};
  let frame=|i,name:&str|{let path=f.0.join(name);sequence::proof(&j,i,96,&path,&r).unwrap();fs::read(path).unwrap()};
  assert!(commands::apply(&commands::view(&j).unwrap().document,&[op(10)]).is_err());edit_op(&f,0,"unlock",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
  let a=frame(145,"a.ppm");let b=frame(154,"b.ppm");
@@ -1133,7 +1133,7 @@ fn adv62_stack_replay_proof(){
 fn adv80_cmx_dissolve_and_report(){
  let f=Fixture::new_mode(true);
  edit_op(&f,0,"unlock",Edit::SetLocked{id:BLUE.into(),locked:false}).unwrap();
- edit_op(&f,1,"transition",Edit::SetTransition{a:RED.into(),b:BLUE.into(),spec:Some(Default::default())}).unwrap();
+ edit_op(&f,1,"transition",Edit::SetTransition{a:RED.into(),b:BLUE.into(),spec:Some(Default::default()),morph:None}).unwrap();
  let v=commands::view(&f.journal()).unwrap();
  let path=f.0.join("cut.edl");
  let export=||douno_studio::exchange::export(&v,&path);

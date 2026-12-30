@@ -16,6 +16,7 @@ use crate::formatos::{
 };
 use crate::loudness::{MedicionLoudness, ObjetivoLoudness, medir_loudness};
 use crate::native::{CueNativo, InformeNativo, OpcionesNativas, render_con};
+use crate::render_plan::RenderPlan;
 use douno_core::{Project, Result};
 use douno_media_io::native::{self, Y4m};
 use sha2::{Digest, Sha256};
@@ -204,6 +205,10 @@ pub struct QcEntrega {
 #[derive(Debug, Clone)]
 pub struct InformeEntregaNativa {
     pub preset: PresetNativo,
+    /// Identidad única de la entrega (revisión, documento,
+    /// mezcla, preset, calidad): preview y export comparan
+    /// este hash, no dos semánticas.
+    pub plan: RenderPlan,
     pub informe: InformeNativo,
     pub archivos: Vec<ArchivoQc>,
     pub qc: QcEntrega,
@@ -245,7 +250,23 @@ pub fn exportar_preset_nativo(
     opciones: &OpcionesNativas,
     preset: PresetNativo,
 ) -> Result<InformeEntregaNativa> {
-    exportar_preset_interno(p, out, draft, opciones, preset, None)
+    // Sin revisión de journal declarada: revisión 0 (base). El
+    // llamador con journal usa `exportar_preset_nativo_con_revision`.
+    exportar_preset_interno(p, out, draft, opciones, preset, None, 0)
+}
+
+/// Entrega con la revisión del journal en la identidad del
+/// plan: es la ruta que debe usar el editor para que el hash
+/// del plan ate documento, mezcla y revisión.
+pub fn exportar_preset_nativo_con_revision(
+    revision: u64,
+    p: &Project,
+    out: &Path,
+    draft: bool,
+    opciones: &OpcionesNativas,
+    preset: PresetNativo,
+) -> Result<InformeEntregaNativa> {
+    exportar_preset_interno(p, out, draft, opciones, preset, None, revision)
 }
 
 fn exportar_preset_interno(
@@ -255,6 +276,7 @@ fn exportar_preset_interno(
     opciones: &OpcionesNativas,
     preset: PresetNativo,
     bitrate: Option<BitrateFijo>,
+    revision: u64,
 ) -> Result<InformeEntregaNativa> {
     // --- abstención antes de crear nada ---
     match preset {
@@ -327,6 +349,10 @@ fn exportar_preset_interno(
     if opciones.loudness.is_none() {
         opciones.loudness = Some(preset.loudness());
     }
+    // El plan se acuña con las opciones efectivas (loudness del
+    // preset ya aplicado): la mezcla de la identidad es la que
+    // se va a mezclar, no la pedida a medias.
+    let plan = RenderPlan::nuevo(revision, p, &opciones, preset, draft, bitrate)?;
     let padre = out.parent().filter(|d| !d.as_os_str().is_empty());
     let stem = out
         .file_stem()
@@ -340,7 +366,7 @@ fn exportar_preset_interno(
         return Err("abstención de motor: staging de entrega ya existe".into());
     }
 
-    let resultado = entregar(p, out, draft, &opciones, preset, &staging, bitrate);
+    let resultado = entregar(p, out, draft, &opciones, preset, &staging, bitrate, plan);
     // El staging nunca sobrevive a la entrega, salga bien o mal.
     if preset != PresetNativo::MasterY4mWav {
         let _ = std::fs::remove_file(&staging);
@@ -415,7 +441,7 @@ pub fn exportar_preset_nativo_con_bitrate(
             )
             .into());
         }
-        return exportar_preset_interno(p, out, draft, opciones, preset, Some(bitrate));
+        return exportar_preset_interno(p, out, draft, opciones, preset, Some(bitrate), 0);
     }
     exportar_preset_nativo(p, out, draft, opciones, preset)
 }
@@ -615,6 +641,7 @@ fn entregar(
     preset: PresetNativo,
     staging: &Path,
     bitrate: Option<BitrateFijo>,
+    plan: RenderPlan,
 ) -> Result<InformeEntregaNativa> {
     // Archivos finales creados, para retirarlos si el QC no casa.
     let mut creados: Vec<PathBuf> = Vec::new();
@@ -1095,6 +1122,7 @@ fn entregar(
             .collect::<Result<Vec<_>>>()?;
         Ok(InformeEntregaNativa {
             preset,
+            plan,
             qc: QcEntrega {
                 cuadros: informe.cuadros,
                 muestras,

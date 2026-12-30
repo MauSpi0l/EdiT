@@ -581,7 +581,7 @@ fn placement_action(doc: &crate::migration::Document, assignments: &[Assignment]
                 || right.3<pre {
                 return Err(err("Insufficient source handles for transition"));
             }
-            ops.push(Edit::SetTransition{a:left.0.clone(),b:right.0.clone(),spec:Some(spec)});
+            ops.push(Edit::SetTransition{a:left.0.clone(),b:right.0.clone(),spec:Some(spec),morph:None});
         }
         if junctions==0 {
             return Err(err("Transitions require an adjacent segment pair"));
@@ -748,8 +748,8 @@ mod placement_tests {
         let after=commands::apply(&doc,&ops).unwrap();
         let cuts=crate::transitions::cuts(&after).unwrap();
         assert_eq!(cuts.len(),1);
-        let (b,spec)=cuts.values().next().unwrap();
-        assert_eq!(b,"test:1"); assert_eq!(spec.duration,10);
+        let corte=cuts.values().next().unwrap();
+        assert_eq!(corte.b,"test:1"); assert_eq!(corte.spec.duration,10);
         // Non-adjacent segments have no junction to transition.
         let a=[assignment_at(&id,0,10,16000),assignment_at(&id,20,30,48000)];
         assert!(place(&doc,&a,&sel).is_err());

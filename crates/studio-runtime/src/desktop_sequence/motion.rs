@@ -71,45 +71,71 @@ fn easing(ui: &mut egui::Ui, e: &mut E) {
     }
     graph(ui, *e);
 }
-/// Sección del panel experto: catálogo vivo (la misma fuente que el CLI
-/// `panel-catalogo`), con la abstención de cada operación a la vista.
-/// Superficie principal en lenguaje de editor; clase y superficie
-/// técnica solo en el detalle avanzado desplegable.
-fn panel_experto(ui: &mut egui::Ui) {
+/// Sección del panel experto: catálogo vivo y accionable. Cada
+/// operación trae su botón «Usar»: al pulsarlo queda seleccionada
+/// su clase (se devuelve al llamador y se guarda en la sesión de
+/// la GUI) y se dice el siguiente paso en lenguaje llano. Ningún
+/// JSON llega a la persona; la clase solo se nombra en el detalle
+/// técnico desplegable.
+fn panel_experto(ui: &mut egui::Ui) -> Option<String> {
     use crate::desktop_ui::tokens;
+    let mut elegida = None;
     ui.collapsing("Todo lo que puedes hacer", |ui| {
         ui.small(tokens::MARCA);
-        let catalogo = studio::panel::catalogo();
-        if let Some(ops) = catalogo["operaciones"].as_array() {
-            for op in ops {
-                ui.colored_label(
-                    tokens::IRIS,
-                    op["nombre"].as_str().unwrap_or_default(),
-                );
-                ui.small(op["parametros"].as_str().unwrap_or_default());
-                ui.colored_label(
-                    tokens::MUTED,
-                    format!(
-                        "se abstiene si: {}",
-                        op["abstencion"].as_str().unwrap_or_default()
-                    ),
-                );
-            }
-            ui.collapsing("Detalle técnico avanzado", |ui| {
-                for op in ops {
-                    ui.small(format!(
-                        "{} · {} · {}",
-                        op["clase"].as_str().unwrap_or_default(),
-                        op["ambito"].as_str().unwrap_or_default(),
-                        op["detalle_avanzado"]["superficie"]
-                            .as_str()
-                            .unwrap_or_default()
-                    ));
+        let ops = studio::superficie_importar::catalogo_accionable();
+        let seleccion_id = ui.id().with("catalogo-operacion-elegida");
+        let seleccion = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(seleccion_id))
+            .unwrap_or_default();
+        for op in &ops {
+            let activa = op.clase == seleccion;
+            ui.horizontal_wrapped(|ui| {
+                let nombre = if activa {
+                    egui::RichText::new(op.nombre.clone()).color(tokens::IRIS).strong()
+                } else {
+                    egui::RichText::new(op.nombre.clone()).color(tokens::IRIS)
+                };
+                ui.label(nombre);
+                if ui
+                    .selectable_label(activa, if activa { "Elegida" } else { "Usar" })
+                    .clicked()
+                    && !activa
+                {
+                    if let Some(accion) =
+                        studio::superficie_importar::accion_de_catalogo(&op.clase)
+                    {
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(seleccion_id, accion.clase.clone()));
+                        elegida = Some(accion.clase);
+                    }
                 }
             });
+            ui.small(&op.parametros);
+            ui.colored_label(tokens::MUTED, format!("se abstiene si: {}", op.abstencion));
+            if activa {
+                if let Some(accion) = studio::superficie_importar::accion_de_catalogo(&op.clase)
+                {
+                    ui.colored_label(tokens::IRIS, accion.siguiente_paso);
+                }
+            }
         }
-        ui.small("Cada operación se previsualiza con sus motivos antes de aprobarla y se puede deshacer exacta.");
+        ui.collapsing("Detalle técnico avanzado", |ui| {
+            for op in &ops {
+                ui.small(format!(
+                    "{} · {}",
+                    op.clase,
+                    if op.en_journal {
+                        "en el journal, con deshacer exacto"
+                    } else {
+                        "superficie del editor"
+                    }
+                ));
+            }
+        });
+        ui.small("Cada operación se previsualiza con sus motivos, sin aprobación bloqueante, y se puede deshacer exacta.");
     });
+    elegida
 }
 
 /// Cómo se procesa el material, en el inspector: opciones en
@@ -269,7 +295,10 @@ pub fn show(
     materiales: &[(String, std::path::PathBuf)],
 ) -> Option<studio::commands::Edit> {
     let op = selector_motor(ui, motor, materiales);
-    panel_experto(ui);
+    // La clase elegida en el catálogo queda seleccionada en la
+    // sesión de la GUI con su siguiente paso a la vista; abrir su
+    // panel concreto es del llamador de esta superficie.
+    let _operacion_elegida = panel_experto(ui);
     masks(ui, m, at);
     stack(ui, m);
     ui.collapsing("Ancla · PiP · Ken Burns", |ui| {

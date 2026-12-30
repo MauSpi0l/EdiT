@@ -44,3 +44,6 @@ pub mod cleanup;
 
 pub mod audio_dsp;
 pub mod audio_stretch;
+
+pub mod loudness;
+pub mod realtime;

@@ -202,7 +202,7 @@ impl Engine<'_> {
                 }
                 Ok(())
             };
-            let Some(Bridge { a, b, start, spec }) = tr else {
+            let Some(Bridge { a, b, start, spec, morph }) = tr else {
                 if self
                     .style
                     .layers
@@ -293,17 +293,38 @@ impl Engine<'_> {
                 }
             }
             ws.mix.resize(w * h, Pixel::default());
-            dissolve::compose(
-                *spec,
-                index,
-                w,
-                h,
-                &ws.a,
-                &ws.b,
-                &mut ws.mix,
-                &mut ws.fields,
-                cancel,
-            )?;
+            if spec.kind == Kind::Morphing {
+                // Morphing con malla: sin payload se abstiene, no
+                // se disuelve en silencio como si fuera otra cosa.
+                let morph = morph.as_deref().ok_or(
+                    "Morphing sin malla aprobada: coloca la correspondencia o cambia la transición",
+                )?;
+                let progreso = if spec.duration > 1 {
+                    index as f32 / (spec.duration - 1) as f32
+                } else {
+                    1.
+                };
+                let (saliente, entrante, progreso) = if spec.reverse {
+                    (&ws.b, &ws.a, 1. - progreso)
+                } else {
+                    (&ws.a, &ws.b, progreso)
+                };
+                crate::morphing::componer_morph(
+                    morph, progreso, w, h, saliente, entrante, &mut ws.mix, cancel,
+                )?;
+            } else {
+                dissolve::compose(
+                    *spec,
+                    index,
+                    w,
+                    h,
+                    &ws.a,
+                    &ws.b,
+                    &mut ws.mix,
+                    &mut ws.fields,
+                    cancel,
+                )?;
+            }
             if spec.kind == Kind::Flow {
                 ws.flow.warp(
                     &ws.a,

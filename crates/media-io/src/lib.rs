@@ -1,4 +1,6 @@
+pub mod descriptor;
 pub mod rust_nativo;
+pub mod dolby_vision;
 pub mod camara;
 pub mod ffv1;
 pub mod distribucion;
@@ -8,6 +10,7 @@ pub mod jpeg;
 pub mod native;
 pub mod preview;
 pub mod reconocimiento;
+pub mod fuzz_bancos;
 use douno_core::*;
 use std::{io::Read,path::Path,process::{Command,Output}};
 use sha2::{Digest,Sha256};
