@@ -249,6 +249,7 @@ fn blend_sintetico() -> Vec<u8> {
             7,
             vec![
                 (5, "id"),
+                (0, "pad[2]"),
                 (2, "totvert"),
                 (2, "totloop"),
                 (2, "totpoly"),
@@ -264,7 +265,7 @@ fn blend_sintetico() -> Vec<u8> {
                 (1, "no[3]"),
                 (0, "flag"),
                 (0, "bweight"),
-                (2, "pad2"),
+                (0, "pad2[4]"),
             ],
         ), // MVert 24
         (9, vec![(2, "v"), (2, "e")]), // MLoop
@@ -404,7 +405,7 @@ fn blend_gltf_obj_con_inventario() {
     let (objetos, inv) = interop::importar_forma("escena.blend", &datos).unwrap();
     assert_eq!(objetos.len(), 1);
     assert_eq!(objetos[0].nombre, "Cube");
-    assert!(inv.conserva.iter().any(|c| c.contains("4 vértices")));
+    assert!(inv.transforma.iter().any(|c| c.contains("4 vértices")));
     assert!(inv.transforma.iter().any(|t| t.contains("Z-arriba")));
     assert!(inv.abstiene.iter().any(|a| a.contains("materiales")));
     // Inventario alterado: no importa.

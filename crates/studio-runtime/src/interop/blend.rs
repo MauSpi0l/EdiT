@@ -1045,6 +1045,12 @@ pub fn importar_blend(datos: &[u8], fps: f64) -> Result<(Escena, Inventario)> {
             }
         }
     }
+    let materiales = b.bloques.iter().filter(|x| &x.codigo == b"MA\0\0").count();
+    if materiales > 0 {
+        inv.abstiene.push(format!(
+            "materiales: {materiales} bloque(s) en el archivo; entra el color difuso de la primera ranura enlazada y los shaders no se evalúan"
+        ));
+    }
     if escena.objetos.is_empty() && escena.luces.is_empty() {
         inv.abstiene
             .push("ningún objeto representable en el .blend; no se crea pieza".into());
