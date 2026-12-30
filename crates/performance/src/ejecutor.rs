@@ -485,9 +485,11 @@ where
                 match resultado {
                     Ok(v) => {
                         g.resultados[tarea] = Some(Arc::new(v));
-                        g.pendientes -= 1;
+                        // Saturating: tras un pánico otra tarea en vuelo
+                        // puede terminar después; nunca underflow.
+                        g.pendientes = g.pendientes.saturating_sub(1);
                         for &s in &suc2[tarea] {
-                            g.restantes[s] -= 1;
+                            g.restantes[s] = g.restantes[s].saturating_sub(1);
                             if g.restantes[s] == 0 && g.error.is_none() {
                                 listas.push(s);
                             }

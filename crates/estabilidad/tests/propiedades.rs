@@ -217,10 +217,20 @@ fn regresion_visual_y_vmaf_abstencion() {
     let informe2 = calidad::evaluar_regresion(&referencia, &desplazado, 0.999);
     assert!(!informe2.pasa, "SSIM desplazado {}", informe2.ssim);
     assert!(informe2.ssim < informe.ssim);
-    // VMAF: sin libvmaf en este entorno -> abstención nombrada, nunca un número inventado.
+    // VMAF: abstención nombrada, nunca un número inventado. El código
+    // depende del ffmpeg del sistema: sin libvmaf (apt) es
+    // VMAF_NOT_AVAILABLE; con libvmaf (gyan.dev/Chocolatey en Windows)
+    // es VMAF_REQUIRES_FILES, porque este crate no escribe videos.
     match calidad::vmaf(&referencia, &identico) {
         Err(abstencion) => {
-            assert_eq!(abstencion.codigo, "VMAF_NOT_AVAILABLE");
+            assert!(
+                matches!(
+                    abstencion.codigo,
+                    "VMAF_NOT_AVAILABLE" | "VMAF_REQUIRES_FILES"
+                ),
+                "código de abstención inesperado: {}",
+                abstencion.codigo
+            );
             assert!(
                 abstencion.motivo.contains("libvmaf"),
                 "{}",
