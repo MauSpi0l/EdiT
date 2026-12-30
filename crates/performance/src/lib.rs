@@ -34,3 +34,7 @@ pub mod telemetria;
 /// IR+optimización paquete D: racional/Bézier/IK, event sourcing,
 /// plugins WASM y banco reproducible (NOT_MEASURED ajeno).
 pub mod ir_optimizacion;
+
+/// IR unificado: conecta `ir` e `ir_optimizacion` con nodos tipados
+/// por dominio, hash de contenido estable y equivalencia preview/export.
+pub mod ir_unificado;

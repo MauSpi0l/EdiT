@@ -6,7 +6,12 @@
 //! transaccional, resistencia 8 h multipista heterogéneo, virtualización de
 //! timeline, UI incremental, OTIO completo, plugins extensibles, plan de
 //! certificación GPU NOT_MEASURED sin hardware y equivalencia
-//! edición/preview/export.
+//! edición/preview/export. Y [`web_ir`]: motor web DOM/SVG→IR propio sin
+//! navegador, IR tipada con tiempo evaluable por fotograma, digest/undo y
+//! abstenciones nombradas. Y la evolución UX por Branch by
+//! Abstraction: Luma/DOUNO tras una interfaz única, registro de
+//! capacidades por espacio y evaluación medible de cambios de lugar
+//! (mejorar o no mover, nunca en silencio).
 pub mod bancos;
 pub mod calidad;
 pub mod certificacion;
@@ -22,8 +27,11 @@ pub mod plugins;
 pub mod racional;
 pub mod resistencia;
 pub mod rng;
+pub mod timeline_semantico;
 pub mod ui;
+pub mod ux_abstraccion;
 pub mod wasm_plugin;
+pub mod web_ir;
 
 use std::fmt;
 

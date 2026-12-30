@@ -44,3 +44,7 @@ pub mod aces;
 
 /// Ciencia de color: álgebra f64, Bradford, Lab, ΔE2000, PQ/HLG y OCIO (subconjunto declarado).
 pub mod ciencia;
+
+/// Validación evolutiva ACES/OCIO: ΔE2000 por etapa, presupuesto con
+/// abstención nombrada y equivalencia preview/export medida.
+pub mod validacion_evolucion;

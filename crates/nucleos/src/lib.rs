@@ -40,6 +40,12 @@
 //! SPSC sin bloqueos, convolución particionada streaming sin
 //! asignaciones, FIR con estado y multicanal sample-accurate.
 //!
+//! VFX nodal tipado, tracking por correlación con consenso de
+//! flujo e inpainting difusivo reversible: [`vfx_nodal`].
+//! Foto→geometría y Gaussian Splatting: [`foto3d`] silueta/profundidad
+//! por gradientes, malla extruida editable y splats con covarianza,
+//! proyección pinhole y render ordenado por profundidad, todo reversible.
+//!
 //! Ejecución estilo Halide: [`ejecucion`] separa algoritmo de schedule —
 //! tiling, fusión de operaciones puntuales en una pasada, pool propio con
 //! work stealing sobre `std::thread`, y SIMD AVX2 tras `cfg` con detección
@@ -67,6 +73,7 @@ pub mod color;
 pub mod dag;
 pub mod ejecucion;
 pub mod flujo;
+pub mod foto3d;
 pub mod geometria;
 pub mod grafo_opt;
 pub mod inteligencia;
@@ -76,3 +83,4 @@ pub mod particulas_pbr;
 pub mod planificacion;
 pub mod sincronizacion;
 pub mod video;
+pub mod vfx_nodal;
