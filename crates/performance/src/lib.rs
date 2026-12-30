@@ -38,3 +38,6 @@ pub mod ir_optimizacion;
 /// IR unificado: conecta `ir` e `ir_optimizacion` con nodos tipados
 /// por dominio, hash de contenido estable y equivalencia preview/export.
 pub mod ir_unificado;
+
+/// Orquestación adaptativa hardware/RAM/Pareto sin degradar calidad final.
+pub mod adaptativo;
