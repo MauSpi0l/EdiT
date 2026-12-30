@@ -1189,7 +1189,9 @@ fn validar_payload(r: &Registro, frames: Option<u64>) -> Result<()> {
             validar_pista(&p)?;
         }
         "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "forma_rapida" => {
-                "motor" => {
+            crate::panel::validar_payload(&r.clase, &r.payload)?;
+        }
+        "motor" => {
             crate::panel_motor::validar_payload(&r.payload)?;
         }
         "raw_frontera" => {
