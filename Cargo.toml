@@ -21,6 +21,7 @@ douno-rules = { path = "crates/rules" }
 douno-export = { path = "crates/export" }
 douno-corrientes = { path = "crates/corrientes" }
 douno-nucleos = { path = "crates/nucleos" }
+douno-gen-audio = { path = "crates/gen-audio" }
 [profile.release]
 lto = "thin"
 codegen-units = 1

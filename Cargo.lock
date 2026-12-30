@@ -985,6 +985,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "douno-gen-audio"
+version = "0.9.3"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "douno-linear-render"
 version = "0.9.3"
 dependencies = [

@@ -1,0 +1,10 @@
+[package]
+name = "douno-gen-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Quinto dominio creativo de EdiT: generacion musical, sintesis, EdiT Voice y Foley procedural en Rust nativo"
+
+[dependencies]
+serde.workspace = true
