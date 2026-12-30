@@ -24,7 +24,7 @@
 //! Invariante heredada: `final_escala == 1.0` siempre; la presión
 //! degrada preview/caché/tiles, jamás la calidad final.
 
-use crate::adaptativo::{Simd, presupuesto as presupuesto_base};
+use crate::adaptativo::{Simd, presupuesto_desde_disponible};
 use crate::ejecutor::resumir_banco;
 use serde::Serialize;
 
@@ -358,12 +358,10 @@ impl MuestreadorMemoria {
         self.ultima
     }
 
-    /// Presupuesto que reacciona a la presión sobre la base por RAM
-    /// instalada de `adaptativo::presupuesto` (sin duplicarla).
+    /// La histéresis solo restringe la política continua de memoria libre.
     pub fn presupuesto_dinamico(&self, nucleos: usize) -> Option<PresupuestoDinamico> {
         let m = self.ultima?;
-        let gb = ((m.total_mib / 1024) as u32).max(1);
-        let base = presupuesto_base(gb, nucleos);
+        let base = presupuesto_desde_disponible(Some(m.disponible_mib), nucleos);
         let (factor_cache, tile, preview, proxy) = match self.presion {
             PresionMemoria::Normal => (1.0, base.tile_px, base.preview_escala, base.proxy),
             PresionMemoria::Presion => (
@@ -375,9 +373,7 @@ impl MuestreadorMemoria {
             PresionMemoria::Critica => (0.25, (base.tile_px / 4).max(128), 0.25, true),
         };
         // La caché jamás supera la mitad de lo realmente disponible.
-        let cache = ((base.cache_mib as f64 * factor_cache) as u64)
-            .min(m.disponible_mib / 2)
-            .max(16);
+        let cache = (base.cache_mib as f64 * factor_cache) as u64;
         Some(PresupuestoDinamico {
             presion: self.presion,
             cache_mib: cache,
@@ -386,7 +382,7 @@ impl MuestreadorMemoria {
             preview_escala: preview,
             hilos: base.hilos,
             proxy,
-            final_escala: 1.0,
+            final_escala: base.final_escala,
         })
     }
 }
@@ -795,6 +791,12 @@ impl ColaTransversal {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
+    /// Ajusta admisión sin vaciar ni duplicar la cola. Si baja el límite
+    /// se drenan primero las tareas admitidas antes de aceptar más.
+    pub fn aplicar_presupuesto(&mut self, p: &PresupuestoDinamico) {
+        self.memoria_max_mib = p.arena_mib;
+    }
+
     pub fn memoria_en_cola_mib(&self) -> u64 {
         self.items.iter().map(|t| t.memoria_mib).sum()
     }

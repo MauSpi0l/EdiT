@@ -271,8 +271,8 @@ pub fn presupuesto_desde_disponible(
         disponible_mib,
         nivel_equivalente_gb: gb,
         // La caché jamás promete más de la mitad de lo libre real.
-        cache_mib: (cache as u64).min(mib / 2).max(32),
-        arena_mib: ((gb * 64.0) as u64).min(2048).min(mib / 8).max(16),
+        cache_mib: (cache as u64).min(mib / 2),
+        arena_mib: ((gb * 64.0) as u64).min(2048).max(16).min(mib / 8),
         tile_px: tile,
         preview_escala: preview,
         proxy: gb < 7.0,

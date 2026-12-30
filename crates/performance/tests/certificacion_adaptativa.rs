@@ -101,3 +101,42 @@ fn e2e_certificacion_adaptativa_reproducible() {
     }
     assert_eq!(panicos, 0);
 }
+
+#[test]
+fn fisico_comparte_politica_y_conserva_trabajo_bajo_presion() {
+    use douno_performance::fisico::*;
+    let mut sensor = MuestreadorMemoria::nuevo();
+    let mut cola = ColaTransversal::nueva(4, 0, 100);
+    let tarea = TareaTransversal {
+        id: 1,
+        dominio: Dominio::Color,
+        clase: ClaseTarea::Preview,
+        llegada_ns: 0,
+        deadline_ns: None,
+        coste_estimado_ns: 1,
+        memoria_mib: 32,
+    };
+    for libre in [9216, 63, 31, 1, 0] {
+        sensor.observar(MemoriaLibre {
+            total_mib: 16384,
+            disponible_mib: libre,
+            libre_mib: None,
+            fuente: FuenteMemoria::NoDisponible,
+            unificada: false,
+        });
+        let base = presupuesto_desde_disponible(Some(libre), 16);
+        let p = sensor.presupuesto_dinamico(16).unwrap();
+        assert!(base.cache_mib <= libre / 2 && base.arena_mib <= libre / 8);
+        assert!(p.cache_mib <= base.cache_mib && p.arena_mib <= base.arena_mib);
+        assert_eq!(p.final_escala, 1.0);
+        cola.aplicar_presupuesto(&p);
+        if libre == 9216 {
+            assert_eq!(p.cache_mib, base.cache_mib);
+            cola.empujar(tarea).unwrap();
+        } else {
+            assert!(cola.empujar(tarea).is_err());
+        }
+    }
+    assert_eq!(cola.siguiente(100).unwrap().id, 1);
+    assert!(cola.is_empty());
+}

@@ -87,7 +87,25 @@ mod memoria_tests {
 pub fn choose(threads:usize,ram:Option<u64>)->Policy{let n=threads.max(1);let m=ram.unwrap_or(1024);let(side,cache,proxy,reason)=if m<1024||n<=2{(320,32,512,"constrained")}else if m<4096||n<=4{(480,96,1024,"balanced")}else{(960,256,2048,"roomy")};Policy{logical_threads:n,available_mib:ram,worker_threads:(n.saturating_sub(1)).clamp(1,8).min((m/512).max(1)as usize),preview_max_side:side,cache_mib:cache,proxy_mib:proxy,reason}}
 impl Policy{/// Hysteresis: change preview tier after sustained observations, never export.
  pub fn adapt_preview(&mut self,frame_ms:f64,target_ms:f64,consecutive:u32){if !frame_ms.is_finite()||!target_ms.is_finite()||target_ms<=0.{return}if consecutive>=8&&frame_ms>target_ms*1.2{self.preview_max_side=match self.preview_max_side{961.. =>960,641.. =>640,481.. =>480,321.. =>320,_=>self.preview_max_side};}else if consecutive>=90&&frame_ms<target_ms*0.55{let cap=choose(self.logical_threads,self.available_mib).preview_max_side;if self.preview_max_side<cap{self.preview_max_side=(self.preview_max_side+160).min(cap);}}}}
-pub fn detect()->Policy{choose(std::thread::available_parallelism().map(|v|v.get()).unwrap_or(1),available_mib())}
+/// Política usada por el estudio. Comparte la curva de memoria libre
+/// y la histéresis física sin abrir otra cola ni elevar los topes de A/V.
+pub fn detect() -> Policy {
+    use std::sync::{LazyLock, Mutex};
+    static SENSOR: LazyLock<Mutex<fisico::MuestreadorMemoria>> =
+        LazyLock::new(|| Mutex::new(fisico::MuestreadorMemoria::nuevo()));
+    let n = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
+    let Some(m) = fisico::leer_memoria_libre() else {
+        return choose(n, available_mib());
+    };
+    let mut policy = choose(n, Some(m.disponible_mib));
+    let mut sensor = SENSOR.lock().unwrap_or_else(|e| e.into_inner());
+    sensor.observar(m);
+    if let Some(p) = sensor.presupuesto_dinamico(n) {
+        policy.worker_threads = policy.worker_threads.min(p.hilos);
+        policy.cache_mib = policy.cache_mib.min(p.cache_mib);
+    }
+    policy
+}
 #[cfg(test)]mod tests{use super::*;#[test]fn constrained(){let p=choose(2,Some(512));assert_eq!(p.worker_threads,1);assert_eq!(p.preview_max_side,320);}#[test]fn hysteresis(){let mut p=choose(8,Some(8192));p.adapt_preview(100.,33.,8);assert_eq!(p.preview_max_side,640);p.adapt_preview(10.,33.,90);assert_eq!(p.preview_max_side,800);}}
 
 /// Measured EWMA and consecutive pressure counters. Recommendation only; caller chooses whether to rebuild preview.
@@ -123,3 +141,6 @@ pub mod ir_unificado;
 
 /// Orquestación adaptativa hardware/RAM/Pareto sin degradar calidad final.
 pub mod adaptativo;
+
+/// Sensores, selección SIMD medida y cola transversal de los cuatro dominios.
+pub mod fisico;
