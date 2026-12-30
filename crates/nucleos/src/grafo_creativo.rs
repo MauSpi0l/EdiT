@@ -39,13 +39,8 @@
 //!
 //! Frontera declarada: este núcleo enruta señales ya medidas (la
 //! frecuencia, el fonema, el impacto, el tracking los producen los
-//! motores existentes; no se duplican aquí) y no persiste el grafo en
-//! el proyecto ni lo pinta: el catálogo declara en qué espacio
-//! Luma/DOUNO vive cada acoplamiento y el registro de superficie
-//! (`douno-estabilidad::ux_abstraccion::registro_actual`) ya lo
-//! recoge como asistente `grafo_creativo` en Luma y panel
-//! `panel_grafo_creativo` en DOUNO; pintarlo y persistirlo en el
-//! journal es el siguiente paso de superficie, no de este núcleo.
+//! motores existentes). La interfaz de Conexiones y la persistencia
+//! versionada en el journal viven en douno-studio.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -59,6 +54,8 @@ pub const MAX_ARISTAS: usize = 4096;
 /// Dominio creativo de una señal. El dominio es metadato de editor
 /// (agrupa y nombra); la matemática solo usa rango, escala y curva.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Dominio {
     Frecuencia,
     Tipografia,
@@ -126,6 +123,8 @@ impl EspacioDestino {
 /// para magnitudes perceptuales (frecuencia en Hz, escala de
 /// tracking): exige rango estrictamente positivo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Escala {
     Lineal,
     Logaritmica,
@@ -140,6 +139,8 @@ pub enum Escala {
 /// propio umbral también se declara cero: un escalón no tiene
 /// pendiente útil que mostrar).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Curva {
     Lineal,
     /// Smoothstep 3x²−2x³: entra y sale sin tirón.
@@ -259,6 +260,8 @@ pub type Resultado<T> = Result<T, ErrorGrafo>;
 /// Una señal del grafo: qué es, en qué unidades vive, entre qué
 /// cotas y con qué valor base cuando nadie la dirige.
 #[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Nodo {
     pub id: String,
     pub nombre: String,
@@ -376,6 +379,8 @@ impl Nodo {
 /// `hacia`. `ganancia` y `desplazamiento` están en unidades del
 /// destino; ganancia negativa invierte el gesto sin curva inversa.
 #[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Arista {
     pub desde: String,
     pub hacia: String,

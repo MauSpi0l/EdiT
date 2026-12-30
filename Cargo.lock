@@ -1046,6 +1046,7 @@ dependencies = [
 name = "douno-nucleos"
 version = "0.9.3"
 dependencies = [
+ "serde",
  "sha2",
 ]
 
@@ -1104,6 +1105,7 @@ dependencies = [
  "douno-linear-render",
  "douno-media-io",
  "douno-motion-graphics",
+ "douno-nucleos",
  "douno-performance",
  "douno-raw-frontera",
  "douno-session",

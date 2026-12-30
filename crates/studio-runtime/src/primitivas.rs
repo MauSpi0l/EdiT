@@ -47,7 +47,8 @@ pub const CLASES_CLIP: [&str; 6] = [
 /// Clases atadas a un item gráfico (título/composición), sin fuente de
 /// medio: el item es la identidad y su duración acota los keyframes.
 pub const CLASES_GRAFICO: [&str; 1] = ["title_keyframes"];
-pub const CLASES_SECUENCIA: [&str; 23] = [
+pub const CLASES_SECUENCIA: [&str; 24] = [
+    "grafo_creativo",
     "audio_cleanup",
     "transition",
     "style_reference",
@@ -1026,6 +1027,7 @@ pub fn srt_de_pista_para_entrega(
 
 fn validar_payload(r: &Registro, frames: Option<u64>) -> Result<()> {
     match r.clase.as_str() {
+        "grafo_creativo" => { crate::conexiones::leer(r)?; }
         "keying" => {
             let k: douno_linear_render::keying::Keyer =
                 serde_json::from_value(r.payload.clone())?;

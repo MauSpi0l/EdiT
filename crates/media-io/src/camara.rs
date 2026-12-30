@@ -2142,6 +2142,12 @@ fn audio_paquetes(file: &std::fs::File, fuente: &Fuente, pista: &Pista) -> Resul
         .map(|m| m.pts.max(0) as u64)
         .unwrap_or(0);
     let presentado = pista.duracion_muestras.saturating_sub(primer_pts);
+    // En Matroska/WebM un SimpleBlock sin BlockDuration ni DefaultDuration
+    // tiene duración desconocida. Su PTS marca el inicio, nunca el fin:
+    // recortar ahí pierde todo el último bloque de FLAC o Vorbis.
+    let fin_desconocido = matches!(fuente.contenedor, "mkv" | "webm")
+        && matches!(pista.params.codec, CodecId::Flac | CodecId::Vorbis)
+        && pista.muestras.last().is_some_and(|m| m.dur == 0);
     let limite = salto.saturating_add(a_rate(presentado));
     for c in &mut canales {
         if salto > 0 {
@@ -2150,7 +2156,7 @@ fn audio_paquetes(file: &std::fs::File, fuente: &Fuente, pista: &Pista) -> Resul
         // Solo se recorta el exceso de cuantización de trama final
         // (una trama), nunca audio presentado de verdad.
         let exceso_max = a_rate(4096);
-        if presentado > 0
+        if !fin_desconocido && presentado > 0
             && c.len() > limite.saturating_sub(salto)
             && c.len() - (limite - salto) <= exceso_max
         {

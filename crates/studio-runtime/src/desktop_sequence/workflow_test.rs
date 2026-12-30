@@ -1080,3 +1080,26 @@ fn desktop_mastering_clean_duck_match_and_revert() {
     drop(e);
     std::fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_grafo_guardar_reabrir_exportar() {
+    let (tmp, j, mut e) = short_project("grafo");
+    e.click("Conexiones");
+    e.click("Guardar conexiones");
+    e.assert_healthy();
+    let v = commands::view(&j).unwrap();
+    let registros = studio::primitivas::read(&v.document).unwrap();
+    let r = registros.iter().find(|r| r.clase == "grafo_creativo").unwrap();
+    assert_eq!(studio::conexiones::leer(r).unwrap(), studio::conexiones::grafo_canonico());
+    drop(e);
+    let mut e = Editor::start(&tmp, vec![j.clone()]);
+    e.settle();
+    e.click("Exportar");
+    e.click("Exportar MP4 SDR Rec.709");
+    e.assert_healthy();
+    let info = Runner::default().probe(std::path::Path::new(&e.w.output), true).unwrap();
+    assert_eq!(info["streams"][0]["nb_read_frames"], "30");
+    drop(e);
+    std::fs::remove_dir_all(tmp).unwrap();
+}

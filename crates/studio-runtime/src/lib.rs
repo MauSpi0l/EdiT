@@ -9,6 +9,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod connector;
 pub mod migration;
 pub mod commands;
+pub mod conexiones;
+pub mod web_relieve;
 pub mod sequence;
 pub mod timeline_effects;
 pub mod cut_room;

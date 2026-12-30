@@ -281,6 +281,21 @@ pub fn escenas_de_registros(
     if escenas.len() > 8 {
         return Err(err("Presupuesto de escenas 3D simultáneas: 8"));
     }
+    if let Some(r) = registros.iter().find(|r| r.enabled && r.clase == "grafo_creativo") {
+        let doc: crate::conexiones::Documento = serde_json::from_value(r.payload.clone())?;
+        if doc.modular_luces {
+            let factor = doc.reconstruir()?.evaluar(&[])?.valor("luz_intensidad")
+                .ok_or("Falta la intensidad de luz")? as f32;
+            for escena in &mut escenas {
+                for luz in &mut escena.luces {
+                    if let scene3d::LuzTipo::Ambiente { intensidad, .. } = &mut luz.tipo {
+                        *intensidad *= factor;
+                    }
+                }
+                escena.validar()?;
+            }
+        }
+    }
     Ok(escenas)
 }
 
