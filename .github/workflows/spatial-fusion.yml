@@ -26,8 +26,8 @@ jobs:
       - run: python -m pip install -r providers/spatial/requirements-opencv.txt 'git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4'
       - run: python providers/spatial/fusion_r12_test.py
       - run: python -m py_compile providers/spatial/video_guided_bench.py providers/spatial/face_geometry.py
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 build --locked --release -p douno-studio
       - run: |
           curl --fail --location --max-time 240 -o sam2.1_hiera_tiny.pt https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt
           curl --fail --location --max-time 240 -o PennFudanPed.zip https://www.cis.upenn.edu/~jshi/ped_html/PennFudanPed.zip

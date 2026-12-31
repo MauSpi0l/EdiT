@@ -17,14 +17,14 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 test --locked -p douno-linear-render filmcraft_geom::tests
-      - run: cargo +1.85.0 test --locked -p douno-studio --test commands
-      - run: cargo +1.85.0 check --locked -p douno-studio --features desktop
-      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 test --locked -p douno-linear-render filmcraft_geom::tests
+      - run: cargo +1.95.0 test --locked -p douno-studio --test commands
+      - run: cargo +1.95.0 check --locked -p douno-studio --features desktop
+      - run: cargo +1.95.0 build --locked --release -p douno-studio
       - name: HDR delivery and actual journal effect
         if: runner.os == 'Linux'
         run: |
           command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
-          cargo +1.85.0 test --locked -p douno-studio --test production mixed_hdr_sequence_delivery -- --ignored --nocapture
-          cargo +1.85.0 test --locked -p douno-studio --test production luma_session_http_roundtrip -- --ignored --nocapture
+          cargo +1.95.0 test --locked -p douno-studio --test production mixed_hdr_sequence_delivery -- --ignored --nocapture
+          cargo +1.95.0 test --locked -p douno-studio --test production luma_session_http_roundtrip -- --ignored --nocapture

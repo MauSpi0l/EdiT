@@ -21,10 +21,10 @@ jobs:
       - run: python -m pip install -r providers/spatial/requirements-opencv.txt
       - run: python -m pip install onnxruntime==1.22.1
       - run: python -m py_compile providers/tracking/*.py && python providers/tracking/temporal_t03_test.py
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 test --locked -p douno-linear-render multi_tracking::tests
-      - run: cargo +1.85.0 test --locked -p douno-linear-render object_tracking::tests
-      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 test --locked -p douno-linear-render multi_tracking::tests
+      - run: cargo +1.95.0 test --locked -p douno-linear-render object_tracking::tests
+      - run: cargo +1.95.0 build --locked --release -p douno-studio
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Paired backend and temporal benchmark on verified real video
         run: |
@@ -47,6 +47,6 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 test --locked -p douno-linear-render multi_tracking::tests
-      - run: cargo +1.85.0 check --locked -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 test --locked -p douno-linear-render multi_tracking::tests
+      - run: cargo +1.95.0 check --locked -p douno-studio

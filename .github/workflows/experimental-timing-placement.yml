@@ -30,15 +30,15 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           echo "qualified_head=$EXPECTED_HEAD"
-      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: rustup toolchain install 1.95.0 --profile minimal
       - name: Progressive timing and existing clock
-        run: cargo +1.85.0 test --locked -p douno-studio --lib timebase
+        run: cargo +1.95.0 test --locked -p douno-studio --lib timebase
       - name: Rhythm placement and existing director regression
-        run: cargo +1.85.0 test --locked -p douno-studio --lib rhythm::director
+        run: cargo +1.95.0 test --locked -p douno-studio --lib rhythm::director
       - name: Native editorial validators
-        run: cargo +1.85.0 test --locked -p douno-studio --lib editorial_tools
+        run: cargo +1.95.0 test --locked -p douno-studio --lib editorial_tools
       - name: Compile experimental command entry points
-        run: cargo +1.85.0 check --locked -p douno-studio --bin douno-studio
+        run: cargo +1.95.0 check --locked -p douno-studio --bin douno-studio
   windows-desktop:
     if: github.event_name == 'push' || github.head_ref == 'experimental/progressive-timing'
     runs-on: windows-latest
@@ -54,6 +54,6 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: rustup toolchain install 1.95.0 --profile minimal
       - name: Compile with native desktop, GPU and audio features
-        run: cargo +1.85.0 check --locked -p douno-studio --bin douno-studio --features desktop,native-audio,gpu,native-retime-audio
+        run: cargo +1.95.0 check --locked -p douno-studio --bin douno-studio --features desktop,native-audio,gpu,native-retime-audio

@@ -39,9 +39,9 @@ jobs:
         with:
           node-version: 22
       - run: node scripts/test-color-studio-c1.mjs
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib color_program::'
-      - run: 'cargo +1.85.0 test --locked -p douno-studio --lib luma_session::'
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib color_program::'
+      - run: 'cargo +1.95.0 test --locked -p douno-studio --lib luma_session::'
       - if: runner.os == 'Linux'
         name: Install FFmpeg
         run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
@@ -53,4 +53,4 @@ jobs:
           if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { $env:Path += ";C:\ProgramData\chocolatey\bin" }
       - name: Real preview, commit, undo, redo, export
-        run: cargo +1.85.0 test --locked -p douno-studio --test production color_studio_visual_roundtrip -- --ignored --nocapture
+        run: cargo +1.95.0 test --locked -p douno-studio --test production color_studio_visual_roundtrip -- --ignored --nocapture

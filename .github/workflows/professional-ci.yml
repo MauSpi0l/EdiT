@@ -58,7 +58,30 @@ jobs:
           ffprobe -version
           if ($LASTEXITCODE -ne 0) { throw 'FFprobe unavailable' }
       - name: Test all crates with existing lock
-        run: cargo test --workspace --locked
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked 2>&1 | tee test-domain.log
+      - name: Name the failing tests in the public annotation
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "### Failing tests (${{ matrix.os }})"
+            grep -E '^test .* \.\.\. FAILED$|^thread .* panicked at' test-domain.log | head -20 || true
+            grep -A 30 '^failures:$' test-domain.log | head -40 || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^test .* \.\.\. FAILED$' test-domain.log | head -20 | while IFS= read -r line; do
+            echo "::error title=Failing test (${{ matrix.os }})::$line"
+          done
+      - name: Upload domain test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-domain-${{ matrix.os }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: test-domain.log
   production-windows:
     name: Windows x64 production + native desktop
     runs-on: windows-latest
@@ -207,7 +230,7 @@ jobs:
 
   color-studio-exact:
     name: Color Studio exact / ${{ matrix.os }}
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/integration/unified-certification-gate' || (github.event_name == 'pull_request' && (github.head_ref == 'integration/unified-certification-gate' || github.head_ref == 'feature/color-studio-c1' || github.head_ref == 'feature/color-studio-c4' || github.head_ref == 'feature/color-studio-c5' || github.head_ref == 'feature/color-studio-c6'))
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/integration/unified-certification-gate' || (github.event_name == 'pull_request' && (github.head_ref == 'integration/unified-certification-gate' || github.head_ref == 'feature/color-studio-c1' || github.head_ref == 'feature/color-studio-c4' || github.head_ref == 'feature/color-studio-c5' || github.head_ref == 'feature/color-studio-c6' || github.base_ref == 'experimental/progressive-timing'))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:

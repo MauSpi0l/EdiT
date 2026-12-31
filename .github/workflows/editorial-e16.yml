@@ -20,9 +20,9 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib nodal::'
-      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib nodal::'
+      - run: cargo +1.95.0 build --locked --release -p douno-studio
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -40,9 +40,9 @@ jobs:
         shell: pwsh
         run: |
           if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress; if ($LASTEXITCODE -ne 0) { throw 'ffmpeg failed' } }
-      - run: cargo +1.85.0 test --locked -p douno-studio --test commands e16_journal_nodal_audition -- --ignored
-      - run: cargo +1.85.0 test --locked -p douno-studio --test commands e17_journal_spatial_selected_frames -- --ignored
-      - run: cargo +1.85.0 check --locked -p douno-studio --features gpu,desktop
+      - run: cargo +1.95.0 test --locked -p douno-studio --test commands e16_journal_nodal_audition -- --ignored
+      - run: cargo +1.95.0 test --locked -p douno-studio --test commands e17_journal_spatial_selected_frames -- --ignored
+      - run: cargo +1.95.0 check --locked -p douno-studio --features gpu,desktop
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -66,8 +66,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 build --locked --release -p douno-studio
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'

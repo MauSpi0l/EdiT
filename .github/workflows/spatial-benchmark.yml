@@ -17,8 +17,8 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r providers/spatial/requirements-opencv.txt scikit-image==0.25.2
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 build --locked -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 build --locked -p douno-studio
       - name: External photograph-derived corpus and optional provider
         run: |
           DATA=$(python -c 'import skimage.data; from pathlib import Path; print(Path(skimage.data.__file__).parent)')
@@ -37,7 +37,7 @@ jobs:
         run: python crates/studio-runtime/tests/spatial_discrepancy.py selective-report.json sandwich-report.json provider-report.json discrepancy-report.json
       - name: Release batch parity and selective engine timing
         run: |
-          cargo +1.85.0 build --locked --release -p douno-studio
+          cargo +1.95.0 build --locked --release -p douno-studio
           python crates/studio-runtime/tests/composition_batch_bench.py target/release/douno-studio annotated-media/manifest.json batch-report.json
       - uses: actions/upload-artifact@v4
         if: always()
