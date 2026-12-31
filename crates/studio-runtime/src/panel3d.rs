@@ -281,7 +281,7 @@ pub fn escenas_de_registros(
     if escenas.len() > 8 {
         return Err(err("Presupuesto de escenas 3D simultáneas: 8"));
     }
-    if let Some(r) = registros.iter().find(|r| r.enabled && r.clase == "grafo_creativo") {
+    if let Some(r) = registros.iter().find(|r| r.enabled && r.clase == "grafo_creativo" && r.id == "grafo-creativo-v1") {
         let doc: crate::conexiones::Documento = serde_json::from_value(r.payload.clone())?;
         if doc.modular_luces {
             let factor = doc.reconstruir()?.evaluar(&[])?.valor("luz_intensidad")

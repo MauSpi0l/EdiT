@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 /// Clases nuevas del panel; multi-instancia (varios sólidos/plantillas/
 /// expresiones conviven, a diferencia de las propuestas de secuencia
 /// únicas como corrientes o la pista de subtítulos).
-pub const CLASES_PANEL: [&str; 15] = [
+pub const CLASES_PANEL: [&str; 16] = [
     "solid",
     "humo_titulo",
     "motion_template",
@@ -54,6 +54,8 @@ pub const CLASES_PANEL: [&str; 15] = [
     // Paquete 5: morphing con malla y forma rápida sin modelar fuera.
     "morphing",
     "forma_rapida",
+    // Paquete 2-3: grafo creativo conectado a parámetros reales.
+    "grafo_creativo",
 ];
 const MAX_DURACION: u64 = 3600; // 2 min a 30 fps por pieza del panel
 const MAX_CAPAS_PLANTILLA: usize = 64;
@@ -1257,6 +1259,7 @@ pub fn validar_payload(clase: &str, payload: &Value) -> Result<()> {
             super::morph_formas::validar_morphing(&p)
         }
         "forma_rapida" => super::morph_formas::validar_forma(payload),
+        "grafo_creativo" => super::grafo_web3d::validar_payload(payload),
         _ => Err(err(format!("Clase de panel desconocida: {clase}"))),
     }
 }
@@ -1571,6 +1574,11 @@ pub fn capas_de_registros(
                     capa.end += c.start;
                     capas.push(capa);
                 }
+            }
+            "grafo_creativo" => {
+                let p: super::grafo_web3d::PiezaGrafo =
+                    serde_json::from_value(r.payload.clone())?;
+                capas.extend(super::grafo_web3d::capas_de_pieza(&p, &r.id, frames)?);
             }
             _ => {}
         }
@@ -1921,6 +1929,8 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
         }
         "morphing" => super::morph_formas::motivos_morphing(payload),
         "forma_rapida" => super::morph_formas::motivos_forma(payload),
+        "grafo_creativo" => serde_json::from_value::<super::grafo_web3d::PiezaGrafo>(payload.clone())
+            .map_or(vec![], |p| super::grafo_web3d::motivos_de(&p)),
         _ => vec![],
     }
 }
@@ -2285,6 +2295,7 @@ pub fn catalogo() -> Value {
             entrada("video_3d","Video 3D de producto","panel-op video_3d","producto procedural (caja, bolsa, botella, esfera o toro) con materiales físicos y etiqueta generada, cámara orbital, tarjetas de interfaz flotantes en 3D, pedestal con sombras y animación en tiempo propio; cambias forma, textos, colores y órbita y se rehace entero".into(),true,"textos, duración, cámara o material fuera de cotas, o pieza fuera de la secuencia: se abstiene nombrándolo"),
             entrada("morphing","Morphing entre planos","panel-op morphing","la forma del plano saliente se deforma hasta la del entrante con mallas por zona: correspondencia de puntos a mano o propuesta automática editable, máscara con borde suave por zona, recorte del área, interpolación en el tiempo propio con curva propia y seguimiento de los puntos durante el corte; fuera de las zonas solo disolución declarada".into(),true,"malla que se pliega, correspondencia sin evidencia o clips que ya no son vecinos: se abstiene nombrándolo, nunca disuelve en silencio"),
             entrada("forma_rapida","Forma rápida: la forma que no existe","panel-op forma_rapida","biblioteca procedural de formas (estrella, corazón, engranaje, cápsula…), modelado desde una silueta dibujada o desde una foto sin IA, importación OBJ/glTF/.blend con inventario y plantillas compartibles firmadas; la forma nace en el editor, gira si quieres y se compone igual en revisión y entrega".into(),true,"silueta que se cruza, foto que no separa sujeto de fondo, plantilla alterada o modelo fuera de presupuesto: se abstiene con el motivo y el inventario de lo que no entra"),
+            entrada("grafo_creativo","Todo conectado: un gesto mueve a los demás","panel-op grafo_creativo","el sonido aviva las partículas y escala el título, el seguimiento arrastra máscara y luz, los fonemas posan los labios, el color tiñe la atmósfera y la física suena como Foley: acoplamientos con curva y ganancia sobre el reloj exacto de la secuencia, persistidos en el proyecto y deshacibles; lo visual compone en revisión y entrega igual".into(),true,"ciclo entre acoplamientos, enlace con unidad que no casa o señal sin medir: se abstiene nombrándolo, nunca convierte en silencio"),
             entrada("scene3d","Escena 3D (cámara, luces y materiales)","panel-op scene3d","objetos y modelos importados con materiales físicos, jerarquía padre-hijo, claves y expresiones por canal, sombras y suavizado de bordes".into(),true,"escena fuera de presupuesto, expresión que se sale de cotas o pieza fuera de la secuencia"),
             entrada("ingenieria_compositiva","Composición por fotograma, texto a la voz y flujo autorizado","ingenieria_compositiva: interpolar/resorte/secuencia, alinear_texto_voz, grafo tipado, manifiesto HLS/DASH","un elemento entra con resorte e interpolación por fotograma en su secuencia; la voz del video se transcribe a texto en español con proveedor local opcional y cues por programación dinámica con turnos para revisión; un texto ya transcrito se alinea a la voz medida palabra a palabra; las operaciones se ordenan como grafo tipado fusionando las puntuales en una pasada; un flujo propio o autorizado se importa eligiendo rendición con el motivo a la vista".into(),true,"sin voz medida no se inventan tiempos; grafo con ciclo o puertos mezclados se nombra; flujo protegido se rechaza y se ofrece importarlo como archivo por la vía oficial"),
             entrada("tipografia_cinetica","Tipografía cinética","panel de gráficos","texto animado por palabra y letra con curvas propias, compuesto igual en revisión y entrega".into(),true,"fuente o texto que no se puede componer tal cual: se nombra antes de aplicar"),
@@ -2294,7 +2305,7 @@ pub fn catalogo() -> Value {
             entrada("interop","Blender y After Effects sin perder elementos","importar/exportar desde el editor con inventario previo","Blender por OBJ con materiales o glTF; After Effects por archivo de claves y expresiones, LUT de color y plantilla firmada; antes de tocar el montaje ves qué se conserva, qué se transforma y qué no entra".into(),true,"formatos propietarios de proyecto no se abren: se dice y se ofrece la ruta abierta; texturas, skinning o expresiones sin equivalente quedan nombrados en el inventario, nunca perdidos en silencio"),
             entrada("intercambio_timeline","Intercambio de montaje (OTIO/EDL)","edl-request / otio-picture-request / exportar montaje","cortes hacia y desde otros editores: el EDL entra al montaje como una sola edición deshacible con su informe de fidelidad (disoluciones conservadas como transición; wipe, key y efectos quedan nombrados antes de aplicar) y el OTIO trae los cortes de imagen".into(),false,"reel sin material registrado, tasa distinta de la secuencia, velocidad implícita o pérdidas no aceptadas: se abstiene nombrándolo y no se aplica nada a medias"),
             entrada("gen_audio","Generar banda sonora, ambiente y Foley","gen-audio PEDIDO_JSON NUEVO_WAV","quinto dominio creativo: banda sonora que se adapta a las escenas y reorganiza sus compases si cambia una duración, síntesis y Foley procedural (pasos, impacto, viento, lluvia) con semilla fija; el audio generado entra en su pista editable y deshacible, sin conexión".into(),false,"duración, escenas o parámetros fuera de cotas: se abstiene nombrándolo, nunca recorta en silencio"),
-            entrada("edit_voice","EdiT Voice: narración en español","gen-audio PEDIDO_JSON NUEVO_WAV","escribe el texto y elige emoción, ritmo y entonación: narración en español latinoamericano con prosodia y sincronización por muestra, en su pista editable y deshacible".into(),false,"la voz neuronal se abstiene nombrada sin pesos entrenados con datos autorizados; mientras tanto se genera la vista previa por formantes declarada como tal, nunca otra voz en silencio"),
+            entrada("edit_voice","EdiT Voice: narración en español","gen-audio PEDIDO_JSON NUEVO_WAV","escribe el texto y elige emoción, ritmo y entonación: narración en español latinoamericano con prosodia y sincronización por muestra, en su pista editable y deshacible".into(),false,"la voz neuronal se abstiene nombrada sin pesos entrenados con un corpus autorizado (manifiesto con consentimiento y licencia, pipeline y cuantización INT8/INT4 ya existen; falta el corpus y entrenar); mientras tanto se genera la vista previa por formantes declarada como tal, nunca otra voz en silencio"),
             entrada("motor","Cómo se procesa tu material","selector en el inspector","automático por defecto: trabaja el nuestro y la compatibilidad solo aparece donde aún no llegamos, declarada por material y operación".into(),false,"pedir una vía concreta que no cubre tu material se abstiene con el motivo; nunca se sustituye en silencio"),
             entrada("raw_frontera","RAW de cámara y cine","importar RAW / inspeccionar RAW","foto RAW de Canon, Nikon, Sony, Fujifilm y Panasonic (CR2/CR3, NEF, ARW, RAF, RW2 y DNG) decodificada en el editor con demosaic propio a RGB16 lineal, con inventario firmado y control de calidad; RAW de cine Blackmagic, RED y Canon se reconoce y se inventaría el SDK propietario que instales tú, sin copiarlo".into(),false,"cámara o modo nuevo no cubierto, patrón de sensor fuera del demosaic propio o RAW de cine sin tu SDK instalado: se abstiene nombrándolo y nunca usa la vista previa incrustada en silencio"),
             entrada("medicion","Medición del material y del cuadro","inspector: medición por material; scopes del cuadro compuesto","duración, tamaño, cuadros y canales de cada material; volumen y picos del sonido; histograma, forma de onda y vectorscopio del cuadro tal como se verá".into(),false,"material no localizado, solo cabecera legible o volumen bajo el suelo de medición: se dice qué no se midió"),

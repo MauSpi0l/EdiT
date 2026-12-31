@@ -477,6 +477,25 @@ impl Biquad {
         }
         x
     }
+    fn snapshot(&self) -> [u64; 4] {
+        [
+            self.z[0][0].to_bits(),
+            self.z[0][1].to_bits(),
+            self.z[1][0].to_bits(),
+            self.z[1][1].to_bits(),
+        ]
+    }
+    fn restore(&mut self, bits: &[u64]) -> Result<(), String> {
+        if bits.len() != 4 {
+            return Err(bad("invalid biquad snapshot"));
+        }
+        let v: Vec<f64> = bits.iter().map(|b| f64::from_bits(*b)).collect();
+        if v.iter().any(|x| !x.is_finite() || x.abs() > 1e15) {
+            return Err(bad("non-finite biquad snapshot"));
+        }
+        self.z = [[v[0], v[1]], [v[2], v[3]]];
+        Ok(())
+    }
 }
 
 /// Cascade of RBJ notches at the mains fundamental and its harmonics,
@@ -637,6 +656,20 @@ impl DehumStream {
     pub fn state_bytes(&self) -> usize {
         self.filters.len() * std::mem::size_of::<Biquad>()
     }
+    /// Estado exacto (bits IEEE) para snapshot/restore del grafo
+    /// realtime: restaurar y continuar es bit-idéntico a no parar.
+    pub fn snapshot(&self) -> Vec<u64> {
+        self.filters.iter().flat_map(|f| f.snapshot()).collect()
+    }
+    pub fn restore(&mut self, state: &[u64]) -> Result<(), String> {
+        if state.len() != self.filters.len() * 4 {
+            return Err(bad("invalid de-hum snapshot"));
+        }
+        for (f, bits) in self.filters.iter_mut().zip(state.chunks_exact(4)) {
+            f.restore(bits)?;
+        }
+        Ok(())
+    }
 }
 
 pub struct DeesserStream {
@@ -702,6 +735,45 @@ impl DeesserStream {
     }
     pub fn state_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
+    }
+    pub fn snapshot(&self) -> Vec<u64> {
+        let mut out: Vec<u64> = self
+            .low
+            .iter()
+            .chain(self.high.iter())
+            .flat_map(|f| f.snapshot())
+            .collect();
+        out.push(self.envelope.to_bits());
+        out.push(self.gain.to_bits());
+        out.push(self.report.max_reduction_db.to_bits());
+        out.push(self.report.reduced_frames as u64);
+        out
+    }
+    pub fn restore(&mut self, state: &[u64]) -> Result<(), String> {
+        if state.len() != 20 {
+            return Err(bad("invalid de-esser snapshot"));
+        }
+        for (f, bits) in self
+            .low
+            .iter_mut()
+            .chain(self.high.iter_mut())
+            .zip(state[..16].chunks_exact(4))
+        {
+            f.restore(bits)?;
+        }
+        let (env, gain, max_red) = (
+            f64::from_bits(state[16]),
+            f64::from_bits(state[17]),
+            f64::from_bits(state[18]),
+        );
+        if !env.is_finite() || !gain.is_finite() || !max_red.is_finite() || env < 0.0 || !(0.0..=1.0).contains(&gain) {
+            return Err(bad("non-finite de-esser snapshot"));
+        }
+        self.envelope = env;
+        self.gain = gain;
+        self.report.max_reduction_db = max_red;
+        self.report.reduced_frames = state[19] as usize;
+        Ok(())
     }
 }
 

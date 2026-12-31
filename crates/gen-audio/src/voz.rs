@@ -570,6 +570,12 @@ pub struct ManifiestoVoz {
     pub datos_autorizados: bool,
     pub licencia: String,
     pub arquitectura: ArquitecturaEditVoice,
+    /// Huella del manifiesto de corpus autorizado con el que se
+    /// entrenó (`corpus::ManifiestoCorpus::huella`). Sin ella los
+    /// pesos no cargan: procedencia no opcional. Ausente en
+    /// manifiestos anteriores ⇒ abstención, no reinterpretación.
+    #[serde(default)]
+    pub huella_corpus: Option<String>,
 }
 
 /// Modelo EdiT Voice con carga diferida: construirlo no carga pesos; la
@@ -600,7 +606,13 @@ impl ModeloEditVoice {
             .manifiesto
             .as_ref()
             .ok_or(AbstencionVoz::SinModeloAutorizado)?;
-        if !manifiesto.datos_autorizados || manifiesto.licencia.trim().is_empty() {
+        if !manifiesto.datos_autorizados
+            || manifiesto.licencia.trim().is_empty()
+            || manifiesto
+                .huella_corpus
+                .as_deref()
+                .is_none_or(|h| h.trim().is_empty())
+        {
             return Err(AbstencionVoz::LicenciaNoVerificada(
                 manifiesto.nombre.clone(),
             ));
@@ -702,6 +714,7 @@ mod tests {
             datos_autorizados: false,
             licencia: String::new(),
             arquitectura: ArquitecturaEditVoice::default(),
+            huella_corpus: None,
         }));
         assert!(matches!(
             sin_licencia.cargar(16_000),

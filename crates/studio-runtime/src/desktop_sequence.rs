@@ -868,8 +868,22 @@ impl Workspace {
     }
    }else{components::heading(ui,"Inspector");}
    let contextual=crate::desktop_ui::enabled();
-   if contextual&&self.aux_selection.is_none(){ui.add_enabled_ui(!busy&&self.drag.is_none()&&self.graphic_gesture.is_none()&&self.panel.desk.playing.is_none(),|ui|crate::desktop_contextual::tabs(ui,&mut self.inspector_tab));}
-   let tab=if contextual&&self.aux_selection.is_some(){crate::desktop_contextual::Section::Graphics}else if contextual{self.inspector_tab}else{crate::desktop_contextual::Section::All};
+   // UX contextual: la recomendación sale de lo seleccionado (rol de
+   // pista, máscara activa, HDR) y se marca sin robar la pestaña.
+   let seleccion_contextual={
+    use crate::desktop_contextual::Seleccion;
+    let buscar=|id:&str|self.view.as_ref().and_then(|v|v.document.sequence.tracks.iter().find_map(|t|t.items.iter().find(|i|&i.id==id).map(|i|(t.role.clone(),i))));
+    if let Some((rol,_))=self.aux_selection.as_deref().and_then(buscar){
+     match rol{Role::Dialogue|Role::Music=>Seleccion::Audio,Role::Graphics=>Seleccion::Grafico,_=>Seleccion::Video{con_mascara:false,hdr:self.deliver_pq}}
+    }else if let Some((rol,item))=self.selection.as_deref().and_then(buscar){
+     match rol{Role::Dialogue|Role::Music=>Seleccion::Audio,Role::Graphics=>Seleccion::Grafico,
+      _=>Seleccion::Video{con_mascara:item.effects.iter().any(|e|e.contains("mask")||e.contains("roto")||e.contains("track")),hdr:self.deliver_pq}}
+    }else{Seleccion::Ninguna}};
+   if contextual&&self.aux_selection.is_none(){ui.add_enabled_ui(!busy&&self.drag.is_none()&&self.graphic_gesture.is_none()&&self.panel.desk.playing.is_none(),|ui|crate::desktop_contextual::tabs_con_recomendada(ui,&mut self.inspector_tab,seleccion_contextual.recomendada()));}
+   let tab=if contextual&&self.aux_selection.is_some(){
+    // Antes todo aux caía en Texto, también el audio: ahora manda el rol.
+    seleccion_contextual.recomendada().map(|(s,_)|s).unwrap_or(crate::desktop_contextual::Section::Graphics)
+   }else if contextual{self.inspector_tab}else{crate::desktop_contextual::Section::All};
    if let (Some(v),Some(id))=(&self.view,&self.aux_selection){if let Some((t,i))=v.document.sequence.tracks.iter().find_map(|t|t.items.iter().find(|i|&i.id==id).map(|i|(t,i))){
     ui.label(RichText::new(format!("{} · {}",t.id,id)).strong());ui.small(format!("Timeline {}–{} · {}",i.timeline.start.ticks,i.timeline.end_exclusive.ticks,if i.locked{"Bloqueado"}else{"Editable"}));
     if matches!(t.role,Role::Dialogue|Role::Music){ui.add_enabled_ui(!busy,|ui|{
@@ -1167,7 +1181,7 @@ impl Workspace {
    }else if self.aux_selection.is_none(){ui.label("Selecciona un clip de video, audio o gráficos.");}
    if contextual&&self.aux_selection.is_none()&&tab.shows(crate::desktop_contextual::Section::Color){if let Some(v)=&self.view{ui.add_enabled_ui(!busy,|ui|{if let Some(a)=self.scene_draft.show(ui,v){action=Some(a);}});}}
    if !wide_layout&&self.room.page==Page::Color&&self.room.pane!=3{ui.separator();
-    if crate::desktop_ui::enabled(){ui.collapsing("Scopes SDR",|ui|{let ready=!busy&&!self.waiting&&self.graphic_gesture.is_none()&&self.drag.is_none();self.scopes.show(ui,self.scope_epoch,self.shown,self.frame,&self.texture_rgb,self.texture_dims,ready);});ui.collapsing("Instrumentos HDR",|ui|{let revision=self.view.as_ref().map(|v|(v.status.revision,v.status.document_sha256.as_str()));let ready=!busy&&!self.waiting&&self.drag.is_none()&&self.graphic_gesture.is_none()&&self.panel.desk.playing.is_none()&&self.opened.is_some()&&revision.is_some();hdr_request|=self.hdr_scopes.show(ui,revision,self.frame,ready);});}
+    if crate::desktop_ui::enabled()&&tab.shows(crate::desktop_contextual::Section::Color){ui.collapsing("Scopes SDR",|ui|{let ready=!busy&&!self.waiting&&self.graphic_gesture.is_none()&&self.drag.is_none();self.scopes.show(ui,self.scope_epoch,self.shown,self.frame,&self.texture_rgb,self.texture_dims,ready);});ui.collapsing("Instrumentos HDR",|ui|{let revision=self.view.as_ref().map(|v|(v.status.revision,v.status.document_sha256.as_str()));let ready=!busy&&!self.waiting&&self.drag.is_none()&&self.graphic_gesture.is_none()&&self.panel.desk.playing.is_none()&&self.opened.is_some()&&revision.is_some();hdr_request|=self.hdr_scopes.show(ui,revision,self.frame,ready);});}
    }
   });
   }}; }

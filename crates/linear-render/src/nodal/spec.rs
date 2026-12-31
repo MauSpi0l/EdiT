@@ -124,6 +124,9 @@ pub enum OpKind {
     Translate,
     FrameSwitch,
     Mesh3d,
+    RotoMask,
+    TrackedMask,
+    PlanarWarp,
 }
 
 impl OpKind {
@@ -141,6 +144,9 @@ impl OpKind {
             Self::Translate => "translate",
             Self::FrameSwitch => "frame_switch",
             Self::Mesh3d => "mesh3d",
+            Self::RotoMask => "roto_mask",
+            Self::TrackedMask => "tracked_mask",
+            Self::PlanarWarp => "planar_warp",
         }
     }
 }
@@ -163,7 +169,7 @@ pub struct NodeSpec {
 fn spec_of(g: &Graph, node: &Node, frame: u64) -> NodeSpec {
     let gamut = g.domain;
     let image = DomainSpec::image(gamut);
-    let mask = DomainSpec::mask(gamut);
+    let mask_domain = DomainSpec::mask(gamut);
     let (op, domain_in, domain_out, roi, ops): (OpKind, Vec<DomainSpec>, DomainSpec, RoiKind, u32) =
         match &node.op {
             Op::Source { .. } => (OpKind::Source, vec![], image, RoiKind::Pointwise, 1),
@@ -171,12 +177,12 @@ fn spec_of(g: &Graph, node: &Node, frame: u64) -> NodeSpec {
             // El programa de escena nodal es puntual por contrato
             // (validate rechaza detalle espacial/fuentes).
             Op::Grade { .. } => (OpKind::Grade, vec![image], image, RoiKind::Pointwise, 16),
-            Op::Shape { .. } => (OpKind::Shape, vec![], mask, RoiKind::Pointwise, 4),
-            Op::Alpha { .. } => (OpKind::Alpha, vec![image], mask, RoiKind::Pointwise, 1),
-            Op::Invert { .. } => (OpKind::Invert, vec![mask], mask, RoiKind::Pointwise, 1),
+            Op::Shape { .. } => (OpKind::Shape, vec![], mask_domain, RoiKind::Pointwise, 4),
+            Op::Alpha { .. } => (OpKind::Alpha, vec![image], mask_domain, RoiKind::Pointwise, 1),
+            Op::Invert { .. } => (OpKind::Invert, vec![mask_domain], mask_domain, RoiKind::Pointwise, 1),
             Op::ApplyMask { .. } => (
                 OpKind::ApplyMask,
-                vec![image, mask],
+                vec![image, mask_domain],
                 image,
                 RoiKind::Pointwise,
                 2,
@@ -184,7 +190,7 @@ fn spec_of(g: &Graph, node: &Node, frame: u64) -> NodeSpec {
             Op::Merge { mask: m, .. } => (
                 OpKind::Merge,
                 if m.is_some() {
-                    vec![image, image, mask]
+                    vec![image, image, mask_domain]
                 } else {
                     vec![image, image]
                 },
@@ -195,7 +201,7 @@ fn spec_of(g: &Graph, node: &Node, frame: u64) -> NodeSpec {
             Op::Mix { mask: m, .. } => (
                 OpKind::Mix,
                 if m.is_some() {
-                    vec![image, image, mask]
+                    vec![image, image, mask_domain]
                 } else {
                     vec![image, image]
                 },
@@ -232,6 +238,29 @@ fn spec_of(g: &Graph, node: &Node, frame: u64) -> NodeSpec {
                 1,
             ),
             Op::Mesh3d { .. } => (OpKind::Mesh3d, vec![], image, RoiKind::Global, 64),
+            // Feather en px: la región sucia crece el ancho de
+            // transición más el borde antialias de 1 px.
+            Op::RotoMask { mask } => (
+                OpKind::RotoMask,
+                vec![],
+                mask_domain,
+                RoiKind::Halo {
+                    px: (mask.feather_milli_px / 1000).saturating_add(1),
+                },
+                24,
+            ),
+            Op::TrackedMask { mask } => (
+                OpKind::TrackedMask,
+                vec![],
+                mask_domain,
+                RoiKind::Halo {
+                    px: (mask.feather_milli_px / 1000).saturating_add(1),
+                },
+                24,
+            ),
+            // Una homografía puede traer cualquier píxel de origen:
+            // Global conservador, como Mesh3d.
+            Op::PlanarWarp { .. } => (OpKind::PlanarWarp, vec![image], image, RoiKind::Global, 12),
         };
     let inputs: Vec<String> = node
         .op

@@ -9,3 +9,5 @@ description = "Núcleos matemáticos compartidos de EdiT: video, audio, color/co
 [dependencies]
 serde.workspace = true
 sha2.workspace = true
+serde_json.workspace = true
+douno-core.workspace = true

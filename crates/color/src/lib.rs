@@ -56,3 +56,7 @@ pub mod scopes_pro;
 /// Reducción de ruido temporal adaptativa + bilateral espacial en luz
 /// lineal, con medición PSNR/σ (Immerkäer).
 pub mod reduccion_ruido;
+
+/// Trim HDR Rec.2020 (cd/m²) → SDR Rec.709 con informe medido
+/// (MaxCLL/MaxFALL/p99, gamut, ΔE2000 vs recorte).
+pub mod hdr_sdr;

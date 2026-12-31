@@ -23,8 +23,28 @@
 //!
 //! Invariante heredada: `final_escala == 1.0` siempre; la presión
 //! degrada preview/caché/tiles, jamás la calidad final.
+//!
+//! Reincorporado en consol/integracion-20261230 (regresión: existía
+//! en 0e411eb, no ancestro, y faltaba en consol) **unificado** con
+//! lo que consol ya tenía, sin duplicar planificadores:
+//! - Magnitud del presupuesto: `adaptativo::presupuesto_desde_disponible`
+//!   (continuo sobre memoria libre real); aquí solo la histéresis de
+//!   presión pone topes estables sobre esa base.
+//! - Dominancia Pareto medida: `adaptativo::pareto_medido` es la
+//!   única; `pareto_fisico` convierte candidatos y delega.
+//! - Backpressure de capacidad: `adaptativo::ColaAcotada` es el
+//!   almacén de `ColaTransversal`; aquí viven dominio/clase/aging.
+//! - Banco: entrada de `telemetria::GeneradorDeterminista` y resumen
+//!   de `ejecutor::resumir_banco`; `registrar_en_telemetria` vuelca
+//!   el resultado (y vatios RAPL si se midieron) en `telemetria`.
+//! - Memoria libre: esta lectura FFI es la preferente también para
+//!   `adaptativo::detectar`; `crate::available_mib` (comando del SO)
+//!   queda solo como respaldo declarado.
 
-use crate::adaptativo::{Simd, presupuesto_desde_disponible};
+use crate::adaptativo::{
+    CandidatoMedido, ColaAcotada, PresupuestoContinuo, Simd, pareto_medido,
+    presupuesto_desde_disponible,
+};
 use crate::ejecutor::resumir_banco;
 use serde::Serialize;
 
@@ -242,6 +262,9 @@ pub enum PresionMemoria {
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct PresupuestoDinamico {
     pub presion: PresionMemoria,
+    /// Base continua de `adaptativo` sobre la memoria libre real;
+    /// los campos siguientes son esa base con topes de presión.
+    pub continuo: PresupuestoContinuo,
     pub cache_mib: u64,
     pub arena_mib: u64,
     pub tile_px: u32,
@@ -358,31 +381,33 @@ impl MuestreadorMemoria {
         self.ultima
     }
 
-    /// La histéresis solo restringe la política continua de memoria libre.
+    /// Presupuesto unificado: magnitud continua de
+    /// `adaptativo::presupuesto_desde_disponible` (memoria libre
+    /// real, interpolada, sin escalones) con topes estables según
+    /// la presión con histéresis de este muestreador. La presión
+    /// no recalcula la magnitud (eso duplicaría el planificador):
+    /// solo acota preview/tile/caché y fuerza proxy para que una
+    /// oscilación de memoria libre no haga oscilar la superficie.
     pub fn presupuesto_dinamico(&self, nucleos: usize) -> Option<PresupuestoDinamico> {
         let m = self.ultima?;
-        let base = presupuesto_desde_disponible(Some(m.disponible_mib), nucleos);
-        let (factor_cache, tile, preview, proxy) = match self.presion {
-            PresionMemoria::Normal => (1.0, base.tile_px, base.preview_escala, base.proxy),
-            PresionMemoria::Presion => (
-                0.5,
-                (base.tile_px / 2).max(128),
-                (base.preview_escala * 0.75).max(0.25),
-                true,
-            ),
-            PresionMemoria::Critica => (0.25, (base.tile_px / 4).max(128), 0.25, true),
+        let continuo = presupuesto_desde_disponible(Some(m.disponible_mib), nucleos);
+        let (cache_tope, tile_tope, preview_tope, proxy) = match self.presion {
+            PresionMemoria::Normal => (u64::MAX, u32::MAX, 1.0, continuo.proxy),
+            PresionMemoria::Presion => (m.disponible_mib / 2, 512, 0.5, true),
+            PresionMemoria::Critica => (m.disponible_mib / 4, 256, 0.25, true),
         };
-        // La caché jamás supera la mitad de lo realmente disponible.
-        let cache = (base.cache_mib as f64 * factor_cache) as u64;
         Some(PresupuestoDinamico {
             presion: self.presion,
-            cache_mib: cache,
-            arena_mib: (base.arena_mib as f64 * factor_cache) as u64,
-            tile_px: tile,
-            preview_escala: preview,
-            hilos: base.hilos,
+            continuo,
+            // Sin suelo: bajo presión extrema la caché jamás supera
+            // la base continua ni la memoria realmente disponible.
+            cache_mib: continuo.cache_mib.min(cache_tope),
+            arena_mib: continuo.arena_mib,
+            tile_px: continuo.tile_px.min(tile_tope),
+            preview_escala: continuo.preview_escala.min(preview_tope),
+            hilos: continuo.hilos,
             proxy,
-            final_escala: base.final_escala,
+            final_escala: continuo.final_escala,
         })
     }
 }
@@ -752,10 +777,12 @@ pub struct TareaTransversal {
 /// en silencio.
 #[derive(Clone, Debug)]
 pub struct ColaTransversal {
-    capacidad: usize,
     memoria_max_mib: u64,
     aging_ns: u64,
-    items: Vec<TareaTransversal>,
+    /// Almacén y backpressure de capacidad compartidos con
+    /// `adaptativo` (única cola acotada del crate).
+    cola: ColaAcotada<TareaTransversal>,
+    rechazadas_memoria: u64,
     pub rechazadas: u64,
     pub rechazadas_por_dominio: [u64; 4],
     pub admitidas: u64,
@@ -774,10 +801,10 @@ fn indice_dominio(d: Dominio) -> usize {
 impl ColaTransversal {
     pub fn nueva(capacidad: usize, memoria_max_mib: u64, aging_ns: u64) -> Self {
         Self {
-            capacidad: capacidad.max(1),
             memoria_max_mib,
             aging_ns: aging_ns.max(1),
-            items: Vec::new(),
+            cola: ColaAcotada::nueva(capacidad),
+            rechazadas_memoria: 0,
             rechazadas: 0,
             rechazadas_por_dominio: [0; 4],
             admitidas: 0,
@@ -786,10 +813,10 @@ impl ColaTransversal {
     }
 
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.cola.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.cola.is_empty()
     }
     /// Ajusta admisión sin vaciar ni duplicar la cola. Si baja el límite
     /// se drenan primero las tareas admitidas antes de aceptar más.
@@ -798,21 +825,30 @@ impl ColaTransversal {
     }
 
     pub fn memoria_en_cola_mib(&self) -> u64 {
-        self.items.iter().map(|t| t.memoria_mib).sum()
+        self.cola.iter().map(|t| t.memoria_mib).sum()
     }
 
     pub fn empujar(&mut self, t: TareaTransversal) -> Result<(), TareaTransversal> {
-        let sin_cupo = self.items.len() >= self.capacidad;
         let sin_memoria =
             self.memoria_en_cola_mib().saturating_add(t.memoria_mib) > self.memoria_max_mib;
-        if sin_cupo || sin_memoria {
-            self.rechazadas += 1;
+        if sin_memoria {
+            self.rechazadas_memoria += 1;
+            self.rechazadas = self.cola.rechazados + self.rechazadas_memoria;
             self.rechazadas_por_dominio[indice_dominio(t.dominio)] += 1;
             return Err(t);
         }
-        self.admitidas += 1;
-        self.items.push(t);
-        Ok(())
+        match self.cola.empujar(t) {
+            Ok(()) => {
+                self.admitidas += 1;
+                Ok(())
+            }
+            Err(t) => {
+                // Rechazo de capacidad contado por ColaAcotada.
+                self.rechazadas = self.cola.rechazados + self.rechazadas_memoria;
+                self.rechazadas_por_dominio[indice_dominio(t.dominio)] += 1;
+                Err(t)
+            }
+        }
     }
 
     fn clase_efectiva(&self, t: &TareaTransversal, ahora_ns: u64) -> u8 {
@@ -827,12 +863,13 @@ impl ColaTransversal {
 
     /// Extrae la siguiente tarea según prioridad/deadline/aging.
     pub fn siguiente(&mut self, ahora_ns: u64) -> Option<TareaTransversal> {
-        if self.items.is_empty() {
+        if self.cola.is_empty() {
             return None;
         }
+        let items: Vec<TareaTransversal> = self.cola.iter().copied().collect();
         let mut mejor = 0usize;
-        for i in 1..self.items.len() {
-            let (a, b) = (self.items[i], self.items[mejor]);
+        for i in 1..items.len() {
+            let (a, b) = (items[i], items[mejor]);
             let clave = |t: &TareaTransversal| {
                 (
                     self.clase_efectiva(t, ahora_ns),
@@ -845,7 +882,7 @@ impl ColaTransversal {
                 mejor = i;
             }
         }
-        let t = self.items.swap_remove(mejor);
+        let t = self.cola.remover(mejor).expect("índice en cola");
         self.servidas_por_dominio[indice_dominio(t.dominio)] += 1;
         Some(t)
     }
@@ -863,7 +900,7 @@ impl ColaTransversal {
             Dominio::Render,
         ];
         let demanda = |d: Dominio| -> u64 {
-            self.items
+            self.cola
                 .iter()
                 .filter(|t| t.dominio == d)
                 .map(|t| t.coste_estimado_ns)
@@ -1025,33 +1062,55 @@ pub fn candidatos_desde_banco(
         .collect()
 }
 
-/// Frente Pareto sobre (p95, memoria) y energía solo si **todos**
-/// los candidatos la tienen medida; si falta en alguno, la energía
-/// sale del criterio y el estado lo declara NOT_MEASURED.
+/// Frente Pareto físico delegando la dominancia en la única
+/// implementación medida del crate, `adaptativo::pareto_medido`
+/// (p95 + memoria + energía cuando ambos candidatos la tienen
+/// medida). Aquí solo se convierte el candidato (ruta/nombre/p50/
+/// p99 no entran en la dominancia) y se declara el estado de la
+/// energía: `MEDIDO_RAPL` solo si **todos** la traen medida; si
+/// falta en alguno, `NOT_MEASURED` aunque el frente se calcule.
 pub fn pareto_fisico(
     cs: &[CandidatoFisico],
     memoria_max_mib: f64,
 ) -> (Vec<CandidatoFisico>, &'static str) {
+    let medidos: Vec<CandidatoMedido> = cs
+        .iter()
+        .map(|c| CandidatoMedido {
+            tile_px: c.tile_px,
+            hilos: c.hilos,
+            preview_escala: 1.0,
+            final_escala: c.final_escala,
+            muestras: 0,
+            tiempo_p95_ms: c.p95_ms,
+            memoria_mib: c.memoria_mib,
+            energia_j: c.energia_j,
+        })
+        .collect();
+    let frente = pareto_medido(&medidos, memoria_max_mib);
+    // Reasociar por la tupla que entró en la dominancia, consumiendo
+    // multiplicidades: candidatos idénticos en esa tupla son
+    // intercambiables para el frente.
+    let mut restantes: Vec<&CandidatoFisico> = cs.iter().collect();
+    let mut salida = Vec::with_capacity(frente.len());
+    for f in &frente {
+        if let Some(pos) = restantes.iter().position(|c| {
+            c.tile_px == f.tile_px
+                && c.hilos == f.hilos
+                && c.p95_ms == f.tiempo_p95_ms
+                && c.memoria_mib == f.memoria_mib
+                && c.energia_j == f.energia_j
+                && c.final_escala == f.final_escala
+        }) {
+            salida.push(restantes.remove(pos).clone());
+        }
+    }
     let ok: Vec<_> = cs
         .iter()
         .filter(|c| c.memoria_mib <= memoria_max_mib && c.final_escala == 1.0)
-        .cloned()
         .collect();
     let con_energia = !ok.is_empty() && ok.iter().all(|c| c.energia_j.is_some());
-    let domina = |b: &CandidatoFisico, a: &CandidatoFisico| {
-        let (eb, ea) = (b.energia_j.unwrap_or(0.0), a.energia_j.unwrap_or(0.0));
-        b.p95_ms <= a.p95_ms
-            && b.memoria_mib <= a.memoria_mib
-            && (!con_energia || eb <= ea)
-            && (b.p95_ms < a.p95_ms || b.memoria_mib < a.memoria_mib || (con_energia && eb < ea))
-    };
-    let frente: Vec<_> = ok
-        .iter()
-        .filter(|a| !ok.iter().any(|b| domina(b, a)))
-        .cloned()
-        .collect();
     (
-        frente,
+        salida,
         if con_energia {
             "MEDIDO_RAPL"
         } else {
@@ -1072,6 +1131,61 @@ pub fn elegir_bajo_presupuesto(
             c.final_escala == 1.0 && c.p95_ms <= p95_max_ms && c.memoria_mib <= memoria_max_mib
         })
         .min_by(|a, b| a.p99_ms.total_cmp(&b.p99_ms))
+}
+
+// ------------------------------------------------- puente unificado
+
+/// Vuelca un resultado de banco en `telemetria::Telemetria`: el
+/// p95 medido como muestra de CPU y, solo si RAPL midió energía
+/// durante un intervalo conocido, los vatios medios como consumo
+/// de sensor. Sin energía o sin duración: consumo NOT_MEASURED,
+/// jamás estimado desde el modelo de `adaptativo::candidatos`.
+pub fn registrar_en_telemetria(
+    telemetria: &mut crate::telemetria::Telemetria,
+    resultado: &ResultadoKernel,
+    energia_j: Option<f64>,
+    duracion_s: Option<f64>,
+) {
+    telemetria.registrar(crate::telemetria::MuestraFotograma {
+        cpu_ms: resultado.p95_ms,
+        gpu_ms: None,
+        bytes_movidos: (resultado.elementos * 4) as u64,
+    });
+    if let (Some(j), Some(s)) = (energia_j, duracion_s)
+        && j.is_finite()
+        && j >= 0.0
+        && s.is_finite()
+        && s > 0.0
+    {
+        telemetria.registrar_consumo_sensor(j / s);
+    }
+}
+
+/// Muestra única del planificador transversal: hardware y
+/// presupuesto continuo de `adaptativo`, memoria libre FFI y
+/// Apple/Metal de este módulo, RSS/CPU de proceso de `telemetria`
+/// (vía `adaptativo::muestra_real`) y estado RAPL nombrado.
+#[derive(Clone, Debug, Serialize)]
+pub struct MuestraFisica {
+    pub real: crate::adaptativo::MuestraReal,
+    pub memoria_libre: Option<MemoriaLibre>,
+    pub apple: PlataformaApple,
+    /// `MEDIDO_RAPL` si la zona es legible ahora; si no,
+    /// `NOT_MEASURED`.
+    pub rapl_estado: &'static str,
+}
+
+pub fn muestra_fisica() -> MuestraFisica {
+    MuestraFisica {
+        real: crate::adaptativo::muestra_real(),
+        memoria_libre: leer_memoria_libre(),
+        apple: detectar_apple(),
+        rapl_estado: if leer_rapl().is_some() {
+            "MEDIDO_RAPL"
+        } else {
+            "NOT_MEASURED"
+        },
+    }
 }
 
 // ------------------------------------------------------------ tests
@@ -1468,5 +1582,62 @@ mod tests {
         assert_eq!(e2, "MEDIDO_RAPL");
         assert_eq!(f2.len(), 2); // b dominado por a
         assert!(f2.iter().all(|c| c.nombre != "b"));
+    }
+
+    #[test]
+    fn unificado_continuo_y_pareto_de_adaptativo() {
+        // La magnitud viene del continuo de adaptativo sobre lo
+        // libre real; la presión solo pone topes.
+        let mut s = MuestreadorMemoria::nuevo();
+        s.observar(memoria(16384, 8192));
+        let p = s.presupuesto_dinamico(8).unwrap();
+        let continuo = presupuesto_desde_disponible(Some(8192), 8);
+        assert_eq!(p.continuo.cache_mib, continuo.cache_mib);
+        assert_eq!(p.cache_mib, continuo.cache_mib);
+        assert_eq!(p.continuo.fuente, "memoria_libre_real");
+        // Dominancia idéntica a pareto_medido con los mismos datos.
+        let mk = |p95: f64, mem: f64, j: Option<f64>| CandidatoFisico {
+            nombre: format!("{p95}"),
+            ruta: Simd::Escalar,
+            hilos: 1,
+            tile_px: 0,
+            p50_ms: p95,
+            p95_ms: p95,
+            p99_ms: p95,
+            memoria_mib: mem,
+            energia_j: j,
+            final_escala: 1.0,
+        };
+        let cs = vec![
+            mk(1.0, 10.0, Some(5.0)),
+            mk(2.0, 20.0, Some(9.0)),
+            mk(0.5, 30.0, Some(9.0)),
+        ];
+        let (frente, estado) = pareto_fisico(&cs, 100.0);
+        assert_eq!(estado, "MEDIDO_RAPL");
+        assert_eq!(frente.len(), 2);
+        // Energía parcial: estado NOT_MEASURED declarado.
+        let parcial = vec![mk(1.0, 10.0, Some(5.0)), mk(0.5, 30.0, None)];
+        let (_, estado2) = pareto_fisico(&parcial, 100.0);
+        assert_eq!(estado2, "NOT_MEASURED");
+    }
+
+    #[test]
+    fn puente_telemetria_y_muestra_unificada() {
+        let resultados = banco_kernels(1 << 16, 5);
+        let mut t = crate::telemetria::Telemetria::nueva();
+        registrar_en_telemetria(&mut t, &resultados[0], None, None);
+        let r = t.resumen(crate::ejecutor::PLAZO_4K60_MS);
+        assert_eq!(r.fotogramas, 1);
+        assert_eq!(r.consumo_estado, "NOT_MEASURED");
+        registrar_en_telemetria(&mut t, &resultados[0], Some(0.65), Some(0.01));
+        let r2 = t.resumen(crate::ejecutor::PLAZO_4K60_MS);
+        assert_eq!(r2.consumo_estado, "MEDIDO_POR_SENSOR");
+        assert!((r2.consumo_w.unwrap() - 65.0).abs() < 1e-9);
+        let m = muestra_fisica();
+        assert_eq!(m.real.presupuesto.final_escala, 1.0);
+        assert!(m.rapl_estado == "MEDIDO_RAPL" || m.rapl_estado == "NOT_MEASURED");
+        #[cfg(target_os = "linux")]
+        assert!(m.memoria_libre.is_some());
     }
 }

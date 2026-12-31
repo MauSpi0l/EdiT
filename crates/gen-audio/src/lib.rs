@@ -20,6 +20,7 @@
 //! funciona sin conexión y con recursos modestos; lo neuronal es opcional,
 //! cuantizado y de carga diferida.
 
+pub mod corpus;
 pub mod foley;
 pub mod grafo;
 pub mod musical;

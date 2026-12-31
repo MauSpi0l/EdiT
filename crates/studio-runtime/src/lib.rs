@@ -28,6 +28,7 @@ pub mod superficie_profesional;
 pub mod ingenieria_compositiva;
 pub mod panel3d;
 pub mod morph_formas;
+pub mod grafo_web3d;
 pub mod panel_motor;
 pub mod raw_editor;
 pub mod cuentagotas;

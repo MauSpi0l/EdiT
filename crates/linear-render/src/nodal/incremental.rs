@@ -27,7 +27,7 @@ pub fn expand(g:&Graph,templates:&BTreeMap<String,Template>,instances:&[Instance
   for n in &t.nodes{let mut n=n.clone();n.id=map[&n.id].clone();match &mut n.op{
    Op::FrameSwitch{base,spatial,..}=>{remap(base)?;remap(spatial)?;},
    Op::Source{..}=>return Err("template sources must enter through ports".into()),
-   Op::Grade{input,..}|Op::Alpha{input}|Op::Invert{input}|Op::Translate{input,..}=>remap(input)?,
+   Op::Grade{input,..}|Op::Alpha{input}|Op::Invert{input}|Op::Translate{input,..}|Op::PlanarWarp{input,..}=>remap(input)?,
    Op::ApplyMask{image,mask}=>{remap(image)?;remap(mask)?;},
    Op::Merge{background,foreground,mask,..}=>{remap(background)?;remap(foreground)?;if let Some(m)=mask{remap(m)?;}},
    Op::Mix{a,b,mask,..}=>{remap(a)?;remap(b)?;if let Some(m)=mask{remap(m)?;}},
@@ -56,7 +56,10 @@ fn signatures(g:&Graph,frame:u64,order:&[String],sources:&BTreeMap<String,Vec<Pi
  Op::Grade{program,..}=>{if !program.constraint_layers.is_empty()||program.curves.iter().any(|c|!c.keys.is_empty()||!c.geometry_keys.is_empty()){f=frame;}},
  Op::Shape{mask,centers}=>{mask.center=tracking::center(centers,frame,mask.center);centers.clear();},
  Op::Merge{opacity,keys,..}=>{*opacity=animated(keys,frame,*opacity);keys.clear();},
- Op::Translate{offset,x_keys,y_keys,..}=>{offset[0]=animated(x_keys,frame,offset[0]);offset[1]=animated(y_keys,frame,offset[1]);x_keys.clear();y_keys.clear();},_=>{}
+ Op::Translate{offset,x_keys,y_keys,..}=>{offset[0]=animated(x_keys,frame,offset[0]);offset[1]=animated(y_keys,frame,offset[1]);x_keys.clear();y_keys.clear();},
+ // Máscaras animadas por frame: la firma lleva el frame, nunca se
+ // sirve la máscara de otro cuadro desde caché.
+ Op::RotoMask{..}|Op::TrackedMask{..}=>{f=frame;},_=>{}
  }
  let bytes=serde_json::to_vec(&canonical)?;let mut h=Sha256::new();h.update(hash_parts(&[b"edit-nodal-region-v2",&geometry,&bytes,&f.to_le_bytes()]));for(d,_)in op.active(frame){h.update(keys[d]);}if let Op::Source{source}=op{h.update(sh[source]);}keys.insert(id.clone(),h.finalize().into());
  }Ok(keys)
@@ -102,7 +105,18 @@ impl Eval<'_>{
    Op::Mix{a,b,weight,mask}=>{let a=self.get(a,r,w)?;let b=self.get(b,r,w)?;let m=mask.as_ref().map(|id|self.get(id,r,w)).transpose()?;let m=m.as_deref().map(mv).transpose()?;let a=iv(&a)?;let b=iv(&b)?;Value::Image(build(n,cancel,|i|Ok(a[i].mix(b[i],*weight*m.map_or(1.,|x|x[i]))))?)},
    Op::Merge{background,foreground,mask,opacity,keys}=>{let b=self.get(background,r,w)?;let f=self.get(foreground,r,w)?;let m=mask.as_ref().map(|id|self.get(id,r,w)).transpose()?;let m=m.as_deref().map(mv).transpose()?;let b=iv(&b)?;let f=iv(&f)?;let a=animated(keys,frame,*opacity);
     let fg=build(n,cancel,|i|Ok(f[i].opacity(a*m.map_or(1.,|x|x[i]))))?;let mut bg=b.to_vec();w.backend.blend(&fg,&mut bg,Blend::Normal)?;Value::Image(bg)},
-   Op::Translate{input,offset,x_keys,y_keys}=>{let dx=animated(x_keys,frame,offset[0]);let dy=animated(y_keys,frame,offset[1]);if dx==0.&&dy==0.{let a=self.get(input,r,w)?;Value::Image(iv(&a)?.to_vec())}else if let (Some((x,rw)),Some((y,rh)))=(axis_bounds(r.x,r.w,g.width,dx),axis_bounds(r.y,r.h,g.height,dy)){let dep=Rect{x,y,w:rw,h:rh};let a=self.get(input,dep,w)?;let a=iv(&a)?;Value::Image(build(n,cancel,|i|{let(u,v)=uv(i,r,g);Ok(region_sample(a,dep,g,u-dx,v-dy))})?)}else{Value::Image(build(n,cancel,|_|Ok(Pixel::default()))?)}}
+   Op::Translate{input,offset,x_keys,y_keys}=>{let dx=animated(x_keys,frame,offset[0]);let dy=animated(y_keys,frame,offset[1]);if dx==0.&&dy==0.{let a=self.get(input,r,w)?;Value::Image(iv(&a)?.to_vec())}else if let (Some((x,rw)),Some((y,rh)))=(axis_bounds(r.x,r.w,g.width,dx),axis_bounds(r.y,r.h,g.height,dy)){let dep=Rect{x,y,w:rw,h:rh};let a=self.get(input,dep,w)?;let a=iv(&a)?;Value::Image(build(n,cancel,|i|{let(u,v)=uv(i,r,g);Ok(region_sample(a,dep,g,u-dx,v-dy))})?)}else{Value::Image(build(n,cancel,|_|Ok(Pixel::default()))?)}},
+   Op::RotoMask{mask}=>{let opacity=mask.opacity as f32/1000.;Value::Mask(build(n,cancel,|i|{let(u,v)=uv(i,r,g);Ok(mask.coverage(frame,[u,v],[g.width,g.height])*opacity)})?)},
+   Op::TrackedMask{mask}=>match mask.feather_mask_at(frame){
+    Some(m)=>{let opacity=m.opacity as f32/1000.;Value::Mask(build(n,cancel,|i|{let(u,v)=uv(i,r,g);Ok(m.coverage(frame,[u,v],[g.width,g.height])*opacity)})?)},
+    None=>Value::Mask(vec![0.;n])},
+   Op::PlanarWarp{input,homography:h}=>{let full=Rect{x:0,y:0,w:g.width,h:g.height};let a=self.get(input,full,w)?;let a=iv(&a)?;
+    Value::Image(build(n,cancel,|i|{let(u,v)=uv(i,r,g);let(u,v)=(u as f64,v as f64);
+     let wgt=h[2][0]*u+h[2][1]*v+h[2][2];
+     if wgt.abs()<1e-15{return Ok(Pixel::default())}
+     let su=((h[0][0]*u+h[0][1]*v+h[0][2])/wgt) as f32;
+     let sv=((h[1][0]*u+h[1][1]*v+h[1][2])/wgt) as f32;
+     Ok(region_sample(a,full,g,su,sv))})?)}
   };
   if matches!(&value,Value::Image(x) if x.iter().any(|&p|!pixel_valid(p)))||matches!(&value,Value::Mask(x) if x.iter().any(|v|!(0.0..=1.).contains(v))){return Err("invalid regional output".into())}
   let v=Arc::new(value);w.insert(k,v.clone());Ok(v)
@@ -158,6 +172,28 @@ impl Session{
   let d=check(&mut session,&g,&sources);assert!(d.cache.per_node.contains_key("shift")&&d.cache.per_node.contains_key("grade")&&d.cache.per_node.contains_key("out"));assert!(!d.cache.per_node.contains_key("bg")&&!d.cache.per_node.contains_key("shape"));
   sources.get_mut("a").unwrap()[300]=Pixel::from_straight([0.4;3],0.7);let e=check(&mut session,&g,&sources);assert!(e.cache.per_node.contains_key("src")&&!e.cache.per_node.contains_key("bg")&&!e.cache.per_node.contains_key("shape"));
   assert!(a.cache.evaluated_pixels<cold.cache.evaluated_pixels&&b.cache.evaluated_pixels<cold.cache.evaluated_pixels);
+ }
+
+ #[test]fn roto_y_planar_roi_igual_a_cuadro_completo(){
+  // Preview por región = export cuadro completo para los nodos
+  // nuevos, y la caché no sirve la máscara de otro frame.
+  let g:Graph=serde_json::from_value(serde_json::json!({"schema":1,"width":64,"height":48,"domain":"linear709","output":"out","nodes":[
+   {"id":"src","op":"source","source":"a"},
+   {"id":"warp","op":"planar_warp","input":"src","homography":[[1.0,0.05,-0.02],[0.0,1.0,0.01],[0.0004,0.0,1.0]]},
+   {"id":"bg","op":"solid","rgb":[0.0,0.0,0.2],"alpha":1.0},
+   {"id":"roto","op":"roto_mask","mask":{"shape":{"keys":[
+     {"frame":0,"points":[[0.1,0.1],[0.6,0.1],[0.6,0.9],[0.1,0.9]]},
+     {"frame":10,"points":[[0.4,0.1],[0.9,0.1],[0.9,0.9],[0.4,0.9]]}],"feather":0.0},
+    "feather_milli_px":4000,"expand_milli_px":0,"opacity":900}},
+   {"id":"out","op":"merge","background":"bg","foreground":"warp","mask":"roto","opacity":1.0}]})).unwrap();
+  let sources=BTreeMap::from([("a".into(),(0..64*48).map(|i|Pixel::from_straight([(i%64)as f32/64.,(i/64)as f32/48.,0.3],1.)).collect())]);
+  let mut s=Session::new(Options{tile:32,workers:2,cache_bytes:8*1024*1024,pixel_budget_bytes:64*1024*1024,provider:Provider::Cpu}).unwrap();
+  let roi=Rect{x:5,y:7,w:50,h:33};
+  for frame in [0u64,10]{
+   let (x,_)=s.render(&g,frame,roi,&sources,&||false).unwrap();
+   let oracle=super::super::render(&g,frame,&sources,64*1024*1024,&||false).unwrap().0;
+   for y in 0..roi.h{assert_eq!(&x[y*roi.w..(y+1)*roi.w],&oracle[(roi.y+y)*64+roi.x..(roi.y+y)*64+roi.x+roi.w],"frame {frame} fila {y}");}
+  }
  }
  #[test]fn subgraph(){let mut g=g();g.output="inst".into();let t=Template{ports:vec!["in".into()],nodes:vec![Node{id:"out".into(),op:Op::Translate{input:"in".into(),offset:[0.;2],x_keys:vec![],y_keys:vec![]}}],output:"out".into()};let h=expand(&g,&BTreeMap::from([("t".into(),t)]),&[Instance{id:"inst".into(),template:"t".into(),bindings:BTreeMap::from([("in".into(),"src".into())])}]).unwrap();assert_eq!(validate(&h,0).unwrap(),vec!["src","inst"]);}
 }

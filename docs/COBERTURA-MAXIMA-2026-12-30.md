@@ -6,10 +6,10 @@ preview/tiempo, nunca calidad final silenciosa.
 
 | Área | Estado en código | Frontera honesta |
 |---|---|---|
-| Adaptativo CPU/GPU, SIMD SSE/AVX2/AVX-512/NEON, x86_64/ARM64 | `performance::adaptativo` detección runtime + presupuestos | Metal/DX12/Vulkan físicos NOT_MEASURED |
+| Adaptativo CPU/GPU, SIMD SSE/AVX2/AVX-512/NEON, x86_64/ARM64 | `performance::adaptativo` detección runtime + presupuestos; `performance::fisico` reincorporado (regresión 0e411eb) unificado: memoria libre FFI con histéresis, kernels SIMD ejecutados bit-exactos y ruta por p95 medido, cola transversal color/VFX/audio/render sobre `ColaAcotada` | Metal/DX12/Vulkan/NEON físicos NOT_MEASURED; FFI Windows/macOS tras cfg sin compilar aquí (solo target Linux); sin cablear a superficie |
 | RAM 2–32 GB, 16 GB profesional | niveles con caché/arena/tile/proxy/preview; tests | certificación en equipos reales pendiente |
 | Edición/color/VFX/Motion/web-3D/audio/UX | módulos existentes conectados por IR/DAG/RenderPlan | AAF/XML/EDL fidelidad parcial declarada; fluidos/volumétrico parcial |
-| Multiobjetivo tiempo/memoria/energía | frente Pareto bajo presupuesto, final_escala=1 | modelo determinista, no medición energética física |
+| Multiobjetivo tiempo/memoria/energía | frente Pareto bajo presupuesto, final_escala=1; dominancia medida única `adaptativo::pareto_medido`, `fisico::pareto_fisico` delega con latencias p50/p95/p99 y energía RAPL si legible | RAPL NOT_MEASURED en esta VM (powercap vacío); el Pareto de modelo sigue determinista |
 | Certificación | suite + fuzz/property/diferencial existentes | Windows/macOS/GPU/HDR físicos NOT_MEASURED |
 
 Parche CI autodiagnóstico: preparado, NO subido por decisión de Mau.
@@ -40,3 +40,5 @@ ni duplicar motores:
 | Expresiones sin cablear a .aep/UI | panel ya tenía expresión/enlace; .aep ahora clasifica cada expresión contra el motor propio y nombra el motivo concreto (subconjunto/semántica/referencias/desactivada) en el inventario | test `tests_expresiones_ae` | semántica AE completa (vectores, thisComp) no ejecutada a ciegas; valor guardado conservado |
 | Paleta/búsqueda no pintada ni accionable | `paleta` unifica sesión + panel real + gen-audio/EdiT Voice + importar EDL con el ranking determinista existente; cada resultado lleva siguiente paso y abstención nombrada; CLI `paleta` | tests `paleta::` (voz/EDL desde Luma, experto revelado, ajeno nombrado) | pintado en GUI física NOT_MEASURED; la superficie consume `buscar_paleta` tal cual |
 | Gen-audio/EdiT Voice sin superficie | `superficie_gen_audio` + CLI `gen-audio`: banda sonora por escenas, Foley y narración por formantes a WAV nuevo con recibo y semilla; filas en catálogo del panel, dominio Sonido de DOUNO y paleta Luma/DOUNO | tests `superficie_gen_audio::` (determinismo bit a bit, neuronal abstiene nombrada, cotas) | voz neuronal sin pesos autorizados (abstención nombrada); entrada al journal por la vía existente de registro de material |
+
+Auditoría de módulos 2026-12-30 (regresión `fisico`, inventario de huérfanos con test que falla si un `.rs` no se declara, desconectadas/redundantes/parciales): `docs/AUDITORIA-MODULOS-2026-12-30.md`.

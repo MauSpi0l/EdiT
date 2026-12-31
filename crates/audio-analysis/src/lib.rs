@@ -49,3 +49,5 @@ pub mod loudness;
 pub mod realtime;
 pub mod reverb;
 pub mod true_peak;
+
+pub mod restauracion;

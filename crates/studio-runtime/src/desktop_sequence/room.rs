@@ -198,6 +198,7 @@ impl Workspace {
         self.inspector_tab = match p {
             Page::Graphics => Section::Graphics,
             Page::Color => Section::Color,
+            Page::Audio => Section::Audio,
             _ => Section::Edit,
         };
         if matches!(p, Page::Graphics | Page::Color | Page::Edit) && self.selection.is_none() {

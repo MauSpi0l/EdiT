@@ -50,7 +50,13 @@ pub fn detectar() -> Hardware {
             .map(|v| v.get())
             .unwrap_or(1),
         simd,
-        ram_disponible_mib: super::available_mib(),
+        // Fuente preferente única: lectura FFI de `fisico`
+        // (MemAvailable+cgroup / GlobalMemoryStatusEx /
+        // host_statistics64); el comando del SO de
+        // `crate::available_mib` queda solo como respaldo.
+        ram_disponible_mib: crate::fisico::leer_memoria_libre()
+            .map(|m| m.disponible_mib)
+            .or_else(super::available_mib),
     }
 }
 
@@ -177,6 +183,7 @@ impl Arena {
 }
 
 /// Cola acotada con backpressure explícito (rechazo contado, no bloqueo).
+#[derive(Clone, Debug)]
 pub struct ColaAcotada<T> {
     items: std::collections::VecDeque<T>,
     capacidad: usize,
@@ -204,6 +211,18 @@ impl<T> ColaAcotada<T> {
     }
     pub fn len(&self) -> usize {
         self.items.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    /// Vista en orden de llegada; la usa `fisico::ColaTransversal`
+    /// para elegir por prioridad sin duplicar el almacén.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.items.iter()
+    }
+    /// Extrae por índice (orden de `iter`); `None` fuera de rango.
+    pub fn remover(&mut self, indice: usize) -> Option<T> {
+        self.items.remove(indice)
     }
 }
 

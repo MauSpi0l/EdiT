@@ -48,7 +48,6 @@ pub const CLASES_CLIP: [&str; 6] = [
 /// medio: el item es la identidad y su duración acota los keyframes.
 pub const CLASES_GRAFICO: [&str; 1] = ["title_keyframes"];
 pub const CLASES_SECUENCIA: [&str; 24] = [
-    "grafo_creativo",
     "audio_cleanup",
     "transition",
     "style_reference",
@@ -93,6 +92,9 @@ pub const CLASES_SECUENCIA: [&str; 24] = [
     // saliente como transition; forma rápida multi-instancia.
     "morphing",
     "forma_rapida",
+    // Paquete 2-3 (ver `grafo_web3d`): grafo creativo persistido con
+    // enlaces tipados a parámetros reales; multi-instancia.
+    "grafo_creativo",
 ];
 
 /// Ámbito de una clase del journal, derivado de las enumeraciones
@@ -1027,7 +1029,15 @@ pub fn srt_de_pista_para_entrega(
 
 fn validar_payload(r: &Registro, frames: Option<u64>) -> Result<()> {
     match r.clase.as_str() {
-        "grafo_creativo" => { crate::conexiones::leer(r)?; }
+        "grafo_creativo" => {
+            // Dos payloads conviven en la clase: el Documento de
+            // Conexiones (id fijo) y la PiezaGrafo de grafo_web3d.
+            if r.id == "grafo-creativo-v1" {
+                crate::conexiones::leer(r)?;
+            } else {
+                crate::grafo_web3d::validar_payload(&r.payload)?;
+            }
+        }
         "keying" => {
             let k: douno_linear_render::keying::Keyer =
                 serde_json::from_value(r.payload.clone())?;
@@ -1757,6 +1767,8 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
         }
         "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" => crate::panel::motivos_de(clase, payload),
         "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "morphing" | "forma_rapida" => crate::panel::motivos_de(clase, payload),
+        "grafo_creativo" => serde_json::from_value::<crate::grafo_web3d::PiezaGrafo>(payload.clone())
+            .map_or(vec![], |p| crate::grafo_web3d::motivos_de(&p)),
         "motor" => crate::panel_motor::motivos_de(payload),
         "raw_frontera" => crate::raw_editor::motivos_de(payload),
         "entrega_nativa" => {

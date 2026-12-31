@@ -39,8 +39,18 @@
 //!
 //! Frontera declarada: este núcleo enruta señales ya medidas (la
 //! frecuencia, el fonema, el impacto, el tracking los producen los
-//! motores existentes). La interfaz de Conexiones y la persistencia
-//! versionada en el journal viven en douno-studio.
+//! motores existentes; no se duplican aquí). La persistencia en el
+//! proyecto y el muestreo sobre el reloj racional viven al final de
+//! este módulo ([`GrafoPersistido`], [`PistaSenal`],
+//! [`GrafoCreativo::evaluar_en`]); la clase del journal, los enlaces
+//! a parámetros reales y la fila del catálogo viven en
+//! `douno-studio::grafo_web3d`. El catálogo declara en qué espacio
+//! Luma/DOUNO vive cada acoplamiento y el registro de superficie
+//! (`douno-estabilidad::ux_abstraccion::registro_actual`) lo recoge
+//! como asistente `grafo_creativo` en Luma y panel
+//! `panel_grafo_creativo` en DOUNO.
+//! La interfaz de Conexiones y la persistencia versionada
+//! en el journal viven también en douno-studio (`conexiones`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -53,8 +63,8 @@ pub const MAX_ARISTAS: usize = 4096;
 
 /// Dominio creativo de una señal. El dominio es metadato de editor
 /// (agrupa y nombra); la matemática solo usa rango, escala y curva.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
 pub enum Dominio {
     Frecuencia,
@@ -122,8 +132,8 @@ impl EspacioDestino {
 /// Cómo se normaliza un valor a 0..=1 antes de la curva. Logarítmica
 /// para magnitudes perceptuales (frecuencia en Hz, escala de
 /// tracking): exige rango estrictamente positivo.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
 pub enum Escala {
     Lineal,
@@ -138,8 +148,8 @@ pub enum Escala {
 /// sensibilidad; la de `Umbral` es cero casi en todas partes (en el
 /// propio umbral también se declara cero: un escalón no tiene
 /// pendiente útil que mostrar).
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
 pub enum Curva {
     Lineal,
@@ -259,8 +269,7 @@ pub type Resultado<T> = Result<T, ErrorGrafo>;
 
 /// Una señal del grafo: qué es, en qué unidades vive, entre qué
 /// cotas y con qué valor base cuando nadie la dirige.
-#[derive(Clone, Debug, PartialEq)]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Nodo {
     pub id: String,
@@ -378,8 +387,7 @@ impl Nodo {
 /// Una arista dirigida: la señal `desde` dirige el parámetro
 /// `hacia`. `ganancia` y `desplazamiento` están en unidades del
 /// destino; ganancia negativa invierte el gesto sin curva inversa.
-#[derive(Clone, Debug, PartialEq)]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Arista {
     pub desde: String,
@@ -1461,6 +1469,295 @@ pub fn grafo_canonico() -> GrafoCreativo {
     g
 }
 
+// ------------------------------------------------- persistencia y reloj
+//
+// Cierre de la frontera declarada arriba: el grafo ya se persiste en
+// el proyecto (DTO versionado validado al reconstruir, digest
+// SHA-256 canónico) y se evalúa sobre el reloj racional editorial
+// (`douno_core::time::RationalTime`) con pistas de señal por claves.
+// La conexión a parámetros reales y la clase del journal viven en
+// `douno-studio::grafo_web3d`, que consume exactamente este DTO.
+
+use douno_core::time::RationalTime;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Versión del formato persistido del grafo creativo.
+pub const VERSION_PERSISTIDA: u32 = 1;
+/// Claves máximas por pista de señal (un gesto de editor, no un volcado).
+pub const MAX_CLAVES_PISTA: usize = 4096;
+/// Fotogramas máximos de una serie evaluada de una vez.
+pub const MAX_SERIE: usize = 4096;
+/// Cota de ticks/tasas para la fracción exacta en i128 sin desbordar.
+const MAX_TICKS: i64 = 1 << 42;
+const MAX_TASA: u32 = 1 << 24;
+
+/// Forma persistida del grafo: lo que viaja en el journal del
+/// proyecto. Reconstruir valida cada nodo y arista con las mismas
+/// reglas del editor (duplicados, rangos, curvas, límites): un
+/// payload alterado se rechaza nombrando el problema, nunca se
+/// reinterpreta. Un ciclo a mitad de gesto se conserva tal cual
+/// (persistencia exacta del estado del editor); aprobarlo para
+/// evaluar exige [`GrafoPersistido::validar_evaluable`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrafoPersistido {
+    pub version: u32,
+    pub nodos: Vec<Nodo>,
+    pub aristas: Vec<Arista>,
+}
+
+impl GrafoCreativo {
+    /// DTO persistido exacto: mismo orden de inserción, mismos bits.
+    pub fn persistir(&self) -> GrafoPersistido {
+        GrafoPersistido {
+            version: VERSION_PERSISTIDA,
+            nodos: self.nodos.clone(),
+            aristas: self.aristas.clone(),
+        }
+    }
+
+    /// Reconstruye validando; el resultado evalúa bit a bit igual
+    /// que el grafo persistido.
+    pub fn desde_persistido(p: &GrafoPersistido) -> Resultado<Self> {
+        if p.version != VERSION_PERSISTIDA {
+            return Err(ErrorGrafo::ValorInvalido(format!(
+                "versión de grafo persistido no soportada: {} (esperada {VERSION_PERSISTIDA})",
+                p.version
+            )));
+        }
+        let mut g = Self::nuevo();
+        for nodo in &p.nodos {
+            g.agregar_nodo(nodo.clone())?;
+        }
+        for arista in &p.aristas {
+            g.conectar_con_desplazamiento(
+                &arista.desde,
+                &arista.hacia,
+                arista.curva,
+                arista.ganancia,
+                arista.desplazamiento,
+            )?;
+        }
+        Ok(g)
+    }
+}
+
+impl GrafoPersistido {
+    /// Digest SHA-256 del JSON canónico (orden de campos fijo,
+    /// f64 por ryu: ida y vuelta exacta). Es la identidad que el
+    /// journal firma al aprobar.
+    pub fn digest_sha256(&self) -> String {
+        let bytes = serde_json::to_vec(self).expect("DTO serializable siempre");
+        let mut h = Sha256::new();
+        h.update(b"douno-grafo-creativo-v1\0");
+        h.update(&bytes);
+        format!("{:x}", h.finalize())
+    }
+
+    /// Reconstruye y exige grafo evaluable: sin ciclo (nombrado con
+    /// su camino) y con al menos un nodo.
+    pub fn validar_evaluable(&self) -> Resultado<GrafoCreativo> {
+        let g = GrafoCreativo::desde_persistido(self)?;
+        if g.nodos().is_empty() {
+            return Err(ErrorGrafo::ValorInvalido(
+                "el grafo persistido no tiene nodos".into(),
+            ));
+        }
+        if let Some(ciclo) = g.detectar_ciclo() {
+            return Err(ErrorGrafo::Ciclo(ciclo));
+        }
+        Ok(g)
+    }
+}
+
+/// Cómo se interpola una pista entre claves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterpolacionSenal {
+    /// Recta entre claves; fuera del tramo se retiene el extremo.
+    Lineal,
+    /// Valor de la última clave alcanzada (fonemas, impactos).
+    Escalon,
+}
+
+/// Una clave de señal medida en ticks de la tasa de su pista.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaveSenal {
+    pub ticks: i64,
+    pub valor: f64,
+}
+
+/// Pista de señal de entrada: la medición real (frecuencia, fonema,
+/// tracking, impacto…) muestreada en claves sobre una tasa racional
+/// propia (fotogramas 30000/1001, muestras 48000/1…). Evaluar en un
+/// instante de otra tasa interpola con la fracción exacta en i128:
+/// la posición la decide la aritmética entera, nunca un f64 de
+/// segundos acumulado.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PistaSenal {
+    pub nodo: String,
+    pub tasa_num: u32,
+    pub tasa_den: u32,
+    pub interpolacion: InterpolacionSenal,
+    pub claves: Vec<ClaveSenal>,
+}
+
+impl PistaSenal {
+    fn validar(&self, grafo: &GrafoCreativo) -> Resultado<()> {
+        grafo.indice(&self.nodo)?;
+        if self.tasa_num == 0
+            || self.tasa_den == 0
+            || self.tasa_num > MAX_TASA
+            || self.tasa_den > MAX_TASA
+        {
+            return Err(ErrorGrafo::ValorInvalido(format!(
+                "tasa de la pista «{}» fuera de cotas: {}/{}",
+                self.nodo, self.tasa_num, self.tasa_den
+            )));
+        }
+        if self.claves.is_empty() || self.claves.len() > MAX_CLAVES_PISTA {
+            return Err(ErrorGrafo::ValorInvalido(format!(
+                "la pista «{}» exige 1..={MAX_CLAVES_PISTA} claves, trae {}",
+                self.nodo,
+                self.claves.len()
+            )));
+        }
+        for (i, clave) in self.claves.iter().enumerate() {
+            if !clave.valor.is_finite() || clave.ticks.abs() > MAX_TICKS {
+                return Err(ErrorGrafo::ValorInvalido(format!(
+                    "clave {i} de «{}» fuera de cotas: ticks {} valor {}",
+                    self.nodo, clave.ticks, clave.valor
+                )));
+            }
+            if i > 0 && clave.ticks <= self.claves[i - 1].ticks {
+                return Err(ErrorGrafo::ValorInvalido(format!(
+                    "claves de «{}» no estrictamente crecientes en {i}",
+                    self.nodo
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Valor de la pista en `instante` (cualquier tasa racional).
+    /// Antes de la primera clave y tras la última se retiene el
+    /// extremo: declarado, nunca extrapolado en silencio.
+    pub fn valor_en(&self, instante: RationalTime) -> Resultado<f64> {
+        if instante.rate_num == 0
+            || instante.rate_den == 0
+            || instante.rate_num > MAX_TASA
+            || instante.rate_den > MAX_TASA
+            || instante.ticks.abs() > MAX_TICKS
+        {
+            return Err(ErrorGrafo::ValorInvalido(format!(
+                "instante fuera de cotas para la pista «{}»: {} ticks a {}/{}",
+                self.nodo, instante.ticks, instante.rate_num, instante.rate_den
+            )));
+        }
+        // Comparación exacta instante ? clave: ti·di·na ? ta·da·ni
+        // (segundos = ticks·den/num en ambos lados).
+        let cmp_clave = |clave: &ClaveSenal| -> std::cmp::Ordering {
+            let lhs = instante.ticks as i128 * instante.rate_den as i128 * self.tasa_num as i128;
+            let rhs = clave.ticks as i128 * self.tasa_den as i128 * instante.rate_num as i128;
+            lhs.cmp(&rhs)
+        };
+        use std::cmp::Ordering;
+        if cmp_clave(&self.claves[0]) != Ordering::Greater {
+            return Ok(self.claves[0].valor);
+        }
+        let ultima = self.claves[self.claves.len() - 1];
+        if cmp_clave(&ultima) != Ordering::Less {
+            return Ok(ultima.valor);
+        }
+        // Tramo [a, b) que contiene el instante.
+        let i = self
+            .claves
+            .partition_point(|c| cmp_clave(c) != Ordering::Less);
+        let (a, b) = (self.claves[i - 1], self.claves[i]);
+        match self.interpolacion {
+            InterpolacionSenal::Escalon => Ok(a.valor),
+            InterpolacionSenal::Lineal => {
+                // frac = (T−a)/(b−a) exacta:
+                // (ti·di·na − ta·da·ni) / (ni·(tb−ta)·da)
+                let num =
+                    instante.ticks as i128 * instante.rate_den as i128 * self.tasa_num as i128
+                        - a.ticks as i128 * self.tasa_den as i128 * instante.rate_num as i128;
+                let den =
+                    instante.rate_num as i128 * (b.ticks - a.ticks) as i128 * self.tasa_den as i128;
+                let frac = num as f64 / den as f64;
+                Ok(a.valor + (b.valor - a.valor) * frac)
+            }
+        }
+    }
+}
+
+impl GrafoCreativo {
+    /// Evalúa el grafo en un instante del reloj racional con las
+    /// pistas de señal medidas. Sin pista, un nodo parte de su base.
+    /// Determinista: el mismo instante en otra tasa que represente
+    /// el mismo momento da los mismos bits.
+    pub fn evaluar_en(
+        &self,
+        pistas: &[PistaSenal],
+        instante: RationalTime,
+    ) -> Resultado<Evaluacion> {
+        if pistas.len() > MAX_NODOS {
+            return Err(ErrorGrafo::Limite(format!("{MAX_NODOS} pistas")));
+        }
+        let mut entradas: Vec<(&str, f64)> = Vec::with_capacity(pistas.len());
+        for pista in pistas {
+            pista.validar(self)?;
+            if entradas.iter().any(|(n, _)| *n == pista.nodo) {
+                return Err(ErrorGrafo::EntradaDuplicada(pista.nodo.clone()));
+            }
+            entradas.push((&pista.nodo, pista.valor_en(instante)?));
+        }
+        self.evaluar(&entradas)
+    }
+
+    /// Serie de evaluaciones fotograma a fotograma sobre una tasa
+    /// racional (p. ej. 30000/1001): lo que la superficie hornea en
+    /// claves de parámetros reales sin deriva acumulativa, porque
+    /// cada fotograma se evalúa desde su tick absoluto.
+    pub fn evaluar_serie(
+        &self,
+        pistas: &[PistaSenal],
+        primer_tick: i64,
+        fotogramas: usize,
+        tasa_num: u32,
+        tasa_den: u32,
+    ) -> Resultado<Vec<Evaluacion>> {
+        if fotogramas == 0 || fotogramas > MAX_SERIE {
+            return Err(ErrorGrafo::ValorInvalido(format!(
+                "serie de {fotogramas} fotogramas fuera de 1..={MAX_SERIE}"
+            )));
+        }
+        if tasa_num == 0 || tasa_den == 0 || tasa_num > MAX_TASA || tasa_den > MAX_TASA {
+            return Err(ErrorGrafo::ValorInvalido(format!(
+                "tasa de serie fuera de cotas: {tasa_num}/{tasa_den}"
+            )));
+        }
+        let mut salida = Vec::with_capacity(fotogramas);
+        for i in 0..fotogramas {
+            let ticks = primer_tick
+                .checked_add(i as i64)
+                .ok_or_else(|| ErrorGrafo::ValorInvalido("tick de serie desbordado".into()))?;
+            salida.push(self.evaluar_en(
+                pistas,
+                RationalTime {
+                    ticks,
+                    rate_num: tasa_num,
+                    rate_den: tasa_den,
+                },
+            )?);
+        }
+        Ok(salida)
+    }
+}
+
 #[cfg(test)]
 mod pruebas {
     use super::*;
@@ -1967,5 +2264,261 @@ mod pruebas {
         )
         .unwrap();
         assert!(matches!(g.agregar_nodo(extra), Err(ErrorGrafo::Limite(_))));
+    }
+
+    #[test]
+    fn persistencia_ida_y_vuelta_exacta_con_digest() {
+        let g = grafo_canonico();
+        let p = g.persistir();
+        let json = serde_json::to_string(&p).unwrap();
+        let leido: GrafoPersistido = serde_json::from_str(&json).unwrap();
+        assert_eq!(leido, p, "f64 ida y vuelta exacta");
+        assert_eq!(leido.digest_sha256(), p.digest_sha256());
+        assert_eq!(leido.digest_sha256().len(), 64);
+        let g2 = GrafoCreativo::desde_persistido(&leido).unwrap();
+        assert_eq!(g2, g);
+        let entradas = [("frecuencia_hz", 880.0), ("tracking_x", -0.25)];
+        assert_eq!(
+            g2.evaluar(&entradas).unwrap(),
+            g.evaluar(&entradas).unwrap()
+        );
+        assert!(p.validar_evaluable().is_ok());
+        // Alterar una ganancia cambia el digest: la aprobación no casa.
+        let mut alterado = p.clone();
+        alterado.aristas[0].ganancia += 1.0;
+        assert_ne!(alterado.digest_sha256(), p.digest_sha256());
+    }
+
+    #[test]
+    fn persistencia_rechaza_alteraciones_nombradas() {
+        let p = grafo_canonico().persistir();
+        let mut version = p.clone();
+        version.version = 99;
+        assert!(GrafoCreativo::desde_persistido(&version).is_err());
+        let mut duplicado = p.clone();
+        duplicado.nodos.push(duplicado.nodos[0].clone());
+        assert!(matches!(
+            GrafoCreativo::desde_persistido(&duplicado),
+            Err(ErrorGrafo::NodoDuplicado(_))
+        ));
+        let mut rango = p.clone();
+        rango.nodos[0].base = 1e9;
+        assert!(GrafoCreativo::desde_persistido(&rango).is_err());
+        let mut desconocida = p.clone();
+        desconocida.aristas[0].hacia = "no_existe".into();
+        assert!(matches!(
+            GrafoCreativo::desde_persistido(&desconocida),
+            Err(ErrorGrafo::NodoDesconocido(_))
+        ));
+        let mut curva = p.clone();
+        curva.aristas[0].curva = Curva::Potencia(99.0);
+        assert!(GrafoCreativo::desde_persistido(&curva).is_err());
+        // Campo desconocido en el JSON: deny_unknown_fields.
+        let json = serde_json::to_string(&p).unwrap();
+        let con_extra = json.replacen('{', "{\"extra\":1,", 1);
+        assert!(serde_json::from_str::<GrafoPersistido>(&con_extra).is_err());
+        // Ciclo a mitad de gesto: se persiste exacto, no se aprueba.
+        let mut ciclico = GrafoCreativo::nuevo();
+        for id in ["a", "b"] {
+            nodo(
+                &mut ciclico,
+                id,
+                id,
+                Dominio::Generico,
+                "0..1",
+                0.0,
+                1.0,
+                0.0,
+                Escala::Lineal,
+            );
+        }
+        arista(&mut ciclico, "a", "b", Curva::Lineal, 1.0);
+        arista(&mut ciclico, "b", "a", Curva::Lineal, 1.0);
+        let pc = ciclico.persistir();
+        assert_eq!(GrafoCreativo::desde_persistido(&pc).unwrap(), ciclico);
+        assert!(matches!(pc.validar_evaluable(), Err(ErrorGrafo::Ciclo(_))));
+    }
+
+    fn pista_frecuencia() -> PistaSenal {
+        // 110 Hz en el fotograma 0 y 440 Hz en el 30, a 30000/1001.
+        PistaSenal {
+            nodo: "frecuencia_hz".into(),
+            tasa_num: 30_000,
+            tasa_den: 1001,
+            interpolacion: InterpolacionSenal::Lineal,
+            claves: vec![
+                ClaveSenal {
+                    ticks: 0,
+                    valor: 110.0,
+                },
+                ClaveSenal {
+                    ticks: 30,
+                    valor: 440.0,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn reloj_racional_mismo_instante_mismos_bits_en_otra_tasa() {
+        let g = plantilla("frecuencia_tipografia_particulas").unwrap();
+        let pistas = [pista_frecuencia()];
+        // Fotograma 15 a 29.97 = 15·1001/30000 s = muestra 24024 a 48 kHz
+        // exactas (15·1001·48000/30000 = 24024): mismo instante, mismos bits.
+        let en_fotograma = g
+            .evaluar_en(
+                &pistas,
+                RationalTime {
+                    ticks: 15,
+                    rate_num: 30_000,
+                    rate_den: 1001,
+                },
+            )
+            .unwrap();
+        let en_muestra = g
+            .evaluar_en(
+                &pistas,
+                RationalTime {
+                    ticks: 24_024,
+                    rate_num: 48_000,
+                    rate_den: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(en_fotograma, en_muestra);
+        // Punto medio exacto de la pista: (110+440)/2 = 275 Hz.
+        let directo = g.evaluar(&[("frecuencia_hz", 275.0)]).unwrap();
+        assert_eq!(en_fotograma, directo);
+        // Extremos retenidos, nunca extrapolados.
+        let antes = pistas[0]
+            .valor_en(RationalTime {
+                ticks: -10,
+                rate_num: 30_000,
+                rate_den: 1001,
+            })
+            .unwrap();
+        let despues = pistas[0]
+            .valor_en(RationalTime {
+                ticks: 9_999,
+                rate_num: 30_000,
+                rate_den: 1001,
+            })
+            .unwrap();
+        assert_eq!((antes, despues), (110.0, 440.0));
+    }
+
+    #[test]
+    fn reloj_racional_escalon_y_serie_sin_deriva() {
+        let g = plantilla("fonemas_labial").unwrap();
+        let pista = PistaSenal {
+            nodo: "fonema_apertura".into(),
+            tasa_num: 48_000,
+            tasa_den: 1,
+            interpolacion: InterpolacionSenal::Escalon,
+            claves: vec![
+                ClaveSenal {
+                    ticks: 0,
+                    valor: 0.0,
+                },
+                ClaveSenal {
+                    ticks: 24_000,
+                    valor: 0.95,
+                },
+            ],
+        };
+        let serie = g.evaluar_serie(&[pista], 0, 31, 30_000, 1001).unwrap();
+        assert_eq!(serie.len(), 31);
+        // 0.5 s = fotograma 14.985 a 29.97: el 14 aún cerrado, el 15 abierto.
+        assert!(serie[14].valor("labial_cierre").unwrap() > 0.99);
+        assert!(serie[15].valor("labial_apertura").unwrap() > 0.85);
+        // Serie larga: el fotograma 3000 a 29.97 cae en la muestra
+        // 3000·1001·48/30 = 4_804_800 exactas; evaluar ahí da lo mismo.
+        let larga = g
+            .evaluar_serie(
+                &[PistaSenal {
+                    nodo: "fonema_apertura".into(),
+                    tasa_num: 48_000,
+                    tasa_den: 1,
+                    interpolacion: InterpolacionSenal::Lineal,
+                    claves: vec![
+                        ClaveSenal {
+                            ticks: 0,
+                            valor: 0.0,
+                        },
+                        ClaveSenal {
+                            ticks: 9_609_600,
+                            valor: 1.0,
+                        },
+                    ],
+                }],
+                3000,
+                1,
+                30_000,
+                1001,
+            )
+            .unwrap();
+        let en_muestra = g
+            .evaluar_en(
+                &[PistaSenal {
+                    nodo: "fonema_apertura".into(),
+                    tasa_num: 48_000,
+                    tasa_den: 1,
+                    interpolacion: InterpolacionSenal::Lineal,
+                    claves: vec![
+                        ClaveSenal {
+                            ticks: 0,
+                            valor: 0.0,
+                        },
+                        ClaveSenal {
+                            ticks: 9_609_600,
+                            valor: 1.0,
+                        },
+                    ],
+                }],
+                RationalTime {
+                    ticks: 4_804_800,
+                    rate_num: 48_000,
+                    rate_den: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(larga[0], en_muestra);
+        assert!(cerca(
+            larga[0].valor("labial_apertura").unwrap(),
+            0.02 + 0.93 * 0.5,
+            1e-12
+        ));
+    }
+
+    #[test]
+    fn pistas_invalidas_se_nombran() {
+        let g = plantilla("frecuencia_tipografia_particulas").unwrap();
+        let instante = RationalTime {
+            ticks: 0,
+            rate_num: 30,
+            rate_den: 1,
+        };
+        let mut desordenada = pista_frecuencia();
+        desordenada.claves.reverse();
+        assert!(g.evaluar_en(&[desordenada], instante).is_err());
+        let mut desconocida = pista_frecuencia();
+        desconocida.nodo = "no_existe".into();
+        assert!(matches!(
+            g.evaluar_en(&[desconocida], instante),
+            Err(ErrorGrafo::NodoDesconocido(_))
+        ));
+        let duplicada = [pista_frecuencia(), pista_frecuencia()];
+        assert!(matches!(
+            g.evaluar_en(&duplicada, instante),
+            Err(ErrorGrafo::EntradaDuplicada(_))
+        ));
+        let mut no_finita = pista_frecuencia();
+        no_finita.claves[0].valor = f64::NAN;
+        assert!(g.evaluar_en(&[no_finita], instante).is_err());
+        assert!(g.evaluar_serie(&[pista_frecuencia()], 0, 0, 30, 1).is_err());
+        assert!(
+            g.evaluar_serie(&[pista_frecuencia()], 0, MAX_SERIE + 1, 30, 1)
+                .is_err()
+        );
     }
 }
