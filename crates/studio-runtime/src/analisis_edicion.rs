@@ -496,6 +496,11 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        // La identidad importada exige ruta canónica (como la que
+        // produce `media_ingestion::prepare`): en Windows el temporal
+        // trae nombre corto y `canonicalize` lo expande con prefijo
+        // verbatim, así que registrar la ruta cruda se rechaza.
+        let dir = std::fs::canonicalize(&dir).unwrap();
         // Y4M 96×54 a 30 fps, 180 cuadros: mitad oscura, mitad clara.
         let video = dir.join("plano.y4m");
         {
