@@ -268,7 +268,7 @@ impl DominioExperto {
             ],
             Self::Color => &["color_profesional", "cuentagotas"],
             Self::Audio => &["audio_cleanup", "subtitle_track"],
-            Self::TresD => &["scene3d", "video_3d", "forma_rapida"],
+            Self::TresD => &["scene3d", "video_3d", "forma_rapida", "splats"],
         }
     }
 
@@ -276,11 +276,11 @@ impl DominioExperto {
     /// ser clase del journal (superficies propias del editor).
     pub fn capacidades_catalogo(self) -> &'static [&'static str] {
         match self {
-            Self::Vfx => &["blend_clip", "pila_efectos", "multicamara"],
+            Self::Vfx => &["blend_clip", "pila_efectos", "multicamara", "plugin_wasm"],
             Self::Motion => &["tipografia_cinetica", "ingenieria_compositiva"],
             Self::Color => &["adjustment_layer", "film_finish", "camera_groups"],
             Self::Audio => &["mezcla", "gen_audio", "edit_voice"],
-            Self::TresD => &["nodal", "interop"],
+            Self::TresD => &["nodal", "interop", "web_relieve", "planar_warp"],
         }
     }
 }

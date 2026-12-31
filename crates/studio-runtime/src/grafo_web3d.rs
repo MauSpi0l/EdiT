@@ -96,10 +96,12 @@ pub enum DestinoReal {
     LabialCierre,
     TempoMusicalBpm,
     IntensidadMusical,
+    PerspectivaPlanaX,
+    PerspectivaPlanaY,
 }
 
 impl DestinoReal {
-    pub const TODOS: [Self; 21] = [
+    pub const TODOS: [Self; 23] = [
         Self::ParticulasEmision,
         Self::TipografiaEscala,
         Self::MascaraOpacidad,
@@ -121,6 +123,8 @@ impl DestinoReal {
         Self::LabialCierre,
         Self::TempoMusicalBpm,
         Self::IntensidadMusical,
+        Self::PerspectivaPlanaX,
+        Self::PerspectivaPlanaY,
     ];
 
     /// (unidad, mínimo, máximo) que el nodo enlazado debe respetar.
@@ -143,6 +147,7 @@ impl DestinoReal {
             Self::LabialApertura | Self::LabialRedondez | Self::LabialCierre => ("0..1", 0.0, 1.0),
             Self::TempoMusicalBpm => ("BPM", 30.0, 240.0),
             Self::IntensidadMusical => ("0..1", 0.0, 1.0),
+            Self::PerspectivaPlanaX | Self::PerspectivaPlanaY => ("-1..1", -1.0, 1.0),
         }
     }
 
@@ -169,6 +174,8 @@ impl DestinoReal {
             Self::LabialCierre => "cierre bilabial",
             Self::TempoMusicalBpm => "tempo musical",
             Self::IntensidadMusical => "intensidad musical",
+            Self::PerspectivaPlanaX => "perspectiva plana horizontal",
+            Self::PerspectivaPlanaY => "perspectiva plana vertical",
         }
     }
 
@@ -523,6 +530,8 @@ pub struct ParametrosReales {
     pub labial_cierre: Option<f64>,
     pub tempo_musical_bpm: Option<f64>,
     pub intensidad_musical: Option<f64>,
+    pub perspectiva_plana_x: Option<f64>,
+    pub perspectiva_plana_y: Option<f64>,
     /// Nodos saturados en este instante, nombrados (nunca ocultos).
     pub saturados: Vec<String>,
 }
@@ -551,6 +560,8 @@ impl ParametrosReales {
             DestinoReal::LabialCierre => self.labial_cierre = Some(valor),
             DestinoReal::TempoMusicalBpm => self.tempo_musical_bpm = Some(valor),
             DestinoReal::IntensidadMusical => self.intensidad_musical = Some(valor),
+            DestinoReal::PerspectivaPlanaX => self.perspectiva_plana_x = Some(valor),
+            DestinoReal::PerspectivaPlanaY => self.perspectiva_plana_y = Some(valor),
         }
     }
 

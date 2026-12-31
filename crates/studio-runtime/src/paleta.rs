@@ -58,6 +58,8 @@ fn espacios_de(clase: &str) -> Vec<Espacio> {
         | "edit_voice"
         | "interop"
         | "intercambio_timeline"
+        | "web_relieve"
+        | "splats"
         | "entrega_nativa" => vec![Espacio::Luma, Espacio::Douno],
         _ => vec![Espacio::Douno],
     }
@@ -69,6 +71,8 @@ fn nivel_de(clase: &str) -> Nivel {
         | "edit_voice" | "entrega_nativa" => Nivel::Esencial,
         "expression"
         | "scene3d"
+        | "planar_warp"
+        | "plugin_wasm"
         | "nodal"
         | "ingenieria_compositiva"
         | "raw_frontera"
@@ -83,6 +87,7 @@ fn categoria_de(clase: &str) -> Categoria {
         "audio_cleanup" | "mezcla" | "subtitle_track" | "gen_audio" | "edit_voice" => {
             Categoria::Sonido
         }
+        "web_relieve" | "splats" | "planar_warp" | "plugin_wasm" => Categoria::Efectos,
         "interop"
         | "intercambio_timeline"
         | "raw_frontera"
@@ -111,6 +116,10 @@ fn sinonimos_de(clase: &str) -> Vec<String> {
         "subtitle_track" => &["subtitulos", "captions", "srt"],
         "entrega_nativa" => &["exportar", "entregar", "render final"],
         "corrientes" => &["montaje automatico", "un clic"],
+        "splats" => &["gaussian splatting", "splats", "foto 3d", "nube de puntos"],
+        "web_relieve" => &["relieve web", "html 3d", "composicion relieve"],
+        "planar_warp" => &["perspectiva plana", "homografia", "inclinar plano", "esquina"],
+        "plugin_wasm" => &["plugin", "efecto de terceros", "extension aislada"],
         _ => &[],
     };
     let mut sinonimos: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
@@ -201,6 +210,26 @@ pub fn accion_de_paleta(id: &str) -> Option<String> {
             "edit_voice" => Some(
                 "Escribe el texto y elige emoción y ritmo: se genera la narración \
                  en español y entra en su pista deshacible."
+                    .into(),
+            ),
+            "web_relieve" => Some(
+                "Ajusta la composición y el cuadro capturado en Controles · Relieve y 3D: \
+                 el relieve entra en su tramo del montaje y se puede deshacer."
+                    .into(),
+            ),
+            "splats" => Some(
+                "Elige la foto y gira la órbita en Controles · Relieve y 3D: los splats \
+                 se renderizan al ángulo aprobado y entran deshacibles."
+                    .into(),
+            ),
+            "planar_warp" => Some(
+                "En la vista nodal, el nodo Perspectiva plana inclina el plano con \
+                 deslizadores; enlázalo al grafo creativo si debe moverse solo."
+                    .into(),
+            ),
+            "plugin_wasm" => Some(
+                "Elige el archivo del efecto en Controles · Efectos: corre aislado \
+                 sobre el cuadro con presupuesto acotado; si falla, no toca nada."
                     .into(),
             ),
             "intercambio_timeline" => Some(

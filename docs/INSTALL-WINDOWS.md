@@ -3,7 +3,7 @@ Use the exact successful GitHub Actions artifact native-studio-windows-x64, extr
  
 From PowerShell in the extracted bundle, substitute the real hashes and provider paths:
  
-    .\scripts\Install-Studio.ps1 -ExpectedCommit YOUR_40_HEX_COMMIT -ExpectedExecutableSha256 YOUR_64_HEX_SHA256 -ExpectedPresenterSha256 PRESENTER_64_HEX_SHA256 -Ffmpeg 'C:\ffmpeg\bin\ffmpeg.exe' -Ffprobe 'C:\ffmpeg\bin\ffprobe.exe'
+    .\scripts\Install-Studio.ps1 -ExpectedCommit YOUR_40_HEX_COMMIT -ExpectedExecutableSha256 YOUR_64_HEX_SHA256 -ExpectedPresenterSha256 PRESENTER_64_HEX_SHA256 [-Ffmpeg 'C:\ffmpeg\bin\ffmpeg.exe' -Ffprobe 'C:\ffmpeg\bin\ffprobe.exe']  # opcionales: respaldo explícito, ambos o ninguno
  
 The script prints a versioned path under LOCALAPPDATA\BY-MAUCHRYS\Studio. Run Launch-Studio.ps1 inside that directory with your normal PowerShell policy. Do not disable security controls. The launcher checks the installed executable SHA256, not the publisher identity or provider authenticity. No auto-launch on install, registry modifications, PATH updates or previous-version overwrite. To remove a version close Studio and remove only its installation folder. Keep projects/journals outside installation folders. GUI/hardware tests and code signing are separate gates.
 

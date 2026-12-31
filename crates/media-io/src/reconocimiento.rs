@@ -712,12 +712,21 @@ fn desde_camara(path: &Path) -> Option<InfoReconocida> {
         p.ancho = info.ancho.map(|v| v as u32);
         p.alto = info.alto.map(|v| v as u32);
         p.detalle = Some(format!(
-            "{} cuadros{}",
+            "{} cuadros{}{}{}",
             info.cuadros,
             if info.vfr {
-                ", ritmo variable (VFR)"
+                ", ritmo variable (VFR, índice PTS racional journalable)"
             } else {
                 ""
+            },
+            if info.tiene_alfa {
+                ", canal alfa preservado (ruta RGBA/alfa)"
+            } else {
+                ""
+            },
+            match &info.detalle_video {
+                Some(d) => format!(", {d}"),
+                None => String::new(),
             }
         ));
         out.pistas.push(p);
@@ -725,10 +734,15 @@ fn desde_camara(path: &Path) -> Option<InfoReconocida> {
     if info.tiene_audio {
         let codec_debug = info.codec_audio.clone().unwrap_or_default();
         let codec = nombre_codec_camara(&codec_debug);
-        let en_tabla = matches!(
-            codec_debug.as_str(),
-            "Aac" | "Opus" | "Mp3" | "Mp2" | "Ac3" | "Eac3" | "Alac" | "Vorbis" | "Flac" | "Pcm"
-        );
+        // HE-AAC (SBR/PS) viaja dentro de un AAC en tabla: el
+        // detalle de frontera manda y no se promete decodificarlo.
+        let frontera = info.detalle_audio.clone();
+        let en_tabla = frontera.is_none()
+            && matches!(
+                codec_debug.as_str(),
+                "Aac" | "Opus" | "Mp3" | "Mp2" | "Ac3" | "Eac3" | "Alac" | "Vorbis" | "Flac" | "Pcm"
+            );
+        let codec = frontera.unwrap_or(codec);
         out.pistas.push(PistaReconocida::nueva(
             TipoPista::Audio,
             codec.clone(),

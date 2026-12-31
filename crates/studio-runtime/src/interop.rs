@@ -63,16 +63,67 @@ impl Inventario {
     }
 }
 
-/// Formatos propietarios sin ruta abierta: abstención declarada en
+/// Formatos sin ruta de forma abierta: abstención declarada en
 /// la superficie, con la alternativa, antes de intentar nada.
+/// `.aep`/`.ffx`/`.blend`/OBJ/glTF sí tienen ruta (lector nativo
+/// e inventario) y devuelven `None`. AAF/FCPXML son de línea de
+/// tiempo, no de forma: su ruta acotada con inventario vive en
+/// `timeline_interchange`, y aquí se nombran en vez de caer en un
+/// «extensión no reconocida» genérico (paquete D 2026-12-30).
 pub fn abstencion_formato(nombre: &str) -> Option<String> {
     let n = nombre.to_lowercase();
-    let _ = &n;
-    if false {
-        Some(String::new())
+    let motivo = if n.ends_with(".aaf") {
+        "AAF es línea de tiempo de Avid, no forma 3D: se reconoce e inventaría          su contenedor CFB en timeline_interchange::inventario_aaf y la semántica          de composición abstiene nombrada hasta medirla contra Avid"
+    } else if n.ends_with(".fcpxml") {
+        "FCPXML es línea de tiempo de Final Cut, no forma 3D: lector/escritor          acotado con inventario en timeline_interchange (leer_fcpxml/export_fcpxml)"
+    } else if n.ends_with(".prproj") {
+        "proyecto de Premiere (.prproj) sin ruta abierta medida: exporta FCP7 XML,          FCPXML, OTIO o EDL desde Premiere y entra por intercambio con inventario"
+    } else if n.ends_with(".drp") {
+        "proyecto de DaVinci Resolve (.drp) sin ruta abierta medida: exporta          FCPXML, OTIO o EDL desde Resolve y entra por intercambio con inventario"
+    } else if n.ends_with(".veg") {
+        "proyecto de VEGAS (.veg) sin ruta abierta medida: exporta EDL u OTIO          y entra por intercambio con inventario"
     } else {
-        None
-    }
+        return None;
+    };
+    Some(format!("abstención de formato «{nombre}»: {motivo}"))
+}
+
+/// Alcance real declarado por formato de intercambio, para la
+/// superficie: qué conserva, qué transforma y de qué se abstiene
+/// cada ruta, sin prometer equivalencia con el programa dueño.
+pub fn alcance_interop() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        (
+            ".aep",
+            "lector RIFX nativo: composiciones, capas, propiedades, keyframes, efectos, máscaras, texto, cámara y marcadores inventariados",
+            "expresiones clasificadas contra el motor propio y las no recreables abstienen nombradas; render no idéntico al dueño",
+        ),
+        (
+            ".ffx",
+            "lector RIFX nativo de preset con inventario de parámetros",
+            "efectos sin equivalente en EdiT abstienen nombrados, sin aplicar en silencio",
+        ),
+        (
+            ".blend",
+            "parser SDNA propio: objetos, mallas y materiales inventariados",
+            "Geometry Nodes, modificadores, shaders y física abstienen nombrados; evaluación completa es Blender/GPL",
+        ),
+        (
+            ".fcpxml",
+            "lector/escritor acotado: cortes de vídeo con tiempos racionales, huecos y lanes, con inventario firmado",
+            "títulos, transiciones, efectos y audio fuera del alcance acotado: abstención nombrada, importación en Final Cut no certificada",
+        ),
+        (
+            ".aaf",
+            "inventario del contenedor OLE2/CFB: flujos y tamaños enumerados",
+            "modelo de objetos AAF no interpretado hasta medirlo contra Avid: no se finge la línea de tiempo",
+        ),
+        (
+            "OBJ+MTL / glTF",
+            "ida y vuelta en el subconjunto declarado con inventario",
+            "lo fuera del subconjunto abstiene nombrado en el inventario",
+        ),
+    ]
 }
 
 // ------------------------------------------------------------ OBJ+MTL
@@ -2837,4 +2888,38 @@ pub fn lut_cube_ida_y_vuelta(texto: &str) -> Result<(String, Inventario)> {
         lut.size
     ));
     Ok((salida, inv.firmar()?))
+}
+
+#[cfg(test)]
+mod tests_abstencion_alcance {
+    use super::*;
+
+    #[test]
+    fn abstencion_nombrada_y_rutas_abiertas() {
+        // Con ruta nativa e inventario: no abstienen aquí.
+        for nombre in ["proyecto.aep", "preset.ffx", "escena.blend", "malla.obj", "escena.gltf"] {
+            assert!(abstencion_formato(nombre).is_none(), "{nombre}");
+        }
+        // Línea de tiempo ajena: nombrada con su ruta alternativa.
+        let aaf = abstencion_formato("montaje.aaf").unwrap();
+        assert!(aaf.contains("inventario_aaf"), "{aaf}");
+        let fcpxml = abstencion_formato("montaje.fcpxml").unwrap();
+        assert!(fcpxml.contains("leer_fcpxml"), "{fcpxml}");
+        assert!(abstencion_formato("proyecto.prproj").is_some());
+        assert!(abstencion_formato("proyecto.drp").is_some());
+        // importar_forma propaga la abstención, no un genérico.
+        let err = importar_forma("montaje.aaf", b"").unwrap_err().to_string();
+        assert!(err.contains("AAF"), "{err}");
+    }
+
+    #[test]
+    fn alcance_declara_los_seis_formatos() {
+        let alcance = alcance_interop();
+        assert_eq!(alcance.len(), 6);
+        for (formato, conserva, abstiene) in &alcance {
+            assert!(!conserva.is_empty() && !abstiene.is_empty(), "{formato}");
+        }
+        assert!(alcance.iter().any(|(f, _, _)| *f == ".aaf"));
+        assert!(alcance.iter().any(|(f, _, _)| *f == ".fcpxml"));
+    }
 }

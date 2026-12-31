@@ -50,8 +50,14 @@
 //!   XQ) decodifican 25/25 cuadros a planos 4:4:4 12-bit; contra
 //!   FFmpeg `yuv444p12le` dif. máx. 12-bit: 4444/XQ ≤1 LSB,
 //!   422/HQ ≤3, Proxy/LT luma ≤3 y croma ≤15 (filtro de subida
-//!   4:2:2→4:4:4 distinto, declarado). El alfa 4444 no viaja al
-//!   canónico: declarado en `capacidad`, no silencioso.
+//!   4:2:2→4:4:4 distinto, declarado). El alfa 4444 se preserva
+//!   (paquete D 2026-12-30): plano propio del decodificador
+//!   expuesto en `primer_cuadro_alfa`, `video_rgba` y
+//!   `LectorCamara::cuadro_con_alfa_en`, y contado en geometría,
+//!   planos y hash de conformidad. La proyección canónica YUV420
+//!   sigue siendo opaca y se declara como tal en `capacidad`:
+//!   quien necesite el alfa usa la ruta con alfa, nunca se pierde
+//!   en silencio.
 //! - **A11 PCM-en-MOV**: s16be/s24le/s24be/s32le/f32le/u8 exactos
 //!   (96 000 muestras, pico idéntico). DTS/TrueHD: reconocidos y
 //!   nombrados, abstención declarada (sin decodificador propio ni
@@ -70,6 +76,15 @@
 //!   máx. luma 2 / croma 1 (redondeo IDCT, declarado).
 //!   DVCPRO HD y VC-1 reconocidos y nombrados, abstención
 //!   declarada.
+//!
+//! Paquete D frontera (2026-12-30): VC-1/DVCPRO HD/DTS/TrueHD y
+//! HE-AAC (SBR/PS, AOT 5/29) abstienen nombrados con su razón de
+//! derechos/conformidad (`razon_frontera`); no hay decodificador
+//! propio ni licencia de patentes verificada ni corpus de
+//! conformidad medido para ellos, así que no se finge decodificar
+//! con el AAC-LC medido. El índice de presentación VFR se expone
+//! journalable con PTS racionales de origen
+//! (`indice_presentacion`), sin degradar a fps medio ni a float.
 //!
 //! Fuera de la tabla medida se abstiene con motivo; nunca sustituye
 //! en silencio. La superficie no nombra esta plomería.
@@ -110,6 +125,10 @@ pub struct InfoCamara {
     pub hdr: Option<String>,
     /// true si los PTS no son uniformes (VFR detectado por señal).
     pub vfr: bool,
+    /// true si el material declara canal alfa preservable
+    /// (ProRes 4444/4444 XQ por fourcc; el plano real se lee con
+    /// `primer_cuadro_alfa`/`video_rgba`).
+    pub tiene_alfa: bool,
 }
 
 /// Autoridad de color del material (H.273).
@@ -200,6 +219,11 @@ struct Muestra {
     /// PTS normalizado a muestras de 48 kHz.
     pts: i64,
     dur: u64,
+    /// PTS/duración en ticks de origen del contenedor, para el
+    /// índice racional journalable. Por defecto coinciden con la
+    /// normalización 48 kHz (base 1/48000 de la pista).
+    pts_ticks: i64,
+    dur_ticks: u64,
     sync: bool,
     /// Rangos físicos cuando la muestra no es contigua (paquete Ogg
     /// que cruza páginas). Vacío: un solo rango `offset..offset+size`.
@@ -215,9 +239,17 @@ impl Muestra {
             size,
             pts,
             dur,
+            pts_ticks: pts,
+            dur_ticks: dur,
             sync,
             partes: Vec::new(),
         }
+    }
+    /// Declara los ticks de origen exactos de esta muestra.
+    fn con_ticks(mut self, pts_ticks: i64, dur_ticks: u64) -> Self {
+        self.pts_ticks = pts_ticks;
+        self.dur_ticks = dur_ticks;
+        self
     }
 }
 
@@ -235,6 +267,9 @@ struct Pista {
     /// Nombre del códec cuando `params.codec` es `Unknown` (DTS…),
     /// para que la abstención diga qué es.
     motivo: Option<String>,
+    /// Base de tiempo de origen: segundos por tick = num/den.
+    /// Por defecto 1/48000 (la normalización ya es el origen).
+    base: (u64, u64),
 }
 
 impl Pista {
@@ -258,6 +293,7 @@ impl Pista {
             salto_muestras: 0,
             mpeg: None,
             motivo: None,
+            base: (1, SR),
         }
     }
 }
@@ -302,8 +338,11 @@ fn leer_muestra(
 
 /// Escala ticks→muestras 48 kHz con aritmética entera exacta.
 fn a_muestras(ticks: i64, num: u64, den: u64) -> i64 {
-    // segundos = ticks * num/den ; muestras = segundos * SR
-    let v = i128::from(ticks) * i128::from(num) * i128::from(SR) / i128::from(den.max(1));
+    // segundos = ticks * num/den ; muestras = segundos * SR.
+    // División suelo (no truncamiento hacia cero): un PTS negativo
+    // cae en la muestra que lo contiene, igual que uno positivo.
+    let v = (i128::from(ticks) * i128::from(num) * i128::from(SR))
+        .div_euclid(i128::from(den.max(1)));
     v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
@@ -536,6 +575,7 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                             a_muestras(i64::from(s.duration), 1, ts).max(0) as u64,
                             s.is_sync,
                         )
+                        .con_ticks(s.pts, u64::from(s.duration))
                     })
                     .collect();
                 let color = colr.or_else(|| {
@@ -556,6 +596,7 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                 if let Some(e) = t.edits.iter().find(|e| e.media_time > 0) {
                     pista.salto_muestras = a_muestras(e.media_time, 1, ts).max(0) as u64;
                 }
+                pista.base = (1, ts);
                 if pista.params.codec == CodecId::Unknown {
                     pista.motivo = nombre_fuera_tabla(pista.params.tag, None);
                 }
@@ -589,6 +630,7 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                             a_muestras(s.duration as i64, num, den).max(0) as u64,
                             s.keyframe,
                         )
+                        .con_ticks(s.pts, s.duration)
                     })
                     .collect();
                 let color =
@@ -604,6 +646,7 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                         });
                 let es_video = t.kind == craft_media::matroska::TrackKind::Video;
                 let mut pista = Pista::nueva(params, muestras, es_video, color);
+                pista.base = (num, den);
                 if pista.params.codec == CodecId::Unknown {
                     pista.motivo =
                         nombre_fuera_tabla(pista.params.tag, Some(&t.codec_id));
@@ -646,6 +689,8 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                             size: u32::try_from(c.size).unwrap_or(u32::MAX),
                             pts: a_muestras(c.first_sample as i64, 1, rate),
                             dur: a_muestras(c.samples as i64, 1, rate).max(0) as u64,
+                            pts_ticks: c.first_sample as i64,
+                            dur_ticks: c.samples,
                             sync: true,
                             partes: Vec::new(),
                         })
@@ -661,11 +706,21 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                                 a_muestras(1, num, den).max(0) as u64,
                                 s.key,
                             )
+                            .con_ticks(s.pts, 1)
                         })
                         .collect()
                 };
                 let es_video = t.kind == craft_media::mxf::TrackKind::Picture;
-                Pista::nueva(params, muestras, es_video, None)
+                let mut pista = Pista::nueva(params, muestras, es_video, None);
+                pista.base = if t.samples.is_empty() && !t.chunks.is_empty() {
+                    (1, rate)
+                } else {
+                    (num, den)
+                };
+                if pista.params.codec == CodecId::Unknown {
+                    pista.motivo = nombre_fuera_tabla(pista.params.tag, None);
+                }
+                pista
             })
             .collect();
         return Ok((
@@ -717,7 +772,10 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                         } else {
                             0
                         };
-                        Muestra::simple(c.offset, c.size, pts, dur, c.key)
+                        Muestra::simple(c.offset, c.size, pts, dur, c.key).con_ticks(
+                            i64::from(st.start) + i as i64,
+                            1,
+                        )
                     })
                     .collect();
                 let mut pista = Pista::nueva(
@@ -726,6 +784,9 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                     st.kind == StreamKind::Video,
                     None,
                 );
+                if st.kind == StreamKind::Video {
+                    pista.base = (scale, rate);
+                }
                 if pista.params.codec == CodecId::Unknown {
                     pista.motivo =
                         nombre_fuera_tabla(Some(st.handler), None)
@@ -806,6 +867,7 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                         dur,
                         u.key,
                     )
+                    .con_ticks(pts90 - origen, delta.max(0) as u64)
                 })
                 .collect();
             let mut params = st.codec_params();
@@ -826,6 +888,7 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
             }
             let mut pista = Pista::nueva(params, muestras, st.kind() == Kind::Video, None);
             pista.mpeg = Some(idx);
+            pista.base = (1, 90_000);
             if pista.params.codec == CodecId::Unknown {
                 pista.motivo = Some(st.codec.name());
             }
@@ -905,6 +968,8 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                             size: pk.size,
                             pts,
                             dur: (fin - pts).max(0) as u64,
+                            pts_ticks: pts,
+                            dur_ticks: (fin - pts).max(0) as u64,
                             // Audio: todo sync. Theora: bit 0x40 del
                             // primer byte marca inter-frame.
                             sync: params.codec != CodecId::Theora || pk.prefix[0] & 0x40 == 0,
@@ -913,7 +978,11 @@ fn abrir(path: &Path) -> std::result::Result<(std::fs::File, Fuente), String> {
                     })
                     .collect();
                 let es_video = params.codec.is_video();
-                Pista::nueva(params, muestras, es_video, None)
+                let mut pista = Pista::nueva(params, muestras, es_video, None);
+                if pista.params.codec == CodecId::Unknown {
+                    pista.motivo = nombre_fuera_tabla(pista.params.tag, None);
+                }
+                pista
             })
             .collect();
         return Ok((
@@ -1065,11 +1134,13 @@ fn nombre_fuera_tabla(tag: Option<[u8; 4]>, codec_id: Option<&str>) -> Option<St
         ("A_DTS", _) | (_, "dtsc" | "dtse" | "dtsh" | "dtsl" | "DTS " | "dts ") => {
             "DTS (DCA)"
         }
-        ("A_TRUEHD", _) | (_, "mlpa") => "Dolby TrueHD (MLP)",
-        ("V_MS/VFW/FOURCC", "WVC1") | (_, "WVC1" | "wvc1" | "vc-1" | "VC-1") => {
+        ("A_TRUEHD", _) | (_, "mlpa" | "mlp " | "MLP ") => "Dolby TrueHD (MLP)",
+        ("V_MS/VFW/FOURCC", "WVC1" | "WMV3" | "WMVA")
+        | (_, "WVC1" | "wvc1" | "WMV3" | "wmv3" | "WMVA" | "vc-1" | "VC-1") => {
             "VC-1 (SMPTE 421M)"
         }
-        (_, "dvsd" | "dvcp" | "dvpp" | "dv5n" | "dv5p" | "dvh5" | "dvh6" | "dvsl" | "DVSD") => {
+        (_, "dvh5" | "dvh6") => "DVCPRO HD (SMPTE 370M)",
+        (_, "dvsd" | "dvcp" | "dvpp" | "dv5n" | "dv5p" | "dvsl" | "DVSD") => {
             "DV (IEC 61834/SMPTE 314M)"
         }
         ("A_MS/ACM", _) => "audio ACM de Windows",
@@ -1078,6 +1149,84 @@ fn nombre_fuera_tabla(tag: Option<[u8; 4]>, codec_id: Option<&str>) -> Option<St
         _ => return None,
     };
     Some(nombre.to_string())
+}
+
+/// Razón de derechos/conformidad de la frontera: por qué un códec
+/// reconocido no se decodifica. Sin decodificador propio, sin
+/// licencia de patentes verificada y sin corpus de conformidad
+/// medido contra referencia no se implementa a ciegas: abstención
+/// nombrada con la razón, no un «Unknown» ni una sustitución.
+pub fn razon_frontera(nombre: &str) -> Option<&'static str> {
+    let n = nombre;
+    if n.starts_with("VC-1") {
+        Some(
+            "VC-1 es SMPTE 421M con patentes de Microsoft y otros; no hay              decodificador propio ni licencia verificada ni corpus de              conformidad medido en EdiT",
+        )
+    } else if n.starts_with("DVCPRO HD") {
+        Some(
+            "DVCPRO HD (SMPTE 370M, Panasonic) no está en la tabla medida              DV 25/50; sin decodificador propio medido contra referencia              se abstiene nombrándolo",
+        )
+    } else if n.starts_with("DTS") {
+        Some(
+            "DTS (DCA) es propietario de DTS, Inc./Xperi; no hay              decodificador propio ni licencia verificada ni conformidad              medida en EdiT",
+        )
+    } else if n.starts_with("Dolby TrueHD") {
+        Some(
+            "Dolby TrueHD (MLP) es propietario de Dolby; no hay              decodificador propio ni licencia verificada ni conformidad              medida en EdiT",
+        )
+    } else if n.starts_with("HE-AAC") {
+        Some(
+            "HE-AAC (SBR/PS, patentes MPEG/Via Licensing) no está medido:              el AAC de la tabla es AAC-LC exacto y no se extiende en              silencio a SBR/PS sin corpus de conformidad",
+        )
+    } else {
+        None
+    }
+}
+
+/// ¿El AudioSpecificConfig declara HE-AAC? AOT 5 (SBR) o 29 (PS),
+/// también tras el escape AOT 31. El SBR implícito (extensión
+/// 0x2b7 tras el GASpecificConfig) no se adivina: solo el AOT
+/// explícito abstiene; el resto lo decide el decodificador medido.
+pub fn es_he_aac(extradata: &[u8]) -> bool {
+    if extradata.len() < 2 {
+        return false;
+    }
+    let mut aot = u32::from(extradata[0] >> 3);
+    if aot == 31 {
+        if extradata.len() < 3 {
+            return false;
+        }
+        aot = 32 + (u32::from(extradata[0] & 0x07) << 3 | u32::from(extradata[1] >> 5));
+    }
+    matches!(aot, 5 | 29)
+}
+
+/// Nombre de frontera del audio de una pista, si abstiene por
+/// perfil (HE-AAC dentro de un AAC que sí está en tabla).
+fn frontera_audio(pista: &Pista) -> Option<&'static str> {
+    if pista.params.codec == CodecId::Aac && es_he_aac(&pista.params.extradata) {
+        Some("HE-AAC (SBR/PS)")
+    } else {
+        None
+    }
+}
+
+/// Abstención nombrada de una pista fuera de tabla, con su razón
+/// de frontera si la hay. La usan capacidad y las rutas directas
+/// de decodificación: ninguna cae a un error genérico ni a otro
+/// decodificador en silencio.
+fn abstencion_pista(pista: &Pista, es_video: bool) -> String {
+    let nombre = frontera_audio(pista)
+        .map(str::to_string)
+        .or_else(|| pista.motivo.clone())
+        .unwrap_or_else(|| format!("{:?}", pista.params.codec));
+    match razon_frontera(&nombre) {
+        Some(razon) => format!("abstención de frontera: {nombre}; {razon}"),
+        None => format!(
+            "códec de {} {nombre} fuera de la tabla medida del motor propio",
+            if es_video { "vídeo" } else { "audio" }
+        ),
+    }
 }
 
 /// Sabor ProRes declarado por fourcc (A13): tabla medida completa
@@ -1204,14 +1353,25 @@ pub fn inspeccionar(path: &Path) -> std::result::Result<InfoCamara, String> {
                 })
         }),
         detalle_audio: audio.and_then(|p| {
-            (p.params.codec == CodecId::Unknown)
-                .then(|| p.motivo.clone())
-                .flatten()
+            frontera_audio(p).map(str::to_string).or_else(|| {
+                (p.params.codec == CodecId::Unknown)
+                    .then(|| p.motivo.clone())
+                    .flatten()
+            })
         }),
         color: color.descripcion(),
         color_autoridad: color,
         hdr: color.senal_hdr().map(str::to_owned),
         vfr: video.is_some_and(es_vfr),
+        tiene_alfa: video.is_some_and(|p| {
+            sabor_prores(p.params.tag)
+                .or_else(|| {
+                    (p.params.codec == CodecId::ProRes)
+                        .then(|| sabor_prores_moov(path))
+                        .flatten()
+                })
+                .is_some_and(|sabor| sabor.contains("4444"))
+        }),
     })
 }
 
@@ -1260,7 +1420,7 @@ pub fn capacidad(op: super::motor::Operacion, path: &Path) -> std::result::Resul
                         } else {
                             match sabor_prores(p.params.tag).or_else(|| sabor_prores_moov(path)) {
                                 Some(sabor) if sabor.contains("4444") => format!(
-                                    " ({sabor}; el alfa no viaja al canónico 4:2:0, declarado)"
+                                    " ({sabor}; alfa preservado en la ruta RGBA/alfa,                                      proyección canónica YUV420 opaca declarada)"
                                 ),
                                 Some(sabor) => format!(" ({sabor})"),
                                 None => String::new(),
@@ -1276,15 +1436,28 @@ pub fn capacidad(op: super::motor::Operacion, path: &Path) -> std::result::Resul
             Some(_p) if larga => Err(format!(
                 "material de cámara de más de {MAX_SEGUNDOS} s: el análisis nativo se abstiene por presupuesto declarado"
             )),
-            Some(p) => Err(format!(
-                "códec de vídeo {} fuera de la tabla medida del motor propio",
-                p.motivo
+            Some(p) => Err({
+                let nombre = p
+                    .motivo
                     .clone()
-                    .unwrap_or_else(|| format!("{:?}", p.params.codec))
-            )),
+                    .unwrap_or_else(|| format!("{:?}", p.params.codec));
+                match razon_frontera(&nombre) {
+                    Some(razon) => format!(
+                        "abstención de frontera: {nombre} fuera de la tabla medida; {razon}"
+                    ),
+                    None => format!(
+                        "códec de vídeo {nombre} fuera de la tabla medida del motor propio"
+                    ),
+                }
+            }),
             None => Err("el material no lleva pista de imagen".into()),
         },
         AudioMono48 | AudioEstereo48 => match audio {
+            Some(p) if frontera_audio(p).is_some() => Err(format!(
+                "abstención de frontera: {} fuera de la tabla medida; {}",
+                frontera_audio(p).unwrap(),
+                razon_frontera(frontera_audio(p).unwrap()).unwrap()
+            )),
             Some(p) if audio_medida(p.params.codec) && !larga => Ok(format!(
                 "audio de cámara {}: se decodifica en el motor propio, sin proveedor externo{}",
                 p.params.codec.name(),
@@ -1298,12 +1471,20 @@ pub fn capacidad(op: super::motor::Operacion, path: &Path) -> std::result::Resul
             Some(_p) if larga => Err(format!(
                 "material de más de {MAX_SEGUNDOS} s: el audio nativo se abstiene por presupuesto declarado"
             )),
-            Some(p) => Err(format!(
-                "códec de audio {} fuera de la tabla medida del motor propio",
-                p.motivo
+            Some(p) => Err({
+                let nombre = p
+                    .motivo
                     .clone()
-                    .unwrap_or_else(|| format!("{:?}", p.params.codec))
-            )),
+                    .unwrap_or_else(|| format!("{:?}", p.params.codec));
+                match razon_frontera(&nombre) {
+                    Some(razon) => format!(
+                        "abstención de frontera: {nombre} fuera de la tabla medida; {razon}"
+                    ),
+                    None => format!(
+                        "códec de audio {nombre} fuera de la tabla medida del motor propio"
+                    ),
+                }
+            }),
             None => Err("el material no lleva pista de sonido".into()),
         },
     }
@@ -1343,7 +1524,12 @@ fn decodificar_desde(
         .pistas
         .iter()
         .find(|p| pista_video_medida(p))
-        .ok_or("sin pista de vídeo en la tabla medida")?;
+        .ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> {
+            match fuente.pistas.iter().find(|p| p.es_video) {
+                Some(p) => abstencion_pista(p, true).into(),
+                None => "el material no lleva pista de imagen".into(),
+            }
+        })?;
     // PTS de presentación ordenados: el decodificador emite en orden
     // de presentación; se empareja con los PTS ordenados desde `desde`.
     let mut pts_ordenados: Vec<i64> = pista.muestras.iter().map(|m| m.pts).collect();
@@ -1406,6 +1592,8 @@ pub fn contar_cuadros_decodificados(path: &Path) -> Result<usize> {
 
 /// Geometría de planos del primer cuadro decodificado
 /// (ancho, alto, profundidad por plano): sonda de conformidad.
+/// El plano alfa, si el cuadro lo trae (ProRes 4444, FFV1 con
+/// alfa), va último: no se omite en silencio.
 pub fn geometria_planos(path: &Path) -> Result<Vec<(u32, u32, u32)>> {
     let mut geo = Vec::new();
     decodificar(path, &mut |i, frame| {
@@ -1413,12 +1601,145 @@ pub fn geometria_planos(path: &Path) -> Result<Vec<(u32, u32, u32)>> {
             geo = frame
                 .planes()
                 .iter()
+                .chain(frame.alpha())
                 .map(|p| (p.width(), p.height(), u32::from(p.bit_depth())))
                 .collect();
         }
         Ok(())
     })?;
     Ok(geo)
+}
+
+/// Plano alfa de un cuadro decodificado: (ancho, alto,
+/// profundidad, muestras u16 crudas en orden raster). `None` si
+/// el material no trae alfa (opaco de origen, no inventado).
+fn alfa_de_cuadro(frame: &VideoFrame) -> Option<(u32, u32, u8, Vec<u16>)> {
+    let plano = frame.alpha()?;
+    let mut v = Vec::with_capacity((plano.width() * plano.height()) as usize);
+    for fila in 0..plano.height() {
+        if let Some(row) = plano.row_u8(fila) {
+            v.extend(row.iter().map(|&x| u16::from(x)));
+        } else if let Some(row) = plano.row_u16(fila) {
+            v.extend_from_slice(&row[..plano.width() as usize]);
+        }
+    }
+    Some((plano.width(), plano.height(), plano.bit_depth(), v))
+}
+
+/// Alfa del primer cuadro (ProRes 4444/4444 XQ preservado, no
+/// proyectado a opaco): sonda y ruta de composición.
+pub fn primer_cuadro_alfa(path: &Path) -> Result<Option<(u32, u32, u8, Vec<u16>)>> {
+    let mut alfa = None;
+    decodificar(path, &mut |i, frame| {
+        if i == 0 {
+            alfa = alfa_de_cuadro(frame);
+        }
+        Ok(())
+    })?;
+    Ok(alfa)
+}
+
+/// Índice de presentación VFR journalable: PTS y duración en
+/// ticks de origen con su base racional (segundos por tick =
+/// `base_num/base_den`), en orden de presentación. Se serializa
+/// tal cual al journal; no pasa por float ni por fps medio, y la
+/// conversión a muestras 48 kHz es suelo exacto por entrada.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndicePresentacion {
+    pub version: u32,
+    pub contenedor: String,
+    pub base_num: u64,
+    pub base_den: u64,
+    /// (pts_ticks, dur_ticks, sync) en orden de presentación.
+    pub entradas: Vec<(i64, u64, bool)>,
+}
+
+impl IndicePresentacion {
+    pub fn validar(&self) -> std::result::Result<(), String> {
+        if self.version != 1 || self.base_num == 0 || self.base_den == 0 {
+            return Err("índice de presentación: versión o base inválida".into());
+        }
+        if self.entradas.is_empty() {
+            return Err("índice de presentación: sin entradas".into());
+        }
+        if self.entradas.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return Err(
+                "índice de presentación: PTS no estrictamente crecientes;                  abstención en vez de reordenar en silencio"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+    /// true si los intervalos no son uniformes (>25% entre el
+    /// menor y el mayor, misma regla que `es_vfr`).
+    pub fn es_vfr(&self) -> bool {
+        let deltas: Vec<i64> = self
+            .entradas
+            .windows(2)
+            .map(|w| w[1].0 - w[0].0)
+            .filter(|d| *d > 0)
+            .collect();
+        if deltas.len() < 3 {
+            return false;
+        }
+        let (min, max) = (*deltas.iter().min().unwrap(), *deltas.iter().max().unwrap());
+        max * 4 > min * 5
+    }
+    /// Muestra 48 kHz (suelo exacto) del PTS de la entrada `i`,
+    /// relativa al primer PTS presentado.
+    pub fn muestra48k(&self, i: usize) -> Option<i64> {
+        let origen = self.entradas.first()?.0;
+        let pts = self.entradas.get(i)?.0;
+        Some(a_muestras(pts - origen, self.base_num, self.base_den))
+    }
+    /// Ordinal del cuadro que cubre el instante racional
+    /// `seg_num/seg_den` segundos desde el primer PTS, por
+    /// comparación cruzada entera (sin float).
+    pub fn ordinal_en(&self, seg_num: i64, seg_den: u64) -> Option<usize> {
+        self.validar().ok()?;
+        if seg_den == 0 {
+            return None;
+        }
+        let origen = i128::from(self.entradas[0].0);
+        // (pts-origen)*base_num/base_den <= seg_num/seg_den
+        let cubre = |pts: i64| {
+            (i128::from(pts) - origen) * i128::from(self.base_num) * i128::from(seg_den)
+                <= i128::from(seg_num) * i128::from(self.base_den)
+        };
+        Some(
+            self.entradas
+                .partition_point(|e| cubre(e.0))
+                .saturating_sub(1),
+        )
+    }
+}
+
+/// Índice racional de la pista de vídeo del material, para
+/// journalarlo junto al asset: la presentación VFR se reproduce
+/// desde estos ticks, no desde un fps supuesto.
+pub fn indice_presentacion(path: &Path) -> std::result::Result<IndicePresentacion, String> {
+    let (_file, fuente) = abrir(path)?;
+    let pista = fuente
+        .pistas
+        .iter()
+        .find(|p| p.es_video)
+        .ok_or("el material no lleva pista de imagen")?;
+    let mut entradas: Vec<(i64, u64, bool)> = pista
+        .muestras
+        .iter()
+        .map(|m| (m.pts_ticks, m.dur_ticks, m.sync))
+        .collect();
+    entradas.sort_by_key(|e| e.0);
+    let indice = IndicePresentacion {
+        version: 1,
+        contenedor: fuente.contenedor.to_string(),
+        base_num: pista.base.0,
+        base_den: pista.base.1,
+        entradas,
+    };
+    indice.validar()?;
+    Ok(indice)
 }
 
 /// Planos del primer cuadro como muestras u16 (8-bit expandido
@@ -1430,6 +1751,7 @@ pub fn primer_cuadro_planos(path: &Path) -> Result<Vec<Vec<u16>>> {
             planos = frame
                 .planes()
                 .iter()
+                .chain(frame.alpha())
                 .map(|p| {
                     let mut v = Vec::with_capacity((p.width() * p.height()) as usize);
                     for fila in 0..p.height() {
@@ -1449,7 +1771,8 @@ pub fn primer_cuadro_planos(path: &Path) -> Result<Vec<Vec<u16>>> {
 }
 
 /// Hash FNV-1a 64 por cuadro decodificado (geometría, profundidad
-/// y muestras de cada plano en orden): la sonda de conformidad con
+/// y muestras de cada plano en orden, alfa incluido si lo hay):
+/// la sonda de conformidad con
 /// la que se mide la tabla contra la referencia FFmpeg sin
 /// materializar cuadros. No es identidad de archivo ni de journal.
 pub fn hash_cuadros_decodificados(path: &Path) -> Result<Vec<u64>> {
@@ -1465,7 +1788,7 @@ pub fn hash_cuadros_decodificados(path: &Path) -> Result<Vec<u64>> {
                 mezcla(b);
             }
         }
-        for plano in frame.planes() {
+        for plano in frame.planes().iter().chain(frame.alpha()) {
             for v in [plano.width(), plano.height(), u32::from(plano.bit_depth())] {
                 for b in v.to_le_bytes() {
                     mezcla(b);
@@ -1606,6 +1929,10 @@ fn extraer_yuv420(frame: &VideoFrame, color: ColorAutoridad, buf: &mut Vec<u8>) 
 /// memoria O(cuadro + GOP en vuelo). Retroceder antes del cuadro
 /// actual reinicia desde la sync anterior (seek declarado, como
 /// `muestrear`); avanzar es el camino del render.
+/// Cuadro decodificado en vuelo: PTS 48 kHz, proyección YUV420
+/// opaca y plano alfa preservado si el material lo trae.
+type CuadroPendiente = (i64, Vec<u8>, Option<(u8, Vec<u16>)>);
+
 pub struct LectorCamara {
     file: std::fs::File,
     fuente: Fuente,
@@ -1622,8 +1949,8 @@ pub struct LectorCamara {
     dec: DecodificadorVideo,
     siguiente_paquete: usize,
     emitidos: usize,
-    pendientes: std::collections::VecDeque<(i64, Vec<u8>)>,
-    actual: Option<(i64, Vec<u8>)>,
+    pendientes: std::collections::VecDeque<CuadroPendiente>,
+    actual: Option<CuadroPendiente>,
     fin: bool,
 }
 
@@ -1643,7 +1970,12 @@ impl LectorCamara {
             .pistas
             .iter()
             .position(|p| pista_video_medida(p))
-            .ok_or("sin pista de vídeo en la tabla medida")?;
+            .ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> {
+                match fuente.pistas.iter().find(|p| p.es_video) {
+                    Some(p) => abstencion_pista(p, true).into(),
+                    None => "el material no lleva pista de imagen".into(),
+                }
+            })?;
         let p = &fuente.pistas[pista];
         let (ancho, alto) = (
             p.params.width.unwrap_or(0) as usize,
@@ -1704,7 +2036,8 @@ impl LectorCamara {
                         .unwrap_or_else(|| self.pts_ordenados.last().copied().unwrap_or(0));
                     let mut buf = Vec::new();
                     extraer_yuv420(frame, self.color, &mut buf);
-                    self.pendientes.push_back((pts, buf));
+                    let alfa = alfa_de_cuadro(frame).map(|(_, _, bits, v)| (bits, v));
+                    self.pendientes.push_back((pts, buf, alfa));
                     self.emitidos += 1;
                 }
                 self.fin = true;
@@ -1723,7 +2056,8 @@ impl LectorCamara {
                     .unwrap_or(pts_paquete);
                 let mut buf = Vec::new();
                 extraer_yuv420(frame, self.color, &mut buf);
-                self.pendientes.push_back((pts, buf));
+                let alfa = alfa_de_cuadro(frame).map(|(_, _, bits, v)| (bits, v));
+                self.pendientes.push_back((pts, buf, alfa));
                 self.emitidos += 1;
             }
         }
@@ -1734,7 +2068,7 @@ impl LectorCamara {
     /// precede al primero, el primero; tras el último, el último).
     pub fn cuadro_en(&mut self, muestra: u64, buf: &mut Vec<u8>) -> Result<()> {
         let objetivo = muestra as i64;
-        if let Some((pts, _)) = &self.actual
+        if let Some((pts, _, _)) = &self.actual
             && objetivo < *pts
         {
             // Retroceso: seek a la sync anterior al objetivo.
@@ -1754,17 +2088,32 @@ impl LectorCamara {
         loop {
             self.avanzar()?;
             match self.pendientes.front() {
-                Some((pts, _)) if *pts <= objetivo || self.actual.is_none() => {
+                Some((pts, _, _)) if *pts <= objetivo || self.actual.is_none() => {
                     self.actual = self.pendientes.pop_front();
                 }
                 _ => break,
             }
         }
-        let (_, cuadro) = self
+        let (_, cuadro, _) = self
             .actual
             .as_ref()
             .ok_or("sin cuadros decodificables en el material de cámara")?;
         buf.clone_from(cuadro);
+        Ok(())
+    }
+
+    /// Como `cuadro_en`, entregando además el plano alfa
+    /// preservado (profundidad y muestras crudas) o `None` si el
+    /// material es opaco de origen. La composición con alfa usa
+    /// esta ruta; `cuadro_en` es la proyección opaca declarada.
+    pub fn cuadro_con_alfa_en(
+        &mut self,
+        muestra: u64,
+        buf: &mut Vec<u8>,
+        alfa: &mut Option<(u8, Vec<u16>)>,
+    ) -> Result<()> {
+        self.cuadro_en(muestra, buf)?;
+        *alfa = self.actual.as_ref().and_then(|(_, _, a)| a.clone());
         Ok(())
     }
 }
@@ -1893,7 +2242,12 @@ fn muestrear<T: Clone>(
         .pistas
         .iter()
         .find(|p| pista_video_medida(p))
-        .ok_or("sin pista de vídeo en la tabla medida")?;
+        .ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> {
+            match fuente.pistas.iter().find(|p| p.es_video) {
+                Some(p) => abstencion_pista(p, true).into(),
+                None => "el material no lleva pista de imagen".into(),
+            }
+        })?;
     // Índice de presentación objetivo por instante.
     let mut pts_ordenados: Vec<i64> = pista.muestras.iter().map(|m| m.pts).collect();
     pts_ordenados.sort_unstable();
@@ -1996,6 +2350,58 @@ pub fn video_rgb(path: &Path, ancho: usize, alto: usize, fps: u64) -> Result<Vec
                     ),
                 );
                 out.extend_from_slice(&[r, g, b]);
+            }
+        }
+        out
+    })?;
+    Ok(cuadros.concat())
+}
+
+/// Como `video_rgb` pero RGBA8 con alfa recto preservado
+/// (ProRes 4444: el alfa decodificado escalado a 8 bits; material
+/// opaco: 255). Es la ruta de composición; `video_rgb` y el
+/// canónico YUV420 son proyecciones opacas declaradas.
+pub fn video_rgba(path: &Path, ancho: usize, alto: usize, fps: u64) -> Result<Vec<u8>> {
+    let info =
+        inspeccionar(path).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+    let (_f, fuente) =
+        abrir(path).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+    let color = fuente
+        .pistas
+        .iter()
+        .find(|p| p.es_video)
+        .and_then(|p| p.color)
+        .unwrap_or_else(|| ColorAutoridad::inferida(info.alto.unwrap_or(0)));
+    let cuadros = muestrear(path, &instantes(info.duracion_muestras, fps), |frame| {
+        let planes = frame.planes();
+        let (y, u, v) = (&planes[0], &planes[1], &planes[2]);
+        let alfa = frame.alpha();
+        let mut out = Vec::with_capacity(ancho * alto * 4);
+        for row in 0..alto {
+            let sy = row * frame.height() as usize / alto;
+            for col in 0..ancho {
+                let sx = col * frame.width() as usize / ancho;
+                let (r, g, b) = color.a_rgb(
+                    muestra8(y, sx, sy),
+                    muestra8(
+                        u,
+                        sx * u.width() as usize / frame.width() as usize,
+                        sy * u.height() as usize / frame.height() as usize,
+                    ),
+                    muestra8(
+                        v,
+                        sx * v.width() as usize / frame.width() as usize,
+                        sy * v.height() as usize / frame.height() as usize,
+                    ),
+                );
+                let a = alfa.map_or(255, |plano| {
+                    muestra8(
+                        plano,
+                        sx * plano.width() as usize / frame.width() as usize,
+                        sy * plano.height() as usize / frame.height() as usize,
+                    )
+                });
+                out.extend_from_slice(&[r, g, b, a]);
             }
         }
         out
@@ -2177,10 +2583,30 @@ fn audio_paquetes(file: &std::fs::File, fuente: &Fuente, pista: &Pista) -> Resul
 /// (archivo entero); la de paquetes lee por rangos.
 pub fn audio48(path: &Path) -> Result<Vec<Vec<f32>>> {
     if let Ok((file, fuente)) = abrir(path) {
+        if let Some(pista) = fuente
+            .pistas
+            .iter()
+            .find(|p| !p.es_video && frontera_audio(p).is_some())
+        {
+            let nombre = frontera_audio(pista).unwrap();
+            return Err(format!(
+                "abstención de frontera: {nombre} fuera de la tabla medida; {}",
+                razon_frontera(nombre).unwrap()
+            )
+            .into());
+        }
         let pista = fuente
             .pistas
             .iter()
             .find(|p| !p.es_video && audio_medida(p.params.codec));
+        if pista.is_none()
+            && let Some(fuera) = fuente
+                .pistas
+                .iter()
+                .find(|p| !p.es_video && (p.params.codec.is_audio() || p.motivo.is_some()))
+        {
+            return Err(abstencion_pista(fuera, false).into());
+        }
         if let Some(pista) = pista {
             let por_paquetes = matches!(fuente.contenedor, "avi" | "mpegts" | "mpegps" | "mxf")
                 || pista.params.codec == CodecId::Flac
@@ -2460,4 +2886,122 @@ mod tests {
         assert_eq!(info.codec_audio.as_deref(), Some("Opus"));
         assert_eq!(info.duracion_muestras, 96_000);
     }
+    #[test]
+    fn frontera_nombrada_con_razon() {
+        assert_eq!(
+            nombre_fuera_tabla(Some(*b"dvh5"), None).as_deref(),
+            Some("DVCPRO HD (SMPTE 370M)")
+        );
+        assert_eq!(
+            nombre_fuera_tabla(Some(*b"WMV3"), None).as_deref(),
+            Some("VC-1 (SMPTE 421M)")
+        );
+        assert_eq!(
+            nombre_fuera_tabla(None, Some("A_DTS")).as_deref(),
+            Some("DTS (DCA)")
+        );
+        assert_eq!(
+            nombre_fuera_tabla(Some(*b"mlpa"), None).as_deref(),
+            Some("Dolby TrueHD (MLP)")
+        );
+        for nombre in [
+            "VC-1 (SMPTE 421M)",
+            "DVCPRO HD (SMPTE 370M)",
+            "DTS (DCA)",
+            "Dolby TrueHD (MLP)",
+            "HE-AAC (SBR/PS)",
+        ] {
+            assert!(razon_frontera(nombre).is_some(), "{nombre}");
+        }
+        assert!(razon_frontera("AAC").is_none());
+    }
+
+    #[test]
+    fn he_aac_por_aot_explicito() {
+        // ASC: AOT(5) + índice de frecuencia(4) + canales(4).
+        let asc = |aot: u8| vec![aot << 3 | 0b0100 >> 1, 0b0_0010_000];
+        assert!(!es_he_aac(&asc(2))); // AAC-LC medido
+        assert!(es_he_aac(&asc(5))); // SBR
+        assert!(es_he_aac(&asc(29))); // PS
+        assert!(!es_he_aac(&[]));
+        assert!(!es_he_aac(&[0x12]));
+    }
+
+    #[test]
+    fn pts_negativo_suelo_exacto() {
+        // -1 tick a 1/90000 s = -0.533 muestras: suelo -1, no 0.
+        assert_eq!(a_muestras(-1, 1, 90_000), -1);
+        assert_eq!(a_muestras(-90_000, 1, 90_000), -48_000);
+        assert_eq!(a_muestras(1, 1, 90_000), 0);
+    }
+
+    #[test]
+    fn indice_vfr_racional_journalable() {
+        let indice = IndicePresentacion {
+            version: 1,
+            contenedor: "mov".into(),
+            base_num: 1,
+            base_den: 600,
+            entradas: vec![
+                (0, 20, true),
+                (20, 20, false),
+                (40, 60, false),
+                (100, 20, false),
+                (120, 20, true),
+            ],
+        };
+        assert!(indice.es_vfr());
+        // 100/600 s = 1/6 s = 8000 muestras exactas.
+        assert_eq!(indice.muestra48k(3), Some(8000));
+        // Instante 1/12 s cae en el cuadro de PTS 40/600.
+        assert_eq!(indice.ordinal_en(1, 12), Some(2));
+        assert_eq!(indice.ordinal_en(0, 1), Some(0));
+        // Ida y vuelta por JSON de journal sin perder ticks.
+        let json = serde_json::to_string(&indice).unwrap();
+        let vuelta: IndicePresentacion = serde_json::from_str(&json).unwrap();
+        assert_eq!(vuelta, indice);
+        // PTS duplicados: abstención, no reordenación silenciosa.
+        let mut malo = indice.clone();
+        malo.entradas[1].0 = 0;
+        assert!(malo.validar().is_err());
+    }
+
+    #[test]
+    fn alfa_de_cuadro_preservado() {
+        let plano = |v: Vec<u16>| {
+            Plane::packed(4, 2, 12, Samples::U16(v)).unwrap()
+        };
+        let alfa: Vec<u16> = vec![0, 0, 4095, 4095, 0, 2048, 4095, 4095];
+        let frame = VideoFrame::new(
+            4,
+            2,
+            ColorFamily::YCbCr,
+            Subsampling::S444,
+            vec![
+                plano(vec![2048; 8]),
+                plano(vec![2048; 8]),
+                plano(vec![2048; 8]),
+            ],
+            Some(plano(alfa.clone())),
+        )
+        .unwrap();
+        let (w, h, bits, valores) = alfa_de_cuadro(&frame).expect("alfa");
+        assert_eq!((w, h, bits), (4, 2, 12));
+        assert_eq!(valores, alfa);
+        let opaco = VideoFrame::new(
+            4,
+            2,
+            ColorFamily::YCbCr,
+            Subsampling::S444,
+            vec![
+                plano(vec![2048; 8]),
+                plano(vec![2048; 8]),
+                plano(vec![2048; 8]),
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(alfa_de_cuadro(&opaco).is_none());
+    }
+
 }

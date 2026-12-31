@@ -35,6 +35,7 @@ mod mastering;
 mod wheels;
 mod organization;
 mod escena3d;
+mod controles;
 const IRIS:Color32=Color32::from_rgb(166,160,244);
 use studio::timeline_tracking::guided::{self,Seed};
 use studio::typography::kinetic as kt;
@@ -72,7 +73,7 @@ pub struct Workspace {
  scene_draft:grade_controls::SceneDraft,
  audio_edit:Option<(String,i64,i64,i64)>,
  #[cfg(feature="native-audio")] live_meter:Option<std::sync::Arc<studio::audio_meter::Meter>>,
- panel:inspector::Panel,escena3d:escena3d::Panel,
+ panel:inspector::Panel,escena3d:escena3d::Panel,controles:controles::Panel,
  graphic_gesture:Option<GraphicGesture>,graphic_tool:GraphicTool,pick_scene:Option<std::sync::Arc<studio::graphic_pick::PickScene>>,
  style_template:Option<kt::Style>,new_title:String,new_title_frames:i64,title_timing:Option<(String,i64,i64)>,kinetic_edit:Option<(String,kt::Style,Vec<kt::AxisInfo>)>,title_edit:Option<(String,String,String)>,roto_first:u64,roto_end:u64,roto_seed:Option<(Seed,egui::TextureHandle)>,roto_points:Vec<[u32;2]>,roto_draft:Option<studio::timeline_tracking::roto::Draft>,roto_preview:Option<egui::TextureHandle>,roto_at:usize,roto_alpha:bool,roto_soft:bool,roto_reviewed:bool,
  indexed:Option<String>,ot_path:String,angle_len:i64,organization:organization::Panel,index:index::Index,cuts:cuts::Cuts,
@@ -90,7 +91,7 @@ pub struct Workspace {
 impl Workspace {
  pub fn new(source:String,cache:PathBuf)->Self{
   let p=PathBuf::from(&source);
-  Self{conexiones:None,room:room::Room{suite:suite::Suite::load(&cache),..Default::default()},edit_review:None,wide_layout:false,ui_samples:Default::default(),scopes:Default::default(),scope_epoch:0,hdr_scopes:Default::default(),inspector_tab:crate::desktop_contextual::Section::Edit,aux_selection:None,#[cfg(feature="native-audio")] scrub:None,#[cfg(feature="native-audio")] native_av:None,layers:Default::default(),grade_draft:Default::default(),scene_draft:Default::default(),audio_edit:None,#[cfg(feature="native-audio")] live_meter:None,panel:Default::default(),escena3d:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,indexed:None,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,organization:Default::default(),index:Default::default(),cuts:Default::default(),seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),solo_video:None,strength:100,max_jump:15,media_path_input:String::new(),source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
+  Self{conexiones:None,room:room::Room{suite:suite::Suite::load(&cache),..Default::default()},edit_review:None,wide_layout:false,ui_samples:Default::default(),scopes:Default::default(),scope_epoch:0,hdr_scopes:Default::default(),inspector_tab:crate::desktop_contextual::Section::Edit,aux_selection:None,#[cfg(feature="native-audio")] scrub:None,#[cfg(feature="native-audio")] native_av:None,layers:Default::default(),grade_draft:Default::default(),scene_draft:Default::default(),audio_edit:None,#[cfg(feature="native-audio")] live_meter:None,panel:Default::default(),escena3d:Default::default(),controles:Default::default(),graphic_gesture:None,graphic_tool:GraphicTool::Move,pick_scene:None,style_template:None,new_title:"Nuevo título".into(),new_title_frames:90,title_timing:None,kinetic_edit:None,title_edit:None,roto_first:0,roto_end:1,roto_seed:None,roto_points:vec![],roto_draft:None,roto_preview:None,roto_at:0,roto_alpha:false,roto_soft:false,roto_reviewed:false,indexed:None,ot_path:p.with_extension("otio").to_string_lossy().into_owned(),angle_len:30,organization:Default::default(),index:Default::default(),cuts:Default::default(),seed:None,proposal:None,region_size:25,pair:None,trim_edges:false,tools:Default::default(),solo_video:None,strength:100,max_jump:15,media_path_input:String::new(),source,v2:p.with_extension("v2.json").to_string_lossy().into_owned(),journal:p.with_extension("journal").to_string_lossy().into_owned(),
   deliver_pq:false,pq:Default::default(),output:p.with_extension("sequence.mp4").to_string_lossy().into_owned(),stem:None,audio_output:p.with_extension("sequence.wav").to_string_lossy().into_owned(),audition_output:p.with_extension("ab.wav").to_string_lossy().into_owned(),mix_path:p.with_extension("mezcla.edit").to_string_lossy().into_owned(),audio_start:0,audio_end:1,mix:Default::default(),mix_report:None,mastering:Default::default(),advice:None,voice_intent:false,cache,opened:None,view:None,selection:None,motion:Default::default(),frame:0,zoom:2.,snap:true,destination:String::new(),start:0,end:0,new_track:"V2".into(),delta:1,
   mode:preview::Mode::Fast,full_resolution:false,monitor:preview::Session::new(),native_graphic:None,hdr_status:String::new(),texture:None,texture_rgb:vec![],texture_dims:[0,0],upload_scratch:vec![],waiting:false,shown:None,work:None,runner:Runner::default(),status:"Arrastra archivos o usa Importar para empezar.".into(),drag:None,indice:Default::default(),saltados:0}
  }
@@ -603,11 +604,15 @@ impl Workspace {
   }
   let busy=busy||self.work.is_some()||self.room.inbox.is_some();
   self.mostrar_conexiones(ctx,busy);
+  if let Some(solicitud)=self.controles.mostrar(ctx,self.opened.as_ref(),self.view.as_ref().map(|v|v.status.revision),self.frame){
+   if let Some(dir)=self.opened.clone(){self.task(ctx,move|r|{commands::preview(&dir,&solicitud)?;r.check()?;commands::commit(&dir,solicitud)?;Ok(Done::Edited(commands::view(&dir)?))});}
+  }
   egui::TopBottomPanel::top("v2-header").show(ctx,|ui|ui.horizontal_wrapped(|ui|{
    ui.set_row_height(34.);
    if ui.add_enabled(!busy && self.view.is_some(),egui::Button::new("Conexiones")).clicked(){
     if let Err(error)=self.abrir_conexiones(){self.status=error.to_string();}
    }
+   if ui.add_enabled(!busy,egui::Button::new("Controles")).on_hover_text("Montaje · Sonido · Relieve y 3D · Efectos · Buscar").clicked(){self.controles.abierto=!self.controles.abierto;}
    ui.add_enabled_ui(!busy&&self.drag.is_none()&&self.graphic_gesture.is_none(),|ui|self.menu(ui,ctx));
    #[cfg(feature="native-audio")] if self.native_av.is_some()||studio::native_av::available(){
     if let Some(av)=&self.native_av{

@@ -47,7 +47,7 @@ pub const CLASES_CLIP: [&str; 6] = [
 /// Clases atadas a un item gráfico (título/composición), sin fuente de
 /// medio: el item es la identidad y su duración acota los keyframes.
 pub const CLASES_GRAFICO: [&str; 1] = ["title_keyframes"];
-pub const CLASES_SECUENCIA: [&str; 24] = [
+pub const CLASES_SECUENCIA: [&str; 25] = [
     "audio_cleanup",
     "transition",
     "style_reference",
@@ -95,6 +95,9 @@ pub const CLASES_SECUENCIA: [&str; 24] = [
     // Paquete 2-3 (ver `grafo_web3d`): grafo creativo persistido con
     // enlaces tipados a parámetros reales; multi-instancia.
     "grafo_creativo",
+    // Gaussian Splatting desde foto (ver `superficie_splats`):
+    // multi-instancia; render de splats horneado al ángulo aprobado.
+    "splats",
 ];
 
 /// Ámbito de una clase del journal, derivado de las enumeraciones
@@ -1200,7 +1203,7 @@ fn validar_payload(r: &Registro, frames: Option<u64>) -> Result<()> {
             let p: PistaSubtitulos = serde_json::from_value(r.payload.clone())?;
             validar_pista(&p)?;
         }
-        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "forma_rapida" => {
+        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "forma_rapida" | "splats" => {
             crate::panel::validar_payload(&r.clase, &r.payload)?;
         }
         "motor" => {
@@ -1765,8 +1768,8 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
             };
             motivos_pista(&p)
         }
-        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" => crate::panel::motivos_de(clase, payload),
-        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "morphing" | "forma_rapida" => crate::panel::motivos_de(clase, payload),
+        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "splats" => crate::panel::motivos_de(clase, payload),
+        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "morphing" | "forma_rapida" | "splats" => crate::panel::motivos_de(clase, payload),
         "grafo_creativo" => serde_json::from_value::<crate::grafo_web3d::PiezaGrafo>(payload.clone())
             .map_or(vec![], |p| crate::grafo_web3d::motivos_de(&p)),
         "motor" => crate::panel_motor::motivos_de(payload),
@@ -2609,7 +2612,7 @@ fn opciones_nativas_interna(
     for r in registros.iter().filter(|r| r.enabled) {
         match r.clase.as_str() {
             "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "raw_frontera" | "composicion_html" | "video_3d" => {}
-            "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "forma_rapida" => {}
+            "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "forma_rapida" | "splats" => {}
             "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "forma_rapida" => {}
             "color_profesional" => {
                 let g: douno_linear_render::residencia::Grafo =

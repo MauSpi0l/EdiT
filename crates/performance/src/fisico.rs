@@ -764,6 +764,11 @@ pub struct TareaTransversal {
     pub deadline_ns: Option<u64>,
     pub coste_estimado_ns: u64,
     pub memoria_mib: u64,
+    /// Generación de la petición (preview/scrub): cancelar una
+    /// generación retira sus tareas en cola sin tocar las demás.
+    pub generacion: u64,
+    /// VRAM que la tarea retiene mientras espera/ejecuta; 0 en CPU.
+    pub vram_mib: u64,
 }
 
 /// Una sola cola/presupuesto para color/VFX/audio/render.
@@ -778,11 +783,14 @@ pub struct TareaTransversal {
 #[derive(Clone, Debug)]
 pub struct ColaTransversal {
     memoria_max_mib: u64,
+    vram_max_mib: u64,
     aging_ns: u64,
     /// Almacén y backpressure de capacidad compartidos con
     /// `adaptativo` (única cola acotada del crate).
     cola: ColaAcotada<TareaTransversal>,
     rechazadas_memoria: u64,
+    rechazadas_vram: u64,
+    pub canceladas: u64,
     pub rechazadas: u64,
     pub rechazadas_por_dominio: [u64; 4],
     pub admitidas: u64,
@@ -800,11 +808,26 @@ fn indice_dominio(d: Dominio) -> usize {
 
 impl ColaTransversal {
     pub fn nueva(capacidad: usize, memoria_max_mib: u64, aging_ns: u64) -> Self {
+        Self::con_presupuestos(capacidad, memoria_max_mib, u64::MAX, aging_ns)
+    }
+
+    /// Con presupuesto VRAM explícito además del RAM: una tarea
+    /// GPU que no cabe en VRAM se rechaza contada, no se encola
+    /// esperando un OOM.
+    pub fn con_presupuestos(
+        capacidad: usize,
+        memoria_max_mib: u64,
+        vram_max_mib: u64,
+        aging_ns: u64,
+    ) -> Self {
         Self {
             memoria_max_mib,
+            vram_max_mib,
             aging_ns: aging_ns.max(1),
             cola: ColaAcotada::nueva(capacidad),
             rechazadas_memoria: 0,
+            rechazadas_vram: 0,
+            canceladas: 0,
             rechazadas: 0,
             rechazadas_por_dominio: [0; 4],
             admitidas: 0,
@@ -828,12 +851,57 @@ impl ColaTransversal {
         self.cola.iter().map(|t| t.memoria_mib).sum()
     }
 
+    pub fn vram_en_cola_mib(&self) -> u64 {
+        self.cola.iter().map(|t| t.vram_mib).sum()
+    }
+
+    pub fn presupuestos(&self) -> (u64, u64) {
+        (self.memoria_max_mib, self.vram_max_mib)
+    }
+
+    /// Cancelación generacional: retira de la cola las tareas de
+    /// `generacion` (p. ej. el scrub que ya no se va a mostrar) y
+    /// devuelve cuántas cayeron. Lo ya extraído no se toca: el
+    /// llamador comprueba su generación al publicar.
+    pub fn cancelar_generacion(&mut self, generacion: u64) -> usize {
+        self.cancelar_si(|t| t.generacion == generacion)
+    }
+
+    /// Retira todo lo anterior a `generacion` (latest-wins).
+    pub fn cancelar_anteriores_a(&mut self, generacion: u64) -> usize {
+        self.cancelar_si(|t| t.generacion < generacion)
+    }
+
+    fn cancelar_si(&mut self, predicado: impl Fn(&TareaTransversal) -> bool) -> usize {
+        let mut retiradas = 0usize;
+        let mut i = 0usize;
+        while i < self.cola.len() {
+            if self.cola.iter().nth(i).is_some_and(&predicado) {
+                self.cola.remover(i);
+                retiradas += 1;
+            } else {
+                i += 1;
+            }
+        }
+        self.canceladas += retiradas as u64;
+        retiradas
+    }
+
     pub fn empujar(&mut self, t: TareaTransversal) -> Result<(), TareaTransversal> {
+        let sin_vram = self.vram_en_cola_mib().saturating_add(t.vram_mib) > self.vram_max_mib;
+        if sin_vram {
+            self.rechazadas_vram += 1;
+            self.rechazadas =
+                self.cola.rechazados + self.rechazadas_memoria + self.rechazadas_vram;
+            self.rechazadas_por_dominio[indice_dominio(t.dominio)] += 1;
+            return Err(t);
+        }
         let sin_memoria =
             self.memoria_en_cola_mib().saturating_add(t.memoria_mib) > self.memoria_max_mib;
         if sin_memoria {
             self.rechazadas_memoria += 1;
-            self.rechazadas = self.cola.rechazados + self.rechazadas_memoria;
+            self.rechazadas =
+                self.cola.rechazados + self.rechazadas_memoria + self.rechazadas_vram;
             self.rechazadas_por_dominio[indice_dominio(t.dominio)] += 1;
             return Err(t);
         }
@@ -844,7 +912,8 @@ impl ColaTransversal {
             }
             Err(t) => {
                 // Rechazo de capacidad contado por ColaAcotada.
-                self.rechazadas = self.cola.rechazados + self.rechazadas_memoria;
+                self.rechazadas =
+                    self.cola.rechazados + self.rechazadas_memoria + self.rechazadas_vram;
                 self.rechazadas_por_dominio[indice_dominio(t.dominio)] += 1;
                 Err(t)
             }
@@ -1372,6 +1441,8 @@ mod tests {
             deadline_ns: None,
             coste_estimado_ns: 1_000_000,
             memoria_mib: 16,
+            generacion: 0,
+            vram_mib: 0,
         }
     }
 

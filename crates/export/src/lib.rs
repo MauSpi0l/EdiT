@@ -13,7 +13,8 @@ pub use entrega_preset::{
     exportar_preset_nativo_con_revision,
 };
 pub use render_plan::{
-    Calidad, IdentidadDocumento, IdentidadMezcla, ParityReceipt, RenderPlan, recibo_paridad,
+    Calidad, IdentidadDocumento, IdentidadMezcla, ParityReceipt, RenderPlan,
+    grafo_desde_opciones, recibo_paridad,
 };
 pub use entrega_unificada::{
     EstadoFila, FORMATOS_NO_APLICABLES, FilaPlan, FormatoEntrega, InformeEntregaUnificada,

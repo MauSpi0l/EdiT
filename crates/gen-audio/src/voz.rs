@@ -606,12 +606,16 @@ impl ModeloEditVoice {
             .manifiesto
             .as_ref()
             .ok_or(AbstencionVoz::SinModeloAutorizado)?;
-        if !manifiesto.datos_autorizados
-            || manifiesto.licencia.trim().is_empty()
-            || manifiesto
-                .huella_corpus
-                .as_deref()
-                .is_none_or(|h| h.trim().is_empty())
+        // La huella del corpus debe ser la huella real del
+        // manifiesto autorizado (FNV-1a de 16 hex de
+        // `corpus::ManifiestoCorpus::huella`): una cadena cualquiera
+        // no acredita procedencia y abstiene como licencia no
+        // verificada, sin inventar entrenamiento (paquete D).
+        let huella_valida = manifiesto
+            .huella_corpus
+            .as_deref()
+            .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !manifiesto.datos_autorizados || manifiesto.licencia.trim().is_empty() || !huella_valida
         {
             return Err(AbstencionVoz::LicenciaNoVerificada(
                 manifiesto.nombre.clone(),
@@ -720,6 +724,36 @@ mod tests {
             sin_licencia.cargar(16_000),
             Err(AbstencionVoz::LicenciaNoVerificada(_))
         ));
+        // Huella de corpus inventada (no es la huella FNV-1a hex): no acredita
+        // procedencia aunque el resto del manifiesto declare bien.
+        let mut huella_falsa = ModeloEditVoice::diferido(Some(ManifiestoVoz {
+            nombre: "prueba".into(),
+            idioma: "es-MX".into(),
+            datos_autorizados: true,
+            licencia: "autorizada".into(),
+            arquitectura: ArquitecturaEditVoice::default(),
+            huella_corpus: Some("corpus-de-verdad".into()),
+        }));
+        assert!(matches!(
+            huella_falsa.cargar(16_000),
+            Err(AbstencionVoz::LicenciaNoVerificada(_))
+        ));
+        // Con huella bien formada pero sin pesos entrenados con
+        // datos autorizados instalados: abstención nombrada, la
+        // vista previa por formantes sigue siendo la ruta real.
+        let mut sin_pesos = ModeloEditVoice::diferido(Some(ManifiestoVoz {
+            nombre: "prueba".into(),
+            idioma: "es-MX".into(),
+            datos_autorizados: true,
+            licencia: "autorizada".into(),
+            arquitectura: ArquitecturaEditVoice::default(),
+            huella_corpus: Some("a".repeat(16)),
+        }));
+        assert_eq!(
+            sin_pesos.cargar(16_000),
+            Err(AbstencionVoz::SinModeloAutorizado)
+        );
+        assert!(!sin_pesos.esta_cargado());
     }
 
     #[test]

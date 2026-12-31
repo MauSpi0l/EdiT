@@ -69,6 +69,16 @@ pub enum Edit {
     SetSceneProgram { program:Option<serde_json::Value> },
     /// Grafo nodal de color (serial/paralelo/capa) de la secuencia.
     SetNodalColor { grafo:Option<serde_json::Value> },
+    /// Pipeline de color (trim HDR→SDR, reducción temporal+bilateral,
+    /// ACES/OCIO ΔE2000, precisión FP16/FP32) de la secuencia.
+    SetColorPipeline { pipeline:Option<serde_json::Value> },
+    /// Candidatos medidos del montaje semántico declarados en el
+    /// documento (sin timeline paralelo: la secuencia manda).
+    SetCandidatosMontaje { candidatos:serde_json::Value },
+    /// Evento del historial de ramas de montaje
+    /// (`RamaMontaje`/`HistorialTimeline`): entra por el journal,
+    /// undo/redo exacto del documento lo revierte/restaura.
+    EventoRamaMontaje { evento:serde_json::Value },
     SetTimelineColor { adjustment:super::timeline_color::Adjustment },
     RemoveTimelineColor { id:String },
     MoveTimelineColor { id:String, position:usize },
@@ -239,7 +249,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     if !switching{ranges::validate_locks(document,&d)?;}
     super::organization::validate_active(&d)?;
     super::primitivas::validate_all(&d)?;
-    super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::nodal(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
+    super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::nodal(&d)?;super::timeline_color::pipeline(&d)?;validar_montaje(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
     for fx in d.effects.values().filter(|e|e.domain=="title_style_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;let Edit::SetTitleStyle{id,style}=op else{return Err(err("Invalid title style"))};title_style_binding(&d,&id,&style)?;}
     for fx in d.effects.values().filter(|e|e.domain=="graphic_matte_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;graphic_matte_binding(&d,&op)?;}
     for fx in d.effects.values().filter(|e|e.domain=="projective_placement_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;projective_binding(&d,&op)?;}
@@ -262,6 +272,55 @@ pub(crate) fn projective_binding(d:&migration::Document,op:&Edit)->Result<()>{
  let Edit::SetProjectivePlacement{id,source_sha256,source_start,reference_id,reference_sha256,reference_start,track_id,evidence_sha256,quad}=op else{return Err(err("Expected projective placement"))};
  let(t,i)=locate(d,id)?;let(rt,ri)=locate(d,reference_id)?;let item=&d.sequence.tracks[t].items[i];let reference=&d.sequence.tracks[rt].items[ri];
  if t<=rt||id==reference_id||!matches!(&item.source,Source::Media(s) if s==source_sha256)||!matches!(&reference.source,Source::Media(s) if s==reference_sha256)||item.source_range.start.ticks!=*source_start||reference.source_range.start.ticks!=*reference_start||item.timeline.start.ticks!=reference.timeline.start.ticks||item.timeline.end_exclusive.ticks!=reference.timeline.end_exclusive.ticks||!reference.effects.is_empty()||item.effects.iter().any(|x|x!=&format!("projective:{id}"))||*track_id==0||evidence_sha256.len()!=64||!evidence_sha256.bytes().all(|x|x.is_ascii_digit()||(b'a'..=b'f').contains(&x))||!quad.valid()||quad.frames.len()as i64!=item.timeline.end_exclusive.ticks-item.timeline.start.ticks{return Err(err("Invalid paired projective clip binding or geometry"))}Ok(())
+}
+const CANDIDATOS_KEY:&str="_edit_candidatos_montaje_v1";
+const RAMAS_KEY:&str="_edit_ramas_montaje_v1";
+/// Candidatos medidos declarados en el documento.
+pub fn candidatos_montaje(d:&migration::Document)->Result<std::collections::BTreeMap<u64,douno_estabilidad::timeline_semantico::Candidato>>{
+    match d.settings.get(CANDIDATOS_KEY){
+        Some(v)=>douno_estabilidad::timeline_semantico::candidatos_desde_json(v).map_err(|e|err(e.0)),
+        None=>Ok(Default::default()),
+    }
+}
+/// Historial de ramas de montaje del documento (vacío si no hay).
+pub fn historial_ramas(d:&migration::Document)->Result<douno_estabilidad::timeline_semantico::HistorialTimeline>{
+    match d.settings.get(RAMAS_KEY){
+        Some(v)=>douno_estabilidad::timeline_semantico::HistorialTimeline::desde_json(v).map_err(|e|err(e.0)),
+        None=>Ok(douno_estabilidad::timeline_semantico::HistorialTimeline::nuevo()),
+    }
+}
+/// Vínculo con el documento: cada candidato y cada clip de rama
+/// declara una pista existente de la secuencia y cada rama valida
+/// contra los candidatos declarados. La secuencia sigue siendo la
+/// única timeline; seleccionar una rama no la muta en silencio.
+fn validar_montaje(d:&migration::Document)->Result<()>{
+    let candidatos=candidatos_montaje(d)?;
+    let pistas=d.sequence.tracks.len();
+    for c in candidatos.values(){
+        if c.pista as usize>=pistas{return Err(err(format!("Candidato {} declara pista {} inexistente en la secuencia",c.id,c.pista)))}
+    }
+    let historial=historial_ramas(d)?;
+    for rama in historial.estado().ramas.values(){
+        rama.validar(&candidatos).map_err(|e|err(e.0))?;
+        for clip in &rama.clips{
+            if clip.pista as usize>=pistas{return Err(err(format!("Rama {} declara pista {} inexistente en la secuencia",rama.id,clip.pista)))}
+        }
+    }
+    Ok(())
+}
+fn set_candidatos_montaje(d:&mut migration::Document,v:&serde_json::Value)->Result<()>{
+    let candidatos=douno_estabilidad::timeline_semantico::candidatos_desde_json(v).map_err(|e|err(e.0))?;
+    let s=d.settings.as_object_mut().ok_or("Invalid settings")?;
+    if candidatos.is_empty(){s.remove(CANDIDATOS_KEY);}else{s.insert(CANDIDATOS_KEY.into(),douno_estabilidad::timeline_semantico::candidatos_a_json(&candidatos));}
+    validar_montaje(d)
+}
+fn aplicar_evento_rama(d:&mut migration::Document,v:&serde_json::Value)->Result<()>{
+    let evento=douno_estabilidad::timeline_semantico::EventoTimeline::desde_json(v).map_err(|e|err(e.0))?;
+    let mut historial=historial_ramas(d)?;
+    historial.anexar(evento).map_err(|e|err(e.0))?;
+    let s=d.settings.as_object_mut().ok_or("Invalid settings")?;
+    s.insert(RAMAS_KEY.into(),historial.a_json());
+    validar_montaje(d)
 }
 fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
     match op {
@@ -321,6 +380,9 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::SetFilmFinish{finish}=>super::timeline_color::set_film(d,finish)?,
             Edit::SetSceneProgram{program}=>super::timeline_color::set_scene(d,program.as_ref())?,
             Edit::SetNodalColor{grafo}=>super::timeline_color::set_nodal(d,grafo.as_ref())?,
+            Edit::SetColorPipeline{pipeline}=>super::timeline_color::set_pipeline(d,pipeline.as_ref())?,
+            Edit::SetCandidatosMontaje{candidatos}=>set_candidatos_montaje(d,candidatos)?,
+            Edit::EventoRamaMontaje{evento}=>aplicar_evento_rama(d,evento)?,
             Edit::SetTimelineColor{adjustment}=>super::timeline_color::set(d,adjustment)?,
             Edit::RemoveTimelineColor{id}=>super::timeline_color::remove(d,id)?,
             Edit::MoveTimelineColor{id,position}=>super::timeline_color::reorder(d,id,*position)?,
@@ -1284,4 +1346,77 @@ mod nodal_color_tests {
         .is_err());
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[cfg(test)]
+mod pipeline_ramas_tests{
+ use super::*;
+ fn journal_temporal(nombre:&str)->(PathBuf,PathBuf){
+  let dir=std::env::temp_dir().join(format!("edit-{nombre}-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+  fs::create_dir_all(&dir).unwrap();let journal=dir.join("proyecto.journal");create(&journal,"test").unwrap();(dir,journal)
+ }
+ fn req(revision:u64,id:&str,change:Action)->Request{Request{expected_revision:revision,request_id:id.into(),change}}
+ #[test]
+ fn pipeline_color_y_ramas_por_journal_con_undo_redo_exacto(){
+  let (dir,journal)=journal_temporal("pipeline-ramas");
+  let ocio="ocio_profile_version: 2.1\nname: prueba\nroles:\n  scene_linear: ACEScg\ncolorspaces:\n  - !<ColorSpace>\n    name: ACEScg\n    to_reference: !<MatrixTransform> {matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]}\n  - !<ColorSpace>\n    name: Grade CDL\n    from_reference: !<CDLTransform>\n      slope: [1.1, 1, 0.9]\n      offset: [0.01, 0, -0.01]\n      power: [1, 1, 1]\n      saturation: 0.5\n";
+  let pipeline=serde_json::json!({
+   "trim":{"blanco_sdr_nits":100.0,"rodilla_nits":80.0,"pico_contenido_nits":1000.0},
+   "reduccion":{"fuerza_temporal":0.5,"umbral_movimiento":0.06,"radio_espacial":1,"sigma_espacial":1.0,"sigma_rango":0.03},
+   "ocio":{"config_yaml":ocio,"src":"ACEScg","dst":"Grade CDL"},
+   "precision":"fp16","presupuesto_delta_e":1.0});
+  commit(&journal,req(0,"pipe-1",Action::Edit{ops:vec![Edit::SetColorPipeline{pipeline:Some(pipeline)}]})).unwrap();
+  let candidatos=serde_json::json!([
+   {"id":1,"pista":0,"fuente":{"inicio":[0,1],"fin":[10,1]},"etiquetas":["fiesta"],"energia_milli":900,"movimiento_milli":500,"nitidez_milli":800,"ritmo_milli":900},
+   {"id":2,"pista":0,"fuente":{"inicio":[0,1],"fin":[10,1]},"etiquetas":["baile"],"energia_milli":950,"movimiento_milli":500,"nitidez_milli":800,"ritmo_milli":900}]);
+  commit(&journal,req(1,"cand-1",Action::Edit{ops:vec![Edit::SetCandidatosMontaje{candidatos}]})).unwrap();
+  let rama=serde_json::json!({"evento":"agregar_rama","rama":{"id":10,"nombre":"energia",
+   "intencion":{"tipo":"energia-alta","etiquetas_deseadas":["fiesta"],"duracion_objetivo":[15,1]},
+   "clips":[{"candidato":2,"pista":0,"timeline":{"inicio":[0,1],"fin":[10,1]}},
+            {"candidato":1,"pista":0,"timeline":{"inicio":[10,1],"fin":[15,1]}}]}});
+  commit(&journal,req(2,"rama-1",Action::Edit{ops:vec![Edit::EventoRamaMontaje{evento:rama}]})).unwrap();
+  commit(&journal,req(3,"rama-2",Action::Edit{ops:vec![Edit::EventoRamaMontaje{evento:serde_json::json!({"evento":"seleccionar_rama","id":10})}]})).unwrap();
+  let con_todo=view(&journal).unwrap();
+  let historial=historial_ramas(&con_todo.document).unwrap();
+  assert_eq!(historial.estado().seleccionada,Some(10));
+  assert_eq!(historial.estado().ramas[&10].clips.len(),2);
+  let hash_ramas=historial.estado().hash();
+  // Inspector sobre cuadro HDR 2020 en nits: trim + reducción +
+  // scopes + ACES/OCIO ΔE2000, salida SDR lineal en [0,1].
+  let mut estado=douno_color::reduccion_ruido::EstadoTemporal::new();
+  let cuadro:Vec<[f64;3]>=(0..64).map(|i|{let v=if i%8<4{800.0}else{50.0};[v,v*0.9,v*0.8]}).collect();
+  let (salida,informe)=crate::timeline_color::aplicar_pipeline(&con_todo.document,&cuadro,8,&mut estado).unwrap();
+  assert_eq!(salida.len(),64);
+  assert!(salida.iter().flatten().all(|v|v.is_finite()&&(0.0..=1.0).contains(v)));
+  assert!(!informe.hdr_preservado&&informe.precision=="fp16");
+  let trim=informe.trim.expect("informe de trim");
+  assert!(trim.max_cll_nits>700.0&&trim.fuera_gamut_despues==0.0);
+  assert_eq!(informe.scopes.estadisticas.pixeles,64);
+  assert!(informe.aces_ocio.con_ocio&&informe.aces_ocio.total_rss<=2.0);
+  assert!(informe.equivalencia_preview_export.delta_e_max<=1.0);
+  assert!(informe.error_cuantizacion_max>0.0,"FP16 real medido");
+  // Segundo cuadro: continuidad temporal de la reducción.
+  let (salida2,_)=crate::timeline_color::aplicar_pipeline(&con_todo.document,&cuadro,8,&mut estado).unwrap();
+  assert!(salida2.iter().flatten().all(|v|v.is_finite()));
+  // Undo retira la selección; redo restaura documento exacto.
+  commit(&journal,req(4,"undo-1",Action::Undo)).unwrap();
+  let sin_seleccion=view(&journal).unwrap();
+  assert_eq!(historial_ramas(&sin_seleccion.document).unwrap().estado().seleccionada,None);
+  commit(&journal,req(5,"redo-1",Action::Redo)).unwrap();
+  let vuelta=view(&journal).unwrap();
+  assert_eq!(vuelta.status.document_sha256,con_todo.status.document_sha256);
+  assert_eq!(historial_ramas(&vuelta.document).unwrap().estado().hash(),hash_ramas);
+  // Rama con candidato inexistente o pista inexistente: abstención.
+  let mala=serde_json::json!({"evento":"agregar_rama","rama":{"id":11,"nombre":"mala",
+   "intencion":{"tipo":"calma","etiquetas_deseadas":[],"duracion_objetivo":[5,1]},
+   "clips":[{"candidato":99,"pista":0,"timeline":{"inicio":[0,1],"fin":[5,1]}}]}});
+  assert!(commit(&journal,req(6,"rama-mala",Action::Edit{ops:vec![Edit::EventoRamaMontaje{evento:mala}]})).is_err());
+  let mala_pista=serde_json::json!([{"id":3,"pista":99,"fuente":{"inicio":[0,1],"fin":[10,1]},"etiquetas":[],"energia_milli":500,"movimiento_milli":500,"nitidez_milli":500,"ritmo_milli":500}]);
+  assert!(commit(&journal,req(6,"cand-malo",Action::Edit{ops:vec![Edit::SetCandidatosMontaje{candidatos:mala_pista}]})).is_err());
+  // Sin pipeline: el inspector se abstiene nombrando.
+  commit(&journal,req(6,"pipe-off",Action::Edit{ops:vec![Edit::SetColorPipeline{pipeline:None}]})).unwrap();
+  let sin_pipeline=view(&journal).unwrap();
+  assert!(crate::timeline_color::aplicar_pipeline(&sin_pipeline.document,&cuadro,8,&mut estado).is_err());
+  let _=fs::remove_dir_all(&dir);
+ }
 }

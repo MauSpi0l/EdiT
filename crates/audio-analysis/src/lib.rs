@@ -51,3 +51,5 @@ pub mod reverb;
 pub mod true_peak;
 
 pub mod restauracion;
+
+pub mod grafo_consumidor;

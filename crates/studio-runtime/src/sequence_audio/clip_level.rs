@@ -120,6 +120,8 @@ mod tests {
             sample_rate: 48000,
             frames: 48000,
             master_gain: 1.,
+            grafo: Default::default(),
+            master_layout: None,
             buses: vec![],
             tracks: vec![
                 lane(

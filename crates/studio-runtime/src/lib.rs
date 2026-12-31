@@ -264,6 +264,8 @@ pub mod exchange;
 pub mod edl_import;
 pub mod superficie_gen_audio;
 pub mod paleta;
+pub mod superficie_splats;
+pub mod controles_nativos;
 pub mod strip;
 pub mod captions;
 pub mod subtitles;

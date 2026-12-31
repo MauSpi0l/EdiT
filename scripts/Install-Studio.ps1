@@ -1,4 +1,8 @@
 # Portable deployment: no admin, download, global PATH change or policy bypass.
+# FFmpeg/FFprobe are an optional declared frontier provider, not a
+# requirement: pass both paths to register them, or neither to
+# install the native engine alone (frontier formats then abstain
+# by name inside the editor instead of substituting silently).
 # No hashes typed by the user: identity is verified internally against
 # BUILD-RECEIPT.json inside the bundle. The Expected* parameters stay
 # only as an optional extra check for automation that already has them.
@@ -9,8 +13,8 @@ param(
  [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedPresenterSha256,
  [string]$BundleRoot = (Split-Path $PSScriptRoot -Parent),
  [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'BY-MAUCHRYS\Studio'),
- [Parameter(Mandatory)][string]$Ffmpeg,
- [Parameter(Mandatory)][string]$Ffprobe,
+ [string]$Ffmpeg,
+ [string]$Ffprobe,
  [string]$SpeechRoot,
  [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedSpeechSha256
 )
@@ -39,9 +43,14 @@ if ((Get-Item -LiteralPath $exe).Length -ne [long]$receipt.executable_bytes) { t
 if ($receipt.presenter_sha256 -ne $ExpectedPresenterSha256 -or (Get-FileHash -LiteralPath $presenter -Algorithm SHA256).Hash -ne $ExpectedPresenterSha256 -or (Get-Item -LiteralPath $presenter).Length -ne [long]$receipt.presenter_bytes) { throw 'HDR presenter identity or hash mismatch' }
 $lock = Regular (Join-Path $bundle 'Cargo.lock')
 if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash -ne $receipt.lock_sha256) { throw 'Cargo.lock hash mismatch' }
-$ff = Regular $Ffmpeg
-$fp = Regular $Ffprobe
-if ([IO.Path]::GetFileName($ff) -ne 'ffmpeg.exe' -or [IO.Path]::GetFileName($fp) -ne 'ffprobe.exe') { throw 'Explicit FFmpeg and FFprobe executable paths required' }
+if ([bool]$Ffmpeg -xor [bool]$Ffprobe) { throw 'FFmpeg and FFprobe are optional together: pass both paths or neither' }
+$ff = $null
+$fp = $null
+if ($Ffmpeg) {
+ $ff = Regular $Ffmpeg
+ $fp = Regular $Ffprobe
+ if ([IO.Path]::GetFileName($ff) -ne 'ffmpeg.exe' -or [IO.Path]::GetFileName($fp) -ne 'ffprobe.exe') { throw 'Explicit FFmpeg and FFprobe executable paths required' }
+}
 $files = @('BUILD-RECEIPT.json','LICENSE-INVENTORY.json','Cargo.lock','LICENSE-MIT','LICENSE-APACHE','THIRD_PARTY.md','docs\INSTALL-WINDOWS.md','scripts\Launch-Studio.ps1')
 foreach ($relative in $files) { $null = Regular (Join-Path $bundle $relative) }
 $inventory = Get-Content -LiteralPath (Join-Path $bundle 'LICENSE-INVENTORY.json') -Raw | ConvertFrom-Json
@@ -97,9 +106,10 @@ try {
   }
   Copy-Item -LiteralPath (Regular (Join-Path $SpeechRoot 'LICENSE-ggml')) -Destination $speech
  }
- [ordered]@{presenter_sha256=$ExpectedPresenterSha256.ToUpperInvariant();source_commit=$ExpectedCommit.ToLowerInvariant();executable_sha256=$ExpectedExecutableSha256.ToUpperInvariant();ffmpeg=$ff;ffprobe=$fp} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage 'INSTALL-CONFIG.json') -Encoding UTF8
+ [ordered]@{presenter_sha256=$ExpectedPresenterSha256.ToUpperInvariant();source_commit=$ExpectedCommit.ToLowerInvariant();executable_sha256=$ExpectedExecutableSha256.ToUpperInvariant();ffmpeg=$ff;ffprobe=$fp;ffmpeg_opcional=$true} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage 'INSTALL-CONFIG.json') -Encoding UTF8
  [IO.Directory]::Move($stage,$dest)
 } finally {
  if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 }
+if (-not $ff) { Write-Warning 'Installed without FFmpeg: native engine only; declared frontier formats will abstain by name. Reinstall with -Ffmpeg/-Ffprobe to register the optional provider.' }
 Write-Output $dest

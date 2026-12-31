@@ -114,7 +114,7 @@ enum FuenteAudio {
     Silencio,
     /// PCM decodificado compartido entre clips del mismo asset
     /// (audio embebido de cámara): una decodificación por asset.
-    Compartido(std::rc::Rc<Pcm>),
+    Compartido(std::sync::Arc<Pcm>),
 }
 
 impl From<Pcm> for FuenteAudio {
@@ -478,7 +478,7 @@ fn voces_del_proyecto(p: &Project) -> Result<Vec<Voz>> {
     let mut voces = Vec::new();
     // Audio embebido decodificado una vez por asset (varios clips
     // del mismo material comparten el PCM).
-    let mut embebidos: BTreeMap<PathBuf, std::rc::Rc<Pcm>> = BTreeMap::new();
+    let mut embebidos: BTreeMap<PathBuf, std::sync::Arc<Pcm>> = BTreeMap::new();
     for track in &p.tracks {
         for clip in &track.clips {
             let asset = p
@@ -537,7 +537,7 @@ fn voces_del_proyecto(p: &Project) -> Result<Vec<Voz>> {
                     }
                     embebidos.insert(
                         asset.path.clone(),
-                        std::rc::Rc::new(Pcm {
+                        std::sync::Arc::new(Pcm {
                             channels: canales.len() as u16,
                             data,
                         }),
@@ -860,6 +860,13 @@ pub struct InformeNativo {
     pub escenas3d: usize,
     /// Perfil de imagen escrito en la salida (nombre canónico).
     pub perfil_salida: &'static str,
+    /// Recibo del planificador transversal que admitió esta
+    /// entrega (grafo unificado optimizado, sensor físico,
+    /// Roofline/Pareto/SIMD, cola color/VFX/audio/render).
+    pub planificador: douno_performance::produccion::ReciboProduccion,
+    /// Cómo se ejecutó la cola: audio en paralelo al vídeo o
+    /// secuencial declarado (backpressure/hilos), nunca en silencio.
+    pub ejecucion_transversal: String,
 }
 
 /// Compone grade + LUT creativa en un solo cubo. Abstención con
@@ -3088,8 +3095,121 @@ pub fn render_con(
         } else {
             None
         };
+
+    // Planificador transversal de producción: el mismo grafo
+    // unificado que acuña la identidad del RenderPlan, optimizado
+    // (CSE/fusión), con sensor físico, Roofline por etapa y una
+    // sola cola color/VFX/audio/render con presupuestos RAM/VRAM.
+    // La admisión decide la ejecución real: si las cuatro etapas
+    // caben y hay hilos, el audio se escribe en paralelo al bucle
+    // de cuadros (archivos independientes, bytes idénticos); si la
+    // cola aplica backpressure, se ejecuta secuencial declarado.
+    let grafo_entrega = crate::render_plan::grafo_desde_opciones(p, opciones)?;
+    let mib = |bytes: u64| (bytes.div_ceil(1024 * 1024)).max(1);
+    let cuadro_mib = mib((w * h * 3 / 2) as u64);
+    let plazo_cuadro = (1_000_000_000u64 * u64::from(p.profile.fps.den.max(1)))
+        / u64::from(p.profile.fps.num.max(1));
+    use douno_performance::fisico::{ClaseTarea, Dominio as DominioTarea};
+    use douno_performance::planificador::ClaseOp;
+    use douno_performance::produccion::{EntradaPlan, EtapaProduccion, PlanProduccion};
+    let etapa = |nombre: &str,
+                 dominio: DominioTarea,
+                 clase_op: ClaseOp,
+                 operaciones: u32,
+                 ram_mib: u64|
+     -> EtapaProduccion {
+        EtapaProduccion {
+            nombre: nombre.into(),
+            dominio,
+            clase: if draft {
+                ClaseTarea::Preview
+            } else {
+                ClaseTarea::Fondo
+            },
+            clase_op,
+            pixeles: (w * h) as u64,
+            operaciones,
+            bytes_subida: (w * h * 16) as u64,
+            bytes_bajada: (w * h * 16) as u64,
+            ram_mib,
+            vram_mib: 0,
+            plazo_ns: Some(plazo_cuadro),
+        }
+    };
+    let etapas = vec![
+        etapa(
+            "audio_mezcla",
+            DominioTarea::Audio,
+            ClaseOp::Salida,
+            2,
+            mib((samples * 4) as u64),
+        ),
+        etapa(
+            "color",
+            DominioTarea::Color,
+            ClaseOp::PuntualLineal,
+            4 + opciones.capas_color.len() as u32 + opciones.grafos_color.len() as u32,
+            cuadro_mib * 4,
+        ),
+        etapa(
+            "vfx_motion",
+            DominioTarea::Vfx,
+            ClaseOp::VecindadLineal,
+            2 + opciones.efectos.len() as u32 + opciones.capas_motion.len() as u32,
+            cuadro_mib * 4,
+        ),
+        etapa(
+            "render_compositor",
+            DominioTarea::Render,
+            ClaseOp::Salida,
+            3,
+            cuadro_mib * 4,
+        ),
+    ];
+    let mut plan_produccion = PlanProduccion::construir(
+        grafo_entrega,
+        etapas.clone(),
+        EntradaPlan::produccion(w as u32, h as u32),
+    )
+    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+        format!("abstención de motor: planificador transversal: {e}").into()
+    })?;
+    let mut orden_cola: Vec<String> = Vec::new();
+    let mut rechazo_cola: Option<String> = None;
+    for e in &etapas {
+        if let Err(motivo) = plan_produccion.admitir(e, 0, 0) {
+            rechazo_cola = Some(motivo);
+            break;
+        }
+    }
+    if rechazo_cola.is_none() {
+        while let Some(tarea) = plan_produccion.siguiente(0) {
+            orden_cola.push(
+                etapas
+                    .iter()
+                    .find(|e| e.dominio == tarea.dominio)
+                    .map_or("?".into(), |e| e.nombre.clone()),
+            );
+        }
+    } else {
+        plan_produccion.cancelar_generacion(0);
+    }
+    let recibo_plan = plan_produccion.recibo();
+    let audio_paralelo = rechazo_cola.is_none() && recibo_plan.hilos >= 2;
+    let ejecucion_transversal = if audio_paralelo {
+        format!(
+            "cola transversal [{}]: audio en paralelo al vídeo ({} hilos, arena {} MiB)",
+            orden_cola.join(" → "),
+            recibo_plan.hilos,
+            recibo_plan.arena_mib
+        )
+    } else if let Some(motivo) = &rechazo_cola {
+        format!("secuencial declarado: {motivo}")
+    } else {
+        "secuencial declarado: presupuesto de 1 hilo".into()
+    };
     let mut f = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(out)?);
-    let mut a = BufWriter::new(
+    let a = BufWriter::new(
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -3119,6 +3239,33 @@ pub fn render_con(
     // Vecino de Slit/Echo y flujo de Flow, como el puente del editor.
     let mut buf_vecino = vec![0; w * h * 3 / 2];
     let mut flujo_transicion = douno_linear_render::MotionGrid::default();
+    // Audio admitido por la cola transversal: en paralelo al
+    // vídeo si el plan lo admitió (mismos bytes, archivos
+    // independientes); si no, secuencial tras el bucle.
+    let (audio_pcm, informe_loudness) = match audio_procesado {
+        Some((pcm, informe)) => (Some(pcm), informe),
+        None => (None, None),
+    };
+    let mut estado_audio = Some((musica, voces, audio_pcm, a));
+    let hilo_audio = if audio_paralelo {
+        let (mut musica_h, mut voces_h, pcm_h, mut a_h) = estado_audio.take().unwrap();
+        Some(std::thread::spawn(move || -> Result<()> {
+            if let Some(pcm) = &pcm_h {
+                native::write_wav(&mut a_h, pcm, samples)?;
+            } else if voces_h.is_empty() {
+                escribir_musica_wav(&mut a_h, &mut musica_h, samples, BLOQUE_MEZCLA)?;
+            } else {
+                escribir_mezcla_wav(&mut a_h, &mut musica_h, &mut voces_h, samples, BLOQUE_MEZCLA)?;
+            }
+            a_h.flush()?;
+            Ok(())
+        }))
+    } else {
+        None
+    };
+    // Closure para unir el hilo de audio también si el vídeo
+    // falla: ningún hilo queda escribiendo tras el error.
+    let resultado_video = (|| -> Result<()> {
     for (si, seg) in segments.iter().enumerate() {
         for i in 0..seg.frames {
             let t = seg.start + i;
@@ -3479,16 +3626,30 @@ pub fn render_con(
         }
     }
     f.flush()?;
-    // Audio en flujo por bloques: la salida no se materializa
-    // entera (ver `Mezclador` para el límite restante de entradas).
-    if let Some((pcm, _)) = &audio_procesado {
-        native::write_wav(&mut a, pcm, samples)?;
-    } else if voces.is_empty() {
-        escribir_musica_wav(&mut a, &mut musica, samples, BLOQUE_MEZCLA)?;
+    Ok(())
+    })();
+    if let Some(hilo) = hilo_audio {
+        let resultado_audio = hilo
+            .join()
+            .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+                "hilo de audio de la entrega entró en pánico".into()
+            })?;
+        resultado_video?;
+        resultado_audio?;
     } else {
-        escribir_mezcla_wav(&mut a, &mut musica, &mut voces, samples, BLOQUE_MEZCLA)?;
+        resultado_video?;
+        // Audio en flujo por bloques: la salida no se materializa
+        // entera (ver `Mezclador` para el límite restante).
+        let (mut musica, mut voces, audio_pcm, mut a) = estado_audio.take().unwrap();
+        if let Some(pcm) = &audio_pcm {
+            native::write_wav(&mut a, pcm, samples)?;
+        } else if voces.is_empty() {
+            escribir_musica_wav(&mut a, &mut musica, samples, BLOQUE_MEZCLA)?;
+        } else {
+            escribir_mezcla_wav(&mut a, &mut musica, &mut voces, samples, BLOQUE_MEZCLA)?;
+        }
+        a.flush()?;
     }
-    a.flush()?;
     println!("Native audio sidecar: {}", audio.display());
     for (formato, path) in formatos.iter().zip(&sidecars) {
         let mut s = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
@@ -3507,7 +3668,7 @@ pub fn render_con(
         transiciones,
         estabilizaciones: opciones.estabilizaciones.len(),
         titulos_quemados: titulos.len(),
-        loudness: audio_procesado.and_then(|(_, informe)| informe),
+        loudness: informe_loudness,
         capas_motion: opciones.capas_motion.len(),
         efectos_vfx: opciones.efectos.len(),
         retimes: descripcion_retimes,
@@ -3519,6 +3680,8 @@ pub fn render_con(
             0
         },
         perfil_salida: opciones.perfil_salida.nombre(),
+        planificador: recibo_plan,
+        ejecucion_transversal,
     })
 }
 

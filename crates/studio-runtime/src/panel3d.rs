@@ -255,6 +255,20 @@ pub fn escenas_de_registros(
             escenas.push(escena);
             continue;
         }
+        // Gaussian Splatting: render de splats al ángulo aprobado,
+        // mismo camino preview/entrega que scene3d.
+        if r.clase == "splats" {
+            let p: super::superficie_splats::PiezaSplats =
+                serde_json::from_value(r.payload.clone())?;
+            if p.end > frames {
+                return Err(err(format!(
+                    "Splats {} fuera de la secuencia ({} > {} frames)",
+                    r.id, p.end, frames
+                )));
+            }
+            escenas.push(super::superficie_splats::escena_de_pieza(&p)?);
+            continue;
+        }
         if r.clase != "scene3d" {
             continue;
         }

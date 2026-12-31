@@ -1025,3 +1025,373 @@ mod tests {
         assert_eq!(intervalos, vec![(1, 0, iv(r(1, 1), r(3, 2)))]);
     }
 }
+
+// --------------------------------- serialización para el journal
+//
+// Puente con el documento/journal existentes de studio-runtime: el
+// historial de ramas viaja como JSON acotado dentro de los settings
+// del documento (sin timeline paralelo: la secuencia sigue siendo la
+// única fuente; las ramas son alternativas declaradas). Decodificar
+// repliega los eventos con `anexar`, así un JSON inválido o un
+// evento imposible se rechaza nombrando y nunca entra al journal.
+// Los racionales viajan como [num, den] exactos, nunca f64.
+
+use serde_json::{json, Value};
+
+pub const MAX_EVENTOS_RAMA: usize = 4096;
+pub const MAX_CANDIDATOS: usize = 4096;
+pub const MAX_CLIPS_RAMA: usize = 1024;
+pub const MAX_ETIQUETAS: usize = 64;
+
+fn racional_json(r: Racional) -> Value {
+    json!([r.num(), r.den()])
+}
+fn racional_de(v: &Value) -> Resultado<Racional> {
+    let par = v
+        .as_array()
+        .filter(|a| a.len() == 2)
+        .ok_or_else(|| Error("racional debe ser [num, den]".into()))?;
+    let num = par[0].as_i64().ok_or_else(|| Error("racional: num no entero".into()))?;
+    let den = par[1].as_i64().ok_or_else(|| Error("racional: den no entero".into()))?;
+    Racional::nuevo(num, den)
+}
+fn intervalo_json(i: &Intervalo) -> Value {
+    json!({"inicio": racional_json(i.inicio), "fin": racional_json(i.fin)})
+}
+fn intervalo_de(v: &Value) -> Resultado<Intervalo> {
+    Intervalo::nuevo(
+        racional_de(v.get("inicio").ok_or_else(|| Error("intervalo sin inicio".into()))?)?,
+        racional_de(v.get("fin").ok_or_else(|| Error("intervalo sin fin".into()))?)?,
+    )
+}
+fn texto_acotado(v: Option<&Value>, campo: &str) -> Resultado<String> {
+    let s = v
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error(format!("{campo}: texto requerido")))?;
+    if s.is_empty() || s.chars().count() > 128 || s.chars().any(char::is_control) {
+        return Err(Error(format!("{campo}: fuera de presupuesto")));
+    }
+    Ok(s.to_string())
+}
+fn etiquetas_json(e: &BTreeSet<String>) -> Value {
+    json!(e.iter().collect::<Vec<_>>())
+}
+fn etiquetas_de(v: Option<&Value>) -> Resultado<BTreeSet<String>> {
+    let lista = v
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error("etiquetas: lista requerida".into()))?;
+    if lista.len() > MAX_ETIQUETAS {
+        return Err(Error("etiquetas sobre el límite declarado".into()));
+    }
+    lista
+        .iter()
+        .map(|e| texto_acotado(Some(e), "etiqueta"))
+        .collect()
+}
+fn intencion_json(i: &Intencion) -> Value {
+    json!({
+        "tipo": i.tipo.nombre(),
+        "etiquetas_deseadas": etiquetas_json(&i.etiquetas_deseadas),
+        "duracion_objetivo": racional_json(i.duracion_objetivo),
+    })
+}
+fn intencion_de(v: &Value) -> Resultado<Intencion> {
+    let tipo = match v.get("tipo").and_then(Value::as_str) {
+        Some("energia-alta") => TipoIntencion::EnergiaAlta,
+        Some("calma") => TipoIntencion::Calma,
+        Some("ritmo-musical") => TipoIntencion::RitmoMusical,
+        Some("narrativa") => TipoIntencion::Narrativa,
+        Some("continuidad") => TipoIntencion::Continuidad,
+        Some("contraste") => TipoIntencion::Contraste,
+        otro => return Err(Error(format!("tipo de intención desconocido: {otro:?}"))),
+    };
+    Ok(Intencion {
+        tipo,
+        etiquetas_deseadas: etiquetas_de(v.get("etiquetas_deseadas"))?,
+        duracion_objetivo: racional_de(
+            v.get("duracion_objetivo")
+                .ok_or_else(|| Error("intención sin duración objetivo".into()))?,
+        )?,
+    })
+}
+fn clip_json(c: &ClipSemantico) -> Value {
+    json!({"candidato": c.candidato, "pista": c.pista, "timeline": intervalo_json(&c.timeline)})
+}
+fn clip_de(v: &Value) -> Resultado<ClipSemantico> {
+    Ok(ClipSemantico {
+        candidato: v
+            .get("candidato")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| Error("clip sin candidato".into()))?,
+        pista: v
+            .get("pista")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or_else(|| Error("clip sin pista válida".into()))?,
+        timeline: intervalo_de(
+            v.get("timeline")
+                .ok_or_else(|| Error("clip sin intervalo".into()))?,
+        )?,
+    })
+}
+
+impl RamaMontaje {
+    pub fn a_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "nombre": self.nombre,
+            "intencion": intencion_json(&self.intencion),
+            "clips": self.clips.iter().map(clip_json).collect::<Vec<_>>(),
+        })
+    }
+    pub fn desde_json(v: &Value) -> Resultado<Self> {
+        let clips = v
+            .get("clips")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error("rama sin clips".into()))?;
+        if clips.len() > MAX_CLIPS_RAMA {
+            return Err(Error("rama sobre el límite de clips declarado".into()));
+        }
+        Ok(RamaMontaje {
+            id: v
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| Error("rama sin id".into()))?,
+            nombre: texto_acotado(v.get("nombre"), "nombre de rama")?,
+            intencion: intencion_de(
+                v.get("intencion")
+                    .ok_or_else(|| Error("rama sin intención".into()))?,
+            )?,
+            clips: clips.iter().map(clip_de).collect::<Resultado<Vec<_>>>()?,
+        })
+    }
+}
+
+impl Candidato {
+    pub fn a_json(&self) -> Value {
+        json!({
+            "id": self.id, "pista": self.pista,
+            "fuente": intervalo_json(&self.fuente),
+            "etiquetas": etiquetas_json(&self.etiquetas),
+            "energia_milli": self.energia_milli,
+            "movimiento_milli": self.movimiento_milli,
+            "nitidez_milli": self.nitidez_milli,
+            "ritmo_milli": self.ritmo_milli,
+        })
+    }
+    pub fn desde_json(v: &Value) -> Resultado<Self> {
+        let milli = |campo: &str| -> Resultado<i64> {
+            v.get(campo)
+                .and_then(Value::as_i64)
+                .ok_or_else(|| Error(format!("candidato sin {campo}")))
+        };
+        let c = Candidato {
+            id: v
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| Error("candidato sin id".into()))?,
+            pista: v
+                .get("pista")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .ok_or_else(|| Error("candidato sin pista válida".into()))?,
+            fuente: intervalo_de(
+                v.get("fuente")
+                    .ok_or_else(|| Error("candidato sin fuente".into()))?,
+            )?,
+            etiquetas: etiquetas_de(v.get("etiquetas"))?,
+            energia_milli: milli("energia_milli")?,
+            movimiento_milli: milli("movimiento_milli")?,
+            nitidez_milli: milli("nitidez_milli")?,
+            ritmo_milli: milli("ritmo_milli")?,
+        };
+        c.validar()?;
+        Ok(c)
+    }
+}
+
+/// Candidatos medidos declarados en el documento, por id.
+pub fn candidatos_a_json(candidatos: &BTreeMap<u64, Candidato>) -> Value {
+    json!(candidatos.values().map(Candidato::a_json).collect::<Vec<_>>())
+}
+pub fn candidatos_desde_json(v: &Value) -> Resultado<BTreeMap<u64, Candidato>> {
+    let lista = v
+        .as_array()
+        .ok_or_else(|| Error("candidatos: lista requerida".into()))?;
+    if lista.len() > MAX_CANDIDATOS {
+        return Err(Error("candidatos sobre el límite declarado".into()));
+    }
+    let mut mapa = BTreeMap::new();
+    for item in lista {
+        let c = Candidato::desde_json(item)?;
+        if mapa.insert(c.id, c).is_some() {
+            return Err(Error("candidato duplicado".into()));
+        }
+    }
+    Ok(mapa)
+}
+
+impl EventoTimeline {
+    pub fn a_json(&self) -> Value {
+        match self {
+            EventoTimeline::AgregarRama(rama) => {
+                json!({"evento": "agregar_rama", "rama": rama.a_json()})
+            }
+            EventoTimeline::EliminarRama(id) => json!({"evento": "eliminar_rama", "id": id}),
+            EventoTimeline::AgregarClip { rama, clip } => {
+                json!({"evento": "agregar_clip", "rama": rama, "clip": clip_json(clip)})
+            }
+            EventoTimeline::QuitarClip { rama, indice } => {
+                json!({"evento": "quitar_clip", "rama": rama, "indice": indice})
+            }
+            EventoTimeline::CambiarIntencion { rama, intencion } => {
+                json!({"evento": "cambiar_intencion", "rama": rama, "intencion": intencion_json(intencion)})
+            }
+            EventoTimeline::SeleccionarRama(id) => {
+                json!({"evento": "seleccionar_rama", "id": id})
+            }
+        }
+    }
+    pub fn desde_json(v: &Value) -> Resultado<Self> {
+        let id_de = |campo: &str| -> Resultado<u64> {
+            v.get(campo)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| Error(format!("evento sin {campo}")))
+        };
+        match v.get("evento").and_then(Value::as_str) {
+            Some("agregar_rama") => Ok(EventoTimeline::AgregarRama(RamaMontaje::desde_json(
+                v.get("rama")
+                    .ok_or_else(|| Error("agregar_rama sin rama".into()))?,
+            )?)),
+            Some("eliminar_rama") => Ok(EventoTimeline::EliminarRama(id_de("id")?)),
+            Some("agregar_clip") => Ok(EventoTimeline::AgregarClip {
+                rama: id_de("rama")?,
+                clip: clip_de(
+                    v.get("clip")
+                        .ok_or_else(|| Error("agregar_clip sin clip".into()))?,
+                )?,
+            }),
+            Some("quitar_clip") => Ok(EventoTimeline::QuitarClip {
+                rama: id_de("rama")?,
+                indice: usize::try_from(id_de("indice")?)
+                    .map_err(|_| Error("indice fuera de rango".into()))?,
+            }),
+            Some("cambiar_intencion") => Ok(EventoTimeline::CambiarIntencion {
+                rama: id_de("rama")?,
+                intencion: intencion_de(
+                    v.get("intencion")
+                        .ok_or_else(|| Error("cambiar_intencion sin intención".into()))?,
+                )?,
+            }),
+            Some("seleccionar_rama") => Ok(EventoTimeline::SeleccionarRama(
+                match v.get("id") {
+                    Some(Value::Null) | None => None,
+                    Some(otro) => Some(
+                        otro.as_u64()
+                            .ok_or_else(|| Error("seleccionar_rama: id inválido".into()))?,
+                    ),
+                },
+            )),
+            otro => Err(Error(format!("evento de rama desconocido: {otro:?}"))),
+        }
+    }
+}
+
+impl HistorialTimeline {
+    /// JSON del historial completo (eventos + cursor): deshacer
+    /// dentro del historial y deshacer del journal componen sin
+    /// perder el futuro redo de las ramas.
+    pub fn a_json(&self) -> Value {
+        json!({
+            "schema": 1,
+            "cursor": self.cursor,
+            "eventos": self.eventos.iter().map(EventoTimeline::a_json).collect::<Vec<_>>(),
+        })
+    }
+    /// Decodifica replegando: cada evento debe ser aplicable en
+    /// orden; el cursor se restaura deshaciendo hasta él.
+    pub fn desde_json(v: &Value) -> Resultado<Self> {
+        if v.get("schema").and_then(Value::as_u64) != Some(1) {
+            return Err(Error("historial de ramas: schema no soportado".into()));
+        }
+        let eventos = v
+            .get("eventos")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error("historial de ramas sin eventos".into()))?;
+        if eventos.len() > MAX_EVENTOS_RAMA {
+            return Err(Error("historial de ramas sobre el límite declarado".into()));
+        }
+        let cursor = v
+            .get("cursor")
+            .and_then(Value::as_u64)
+            .and_then(|c| usize::try_from(c).ok())
+            .filter(|c| *c <= eventos.len())
+            .ok_or_else(|| Error("historial de ramas: cursor inválido".into()))?;
+        let mut historial = HistorialTimeline::nuevo();
+        for evento in eventos {
+            historial.anexar(EventoTimeline::desde_json(evento)?)?;
+        }
+        while historial.cursor > cursor {
+            historial.deshacer()?;
+        }
+        Ok(historial)
+    }
+    pub fn eventos_len(&self) -> usize {
+        self.eventos.len()
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+
+    #[test]
+    fn historial_json_ida_y_vuelta_con_cursor_y_hash() {
+        let candidatos = candidatos_desde_json(&json!([
+            {"id":1,"pista":0,"fuente":{"inicio":[0,1],"fin":[10,1]},"etiquetas":["fiesta"],
+             "energia_milli":900,"movimiento_milli":500,"nitidez_milli":800,"ritmo_milli":900},
+            {"id":2,"pista":0,"fuente":{"inicio":[0,1],"fin":[10,1]},"etiquetas":["baile"],
+             "energia_milli":950,"movimiento_milli":500,"nitidez_milli":800,"ritmo_milli":900}
+        ]))
+        .unwrap();
+        assert_eq!(candidatos.len(), 2);
+        let rama = seleccionar(
+            10,
+            "energia",
+            Intencion {
+                tipo: TipoIntencion::EnergiaAlta,
+                etiquetas_deseadas: ["fiesta".to_string()].into_iter().collect(),
+                duracion_objetivo: Racional::nuevo(15, 1).unwrap(),
+            },
+            &candidatos,
+        )
+        .unwrap();
+        let mut h = HistorialTimeline::nuevo();
+        h.anexar(EventoTimeline::AgregarRama(rama)).unwrap();
+        h.anexar(EventoTimeline::SeleccionarRama(Some(10))).unwrap();
+        assert!(h.deshacer().unwrap());
+        let hash_cursor = h.estado().hash();
+        let vuelta = HistorialTimeline::desde_json(&h.a_json()).unwrap();
+        assert_eq!(vuelta.seq(), 1);
+        assert_eq!(vuelta.eventos_len(), 2);
+        assert_eq!(vuelta.estado().hash(), hash_cursor);
+        // El futuro redo sobrevive a la serialización.
+        let mut vuelta = vuelta;
+        assert!(vuelta.rehacer().unwrap());
+        assert_eq!(vuelta.estado().seleccionada, Some(10));
+        // Racionales exactos: 30000/1001 no pasa por f64.
+        let evento = EventoTimeline::desde_json(&json!({
+            "evento":"agregar_clip","rama":10,
+            "clip":{"candidato":1,"pista":0,"timeline":{"inicio":[1001,1],"fin":[2002,1]}}
+        }))
+        .unwrap();
+        let EventoTimeline::AgregarClip { clip, .. } = evento else {
+            panic!("evento inesperado")
+        };
+        assert_eq!(clip.timeline.inicio, Racional::entero(1001));
+        // Inválidos nombrados.
+        assert!(HistorialTimeline::desde_json(&json!({"schema":2,"cursor":0,"eventos":[]})).is_err());
+        assert!(EventoTimeline::desde_json(&json!({"evento":"volar"})).is_err());
+        assert!(candidatos_desde_json(&json!([{"id":1}])).is_err());
+    }
+}

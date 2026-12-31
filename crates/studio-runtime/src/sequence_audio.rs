@@ -37,10 +37,15 @@ pub struct Mix{
     pub dsp:super::audio_dsp::Settings,
     pub dialogue_bus_gain:f64,
     pub music_bus_gain:Option<f64>,
+    /// Inserts/sends/automatización del grafo de buses realtime
+    /// (restauración, reverb, limitador true-peak, ganancia) sobre
+    /// los buses dialogue/music/effects. Vacío = mezcla legacy.
+    #[serde(default,skip_serializing_if="grafo_vacio")] pub grafo:audio_graph::GrafoConfig,
     pub tracks:BTreeMap<String,TrackMix>,
     pub dialogue_envelopes:BTreeMap<String,Envelope>,
 }
-impl Default for Mix{fn default()->Self{Self{match_dialogue_lufs:None,strips:Default::default(),stem_role:None,cleanup_noise:None,expected_revision:None,expected_document_sha256:None,master_gain:1.,raw_dialogue:false,dsp:Default::default(),dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
+fn grafo_vacio(g:&audio_graph::GrafoConfig)->bool{!g.activo()}
+impl Default for Mix{fn default()->Self{Self{grafo:Default::default(),match_dialogue_lufs:None,strips:Default::default(),stem_role:None,cleanup_noise:None,expected_revision:None,expected_document_sha256:None,master_gain:1.,raw_dialogue:false,dsp:Default::default(),dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
 pub fn read_mix(path:&Path)->Result<Mix>{
     const LIMIT:u64=1024*1024;
     let f=File::open(path)?;let m=f.metadata()?;
@@ -68,6 +73,9 @@ fn gain(v:f64)->bool{v.is_finite()&&(0.0..=4.0).contains(&v)}
 fn check_mix(m:&Mix,seq:&douno_core::project_v2::Sequence,status:&commands::Status,music_gain:f64)->Result<()>{
     if m.expected_revision.is_some_and(|x|x!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|x|x!=&status.document_sha256){return Err(err("Stale mix controls"))}
     m.dsp.validate()?;
+    m.grafo.validar().map_err(|e|err(e.to_string()))?;
+    let buses_grafo=["dialogue","music","effects"];
+    if m.grafo.inserts.iter().any(|i|!buses_grafo.contains(&i.bus()))||m.grafo.sends.iter().any(|x|!buses_grafo.contains(&x.desde.as_str())||!buses_grafo.contains(&x.hacia.as_str()))||m.grafo.faders.iter().any(|f|!buses_grafo.contains(&f.bus.as_str())){return Err(err("El grafo de buses solo admite dialogue/music/effects en la mezcla de secuencia"))}
     if m.match_dialogue_lufs.is_some_and(|t|!(-36..=-10).contains(&t)){
         return Err(err("Invalid dialogue match target"));
     }
@@ -176,14 +184,19 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
         mix_owned=Mix{dsp:cleanup.as_ref().map_or_else(||mix.dsp.clone(),|c|c.dsp.clone()),raw_dialogue:mix.raw_dialogue||streaming||mapa_tau.is_some(),..mix.clone()};
         &mix_owned
     }else{mix};
-    let preparation_start=if mix.dsp.active()&&!streaming{0}else{start};
+    // Con grafo activo el estado DSP exige el prefijo desde 0
+    // (continuidad exacta del rango), como con la cadena DSP.
+    let preparation_start=if (mix.dsp.active()&&!streaming)||mix.grafo.activo(){0}else{start};
     let tracks:Vec<_>=seq.tracks.iter().filter(|t|matches!(t.role,Role::Dialogue|Role::Music)).collect();
     if tracks.len()>32||tracks.iter().map(|t|t.items.len()).sum::<usize>()>128{return Err(err("Audio graph track/clip limit"))}
     if tracks.iter().flat_map(|t|&t.items).any(|i|!i.effects.is_empty()){return Err(err("Audio effects not adapted; cannot silently omit"))}
     let _lock=Lock::new(cache)?;let cache=fs::canonicalize(cache)?;
     let scratch=Temp::new(parent(out))?;let dir=&scratch.0;
     let mut manifest=audio_graph::Manifest{schema:1,sample_rate:48000,frames:total,master_gain,
-        buses:vec![audio_graph::Bus{id:"dialogue".into(),gain:mix.dialogue_bus_gain},audio_graph::Bus{id:"music".into(),gain:mix.music_bus_gain.unwrap_or(original.music_gain)}],tracks:vec![]};
+        buses:vec![audio_graph::Bus{id:"dialogue".into(),gain:mix.dialogue_bus_gain,layout:None},audio_graph::Bus{id:"music".into(),gain:mix.music_bus_gain.unwrap_or(original.music_gain),layout:None}],grafo:mix.grafo.clone(),master_layout:None,tracks:vec![]};
+    // Un insert/send sobre effects sin material enrutado sigue
+    // siendo un bus real (silencio), no un error de bus desconocido.
+    if (mix.grafo.inserts.iter().any(|i|i.bus()=="effects")||mix.grafo.sends.iter().any(|x|x.desde=="effects"||x.hacia=="effects")||mix.grafo.faders.iter().any(|f|f.bus=="effects"))&&!manifest.buses.iter().any(|b|b.id=="effects"){manifest.buses.push(audio_graph::Bus{id:"effects".into(),gain:1.,layout:None});}
     let mut pcm24_ranges=0usize;let mut native_music_ranges=0usize;let mut map=Vec::new();let mut hits=0usize;let mut prepared=0usize;let mut used=0u64;let mut dly=None;let mut estirados=0usize;
     let mut source_alignment=HashSet::new();let mut provider=None;let mut noise_hash=None;
     let music_id=if original.music.is_empty(){None}else{Some(hash(Path::new(&original.music))?)};
@@ -210,7 +223,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
             if mix.stem_role.as_ref().is_some_and(|k|!roles.ancestors(roles.id(&i.id,&t.role)).any(|p|p==k))||!roles.enabled(&i.id,&t.role)||!audible(&ctl,solo)||!intersects(a,z,preparation_start,end){continue}
             let bus=roles.bus(&i.id,&t.role);
             let track=if bus==track.bus{&mut track}else{
-                if bus=="effects"&&!manifest.buses.iter().any(|b|b.id==bus){manifest.buses.push(audio_graph::Bus{id:bus.into(),gain:1.});}
+                if bus=="effects"&&!manifest.buses.iter().any(|b|b.id==bus){manifest.buses.push(audio_graph::Bus{id:bus.into(),gain:1.,layout:None});}
                 routed.entry(bus).or_insert_with(||audio_graph::Track{id:format!("track_{ti}_{bus}"),bus:bus.into(),gain:ctl.gain,balance:ctl.balance,mute:false,solo:ctl.solo,clips:vec![]})
             };
             let file=format!("source-{prepared}.raw");let target=dir.join(&file);
@@ -348,7 +361,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audio export"))}
     let controls_sha256=key(mix)?;
     let output_sha256=hash(&final_pcm)?;
-    let result=json!({"audio_cleanup_registro":limpieza.as_ref().map(|r|json!({"id":r.id,"digest":r.digest,"motivos":r.motivos})),"audio_cleanup":cleanup_report,"mezcla_aplicada":mezcla.as_ref().map(|m|json!({"gain_db":m.gain_db,"ceiling_dbtp":m.ceiling_dbtp,"origen":m.origen,"digest":m.digest,"master_gain_efectivo":master_gain,"orden":"antes_de_la_limpieza_aprobada"})),"estiramiento_aplicado":estiramiento.as_ref().map(|e|json!({"nodos":e.nodos,"origen":e.origen,"digest":e.digest,"velocidad_media":mapa_tau.as_ref().map(|m|m.velocidad_media()),"clips_dialogo_estirados":estirados,"metodo":"WSOLA determinista (granos 1024, salto 256, rango seguro [0,5x, 2x])","raw_dialogue_forced":raw_forced})),"output_sha256":output_sha256,"clip_match":clip_match,"provider":"journal_v2_native_range_audio","native_pcm24_ranges":pcm24_ranges,"native_music_ranges":native_music_ranges,"revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.dsp.active()&&!streaming{Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
+    let result=json!({"audio_cleanup_registro":limpieza.as_ref().map(|r|json!({"id":r.id,"digest":r.digest,"motivos":r.motivos})),"audio_cleanup":cleanup_report,"mezcla_aplicada":mezcla.as_ref().map(|m|json!({"gain_db":m.gain_db,"ceiling_dbtp":m.ceiling_dbtp,"origen":m.origen,"digest":m.digest,"master_gain_efectivo":master_gain,"orden":"antes_de_la_limpieza_aprobada"})),"estiramiento_aplicado":estiramiento.as_ref().map(|e|json!({"nodos":e.nodos,"origen":e.origen,"digest":e.digest,"velocidad_media":mapa_tau.as_ref().map(|m|m.velocidad_media()),"clips_dialogo_estirados":estirados,"metodo":"WSOLA determinista (granos 1024, salto 256, rango seguro [0,5x, 2x])","raw_dialogue_forced":raw_forced})),"output_sha256":output_sha256,"clip_match":clip_match,"provider":"journal_v2_native_range_audio","native_pcm24_ranges":pcm24_ranges,"native_music_ranges":native_music_ranges,"revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.grafo.activo(){Some("bus_graph_stateful_inserts_process_prefix_from_zero")}else if mix.dsp.active()&&!streaming{Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
     r.check()?;fs::hard_link(final_pcm,out)?;Ok(result)
 }
 

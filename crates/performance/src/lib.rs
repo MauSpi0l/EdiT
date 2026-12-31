@@ -148,3 +148,8 @@ pub mod adaptativo;
 /// Unificado con `adaptativo`/`telemetria` (presupuesto continuo,
 /// dominancia y backpressure compartidos, sin duplicar).
 pub mod fisico;
+
+/// Planificador transversal de producción: GrafoUnificado +
+/// sensor físico + Roofline/Pareto/SIMD medido + ColaTransversal
+/// (color/VFX/audio/render) para preview y export.
+pub mod produccion;

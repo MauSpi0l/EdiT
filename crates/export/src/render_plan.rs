@@ -28,6 +28,7 @@ use douno_linear_render::compositor::Pixel;
 use douno_linear_render::nodal::incremental::{Options as IncrementalOptions, Rect, Session};
 use douno_linear_render::nodal::{self, Graph};
 use douno_linear_render::tiles::Provider;
+use douno_performance::ir_unificado::{GrafoUnificado, NodoUnificado, OpCanonica};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -118,6 +119,168 @@ impl IdentidadMezcla {
     }
 }
 
+
+fn huella_texto(texto: &str) -> u64 {
+    // FNV-1a: huella de identidad de una etapa opaca cuyos
+    // parámetros entran por su representación Debug determinista.
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in texto.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Grafo unificado de la entrega desde las opciones reales del
+/// journal: fuente → color (grade/LUT horneados a cubo, balances
+/// como ganancia diagonal, capas y grafos de color como etapas
+/// opacas con huella de parámetros) → composición (fundido/
+/// transiciones como mezcla, VFX/motion/3D/títulos opacos) →
+/// salida. Es la identidad tipada que comparten preview y
+/// export: cambiar el color o un efecto cambia el grafo y por
+/// tanto el hash del plan (antes solo entraban documento,
+/// mezcla, preset y calidad). Las etapas opacas no fingen
+/// semántica puntual: su huella ata los parámetros exactos y
+/// CSE solo funde etapas con parámetros idénticos.
+pub fn grafo_desde_opciones(p: &Project, opciones: &OpcionesNativas) -> Result<GrafoUnificado> {
+    let documento = IdentidadDocumento::desde_proyecto(p)?;
+    let huella_fuente = u64::from_le_bytes(documento.sha256[..8].try_into().unwrap());
+    let mut nodos = vec![NodoUnificado::nuevo(
+        "fuente",
+        OpCanonica::Fuente {
+            huella: huella_fuente,
+        },
+        vec![],
+    )];
+    let mut actual = 0usize;
+    fn empujar(nodos: &mut Vec<NodoUnificado>, nodo: NodoUnificado) -> usize {
+        let indice = nodos.len();
+        nodos.push(nodo);
+        indice
+    }
+    if let Some(grade) = &opciones.grade {
+        actual = empujar(
+            &mut nodos,
+            NodoUnificado::nuevo(
+                "grade_lut33",
+                OpCanonica::Lut {
+                    tamano: 33,
+                    huella: huella_texto(&format!("{grade:?}")),
+                },
+                vec![actual],
+            ),
+        );
+    }
+    if let Some(lut) = &opciones.lut_cube {
+        actual = empujar(
+            &mut nodos,
+            NodoUnificado::nuevo(
+                "lut_creativa",
+                OpCanonica::Lut {
+                    tamano: 33,
+                    huella: huella_texto(&lut.display().to_string()),
+                },
+                vec![actual],
+            ),
+        );
+    }
+    for (i, tramo) in opciones.balances_tramo.iter().enumerate() {
+        actual = empujar(
+            &mut nodos,
+            NodoUnificado::nuevo(
+                format!("balance_tramo_{i}"),
+                OpCanonica::Ganancia(tramo.ganancias),
+                vec![actual],
+            ),
+        );
+    }
+    // Etapa opaca: el nombre declara la etapa (color/VFX/motion)
+    // y la huella ata sus parámetros; el dominio tipado es el de
+    // la op (la validación del IR no admite dominio inventado).
+    let opaca = |nombre: String, huella: u64, entrada: usize| {
+        NodoUnificado::nuevo(
+            nombre,
+            OpCanonica::Lut { tamano: 2, huella },
+            vec![entrada],
+        )
+    };
+    for (i, capa) in opciones.capas_color.iter().enumerate() {
+        let nodo = opaca(
+            format!("capa_color_{i}"),
+            huella_texto(&format!("{capa:?}")),
+            actual,
+        );
+        actual = empujar(&mut nodos, nodo);
+    }
+    for (i, grafo) in opciones.grafos_color.iter().enumerate() {
+        let nodo = opaca(
+            format!("grafo_color_{i}"),
+            huella_texto(&format!("{grafo:?}")),
+            actual,
+        );
+        actual = empujar(&mut nodos, nodo);
+    }
+    if opciones.fundido_cruzado_cuadros > 0 || !opciones.transiciones.is_empty() {
+        actual = empujar(
+            &mut nodos,
+            NodoUnificado::nuevo(
+                "transicion_mezcla",
+                OpCanonica::Mezcla { peso: 0.5 },
+                vec![actual, 0],
+            ),
+        );
+    }
+    for (i, efecto) in opciones.efectos.iter().enumerate() {
+        let nodo = opaca(
+            format!("efecto_vfx_{i}"),
+            huella_texto(&format!("{efecto:?}")),
+            actual,
+        );
+        actual = empujar(&mut nodos, nodo);
+    }
+    if !opciones.capas_motion.is_empty() {
+        let nodo = opaca(
+            "motion".into(),
+            huella_texto(&format!("{:?}", opciones.capas_motion)),
+            actual,
+        );
+        actual = empujar(&mut nodos, nodo);
+    }
+    if !opciones.escenas3d.is_empty() {
+        let nodo = opaca(
+            "escenas3d".into(),
+            huella_texto(&format!("{:?}", opciones.escenas3d)),
+            actual,
+        );
+        actual = empujar(&mut nodos, nodo);
+    }
+    if !opciones.titulos.is_empty() || opciones.subtitulos_quemados {
+        let nodo = opaca(
+            "titulos".into(),
+            huella_texto(&format!(
+                "{:?}:{}",
+                opciones.titulos, opciones.subtitulos_quemados
+            )),
+            actual,
+        );
+        actual = empujar(&mut nodos, nodo);
+    }
+    actual = empujar(
+        &mut nodos,
+        NodoUnificado::nuevo("salida", OpCanonica::Salida, vec![actual]),
+    );
+    let grafo = GrafoUnificado {
+        salidas: vec![actual],
+        nodos,
+    };
+    grafo
+        .validar()
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+            format!("abstención de motor: grafo de entrega inválido: {e}").into()
+        })?;
+    Ok(grafo)
+}
+
 /// Calidad de render del plan: dimensiones efectivas (borrador
 /// = preview, misma regla de reducción que aplica la entrega),
 /// y bitrate fijo si el preset lo lleva.
@@ -161,6 +324,11 @@ pub struct RenderPlan {
     #[serde(serialize_with = "serializar_preset")]
     pub preset: PresetNativo,
     pub calidad: Calidad,
+    /// Hash semántico del `GrafoUnificado` de la entrega
+    /// (color/VFX/motion/títulos): preview y export con el
+    /// mismo grafo comparten identidad; cambiar un efecto la
+    /// cambia aunque documento y mezcla no se muevan.
+    pub grafo_hash: u64,
 }
 
 fn serializar_preset<S: serde::Serializer>(
@@ -187,6 +355,7 @@ impl RenderPlan {
             mezcla: IdentidadMezcla::desde(p, opciones),
             preset,
             calidad,
+            grafo_hash: grafo_desde_opciones(p, opciones)?.hash_semantico(),
         })
     }
 
@@ -203,6 +372,7 @@ impl RenderPlan {
             &self.mezcla.sha256,
             self.preset.nombre().as_bytes(),
             calidad.as_bytes(),
+            &self.grafo_hash.to_le_bytes(),
         ])
     }
 

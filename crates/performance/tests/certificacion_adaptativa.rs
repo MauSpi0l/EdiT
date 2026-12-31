@@ -115,6 +115,8 @@ fn fisico_comparte_politica_y_conserva_trabajo_bajo_presion() {
         deadline_ns: None,
         coste_estimado_ns: 1,
         memoria_mib: 32,
+        generacion: 0,
+        vram_mib: 0,
     };
     for libre in [9216, 63, 31, 1, 0] {
         sensor.observar(MemoriaLibre {
