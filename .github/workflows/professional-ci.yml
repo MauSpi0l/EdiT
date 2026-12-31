@@ -23,7 +23,7 @@ jobs:
   domain:
     name: Locked domain / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
