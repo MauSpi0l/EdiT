@@ -112,6 +112,8 @@ fn grafo_de_estilo(style: &Style) -> GrafoUnificado {
 struct State {
     plan: PlanProduccion,
     etapa_render: EtapaProduccion,
+    ancho: u32,
+    alto: u32,
     pendientes: BTreeMap<u64, Request>,
     closed: bool,
 }
@@ -159,7 +161,11 @@ impl Queue {
             etapa_render.clone(),
         ];
         let mut entrada = EntradaPlan::produccion(ancho, alto);
-        entrada.capacidad_cola = 8;
+        // Capacidad para los tiles de un cuadro (tile mínimo del
+        // presupuesto, 256): la cota que manda es RAM/VRAM del
+        // sensor/adaptador, no un número fijo de peticiones.
+        let tiles_max = (ancho.div_ceil(256) * alto.div_ceil(256)) as usize;
+        entrada.capacidad_cola = tiles_max.saturating_add(2).max(8);
         let plan = PlanProduccion::construir(grafo_de_estilo(style), etapas, entrada).map_err(
             |e| -> Box<dyn std::error::Error + Send + Sync> {
                 format!("abstención de preview: planificador transversal: {e}").into()
@@ -169,6 +175,8 @@ impl Queue {
             state: Mutex::new(State {
                 plan,
                 etapa_render,
+                ancho,
+                alto,
                 pendientes: BTreeMap::new(),
                 closed: false,
             }),
@@ -187,13 +195,18 @@ impl Queue {
         let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         // Latest-wins generacional: lo encolado anterior cae
         // contado en la cola transversal, no en silencio.
-        s.plan.cola.cancelar_anteriores_a(g);
+        s.plan.cancelar_anteriores_a(g);
         s.pendientes.clear();
         let etapa = s.etapa_render.clone();
-        // Backpressure (RAM del sensor): si no cabe, la petición
-        // no entra y queda contada como rechazada en el recibo.
-        if let Ok(id) = s.plan.admitir(&etapa, g, self.ahora_ns()) {
-            s.pendientes.insert(id, r);
+        let (ancho, alto) = (s.ancho, s.alto);
+        // Admisión por tiles del cuadro pedido (tile del
+        // presupuesto dinámico): backpressure RAM/VRAM por tile,
+        // atómica. Si no cabe, la petición no entra y queda
+        // contada como rechazada en el recibo, sin cuadro parcial.
+        if let Ok(tiles) = s.plan.admitir_tiles(&etapa, r.frame, ancho, alto, 0, g, self.ahora_ns())
+            && let Some(primero) = tiles.first()
+        {
+            s.pendientes.insert(primero.id, r);
         }
         self.wake.notify_one();
     }
@@ -209,6 +222,9 @@ impl Queue {
         loop {
             if let Some(tarea) = s.plan.siguiente(self.ahora_ns()) {
                 if let Some(r) = s.pendientes.remove(&tarea.id) {
+                    // El cuadro se renderiza entero: los tiles
+                    // restantes de su generación quedan servidos.
+                    s.plan.completar_generacion(tarea.generacion);
                     return Some((tarea.generacion, r));
                 }
                 continue;
@@ -289,7 +305,7 @@ pub fn run(
                         let elapsed = started.elapsed().as_secs_f64() * 1000.;
                         governor.observe(elapsed, 1000. / p.profile.fps.num as f64);
                         let recibo = gate.plan.recibo();
-                        emit(serde_json::json!({"type":"frame","id":r.id,"generation":g,"frame":r.frame,"path":path,"elapsed_ms":elapsed,"recommended_preview_side":governor.policy.preview_max_side,"smoothed_latency_ms":governor.ewma_ms,"cache_hits":engine.cache.hits,"cache_bytes":engine.cache.used(),"cache_evictions":engine.cache.evictions,"planificador":{"grafo_hash":recibo.grafo_hash,"arena_mib":recibo.arena_mib,"presion":recibo.presion,"cola_admitidas":recibo.cola_admitidas,"cola_canceladas":recibo.cola_canceladas,"cola_rechazadas":recibo.cola_rechazadas}}))?;
+                        emit(serde_json::json!({"type":"frame","id":r.id,"generation":g,"frame":r.frame,"path":path,"elapsed_ms":elapsed,"recommended_preview_side":governor.policy.preview_max_side,"smoothed_latency_ms":governor.ewma_ms,"cache_hits":engine.cache.hits,"cache_bytes":engine.cache.used(),"cache_evictions":engine.cache.evictions,"planificador":{"grafo_hash":recibo.grafo_hash,"arena_mib":recibo.arena_mib,"presion":recibo.presion,"cola_admitidas":recibo.cola_admitidas,"cola_canceladas":recibo.cola_canceladas,"cola_rechazadas":recibo.cola_rechazadas,"cuadros_admitidos":recibo.cuadros_admitidos,"tiles_admitidos":recibo.tiles_admitidos,"tiles_servidos":recibo.tiles_servidos,"adaptador_gpu":recibo.adaptador_gpu,"simd_elegida":format!("{:?}",recibo.simd_elegida)}}))?;
                         drop(gate);
                         if let Some(old) = last.replace(path) {
                             let _ = std::fs::remove_file(old);
@@ -350,11 +366,30 @@ mod tests {
         assert_eq!(r.frame, 9);
         assert!(!q.current(g - 1));
         assert!(q.current(g));
-        // La generación superada cayó contada en la cola transversal.
+        // La generación superada cayó contada por tiles en la
+        // cola transversal; la servida completó sus tiles.
         let recibo = q.recibo();
-        assert_eq!(recibo.cola_admitidas, 2);
-        assert_eq!(recibo.cola_canceladas, 1);
+        assert!(recibo.tiles_admitidos >= 2);
+        assert_eq!(recibo.cola_admitidas, recibo.tiles_admitidos);
+        assert_eq!(recibo.cola_canceladas * 2, recibo.tiles_admitidos);
+        assert_eq!(recibo.tiles_servidos * 2, recibo.tiles_admitidos);
+        assert_eq!(recibo.cuadros_admitidos, 2);
         assert_eq!(recibo.final_escala, 1.0);
+        q.close();
+        assert!(q.next().is_none());
+    }
+
+    #[test]
+    fn backpressure_por_tiles_rechaza_sin_cuadro_parcial() {
+        // Cuadro enorme: la retención por tiles supera cualquier
+        // arena del sensor; la petición se rechaza contada y no
+        // queda ningún tile encolado ni cuadro que servir.
+        let style = Style::default();
+        let q = Queue::new(&style, 16_384, 16_384, 33_333_333).unwrap();
+        q.submit(Request { frame: 1, id: 1 });
+        let recibo = q.recibo();
+        assert_eq!(recibo.tiles_admitidos, 0);
+        assert!(recibo.cola_rechazadas >= 1, "{recibo:?}");
         q.close();
         assert!(q.next().is_none());
     }

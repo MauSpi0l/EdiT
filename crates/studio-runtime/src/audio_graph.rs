@@ -1,11 +1,16 @@
-//! Native deterministic range mixer. Separate from the legacy production master.
-//! PCM source -> clip envelope -> track -> one subgroup bus -> master.
+//! Native deterministic range mixer. PCM source -> clip envelope ->
+//! track -> subgroup bus (dialogue/music/effects) -> BusGraph inserts/
+//! sends/PDC -> master. Layout estéreo o 5.1 real: cada bus declara su
+//! destino 5.1 (`centro`, `lr_surround` con LFE por cruce 120 Hz,
+//! `lr`, `surround`) y el recibo trae QC medido sobre el PCM entregado
+//! (pico/RMS por canal, true-peak y LUFS BS.1770 del layout).
 #![forbid(unsafe_code)]
 use super::*;
 use std::io::BufWriter;
 pub use douno_audio_analysis::grafo_consumidor::GrafoConfig;
 use douno_audio_analysis::grafo_consumidor::{construir,BusDeclarado,PuntoAutomatizacion};
-use douno_audio_analysis::loudness::ChannelLayout;
+use douno_audio_analysis::loudness::{ChannelLayout,LoudnessMeter};
+use douno_audio_analysis::true_peak::TruePeakMeter;
 fn grafo_vacio(g:&GrafoConfig)->bool{!g.activo()}
 fn layout_de(v:Option<&str>)->Result<ChannelLayout>{match v{None|Some("stereo")=>Ok(ChannelLayout::Stereo),Some("5.1")=>Ok(ChannelLayout::Surround51),Some(otro)=>Err(err(format!("Layout de bus no soportado: {otro} (stereo|5.1)")))}}
 const BLOCK:usize=1024;
@@ -24,12 +29,17 @@ pub struct Manifest{pub schema:u32,pub sample_rate:u32,pub frames:u64,pub master
  /// continuidad DSP exacta en cualquier rango.
  #[serde(default,skip_serializing_if="grafo_vacio")]pub grafo:GrafoConfig,
  /// Layout del máster: "stereo" (defecto) o "5.1". Con 5.1 la salida
- /// es PCM entrelazado de 6 canales y cada bus debe ser 5.1 (las
- /// pistas estéreo alimentan L/R declarados, resto silencio).
+ /// es PCM entrelazado de 6 canales (L R C LFE Ls Rs), cada bus es
+ /// 5.1 y las pistas estéreo se rutean según `destino_51` del bus.
  #[serde(default,skip_serializing_if="Option::is_none")]pub master_layout:Option<String>}
 #[derive(Deserialize,Serialize,Debug)]
 #[serde(deny_unknown_fields)]
-pub struct Bus{pub id:String,pub gain:f64,#[serde(default,skip_serializing_if="Option::is_none")]pub layout:Option<String>}
+pub struct Bus{pub id:String,pub gain:f64,#[serde(default,skip_serializing_if="Option::is_none")]pub layout:Option<String>,
+ /// Destino 5.1 de las pistas estéreo del bus: "lr" (defecto),
+ /// "centro" (diálogo: (L+R)/2 a C), "lr_surround" (L/R + Ls/Rs a
+ /// -6 dB + LFE por cruce paso-bajo 120 Hz a -6 dB) o "surround".
+ /// Solo válido con layout 5.1; en estéreo se rechaza nombrando.
+ #[serde(default,skip_serializing_if="Option::is_none")]pub destino_51:Option<String>}
 #[derive(Deserialize,Serialize,Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Track{pub id:String,pub bus:String,pub gain:f64,pub balance:f64,pub mute:bool,pub solo:bool,pub clips:Vec<Clip>}
@@ -39,18 +49,28 @@ pub struct Clip{pub path:PathBuf,pub sha256:String,pub at:u64,pub source_start:u
 #[derive(Serialize,Debug)]
 pub struct Meter{pub id:String,pub peak:f64,pub rms:f64}
 #[derive(Serialize,Debug)]
-pub struct GraphReport{pub inserts:Vec<String>,pub sends:usize,pub faders_automatizados:usize,pub latency_samples:usize,pub tail_samples:usize,pub master_layout:&'static str,pub latency_compensated:bool,pub processed_from_zero:bool,pub block_cache_bypassed:bool}
+pub struct BusReport{pub id:String,pub layout:&'static str,pub destino_51:Option<String>,pub latency_samples:usize}
 #[derive(Serialize,Debug)]
-pub struct Receipt{pub grafo:Option<GraphReport>,pub dsp_checkpoints:Option<super::DspCheckpointStats>,pub dsp:Option<super::audio_dsp::Report>,pub block_cache:Option<super::AudioBlockCacheStats>,pub provider:&'static str,pub manifest_sha256:String,pub output_sha256:String,pub start:u64,pub frames:u64,pub sample_rate:u32,pub channels:u32,pub tracks:usize,pub buses:usize,pub unique_sources:usize,pub peak:f64,pub rms:f64,pub clipped_samples:u64,pub track_meters:Vec<Meter>,pub bus_meters:Vec<Meter>,pub hardware_tested:bool}
+pub struct GraphReport{pub inserts:Vec<String>,pub sends:usize,pub faders_automatizados:usize,pub latency_samples:usize,pub tail_samples:usize,pub master_layout:&'static str,pub buses:Vec<BusReport>,pub latency_compensated:bool,pub processed_from_zero:bool,pub block_cache_bypassed:bool}
+/// QC medido sobre el PCM realmente entregado (tras clamp), solo en
+/// ruta de grafo: pico/RMS por canal, true-peak enlazado y loudness
+/// BS.1770 del layout. El true-peak remata con silencio declarado.
+#[derive(Serialize,Debug)]
+pub struct ChannelQc{pub nombre:&'static str,pub peak:f64,pub rms:f64}
+#[derive(Serialize,Debug)]
+pub struct QcReport{pub layout:&'static str,pub frames:u64,pub canales:Vec<ChannelQc>,pub true_peak_dbtp:Option<f64>,pub integrated_lufs:Option<f64>,pub loudness_range_lu:Option<f64>,pub clipped_samples:u64,pub fuente:&'static str}
+#[derive(Serialize,Debug)]
+pub struct Receipt{pub grafo:Option<GraphReport>,pub qc:Option<QcReport>,pub dsp_checkpoints:Option<super::DspCheckpointStats>,pub dsp:Option<super::audio_dsp::Report>,pub block_cache:Option<super::AudioBlockCacheStats>,pub provider:&'static str,pub manifest_sha256:String,pub output_sha256:String,pub start:u64,pub frames:u64,pub sample_rate:u32,pub channels:u32,pub tracks:usize,pub buses:usize,pub unique_sources:usize,pub peak:f64,pub rms:f64,pub clipped_samples:u64,pub track_meters:Vec<Meter>,pub bus_meters:Vec<Meter>,pub hardware_tested:bool}
 #[derive(Debug)]
 pub struct MeterBlock {pub at:u64,pub frames:usize,pub tracks:Vec<[f32;2]>,pub buses:Vec<[f32;2]>}
 #[derive(Default,Debug)]
-pub struct MeterTimeline {pub blocks:Vec<MeterBlock>}
+pub struct MeterTimeline {pub blocks:Vec<MeterBlock>,pub bus_channels:usize}
 impl MeterTimeline {
  fn push(&mut self,at:u64,n:usize,t:&[(f64,f64)],b:&[(f64,f64)])->Result<()>{
   if n==0||self.blocks.len()>=1500{return Err(err("Meter timeline bounds"))}
-  let cv=|v:&[(f64,f64)]|v.iter().map(|&(p,s)|[p as f32,(s/(2*n)as f64).sqrt()as f32]).collect();
-  self.blocks.push(MeterBlock{at,frames:n,tracks:cv(t),buses:cv(b)});Ok(())
+  let bus_ch=if self.bus_channels==0{2}else{self.bus_channels};
+  let cv=|v:&[(f64,f64)],ch:usize|v.iter().map(|&(p,s)|[p as f32,(s/(ch*n)as f64).sqrt()as f32]).collect::<Vec<_>>();
+  self.blocks.push(MeterBlock{at,frames:n,tracks:cv(t,2),buses:cv(b,bus_ch)});Ok(())
  }
  pub fn at_submitted(&self,submitted:u64)->Option<&MeterBlock>{
   let at=submitted.checked_sub(1)?;let b=self.blocks.get(self.blocks.partition_point(|b|b.at<=at).checked_sub(1)?)?;
@@ -90,9 +110,10 @@ fn verify_source(s:&mut SourceFile,r:&Runner,mut prefixes:Option<&mut Vec<[u8;32
 fn validate(m:&Manifest,start:u64,count:u64)->Result<()>{
     if m.schema!=1||m.sample_rate!=48000||m.frames==0||m.frames>MAX_SAMPLES||!gain(m.master_gain)||count==0||start.checked_add(count).is_none_or(|v|v>m.frames){return Err(err("Invalid graph profile or render range"))}
     if m.buses.is_empty()||m.buses.len()>16||m.tracks.is_empty()||m.tracks.len()>32{return Err(err("Graph supports 1..16 buses and 1..32 tracks"))}
-    let mut ids=HashSet::new();for b in &m.buses{if !identifier(&b.id)||!gain(b.gain)||!ids.insert(b.id.as_str()){return Err(err("Invalid or duplicate bus"))}layout_de(b.layout.as_deref())?;}
+    let mut ids=HashSet::new();for b in &m.buses{if !identifier(&b.id)||!gain(b.gain)||!ids.insert(b.id.as_str()){return Err(err("Invalid or duplicate bus"))}let layout=layout_de(b.layout.as_deref())?;
+        if let Some(d)=&b.destino_51{if layout.channels()!=6||!matches!(d.as_str(),"lr"|"centro"|"lr_surround"|"surround"){return Err(err(format!("destino_51 no válido para el bus {}: {d} (lr|centro|lr_surround|surround, solo con layout 5.1)",b.id)))}}}
     layout_de(m.master_layout.as_deref())?;m.grafo.validar().map_err(|e|err(e.to_string()))?;
-    for insert in &m.grafo.inserts{if !ids.contains(insert.bus()){return Err(err(format!("Insert on unknown bus {}",insert.bus())))}}
+    for insert in &m.grafo.inserts{if !ids.contains(insert.bus())&&insert.bus()!="master"{return Err(err(format!("Insert on unknown bus {}",insert.bus())))}}
     for send in &m.grafo.sends{if !ids.contains(send.desde.as_str())||!ids.contains(send.hacia.as_str()){return Err(err("Send between unknown buses"))}}
     for f in &m.grafo.faders{if !ids.contains(f.bus.as_str()){return Err(err("Fader automation on unknown bus"))}}
     let mut tracks=HashSet::new();let mut clips=0usize;
@@ -132,7 +153,7 @@ fn block_key(m:&Manifest,at:u64,n:usize,solo:bool,bus_idx:&[usize],source:Option
         if clips.is_empty(){json!([t.id])}else{json!([t.id,bus_idx[ti],t.gain.to_bits(),t.balance.to_bits(),m.buses[bus_idx[ti]].gain.to_bits(),clips])}
     }).collect();
     let buses:Vec<_>=m.buses.iter().map(|b|&b.id).collect();
-    key(&json!(["native_pcm_block_v2",std::env::consts::ARCH,std::env::consts::OS,at,n,m.sample_rate,m.master_gain.to_bits(),buses,tracks,m.grafo,m.master_layout,m.buses.iter().map(|b|&b.layout).collect::<Vec<_>>()]))
+    key(&json!(["native_pcm_block_v2",std::env::consts::ARCH,std::env::consts::OS,at,n,m.sample_rate,m.master_gain.to_bits(),buses,tracks,m.grafo,m.master_layout,m.buses.iter().map(|b|(&b.layout,&b.destino_51)).collect::<Vec<_>>()]))
 }
 fn combine(dst:&mut [(f64,f64)],src:&[(f64,f64)]){
     for (d,s) in dst.iter_mut().zip(src){d.0=d.0.max(s.0);d.1+=s.1;}
@@ -216,9 +237,12 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
     let graph_active=m.grafo.activo()||master_layout.channels()!=2||bus_layouts.iter().any(|l|l.channels()!=2);
     let cache_bypassed=graph_active&&(cache.is_some()||checkpoints.is_some());
     if graph_active{cache=None;checkpoints=None;}
-    if graph_active&&dsp.is_some()&&master_layout.channels()!=2{return Err(err("La cadena DSP master es estéreo; con máster 5.1 se abstiene, no se truncan canales"))}
-    if graph_active&&assist&&(master_layout.channels()!=2||dialogue.is_some_and(|j|bus_layouts[j].channels()!=2)||music.is_some_and(|j|bus_layouts[j].channels()!=2)){return Err(err("La asistencia de diálogo es estéreo; no se aplica sobre buses/máster 5.1"))}
-    if graph_active&&assist&&m.grafo.faders.iter().any(|f|f.bus=="dialogue"||f.bus=="music"){return Err(err("Asistencia de diálogo con fader automatizado en dialogue/music: composición no cableada, abstención nombrada"))}
+    // 5.1 con DSP: la asistencia de diálogo trabaja en estéreo
+    // pre-bus (antes del ruteo a centro/surrounds) y la cadena máster
+    // es multicanal enlazada; ya no hay abstención por layout.
+    // Assist + fader automatizado compone: el detector/voz trabaja
+    // pre-fader si hay curva de diálogo (la curva la aplica el grafo
+    // post-insert) y el ducking atenúa la música antes de su fader.
     let mut graph=if graph_active{
         let declared:Vec<BusDeclarado<'_>>=m.buses.iter().enumerate().map(|(i,b)|BusDeclarado{nombre:&b.id,layout:bus_layouts[i],ganancia:if assist&&Some(i)==dialogue{1.}else{b.gain}}).collect();
         Some(construir(48000,BLOCK,&declared,master_layout,m.master_gain,&m.grafo).map_err(|e|err(e.to_string()))?)
@@ -227,6 +251,29 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
     let out_channels=master_layout.channels();
     // Curvas de fader para medidores honestos post-fader.
     let fader_curves:Vec<Option<douno_audio_analysis::realtime::AutomationCurve>>=m.buses.iter().map(|b|m.grafo.faders.iter().find(|f|f.bus==b.id).map(|f|PuntoAutomatizacion::curva(&f.puntos)).transpose().map_err(|e|err(e.to_string()))).collect::<Result<Vec<_>>>()?;
+    if let Some(m)=meter.as_deref_mut(){m.bus_channels=out_channels;}
+    // Estado del cruce LFE por bus (paso-bajo 120 Hz, un polo):
+    // evoluciona desde la muestra 0 con el resto del grafo, así el
+    // rango tardío es sufijo bit a bit del render completo.
+    let mut lfe_lp=vec![0f64;m.buses.len()];
+    const LFE_ALPHA:f64=0.015_585; // 1-exp(-2*pi*120/48000)
+    let rutear=|frame:[f64;2],destino:Option<&str>,lp:&mut f64|->[f64;6]{
+        let [l,r]=frame;
+        match destino{
+            Some("centro")=>[0.,0.,(l+r)/2.,0.,0.,0.],
+            Some("lr_surround")|Some("surround")=>{
+                *lp+=LFE_ALPHA*((l+r)/2.-*lp);
+                let lfe=*lp*0.5;
+                if destino==Some("surround"){[0.,0.,0.,lfe,l,r]}else{[l,r,0.,lfe,l*0.5,r*0.5]}
+            }
+            _=>[l,r,0.,0.,0.,0.],
+        }
+    };
+    // QC sobre el PCM entregado (ruta de grafo): true-peak enlazado,
+    // LUFS BS.1770 del layout y pico/RMS por canal.
+    let mut qc_tp=graph_active.then(||TruePeakMeter::with_channels(out_channels));
+    let mut qc_loud=graph_active.then(||LoudnessMeter::new(master_layout));
+    let mut qc_peak=vec![0f64;out_channels];let mut qc_sum=vec![0f64;out_channels];
     let scratch=Temp::new(parent(out))?;let target=scratch.0.join("mix.raw");
     let mut writer=BufWriter::new(File::create(&target)?);
     let block_size=if cache.is_some(){super::audio_block_cache::BLOCK}else{BLOCK};
@@ -290,7 +337,7 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
             let mut bus_in:Vec<Vec<[f64;2]>>=buses.iter().map(|b|b[..n].to_vec()).collect();
             if assist{
                 for i in 0..n{
-                    let processed=dialogue.zip(dsp.as_mut()).map(|(j,c)|c.dialogue(buses[j][i].map(|x|x*m.buses[j].gain)));
+                    let processed=dialogue.zip(dsp.as_mut()).map(|(j,c)|{let g=if fader_curves[j].is_some(){1.}else{m.buses[j].gain};c.dialogue(buses[j][i].map(|x|x*g))});
                     if let Some((voice,attenuation))=processed{
                         if let Some(j)=dialogue{bus_in[j][i]=voice;}
                         if let Some(j)=music{
@@ -300,20 +347,30 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
                     }
                 }
             }
-            for (bi,frames) in bus_in.iter().enumerate(){
-                for (i,frame) in frames.iter().enumerate(){
-                    let g=fader_curves[bi].as_ref().map_or(m.buses[bi].gain,|c|c.value_at(at+i as u64));
-                    let values=if assist&&Some(bi)==dialogue{*frame}else{frame.map(|x|x*g)};
-                    block_buses[bi].0=block_buses[bi].0.max(values[0].abs()).max(values[1].abs());
-                    block_buses[bi].1+=values[0]*values[0]+values[1]*values[1];
-                }
-            }
-            g.grafo.begin_block(n).map_err(|e|err(e.to_string()))?;
+            // Ruteo estéreo -> layout del bus y medidores post-fader
+            // sobre todos los canales del bus (en 5.1, los 6).
+            let mut routed:Vec<Vec<[f64;6]>>=Vec::with_capacity(bus_in.len());
             for (bi,frames) in bus_in.iter().enumerate(){
                 let ch=bus_layouts[bi].channels();
+                let mut bus_frames=Vec::with_capacity(n);
                 for (i,frame) in frames.iter().enumerate(){
-                    graph_in[i*ch]=frame[0] as f32;graph_in[i*ch+1]=frame[1] as f32;
-                    for c in 2..ch{graph_in[i*ch+c]=0.;}
+                    let g=fader_curves[bi].as_ref().map_or(m.buses[bi].gain,|c|c.value_at(at+i as u64));
+                    let values=if ch==6{rutear(*frame,m.buses[bi].destino_51.as_deref(),&mut lfe_lp[bi])}else{[frame[0],frame[1],0.,0.,0.,0.]};
+                    let meter_gain=if assist&&Some(bi)==dialogue&&fader_curves[bi].is_none(){1.}else{g};
+                    for v in &values[..ch]{
+                        let v=v*meter_gain;
+                        block_buses[bi].0=block_buses[bi].0.max(v.abs());
+                        block_buses[bi].1+=v*v;
+                    }
+                    bus_frames.push(values);
+                }
+                routed.push(bus_frames);
+            }
+            g.grafo.begin_block(n).map_err(|e|err(e.to_string()))?;
+            for (bi,frames) in routed.iter().enumerate(){
+                let ch=bus_layouts[bi].channels();
+                for (i,frame) in frames.iter().enumerate(){
+                    for c in 0..ch{graph_in[i*ch+c]=frame[c] as f32;}
                 }
                 g.grafo.write_input(g.buses[bi],&graph_in[..n*ch]).map_err(|e|err(e.to_string()))?;
             }
@@ -328,15 +385,25 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
                 let mut frame:Vec<f64>=graph_out[i*out_channels..(i+1)*out_channels].iter().map(|v|*v as f64).collect();
                 if frame.iter().any(|v|!v.is_finite()){return Err(err("Nonfinite bus graph output"))}
                 if let Some(chain)=dsp.as_mut(){
-                    let stereo=chain.process([frame[0],frame[1]],&mut dsp_report,compensated>=start)?;
-                    frame[0]=stereo[0];frame[1]=stereo[1];
+                    if out_channels==2{
+                        let stereo=chain.process([frame[0],frame[1]],&mut dsp_report,compensated>=start)?;
+                        frame[0]=stereo[0];frame[1]=stereo[1];
+                    }else{
+                        chain.process_multicanal(&mut frame,&mut dsp_report,compensated>=start)?;
+                    }
                 }
                 if compensated<start{continue;}
+                let mut delivered=[0f32;6];
                 for (ch,v) in frame.iter().enumerate(){
                     block_peak=block_peak.max(v.abs());if v.abs()>1.{block_clipped+=1;}
                     let output=v.clamp(-1.,1.) as f32;block_sum+=(output as f64)*(output as f64);
+                    delivered[ch]=output;
+                    qc_peak[ch]=qc_peak[ch].max((output as f64).abs());
+                    qc_sum[ch]+=(output as f64)*(output as f64);
                     let offset=(emitted*out_channels+ch)*4;encoded[offset..offset+4].copy_from_slice(&output.to_le_bytes());
                 }
+                if let Some(tp)=qc_tp.as_mut(){tp.push_slice(&delivered[..out_channels]);}
+                if let Some(loud)=qc_loud.as_mut(){loud.feed(&delivered[..out_channels]).map_err(|e|err(e.to_string()))?;}
                 emitted+=1;
             }
             if measure{
@@ -405,13 +472,19 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
     let block_cache=cache.map(|c|std::mem::take(&mut c.stats));
     if let Some(c)=checkpoints.as_deref_mut(){c.commit(r)?;}
     let dsp_checkpoints=checkpoints.map(|c|std::mem::take(&mut c.stats));
-    let grafo_report=graph.as_ref().map(|g|GraphReport{inserts:g.inserts_aplicados.clone(),sends:m.grafo.sends.len(),faders_automatizados:m.grafo.faders.len(),latency_samples:g.grafo.latency_samples(),tail_samples:g.grafo.tail_samples(),master_layout:master_layout.name(),latency_compensated:true,processed_from_zero:true,block_cache_bypassed:cache_bypassed});
-    let receipt=Receipt{grafo:grafo_report,dsp_checkpoints,dsp:dsp.map(|_|dsp_report),block_cache,provider:if graph_active{"native_pcm_bus_graph_v2"}else{"native_pcm_range_graph_v1"},manifest_sha256:format!("{:x}",Sha256::digest(&bytes)),output_sha256:format!("{:x}",hash.finalize()),start,frames:count,sample_rate:48000,channels:out_channels as u32,tracks:m.tracks.len(),buses:m.buses.len(),unique_sources:sources.len(),peak,rms:(sum/(count*out_channels as u64)as f64).sqrt(),clipped_samples:clipped,track_meters:m.tracks.iter().zip(track_stats).map(|(t,(peak,sum))|Meter{id:t.id.clone(),peak,rms:(sum/(count*2)as f64).sqrt()}).collect(),bus_meters:m.buses.iter().zip(bus_stats).map(|(b,(peak,sum))|Meter{id:b.id.clone(),peak,rms:(sum/(count*2)as f64).sqrt()}).collect(),hardware_tested:false};
+    let grafo_report=graph.as_ref().map(|g|GraphReport{inserts:g.inserts_aplicados.clone(),sends:m.grafo.sends.len(),faders_automatizados:m.grafo.faders.len(),latency_samples:g.grafo.latency_samples(),tail_samples:g.grafo.tail_samples(),master_layout:master_layout.name(),buses:m.buses.iter().enumerate().map(|(i,b)|BusReport{id:b.id.clone(),layout:bus_layouts[i].name(),destino_51:b.destino_51.clone(),latency_samples:g.grafo.bus_latency(g.buses[i]).unwrap_or(0)}).collect(),latency_compensated:true,processed_from_zero:true,block_cache_bypassed:cache_bypassed});
+    let qc=if graph_active{
+        let mut tp=qc_tp.take().unwrap();tp.finish();
+        let loud=qc_loud.take().unwrap().finish();
+        let nombres:&[&str]=if out_channels==6{&["L","R","C","LFE","Ls","Rs"]}else{&["L","R"]};
+        Some(QcReport{layout:master_layout.name(),frames:count,canales:(0..out_channels).map(|ch|ChannelQc{nombre:nombres[ch],peak:qc_peak[ch],rms:(qc_sum[ch]/count as f64).sqrt()}).collect(),true_peak_dbtp:tp.true_peak_dbtp(),integrated_lufs:loud.integrated_lufs,loudness_range_lu:loud.loudness_range_lu,clipped_samples:clipped,fuente:"pcm_entregado_tras_clamp; true_peak_rematado_con_silencio"})
+    }else{None};
+    let receipt=Receipt{grafo:grafo_report,qc,dsp_checkpoints,dsp:dsp.map(|_|dsp_report),block_cache,provider:if graph_active{"native_pcm_bus_graph_v2"}else{"native_pcm_range_graph_v1"},manifest_sha256:format!("{:x}",Sha256::digest(&bytes)),output_sha256:format!("{:x}",hash.finalize()),start,frames:count,sample_rate:48000,channels:out_channels as u32,tracks:m.tracks.len(),buses:m.buses.len(),unique_sources:sources.len(),peak,rms:(sum/(count*out_channels as u64)as f64).sqrt(),clipped_samples:clipped,track_meters:m.tracks.iter().zip(track_stats).map(|(t,(peak,sum))|Meter{id:t.id.clone(),peak,rms:(sum/(count*2)as f64).sqrt()}).collect(),bus_meters:m.buses.iter().enumerate().zip(bus_stats).map(|((i,b),(peak,sum))|Meter{id:b.id.clone(),peak,rms:(sum/(count*bus_layouts[i].channels() as u64)as f64).sqrt()}).collect(),hardware_tested:false};
     fs::hard_link(target,out)?;Ok(receipt)
 }
 #[cfg(test)]mod tests{
     use super::*;
-    fn graph()->Manifest{Manifest{schema:1,sample_rate:48000,frames:8,master_gain:1.,buses:vec![Bus{id:"main".into(),gain:1.,layout:None}],grafo:Default::default(),master_layout:None,tracks:vec![Track{id:"voice".into(),bus:"main".into(),gain:1.,balance:0.,mute:false,solo:false,clips:vec![]}]}}
+    fn graph()->Manifest{Manifest{schema:1,sample_rate:48000,frames:8,master_gain:1.,buses:vec![Bus{id:"main".into(),gain:1.,layout:None,destino_51:None}],grafo:Default::default(),master_layout:None,tracks:vec![Track{id:"voice".into(),bus:"main".into(),gain:1.,balance:0.,mute:false,solo:false,clips:vec![]}]}}
     #[test]fn bounds_routes_and_nonfinite_rejected(){
         let mut m=graph();assert!(validate(&m,0,8).is_ok());assert!(validate(&m,u64::MAX,2).is_err());m.tracks[0].bus="missing".into();assert!(validate(&m,0,8).is_err());m.tracks[0].bus="main".into();m.tracks[0].gain=f64::NAN;assert!(validate(&m,0,8).is_err());
     }
@@ -423,7 +496,7 @@ fn render_impl(manifest:&Path,out:&Path,start:u64,count:u64,r:&Runner,mut cache:
  let r=Runner::default();let tmp=Temp::new(&env::temp_dir()).unwrap();let dir=&tmp.0;
  let source=dir.join("src.raw");let mut f=File::create(&source).unwrap();
  for _ in 0..2048{for x in [0.5f32,-0.5]{f.write_all(&x.to_le_bytes()).unwrap();}}drop(f);
- let m=Manifest{schema:1,sample_rate:48000,frames:2048,master_gain:1.,buses:vec![Bus{id:"b".into(),gain:0.5,layout:None}],grafo:Default::default(),master_layout:None,tracks:vec![Track{id:"t".into(),bus:"b".into(),gain:0.5,balance:0.,mute:false,solo:false,clips:vec![Clip{path:"src.raw".into(),sha256:hash(&source).unwrap(),at:0,source_start:0,frames:2048,gain_start:1.,gain_end:1.}]}]};
+ let m=Manifest{schema:1,sample_rate:48000,frames:2048,master_gain:1.,buses:vec![Bus{id:"b".into(),gain:0.5,layout:None,destino_51:None}],grafo:Default::default(),master_layout:None,tracks:vec![Track{id:"t".into(),bus:"b".into(),gain:0.5,balance:0.,mute:false,solo:false,clips:vec![Clip{path:"src.raw".into(),sha256:hash(&source).unwrap(),at:0,source_start:0,frames:2048,gain_start:1.,gain_end:1.}]}]};
  let manifest=dir.join("m.json");fs::write(&manifest,serde_json::to_vec(&m).unwrap()).unwrap();let cache=dir.join("cache");let mut a=MeterTimeline::default();let mut b=MeterTimeline::default();
  let ra=render_cached_metered(&manifest,&dir.join("a.raw"),0,2048,&r,&cache,64,Some(&mut a)).unwrap();
  let rb=render_cached_metered(&manifest,&dir.join("b.raw"),0,2048,&r,&cache,64,Some(&mut b)).unwrap();
@@ -443,7 +516,7 @@ mod grafo_e2e_tests{
  fn manifiesto(dir:&Path,grafo:GrafoConfig,master_layout:Option<String>,bus_layout:Option<String>)->PathBuf{
   let (_,sha)=escribir(dir,"src.raw",9600,|i|if i==1000{[0.9,0.9]}else{let v=((i as f32)*0.11).sin()*0.4;[v,v]});
   let m=Manifest{schema:1,sample_rate:48000,frames:9600,master_gain:1.,
-   buses:vec![Bus{id:"dialogue".into(),gain:1.,layout:bus_layout.clone()},Bus{id:"music".into(),gain:0.5,layout:bus_layout}],
+   buses:vec![Bus{id:"dialogue".into(),gain:1.,layout:bus_layout.clone(),destino_51:None},Bus{id:"music".into(),gain:0.5,layout:bus_layout,destino_51:None}],
    grafo,master_layout,
    tracks:vec![
     Track{id:"voz".into(),bus:"dialogue".into(),gain:1.,balance:0.,mute:false,solo:false,clips:vec![Clip{path:"src.raw".into(),sha256:sha.clone(),at:0,source_start:0,frames:9600,gain_start:1.,gain_end:1.}]},
@@ -507,12 +580,65 @@ mod grafo_e2e_tests{
   assert_eq!(receipt.channels,6);
   assert_eq!(receipt.grafo.as_ref().unwrap().master_layout,"5.1");
   let x=leer(&dir.join("51.raw"),6);assert_eq!(x.len(),9600);
-  // L/R con señal; C/LFE/Ls/Rs silencio declarado (sin upmix inventado).
+  // Sin destino_51 declarado: L/R con señal, resto silencio.
   assert!(x.iter().any(|f|f[0].abs()>0.01));
   assert!(x.iter().all(|f|f[2..].iter().all(|v|*v==0.0)));
-  // Insert estéreo sobre bus 5.1: rechazo nombrado, no truncamiento.
-  let malo:GrafoConfig=serde_json::from_value(json!({"inserts":[{"tipo":"reverb","bus":"dialogue"}]})).unwrap();
-  let manifest2=manifiesto(dir,malo,Some("5.1".into()),Some("5.1".into()));
-  assert!(render(&manifest2,&dir.join("malo.raw"),0,9600,&r).is_err());
+  // QC medido sobre el PCM entregado: 6 canales, true-peak presente.
+  let qc=receipt.qc.as_ref().expect("QC en ruta de grafo");
+  assert_eq!(qc.layout,"5.1");assert_eq!(qc.canales.len(),6);
+  assert!(qc.true_peak_dbtp.is_some());
+  assert_eq!(qc.canales[2].peak,0.0);
+  // Restauración+reverb+true-peak enlazan 5.1 (antes: rechazo).
+  let completo:GrafoConfig=serde_json::from_value(json!({"inserts":[
+   {"tipo":"restauracion","bus":"dialogue"},
+   {"tipo":"reverb","bus":"music","wet":0.4},
+   {"tipo":"true_peak","bus":"master","ceiling_dbtp":-1.5}]})).unwrap();
+  let manifest2=manifiesto(dir,completo,Some("5.1".into()),Some("5.1".into()));
+  let receipt2=render(&manifest2,&dir.join("51b.raw"),0,9600,&r).unwrap();
+  assert_eq!(receipt2.channels,6);
+  assert_eq!(receipt2.grafo.as_ref().unwrap().latency_samples,216);
+  assert!(receipt2.qc.as_ref().unwrap().true_peak_dbtp.unwrap()<=-1.5+0.1);
+ }
+
+ #[test]
+ fn ruteo_51_centro_surrounds_lfe_y_continuidad_de_rango(){
+  let r=Runner::default();let tmp=Temp::new(&env::temp_dir()).unwrap();let dir=&tmp.0;
+  // Diálogo a centro, música a lr_surround: C con diálogo, Ls/Rs a
+  // -6 dB de L/R de música y LFE con graves (fuente senoidal baja).
+  let (_,sha)=escribir(dir,"src.raw",48000,|i|{let v=((i as f32)*0.00654).sin()*0.4;[v,v]});
+  let m=Manifest{schema:1,sample_rate:48000,frames:48000,master_gain:1.,
+   buses:vec![
+    Bus{id:"dialogue".into(),gain:1.,layout:Some("5.1".into()),destino_51:Some("centro".into())},
+    Bus{id:"music".into(),gain:1.,layout:Some("5.1".into()),destino_51:Some("lr_surround".into())}],
+   grafo:serde_json::from_value(json!({"inserts":[{"tipo":"true_peak","bus":"dialogue","ceiling_dbtp":-1.0}],
+    "faders":[{"bus":"music","puntos":[{"muestra":0,"valor":1.0},{"muestra":48000,"valor":0.5}]}]})).unwrap(),
+   master_layout:Some("5.1".into()),
+   tracks:vec![
+    Track{id:"voz".into(),bus:"dialogue".into(),gain:1.,balance:0.,mute:false,solo:false,clips:vec![Clip{path:"src.raw".into(),sha256:sha.clone(),at:0,source_start:0,frames:48000,gain_start:1.,gain_end:1.}]},
+    Track{id:"mus".into(),bus:"music".into(),gain:0.5,balance:0.,mute:false,solo:false,clips:vec![Clip{path:"src.raw".into(),sha256:sha,at:0,source_start:0,frames:48000,gain_start:1.,gain_end:1.}]}]};
+  let manifest=dir.join("m51.json");fs::write(&manifest,serde_json::to_vec(&m).unwrap()).unwrap();
+  let receipt=render(&manifest,&dir.join("full51.raw"),0,48000,&r).unwrap();
+  assert_eq!(receipt.channels,6);
+  let grafo=receipt.grafo.as_ref().unwrap();
+  assert_eq!(grafo.buses[0].destino_51.as_deref(),Some("centro"));
+  assert_eq!(grafo.buses[0].latency_samples,216,"PDC: diálogo con limitador");
+  assert_eq!(grafo.latency_samples,216);
+  let qc=receipt.qc.as_ref().unwrap();
+  let nombres:Vec<_>=qc.canales.iter().map(|c|c.nombre).collect();
+  assert_eq!(nombres,["L","R","C","LFE","Ls","Rs"]);
+  for (ch,nombre) in nombres.iter().enumerate(){
+   assert!(qc.canales[ch].peak>0.01,"canal {nombre} sin señal: pico {}",qc.canales[ch].peak);
+  }
+  assert!(qc.integrated_lufs.is_some(),"LUFS 5.1 medido");
+  let x=leer(&dir.join("full51.raw"),6);
+  // Ls = 0.5 * L de música (diálogo no va a L/Ls): relación exacta
+  // salvo el fader común, que multiplica ambos igual.
+  for i in [1000usize,20000,47999]{
+   assert!((x[i][4]-0.5*x[i][0]).abs()<1e-6,"Ls/L en {i}: {} vs {}",x[i][4],x[i][0]);
+  }
+  // Continuidad DSP + cruce LFE: rango tardío = sufijo bit a bit.
+  render(&manifest,&dir.join("rango51.raw"),24000,24000,&r).unwrap();
+  let y=leer(&dir.join("rango51.raw"),6);
+  assert_eq!(y.as_slice(),&x[24000..],"rango 5.1 exacto contra render completo");
  }
 }

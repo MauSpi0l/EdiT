@@ -39,13 +39,34 @@ pub struct Mix{
     pub music_bus_gain:Option<f64>,
     /// Inserts/sends/automatización del grafo de buses realtime
     /// (restauración, reverb, limitador true-peak, ganancia) sobre
-    /// los buses dialogue/music/effects. Vacío = mezcla legacy.
+    /// los buses dialogue/music/effects y el máster (`"master"`).
+    /// Vacío = mezcla sin inserts (el layout 5.1 sigue siendo grafo).
     #[serde(default,skip_serializing_if="grafo_vacio")] pub grafo:audio_graph::GrafoConfig,
+    /// Layout de la mezcla de secuencia: "stereo" (defecto) o "5.1".
+    /// Con 5.1 los buses dialogue/music/effects son 5.1 reales:
+    /// diálogo a centro, música/efectos a L/R+Ls/Rs(-6 dB)+LFE por
+    /// cruce 120 Hz, inserts enlazados a 6 canales, PDC y
+    /// automatización por muestra, salida PCM/WAV de 6 canales con
+    /// QC medido en el informe (`mix.qc`).
+    #[serde(default,skip_serializing_if="Option::is_none")] pub master_layout:Option<String>,
     pub tracks:BTreeMap<String,TrackMix>,
     pub dialogue_envelopes:BTreeMap<String,Envelope>,
 }
 fn grafo_vacio(g:&audio_graph::GrafoConfig)->bool{!g.activo()}
-impl Default for Mix{fn default()->Self{Self{grafo:Default::default(),match_dialogue_lufs:None,strips:Default::default(),stem_role:None,cleanup_noise:None,expected_revision:None,expected_document_sha256:None,master_gain:1.,raw_dialogue:false,dsp:Default::default(),dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
+impl Mix{
+    pub fn es_51(&self)->bool{self.master_layout.as_deref()==Some("5.1")}
+    pub fn channels(&self)->usize{if self.es_51(){6}else{2}}
+}
+/// Bus de secuencia con su layout/destino según la mezcla: en 5.1
+/// diálogo a centro y música/efectos a lr_surround.
+fn bus_secuencia(id:&str,gain:f64,es_51:bool)->audio_graph::Bus{
+    if es_51{
+        audio_graph::Bus{id:id.into(),gain,layout:Some("5.1".into()),destino_51:Some(if id=="dialogue"{"centro".into()}else{"lr_surround".into()})}
+    }else{
+        audio_graph::Bus{id:id.into(),gain,layout:None,destino_51:None}
+    }
+}
+impl Default for Mix{fn default()->Self{Self{grafo:Default::default(),master_layout:None,match_dialogue_lufs:None,strips:Default::default(),stem_role:None,cleanup_noise:None,expected_revision:None,expected_document_sha256:None,master_gain:1.,raw_dialogue:false,dsp:Default::default(),dialogue_bus_gain:1.,music_bus_gain:None,tracks:BTreeMap::new(),dialogue_envelopes:BTreeMap::new()}}}
 pub fn read_mix(path:&Path)->Result<Mix>{
     const LIMIT:u64=1024*1024;
     let f=File::open(path)?;let m=f.metadata()?;
@@ -74,8 +95,9 @@ fn check_mix(m:&Mix,seq:&douno_core::project_v2::Sequence,status:&commands::Stat
     if m.expected_revision.is_some_and(|x|x!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|x|x!=&status.document_sha256){return Err(err("Stale mix controls"))}
     m.dsp.validate()?;
     m.grafo.validar().map_err(|e|err(e.to_string()))?;
+    if !matches!(m.master_layout.as_deref(),None|Some("stereo")|Some("5.1")){return Err(err("master_layout de secuencia no soportado: stereo|5.1"))}
     let buses_grafo=["dialogue","music","effects"];
-    if m.grafo.inserts.iter().any(|i|!buses_grafo.contains(&i.bus()))||m.grafo.sends.iter().any(|x|!buses_grafo.contains(&x.desde.as_str())||!buses_grafo.contains(&x.hacia.as_str()))||m.grafo.faders.iter().any(|f|!buses_grafo.contains(&f.bus.as_str())){return Err(err("El grafo de buses solo admite dialogue/music/effects en la mezcla de secuencia"))}
+    if m.grafo.inserts.iter().any(|i|!buses_grafo.contains(&i.bus())&&i.bus()!="master")||m.grafo.sends.iter().any(|x|!buses_grafo.contains(&x.desde.as_str())||!buses_grafo.contains(&x.hacia.as_str()))||m.grafo.faders.iter().any(|f|!buses_grafo.contains(&f.bus.as_str())){return Err(err("El grafo de buses solo admite dialogue/music/effects/master en la mezcla de secuencia"))}
     if m.match_dialogue_lufs.is_some_and(|t|!(-36..=-10).contains(&t)){
         return Err(err("Invalid dialogue match target"));
     }
@@ -167,6 +189,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     };
     let streaming=cleanup.as_ref().is_some_and(|c|c.declick.is_some()||c.dehum.is_some()||c.deesser.is_some()||c.noise_reduction_db.is_some()||c.target_lufs.is_some());
     if streaming&&count>super::audio_cleanup::MAX_STREAM_FRAMES{return Err(err("Limpieza por streaming: el rango supera el límite de 2 h"))}
+    if streaming&&mix.es_51(){return Err(err("Abstención de export: limpieza aprobada por streaming (estéreo, sobre la mezcla) con master_layout 5.1 no está cableada; exporta en estéreo o retira la limpieza del journal, no se publica un 5.1 limpiado por pares"))}
     // Estiramiento τ journalado del plan de corrientes: la geometría ya
     // vive en el dominio de salida y cada clip de diálogo consume
     // τ(z) − τ(a) muestras de fuente, estiradas con WSOLA determinista
@@ -186,17 +209,18 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     }else{mix};
     // Con grafo activo el estado DSP exige el prefijo desde 0
     // (continuidad exacta del rango), como con la cadena DSP.
-    let preparation_start=if (mix.dsp.active()&&!streaming)||mix.grafo.activo(){0}else{start};
+    let preparation_start=if (mix.dsp.active()&&!streaming)||mix.grafo.activo()||mix.es_51(){0}else{start};
     let tracks:Vec<_>=seq.tracks.iter().filter(|t|matches!(t.role,Role::Dialogue|Role::Music)).collect();
     if tracks.len()>32||tracks.iter().map(|t|t.items.len()).sum::<usize>()>128{return Err(err("Audio graph track/clip limit"))}
     if tracks.iter().flat_map(|t|&t.items).any(|i|!i.effects.is_empty()){return Err(err("Audio effects not adapted; cannot silently omit"))}
     let _lock=Lock::new(cache)?;let cache=fs::canonicalize(cache)?;
     let scratch=Temp::new(parent(out))?;let dir=&scratch.0;
+    let es_51=mix.es_51();
     let mut manifest=audio_graph::Manifest{schema:1,sample_rate:48000,frames:total,master_gain,
-        buses:vec![audio_graph::Bus{id:"dialogue".into(),gain:mix.dialogue_bus_gain,layout:None},audio_graph::Bus{id:"music".into(),gain:mix.music_bus_gain.unwrap_or(original.music_gain),layout:None}],grafo:mix.grafo.clone(),master_layout:None,tracks:vec![]};
+        buses:vec![bus_secuencia("dialogue",mix.dialogue_bus_gain,es_51),bus_secuencia("music",mix.music_bus_gain.unwrap_or(original.music_gain),es_51)],grafo:mix.grafo.clone(),master_layout:mix.master_layout.clone(),tracks:vec![]};
     // Un insert/send sobre effects sin material enrutado sigue
     // siendo un bus real (silencio), no un error de bus desconocido.
-    if (mix.grafo.inserts.iter().any(|i|i.bus()=="effects")||mix.grafo.sends.iter().any(|x|x.desde=="effects"||x.hacia=="effects")||mix.grafo.faders.iter().any(|f|f.bus=="effects"))&&!manifest.buses.iter().any(|b|b.id=="effects"){manifest.buses.push(audio_graph::Bus{id:"effects".into(),gain:1.,layout:None});}
+    if (mix.grafo.inserts.iter().any(|i|i.bus()=="effects")||mix.grafo.sends.iter().any(|x|x.desde=="effects"||x.hacia=="effects")||mix.grafo.faders.iter().any(|f|f.bus=="effects"))&&!manifest.buses.iter().any(|b|b.id=="effects"){manifest.buses.push(bus_secuencia("effects",1.,es_51));}
     let mut pcm24_ranges=0usize;let mut native_music_ranges=0usize;let mut map=Vec::new();let mut hits=0usize;let mut prepared=0usize;let mut used=0u64;let mut dly=None;let mut estirados=0usize;
     let mut source_alignment=HashSet::new();let mut provider=None;let mut noise_hash=None;
     let music_id=if original.music.is_empty(){None}else{Some(hash(Path::new(&original.music))?)};
@@ -223,7 +247,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
             if mix.stem_role.as_ref().is_some_and(|k|!roles.ancestors(roles.id(&i.id,&t.role)).any(|p|p==k))||!roles.enabled(&i.id,&t.role)||!audible(&ctl,solo)||!intersects(a,z,preparation_start,end){continue}
             let bus=roles.bus(&i.id,&t.role);
             let track=if bus==track.bus{&mut track}else{
-                if bus=="effects"&&!manifest.buses.iter().any(|b|b.id==bus){manifest.buses.push(audio_graph::Bus{id:bus.into(),gain:1.,layout:None});}
+                if bus=="effects"&&!manifest.buses.iter().any(|b|b.id==bus){manifest.buses.push(bus_secuencia(bus,1.,es_51));}
                 routed.entry(bus).or_insert_with(||audio_graph::Track{id:format!("track_{ti}_{bus}"),bus:bus.into(),gain:ctl.gain,balance:ctl.balance,mute:false,solo:ctl.solo,clips:vec![]})
             };
             let file=format!("source-{prepared}.raw");let target=dir.join(&file);
@@ -361,7 +385,7 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audio export"))}
     let controls_sha256=key(mix)?;
     let output_sha256=hash(&final_pcm)?;
-    let result=json!({"audio_cleanup_registro":limpieza.as_ref().map(|r|json!({"id":r.id,"digest":r.digest,"motivos":r.motivos})),"audio_cleanup":cleanup_report,"mezcla_aplicada":mezcla.as_ref().map(|m|json!({"gain_db":m.gain_db,"ceiling_dbtp":m.ceiling_dbtp,"origen":m.origen,"digest":m.digest,"master_gain_efectivo":master_gain,"orden":"antes_de_la_limpieza_aprobada"})),"estiramiento_aplicado":estiramiento.as_ref().map(|e|json!({"nodos":e.nodos,"origen":e.origen,"digest":e.digest,"velocidad_media":mapa_tau.as_ref().map(|m|m.velocidad_media()),"clips_dialogo_estirados":estirados,"metodo":"WSOLA determinista (granos 1024, salto 256, rango seguro [0,5x, 2x])","raw_dialogue_forced":raw_forced})),"output_sha256":output_sha256,"clip_match":clip_match,"provider":"journal_v2_native_range_audio","native_pcm24_ranges":pcm24_ranges,"native_music_ranges":native_music_ranges,"revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"mix_cache_bypass_reason":if mix.grafo.activo(){Some("bus_graph_stateful_inserts_process_prefix_from_zero")}else if mix.dsp.active()&&!streaming{Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
+    let result=json!({"audio_cleanup_registro":limpieza.as_ref().map(|r|json!({"id":r.id,"digest":r.digest,"motivos":r.motivos})),"audio_cleanup":cleanup_report,"mezcla_aplicada":mezcla.as_ref().map(|m|json!({"gain_db":m.gain_db,"ceiling_dbtp":m.ceiling_dbtp,"origen":m.origen,"digest":m.digest,"master_gain_efectivo":master_gain,"orden":"antes_de_la_limpieza_aprobada"})),"estiramiento_aplicado":estiramiento.as_ref().map(|e|json!({"nodos":e.nodos,"origen":e.origen,"digest":e.digest,"velocidad_media":mapa_tau.as_ref().map(|m|m.velocidad_media()),"clips_dialogo_estirados":estirados,"metodo":"WSOLA determinista (granos 1024, salto 256, rango seguro [0,5x, 2x])","raw_dialogue_forced":raw_forced})),"output_sha256":output_sha256,"clip_match":clip_match,"provider":"journal_v2_native_range_audio","native_pcm24_ranges":pcm24_ranges,"native_music_ranges":native_music_ranges,"revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"master_layout":if es_51{"5.1"}else{"stereo"},"channels":mix.channels(),"mix_cache_bypass_reason":if mix.grafo.activo()||es_51{Some("bus_graph_stateful_inserts_process_prefix_from_zero")}else if mix.dsp.active()&&!streaming{Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
     r.check()?;fs::hard_link(final_pcm,out)?;Ok(result)
 }
 
@@ -433,22 +457,38 @@ fn noise_profile(path:&Path,dir:&Path,r:&Runner)->Result<Vec<[f32;2]>>{
     Ok(frames)
 }
 
-/// Export a standards-compatible IEEE float stereo WAV from the actual cached
-/// journal mixer. No transcoder is used for the WAV container.
+/// Export a standards-compatible IEEE float WAV (stereo, or 5.1
+/// WAVE_FORMAT_EXTENSIBLE with channel mask FL FR FC LFE SL SR) from
+/// the actual cached journal mixer. No transcoder is used for the
+/// WAV container; el QC del informe viene medido sobre este PCM.
 pub fn render_wav(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,r:&Runner,budget_mib:u64,blocks:&Path,block_budget_mib:u64)->Result<Value>{
     if out.exists()||out.extension().and_then(|s|s.to_str()).is_none_or(|s|!s.eq_ignore_ascii_case("wav")){return Err(err("New WAV output required"))}
-    let bytes=count.checked_mul(8).ok_or("WAV size overflow")?;
-    let data:u32=bytes.try_into()?;let riff=data.checked_add(48).ok_or("RIFF size overflow")?;
+    let channels=mix.channels() as u64;
+    let bytes=count.checked_mul(channels*4).ok_or("WAV size overflow")?;
+    let data:u32=bytes.try_into()?;
+    let header:u32=if channels==6{72}else{48};
+    let riff=data.checked_add(header).ok_or("RIFF size overflow")?;
     let frames:u32=count.try_into()?;
     if count==0||count>48_000*timebase::MAX_SECONDS{return Err(err("WAV range outside supported duration"))}
     let scratch=Temp::new(parent(out))?;let raw=scratch.0.join("audio.raw");let path=scratch.0.join("audio.wav");
     let mut report=render_cached(journal,&raw,cache,start,count,mix,r,budget_mib,blocks,block_budget_mib)?;
+    if report["channels"].as_u64()!=Some(channels)||report["mix"]["channels"].as_u64()!=Some(channels){return Err(err("WAV channel count differs from mix layout"))}
     if fs::metadata(&raw)?.len()!=bytes{return Err(err("WAV PCM length mismatch"))}
     let mut f=File::open(&raw)?;let mut w=std::io::BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&path)?);
     w.write_all(b"RIFF")?;w.write_all(&riff.to_le_bytes())?;w.write_all(b"WAVEfmt ")?;
-    w.write_all(&16u32.to_le_bytes())?;w.write_all(&3u16.to_le_bytes())?;w.write_all(&2u16.to_le_bytes())?;
-    w.write_all(&48000u32.to_le_bytes())?;w.write_all(&384000u32.to_le_bytes())?;
-    w.write_all(&8u16.to_le_bytes())?;w.write_all(&32u16.to_le_bytes())?;
+    if channels==6{
+        w.write_all(&40u32.to_le_bytes())?;w.write_all(&0xFFFEu16.to_le_bytes())?;w.write_all(&6u16.to_le_bytes())?;
+        w.write_all(&48000u32.to_le_bytes())?;w.write_all(&1_152_000u32.to_le_bytes())?;
+        w.write_all(&24u16.to_le_bytes())?;w.write_all(&32u16.to_le_bytes())?;
+        w.write_all(&22u16.to_le_bytes())?;w.write_all(&32u16.to_le_bytes())?;
+        // FL|FR|FC|LFE|SL|SR = 5.1(side), orden L R C LFE Ls Rs.
+        w.write_all(&0x60Fu32.to_le_bytes())?;
+        w.write_all(&[0x03,0x00,0x00,0x00,0x00,0x00,0x10,0x00,0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71])?;
+    }else{
+        w.write_all(&16u32.to_le_bytes())?;w.write_all(&3u16.to_le_bytes())?;w.write_all(&2u16.to_le_bytes())?;
+        w.write_all(&48000u32.to_le_bytes())?;w.write_all(&384000u32.to_le_bytes())?;
+        w.write_all(&8u16.to_le_bytes())?;w.write_all(&32u16.to_le_bytes())?;
+    }
     w.write_all(b"fact")?;w.write_all(&4u32.to_le_bytes())?;w.write_all(&frames.to_le_bytes())?;
     w.write_all(b"data")?;w.write_all(&data.to_le_bytes())?;
     let mut remaining=bytes;let mut buf=[0u8;32768];let mut digest=Sha256::new();
@@ -459,7 +499,7 @@ pub fn render_wav(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&M
     w.flush()?;w.get_ref().sync_all()?;drop(w);
     let sha=hash(&path)?;let current=commands::status(journal)?;
     if report["revision"].as_u64()!=Some(current.revision)||report["document_sha256"].as_str()!=Some(current.document_sha256.as_str()){return Err(err("Journal changed during WAV export"))}
-    report["container"]=json!("wav_ieee_float32_stereo");report["file_sha256"]=json!(sha);
+    report["container"]=json!(if channels==6{"wav_ieee_float32_5.1_side_extensible"}else{"wav_ieee_float32_stereo"});report["file_sha256"]=json!(sha);
     r.check()?;fs::hard_link(path,out)?;Ok(report)
 }
 

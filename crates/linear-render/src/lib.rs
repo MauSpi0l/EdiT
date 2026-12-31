@@ -1,5 +1,8 @@
 //! PTS-driven reference runtime: video frames streamed with bounded application-owned buffers.
+pub mod certificacion_gpu;
 pub mod compositor;
+pub mod pipeline_color;
+pub mod capas_secuencia;
 pub mod layer_fx;
 pub mod dissolve;
 pub mod morphing;
@@ -119,7 +122,13 @@ fn scene_extra(w:usize,h:usize,tile:Option<usize>,style:&Style)->u64{
 /// scratch or spatial buffer of that size ever existed.
 fn full_frame_bytes(w:usize,h:usize,style:&Style)->u64{
  let n=w as u64*h as u64;
- n*(22+if style.needs_scratch(){16}else{0})+scene_extra(w,h,None,style)
+ // Etapas finales de cuadro completo: estado temporal + entrada/
+ // salida del pipeline (36 B/px), bytes RGB8 del plugin y render
+ // de splats acotado a 512². Se cobra, no se esconde.
+ let etapas=if style.pipeline_color.is_some(){n*36}else{0}
+  +if style.plugins_wasm.is_empty(){0}else{n*3+4*1024*1024}
+  +if style.capas_splats.is_empty(){0}else{512*512*16};
+ n*(22+if style.needs_scratch(){16}else{0})+scene_extra(w,h,None,style)+etapas
 }
 /// Resident graphics extra: RGB background 12 B/px, one ROI tile canvas
 /// 16 B/px, per-tile keys and bookkeeping. The display cache is not extra:
@@ -129,7 +138,7 @@ fn resident_extra(w:usize,h:usize)->u64{
  let tiles=(w as u64).div_ceil(GRAPHIC_TILE as u64)*(h as u64).div_ceil(GRAPHIC_TILE as u64);
  n*12+GRAPHIC_TILE as u64*GRAPHIC_TILE as u64*16+tiles*320
 }
-pub struct Engine<'a>{has_fx:bool,pair:bridge::Workspace,graphic_resident:Option<GraphicResident>,graphic_stats:GraphicsStats,graphic_extra:u64,hardware_admission:Vec<douno_media_io::gpu_decode::Admission>,hardware_layers:u64,hardware_in_frame:bool,craft:Option<craft_timeline::Pool>,craft_frames:u64,p:&'a Project,style:Style,sources:BTreeMap<String,Source>,decoders:BTreeMap<u64,Decoder>,canvas:Option<Canvas>,backend:gpu::Backend,tile_size:Option<usize>,proxy_side:Option<u32>,proxies:BTreeMap<u64,proxy::Reader>,proxy_reads:u64,bt:Vec<f32>,srgb:Vec<f32>,hdr:Option<hdr_delivery::Settings>,hdr_sdr:Vec<f32>,hdr_pq:Vec<f32>,hdr_hlg:Vec<f32>,hdr_workspace:Option<tiles::HdrWorkspace>,lut:Option<Lut3d>,default_layer:Layer,tracks:Vec<Vec<&'a Clip>>,cache:frame_cache::Cache,cache_frame:Vec<u8>,pub opens:u64,pub budget:u64,pub peak:u64,pub width:u32,pub height:u32,pub end:u64}
+pub struct Engine<'a>{has_fx:bool,pair:bridge::Workspace,graphic_resident:Option<GraphicResident>,graphic_stats:GraphicsStats,graphic_extra:u64,hardware_admission:Vec<douno_media_io::gpu_decode::Admission>,hardware_layers:u64,hardware_in_frame:bool,craft:Option<craft_timeline::Pool>,craft_frames:u64,p:&'a Project,style:Style,sources:BTreeMap<String,Source>,decoders:BTreeMap<u64,Decoder>,canvas:Option<Canvas>,backend:gpu::Backend,tile_size:Option<usize>,proxy_side:Option<u32>,proxies:BTreeMap<u64,proxy::Reader>,proxy_reads:u64,bt:Vec<f32>,srgb:Vec<f32>,hdr:Option<hdr_delivery::Settings>,hdr_sdr:Vec<f32>,hdr_pq:Vec<f32>,hdr_hlg:Vec<f32>,hdr_workspace:Option<tiles::HdrWorkspace>,lut:Option<Lut3d>,default_layer:Layer,tracks:Vec<Vec<&'a Clip>>,cache:frame_cache::Cache,cache_frame:Vec<u8>,pub opens:u64,pub budget:u64,pub peak:u64,pub width:u32,pub height:u32,pub end:u64,estado_pipeline:douno_color::reduccion_ruido::EstadoTemporal,validacion_pipeline:Option<pipeline_color::ValidacionPipeline>,ultimo_informe_pipeline:Option<pipeline_color::InformePipeline>,ultimo_cuadro_pipeline:Option<u64>,pub cuadros_pipeline:u64,plugins_compilados:Vec<douno_estabilidad::wasm_plugin::PluginWasm>,ultimos_informes_wasm:Vec<capas_secuencia::InformeCapaWasm>,ultimos_informes_splats:Vec<capas_secuencia::InformeCapaSplats>,pub cuadros_capas:u64}
 impl<'a> Engine<'a>{
  pub fn new(p:&'a Project,style:&Style,preview:Option<u32>,budget:u64,assume:bool)->Result<Self>{Self::new_mode(p,style,preview,budget,assume,false,None)}
  pub fn new_tiled(p:&'a Project,style:&Style,preview:Option<u32>,budget:u64,assume:bool)->Result<Self>{Self::new_mode(p,style,preview,budget,assume,true,None)}
@@ -141,7 +150,7 @@ impl<'a> Engine<'a>{
   for source in engine.sources.values_mut(){source.allow_seek=true;}
   Ok(engine)
  }
- fn new_mode(p:&'a Project,style:&Style,preview:Option<u32>,budget:u64,assume:bool,tiled:bool,hdr:Option<hdr_delivery::Settings>)->Result<Self>{let tiled=tiled||style.render.provider==tiles::Provider::Gpu;douno_timeline::validate_native(p)?;style.validate()?;if style.layers.values().any(|l|l.color_program.as_ref().is_some_and(|v|v.is_hdr()!=hdr.is_some())){return Err("Grade domain differs from compositor working space".into())}if style.retime.keys().any(|id|!p.tracks.iter().filter(|t|t.kind==TrackKind::Video).flat_map(|t|&t.clips).any(|c|c.id==*id)){return Err("retime references missing video clip".into())}let end=end(p)?;if preview.is_none()&&style.render.proxy_dir.is_some(){eprintln!("final export uses originals; compressed proxies are preview-only");}let(width,height)=dimensions(p,preview);let mut effective=style.clone();if preview.is_some(){let scale=width as f32/p.profile.width as f32;effective.blur*=scale;effective.spatial.radius=((effective.spatial.radius as f32*scale).round()as usize).max(1);}let style=&effective;if hdr.is_none()&&style.scene_program.as_ref().is_some_and(|p|!p.camera_sources.is_empty()||!p.raw_sources.is_empty()){return Err("Camera Log sources require HDR compositor".into())}let mut sources=BTreeMap::new();let mut tracks=vec![];let mut decoder_sum=0u64;let mut index_bytes=0u64;
+ fn new_mode(p:&'a Project,style:&Style,preview:Option<u32>,budget:u64,assume:bool,tiled:bool,hdr:Option<hdr_delivery::Settings>)->Result<Self>{if hdr.is_some()&&style.needs_full_frame(){return Err("pipeline de color/plugin WASM/splats por cuadro son etapas finales SDR; la entrega HDR PQ no las aplica ni las descarta en silencio: entrega SDR o retira la etapa".into())}let tiled=(tiled||style.render.provider==tiles::Provider::Gpu)&&!style.needs_full_frame();douno_timeline::validate_native(p)?;style.validate()?;if style.layers.values().any(|l|l.color_program.as_ref().is_some_and(|v|v.is_hdr()!=hdr.is_some())){return Err("Grade domain differs from compositor working space".into())}if style.retime.keys().any(|id|!p.tracks.iter().filter(|t|t.kind==TrackKind::Video).flat_map(|t|&t.clips).any(|c|c.id==*id)){return Err("retime references missing video clip".into())}let end=end(p)?;if preview.is_none()&&style.render.proxy_dir.is_some(){eprintln!("final export uses originals; compressed proxies are preview-only");}let(width,height)=dimensions(p,preview);let mut effective=style.clone();if preview.is_some(){let scale=width as f32/p.profile.width as f32;effective.blur*=scale;effective.spatial.radius=((effective.spatial.radius as f32*scale).round()as usize).max(1);}let style=&effective;if hdr.is_none()&&style.scene_program.as_ref().is_some_and(|p|!p.camera_sources.is_empty()||!p.raw_sources.is_empty()){return Err("Camera Log sources require HDR compositor".into())}let mut sources=BTreeMap::new();let mut tracks=vec![];let mut decoder_sum=0u64;let mut index_bytes=0u64;
   for t in p.tracks.iter().filter(|t|t.kind==TrackKind::Video){let mut track_max=0u64;let mut track_index=0u64;let mut clips:Vec<_>=t.clips.iter().collect();clips.sort_by_key(|c|c.start_frame);for c in &clips{if !sources.contains_key(&c.asset_id){let a=p.assets.iter().find(|a|a.id==c.asset_id).ok_or("missing asset")?;let camera=style.scene_program.as_ref().and_then(|p|p.camera_sources.get(&a.id)).copied();let raw=style.scene_program.as_ref().and_then(|p|p.raw_sources.get(&a.id));let s=Source::inspect_mode_camera(a,assume,preview,hdr.is_some(),camera,raw)?;if let Some(c)=&s.camera_log{index_bytes=index_bytes.checked_add((c.table.len()*4)as u64).ok_or("camera table budget overflow")?;}index_bytes=index_bytes.checked_add(s.index.pts.len()as u64*8).ok_or("index budget overflow")?;sources.insert(c.asset_id.clone(),s);}let s=&sources[&c.asset_id];track_max=track_max.max(s.working_bytes());track_index=track_index.max(s.index.pts.len()as u64*240);if let Some(r)=style.retime.get(&c.id){if c.locked{return Err("retime on locked clip".into())}if r.keys.last().unwrap().frame>=c.frames{return Err("retime key outside clip".into())}let(lo,hi)=r.bounds(c.frames-1);for v in [lo,hi]{let at=c.source_start as f64+v*SR as f64*p.profile.fps.den as f64/p.profile.fps.num as f64;if !at.is_finite()||at<0.||at>=u64::MAX as f64{return Err("retime exceeds source".into())}s.ordinal(at.floor()as u64)?;}}else{s.ordinal(crate::retime::sample(&p.profile,c,None,c.frames-1)?)?;}}decoder_sum=decoder_sum.checked_add(if preview.is_some()&&style.render.proxy_dir.is_some(){track_max*3+track_index}else{track_max}).ok_or("decode budget overflow")?;tracks.push(clips);}
   if style.scene_program.as_ref().is_some_and(|p|p.camera_sources.keys().chain(p.raw_sources.keys()).any(|id|!sources.contains_key(id))){return Err("Camera interpretation references missing source".into())}let lut_budget=if let Some(l)=&style.lut_cube{let n=std::fs::metadata(l)?.len();if n>32*1024*1024{return Err("LUT file too large".into())}n*2+4*1024*1024}else{0};let mut extra=0;
   if !style.bridges.is_empty(){
@@ -165,7 +174,7 @@ impl<'a> Engine<'a>{
   let hdr_workspace=if hdr.is_some(){Some(tiles::HdrWorkspace::new(width as usize,height as usize,tile+2*tiles::halo(style),backend.enabled())?)}else{None};
   let(hdr_sdr,hdr_pq)=hdr.as_ref().map(hdr_pipeline::tables).unwrap_or_default();let hdr_hlg=if sources.values().any(|s|s.hdr_signal==Some(hdr_pipeline::Signal::Hlg2020)){hdr_pipeline::hlg_table()}else{vec![]};
   let mut stored=style.clone();if let Some(cfg)=&hdr{for clips in &tracks{for clip in clips{if let Some(camera)=&sources[&clip.asset_id].camera_log{let scale=(cfg.white_nits/10000.)as f32;stored.layers.entry(clip.id).or_default().camera_matrix=Some(camera.matrix.map(|r|r.map(|v|v*scale)));}}}}
-   Ok(Self{has_fx,pair:Default::default(),graphic_resident:None,graphic_stats:GraphicsStats::default(),graphic_extra:scene_extra(width as usize,height as usize,tiled.then_some(tile),style),hardware_admission:Vec::new(),hardware_layers:0,hardware_in_frame:false,craft:None,craft_frames:0,p,style:stored,hdr,hdr_sdr,hdr_pq,hdr_hlg,hdr_workspace,sources,decoders:BTreeMap::new(),canvas:if tiled{None}else{Some(Canvas::new(width as usize,height as usize)?)},backend,tile_size:tiled.then_some(tile),proxy_side:preview.filter(|_|style.render.proxy_dir.is_some()),proxies:BTreeMap::new(),proxy_reads:0,bt:compositor::transfer_table(Transfer::Bt709),srgb:compositor::transfer_table(Transfer::Srgb),lut,default_layer:Layer::default(),tracks,cache:frame_cache::Cache::new(cache_budget as usize),cache_frame:Vec::new(),opens:0,budget,peak,width,height,end})
+   Ok(Self{has_fx,pair:Default::default(),graphic_resident:None,graphic_stats:GraphicsStats::default(),graphic_extra:scene_extra(width as usize,height as usize,tiled.then_some(tile),style),hardware_admission:Vec::new(),hardware_layers:0,hardware_in_frame:false,craft:None,craft_frames:0,p,style:stored,hdr,hdr_sdr,hdr_pq,hdr_hlg,hdr_workspace,sources,decoders:BTreeMap::new(),canvas:if tiled{None}else{Some(Canvas::new(width as usize,height as usize)?)},backend,tile_size:tiled.then_some(tile),proxy_side:preview.filter(|_|style.render.proxy_dir.is_some()),proxies:BTreeMap::new(),proxy_reads:0,bt:compositor::transfer_table(Transfer::Bt709),srgb:compositor::transfer_table(Transfer::Srgb),lut,default_layer:Layer::default(),tracks,cache:frame_cache::Cache::new(cache_budget as usize),cache_frame:Vec::new(),opens:0,budget,peak,width,height,end,estado_pipeline:Default::default(),validacion_pipeline:None,ultimo_informe_pipeline:None,ultimo_cuadro_pipeline:None,cuadros_pipeline:0,plugins_compilados:style.plugins_wasm.iter().map(|c|c.cargar()).collect::<Result<Vec<_>>>()?,ultimos_informes_wasm:vec![],ultimos_informes_splats:vec![],cuadros_capas:0})
  }
  /// Only the graphic overlay is replaceable; all video/color/decoder state stays resident.
  pub fn replace_graphics(&mut self,motion:douno_motion_graphics::Scene,mattes:Vec<graphic_matte::GraphicMatte>,titles:Vec<spatial_title::Title>)->Result<()>{
@@ -253,7 +262,7 @@ impl<'a> Engine<'a>{
  }
  fn active_clips(&self,f:u64)->Result<Vec<&'a Clip>>{if f>=self.end{return Err("frame outside timeline".into())}Ok(self.tracks.iter().filter_map(|t|{let i=t.partition_point(|c|c.start_frame<=f);if i==0{return None}let c=t[i-1];(f<c.start_frame+c.frames&&{let l=self.style.layers.get(&c.id).unwrap_or(&self.default_layer);compositor::animated(&l.opacity_keys,(f-c.start_frame).saturating_add(l.key_offsets[4]),l.opacity)>0.}).then_some(c)}).collect())}
  fn retain(&mut self,active:&[&Clip]){let keep:BTreeSet<_>=active.iter().map(|c|c.id).collect();self.decoders.retain(|id,_|keep.contains(id));self.proxies.retain(|id,_|keep.contains(id));}
- pub fn frame(&mut self,f:u64,cancel:&dyn Fn()->bool)->Result<&Canvas>{self.hardware_in_frame=false;if cancel(){return Err("frame request cancelled".into())}if self.active_bridge(f){return self.pair_frame(f,cancel)}if self.try_graphic_resident(f,cancel)?{return Ok(self.canvas.as_ref().ok_or("Resident canvas missing")?)}let active=self.active_clips(f)?;self.retain(&active);if let Some(pool)=&mut self.craft{pool.begin_frame(active.iter().filter(|c|self.sources[&c.asset_id].craft_eligible()).map(|c|c.asset_id.as_str()));}let canvas=self.canvas.as_mut().ok_or("tiled engine requires frame_bytes")?;canvas.clear();
+ pub fn frame(&mut self,f:u64,cancel:&dyn Fn()->bool)->Result<&Canvas>{self.hardware_in_frame=false;if cancel(){return Err("frame request cancelled".into())}if self.active_bridge(f){return self.pair_frame(f,cancel)}if !self.style.needs_full_frame()&&self.try_graphic_resident(f,cancel)?{return Ok(self.canvas.as_ref().ok_or("Resident canvas missing")?)}let active=self.active_clips(f)?;self.retain(&active);if let Some(pool)=&mut self.craft{pool.begin_frame(active.iter().filter(|c|self.sources[&c.asset_id].craft_eligible()).map(|c|c.asset_id.as_str()));}let canvas=self.canvas.as_mut().ok_or("tiled engine requires frame_bytes")?;canvas.clear();
  for c in active{if cancel(){return Err("frame request cancelled".into())}let s=&self.sources[&c.asset_id];let sample=crate::retime::sample(&self.p.profile,c,self.style.retime.get(&c.id),f-c.start_frame)?;let ordinal=s.ordinal(sample)?;let table=if s.color_authority.raster.sdr_transfer()==Some(Transfer::Srgb){&self.srgb}else{&self.bt};let layer=self.style.layers.get(&c.id).unwrap_or(&self.default_layer);let group=self.style.clip_groups.get(&c.id).and_then(|g|self.style.groups.get(g)).map_or(&[][..],Vec::as_slice);
  if let Some(side)=self.proxy_side{if !self.proxies.contains_key(&c.id){self.proxies.insert(c.id,proxy::Reader::open(s,self.style.render.proxy_dir.as_deref().ok_or("proxy root missing")?,side)?);}let d=self.proxies.get_mut(&c.id).unwrap();d.load(ordinal,s.bytes())?;self.proxy_reads+=1;canvas.layer_group(Image{raw:&d.raw,width:s.w,height:s.h,transfer:table},layer,f-c.start_frame,group);continue}
  if let Some(pool)=&mut self.craft{
@@ -283,7 +292,50 @@ impl<'a> Engine<'a>{
   canvas.motion_style(&self.style,f,cancel)?;
   if cancel(){return Err("frame request cancelled".into())}
   if let Some(r)=&mut self.graphic_resident{r.frame=resident_frame;}
-  Ok(canvas)}
+  self.etapas_finales(f)?;
+  Ok(self.canvas.as_ref().ok_or("Canvas missing")?)}
+ /// Etapas finales de cuadro completo en orden declarado: splats
+ /// con cámara del cuadro → plugin WASM aislado → pipeline de
+ /// color. Mismo camino en preview/proof/entrega SDR.
+ pub(crate) fn etapas_finales(&mut self,f:u64)->Result<()>{
+  if !self.style.needs_full_frame(){return Ok(())}
+  let (w,h)=(self.width as usize,self.height as usize);
+  self.ultimos_informes_splats.clear();
+  for capa in &self.style.capas_splats{
+   if capa.activa(f){
+    let canvas=self.canvas.as_mut().ok_or("Canvas missing")?;
+    let informe=capa.aplicar(f,&mut canvas.pixels,w,h)?;
+    self.ultimos_informes_splats.push(informe);
+   }
+  }
+  self.ultimos_informes_wasm.clear();
+  for (capa,plugin) in self.style.plugins_wasm.iter().zip(&self.plugins_compilados){
+   if capa.activa(f){
+    let canvas=self.canvas.as_mut().ok_or("Canvas missing")?;
+    let informe=capa.aplicar(plugin,&mut canvas.pixels)?;
+    self.ultimos_informes_wasm.push(informe);
+   }
+  }
+  if !self.ultimos_informes_splats.is_empty()||!self.ultimos_informes_wasm.is_empty(){self.cuadros_capas+=1;}
+  if let Some(pipeline)=&self.style.pipeline_color{
+   if self.validacion_pipeline.is_none(){self.validacion_pipeline=Some(pipeline.validacion()?);}
+   let secuencial=self.ultimo_cuadro_pipeline==Some(f.wrapping_sub(1))||(self.ultimo_cuadro_pipeline.is_none()&&f==0);
+   if !secuencial{self.estado_pipeline.reiniciar();}
+   let validacion=self.validacion_pipeline.as_ref();
+   let canvas=self.canvas.as_mut().ok_or("Canvas missing")?;
+   let mut informe=pipeline.ejecutar_sobre_lienzo(&mut canvas.pixels,w,&mut self.estado_pipeline,validacion)?;
+   if !secuencial{informe.continuidad="reinicio_por_salto".into();}
+   self.ultimo_informe_pipeline=Some(informe);
+   self.ultimo_cuadro_pipeline=Some(f);
+   self.cuadros_pipeline+=1;
+  }
+  Ok(())
+ }
+ /// Informe del pipeline del último cuadro producido (medido en
+ /// salida: trim/scopes/ΔE2000/ACES-OCIO), si hay pipeline.
+ pub fn informe_pipeline(&self)->Option<&pipeline_color::InformePipeline>{self.ultimo_informe_pipeline.as_ref()}
+ pub fn informes_wasm(&self)->&[capas_secuencia::InformeCapaWasm]{&self.ultimos_informes_wasm}
+ pub fn informes_splats(&self)->&[capas_secuencia::InformeCapaSplats]{&self.ultimos_informes_splats}
  pub fn frame_bytes(&mut self,f:u64,display:bool,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{self.frame_bytes_inner(f,display,false,false,&[],None,None,out,cancel)}
  /// Absolute linear Rec2020 float32, RGB interleaved little endian, no tone mapping.
  /// Band anchor = number of native video tracks below the band, including gaps.
@@ -366,7 +418,7 @@ impl<'a> Engine<'a>{
   }
   if strict&&admitted==0{return Err("no source qualified for strict hardware preview".into())}Ok(())
  }
- pub fn reset_decoders(&mut self){if let Some(r)=&mut self.graphic_resident{r.frame=None;if let Some(rgb)=&mut r.display{rgb.clear();}}self.decoders.clear();self.proxies.clear();if let Some(p)=&mut self.craft{p.clear();}}
+ pub fn reset_decoders(&mut self){if let Some(r)=&mut self.graphic_resident{r.frame=None;if let Some(rgb)=&mut r.display{rgb.clear();}}self.decoders.clear();self.proxies.clear();if let Some(p)=&mut self.craft{p.clear();}self.estado_pipeline.reiniciar();self.ultimo_cuadro_pipeline=None;}
  /// Explicit experimental SDR monitor only, never proof, HDR, proxy or tiled export.
  pub fn enable_craft_timeline_preview(&mut self)->Result<()>{if self.tile_size.is_some()||self.hdr.is_some()||self.proxy_side.is_some()||self.opens!=0||self.sources.values().any(|s|!s.allow_seek){return Err("Craft timeline requires fresh original fast-preview engine".into())}if self.craft.is_some(){return Err("Craft preview already configured".into())}let pool=craft_timeline::Pool::new(self.budget.saturating_sub(self.peak))?;self.peak=self.peak.checked_add(pool.reserved()).ok_or("Craft budget overflow")?;self.craft=Some(pool);Ok(())}
  pub fn craft_preview_frames(&self)->u64{self.craft_frames}

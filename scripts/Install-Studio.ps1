@@ -16,7 +16,8 @@ param(
  [string]$Ffmpeg,
  [string]$Ffprobe,
  [string]$SpeechRoot,
- [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedSpeechSha256
+ [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedSpeechSha256,
+ [switch]$RequireSignature
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -110,6 +111,15 @@ try {
  [IO.Directory]::Move($stage,$dest)
 } finally {
  if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+}
+# Signature state is declared, never faked: -RequireSignature
+# fails closed unless both binaries carry a valid Authenticode
+# signature (see scripts/Sign-Studio.ps1, ready for keys).
+$signatures = @($exe, $presenter) | ForEach-Object { Get-AuthenticodeSignature -LiteralPath $_ }
+$unsigned = @($signatures | Where-Object { $_.Status -ne 'Valid' })
+if ($unsigned.Count -gt 0) {
+ if ($RequireSignature) { throw 'Signature required but binaries are not validly signed; refusing install (no faked signature)' }
+ Write-Warning 'Installed UNSIGNED (declared): binaries carry no valid Authenticode signature yet.'
 }
 if (-not $ff) { Write-Warning 'Installed without FFmpeg: native engine only; declared frontier formats will abstain by name. Reinstall with -Ffmpeg/-Ffprobe to register the optional provider.' }
 Write-Output $dest

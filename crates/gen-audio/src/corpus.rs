@@ -468,7 +468,7 @@ impl PrecisionPeso {
 
 pub const GRUPO_CUANTIZACION: usize = 64;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TensorCuantizado {
     pub precision: PrecisionPeso,
     pub longitud: usize,

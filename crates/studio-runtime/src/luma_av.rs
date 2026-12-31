@@ -28,6 +28,7 @@ impl Audio{
  }
  pub fn stats(&self)->Value{json!({"requests":self.stats.requests,"window_hits":self.stats.window_hits,"window_renders":self.stats.window_renders,"render_us":self.stats.render_us,"last_batch_us":self.stats.last_batch_us,"last_video_us":self.stats.last_video_us,"last_audio_us":self.stats.last_audio_us,"resident_windows":self.windows.len(),"resident_pcm_bytes":self.windows.iter().map(|w|w.pcm.len()).sum::<usize>(),"window_frames":WINDOW,"max_windows":MAX_WINDOWS,"scheduler":self.plan,"preparation":self.metrics.report()})}
  fn ensure(&mut self,j:&Path,identity:&str,a:u64,z:u64,mix:&sequence_audio::Mix,plan:&av_scheduler::Plan,clock:timebase::Clock)->Result<()>{
+  if mix.es_51(){return Err(err("Monitor A/V es estéreo; con master_layout 5.1 exporta la mezcla 5.1 o monitoriza en estéreo, no se reinterpretan 6 canales"))}
   if let Some(i)=self.windows.iter().position(|w|w.start==a&&w.end==z&&w.identity==identity){let w=self.windows.remove(i).unwrap();self.windows.push_back(w);self.stats.window_hits=self.stats.window_hits.saturating_add(1);return Ok(())}
   let timer=Instant::now();
   if self.cache.is_none(){self.cache=Some(Temp::new(&env::temp_dir())?)}

@@ -254,6 +254,20 @@ pub fn grafo_desde_opciones(p: &Project, opciones: &OpcionesNativas) -> Result<G
         );
         actual = empujar(&mut nodos, nodo);
     }
+    if opciones.pipeline_color.is_some()
+        || !opciones.plugins_wasm.is_empty()
+        || !opciones.capas_splats.is_empty()
+    {
+        let nodo = opaca(
+            "etapas_finales".into(),
+            huella_texto(&format!(
+                "{:?}:{:?}:{:?}",
+                opciones.pipeline_color, opciones.plugins_wasm, opciones.capas_splats
+            )),
+            actual,
+        );
+        actual = empujar(&mut nodos, nodo);
+    }
     if !opciones.titulos.is_empty() || opciones.subtitulos_quemados {
         let nodo = opaca(
             "titulos".into(),

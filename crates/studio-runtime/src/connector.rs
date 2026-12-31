@@ -85,17 +85,20 @@ impl Drop for Encoder{fn drop(&mut self){if let Some(c)=&mut self.0{let _=c.kill
 /// Bounded RGB48 streaming. The original Engine owns source decoding and tile rendering.
 pub fn render_video(p:&Project,s:&Shot,w:u32,h:u32,dir:&Path,r:&Runner)->Result<()> {
     let (timeline,style)=prepare(p,s,w,h)?;
-    encode_timeline(&timeline,&style,p.assume_sdr,s.frames,dir,r)
+    encode_timeline(&timeline,&style,p.assume_sdr,s.frames,dir,r).map(|_|())
 }
 
 /// One persistent encoder and compositor, shared by the legacy and V2 routes.
-pub(crate) fn encode_timeline(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner)->Result<()> {encode_mode(timeline,style,assume_sdr,frames,dir,r,None)}
-pub(crate) fn encode_hdr_timeline(timeline:&core::Project,style:&Style,frames:u64,dir:&Path,r:&Runner,cfg:&linear::hdr_delivery::Settings)->Result<()>{encode_mode(timeline,style,false,frames,dir,r,Some(cfg))}
-fn encode_mode(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>)->Result<()> {
+pub(crate) fn encode_timeline(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner)->Result<Value> {encode_mode(timeline,style,assume_sdr,frames,dir,r,None)}
+pub(crate) fn encode_hdr_timeline(timeline:&core::Project,style:&Style,frames:u64,dir:&Path,r:&Runner,cfg:&linear::hdr_delivery::Settings)->Result<Value>{encode_mode(timeline,style,false,frames,dir,r,Some(cfg))}
+fn encode_mode(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>)->Result<Value> {
     let mut engine=if let Some(cfg)=hdr{linear::Engine::new_hdr(timeline,style,linear::budget_default(),cfg)?}else{linear::Engine::new_tiled(timeline,style,None,linear::budget_default(),assume_sdr)?};
     if engine.end!=frames{return Err(err("Timeline and delivery duration differ"))}
     encode_rgb48(timeline,frames,dir,r,if hdr.is_some(){Some(linear::hdr_pipeline::DeliveryTarget::Pq)}else{None},|f,rgb|engine.frame_bytes(f,false,rgb,&||r.cancel.load(Ordering::Relaxed)))?;
-    engine.verify_sources()?;Ok(())
+    engine.verify_sources()?;
+    // Informe medido de las etapas finales (último cuadro): pipeline
+    // de color (trim/scopes/ΔE2000 en salida), plugins WASM y splats.
+    Ok(json!({"pipeline_color":engine.informe_pipeline(),"cuadros_pipeline":engine.cuadros_pipeline,"plugins_wasm":engine.informes_wasm(),"splats":engine.informes_splats(),"cuadros_capas":engine.cuadros_capas}))
 }
 /// Shared persistent encoder for legacy SDR, native PQ, and heterogeneous
 /// 10-bit delivery. Closure must supply exact RGB48 frame bytes.

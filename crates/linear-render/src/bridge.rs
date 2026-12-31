@@ -351,6 +351,7 @@ impl Engine<'_> {
                 d.clear();
             }
         }
-        Ok(canvas)
+        self.etapas_finales(f)?;
+        Ok(self.canvas.as_ref().ok_or("Canvas missing")?)
     }
 }

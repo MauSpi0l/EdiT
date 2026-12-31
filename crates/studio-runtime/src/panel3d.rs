@@ -255,18 +255,21 @@ pub fn escenas_de_registros(
             escenas.push(escena);
             continue;
         }
-        // Gaussian Splatting: render de splats al ángulo aprobado,
-        // mismo camino preview/entrega que scene3d.
+        // Gaussian Splatting ya no se hornea como textura de escena:
+        // se renderiza por cuadro como capa (`superficie_splats::
+        // capas_de_registros` → Style/entrega nativa). Aquí solo se
+        // valida el rango para que ninguna ruta lo descarte en
+        // silencio si olvida recoger la capa.
         if r.clase == "splats" {
             let p: super::superficie_splats::PiezaSplats =
                 serde_json::from_value(r.payload.clone())?;
+            super::superficie_splats::validar_pieza(&p)?;
             if p.end > frames {
                 return Err(err(format!(
                     "Splats {} fuera de la secuencia ({} > {} frames)",
                     r.id, p.end, frames
                 )));
             }
-            escenas.push(super::superficie_splats::escena_de_pieza(&p)?);
             continue;
         }
         if r.clase != "scene3d" {

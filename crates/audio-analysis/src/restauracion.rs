@@ -17,8 +17,11 @@
 //!   construir con `max_block`. Snapshot/restore bit-exacto del
 //!   estado completo (filtros, envolvente, ganancia e informe).
 //!
-//! Frontera: estéreo 48 kHz como el resto de `cleanup`; otro layout
-//! se rechaza al insertar (el builder compara canales), no se trunca.
+//! Layouts: estéreo y 5.1 a 48 kHz. En 5.1 se procesan L/R, C (mono
+//! duplicado para el detector enlazado) y Ls/Rs con instancias
+//! independientes; el LFE pasa seco declarado (un notch de red a
+//! 50/60 Hz comería el contenido del LFE y el de-esser no tiene banda
+//! que tratar ahí). Otro layout se rechaza al insertar.
 
 #![forbid(unsafe_code)]
 use crate::cleanup::{Deesser, DeesserStream, Dehum, DehumStream};
@@ -142,13 +145,24 @@ pub fn declip(x: &mut [[f32; 2]], p: &Declip) -> std::result::Result<DeclipRepor
 // ------------------------------------------------- nodo realtime automatizado
 /// Insert de restauración: de-hum → de-esser (streams existentes) con
 /// cantidad automatizada por muestra. Latencia 0 (filtros IIR sin
-/// lookahead); cola declarada de 100 ms para el PDC.
+/// lookahead); cola declarada de 100 ms para el PDC. Se enlaza al
+/// layout del bus: estéreo un par; 5.1 tres pares (L/R, C/C, Ls/Rs)
+/// con el LFE seco declarado.
 pub struct RestauracionNode {
+    dehum_cfg: Dehum,
+    deesser_cfg: Deesser,
+    pares: Vec<ParRestauracion>,
+    /// (canal_a, canal_b) por par; canal_b == canal_a = mono (centro).
+    mapa: Vec<(usize, usize)>,
+    cantidad: AutomationCurve,
+    max_block: usize,
+    bound: bool,
+}
+
+struct ParRestauracion {
     dehum: DehumStream,
     deesser: DeesserStream,
-    cantidad: AutomationCurve,
     humedo: Vec<[f32; 2]>,
-    max_block: usize,
 }
 
 impl RestauracionNode {
@@ -174,17 +188,30 @@ impl RestauracionNode {
                 )));
             }
         }
-        Ok(Self {
-            dehum: DehumStream::new(dehum).map_err(err)?,
-            deesser: DeesserStream::new(deesser).map_err(err)?,
+        let mut node = Self {
+            dehum_cfg: *dehum,
+            deesser_cfg: *deesser,
+            pares: Vec::new(),
+            mapa: vec![(0, 1)],
             cantidad,
-            humedo: vec![[0.0; 2]; max_block],
             max_block,
+            bound: false,
+        };
+        node.pares.push(node.nuevo_par()?);
+        Ok(node)
+    }
+
+    fn nuevo_par(&self) -> Result<ParRestauracion> {
+        Ok(ParRestauracion {
+            dehum: DehumStream::new(&self.dehum_cfg).map_err(err)?,
+            deesser: DeesserStream::new(&self.deesser_cfg).map_err(err)?,
+            humedo: vec![[0.0; 2]; self.max_block],
         })
     }
 
     pub fn informe_deesser(&self) -> crate::cleanup::DeesserReport {
-        self.deesser.report
+        // El par principal (L/R o el único estéreo) manda el informe.
+        self.pares[0].deesser.report
     }
 }
 
@@ -193,7 +220,32 @@ impl AudioNode for RestauracionNode {
         "restauracion"
     }
     fn channels(&self) -> usize {
-        2
+        // 0 = sin enlazar; tras enlazar, 2 o 6 según el mapa. Un
+        // layout distinto queda en 2 y el builder lo rechaza.
+        if !self.bound {
+            0
+        } else if self.mapa.len() == 3 {
+            6
+        } else {
+            2
+        }
+    }
+    fn bind_channels(&mut self, channels: usize) {
+        if channels == 6 && self.mapa.len() == 1 {
+            // L/R, C mono, Ls/Rs; LFE (3) seco declarado.
+            self.mapa = vec![(0, 1), (2, 2), (4, 5)];
+            while self.pares.len() < 3 {
+                match self.nuevo_par() {
+                    Ok(par) => self.pares.push(par),
+                    Err(_) => break,
+                }
+            }
+            if self.pares.len() != 3 {
+                self.mapa = vec![(0, 1)];
+                self.pares.truncate(1);
+            }
+        }
+        self.bound = true;
     }
     fn latency_samples(&self) -> usize {
         0
@@ -202,47 +254,61 @@ impl AudioNode for RestauracionNode {
         4_800 // 100 ms declarados: notches Q alto + release de-esser
     }
     fn process(&mut self, block: &mut [f32], ctx: &ProcessCtx) {
-        // Contrato del builder: estéreo y bloque ≤ max_block. Si un
-        // llamador directo lo viola, no se procesa a medias ni se
-        // asigna: el bloque queda seco (visible, no corrupto).
-        if ctx.channels != 2 || block.len() / 2 > self.max_block {
+        // Contrato del builder: layout enlazado y bloque ≤ max_block.
+        // Si un llamador directo lo viola, no se procesa a medias ni
+        // se asigna: el bloque queda seco (visible, no corrupto).
+        let channels = if self.mapa.len() == 3 { 6 } else { 2 };
+        if ctx.channels != channels || block.len() / channels > self.max_block {
             return;
         }
-        let frames = block.len() / 2;
-        for (i, frame) in block.chunks_exact(2).enumerate() {
-            self.humedo[i] = [frame[0], frame[1]];
+        let frames = block.len() / channels;
+        for (par, &(a, b)) in self.pares.iter_mut().zip(&self.mapa) {
+            for i in 0..frames {
+                par.humedo[i] = [block[i * channels + a], block[i * channels + b]];
+            }
+            // Los streams validan finitud; en la ruta caliente la
+            // entrada ya viene validada por el grafo. Si aun así
+            // hubiera un no finito, el húmedo queda como estaba y la
+            // mezcla lo deja pasar: nunca pánico en el callback.
+            let _ = par.dehum.process(&mut par.humedo[..frames]);
+            let _ = par.deesser.process(&mut par.humedo[..frames]);
         }
-        // Los streams validan finitud; en la ruta caliente la entrada
-        // ya viene validada por el grafo. Si aun así hubiera un no
-        // finito, el húmedo queda como estaba y la mezcla lo deja
-        // pasar: nunca pánico en el callback.
-        let _ = self.dehum.process(&mut self.humedo[..frames]);
-        let _ = self.deesser.process(&mut self.humedo[..frames]);
-        for (i, frame) in block.chunks_exact_mut(2).enumerate() {
+        for i in 0..frames {
             let k = self
                 .cantidad
                 .value_at(ctx.start_sample + i as u64)
                 .clamp(0.0, 1.0) as f32;
             if k == 0.0 {
-                continue; // seco bit a bit
+                continue; // seco bit a bit, LFE incluido
             }
-            for ch in 0..2 {
-                frame[ch] = frame[ch] * (1.0 - k) + self.humedo[i][ch] * k;
+            for (par, &(a, b)) in self.pares.iter().zip(&self.mapa) {
+                let wet_a = par.humedo[i][0];
+                block[i * channels + a] = block[i * channels + a] * (1.0 - k) + wet_a * k;
+                if b != a {
+                    let wet_b = par.humedo[i][1];
+                    block[i * channels + b] = block[i * channels + b] * (1.0 - k) + wet_b * k;
+                }
             }
         }
     }
     fn snapshot(&self) -> Vec<u64> {
-        let mut out = self.dehum.snapshot();
-        out.extend(self.deesser.snapshot());
+        let mut out = Vec::new();
+        for par in &self.pares {
+            out.extend(par.dehum.snapshot());
+            out.extend(par.deesser.snapshot());
+        }
         out
     }
     fn restore(&mut self, state: &[u64]) -> Result<()> {
-        let n_dehum = self.dehum.snapshot().len();
-        if state.len() != n_dehum + 20 {
+        let n_dehum = self.pares[0].dehum.snapshot().len();
+        let per_par = n_dehum + 20;
+        if state.len() != per_par * self.pares.len() {
             return Err(err("Restauración: snapshot de tamaño inválido"));
         }
-        self.dehum.restore(&state[..n_dehum]).map_err(err)?;
-        self.deesser.restore(&state[n_dehum..]).map_err(err)?;
+        for (par, chunk) in self.pares.iter_mut().zip(state.chunks_exact(per_par)) {
+            par.dehum.restore(&chunk[..n_dehum]).map_err(err)?;
+            par.deesser.restore(&chunk[n_dehum..]).map_err(err)?;
+        }
         Ok(())
     }
 }
@@ -464,5 +530,50 @@ mod tests {
         let grafo = builder.compile().unwrap();
         assert_eq!(grafo.latency_samples(), 0);
         assert!(grafo.tail_samples() >= 4_800);
+    }
+
+    #[test]
+    fn restauracion_51_centro_y_surrounds_lfe_seco() {
+        // Hum 50 Hz en C y Ls, tono grave 50 Hz en LFE: C/Ls se
+        // restauran, el LFE pasa bit a bit (seco declarado).
+        let frames = 48_000usize;
+        let mut x = vec![0.0f32; frames * 6];
+        for i in 0..frames {
+            let t = i as f32 / 48_000.0;
+            let hum = 0.3 * (std::f32::consts::TAU * 50.0 * t).sin();
+            let voz = 0.2 * (std::f32::consts::TAU * 1000.0 * t).sin();
+            x[i * 6 + 2] = hum + voz; // C
+            x[i * 6 + 3] = hum; // LFE: contenido grave legítimo
+            x[i * 6 + 4] = hum + voz; // Ls
+        }
+        let original = x.clone();
+        let mut n = nodo(AutomationCurve::constant(1.0));
+        n.bind_channels(6);
+        assert_eq!(n.channels(), 6);
+        for (b, bloque) in x.chunks_mut(1024 * 6).enumerate() {
+            n.process(
+                bloque,
+                &ProcessCtx {
+                    start_sample: (b * 1024) as u64,
+                    channels: 6,
+                },
+            );
+        }
+        let energia = |x: &[f32], ch: usize| {
+            (24_000..frames)
+                .map(|i| (x[i * 6 + ch] as f64).powi(2))
+                .sum::<f64>()
+        };
+        for ch in [2usize, 4] {
+            assert!(
+                energia(&x, ch) < energia(&original, ch) * 0.55,
+                "canal {ch}: energía {} -> {}",
+                energia(&original, ch),
+                energia(&x, ch)
+            );
+        }
+        for i in 0..frames {
+            assert_eq!(x[i * 6 + 3], original[i * 6 + 3], "LFE seco en {i}");
+        }
     }
 }

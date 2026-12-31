@@ -252,6 +252,7 @@ impl DominioExperto {
                 "freeze_reverse",
                 "transition",
                 "morphing",
+                "plugin_wasm",
             ],
             Self::Motion => &[
                 "title_keyframes",
@@ -276,7 +277,7 @@ impl DominioExperto {
     /// ser clase del journal (superficies propias del editor).
     pub fn capacidades_catalogo(self) -> &'static [&'static str] {
         match self {
-            Self::Vfx => &["blend_clip", "pila_efectos", "multicamara", "plugin_wasm"],
+            Self::Vfx => &["blend_clip", "pila_efectos", "multicamara"],
             Self::Motion => &["tipografia_cinetica", "ingenieria_compositiva"],
             Self::Color => &["adjustment_layer", "film_finish", "camera_groups"],
             Self::Audio => &["mezcla", "gen_audio", "edit_voice"],

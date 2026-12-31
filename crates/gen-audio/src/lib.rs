@@ -24,6 +24,7 @@ pub mod corpus;
 pub mod foley;
 pub mod grafo;
 pub mod musical;
+pub mod pipeline_voz;
 pub mod sintesis;
 pub mod voz;
 

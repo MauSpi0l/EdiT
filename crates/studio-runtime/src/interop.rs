@@ -73,7 +73,7 @@ impl Inventario {
 pub fn abstencion_formato(nombre: &str) -> Option<String> {
     let n = nombre.to_lowercase();
     let motivo = if n.ends_with(".aaf") {
-        "AAF es línea de tiempo de Avid, no forma 3D: se reconoce e inventaría          su contenedor CFB en timeline_interchange::inventario_aaf y la semántica          de composición abstiene nombrada hasta medirla contra Avid"
+        "AAF es línea de tiempo de Avid, no forma 3D: semántica acotada          verificable en timeline_interchange::semantica_aaf          (CompositionMob/slots/clips/tiempos con inventario), sin          certificación Avid afirmada"
     } else if n.ends_with(".fcpxml") {
         "FCPXML es línea de tiempo de Final Cut, no forma 3D: lector/escritor          acotado con inventario en timeline_interchange (leer_fcpxml/export_fcpxml)"
     } else if n.ends_with(".prproj") {
@@ -110,13 +110,13 @@ pub fn alcance_interop() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             ".fcpxml",
-            "lector/escritor acotado: cortes de vídeo con tiempos racionales, huecos y lanes, con inventario firmado",
-            "títulos, transiciones, efectos y audio fuera del alcance acotado: abstención nombrada, importación en Final Cut no certificada",
+            "lector/escritor acotado con roundtrip probado: vídeo/audio conectado, huecos, lanes, roles y tiempos racionales, con inventario firmado",
+            "títulos, transiciones y efectos fuera del alcance acotado: abstención nombrada, importación en Final Cut no certificada",
         ),
         (
             ".aaf",
-            "inventario del contenedor OLE2/CFB: flujos y tamaños enumerados",
-            "modelo de objetos AAF no interpretado hasta medirlo contra Avid: no se finge la línea de tiempo",
+            "semántica acotada: CompositionMob, TimelineMobSlots, Sequence, SourceClip/Filler con tiempos racionales exactos e inventario",
+            "efectos/transiciones/esencia/diccionario abstienen nombrados; certificación Avid no afirmada",
         ),
         (
             "OBJ+MTL / glTF",
@@ -2902,7 +2902,7 @@ mod tests_abstencion_alcance {
         }
         // Línea de tiempo ajena: nombrada con su ruta alternativa.
         let aaf = abstencion_formato("montaje.aaf").unwrap();
-        assert!(aaf.contains("inventario_aaf"), "{aaf}");
+        assert!(aaf.contains("semantica_aaf"), "{aaf}");
         let fcpxml = abstencion_formato("montaje.fcpxml").unwrap();
         assert!(fcpxml.contains("leer_fcpxml"), "{fcpxml}");
         assert!(abstencion_formato("proyecto.prproj").is_some());

@@ -469,6 +469,12 @@ impl PluginWasm {
         })
     }
 
+    /// Capacidad de la memoria lineal declarada por el módulo, en
+    /// bytes: el contrato de bandas de la entrega se acota a esto.
+    pub fn capacidad_memoria(&self) -> usize {
+        self.paginas as usize * 65536
+    }
+
     /// Ejecuta `procesar(0, len)` sobre una copia en memoria lineal.
     /// Si hay trap o se agota el fuel, `datos` queda intacto.
     pub fn procesar(&self, datos: &mut [u8], fuel: u64) -> Resultado<InformeWasm> {

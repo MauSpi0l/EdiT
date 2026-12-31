@@ -5,10 +5,14 @@
 //! bloques. Sin este puente los nodos solo vivían en tests.
 //!
 //! Contrato:
-//! - Todo insert declara su bus por nombre; un bus desconocido, un
-//!   ciclo de sends o un insert estéreo sobre un bus 5.1 se rechaza
-//!   nombrando (el builder compara canales: nunca se truncan canales
-//!   en silencio).
+//! - Todo insert declara su bus por nombre; un bus desconocido o un
+//!   ciclo de sends se rechaza nombrando (el builder compara canales:
+//!   nunca se truncan canales en silencio). Restauración, reverb y
+//!   limitador true-peak se enlazan al layout del bus (estéreo o 5.1,
+//!   con el LFE tratado según cada nodo) y un insert sobre `"master"`
+//!   —si ningún bus declarado se llama así— va en el máster interno,
+//!   tras la suma de buses y antes de su fader: es el sitio del
+//!   limitador true-peak de entrega.
 //! - La automatización es por muestra absoluta (faders de bus/máster
 //!   y cantidad de restauración), no cuantizada a bloque.
 //! - La latencia declarada del grafo (limitador true-peak con
@@ -333,11 +337,13 @@ pub fn construir(
     // (los ids válidos son [A-Za-z0-9_-]).
     let master = builder.add_bus("\u{1}master", master_layout)?;
     let buscar = |nombre: &str| -> Result<BusId> {
-        buses
-            .iter()
-            .position(|b| b.nombre == nombre)
-            .map(|i| ids[i])
-            .ok_or_else(|| err(format!("grafo: bus desconocido «{nombre}»")))
+        if let Some(i) = buses.iter().position(|b| b.nombre == nombre) {
+            return Ok(ids[i]);
+        }
+        if nombre == "master" {
+            return Ok(master);
+        }
+        Err(err(format!("grafo: bus desconocido «{nombre}»")))
     };
     for (i, bus) in buses.iter().enumerate() {
         let fader = config.faders.iter().find(|f| f.bus == bus.nombre);
@@ -349,14 +355,33 @@ pub fn construir(
         builder.add_send(ids[i], master, 1.0, SendTap::PostFader)?;
     }
     for f in &config.faders {
+        if f.bus == "master" && !buses.iter().any(|b| b.nombre == "master") {
+            return Err(err(
+                "grafo: el fader de máster va en el campo master, no en faders",
+            ));
+        }
         buscar(&f.bus)?;
+    }
+    for send in &config.sends {
+        if (send.desde == "master" || send.hacia == "master")
+            && !buses.iter().any(|b| b.nombre == "master")
+        {
+            return Err(err(
+                "grafo: sends desde/hacia master no cableados; el camino principal bus→máster ya existe",
+            ));
+        }
     }
     let curva_master = if config.master.is_empty() {
         AutomationCurve::constant(master_ganancia)
     } else {
         PuntoAutomatizacion::curva(&config.master)?
     };
-    builder.set_fader(master, curva_master)?;
+    // La ganancia de máster va ANTES de los inserts de máster (como
+    // GainNode automatizado por muestra, no como fader post-insert):
+    // un limitador true-peak en el máster es el último eslabón y su
+    // techo no puede quedar deshecho por el fader de entrega.
+    builder.set_fader(master, AutomationCurve::constant(1.0))?;
+    builder.add_insert(master, Box::new(GainNode::new(curva_master)))?;
     for send in &config.sends {
         let tap = match send.tap {
             TapConfig::PreInsert => SendTap::PreInsert,
@@ -504,7 +529,7 @@ mod tests {
             layout: ChannelLayout::Surround51,
             ganancia: 1.0,
         }];
-        // Ganancia automatizada sí enlaza 5.1; reverb estéreo no.
+        // Ganancia automatizada enlaza 5.1.
         let ok: GrafoConfig = serde_json::from_str(
             r#"{"inserts":[{"tipo":"ganancia","bus":"surround","puntos":[{"muestra":0,"valor":1.0},{"muestra":100,"valor":0.0}]}]}"#,
         )
@@ -519,9 +544,36 @@ mod tests {
         // Muestra 0: ganancia 1 en los 6 canales; al final, ~0.
         assert!(g.grafo.output()[..6].iter().all(|v| *v == 0.5));
         assert!(g.grafo.output()[255 * 6..].iter().all(|v| v.abs() < 0.01));
-        let mala: GrafoConfig =
-            serde_json::from_str(r#"{"inserts":[{"tipo":"reverb","bus":"surround"}]}"#).unwrap();
-        assert!(construir(48_000, 256, &buses51, ChannelLayout::Surround51, 1.0, &mala).is_err());
+        // Restauración + reverb + true-peak enlazan 5.1 (ya no hay
+        // rechazo por insert estéreo) y el limitador puede ir en el
+        // máster interno: latencia declarada para PDC.
+        let completa: GrafoConfig = serde_json::from_str(
+            r#"{"inserts":[{"tipo":"restauracion","bus":"surround"},
+                          {"tipo":"reverb","bus":"surround","wet":0.4},
+                          {"tipo":"true_peak","bus":"master","ceiling_dbtp":-1.5}]}"#,
+        )
+        .unwrap();
+        let mut g = construir(
+            48_000,
+            256,
+            &buses51,
+            ChannelLayout::Surround51,
+            1.0,
+            &completa,
+        )
+        .unwrap();
+        assert_eq!(g.inserts_aplicados.len(), 3);
+        assert_eq!(g.grafo.latency_samples(), 216);
+        g.grafo.begin_block(256).unwrap();
+        let mut entrada = vec![0.0f32; 256 * 6];
+        for frame in entrada.chunks_exact_mut(6) {
+            frame[2] = 0.5; // diálogo en C
+            frame[3] = 0.25; // LFE
+        }
+        g.grafo.write_input(g.buses[0], &entrada).unwrap();
+        g.grafo.process(256, 0).unwrap();
+        assert_eq!(g.grafo.output().len(), 256 * 6);
+        assert!(g.grafo.output().iter().all(|v| v.is_finite()));
         // Bus 5.1 hacia máster estéreo: sin downmix silencioso.
         assert!(
             construir(

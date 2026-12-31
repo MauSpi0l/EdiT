@@ -81,11 +81,11 @@ fn reduction(level:f64,c:&Compressor)->f64{
 }
 #[derive(Debug,Default,Serialize)]
 pub struct Report{pub max_music_reduction_db:f64,pub ducked_frames:u64,pub processed_frames:u64,pub preroll_frames:u64,pub input_peak:f64,pub output_peak:f64,pub max_compressor_reduction_db:f64,pub max_limiter_reduction_db:f64,pub limiter_active_frames:u64}
-pub struct Chain{sidechain:dialogue::Sidechain,trim:f64,settings:Settings,filters:[Biquad;4],comp_gain_db:f64,limit_gain:f64,attack:f64,release:f64,limit_release:f64,ceiling:f64,makeup:f64}
+pub struct Chain{sidechain:dialogue::Sidechain,trim:f64,settings:Settings,filters:[Biquad;4],eq_por_canal:Vec<[Biquad;4]>,comp_gain_db:f64,limit_gain:f64,attack:f64,release:f64,limit_release:f64,ceiling:f64,makeup:f64}
 impl Chain{
     pub fn new(s:&Settings)->Result<Self>{
         s.validate()?;
-        Ok(Self{sidechain:dialogue::Sidechain::new(&s.dialogue),trim:amp(s.output_trim_db),settings:s.clone(),filters:[s.highpass_hz.map_or_else(Biquad::identity,Biquad::highpass),Biquad::build(s.bands[0],s.filters[0]),Biquad::build(s.bands[1],s.filters[1]),Biquad::build(s.bands[2],s.filters[2])],comp_gain_db:0.,limit_gain:1.,attack:smoothing(s.compressor.attack_ms),release:smoothing(s.compressor.release_ms),limit_release:smoothing(s.limiter.release_ms),ceiling:amp(s.limiter.ceiling_db),makeup:amp(s.compressor.makeup_db)})
+        Ok(Self{sidechain:dialogue::Sidechain::new(&s.dialogue),trim:amp(s.output_trim_db),settings:s.clone(),filters:[s.highpass_hz.map_or_else(Biquad::identity,Biquad::highpass),Biquad::build(s.bands[0],s.filters[0]),Biquad::build(s.bands[1],s.filters[1]),Biquad::build(s.bands[2],s.filters[2])],eq_por_canal:Vec::new(),comp_gain_db:0.,limit_gain:1.,attack:smoothing(s.compressor.attack_ms),release:smoothing(s.compressor.release_ms),limit_release:smoothing(s.limiter.release_ms),ceiling:amp(s.limiter.ceiling_db),makeup:amp(s.compressor.makeup_db)})
     }
     /// Exact IEEE state bits; coefficients are reconstructed from validated settings.
     pub fn snapshot(&self)->[u64;STATE]{
@@ -136,6 +136,108 @@ impl Chain{
             if self.limit_gain<0.999999{report.limiter_active_frames+=1;}
         }else{report.preroll_frames+=1;}
         Ok(x)
+    }
+    /// Cadena máster multicanal (5.1: L R C LFE Ls Rs) en sitio sobre
+    /// un frame entrelazado. EQ por canal con estado propio, salvo el
+    /// LFE (índice 3 en 6 canales) que no recibe EQ de programa;
+    /// compresor con detector enlazado sin LFE y ganancia común a
+    /// todos los canales; limitador de pico de muestra enlazado
+    /// incluyendo el LFE. La asistencia de diálogo sigue siendo
+    /// estéreo pre-bus (`dialogue`), no forma parte de esta etapa.
+    pub fn process_multicanal(
+        &mut self,
+        x: &mut [f64],
+        report: &mut Report,
+        measure: bool,
+    ) -> Result<()> {
+        if x.is_empty() || x.len() > 8 || x.iter().any(|v| !v.is_finite()) {
+            return Err(err("Nonfinite DSP input"));
+        }
+        let channels = x.len();
+        let lfe = if channels == 6 { Some(3) } else { None };
+        let input = x.iter().fold(0f64, |a, v| a.max(v.abs()));
+        if self.settings.eq_enabled {
+            if self.eq_por_canal.len() != channels {
+                let s = &self.settings;
+                self.eq_por_canal = (0..channels)
+                    .map(|_| {
+                        [
+                            s.highpass_hz
+                                .map_or_else(Biquad::identity, Biquad::highpass),
+                            Biquad::build(s.bands[0], s.filters[0]),
+                            Biquad::build(s.bands[1], s.filters[1]),
+                            Biquad::build(s.bands[2], s.filters[2]),
+                        ]
+                    })
+                    .collect();
+            }
+            for (ch, v) in x.iter_mut().enumerate() {
+                if Some(ch) == lfe {
+                    continue;
+                }
+                let mut mono = [*v, *v];
+                for f in &mut self.eq_por_canal[ch] {
+                    mono = f.process(mono);
+                }
+                *v = mono[0];
+            }
+        }
+        let detector = |x: &[f64]| {
+            x.iter()
+                .enumerate()
+                .filter(|(ch, _)| Some(*ch) != lfe)
+                .fold(0f64, |a, (_, v)| a.max(v.abs()))
+        };
+        if self.settings.compressor.enabled {
+            let target = reduction(db(detector(x)), &self.settings.compressor);
+            let a = if target < self.comp_gain_db {
+                self.attack
+            } else {
+                self.release
+            };
+            self.comp_gain_db = a * self.comp_gain_db + (1. - a) * target;
+            let gain = amp(self.comp_gain_db) * self.makeup;
+            for v in x.iter_mut() {
+                *v *= gain;
+            }
+        }
+        let pico = |x: &[f64]| x.iter().fold(0f64, |a, v| a.max(v.abs()));
+        if self.settings.limiter.enabled {
+            let desired = (self.ceiling / pico(x).max(1e-30)).min(1.);
+            let recovery = self.limit_release * self.limit_gain + (1. - self.limit_release);
+            self.limit_gain = desired.min(recovery);
+            for v in x.iter_mut() {
+                *v *= self.limit_gain;
+            }
+        }
+        if self.trim != 1. {
+            let g = if self.settings.limiter.enabled {
+                self.trim.min(self.ceiling / pico(x).max(1e-30))
+            } else {
+                self.trim
+            };
+            for v in x.iter_mut() {
+                *v *= g;
+            }
+        }
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(err("Nonfinite DSP output"));
+        }
+        if measure {
+            report.processed_frames += 1;
+            report.input_peak = report.input_peak.max(input);
+            report.output_peak = report.output_peak.max(pico(x));
+            report.max_compressor_reduction_db =
+                report.max_compressor_reduction_db.max(-self.comp_gain_db);
+            report.max_limiter_reduction_db =
+                report.max_limiter_reduction_db.max(-db(self.limit_gain));
+            if self.limit_gain < 0.999999 {
+                report.limiter_active_frames += 1;
+            }
+        } else {
+            report.preroll_frames += 1;
+        }
+        Ok(())
     }
 }
 #[cfg(test)]mod tests{

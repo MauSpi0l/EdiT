@@ -189,6 +189,9 @@ pub fn review(
     lang: Option<Speech>,
     r: &Runner,
 ) -> Result<Review> {
+    if mix.es_51() {
+        return Err("Revisión de ritmo/voz es estéreo; con master_layout 5.1 analiza una mezcla estéreo".into());
+    }
     let v = commands::view(j)?;
     let fps = v.document.sequence.profile.fps;
     let (first, count) = editorial::audio_range(&v.document, start, end)?;

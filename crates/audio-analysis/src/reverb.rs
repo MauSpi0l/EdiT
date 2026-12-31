@@ -1,5 +1,7 @@
-//! Algorithmic stereo reverb with RT60 derived from first principles, and
-//! a Schroeder RT60 measurement to prove it. Stereo 48 kHz.
+//! Algorithmic reverb with RT60 derived from first principles, and a
+//! Schroeder RT60 measurement to prove it. 48 kHz, estéreo y 5.1
+//! ([`Reverb51`]: el centro excita frente y surrounds, el centro sale
+//! seco para inteligibilidad y el LFE nunca recibe wet).
 //!
 //! Topology (Schroeder/Moorer family, independently implemented): eight
 //! parallel damped feedback comb filters per channel feed four series
@@ -185,6 +187,12 @@ pub struct Reverb {
 
 impl Reverb {
     pub fn new(params: ReverbParams) -> std::result::Result<Self, String> {
+        Self::with_spread(params, 0)
+    }
+    /// `spread` desplaza todas las líneas de retardo: dos instancias
+    /// con spread distinto (frente/surrounds en 5.1) decorrelacionan
+    /// sus colas aunque la excitación sea parecida.
+    fn with_spread(params: ReverbParams, spread: usize) -> std::result::Result<Self, String> {
         if !within(params.rt60_s, 0.1, 12.)
             || !within(params.damping, 0., 1.)
             || !within(params.pre_delay_ms, 0., 200.)
@@ -198,8 +206,8 @@ impl Reverb {
         Ok(Self {
             params,
             channels: [
-                Channel::new(0, params.rt60_s, params.damping),
-                Channel::new(scaled(SPREAD_44K), params.rt60_s, params.damping),
+                Channel::new(spread, params.rt60_s, params.damping),
+                Channel::new(spread + scaled(SPREAD_44K), params.rt60_s, params.damping),
             ],
             pre_delay: vec![[0.0; 2]; MAX_PRE_DELAY],
             pre_pos: 0,
@@ -345,18 +353,90 @@ impl Reverb {
     }
 }
 
-/// Adapter onto the realtime bus graph. Dry path has zero latency; the
-/// declared tail is the RT60 decay so the graph keeps rendering the room
-/// after the input stops. Non-finite samples are sanitised to 0 (the
-/// graph contract has no error channel; the core API rejects them).
+/// Reverb 5.1 (L R C LFE Ls Rs): dos salas estéreo decorrelacionadas
+/// (frente y surrounds, spread distinto) excitadas por su par más el
+/// centro a -3 dB por lado, de modo que el diálogo en C reverbera en
+/// L/R/Ls/Rs. El centro sale seco (`dry`) sin retorno wet —la
+/// inteligibilidad manda— y el LFE sale seco sin wet jamás: una cola
+/// en el LFE es barro, no sala. Latencia 0 (camino seco), cola RT60.
+pub struct Reverb51 {
+    params: ReverbParams,
+    front: Reverb,
+    surround: Reverb,
+}
+
+impl Reverb51 {
+    pub fn new(params: ReverbParams) -> std::result::Result<Self, String> {
+        // Las salas internas van solo-wet; el seco lo aplica esta capa
+        // por canal para que C/LFE queden exactamente `dry * entrada`.
+        let wet_only = ReverbParams { dry: 0.0, ..params };
+        Ok(Self {
+            params,
+            front: Reverb::with_spread(wet_only, 0)?,
+            surround: Reverb::with_spread(wet_only, scaled(47))?,
+        })
+    }
+    pub fn tail_samples(&self) -> usize {
+        self.front.tail_samples()
+    }
+    pub fn process_interleaved(&mut self, block: &mut [f32]) -> std::result::Result<(), String> {
+        if !block.len().is_multiple_of(6) {
+            return Err("reverb 5.1 interleaved length is not a multiple of 6".into());
+        }
+        if block.iter().any(|v| !v.is_finite() || v.abs() > 16.) {
+            return Err("reverb PCM nonfinite or out of range".into());
+        }
+        const CENTRE: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        for frame in block.chunks_exact_mut(6) {
+            let input = [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]];
+            let mut front = [input[0] + input[2] * CENTRE, input[1] + input[2] * CENTRE];
+            let mut surround = [input[4] + input[2] * CENTRE, input[5] + input[2] * CENTRE];
+            self.front.process(std::slice::from_mut(&mut front))?;
+            self.surround.process(std::slice::from_mut(&mut surround))?;
+            let dry = self.params.dry as f32;
+            frame[0] = input[0] * dry + front[0];
+            frame[1] = input[1] * dry + front[1];
+            frame[2] = input[2] * dry;
+            frame[3] = input[3] * dry;
+            frame[4] = input[4] * dry + surround[0];
+            frame[5] = input[5] * dry + surround[1];
+        }
+        Ok(())
+    }
+    pub fn snapshot(&self) -> Vec<u64> {
+        let mut out = self.front.snapshot();
+        out.extend(self.surround.snapshot());
+        out
+    }
+    pub fn restore(&mut self, state: &[u64]) -> Result<()> {
+        let half = self.front.snapshot_len();
+        if state.len() != 2 * half {
+            return Err(err("Invalid reverb 5.1 snapshot"));
+        }
+        self.front.restore(&state[..half])?;
+        self.surround.restore(&state[half..])
+    }
+}
+
+/// Adapter onto the realtime bus graph: se enlaza al layout del bus
+/// (estéreo o 5.1 vía [`Reverb51`]). Dry path has zero latency; the
+/// declared tail is the RT60 decay so the graph keeps rendering the
+/// room after the input stops. Non-finite samples are sanitised to 0
+/// (the graph contract has no error channel; the core API rejects them).
 pub struct ReverbNode {
+    params: ReverbParams,
     reverb: Reverb,
+    surround: Option<Reverb51>,
+    bound: bool,
 }
 
 impl ReverbNode {
     pub fn new(params: ReverbParams) -> std::result::Result<Self, String> {
         Ok(Self {
+            params,
             reverb: Reverb::new(params)?,
+            surround: None,
+            bound: false,
         })
     }
 }
@@ -366,7 +446,22 @@ impl AudioNode for ReverbNode {
         "reverb"
     }
     fn channels(&self) -> usize {
-        2
+        // 0 = sin enlazar: el builder lo enlaza al layout del bus.
+        // Un layout que no sea 2 ni 6 queda en 2 y el builder lo
+        // rechaza nombrando, sin truncar canales.
+        if self.bound && self.surround.is_some() {
+            6
+        } else if self.bound {
+            2
+        } else {
+            0
+        }
+    }
+    fn bind_channels(&mut self, channels: usize) {
+        if channels == 6 && self.surround.is_none() {
+            self.surround = Reverb51::new(self.params).ok();
+        }
+        self.bound = true;
     }
     fn latency_samples(&self) -> usize {
         0
@@ -375,32 +470,39 @@ impl AudioNode for ReverbNode {
         self.reverb.tail_samples()
     }
     fn process(&mut self, block: &mut [f32], ctx: &ProcessCtx) {
-        if ctx.channels != 2 {
-            return;
+        for v in block.iter_mut() {
+            *v = if v.is_finite() {
+                v.clamp(-16., 16.)
+            } else {
+                0.
+            };
         }
-        for frame in block.chunks_exact_mut(2) {
-            let mut f = [
-                if frame[0].is_finite() {
-                    frame[0].clamp(-16., 16.)
-                } else {
-                    0.
-                },
-                if frame[1].is_finite() {
-                    frame[1].clamp(-16., 16.)
-                } else {
-                    0.
-                },
-            ];
-            let _ = self.reverb.process(std::slice::from_mut(&mut f));
-            frame[0] = f[0];
-            frame[1] = f[1];
+        match (ctx.channels, self.surround.as_mut()) {
+            (6, Some(surround)) => {
+                let _ = surround.process_interleaved(block);
+            }
+            (2, _) => {
+                for frame in block.chunks_exact_mut(2) {
+                    let mut f = [frame[0], frame[1]];
+                    let _ = self.reverb.process(std::slice::from_mut(&mut f));
+                    frame[0] = f[0];
+                    frame[1] = f[1];
+                }
+            }
+            _ => {}
         }
     }
     fn snapshot(&self) -> Vec<u64> {
-        self.reverb.snapshot()
+        match &self.surround {
+            Some(surround) => surround.snapshot(),
+            None => self.reverb.snapshot(),
+        }
     }
     fn restore(&mut self, state: &[u64]) -> Result<()> {
-        self.reverb.restore(state)
+        match &mut self.surround {
+            Some(surround) => surround.restore(state),
+            None => self.reverb.restore(state),
+        }
     }
 }
 
@@ -748,5 +850,46 @@ mod tests {
         restored.process(&mut part[at..]).unwrap();
         assert_eq!(whole, part);
         assert!(restored.restore(&[0; 8]).is_err());
+    }
+
+    #[test]
+    fn reverb_51_centro_excita_frente_y_surrounds_lfe_seco() {
+        // Impulso solo en C y tono en LFE: la cola debe sonar en
+        // L/R/Ls/Rs, el centro sale seco bit a bit (dry=1) y el LFE
+        // jamás recibe wet.
+        let params = ReverbParams {
+            rt60_s: 0.8,
+            wet: 0.5,
+            pre_delay_ms: 0.0,
+            ..Default::default()
+        };
+        let frames = 48_000usize;
+        let mut x = vec![0.0f32; frames * 6];
+        x[2] = 1.0; // impulso en C
+        for i in 0..frames {
+            x[i * 6 + 3] = 0.25; // LFE constante
+        }
+        let original = x.clone();
+        let mut room = Reverb51::new(params).unwrap();
+        room.process_interleaved(&mut x).unwrap();
+        for ch in [0usize, 1, 4, 5] {
+            let energy: f64 = (0..frames).map(|i| (x[i * 6 + ch] as f64).powi(2)).sum();
+            assert!(energy > 1e-6, "canal {ch} sin cola: energía {energy}");
+        }
+        for i in 0..frames {
+            assert_eq!(x[i * 6 + 2], original[i * 6 + 2], "centro seco en {i}");
+            assert_eq!(x[i * 6 + 3], 0.25, "LFE seco en {i}");
+        }
+        // Frente y surrounds decorrelacionados (spread distinto).
+        let corr: f64 = (0..frames)
+            .map(|i| x[i * 6] as f64 * x[i * 6 + 4] as f64)
+            .sum();
+        let e_front: f64 = (0..frames).map(|i| (x[i * 6] as f64).powi(2)).sum();
+        let e_surr: f64 = (0..frames).map(|i| (x[i * 6 + 4] as f64).powi(2)).sum();
+        assert!(
+            corr.abs() < 0.9 * (e_front * e_surr).sqrt(),
+            "colas frente/surround demasiado correladas"
+        );
+        assert!(room.process_interleaved(&mut [0.0f32; 5]).is_err());
     }
 }

@@ -208,7 +208,9 @@ const PIPELINE_KEY:&str="_edit_color_pipeline_v1";
 /// existente (trim HDR→SDR, scopes profesionales, reducción
 /// temporal+bilateral, ACES/OCIO con ΔE2000 por etapa). Vive en el
 /// documento y entra por el journal con undo/redo exacto, como el
-/// grafo nodal. Todo opcional y declarado: sin pipeline, el
+/// grafo nodal, y se ejecuta como etapa final del render de
+/// cuadros de secuencia (preview/proof/entrega, mismo motor que el
+/// inspector). Todo opcional y declarado: sin pipeline, el
 /// inspector se abstiene nombrando; nunca se inventa un trim.
 #[derive(Clone,Debug,Default,Serialize,Deserialize,PartialEq)]
 #[serde(default,deny_unknown_fields)]
@@ -241,29 +243,19 @@ impl Default for ReduccionConfig{fn default()->Self{let p=douno_color::reduccion
 #[serde(deny_unknown_fields)]
 pub struct OcioConfig{pub config_yaml:String,pub src:String,pub dst:String}
 impl PipelineColor{
- fn params_trim(&self)->douno_color::hdr_sdr::ParametrosTrim{
-  let t=self.trim.unwrap_or_default();
-  douno_color::hdr_sdr::ParametrosTrim{blanco_sdr_nits:t.blanco_sdr_nits,rodilla_nits:t.rodilla_nits,pico_contenido_nits:t.pico_contenido_nits}
- }
- fn precision(&self)->Result<douno_color::validacion_evolucion::Precision>{
-  use douno_color::validacion_evolucion::Precision;
-  match self.precision.as_deref(){None|Some("fp32")=>Ok(Precision::F32),Some("fp16")=>Ok(Precision::Fp16),Some(otro)=>Err(err(format!("Precisión de pipeline no soportada: {otro} (fp16|fp32)")))}
- }
- pub fn validate(&self)->Result<()>{
-  self.params_trim().validar().map_err(err)?;
-  self.precision()?;
-  if let Some(r)=&self.reduccion{
-   let p=douno_color::reduccion_ruido::ParamsRuido{fuerza_temporal:r.fuerza_temporal,umbral_movimiento:r.umbral_movimiento,radio_espacial:r.radio_espacial,sigma_espacial:r.sigma_espacial,sigma_rango:r.sigma_rango};
-   if !p.valida(){return Err(err("Parámetros de reducción de ruido fuera de rango"))}
+ /// Forma ejecutable del render de secuencia (misma configuración,
+ /// un solo motor en `douno-linear-render::pipeline_color`).
+ pub fn a_render(&self)->douno_linear_render::pipeline_color::PipelineColorRender{
+  use douno_linear_render::pipeline_color as pc;
+  pc::PipelineColorRender{
+   trim:self.trim.map(|t|pc::TrimConfig{blanco_sdr_nits:t.blanco_sdr_nits,rodilla_nits:t.rodilla_nits,pico_contenido_nits:t.pico_contenido_nits}),
+   reduccion:self.reduccion.map(|r|pc::ReduccionConfig{fuerza_temporal:r.fuerza_temporal,umbral_movimiento:r.umbral_movimiento,radio_espacial:r.radio_espacial,sigma_espacial:r.sigma_espacial,sigma_rango:r.sigma_rango}),
+   ocio:self.ocio.as_ref().map(|o|pc::OcioConfig{config_yaml:o.config_yaml.clone(),src:o.src.clone(),dst:o.dst.clone()}),
+   precision:self.precision.clone(),
+   presupuesto_delta_e:self.presupuesto_delta_e,
   }
-  if let Some(o)=&self.ocio{
-   if o.config_yaml.len()>256*1024||o.src.is_empty()||o.dst.is_empty(){return Err(err("Config OCIO fuera de presupuesto o sin espacios"))}
-   let config=douno_color::ciencia::parse_config_ocio(&o.config_yaml).map_err(err)?;
-   if config.espacio(&o.src).is_none()||config.espacio(&o.dst).is_none(){return Err(err("Espacio OCIO src/dst desconocido en la config"))}
-  }
-  if let Some(p)=self.presupuesto_delta_e{if !p.is_finite()||p<=0.{return Err(err("Presupuesto ΔE2000 debe ser finito y positivo"))}}
-  Ok(())
  }
+ pub fn validate(&self)->Result<()>{self.a_render().validate()}
 }
 pub(crate) fn pipeline(d:&migration::Document)->Result<Option<PipelineColor>>{
  let Some(v)=d.settings.get(PIPELINE_KEY)else{return Ok(None)};
@@ -274,69 +266,18 @@ pub(crate) fn set_pipeline(d:&mut migration::Document,v:Option<&serde_json::Valu
  if let Some(v)=v{s.insert(PIPELINE_KEY.into(),v.clone());}else{s.remove(PIPELINE_KEY);}
  pipeline(d)?;Ok(())
 }
-/// Informe del inspector: todo medido, nada asumido. Los scopes van
-/// sobre señal sRGB codificada desde la salida lineal (dominio
-/// declarado de `medir_scopes`); el HDR de entrada no se toca.
-#[derive(Debug,Serialize)]
-pub struct InformeInspector{
- pub precision:String,
- pub hdr_preservado:bool,
- pub trim:Option<douno_color::hdr_sdr::InformeTrim>,
- pub reduccion_sigma_antes:Option<f64>,
- pub reduccion_sigma_despues:Option<f64>,
- pub error_cuantizacion_max:f64,
- pub scopes:douno_color::scopes_pro::ScopesPro,
- pub aces_ocio:douno_color::validacion_evolucion::InformeValidacion,
- pub equivalencia_preview_export:douno_color::validacion_evolucion::InformeEquivalencia,
+/// Informe medido del pipeline (inspector y render comparten tipo
+/// y motor: lo que el inspector mide es lo que la entrega produce).
+pub type InformeInspector=douno_linear_render::pipeline_color::InformePipeline;
+/// Pipeline ejecutable del documento para el render de secuencia.
+/// `None` = sin pipeline declarado (no se inventa un trim).
+pub(crate) fn pipeline_render(d:&migration::Document)->Result<Option<douno_linear_render::pipeline_color::PipelineColorRender>>{
+ Ok(pipeline(d)?.map(|p|p.a_render()))
 }
 /// Ejecuta el pipeline del documento sobre un cuadro HDR Rec.2020
-/// lineal en cd/m² y devuelve la salida lineal (SDR 709 con trim, o
-/// HDR normalizado preservado sin trim) más el informe del
-/// inspector. `estado` es el estado temporal de la reducción entre
-/// cuadros (continuidad; reiniciarlo declara un corte).
+/// lineal en cd/m² (inspector). El render de secuencia ejecuta la
+/// misma función sobre el lienzo compuesto (`Engine::etapas_finales`).
 pub fn aplicar_pipeline(d:&migration::Document,pixeles_2020_nits:&[[f64;3]],ancho:usize,estado:&mut douno_color::reduccion_ruido::EstadoTemporal)->Result<(Vec<[f32;3]>,InformeInspector)>{
  let p=pipeline(d)?.ok_or("Sin pipeline de color en la secuencia; no se inventa un trim")?;
- if ancho==0||pixeles_2020_nits.is_empty()||!pixeles_2020_nits.len().is_multiple_of(ancho){return Err(err("Geometría de cuadro inválida para el inspector"))}
- let trim_params=p.params_trim();
- // Luz lineal normalizada al blanco SDR: HDR > blanco sigue > 1.
- let mut lineal:Vec<[f32;3]>=pixeles_2020_nits.iter().map(|px|px.map(|v|(v/trim_params.blanco_sdr_nits) as f32)).collect();
- if lineal.iter().flatten().any(|v|!v.is_finite()){return Err(err("Píxel HDR no finito; no se recorta en silencio"))}
- let sigma_antes=p.reduccion.as_ref().and_then(|_|douno_color::reduccion_ruido::estimar_sigma_ruido(&lineal,ancho));
- if let Some(r)=&p.reduccion{
-  let params=douno_color::reduccion_ruido::ParamsRuido{fuerza_temporal:r.fuerza_temporal,umbral_movimiento:r.umbral_movimiento,radio_espacial:r.radio_espacial,sigma_espacial:r.sigma_espacial,sigma_rango:r.sigma_rango};
-  if !douno_color::reduccion_ruido::reducir(&mut lineal,ancho,&params,estado){return Err(err("Reducción temporal+bilateral rechazó el cuadro"))}
- }
- let sigma_despues=p.reduccion.as_ref().and_then(|_|douno_color::reduccion_ruido::estimar_sigma_ruido(&lineal,ancho));
- // Cuantización de la ruta declarada (FP16 real / FP32), medida.
- let precision=p.precision()?;
- let mut error_max=0f64;
- if precision==douno_color::validacion_evolucion::Precision::Fp16{
-  for px in &mut lineal{for v in px.iter_mut(){let q=douno_color::half::F16::from_f32(*v).to_f32();error_max=error_max.max((*v as f64-q as f64).abs());*v=q;}}
- }
- // Trim HDR→SDR sobre los nits ya reducidos/cuantizados, o HDR
- // normalizado preservado si no hay trim declarado.
- let (salida,informe_trim,hdr_preservado)=if p.trim.is_some(){
-  let nits:Vec<[f64;3]>=lineal.iter().map(|px|px.map(|v|v as f64*trim_params.blanco_sdr_nits)).collect();
-  let (sdr,informe)=douno_color::hdr_sdr::trim_hdr_a_sdr(&nits,&trim_params).map_err(err)?;
-  (sdr.iter().map(|px|px.map(|v|v as f32)).collect::<Vec<_>>(),Some(informe),false)
- }else{(lineal.clone(),None,true)};
- // Scopes profesionales sobre señal sRGB de la salida lineal.
- let senal:Vec<[f32;3]>=salida.iter().map(|px|px.map(douno_linear_render::compositor::encode_srgb)).collect();
- let scopes=douno_color::scopes_pro::medir_scopes(&senal,ancho,&douno_color::scopes_pro::ConfigScopes::default()).ok_or("Scopes rechazaron el cuadro")?;
- // ACES/OCIO ΔE2000 por etapa + equivalencia preview/export.
- let ocio=p.ocio.as_ref().map(|o|{
-  let config=douno_color::ciencia::parse_config_ocio(&o.config_yaml).map_err(err)?;
-  Ok::<_,Box<dyn std::error::Error+Send+Sync>>((config,douno_color::ciencia::TransformacionOcio::Espacio{src:o.src.clone(),dst:o.dst.clone()}))
- }).transpose()?;
- let presupuesto=douno_color::validacion_evolucion::PresupuestoError{max_por_etapa:p.presupuesto_delta_e.unwrap_or(1.0),..Default::default()};
- let carta=douno_color::validacion_evolucion::carta_referencia();
- let sin_resolver=|_:&str|None;
- let aces_ocio=douno_color::validacion_evolucion::validar_pipeline_aces_ocio(&carta,precision,ocio.as_ref().map(|(c,t)|(c,t)),&sin_resolver,&presupuesto).map_err(|e|err(e.to_string()))?;
- let equivalencia=douno_color::validacion_evolucion::equivalencia_preview_export(&carta,ocio.as_ref().map(|(c,t)|(c,t)),&sin_resolver,presupuesto.max_por_etapa).map_err(|e|err(e.to_string()))?;
- Ok((salida,InformeInspector{
-  precision:match precision{douno_color::validacion_evolucion::Precision::Fp16=>"fp16".into(),_=>"fp32".into()},
-  hdr_preservado,trim:informe_trim,
-  reduccion_sigma_antes:sigma_antes,reduccion_sigma_despues:sigma_despues,
-  error_cuantizacion_max:error_max,scopes,aces_ocio,equivalencia_preview_export:equivalencia,
- }))
+ p.a_render().ejecutar(pixeles_2020_nits,ancho,estado,None)
 }

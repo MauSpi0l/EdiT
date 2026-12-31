@@ -40,6 +40,7 @@
 //! del inventario, nunca como elección que la persona deba hacer.
 
 pub mod demosaic;
+pub mod runtime;
 pub mod sdk;
 
 #[cfg(feature = "rawler")]
@@ -775,9 +776,19 @@ pub fn decodificar_foto(path: &Path) -> ResultadoRaw<FotoRaw> {
     }
 }
 
-/// RAW de cine: nunca decodifica aquí. Inventaría el SDK instalado
-/// por la persona y se abstiene nombrando el estado exacto.
-pub fn decodificar_video(path: &Path) -> ResultadoRaw<()> {
+/// RAW de cine: decodifica solo vía el runtime opcional de la
+/// persona (helper contra su SDK, ver [`runtime`]); sin helper
+/// declarado inventaría el SDK instalado y se abstiene nombrando
+/// el estado exacto. EdiT no copia ningún SDK propietario.
+pub fn decodificar_video(path: &Path) -> ResultadoRaw<runtime::CuadroRuntime> {
+    decodificar_video_cuadro(path, 0)
+}
+
+/// Igual que [`decodificar_video`] para un cuadro concreto.
+pub fn decodificar_video_cuadro(
+    path: &Path,
+    frame: u64,
+) -> ResultadoRaw<runtime::CuadroRuntime> {
     let reconocimiento = reconocer_path(path).ok_or_else(|| {
         AbstencionRaw::nueva(
             "no_es_raw",
@@ -794,6 +805,9 @@ pub fn decodificar_video(path: &Path) -> ResultadoRaw<()> {
             ),
             "decodificarla como foto RAW en el editor",
         ));
+    }
+    if runtime::helper_declarado(reconocimiento.formato).is_some() {
+        return runtime::decodificar_via_runtime(reconocimiento.formato, path, frame);
     }
     Err(sdk::abstencion_video(reconocimiento.formato))
 }

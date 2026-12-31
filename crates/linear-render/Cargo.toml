@@ -11,11 +11,19 @@ douno-timeline.workspace = true
 douno-color = { path = "../color" }
 douno-performance = { path = "../performance" }
 douno-motion-graphics = { path = "../motion-graphics" }
+douno-nucleos.workspace = true
+douno-estabilidad = { path = "../estabilidad" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 wgpu = { version = "=0.19.4", optional = true }
 cpal = { version = "=0.15.3", optional = true }
+# Harness de certificación GPU: compila siempre; sin feature gpu o
+# sin GPU física reporta NOT_MEASURED con causa, con ambas certifica.
+[[bin]]
+name = "edit-gpu-cert"
+path = "src/bin/edit-gpu-cert.rs"
+
 [[bin]]
 name = "edit-native-detector"
 path = "src/bin/edit-native-detector.rs"

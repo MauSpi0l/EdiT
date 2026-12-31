@@ -486,14 +486,21 @@ pub fn detectar_apple() -> PlataformaApple {
 /// mul+add separados (sin FMA) sobre entradas finitas: cada carril
 /// IEEE-754 da el mismo resultado que el escalar, bit a bit.
 pub fn ganancia_escalar(datos: &mut [f32], g: f32, o: f32) {
+    ganancia_escalar_ex(datos, g, o, true);
+}
+
+/// Ganancia escalar con clamp opcional: sin clamp es la operación
+/// exacta del balance RGB por tramo (luz lineal puede superar 1).
+pub fn ganancia_escalar_ex(datos: &mut [f32], g: f32, o: f32, clamp: bool) {
     for v in datos.iter_mut() {
-        *v = (*v * g + o).clamp(0.0, 1.0);
+        let y = *v * g + o;
+        *v = if clamp { y.clamp(0.0, 1.0) } else { y };
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
-unsafe fn ganancia_sse(datos: &mut [f32], g: f32, o: f32) {
+unsafe fn ganancia_sse(datos: &mut [f32], g: f32, o: f32, clamp: bool) {
     use std::arch::x86_64::*;
     // SAFETY: el llamador verificó sse4.2 por detección runtime;
     // accesos acotados a bloques completos + cola escalar.
@@ -508,17 +515,18 @@ unsafe fn ganancia_sse(datos: &mut [f32], g: f32, o: f32) {
         let mut i = 0;
         while i < n {
             let x = _mm_loadu_ps(datos.as_ptr().add(i));
-            let y = _mm_min_ps(_mm_max_ps(_mm_add_ps(_mm_mul_ps(x, vg), vo), cero), uno);
+            let y = _mm_add_ps(_mm_mul_ps(x, vg), vo);
+            let y = if clamp { _mm_min_ps(_mm_max_ps(y, cero), uno) } else { y };
             _mm_storeu_ps(datos.as_mut_ptr().add(i), y);
             i += 4;
         }
-        ganancia_escalar(&mut datos[n..], g, o);
+        ganancia_escalar_ex(&mut datos[n..], g, o, clamp);
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn ganancia_avx2(datos: &mut [f32], g: f32, o: f32) {
+unsafe fn ganancia_avx2(datos: &mut [f32], g: f32, o: f32, clamp: bool) {
     use std::arch::x86_64::*;
     // SAFETY: el llamador verificó avx2 por detección runtime.
     unsafe {
@@ -532,20 +540,22 @@ unsafe fn ganancia_avx2(datos: &mut [f32], g: f32, o: f32) {
         let mut i = 0;
         while i < n {
             let x = _mm256_loadu_ps(datos.as_ptr().add(i));
-            let y = _mm256_min_ps(
-                _mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(x, vg), vo), cero),
-                uno,
-            );
+            let y = _mm256_add_ps(_mm256_mul_ps(x, vg), vo);
+            let y = if clamp {
+                _mm256_min_ps(_mm256_max_ps(y, cero), uno)
+            } else {
+                y
+            };
             _mm256_storeu_ps(datos.as_mut_ptr().add(i), y);
             i += 8;
         }
-        ganancia_escalar(&mut datos[n..], g, o);
+        ganancia_escalar_ex(&mut datos[n..], g, o, clamp);
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn ganancia_avx512(datos: &mut [f32], g: f32, o: f32) {
+unsafe fn ganancia_avx512(datos: &mut [f32], g: f32, o: f32, clamp: bool) {
     use std::arch::x86_64::*;
     // SAFETY: el llamador verificó avx512f por detección runtime.
     unsafe {
@@ -559,14 +569,16 @@ unsafe fn ganancia_avx512(datos: &mut [f32], g: f32, o: f32) {
         let mut i = 0;
         while i < n {
             let x = _mm512_loadu_ps(datos.as_ptr().add(i));
-            let y = _mm512_min_ps(
-                _mm512_max_ps(_mm512_add_ps(_mm512_mul_ps(x, vg), vo), cero),
-                uno,
-            );
+            let y = _mm512_add_ps(_mm512_mul_ps(x, vg), vo);
+            let y = if clamp {
+                _mm512_min_ps(_mm512_max_ps(y, cero), uno)
+            } else {
+                y
+            };
             _mm512_storeu_ps(datos.as_mut_ptr().add(i), y);
             i += 16;
         }
-        ganancia_escalar(&mut datos[n..], g, o);
+        ganancia_escalar_ex(&mut datos[n..], g, o, clamp);
     }
 }
 
@@ -593,27 +605,35 @@ pub fn rutas_disponibles() -> Vec<Simd> {
 /// Ejecuta el kernel por la ruta pedida. `false` si la ruta no está
 /// disponible en esta CPU (abstención, no sustitución silenciosa).
 pub fn ganancia_ruta(ruta: Simd, datos: &mut [f32], g: f32, o: f32) -> bool {
+    ganancia_ruta_ex(ruta, datos, g, o, true)
+}
+
+/// Como [`ganancia_ruta`] con clamp opcional. Es el kernel de
+/// píxel real del balance de color: la ruta elegida por latencia
+/// medida cambia la instrucción ejecutada, con paridad bit-exacta
+/// frente al escalar en ambas variantes (mul+add sin FMA).
+pub fn ganancia_ruta_ex(ruta: Simd, datos: &mut [f32], g: f32, o: f32, clamp: bool) -> bool {
     match ruta {
         Simd::Escalar => {
-            ganancia_escalar(datos, g, o);
+            ganancia_escalar_ex(datos, g, o, clamp);
             true
         }
         #[cfg(target_arch = "x86_64")]
         Simd::Sse42 if std::is_x86_feature_detected!("sse4.2") => {
             // SAFETY: feature verificada justo arriba.
-            unsafe { ganancia_sse(datos, g, o) };
+            unsafe { ganancia_sse(datos, g, o, clamp) };
             true
         }
         #[cfg(target_arch = "x86_64")]
         Simd::Avx2 if std::is_x86_feature_detected!("avx2") => {
             // SAFETY: feature verificada justo arriba.
-            unsafe { ganancia_avx2(datos, g, o) };
+            unsafe { ganancia_avx2(datos, g, o, clamp) };
             true
         }
         #[cfg(target_arch = "x86_64")]
         Simd::Avx512 if std::is_x86_feature_detected!("avx512f") => {
             // SAFETY: feature verificada justo arriba.
-            unsafe { ganancia_avx512(datos, g, o) };
+            unsafe { ganancia_avx512(datos, g, o, clamp) };
             true
         }
         _ => false,
@@ -732,6 +752,144 @@ impl SelectorKernel {
             resultados,
             cpu: nombre_cpu(),
         }
+    }
+}
+
+
+// ------------------------------------------------- 3b. adaptador GPU / VRAM
+
+/// Adaptador gráfico detectado por el sistema, sin que el llamador
+/// declare GPU. Solo se afirma lo leído: en Linux, sysfs DRM
+/// (`/sys/class/drm/card*/device/{vendor,device,mem_info_vram_total}`,
+/// este último en AMDGPU); en macOS, Metal físico ya sondeado
+/// arriba (memoria unificada, sin VRAM separada que inventar); en
+/// el resto, abstención nombrada `NOT_MEASURED` con causa. El
+/// presupuesto VRAM aplicado a la cola sale de aquí o no existe:
+/// nunca de una cifra supuesta.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum EstadoAdaptador {
+    Detectado {
+        nombre: String,
+        /// VRAM total leída del adaptador; `None` = adaptador
+        /// presente pero VRAM no legible (integrada/unificada o
+        /// driver sin sysfs): presupuesto VRAM sigue NOT_MEASURED.
+        vram_total_mib: Option<u64>,
+        fuente: &'static str,
+    },
+    Abstencion {
+        causa: String,
+    },
+}
+
+impl EstadoAdaptador {
+    /// Presupuesto VRAM aplicable (75 % del total leído; el resto
+    /// es presentación/driver). `None` = NOT_MEASURED: ninguna
+    /// etapa puede retener VRAM en la cola.
+    pub fn vram_presupuesto_mib(&self) -> Option<u64> {
+        match self {
+            EstadoAdaptador::Detectado {
+                vram_total_mib: Some(total),
+                ..
+            } => Some(total * 3 / 4),
+            _ => None,
+        }
+    }
+    pub fn descripcion(&self) -> String {
+        match self {
+            EstadoAdaptador::Detectado {
+                nombre,
+                vram_total_mib: Some(total),
+                fuente,
+            } => format!(
+                "adaptador detectado {nombre} vía {fuente}: VRAM total {total} MiB, presupuesto aplicado {} MiB (75 %)",
+                total * 3 / 4
+            ),
+            EstadoAdaptador::Detectado {
+                nombre, fuente, ..
+            } => format!(
+                "adaptador detectado {nombre} vía {fuente}: VRAM NOT_MEASURED (no legible; integrada/unificada o driver sin exposición), presupuesto VRAM 0 en cola"
+            ),
+            EstadoAdaptador::Abstencion { causa } => {
+                format!("VRAM NOT_MEASURED: {causa}; presupuesto VRAM 0 en cola")
+            }
+        }
+    }
+}
+
+/// Nombre de vendor PCI conocido; desconocido se nombra por id.
+pub fn nombre_vendor_pci(vendor: &str) -> String {
+    match vendor.trim().to_ascii_lowercase().as_str() {
+        "0x10de" => "NVIDIA".into(),
+        "0x1002" => "AMD".into(),
+        "0x8086" => "Intel".into(),
+        "0x106b" => "Apple".into(),
+        otro => format!("vendor PCI {otro}"),
+    }
+}
+
+/// Bytes sysfs (`mem_info_vram_total`) a MiB; basura o 0 = None.
+pub fn parse_vram_sysfs(texto: &str) -> Option<u64> {
+    let bytes: u64 = texto.trim().parse().ok()?;
+    (bytes > 0).then_some(bytes / (1024 * 1024))
+}
+
+/// Detecta el adaptador sin declaración del llamador.
+pub fn detectar_adaptador() -> EstadoAdaptador {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entradas) = std::fs::read_dir("/sys/class/drm") {
+            let mut tarjetas: Vec<_> = entradas
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("card"))
+                        && !p.to_string_lossy().contains('-')
+                })
+                .collect();
+            tarjetas.sort();
+            for tarjeta in tarjetas {
+                let dev = tarjeta.join("device");
+                let Ok(vendor) = std::fs::read_to_string(dev.join("vendor")) else {
+                    continue;
+                };
+                let device = std::fs::read_to_string(dev.join("device"))
+                    .map(|d| d.trim().to_string())
+                    .unwrap_or_default();
+                let vram = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+                    .ok()
+                    .and_then(|t| parse_vram_sysfs(&t));
+                return EstadoAdaptador::Detectado {
+                    nombre: format!("{} {device}", nombre_vendor_pci(&vendor)),
+                    vram_total_mib: vram,
+                    fuente: "sysfs DRM",
+                };
+            }
+        }
+        return EstadoAdaptador::Abstencion {
+            causa: "sin adaptador DRM en /sys/class/drm (VM sin GPU física o sin driver DRM cargado)"
+                .into(),
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if metal_disponible() {
+            return EstadoAdaptador::Detectado {
+                nombre: "Apple Metal".into(),
+                vram_total_mib: None,
+                fuente: "Metal (memoria unificada)",
+            };
+        }
+        return EstadoAdaptador::Abstencion {
+            causa: "Metal no creó dispositivo físico en esta máquina".into(),
+        };
+    }
+    #[allow(unreachable_code)]
+    EstadoAdaptador::Abstencion {
+        causa: format!(
+            "detección de adaptador no implementada en {}; el harness edit-gpu-cert (wgpu/DX12/Vulkan) es la vía de certificación en esta plataforma",
+            std::env::consts::OS
+        ),
     }
 }
 
@@ -870,6 +1028,33 @@ impl ColaTransversal {
     /// Retira todo lo anterior a `generacion` (latest-wins).
     pub fn cancelar_anteriores_a(&mut self, generacion: u64) -> usize {
         self.cancelar_si(|t| t.generacion < generacion)
+    }
+
+    /// Retira tareas concretas por id (rollback de una admisión
+    /// por tiles que sufrió backpressure a mitad: ningún cuadro
+    /// parcial queda encolado). Cuenta como canceladas.
+    pub fn cancelar_ids(&mut self, ids: &[u64]) -> usize {
+        self.cancelar_si(|t| ids.contains(&t.id))
+    }
+
+    /// Marca servida una generación entera ya ejecutada (los
+    /// tiles restantes del cuadro renderizado): retira sin contar
+    /// cancelación y suma a servidas por dominio.
+    pub fn completar_generacion(&mut self, generacion: u64) -> usize {
+        let mut retiradas = 0usize;
+        let mut i = 0usize;
+        while i < self.cola.len() {
+            let tarea = self.cola.iter().nth(i).copied();
+            match tarea {
+                Some(t) if t.generacion == generacion => {
+                    self.cola.remover(i);
+                    self.servidas_por_dominio[indice_dominio(t.dominio)] += 1;
+                    retiradas += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        retiradas
     }
 
     fn cancelar_si(&mut self, predicado: impl Fn(&TareaTransversal) -> bool) -> usize {
@@ -1275,7 +1460,7 @@ mod tests {
 
     #[test]
     fn parser_meminfo_fixture_y_abstencion() {
-        let fixture = "MemTotal:       16384000 kB\nMemFree:         1024000 kB\nMemAvailable:    8192000 kB\nBuffers:          512000 kB\n";
+        let fixture = "MemTotal: 16384000 kB\nMemFree: 1024000 kB\nMemAvailable: 8192000 kB\nBuffers: 512000 kB\n";
         let m = parse_meminfo(fixture).unwrap();
         assert_eq!(m.total_mib, 16000);
         assert_eq!(m.disponible_mib, 8000);

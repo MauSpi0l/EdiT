@@ -1261,6 +1261,7 @@ pub fn validar_payload(clase: &str, payload: &Value) -> Result<()> {
         "forma_rapida" => super::morph_formas::validar_forma(payload),
         "grafo_creativo" => super::grafo_web3d::validar_payload(payload),
         "splats" => super::superficie_splats::validar_payload(payload),
+        "plugin_wasm" => super::plugin_wasm_journal::validar_payload(payload),
         _ => Err(err(format!("Clase de panel desconocida: {clase}"))),
     }
 }
@@ -1932,6 +1933,8 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
         "forma_rapida" => super::morph_formas::motivos_forma(payload),
         "splats" => serde_json::from_value::<super::superficie_splats::PiezaSplats>(payload.clone())
             .map_or(vec![], |p| super::superficie_splats::motivos_de(&p)),
+        "plugin_wasm" => serde_json::from_value::<super::plugin_wasm_journal::PiezaPluginWasm>(payload.clone())
+            .map_or(vec![], |p| super::plugin_wasm_journal::motivos_de(&p)),
         "grafo_creativo" => serde_json::from_value::<super::grafo_web3d::PiezaGrafo>(payload.clone())
             .map_or(vec![], |p| super::grafo_web3d::motivos_de(&p)),
         _ => vec![],
@@ -2316,9 +2319,9 @@ pub fn catalogo() -> Value {
             entrada("mezcla","Volumen de la mezcla del plan","plan aplicado de corrientes/estilo","la ganancia de volumen que fijó el plan aprobado, aplicada sobre la mezcla y deshacible con su transacción".into(),false,"ganancia fuera de cotas o plan que ya no es el aprobado"),
             entrada("subtitle_track","Pista de subtítulos","primitivas-preview/commit",format!("subtítulos {subtitulos} con ida y vuelta exacta, cue a cue"),false,"lo no representable sin pérdida se rechaza nombrándolo"),
             entrada("web_relieve","Relieve 3D desde composición web","Controles · Relieve y 3D: composición, cuadro capturado y duración","captura un cuadro de tu composición declarativa y lo convierte en relieve editable con textura, en su tramo del montaje y deshacible; sin scripts ni recursos externos".into(),false,"cuadro o duración fuera de rango, o composición con valores fuera del rango SDR: se abstiene nombrándolo"),
-            entrada("splats","Gaussian Splatting desde foto","Controles · Relieve y 3D: foto, detalle, órbita e inclinación","tu foto se convierte en splats gaussianos con profundidad estimada sin IA y se renderiza desde la órbita que apruebas, componiendo igual en revisión y entrega; el dorso no se inventa".into(),false,"foto sin silueta medible, órbita fuera de cotas o más splats que el presupuesto: se abstiene nombrándolo y sugiere subir el detalle de rejilla"),
+            entrada("splats","Gaussian Splatting desde foto","Controles · Relieve y 3D: foto, detalle, órbita e inclinación","tu foto se convierte en splats gaussianos con profundidad estimada sin IA y se renderiza cuadro a cuadro con la cámara interpolada entre el encuadre inicial y el final que apruebas, ordenado por profundidad y componiendo igual en revisión y entrega; el dorso no se inventa".into(),false,"foto sin silueta medible, órbita fuera de cotas o más splats que el presupuesto: se abstiene nombrándolo y sugiere subir el detalle de rejilla"),
             entrada("planar_warp","Perspectiva plana nodal","vista nodal: nodo Perspectiva plana con inclinación, escala y giro","inclina el plano como si girara en el espacio con homografía exacta, enlazable al grafo creativo para que el sonido o el seguimiento muevan la perspectiva".into(),true,"inclinación, escala o giro fuera de cotas, o enlace con unidad que no casa: se abstiene nombrándolo"),
-            entrada("plugin_wasm","Efecto plugin aislado","Controles · Efectos y vista nodal: archivo del efecto e interruptor","un efecto de terceros corre aislado sobre los píxeles del cuadro, sin acceso a tus archivos ni a la red, con presupuesto de cálculo acotado y resultado determinista; si falla, el cuadro queda intacto".into(),false,"módulo con acceso al anfitrión, memoria o cálculo fuera de presupuesto, o fallo al ejecutar: se abstiene nombrándolo y no toca el cuadro"),
+            entrada("plugin_wasm","Efecto plugin aislado","Controles · Efectos y vista nodal: archivo del efecto e interruptor","un efecto de terceros corre aislado sobre los píxeles del cuadro, sin acceso a tus archivos ni a la red, con presupuesto de cálculo acotado y resultado determinista; entra al montaje en su tramo, se compone igual en revisión y entrega y se deshace como cualquier efecto; si falla, el cuadro queda intacto".into(),false,"módulo con acceso al anfitrión, memoria o cálculo fuera de presupuesto, o fallo al ejecutar: se abstiene nombrándolo y no toca el cuadro"),
             entrada("entrega_nativa","Entrega profesional (fundido, títulos, subtítulos, volumen)","panel de entrega","fundido entre planos, títulos y subtítulos quemados en pantalla, volumen final medido, preset de entrega con control de calidad del archivo y Entregar todo: un solo gesto produce todos los formatos del perfil (máster, MP4 máster, imágenes, sonido solo y subtítulos), cada uno verificado; compone efectos, plantillas, velocidad, limpieza y subtítulos de la secuencia".into(),false,"si algo no se puede entregar tal cual (efecto aún no compuesto en la salida, subtítulo que se solapa o carácter no disponible, destino que no casa con el preset) se avisa nombrándolo antes de crear archivos y se sugiere la corrección; nunca se entrega otra cosa en silencio"),
         ],
     })

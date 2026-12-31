@@ -815,6 +815,17 @@ pub struct OpcionesNativas {
     /// grafos de color y motion. Solo los cuadros dentro del
     /// intervalo de cada capa se tocan.
     pub capas_color: Vec<douno_linear_render::looks::ColorLayer>,
+    /// Pipeline de color journalado (trim HDR→SDR, reducción
+    /// temporal+bilateral, FP16/FP32, scopes y ΔE2000 medidos en
+    /// salida): etapa final tras escenas 3D, mismo motor que el
+    /// render de secuencia. `None` = sin pipeline declarado.
+    pub pipeline_color: Option<douno_linear_render::pipeline_color::PipelineColorRender>,
+    /// Efectos plugin WASM journalados, en orden de pila: aislados,
+    /// fuel acotado, cuadro intacto si hay trap (abstención nombrada).
+    pub plugins_wasm: Vec<douno_linear_render::capas_secuencia::CapaPluginWasm>,
+    /// Capas de splats con cámara interpolada por cuadro (sin
+    /// hornear a un ángulo), ordenadas por profundidad.
+    pub capas_splats: Vec<douno_linear_render::capas_secuencia::CapaSplats>,
 }
 
 /// Balance diagonal de color de un tramo de la secuencia.
@@ -858,6 +869,13 @@ pub struct InformeNativo {
     pub subtitulos_quemados: usize,
     /// Escenas 3D compuestas en la salida.
     pub escenas3d: usize,
+    /// Informe del pipeline de color del último cuadro (trim/scopes/
+    /// ΔE2000 en salida), si hay pipeline journalado.
+    pub pipeline_color: Option<douno_linear_render::pipeline_color::InformePipeline>,
+    /// Informes de plugins WASM del último cuadro aplicado.
+    pub plugins_wasm: Vec<douno_linear_render::capas_secuencia::InformeCapaWasm>,
+    /// Informes de capas de splats del último cuadro aplicado.
+    pub capas_splats: Vec<douno_linear_render::capas_secuencia::InformeCapaSplats>,
     /// Perfil de imagen escrito en la salida (nombre canónico).
     pub perfil_salida: &'static str,
     /// Recibo del planificador transversal que admitió esta
@@ -992,9 +1010,16 @@ fn aplicar_balances_tramo(
         return;
     }
     let (cw, ch) = (w / 2, h / 2);
+    // Planos RGB lineales en el búfer reutilizable: la ganancia
+    // diagonal se aplica por plano con el kernel SIMD elegido
+    // por latencia medida (escalar/AVX2/AVX-512 según CPU, sin
+    // clamp: la luz lineal puede superar 1). Misma aritmética
+    // por píxel que la ruta escalar histórica, bit a bit.
+    let n = w * h;
     croma.clear();
-    croma.resize(cw * ch * 2, 0.0);
-    let (y_plane, uv) = frame.split_at_mut(w * h);
+    croma.resize(n * 3 + cw * ch * 2, 0.0);
+    let (planos, acum) = croma.split_at_mut(n * 3);
+    let (y_plane, uv) = frame.split_at_mut(n);
     for yy in 0..h {
         for xx in 0..w {
             let i = yy * w + xx;
@@ -1002,15 +1027,31 @@ fn aplicar_balances_tramo(
             let y = (f32::from(y_plane[i]) - 16.0) / 219.0;
             let cb = (f32::from(uv[ci]) - 128.0) / 224.0;
             let cr = (f32::from(uv[cw * ch + ci]) - 128.0) / 224.0;
-            let r = (y + 1.5748 * cr) * ganancias[0];
-            let g = (y - 0.1873 * cb - 0.4681 * cr) * ganancias[1];
-            let b = (y + 1.8556 * cb) * ganancias[2];
-            let yl = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            y_plane[i] = (16.0 + 219.0 * yl).round().clamp(0.0, 255.0) as u8;
-            croma[ci * 2] += (b - yl) / 1.8556;
-            croma[ci * 2 + 1] += (r - yl) / 1.5748;
+            planos[i] = y + 1.5748 * cr;
+            planos[n + i] = y - 0.1873 * cb - 0.4681 * cr;
+            planos[2 * n + i] = y + 1.8556 * cb;
         }
     }
+    for canal in 0..3 {
+        douno_performance::produccion::aplicar_ganancia_pixeles(
+            &mut planos[canal * n..(canal + 1) * n],
+            ganancias[canal],
+            0.0,
+            false,
+        );
+    }
+    for yy in 0..h {
+        for xx in 0..w {
+            let i = yy * w + xx;
+            let ci = (yy / 2) * cw + xx / 2;
+            let (r, g, b) = (planos[i], planos[n + i], planos[2 * n + i]);
+            let yl = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            y_plane[i] = (16.0 + 219.0 * yl).round().clamp(0.0, 255.0) as u8;
+            acum[ci * 2] += (b - yl) / 1.8556;
+            acum[ci * 2 + 1] += (r - yl) / 1.5748;
+        }
+    }
+    let croma = acum;
     for ci in 0..cw * ch {
         uv[ci] = (128.0 + 224.0 * croma[ci * 2] / 4.0)
             .round()
@@ -2440,6 +2481,72 @@ fn validar_escenas3d(opciones: &OpcionesNativas, cuadros: u64) -> Result<()> {
     Ok(())
 }
 
+/// Valida las etapas finales (pipeline/WASM/splats) antes de crear
+/// archivos: módulo inválido o rango fuera abstiene nombrado.
+fn validar_etapas_finales(opciones: &OpcionesNativas, cuadros: u64) -> Result<()> {
+    if let Some(p) = &opciones.pipeline_color {
+        p.validate().map_err(|e| format!("abstención de motor: pipeline de color: {e}"))?;
+    }
+    if opciones.plugins_wasm.len() > 8 || opciones.capas_splats.len() > 8 {
+        return Err("abstención de motor: presupuesto de plugins WASM/capas de splats: 8".into());
+    }
+    for capa in &opciones.plugins_wasm {
+        capa.validate().map_err(|e| format!("abstención de motor: {e}"))?;
+        if capa.end > cuadros {
+            return Err(format!(
+                "abstención de motor: plugin «{}» fuera de la línea de tiempo ({} > {cuadros})",
+                capa.nombre, capa.end
+            ).into());
+        }
+    }
+    for capa in &opciones.capas_splats {
+        capa.validate().map_err(|e| format!("abstención de motor: {e}"))?;
+        if capa.end > cuadros {
+            return Err(format!(
+                "abstención de motor: splats fuera de la línea de tiempo ({} > {cuadros})",
+                capa.end
+            ).into());
+        }
+    }
+    Ok(())
+}
+
+/// Etapas finales sobre el cuadro YUV: splats por cuadro → plugin
+/// WASM → pipeline de color, en luz lineal con el mismo motor del
+/// render de secuencia. Sin etapas activas el cuadro no se toca.
+#[allow(clippy::too_many_arguments)]
+fn aplicar_etapas_finales(
+    frame: &mut [u8], w: usize, h: usize, t: u64,
+    opciones: &OpcionesNativas,
+    plugins: &[douno_estabilidad::wasm_plugin::PluginWasm],
+    estado_pipeline: &mut douno_color::reduccion_ruido::EstadoTemporal,
+    validacion_pipeline: &mut Option<douno_linear_render::pipeline_color::ValidacionPipeline>,
+    informe_pipeline: &mut Option<douno_linear_render::pipeline_color::InformePipeline>,
+    informes_wasm: &mut Vec<douno_linear_render::capas_secuencia::InformeCapaWasm>,
+    informes_splats: &mut Vec<douno_linear_render::capas_secuencia::InformeCapaSplats>,
+    croma: &mut Vec<f32>,
+) -> Result<()> {
+    let splats_activos: Vec<_> = opciones.capas_splats.iter().filter(|c| c.activa(t)).collect();
+    let wasm_activos: Vec<_> = opciones.plugins_wasm.iter().zip(plugins).filter(|(c, _)| c.activa(t)).collect();
+    if splats_activos.is_empty() && wasm_activos.is_empty() && opciones.pipeline_color.is_none() {
+        return Ok(());
+    }
+    let mut pixeles: Vec<compositor::Pixel> = yuv_a_lineal(frame, w, h)
+        .into_iter().map(|rgb| compositor::Pixel { rgb, a: 1.0 }).collect();
+    informes_splats.clear();
+    for capa in splats_activos { informes_splats.push(capa.aplicar(t, &mut pixeles, w, h)?); }
+    informes_wasm.clear();
+    for (capa, plugin) in wasm_activos { informes_wasm.push(capa.aplicar(plugin, &mut pixeles)?); }
+    if let Some(pipeline) = &opciones.pipeline_color {
+        if validacion_pipeline.is_none() { *validacion_pipeline = Some(pipeline.validacion()?); }
+        *informe_pipeline = Some(pipeline.ejecutar_sobre_lienzo(
+            &mut pixeles, w, estado_pipeline, validacion_pipeline.as_ref())?);
+    }
+    let lineal: Vec<[f32; 3]> = pixeles.iter().map(|p| p.rgb).collect();
+    lineal_a_yuv(&lineal, frame, w, h, croma);
+    Ok(())
+}
+
 /// Compone las escenas 3D activas en `t` source-over en luz lineal,
 /// con el mismo render del preview (paridad por construcción).
 /// Sin escena activa el cuadro no se toca.
@@ -3048,6 +3155,7 @@ pub fn render_con(
     let titulos = validar_titulos(opciones, samples as u64, w, h)?;
     let escena_motion = validar_vfx_motion(opciones, end)?;
     validar_escenas3d(opciones, end)?;
+    validar_etapas_finales(opciones, end)?;
     let retimes = validar_retimes(p, opciones, &segments)?;
     let descripcion_retimes = aplicar_retime_audio(p, &retimes, &mut voces)?;
     let sidecars: Vec<PathBuf> = formatos
@@ -3166,37 +3274,53 @@ pub fn render_con(
             cuadro_mib * 4,
         ),
     ];
-    let mut plan_produccion = PlanProduccion::construir(
-        grafo_entrega,
-        etapas.clone(),
-        EntradaPlan::produccion(w as u32, h as u32),
-    )
+    let mut entrada_plan = EntradaPlan::produccion(w as u32, h as u32);
+    // Capacidad para los tiles de un cuadro por etapa de vídeo
+    // (tile mínimo 256) + audio: la cota real es RAM/VRAM.
+    entrada_plan.capacidad_cola = ((w.div_ceil(256) * h.div_ceil(256)) * 3 + 8).max(64);
+    let mut plan_produccion = PlanProduccion::construir(grafo_entrega, etapas.clone(), entrada_plan)
     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
         format!("abstención de motor: planificador transversal: {e}").into()
     })?;
+    // Admisión inicial: audio como unidad de entrega y sonda de
+    // tiles del cuadro 0 (color/VFX/render) para decidir el
+    // paralelismo con evidencia; después cada cuadro del bucle
+    // admite sus tiles de verdad (ver abajo), no solo la entrega.
     let mut orden_cola: Vec<String> = Vec::new();
     let mut rechazo_cola: Option<String> = None;
-    for e in &etapas {
-        if let Err(motivo) = plan_produccion.admitir(e, 0, 0) {
-            rechazo_cola = Some(motivo);
-            break;
+    if let Err(motivo) = plan_produccion.admitir(&etapas[0], 0, 0) {
+        rechazo_cola = Some(motivo);
+    }
+    if rechazo_cola.is_none() {
+        for e in &etapas[1..] {
+            if let Err(motivo) =
+                plan_produccion.admitir_tiles(e, 0, w as u32, h as u32, 0, 1, 0)
+            {
+                rechazo_cola = Some(motivo);
+                break;
+            }
         }
     }
     if rechazo_cola.is_none() {
+        let mut dominios_vistos: Vec<DominioTarea> = Vec::new();
         while let Some(tarea) = plan_produccion.siguiente(0) {
-            orden_cola.push(
-                etapas
-                    .iter()
-                    .find(|e| e.dominio == tarea.dominio)
-                    .map_or("?".into(), |e| e.nombre.clone()),
-            );
+            if !dominios_vistos.contains(&tarea.dominio) {
+                dominios_vistos.push(tarea.dominio);
+                orden_cola.push(
+                    etapas
+                        .iter()
+                        .find(|e| e.dominio == tarea.dominio)
+                        .map_or("?".into(), |e| e.nombre.clone()),
+                );
+            }
         }
     } else {
         plan_produccion.cancelar_generacion(0);
+        plan_produccion.cancelar_generacion(1);
     }
     let recibo_plan = plan_produccion.recibo();
     let audio_paralelo = rechazo_cola.is_none() && recibo_plan.hilos >= 2;
-    let ejecucion_transversal = if audio_paralelo {
+    let mut ejecucion_transversal = if audio_paralelo {
         format!(
             "cola transversal [{}]: audio en paralelo al vídeo ({} hilos, arena {} MiB)",
             orden_cola.join(" → "),
@@ -3265,10 +3389,46 @@ pub fn render_con(
     };
     // Closure para unir el hilo de audio también si el vídeo
     // falla: ningún hilo queda escribiendo tras el error.
+    // Admisión por cuadro/tile durante el bucle: cada cuadro
+    // admite los tiles de color/VFX/render y los drena al
+    // ejecutarlo; si un cuadro sufre backpressure se declara
+    // secuencial desde ahí (contado en el recibo final), sin
+    // perder el cuadro ni bajar calidad.
+    let mut admision_cuadros_activa = rechazo_cola.is_none();
+    let mut rechazo_cuadro: Option<String> = None;
+    let plugins_compilados: Vec<_> = opciones.plugins_wasm.iter()
+        .map(|c| c.cargar()).collect::<Result<Vec<_>>>()?;
+    let mut estado_pipeline = douno_color::reduccion_ruido::EstadoTemporal::new();
+    let mut validacion_pipeline = None;
+    let mut informe_pipeline = None;
+    let mut informes_wasm = Vec::new();
+    let mut informes_splats = Vec::new();
     let resultado_video = (|| -> Result<()> {
     for (si, seg) in segments.iter().enumerate() {
         for i in 0..seg.frames {
             let t = seg.start + i;
+            if admision_cuadros_activa {
+                let generacion = t + 2;
+                for e in &etapas[1..] {
+                    if let Err(motivo) = plan_produccion.admitir_tiles(
+                        e,
+                        t,
+                        w as u32,
+                        h as u32,
+                        0,
+                        generacion,
+                        0,
+                    ) {
+                        rechazo_cuadro = Some(format!("cuadro {t}: {motivo}"));
+                        admision_cuadros_activa = false;
+                        plan_produccion.cancelar_generacion(generacion);
+                        break;
+                    }
+                }
+                if admision_cuadros_activa {
+                    plan_produccion.drenar(0);
+                }
+            }
             // Estabilización por clip sobre cada lado antes de
             // mezclar, como la capa del editor dentro del puente.
             let estabilizar = |buf: &mut [u8],
@@ -3602,6 +3762,9 @@ pub fn render_con(
             if !opciones.escenas3d.is_empty() {
                 aplicar_escenas3d(&mut dst, w, h, t, &opciones.escenas3d, &mut croma)?;
             }
+            aplicar_etapas_finales(&mut dst, w, h, t, opciones, &plugins_compilados,
+                &mut estado_pipeline, &mut validacion_pipeline, &mut informe_pipeline,
+                &mut informes_wasm, &mut informes_splats, &mut croma)?;
             if !titulos.is_empty() {
                 let muestra = p.profile.samples_at(t);
                 for titulo in &titulos {
@@ -3650,6 +3813,22 @@ pub fn render_con(
         }
         a.flush()?;
     }
+    // Recibo final con la admisión por cuadro/tile ya ejecutada.
+    let recibo_plan = plan_produccion.recibo();
+    ejecucion_transversal.push_str(&format!(
+        "; admisión por tiles: {} cuadros, {} tiles admitidos, {} servidos, \
+         {} rechazadas{}; adaptador: {}; SIMD {:?} (p95 {:?} ms)",
+        recibo_plan.cuadros_admitidos,
+        recibo_plan.tiles_admitidos,
+        recibo_plan.tiles_servidos,
+        recibo_plan.cola_rechazadas,
+        rechazo_cuadro
+            .as_ref()
+            .map_or(String::new(), |m| format!("; secuencial declarado desde {m}")),
+        recibo_plan.adaptador_gpu,
+        recibo_plan.simd_elegida,
+        recibo_plan.simd_p95_ms,
+    ));
     println!("Native audio sidecar: {}", audio.display());
     for (formato, path) in formatos.iter().zip(&sidecars) {
         let mut s = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
@@ -3674,6 +3853,9 @@ pub fn render_con(
         retimes: descripcion_retimes,
         limpieza: etapas_limpieza,
         escenas3d: opciones.escenas3d.len(),
+        pipeline_color: informe_pipeline,
+        plugins_wasm: informes_wasm,
+        capas_splats: informes_splats,
         subtitulos_quemados: if opciones.subtitulos_quemados {
             opciones.subtitulos.len()
         } else {
@@ -3688,6 +3870,58 @@ pub fn render_con(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn etapas_finales_pipeline_wasm_splats_en_entrega() {
+        let (w, h) = (32usize, 16usize);
+        let mut frame = vec![128u8; w * h * 3 / 2];
+        frame[..w * h].fill(200);
+        let original = frame.clone();
+        let opciones = OpcionesNativas {
+            pipeline_color: Some(douno_linear_render::pipeline_color::PipelineColorRender {
+                trim: Some(douno_linear_render::pipeline_color::TrimConfig::default()),
+                precision: Some("fp16".into()),
+                ..Default::default()
+            }),
+            plugins_wasm: vec![douno_linear_render::capas_secuencia::CapaPluginWasm {
+                start: 0, end: 60, nombre: "inversor".into(),
+                modulo_hex: douno_linear_render::capas_secuencia::codificar_hex(
+                    &douno_estabilidad::wasm_plugin::modulo_inversor_ejemplo()),
+                fuel_por_byte: 64,
+            }],
+            capas_splats: vec![douno_linear_render::capas_secuencia::CapaSplats {
+                start: 0, end: 60, opacidad: 1.0,
+                splats: vec![douno_linear_render::capas_secuencia::SplatDatos {
+                    posicion: [0.0, 0.0, 0.0],
+                    covarianza: [0.04, 0.0, 0.0, 0.04, 0.0, 0.01],
+                    color: [1.0, 0.2, 0.1], opacidad: 0.95,
+                }],
+                orbita_grados: [-40.0, 40.0],
+                inclinacion_grados: [0.0, 10.0],
+                distancia: [2.2, 1.8],
+            }],
+            ..Default::default()
+        };
+        validar_etapas_finales(&opciones, 60).unwrap();
+        let plugins: Vec<_> = opciones.plugins_wasm.iter().map(|c| c.cargar().unwrap()).collect();
+        let mut estado = douno_color::reduccion_ruido::EstadoTemporal::new();
+        let mut validacion = None;
+        let mut informe_pipeline = None;
+        let mut informes_wasm = Vec::new();
+        let mut informes_splats = Vec::new();
+        let mut croma = Vec::new();
+        aplicar_etapas_finales(&mut frame, w, h, 30, &opciones, &plugins, &mut estado,
+            &mut validacion, &mut informe_pipeline, &mut informes_wasm,
+            &mut informes_splats, &mut croma).unwrap();
+        assert_ne!(frame, original);
+        assert!(informe_pipeline.unwrap().trim.is_some());
+        assert_eq!(informes_wasm.len(), 1);
+        assert_eq!(informes_splats.len(), 1);
+        assert!(informes_splats[0].orbita_grados.abs() < 5.0);
+        let mut malas = opciones.clone();
+        malas.plugins_wasm[0].modulo_hex = "00ff".into();
+        assert!(validar_etapas_finales(&malas, 60).is_err());
+    }
 
     #[test]
     fn scale_identity() {

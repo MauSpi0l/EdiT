@@ -108,15 +108,22 @@ pub fn levels(
     if sequence_audio::output_sha256(&report) != Some(hash(&raw)?.as_str()) {
         return Err(err("Cambió la mezcla"));
     }
-    let pcm = audio_intelligence::load_pcm(&raw, r)?;
-    if pcm.len() != count as usize {
+    // Niveles por frame sobre todos los canales del layout (en 5.1
+    // el pico puede venir de C/LFE/surrounds, no solo de L/R).
+    let channels = report["channels"].as_u64().unwrap_or(2) as usize;
+    let bytes = fs::read(&raw)?;
+    if bytes.len() != count as usize * channels * 4 {
         return Err(err("Intervalo incompleto"));
     }
+    let pcm: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     let mut peaks = Vec::new();
     for f in a..b {
-        let l = (clock.boundary(f)? - first) as usize;
-        let h = (clock.boundary(f + 1)? - first) as usize;
-        peaks.push(pcm[l..h].iter().flatten().fold(0f32, |m, v| m.max(v.abs())));
+        let l = (clock.boundary(f)? - first) as usize * channels;
+        let h = (clock.boundary(f + 1)? - first) as usize * channels;
+        peaks.push(pcm[l..h].iter().fold(0f32, |m, v| m.max(v.abs())));
     }
     Ok(peaks)
 }

@@ -1132,6 +1132,10 @@ pub struct ImagenRender {
     pub ancho: u32,
     pub alto: u32,
     pub pixeles: Vec<[f32; 3]>,
+    /// Cobertura alfa acumulada por píxel (0 = sin splats, 1 = opaco):
+    /// la misma composición alfa que produce `pixeles`, medida, para
+    /// componer sobre vídeo sin inferir alfa del negro.
+    pub alfa: Vec<f32>,
 }
 
 impl ImagenRender {
@@ -1142,12 +1146,13 @@ impl ImagenRender {
     pub fn a_rgba8(&self) -> Vec<[u8; 4]> {
         self.pixeles
             .iter()
-            .map(|p| {
+            .zip(&self.alfa)
+            .map(|(p, a)| {
                 [
                     (p[0].clamp(0.0, 1.0) * 255.0).round() as u8,
                     (p[1].clamp(0.0, 1.0) * 255.0).round() as u8,
                     (p[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    255,
+                    (a.clamp(0.0, 1.0) * 255.0).round() as u8,
                 ]
             })
             .collect()
@@ -1164,6 +1169,7 @@ pub fn renderizar_splats(
 ) -> Result<ImagenRender, AbstencionFoto3d> {
     let proyectados = proyectar_splats(splats, camara)?;
     let mut pixeles = vec![fondo; (camara.ancho * camara.alto) as usize];
+    let mut cobertura = vec![0.0f32; (camara.ancho * camara.alto) as usize];
     for sp in &proyectados {
         let [a, b, c] = sp.covarianza2;
         let det = a * c - b * b;
@@ -1192,10 +1198,12 @@ pub fn renderizar_splats(
                 if alfa < 1.0 / 255.0 {
                     continue;
                 }
-                let p = &mut pixeles[(y as u32 * camara.ancho + x as u32) as usize];
+                let indice = (y as u32 * camara.ancho + x as u32) as usize;
+                let p = &mut pixeles[indice];
                 for (componente, color) in p.iter_mut().zip(sp.color.iter()) {
                     *componente = alfa * color + (1.0 - alfa) * *componente;
                 }
+                cobertura[indice] = alfa + (1.0 - alfa) * cobertura[indice];
             }
         }
     }
@@ -1203,6 +1211,7 @@ pub fn renderizar_splats(
         ancho: camara.ancho,
         alto: camara.alto,
         pixeles,
+        alfa: cobertura,
     })
 }
 
@@ -1679,7 +1688,10 @@ mod pruebas {
         assert_eq!(img.pixel(1, 1), [0.04, 0.04, 0.24]);
         let rgba = img.a_rgba8();
         assert_eq!(rgba.len(), 64 * 64);
-        assert_eq!(rgba[32 * 64 + 32][3], 255);
+        // Alfa de cobertura medida: centro casi opaco, esquina sin
+        // splats transparente (antes se fingía 255 en todo).
+        assert!(rgba[32 * 64 + 32][3] > 200, "cobertura centro: {}", rgba[32 * 64 + 32][3]);
+        assert_eq!(rgba[64 + 1][3], 0);
     }
 
     #[test]

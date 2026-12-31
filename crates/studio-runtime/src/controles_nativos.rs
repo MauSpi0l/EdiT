@@ -572,6 +572,24 @@ impl ControlSplats {
                 "Milésimas de escena",
             ),
             campo(
+                "orbita_final",
+                "Órbita final",
+                TipoCampo::Deslizador {
+                    min: -60.0,
+                    max: 60.0,
+                },
+                "La cámara interpola del encuadre inicial al final durante la pieza",
+            ),
+            campo(
+                "inclinacion_final",
+                "Inclinación final",
+                TipoCampo::Deslizador {
+                    min: -45.0,
+                    max: 45.0,
+                },
+                "Giro vertical final de la cámara en grados",
+            ),
+            campo(
                 "opacidad",
                 "Opacidad",
                 TipoCampo::Deslizador {
@@ -818,12 +836,27 @@ pub const FUEL_MAXIMO: u64 = 64_000_000;
 /// Control «Efecto plugin aislado»: módulo WASM sin imports
 /// (sin acceso al host), memoria acotada y fuel por instrucción.
 /// Consumidor de producción: la vista nodal aplica el plugin
-/// sobre los píxeles del cuadro; si hay trap, el cuadro queda
+/// sobre los píxeles del cuadro y `operacion` lo journala en su
+/// tramo para revisión y entrega; si hay trap, el cuadro queda
 /// intacto y el motivo se nombra.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ControlPluginWasm {
     pub archivo: String,
     pub activo: bool,
+    /// Tramo del montaje donde el efecto entra al journal.
+    pub inicio: u64,
+    pub fin: u64,
+}
+
+impl Default for ControlPluginWasm {
+    fn default() -> Self {
+        Self {
+            archivo: String::new(),
+            activo: false,
+            inicio: 0,
+            fin: 60,
+        }
+    }
 }
 
 impl ControlPluginWasm {
@@ -834,6 +867,24 @@ impl ControlPluginWasm {
                 "Archivo del efecto",
                 TipoCampo::Archivo,
                 "Módulo aislado: sin acceso a tus archivos ni a la red",
+            ),
+            campo(
+                "inicio",
+                "Cuadro inicial",
+                TipoCampo::Deslizador {
+                    min: 0.0,
+                    max: 3600.0,
+                },
+                "Primer cuadro del montaje con el efecto",
+            ),
+            campo(
+                "fin",
+                "Cuadro final",
+                TipoCampo::Deslizador {
+                    min: 1.0,
+                    max: 3600.0,
+                },
+                "Cuadro donde el efecto termina (excluido)",
             ),
             campo(
                 "activo",
@@ -861,6 +912,38 @@ impl ControlPluginWasm {
         let plugin = douno_estabilidad::wasm_plugin::PluginWasm::cargar(&bytes)
             .map_err(|e| err(e.to_string()))?;
         Ok((plugin, nombre))
+    }
+
+    /// Pieza journalable del control: el módulo elegido (o el
+    /// ejemplo inversor declarado) en su tramo del montaje.
+    pub fn pieza(&self) -> Result<crate::plugin_wasm_journal::PiezaPluginWasm> {
+        let (bytes, nombre) = if self.archivo.trim().is_empty() {
+            (
+                douno_estabilidad::wasm_plugin::modulo_inversor_ejemplo(),
+                "ejemplo inversor incluido".to_string(),
+            )
+        } else {
+            let bytes = fs::read(&self.archivo)
+                .map_err(|e| err(format!("plugin: no se lee {}: {e}", self.archivo)))?;
+            let nombre = std::path::Path::new(&self.archivo)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.archivo.clone());
+            (bytes, nombre)
+        };
+        let pieza = crate::plugin_wasm_journal::PiezaPluginWasm::desde_bytes(
+            &nombre,
+            self.inicio,
+            self.fin,
+            &bytes,
+        );
+        crate::plugin_wasm_journal::validar_pieza(&pieza)?;
+        Ok(pieza)
+    }
+
+    /// Operación del journal (clase plugin_wasm), deshacible.
+    pub fn operacion(&self, id: &str) -> Result<commands::Edit> {
+        crate::plugin_wasm_journal::op_plugin_wasm(id, &self.pieza()?)
     }
 }
 

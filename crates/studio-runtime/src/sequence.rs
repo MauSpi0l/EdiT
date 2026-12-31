@@ -257,6 +257,26 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
     style.motion.layers.extend(super::panel::capas_de_registros(&primitivas,frames)?);
     // Escenas 3D journaladas: misma preparación preview/export.
     style.escenas3d.extend(super::panel3d::escenas_de_registros(&primitivas,frames)?);
+    // Etapas finales de cuadro completo (mismo Engine en preview,
+    // proof y entrega SDR): pipeline de color journalado, plugins
+    // WASM journalados y splats con cámara interpolada por cuadro.
+    // En entrega HDR PQ el pipeline (trim→SDR) y el plugin (contrato
+    // RGB8 SDR) se abstienen nombrados: no se aplican ni se
+    // descartan en silencio sobre el máster PQ. Los splats en HDR
+    // conservan la escena horneada al ángulo inicial, declarado.
+    style.pipeline_color=super::timeline_color::pipeline_render(&doc)?;
+    style.plugins_wasm=super::plugin_wasm_journal::capas_de_registros(&primitivas,frames)?;
+    if hdr.is_some()&&(style.pipeline_color.is_some()||!style.plugins_wasm.is_empty()){
+        return Err(err("Pipeline de color/plugin WASM journalados son etapas finales SDR; la entrega HDR PQ se abstiene nombrándolo: entrega SDR o retira la etapa del montaje"));
+    }
+    if hdr.is_some(){
+        for r in primitivas.iter().filter(|r|r.enabled&&r.clase=="splats"){
+            let pieza:super::superficie_splats::PiezaSplats=serde_json::from_value(r.payload.clone())?;
+            style.escenas3d.push(super::superficie_splats::escena_de_pieza(&pieza)?);
+        }
+    }else{
+        style.capas_splats=super::superficie_splats::capas_de_registros(&primitivas,frames)?;
+    }
     let adjustment_layers=super::timeline_color::layers(&doc)?;if hdr.is_some()&&!adjustment_layers.is_empty(){return Err(err("Timeline adjustment layers currently require SDR"))}style.color_layers.extend(adjustment_layers);super::timeline_color::film(&doc)?.apply(&mut style)?;super::timeline_color::apply_cameras(&doc,&mut style)?;
     style.scene_program=match scene_override{Some(p)=>p,None=>super::timeline_color::scene(&doc)?};style.validate()?;if let Some(cfg)=hdr{linear::hdr_pipeline::check_style(cfg,&style)?;}
     let timeline=core::Project{schema:core::SCHEMA,seed:0,tone:original.tone.clone(),profile:seq.profile.clone(),music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"sequence-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:assets.into_values().collect(),tracks,commands:vec![],notes:vec![]};
@@ -330,7 +350,7 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     let cache=fs::canonicalize(cache)?;
     let (w,h)=(p.timeline.profile.width,p.timeline.profile.height);
     // Keep a single compositor and encoder for the entire authored timeline.
-    if let Some(cfg)=hdr{connector::encode_hdr_timeline(&p.timeline,&p.style,p.frames,t,r,cfg)?;}else{connector::encode_timeline(&p.timeline,&p.style,p.original.assume_sdr,p.frames,t,r)?;}
+    let informe_etapas=if let Some(cfg)=hdr{connector::encode_hdr_timeline(&p.timeline,&p.style,p.frames,t,r,cfg)?;}else{connector::encode_timeline(&p.timeline,&p.style,p.original.assume_sdr,p.frames,t,r)?;};
     verify(r,&t.join("video.mp4"),p.frames,w,h)?;
     let mut hits=0usize;
     let mut norm=if let Some(rep)=&native_report{
@@ -354,8 +374,13 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     if pcm.metadata()?.len()!=samples*8{return Err(err("Dialogue timeline exceeds duration"))}
     drop(pcm);
     audio_mix::master(&p.original,p.frames,t,r)?};
-    if fs::metadata(t.join("master.raw"))?.len()!=samples*8{return Err(err("Master PCM length mismatch"))}
-    r.ff(ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac","2","-i","master.raw","-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a","192k","-movflags","+faststart","final.mp4"]),Some(t),false)?;
+    let audio_channels=native_report.as_ref().and_then(|rep|rep["channels"].as_u64()).unwrap_or(2);
+    if !matches!(audio_channels,2|6){return Err(err("Master PCM channel count unsupported"))}
+    if fs::metadata(t.join("master.raw"))?.len()!=samples*audio_channels*4{return Err(err("Master PCM length mismatch"))}
+    // Codificación AAC del PCM nativo: FFmpeg solo codifica/muxa, la
+    // mezcla ya viene del BusGraph (5.1(side) si el mix es 5.1).
+    let (ac,layout,bitrate)=if audio_channels==6{("6","5.1(side)","384k")}else{("2","stereo","192k")};
+    r.ff(ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac",ac,"-channel_layout",layout,"-i","master.raw","-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a",bitrate,"-movflags","+faststart","final.mp4"]),Some(t),false)?;
     let finalp=t.join("final.mp4");
     let info=verify(r,&finalp,p.frames,w,h)?;
     if hdr.is_some(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt2020"||v["color_space"]!="bt2020nc"||v["color_transfer"]!="smpte2084"||v["pix_fmt"]!="yuv420p10le"||v["color_range"]!="tv"{return Err(err(format!("HDR final tags invalid: {v}")))}}
@@ -363,8 +388,12 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     let period=f64::from(clock.rate.den)/f64::from(clock.rate.num);let dur=p.frames as f64*period;
     let video=stream(&info,"video")?;let (rn,rd)=video["avg_frame_rate"].as_str().and_then(|s|s.split_once('/')).ok_or("Missing encoded frame rate")?;if core::Rational::new(rn.parse()?,rd.parse()?)?.reduced()!=clock.rate{return Err(err("Encoded rate differs from sequence"))}
     let vd=num(&video["duration"]).ok_or_else(||err("Missing video duration"))?;
-    let ad=num(&stream(&info,"audio")?["duration"]).ok_or_else(||err("Missing audio duration"))?;
+    let audio_stream=stream(&info,"audio")?;
+    let ad=num(&audio_stream["duration"]).ok_or_else(||err("Missing audio duration"))?;
     if (vd-dur).abs()>period+0.002||(ad-dur).abs()>0.04{return Err(err("Audio/video duration mismatch"))}
+    if audio_stream["channels"].as_u64()!=Some(audio_channels)||audio_stream["sample_rate"]!="48000"{return Err(err(format!("Final audio channels/layout mismatch: {audio_stream}")))}
+    let audio_layout=audio_stream["channel_layout"].as_str().unwrap_or("").to_string();
+    if audio_channels==6&&!audio_layout.contains("5.1"){return Err(err(format!("Final 5.1 layout not verified: {audio_layout}")))}
     if norm["status"]=="applied" {
         let m=loud(r,&finalp)?;let l=num(&m["input_i"]);let tp=num(&m["input_tp"]);
         norm=json!({"status":if l.is_some_and(|x|(x+16.).abs()<=1.)&&tp.is_some_and(|x|x<=-1.3){"verified"}else{"outside_target"},"output_lufs":l,"output_dbtp":tp});
@@ -379,7 +408,7 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
         if current.revision!=p.status.revision||current.document_sha256!=p.status.document_sha256{return Err(err("Journal changed during native MP4 export"))}
     }
     r.check()?;fs::hard_link(finalp,out)?;
-    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"dialogue_tracks":p.dialogue_tracks,"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"legacy_master"},"native_mix":native_report,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr,"color_tags_verified":true,"color_tags":{"primaries":video["color_primaries"],"transfer":video["color_transfer"],"matrix":video["color_space"],"range":video["color_range"],"pixel_format":video["pix_fmt"]}}))
+    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"dialogue_tracks":p.dialogue_tracks,"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"native_bus_graph_premix"},"audio_channels":audio_channels,"audio_layout":audio_layout,"native_mix":native_report,"etapas_finales":informe_etapas,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr,"color_tags_verified":true,"color_tags":{"primaries":video["color_primaries"],"transfer":video["color_transfer"],"matrix":video["color_space"],"range":video["color_range"],"pixel_format":video["pix_fmt"]}}))
 }
 
 /// Prepare exactly the revision requested by the monitor; never display a newer revision under an old label.
@@ -974,7 +1003,8 @@ pub fn chromium_delivery(journal:&Path,q:&chromium_layers::Request,exe:&Path,cfg
  mix.expected_revision=Some(q.revision);mix.expected_document_sha256=Some(q.document_sha256.clone());
  let audio=sequence_audio::render(journal,&dir.join("master.raw"),cache,0,samples,&mix,r,2048)?;
  let pcm_sha=hash(&dir.join("master.raw"))?;
- if audio["input_sha256"]!=p.input_hash||sequence_audio::output_sha256(&audio)!=Some(pcm_sha.as_str())||fs::metadata(dir.join("master.raw"))?.len()!=samples*8{return Err(err("PCM source/length/hash mismatch"))}
+ let audio_channels=mix.channels() as u64;
+ if audio["input_sha256"]!=p.input_hash||sequence_audio::output_sha256(&audio)!=Some(pcm_sha.as_str())||fs::metadata(dir.join("master.raw"))?.len()!=samples*audio_channels*4{return Err(err("PCM source/length/hash mismatch"))}
  let mut windows=chromium_layers::DeliveryWindows::new(q,&doc,exe)?;
  let encoder_bytes=u64::from(q.width)*u64::from(q.height)*6;let budget=linear::budget_default().checked_sub(encoder_bytes).ok_or("Encoder buffer exceeds budget")?;
  let mut engine=linear::Engine::new_hdr(&p.timeline,&p.style,budget,cfg)?;
@@ -998,7 +1028,8 @@ pub fn chromium_delivery(journal:&Path,q:&chromium_layers::Request,exe:&Path,cfg
  })?;
  let encode_ms=render_timer.elapsed().as_millis();
  engine.verify_sources()?;windows.verify()?;
- r.ff(ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac","2","-i","master.raw","-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a","192k","-movflags","+faststart+write_colr","final.mp4"]),Some(dir),false)?;
+ let (ac,layout,bitrate)=if audio_channels==6{("6","5.1(side)","384k")}else{("2","stereo","192k")};
+ r.ff(ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac",ac,"-channel_layout",layout,"-i","master.raw","-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a",bitrate,"-movflags","+faststart+write_colr","final.mp4"]),Some(dir),false)?;
  let finalp=dir.join("final.mp4");let info=verify(r,&finalp,p.frames,q.width,q.height)?;
  let v=stream(&info,"video")?;let (prim,tr,mat)=target.tags();
  if v["codec_name"]!="hevc"||v["pix_fmt"]!="yuv420p10le"||v["color_primaries"]!=prim||v["color_transfer"]!=tr||v["color_space"]!=mat||v["color_range"]!="tv"{return Err(err(format!("Delivery signal tags failed: {v}")))}
@@ -1007,7 +1038,7 @@ pub fn chromium_delivery(journal:&Path,q:&chromium_layers::Request,exe:&Path,cfg
  let duration=p.frames as f64*f64::from(clock.rate.den)/f64::from(clock.rate.num);
  let vd=num(&v["duration"]).ok_or("Missing video duration")?;let a=stream(&info,"audio")?;
  let ad=num(&a["duration"]).ok_or("Missing audio duration")?;
- if (vd-duration).abs()>0.002||(ad-duration).abs()>0.04||a["sample_rate"]!="48000"||a["channels"]!=2{return Err(err("Delivery A/V duration or format mismatch"))}
+ if (vd-duration).abs()>0.002||(ad-duration).abs()>0.04||a["sample_rate"]!="48000"||a["channels"].as_u64()!=Some(audio_channels)||(audio_channels==6&&!a["channel_layout"].as_str().unwrap_or("").contains("5.1")){return Err(err("Delivery A/V duration or format mismatch"))}
  let(end_doc,_,end)=commands::render_snapshot(journal)?;
  if end.revision!=q.revision||end.document_sha256!=q.document_sha256||end_doc.dependencies_sha256!=p.input_hash||fingerprint(&p.original)?!=p.input_hash{return Err(err("Delivery dependencies changed"))}
  r.check()?;let sha=hash(&finalp)?;

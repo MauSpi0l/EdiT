@@ -137,6 +137,7 @@ pub fn compare(a:&[[f32;2]],b:&[[f32;2]],aa:&Analysis,bb:&Analysis,r:&Runner)->R
 /// Recommendation is returned for human approval, never mutates the project.
 pub fn recommend_sequence(journal:&Path,cache:&Path,blocks:&Path,start:u64,count:u64,mix:&sequence_audio::Mix,voice:bool,r:&Runner)->Result<Advice>{recommend_sequence_budgeted(journal,cache,blocks,start,count,mix,voice,r,2048,256)}
  pub(crate) fn recommend_sequence_budgeted(journal:&Path,cache:&Path,blocks:&Path,start:u64,count:u64,mix:&sequence_audio::Mix,voice:bool,r:&Runner,budget:u64,block_budget:u64)->Result<Advice>{
+    if mix.es_51(){return Err(err("Análisis/recomendación DSP es estéreo; con master_layout 5.1 usa el QC de la exportación (mix.qc) o analiza una mezcla estéreo, no se reinterpretan 6 canales como estéreo"))}
     if !(N as u64..=MAX).contains(&count){return Err(err("Select 2048 samples to 30 seconds for analysis"))}
     let status=commands::status(journal)?;let mut m=mix.clone();
     if m.expected_revision.is_some_and(|v|v!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|v|v!=&status.document_sha256){return Err(err("Stale analysis request"))}
@@ -219,6 +220,7 @@ fn audition_wav(path:&Path,a:&[[f32;2]],b:&[[f32;2]],ga:f64,gb:f64,r:&Runner)->R
 pub fn audition_sequence(journal:&Path,out:&Path,cache:&Path,blocks:&Path,start:u64,count:u64,mix:&sequence_audio::Mix,r:&Runner)->Result<Audition>{audition_mode(journal,out,cache,blocks,start,count,mix,r,false)}
 pub fn audition_sequence_loudness(journal:&Path,out:&Path,cache:&Path,blocks:&Path,start:u64,count:u64,mix:&sequence_audio::Mix,r:&Runner)->Result<Audition>{audition_mode(journal,out,cache,blocks,start,count,mix,r,true)}
 fn audition_mode(journal:&Path,out:&Path,cache:&Path,blocks:&Path,start:u64,count:u64,mix:&sequence_audio::Mix,r:&Runner,lufs:bool)->Result<Audition>{
+    if mix.es_51(){return Err(err("Audición A/B DSP es estéreo; con master_layout 5.1 exporta sequence-wav 5.1, no se reinterpretan 6 canales como estéreo"))}
     if !(N as u64..=MAX).contains(&count)||!mix.dsp.active()||out.exists()||out.extension().and_then(|s|s.to_str()).is_none_or(|s|!s.eq_ignore_ascii_case("wav")){return Err(err("Audition requires active DSP, new WAV and 2048 samples to 30 seconds"))}
     let status=commands::status(journal)?;let mut m=mix.clone();
     if m.expected_revision.is_some_and(|v|v!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|v|v!=&status.document_sha256){return Err(err("Stale audition request"))}

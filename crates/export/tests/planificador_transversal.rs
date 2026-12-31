@@ -177,10 +177,11 @@ fn entrega_real_admitida_por_cola_transversal_con_recibo() {
         "{}",
         recibo.zero_copy
     );
-    // Las cuatro etapas entraron y se sirvieron, o el rechazo
-    // quedó declarado en la ejecución (backpressure del sensor).
+    // Las cuatro etapas entraron y la admisión por tile/cuadro
+    // sumó tareas por cuadro, o el rechazo quedó declarado en
+    // la ejecución (backpressure del sensor).
     assert!(
-        recibo.cola_admitidas == 4
+        recibo.cola_admitidas >= 4
             || informe1
                 .informe
                 .ejecucion_transversal
@@ -189,8 +190,9 @@ fn entrega_real_admitida_por_cola_transversal_con_recibo() {
         recibo.cola_admitidas,
         informe1.informe.ejecucion_transversal
     );
-    if recibo.cola_admitidas == 4 {
-        assert_eq!(recibo.cola_servidas_por_dominio, [1, 1, 1, 1]);
+    if recibo.cola_admitidas >= 4 {
+        assert!(recibo.cola_servidas_por_dominio.iter().all(|&n| n >= 1));
+        assert!(recibo.tiles_admitidos >= 1 && recibo.tiles_servidos >= 1);
     }
 
     // Determinismo: segunda entrega idéntica, mismos bytes de

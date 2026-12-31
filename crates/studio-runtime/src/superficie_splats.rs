@@ -10,12 +10,13 @@
 //! - La pieza journalada guarda la foto reducida (RGB acotado) y
 //!   los parámetros del control (detalle, órbita, inclinación,
 //!   distancia): mismo payload ⇒ mismos splats ⇒ mismo render.
-//! - Al componer, los splats se renderizan con la cámara orbital
-//!   aprobada y el resultado entra como textura de un plano en la
-//!   escena 3D del mismo camino preview/entrega que `scene3d`
-//!   (`panel3d::escenas_de_registros`). Declarado: la textura se
-//!   hornea al ángulo aprobado; mover la órbita en el control
-//!   re-renderiza los splats, nunca estira la textura en silencio.
+//! - Al componer, los splats se renderizan cuadro a cuadro en el
+//!   render de secuencia (`CapaSplats` en `Style`, etapa final del
+//!   Engine) con la cámara interpolada entre el encuadre inicial
+//!   aprobado y el final opcional: no se hornea una textura a un
+//!   ángulo. El orden por profundidad es el del núcleo (atrás→
+//!   adelante). `escena_de_pieza` queda como fotograma fijo para
+//!   revisión, no es el camino de entrega.
 //! - Sin IA ni red: la profundidad es estimada y se declara como
 //!   tal en los motivos; el dorso no se inventa.
 
@@ -59,6 +60,17 @@ pub struct PiezaSplats {
     /// Opacidad global de la pieza en milésimas (0..=1000).
     #[serde(default = "opacidad_defecto")]
     pub opacidad_milli: u32,
+    /// Órbita final en grados (-60..=60): la cámara interpola con
+    /// suavizado del encuadre inicial al final durante la pieza.
+    /// Ausente = cámara fija en el ángulo aprobado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbita_final_grados: Option<i32>,
+    /// Inclinación final en grados (-45..=45).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inclinacion_final_grados: Option<i32>,
+    /// Distancia final en milésimas de escena (1200..=4000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distancia_final_milli: Option<u32>,
 }
 
 fn paso_defecto() -> u32 {
@@ -89,6 +101,9 @@ impl PiezaSplats {
             inclinacion_grados: 0,
             distancia_milli: distancia_defecto(),
             opacidad_milli: opacidad_defecto(),
+            orbita_final_grados: None,
+            inclinacion_final_grados: None,
+            distancia_final_milli: None,
         }
     }
 
@@ -140,7 +155,80 @@ impl PiezaSplats {
         Ok(splats)
     }
 
-    /// Render real de los splats al ángulo aprobado.
+    /// Cámara del cuadro local (0 = primer cuadro de la pieza):
+    /// interpolación con suavizado inicial→final, acotada a los
+    /// extremos (nunca extrapola fuera del encuadre aprobado).
+    pub fn camara_en(&self, cuadro_local: u64, ancho: u32, alto: u32) -> Camara {
+        let capa = self.capa_camara();
+        let (orbita_g, inclinacion_g, distancia) = capa.camara_en(self.start + cuadro_local);
+        let orbita = orbita_g.to_radians();
+        let inclinacion = inclinacion_g.to_radians();
+        Camara {
+            ojo: [
+                distancia * inclinacion.cos() * orbita.sin(),
+                distancia * inclinacion.sin(),
+                distancia * inclinacion.cos() * orbita.cos(),
+            ],
+            mira: [0.0, 0.0, 0.0],
+            arriba: [0.0, 1.0, 0.0],
+            focal_px: alto as f32 * 1.2,
+            ancho,
+            alto,
+        }
+    }
+
+    fn capa_camara(&self) -> douno_linear_render::capas_secuencia::CapaSplats {
+        douno_linear_render::capas_secuencia::CapaSplats {
+            start: self.start,
+            end: self.end,
+            opacidad: self.opacidad_milli as f32 / 1000.0,
+            splats: vec![],
+            orbita_grados: [
+                self.orbita_grados as f32,
+                self.orbita_final_grados.unwrap_or(self.orbita_grados) as f32,
+            ],
+            inclinacion_grados: [
+                self.inclinacion_grados as f32,
+                self.inclinacion_final_grados
+                    .unwrap_or(self.inclinacion_grados) as f32,
+            ],
+            distancia: [
+                self.distancia_milli as f32 / 1000.0,
+                self.distancia_final_milli.unwrap_or(self.distancia_milli) as f32 / 1000.0,
+            ],
+        }
+    }
+
+    /// Capa ejecutable por cuadro para el render de secuencia y la
+    /// entrega nativa: splats resueltos una vez, cámara interpolada
+    /// en cada cuadro por el Engine.
+    pub fn capa(&self) -> Result<douno_linear_render::capas_secuencia::CapaSplats> {
+        validar_pieza(self)?;
+        let mut capa = self.capa_camara();
+        capa.splats = self
+            .splats()?
+            .iter()
+            .map(douno_linear_render::capas_secuencia::SplatDatos::from)
+            .collect();
+        capa.validate()?;
+        Ok(capa)
+    }
+
+    /// Render real de los splats con la cámara del cuadro local.
+    pub fn renderizar_en(&self, cuadro_local: u64, ancho: u32, alto: u32) -> Result<ImagenRender> {
+        if !(16..=1024).contains(&ancho) || !(16..=1024).contains(&alto) {
+            return Err(err("splats: render fuera de cotas (16..=1024 por lado)"));
+        }
+        let splats = self.splats()?;
+        renderizar_splats(
+            &splats,
+            &self.camara_en(cuadro_local, ancho, alto),
+            [0.0, 0.0, 0.0],
+        )
+        .map_err(|e| err(e.motivo))
+    }
+
+    /// Render real de los splats al ángulo aprobado inicial.
     pub fn renderizar(&self, ancho: u32, alto: u32) -> Result<ImagenRender> {
         if !(16..=1024).contains(&ancho) || !(16..=1024).contains(&alto) {
             return Err(err("splats: render fuera de cotas (16..=1024 por lado)"));
@@ -187,6 +275,12 @@ pub fn validar_pieza(p: &PiezaSplats) -> Result<()> {
         || !(-45..=45).contains(&p.inclinacion_grados)
         || !(1200..=4000).contains(&p.distancia_milli)
         || p.opacidad_milli > 1000
+        || p.orbita_final_grados
+            .is_some_and(|v| !(-60..=60).contains(&v))
+        || p.inclinacion_final_grados
+            .is_some_and(|v| !(-45..=45).contains(&v))
+        || p.distancia_final_milli
+            .is_some_and(|v| !(1200..=4000).contains(&v))
     {
         return Err(err(
             "splats: paso, órbita, inclinación, distancia u opacidad fuera de cotas",
@@ -204,12 +298,57 @@ pub fn validar_payload(payload: &Value) -> Result<()> {
 
 pub fn motivos_de(p: &PiezaSplats) -> Vec<String> {
     let n = p.splats().map(|s| s.len()).unwrap_or(0);
+    let movimiento = match (
+        p.orbita_final_grados,
+        p.inclinacion_final_grados,
+        p.distancia_final_milli,
+    ) {
+        (None, None, None) => format!(
+            "cámara fija en órbita {}° e inclinación {}°",
+            p.orbita_grados, p.inclinacion_grados
+        ),
+        _ => format!(
+            "cámara interpolada órbita {}°→{}°, inclinación {}°→{}°, distancia {}→{}",
+            p.orbita_grados,
+            p.orbita_final_grados.unwrap_or(p.orbita_grados),
+            p.inclinacion_grados,
+            p.inclinacion_final_grados.unwrap_or(p.inclinacion_grados),
+            p.distancia_milli,
+            p.distancia_final_milli.unwrap_or(p.distancia_milli)
+        ),
+    };
     vec![format!(
         "Gaussian Splatting desde foto {}×{}: {n} splats con profundidad estimada (sin IA), \
-         cámara en órbita {}° e inclinación {}°, cuadros {}..{}; la textura se hornea al ángulo \
-         aprobado y el dorso no se inventa",
-        p.ancho, p.alto, p.orbita_grados, p.inclinacion_grados, p.start, p.end
+         {movimiento}, cuadros {}..{}; render por cuadro ordenado por profundidad, \
+         sin hornear a un ángulo, y el dorso no se inventa",
+        p.ancho, p.alto, p.start, p.end
     )]
+}
+
+/// Capas ejecutables por cuadro de los registros activos, en
+/// orden de pila. Rango fuera de la secuencia abstiene nombrando.
+pub fn capas_de_registros(
+    registros: &[primitivas::Registro],
+    frames: u64,
+) -> Result<Vec<douno_linear_render::capas_secuencia::CapaSplats>> {
+    let mut capas = Vec::new();
+    for r in registros
+        .iter()
+        .filter(|r| r.enabled && r.clase == "splats")
+    {
+        let pieza: PiezaSplats = serde_json::from_value(r.payload.clone())?;
+        if pieza.end > frames {
+            return Err(err(format!(
+                "Splats {} fuera de la secuencia ({} > {} cuadros)",
+                r.id, pieza.end, frames
+            )));
+        }
+        capas.push(pieza.capa()?);
+    }
+    if capas.len() > 8 {
+        return Err(err("Presupuesto de capas de splats simultáneas: 8"));
+    }
+    Ok(capas)
 }
 
 /// Operación del journal para la pieza (panel-op splats).
@@ -217,8 +356,8 @@ pub fn op_splats(id: &str, p: &PiezaSplats) -> Result<commands::Edit> {
     crate::panel::op_registro(id, "splats", serde_json::to_value(p)?)
 }
 
-/// Escena 3D de la pieza: render de splats como textura de un
-/// plano, por el mismo camino preview/entrega que `scene3d`.
+/// Fotograma fijo de la pieza como escena 3D (revisión): la entrega
+/// y el preview de secuencia renderizan por cuadro con `capa()`.
 pub fn escena_de_pieza(p: &PiezaSplats) -> Result<Escena> {
     validar_pieza(p)?;
     let aspecto = p.ancho as f64 / p.alto as f64;
@@ -226,21 +365,12 @@ pub fn escena_de_pieza(p: &PiezaSplats) -> Result<Escena> {
     let ancho_render = ((LADO_RENDER as f64 * aspecto).round() as u32).clamp(16, 512);
     let imagen = p.renderizar(ancho_render, alto_render)?;
     let opacidad = p.opacidad_milli as f32 / 1000.0;
-    // Alfa por cobertura: el render compone sobre fondo negro, así
-    // que un píxel sin splats es negro exacto y queda transparente
-    // (un splat negro puro también, declarado en los motivos).
+    // Alfa de cobertura medida por el núcleo (un splat negro puro
+    // también cubre: ya no se infiere del negro).
     let rgba: Vec<u8> = imagen
         .a_rgba8()
         .into_iter()
-        .flat_map(|[r, g, b, _]| {
-            let cubierto = r.max(g).max(b) > 0;
-            let a = if cubierto {
-                (255.0 * opacidad).round() as u8
-            } else {
-                0
-            };
-            [r, g, b, a]
-        })
+        .flat_map(|[r, g, b, a]| [r, g, b, (a as f32 * opacidad).round() as u8])
         .collect();
     let mut tex = TexturaImagen::desde_rgba("Splats", ancho_render, alto_render, &rgba)?;
     tex.envoltura_s = EnvolturaTextura::Borde;
@@ -365,10 +495,23 @@ mod tests {
         let vista = commands::view(&journal).unwrap();
         let registros = primitivas::read(&vista.document).unwrap();
         assert_eq!(registros.len(), 1);
-        let escenas = panel3d::escenas_de_registros(&registros, 90).unwrap();
-        assert_eq!(escenas.len(), 1);
-        let (pixeles, _, _) = escenas[0].render(0, 64, 64, &|| false).unwrap();
-        assert!(pixeles.iter().any(|px| px.a > 0. && px.rgb[0] > 0.));
+        // Ya no se hornea en escenas: capa por cuadro para el Engine.
+        assert!(
+            panel3d::escenas_de_registros(&registros, 90)
+                .unwrap()
+                .is_empty()
+        );
+        let capas = capas_de_registros(&registros, 90).unwrap();
+        assert_eq!(capas.len(), 1);
+        let mut lienzo = vec![
+            douno_linear_render::compositor::Pixel {
+                rgb: [0.0; 3],
+                a: 1.0
+            };
+            64 * 64
+        ];
+        capas[0].aplicar(0, &mut lienzo, 64, 64).unwrap();
+        assert!(lienzo.iter().any(|px| px.rgb[0] > 0.));
         // Deshacer retira la pieza del journal.
         let deshacer = commands::Request {
             expected_revision: vista.status.revision,
@@ -379,5 +522,37 @@ mod tests {
         let vista = commands::view(&journal).unwrap();
         assert!(primitivas::read(&vista.document).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn camara_interpola_entre_encuadres_aprobados() {
+        let mut p = PiezaSplats::desde_foto(&foto(), 0, 61);
+        p.orbita_grados = -40;
+        p.orbita_final_grados = Some(40);
+        p.inclinacion_final_grados = Some(20);
+        p.distancia_final_milli = Some(1600);
+        validar_pieza(&p).unwrap();
+        let inicio = p.renderizar_en(0, 128, 96).unwrap();
+        let mitad = p.renderizar_en(30, 128, 96).unwrap();
+        let fin = p.renderizar_en(60, 128, 96).unwrap();
+        assert_ne!(inicio.pixeles, mitad.pixeles);
+        assert_ne!(mitad.pixeles, fin.pixeles);
+        // Extremos = encuadres aprobados exactos.
+        let mut solo_inicio = p.clone();
+        solo_inicio.orbita_final_grados = None;
+        solo_inicio.inclinacion_final_grados = None;
+        solo_inicio.distancia_final_milli = None;
+        assert_eq!(
+            inicio.pixeles,
+            solo_inicio.renderizar(128, 96).unwrap().pixeles
+        );
+        // Alfa medida: hay cobertura parcial, no solo 0/1 inferido.
+        assert!(mitad.alfa.iter().any(|a| *a > 0.0 && *a < 1.0));
+        // Fuera de cotas el encuadre final abstiene.
+        let mut mala = p.clone();
+        mala.orbita_final_grados = Some(90);
+        assert!(validar_pieza(&mala).is_err());
+        // Motivos declaran la interpolación.
+        assert!(motivos_de(&p)[0].contains("interpolada"));
     }
 }

@@ -47,7 +47,7 @@ pub const CLASES_CLIP: [&str; 6] = [
 /// Clases atadas a un item gráfico (título/composición), sin fuente de
 /// medio: el item es la identidad y su duración acota los keyframes.
 pub const CLASES_GRAFICO: [&str; 1] = ["title_keyframes"];
-pub const CLASES_SECUENCIA: [&str; 25] = [
+pub const CLASES_SECUENCIA: [&str; 26] = [
     "audio_cleanup",
     "transition",
     "style_reference",
@@ -96,8 +96,11 @@ pub const CLASES_SECUENCIA: [&str; 25] = [
     // enlaces tipados a parámetros reales; multi-instancia.
     "grafo_creativo",
     // Gaussian Splatting desde foto (ver `superficie_splats`):
-    // multi-instancia; render de splats horneado al ángulo aprobado.
+    // multi-instancia; render por cuadro con cámara interpolada.
     "splats",
+    // Efecto plugin WASM aislado (ver `plugin_wasm_journal`):
+    // multi-instancia; journalado y ejecutado en entrega.
+    "plugin_wasm",
 ];
 
 /// Ámbito de una clase del journal, derivado de las enumeraciones
@@ -1203,7 +1206,7 @@ fn validar_payload(r: &Registro, frames: Option<u64>) -> Result<()> {
             let p: PistaSubtitulos = serde_json::from_value(r.payload.clone())?;
             validar_pista(&p)?;
         }
-        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "forma_rapida" | "splats" => {
+        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "forma_rapida" | "splats" | "plugin_wasm" => {
             crate::panel::validar_payload(&r.clase, &r.payload)?;
         }
         "motor" => {
@@ -2544,6 +2547,12 @@ fn opciones_nativas_interna(
     let mut opciones = OpcionesNativas {
         capas_motion: crate::panel::capas_de_registros(&registros, cuadros)?,
         escenas3d: crate::panel3d::escenas_de_registros(&registros, cuadros)?,
+        // Etapas finales journaladas: la entrega nativa ejecuta el
+        // mismo pipeline/WASM/splats que el render de secuencia,
+        // nunca los descarta en silencio.
+        pipeline_color: crate::timeline_color::pipeline_render(d)?,
+        plugins_wasm: crate::plugin_wasm_journal::capas_de_registros(&registros, cuadros)?,
+        capas_splats: crate::superficie_splats::capas_de_registros(&registros, cuadros)?,
         ..Default::default()
     };
     let mut loudness_limpieza: Option<ObjetivoLoudness> = None;
@@ -2612,7 +2621,7 @@ fn opciones_nativas_interna(
     for r in registros.iter().filter(|r| r.enabled) {
         match r.clase.as_str() {
             "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "raw_frontera" | "composicion_html" | "video_3d" => {}
-            "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "forma_rapida" | "splats" => {}
+            "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "forma_rapida" | "splats" | "plugin_wasm" => {}
             "solid" | "humo_titulo" | "motion_template" | "expression" | "motor" | "scene3d" | "estilo_animado" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "forma_rapida" => {}
             "color_profesional" => {
                 let g: douno_linear_render::residencia::Grafo =

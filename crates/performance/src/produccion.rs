@@ -27,9 +27,11 @@
 
 use crate::adaptativo::{self, Candidato, Simd};
 use crate::fisico::{
-    ClaseTarea, ColaTransversal, Dominio, MemoriaLibre, MuestreadorMemoria, PresupuestoDinamico,
-    SelectorKernel, TareaTransversal, leer_memoria_libre, leer_rapl,
+    ClaseTarea, ColaTransversal, Dominio, EstadoAdaptador, MemoriaLibre, MuestreadorMemoria,
+    PresupuestoDinamico, SelectorKernel, TareaTransversal, detectar_adaptador, ganancia_ruta_ex,
+    leer_memoria_libre, leer_rapl,
 };
+use std::collections::BTreeMap;
 use crate::ir_unificado::GrafoUnificado;
 use crate::planificador::{ClaseOp, Costos, Planificador, Presupuesto as PresupuestoRuta, Subgrafo};
 use serde::Serialize;
@@ -57,8 +59,7 @@ impl EstadoZeroCopy {
                 format!("zero-copy D3D11/DXGI demostrado por {adaptador}")
             }
             EstadoZeroCopy::AbstencionSinAdaptadorDemostrado => {
-                "abstención zero-copy D3D11/DXGI: ningún adaptador demostró superficie \
-                 compartida sin hwdownload; la transferencia se cobra como copia"
+                "abstención zero-copy D3D11/DXGI: ningún adaptador demostró superficie compartida sin hwdownload; la transferencia se cobra como copia"
                     .into()
             }
         }
@@ -104,18 +105,28 @@ pub struct EntradaPlan {
     pub alto: u32,
     pub nucleos: usize,
     pub memoria: Option<MemoriaLibre>,
-    /// Presupuesto VRAM declarado; `None` = sin GPU declarada
-    /// (NOT_MEASURED: ninguna etapa puede retener VRAM).
+    /// Presupuesto VRAM; en producción sale del adaptador
+    /// detectado ([`detectar_adaptador`]), nunca de una declaración
+    /// manual del llamador. `None` = NOT_MEASURED (ninguna etapa
+    /// puede retener VRAM en la cola).
     pub vram_max_mib: Option<u64>,
+    /// Adaptador detectado que justifica (o no) el presupuesto.
+    pub adaptador: EstadoAdaptador,
     pub gpu_disponible: bool,
     pub zero_copy: EstadoZeroCopy,
     pub capacidad_cola: usize,
 }
 
 impl EntradaPlan {
-    /// Entrada de producción: sensor real, sin GPU/VRAM declarada
-    /// y abstención zero-copy hasta que un adaptador demuestre.
+    /// Entrada de producción: sensor real y adaptador detectado
+    /// por el sistema (sysfs DRM / Metal); el presupuesto VRAM se
+    /// aplica sin que el llamador declare GPU, o queda
+    /// NOT_MEASURED con causa. `gpu_disponible` (ruta Roofline
+    /// GPU) sigue en falso hasta que el harness de certificación
+    /// demuestre el grafo residente en ese adaptador: detectar no
+    /// es certificar. Abstención zero-copy hasta demostración.
     pub fn produccion(ancho: u32, alto: u32) -> Self {
+        let adaptador = detectar_adaptador();
         Self {
             ancho,
             alto,
@@ -123,7 +134,8 @@ impl EntradaPlan {
                 .map(|v| v.get())
                 .unwrap_or(1),
             memoria: None,
-            vram_max_mib: None,
+            vram_max_mib: adaptador.vram_presupuesto_mib(),
+            adaptador,
             gpu_disponible: false,
             zero_copy: EstadoZeroCopy::AbstencionSinAdaptadorDemostrado,
             capacidad_cola: 64,
@@ -164,6 +176,15 @@ pub struct ReciboProduccion {
     /// la calidad final.
     pub final_escala: f64,
     pub vram_max_mib: Option<u64>,
+    /// Adaptador detectado / abstención NOT_MEASURED con causa.
+    pub adaptador_gpu: String,
+    /// Admisión por unidad: cuadros y tiles admitidos de verdad
+    /// (no solo la entrega), y tiles servidos de la cola.
+    pub cuadros_admitidos: u64,
+    pub tiles_admitidos: u64,
+    pub tiles_servidos: u64,
+    /// p95 medido de la ruta SIMD elegida (ms, banco del proceso).
+    pub simd_p95_ms: Option<f64>,
     pub pareto_elegido: Option<Candidato>,
     pub pareto_frente: usize,
     pub simd_elegida: Simd,
@@ -185,6 +206,28 @@ fn selector_simd() -> &'static SelectorKernel {
     &SELECTOR
 }
 
+/// Aplica la ganancia de píxel real (balance/exposición en luz
+/// lineal) por la ruta SIMD elegida por latencia medida en esta
+/// CPU: la selección cambia la instrucción ejecutada (escalar /
+/// SSE4.2 / AVX2 / AVX-512), no solo el recibo. Paridad
+/// bit-exacta frente al escalar; si la ruta medida no estuviera
+/// disponible al ejecutar, cae al escalar declarándolo en el
+/// retorno. Devuelve la ruta realmente ejecutada.
+pub fn aplicar_ganancia_pixeles(datos: &mut [f32], g: f32, o: f32, clamp: bool) -> Simd {
+    let ruta = selector_simd().ruta_elegida;
+    if ganancia_ruta_ex(ruta, datos, g, o, clamp) {
+        ruta
+    } else {
+        let _ = ganancia_ruta_ex(Simd::Escalar, datos, g, o, clamp);
+        Simd::Escalar
+    }
+}
+
+/// Ruta SIMD medida del proceso (para recibos de consumidores).
+pub fn ruta_simd_medida() -> Simd {
+    selector_simd().ruta_elegida
+}
+
 /// Plan de producción listo para admitir trabajo en la cola.
 pub struct PlanProduccion {
     pub grafo: GrafoUnificado,
@@ -199,6 +242,35 @@ pub struct PlanProduccion {
     ruta_optimizacion: &'static str,
     nodos_antes: usize,
     siguiente_id: u64,
+    unidades: BTreeMap<u64, UnidadAdmision>,
+    cuadros_admitidos: u64,
+    tiles_admitidos: u64,
+    tiles_servidos: u64,
+}
+
+/// Rectángulo de un tile admitido dentro de su cuadro.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct TileAdmision {
+    pub indice: u32,
+    pub x: u32,
+    pub y: u32,
+    pub ancho: u32,
+    pub alto: u32,
+}
+
+/// Unidad real de admisión en la cola transversal: un cuadro
+/// entero o un tile de un cuadro, con su retención RAM/VRAM
+/// proporcional. La entrega ya no es la unidad: export admite
+/// por cuadro/tile y preview por tiles de cada petición.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnidadAdmision {
+    pub id: u64,
+    pub etapa: String,
+    pub cuadro: u64,
+    pub tile: Option<TileAdmision>,
+    pub ram_mib: u64,
+    pub vram_mib: u64,
+    pub generacion: u64,
 }
 
 impl PlanProduccion {
@@ -289,25 +361,32 @@ impl PlanProduccion {
             ruta_optimizacion,
             nodos_antes,
             siguiente_id: 1,
+            unidades: BTreeMap::new(),
+            cuadros_admitidos: 0,
+            tiles_admitidos: 0,
+            tiles_servidos: 0,
         })
     }
 
-    /// Admite una etapa en la cola transversal con deadline y
-    /// generación. `Err` = backpressure (capacidad/RAM/VRAM): el
-    /// llamador drena o degrada declarado, no encola sin límite.
-    pub fn admitir(
+    #[allow(clippy::too_many_arguments)] // unidad completa de admisión, sin estado oculto
+    fn empujar_unidad(
         &mut self,
         etapa: &EtapaProduccion,
+        cuadro: u64,
+        tile: Option<TileAdmision>,
+        ram_mib: u64,
+        vram_mib: u64,
+        fraccion: f64,
         generacion: u64,
         ahora_ns: u64,
-    ) -> Result<u64, String> {
+    ) -> Result<UnidadAdmision, String> {
         let id = self.siguiente_id;
         self.siguiente_id += 1;
         let coste = self
             .decisiones
             .iter()
             .find(|d| d.nombre == etapa.nombre)
-            .map_or(0, |d| d.latencia_estimada_ns.max(0.0) as u64);
+            .map_or(0, |d| (d.latencia_estimada_ns.max(0.0) * fraccion) as u64);
         self.cola
             .empujar(TareaTransversal {
                 id,
@@ -316,32 +395,216 @@ impl PlanProduccion {
                 llegada_ns: ahora_ns,
                 deadline_ns: etapa.plazo_ns.map(|p| ahora_ns.saturating_add(p)),
                 coste_estimado_ns: coste,
-                memoria_mib: etapa.ram_mib,
+                memoria_mib: ram_mib,
                 generacion,
-                vram_mib: etapa.vram_mib,
+                vram_mib,
             })
             .map_err(|t| {
                 format!(
-                    "backpressure transversal: etapa {} ({:?}) rechazada \
-                     (RAM {} MiB, VRAM {} MiB; presupuestos {:?})",
+                    "backpressure transversal: etapa {} ({:?}) cuadro {cuadro} tile {:?} rechazada (RAM {} MiB, VRAM {} MiB; presupuestos {:?})",
                     etapa.nombre,
                     t.dominio,
+                    tile.map(|t| t.indice),
                     t.memoria_mib,
                     t.vram_mib,
                     self.cola.presupuestos()
                 )
             })?;
-        Ok(id)
+        let unidad = UnidadAdmision {
+            id,
+            etapa: etapa.nombre.clone(),
+            cuadro,
+            tile,
+            ram_mib,
+            vram_mib,
+            generacion,
+        };
+        self.unidades.insert(id, unidad.clone());
+        Ok(unidad)
+    }
+
+    /// Admite una etapa como unidad de entrega (compatibilidad:
+    /// audio de la entrega). Vídeo admite por cuadro/tile.
+    pub fn admitir(
+        &mut self,
+        etapa: &EtapaProduccion,
+        generacion: u64,
+        ahora_ns: u64,
+    ) -> Result<u64, String> {
+        Ok(self
+            .empujar_unidad(
+                etapa,
+                0,
+                None,
+                etapa.ram_mib,
+                etapa.vram_mib,
+                1.0,
+                generacion,
+                ahora_ns,
+            )?
+            .id)
+    }
+
+    /// Admite un cuadro entero de una etapa: la unidad de
+    /// backpressure/cancelación en export es el cuadro, no la
+    /// entrega completa.
+    pub fn admitir_cuadro(
+        &mut self,
+        etapa: &EtapaProduccion,
+        cuadro: u64,
+        generacion: u64,
+        ahora_ns: u64,
+    ) -> Result<UnidadAdmision, String> {
+        let unidad = self.empujar_unidad(
+            etapa,
+            cuadro,
+            None,
+            etapa.ram_mib,
+            etapa.vram_mib,
+            1.0,
+            generacion,
+            ahora_ns,
+        )?;
+        self.cuadros_admitidos += 1;
+        Ok(unidad)
+    }
+
+    /// Admite un cuadro partido en tiles de `tile_px` (el del
+    /// presupuesto dinámico si el llamador pasa 0): cada tile es
+    /// una tarea transversal con retención proporcional
+    /// (mínimo 1 MiB si la etapa retiene algo: la granularidad
+    /// MiB de la cola es conservadora, nunca 0 encubierto).
+    /// Atómico: si un tile sufre backpressure, los ya admitidos
+    /// de este cuadro/etapa se retiran contados y no queda
+    /// cuadro parcial encolado.
+    #[allow(clippy::too_many_arguments)] // etapa+cuadro+geometría+generación+reloj: contrato de admisión
+    pub fn admitir_tiles(
+        &mut self,
+        etapa: &EtapaProduccion,
+        cuadro: u64,
+        ancho: u32,
+        alto: u32,
+        tile_px: u32,
+        generacion: u64,
+        ahora_ns: u64,
+    ) -> Result<Vec<UnidadAdmision>, String> {
+        if ancho == 0 || alto == 0 {
+            return Err("admisión por tiles: cuadro vacío".into());
+        }
+        let tile = if tile_px == 0 {
+            self.presupuesto.map_or(256, |p| p.tile_px)
+        } else {
+            tile_px
+        }
+        .max(1);
+        let total_px = f64::from(ancho) * f64::from(alto);
+        let mut admitidas: Vec<UnidadAdmision> = Vec::new();
+        let mut indice = 0u32;
+        let mut y = 0u32;
+        while y < alto {
+            let th = tile.min(alto - y);
+            let mut x = 0u32;
+            while x < ancho {
+                let tw = tile.min(ancho - x);
+                let fraccion = f64::from(tw) * f64::from(th) / total_px;
+                let parte = |total: u64| -> u64 {
+                    if total == 0 {
+                        0
+                    } else {
+                        ((total as f64 * fraccion).ceil() as u64).max(1)
+                    }
+                };
+                match self.empujar_unidad(
+                    etapa,
+                    cuadro,
+                    Some(TileAdmision {
+                        indice,
+                        x,
+                        y,
+                        ancho: tw,
+                        alto: th,
+                    }),
+                    parte(etapa.ram_mib),
+                    parte(etapa.vram_mib),
+                    fraccion,
+                    generacion,
+                    ahora_ns,
+                ) {
+                    Ok(u) => admitidas.push(u),
+                    Err(e) => {
+                        let ids: Vec<u64> = admitidas.iter().map(|u| u.id).collect();
+                        self.cola.cancelar_ids(&ids);
+                        for id in &ids {
+                            self.unidades.remove(id);
+                        }
+                        return Err(e);
+                    }
+                }
+                indice += 1;
+                x += tw;
+            }
+            y += th;
+        }
+        self.cuadros_admitidos += 1;
+        self.tiles_admitidos += admitidas.len() as u64;
+        Ok(admitidas)
     }
 
     /// Siguiente tarea según prioridad/deadline/aging.
     pub fn siguiente(&mut self, ahora_ns: u64) -> Option<TareaTransversal> {
-        self.cola.siguiente(ahora_ns)
+        self.siguiente_unidad(ahora_ns).map(|(t, _)| t)
     }
 
-    /// Cancela lo encolado de una generación (scrub superado).
+    /// Siguiente tarea con su unidad (cuadro/tile) servida.
+    pub fn siguiente_unidad(
+        &mut self,
+        ahora_ns: u64,
+    ) -> Option<(TareaTransversal, Option<UnidadAdmision>)> {
+        let tarea = self.cola.siguiente(ahora_ns)?;
+        let unidad = self.unidades.remove(&tarea.id);
+        if unidad.as_ref().is_some_and(|u| u.tile.is_some()) {
+            self.tiles_servidos += 1;
+        }
+        Some((tarea, unidad))
+    }
+
+    /// Drena la cola contando unidades servidas; devuelve las
+    /// unidades en orden de servicio (export por cuadro).
+    pub fn drenar(&mut self, ahora_ns: u64) -> Vec<UnidadAdmision> {
+        let mut servidas = Vec::new();
+        while let Some((_, unidad)) = self.siguiente_unidad(ahora_ns) {
+            if let Some(u) = unidad {
+                servidas.push(u);
+            }
+        }
+        servidas
+    }
+
+    /// Marca servidos los tiles restantes de una generación ya
+    /// ejecutada (preview renderizó el cuadro entero).
+    pub fn completar_generacion(&mut self, generacion: u64) -> usize {
+        let n = self.cola.completar_generacion(generacion);
+        let antes = self.unidades.len();
+        self.unidades.retain(|_, u| u.generacion != generacion);
+        let retiradas = antes - self.unidades.len();
+        self.tiles_servidos += retiradas as u64;
+        debug_assert_eq!(n, retiradas);
+        n
+    }
+
+    /// Cancela lo encolado de una generación (scrub superado) y
+    /// limpia su registro de unidades.
     pub fn cancelar_generacion(&mut self, generacion: u64) -> usize {
-        self.cola.cancelar_generacion(generacion)
+        let n = self.cola.cancelar_generacion(generacion);
+        self.unidades.retain(|_, u| u.generacion != generacion);
+        n
+    }
+
+    /// Latest-wins: cancela generaciones anteriores a `generacion`.
+    pub fn cancelar_anteriores_a(&mut self, generacion: u64) -> usize {
+        let n = self.cola.cancelar_anteriores_a(generacion);
+        self.unidades.retain(|_, u| u.generacion >= generacion);
+        n
     }
 
     pub fn recibo(&self) -> ReciboProduccion {
@@ -363,6 +626,15 @@ impl PlanProduccion {
             preview_escala: self.presupuesto.map_or(0.25, |p| p.preview_escala),
             final_escala: self.presupuesto.map_or(1.0, |p| p.final_escala),
             vram_max_mib: self.entrada.vram_max_mib,
+            adaptador_gpu: self.entrada.adaptador.descripcion(),
+            cuadros_admitidos: self.cuadros_admitidos,
+            tiles_admitidos: self.tiles_admitidos,
+            tiles_servidos: self.tiles_servidos,
+            simd_p95_ms: selector
+                .resultados
+                .iter()
+                .find(|r| r.ruta == selector.ruta_elegida)
+                .map(|r| r.p95_ms),
             pareto_elegido: self.pareto_elegido,
             pareto_frente: self.pareto_frente,
             simd_elegida: selector.ruta_elegida,
@@ -432,6 +704,9 @@ mod tests {
                 unificada: false,
             }),
             vram_max_mib: None,
+            adaptador: EstadoAdaptador::Abstencion {
+                causa: "fixture sin adaptador".into(),
+            },
             gpu_disponible: false,
             zero_copy: EstadoZeroCopy::AbstencionSinAdaptadorDemostrado,
             capacidad_cola: 8,
@@ -505,5 +780,124 @@ mod tests {
         assert!(plan.admitir(&grande, 0, 0).is_err());
         assert_eq!(plan.recibo().cola_rechazadas, 2);
         assert_eq!(plan.recibo().final_escala, 1.0);
+    }
+
+    #[test]
+    fn admision_por_tiles_cuadro_y_cancelacion_generacional() {
+        let mut plan = PlanProduccion::construir(
+            grafo_con_cse(),
+            vec![etapa("color", Dominio::Color, ClaseTarea::Preview, 64)],
+            entrada(12_288),
+        )
+        .unwrap();
+        let color = plan.etapas[0].clone();
+        // 640x360 en tiles de 256: 3x2=6 tiles, cada uno tarea.
+        let tiles = plan
+            .admitir_tiles(&color, 7, 640, 360, 256, 1, 0)
+            .unwrap();
+        assert_eq!(tiles.len(), 6);
+        assert!(tiles.iter().all(|u| u.cuadro == 7 && u.tile.is_some()));
+        assert_eq!(tiles[5].tile.unwrap().ancho, 128);
+        // Generación nueva (latest-wins, como scrub): la anterior
+        // cae contada antes de admitir, no se sirve.
+        assert_eq!(plan.cancelar_anteriores_a(2), 6);
+        let tiles2 = plan
+            .admitir_tiles(&color, 8, 640, 360, 256, 2, 0)
+            .unwrap();
+        let servidas = plan.drenar(0);
+        assert_eq!(servidas.len(), 6);
+        assert!(servidas.iter().all(|u| u.cuadro == 8));
+        assert_eq!(tiles2.len(), 6);
+        let r = plan.recibo();
+        assert_eq!(r.cuadros_admitidos, 2);
+        assert_eq!(r.tiles_admitidos, 12);
+        assert_eq!(r.tiles_servidos, 6);
+        assert_eq!(r.cola_canceladas, 6);
+        // Cuadro entero también es unidad.
+        plan.admitir_cuadro(&color, 9, 3, 0).unwrap();
+        assert_eq!(plan.recibo().cuadros_admitidos, 3);
+        assert_eq!(plan.drenar(0).len(), 1);
+    }
+
+    #[test]
+    fn tiles_backpressure_atomico_sin_cuadro_parcial() {
+        // Arena pequeña: los tiles no caben todos; ninguno queda.
+        let mut e = entrada(512);
+        e.capacidad_cola = 64;
+        let mut plan = PlanProduccion::construir(
+            grafo_con_cse(),
+            vec![etapa("vfx", Dominio::Vfx, ClaseTarea::Preview, 4)],
+            e,
+        )
+        .unwrap();
+        let arena = plan.recibo().arena_mib;
+        let mut grande = etapa("vfx", Dominio::Vfx, ClaseTarea::Preview, arena * 4);
+        let err = plan
+            .admitir_tiles(&grande, 0, 1920, 1080, 256, 1, 0)
+            .unwrap_err();
+        assert!(err.contains("backpressure"), "{err}");
+        assert!(plan.drenar(0).is_empty(), "sin cuadro parcial encolado");
+        let r = plan.recibo();
+        assert_eq!(r.tiles_admitidos, 0);
+        assert!(r.cola_rechazadas >= 1);
+        // VRAM sin adaptador: retener VRAM en tiles rechaza igual.
+        grande.ram_mib = 1;
+        grande.vram_mib = 64;
+        assert!(plan.admitir_tiles(&grande, 0, 640, 360, 256, 1, 0).is_err());
+        assert!(plan.recibo().adaptador_gpu.contains("NOT_MEASURED"));
+    }
+
+    #[test]
+    fn vram_presupuesto_solo_desde_adaptador_detectado() {
+        let detectado = EstadoAdaptador::Detectado {
+            nombre: "AMD 0x1234".into(),
+            vram_total_mib: Some(8192),
+            fuente: "sysfs DRM",
+        };
+        assert_eq!(detectado.vram_presupuesto_mib(), Some(6144));
+        assert!(detectado.descripcion().contains("presupuesto aplicado 6144"));
+        let sin_vram = EstadoAdaptador::Detectado {
+            nombre: "Intel 0x9a49".into(),
+            vram_total_mib: None,
+            fuente: "sysfs DRM",
+        };
+        assert_eq!(sin_vram.vram_presupuesto_mib(), None);
+        assert!(sin_vram.descripcion().contains("NOT_MEASURED"));
+        // Producción detecta sola: en esta VM, abstención con causa
+        // o adaptador real; jamás una cifra inventada.
+        let entrada = EntradaPlan::produccion(1920, 1080);
+        assert_eq!(
+            entrada.vram_max_mib,
+            entrada.adaptador.vram_presupuesto_mib()
+        );
+        assert!(!entrada.gpu_disponible, "detectar no es certificar");
+    }
+
+    #[test]
+    fn simd_aplicado_a_pixeles_paridad_bit_exacta() {
+        // La ruta medida ejecuta el kernel de píxel real, con y
+        // sin clamp, bit-exacto frente al escalar.
+        let base: Vec<f32> = (0..10_001)
+            .map(|i| (i % 977) as f32 / 613.0 - 0.4)
+            .collect();
+        for clamp in [true, false] {
+            let mut esperado = base.clone();
+            crate::fisico::ganancia_escalar_ex(&mut esperado, 1.37, -0.11, clamp);
+            let mut real = base.clone();
+            let ruta = aplicar_ganancia_pixeles(&mut real, 1.37, -0.11, clamp);
+            assert_eq!(ruta, ruta_simd_medida());
+            assert!(
+                real.iter()
+                    .zip(&esperado)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "paridad clamp={clamp} ruta={ruta:?}"
+            );
+            // Cada ruta disponible, no solo la elegida.
+            for r in crate::fisico::rutas_disponibles() {
+                let mut v = base.clone();
+                assert!(crate::fisico::ganancia_ruta_ex(r, &mut v, 1.37, -0.11, clamp));
+                assert!(v.iter().zip(&esperado).all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
     }
 }
