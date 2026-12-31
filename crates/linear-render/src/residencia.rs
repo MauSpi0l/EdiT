@@ -17,7 +17,7 @@
 use crate::color_pro::{Cualificador, CurvasHsl, Primarias, Secundaria, Ventana};
 use crate::compositor::{Blend, Pixel};
 use douno_performance::planificador::{
-    ClaseOp, Costos, Cuello, Frontera, Planificador, Precision, Presupuesto, Ruta, Subgrafo,
+    ClaseOp, Costos, Cuello, Frontera, Planificador, Precision, PresupuestoRuta, Ruta, Subgrafo,
     elegir_precision,
 };
 use serde::{Deserialize, Serialize};
@@ -559,7 +559,7 @@ impl Grafo {
         alto: usize,
         planificador: &mut Planificador,
     ) -> Result<Plan, String> {
-        self.compilar_con(ancho, alto, planificador, &Presupuesto::default())
+        self.compilar_con(ancho, alto, planificador, &PresupuestoRuta::default())
     }
 
     /// Compila respetando plazo de fotograma y memoria por ruta.
@@ -568,7 +568,7 @@ impl Grafo {
         ancho: usize,
         alto: usize,
         planificador: &mut Planificador,
-        presupuesto: &Presupuesto,
+        presupuesto: &PresupuestoRuta,
     ) -> Result<Plan, String> {
         self.validar()?;
         if ancho == 0 || alto == 0 {

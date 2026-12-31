@@ -241,10 +241,12 @@ pub fn estimar_con(
     }
 }
 
-/// Presupuesto explícito de la decisión: plazo de fotograma y
-/// memoria máxima admisible por ruta. `None` = sin límite declarado.
+/// PresupuestoRuta explícito de la decisión de ruta: plazo de
+/// fotograma y memoria máxima admisible. `None` = sin límite
+/// declarado. No es `adaptativo::PresupuestoRam` (RAM/caché/tile)
+/// ni `douno_gen_audio::PresupuestoAudio` (segmentos): paquete D.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
-pub struct Presupuesto {
+pub struct PresupuestoRuta {
     pub plazo_ns: Option<f64>,
     pub memoria_cpu_max: Option<u64>,
     pub memoria_gpu_max: Option<u64>,
@@ -253,7 +255,7 @@ pub struct Presupuesto {
     pub zero_copy_dxgi: bool,
 }
 
-impl Presupuesto {
+impl PresupuestoRuta {
     /// Plazo de vista: fracción del intervalo de fotograma que el
     /// grafo puede ocupar (el resto es decodificación y presentación).
     /// Presupuesto VRAM equivalente (reserva declarada aparte);
@@ -414,10 +416,10 @@ impl Planificador {
     }
 
     pub fn decidir(&mut self, s: &Subgrafo) -> Decision {
-        self.decidir_con(s, &Presupuesto::default())
+        self.decidir_con(s, &PresupuestoRuta::default())
     }
 
-    pub fn decidir_con(&mut self, s: &Subgrafo, p: &Presupuesto) -> Decision {
+    pub fn decidir_con(&mut self, s: &Subgrafo, p: &PresupuestoRuta) -> Decision {
         let est = estimar_con(s, &self.costos, self.gpu_disponible, p.zero_copy_dxgi);
         let cpu_ok = p
             .memoria_cpu_max
@@ -705,17 +707,17 @@ mod tests {
         // Sin presupuesto el grafo grande va residente…
         assert_eq!(p.decidir(&s).ruta, Ruta::GpuResidente);
         // …pero si no cabe en VRAM, ruta universal con motivo.
-        let memoria = Presupuesto {
+        let memoria = PresupuestoRuta {
             memoria_gpu_max: Some(1024 * 1024),
-            ..Presupuesto::default()
+            ..PresupuestoRuta::default()
         };
         let d = p.decidir_con(&s, &memoria);
         assert_eq!(d.ruta, Ruta::Cpu);
         assert!(d.motivo.contains("memoria gráfica"));
         // Plazo imposible para ambas: menor latencia + escala < 1.
-        let plazo = Presupuesto {
+        let plazo = PresupuestoRuta {
             plazo_ns: Some(1_000_000.0),
-            ..Presupuesto::default()
+            ..PresupuestoRuta::default()
         };
         let d = p.decidir_con(&s, &plazo);
         assert_eq!(d.cumple_plazo, Some(false));
@@ -724,7 +726,7 @@ mod tests {
         // en el modelo (denominador: latencia estimada original).
         assert!(d.latencia_ns * d.escala_sugerida.powi(2) <= 1_000_000.0 * 1.01);
         // Plazo de vista 30 fps al 50 %: 16,7 ms.
-        let vista = Presupuesto::vista(30.0, 0.5);
+        let vista = PresupuestoRuta::vista(30.0, 0.5);
         assert!((vista.plazo_ns.unwrap() - 16_666_667.0).abs() < 1.0);
     }
 
@@ -768,9 +770,9 @@ mod tests {
         assert_eq!(e.frontera, Frontera::CopiaDeclarada);
         // Zero-copy declarado: transferencia cero, nombrada.
         let mut p = Planificador::new(c, true);
-        let presupuesto = Presupuesto {
+        let presupuesto = PresupuestoRuta {
             zero_copy_dxgi: true,
-            ..Presupuesto::default()
+            ..PresupuestoRuta::default()
         };
         let d = p.decidir_con(&subgrafo(3840 * 2160, 12), &presupuesto);
         assert_eq!(d.ruta, Ruta::GpuResidente);

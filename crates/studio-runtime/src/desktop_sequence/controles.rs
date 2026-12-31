@@ -23,7 +23,7 @@ pub(super) struct Panel {
     foto_ppm: String,
     perspectiva: ControlPerspectivaPlana,
     plugin: ControlPluginWasm,
-    paleta: ControlPaleta,
+    pub(super) paleta: ControlPaleta,
     resultados: Vec<studio::paleta::ResultadoPaleta>,
     estado: String,
     contador: u64,

@@ -72,24 +72,40 @@ fn easing(ui: &mut egui::Ui, e: &mut E) {
     graph(ui, *e);
 }
 /// Sección del panel experto: catálogo vivo y accionable. Cada
-/// operación trae su botón «Usar»: al pulsarlo queda seleccionada
-/// su clase (se devuelve al llamador y se guarda en la sesión de
-/// la GUI) y se dice el siguiente paso en lenguaje llano. Ningún
-/// JSON llega a la persona; la clase solo se nombra en el detalle
-/// técnico desplegable.
-fn panel_experto(ui: &mut egui::Ui) -> Option<String> {
+/// operación trae su botón «Usar»: al pulsarlo se abre su
+/// formulario tipado (inicio, duración, texto, color, opción o
+/// archivo, en lenguaje de editor) y «Aplicar» entra al journal
+/// como edición deshacible con motivos, o se abstiene nombrando el
+/// insumo que falta (`studio::catalogo_aplicar`). Ningún JSON llega
+/// a la persona; la clase solo se nombra en el detalle técnico de
+/// DOUNO. En Luma se ve lo esencial; DOUNO revela parámetros,
+/// abstenciones y detalle técnico sin perder el formulario abierto.
+fn panel_experto(
+    ui: &mut egui::Ui,
+    ctx_catalogo: &studio::catalogo_aplicar::ContextoCatalogo,
+    douno: bool,
+) -> Option<studio::commands::Action> {
     use crate::desktop_ui::tokens;
-    let mut elegida = None;
+    use studio::catalogo_aplicar::{
+        CampoFormulario, FormularioCatalogo, ResultadoCatalogo, ViaCatalogo,
+    };
+    let mut aplicar = None;
     ui.collapsing("Todo lo que puedes hacer", |ui| {
         ui.small(tokens::MARCA);
         let ops = studio::superficie_importar::catalogo_accionable();
-        let seleccion_id = ui.id().with("catalogo-operacion-elegida");
-        let seleccion = ui
+        let form_id = ui.id().with("catalogo-formulario");
+        let mensaje_id = ui.id().with("catalogo-mensaje");
+        let mut formulario = ui
             .ctx()
-            .data(|d| d.get_temp::<String>(seleccion_id))
+            .data(|d| d.get_temp::<FormularioCatalogo>(form_id));
+        let mensaje = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(mensaje_id))
             .unwrap_or_default();
         for op in &ops {
-            let activa = op.clase == seleccion;
+            let activa = formulario
+                .as_ref()
+                .is_some_and(|f| f.clase == op.clase);
             ui.horizontal_wrapped(|ui| {
                 let nombre = if activa {
                     egui::RichText::new(op.nombre.clone()).color(tokens::IRIS).strong()
@@ -98,44 +114,176 @@ fn panel_experto(ui: &mut egui::Ui) -> Option<String> {
                 };
                 ui.label(nombre);
                 if ui
-                    .selectable_label(activa, if activa { "Elegida" } else { "Usar" })
+                    .selectable_label(activa, if activa { "Abierta" } else { "Usar" })
                     .clicked()
                     && !activa
                 {
-                    if let Some(accion) =
-                        studio::superficie_importar::accion_de_catalogo(&op.clase)
-                    {
-                        ui.ctx()
-                            .data_mut(|d| d.insert_temp(seleccion_id, accion.clase.clone()));
-                        elegida = Some(accion.clase);
-                    }
+                    formulario = Some(studio::catalogo_aplicar::formulario_para(
+                        &op.clase,
+                        ctx_catalogo,
+                    ));
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(mensaje_id, String::new());
+                    });
                 }
             });
-            ui.small(&op.parametros);
-            ui.colored_label(tokens::MUTED, format!("se abstiene si: {}", op.abstencion));
+            if douno {
+                ui.small(&op.parametros);
+                ui.colored_label(tokens::MUTED, format!("se abstiene si: {}", op.abstencion));
+            }
             if activa {
-                if let Some(accion) = studio::superficie_importar::accion_de_catalogo(&op.clase)
-                {
-                    ui.colored_label(tokens::IRIS, accion.siguiente_paso);
+                let mut cerrar = false;
+                if let Some(f) = &mut formulario {
+                    ui.indent(op.clase.clone(), |ui| {
+                        for campo in studio::catalogo_aplicar::campos_de(&op.clase) {
+                            match campo {
+                                CampoFormulario::Inicio => {
+                                    ui.add(
+                                        egui::DragValue::new(&mut f.inicio)
+                                            .range(0..=ctx_catalogo.frames_secuencia.max(1))
+                                            .prefix("Entra en el cuadro "),
+                                    );
+                                }
+                                CampoFormulario::Duracion => {
+                                    ui.add(
+                                        egui::DragValue::new(&mut f.duracion)
+                                            .range(1..=3600)
+                                            .prefix("Duración (cuadros) "),
+                                    );
+                                }
+                                CampoFormulario::Texto(etiqueta) => {
+                                    ui.label(*etiqueta);
+                                    ui.text_edit_singleline(&mut f.texto);
+                                }
+                                CampoFormulario::TextoLargo(etiqueta) => {
+                                    ui.label(*etiqueta);
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut f.texto_largo)
+                                            .desired_rows(4),
+                                    );
+                                }
+                                CampoFormulario::Valor(etiqueta) => {
+                                    ui.add(
+                                        egui::DragValue::new(&mut f.valor)
+                                            .speed(0.5)
+                                            .prefix(format!("{etiqueta} ")),
+                                    );
+                                }
+                                CampoFormulario::Color => {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Color");
+                                        ui.color_edit_button_srgb(&mut f.color);
+                                    });
+                                }
+                                CampoFormulario::Opcion(etiqueta, opciones) => {
+                                    ui.label(*etiqueta);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for opcion in *opciones {
+                                            let etiqueta_opcion =
+                                                if op.clase == "entrega_nativa" {
+                                                    studio::entrega_gui::nombre_preset(opcion)
+                                                } else {
+                                                    opcion.to_string()
+                                                };
+                                            ui.selectable_value(
+                                                &mut f.opcion,
+                                                opcion.to_string(),
+                                                etiqueta_opcion,
+                                            );
+                                        }
+                                    });
+                                }
+                                CampoFormulario::Ruta(etiqueta) => {
+                                    ui.label(*etiqueta);
+                                    ui.text_edit_singleline(&mut f.ruta);
+                                }
+                                CampoFormulario::Interruptor(etiqueta) => {
+                                    ui.checkbox(&mut f.interruptor, *etiqueta);
+                                }
+                            }
+                        }
+                        match studio::catalogo_aplicar::via_de(&op.clase) {
+                            Some(ViaCatalogo::AbstieneNombrada) => {
+                                if let Some(motivo) =
+                                    studio::catalogo_aplicar::motivo_abstencion(&op.clase)
+                                {
+                                    ui.colored_label(tokens::WARNING, motivo);
+                                }
+                            }
+                            _ => {
+                                ui.small("Se previsualiza con sus motivos y se puede deshacer exacta.");
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Aplicar").clicked() {
+                                match studio::catalogo_aplicar::aplicar_formulario(
+                                    f,
+                                    ctx_catalogo,
+                                ) {
+                                    ResultadoCatalogo::Aplicar(action) => {
+                                        aplicar = Some(action);
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(
+                                                mensaje_id,
+                                                format!(
+                                                    "«{}» aplicada al montaje; deshacer la retira exacta.",
+                                                    op.nombre
+                                                ),
+                                            );
+                                        });
+                                    }
+                                    ResultadoCatalogo::Abstencion { motivo, .. } => {
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(
+                                                mensaje_id,
+                                                format!("No se aplicó: {motivo}"),
+                                            );
+                                        });
+                                    }
+                                }
+                            }
+                            if ui.small_button("Cerrar").clicked() {
+                                cerrar = true;
+                            }
+                        });
+                    });
+                }
+                if cerrar {
+                    formulario = None;
                 }
             }
         }
-        ui.collapsing("Detalle técnico avanzado", |ui| {
-            for op in &ops {
-                ui.small(format!(
-                    "{} · {}",
-                    op.clase,
-                    if op.en_journal {
-                        "en el journal, con deshacer exacto"
-                    } else {
-                        "superficie del editor"
-                    }
-                ));
+        if !mensaje.is_empty() {
+            ui.colored_label(tokens::IRIS, &mensaje);
+        }
+        if douno {
+            ui.collapsing("Detalle técnico avanzado", |ui| {
+                for op in &ops {
+                    ui.small(format!(
+                        "{} · {}",
+                        op.clase,
+                        if op.en_journal {
+                            "en el journal, con deshacer exacto"
+                        } else {
+                            "superficie del editor"
+                        }
+                    ));
+                }
+            });
+        }
+        ui.small("Cada operación se previsualiza con sus motivos, sin aprobación bloqueante, y se puede deshacer exacta.");
+        // El formulario abierto sobrevive al conmutar Luma/DOUNO y
+        // a cambiar de pestaña: vive en la sesión de la GUI.
+        ui.ctx().data_mut(|d| match &formulario {
+            Some(f) => {
+                d.insert_temp(form_id, f.clone());
+            }
+            None => {
+                d.remove_temp::<FormularioCatalogo>(form_id);
             }
         });
-        ui.small("Cada operación se previsualiza con sus motivos, sin aprobación bloqueante, y se puede deshacer exacta.");
     });
-    elegida
+    aplicar
 }
 
 /// Cómo se procesa el material, en el inspector: opciones en
@@ -293,12 +441,15 @@ pub fn show(
     source: u64,
     motor: &studio::panel_motor::EstadoMotor,
     materiales: &[(String, std::path::PathBuf)],
-) -> Option<studio::commands::Edit> {
-    let op = selector_motor(ui, motor, materiales);
-    // La clase elegida en el catálogo queda seleccionada en la
-    // sesión de la GUI con su siguiente paso a la vista; abrir su
-    // panel concreto es del llamador de esta superficie.
-    let _operacion_elegida = panel_experto(ui);
+    ctx_catalogo: &studio::catalogo_aplicar::ContextoCatalogo,
+    douno: bool,
+) -> Option<studio::commands::Action> {
+    let op_motor = selector_motor(ui, motor, materiales)
+        .map(|edit| studio::commands::Action::Edit { ops: vec![edit] });
+    // «Usar» abre el formulario de la operación y «Aplicar» entra
+    // al journal (o se abstiene nombrando lo que falta).
+    let op_catalogo = panel_experto(ui, ctx_catalogo, douno);
+    let op = op_catalogo.or(op_motor);
     masks(ui, m, at);
     stack(ui, m);
     ui.collapsing("Ancla · PiP · Ken Burns", |ui| {

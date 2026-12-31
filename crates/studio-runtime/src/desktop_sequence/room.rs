@@ -107,7 +107,7 @@ impl Workspace {
                         || x.eq_ignore_ascii_case("dfxp")
                 })
             {
-                self.load_srt(path);
+                self.load_srt(ctx, path);
             } else if path
                 .extension()
                 .is_some_and(|x| x.eq_ignore_ascii_case("otio"))
@@ -146,7 +146,7 @@ impl Workspace {
             self.new_project(ctx, "16:9");
         }
     }
-    fn load_srt(&mut self, path: PathBuf) {
+    fn load_srt(&mut self, ctx: &egui::Context, path: PathBuf) {
         let read = || -> Result<Vec<studio::studio_tools::Cue>> {
             let v = self
                 .view
@@ -168,7 +168,8 @@ impl Workspace {
                 self.panel.page = 0;
                 self.panel.shift = 0;
                 self.room.pane = 2;
-                self.status = "Abre Subtítulos para revisar los textos".into();
+                self.status = "Subtítulos guardados en el montaje · abre Subtítulos para revisar los textos".into();
+                self.journalar_mezcla_cues(ctx);
             }
             Err(e) => self.room.error = Some(e.to_string()),
         }

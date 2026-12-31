@@ -21,6 +21,7 @@ pub(super) struct Panel {
     pub note: String,
 
     pub cues: Vec<Cue>,
+    pub save_cues: bool,
     pub script:String,
     pub line_width:usize,
     pub takes:Vec<studio::captions::Hit>,
@@ -130,7 +131,11 @@ impl Panel {
         {
             ui.radio_value(&mut self.track, t.id.clone(), &t.id);
         }
+        if ui.button("Guardar subtítulos en el montaje").on_hover_text("Journala mezcla y cues: deshacer los revierte y el MP4 los lleva como pista mov_text").clicked() {
+            self.save_cues = true;
+        }
         if self.cues.is_empty() {
+            ui.small("Sin cues: guardar retira los subtítulos journalados.");
             return false;
         }
         ui.add(

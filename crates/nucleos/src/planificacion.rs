@@ -81,16 +81,18 @@ pub fn recomendar(maquina: &Maquina, perfil: &PerfilNucleo) -> (Dispositivo, f64
     }
 }
 
-/// Arena de memoria preasignada FP32: un solo buffer reservado al inicio;
+/// Arena FP32 preasignada: un solo buffer reservado al inicio;
 /// las peticiones cortan rebanadas sin asignar. `reiniciar` rebobina para
 /// el siguiente cuadro/trama. El pico usado se mide y se declara.
-pub struct Arena {
+/// (No es `performance::adaptativo::ArenaBytes`, scratch de bytes
+/// reutilizable: paquete D desambigua los dos conceptos.)
+pub struct ArenaF32 {
     buffer: Vec<f32>,
     usado: usize,
     pico: usize,
 }
 
-impl Arena {
+impl ArenaF32 {
     pub fn nueva(capacidad: usize) -> Self {
         Self {
             buffer: vec![0.0; capacidad],
@@ -171,7 +173,7 @@ mod pruebas {
 
     #[test]
     fn arena_preasingada_sin_asignar() {
-        let mut arena = Arena::nueva(1024);
+        let mut arena = ArenaF32::nueva(1024);
         {
             let a = arena.reservar(600).unwrap();
             a[0] = 1.0;

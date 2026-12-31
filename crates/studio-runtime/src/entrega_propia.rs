@@ -96,6 +96,18 @@ fn revisar(doc: &migration::Document, original: &Project) -> Result<Revision> {
             original.look
         ));
     }
+    // Mezcla del escritorio journalada (paquete B): esta ruta mezcla
+    // los clips sin los faders/buses/envelopes del mezclador, así
+    // que con mezcla no-defecto se abstiene nombrándola en vez de
+    // entregar otro sonido en silencio; el montaje completo
+    // (sequence-render / Exportar MP4) sí la aplica, 5.1 incluido.
+    // Los cues journalados sí viajan aquí (opciones_nativas).
+    if crate::mezcla_cues::mezcla(doc)?.is_some() {
+        motivos.push(
+            "mezcla del escritorio journalada no representada en la entrega por preset (faders/buses/envelopes/5.1): usa el montaje completo, que la aplica, o restablece la mezcla"
+                .into(),
+        );
+    }
     if original.fit == "cover" {
         motivos.push(
             "fit cover (recorte) no representado: esta ruta escala contain con pad; usa sequence-render"
@@ -317,7 +329,6 @@ pub fn entregar(journal: &Path, preset_id: Option<&str>, salida: &Path) -> Resul
     let (doc, original, status) = commands::render_snapshot(journal)?;
     let revision = revisar(&doc, &original)?;
     let cuadros: u64 = doc.sequence.frames.try_into().unwrap_or(0);
-    let opciones = primitivas::opciones_nativas_con_proyecto(&doc, cuadros, None, &original)?;
 
     enum Destino {
         Preset(douno_export::PresetNativo),
@@ -353,6 +364,10 @@ pub fn entregar(journal: &Path, preset_id: Option<&str>, salida: &Path) -> Resul
         }));
     }
 
+    // Opciones tras la abstención: un motivo declarado no debe
+    // convertirse en error operativo al componer opciones.
+    let opciones = primitivas::opciones_nativas_con_proyecto(&doc, cuadros, None, &original)?;
+    let subtitulos_cues = opciones.subtitulos.len();
     let timeline = &revision.timeline;
     let resultado = match destino {
         Destino::Preset(preset) => {
@@ -406,6 +421,7 @@ pub fn entregar(journal: &Path, preset_id: Option<&str>, salida: &Path) -> Resul
         "salida": salida.display().to_string(),
         "revision": status.revision,
         "document_sha256": status.document_sha256,
+        "subtitulos_cues": subtitulos_cues,
     });
     if let (Some(destino), Some(origen)) = (salida_json.as_object_mut(), resultado.as_object()) {
         for (k, v) in origen {

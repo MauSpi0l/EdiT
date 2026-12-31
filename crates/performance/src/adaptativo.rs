@@ -60,8 +60,12 @@ pub fn detectar() -> Hardware {
     }
 }
 
+/// Presupuesto de RAM/caché/tile según memoria de la máquina.
+/// No es `planificador::PresupuestoRuta` (plazo/VRAM de una ruta)
+/// ni `douno_gen_audio::PresupuestoAudio` (segmentos de síntesis):
+/// tres conceptos, tres nombres (paquete D).
 #[derive(Clone, Copy, Debug, Serialize)]
-pub struct Presupuesto {
+pub struct PresupuestoRam {
     pub ram_gb: u32,
     pub cache_mib: u64,
     pub arena_mib: u64,
@@ -74,7 +78,7 @@ pub struct Presupuesto {
 
 /// Niveles 2..32 GB. 16 GB = objetivo profesional completo.
 /// Inferiores conservan repertorio: tiles/proxy/preview menor.
-pub fn presupuesto(ram_gb: u32, nucleos: usize) -> Presupuesto {
+pub fn presupuesto(ram_gb: u32, nucleos: usize) -> PresupuestoRam {
     let gb = ram_gb.clamp(2, 64);
     let (cache, tile, preview, proxy) = match gb {
         0..=2 => (128, 256, 0.25, true),
@@ -86,7 +90,7 @@ pub fn presupuesto(ram_gb: u32, nucleos: usize) -> Presupuesto {
         17..=24 => (10240, 1024, 1.0, false),
         _ => (16384, 2048, 1.0, false),
     };
-    Presupuesto {
+    PresupuestoRam {
         ram_gb: gb,
         cache_mib: cache,
         arena_mib: (gb as u64 * 64).min(2048),
@@ -112,7 +116,7 @@ pub struct Candidato {
 /// Modelo de coste determinista (no medición de hardware): trabajo
 /// fijo repartido entre hilos con overhead por tile; memoria por
 /// tile+preview. final_escala jamás <1.
-pub fn candidatos(p: &Presupuesto, ancho: u32, alto: u32) -> Vec<Candidato> {
+pub fn candidatos(p: &PresupuestoRam, ancho: u32, alto: u32) -> Vec<Candidato> {
     let px = (ancho as f64) * (alto as f64) / 1e6;
     let mut v = Vec::new();
     for tile in [256u32, 512, 1024, 2048] {
@@ -163,14 +167,16 @@ pub fn pareto(cs: &[Candidato], memoria_max_mib: f64) -> Vec<Candidato> {
         .collect()
 }
 
-/// Arena reutilizable: asigna una vez, reusa sin asignar en caliente.
+/// Arena de bytes reutilizable: asigna una vez, reusa sin asignar
+/// en caliente. No es `douno_nucleos::planificacion::ArenaF32`
+/// (bump allocator FP32 de capacidad fija): paquete D desambigua.
 #[derive(Default)]
-pub struct Arena {
+pub struct ArenaBytes {
     buf: Vec<u8>,
     pub reutilizaciones: u64,
     pub crecimientos: u64,
 }
-impl Arena {
+impl ArenaBytes {
     pub fn obtener(&mut self, n: usize) -> &mut [u8] {
         if self.buf.len() < n {
             self.buf.resize(n, 0);
@@ -550,7 +556,7 @@ mod tests {
     }
     #[test]
     fn arena_y_backpressure() {
-        let mut a = Arena::default();
+        let mut a = ArenaBytes::default();
         a.obtener(1024);
         a.obtener(512);
         assert_eq!((a.crecimientos, a.reutilizaciones), (1, 1));

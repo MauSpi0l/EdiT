@@ -118,40 +118,11 @@ pub fn contraste(a: [u8; 3], b: [u8; 3]) -> f64 {
 
 // ------------------------------------------------------------- espacios
 
-/// Los dos espacios del editor final. Conmutar no toca el estado
-/// de ninguno: el asistente a medias y el panel experto abierto
-/// siguen ahí al volver.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModoEspacio {
-    Luma,
-    Douno,
-}
-
-impl ModoEspacio {
-    pub fn etiqueta(self) -> &'static str {
-        match self {
-            Self::Luma => "Luma",
-            Self::Douno => "DOUNO",
-        }
-    }
-    pub fn descripcion(self) -> &'static str {
-        match self {
-            Self::Luma => {
-                "Rápido e intuitivo: asistentes que montan por ti — anuncio, forma rápida, morphing y corrientes"
-            }
-            Self::Douno => {
-                "El mejor profesional: timeline multipista y paneles expertos de efectos, movimiento, color, sonido y 3D"
-            }
-        }
-    }
-    pub fn otro(self) -> Self {
-        match self {
-            Self::Luma => Self::Douno,
-            Self::Douno => Self::Luma,
-        }
-    }
-}
+/// Los dos espacios del editor final: tipo único de `douno_core`
+/// (paquete D), con el nombre histórico de esta superficie.
+/// Conmutar no toca el estado de ninguno: el asistente a medias y
+/// el panel experto abierto siguen ahí al volver.
+pub type ModoEspacio = douno_core::Espacio;
 
 /// Estado de Luma: qué asistente está abierto, en qué
 /// paso y el borrador escrito. Sobrevive a ir y volver del

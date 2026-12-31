@@ -7,7 +7,7 @@
 //! sonda mide y el planificador decide por grafo.
 use crate::{compositor::{Blend,Pixel},tiles::Provider};
 use douno_core::Result;
-use douno_performance::planificador::{ClaseOp,Costos,Decision,Planificador,Presupuesto,Ruta,Subgrafo};
+use douno_performance::planificador::{ClaseOp,Costos,Decision,Planificador,PresupuestoRuta,Ruta,Subgrafo};
 
 pub struct Backend{
  #[cfg(feature="gpu")] device:Option<native::Gpu>,
@@ -84,7 +84,7 @@ impl Backend{
  /// cuello y frontera en la estimación).
  pub fn decidir(&mut self,pixeles:usize,operaciones:usize,clase:ClaseOp)->Decision{
   let sub=Subgrafo{pixeles:pixeles as u64,operaciones:operaciones.max(1) as u32,clase,bytes_subida:pixeles as u64*16,bytes_bajada:pixeles as u64*16};
-  let presupuesto=Presupuesto{memoria_gpu_max:(self.capacidad>0).then(||self.capacidad as u64*16*8),..Presupuesto::default()};
+  let presupuesto=PresupuestoRuta{memoria_gpu_max:(self.capacidad>0).then(||self.capacidad as u64*16*8),..PresupuestoRuta::default()};
   self.planificador.decidir_con(&sub,&presupuesto)
  }
  /// Aprende de una ejecución real medida (EWMA + error con denominador).

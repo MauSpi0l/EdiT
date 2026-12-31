@@ -1,10 +1,13 @@
 //! Telemetría CPU/GPU y bancos reproducibles (ampliación 2026-12-30).
 //!
-//! - [`Telemetria`]: muestras por fotograma (CPU ms, GPU ms si hay
-//!   medición real, bytes movidos) con resumen FPS/latencia p50/p95/
-//!   p99. Sin GPU física `gpu` es `NOT_MEASURED`, y el consumo en
-//!   vatios solo se declara si un sensor lo entrega: nunca se estima
-//!   un consumo como si fuera medido.
+//! - [`Telemetria`]: única telemetría del crate (paquete D: absorbe
+//!   la copia en nanosegundos que vivía en `ir_optimizacion`).
+//!   Muestras por fotograma en ns (CPU, GPU si hay medición real,
+//!   bytes movidos) con resumen FPS/latencia p50/p95/p99 en ms
+//!   ([`Telemetria::resumen`]) o en ns ([`Telemetria::resumen_ns`]).
+//!   Sin GPU física `gpu` es `NOT_MEASURED`, y el consumo en vatios
+//!   solo se declara si un sensor lo entrega: nunca se estima un
+//!   consumo como si fuera medido.
 //! - Proceso: RSS y tiempo CPU desde `/proc` en Linux (`None` fuera).
 //! - [`BancoReproducible`]: entrada determinista por semilla
 //!   (xorshift64*), checksum FNV-1a de la salida y configuración
@@ -37,10 +40,37 @@ pub struct ResumenTelemetria {
     pub consumo_estado: &'static str,
 }
 
-#[derive(Clone, Debug, Default)]
+/// Resumen en nanosegundos (la forma que publicaba la telemetría
+/// duplicada de `ir_optimizacion`; mismos campos y textos).
+#[derive(Clone, Debug, Serialize)]
+pub struct ResumenTelemetriaNs {
+    pub muestras: usize,
+    pub cpu_p50_ns: Option<u64>,
+    pub cpu_p95_ns: Option<u64>,
+    pub cpu_p99_ns: Option<u64>,
+    pub gpu_p50_ns: Option<u64>,
+    pub gpu_estado: &'static str,
+    pub fps_desde_p50: Option<f64>,
+    pub consumo: String,
+}
+
+fn percentil_ns(muestras: &[u64], p: usize) -> Option<u64> {
+    if muestras.is_empty() {
+        return None;
+    }
+    let mut ordenadas = muestras.to_vec();
+    ordenadas.sort_unstable();
+    let idx = (ordenadas.len() * p).div_ceil(100).saturating_sub(1);
+    Some(ordenadas[idx.min(ordenadas.len() - 1)])
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Telemetria {
-    muestras: Vec<MuestraFotograma>,
-    consumo_w: Option<f64>,
+    pub muestras_cpu_ns: Vec<u64>,
+    pub muestras_gpu_ns: Vec<u64>,
+    /// Vatios medidos por sensor; `None` = NOT_MEASURED, no se estima.
+    pub consumo_w: Option<f64>,
+    bytes_movidos_total: u64,
 }
 
 impl Telemetria {
@@ -49,7 +79,40 @@ impl Telemetria {
     }
     pub fn registrar(&mut self, muestra: MuestraFotograma) {
         if muestra.cpu_ms.is_finite() && muestra.cpu_ms >= 0.0 {
-            self.muestras.push(muestra);
+            self.muestras_cpu_ns
+                .push((muestra.cpu_ms * 1_000_000.0).round() as u64);
+            if let Some(gpu_ms) = muestra.gpu_ms.filter(|g| g.is_finite() && *g >= 0.0) {
+                self.muestras_gpu_ns
+                    .push((gpu_ms * 1_000_000.0).round() as u64);
+            }
+            self.bytes_movidos_total += muestra.bytes_movidos;
+        }
+    }
+    /// Muestra cruda en ns (bancos de IR: `Instant::elapsed`).
+    pub fn registrar_ns(&mut self, cpu_ns: u64, gpu_ns: Option<u64>) {
+        self.muestras_cpu_ns.push(cpu_ns);
+        if let Some(g) = gpu_ns {
+            self.muestras_gpu_ns.push(g);
+        }
+    }
+    pub fn resumen_ns(&self) -> ResumenTelemetriaNs {
+        let p50 = percentil_ns(&self.muestras_cpu_ns, 50);
+        ResumenTelemetriaNs {
+            muestras: self.muestras_cpu_ns.len(),
+            cpu_p50_ns: p50,
+            cpu_p95_ns: percentil_ns(&self.muestras_cpu_ns, 95),
+            cpu_p99_ns: percentil_ns(&self.muestras_cpu_ns, 99),
+            gpu_p50_ns: percentil_ns(&self.muestras_gpu_ns, 50),
+            gpu_estado: if self.muestras_gpu_ns.is_empty() {
+                "NOT_MEASURED"
+            } else {
+                "MEDIDO"
+            },
+            fps_desde_p50: p50.filter(|&v| v > 0).map(|v| 1e9 / v as f64),
+            consumo: match self.consumo_w {
+                Some(w) => format!("{w:.2} W"),
+                None => "NOT_MEASURED".into(),
+            },
         }
     }
     /// Consumo solo desde sensor real (p. ej. NVML/RAPL del llamador).
@@ -59,16 +122,24 @@ impl Telemetria {
         }
     }
     pub fn resumen(&self, plazo_ms: f64) -> ResumenTelemetria {
-        let cpu_ms: Vec<f64> = self.muestras.iter().map(|m| m.cpu_ms).collect();
+        let cpu_ms: Vec<f64> = self
+            .muestras_cpu_ns
+            .iter()
+            .map(|&ns| ns as f64 / 1_000_000.0)
+            .collect();
         let cpu = resumir_banco(&cpu_ms, plazo_ms);
-        let gpu_ms: Vec<f64> = self.muestras.iter().filter_map(|m| m.gpu_ms).collect();
+        let gpu_ms: Vec<f64> = self
+            .muestras_gpu_ns
+            .iter()
+            .map(|&ns| ns as f64 / 1_000_000.0)
+            .collect();
         let gpu = resumir_banco(&gpu_ms, plazo_ms);
-        let bytes: u64 = self.muestras.iter().map(|m| m.bytes_movidos).sum();
+        let bytes = self.bytes_movidos_total;
         ResumenTelemetria {
-            fotogramas: self.muestras.len(),
+            fotogramas: self.muestras_cpu_ns.len(),
             fps_p95: cpu.map(|c| 1000.0 / c.p95_ms.max(1e-9)),
             ancho_banda_gb_s_p95: cpu.map(|c| {
-                let por_fotograma = bytes as f64 / self.muestras.len().max(1) as f64;
+                let por_fotograma = bytes as f64 / self.muestras_cpu_ns.len().max(1) as f64;
                 por_fotograma / (c.p95_ms / 1000.0) / 1e9
             }),
             cpu,
@@ -234,6 +305,29 @@ mod pruebas {
             assert!(rss_bytes().unwrap() > 0);
             assert!(cpu_proceso_ms().unwrap() >= 0.0);
         }
+    }
+
+    #[test]
+    fn telemetria_unica_ms_y_ns_misma_muestra() {
+        // La copia de ir_optimizacion (ns) y esta (ms) son ahora el
+        // mismo acumulador: registrar por las dos vías suma.
+        let mut t = Telemetria::nueva();
+        t.registrar(MuestraFotograma {
+            cpu_ms: 10.0,
+            gpu_ms: Some(5.0),
+            bytes_movidos: 1_000,
+        });
+        t.registrar_ns(12_000_000, None);
+        let ns = t.resumen_ns();
+        assert_eq!(ns.muestras, 2);
+        assert_eq!(ns.cpu_p50_ns, Some(10_000_000));
+        assert_eq!(ns.gpu_p50_ns, Some(5_000_000));
+        assert_eq!(ns.gpu_estado, "MEDIDO");
+        assert_eq!(ns.consumo, "NOT_MEASURED");
+        let ms = t.resumen(PLAZO_4K60_MS);
+        assert_eq!(ms.fotogramas, 2);
+        assert_eq!(ms.bytes_movidos_total, 1_000);
+        assert_eq!(ms.gpu_estado, "MEDIDO_EN_HARDWARE");
     }
 
     #[test]

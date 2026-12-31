@@ -7,6 +7,72 @@ pub mod time;
 mod clock;
 pub use clock::ClipTiming;
 use serde::{Deserialize, Serialize};
+/// Los dos espacios del editor final: **Luma** (rápido e intuitivo:
+/// asistentes) y **DOUNO** (profesional: timeline multipista y
+/// paneles expertos). Tipo único (paquete D 2026-12-31): antes
+/// existían cuatro enums idénticos (`session::busqueda`,
+/// `estabilidad::ux_abstraccion`, `superficie_mcp` y
+/// `superficie_profesional::ModoEspacio`); ahora esos sitios
+/// re-exportan este tipo, así un espacio de la paleta, del MCP y de
+/// la superficie es el mismo valor y no una conversión. Conmutar no
+/// toca el estado de ninguno. `EspacioDestino` (nucleos) sigue
+/// aparte a propósito: añade `Ambos`, que no es un espacio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Espacio {
+    Luma,
+    Douno,
+}
+
+impl Espacio {
+    pub const TODOS: [Self; 2] = [Self::Luma, Self::Douno];
+
+    pub fn etiqueta(self) -> &'static str {
+        match self {
+            Self::Luma => "Luma",
+            Self::Douno => "DOUNO",
+        }
+    }
+    /// Nombre visible; mismo texto que `etiqueta` (la búsqueda y el
+    /// MCP lo llamaban así).
+    pub fn nombre(self) -> &'static str {
+        self.etiqueta()
+    }
+    pub fn descripcion(self) -> &'static str {
+        match self {
+            Self::Luma => {
+                "Rápido e intuitivo: asistentes que montan por ti — anuncio, forma rápida, morphing y corrientes"
+            }
+            Self::Douno => {
+                "El mejor profesional: timeline multipista y paneles expertos de efectos, movimiento, color, sonido y 3D"
+            }
+        }
+    }
+    /// Descripción corta que la superficie MCP ya publicaba; se
+    /// conserva literal para no cambiar su salida JSON.
+    pub fn descripcion_breve(self) -> &'static str {
+        match self {
+            Self::Luma => "rápido e intuitivo: asistentes, sin paneles expertos",
+            Self::Douno => "profesional: catálogo completo, timeline y paneles expertos",
+        }
+    }
+    pub fn otro(self) -> Self {
+        match self {
+            Self::Luma => Self::Douno,
+            Self::Douno => Self::Luma,
+        }
+    }
+    /// `luma`/`douno` sin importar mayúsculas; `None` si no es un
+    /// espacio (cada superficie pone su error nombrado encima).
+    pub fn desde_nombre(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "luma" => Some(Self::Luma),
+            "douno" => Some(Self::Douno),
+            _ => None,
+        }
+    }
+}
+
 use std::path::PathBuf;
 pub const SR: u64 = 48_000;
 pub const SCHEMA: u32 = 1;

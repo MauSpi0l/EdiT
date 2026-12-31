@@ -39,23 +39,10 @@ pub const MAX_CONSULTA_CARACTERES: usize = 128;
 pub const MAX_CATALOGO: usize = 512;
 pub const MAX_RESULTADOS: usize = 50;
 
-/// Espacio del editor. Luma y DOUNO comparten motor y journal;
-/// solo cambia qué operaciones se ofrecen en cada sitio.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Espacio {
-    Luma,
-    Douno,
-}
-
-impl Espacio {
-    pub fn nombre(self) -> &'static str {
-        match self {
-            Espacio::Luma => "Luma",
-            Espacio::Douno => "DOUNO",
-        }
-    }
-}
+/// Espacio del editor: tipo único de `douno_core` (paquete D).
+/// Luma y DOUNO comparten motor y journal; solo cambia qué
+/// operaciones se ofrecen en cada sitio.
+pub use douno_core::Espacio;
 
 /// Nivel de divulgación progresiva: lo esencial se ve siempre, lo
 /// experto no estorba hasta que se pide o se busca por nombre.

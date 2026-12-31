@@ -1074,8 +1074,10 @@ pub fn catalogo_accionable() -> Vec<OperacionCatalogo> {
 }
 
 /// Lo que pasa al pulsar el botón de una operación del catálogo:
-/// queda seleccionada y se dice el siguiente paso en lenguaje
-/// llano. Nada se aplica todavía y ningún JSON llega a la persona.
+/// se abre su formulario tipado y se dice el siguiente paso en
+/// lenguaje llano. Aplicar entra al journal o se abstiene
+/// nombrando lo que falta (`catalogo_aplicar`); ningún JSON llega
+/// a la persona.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccionCatalogo {
     pub clase: String,
@@ -1093,8 +1095,8 @@ pub fn accion_de_catalogo(clase: &str) -> Option<AccionCatalogo> {
             .to_string()
     } else {
         format!(
-            "«{}» queda elegida: se abre su panel con vista previa y motivos; \
-             nada se aplica todavía y todo se puede deshacer.",
+            "«{}»: se abre su formulario; al aplicar entra al montaje con \
+             motivos y deshacer exacto, o se abstiene nombrando lo que falta.",
             op.nombre
         )
     };

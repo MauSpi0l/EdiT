@@ -91,8 +91,11 @@ pub fn save_profile(journal:&Path,path:&Path,mix:&Mix)->Result<()>{
     save_new(path,&saved)
 }
 fn gain(v:f64)->bool{v.is_finite()&&(0.0..=4.0).contains(&v)}
-fn check_mix(m:&Mix,seq:&douno_core::project_v2::Sequence,status:&commands::Status,music_gain:f64)->Result<()>{
-    if m.expected_revision.is_some_and(|x|x!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|x|x!=&status.document_sha256){return Err(err("Stale mix controls"))}
+/// Validación estructural de la mezcla (sin referencias a la
+/// secuencia): es la que exige el journal en cada transacción/replay
+/// para la mezcla de escritorio journalada (`mezcla_cues`). Las
+/// referencias a pistas/clips las gatea `check_mix` al renderizar.
+pub fn validar_estructura(m:&Mix)->Result<()>{
     m.dsp.validate()?;
     m.grafo.validar().map_err(|e|err(e.to_string()))?;
     if !matches!(m.master_layout.as_deref(),None|Some("stereo")|Some("5.1")){return Err(err("master_layout de secuencia no soportado: stereo|5.1"))}
@@ -101,14 +104,27 @@ fn check_mix(m:&Mix,seq:&douno_core::project_v2::Sequence,status:&commands::Stat
     if m.match_dialogue_lufs.is_some_and(|t|!(-36..=-10).contains(&t)){
         return Err(err("Invalid dialogue match target"));
     }
-    if m.strips.len()>128||m.strips.iter().any(|(id,c)|!c.valid()||!seq.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id)){return Err(err("Invalid clip strip"))}
-    if !gain(m.master_gain)||!gain(m.dialogue_bus_gain)||!gain(m.music_bus_gain.unwrap_or(music_gain)){return Err(err("Invalid bus/master gain"))}
+    if m.strips.len()>128||m.strips.values().any(|c|!c.valid()){return Err(err("Invalid clip strip"))}
+    if !gain(m.master_gain)||!gain(m.dialogue_bus_gain)||m.music_bus_gain.is_some_and(|g|!gain(g)){return Err(err("Invalid bus/master gain"))}
     if m.tracks.len()>32||m.dialogue_envelopes.len()>128{return Err(err("Mix controls exceed limits"))}
-    for (id,t) in &m.tracks{
-        if !seq.tracks.iter().any(|x|&x.id==id&&matches!(x.role,Role::Dialogue|Role::Music))||!gain(t.gain)||!t.balance.is_finite()||!(-1.0..=1.0).contains(&t.balance){return Err(err("Unknown audio track or invalid mix controls"))}
+    for t in m.tracks.values(){
+        if !gain(t.gain)||!t.balance.is_finite()||!(-1.0..=1.0).contains(&t.balance){return Err(err("Invalid mix track controls"))}
     }
-    for (id,e) in &m.dialogue_envelopes{
-        if !seq.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id)||!gain(e.start)||!gain(e.end){return Err(err("Unknown dialogue clip or invalid envelope"))}
+    for e in m.dialogue_envelopes.values(){
+        if !gain(e.start)||!gain(e.end){return Err(err("Invalid dialogue envelope"))}
+    }
+    Ok(())
+}
+fn check_mix(m:&Mix,seq:&douno_core::project_v2::Sequence,status:&commands::Status,music_gain:f64)->Result<()>{
+    if m.expected_revision.is_some_and(|x|x!=status.revision)||m.expected_document_sha256.as_ref().is_some_and(|x|x!=&status.document_sha256){return Err(err("Stale mix controls"))}
+    validar_estructura(m)?;
+    if !gain(m.music_bus_gain.unwrap_or(music_gain)){return Err(err("Invalid bus/master gain"))}
+    if m.strips.keys().any(|id|!seq.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id)){return Err(err("Invalid clip strip"))}
+    for id in m.tracks.keys(){
+        if !seq.tracks.iter().any(|x|&x.id==id&&matches!(x.role,Role::Dialogue|Role::Music)){return Err(err("Unknown audio track or invalid mix controls"))}
+    }
+    for id in m.dialogue_envelopes.keys(){
+        if !seq.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|i|&i.id==id){return Err(err("Unknown dialogue clip or invalid envelope"))}
     }
     Ok(())
 }
@@ -384,8 +400,18 @@ fn render_impl(journal:&Path,out:&Path,cache:&Path,start:u64,count:u64,mix:&Mix,
     let current=commands::status(journal)?;
     if current.revision!=status.revision||current.document_sha256!=status.document_sha256{return Err(err("Journal changed during audio export"))}
     let controls_sha256=key(mix)?;
+    // Origen declarado: journal si la mezcla renderizada es la
+    // journalada en el documento (sin pines/stem/solo de entrega);
+    // explícita si es una variante diagnóstica (A/B, análisis).
+    let mezcla_origen=match super::mezcla_cues::mezcla(&doc)?{
+        Some(journal)=>{
+            let sin_solo=|m:&Mix|{let mut m=super::mezcla_cues::mezcla_canonica(m);for t in m.tracks.values_mut(){t.solo=false;}m};
+            if serde_json::to_value(sin_solo(&journal))?==serde_json::to_value(sin_solo(mix))?{"journal"}else{"explicita_difiere_del_journal"}
+        }
+        None=>"explicita_sin_journal",
+    };
     let output_sha256=hash(&final_pcm)?;
-    let result=json!({"audio_cleanup_registro":limpieza.as_ref().map(|r|json!({"id":r.id,"digest":r.digest,"motivos":r.motivos})),"audio_cleanup":cleanup_report,"mezcla_aplicada":mezcla.as_ref().map(|m|json!({"gain_db":m.gain_db,"ceiling_dbtp":m.ceiling_dbtp,"origen":m.origen,"digest":m.digest,"master_gain_efectivo":master_gain,"orden":"antes_de_la_limpieza_aprobada"})),"estiramiento_aplicado":estiramiento.as_ref().map(|e|json!({"nodos":e.nodos,"origen":e.origen,"digest":e.digest,"velocidad_media":mapa_tau.as_ref().map(|m|m.velocidad_media()),"clips_dialogo_estirados":estirados,"metodo":"WSOLA determinista (granos 1024, salto 256, rango seguro [0,5x, 2x])","raw_dialogue_forced":raw_forced})),"output_sha256":output_sha256,"clip_match":clip_match,"provider":"journal_v2_native_range_audio","native_pcm24_ranges":pcm24_ranges,"native_music_ranges":native_music_ranges,"revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"dsp_settings":mix.dsp,"master_layout":if es_51{"5.1"}else{"stereo"},"channels":mix.channels(),"mix_cache_bypass_reason":if mix.grafo.activo()||es_51{Some("bus_graph_stateful_inserts_process_prefix_from_zero")}else if mix.dsp.active()&&!streaming{Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
+    let result=json!({"audio_cleanup_registro":limpieza.as_ref().map(|r|json!({"id":r.id,"digest":r.digest,"motivos":r.motivos})),"audio_cleanup":cleanup_report,"mezcla_aplicada":mezcla.as_ref().map(|m|json!({"gain_db":m.gain_db,"ceiling_dbtp":m.ceiling_dbtp,"origen":m.origen,"digest":m.digest,"master_gain_efectivo":master_gain,"orden":"antes_de_la_limpieza_aprobada"})),"estiramiento_aplicado":estiramiento.as_ref().map(|e|json!({"nodos":e.nodos,"origen":e.origen,"digest":e.digest,"velocidad_media":mapa_tau.as_ref().map(|m|m.velocidad_media()),"clips_dialogo_estirados":estirados,"metodo":"WSOLA determinista (granos 1024, salto 256, rango seguro [0,5x, 2x])","raw_dialogue_forced":raw_forced})),"output_sha256":output_sha256,"clip_match":clip_match,"provider":"journal_v2_native_range_audio","native_pcm24_ranges":pcm24_ranges,"native_music_ranges":native_music_ranges,"revision":status.revision,"document_sha256":status.document_sha256,"input_sha256":input,"controls_sha256":controls_sha256,"mezcla_origen":mezcla_origen,"dsp_settings":mix.dsp,"master_layout":if es_51{"5.1"}else{"stereo"},"channels":mix.channels(),"mix_cache_bypass_reason":if mix.grafo.activo()||es_51{Some("bus_graph_stateful_inserts_process_prefix_from_zero")}else if mix.dsp.active()&&!streaming{Some("stateful_dsp_uses_prefix_checkpoints_when_available")}else{None},"source_cache_hits":hits,"prepared_sources":prepared,"staged_pcm_bytes":used,"track_map":map,"raw_dialogue":mix.raw_dialogue,"legacy_normalization_applied":false,"legacy_ducking_applied":false,"legacy_music_fade_applied":false,"mix":receipt});
     r.check()?;fs::hard_link(final_pcm,out)?;Ok(result)
 }
 

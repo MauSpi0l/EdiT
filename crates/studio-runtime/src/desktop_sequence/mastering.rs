@@ -144,7 +144,7 @@ impl Panel {
             if ui
                 .small_button("Guardar mezcla")
                 .on_hover_text(
-                    "Al reabrir este montaje se recupera la última versión guardada, sin Solo.",
+                    "Journala la mezcla en el montaje (deshacer la revierte) y guarda una versión snapshot, sin Solo.",
                 )
                 .clicked()
             {
@@ -221,7 +221,8 @@ impl Workspace {
         };
         let revision = v.status.revision;
         let digest = v.status.document_sha256.clone();
-        let mut m = self.mix.clone();
+        let m = self.mix.clone();
+        let cues = self.cues_actuales();
         self.task(ctx, move |r| {
             r.check()?;
             if let Some(n) = version {
@@ -231,13 +232,20 @@ impl Workspace {
                 }
                 let (n, m) = studio::sequence_audio::restore_version(&j, &v, Some(n))?
                     .ok_or("No hay mezcla guardada")?;
-                Ok(Done::Restored(n, m))
+                // Restaurar una versión la journala: pasa a ser la
+                // mezcla del documento, reversible con deshacer.
+                studio::mezcla_cues::journalar(&j, &m, cues.as_ref())?;
+                Ok(Done::Restored(n, m, commands::view(&j)?))
             } else {
-                m.expected_revision = Some(revision);
-                m.expected_document_sha256 = Some(digest);
-                Ok(Done::SavedVersion(studio::sequence_audio::save_version(
-                    &j, &m,
-                )?))
+                // Primero el journal (la mezcla que manda), después
+                // el snapshot de versión atado a esa revisión.
+                let status = studio::mezcla_cues::journalar(&j, &m, cues.as_ref())?;
+                let mut m = m;
+                m.expected_revision = Some(status.revision);
+                m.expected_document_sha256 = Some(status.document_sha256);
+                let view = commands::view(&j)?;
+                let n = studio::sequence_audio::save_version(&j, &view, &m)?;
+                Ok(Done::SavedVersion(n, view))
             }
         });
     }
@@ -245,7 +253,7 @@ impl Workspace {
         self.mix = mix;
         self.mastering.result = None;
         self.mastering.version = self.mastering.version.max(n);
-        self.status = format!("Mezcla {n} recuperada");
+        self.status = format!("Mezcla {n} recuperada y journalada");
         self.mix_report = None;
     }
 }

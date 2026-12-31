@@ -421,15 +421,19 @@ pub fn aplicar_puntual(op: Op, entradas: &[[f32; 4]]) -> [f32; 4] {
 
 // ------------------------------------------------------- kernels y ejecución
 
+/// Kernel de fusión de este IR (clase textual). No es
+/// `crate::ir::Kernel` (clase tipada `ClaseIr`): conceptos de dos
+/// IR que `ir_unificado` conecta; paquete D los desambigua por
+/// nombre en vez de fingir que son el mismo tipo.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Kernel {
+pub struct KernelFusionado {
     pub nodos: Vec<usize>,
     pub clase: &'static str, // "puntual" | "vecindad" | "fuente"
 }
 
 /// Agrupa cadenas puntuales de un solo consumidor en un kernel: una
 /// pasada, intermedios en registro, sin buffers entre operaciones.
-pub fn fusionar_kernels(p: &Programa) -> Vec<Kernel> {
+pub fn fusionar_kernels(p: &Programa) -> Vec<KernelFusionado> {
     let mut usos = vec![0usize; p.nodos.len()];
     for n in &p.nodos {
         for &e in &n.entradas {
@@ -438,7 +442,7 @@ pub fn fusionar_kernels(p: &Programa) -> Vec<Kernel> {
     }
     let es_salida: BTreeSet<usize> = p.salidas.iter().copied().collect();
     let mut kernel_de: Vec<Option<usize>> = vec![None; p.nodos.len()];
-    let mut kernels: Vec<Kernel> = Vec::new();
+    let mut kernels: Vec<KernelFusionado> = Vec::new();
     for (i, n) in p.nodos.iter().enumerate() {
         let clase = match n.op {
             Op::Fuente { .. } | Op::Constante(_) => "fuente",
@@ -467,7 +471,7 @@ pub fn fusionar_kernels(p: &Programa) -> Vec<Kernel> {
                 k
             }
             None => {
-                kernels.push(Kernel {
+                kernels.push(KernelFusionado {
                     nodos: vec![i],
                     clase,
                 });
@@ -660,7 +664,7 @@ pub fn generar_wgsl(cadena: &[Op]) -> Result<String, String> {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PlanIr {
-    pub kernels: Vec<Kernel>,
+    pub kernels: Vec<KernelFusionado>,
     pub ruta: String,
     pub predicho_ns: f64,
     pub plazo_ns: f64,
@@ -674,7 +678,7 @@ pub struct PlanIr {
 /// Planificación predictiva: costo por kernel fusionado (no por
 /// operación suelta), ruta CPU universal o GPU residente completa, y
 /// ajuste con el predictor de latencia medido si existe.
-pub fn planificar(
+pub fn planificar_ir(
     p: &Programa,
     pixeles: u64,
     costos: &Costos,
@@ -795,65 +799,10 @@ pub fn cancelaciones(anterior: &[Precarga], nuevo: &[Precarga]) -> Vec<i64> {
 }
 
 // -------------------------------------------------------------- telemetría
-
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct Telemetria {
-    pub muestras_cpu_ns: Vec<u64>,
-    pub muestras_gpu_ns: Vec<u64>,
-    /// Vatios medidos por sensor; `None` = NOT_MEASURED, no se estima.
-    pub consumo_w: Option<f64>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct ResumenTelemetria {
-    pub muestras: usize,
-    pub cpu_p50_ns: Option<u64>,
-    pub cpu_p95_ns: Option<u64>,
-    pub cpu_p99_ns: Option<u64>,
-    pub gpu_p50_ns: Option<u64>,
-    pub gpu_estado: &'static str,
-    pub fps_desde_p50: Option<f64>,
-    pub consumo: String,
-}
-
-fn percentil(muestras: &[u64], p: usize) -> Option<u64> {
-    if muestras.is_empty() {
-        return None;
-    }
-    let mut ordenadas = muestras.to_vec();
-    ordenadas.sort_unstable();
-    let idx = (ordenadas.len() * p).div_ceil(100).saturating_sub(1);
-    Some(ordenadas[idx.min(ordenadas.len() - 1)])
-}
-
-impl Telemetria {
-    pub fn registrar(&mut self, cpu_ns: u64, gpu_ns: Option<u64>) {
-        self.muestras_cpu_ns.push(cpu_ns);
-        if let Some(g) = gpu_ns {
-            self.muestras_gpu_ns.push(g);
-        }
-    }
-    pub fn resumen(&self) -> ResumenTelemetria {
-        let p50 = percentil(&self.muestras_cpu_ns, 50);
-        ResumenTelemetria {
-            muestras: self.muestras_cpu_ns.len(),
-            cpu_p50_ns: p50,
-            cpu_p95_ns: percentil(&self.muestras_cpu_ns, 95),
-            cpu_p99_ns: percentil(&self.muestras_cpu_ns, 99),
-            gpu_p50_ns: percentil(&self.muestras_gpu_ns, 50),
-            gpu_estado: if self.muestras_gpu_ns.is_empty() {
-                "NOT_MEASURED"
-            } else {
-                "MEDIDO"
-            },
-            fps_desde_p50: p50.filter(|&v| v > 0).map(|v| 1e9 / v as f64),
-            consumo: match self.consumo_w {
-                Some(w) => format!("{w:.2} W"),
-                None => "NOT_MEASURED".into(),
-            },
-        }
-    }
-}
+// Paquete D: la telemetría que vivía aquí (ns) era una copia de
+// `crate::telemetria::Telemetria` (ms); ahora es el mismo tipo y
+// este módulo solo lo re-exporta con el nombre de resumen en ns.
+pub use crate::telemetria::{ResumenTelemetriaNs as ResumenTelemetria, Telemetria};
 
 // ------------------------------------------------------- Bézier / IK
 
@@ -1169,7 +1118,7 @@ pub fn ejecutar_plugin(
 // ------------------------------------------------------------------ banco
 
 #[derive(Clone, Debug, Serialize)]
-pub struct InformeBanco {
+pub struct InformeBancoIr {
     pub ancho: usize,
     pub alto: usize,
     pub iteraciones: usize,
@@ -1210,7 +1159,7 @@ fn rss_kb() -> Option<u64> {
 /// Banco reproducible: datos deterministas (LCG con semilla fija),
 /// misma cadena para fusionado y referencia, percentiles de latencia
 /// y FPS derivados del p50. Consumo y GPU: NOT_MEASURED sin sensor.
-pub fn banco(ancho: usize, alto: usize, iteraciones: usize) -> Result<InformeBanco, String> {
+pub fn banco(ancho: usize, alto: usize, iteraciones: usize) -> Result<InformeBancoIr, String> {
     let cadena = [
         Op::Ganancia([1.1, 1.05, 0.95]),
         Op::Desplazamiento([0.01, 0.0, -0.01]),
@@ -1255,17 +1204,17 @@ pub fn banco(ancho: usize, alto: usize, iteraciones: usize) -> Result<InformeBan
             let inicio = std::time::Instant::now();
             let salida = ejecutar(&optimizado, &fuentes, ancho, alto, fusionado)?;
             std::hint::black_box(&salida);
-            telemetria.registrar(inicio.elapsed().as_nanos() as u64, None);
+            telemetria.registrar_ns(inicio.elapsed().as_nanos() as u64, None);
         }
         Ok(telemetria)
     };
-    let fusionado = medir(true)?.resumen();
-    let referencia = medir(false)?.resumen();
+    let fusionado = medir(true)?.resumen_ns();
+    let referencia = medir(false)?.resumen_ns();
     let mejora_p50 = match (referencia.cpu_p50_ns, fusionado.cpu_p50_ns) {
         (Some(r), Some(f)) if f > 0 => Some(r as f64 / f as f64),
         _ => None,
     };
-    Ok(InformeBanco {
+    Ok(InformeBancoIr {
         ancho,
         alto,
         iteraciones: iteraciones.max(1),
@@ -1492,7 +1441,7 @@ mod pruebas {
     #[test]
     fn plan_precarga_telemetria() {
         let (opt, _) = programa_ejemplo().optimizar().unwrap();
-        let plan = planificar(
+        let plan = planificar_ir(
             &opt,
             3840 * 2160,
             &Costos::default(),
@@ -1506,7 +1455,7 @@ mod pruebas {
         for _ in 0..10 {
             predictor.observar(50.0);
         }
-        let lento = planificar(
+        let lento = planificar_ir(
             &opt,
             1920 * 1080,
             &Costos::default(),
@@ -1525,9 +1474,9 @@ mod pruebas {
 
         let mut telemetria = Telemetria::default();
         for ns in [10_000_000, 12_000_000, 11_000_000, 40_000_000] {
-            telemetria.registrar(ns, None);
+            telemetria.registrar_ns(ns, None);
         }
-        let resumen = telemetria.resumen();
+        let resumen = telemetria.resumen_ns();
         assert_eq!(resumen.gpu_estado, "NOT_MEASURED");
         assert_eq!(resumen.consumo, "NOT_MEASURED");
         assert!(resumen.fps_desde_p50.unwrap() > 50.0);

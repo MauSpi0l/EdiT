@@ -960,6 +960,7 @@ dependencies = [
 name = "douno-estabilidad"
 version = "0.9.3"
 dependencies = [
+ "douno-core",
  "serde",
  "serde_json",
 ]
@@ -1105,15 +1106,18 @@ dependencies = [
  "douno-color",
  "douno-core",
  "douno-corrientes",
+ "douno-edit-analysis",
  "douno-estabilidad",
  "douno-export",
  "douno-gen-audio",
  "douno-linear-render",
  "douno-media-io",
+ "douno-motion-analysis",
  "douno-motion-graphics",
  "douno-nucleos",
  "douno-performance",
  "douno-raw-frontera",
+ "douno-rules",
  "douno-session",
  "douno-style-reference",
  "douno-timeline",

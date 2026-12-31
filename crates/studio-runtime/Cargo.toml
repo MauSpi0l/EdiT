@@ -28,6 +28,9 @@ douno-style-reference = { path = "../style-reference" }
 douno-motion-graphics = { path = "../motion-graphics" }
 douno-timeline.workspace = true
 douno-gen-audio.workspace = true
+douno-edit-analysis.workspace = true
+douno-motion-analysis.workspace = true
+douno-rules.workspace = true
 douno-session = { path = "../session" }
 douno-estabilidad = { path = "../estabilidad" }
 douno-performance = { path = "../performance" }

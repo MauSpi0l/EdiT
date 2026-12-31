@@ -2880,6 +2880,46 @@ fn opciones_nativas_interna(
             }
         }
     }
+    // Cues del escritorio journalados (paquete B): mandan sobre la
+    // pista aprobada, igual que en el MP4 del montaje completo
+    // (`sequence::subtitulos_para_mp4`), también en la entrega por
+    // preset/Entregar todo (paquete C). Sin esto la entrega propia
+    // los perdía en silencio. Cuadros+desfase → muestras 48 kHz
+    // alineadas al milisegundo (la precisión que SRT/VTT/TTML y
+    // mov_text representan, error ≤ media ms como en el mux).
+    if let Some(cues) = crate::mezcla_cues::cues(d)? {
+        let fps = d.sequence.profile.fps;
+        if fps.num == 0 || fps.den == 0 {
+            return Err(err("Secuencia sin fps válido: no se convierten los cues"));
+        }
+        let muestras = |frame: i64| -> u64 {
+            let num = i128::from(frame) * 1000 * i128::from(fps.den);
+            let den = i128::from(fps.num);
+            (((num + den / 2) / den).max(0) as u64) * 48
+        };
+        opciones.subtitulos = cues
+            .cues
+            .iter()
+            .map(|cue| {
+                let inicio = muestras(cue.start + cues.shift);
+                let mut fin = muestras(cue.end + cues.shift);
+                if fin <= inicio {
+                    fin = inicio + 48;
+                }
+                CueNativo {
+                    inicio,
+                    fin,
+                    lineas: cue
+                        .text
+                        .replace('\t', " ")
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect(),
+                }
+            })
+            .collect();
+    }
     if opciones.fundido_cruzado_cuadros > 0 && !opciones.transiciones.is_empty() {
         return Err(err(
             "Fundido cruzado de entrega y transición aprobada a la vez serían doble transición en la misma frontera: deja uno",

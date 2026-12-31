@@ -45,35 +45,9 @@ fn error(mensaje: impl Into<String>) -> Error {
 
 // ---------------------------------------------------------------- espacios
 
-/// Los dos espacios del editor final. Mismos nombres y descripciones
-/// que la superficie real (`superficie_profesional::ModoEspacio`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Espacio {
-    Luma,
-    Douno,
-}
-
-impl Espacio {
-    pub const TODOS: [Self; 2] = [Self::Luma, Self::Douno];
-
-    pub fn etiqueta(self) -> &'static str {
-        match self {
-            Self::Luma => "Luma",
-            Self::Douno => "DOUNO",
-        }
-    }
-
-    pub fn descripcion(self) -> &'static str {
-        match self {
-            Self::Luma => {
-                "Rápido e intuitivo: asistentes que montan por ti — anuncio, forma rápida, morphing y corrientes"
-            }
-            Self::Douno => {
-                "El mejor profesional: timeline multipista y paneles expertos de efectos, movimiento, color, sonido y 3D"
-            }
-        }
-    }
-}
+/// Los dos espacios del editor final: tipo único de `douno_core`
+/// (paquete D; antes una copia local de `ModoEspacio`).
+pub use douno_core::Espacio;
 
 /// En qué espacio(s) vive una capacidad. `Ambos` es para lo que debe
 /// ser el mismo gesto en los dos sitios (conmutador, ventana de

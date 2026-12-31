@@ -192,18 +192,20 @@ impl Pista {
     }
 }
 
-/// Presupuesto de memoria para renderizado segmentado. En 2–4 GB se
+/// Presupuesto de audio: memoria para renderizado segmentado. En 2–4 GB se
 /// prioriza síntesis procedural por segmentos pequeños; en 16 GB caben
 /// modelos generativos locales cuantizados. Más memoria = más velocidad y
 /// modelos más complejos, nunca menos capacidades básicas.
+/// (No es `adaptativo::PresupuestoRam` ni
+/// `planificador::PresupuestoRuta` de performance: paquete D.)
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Presupuesto {
+pub struct PresupuestoAudio {
     pub ram_gb: f32,
     pub segmento_muestras: usize,
     pub modelos_neuronales: bool,
 }
 
-impl Presupuesto {
+impl PresupuestoAudio {
     pub fn desde_ram(ram_gb: f32) -> Self {
         let ram = if ram_gb.is_finite() && ram_gb > 0.0 {
             ram_gb
@@ -233,7 +235,7 @@ impl Presupuesto {
 /// posición absoluta (contrato de todos los motores de este crate).
 pub fn render_segmentado<F: FnMut(u64, &mut [f32])>(
     total: usize,
-    presupuesto: &Presupuesto,
+    presupuesto: &PresupuestoAudio,
     mut render: F,
 ) -> Vec<f32> {
     let mut salida = vec![0.0f32; total];
@@ -292,12 +294,12 @@ mod tests {
     #[test]
     fn presupuesto_por_ram() {
         assert_eq!(
-            Presupuesto::desde_ram(2.0).segmento_muestras,
+            PresupuestoAudio::desde_ram(2.0).segmento_muestras,
             SR as usize / 2
         );
-        assert!(!Presupuesto::desde_ram(4.0).modelos_neuronales);
-        assert!(Presupuesto::desde_ram(16.0).modelos_neuronales);
-        assert_eq!(Presupuesto::desde_ram(f32::NAN).ram_gb, 4.0);
+        assert!(!PresupuestoAudio::desde_ram(4.0).modelos_neuronales);
+        assert!(PresupuestoAudio::desde_ram(16.0).modelos_neuronales);
+        assert_eq!(PresupuestoAudio::desde_ram(f32::NAN).ram_gb, 4.0);
     }
 
     #[test]
@@ -308,8 +310,8 @@ mod tests {
                 *v = ((inicio as usize + i) as f32 * 0.001).sin();
             }
         };
-        let a = render_segmentado(total, &Presupuesto::desde_ram(2.0), render);
-        let b = render_segmentado(total, &Presupuesto::desde_ram(32.0), render);
+        let a = render_segmentado(total, &PresupuestoAudio::desde_ram(2.0), render);
+        let b = render_segmentado(total, &PresupuestoAudio::desde_ram(32.0), render);
         assert_eq!(a, b);
     }
 }

@@ -1076,7 +1076,9 @@ fn desktop_mastering_clean_duck_match_and_revert() {
         studio::audio_dsp::Mains::Hz60
     );
     drop(loaded);
-    assert_eq!(commands::status(&j).unwrap().revision, before.revision);
+    // Guardar/restaurar mezcla journala: dos guardados y una
+    // restauración son tres transacciones reversibles.
+    assert_eq!(commands::status(&j).unwrap().revision, before.revision + 3);
     drop(e);
     std::fs::remove_dir_all(tmp).unwrap();
 }

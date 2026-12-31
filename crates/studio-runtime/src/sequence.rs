@@ -17,6 +17,12 @@ struct Prepared {
     status: commands::Status,
     frames: u64,
     input_hash: String,
+    /// Mezcla/cues de escritorio journalados y pista aprobada, tal
+    /// como viven en el documento de esta revisión: el MP4 los
+    /// incluye (mezcla que manda, subtítulos como pista mov_text).
+    mezcla_journal: Option<sequence_audio::Mix>,
+    cues_journal: Option<super::mezcla_cues::Cues>,
+    pista: Option<super::primitivas::PistaGuardada>,
 }
 fn span(item: &Item) -> Result<(u64,u64)> {
     Ok((item.timeline.start.ticks.try_into()?,
@@ -285,7 +291,10 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
         let e=if let Some(cfg)=hdr{linear::Engine::new_hdr(&timeline,&style,linear::budget_default(),cfg)?}else{linear::Engine::new_tiled(&timeline,&style,None,linear::budget_default(),original.assume_sdr)?};
         for (_,s) in &dialogue {if e.audio_aligned(&s.sha256)!=Some(true){return Err(err("Dialogue source A/V origins differ or are unknown; conform or sync explicitly"))}}
     }
-    Ok(Prepared{groups,timeline,style,original,dialogue,dialogue_tracks,standalone_audio,status,frames,input_hash})
+    let mezcla_journal=super::mezcla_cues::mezcla(&doc)?;
+    let cues_journal=super::mezcla_cues::cues(&doc)?;
+    let pista=super::primitivas::pista_subtitulos(&doc)?;
+    Ok(Prepared{groups,timeline,style,original,dialogue,dialogue_tracks,standalone_audio,status,frames,input_hash,mezcla_journal,cues_journal,pista})
 }
 pub fn proof(journal:&Path,frame:u64,side:u32,out:&Path,r:&Runner)->Result<Value>{
     let p=prepare(journal,r)?;
@@ -329,6 +338,25 @@ pub fn render_program(
     render_mode(journal, out, cache, r, budget_mib, Some(expected), hdr,
         Some((&program, blocks, block_budget_mib)))
 }
+/// SRT + idioma + informe de subtítulos para el mux MP4, desde el
+/// journal de esta revisión. `None` si no hay cues ni pista.
+fn subtitulos_para_mp4(p:&Prepared)->Result<Option<(String,String,Value)>>{
+    if let Some(cues)=&p.cues_journal{
+        let (srt,muxados,excluidos,recortados,error)=super::mezcla_cues::srt_de_cues(cues,p.timeline.profile.fps,p.frames as i64)?;
+        if muxados==0{
+            return Ok(Some((String::new(),"und".into(),json!({"ruta":"pista_mov_text","origen":"cues_escritorio_journal","cues":0,"excluidos_fuera_de_secuencia":excluidos,"nota":"todos los cues caen fuera de la secuencia: sin pista en el MP4, declarado"}))));
+        }
+        let mut perdidas=vec!["texto plano y tiempos: el panel no guarda estilo por cue".to_string()];
+        if p.pista.is_some(){perdidas.push("la pista aprobada del documento no se muxea: esta ruta lleva una sola pista y mandan los cues de escritorio journalados".into());}
+        return Ok(Some((srt,"und".into(),json!({"ruta":"pista_mov_text","origen":"cues_escritorio_journal","cues":muxados,"excluidos_fuera_de_secuencia":excluidos,"recortados_al_fin":recortados,"error_max_muestras_48k":error,"precision_contenedor_ms":1,"perdidas_declaradas":perdidas}))));
+    }
+    if let Some(guardada)=&p.pista{
+        let (srt,perdidas,error)=super::primitivas::srt_de_pista_para_entrega(&guardada.pista)?;
+        let idioma=guardada.pista.idioma.as_deref().filter(|i|(2..=3).contains(&i.len())&&i.bytes().all(|b|b.is_ascii_alphabetic())).unwrap_or("und").to_string();
+        return Ok(Some((srt,idioma,json!({"ruta":"pista_mov_text","origen":"pista_aprobada_journal","registro":guardada.origen,"digest":guardada.digest,"cues":guardada.pista.cues.len(),"error_max_muestras_48k":error,"precision_contenedor_ms":1,"perdidas_declaradas":perdidas}))));
+    }
+    Ok(None)
+}
 fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>,hdr:Option<&linear::hdr_delivery::Settings>,native:Option<(&sequence_audio::Mix,&Path,u64)>)->Result<Value>{
     if out.exists()||out.extension().and_then(|v|v.to_str())!=Some("mp4")||!(64..=32768).contains(&budget_mib){return Err(err("New MP4 and valid cache budget required"))}
     let p=prepare_mode(journal,r,hdr)?;
@@ -336,6 +364,23 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     if expected.is_some_and(|(rev,hash)|rev!=p.status.revision||hash!=p.status.document_sha256){return Err(err("Journal changed; reload before delivery"))}
     let clock=timebase::Clock::new(p.timeline.profile.fps)?;let samples=clock.boundary(p.frames)?;
     let scratch=Temp::new(parent(out))?;let t=&scratch.0;
+    // La mezcla journalada manda en el MP4: si el documento trae
+    // mezcla de escritorio, la ruta nativa debe renderizar esa y no
+    // otra en silencio (el escritorio la journala antes de exportar;
+    // una mezcla explícita distinta se abstiene con motivo). La ruta
+    // legacy no sabe aplicarla: también se abstiene.
+    let mezcla_origen=match (&p.mezcla_journal,&native){
+        (Some(journal),Some((mix,_,_)))=>{
+            let sin_solo=|m:&sequence_audio::Mix|{let mut m=super::mezcla_cues::mezcla_canonica(m);for t in m.tracks.values_mut(){t.solo=false;}m};
+            if serde_json::to_value(sin_solo(journal))?!=serde_json::to_value(sin_solo(mix))?{
+                return Err(err("Abstención de export: la mezcla pedida difiere de la journalada en el documento; guarda la mezcla en el montaje (journal) o retira la journalada, no se exporta otra en silencio"));
+            }
+            "journal"
+        }
+        (Some(_),None)=>return Err(err("Abstención de export: el documento trae mezcla journalada y la ruta legacy no la aplica; usa la entrega con mezcla (sequence-render-mixed / Exportar MP4 del escritorio)")),
+        (None,Some(_))=>"explicita_sin_journal",
+        (None,None)=>"legacy_sin_mezcla_journalada",
+    };
     let mut native_report=None;
     if let Some((mix,blocks,budget))=native{
         let mut mix=mix.clone();
@@ -379,10 +424,40 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     if fs::metadata(t.join("master.raw"))?.len()!=samples*audio_channels*4{return Err(err("Master PCM length mismatch"))}
     // Codificación AAC del PCM nativo: FFmpeg solo codifica/muxa, la
     // mezcla ya viene del BusGraph (5.1(side) si el mix es 5.1).
+    // Subtítulos del journal como pista mov_text (ruta real de este
+    // mux: el vídeo va en copy, quemarlos exigiría recomponer; la
+    // pista lleva texto y tiempos, declarado en el informe). Los
+    // cues de escritorio mandan sobre la pista aprobada si conviven
+    // (una sola pista en esta ruta), también declarado.
+    let subtitulos=subtitulos_para_mp4(&p)?;
     let (ac,layout,bitrate)=if audio_channels==6{("6","5.1(side)","384k")}else{("2","stereo","192k")};
-    r.ff(ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac",ac,"-channel_layout",layout,"-i","master.raw","-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a",bitrate,"-movflags","+faststart","final.mp4"]),Some(t),false)?;
+    let mut args=ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac",ac,"-channel_layout",layout,"-i","master.raw"]);
+    let con_pista=subtitulos.as_ref().is_some_and(|(srt,_,_)|!srt.is_empty());
+    if con_pista{
+        fs::write(t.join("subtitulos.srt"),&subtitulos.as_ref().unwrap().0)?;
+        args.extend(ss(&["-i","subtitulos.srt"]));
+    }
+    args.extend(ss(&["-map","0:v:0","-map","1:a:0"]));
+    if con_pista{
+        let idioma=&subtitulos.as_ref().unwrap().1;
+        args.extend(ss(&["-map","2:s:0","-c:s","mov_text","-metadata:s:s:0",&format!("language={idioma}")]));
+    }
+    args.extend(ss(&["-c:v","copy","-c:a","aac","-b:a",bitrate,"-movflags","+faststart","final.mp4"]));
+    r.ff(args,Some(t),false)?;
     let finalp=t.join("final.mp4");
     let info=verify(r,&finalp,p.frames,w,h)?;
+    let subtitulos_informe=match &subtitulos{
+        Some((_,_,informe)) if con_pista=>{
+            let stream=info["streams"].as_array().and_then(|a|a.iter().find(|s|s["codec_type"]=="subtitle"))
+                .ok_or("MP4 sin pista de subtítulos tras muxear mov_text")?;
+            if stream["codec_name"]!="mov_text"{return Err(err(format!("Pista de subtítulos no es mov_text: {stream}")))}
+            let mut informe=informe.clone();
+            informe["codec_verificado"]="mov_text".into();
+            informe
+        }
+        Some((_,_,informe))=>informe.clone(),
+        None=>json!({"ruta":"sin_subtitulos_en_journal","cues":0}),
+    };
     if hdr.is_some(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt2020"||v["color_space"]!="bt2020nc"||v["color_transfer"]!="smpte2084"||v["pix_fmt"]!="yuv420p10le"||v["color_range"]!="tv"{return Err(err(format!("HDR final tags invalid: {v}")))}}
     if hdr.is_none(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt709"||v["color_space"]!="bt709"||v["color_transfer"]!="bt709"||v["color_range"]!="tv"{return Err(err(format!("SDR final tags invalid: {v}")))}}
     let period=f64::from(clock.rate.den)/f64::from(clock.rate.num);let dur=p.frames as f64*period;
@@ -408,7 +483,7 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
         if current.revision!=p.status.revision||current.document_sha256!=p.status.document_sha256{return Err(err("Journal changed during native MP4 export"))}
     }
     r.check()?;fs::hard_link(finalp,out)?;
-    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"dialogue_tracks":p.dialogue_tracks,"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"native_bus_graph_premix"},"audio_channels":audio_channels,"audio_layout":audio_layout,"native_mix":native_report,"etapas_finales":informe_etapas,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr,"color_tags_verified":true,"color_tags":{"primaries":video["color_primaries"],"transfer":video["color_transfer"],"matrix":video["color_space"],"range":video["color_range"],"pixel_format":video["pix_fmt"]}}))
+    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"dialogue_tracks":p.dialogue_tracks,"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"native_bus_graph_premix"},"audio_channels":audio_channels,"audio_layout":audio_layout,"mezcla_origen":mezcla_origen,"subtitulos":subtitulos_informe,"native_mix":native_report,"etapas_finales":informe_etapas,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr,"color_tags_verified":true,"color_tags":{"primaries":video["color_primaries"],"transfer":video["color_transfer"],"matrix":video["color_space"],"range":video["color_range"],"pixel_format":video["pix_fmt"]}}))
 }
 
 /// Prepare exactly the revision requested by the monitor; never display a newer revision under an old label.

@@ -33,7 +33,7 @@ use crate::fisico::{
 };
 use std::collections::BTreeMap;
 use crate::ir_unificado::GrafoUnificado;
-use crate::planificador::{ClaseOp, Costos, Planificador, Presupuesto as PresupuestoRuta, Subgrafo};
+use crate::planificador::{ClaseOp, Costos, Planificador, PresupuestoRuta, Subgrafo};
 use serde::Serialize;
 use std::sync::LazyLock;
 

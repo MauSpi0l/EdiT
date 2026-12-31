@@ -72,6 +72,14 @@ pub enum Edit {
     /// Pipeline de color (trim HDR→SDR, reducción temporal+bilateral,
     /// ACES/OCIO ΔE2000, precisión FP16/FP32) de la secuencia.
     SetColorPipeline { pipeline:Option<serde_json::Value> },
+    /// Mezcla de escritorio (`sequence_audio::Mix` canónico) en el
+    /// documento: undo/redo exacto, preview/export la leen del
+    /// journal. `None` (o la de defecto) retira el registro.
+    SetMix { mezcla:Option<serde_json::Value> },
+    /// Cues de subtítulos del panel (cuadros + desfase) en el
+    /// documento: undo/redo exacto y pista `mov_text` en el MP4.
+    /// `None` (o vacío) retira el registro.
+    SetSubtitleCues { cues:Option<serde_json::Value> },
     /// Candidatos medidos del montaje semántico declarados en el
     /// documento (sin timeline paralelo: la secuencia manda).
     SetCandidatosMontaje { candidatos:serde_json::Value },
@@ -249,6 +257,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     if !switching{ranges::validate_locks(document,&d)?;}
     super::organization::validate_active(&d)?;
     super::primitivas::validate_all(&d)?;
+    super::mezcla_cues::validar_documento(&d)?;
     super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::nodal(&d)?;super::timeline_color::pipeline(&d)?;validar_montaje(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
     for fx in d.effects.values().filter(|e|e.domain=="title_style_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;let Edit::SetTitleStyle{id,style}=op else{return Err(err("Invalid title style"))};title_style_binding(&d,&id,&style)?;}
     for fx in d.effects.values().filter(|e|e.domain=="graphic_matte_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;graphic_matte_binding(&d,&op)?;}
@@ -381,6 +390,14 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::SetSceneProgram{program}=>super::timeline_color::set_scene(d,program.as_ref())?,
             Edit::SetNodalColor{grafo}=>super::timeline_color::set_nodal(d,grafo.as_ref())?,
             Edit::SetColorPipeline{pipeline}=>super::timeline_color::set_pipeline(d,pipeline.as_ref())?,
+            Edit::SetMix{mezcla}=>{
+                let mix=match mezcla{Some(v)=>Some(serde_json::from_value::<super::sequence_audio::Mix>(v.clone())?),None=>None};
+                super::mezcla_cues::escribir_mezcla(d,mix.as_ref())?;
+            }
+            Edit::SetSubtitleCues{cues}=>{
+                let cues=match cues{Some(v)=>Some(serde_json::from_value::<super::mezcla_cues::Cues>(v.clone())?),None=>None};
+                super::mezcla_cues::escribir_cues(d,cues.as_ref())?;
+            }
             Edit::SetCandidatosMontaje{candidatos}=>set_candidatos_montaje(d,candidatos)?,
             Edit::EventoRamaMontaje{evento}=>aplicar_evento_rama(d,evento)?,
             Edit::SetTimelineColor{adjustment}=>super::timeline_color::set(d,adjustment)?,
@@ -712,7 +729,12 @@ fn affected(a: &migration::Document, b: &migration::Document) -> Vec<String> {
         // Ownership changes matter for an intact graphic moved by Split, even when its interval is unchanged.
         if let Some((_,item))=new.get(id){if item.effects.iter().any(|fx|a.effects.get(fx)!=b.effects.get(fx)){return true}if let Source::Composition(c)=&item.source{return a.sequence.compositions.get(c)!=b.sequence.compositions.get(c)}}
         false
-    }).map(str::to_string).collect()
+    }).map(str::to_string).chain(
+        // Mezcla/cues journalados: el recibo los nombra aunque no
+        // toquen ningún item de la secuencia.
+        (a.settings.get(super::mezcla_cues::MEZCLA_KEY)!=b.settings.get(super::mezcla_cues::MEZCLA_KEY)).then(||"mezcla".to_string())
+        .into_iter().chain((a.settings.get(super::mezcla_cues::CUES_KEY)!=b.settings.get(super::mezcla_cues::CUES_KEY)).then(||"subtitulos".to_string()))
+    ).collect()
 }
 struct WriterLock(PathBuf);
 impl WriterLock {

@@ -37,37 +37,14 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
-/// Espacio de trabajo de la sesión MCP. El mismo proyecto, dos
-/// superficies: cambiar de espacio no pierde estado.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Espacio {
-    /// Rápido e intuitivo: asistentes y operaciones guiadas.
-    Luma,
-    /// Profesional: catálogo completo y paneles expertos.
-    Douno,
-}
+/// Espacio de trabajo de la sesión MCP: tipo único de `douno_core`
+/// (paquete D). El mismo proyecto, dos superficies: cambiar de
+/// espacio no pierde estado.
+pub use douno_core::Espacio;
 
-impl Espacio {
-    pub fn nombre(self) -> &'static str {
-        match self {
-            Espacio::Luma => "Luma",
-            Espacio::Douno => "DOUNO",
-        }
-    }
-    pub fn descripcion(self) -> &'static str {
-        match self {
-            Espacio::Luma => "rápido e intuitivo: asistentes, sin paneles expertos",
-            Espacio::Douno => "profesional: catálogo completo, timeline y paneles expertos",
-        }
-    }
-    pub fn parse(s: &str) -> Result<Self, ErrorMcp> {
-        match s.to_ascii_lowercase().as_str() {
-            "luma" => Ok(Espacio::Luma),
-            "douno" => Ok(Espacio::Douno),
-            _ => Err(ErrorMcp::EspacioDesconocido(s.to_owned())),
-        }
-    }
+/// Nombre de espacio del protocolo MCP, con su error nombrado.
+pub fn parse_espacio(s: &str) -> Result<Espacio, ErrorMcp> {
+    Espacio::desde_nombre(s).ok_or_else(|| ErrorMcp::EspacioDesconocido(s.to_owned()))
 }
 
 /// Permiso de la sesión, fijado por Mau al arrancar el servidor MCP.
@@ -612,7 +589,7 @@ pub fn descubrimiento(sesion: &Sesion) -> Value {
     json!({
         "servidor": "douno · BY MAUCHRYS (MCP stdio, sin IA dentro del producto)",
         "espacio": sesion.espacio.nombre(),
-        "espacio_descripcion": sesion.espacio.descripcion(),
+        "espacio_descripcion": sesion.espacio.descripcion_breve(),
         "permiso": sesion.permiso,
         "journal_vinculado": sesion.journal_vinculado,
         "modo_autonomo": sesion.puede_editar(),
@@ -1028,10 +1005,10 @@ mod superficie_mcp_tests {
             .unwrap_err();
             assert_eq!(e.codigo(), "mcp.numero_no_finito", "{malo}");
         }
-        assert_eq!(Espacio::parse("luma").unwrap(), Espacio::Luma);
-        assert_eq!(Espacio::parse("DOUNO").unwrap(), Espacio::Douno);
+        assert_eq!(parse_espacio("luma").unwrap(), Espacio::Luma);
+        assert_eq!(parse_espacio("DOUNO").unwrap(), Espacio::Douno);
         assert_eq!(
-            Espacio::parse("otro").unwrap_err().codigo(),
+            parse_espacio("otro").unwrap_err().codigo(),
             "mcp.espacio_desconocido"
         );
     }
