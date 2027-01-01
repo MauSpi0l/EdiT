@@ -177,7 +177,7 @@ fn recibo_aplica_y_abstiene_nombrado() {
             ("mezcla|bus:reverb|gain_db", num(3.0)),
             ("motion|proyecto|opacidad", num(0.5)),
             ("vfx|clip:101|fx:grano", num(0.4)),
-            ("3d|proyecto|obj:esfera", txt("mesh")),
+            ("3d|proyecto|obj:esfera", txt("esfera")),
             ("export|proyecto|preset", txt("web-1080")),
             ("intent|proyecto|meta", txt("fiesta calida")),
         ]),
@@ -187,26 +187,23 @@ fn recibo_aplica_y_abstiene_nombrado() {
     let abstenciones = consumo.recibo.abstenciones.join("\n");
     for esperado in [
         "color|proyecto|exposicion",
+        "color|proyecto|temperatura",
+        "mezcla|bus:reverb|gain_db",
         "audio|clip:201|gain_db",
         "motion|proyecto|opacidad",
         "vfx|clip:101|fx:grano",
         "export|proyecto|preset",
+        "3d|proyecto|obj:esfera",
     ] {
         assert!(
             aplicados.contains(esperado),
             "falta {esperado}: {aplicados}"
         );
     }
-    for esperado in [
-        "color|proyecto|temperatura",
-        "mezcla|bus:reverb|gain_db",
-        "3d|proyecto|obj:esfera",
-    ] {
-        assert!(
-            abstenciones.contains(esperado),
-            "falta abstención {esperado}: {abstenciones}"
-        );
-    }
+    assert!(
+        abstenciones.is_empty(),
+        "sin abstenciones de capacidad: {abstenciones}"
+    );
     assert_eq!(consumo.recibo.otros_params, 1, "intent no es render");
     assert_eq!(
         consumo.preset.map(|p| p.nombre()),
@@ -313,5 +310,751 @@ fn entrega_ex_out_con_recibo_qc_y_cues() {
     assert!(out.with_extension("srt").is_file());
     // Segunda entrega a la misma salida: abstiene, no sobrescribe.
     assert!(entregar_desde_params(&p, &out, None, None, 3).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Media de croma (U, V) del primer cuadro Y4M producido.
+fn croma_media(path: &Path) -> (f64, f64) {
+    let mut y4m = Y4m::open(path).unwrap();
+    let mut frame = Vec::new();
+    y4m.frame_at(0, &mut frame).unwrap();
+    let n = y4m.width * y4m.height;
+    let u = &frame[n..n + n / 4];
+    let v = &frame[n + n / 4..n + n / 2];
+    (
+        u.iter().map(|x| f64::from(*x)).sum::<f64>() / u.len() as f64,
+        v.iter().map(|x| f64::from(*x)).sum::<f64>() / v.len() as f64,
+    )
+}
+
+#[test]
+fn temperatura_y_tint_bradford_cambian_pixeles() {
+    let dir = tmpdir("temperatura");
+    // Preview RGB8 neutro: 3200 K enfría (B>R), 10000 K calienta
+    // (R>B), tint positivo quita verde frente a tint negativo.
+    let neutro = |pares: &[(&str, ParamValue)]| {
+        let p = proyecto(&dir, params(pares));
+        let mut rgb = vec![128u8; 3 * 16];
+        let recibo = aplicar_preview_rgb8(&p, &mut rgb, 0).unwrap();
+        assert!(recibo.abstenciones.is_empty(), "{:?}", recibo.abstenciones);
+        (rgb[0], rgb[1], rgb[2])
+    };
+    let (r, _, b) = neutro(&[("color|proyecto|temperatura", num(3200.0))]);
+    assert!(b > r + 10, "3200 K debe enfriar el neutro: R{r} B{b}");
+    let (r, _, b) = neutro(&[("color|proyecto|temperatura", num(10000.0))]);
+    assert!(r > b + 5, "10000 K debe calentar el neutro: R{r} B{b}");
+    let (_, g_pos, _) = neutro(&[
+        ("color|proyecto|temperatura", num(6500.0)),
+        ("color|proyecto|tint", num(100.0)),
+    ]);
+    let (_, g_neg, _) = neutro(&[
+        ("color|proyecto|temperatura", num(6500.0)),
+        ("color|proyecto|tint", num(-100.0)),
+    ]);
+    assert!(
+        g_pos + 3 < g_neg,
+        "tint +100 quita verde frente a -100: {g_pos} vs {g_neg}"
+    );
+    // Temperatura por clip: dentro del tramo cambia, fuera no.
+    let p = proyecto(&dir, params(&[("color|clip:101|temperatura", num(3200.0))]));
+    let mut rgb = vec![128u8; 3 * 16];
+    aplicar_preview_rgb8(&p, &mut rgb, 0).unwrap();
+    assert!(rgb[2] > rgb[0] + 10, "clip 3200 K enfría: {rgb:?}");
+    let mut rgb = vec![128u8; 3 * 16];
+    aplicar_preview_rgb8(&p, &mut rgb, 10_000).unwrap();
+    assert_eq!(rgb[0], rgb[2], "fuera del tramo no se toca: {rgb:?}");
+
+    // Render nativo: el neutro Y=100,U=V=128 con 3200 K sube U
+    // (azul) y baja V (rojo) de verdad en el Y4M producido.
+    let base = proyecto(&dir, BTreeMap::new());
+    let out_base = dir.join("base.y4m");
+    render_con_params(&base, &out_base, false).unwrap();
+    let (u_base, v_base) = croma_media(&out_base);
+    let p = proyecto(&dir, params(&[("color|proyecto|temperatura", num(3200.0))]));
+    let out = dir.join("frio.y4m");
+    let (_, recibo) = render_con_params(&p, &out, false).unwrap();
+    assert!(recibo.abstenciones.is_empty(), "{:?}", recibo.abstenciones);
+    let (u, v) = croma_media(&out);
+    assert!(
+        u > u_base + 5.0 && v < v_base - 5.0,
+        "3200 K en render: U {u_base}->{u}, V {v_base}->{v}"
+    );
+    // Fuera de rango abstiene nombrado, no se aplica a medias.
+    let p = proyecto(&dir, params(&[("color|proyecto|temperatura", num(500.0))]));
+    let consumo = consumir_params(&p);
+    assert!(
+        consumo
+            .recibo
+            .abstenciones
+            .iter()
+            .any(|a| a.contains("temperatura")),
+        "{:?}",
+        consumo.recibo.abstenciones
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn resolucion_y_fps_de_salida_son_consumidor_real() {
+    let dir = tmpdir("salida");
+    // Entrega máster 64x36@25 desde perfil 128x72@30 (60 cuadros,
+    // 2 s): geometría, cadencia y cuadros cambian; el audio no.
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("export|proyecto|preset", txt("master_y4m_wav")),
+            ("audio|proyecto|lufs", num(-30.0)),
+            ("export|proyecto|resolucion", txt("64x36")),
+            ("export|proyecto|fps", num(25.0)),
+        ]),
+    );
+    let out = dir.join("entrega.y4m");
+    let (informe, recibo, _) = entregar_desde_params(&p, &out, None, None, 1).unwrap();
+    assert!(recibo.abstenciones.is_empty(), "{:?}", recibo.abstenciones);
+    assert_eq!((informe.qc.ancho, informe.qc.alto), (64, 36));
+    assert_eq!((informe.qc.fps_num, informe.qc.fps_den), (25, 1));
+    assert_eq!(informe.qc.cuadros, 50, "2 s a 25 fps");
+    assert_eq!(informe.qc.muestras, 96_000, "audio conservado");
+
+    // Render 60 fps: el doble de cuadros, misma duración.
+    let p = proyecto(&dir, params(&[("export|proyecto|fps", num(60.0))]));
+    let out = dir.join("sesenta.y4m");
+    let (informe, _) = render_con_params(&p, &out, false).unwrap();
+    assert_eq!(informe.cuadros, 120);
+    assert_eq!(informe.muestras, 96_000);
+    let y4m = Y4m::open(&out).unwrap();
+    assert_eq!((y4m.fps_num, y4m.fps_den), (60, 1));
+
+    // NTSC 29.97 como num mapea a 30000/1001 en cabecera.
+    let p = proyecto(&dir, params(&[("export|proyecto|fps", num(29.97))]));
+    let out = dir.join("ntsc.y4m");
+    let (informe, recibo) = render_con_params(&p, &out, false).unwrap();
+    assert!(recibo.abstenciones.is_empty(), "{:?}", recibo.abstenciones);
+    // 60 cuadros a 29.97 serían 2.002 s: la fuente de 2 s no cubre
+    // el último periodo de salida y el guard lo recorta a 59,
+    // declarado en el transform (no se inventa fuente).
+    assert_eq!(informe.cuadros, 59);
+    let y4m = Y4m::open(&out).unwrap();
+    assert_eq!((y4m.fps_num, y4m.fps_den), (30000, 1001));
+
+    // "36p" deriva el ancho por aspecto (128x72 -> 64x36) y
+    // ancho explícito deriva el alto; draft reduce sobre lo pedido.
+    let p = proyecto(&dir, params(&[("export|proyecto|resolucion", txt("36p"))]));
+    let consumo = consumir_params(&p);
+    assert_eq!(consumo.salida.geometria, Some((64, 36)));
+    let p = proyecto(&dir, params(&[("export|proyecto|ancho", num(96.0))]));
+    assert_eq!(consumir_params(&p).salida.geometria, Some((96, 54)));
+    let p = proyecto(
+        &dir,
+        params(&[("export|proyecto|resolucion", txt("1280x720"))]),
+    );
+    let out = dir.join("draft.y4m");
+    render_con_params(&p, &out, true).unwrap();
+    let y4m = Y4m::open(&out).unwrap();
+    assert_eq!((y4m.width, y4m.height), (640, 360), "draft sobre lo pedido");
+
+    // Cadencia/resolución fuera de la tabla abstienen nombradas.
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("export|proyecto|fps", num(48.0)),
+            ("export|proyecto|resolucion", txt("enorme")),
+        ]),
+    );
+    let consumo = consumir_params(&p);
+    assert_eq!(consumo.recibo.abstenciones.len(), 1, "{:?}", consumo.recibo);
+    assert_eq!(consumo.salida.fps.map(|f| (f.num, f.den)), Some((48, 1)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn booleano(v: bool) -> ParamValue {
+    ParamValue::Bool { v }
+}
+
+fn datos_wav(path: &Path) -> Vec<i16> {
+    native::read_wav(path).unwrap().data
+}
+
+fn rms_canal(path: &Path, canal: usize) -> f64 {
+    let pcm = native::read_wav(path).unwrap();
+    let valores: Vec<f64> = pcm
+        .data
+        .iter()
+        .skip(canal)
+        .step_by(pcm.channels as usize)
+        .map(|v| f64::from(*v))
+        .collect();
+    (valores.iter().map(|v| v * v).sum::<f64>() / valores.len() as f64).sqrt()
+}
+
+/// Amplitud estimada de un tono (Goertzel) sobre el canal L.
+fn amplitud_tono(path: &Path, hz: f64) -> f64 {
+    let pcm = native::read_wav(path).unwrap();
+    let mono: Vec<f64> = pcm
+        .data
+        .iter()
+        .step_by(pcm.channels as usize)
+        .map(|&v| f64::from(v) / 32768.0)
+        .collect();
+    let w = 2.0 * std::f64::consts::PI * hz / 48_000.0;
+    let (mut re, mut im) = (0.0, 0.0);
+    for (i, v) in mono.iter().enumerate() {
+        re += v * (w * i as f64).cos();
+        im -= v * (w * i as f64).sin();
+    }
+    2.0 * (re * re + im * im).sqrt() / mono.len() as f64
+}
+
+#[test]
+fn buses_genericos_enrutan_y_cambian_muestras() {
+    let dir = tmpdir("buses");
+    let base = proyecto(&dir, BTreeMap::new());
+    let out_base = dir.join("base.y4m");
+    render_con_params(&base, &out_base, false).unwrap();
+    let rms_base = rms_wav(&out_base.with_extension("wav"));
+
+    // Gain del bus sobre el clip enrutado (bus=fx).
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("mezcla|bus:fx|gain_db", num(-6.0)),
+            ("audio|clip:201|bus", txt("fx")),
+        ]),
+    );
+    let out = dir.join("gain.y4m");
+    let (_, recibo) = render_con_params(&p, &out, false).unwrap();
+    assert!(recibo.abstenciones.is_empty(), "{:?}", recibo.abstenciones);
+    let rms = rms_wav(&out.with_extension("wav"));
+    assert!(
+        rms < rms_base * 0.8,
+        "gain bus -6: base {rms_base} bus {rms}"
+    );
+
+    // Mute del bus sobre la pista enrutada: queda solo música.
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("mezcla|bus:fx|mute", booleano(true)),
+            ("audio|track:2|bus", txt("FX")),
+        ]),
+    );
+    let out = dir.join("mute.y4m");
+    render_con_params(&p, &out, false).unwrap();
+    let rms = rms_wav(&out.with_extension("wav"));
+    assert!(rms < rms_base * 0.6, "mute bus: base {rms_base} bus {rms}");
+
+    // Solo del bus: la música calla, queda la voz constante.
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("mezcla|bus:fx|solo", booleano(true)),
+            ("audio|clip:201|bus", txt("fx")),
+        ]),
+    );
+    let out = dir.join("solo.y4m");
+    render_con_params(&p, &out, false).unwrap();
+    let rms = rms_wav(&out.with_extension("wav"));
+    assert!(
+        (rms - 8000.0).abs() < 100.0,
+        "solo bus = voz sola: rms {rms}"
+    );
+
+    // Pan del bus a la izquierda: el derecho pierde la voz.
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("mezcla|bus:fx|pan", num(-1.0)),
+            ("audio|clip:201|bus", txt("fx")),
+        ]),
+    );
+    let out = dir.join("pan.y4m");
+    render_con_params(&p, &out, false).unwrap();
+    let (l, r) = (
+        rms_canal(&out.with_extension("wav"), 0),
+        rms_canal(&out.with_extension("wav"), 1),
+    );
+    assert!(r < l * 0.6, "pan bus -1: L {l} R {r}");
+
+    // Música enrutada a un bus muteado: queda la voz sola.
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("mezcla|bus:fx|mute", booleano(true)),
+            ("audio|musica|bus", txt("fx")),
+        ]),
+    );
+    let out = dir.join("musica-bus.y4m");
+    let (_, recibo) = render_con_params(&p, &out, false).unwrap();
+    assert!(recibo.abstenciones.is_empty(), "{:?}", recibo.abstenciones);
+    let rms = rms_wav(&out.with_extension("wav"));
+    assert!((rms - 8000.0).abs() < 100.0, "mute bus música: rms {rms}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bus_sin_ruta_no_toca_muestras_y_mezcla_completa_si() {
+    let dir = tmpdir("bus-alcance");
+    let base = proyecto(&dir, BTreeMap::new());
+    let out_base = dir.join("base.y4m");
+    render_con_params(&base, &out_base, false).unwrap();
+    let datos_base = datos_wav(&out_base.with_extension("wav"));
+    let rms_base = rms_wav(&out_base.with_extension("wav"));
+
+    // Bus con gain pero sin ruta ni alcance: muestras idénticas,
+    // declarado en el recibo (no aplicado a todo en silencio).
+    let p = proyecto(&dir, params(&[("mezcla|bus:fx|gain_db", num(12.0))]));
+    let out = dir.join("sin-ruta.y4m");
+    let (_, recibo) = render_con_params(&p, &out, false).unwrap();
+    assert_eq!(datos_wav(&out.with_extension("wav")), datos_base);
+    assert!(
+        recibo
+            .aplicados
+            .join("\n")
+            .contains("sin ruta ni alcance no toca muestras"),
+        "{:?}",
+        recibo.aplicados
+    );
+
+    // Alcance mezcla declarado: -6 dB sobre la suma completa.
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("mezcla|bus:fx|gain_db", num(-6.0)),
+            ("mezcla|bus:fx|alcance", txt("mezcla")),
+        ]),
+    );
+    let out = dir.join("completa.y4m");
+    let (_, recibo) = render_con_params(&p, &out, false).unwrap();
+    assert!(recibo.abstenciones.is_empty(), "{:?}", recibo.abstenciones);
+    let ratio = rms_wav(&out.with_extension("wav")) / rms_base;
+    assert!(
+        (ratio - 10f64.powf(-6.0 / 20.0)).abs() < 0.03,
+        "mezcla completa -6 dB: ratio {ratio}"
+    );
+
+    // La asignación en proyecto también declara mezcla completa.
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("mezcla|bus:salida|mute", booleano(true)),
+            ("audio|proyecto|bus", txt("salida")),
+        ]),
+    );
+    let out = dir.join("completa-mute.y4m");
+    render_con_params(&p, &out, false).unwrap();
+    assert_eq!(
+        rms_wav(&out.with_extension("wav")),
+        0.0,
+        "mute mezcla completa"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Música = tono 220 Hz + hum 50 Hz + click, como la prueba de
+/// la cadena nativa; la voz constante no tapa el hum en Goertzel.
+fn proyecto_con_hum(dir: &Path, params: BTreeMap<String, ParamValue>) -> Project {
+    let p = proyecto(dir, params);
+    let data: Vec<i16> = (0..96_000)
+        .map(|i| {
+            let t = i as f64 / 48_000.0;
+            let mut v = 0.3 * (2.0 * std::f64::consts::PI * 220.0 * t).sin()
+                + 0.2 * (2.0 * std::f64::consts::PI * 50.0 * t).sin();
+            if i == 50_000 {
+                v += 0.9;
+            }
+            (v.clamp(-1.0, 1.0) * 32767.0).round() as i16
+        })
+        .collect();
+    let mut buf = Cursor::new(Vec::new());
+    native::write_wav(
+        &mut buf,
+        &Pcm {
+            channels: 2,
+            data: data.iter().flat_map(|&v| [v, v]).collect(),
+        },
+        96_000,
+    )
+    .unwrap();
+    std::fs::write(dir.join("musica.wav"), buf.into_inner()).unwrap();
+    p
+}
+
+#[test]
+fn limpieza_bool_y_texto_desde_params() {
+    let dir = tmpdir("limpieza-params");
+    let base = proyecto_con_hum(&dir, BTreeMap::new());
+    let out_base = dir.join("base.y4m");
+    render_con_params(&base, &out_base, false).unwrap();
+    let hum_antes = amplitud_tono(&out_base.with_extension("wav"), 50.0);
+    let tono_antes = amplitud_tono(&out_base.with_extension("wav"), 220.0);
+    assert!(hum_antes > 0.01, "hum presente: {hum_antes}");
+
+    // limpieza=true: perfil por defecto medido, etapas reales.
+    let p = proyecto_con_hum(&dir, params(&[("audio|proyecto|limpieza", booleano(true))]));
+    let consumo = consumir_params(&p);
+    let limpieza = consumo.opciones.limpieza.as_ref().expect("cadena real");
+    assert!(limpieza.declick.is_some() && limpieza.deesser.is_some());
+    assert!(limpieza.dehum.is_some_and(|d| d.auto), "dehum auto medido");
+    assert!(
+        limpieza.reduccion_ruido_db.is_none(),
+        "sin perfil no hay espectral"
+    );
+    let out = dir.join("bool.y4m");
+    let (informe, recibo) = render_con_params(&p, &out, false).unwrap();
+    assert!(recibo.abstenciones.is_empty(), "{:?}", recibo.abstenciones);
+    let etapas = informe.limpieza.expect("etapas aplicadas");
+    assert!(etapas.iter().any(|e| e == "declick"), "{etapas:?}");
+    assert_ne!(
+        datos_wav(&out.with_extension("wav")),
+        datos_wav(&out_base.with_extension("wav")),
+        "limpieza cambia muestras"
+    );
+
+    // limpieza="suave": declick + dehum auto; el hum cae y el
+    // tono se conserva.
+    let p = proyecto_con_hum(&dir, params(&[("audio|proyecto|limpieza", txt("suave"))]));
+    let out = dir.join("suave.y4m");
+    render_con_params(&p, &out, false).unwrap();
+    let hum = amplitud_tono(&out.with_extension("wav"), 50.0);
+    let tono = amplitud_tono(&out.with_extension("wav"), 220.0);
+    assert!(hum < hum_antes / 5.0, "hum {hum_antes} -> {hum}");
+    assert!(tono > tono_antes * 0.5, "tono {tono_antes} -> {tono}");
+
+    // Etapa suelta sobre el preset: deesser=false lo apaga.
+    let p = proyecto_con_hum(
+        &dir,
+        params(&[
+            ("audio|proyecto|limpieza", booleano(true)),
+            ("audio|proyecto|deesser", booleano(false)),
+        ]),
+    );
+    let limpieza = consumir_params(&p).opciones.limpieza.expect("cadena");
+    assert!(limpieza.deesser.is_none() && limpieza.declick.is_some());
+
+    // limpieza=false: muestras idénticas a la base.
+    let p = proyecto_con_hum(
+        &dir,
+        params(&[("audio|proyecto|limpieza", booleano(false))]),
+    );
+    assert!(consumir_params(&p).opciones.limpieza.is_none());
+    let out = dir.join("off.y4m");
+    render_con_params(&p, &out, false).unwrap();
+    assert_eq!(
+        datos_wav(&out.with_extension("wav")),
+        datos_wav(&out_base.with_extension("wav"))
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn limpieza_reduccion_exige_perfil_y_con_perfil_aplica() {
+    let dir = tmpdir("limpieza-perfil");
+    // Sin perfil: abstención nombrada, sin cadena inventada.
+    let p = proyecto(
+        &dir,
+        params(&[("audio|proyecto|reduccion_ruido_db", num(12.0))]),
+    );
+    let consumo = consumir_params(&p);
+    assert!(consumo.opciones.limpieza.is_none());
+    assert!(
+        consumo
+            .recibo
+            .abstenciones
+            .join("\n")
+            .contains("exige perfil_ruido"),
+        "{:?}",
+        consumo.recibo.abstenciones
+    );
+
+    // Con perfil WAV de solo ruido (0,5 s): etapa real aplicada.
+    let perfil = dir.join("ruido.wav");
+    let ruido: Vec<i16> = (0..24_000)
+        .map(|i| {
+            let v = ((i * 2654435761usize) >> 16) % 2000;
+            v as i16 - 1000
+        })
+        .collect();
+    let mut buf = Cursor::new(Vec::new());
+    native::write_wav(
+        &mut buf,
+        &Pcm {
+            channels: 2,
+            data: ruido.iter().flat_map(|&v| [v, v]).collect(),
+        },
+        24_000,
+    )
+    .unwrap();
+    std::fs::write(&perfil, buf.into_inner()).unwrap();
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("audio|proyecto|reduccion_ruido_db", num(12.0)),
+            ("audio|proyecto|perfil_ruido", txt(perfil.to_str().unwrap())),
+        ]),
+    );
+    let consumo = consumir_params(&p);
+    assert!(
+        consumo.recibo.abstenciones.is_empty(),
+        "{:?}",
+        consumo.recibo.abstenciones
+    );
+    let limpieza = consumo.opciones.limpieza.as_ref().expect("cadena");
+    assert_eq!(limpieza.reduccion_ruido_db, Some(12.0));
+    assert_eq!(limpieza.perfil_ruido.as_ref().map(Vec::len), Some(24_000));
+    let out = dir.join("espectral.y4m");
+    let (informe, _) = render_con_params(&p, &out, false).unwrap();
+    assert!(
+        informe
+            .limpieza
+            .expect("etapas")
+            .iter()
+            .any(|e| e.starts_with("reduccion_espectral")),
+        "etapa espectral aplicada"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn cuadro(path: &Path, t: usize) -> Vec<u8> {
+    let mut y4m = Y4m::open(path).unwrap();
+    let mut frame = Vec::new();
+    y4m.read_ordinal(t, &mut frame).unwrap();
+    frame
+}
+
+#[test]
+fn motion_layer_campos_json_y_texto_cambian_pixeles() {
+    let dir = tmpdir("layer");
+    let base = proyecto(&dir, BTreeMap::new());
+    let out_base = dir.join("base.y4m");
+    render_con_params(&base, &out_base, false).unwrap();
+    let base_f = cuadro(&out_base, 0);
+
+    // Campos tipados: sólido rojo centrado 0.5x0.5 (alto de lienzo).
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("motion|proyecto|layer:placa:tipo", txt("solido")),
+            (
+                "motion|proyecto|layer:placa:color",
+                ParamValue::Nums { v: vec![1.0, 0.0, 0.0] },
+            ),
+            ("motion|proyecto|layer:placa:ancho", num(0.5)),
+            ("motion|proyecto|layer:placa:alto", num(0.5)),
+            ("motion|proyecto|layer:placa:opacidad", num(1.0)),
+        ]),
+    );
+    let consumo = consumir_params(&p);
+    assert_eq!(consumo.opciones.capas_motion.len(), 1, "{:?}", consumo.recibo);
+    assert!(consumo.recibo.abstenciones.is_empty(), "{:?}", consumo.recibo);
+    let out = dir.join("placa.y4m");
+    let (informe, _) = render_con_params(&p, &out, false).unwrap();
+    assert_eq!(informe.capas_motion, 1);
+    let f = cuadro(&out, 0);
+    // Centro: rojo lineal (1,0,0) -> Y≈63; esquina intacta.
+    let centro = f[36 * 128 + 64];
+    assert!((i32::from(centro) - 63).abs() <= 3, "centro rojo Y={centro}");
+    assert_eq!(f[0], base_f[0], "fuera de la capa, píxel intacto");
+
+    // Texto JSON: título blanco con la fuente vectorial propia.
+    let p = proyecto(
+        &dir,
+        params(&[(
+            "motion|proyecto|layer:titulo",
+            txt(r##"{"tipo":"texto","texto":"HOLA","color":"#ffffff","alto":0.25,"y":0.25}"##),
+        )]),
+    );
+    let consumo = consumir_params(&p);
+    assert_eq!(consumo.opciones.capas_motion.len(), 1, "{:?}", consumo.recibo);
+    assert!(consumo.recibo.abstenciones.is_empty(), "{:?}", consumo.recibo);
+    let out = dir.join("titulo.y4m");
+    render_con_params(&p, &out, false).unwrap();
+    let f = cuadro(&out, 0);
+    let claros = f[..128 * 72].iter().filter(|v| **v > 180).count();
+    assert!(claros > 20, "trazos del título visibles: {claros} píxeles claros");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn vfx_node_y_fx_otros_cambian_pixeles() {
+    let dir = tmpdir("vfx-otros");
+    let base = proyecto(&dir, BTreeMap::new());
+    let out_base = dir.join("base.y4m");
+    render_con_params(&base, &out_base, false).unwrap();
+    let base_f = cuadro(&out_base, 0);
+
+    // Nodo máscara cantidad 0.5: mitad derecha a negro declarado.
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("vfx|proyecto|node:m1:tipo", txt("mascara")),
+            ("vfx|proyecto|node:m1:cantidad", num(0.5)),
+        ]),
+    );
+    let consumo = consumir_params(&p);
+    assert_eq!(consumo.opciones.efectos.len(), 1, "{:?}", consumo.recibo);
+    assert!(consumo.recibo.abstenciones.is_empty(), "{:?}", consumo.recibo);
+    let out = dir.join("mascara.y4m");
+    render_con_params(&p, &out, false).unwrap();
+    let f = cuadro(&out, 0);
+    assert!(f[36 * 128 + 110] <= 17, "derecha enmascarada a negro");
+    assert!((i32::from(f[36 * 128 + 10]) - i32::from(base_f[36 * 128 + 10])).abs() <= 2);
+
+    // fx viñeta de la pila clip_fx: esquinas más oscuras.
+    let p = proyecto(
+        &dir,
+        params(&[("vfx|clip:101|fx:vineta", num(0.9))]),
+    );
+    let consumo = consumir_params(&p);
+    assert_eq!(consumo.opciones.fx_clip.len(), 1, "{:?}", consumo.recibo);
+    assert!(consumo.recibo.abstenciones.is_empty(), "{:?}", consumo.recibo);
+    let out = dir.join("vineta.y4m");
+    let (informe, _) = render_con_params(&p, &out, false).unwrap();
+    assert_eq!(informe.efectos_vfx, 1);
+    let f = cuadro(&out, 0);
+    assert!(
+        i32::from(f[0]) < i32::from(base_f[0]) - 5,
+        "esquina con viñeta {} vs base {}",
+        f[0],
+        base_f[0]
+    );
+
+    // Bypass generalizado: viñeta en bypass no compone.
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("vfx|clip:101|fx:vineta", num(0.9)),
+            ("vfx|clip:101|fx:vineta:bypass", ParamValue::Bool { v: true }),
+        ]),
+    );
+    let consumo = consumir_params(&p);
+    assert!(consumo.opciones.fx_clip.is_empty(), "{:?}", consumo.recibo);
+    assert!(consumo.recibo.abstenciones.is_empty(), "{:?}", consumo.recibo);
+
+    // Nodo keying con color de pantalla = gris del clip: a negro.
+    let p = proyecto(
+        &dir,
+        params(&[(
+            "vfx|proyecto|node:k1",
+            txt(r##"{"tipo":"keying","cantidad":0.5,"color":"#606060"}"##),
+        )]),
+    );
+    let consumo = consumir_params(&p);
+    assert_eq!(consumo.opciones.efectos.len(), 1, "{:?}", consumo.recibo);
+    let out = dir.join("keying.y4m");
+    render_con_params(&p, &out, false).unwrap();
+    assert!(
+        luma_media(&out) < luma_media(&out_base) - 20.0,
+        "keying del gris debe llevar a negro"
+    );
+
+    // fx grano bool: cantidad por defecto declarada, ya no abstiene.
+    let p = proyecto(
+        &dir,
+        params(&[("vfx|clip:101|fx:grano", ParamValue::Bool { v: true })]),
+    );
+    let consumo = consumir_params(&p);
+    assert_eq!(consumo.opciones.grano.len(), 1, "{:?}", consumo.recibo);
+    assert!(consumo.recibo.abstenciones.is_empty(), "{:?}", consumo.recibo);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn objeto_3d_campos_y_json_cambian_pixeles() {
+    let dir = tmpdir("obj3d");
+    let base = proyecto(&dir, BTreeMap::new());
+    let out_base = dir.join("base.y4m");
+    render_con_params(&base, &out_base, false).unwrap();
+    let base_f = cuadro(&out_base, 0);
+
+    // Campos tipados: esfera metálica roja centrada.
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("3d|proyecto|obj:bola:primitiva", txt("esfera")),
+            ("3d|proyecto|obj:bola:material", txt("metal")),
+            ("3d|proyecto|obj:bola:color", txt("rojo")),
+            (
+                "3d|proyecto|obj:bola:pos",
+                ParamValue::Nums { v: vec![0.0, 0.0, 0.0] },
+            ),
+            ("3d|proyecto|obj:bola:escala", num(1.4)),
+        ]),
+    );
+    let consumo = consumir_params(&p);
+    assert_eq!(consumo.opciones.escenas3d.len(), 1, "{:?}", consumo.recibo);
+    assert_eq!(consumo.opciones.escenas3d[0].objetos.len(), 1);
+    assert!(consumo.recibo.abstenciones.is_empty(), "{:?}", consumo.recibo);
+    let out = dir.join("bola.y4m");
+    let (informe, _) = render_con_params(&p, &out, false).unwrap();
+    assert_eq!(informe.escenas3d, 1);
+    let f = cuadro(&out, 0);
+    let centro = 36 * 128 + 64;
+    assert_ne!(f[centro], base_f[centro], "la esfera cambia el centro");
+    assert_eq!(f[0], base_f[0], "esquina fuera de la esfera intacta");
+
+    // JSON: cubo con material objeto.
+    let p = proyecto(
+        &dir,
+        params(&[(
+            "3d|proyecto|obj:caja",
+            txt(r##"{"primitiva":"cubo","material":{"base":[0,0,1],"roughness":0.3},"pos":[0,0,0],"escala":1.2}"##),
+        )]),
+    );
+    let consumo = consumir_params(&p);
+    assert_eq!(consumo.opciones.escenas3d.len(), 1, "{:?}", consumo.recibo);
+    assert!(consumo.recibo.abstenciones.is_empty(), "{:?}", consumo.recibo);
+    let out = dir.join("caja.y4m");
+    render_con_params(&p, &out, false).unwrap();
+    let f = cuadro(&out, 0);
+    assert_ne!(f[centro], base_f[centro], "el cubo cambia el centro");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn no_resoluble_abstiene_nombrado_sin_fingir() {
+    let dir = tmpdir("abstiene");
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("3d|proyecto|obj:cosa", txt("mesh")),
+            ("vfx|proyecto|node:n1:tipo", txt("inventado")),
+            ("motion|proyecto|layer:pre:tipo", txt("precomp")),
+            ("vfx|clip:101|fx:datamosh", num(0.5)),
+        ]),
+    );
+    let consumo = consumir_params(&p);
+    assert!(consumo.opciones.escenas3d.is_empty());
+    assert!(consumo.opciones.efectos.is_empty());
+    assert!(consumo.opciones.fx_clip.is_empty());
+    assert!(consumo.opciones.capas_motion.is_empty());
+    let abstenciones = consumo.recibo.abstenciones.join("\n");
+    for esperado in ["mesh sin geometría", "desconocido: inventado", "precomp sin contenido", "datamosh exige"] {
+        assert!(abstenciones.contains(esperado), "falta {esperado}: {abstenciones}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn keyframes_transform_capa_mueven_pixeles() {
+    let dir = tmpdir("kf");
+    let p = proyecto(&dir, params(&[
+        ("motion|proyecto|layer:placa:tipo", txt("solido")),
+        ("motion|proyecto|layer:placa:color", ParamValue::Nums { v: vec![1.0, 0.0, 0.0] }),
+        ("motion|proyecto|layer:placa:ancho", num(0.3)),
+        ("motion|proyecto|layer:placa:alto", num(0.3)),
+        ("motion|layer:placa|kf:x@0", num(-0.6)),
+        ("motion|proyecto|layer:placa:kf:x@59", num(0.6)),
+    ]));
+    let consumo = consumir_params(&p);
+    assert!(consumo.recibo.abstenciones.is_empty(), "{:?}", consumo.recibo);
+    let out = dir.join("kf.y4m");
+    render_con_params(&p, &out, false).unwrap();
+    let f0 = cuadro(&out, 0);
+    let f59 = cuadro(&out, 59);
+    // Placa roja: izquierda en cuadro 0, derecha en 59 (centro fila 36).
+    assert!((i32::from(f0[36 * 128 + 20]) - 63).abs() <= 3, "izq f0 {}", f0[36*128+20]);
+    assert_eq!(f0[36 * 128 + 108], 100, "der f0 intacto");
+    assert!((i32::from(f59[36 * 128 + 108]) - 63).abs() <= 3, "der f59 {}", f59[36*128+108]);
+    assert_eq!(f59[36 * 128 + 20], 100, "izq f59 intacto");
     std::fs::remove_dir_all(dir).unwrap();
 }

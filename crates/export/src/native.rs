@@ -20,14 +20,14 @@ use crate::loudness::{InformeLoudness, ObjetivoLoudness, normalizar_loudness};
 use douno_color::{PreviewGrade, advanced::Lut3d};
 use douno_core::*;
 use douno_linear_render::{
-    color_pro::scopes_qc, compositor, dissolve, keying::Keyer, layer_fx::Stabilizer,
+    clip_fx, color_pro::scopes_qc, compositor, dissolve, keying::Keyer, layer_fx::Stabilizer,
     mask_fx::FeatherMask, residencia::Grafo, retime::Ramp, scene3d::Escena,
     tracked_mask::TrackedMask,
 };
 use douno_media_io::native::{self, Pcm, PerfilY4m, Y4m};
 use douno_motion_graphics as motion;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
@@ -348,8 +348,15 @@ impl Mezclador {
             self.ganancia_duck = objetivo + (self.ganancia_duck - objetivo) * c;
             let (ml, mr) = musica.estereo_en(i)?;
             let g = GANANCIA_MUSICA * self.ganancia_duck * self.mezcla.ganancia_musica();
-            let (pl, pr) = balance_pan(self.mezcla.musica.pan);
+            let (pl, pr) = balance_pan(self.mezcla.pan_musica());
             let (mut l, mut r) = (vl + ml * g * pl, vr + mr * g * pr);
+            // Buses genéricos declarados de mezcla completa
+            // (bus:<n> con alcance mezcla): su gain/pan/mute se
+            // compone sobre la suma voces+música, antes del master.
+            let (gc, pc) = self.mezcla.ajuste_mezcla_completa();
+            let (cl, cr) = balance_pan(pc);
+            l *= gc * cl;
+            r *= gc * cr;
             // Master de params (gain/pan/mute) antes del limitador:
             // el techo sigue garantizado tras el ajuste.
             let gm = self.mezcla.ganancia_master();
@@ -435,9 +442,7 @@ fn aplicar_mezcla_musica_pcm(pcm: Pcm, mezcla: &MezclaConsumo) -> Pcm {
     if mezcla.es_defecto() {
         return pcm;
     }
-    let g = mezcla.ganancia_musica() * mezcla.ganancia_master();
-    let (pl, pr) = balance_pan(mezcla.musica.pan);
-    let (ql, qr) = balance_pan(mezcla.master.pan);
+    let (g, (pl, pr)) = mezcla.factores_musica_sola();
     let canales = pcm.channels.max(1) as usize;
     let mut data = Vec::with_capacity(pcm.frames() * 2);
     for i in 0..pcm.frames() {
@@ -447,7 +452,7 @@ fn aplicar_mezcla_musica_pcm(pcm: Pcm, mezcla: &MezclaConsumo) -> Pcm {
         } else {
             l
         };
-        for v in [l * g * pl * ql, r * g * pr * qr] {
+        for v in [l * g * pl, r * g * pr] {
             data.push((v.clamp(-0.95, 0.95) * 32767.0).round() as i16);
         }
     }
@@ -518,12 +523,11 @@ fn escribir_musica_wav_con(
     }
     if !mezcla.es_defecto() {
         // Con ajuste de params la salida es estéreo con
-        // música x master (gain/pan/mute/solo) y limitador de
-        // techo 0,95, misma ley que el mezclador con voces.
+        // música x bus enrutado x mezcla completa x master
+        // (gain/pan/mute/solo) y limitador de techo 0,95, misma
+        // ley que el mezclador con voces.
         w.write_all(&cabecera_wav(2, total)?)?;
-        let g = mezcla.ganancia_musica() * mezcla.ganancia_master();
-        let (pl, pr) = balance_pan(mezcla.musica.pan);
-        let (ql, qr) = balance_pan(mezcla.master.pan);
+        let (g, (pl, pr)) = mezcla.factores_musica_sola();
         let mut pcm: Vec<i16> = Vec::new();
         let mut bytes: Vec<u8> = Vec::new();
         let mut posicion = 0usize;
@@ -532,7 +536,7 @@ fn escribir_musica_wav_con(
             pcm.clear();
             for i in posicion..posicion + n {
                 let (l, r) = musica.estereo_en(i)?;
-                for v in [l * g * pl * ql, r * g * pr * qr] {
+                for v in [l * g * pl, r * g * pr] {
                     pcm.push((v.clamp(-0.95, 0.95) * 32767.0).round() as i16);
                 }
             }
@@ -820,6 +824,45 @@ pub struct LimpiezaNativa {
     pub deesser: Option<douno_audio_analysis::cleanup::Deesser>,
     pub dsp: douno_audio_analysis::audio_dsp::Settings,
 }
+impl LimpiezaNativa {
+    /// Perfil por defecto medido (el `limpieza=true` de params):
+    /// las mismas etapas del preset de diálogo del editor
+    /// (`Cleanup::dialogue`) resueltas midiendo el material —
+    /// de-click con umbrales del histograma del programa, de-hum
+    /// auto (detecta 50/60 Hz y se abstiene sin notch si no hay
+    /// hum claro, declarado en las etapas), de-esser y DSP de
+    /// diálogo (gate/EQ/compresor/limitador) — sin reducción
+    /// espectral: esa exige un perfil de solo ruido real y no se
+    /// inventa (params `reduccion_ruido_db` + `perfil_ruido`).
+    /// Tampoco normaliza loudness: eso es el param `lufs`.
+    pub fn perfil_defecto() -> Self {
+        let mut dsp = douno_audio_analysis::audio_dsp::Settings::dialogue_preset();
+        dsp.dialogue.quiet_db = 10.0;
+        Self {
+            declick: Some(douno_audio_analysis::cleanup::Declick::default()),
+            dehum: Some(douno_audio_analysis::cleanup::Dehum {
+                auto: true,
+                ..Default::default()
+            }),
+            reduccion_ruido_db: None,
+            perfil_ruido: None,
+            deesser: Some(douno_audio_analysis::cleanup::Deesser::default()),
+            dsp,
+        }
+    }
+    /// Perfil suave (`limpieza="suave"`): solo las etapas que se
+    /// resuelven midiendo y no colorean — de-click + de-hum auto.
+    pub fn perfil_suave() -> Self {
+        Self {
+            declick: Some(douno_audio_analysis::cleanup::Declick::default()),
+            dehum: Some(douno_audio_analysis::cleanup::Dehum {
+                auto: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+}
 
 /// Opciones de la entrega nativa más allá del proyecto: color,
 /// subtítulos, fundido cruzado y títulos quemados. Sin opciones,
@@ -861,8 +904,21 @@ pub(crate) fn balance_pan(pan: f64) -> (f64, f64) {
 
 /// Mezcla completa consumida por el render nativo. `voces` es el
 /// bus de clips (bus:voz), `musica` el bus de música (bus:musica)
-/// y `master` el proyecto. Solo: si alguna fuente tiene solo, las
-/// demás callan; mute gana a solo en la misma fuente.
+/// y `master` el proyecto. Buses genéricos `bus:<nombre>`: su
+/// ajuste (gain/pan/mute/solo) se compone sobre cada fuente
+/// enrutada a ese nombre — clip (`ruta_clip`, manda sobre la de
+/// su pista), pista (`ruta_track`) o la música (`ruta_musica`) —
+/// y sobre la suma completa si el bus se declara de mezcla
+/// completa (`buses_mezcla_completa`, alcance declarado; su solo
+/// no silencia nada porque contiene toda la mezcla). Un bus sin
+/// fuentes enrutadas ni alcance completo no toca ninguna muestra
+/// (declarado en el recibo del consumidor, nunca aplicado a todo
+/// en silencio). Enrutar una voz a `musica` compone el ajuste de
+/// música sobre ella y la música a `voz` el de voces; enrutar a
+/// `master`/`voz` (voz) o `master`/`musica` (música) es la ruta
+/// que ya lleva la cadena, sin doble conteo. Solo: si alguna
+/// fuente o bus enrutado tiene solo, las demás callan; mute gana
+/// a solo en la misma fuente.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MezclaConsumo {
     pub master: AjusteMezcla,
@@ -870,42 +926,147 @@ pub struct MezclaConsumo {
     pub voces: AjusteMezcla,
     pub por_clip: BTreeMap<u64, AjusteMezcla>,
     pub por_track: BTreeMap<u64, AjusteMezcla>,
+    /// Ajustes de buses genéricos por nombre normalizado
+    /// (minúsculas), sin los canónicos voz/musica/master.
+    pub buses: BTreeMap<String, AjusteMezcla>,
+    /// Bus asignado por clip (param `bus=<nombre>` del clip).
+    pub ruta_clip: BTreeMap<u64, String>,
+    /// Bus asignado por pista (param `bus=<nombre>` de la pista).
+    pub ruta_track: BTreeMap<u64, String>,
+    /// Bus asignado a la música (param `bus=<nombre>` de música).
+    pub ruta_musica: Option<String>,
+    /// Buses genéricos declarados de mezcla completa.
+    pub buses_mezcla_completa: BTreeSet<String>,
 }
 impl MezclaConsumo {
+    /// ¿El bus genérico llega a alguna muestra? Solo si tiene
+    /// fuentes enrutadas o alcance de mezcla completa.
+    fn bus_activo(&self, nombre: &str) -> bool {
+        self.buses_mezcla_completa.contains(nombre)
+            || self.ruta_musica.as_deref() == Some(nombre)
+            || self.ruta_clip.values().any(|r| r == nombre)
+            || self.ruta_track.values().any(|r| r == nombre)
+    }
     pub fn es_defecto(&self) -> bool {
-        self.master.es_defecto()
+        // Solo en master no silencia nada (contiene la mezcla):
+        // no cuenta como ajuste que cambie muestras.
+        let master = AjusteMezcla {
+            solo: false,
+            ..self.master
+        };
+        master.es_defecto()
             && self.musica.es_defecto()
             && self.voces.es_defecto()
             && self.por_clip.values().all(|a| a.es_defecto())
             && self.por_track.values().all(|a| a.es_defecto())
+            && self.buses.iter().all(|(nombre, a)| {
+                // Bus inactivo o solo-solo de mezcla completa:
+                // ninguna muestra cambia, salida histórica intacta.
+                !self.bus_activo(nombre)
+                    || (self.buses_mezcla_completa.contains(nombre)
+                        && AjusteMezcla { solo: false, ..*a }.es_defecto())
+                    || a.es_defecto()
+            })
     }
     fn hay_solo(&self) -> bool {
         self.musica.solo
             || self.voces.solo
             || self.por_clip.values().any(|a| a.solo)
             || self.por_track.values().any(|a| a.solo)
+            || self.buses.iter().any(|(nombre, a)| {
+                a.solo && !self.buses_mezcla_completa.contains(nombre) && self.bus_activo(nombre)
+            })
+    }
+    /// Ajuste extra que aporta enrutar una voz al bus `nombre`:
+    /// `voz`/`master` ya van en su cadena (sin doble conteo),
+    /// `musica` compone el bus de música, otro nombre el genérico.
+    fn bus_extra_voz(&self, nombre: Option<&str>) -> AjusteMezcla {
+        match nombre {
+            None | Some("voz" | "voice" | "dialogo" | "master") => AjusteMezcla::default(),
+            Some("musica" | "música" | "music") => self.musica,
+            Some(n) => self.bus_generico(n),
+        }
+    }
+    /// Ajuste extra que aporta enrutar la música al bus `nombre`.
+    fn bus_extra_musica(&self) -> AjusteMezcla {
+        match self.ruta_musica.as_deref() {
+            None | Some("musica" | "música" | "music" | "master") => AjusteMezcla::default(),
+            Some("voz" | "voice" | "dialogo") => self.voces,
+            Some(n) => self.bus_generico(n),
+        }
+    }
+    /// Ajuste genérico con el solo enmascarado si el bus es de
+    /// mezcla completa: su solo no silencia ni rescata fuentes.
+    fn bus_generico(&self, nombre: &str) -> AjusteMezcla {
+        let a = self.buses.get(nombre).copied().unwrap_or_default();
+        if self.buses_mezcla_completa.contains(nombre) {
+            AjusteMezcla { solo: false, ..a }
+        } else {
+            a
+        }
     }
     pub(crate) fn ganancia_musica(&self) -> f64 {
-        if self.hay_solo() && !self.musica.solo {
+        let bus = self.bus_extra_musica();
+        let solo_propio = self.musica.solo || bus.solo;
+        if (self.hay_solo() && !solo_propio) || self.musica.mute || bus.mute {
             0.0
         } else {
-            self.musica.ganancia()
+            10f64.powf((self.musica.gain_db + bus.gain_db) / 20.0)
         }
+    }
+    pub(crate) fn pan_musica(&self) -> f64 {
+        (self.musica.pan + self.bus_extra_musica().pan).clamp(-1.0, 1.0)
     }
     pub(crate) fn ganancia_master(&self) -> f64 {
         self.master.ganancia()
     }
+    /// (ganancia lineal, pan) compuestos de los buses declarados
+    /// de mezcla completa, sobre la suma voces+música. Su solo
+    /// no entra: contienen toda la mezcla.
+    pub(crate) fn ajuste_mezcla_completa(&self) -> (f64, f64) {
+        let mut gain_db = 0.0;
+        let mut pan = 0.0;
+        for nombre in &self.buses_mezcla_completa {
+            let a = self.buses.get(nombre).copied().unwrap_or_default();
+            if a.mute {
+                return (0.0, 0.0);
+            }
+            gain_db += a.gain_db;
+            pan += a.pan;
+        }
+        (10f64.powf(gain_db / 20.0), pan.clamp(-1.0, 1.0))
+    }
+    /// Factores de la ruta música-sola (sin voces): la misma ley
+    /// del mezclador — música x bus enrutado x mezcla completa x
+    /// master, paneos como producto de balances.
+    pub(crate) fn factores_musica_sola(&self) -> (f64, (f64, f64)) {
+        let (gc, pc) = self.ajuste_mezcla_completa();
+        let g = self.ganancia_musica() * gc * self.ganancia_master();
+        let (pl, pr) = balance_pan(self.pan_musica());
+        let (cl, cr) = balance_pan(pc);
+        let (ql, qr) = balance_pan(self.master.pan);
+        (g, (pl * cl * ql, pr * cr * qr))
+    }
     /// (ganancia lineal, pan) de la voz de un clip: compone
-    /// bus voces x track x clip; pan suma acotado a -1..1.
+    /// bus voces x bus enrutado (clip manda sobre pista) x track
+    /// x clip; pan suma acotado a -1..1.
     pub(crate) fn ajuste_voz(&self, clip: u64, track: u64) -> (f64, f64) {
         let c = self.por_clip.get(&clip).copied().unwrap_or_default();
         let t = self.por_track.get(&track).copied().unwrap_or_default();
-        let solo_propio = self.voces.solo || c.solo || t.solo;
-        if (self.hay_solo() && !solo_propio) || self.voces.mute || c.mute || t.mute {
+        let ruta = self
+            .ruta_clip
+            .get(&clip)
+            .or_else(|| self.ruta_track.get(&track));
+        let bus = self.bus_extra_voz(ruta.map(String::as_str));
+        let solo_propio = self.voces.solo || c.solo || t.solo || bus.solo;
+        if (self.hay_solo() && !solo_propio) || self.voces.mute || c.mute || t.mute || bus.mute {
             return (0.0, 0.0);
         }
-        let g = 10f64.powf((self.voces.gain_db + t.gain_db + c.gain_db) / 20.0);
-        (g, (self.voces.pan + t.pan + c.pan).clamp(-1.0, 1.0))
+        let g = 10f64.powf((self.voces.gain_db + bus.gain_db + t.gain_db + c.gain_db) / 20.0);
+        (
+            g,
+            (self.voces.pan + bus.pan + t.pan + c.pan).clamp(-1.0, 1.0),
+        )
     }
 }
 
@@ -957,6 +1118,20 @@ pub struct GranoConsumo {
     pub semilla: u64,
     pub inicio: u64,
     pub fin: u64,
+}
+
+/// Efecto de pila de clip consumido de params (`fx:<nombre>` /
+/// `node:<id>` con tipo de la pila): el mismo `clip_fx::Fx` del
+/// editor (desenfoque, viñeta, nitidez, glitch…) aplicado con el
+/// mismo `Scratch` del puente, en luz lineal premultiplicada,
+/// sobre su rango `[inicio, fin)`. Datamosh no entra aquí: exige
+/// el historial temporal de la fuente (`mosh::History` del
+/// puente) y se abstiene nombrado en el consumidor, no se simula.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FxClipConsumo {
+    pub inicio: u64,
+    pub fin: u64,
+    pub fx: clip_fx::Fx,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1027,6 +1202,11 @@ pub struct OpcionesNativas {
     /// en su ventana de cuadros, tras grade/LUT y antes de motion.
     /// Varios tramos solapados componen multiplicando ganancias.
     pub balances_tramo: Vec<BalanceTramo>,
+    /// Matrices 3×3 por tramo (balance temperatura/tint Bradford
+    /// por clip consumido de params): se componen en orden en luz
+    /// lineal tras los balances diagonales y antes de capas/grafos.
+    /// Vacío = camino histórico byte a byte.
+    pub matrices_tramo: Vec<MatrizTramo>,
     /// Capas de color de la pila del editor (matriz no diagonal,
     /// exposición/saturación/máscara/qualifier, tramo parcial):
     /// se aplican en luz lineal con la misma pila del compositor
@@ -1053,6 +1233,9 @@ pub struct OpcionesNativas {
     pub opacidad: OpacidadConsumo,
     /// Grano VFX consumido de params (fx:grano por clip/proyecto).
     pub grano: Vec<GranoConsumo>,
+    /// Pila de efectos de clip consumida de params (fx:/node:
+    /// desenfoque, viñeta, nitidez…), en orden de pila.
+    pub fx_clip: Vec<FxClipConsumo>,
 }
 
 /// Balance diagonal de color de un tramo de la secuencia.
@@ -1061,6 +1244,15 @@ pub struct BalanceTramo {
     pub inicio: u64,
     pub fin: u64,
     pub ganancias: [f32; 3],
+}
+
+/// Matriz de color 3×3 de un tramo (temperatura/tint Bradford por
+/// clip): no diagonal, por eso no cabe en `BalanceTramo`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MatrizTramo {
+    pub inicio: u64,
+    pub fin: u64,
+    pub matriz: [[f32; 3]; 3],
 }
 
 /// Lo que la entrega nativa publicó, para el informe del llamador.
@@ -1287,6 +1479,32 @@ fn aplicar_balances_tramo(
             .round()
             .clamp(0.0, 255.0) as u8;
     }
+}
+
+/// Matrices por tramo sobre un cuadro YUV420 en luz lineal, en
+/// orden de pila; sin tramo activo no se toca un byte.
+fn aplicar_matrices_tramo(
+    frame: &mut [u8],
+    w: usize,
+    h: usize,
+    t: u64,
+    tramos: &[MatrizTramo],
+    croma: &mut Vec<f32>,
+) {
+    let activas: Vec<&MatrizTramo> = tramos
+        .iter()
+        .filter(|m| m.inicio <= t && t < m.fin)
+        .collect();
+    if activas.is_empty() {
+        return;
+    }
+    let mut pixels = yuv_a_lineal(frame, w, h);
+    for px in pixels.iter_mut() {
+        for m in &activas {
+            *px = douno_color::aplicar_matriz(&m.matriz, *px);
+        }
+    }
+    lineal_a_yuv(&pixels, frame, w, h, croma);
 }
 
 /// Pila de capas de color del editor sobre un cuadro YUV420, en
@@ -2581,6 +2799,23 @@ fn validar_vfx_motion(opciones: &OpcionesNativas, cuadros: u64) -> Result<Option
             }
         }
     }
+    for (i, fx) in opciones.fx_clip.iter().enumerate() {
+        if fx.inicio >= fx.fin || fx.fin > cuadros {
+            return Err(format!(
+                "abstención de motor: efecto de pila {i} con rango [{}, {}) fuera de la línea \
+                 de tiempo ({cuadros} cuadros); no se recorta en silencio",
+                fx.inicio, fx.fin
+            )
+            .into());
+        }
+        if !fx.fx.valid() || fx.fx.kind == clip_fx::Kind::Mosh {
+            return Err(format!(
+                "abstención de motor: efecto de pila {i} fuera de cotas o datamosh sin \
+                 historial temporal de fuente; no se finge"
+            )
+            .into());
+        }
+    }
     if opciones.capas_motion.is_empty() {
         return Ok(None);
     }
@@ -2658,6 +2893,43 @@ fn aplicar_efectos(
         }
     }
     lineal_a_yuv(&pixels, frame, w, h, croma);
+    Ok(())
+}
+
+/// Aplica la pila de efectos de clip activa en `t` con el mismo
+/// `clip_fx::Scratch` del puente del editor, en luz lineal
+/// premultiplicada (alfa 1: el cuadro nativo es opaco). Sin
+/// efecto activo el cuadro no se toca, byte a byte.
+#[allow(clippy::too_many_arguments)]
+fn aplicar_fx_clip(
+    frame: &mut [u8],
+    w: usize,
+    h: usize,
+    t: u64,
+    segundos: f32,
+    fx_clip: &[FxClipConsumo],
+    scratch: &mut clip_fx::Scratch,
+    croma: &mut Vec<f32>,
+) -> Result<()> {
+    let activos: Vec<clip_fx::Fx> = fx_clip
+        .iter()
+        .filter(|f| f.inicio <= t && t < f.fin && f.fx.active())
+        .map(|f| f.fx)
+        .collect();
+    if activos.is_empty() {
+        return Ok(());
+    }
+    let mut pixeles: Vec<compositor::Pixel> = yuv_a_lineal(frame, w, h)
+        .into_iter()
+        .map(|rgb| compositor::Pixel { rgb, a: 1.0 })
+        .collect();
+    // La pila del editor admite 16 por pasada; una pila de params
+    // más larga se aplica en pasadas sucesivas en el mismo orden.
+    for pasada in activos.chunks(16) {
+        scratch.apply(pasada, &mut pixeles, w, h, t, segundos, &|| false)?;
+    }
+    let lineal: Vec<[f32; 3]> = pixeles.iter().map(|p| p.rgb).collect();
+    lineal_a_yuv(&lineal, frame, w, h, croma);
     Ok(())
 }
 
@@ -3339,8 +3611,12 @@ pub fn render_con(
     draft: bool,
     opciones: &OpcionesNativas,
 ) -> Result<InformeNativo> {
-    douno_timeline::validate(p)?;
-    let segments = douno_timeline::video_schedule(p)?;
+    // Compositor nativo racional: perfil válido completo
+    // (24/25/30/50/60 y NTSC 23.976/29.97/59.94), no solo el
+    // subconjunto compatible legacy 24/30/60. El tope de duración
+    // de esta entrega lo sigue poniendo `samples` abajo (1800 s).
+    douno_timeline::validate_native(p)?;
+    let segments = douno_timeline::video_schedule_native(p)?;
     let last = segments.last().ok_or("empty timeline")?;
     let end = last.start + last.frames;
     let mut readers = BTreeMap::new();
@@ -3624,6 +3900,9 @@ pub fn render_con(
     // Vecino de Slit/Echo y flujo de Flow, como el puente del editor.
     let mut buf_vecino = vec![0; w * h * 3 / 2];
     let mut flujo_transicion = douno_linear_render::MotionGrid::default();
+    // Scratch de la pila de efectos de clip (fx:/node: de params),
+    // reutilizado entre cuadros como en el puente del editor.
+    let mut scratch_fx = clip_fx::Scratch::default();
     // Audio admitido por la cola transversal: en paralelo al
     // vídeo si el plan lo admitió (mismos bytes, archivos
     // independientes); si no, secuencial tras el bucle.
@@ -3991,6 +4270,20 @@ pub fn render_con(
             if !opciones.efectos.is_empty() {
                 aplicar_efectos(&mut dst, w, h, t, &opciones.efectos, &mut croma)?;
             }
+            if !opciones.fx_clip.is_empty() {
+                let segundos =
+                    t as f32 * p.profile.fps.den as f32 / p.profile.fps.num.max(1) as f32;
+                aplicar_fx_clip(
+                    &mut dst,
+                    w,
+                    h,
+                    t,
+                    segundos,
+                    &opciones.fx_clip,
+                    &mut scratch_fx,
+                    &mut croma,
+                )?;
+            }
             if let Some((lut, _)) = &lut {
                 aplicar_lut(&mut dst, w, h, lut, &mut croma);
             }
@@ -4000,6 +4293,15 @@ pub fn render_con(
                     descripcion_color = Some(format!(
                         "color por tramo: {} balance(s) diagonal(es) journalado(s)",
                         opciones.balances_tramo.len()
+                    ));
+                }
+            }
+            if !opciones.matrices_tramo.is_empty() {
+                aplicar_matrices_tramo(&mut dst, w, h, t, &opciones.matrices_tramo, &mut croma);
+                if descripcion_color.is_none() {
+                    descripcion_color = Some(format!(
+                        "temperatura/tint Bradford por tramo: {} matriz(ces) 3x3 journalada(s)",
+                        opciones.matrices_tramo.len()
                     ));
                 }
             }
@@ -4122,7 +4424,7 @@ pub fn render_con(
         titulos_quemados: titulos.len(),
         loudness: informe_loudness,
         capas_motion: opciones.capas_motion.len(),
-        efectos_vfx: opciones.efectos.len(),
+        efectos_vfx: opciones.efectos.len() + opciones.fx_clip.len(),
         retimes: descripcion_retimes,
         limpieza: etapas_limpieza,
         escenas3d: opciones.escenas3d.len(),

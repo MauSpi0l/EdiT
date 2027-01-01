@@ -17,7 +17,7 @@
 //! journal v2 `Edit` tipado): este módulo no ejecuta ni finge.
 
 /// Versión del contrato compartido. Sube cuando cambia el catálogo.
-pub const CONTRACT_V: u32 = 1;
+pub const CONTRACT_V: u32 = 2;
 /// Ops máximas por lote/plan en ambas superficies.
 pub const MAX_OPS: usize = 64;
 /// Presupuesto editorial: 2 h a 60 fps (Clock::MAX_SECONDS del nativo).
@@ -36,6 +36,144 @@ pub const MAX_PERCEPTION_LV: u8 = 6;
 pub const MAX_PIXEL_FRAMES: usize = 4;
 /// Extracto de audio medido por llamada (loudness/beats), segundos.
 pub const MAX_AUDIO_EXCERPT_S: u64 = 30;
+/// Media embebida por llamada de percepción (bytes crudos PNG+WAV,
+/// antes de base64): lv3 frames, lv5 fragmento, lv6 ambos. El
+/// agente puede pedir menos (`media_bytes`) o nada (`media:false`);
+/// nunca más: un frame que no cabe se reintenta más chico o se
+/// abstiene nombrado, jamás se trunca en silencio.
+pub const MAX_MEDIA_BYTES: usize = 1_048_576;
+/// Frames de la secuencia de un fragmento lv5/lv6.
+pub const MAX_FRAGMENT_FRAMES: usize = 8;
+/// Duración máxima del fragmento lv5/lv6, segundos.
+pub const MAX_FRAGMENT_S: u64 = 8;
+/// Ancho de frame lv3/lv6 (proof/visor) y del fragmento lv5.
+pub const MEDIA_FRAME_W: u32 = 480;
+pub const MEDIA_FRAGMENT_W: u32 = 320;
+
+/// Base64 estándar (RFC 4648, con padding) propio: el contrato no
+/// añade dependencia para codificar los content blocks MCP
+/// `{"type":"image"|"audio","data":b64,"mimeType":...}`.
+pub fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// Tokens estimados de una imagen para un agente multimodal
+/// (aprox. píxeles/750, la regla pública habitual; estimación
+/// declarada, no facturación de ningún proveedor).
+pub fn image_tokens_est(w: u32, h: u32) -> u64 {
+    (u64::from(w) * u64::from(h)).div_ceil(750).max(1)
+}
+
+/// Tokens estimados de audio embebido (aprox. 32/s de voz).
+pub fn audio_tokens_est(seconds: f64) -> u64 {
+    (seconds.max(0.0) * 32.0).ceil() as u64
+}
+
+/// Selección representativa de frames: candidatos ini/mid/fin por
+/// clip repartidos uniformemente por toda la timeline hasta `cap`
+/// (no solo el primer clip). Misma selección en ambas superficies.
+pub fn representative_frames(candidates: &[u64], cap: usize) -> Vec<u64> {
+    let mut xs: Vec<u64> = candidates.to_vec();
+    xs.sort_unstable();
+    xs.dedup();
+    if xs.len() <= cap || cap == 0 {
+        return if cap == 0 { vec![] } else { xs };
+    }
+    (0..cap)
+        .map(|i| xs[i * (xs.len() - 1) / (cap - 1).max(1)])
+        .collect()
+}
+
+/// Reducción RGB por promedio de caja a `target_w`: un frame
+/// ruidoso cabe en presupuesto reduciendo geometría declarada,
+/// nunca truncando el PNG.
+pub fn downscale_rgb(w: usize, h: usize, rgb: &[u8], target_w: usize) -> (usize, usize, Vec<u8>) {
+    if w <= target_w || w == 0 || rgb.len() < w * h * 3 {
+        return (w, h, rgb.to_vec());
+    }
+    let nw = target_w;
+    let nh = ((h * target_w) / w).max(1);
+    let mut out = vec![0u8; nw * nh * 3];
+    for y in 0..nh {
+        let (y0, y1) = (y * h / nh, ((y + 1) * h / nh).max(y * h / nh + 1).min(h));
+        for x in 0..nw {
+            let (x0, x1) = (x * w / nw, ((x + 1) * w / nw).max(x * w / nw + 1).min(w));
+            let mut sum = [0u64; 3];
+            let mut n = 0u64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = (sy * w + sx) * 3;
+                    for c in 0..3 {
+                        sum[c] += u64::from(rgb[i + c]);
+                    }
+                    n += 1;
+                }
+            }
+            let o = (y * nw + x) * 3;
+            for c in 0..3 {
+                out[o + c] = (sum[c] / n.max(1)) as u8;
+            }
+        }
+    }
+    (nw, nh, out)
+}
+
+/// WAV PCM16 mono 16 kHz desde f32 estéreo 48 kHz entrelazado:
+/// downmix + decimación 3:1 con promedio (antialias simple
+/// declarado en el manifiesto). Devuelve (wav, segundos).
+pub fn wav_fragment_mono16k(raw_stereo_f32: &[u8]) -> (Vec<u8>, f64) {
+    let frames = raw_stereo_f32.len() / 8;
+    let mut pcm: Vec<i16> = Vec::with_capacity(frames / 3);
+    for chunk in raw_stereo_f32.chunks_exact(24) {
+        let mut sum = 0.0f32;
+        for f in chunk.chunks_exact(8) {
+            let l = f32::from_le_bytes(f[..4].try_into().unwrap());
+            let r = f32::from_le_bytes(f[4..].try_into().unwrap());
+            sum += (l + r) / 2.0;
+        }
+        pcm.push(((sum / 3.0).clamp(-1.0, 1.0) * 32767.0) as i16);
+    }
+    let seconds = pcm.len() as f64 / 16_000.0;
+    let data_len = (pcm.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&16_000u32.to_le_bytes());
+    wav.extend_from_slice(&32_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for v in pcm {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    (wav, seconds)
+}
+
+/// Presupuesto de media de una llamada: `media:false` apaga,
+/// `media_bytes` acota por debajo del techo del contrato.
+pub fn media_budget(enabled: bool, requested: Option<u64>) -> usize {
+    if !enabled {
+        return 0;
+    }
+    requested
+        .map(|n| usize::try_from(n).unwrap_or(MAX_MEDIA_BYTES).min(MAX_MEDIA_BYTES))
+        .unwrap_or(MAX_MEDIA_BYTES)
+}
 
 /// Dominios de parámetro del journal v1 (validate_param_key).
 pub const PARAM_DOMAINS: &[&str] = &[
@@ -211,44 +349,49 @@ pub const OPS: &[OpSpec] = &[
     // Motion / títulos
     op("mo.adj", "mo", Perm::Write, true, "aplica", "set_motion", "puente params; nativo Motion tipado+source_sha256"),
     op("mo.kf", "mo", Perm::Write, true, "aplica", "set_motion", "keyframes por canal en nativo (channels/curves)"),
-    op("mo.layer", "mo", Perm::Write, true, "aplica", "create_title|set_title_style|set_title_text", "capas/composiciones tipadas en nativo"),
+    op("mo.layer", "mo", Perm::Write, true, "aplica", "create_title|set_title_style|set_title_text", "puente params layer:id texto JSON o campos tipo/color/opacidad/x/y/ancho/alto/texto -> capas_motion; nativo capas tipadas"),
     op("mo.motion", "mo", Perm::Write, true, "-", "set_motion", "puente: motion por params mo.adj/mo.kf"),
     // VFX
     op("vx.adj", "vx", Perm::Write, true, "aplica", "set_roto_mask|set_raster_mask|set_contour_mask", "mascaras tipadas+source_sha256 en nativo"),
-    op("fx.add", "vx", Perm::Write, true, "aplica", "-", "nativo: pila fx vive en Motion.stack via set_motion, sin op suelta"),
+    op("fx.add", "vx", Perm::Write, true, "aplica", "-", "puente params fx:nombre cantidad/JSON/campos -> efectos keying/mascara, pila clip_fx o grano; nativo pila en Motion.stack via set_motion"),
     op("fx.byp", "vx", Perm::Write, true, "aplica", "set_primitive_enabled", "primitivas/efectos habilitados en nativo"),
-    op("vx.node", "vx", Perm::Write, true, "aplica", "-", "nativo: grafo VFX sin op Edit suelta; insumo: op de grafo tipada"),
+    op("vx.node", "vx", Perm::Write, true, "aplica", "-", "puente params node:id tipo/cantidad/color/pluma o JSON -> efectos/fx_clip/grano; nativo grafo sin op Edit suelta"),
     op("vx.matte", "vx", Perm::Write, true, "-", "set_graphic_matte|set_temporal_mask|set_projective_placement", "puente: sin matte tipado con evidencia sha"),
     // 3D
     op("d3.adj", "d3", Perm::Write, true, "aplica", "set_scene_program", "puente params; nativo programa de escena tipado"),
-    op("d3.obj", "d3", Perm::Write, true, "aplica", "set_scene_program", "objetos dentro del programa de escena nativo"),
-    op("d3.scene", "d3", Perm::Write, true, "-", "set_scene_program", "puente: escena por params d3.obj"),
+    op("d3.obj", "d3", Perm::Write, true, "aplica", "set_scene_program", "puente params obj:id primitiva/material/pos/escala o JSON -> escenas3d; nativo objetos en programa de escena"),
+    op("d3.scene", "d3", Perm::Write, true, "-", "set_scene_program", "puente: escena por params d3.obj (primitivas agrupadas por rango, camara/luz por defecto declaradas)"),
     // Subtítulos / exportación
     op("sub.cue", "ex", Perm::Write, true, "aplica", "set_subtitle_cues", "cues del documento con undo y pista mov_text en nativo"),
-    op("ex.out", "ex", Perm::Abstain, true, "aplica", "-", "journala preset/params; la entrega renderizada no la dispara ningun MCP todavia: insumo op de entrega con recibo/QC"),
+    op("ex.out", "ex", Perm::Write, false, "aplica", "-", "con out: entrega real consumiendo params con recibo/QC/sha256 en entregas/; con n/v journala preset/params"),
     // Percepción y estado (lectura medida)
-    op("perception.get", "perc", Perm::Read, false, "lee", "project_perception", "lv0..6; pixeles/scopes/loudness/beats medidos o abstencion nombrada por insumo"),
+    op("perception.get", "perc", Perm::Read, false, "lee", "project_perception", "lv0..6; pixeles/scopes/loudness/beats medidos o abstencion nombrada; lv3 imagenes PNG reales y lv5 fragmento frames+WAV como content blocks MCP acotados (media/media_bytes/frag_s)"),
     op("project.status", "jr", Perm::Read, false, "lee", "project_status", "revision, tracks, items con source_sha256, lock, undo/redo"),
     op("project.catalog", "jr", Perm::Read, false, "lee", "project_catalog", "este catalogo unico + digest + rangos"),
-    // ECAP (puente; nativo las declara para no divergir)
-    op("research.note", "ecap", Perm::Write, true, "aplica", "-", "memoria ECAP del puente; nativo sin params ECAP"),
-    op("research.query", "ecap", Perm::Abstain, false, "-", "-", "sin red en ninguna superficie MCP; registra con research.note"),
-    op("ref.set", "ecap", Perm::Write, true, "aplica", "-", "perfil de referencia en params del puente"),
-    op("ref.get", "ecap", Perm::Read, false, "lee", "-", ""),
-    op("intent.set", "ecap", Perm::Write, true, "aplica", "-", "meta+protegidos del puente"),
-    op("intent.get", "ecap", Perm::Read, false, "lee", "-", ""),
-    op("sem.set", "ecap", Perm::Write, true, "aplica", "-", "etiquetas semanticas suministradas, nunca inventadas"),
-    op("sem.get", "ecap", Perm::Read, false, "lee", "-", ""),
-    op("plan.set", "ecap", Perm::Write, true, "aplica", "-", ""),
-    op("plan.get", "ecap", Perm::Read, false, "lee", "-", ""),
+    // ECAP: semantica compartida douno_core::ecap (puente edit_ecap,
+    // nativo project_ecap); formas ricas b2 solo en el puente, que
+    // tiene proyecto/assets para medir (ref.profile/research.get).
+    op("research.note", "ecap", Perm::Write, true, "aplica", "project_ecap", "puente: registro estructurado titulo/texto/fuente/conf/decision en params+memoria operativa (EdiT sin red, nunca proc=medido) o legado n/v; nativo: legado n/v journalado (douno_core::ecap)"),
+    op("research.query", "ecap", Perm::Read, false, "lee", "project_ecap", "consulta compacta sobre memoria del proyecto; puente ordena research/ref(AV Signature)/sem estructurados + legado + catalogo, nativo hits params + catalogo; lo externo se registra con research.note"),
+    op("research.get", "ecap", Perm::Read, false, "lee", "-", "puente: registros research.* compactos o uno completo por id; nativo sin registros estructurados (research.query sobre params)"),
+    op("ref.profile", "ecap", Perm::Write, true, "aplica", "-", "puente: AV Signature medida desde asset registrado (ritmo/cortes/paleta/loudness/evidencias, rasgos adaptar/descartar) journalada troceada+memoria audiovisual, sin copiar contenido; nativo sin assets que medir (ref.get lee params)"),
+    op("ref.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "puente: decision adaptar/descartar/observar por rasgo de una firma (id+rasgo+decision) o legado n/v; nativo: legado n/v en params ref|proyecto|n"),
+    op("ref.get", "ecap", Perm::Read, false, "lee", "project_ecap", "puente: firmas AV compactas, una completa por id, + params ref legados; nativo: params ref|*"),
+    op("intent.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "meta viva + campos + protegidos en params intent|proyecto|* en ambas; protegida abstiene en toda ruta"),
+    op("intent.get", "ecap", Perm::Read, false, "lee", "project_ecap", "meta + protegidos y sus valores"),
+    op("sem.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "puente: persona/evento/relacion narrativa/objeto/accion/lugar/escena suministrados con procedencia/confianza/decision/evidencia temporal, o legado tgt/n/v; nativo: legado tgt/n/v; nunca inventadas"),
+    op("sem.get", "ecap", Perm::Read, false, "lee", "project_ecap", "puente: registros sem.* compactos filtrables (kind/decision/tgt) o uno completo por id + etiquetas legadas; nativo: params sem|*"),
+    op("plan.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "goal+pasos en params plan|proyecto|*"),
+    op("plan.get", "ecap", Perm::Read, false, "lee", "project_ecap", ""),
     op("cap.require", "ecap", Perm::Read, false, "lee", "project_catalog", "limites desde este contrato en ambas"),
-    op("mem.set", "ecap", Perm::Write, true, "aplica", "-", ""),
-    op("mem.get", "ecap", Perm::Read, false, "lee", "-", ""),
-    op("exec.log", "ecap", Perm::Read, false, "lee", "-", "log ECAP en memoria del puente; journal es la verdad"),
-    op("eval.q", "ecap", Perm::Read, false, "lee", "-", "Q 22 dims; store journala en puente"),
-    op("rev.delta", "ecap", Perm::Write, true, "aplica", "-", "direccion incremental por variables en puente"),
-    op("budget.set", "ecap", Perm::Write, true, "aplica", "-", ""),
-    op("budget.get", "ecap", Perm::Read, false, "lee", "-", ""),
+    op("mem.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "3 memorias creativa|audiovisual|operativa en params memoria|k|n, del proyecto no de la sesion"),
+    op("mem.get", "ecap", Perm::Read, false, "lee", "project_ecap", ""),
+    op("exec.log", "ecap", Perm::Read, false, "lee", "project_ecap", "puente: registro IA persistido con used/goal; nativo: eventos del journal v2 (seq/request/ops), archivados tras checkpoint solo recibo; journal es la verdad en ambas"),
+    op("eval.q", "ecap", Perm::Read, false, "lee", "project_ecap", "Q=wiI+wrR+wnN+weE+wtT-wcC, I..C o dims dim22 completos; store=1 journala eval|proyecto|q+q_detalle en ambas"),
+    op("rev.delta", "ecap", Perm::Write, true, "aplica", "project_ecap", "direccion incremental: solo variables que cambian, protegidos abstienen sin allow_partial, sin cambio no journala; params color/audio/... en nativo no sustituyen el programa tipado de render"),
+    op("budget.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "tk_max en params budget|proyecto|tk_max en ambas; puente: sobre el limite integral mutaciones/percepcion lv>=2 se bloquean, lecturas y budget.set nunca"),
+    op("budget.get", "ecap", Perm::Read, false, "lee", "project_ecap", "puente: libro integral token_ledger por fase (catalogo/estado/delta/percepcion texto+media/plan/ecap/herramienta/razonamiento/reporte), formulas declaradas y reporte compacto, persistido; nativo: tk_max journalado + contadores bytes/~tk de esta sesion MCP"),
+    op("budget.usage", "ecap", Perm::Write, false, "aplica", "-", "puente: usage declarado por el agente {input_tk?,output_tk?,razonamiento_tk?,fuente}; solo razonamiento suma al total integral, nunca inventado; nativo sin ledger de sesion IA"),
 ];
 
 /// Busca una operación por código estable.
@@ -262,10 +405,10 @@ pub const PERCEPTION_LEVELS: &[(&str, &str)] = &[
     ("lv0", "metadatos: perfil, duracion, assets, revision"),
     ("lv1", "estructura/cortes reales de la timeline"),
     ("lv2", "ritmo/escenas/loudness medidos (music_map/clip maps o extracto de audio renderizado)"),
-    ("lv3", "frames representativos con pixeles medidos (media decodificable o proof del motor) + scopes compactos"),
+    ("lv3", "frames representativos como imagenes PNG reales embebidas (content block image base64, proof/visor) + pixeles/scopes medidos"),
     ("lv4", "entidades/acciones solo desde datos reales (sem.*, titulos/composiciones, efectos, voz candidata)"),
-    ("lv5", "transcripcion solo desde cues/subtitulos existentes (Whisper o panel); sin cues = abstencion nombrada"),
-    ("lv6", "detalle: params/efectos/mezcla y metricas completas acotadas"),
+    ("lv5", "fragmento embebido (secuencia de frames PNG + audio WAV, content blocks) y transcripcion solo desde cues existentes; sin insumo = abstencion nombrada"),
+    ("lv6", "detalle: imagenes lv3 + fragmento lv5 + params/efectos/mezcla y metricas completas acotadas al mismo presupuesto de media"),
 ];
 
 /// Digest estable del contrato (FNV-1a 64 sobre la forma canónica).
@@ -300,6 +443,9 @@ pub fn digest() -> String {
     for (d, r) in COLOR_PROGRAMS {
         eat(&format!("{d}|{r}"));
     }
+    eat(&format!(
+        "media|{MAX_MEDIA_BYTES}|{MAX_FRAGMENT_FRAMES}|{MAX_FRAGMENT_S}|{MEDIA_FRAME_W}|{MEDIA_FRAGMENT_W}"
+    ));
     format!("{h:016x}")
 }
 
@@ -323,7 +469,14 @@ mod tests {
             assert_eq!(o.perm, Perm::Write);
         }
         // Lo que ninguna superficie ejecuta se declara abstencion.
-        assert_eq!(op_spec("research.query").unwrap().perm, Perm::Abstain);
+        assert_eq!(op_spec("research.query").unwrap().perm, Perm::Read);
+        // ECAP memoria/intencion/evaluacion ejecutables en nativo.
+        for code in ["intent.set", "intent.get", "mem.set", "mem.get", "eval.q",
+                     "rev.delta", "research.note", "research.query", "ref.set",
+                     "sem.set", "plan.set", "budget.set", "budget.get", "exec.log"] {
+            assert_eq!(op_spec(code).unwrap().nativo, "project_ecap", "{code} sin nativo");
+        }
+        assert_eq!(op_spec("ex.out").unwrap().perm, Perm::Write);
         assert_eq!(op_spec("ed.media").unwrap().perm, Perm::Operator);
         assert_eq!(op_spec("ed.rm").unwrap().perm, Perm::Confirm);
     }
@@ -336,5 +489,21 @@ mod tests {
         assert_eq!(digest().len(), 16);
         assert_eq!(digest(), digest());
         assert!(COLOR_PROGRAMS.iter().any(|(d, _)| *d == "hdr_advanced"));
+    }
+
+    #[test]
+    fn media_base64_presupuesto_y_tokens() {
+        // Vectores RFC 4648.
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(&[0x89, b'P', b'N', b'G']), "iVBORw==");
+        assert_eq!(media_budget(false, Some(999_999)), 0);
+        assert_eq!(media_budget(true, None), MAX_MEDIA_BYTES);
+        assert_eq!(media_budget(true, Some(10)), 10);
+        assert_eq!(media_budget(true, Some(u64::MAX)), MAX_MEDIA_BYTES);
+        assert_eq!(image_tokens_est(480, 270), 173);
+        assert_eq!(audio_tokens_est(4.0), 128);
     }
 }

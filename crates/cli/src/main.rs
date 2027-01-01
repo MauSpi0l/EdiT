@@ -78,7 +78,7 @@ fn run()->Result<()> {let mut args=std::env::args().skip(1);let mode=args.next()
   // vfx/export/subtitulos/timeline); los flags de abajo pisan.
   let consumo=douno_export::consumir_params(&p);
   if !consumo.recibo.aplicados.is_empty()||!consumo.recibo.abstenciones.is_empty(){println!("Params: aplicados [{}] abstenciones [{}]",consumo.recibo.aplicados.join("; "),consumo.recibo.abstenciones.join("; "));}
-  let mut opciones=consumo.opciones;
+  let (proyecto_salida,mut opciones)=douno_export::aplicar_salida_export(&p,&consumo);
   if let Some(path)=opts.get("--grade-json"){opciones.grade=Some(serde_json::from_slice(&std::fs::read(path)?)?);}
   if let Some(path)=opts.get("--lut-cube"){opciones.lut_cube=Some(PathBuf::from(path));}
   if let Some(path)=opts.get("--subtitulos"){opciones.subtitulos=douno_export::parse_srt_cues(&std::fs::read_to_string(path)?)?;}
@@ -96,7 +96,7 @@ fn run()->Result<()> {let mut args=std::env::args().skip(1);let mode=args.next()
   let con_opciones=!consumo.recibo.aplicados.is_empty()||opciones.perfil_salida.es_extendido()||opciones.loudness.is_some()||opciones.grade.is_some()||opciones.lut_cube.is_some()||!opciones.subtitulos.is_empty()||!opciones.formatos_subtitulos.is_empty()||opciones.fundido_cruzado_cuadros>0||!opciones.titulos.is_empty();
   if con_opciones&&backend!=douno_export::Backend::Native{return Err("abstención de motor: --grade-json/--lut-cube/--subtitulos/--fundido-cuadros/--titulo/--loudness/--perfil-salida son de la entrega nativa (salida .y4m); con FFmpeg usa la entrega con preset".into());}
   if backend==douno_export::Backend::Native{
-   let informe=douno_export::render_nativo_con(&p,out,draft,&opciones)?;
+   let informe=douno_export::render_nativo_con(&proyecto_salida,out,draft,&opciones)?;
    println!("Nativo: {} cuadros, {} muestras, color {}, sidecars {}, transiciones {}, títulos {}, perfil {}, loudness {}",informe.cuadros,informe.muestras,informe.color.as_deref().unwrap_or("sin tocar"),informe.sidecars_subtitulos.len(),informe.transiciones,informe.titulos_quemados,informe.perfil_salida,informe.loudness.as_ref().map(|l|format!("{:.2}→{:.2} LUFS, TP {:.2} dBTP",l.antes.integrada_lufs.unwrap_or(f64::NAN),l.despues.integrada_lufs.unwrap_or(f64::NAN),l.despues.true_peak_dbtp.unwrap_or(f64::NAN))).unwrap_or_else(||"sin tocar".into()));
    return Ok(());
   }

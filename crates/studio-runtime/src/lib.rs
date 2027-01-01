@@ -75,6 +75,7 @@ mod audio_block_cache;
 pub use audio_block_cache::Stats as AudioBlockCacheStats;
 pub mod sequence_audio;
 pub mod mezcla_cues;
+pub mod params_ecap;
 pub mod luma_bridge;
 pub mod luma_session;
 mod luma_preview;

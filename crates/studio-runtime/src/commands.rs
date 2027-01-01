@@ -80,6 +80,11 @@ pub enum Edit {
     /// documento: undo/redo exacto y pista `mov_text` en el MP4.
     /// `None` (o vacío) retira el registro.
     SetSubtitleCues { cues:Option<serde_json::Value> },
+    /// Param ECAP del proyecto (`domain|target|name`, misma clave y
+    /// semántica que el puente v1: intención/memoria/evaluación/…):
+    /// `value` num|str|bool|[nums], `None`/null borra. Undo exacto;
+    /// una variable protegida (intent.set prot) abstiene en apply.
+    SetParam { domain:String, target:String, name:String, value:Option<serde_json::Value> },
     /// Candidatos medidos del montaje semántico declarados en el
     /// documento (sin timeline paralelo: la secuencia manda).
     SetCandidatosMontaje { candidatos:serde_json::Value },
@@ -236,6 +241,20 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
         && ops[1..].iter().all(|op|matches!(op,Edit::SetTransition{..}));
     if ops.len()!=1 && !splice_batch_transitions && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SpliceBatch{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..}|Edit::ReplaceWithDerivative{..}|Edit::RippleRange{..}|Edit::CompactTrack{..}|Edit::MoveVideoPolicy{..}|Edit::ActivateSequence{..}|Edit::DuplicateSequence{..}|Edit::PermuteVideo{..}|Edit::StackVideo{..}|Edit::CameraCuts{..}|Edit::ChangeCamera{..}|Edit::SetPrimaryStoryline{..}|Edit::SetConnection{..}|Edit::PositionVideo{..}|Edit::ApplyPrimitivePlan{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.check_edit()?;
+    // Protegidos ECAP en TODA ruta nativa (como el puente): un lote
+    // que toca una variable protegida abstiene entero, sin revisión.
+    // Cambiar la propia lista (intent|proyecto|protegidos) es la
+    // única excepción, vía intent.set.
+    if ops.iter().any(|o| matches!(o, Edit::SetParam{..})) {
+        let params = super::params_ecap::params(document)?;
+        for op in ops {
+            if let Edit::SetParam{domain,target,name,..} = op {
+                if douno_core::ecap::toca_protegida(&params, domain, target, name) {
+                    return Err(err(format!("abstención declarada: {domain}|{target}|{name} está protegida (intent.set prot)")));
+                }
+            }
+        }
+    }
     let mut d = document.clone();
     for op in ops {mutate(&mut d,op)?;}
     crate::roles::reconcile(&mut d,ops)?;
@@ -258,6 +277,7 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     super::organization::validate_active(&d)?;
     super::primitivas::validate_all(&d)?;
     super::mezcla_cues::validar_documento(&d)?;
+    super::params_ecap::validar_documento(&d)?;
     super::timeline_color::read(&d)?;super::timeline_color::scene(&d)?;super::timeline_color::nodal(&d)?;super::timeline_color::pipeline(&d)?;validar_montaje(&d)?;super::timeline_color::film(&d)?;super::timeline_color::apply_cameras(&d,&mut douno_linear_render::compositor::Style::default())?;
     for fx in d.effects.values().filter(|e|e.domain=="title_style_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;let Edit::SetTitleStyle{id,style}=op else{return Err(err("Invalid title style"))};title_style_binding(&d,&id,&style)?;}
     for fx in d.effects.values().filter(|e|e.domain=="graphic_matte_v1"){let op:Edit=serde_json::from_value(fx.parameters.clone())?;graphic_matte_binding(&d,&op)?;}
@@ -397,6 +417,10 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::SetSubtitleCues{cues}=>{
                 let cues=match cues{Some(v)=>Some(serde_json::from_value::<super::mezcla_cues::Cues>(v.clone())?),None=>None};
                 super::mezcla_cues::escribir_cues(d,cues.as_ref())?;
+            }
+            Edit::SetParam{domain,target,name,value}=>{
+                let v=super::params_ecap::valor_desde_json(value.as_ref())?;
+                super::params_ecap::escribir(d,domain,target,name,v.as_ref())?;
             }
             Edit::SetCandidatosMontaje{candidatos}=>set_candidatos_montaje(d,candidatos)?,
             Edit::EventoRamaMontaje{evento}=>aplicar_evento_rama(d,evento)?,
@@ -734,6 +758,8 @@ fn affected(a: &migration::Document, b: &migration::Document) -> Vec<String> {
         // toquen ningún item de la secuencia.
         (a.settings.get(super::mezcla_cues::MEZCLA_KEY)!=b.settings.get(super::mezcla_cues::MEZCLA_KEY)).then(||"mezcla".to_string())
         .into_iter().chain((a.settings.get(super::mezcla_cues::CUES_KEY)!=b.settings.get(super::mezcla_cues::CUES_KEY)).then(||"subtitulos".to_string()))
+        // Params ECAP: el recibo nombra cada clave tocada.
+        .chain(super::params_ecap::claves_cambiadas(a,b))
     ).collect()
 }
 struct WriterLock(PathBuf);
@@ -1131,6 +1157,39 @@ pub(crate) fn render_snapshot(dir: &Path) -> Result<(migration::Document, super:
 #[derive(Clone, Debug)]
 pub struct View { pub document: migration::Document, pub status: Status }
 pub fn view(dir:&Path)->Result<View>{let _lock=WriterLock::acquire(dir)?;let s=replay(dir)?;let status=s.status()?;Ok(View{document:s.current.doc,status})}
+
+/// Historial de ejecución del journal (ECAP `exec.log` nativo):
+/// eventos desde `since` (seq = revisión) con request y ops.
+/// Tras un checkpoint los eventos archivados solo conservan recibo:
+/// se declara `gap` si `since` cae antes del segmento retenido,
+/// igual que el puente declara el truncado de su registro.
+pub fn historial(dir:&Path, since:u64)->Result<serde_json::Value>{
+    let _lock=WriterLock::acquire(dir)?;
+    let s=replay(dir)?;
+    let rev=s.revision();
+    let log:Vec<_>=s.events.iter()
+        .filter(|e|e.receipt.revision>since)
+        .take(64)
+        .map(|e|{
+            let ops:Vec<String>=match &e.request.change{
+                Action::Edit{ops}=>ops.iter().map(|op|{
+                    serde_json::to_value(op).ok()
+                        .and_then(|v|v["op"].as_str().map(str::to_string))
+                        .unwrap_or_else(||"edit".into())
+                }).collect(),
+                Action::Undo=>vec!["undo".into()],
+                Action::Redo=>vec!["redo".into()],
+            };
+            serde_json::json!({"seq":e.receipt.revision,"r":e.receipt.revision,
+                "request_id":e.request.request_id,"ops":ops,
+                "used":{"pm":e.receipt.affected_items.iter().filter(|i|i.contains('|')).collect::<Vec<_>>()}})
+        }).collect();
+    let total=s.events.iter().filter(|e|e.receipt.revision>since).count();
+    Ok(serde_json::json!({"r":rev,"seq":rev,"from":since,"log":log,
+        "total":total,"has_more":total>64,
+        "gap":if since<s.base_revision{1}else{0},
+        "nota":"eventos del journal v2; gap=1 si since cae antes del checkpoint (archivados solo con recibo); journal=verdad del proyecto"}))
+}
 
 pub(crate) fn graphic_matte_binding(d:&migration::Document,op:&Edit)->Result<()>{
  let Edit::SetGraphicMatte{id,reference_id,source_sha256,source_start,first,evidence_sha256,mask,..}=op else{return Err(err("Expected graphic matte"))};

@@ -105,6 +105,10 @@ pub struct InfoCamara {
     pub ancho: Option<usize>,
     pub alto: Option<usize>,
     pub cuadros: usize,
+    /// Cadencia medida de la pista de vídeo (cuadros / duración de
+    /// esa pista, sin el priming de audio del contenedor).
+    pub fps_num: Option<u64>,
+    pub fps_den: Option<u64>,
     pub duracion_muestras: u64,
     pub tiene_audio: bool,
     pub codec_audio: Option<String>,
@@ -1327,6 +1331,18 @@ pub fn inspeccionar(path: &Path) -> std::result::Result<InfoCamara, String> {
         ancho: video.and_then(|p| p.params.width).map(|w| w as usize),
         alto: video.and_then(|p| p.params.height).map(|h| h as usize),
         cuadros: video.map(|p| p.muestras.len()).unwrap_or(0),
+        // Span PTS de la pista (último−primero+duración): inmune al
+        // priming/edit-list que infla la duración del contenedor.
+        fps_num: video.and_then(|p| {
+            (!p.muestras.is_empty()).then(|| p.muestras.len() as u64 * SR)
+        }),
+        fps_den: video.and_then(|p| {
+            let primera = p.muestras.iter().map(|m| m.pts).min()?;
+            let ultima = p.muestras.iter().max_by_key(|m| m.pts)?;
+            u64::try_from(ultima.pts - primera).ok()
+                .map(|span| span + ultima.dur)
+                .filter(|span| *span > 0)
+        }),
         duracion_muestras: duracion,
         tiene_audio: audio.is_some(),
         codec_audio: audio.map(|p| {

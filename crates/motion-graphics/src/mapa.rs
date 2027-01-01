@@ -267,7 +267,7 @@ pub fn ancho_texto(texto: &str, alto: f32) -> f32 {
 /// en unidades de alto de lienzo. Abstención si un carácter no está
 /// en la fuente propia.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn capa_texto(
+pub fn capa_texto(
     id: &str,
     texto: &str,
     x: Scalar,

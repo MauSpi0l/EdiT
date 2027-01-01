@@ -23,12 +23,13 @@ pub use entrega_unificada::{
 };
 pub use loudness::{InformeLoudness, MedicionLoudness, ObjetivoLoudness};
 pub use consumidor::{
-    ConsumoParams, ReciboConsumo, aplicar_preview_rgb8, consumir_params, entregar_desde_params,
-    render_con_params,
+    ConsumoParams, ReciboConsumo, SalidaExport, aplicar_preview_rgb8, aplicar_salida_export,
+    consumir_params, entregar_desde_params, render_con_params,
 };
 pub use native::{
     AjusteMezcla, BalanceTramo, CueNativo, EfectoNativo, EstabilizacionNativa, FormatoSubtitulos,
-    GranoConsumo, InformeNativo, LimpiezaNativa, MezclaConsumo, OpcionesNativas,
+    FxClipConsumo, GranoConsumo, InformeNativo, LimpiezaNativa, MatrizTramo, MezclaConsumo,
+    OpcionesNativas,
     OpacidadConsumo, RetimeNativo, TituloNativo, TransicionNativa, escribir_subtitulos,
     parse_srt_cues,
 };
@@ -183,7 +184,14 @@ pub fn render_with(
     backend: Backend,
     codec: &str,
 ) -> Result<()> {
-    douno_timeline::validate(p)?;
+    // La ruta externa legacy mantiene su puerta compatible
+    // (24/30/60); las nativas son el compositor racional y
+    // consumen geometría/fps de salida pedidos en params.
+    if backend == Backend::External {
+        douno_timeline::validate(p)?;
+    } else {
+        douno_timeline::validate_native(p)?;
+    }
     let kind = match backend {
         Backend::Native => "nativo",
         Backend::NativeDistribucion => "auto",
@@ -205,12 +213,13 @@ pub fn render_with(
         )
         .into());
     }
+    let (proyecto, opciones) = aplicar_salida_export(p, &consumo);
     if backend == Backend::NativeDistribucion {
         return exportar_preset_nativo(
-            p,
+            &proyecto,
             out,
             draft,
-            &consumo.opciones,
+            &opciones,
             PresetNativo::Mp4Distribucion,
         )
         .map(|_| ());
@@ -222,16 +231,10 @@ pub fn render_with(
             .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("mp4"))
         {
-            return exportar_preset_nativo(
-                p,
-                out,
-                draft,
-                &consumo.opciones,
-                PresetNativo::Mp4Pcm,
-            )
-            .map(|_| ());
+            return exportar_preset_nativo(&proyecto, out, draft, &opciones, PresetNativo::Mp4Pcm)
+                .map(|_| ());
         }
-        return native::render_con(p, out, draft, &consumo.opciones).map(|_| ());
+        return native::render_con(&proyecto, out, draft, &opciones).map(|_| ());
     }
     let (w, h) = dimensions(&p.profile, draft);
     render_interno(

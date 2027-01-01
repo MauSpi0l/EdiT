@@ -309,6 +309,7 @@ fn native_loudness_reference_parity(){
  fn send(&mut self,v:serde_json::Value){use std::io::Write;writeln!(self.input,"{v}").unwrap();self.input.flush().unwrap();}
  fn rpc(&mut self,method:&str,params:serde_json::Value)->serde_json::Value{use std::io::BufRead;self.next+=1;let id=self.next;self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));let mut line=String::new();assert!(self.output.read_line(&mut line).unwrap()>0,"MCP closed stdout");let v:serde_json::Value=serde_json::from_str(&line).unwrap();assert_eq!(v["id"],id);v}
  fn tool(&mut self,name:&str,arguments:serde_json::Value)->(bool,serde_json::Value){let v=self.rpc("tools/call",json!({"name":name,"arguments":arguments}));let r=&v["result"];let text=r["content"][0]["text"].as_str().expect("tool content");if r["isError"]==true{(false,json!(text))}else{(true,serde_json::from_str(text).unwrap())}}
+ fn tool_content(&mut self,name:&str,arguments:serde_json::Value)->serde_json::Value{let v=self.rpc("tools/call",json!({"name":name,"arguments":arguments}));v["result"]["content"].clone()}
  }
  #[test]fn mcp_stdio_real_session(){
  let mut p=McpProcess::start(None,false);let tools=p.rpc("tools/list",json!({}));assert_eq!(tools["result"]["tools"].as_array().unwrap().len(),4);
@@ -342,6 +343,18 @@ fn native_loudness_reference_parity(){
   let (ok,perc)=p.tool("project_perception",json!({"lv":3,"at":0}));assert!(ok,"{perc}");
   assert!(perc["frames"].is_array(),"sin frames medidos: {perc}");let mean=&perc["frames"][0]["mean_rgb"];assert!(mean[0].as_f64().unwrap()>0.5&&mean[2].as_f64().unwrap()<0.2,"rojo medido: {perc}");
   assert!(perc["frames"][0]["scopes"]["r"].is_array());
+  // Entrega efectiva: content block image PNG real tras el texto.
+  let content=p.tool_content("project_perception",json!({"lv":3,"at":0}));
+  assert!(content.as_array().unwrap().len()>=2,"sin bloque image: {content}");
+  assert_eq!(content[1]["type"],json!("image"));assert_eq!(content[1]["mimeType"],json!("image/png"));
+  assert!(content[1]["data"].as_str().unwrap().starts_with("iVBOR"),"PNG base64 real");
+  assert!(!content[0]["text"].as_str().unwrap().contains("\"_media\":"),"sin duplicar base64 en texto");
+  let texto:serde_json::Value=serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+  assert!(texto["media"]["usados_b"].as_u64().unwrap()<=texto["media"]["presupuesto_b"].as_u64().unwrap());
+  assert!(texto["media"]["tokens_est"].as_u64().unwrap()>0);
+  // Fragmento lv5: secuencia de frames entregada (audio segun pista).
+  let content5=p.tool_content("project_perception",json!({"lv":5,"frag_s":1}));
+  assert!(content5.as_array().unwrap().iter().any(|b|b["type"]==json!("image")),"fragmento sin frames: {content5}");
   // lv5 sin cues: abstencion nombrada.
   let (ok,perc5)=p.tool("project_perception",json!({"lv":5}));assert!(ok);
   assert!(perc5["abs"].as_array().unwrap().iter().any(|a|a.as_str().unwrap_or("").contains("transcripcion")),"{perc5}");

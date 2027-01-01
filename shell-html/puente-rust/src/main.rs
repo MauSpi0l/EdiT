@@ -32,13 +32,18 @@
 //!   plan/cap/mem/exec/eval/rev/budget), `GET /api/ai/perception?lv=0..6`,
 //!   `GET /api/ai/exec?since=seq`, `GET /api/ai/budget`,
 //!   `GET /api/mcp/manifest`, `POST /mcp` (tools/list + tools/call).
+//!   Percepción lv3/4 entrega frames PNG reales embebidos, lv5
+//!   fragmento (secuencia de frames + WAV) y lv6 ambos, como
+//!   content blocks MCP image/audio acotados por presupuesto
+//!   (`media`/`media_bytes`/`frag_s`); sin píxeles reales,
+//!   abstención nombrada en abs[].
 //!
 //! Respuestas JSON: `{ok, rev, undo, redo, latency_ms, error?}` más
 //! campos de honestidad (`applied`, `abstained`, `motivo`).
 //!
 //! Frontera honesta: timeline (add_track, remove_track, split,
 //! move, trim, lock, remove, insert, ripple_trim, roll, slip,
-//! slide, undo, redo, snapshot, import y4m/wav) y parámetros
+//! slide, undo, redo, snapshot, import con probe real) y parámetros
 //! color/audio/motion/vfx/3d/exportación aplican al journal real
 //! vía `Command::SetParam` -> `Project.params` (clave
 //! `domain|target|name`, undo exacto). Los params tienen
@@ -55,11 +60,19 @@
 //! contenedores sin probe en el puente. Nunca finge haber
 //! aplicado algo que no journaló o no entregó.
 
+use douno_core::token_ledger::{Fase, MediaItem, TokenLedger, UsageReportado};
 use douno_core::{
     Asset, Clip, ClipMap, Command, MusicMap, OutputProfile, ParamValue, Project, Rational, Track,
     TrackKind, SCHEMA, SR,
 };
+use douno_core::ecap::{
+    arg, arg_bool, arg_i64, arg_str, arg_u64, dominio_param, eval_q,
+    mutation_cmds as ecap_mutation_cmds_core, param_json, param_target, params_prefijo,
+    set_param_cmd, texto_param, toca_protegida, DIM22, MOTIVO_RESEARCH,
+};
 use douno_session::Session;
+mod av_ref;
+use av_ref::{cmds_firma, firma_compacta, leer_firmas, leer_research, leer_sem, medir_referencia, research_compacto, research_record_desde, sem_compacto, sem_record_desde};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -91,8 +104,8 @@ fn uso() -> &'static str {
      --shell      ruta al index.html (defecto: <crate>/../index.html)\n  \
      --media-root raíz permitida para registrar medios (defecto: $EDIT_MEDIA_ROOT\n               \
      o $HOME); fuera de ella el registro se rechaza con motivo\n  \
-     --font-dir   directorio de fuentes UI Outfit/Inter/mono (defecto:\n               \
-     $EDIT_UI_FONT_DIR); sin archivos, fallback del sistema declarado"
+     --font-dir   directorio de fuentes propias EdiT Geo/UI/Mono (defecto:\n               \
+     $EDIT_UI_FONT_DIR o shell-html/fonts empaquetado; assets/fonts OFL de respaldo)"
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -102,7 +115,8 @@ fn parse_args() -> Result<Args, String> {
         session: crate_dir.join("sesion-demo"),
         shell: crate_dir.join("../index.html"),
         media_root: std::env::var_os("EDIT_MEDIA_ROOT").map(PathBuf::from),
-        font_dir: std::env::var_os("EDIT_UI_FONT_DIR").map(PathBuf::from),
+        font_dir: std::env::var_os("EDIT_UI_FONT_DIR").map(PathBuf::from)
+            .or_else(|| Some(crate_dir.join("../fonts"))), // propias empaquetadas
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -380,115 +394,9 @@ struct Intent {
 
 // ------------------------------------------------------- parámetros
 
-/// Dominios de parámetro que acepta el motor (validate_param_key).
-const DOMINIOS_PARAM: &[&str] = &[
-    "color", "audio", "motion", "vfx", "3d", "export", "mezcla", "subtitulos", "meta", "intent",
-    "memoria", "eval", "plan", "perception", "sem", "ref", "research", "cap", "budget", "rev",
-    "exec", "timeline", "proyecto",
-];
-
-/// Normaliza dominio de shell/IA al del motor (alias declarados).
-fn dominio_param(d: &str) -> Option<&'static str> {
-    let d = d.trim().to_ascii_lowercase();
-    let canon = match d.as_str() {
-        "exportacion" | "exportación" | "ex" => "export",
-        "d3" => "3d",
-        "co" => "color",
-        "au" => "audio",
-        "mo" => "motion",
-        "vx" => "vfx",
-        "subtitulos" | "subtítulos" => "subtitulos",
-        otro => otro,
-    };
-    DOMINIOS_PARAM.iter().find(|x| **x == canon).copied()
-}
-
-/// JSON -> ParamValue tipado. null = borrar (None). Objetos y arrays
-/// no numéricos se rechazan con motivo: nunca se serializa a ciegas.
-fn param_value(v: &Value) -> Result<Option<ParamValue>, String> {
-    match v {
-        Value::Null => Ok(None),
-        Value::Bool(b) => Ok(Some(ParamValue::Bool { v: *b })),
-        Value::Number(n) => n
-            .as_f64()
-            .map(|x| Some(ParamValue::Num { v: x }))
-            .ok_or_else(|| format!("número no representable: {n}")),
-        Value::String(t) => Ok(Some(ParamValue::Text { v: t.clone() })),
-        Value::Array(xs) => {
-            let mut out = Vec::with_capacity(xs.len());
-            for x in xs {
-                match x.as_f64() {
-                    Some(n) => out.push(n),
-                    None => return Err("array de parámetro: solo números (Nums)".into()),
-                }
-            }
-            Ok(Some(ParamValue::Nums { v: out }))
-        }
-        Value::Object(_) => Err(
-            "valor de parámetro objeto no soportado: usa num|str|bool|[nums]|null(borra)".into(),
-        ),
-    }
-}
-
-/// ParamValue -> JSON compacto (número/bool/string/array tal cual).
-fn param_json(v: &ParamValue) -> Value {
-    match v {
-        ParamValue::Num { v } => json!(v),
-        ParamValue::Bool { v } => json!(v),
-        ParamValue::Text { v } => json!(v),
-        ParamValue::Nums { v } => json!(v),
-    }
-}
-
-/// Destino de parámetro desde JSON de shell/IA: string tal cual,
-/// número = clip:N, {clip|track|id:N} = clip:/track:, null = proyecto.
-fn param_target(v: &Value) -> String {
-    match v {
-        Value::Null => "proyecto".to_string(),
-        Value::String(t) if !t.trim().is_empty() => t.trim().to_string(),
-        Value::Number(n) => format!("clip:{n}"),
-        Value::Object(o) => {
-            if let Some(c) = o.get("clip").and_then(|x| x.as_u64()) {
-                format!("clip:{c}")
-            } else if let Some(t) = o.get("track").and_then(|x| x.as_u64()) {
-                format!("track:{t}")
-            } else if let Some(t) = o.get("target").and_then(|x| x.as_str()) {
-                t.to_string()
-            } else {
-                "proyecto".to_string()
-            }
-        }
-        _ => "proyecto".to_string(),
-    }
-}
-
-fn set_param_cmd(domain: &str, target: &str, name: &str, value: &Value) -> Result<Command, String> {
-    let domain = dominio_param(domain)
-        .ok_or_else(|| format!("dominio de parámetro desconocido: {domain} (ver catálogo)"))?;
-    Ok(Command::SetParam {
-        domain: domain.to_string(),
-        target: target.to_string(),
-        name: name.to_string(),
-        value: param_value(value)?,
-    })
-}
-
-/// ¿Este SetParam toca una variable protegida? (intent|proyecto|protegidos)
-/// La política se aplica en TODAS las rutas, no solo rev.delta; la única
-/// excepción es cambiar la propia lista de protegidos vía intent.set.
-fn toca_protegida(p: &Project, domain: &str, target: &str, name: &str) -> bool {
-    if domain == "intent" && name == "protegidos" {
-        return false;
-    }
-    let clave = format!("{domain}|{target}|{name}");
-    match p.params.get("intent|proyecto|protegidos") {
-        Some(ParamValue::Text { v }) => v
-            .split(',')
-            .map(|x| x.trim())
-            .any(|x| x == clave || x == name),
-        _ => false,
-    }
-}
+// Params, protegidos y semántica ECAP: `douno_core::ecap`, la misma
+// que ejecuta el MCP nativo (project_ecap). Aquí solo queda lo de
+// esta superficie: existencia/bloqueo de targets del journal v1.
 
 /// Target clip:/track: debe existir; bus:/asset:/nodo:/objeto: nombre no vacío.
 fn target_existe(p: &Project, target: &str) -> Result<(), String> {
@@ -536,12 +444,16 @@ struct Puente {
     /// seq; persistido; el journal sigue siendo la verdad).
     exec_log: Vec<Value>,
     exec_seq: u64,
-    /// Presupuesto ECAP budget.*: contadores persistidos
-    /// (peticiones/respuestas IA+MCP en bytes; ~tk=bytes/4). El
-    /// límite tk_max vive en params journalados.
+    /// Presupuesto ECAP budget.*: contadores agregados heredados
+    /// (compatibilidad) + libro integral por fase
+    /// (`douno_core::token_ledger`): catálogo, estado, delta,
+    /// percepción texto/media, planes, ECAP, herramientas,
+    /// razonamiento reportado y reporte. El límite tk_max vive en
+    /// params journalados y se espeja en el libro.
     ai_calls: u64,
     ai_req_b: u64,
     ai_resp_b: u64,
+    ledger: TokenLedger,
     /// Último contexto de shell recibido (persistido).
     contexto: Value,
     /// Raíz permitida para registrar medios reales (canonicalizada al usar).
@@ -648,7 +560,7 @@ impl Puente {
                                 "abstención declarada: remove destructivo exige confirm:true".into()));
                         }
                         Command::SetParam { domain, target, name, .. } => {
-                            if toca_protegida(&proj, domain, target, name) {
+                            if toca_protegida(&proj.params, domain, target, name) {
                                 return (200, self.abstener(&intent, format!(
                                     "abstención declarada: {domain}|{target}|{name} está protegida (intent.set prot)")));
                             }
@@ -718,7 +630,7 @@ impl Puente {
                     return (400, self.error(format!("target param invalido: {target}")));
                 }
                 let destino = param_target(target);
-                if toca_protegida(self.session.project(), dominio_param(domain).unwrap_or(domain), &destino, name) {
+                if toca_protegida(&self.session.project().params, dominio_param(domain).unwrap_or(domain), &destino, name) {
                     return (200, self.abstener(&intent, format!(
                         "abstención declarada: {domain}|{destino}|{name} está protegida")));
                 }
@@ -935,11 +847,13 @@ impl Puente {
                 "path": a.path.display().to_string(),
                 "has_audio": a.map.has_audio,
                 "duration_samples": a.map.duration,
+                "hash": a.map.hash,
+                "analyzer": a.map.analyzer,
             })).collect::<Vec<_>>(),
             "tracks": p.tracks.iter().map(|t| json!({
                 "id": t.id,
                 "kind": serde_json::to_value(&t.kind).unwrap_or(Value::Null),
-                "name": texto_param(p, &format!("timeline|track:{}|name", t.id)),
+                "name": texto_param(&p.params, &format!("timeline|track:{}|name", t.id)),
                 "mute": matches!(p.params.get(&format!("audio|track:{}|mute", t.id)), Some(ParamValue::Bool { v: true })),
                 "solo": matches!(p.params.get(&format!("audio|track:{}|solo", t.id)), Some(ParamValue::Bool { v: true })),
                 "clips": t.clips.iter().map(|c| json!({
@@ -966,13 +880,13 @@ impl Puente {
                 "ECAP intent/mem/sem/ref/research.note/plan/budget/rev.delta vía params journalados",
                 "proyecto real: open/create/save journal, register media (probe+hash, RegisterAsset), frame/viewer PNG real",
                 "consumidor de params en preview/render/export + ex.out entrega real con recibo/QC en <sesion>/entregas/",
-                "remove_track, import y4m/wav (AddAsset), rename/mute/solo de pista",
+                "remove_track, import con probe real de contenedores (AddAsset), rename/mute/solo de pista",
                 "ECAP intent/mem/sem/ref/research.note/plan/budget/rev.delta vía params journalados; exec/budget/historial persistidos en puente-estado.json"
             ],
             "abstienen_declarado": [
                 "intenciones de superficie (workspace/espacio/cabezal/reproducir/pausar)",
                 "cualquier kind sin op ni commands",
-                "research.query (puente sin red: la IA investiga fuera y registra con research.note)",
+                "research.query busca memoria del proyecto+catalogo; lo externo se registra con research.note",
                 "percepción sin datos: entidades/transcripción/píxeles si el proyecto no los trae"
             ],
         });
@@ -983,12 +897,16 @@ impl Puente {
     /// para deltas IA. Devuelve (código, content-type, cuerpo).
     fn handle(&mut self, method: &str, raw_path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         let r = self.handle_inner(method, raw_path, body);
-        // Presupuesto ECAP: cuenta tráfico IA/MCP de esta ejecución.
+        // Contabilidad integral: cada intercambio IA/MCP (y la media
+        // servida para percibir) cae en una fase del libro mayor.
         let path = raw_path.split('?').next().unwrap_or("/");
-        if path.starts_with("/api/ai/") || path == "/mcp" || path.starts_with("/api/mcp/") {
+        if path.starts_with("/api/ai/") || path == "/mcp" || path.starts_with("/api/mcp/")
+            || ((path == "/api/frame" || path == "/api/viewer") && r.1 == "image/png")
+        {
             self.ai_calls += 1;
             self.ai_req_b += body.len() as u64;
             self.ai_resp_b += r.2.len() as u64;
+            self.contabilizar(method, raw_path, body, &r);
         }
         self.registrar_estado();
         if path.starts_with("/api/") || path == "/mcp" {
@@ -1076,10 +994,18 @@ impl Puente {
                         _ => return json_resp(self, 400, self.error(format!("lv fuera de 0..6: {t}"))),
                     },
                 };
+                let opts = MediaOpts {
+                    enabled: query_str(raw_path, "media")
+                        .map(|t| !matches!(t.as_str(), "0" | "false" | "no"))
+                        .unwrap_or(true),
+                    bytes: query_u64(raw_path, "media_bytes"),
+                    frag_s: query_u64(raw_path, "frag_s"),
+                };
                 let (code, v) = self.ai_perception(
                     lv,
                     query_str(raw_path, "tgt").as_deref(),
                     query_u64(raw_path, "at"),
+                    opts,
                 );
                 json_resp(self, code, v)
             }
@@ -1239,7 +1165,52 @@ fn hay_revisiones(dir: &Path) -> bool {
     }).unwrap_or(false)
 }
 
-const FUENTES_UI: [&str; 4] = ["outfit", "inter", "jetbrains", "plex"];
+const FUENTES_UI: [&str; 5] = ["editgeo", "editui", "editmono", "outfit", "inter"];
+
+// Fuentes propias embebidas como texto base64 versionado: el puente las
+// sirve aunque shell-html/fonts no viaje como binario en el snapshot.
+// El directorio en disco, si existe, manda (permite sustituirlas).
+const FUENTES_EMBEBIDAS: [(&str, &str); 7] = [
+    ("EdiTGeo-Medium.woff2", include_str!("fonts_b64/EdiTGeo-Medium.woff2.b64")),
+    ("EdiTGeo-Bold.woff2", include_str!("fonts_b64/EdiTGeo-Bold.woff2.b64")),
+    ("EdiTUI-Regular.woff2", include_str!("fonts_b64/EdiTUI-Regular.woff2.b64")),
+    ("EdiTUI-SemiBold.woff2", include_str!("fonts_b64/EdiTUI-SemiBold.woff2.b64")),
+    ("EdiTUI-Bold.woff2", include_str!("fonts_b64/EdiTUI-Bold.woff2.b64")),
+    ("EdiTMono-Regular.woff2", include_str!("fonts_b64/EdiTMono-Regular.woff2.b64")),
+    ("EdiTMono-Bold.woff2", include_str!("fonts_b64/EdiTMono-Bold.woff2.b64")),
+];
+
+fn decodificar_b64(s: &str) -> Vec<u8> {
+    fn valor(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    for c in s.bytes() {
+        if c == b'=' { break; }
+        let Some(v) = valor(c) else { continue };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn fuente_embebida(nombre: &str) -> Option<Vec<u8>> {
+    FUENTES_EMBEBIDAS.iter().find(|(n, _)| *n == nombre)
+        .map(|(_, b64)| decodificar_b64(b64))
+}
 const MAX_FUENTE: u64 = 4 * 1024 * 1024;
 
 fn fuente_permitida(nombre: &str) -> Option<&'static str> {
@@ -1259,6 +1230,36 @@ fn fuente_permitida(nombre: &str) -> Option<&'static str> {
         return None;
     };
     if FUENTES_UI.iter().any(|f| bajo.contains(f)) { Some(ctype) } else { None }
+}
+
+/// Directorio de fuentes empaquetado: `shell-html/fonts` (propias)
+/// o `assets/fonts` (Outfit/Inter OFL de respaldo) junto al repo
+/// (crate/../../assets/fonts), junto al ejecutable o en el cwd.
+/// Solo cuenta si contiene alguna fuente permitida; si no, None y el
+/// fallback del sistema se declara en /api/fonts (nunca en silencio).
+fn dir_fuentes_empaquetadas() -> Option<PathBuf> {
+    let mut candidatos = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fonts"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidatos.push(dir.join("assets/fonts"));
+            candidatos.push(dir.join("../assets/fonts"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidatos.push(cwd.join("assets/fonts"));
+    }
+    candidatos.into_iter().find(|dir| {
+        std::fs::read_dir(dir).map(|rd| rd.filter_map(|e| e.ok()).any(|e| {
+            fuente_permitida(&e.file_name().to_string_lossy()).is_some()
+        })).unwrap_or(false)
+    })
+}
+
+/// EDIT_UI_FONT_DIR/--font-dir manda; sin él, shell-html/fonts
+/// empaquetado; sin archivos en ninguno, None = fallback declarado.
+fn resolver_font_dir(explicito: Option<PathBuf>) -> Option<PathBuf> {
+    explicito.or_else(dir_fuentes_empaquetadas)
 }
 
 impl Puente {
@@ -1388,12 +1389,24 @@ impl Puente {
                 Err(e) => return (422, self.error(format!("raíz de medios inválida {}: {e}", raiz.display()))),
             }
         }
-        let ((duracion, has_audio), decision) = match douno_media_io::probe_con_decision(&ruta) {
-            Ok(x) => x,
-            Err(e) => return (422, self.error(format!("probe rechazó el medio {}: {e}", ruta.display()))),
+        // Probe real primero (cámara/reconocimiento: geometría, fps,
+        // códecs, duración); ffprobe solo como excepción declarada si
+        // el probe propio no mide duración en este archivo.
+        let probe_real = probe_import(&ruta).ok();
+        let ((duracion, has_audio), decision) = match &probe_real {
+            Some(pr) => ((pr.duracion, pr.has_audio), douno_media_io::motor::Decision {
+                motor: douno_media_io::motor::Motor::Nativo, excepcion: false,
+                motivo: format!("probe propio: {}", pr.descripcion),
+            }),
+            None => match douno_media_io::probe_con_decision(&ruta) {
+                Ok(x) => x,
+                Err(e) => return (422, self.error(format!(
+                    "archivo corrupto o no es material de edición: {} ({e})", ruta.display()))),
+            },
         };
         if duracion == 0 {
-            return (422, self.error(format!("medio sin duración sondeada: {}", ruta.display())));
+            return (422, self.error(format!(
+                "archivo corrupto o truncado: {} sin duración medible; no se registra", ruta.display())));
         }
         let hash = match douno_media_io::hash(&ruta) {
             Ok(h) => h,
@@ -1413,7 +1426,7 @@ impl Puente {
                 map: ClipMap {
                     schema: SCHEMA,
                     hash: hash.clone(),
-                    analyzer: format!("edit-puente registro real (probe {motor_probe})"),
+                    analyzer: match &probe_real { Some(pr) => format!("edit-puente registro real {}", pr.resumen()), None => format!("edit-puente registro real (probe {motor_probe})") },
                     duration: duracion,
                     motion: vec![],
                     scene_candidates: vec![],
@@ -1463,6 +1476,7 @@ impl Puente {
         b["applied"] = json!(ya.is_none() || clip_id.is_some());
         b["ya_registrado"] = json!(ya.is_some());
         b["motor_probe"] = json!(motor_probe);
+        b["probe"] = probe_real.as_ref().map(|pr| pr.json()).unwrap_or(Value::Null);
         b["motivo_probe"] = json!(decision.motivo);
         b["clip_id"] = json!(clip_id);
         if let Some(a) = asset { b["media"] = self.media_json(&a); }
@@ -1553,6 +1567,50 @@ impl Puente {
         }
     }
 
+
+    /// Entrega la imagen real del clip de vídeo superior en
+    /// `frame` como content block PNG acotado: asset PPM directo
+    /// (declarado imagen fija) o frame decodificado del visor
+    /// (Preview propio). Hueco/sin archivo = Err nombrado.
+    fn entregar_frame(
+        &mut self,
+        acc: &mut MediaAcc,
+        kind: &str,
+        frame: u64,
+        clips: &[(bool, u64, String, u64, u64, u64)],
+        assets: &[(String, PathBuf)],
+        profile: &OutputProfile,
+        width: u32,
+    ) -> Result<bool, String> {
+        let clip = clips.iter().rev()
+            .find(|(video, _, _, start, frames, _)| *video && *start <= frame && frame < start + frames)
+            .ok_or_else(|| format!("hueco sin clip de video en el frame {frame}: no se inventa imagen"))?;
+        let (_, _, asset_id, start, _, source_start) = clip.clone();
+        let path = assets.iter().find(|(id, _)| *id == asset_id).map(|(_, p)| p.clone());
+        if let Some(path) = &path {
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ppm")) && path.exists() {
+                let (w, h, rgb) = leer_ppm(path)?;
+                // Imagen fija: se reduce al ancho pedido declarado.
+                let (dw, dh, drgb) = douno_core::mcp_contract::downscale_rgb(w, h, &rgb, width as usize);
+                return Ok(push_rgb_image(acc, kind, frame, dw, dh, &drgb,
+                    "asset PPM real (imagen fija del asset, no frame decodificado de video)"));
+            }
+        }
+        let sample = source_start + profile.samples_at(frame - start);
+        let h = ((width * profile.height.max(1)) / profile.width.max(1)).clamp(90, 720) & !1;
+        let w = width.clamp(160, 1280) & !1;
+        let png = self.frame_png(&asset_id, sample, w, h).map_err(|(_, m)| m)?;
+        if png.len() <= acc.remaining() {
+            return Ok(acc.push_image(kind, frame, &png, w, h, "frame decodificado del visor (Preview propio)"));
+        }
+        // No cabe: decodificar y reducir geometría declarada.
+        let dec = douno_media_io::png::png_decodificar_rgba(&png)
+            .map_err(|e| format!("PNG del visor no decodificable para reducir: {e}"))?;
+        let rgb: Vec<u8> = dec.rgba.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2]]).collect();
+        Ok(push_rgb_image(acc, kind, frame, dec.ancho as usize, dec.alto as usize, &rgb,
+            "frame decodificado del visor, geometria reducida por presupuesto"))
+    }
+
     /// GET /api/fonts — estado honesto de fuentes UI.
     fn fuentes_json(&self) -> Value {
         let mut presentes: Vec<String> = vec![];
@@ -1570,17 +1628,34 @@ impl Puente {
                 }
             }
         }
+        for (nombre, _) in FUENTES_EMBEBIDAS {
+            if !presentes.iter().any(|n| n == nombre) {
+                presentes.push(nombre.to_string());
+            }
+        }
         presentes.sort();
         licencias.sort();
+        let esperadas = ["EdiTGeo", "EdiTUI", "EdiTMono"];
+        let faltantes: Vec<&str> = esperadas.iter().copied()
+            .filter(|f| !presentes.iter().any(|n| n.to_ascii_lowercase().contains(&f.to_ascii_lowercase())))
+            .collect();
+        let origen = match &self.font_dir {
+            None => "sin-directorio",
+            Some(d) if d.ends_with("fonts") => "empaquetado shell-html/fonts o assets/fonts",
+            Some(_) => "EDIT_UI_FONT_DIR/--font-dir",
+        };
         let mut b = self.base();
         b["dir"] = json!(self.font_dir.as_ref().map(|d| d.display().to_string()));
+        b["origen"] = json!(origen);
         b["presentes"] = json!(presentes);
+        b["esperadas"] = json!(esperadas);
+        b["faltantes"] = json!(faltantes);
         b["licencias_junto_a_fuentes"] = json!(licencias);
         b["fallback"] = json!(presentes.is_empty());
         b["nota"] = json!(if presentes.is_empty() {
-            "sin archivos Outfit/Inter/mono en EDIT_UI_FONT_DIR: la shell usa el fallback del sistema, declarado; no se empaqueta fuente sin archivo presente y licencia junto a ella"
+            "sin fuentes EdiT propias en el directorio: la shell usa el fallback del sistema, declarado"
         } else {
-            "fuentes servidas desde EDIT_UI_FONT_DIR en /fonts/<archivo>; licencia = archivo junto a ellas en ese directorio"
+            "fuentes propias EdiT Geo/UI/Mono (OFL 1.1, OFL.txt junto a ellas) servidas en /fonts/<archivo>; Outfit/Inter solo respaldo"
         });
         b
     }
@@ -1592,19 +1667,22 @@ impl Puente {
             return (404, "application/json; charset=utf-8",
                 serde_json::to_vec(&self.error(format!("fuente no permitida: {nombre}"))).unwrap_or_default());
         };
-        let Some(dir) = &self.font_dir else {
-            return (404, "application/json; charset=utf-8",
-                serde_json::to_vec(&self.error("EDIT_UI_FONT_DIR sin configurar: fallback del sistema declarado".into())).unwrap_or_default());
-        };
-        let ruta = dir.join(nombre);
-        match std::fs::metadata(&ruta) {
-            Ok(m) if m.is_file() && m.len() <= MAX_FUENTE => match std::fs::read(&ruta) {
-                Ok(bytes) => (200, ctype, bytes),
-                Err(e) => (500, "application/json; charset=utf-8",
-                    serde_json::to_vec(&self.error(format!("no se pudo leer la fuente {nombre}: {e}"))).unwrap_or_default()),
-            },
-            _ => (404, "application/json; charset=utf-8",
-                serde_json::to_vec(&self.error(format!("fuente no presente en EDIT_UI_FONT_DIR: {nombre}"))).unwrap_or_default()),
+        if let Some(dir) = &self.font_dir {
+            let ruta = dir.join(nombre);
+            if let Ok(m) = std::fs::metadata(&ruta) {
+                if m.is_file() && m.len() <= MAX_FUENTE {
+                    return match std::fs::read(&ruta) {
+                        Ok(bytes) => (200, ctype, bytes),
+                        Err(e) => (500, "application/json; charset=utf-8",
+                            serde_json::to_vec(&self.error(format!("no se pudo leer la fuente {nombre}: {e}"))).unwrap_or_default()),
+                    };
+                }
+            }
+        }
+        match fuente_embebida(nombre) {
+            Some(bytes) => (200, ctype, bytes),
+            None => (404, "application/json; charset=utf-8",
+                serde_json::to_vec(&self.error(format!("fuente no presente ni embebida: {nombre}"))).unwrap_or_default()),
         }
     }
 }
@@ -1630,8 +1708,6 @@ impl Puente {
 const AI_V: u64 = 1;
 const MAX_PLAN_OPS: usize = 64;
 const MAX_HISTORIAL: usize = 128;
-const MOTIVO_RESEARCH: &str =
-    "puente sin red ni navegador: investiga fuera y registra el hallazgo con research.note";
 
 /// Tokens aproximados (chars/4, aquí bytes/4: el JSON compacto es
 /// casi todo ASCII). Estimación declarada, no tokenizador exacto.
@@ -1666,26 +1742,6 @@ fn con_medicion(mut v: Value, ref_b: usize, extra: Value) -> Value {
     v
 }
 
-fn arg<'a>(a: &'a Value, claves: &[&str]) -> Option<&'a Value> {
-    claves.iter().find_map(|k| a.get(*k))
-}
-fn arg_u64(a: &Value, claves: &[&str]) -> Option<u64> {
-    arg(a, claves).and_then(|v| v.as_u64())
-}
-fn arg_i64(a: &Value, claves: &[&str]) -> Option<i64> {
-    arg(a, claves).and_then(|v| v.as_i64())
-}
-fn arg_bool(a: &Value, claves: &[&str]) -> Option<bool> {
-    arg(a, claves).and_then(|v| {
-        v.as_bool()
-            .or_else(|| v.as_u64().map(|n| n != 0))
-            .or_else(|| v.as_str().map(|s| matches!(s, "true" | "1" | "si" | "sí")))
-    })
-}
-fn arg_str<'a>(a: &'a Value, claves: &[&str]) -> Option<&'a str> {
-    arg(a, claves).and_then(|v| v.as_str())
-}
-
 /// Una capacidad del catálogo: (código, dominio, intención, args,
 /// precondiciones, efecto, reversible, tokens est., estado, sinónimos).
 /// Args: `nombre:tipo[rango]unidad`, `?` = opcional. Unidades:
@@ -1696,7 +1752,7 @@ const CATALOGO: &[(&str, &str, &str, &str, &str, &str, bool, u64, &str, [&str; 2
     ("ed.trk-", "ed", "quitar pista con sus clips", "t:u64,cf:1", "pista existe, sin clips bloqueados; cf=confirm", "-1 pista", true, 12, "aplica", ["quitar pista,borrar pista", "remove track,delete track"]),
     ("ed.rename", "ed", "renombrar pista", "t:u64,nombre:str", "pista existe", "params[timeline|track:t|name]=nombre", true, 10, "aplica", ["renombrar pista,nombre pista", "rename track"]),
     ("au.trk", "au", "pista: gain/pan/mute/solo", "t:u64,n:gain_db|pan|mute|solo,v:val", "pista existe; rango motor", "params[audio|track:t|n]=v; consumidor mezcla", true, 12, "aplica", ["mute pista,solo pista,volumen pista", "track mute,track solo"]),
-    ("ed.import", "ed", "importar material (y4m/wav con probe propio)", "path:str,id?:str", "archivo existe .y4m|.wav; id libre", "+1 asset journalado (AddAsset)", true, 16, "aplica", ["importar,anadir material,importar video", "import,add media"]),
+    ("ed.import", "ed", "importar material con probe real (mp4/mov/mkv/webm/y4m/wav/audio/imagen)", "path:str,id?:str", "archivo de material legible; id libre; corrupto=no-material rechaza nombrado", "+1 asset journalado (AddAsset) con geometria/fps/duracion/codec medidos y sha256", true, 16, "aplica", ["importar,anadir material,importar video", "import,add media"]),
     ("ed.ins", "ed", "insertar clip", "t:u64,id:u64,as:str|idx,s:u64f,f:u64f>0,ss?:u64s,lk?:bool", "pista y asset existen; sin solape; rango fuente dentro del asset", "+1 clip", true, 22, "aplica", ["insertar,meter clip", "insert,add clip"]),
     ("ed.rm", "ed", "quitar clip", "t:u64,c:u64,cf:1", "clip existe y no bloqueado; cf=confirm obligatorio", "-1 clip", true, 12, "aplica", ["borrar,quitar,eliminar clip", "remove,delete clip"]),
     ("ed.mv", "ed", "mover clip", "t:u64,c:u64,s:u64f", "clip no bloqueado; destino sin solape", "c.s=s", true, 12, "aplica", ["mover,desplazar", "move,shift clip"]),
@@ -1721,14 +1777,14 @@ const CATALOGO: &[(&str, &str, &str, &str, &str, &str, bool, u64, &str, [&str; 2
     ("ed.trans", "ed", "transicion en corte del clip", "c:u64,k:str,f:u64f", "clip existe; f>0", "params[timeline|clip:c|transition]=k, transition_frames=f", true, 14, "aplica", ["transicion,disolucion", "transition,dissolve"]),
     ("ed.speed", "ed", "velocidad/retime del clip (1=normal,-1=reversa)", "c:u64,v:num!=0", "clip existe; |v| en (0,16]", "params[timeline|clip:c|speed]=v", true, 12, "aplica", ["velocidad,camara lenta,reversa", "speed,retime,reverse"]),
     ("ed.sel", "ed", "seleccion y playhead compartidos", "c?:u64,at?:u64f", "al menos uno", "params[proyecto|proyecto|selection/playhead]", true, 10, "aplica", ["seleccionar,playhead,cabezal", "select,playhead"]),
-    ("fx.add", "vx", "anadir efecto a la pila del clip (null quita)", "c:u64,fx:str,v?:val", "clip existe; fx no vacio", "params[vfx|clip:c|fx:nombre]=v|true", true, 14, "aplica", ["efecto,anadir efecto,pila", "effect,add effect,stack"]),
+    ("fx.add", "vx", "anadir efecto a la pila del clip (null quita)", "c:u64,fx:str,v?:num|bool|{json},cantidad?:0..1,color?,pluma?", "clip existe; fx keying/mascara/grano o pila desenfoque/vineta/nitidez/glitch...", "params[vfx|clip:c|fx:nombre]=v|true + fx:nombre:campo; consumidor efectos/fx_clip/grano", true, 14, "aplica", ["efecto,anadir efecto,pila", "effect,add effect,stack"]),
     ("fx.byp", "vx", "bypass/activar efecto de la pila", "c:u64,fx:str,on:bool", "efecto declarado con fx.add", "params[vfx|clip:c|fx:nombre:bypass]=!on", true, 12, "aplica", ["bypass,desactivar efecto", "bypass,disable effect"]),
     ("mo.kf", "mo", "keyframe de propiedad en frame (null borra)", "tgt:str,prop:str,at:u64f,v:val", "prop no vacia", "params[motion|tgt|kf:prop@at]=v", true, 14, "aplica", ["keyframe,clave,animar", "keyframe,animate"]),
-    ("mo.layer", "mo", "capa motion/precomp (null borra)", "id:str,v?:val", "id no vacio", "params[motion|proyecto|layer:id]=v|true", true, 12, "aplica", ["capa,precomposicion", "layer,precomp"]),
+    ("mo.layer", "mo", "capa motion (null borra)", "id:str,k?:solido|elipse|linea|texto|humo|degradado,v?:val|{json},tipo?,color?,opacidad?,x?,y?,ancho?,alto?,texto?,inicio?,fin?,tgt?", "id no vacio", "params[motion|tgt|layer:id]=v|k + layer:id:campo; consumidor capas_motion", true, 12, "aplica", ["capa,precomposicion", "layer,precomp"]),
     ("sub.cue", "ex", "cue de subtitulo (null borra)", "id:str,s:u64f,f:u64f,txt:str", "f>0; txt no vacio", "params[subtitulos|cue:id|start/frames/text]", true, 16, "aplica", ["subtitulo,cue,texto", "subtitle,caption,cue"]),
     ("au.bus", "au", "bus de mezcla: gain/pan/mute/solo", "bus:str,n:gain_db|pan|mute|solo,v:val", "rango motor", "params[mezcla|bus:bus|n]=v", true, 12, "aplica", ["bus,mezclador,mute,solo", "bus,mixer,mute,solo"]),
-    ("vx.node", "vx", "nodo VFX del grafo (null borra)", "id:str,k:str,v?:val", "id/k no vacios", "params[vfx|proyecto|node:id]=k", true, 14, "aplica", ["nodo,grafo vfx", "node,vfx graph"]),
-    ("d3.obj", "d3", "objeto 3D de la escena (null borra)", "id:str,k:str,v?:val", "id/k no vacios", "params[3d|proyecto|obj:id]=k", true, 14, "aplica", ["objeto 3d,escena", "3d object,scene"]),
+    ("vx.node", "vx", "nodo VFX del grafo (null borra)", "id:str,k?:keying|luma|mascara|grano|pila,v?:val|{json},cantidad?:0..1,color?,pluma?,tgt?", "id no vacio; k o tipo/cantidad", "params[vfx|tgt|node:id]=k + node:id:campo; consumidor efectos/fx_clip/grano", true, 14, "aplica", ["nodo,grafo vfx", "node,vfx graph"]),
+    ("d3.obj", "d3", "objeto 3D de la escena (null borra)", "id:str,k?:cubo|esfera|cilindro|cono|toro|plano,v?:val|{json},primitiva?,material?,pos?:[x,y,z],escala?,color?,tgt?", "id no vacio; primitiva resoluble (mesh sin geometria abstiene)", "params[3d|tgt|obj:id]=k + obj:id:campo; consumidor escenas3d", true, 14, "aplica", ["objeto 3d,escena", "3d object,scene"]),
 
 ];
 
@@ -1738,15 +1794,17 @@ const CATALOGO: &[(&str, &str, &str, &str, &str, &str, bool, u64, &str, [&str; 2
 /// Se invocan por POST /api/ai/ecap {c,a,base_rev?} o MCP edit_ecap;
 /// las mutaciones también entran en planes (atómicas con ed.*).
 const ECAP: &[(&str, &str, &str, &str)] = &[
-    ("research.note", "n:str,v:str,tgt?:str", "aplica", "registra hallazgo/fuente suministrada en params research|tgt|n"),
-    ("research.query", "q:str", "abst", "sin red en el puente; alt research.note"),
-    ("ref.set", "n:str,v:val", "aplica", "perfil de referencia (ritmo/paleta/...) en params ref|proyecto|n; sin copiar contenido"),
-    ("ref.get", "", "lee", "perfil ref.* guardado"),
+    ("research.note", "titulo:str,texto:str,fuente:str,conf?:0..1,decision?:adaptar|descartar|observar,id?,tgt?,evidencia? | legado n:str,v:str", "aplica", "investigacion del agente registrada con fuente/procedencia/confianza/decision en params+memoria operativa; EdiT sin red, texto acotado sin copias"),
+    ("research.query", "q:str,lim?:1..32", "lee", "consulta compacta ordenada en research/ref(AV Signature)/sem/mem/intent/plan y catalogo; hits con decision/confianza"),
+    ("research.get", "id?:str", "lee", "registros research.* compactos o uno completo por id"),
+    ("ref.profile", "asset:str,nombre?:str,id?:str,decision?:adaptar|descartar|observar,rasgos?:{clave:decision}", "aplica", "AV Signature medida desde asset registrado: ritmo/cortes/paleta/loudness/evidencias temporales/rasgos, journalada troceada+memoria audiovisual; sin copiar contenido"),
+    ("ref.set", "id:str,rasgo:str|*,decision:adaptar|descartar|observar,conf? | legado n:str,v:val", "aplica", "decision por rasgo de una firma AV (reescribe su journal) o param ref legado"),
+    ("ref.get", "id?:str,compacto?:1", "lee", "firmas AV compactas, una completa por id, + params ref legados"),
     ("intent.set", "meta:str,prot?:[clave]", "aplica", "meta del video + variables protegidas en params intent|proyecto|*"),
     ("intent.get", "", "lee", "meta viva + protegidos y sus valores"),
-    ("perception.get", "lv:0..6,tgt?:asset|clip:N,at?:u64f", "lee", "percepcion selectiva sobre proyecto/assets reales; sin datos=abst nombrada"),
-    ("sem.set", "tgt:str,n:str,v:val", "aplica", "etiqueta semantica suministrada en params sem|tgt|n"),
-    ("sem.get", "tgt?:str", "lee", "sem.* guardado; entidades solo si hay datos"),
+    ("perception.get", "lv:0..6,tgt?:asset|clip:N,at?:u64f,media?:bool,media_bytes?:u64<=1048576,frag_s?:1..8", "lee", "percepcion selectiva + media real embebida lv3 imagenes PNG, lv5 fragmento frames+WAV, lv6 ambos (content blocks MCP); sin datos=abst nombrada"),
+    ("sem.set", "kind:persona|evento|relacion|objeto|accion|lugar|escena,nombre:str,tgt?:clip:N|asset:id|ref:id|proyecto,conf?,decision?,proc?,de/rel/a si relacion,evidencia?[{ini_f,fin_f}] | legado tgt,n,v", "aplica", "entidad/relacion narrativa suministrada con procedencia/confianza/decision/evidencia en params+memoria creativa; nunca inventada"),
+    ("sem.get", "id?:str,kind?:str,decision?:str,tgt?:str", "lee", "registros sem.* compactos filtrables o uno completo + etiquetas legadas; sin datos abstiene nombrado"),
     ("plan.set", "goal:str,steps?:[str]", "aplica", "plan declarado en params plan|proyecto|goal/pasos"),
     ("plan.get", "", "lee", "plan.* guardado"),
     ("cap.require", "c:cod", "lee", "limites y alternativas de una capacidad"),
@@ -1755,22 +1813,26 @@ const ECAP: &[(&str, &str, &str, &str)] = &[
     ("exec.log", "since?:seq", "lee", "operaciones IA aplicadas + elementos usados, delta por seq"),
     ("eval.q", "I,R,N,E,T,C:0..1|dims:{dim:0..1},w?:{wi,wr,wn,we,wt,wc},store?:1", "lee", "Q=wiI+wrR+wnN+weE+wtT-wcC; store=1 journala eval|proyecto|q"),
     ("rev.delta", "base_rev,vars:{dom|tgt|n:v}|[{d,tgt,n,v}],allow_partial?", "aplica", "direccion incremental: solo variables afectadas, respeta protegidos"),
-    ("budget.set", "tk_max:num", "aplica", "limite de tokens en params budget|proyecto|tk_max"),
-    ("budget.get", "", "lee", "bytes/~tk medidos de la sesion IA + limite y resto"),
+    ("budget.set", "tk_max:num", "aplica", "limite integral de tokens en params budget|proyecto|tk_max; sobre el limite mutaciones y percepcion lv>=2 se bloquean (lecturas y budget.set nunca)"),
+    ("budget.get", "", "lee", "libro integral por fase: catalogo/estado/delta/percepcion texto+media/plan/ecap/herramienta/razonamiento/reporte, formulas declaradas, total proyecto/sesion, resto y reporte compacto"),
+    ("budget.usage", "input_tk?,output_tk?,razonamiento_tk?,fuente:str", "lee", "usage declarado por el agente (su proveedor); solo razonamiento suma al total integral, nunca inventado; sin reporte=sin_reportar"),
 ];
 
-/// 22 dimensiones de evaluación ECAP agrupadas en I/R/N/E/T/C.
-const DIM22: &[(&str, &str)] = &[
-    ("I", "intencion,claridad,coherencia"),
-    ("R", "ritmo,cortes,estructura,progresion"),
-    ("N", "novedad,estilo,identidad"),
-    ("E", "emocion,energia,impacto"),
-    ("T", "color,audio,motion,vfx,3d"),
-    ("C", "costo_tokens,tiempo,riesgo_tecnico,perdida"),
-];
-const PESOS_Q: [(&str, f64); 6] = [
-    ("wi", 0.25), ("wr", 0.20), ("wn", 0.15), ("we", 0.20), ("wt", 0.20), ("wc", 0.20),
-];
+/// Parsea el campo `usage` declarado por el agente (su proveedor
+/// se lo da; EdiT nunca lo inventa). Acepta input_tk|input,
+/// output_tk|output, razonamiento_tk|reasoning_tk, fuente|source.
+fn usage_de(v: &Value) -> Option<Result<UsageReportado, String>> {
+    let u = v.get("usage")?;
+    let num = |claves: &[&str]| claves.iter().find_map(|k| u.get(*k)).and_then(|x| x.as_u64());
+    let usage = UsageReportado {
+        input_tk: num(&["input_tk", "input"]),
+        output_tk: num(&["output_tk", "output"]),
+        razonamiento_tk: num(&["razonamiento_tk", "reasoning_tk", "razonamiento"]),
+        fuente: u.get("fuente").or_else(|| u.get("source"))
+            .and_then(|x| x.as_str()).unwrap_or("").to_string(),
+    };
+    Some(usage.validar().map(|()| usage))
+}
 
 fn tk_de_codigo(c: &str) -> u64 {
     CATALOGO.iter().find(|e| e.0 == c).map(|e| e.7).unwrap_or(16)
@@ -1791,6 +1853,7 @@ impl Puente {
             ai_calls: 0,
             ai_req_b: 0,
             ai_resp_b: 0,
+            ledger: TokenLedger::nuevo("proyecto", "sesion-puente"),
             contexto: Value::Null,
             media_root: None,
             font_dir: None,
@@ -1798,6 +1861,14 @@ impl Puente {
             persistencia_error: None,
         };
         p.cargar_estado();
+        if p.ledger.proyecto == "proyecto" {
+            p.ledger.proyecto = p.session.project().tone.clone();
+        }
+        if p.ledger.sesion == "sesion-puente" {
+            p.ledger.sesion = p.session_dir.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "sesion-puente".to_string());
+        }
         p.registrar_estado();
         p
     }
@@ -1839,6 +1910,19 @@ impl Puente {
         self.ai_calls = v.get("ai_calls").and_then(|x| x.as_u64()).unwrap_or(0);
         self.ai_req_b = v.get("ai_req_b").and_then(|x| x.as_u64()).unwrap_or(0);
         self.ai_resp_b = v.get("ai_resp_b").and_then(|x| x.as_u64()).unwrap_or(0);
+        match v.get("ledger").and_then(|x| serde_json::from_value::<TokenLedger>(x.clone()).ok()) {
+            Some(l) => self.ledger = l,
+            // Migración honesta: contadores viejos sin fase entran
+            // como "otro" declarado, no se reparten inventando.
+            None if self.ai_calls > 0 => {
+                let (c, rq, rp) = (self.ai_calls, self.ai_req_b, self.ai_resp_b);
+                for _ in 0..c {
+                    self.ledger.registrar_texto(Fase::Otro, "migracion contadores previos sin fase", 0, 0);
+                }
+                self.ledger.registrar_texto(Fase::Otro, "migracion bytes previos", rq, rp);
+            }
+            None => {}
+        }
         self.contexto = v.get("contexto").cloned().unwrap_or(Value::Null);
         self.historial = arr("historial")
             .into_iter()
@@ -1870,6 +1954,7 @@ impl Puente {
             "ai_calls": self.ai_calls,
             "ai_req_b": self.ai_req_b,
             "ai_resp_b": self.ai_resp_b,
+            "ledger": serde_json::to_value(&self.ledger).unwrap_or(Value::Null),
             "contexto": self.contexto,
             "historial": historial,
         });
@@ -2006,7 +2091,7 @@ impl Puente {
             ])).collect::<Vec<_>>(),
             "abn": self.abst_seq,
             "ctx": self.contexto,
-            "meta": texto_param(p, "intent|proyecto|meta"),
+            "meta": texto_param(&p.params, "intent|proyecto|meta"),
         });
         if !p.params.is_empty() {
             // pm=[[clave domain|target|name, valor],...] solo si hay.
@@ -2054,7 +2139,7 @@ impl Puente {
                   "pre":"precondiciones","ef":"efecto","rv":"reversible (undo)","tk":"tokens est. por op",
                   "st":"aplica|abst","why":"motivo abstencion","syn":"[es,en]"},
             "u": {"f":"frame@fps pf","s":"muestra audio","t":"track id","c":"clip id","as":"asset id|indice en as[]"},
-            "plan": {"POST /api/ai/plan": "{goal?,base_rev,ops:[{c,a}],dry_run?,allow_partial?,confirm?}",
+            "plan": {"POST /api/ai/plan": "{goal?,base_rev,ops:[{c,a}],dry_run?,allow_partial?,confirm?,usage?:{input_tk?,output_tk?,razonamiento_tk?,fuente}}",
                      "atomic": "ed.*+param+ecap-mut en 1 rev via Session::edit; jr.* solo; abst/err no aplica parcial salvo allow_partial",
                      "rm": "ed.rm exige confirm:true o a.cf=1"},
             "state_f": {"GET /api/ai/state?since=rev&ab=seq": "delta o snapshot compacto",
@@ -2065,7 +2150,7 @@ impl Puente {
             "dim22": DIM22.iter().map(|(g, ds)| json!([g, ds])).collect::<Vec<_>>(),
             "q": "Q(x)=wiI+wrR+wnN+weE+wtT-wcC, I..C en 0..1 (o dims dim22), w def wi.25 wr.2 wn.15 we.2 wt.2 wc.2",
             "cap": "cap.require{c} -> limites+alternativas por capacidad",
-            "perc": "perception.get lv0 metadatos|1 estructura/cortes|2 ritmo/escenas/loudness medido de WAV real|3 frames-ref+pixeles medidos de PPM real|4 entidades/sem|5 transcripcion/fragmentos|6 detalle; sin datos=abst nombrada en abs[]; video comprimido: pixeles en MCP nativo project_perception",
+            "perc": "perception.get lv0 metadatos|1 estructura/cortes|2 ritmo/escenas/loudness medido de WAV real|3 imagenes PNG reales embebidas (visor/PPM)+pixeles medidos|4 entidades/sem|5 fragmento frames+WAV embebido+transcripcion|6 imagenes+fragmento+detalle; media/media_bytes/frag_s acotan; sin datos=abst nombrada en abs[]",
             "mcp": "POST /mcp tools/list|tools/call edit_catalog|edit_state|edit_plan|edit_apply|edit_ecap; GET /api/mcp/manifest",
             "contrato": contrato_compartido(),
             "ops": ops,
@@ -2162,6 +2247,15 @@ impl Puente {
         if let Some(g) = req.get("goal") {
             if g.as_str().map(|s| s.chars().count() > 200).unwrap_or(true) {
                 return fallo(400, "goal debe ser string de <=200 caracteres");
+            }
+        }
+        // Usage declarado por el agente: se registra tal cual
+        // (razonamiento suma al integral); inválido = 400, no se
+        // inventa ni se traga.
+        if let Some(u) = usage_de(req) {
+            match u {
+                Ok(usage) => { let _ = self.ledger.registrar_usage("usage en plan", usage); }
+                Err(e) => return fallo(400, &format!("usage invalido: {e}")),
             }
         }
         let dry = forzar_dry.unwrap_or_else(|| {
@@ -2470,16 +2564,90 @@ impl Puente {
         (200, con_medicion(v, self.ref_verboso(), json!({})))
     }
 
-    /// GET /api/ai/budget — bytes/~tk medidos (esta ejecución) +
-    /// límite persistido budget|proyecto|tk_max si existe. Los
-    /// contadores son hasta la llamada anterior; `m` mide esta.
+    /// Clasifica un intercambio IA/MCP/media en el libro integral.
+    /// Se llama al cerrar `handle`, con los bytes reales de
+    /// petición y respuesta; la media PNG tokeniza por resolución
+    /// (fórmula declarada), no por peso del archivo.
+    fn contabilizar(&mut self, method: &str, raw_path: &str, body: &[u8], r: &(u16, &'static str, Vec<u8>)) {
+        let path = raw_path.split('?').next().unwrap_or("/");
+        if let Some(ParamValue::Num { v }) =
+            self.session.project().params.get("budget|proyecto|tk_max")
+        {
+            self.ledger.tk_max = Some(*v as u64);
+        }
+        if (path == "/api/frame" || path == "/api/viewer") && r.1 == "image/png" {
+            let w = query_u64(raw_path, "w").unwrap_or(960) as u32;
+            let h = query_u64(raw_path, "h").unwrap_or(540) as u32;
+            self.ledger.registrar_media(
+                &format!("{method} {path} {w}x{h}"),
+                body.len() as u64,
+                r.2.len() as u64,
+                vec![MediaItem::imagen(w, h)],
+            );
+            return;
+        }
+        let cuerpo: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let fase_ecap = |c: &str| match c {
+            "perception.get" => Fase::PercepcionTexto,
+            "budget.get" | "budget.usage" => Fase::Reporte,
+            _ => Fase::Ecap,
+        };
+        let (fase, detalle) = match path {
+            "/api/ai/catalog" => (Fase::Catalogo, String::new()),
+            "/api/ai/state" => (
+                if query_u64(raw_path, "since").is_some() { Fase::Delta } else { Fase::Estado },
+                String::new(),
+            ),
+            "/api/ai/perception" => (Fase::PercepcionTexto, format!(" lv={}", query_str(raw_path, "lv").unwrap_or_default())),
+            "/api/ai/plan" => (Fase::Plan, String::new()),
+            "/api/ai/budget" => (Fase::Reporte, String::new()),
+            "/api/ai/exec" => (Fase::Ecap, " exec.log".to_string()),
+            "/api/ai/ecap" => {
+                let c = cuerpo.get("c").and_then(|x| x.as_str()).unwrap_or("");
+                (fase_ecap(c), format!(" {c}"))
+            }
+            "/api/mcp/manifest" => (Fase::Herramienta, " manifest".to_string()),
+            "/mcp" => {
+                let metodo = cuerpo.get("method").and_then(|x| x.as_str()).unwrap_or("");
+                if metodo != "tools/call" {
+                    (Fase::Herramienta, format!(" {metodo}"))
+                } else {
+                    let nombre = cuerpo.pointer("/params/name").and_then(|x| x.as_str()).unwrap_or("");
+                    let args = cuerpo.pointer("/params/arguments").cloned().unwrap_or(Value::Null);
+                    let fase = match nombre {
+                        "edit_catalog" => Fase::Catalogo,
+                        "edit_state" => {
+                            if args.get("since").is_some() { Fase::Delta } else { Fase::Estado }
+                        }
+                        "edit_plan" | "edit_apply" => Fase::Plan,
+                        "edit_ecap" => fase_ecap(
+                            args.get("ecap").unwrap_or(&args).get("c")
+                                .and_then(|x| x.as_str()).unwrap_or(""),
+                        ),
+                        _ => Fase::Herramienta,
+                    };
+                    (fase, format!(" {nombre}"))
+                }
+            }
+            _ => (Fase::Otro, String::new()),
+        };
+        self.ledger.registrar_texto(
+            fase,
+            &format!("{method} {path}{detalle}"),
+            body.len() as u64,
+            r.2.len() as u64,
+        );
+    }
+
+    /// GET /api/ai/budget — libro integral por fase + límite.
+    /// Los contadores son hasta la llamada anterior; esta respuesta
+    /// se contabiliza como fase `reporte` al cerrar.
     fn sobre_budget(&self) -> Option<u64> {
         let limite = match self.session.project().params.get("budget|proyecto|tk_max") {
             Some(ParamValue::Num { v }) => *v as u64,
             _ => return None,
         };
-        let total = tk_aprox((self.ai_req_b + self.ai_resp_b) as usize) as u64;
-        if total > limite { Some(limite) } else { None }
+        if self.ledger.tk_total() > limite { Some(limite) } else { None }
     }
 
     fn ai_budget(&self) -> Value {
@@ -2488,18 +2656,42 @@ impl Puente {
             Some(ParamValue::Num { v }) => Some(*v as u64),
             _ => None,
         };
-        let resp_tk = tk_aprox(self.ai_resp_b as usize) as u64;
+        let l = &self.ledger;
+        let fases: Vec<Value> = Fase::TODAS.iter()
+            .map(|f| (*f, l.totales(*f)))
+            .filter(|(_, t)| t.calls > 0)
+            .map(|(f, t)| json!([f.clave(), t.calls, t.req_b, t.resp_b, t.bytes(), t.tk_texto, t.tk_media, t.tk()]))
+            .collect();
         let mut v = json!({
             "v": AI_V, "ok": 1, "r": self.session.status().revision,
             "calls": self.ai_calls,
             "req_b": self.ai_req_b, "req_tk": tk_aprox(self.ai_req_b as usize),
-            "resp_b": self.ai_resp_b, "resp_tk": resp_tk,
-            "tk_max": limite, "total_tk": tk_aprox((self.ai_req_b + self.ai_resp_b) as usize),
-            "nota": "~tk=bytes/4 aprox; contadores persistidos en puente-estado.json, hasta la llamada anterior; m mide esta respuesta",
+            "resp_b": self.ai_resp_b, "resp_tk": tk_aprox(self.ai_resp_b as usize),
+            "tk_max": limite, "total_tk": l.tk_total(),
+            "proyecto": l.proyecto, "sesion": l.sesion,
+            "medido_tk": l.tk_medido(),
+            "razonamiento_tk": l.usage_razonamiento_tk,
+            "total_parcial": if l.total_parcial() { 1 } else { 0 },
+            "usage": {
+                "reportes": l.usage_reportes,
+                "input_tk": l.usage_input_tk, "output_tk": l.usage_output_tk,
+                "razonamiento_tk": l.usage_razonamiento_tk,
+                "estado": if l.usage_reportes == 0 { "sin_reportar" } else { "reportado" },
+            },
+            "fases_f": "[fase,calls,req_b,resp_b,bytes,tk_texto,tk_media,tk]",
+            "fases": fases,
+            "formulas": {
+                "texto": douno_core::token_ledger::FORMULA_TEXTO,
+                "imagen": douno_core::token_ledger::FORMULA_IMAGEN,
+                "audio": douno_core::token_ledger::FORMULA_AUDIO,
+                "total": douno_core::token_ledger::REGLA_TOTAL,
+            },
+            "compacto": l.reporte_compacto(),
+            "nota": "libro integral persistido en puente-estado.json (ledger), hasta la llamada anterior; esta respuesta cuenta como reporte; enforcement: sobre tk_max se bloquean mutaciones de plan/ecap y percepcion lv>=2, nunca lecturas ni budget.set",
         });
         if let Some(max) = limite {
-            v["resto_tk"] = json!(max.saturating_sub(tk_aprox((self.ai_req_b + self.ai_resp_b) as usize) as u64));
-            v["sobre_limite"] = json!(if tk_aprox((self.ai_req_b + self.ai_resp_b) as usize) as u64 > max { 1 } else { 0 });
+            v["resto_tk"] = json!(max.saturating_sub(l.tk_total()));
+            v["sobre_limite"] = json!(if l.tk_total() > max { 1 } else { 0 });
         }
         con_medicion(v, self.ref_verboso(), json!({}))
     }
@@ -2520,71 +2712,187 @@ impl Puente {
         if !a.is_object() {
             return salida(400, json!({"v": AI_V, "ok": 0, "r": rev, "e": "a debe ser objeto"}));
         }
+        if let Some(u) = usage_de(req) {
+            match u {
+                Ok(usage) => { let _ = self.ledger.registrar_usage("usage en ecap", usage); }
+                Err(e) => return salida(400, json!({"v": AI_V, "ok": 0, "r": rev,
+                    "e": format!("usage invalido: {e}")})),
+            }
+        }
         let p = self.session.project().clone();
-        // ---- lecturas / cómputo
+        // ---- lecturas ricas b2 (AV Signature/entidades/research
+        // estructurado, solo puente: miden/leen registros) y resto
+        // semantica compartida douno_core::ecap::read (nativo
+        // project_ecap: intent/plan/mem/eval + vista params).
         match c {
-            "intent.get" => {
-                let prot = protegidos(&p);
-                let valores: Vec<Value> = prot
-                    .iter()
-                    .map(|k| json!([k, p.params.get(k).map(param_json)]))
-                    .collect();
-                return salida(200, json!({"v": AI_V, "ok": 1, "r": rev,
-                    "meta": texto_param(&p, "intent|proyecto|meta"),
-                    "prot": prot, "prot_valores": valores}));
+            "budget.usage" => {
+                // a = campos usage directos (o a.usage{...}).
+                let envoltorio = if a.get("usage").is_some() { a.clone() } else { json!({"usage": a}) };
+                return match usage_de(&envoltorio) {
+                    Some(Ok(usage)) => match self.ledger.registrar_usage("budget.usage", usage) {
+                        Ok(_) => salida(200, json!({"v": AI_V, "ok": 1, "r": rev,
+                            "registrado": 1, "compacto": self.ledger.reporte_compacto(),
+                            "total_tk": self.ledger.tk_total(),
+                            "nota": "solo razonamiento suma al integral; input/output se guardan para contrastar"})),
+                        Err(e) => salida(400, json!({"v": AI_V, "ok": 0, "r": rev, "e": e})),
+                    },
+                    Some(Err(e)) => salida(400, json!({"v": AI_V, "ok": 0, "r": rev,
+                        "e": format!("usage invalido: {e}")})),
+                    None => salida(400, json!({"v": AI_V, "ok": 0, "r": rev,
+                        "e": "budget.usage necesita a:{input_tk?,output_tk?,razonamiento_tk?,fuente}"})),
+                };
             }
             "ref.get" => {
+                let firmas = leer_firmas(&p);
+                if let Some(id) = arg_str(&a, &["id"]) {
+                    return match firmas.iter().find(|f| f.id == id) {
+                        Some(f) => salida(200, json!({"v": AI_V, "ok": 1, "r": rev,
+                            "firma": serde_json::to_value(f).unwrap_or(Value::Null)})),
+                        None => salida(404, json!({"v": AI_V, "ok": 0, "r": rev,
+                            "e": format!("sin firma AV {id} (ref.profile desde asset registrado)"),
+                            "firmas": firmas.iter().map(|f| f.id.clone()).collect::<Vec<_>>()})),
+                    };
+                }
+                let mut v = json!({"v": AI_V, "ok": 1, "r": rev,
+                    "firmas": firmas.iter().map(firma_compacta).collect::<Vec<_>>(),
+                    "ref": params_prefijo(&p.params, "ref|proyecto|", 32)});
+                if firmas.is_empty() {
+                    v["abs"] = json!(["sin AV Signature: registra material y ref.profile{asset} mide ritmo/cortes/paleta/loudness; no se inventa perfil"]);
+                }
+                return salida(200, v);
+            }
+            "research.get" => {
+                let registros = leer_research(&p);
+                if let Some(id) = arg_str(&a, &["id"]) {
+                    return match registros.iter().find(|x| x.id == id) {
+                        Some(x) => salida(200, json!({"v": AI_V, "ok": 1, "r": rev,
+                            "research": serde_json::to_value(x).unwrap_or(Value::Null)})),
+                        None => salida(404, json!({"v": AI_V, "ok": 0, "r": rev,
+                            "e": format!("sin registro research {id}")})),
+                    };
+                }
                 return salida(200, json!({"v": AI_V, "ok": 1, "r": rev,
-                    "ref": params_prefijo(&p, "ref|", 64)}));
+                    "research_cols": ["id","titulo","conf","decision","proc","fuente"],
+                    "research": registros.iter().map(research_compacto).collect::<Vec<_>>(),
+                    "nota": MOTIVO_RESEARCH}));
             }
             "sem.get" => {
-                let prefijo = match arg_str(&a, &["tgt", "target"]) {
+                let registros = leer_sem(&p);
+                if let Some(id) = arg_str(&a, &["id"]) {
+                    return match registros.iter().find(|x| x.id == id) {
+                        Some(x) => salida(200, json!({"v": AI_V, "ok": 1, "r": rev,
+                            "entidad": serde_json::to_value(x).unwrap_or(Value::Null)})),
+                        None => salida(404, json!({"v": AI_V, "ok": 0, "r": rev,
+                            "e": format!("sin registro sem {id}")})),
+                    };
+                }
+                let kind = arg_str(&a, &["kind", "tipo"]);
+                let decision = arg_str(&a, &["decision", "dec"]);
+                let tgt_f = arg_str(&a, &["tgt", "target"]);
+                let ent: Vec<Value> = registros.iter()
+                    .filter(|x| kind.map(|k| x.tipo.as_str() == k).unwrap_or(true))
+                    .filter(|x| decision.map(|d| x.decision.as_str() == d).unwrap_or(true))
+                    .filter(|x| tgt_f.map(|t| x.tgt == t).unwrap_or(true))
+                    .map(sem_compacto).collect();
+                let prefijo = match tgt_f {
                     Some(t) => format!("sem|{t}|"),
                     None => "sem|".to_string(),
                 };
-                let sem = params_prefijo(&p, &prefijo, 64);
-                let mut v = json!({"v": AI_V, "ok": 1, "r": rev, "sem": sem});
-                if sem.is_empty() {
+                let sem: Vec<Value> = params_prefijo(&p.params, &prefijo, 96).into_iter()
+                    .filter(|kv| !kv[0].as_str().unwrap_or("").starts_with("sem|ent:"))
+                    .take(64).collect();
+                let vacio = ent.is_empty() && sem.is_empty();
+                let mut v = json!({"v": AI_V, "ok": 1, "r": rev,
+                    "ent_cols": ["id","kind","nombre","tgt","conf","decision","proc","evidencia_f"],
+                    "ent": ent, "sem": sem});
+                if vacio {
                     v["abs"] = json!(["sin datos semanticos/entidades en el proyecto (sem.* vacio); no se inventan: aporta con sem.set"]);
                 }
                 return salida(200, v);
             }
-            "plan.get" => {
-                return salida(200, json!({"v": AI_V, "ok": 1, "r": rev,
-                    "plan": params_prefijo(&p, "plan|", 16)}));
-            }
-            "mem.get" => {
-                let kinds: Vec<&str> = match arg_str(&a, &["k", "kind"]) {
-                    Some(k) if matches!(k, "creativa" | "audiovisual" | "operativa") => vec![k],
-                    Some(k) => {
-                        return salida(400, json!({"v": AI_V, "ok": 0, "r": rev,
-                            "e": format!("k invalida: {k} (creativa|audiovisual|operativa)")}))
-                    }
-                    None => vec!["creativa", "audiovisual", "operativa"],
+            "research.query" => {
+                let q = arg_str(&a, &["q", "query", "v"]).unwrap_or("");
+                let ql = q.to_lowercase();
+                let lim = arg_u64(&a, &["lim", "limit"]).unwrap_or(16).clamp(1, 32) as usize;
+                let terminos: Vec<&str> = ql.split_whitespace().collect();
+                let puntua = |texto: &str| -> usize {
+                    let t = texto.to_lowercase();
+                    terminos.iter().filter(|x| t.contains(*x)).count()
                 };
-                let mut mem = serde_json::Map::new();
-                for k in kinds {
-                    mem.insert(
-                        k.to_string(),
-                        json!(params_prefijo(&p, &format!("memoria|{k}|"), 64)),
-                    );
+                let mut estructurados: Vec<(usize, Value)> = Vec::new();
+                for x in leer_research(&p) {
+                    let s = puntua(&format!("{} {} {} {}", x.titulo, x.texto, x.fuente, x.id));
+                    if terminos.is_empty() || s > 0 {
+                        let snippet: String = x.texto.chars().take(160).collect();
+                        estructurados.push((s, json!(["research", x.id, x.titulo,
+                            x.decision.as_str(), x.conf, x.fuente, snippet])));
+                    }
                 }
-                return salida(200, json!({"v": AI_V, "ok": 1, "r": rev, "mem": mem}));
+                for f in leer_firmas(&p) {
+                    let s = puntua(&format!("{} {} {}", f.nombre, f.resumen(), f.id));
+                    if terminos.is_empty() || s > 0 {
+                        estructurados.push((s, json!(["ref", f.id, f.resumen()])));
+                    }
+                }
+                for x in leer_sem(&p) {
+                    let s = puntua(&format!("{} {} {}", x.nombre, x.resumen(), x.id));
+                    if terminos.is_empty() || s > 0 {
+                        estructurados.push((s, json!(["sem", x.id, x.resumen()])));
+                    }
+                }
+                estructurados.sort_by(|x, y| y.0.cmp(&x.0));
+                let mut hits: Vec<Value> = estructurados.into_iter()
+                    .take(lim).map(|(_, v)| v).collect();
+                for (k, v) in &p.params {
+                    if hits.len() >= lim { break; }
+                    let dom = k.split('|').next().unwrap_or("");
+                    if !matches!(dom, "research"|"ref"|"memoria"|"intent"|"sem"|"plan") { continue; }
+                    if k.contains("|sig:") || k.ends_with("|sig_n") || k.ends_with("|rec") { continue; }
+                    let val = param_json(v);
+                    let texto = format!("{k} {val}").to_lowercase();
+                    if ql.is_empty() || ql.split_whitespace().all(|t| texto.contains(t)) {
+                        hits.push(json!([k, val]));
+                    }
+                }
+                let ops: Vec<Value> = CATALOGO.iter().filter(|o| {
+                    let t = format!("{} {} {}", o.0, o.2, o.3).to_lowercase();
+                    !ql.is_empty() && ql.split_whitespace().any(|x| t.contains(x))
+                }).take(16).map(|o| json!([o.0, o.8])).collect();
+                return salida(200, json!({"v": AI_V, "ok": 1, "r": rev, "q": q,
+                    "hits": hits, "ops": ops, "nota": MOTIVO_RESEARCH,
+                    "hit_cols": "[tipo,id,resumen|titulo,decision?,conf?,fuente?,snippet?] o [clave_param,valor] legado"}));
             }
+            _ => {}
+        }
+        // ---- lecturas de params: semántica compartida con el MCP
+        // nativo (douno_core::ecap::read); research.query añade las
+        // ops de este catálogo (hits idénticos en ambas superficies).
+        if let Some(lectura) = douno_core::ecap::read(c, &a, &p.params) {
+            return match lectura {
+                Ok(mut cuerpo) => {
+                    if c == "research.query" {
+                        let q = arg_str(&a, &["q", "query", "v"]).unwrap_or("");
+                        let ql = q.to_lowercase();
+                        cuerpo["ops"] = json!(CATALOGO.iter().filter(|o| {
+                            let t = format!("{} {} {}", o.0, o.2, o.3).to_lowercase();
+                            !ql.is_empty() && ql.split_whitespace().any(|x| t.contains(x))
+                        }).take(16).map(|o| json!([o.0, o.8])).collect::<Vec<_>>());
+                    }
+                    cuerpo["v"] = json!(AI_V);
+                    cuerpo["ok"] = json!(1);
+                    cuerpo["r"] = json!(rev);
+                    salida(200, cuerpo)
+                }
+                Err(e) => salida(400, json!({"v": AI_V, "ok": 0, "r": rev, "e": e})),
+            };
+        }
+        // ---- lecturas de superficie (catálogo/medición/contadores)
+        match c {
             "cap.require" => {
                 let Some(cod) = arg_str(&a, &["c", "cap", "codigo"]) else {
                     return salida(400, json!({"v": AI_V, "ok": 0, "r": rev, "e": "falta a.c (codigo)"}));
                 };
                 return salida(200, json!({"v": AI_V, "ok": 1, "r": rev, "cap": cap_info(cod)}));
-            }
-            "eval.q" if !arg_bool(&a, &["store"]).unwrap_or(false) => {
-                return match eval_q(&a) {
-                    Ok((q, detalle)) => salida(
-                        200,
-                        json!({"v": AI_V, "ok": 1, "r": rev, "q": q, "detalle": detalle}),
-                    ),
-                    Err(e) => salida(400, json!({"v": AI_V, "ok": 0, "r": rev, "e": e})),
-                };
             }
             "perception.get" => {
                 let lv_n = arg_u64(&a, &["lv", "nivel"]).unwrap_or(0);
@@ -2593,7 +2901,17 @@ impl Puente {
                 }
                 let lv = lv_n as u8;
                 let tgt = arg_str(&a, &["tgt", "target"]).map(|x| x.to_string());
-                let (code, mut v) = self.ai_perception(lv, tgt.as_deref(), arg_u64(&a, &["at"]));
+                let opts = MediaOpts {
+                    enabled: arg_bool(&a, &["media"]).unwrap_or(true),
+                    bytes: arg_u64(&a, &["media_bytes"]),
+                    frag_s: arg_u64(&a, &["frag_s"]),
+                };
+                if opts.bytes.is_some_and(|n| n > douno_core::mcp_contract::MAX_MEDIA_BYTES as u64)
+                    || opts.frag_s.is_some_and(|n| !(1..=douno_core::mcp_contract::MAX_FRAGMENT_S).contains(&n)) {
+                    return salida(400, json!({"v": AI_V, "ok": 0, "r": rev,
+                        "e": "media_bytes/frag_s fuera de presupuesto del contrato"}));
+                }
+                let (code, mut v) = self.ai_perception(lv, tgt.as_deref(), arg_u64(&a, &["at"]), opts);
                 if let Some(o) = v.as_object_mut() {
                     o.remove("m");
                 }
@@ -2613,20 +2931,18 @@ impl Puente {
                 }
                 return salida(200, v);
             }
-            "research.query" => {
-                return salida(200, json!({"v": AI_V, "ok": 0, "abst": 1, "r": rev,
-                    "e": MOTIVO_RESEARCH, "alt": "research.note"}));
-            }
             _ => {}
         }
         // ---- mutaciones (params journalados)
-        const MUT: &[&str] = &[
-            "research.note", "ref.set", "intent.set", "sem.set", "plan.set", "mem.set",
-            "budget.set", "rev.delta", "eval.q",
-        ];
-        if !MUT.contains(&c) {
+        if !douno_core::ecap::ECAP_MUT.contains(&c) && c != "ref.profile" {
             return salida(400, json!({"v": AI_V, "ok": 0, "r": rev,
                 "e": format!("codigo ECAP desconocido: {c} (ver catalogo ecap[])")}));
+        }
+        if c != "budget.set" {
+            if let Some(max) = self.sobre_budget() {
+                return salida(200, json!({"v": AI_V, "ok": 0, "abst": 1, "applied": 0,
+                    "r": rev, "e": format!("budget superado (tk_max={max}, total={}): mutacion ECAP no aplicada; lecturas y budget.set siguen abiertas", self.ledger.tk_total())}));
+            }
         }
         let Some(base_rev) = req.get("base_rev").and_then(|b| b.as_u64()) else {
             return salida(400, json!({"v": AI_V, "ok": 0, "r": rev,
@@ -2648,7 +2964,7 @@ impl Puente {
         };
         for cmd in &cmds {
             if let Command::SetParam { domain, target, name, .. } = cmd {
-                if toca_protegida(&p, domain, target, name) {
+                if toca_protegida(&p.params, domain, target, name) {
                     return salida(200, json!({"v": AI_V, "ok": 0, "abst": 1, "applied": 0,
                         "r": rev, "e": format!("{domain}|{target}|{name} está protegida")}));
                 }
@@ -2674,6 +2990,19 @@ impl Puente {
                 let mut v = json!({"v": AI_V, "ok": 1, "applied": 1, "r": nueva,
                     "rev_delta": nueva - rev, "used": used,
                     "ch": diff_compacto(&antes, &self.estado_compacto())});
+                if c == "ref.profile" || c == "ref.set" {
+                    let firmas = leer_firmas(self.session.project());
+                    let elegida = arg_str(&a, &["id"])
+                        .and_then(|id| firmas.iter().find(|f| f.id == id))
+                        .or_else(|| firmas.last());
+                    if let Some(f) = elegida {
+                        v["firma"] = firma_compacta(f);
+                        v["resumen"] = json!(f.resumen());
+                        if !f.abs.is_empty() {
+                            v["abs"] = json!(f.abs);
+                        }
+                    }
+                }
                 if c == "eval.q" {
                     if let Ok((q, detalle)) = eval_q(&a) {
                         v["q"] = json!(q);
@@ -2692,9 +3021,17 @@ impl Puente {
     /// Percepción selectiva ECAP lv 0..6 sobre el proyecto real del
     /// puente. Solo datos que el proyecto trae (music_map, clip maps,
     /// params); lo que falta va en abs[] nombrado, nunca inventado.
-    fn ai_perception(&self, lv: u8, tgt: Option<&str>, at: Option<u64>) -> (u16, Value) {
+    fn ai_perception(&mut self, lv: u8, tgt: Option<&str>, at: Option<u64>, opts: MediaOpts) -> (u16, Value) {
         let ref_b = self.ref_verboso();
         let rev = self.session.status().revision;
+        if lv >= 2 {
+            if let Some(max) = self.sobre_budget() {
+                let v = json!({"v": AI_V, "ok": 0, "abst": 1, "r": rev, "lv": lv,
+                    "e": format!("budget superado (tk_max={max}, total={}): percepcion lv>=2 bloqueada; lv0/lv1 y budget.set siguen abiertas", self.ledger.tk_total()),
+                    "compacto": self.ledger.reporte_compacto()});
+                return (429, con_medicion(v, ref_b, json!({})));
+            }
+        }
         if lv > 6 {
             let v = json!({"v": AI_V, "ok": 0, "r": rev, "e": "lv fuera de 0..6"});
             return (400, con_medicion(v, ref_b, json!({})));
@@ -2727,6 +3064,19 @@ impl Puente {
             .flat_map(|t| t.clips.iter().map(|c| c.start_frame + c.frames))
             .max()
             .unwrap_or(0);
+        // Copias propias para entregar media con &mut self
+        // (visor) sin pelear con el préstamo del proyecto.
+        let media_clips: Vec<(bool, u64, String, u64, u64, u64)> = clips
+            .iter()
+            .map(|(t, c)| (t.kind == TrackKind::Video, c.id, c.asset_id.clone(),
+                           c.start_frame, c.frames, c.source_start))
+            .collect();
+        let media_assets: Vec<(String, PathBuf)> = p.assets.iter()
+            .filter(|a| asset_filtro.map(|x| a.id == x).unwrap_or(true))
+            .map(|a| (a.id.clone(), a.path.clone()))
+            .collect();
+        let media_profile = p.profile.clone();
+        let clips_total = p.tracks.iter().map(|t| t.clips.len()).sum::<usize>();
         let mut v = json!({
             "v": AI_V, "ok": 1, "r": rev, "lv": lv,
             "pf": [p.profile.width, p.profile.height, p.profile.fps.num, p.profile.fps.den],
@@ -2822,6 +3172,10 @@ impl Puente {
             } else {
                 v["audio_medido"] = json!(medidos);
             }
+            let firmas = leer_firmas(p);
+            if !firmas.is_empty() {
+                v["ref_firmas"] = json!(firmas.iter().map(firma_compacta).collect::<Vec<_>>());
+            }
         }
         if lv >= 3 {
             // Frames representativos como referencias temporales.
@@ -2849,13 +3203,18 @@ impl Puente {
                 }
             }
             if pixeles.is_empty() {
-                abs.push(json!("frames_ref son referencias temporales [clip,as_idx,[ini,mid,fin],src_frame_ini]; sin asset PPM real el puente no decodifica pixeles de video: insumo PPM o MCP nativo project_perception lv3 (proof del motor)"));
+                abs.push(json!("frames_ref son referencias temporales [clip,as_idx,[ini,mid,fin],src_frame_ini]; pixeles medidos solo de PPM: la imagen embebida sale del visor si el asset existe en disco"));
             } else {
                 v["pixeles"] = json!(pixeles);
             }
         }
         if lv >= 4 {
-            let sem = params_prefijo(p, "sem|", 64);
+            let sem: Vec<Value> = params_prefijo(&p.params, "sem|", 96).into_iter()
+                .filter(|kv| !kv[0].as_str().unwrap_or("").starts_with("sem|ent:"))
+                .take(64).collect();
+            let ent: Vec<Value> = leer_sem(p).iter().map(sem_compacto).collect();
+            let sin_entidades = sem.is_empty() && ent.is_empty();
+            v["ent"] = json!(ent);
             v["sem"] = json!(sem);
             let voz: Vec<Value> = p
                 .assets
@@ -2867,7 +3226,7 @@ impl Puente {
                 })
                 .collect();
             v["voz_cand_f"] = json!(voz);
-            if sem.is_empty() {
+            if sin_entidades {
                 abs.push(json!("sin entidades: el proyecto no trae datos de entidades ni sem.*; voz_cand son candidatos de voz del clip map, no entidades; aporta sem.set"));
             }
         }
@@ -2902,7 +3261,7 @@ impl Puente {
                 .collect::<Vec<_>>());
         }
         if lv >= 6 {
-            v["pm"] = json!(params_prefijo(p, "", 128));
+            v["pm"] = json!(params_prefijo(&p.params, "", 128));
             v["assets_detalle"] = json!(p
                 .assets
                 .iter()
@@ -2931,7 +3290,96 @@ impl Puente {
         if tgt.is_some() && clips.is_empty() {
             abs.push(json!(format!("tgt {} sin clips en el proyecto: percepcion vacia declarada", tgt.unwrap_or(""))));
         }
-        v["trunc"] = json!({"clips_total": p.tracks.iter().map(|t| t.clips.len()).sum::<usize>(),
+
+        // ---- Media efectiva embebida (lv3/4 imagenes, lv5
+        // fragmento, lv6 ambos), presupuesto compartido.
+        if lv >= 3 {
+            use douno_core::mcp_contract as mc;
+            let mut acc = MediaAcc::new(opts);
+            if acc.budget > 0 {
+                let candidatos: Vec<u64> = media_clips.iter()
+                    .filter(|(video, ..)| *video)
+                    .flat_map(|(_, _, _, start, frames, _)| {
+                        [*start, start + frames.saturating_sub(1) / 2, start + frames.saturating_sub(1)]
+                    })
+                    .collect();
+                if lv != 5 {
+                    let frames = match at {
+                        Some(f) => vec![f],
+                        None => mc::representative_frames(&candidatos, mc::MAX_PIXEL_FRAMES),
+                    };
+                    if frames.is_empty() {
+                        abs.push(json!("sin clips de video: ninguna imagen entregable; insumo: media de video registrada e insertada"));
+                    }
+                    for f in frames {
+                        match self.entregar_frame(&mut acc, "frame_representativo", f,
+                                                  &media_clips, &media_assets, &media_profile, mc::MEDIA_FRAME_W) {
+                            Ok(true) => {}
+                            Ok(false) => abs.push(json!(format!(
+                                "frame {f} sin imagen entregada: PNG no cabe en el presupuesto de media ({} B restantes de {} B); sube media_bytes",
+                                acc.remaining(), acc.budget))),
+                            Err(m) => abs.push(json!(format!(
+                                "frame {f} sin imagen: {m}; el puente no decodifica pixeles sin asset real en disco"))),
+                        }
+                    }
+                }
+                if lv >= 5 {
+                    let frag_s = opts.frag_s.unwrap_or(4).clamp(1, mc::MAX_FRAGMENT_S);
+                    let ini_f = at.unwrap_or_else(|| media_clips.iter()
+                        .filter(|(video, ..)| *video).map(|(_, _, _, start, ..)| *start).min().unwrap_or(0));
+                    let dur = ((frag_s as f64 * fps).round() as u64).max(1);
+                    let fin_f = (ini_f + dur).min(dur_f.max(ini_f + 1));
+                    let n = mc::MAX_FRAGMENT_FRAMES as u64;
+                    let mut entregados = 0usize;
+                    for k in 0..n {
+                        let f = if fin_f <= ini_f + 1 { ini_f } else { ini_f + k * (fin_f - 1 - ini_f) / (n - 1) };
+                        if f >= dur_f && dur_f > 0 { break; }
+                        match self.entregar_frame(&mut acc, "fragmento_frame", f,
+                                                  &media_clips, &media_assets, &media_profile, mc::MEDIA_FRAGMENT_W) {
+                            Ok(true) => entregados += 1,
+                            Ok(false) => abs.push(json!(format!(
+                                "fragmento frame {f} omitido por presupuesto de media ({} B restantes)", acc.remaining()))),
+                            Err(m) => abs.push(json!(format!("fragmento frame {f} sin imagen: {m}"))),
+                        }
+                    }
+                    let wav_asset = media_assets.iter()
+                        .find(|(_, path)| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) && path.exists());
+                    match wav_asset {
+                        Some((_, path)) => match excerpt_wav(path, frag_s) {
+                            Ok((wav, seconds, fuente)) => {
+                                if !acc.push_audio(ini_f, &wav, seconds, &fuente) {
+                                    abs.push(json!(format!(
+                                        "fragmento de audio ({seconds:.1} s, {} B WAV) no cabe en el presupuesto de media ({} B restantes): sube media_bytes o baja frag_s",
+                                        wav.len(), acc.remaining())));
+                                }
+                            }
+                            Err(m) => abs.push(json!(format!("fragmento sin audio entregable: {m}"))),
+                        },
+                        None => abs.push(json!("fragmento sin audio: ningun asset WAV real en disco en el puente; insumo: WAV registrado o MCP nativo project_perception lv5 (mezcla renderizada)")),
+                    }
+                    v["fragmento"] = json!({"desde_frame": ini_f, "hasta_frame": fin_f,
+                        "frag_s": frag_s, "frames_entregados": entregados,
+                        "nota": "secuencia de frames PNG + WAV en content blocks; no es un contenedor de video"});
+                    if entregados == 0 {
+                        abs.push(json!("fragmento sin frames entregables: sin clips de video con asset real en la ventana"));
+                    }
+                }
+            }
+            v["media"] = json!({
+                "presupuesto_b": acc.budget, "usados_b": acc.used,
+                "tokens_est": acc.tokens, "omitidos": acc.omitted,
+                "items": acc.items,
+                "nota": if acc.budget == 0 {
+                    "media desactivada por media:false o media_bytes:0; solo mediciones"
+                } else {
+                    "content blocks image/audio base64 en _media (POST /mcp los extrae a content[]); tokens_est aprox pixeles/750 y 32/s audio, no facturacion"
+                },
+            });
+            if !acc.blocks.is_empty() {
+                v["_media"] = json!(acc.blocks);
+            }
+        }
+        v["trunc"] = json!({"clips_total": clips_total,
             "nota": "listas con tope 64/32/16/8; total en n_cl/n_tr"});
         if !abs.is_empty() {
             v["abs"] = json!(abs);
@@ -3029,12 +3477,17 @@ impl Puente {
                     }
                 };
                 let es_error = code >= 400 || valor["ok"] == json!(0);
-                // Solo content text compacto: añadir structuredContent
-                // duplicaria el payload y los tokens que se quieren ahorrar.
-                ok(json!({
-                    "content": [{"type": "text", "text": serde_json::to_string(&valor).unwrap_or_default()}],
-                    "isError": es_error,
-                }))
+                // Texto compacto + content blocks de media reales
+                // (image/audio base64 de percepcion lv3/5/6): el
+                // _media sale del texto para no duplicar payload.
+                let mut valor = valor;
+                let media = valor.as_object_mut().and_then(|o| o.remove("_media"));
+                let mut content = vec![json!({"type": "text",
+                    "text": serde_json::to_string(&valor).unwrap_or_default()})];
+                if let Some(blocks) = media.and_then(|m| m.as_array().cloned()) {
+                    content.extend(blocks);
+                }
+                ok(json!({"content": content, "isError": es_error}))
             }
             otro => rpc_err(id, -32601, &format!("metodo no soportado: {otro}")),
         }
@@ -3163,43 +3616,12 @@ fn diff_compacto(viejo: &Value, nuevo: &Value) -> Value {
 
 // ------------------------------------------------------------ ECAP
 
-/// Variables protegidas declaradas en intent|proyecto|protegidos
-/// (texto separado por comas de claves domain|target|name o nombres).
-fn protegidos(p: &Project) -> Vec<String> {
-    match p.params.get("intent|proyecto|protegidos") {
-        Some(ParamValue::Text { v }) => v
-            .split(',')
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect(),
-        _ => vec![],
-    }
-}
-
-fn es_protegida(prot: &[String], clave: &str, name: &str) -> bool {
-    prot.iter().any(|x| x == clave || x == name)
-}
-
-/// Params con prefijo de clave, compactos [[clave,valor],...] (tope).
-fn params_prefijo(p: &Project, prefijo: &str, tope: usize) -> Vec<Value> {
-    p.params
-        .iter()
-        .filter(|(k, _)| k.starts_with(prefijo))
-        .take(tope)
-        .map(|(k, v)| json!([k, param_json(v)]))
-        .collect()
-}
-
-fn texto_param<'a>(p: &'a Project, clave: &str) -> Option<&'a str> {
-    match p.params.get(clave) {
-        Some(ParamValue::Text { v }) => Some(v),
-        _ => None,
-    }
-}
-
-/// Mutación ECAP -> comandos SetParam journalables. Err((abst, motivo)).
-/// `sim` es el proyecto (real o simulado en plan) para protegidos y
-/// para rev.delta (solo variables cuyo valor cambia de verdad).
+// Mutaciones/lecturas ECAP, Q dim22 y protegidos: douno_core::ecap
+// (compartido con el MCP nativo; mismo plan -> mismos params/rev).
+// Formas ricas b2 (research estructurado, ref.profile/firma,
+// sem entidad) solo en el puente, que tiene el proyecto/assets;
+// el resto delega en douno_core::ecap::mutation_cmds, la misma
+// semantica del MCP nativo project_ecap (legado n/v incluido).
 fn ecap_mutation_cmds(
     c: &str,
     a: &Value,
@@ -3220,258 +3642,105 @@ fn ecap_mutation_cmds(
             .map_err(|e| (false, e))
     };
     match c {
-        "research.note" => match (n(), v()) {
-            (Some(n), Some(v)) => uno("research", &tgt("proyecto"), &n, &v),
-            _ => falta("n/v"),
-        },
-        "research.query" => Err((true, format!("research.query: {MOTIVO_RESEARCH}"))),
-        "ref.set" => match (n(), v()) {
-            (Some(n), Some(v)) => uno("ref", "proyecto", &n, &v),
-            _ => falta("n/v"),
-        },
-        "intent.set" => {
-            let Some(meta) = arg_str(a, &["meta", "goal", "v"]) else {
-                return falta("meta");
-            };
-            let mut cmds = vec![set_param_cmd(
-                "intent",
-                "proyecto",
-                "meta",
-                &json!(meta),
-            )
-            .map_err(|e| (false, e))?];
-            for campo in ["audiencia", "emocion", "identidad", "direccion", "libertad", "aceptacion", "tipo"] {
-                if let Some(val) = a.get(campo) {
-                    cmds.push(set_param_cmd("intent", "proyecto", campo, val)
-                        .map_err(|e| (false, e))?);
+        "research.note" => {
+            // Estructurado (titulo/fuente/id/conf/decision): registro
+            // del agente con procedencia; legado n/v se conserva.
+            if ["titulo", "title", "fuente", "source", "id", "conf", "decision"]
+                .iter().any(|k| a.get(k).is_some())
+            {
+                let rec = research_record_desde(a, sim).map_err(|e| (false, e))?;
+                let texto = serde_json::to_string(&rec).map_err(|e| (false, e.to_string()))?;
+                if texto.chars().count() > 3900 {
+                    return err("research registro excede 3900 chars: acota texto/evidencia".into());
                 }
-            }
-            if let Some(prot) = a.get("prot").or_else(|| a.get("protegidos")) {
-                let lista: Vec<String> = match prot {
-                    Value::Array(xs) => {
-                        let mut out = vec![];
-                        for x in xs {
-                            match x.as_str() {
-                                Some(t) if !t.contains('|') || t.split('|').count() == 3 => out.push(t.to_string()),
-                                _ => return err("prot[] debe ser claves domain|target|name o nombres".into()),
-                            }
-                        }
-                        out
-                    }
-                    Value::String(t) => vec![t.clone()],
-                    _ => return err("prot debe ser [clave,...]".into()),
-                };
-                cmds.push(
-                    set_param_cmd(
-                        "intent",
-                        "proyecto",
-                        "protegidos",
-                        &json!(lista.join(",")),
-                    )
-                    .map_err(|e| (false, e))?,
-                );
-            }
-            Ok(cmds)
-        }
-        "sem.set" => match (n(), v()) {
-            (Some(n), Some(v)) => uno("sem", &tgt("proyecto"), &n, &v),
-            _ => falta("tgt/n/v"),
-        },
-        "plan.set" => {
-            let Some(goal) = arg_str(a, &["goal", "meta"]) else {
-                return falta("goal");
-            };
-            let mut cmds = vec![set_param_cmd("plan", "proyecto", "goal", &json!(goal))
-                .map_err(|e| (false, e))?];
-            if let Some(steps) = a.get("steps").or_else(|| a.get("pasos")) {
-                let txt = match steps {
-                    Value::Array(xs) => {
-                        let mut out = vec![];
-                        for x in xs {
-                            match x.as_str() {
-                                Some(t) => out.push(t),
-                                None => return err("steps[] debe ser [str,...]".into()),
-                            }
-                        }
-                        out.join("\n")
-                    }
-                    Value::String(t) => t.clone(),
-                    _ => return err("steps debe ser [str,...]".into()),
-                };
-                cmds.push(
-                    set_param_cmd("plan", "proyecto", "pasos", &json!(txt))
+                Ok(vec![
+                    set_param_cmd("research", &format!("nota:{}", rec.id), "rec", &json!(texto))
                         .map_err(|e| (false, e))?,
-                );
-            }
-            Ok(cmds)
-        }
-        "mem.set" => {
-            let k = arg_str(a, &["k", "kind", "memoria"]).unwrap_or("");
-            if !matches!(k, "creativa" | "audiovisual" | "operativa") {
-                return err(format!(
-                    "k invalida: {k} (creativa|audiovisual|operativa)"
-                ));
-            }
-            match (n(), v()) {
-                (Some(n), Some(v)) => uno("memoria", k, &n, &v),
-                _ => falta("n/v"),
-            }
-        }
-        "budget.set" => match arg(a, &["tk_max", "v"]).and_then(|x| x.as_f64()) {
-            Some(tk) if tk > 0.0 => uno("budget", "proyecto", "tk_max", &json!(tk)),
-            _ => falta("tk_max>0"),
-        },
-        "eval.q" => {
-            // Solo con store=1 es mutación; sin store es lectura.
-            if arg_bool(a, &["store"]).unwrap_or(false) {
-                let (q, detalle) = eval_q(a).map_err(|e| (false, e))?;
-                let mut cmds = uno("eval", "proyecto", "q", &json!(q))?;
-                cmds.push(set_param_cmd("eval", "proyecto", "q_detalle",
-                    &json!(detalle.to_string())).map_err(|e| (false, e))?);
-                Ok(cmds)
+                    set_param_cmd("memoria", "operativa", &format!("research:{}", rec.id),
+                        &json!(rec.resumen())).map_err(|e| (false, e))?,
+                ])
             } else {
-                err("eval.q sin store es lectura: POST /api/ai/ecap".into())
+                match (n(), v()) {
+                    (Some(n), Some(v)) => uno("research", &tgt("proyecto"), &n, &v),
+                    _ => falta("titulo/texto/fuente o legado n/v"),
+                }
             }
         }
-        "rev.delta" => {
-            let prot = protegidos(sim);
-            let allow_partial = arg_bool(a, &["allow_partial"]).unwrap_or(false);
-            // vars: objeto {clave:valor} o lista [{d,tgt,n,v}]
-            let mut vars: Vec<(String, String, String, Value)> = vec![];
-            match a.get("vars") {
-                Some(Value::Object(o)) => {
-                    for (clave, valor) in o {
-                        let mut it = clave.splitn(3, '|');
-                        match (it.next(), it.next(), it.next()) {
-                            (Some(d), Some(t), Some(nm)) => {
-                                vars.push((d.into(), t.into(), nm.into(), valor.clone()))
-                            }
-                            _ => return err(format!("clave vars invalida: {clave} (domain|target|name)")),
-                        }
-                    }
-                }
-                Some(Value::Array(xs)) => {
-                    for x in xs {
-                        let (Some(d), Some(nm)) = (
-                            arg_str(x, &["d", "domain"]),
-                            arg_str(x, &["n", "name"]),
-                        ) else {
-                            return err("vars[] necesita {d,tgt?,n,v}".into());
-                        };
-                        let t = arg(x, &["tgt", "target"])
-                            .map(param_target)
-                            .unwrap_or_else(|| "proyecto".into());
-                        let valor = arg(x, &["v", "value"]).cloned().unwrap_or(Value::Null);
-                        vars.push((d.into(), t, nm.into(), valor));
-                    }
-                }
-                _ => return falta("vars"),
-            }
-            if vars.is_empty() || vars.len() > 64 {
-                return err("vars debe tener 1..64 variables".into());
-            }
-            let mut cmds = vec![];
-            let mut bloqueadas: Vec<String> = vec![];
-            for (d, t, nm, valor) in &vars {
-                let Some(dom) = dominio_param(d) else {
-                    return err(format!("dominio desconocido en vars: {d}"));
+        "research.query" | "research.get" => Err((false, format!("{c} es lectura: POST /api/ai/ecap {{c,a}} o MCP edit_ecap"))),
+        "ref.profile" => {
+            let sig = medir_referencia(sim, a)?;
+            cmds_firma(&sig, sim).map_err(|e| (false, e))
+        }
+        "ref.set" => {
+            // Decision por rasgo de una firma AV existente.
+            if arg_str(a, &["id"]).is_some()
+                && (arg_str(a, &["rasgo", "clave"]).is_some()
+                    || arg_str(a, &["decision", "dec"]).is_some())
+            {
+                let id = arg_str(a, &["id"]).unwrap();
+                let mut firmas = leer_firmas(sim);
+                let Some(sig) = firmas.iter_mut().find(|f| f.id == id) else {
+                    return Err((true, format!(
+                        "ref.set: sin firma AV {id} en el proyecto (ref.profile desde asset registrado primero)")));
                 };
-                let clave = format!("{dom}|{t}|{nm}");
-                if es_protegida(&prot, &clave, nm) {
-                    bloqueadas.push(clave);
-                    continue;
+                let decision = match arg_str(a, &["decision", "dec"])
+                    .and_then(douno_core::av_signature::Decision::desde)
+                {
+                    Some(d) => d,
+                    None => return err("ref.set firma necesita decision adaptar|descartar|observar".into()),
+                };
+                let rasgo = arg_str(a, &["rasgo", "clave"]).unwrap_or("*");
+                let mut tocados = 0usize;
+                for r in sig.rasgos.iter_mut() {
+                    if rasgo == "*" || r.clave == rasgo {
+                        r.decision = decision;
+                        if let Some(c) = arg(a, &["conf", "confianza"]).and_then(|x| x.as_f64()) {
+                            if !(0.0..=1.0).contains(&c) {
+                                return err("conf fuera de 0..1".into());
+                            }
+                            r.conf = c;
+                        }
+                        tocados += 1;
+                    }
                 }
-                // Solo variables afectadas: si el valor ya es ese, no
-                // se journala ruido (delta incremental de verdad).
-                let nuevo = param_value(valor).map_err(|e| (false, e))?;
-                if sim.params.get(&clave) == nuevo.as_ref() {
-                    continue;
+                if tocados == 0 {
+                    return err(format!("ref.set: firma {id} sin rasgo {rasgo} (rasgos: {})",
+                        sig.rasgos.iter().map(|r| r.clave.as_str()).collect::<Vec<_>>().join(",")));
                 }
-                cmds.push(Command::SetParam {
-                    domain: dom.to_string(),
-                    target: t.clone(),
-                    name: nm.clone(),
-                    value: nuevo,
-                });
+                let sig = sig.clone();
+                cmds_firma(&sig, sim).map_err(|e| (false, e))
+            } else {
+                match (n(), v()) {
+                    (Some(n), Some(v)) => uno("ref", "proyecto", &n, &v),
+                    _ => falta("id/rasgo/decision o legado n/v"),
+                }
             }
-            if !bloqueadas.is_empty() && !allow_partial {
-                return Err((
-                    true,
-                    format!(
-                        "rev.delta: variables protegidas no tocadas: {}; nada aplicado sin allow_partial",
-                        bloqueadas.join(",")
-                    ),
-                ));
-            }
-            if cmds.is_empty() {
-                return Err((
-                    true,
-                    "rev.delta: ninguna variable cambia (ya tienen ese valor o estan protegidas); no se journala ruido"
-                        .into(),
-                ));
-            }
-            Ok(cmds)
         }
-        otro => err(format!("codigo ECAP no mutable o desconocido: {otro}")),
+        "sem.set" => {
+            // Estructurado (kind/id/nombre): persona/evento/relacion
+            // con procedencia/confianza/decision/evidencia; legado
+            // tgt/n/v se conserva tal cual.
+            if ["kind", "tipo", "id", "nombre"].iter().any(|k| a.get(k).is_some()) {
+                let rec = sem_record_desde(a, sim).map_err(|e| (false, e))?;
+                let texto = serde_json::to_string(&rec).map_err(|e| (false, e.to_string()))?;
+                if texto.chars().count() > 3900 {
+                    return err("sem registro excede 3900 chars: acota nota/evidencia".into());
+                }
+                Ok(vec![
+                    set_param_cmd("sem", &format!("ent:{}", rec.id), "rec", &json!(texto))
+                        .map_err(|e| (false, e))?,
+                    set_param_cmd("memoria", "creativa", &format!("sem:{}", rec.id),
+                        &json!(rec.resumen())).map_err(|e| (false, e))?,
+                ])
+            } else {
+                match (n(), v()) {
+                    (Some(n), Some(v)) => uno("sem", &tgt("proyecto"), &n, &v),
+                    _ => falta("kind/nombre o legado tgt/n/v"),
+                }
+            }
+        }
+        otro => ecap_mutation_cmds_core(otro, a, &sim.params),
     }
-}
-
-/// Q(x)=wiI+wrR+wnN+weE+wtT-wcC. Entrada directa I..C o dims de
-/// dim22 (media por grupo; grupo sin datos = error nombrado, no se
-/// inventa). Pesos w opcionales, no negativos.
-fn eval_q(a: &Value) -> Result<(f64, Value), String> {
-    let mut grupos: Vec<(String, f64)> = vec![];
-    if let Some(dims) = a.get("dims").and_then(|d| d.as_object()) {
-        let conocidas: Vec<&str> = DIM22.iter().flat_map(|(_, l)| l.split(',')).collect();
-        if let Some(k) = dims.keys().find(|k| !conocidas.contains(&k.as_str())) {
-            return Err(format!("eval.q: dimension desconocida: {k}"));
-        }
-        for (g, lista) in DIM22 {
-            let nombres: Vec<&str> = lista.split(',').collect();
-            let vals: Vec<f64> = nombres
-                .iter()
-                .filter_map(|d| dims.get(*d).and_then(|x| x.as_f64()))
-                .collect();
-            if vals.len() != nombres.len() {
-                return Err(format!(
-                    "eval.q: grupo {g} incompleto ({}/{}: {lista}); dims parciales no se promedian",
-                    vals.len(), nombres.len()
-                ));
-            }
-            if vals.iter().any(|x| !(0.0..=1.0).contains(x)) {
-                return Err("eval.q: dimensiones fuera de 0..1".into());
-            }
-            grupos.push((g.to_string(), vals.iter().sum::<f64>() / vals.len() as f64));
-        }
-    } else {
-        for g in ["I", "R", "N", "E", "T", "C"] {
-            match a.get(g).and_then(|x| x.as_f64()) {
-                Some(x) if (0.0..=1.0).contains(&x) => grupos.push((g.into(), x)),
-                Some(_) => return Err(format!("eval.q: {g} fuera de 0..1")),
-                None => return Err(format!("eval.q: falta {g} (o dims dim22)")),
-            }
-        }
-    }
-    let w_in = a.get("w").cloned().unwrap_or_else(|| json!({}));
-    let mut pesos: Vec<(String, f64)> = vec![];
-    for (k, def) in PESOS_Q {
-        let w = w_in.get(k).and_then(|x| x.as_f64()).unwrap_or(def);
-        if !w.is_finite() || !(0.0..=1.0).contains(&w) {
-            return Err(format!("eval.q: peso {k} invalido"));
-        }
-        pesos.push((k.into(), w));
-    }
-    let g = |nombre: &str| grupos.iter().find(|(x, _)| x == nombre).map(|(_, v)| *v).unwrap_or(0.0);
-    let w = |nombre: &str| pesos.iter().find(|(x, _)| x == nombre).map(|(_, v)| *v).unwrap_or(0.0);
-    let q = w("wi") * g("I") + w("wr") * g("R") + w("wn") * g("N") + w("we") * g("E")
-        + w("wt") * g("T")
-        - w("wc") * g("C");
-    let detalle = json!({
-        "I": g("I"), "R": g("R"), "N": g("N"), "E": g("E"), "T": g("T"), "C": g("C"),
-        "w": pesos.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<String, Value>>(),
-        "formula": "wiI+wrR+wnN+weE+wtT-wcC",
-    });
-    Ok(((q * 10000.0).round() / 10000.0, detalle))
 }
 
 /// Límites y alternativas por capacidad (cap.require).
@@ -3485,7 +3754,7 @@ fn contrato_compartido() -> Value {
         "v": mc::CONTRACT_V, "digest": mc::digest(),
         "limites": {"max_ops": mc::MAX_OPS, "max_frame": mc::MAX_FRAME,
                     "max_text_chars": mc::MAX_TEXT_CHARS, "max_nums": mc::MAX_NUMS,
-                    "perception_lv": mc::MAX_PERCEPTION_LV, "source_sha256": mc::SOURCE_SHA256_PATTERN},
+                    "perception_lv": mc::MAX_PERCEPTION_LV, "media_bytes_max": mc::MAX_MEDIA_BYTES, "fragment_frames": mc::MAX_FRAGMENT_FRAMES, "fragment_s_max": mc::MAX_FRAGMENT_S, "source_sha256": mc::SOURCE_SHA256_PATTERN},
         "op_cols": ["code", "dept", "permiso", "reversible", "puente", "nativo", "frontera"],
         "ops": mc::OPS.iter().map(|o| json!([o.code, o.dept, o.perm.as_str(), o.reversible, o.puente, o.nativo, o.why])).collect::<Vec<_>>(),
         "param_cols": ["domain", "name", "min", "max", "unit"],
@@ -3496,37 +3765,85 @@ fn contrato_compartido() -> Value {
     })
 }
 
-/// Píxeles reales de un asset PPM (P6, maxval 255): media RGB,
-/// histograma de luma 8 bins y scopes compactos min/media/max por
-/// canal. Es el archivo del asset tal cual, sin decodificar video.
-fn medir_ppm(path: &Path) -> Result<Value, String> {
+
+/// Opciones de media embebida de percepción (mismo contrato que
+/// el MCP nativo: media/media_bytes/frag_s).
+#[derive(Clone, Copy)]
+struct MediaOpts {
+    enabled: bool,
+    bytes: Option<u64>,
+    frag_s: Option<u64>,
+}
+impl Default for MediaOpts {
+    fn default() -> Self {
+        Self { enabled: true, bytes: None, frag_s: None }
+    }
+}
+
+/// Acumulador de content blocks con presupuesto duro: lo que no
+/// cabe se omite contado y nombrado, nunca truncado.
+struct MediaAcc {
+    budget: usize,
+    used: usize,
+    tokens: u64,
+    blocks: Vec<Value>,
+    items: Vec<Value>,
+    omitted: usize,
+}
+impl MediaAcc {
+    fn new(opts: MediaOpts) -> Self {
+        use douno_core::mcp_contract as mc;
+        Self { budget: mc::media_budget(opts.enabled, opts.bytes), used: 0, tokens: 0,
+               blocks: vec![], items: vec![], omitted: 0 }
+    }
+    fn remaining(&self) -> usize { self.budget.saturating_sub(self.used) }
+    fn push_image(&mut self, kind: &str, frame: u64, png: &[u8], w: u32, h: u32, fuente: &str) -> bool {
+        use douno_core::mcp_contract as mc;
+        use sha2::{Digest, Sha256};
+        if png.len() > self.remaining() { self.omitted += 1; return false; }
+        let tk = mc::image_tokens_est(w, h);
+        self.used += png.len(); self.tokens += tk;
+        self.blocks.push(json!({"type": "image", "data": mc::base64_encode(png), "mimeType": "image/png"}));
+        self.items.push(json!({"kind": kind, "frame": frame, "mime": "image/png", "w": w, "h": h,
+            "bytes": png.len(), "tokens_est": tk,
+            "sha256": format!("{:x}", Sha256::digest(png)), "fuente": fuente}));
+        true
+    }
+    fn push_audio(&mut self, frame: u64, wav: &[u8], seconds: f64, fuente: &str) -> bool {
+        use douno_core::mcp_contract as mc;
+        use sha2::{Digest, Sha256};
+        if wav.len() > self.remaining() { self.omitted += 1; return false; }
+        let tk = mc::audio_tokens_est(seconds);
+        self.used += wav.len(); self.tokens += tk;
+        self.blocks.push(json!({"type": "audio", "data": mc::base64_encode(wav), "mimeType": "audio/wav"}));
+        self.items.push(json!({"kind": "fragmento_audio", "frame": frame, "mime": "audio/wav",
+            "s": (seconds * 1000.0).round() / 1000.0, "bytes": wav.len(), "tokens_est": tk,
+            "sha256": format!("{:x}", Sha256::digest(wav)), "fuente": fuente}));
+        true
+    }
+}
+
+/// PPM P6 real -> (w,h,rgb). Una sola lectura para medir y para
+/// entregar la imagen PNG del asset.
+fn leer_ppm(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.len() > 64 * 1024 * 1024 {
         return Err("PPM excede 64 MiB".into());
     }
-    // Cabecera P6 con comentarios # y whitespace.
     let mut idx = 0usize;
     let mut tokens: Vec<String> = vec![];
     while tokens.len() < 4 {
-        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() { idx += 1; }
         if idx < bytes.len() && bytes[idx] == b'#' {
-            while idx < bytes.len() && bytes[idx] != b'\n' {
-                idx += 1;
-            }
+            while idx < bytes.len() && bytes[idx] != b'\n' { idx += 1; }
             continue;
         }
         let ini = idx;
-        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if ini == idx {
-            return Err("cabecera PPM incompleta".into());
-        }
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() { idx += 1; }
+        if ini == idx { return Err("cabecera PPM incompleta".into()); }
         tokens.push(String::from_utf8_lossy(&bytes[ini..idx]).into_owned());
     }
-    idx += 1; // un whitespace tras maxval
+    idx += 1;
     if tokens[0] != "P6" || tokens[3] != "255" {
         return Err(format!("no es PPM P6 maxval 255 ({})", tokens.join(" ")));
     }
@@ -3536,9 +3853,100 @@ fn medir_ppm(path: &Path) -> Result<Value, String> {
         return Err("geometria PPM fuera de presupuesto".into());
     }
     let rgb = bytes.get(idx..idx + w * h * 3).ok_or("PPM truncado")?;
+    Ok((w, h, rgb.to_vec()))
+}
+
+/// PNG desde RGB cabiendo en presupuesto (reduce geometría
+/// declarada si el PNG no cabe; nunca trunca).
+fn push_rgb_image(acc: &mut MediaAcc, kind: &str, frame: u64, w: usize, h: usize, rgb: &[u8], fuente: &str) -> bool {
+    use douno_core::mcp_contract as mc;
+    for target in [usize::MAX, 320, 240, 160] {
+        let (dw, dh, drgb) = if target == usize::MAX {
+            (w, h, rgb.to_vec())
+        } else {
+            mc::downscale_rgb(w, h, rgb, target)
+        };
+        if let Ok(png) = douno_media_io::png::codificar(dw as u32, dh as u32, &drgb, 3) {
+            if png.len() <= acc.remaining() {
+                return acc.push_image(kind, frame, &png, dw as u32, dh as u32, fuente);
+            }
+        }
+        if dw <= 160 { break; }
+    }
+    acc.omitted += 1;
+    false
+}
+
+/// Extracto WAV real de un asset para el fragmento lv5: PCM16
+/// 48 kHz mono/estéreo se entrega mono 16 kHz (downmix +
+/// decimación declarados, mismo contrato que el nativo); otro
+/// formato se recorta tal cual a `frag_s` con su fmt original.
+fn excerpt_wav(path: &Path, frag_s: u64) -> Result<(Vec<u8>, f64, String), String> {
+    use douno_core::mcp_contract as mc;
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() > 256 * 1024 * 1024 || bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("no es WAV RIFF dentro de presupuesto".into());
+    }
+    let u16le = |b: &[u8]| u16::from_le_bytes(b[..2].try_into().unwrap());
+    let u32le = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
+    let (mut fmt, mut data) = (None, None);
+    let mut i = 12usize;
+    while i + 8 <= bytes.len() {
+        let (id, len) = (&bytes[i..i + 4], u32le(&bytes[i + 4..]) as usize);
+        let cuerpo = bytes.get(i + 8..i + 8 + len).ok_or("chunk WAV truncado")?;
+        match id { b"fmt " => fmt = Some(cuerpo), b"data" => data = Some(cuerpo), _ => {} }
+        i += 8 + len + (len % 2);
+    }
+    let fmt = fmt.ok_or("WAV sin fmt")?;
+    let data = data.ok_or("WAV sin data")?;
+    if fmt.len() < 16 { return Err("fmt WAV corto".into()); }
+    let (formato, canales, rate, bits) = (u16le(&fmt[0..]), u16le(&fmt[2..]), u32le(&fmt[4..]), u16le(&fmt[14..]));
+    if formato == 1 && bits == 16 && rate == 48_000 && (canales == 1 || canales == 2) {
+        let frames = ((frag_s * 48_000) as usize).min(data.len() / (2 * canales as usize));
+        if frames == 0 { return Err("WAV sin muestras".into()); }
+        let mut raw = Vec::with_capacity(frames * 8);
+        for f in 0..frames {
+            let l = i16::from_le_bytes(data[f * 2 * canales as usize..][..2].try_into().unwrap());
+            let r = if canales == 2 {
+                i16::from_le_bytes(data[f * 4 + 2..][..2].try_into().unwrap())
+            } else { l };
+            raw.extend_from_slice(&(f32::from(l) / 32768.0).to_le_bytes());
+            raw.extend_from_slice(&(f32::from(r) / 32768.0).to_le_bytes());
+        }
+        let (wav, s) = mc::wav_fragment_mono16k(&raw);
+        return Ok((wav, s, "asset WAV real, mono 16kHz PCM16 (downmix+decimacion 3:1 declarados)".into()));
+    }
+    let byte_rate = u32le(&fmt[8..]) as usize;
+    if byte_rate == 0 { return Err("WAV sin byte_rate".into()); }
+    let take = ((frag_s as usize) * byte_rate).min(data.len());
+    let bloque = u16le(&fmt[12..]).max(1) as usize;
+    let take = take - (take % bloque);
+    if take == 0 { return Err("WAV sin muestras".into()); }
+    let mut wav = Vec::with_capacity(44 + take);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&((36 + take) as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&fmt[..16]);
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(take as u32).to_le_bytes());
+    wav.extend_from_slice(&data[..take]);
+    Ok((wav, take as f64 / byte_rate as f64,
+        format!("asset WAV real recortado tal cual ({formato}/{bits} bits {rate} Hz {canales} canales)")))
+}
+
+/// Píxeles reales de un asset PPM (P6, maxval 255): media RGB,
+/// histograma de luma 8 bins y scopes compactos min/media/max por
+/// canal. Es el archivo del asset tal cual, sin decodificar video.
+fn medir_ppm(path: &Path) -> Result<Value, String> {
+    let (w, h, rgb) = leer_ppm(path)?;
     let n = (w * h) as f64;
     let (mut sum, mut min, mut max, mut hist) = ([0f64; 3], [255u8; 3], [0u8; 3], [0u64; 8]);
+    let mut buckets = [[0f64; 4]; 64]; // cuenta + suma rgb por bucket 4x4x4
     for px in rgb.chunks_exact(3) {
+        let b = ((px[0] >> 6) as usize) * 16 + ((px[1] >> 6) as usize) * 4 + (px[2] >> 6) as usize;
+        buckets[b][0] += 1.0;
+        for c in 0..3 { buckets[b][c + 1] += f64::from(px[c]) / 255.0; }
         for c in 0..3 {
             sum[c] += f64::from(px[c]);
             min[c] = min[c].min(px[c]);
@@ -3548,8 +3956,13 @@ fn medir_ppm(path: &Path) -> Result<Value, String> {
         hist[((luma * 8.0) as usize).min(7)] += 1;
     }
     let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
+    let mut paleta: Vec<[f64; 4]> = buckets.iter().filter(|b| b[0] > 0.0)
+        .map(|b| [r3(b[1] / b[0]), r3(b[2] / b[0]), r3(b[3] / b[0]), r3(b[0] / n)]).collect();
+    paleta.sort_by(|a, b| b[3].total_cmp(&a[3]));
+    paleta.truncate(6);
     Ok(json!({
         "grid": [w, h],
+        "paleta": paleta,
         "mean_rgb": [r3(sum[0] / n / 255.0), r3(sum[1] / n / 255.0), r3(sum[2] / n / 255.0)],
         "luma_hist8": hist.iter().map(|c| r3(*c as f64 / n)).collect::<Vec<_>>(),
         "scopes": {"r": [min[0], r3(sum[0] / n), max[0]], "g": [min[1], r3(sum[1] / n), max[1]],
@@ -3667,7 +4080,10 @@ fn cap_info(c: &str) -> Value {
     }
     if let Some((_, a, st, ef)) = ECAP.iter().find(|e| e.0 == c) {
         let (lim, alt) = match c {
-            "research.query" => ("puente sin red ni navegador", "research.note con hallazgo suministrado"),
+            "research.query" => ("memoria del proyecto + catalogo, sin red; lim 1..32 hits compactos ordenados", "research.note registra hallazgo externo del agente"),
+            "research.note" => ("titulo/texto<=2000/fuente declarada/conf 0..1/decision; proc agente|usuario, nunca medido; EdiT sin red", "sin fuente no entra: aporta la cita; texto largo: resume, no copies"),
+            "ref.profile" => ("asset registrado con archivo real; muestreo <=96 frames, loudness WAV <=30s; firma troceada en params+memoria", "sin asset: ed.import primero; contenedor sin WAV: loudness abstiene nombrado en abs[]"),
+            "sem.set" => ("kind persona|evento|relacion|objeto|accion|lugar|escena; relacion exige de/rel/a; evidencia temporal [ini_f,fin_f)", "sin datos reales no se inventa: aporta el registro con procedencia/confianza"),
             "perception.get" => ("lv 0..6; pixeles medidos si el asset es PPM real, loudness/beats si es WAV 48k real; video comprimido sin decodificador en el puente",
                                  "pixeles de video: MCP nativo project_perception (proof del motor); entidades/transcripcion: sem.set/subtitulos o cues Whisper"),
             "rev.delta" => ("1..64 vars; protegidos intocables sin allow_partial; sin cambio=no journala",
@@ -3765,98 +4181,204 @@ enum OpPlan {
     Err(String),
 }
 
-/// Probe propio de import para el puente: Y4M (cabecera + tamaño
-/// de cuadro -> duración) y WAV PCM (cabecera RIFF -> muestras a
-/// 48 kHz equivalentes). Otros contenedores abstienen nombrados:
-/// su probe completo vive en EdiT (media-io), no se finge aquí.
+/// Probe medido de import: geometría/fps/duración/codec reales del
+/// archivo, reutilizando el demux de cámara y el reconocimiento
+/// universal de douno-media-io (MP4/MOV/MKV/WebM/MXF/AVI/TS/Ogg,
+/// Y4M/WAV, audio e imagen). Sin abstención por formato: lo único
+/// que rechaza es archivo corrupto/no-material, nombrado como tal.
+#[derive(Debug, Clone)]
+struct ProbeImport {
+    formato: String,
+    duracion: u64,
+    has_audio: bool,
+    has_video: bool,
+    ancho: Option<usize>,
+    alto: Option<usize>,
+    fps: Option<(u64, u64)>,
+    cuadros: Option<usize>,
+    codec_video: Option<String>,
+    codec_audio: Option<String>,
+    canales: Option<u16>,
+    descripcion: String,
+}
+
+impl ProbeImport {
+    fn json(&self) -> Value {
+        json!({
+            "formato": self.formato, "duration_samples": self.duracion,
+            "duration_s": self.duracion as f64 / SR as f64,
+            "has_audio": self.has_audio, "has_video": self.has_video,
+            "width": self.ancho, "height": self.alto,
+            "fps": self.fps.map(|(n, d)| json!({"num": n, "den": d})),
+            "frames": self.cuadros,
+            "codec_video": self.codec_video, "codec_audio": self.codec_audio,
+            "channels": self.canales, "descripcion": self.descripcion,
+        })
+    }
+    fn resumen(&self) -> String {
+        let mut r = format!("probe real {} dur {:.3}s", self.formato, self.duracion as f64 / SR as f64);
+        if let (Some(w), Some(h)) = (self.ancho, self.alto) { r.push_str(&format!(" {w}x{h}")); }
+        if let Some((n, d)) = self.fps { r.push_str(&format!(" fps {n}/{d}")); }
+        if let Some(c) = self.cuadros { r.push_str(&format!(" cuadros {c}")); }
+        if let Some(c) = &self.codec_video { r.push_str(&format!(" video {c}")); }
+        if let Some(c) = &self.codec_audio { r.push_str(&format!(" audio {c}")); }
+        if let Some(c) = self.canales { r.push_str(&format!(" {c}ch")); }
+        r
+    }
+}
+
+fn fps_de_cuadros(cuadros: usize, duracion: u64) -> Option<(u64, u64)> {
+    if cuadros == 0 || duracion == 0 { return None; }
+    // La duración del contenedor puede incluir priming de audio:
+    // si el cociente cae junto a una cadencia estándar (≤2%), esa
+    // es la cadencia medida del vídeo; si no, el racional exacto.
+    let medido = cuadros as f64 * SR as f64 / duracion as f64;
+    let cercana = [(24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1),
+                   (48, 1), (50, 1), (60000, 1001), (60, 1), (120, 1)]
+        .into_iter()
+        .min_by(|a, b| {
+            let da = (medido - a.0 as f64 / a.1 as f64).abs();
+            let db = (medido - b.0 as f64 / b.1 as f64).abs();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    if let Some((n, d)) = cercana {
+        if (medido - n as f64 / d as f64).abs() <= 0.02 * n as f64 / d as f64 {
+            return Some((n, d));
+        }
+    }
+    let (mut n, mut d) = (cuadros as u64 * SR, duracion);
+    let (mut a, mut b) = (n, d);
+    while b != 0 { let t = a % b; a = b; b = t; }
+    if a > 0 { n /= a; d /= a; }
+    Some((n, d))
+}
+
+fn probe_import(path: &Path) -> Result<ProbeImport, String> {
+    use douno_media_io::{camara, motor, reconocimiento};
+    // 1) Demux de cámara: MP4/MOV/MKV/WebM/MXF/AVI/TS/PS/Ogg con
+    //    geometría, códecs, cuadros y duración medidos de las pistas.
+    if let Ok(info) = camara::inspeccionar(path) {
+        if (info.codec_video.is_some() || info.tiene_audio) && info.duracion_muestras > 0 {
+            let fps = match (info.fps_num, info.fps_den) {
+                (Some(n), Some(d)) if d > 0 => fps_de_cuadros(
+                    usize::try_from(n / SR.max(1)).unwrap_or(0), d)
+                    .or(Some((n, d))),
+                _ => fps_de_cuadros(info.cuadros, info.duracion_muestras),
+            };
+            let descripcion = format!(
+                "contenedor {} demuxado por el motor propio{}{}",
+                info.contenedor,
+                info.detalle_video.as_deref().map(|d| format!(" ({d})")).unwrap_or_default(),
+                if info.vfr { "; VFR: fps medio medido de cuadros/duración" } else { "" });
+            return Ok(ProbeImport {
+                formato: info.contenedor.to_string(),
+                duracion: info.duracion_muestras,
+                has_audio: info.tiene_audio,
+                has_video: info.codec_video.is_some(),
+                ancho: info.ancho, alto: info.alto, fps,
+                cuadros: (info.cuadros > 0).then_some(info.cuadros),
+                codec_video: info.codec_video, codec_audio: info.codec_audio,
+                canales: None, descripcion,
+            });
+        }
+    }
+    // 2) Probe nativo completo: Y4M/WAV/foto y reconocimiento
+    //    universal (audio, imagen y contenedores fuera de cámara).
+    match motor::probe_nativo(path) {
+        Ok(n) => {
+            let mut es_imagen_fija = n.reconocimiento.is_none() && n.cuadros == Some(1);
+            let mut codec_video = None;
+            let mut codec_audio = None;
+            let mut descripcion = format!("probe nativo {}", n.formato);
+            let (mut ancho, mut alto, mut canales) = (n.ancho, n.alto, n.canales);
+            let (mut has_audio, mut has_video) = (n.tiene_audio, n.tiene_video);
+            if let Some(info) = &n.reconocimiento {
+                es_imagen_fija = info.familia == reconocimiento::Familia::Imagen;
+                descripcion = info.descripcion_editor();
+                for pista in &info.pistas {
+                    match pista.tipo {
+                        reconocimiento::TipoPista::Video | reconocimiento::TipoPista::Imagen => {
+                            codec_video = Some(pista.codec.clone());
+                            ancho = ancho.or(pista.ancho.map(|v| v as usize));
+                            alto = alto.or(pista.alto.map(|v| v as usize));
+                        }
+                        reconocimiento::TipoPista::Audio => {
+                            codec_audio = Some(pista.codec.clone());
+                            canales = canales.or(pista.canales);
+                        }
+                        reconocimiento::TipoPista::Otra => {}
+                    }
+                }
+            } else if n.solo_cabecera {
+                // ISO-BMFF que el demux no abrió: el reconocimiento
+                // nombra contenedor/códecs; la duración de cabecera
+                // (mvhd) ya viene medida en el probe.
+                if let Ok(info) = reconocimiento::reconocer(path) {
+                    descripcion = info.descripcion_editor();
+                    has_audio = info.tiene_audio();
+                    has_video = info.tiene_imagen();
+                    for pista in &info.pistas {
+                        match pista.tipo {
+                            reconocimiento::TipoPista::Video | reconocimiento::TipoPista::Imagen => {
+                                codec_video = Some(pista.codec.clone());
+                                ancho = ancho.or(pista.ancho.map(|v| v as usize));
+                                alto = alto.or(pista.alto.map(|v| v as usize));
+                            }
+                            reconocimiento::TipoPista::Audio => {
+                                codec_audio = Some(pista.codec.clone());
+                                canales = canales.or(pista.canales);
+                            }
+                            reconocimiento::TipoPista::Otra => {}
+                        }
+                    }
+                }
+            } else {
+                codec_video = match n.formato {
+                    "y4m" => Some("Y4M sin comprimir".to_string()),
+                    f if n.tiene_video && !n.tiene_audio => Some(f.to_string()),
+                    _ => None,
+                };
+                codec_audio = match n.formato {
+                    "wav-pcm16" => Some("PCM 16 bits".to_string()),
+                    "wav-pcm24" => Some("PCM 24 bits".to_string()),
+                    _ => None,
+                };
+            }
+            // Imagen fija: 1 s por defecto declarado (editable al
+            // insertar); no es duración medida ni se finge como tal.
+            let duracion = if n.duracion_muestras == 0 && es_imagen_fija && has_video && !has_audio {
+                descripcion.push_str("; imagen fija: duración de asset 1 s por defecto declarado");
+                SR
+            } else { n.duracion_muestras };
+            if duracion == 0 {
+                return Err(format!(
+                    "archivo corrupto o truncado: {} reconocido como {} pero sin duración medible en su cabecera/pistas; no se registra un asset sin duración",
+                    path.display(), n.formato));
+            }
+            Ok(ProbeImport {
+                formato: n.formato.to_string(), duracion, has_audio, has_video,
+                ancho, alto,
+                fps: match (n.fps_num, n.fps_den) { (Some(a), Some(b)) if b > 0 => Some((a, b)), _ => fps_de_cuadros(n.cuadros.unwrap_or(0), duracion) },
+                cuadros: n.cuadros, codec_video, codec_audio, canales, descripcion,
+            })
+        }
+        Err(e) => Err(format!(
+            "archivo corrupto o no es material de edición: {} ({})",
+            path.display(), e.motivo)),
+    }
+}
+
+/// ed.import: registra el asset con probe real (cualquier
+/// contenedor que el motor reconoce) y SHA-256 real del archivo.
 fn importar_asset(path: &Path, id: Option<String>, sim: &Project) -> Result<Command, String> {
     let meta = std::fs::metadata(path)
         .map_err(|e| format!("ed.import: {} no legible: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("ed.import: {} no es archivo", path.display()));
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let mut cabecera = vec![0u8; 4096];
-    let leidos = {
-        use std::io::Read;
-        let mut f = std::fs::File::open(path).map_err(|e| format!("ed.import: {e}"))?;
-        f.read(&mut cabecera).map_err(|e| format!("ed.import: {e}"))?
-    };
-    cabecera.truncate(leidos);
-    let (duracion, has_audio) = match ext.as_str() {
-        "y4m" => {
-            let texto = String::from_utf8_lossy(&cabecera);
-            let linea = texto.lines().next().unwrap_or("");
-            if !linea.starts_with("YUV4MPEG2") {
-                return Err("ed.import: .y4m sin cabecera YUV4MPEG2".into());
-            }
-            let campo = |letra: char| -> Option<u64> {
-                linea.split_whitespace().find_map(|t| {
-                    t.strip_prefix(letra).and_then(|v| {
-                        v.split(':').next().and_then(|n| n.parse().ok())
-                    })
-                })
-            };
-            let (w, h) = (campo('W'), campo('H'));
-            let fps = linea
-                .split_whitespace()
-                .find_map(|t| t.strip_prefix('F'))
-                .and_then(|v| {
-                    let (n, d) = v.split_once(':')?;
-                    Some((n.parse::<u64>().ok()?, d.parse::<u64>().ok()?))
-                })
-                .unwrap_or((30, 1));
-            let (Some(w), Some(h)) = (w, h) else {
-                return Err("ed.import: Y4M sin W/H en cabecera".into());
-            };
-            // C420: cuadro = FRAME\n + w*h*3/2 (aprox. declarada
-            // solo para duración del mapa; el render revalida).
-            let cuadro = 6 + w * h * 3 / 2;
-            if cuadro == 0 {
-                return Err("ed.import: Y4M con cuadro vacío".into());
-            }
-            let cab = (linea.len() + 1) as u64;
-            let cuadros = meta.len().saturating_sub(cab) / cuadro;
-            if cuadros == 0 {
-                return Err("ed.import: Y4M sin cuadros completos".into());
-            }
-            (cuadros * SR * fps.1 / fps.0.max(1), false)
-        }
-        "wav" => {
-            if cabecera.len() < 44 || &cabecera[0..4] != b"RIFF" || &cabecera[8..12] != b"WAVE" {
-                return Err("ed.import: .wav sin cabecera RIFF/WAVE".into());
-            }
-            let u32le = |i: usize| -> u64 {
-                u64::from(u32::from_le_bytes(
-                    cabecera[i..i + 4].try_into().unwrap_or([0; 4]),
-                ))
-            };
-            let u16le = |i: usize| -> u64 {
-                u64::from(u16::from_le_bytes(
-                    cabecera[i..i + 2].try_into().unwrap_or([0; 2]),
-                ))
-            };
-            // fmt chunk tras RIFF: canales@22, sample_rate@24, bits@34
-            let canales = u16le(22).max(1);
-            let rate = u32le(24);
-            let bits = u16le(34).max(8);
-            if rate == 0 {
-                return Err("ed.import: WAV con sample_rate 0".into());
-            }
-            let bytes_datos = meta.len().saturating_sub(44);
-            let muestras = bytes_datos * 8 / (canales * bits);
-            (muestras * SR / rate, true)
-        }
-        otro => {
-            return Err(format!(
-                "ed.import: contenedor .{otro} sin probe en el puente (solo .y4m/.wav);                  importa ese material desde EdiT, que sí lo reconoce"
-            ));
-        }
-    };
+    let probe = probe_import(path).map_err(|e| format!("ed.import: {e}"))?;
+    let hash = douno_media_io::hash(path)
+        .map_err(|e| format!("ed.import: no se pudo hashear {}: {e}", path.display()))?;
     let id = id.unwrap_or_else(|| {
         path.file_stem()
             .and_then(|x| x.to_str())
@@ -3874,13 +4396,13 @@ fn importar_asset(path: &Path, id: Option<String>, sim: &Project) -> Result<Comm
             path: path.to_path_buf(),
             map: ClipMap {
                 schema: SCHEMA,
-                hash: format!("import-puente-{}", meta.len()),
-                analyzer: "edit-puente-rust import (probe y4m/wav)".to_string(),
-                duration: duracion,
+                hash,
+                analyzer: format!("edit-puente-rust import {}", probe.resumen()),
+                duration: probe.duracion,
                 motion: vec![],
                 scene_candidates: vec![],
                 voice_candidates: vec![],
-                has_audio,
+                has_audio: probe.has_audio,
             },
         },
     })
@@ -3889,6 +4411,43 @@ fn importar_asset(path: &Path, id: Option<String>, sim: &Project) -> Result<Comm
 /// Traduce {c,a cortos} a Command usando la simulación para ids
 /// automáticos. Errores de forma/precondición declarada aquí; las
 /// reglas del motor las juzga apply_batch sobre el clon.
+
+/// Campos tipados de una entidad motion/vfx/3d desde los args:
+/// claves directas (`tipo`, `color`, `cantidad`, `primitiva`…)
+/// o un objeto `campos:{...}`. Un objeto como valor se journala
+/// como texto JSON (payload resoluble del consumidor), nunca se
+/// serializa a ciegas: es el formato que `consumir_params` parsea.
+fn campos_tipados(a: &Value, nombres: &[&str]) -> Vec<(String, Value)> {
+    let mut out: Vec<(String, Value)> = Vec::new();
+    let mut push = |k: &str, v: &Value| {
+        let v = if v.is_object() {
+            json!(v.to_string())
+        } else {
+            v.clone()
+        };
+        if let Some(e) = out.iter_mut().find(|(n, _)| n == k) {
+            e.1 = v;
+        } else {
+            out.push((k.to_string(), v));
+        }
+    };
+    for n in nombres {
+        if let Some(v) = a.get(*n) {
+            push(n, v);
+        }
+    }
+    if let Some(campos) = a.get("campos").or_else(|| a.get("fields")).and_then(|v| v.as_object()) {
+        for (k, v) in campos {
+            push(k, v);
+        }
+    }
+    out
+}
+
+const CAMPOS_LAYER: &[&str] = &["tipo", "color", "color2", "opacidad", "x", "y", "ancho", "alto", "texto", "inicio", "fin", "duracion", "rotacion", "blend", "radio", "grosor", "densidad", "angulo"];
+const CAMPOS_NODE: &[&str] = &["tipo", "cantidad", "color", "pluma", "x", "y", "ancho", "alto", "umbral", "suavidad", "invertir", "radio", "inicio", "fin", "duracion"];
+const CAMPOS_OBJ: &[&str] = &["primitiva", "material", "color", "pos", "escala", "rotacion", "inicio", "fin", "duracion", "opacidad", "radio", "alto", "tamano", "metalness", "roughness", "emisivo"];
+const CAMPOS_FX: &[&str] = &["cantidad", "color", "pluma", "x", "y", "ancho", "alto", "umbral", "suavidad", "invertir", "radio", "inicio", "fin", "duracion"];
 
 /// Operaciones semánticas que el catálogo IA/shell expone por
 /// departamento y que el motor journala como SetParam tipado.
@@ -3942,7 +4501,21 @@ fn op_semantica(c: &str, a: &Value, sim: &Project) -> Result<Vec<Command>, Strin
             let fx = txt(&["fx", "name", "n"]).ok_or("falta fx")?;
             if c == "fx.add" {
                 let v = arg(a, &["v", "value"]).cloned().unwrap_or(json!(true));
-                Ok(vec![cmd("vfx", format!("clip:{id}"), format!("fx:{fx}"), v)?])
+                if v.is_null() {
+                    // Borrar quita base, bypass y campos tipados.
+                    let mut out = vec![cmd("vfx", format!("clip:{id}"), format!("fx:{fx}"), Value::Null)?,
+                        cmd("vfx", format!("clip:{id}"), format!("fx:{fx}:bypass"), Value::Null)?];
+                    for campo in CAMPOS_FX {
+                        out.push(cmd("vfx", format!("clip:{id}"), format!("fx:{fx}:{campo}"), Value::Null)?);
+                    }
+                    return Ok(out);
+                }
+                let v = if v.is_object() { json!(v.to_string()) } else { v };
+                let mut out = vec![cmd("vfx", format!("clip:{id}"), format!("fx:{fx}"), v)?];
+                for (campo, valor) in campos_tipados(a, CAMPOS_FX) {
+                    out.push(cmd("vfx", format!("clip:{id}"), format!("fx:{fx}:{campo}"), valor)?);
+                }
+                Ok(out)
             } else {
                 let on = arg_bool(a, &["on", "enabled"]).ok_or("falta on para fx.byp")?;
                 Ok(vec![cmd("vfx", format!("clip:{id}"), format!("fx:{fx}:bypass"), json!(!on))?])
@@ -3957,12 +4530,48 @@ fn op_semantica(c: &str, a: &Value, sim: &Project) -> Result<Vec<Command>, Strin
         }
         "mo.layer" | "vx.node" | "d3.obj" => {
             let id = txt(&["id"]).ok_or("falta id")?;
-            let (dom, pre) = match c { "mo.layer" => ("motion", "layer"), "vx.node" => ("vfx", "node"), _ => ("3d", "obj") };
-            let v = match arg(a, &["v", "value"]).cloned() {
-                Some(v) => v,
-                None => json!(txt(&["k", "kind", "type"]).ok_or("falta k (o v null para borrar)")?),
+            let (dom, pre, campos) = match c {
+                "mo.layer" => ("motion", "layer", CAMPOS_LAYER),
+                "vx.node" => ("vfx", "node", CAMPOS_NODE),
+                _ => ("3d", "obj", CAMPOS_OBJ),
             };
-            Ok(vec![cmd(dom, "proyecto".into(), format!("{pre}:{id}"), v)?])
+            // Destino: proyecto (defecto histórico), clip:N o tgt.
+            let tgt = if let Some(clip) = arg_u64(a, &["c", "clip"]) {
+                if !clip_existe(clip) { return Err(format!("clip {clip} no existe")); }
+                format!("clip:{clip}")
+            } else {
+                arg(a, &["tgt", "target"]).map(param_target).unwrap_or_else(|| "proyecto".into())
+            };
+            let tipados = campos_tipados(a, campos);
+            let v = arg(a, &["v", "value"]).cloned();
+            if matches!(v, Some(Value::Null)) {
+                // Borrar quita base y campos tipados (sin huérfanos
+                // que resuciten la entidad en el consumidor).
+                let mut out = vec![cmd(dom, tgt.clone(), format!("{pre}:{id}"), Value::Null)?];
+                for campo in campos {
+                    out.push(cmd(dom, tgt.clone(), format!("{pre}:{id}:{campo}"), Value::Null)?);
+                }
+                return Ok(out);
+            }
+            let mut out = Vec::new();
+            match v {
+                Some(v) => {
+                    let v = if v.is_object() { json!(v.to_string()) } else { v };
+                    out.push(cmd(dom, tgt.clone(), format!("{pre}:{id}"), v)?);
+                }
+                None => {
+                    if let Some(k) = txt(&["k", "kind", "type"]) {
+                        // k = tipo de capa/nodo o primitiva 3D.
+                        out.push(cmd(dom, tgt.clone(), format!("{pre}:{id}"), json!(k))?);
+                    } else if tipados.is_empty() {
+                        return Err("falta k, v o campos tipados (o v null para borrar)".into());
+                    }
+                }
+            }
+            for (campo, valor) in tipados {
+                out.push(cmd(dom, tgt.clone(), format!("{pre}:{id}:{campo}"), valor)?);
+            }
+            Ok(out)
         }
         "sub.cue" => {
             let id = txt(&["id"]).ok_or("falta id para sub.cue")?;
@@ -4214,7 +4823,7 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
             let tgt = arg(a, &["tgt", "target"])
                 .map(param_target)
                 .unwrap_or_else(|| "proyecto".into());
-            if toca_protegida(sim, domain, &tgt, n) {
+            if toca_protegida(&sim.params, domain, &tgt, n) {
                 return OpPlan::Abst(format!("{domain}|{tgt}|{n} está protegida"));
             }
             if let Err(e) = target_existe(sim, &tgt) {
@@ -4243,8 +4852,8 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
             }
         }
         // Mutaciones ECAP: entran en el plan atómicas con ed.*/param.
-        "research.note" | "ref.set" | "intent.set" | "sem.set" | "plan.set" | "mem.set"
-        | "budget.set" | "rev.delta" => match ecap_mutation_cmds(c, a, sim) {
+        "research.note" | "ref.profile" | "ref.set" | "intent.set" | "sem.set" | "plan.set"
+        | "mem.set" | "budget.set" | "rev.delta" => match ecap_mutation_cmds(c, a, sim) {
             Ok(cmds) => OpPlan::Cmds(cmds),
             Err((true, m)) => OpPlan::Abst(m),
             Err((false, m)) => OpPlan::Err(m),
@@ -4259,10 +4868,10 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
                 OpPlan::Err("eval.q es lectura: POST /api/ai/ecap (o store=1 para journalar)".into())
             }
         }
-        "research.query" => OpPlan::Abst(format!("research.query: {MOTIVO_RESEARCH}")),
+        "research.query" => OpPlan::Err("research.query es lectura ECAP: POST /api/ai/ecap {c,a} o MCP edit_ecap, no un plan".into()),
         // Lecturas ECAP no van en un plan de mutación.
-        "ref.get" | "intent.get" | "perception.get" | "sem.get" | "plan.get" | "cap.require"
-        | "mem.get" | "exec.log" | "budget.get" => OpPlan::Err(format!(
+        "ref.get" | "research.get" | "intent.get" | "perception.get" | "sem.get" | "plan.get"
+        | "cap.require" | "mem.get" | "exec.log" | "budget.get" => OpPlan::Err(format!(
             "{c} es lectura ECAP: POST /api/ai/ecap {{c,a}} o MCP edit_ecap, no un plan"
         )),
         "" => OpPlan::Err("op sin c (codigo); ver GET /api/ai/catalog".into()),
@@ -4518,7 +5127,7 @@ fn main() {
         puerto,
     );
     puente.media_root = args.media_root.clone();
-    puente.font_dir = args.font_dir.clone();
+    puente.font_dir = resolver_font_dir(args.font_dir.clone());
     let st = puente.session.status();
     println!(
         "edit-puente escuchando en http://127.0.0.1:{puerto}/ (solo localhost)\n  \
@@ -4625,6 +5234,28 @@ mod tests {
     fn post(p: &mut Puente, cuerpo: &str) -> (u16, Value) {
         let (code, _, bytes) = p.handle("POST", "/api/intent", cuerpo.as_bytes());
         (code, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn b64_decode(t: &str) -> Vec<u8> {
+        let val = |c: u8| -> u32 {
+            match c {
+                b'A'..=b'Z' => u32::from(c - b'A'),
+                b'a'..=b'z' => u32::from(c - b'a') + 26,
+                b'0'..=b'9' => u32::from(c - b'0') + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => 0,
+            }
+        };
+        let b = t.as_bytes();
+        let mut out = vec![];
+        for c in b.chunks(4) {
+            let n = (val(c[0]) << 18) | (val(c[1]) << 12) | (val(c[2]) << 6) | val(c[3]);
+            out.push((n >> 16) as u8);
+            if c[2] != b'=' { out.push((n >> 8) as u8); }
+            if c[3] != b'=' { out.push(n as u8); }
+        }
+        out
     }
 
     fn get(p: &mut Puente, ruta: &str) -> (u16, Value) {
@@ -4858,7 +5489,7 @@ mod tests {
                     "cap.", "mem.", "exec.", "eval.", "rev.", "budget."] {
             assert!(ecod.iter().any(|c| c.starts_with(fam)), "falta familia {fam}");
         }
-        assert!(ecap.iter().any(|e| e[0] == json!("research.query") && e[2] == json!("abst")));
+        assert!(ecap.iter().any(|e| e[0] == json!("research.query") && e[2] == json!("lee")));
         assert!(ecap.iter().any(|e| e[0] == json!("rev.delta") && e[2] == json!("aplica")));
         let ndim: usize = cat["dim22"].as_array().unwrap().iter()
             .map(|g| g[1].as_str().unwrap().split(',').count()).sum();
@@ -5011,10 +5642,10 @@ mod tests {
         let (code, r) = post_ruta(&mut p, "/api/ai/plan", plan);
         assert_eq!(code, 422, "{r}");
         assert_eq!(r["applied"], json!(0));
-        assert_eq!(r["res"][1]["st"], json!("abst"));
+        assert_eq!(r["res"][1]["st"], json!("err"), "lectura en plan = error, no abstencion: {r}");
         let (_, st) = get(&mut p, "/api/ai/state");
         assert_eq!(st["r"], json!(0), "sin parcial silencioso: split tampoco entró");
-        assert_eq!(st["abn"], json!(1), "abstención registrada como nota");
+        assert_eq!(st["abn"], json!(0), "sin abstencion: research.query ya lee memoria");
         // Con allow_partial explícito aplica solo lo aplicable y lo declara.
         let plan_parcial = r#"{"base_rev":0,"allow_partial":true,"ops":[
             {"c":"ed.split","a":{"t":1,"c":101,"at":450}},
@@ -5227,9 +5858,9 @@ mod tests {
                 {{"c":"research.note","a":{{"n":"fuente","v":"nota suministrada por la IA"}}}}]}}"#));
         assert_eq!(code, 200, "{r}");
         assert_eq!(r["rev_delta"], json!(1));
-        let (_, r) = ecap(&mut p, r#"{"c":"research.query","a":{"q":"x"}}"#);
-        assert_eq!(r["abst"], json!(1));
-        assert_eq!(r["alt"], json!("research.note"));
+        let (_, r) = ecap(&mut p, r#"{"c":"research.query","a":{"q":"suministrada"}}"#);
+        assert_eq!(r["ok"], json!(1), "{r}");
+        assert!(r["hits"].as_array().is_some_and(|h| !h.is_empty()), "{r}");
         // Persistencia: meta/memorias/sem sobreviven reapertura
         // (journal) y el registro exec también (puente-estado.json).
         let session_dir = p.session_dir.clone();
@@ -5295,6 +5926,176 @@ mod tests {
     }
 
     #[test]
+    fn av_signature_ref_profile_sem_research_y_persistencia() {
+        let (mut p, raiz) = puente_temp("av-sig");
+        p.media_root = Some(raiz.clone());
+        // Material real registrado: Y4M con corte duro a mitad y WAV
+        // 48k con pulsos (loudness/ritmo medibles, sin red ni demo).
+        let y4m = raiz.join("ref-corte.y4m");
+        let mut bytes = b"YUV4MPEG2 W64 H36 F30:1 Ip A1:1 C420jpeg\n".to_vec();
+        for f in 0..90 {
+            bytes.extend_from_slice(b"FRAME\n");
+            let (y, u, v) = if f < 45 { (16u8, 128u8, 128u8) } else { (180, 90, 200) };
+            bytes.extend(std::iter::repeat(y).take(64 * 36));
+            bytes.extend(std::iter::repeat(u).take(32 * 18));
+            bytes.extend(std::iter::repeat(v).take(32 * 18));
+        }
+        std::fs::write(&y4m, bytes).unwrap();
+        let wav = raiz.join("ref-ritmo.wav");
+        let mut datos: Vec<u8> = Vec::new();
+        for i in 0..48_000 * 3 {
+            let pulso = (i % 24_000) < 2_400;
+            let s = if pulso { 12_000i16 } else { 200 };
+            datos.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut wav_bytes = Vec::new();
+        wav_bytes.extend_from_slice(b"RIFF");
+        wav_bytes.extend_from_slice(&(36 + datos.len() as u32).to_le_bytes());
+        wav_bytes.extend_from_slice(b"WAVEfmt ");
+        wav_bytes.extend_from_slice(&16u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav_bytes.extend_from_slice(&48_000u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&96_000u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&2u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&16u16.to_le_bytes());
+        wav_bytes.extend_from_slice(b"data");
+        wav_bytes.extend_from_slice(&(datos.len() as u32).to_le_bytes());
+        wav_bytes.extend_from_slice(&datos);
+        std::fs::write(&wav, wav_bytes).unwrap();
+        let mut ids = Vec::new();
+        for ruta in [&y4m, &wav] {
+            let (code, r) = post_ruta_json(&mut p, "/api/media/register",
+                &json!({"path": ruta.display().to_string()}));
+            assert_eq!(code, 200, "{r}");
+            ids.push(r["media"]["id"].as_str().unwrap().to_string());
+        }
+        // ref.profile video: paleta y corte medidos de pixeles.
+        let rev = p.session.status().revision;
+        let (code, r) = ecap(&mut p, &format!(
+            r#"{{"c":"ref.profile","base_rev":{rev},"a":{{"asset":"{}","id":"ref-video","nombre":"corte duro","decision":"adaptar"}}}}"#,
+            ids[0]));
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["applied"], json!(1), "{r}");
+        assert!(r["firma"]["cortes_n"].as_u64().unwrap() >= 1, "corte medido: {r}");
+        assert!(!r["firma"]["paleta"].as_array().unwrap().is_empty(), "{r}");
+        assert!(r["resumen"].as_str().unwrap().contains("ref:ref-video"), "{r}");
+        assert!(r["abs"].to_string().contains("loudness"), "sin audio abstiene: {r}");
+        // ref.profile audio: loudness BS.1770 medido.
+        let rev = p.session.status().revision;
+        let (code, r) = ecap(&mut p, &format!(
+            r#"{{"c":"ref.profile","base_rev":{rev},"a":{{"asset":"{}","id":"ref-audio","nombre":"ritmo pulsos"}}}}"#,
+            ids[1]));
+        assert_eq!(code, 200, "{r}");
+        assert!(r["firma"]["lufs"].is_number(), "LUFS medido: {r}");
+        // Consulta compacta + firma completa con evidencias.
+        let (_, r) = ecap(&mut p, r#"{"c":"ref.get","a":{}}"#);
+        assert_eq!(r["firmas"].as_array().unwrap().len(), 2, "{r}");
+        assert!(r["m"]["tk"].as_u64().unwrap() < 500, "compacto: {}", r["m"]);
+        let (_, r) = ecap(&mut p, r#"{"c":"ref.get","a":{"id":"ref-video"}}"#);
+        assert_eq!(r["firma"]["cortes"]["metodo"], json!("muestreo_pixeles"), "{r}");
+        assert!(!r["firma"]["evidencias"].as_array().unwrap().is_empty(), "{r}");
+        assert!(r["firma"]["rasgos"].as_array().unwrap().iter()
+            .any(|x| x["clave"] == json!("paleta") && x["decision"] == json!("adaptar")
+                && x["proc"] == json!("medido")), "{r}");
+        // Decision por rasgo: descartar paleta, undo la restaura.
+        let rev = p.session.status().revision;
+        let (code, r) = ecap(&mut p, &format!(
+            r#"{{"c":"ref.set","base_rev":{rev},"a":{{"id":"ref-video","rasgo":"paleta","decision":"descartar"}}}}"#));
+        assert_eq!(code, 200, "{r}");
+        assert!(r["firma"]["rasgos"].to_string().contains("descartar"), "{r}");
+        let rev = p.session.status().revision;
+        post_ruta(&mut p, "/api/ai/plan",
+            &format!(r#"{{"base_rev":{rev},"ops":[{{"c":"jr.undo","a":{{}}}}]}}"#));
+        let (_, r) = ecap(&mut p, r#"{"c":"ref.get","a":{"id":"ref-video"}}"#);
+        assert!(r["firma"]["rasgos"].as_array().unwrap().iter()
+            .any(|x| x["clave"] == json!("paleta") && x["decision"] == json!("adaptar")),
+            "undo exacto de la decision: {r}");
+        // Asset no registrado / demo sin archivo: abstencion nombrada.
+        let rev = p.session.status().revision;
+        let (code, r) = ecap(&mut p, &format!(
+            r#"{{"c":"ref.profile","base_rev":{rev},"a":{{"asset":"no-existe"}}}}"#));
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["abst"], json!(1), "{r}");
+        let (code, r) = ecap(&mut p, &format!(
+            r#"{{"c":"ref.profile","base_rev":{rev},"a":{{"asset":"demo-video"}}}}"#));
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["abst"], json!(1), "{r}");
+
+        // sem.* estructurado: persona, evento y relacion narrativa.
+        for cuerpo in [
+            r#"{"kind":"persona","id":"karen","nombre":"Karen","tgt":"ref:ref-video","conf":0.9,"decision":"adaptar","evidencia":[{"ini_f":0,"fin_f":45}]}"#,
+            r#"{"kind":"evento","id":"brindis","nombre":"brindis","tgt":"clip:101","conf":0.7,"ini_f":45,"fin_f":90}"#,
+            r#"{"kind":"relacion","id":"rel-brindis","nombre":"brindis familiar","tgt":"ref:ref-video","de":"karen","rel":"celebra_con","a":"familia","conf":0.6,"decision":"adaptar"}"#,
+        ] {
+            let rev = p.session.status().revision;
+            let (code, r) = ecap(&mut p,
+                &format!(r#"{{"c":"sem.set","base_rev":{rev},"a":{cuerpo}}}"#));
+            assert_eq!(code, 200, "{r}");
+            assert_eq!(r["applied"], json!(1), "{r}");
+        }
+        let (_, r) = ecap(&mut p, r#"{"c":"sem.get","a":{"kind":"relacion"}}"#);
+        assert_eq!(r["ent"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["ent"][0][0], json!("rel-brindis"), "{r}");
+        let (_, r) = ecap(&mut p, r#"{"c":"sem.get","a":{"id":"karen"}}"#);
+        assert_eq!(r["entidad"]["proc"], json!("agente"), "{r}");
+        assert_eq!(r["entidad"]["evidencia"][0]["fin_f"], json!(45), "{r}");
+        // Relacion sin destino y tgt inexistente: rechazo nombrado.
+        let rev = p.session.status().revision;
+        let (code, _) = ecap(&mut p, &format!(
+            r#"{{"c":"sem.set","base_rev":{rev},"a":{{"kind":"relacion","nombre":"x","de":"karen","rel":"ama"}}}}"#));
+        assert_eq!(code, 400);
+        let (code, _) = ecap(&mut p, &format!(
+            r#"{{"c":"sem.set","base_rev":{rev},"a":{{"kind":"persona","nombre":"x","tgt":"clip:999"}}}}"#));
+        assert_eq!(code, 400);
+
+        // research.* del agente: fuente/confianza/decision, sin red.
+        let rev = p.session.status().revision;
+        let (code, r) = ecap(&mut p, &format!(
+            r#"{{"c":"research.note","base_rev":{rev},"a":{{"titulo":"cortes en beat fiesta","texto":"resumen del agente: cortes en pulso con plano mediano corto","fuente":"https://ejemplo.invalid/guia","conf":0.7,"decision":"adaptar","fecha":"2027-01-01"}}}}"#));
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["applied"], json!(1), "{r}");
+        let (_, r) = ecap(&mut p, r#"{"c":"research.get","a":{}}"#);
+        assert_eq!(r["research"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["research"][0][3], json!("adaptar"), "{r}");
+        // Consulta compacta ordenada cruza research/ref/sem.
+        let (_, r) = ecap(&mut p, r#"{"c":"research.query","a":{"q":"cortes beat","lim":8}}"#);
+        assert!(r["hits"].to_string().contains("research"), "{r}");
+        let (_, r) = ecap(&mut p, r#"{"c":"research.query","a":{"q":"karen"}}"#);
+        assert!(r["hits"].to_string().contains("sem"), "{r}");
+        // Procedencia fingida y copia larga: rechazo.
+        let rev = p.session.status().revision;
+        let (code, _) = ecap(&mut p, &format!(
+            r#"{{"c":"research.note","base_rev":{rev},"a":{{"titulo":"x","texto":"y","fuente":"z","proc":"medido"}}}}"#));
+        assert_eq!(code, 400);
+        let largo = "x".repeat(2100);
+        let (code, _) = ecap(&mut p, &format!(
+            r#"{{"c":"research.note","base_rev":{rev},"a":{{"titulo":"x","texto":"{largo}","fuente":"z"}}}}"#));
+        assert_eq!(code, 400);
+        // Memoria del proyecto con resumenes (otro agente reanuda).
+        let (_, r) = ecap(&mut p, r#"{"c":"mem.get","a":{}}"#);
+        assert!(r["mem"]["audiovisual"].to_string().contains("ref:ref-video"), "{r}");
+        assert!(r["mem"]["creativa"].to_string().contains("sem:karen"), "{r}");
+        assert!(r["mem"]["operativa"].to_string().contains("research:"), "{r}");
+        // Percepcion lv4 sirve entidades estructuradas.
+        let (_, v) = get(&mut p, "/api/ai/perception?lv=4");
+        assert_eq!(v["ent"].as_array().unwrap().len(), 3, "{v}");
+        // Persistencia: todo sobrevive reapertura del journal.
+        let session_dir = p.session_dir.clone();
+        let shell = p.shell.clone();
+        drop(p);
+        let mut p2 = Puente::nuevo(abrir_o_crear(&session_dir).unwrap(), session_dir, shell, 0);
+        let (_, r) = ecap(&mut p2, r#"{"c":"ref.get","a":{}}"#);
+        assert_eq!(r["firmas"].as_array().unwrap().len(), 2, "firmas persisten: {r}");
+        let (_, r) = ecap(&mut p2, r#"{"c":"sem.get","a":{}}"#);
+        assert_eq!(r["ent"].as_array().unwrap().len(), 3, "sem persiste: {r}");
+        let (_, r) = ecap(&mut p2, r#"{"c":"research.get","a":{}}"#);
+        assert_eq!(r["research"].as_array().unwrap().len(), 1, "research persiste: {r}");
+        drop(p2);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
     fn ecap_eval_q_cap_budget_exec() {
         let (mut p, raiz) = puente_temp("ecap-eval");
         // Q directo: .25*1+.2*.5+.15*0+.2*.5+.2*1-.2*.5 = .55
@@ -5331,7 +6132,7 @@ mod tests {
         assert!(r["cap"]["lim"].as_str().unwrap().contains("exposure"), "{r}");
         assert!(r["cap"]["alt"].as_str().unwrap().len() > 10);
         let (_, r) = ecap(&mut p, r#"{"c":"cap.require","a":{"c":"research.query"}}"#);
-        assert_eq!(r["cap"]["st"], json!("abst"));
+        assert_eq!(r["cap"]["st"], json!("lee"));
         assert!(r["cap"]["alt"].as_str().unwrap().contains("research.note"));
         let (_, r) = ecap(&mut p, r#"{"c":"cap.require","a":{"c":"no.existe"}}"#);
         assert_eq!(r["cap"]["st"], json!("desconocida"));
@@ -5417,7 +6218,7 @@ mod tests {
           {"c":"sub.cue","a":{"id":"c1","s":30,"f":60,"txt":"Hola"}},
           {"c":"au.bus","a":{"bus":"voz","n":"gain_db","v":-3.0}},
           {"c":"vx.node","a":{"id":"n1","k":"keying"}},
-          {"c":"d3.obj","a":{"id":"esfera","k":"mesh"}},
+          {"c":"d3.obj","a":{"id":"esfera","k":"esfera"}},
           {"c":"ed.sel","a":{"c":101,"at":450}}
         ]}"#;
         let (code, r) = post_ruta(&mut p, "/api/ai/plan", cuerpo);
@@ -5435,6 +6236,47 @@ mod tests {
         assert_ne!(r["ok"], json!(true), "{r}");
         let (_, estado) = get(&mut p, "/api/state");
         assert_eq!(estado["rev"], rev);
+        drop(p);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn payload_tipado_motion_vfx_3d_journal_y_borrado() {
+        let (mut p, raiz) = puente_temp("payload-tipado");
+        // Campos tipados + JSON objeto: journalan params resolubles
+        // por el consumidor (layer/node/obj/fx con campos).
+        let cuerpo = r##"{"base_rev":0,"ops":[
+          {"c":"mo.layer","a":{"id":"titulo","tipo":"texto","texto":"HOLA","color":"#ffffff","alto":0.2}},
+          {"c":"vx.node","a":{"id":"m1","k":"mascara","cantidad":0.25}},
+          {"c":"d3.obj","a":{"id":"bola","k":"esfera","material":"metal","color":"rojo","pos":[0,0,0],"escala":1.4}},
+          {"c":"fx.add","a":{"c":101,"fx":"vineta","v":{"cantidad":0.9}}}
+        ]}"##;
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan", cuerpo);
+        assert_eq!(code, 200, "{r}");
+        let (_, estado) = get(&mut p, "/api/state");
+        let params = &estado["proyecto"]["params"];
+        assert_eq!(params["motion|proyecto|layer:titulo:tipo"], json!("texto"), "{params}");
+        assert_eq!(params["motion|proyecto|layer:titulo:texto"], json!("HOLA"));
+        assert_eq!(params["vfx|proyecto|node:m1"], json!("mascara"));
+        assert_eq!(params["vfx|proyecto|node:m1:cantidad"], json!(0.25));
+        assert_eq!(params["3d|proyecto|obj:bola"], json!("esfera"));
+        assert_eq!(params["3d|proyecto|obj:bola:material"], json!("metal"));
+        assert_eq!(params["3d|proyecto|obj:bola:pos"], json!([0.0, 0.0, 0.0]));
+        assert_eq!(params["vfx|clip:101|fx:vineta"], json!("{\"cantidad\":0.9}"));
+        // Borrar la capa quita base y campos: sin huérfanos.
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan",
+            r#"{"base_rev":1,"ops":[{"c":"mo.layer","a":{"id":"titulo","v":null}}]}"#);
+        assert_eq!(code, 200, "{r}");
+        let (_, estado) = get(&mut p, "/api/state");
+        let params = &estado["proyecto"]["params"];
+        assert!(params.get("motion|proyecto|layer:titulo:tipo").is_none(), "{params}");
+        assert!(params.get("motion|proyecto|layer:titulo:texto").is_none(), "{params}");
+        // Undo restaura el lote de borrado exacto.
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan",
+            r#"{"base_rev":2,"ops":[{"c":"jr.undo","a":{}}]}"#);
+        assert_eq!(code, 200, "{r}");
+        let (_, estado) = get(&mut p, "/api/state");
+        assert_eq!(estado["proyecto"]["params"]["motion|proyecto|layer:titulo:texto"], json!("HOLA"));
         drop(p);
         std::fs::remove_dir_all(raiz).unwrap();
     }
@@ -5527,28 +6369,34 @@ mod tests {
     #[test]
     fn fuentes_fallback_y_servidas_desde_font_dir() {
         let (mut p, raiz) = puente_temp("fuentes");
-        // Sin EDIT_UI_FONT_DIR: fallback declarado, nada empaquetado.
+        // Sin directorio: las propias embebidas en el puente se sirven.
         let (code, r) = get(&mut p, "/api/fonts");
         assert_eq!(code, 200);
-        assert_eq!(r["fallback"], json!(true), "{r}");
+        assert_eq!(r["fallback"], json!(false), "{r}");
+        assert_eq!(r["faltantes"], json!([]), "{r}");
+        assert_eq!(r["origen"], json!("sin-directorio"), "{r}");
+        let (code, ctype, bytes) = p.handle("GET", "/fonts/EdiTUI-Regular.woff2", b"");
+        assert_eq!(code, 200);
+        assert_eq!(ctype, "font/woff2");
+        assert_eq!(&bytes[..4], b"wOF2");
         let (code, _) = get(&mut p, "/fonts/Outfit.woff2");
         assert_eq!(code, 404);
         // Con directorio: se sirve solo lo permitido, sin traversal.
         let fdir = raiz.join("fuentes");
         std::fs::create_dir_all(&fdir).unwrap();
-        std::fs::write(fdir.join("Outfit.woff2"), b"wOF2-falsa-para-test").unwrap();
-        std::fs::write(fdir.join("LICENSE-OFL.txt"), b"licencia de prueba").unwrap();
+        std::fs::write(fdir.join("EdiTUI-Regular.woff2"), b"wOF2-propia-para-test").unwrap();
+        std::fs::write(fdir.join("OFL.txt"), b"licencia de prueba").unwrap();
         std::fs::write(fdir.join("secreto.woff2"), b"no").unwrap();
         p.font_dir = Some(fdir);
         let (code, r) = get(&mut p, "/api/fonts");
         assert_eq!(code, 200);
         assert_eq!(r["fallback"], json!(false), "{r}");
-        assert_eq!(r["presentes"], json!(["Outfit.woff2"]));
-        assert_eq!(r["licencias_junto_a_fuentes"], json!(["LICENSE-OFL.txt"]));
-        let (code, ctype, bytes) = p.handle("GET", "/fonts/Outfit.woff2", b"");
+        assert!(r["presentes"].as_array().unwrap().iter().any(|n| n == "EdiTUI-Regular.woff2"), "{r}");
+        assert_eq!(r["licencias_junto_a_fuentes"], json!(["OFL.txt"]));
+        let (code, ctype, bytes) = p.handle("GET", "/fonts/EdiTUI-Regular.woff2", b"");
         assert_eq!(code, 200);
         assert_eq!(ctype, "font/woff2");
-        assert_eq!(bytes, b"wOF2-falsa-para-test");
+        assert_eq!(bytes, b"wOF2-propia-para-test");
         for ruta in ["/fonts/secreto.woff2", "/fonts/../Outfit.woff2", "/fonts/Inter.ttf.exe"] {
             let (code, _, _) = p.handle("GET", ruta, b"");
             assert_eq!(code, 404, "{ruta}");
@@ -5616,7 +6464,7 @@ mod tests {
                 .any(|a| a["id"] == json!("toma")),
             "{estado}"
         );
-        // Contenedor sin probe en el puente: abstiene nombrado.
+        // MP4 falso: error de archivo corrupto nombrado, no abstención por formato.
         let mp4 = raiz.join("toma.mp4");
         std::fs::write(&mp4, b"no-es-mp4").unwrap();
         let cuerpo = format!(
@@ -5625,7 +6473,7 @@ mod tests {
         );
         let (code, r) = post_ruta(&mut p, "/api/ai/plan", &cuerpo);
         assert_eq!(code, 422, "{r}");
-        assert!(r.to_string().contains("sin probe"), "{r}");
+        assert!(r.to_string().contains("corrupto"), "{r}");
         // Rename + mute/solo de pista journalados y visibles.
         let (code, r) = post_ruta(
             &mut p,
@@ -5660,6 +6508,57 @@ mod tests {
         assert_eq!(code, 200);
         let (_, estado) = get(&mut p, "/api/state");
         assert_eq!(estado["proyecto"]["tracks"].as_array().unwrap().len(), 2);
+        drop(p);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn import_contenedores_probe_real_y_corrupto_nombrado() {
+        let (mut p, raiz) = puente_temp("import-contenedores");
+        p.media_root = Some(raiz.clone());
+        // MP4 real del repo (demo sintética, no material de Mau):
+        // 160x90, 30 fps, 180 cuadros, H.264+AAC, 6 s medidos.
+        let demo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demo/red.mp4");
+        let mp4 = raiz.join("toma.mp4");
+        std::fs::copy(&demo, &mp4).unwrap();
+        let probe = probe_import(&mp4).unwrap();
+        assert_eq!(probe.formato, "mp4", "{probe:?}");
+        assert_eq!((probe.ancho, probe.alto), (Some(160), Some(90)));
+        assert_eq!(probe.fps, Some((30, 1)));
+        assert_eq!(probe.cuadros, Some(180));
+        assert!(probe.duracion >= 288_000, "{probe:?}"); // incluye priming AAC
+        assert!(probe.has_audio && probe.has_video);
+        assert!(probe.codec_video.as_deref().unwrap_or("").contains("264"), "{probe:?}");
+        // ed.import lo journala con hash real y probe en el analyzer.
+        let cuerpo = format!(
+            r#"{{"base_rev":0,"ops":[{{"c":"ed.import","a":{{"path":{},"id":"toma-mp4"}}}}]}}"#,
+            json!(mp4.display().to_string()));
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan", &cuerpo);
+        assert_eq!(code, 200, "{r}");
+        let (_, estado) = get(&mut p, "/api/state");
+        let asset = estado["proyecto"]["assets"].as_array().unwrap().iter()
+            .find(|a| a["id"] == json!("toma-mp4")).unwrap().clone();
+        assert!(asset["duration_samples"].as_u64().unwrap() >= 288_000, "{asset}");
+        assert_eq!(asset["hash"].as_str().unwrap().len(), 64, "{asset}");
+        assert!(asset["analyzer"].as_str().unwrap().contains("160x90"), "{asset}");
+        assert!(asset["analyzer"].as_str().unwrap().contains("fps 30/1"), "{asset}");
+        // media/register expone el mismo probe medido en JSON.
+        let (code, r) = post_ruta_json(&mut p, "/api/media/register",
+            &json!({"path": mp4.display().to_string()}));
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["probe"]["formato"], json!("mp4"), "{r}");
+        assert_eq!(r["probe"]["width"], json!(160), "{r}");
+        assert_eq!(r["probe"]["fps"], json!({"num": 30, "den": 1}), "{r}");
+        // Mismo contenido con extensión .mov: manda el contenido, no
+        // la extensión; y un .mkv falso es corrupto nombrado.
+        let mov = raiz.join("toma.mov");
+        std::fs::copy(&demo, &mov).unwrap();
+        assert_eq!(probe_import(&mov).unwrap().formato, "mp4");
+        let mkv = raiz.join("falso.mkv");
+        std::fs::write(&mkv, b"no-es-matroska").unwrap();
+        let err = probe_import(&mkv).unwrap_err();
+        assert!(err.contains("corrupto"), "{err}");
+        assert!(!err.contains("sin probe"), "{err}");
         drop(p);
         std::fs::remove_dir_all(raiz).unwrap();
     }
@@ -5864,7 +6763,193 @@ mod tests {
         let (_, perc5) = get(&mut p, "/api/ai/perception?lv=5");
         assert!(perc5["abs"].as_array().unwrap().iter()
             .any(|a| a.as_str().unwrap_or("").contains("transcripcion")), "{perc5}");
+        // Entrega efectiva lv3: imagen PNG real embebida del PPM
+        // rojo, decodificable, con manifiesto acotado.
+        let bloques = perc["_media"].as_array().expect("lv3 con _media");
+        assert!(!bloques.is_empty(), "{perc}");
+        assert_eq!(bloques[0]["type"], json!("image"));
+        assert_eq!(bloques[0]["mimeType"], json!("image/png"));
+        let png = b64_decode(bloques[0]["data"].as_str().unwrap());
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let dec = douno_media_io::png::png_decodificar_rgba(&png).unwrap();
+        assert_eq!(&dec.rgba[..4], &[255, 0, 0, 255], "pixel rojo real entregado");
+        assert_eq!(perc["media"]["items"][0]["bytes"].as_u64().unwrap() as usize, png.len());
+        assert!(perc["media"]["usados_b"].as_u64().unwrap()
+            <= perc["media"]["presupuesto_b"].as_u64().unwrap());
+        assert!(perc["media"]["tokens_est"].as_u64().unwrap() > 0);
+        assert_eq!(perc["media"]["items"][0]["sha256"].as_str().unwrap().len(), 64);
+        // media=0 apaga la entrega; presupuesto imposible omite nombrado.
+        let (_, sin) = get(&mut p, "/api/ai/perception?lv=3&media=0");
+        assert!(sin.get("_media").is_none(), "{sin}");
+        assert_eq!(sin["media"]["presupuesto_b"], json!(0));
+        let (_, mini) = get(&mut p, "/api/ai/perception?lv=3&media_bytes=10");
+        assert!(mini.get("_media").is_none(), "{mini}");
+        assert!(mini["media"]["omitidos"].as_u64().unwrap() > 0, "{mini}");
+        assert!(mini["abs"].to_string().contains("presupuesto de media"), "{mini}");
+        // Fragmento lv5: secuencia de frames + WAV real del tono.
+        let (_, frag) = get(&mut p, "/api/ai/perception?lv=5&frag_s=2");
+        assert!(frag["fragmento"]["frames_entregados"].as_u64().unwrap() > 0, "{frag}");
+        let fb = frag["_media"].as_array().expect("fragmento con _media");
+        assert!(fb.iter().any(|b| b["type"] == json!("image")), "{frag}");
+        let audio = fb.iter().find(|b| b["type"] == json!("audio")).expect("audio en fragmento");
+        assert_eq!(audio["mimeType"], json!("audio/wav"));
+        let wav = b64_decode(audio["data"].as_str().unwrap());
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(wav.len(), 44 + 32_000 * 2, "2 s mono 16k PCM16");
+        // MCP tools/call: content blocks image tras el texto, sin
+        // duplicar base64 dentro del texto.
+        let (code, r) = post_ruta(&mut p, "/mcp",
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"edit_ecap","arguments":{"c":"perception.get","a":{"lv":3,"at":0}}}}"#);
+        assert_eq!(code, 200, "{r}");
+        let content = r["result"]["content"].as_array().unwrap();
+        assert!(content.len() >= 2, "{r}");
+        assert_eq!(content[0]["type"], json!("text"));
+        assert!(!content[0]["text"].as_str().unwrap().contains("\"_media\":"));
+        assert_eq!(content[1]["type"], json!("image"));
+        assert!(content[1]["data"].as_str().unwrap().starts_with("iVBOR"));
         drop(p);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    /// Medición integral barrera 5: un video sintético completo de
+    /// principio a fin por la superficie IA/MCP (catálogo, estado,
+    /// percepción texto lv0..6, percepción media con frames PNG
+    /// reales del Y4M sintético, intención ECAP, plan dry+apply
+    /// multidepartamento con usage declarado, delta, exec, MCP y
+    /// reporte). Imprime la tabla bytes/tokens por fase
+    /// (`-- --nocapture`); la tabla publicada vive en
+    /// MEDICION-TOKENS.md junto a este crate.
+    #[test]
+    fn medicion_integral_video_sintetico_tabla_por_fase() {
+        let (mut p, raiz) = puente_temp("medicion-tokens");
+        p.media_root = Some(raiz.clone());
+        // Material sintético real registrable (Y4M 64x36@30, 2 s).
+        let medio = raiz.join("sintetico.y4m");
+        y4m_sintetico(&medio);
+        let (code, r) = post_ruta_json(&mut p, "/api/media/register",
+            &json!({"path": medio.display().to_string(), "insert": true}));
+        assert_eq!(code, 200, "{r}");
+        let asset_id = r["media"]["id"].as_str().unwrap().to_string();
+        let rev0 = p.session.status().revision;
+
+        // 1) Descubrimiento + estado.
+        let (code, _) = get(&mut p, "/api/ai/catalog");
+        assert_eq!(code, 200);
+        let (code, _) = get(&mut p, "/api/ai/state");
+        assert_eq!(code, 200);
+        // 2) Percepción texto lv0..6.
+        for lv in 0..=6 {
+            let (code, _) = get(&mut p, &format!("/api/ai/perception?lv={lv}"));
+            assert_eq!(code, 200, "lv{lv}");
+        }
+        // 3) Percepción media: 4 frames 960x540 + 1 miniatura.
+        for at in ["0", "0.5", "1", "1.5"] {
+            let (code, ctype, png) = p.handle("GET",
+                &format!("/api/frame?asset={asset_id}&at={at}&w=960&h=540"), b"");
+            assert_eq!((code, ctype), (200, "image/png"));
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        }
+        let (code, _, _) = p.handle("GET",
+            &format!("/api/frame?asset={asset_id}&at=0&w=320&h=180"), b"");
+        assert_eq!(code, 200);
+        // 4) Intención + memoria ECAP.
+        let rev = p.session.status().revision;
+        let (code, r) = ecap(&mut p, &format!(
+            r#"{{"c":"intent.set","base_rev":{rev},"a":{{"meta":"video sintetico de medicion","prot":[]}}}}"#));
+        assert_eq!(code, 200, "{r}");
+        // 5) Plan dry y apply multidepartamento, con usage declarado
+        // por el agente (razonamiento 4321: entra al integral).
+        let rev = p.session.status().revision;
+        let plan = format!(r#"{{"base_rev":{rev},"goal":"montaje sintetico completo",
+          "usage":{{"input_tk":9000,"output_tk":800,"razonamiento_tk":4321,"fuente":"agente-medicion-test"}},
+          "ops":[
+            {{"c":"ed.split","a":{{"t":1,"c":101,"at":450}}}},
+            {{"c":"co.adj","a":{{"n":"exposicion","v":0.3,"tgt":"clip:101"}}}},
+            {{"c":"au.adj","a":{{"n":"gain_db","v":-3.0,"tgt":"clip:201"}}}},
+            {{"c":"mo.layer","a":{{"id":"titulo","tipo":"texto","texto":"SINTETICO"}}}},
+            {{"c":"sub.cue","a":{{"id":"c1","s":0,"f":90,"txt":"hola"}}}},
+            {{"c":"vx.node","a":{{"id":"n1","k":"grano","cantidad":0.2}}}},
+            {{"c":"d3.obj","a":{{"id":"bola","k":"esfera"}}}},
+            {{"c":"ex.out","a":{{"n":"preset","v":"web-1080"}}}}
+          ]}}"#);
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan",
+            &plan.replace("\"goal\"", "\"dry_run\":true,\"goal\""));
+        assert_eq!(code, 200, "dry: {r}");
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan", &plan);
+        assert_eq!(code, 200, "apply: {r}");
+        assert_eq!(r["applied"], json!(1), "{r}");
+        // 6) Delta desde rev0, exec, MCP tools/list + edit_state.
+        let (code, d) = get(&mut p, &format!("/api/ai/state?since={rev0}"));
+        assert_eq!(code, 200);
+        assert_eq!(d["delta"], json!(1), "{d}");
+        let (code, _) = get(&mut p, "/api/ai/exec?since=0");
+        assert_eq!(code, 200);
+        let (code, _) = post_ruta(&mut p, "/mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        assert_eq!(code, 200);
+        let (code, _) = post_ruta(&mut p, "/mcp",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"edit_state","arguments":{"since":0}}}"#);
+        assert_eq!(code, 200);
+        // 7) Reporte integral.
+        let (code, b) = get(&mut p, "/api/ai/budget");
+        assert_eq!(code, 200, "{b}");
+        println!("\n=== MEDICION INTEGRAL VIDEO SINTETICO (barrera 5) ===");
+        println!("{}", p.ledger.tabla_markdown());
+        println!("compacto: {}", p.ledger.reporte_compacto());
+        println!("formulas: {} | {} | {}",
+            douno_core::token_ledger::FORMULA_TEXTO,
+            douno_core::token_ledger::FORMULA_IMAGEN,
+            douno_core::token_ledger::FORMULA_AUDIO);
+        // Cada fase del recorrido tiene coste medido > 0.
+        for fase in [Fase::Catalogo, Fase::Estado, Fase::Delta, Fase::PercepcionTexto,
+                     Fase::PercepcionMedia, Fase::Plan, Fase::Ecap, Fase::Herramienta,
+                     Fase::Razonamiento, Fase::Reporte] {
+            let t = p.ledger.totales(fase);
+            assert!(t.calls > 0 && t.tk() > 0, "fase {} sin coste: {t:?}", fase.clave());
+        }
+        // Media por resolución: 4x(960x540=765) + 320x180=255.
+        assert_eq!(p.ledger.totales(Fase::PercepcionMedia).tk_media, 4 * 765 + 255);
+        assert_eq!(p.ledger.totales(Fase::PercepcionMedia).calls, 5);
+        // Razonamiento: dry+apply declaran 4321 dos veces.
+        assert_eq!(p.ledger.usage_razonamiento_tk, Some(8642));
+        assert_eq!(b["usage"]["estado"], json!("reportado"));
+        assert_eq!(p.ledger.tk_total(), p.ledger.tk_medido() + 8642);
+        assert!(p.ledger.reporte_compacto().len() < 500);
+        // Persistencia: el libro sobrevive al reinicio del puente.
+        let total_antes = p.ledger.tk_total();
+        let session_dir = p.session_dir.clone();
+        let shell = p.shell.clone();
+        drop(p);
+        let session = abrir_o_crear(&session_dir).unwrap();
+        let mut p2 = Puente::nuevo(session, session_dir, shell, 0);
+        assert_eq!(p2.ledger.tk_total(), total_antes, "ledger persistido");
+        // Enforcement: límite bajo bloquea mutación y percepción
+        // cara; lecturas y budget.set (subir el límite) siguen.
+        let rev = p2.session.status().revision;
+        let (code, r) = ecap(&mut p2, &format!(
+            r#"{{"c":"budget.set","base_rev":{rev},"a":{{"tk_max":10}}}}"#));
+        assert_eq!(code, 200, "{r}");
+        let rev = p2.session.status().revision;
+        let (code, r) = post_ruta(&mut p2, "/api/ai/plan", &format!(
+            r#"{{"base_rev":{rev},"ops":[{{"c":"co.adj","a":{{"n":"exposicion","v":0.1,"tgt":"clip:101"}}}}]}}"#));
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["abst"], json!(1), "plan bloqueado sobre limite: {r}");
+        let (code, _) = get(&mut p2, "/api/ai/perception?lv=3");
+        assert_eq!(code, 429, "percepcion cara bloqueada");
+        let (code, _) = get(&mut p2, "/api/ai/perception?lv=0");
+        assert_eq!(code, 200, "lectura barata abierta");
+        let rev = p2.session.status().revision;
+        let (code, r) = ecap(&mut p2, &format!(
+            r#"{{"c":"budget.set","base_rev":{rev},"a":{{"tk_max":1000000}}}}"#));
+        assert_eq!(code, 200, "subir limite siempre abierto: {r}");
+        let (code, _) = get(&mut p2, "/api/ai/perception?lv=3");
+        assert_eq!(code, 200, "percepcion reabierta tras subir limite");
+        // budget.usage sin fuente: rechazado, no inventado.
+        let (code, r) = ecap(&mut p2,
+            r#"{"c":"budget.usage","a":{"razonamiento_tk":5}}"#);
+        assert_eq!(code, 400, "{r}");
+        drop(p2);
         std::fs::remove_dir_all(raiz).unwrap();
     }
 }

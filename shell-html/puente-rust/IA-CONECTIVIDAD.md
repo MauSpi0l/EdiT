@@ -45,6 +45,20 @@ SetParam tipado, undo exacto; inventario en
 `tgt` defecto `proyecto`, o `clip:N`/`track:N`/`bus:x`; rangos del
 motor por nombre, ver `cap.require`).
 
+**Payload motion/VFX/3D resoluble** (consumidor de params en
+preview/render/export): `mo.layer{id,k:tipo|v:{json}|campos
+tipo/color/opacidad/x/y/ancho/alto/texto/inicio/fin}`,
+`vx.node{id,k:tipo,cantidad,color,pluma}`,
+`fx.add{c,fx,v:cantidad|bool|{json},cantidad,color,pluma}` +
+`fx.byp`, `d3.obj{id,k:primitiva,material,pos,escala,color}`.
+Journalan `layer:<id>[:campo]` / `node:<id>[:campo]` /
+`fx:<nombre>[:campo|:bypass]` / `obj:<id>[:campo]` y se resuelven
+a capas motion, efectos keying/máscara, pila de efectos de clip,
+grano y escenas 3D reales. `v:null` borra base+campos. Lo no
+resoluble (`mesh` sin primitiva, tipo desconocido, datamosh sin
+historial de fuente) abstiene nombrado en el recibo de consumo,
+nunca se inventa.
+
 Campos cortos por op: `c` código · `d` dominio · `i` intención · `a`
 args · `pre` precondiciones · `ef` efecto · `rv` reversible · `tk`
 tokens estimados · `st` · `syn` `[es,en]`. El catálogo trae su
@@ -58,15 +72,40 @@ reglas lock/undo/redo y `digest` que sirve el MCP nativo stdio en
 `project_catalog`. Cada op declara dónde se ejecuta de verdad
 (puente = params journalados; nativo = `Edit` tipado con
 `source_sha256`) o su frontera nombrada. Ya no hay dos catálogos
-divergentes: si el digest difiere, es otra versión del contrato.
+divergentes: si el digest difiere, es otra versión del contrato
+(contrato v2).
 
-**Percepción medida**: `perception.get` lv2 mide loudness BS.1770 y
-beats de assets WAV 48 kHz reales en disco; lv3 mide píxeles/scopes
-de assets PPM reales. El vídeo comprimido no lo decodifica el puente:
-sus píxeles los mide el MCP nativo `project_perception` (proof
-compuesto del motor, loudness/beats de extracto renderizado,
-transcripción solo desde cues existentes). Sin insumo real,
-abstención nombrada en `abs[]` en ambas superficies.
+**ECAP en ambas superficies**: memoria/intención/evaluación ya no
+son solo del puente. La semántica vive en `douno_core::ecap` y la
+ejecutan `edit_ecap` (puente, journal v1) y `project_ecap` (MCP
+nativo, journal v2, params en el documento): mismo plan
+`{c,a,base_rev}` u `ops[]` atómico -> mismos params
+`domain|target|name`, misma revisión, misma abstención por
+protegida/sin cambio, undo exacto en cada journal (test de
+paridad en `local_agent`). Divergencias declaradas: contadores
+`budget.get` (puente persistidos / nativo de sesión), `exec.log`
+(registro IA del puente / eventos del journal v2), `ops` de
+`research.query` (catálogo de cada superficie; hits idénticos),
+targets `clip:N` (existencia en puente / etiqueta opaca en
+nativo) y consumo de params de render (puente consume; nativo
+renderiza el programa tipado).
+
+**Percepción medida + media efectiva**: `perception.get` lv2 mide
+loudness BS.1770 y beats de assets WAV 48 kHz reales en disco; lv3
+mide píxeles/scopes de assets PPM reales. Además entrega media al
+agente multimodal como content blocks MCP: lv3/4 frames
+representativos PNG reales (visor del puente o asset PPM declarado
+imagen fija), lv5 fragmento (secuencia de 8 frames PNG + WAV del
+asset, mono 16 kHz declarado), lv6 ambos. Args `media:false`
+apaga, `media_bytes` acota (techo 1 MiB crudo por llamada) y
+`frag_s` 1..8 la ventana; el manifiesto `media{presupuesto_b,
+usados_b,tokens_est,omitidos,items[bytes,sha256,fuente]}` va en el
+texto y los bloques `image`/`audio` base64 tras él en `content[]`
+(HTTP: embebidos en `_media`). Lo que no cabe se reduce de
+geometría declarada o se omite nombrado, nunca se trunca. El MCP
+nativo `project_perception` hace lo mismo desde el proof compuesto
+del motor y la mezcla renderizada. Sin insumo real, abstención
+nombrada en `abs[]` en ambas superficies.
 
 ### ECAP/ESL: familias como códigos compactos
 
@@ -74,18 +113,18 @@ abstención nombrada en `abs[]` en ambas superficies.
 
 | Familia | Códigos |
 |---|---|
-| research | `research.note` aplica (registra hallazgo suministrado) · `research.query` **abst** (puente sin red; alt: note) |
-| ref | `ref.set/ref.get` perfil de referencia en `params ref|proyecto|n` (sin copiar contenido) |
+| research | `research.note{titulo,texto,fuente,conf?,decision?}` registra investigación del agente (EdiT sin red; proc agente/usuario, nunca medido; texto ≤2000 sin copias) · `research.query{q,lim?}` consulta compacta ordenada sobre research/ref/sem/mem · `research.get{id?}` |
+| ref | `ref.profile{asset,nombre?,id?,decision?,rasgos?}` AV Signature medida desde material registrado (ritmo/cortes/paleta/loudness/evidencias temporales/rasgos adaptar-descartar, journal troceado + memoria audiovisual; sin copiar contenido) · `ref.set{id,rasgo,decision}` · `ref.get{id?}` compacto/completo |
 | intent | `intent.set{meta,prot?}` meta del video + protegidos · `intent.get` |
-| perception | `perception.get{lv,tgt?,at?}` niveles 0–6 |
-| sem | `sem.set{tgt,n,v}` etiqueta suministrada · `sem.get` (entidades solo si hay datos) |
+| perception | `perception.get{lv,tgt?,at?,media?,media_bytes?,frag_s?}` niveles 0–6, media embebida lv3/5/6 |
+| sem | `sem.set{kind:persona\|evento\|relacion\|objeto\|accion\|lugar\|escena,nombre,tgt?,conf?,decision?,de/rel/a,evidencia?}` con procedencia/confianza/evidencia temporal · `sem.get{id?,kind?,decision?,tgt?}` (entidades solo si hay datos; legado tgt/n/v sigue) |
 | plan | `plan.set{goal,steps?}` · `plan.get` |
 | cap | `cap.require{c}` límites + alternativas por capacidad |
 | mem | `mem.set{k:creativa\|audiovisual\|operativa,n,v}` · `mem.get{k?}` |
 | exec | `exec.log{since?}` operaciones IA + elementos usados, delta por seq |
 | eval | `eval.q{I,R,N,E,T,C\|dims,w?,store?}` Q(x) evaluable |
 | rev | `rev.delta{vars,allow_partial?}` dirección incremental |
-| budget | `budget.set{tk_max}` · `budget.get` bytes/~tk medidos |
+| budget | `budget.set{tk_max}` · `budget.get` libro integral por fase · `budget.usage{input_tk?,output_tk?,razonamiento_tk?,fuente}` usage declarado por el agente |
 
 Mutaciones ECAP: exigen `base_rev` actual (409 si obsoleta),
 journalan params en **1 revisión** y también entran en planes
@@ -107,9 +146,15 @@ fija params de entrega; `ex.out{out,preset?,draft?}` (solo en el
 plan) renderiza de verdad en `<sesion>/entregas/<out>` con
 `<out>.recibo.json` (params aplicados/abstenciones nombradas) +
 QC del preset. `dry_run` de esa op devuelve el recibo de consumo
-sin renderizar. `ed.import{path,id?}` importa material `.y4m`/
-`.wav` con probe propio (otros contenedores abstienen nombrados:
-su probe vive en EdiT).
+sin renderizar. `ed.import{path,id?}` importa cualquier material
+que el motor reconoce (MP4/MOV/MKV/WebM/MXF/AVI/TS/Ogg, Y4M/WAV,
+audio e imagen) con probe real reutilizando el demux de cámara y
+el reconocimiento de douno-media-io: el asset journalado lleva
+geometría/fps/duración/codec medidos en su `analyzer` y SHA-256
+real. Sin abstención por formato: solo rechaza archivo corrupto o
+no-material, nombrado como tal. `POST /api/media/register` expone
+el mismo probe en `probe:{formato,width,height,fps,frames,
+codec_video,codec_audio,duration_samples,...}`.
 
 ### Intención viva + dirección incremental
 
@@ -187,12 +232,32 @@ Resultado como un único `content` de texto JSON compacto;
 abstención/rechazo → `isError:true`. Errores `-32700/-32601/-32602`;
 notificaciones → 204.
 
-## Medición de tokens (bytes/4 ≈ tokens, declarado aproximado)
+## Medición de tokens (contabilidad integral, barrera 5)
 
 Toda respuesta IA trae `m:{b,tk,ref_b,ref_tk,save_pct}` contra el
 `/api/state` verboso; planes/ECAP añaden `req_b/req_tk` (y
-`plan_tk`). `budget.get` acumula bytes/~tk de petición y respuesta
-de la sesión IA y contrasta el límite `tk_max` si se fijó.
+`plan_tk`). Además, cada intercambio IA/MCP —y la media PNG servida
+para percibir— se clasifica en el libro mayor integral
+(`douno_core::token_ledger`, persistido en `puente-estado.json`
+como `ledger`, total por proyecto/sesión) por fase: `catalogo`,
+`estado`, `delta`, `percepcion_texto`, `percepcion_media`, `plan`,
+`ecap`, `herramienta` (MCP tools/list/manifest), `razonamiento`,
+`reporte`, `otro`. Fórmulas declaradas (estimación, no el
+tokenizador de ningún proveedor): texto `tk=ceil(bytes/4)`; imagen
+`tk=ceil(w/512)*ceil(h/512)*170+85` por frame servido (por
+resolución, no por peso PNG); audio `tk=ceil(segundos*25)`. El
+razonamiento solo entra si el agente lo declara en el campo
+`usage` de un plan/ECAP o con `budget.usage` (con `fuente`
+obligatoria); sin reporte es `sin_reportar` y el total se declara
+parcial — nunca se inventa. Del usage solo suma el razonamiento al
+total integral (input/output ya están en el tráfico medido; se
+guardan para contrastar). Enforcement: sobre `tk_max` se bloquean
+aplicar planes, mutaciones ECAP y percepción `lv>=2` (429);
+lecturas baratas y `budget.set` (subir el límite) nunca se
+bloquean. `budget.get` devuelve fases `[fase,calls,req_b,resp_b,
+bytes,tk_texto,tk_media,tk]`, fórmulas, usage y `compacto` de una
+línea. Medición de un video sintético completo de principio a fin:
+ver `MEDICION-TOKENS.md` junto a este crate.
 Medido en vivo (demo rev 0–2, 2 pistas/3 clips):
 
 | Pieza | Bytes | ~Tokens |
@@ -213,8 +278,14 @@ vez); cada turno después cuesta decenas/cientos de tokens
 
 ## Fronteras
 
-- `research.query` abstiene: el puente no tiene red ni navegador.
-  La IA investiga fuera y registra con `research.note`.
+- El puente no tiene red ni navegador: la IA investiga fuera y
+  registra con `research.note` (fuente declarada, sin verificar en
+  red); `research.query` solo busca en la memoria del proyecto.
+- AV Signature (`ref.profile`): solo mide material registrado con
+  archivo real (muestreo ≤96 frames, loudness WAV ≤30 s, clip/music
+  maps, timeline); lo no medible va en `abs[]` con su insumo. La
+  firma guarda relaciones agregadas y evidencias temporales, nunca
+  frames/audio/texto de la referencia.
 - Percepción sin datos abstiene nombrado (entidades, transcripción,
   píxeles); `frames_ref` son referencias temporales.
 - Historial de deltas (64 revs), `exec`, `budget`, abstenciones y

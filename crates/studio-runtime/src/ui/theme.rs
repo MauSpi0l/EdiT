@@ -348,17 +348,51 @@ pub fn tabular(size: f32) -> FontId {
     FontId::monospace(size)
 }
 
-// ── Tipografía Outfit/Inter sin descargar nada ─────────────────────
-// Jerarquía: Outfit para títulos/marca/espacios, Inter para cuerpo
-// y controles, mono tabular para cifras. Ambas son fuentes abiertas
-// (OFL); aun así EdiT NO las descarga ni las empaqueta: solo usa las
-// ya instaladas en el sistema del usuario (o en EDIT_UI_FONT_DIR si
-// él lo apunta). Si no están, el fallback documentado es la fuente
-// proporcional que egui ya trae, con la misma escala de tamaños: la
-// jerarquía se lee igual, cambia solo el dibujo de la letra.
+// ── Tipografía propia EdiT Geo/UI/Mono empaquetada ─────────────────
+// Jerarquía: EdiT Geo títulos/marca, EdiT UI cuerpo/controles,
+// EdiT Mono cifras. Dibujadas por código desde esqueletos originales
+// (shell-html/fonts/generar_fuentes_edit.py, OFL 1.1 en assets/fonts/);
+// Outfit/Inter —también OFL 1.1— solo respaldan glifos fuera del
+// juego propio si están instaladas en el sistema del usuario.
 pub const FAMILIA_TITULO: &str = "edit-display";
 const NOMBRE_OUTFIT: &str = "edit-outfit-sistema";
 const NOMBRE_INTER: &str = "edit-inter-sistema";
+const NOMBRE_GEO: &str = "edit-geo-propia";
+const NOMBRE_UI: &str = "edit-ui-propia";
+const NOMBRE_MONO: &str = "edit-mono-propia";
+// Fuentes como texto base64 versionado (el snapshot de subida es UTF-8;
+// el binario se regenera con generar_fuentes_edit.py y se verifica por
+// cabecera TTF en tests). Decodificador propio, sin dependencias.
+const GEO_TTF_B64: &str = include_str!("../../assets/fonts/EdiTGeo-Bold.ttf.b64");
+const UI_TTF_B64: &str = include_str!("../../assets/fonts/EdiTUI-Regular.ttf.b64");
+const MONO_TTF_B64: &str = include_str!("../../assets/fonts/EdiTMono-Regular.ttf.b64");
+
+fn decodificar_b64(s: &str) -> Vec<u8> {
+    fn valor(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    for c in s.bytes() {
+        if c == b'=' { break; }
+        let Some(v) = valor(c) else { continue };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
 
 /// Puntuación de un archivo de fuente del sistema para una familia.
 /// `None` = no sirve (otra familia, itálica, peso extremo o formato
@@ -402,11 +436,34 @@ fn puntaje_fuente(archivo: &str, familia: &str) -> Option<i32> {
     })
 }
 
+/// Candidatos empaquetados `assets/fonts`: junto al ejecutable, un
+/// nivel arriba (instalador) y en el cwd (desarrollo). Puro y
+/// testeable; el llamador filtra por existencia al recorrer.
+fn directorios_empaquetados(
+    exe: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = exe.and_then(|e| e.parent()) {
+        dirs.push(dir.join("assets/fonts"));
+        dirs.push(dir.join("../assets/fonts"));
+    }
+    if let Some(cwd) = cwd {
+        dirs.push(cwd.join("assets/fonts"));
+    }
+    dirs
+}
+
 fn directorios_fuentes() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("EDIT_UI_FONT_DIR") {
         dirs.push(std::path::PathBuf::from(dir));
     }
+    // Empaquetadas (assets/fonts) antes que las del sistema.
+    dirs.extend(directorios_empaquetados(
+        std::env::current_exe().ok().as_deref(),
+        std::env::current_dir().ok().as_deref(),
+    ));
     #[cfg(windows)]
     {
         if let Some(raiz) = std::env::var_os("SystemRoot") {
@@ -490,10 +547,11 @@ fn buscar_fuentes_sistema() -> Vec<(&'static str, Vec<u8>)> {
 /// Instala las fuentes encontradas en este contexto. Sin candidatas
 /// no toca nada: queda el fallback proporcional de egui.
 fn aplicar_fuentes(ctx: &egui::Context, fuentes: Vec<(&'static str, Vec<u8>)>) {
-    if fuentes.is_empty() {
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("edit-fuentes"), (false, false)));
-        return;
-    }
+    // Las propias siempre van empaquetadas; el sistema solo respalda.
+    let mut fuentes = fuentes;
+    fuentes.push((NOMBRE_GEO, decodificar_b64(GEO_TTF_B64)));
+    fuentes.push((NOMBRE_UI, decodificar_b64(UI_TTF_B64)));
+    fuentes.push((NOMBRE_MONO, decodificar_b64(MONO_TTF_B64)));
     let mut definiciones = egui::FontDefinitions::default();
     let proporcional_previa = definiciones
         .families
@@ -510,8 +568,8 @@ fn aplicar_fuentes(ctx: &egui::Context, fuentes: Vec<(&'static str, Vec<u8>)>) {
             std::sync::Arc::new(egui::FontData::from_owned(datos)),
         );
     }
-    // Cuerpo: Inter primero, Outfit de respaldo, luego el fallback.
-    let mut cuerpo = Vec::new();
+    // Cuerpo: EdiT UI propia primero, Inter/Outfit de respaldo.
+    let mut cuerpo = vec![NOMBRE_UI.to_owned()];
     if hay_inter {
         cuerpo.push(NOMBRE_INTER.to_owned());
     }
@@ -522,8 +580,8 @@ fn aplicar_fuentes(ctx: &egui::Context, fuentes: Vec<(&'static str, Vec<u8>)>) {
     definiciones
         .families
         .insert(egui::FontFamily::Proportional, cuerpo);
-    // Título: Outfit primero, Inter de respaldo, luego el fallback.
-    let mut titulo = Vec::new();
+    // Título: EdiT Geo propia primero, Outfit/Inter de respaldo.
+    let mut titulo = vec![NOMBRE_GEO.to_owned()];
     if hay_outfit {
         titulo.push(NOMBRE_OUTFIT.to_owned());
     }
@@ -535,8 +593,16 @@ fn aplicar_fuentes(ctx: &egui::Context, fuentes: Vec<(&'static str, Vec<u8>)>) {
         egui::FontFamily::Name(FAMILIA_TITULO.into()),
         titulo,
     );
+    // Mono tabular propia para timecodes/mediciones.
+    let mut mono = vec![NOMBRE_MONO.to_owned()];
+    if let Some(previa) = definiciones.families.get(&egui::FontFamily::Monospace) {
+        mono.extend(previa.iter().cloned());
+    }
+    definiciones
+        .families
+        .insert(egui::FontFamily::Monospace, mono);
     ctx.set_fonts(definiciones);
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("edit-fuentes"), (hay_outfit, hay_inter)));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("edit-fuentes"), (true, true)));
 }
 
 /// Qué fuentes del sistema quedaron cargadas en este contexto:
@@ -581,7 +647,7 @@ fn apply_if_enabled(ctx: &egui::Context, restyle: bool) {
         return;
     }
     use tokens::*;
-    // Outfit/Inter solo si ya están instaladas; sin descargar nada.
+    // Propias empaquetadas + Outfit/Inter del sistema como respaldo.
     // Una vez por contexto: reaplicar el tema no reescanea el disco.
     if ctx
         .data(|d| d.get_temp::<(bool, bool)>(egui::Id::new("edit-fuentes")))
@@ -715,6 +781,18 @@ mod tests {
             before.text_styles.get(&TextStyle::Monospace).map(|f| f.family.clone())
         );
         assert_eq!(style.animation_time, animation_seconds(reduced_motion()));
+    }
+
+    #[test]
+    fn fuentes_empaquetadas_assets_fonts_antes_que_sistema() {
+        let dirs = directorios_empaquetados(
+            Some(std::path::Path::new("/opt/edit/edit-studio")),
+            Some(std::path::Path::new("/home/mau/EdiT")),
+        );
+        assert_eq!(dirs[0], std::path::PathBuf::from("/opt/edit/assets/fonts"));
+        assert_eq!(dirs[1], std::path::PathBuf::from("/opt/edit/../assets/fonts"));
+        assert_eq!(dirs[2], std::path::PathBuf::from("/home/mau/EdiT/assets/fonts"));
+        assert!(directorios_empaquetados(None, None).is_empty());
     }
 
     #[test]

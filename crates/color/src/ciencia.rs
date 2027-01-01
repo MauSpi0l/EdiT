@@ -66,6 +66,121 @@ pub fn adaptacion_bradford(blanco_src: [f64; 2], blanco_dst: [f64; 2]) -> Mat3 {
     mul(&inverse(&BRADFORD), &mul(&escala, &BRADFORD))
 }
 
+/// Blanco D65 en xy (primarios Rec.709/sRGB).
+pub const BLANCO_D65_XY: [f64; 2] = [0.31271, 0.32902];
+/// Primarios Rec.709 en xy.
+pub const PRIMARIOS_709: [[f64; 2]; 3] = [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060]];
+
+/// Cromaticidad xy del locus planckiano a `kelvin` (Kim et al.,
+/// la misma aproximación que usa `authority::WhitePoint`, dominio
+/// 1667..=25000 K) con desplazamiento `tint_duv` perpendicular al
+/// locus en CIE 1960 uv (positivo = hacia verde, como el slider
+/// tint de los editores). Por debajo de 1667 K el polinomio de Kim
+/// extrapola mal (a 1000 K daría x≈0,56 frente al x≈0,65 real), así
+/// que 1000..1667 K interpola en mired (10⁶/K) entre el ancla
+/// tabulada de 1000 K (0.6527, 0.3444) y el valor de Kim a 1667 K:
+/// declarado, monótono y continuo en la frontera. Fuera de
+/// 1000..=25000 K o con |tint_duv| > 0.05 devuelve `None`: el
+/// llamador abstiene nombrado, nunca se extrapola en silencio.
+pub fn xy_planckian(kelvin: f64, tint_duv: f64) -> Option<[f64; 2]> {
+    if !kelvin.is_finite() || !(1000.0..=25000.0).contains(&kelvin) {
+        return None;
+    }
+    if !tint_duv.is_finite() || !(-0.05..=0.05).contains(&tint_duv) {
+        return None;
+    }
+    fn kim(t: f64) -> [f64; 2] {
+        let x = if t <= 4000.0 {
+            -0.2661239e9 / t.powi(3) - 0.2343580e6 / t.powi(2) + 0.8776956e3 / t + 0.179910
+        } else {
+            -3.0258469e9 / t.powi(3) + 2.1070379e6 / t.powi(2) + 0.2226347e3 / t + 0.240390
+        };
+        let y = if t <= 2222.0 {
+            -1.1063814 * x.powi(3) - 1.34811020 * x * x + 2.18555832 * x - 0.20219683
+        } else if t <= 4000.0 {
+            -0.9549476 * x.powi(3) - 1.37418593 * x * x + 2.09137015 * x - 0.16748867
+        } else {
+            3.0817580 * x.powi(3) - 5.87338670 * x * x + 3.75112997 * x - 0.37001483
+        };
+        [x, y]
+    }
+    fn locus(t: f64) -> [f64; 2] {
+        if t >= 1667.0 {
+            kim(t)
+        } else {
+            // Interpolación en mired entre el ancla de 1000 K y Kim(1667).
+            let ancla = [0.6527, 0.3444];
+            let borde = kim(1667.0);
+            let u = (1.0e6 / t - 1.0e6 / 1667.0) / (1000.0 - 1.0e6 / 1667.0);
+            [
+                borde[0] + (ancla[0] - borde[0]) * u,
+                borde[1] + (ancla[1] - borde[1]) * u,
+            ]
+        }
+    }
+    let base = locus(kelvin);
+    if tint_duv == 0.0 {
+        return Some(base);
+    }
+    // Normal al locus en uv 1960, orientada a v creciente (verde).
+    fn uv([x, y]: [f64; 2]) -> [f64; 2] {
+        let d = -2.0 * x + 12.0 * y + 3.0;
+        [4.0 * x / d, 6.0 * y / d]
+    }
+    let [u, v] = uv(base);
+    let a = uv(locus((kelvin - 1.0).max(1000.0)));
+    let b = uv(locus((kelvin + 1.0).min(25000.0)));
+    let (du, dv) = (b[0] - a[0], b[1] - a[1]);
+    let n = du.hypot(dv);
+    if n == 0.0 || !n.is_finite() {
+        return None;
+    }
+    let s = if -du >= 0.0 { 1.0 } else { -1.0 };
+    let u = u + s * dv / n * tint_duv;
+    let v = v - s * du / n * tint_duv;
+    let k = 2.0 * u - 8.0 * v + 4.0;
+    let xy = [3.0 * u / k, 2.0 * v / k];
+    if xy.iter().all(|c| c.is_finite() && *c > 0.0) && xy[0] + xy[1] < 1.0 {
+        Some(xy)
+    } else {
+        None
+    }
+}
+
+/// Matriz 3×3 de balance de blancos por temperatura/tint en RGB
+/// lineal Rec.709: adapta Bradford desde el blanco planckiano
+/// (kelvin, tint_duv) hasta D65,
+/// `M = npm(709,D65)⁻¹ · Bradford(xy→D65) · npm(709,D65)`, de modo
+/// que un neutro iluminado a esa temperatura sale neutro D65 y un
+/// neutro D65 con kelvin < 6500 sale más azul (semántica del
+/// slider Temp: bajar = enfriar, subir = calentar). La matriz se
+/// normaliza por la luma de su respuesta al neutro para no mover
+/// la exposición. `None` fuera de dominio (ver `xy_planckian`).
+pub fn matriz_balance_temperatura(kelvin: f64, tint_duv: f64) -> Option<[[f32; 3]; 3]> {
+    let xy = xy_planckian(kelvin, tint_duv)?;
+    let a_xyz = npm(PRIMARIOS_709, BLANCO_D65_XY);
+    let m = mul(
+        &inverse(&a_xyz),
+        &mul(&adaptacion_bradford(xy, BLANCO_D65_XY), &a_xyz),
+    );
+    let neutro = mul_vec(&m, [1.0, 1.0, 1.0]);
+    let luma = 0.2126 * neutro[0] + 0.7152 * neutro[1] + 0.0722 * neutro[2];
+    if !luma.is_finite() || luma <= 0.0 {
+        return None;
+    }
+    let mut salida = [[0f32; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let v = m[i][j] / luma;
+            if !v.is_finite() || v.abs() > 64.0 {
+                return None;
+            }
+            salida[i][j] = v as f32;
+        }
+    }
+    Some(salida)
+}
+
 pub fn determinante(m: &Mat3) -> f64 {
     let [[a, b, c], [d, e, f], [g, h, i]] = *m;
     a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
@@ -994,6 +1109,66 @@ mod pruebas {
         let ap1 = matriz_primarios_a_xyz(crate::aces::AP1_PRIMARIES, crate::aces::ACES_WHITE);
         assert_eq!(ap1, crate::aces::ap1_to_xyz());
         assert!(inversa_segura(&[[0.0; 3]; 3]).is_none());
+    }
+
+    #[test]
+    fn temperatura_bradford_neutraliza_y_enfria() {
+        // Locus: 6500 K cerca de D65, 3200 K cálido, 1000 K el ancla.
+        let xy65 = xy_planckian(6500.0, 0.0).unwrap();
+        assert!((xy65[0] - 0.3135).abs() < 0.002, "{xy65:?}");
+        let xy32 = xy_planckian(3200.0, 0.0).unwrap();
+        assert!(xy32[0] > 0.42 && xy32[1] > 0.39, "{xy32:?}");
+        assert_eq!(xy_planckian(1000.0, 0.0).unwrap(), [0.6527, 0.3444]);
+        // Continuidad en la frontera Kim/mired y monotonía en x.
+        let (a, b) = (
+            xy_planckian(1666.0, 0.0).unwrap(),
+            xy_planckian(1667.0, 0.0).unwrap(),
+        );
+        assert!((a[0] - b[0]).abs() < 0.001 && (a[1] - b[1]).abs() < 0.001);
+        assert!(xy_planckian(999.0, 0.0).is_none());
+        assert!(xy_planckian(6500.0, 0.06).is_none());
+        // Tint positivo desplaza el blanco hacia verde (y sube).
+        assert!(xy_planckian(6500.0, 0.01).unwrap()[1] > xy65[1]);
+        assert!(xy_planckian(6500.0, -0.01).unwrap()[1] < xy65[1]);
+
+        let aplicar = |m: [[f32; 3]; 3], x: [f64; 3]| {
+            [0, 1, 2].map(|i| (0..3).map(|j| f64::from(m[i][j]) * x[j]).sum::<f64>())
+        };
+        // Un neutro iluminado a 3200 K (su RGB 709/D65 es el blanco
+        // planckiano) sale neutro tras la matriz: Bradford de verdad.
+        let m32 = matriz_balance_temperatura(3200.0, 0.0).unwrap();
+        let a_xyz = npm(PRIMARIOS_709, BLANCO_D65_XY);
+        let neutro3200 = mul_vec(&inverse(&a_xyz), xyz_de_xy(xy32));
+        let corregido = aplicar(m32, neutro3200);
+        let escala = corregido[1];
+        for c in corregido {
+            assert!((c / escala - 1.0).abs() < 0.01, "{corregido:?}");
+        }
+        // Semántica slider sobre neutro D65: 3200 enfría (B>R),
+        // 10000 calienta (R>B), 6500 casi identidad; luma neutra = 1.
+        let frio = aplicar(m32, [1.0, 1.0, 1.0]);
+        assert!(frio[2] > frio[0] + 0.2, "{frio:?}");
+        let calido = aplicar(
+            matriz_balance_temperatura(10000.0, 0.0).unwrap(),
+            [1.0, 1.0, 1.0],
+        );
+        assert!(calido[0] > calido[2] + 0.1, "{calido:?}");
+        let casi = aplicar(
+            matriz_balance_temperatura(6500.0, 0.0).unwrap(),
+            [1.0, 1.0, 1.0],
+        );
+        assert!(casi.iter().all(|c| (c - 1.0).abs() < 0.05), "{casi:?}");
+        for neutro in [frio, calido, casi] {
+            let luma = 0.2126 * neutro[0] + 0.7152 * neutro[1] + 0.0722 * neutro[2];
+            assert!((luma - 1.0).abs() < 1e-5, "luma {luma}");
+        }
+        // Tint positivo quita verde al neutro (compensa el blanco verde).
+        let con_tint = aplicar(
+            matriz_balance_temperatura(6500.0, 0.02).unwrap(),
+            [1.0, 1.0, 1.0],
+        );
+        assert!(con_tint[1] < casi[1] - 0.02, "{con_tint:?} vs {casi:?}");
+        assert!(matriz_balance_temperatura(500.0, 0.0).is_none());
     }
 
     #[test]

@@ -117,6 +117,16 @@ pub fn apply(p: &mut Project, cmd: Command) -> Result<()> { apply_batch(p,&[cmd]
 pub struct VideoSegment { pub start: u64, pub frames: u64, pub clip: Option<Clip> }
 pub fn video_schedule(p: &Project) -> Result<Vec<VideoSegment>> {
     validate(p)?;
+    video_schedule_validado(p)
+}
+/// Igual que `video_schedule` con la puerta del compositor nativo
+/// racional (`validate_native`: 24/25/30/50/60 y NTSC), para el
+/// render/entrega propios y el fps de salida pedido en params.
+pub fn video_schedule_native(p: &Project) -> Result<Vec<VideoSegment>> {
+    validate_native(p)?;
+    video_schedule_validado(p)
+}
+fn video_schedule_validado(p: &Project) -> Result<Vec<VideoSegment>> {
     let mut points=BTreeSet::from([0]);
     for t in &p.tracks { for c in &t.clips { points.insert(c.start_frame); points.insert(c.start_frame+c.frames); } }
     let points:Vec<_>=points.into_iter().collect();

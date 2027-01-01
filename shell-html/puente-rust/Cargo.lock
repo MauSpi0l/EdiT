@@ -356,6 +356,7 @@ name = "douno-core"
 version = "0.9.3"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -495,6 +496,7 @@ dependencies = [
  "douno-timeline",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

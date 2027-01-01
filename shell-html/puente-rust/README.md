@@ -125,13 +125,21 @@ cargo test --offline   # 17 tests: split/undo/redo, add_track+commands,
 | `POST /api/media/register {path,insert?,track?}` | probe+SHA-256 reales, `RegisterAsset` al journal (id=hash); `insert` añade clip al final de V1 en la misma revisión |
 | `GET /api/frame?asset=ID&at=SEG&w=&h=` | PNG de frame real (`Preview` de douno-media-io) |
 | `GET /api/viewer?frame=N&w=&h=` | PNG del clip de vídeo superior en ese frame; hueco = 404 nombrado |
-| `GET /api/fonts` · `GET /fonts/<archivo>` | fuentes UI desde `EDIT_UI_FONT_DIR`/`--font-dir`; sin archivos, fallback declarado |
+| `GET /api/fonts` · `GET /fonts/<archivo>` | fuentes UI desde `EDIT_UI_FONT_DIR`/`--font-dir` o `assets/fonts` empaquetado; sin archivos, fallback declarado con `faltantes` |
 
 Opciones nuevas: `--media-root DIR` (o `$EDIT_MEDIA_ROOT`; defecto
 `$HOME`) limita qué rutas se pueden registrar; `--font-dir DIR` (o
 `$EDIT_UI_FONT_DIR`) sirve `Outfit.woff2`/`Inter.woff2`/
-`JetBrainsMono.woff2` si existen con su licencia junto a ellos. En
-esta VM no hay archivos Outfit/Inter: no se empaqueta ninguna fuente
-y el fallback del sistema se declara en `/api/fonts` y en la shell.
+`JetBrainsMono.woff2` si existen con su licencia junto a ellos; sin
+él se usa el directorio empaquetado `assets/fonts` del repo (ver su
+README: dejar ahí los OFL + `LICENSE-OFL.txt` y verificar con
+`scripts/verificar-fuentes-ui.py`). En esta VM no hay archivos
+Outfit/Inter: el fallback del sistema se declara en `/api/fonts`
+(`fallback`, `faltantes`, `origen`) y en la shell.
+`ed.import` y `POST /api/media/register` sondean cualquier
+contenedor reconocido (MP4/MOV/MKV/WebM/Y4M/WAV/audio/imagen) con
+el demux/reconocimiento de douno-media-io y registran geometría,
+fps, duración y codec medidos; solo el archivo corrupto o
+no-material rechaza, nombrado.
 El material registrado nunca se sube: el puente es solo 127.0.0.1 y
 los frames se decodifican en local.

@@ -6,7 +6,7 @@
 --bg:#0A0A0A;--p1:#111;--p2:#181818;--p3:#1F1F1F;--line:#262626;--line2:#333;--txt:#EDEDE6;--mut:#9A9A92;--dim:#6E6E68;
 --pad:16px;--row:32px;--fs:13px;--lw:244px;--rw:304px;--tlh:212px;--rad:4px}
 body.douno{--pad:11px;--row:27px;--fs:12px;--lw:258px;--rw:330px;--tlh:232px}
-*{box-sizing:border-box;margin:0;font-family:Outfit,Inter,"Helvetica Neue",Arial,sans-serif;scrollbar-width:thin;scrollbar-color:#333 transparent}
+*{box-sizing:border-box;margin:0;font-family:"EdiT UI",Inter,"Helvetica Neue",Arial,sans-serif;scrollbar-width:thin;scrollbar-color:#333 transparent}
 body{background:var(--bg);color:var(--txt);font-size:var(--fs);height:100vh;height:100dvh;display:flex;flex-direction:column;overflow:hidden}
 button{background:none;border:0;color:inherit;font:inherit;cursor:pointer}
 button:disabled{opacity:.32;cursor:not-allowed;transform:none!important}
@@ -311,14 +311,14 @@ footer .ok{color:var(--lime)}footer button{color:var(--dim);font-weight:600}foot
    30% suizo (retícula, microetiquetas, números tabulares) ·
    20% industrial (escalas, ticks, mono de medición, bordes duros) ·
    10% brutalismo moderado (bloque de marca, esquinas casi rectas).
-   Tipografía SIN nube: stacks con Outfit/Inter/mono primero.
-   En esta VM fc-list no lista Outfit, Inter ni mono de diseño
-   (verificado 2027-01-01): caen al fallback del sistema hasta
-   instalarlas localmente; en la máquina de Mau se usan si existen. */
+   Tipografía PROPIA empaquetada (fonts/, OFL 1.1, dibujada por
+   código en generar_fuentes_edit.py; sin glifos de Outfit/Inter,
+   que son OFL 1.1 y quedan solo como respaldo si están instaladas):
+   EdiT Geo identidad, EdiT UI controles, EdiT Mono medición. */
 :root{
- --f-d:"Outfit","Inter","Helvetica Neue",Arial,sans-serif;
- --f-ui:"Inter","Helvetica Neue",Arial,sans-serif;
- --f-m:"JetBrains Mono","IBM Plex Mono","SF Mono",ui-monospace,Menlo,Consolas,monospace;
+ --f-d:"EdiT Geo","Outfit","Inter","Helvetica Neue",Arial,sans-serif;
+ --f-ui:"EdiT UI","Inter","Helvetica Neue",Arial,sans-serif;
+ --f-m:"EdiT Mono","JetBrains Mono","IBM Plex Mono","SF Mono",ui-monospace,Menlo,Consolas,monospace;
  /* 3 niveles de grafito + fondo: luminosidad, no color */
  --g0:#070809;            /* nivel 0 · visor / carriles (hundido) */
  --g1:#101214;            /* nivel 1 · paneles / timeline */
@@ -330,12 +330,17 @@ footer .ok{color:var(--lime)}footer button{color:var(--dim);font-weight:600}foot
  --uiscale:1;--tlzoom:100;--rad:3px;
 }
 
-/* Fuentes UI sin nube: los @font-face se inyectan por JS solo en
-   http (en file:// /fonts/ daría errores de consola): local()
-   primero y, si el puente sirve archivos desde EDIT_UI_FONT_DIR
-   (/fonts/Outfit.woff2, Inter.woff2, JetBrainsMono.woff2, con su
-   licencia junto a ellos), se usan; si no, fallback declarado
-   (GET /api/fonts). Nada empaquetado sin archivo+licencia. */
+/* Fuentes propias empaquetadas junto a la shell (fonts/*.woff2 +
+   OFL.txt): @font-face relativo, funciona en file:// y servido por
+   el puente en /fonts/. Outfit/Inter del sistema solo respaldan
+   glifos fuera del juego propio (latino + símbolos de interfaz). */
+@font-face{font-family:"EdiT Geo";src:url("fonts/EdiTGeo-Medium.woff2") format("woff2");font-weight:500;font-display:swap}
+@font-face{font-family:"EdiT Geo";src:url("fonts/EdiTGeo-Bold.woff2") format("woff2");font-weight:700 900;font-display:swap}
+@font-face{font-family:"EdiT UI";src:url("fonts/EdiTUI-Regular.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"EdiT UI";src:url("fonts/EdiTUI-SemiBold.woff2") format("woff2");font-weight:600;font-display:swap}
+@font-face{font-family:"EdiT UI";src:url("fonts/EdiTUI-Bold.woff2") format("woff2");font-weight:700 900;font-display:swap}
+@font-face{font-family:"EdiT Mono";src:url("fonts/EdiTMono-Regular.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"EdiT Mono";src:url("fonts/EdiTMono-Bold.woff2") format("woff2");font-weight:700 900;font-display:swap}
 /* Frame real del proyecto (puente /api/viewer): sobre la escena CSS
    demo, que solo se ve cuando no hay clip/medio real en el cabezal. */
 .realframe{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:1}
@@ -2201,7 +2206,8 @@ const AI_CATALOG_LOCAL=[
  ["co.adj","parámetro de color","aplica · journal"],["au.adj","parámetro de audio","aplica · journal"],
  ["mo.adj","parámetro Motion","aplica · journal"],["vx.adj","parámetro VFX","aplica · journal"],
  ["d3.adj","parámetro 3D","aplica · journal"],["ex.out","exportación","aplica · journal"],
- ["research.note","registrar hallazgo","ecap"],["research.query","investigar","abst · sin red"],
+ ["research.note","registrar hallazgo","ecap"],["research.query","consultar memoria","ecap · sin red"],["research.get","leer investigación","ecap"],
+ ["ref.profile","AV Signature referencia","ecap"],
  ["ref.set","perfil referencia","ecap"],["ref.get","leer referencia","ecap"],
  ["intent.set","meta viva","ecap"],["intent.get","leer meta","ecap"],
  ["perception.get","percepción 0–6","ecap"],["sem.set","semántica","ecap"],["sem.get","leer semántica","ecap"],
@@ -2964,8 +2970,11 @@ const BRIDGE={http:/^https?:$/.test(location.protocol),rev:null,ms:null,ok:false
    Sin clip en el cabezal o en file://: escena CSS demo declarada. */
 BRIDGE.proyecto={real:false,media:0,dir:"",fps:30};
 if(BRIDGE.http){const st=document.createElement("style");
-  st.textContent=[["Outfit","Outfit.woff2"],["Inter","Inter.woff2"],["JetBrains Mono","JetBrainsMono.woff2"]]
-    .map(([f,a])=>`@font-face{font-family:"${f}";src:local("${f}"),url("/fonts/${a}") format("woff2");font-display:swap}`).join("");
+  st.textContent=[["EdiT Geo","EdiTGeo-Medium.woff2",500],["EdiT Geo","EdiTGeo-Bold.woff2",700],
+    ["EdiT UI","EdiTUI-Regular.woff2",400],["EdiT UI","EdiTUI-SemiBold.woff2",600],["EdiT UI","EdiTUI-Bold.woff2",700],
+    ["EdiT Mono","EdiTMono-Regular.woff2",400],["EdiT Mono","EdiTMono-Bold.woff2",700],
+    ["Outfit","Outfit.woff2",400],["Inter","Inter.woff2",400]]
+    .map(([f,a,w])=>`@font-face{font-family:"${f}";src:url("/fonts/${a}") format("woff2");font-weight:${w};font-display:swap}`).join("");
   document.head.appendChild(st)}
 let realFrameKey="",realFrameTimer=0;
 async function cargarProyectoReal(){

@@ -101,9 +101,9 @@ fn tools()->Value{json!({"tools":[
 ]})}
 
  // Scope is selected by the local operator at startup, never by RPC arguments.
- struct ProjectScope{journal:std::path::PathBuf,allow_edits:bool,pending:Option<(String,crate::commands::Request)>}
+ struct ProjectScope{journal:std::path::PathBuf,allow_edits:bool,pending:Option<(String,crate::commands::Request)>,ecap_calls:u64,ecap_req_b:u64,ecap_resp_b:u64}
  impl ProjectScope{
- fn open(path:&std::path::Path,allow_edits:bool)->Result<Self>{let journal=std::fs::canonicalize(path)?;crate::commands::status(&journal)?;Ok(Self{journal,allow_edits,pending:None})}
+ fn open(path:&std::path::Path,allow_edits:bool)->Result<Self>{let journal=std::fs::canonicalize(path)?;crate::commands::status(&journal)?;Ok(Self{journal,allow_edits,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0})}
  fn path(&self)->Result<&std::path::Path>{if std::fs::canonicalize(&self.journal)?!=self.journal{return Err("Journal scope changed".into())}Ok(&self.journal)}
  fn status(&self,args:Value)->Result<Value>{
  if args!=json!({}){return Err("Expected empty arguments".into())}
@@ -138,6 +138,213 @@ fn tools()->Value{json!({"tools":[
  let receipt=crate::commands::commit(self.path()?,request)?;
  Ok(json!({"receipt":receipt,"applied":true}))
  }
+ /// ECAP nativo: misma semántica que `edit_ecap` del puente
+ /// (`douno_core::ecap`), journalada en el documento v2 en 1
+ /// revisión. `{c,a,base_rev?,dry_run?}` o plan atómico
+ /// `{ops:[{c,a}...],base_rev,dry_run?}` de mutaciones ECAP.
+ /// Lecturas sin base_rev; mutaciones exigen base_rev actual y
+ /// que el operador haya habilitado ediciones al arrancar
+ /// (dry_run no). Abstención = ok:0,abst:1 sin revisión nueva,
+ /// igual que el puente; nunca éxito fingido.
+ fn ecap(&mut self,args:Value)->Result<Value>{
+  use douno_core::ecap;
+  let req_b=serde_json::to_vec(&args)?.len() as u64;
+  if req_b>262144{return Err("ECAP request budget".into())}
+  #[derive(Deserialize)]#[serde(deny_unknown_fields)]
+  struct EcapOp{c:String,#[serde(default)]a:Value}
+  #[derive(Deserialize)]#[serde(deny_unknown_fields)]
+  struct EcapReq{#[serde(default)]c:Option<String>,#[serde(default)]a:Value,
+   #[serde(default)]ops:Option<Vec<EcapOp>>,#[serde(default)]base_rev:Option<u64>,
+   #[serde(default)]dry_run:bool}
+  let req:EcapReq=serde_json::from_value(args)?;
+  let view=crate::commands::view(self.path()?)?;
+  let rev=view.status.revision;
+  let params=crate::params_ecap::params(&view.document)?;
+  let envolver=|c:&str,mut v:Value|->Value{
+   v["v"]=json!(douno_core::mcp_contract::CONTRACT_V);
+   v["contrato"]=json!(douno_core::mcp_contract::digest());
+   v["c"]=json!(c);
+   if v.get("r").is_none(){v["r"]=json!(rev);}
+   v
+  };
+  let salida=|scope:&mut Self,c:&str,v:Value|->Result<Value>{
+   let v=envolver(c,v);
+   scope.ecap_calls+=1;scope.ecap_req_b+=req_b;
+   scope.ecap_resp_b+=serde_json::to_vec(&v)?.len() as u64;
+   Ok(v)
+  };
+  // ---- plan atómico de mutaciones ECAP (1 revisión, como el puente)
+  let lista:Vec<(String,Value)>=match (&req.c,&req.ops){
+   (Some(c),None)=>vec![(c.clone(),if req.a.is_null(){json!({})}else{req.a.clone()})],
+   (None,Some(ops)) if !ops.is_empty()&&ops.len()<=64=>
+    ops.iter().map(|o|(o.c.clone(),if o.a.is_null(){json!({})}else{o.a.clone()})).collect(),
+   _=>return Err("project_ecap: {c,a,base_rev?} o {ops:[{c,a}],base_rev}".into()),
+  };
+  let es_plan=req.ops.is_some();
+  let c0=lista[0].0.clone();
+  if lista.iter().any(|(_,a)|!a.is_object()){
+   return salida(self,&c0,json!({"ok":0,"e":"a debe ser objeto"}));
+  }
+  // ---- lecturas de superficie (medición/journal/contadores)
+  if !es_plan{
+   let (c,a)=&lista[0];
+   match c.as_str(){
+    "perception.get"=>{
+     let lv=ecap::arg_u64(a,&["lv","nivel"]).unwrap_or(0);
+     if lv>6{return salida(self,c,json!({"ok":0,"e":"lv fuera de 0..6"}));}
+     let tgt=ecap::arg_str(a,&["tgt","target"]);
+     // Media b1 tambien via project_ecap: mismos opts/presupuesto
+     // que project_perception; _media sube al nivel superior para
+     // que tools/call lo emita como content blocks image/audio.
+     let opts=crate::mcp_percepcion::MediaOpts{
+      enabled:ecap::arg_bool(a,&["media"]).unwrap_or(true),
+      bytes:ecap::arg_u64(a,&["media_bytes"]),
+      frag_s:ecap::arg_u64(a,&["frag_s"])};
+     if opts.bytes.is_some_and(|n|n>1048576)||opts.frag_s.is_some_and(|n|!(1..=8).contains(&n)){
+      return salida(self,c,json!({"ok":0,"e":"media_bytes/frag_s fuera de presupuesto del contrato"}));}
+     let mut v=crate::mcp_percepcion::percepcion(self.path()?,lv as u8,tgt,ecap::arg_u64(a,&["at"]),opts)?;
+     let media=v.as_object_mut().and_then(|o|o.remove("_media"));
+     let mut resp=json!({"ok":1,"percepcion":v});
+     if let Some(media)=media{resp["_media"]=media;}
+     return salida(self,c,resp);
+    }
+    "cap.require"=>{
+     let Some(cod)=ecap::arg_str(a,&["c","cap","codigo"])else{
+      return salida(self,c,json!({"ok":0,"e":"falta a.c (codigo)"}));};
+     let cap=match douno_core::mcp_contract::op_spec(cod){
+      Some(o)=>json!({"c":o.code,"dept":o.dept,"permiso":o.perm.as_str(),
+       "rv":if o.reversible{1}else{0},"puente":o.puente,"nativo":o.nativo,
+       "st":o.nativo,"lim":o.why,
+       "alt":"project_catalog: catalogo unico + rangos + reglas; digest del contrato en contrato"}),
+      None=>json!({"c":cod,"st":"desconocida","lim":"no esta en catalogo",
+       "alt":"project_catalog: ops ed/co/au/mo/vx/d3/ex/jr/perc/ecap del contrato compartido"}),
+     };
+     return salida(self,c,json!({"ok":1,"cap":cap}));
+    }
+    "exec.log"=>{
+     let mut v=crate::commands::historial(self.path()?,ecap::arg_u64(a,&["since","seq"]).unwrap_or(0))?;
+     v["ok"]=json!(1);
+     return salida(self,c,v);
+    }
+    "budget.get"=>{
+     let limite=match params.get("budget|proyecto|tk_max"){
+      Some(douno_core::ParamValue::Num{v})=>Some(*v as u64),_=>None};
+     let tk=|b:u64|b/4;
+     let total_tk=tk(self.ecap_req_b+self.ecap_resp_b);
+     let mut v=json!({"ok":1,"calls":self.ecap_calls,
+      "req_b":self.ecap_req_b,"req_tk":tk(self.ecap_req_b),
+      "resp_b":self.ecap_resp_b,"resp_tk":tk(self.ecap_resp_b),
+      "tk_max":limite,"total_tk":total_tk,
+      "nota":"~tk=bytes/4 aprox; contadores de esta sesion MCP project_ecap (puente: persistidos de sesion IA); tk_max journalado en params"});
+     if let Some(max)=limite{
+      v["resto_tk"]=json!(max.saturating_sub(total_tk));
+      v["sobre_limite"]=json!(if total_tk>max{1}else{0});
+     }
+     return salida(self,c,v);
+    }
+    _=>{}
+   }
+   // ---- lecturas de params (semántica compartida)
+   if let Some(lectura)=ecap::read(c,a,&params){
+    return match lectura{
+     Ok(mut cuerpo)=>{
+      cuerpo["ok"]=json!(1);
+      if c=="research.query"{
+       // ops desde el catálogo único (puente: su CATALOGO; hits idénticos)
+       let q=ecap::arg_str(a,&["q","query","v"]).unwrap_or("").to_lowercase();
+       cuerpo["ops"]=json!(douno_core::mcp_contract::OPS.iter().filter(|o|{
+        let t=format!("{} {} {}",o.code,o.dept,o.why).to_lowercase();
+        !q.is_empty()&&q.split_whitespace().any(|x|t.contains(x))
+       }).take(16).map(|o|json!([o.code,o.nativo])).collect::<Vec<_>>());
+      }
+      salida(self,c,cuerpo)
+     }
+     Err(e)=>salida(self,c,json!({"ok":0,"e":e})),
+    };
+   }
+  }
+  // ---- mutaciones
+  if lista.iter().any(|(c,_)|!ecap::ECAP_MUT.contains(&c.as_str())){
+   let desconocida=lista.iter().map(|(c,_)|c.clone())
+    .find(|c|!ecap::ECAP_MUT.contains(&c.as_str())).unwrap();
+   return salida(self,&desconocida,json!({"ok":0,
+    "e":format!("codigo ECAP desconocido o de lectura en plan: {desconocida} (ver project_catalog)")}));
+  }
+  let Some(base_rev)=req.base_rev else{
+   return salida(self,&c0,json!({"ok":0,"e":"base_rev requerido para mutacion ECAP"}));};
+  if base_rev!=rev{
+   return salida(self,&c0,json!({"ok":0,"e":"base_rev_obsoleta","base_rev":base_rev,
+    "hint":"project_status/project_ecap lecturas y replantea sobre r actual"}));
+  }
+  if !self.allow_edits&&!req.dry_run{
+   return Err("Local operator did not enable edits".into());
+  }
+  // Simulación secuencial como el plan del puente: cada op ve los
+  // params que dejan las anteriores (protegidos/rev.delta exactos).
+  let mut sim=params.clone();
+  let mut cmds:Vec<douno_core::Command>=vec![];
+  for (c,a) in &lista{
+   match ecap::mutation_cmds(c,a,&sim){
+    Ok(nuevos)=>{
+     for cmd in &nuevos{
+      if let douno_core::Command::SetParam{domain,target,name,..}=cmd{
+       if ecap::toca_protegida(&sim,domain,target,name){
+        return salida(self,c,json!({"ok":0,"abst":1,"applied":0,
+         "e":format!("{domain}|{target}|{name} está protegida")}));
+       }
+      }
+      if let Err(e)=ecap::aplicar_param(&mut sim,cmd){
+       return salida(self,c,json!({"ok":0,"applied":0,"e":e}));
+      }
+     }
+     cmds.extend(nuevos);
+    }
+    Err((true,m))=>return salida(self,c,json!({"ok":0,"abst":1,"applied":0,"e":m})),
+    Err((false,m))=>return salida(self,c,json!({"ok":0,"applied":0,"e":m})),
+   }
+  }
+  let used:Vec<String>={
+   let mut v:Vec<String>=vec![];
+   for cmd in &cmds{
+    if let douno_core::Command::SetParam{domain,target,name,..}=cmd{
+     let k=format!("{domain}|{target}|{name}");
+     if !v.contains(&k){v.push(k);}
+    }
+   }v
+  };
+  if sim==params{
+   // Sin cambio real no se journala ruido (rev.delta ya abstiene;
+   // intent.set/mem.set repetidos idénticos también aquí).
+   return salida(self,&c0,json!({"ok":0,"abst":1,"applied":0,
+    "e":"sin cambio: los params ya tienen ese valor; no se journala ruido","used":{"pm":used}}));
+  }
+  let ops:Vec<crate::commands::Edit>=cmds.iter().map(|cmd|match cmd{
+   douno_core::Command::SetParam{domain,target,name,value}=>crate::commands::Edit::SetParam{
+    domain:domain.clone(),target:target.clone(),name:name.clone(),
+    value:value.as_ref().map(ecap::param_json)},
+   _=>unreachable!("mutation_cmds solo emite SetParam"),
+  }).collect();
+  if ops.len()>douno_core::mcp_contract::MAX_OPS{
+   return salida(self,&c0,json!({"ok":0,"applied":0,
+    "e":format!("plan ECAP excede {} params en 1 revision",douno_core::mcp_contract::MAX_OPS)}));
+  }
+  let request=crate::commands::Request{expected_revision:base_rev,
+   request_id:format!("ecap-{}-{}",base_rev,&crate::key(&(&lista,base_rev))?[..16]),
+   change:crate::commands::Action::Edit{ops}};
+  check_edit(&request)?;
+  if req.dry_run{
+   let receipt=crate::commands::preview(self.path()?,&request)?;
+   return salida(self,&c0,json!({"ok":1,"dry":1,"applied":0,"used":{"pm":used},
+    "receipt":receipt}));
+  }
+  let receipt=crate::commands::commit(self.path()?,request)?;
+  let mut v=json!({"ok":1,"applied":1,"r":receipt.revision,
+   "rev_delta":receipt.revision-rev,"used":{"pm":used},"receipt":receipt});
+  if lista.len()==1&&lista[0].0=="eval.q"{
+   if let Ok((q,detalle))=ecap::eval_q(&lista[0].1){v["q"]=json!(q);v["detalle"]=detalle;}
+  }
+  salida(self,&c0,v)
+ }
  }
  fn check_edit(r:&crate::commands::Request)->Result<()>{
  use crate::commands::{Action,Edit};
@@ -150,7 +357,7 @@ fn tools()->Value{json!({"tools":[
  pub fn contract_catalog()->Value{
   use douno_core::mcp_contract as mc;
   json!({"v":mc::CONTRACT_V,"digest":mc::digest(),
-   "limites":{"max_ops":mc::MAX_OPS,"max_frame":mc::MAX_FRAME,"max_id_chars":mc::MAX_ID_CHARS,"max_text_chars":mc::MAX_TEXT_CHARS,"max_nums":mc::MAX_NUMS,"perception_lv":mc::MAX_PERCEPTION_LV,"pixel_frames":mc::MAX_PIXEL_FRAMES,"audio_excerpt_s":mc::MAX_AUDIO_EXCERPT_S,"source_sha256":mc::SOURCE_SHA256_PATTERN},
+   "limites":{"max_ops":mc::MAX_OPS,"max_frame":mc::MAX_FRAME,"max_id_chars":mc::MAX_ID_CHARS,"max_text_chars":mc::MAX_TEXT_CHARS,"max_nums":mc::MAX_NUMS,"perception_lv":mc::MAX_PERCEPTION_LV,"pixel_frames":mc::MAX_PIXEL_FRAMES,"audio_excerpt_s":mc::MAX_AUDIO_EXCERPT_S,"media_bytes_max":mc::MAX_MEDIA_BYTES,"fragment_frames":mc::MAX_FRAGMENT_FRAMES,"fragment_s_max":mc::MAX_FRAGMENT_S,"source_sha256":mc::SOURCE_SHA256_PATTERN},
    "op_cols":["code","dept","permiso","reversible","puente","nativo","frontera"],
    "ops":mc::OPS.iter().map(|o|json!([o.code,o.dept,o.perm.as_str(),o.reversible,o.puente,o.nativo,o.why])).collect::<Vec<_>>(),
    "param_cols":["domain","name","min","max","unit"],
@@ -163,7 +370,8 @@ fn tools()->Value{json!({"tools":[
  let mut out=tools();if let Some(s)=scope{let a=out["tools"].as_array_mut().unwrap();
  a.push(json!({"name":"project_catalog","description":"Catalogo unico MCP compartido con el puente ECAP: ops por departamento (ed/co/au/mo/vx/d3/ex), permiso, superficie ejecutable o abstencion nombrada, rangos, color sdr|hdr|hdr_advanced, reglas lock/undo/redo y digest del contrato.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
  a.push(json!({"name":"project_status","description":"Read bound journal revision and track items as compact rows [id,start,end,locked,source_sha256,source_start,effects_n], undo/redo depths and contract digest. No file paths accepted.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
- a.push(json!({"name":"project_perception","description":"Percepcion selectiva lv0..6 del journal ligado: estructura/cortes, loudness+beats medidos de extracto renderizado, frames representativos con pixeles/scopes del proof real, entidades desde titulos/efectos reales, transcripcion solo desde cues existentes; sin insumo, abstencion nombrada en abs[].","inputSchema":{"type":"object","additionalProperties":false,"required":["lv"],"properties":{"lv":{"type":"integer","minimum":0,"maximum":6},"tgt":{"type":"string","maxLength":128},"at":{"type":"integer","minimum":0,"maximum":432000}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
+ a.push(json!({"name":"project_perception","description":"Percepcion selectiva lv0..6 del journal ligado con media efectiva para agente multimodal: lv3/4 frames representativos como content blocks image PNG reales del proof compuesto, lv5 fragmento (secuencia de frames + audio WAV de la mezcla) como content blocks image+audio, lv6 ambos; presupuesto media_bytes (max 1048576, media:false apaga, frag_s 1..8) con manifiesto media{bytes,tokens_est,sha256} en el texto. Ademas estructura/cortes, loudness+beats medidos, entidades desde titulos/efectos reales, transcripcion solo desde cues existentes; sin insumo, abstencion nombrada en abs[].","inputSchema":{"type":"object","additionalProperties":false,"required":["lv"],"properties":{"lv":{"type":"integer","minimum":0,"maximum":6},"tgt":{"type":"string","maxLength":128},"at":{"type":"integer","minimum":0,"maximum":432000},"media":{"type":"boolean"},"media_bytes":{"type":"integer","minimum":0,"maximum":1048576},"frag_s":{"type":"integer","minimum":1,"maximum":8}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
+ a.push(json!({"name":"project_ecap","description":"ECAP nativo, misma semantica que edit_ecap del puente (douno_core::ecap, contrato compartido): {c,a,base_rev?,dry_run?} o plan atomico {ops:[{c,a}],base_rev}. intent.set/get (meta+protegidos), mem.set/get (creativa|audiovisual|operativa), eval.q (Q dim22, store=1 journala), ref/sem/plan/research/budget/rev.delta/perception.get/cap.require/exec.log. Mutaciones journalan params en 1 revision con undo exacto; exigen base_rev actual y ediciones habilitadas por el operador; protegida/sin cambio = abstencion nombrada sin revision.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"c":{"type":"string","maxLength":64},"a":{"type":"object"},"ops":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["c"],"properties":{"c":{"type":"string","maxLength":64},"a":{"type":"object"}}}},"base_rev":{"type":"integer","minimum":0},"dry_run":{"type":"boolean"}}},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}));
  let id=json!({"type":"string","minLength":1,"maxLength":128});let frame=json!({"type":"integer","minimum":0,"maximum":432000});let delta=json!({"type":"integer","minimum":-432000,"maximum":432000});
  let sha=json!({"type":"string","pattern":"^[a-fA-F0-9]{64}$"});
  let typed=|desc:&str|json!({"type":["object","null"],"description":desc});
@@ -176,6 +384,7 @@ fn tools()->Value{json!({"tools":[
   op("set_scene_program",vec![("program",typed("programa de escena 3D tipado o null"))]),
   op("set_mix",vec![("mezcla",typed("mezcla canonica: master/dialogue/music gains, strips, grafo de buses, layout stereo|5.1, o null"))]),
   op("set_subtitle_cues",vec![("cues",typed("{version:1,shift,cues:[{start,end,text}]} o null"))]),
+  op("set_param",vec![("domain",id.clone()),("target",id.clone()),("name",id.clone()),("value",json!({"description":"param ECAP num|str|bool|[nums]; null borra; protegida abstiene"}))]),
   op("set_motion",vec![("id",id.clone()),("source_sha256",sha.clone()),("motion",typed("Motion tipado: zoom/x/y/rotation/opacity/exposure ppm-mdeg, channels con keyframes, stack fx"))]),
   op("set_roto_mask",vec![("id",id.clone()),("source_sha256",sha.clone()),("points_ppm",json!({"type":"array","minItems":3,"maxItems":64,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0,"maximum":1000000}}})),("feather_ppm",json!({"type":"integer","minimum":0,"maximum":250000}))]),
   op("set_transition",vec![("a",id.clone()),("b",id.clone()),("spec",typed("spec dissolve tipada o null"))]),
@@ -213,7 +422,7 @@ fn handle_session(v:Value,state:&mut u8,cache:&mut SessionCache,scope:&mut Optio
  "initialize" if *state==0=>{if !v["params"]["protocolVersion"].is_string(){return Some(rpc_error(id,-32602,"Missing protocol version"))}*state=1;json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"douno-local","version":"0.1.0"}})},
  "ping"=>json!({}),
  "tools/list" if *state==2=>project_tools(scope.as_ref()),
- "tools/call" if *state==2=>{let args=v["params"]["arguments"].clone();let call=match v["params"]["name"].as_str(){Some("editorial_batch")=>batch(args),Some("discover_compact")=>discover(args),Some("execute_compact")=>compact_session(args,cache),Some("negotiate_compact")=>negotiation(args),Some("project_catalog")=>if args!=json!({}){Err("Expected empty arguments".into())}else{Ok(contract_catalog())},Some("project_perception")=>scope.as_ref().ok_or_else(||"No bound journal".into()).and_then(|s|{#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Q{lv:u8,#[serde(default)]tgt:Option<String>,#[serde(default)]at:Option<u64>}let q:Q=serde_json::from_value(args)?;crate::mcp_percepcion::percepcion(s.path()?,q.lv,q.tgt.as_deref(),q.at)}),Some("project_status")=>scope.as_ref().ok_or_else(||"No bound journal".into()).and_then(|s|s.status(args)),Some("project_color_preview")=>scope.as_ref().ok_or_else(||"No bound journal".into()).and_then(|s|{#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Q{request:crate::commands::Request,frame:u64}let q:Q=serde_json::from_value(args)?;if serde_json::to_vec(&q.request)?.len()>65536{return Err("Grade request budget".into())}crate::sequence::color_preview(s.path()?,&q.request,q.frame,&crate::Runner::default())}),Some("project_preview")=>scope.as_mut().ok_or_else(||"No bound journal".into()).and_then(|s|s.preview(args)),Some("project_commit")=>scope.as_mut().ok_or_else(||"No bound journal".into()).and_then(|s|s.commit(args)),_=>return Some(rpc_error(id,-32602,"Unknown tool"))};match call{Ok(x)=>json!({"content":[{"type":"text","text":x.to_string()}],"isError":false}),Err(e)=>json!({"content":[{"type":"text","text":e.to_string()}],"isError":true})}},
+ "tools/call" if *state==2=>{let args=v["params"]["arguments"].clone();let call=match v["params"]["name"].as_str(){Some("editorial_batch")=>batch(args),Some("discover_compact")=>discover(args),Some("execute_compact")=>compact_session(args,cache),Some("negotiate_compact")=>negotiation(args),Some("project_catalog")=>if args!=json!({}){Err("Expected empty arguments".into())}else{Ok(contract_catalog())},Some("project_perception")=>scope.as_ref().ok_or_else(||"No bound journal".into()).and_then(|s|{#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Q{lv:u8,#[serde(default)]tgt:Option<String>,#[serde(default)]at:Option<u64>,#[serde(default)]media:Option<bool>,#[serde(default)]media_bytes:Option<u64>,#[serde(default)]frag_s:Option<u64>}let q:Q=serde_json::from_value(args)?;if q.media_bytes.is_some_and(|n|n>1048576)||q.frag_s.is_some_and(|n|!(1..=8).contains(&n)){return Err("media_bytes/frag_s fuera de presupuesto del contrato".into())}crate::mcp_percepcion::percepcion(s.path()?,q.lv,q.tgt.as_deref(),q.at,crate::mcp_percepcion::MediaOpts{enabled:q.media.unwrap_or(true),bytes:q.media_bytes,frag_s:q.frag_s})}),Some("project_ecap")=>scope.as_mut().ok_or_else(||"No bound journal".into()).and_then(|s|s.ecap(args)),Some("project_status")=>scope.as_ref().ok_or_else(||"No bound journal".into()).and_then(|s|s.status(args)),Some("project_color_preview")=>scope.as_ref().ok_or_else(||"No bound journal".into()).and_then(|s|{#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Q{request:crate::commands::Request,frame:u64}let q:Q=serde_json::from_value(args)?;if serde_json::to_vec(&q.request)?.len()>65536{return Err("Grade request budget".into())}crate::sequence::color_preview(s.path()?,&q.request,q.frame,&crate::Runner::default())}),Some("project_preview")=>scope.as_mut().ok_or_else(||"No bound journal".into()).and_then(|s|s.preview(args)),Some("project_commit")=>scope.as_mut().ok_or_else(||"No bound journal".into()).and_then(|s|s.commit(args)),_=>return Some(rpc_error(id,-32602,"Unknown tool"))};match call{Ok(mut x)=>{let media=x.as_object_mut().and_then(|o|o.remove("_media"));let mut content=vec![json!({"type":"text","text":x.to_string()})];if let Some(blocks)=media.and_then(|m|m.as_array().cloned()){content.extend(blocks);}json!({"content":content,"isError":false})},Err(e)=>json!({"content":[{"type":"text","text":e.to_string()}],"isError":true})}},
  _=>return Some(rpc_error(id,-32601,"Method unavailable"))
  };
  Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
@@ -268,13 +477,13 @@ fn serve_inner(mut scope:Option<ProjectScope>)->Result<()>{
 }
 
 #[cfg(test)]mod scope_tests{use super::*;
-#[test]fn no_implicit_write_tools(){let s=ProjectScope{journal:"unused".into(),allow_edits:false,pending:None};assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),9);assert_eq!(project_tools(None)["tools"].as_array().unwrap().len(),4);let mut s=s;assert!(s.commit(json!({"preview_token":"x"})).is_err());s.allow_edits=true;assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),10);assert!(s.commit(json!({"preview_token":"x"})).is_err());}
+#[test]fn no_implicit_write_tools(){let s=ProjectScope{journal:"unused".into(),allow_edits:false,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0};assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),10);assert_eq!(project_tools(None)["tools"].as_array().unwrap().len(),4);let mut s=s;assert!(s.commit(json!({"preview_token":"x"})).is_err());s.allow_edits=true;assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),11);assert!(s.commit(json!({"preview_token":"x"})).is_err());}
 #[test]fn lock_changes_allowed_unified_contract(){let r:crate::commands::Request=serde_json::from_value(json!({"expected_revision":0,"request_id":"r","change":{"action":"edit","ops":[{"op":"set_locked","id":"x","locked":false}]}})).unwrap();assert!(check_edit(&r).is_ok());}
 #[test]fn catalogo_compartido_y_schema_departamentos(){
  let cat=contract_catalog();assert_eq!(cat["digest"],json!(douno_core::mcp_contract::digest()));
  let codigos:Vec<&str>=cat["ops"].as_array().unwrap().iter().map(|o|o[0].as_str().unwrap()).collect();
  for c in ["au.mix","mo.motion","vx.matte","d3.scene","co.program","perception.get","ed.media"]{assert!(codigos.contains(&c),"falta {c}");}
- let scope=ProjectScope{journal:"unused".into(),allow_edits:true,pending:None};
+ let scope=ProjectScope{journal:"unused".into(),allow_edits:true,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0};
  let tools=project_tools(Some(&scope));let texto=tools.to_string();
  for esperado in ["project_catalog","project_perception","set_mix","set_subtitle_cues","set_motion","set_scene_program","set_nodal_color","hdr_advanced","source_sha256","undo","432000"]{assert!(texto.contains(esperado),"schema sin {esperado}");}
  assert!(!texto.contains("54000"),"rango de frame divergente");
@@ -289,4 +498,176 @@ fn serve_inner(mut scope:Option<ProjectScope>)->Result<()>{
  let r:crate::commands::Request=serde_json::from_value(json!({"expected_revision":0,"request_id":"r","change":{"action":"undo"}})).unwrap();
  assert!(check_edit(&r).is_ok());
 }
+}
+
+#[cfg(test)]
+mod ecap_paridad_tests{
+ use super::*;
+ use douno_core::ecap;
+
+ fn raiz(nombre:&str)->std::path::PathBuf{
+  static N:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+  let d=std::env::temp_dir().join(format!("ecap-paridad-{nombre}-{}-{}-{}",std::process::id(),
+   std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+   N.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
+  std::fs::create_dir_all(&d).unwrap();d
+ }
+ /// Superficie puente (journal sesión v1) tal como `ai_ecap` muta:
+ /// mutation_cmds compartido + protegidos + session.edit atómico.
+ /// Devuelve (rev, abstuvo).
+ fn puente_ecap(s:&mut douno_session::Session,ops:&[(String,Value)])->(u64,bool){
+  let mut sim=s.project().params.clone();
+  let mut cmds=vec![];
+  for (c,a) in ops{
+   match ecap::mutation_cmds(c,a,&sim){
+    Ok(nuevos)=>{
+     for cmd in &nuevos{
+      if let douno_core::Command::SetParam{domain,target,name,..}=cmd{
+       if ecap::toca_protegida(&sim,domain,target,name){
+        return (s.status().revision,true);
+       }
+      }
+      ecap::aplicar_param(&mut sim,cmd).unwrap();
+     }
+     cmds.extend(nuevos);
+    }
+    Err((true,_))=>return (s.status().revision,true),
+    Err((false,m))=>panic!("puente {c}: {m}"),
+   }
+  }
+  if sim==s.project().params{return (s.status().revision,true);}
+  s.edit(cmds).unwrap();
+  (s.status().revision,false)
+ }
+ fn proyecto_v1()->douno_core::Project{
+  use douno_core::*;
+  Project{schema:SCHEMA,seed:7,tone:"test".into(),
+   profile:OutputProfile{width:320,height:180,fps:Rational{num:30,den:1}},
+   music:"music.wav".into(),
+   music_map:MusicMap{schema:SCHEMA,hash:"m".into(),analyzer:"test".into(),
+    sample_rate:SR,duration:SR,bpm:None,confidence:0.,meter_candidate:None,
+    beats:vec![],energy:vec![],sections:vec![]},
+   assets:vec![],tracks:vec![],commands:vec![],notes:vec![],params:Default::default()}
+ }
+
+ /// Mismo plan ECAP en puente (v1) y nativo (v2): misma revisión
+ /// en cada paso, misma abstención, mismos params finales, mismo
+ /// undo. Es la paridad que antes no existía (nativo sin ECAP).
+ #[test]
+ fn paridad_puente_nativo_mismo_plan_misma_rev(){
+  let raiz=raiz("plan");
+  let mut puente=douno_session::Session::create(&raiz.join("puente"),proyecto_v1()).unwrap();
+  let journal=raiz.join("nativo");
+  crate::commands::create(&journal,"test").unwrap();
+  let mut nativo=ProjectScope::open(&journal,true).unwrap();
+  // Plan: intent+prot, 3 memorias, rev.delta protegida (abst),
+  // rev.delta allow_partial, eval.q store, plan atómico multi-op.
+  let pasos:Vec<Vec<(String,Value)>>=vec![
+   vec![("intent.set".into(),json!({"meta":"fiesta calida 60s vertical","audiencia":"familia","prot":["color|clip:101|exposure"]}))],
+   vec![("mem.set".into(),json!({"k":"creativa","n":"tono","v":"calido"}))],
+   vec![("mem.set".into(),json!({"k":"audiovisual","n":"ritmo","v":"cortes en beat"}))],
+   vec![("mem.set".into(),json!({"k":"operativa","n":"entrega","v":"web-1080"}))],
+   vec![("rev.delta".into(),json!({"vars":{"color|clip:101|exposure":0.5,"audio|proyecto|gain_db":-6}}))],
+   vec![("rev.delta".into(),json!({"allow_partial":true,"vars":{"color|clip:101|exposure":0.5,"audio|proyecto|gain_db":-6}}))],
+   vec![("eval.q".into(),json!({"I":1,"R":0.5,"N":0,"E":0.5,"T":1,"C":0.5,"store":1}))],
+   vec![("ref.set".into(),json!({"n":"paleta","v":"calida"})),
+        ("sem.set".into(),json!({"tgt":"clip:101","n":"escena","v":"brindis"})),
+        ("plan.set".into(),json!({"goal":"60s","steps":["cortar","color"]})),
+        ("research.note".into(),json!({"n":"fuente","v":"nota suministrada por la IA"}))],
+   vec![("budget.set".into(),json!({"tk_max":100000}))],
+  ];
+  let mut rev=0u64;
+  for ops in &pasos{
+   let (rev_p,abst_p)=puente_ecap(&mut puente,ops);
+   let args=if ops.len()==1{
+    json!({"c":ops[0].0,"a":ops[0].1,"base_rev":rev})
+   }else{
+    json!({"ops":ops.iter().map(|(c,a)|json!({"c":c,"a":a})).collect::<Vec<_>>(),"base_rev":rev})
+   };
+   let r=nativo.ecap(args).unwrap();
+   let abst_n=r["abst"]==json!(1);
+   assert_eq!(abst_n,abst_p,"abstencion diverge en {ops:?}: {r}");
+   assert_eq!(r["r"],json!(rev_p),"rev diverge en {ops:?}: nativo {r} puente {rev_p}");
+   rev=rev_p;
+  }
+  assert_eq!(rev,8,"8 mutaciones aplicadas, 1 abstencion");
+  // Mismos params finales, clave a clave.
+  let params_n=crate::params_ecap::params(&crate::commands::view(&journal).unwrap().document).unwrap();
+  assert_eq!(params_n,puente.project().params);
+  assert_eq!(params_n["intent|proyecto|meta"],
+   douno_core::ParamValue::Text{v:"fiesta calida 60s vertical".into()});
+  assert_eq!(params_n["eval|proyecto|q"],douno_core::ParamValue::Num{v:0.55});
+  assert!(!params_n.contains_key("color|clip:101|exposure"),"protegida intacta");
+  // Lecturas idénticas (cuerpo compartido).
+  for (c,a) in [("intent.get",json!({})),("mem.get",json!({})),
+                ("eval.q",json!({"I":1,"R":0.5,"N":0,"E":0.5,"T":1,"C":0.5})),
+                ("research.query",json!({"q":"suministrada"})),
+                ("plan.get",json!({})),("ref.get",json!({})),("sem.get",json!({}))]{
+   let esperado=ecap::read(c,&a,&puente.project().params).unwrap().unwrap();
+   let r=nativo.ecap(json!({"c":c,"a":a})).unwrap();
+   assert_eq!(r["ok"],json!(1),"{c}: {r}");
+   for (k,v) in esperado.as_object().unwrap(){
+    assert_eq!(&r[k],v,"{c}.{k} diverge: {r}");
+   }
+   assert_eq!(r["contrato"],json!(douno_core::mcp_contract::digest()));
+  }
+  // exec.log y budget.get nativos leen el journal/params reales.
+  let r=nativo.ecap(json!({"c":"exec.log","a":{"since":0}})).unwrap();
+  assert_eq!(r["total"],json!(8),"{r}");
+  let r=nativo.ecap(json!({"c":"budget.get","a":{}})).unwrap();
+  assert_eq!(r["tk_max"],json!(100000),"{r}");
+  let r=nativo.ecap(json!({"c":"cap.require","a":{"c":"mem.set"}})).unwrap();
+  assert_eq!(r["cap"]["nativo"],json!("project_ecap"),"{r}");
+  // Undo en ambas: rev+1 y params anteriores exactos.
+  puente.undo().unwrap();
+  let prev=nativo.preview(json!({"expected_revision":rev,"request_id":"undo-ecap",
+   "change":{"action":"undo"}})).unwrap();
+  let token=prev["preview_token"].as_str().unwrap().to_string();
+  let r=nativo.commit(json!({"preview_token":token})).unwrap();
+  assert_eq!(r["receipt"]["revision"],json!(puente.status().revision));
+  let params_n=crate::params_ecap::params(&crate::commands::view(&journal).unwrap().document).unwrap();
+  assert_eq!(params_n,puente.project().params,"undo diverge");
+  assert!(!params_n.contains_key("budget|proyecto|tk_max"));
+  drop(nativo);drop(puente);
+  std::fs::remove_dir_all(&raiz).unwrap();
+ }
+
+ #[test]
+ fn ecap_nativo_permisos_base_rev_y_dry_run(){
+  let raiz=raiz("permisos");
+  let journal=raiz.join("nativo");
+  crate::commands::create(&journal,"test").unwrap();
+  // Sin ediciones habilitadas: lectura sí, mutación no, dry_run sí.
+  let mut scope=ProjectScope::open(&journal,false).unwrap();
+  let r=scope.ecap(json!({"c":"intent.get","a":{}})).unwrap();
+  assert_eq!(r["meta"],Value::Null);
+  assert!(scope.ecap(json!({"c":"intent.set","base_rev":0,"a":{"meta":"x"}})).is_err());
+  let r=scope.ecap(json!({"c":"intent.set","base_rev":0,"dry_run":true,"a":{"meta":"x"}})).unwrap();
+  assert_eq!(r["dry"],json!(1),"{r}");
+  assert_eq!(crate::commands::status(&journal).unwrap().revision,0);
+  // Con ediciones: base_rev ausente/obsoleta abstiene sin rev.
+  let mut scope=ProjectScope::open(&journal,true).unwrap();
+  let r=scope.ecap(json!({"c":"intent.set","a":{"meta":"x"}})).unwrap();
+  assert_eq!(r["ok"],json!(0),"{r}");
+  let r=scope.ecap(json!({"c":"intent.set","base_rev":9,"a":{"meta":"x"}})).unwrap();
+  assert_eq!(r["e"],json!("base_rev_obsoleta"),"{r}");
+  let r=scope.ecap(json!({"c":"intent.set","base_rev":0,"a":{"meta":"fiesta","prot":["exposure"]}})).unwrap();
+  assert_eq!(r["r"],json!(1),"{r}");
+  assert_eq!(r["used"]["pm"],json!(["intent|proyecto|meta","intent|proyecto|protegidos"]));
+  // Repetir idéntico: abstención sin ruido, no revisión nueva.
+  let r=scope.ecap(json!({"c":"intent.set","base_rev":1,"a":{"meta":"fiesta","prot":["exposure"]}})).unwrap();
+  assert_eq!(r["abst"],json!(1),"{r}");
+  assert_eq!(crate::commands::status(&journal).unwrap().revision,1);
+  // Protegida por nombre: set_param directo vía preview también abstiene.
+  let r=scope.preview(json!({"expected_revision":1,"request_id":"prot",
+   "change":{"action":"edit","ops":[{"op":"set_param","domain":"color","target":"proyecto","name":"exposure","value":1}]}}));
+  assert!(r.is_err()&&r.unwrap_err().to_string().contains("protegida"));
+  // Desconocido y lectura en plan: error nombrado.
+  let r=scope.ecap(json!({"c":"no.existe","a":{}})).unwrap();
+  assert_eq!(r["ok"],json!(0),"{r}");
+  let r=scope.ecap(json!({"ops":[{"c":"intent.get","a":{}}],"base_rev":1})).unwrap();
+  assert_eq!(r["ok"],json!(0),"{r}");
+  drop(scope);
+  std::fs::remove_dir_all(&raiz).unwrap();
+ }
 }

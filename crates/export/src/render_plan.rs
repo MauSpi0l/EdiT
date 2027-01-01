@@ -97,10 +97,14 @@ impl IdentidadMezcla {
                 );
             }
         }
-        // Retime/limpieza: representación Debug determinista de
-        // los parámetros journalados (misma versión, mismo texto).
+        // Retime/limpieza/mezcla (gain/pan/mute/solo, buses
+        // genéricos y rutas): representación Debug determinista
+        // de los parámetros journalados (misma versión, mismo
+        // texto). Sin la mezcla, cambiar un bus no cambiaría el
+        // plan y preview/export podrían divergir en silencio.
         partes.push(format!("{:?}", opciones.retimes).into_bytes());
         partes.push(format!("{:?}", opciones.limpieza).into_bytes());
+        partes.push(format!("{:?}", opciones.mezcla).into_bytes());
         match &opciones.loudness {
             Some(o) => partes.push(
                 [

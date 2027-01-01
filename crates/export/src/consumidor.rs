@@ -8,13 +8,15 @@
 //! param de dominio de render a las opciones tipadas que el motor
 //! nativo ya sabe ejecutar (`OpcionesNativas`: grade/LUT, balances
 //! por tramo, loudness, mezcla gain/pan/mute/solo, opacidad,
-//! grano, transiciones, retimes τ, cues) y devuelve un recibo
+//! grano, transiciones, retimes τ, cues, balance temperatura/tint
+//! Bradford como matriz 3×3 en lineal, y geometría/fps de salida
+//! como reescalado + retime declarados) y devuelve un recibo
 //! honesto: qué se aplicó y qué abstiene nombrado porque hoy no
-//! tiene consumidor (temperatura, capas motion sin payload,
-//! objetos 3D sin geometría, buses sin ruta…). Nada se ignora en
-//! silencio: todo param de render aparece en `aplicados` o en
-//! `abstenciones`; los dominios que no son de render
-//! (intent/memoria/budget/…) se cuentan en `otros_params`.
+//! tiene consumidor. Buses genéricos con ruta real, limpieza
+//! bool/texto a `LimpiezaNativa`, y Motion/VFX/3D desde params
+//! con payload resoluble (JSON o campos tipados) a capas,
+//! efectos y escenas reales. Nada se ignora en silencio: todo
+//! param de render aparece en `aplicados` o en `abstenciones`.
 //!
 //! La misma traducción alimenta preview (`aplicar_preview_rgb8`),
 //! render nativo (`render_con_params`) y entrega con preset +
@@ -26,14 +28,23 @@ use crate::entrega_preset::{
 };
 use crate::loudness::ObjetivoLoudness;
 use crate::native::{
-    AjusteMezcla, BalanceTramo, CueNativo, GranoConsumo, MezclaConsumo, OpacidadConsumo,
-    OpcionesNativas, RetimeNativo, TransicionNativa,
+    AjusteMezcla, BalanceTramo, CueNativo, EfectoNativo, FxClipConsumo, GranoConsumo,
+    LimpiezaNativa, MatrizTramo,
+    MezclaConsumo, OpacidadConsumo, OpcionesNativas, RetimeNativo, TransicionNativa,
 };
 use crate::{BitrateFijo, InformeEntregaNativa, InformeNativo, PresetNativo};
 use douno_color::PreviewGrade;
-use douno_core::{ParamValue, Project, Result};
+use douno_core::{ParamValue, Project, Rational, Result, TrackKind};
+use douno_linear_render::clip_fx::{self, Kind as FxKind};
 use douno_linear_render::dissolve;
+use douno_linear_render::keying::{KeyMode, Keyer};
+use douno_linear_render::mask_fx::FeatherMask;
 use douno_linear_render::retime::{Ramp, RateKey};
+use douno_linear_render::scene3d::{
+    Camara, Escena, Geometria, Luz, LuzTipo, Material, Objeto, Transform,
+};
+use douno_linear_render::vfx::{Roto, RotoKey};
+use douno_motion_graphics as motion;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -67,15 +78,43 @@ impl ReciboConsumo {
     }
 }
 
+/// Geometría/fps de salida pedidos por params de export. No es
+/// una opción del cuadro: ajusta el perfil de salida del clon de
+/// render (`aplicar_salida_export`) con reescalado y retime por
+/// fronteras declarados, conservando duración y audio.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct SalidaExport {
+    pub geometria: Option<(u32, u32)>,
+    pub fps: Option<Rational>,
+}
+
+impl SalidaExport {
+    pub fn vacia(&self) -> bool {
+        self.geometria.is_none() && self.fps.is_none()
+    }
+    pub fn descripcion(&self) -> String {
+        let geo = self
+            .geometria
+            .map(|(w, h)| format!("{w}x{h}"))
+            .unwrap_or_else(|| "perfil".into());
+        let fps = self
+            .fps
+            .map(|f| format!("{}/{}", f.num, f.den))
+            .unwrap_or_else(|| "perfil".into());
+        format!("geometría {geo}, fps {fps}")
+    }
+}
+
 /// Resultado de consumir los params: opciones listas para el
-/// motor nativo + preset/draft/bitrate de entrega si los params
-/// de export los fijaron + el recibo.
+/// motor nativo + preset/draft/bitrate/salida de entrega si los
+/// params de export los fijaron + el recibo.
 #[derive(Debug, Clone)]
 pub struct ConsumoParams {
     pub opciones: OpcionesNativas,
     pub preset: Option<PresetNativo>,
     pub draft: Option<bool>,
     pub bitrate: Option<BitrateFijo>,
+    pub salida: SalidaExport,
     pub recibo: ReciboConsumo,
 }
 
@@ -151,6 +190,7 @@ fn tipo_transicion(nombre: &str) -> Option<dissolve::Kind> {
         "flujo" | "flow" => Flow,
         "luma" | "luma_wipe" => LumaWipe,
         "geodesica" | "geodésica" | "geodesic" => Geodesic,
+        "morphing" | "morph" => Morphing,
         _ => return None,
     })
 }
@@ -174,6 +214,29 @@ fn preset_de_nombre(nombre: &str) -> Option<PresetNativo> {
         "hevc" => PresetNativo::Mp4Hevc,
         _ => return None,
     })
+}
+
+/// Temperatura/tint en curso de composición: llegan como params
+/// separados (matiz ordena antes que temperatura en el BTreeMap)
+/// y la matriz Bradford se calcula una vez con ambos.
+#[derive(Default, Clone)]
+struct TempParcial {
+    kelvin: Option<(String, f64)>,
+    /// (clave, valor slider -100..100); Duv = valor * 0.0002.
+    tint: Option<(String, f64)>,
+    inicio: u64,
+    fin: u64,
+}
+
+/// Salida export en curso: resolucion fija el par; ancho/alto
+/// explícitos mandan sobre el componente que nombran, en
+/// cualquier orden de llegada.
+#[derive(Default)]
+struct SalidaParcial {
+    resolucion: Option<(u32, u32)>,
+    ancho: Option<u32>,
+    alto: Option<u32>,
+    fps: Option<Rational>,
 }
 
 #[derive(Default)]
@@ -203,8 +266,15 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
     let mut transiciones: BTreeMap<u64, (Option<String>, Option<u64>, Vec<String>)> =
         BTreeMap::new();
     // bypass de grano por clip (true = grano apagado)
+    let mut limpieza = LimpiezaParams::default();
     let mut grano_bypass: BTreeMap<u64, bool> = BTreeMap::new();
     let mut grano_claves: BTreeMap<u64, String> = BTreeMap::new();
+    let mut temp_global = TempParcial::default();
+    let mut temp_clip: BTreeMap<u64, TempParcial> = BTreeMap::new();
+    let mut salida_parcial = SalidaParcial::default();
+    // Capas motion / nodos VFX / pila fx / objetos 3D parciales:
+    // se acumulan base + campos tipados y se resuelven al final.
+    let mut coleccion = ColeccionParams::default();
 
     for (clave, valor) in &p.params {
         let mut it = clave.splitn(3, '|');
@@ -223,6 +293,8 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
                 &mut grade,
                 &mut hay_grade,
                 &mut opciones,
+                &mut temp_global,
+                &mut temp_clip,
                 &mut recibo,
             ),
             "audio" | "mezcla" => consumir_audio(
@@ -231,6 +303,7 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
                 nom,
                 valor,
                 &mut opciones.mezcla,
+                &mut limpieza,
                 &mut loudness_lufs,
                 &mut techo_dbtp,
                 &mut recibo,
@@ -243,16 +316,12 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
                 nom,
                 valor,
                 &mut opciones,
-                &mut grano_bypass,
-                &mut grano_claves,
+                &mut coleccion,
                 &mut recibo,
             ),
-            "3d" => recibo.abst(
-                clave,
-                "sin consumidor desde params: el objeto 3D no trae geometría/material; \
-                 las escenas se resuelven del journal del panel 3D (escenas3d)",
-            ),
+            "3d" => consumir_3d(clave, tgt, nom, valor, &mut coleccion, &mut recibo),
             "export" => consumir_export(
+                p,
                 clave,
                 tgt,
                 nom,
@@ -261,6 +330,7 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
                 &mut draft,
                 &mut bitrate_video,
                 &mut bitrate_audio,
+                &mut salida_parcial,
                 &mut opciones,
                 &mut recibo,
             ),
@@ -303,6 +373,72 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
         }
     }
 
+    // Balance temperatura/tint Bradford: matriz 3x3 en lineal
+    // dentro del grade global (preview/cubo/compositor/export la
+    // misma) y matriz por tramo para cada clip que lo pidió.
+    if temp_global.kelvin.is_some() || temp_global.tint.is_some() {
+        match matriz_de_temp(&temp_global) {
+            Some((matriz, detalle)) => {
+                grade.matriz = matriz;
+                hay_grade = true;
+                if let Some((clave, _)) = &temp_global.kelvin {
+                    recibo.ok(clave, &detalle);
+                }
+                if let Some((clave, _)) = &temp_global.tint {
+                    recibo.ok(clave, &detalle);
+                }
+            }
+            None => {
+                for (clave, _) in [&temp_global.kelvin, &temp_global.tint]
+                    .into_iter()
+                    .flatten()
+                {
+                    recibo.abst(clave, "temperatura/tint fuera del dominio Bradford");
+                }
+            }
+        }
+    }
+    for (_, parcial) in temp_clip {
+        match matriz_de_temp(&parcial) {
+            Some((matriz, detalle)) => {
+                opciones.matrices_tramo.push(MatrizTramo {
+                    inicio: parcial.inicio,
+                    fin: parcial.fin,
+                    matriz,
+                });
+                if let Some((clave, _)) = &parcial.kelvin {
+                    recibo.ok(clave, &format!("{detalle} (tramo del clip)"));
+                }
+                if let Some((clave, _)) = &parcial.tint {
+                    recibo.ok(clave, &format!("{detalle} (tramo del clip)"));
+                }
+            }
+            None => {
+                for (clave, _) in [&parcial.kelvin, &parcial.tint].into_iter().flatten() {
+                    recibo.abst(clave, "temperatura/tint fuera del dominio Bradford");
+                }
+            }
+        }
+    }
+    opciones.matrices_tramo.sort_by_key(|m| m.inicio);
+    // Geometría final: explícitos mandan; un solo componente
+    // deriva el otro por el aspecto del perfil (ya validado al
+    // consumir cada param).
+    let salida = SalidaExport {
+        geometria: match (
+            salida_parcial.ancho,
+            salida_parcial.alto,
+            salida_parcial.resolucion,
+        ) {
+            (Some(w), Some(h), _) => Some((w, h)),
+            (Some(w), None, Some((_, h))) => Some((w, h)),
+            (None, Some(h), Some((w, _))) => Some((w, h)),
+            (Some(w), None, None) => Some((w, alto_por_aspecto(p, w))),
+            (None, Some(h), None) => Some((ancho_por_aspecto(p, h), h)),
+            (None, None, r) => r,
+        },
+        fps: salida_parcial.fps,
+    };
     if hay_grade {
         if grade.validate() {
             opciones.grade = Some(grade);
@@ -313,6 +449,7 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
             );
         }
     }
+    opciones.limpieza = limpieza.resolver(&mut recibo);
     if let Some(lufs) = loudness_lufs {
         opciones.loudness = Some(ObjetivoLoudness::nuevo(lufs, techo_dbtp));
     }
@@ -366,13 +503,6 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
             );
             continue;
         }
-        if kind.eq_ignore_ascii_case("morphing") {
-            motivo(
-                &mut recibo,
-                "morphing exige malla aprobada del journal; desde params no se disuelve en silencio",
-            );
-            continue;
-        }
         let Some(tipo) = tipo_transicion(&kind) else {
             motivo(
                 &mut recibo,
@@ -391,33 +521,16 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
                 duration: frames as u32,
                 ..Default::default()
             },
-            morph: None,
+            morph: (tipo == dissolve::Kind::Morphing)
+                .then(|| Box::new(douno_linear_render::morphing::Morph::defecto())),
         });
         for c in &claves {
             recibo.ok(c, "transición compuesta en el corte de entrada del clip");
         }
     }
-    // Bypass apaga el grano del clip (declarado en el recibo).
-    if !grano_bypass.is_empty() {
-        opciones.grano.retain(|g| {
-            !grano_bypass.iter().any(|(clip_id, byp)| {
-                *byp && clip_de(p, *clip_id).is_some_and(|(_, c)| {
-                    c.start_frame == g.inicio && c.start_frame + c.frames == g.fin
-                })
-            })
-        });
-        for (clip_id, byp) in &grano_bypass {
-            if let Some(clave) = grano_claves.get(clip_id) {
-                if *byp {
-                    recibo.ok(
-                        &format!("vfx|clip:{clip_id}|fx:grano:bypass"),
-                        "grano del clip en bypass: no se compone",
-                    );
-                    let _ = clave;
-                }
-            }
-        }
-    }
+    // Capas/nodos/fx/objetos acumulados -> opciones reales
+    // (capas_motion/efectos/fx_clip/grano/escenas3d) con recibo.
+    resolver_coleccion(p, coleccion, &mut opciones, &mut recibo);
     opciones.opacidad.keyframes.sort_by_key(|k| k.0);
     opciones.opacidad.keyframes.dedup_by_key(|k| k.0);
 
@@ -449,7 +562,144 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
         preset,
         draft,
         bitrate,
+        salida,
         recibo,
+    }
+}
+
+/// Matriz Bradford de un parcial temperatura/tint + detalle de
+/// recibo. Sin temperatura, el tint actúa sobre el locus de
+/// 6500 K (declarado); sin tint, Duv = 0 sobre el locus.
+fn matriz_de_temp(parcial: &TempParcial) -> Option<([[f32; 3]; 3], String)> {
+    let kelvin = parcial.kelvin.as_ref().map_or(6500.0, |(_, k)| *k);
+    let tint = parcial.tint.as_ref().map_or(0.0, |(_, t)| *t);
+    let duv = tint * 0.0002;
+    let matriz = douno_color::ciencia::matriz_balance_temperatura(kelvin, duv)?;
+    let xy = douno_color::ciencia::xy_planckian(kelvin, duv)?;
+    Some((
+        matriz,
+        format!(
+            "balance Bradford {kelvin:.0} K tint {tint:+.0} (Duv {duv:+.4}, blanco xy {:.4}/{:.4})              -> D65, matriz 3x3 en lineal en preview/render/export",
+            xy[0], xy[1]
+        ),
+    ))
+}
+
+/// Dimensión de salida válida: entera en [16, max], ajustada a par
+/// hacia abajo si viene impar (4:2:0), declarado por el llamador.
+fn dimension_salida(v: f64, max: u32) -> Option<u32> {
+    if !v.is_finite() || v.fract() != 0.0 || v < 16.0 || v > f64::from(max) {
+        return None;
+    }
+    Some((v as u32) & !1)
+}
+
+fn alto_por_aspecto(p: &Project, ancho: u32) -> u32 {
+    let h = (f64::from(ancho) * f64::from(p.profile.height) / f64::from(p.profile.width.max(1)))
+        .round() as u32;
+    (h & !1).clamp(16, 4320)
+}
+fn ancho_por_aspecto(p: &Project, alto: u32) -> u32 {
+    let w = (f64::from(alto) * f64::from(p.profile.width) / f64::from(p.profile.height.max(1)))
+        .round() as u32;
+    (w & !1).clamp(16, 7680)
+}
+
+/// `resolucion`: "1280x720" | "720p" (alto + aspecto del perfil) |
+/// "4k"/"8k" | [ancho, alto] | num = alto con aspecto del perfil.
+fn parse_resolucion(p: &Project, valor: &ParamValue) -> Option<(u32, u32)> {
+    let par = |w: f64, h: f64| Some((dimension_salida(w, 7680)?, dimension_salida(h, 4320)?));
+    match valor {
+        ParamValue::Nums { v } if v.len() == 2 => par(v[0], v[1]),
+        ParamValue::Num { v } => {
+            let h = dimension_salida(*v, 4320)?;
+            Some((ancho_por_aspecto(p, h), h))
+        }
+        ParamValue::Text { v } => {
+            let t = v.trim().to_ascii_lowercase();
+            match t.as_str() {
+                "4k" | "uhd" => return Some((3840, 2160)),
+                "8k" => return Some((7680, 4320)),
+                "fhd" => return Some((1920, 1080)),
+                "hd" => return Some((1280, 720)),
+                _ => {}
+            }
+            if let Some(alto) = t.strip_suffix('p') {
+                let h = dimension_salida(alto.parse().ok()?, 4320)?;
+                return Some((ancho_por_aspecto(p, h), h));
+            }
+            let (w, h) = t.split_once(['x', '×', '*'])?;
+            par(w.trim().parse().ok()?, h.trim().parse().ok()?)
+        }
+        _ => None,
+    }
+}
+
+/// Cadencias que el perfil de salida admite (las mismas de
+/// `OutputProfile::validate`): el retime las produce todas; otra
+/// cadencia abstiene nombrada con la lista, no se aproxima.
+const FPS_SALIDA: [(u32, u32); 8] = [
+    (24000, 1001),
+    (24, 1),
+    (25, 1),
+    (30000, 1001),
+    (30, 1),
+    (50, 1),
+    (60000, 1001),
+    (60, 1),
+];
+
+/// `fps`: num (23.976/29.97/59.94 mapean a su racional NTSC),
+/// "30000/1001" o [num, den].
+fn parse_fps(valor: &ParamValue) -> Option<Rational> {
+    let de_num = |v: f64| {
+        if !(1.0..=240.0).contains(&v) {
+            return None;
+        }
+        if let Some(r) = FPS_SALIDA
+            .iter()
+            .find(|(n, d)| (v - f64::from(*n) / f64::from(*d)).abs() < 0.01)
+            .map(|(n, d)| Rational { num: *n, den: *d })
+        {
+            return Some(r);
+        }
+        // Cualquier cadencia 1..240: racionaliza a milésimas
+        // (48 -> 48/1, 47.952 -> 47952/1000 reducido).
+        let r = Rational {
+            num: (v * 1000.0).round() as u32,
+            den: 1000,
+        }
+        .reduced();
+        (r.num > 0).then_some(r)
+    };
+    match valor {
+        ParamValue::Num { v } => de_num(*v),
+        ParamValue::Nums { v } if v.len() == 2 => {
+            let (n, d) = (v[0], v[1]);
+            if n.fract() != 0.0 || d.fract() != 0.0 || n <= 0.0 || d <= 0.0 {
+                return None;
+            }
+            let r = Rational {
+                num: n as u32,
+                den: d as u32,
+            }
+            .reduced();
+            ((1..=240).contains(&(r.num / r.den.max(1)))).then_some(r)
+        }
+        ParamValue::Text { v } => {
+            let t = v.trim();
+            if let Some((n, d)) = t.split_once('/') {
+                let r = Rational {
+                    num: n.trim().parse().ok()?,
+                    den: d.trim().parse().ok()?,
+                }
+                .reduced();
+                ((1..=240).contains(&(r.num / r.den.max(1)))).then_some(r)
+            } else {
+                de_num(t.parse().ok()?)
+            }
+        }
+        _ => None,
     }
 }
 
@@ -463,6 +713,8 @@ fn consumir_color(
     grade: &mut PreviewGrade,
     hay_grade: &mut bool,
     opciones: &mut OpcionesNativas,
+    temp_global: &mut TempParcial,
+    temp_clip: &mut BTreeMap<u64, TempParcial>,
     recibo: &mut ReciboConsumo,
 ) {
     if tgt == "proyecto" {
@@ -556,11 +808,17 @@ fn consumir_color(
                 ),
                 None => recibo.abst(clave, "lut debe ser ruta .cube (texto)"),
             },
-            "temperatura" | "temperature" => recibo.abst(
-                clave,
-                "sin consumidor: balance por temperatura (Bradford) no cableado a params; \
-                 usa balance/lift/gamma/gain o una LUT",
-            ),
+            "temperatura" | "temperature" => {
+                match num(valor).filter(|v| (1000.0..=20000.0).contains(v)) {
+                    Some(v) => temp_global.kelvin = Some((clave.to_string(), v)),
+                    None => recibo.abst(clave, "temperatura debe ser num en [1000,20000] K"),
+                }
+            }
+            "tint" | "matiz" | "tinte" => match num(valor).filter(|v| (-100.0..=100.0).contains(v))
+            {
+                Some(v) => temp_global.tint = Some((clave.to_string(), v)),
+                None => recibo.abst(clave, "tint debe ser num en [-100,100] (Duv = tint*0.0002)"),
+            },
             _ => recibo.abst(clave, "sin consumidor de color global con ese nombre"),
         }
     } else if let Some(id) = id_destino(tgt, "clip:") {
@@ -593,15 +851,183 @@ fn consumir_color(
                 }
                 None => recibo.abst(clave, "balance debe ser [r,g,b]"),
             },
+            "temperatura" | "temperature" => {
+                match num(valor).filter(|v| (1000.0..=20000.0).contains(v)) {
+                    Some(v) => {
+                        let e = temp_clip.entry(id).or_default();
+                        e.inicio = inicio;
+                        e.fin = fin;
+                        e.kelvin = Some((clave.to_string(), v));
+                    }
+                    None => recibo.abst(clave, "temperatura debe ser num en [1000,20000] K"),
+                }
+            }
+            "tint" | "matiz" | "tinte" => match num(valor).filter(|v| (-100.0..=100.0).contains(v))
+            {
+                Some(v) => {
+                    let e = temp_clip.entry(id).or_default();
+                    e.inicio = inicio;
+                    e.fin = fin;
+                    e.tint = Some((clave.to_string(), v));
+                }
+                None => recibo.abst(clave, "tint debe ser num en [-100,100] (Duv = tint*0.0002)"),
+            },
             _ => recibo.abst(
                 clave,
                 "sin consumidor por clip: el grade completo es global y por tramo \
-                 solo hay balance diagonal (exposicion/balance)",
+                 hay balance diagonal (exposicion/balance) y matriz Bradford \
+                 (temperatura/tint)",
             ),
         }
     } else {
         recibo.abst(clave, "destino de color sin consumidor (proyecto|clip:N)");
     }
+}
+
+/// Limpieza pedida desde params, resuelta al final: el preset
+/// bool/texto es la base y las etapas sueltas
+/// (declick/dehum/deesser/dsp/reduccion/perfil) la ajustan sin
+/// importar el orden alfabético de las claves.
+#[derive(Default)]
+struct LimpiezaParams {
+    /// `None` = sin param; `Some(None)` = limpieza=false;
+    /// `Some(Some(_))` = preset bool/texto.
+    base: Option<Option<LimpiezaNativa>>,
+    declick: Option<bool>,
+    dehum: Option<Option<douno_audio_analysis::cleanup::Dehum>>,
+    deesser: Option<bool>,
+    dsp: Option<bool>,
+    /// (dB, clave): el recibo se difiere a la resolución, porque
+    /// sin perfil de ruido la etapa abstiene nombrada.
+    reduccion: Option<(f64, String)>,
+    perfil: Option<Vec<[f32; 2]>>,
+}
+
+impl LimpiezaParams {
+    fn resolver(self, recibo: &mut ReciboConsumo) -> Option<LimpiezaNativa> {
+        if self.base.is_none()
+            && self.declick.is_none()
+            && self.dehum.is_none()
+            && self.deesser.is_none()
+            && self.dsp.is_none()
+            && self.reduccion.is_none()
+            && self.perfil.is_none()
+        {
+            return None;
+        }
+        let mut l = self.base.flatten().unwrap_or_default();
+        if let Some(b) = self.declick {
+            l.declick = b.then(douno_audio_analysis::cleanup::Declick::default);
+        }
+        if let Some(d) = self.dehum {
+            l.dehum = d;
+        }
+        if let Some(b) = self.deesser {
+            l.deesser = b.then(douno_audio_analysis::cleanup::Deesser::default);
+        }
+        if let Some(b) = self.dsp {
+            l.dsp = if b {
+                let mut dsp = douno_audio_analysis::audio_dsp::Settings::dialogue_preset();
+                dsp.dialogue.quiet_db = 10.0;
+                dsp
+            } else {
+                Default::default()
+            };
+        }
+        if let Some(perfil) = self.perfil {
+            l.perfil_ruido = Some(perfil);
+        }
+        if let Some((db, clave)) = self.reduccion {
+            if l.perfil_ruido.is_some() {
+                l.reduccion_ruido_db = Some(db);
+                recibo.ok(
+                    &clave,
+                    "reducción espectral con el perfil de solo ruido declarado",
+                );
+            } else {
+                recibo.abst(
+                    &clave,
+                    "la reducción espectral exige perfil_ruido (ruta WAV de solo ruido \
+                     0,25–10 s a 48 kHz); no se inventa el perfil",
+                );
+            }
+        }
+        // Sin ninguna etapa activa (limpieza=false o todo apagado
+        // por etapas) no hay cadena que aplicar.
+        if l.declick.is_none()
+            && l.dehum.is_none()
+            && l.deesser.is_none()
+            && l.reduccion_ruido_db.is_none()
+            && !l.dsp.active()
+        {
+            return None;
+        }
+        Some(l)
+    }
+}
+
+/// Preset de limpieza por nombre o lista de etapas separada por
+/// comas (`declick,dehum,deesser,dsp,espectral`). `espectral`
+/// fija la reducción a 12 dB y sigue exigiendo `perfil_ruido`.
+fn limpieza_de_texto(
+    nombre: &str,
+    clave: &str,
+    limpieza: &mut LimpiezaParams,
+) -> Option<Option<LimpiezaNativa>> {
+    let n = nombre.trim().to_lowercase();
+    Some(match n.as_str() {
+        "dialogo" | "diálogo" | "dialogue" | "voz" | "completa" | "full" | "fuerte" | "defecto"
+        | "default" | "si" | "sí" | "on" => Some(LimpiezaNativa::perfil_defecto()),
+        "suave" | "ligera" | "light" => Some(LimpiezaNativa::perfil_suave()),
+        "no" | "off" | "ninguna" | "apagada" => None,
+        _ if n.contains(',')
+            || matches!(
+                n.as_str(),
+                "declick" | "dehum" | "deesser" | "dsp" | "espectral"
+            ) =>
+        {
+            let mut l = LimpiezaNativa::default();
+            for etapa in n.split(',').map(str::trim) {
+                match etapa {
+                    "declick" => {
+                        l.declick = Some(douno_audio_analysis::cleanup::Declick::default())
+                    }
+                    "dehum" => {
+                        l.dehum = Some(douno_audio_analysis::cleanup::Dehum {
+                            auto: true,
+                            ..Default::default()
+                        })
+                    }
+                    "deesser" => {
+                        l.deesser = Some(douno_audio_analysis::cleanup::Deesser::default())
+                    }
+                    "dsp" => {
+                        let mut dsp = douno_audio_analysis::audio_dsp::Settings::dialogue_preset();
+                        dsp.dialogue.quiet_db = 10.0;
+                        l.dsp = dsp;
+                    }
+                    "espectral" => {
+                        limpieza.reduccion = Some((12.0, clave.to_string()));
+                    }
+                    _ => return None,
+                }
+            }
+            Some(l)
+        }
+        _ => return None,
+    })
+}
+
+/// Nombre de bus normalizado (minúsculas, sin espacios de borde):
+/// `bus:Reverb` y `bus=reverb` son el mismo bus.
+fn nombre_bus(nombre: &str) -> String {
+    nombre.trim().to_lowercase()
+}
+fn es_bus_canonico(nombre: &str) -> bool {
+    matches!(
+        nombre,
+        "voz" | "voice" | "dialogo" | "musica" | "música" | "music" | "master"
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -611,6 +1037,7 @@ fn consumir_audio(
     nom: &str,
     valor: &ParamValue,
     mezcla: &mut MezclaConsumo,
+    limpieza: &mut LimpiezaParams,
     loudness_lufs: &mut Option<f64>,
     techo_dbtp: &mut f64,
     recibo: &mut ReciboConsumo,
@@ -635,71 +1062,407 @@ fn consumir_audio(
                 None => recibo.abst(clave, "techo_dbtp debe ser num en [-24,0]"),
             };
         }
-        "limpieza" | "cleanup" => {
-            return recibo.abst(
+        _ => {}
+    }
+    // Limpieza de la mezcla final: bool/texto y etapas sueltas.
+    // Por fuente no existe cadena en el motor (las voces se suman
+    // con gain/pan): eso abstiene nombrado, no se aplica a todo.
+    if matches!(
+        nom,
+        "limpieza"
+            | "cleanup"
+            | "declick"
+            | "dehum"
+            | "deesser"
+            | "dsp"
+            | "reduccion_ruido_db"
+            | "reduccion_db"
+            | "noise_reduction_db"
+            | "perfil_ruido"
+            | "noise_profile"
+    ) {
+        if tgt != "proyecto" && tgt != "bus:master" {
+            recibo.abst(
                 clave,
-                "sin consumidor desde params: la limpieza exige etapas/perfil de ruido \
-                 del journal (LimpiezaNativa), no un bool",
+                "la limpieza es de la mezcla final (audio|proyecto|limpieza); \
+                 por clip/pista/bus no hay cadena en el motor",
+            );
+            return;
+        }
+        match nom {
+            "limpieza" | "cleanup" => match valor {
+                ParamValue::Bool { v: true } => {
+                    limpieza.base = Some(Some(LimpiezaNativa::perfil_defecto()));
+                    recibo.ok(
+                        clave,
+                        "limpieza de mezcla final, perfil por defecto medido: declick \
+                         (umbrales del material) + dehum auto 50/60 Hz + deesser + DSP \
+                         diálogo; sin reducción espectral (exige perfil_ruido) ni \
+                         loudness (param lufs)",
+                    );
+                }
+                ParamValue::Bool { v: false } => {
+                    limpieza.base = Some(None);
+                    recibo.ok(clave, "limpieza desactivada (las etapas sueltas mandan)");
+                }
+                ParamValue::Text { v } => match limpieza_de_texto(v, clave, limpieza) {
+                    Some(base) => {
+                        let detalle = if base.is_some() {
+                            "limpieza de mezcla final según preset/etapas declaradas \
+                             (dehum auto medido; espectral exige perfil_ruido)"
+                        } else {
+                            "limpieza desactivada (las etapas sueltas mandan)"
+                        };
+                        limpieza.base = Some(base);
+                        recibo.ok(clave, detalle);
+                    }
+                    None => recibo.abst(
+                        clave,
+                        "limpieza texto desconocido (dialogo|suave|completa|off o \
+                         etapas declick,dehum,deesser,dsp,espectral)",
+                    ),
+                },
+                _ => recibo.abst(clave, "limpieza debe ser bool o texto (preset/etapas)"),
+            },
+            "declick" | "deesser" | "dsp" => match booleano(valor) {
+                Some(b) => {
+                    match nom {
+                        "declick" => limpieza.declick = Some(b),
+                        "deesser" => limpieza.deesser = Some(b),
+                        _ => limpieza.dsp = Some(b),
+                    }
+                    recibo.ok(clave, "etapa de limpieza de la mezcla final");
+                }
+                None => recibo.abst(clave, "la etapa de limpieza debe ser bool"),
+            },
+            "dehum" => {
+                let resuelto = match valor {
+                    ParamValue::Bool { v: true } => {
+                        Some(Some(douno_audio_analysis::cleanup::Dehum {
+                            auto: true,
+                            ..Default::default()
+                        }))
+                    }
+                    ParamValue::Bool { v: false } => Some(None),
+                    ParamValue::Text { v } if v.trim().eq_ignore_ascii_case("auto") => {
+                        Some(Some(douno_audio_analysis::cleanup::Dehum {
+                            auto: true,
+                            ..Default::default()
+                        }))
+                    }
+                    ParamValue::Text { v } => v
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|hz| *hz == 50.0 || *hz == 60.0)
+                        .map(|hz| {
+                            Some(douno_audio_analysis::cleanup::Dehum {
+                                mains_hz: hz,
+                                auto: false,
+                                ..Default::default()
+                            })
+                        }),
+                    ParamValue::Num { v } if *v == 50.0 || *v == 60.0 => {
+                        Some(Some(douno_audio_analysis::cleanup::Dehum {
+                            mains_hz: *v,
+                            auto: false,
+                            ..Default::default()
+                        }))
+                    }
+                    _ => None,
+                };
+                match resuelto {
+                    Some(d) => {
+                        limpieza.dehum = Some(d);
+                        recibo.ok(clave, "de-hum de la mezcla final (auto mide 50/60 Hz)");
+                    }
+                    None => recibo.abst(clave, "dehum debe ser bool, \"auto\", 50 o 60"),
+                }
+            }
+            "reduccion_ruido_db" | "reduccion_db" | "noise_reduction_db" => {
+                match num(valor).filter(|v| (0.0..=24.0).contains(v)) {
+                    Some(db) => {
+                        // Recibo diferido: sin perfil_ruido abstiene.
+                        limpieza.reduccion = Some((db, clave.to_string()));
+                    }
+                    None => recibo.abst(clave, "reduccion_ruido_db debe ser num en [0,24]"),
+                }
+            }
+            _ => match texto(valor) {
+                // perfil_ruido: WAV de solo ruido 48 kHz, 0,25–10 s.
+                Some(ruta) => match douno_media_io::native::read_wav48(Path::new(ruta)) {
+                    Ok(pcm) if (12_000..=480_000).contains(&pcm.frames()) => {
+                        let canales = pcm.channels.max(1) as usize;
+                        limpieza.perfil = Some(
+                            (0..pcm.frames())
+                                .map(|i| {
+                                    let l = f32::from(pcm.data[i * canales]) / 32768.0;
+                                    let r = if canales > 1 {
+                                        f32::from(pcm.data[i * canales + 1]) / 32768.0
+                                    } else {
+                                        l
+                                    };
+                                    [l, r]
+                                })
+                                .collect(),
+                        );
+                        recibo.ok(clave, "perfil de solo ruido declarado (se aplica con reduccion_ruido_db o limpieza=espectral)");
+                    }
+                    Ok(pcm) => recibo.abst(
+                        clave,
+                        &format!(
+                            "perfil_ruido de {} muestras fuera de la cota 0,25–10 s a 48 kHz",
+                            pcm.frames()
+                        ),
+                    ),
+                    Err(e) => recibo.abst(
+                        clave,
+                        &format!("perfil_ruido {ruta} ilegible como WAV 48 kHz: {e}"),
+                    ),
+                },
+                None => recibo.abst(clave, "perfil_ruido debe ser ruta WAV (texto)"),
+            },
+        }
+        return;
+    }
+    // Asignación de bus: la fuente se enruta a bus:<nombre> y el
+    // ajuste de ese bus se compone sobre ella. En proyecto, la
+    // asignación declara el bus de mezcla completa.
+    if matches!(nom, "bus" | "ruta" | "asignacion" | "asignación") {
+        let Some(nombre) = texto(valor).map(nombre_bus) else {
+            recibo.abst(
+                clave,
+                "bus debe ser el nombre del bus (texto); vacío = sin bus",
+            );
+            return;
+        };
+        if let Some(id) = id_destino(tgt, "clip:") {
+            if nombre.is_empty() {
+                mezcla.ruta_clip.remove(&id);
+                recibo.ok(clave, "clip sin bus genérico (ruta directa a la mezcla)");
+            } else {
+                mezcla.ruta_clip.insert(id, nombre.clone());
+                recibo.ok(
+                    clave,
+                    &format!(
+                        "clip enrutado a bus:{nombre}: su gain/pan/mute/solo se compone \
+                         sobre el clip{}",
+                        if matches!(nombre.as_str(), "voz" | "voice" | "dialogo" | "master") {
+                            " (ruta que ya lleva la cadena, sin doble conteo)"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+            }
+        } else if let Some(id) = id_destino(tgt, "track:") {
+            if nombre.is_empty() {
+                mezcla.ruta_track.remove(&id);
+                recibo.ok(clave, "pista sin bus genérico (ruta directa a la mezcla)");
+            } else {
+                mezcla.ruta_track.insert(id, nombre.clone());
+                recibo.ok(
+                    clave,
+                    &format!(
+                        "pista enrutada a bus:{nombre}: su gain/pan/mute/solo se compone \
+                         sobre sus clips (la ruta del clip manda){}",
+                        if matches!(nombre.as_str(), "voz" | "voice" | "dialogo" | "master") {
+                            " (ruta que ya lleva la cadena, sin doble conteo)"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+            }
+        } else if tgt == "musica" || tgt == "música" || tgt == "music" {
+            if nombre.is_empty() {
+                mezcla.ruta_musica = None;
+                recibo.ok(clave, "música sin bus genérico (ruta directa a la mezcla)");
+            } else {
+                mezcla.ruta_musica = Some(nombre.clone());
+                recibo.ok(
+                    clave,
+                    &format!(
+                        "música enrutada a bus:{nombre}: su gain/pan/mute/solo se compone \
+                         sobre la música{}",
+                        if matches!(nombre.as_str(), "musica" | "música" | "music" | "master") {
+                            " (ruta que ya lleva la cadena, sin doble conteo)"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+            }
+        } else if tgt == "proyecto" {
+            if nombre.is_empty() || es_bus_canonico(&nombre) {
+                recibo.ok(
+                    clave,
+                    "la mezcla completa ya pasa por master; un bus canónico no añade etapa",
+                );
+            } else {
+                mezcla.buses_mezcla_completa.insert(nombre.clone());
+                recibo.ok(
+                    clave,
+                    &format!(
+                        "bus:{nombre} declarado de mezcla completa: su gain/pan/mute se \
+                         compone sobre voces+música antes del master"
+                    ),
+                );
+            }
+        } else if tgt.starts_with("bus:") {
+            recibo.abst(
+                clave,
+                "bus a bus no existe en la mezcla nativa: enruta fuentes \
+                 (clip/track/musica bus=<nombre>) o declara mezcla completa \
+                 (proyecto bus=<nombre> o bus:<nombre> alcance=mezcla)",
+            );
+        } else {
+            recibo.abst(
+                clave,
+                "asignación de bus sin consumidor para ese destino \
+                 (clip:N|track:N|musica|proyecto)",
             );
         }
-        _ => {}
+        return;
+    }
+    // Alcance de un bus genérico: fuentes enrutadas (defecto) o
+    // mezcla completa declarada.
+    if matches!(nom, "alcance" | "mezcla_completa") {
+        let Some(nombre) = tgt.strip_prefix("bus:").map(nombre_bus) else {
+            recibo.abst(clave, "alcance solo tiene consumidor en bus:<nombre>");
+            return;
+        };
+        if nombre.is_empty() || es_bus_canonico(&nombre) {
+            recibo.abst(
+                clave,
+                "alcance solo para bus genérico: voz/musica/master ya tienen ruta fija",
+            );
+            return;
+        }
+        let completa = match nom {
+            "mezcla_completa" => booleano(valor),
+            _ => match texto(valor).map(|v| v.trim().to_lowercase()).as_deref() {
+                Some("mezcla" | "completa" | "mezcla_completa" | "master" | "todo") => Some(true),
+                Some("fuentes" | "asignadas" | "enrutadas") => Some(false),
+                _ => None,
+            },
+        };
+        match completa {
+            Some(true) => {
+                mezcla.buses_mezcla_completa.insert(nombre.clone());
+                recibo.ok(
+                    clave,
+                    &format!(
+                        "bus:{nombre} de mezcla completa: gain/pan/mute sobre \
+                         voces+música antes del master (su solo no silencia nada)"
+                    ),
+                );
+            }
+            Some(false) => {
+                mezcla.buses_mezcla_completa.remove(&nombre);
+                recibo.ok(
+                    clave,
+                    &format!("bus:{nombre} solo sobre fuentes enrutadas (bus={nombre})"),
+                );
+            }
+            None => recibo.abst(
+                clave,
+                "alcance debe ser \"mezcla\" o \"fuentes\" (mezcla_completa bool)",
+            ),
+        }
+        return;
     }
     let ajuste: &mut AjusteMezcla = if tgt == "proyecto" || tgt == "bus:master" {
         &mut mezcla.master
-    } else if tgt == "bus:voz" || tgt == "bus:voice" || tgt == "bus:dialogo" {
+    } else if matches!(
+        tgt,
+        "bus:voz" | "bus:voice" | "bus:dialogo" | "voz" | "voces"
+    ) {
         &mut mezcla.voces
-    } else if tgt == "bus:musica" || tgt == "bus:música" || tgt == "bus:music" {
+    } else if matches!(
+        tgt,
+        "bus:musica" | "bus:música" | "bus:music" | "musica" | "música" | "music"
+    ) {
         &mut mezcla.musica
     } else if let Some(id) = id_destino(tgt, "clip:") {
         mezcla.por_clip.entry(id).or_default()
     } else if let Some(id) = id_destino(tgt, "track:") {
         mezcla.por_track.entry(id).or_default()
-    } else if tgt.starts_with("bus:") {
-        recibo.abst(
-            clave,
-            "bus sin ruta en la mezcla nativa (rutas reales: bus:voz, bus:musica, bus:master)",
-        );
-        return;
+    } else if let Some(nombre) = tgt.strip_prefix("bus:").map(nombre_bus) {
+        if nombre.is_empty() {
+            recibo.abst(clave, "bus: sin nombre; usa bus:<nombre>");
+            return;
+        }
+        mezcla.buses.entry(nombre).or_default()
     } else {
         recibo.abst(
             clave,
-            "destino de audio sin consumidor (proyecto|clip:N|track:N|bus:voz|bus:musica)",
+            "destino de audio sin consumidor (proyecto|clip:N|track:N|musica|\
+             bus:voz|bus:musica|bus:<nombre>)",
         );
         return;
+    };
+    let es_bus_generico = tgt.starts_with("bus:")
+        && !matches!(
+            tgt,
+            "bus:master"
+                | "bus:voz"
+                | "bus:voice"
+                | "bus:dialogo"
+                | "bus:musica"
+                | "bus:música"
+                | "bus:music"
+        );
+    let detalle_bus = if es_bus_generico {
+        " del bus (sobre fuentes enrutadas con bus=<nombre> o mezcla completa \
+         declarada; sin ruta ni alcance no toca muestras)"
+    } else {
+        " de mezcla (antes de limpieza/loudness)"
     };
     match nom {
         "gain_db" | "ganancia_db" | "volumen_db" => match num(valor) {
             Some(v) => {
                 ajuste.gain_db = v;
-                recibo.ok(clave, "ganancia de mezcla (antes de limpieza/loudness)");
+                recibo.ok(clave, &format!("ganancia{detalle_bus}"));
             }
             None => recibo.abst(clave, "gain_db debe ser num"),
         },
         "pan" | "paneo" => match num(valor) {
             Some(v) => {
                 ajuste.pan = v.clamp(-1.0, 1.0);
-                recibo.ok(clave, "paneo balance de mezcla");
+                recibo.ok(clave, &format!("paneo balance{detalle_bus}"));
             }
             None => recibo.abst(clave, "pan debe ser num en [-1,1]"),
         },
         "mute" => match booleano(valor) {
             Some(b) => {
                 ajuste.mute = b;
-                recibo.ok(clave, "mute de mezcla (gana a solo)");
+                recibo.ok(clave, &format!("mute{detalle_bus} (gana a solo)"));
             }
             None => recibo.abst(clave, "mute debe ser bool"),
         },
         "solo" => match booleano(valor) {
-            Some(b) if tgt != "proyecto" && tgt != "bus:master" => {
+            Some(b) => {
                 ajuste.solo = b;
-                recibo.ok(clave, "solo de mezcla (las demás fuentes callan)");
+                if tgt == "proyecto" || tgt == "bus:master" {
+                    recibo.ok(
+                        clave,
+                        "solo en master: contiene toda la mezcla, no silencia nada \
+                         (usa mute para silenciar)",
+                    );
+                } else {
+                    recibo.ok(
+                        clave,
+                        &format!("solo{detalle_bus} (las demás fuentes callan)"),
+                    );
+                }
             }
-            Some(_) => recibo.abst(clave, "solo en master no tiene sentido; usa mute"),
             None => recibo.abst(clave, "solo debe ser bool"),
         },
         _ => recibo.abst(
             clave,
-            "sin consumidor de mezcla con ese nombre (gain_db/pan/mute/solo/lufs)",
+            "sin consumidor de mezcla con ese nombre \
+             (gain_db/pan/mute/solo/bus/alcance/limpieza/lufs)",
         ),
     }
 }
@@ -713,10 +1476,28 @@ fn consumir_motion_vfx(
     nom: &str,
     valor: &ParamValue,
     opciones: &mut OpcionesNativas,
-    grano_bypass: &mut BTreeMap<u64, bool>,
-    grano_claves: &mut BTreeMap<u64, String>,
+    coleccion: &mut ColeccionParams,
     recibo: &mut ReciboConsumo,
 ) {
+    // Destino-entidad: motion|layer:<id>|tipo, vfx|node:<id>|cantidad.
+    if let Some(id) = tgt.strip_prefix("layer:") {
+        let nom2 = if matches!(nom, "layer" | "valor" | "value") {
+            format!("layer:{id}")
+        } else {
+            format!("layer:{id}:{nom}")
+        };
+        coleccion.acumular_capa(clave, "proyecto", &nom2, valor);
+        return;
+    }
+    if let Some(id) = tgt.strip_prefix("node:") {
+        let nom2 = if matches!(nom, "node" | "valor" | "value") {
+            format!("node:{id}")
+        } else {
+            format!("node:{id}:{nom}")
+        };
+        coleccion.acumular_nodo(clave, "proyecto", &nom2, valor);
+        return;
+    }
     // Keyframes de opacidad: kf:opacity@frame / kf:opacidad@frame.
     if let Some(resto) = nom.strip_prefix("kf:") {
         let Some((prop, at)) = resto.rsplit_once('@') else {
@@ -726,7 +1507,7 @@ fn consumir_motion_vfx(
         if prop != "opacity" && prop != "opacidad" {
             recibo.abst(
                 clave,
-                "sin consumidor: solo keyframes de opacidad llegan al render nativo",
+                "keyframe de transform/opacidad: destino layer:<id> (kf:x|y|ancho|alto|rotacion|opacidad@frame); en proyecto/clip solo opacidad global",
             );
             return;
         }
@@ -779,66 +1560,18 @@ fn consumir_motion_vfx(
             }
         }
         _ if nom.starts_with("fx:") && dom == "vfx" => {
-            let fx = &nom[3..];
-            let Some(id) = id_destino(tgt, "clip:") else {
-                recibo.abst(clave, "efecto de pila exige destino clip:N");
-                return;
-            };
-            if let Some(nombre) = fx.strip_suffix(":bypass") {
-                if nombre == "grano" || nombre == "grain" {
-                    match booleano(valor) {
-                        Some(b) => {
-                            grano_bypass.insert(id, b);
-                            if !b {
-                                recibo.ok(clave, "grano del clip activo (sin bypass)");
-                            }
-                        }
-                        None => recibo.abst(clave, "bypass debe ser bool"),
-                    }
-                } else {
-                    recibo.abst(clave, "bypass de efecto sin consumidor desde params");
-                }
-                return;
-            }
-            if fx == "grano" || fx == "grain" {
-                match (clip_de(p, id), num(valor)) {
-                    (Some((_, c)), Some(v)) => {
-                        opciones.grano.push(GranoConsumo {
-                            cantidad: (v as f32).clamp(0.0, 1.0),
-                            semilla: p.seed ^ id.wrapping_mul(0x9E37_79B9),
-                            inicio: c.start_frame,
-                            fin: c.start_frame + c.frames,
-                        });
-                        grano_claves.insert(id, clave.to_string());
-                        recibo.ok(clave, "grano determinista por cuadro sobre la luma");
-                    }
-                    (None, _) => recibo.abst(clave, "el clip destino ya no existe"),
-                    (_, None) => recibo.abst(
-                        clave,
-                        "fx:grano exige cantidad num 0..1 (un bool no dice cuánto grano)",
-                    ),
-                }
-            } else {
-                recibo.abst(
-                    clave,
-                    "efecto sin consumidor desde params (consumible: fx:grano; \
-                     keying/máscara llegan por el journal del panel VFX)",
-                );
-            }
+            coleccion.acumular_fx(clave, tgt, nom, valor);
         }
-        _ if nom.starts_with("layer:") => recibo.abst(
-            clave,
-            "sin consumidor: la capa motion no trae payload resoluble en params; \
-             las capas se resuelven del journal del panel Motion",
-        ),
-        _ if nom.starts_with("node:") => recibo.abst(
-            clave,
-            "sin consumidor: el nodo VFX no trae grafo evaluable en params; \
-             el grafo se resuelve del journal del panel VFX",
-        ),
+        _ if nom.starts_with("layer:") => {
+            coleccion.acumular_capa(clave, tgt, nom, valor);
+        }
+        _ if nom.starts_with("node:") => {
+            coleccion.acumular_nodo(clave, tgt, nom, valor);
+        }
         _ => recibo.abst(
             clave,
-            "sin consumidor motion/vfx con ese nombre (opacidad, kf:opacity@f, fx:grano)",
+            "sin consumidor motion/vfx con ese nombre (opacidad, kf:opacity@f, \
+             fx:<nombre>, layer:<id>[:campo], node:<id>[:campo])",
         ),
     }
     let _ = OpacidadConsumo::default();
@@ -847,6 +1580,7 @@ fn consumir_motion_vfx(
 
 #[allow(clippy::too_many_arguments)]
 fn consumir_export(
+    p: &Project,
     clave: &str,
     tgt: &str,
     nom: &str,
@@ -855,6 +1589,7 @@ fn consumir_export(
     draft: &mut Option<bool>,
     bitrate_video: &mut Option<u32>,
     bitrate_audio: &mut Option<u32>,
+    salida: &mut SalidaParcial,
     opciones: &mut OpcionesNativas,
     recibo: &mut ReciboConsumo,
 ) {
@@ -913,12 +1648,66 @@ fn consumir_export(
             }
             None => recibo.abst(clave, "fundido debe ser num >=0 (cuadros)"),
         },
-        "resolucion" | "resolución" | "ancho" | "alto" | "width" | "height" | "fps" => recibo
-            .abst(
+        "resolucion" | "resolución" | "resolution" => match parse_resolucion(p, valor) {
+            Some((w, h)) => {
+                salida.resolucion = Some((w, h));
+                recibo.ok(
+                    clave,
+                    &format!(
+                        "geometría de salida {w}x{h} (reescalado declarado; \
+                         draft reduce sobre ella; ancho/alto explícitos mandan)"
+                    ),
+                );
+            }
+            None => recibo.abst(
                 clave,
-                "sin consumidor: la resolución/fps los manda el perfil del proyecto; \
-                 draft reduce a la mitad declarada, no se reescala en silencio",
+                "resolucion debe ser \"WxH\", \"720p\", \"4k\", [ancho,alto] o alto num; \
+                 dimensiones pares en [16,7680]x[16,4320]",
             ),
+        },
+        "ancho" | "width" => match num(valor).and_then(|v| dimension_salida(v, 7680)) {
+            Some(w) => {
+                salida.ancho = Some(w);
+                recibo.ok(
+                    clave,
+                    &format!(
+                        "ancho de salida {w} (alto por aspecto del perfil o el alto pedido; \
+                         reescalado declarado)"
+                    ),
+                );
+            }
+            None => recibo.abst(clave, "ancho debe ser num entero en [16,7680]"),
+        },
+        "alto" | "height" => match num(valor).and_then(|v| dimension_salida(v, 4320)) {
+            Some(h) => {
+                salida.alto = Some(h);
+                recibo.ok(
+                    clave,
+                    &format!(
+                        "alto de salida {h} (ancho por aspecto del perfil o el ancho pedido; \
+                         reescalado declarado)"
+                    ),
+                );
+            }
+            None => recibo.abst(clave, "alto debe ser num entero en [16,4320]"),
+        },
+        "fps" => match parse_fps(valor) {
+            Some(f) => {
+                salida.fps = Some(f);
+                recibo.ok(
+                    clave,
+                    &format!(
+                        "fps de salida {}/{} (retime por fronteras al perfil de salida; \
+                         duración y audio conservados)",
+                        f.num, f.den
+                    ),
+                );
+            }
+            None => recibo.abst(
+                clave,
+                "fps debe ser cadencia 1..240 (num, \"num/den\" o [num,den])",
+            ),
+        },
         _ => recibo.abst(clave, "sin consumidor de export con ese nombre"),
     }
 }
@@ -1009,6 +1798,115 @@ fn consumir_timeline(
     }
 }
 
+/// Aplica la geometría/fps de salida pedidos al clon de render:
+/// perfil de salida ajustado (el motor reescala la fuente a esa
+/// geometría, draft reduce sobre ella) y, si el fps difiere,
+/// retime por fronteras de clip/opción a la nueva cadencia
+/// (redondeo al cuadro más cercano, monótono por pista: ningún
+/// clip se pierde ni se solapa; `source_start`, cues y títulos en
+/// muestras no se tocan, así duración y audio se conservan).
+/// El clon es solo de render: no se journala ni sustituye al
+/// proyecto. Sin salida pedida devuelve clones intactos.
+pub fn aplicar_salida_export(p: &Project, consumo: &ConsumoParams) -> (Project, OpcionesNativas) {
+    let mut proyecto = p.clone();
+    let mut opciones = consumo.opciones.clone();
+    if let Some((w, h)) = consumo.salida.geometria {
+        proyecto.profile.width = w;
+        proyecto.profile.height = h;
+    }
+    let Some(fps_out) = consumo.salida.fps else {
+        return (proyecto, opciones);
+    };
+    let fps_in = p.profile.fps;
+    if fps_out.reduced() == fps_in.reduced() {
+        proyecto.profile.fps = fps_out;
+        return (proyecto, opciones);
+    }
+    // Razón exacta salida/entrada reducida; mapa de frontera con
+    // redondeo al más cercano en aritmética entera.
+    let (mut rn, mut rd) = (
+        u64::from(fps_out.num) * u64::from(fps_in.den),
+        u64::from(fps_out.den) * u64::from(fps_in.num),
+    );
+    let g = {
+        let (mut a, mut b) = (rn, rd);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a.max(1)
+    };
+    rn /= g;
+    rd /= g;
+    let mapa = |f: u64| -> u64 {
+        ((u128::from(f) * u128::from(rn) * 2 + u128::from(rd)) / (2 * u128::from(rd))) as u64
+    };
+    proyecto.profile.fps = fps_out;
+    let duraciones: BTreeMap<&str, u64> = p
+        .assets
+        .iter()
+        .map(|a| (a.id.as_str(), a.map.duration))
+        .collect();
+    for track in proyecto.tracks.iter_mut() {
+        let mut orden: Vec<usize> = (0..track.clips.len()).collect();
+        orden.sort_by_key(|&i| track.clips[i].start_frame);
+        let mut fin_previo = 0u64;
+        for i in orden {
+            let clip = &mut track.clips[i];
+            let inicio = mapa(clip.start_frame).max(fin_previo);
+            let mut fin = mapa(clip.start_frame + clip.frames).max(inicio + 1);
+            // El redondeo no puede prometer fuente que el asset no
+            // tiene: recorta el último cuadro de salida si sobra.
+            if let Some(&duracion) = duraciones.get(clip.asset_id.as_str()) {
+                while fin > inicio + 1
+                    && clip.source_start
+                        + (proyecto.profile.samples_at(fin) - proyecto.profile.samples_at(inicio))
+                        > duracion
+                {
+                    fin -= 1;
+                }
+            }
+            clip.start_frame = inicio;
+            clip.frames = fin - inicio;
+            fin_previo = fin;
+        }
+    }
+    // Opciones consumidas de params con cuadros de timeline: el
+    // mismo mapa. Cues/títulos van en muestras y no se tocan.
+    let tramo = |inicio: &mut u64, fin: &mut u64| {
+        *inicio = mapa(*inicio);
+        *fin = mapa(*fin).max(*inicio + 1);
+    };
+    for b in opciones.balances_tramo.iter_mut() {
+        tramo(&mut b.inicio, &mut b.fin);
+    }
+    for m in opciones.matrices_tramo.iter_mut() {
+        tramo(&mut m.inicio, &mut m.fin);
+    }
+    for g in opciones.grano.iter_mut() {
+        tramo(&mut g.inicio, &mut g.fin);
+    }
+    for (inicio, fin, _) in opciones.opacidad.tramos.iter_mut() {
+        tramo(inicio, fin);
+    }
+    for (frame, _) in opciones.opacidad.keyframes.iter_mut() {
+        *frame = mapa(*frame);
+    }
+    opciones.opacidad.keyframes.sort_by_key(|k| k.0);
+    opciones.opacidad.keyframes.dedup_by_key(|k| k.0);
+    for t in opciones.transiciones.iter_mut() {
+        t.corte = mapa(t.corte).max(1);
+        t.spec.duration = (mapa(u64::from(t.spec.duration)).max(1)) as u32;
+    }
+    for r in opciones.retimes.iter_mut() {
+        r.inicio = mapa(r.inicio);
+        for k in r.ramp.keys.iter_mut() {
+            k.frame = mapa(k.frame);
+        }
+    }
+    opciones.fundido_cruzado_cuadros = mapa(opciones.fundido_cruzado_cuadros);
+    (proyecto, opciones)
+}
+
 /// Preview: aplica a un cuadro RGB8 el mismo grade + opacidad
 /// que el export compondría (una sola semántica). Devuelve el
 /// recibo de consumo para que la superficie declare qué se ve y
@@ -1018,6 +1916,19 @@ pub fn aplicar_preview_rgb8(p: &Project, rgb: &mut [u8], frame: u64) -> Result<R
     if let Some(grade) = &consumo.opciones.grade {
         if !grade.apply_rgb8(rgb) {
             return Err("preview: grade fuera de cotas o cuadro RGB8 inválido".into());
+        }
+    }
+    // Matriz temperatura/tint por clip activa en este cuadro, en
+    // el mismo orden que el render (tras el grade global).
+    for m in &consumo.opciones.matrices_tramo {
+        if m.inicio <= frame && frame < m.fin {
+            let tramo = PreviewGrade {
+                matriz: m.matriz,
+                ..PreviewGrade::default()
+            };
+            if !tramo.apply_rgb8(rgb) {
+                return Err("preview: matriz de tramo fuera de cotas".into());
+            }
         }
     }
     let o = consumo.opciones.opacidad.en(frame);
@@ -1036,7 +1947,8 @@ pub fn render_con_params(
     draft: bool,
 ) -> Result<(InformeNativo, ReciboConsumo)> {
     let consumo = consumir_params(p);
-    let informe = crate::render_nativo_con(p, out, draft, &consumo.opciones)?;
+    let (proyecto, opciones) = aplicar_salida_export(p, &consumo);
+    let informe = crate::render_nativo_con(&proyecto, out, draft, &opciones)?;
     Ok((informe, consumo.recibo))
 }
 
@@ -1088,10 +2000,11 @@ pub fn entregar_desde_params(
         )
         .into());
     }
+    let (proyecto, opciones) = aplicar_salida_export(p, &consumo);
     let informe = if let Some(bitrate) = consumo.bitrate {
-        exportar_preset_nativo_con_bitrate(p, out, draft, &consumo.opciones, preset, Some(bitrate))?
+        exportar_preset_nativo_con_bitrate(&proyecto, out, draft, &opciones, preset, Some(bitrate))?
     } else {
-        exportar_preset_nativo_con_revision(revision, p, out, draft, &consumo.opciones, preset)?
+        exportar_preset_nativo_con_revision(revision, &proyecto, out, draft, &opciones, preset)?
     };
     let qc = &informe.qc;
     let documento = serde_json::json!({
@@ -1101,6 +2014,7 @@ pub fn entregar_desde_params(
             "draft": draft,
             "revision": revision,
             "salida": out.display().to_string(),
+            "salida_pedida": consumo.salida.descripcion(),
         },
         "consumo_params": recibo.a_json(),
         "qc": {
@@ -1138,4 +2052,1644 @@ pub fn entregar_desde_params(
     f.write_all(serde_json::to_string_pretty(&documento)?.as_bytes())?;
     f.sync_all()?;
     Ok((informe, recibo, recibo_path))
+}
+
+// ---------------------------------------------------------------
+// Motion layer: / VFX node:/fx: / 3D obj: desde params.
+// Payload resoluble: texto JSON, tipo/primitiva como texto, o
+// campos tipados `<entidad>:<id>:<campo>`. Se acumula base +
+// campos y se resuelve a tipos reales del motor; lo no
+// resoluble abstiene nombrado con alternativa (sin fingir).
+// ---------------------------------------------------------------
+
+const CAMPOS_CAPA: &[&str] = &[
+    "tipo", "kind", "type", "color", "color2", "opacidad", "opacity", "x", "y", "ancho",
+    "width", "alto", "height", "texto", "text", "inicio", "start", "fin", "end", "duracion",
+    "frames", "rotacion", "rotation", "blend", "fusion", "radio", "radius", "grosor",
+    "densidad", "angulo", "angle", "cantidad",
+];
+const CAMPOS_EFECTO: &[&str] = &[
+    "tipo", "kind", "type", "cantidad", "amount", "valor", "value", "color", "pluma",
+    "feather", "x", "y", "ancho", "width", "alto", "height", "umbral", "threshold",
+    "suavidad", "softness", "invertir", "invert", "radio", "radius", "inicio", "start",
+    "fin", "end", "duracion", "frames", "bypass",
+];
+const CAMPOS_OBJETO: &[&str] = &[
+    "primitiva", "primitive", "tipo", "kind", "type", "material", "color", "pos", "posicion",
+    "position", "escala", "scale", "rotacion", "rotation", "inicio", "start", "fin", "end",
+    "duracion", "frames", "opacidad", "opacity", "radio", "radius", "alto", "height",
+    "tamano", "size", "metalness", "metalico", "roughness", "rugosidad", "emisivo",
+    "emissive",
+];
+
+/// Minúsculas sin acentos, `-`/espacio -> `_`: los nombres de
+/// superficie (es/en) casan con el catálogo sin adivinar.
+fn norm_nombre(s: &str) -> String {
+    s.trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' => 'a',
+            'é' | 'è' => 'e',
+            'í' | 'ì' => 'i',
+            'ó' | 'ò' => 'o',
+            'ú' | 'ù' | 'ü' => 'u',
+            'ñ' => 'n',
+            '-' | ' ' => '_',
+            otro => otro,
+        })
+        .collect()
+}
+
+fn hash_id(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn f64_de(v: &ParamValue) -> Option<f64> {
+    num(v).or_else(|| texto(v).and_then(|t| t.trim().parse().ok()))
+}
+fn bool_de(v: &ParamValue) -> Option<bool> {
+    booleano(v).or_else(|| match texto(v).map(norm_nombre).as_deref() {
+        Some("true" | "si" | "1" | "on") => Some(true),
+        Some("false" | "no" | "0" | "off") => Some(false),
+        _ => None,
+    })
+}
+fn nums_de(v: &ParamValue) -> Option<Vec<f64>> {
+    match v {
+        ParamValue::Nums { v } => Some(v.clone()),
+        ParamValue::Num { v } => Some(vec![*v]),
+        ParamValue::Text { v } => {
+            let t = v.trim().trim_start_matches('[').trim_end_matches(']');
+            if t.is_empty() {
+                return None;
+            }
+            t.split([',', ';', ' '])
+                .filter(|x| !x.trim().is_empty())
+                .map(|x| x.trim().parse::<f64>().ok())
+                .collect()
+        }
+        ParamValue::Bool { .. } => None,
+    }
+}
+fn nums3_de(v: &ParamValue) -> Option<[f64; 3]> {
+    let n = nums_de(v)?;
+    (n.len() == 3).then(|| [n[0], n[1], n[2]])
+}
+fn json_de(v: &ParamValue) -> Option<serde_json::Value> {
+    let t = texto(v)?.trim();
+    t.starts_with('{')
+        .then(|| serde_json::from_str(t).ok())
+        .flatten()
+}
+fn param_de_json(v: &serde_json::Value) -> Option<ParamValue> {
+    match v {
+        serde_json::Value::Bool(b) => Some(ParamValue::Bool { v: *b }),
+        serde_json::Value::Number(n) => n.as_f64().map(|x| ParamValue::Num { v: x }),
+        serde_json::Value::String(t) => Some(ParamValue::Text { v: t.clone() }),
+        serde_json::Value::Array(xs) => xs
+            .iter()
+            .map(|x| x.as_f64())
+            .collect::<Option<Vec<_>>>()
+            .map(|v| ParamValue::Nums { v }),
+        _ => None,
+    }
+}
+
+/// sRGB 0..1 -> luz lineal (la escena motion/3D trabaja en lineal).
+fn srgb_a_lineal(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+fn lineal_a_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Color nombrado en luz lineal (primarios y paleta de superficie).
+fn color_nombrado(nombre: &str) -> Option<[f32; 3]> {
+    Some(match norm_nombre(nombre).as_str() {
+        "rojo" | "red" => [1.0, 0.0, 0.0],
+        "verde" | "green" => [0.0, 1.0, 0.0],
+        "azul" | "blue" => [0.0, 0.0, 1.0],
+        "blanco" | "white" => [1.0, 1.0, 1.0],
+        "negro" | "black" => [0.0, 0.0, 0.0],
+        "amarillo" | "yellow" => [1.0, 1.0, 0.0],
+        "cian" | "cyan" => [0.0, 1.0, 1.0],
+        "magenta" | "rosa" | "pink" => [1.0, 0.0, 1.0],
+        "naranja" | "orange" => [1.0, 0.25, 0.0],
+        "gris" | "gray" | "grey" => [0.2, 0.2, 0.2],
+        "coral" => [1.0, 0.15, 0.08],
+        "lima" | "lime" => [0.35, 1.0, 0.05],
+        "violeta" | "morado" | "purple" | "lila" => [0.3, 0.1, 0.8],
+        "dorado" | "oro" | "gold" => [0.8, 0.5, 0.1],
+        "plata" | "silver" => [0.6, 0.6, 0.65],
+        "cobre" | "copper" => [0.6, 0.25, 0.12],
+        "marron" | "cafe" | "brown" => [0.15, 0.07, 0.03],
+        _ => return None,
+    })
+}
+
+/// Color lineal desde param: [r,g,b] 0..1 lineal (o 0..255 sRGB
+/// si algún canal >1), `#rrggbb` sRGB, o nombre.
+fn color_lineal_de(v: &ParamValue) -> Option<[f32; 3]> {
+    if let Some(t) = texto(v) {
+        let t = t.trim();
+        if let Some(hex) = t.strip_prefix('#') {
+            if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                let canal = |i: usize| {
+                    u8::from_str_radix(&hex[i..i + 2], 16).ok().map(|x| {
+                        srgb_a_lineal(f32::from(x) / 255.0)
+                    })
+                };
+                return Some([canal(0)?, canal(2)?, canal(4)?]);
+            }
+            return None;
+        }
+        if let Some(c) = color_nombrado(t) {
+            return Some(c);
+        }
+    }
+    let n = nums3_de(v)?;
+    if n.iter().any(|x| *x > 1.0) {
+        if n.iter().any(|x| !(0.0..=255.0).contains(x)) {
+            return None;
+        }
+        Some(n.map(|x| srgb_a_lineal(x as f32 / 255.0)))
+    } else if n.iter().all(|x| (0.0..=1.0).contains(x)) {
+        Some(n.map(|x| x as f32))
+    } else {
+        None
+    }
+}
+
+/// Color sRGB u8 (keyer/clip_fx) desde el mismo payload.
+fn color_srgb_de(v: &ParamValue) -> Option<[u8; 3]> {
+    let lineal = color_lineal_de(v)?;
+    Some(lineal.map(|c| (lineal_a_srgb(c) * 255.0).round().clamp(0.0, 255.0) as u8))
+}
+
+/// `layer:<id>` o `layer:<id>:<campo>` -> (id, campo?).
+fn referencia(nom: &str, prefijo: &str, campos: &[&str]) -> Option<(String, Option<String>)> {
+    let resto = nom.strip_prefix(prefijo)?;
+    if resto.is_empty() {
+        return None;
+    }
+    if let Some((id, campo)) = resto.rsplit_once(':') {
+        let campo_norm = norm_nombre(campo);
+        if !id.is_empty() && campos.contains(&campo_norm.as_str()) {
+            return Some((id.to_string(), Some(campo_norm)));
+        }
+    }
+    Some((resto.to_string(), None))
+}
+
+fn duracion_proyecto(p: &Project) -> u64 {
+    let fin = |solo_video: bool| {
+        p.tracks
+            .iter()
+            .filter(|t| !solo_video || t.kind == TrackKind::Video)
+            .flat_map(|t| &t.clips)
+            .map(|c| c.start_frame + c.frames)
+            .max()
+            .unwrap_or(0)
+    };
+    let video = fin(true);
+    if video > 0 { video } else { fin(false) }
+}
+
+/// Rango [inicio, fin) de una entidad: base por destino
+/// (proyecto = toda la línea, clip:N, track:N) con override
+/// inicio/fin/duración absolutos. Fuera de la línea abstiene:
+/// no se recorta en silencio.
+fn rango_resuelto(
+    p: &Project,
+    tgt: &str,
+    inicio: Option<u64>,
+    fin: Option<u64>,
+    duracion: Option<u64>,
+) -> std::result::Result<(u64, u64), String> {
+    let total = duracion_proyecto(p);
+    if total == 0 {
+        return Err("sin línea de tiempo: no hay clips donde componer".into());
+    }
+    let (mut ini, mut fin_base) = if tgt == "proyecto" {
+        (0, total)
+    } else if let Some(id) = id_destino(tgt, "clip:") {
+        let (_, c) = clip_de(p, id).ok_or("el clip destino ya no existe")?;
+        (c.start_frame, c.start_frame + c.frames)
+    } else if let Some(id) = id_destino(tgt, "track:") {
+        let track = p
+            .tracks
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or("la pista destino ya no existe")?;
+        let ini = track.clips.iter().map(|c| c.start_frame).min();
+        let fin = track.clips.iter().map(|c| c.start_frame + c.frames).max();
+        match (ini, fin) {
+            (Some(i), Some(f)) => (i, f),
+            _ => return Err("la pista destino no tiene clips".into()),
+        }
+    } else {
+        return Err(format!(
+            "destino sin consumidor para esta entidad: {tgt} (proyecto|clip:N|track:N)"
+        ));
+    };
+    if let Some(i) = inicio {
+        ini = i;
+    }
+    if let Some(f) = fin {
+        fin_base = f;
+    } else if let Some(d) = duracion {
+        fin_base = ini.saturating_add(d);
+    }
+    if ini >= fin_base || fin_base > total {
+        return Err(format!(
+            "rango [{ini}, {fin_base}) fuera de la línea de tiempo ({total} cuadros); \
+             ajusta inicio/fin, no se recorta en silencio"
+        ));
+    }
+    Ok((ini, fin_base))
+}
+
+fn ok_claves(recibo: &mut ReciboConsumo, claves: &[String], detalle: &str) {
+    for c in claves {
+        recibo.ok(c, detalle);
+    }
+}
+fn abst_claves(recibo: &mut ReciboConsumo, claves: &[String], motivo: &str) {
+    for c in claves {
+        recibo.abst(c, motivo);
+    }
+}
+fn abst_errores(recibo: &mut ReciboConsumo, errores: &[(String, String)]) {
+    for (c, m) in errores {
+        recibo.abst(c, m);
+    }
+}
+
+#[derive(Default)]
+struct ColeccionParams {
+    capas: BTreeMap<String, CapaParcial>,
+    nodos: BTreeMap<String, EfectoParcial>,
+    fxs: BTreeMap<String, EfectoParcial>,
+    objetos: BTreeMap<String, ObjetoParcial>,
+}
+
+#[derive(Default)]
+struct CapaParcial {
+    tgt: String,
+    id: String,
+    claves: Vec<String>,
+    errores: Vec<(String, String)>,
+    tipo: Option<String>,
+    color: Option<[f32; 3]>,
+    color2: Option<[f32; 3]>,
+    opacidad: Option<f32>,
+    x: Option<f32>,
+    y: Option<f32>,
+    ancho: Option<f32>,
+    alto: Option<f32>,
+    texto: Option<String>,
+    inicio: Option<u64>,
+    fin: Option<u64>,
+    duracion: Option<u64>,
+    rotacion: Option<f32>,
+    blend: Option<String>,
+    radio: Option<f32>,
+    grosor: Option<f32>,
+    densidad: Option<f32>,
+    angulo: Option<f32>,
+    kfs: Vec<(String, u64, f32)>,
+    capa_json: Option<motion::Layer>,
+    capas_json: Vec<motion::Layer>,
+    desactivada: bool,
+}
+
+#[derive(Default)]
+struct EfectoParcial {
+    tgt: String,
+    id: String,
+    claves: Vec<String>,
+    errores: Vec<(String, String)>,
+    tipo: Option<String>,
+    cantidad: Option<f32>,
+    color: Option<[u8; 3]>,
+    pluma: Option<f32>,
+    x: Option<f32>,
+    y: Option<f32>,
+    ancho: Option<f32>,
+    alto: Option<f32>,
+    umbral: Option<f32>,
+    suavidad: Option<f32>,
+    invertir: Option<bool>,
+    radio: Option<f32>,
+    inicio: Option<u64>,
+    fin: Option<u64>,
+    duracion: Option<u64>,
+    desactivado: bool,
+    bypass: Option<bool>,
+    /// Base o campo (no solo bypass): bypass suelto no crea efecto.
+    tiene_base: bool,
+}
+
+#[derive(Default)]
+struct ObjetoParcial {
+    tgt: String,
+    id: String,
+    claves: Vec<String>,
+    errores: Vec<(String, String)>,
+    primitiva: Option<String>,
+    material: Option<String>,
+    base: Option<[f32; 3]>,
+    metalness: Option<f32>,
+    roughness: Option<f32>,
+    opacidad: Option<f32>,
+    emisivo: Option<[f32; 3]>,
+    pos: Option<[f64; 3]>,
+    escala: Option<[f64; 3]>,
+    rotacion: Option<[f64; 3]>,
+    radio: Option<f64>,
+    alto: Option<f64>,
+    tamano: Option<Vec<f64>>,
+    inicio: Option<u64>,
+    fin: Option<u64>,
+    duracion: Option<u64>,
+    desactivado: bool,
+}
+
+impl ColeccionParams {
+    fn acumular_capa(&mut self, clave: &str, tgt: &str, nom: &str, valor: &ParamValue) {
+        // layer:<id>:kf:<prop>@<frame>: keyframe animado de la capa.
+        if let Some((base, kf)) = nom.split_once(":kf:") {
+            if let Some(id) = base.strip_prefix("layer:").filter(|i| !i.is_empty()) {
+                let e = self.capas.entry(format!("{tgt}\u{1}{id}")).or_insert_with(|| CapaParcial {
+                    tgt: tgt.to_string(), id: id.to_string(), ..Default::default()
+                });
+                e.claves.push(clave.to_string());
+                e.aplicar_campo(clave, &format!("kf:{kf}"), valor);
+                return;
+            }
+        }
+        let Some((id, campo)) = referencia(nom, "layer:", CAMPOS_CAPA) else {
+            return;
+        };
+        let e = self
+            .capas
+            .entry(format!("{tgt}\u{1}{id}"))
+            .or_insert_with(|| CapaParcial {
+                tgt: tgt.to_string(),
+                id: id.clone(),
+                ..Default::default()
+            });
+        e.claves.push(clave.to_string());
+        match campo {
+            Some(c) => e.aplicar_campo(clave, &c, valor),
+            None => e.aplicar_base(clave, valor),
+        }
+    }
+    fn acumular_nodo(&mut self, clave: &str, tgt: &str, nom: &str, valor: &ParamValue) {
+        let Some((id, campo)) = referencia(nom, "node:", CAMPOS_EFECTO) else {
+            return;
+        };
+        let e = self
+            .nodos
+            .entry(format!("{tgt}\u{1}{id}"))
+            .or_insert_with(|| EfectoParcial {
+                tgt: tgt.to_string(),
+                id: id.clone(),
+                ..Default::default()
+            });
+        e.claves.push(clave.to_string());
+        match campo {
+            Some(c) => e.aplicar_campo(clave, &c, valor),
+            None => e.aplicar_base_nodo(clave, valor),
+        }
+    }
+    fn acumular_fx(&mut self, clave: &str, tgt: &str, nom: &str, valor: &ParamValue) {
+        let Some((nombre, campo)) = referencia(nom, "fx:", CAMPOS_EFECTO) else {
+            return;
+        };
+        let e = self
+            .fxs
+            .entry(format!("{tgt}\u{1}{}", norm_nombre(&nombre)))
+            .or_insert_with(|| EfectoParcial {
+                tgt: tgt.to_string(),
+                id: nombre.clone(),
+                tipo: Some(norm_nombre(&nombre)),
+                ..Default::default()
+            });
+        e.claves.push(clave.to_string());
+        match campo {
+            Some(c) => e.aplicar_campo(clave, &c, valor),
+            None => e.aplicar_base_fx(clave, valor),
+        }
+    }
+    fn acumular_objeto(&mut self, clave: &str, tgt: &str, nom: &str, valor: &ParamValue) {
+        let Some((id, campo)) = referencia(nom, "obj:", CAMPOS_OBJETO) else {
+            return;
+        };
+        let e = self
+            .objetos
+            .entry(format!("{tgt}\u{1}{id}"))
+            .or_insert_with(|| ObjetoParcial {
+                tgt: tgt.to_string(),
+                id: id.clone(),
+                ..Default::default()
+            });
+        e.claves.push(clave.to_string());
+        match campo {
+            Some(c) => e.aplicar_campo(clave, &c, valor),
+            None => e.aplicar_base(clave, valor),
+        }
+    }
+}
+
+/// `3d|tgt|obj:<id>[:campo]`, `3d|obj:<id>|<campo>` o abstención
+/// nombrada para el resto de params 3D (cámara/luz sin consumidor
+/// desde params: viven en la escena del panel).
+fn consumir_3d(
+    clave: &str,
+    tgt: &str,
+    nom: &str,
+    valor: &ParamValue,
+    coleccion: &mut ColeccionParams,
+    recibo: &mut ReciboConsumo,
+) {
+    if let Some(id) = tgt.strip_prefix("obj:") {
+        let nom2 = if matches!(nom, "obj" | "valor" | "value") {
+            format!("obj:{id}")
+        } else {
+            format!("obj:{id}:{nom}")
+        };
+        coleccion.acumular_objeto(clave, "proyecto", &nom2, valor);
+    } else if nom.starts_with("obj:") {
+        coleccion.acumular_objeto(clave, tgt, nom, valor);
+    } else {
+        recibo.abst(
+            clave,
+            "sin consumidor 3D con ese nombre (obj:<id> primitiva/material/pos/escala; \
+             cámara/luz se fijan en la escena del panel 3D)",
+        );
+    }
+}
+
+fn cuadro_de(v: &ParamValue) -> Option<u64> {
+    f64_de(v).filter(|x| *x >= 0.0 && x.fract() == 0.0).map(|x| x as u64)
+}
+
+impl CapaParcial {
+    fn error(&mut self, clave: &str, motivo: String) {
+        self.errores.push((clave.to_string(), motivo));
+    }
+    fn aplicar_base(&mut self, clave: &str, valor: &ParamValue) {
+        if let Some(json) = json_de(valor) {
+            self.aplicar_json(clave, &json);
+            return;
+        }
+        match valor {
+            ParamValue::Bool { v } => self.desactivada = !v,
+            ParamValue::Num { v } => self.opacidad = Some(*v as f32),
+            ParamValue::Nums { .. } => match color_lineal_de(valor) {
+                Some(c) => self.color = Some(c),
+                None => self.error(clave, "layer [r,g,b] debe ser color 0..1 o 0..255".into()),
+            },
+            ParamValue::Text { v } => {
+                let n = norm_nombre(v);
+                if es_tipo_capa(&n) {
+                    self.tipo = Some(n);
+                } else if !v.trim().is_empty() {
+                    // Texto libre = capa de texto con ese contenido.
+                    self.tipo = Some("texto".into());
+                    self.texto = Some(v.trim().to_string());
+                } else {
+                    self.error(clave, "layer texto vacío: falta tipo o texto".into());
+                }
+            }
+        }
+    }
+    fn aplicar_json(&mut self, clave: &str, json: &serde_json::Value) {
+        // Layer completa del motor (shape+paint) o escena {layers}.
+        if json.get("shape").is_some() && json.get("paint").is_some() {
+            match serde_json::from_value::<motion::Layer>(json.clone()) {
+                Ok(capa) => self.capa_json = Some(capa),
+                Err(e) => self.error(clave, format!("layer JSON del motor inválida: {e}")),
+            }
+            return;
+        }
+        if let Some(capas) = json.get("layers").and_then(|v| v.as_array()) {
+            for capa in capas {
+                match serde_json::from_value::<motion::Layer>(capa.clone()) {
+                    Ok(c) => self.capas_json.push(c),
+                    Err(e) => self.error(clave, format!("layer JSON del motor inválida: {e}")),
+                }
+            }
+            return;
+        }
+        let Some(obj) = json.as_object() else {
+            self.error(clave, "layer JSON debe ser objeto de campos".into());
+            return;
+        };
+        for (k, v) in obj {
+            let campo = norm_nombre(k);
+            match param_de_json(v) {
+                Some(pv) => self.aplicar_campo(clave, &campo, &pv),
+                None => self.error(
+                    clave,
+                    format!("campo layer {k} no es num|str|bool|[nums]"),
+                ),
+            }
+        }
+    }
+    fn aplicar_campo(&mut self, clave: &str, campo: &str, valor: &ParamValue) {
+        let num_campo = |e: &mut Self| -> Option<f32> {
+            match f64_de(valor) {
+                Some(v) if v.is_finite() => Some(v as f32),
+                _ => {
+                    e.error(clave, format!("campo layer {campo} debe ser num"));
+                    None
+                }
+            }
+        };
+        if let Some(resto) = campo.strip_prefix("kf:") {
+            let prop_ok = |p: &str| matches!(p, "x"|"y"|"ancho"|"width"|"alto"|"height"|"rotacion"|"rotation"|"opacidad"|"opacity");
+            match resto.rsplit_once('@') {
+                Some((prop, at)) if prop_ok(prop) => match (at.parse::<u64>(), f64_de(valor)) {
+                    (Ok(frame), Some(v)) if v.is_finite() => {
+                        let prop = match prop { "width" => "ancho", "height" => "alto",
+                            "rotation" => "rotacion", "opacity" => "opacidad", p => p };
+                        self.kfs.push((prop.to_string(), frame, v as f32));
+                    }
+                    _ => self.error(clave, "kf layer exige @frame y valor num".into()),
+                },
+                _ => self.error(clave, "kf layer: kf:<x|y|ancho|alto|rotacion|opacidad>@<frame>".into()),
+            }
+            return;
+        }
+        match campo {
+            "tipo" | "kind" | "type" => match texto(valor) {
+                Some(t) => self.tipo = Some(norm_nombre(t)),
+                None => self.error(clave, "layer tipo debe ser texto".into()),
+            },
+            "color" => match color_lineal_de(valor) {
+                Some(c) => self.color = Some(c),
+                None => self.error(clave, "layer color debe ser [r,g,b], #rrggbb o nombre".into()),
+            },
+            "color2" => match color_lineal_de(valor) {
+                Some(c) => self.color2 = Some(c),
+                None => self.error(clave, "layer color2 debe ser [r,g,b], #rrggbb o nombre".into()),
+            },
+            "opacidad" | "opacity" | "cantidad" => self.opacidad = num_campo(self),
+            "x" => self.x = num_campo(self),
+            "y" => self.y = num_campo(self),
+            "ancho" | "width" => self.ancho = num_campo(self),
+            "alto" | "height" => self.alto = num_campo(self),
+            "rotacion" | "rotation" => self.rotacion = num_campo(self),
+            "radio" | "radius" => self.radio = num_campo(self),
+            "grosor" => self.grosor = num_campo(self),
+            "densidad" => self.densidad = num_campo(self),
+            "angulo" | "angle" => self.angulo = num_campo(self),
+            "texto" | "text" => match texto(valor) {
+                Some(t) if !t.trim().is_empty() => self.texto = Some(t.to_string()),
+                _ => self.error(clave, "layer texto debe ser texto no vacío".into()),
+            },
+            "blend" | "fusion" => match texto(valor) {
+                Some(t) => self.blend = Some(norm_nombre(t)),
+                None => self.error(clave, "layer blend debe ser texto".into()),
+            },
+            "inicio" | "start" => match cuadro_de(valor) {
+                Some(v) => self.inicio = Some(v),
+                None => self.error(clave, "layer inicio debe ser cuadro >=0".into()),
+            },
+            "fin" | "end" => match cuadro_de(valor) {
+                Some(v) => self.fin = Some(v),
+                None => self.error(clave, "layer fin debe ser cuadro >=0".into()),
+            },
+            "duracion" | "frames" => match cuadro_de(valor).filter(|v| *v > 0) {
+                Some(v) => self.duracion = Some(v),
+                None => self.error(clave, "layer duracion debe ser cuadros >0".into()),
+            },
+            otro => self.error(
+                clave,
+                format!("campo layer desconocido: {otro} (tipo/color/opacidad/x/y/ancho/alto/texto/inicio/fin)"),
+            ),
+        }
+    }
+}
+
+fn es_tipo_capa(n: &str) -> bool {
+    matches!(
+        n,
+        "solido" | "solid" | "rectangulo" | "rect" | "caja" | "plate" | "fondo" | "elipse"
+            | "ellipse" | "circulo" | "circle" | "ovalo" | "linea" | "line" | "texto" | "text"
+            | "titulo" | "title" | "humo" | "smoke" | "degradado" | "gradiente" | "gradient"
+            | "triangulo" | "triangle" | "poligono" | "polygon" | "precomp" | "composicion"
+    )
+}
+
+impl EfectoParcial {
+    fn error(&mut self, clave: &str, motivo: String) {
+        self.errores.push((clave.to_string(), motivo));
+    }
+    fn aplicar_base_nodo(&mut self, clave: &str, valor: &ParamValue) {
+        self.tiene_base = true;
+        if let Some(json) = json_de(valor) {
+            self.aplicar_json(clave, &json);
+            return;
+        }
+        match valor {
+            ParamValue::Bool { v } => self.desactivado = !v,
+            ParamValue::Num { v } => self.cantidad = Some(*v as f32),
+            ParamValue::Text { v } if !v.trim().is_empty() => {
+                self.tipo = Some(norm_nombre(v))
+            }
+            _ => self.error(clave, "node exige tipo (texto), cantidad (num) o JSON".into()),
+        }
+    }
+    fn aplicar_base_fx(&mut self, clave: &str, valor: &ParamValue) {
+        self.tiene_base = true;
+        if let Some(json) = json_de(valor) {
+            self.aplicar_json(clave, &json);
+            return;
+        }
+        match valor {
+            // Bool: cantidad por defecto declarada del motor.
+            ParamValue::Bool { v } => self.desactivado = !v,
+            ParamValue::Num { v } => self.cantidad = Some(*v as f32),
+            ParamValue::Nums { .. } => match color_srgb_de(valor) {
+                Some(c) => self.color = Some(c),
+                None => self.error(clave, "fx [r,g,b] debe ser color 0..1 o 0..255".into()),
+            },
+            ParamValue::Text { v } => match color_srgb_de(valor) {
+                Some(c) => self.color = Some(c),
+                None => self.error(
+                    clave,
+                    format!("fx texto no resoluble: {v:?} (cantidad num, color o JSON)"),
+                ),
+            },
+        }
+    }
+    fn aplicar_json(&mut self, clave: &str, json: &serde_json::Value) {
+        let Some(obj) = json.as_object() else {
+            self.error(clave, "efecto JSON debe ser objeto de campos".into());
+            return;
+        };
+        for (k, v) in obj {
+            let campo = norm_nombre(k);
+            match param_de_json(v) {
+                Some(pv) => self.aplicar_campo(clave, &campo, &pv),
+                None => self.error(clave, format!("campo efecto {k} no es num|str|bool|[nums]")),
+            }
+        }
+    }
+    fn aplicar_campo(&mut self, clave: &str, campo: &str, valor: &ParamValue) {
+        if campo != "bypass" {
+            self.tiene_base = true;
+        }
+        let num_campo = |e: &mut Self| -> Option<f32> {
+            match f64_de(valor) {
+                Some(v) if v.is_finite() => Some(v as f32),
+                _ => {
+                    e.error(clave, format!("campo efecto {campo} debe ser num"));
+                    None
+                }
+            }
+        };
+        match campo {
+            "tipo" | "kind" | "type" => match texto(valor) {
+                Some(t) => self.tipo = Some(norm_nombre(t)),
+                None => self.error(clave, "efecto tipo debe ser texto".into()),
+            },
+            "cantidad" | "amount" | "valor" | "value" => self.cantidad = num_campo(self),
+            "color" => match color_srgb_de(valor) {
+                Some(c) => self.color = Some(c),
+                None => self.error(clave, "efecto color debe ser [r,g,b], #rrggbb o nombre".into()),
+            },
+            "pluma" | "feather" => self.pluma = num_campo(self),
+            "x" => self.x = num_campo(self),
+            "y" => self.y = num_campo(self),
+            "ancho" | "width" => self.ancho = num_campo(self),
+            "alto" | "height" => self.alto = num_campo(self),
+            "umbral" | "threshold" => self.umbral = num_campo(self),
+            "suavidad" | "softness" => self.suavidad = num_campo(self),
+            "radio" | "radius" => self.radio = num_campo(self),
+            "invertir" | "invert" => match bool_de(valor) {
+                Some(b) => self.invertir = Some(b),
+                None => self.error(clave, "efecto invertir debe ser bool".into()),
+            },
+            "bypass" => match bool_de(valor) {
+                Some(b) => self.bypass = Some(b),
+                None => self.error(clave, "bypass debe ser bool".into()),
+            },
+            "inicio" | "start" => match cuadro_de(valor) {
+                Some(v) => self.inicio = Some(v),
+                None => self.error(clave, "efecto inicio debe ser cuadro >=0".into()),
+            },
+            "fin" | "end" => match cuadro_de(valor) {
+                Some(v) => self.fin = Some(v),
+                None => self.error(clave, "efecto fin debe ser cuadro >=0".into()),
+            },
+            "duracion" | "frames" => match cuadro_de(valor).filter(|v| *v > 0) {
+                Some(v) => self.duracion = Some(v),
+                None => self.error(clave, "efecto duracion debe ser cuadros >0".into()),
+            },
+            otro => self.error(
+                clave,
+                format!("campo efecto desconocido: {otro} (tipo/cantidad/color/pluma/inicio/fin)"),
+            ),
+        }
+    }
+}
+
+impl ObjetoParcial {
+    fn error(&mut self, clave: &str, motivo: String) {
+        self.errores.push((clave.to_string(), motivo));
+    }
+    fn aplicar_base(&mut self, clave: &str, valor: &ParamValue) {
+        if let Some(json) = json_de(valor) {
+            self.aplicar_json(clave, &json);
+            return;
+        }
+        match valor {
+            ParamValue::Bool { v } => self.desactivado = !v,
+            ParamValue::Text { v } if !v.trim().is_empty() => {
+                self.primitiva = Some(norm_nombre(v))
+            }
+            _ => self.error(
+                clave,
+                "obj exige primitiva (texto), JSON o campos tipados".into(),
+            ),
+        }
+    }
+    fn aplicar_json(&mut self, clave: &str, json: &serde_json::Value) {
+        let Some(obj) = json.as_object() else {
+            self.error(clave, "obj JSON debe ser objeto de campos".into());
+            return;
+        };
+        for (k, v) in obj {
+            let campo = norm_nombre(k);
+            if campo == "material" {
+                if let Some(m) = v.as_object() {
+                    for (mk, mv) in m {
+                        let mcampo = norm_nombre(mk);
+                        match param_de_json(mv) {
+                            Some(pv) => self.aplicar_campo_material(clave, &mcampo, &pv),
+                            None => self.error(
+                                clave,
+                                format!("campo material {mk} no es num|str|bool|[nums]"),
+                            ),
+                        }
+                    }
+                    continue;
+                }
+            }
+            match param_de_json(v) {
+                Some(pv) => self.aplicar_campo(clave, &campo, &pv),
+                None => self.error(clave, format!("campo obj {k} no es num|str|bool|[nums]")),
+            }
+        }
+    }
+    fn aplicar_campo_material(&mut self, clave: &str, campo: &str, valor: &ParamValue) {
+        match campo {
+            "base" | "color" => match color_lineal_de(valor) {
+                Some(c) => self.base = Some(c),
+                None => self.error(clave, "material base debe ser [r,g,b], #rrggbb o nombre".into()),
+            },
+            "metalness" | "metalico" => self.metalness = f64_de(valor).map(|v| v as f32),
+            "roughness" | "rugosidad" => self.roughness = f64_de(valor).map(|v| v as f32),
+            "opacidad" | "opacity" => self.opacidad = f64_de(valor).map(|v| v as f32),
+            "emisivo" | "emissive" => match color_lineal_de(valor) {
+                Some(c) => self.emisivo = Some(c),
+                None => self.error(clave, "material emisivo debe ser color".into()),
+            },
+            otro => self.error(clave, format!("campo material desconocido: {otro}")),
+        }
+    }
+    fn aplicar_campo(&mut self, clave: &str, campo: &str, valor: &ParamValue) {
+        match campo {
+            "primitiva" | "primitive" | "tipo" | "kind" | "type" => match texto(valor) {
+                Some(t) => self.primitiva = Some(norm_nombre(t)),
+                None => self.error(clave, "obj primitiva debe ser texto".into()),
+            },
+            "material" => match texto(valor) {
+                Some(t) => self.material = Some(norm_nombre(t)),
+                None => match color_lineal_de(valor) {
+                    Some(c) => self.base = Some(c),
+                    None => self.error(
+                        clave,
+                        "obj material debe ser nombre (mate/metal/cristal/oro…) o color".into(),
+                    ),
+                },
+            },
+            "color" => match color_lineal_de(valor) {
+                Some(c) => self.base = Some(c),
+                None => self.error(clave, "obj color debe ser [r,g,b], #rrggbb o nombre".into()),
+            },
+            "pos" | "posicion" | "position" => match nums3_de(valor) {
+                Some(v) => self.pos = Some(v),
+                None => self.error(clave, "obj pos debe ser [x,y,z]".into()),
+            },
+            "escala" | "scale" => match nums_de(valor) {
+                Some(n) if n.len() == 1 => self.escala = Some([n[0]; 3]),
+                Some(n) if n.len() == 3 => self.escala = Some([n[0], n[1], n[2]]),
+                _ => self.error(clave, "obj escala debe ser num o [x,y,z]".into()),
+            },
+            "rotacion" | "rotation" => match nums3_de(valor) {
+                Some(v) => self.rotacion = Some(v),
+                None => self.error(clave, "obj rotacion debe ser [x,y,z] grados".into()),
+            },
+            "radio" | "radius" => self.radio = f64_de(valor),
+            "alto" | "height" => self.alto = f64_de(valor),
+            "tamano" | "size" => self.tamano = nums_de(valor),
+            "opacidad" | "opacity" => self.opacidad = f64_de(valor).map(|v| v as f32),
+            "metalness" | "metalico" => self.metalness = f64_de(valor).map(|v| v as f32),
+            "roughness" | "rugosidad" => self.roughness = f64_de(valor).map(|v| v as f32),
+            "emisivo" | "emissive" => match color_lineal_de(valor) {
+                Some(c) => self.emisivo = Some(c),
+                None => self.error(clave, "obj emisivo debe ser color".into()),
+            },
+            "inicio" | "start" => match cuadro_de(valor) {
+                Some(v) => self.inicio = Some(v),
+                None => self.error(clave, "obj inicio debe ser cuadro >=0".into()),
+            },
+            "fin" | "end" => match cuadro_de(valor) {
+                Some(v) => self.fin = Some(v),
+                None => self.error(clave, "obj fin debe ser cuadro >=0".into()),
+            },
+            "duracion" | "frames" => match cuadro_de(valor).filter(|v| *v > 0) {
+                Some(v) => self.duracion = Some(v),
+                None => self.error(clave, "obj duracion debe ser cuadros >0".into()),
+            },
+            otro => self.error(
+                clave,
+                format!("campo obj desconocido: {otro} (primitiva/material/pos/escala/color/inicio/fin)"),
+            ),
+        }
+    }
+}
+
+fn blend_de(nombre: &str) -> Option<motion::Blend> {
+    use motion::Blend::*;
+    Some(match nombre {
+        "normal" => Normal,
+        "multiplicar" | "multiply" => Multiply,
+        "pantalla" | "screen" => Screen,
+        "superponer" | "overlay" => Overlay,
+        "sumar" | "add" => Add,
+        "diferencia" | "difference" => Difference,
+        "oscurecer" | "darken" => Darken,
+        "aclarar" | "lighten" => Lighten,
+        "tono" | "hue" => Hue,
+        "saturacion" | "saturation" => Saturation,
+        "color" => Color,
+        "luminosidad" | "luminosity" => Luminosity,
+        _ => return None,
+    })
+}
+
+/// Capa parcial -> capas motion reales. `Err(motivo)` abstiene
+/// todas sus claves; los defaults usados van en el detalle.
+fn resolver_capa(
+    p: &Project,
+    e: &CapaParcial,
+) -> std::result::Result<Vec<motion::Layer>, String> {
+    if e.desactivada {
+        return Ok(vec![]);
+    }
+    let total = duracion_proyecto(p);
+    if !e.capas_json.is_empty() || e.capa_json.is_some() {
+        let mut capas = e.capas_json.clone();
+        if let Some(c) = &e.capa_json {
+            capas.push(c.clone());
+        }
+        for capa in &mut capas {
+            if capa.id.is_empty() {
+                capa.id = e.id.clone();
+            }
+            if let Some(i) = e.inicio {
+                capa.start = i;
+            }
+            if let Some(f) = e.fin {
+                capa.end = f;
+            }
+            if capa.start >= capa.end || capa.end > total {
+                return Err(format!(
+                    "capa JSON {} con rango [{}, {}) fuera de la línea ({total} cuadros)",
+                    capa.id, capa.start, capa.end
+                ));
+            }
+        }
+        motion::Scene {
+            layers: capas.clone(),
+            shutter: 0.0,
+            temporal_samples: 1,
+        }
+        .validate()
+        .map_err(|err| format!("capa JSON inválida para el motor motion: {err}"))?;
+        return Ok(capas);
+    }
+    let (inicio, fin) = rango_resuelto(p, &e.tgt, e.inicio, e.fin, e.duracion)?;
+    let tipo = e
+        .tipo
+        .clone()
+        .unwrap_or_else(|| if e.texto.is_some() { "texto".into() } else { "solido".into() });
+    let opacidad = e.opacidad.unwrap_or(1.0).clamp(0.0, 1.0);
+    let color = e.color.unwrap_or([1.0, 1.0, 1.0]);
+    let blend = match &e.blend {
+        Some(b) => blend_de(b).ok_or_else(|| {
+            format!("blend desconocido: {b} (normal/multiplicar/pantalla/superponer/sumar…)")
+        })?,
+        None => motion::Blend::Normal,
+    };
+    let x = e.x.unwrap_or(0.0);
+    let y = e.y.unwrap_or(0.0);
+    // Keyframes kf:<prop>@<frame> -> Scalar animado (frame local a la capa).
+    let escalar = |prop: &str, base: f32| -> motion::Scalar {
+        let mut ks: Vec<(u64, f32)> = e.kfs.iter()
+            .filter(|(p, _, _)| p == prop).map(|(_, f, v)| (*f, *v)).collect();
+        if ks.is_empty() { return motion::Scalar::Constant(base); }
+        ks.sort_by_key(|(f, _)| *f);
+        ks.dedup_by_key(|(f, _)| *f);
+        motion::Scalar::Animated(ks.into_iter()
+            .map(|(frame, value)| motion::Key { frame, value, bezier: [0.0, 0.0, 1.0, 1.0] })
+            .collect())
+    };
+    if !(-4.0..=4.0).contains(&x) || !(-4.0..=4.0).contains(&y) {
+        return Err("layer x/y fuera de [-4,4] (unidades de alto de lienzo)".into());
+    }
+    if tipo == "texto" || tipo == "text" || tipo == "titulo" || tipo == "title" {
+        let texto = e.texto.clone().unwrap_or_else(|| e.id.clone());
+        let alto = match (e.alto, e.ancho) {
+            (Some(a), _) => a,
+            (None, Some(ancho)) => {
+                ancho / (motion::mapa::AVANCE_PUB * texto.chars().count().max(1) as f32)
+            }
+            (None, None) => 0.12,
+        };
+        if !(0.001..=2.0).contains(&alto) {
+            return Err("layer texto alto fuera de [0.001,2] (unidades de alto)".into());
+        }
+        let capa = motion::mapa::capa_texto(
+            &e.id,
+            &texto,
+            escalar("x", x),
+            escalar("y", y),
+            alto,
+            color,
+            e.grosor.unwrap_or(0.008).clamp(0.0001, 0.04),
+            inicio,
+            fin,
+            escalar("opacidad", opacidad),
+            blend,
+        )
+        .map_err(|err| format!("capa de texto no resoluble: {err}"))?;
+        return Ok(vec![capa]);
+    }
+    if tipo == "precomp" || tipo == "composicion" {
+        return Err(
+            "precomp sin contenido no se finge como sólido: usa tipo solido/texto/elipse \
+             con color/texto, o la composición del panel Motion"
+                .into(),
+        );
+    }
+    let (ancho_def, alto_def) = match tipo.as_str() {
+        "elipse" | "ellipse" | "circulo" | "circle" | "ovalo" | "triangulo" | "triangle"
+        | "poligono" | "polygon" => (0.5, 0.5),
+        "linea" | "line" => (0.8, 0.02),
+        _ => (0.8, 0.45),
+    };
+    let ancho = e.ancho.unwrap_or(ancho_def);
+    let alto = e.alto.unwrap_or(alto_def);
+    if !(0.001..=8.0).contains(&ancho) || !(0.001..=8.0).contains(&alto) {
+        return Err("layer ancho/alto fuera de [0.001,8] (unidades de alto de lienzo)".into());
+    }
+    let shape = match tipo.as_str() {
+        "solido" | "solid" | "rectangulo" | "rect" | "caja" | "plate" | "fondo" | "humo"
+        | "smoke" | "degradado" | "gradiente" | "gradient" => motion::Shape::RoundedRect {
+            radius: e.radio.unwrap_or(0.05).clamp(0.0, 0.5),
+        },
+        "elipse" | "ellipse" | "circulo" | "circle" | "ovalo" => motion::Shape::Ellipse,
+        "linea" | "line" => motion::Shape::Line {
+            width: e.grosor.unwrap_or(alto).clamp(0.001, 1.0),
+        },
+        "triangulo" | "triangle" | "poligono" | "polygon" => motion::Shape::Polygon {
+            points: vec![[0.0, -0.5], [0.5, 0.5], [-0.5, 0.5]],
+        },
+        otro => {
+            return Err(format!(
+                "tipo de capa desconocido: {otro} (solido/elipse/linea/texto/humo/degradado/triangulo)"
+            ))
+        }
+    };
+    let paint = match tipo.as_str() {
+        "humo" | "smoke" => motion::Paint::Humo {
+            rgb: color,
+            densidad: e.densidad.or(e.opacidad).unwrap_or(0.7).clamp(0.05, 1.0),
+            semilla: (p.seed ^ hash_id(&e.id)) as u32,
+        },
+        "degradado" | "gradiente" | "gradient" => motion::Paint::Linear {
+            from: color,
+            to: e.color2.unwrap_or([1.0, 1.0, 1.0]),
+            angle: e.angulo.unwrap_or(0.0),
+        },
+        _ => motion::Paint::Solid { rgb: color },
+    };
+    let capa = motion::Layer {
+        id: e.id.clone(),
+        start: inicio,
+        end: fin,
+        shape,
+        paint,
+        x: escalar("x", x),
+        y: escalar("y", y),
+        width: escalar("ancho", ancho),
+        height: escalar("alto", alto),
+        rotation: escalar("rotacion", e.rotacion.unwrap_or(0.0)),
+        opacity: escalar("opacidad", opacidad),
+        blend,
+    };
+    motion::Scene {
+        layers: vec![capa.clone()],
+        shutter: 0.0,
+        temporal_samples: 1,
+    }
+    .validate()
+    .map_err(|err| format!("capa inválida para el motor motion: {err}"))?;
+    Ok(vec![capa])
+}
+
+enum DestinoEfecto {
+    Efecto(EfectoNativo),
+    Grano(GranoConsumo),
+    Pila(FxClipConsumo),
+}
+
+/// Tipo de pila `clip_fx` por nombre de superficie (es/en), el
+/// menú real del editor (38 tipos; grano y datamosh aparte).
+fn kind_pila(tipo: &str) -> Option<FxKind> {
+    use FxKind::*;
+    Some(match tipo {
+        "desenfoque" | "blur" => Blur,
+        "nitidez" | "sharpen" | "enfoque" => Sharpen,
+        "vineta" | "vignette" => Vignette,
+        "resplandor" | "bloom" | "brillo" => Bloom,
+        "sombra" | "shadow" => Shadow,
+        "contorno" | "outline" => Outline,
+        "pixelado" | "mosaico" | "mosaic" => Mosaic,
+        "espejo" | "mirror" => Mirror,
+        "caleidoscopio" | "kaleido" => Kaleido,
+        "aberracion" | "aberration" | "cromatica" => Aberration,
+        "miniatura" | "tilt" => Tilt,
+        "barril" | "barrel" => Barrel,
+        "destello" | "flare" => Flare,
+        "rayos" | "rays" => Rays,
+        "fuga" | "leak" | "fuga_de_luz" => Leak,
+        "lluvia" | "rain" => Rain,
+        "nieve" | "snow" => Snow,
+        "ceniza" | "ash" => Ash,
+        "ondas" | "onda" | "wave" => Wave,
+        "calor" | "heat" => Heat,
+        "desplazamiento" | "displace" => Displace,
+        "remolino" | "swirl" => Swirl,
+        "pellizco" | "pinch" => Pinch,
+        "vitral" | "glass" | "cristal" => Glass,
+        "glitch" => Glitch,
+        "vhs" => Vhs,
+        "crt" => Crt,
+        "oleo" | "oil" => Oil,
+        "acuarela" | "watercolor" => Watercolor,
+        "comic" => Comic,
+        "lapiz" | "sketch" | "dibujo" => Sketch,
+        "ascii" | "trama" => Ascii,
+        "neon" => Neon,
+        "solido" | "solid" | "color_solido" => Solid,
+        "degradado" | "gradiente" | "gradient" => Gradient,
+        "barras" | "bars" => Bars,
+        _ => return None,
+    })
+}
+
+/// Nodo/fx parcial -> efecto real. Cantidad ausente = cantidad
+/// por defecto declarada del motor para ese tipo.
+fn resolver_efecto(
+    p: &Project,
+    e: &EfectoParcial,
+) -> std::result::Result<(DestinoEfecto, String), String> {
+    let tipo = e.tipo.clone().ok_or(
+        "nodo sin tipo: falta node:<id>:tipo (keying/mascara/grano/desenfoque/vineta…)",
+    )?;
+    let (inicio, fin) = rango_resuelto(p, &e.tgt, e.inicio, e.fin, e.duracion)?;
+    let cantidad = e.cantidad.map(|c| c.clamp(0.0, 1.0));
+    match tipo.as_str() {
+        "grano" | "grain" => {
+            let c = cantidad.unwrap_or(0.3);
+            Ok((
+                DestinoEfecto::Grano(GranoConsumo {
+                    cantidad: c,
+                    semilla: p.seed ^ hash_id(&format!("{}:{}", e.tgt, e.id)),
+                    inicio,
+                    fin,
+                }),
+                format!("grano determinista cantidad {c:.2} en [{inicio}, {fin})"),
+            ))
+        }
+        "keying" | "croma" | "chroma" | "chroma_key" | "pantalla_verde" | "pantalla_azul" => {
+            let mut keyer = Keyer::default();
+            if tipo == "pantalla_azul" {
+                keyer.mode = KeyMode::Chroma { key: [0, 0, 255] };
+            }
+            if let Some(c) = e.color {
+                keyer.mode = KeyMode::Chroma { key: c };
+            }
+            // cantidad 0.5 = umbral calibrado del motor (180‰).
+            keyer.threshold = match e.umbral {
+                Some(u) => (u.clamp(0.0, 1.0) * 1000.0).round() as u16,
+                None => (cantidad.unwrap_or(0.5) * 360.0).round() as u16,
+            };
+            if let Some(s) = e.suavidad {
+                keyer.softness = (s.clamp(0.0, 1.0) * 1000.0).round() as u16;
+            }
+            if let Some(pluma) = e.pluma {
+                keyer.feather_px = pluma.round().clamp(0.0, 8.0) as u8;
+            }
+            keyer.invert = e.invertir.unwrap_or(false);
+            if !keyer.valid() {
+                return Err("keying fuera de cotas del motor".into());
+            }
+            Ok((
+                DestinoEfecto::Efecto(EfectoNativo {
+                    inicio,
+                    fin,
+                    keyer: Some(keyer),
+                    mascara: None,
+                    mascara_trackeada: None,
+                }),
+                format!(
+                    "keying croma umbral {}‰ en [{inicio}, {fin}) sobre negro declarado",
+                    keyer.threshold
+                ),
+            ))
+        }
+        "luma" | "luma_key" | "clave_luma" => {
+            let alto = (cantidad.unwrap_or(0.5) * 1000.0).round() as u16;
+            let bajo = e
+                .umbral
+                .map(|u| (u.clamp(0.0, 1.0) * 1000.0).round() as u16)
+                .unwrap_or(0)
+                .min(alto);
+            let keyer = Keyer {
+                mode: KeyMode::Luma { low: bajo, high: alto },
+                softness: e
+                    .suavidad
+                    .map(|s| (s.clamp(0.0, 1.0) * 1000.0).round() as u16)
+                    .unwrap_or(100),
+                invert: e.invertir.unwrap_or(false),
+                ..Keyer::default()
+            };
+            Ok((
+                DestinoEfecto::Efecto(EfectoNativo {
+                    inicio,
+                    fin,
+                    keyer: Some(keyer),
+                    mascara: None,
+                    mascara_trackeada: None,
+                }),
+                format!("keying luma banda [{bajo}, {alto}]‰ en [{inicio}, {fin})"),
+            ))
+        }
+        "mascara" | "mask" | "rotoscopia" | "roto" | "pluma" => {
+            let x = e.x.unwrap_or(0.0);
+            let y = e.y.unwrap_or(0.0);
+            let ancho = e.ancho.or(cantidad).unwrap_or(0.5);
+            let alto = e.alto.unwrap_or(1.0);
+            if !(0.0..=2.0).contains(&ancho) || !(0.0..=2.0).contains(&alto) || ancho == 0.0 || alto == 0.0 {
+                return Err("máscara ancho/alto fuera de (0,2] (fracción del cuadro)".into());
+            }
+            let opacidad = if e.ancho.is_some() {
+                cantidad.map(|c| (c * 1000.0).round() as u16).unwrap_or(1000)
+            } else {
+                1000
+            };
+            let mascara = FeatherMask {
+                shape: Roto {
+                    keys: vec![RotoKey {
+                        frame: 0,
+                        points: vec![
+                            [x, y],
+                            [x + ancho, y],
+                            [x + ancho, y + alto],
+                            [x, y + alto],
+                        ],
+                    }],
+                    feather: 0.0,
+                    invert: e.invertir.unwrap_or(false),
+                },
+                feather_milli_px: e
+                    .pluma
+                    .map(|pl| (pl.clamp(0.0, 256.0) * 1000.0).round() as u32)
+                    .unwrap_or(0),
+                expand_milli_px: 0,
+                opacity: opacidad,
+            };
+            if !mascara.valid() {
+                return Err("máscara fuera de cotas del motor (rectángulo/pluma/opacidad)".into());
+            }
+            Ok((
+                DestinoEfecto::Efecto(EfectoNativo {
+                    inicio,
+                    fin,
+                    keyer: None,
+                    mascara: Some(mascara),
+                    mascara_trackeada: None,
+                }),
+                format!(
+                    "máscara rect [{x:.2},{y:.2} {ancho:.2}x{alto:.2}] en [{inicio}, {fin}) sobre negro declarado"
+                ),
+            ))
+        }
+        "datamosh" | "mosh" => Err(
+            "datamosh exige el historial temporal de la fuente del puente; desde params \
+             no se simula: usa otro fx de la pila o el datamosh del editor"
+                .into(),
+        ),
+        otro => {
+            let Some(kind) = kind_pila(otro) else {
+                return Err(format!(
+                    "tipo de nodo/efecto desconocido: {otro} (keying/luma/mascara/grano o pila: \
+                     desenfoque/nitidez/vineta/resplandor/pixelado/espejo/glitch/vhs/neon…)"
+                ));
+            };
+            if e.invertir == Some(true) {
+                return Err(format!("invertir no aplica al efecto de pila {otro}"));
+            }
+            let mut fx = clip_fx::Fx {
+                kind,
+                ..Default::default()
+            };
+            if let Some(c) = cantidad {
+                fx.mix = (c * 1000.0).round() as u16;
+                fx.amount = (c * 1000.0).round() as i16;
+                fx.radius = (4.0 + c * 20.0).round() as u16;
+            }
+            if let Some(r) = e.radio {
+                fx.radius = if r <= 1.0 {
+                    (r.clamp(0.0, 1.0) * 1000.0).round() as u16
+                } else {
+                    r.round().clamp(0.0, 250.0) as u16
+                };
+            }
+            if let Some(c) = e.color {
+                fx.color = c;
+            }
+            fx.seed = (p.seed ^ hash_id(&format!("{}:{}", e.tgt, e.id))) as u32;
+            if !fx.valid() {
+                return Err(format!("efecto de pila {otro} fuera de cotas del motor"));
+            }
+            Ok((
+                DestinoEfecto::Pila(FxClipConsumo { inicio, fin, fx }),
+                format!(
+                    "efecto de pila {otro} mezcla {}‰ en [{inicio}, {fin}) (mismo clip_fx del editor)",
+                    fx.mix
+                ),
+            ))
+        }
+    }
+}
+
+fn aplicar_material_nombre(m: &mut Material, nombre: &str) -> std::result::Result<(), String> {
+    match nombre {
+        "mate" | "matt" | "plastico" | "plastic" => {
+            m.metalness = 0.0;
+            m.roughness = 0.6;
+        }
+        "metal" | "metalico" | "metallic" => {
+            m.metalness = 0.9;
+            m.roughness = 0.3;
+        }
+        "brillante" | "glossy" | "pulido" => {
+            m.metalness = 0.1;
+            m.roughness = 0.12;
+        }
+        "rugoso" | "rough" | "piedra" => {
+            m.metalness = 0.0;
+            m.roughness = 0.95;
+        }
+        "cristal" | "vidrio" | "glass" | "transparente" => {
+            m.metalness = 0.0;
+            m.roughness = 0.08;
+            m.opacidad = 0.35;
+        }
+        "emisivo" | "neon" | "luminoso" => {
+            m.emisivo = m.base;
+            m.roughness = 0.4;
+        }
+        "oro" | "gold" => {
+            m.base = [0.8, 0.5, 0.1];
+            m.metalness = 1.0;
+            m.roughness = 0.25;
+        }
+        "plata" | "silver" => {
+            m.base = [0.6, 0.6, 0.65];
+            m.metalness = 1.0;
+            m.roughness = 0.2;
+        }
+        "cobre" | "copper" => {
+            m.base = [0.6, 0.25, 0.12];
+            m.metalness = 1.0;
+            m.roughness = 0.3;
+        }
+        "ceramica" => {
+            m.metalness = 0.0;
+            m.roughness = 0.35;
+        }
+        "madera" | "wood" => {
+            m.base = [0.15, 0.07, 0.03];
+            m.metalness = 0.0;
+            m.roughness = 0.8;
+        }
+        otro => {
+            return Err(format!(
+                "material desconocido: {otro} (mate/metal/brillante/cristal/emisivo/oro/plata/cobre/ceramica/madera o color)"
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// Objeto parcial -> objeto 3D real + rango de su escena.
+fn resolver_objeto(
+    p: &Project,
+    e: &ObjetoParcial,
+) -> std::result::Result<Option<(Objeto, (u64, u64), String)>, String> {
+    if e.desactivado {
+        return Ok(None);
+    }
+    let primitiva = e.primitiva.clone().ok_or(
+        "objeto 3D sin primitiva: falta obj:<id>:primitiva (cubo/esfera/cilindro/cono/toro/plano)",
+    )?;
+    let (inicio, fin) = rango_resuelto(p, &e.tgt, e.inicio, e.fin, e.duracion)?;
+    let geometria = match primitiva.as_str() {
+        "cubo" | "cube" | "caja" | "box" => Geometria::Cubo {
+            tamano: match &e.tamano {
+                Some(t) if t.len() == 3 => [t[0], t[1], t[2]],
+                Some(t) if t.len() == 1 => [t[0]; 3],
+                _ => [1.0; 3],
+            },
+            subdiv: 1,
+        },
+        "esfera" | "sphere" | "bola" | "ball" => Geometria::Esfera {
+            radio: e.radio.unwrap_or(0.8),
+            segmentos: 32,
+            anillos: 16,
+        },
+        "cilindro" | "cylinder" => Geometria::Cilindro {
+            radio: e.radio.unwrap_or(0.6),
+            alto: e.alto.unwrap_or(1.2),
+            segmentos: 32,
+            tapas: true,
+        },
+        "cono" | "cone" => Geometria::Cono {
+            radio: e.radio.unwrap_or(0.7),
+            alto: e.alto.unwrap_or(1.2),
+            segmentos: 32,
+            tapa: true,
+        },
+        "toro" | "torus" | "anillo" | "dona" => Geometria::Toro {
+            mayor: e.radio.unwrap_or(0.7),
+            menor: 0.25,
+            segmentos: 32,
+            anillos: 16,
+        },
+        "plano" | "plane" | "suelo" => Geometria::Plano {
+            tamano: match &e.tamano {
+                Some(t) if t.len() >= 2 => [t[0], t[1]],
+                Some(t) if t.len() == 1 => [t[0]; 2],
+                _ => [2.0, 2.0],
+            },
+            subdiv: 1,
+        },
+        "mesh" | "malla" => {
+            return Err(
+                "mesh sin geometría no se inventa: declara primitiva \
+                 (cubo/esfera/cilindro/cono/toro/plano) o importa la malla en el panel 3D"
+                    .into(),
+            )
+        }
+        otro => {
+            return Err(format!(
+                "primitiva 3D desconocida: {otro} (cubo/esfera/cilindro/cono/toro/plano)"
+            ))
+        }
+    };
+    let mut material = Material::default();
+    if let Some(base) = e.base {
+        material.base = base;
+    }
+    if let Some(nombre) = &e.material {
+        aplicar_material_nombre(&mut material, nombre)?;
+        // El color explícito manda sobre el del material nombrado.
+        if let Some(base) = e.base {
+            material.base = base;
+            if nombre == "emisivo" || nombre == "neon" || nombre == "luminoso" {
+                material.emisivo = base;
+            }
+        }
+    }
+    if let Some(v) = e.metalness {
+        material.metalness = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = e.roughness {
+        material.roughness = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = e.opacidad {
+        material.opacidad = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = e.emisivo {
+        material.emisivo = v;
+    }
+    let escala = e.escala.unwrap_or([1.0; 3]);
+    if escala.iter().any(|s| *s == 0.0 || !s.is_finite()) {
+        return Err("obj escala debe ser no nula y finita".into());
+    }
+    let objeto = Objeto {
+        id: e.id.clone(),
+        nombre: String::new(),
+        padre: None,
+        geometria: Some(geometria),
+        material,
+        transform: Transform {
+            pos: e.pos.unwrap_or([0.0; 3]),
+            rot_deg: e.rotacion.unwrap_or([0.0; 3]),
+            scale: escala,
+        },
+        claves: vec![],
+        visible: true,
+        proyecta_sombra: false,
+        recibe_sombra: false,
+    };
+    Ok(Some((
+        objeto,
+        (inicio, fin),
+        format!(
+            "objeto 3D {primitiva} pos {:?} escala {:?} en escena [{inicio}, {fin})",
+            e.pos.unwrap_or([0.0; 3]),
+            escala
+        ),
+    )))
+}
+
+/// Resuelve la colección acumulada a opciones reales con recibo:
+/// cada clave aplicada o abstiene nombrada, ninguna en silencio.
+fn resolver_coleccion(
+    p: &Project,
+    coleccion: ColeccionParams,
+    opciones: &mut OpcionesNativas,
+    recibo: &mut ReciboConsumo,
+) {
+    // Capas motion (ids únicos en la escena: sufijo por destino).
+    let mut ids_capa: std::collections::BTreeSet<String> = opciones
+        .capas_motion
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    for (_, e) in &coleccion.capas {
+        abst_errores(recibo, &e.errores);
+        if e.desactivada {
+            ok_claves(recibo, &e.claves, "capa motion desactivada: no se compone");
+            continue;
+        }
+        match resolver_capa(p, e) {
+            Ok(capas) => {
+                let detalle = format!(
+                    "capa motion {} -> {} capa(s) en capas_motion",
+                    e.id,
+                    capas.len()
+                );
+                for mut capa in capas {
+                    if !ids_capa.insert(capa.id.clone()) {
+                        capa.id = format!("{}@{}", capa.id, e.tgt);
+                        ids_capa.insert(capa.id.clone());
+                    }
+                    opciones.capas_motion.push(capa);
+                }
+                ok_claves(recibo, &e.claves, &detalle);
+            }
+            Err(motivo) => abst_claves(recibo, &e.claves, &motivo),
+        }
+    }
+    // Nodos VFX y pila fx (bypass/desactivado = declarado, no compone).
+    for (_, e) in coleccion.nodos.iter().chain(coleccion.fxs.iter()) {
+        abst_errores(recibo, &e.errores);
+        if e.desactivado || e.bypass == Some(true) || !e.tiene_base {
+            ok_claves(
+                recibo,
+                &e.claves,
+                "efecto en bypass/desactivado o sin declarar: no se compone",
+            );
+            continue;
+        }
+        match resolver_efecto(p, e) {
+            Ok((destino, detalle)) => {
+                match destino {
+                    DestinoEfecto::Efecto(ef) => opciones.efectos.push(ef),
+                    DestinoEfecto::Grano(g) => opciones.grano.push(g),
+                    DestinoEfecto::Pila(f) => opciones.fx_clip.push(f),
+                }
+                ok_claves(recibo, &e.claves, &detalle);
+            }
+            Err(motivo) => abst_claves(recibo, &e.claves, &motivo),
+        }
+    }
+    // Objetos 3D agrupados por rango en escenas reales (cámara y
+    // luz por defecto declaradas: sol direccional + ambiente).
+    let mut grupos: BTreeMap<(u64, u64), Vec<(&ObjetoParcial, Objeto, String)>> =
+        BTreeMap::new();
+    for (_, e) in &coleccion.objetos {
+        abst_errores(recibo, &e.errores);
+        if e.desactivado {
+            ok_claves(recibo, &e.claves, "objeto 3D desactivado: no se compone");
+            continue;
+        }
+        match resolver_objeto(p, e) {
+            Ok(Some((objeto, rango, detalle))) => {
+                grupos.entry(rango).or_default().push((e, objeto, detalle));
+            }
+            Ok(None) => ok_claves(recibo, &e.claves, "objeto 3D desactivado: no se compone"),
+            Err(motivo) => abst_claves(recibo, &e.claves, &motivo),
+        }
+    }
+    for (i, ((inicio, fin), objetos)) in grupos.into_iter().enumerate() {
+        if i >= 8 {
+            for (e, _, _) in &objetos {
+                abst_claves(
+                    recibo,
+                    &e.claves,
+                    "presupuesto de escenas 3D simultáneas del motor: 8 rangos",
+                );
+            }
+            continue;
+        }
+        let escena = Escena {
+            start: inicio,
+            end: fin,
+            camara: Camara::default(),
+            luces: vec![
+                Luz {
+                    id: "sol".into(),
+                    tipo: LuzTipo::Direccional {
+                        dir: [-0.5, -1.0, -0.4],
+                        color: [1.0; 3],
+                        intensidad: 1.2,
+                        sombra: false,
+                    },
+                    claves_intensidad: vec![],
+                    claves: vec![],
+                },
+                Luz {
+                    id: "ambiente".into(),
+                    tipo: LuzTipo::Ambiente {
+                        color: [1.0; 3],
+                        intensidad: 0.35,
+                    },
+                    claves_intensidad: vec![],
+                    claves: vec![],
+                },
+            ],
+            objetos: objetos.iter().map(|(_, o, _)| o.clone()).collect(),
+            fondo: None,
+            muestras: 1,
+            res_sombra: 0,
+            opacidad: 1.0,
+        };
+        match escena.validar() {
+            Ok(()) => {
+                opciones.escenas3d.push(escena);
+                for (e, _, detalle) in &objetos {
+                    ok_claves(recibo, &e.claves, detalle);
+                }
+            }
+            Err(err) => {
+                for (e, _, _) in &objetos {
+                    abst_claves(
+                        recibo,
+                        &e.claves,
+                        &format!("escena 3D inválida para el motor: {err}"),
+                    );
+                }
+            }
+        }
+    }
 }
