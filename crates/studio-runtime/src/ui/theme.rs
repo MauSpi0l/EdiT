@@ -620,6 +620,11 @@ fn apply_if_enabled(ctx: &egui::Context, restyle: bool) {
     // el espacio negativo es parte de la grilla suiza.
     style.spacing.item_spacing = Vec2::new(ESPACIO_1, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, MEDIA);
+    // Menús acotados por defecto (el contenido además pasa por
+    // `components::menu_acotado`): ningún desplegable nace con el
+    // ancho de 400 de egui ni abarca la pantalla.
+    style.spacing.menu_width = crate::desktop_components::ANCHO_MAX_MENU;
+    style.spacing.menu_margin = egui::Margin::same(6);
     style.text_styles.insert(TextStyle::Small, FontId::proportional(SMALL_SIZE));
     style.text_styles.insert(TextStyle::Body, FontId::proportional(BODY_SIZE));
     style.text_styles.insert(TextStyle::Button, FontId::proportional(BODY_SIZE));

@@ -33,7 +33,7 @@ fn dialogue(ui: &mut egui::Ui, d: &mut Dialogue) {
         {
             d.duck_db = if d.duck_db > 0. { 0. } else { 12. };
         }
-        ui.menu_button("Ajustes", |ui| {
+        ui.menu_button("Ajustes", |ui| components::menu_acotado(ui, |ui| {
             ui.set_min_width(212.);
             ui.strong("Diálogo");
             ui.horizontal(|ui| {
@@ -75,7 +75,7 @@ fn dialogue(ui: &mut egui::Ui, d: &mut Dialogue) {
             if ui.button("Restablecer diálogo").clicked() {
                 *d = Dialogue::default();
             }
-        });
+        }));
     }
 }
 
@@ -130,7 +130,7 @@ impl Panel {
                 action = Some(MixAction::Version(None));
             }
             if self.version > 0 {
-                ui.menu_button(format!("Versiones · {}", self.version), |ui| {
+                ui.menu_button(format!("Versiones · {}", self.version), |ui| components::menu_acotado(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(154.)
                         .show(ui, |ui| {
@@ -141,7 +141,7 @@ impl Panel {
                                 }
                             }
                         });
-                });
+                }));
             }
         });
         if self

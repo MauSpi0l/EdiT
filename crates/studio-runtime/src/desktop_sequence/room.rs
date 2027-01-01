@@ -13,6 +13,145 @@ pub(super) enum Page {
     Graphics,
     Delivery,
 }
+/// Nombre llano para pintar (pie, entrega, inspector): sin ruta,
+/// sin extensión interna y sin la cola fea de los archivos que
+/// genera el propio programa (`production.studio.179875….json`,
+/// `Montaje-1735689600000.edit` → «Montaje»). Un nombre humano se
+/// conserva tal cual, recortado si es larguísimo.
+pub(super) fn nombre_limpio(crudo: &str) -> String {
+    let base = crudo
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(crudo)
+        .trim_matches(['"', '\'', '«', '»']);
+    // Segmentos por punto: fuera extensiones y marcas internas.
+    let mut partes: Vec<&str> = base.split('.').collect();
+    while partes.len() > 1 {
+        let ultimo = partes[partes.len() - 1].to_ascii_lowercase();
+        let interna = matches!(
+            ultimo.as_str(),
+            "studio" | "json" | "edit" | "journal" | "v2" | "sequence" | "baseline"
+                | "mp4" | "mov" | "mkv" | "webm" | "wav" | "mp3" | "png" | "jpg" | "jpeg"
+                | "otio" | "edl" | "srt" | "vtt" | "ttml" | "gif" | "y4m"
+        ) || (ultimo.len() >= 6 && ultimo.chars().all(|c| c.is_ascii_digit()));
+        if !interna {
+            break;
+        }
+        partes.pop();
+    }
+    // Una marca de tiempo en medio corta el nombre ahí: lo que
+    // sigue (`…179875….r3-f9`) es cola interna, no título.
+    if let Some(corte) = partes.iter().position(|s| {
+        s.len() >= 6 && s.chars().all(|c| c.is_ascii_digit())
+    }) {
+        partes.truncate(corte.max(1));
+    }
+    if partes.len() > 1 {
+        partes.retain(|s| {
+            !matches!(
+                s.to_ascii_lowercase().as_str(),
+                "studio" | "sequence" | "v2" | "journal" | "baseline"
+            )
+        });
+    }
+    let unido = partes.join(".");
+    // Cola de guión/guión bajo con marca de tiempo o hash: fuera.
+    let mut limpio = unido.as_str();
+    loop {
+        let Some((cabeza, cola)) = limpio.rsplit_once(['-', '_']) else {
+            break;
+        };
+        let marca = (cola.len() >= 6 && cola.chars().all(|c| c.is_ascii_digit()))
+            || (cola.len() >= 12 && cola.chars().all(|c| c.is_ascii_hexdigit()));
+        if !marca || cabeza.is_empty() {
+            break;
+        }
+        limpio = cabeza;
+    }
+    let limpio = limpio.trim().trim_matches(['-', '_', '.', ' ']);
+    // Genéricos de archivo interno: no son el nombre de tu montaje.
+    if limpio.chars().count() < 2
+        || matches!(
+            limpio.to_ascii_lowercase().as_str(),
+            "production" | "project" | "proyecto" | "baseline" | "untitled" | "sin titulo"
+                | "sin título"
+        )
+    {
+        return "Montaje".into();
+    }
+    if limpio.chars().count() > 32 {
+        let recorte: String = limpio.chars().take(31).collect();
+        format!("{}…", recorte.trim_end())
+    } else {
+        limpio.to_owned()
+    }
+}
+
+/// Nombre del proyecto abierto para el pie: la carpeta `.edit`
+/// manda sobre su `baseline.json` interior.
+pub(super) fn nombre_proyecto(ruta: &std::path::Path) -> String {
+    if ruta.file_name().is_some_and(|n| n == "baseline.json") {
+        if let Some(carpeta) = ruta.parent().and_then(|p| p.file_name()) {
+            return nombre_limpio(&carpeta.to_string_lossy());
+        }
+    }
+    nombre_limpio(&ruta.to_string_lossy())
+}
+
+/// Archivo de destino en llano, con su extensión de entrega:
+/// `…/fiesta-karen.mp4` → «fiesta-karen.mp4», sin la ruta.
+pub(super) fn nombre_archivo_limpio(ruta: &std::path::Path) -> String {
+    let nombre = nombre_limpio(&ruta.to_string_lossy());
+    match ruta.extension().and_then(|e| e.to_str()) {
+        Some(ext)
+            if matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "mov" | "mkv" | "webm" | "wav" | "mp3" | "png" | "jpg" | "jpeg"
+                    | "gif" | "y4m" | "srt" | "vtt" | "ttml" | "otio" | "edl"
+            ) =>
+        {
+            format!("{nombre}.{}", ext.to_ascii_lowercase())
+        }
+        _ => nombre,
+    }
+}
+
+/// Texto de estado para el pie: cualquier ruta que traiga un
+/// aviso o un error se pinta como nombre de archivo llano, nunca
+/// como camino completo. El texto original no se toca.
+pub(super) fn texto_pie_limpio(texto: &str) -> String {
+    texto
+        .split_whitespace()
+        .map(|token| {
+            let (antes, resto) = token.split_at(
+                token
+                    .char_indices()
+                    .find(|(_, c)| c.is_alphanumeric() || *c == '/' || *c == '\\')
+                    .map_or(token.len(), |(i, _)| i),
+            );
+            let corte = resto
+                .char_indices()
+                .rev()
+                .find(|(_, c)| c.is_alphanumeric())
+                .map_or(resto.len(), |(i, c)| i + c.len_utf8());
+            let (nucleo, despues) = resto.split_at(corte);
+            let feo = nucleo.contains(['/', '\\'])
+                || nucleo
+                    .split(['.', '-', '_'])
+                    .any(|s| s.len() >= 8 && s.chars().all(|c| c.is_ascii_digit()));
+            if feo && !nucleo.is_empty() {
+                format!(
+                    "{antes}{}{despues}",
+                    nombre_archivo_limpio(std::path::Path::new(nucleo))
+                )
+            } else {
+                token.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[derive(Default)]
 pub(super) struct Room {
     pub bin: library::Library,
@@ -300,7 +439,7 @@ impl Workspace {
     }
     /// Nuevo y Abrir viven en el menú Más, no en la barra.
     pub(super) fn acciones_proyecto(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.menu_button("Nuevo", |ui| {
+        ui.menu_button("Nuevo", |ui| components::menu_acotado(ui, |ui| {
             for (name, key) in [
                 ("Horizontal · 1080p", "16:9"),
                 ("Vertical · 1080p", "9:16"),
@@ -313,7 +452,7 @@ impl Workspace {
                     ui.close_menu();
                 }
             }
-        });
+        }));
         if suite::item_menu(ui, "Abrir")
             .on_hover_text("Ctrl+O · Selecciona baseline.json o un proyecto .studio.json")
             .clicked()
@@ -497,8 +636,9 @@ impl Workspace {
         self.request(ctx);
     }
     /// Pie mínimo: estado a la izquierda; a la derecha, en gris
-    /// pequeño, proyecto y formato. La ruta completa no se pinta:
-    /// vive en el hover del nombre y un clic la copia.
+    /// pequeño, proyecto y formato. Ni ruta ni nombre feo de
+    /// archivo interno se pintan (`nombre_limpio`,
+    /// `texto_pie_limpio`); un clic en el nombre copia la ruta.
     pub(super) fn bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.;
@@ -520,17 +660,17 @@ impl Workspace {
                     );
                 }
                 if let Some(path) = &self.opened {
-                    let nombre = path.file_stem().unwrap_or_default().to_string_lossy();
+                    let nombre = nombre_proyecto(path);
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(nombre.as_ref())
+                                RichText::new(&nombre)
                                     .size(11.)
                                     .color(crate::desktop_ui::tokens::MUTED),
                             )
                             .frame(false),
                         )
-                        .on_hover_text(format!("{}\nClic para copiar la ruta", path.display()))
+                        .on_hover_text("Clic para copiar la ruta del proyecto")
                         .clicked()
                     {
                         ui.ctx().copy_text(path.to_string_lossy().into_owned());
@@ -542,36 +682,91 @@ impl Workspace {
                         if ui.small_button("×").clicked() {
                             self.room.error = None;
                         }
+                        let limpio = texto_pie_limpio(&e);
                         ui.add(
-                            egui::Label::new(RichText::new(&e).color(Color32::LIGHT_RED))
+                            egui::Label::new(RichText::new(&limpio).color(Color32::LIGHT_RED))
                                 .truncate(),
                         )
-                        .on_hover_text(e);
+                        .on_hover_text(limpio);
                     } else if let Some(text) = self.room.notice.clone() {
                         if ui.small_button("×").clicked() {
                             self.room.notice = None;
                         }
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&text)
+                                RichText::new(texto_pie_limpio(&text))
                                     .color(crate::desktop_ui::tokens::ACCENT_TEXT),
                             )
                             .truncate(),
                         )
-                        .on_hover_text(text);
+                        .on_hover_text(texto_pie_limpio(&text));
                     } else {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&self.status)
+                                RichText::new(texto_pie_limpio(&self.status))
                                     .size(11.5)
                                     .color(crate::desktop_ui::tokens::MUTED),
                             )
                             .truncate(),
                         )
-                        .on_hover_text(&self.status);
+                        .on_hover_text(texto_pie_limpio(&self.status));
                     }
                 });
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests_pie {
+    use super::{nombre_archivo_limpio, nombre_limpio, nombre_proyecto, texto_pie_limpio};
+    use std::path::Path;
+
+    #[test]
+    fn pie_sin_ruta_ni_nombre_feo() {
+        // Archivos que genera el propio programa.
+        assert_eq!(
+            nombre_limpio("production.studio.1798757877210967479.journal"),
+            "Montaje"
+        );
+        assert_eq!(nombre_limpio("Montaje-1735689600000.edit"), "Montaje");
+        assert_eq!(
+            nombre_proyecto(Path::new(
+                "/home/mau/Proyectos/Fiesta de Karen.edit/baseline.json"
+            )),
+            "Fiesta de Karen"
+        );
+        assert_eq!(
+            nombre_proyecto(Path::new("/home/mau/demo/production.studio.json")),
+            "Montaje"
+        );
+        // Nombre humano: se conserva.
+        assert_eq!(nombre_limpio("Fiesta de KAREN"), "Fiesta de KAREN");
+        assert_eq!(nombre_limpio("boda-2026-final"), "boda-2026-final");
+        // Destino de entrega: archivo llano con extensión, sin ruta.
+        assert_eq!(
+            nombre_archivo_limpio(Path::new("/home/mau/Videos/fiesta-karen.mp4")),
+            "fiesta-karen.mp4"
+        );
+        assert_eq!(
+            nombre_archivo_limpio(Path::new(
+                "/tmp/production.studio.1798757877210967479.sequence.mp4"
+            )),
+            "Montaje.mp4"
+        );
+        // Avisos con ruta dentro: se pinta el archivo, no el camino.
+        assert_eq!(
+            texto_pie_limpio("Video exportado · 900 cuadros · /home/mau/Videos/fiesta.mp4"),
+            "Video exportado · 900 cuadros · fiesta.mp4"
+        );
+        assert_eq!(
+            texto_pie_limpio("Fotograma guardado · /tmp/x/production.studio.1798757877210967479.r3-f9.png"),
+            "Fotograma guardado · Montaje.png"
+        );
+        // Texto normal intacto, cifras cortas incluidas.
+        assert_eq!(
+            texto_pie_limpio("Cambio guardado · revisión 12"),
+            "Cambio guardado · revisión 12"
+        );
     }
 }

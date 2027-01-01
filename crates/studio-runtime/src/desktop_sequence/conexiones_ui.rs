@@ -38,7 +38,7 @@ impl Workspace {
                         "Aplicar intensidad a la luz ambiente 3D en vista previa y entrega",
                     );
                 }
-                ui.menu_button("Reemplazar con plantilla", |ui| {
+                ui.menu_button("Reemplazar con plantilla", |ui| components::menu_acotado(ui, |ui| {
                     for a in conexiones::catalogo_acoplamientos() {
                         if ui.button(a.nombre).on_hover_text(a.descripcion).clicked() {
                             if let Some(g) = conexiones::plantilla(a.id) {
@@ -47,7 +47,7 @@ impl Workspace {
                             ui.close_menu();
                         }
                     }
-                });
+                }));
                 egui::ScrollArea::vertical()
                     .max_height(330.)
                     .show(ui, |ui| {

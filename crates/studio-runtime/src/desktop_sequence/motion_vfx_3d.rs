@@ -3,8 +3,15 @@
 //! Pinta sobre el modelo probado `studio::superficie_motion_vfx_3d`:
 //! cada botón devuelve la operación existente del journal (mismo
 //! documento, selección, cursor y undo que el resto del editor).
-//! El inspector muestra solo el nodo/objeto activo; la IA no tiene
-//! ventana fingida: se pinta el estado MCP real y sus snippets.
+//!
+//! Reparto de pantalla (sin panel central de texto): una barra
+//! compacta de una fila (dominio + herramientas + menú de capas),
+//! el visor de programa protagonista y, junto a él, el lienzo del
+//! espacio —curvas en Motion, grafo en VFX, viewport en 3D— con
+//! el inspector solo de lo seleccionado debajo del lienzo. Todo
+//! menú es contenido (ancho/alto máximos con scroll): ninguno
+//! abarca la pantalla. La IA no tiene ventana fingida: se pinta
+//! el estado MCP real y sus snippets en el mismo dock acotado.
 use super::*;
 use douno_linear_render::scene3d::{ClaveObjeto, Geometria, Interpolacion, Material, Transform};
 use studio::superficie_motion_vfx_3d as ws;
@@ -59,9 +66,80 @@ impl Default for Panel {
 
 impl Panel {
     pub(super) fn fijar_dominio(&mut self, dominio: ws::DominioWs) { self.dominio = dominio; }
+    pub(super) fn dominio(&self) -> ws::DominioWs { self.dominio }
+    /// Hay algo seleccionado en el lienzo (nodo VFX/capa u objeto
+    /// 3D): solo entonces el inspector merece pantalla.
+    pub(super) fn tiene_seleccion(&self) -> bool {
+        self.nodo_activo.is_some() || self.objeto3d.is_some()
+    }
     fn id(&mut self, prefijo: &str, revision: u64) -> String {
         self.contador += 1;
         format!("{prefijo}:{revision}:{}", self.contador)
+    }
+}
+
+/// Ningún menú de estos espacios abarca la pantalla: ancho y alto
+/// máximos fijos con scroll interno, sea cual sea la ventana o
+/// cuántos objetos/nodos haya.
+pub(super) const MENU_ANCHO_MAX: f32 = components::ANCHO_MAX_MENU;
+pub(super) const MENU_ALTO_MAX: f32 = 280.;
+
+/// Botón de menú de estos espacios: el contenido acotado es el
+/// compartido ([`components::menu_acotado_hasta`]), solo con el
+/// alto más corto propio de Motion/VFX/3D.
+fn menu_boton_acotado<R>(
+    ui: &mut egui::Ui,
+    etiqueta: impl Into<egui::WidgetText>,
+    contenido: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    let mut salida = None;
+    ui.menu_button(etiqueta, |ui| {
+        salida = Some(components::menu_acotado_hasta(ui, MENU_ALTO_MAX, contenido));
+    });
+    salida
+}
+
+/// Reparto visor/lienzo de la columna central. Con ancho de sobra
+/// el lienzo va al lado del visor (ambos protagonistas, misma
+/// altura); en columna estrecha va debajo con alto acotado. El
+/// visor nunca baja del 54 % del ancho ni el lienzo abarca la
+/// columna entera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Reparto {
+    pub visor_ancho: f32,
+    pub visor_alto: f32,
+    /// (ancho, alto, al_lado) del lienzo; `None` sin lienzo (IA
+    /// usa el mismo dock, así que en la práctica siempre hay).
+    pub lienzo: Option<(f32, f32, bool)>,
+}
+
+pub(super) fn reparto_lienzo(ancho: f32, alto_visor: f32, dominio: ws::DominioWs) -> Reparto {
+    let ancho = ancho.max(80.);
+    let fraccion = match dominio {
+        // El grafo necesita más ancho que las curvas o el viewport.
+        ws::DominioWs::Vfx => 0.46,
+        ws::DominioWs::Motion => 0.40,
+        ws::DominioWs::TresD => 0.38,
+        ws::DominioWs::Ia => 0.34,
+    };
+    if ancho >= 880. {
+        let lienzo_ancho = (ancho * fraccion).clamp(320., 560.).min(ancho * 0.44);
+        Reparto {
+            visor_ancho: ancho - lienzo_ancho - 8.,
+            visor_alto: alto_visor.max(160.),
+            lienzo: Some((lienzo_ancho, alto_visor.max(160.), true)),
+        }
+    } else {
+        // Debajo: el lienzo sale del alto del visor, no se suma
+        // encima de la timeline; el visor conserva ≥160 px.
+        let lienzo_alto = (alto_visor * 0.42)
+            .clamp(168., 260.)
+            .min((alto_visor - 168.).max(120.));
+        Reparto {
+            visor_ancho: ancho,
+            visor_alto: (alto_visor - lienzo_alto - 8.).max(160.),
+            lienzo: Some((ancho, lienzo_alto, false)),
+        }
     }
 }
 
@@ -130,7 +208,101 @@ impl Workspace {
         }
     }
 
-    pub(super) fn ws_motion_vfx_3d(
+    /// Barra única de una fila sobre el visor: dominio, las
+    /// herramientas del gráfico (solo Motion) y el menú contenido
+    /// de capas en el cursor. Devuelve el gráfico elegido en el
+    /// menú como (dueño, título), igual que la antigua fila de
+    /// botones «Gráficos en cursor».
+    pub(super) fn ws_mv3d_barra(
+        &mut self,
+        ui: &mut egui::Ui,
+        busy: bool,
+    ) -> Option<(String, String)> {
+        let mut estado = self.ws_mv3d.clone();
+        let mut elegido = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.;
+            for dominio in ws::DominioWs::TODOS {
+                ui.selectable_value(&mut estado.dominio, dominio, dominio.etiqueta());
+            }
+            if estado.dominio == ws::DominioWs::Motion {
+                components::separador_vertical(ui, 24.);
+                for (tool, name) in [
+                    (GraphicTool::Move, "Mover"),
+                    (GraphicTool::Scale, "Escalar"),
+                    (GraphicTool::Rotate, "Girar"),
+                    (GraphicTool::Tilt, "Inclinar 3D"),
+                    (GraphicTool::Depth, "Profundidad 3D"),
+                ] {
+                    ui.add_enabled_ui(!busy && self.graphic_gesture.is_none(), |ui| {
+                        if components::pestana_texto(
+                            ui,
+                            self.graphic_tool == tool,
+                            name,
+                            28.,
+                            12.5,
+                            false,
+                        )
+                        .on_hover_text("Alt+clic: recorrer capas · Shift: restricción/ajuste")
+                        .clicked()
+                        {
+                            self.graphic_tool = tool;
+                        }
+                    });
+                }
+            }
+            // Capas en el cursor: menú contenido, no fila de
+            // botones que crece con cada título.
+            let titulos: Vec<(String, String, String)> = self
+                .view
+                .as_ref()
+                .map(|v| {
+                    v.document
+                        .sequence
+                        .tracks
+                        .iter()
+                        .filter(|t| t.role == Role::Graphics)
+                        .flat_map(|t| &t.items)
+                        .filter(|title| {
+                            !title.locked
+                                && title.timeline.start.ticks <= self.frame as i64
+                                && (self.frame as i64) < title.timeline.end_exclusive.ticks
+                        })
+                        .filter_map(|title| match &title.source {
+                            Source::Composition(comp) => {
+                                v.document.sequence.compositions.get(comp).map(|c| {
+                                    (c.owner.clone(), title.id.clone(), c.text.clone())
+                                })
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ui.add_enabled_ui(!busy, |ui| {
+                menu_boton_acotado(ui, format!("Capas · {}", titulos.len()), |ui| {
+                    if titulos.is_empty() {
+                        ui.small("Sin gráficos en el cursor.");
+                    }
+                    for (owner, id, texto) in &titulos {
+                        if ui.selectable_label(false, texto).clicked() {
+                            elegido = Some((owner.clone(), id.clone()));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+        });
+        self.ws_mv3d = estado;
+        elegido
+    }
+
+    /// Dock del lienzo junto (o bajo) el visor: la superficie
+    /// visual manda —curvas, grafo o viewport— y debajo, en el
+    /// mismo dock acotado con scroll, solo el inspector de lo
+    /// seleccionado. Nunca un panel central de texto sobre el
+    /// visor ni un menú que abarque la pantalla.
+    pub(super) fn ws_mv3d_lienzo(
         &mut self,
         ui: &mut egui::Ui,
         busy: bool,
@@ -138,27 +310,26 @@ impl Workspace {
         seek: &mut bool,
     ) {
         let mut estado = self.ws_mv3d.clone();
-        ui.horizontal_wrapped(|ui| {
-            for dominio in ws::DominioWs::TODOS {
-                ui.selectable_value(&mut estado.dominio, dominio, dominio.etiqueta());
-            }
-        });
         let ctx = self.contexto_ws();
-        // Una idea dominante por espacio: el grafo VFX y el visor
-        // 3D mandan en alto; Motion, capas+curvas; IA, compacto.
-        let alto = match estado.dominio {
-            ws::DominioWs::Vfx | ws::DominioWs::TresD => 470.,
-            ws::DominioWs::Motion => 400.,
-            ws::DominioWs::Ia => 300.,
-        };
+        let alto = ui.available_height().max(160.);
+        // El lienzo se queda la mayor parte del dock; el inspector
+        // de la selección vive del resto con scroll.
+        let alto_lienzo = (alto * 0.58).clamp(168., 420.);
         egui::ScrollArea::vertical()
-            .id_salt("ws-motion-vfx-3d")
+            .id_salt("ws-motion-vfx-3d-lienzo")
+            .auto_shrink([false, false])
             .max_height(alto)
             .show(ui, |ui| {
                 ui.add_enabled_ui(!busy, |ui| match estado.dominio {
-                    ws::DominioWs::Motion => self.ws_motion(ui, &mut estado, &ctx, action, seek),
-                    ws::DominioWs::Vfx => self.ws_vfx(ui, &mut estado, &ctx, action),
-                    ws::DominioWs::TresD => self.ws_3d(ui, &mut estado, &ctx, busy, action, seek),
+                    ws::DominioWs::Motion => {
+                        self.ws_motion(ui, &mut estado, &ctx, action, seek, alto_lienzo)
+                    }
+                    ws::DominioWs::Vfx => {
+                        self.ws_vfx(ui, &mut estado, &ctx, action, alto_lienzo)
+                    }
+                    ws::DominioWs::TresD => {
+                        self.ws_3d(ui, &mut estado, &ctx, busy, action, seek, alto_lienzo)
+                    }
                     ws::DominioWs::Ia => self.ws_ia(ui, &mut estado, &ctx),
                 });
                 if !estado.aviso.is_empty() {
@@ -191,55 +362,67 @@ impl Workspace {
         ctx: &Contexto,
         action: &mut Option<Action>,
         seek: &mut bool,
+        alto_lienzo: f32,
     ) {
-        ui.strong("Capas");
-        if ctx.graficos.is_empty() && ws::capas_motion(&ctx.registros).is_empty() {
-            ui.small("Sin capas en el cursor.");
-        }
+        let capas = ws::capas_motion(&ctx.registros);
+        // Fila compacta: capas en menú contenido; el inspector de
+        // abajo es solo de la capa/clip seleccionado.
         ui.horizontal_wrapped(|ui| {
-            for (id, start, end, locked) in &ctx.graficos {
-                let elegido = self.aux_selection.as_deref() == Some(id.as_str());
+            menu_boton_acotado(
+                ui,
+                format!("Capas · {}", ctx.graficos.len() + capas.len()),
+                |ui| {
+                    if ctx.graficos.is_empty() && capas.is_empty() {
+                        ui.small("Sin capas en el cursor.");
+                    }
+                    for (id, start, end, locked) in &ctx.graficos {
+                        let elegido = self.aux_selection.as_deref() == Some(id.as_str());
+                        if ui
+                            .selectable_label(
+                                elegido,
+                                format!(
+                                    "{id} · {start}–{end}{}",
+                                    if *locked { " · bloqueada" } else { "" }
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.select_aux(id.clone());
+                            ui.close_menu();
+                        }
+                    }
+                    for capa in &capas {
+                        let elegido = estado.nodo_activo.as_deref() == Some(capa.id.as_str());
+                        if ui
+                            .selectable_label(
+                                elegido,
+                                format!(
+                                    "{} · {}",
+                                    ws::nombre_clase(&capa.clase),
+                                    if capa.enabled { "activa" } else { "en bypass" }
+                                ),
+                            )
+                            .clicked()
+                        {
+                            estado.nodo_activo = Some(capa.id.clone());
+                            ui.close_menu();
+                        }
+                    }
+                },
+            );
+            // Solo la capa seleccionada se inspecciona aquí.
+            if let Some(capa) = capas
+                .iter()
+                .find(|c| estado.nodo_activo.as_deref() == Some(c.id.as_str()))
+            {
+                ui.small(&capa.detalle);
                 if ui
-                    .selectable_label(
-                        elegido,
-                        format!(
-                            "{id} · {start}–{end}{}",
-                            if *locked { " · bloqueada" } else { "" }
-                        ),
-                    )
+                    .small_button(if capa.enabled {
+                        "Desactivar"
+                    } else {
+                        "Activar"
+                    })
                     .clicked()
-                {
-                    self.select_aux(id.clone());
-                }
-            }
-        });
-        for capa in ws::capas_motion(&ctx.registros) {
-            ui.horizontal_wrapped(|ui| {
-                let elegido = estado.nodo_activo.as_deref() == Some(capa.id.as_str());
-                if ui
-                    .selectable_label(
-                        elegido,
-                        format!(
-                            "{} · {}",
-                            ws::nombre_clase(&capa.clase),
-                            if capa.enabled { "activa" } else { "en bypass" }
-                        ),
-                    )
-                    .clicked()
-                {
-                    estado.nodo_activo = Some(capa.id.clone());
-                }
-                if elegido {
-                    ui.small(&capa.detalle);
-                }
-                if elegido
-                    && ui
-                        .small_button(if capa.enabled {
-                            "Desactivar"
-                        } else {
-                            "Activar"
-                        })
-                        .clicked()
                 {
                     *action = Some(Action::Edit {
                         ops: vec![Edit::SetPrimitiveEnabled {
@@ -248,17 +431,51 @@ impl Workspace {
                         }],
                     });
                 }
-            });
-        }
+            }
+        });
 
-        ui.strong("Propiedades ◆");
         let Some((clip_id, start, end, locked, fuente)) = &ctx.clip else {
+            // Lienzo aunque no haya clip: la curva manda, no un
+            // párrafo pidiendo selección.
+            motion::graph(
+                ui,
+                studio::timeline_effects::Interpolation::Linear,
+                alto_lienzo,
+            );
             ui.small("Elige un clip para animarlo.");
             self.ws_motion_expresion_plantilla(ui, estado, ctx, action, None);
             return;
         };
         let n = end.saturating_sub(*start);
         let at = self.frame.checked_sub(*start).filter(|f| *f < n);
+        // Lienzo protagonista: curvas de valor y velocidad +
+        // Bézier de la clave en el cursor (o de la primera clave
+        // del parámetro activo), antes que cualquier lista.
+        let param = estado.param_activo;
+        let clave_cursor = at.and_then(|at| {
+            self.motion.channels.get_mut(&param).and_then(|c| {
+                c.points
+                    .iter_mut()
+                    .find(|k| (if k.end { n.saturating_sub(1) } else { k.frame }) == at)
+            })
+        });
+        match clave_cursor {
+            Some(clave) => {
+                motion::easing(ui, &mut clave.ease, alto_lienzo);
+            }
+            None => {
+                let ease = self
+                    .motion
+                    .channels
+                    .get(&param)
+                    .and_then(|c| c.points.first())
+                    .map(|k| k.ease)
+                    .unwrap_or(studio::timeline_effects::Interpolation::Linear);
+                motion::graph(ui, ease, alto_lienzo);
+            }
+        }
+        // Inspector solo del clip seleccionado: propiedades ◆ en
+        // chips compactos bajo el lienzo.
         for propiedad in ws::propiedades_motion(&self.motion, at, n) {
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -294,32 +511,6 @@ impl Workspace {
                 }
             });
         }
-        // Curvas de valor y velocidad + Bézier de la clave en el
-        // cursor (o de la primera clave del parámetro activo).
-        let param = estado.param_activo;
-        let clave_cursor = at.and_then(|at| {
-            self.motion.channels.get_mut(&param).and_then(|c| {
-                c.points
-                    .iter_mut()
-                    .find(|k| (if k.end { n.saturating_sub(1) } else { k.frame }) == at)
-            })
-        });
-        match clave_cursor {
-            Some(clave) => {
-                motion::easing(ui, &mut clave.ease);
-            }
-            None => {
-                let ease = self
-                    .motion
-                    .channels
-                    .get(&param)
-                    .and_then(|c| c.points.first())
-                    .map(|k| k.ease)
-                    .unwrap_or(studio::timeline_effects::Interpolation::Linear);
-                motion::graph(ui, ease);
-                ui.small("Cursor sobre un ◆: Bézier.");
-            }
-        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -337,6 +528,7 @@ impl Workspace {
                 });
                 estado.aviso = "Motion aplicado.".into();
             }
+            ui.small("Cursor sobre un ◆: Bézier.");
         });
         self.ws_motion_expresion_plantilla(ui, estado, ctx, action, Some((*start, n)));
     }
@@ -426,10 +618,26 @@ impl Workspace {
         estado: &mut Panel,
         ctx: &Contexto,
         action: &mut Option<Action>,
+        alto_lienzo: f32,
     ) {
         let nodos = ws::nodos(&ctx.registros);
         if nodos.is_empty() {
-            ui.small("Sin nodos VFX. Aplica efectos desde el panel izquierdo.");
+            // Lienzo nodal vacío protagonista: el grafo es el
+            // espacio, aunque aún no tenga nodos.
+            let ancho = ui.available_width().max(120.);
+            let (rect, _) = ui.allocate_exact_size(
+                Vec2::new(ancho, alto_lienzo.clamp(168., 420.)),
+                egui::Sense::hover(),
+            );
+            ui.painter()
+                .rect_filled(rect, 4., Color32::from_rgb(9, 10, 13));
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Sin nodos VFX · aplica efectos desde el panel izquierdo",
+                egui::FontId::proportional(12.),
+                Color32::from_gray(150),
+            );
         } else {
             // Lienzo nodal: columnas por grupo, líneas en orden de pila.
             let grupos: Vec<ws::GrupoVfx> = ws::GrupoVfx::TODOS
@@ -442,7 +650,10 @@ impl Workspace {
                 .max()
                 .unwrap_or(1);
             let ancho = ui.available_width().max(120.);
-            let alto = 30. + filas as f32 * 48.;
+            // El grafo llena el lienzo del dock: las filas se
+            // reparten su alto en vez de amontonarse arriba.
+            let fila = ((alto_lienzo.clamp(168., 420.) - 30.) / filas as f32).clamp(40., 72.);
+            let alto = 30. + filas as f32 * fila;
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ancho, alto), egui::Sense::hover());
             let col = ancho / grupos.len() as f32;
             let centro = |nodo: &ws::NodoVfx| {
@@ -454,7 +665,7 @@ impl Workspace {
                     .unwrap_or(0);
                 egui::pos2(
                     rect.left() + col * c as f32 + col / 2.,
-                    rect.top() + 38. + f as f32 * 48.,
+                    rect.top() + 30. + fila / 2. + f as f32 * fila,
                 )
             };
             for (i, grupo) in grupos.iter().enumerate() {
@@ -481,7 +692,7 @@ impl Workspace {
             }
             for nodo in &nodos {
                 let c = centro(nodo);
-                let caja = Rect::from_center_size(c, Vec2::new((col - 10.).max(40.), 38.));
+                let caja = Rect::from_center_size(c, Vec2::new((col - 10.).max(40.), (fila - 10.).max(30.)));
                 let activo = estado.nodo_activo.as_deref() == Some(nodo.id.as_str());
                 if ui
                     .interact(
@@ -571,7 +782,7 @@ impl Workspace {
                             estado.aviso = "Solo activo; «Restaurar todo» reactiva.".into();
                         }
                     }
-                    ui.menu_button("···", |ui| {
+                    menu_boton_acotado(ui, "···", |ui| {
                         if ui
                             .add_enabled(
                                 ws::op_mover(&ctx.registros, &nodo.id, -1).is_some(),
@@ -632,7 +843,7 @@ impl Workspace {
                     *action = Some(Action::Edit { ops });
                 }
             }
-            ui.menu_button("Grafo", |ui| {
+            menu_boton_acotado(ui, "Grafo", |ui| {
                 if ui
                     .button("Conectar dominios")
                     .on_hover_text("Grafo canónico modulando la luz 3D en preview y entrega")
@@ -678,52 +889,83 @@ impl Workspace {
         busy: bool,
         action: &mut Option<Action>,
         seek: &mut bool,
+        alto_lienzo: f32,
     ) {
-        // Visor con gizmo existente (selección por píxel y asas).
+        // Lienzo protagonista: viewport con gizmo (selección por
+        // píxel y asas) antes que cualquier lista.
         self.escena3d.abrir();
-        self.escena3d_viewport(ui, busy, action, seek);
+        self.escena3d_viewport(ui, busy, action, seek, alto_lienzo);
+        // Selección única: elegir en el viewport inspecciona ese
+        // objeto; elegir en el menú mueve también el gizmo.
+        if let Some(objeto) = self.escena3d.objeto_actual().map(str::to_string) {
+            if estado.objeto3d.as_deref() != Some(objeto.as_str()) {
+                estado.objeto3d = Some(objeto);
+                estado.borrador3d = None;
+            }
+        }
         let pieza = studio::panel3d::pieza_en_frame(&ctx.registros, self.frame)
             .ok()
             .flatten();
         match pieza {
-            None => {
-                ui.small("Sin escena 3D en el cursor.");
-            }
+            None => {}
             Some((registro, pieza)) => {
-                ui.strong("Jerarquía");
-                for fila in ws::jerarquia(&pieza.escena) {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(fila.profundidad as f32 * 16.);
-                        let elegido = estado.objeto3d.as_deref() == Some(fila.id.as_str());
-                        if ui
-                            .selectable_label(
-                                elegido,
-                                format!(
-                                    "{}{}{}",
-                                    fila.nombre,
-                                    if fila.visible { "" } else { " · oculto" },
-                                    if fila.claves > 0 {
-                                        format!(" ◆{}", fila.claves)
+                // Jerarquía en menú contenido, no lista de texto
+                // ocupando el dock.
+                let filas = ws::jerarquia(&pieza.escena);
+                ui.horizontal_wrapped(|ui| {
+                    menu_boton_acotado(ui, format!("Objetos · {}", filas.len()), |ui| {
+                        for fila in &filas {
+                            ui.horizontal(|ui| {
+                                ui.add_space(fila.profundidad as f32 * 14.);
+                                let elegido =
+                                    estado.objeto3d.as_deref() == Some(fila.id.as_str());
+                                if ui
+                                    .selectable_label(
+                                        elegido,
+                                        format!(
+                                            "{}{}{}",
+                                            fila.nombre,
+                                            if fila.visible { "" } else { " · oculto" },
+                                            if fila.claves > 0 {
+                                                format!(" ◆{}", fila.claves)
+                                            } else {
+                                                String::new()
+                                            }
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    estado.objeto3d = Some(fila.id.clone());
+                                    estado.borrador3d = None;
+                                    self.escena3d.fijar_objeto(Some(fila.id.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .small_button(if fila.visible {
+                                        "Ocultar"
                                     } else {
-                                        String::new()
-                                    }
-                                ),
-                            )
-                            .clicked()
-                        {
-                            estado.objeto3d = Some(fila.id.clone());
-                            estado.borrador3d = None;
-                        }
-                        if ui
-                            .small_button(if fila.visible { "Ocultar" } else { "Mostrar" })
-                            .clicked()
-                        {
-                            let resultado =
-                                ws::op_visible_objeto(&registro, &pieza, &fila.id, !fila.visible);
-                            Self::aplicar(estado, action, resultado, "Visibilidad journalada.");
+                                        "Mostrar"
+                                    })
+                                    .clicked()
+                                {
+                                    let resultado = ws::op_visible_objeto(
+                                        &registro,
+                                        &pieza,
+                                        &fila.id,
+                                        !fila.visible,
+                                    );
+                                    Self::aplicar(
+                                        estado,
+                                        action,
+                                        resultado,
+                                        "Visibilidad journalada.",
+                                    );
+                                }
+                            });
                         }
                     });
-                }
+                });
+                // Inspector solo del objeto seleccionado.
                 self.ws_3d_inspector(ui, estado, ctx, &registro, &pieza, action, seek);
                 self.ws_3d_luces(ui, estado, &registro, &pieza, action);
             }
@@ -779,7 +1021,7 @@ impl Workspace {
                 }
             })
             .unwrap_or_else(|| "Raíz".into());
-        ui.menu_button(format!("Padre: {padre_nombre}"), |ui| {
+        menu_boton_acotado(ui, format!("Padre: {padre_nombre}"), |ui| {
             if ui
                 .selectable_label(objeto.padre.is_none(), "Raíz")
                 .clicked()
@@ -839,6 +1081,8 @@ impl Workspace {
                 .map(|g| g.nombre())
                 .unwrap_or("vacio");
             egui::ComboBox::from_id_salt("geometria-3d")
+                .width(180.)
+                .height(MENU_ALTO_MAX)
                 .selected_text(match actual {
                     "cubo" => "Cubo",
                     "esfera" => "Esfera",
@@ -849,7 +1093,7 @@ impl Workspace {
                     "malla_obj" => "Malla importada",
                     _ => "Vacío/grupo",
                 })
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| components::menu_acotado(ui, |ui| {
                     for (nombre, geometria) in [
                         (
                             "Cubo",
@@ -908,7 +1152,7 @@ impl Workspace {
                             borrador.geometria = geometria;
                         }
                     }
-                });
+                }));
         });
         ui.small("Material");
         ui.horizontal_wrapped(|ui| {
@@ -1132,17 +1376,22 @@ impl Workspace {
 
     // -------------------------------------------------------------- IA
     fn ws_ia(&mut self, ui: &mut egui::Ui, estado: &mut Panel, ctx: &Contexto) {
-        for dominio in ws::DominioWs::TODOS {
-            let contrato = ws::contrato_ia(dominio);
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(dominio.etiqueta());
-                ui.small(format!(
-                    "{} — vía {}",
-                    contrato.que_controla,
-                    contrato.herramientas.join(" · ")
-                ));
-            });
-        }
+        // Dock compacto: acciones primero; el detalle de contratos
+        // vive en un collapsing acotado por el scroll del dock,
+        // no como panel de texto sobre el visor.
+        ui.collapsing("Qué controla la IA en cada espacio", |ui| {
+            for dominio in ws::DominioWs::TODOS {
+                let contrato = ws::contrato_ia(dominio);
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(dominio.etiqueta());
+                    ui.small(format!(
+                        "{} — vía {}",
+                        contrato.que_controla,
+                        contrato.herramientas.join(" · ")
+                    ));
+                });
+            }
+        });
         let journal = self
             .opened
             .as_ref()
@@ -1203,9 +1452,45 @@ impl Workspace {
 
 #[cfg(test)]
 #[test]
+fn reparto_visor_lienzo_protagonistas_y_menus_contenidos() {
+    // Menús contenidos: nunca abarcan la pantalla.
+    assert!(MENU_ANCHO_MAX <= 320. && MENU_ALTO_MAX <= 280.);
+    for dominio in ws::DominioWs::TODOS {
+        // Columna ancha: lienzo al lado, visor ≥54 % del ancho y
+        // misma altura que el lienzo (ambos protagonistas).
+        let r = reparto_lienzo(1200., 500., dominio);
+        let (lw, lh, al_lado) = r.lienzo.expect("lienzo");
+        assert!(al_lado && r.visor_ancho >= 1200. * 0.54, "{dominio:?}: {r:?}");
+        assert!(lw <= 560. && lh == 500. && r.visor_alto == 500.);
+        assert!((r.visor_ancho + lw + 8. - 1200.).abs() < 0.1);
+        // Columna estrecha: lienzo debajo acotado, sale del alto
+        // del visor (no se suma sobre la timeline) y el visor
+        // conserva un mínimo útil.
+        let r = reparto_lienzo(700., 450., dominio);
+        let (lw, lh, al_lado) = r.lienzo.expect("lienzo");
+        assert!(!al_lado && lw == 700. && (120. ..=260.).contains(&lh), "{dominio:?}: {r:?}");
+        assert!(r.visor_alto >= 160. && r.visor_alto + lh + 8. <= 450. + 0.1);
+    }
+    // El grafo VFX recibe más ancho que el viewport 3D.
+    let vfx = reparto_lienzo(1200., 500., ws::DominioWs::Vfx).lienzo.unwrap().0;
+    let tres_d = reparto_lienzo(1200., 500., ws::DominioWs::TresD).lienzo.unwrap().0;
+    assert!(vfx > tres_d);
+    // Inspector solo selección.
+    let mut panel = Panel::default();
+    assert!(!panel.tiene_seleccion());
+    panel.nodo_activo = Some("nodo".into());
+    assert!(panel.tiene_seleccion());
+    panel.nodo_activo = None;
+    panel.objeto3d = Some("esfera".into());
+    assert!(panel.tiene_seleccion());
+}
+
+#[cfg(test)]
+#[test]
 fn espacios_motion_vfx_3d_ia_pintados_y_conmutables() {
-    // Los cuatro espacios se pintan en Gráficos y conmutar entre
-    // ellos no pierde cursor ni selección (mismo documento).
+    // Barra compacta + lienzo en su dock (derecha), sin panel
+    // central de texto sobre el visor. Conmutar entre espacios no
+    // pierde cursor ni selección (mismo documento).
     let dir = std::env::temp_dir().join(format!(
         "studio-ws-mv3d-{}-{}",
         std::process::id(),
@@ -1231,7 +1516,24 @@ fn espacios_motion_vfx_3d_ia_pintados_y_conmutables() {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut action = None;
                 let mut seek = false;
-                w.ws_motion_vfx_3d(ui, false, &mut action, &mut seek);
+                // Barra de una fila y, debajo, visor (izquierda,
+                // sin pintar aquí) + lienzo (derecha) según el
+                // reparto real de la columna.
+                assert!(w.ws_mv3d_barra(ui, false).is_none());
+                let reparto = reparto_lienzo(1200., 500., w.ws_mv3d.dominio());
+                let (lw, lh, al_lado) = reparto.lienzo.unwrap();
+                assert!(al_lado);
+                let lienzo_rect = Rect::from_min_size(
+                    egui::pos2(1600. - lw - 16., 64.),
+                    Vec2::new(lw, lh),
+                );
+                let mut hijo = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("mv3d-lienzo-test")
+                        .max_rect(lienzo_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                w.ws_mv3d_lienzo(&mut hijo, false, &mut action, &mut seek);
                 assert!(action.is_none(), "pintar no journala nada");
             });
         })
@@ -1249,14 +1551,28 @@ fn espacios_motion_vfx_3d_ia_pintados_y_conmutables() {
             .unwrap_or_else(|| panic!("«{label}» no está pintado en Gráficos"))
     };
     let salida = draw(&mut w, vec![]);
-    for label in ["Motion", "VFX nodal", "3D", "IA / MCP", "Capas"] {
-        punto(&salida, label);
+    for label in ["Motion", "VFX nodal", "3D", "IA / MCP", "Capas · 0", "Mover"] {
+        let pos = punto(&salida, label);
+        assert!(pos.y < 64., "«{label}» fuera de la barra: {pos:?}");
     }
-    for (label, dominio) in [
-        ("VFX nodal", ws::DominioWs::Vfx),
-        ("3D", ws::DominioWs::TresD),
-        ("IA / MCP", ws::DominioWs::Ia),
-        ("Motion", ws::DominioWs::Motion),
+    // El lienzo de curvas vive en el dock derecho, no en el centro.
+    for label in ["Valor", "Velocidad"] {
+        let pos = punto(&salida, label);
+        assert!(pos.x > 900., "«{label}» no está en el lienzo: {pos:?}");
+    }
+    for (label, dominio, en_lienzo) in [
+        (
+            "VFX nodal",
+            ws::DominioWs::Vfx,
+            "Sin nodos VFX · aplica efectos desde el panel izquierdo",
+        ),
+        ("3D", ws::DominioWs::TresD, "Abre un montaje."),
+        (
+            "IA / MCP",
+            ws::DominioWs::Ia,
+            "Qué controla la IA en cada espacio",
+        ),
+        ("Motion", ws::DominioWs::Motion, "Valor"),
     ] {
         let salida = draw(&mut w, vec![]);
         let pos = punto(&salida, label);
@@ -1277,6 +1593,12 @@ fn espacios_motion_vfx_3d_ia_pintados_y_conmutables() {
         assert_eq!(w.ws_mv3d.dominio, dominio, "pestaña {label}");
         assert_eq!(w.frame, 7);
         assert_eq!(w.selection.as_deref(), Some("clip-1"));
+        let salida = draw(&mut w, vec![]);
+        let pos = punto(&salida, en_lienzo);
+        assert!(
+            pos.x > 900. && pos.y >= 64.,
+            "«{en_lienzo}» fuera del dock: {pos:?}"
+        );
     }
     drop(w);
     std::fs::remove_dir_all(dir).unwrap();

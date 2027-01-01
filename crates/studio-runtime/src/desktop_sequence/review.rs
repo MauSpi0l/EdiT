@@ -79,7 +79,7 @@ impl Review {
             egui::Button::new("")
                 .frame(false)
                 .min_size(Vec2::splat(lado)),
-            |ui| {
+            |ui| components::menu_acotado(ui, |ui| {
             ui.set_width(256.);
             if self.target != Some((revision, frame)) {
                 self.target = Some((revision, frame));
@@ -177,7 +177,7 @@ impl Review {
                     ui.close_menu();
                 }
             });
-            },
+            }),
         );
         menu.response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Marcas")

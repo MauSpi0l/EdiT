@@ -20,7 +20,7 @@ fn menu(ui: &mut egui::Ui, selected: Option<Style>) -> Option<(&'static str, Sty
         .find(|(_, s)| Some(*s) == selected)
         .map_or("Estilos", |s| s.0);
     let mut choice = None;
-    ui.menu_button(label, |ui| {
+    crate::desktop_components::menu_boton_acotado(ui, label, |ui| {
         ui.small("Estilo SDR");
         for (name, style) in STYLES {
             if ui.selectable_label(Some(style) == selected, name).clicked() {

@@ -418,13 +418,13 @@ impl Library {
                 egui::ComboBox::from_id_salt("bin-track")
                     .width(54.)
                     .selected_text(&self.target)
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| components::menu_acotado(ui, |ui| {
                         for t in &v.document.sequence.tracks {
                             if t.role == role {
                                 ui.selectable_value(&mut self.target, t.id.clone(), &t.id);
                             }
                         }
-                    });
+                    }));
             });
             ui.horizontal_wrapped(|ui| {
                 let at = if a.kind == Kind::Audio {

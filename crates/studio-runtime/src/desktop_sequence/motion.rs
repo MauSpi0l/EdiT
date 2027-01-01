@@ -1,17 +1,26 @@
 use super::*;
 use douno_linear_render::layer_fx::progress;
 use studio::timeline_effects::{Blend, Interpolation as E, Lens, Matte, Motion, Param, Point};
-pub(super) fn graph(ui: &mut egui::Ui, e: E) {
+/// Lienzo de curvas: valor y velocidad se reparten `alto` (el alto
+/// del dock junto al visor), no dos tiras fijas de 48 px. La curva
+/// es la superficie protagonista de Motion; las etiquetas van
+/// dentro del propio lienzo, sin filas de texto encima.
+pub(super) fn graph(ui: &mut egui::Ui, e: E, alto: f32) {
+    let alto = alto.clamp(96., 420.);
     for speed in [false, true] {
-        ui.small(if speed {
-            "Velocidad relativa"
-        } else {
-            "Progreso del valor"
-        });
-        let (r, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.), egui::Sense::hover());
+        let (r, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width().max(80.), alto / 2.),
+            egui::Sense::hover(),
+        );
         let p = ui.painter_at(r);
         p.rect_filled(r, 3., crate::desktop_ui::tokens::GRAFITO_3);
+        p.text(
+            r.left_top() + Vec2::new(6., 4.),
+            egui::Align2::LEFT_TOP,
+            if speed { "Velocidad" } else { "Valor" },
+            egui::FontId::proportional(10.),
+            crate::desktop_ui::tokens::MUTED,
+        );
         let values: Vec<_> = (0..=96)
             .map(|i| {
                 let t = i as f32 / 96.;
@@ -38,7 +47,7 @@ pub(super) fn graph(ui: &mut egui::Ui, e: E) {
         ));
     }
 }
-pub(super) fn easing(ui: &mut egui::Ui, e: &mut E) {
+pub(super) fn easing(ui: &mut egui::Ui, e: &mut E, alto_lienzo: f32) {
     ui.horizontal_wrapped(|ui| {
         for (name, preset) in [
             ("Lineal", E::Linear),
@@ -69,7 +78,7 @@ pub(super) fn easing(ui: &mut egui::Ui, e: &mut E) {
             });
         }
     }
-    graph(ui, *e);
+    graph(ui, *e, alto_lienzo);
 }
 /// Sección del panel experto: catálogo vivo y accionable. Cada
 /// operación trae su botón «Usar»: al pulsarlo se abre su
@@ -597,7 +606,9 @@ pub fn show(
                     return;
                 }
                 if let Some(k) = c.points.iter_mut().find(|k| pos(k) == t) {
-                    ui.collapsing("Interpolación de salida", |ui| easing(ui, &mut k.ease));
+                    // En el inspector las curvas van acotadas; el
+                    // lienzo protagonista vive junto al visor.
+                    ui.collapsing("Interpolación de salida", |ui| easing(ui, &mut k.ease, 160.));
                 }
             });
         }

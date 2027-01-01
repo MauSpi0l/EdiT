@@ -116,6 +116,34 @@ impl Default for Desks {
     }
 }
 
+/// Presets Motion/VFX/3D anteriores al lienzo protagonista
+/// (biblioteca ancha + panel central de texto). Si la distribución
+/// guardada es exactamente el preset viejo —nadie la arrastró— se
+/// sustituye por el preset nuevo; cualquier ajuste propio se
+/// respeta tal cual.
+fn migrar_presets_mv3d(desks: &mut Desks) {
+    let viejo = |izquierda: f32, derecha: f32, top: f32, row: u8| Layout {
+        library: true,
+        inspector: true,
+        pair: false,
+        thirds: false,
+        safe: false,
+        left: izquierda,
+        right: derecha,
+        top,
+        row,
+    };
+    if desks.graphics == viejo(0.23, 0.30, 0.62, 1) {
+        desks.graphics = Layout::preset_workspace(shell::EspacioTrabajo::Motion);
+    }
+    if desks.vfx == viejo(0.25, 0.28, 0.56, 0) {
+        desks.vfx = Layout::preset_workspace(shell::EspacioTrabajo::Vfx);
+    }
+    if desks.tres_d == viejo(0.21, 0.27, 0.66, 1) {
+        desks.tres_d = Layout::preset_workspace(shell::EspacioTrabajo::TresD);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Suite {
     desks: Desks,
@@ -126,12 +154,13 @@ pub(super) struct Suite {
 impl Suite {
     pub fn load(cache: &Path) -> Self {
         let file = cache.with_file_name("studio-layout-v1.json");
-        let desks = fs::metadata(&file)
+        let mut desks = fs::metadata(&file)
             .ok()
             .filter(|m| m.len() <= 8192)
             .and_then(|_| fs::read(&file).ok())
             .and_then(|s| serde_json::from_slice(&s).ok())
             .unwrap_or_default();
+        migrar_presets_mv3d(&mut desks);
         let mut studio = Self {
             desks,
             ..Self::default()
@@ -668,6 +697,8 @@ pub(super) fn texto_fantasma(texto: &str) -> RichText {
 }
 
 /// Menú con botón fantasma a la altura de la fila (Más).
+/// Contenido acotado como todo menú compartido: nunca abarca
+/// la pantalla; lo que no cabe se desplaza dentro.
 pub(super) fn menu_fantasma<R>(
     ui: &mut egui::Ui,
     texto: &str,
@@ -678,7 +709,7 @@ pub(super) fn menu_fantasma<R>(
         egui::Button::new(texto_fantasma(texto))
             .frame(false)
             .min_size(Vec2::new(0., FILA_ACCIONES)),
-        contenido,
+        |ui| components::menu_acotado(ui, contenido),
     );
 }
 
@@ -705,18 +736,20 @@ pub(super) fn item_menu_habilitado(
 }
 
 /// Submenú dentro de Más (Paneles, Atajos): mismo texto que las
-/// entradas, sin caja.
+/// entradas, sin caja, y acotado como todo menú.
 pub(super) fn submenu<R>(
     ui: &mut egui::Ui,
     texto: &str,
     contenido: impl FnOnce(&mut egui::Ui) -> R,
 ) {
+    // Menú contenido: nunca abarca la pantalla (ver
+    // components::tamano_max_menu); lo que no cabe se desplaza.
     egui::menu::menu_custom_button(
         ui,
         egui::Button::new(RichText::new(texto).size(12.5).color(ink::TEXT))
             .frame(false)
             .min_size(Vec2::new(0., 24.)),
-        contenido,
+        |ui| components::menu_acotado(ui, contenido),
     );
 }
 
@@ -761,6 +794,31 @@ mod tests {
         );
         assert_eq!(
             *cargada.workspace(shell::EspacioTrabajo::TresD),
+            Layout::preset_workspace(shell::EspacioTrabajo::TresD)
+        );
+        // Presets viejos exactos de Motion/VFX/3D migran al lienzo
+        // protagonista; un ajuste propio (VFX arrastrado) se respeta.
+        let viejo = |l: f32, r: f32, t: f32, row: u8| {
+            format!(
+                r#"{{"library":true,"inspector":true,"pair":false,"thirds":false,"safe":false,"left":{l},"right":{r},"top":{t},"row":{row}}}"#
+            )
+        };
+        let archivo = format!(
+            r#"{{"assembly":{layout},"edit":{layout},"color":{layout},"audio":{layout},"graphics":{},"delivery":{layout},"vfx":{},"tres_d":{}}}"#,
+            viejo(0.23, 0.30, 0.62, 1),
+            viejo(0.31, 0.28, 0.56, 0),
+            viejo(0.21, 0.27, 0.66, 1),
+        );
+        fs::write(cache.with_file_name("studio-layout-v1.json"), archivo).unwrap();
+        let mut migrada = Suite::load(&cache);
+        assert_eq!(
+            *migrada.workspace(shell::EspacioTrabajo::Motion),
+            Layout::preset_workspace(shell::EspacioTrabajo::Motion)
+        );
+        assert!(!migrada.workspace(shell::EspacioTrabajo::Motion).library);
+        assert_eq!(migrada.workspace(shell::EspacioTrabajo::Vfx).left, 0.31);
+        assert_eq!(
+            *migrada.workspace(shell::EspacioTrabajo::TresD),
             Layout::preset_workspace(shell::EspacioTrabajo::TresD)
         );
         fs::remove_dir_all(dir).unwrap();

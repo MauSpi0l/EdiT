@@ -335,21 +335,105 @@ pub fn pestana_texto(
     response
 }
 
+/// Ancho máximo de cualquier menú desplegable: un menú es una
+/// lista corta junto a su botón, nunca una banda que abarque la
+/// pantalla. En ventanas estrechas cede hasta dejar margen.
+pub const ANCHO_MAX_MENU: f32 = 320.0;
+/// Alto máximo de un menú antes de desplazar su contenido.
+pub const ALTO_MAX_MENU: f32 = 480.0;
+
+/// Tamaño acotado de un menú para una pantalla dada: como mucho
+/// 320×480 y siempre con margen respecto a la ventana, también
+/// en ventanas estrechas o bajas (nunca abarca la pantalla).
+pub fn tamano_max_menu(pantalla: Vec2) -> Vec2 {
+    Vec2::new(
+        ANCHO_MAX_MENU.min((pantalla.x - 24.0).max(120.0)),
+        ALTO_MAX_MENU
+            .min(pantalla.y * 0.72)
+            .max(120.0_f32.min(pantalla.y)),
+    )
+}
+
+/// Contenido de menú acotado, único para toda la superficie
+/// (texto, botón, Más y sus submenús, combos y contextuales):
+/// ancho máximo con texto que envuelve (una etiqueta larga se
+/// parte en dos líneas, no estira el menú hasta el borde) y
+/// scroll vertical propio; lo que no cabe se desplaza dentro
+/// del menú, sin tapar el visor ni la línea de tiempo.
+pub fn menu_acotado<R>(ui: &mut Ui, contenido: impl FnOnce(&mut Ui) -> R) -> R {
+    menu_acotado_hasta(ui, ALTO_MAX_MENU, contenido)
+}
+
+/// Como [`menu_acotado`], con un alto máximo más corto para
+/// espacios que lo piden (Motion/VFX/3D: 280).
+pub fn menu_acotado_hasta<R>(
+    ui: &mut Ui,
+    alto_max: f32,
+    contenido: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let mut max = tamano_max_menu(ui.ctx().screen_rect().size());
+    max.y = max.y.min(alto_max);
+    ui.set_max_width(max.x);
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+    egui::ScrollArea::vertical()
+        .max_height(max.y)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_max_width(max.x);
+            contenido(ui)
+        })
+        .inner
+}
+
 /// Menú de texto sin caja (Guías, Calidad): palabra en gris que se
-/// aclara al pasar, sin botón dibujado. El contenido es el menú real.
+/// aclara al pasar, sin botón dibujado. El contenido es el menú
+/// real, siempre acotado por [`menu_acotado`].
 pub fn menu_texto<R>(
     ui: &mut Ui,
     etiqueta: &str,
     alto: f32,
     contenido: impl FnOnce(&mut Ui) -> R,
-) {
+) -> egui::Response {
     egui::menu::menu_custom_button(
         ui,
         egui::Button::new(RichText::new(etiqueta).size(12.5).color(tokens::MUTED))
             .frame(false)
             .min_size(Vec2::new(0.0, alto)),
-        contenido,
+        |ui| menu_acotado(ui, contenido),
+    )
+    .response
+}
+
+/// Menú con botón discreto (Estilos, + Control en Color): mismo
+/// contenido acotado que [`menu_texto`], sin caja grande ni azul.
+pub fn menu_boton_acotado<R>(
+    ui: &mut Ui,
+    etiqueta: &str,
+    contenido: impl FnOnce(&mut Ui) -> R,
+) {
+    egui::menu::menu_custom_button(
+        ui,
+        egui::Button::new(RichText::new(etiqueta).size(12.5).color(tokens::TEXT))
+            .frame(false)
+            .min_size(Vec2::new(0.0, 26.0)),
+        |ui| menu_acotado(ui, contenido),
     );
+}
+
+#[test]
+fn menus_nunca_abarcan_la_pantalla() {
+    for pantalla in [
+        Vec2::new(3840.0, 2160.0),
+        Vec2::new(1920.0, 1080.0),
+        Vec2::new(1280.0, 768.0),
+        Vec2::new(800.0, 600.0),
+        Vec2::new(360.0, 480.0),
+    ] {
+        let limites = tamano_max_menu(pantalla);
+        assert!(limites.x <= 320.0 && limites.x < pantalla.x, "{pantalla:?}");
+        assert!(limites.y <= 480.0 && limites.y < pantalla.y, "{pantalla:?}");
+        assert!(limites.x >= 120.0 && limites.y >= 120.0, "{pantalla:?}");
+    }
 }
 
 /// Separador vertical fino entre grupos de una barra de iconos.
@@ -917,5 +1001,100 @@ mod tests {
         for (fg, bg) in pares {
             assert!(contraste(fg, bg) >= 4.5, "{fg:?} sobre {bg:?}: {:.2}", contraste(fg, bg));
         }
+    }
+
+    #[test]
+    fn menu_nunca_abarca_la_pantalla_y_desplaza() {
+        // Acotado puro: ni en pantalla grande ni en ventana estrecha.
+        assert_eq!(tamano_max_menu(Vec2::new(1920., 1080.)), Vec2::new(320., 480.));
+        let estrecha = tamano_max_menu(Vec2::new(360., 500.));
+        assert!(estrecha.x <= 336. && estrecha.y <= 360., "{estrecha:?}");
+        // Pintado real: etiqueta larguísima y lista larga; el menú
+        // abierto envuelve el texto y no pasa del ancho máximo.
+        let ctx = egui::Context::default();
+        crate::desktop_ui::apply(&ctx);
+        let mut draw = |events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 700.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        menu_texto(ui, "Más", 28., |ui| {
+                            let _ = ui.button(
+                                "Una opción con una etiqueta larguísima que antes estiraba el menú hasta abarcar toda la pantalla de lado a lado sin envolver nunca",
+                            );
+                            for n in 0..60 {
+                                let _ = ui.button(format!("Opción {n}"));
+                            }
+                        });
+                    });
+                },
+            )
+        };
+        let salida = draw(vec![]);
+        let pos = salida
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Más" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("botón Más pintado");
+        for pressed in [true, false] {
+            draw(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        let abierto = draw(vec![]);
+        let textos: Vec<_> = abierto
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some((t.pos, t.galley.size(), t.galley.text())),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            textos.iter().any(|(_, _, t)| t.contains("etiqueta larguísima")),
+            "el menú no se abrió: {:?}",
+            textos.iter().map(|(_, _, t)| t).collect::<Vec<_>>()
+        );
+        for (pos, size, texto) in &textos {
+            assert!(
+                size.x <= ANCHO_MAX_MENU,
+                "texto de menú de {} px: {texto}",
+                size.x
+            );
+            assert!(pos.x + size.x <= 1280., "texto fuera de pantalla: {texto}");
+        }
+        // La caja del menú (formas bajo el botón) tampoco abarca:
+        // su ancho total queda dentro del máximo más el marco.
+        let caja = abierto
+            .shapes
+            .iter()
+            .map(|c| c.shape.visual_bounding_rect())
+            .filter(|r| r.top() > 28. && r.is_finite())
+            .fold(Rect::NOTHING, |acc, r| acc.union(r));
+        assert!(
+            caja.width() <= ANCHO_MAX_MENU + 24.,
+            "menú de {} px de ancho",
+            caja.width()
+        );
+        assert!(
+            caja.height() <= ALTO_MAX_MENU + 24.,
+            "menú de {} px de alto sin scroll",
+            caja.height()
+        );
     }
 }

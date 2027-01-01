@@ -9,7 +9,7 @@ pub(super) struct Panel{
  sync_ref:String,sync_target:String,search:u32,pub report:Option<Report>,msg:String,pending:Option<(u64,Action,String)>,
 }
 fn choose(ui:&mut egui::Ui,key:&str,value:&mut String,items:&[String]){
- egui::ComboBox::from_id_salt(key).selected_text(if value.is_empty(){"Selecciona"}else{value.as_str()}).show_ui(ui,|ui|{for x in items{ui.selectable_value(value,x.clone(),x);}});
+ egui::ComboBox::from_id_salt(key).selected_text(if value.is_empty(){"Selecciona"}else{value.as_str()}).show_ui(ui,|ui| components::menu_acotado(ui, |ui| {for x in items{ui.selectable_value(value,x.clone(),x);}}));
 }
 impl Panel{
  fn refresh(&mut self,v:&View){
@@ -23,12 +23,12 @@ impl Panel{
  fn capture(&mut self,frame:i64,angle:usize){if let Err(e)=org::record_cut(&mut self.cuts,frame,angle,self.delay,self.cam_start,self.cam_end,self.angles.len()){self.msg=e.to_string();}}
  pub(super) fn capture_header(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,v:&View,frame:u64){
   self.refresh(v);if !self.recording{return}
-  ui.menu_button(format!("REC CAM · {} cortes",self.cuts.len()),|ui|{
+  ui.menu_button(format!("REC CAM · {} cortes",self.cuts.len()),|ui| components::menu_acotado(ui, |ui| {
    if ui.button("Finalizar captura").clicked(){self.recording=false;}
    if self.page>0&&ui.button("Página anterior").clicked(){self.page-=1;}
    if (self.page+1)*self.page_size<self.angles.len()&&ui.button("Página siguiente").clicked(){self.page+=1;}
    if let Ok(range)=org::camera_page(self.angles.len(),self.page,self.page_size){for idx in range{if ui.button(self.angles[idx].clone()).clicked(){self.capture(frame as i64,idx);}}}
-  });
+  }));
   if !ctx.wants_keyboard_input(){for (slot,key) in [egui::Key::Num1,egui::Key::Num2,egui::Key::Num3,egui::Key::Num4,egui::Key::Num5,egui::Key::Num6,egui::Key::Num7,egui::Key::Num8,egui::Key::Num9].into_iter().enumerate(){let idx=self.page*self.page_size+slot;if slot<self.page_size&&idx<self.angles.len()&&ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,key)){self.capture(frame as i64,idx);}}}
  }
  pub(super) fn show(&mut self,ui:&mut egui::Ui,v:&View,frame:u64,selected:Option<&str>,sync_job:&mut Option<(String,String,Method,u32)>)->Option<Action>{

@@ -33,7 +33,9 @@ pub enum Enfasis {
     Biblioteca,
     Timeline,
     Visor,
-    Inspector,
+    /// Lienzo de trabajo junto al visor: grafo nodal (VFX) o
+    /// curvas (Motion). Manda la superficie visual, no el texto.
+    Lienzo,
     Entrega,
 }
 
@@ -100,49 +102,57 @@ impl EspacioTrabajo {
     /// Lógica espacial propia de cada espacio:
     /// Montaje manda la biblioteca con doble visor; Edición, la
     /// timeline; Color, visor grande e inspector de grado; Audio,
-    /// pistas altas para la mezcla; Motion, inspector de animación;
-    /// VFX, biblioteca de efectos y timeline; 3D, visor protagonista;
-    /// Exportación, salida a la izquierda e inspector de entrega.
+    /// pistas altas para la mezcla; Motion/VFX/3D, visor y lienzo
+    /// (curvas, grafo, viewport) protagonistas sin panel central
+    /// de texto: biblioteca solo donde aporta (efectos en VFX),
+    /// inspector estrecho y solo con selección, fila superior alta
+    /// y pistas bajas; Exportación, salida a la izquierda e
+    /// inspector de entrega.
     pub fn disposicion(self) -> Disposicion {
         match self {
             Self::Montaje => Disposicion {
                 biblioteca: true, inspector: false, doble_visor: true,
-                izquierda: 0.249, derecha: 0.26, superior: 0.58,
+                izquierda: 0.21, derecha: 0.23, superior: 0.58,
                 fila_pistas: 0, enfasis: Enfasis::Biblioteca,
             },
             Self::Edicion => Disposicion {
                 biblioteca: true, inspector: true, doble_visor: false,
-                izquierda: 0.23, derecha: 0.26, superior: 0.54,
+                izquierda: 0.20, derecha: 0.23, superior: 0.54,
                 fila_pistas: 0, enfasis: Enfasis::Timeline,
             },
             Self::Color => Disposicion {
                 biblioteca: true, inspector: true, doble_visor: false,
-                izquierda: 0.245, derecha: 0.29, superior: 0.64,
+                izquierda: 0.21, derecha: 0.25, superior: 0.64,
                 fila_pistas: 1, enfasis: Enfasis::Visor,
             },
             Self::Audio => Disposicion {
                 biblioteca: true, inspector: true, doble_visor: false,
-                izquierda: 0.23, derecha: 0.29, superior: 0.48,
+                izquierda: 0.20, derecha: 0.25, superior: 0.48,
                 fila_pistas: 2, enfasis: Enfasis::Timeline,
             },
+            // Sin biblioteca: las capas viven en un menú contenido
+            // de la barra y el lienzo de curvas junto al visor.
             Self::Motion => Disposicion {
-                biblioteca: true, inspector: true, doble_visor: false,
-                izquierda: 0.23, derecha: 0.30, superior: 0.62,
-                fila_pistas: 1, enfasis: Enfasis::Inspector,
+                biblioteca: false, inspector: true, doble_visor: false,
+                izquierda: 0.20, derecha: 0.24, superior: 0.70,
+                fila_pistas: 1, enfasis: Enfasis::Lienzo,
             },
+            // Biblioteca de efectos estrecha; el grafo manda.
             Self::Vfx => Disposicion {
                 biblioteca: true, inspector: true, doble_visor: false,
-                izquierda: 0.25, derecha: 0.28, superior: 0.56,
-                fila_pistas: 0, enfasis: Enfasis::Timeline,
+                izquierda: 0.20, derecha: 0.24, superior: 0.68,
+                fila_pistas: 1, enfasis: Enfasis::Lienzo,
             },
+            // Sin biblioteca: objetos en menú contenido y viewport
+            // 3D como lienzo junto al visor de programa.
             Self::TresD => Disposicion {
-                biblioteca: true, inspector: true, doble_visor: false,
-                izquierda: 0.21, derecha: 0.27, superior: 0.66,
+                biblioteca: false, inspector: true, doble_visor: false,
+                izquierda: 0.18, derecha: 0.24, superior: 0.72,
                 fila_pistas: 1, enfasis: Enfasis::Visor,
             },
             Self::Exportacion => Disposicion {
                 biblioteca: true, inspector: true, doble_visor: false,
-                izquierda: 0.27, derecha: 0.26, superior: 0.58,
+                izquierda: 0.22, derecha: 0.23, superior: 0.58,
                 fila_pistas: 1, enfasis: Enfasis::Entrega,
             },
         }
@@ -176,19 +186,20 @@ pub fn alto_visor_estable(ancho: f32, alto_disponible: f32, aspecto: f32) -> f32
 struct Widths { left: f32, right: f32, left_max: f32, right_max: f32 }
 
 /// Centre width that must survive both side panels at maximum:
-/// 40 % of the window, between 440 and 720 px. At 1280 that is
-/// 512 px of monitor no matter how the panels were left.
+/// 48 % of the window, between 480 and 920 px. At 1280 that is
+/// 614 px of monitor no matter how the panels were left — the
+/// canvas is the protagonist, panels are support.
 fn center_min(w: f32) -> f32 {
-    (w * 0.40).clamp(440.0, 720.0)
+    (w * 0.48).clamp(480.0, 920.0)
 }
 
 fn widths(w: f32) -> Widths {
     let side_budget = (w - center_min(w)).max(384.0);
-    let left_max = (w * 0.30).min(side_budget * 0.47).max(184.0);
-    let right_max = (w * 0.34).min(side_budget * 0.53).max(200.0);
+    let left_max = (w * 0.26).min(side_budget * 0.47).max(184.0);
+    let right_max = (w * 0.30).min(side_budget * 0.53).max(200.0);
     Widths {
-        left: (w * 0.23).clamp(184.0, left_max),
-        right: (w * 0.26).clamp(200.0, right_max),
+        left: (w * 0.20).clamp(184.0, left_max),
+        right: (w * 0.23).clamp(200.0, right_max),
         left_max,
         right_max,
     }
@@ -240,16 +251,18 @@ pub fn wide_layout(size: egui::Vec2, restyle: bool) -> bool {
 }
 
 fn instrument_widths(width:f32)->(f32,f32){
-    // Instruments share the lower row with the timeline: cap them so
-    // the timeline toolbar keeps one row instead of wrapping into a
-    // half-empty second row.
-    let max=(width*0.30).min(width-720.).clamp(220.,384.);
-    ((width*0.22).clamp(220.,max),max)
+    // Los scopes son protagonistas en Color: el panel de
+    // instrumentos gana pantalla (30 % por defecto, hasta 560)
+    // y la línea de tiempo conserva al menos 640 px útiles.
+    let max=(width*0.36).min(width-640.).clamp(260.,560.);
+    ((width*0.30).clamp(300.,max),max)
 }
 
 pub fn instruments_panel(width:f32)->egui::SidePanel{
     let (default,max)=instrument_widths(width);
-    egui::SidePanel::right("v2-instruments").resizable(true).default_width(default).width_range(220.0..=max)
+    // Mínimo 300: por debajo, la única fila del scope
+    // (instrumentos · Auto · refresco · HDR) ya no cabe legible.
+    egui::SidePanel::right("v2-instruments").resizable(true).default_width(default).width_range(300.0..=max.max(300.))
 }
 
 /// Height bounds for the resizable upper row. The timeline below
@@ -298,6 +311,26 @@ mod tests {
                 > EspacioTrabajo::Motion.disposicion().superior
         );
         assert_eq!(EspacioTrabajo::Exportacion.disposicion().enfasis, Enfasis::Entrega);
+        // Motion/VFX/3D: visor+lienzo protagonistas. Sin biblioteca
+        // en Motion/3D, inspector estrecho (≤24 %) y fila superior
+        // alta: el centro libre supera el 55 % del ancho incluso
+        // contando la biblioteca de efectos de VFX.
+        for espacio in [
+            EspacioTrabajo::Motion,
+            EspacioTrabajo::Vfx,
+            EspacioTrabajo::TresD,
+        ] {
+            let d = espacio.disposicion();
+            let centro = 1.0
+                - if d.biblioteca { d.izquierda } else { 0.0 }
+                - d.derecha;
+            assert!(centro >= 0.55, "{espacio:?}: centro {centro}");
+            assert!(d.derecha <= 0.24 && d.superior >= 0.68, "{espacio:?}");
+            assert_eq!(d.fila_pistas, 1, "{espacio:?}: pistas bajas");
+        }
+        assert!(!EspacioTrabajo::Motion.disposicion().biblioteca);
+        assert!(!EspacioTrabajo::TresD.disposicion().biblioteca);
+        assert!(EspacioTrabajo::Vfx.disposicion().biblioteca);
     }
     #[test]
     fn shell_visor_estable_entre_espacios_y_cuantizado() {
@@ -320,11 +353,14 @@ mod tests {
     fn desktop_sequence_instrument_panel_preserves_timeline_width(){
         for width in [1080.,1280.,1920.,3840.] {
             let (d,max)=instrument_widths(width);
-            assert!(220.<=d&&d<=max, "{width}: {d} {max}");
-            assert!(width-max>=720., "{width}: timeline {}", width-max);
+            assert!(260.<=d&&d<=max, "{width}: {d} {max}");
+            assert!(width-max>=640., "{width}: timeline {}", width-max);
         }
-        // At 1280 instruments start compact, not a third of the row.
-        assert!(instrument_widths(1280.).0 <= 288.);
+        // Scopes protagonistas: a 1280 el panel nace en 384
+        // (antes 281) y puede crecer a 460 sin ahogar la timeline.
+        let (defecto,maximo)=instrument_widths(1280.);
+        assert!((defecto-384.).abs()<0.1&&(maximo-460.8).abs()<0.1,"{defecto} {maximo}");
+        assert_eq!(instrument_widths(1920.).1,560.);
     }
     #[test]
     fn desktop_sequence_migration_breakpoints_and_upper_bounds() {
@@ -351,8 +387,9 @@ mod tests {
             // Both panels at maximum still leave the centre intact.
             let center = width - w.left_max - w.right_max;
             assert!(center >= center_min(width) - 0.1, "{width}: centre {center}");
-            // Defaults are proportional and leave a wide monitor.
-            assert!(width - w.left - w.right >= width * 0.45, "{width}");
+            // Defaults are proportional and leave the canvas the
+            // majority of the window (was ~51 %, now ~57 %).
+            assert!(width - w.left - w.right >= width * 0.52, "{width}");
         }
         assert_eq!(monitor_height_for(500.0, false), 210.0);
         for h in [276.0, 500.0, 800.0, 1200.0] {

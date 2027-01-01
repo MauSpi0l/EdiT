@@ -238,6 +238,68 @@ pub fn tabs_con_recomendada_espacio(
     ui.separator();
 }
 
+/// Secciones del inspector como un solo menú contenido, para
+/// espacios que ya tienen su propia fila (Color: Clip/Capas).
+/// Así no hay doble fila Clip/Capas + pestañas: la fila de Color
+/// lleva Clip · Capas · sección actual, y el resto de
+/// secciones vive en este menú acotado, nunca a pantalla
+/// completa. La recomendada se marca sin cambiar la elección.
+pub fn menu_secciones(
+    ui: &mut Ui,
+    section: &mut Section,
+    recomendada: Option<(Section, &'static str)>,
+    luma: bool,
+) {
+    if luma && matches!(*section, Section::Mask | Section::All) {
+        *section = recomendada
+            .map(|(s, _)| s)
+            .filter(|s| !matches!(s, Section::Mask | Section::All))
+            .unwrap_or(Section::Color);
+    }
+    // Sin glifo ▾ (la fuente real lo pinta como tofu): el hueco
+    // final de la etiqueta lo ocupa un chevron vectorial.
+    let etiqueta = format!(
+        "{}    ",
+        if *section == Section::Edit {
+            "Edición"
+        } else {
+            section.etiqueta()
+        }
+    );
+    let respuesta = components::menu_texto(ui, &etiqueta, alto_pestana(luma), |ui| {
+        for v in Section::ORDEN {
+            if luma && matches!(v, Section::Mask | Section::All) {
+                continue;
+            }
+            // En Color, «Clip» ya es el otro lado de Capas: aquí
+            // se nombra por lo que contiene para no duplicar.
+            let nombre = if v == Section::Edit {
+                "Edición del clip"
+            } else {
+                v.etiqueta()
+            };
+            let marca = if recomendada.is_some_and(|(s, _)| s == v) && *section != v {
+                " · sugerido"
+            } else {
+                ""
+            };
+            if ui
+                .selectable_label(*section == v, format!("{nombre}{marca}"))
+                .on_hover_text(v.descripcion())
+                .clicked()
+            {
+                *section = v;
+                ui.close_menu();
+            }
+        }
+    });
+    let c = egui::pos2(respuesta.rect.right() - 7.0, respuesta.rect.center().y);
+    let trazo = egui::Stroke::new(1.5, tokens::MUTED);
+    ui.painter().line_segment([c + egui::vec2(-3.5, -2.0), c + egui::vec2(0.0, 2.0)], trazo);
+    ui.painter().line_segment([c + egui::vec2(0.0, 2.0), c + egui::vec2(3.5, -2.0)], trazo);
+    respuesta.on_hover_text("Cambiar sección del inspector");
+}
+
 /// Grupo directo del inspector: encabezado desplegable de texto y
 /// controles dentro, sin tarjeta. Abierto
 /// por defecto en su espacio; agrupado y plegable en «Todo».

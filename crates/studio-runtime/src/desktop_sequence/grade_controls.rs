@@ -173,7 +173,7 @@ impl SceneDraft{
     });});}
     if let Some(i)=remove{p.primaries.controls.remove(i);self.dirty=true;}
     ui.add_enabled_ui(p.primaries.controls.len()<64,|ui|{
-     ui.menu_button("+ Control",|ui|{
+     crate::desktop_components::menu_boton_acotado(ui,"+ Control",|ui|{
       for (label,op) in [
        ("Exposición",Primary::Exposure{ev:0.}),
        ("LGGO",Primary::Lggo{lift:[0.;3],gamma:[1.;3],gain:[1.;3],offset:[0.;3],coordinates:GradeCoordinates::Linear}),

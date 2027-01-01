@@ -61,6 +61,16 @@ impl Panel {
         self.pintado = None;
     }
 
+    /// Objeto elegido en el viewport: el inspector del dock lo
+    /// sigue (selección única entre lienzo y jerarquía).
+    pub(super) fn objeto_actual(&self) -> Option<&str> {
+        self.objeto.as_deref()
+    }
+
+    pub(super) fn fijar_objeto(&mut self, objeto: Option<String>) {
+        self.objeto = objeto;
+    }
+
     fn ajuste(&self, shift: bool) -> Option<f64> {
         // Mayús = imán, como en el resto de gestos del editor.
         shift.then_some(match self.modo {
@@ -78,6 +88,7 @@ impl Workspace {
         busy: bool,
         action: &mut Option<Action>,
         seek: &mut bool,
+        alto_max: f32,
     ) {
         // Sin cromo sobre el visor: el espacio 3D ya lo abre y la
         // jerarquía de abajo elige objetos.
@@ -114,8 +125,21 @@ impl Workspace {
         let Some((registro, pieza)) = pieza else {
             self.escena3d.pintado = None;
             self.escena3d.clave = None;
+            // Lienzo vacío protagonista, no una fila de texto: el
+            // hueco de la escena se ve como escena.
+            let w = ui.available_width().max(80.);
+            let h = (w * ALTO as f32 / ANCHO as f32).min(alto_max.clamp(120., 420.));
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 4., Color32::from_rgb(9, 10, 13));
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Sin escena 3D en este cuadro",
+                egui::FontId::proportional(13.),
+                Color32::from_gray(150),
+            );
             ui.horizontal_wrapped(|ui| {
-                ui.small("Sin escena 3D en este cuadro.");
                 if ui
                     .add_enabled(
                         !busy && frame < frames,
@@ -218,7 +242,9 @@ impl Workspace {
         };
 
         let w = ui.available_width().max(80.);
-        let h = (w * ALTO as f32 / ANCHO as f32).min(420.);
+        // El viewport llena el lienzo del dock sin abarcar la
+        // pantalla: alto acotado por quien reparte el espacio.
+        let h = (w * ALTO as f32 / ANCHO as f32).min(alto_max.clamp(120., 420.));
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
         let escala = (rect.width() / ANCHO as f32).min(rect.height() / ALTO as f32);
         let dst = Rect::from_center_size(

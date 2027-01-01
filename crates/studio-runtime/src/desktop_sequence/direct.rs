@@ -239,7 +239,7 @@ pub(super) fn clip_menu(
     let (a, b) = (i.timeline.start.ticks, i.timeline.end_exclusive.ticks);
     let mut reveal = false;
     let unlocked = !track_locked && !i.locked;
-    res.context_menu(|ui| {
+    res.context_menu(|ui| components::menu_acotado(ui, |ui| {
         if matches!(i.source, Source::Media(_)) && ui.button("Ver en origen").clicked() {
             reveal = true;
             ui.close_menu();
@@ -305,7 +305,7 @@ pub(super) fn clip_menu(
             }
             ui.close_menu();
         }
-    });
+    }));
     reveal
 }
 
