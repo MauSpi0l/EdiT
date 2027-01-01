@@ -512,7 +512,8 @@ mod tests {
             }],
             commands: vec![],
             notes: vec![],
-        }
+        params: Default::default(),
+    }
     }
 
     fn plan(p: &Project, opciones: &OpcionesNativas) -> RenderPlan {

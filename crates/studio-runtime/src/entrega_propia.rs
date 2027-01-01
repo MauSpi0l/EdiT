@@ -310,6 +310,11 @@ fn revisar(doc: &migration::Document, original: &Project) -> Result<Revision> {
         tracks,
         commands: vec![],
         notes: vec![],
+        // El timeline del journal no trae Project.params (el
+        // proyecto studio lleva music_gain/normalize y las
+        // primitivas del panel); params se consumen en el
+        // proyecto core vía entregar_desde_params.
+        params: Default::default(),
     };
     Ok(Revision { motivos, timeline })
 }

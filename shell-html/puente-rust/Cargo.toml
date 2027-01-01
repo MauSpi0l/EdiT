@@ -20,6 +20,13 @@ douno-session = { path = "../../crates/session" }
 # Ya transitivo vía douno-session; directo solo para simular planes IA
 # en seco con las reglas exactas del motor (apply_batch sobre clon).
 douno-timeline = { path = "../../crates/timeline" }
+# Registro de medios reales (probe+hash) y frames del visor (Preview+PNG
+# propios): mismo motor que el escritorio, sin duplicar decodificadores.
+douno-media-io = { path = "../../crates/media-io" }
+# Consumidor real de params + entrega ex.out con recibo/QC.
+douno-export = { path = "../../crates/export" }
+# Loudness BS.1770 + analisis de ritmo para percepcion medida de WAV reales.
+douno-audio-analysis = { path = "../../crates/audio-analysis" }
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.145"
 

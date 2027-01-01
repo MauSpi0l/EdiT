@@ -74,7 +74,11 @@ fn run()->Result<()> {let mut args=std::env::args().skip(1);let mode=args.next()
   // LUT .cube y cues SRT → sidecars SRT/VTT/TTML del motor propio.
   // Pedirlos con backend ffmpeg se abstiene: esa ruta los lleva por
   // la entrega con preset, no se ignoran en silencio.
-  let mut opciones=douno_export::OpcionesNativas::default();
+  // Params del proyecto consumidos de verdad (color/audio/motion/
+  // vfx/export/subtitulos/timeline); los flags de abajo pisan.
+  let consumo=douno_export::consumir_params(&p);
+  if !consumo.recibo.aplicados.is_empty()||!consumo.recibo.abstenciones.is_empty(){println!("Params: aplicados [{}] abstenciones [{}]",consumo.recibo.aplicados.join("; "),consumo.recibo.abstenciones.join("; "));}
+  let mut opciones=consumo.opciones;
   if let Some(path)=opts.get("--grade-json"){opciones.grade=Some(serde_json::from_slice(&std::fs::read(path)?)?);}
   if let Some(path)=opts.get("--lut-cube"){opciones.lut_cube=Some(PathBuf::from(path));}
   if let Some(path)=opts.get("--subtitulos"){opciones.subtitulos=douno_export::parse_srt_cues(&std::fs::read_to_string(path)?)?;}
@@ -89,7 +93,7 @@ fn run()->Result<()> {let mut args=std::env::args().skip(1);let mode=args.next()
   // extendido (color-detallado/profundidad-alta/color-y-profundidad).
   if let Some(v)=opts.get("--perfil-salida"){opciones.perfil_salida=douno_export::PerfilY4m::desde_nombre(v)?;}
   if let Some(v)=opts.get("--loudness"){let mut partes=v.splitn(2,':');let lufs:f64=partes.next().unwrap_or("").parse().map_err(|_|format!("--loudness inválido: {v:?} (LUFS[:techo_dbtp])"))?;let techo:f64=match partes.next(){Some(s)=>s.parse().map_err(|_|format!("--loudness techo inválido: {v:?}"))?,None=>-1.5};opciones.loudness=Some(douno_export::ObjetivoLoudness::nuevo(lufs,techo));}
-  let con_opciones=opciones.perfil_salida.es_extendido()||opciones.loudness.is_some()||opciones.grade.is_some()||opciones.lut_cube.is_some()||!opciones.subtitulos.is_empty()||!opciones.formatos_subtitulos.is_empty()||opciones.fundido_cruzado_cuadros>0||!opciones.titulos.is_empty();
+  let con_opciones=!consumo.recibo.aplicados.is_empty()||opciones.perfil_salida.es_extendido()||opciones.loudness.is_some()||opciones.grade.is_some()||opciones.lut_cube.is_some()||!opciones.subtitulos.is_empty()||!opciones.formatos_subtitulos.is_empty()||opciones.fundido_cruzado_cuadros>0||!opciones.titulos.is_empty();
   if con_opciones&&backend!=douno_export::Backend::Native{return Err("abstención de motor: --grade-json/--lut-cube/--subtitulos/--fundido-cuadros/--titulo/--loudness/--perfil-salida son de la entrega nativa (salida .y4m); con FFmpeg usa la entrega con preset".into());}
   if backend==douno_export::Backend::Native{
    let informe=douno_export::render_nativo_con(&p,out,draft,&opciones)?;

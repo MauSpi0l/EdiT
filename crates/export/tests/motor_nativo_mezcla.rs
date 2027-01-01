@@ -148,6 +148,7 @@ fn proyecto(dir: &Path, voz_path: PathBuf, voz_has_audio: bool) -> Project {
         ],
         commands: vec![],
         notes: vec![],
+        params: Default::default(),
     }
 }
 

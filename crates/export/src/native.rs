@@ -98,6 +98,10 @@ struct Voz {
     /// es más corta, igual que `apad,atrim` en la ruta FFmpeg).
     duracion: usize,
     audio: FuenteAudio,
+    /// Ganancia lineal ya resuelta de params (clip/track/bus voz,
+    /// mute/solo incluidos: 0 = inaudible) y paneo -1..1.
+    ganancia: f64,
+    pan: f64,
 }
 
 /// Fuente de audio de la mezcla: WAV 48 kHz en flujo con memoria
@@ -254,6 +258,7 @@ const BLOQUE_MEZCLA: usize = 4096;
 /// materializado (el resampleo sinc necesita contexto) y la
 /// limpieza/loudness materializan la mezcla final para medirla.
 struct Mezclador {
+    mezcla: MezclaConsumo,
     ataque: f64,
     release: f64,
     release_limitador: f64,
@@ -271,9 +276,13 @@ struct Mezclador {
 
 impl Mezclador {
     fn nuevo(voces: &[Voz]) -> Self {
+        Self::con_mezcla(voces, &MezclaConsumo::default())
+    }
+    fn con_mezcla(voces: &[Voz], mezcla: &MezclaConsumo) -> Self {
         let mut orden: Vec<usize> = (0..voces.len()).collect();
         orden.sort_by_key(|&i| voces[i].inicio);
         Self {
+            mezcla: mezcla.clone(),
             ataque: coef(15.0),
             release: coef(250.0),
             release_limitador: coef(50.0),
@@ -320,8 +329,9 @@ impl Mezclador {
             for &indice in &self.activas {
                 let voz = &mut voces[indice];
                 let (l, r) = voz.audio.estereo_en(voz.fuente + (i - voz.inicio))?;
-                vl += l;
-                vr += r;
+                let (gl, gr) = balance_pan(voz.pan);
+                vl += l * voz.ganancia * gl;
+                vr += r * voz.ganancia * gr;
             }
             // Sidechain: compresor sobre la música guiado por la voz.
             let nivel = vl.abs().max(vr.abs());
@@ -337,8 +347,15 @@ impl Mezclador {
             };
             self.ganancia_duck = objetivo + (self.ganancia_duck - objetivo) * c;
             let (ml, mr) = musica.estereo_en(i)?;
-            let g = GANANCIA_MUSICA * self.ganancia_duck;
-            let (mut l, mut r) = (vl + ml * g, vr + mr * g);
+            let g = GANANCIA_MUSICA * self.ganancia_duck * self.mezcla.ganancia_musica();
+            let (pl, pr) = balance_pan(self.mezcla.musica.pan);
+            let (mut l, mut r) = (vl + ml * g * pl, vr + mr * g * pr);
+            // Master de params (gain/pan/mute) antes del limitador:
+            // el techo sigue garantizado tras el ajuste.
+            let gm = self.mezcla.ganancia_master();
+            let (ql, qr) = balance_pan(self.mezcla.master.pan);
+            l *= gm * ql;
+            r *= gm * qr;
             // Limitador: ataque instantáneo (techo garantizado por
             // muestra), release suavizado para no modular.
             let pico = l.abs().max(r.abs());
@@ -363,7 +380,10 @@ impl Mezclador {
 /// normalización loudness (que mide la mezcla final). La entrega
 /// sin loudness usa [`escribir_mezcla_wav`] en flujo.
 fn mezclar(musica: &mut FuenteAudio, voces: &mut [Voz], total: usize) -> Result<Pcm> {
-    let mut mezclador = Mezclador::nuevo(voces);
+    mezclar_con(musica, voces, total, &MezclaConsumo::default())
+}
+fn mezclar_con(musica: &mut FuenteAudio, voces: &mut [Voz], total: usize, mezcla: &MezclaConsumo) -> Result<Pcm> {
+    let mut mezclador = Mezclador::con_mezcla(voces, mezcla);
     let mut data = Vec::with_capacity(total * 2);
     mezclador.procesar(musica, voces, total, &mut data)?;
     Ok(Pcm { channels: 2, data })
@@ -408,22 +428,49 @@ fn escribir_bloque_pcm16(w: &mut impl Write, bloque: &[i16], bytes: &mut Vec<u8>
     Ok(())
 }
 
+/// Música sola materializada (limpieza/loudness) con el ajuste
+/// de params aplicado antes de esas etapas: mismo orden declarado
+/// mezcla -> limpieza -> loudness. Sin ajuste, PCM intacto.
+fn aplicar_mezcla_musica_pcm(pcm: Pcm, mezcla: &MezclaConsumo) -> Pcm {
+    if mezcla.es_defecto() {
+        return pcm;
+    }
+    let g = mezcla.ganancia_musica() * mezcla.ganancia_master();
+    let (pl, pr) = balance_pan(mezcla.musica.pan);
+    let (ql, qr) = balance_pan(mezcla.master.pan);
+    let canales = pcm.channels.max(1) as usize;
+    let mut data = Vec::with_capacity(pcm.frames() * 2);
+    for i in 0..pcm.frames() {
+        let l = f64::from(pcm.data[i * canales]) / 32768.0;
+        let r = if canales > 1 {
+            f64::from(pcm.data[i * canales + 1]) / 32768.0
+        } else {
+            l
+        };
+        for v in [l * g * pl * ql, r * g * pr * qr] {
+            data.push((v.clamp(-0.95, 0.95) * 32767.0).round() as i16);
+        }
+    }
+    Pcm { channels: 2, data }
+}
+
 /// Escribe la mezcla como WAV estéreo en flujo, en bloques de
 /// `bloque` muestras: cabecera con total conocido y un solo bloque
 /// PCM + uno de bytes reutilizados. Salida idéntica muestra a
 /// muestra (y byte a byte) a `write_wav(mezclar(...))`.
-fn escribir_mezcla_wav(
+fn escribir_mezcla_wav_con(
     w: &mut impl Write,
     musica: &mut FuenteAudio,
     voces: &mut [Voz],
     total: usize,
     bloque: usize,
+    mezcla: &MezclaConsumo,
 ) -> Result<()> {
     if bloque == 0 {
         return Err("bloque de mezcla vacío".into());
     }
     w.write_all(&cabecera_wav(2, total)?)?;
-    let mut mezclador = Mezclador::nuevo(voces);
+    let mut mezclador = Mezclador::con_mezcla(voces, mezcla);
     let mut pcm: Vec<i16> = Vec::new();
     let mut bytes: Vec<u8> = Vec::new();
     let mut restantes = total;
@@ -440,14 +487,59 @@ fn escribir_mezcla_wav(
 /// Sin voces: la música tal cual (recortada/rellenada con
 /// silencio, exacto), también en flujo por bloques en vez de
 /// entregar el PCM entero a `write_wav`.
+fn escribir_mezcla_wav(
+    w: &mut impl Write,
+    musica: &mut FuenteAudio,
+    voces: &mut [Voz],
+    total: usize,
+    bloque: usize,
+) -> Result<()> {
+    escribir_mezcla_wav_con(w, musica, voces, total, bloque, &MezclaConsumo::default())
+}
+
 fn escribir_musica_wav(
     w: &mut impl Write,
     musica: &mut FuenteAudio,
     total: usize,
     bloque: usize,
 ) -> Result<()> {
+    escribir_musica_wav_con(w, musica, total, bloque, &MezclaConsumo::default())
+}
+
+fn escribir_musica_wav_con(
+    w: &mut impl Write,
+    musica: &mut FuenteAudio,
+    total: usize,
+    bloque: usize,
+    mezcla: &MezclaConsumo,
+) -> Result<()> {
     if bloque == 0 {
         return Err("bloque de mezcla vacío".into());
+    }
+    if !mezcla.es_defecto() {
+        // Con ajuste de params la salida es estéreo con
+        // música x master (gain/pan/mute/solo) y limitador de
+        // techo 0,95, misma ley que el mezclador con voces.
+        w.write_all(&cabecera_wav(2, total)?)?;
+        let g = mezcla.ganancia_musica() * mezcla.ganancia_master();
+        let (pl, pr) = balance_pan(mezcla.musica.pan);
+        let (ql, qr) = balance_pan(mezcla.master.pan);
+        let mut pcm: Vec<i16> = Vec::new();
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut posicion = 0usize;
+        while posicion < total {
+            let n = (total - posicion).min(bloque);
+            pcm.clear();
+            for i in posicion..posicion + n {
+                let (l, r) = musica.estereo_en(i)?;
+                for v in [l * g * pl * ql, r * g * pr * qr] {
+                    pcm.push((v.clamp(-0.95, 0.95) * 32767.0).round() as i16);
+                }
+            }
+            escribir_bloque_pcm16(w, &pcm, &mut bytes)?;
+            posicion += n;
+        }
+        return Ok(());
     }
     w.write_all(&cabecera_wav(musica.channels(), total)?)?;
     let canales = musica.channels() as usize;
@@ -474,7 +566,7 @@ fn escribir_musica_wav(
 /// fuente. Fuera de perfil (audio no WAV PCM16 48 kHz, p. ej. voz
 /// embebida en un Y4M o en un MP4) se abstiene con motivo antes de
 /// crear ningún archivo: nunca se omite la voz en silencio.
-fn voces_del_proyecto(p: &Project) -> Result<Vec<Voz>> {
+fn voces_del_proyecto(p: &Project, mezcla: &MezclaConsumo) -> Result<Vec<Voz>> {
     let mut voces = Vec::new();
     // Audio embebido decodificado una vez por asset (varios clips
     // del mismo material comparten el PCM).
@@ -545,12 +637,15 @@ fn voces_del_proyecto(p: &Project) -> Result<Vec<Voz>> {
                 }
                 FuenteAudio::Compartido(embebidos[&asset.path].clone())
             };
+            let (ganancia, pan) = mezcla.ajuste_voz(clip.id, track.id);
             voces.push(Voz {
                 inicio_cuadro: clip.start_frame,
                 inicio: usize::try_from(p.profile.samples_at(clip.start_frame))?,
                 fuente: usize::try_from(clip.source_start)?,
                 duracion: usize::try_from(duracion)?,
                 audio,
+                ganancia,
+                pan,
             });
         }
     }
@@ -740,6 +835,130 @@ pub struct LimpiezaNativa {
 /// render que el preview) → títulos quemados. Orden de audio declarado:
 /// mezcla voz+música (con τ/WSOLA por segmento) → limpieza →
 /// loudness.
+/// Ajuste de mezcla resuelto desde `Project.params`
+/// (audio/mezcla gain_db/pan/mute/solo por proyecto/clip/track/bus).
+/// Ley de paneo balance: pan 0 = identidad exacta, pan -1 silencia
+/// el derecho y viceversa (declarado, sin -3 dB oculto).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AjusteMezcla {
+    pub gain_db: f64,
+    pub pan: f64,
+    pub mute: bool,
+    pub solo: bool,
+}
+impl AjusteMezcla {
+    pub fn es_defecto(&self) -> bool {
+        self.gain_db == 0.0 && self.pan == 0.0 && !self.mute && !self.solo
+    }
+    fn ganancia(&self) -> f64 {
+        if self.mute { 0.0 } else { 10f64.powf(self.gain_db / 20.0) }
+    }
+}
+pub(crate) fn balance_pan(pan: f64) -> (f64, f64) {
+    let pan = pan.clamp(-1.0, 1.0);
+    if pan <= 0.0 { (1.0, 1.0 + pan) } else { (1.0 - pan, 1.0) }
+}
+
+/// Mezcla completa consumida por el render nativo. `voces` es el
+/// bus de clips (bus:voz), `musica` el bus de música (bus:musica)
+/// y `master` el proyecto. Solo: si alguna fuente tiene solo, las
+/// demás callan; mute gana a solo en la misma fuente.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MezclaConsumo {
+    pub master: AjusteMezcla,
+    pub musica: AjusteMezcla,
+    pub voces: AjusteMezcla,
+    pub por_clip: BTreeMap<u64, AjusteMezcla>,
+    pub por_track: BTreeMap<u64, AjusteMezcla>,
+}
+impl MezclaConsumo {
+    pub fn es_defecto(&self) -> bool {
+        self.master.es_defecto()
+            && self.musica.es_defecto()
+            && self.voces.es_defecto()
+            && self.por_clip.values().all(|a| a.es_defecto())
+            && self.por_track.values().all(|a| a.es_defecto())
+    }
+    fn hay_solo(&self) -> bool {
+        self.musica.solo
+            || self.voces.solo
+            || self.por_clip.values().any(|a| a.solo)
+            || self.por_track.values().any(|a| a.solo)
+    }
+    pub(crate) fn ganancia_musica(&self) -> f64 {
+        if self.hay_solo() && !self.musica.solo {
+            0.0
+        } else {
+            self.musica.ganancia()
+        }
+    }
+    pub(crate) fn ganancia_master(&self) -> f64 {
+        self.master.ganancia()
+    }
+    /// (ganancia lineal, pan) de la voz de un clip: compone
+    /// bus voces x track x clip; pan suma acotado a -1..1.
+    pub(crate) fn ajuste_voz(&self, clip: u64, track: u64) -> (f64, f64) {
+        let c = self.por_clip.get(&clip).copied().unwrap_or_default();
+        let t = self.por_track.get(&track).copied().unwrap_or_default();
+        let solo_propio = self.voces.solo || c.solo || t.solo;
+        if (self.hay_solo() && !solo_propio) || self.voces.mute || c.mute || t.mute {
+            return (0.0, 0.0);
+        }
+        let g = 10f64.powf((self.voces.gain_db + t.gain_db + c.gain_db) / 20.0);
+        (g, (self.voces.pan + t.pan + c.pan).clamp(-1.0, 1.0))
+    }
+}
+
+/// Opacidad motion consumida: constante global, por tramo de clip
+/// y keyframes (frame absoluto, valor 0..1, interpolación lineal,
+/// extremos constantes). Se compone sobre negro limitado, misma
+/// semántica declarada que los efectos VFX de una pista.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OpacidadConsumo {
+    pub global: Option<f32>,
+    pub tramos: Vec<(u64, u64, f32)>,
+    pub keyframes: Vec<(u64, f32)>,
+}
+impl OpacidadConsumo {
+    pub fn es_defecto(&self) -> bool {
+        self.global.is_none() && self.tramos.is_empty() && self.keyframes.is_empty()
+    }
+    pub fn en(&self, t: u64) -> f32 {
+        let mut o = self.global.unwrap_or(1.0);
+        for (inicio, fin, v) in &self.tramos {
+            if *inicio <= t && t < *fin {
+                o *= v;
+            }
+        }
+        if !self.keyframes.is_empty() {
+            let kf = &self.keyframes;
+            let v = if t <= kf[0].0 {
+                kf[0].1
+            } else if t >= kf[kf.len() - 1].0 {
+                kf[kf.len() - 1].1
+            } else {
+                let i = kf.partition_point(|k| k.0 <= t);
+                let (a, b) = (kf[i - 1], kf[i]);
+                a.1 + (b.1 - a.1) * ((t - a.0) as f32 / (b.0 - a.0) as f32)
+            };
+            o *= v;
+        }
+        o.clamp(0.0, 1.0)
+    }
+}
+
+/// Grano VFX consumido (fx:grano): ruido determinista por
+/// (semilla del proyecto, cuadro, píxel) sumado a la luma con
+/// amplitud `cantidad` 0..1 sobre el rango limitado. Mismo cuadro
+/// = mismo grano en preview y export.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GranoConsumo {
+    pub cantidad: f32,
+    pub semilla: u64,
+    pub inicio: u64,
+    pub fin: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OpcionesNativas {
     /// Grade/look (se hornea a cubo 33³, como en studio/entrega).
@@ -826,6 +1045,14 @@ pub struct OpcionesNativas {
     /// Capas de splats con cámara interpolada por cuadro (sin
     /// hornear a un ángulo), ordenadas por profundidad.
     pub capas_splats: Vec<douno_linear_render::capas_secuencia::CapaSplats>,
+    /// Mezcla consumida de params (gain/pan/mute/solo master,
+    /// música, voces, por clip/track). Defecto = mezcla histórica
+    /// byte a byte.
+    pub mezcla: MezclaConsumo,
+    /// Opacidad motion consumida de params (global/tramo/keyframes).
+    pub opacidad: OpacidadConsumo,
+    /// Grano VFX consumido de params (fx:grano por clip/proyecto).
+    pub grano: Vec<GranoConsumo>,
 }
 
 /// Balance diagonal de color de un tramo de la secuencia.
@@ -3065,6 +3292,39 @@ fn local_clampado(seg: &douno_timeline::VideoSegment, t: u64) -> u64 {
         .min(seg.frames.saturating_sub(1))
 }
 
+/// Opacidad sobre negro limitado YUV420: luma y croma se acercan
+/// a negro (16/128) con el factor; opacidad 1 = identidad exacta.
+fn aplicar_opacidad(frame: &mut [u8], w: usize, h: usize, opacidad: f32) {
+    let o = opacidad.clamp(0.0, 1.0);
+    if o >= 1.0 {
+        return;
+    }
+    for y in &mut frame[..w * h] {
+        *y = (16.0 + (f32::from(*y) - 16.0) * o).round().clamp(0.0, 255.0) as u8;
+    }
+    for c in &mut frame[w * h..] {
+        *c = (128.0 + (f32::from(*c) - 128.0) * o).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Grano determinista: hash entero (splitmix64) de
+/// (semilla, cuadro, píxel) -> [-1,1) x amplitud sobre luma.
+/// Sin estado: preview y export del mismo cuadro coinciden.
+fn aplicar_grano(frame: &mut [u8], w: usize, h: usize, t: u64, grano: GranoConsumo) {
+    let amplitud = grano.cantidad.clamp(0.0, 1.0) * 32.0;
+    for (i, y) in frame[..w * h].iter_mut().enumerate() {
+        let mut z = grano
+            .semilla
+            .wrapping_add(t.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .wrapping_add((i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let ruido = (z >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+        *y = (f32::from(*y) + ruido * amplitud).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
 pub fn render(p: &Project, out: &Path, draft: bool) -> Result<()> {
     render_con(p, out, draft, &OpcionesNativas::default()).map(|_| ())
 }
@@ -3129,7 +3389,7 @@ pub fn render_con(
     // Todo el audio se valida y decodifica antes de crear archivos:
     // una abstención no deja salida parcial.
     let mut musica = FuenteAudio::abrir(&p.music)?;
-    let mut voces = voces_del_proyecto(p)?;
+    let mut voces = voces_del_proyecto(p, &opciones.mezcla)?;
     let samples = usize::try_from(p.profile.samples_at(end))?;
     if samples > SR as usize * 1800 {
         return Err("native export duration limit".into());
@@ -3177,13 +3437,14 @@ pub fn render_con(
     let audio_procesado: Option<(Pcm, Option<InformeLoudness>)> =
         if opciones.limpieza.is_some() || opciones.loudness.is_some() {
             let base = if voces.is_empty() {
-                if opciones.limpieza.is_some() {
+                let pcm = if opciones.limpieza.is_some() {
                     musica.a_pcm_estereo(samples)?
                 } else {
                     musica.a_pcm(samples)?
-                }
+                };
+                aplicar_mezcla_musica_pcm(pcm, &opciones.mezcla)
             } else {
-                mezclar(&mut musica, &mut voces, samples)?
+                mezclar_con(&mut musica, &mut voces, samples, &opciones.mezcla)?
             };
             let base = match &opciones.limpieza {
                 Some(limpieza) => {
@@ -3373,13 +3634,14 @@ pub fn render_con(
     let mut estado_audio = Some((musica, voces, audio_pcm, a));
     let hilo_audio = if audio_paralelo {
         let (mut musica_h, mut voces_h, pcm_h, mut a_h) = estado_audio.take().unwrap();
+        let mezcla_h = opciones.mezcla.clone();
         Some(std::thread::spawn(move || -> Result<()> {
             if let Some(pcm) = &pcm_h {
                 native::write_wav(&mut a_h, pcm, samples)?;
             } else if voces_h.is_empty() {
-                escribir_musica_wav(&mut a_h, &mut musica_h, samples, BLOQUE_MEZCLA)?;
+                escribir_musica_wav_con(&mut a_h, &mut musica_h, samples, BLOQUE_MEZCLA, &mezcla_h)?;
             } else {
-                escribir_mezcla_wav(&mut a_h, &mut musica_h, &mut voces_h, samples, BLOQUE_MEZCLA)?;
+                escribir_mezcla_wav_con(&mut a_h, &mut musica_h, &mut voces_h, samples, BLOQUE_MEZCLA, &mezcla_h)?;
             }
             a_h.flush()?;
             Ok(())
@@ -3765,6 +4027,17 @@ pub fn render_con(
             aplicar_etapas_finales(&mut dst, w, h, t, opciones, &plugins_compilados,
                 &mut estado_pipeline, &mut validacion_pipeline, &mut informe_pipeline,
                 &mut informes_wasm, &mut informes_splats, &mut croma)?;
+            // Opacidad motion y grano VFX consumidos de params,
+            // tras color/motion/3D y antes de títulos (el título
+            // no se atenúa con la opacidad del clip).
+            if !opciones.opacidad.es_defecto() {
+                aplicar_opacidad(&mut dst, w, h, opciones.opacidad.en(t));
+            }
+            for grano in &opciones.grano {
+                if grano.inicio <= t && t < grano.fin && grano.cantidad > 0.0 {
+                    aplicar_grano(&mut dst, w, h, t, *grano);
+                }
+            }
             if !titulos.is_empty() {
                 let muestra = p.profile.samples_at(t);
                 for titulo in &titulos {
@@ -3807,9 +4080,9 @@ pub fn render_con(
         if let Some(pcm) = &audio_pcm {
             native::write_wav(&mut a, pcm, samples)?;
         } else if voces.is_empty() {
-            escribir_musica_wav(&mut a, &mut musica, samples, BLOQUE_MEZCLA)?;
+            escribir_musica_wav_con(&mut a, &mut musica, samples, BLOQUE_MEZCLA, &opciones.mezcla)?;
         } else {
-            escribir_mezcla_wav(&mut a, &mut musica, &mut voces, samples, BLOQUE_MEZCLA)?;
+            escribir_mezcla_wav_con(&mut a, &mut musica, &mut voces, samples, BLOQUE_MEZCLA, &opciones.mezcla)?;
         }
         a.flush()?;
     }
@@ -3979,6 +4252,8 @@ mod tests {
             fuente: 0,
             duracion: 48_000,
             audio: constante(1, 16384, 48_000).into(),
+            ganancia: 1.0,
+            pan: 0.0,
         };
         let mezcla = mezclar(&mut musica, &mut [voz], total).unwrap();
         let antes = rms(&mezcla, 12_000, 23_000);
@@ -4006,6 +4281,8 @@ mod tests {
             fuente: 0,
             duracion: total,
             audio: constante(2, 32767, total).into(),
+            ganancia: 1.0,
+            pan: 0.0,
         };
         let mezcla = mezclar(&mut musica, &mut [voz], total).unwrap();
         let pico = mezcla.data.iter().map(|v| v.unsigned_abs()).max().unwrap();
@@ -4030,6 +4307,8 @@ mod tests {
             fuente: 0,
             duracion: total,
             audio: constante(1, 16384, total).into(),
+            ganancia: 1.0,
+            pan: 0.0,
         }];
         let mut muchas: Vec<Voz> = (0..64)
             .map(|i| Voz {
@@ -4038,6 +4317,8 @@ mod tests {
                 fuente: 0,
                 duracion: total / 64,
                 audio: constante(1, 16384, total / 64).into(),
+                ganancia: 1.0,
+                pan: 0.0,
             })
             .collect();
         let mut medir = |voces: &mut [Voz]| {
@@ -4078,6 +4359,8 @@ mod tests {
             fuente: 500,
             duracion: 2000,
             audio: constante(1, 16384, 1000).into(), // fuente más corta que la duración
+            ganancia: 1.0,
+            pan: 0.0,
         };
         let mezcla = mezclar(&mut musica, &mut [voz], total).unwrap();
         assert!(mezcla.data[..2000].iter().all(|&v| v == 0));
@@ -4119,6 +4402,8 @@ mod tests {
                 fuente: 300,
                 duracion: 9_500,
                 audio: senal(8_000, 2, 26_000, 11).into(),
+                ganancia: 1.0,
+                pan: 0.0,
             },
             Voz {
                 inicio_cuadro: 0,
@@ -4126,6 +4411,8 @@ mod tests {
                 fuente: 0,
                 duracion: 12_000,
                 audio: senal(12_000, 1, 26_000, 13).into(),
+                ganancia: 1.0,
+                pan: 0.0,
             },
             Voz {
                 inicio_cuadro: 0,
@@ -4133,6 +4420,8 @@ mod tests {
                 fuente: 999,
                 duracion: 4_000,
                 audio: senal(2_000, 1, 30_000, 17).into(),
+                ganancia: 1.0,
+                pan: 0.0,
             },
             Voz {
                 inicio_cuadro: 0,
@@ -4140,6 +4429,8 @@ mod tests {
                 fuente: 0,
                 duracion: 2_000,
                 audio: senal(2_000, 2, 26_000, 19).into(),
+                ganancia: 1.0,
+                pan: 0.0,
             },
         ];
         let referencia = mezclar(&mut musica, &mut voces, total).unwrap();
@@ -4732,7 +5023,8 @@ mod tests {
             tracks: vec![],
             commands: vec![],
             notes: vec![],
-        }
+        params: Default::default(),
+    }
     }
 
     fn spec(kind: dissolve::Kind, duration: u32) -> dissolve::Spec {

@@ -482,6 +482,7 @@ fn flujo_punta_a_punta_con_qc() {
         }],
         commands: vec![],
         notes: vec![],
+        params: Default::default(),
     };
     let muestras_montaje = (start_frame * (SR / 30)) as usize;
     let audio_montaje = &limpio[..muestras_montaje.min(limpio.len())];

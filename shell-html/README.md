@@ -192,3 +192,33 @@ Frontera honesta: parámetros color/audio/motion/vfx/3d/export abstienen en el
 journal real hasta que exista `Command` tipado de parámetros; proyecto/visor
 de la shell son demo, no material de Mau; Outfit/Inter no instaladas en esta VM.
 Fotos v4: `~/workspace/your_files/edit-shell-html-fotos-v4/`.
+
+## v6 · Proyecto/visor reales + fuentes + fotos (2027-01-01, frente comp/visor)
+- **Proyecto real**: botones Proyecto/Guardar/+Medio en el visor →
+  `POST /api/project/open {dir,create}` (journal existente o proyecto
+  real vacío sin assets demo), `POST /api/project/save` (snapshot;
+  cada edición ya era revisión inmutable), `POST /api/media/register
+  {path,insert}` (probe + SHA-256 reales de `douno-media-io`,
+  `Command::RegisterAsset` journalado con id=hash, clip al final de V1
+  en la misma revisión atómica). Raíz de medios: `--media-root` /
+  `$EDIT_MEDIA_ROOT` o `$HOME`; fuera se rechaza 403 con motivo.
+- **Visor real**: con medios reales, la shell pide
+  `GET /api/viewer?frame=N` (PNG decodificado por `Preview` del motor;
+  Y4M nativo, resto FFmpeg excepción declarada en el probe) al mover
+  el cabezal (debounce 180 ms) y la insignia declara «Frame real»;
+  sin clip en el cabezal o en `file://`, insignia «Visor demo CSS».
+  Nunca se fingen píxeles.
+- **Fuentes**: verificada la VM — `fc-list` no lista Outfit/Inter/
+  JetBrains Mono y no hay archivos en `/usr/share/fonts` ni en home,
+  así que **no se empaqueta ninguna** (sin archivo presente + licencia
+  junto a él no entra). Ruta: `EDIT_UI_FONT_DIR` / `--font-dir` con
+  `Outfit.woff2`, `Inter.woff2`, `JetBrainsMono.woff2` + su archivo de
+  licencia; el puente los sirve en `/fonts/<archivo>` (solo basenames
+  permitidos) y `GET /api/fonts` declara presentes/fallback. La shell
+  inyecta los `@font-face` solo en http (en `file://` no hay errores).
+- **Fotos**: `tools/fotos-cdp.mjs` — Chromium headless por CDP-pipe
+  (sandbox Hatch, `--disable-gpu --use-angle=swiftshader
+  --enable-unsafe-swiftshader --disable-webgl`), sin puppeteer.
+  El sandbox no tiene red: las fotos son `file://` con insignia demo
+  honesta; la foto con frame real exige sandbox con acceso a
+  127.0.0.1 o el navegador de Mau contra el puente.

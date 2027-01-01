@@ -1,3 +1,4 @@
+pub mod consumidor;
 pub mod entrega_preset;
 pub mod entrega_unificada;
 pub mod formatos;
@@ -21,10 +22,15 @@ pub use entrega_unificada::{
     PlanEntregaUnificada, QcFormato, entregar_todo, plan_entrega_unificada,
 };
 pub use loudness::{InformeLoudness, MedicionLoudness, ObjetivoLoudness};
+pub use consumidor::{
+    ConsumoParams, ReciboConsumo, aplicar_preview_rgb8, consumir_params, entregar_desde_params,
+    render_con_params,
+};
 pub use native::{
-    BalanceTramo, CueNativo, EfectoNativo, EstabilizacionNativa, FormatoSubtitulos, InformeNativo,
-    LimpiezaNativa, OpcionesNativas, RetimeNativo, TituloNativo, TransicionNativa,
-    escribir_subtitulos, parse_srt_cues,
+    AjusteMezcla, BalanceTramo, CueNativo, EfectoNativo, EstabilizacionNativa, FormatoSubtitulos,
+    GranoConsumo, InformeNativo, LimpiezaNativa, MezclaConsumo, OpcionesNativas,
+    OpacidadConsumo, RetimeNativo, TituloNativo, TransicionNativa, escribir_subtitulos,
+    parse_srt_cues,
 };
 use std::path::{Path, PathBuf};
 
@@ -186,12 +192,25 @@ pub fn render_with(
     if Backend::select(out, kind)? != backend {
         return Err("abstención de motor: la ruta pedida no casa con la salida".into());
     }
+    // Los params del proyecto se consumen de verdad en la ruta
+    // nativa (color/audio/motion/vfx/export/subtítulos/timeline);
+    // en la ruta FFmpeg no hay consumidor y se abstiene nombrando
+    // los params en vez de ignorarlos en silencio.
+    let consumo = consumir_params(p);
+    if backend == Backend::External && !consumo.recibo.aplicados.is_empty() {
+        return Err(format!(
+            "abstención de motor: {} param(s) del proyecto sin consumidor en la ruta FFmpeg ({}); usa el motor nativo o entregar_desde_params",
+            consumo.recibo.aplicados.len(),
+            consumo.recibo.aplicados.join("; ")
+        )
+        .into());
+    }
     if backend == Backend::NativeDistribucion {
         return exportar_preset_nativo(
             p,
             out,
             draft,
-            &OpcionesNativas::default(),
+            &consumo.opciones,
             PresetNativo::Mp4Distribucion,
         )
         .map(|_| ());
@@ -207,12 +226,12 @@ pub fn render_with(
                 p,
                 out,
                 draft,
-                &OpcionesNativas::default(),
+                &consumo.opciones,
                 PresetNativo::Mp4Pcm,
             )
             .map(|_| ());
         }
-        return native::render(p, out, draft);
+        return native::render_con(p, out, draft, &consumo.opciones).map(|_| ());
     }
     let (w, h) = dimensions(&p.profile, draft);
     render_interno(

@@ -539,7 +539,8 @@ mod tests {
             }],
             commands: vec![],
             notes: vec![],
-        }
+        params: Default::default(),
+    }
     }
 
     fn opciones() -> OpcionesEntrega {

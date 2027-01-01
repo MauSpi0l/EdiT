@@ -329,6 +329,19 @@ footer .ok{color:var(--lime)}footer button{color:var(--dim);font-weight:600}foot
  --txt:#f2f2ea;--mut:#bcbeb2;--dim:#9aa198;   /* secundarias con más contraste */
  --uiscale:1;--tlzoom:100;--rad:3px;
 }
+
+/* Fuentes UI sin nube: los @font-face se inyectan por JS solo en
+   http (en file:// /fonts/ daría errores de consola): local()
+   primero y, si el puente sirve archivos desde EDIT_UI_FONT_DIR
+   (/fonts/Outfit.woff2, Inter.woff2, JetBrainsMono.woff2, con su
+   licencia junto a ellos), se usan; si no, fallback declarado
+   (GET /api/fonts). Nada empaquetado sin archivo+licencia. */
+/* Frame real del proyecto (puente /api/viewer): sobre la escena CSS
+   demo, que solo se ve cuando no hay clip/medio real en el cabezal. */
+.realframe{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:1}
+.realbadge{position:absolute;left:14px;bottom:12px;z-index:5;background:#000a;border:1px solid #ffffff2e;
+ border-radius:3px;color:#fff;padding:4px 8px;font-size:10.5px;font-family:var(--f-m)}
+.realbadge.demo{color:var(--mut)}
 body{font-family:var(--f-ui);font-size:calc(var(--fs)*var(--uiscale))}
 *{font-family:inherit}
 .brand,.bigtitle,h1,.mtitle .t{font-family:var(--f-d)}
@@ -798,7 +811,7 @@ aside.r{overflow-x:hidden}.sec{min-width:0}.prop{min-width:0}
   <span id="footEngine" class="eng-local">● modo local</span>
   <button id="footJournal" title="Ver historial">journal · rev 0</button>
   <span id="footLog" class="hideS">listo</span>
-  <span id="footLayout" class="hideS"></span><button class="diagBtn" id="footDiag" title="Diagnóstico e IA/MCP (Ctrl+J)">Diagnóstico · IA</button><span style="margin-left:auto" class="hideS">Shell HTML v5 · ECAP · contrato unificado HTML=MCP=Rust</span>
+  <span id="footLayout" class="hideS"></span><button class="diagBtn" id="footDiag" title="Diagnóstico e IA/MCP (Ctrl+J)">Diagnóstico · IA</button><span style="margin-left:auto" class="hideS">Shell HTML v6 · proyecto/visor reales · ECAP · contrato unificado HTML=MCP=Rust</span>
 </footer>
 <div id="toasts" aria-live="polite"></div>
 <script>
@@ -1325,6 +1338,8 @@ function viewerHTML(){
       <span class="ctr"></span></div>`;
   }
   return `<div class="sceneWrap" id="sceneWrap"><div class="scene"><div class="sun"></div></div>
+    <img class="realframe" id="realFrame" alt="Frame real del proyecto" hidden>
+    <div class="realbadge demo" id="realBadge">Visor demo CSS · sin medio real en el cabezal</div>
     <div class="tint" id="tint"></div><div class="vignette" id="vignette"></div></div>${extra}
     ${S.guides?'<div class="guides"></div>':""}${S.safe?'<div class="safe"><i></i></div>':""}
     <div class="vlabel">${label}</div>
@@ -1337,6 +1352,9 @@ function viewerHTML(){
       <button data-vtool="calidad">${S.quality} ▾</button>
       <button data-vtool="zoom" class="num">${S.zoom}% ▾</button>
       <button data-vtool="antes" class="${S.beforeAfter?"on":""}" title="Antes / después">Antes/Después</button>
+      <button data-vtool="proyecto" title="Abrir proyecto real (journal) en el puente">Proyecto</button>
+      <button data-vtool="guardar" title="Guardar snapshot del journal">Guardar</button>
+      <button data-vtool="medio" title="Registrar medio real e insertarlo en V1">+ Medio</button>
       <button data-vtool="full" title="Visor a pantalla completa" aria-label="Pantalla completa">${ic("full",16)}</button>
     </div>`;
 }
@@ -1658,7 +1676,7 @@ function syncPlayhead(){
   const i=$("#tlInfo");if(i)i.textContent=fmtTC(S.t)+" / 00:01:00:00 · "+S.tracks.length+" pistas";
   const kf=$("#kfrow .ph");if(kf)kf.style.left=(S.t/DUR*100)+"%";
   const ov=document.querySelector("[data-ovtc]");if(ov)ov.textContent=fmtTC(S.t);
-  positionPhLine();
+  positionPhLine();scheduleRealFrame();
 }
 function positionPhLine(){
   const line=$("#phLine"),ruler=$("#ruler"),tl=$("#timeline"),tracks=$("#tracks");
@@ -1696,7 +1714,7 @@ function renderAll(){
   bindDynamic();applyPreview();syncPlayhead();syncUndoBtns();
   requestAnimationFrame(()=>{flipInk();segPill();drawGraphWires();drawNodeThumbs();drawBigScopes();drawCurve("curveColor",S.grade.curva,"#8B91F5");
     drawCurve("curveMotion",S.motion.curva,"#D9CBFA");drawScope();drawMeters();
-    drawThumbs();drawClipMedia();drawBigScopes();drawEQ();positionPhLine()});
+    drawThumbs();drawClipMedia();drawBigScopes();drawEQ();positionPhLine();applyRealFrame(true)});
 }
 function go(w){if(w===ws)return;ws=w;renderAll();intent("workspace","Workspace "+WS.find(x=>x[0]===w)[1])}
 function setSpace(sp){if(sp===space)return;space=sp;renderAll();intent("espacio","Espacio "+sp.toUpperCase())}
@@ -2649,6 +2667,9 @@ function bindDynamic(){
     if(k==="full"){const v=$("#viewer")||$("#stageGrid");
       if(document.fullscreenElement)document.exitFullscreen();
       else if(v&&v.requestFullscreen)v.requestFullscreen().catch(()=>toast("Pantalla completa no disponible aquí"))}
+    if(k==="proyecto")abrirProyectoReal();
+    if(k==="guardar")guardarProyectoReal();
+    if(k==="medio")registrarMedioReal();
     if(k==="antes"){beginEdit();S.beforeAfter=!S.beforeAfter;
       commit("visor","Antes/Después "+(S.beforeAfter?"antes":"después"));renderAll()}
   });
@@ -2936,6 +2957,83 @@ $("#btnLayout").onclick=e=>openMenu(e.currentTarget,[
      {rev,kind,label,ws,space,ts,after}  →  respuesta {ok,rev} opcional
    file:// : modo local declarado, sin red, journal solo en la shell. */
 const BRIDGE={http:/^https?:$/.test(location.protocol),rev:null,ms:null,ok:false,busy:false,queue:[],last:null};
+
+/* ── Proyecto/visor reales (puente) ──
+   Con http y medios reales registrados, el visor muestra el PNG que
+   decodifica el motor (/api/viewer?frame=N) y la insignia lo declara.
+   Sin clip en el cabezal o en file://: escena CSS demo declarada. */
+BRIDGE.proyecto={real:false,media:0,dir:"",fps:30};
+if(BRIDGE.http){const st=document.createElement("style");
+  st.textContent=[["Outfit","Outfit.woff2"],["Inter","Inter.woff2"],["JetBrains Mono","JetBrainsMono.woff2"]]
+    .map(([f,a])=>`@font-face{font-family:"${f}";src:local("${f}"),url("/fonts/${a}") format("woff2");font-display:swap}`).join("");
+  document.head.appendChild(st)}
+let realFrameKey="",realFrameTimer=0;
+async function cargarProyectoReal(){
+  if(!BRIDGE.http)return;
+  try{
+    const r=await fetch("/api/project");if(!r.ok)throw new Error(r.status);
+    const d=await r.json();
+    BRIDGE.proyecto={real:(d.media_reales||0)>0,media:d.media_reales||0,dir:d.dir||"",
+      fps:d.profile&&d.profile.fps?d.profile.fps.num/d.profile.fps.den:30};
+    if(typeof d.rev==="number")BRIDGE.rev=d.rev;
+  }catch(_){BRIDGE.proyecto={real:false,media:0,dir:"",fps:30}}
+  realFrameKey="";applyRealFrame(true);bridgeFooter();
+}
+function scheduleRealFrame(){
+  if(!BRIDGE.http||!BRIDGE.proyecto.real)return;
+  clearTimeout(realFrameTimer);realFrameTimer=setTimeout(()=>applyRealFrame(false),180);
+}
+function applyRealFrame(force){
+  const img=$("#realFrame"),badge=$("#realBadge");if(!img||!badge)return;
+  if(!BRIDGE.http||!BRIDGE.proyecto.real){
+    img.hidden=true;badge.className="realbadge demo";
+    badge.textContent=BRIDGE.http?"Visor demo CSS · proyecto sin medios reales registrados"
+      :"Visor demo CSS · modo local file://";
+    return;
+  }
+  const frame=Math.max(0,Math.round(S.t*BRIDGE.proyecto.fps));
+  const key=frame+"|"+(BRIDGE.rev??"");
+  if(!force&&key===realFrameKey&&!img.hidden)return;
+  realFrameKey=key;
+  img.onload=()=>{img.hidden=false;badge.className="realbadge";
+    badge.textContent="Frame real · "+BRIDGE.proyecto.media+" medio(s) · "+fmtTC(S.t)};
+  img.onerror=()=>{img.hidden=true;badge.className="realbadge demo";
+    badge.textContent="Sin clip real en el cabezal · visor demo CSS"};
+  img.src="/api/viewer?frame="+frame+"&w=960&h=540";
+}
+async function abrirProyectoReal(){
+  if(!BRIDGE.http){toast("Proyecto real: sirve la shell desde el puente (http)");return}
+  const dir=prompt("Ruta del proyecto (journal). Si no existe se crea vacío real:",BRIDGE.proyecto.dir||"");
+  if(!dir)return;
+  try{
+    const r=await fetch("/api/project/open",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({dir,create:true})});
+    const d=await r.json();
+    if(!r.ok)throw new Error(d.error||r.status);
+    toast("Proyecto abierto · rev "+d.rev+" · "+(d.media_reales||0)+" medio(s) real(es)");
+    await cargarProyectoReal();
+  }catch(e){toast("No se abrió: "+e.message)}
+}
+async function guardarProyectoReal(){
+  if(!BRIDGE.http){toast("Guardar: sirve la shell desde el puente (http)");return}
+  try{
+    const r=await fetch("/api/project/save",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+    const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);
+    BRIDGE.rev=d.rev;toast("Guardado · snapshot journal rev "+d.rev);
+  }catch(e){toast("No se guardó: "+e.message)}
+}
+async function registrarMedioReal(){
+  if(!BRIDGE.http){toast("Registrar medio: sirve la shell desde el puente (http)");return}
+  const path=prompt("Ruta local del medio a registrar e insertar en V1:","");
+  if(!path)return;
+  try{
+    const r=await fetch("/api/media/register",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({path,insert:true})});
+    const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);
+    toast((d.ya_registrado?"Medio ya registrado":"Medio registrado")+" · probe "+d.motor_probe+" · rev "+d.rev);
+    await cargarProyectoReal();
+  }catch(e){toast("No se registró: "+e.message)}
+}
 const WS_DOMAIN={montaje:"timeline",edicion:"timeline",color:"color",audio:"audio",motion:"motion",vfx:"vfx",tresd:"3d",exportacion:"export"};
 function bridgeOp(e){
   if(e.kind==="undo"||e.kind==="redo")
@@ -3002,7 +3100,7 @@ async function bridgeSend(entry){
 restoreLayout();
 renderAll();
 bridgeFooter();
-if(BRIDGE.http)bridgeSend({rev:0,kind:"hello",label:"Shell conectada"});
+if(BRIDGE.http){bridgeSend({rev:0,kind:"hello",label:"Shell conectada"});cargarProyectoReal()}
 const openParam=Q.get("open");
 if(openParam==="ayuda")openHelp();
 if(openParam==="paleta")openPalette();

@@ -133,6 +133,7 @@ fn proyecto(dir: &Path, con_voz: bool) -> Project {
         tracks,
         commands: vec![],
         notes: vec![],
+        params: Default::default(),
     }
 }
 

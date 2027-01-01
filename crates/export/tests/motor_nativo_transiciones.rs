@@ -118,6 +118,7 @@ fn proyecto(dir: &Path, dos_clips: bool) -> Project {
         }],
         commands: vec![],
         notes: vec![],
+        params: Default::default(),
     }
 }
 

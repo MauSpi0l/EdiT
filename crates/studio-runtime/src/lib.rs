@@ -52,6 +52,7 @@ pub mod aesthetic;
 pub mod spatial_evidence;
 pub mod region_rank;
 pub mod local_agent;
+pub mod mcp_percepcion;
 pub mod superficie_mcp;
 pub mod preview;
 pub mod preview_upload;

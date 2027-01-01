@@ -10,7 +10,11 @@ fn validate_with_clock(p:&Project,max_seconds:u64)->Result<()> {
     if p.schema != SCHEMA { return Err("unsupported schema".into()); }
     for (k,v) in &p.params { let mut it=k.splitn(3,'|'); let (d,tg,n)=(it.next().unwrap_or(""),it.next().unwrap_or(""),it.next().unwrap_or("")); validate_param_key(d,tg,n)?; v.validate(d,n)?; }
     let mut ids = BTreeSet::new();
+    let mut asset_ids = BTreeSet::new();
+    for a in &p.assets { if a.id.trim().is_empty() || !asset_ids.insert(&a.id) { return Err("duplicate or empty asset id".into()); } }
     let mut tracks = BTreeSet::new();
+    let mut asset_ids = BTreeSet::new();
+    for a in &p.assets { if a.id.is_empty() || !asset_ids.insert(a.id.clone()) { return Err("duplicate or empty asset id".into()); } }
     for t in &p.tracks {
         if !tracks.insert(t.id) { return Err("duplicate track".into()); }
         let mut end = 0;
@@ -41,9 +45,16 @@ fn adjacent(a: &Clip, b: &Clip) -> bool { a.start_frame.checked_add(a.frames) ==
 fn mutate(p: &mut Project, cmd: &Command) -> Result<()> {
     if let Command::SetParam{domain,target,name,value}=cmd { validate_param_key(domain,target,name)?; if let Some(v)=value{v.validate(domain,name)?; p.params.insert(param_key(domain,target,name),v.clone());} else {p.params.remove(&param_key(domain,target,name));} return Ok(()); }
     if let Command::AddTrack { id, kind } = cmd { p.tracks.push(Track { id: *id, kind: kind.clone(), clips: vec![] }); return Ok(()); }
+    if let Command::RegisterAsset { asset } = cmd {
+        if asset.id.trim().is_empty() || asset.map.duration == 0 { return Err("asset sin id o sin duración".into()); }
+        if p.assets.iter().any(|a| a.id == asset.id) { return Err("asset ya registrado".into()); }
+        p.assets.push(asset.clone()); return Ok(());
+    }
+    if let Command::RemoveTrack { id } = cmd { let i=p.tracks.iter().position(|t|t.id==*id).ok_or("unknown track")?; if p.tracks[i].clips.iter().any(|c|c.locked) { return Err("track has locked clips".into()); } p.tracks.remove(i); return Ok(()); }
+    if let Command::AddAsset { asset } = cmd { if asset.id.is_empty() || p.assets.iter().any(|a|a.id==asset.id) { return Err("duplicate or empty asset id".into()); } p.assets.push(asset.clone()); return Ok(()); }
     let tid = match cmd {
         Command::Insert{track,..}|Command::Remove{track,..}|Command::Move{track,..}|Command::Trim{track,..}|Command::Split{track,..}|Command::Lock{track,..}|Command::RippleTrim{track,..}|Command::Roll{track,..}|Command::Slip{track,..}|Command::Slide{track,..} => *track,
-        Command::AddTrack{..}|Command::SetParam{..} => unreachable!(),
+        Command::AddTrack{..}|Command::SetParam{..}|Command::RegisterAsset{..}|Command::RemoveTrack{..}|Command::AddAsset{..} => unreachable!(),
     };
     let profile = p.profile.clone();
     let t = p.tracks.iter_mut().find(|t| t.id == tid).ok_or("unknown track")?;
@@ -87,7 +98,7 @@ fn mutate(p: &mut Project, cmd: &Command) -> Result<()> {
             t.clips[r].frames=shift(t.clips[r].frames,inv)?;
             t.clips[r].source_start=shift(t.clips[r].source_start,sample_delta(&profile,*delta_frames)?)?;
         },
-        Command::AddTrack{..}|Command::SetParam{..} => unreachable!(),
+        Command::AddTrack{..}|Command::SetParam{..}|Command::RegisterAsset{..}|Command::RemoveTrack{..}|Command::AddAsset{..} => unreachable!(),
     }
     Ok(())
 }
@@ -142,6 +153,19 @@ mod tests {
         Project{schema:SCHEMA,seed:42,tone:"test".into(),profile:OutputProfile{width:320,height:180,fps:Rational{num:30,den:1}},music:"music.wav".into(),music_map:MusicMap{schema:SCHEMA,hash:"music".into(),analyzer:"test".into(),sample_rate:SR,duration:SR*3,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:vec![Asset{id:"asset".into(),path:"clip.y4m".into(),map}],tracks:vec![Track{id:1,kind:TrackKind::Video,clips:vec![clip(1,0,30),clip(2,30,30),clip(3,60,30)]}],commands:vec![],notes:vec![],params:Default::default()}
     }
     #[test]fn set_param_undo_exacto_y_atomico(){let mut p=project();let h=History::new(p.clone());let mut h=h;h.edit(Command::SetParam{domain:"color".into(),target:"clip:1".into(),name:"exposicion".into(),value:Some(ParamValue::Num{v:0.5})}).unwrap();assert_eq!(h.project.params["color|clip:1|exposicion"],ParamValue::Num{v:0.5});h.edit(Command::SetParam{domain:"color".into(),target:"clip:1".into(),name:"exposicion".into(),value:None}).unwrap();assert!(h.project.params.is_empty());assert!(h.undo());assert_eq!(h.project.params["color|clip:1|exposicion"],ParamValue::Num{v:0.5});assert!(h.undo());assert!(h.project.params.is_empty());assert!(h.redo());let antes=h.project.clone();assert!(apply_batch(&mut h.project,&[Command::SetParam{domain:"audio".into(),target:"bus:voz".into(),name:"gain_db".into(),value:Some(ParamValue::Num{v:3.})},Command::SetParam{domain:"audio".into(),target:"bus:voz".into(),name:"pan".into(),value:Some(ParamValue::Num{v:9.})}]).is_err());assert_eq!(h.project,antes);}
+
+    #[test]fn register_asset_journalado_y_duplicado_rechazado(){
+        let mut p=project(); p.assets.clear(); p.tracks[0].clips.clear();
+        let asset=Asset{id:"a".repeat(64),path:"real.y4m".into(),map:ClipMap{schema:SCHEMA,hash:"a".repeat(64),analyzer:"test".into(),duration:SR*2,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:false}};
+        let mut h=History::new(p);
+        h.edit(Command::RegisterAsset{asset:asset.clone()}).unwrap();
+        assert_eq!(h.project.assets.len(),1);
+        assert!(h.edit(Command::RegisterAsset{asset}).is_err());
+        assert_eq!(h.project.assets.len(),1);
+        assert!(h.undo()); assert!(h.project.assets.is_empty());
+        assert!(h.redo()); assert_eq!(h.project.assets.len(),1);
+    }
+    #[test]fn remove_track_y_add_asset_con_undo(){let mut h=History::new(project());h.edit(Command::AddAsset{asset:Asset{id:"nuevo".into(),path:"nuevo.y4m".into(),map:ClipMap{schema:SCHEMA,hash:"n".into(),analyzer:"t".into(),duration:SR*10,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:false}}}).unwrap();assert_eq!(h.project.assets.len(),2);assert!(apply(&mut h.project.clone(),Command::AddAsset{asset:h.project.assets[1].clone()}).is_err());h.edit(Command::AddTrack{id:9,kind:TrackKind::Audio}).unwrap();h.edit(Command::RemoveTrack{id:9}).unwrap();assert_eq!(h.project.tracks.len(),1);assert!(h.undo());assert_eq!(h.project.tracks.len(),2);assert!(h.undo());assert_eq!(h.project.tracks.len(),1);assert!(h.redo());h.edit(Command::Lock{track:1,id:1,locked:true}).unwrap();assert!(apply(&mut h.project.clone(),Command::RemoveTrack{id:1}).is_err(),"pista con clip bloqueado no se quita");assert!(apply(&mut h.project.clone(),Command::RemoveTrack{id:99}).is_err());}
     #[test]fn ripple(){let mut p=project();apply(&mut p,Command::RippleTrim{track:1,id:1,delta_frames:-5}).unwrap();assert_eq!(p.tracks[0].clips[1].start_frame,25);assert_eq!(p.tracks[0].clips[2].start_frame,55);}
     #[test]fn roll(){let mut p=project();apply(&mut p,Command::Roll{track:1,left:1,right:2,delta_frames:5}).unwrap();let c=&p.tracks[0].clips;assert_eq!((c[0].frames,c[1].start_frame,c[1].frames,c[1].source_start),(35,35,25,SR+8000));}
     #[test]fn slip(){let mut p=project();apply(&mut p,Command::Slip{track:1,id:2,delta_frames:-5}).unwrap();let c=&p.tracks[0].clips[1];assert_eq!((c.start_frame,c.frames,c.source_start),(30,30,SR-8000));}

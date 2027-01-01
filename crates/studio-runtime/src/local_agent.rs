@@ -108,19 +108,23 @@ fn tools()->Value{json!({"tools":[
  fn status(&self,args:Value)->Result<Value>{
  if args!=json!({}){return Err("Expected empty arguments".into())}
  let view=crate::commands::view(self.path()?)?;
- let tracks:Vec<_>=view.document.sequence.tracks.iter().map(|t|json!({"id":t.id,"role":t.role,"items":t.items.iter().map(|i|json!([i.id,i.timeline.start.ticks,i.timeline.end_exclusive.ticks,i.locked])).collect::<Vec<_>>()})).collect();
- let out=json!({"status":view.status,"frames":view.document.sequence.frames,"tracks":tracks,"item_columns":["id","start_frame","end_frame","locked"],"writes_enabled":self.allow_edits});
+ use douno_core::project_v2::Source;
+ let tracks:Vec<_>=view.document.sequence.tracks.iter().map(|t|json!({"id":t.id,"role":t.role,"items":t.items.iter().map(|i|json!([i.id,i.timeline.start.ticks,i.timeline.end_exclusive.ticks,i.locked,match &i.source{Source::Media(sha)|Source::Loop(sha)=>json!(sha),Source::Composition(id)=>json!(format!("comp:{id}"))},i.source_range.start.ticks,i.effects.len()])).collect::<Vec<_>>()})).collect();
+ let out=json!({"status":view.status,"frames":view.document.sequence.frames,"tracks":tracks,"item_columns":["id","start_frame","end_frame","locked","source_sha256","source_start","effects_n"],"writes_enabled":self.allow_edits,"contrato":douno_core::mcp_contract::digest(),"contrato_v":douno_core::mcp_contract::CONTRACT_V});
  if serde_json::to_vec(&out)?.len()>131072{return Err("Project summary exceeds budget".into())}Ok(out)
  }
  fn preview(&mut self,args:Value)->Result<Value>{
  self.pending=None;
- if serde_json::to_vec(&args)?.len()>65536{return Err("Edit request budget".into())}
+ if serde_json::to_vec(&args)?.len()>262144{return Err("Edit request budget".into())}
  let request:crate::commands::Request=serde_json::from_value(args)?;
  check_edit(&request)?;
  let status=crate::commands::status(self.path()?)?;
  if status.revision!=request.expected_revision{return Err("Stale project revision".into())}
  let receipt=crate::commands::preview(self.path()?,&request)?;
- if receipt.revision!=request.expected_revision.checked_add(1).ok_or("Revision overflow")?||receipt.previous_sha256!=status.document_sha256{return Err("Preview revision mismatch".into())}
+ // previous_sha256 del recibo es la cadena de eventos del journal,
+ // no el hash del documento: compararlo con document_sha256 solo
+ // coincidia en revision 0 y rompia todo preview posterior.
+ if receipt.revision!=request.expected_revision.checked_add(1).ok_or("Revision overflow")?||receipt.document_sha256==status.document_sha256{return Err("Preview revision mismatch".into())}
  let token=crate::key(&(&request,&receipt))?;
  if self.allow_edits{self.pending=Some((token.clone(),request));}
  Ok(json!({"receipt":receipt,"preview_token":token,"applied":false,"writes_enabled":self.allow_edits}))
@@ -137,16 +141,63 @@ fn tools()->Value{json!({"tools":[
  }
  fn check_edit(r:&crate::commands::Request)->Result<()>{
  use crate::commands::{Action,Edit};
- match &r.change{Action::Undo|Action::Redo=>Ok(()),Action::Edit{ops} if !ops.is_empty()&&ops.len()<=64&&!ops.iter().any(|o|matches!(o,Edit::RegisterMedia{..}))=>Ok(()),_=>Err("Only 1-64 native edit operations, undo or redo; media registration remains a local operator action".into())}
+ match &r.change{Action::Undo|Action::Redo=>Ok(()),Action::Edit{ops} if !ops.is_empty()&&ops.len()<=douno_core::mcp_contract::MAX_OPS&&!ops.iter().any(|o|matches!(o,Edit::RegisterMedia{..}|Edit::ReplaceWithDerivative{..}))=>Ok(()),_=>Err("Only 1-64 native edit operations, undo or redo; media registration/derivative remains a local operator action (ed.media operador)".into())}
+ }
+ /// Catalogo unico del contrato compartido (mismo que sirve el
+ /// puente ECAP): ops por departamento con permiso y superficie
+ /// ejecutable, rangos de parametros, programas de color y reglas
+ /// lock/undo/redo. Compacto: filas, sin prosa repetida.
+ pub fn contract_catalog()->Value{
+  use douno_core::mcp_contract as mc;
+  json!({"v":mc::CONTRACT_V,"digest":mc::digest(),
+   "limites":{"max_ops":mc::MAX_OPS,"max_frame":mc::MAX_FRAME,"max_id_chars":mc::MAX_ID_CHARS,"max_text_chars":mc::MAX_TEXT_CHARS,"max_nums":mc::MAX_NUMS,"perception_lv":mc::MAX_PERCEPTION_LV,"pixel_frames":mc::MAX_PIXEL_FRAMES,"audio_excerpt_s":mc::MAX_AUDIO_EXCERPT_S,"source_sha256":mc::SOURCE_SHA256_PATTERN},
+   "op_cols":["code","dept","permiso","reversible","puente","nativo","frontera"],
+   "ops":mc::OPS.iter().map(|o|json!([o.code,o.dept,o.perm.as_str(),o.reversible,o.puente,o.nativo,o.why])).collect::<Vec<_>>(),
+   "param_cols":["domain","name","min","max","unit"],
+   "params":mc::PARAM_SPECS.iter().map(|(d,n,lo,hi,u)|json!([d,n,lo,hi,u])).collect::<Vec<_>>(),
+   "color_programs":mc::COLOR_PROGRAMS.iter().map(|(d,r)|json!([d,r])).collect::<Vec<_>>(),
+   "reglas":mc::JOURNAL_RULES.iter().map(|(k,v)|json!([k,v])).collect::<Vec<_>>(),
+   "percepcion":mc::PERCEPTION_LEVELS.iter().map(|(k,v)|json!([k,v])).collect::<Vec<_>>()})
  }
  fn project_tools(scope:Option<&ProjectScope>)->Value{
  let mut out=tools();if let Some(s)=scope{let a=out["tools"].as_array_mut().unwrap();
- a.push(json!({"name":"project_status","description":"Read bound journal revision and track items as compact rows. No file paths accepted.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
- let id=json!({"type":"string","minLength":1,"maxLength":128});let frame=json!({"type":"integer","minimum":0,"maximum":54000});let delta=json!({"type":"integer","minimum":-54000,"maximum":54000});
+ a.push(json!({"name":"project_catalog","description":"Catalogo unico MCP compartido con el puente ECAP: ops por departamento (ed/co/au/mo/vx/d3/ex), permiso, superficie ejecutable o abstencion nombrada, rangos, color sdr|hdr|hdr_advanced, reglas lock/undo/redo y digest del contrato.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
+ a.push(json!({"name":"project_status","description":"Read bound journal revision and track items as compact rows [id,start,end,locked,source_sha256,source_start,effects_n], undo/redo depths and contract digest. No file paths accepted.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
+ a.push(json!({"name":"project_perception","description":"Percepcion selectiva lv0..6 del journal ligado: estructura/cortes, loudness+beats medidos de extracto renderizado, frames representativos con pixeles/scopes del proof real, entidades desde titulos/efectos reales, transcripcion solo desde cues existentes; sin insumo, abstencion nombrada en abs[].","inputSchema":{"type":"object","additionalProperties":false,"required":["lv"],"properties":{"lv":{"type":"integer","minimum":0,"maximum":6},"tgt":{"type":"string","maxLength":128},"at":{"type":"integer","minimum":0,"maximum":432000}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
+ let id=json!({"type":"string","minLength":1,"maxLength":128});let frame=json!({"type":"integer","minimum":0,"maximum":432000});let delta=json!({"type":"integer","minimum":-432000,"maximum":432000});
+ let sha=json!({"type":"string","pattern":"^[a-fA-F0-9]{64}$"});
+ let typed=|desc:&str|json!({"type":["object","null"],"description":desc});
  let op=|name:&str,fields:Vec<(&str,Value)>|{let mut props=serde_json::Map::new();props.insert("op".into(),json!({"const":name,"type":"string"}));let mut required=vec!["op"];for(k,v)in fields{props.insert(k.into(),v);required.push(k);}json!({"type":"object","additionalProperties":false,"required":required,"properties":props})};
- let grade=json!({"type":"object","required":["domain"],"properties":{"domain":{"enum":["sdr","hdr"]}},"description":"Typed native color program; SDR nodes/output/optional inline LUT, or HDR exposure_milli_ev/keys/region. Runtime rejects unknown fields, invalid graph and out-of-range parameters."});
- let ops=vec![op("set_color_program",vec![("id",id.clone()),("source_sha256",json!({"type":"string","pattern":"^[a-fA-F0-9]{64}$"})),("program",grade)]),op("add_video_track",vec![("id",id.clone())]),op("move_video",vec![("id",id.clone()),("track",id.clone()),("start_frame",frame.clone())]),op("trim_video",vec![("id",id.clone()),("start_frame",frame.clone()),("end_frame",frame.clone())]),op("split_video",vec![("id",id.clone()),("at_frame",frame),("new_id",id.clone())]),op("slip_video",vec![("id",id.clone()),("delta_frames",delta.clone())]),op("roll_video",vec![("left",id.clone()),("right",id.clone()),("delta_frames",delta.clone())]),op("slide_video",vec![("id",id.clone()),("delta_frames",delta.clone())]),op("ripple_video",vec![("id",id.clone()),("delta_frames",delta)])];
- a.push(json!({"name":"project_preview","description":"Validate native journal edit at expected revision. No project mutation. Lock changes excluded; advanced trims must be individual transactions.","inputSchema":{"type":"object","additionalProperties":false,"required":["expected_revision","request_id","change"],"properties":{"expected_revision":{"type":"integer","minimum":0},"request_id":id,"change":{"type":"object","additionalProperties":false,"required":["action","ops"],"properties":{"action":{"type":"string","const":"edit"},"ops":{"type":"array","minItems":1,"maxItems":64,"items":{"oneOf":ops}}}}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
+ let grade=json!({"type":"object","required":["domain"],"properties":{"domain":{"enum":["sdr","hdr","hdr_advanced"]}},"description":"Typed native color program: sdr nodes<=32/output/lut_cube<=9^3; hdr exposure_milli_ev[-4000,4000]/keys/region; hdr_advanced +zone_milli_ev[3]x[-2000,2000]/saturation_ppm[0,2000000]. Runtime rejects unknown fields, invalid graph and out-of-range parameters."});
+ let ops=vec![
+  op("set_color_program",vec![("id",id.clone()),("source_sha256",sha.clone()),("program",grade)]),
+  op("set_nodal_color",vec![("grafo",typed("grafo nodal de color de la secuencia o null"))]),
+  op("set_color_pipeline",vec![("pipeline",typed("pipeline de color ACES/OCIO/HDR o null"))]),
+  op("set_scene_program",vec![("program",typed("programa de escena 3D tipado o null"))]),
+  op("set_mix",vec![("mezcla",typed("mezcla canonica: master/dialogue/music gains, strips, grafo de buses, layout stereo|5.1, o null"))]),
+  op("set_subtitle_cues",vec![("cues",typed("{version:1,shift,cues:[{start,end,text}]} o null"))]),
+  op("set_motion",vec![("id",id.clone()),("source_sha256",sha.clone()),("motion",typed("Motion tipado: zoom/x/y/rotation/opacity/exposure ppm-mdeg, channels con keyframes, stack fx"))]),
+  op("set_roto_mask",vec![("id",id.clone()),("source_sha256",sha.clone()),("points_ppm",json!({"type":"array","minItems":3,"maxItems":64,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0,"maximum":1000000}}})),("feather_ppm",json!({"type":"integer","minimum":0,"maximum":250000}))]),
+  op("set_transition",vec![("a",id.clone()),("b",id.clone()),("spec",typed("spec dissolve tipada o null"))]),
+  op("index_marker",vec![("frame",frame.clone()),("text",json!({"type":["string","null"],"maxLength":4096}))]),
+  op("create_title",vec![("id",id.clone()),("owner",id.clone()),("text",json!({"type":"string","maxLength":4096})),("start_frame",frame.clone()),("frames",frame.clone()),("font_sha256",sha.clone())]),
+  op("set_title_text",vec![("id",id.clone()),("text",json!({"type":"string","maxLength":4096})),("template",id.clone())]),
+  op("delete_title",vec![("id",id.clone())]),
+  op("add_video_track",vec![("id",id.clone())]),op("add_dialogue_track",vec![("id",id.clone())]),
+  op("insert_media",vec![("id",id.clone()),("asset",sha.clone()),("video_track",id.clone()),("dialogue_track",json!({"type":["string","null"]})),("start_frame",frame.clone()),("frames",frame.clone()),("source_start",json!({"type":"integer","minimum":0}))]),
+  op("insert_audio",vec![("id",id.clone()),("asset",sha.clone()),("track",id.clone()),("start_frame",frame.clone()),("frames",frame.clone()),("source_start",json!({"type":"integer","minimum":0}))]),
+  op("remove_media",vec![("id",id.clone())]),op("remove_audio",vec![("id",id.clone())]),
+  op("move_video",vec![("id",id.clone()),("track",id.clone()),("start_frame",frame.clone())]),
+  op("trim_video",vec![("id",id.clone()),("start_frame",frame.clone()),("end_frame",frame.clone())]),
+  op("split_video",vec![("id",id.clone()),("at_frame",frame),("new_id",id.clone())]),
+  op("slip_video",vec![("id",id.clone()),("delta_frames",delta.clone())]),
+  op("roll_video",vec![("left",id.clone()),("right",id.clone()),("delta_frames",delta.clone())]),
+  op("slide_video",vec![("id",id.clone()),("delta_frames",delta.clone())]),
+  op("ripple_video",vec![("id",id.clone()),("delta_frames",delta)]),
+  op("set_locked",vec![("id",id.clone()),("locked",json!({"type":"boolean"}))]),
+  op("set_track_locked",vec![("track",id.clone()),("locked",json!({"type":"boolean"}))]),
+  op("set_primitive_enabled",vec![("id",id),("enabled",json!({"type":"boolean"}))])];
+ a.push(json!({"name":"project_preview","description":"Validate native journal edit (1-64 ops: edicion/color/audio/motion/vfx/3d/subtitulos) or undo/redo alone at expected revision. No project mutation. Lock changes are their own transaction; advanced trims individual; media registration is operator-only.","inputSchema":{"type":"object","additionalProperties":false,"required":["expected_revision","request_id","change"],"properties":{"expected_revision":{"type":"integer","minimum":0},"request_id":json!({"type":"string","minLength":1,"maxLength":128}),"change":{"oneOf":[{"type":"object","additionalProperties":false,"required":["action","ops"],"properties":{"action":{"type":"string","const":"edit"},"ops":{"type":"array","minItems":1,"maxItems":64,"items":{"oneOf":ops}}}},{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"type":"string","enum":["undo","redo"]}}}]}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
  a.push(json!({"name":"project_color_preview","description":"Measure actual SDR before/after frames and Filmcraft scopes for one proposed grade. Read only, bound journal.","inputSchema":{"type":"object","additionalProperties":false,"required":["request","frame"],"properties":{"request":{"type":"object"},"frame":{"type":"integer","minimum":0,"maximum":432000}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
  if s.allow_edits{a.push(json!({"name":"project_commit","description":"Apply exactly the last previewed transaction to the bound journal. Local operator explicitly enabled edits at startup. Stale revision rejected by native journal.","inputSchema":{"type":"object","additionalProperties":false,"required":["preview_token"],"properties":{"preview_token":{"type":"string","minLength":64,"maxLength":64}}},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}}));}
  }out
@@ -162,7 +213,7 @@ fn handle_session(v:Value,state:&mut u8,cache:&mut SessionCache,scope:&mut Optio
  "initialize" if *state==0=>{if !v["params"]["protocolVersion"].is_string(){return Some(rpc_error(id,-32602,"Missing protocol version"))}*state=1;json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"douno-local","version":"0.1.0"}})},
  "ping"=>json!({}),
  "tools/list" if *state==2=>project_tools(scope.as_ref()),
- "tools/call" if *state==2=>{let args=v["params"]["arguments"].clone();let call=match v["params"]["name"].as_str(){Some("editorial_batch")=>batch(args),Some("discover_compact")=>discover(args),Some("execute_compact")=>compact_session(args,cache),Some("negotiate_compact")=>negotiation(args),Some("project_status")=>scope.as_ref().ok_or_else(||"No bound journal".into()).and_then(|s|s.status(args)),Some("project_color_preview")=>scope.as_ref().ok_or_else(||"No bound journal".into()).and_then(|s|{#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Q{request:crate::commands::Request,frame:u64}let q:Q=serde_json::from_value(args)?;if serde_json::to_vec(&q.request)?.len()>65536{return Err("Grade request budget".into())}crate::sequence::color_preview(s.path()?,&q.request,q.frame,&crate::Runner::default())}),Some("project_preview")=>scope.as_mut().ok_or_else(||"No bound journal".into()).and_then(|s|s.preview(args)),Some("project_commit")=>scope.as_mut().ok_or_else(||"No bound journal".into()).and_then(|s|s.commit(args)),_=>return Some(rpc_error(id,-32602,"Unknown tool"))};match call{Ok(x)=>json!({"content":[{"type":"text","text":x.to_string()}],"isError":false}),Err(e)=>json!({"content":[{"type":"text","text":e.to_string()}],"isError":true})}},
+ "tools/call" if *state==2=>{let args=v["params"]["arguments"].clone();let call=match v["params"]["name"].as_str(){Some("editorial_batch")=>batch(args),Some("discover_compact")=>discover(args),Some("execute_compact")=>compact_session(args,cache),Some("negotiate_compact")=>negotiation(args),Some("project_catalog")=>if args!=json!({}){Err("Expected empty arguments".into())}else{Ok(contract_catalog())},Some("project_perception")=>scope.as_ref().ok_or_else(||"No bound journal".into()).and_then(|s|{#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Q{lv:u8,#[serde(default)]tgt:Option<String>,#[serde(default)]at:Option<u64>}let q:Q=serde_json::from_value(args)?;crate::mcp_percepcion::percepcion(s.path()?,q.lv,q.tgt.as_deref(),q.at)}),Some("project_status")=>scope.as_ref().ok_or_else(||"No bound journal".into()).and_then(|s|s.status(args)),Some("project_color_preview")=>scope.as_ref().ok_or_else(||"No bound journal".into()).and_then(|s|{#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Q{request:crate::commands::Request,frame:u64}let q:Q=serde_json::from_value(args)?;if serde_json::to_vec(&q.request)?.len()>65536{return Err("Grade request budget".into())}crate::sequence::color_preview(s.path()?,&q.request,q.frame,&crate::Runner::default())}),Some("project_preview")=>scope.as_mut().ok_or_else(||"No bound journal".into()).and_then(|s|s.preview(args)),Some("project_commit")=>scope.as_mut().ok_or_else(||"No bound journal".into()).and_then(|s|s.commit(args)),_=>return Some(rpc_error(id,-32602,"Unknown tool"))};match call{Ok(x)=>json!({"content":[{"type":"text","text":x.to_string()}],"isError":false}),Err(e)=>json!({"content":[{"type":"text","text":e.to_string()}],"isError":true})}},
  _=>return Some(rpc_error(id,-32601,"Method unavailable"))
  };
  Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
@@ -217,6 +268,25 @@ fn serve_inner(mut scope:Option<ProjectScope>)->Result<()>{
 }
 
 #[cfg(test)]mod scope_tests{use super::*;
-#[test]fn no_implicit_write_tools(){let s=ProjectScope{journal:"unused".into(),allow_edits:false,pending:None};assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),7);assert_eq!(project_tools(None)["tools"].as_array().unwrap().len(),4);let mut s=s;assert!(s.commit(json!({"preview_token":"x"})).is_err());s.allow_edits=true;assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),8);assert!(s.commit(json!({"preview_token":"x"})).is_err());}
+#[test]fn no_implicit_write_tools(){let s=ProjectScope{journal:"unused".into(),allow_edits:false,pending:None};assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),9);assert_eq!(project_tools(None)["tools"].as_array().unwrap().len(),4);let mut s=s;assert!(s.commit(json!({"preview_token":"x"})).is_err());s.allow_edits=true;assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),10);assert!(s.commit(json!({"preview_token":"x"})).is_err());}
 #[test]fn lock_changes_allowed_unified_contract(){let r:crate::commands::Request=serde_json::from_value(json!({"expected_revision":0,"request_id":"r","change":{"action":"edit","ops":[{"op":"set_locked","id":"x","locked":false}]}})).unwrap();assert!(check_edit(&r).is_ok());}
+#[test]fn catalogo_compartido_y_schema_departamentos(){
+ let cat=contract_catalog();assert_eq!(cat["digest"],json!(douno_core::mcp_contract::digest()));
+ let codigos:Vec<&str>=cat["ops"].as_array().unwrap().iter().map(|o|o[0].as_str().unwrap()).collect();
+ for c in ["au.mix","mo.motion","vx.matte","d3.scene","co.program","perception.get","ed.media"]{assert!(codigos.contains(&c),"falta {c}");}
+ let scope=ProjectScope{journal:"unused".into(),allow_edits:true,pending:None};
+ let tools=project_tools(Some(&scope));let texto=tools.to_string();
+ for esperado in ["project_catalog","project_perception","set_mix","set_subtitle_cues","set_motion","set_scene_program","set_nodal_color","hdr_advanced","source_sha256","undo","432000"]{assert!(texto.contains(esperado),"schema sin {esperado}");}
+ assert!(!texto.contains("54000"),"rango de frame divergente");
+}
+#[test]fn media_de_operador_rechazada_en_rpc(){
+ let sha="a".repeat(64);
+ for op in [json!({"op":"register_media","media":{"kind":"video","source_path":"x.mp4","source_sha256":sha,"media_path":"x.mp4","media_sha256":sha,"frames":30,"has_audio":true}}),
+            json!({"op":"replace_with_derivative","id":"v:1","media":{"kind":"video","source_path":"x.mp4","source_sha256":sha,"media_path":"x.mp4","media_sha256":sha,"frames":30,"has_audio":true}})]{
+  let r:crate::commands::Request=serde_json::from_value(json!({"expected_revision":0,"request_id":"r","change":{"action":"edit","ops":[op]}})).unwrap();
+  assert!(check_edit(&r).is_err(),"media de operador debe rechazarse en RPC");
+ }
+ let r:crate::commands::Request=serde_json::from_value(json!({"expected_revision":0,"request_id":"r","change":{"action":"undo"}})).unwrap();
+ assert!(check_edit(&r).is_ok());
+}
 }

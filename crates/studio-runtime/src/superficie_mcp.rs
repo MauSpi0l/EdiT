@@ -10,7 +10,8 @@
 //! (`negotiate_compact`, `editorial_batch`, `discover_compact`,
 //! `execute_compact` sobre el catálogo ejecutable de
 //! `agent_contract`), tres de proyecto si hay journal vinculado
-//! (`project_status`, `project_preview`, `project_color_preview`) y
+//! (`project_catalog`, `project_status`, `project_perception`,
+//! `project_preview`, `project_color_preview`) y
 //! `project_commit` solo si el operador arrancó con `--allow-edits`.
 //! El alcance lo fija el operador al arrancar, nunca los argumentos
 //! RPC; no se aceptan rutas por RPC; la edición pasa por preview con
@@ -305,6 +306,28 @@ pub const HERRAMIENTAS: &[Herramienta] = &[
         en_douno: true,
         campos: &["style", "events"],
         obligatorios: &["style", "events"],
+    },
+    Herramienta {
+        nombre: "project_catalog",
+        descripcion: "Catálogo único MCP compartido con el puente ECAP: operaciones por departamento, permisos, rangos y digest",
+        operacion_existente: "douno_core::mcp_contract (misma capa que el puente)",
+        edita: false,
+        requiere_journal: true,
+        en_luma: true,
+        en_douno: true,
+        campos: &[],
+        obligatorios: &[],
+    },
+    Herramienta {
+        nombre: "project_perception",
+        descripcion: "Percepción selectiva lv0..6 medida: píxeles/scopes, loudness/beats, entidades y transcripción solo desde datos reales",
+        operacion_existente: "mcp_percepcion sobre el journal vinculado (proof + extracto de audio)",
+        edita: false,
+        requiere_journal: true,
+        en_luma: true,
+        en_douno: true,
+        campos: &["lv", "tgt", "at"],
+        obligatorios: &["lv"],
     },
     Herramienta {
         nombre: "project_status",
@@ -1024,7 +1047,7 @@ mod superficie_mcp_tests {
         assert!(edit["motivo"].as_str().unwrap().contains("project_commit"));
         // Toda herramienta del modelo existe en el transporte real:
         // nombres tomados de local_agent, sin inventar ninguna.
-        assert_eq!(HERRAMIENTAS.len(), 8);
+        assert_eq!(HERRAMIENTAS.len(), 10);
         assert!(
             HERRAMIENTAS
                 .iter()

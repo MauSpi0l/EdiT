@@ -32,9 +32,10 @@ Solo `127.0.0.1`, mismos límites del puente (cabecera ≤16 KiB, cuerpo
 
 ## Catálogo (`GET /api/ai/catalog`)
 
-33 ops con código estable, **todas `st:"aplica"`**: timeline
-`ed.trk+ ed.ins ed.rm ed.mv ed.trim ed.split ed.lock ed.ripple
-ed.roll ed.slip ed.slide ed.dup ed.mark ed.trans ed.speed ed.sel`,
+37 ops con código estable, **todas `st:"aplica"`**: timeline
+`ed.trk+ ed.trk- ed.rename au.trk ed.import ed.ins ed.rm ed.mv
+ed.trim ed.split ed.lock ed.ripple ed.roll ed.slip ed.slide
+ed.dup ed.mark ed.trans ed.speed ed.sel`,
 journal `jr.undo jr.redo jr.snap`, parámetros `co.adj au.adj mo.adj
 vx.adj d3.adj ex.out` y semánticas por departamento `fx.add fx.byp
 mo.kf mo.layer sub.cue au.bus vx.node d3.obj` (journaladas como
@@ -48,6 +49,24 @@ Campos cortos por op: `c` código · `d` dominio · `i` intención · `a`
 args · `pre` precondiciones · `ef` efecto · `rv` reversible · `tk`
 tokens estimados · `st` · `syn` `[es,en]`. El catálogo trae su
 leyenda (`f`, `u`, `plan`, `state_f`, `ecap_f`, `perc`, `cap`, `q`).
+
+**Contrato único con el MCP nativo**: el catálogo incluye el bloque
+`contrato` de `douno_core::mcp_contract` — mismo catálogo por
+departamento, permisos (lee/escribe/confirma/operador/abstiene),
+rangos de parámetros, programas de color `sdr|hdr|hdr_advanced`,
+reglas lock/undo/redo y `digest` que sirve el MCP nativo stdio en
+`project_catalog`. Cada op declara dónde se ejecuta de verdad
+(puente = params journalados; nativo = `Edit` tipado con
+`source_sha256`) o su frontera nombrada. Ya no hay dos catálogos
+divergentes: si el digest difiere, es otra versión del contrato.
+
+**Percepción medida**: `perception.get` lv2 mide loudness BS.1770 y
+beats de assets WAV 48 kHz reales en disco; lv3 mide píxeles/scopes
+de assets PPM reales. El vídeo comprimido no lo decodifica el puente:
+sus píxeles los mide el MCP nativo `project_perception` (proof
+compuesto del motor, loudness/beats de extracto renderizado,
+transcripción solo desde cues existentes). Sin insumo real,
+abstención nombrada en `abs[]` en ambas superficies.
 
 ### ECAP/ESL: familias como códigos compactos
 
@@ -75,8 +94,22 @@ atómicas con `ed.*`/param. Lecturas no necesitan `base_rev`.
 
 Persistencia: meta, protegidos, 3 memorias, sem, ref, plan, budget y
 eval viven en `Project.params` (journal, sobreviven reinicio, undo
-exacto). El registro `exec` y los contadores `budget` son de esta
-ejecución del puente y así se declara; el journal es la verdad.
+exacto). El registro `exec`, los contadores `budget`, el historial
+de deltas (últimas 64 revs), las abstenciones y el contexto de
+shell persisten en `<sesion>/puente-estado.json` (atómico; si se
+corrompe se declara y arranca vacío sin tocarlo); el journal es la
+verdad del proyecto.
+
+Consumidor de params + entrega real: los params color/audio/
+motion/vfx/export/subtítulos/timeline se consumen en preview,
+render y export (`douno_export::consumidor`). `ex.out` con `n/v`
+fija params de entrega; `ex.out{out,preset?,draft?}` (solo en el
+plan) renderiza de verdad en `<sesion>/entregas/<out>` con
+`<out>.recibo.json` (params aplicados/abstenciones nombradas) +
+QC del preset. `dry_run` de esa op devuelve el recibo de consumo
+sin renderizar. `ed.import{path,id?}` importa material `.y4m`/
+`.wav` con probe propio (otros contenedores abstienen nombrados:
+su probe vive en EdiT).
 
 ### Intención viva + dirección incremental
 
@@ -184,10 +217,13 @@ vez); cada turno después cuesta decenas/cientos de tokens
   La IA investiga fuera y registra con `research.note`.
 - Percepción sin datos abstiene nombrado (entidades, transcripción,
   píxeles); `frames_ref` son referencias temporales.
-- Historial de deltas, registro `exec` y contadores `budget` viven
-  en memoria del puente; params/meta/memorias persisten en journal.
+- Historial de deltas (64 revs), `exec`, `budget`, abstenciones y
+  contexto persisten en `puente-estado.json`; params/meta/memorias
+  en el journal. Lo no consumible de params (temperatura, capas
+  motion sin payload, objetos 3D, buses sin ruta) abstiene
+  nombrado en el recibo de entrega, no se ignora.
 - Selección/cabezal no llegan al puente: `sel:null`.
-- Sin dependencias externas nuevas; `douno-timeline` por path para
+- Sin dependencias externas nuevas; `douno-timeline`/`douno-export` por path para
   simular con las reglas exactas. No se sube nada.
 
 ## Tests

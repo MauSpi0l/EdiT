@@ -108,6 +108,7 @@ fn proyecto(dir: &Path) -> Project {
         }],
         commands: vec![],
         notes: vec![],
+        params: Default::default(),
     }
 }
 

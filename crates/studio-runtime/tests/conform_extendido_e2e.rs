@@ -135,6 +135,7 @@ fn proyecto(dir: &Path, clip: PathBuf) -> Project {
         }],
         commands: vec![],
         notes: vec![],
+        params: Default::default(),
     }
 }
 

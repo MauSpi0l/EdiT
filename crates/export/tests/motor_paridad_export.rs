@@ -112,6 +112,7 @@ fn paridad_export_nativo_vs_ffmpeg() {
         }],
         commands: vec![],
         notes: vec![],
+        params: Default::default(),
     };
 
     // Ruta nativa: Y4M + WAV sidecar, sin proceso externo.
@@ -375,6 +376,7 @@ fn paridad_mezcla_nativa_vs_ffmpeg() {
         ],
         commands: vec![],
         notes: vec![],
+        params: Default::default(),
     };
 
     let out_nativo = dir.join("salida.y4m");
@@ -566,6 +568,7 @@ fn paridad_color_y_resampleo_nativo_vs_ffmpeg() {
         }],
         commands: vec![],
         notes: vec![],
+        params: Default::default(),
     };
     let out = dir.join("nativo.y4m");
     render_nativo_con(

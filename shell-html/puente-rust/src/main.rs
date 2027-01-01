@@ -13,6 +13,19 @@
 //!   `{"kind":"edicion","label":"Cortar","op":{"type":"split","track":1,"id":101,"at_frame":450}}`
 //!   o bien `{"kind":"edicion","label":"...","commands":[{"op":"add_track","id":9,"kind":"video"}]}`
 //!   (los `commands` son el `Command` de douno-core tal cual, tag `op`).
+//! - `GET  /api/project`           -> proyecto abierto (dir, rev, medios reales/demo)
+//! - `POST /api/project/open`      -> `{dir, create?}` abre journal existente o
+//!   crea proyecto real vacío (sin assets demo); el anterior queda intacto si falla
+//! - `POST /api/project/save`      -> snapshot journalado (cada edición ya persiste)
+//! - `GET  /api/media`             -> assets registrados con existencia real en disco
+//! - `POST /api/media/register`    -> `{path, insert?}` probe+SHA-256 reales,
+//!   `Command::RegisterAsset` al journal (id=hash); insert añade clip al final
+//! - `GET  /api/frame?asset=&at=&w=&h=` -> PNG de un frame REAL decodificado
+//!   (Preview de douno-media-io; Y4M nativo, resto FFmpeg excepción declarada)
+//! - `GET  /api/viewer?frame=N`    -> PNG del clip de vídeo superior en ese
+//!   frame de timeline; hueco sin clip = abstención nombrada, nunca escena CSS
+//! - `GET  /api/fonts` + `GET /fonts/<archivo>` -> fuentes UI desde
+//!   `EDIT_UI_FONT_DIR`/`--font-dir` si existen; si no, fallback declarado
 //! - IA/MCP/ECAP (ver IA-CONECTIVIDAD.md): `GET /api/ai/catalog`,
 //!   `GET /api/ai/state?since=rev`, `POST /api/ai/plan`,
 //!   `POST /api/ai/ecap` (familias research/ref/intent/perception/sem/
@@ -23,16 +36,24 @@
 //! Respuestas JSON: `{ok, rev, undo, redo, latency_ms, error?}` más
 //! campos de honestidad (`applied`, `abstained`, `motivo`).
 //!
-//! Frontera honesta: timeline (add_track, split, move, trim, lock,
-//! remove, insert, ripple_trim, roll, slip, slide, undo, redo,
-//! snapshot) y parámetros color/audio/motion/vfx/3d/exportación
-//! aplican al journal real vía `Command::SetParam` ->
-//! `Project.params` (clave `domain|target|name`, undo exacto).
+//! Frontera honesta: timeline (add_track, remove_track, split,
+//! move, trim, lock, remove, insert, ripple_trim, roll, slip,
+//! slide, undo, redo, snapshot, import y4m/wav) y parámetros
+//! color/audio/motion/vfx/3d/exportación aplican al journal real
+//! vía `Command::SetParam` -> `Project.params` (clave
+//! `domain|target|name`, undo exacto). Los params tienen
+//! consumidor real en preview/render/export
+//! (`douno_export::consumidor`): `ex.out` con `out` entrega de
+//! verdad en `<sesion>/entregas/` con recibo JSON + QC, y lo no
+//! consumible abstiene nombrado en ese recibo. exec/budget/
+//! historial/abstenciones/contexto persisten en
+//! `<sesion>/puente-estado.json` (el journal sigue siendo la
+//! verdad del proyecto; meta/intent ya persistían en params).
 //! Solo abstiene declarado lo que el puente no puede hacer de verdad:
 //! superficie (workspace/cabezal), investigación web externa
-//! (research.query: sin red) y percepción sin datos (entidades/
-//! transcripción/píxeles cuando el proyecto no los trae). Nunca
-//! finge haber aplicado algo que no journaló.
+//! (research.query: sin red), percepción sin datos e import de
+//! contenedores sin probe en el puente. Nunca finge haber
+//! aplicado algo que no journaló o no entregó.
 
 use douno_core::{
     Asset, Clip, ClipMap, Command, MusicMap, OutputProfile, ParamValue, Project, Rational, Track,
@@ -58,14 +79,20 @@ struct Args {
     port: u16,
     session: PathBuf,
     shell: PathBuf,
+    media_root: Option<PathBuf>,
+    font_dir: Option<PathBuf>,
 }
 
 fn uso() -> &'static str {
-    "uso: edit-puente [--port N] [--session DIR] [--shell RUTA]\n  \
-     --port     puerto en 127.0.0.1 (defecto 47831; 0 = el que asigne el SO)\n  \
-     --session  directorio de sesión douno-session (defecto: <crate>/sesion-demo;\n             \
+    "uso: edit-puente [--port N] [--session DIR] [--shell RUTA] [--media-root DIR] [--font-dir DIR]\n  \
+     --port       puerto en 127.0.0.1 (defecto 47831; 0 = el que asigne el SO)\n  \
+     --session    directorio de sesión douno-session (defecto: <crate>/sesion-demo;\n               \
      se crea con proyecto demo si no existe, se reabre si existe)\n  \
-     --shell    ruta al index.html (defecto: <crate>/../index.html)"
+     --shell      ruta al index.html (defecto: <crate>/../index.html)\n  \
+     --media-root raíz permitida para registrar medios (defecto: $EDIT_MEDIA_ROOT\n               \
+     o $HOME); fuera de ella el registro se rechaza con motivo\n  \
+     --font-dir   directorio de fuentes UI Outfit/Inter/mono (defecto:\n               \
+     $EDIT_UI_FONT_DIR); sin archivos, fallback del sistema declarado"
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -74,6 +101,8 @@ fn parse_args() -> Result<Args, String> {
         port: PUERTO_DEFECTO,
         session: crate_dir.join("sesion-demo"),
         shell: crate_dir.join("../index.html"),
+        media_root: std::env::var_os("EDIT_MEDIA_ROOT").map(PathBuf::from),
+        font_dir: std::env::var_os("EDIT_UI_FONT_DIR").map(PathBuf::from),
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -87,6 +116,14 @@ fn parse_args() -> Result<Args, String> {
             }
             "--shell" => {
                 args.shell = PathBuf::from(it.next().ok_or("--shell necesita un valor")?);
+            }
+            "--media-root" => {
+                args.media_root =
+                    Some(PathBuf::from(it.next().ok_or("--media-root necesita un valor")?));
+            }
+            "--font-dir" => {
+                args.font_dir =
+                    Some(PathBuf::from(it.next().ok_or("--font-dir necesita un valor")?));
             }
             "-h" | "--help" => return Err(uso().to_string()),
             otro => return Err(format!("argumento desconocido: {otro}\n{}", uso())),
@@ -284,6 +321,18 @@ enum Op {
         right: u64,
         delta_frames: i64,
     },
+    RemoveTrack {
+        id: u64,
+    },
+    /// Entrega real ex.out desde la shell: renderiza el proyecto
+    /// consumiendo params y deja recibo+QC en <sesion>/entregas/.
+    Export {
+        out: String,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        draft: Option<bool>,
+    },
     Undo,
     Redo,
     Snapshot,
@@ -475,25 +524,35 @@ struct Puente {
     session_dir: PathBuf,
     shell: PathBuf,
     puerto: u16,
-    /// Notas de abstención de esta ejecución del puente (memoria,
-    /// no persistentes y NO parte del journal): se declaran así.
+    /// Notas de abstención del puente: persistidas en
+    /// puente-estado.json, NO parte del journal del proyecto.
     abstenciones: Vec<Value>,
     /// Seq monótono de abstenciones (para delta IA ?ab=seq).
     abst_seq: u64,
-    /// Snapshots compactos por revisión retenidos en memoria para
-    /// servir delta IA ?since=rev (no sobreviven al reinicio).
+    /// Snapshots compactos por revisión para delta IA ?since=rev;
+    /// persistidos (últimos 64) en puente-estado.json.
     historial: Vec<(u64, Value)>,
-    /// Registro ECAP exec.* de operaciones IA aplicadas (memoria del
-    /// puente, delta por seq; el journal sigue siendo la verdad).
+    /// Registro ECAP exec.* de operaciones IA aplicadas (delta por
+    /// seq; persistido; el journal sigue siendo la verdad).
     exec_log: Vec<Value>,
     exec_seq: u64,
-    /// Presupuesto ECAP budget.*: contadores de esta ejecución del
-    /// puente (peticiones/respuestas IA+MCP en bytes; ~tk=bytes/4).
+    /// Presupuesto ECAP budget.*: contadores persistidos
+    /// (peticiones/respuestas IA+MCP en bytes; ~tk=bytes/4). El
+    /// límite tk_max vive en params journalados.
     ai_calls: u64,
     ai_req_b: u64,
     ai_resp_b: u64,
-    /// Último contexto de shell recibido (memoria; se declara así).
+    /// Último contexto de shell recibido (persistido).
     contexto: Value,
+    /// Raíz permitida para registrar medios reales (canonicalizada al usar).
+    media_root: Option<PathBuf>,
+    /// Directorio de fuentes UI (EDIT_UI_FONT_DIR); None = fallback declarado.
+    font_dir: Option<PathBuf>,
+    /// Preview cacheado por geometría para servir frames reales.
+    preview: Option<(douno_media_io::preview::Spec, douno_media_io::preview::Preview)>,
+    /// Error de persistencia del estado del puente, si lo hubo:
+    /// se declara en health/state, nunca se traga en silencio.
+    persistencia_error: Option<String>,
 }
 
 impl Puente {
@@ -525,7 +584,7 @@ impl Puente {
             "label": intent.label,
             "motivo": motivo,
             "rev_en_abstencion": rev,
-            "persistente": false,
+            "persistente": true,
         }));
         if self.abstenciones.len() > MAX_ABSTENCIONES {
             self.abstenciones.remove(0);
@@ -584,7 +643,7 @@ impl Puente {
                 let proj = self.session.project().clone();
                 for cmd in &commands {
                     match cmd {
-                        Command::Remove { .. } if !intent.confirm => {
+                        Command::Remove { .. } | Command::RemoveTrack { .. } if !intent.confirm => {
                             return (200, self.abstener(&intent,
                                 "abstención declarada: remove destructivo exige confirm:true".into()));
                         }
@@ -625,7 +684,7 @@ impl Puente {
                     "abstención declarada: «{}» (kind={}) no trae op ni commands; \
                      sin operación tipada no hay nada que journalar (un parámetro \
                      debe venir como op.type=param domain/name/value/target); \
-                     registrada como nota del puente (memoria, no persistente), \
+                     registrada como nota del puente (persistida en puente-estado.json), \
                      no aplicada; la rev no cambia.",
                     intent.label, intent.kind
                 )
@@ -691,6 +750,20 @@ impl Puente {
             Op::Remove { .. } if !intent.confirm => {
                 return (200, self.abstener(&intent,
                     "abstención declarada: remove destructivo exige confirm:true".into()));
+            }
+            Op::RemoveTrack { .. } if !intent.confirm => {
+                return (200, self.abstener(&intent,
+                    "abstención declarada: remove_track destructivo exige confirm:true".into()));
+            }
+            Op::Export { out, preset, draft } => {
+                return match self.entregar(out, preset.as_deref(), *draft) {
+                    Ok(entrega) => {
+                        let mut b = self.aplicado(&intent);
+                        b["entrega"] = entrega;
+                        (200, b)
+                    }
+                    Err(e) => (422, self.error(e)),
+                };
             }
             _ => {
                 let cmd = match op {
@@ -784,7 +857,8 @@ impl Puente {
                         right: *right,
                         delta_frames: *delta_frames,
                     },
-                    Op::Undo | Op::Redo | Op::Snapshot | Op::Param { .. } => unreachable!(),
+                    Op::RemoveTrack { id } => Command::RemoveTrack { id: *id },
+                    Op::Undo | Op::Redo | Op::Snapshot | Op::Param { .. } | Op::Export { .. } => unreachable!(),
                 };
                 match self.session.edit(vec![cmd]) {
                     Ok(()) => (200, self.aplicado(&intent)),
@@ -822,6 +896,14 @@ impl Puente {
         b["session_dir"] = json!(self.session_dir.display().to_string());
         b["shell"] = json!(self.shell.display().to_string());
         b["shell_existe"] = json!(self.shell.is_file());
+        b["media_reales"] = json!(self.session.project().assets.iter().filter(|a| a.path.is_file()).count());
+        b["fuentes"] = self.fuentes_json();
+        b["persistencia"] = json!({
+            "estado_puente": self.ruta_estado().display().to_string(),
+            "error": self.persistencia_error,
+            "exec_seq": self.exec_seq,
+            "historial_revs": self.historial.len(),
+        });
         b
     }
 
@@ -857,6 +939,9 @@ impl Puente {
             "tracks": p.tracks.iter().map(|t| json!({
                 "id": t.id,
                 "kind": serde_json::to_value(&t.kind).unwrap_or(Value::Null),
+                "name": texto_param(p, &format!("timeline|track:{}|name", t.id)),
+                "mute": matches!(p.params.get(&format!("audio|track:{}|mute", t.id)), Some(ParamValue::Bool { v: true })),
+                "solo": matches!(p.params.get(&format!("audio|track:{}|solo", t.id)), Some(ParamValue::Bool { v: true })),
                 "clips": t.clips.iter().map(|c| json!({
                     "id": c.id,
                     "asset_id": c.asset_id,
@@ -878,7 +963,11 @@ impl Puente {
                 "lock", "ripple_trim", "roll", "slip", "slide",
                 "undo", "redo", "snapshot", "commands[] (Command de douno-core)",
                 "param color/audio/motion/vfx/3d/exportación vía SetParam -> Project.params (undo exacto)",
-                "ECAP intent/mem/sem/ref/research.note/plan/budget/rev.delta vía params journalados"
+                "ECAP intent/mem/sem/ref/research.note/plan/budget/rev.delta vía params journalados",
+                "proyecto real: open/create/save journal, register media (probe+hash, RegisterAsset), frame/viewer PNG real",
+                "consumidor de params en preview/render/export + ex.out entrega real con recibo/QC en <sesion>/entregas/",
+                "remove_track, import y4m/wav (AddAsset), rename/mute/solo de pista",
+                "ECAP intent/mem/sem/ref/research.note/plan/budget/rev.delta vía params journalados; exec/budget/historial persistidos en puente-estado.json"
             ],
             "abstienen_declarado": [
                 "intenciones de superficie (workspace/espacio/cabezal/reproducir/pausar)",
@@ -902,6 +991,9 @@ impl Puente {
             self.ai_resp_b += r.2.len() as u64;
         }
         self.registrar_estado();
+        if path.starts_with("/api/") || path == "/mcp" {
+            self.persistir_estado();
+        }
         r
     }
 
@@ -1046,11 +1138,42 @@ impl Puente {
                 let (code, v) = self.aplicar(intent);
                 json_resp(self, code, v)
             }
+            ("GET", "/api/project") => {
+                let v = self.proyecto_json();
+                json_resp(self, 200, v)
+            }
+            ("POST", "/api/project/open") => {
+                let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                let (code, v) = self.proyecto_abrir(&req);
+                json_resp(self, code, v)
+            }
+            ("POST", "/api/project/save") => {
+                let (code, v) = self.proyecto_guardar();
+                json_resp(self, code, v)
+            }
+            ("GET", "/api/media") => {
+                let p = self.session.project();
+                let mut v = self.base();
+                v["media"] = json!(p.assets.iter().map(|a| self.media_json(a)).collect::<Vec<_>>());
+                json_resp(self, 200, v)
+            }
+            ("POST", "/api/media/register") => {
+                let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                let (code, v) = self.media_registrar(&req);
+                json_resp(self, code, v)
+            }
+            ("GET", "/api/frame") => self.frame_asset(raw_path),
+            ("GET", "/api/viewer") => self.frame_visor(raw_path),
+            ("GET", "/api/fonts") => {
+                let v = self.fuentes_json();
+                json_resp(self, 200, v)
+            }
+            ("GET", ruta) if ruta.starts_with("/fonts/") => self.fuente_archivo(ruta),
             ("GET", _) | ("POST", _) => json_resp(
                 self,
                 404,
                 self.error(format!(
-                    "ruta no encontrada: {method} {path} (rutas: GET /, GET /api/health, GET /api/state, POST /api/intent, GET /api/ai/catalog, GET /api/ai/state, POST /api/ai/plan, POST /api/ai/ecap, GET /api/ai/perception?lv=0..6, GET /api/ai/exec?since=seq, GET /api/ai/budget, GET /api/mcp/manifest, POST /mcp)"
+                    "ruta no encontrada: {method} {path} (rutas: GET /, GET /api/health, GET /api/state, POST /api/intent, GET /api/ai/catalog, GET /api/ai/state, POST /api/ai/plan, POST /api/ai/ecap, GET /api/ai/perception?lv=0..6, GET /api/ai/exec?since=seq, GET /api/ai/budget, GET /api/mcp/manifest, POST /mcp, GET /api/project, POST /api/project/open, POST /api/project/save, GET /api/media, POST /api/media/register, GET /api/frame?asset=&at=, GET /api/viewer?frame=, GET /api/fonts, GET /fonts/<archivo>)"
                 )),
             ),
             _ => json_resp(
@@ -1062,6 +1185,429 @@ impl Puente {
     }
 }
 
+
+// ------------------------------------------- proyecto real / visor / fuentes
+//
+// Frente visor: la shell deja de ser demo cuando hay proyecto real.
+// Abrir/guardar = journal douno-session (cada edición ya persiste como
+// revisión inmutable; guardar publica snapshot). Registrar medio =
+// probe + SHA-256 reales de douno-media-io y Command::RegisterAsset
+// journalado (id = hash, como exige Preview). Frame = PNG decodificado
+// de verdad; si no hay clip/medio, abstención nombrada y la shell
+// declara visor demo CSS, nunca finge píxeles.
+
+/// Proyecto real vacío: sin assets demo, pistas V1/A1 listas para
+/// registrar medios. Es la base de `POST /api/project/open {create:true}`.
+fn proyecto_vacio(nombre: &str) -> Project {
+    Project {
+        schema: SCHEMA,
+        seed: 1,
+        tone: if nombre.trim().is_empty() { "proyecto".to_string() } else { nombre.trim().to_string() },
+        profile: OutputProfile { width: 1920, height: 1080, fps: Rational { num: 30, den: 1 } },
+        music: PathBuf::new(),
+        music_map: MusicMap {
+            schema: SCHEMA,
+            hash: String::new(),
+            analyzer: "edit-puente (sin música)".to_string(),
+            sample_rate: SR,
+            duration: 0,
+            bpm: None,
+            confidence: 0.0,
+            meter_candidate: None,
+            beats: vec![],
+            energy: vec![],
+            sections: vec![],
+        },
+        assets: vec![],
+        tracks: vec![
+            Track { id: 1, kind: TrackKind::Video, clips: vec![] },
+            Track { id: 2, kind: TrackKind::Audio, clips: vec![] },
+        ],
+        commands: vec![],
+        notes: vec!["Proyecto real creado por edit-puente: sin material demo.".to_string()],
+        params: Default::default(),
+    }
+}
+
+fn hay_revisiones(dir: &Path) -> bool {
+    std::fs::read_dir(dir).map(|rd| {
+        rd.filter_map(|e| e.ok()).any(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n.len() == 25 && n.ends_with(".json") && n[..20].chars().all(|c| c.is_ascii_digit())
+        })
+    }).unwrap_or(false)
+}
+
+const FUENTES_UI: [&str; 4] = ["outfit", "inter", "jetbrains", "plex"];
+const MAX_FUENTE: u64 = 4 * 1024 * 1024;
+
+fn fuente_permitida(nombre: &str) -> Option<&'static str> {
+    let bajo = nombre.to_ascii_lowercase();
+    if nombre.contains('/') || nombre.contains('\\') || nombre.contains("..") {
+        return None;
+    }
+    let ctype = if bajo.ends_with(".woff2") {
+        "font/woff2"
+    } else if bajo.ends_with(".woff") {
+        "font/woff"
+    } else if bajo.ends_with(".ttf") {
+        "font/ttf"
+    } else if bajo.ends_with(".otf") {
+        "font/otf"
+    } else {
+        return None;
+    };
+    if FUENTES_UI.iter().any(|f| bajo.contains(f)) { Some(ctype) } else { None }
+}
+
+impl Puente {
+    fn media_json(&self, a: &Asset) -> Value {
+        let existe = a.path.is_file();
+        json!({
+            "id": a.id,
+            "path": a.path.display().to_string(),
+            "nombre": a.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            "existe_en_disco": existe,
+            "real": existe && a.id.len() == 64 && a.id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "has_audio": a.map.has_audio,
+            "duration_samples": a.map.duration,
+            "duration_s": a.map.duration as f64 / SR as f64,
+            "analyzer": a.map.analyzer,
+        })
+    }
+
+    fn proyecto_json(&self) -> Value {
+        let p = self.session.project();
+        let mut b = self.base();
+        b["dir"] = json!(self.session_dir.display().to_string());
+        b["tone"] = json!(p.tone);
+        b["profile"] = json!({"width": p.profile.width, "height": p.profile.height,
+            "fps": {"num": p.profile.fps.num, "den": p.profile.fps.den}});
+        b["media"] = json!(p.assets.iter().map(|a| self.media_json(a)).collect::<Vec<_>>());
+        b["media_reales"] = json!(p.assets.iter().filter(|a| a.path.is_file()).count());
+        b["tracks"] = json!(p.tracks.iter().map(|t| json!({
+            "id": t.id,
+            "kind": serde_json::to_value(&t.kind).unwrap_or(Value::Null),
+            "clips": t.clips.iter().map(|c| json!({
+                "id": c.id, "asset_id": c.asset_id, "start_frame": c.start_frame,
+                "frames": c.frames, "source_start": c.source_start, "locked": c.locked,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>());
+        b["visor"] = json!({
+            "frame_real": "GET /api/viewer?frame=N (PNG) · GET /api/frame?asset=ID&at=SEG",
+            "sin_clip": "abstención nombrada; la shell declara visor demo CSS",
+        });
+        b
+    }
+
+    /// POST /api/project/open {dir, create?, nombre?}
+    fn proyecto_abrir(&mut self, req: &Value) -> (u16, Value) {
+        let Some(dir_txt) = req.get("dir").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) else {
+            return (400, self.error("open necesita {dir: ruta del proyecto/journal}".into()));
+        };
+        let dir = PathBuf::from(dir_txt.trim());
+        let crear = req.get("create").and_then(Value::as_bool).unwrap_or(false);
+        let nombre = req.get("nombre").and_then(Value::as_str).unwrap_or("");
+        // Mismo proyecto ya abierto: no se reabre (el lock es nuestro).
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if canon(&dir) == canon(&self.session_dir) {
+            let mut b = self.proyecto_json();
+            b["ya_abierto"] = json!(true);
+            return (200, b);
+        }
+        let nueva = if hay_revisiones(&dir) {
+            Session::open(&dir).map_err(|e| format!("no se pudo abrir {}: {e}", dir.display()))
+        } else if crear {
+            if dir.exists() && std::fs::read_dir(&dir).map(|mut r| r.next().is_some()).unwrap_or(true) {
+                Err(format!("{} existe con contenido ajeno y sin revisiones; no se toca nada", dir.display()))
+            } else {
+                if dir.exists() { let _ = std::fs::remove_dir(&dir); }
+                if let Some(padre) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    let _ = std::fs::create_dir_all(padre);
+                }
+                Session::create(&dir, proyecto_vacio(nombre))
+                    .map_err(|e| format!("no se pudo crear el proyecto en {}: {e}", dir.display()))
+            }
+        } else {
+            Err(format!("{} no contiene un journal de proyecto; manda create:true para crear uno real vacío", dir.display()))
+        };
+        match nueva {
+            Ok(session) => {
+                // Sustituir suelta la sesión anterior (libera su lock);
+                // su journal en disco queda intacto y reabrible.
+                self.session = session;
+                self.session_dir = dir;
+                self.historial.clear();
+                self.abstenciones.clear();
+                self.preview = None;
+                self.registrar_estado();
+                let mut b = self.proyecto_json();
+                b["abierto"] = json!(true);
+                (200, b)
+            }
+            Err(e) => (422, self.error(e)),
+        }
+    }
+
+    /// POST /api/project/save — snapshot journalado. Cada edición ya
+    /// persistió como revisión; guardar deja checkpoint verificable.
+    fn proyecto_guardar(&mut self) -> (u16, Value) {
+        match self.session.snapshot() {
+            Ok(()) => {
+                let mut b = self.proyecto_json();
+                b["guardado"] = json!(true);
+                b["nota"] = json!("snapshot publicado; cada edición ya era revisión inmutable en disco");
+                (200, b)
+            }
+            Err(e) => (422, self.error(format!("guardar rechazado por el motor: {e}"))),
+        }
+    }
+
+    /// POST /api/media/register {path, insert?, track?}
+    fn media_registrar(&mut self, req: &Value) -> (u16, Value) {
+        let Some(ruta_txt) = req.get("path").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) else {
+            return (400, self.error("register necesita {path: ruta local del medio}".into()));
+        };
+        let ruta = match std::fs::canonicalize(ruta_txt.trim()) {
+            Ok(r) if r.is_file() => r,
+            Ok(_) => return (422, self.error(format!("{ruta_txt} no es un archivo"))),
+            Err(e) => return (422, self.error(format!("medio no accesible {ruta_txt}: {e}"))),
+        };
+        // Raíz permitida: --media-root/$EDIT_MEDIA_ROOT o $HOME. El puente
+        // es localhost, pero registrar fuera de la raíz se rechaza igual:
+        // nada de servir frames de rutas arbitrarias del sistema.
+        let raiz = self.media_root.clone()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        if let Some(raiz) = raiz {
+            match std::fs::canonicalize(&raiz) {
+                Ok(raiz) if ruta.starts_with(&raiz) => {}
+                Ok(raiz) => return (403, self.error(format!(
+                    "medio fuera de la raíz permitida {} (ajusta --media-root/EDIT_MEDIA_ROOT): {}",
+                    raiz.display(), ruta.display()))),
+                Err(e) => return (422, self.error(format!("raíz de medios inválida {}: {e}", raiz.display()))),
+            }
+        }
+        let ((duracion, has_audio), decision) = match douno_media_io::probe_con_decision(&ruta) {
+            Ok(x) => x,
+            Err(e) => return (422, self.error(format!("probe rechazó el medio {}: {e}", ruta.display()))),
+        };
+        if duracion == 0 {
+            return (422, self.error(format!("medio sin duración sondeada: {}", ruta.display())));
+        }
+        let hash = match douno_media_io::hash(&ruta) {
+            Ok(h) => h,
+            Err(e) => return (422, self.error(format!("no se pudo hashear {}: {e}", ruta.display()))),
+        };
+        let motor_probe = match decision.motor {
+            douno_media_io::motor::Motor::Nativo => "nativo",
+            douno_media_io::motor::Motor::Ffmpeg => "ffmpeg-excepcion-declarada",
+            douno_media_io::motor::Motor::Craft => "craft-opt-in",
+        };
+        let ya = self.session.project().assets.iter().find(|a| a.id == hash).cloned();
+        let mut cmds: Vec<Command> = vec![];
+        if ya.is_none() {
+            cmds.push(Command::RegisterAsset { asset: Asset {
+                id: hash.clone(),
+                path: ruta.clone(),
+                map: ClipMap {
+                    schema: SCHEMA,
+                    hash: hash.clone(),
+                    analyzer: format!("edit-puente registro real (probe {motor_probe})"),
+                    duration: duracion,
+                    motion: vec![],
+                    scene_candidates: vec![],
+                    voice_candidates: vec![],
+                    has_audio,
+                },
+            }});
+        }
+        let insertar = req.get("insert").and_then(Value::as_bool).unwrap_or(false);
+        let mut clip_id: Option<u64> = None;
+        if insertar {
+            let p = self.session.project();
+            let track_req = req.get("track").and_then(Value::as_u64);
+            let track_id = match track_req {
+                Some(t) if p.tracks.iter().any(|x| x.id == t && x.kind == TrackKind::Video) => t,
+                Some(t) => return (422, self.error(format!("track {t} no es una pista de vídeo del proyecto"))),
+                None => match p.tracks.iter().find(|x| x.kind == TrackKind::Video) {
+                    Some(t) => t.id,
+                    None => {
+                        let id = self.siguiente_id_pista();
+                        cmds.push(Command::AddTrack { id, kind: TrackKind::Video });
+                        id
+                    }
+                },
+            };
+            let inicio = p.tracks.iter().find(|x| x.id == track_id)
+                .map(|t| t.clips.iter().map(|c| c.start_frame + c.frames).max().unwrap_or(0))
+                .unwrap_or(0);
+            let frames = p.profile.frame_at(duracion);
+            if frames == 0 {
+                return (422, self.error("medio más corto que un frame del perfil; registrado sin insertar".into()));
+            }
+            let id = self.siguiente_id_clip();
+            clip_id = Some(id);
+            cmds.push(Command::Insert { track: track_id, clip: Clip {
+                id, asset_id: hash.clone(), start_frame: inicio, frames,
+                source_start: 0, locked: false,
+            }});
+        }
+        if !cmds.is_empty() {
+            if let Err(e) = self.session.edit(cmds) {
+                return (422, self.error(format!("el motor rechazó el registro y no se publicó revisión: {e}")));
+            }
+        }
+        let asset = self.session.project().assets.iter().find(|a| a.id == hash).cloned();
+        let mut b = self.base();
+        b["applied"] = json!(ya.is_none() || clip_id.is_some());
+        b["ya_registrado"] = json!(ya.is_some());
+        b["motor_probe"] = json!(motor_probe);
+        b["motivo_probe"] = json!(decision.motivo);
+        b["clip_id"] = json!(clip_id);
+        if let Some(a) = asset { b["media"] = self.media_json(&a); }
+        (200, b)
+    }
+
+    /// PNG de un frame real. Err = (código, motivo nombrado).
+    fn frame_png(&mut self, asset_id: &str, sample: u64, w: u32, h: u32)
+        -> Result<Vec<u8>, (u16, String)>
+    {
+        let asset = self.session.project().assets.iter()
+            .find(|a| a.id == asset_id).cloned()
+            .ok_or((404, format!("asset no registrado en el proyecto: {asset_id}")))?;
+        if !asset.path.is_file() {
+            return Err((422, format!(
+                "abstención declarada: el asset {} apunta a {} que no existe en disco (¿demo?); no se fingen píxeles",
+                asset.id, asset.path.display())));
+        }
+        if sample >= asset.map.duration {
+            return Err((422, format!(
+                "instante fuera del medio: muestra {sample} >= duración {} ({:.3} s)",
+                asset.map.duration, asset.map.duration as f64 / SR as f64)));
+        }
+        let fps = match self.session.project().profile.fps.num {
+            24 | 30 | 60 => self.session.project().profile.fps.num,
+            _ => 30,
+        };
+        let spec = douno_media_io::preview::Spec {
+            width: w.clamp(160, 1280) & !1,
+            height: h.clamp(90, 720) & !1,
+            fps,
+        };
+        if self.preview.as_ref().map(|(s, _)| *s) != Some(spec) {
+            let preview = douno_media_io::preview::Preview::new(spec, None, 64 * 1024 * 1024)
+                .map_err(|e| (422, format!("preview rechazado: {e}")))?;
+            self.preview = Some((spec, preview));
+        }
+        let (_, preview) = self.preview.as_mut().unwrap();
+        let rgb = preview.frame(&asset, sample)
+            .map_err(|e| (422, format!("decodificación del frame rechazada ({}): {e}", asset.path.display())))?;
+        douno_media_io::png::codificar(spec.width, spec.height, &rgb, 3)
+            .map_err(|e| (500, format!("codificación PNG del frame falló: {e}")))
+    }
+
+    /// GET /api/frame?asset=ID&at=SEG|sample=N&w=&h=
+    fn frame_asset(&mut self, raw_path: &str) -> (u16, &'static str, Vec<u8>) {
+        let Some(asset_id) = query_str(raw_path, "asset") else {
+            return (400, "application/json; charset=utf-8",
+                serde_json::to_vec(&self.error("frame necesita ?asset=ID&at=SEG".into())).unwrap_or_default());
+        };
+        let sample = query_u64(raw_path, "sample")
+            .or_else(|| query_str(raw_path, "at").and_then(|t| t.parse::<f64>().ok())
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .map(|s| (s * SR as f64) as u64))
+            .unwrap_or(0);
+        let w = query_u64(raw_path, "w").unwrap_or(960) as u32;
+        let h = query_u64(raw_path, "h").unwrap_or(540) as u32;
+        match self.frame_png(&asset_id, sample, w, h) {
+            Ok(png) => (200, "image/png", png),
+            Err((code, motivo)) => (code, "application/json; charset=utf-8",
+                serde_json::to_vec(&self.error(motivo)).unwrap_or_default()),
+        }
+    }
+
+    /// GET /api/viewer?frame=N&w=&h= — clip de vídeo superior en N.
+    fn frame_visor(&mut self, raw_path: &str) -> (u16, &'static str, Vec<u8>) {
+        let frame = query_u64(raw_path, "frame")
+            .or_else(|| query_str(raw_path, "at").and_then(|t| t.parse::<f64>().ok())
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .map(|s| (s * self.session.project().profile.fps.num as f64
+                    / self.session.project().profile.fps.den as f64) as u64))
+            .unwrap_or(0);
+        let p = self.session.project().clone();
+        let elegido = p.tracks.iter().rev()
+            .filter(|t| t.kind == TrackKind::Video)
+            .find_map(|t| t.clips.iter().find(|c| c.start_frame <= frame && frame < c.start_frame + c.frames));
+        let Some(clip) = elegido else {
+            return (404, "application/json; charset=utf-8", serde_json::to_vec(&self.error(format!(
+                "abstención declarada: hueco sin clip de vídeo en el frame {frame} del proyecto; el visor no inventa imagen"))).unwrap_or_default());
+        };
+        let sample = clip.source_start + p.profile.samples_at(frame - clip.start_frame);
+        let w = query_u64(raw_path, "w").unwrap_or(960) as u32;
+        let h = query_u64(raw_path, "h").unwrap_or(540) as u32;
+        match self.frame_png(&clip.asset_id.clone(), sample, w, h) {
+            Ok(png) => (200, "image/png", png),
+            Err((code, motivo)) => (code, "application/json; charset=utf-8",
+                serde_json::to_vec(&self.error(motivo)).unwrap_or_default()),
+        }
+    }
+
+    /// GET /api/fonts — estado honesto de fuentes UI.
+    fn fuentes_json(&self) -> Value {
+        let mut presentes: Vec<String> = vec![];
+        let mut licencias: Vec<String> = vec![];
+        if let Some(dir) = &self.font_dir {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.filter_map(|e| e.ok()) {
+                    let nombre = e.file_name().to_string_lossy().into_owned();
+                    if fuente_permitida(&nombre).is_some() {
+                        presentes.push(nombre);
+                    } else if nombre.to_ascii_lowercase().contains("license")
+                        || nombre.to_ascii_lowercase().contains("ofl") {
+                        licencias.push(nombre);
+                    }
+                }
+            }
+        }
+        presentes.sort();
+        licencias.sort();
+        let mut b = self.base();
+        b["dir"] = json!(self.font_dir.as_ref().map(|d| d.display().to_string()));
+        b["presentes"] = json!(presentes);
+        b["licencias_junto_a_fuentes"] = json!(licencias);
+        b["fallback"] = json!(presentes.is_empty());
+        b["nota"] = json!(if presentes.is_empty() {
+            "sin archivos Outfit/Inter/mono en EDIT_UI_FONT_DIR: la shell usa el fallback del sistema, declarado; no se empaqueta fuente sin archivo presente y licencia junto a ella"
+        } else {
+            "fuentes servidas desde EDIT_UI_FONT_DIR en /fonts/<archivo>; licencia = archivo junto a ellas en ese directorio"
+        });
+        b
+    }
+
+    /// GET /fonts/<archivo> — solo basenames permitidos, sin traversal.
+    fn fuente_archivo(&self, path: &str) -> (u16, &'static str, Vec<u8>) {
+        let nombre = path.strip_prefix("/fonts/").unwrap_or("");
+        let Some(ctype) = fuente_permitida(nombre) else {
+            return (404, "application/json; charset=utf-8",
+                serde_json::to_vec(&self.error(format!("fuente no permitida: {nombre}"))).unwrap_or_default());
+        };
+        let Some(dir) = &self.font_dir else {
+            return (404, "application/json; charset=utf-8",
+                serde_json::to_vec(&self.error("EDIT_UI_FONT_DIR sin configurar: fallback del sistema declarado".into())).unwrap_or_default());
+        };
+        let ruta = dir.join(nombre);
+        match std::fs::metadata(&ruta) {
+            Ok(m) if m.is_file() && m.len() <= MAX_FUENTE => match std::fs::read(&ruta) {
+                Ok(bytes) => (200, ctype, bytes),
+                Err(e) => (500, "application/json; charset=utf-8",
+                    serde_json::to_vec(&self.error(format!("no se pudo leer la fuente {nombre}: {e}"))).unwrap_or_default()),
+            },
+            _ => (404, "application/json; charset=utf-8",
+                serde_json::to_vec(&self.error(format!("fuente no presente en EDIT_UI_FONT_DIR: {nombre}"))).unwrap_or_default()),
+        }
+    }
+}
 
 // ------------------------------------------------- conectividad IA/MCP
 //
@@ -1147,6 +1693,10 @@ fn arg_str<'a>(a: &'a Value, claves: &[&str]) -> Option<&'a str> {
 #[allow(clippy::type_complexity)]
 const CATALOGO: &[(&str, &str, &str, &str, &str, &str, bool, u64, &str, [&str; 2])] = &[
     ("ed.trk+", "ed", "anadir pista", "id?:u64,k?:v|a", "id libre", "+1 pista vacia", true, 12, "aplica", ["pista nueva,anadir pista", "add track,new track"]),
+    ("ed.trk-", "ed", "quitar pista con sus clips", "t:u64,cf:1", "pista existe, sin clips bloqueados; cf=confirm", "-1 pista", true, 12, "aplica", ["quitar pista,borrar pista", "remove track,delete track"]),
+    ("ed.rename", "ed", "renombrar pista", "t:u64,nombre:str", "pista existe", "params[timeline|track:t|name]=nombre", true, 10, "aplica", ["renombrar pista,nombre pista", "rename track"]),
+    ("au.trk", "au", "pista: gain/pan/mute/solo", "t:u64,n:gain_db|pan|mute|solo,v:val", "pista existe; rango motor", "params[audio|track:t|n]=v; consumidor mezcla", true, 12, "aplica", ["mute pista,solo pista,volumen pista", "track mute,track solo"]),
+    ("ed.import", "ed", "importar material (y4m/wav con probe propio)", "path:str,id?:str", "archivo existe .y4m|.wav; id libre", "+1 asset journalado (AddAsset)", true, 16, "aplica", ["importar,anadir material,importar video", "import,add media"]),
     ("ed.ins", "ed", "insertar clip", "t:u64,id:u64,as:str|idx,s:u64f,f:u64f>0,ss?:u64s,lk?:bool", "pista y asset existen; sin solape; rango fuente dentro del asset", "+1 clip", true, 22, "aplica", ["insertar,meter clip", "insert,add clip"]),
     ("ed.rm", "ed", "quitar clip", "t:u64,c:u64,cf:1", "clip existe y no bloqueado; cf=confirm obligatorio", "-1 clip", true, 12, "aplica", ["borrar,quitar,eliminar clip", "remove,delete clip"]),
     ("ed.mv", "ed", "mover clip", "t:u64,c:u64,s:u64f", "clip no bloqueado; destino sin solape", "c.s=s", true, 12, "aplica", ["mover,desplazar", "move,shift clip"]),
@@ -1165,7 +1715,7 @@ const CATALOGO: &[(&str, &str, &str, &str, &str, &str, bool, u64, &str, [&str; 2
     ("mo.adj", "mo", "parametro motion (opacidad, posicion, keyframes...)", "n:str,v:num|str|bool|[num]|null,tgt?:str", "rango motor (cap.require); tgt def proyecto|clip:N|track:N|bus:x", "params[motion|tgt|n]=v; null borra", true, 14, "aplica", ["motion,opacidad,animacion", "motion,opacity,keyframe"]),
     ("vx.adj", "vx", "parametro VFX/efecto", "n:str,v:num|str|bool|[num]|null,tgt?:str", "rango motor (cap.require); tgt def proyecto|clip:N|track:N|bus:x", "params[vfx|tgt|n]=v; null borra", true, 14, "aplica", ["vfx,efecto,filtro", "vfx,effect,filter"]),
     ("d3.adj", "d3", "parametro 3D (transform, material, luz, camara...)", "n:str,v:num|str|bool|[num]|null,tgt?:str", "rango motor (cap.require); tgt def proyecto|clip:N|track:N|bus:x", "params[3d|tgt|n]=v; null borra", true, 14, "aplica", ["3d,camara,luz,material", "3d,camera,light,material"]),
-    ("ex.out", "ex", "exportar/entrega (preset, formato, resolucion...)", "n:str,v:num|str|bool|[num]|null,tgt?:str", "rango motor (cap.require); tgt def proyecto|clip:N|track:N|bus:x", "params[export|tgt|n]=v; null borra", true, 14, "aplica", ["exportar,entregar,render", "export,deliver,render"]),
+    ("ex.out", "ex", "exportar: param de entrega O entrega real con recibo/QC", "n:str,v:val | out:str,preset?:str,draft?:bool", "con out: va solo en el plan; salida en entregas/ sin sobrescribir", "params[export|proyecto|n]=v (undo) | render consumiendo params + recibo.json+QC (archivo, no journal)", true, 20, "aplica", ["exportar,entregar,render", "export,deliver,render"]),
     ("ed.dup", "ed", "duplicar clip en destino libre", "t:u64,c:u64,s:u64f,nid?:u64", "clip existe; destino sin solape; nid libre", "+1 clip copia (asset/fuente/duracion)", true, 14, "aplica", ["duplicar,copiar clip", "duplicate,copy clip"]),
     ("ed.mark", "ed", "marcador de timeline (null borra)", "id:str,at:u64f,txt?:str", "id no vacio", "params[timeline|proyecto|marker:id]=at; texto en marker:id:txt", true, 12, "aplica", ["marcador,marca", "marker"]),
     ("ed.trans", "ed", "transicion en corte del clip", "c:u64,k:str,f:u64f", "clip existe; f>0", "params[timeline|clip:c|transition]=k, transition_frames=f", true, 14, "aplica", ["transicion,disolucion", "transition,dissolve"]),
@@ -1242,15 +1792,177 @@ impl Puente {
             ai_req_b: 0,
             ai_resp_b: 0,
             contexto: Value::Null,
+            media_root: None,
+            font_dir: None,
+            preview: None,
+            persistencia_error: None,
         };
+        p.cargar_estado();
         p.registrar_estado();
         p
     }
 
-    /// Retiene el snapshot compacto de la revisión actual (memoria,
-    /// máx. MAX_HISTORIAL) para poder servir deltas ?since=rev.
-    /// Tras reiniciar solo existe la revisión de arranque: un since
-    /// anterior se declara sin delta y se devuelve snapshot compacto.
+    fn ruta_estado(&self) -> PathBuf {
+        self.session_dir.join("puente-estado.json")
+    }
+
+    /// Carga exec/budget/historial/abstenciones/contexto desde
+    /// puente-estado.json. Ausente = arranque limpio declarado;
+    /// corrupto = se declara en persistencia_error y se arranca
+    /// vacío sin tocar el archivo (nada se borra en silencio).
+    fn cargar_estado(&mut self) {
+        let ruta = self.ruta_estado();
+        let bytes = match std::fs::read(&ruta) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.persistencia_error =
+                    Some(format!("no se pudo leer {}: {e}", ruta.display()));
+                return;
+            }
+        };
+        let v: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                self.persistencia_error = Some(format!(
+                    "{} corrupto ({e}); estado del puente arranca vacío, archivo intacto",
+                    ruta.display()
+                ));
+                return;
+            }
+        };
+        let arr = |k: &str| v.get(k).and_then(|x| x.as_array()).cloned().unwrap_or_default();
+        self.abstenciones = arr("abstenciones");
+        self.abst_seq = v.get("abst_seq").and_then(|x| x.as_u64()).unwrap_or(0);
+        self.exec_log = arr("exec_log");
+        self.exec_seq = v.get("exec_seq").and_then(|x| x.as_u64()).unwrap_or(0);
+        self.ai_calls = v.get("ai_calls").and_then(|x| x.as_u64()).unwrap_or(0);
+        self.ai_req_b = v.get("ai_req_b").and_then(|x| x.as_u64()).unwrap_or(0);
+        self.ai_resp_b = v.get("ai_resp_b").and_then(|x| x.as_u64()).unwrap_or(0);
+        self.contexto = v.get("contexto").cloned().unwrap_or(Value::Null);
+        self.historial = arr("historial")
+            .into_iter()
+            .filter_map(|par| {
+                let par = par.as_array()?;
+                Some((par.first()?.as_u64()?, par.get(1)?.clone()))
+            })
+            .collect();
+    }
+
+    /// Persiste el estado del puente (atómico tmp+rename). Un
+    /// fallo se declara en persistencia_error; la petición que lo
+    /// disparó no se finge persistida.
+    fn persistir_estado(&mut self) {
+        let historial: Vec<Value> = self
+            .historial
+            .iter()
+            .rev()
+            .take(64)
+            .rev()
+            .map(|(r, snap)| json!([r, snap]))
+            .collect();
+        let v = json!({
+            "v": 1,
+            "abstenciones": self.abstenciones,
+            "abst_seq": self.abst_seq,
+            "exec_log": self.exec_log,
+            "exec_seq": self.exec_seq,
+            "ai_calls": self.ai_calls,
+            "ai_req_b": self.ai_req_b,
+            "ai_resp_b": self.ai_resp_b,
+            "contexto": self.contexto,
+            "historial": historial,
+        });
+        let ruta = self.ruta_estado();
+        let tmp = self.session_dir.join("puente-estado.json.tmp");
+        let resultado = serde_json::to_vec(&v)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, &ruta).map_err(|e| e.to_string())
+            });
+        match resultado {
+            Ok(()) => self.persistencia_error = None,
+            Err(e) => {
+                self.persistencia_error =
+                    Some(format!("no se pudo persistir {}: {e}", ruta.display()))
+            }
+        }
+    }
+
+    /// Entrega real ex.out: renderiza el proyecto consumiendo
+    /// params (douno_export::entregar_desde_params) en
+    /// `<sesion>/entregas/<out>` — solo nombre base, sin rutas
+    /// que escapen de la sesión — con recibo JSON + QC.
+    fn entregar(
+        &mut self,
+        out: &str,
+        preset: Option<&str>,
+        draft: Option<bool>,
+    ) -> Result<Value, String> {
+        let nombre = out.trim();
+        if nombre.is_empty()
+            || nombre.contains('/')
+            || nombre.contains('\\')
+            || nombre.contains("..")
+        {
+            return Err(format!(
+                "ex.out: out debe ser nombre base dentro de entregas/ (sin rutas): {out:?}"
+            ));
+        }
+        let preset = match preset {
+            Some(nombre_preset) => Some(
+                douno_export::PresetNativo::desde_nombre(nombre_preset)
+                    .or_else(|_| match nombre_preset {
+                        "web-1080" | "web" | "mp4" => {
+                            Ok(douno_export::PresetNativo::Mp4Distribucion)
+                        }
+                        otro => Err(format!("preset desconocido: {otro}").into()),
+                    })
+                    .map_err(|e: Box<dyn std::error::Error + Send + Sync>| e.to_string())?,
+            ),
+            None => None,
+        };
+        let dir = self.session_dir.join("entregas");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("no se pudo crear {}: {e}", dir.display()))?;
+        let destino = dir.join(nombre);
+        let rev = self.session.status().revision;
+        let (informe, recibo, recibo_path) = douno_export::entregar_desde_params(
+            self.session.project(),
+            &destino,
+            draft,
+            preset,
+            rev,
+        )
+        .map_err(|e| format!("entrega ex.out abstiene/falla sin salida parcial declarada: {e}"))?;
+        Ok(json!({
+            "salida": destino.display().to_string(),
+            "recibo": recibo_path.display().to_string(),
+            "preset": informe.preset.nombre(),
+            "rev": rev,
+            "consumo": recibo.a_json(),
+            "qc": {
+                "cuadros": informe.qc.cuadros,
+                "muestras": informe.qc.muestras,
+                "duracion_s": informe.qc.duracion_s,
+                "ancho": informe.qc.ancho,
+                "alto": informe.qc.alto,
+                "loudness_lufs": informe.qc.medicion.integrada_lufs,
+                "true_peak_dbtp": informe.qc.medicion.true_peak_dbtp,
+                "detalle": informe.qc.detalle,
+            },
+            "archivos": informe.archivos.iter().map(|a| json!({
+                "path": a.path.display().to_string(),
+                "bytes": a.bytes,
+                "sha256": a.sha256,
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// Retiene el snapshot compacto de la revisión actual (máx.
+    /// MAX_HISTORIAL; persistidos los últimos 64) para deltas
+    /// ?since=rev también tras reiniciar el puente.
     fn registrar_estado(&mut self) {
         let rev = self.session.status().revision;
         if self.historial.last().map(|(r, _)| *r) == Some(rev) {
@@ -1353,8 +2065,9 @@ impl Puente {
             "dim22": DIM22.iter().map(|(g, ds)| json!([g, ds])).collect::<Vec<_>>(),
             "q": "Q(x)=wiI+wrR+wnN+weE+wtT-wcC, I..C en 0..1 (o dims dim22), w def wi.25 wr.2 wn.15 we.2 wt.2 wc.2",
             "cap": "cap.require{c} -> limites+alternativas por capacidad",
-            "perc": "perception.get lv0 metadatos|1 estructura/cortes|2 ritmo/escenas|3 frames-ref temporales|4 entidades/sem|5 transcripcion/fragmentos|6 detalle; sin datos=abst nombrada en abs[]",
+            "perc": "perception.get lv0 metadatos|1 estructura/cortes|2 ritmo/escenas/loudness medido de WAV real|3 frames-ref+pixeles medidos de PPM real|4 entidades/sem|5 transcripcion/fragmentos|6 detalle; sin datos=abst nombrada en abs[]; video comprimido: pixeles en MCP nativo project_perception",
             "mcp": "POST /mcp tools/list|tools/call edit_catalog|edit_state|edit_plan|edit_apply|edit_ecap; GET /api/mcp/manifest",
+            "contrato": contrato_compartido(),
             "ops": ops,
         });
         con_medicion(v, self.ref_verboso(), json!({}))
@@ -1413,8 +2126,8 @@ impl Puente {
                 v["delta"] = json!(0);
                 v["from"] = json!(desde);
                 v["why"] = json!(format!(
-                    "sin snapshot retenido de rev {desde} (retenidas en memoria: {retenidas}; \
-                     el historial no sobrevive al reinicio): snapshot compacto, no delta fingido"
+                    "sin snapshot retenido de rev {desde} (retenidas: {retenidas}; \
+                     historial persistido últimos 64): snapshot compacto, no delta fingido"
                 ));
                 v["ab"] = json!(self.abst_compactas(ab, Some(desde)));
                 (200, con_medicion(v, ref_b, json!({})))
@@ -1488,6 +2201,7 @@ impl Puente {
         let mut norm: Vec<Value> = vec![];
         let mut comandos: Vec<Command> = vec![];
         let mut journal: Option<&'static str> = None;
+        let mut entrega: Option<(String, Option<String>, Option<bool>)> = None;
         let mut plan_tk: u64 = 8;
         for (i, op) in ops_in.iter().enumerate() {
             let c = op.get("c").and_then(|x| x.as_str()).unwrap_or("");
@@ -1559,6 +2273,22 @@ impl Puente {
                         }
                     }
                 }
+                OpPlan::Entrega { out, preset, draft } => {
+                    // Recibo de consumo en seco: la IA ve qué
+                    // params aplicarán y cuáles abstienen antes
+                    // de renderizar (también en dry_run).
+                    let consumo = douno_export::consumir_params(&sim);
+                    norm.push(json!({"c": c, "a": {"out": out, "preset": preset, "draft": draft},
+                                     "consumo": consumo.recibo.a_json()}));
+                    if ops_in.len() > 1 {
+                        marca("err", Some(
+                            "ex.out con out es entrega separada: debe ir solo en el plan".into(),
+                        ));
+                    } else {
+                        entrega = Some((out, preset, draft));
+                        marca("ok", None);
+                    }
+                }
                 OpPlan::Abst(why) => {
                     norm.push(json!({"c": c, "a": a}));
                     marca("abst", Some(why));
@@ -1594,8 +2324,8 @@ impl Puente {
             v["abst"] = json!(1);
             return (200, con_medicion(v, ref_b, extra_m));
         }
-        // Aplicar: registrar abstenciones como nota del puente (igual
-        // que /api/intent; memoria, no persistente). En dry_run no.
+        // Aplicar: registrar abstenciones como nota del puente
+        // (persistida). En dry_run no.
         for r in res.iter().filter(|r| r["st"] == json!("abst")) {
             let intent = Intent {
                 kind: r["c"].as_str().unwrap_or("ai").to_string(),
@@ -1617,6 +2347,31 @@ impl Puente {
         if n_ok == 0 {
             v["e"] = json!("plan no aplicado: ninguna op aplicable");
             return (422, con_medicion(v, ref_b, extra_m));
+        }
+        if let Some((out, preset, draft)) = entrega {
+            return match self.entregar(&out, preset.as_deref(), draft) {
+                Ok(entrega_json) => {
+                    v["ok"] = json!(1);
+                    v["applied"] = json!(1);
+                    v["entrega"] = entrega_json;
+                    let codigos = vec![json!("ex.out")];
+                    self.registrar_exec(
+                        fuente,
+                        rev,
+                        rev,
+                        codigos,
+                        json!({"as": [], "cl": [], "tr": [], "pm": []}),
+                        req.get("goal").cloned(),
+                    );
+                    v["exec_seq"] = json!(self.exec_seq);
+                    (200, con_medicion(v, ref_b, extra_m))
+                }
+                Err(e) => {
+                    v["ok"] = json!(0);
+                    v["e"] = json!(e);
+                    (422, con_medicion(v, ref_b, extra_m))
+                }
+            };
         }
         let comandos_aplicados = comandos.clone();
         let resultado = if let Some(cual) = journal {
@@ -1710,7 +2465,7 @@ impl Puente {
             "seq": self.exec_seq, "from": desde, "log": entradas,
             "total": total, "has_more": total > 64,
             "gap": if desde + 1 < primero { 1 } else { 0 },
-            "nota": "registro en memoria del puente (no sobrevive reinicio); journal=verdad; gap=1 si se truncó antes de since",
+            "nota": "registro persistido en puente-estado.json; journal=verdad del proyecto; gap=1 si se truncó antes de since",
         });
         (200, con_medicion(v, self.ref_verboso(), json!({})))
     }
@@ -1740,7 +2495,7 @@ impl Puente {
             "req_b": self.ai_req_b, "req_tk": tk_aprox(self.ai_req_b as usize),
             "resp_b": self.ai_resp_b, "resp_tk": resp_tk,
             "tk_max": limite, "total_tk": tk_aprox((self.ai_req_b + self.ai_resp_b) as usize),
-            "nota": "~tk=bytes/4 aprox; contadores de esta ejecucion, hasta la llamada anterior; m mide esta respuesta",
+            "nota": "~tk=bytes/4 aprox; contadores persistidos en puente-estado.json, hasta la llamada anterior; m mide esta respuesta",
         });
         if let Some(max) = limite {
             v["resto_tk"] = json!(max.saturating_sub(tk_aprox((self.ai_req_b + self.ai_resp_b) as usize) as u64));
@@ -2052,6 +2807,21 @@ impl Puente {
                 abs.push(json!("sin scene_candidates en clip maps: escenas solo por cortes de timeline"));
             }
             v["escenas_cand_f"] = json!(escenas);
+            // Loudness/beats medidos de assets WAV reales en disco.
+            let mut medidos = vec![];
+            for a in p.assets.iter().filter(|a| asset_filtro.map(|x| a.id == x).unwrap_or(true)) {
+                if a.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) && a.path.exists() {
+                    match medir_wav(&a.path) {
+                        Ok(mut m) => { m["as"] = json!(a.id); medidos.push(m); }
+                        Err(e) => abs.push(json!(format!("loudness de {} no medible: {e}", a.id))),
+                    }
+                }
+            }
+            if medidos.is_empty() {
+                abs.push(json!("sin loudness medido: ningun asset WAV 48k real en disco (music_map puede traer bpm/beats del analizador); insumo: WAV 48k o MCP nativo project_perception lv2"));
+            } else {
+                v["audio_medido"] = json!(medidos);
+            }
         }
         if lv >= 3 {
             // Frames representativos como referencias temporales.
@@ -2067,7 +2837,22 @@ impl Puente {
                            p.profile.frame_at(c.source_start)])
                 })
                 .collect::<Vec<_>>());
-            abs.push(json!("frames_ref son referencias temporales [clip,as_idx,[ini,mid,fin],src_frame_ini]; el puente no decodifica pixeles"));
+            // Pixeles medidos de assets PPM reales; el video
+            // comprimido lo mide el MCP nativo (proof del motor).
+            let mut pixeles = vec![];
+            for a in p.assets.iter().filter(|a| asset_filtro.map(|x| a.id == x).unwrap_or(true)) {
+                if a.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ppm")) && a.path.exists() {
+                    match medir_ppm(&a.path) {
+                        Ok(mut m) => { m["as"] = json!(a.id); pixeles.push(m); }
+                        Err(e) => abs.push(json!(format!("pixeles de {} no medibles: {e}", a.id))),
+                    }
+                }
+            }
+            if pixeles.is_empty() {
+                abs.push(json!("frames_ref son referencias temporales [clip,as_idx,[ini,mid,fin],src_frame_ini]; sin asset PPM real el puente no decodifica pixeles de video: insumo PPM o MCP nativo project_perception lv3 (proof del motor)"));
+            } else {
+                v["pixeles"] = json!(pixeles);
+            }
         }
         if lv >= 4 {
             let sem = params_prefijo(p, "sem|", 64);
@@ -2162,6 +2947,8 @@ impl Puente {
             "methods": ["initialize", "ping", "tools/list", "tools/call"],
             "tools": mcp_tools(),
             "catalog": "GET /api/ai/catalog (codigos, args, abstenciones)",
+            "contrato": {"v": douno_core::mcp_contract::CONTRACT_V, "digest": douno_core::mcp_contract::digest(),
+                         "nota": "mismo catalogo/rangos/permisos que el MCP nativo stdio (project_catalog)"},
         })
     }
 
@@ -2688,6 +3475,173 @@ fn eval_q(a: &Value) -> Result<(f64, Value), String> {
 }
 
 /// Límites y alternativas por capacidad (cap.require).
+
+/// Contrato MCP compartido con el nativo stdio: mismo catálogo,
+/// rangos, permisos y digest (`douno_core::mcp_contract`). Filas
+/// compactas [code,dept,permiso,rv,puente,nativo,frontera].
+fn contrato_compartido() -> Value {
+    use douno_core::mcp_contract as mc;
+    json!({
+        "v": mc::CONTRACT_V, "digest": mc::digest(),
+        "limites": {"max_ops": mc::MAX_OPS, "max_frame": mc::MAX_FRAME,
+                    "max_text_chars": mc::MAX_TEXT_CHARS, "max_nums": mc::MAX_NUMS,
+                    "perception_lv": mc::MAX_PERCEPTION_LV, "source_sha256": mc::SOURCE_SHA256_PATTERN},
+        "op_cols": ["code", "dept", "permiso", "reversible", "puente", "nativo", "frontera"],
+        "ops": mc::OPS.iter().map(|o| json!([o.code, o.dept, o.perm.as_str(), o.reversible, o.puente, o.nativo, o.why])).collect::<Vec<_>>(),
+        "param_cols": ["domain", "name", "min", "max", "unit"],
+        "params": mc::PARAM_SPECS.iter().map(|(d, n, lo, hi, u)| json!([d, n, lo, hi, u])).collect::<Vec<_>>(),
+        "color_programs": mc::COLOR_PROGRAMS.iter().map(|(d, r)| json!([d, r])).collect::<Vec<_>>(),
+        "reglas": mc::JOURNAL_RULES.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+        "percepcion": mc::PERCEPTION_LEVELS.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+    })
+}
+
+/// Píxeles reales de un asset PPM (P6, maxval 255): media RGB,
+/// histograma de luma 8 bins y scopes compactos min/media/max por
+/// canal. Es el archivo del asset tal cual, sin decodificar video.
+fn medir_ppm(path: &Path) -> Result<Value, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err("PPM excede 64 MiB".into());
+    }
+    // Cabecera P6 con comentarios # y whitespace.
+    let mut idx = 0usize;
+    let mut tokens: Vec<String> = vec![];
+    while tokens.len() < 4 {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx] == b'#' {
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        let ini = idx;
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if ini == idx {
+            return Err("cabecera PPM incompleta".into());
+        }
+        tokens.push(String::from_utf8_lossy(&bytes[ini..idx]).into_owned());
+    }
+    idx += 1; // un whitespace tras maxval
+    if tokens[0] != "P6" || tokens[3] != "255" {
+        return Err(format!("no es PPM P6 maxval 255 ({})", tokens.join(" ")));
+    }
+    let w: usize = tokens[1].parse().map_err(|_| "ancho PPM invalido")?;
+    let h: usize = tokens[2].parse().map_err(|_| "alto PPM invalido")?;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err("geometria PPM fuera de presupuesto".into());
+    }
+    let rgb = bytes.get(idx..idx + w * h * 3).ok_or("PPM truncado")?;
+    let n = (w * h) as f64;
+    let (mut sum, mut min, mut max, mut hist) = ([0f64; 3], [255u8; 3], [0u8; 3], [0u64; 8]);
+    for px in rgb.chunks_exact(3) {
+        for c in 0..3 {
+            sum[c] += f64::from(px[c]);
+            min[c] = min[c].min(px[c]);
+            max[c] = max[c].max(px[c]);
+        }
+        let luma = (0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2])) / 255.0;
+        hist[((luma * 8.0) as usize).min(7)] += 1;
+    }
+    let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
+    Ok(json!({
+        "grid": [w, h],
+        "mean_rgb": [r3(sum[0] / n / 255.0), r3(sum[1] / n / 255.0), r3(sum[2] / n / 255.0)],
+        "luma_hist8": hist.iter().map(|c| r3(*c as f64 / n)).collect::<Vec<_>>(),
+        "scopes": {"r": [min[0], r3(sum[0] / n), max[0]], "g": [min[1], r3(sum[1] / n), max[1]],
+                   "b": [min[2], r3(sum[2] / n), max[2]],
+                   "nota": "min/media/max 0..255 del PPM real; no nits HDR"},
+    }))
+}
+
+/// Loudness BS.1770 + beats de un asset WAV real (PCM16/24 o
+/// float32, 48 kHz, 1/2/6 canales, máx. 30 s medidos). Otro
+/// formato/rate: error nombrado, nunca resampling silencioso.
+fn medir_wav(path: &Path) -> Result<Value, String> {
+    use douno_audio_analysis::loudness::{measure_interleaved, ChannelLayout};
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() > 256 * 1024 * 1024 {
+        return Err("WAV excede 256 MiB".into());
+    }
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("no es WAV RIFF".into());
+    }
+    let u16le = |b: &[u8]| u16::from_le_bytes(b[..2].try_into().unwrap());
+    let u32le = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
+    let (mut fmt, mut data) = (None, None);
+    let mut i = 12usize;
+    while i + 8 <= bytes.len() {
+        let (id, len) = (&bytes[i..i + 4], u32le(&bytes[i + 4..]) as usize);
+        let cuerpo = bytes.get(i + 8..i + 8 + len).ok_or("chunk WAV truncado")?;
+        match id {
+            b"fmt " => fmt = Some(cuerpo),
+            b"data" => data = Some(cuerpo),
+            _ => {}
+        }
+        i += 8 + len + (len % 2);
+    }
+    let fmt = fmt.ok_or("WAV sin fmt")?;
+    let data = data.ok_or("WAV sin data")?;
+    if fmt.len() < 16 {
+        return Err("fmt WAV corto".into());
+    }
+    let (formato, canales, rate, bits) = (u16le(&fmt[0..]), u16le(&fmt[2..]), u32le(&fmt[4..]), u16le(&fmt[14..]));
+    if rate != 48_000 {
+        return Err(format!("WAV a {rate} Hz: el medidor BS.1770 es 48 kHz; insumo: WAV 48 kHz o MCP nativo"));
+    }
+    let layout = match canales {
+        1 => ChannelLayout::Mono,
+        2 => ChannelLayout::Stereo,
+        6 => ChannelLayout::Surround51,
+        n => return Err(format!("WAV de {n} canales: layouts medibles mono|stereo|5.1")),
+    };
+    let bytes_muestra = match (formato, bits) {
+        (1, 16) => 2,
+        (1, 24) => 3,
+        (3, 32) => 4,
+        (f, b) => return Err(format!("WAV formato {f}/{b} bits no medible: PCM16/24 o float32")),
+    };
+    let frame_b = bytes_muestra * canales as usize;
+    let max_frames = 30 * 48_000usize;
+    let frames = (data.len() / frame_b).min(max_frames);
+    if frames == 0 {
+        return Err("WAV sin muestras".into());
+    }
+    let mut x: Vec<f32> = Vec::with_capacity(frames * canales as usize);
+    for m in data[..frames * frame_b].chunks_exact(bytes_muestra) {
+        x.push(match bytes_muestra {
+            2 => f32::from(i16::from_le_bytes(m.try_into().unwrap())) / 32768.0,
+            3 => {
+                let v = i32::from(m[0]) | (i32::from(m[1]) << 8) | (i32::from(m[2] as i8) << 16);
+                v as f32 / 8_388_608.0
+            }
+            _ => f32::from_le_bytes(m.try_into().unwrap()),
+        });
+    }
+    let loud = measure_interleaved(&x, layout).map_err(|e| e.to_string())?;
+    let mono: Vec<f32> = x
+        .chunks_exact(canales as usize)
+        .map(|f| f.iter().sum::<f32>() / canales as f32)
+        .collect();
+    let mapa = douno_audio_analysis::analyze(&mono, "wav-puente".into());
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    Ok(json!({
+        "canales": canales, "layout": layout.name(), "muestras": frames, "s": r3(frames as f64 / 48000.0),
+        "loudness": {"integrated_lufs": loud.integrated_lufs.map(r3),
+                     "momentary_max_lufs": loud.momentary_max_lufs.map(r3),
+                     "short_term_max_lufs": loud.short_term_max_lufs.map(r3),
+                     "lra_lu": loud.loudness_range_lu.map(r3),
+                     "nota": "BS.1770 del archivo WAV real (max 30 s)"},
+        "ritmo": {"bpm": mapa.bpm.map(|b| r3(f64::from(b))), "conf": r3(f64::from(mapa.confidence)),
+                  "beats_n": mapa.beats.len(),
+                  "beats_s": mapa.beats.iter().take(32).map(|b| r3(b.sample as f64 / 48000.0)).collect::<Vec<_>>()},
+    }))
+}
+
 fn cap_info(c: &str) -> Value {
     if let Some((_, _, i, a, pre, ef, rv, tk, st, _)) = CATALOGO.iter().find(|e| e.0 == c) {
         let (lim, alt) = match c {
@@ -2699,8 +3653,8 @@ fn cap_info(c: &str) -> Value {
                          "animacion compleja: nums[] por clave o rev.delta incremental"),
             "vx.adj" | "d3.adj" => ("num finito |v|<=1e9, text<=4096, nums<=1024 por parametro",
                          "efecto sin parametro: sem.set etiqueta + plan.set pasos declarados"),
-            "ex.out" => ("preset/formato/resolucion como params export|proyecto|n; el render lo hace el motor, no el puente",
-                         "entrega: fija params y exporta desde EdiT; budget.set para vigilar tokens"),
+            "ex.out" => ("con n/v fija params export|proyecto|n; con out entrega de verdad en entregas/ consumiendo params, con recibo.json+QC; va solo en el plan",
+                         "dry_run ex.out muestra el recibo de consumo sin renderizar; budget.set para vigilar tokens"),
             "ed.rm" => ("exige confirm; clip no bloqueado; reversible con undo",
                          "sin confirmar: ed.lock para proteger, o trim a minimo"),
             "jr.undo" | "jr.redo" | "jr.snap" => ("commit separado: va solo en el plan",
@@ -2714,8 +3668,8 @@ fn cap_info(c: &str) -> Value {
     if let Some((_, a, st, ef)) = ECAP.iter().find(|e| e.0 == c) {
         let (lim, alt) = match c {
             "research.query" => ("puente sin red ni navegador", "research.note con hallazgo suministrado"),
-            "perception.get" => ("lv 0..6; listas con tope declarado; sin pixeles/entidades/transcripcion si no hay datos",
-                                 "lv menor para ahorrar tokens; sem.set/subtitulos para aportar datos"),
+            "perception.get" => ("lv 0..6; pixeles medidos si el asset es PPM real, loudness/beats si es WAV 48k real; video comprimido sin decodificador en el puente",
+                                 "pixeles de video: MCP nativo project_perception (proof del motor); entidades/transcripcion: sem.set/subtitulos o cues Whisper"),
             "rev.delta" => ("1..64 vars; protegidos intocables sin allow_partial; sin cambio=no journala",
                             "intent.set prot para proteger; plan con ops sueltas"),
             "eval.q" => ("I..C o dims 0..1; pesos >=0; store=1 journala",
@@ -2778,7 +3732,11 @@ fn usados(cmds: &[Command]) -> Value {
                 push_u(&mut clips, *id);
                 push_u(&mut clips, *right);
             }
-            Command::AddTrack { id, .. } => push_u(&mut tracks, *id),
+            Command::RegisterAsset { asset } => push_s(&mut assets, asset.id.clone()),
+            Command::AddTrack { id, .. } | Command::RemoveTrack { id } => {
+                push_u(&mut tracks, *id)
+            }
+            Command::AddAsset { asset } => push_s(&mut assets, asset.id.clone()),
             Command::SetParam { domain, target, name, .. } => {
                 push_s(&mut params, format!("{domain}|{target}|{name}"));
                 if let Some(n) = target.strip_prefix("clip:").and_then(|x| x.parse().ok()) {
@@ -2797,8 +3755,135 @@ enum OpPlan {
     Cmd(Command),
     Cmds(Vec<Command>),
     Journal(&'static str),
+    /// Entrega real ex.out (solo en el plan, como jr.*).
+    Entrega {
+        out: String,
+        preset: Option<String>,
+        draft: Option<bool>,
+    },
     Abst(String),
     Err(String),
+}
+
+/// Probe propio de import para el puente: Y4M (cabecera + tamaño
+/// de cuadro -> duración) y WAV PCM (cabecera RIFF -> muestras a
+/// 48 kHz equivalentes). Otros contenedores abstienen nombrados:
+/// su probe completo vive en EdiT (media-io), no se finge aquí.
+fn importar_asset(path: &Path, id: Option<String>, sim: &Project) -> Result<Command, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("ed.import: {} no legible: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("ed.import: {} no es archivo", path.display()));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut cabecera = vec![0u8; 4096];
+    let leidos = {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).map_err(|e| format!("ed.import: {e}"))?;
+        f.read(&mut cabecera).map_err(|e| format!("ed.import: {e}"))?
+    };
+    cabecera.truncate(leidos);
+    let (duracion, has_audio) = match ext.as_str() {
+        "y4m" => {
+            let texto = String::from_utf8_lossy(&cabecera);
+            let linea = texto.lines().next().unwrap_or("");
+            if !linea.starts_with("YUV4MPEG2") {
+                return Err("ed.import: .y4m sin cabecera YUV4MPEG2".into());
+            }
+            let campo = |letra: char| -> Option<u64> {
+                linea.split_whitespace().find_map(|t| {
+                    t.strip_prefix(letra).and_then(|v| {
+                        v.split(':').next().and_then(|n| n.parse().ok())
+                    })
+                })
+            };
+            let (w, h) = (campo('W'), campo('H'));
+            let fps = linea
+                .split_whitespace()
+                .find_map(|t| t.strip_prefix('F'))
+                .and_then(|v| {
+                    let (n, d) = v.split_once(':')?;
+                    Some((n.parse::<u64>().ok()?, d.parse::<u64>().ok()?))
+                })
+                .unwrap_or((30, 1));
+            let (Some(w), Some(h)) = (w, h) else {
+                return Err("ed.import: Y4M sin W/H en cabecera".into());
+            };
+            // C420: cuadro = FRAME\n + w*h*3/2 (aprox. declarada
+            // solo para duración del mapa; el render revalida).
+            let cuadro = 6 + w * h * 3 / 2;
+            if cuadro == 0 {
+                return Err("ed.import: Y4M con cuadro vacío".into());
+            }
+            let cab = (linea.len() + 1) as u64;
+            let cuadros = meta.len().saturating_sub(cab) / cuadro;
+            if cuadros == 0 {
+                return Err("ed.import: Y4M sin cuadros completos".into());
+            }
+            (cuadros * SR * fps.1 / fps.0.max(1), false)
+        }
+        "wav" => {
+            if cabecera.len() < 44 || &cabecera[0..4] != b"RIFF" || &cabecera[8..12] != b"WAVE" {
+                return Err("ed.import: .wav sin cabecera RIFF/WAVE".into());
+            }
+            let u32le = |i: usize| -> u64 {
+                u64::from(u32::from_le_bytes(
+                    cabecera[i..i + 4].try_into().unwrap_or([0; 4]),
+                ))
+            };
+            let u16le = |i: usize| -> u64 {
+                u64::from(u16::from_le_bytes(
+                    cabecera[i..i + 2].try_into().unwrap_or([0; 2]),
+                ))
+            };
+            // fmt chunk tras RIFF: canales@22, sample_rate@24, bits@34
+            let canales = u16le(22).max(1);
+            let rate = u32le(24);
+            let bits = u16le(34).max(8);
+            if rate == 0 {
+                return Err("ed.import: WAV con sample_rate 0".into());
+            }
+            let bytes_datos = meta.len().saturating_sub(44);
+            let muestras = bytes_datos * 8 / (canales * bits);
+            (muestras * SR / rate, true)
+        }
+        otro => {
+            return Err(format!(
+                "ed.import: contenedor .{otro} sin probe en el puente (solo .y4m/.wav);                  importa ese material desde EdiT, que sí lo reconoce"
+            ));
+        }
+    };
+    let id = id.unwrap_or_else(|| {
+        path.file_stem()
+            .and_then(|x| x.to_str())
+            .unwrap_or("asset")
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect()
+    });
+    if id.is_empty() || sim.assets.iter().any(|a| a.id == id) {
+        return Err(format!("ed.import: id de asset vacío o duplicado: {id:?}"));
+    }
+    Ok(Command::AddAsset {
+        asset: Asset {
+            id,
+            path: path.to_path_buf(),
+            map: ClipMap {
+                schema: SCHEMA,
+                hash: format!("import-puente-{}", meta.len()),
+                analyzer: "edit-puente-rust import (probe y4m/wav)".to_string(),
+                duration: duracion,
+                motion: vec![],
+                scene_candidates: vec![],
+                voice_candidates: vec![],
+                has_audio,
+            },
+        },
+    })
 }
 
 /// Traduce {c,a cortos} a Command usando la simulación para ids
@@ -2927,6 +4012,58 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
             };
             OpPlan::Cmd(Command::AddTrack { id, kind })
         }
+        "ed.trk-" => {
+            let confirmado = confirm_global || arg_bool(a, &["cf", "confirm"]).unwrap_or(false);
+            if !confirmado {
+                return OpPlan::Abst(
+                    "ed.trk- destructiva: requiere confirm:true en el plan o a.cf=1".into(),
+                );
+            }
+            match t() {
+                Some(id) => OpPlan::Cmd(Command::RemoveTrack { id }),
+                None => falta("t"),
+            }
+        }
+        "ed.rename" => {
+            let (Some(track), Some(nombre)) = (t(), arg_str(a, &["nombre", "name", "n"])) else {
+                return falta("t/nombre");
+            };
+            if !sim.tracks.iter().any(|x| x.id == track) {
+                return OpPlan::Err(format!("pista {track} no existe"));
+            }
+            match set_param_cmd("timeline", &format!("track:{track}"), "name", &json!(nombre)) {
+                Ok(cmd) => OpPlan::Cmd(cmd),
+                Err(e) => OpPlan::Err(e),
+            }
+        }
+        "au.trk" => {
+            let (Some(track), Some(n)) = (t(), arg_str(a, &["n", "name"])) else {
+                return falta("t/n");
+            };
+            if !["gain_db", "pan", "mute", "solo"].contains(&n) {
+                return OpPlan::Err(format!("au.trk n invalido: {n} (gain_db|pan|mute|solo)"));
+            }
+            if !sim.tracks.iter().any(|x| x.id == track) {
+                return OpPlan::Err(format!("pista {track} no existe"));
+            }
+            let Some(v) = arg(a, &["v", "value"]) else {
+                return falta("v (null borra)");
+            };
+            match set_param_cmd("audio", &format!("track:{track}"), n, v) {
+                Ok(cmd) => OpPlan::Cmd(cmd),
+                Err(e) => OpPlan::Err(e),
+            }
+        }
+        "ed.import" => {
+            let Some(path) = arg_str(a, &["path", "ruta"]) else {
+                return falta("path");
+            };
+            let id = arg_str(a, &["id"]).map(str::to_string);
+            match importar_asset(Path::new(path), id, sim) {
+                Ok(cmd) => OpPlan::Cmd(cmd),
+                Err(e) => OpPlan::Abst(e),
+            }
+        }
         "ed.ins" => {
             let (Some(track), Some(id)) = (t(), arg_u64(a, &["id", "c"])) else {
                 return falta("t/id");
@@ -3053,6 +4190,11 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
         "jr.undo" => OpPlan::Journal("undo"),
         "jr.redo" => OpPlan::Journal("redo"),
         "jr.snap" => OpPlan::Journal("snapshot"),
+        "ex.out" if arg_str(a, &["out", "salida"]).is_some() => OpPlan::Entrega {
+            out: arg_str(a, &["out", "salida"]).unwrap_or_default().to_string(),
+            preset: arg_str(a, &["preset"]).map(str::to_string),
+            draft: arg_bool(a, &["draft", "borrador"]),
+        },
         "co.adj" | "au.adj" | "mo.adj" | "vx.adj" | "d3.adj" | "ex.out" => {
             let domain = match c {
                 "co.adj" => "color",
@@ -3165,6 +4307,15 @@ fn cmd_norm(c: &str, cmd: &Command) -> Value {
         Command::SetParam { domain, target, name, value } => json!({
             "d": domain, "tgt": target, "n": name,
             "v": value.as_ref().map(param_json).unwrap_or(Value::Null),
+        }),
+        Command::RegisterAsset { asset } => json!({
+            "as": asset.id, "path": asset.path.display().to_string(),
+            "dur": asset.map.duration, "aud": asset.map.has_audio,
+        }),
+        Command::RemoveTrack { id } => json!({"t": id, "cf": 1}),
+        Command::AddAsset { asset } => json!({
+            "path": asset.path.display().to_string(), "id": asset.id,
+            "dur": asset.map.duration, "has_audio": asset.map.has_audio,
         }),
     };
     json!({"c": c, "a": a})
@@ -3366,11 +4517,14 @@ fn main() {
         args.shell.clone(),
         puerto,
     );
+    puente.media_root = args.media_root.clone();
+    puente.font_dir = args.font_dir.clone();
     let st = puente.session.status();
     println!(
         "edit-puente escuchando en http://127.0.0.1:{puerto}/ (solo localhost)\n  \
          shell:   {}\n  sesión:  {} (rev {}, undo {}, redo {})\n  \
          API:     GET /api/health · GET /api/state · POST /api/intent\n  \
+         proyecto: GET /api/project · POST /api/project/open|save · POST /api/media/register · GET /api/viewer?frame=N (PNG real)\n  \
          IA:      GET /api/ai/catalog · GET /api/ai/state?since=rev · POST /api/ai/plan · POST /api/ai/ecap · GET /api/ai/perception?lv=0..6 · POST /mcp",
         args.shell.display(),
         args.session.display(),
@@ -3675,12 +4829,12 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(cat["v"], json!(1));
         let ops = cat["ops"].as_array().unwrap();
-        assert_eq!(ops.len(), 33);
+        assert_eq!(ops.len(), 37);
         let mut codigos: Vec<&str> = ops.iter().map(|o| o["c"].as_str().unwrap()).collect();
         codigos.sort_unstable();
         codigos.dedup();
         assert_eq!(codigos.len(), ops.len(), "códigos únicos");
-        for esperado in ["ed.split", "ed.rm", "jr.undo", "co.adj", "ex.out", "ed.dup", "ed.mark", "ed.trans", "ed.speed", "ed.sel", "fx.add", "fx.byp", "mo.kf", "mo.layer", "sub.cue", "au.bus", "vx.node", "d3.obj"] {
+        for esperado in ["ed.split", "ed.rm", "jr.undo", "co.adj", "ex.out", "ed.dup", "ed.mark", "ed.trans", "ed.speed", "ed.sel", "fx.add", "fx.byp", "mo.kf", "mo.layer", "sub.cue", "au.bus", "vx.node", "d3.obj", "ed.trk-", "ed.rename", "au.trk", "ed.import"] {
             assert!(codigos.contains(&esperado), "falta {esperado}");
         }
         for o in ops {
@@ -4076,8 +5230,8 @@ mod tests {
         let (_, r) = ecap(&mut p, r#"{"c":"research.query","a":{"q":"x"}}"#);
         assert_eq!(r["abst"], json!(1));
         assert_eq!(r["alt"], json!("research.note"));
-        // Persistencia: meta/memorias/sem sobreviven reapertura;
-        // el registro exec es memoria y no finge persistir.
+        // Persistencia: meta/memorias/sem sobreviven reapertura
+        // (journal) y el registro exec también (puente-estado.json).
         let session_dir = p.session_dir.clone();
         let shell = p.shell.clone();
         let rev_final = p.session.status().revision;
@@ -4089,7 +5243,7 @@ mod tests {
                    json!("fiesta calida 60s vertical"));
         assert_eq!(estado["proyecto"]["params"]["sem|clip:101|escena"], json!("brindis"));
         let (_, r) = ecap(&mut p2, r#"{"c":"exec.log","a":{}}"#);
-        assert_eq!(r["log"].as_array().unwrap().len(), 0);
+        assert!(!r["log"].as_array().unwrap().is_empty(), "exec persiste: {r}");
         drop(p2);
         std::fs::remove_dir_all(raiz).unwrap();
     }
@@ -4285,4 +5439,432 @@ mod tests {
         std::fs::remove_dir_all(raiz).unwrap();
     }
 
+    fn post_ruta_json(p: &mut Puente, ruta: &str, cuerpo: &Value) -> (u16, Value) {
+        let (code, _, bytes) = p.handle("POST", ruta, serde_json::to_vec(cuerpo).unwrap().as_slice());
+        (code, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// Y4M sintético real (no material de Mau): 64×36@30, 60 frames,
+    /// luma que sube con el frame para que dos instantes difieran.
+    fn y4m_sintetico(ruta: &Path) {
+        let mut bytes = b"YUV4MPEG2 W64 H36 F30:1 Ip A1:1 C420jpeg\n".to_vec();
+        for f in 0..60u8 {
+            bytes.extend_from_slice(b"FRAME\n");
+            bytes.extend(std::iter::repeat(30 + f * 3).take(64 * 36));
+            bytes.extend(std::iter::repeat(128u8).take(32 * 18));
+            bytes.extend(std::iter::repeat(128u8).take(32 * 18));
+        }
+        std::fs::write(ruta, bytes).unwrap();
+    }
+
+    #[test]
+    fn proyecto_real_registro_frame_y_reapertura() {
+        let (mut p, raiz) = puente_temp("visor");
+        p.media_root = Some(raiz.clone());
+        // Abrir proyecto real vacío (sin demo) y registrar medio real.
+        let dir = raiz.join("proyecto-real");
+        let (code, r) = post_ruta_json(&mut p, "/api/project/open",
+            &json!({"dir": dir.display().to_string(), "create": true, "nombre": "prueba-visor"}));
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["media_reales"], json!(0));
+        let medio = raiz.join("clip-sintetico.y4m");
+        y4m_sintetico(&medio);
+        let (code, r) = post_ruta_json(&mut p, "/api/media/register",
+            &json!({"path": medio.display().to_string(), "insert": true}));
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["applied"], json!(true), "{r}");
+        assert_eq!(r["motor_probe"], json!("nativo"), "{r}");
+        assert_eq!(r["media"]["real"], json!(true), "{r}");
+        let asset_id = r["media"]["id"].as_str().unwrap().to_string();
+        assert_eq!(asset_id.len(), 64);
+        // Re-registrar el mismo archivo: ya_registrado, sin revisión nueva.
+        let rev = r["rev"].as_u64().unwrap();
+        let (code, r) = post_ruta_json(&mut p, "/api/media/register",
+            &json!({"path": medio.display().to_string()}));
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["ya_registrado"], json!(true));
+        assert_eq!(r["rev"].as_u64().unwrap(), rev);
+        // Frame real PNG en dos instantes: magia PNG y bytes distintos.
+        let (code, ctype, png0) = p.handle("GET",
+            &format!("/api/frame?asset={asset_id}&at=0&w=320&h=180"), b"");
+        assert_eq!(code, 200);
+        assert_eq!(ctype, "image/png");
+        assert_eq!(&png0[..8], b"\x89PNG\r\n\x1a\n");
+        let (code, _, png1) = p.handle("GET",
+            &format!("/api/frame?asset={asset_id}&at=1.5&w=320&h=180"), b"");
+        assert_eq!(code, 200);
+        assert_ne!(png0, png1, "frames de instantes distintos deben diferir");
+        // Visor por frame de timeline y hueco nombrado.
+        let (code, ctype, pngv) = p.handle("GET", "/api/viewer?frame=10&w=320&h=180", b"");
+        assert_eq!(code, 200);
+        assert_eq!(ctype, "image/png");
+        assert_eq!(&pngv[..8], b"\x89PNG\r\n\x1a\n");
+        let (code, hueco) = get(&mut p, "/api/viewer?frame=99999");
+        assert_eq!(code, 404);
+        assert!(hueco["error"].as_str().unwrap().contains("hueco sin clip"), "{hueco}");
+        // Fuera de la raíz permitida: rechazado con motivo.
+        let fuera = raiz_temp("fuera").join("otro.y4m");
+        y4m_sintetico(&fuera);
+        let (code, r) = post_ruta_json(&mut p, "/api/media/register",
+            &json!({"path": fuera.display().to_string()}));
+        assert_eq!(code, 403, "{r}");
+        // Guardar (snapshot) y reabrir: el medio sigue registrado.
+        let (code, r) = post_ruta_json(&mut p, "/api/project/save", &json!({}));
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["guardado"], json!(true));
+        let rev_guardado = r["rev"].as_u64().unwrap();
+        drop(p);
+        let session = Session::open(&dir).unwrap();
+        assert_eq!(session.status().revision, rev_guardado);
+        assert_eq!(session.project().assets.len(), 1);
+        assert_eq!(session.project().assets[0].id, asset_id);
+        assert_eq!(session.project().tracks[0].clips.len(), 1);
+        drop(session);
+        std::fs::remove_dir_all(&raiz).unwrap();
+        std::fs::remove_dir_all(fuera.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn fuentes_fallback_y_servidas_desde_font_dir() {
+        let (mut p, raiz) = puente_temp("fuentes");
+        // Sin EDIT_UI_FONT_DIR: fallback declarado, nada empaquetado.
+        let (code, r) = get(&mut p, "/api/fonts");
+        assert_eq!(code, 200);
+        assert_eq!(r["fallback"], json!(true), "{r}");
+        let (code, _) = get(&mut p, "/fonts/Outfit.woff2");
+        assert_eq!(code, 404);
+        // Con directorio: se sirve solo lo permitido, sin traversal.
+        let fdir = raiz.join("fuentes");
+        std::fs::create_dir_all(&fdir).unwrap();
+        std::fs::write(fdir.join("Outfit.woff2"), b"wOF2-falsa-para-test").unwrap();
+        std::fs::write(fdir.join("LICENSE-OFL.txt"), b"licencia de prueba").unwrap();
+        std::fs::write(fdir.join("secreto.woff2"), b"no").unwrap();
+        p.font_dir = Some(fdir);
+        let (code, r) = get(&mut p, "/api/fonts");
+        assert_eq!(code, 200);
+        assert_eq!(r["fallback"], json!(false), "{r}");
+        assert_eq!(r["presentes"], json!(["Outfit.woff2"]));
+        assert_eq!(r["licencias_junto_a_fuentes"], json!(["LICENSE-OFL.txt"]));
+        let (code, ctype, bytes) = p.handle("GET", "/fonts/Outfit.woff2", b"");
+        assert_eq!(code, 200);
+        assert_eq!(ctype, "font/woff2");
+        assert_eq!(bytes, b"wOF2-falsa-para-test");
+        for ruta in ["/fonts/secreto.woff2", "/fonts/../Outfit.woff2", "/fonts/Inter.ttf.exe"] {
+            let (code, _, _) = p.handle("GET", ruta, b"");
+            assert_eq!(code, 404, "{ruta}");
+        }
+        drop(p);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+    #[test]
+    fn persistencia_exec_budget_historial_tras_reinicio() {
+        let (mut p, raiz) = puente_temp("persistencia");
+        let session_dir = p.session_dir.clone();
+        let shell = p.shell.clone();
+        let (code, r) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":0,"goal":"cortar","ops":[{"c":"ed.split","a":{"t":1,"c":101,"at":450}}]}"#,
+        );
+        assert_eq!(code, 200, "{r}");
+        let seq = r["exec_seq"].as_u64().unwrap();
+        assert!(seq >= 1);
+        let (_, b1) = get(&mut p, "/api/ai/budget");
+        let calls1 = b1["calls"].as_u64().unwrap();
+        assert!(calls1 > 0);
+        assert!(session_dir.join("puente-estado.json").is_file());
+        drop(p);
+        // Reinicio del puente sobre la misma sesión: exec, budget e
+        // historial delta sobreviven; el journal manda en rev.
+        let session = abrir_o_crear(&session_dir).unwrap();
+        let mut p2 = Puente::nuevo(session, session_dir, shell, 0);
+        let (_, log) = get(&mut p2, "/api/ai/exec?since=0");
+        assert_eq!(log["seq"], json!(seq), "{log}");
+        assert_eq!(log["log"][0]["ops"], json!(["ed.split"]));
+        let (_, b2) = get(&mut p2, "/api/ai/budget");
+        assert!(b2["calls"].as_u64().unwrap() > calls1, "{b2}");
+        // Delta desde rev 0 retenido tras reinicio (no snapshot).
+        let (_, delta) = get(&mut p2, "/api/ai/state?since=0");
+        assert_eq!(delta["delta"], json!(1), "{delta}");
+        drop(p2);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn import_remove_track_rename_mute_solo() {
+        let (mut p, raiz) = puente_temp("import-trk");
+        // Material sintético propio: Y4M 64x36 30 cuadros + WAV.
+        let y4m = raiz.join("toma.y4m");
+        let mut bytes = b"YUV4MPEG2 W64 H36 F30:1 Ip A1:1 C420jpeg\n".to_vec();
+        for _ in 0..30 {
+            bytes.extend(b"FRAME\n");
+            bytes.extend(vec![90u8; 64 * 36 * 3 / 2]);
+        }
+        std::fs::write(&y4m, bytes).unwrap();
+        let cuerpo = format!(
+            r#"{{"base_rev":0,"ops":[{{"c":"ed.import","a":{{"path":{},"id":"toma"}}}}]}}"#,
+            json!(y4m.display().to_string())
+        );
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan", &cuerpo);
+        assert_eq!(code, 200, "{r}");
+        let (_, estado) = get(&mut p, "/api/state");
+        assert!(
+            estado["proyecto"]["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["id"] == json!("toma")),
+            "{estado}"
+        );
+        // Contenedor sin probe en el puente: abstiene nombrado.
+        let mp4 = raiz.join("toma.mp4");
+        std::fs::write(&mp4, b"no-es-mp4").unwrap();
+        let cuerpo = format!(
+            r#"{{"base_rev":1,"ops":[{{"c":"ed.import","a":{{"path":{}}}}}]}}"#,
+            json!(mp4.display().to_string())
+        );
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan", &cuerpo);
+        assert_eq!(code, 422, "{r}");
+        assert!(r.to_string().contains("sin probe"), "{r}");
+        // Rename + mute/solo de pista journalados y visibles.
+        let (code, r) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":1,"ops":[{"c":"ed.rename","a":{"t":2,"nombre":"Voz"}},{"c":"au.trk","a":{"t":2,"n":"mute","v":true}}]}"#,
+        );
+        assert_eq!(code, 200, "{r}");
+        let (_, estado) = get(&mut p, "/api/state");
+        let pista2 = &estado["proyecto"]["tracks"][1];
+        assert_eq!(pista2["name"], json!("Voz"), "{estado}");
+        assert_eq!(pista2["mute"], json!(true));
+        // RemoveTrack exige confirm; con confirm quita y undo restaura.
+        let (code, _) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":2,"ops":[{"c":"ed.trk-","a":{"t":2}}]}"#,
+        );
+        assert_eq!(code, 422);
+        let (code, r) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":2,"ops":[{"c":"ed.trk-","a":{"t":2,"cf":1}}]}"#,
+        );
+        assert_eq!(code, 200, "{r}");
+        let (_, estado) = get(&mut p, "/api/state");
+        assert_eq!(estado["proyecto"]["tracks"].as_array().unwrap().len(), 1);
+        let (code, _) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":3,"ops":[{"c":"jr.undo","a":{}}]}"#,
+        );
+        assert_eq!(code, 200);
+        let (_, estado) = get(&mut p, "/api/state");
+        assert_eq!(estado["proyecto"]["tracks"].as_array().unwrap().len(), 2);
+        drop(p);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn ex_out_entrega_real_con_recibo_y_consumo() {
+        // Sesión con material sintético real (no demo): Y4M+WAV.
+        let raiz = raiz_temp("ex-out");
+        let shell = raiz.join("index.html");
+        std::fs::write(&shell, "<!doctype html><title>shell</title>").unwrap();
+        let (w, h, frames) = (128usize, 72usize, 60usize);
+        let mut bytes = format!("YUV4MPEG2 W{w} H{h} F30:1 Ip A1:1 C420jpeg\n").into_bytes();
+        for _ in 0..frames {
+            bytes.extend(b"FRAME\n");
+            bytes.extend(vec![100u8; w * h]);
+            bytes.extend(vec![128u8; w * h / 4]);
+            bytes.extend(vec![128u8; w * h / 4]);
+        }
+        let video = raiz.join("clip.y4m");
+        std::fs::write(&video, bytes).unwrap();
+        // WAV PCM16 estéreo 48k 2 s constante (cabecera canónica).
+        let wav = |path: &Path, valor: i16| {
+            let muestras = 96_000usize;
+            let datos = muestras * 4;
+            let mut b = Vec::new();
+            b.extend(b"RIFF");
+            b.extend(((36 + datos) as u32).to_le_bytes());
+            b.extend(b"WAVEfmt ");
+            b.extend(16u32.to_le_bytes());
+            b.extend(1u16.to_le_bytes());
+            b.extend(2u16.to_le_bytes());
+            b.extend(48_000u32.to_le_bytes());
+            b.extend(192_000u32.to_le_bytes());
+            b.extend(4u16.to_le_bytes());
+            b.extend(16u16.to_le_bytes());
+            b.extend(b"data");
+            b.extend((datos as u32).to_le_bytes());
+            for _ in 0..muestras * 2 {
+                b.extend(valor.to_le_bytes());
+            }
+            std::fs::write(path, b).unwrap();
+        };
+        let musica = raiz.join("musica.wav");
+        wav(&musica, 4000);
+        let mapa = |has_audio: bool| ClipMap {
+            schema: SCHEMA,
+            hash: "sintetico".into(),
+            analyzer: "test ex.out".into(),
+            duration: 96_000,
+            motion: vec![],
+            scene_candidates: vec![],
+            voice_candidates: vec![],
+            has_audio,
+        };
+        let proyecto = Project {
+            schema: SCHEMA,
+            seed: 7,
+            tone: "test".into(),
+            profile: OutputProfile {
+                width: w as u32,
+                height: h as u32,
+                fps: Rational { num: 30, den: 1 },
+            },
+            music: musica,
+            music_map: MusicMap {
+                schema: SCHEMA,
+                hash: "sintetico".into(),
+                analyzer: "test".into(),
+                sample_rate: SR,
+                duration: 96_000,
+                bpm: None,
+                confidence: 0.0,
+                meter_candidate: None,
+                beats: vec![],
+                energy: vec![],
+                sections: vec![],
+            },
+            assets: vec![Asset {
+                id: "video".into(),
+                path: video,
+                map: mapa(false),
+            }],
+            tracks: vec![Track {
+                id: 1,
+                kind: TrackKind::Video,
+                clips: vec![Clip {
+                    id: 101,
+                    asset_id: "video".into(),
+                    start_frame: 0,
+                    frames: 60,
+                    source_start: 0,
+                    locked: false,
+                }],
+            }],
+            commands: vec![],
+            notes: vec![],
+            params: Default::default(),
+        };
+        let session_dir = raiz.join("sesion");
+        let session = Session::create(&session_dir, proyecto).unwrap();
+        let mut p = Puente::nuevo(session, session_dir.clone(), shell, 0);
+        // Params que deben consumirse en la entrega.
+        let (code, r) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":0,"ops":[{"c":"co.adj","a":{"n":"exposicion","v":1,"tgt":"proyecto"}},{"c":"au.adj","a":{"n":"lufs","v":-38}},{"c":"ex.out","a":{"n":"preset","v":"master_y4m_wav"}}]}"#,
+        );
+        assert_eq!(code, 200, "{r}");
+        // Dry: recibo de consumo sin renderizar.
+        let (code, r) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":1,"dry_run":true,"ops":[{"c":"ex.out","a":{"out":"entrega.y4m"}}]}"#,
+        );
+        assert_eq!(code, 200, "{r}");
+        assert!(
+            r["n"][0]["consumo"]["aplicados"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a.as_str().unwrap().contains("exposicion")),
+            "{r}"
+        );
+        assert!(!session_dir.join("entregas/entrega.y4m").exists());
+        // Entrega real.
+        let (code, r) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":1,"ops":[{"c":"ex.out","a":{"out":"entrega.y4m"}}]}"#,
+        );
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["entrega"]["qc"]["cuadros"], json!(60), "{r}");
+        assert!(session_dir.join("entregas/entrega.y4m").is_file());
+        assert!(session_dir.join("entregas/entrega.y4m.recibo.json").is_file());
+        assert!(session_dir.join("entregas/entrega.wav").is_file());
+        // Repetir salida: abstiene, no sobrescribe.
+        let (code, r) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":1,"ops":[{"c":"ex.out","a":{"out":"entrega.y4m"}}]}"#,
+        );
+        assert_eq!(code, 422, "{r}");
+        // Ruta que escapa: rechazada.
+        let (code, _) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":1,"ops":[{"c":"ex.out","a":{"out":"../fuera.y4m"}}]}"#,
+        );
+        assert_eq!(code, 422);
+        drop(p);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn contrato_compartido_y_percepcion_medida_ppm_wav() {
+        // Media sintetica real en disco: PPM rojo 4x2 y WAV seno
+        // 997 Hz a -20 dBFS aprox, 2 s estereo 48 kHz.
+        let raiz = raiz_temp("perc-medida");
+        let ppm = raiz.join("rojo.ppm");
+        let mut datos = b"P6\n4 2\n255\n".to_vec();
+        for _ in 0..8 { datos.extend_from_slice(&[255, 0, 0]); }
+        std::fs::write(&ppm, datos).unwrap();
+        let wav = raiz.join("tono.wav");
+        let frames = 96_000usize;
+        let mut w = Vec::new();
+        let data_len = (frames * 4) as u32;
+        w.extend_from_slice(b"RIFF"); w.extend_from_slice(&(36 + data_len).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt "); w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes()); w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&48_000u32.to_le_bytes()); w.extend_from_slice(&192_000u32.to_le_bytes());
+        w.extend_from_slice(&4u16.to_le_bytes()); w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data"); w.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let v = (0.1 * (2.0 * std::f64::consts::PI * 997.0 * i as f64 / 48_000.0).sin() * 32767.0) as i16;
+            w.extend_from_slice(&v.to_le_bytes()); w.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&wav, w).unwrap();
+        let mut proyecto = proyecto_demo();
+        proyecto.assets[0].path = ppm;
+        proyecto.assets[1].path = wav;
+        let session = Session::create(&raiz.join("sesion"), proyecto).unwrap();
+        let mut p = Puente::nuevo(session, raiz.join("sesion"), raiz.join("index.html"), 0);
+        // Catalogo: contrato compartido con digest de core y deptos.
+        let (code, cat) = get(&mut p, "/api/ai/catalog");
+        assert_eq!(code, 200);
+        assert_eq!(cat["contrato"]["digest"], json!(douno_core::mcp_contract::digest()));
+        let ops = cat["contrato"]["ops"].as_array().unwrap();
+        for codigo in ["au.mix", "mo.motion", "vx.matte", "d3.scene", "co.program", "perception.get"] {
+            assert!(ops.iter().any(|o| o[0] == json!(codigo)), "falta {codigo} en contrato");
+        }
+        assert!(cat["contrato"]["color_programs"].as_array().unwrap()
+            .iter().any(|d| d[0] == json!("hdr_advanced")));
+        // Percepcion lv3: pixeles rojos medidos + loudness del tono.
+        let (code, perc) = get(&mut p, "/api/ai/perception?lv=3");
+        assert_eq!(code, 200, "{perc}");
+        let pix = &perc["pixeles"][0];
+        assert_eq!(pix["grid"], json!([4, 2]), "{perc}");
+        assert_eq!(pix["mean_rgb"], json!([1.0, 0.0, 0.0]), "{perc}");
+        let loud = perc["audio_medido"][0]["loudness"]["integrated_lufs"].as_f64().unwrap();
+        assert!((loud + 20.0).abs() < 1.0, "loudness tono -20dBFS: {loud}");
+        // lv5 sin cues: abstencion nombrada, no texto inventado.
+        let (_, perc5) = get(&mut p, "/api/ai/perception?lv=5");
+        assert!(perc5["abs"].as_array().unwrap().iter()
+            .any(|a| a.as_str().unwrap_or("").contains("transcripcion")), "{perc5}");
+        drop(p);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
 }

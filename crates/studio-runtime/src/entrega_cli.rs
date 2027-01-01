@@ -440,6 +440,7 @@ fn revisar_journal(doc: &migration::Document, original: &Project) -> Result<Revi
         }],
         commands: vec![],
         notes: vec![],
+        params: Default::default(),
     };
     Ok(RevisionJournal {
         motivos,

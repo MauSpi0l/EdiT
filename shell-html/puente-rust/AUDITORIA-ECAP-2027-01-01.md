@@ -43,3 +43,39 @@ Base: `c6d6cd2`. Rama local `auditoria/ecap-mcp-ia-2027`. **No subir hasta compl
 Contrato HTML=MCP(puente)=Rust y garantías ECAP quedan corregidos en lo auditable local.
 **No está todo completo**: faltan consumidor real de parámetros/export, MCP nativo unificado,
 material/visor real y persistencia exec/budget. Subir solo cuando eso cierre o Mau acepte la frontera.
+
+## Cierre frente B completitud MCP/percepción (rama comp/mcp-2027)
+
+Sobre 689d1fb + merge de 51a35c9 (operaciones semánticas):
+
+- **Dos MCP unificados**: capa compartida `douno_core::mcp_contract`
+  (catálogo por departamento con permiso/reversible/superficie
+  ejecutable o frontera nombrada, rangos PARAM_SPECS que aplica
+  `ParamValue::validate`, color sdr|hdr|hdr_advanced con rangos,
+  reglas lock/undo/redo, límites frame/id/texto, digest único).
+  Puente lo sirve en `contrato` del catálogo + manifiesto; nativo en
+  `project_catalog`. Schema nativo ya declara departamentos
+  audio/motion/vfx/3d/subtítulos ejecutables autorizados
+  (set_mix/set_motion/set_scene_program/set_nodal_color/
+  set_subtitle_cues/máscaras/títulos), undo/redo, lock y
+  hdr_advanced; frame máximo unificado 432000 (antes 54000 falso).
+  `project_status` trae source_sha256 por item + undo/redo + digest.
+  Bug corregido: preview nativo comparaba previous_sha256 (cadena de
+  eventos) con document_sha256 y solo funcionaba en revisión 0.
+  Registro de media (register/replace_with_derivative) = operador.
+- **Percepción medida**: nativo `project_perception` lv0..6 (proof
+  real con píxeles/scopes compactos, loudness BS.1770 + beats de
+  extracto renderizado ≤30 s, entidades desde títulos/efectos,
+  transcripción solo desde cues existentes, abstención nombrada).
+  Puente lv2 loudness/beats de WAV 48k real, lv3 píxeles/scopes de
+  PPM real; vídeo comprimido abstiene nombrando el MCP nativo.
+- **Evidencia**: puente 20/20 (PPM rojo mean_rgb=[1,0,0], WAV tono
+  −20 LUFS±1), core 35+5+6+1, local_agent+superficie 33/33,
+  mcp_stdio_real_session y mcp_scoped_journal_roundtrip (ignorado
+  FFmpeg, media sintética) con píxeles rojos medidos, cues+mezcla
+  journaladas por MCP y undo exacto.
+- **Frontera que sigue**: ex.out no dispara entrega renderizada en
+  ningún MCP; ed.dup/ed.speed/vx.node/fx.add sin op Edit tipada
+  nativa; ECAP memoria/intent/sem solo en puente; escenas sin
+  scene_candidates en documento v2; loudness nativo de extracto,
+  no de secuencia completa >30 s; suite completa/CI no corridas.

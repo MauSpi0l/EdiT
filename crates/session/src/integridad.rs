@@ -422,6 +422,7 @@ mod tests {
             tracks: vec![],
             commands: vec![],
             notes: vec![],
+            params: Default::default(),
         }
     }
     fn add(id: u64) -> Command {

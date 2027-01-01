@@ -92,6 +92,7 @@ fn proyecto(dir: &Path, musica: Pcm) -> Project {
         }],
         commands: vec![],
         notes: vec![],
+        params: Default::default(),
     }
 }
 
