@@ -13,16 +13,22 @@ fn mark(ui:&mut egui::Ui,name:&str,m:&mut Option<i64>,default:i64){
  ui.horizontal(|ui|{let mut on=m.is_some();if ui.checkbox(&mut on,name).changed(){*m=on.then_some(default);}if let Some(n)=m{ui.add(egui::DragValue::new(n).range(0..=i64::MAX));}});
 }
 impl Tools {
- pub(super) fn cut_targets(&mut self,ui:&mut egui::Ui,v:&View)->Option<&BTreeSet<String>>{
+ /// Pistas objetivo del corte, sin pintar: la barra decide dónde
+ /// va el menú y el corte lee el estado en su grupo.
+ pub(super) fn cut_targets(&mut self)->Option<&BTreeSet<String>>{
   self.target_all=self.targets.is_none();
-  ui.menu_button("Pistas",|ui|{
+  self.targets.as_ref()
+ }
+ pub(super) fn cut_targets_menu(&mut self,ui:&mut egui::Ui,v:&View){
+  self.target_all=self.targets.is_none();
+  components::menu_texto(ui,"Pistas",28.,|ui|{
    if ui.checkbox(&mut self.target_all,"Todas las pistas de video").changed(){self.targets=if self.target_all{None}else{Some(v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).map(|t|t.id.clone()).collect())};}
    if let Some(set)=&mut self.targets{
     set.retain(|id|v.document.sequence.tracks.iter().any(|t|t.role==Role::Video&&t.id==*id));
     for t in v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video){let mut on=set.contains(&t.id);if ui.checkbox(&mut on,&t.id).changed(){if on{set.insert(t.id.clone());}else{set.remove(&t.id);}}}
    }
    ui.small("Corte conserva el enlace A/V. No omite grupos bloqueados.");
-  });self.targets.as_ref()
+  });
  }
  pub(super) fn place(&mut self,ui:&mut egui::Ui,v:&View,source:&str,offset:i64,length:i64,target:&str,at:i64,selected:Option<&str>)->Option<Action>{
   let mut result=None;

@@ -79,16 +79,22 @@ impl Workspace {
     pub(super) fn compare_clip(&mut self, ui: &mut egui::Ui) {
         if self.has_unsaved_clip() && self.can_compare() {
             let before = self.room.trial.before;
-            if ui
-                .selectable_label(before, if before { "Ver cambio" } else { "Ver original" })
-                .on_hover_text("Comparar con el último ajuste guardado")
-                .clicked()
+            if components::pestana_texto(
+                ui,
+                before,
+                if before { "Ver cambio" } else { "Ver original" },
+                28.,
+                12.5,
+                false,
+            )
+            .on_hover_text("Comparar con el último ajuste guardado")
+            .clicked()
             {
                 self.room.trial.before = !before;
                 self.room.trial.split = false;
             }
             if !before && self.room.trial.reference.is_some() &&
-                ui.selectable_label(self.room.trial.split,"Dividir")
+                components::pestana_texto(ui,self.room.trial.split,"Dividir",28.,12.5,false)
                     .on_hover_text("Arrastra la línea para comparar el mismo fotograma · doble clic para centrar").clicked(){
                 self.room.trial.split = !self.room.trial.split;
             }

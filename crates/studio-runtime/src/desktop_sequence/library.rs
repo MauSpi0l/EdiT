@@ -172,6 +172,7 @@ impl Library {
         ui: &mut egui::Ui,
         v: &View,
         frame: u64,
+        luma: bool,
     ) -> Option<Result<(String, Action)>> {
         self.preview = false;
         if self.assets.is_empty() {
@@ -185,13 +186,33 @@ impl Library {
                 .hint_text(format!("Buscar en medios   ·   {}",self.assets.len()))
                 .desired_width(f32::INFINITY),
         );
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.;
+        // Filtros como texto subrayado en una fila, sin cajas:
+        // LUMA respira, DOUNO aprieta el aire entre palabras.
+        ui.horizontal(|ui| {
+            let estrecho = ui.available_width() < 260.;
+            ui.spacing_mut().item_spacing.x = if estrecho {
+                7.
+            } else if luma {
+                14.
+            } else {
+                10.
+            };
             for (i, label) in ["Todo", "Video", "Fotos", "Audio", "Sin usar"]
                 .iter()
                 .enumerate()
             {
-                ui.selectable_value(&mut self.filter, i, *label);
+                if components::pestana_texto(
+                    ui,
+                    self.filter == i,
+                    label,
+                    if luma { 32. } else { 26. },
+                    if estrecho { 11.5 } else { 12.5 },
+                    false,
+                )
+                .clicked()
+                {
+                    self.filter = i;
+                }
             }
         });
         let query = self.search.trim().to_lowercase();
@@ -238,7 +259,7 @@ impl Library {
             .show_rows(ui, height, items.len().div_ceil(columns), |ui, range| {
                 for row in range {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.;
+                        ui.spacing_mut().item_spacing.x = if luma { 10. } else { 6. };
                         for a in items.iter().skip(row * columns).take(columns) {
                             let (r, res) = ui.allocate_exact_size(
                                 egui::vec2(width, height),
@@ -246,18 +267,12 @@ impl Library {
                             );
                             let selected = self.selected == a.id;
                             let p = ui.painter();
-                            p.rect_filled(
-                                r,
-                                4.,
-                                if selected {
-                                    ink::ACCENT_SURFACE
-                                } else {
-                                    ink::FIELD
-                                },
-                            );
+                            // Sin tarjeta: la miniatura manda y el
+                            // nombre va debajo; la selección se lee
+                            // en el subrayado, no en una caja.
                             let poster = Rect::from_min_max(
-                                r.min + Vec2::splat(2.),
-                                r.max - egui::vec2(2., 21.),
+                                r.min,
+                                r.max - egui::vec2(0., 21.),
                             );
                             let mut error = None;
                             if let Some(tex) = self.cache.get(ui.ctx(), a) {
@@ -284,21 +299,30 @@ impl Library {
                                 egui::FontId::monospace(10.),
                                 Color32::WHITE,
                             );
-                            p.with_clip_rect(r.shrink(3.)).text(
-                                r.left_bottom() + egui::vec2(5., -10.),
+                            p.with_clip_rect(r).text(
+                                r.left_bottom() + egui::vec2(0., -10.),
                                 egui::Align2::LEFT_CENTER,
                                 &a.name,
-                                egui::FontId::proportional(11.5),
-                                ink::TEXT,
+                                egui::FontId::proportional(if luma { 12.5 } else { 11.5 }),
+                                if selected || res.hovered() {
+                                    ink::TEXT
+                                } else {
+                                    ink::MUTED
+                                },
                             );
-                            if selected || res.hovered() {
+                            if selected {
+                                p.line_segment(
+                                    [
+                                        egui::pos2(r.left(), r.bottom() - 1.),
+                                        egui::pos2(r.right(), r.bottom() - 1.),
+                                    ],
+                                    Stroke::new(2., ink::ACCENT_TEXT),
+                                );
+                            } else if res.hovered() {
                                 p.rect_stroke(
-                                    r,
-                                    4.,
-                                    Stroke::new(
-                                        1.5,
-                                        if selected { ink::ACCENT } else { ink::MUTED },
-                                    ),
+                                    poster,
+                                    2.,
+                                    Stroke::new(1., ink::MUTED),
                                     egui::StrokeKind::Inside,
                                 );
                             }
@@ -422,14 +446,41 @@ impl Library {
                         .max()
                         .unwrap_or(0)
                 };
-                if components::action(ui, true, "+ Al final", true).clicked() || append {
+                // Acciones de texto: la principal en acento, el
+                // resto en gris. Sin botones con caja bajo la rejilla.
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("+ Al final")
+                                .size(12.5)
+                                .color(ink::ACCENT_TEXT),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                    || append
+                {
                     command = Some(self.placement(v, &self.target, at));
                 }
-                if ui.button("En cursor").clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("En cursor").size(12.5).color(ink::MUTED),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("Colocar en el cursor de la línea de tiempo")
+                    .clicked()
+                {
                     command = Some(self.placement(v, &self.target, frame as i64));
                 }
                 if ui
-                    .small_button("Todo el clip")
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Todo el clip").size(12.5).color(ink::MUTED),
+                        )
+                        .frame(false),
+                    )
                     .on_hover_text("Eliminar las marcas de entrada y salida")
                     .clicked()
                 {

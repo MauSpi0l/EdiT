@@ -22,6 +22,10 @@ pub(super) struct Room {
     pub trial: super::trial::Trial,
     pub marquee: timeline::Marquee,
     pub page: Page,
+    /// Espacio del shell (Montaje…Exportación). La página es la
+    /// superficie-motor; el espacio es el arreglo espacial y la
+    /// navegación. Cambiarlo no toca proyecto, selección ni journal.
+    pub workspace: shell::EspacioTrabajo,
     pub pane: u8,
     pub notice: Option<String>,
     pub error: Option<String>,
@@ -45,7 +49,11 @@ impl Workspace {
             let path = root.join(format!("Montaje-{t}.edit"));
             r.check()?;
             commands::create(&path, profile)?;
-            Ok(Done::Open(path.canonicalize()?, commands::view(&path)?, Ok(None)))
+            Ok(Done::Open(
+                path.canonicalize()?,
+                commands::view(&path)?,
+                Ok(None),
+            ))
         });
     }
     fn choose_project(&mut self, ctx: &egui::Context, mut path: PathBuf) {
@@ -98,15 +106,12 @@ impl Workspace {
                 self.receive_notes(&path);
                 return;
             }
-            if path
-                .extension()
-                .is_some_and(|x| {
-                    x.eq_ignore_ascii_case("srt")
-                        || x.eq_ignore_ascii_case("vtt")
-                        || x.eq_ignore_ascii_case("ttml")
-                        || x.eq_ignore_ascii_case("dfxp")
-                })
-            {
+            if path.extension().is_some_and(|x| {
+                x.eq_ignore_ascii_case("srt")
+                    || x.eq_ignore_ascii_case("vtt")
+                    || x.eq_ignore_ascii_case("ttml")
+                    || x.eq_ignore_ascii_case("dfxp")
+            }) {
                 self.load_srt(ctx, path);
             } else if path
                 .extension()
@@ -168,7 +173,9 @@ impl Workspace {
                 self.panel.page = 0;
                 self.panel.shift = 0;
                 self.room.pane = 2;
-                self.status = "Subtítulos guardados en el montaje · abre Subtítulos para revisar los textos".into();
+                self.status =
+                    "Subtítulos guardados en el montaje · abre Subtítulos para revisar los textos"
+                        .into();
                 self.journalar_mezcla_cues(ctx);
             }
             Err(e) => self.room.error = Some(e.to_string()),
@@ -185,23 +192,70 @@ impl Workspace {
             Err(e) => self.room.error = Some(e.to_string()),
         }
     }
+    /// Cambia de espacio del shell: mismo proyecto, selección,
+    /// cursor, formularios e historial. Solo cambian la página-motor
+    /// que se pinta, el panel izquierdo, la pestaña del inspector y
+    /// la distribución recordada de ese espacio. Si no hay selección,
+    /// se propone el clip bajo el cursor (comportamiento previo);
+    /// una selección existente jamás se sustituye al navegar.
+    pub(super) fn ir_a_espacio(&mut self, espacio: shell::EspacioTrabajo) {
+        use shell::EspacioTrabajo as E;
+        self.room.workspace = espacio;
+        let (pagina, pane, tab) = match espacio {
+            E::Montaje => (Page::Assembly, 0, Section::Edit),
+            E::Edicion => (Page::Edit, 0, Section::Edit),
+            E::Color => (Page::Color, 3, Section::Color),
+            E::Audio => (Page::Audio, 0, Section::Audio),
+            // Motion: títulos y animación sobre la página de gráficos.
+            E::Motion => (Page::Graphics, 0, Section::Graphics),
+            // VFX: biblioteca de efectos + inspector de movimiento/
+            // efectos sobre la edición; máscara a un clic en su pestaña.
+            E::Vfx => (Page::Graphics, 4, Section::Motion),
+            // 3D: escena y cámara sobre gráficos, con su viewport abierto.
+            E::TresD => (Page::Graphics, 0, Section::Motion),
+            E::Exportacion => (Page::Delivery, 0, Section::Edit),
+        };
+        if espacio == E::TresD {
+            self.escena3d.abierto = true;
+        }
+        match espacio {
+            E::Motion => self.ws_mv3d.fijar_dominio(studio::superficie_motion_vfx_3d::DominioWs::Motion),
+            E::Vfx => self.ws_mv3d.fijar_dominio(studio::superficie_motion_vfx_3d::DominioWs::Vfx),
+            E::TresD => self.ws_mv3d.fijar_dominio(studio::superficie_motion_vfx_3d::DominioWs::TresD),
+            _ => {}
+        }
+        self.entrar(pagina, pane, tab);
+    }
     pub(super) fn workspace(&mut self, p: Page) {
-        if p == Page::Color && self.room.page != Page::Color {
-            self.scopes.begin_grading();
-        }
-        self.room.suite.focus = suite::Focus::Desk;
-        if p == Page::Delivery {
-            self.room.suite.page(p).library = true;
-        }
-        self.room.page = p;
-        self.room.source.active = false;
-        self.room.pane = if p == Page::Color { 3 } else { 0 };
-        self.inspector_tab = match p {
+        // Las rutas internas por página sincronizan el espacio; entrar
+        // a Gráficos desde 3D no te devuelve a Motion.
+        self.room.workspace = match p {
+            Page::Graphics if self.room.workspace == shell::EspacioTrabajo::TresD => {
+                shell::EspacioTrabajo::TresD
+            }
+            _ => suite::espacio_de_pagina(p),
+        };
+        let pane = if p == Page::Color { 3 } else { 0 };
+        let tab = match p {
             Page::Graphics => Section::Graphics,
             Page::Color => Section::Color,
             Page::Audio => Section::Audio,
             _ => Section::Edit,
         };
+        self.entrar(p, pane, tab);
+    }
+    fn entrar(&mut self, p: Page, pane: u8, tab: Section) {
+        if p == Page::Color && self.room.page != Page::Color {
+            self.scopes.begin_grading();
+        }
+        self.room.suite.focus = suite::Focus::Desk;
+        if p == Page::Delivery {
+            self.room.suite.workspace(self.room.workspace).library = true;
+        }
+        self.room.page = p;
+        self.room.source.active = false;
+        self.room.pane = pane;
+        self.inspector_tab = tab;
         if matches!(p, Page::Graphics | Page::Color | Page::Edit) && self.selection.is_none() {
             if let Some(v) = &self.view {
                 let id = v
@@ -223,9 +277,29 @@ impl Workspace {
             }
         }
     }
-    pub(super) fn menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    /// Izquierda de la única barra: marca compacta y los ocho
+    /// espacios en texto. El resto de la fila lo ocupa el grupo de
+    /// la derecha (Importar, Luma/DOUNO, Más).
+    pub(super) fn menu(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         suite::brand(ui);
-        ui.separator();
+        ui.add_space(16.);
+        if let Some(espacio) = suite::nav(ui, self.room.workspace) {
+            if espacio != self.room.workspace {
+                self.ir_a_espacio(espacio);
+            }
+        }
+    }
+    /// Importar, pequeño y primario, a la derecha de la barra.
+    pub(super) fn importar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if suite::primario(ui, "Importar")
+            .on_hover_text("Ctrl+I · Video, audio o imágenes")
+            .clicked()
+        {
+            self.browse(ctx, Pick::Import);
+        }
+    }
+    /// Nuevo y Abrir viven en el menú Más, no en la barra.
+    pub(super) fn acciones_proyecto(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.menu_button("Nuevo", |ui| {
             for (name, key) in [
                 ("Horizontal · 1080p", "16:9"),
@@ -240,35 +314,13 @@ impl Workspace {
                 }
             }
         });
-        if ui
-            .button("Abrir")
+        if suite::item_menu(ui, "Abrir")
             .on_hover_text("Ctrl+O · Selecciona baseline.json o un proyecto .studio.json")
             .clicked()
         {
+            ui.close_menu();
             self.browse(ctx, Pick::Project);
         }
-        if components::action(ui, true, "Importar", true)
-            .on_hover_text("Ctrl+I · Video, audio o imágenes")
-            .clicked()
-        {
-            self.browse(ctx, Pick::Import);
-        }
-        ui.separator();
-        ui.add_space(
-            (ctx.screen_rect().width() * 0.5 - ui.next_widget_position().x - 224.).max(0.),
-        );
-        for (page, title) in [
-            (Page::Assembly, "Montaje"),
-            (Page::Edit, "Edición"),
-            (Page::Color, "Color"),
-            (Page::Audio, "Audio"),
-            (Page::Graphics, "Gráficos"),
-        ] {
-            if suite::tab(ui, page, title, self.room.page == page).clicked() {
-                self.workspace(page);
-            }
-        }
-        ui.separator();
     }
     pub(super) fn pending_files(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.panel.desk.queue.is_empty() {
@@ -444,45 +496,82 @@ impl Workspace {
         });
         self.request(ctx);
     }
+    /// Pie mínimo: estado a la izquierda; a la derecha, en gris
+    /// pequeño, proyecto y formato. La ruta completa no se pinta:
+    /// vive en el hover del nombre y un clic la copia.
     pub(super) fn bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if let Some(path) = &self.opened {
-                if ui.button("Copiar ruta").clicked() {
-                    ui.ctx().copy_text(path.to_string_lossy().into_owned());
+            ui.spacing_mut().item_spacing.x = 8.;
+            // Derecha primero para reservar su ancho; el estado se
+            // queda con el resto y se trunca sin empujar.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                if let Some(v) = &self.view {
+                    let p = &v.document.sequence.profile;
+                    ui.small(
+                        RichText::new(format!(
+                            "{} × {} · {:.2} fps · Rev. {}",
+                            p.width,
+                            p.height,
+                            p.fps.num as f64 / p.fps.den as f64,
+                            v.status.revision
+                        ))
+                        .color(crate::desktop_ui::tokens::MUTED),
+                    );
                 }
-                ui.small(path.file_stem().unwrap_or_default().to_string_lossy())
-                    .on_hover_text(path.display().to_string());
-            }
-            if let Some(v) = &self.view {
-                let p = &v.document.sequence.profile;
-                ui.small(format!(
-                    "{} × {}   ·   {:.2} fps   ·   Rev. {}",
-                    p.width,
-                    p.height,
-                    p.fps.num as f64 / p.fps.den as f64,
-                    v.status.revision
-                ));
-            }
-            ui.separator();
-            if let Some(e) = self.room.error.clone() {
-                if ui.small_button("×").clicked() {
-                    self.room.error = None;
+                if let Some(path) = &self.opened {
+                    let nombre = path.file_stem().unwrap_or_default().to_string_lossy();
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(nombre.as_ref())
+                                    .size(11.)
+                                    .color(crate::desktop_ui::tokens::MUTED),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text(format!("{}\nClic para copiar la ruta", path.display()))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                    }
                 }
-                ui.add(egui::Label::new(RichText::new(&e).color(Color32::LIGHT_RED)).truncate())
-                    .on_hover_text(e);
-            } else if let Some(text) = self.room.notice.clone() {
-                if ui.small_button("×").clicked() {
-                    self.room.notice = None;
-                }
-                ui.add(
-                    egui::Label::new(RichText::new(&text).color(crate::desktop_ui::accent()))
-                        .truncate(),
-                )
-                .on_hover_text(text);
-            } else {
-                ui.add(egui::Label::new(&self.status).truncate())
-                    .on_hover_text(&self.status);
-            }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    if let Some(e) = self.room.error.clone() {
+                        if ui.small_button("×").clicked() {
+                            self.room.error = None;
+                        }
+                        ui.add(
+                            egui::Label::new(RichText::new(&e).color(Color32::LIGHT_RED))
+                                .truncate(),
+                        )
+                        .on_hover_text(e);
+                    } else if let Some(text) = self.room.notice.clone() {
+                        if ui.small_button("×").clicked() {
+                            self.room.notice = None;
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&text)
+                                    .color(crate::desktop_ui::tokens::ACCENT_TEXT),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(text);
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&self.status)
+                                    .size(11.5)
+                                    .color(crate::desktop_ui::tokens::MUTED),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&self.status);
+                    }
+                });
+            });
         });
     }
 }

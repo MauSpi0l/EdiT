@@ -27,29 +27,24 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    fn preset(page: Page) -> Self {
+    /// Preset espacial del espacio (shell): cada espacio recuerda su
+    /// distribución; el documento y el journal no se enteran.
+    fn preset_workspace(espacio: shell::EspacioTrabajo) -> Self {
+        let d = espacio.disposicion();
         Self {
-            library: true,
-            inspector: page != Page::Assembly,
-            pair: page == Page::Assembly,
+            library: d.biblioteca,
+            inspector: d.inspector,
+            pair: d.doble_visor,
             thirds: false,
             safe: false,
-            left: match page {
-                Page::Assembly => 0.249,
-                Page::Color => 0.245,
-                _ => 0.23,
-            },
-            right: match page {
-                Page::Audio | Page::Color | Page::Graphics => 0.29,
-                _ => 0.26,
-            },
-            top: match page {
-                Page::Audio => 0.48,
-                Page::Color | Page::Graphics => 0.64,
-                _ => 0.58,
-            },
-            row: 0,
+            left: d.izquierda,
+            right: d.derecha,
+            top: d.superior,
+            row: d.fila_pistas,
         }
+    }
+    fn preset(page: Page) -> Self {
+        Self::preset_workspace(espacio_de_pagina(page))
     }
     fn valid(&self) -> bool {
         (0.02..=0.5).contains(&self.left)
@@ -62,10 +57,32 @@ impl Layout {
             1 => 34.,
             2 => 82.,
             _ => {
-                ((available - 36.) / n.max(1) as f32).clamp(34., if enlarged { 105. } else { 65. })
+                ((available - 36.) / n.max(1) as f32).clamp(34., if enlarged { 120. } else { 88. })
             }
         }
     }
+}
+
+/// Espacio por defecto de cada página-motor. Motion/VFX/3D comparten
+/// página con Gráficos/Edición, pero no distribución: por eso el
+/// espacio vive aparte de la página en el shell.
+pub(super) fn espacio_de_pagina(page: Page) -> shell::EspacioTrabajo {
+    use shell::EspacioTrabajo as E;
+    match page {
+        Page::Assembly => E::Montaje,
+        Page::Edit => E::Edicion,
+        Page::Color => E::Color,
+        Page::Audio => E::Audio,
+        Page::Graphics => E::Motion,
+        Page::Delivery => E::Exportacion,
+    }
+}
+
+fn layout_vfx() -> Layout {
+    Layout::preset_workspace(shell::EspacioTrabajo::Vfx)
+}
+fn layout_tres_d() -> Layout {
+    Layout::preset_workspace(shell::EspacioTrabajo::TresD)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -74,8 +91,15 @@ struct Desks {
     edit: Layout,
     color: Layout,
     audio: Layout,
+    /// Heredado: la distribución guardada de Gráficos pasa a Motion.
     graphics: Layout,
     delivery: Layout,
+    /// Nuevos espacios: un archivo anterior carga con su preset, sin
+    /// perder las distribuciones ya guardadas de los demás.
+    #[serde(default = "layout_vfx")]
+    vfx: Layout,
+    #[serde(default = "layout_tres_d")]
+    tres_d: Layout,
 }
 impl Default for Desks {
     fn default() -> Self {
@@ -86,6 +110,8 @@ impl Default for Desks {
             audio: Layout::preset(Page::Audio),
             graphics: Layout::preset(Page::Graphics),
             delivery: Layout::preset(Page::Delivery),
+            vfx: layout_vfx(),
+            tres_d: layout_tres_d(),
         }
     }
 }
@@ -94,7 +120,7 @@ impl Default for Desks {
 pub(super) struct Suite {
     desks: Desks,
     pub focus: Focus,
-    generation: [u32; 6],
+    generation: [u32; 8],
     pub dual_now: bool,
 }
 impl Suite {
@@ -110,16 +136,9 @@ impl Suite {
             desks,
             ..Self::default()
         };
-        for page in [
-            Page::Assembly,
-            Page::Edit,
-            Page::Color,
-            Page::Audio,
-            Page::Graphics,
-            Page::Delivery,
-        ] {
-            if !studio.page(page).valid() {
-                studio.reset(page);
+        for espacio in shell::EspacioTrabajo::TODOS {
+            if !studio.workspace(espacio).valid() {
+                studio.reset_workspace(espacio);
             }
         }
         studio
@@ -134,42 +153,61 @@ impl Suite {
         fs::rename(&tmp, path)?;
         Ok(())
     }
-    pub fn page(&mut self, p: Page) -> &mut Layout {
+    pub fn workspace(&mut self, espacio: shell::EspacioTrabajo) -> &mut Layout {
+        use shell::EspacioTrabajo as E;
         let d = &mut self.desks;
-        match p {
-            Page::Assembly => &mut d.assembly,
-            Page::Edit => &mut d.edit,
-            Page::Color => &mut d.color,
-            Page::Audio => &mut d.audio,
-            Page::Graphics => &mut d.graphics,
-            Page::Delivery => &mut d.delivery,
+        match espacio {
+            E::Montaje => &mut d.assembly,
+            E::Edicion => &mut d.edit,
+            E::Color => &mut d.color,
+            E::Audio => &mut d.audio,
+            E::Motion => &mut d.graphics,
+            E::Vfx => &mut d.vfx,
+            E::TresD => &mut d.tres_d,
+            E::Exportacion => &mut d.delivery,
         }
     }
-    fn reset(&mut self, p: Page) {
-        *self.page(p) = Layout::preset(p);
-        let n = &mut self.generation[p as usize];
+    pub fn page(&mut self, p: Page) -> &mut Layout {
+        self.workspace(espacio_de_pagina(p))
+    }
+    fn reset_workspace(&mut self, espacio: shell::EspacioTrabajo) {
+        *self.workspace(espacio) = Layout::preset_workspace(espacio);
+        let n = &mut self.generation[espacio.indice()];
         *n = n.wrapping_add(1);
         self.focus = Focus::Desk;
     }
+    fn reset(&mut self, p: Page) {
+        self.reset_workspace(espacio_de_pagina(p));
+    }
+    pub fn id_workspace(&self, espacio: shell::EspacioTrabajo) -> egui::Id {
+        egui::Id::new((
+            "studio-layout",
+            espacio.indice() as u8,
+            self.generation[espacio.indice()],
+        ))
+    }
     pub fn id(&self, p: Page) -> egui::Id {
-        egui::Id::new(("studio-layout", p as u8, self.generation[p as usize]))
+        self.id_workspace(espacio_de_pagina(p))
     }
     fn toggle(&mut self, f: Focus) {
         self.focus = if self.focus == f { Focus::Desk } else { f };
     }
-    fn toggle_pair(&mut self, p: Page) {
+    fn toggle_pair(&mut self, espacio: shell::EspacioTrabajo) {
         self.focus = Focus::Desk;
-        let desk = self.page(p);
+        let desk = self.workspace(espacio);
         desk.pair = !desk.pair;
     }
-    pub fn visible(&mut self, p: Page) -> Layout {
-        let mut l = *self.page(p);
+    pub fn visible_workspace(&mut self, espacio: shell::EspacioTrabajo) -> Layout {
+        let mut l = *self.workspace(espacio);
         if self.focus != Focus::Desk {
             l.library = false;
             l.inspector = false;
             l.pair = false;
         }
         l
+    }
+    pub fn visible(&mut self, p: Page) -> Layout {
+        self.visible_workspace(espacio_de_pagina(p))
     }
 }
 
@@ -183,7 +221,7 @@ impl Workspace {
         } else if self.view.is_some() && key(Key::F7) {
             suite.toggle(Focus::Tracks);
         } else if self.wide_layout && key(Key::F8) {
-            suite.toggle_pair(self.room.page);
+            suite.toggle_pair(self.room.workspace);
         } else if suite.focus != Focus::Desk && key(Key::Escape) {
             suite.focus = Focus::Desk;
         } else {
@@ -192,10 +230,10 @@ impl Workspace {
         self.room.source.active = false;
     }
     pub(super) fn studio_views(&mut self, ui: &mut egui::Ui, back: &mut bool) {
-        let page = self.room.page;
+        let espacio = self.room.workspace;
         let suite = &mut self.room.suite;
         let was = suite.focus;
-        ui.menu_button("Paneles",|ui|{
+        submenu(ui,"Paneles",|ui|{
             ui.set_min_width(206.);
             for (mode,name) in [(Focus::Desk,"Espacio completo     Esc"),(Focus::Picture,"Ampliar visor             F6"),(Focus::Tracks,"Ampliar pistas           F7")]{
                 if ui.add_enabled(mode!=Focus::Tracks||self.view.is_some(), egui::Button::new(name).selected(suite.focus==mode).frame(false)).clicked(){
@@ -203,8 +241,8 @@ impl Workspace {
                 }
             }
             ui.separator();
-            let l=suite.page(page);
-            let left=ui.checkbox(&mut l.library,if page==Page::Delivery{"Salida"}else{"Panel izquierdo"}).changed();
+            let l=suite.workspace(espacio);
+            let left=ui.checkbox(&mut l.library,if espacio==shell::EspacioTrabajo::Exportacion{"Salida"}else{"Panel izquierdo"}).changed();
             let right=ui.checkbox(&mut l.inspector,"Inspector").changed();
             if right && l.inspector { l.pair=false; }
             let dual=ui.add_enabled(self.wide_layout,egui::Checkbox::new(&mut l.pair,"Doble visor     F8")).on_hover_text("Origen y Programa juntos si hay espacio y una fuente seleccionada. I y O marcan el origen.").changed();
@@ -225,16 +263,15 @@ impl Workspace {
                 }
                 ui.close_menu();
             }
-            if ui.button("Restablecer este espacio").clicked(){suite.reset(page);ui.close_menu();}
+            if ui.button("Restablecer este espacio").clicked(){suite.reset_workspace(espacio);ui.close_menu();}
             ui.separator();
             if ui.button("Clásico").clicked(){*back=true;ui.close_menu();}
         });
         if was != suite.focus {
             self.room.source.active = false;
         }
-        if suite.focus != Focus::Desk && ui.button("Restaurar").on_hover_text("Esc").clicked() {
-            suite.focus = Focus::Desk;
-        }
+        // «Restaurar» se pinta visible en la barra (desktop_sequence),
+        // no escondido en este submenú.
     }
 
     pub(super) fn ensure_source(&mut self) {
@@ -268,7 +305,8 @@ impl Workspace {
     }
     pub(super) fn guides_menu(&mut self, ui: &mut egui::Ui) {
         let l = self.room.suite.page(self.room.page);
-        ui.menu_button("Guías", |ui| {
+        // Menú de texto sin caja, en la misma fila que Programa/Origen.
+        components::menu_texto(ui, "Guías", 28., |ui| {
             ui.checkbox(&mut l.thirds, "Regla de tercios");
             ui.checkbox(&mut l.safe, "Acción 90 % · títulos 80 %");
             ui.small("Solo en el visor");
@@ -284,11 +322,13 @@ impl Workspace {
             return;
         };
         ui.horizontal(|ui| {
-            ui.set_min_height(23.);
-            ui.label(RichText::new("Origen").strong().color(ink::ACCENT));
-            ui.separator();
-            ui.add(egui::Label::new(&a.name).truncate())
-                .on_hover_text(a.name.as_str());
+            ui.set_min_height(28.);
+            ui.spacing_mut().item_spacing.x = 14.;
+            let _ = components::pestana_texto(ui, true, "Origen", 28., 12.5, false);
+            ui.add(
+                egui::Label::new(RichText::new(&a.name).color(ink::MUTED)).truncate(),
+            )
+            .on_hover_text(a.name.as_str());
         });
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
@@ -380,122 +420,304 @@ pub(super) fn drop_target(ui: &egui::Ui, rect: Rect, empty: bool) -> Pos2 {
     }
 }
 
-pub(super) fn brand(ui: &mut egui::Ui) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(24., 24.), Sense::hover());
-    for (i, length) in [20., 13., 18.].into_iter().enumerate() {
-        let start = r.min + Vec2::new(1., 3. + 7. * i as f32);
-        let a = Vec2::new(length, 0.);
-        let b = Vec2::new(-2., 4.);
-        ui.painter().add(egui::Shape::convex_polygon(
-            vec![start, start + a, start + a + b, start + b],
-            ink::ACCENT,
-            Stroke::NONE,
-        ));
-    }
-    ui.label(RichText::new("EdiT").size(20.).strong().color(ink::TEXT));
-    if ui.ctx().screen_rect().width() >= 1200. {
-        ui.label(RichText::new("STUDIO").size(10.).color(ink::ACCENT))
-            .on_hover_text("EdiT Studio · BY MAUCHRYS");
-    }
-}
+// ── Barra superior única ────────────────────────────────────────────
+// Una sola fila de 48 px, como las referencias (DaVinci/AE): marca
+// compacta a la izquierda, los ocho espacios en texto con un único
+// subrayado Signal Blue en el activo (sin cajas, sin iconos, sin
+// subtítulos), y a la derecha Importar, Luma/DOUNO en texto y el
+// menú Más con el resto de utilidades. Exportación es un espacio
+// más, no un botón duplicado. Solo presentación: ningún journal.
 
-fn icon(p: &egui::Painter, c: Pos2, page: Page, ink: Color32) {
-    let s = Stroke::new(1.55, ink);
-    let line = |x, y, u, v| {
-        p.line_segment([c + Vec2::new(x, y), c + Vec2::new(u, v)], s);
-    };
-    match page {
-        Page::Assembly => {
-            p.rect_stroke(
-                Rect::from_center_size(c, Vec2::new(16., 13.)),
-                2.,
-                s,
-                egui::StrokeKind::Inside,
-            );
-            for y in [-3.2, 3.2] {
-                line(-7., y, 7., y);
-            }
-            for x in [-4., 0., 4.] {
-                line(x, -5.5, x, -3.);
-                line(x, 3., x, 5.5);
-            }
-        }
-        Page::Edit => {
-            for a in [-1., 1.] {
-                p.circle_stroke(c + Vec2::new(-5., 4.5 * a), 2.4, s);
-                line(-3., 3. * a, 6., -5.5 * a);
-            }
-        }
-        Page::Color => {
-            for (x, y) in [(0., -3.3), (-3.4, 2.9), (3.4, 2.9)] {
-                p.circle_stroke(c + Vec2::new(x, y), 4., s);
-            }
-        }
-        Page::Audio => {
-            for (i, y) in [2., 5., 8., 3.5, 6., 2.].into_iter().enumerate() {
-                let x = -7.5 + 3. * i as f32;
-                line(x, -y, x, y);
-            }
-        }
-        Page::Graphics => {
-            line(-6., -6., 6., -6.);
-            line(0., -6., 0., 6.);
-            line(-3., 6., 3., 6.);
-            for x in [-6., 6.] {
-                line(x, -6., x, -3.);
-            }
-        }
-        Page::Delivery => {}
-    }
-}
+/// Alto útil de la fila dentro de los márgenes (48 − 6 − 6).
+pub(super) const FILA_RUBROS: f32 = 36.;
+/// Alto de los botones de la fila (Importar, utilidades).
+pub(super) const FILA_ACCIONES: f32 = 28.;
+/// Hueco único entre bloques de la cabecera.
+pub(super) const HUECO: f32 = 8.;
+/// Alto total de la única barra superior.
+pub(super) const CABECERA_ALTO: f32 = 48.;
 
-pub(super) fn tab(ui: &mut egui::Ui, page: Page, title: &str, active: bool) -> egui::Response {
-    if ui.ctx().screen_rect().width() < 1100. {
-        return ui.selectable_label(active, title);
-    }
-    let f = FontId::proportional(13.);
-    let w = ui
-        .painter()
-        .layout_no_wrap(title.into(), f.clone(), ink::TEXT)
+fn ancho_texto(ui: &egui::Ui, texto: &str, fuente: FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(texto.to_owned(), fuente, ink::TEXT)
         .size()
         .x
-        + 40.;
-    let (r, response) = ui.allocate_exact_size(Vec2::new(w, 34.), Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            active,
-            title,
-        )
-    });
+}
+
+/// Marca compacta en una línea: «EdiT by MauChrys», sin icono ni
+/// segunda línea. El acento vive solo en el subrayado activo.
+pub(super) fn brand(ui: &mut egui::Ui) {
+    let fuente = crate::desktop_ui::fuente_titulo(ui.ctx(), 15.);
+    let ancho_edit = ancho_texto(ui, "EdiT", fuente.clone());
+    let ancho = ancho_edit + 6. + ancho_texto(ui, "by MauChrys", FontId::proportional(10.5));
+    let (r, respuesta) = ui.allocate_exact_size(Vec2::new(ancho, FILA_RUBROS), Sense::hover());
+    respuesta.on_hover_text("EdiT · by MauChrys");
     let p = ui.painter();
-    let color = if active {
-        ink::ACCENT
-    } else if response.hovered() {
-        ink::TEXT
-    } else {
-        Color32::from_rgb(183, 191, 205)
-    };
-    if active || response.hovered() {
-        p.rect_filled(r, 4., if active { ink::PANEL } else { ink::HOVER });
-    }
-    if active {
-        p.hline(
-            (r.left() + 5.)..=(r.right() - 5.),
-            r.bottom() - 1.,
-            Stroke::new(2., color),
-        );
-    }
-    icon(p, egui::pos2(r.left() + 16., r.center().y), page, color);
     p.text(
-        egui::pos2(r.left() + 30., r.center().y),
+        egui::pos2(r.left(), r.center().y),
         Align2::LEFT_CENTER,
-        title,
-        f,
-        color,
+        "EdiT",
+        fuente,
+        ink::TEXT,
     );
-    response
+    p.text(
+        egui::pos2(r.left() + ancho_edit + 6., r.center().y + 1.5),
+        Align2::LEFT_CENTER,
+        "by MauChrys",
+        FontId::proportional(10.5),
+        ink::MUTED,
+    );
+}
+
+/// Navegación de espacios: ocho nombres en texto, ancho según la
+/// palabra. El activo va en Paper con subrayado Signal Blue de 2 px
+/// bajo el texto; el resto en gris tranquilo. Sin superficies.
+pub(super) fn nav(
+    ui: &mut egui::Ui,
+    actual: shell::EspacioTrabajo,
+) -> Option<shell::EspacioTrabajo> {
+    let fuente = crate::desktop_ui::fuente_titulo(ui.ctx(), 13.);
+    let anchos: Vec<f32> = shell::EspacioTrabajo::TODOS
+        .iter()
+        .map(|e| ancho_texto(ui, e.nombre(), fuente.clone()) + 20.)
+        .collect();
+    let total: f32 = anchos.iter().sum::<f32>() + 2. * 7.;
+    let (_, tira) = ui.allocate_space(Vec2::new(total, FILA_RUBROS));
+    let mut x = tira.left();
+    let mut elegida = None;
+    for (i, espacio) in shell::EspacioTrabajo::TODOS.iter().enumerate() {
+        let rect = Rect::from_min_size(
+            egui::pos2(x, tira.top()),
+            Vec2::new(anchos[i], FILA_RUBROS),
+        );
+        x += anchos[i] + 2.;
+        let respuesta = ui.interact(rect, egui::Id::new(("edit-espacio-trabajo", i)), Sense::click());
+        respuesta.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                *espacio == actual,
+                espacio.nombre(),
+            )
+        });
+        if respuesta.clicked() {
+            elegida = Some(*espacio);
+        }
+        let activo = *espacio == actual;
+        let color = if !ui.is_enabled() {
+            ink::DISABLED
+        } else if activo || respuesta.hovered() {
+            ink::TEXT
+        } else {
+            ink::MUTED
+        };
+        let p = ui.painter();
+        p.text(
+            rect.center() - Vec2::new(0., 1.),
+            Align2::CENTER_CENTER,
+            espacio.nombre(),
+            fuente.clone(),
+            color,
+        );
+        if activo {
+            // Único acento de la barra: subrayado bajo la palabra.
+            let texto = anchos[i] - 20.;
+            let barra = Rect::from_min_size(
+                egui::pos2(rect.center().x - texto / 2., tira.bottom() - 4.),
+                Vec2::new(texto, 2.),
+            );
+            p.rect_filled(barra, 0., ink::ACCENT);
+        }
+        if respuesta.has_focus() {
+            p.rect_stroke(
+                rect.shrink(1.),
+                2.,
+                Stroke::new(1., ink::ACCENT_TEXT),
+                egui::StrokeKind::Inside,
+            );
+        }
+        respuesta.on_hover_text(format!(
+            "{} · {} · Alt+{}",
+            espacio.nombre(),
+            espacio.subtitulo(),
+            i + 1
+        ));
+    }
+    elegida
+}
+
+/// Luma/DOUNO en texto mínimo: «Luma · DOUNO», activo en Paper con
+/// el mismo subrayado de acento. Sin pista, pulgar ni puntos.
+/// Devuelve `Some(true)` si se eligió Luma, `Some(false)` si DOUNO.
+pub(super) fn espacios(ui: &mut egui::Ui, luma: bool) -> Option<bool> {
+    let fuente = FontId::proportional(12.);
+    let nombres = [
+        ("Luma", "Espacio rápido e intuitivo: lo esencial a la vista"),
+        (
+            "DOUNO",
+            "Espacio profesional: parámetros, abstenciones y detalle técnico",
+        ),
+    ];
+    let anchos: Vec<f32> = nombres
+        .iter()
+        .map(|(nombre, _)| ancho_texto(ui, nombre, fuente.clone()) + 12.)
+        .collect();
+    let total = anchos[0] + 10. + anchos[1];
+    let (_, tira) = ui.allocate_space(Vec2::new(total, FILA_ACCIONES));
+    let mut elegida = None;
+    let mut x = tira.left();
+    for (i, (nombre, ayuda)) in nombres.into_iter().enumerate() {
+        let rect = Rect::from_min_size(
+            egui::pos2(x, tira.top()),
+            Vec2::new(anchos[i], FILA_ACCIONES),
+        );
+        x += anchos[i] + 10.;
+        let respuesta = ui.interact(rect, egui::Id::new(("edit-espacio", i)), Sense::click());
+        respuesta.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                (i == 0) == luma,
+                nombre,
+            )
+        });
+        if respuesta.clicked() {
+            elegida = Some(i == 0);
+        }
+        let activo = (i == 0) == luma;
+        let p = ui.painter();
+        p.text(
+            rect.center() - Vec2::new(0., 1.),
+            Align2::CENTER_CENTER,
+            nombre,
+            fuente.clone(),
+            if activo || respuesta.hovered() {
+                ink::TEXT
+            } else {
+                ink::MUTED
+            },
+        );
+        if activo {
+            let texto = anchos[i] - 12.;
+            let barra = Rect::from_min_size(
+                egui::pos2(rect.center().x - texto / 2., tira.bottom() - 2.),
+                Vec2::new(texto, 2.),
+            );
+            p.rect_filled(barra, 0., ink::ACCENT);
+        }
+        if respuesta.has_focus() {
+            p.rect_stroke(
+                rect.shrink(1.),
+                2.,
+                Stroke::new(1., ink::ACCENT_TEXT),
+                egui::StrokeKind::Inside,
+            );
+        }
+        respuesta.on_hover_text(ayuda);
+        if i == 0 {
+            ui.painter().text(
+                egui::pos2(rect.right() + 5., tira.center().y - 1.),
+                Align2::CENTER_CENTER,
+                "·",
+                fuente.clone(),
+                ink::DISABLED,
+            );
+        }
+    }
+    elegida
+}
+
+/// Botón primario de la barra (Importar): el único con caja,
+/// Signal Blue con Paper encima, radio 2.
+pub(super) fn primario(ui: &mut egui::Ui, texto: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(texto).size(12.5).strong().color(ink::PAPER))
+            .fill(ink::ACCENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(2.)
+            .min_size(Vec2::new(78., FILA_ACCIONES)),
+    )
+}
+
+/// Botón fantasma pequeño: utilidades que no compiten con la acción.
+pub(super) fn fantasma(ui: &mut egui::Ui, texto: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(texto).size(12.).color(ink::MUTED))
+            .frame(false)
+            .min_size(Vec2::new(0., FILA_ACCIONES)),
+    )
+}
+
+pub(super) fn fantasma_habilitado(
+    ui: &mut egui::Ui,
+    habilitado: bool,
+    texto: &str,
+) -> egui::Response {
+    ui.add_enabled(
+        habilitado,
+        egui::Button::new(RichText::new(texto).size(12.).color(ink::MUTED))
+            .frame(false)
+            .min_size(Vec2::new(0., FILA_ACCIONES)),
+    )
+}
+
+/// Texto de menú fantasma de la barra (Más): mismo nivel que los
+/// botones fantasma para que la fila se lea como un solo grupo.
+pub(super) fn texto_fantasma(texto: &str) -> RichText {
+    RichText::new(texto).size(12.).color(ink::MUTED)
+}
+
+/// Menú con botón fantasma a la altura de la fila (Más).
+pub(super) fn menu_fantasma<R>(
+    ui: &mut egui::Ui,
+    texto: &str,
+    contenido: impl FnOnce(&mut egui::Ui) -> R,
+) {
+    egui::menu::menu_custom_button(
+        ui,
+        egui::Button::new(texto_fantasma(texto))
+            .frame(false)
+            .min_size(Vec2::new(0., FILA_ACCIONES)),
+        contenido,
+    );
+}
+
+/// Entrada del menú Más: texto llano sin caja, altura tranquila.
+pub(super) fn item_menu(ui: &mut egui::Ui, texto: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(texto).size(12.5).color(ink::TEXT))
+            .frame(false)
+            .min_size(Vec2::new(0., 24.)),
+    )
+}
+
+pub(super) fn item_menu_habilitado(
+    ui: &mut egui::Ui,
+    habilitado: bool,
+    texto: &str,
+) -> egui::Response {
+    ui.add_enabled(
+        habilitado,
+        egui::Button::new(RichText::new(texto).size(12.5).color(ink::TEXT))
+            .frame(false)
+            .min_size(Vec2::new(0., 24.)),
+    )
+}
+
+/// Submenú dentro de Más (Paneles, Atajos): mismo texto que las
+/// entradas, sin caja.
+pub(super) fn submenu<R>(
+    ui: &mut egui::Ui,
+    texto: &str,
+    contenido: impl FnOnce(&mut egui::Ui) -> R,
+) {
+    egui::menu::menu_custom_button(
+        ui,
+        egui::Button::new(RichText::new(texto).size(12.5).color(ink::TEXT))
+            .frame(false)
+            .min_size(Vec2::new(0., 24.)),
+        contenido,
+    );
 }
 
 #[cfg(test)]
@@ -524,6 +746,116 @@ mod tests {
             Suite::load(&cache).visible(Page::Color),
             Layout::preset(Page::Color)
         );
+        // Archivo anterior a Motion/VFX/3D: carga lo guardado y los
+        // espacios nuevos entran con su preset, sin perder lo demás.
+        let layout = r#"{"library":true,"inspector":true,"pair":false,"thirds":false,"safe":false,"left":0.23,"right":0.26,"top":0.58,"row":0}"#;
+        let viejo = format!(
+            r#"{{"assembly":{layout},"edit":{layout},"color":{layout},"audio":{layout},"graphics":{layout},"delivery":{layout}}}"#
+        );
+        fs::write(cache.with_file_name("studio-layout-v1.json"), viejo).unwrap();
+        let mut cargada = Suite::load(&cache);
+        assert_eq!(cargada.workspace(shell::EspacioTrabajo::Edicion).left, 0.23);
+        assert_eq!(
+            *cargada.workspace(shell::EspacioTrabajo::Vfx),
+            Layout::preset_workspace(shell::EspacioTrabajo::Vfx)
+        );
+        assert_eq!(
+            *cargada.workspace(shell::EspacioTrabajo::TresD),
+            Layout::preset_workspace(shell::EspacioTrabajo::TresD)
+        );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[test]
+    fn cabecera_ocho_espacios_en_orden() {
+        let titulos: Vec<_> = shell::EspacioTrabajo::TODOS
+            .iter()
+            .map(|e| e.nombre())
+            .collect();
+        assert_eq!(
+            titulos,
+            ["Montaje", "Edición", "Color", "Audio", "Motion", "VFX", "3D", "Exportación"]
+        );
+        for espacio in shell::EspacioTrabajo::TODOS {
+            assert!(!espacio.subtitulo().is_empty());
+        }
+        // Motion/VFX/3D recuerdan distribución propia, distinta de
+        // Gráficos heredado (Motion) y entre sí.
+        let mut suite = Suite::default();
+        suite.workspace(shell::EspacioTrabajo::Vfx).left = 0.31;
+        assert_eq!(suite.workspace(shell::EspacioTrabajo::Vfx).left, 0.31);
+        assert_ne!(
+            suite.workspace(shell::EspacioTrabajo::Motion).left,
+            0.31
+        );
+        assert_ne!(
+            Layout::preset_workspace(shell::EspacioTrabajo::TresD),
+            Layout::preset_workspace(shell::EspacioTrabajo::Motion)
+        );
+    }
+
+    #[test]
+    fn cabecera_una_sola_fila_de_48() {
+        // Una barra, no dos: 48 px con márgenes 6+6 y botones de 28.
+        assert_eq!(CABECERA_ALTO, 48.);
+        assert_eq!(FILA_RUBROS + 12., CABECERA_ALTO);
+        assert!(FILA_ACCIONES <= FILA_RUBROS);
+    }
+
+    #[test]
+    fn cabecera_clic_segmented_y_rubro() {
+        let ctx = egui::Context::default();
+        crate::desktop_ui::apply(&ctx);
+        let mut luma = true;
+        let mut espacio = shell::EspacioTrabajo::Edicion;
+        let mut draw = |events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 900.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if let Some(e) = espacios(ui, luma) {
+                            luma = e;
+                        }
+                        if let Some(e) = nav(ui, espacio) {
+                            espacio = e;
+                        }
+                    });
+                },
+            )
+        };
+        let salida = draw(vec![]);
+        let punto = |label: &str| {
+            salida
+                .shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("sin {label}"))
+        };
+        for (label, _) in [("DOUNO", ()), ("VFX", ())] {
+            let pos = punto(label);
+            for pressed in [true, false] {
+                draw(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+        }
+        assert!(!luma);
+        assert!(espacio == shell::EspacioTrabajo::Vfx);
     }
 }

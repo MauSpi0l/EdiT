@@ -129,7 +129,7 @@ pub fn effect_library(ui:&mut Ui, enabled:bool,pinned:bool)->Option<clip_fx::Kin
 pub fn decision(ui:&mut Ui,label:&str,ready:bool,can_reject:bool)->(bool,bool){
     let mut keep=false;let mut reject=false;
     ui.horizontal_wrapped(|ui|{
-        ui.label(RichText::new(label).strong().color(crate::desktop_ui::tokens::ACCENT));
+        ui.label(RichText::new(label).strong().color(crate::desktop_ui::tokens::ACCENT_TEXT));
         keep=crate::desktop_components::action(ui,ready,"Sí, conservar",true).clicked();
         reject=ui.add_enabled(can_reject,egui::Button::new("No, deshacer")).clicked();
         if !ready{ui.colored_label(Color32::GRAY,"Mostrando el resultado…");}

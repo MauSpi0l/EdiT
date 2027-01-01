@@ -4,7 +4,7 @@ use crate::desktop_ui::tokens as ink;
 use studio::timeline_effects::{Motion, Param};
 
 pub(super) fn primary(title: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(title).strong().size(13.).color(ink::CANVAS))
+    egui::Button::new(RichText::new(title).strong().size(13.).color(ink::PRIMARIO_TEXTO))
         .min_size(Vec2::new(94., 28.))
         .fill(ink::ACCENT)
         .stroke(Stroke::NONE)
@@ -168,12 +168,38 @@ pub(super) fn transform(
 }
 
 pub(super) fn track_label(p: &egui::Painter, r: Rect, locked: bool, name: &str, audio: bool) {
-    let col = if locked { ink::ACCENT } else { ink::MUTED };
+    let col = if locked { ink::ACCENT_TEXT } else { ink::MUTED };
+    // Icono de rol en pistas de imagen: marco de fotograma (video) o
+    // T de título (gráficos, nombre con G). El audio ya lleva M/S.
+    if !audio {
+        let c = r.left_center() + Vec2::new(10., 0.);
+        let trazo = Stroke::new(1.3, ink::MUTED);
+        if name.starts_with('G') {
+            p.line_segment([c + Vec2::new(-5., -5.), c + Vec2::new(5., -5.)], trazo);
+            p.line_segment([c + Vec2::new(0., -5.), c + Vec2::new(0., 5.)], trazo);
+        } else {
+            p.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(12., 9.)),
+                1.5,
+                trazo,
+                egui::StrokeKind::Inside,
+            );
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    c + Vec2::new(-2., -2.5),
+                    c + Vec2::new(-2., 2.5),
+                    c + Vec2::new(3., 0.),
+                ],
+                ink::MUTED,
+                Stroke::NONE,
+            ));
+        }
+    }
     p.text(
         if audio {
             r.left_center() + Vec2::new(11., 0.)
         } else {
-            r.center()
+            r.center() + Vec2::new(6., 0.)
         },
         egui::Align2::CENTER_CENTER,
         name,
@@ -407,7 +433,7 @@ pub(super) fn guide(ui: &mut egui::Ui) {
             "Usa Ctrl+E para elegir el destino del video o guardar un fotograma.",
         ),
     ] {
-        ui.label(RichText::new(step).color(ink::ACCENT));
+        ui.label(RichText::new(step).color(ink::ACCENT_TEXT));
         ui.label(body);
         ui.add_space(7.);
     }

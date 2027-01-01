@@ -88,6 +88,10 @@ pub mod luma_proxy;
 #[cfg(feature="native-audio")] pub mod native_av;
 #[cfg(feature="native-audio")] pub mod audio_meter;
 pub mod typography;
+/// Controles vivos de la interfaz (spring interrumpible, FLIP, gesto,
+/// Live Physics vs Deterministic Scrub). Puro: sin egui ni reloj, la GUI
+/// lo consume como `douno_studio::ui::motion`.
+pub mod ui;
 mod audio_native;
 pub use connector::VideoBackend;
 pub const FPS: u64 = 30;
@@ -270,6 +274,7 @@ pub mod edl_import;
 pub mod superficie_gen_audio;
 pub mod paleta;
 pub mod superficie_splats;
+pub mod superficie_motion_vfx_3d;
 pub mod plugin_wasm_journal;
 pub mod banco_hdr;
 pub mod controles_nativos;

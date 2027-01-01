@@ -46,9 +46,8 @@ pub fn panel(
     let mut bypass = None;
     let has_room = nodes.len() < 32;
     let mut mix = None;
-    ui.small("0 · Original. La intensidad inferior define el siguiente punto o mezcla.");
     for (i, node) in nodes.iter_mut().enumerate() {
-        ui.group(|ui| {
+        ui.vertical(|ui| {
             match node {
                 GradeNode::Visual { input, grade } => {
                     let name = if grade.saturation_ppm == 0 {
@@ -60,27 +59,31 @@ pub fn panel(
                     } else {
                         "Color"
                     };
-                    ui.label(format!("{} · {name} desde {}", i + 1, input));
+                    ui.label(if *input == i {
+                        format!("{} · {name}", i + 1)
+                    } else {
+                        format!("{} · {name} ← {input}", i + 1)
+                    });
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add_enabled(linear && i > 0, egui::Button::new("Subir"))
+                            .add_enabled(linear && i > 0, egui::Button::new("↑").small())
                             .clicked()
                         {
                             swap = Some(i)
                         }
                         if ui
-                            .add_enabled(linear && i + 1 < *output, egui::Button::new("Bajar"))
+                            .add_enabled(linear && i + 1 < *output, egui::Button::new("↓").small())
                             .clicked()
                         {
                             swap = Some(i + 1)
                         }
-                        if ui.add_enabled(has_room,egui::Button::new("Omitir"))
+                        if ui.add_enabled(has_room,egui::Button::new("Omitir").small())
                             .on_hover_text("Conserva la animación en una mezcla. Usa Restaurar efecto para volver al 100 %.")
                             .clicked(){bypass=Some(i);}
                         if ui
                             .add_enabled(
                                 grade.strength_keys.is_empty(),
-                                egui::Button::new("Usar intensidad"),
+                                egui::Button::new("Intensidad").small(),
                             )
                             .clicked()
                         {
@@ -91,7 +94,7 @@ pub fn panel(
                     if let Some(at) = frame {
                         ui.horizontal_wrapped(|ui| {
                             let keys = &mut grade.strength_keys;
-                            if ui.button("Fijar aquí").clicked() {
+                            if ui.small_button("◆ aquí").clicked() {
                                 put(
                                     keys,
                                     at,
@@ -104,16 +107,15 @@ pub fn panel(
                                 changed = true;
                             }
                             if keys.iter().any(|k| k.frame == at)
-                                && ui.button("Quitar punto").clicked()
+                                && ui.small_button("Quitar ◆").clicked()
                             {
                                 keys.retain(|k| k.frame != at);
                                 changed = true;
                             }
                         });
-                        ui.small(format!(
-                            "{} puntos de intensidad",
-                            grade.strength_keys.len()
-                        ));
+                        if !grade.strength_keys.is_empty() {
+                            ui.small(format!("◆ {}", grade.strength_keys.len()));
+                        }
                     }
                 }
                 GradeNode::Mix { a, b, weight_ppm } => {
@@ -122,22 +124,22 @@ pub fn panel(
                         i + 1,
                         *weight_ppm / 10000
                     ));
-                    if *weight_ppm==0 && ui.button("Restaurar efecto").clicked(){*weight_ppm=1000000;changed=true;}
-                    if ui.button("Usar intensidad").clicked() {
+                    if *weight_ppm==0 && ui.small_button("Restaurar").clicked(){*weight_ppm=1000000;changed=true;}
+                    if ui.small_button("Intensidad").clicked() {
                         *weight_ppm = percent * 10000;
                         changed = true;
                     }
                 }
                 GradeNode::Grade { input, .. } => {
-                    ui.label(format!("{} · Corrección desde {input}", i + 1));
+                    ui.label(format!("{} · Corrección", i + 1));
                 }
             }
-            if i + 1 != *output && ui.button("Mezclar con salida").clicked() {
+            if i + 1 != *output && ui.small_button("Mezclar con salida").clicked() {
                 mix = Some(i + 1);
             }
         });
     }
-    if ui.button("Mezclar con original").clicked() {
+    if ui.small_button("Mezclar con original").clicked() {
         mix = Some(0)
     }
     if let Some(index) = bypass {
@@ -160,17 +162,13 @@ pub fn panel(
             ui.label("Máximo de 32 nodos");
         }
     }
-    ui.small(format!("Salida {} · antes de la LUT", output));
     changed.then_some(Action::Edit { ops: vec![edit] })
 }
 pub fn opacity(ui: &mut egui::Ui, m: &mut Motion, at: u64) {
-    ui.small(format!(
-        "Opacidad · cuadro local {at} · {} puntos",
-        m.opacity_keys.len()
-    ));
+    ui.small(format!("Opacidad · ◆ {}", m.opacity_keys.len()));
     ui.horizontal_wrapped(|ui| {
-        for (label, smooth) in [("Fijar lineal", false), ("Fijar suave", true)] {
-            if ui.button(label).clicked() {
+        for (label, smooth) in [("◆ lineal", false), ("◆ suave", true)] {
+            if ui.small_button(label).clicked() {
                 put(
                     &mut m.opacity_keys,
                     at,
@@ -184,7 +182,7 @@ pub fn opacity(ui: &mut egui::Ui, m: &mut Motion, at: u64) {
                 );
             }
         }
-        if ui.button("Quitar punto").clicked() {
+        if m.opacity_keys.iter().any(|k| k.frame == at) && ui.small_button("Quitar ◆").clicked() {
             m.opacity_keys.retain(|k| k.frame != at);
         }
     });

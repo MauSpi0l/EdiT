@@ -30,6 +30,21 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    /// Abre Controles en Relieve y 3D (splats desde foto, relieve
+    /// web): lo usa el espacio 3D para crear la reconstrucción sin
+    /// duplicar su formulario.
+    pub(super) fn abrir_relieve(&mut self) {
+        self.abierto = true;
+        self.grupo = 2;
+    }
+
+    /// Abre Controles en Efectos (perspectiva nodal y plugin WASM
+    /// aislado): lo usa el espacio VFX para probar el plugin.
+    pub(super) fn abrir_efectos(&mut self) {
+        self.abierto = true;
+        self.grupo = 3;
+    }
+
     fn id(&mut self, prefijo: &str) -> String {
         self.contador += 1;
         format!("{prefijo}:{}", self.contador)

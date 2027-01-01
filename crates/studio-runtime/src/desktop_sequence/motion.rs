@@ -1,7 +1,7 @@
 use super::*;
 use douno_linear_render::layer_fx::progress;
 use studio::timeline_effects::{Blend, Interpolation as E, Lens, Matte, Motion, Param, Point};
-fn graph(ui: &mut egui::Ui, e: E) {
+pub(super) fn graph(ui: &mut egui::Ui, e: E) {
     for speed in [false, true] {
         ui.small(if speed {
             "Velocidad relativa"
@@ -38,7 +38,7 @@ fn graph(ui: &mut egui::Ui, e: E) {
         ));
     }
 }
-fn easing(ui: &mut egui::Ui, e: &mut E) {
+pub(super) fn easing(ui: &mut egui::Ui, e: &mut E) {
     ui.horizontal_wrapped(|ui| {
         for (name, preset) in [
             ("Lineal", E::Linear),

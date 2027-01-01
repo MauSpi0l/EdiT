@@ -180,7 +180,7 @@ impl Scopes {
             let h=if self.mode==3{width.min(180.)}else{100.};
             let size=if self.mode==3{egui::vec2(h,h)}else{egui::vec2(width,h)};
             let (rect,_)=ui.allocate_exact_size(size,egui::Sense::hover());
-            ui.painter().rect_filled(rect,4.,Color32::from_rgb(9,11,15));
+            ui.painter().rect_filled(rect,4.,Color32::from_rgb(4,6,14));
             ui.painter().image(tex.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
             if self.mode==5{ui.small("Morado sombras · azul · verde medios · rosa piel · amarillo · rojo recorte");}else if self.mode!=3{ui.small(if self.mode==0{"R / G / B · bins 0–255"}else{"Nivel normalizado 0–100 · posición horizontal"});}
         }else{ui.small("Sin captura de scopes. Analiza un cuadro preparado.");}
@@ -341,7 +341,7 @@ impl HdrDisplay{
    ui.small(format!("Muestras >100 / >400 / >1000 nits: {} / {} / {} ({:.2} % / {:.2} % / {:.2} % de {})",r.above_100,r.above_400,r.above_1000,r.above_100 as f64*100./r.samples.max(1) as f64,r.above_400 as f64*100./r.samples.max(1) as f64,r.above_1000 as f64*100./r.samples.max(1) as f64,r.samples));
    ui.horizontal_wrapped(|ui|{for(i,name)in ["Waveform Y","Histograma Y","Parade PQ","Vector Cb/Cr"].iter().enumerate(){ui.selectable_value(&mut self.mode,i,*name);}});
    let width=ui.available_width().clamp(48.,460.);let height=if self.mode==3{width.min(180.)}else{135.};let width=if self.mode==3{height}else{width};
-   let(rect,_)=ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::hover());let p=ui.painter();p.rect_filled(rect,3.,Color32::from_rgb(9,11,15));
+   let(rect,_)=ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::hover());let p=ui.painter();p.rect_filled(rect,3.,Color32::from_rgb(4,6,14));
    p.image(t[self.mode].id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
    ui.small(match self.mode{0=>"Y absoluta · eje vertical log(1+nits), 0–10,000 nits",1=>"Y absoluta · eje horizontal log(1+nits), 0–10,000 nits",2=>"R′G′B′ PQ · código normalizado, no eje lineal de nits",_=>"Cb/Cr derivado de R′G′B′ PQ BT.2020 NCL · no diagrama CIE de gamut"});
    if let Some(t)=r.timing{ui.collapsing("Coste medido de scopes",|ui|{for (label,value) in ["Compilación/configuración µs","Emisión CPU µs","Map/copia µs","Dispatch GPU ns","IPC solicitud actual µs"].into_iter().zip(t){ui.small(match value{Some(v)=>format!("{label}: {v}"),None=>format!("{label}: no disponible")});}});}

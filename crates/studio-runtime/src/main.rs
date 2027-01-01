@@ -11,6 +11,7 @@ use std::{env,fs::File,io::BufReader,path::{Path,PathBuf}};
 #[cfg(feature="desktop")] #[path="ui/quality.rs"] mod desktop_quality;
 #[cfg(feature="desktop")] #[path="ui/instruments.rs"] mod desktop_instruments;
 #[cfg(feature="desktop")] #[path="ui/contextual.rs"] mod desktop_contextual;
+#[cfg(feature="desktop")] #[path="ui/system.rs"] mod desktop_system;
 mod tracking_cli;
 fn main(){
  #[cfg(all(windows,feature="desktop"))]

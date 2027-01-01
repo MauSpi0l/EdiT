@@ -16,7 +16,7 @@ impl Samples {
         self.values.push_back(elapsed.as_micros().min(u128::from(u64::MAX)) as u64);
     }
 
-    fn summary(&self) -> Option<(usize,u64,u64)> {
+    pub(crate) fn summary(&self) -> Option<(usize,u64,u64)> {
         let mut sorted = [0u64; CAPACITY];
         let n = self.values.len();
         if n == 0 { return None; }

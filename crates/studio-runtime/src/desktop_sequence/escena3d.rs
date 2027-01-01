@@ -23,7 +23,7 @@ struct Arrastre {
 }
 
 pub(super) struct Panel {
-    abierto: bool,
+    pub(super) abierto: bool,
     modo: ModoGizmo,
     objeto: Option<String>,
     textura: Option<egui::TextureHandle>,
@@ -49,6 +49,12 @@ impl Default for Panel {
 }
 
 impl Panel {
+    /// El espacio 3D abre el visor al entrar: la pestaña ya es el
+    /// gesto; el checkbox sigue permitiendo cerrarlo.
+    pub(super) fn abrir(&mut self) {
+        self.abierto = true;
+    }
+
     pub(super) fn limpiar(&mut self) {
         self.arrastre = None;
         self.clave = None;
@@ -73,17 +79,16 @@ impl Workspace {
         action: &mut Option<Action>,
         seek: &mut bool,
     ) {
-        ui.horizontal_wrapped(|ui| {
+        // Sin cromo sobre el visor: el espacio 3D ya lo abre y la
+        // jerarquía de abajo elige objetos.
+        if !self.escena3d.abierto {
             ui.checkbox(&mut self.escena3d.abierto, "Escena 3D");
-            if self.escena3d.abierto {
-                ui.small("Elige un objeto y arrastra sus asas; la clave queda en este cuadro.");
-            }
-        });
+        }
         if !self.escena3d.abierto {
             return;
         }
         let Some(v) = &self.view else {
-            ui.small("Abre un montaje para trabajar la escena 3D.");
+            ui.small("Abre un montaje.");
             return;
         };
         let (sha, revision, frames) = (
@@ -114,7 +119,7 @@ impl Workspace {
                 if ui
                     .add_enabled(
                         !busy && frame < frames,
-                        egui::Button::new("Crear escena 3D aquí"),
+                        egui::Button::new("Crear escena aquí"),
                     )
                     .clicked()
                 {
@@ -124,8 +129,7 @@ impl Workspace {
                         Ok(op) => {
                             *action = Some(Action::Edit { ops: vec![op] });
                             self.escena3d.objeto = Some("esfera".into());
-                            self.escena3d.aviso =
-                                "Escena creada: esfera y suelo, listos para arrastrar.".into();
+                            self.escena3d.aviso = "Escena creada.".into();
                         }
                         Err(e) => self.escena3d.aviso = e.to_string(),
                     }
@@ -138,7 +142,7 @@ impl Workspace {
                         serde_json::from_value::<panel3d::PiezaEscena3d>(r.payload.clone())
                     {
                         if ui
-                            .button(format!("Ir a la escena (cuadro {})", p.start))
+                            .small_button(format!("Ir al cuadro {}", p.start))
                             .clicked()
                         {
                             self.frame = p.start.min(frames.saturating_sub(1));
@@ -153,7 +157,8 @@ impl Workspace {
             return;
         };
 
-        // Barra de autoría: modo y objetos, en lenguaje de editor.
+        // Barra mínima: solo el modo de gizmo. Los objetos se
+        // eligen en el visor o en la jerarquía de abajo.
         ui.horizontal_wrapped(|ui| {
             for (modo, nombre) in [
                 (ModoGizmo::Mover, "Mover"),
@@ -162,19 +167,6 @@ impl Workspace {
             ] {
                 ui.selectable_value(&mut self.escena3d.modo, modo, nombre);
             }
-            ui.separator();
-            for objeto in &pieza.escena.objetos {
-                let nombre = if objeto.nombre.is_empty() {
-                    objeto.id.as_str()
-                } else {
-                    objeto.nombre.as_str()
-                };
-                let elegido = self.escena3d.objeto.as_deref() == Some(objeto.id.as_str());
-                if ui.selectable_label(elegido, nombre).clicked() {
-                    self.escena3d.objeto = Some(objeto.id.clone());
-                }
-            }
-            ui.small("Mayús al arrastrar: ajuste · Esc: cancelar el arrastre");
         });
         if self
             .escena3d
@@ -226,7 +218,7 @@ impl Workspace {
         };
 
         let w = ui.available_width().max(80.);
-        let h = (w * ALTO as f32 / ANCHO as f32).min(320.);
+        let h = (w * ALTO as f32 / ANCHO as f32).min(420.);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
         let escala = (rect.width() / ANCHO as f32).min(rect.height() / ALTO as f32);
         let dst = Rect::from_center_size(
@@ -282,7 +274,7 @@ impl Workspace {
         }
         if !pintado.ejes_ocultos.is_empty() && pintado.seleccionado.is_some() {
             ui.small(format!(
-                "El eje {} apunta a la cámara en este encuadre: usa otro eje o el asa central.",
+                "Eje {} hacia la cámara: usa otro eje.",
                 pintado.ejes_ocultos.join(", ")
             ));
         }
@@ -317,7 +309,7 @@ impl Workspace {
         if self.escena3d.arrastre.is_some() {
             if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.escena3d.arrastre = None;
-                self.escena3d.aviso = "Arrastre cancelado; no se escribió ninguna clave.".into();
+                self.escena3d.aviso = "Arrastre cancelado.".into();
             } else if let Some(puntero) = respuesta.interact_pointer_pos() {
                 let hasta = a_px(puntero);
                 let (asa, desde, registro_a, pieza_a) = {
@@ -379,7 +371,7 @@ impl Workspace {
                     Ok(None) => {
                         self.escena3d.objeto = None;
                         self.escena3d.aviso =
-                            "Ahí no hay ningún objeto; elige uno en la escena o en la lista."
+                            "Sin objeto ahí."
                                 .into();
                     }
                     Err(e) => self.escena3d.aviso = e.to_string(),
