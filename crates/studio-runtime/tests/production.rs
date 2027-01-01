@@ -332,7 +332,7 @@ fn native_loudness_reference_parity(){
  assert_eq!(commands::status(&j).unwrap().revision,1);
  // Contrato unificado + percepcion medida + departamentos ejecutables.
  {let mut p=McpProcess::start(Some(&j),true);
-  let tools=p.rpc("tools/list",json!({}));assert_eq!(tools["result"]["tools"].as_array().unwrap().len(),10);
+  let tools=p.rpc("tools/list",json!({}));assert_eq!(tools["result"]["tools"].as_array().unwrap().len(),11); // +project_ecap (barrera unificacion)
   let (ok,cat)=p.tool("project_catalog",json!({}));assert!(ok,"{cat}");
   assert_eq!(cat["digest"],json!(douno_core::mcp_contract::digest()));
   assert!(cat["ops"].as_array().unwrap().iter().any(|o|o[0]==json!("au.mix")&&o[5]==json!("set_mix")));
