@@ -137,7 +137,7 @@ fn tools()->Value{json!({"tools":[
  }
  fn check_edit(r:&crate::commands::Request)->Result<()>{
  use crate::commands::{Action,Edit};
- match &r.change{Action::Edit{ops} if !ops.is_empty()&&ops.len()<=64&&!ops.iter().any(|o|matches!(o,Edit::SetLocked{..}|Edit::RegisterMedia{..}))=>Ok(()),_=>Err("Only 1–64 native edit operations; media registration, lock changes, undo and redo remain local operator actions".into())}
+ match &r.change{Action::Undo|Action::Redo=>Ok(()),Action::Edit{ops} if !ops.is_empty()&&ops.len()<=64&&!ops.iter().any(|o|matches!(o,Edit::RegisterMedia{..}))=>Ok(()),_=>Err("Only 1-64 native edit operations, undo or redo; media registration remains a local operator action".into())}
  }
  fn project_tools(scope:Option<&ProjectScope>)->Value{
  let mut out=tools();if let Some(s)=scope{let a=out["tools"].as_array_mut().unwrap();
@@ -218,5 +218,5 @@ fn serve_inner(mut scope:Option<ProjectScope>)->Result<()>{
 
 #[cfg(test)]mod scope_tests{use super::*;
 #[test]fn no_implicit_write_tools(){let s=ProjectScope{journal:"unused".into(),allow_edits:false,pending:None};assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),7);assert_eq!(project_tools(None)["tools"].as_array().unwrap().len(),4);let mut s=s;assert!(s.commit(json!({"preview_token":"x"})).is_err());s.allow_edits=true;assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),8);assert!(s.commit(json!({"preview_token":"x"})).is_err());}
-#[test]fn lock_changes_rejected(){let r:crate::commands::Request=serde_json::from_value(json!({"expected_revision":0,"request_id":"r","change":{"action":"edit","ops":[{"op":"set_locked","id":"x","locked":false}]}})).unwrap();assert!(check_edit(&r).is_err());}
+#[test]fn lock_changes_allowed_unified_contract(){let r:crate::commands::Request=serde_json::from_value(json!({"expected_revision":0,"request_id":"r","change":{"action":"edit","ops":[{"op":"set_locked","id":"x","locked":false}]}})).unwrap();assert!(check_edit(&r).is_ok());}
 }

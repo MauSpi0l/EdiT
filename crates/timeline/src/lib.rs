@@ -8,6 +8,7 @@ pub fn validate(p: &Project) -> Result<()> {p.profile.validate_compatible()?;val
 pub fn validate_native(p:&Project)->Result<()>{p.profile.validate()?;validate_with_clock(p,7200)}
 fn validate_with_clock(p:&Project,max_seconds:u64)->Result<()> {
     if p.schema != SCHEMA { return Err("unsupported schema".into()); }
+    for (k,v) in &p.params { let mut it=k.splitn(3,'|'); let (d,tg,n)=(it.next().unwrap_or(""),it.next().unwrap_or(""),it.next().unwrap_or("")); validate_param_key(d,tg,n)?; v.validate(d,n)?; }
     let mut ids = BTreeSet::new();
     let mut tracks = BTreeSet::new();
     for t in &p.tracks {
@@ -38,10 +39,11 @@ fn sample_delta(profile: &OutputProfile, delta: i64) -> Result<i64> {
 }
 fn adjacent(a: &Clip, b: &Clip) -> bool { a.start_frame.checked_add(a.frames) == Some(b.start_frame) }
 fn mutate(p: &mut Project, cmd: &Command) -> Result<()> {
+    if let Command::SetParam{domain,target,name,value}=cmd { validate_param_key(domain,target,name)?; if let Some(v)=value{v.validate(domain,name)?; p.params.insert(param_key(domain,target,name),v.clone());} else {p.params.remove(&param_key(domain,target,name));} return Ok(()); }
     if let Command::AddTrack { id, kind } = cmd { p.tracks.push(Track { id: *id, kind: kind.clone(), clips: vec![] }); return Ok(()); }
     let tid = match cmd {
         Command::Insert{track,..}|Command::Remove{track,..}|Command::Move{track,..}|Command::Trim{track,..}|Command::Split{track,..}|Command::Lock{track,..}|Command::RippleTrim{track,..}|Command::Roll{track,..}|Command::Slip{track,..}|Command::Slide{track,..} => *track,
-        Command::AddTrack{..} => unreachable!(),
+        Command::AddTrack{..}|Command::SetParam{..} => unreachable!(),
     };
     let profile = p.profile.clone();
     let t = p.tracks.iter_mut().find(|t| t.id == tid).ok_or("unknown track")?;
@@ -85,7 +87,7 @@ fn mutate(p: &mut Project, cmd: &Command) -> Result<()> {
             t.clips[r].frames=shift(t.clips[r].frames,inv)?;
             t.clips[r].source_start=shift(t.clips[r].source_start,sample_delta(&profile,*delta_frames)?)?;
         },
-        Command::AddTrack{..} => unreachable!(),
+        Command::AddTrack{..}|Command::SetParam{..} => unreachable!(),
     }
     Ok(())
 }
@@ -137,8 +139,9 @@ mod tests {
     #[test]fn native_late_60fps(){let mut p=project();p.profile.fps=Rational::FPS_60;p.tracks[0].clips=vec![clip(1,60*3601,60)];assert!(validate_native(&p).is_ok());assert!(validate(&p).is_err());p.tracks[0].clips[0].start_frame=60*7200;assert!(validate_native(&p).is_err());}
     fn project()->Project{
         let map=ClipMap{schema:SCHEMA,hash:"asset".into(),analyzer:"fixture".into(),duration:SR*20,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:true};
-        Project{schema:SCHEMA,seed:42,tone:"test".into(),profile:OutputProfile{width:320,height:180,fps:Rational{num:30,den:1}},music:"music.wav".into(),music_map:MusicMap{schema:SCHEMA,hash:"music".into(),analyzer:"test".into(),sample_rate:SR,duration:SR*3,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:vec![Asset{id:"asset".into(),path:"clip.y4m".into(),map}],tracks:vec![Track{id:1,kind:TrackKind::Video,clips:vec![clip(1,0,30),clip(2,30,30),clip(3,60,30)]}],commands:vec![],notes:vec![]}
+        Project{schema:SCHEMA,seed:42,tone:"test".into(),profile:OutputProfile{width:320,height:180,fps:Rational{num:30,den:1}},music:"music.wav".into(),music_map:MusicMap{schema:SCHEMA,hash:"music".into(),analyzer:"test".into(),sample_rate:SR,duration:SR*3,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:vec![Asset{id:"asset".into(),path:"clip.y4m".into(),map}],tracks:vec![Track{id:1,kind:TrackKind::Video,clips:vec![clip(1,0,30),clip(2,30,30),clip(3,60,30)]}],commands:vec![],notes:vec![],params:Default::default()}
     }
+    #[test]fn set_param_undo_exacto_y_atomico(){let mut p=project();let h=History::new(p.clone());let mut h=h;h.edit(Command::SetParam{domain:"color".into(),target:"clip:1".into(),name:"exposicion".into(),value:Some(ParamValue::Num{v:0.5})}).unwrap();assert_eq!(h.project.params["color|clip:1|exposicion"],ParamValue::Num{v:0.5});h.edit(Command::SetParam{domain:"color".into(),target:"clip:1".into(),name:"exposicion".into(),value:None}).unwrap();assert!(h.project.params.is_empty());assert!(h.undo());assert_eq!(h.project.params["color|clip:1|exposicion"],ParamValue::Num{v:0.5});assert!(h.undo());assert!(h.project.params.is_empty());assert!(h.redo());let antes=h.project.clone();assert!(apply_batch(&mut h.project,&[Command::SetParam{domain:"audio".into(),target:"bus:voz".into(),name:"gain_db".into(),value:Some(ParamValue::Num{v:3.})},Command::SetParam{domain:"audio".into(),target:"bus:voz".into(),name:"pan".into(),value:Some(ParamValue::Num{v:9.})}]).is_err());assert_eq!(h.project,antes);}
     #[test]fn ripple(){let mut p=project();apply(&mut p,Command::RippleTrim{track:1,id:1,delta_frames:-5}).unwrap();assert_eq!(p.tracks[0].clips[1].start_frame,25);assert_eq!(p.tracks[0].clips[2].start_frame,55);}
     #[test]fn roll(){let mut p=project();apply(&mut p,Command::Roll{track:1,left:1,right:2,delta_frames:5}).unwrap();let c=&p.tracks[0].clips;assert_eq!((c[0].frames,c[1].start_frame,c[1].frames,c[1].source_start),(35,35,25,SR+8000));}
     #[test]fn slip(){let mut p=project();apply(&mut p,Command::Slip{track:1,id:2,delta_frames:-5}).unwrap();let c=&p.tracks[0].clips[1];assert_eq!((c.start_frame,c.frames,c.source_start),(30,30,SR-8000));}

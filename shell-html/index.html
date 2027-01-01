@@ -798,7 +798,7 @@ aside.r{overflow-x:hidden}.sec{min-width:0}.prop{min-width:0}
   <span id="footEngine" class="eng-local">● modo local</span>
   <button id="footJournal" title="Ver historial">journal · rev 0</button>
   <span id="footLog" class="hideS">listo</span>
-  <span id="footLayout" class="hideS"></span><button class="diagBtn" id="footDiag" title="Diagnóstico e IA/MCP (Ctrl+J)">Diagnóstico · IA</button><span style="margin-left:auto" class="hideS">Shell HTML v4 · no sustituye la subida</span>
+  <span id="footLayout" class="hideS"></span><button class="diagBtn" id="footDiag" title="Diagnóstico e IA/MCP (Ctrl+J)">Diagnóstico · IA</button><span style="margin-left:auto" class="hideS">Shell HTML v5 · ECAP · contrato unificado HTML=MCP=Rust</span>
 </footer>
 <div id="toasts" aria-live="polite"></div>
 <script>
@@ -2174,13 +2174,23 @@ function openPalette(){
    intenciones compuestas validadas y MCP. Pocos tokens porque IA y editor
    comparten códigos, no descripciones largas por acción. */
 const AI_CATALOG_LOCAL=[
- ["ed.split","cortar clip en frame","aplica"],["ed.mv","mover clip","aplica"],
- ["ed.trim","recortar clip","aplica"],["ed.lock","bloquear","aplica"],
- ["ed.trk+","añadir pista","aplica"],["ed.rm","eliminar · confirm","aplica"],
- ["jr.undo","deshacer","aplica"],["jr.redo","rehacer","aplica"],
- ["co.adj","parámetro de color","abstiene"],["au.adj","parámetro de audio","abstiene"],
- ["mo.adj","parámetro Motion","abstiene"],["vx.adj","parámetro VFX","abstiene"],
- ["d3.adj","parámetro 3D","abstiene"],["ex.out","exportación","abstiene"]];
+ ["ed.trk+","añadir pista","aplica"],["ed.ins","insertar clip","aplica"],
+ ["ed.rm","eliminar · confirm","aplica"],["ed.mv","mover clip","aplica"],
+ ["ed.trim","recortar clip","aplica"],["ed.split","cortar clip en frame","aplica"],
+ ["ed.lock","bloquear","aplica"],["ed.ripple","ripple trim","aplica"],
+ ["ed.roll","roll","aplica"],["ed.slip","slip","aplica"],["ed.slide","slide","aplica"],
+ ["jr.undo","deshacer","aplica"],["jr.redo","rehacer","aplica"],["jr.snap","snapshot","aplica"],
+ ["co.adj","parámetro de color","aplica · journal"],["au.adj","parámetro de audio","aplica · journal"],
+ ["mo.adj","parámetro Motion","aplica · journal"],["vx.adj","parámetro VFX","aplica · journal"],
+ ["d3.adj","parámetro 3D","aplica · journal"],["ex.out","exportación","aplica · journal"],
+ ["research.note","registrar hallazgo","ecap"],["research.query","investigar","abst · sin red"],
+ ["ref.set","perfil referencia","ecap"],["ref.get","leer referencia","ecap"],
+ ["intent.set","meta viva","ecap"],["intent.get","leer meta","ecap"],
+ ["perception.get","percepción 0–6","ecap"],["sem.set","semántica","ecap"],["sem.get","leer semántica","ecap"],
+ ["plan.set","plan","ecap"],["plan.get","leer plan","ecap"],["cap.require","límites","ecap"],
+ ["mem.set","memoria","ecap"],["mem.get","leer memorias","ecap"],["exec.log","registro IA","ecap"],
+ ["eval.q","Q(x)","ecap"],["rev.delta","dirección incremental","ecap"],
+ ["budget.set","límite tokens","ecap"],["budget.get","presupuesto","ecap"]];
 function aiPlanExample(){
   /* ids del proyecto demo del puente (pista 1, clip 101, frame 450) */
   return {base_rev:BRIDGE.rev??0,goal:"cortar y bloquear",
@@ -2206,7 +2216,7 @@ function openDiagnostics(focusAI){
    </div>
    <h2>Cómo se entiende la IA con EdiT · pocos tokens</h2>
    <p>1) Lee el <b>catálogo semántico</b> una vez: códigos cortos, args tipados,
-   precondiciones, efecto y si aplica o abstiene. 2) Pide <b>estado delta</b>
+   precondiciones, efecto y límites/alternativas. Parámetros color/audio/motion/vfx/3d/export aplican al journal real (SetParam, undo exacto). 2) Pide <b>estado delta</b>
    desde su última revisión, no todo el proyecto. 3) Envía una
    <b>intención compuesta</b> validada en seco y luego aplicada como una revisión
    reversible. 4) Si algo no puede, recibe <b>abstención con motivo</b>, nunca
@@ -2216,6 +2226,19 @@ function openDiagnostics(focusAI){
    <p id="aiCatalogNote" style="margin-top:8px">${BRIDGE.http
      ?"Catálogo vivo: GET /api/ai/catalog · estado delta: GET /api/ai/state?since=rev · MCP: POST /mcp"
      :"Modo local: catálogo de contrato en la shell; con el puente Rust se lee vivo por /api/ai/catalog y MCP."}</p>
+   <h2>ECAP · dirección creativa · pocos tokens</h2>
+   <p>Meta viva del video, percepción selectiva 0–6, tres memorias
+   (creativa/audiovisual/operativa), intención y dirección incremental
+   (rev.delta solo toca lo afectado; protegidos no se mueven) y
+   Q(x)=w<sub>i</sub>I+w<sub>r</sub>R+w<sub>n</sub>N+w<sub>e</sub>E+w<sub>t</sub>T−w<sub>c</sub>C.
+   Familias ESL: research · ref · intent · perception · sem · plan · cap ·
+   mem · exec · eval · rev · budget. 22 dimensiones en el catálogo.
+   Registro de operaciones IA, elementos usados y presupuesto de tokens
+   se consultan por delta, sin reenviar el proyecto.</p>
+   <div class="btnrow"><button class="btn" id="aiMeta">Meta del video</button>
+   <button class="btn" id="aiLog">Registro IA</button>
+   <button class="btn" id="aiPer">Percepción 0–6</button>
+   <button class="btn" id="aiQ">Evaluar Q(x)</button></div>
    <h2>Plan compuesto compacto</h2>
    <textarea id="aiPlan" aria-label="Plan IA en JSON compacto">${esc(plan)}</textarea>
    <div class="log" id="aiPlanMeta"></div>
@@ -2227,7 +2250,7 @@ function openDiagnostics(focusAI){
    <pre id="aiOut" aria-live="polite">Sin ejecutar todavía. Validar no cambia la revisión.</pre>
    <h2>MCP</h2>
    <pre>{ "mcpServers": { "edit": { "url": "http://127.0.0.1:47831/mcp" } } }
-tools: edit_catalog · edit_state · edit_plan · edit_apply</pre>
+tools: edit_catalog · edit_state · edit_plan · edit_apply · edit_ecap</pre>
   </div>`);
   const ta=o.querySelector("#aiPlan"),out=o.querySelector("#aiOut"),meta=o.querySelector("#aiPlanMeta");
   const updMeta=()=>{const bytes=new Blob([ta.value]).size;
@@ -2248,7 +2271,7 @@ tools: edit_catalog · edit_state · edit_plan · edit_apply</pre>
         headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
       const data=await res.json().catch(()=>({}));
       out.textContent="HTTP "+res.status+"\n"+JSON.stringify(data,null,1);
-      if(data&&typeof data.rev==="number"){BRIDGE.rev=data.rev;bridgeFooter()}
+      const rv=data&&(typeof data.r==="number"?data.r:data.rev);if(typeof rv==="number"){BRIDGE.rev=rv;bridgeFooter()}
     }catch(e){out.textContent="Puente sin respuesta en /api/ai/plan: "+e.message+
       "\nEl journal local sigue a salvo."}};
   o.querySelector("#aiDry").onclick=()=>run(true);
@@ -2256,6 +2279,13 @@ tools: edit_catalog · edit_state · edit_plan · edit_apply</pre>
   o.querySelector("#aiCopy").onclick=async()=>{
     try{await navigator.clipboard.writeText(ta.value);toast("Plan IA copiado")}
     catch(_){ta.select();toast("Plan seleccionado para copiar")}};
+  const ecap=async(path,body)=>{if(!BRIDGE.http){out.textContent="Sin puente: ECAP vive en el motor Rust; conecta http://127.0.0.1:47831/";return}
+    try{const r=await fetch(path,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:undefined);
+    const d=await r.json().catch(()=>({}));out.textContent=path+" · HTTP "+r.status+"\n"+JSON.stringify(d,null,1)}catch(e){out.textContent=path+": "+e.message}};
+  o.querySelector("#aiMeta").onclick=()=>ecap("/api/ai/ecap",{c:"intent.get",a:{}});
+  o.querySelector("#aiLog").onclick=()=>ecap("/api/ai/exec?since=0");
+  o.querySelector("#aiPer").onclick=()=>ecap("/api/ai/perception?lv=2");
+  o.querySelector("#aiQ").onclick=()=>ecap("/api/ai/ecap",{c:"eval.q",a:{I:.8,R:.7,N:.7,E:.8,T:.9,C:.2}});
   if(focusAI)ta.focus();
   if(BRIDGE.http)fetch("/api/ai/catalog").then(r=>r.ok?r.json():null).then(data=>{
     if(!data)return;
@@ -2906,14 +2936,27 @@ $("#btnLayout").onclick=e=>openMenu(e.currentTarget,[
      {rev,kind,label,ws,space,ts,after}  →  respuesta {ok,rev} opcional
    file:// : modo local declarado, sin red, journal solo en la shell. */
 const BRIDGE={http:/^https?:$/.test(location.protocol),rev:null,ms:null,ok:false,busy:false,queue:[],last:null};
+const WS_DOMAIN={montaje:"timeline",edicion:"timeline",color:"color",audio:"audio",motion:"motion",vfx:"vfx",tresd:"3d",exportacion:"export"};
 function bridgeOp(e){
   if(e.kind==="undo"||e.kind==="redo")
-    return e.motorApplied?{type:e.kind}:{type:"param",domain:"journal",name:e.kind+"_sin_aplicar",value:e.label};
+    return e.motorApplied?{type:e.kind}:null; /* sin aplicar al motor: no se finge param */
   if(e.kind==="pista"&&/añadir|nueva/i.test(e.label||""))
     return {type:"add_track",kind:/audio/i.test(e.label)?"audio":"video"};
-  if(e.kind==="hello")return {type:"surface",name:"hello"};
-  return {type:"param",domain:e.ws||ws,name:e.kind,value:e.label};
+  if(e.kind==="hello"||e.kind==="workspace"||e.kind==="espacio"||e.kind==="cabezal"||e.kind==="reproducir"||e.kind==="pausar")
+    return null; /* superficie: solo ctx, abstención declarada en puente */
+  /* propiedad: "grade.exposicion = 0.50" -> param tipado numerico */
+  const m=/^([a-z0-9_.]+)\s*=\s*(-?[0-9.]+)$/i.exec(e.label||"");
+  if(e.kind==="propiedad"&&m){
+    const path=m[1],root=path.split(".")[0];
+    const dom={grade:"color",color:"color",audio:"audio",motion:"motion",vfx:"vfx",tresd:"3d",exportar:"export"}[root]||WS_DOMAIN[e.ws||ws]||"timeline";
+    return {type:"param",domain:dom,name:path,value:parseFloat(m[2]),
+      target:S.sel&&S.sel.clip?("clip:"+S.sel.clip):"proyecto"};
+  }
+  return {type:"param",domain:WS_DOMAIN[e.ws||ws]||"timeline",name:e.kind,value:e.label,
+    target:S.sel&&S.sel.clip?("clip:"+S.sel.clip):"proyecto"};
 }
+function bridgeCtx(){return {ws,space,sel:S.sel||null,playhead_s:S.t,
+  clip:selClipObj()?selClipObj().n:null}}
 function bridgeFooter(){
   const f=$("#footEngine");if(!f)return;
   if(!BRIDGE.http){f.className="eng-local";
@@ -2935,7 +2978,8 @@ async function bridgeSend(entry){
     try{
       const res=await fetch("/api/intent",{method:"POST",
         headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({rev:e.rev??rev,kind:e.kind,label:e.label,op:bridgeOp(e),
+        body:JSON.stringify({rev:e.rev??rev,kind:e.kind,label:e.label,op:bridgeOp(e)||undefined,
+          ctx:bridgeCtx(),confirm:/eliminar|borrar/i.test(e.label||""),
           ws:e.ws||ws,space:e.space||space,ts:Date.now()})});
       BRIDGE.ms=performance.now()-t0;
       if(!res.ok)throw new Error("HTTP "+res.status);

@@ -1,13 +1,18 @@
-# EdiT — Conectividad IA del puente Rust (contrato compacto v1)
+# EdiT — Conectividad IA/ECAP del puente Rust (contrato compacto v1+ECAP)
 
 Para que una IA conectada (Muse, Codex, cliente MCP…) entienda las
-funciones de EdiT, se conecte y actúe gastando pocos tokens: en vez de
-prosa y estado verboso, un **contrato tipado con códigos cortos
-estables** que ambas partes comparten. La IA lee el catálogo una vez,
-después pide solo deltas y manda planes compuestos compactos que el
-puente valida en seco y aplica atómicamente al journal real
+funciones de EdiT, se conecte y actúe gastando pocos tokens: un
+**contrato tipado con códigos cortos estables** que ambas partes
+comparten. La IA lee el catálogo una vez, después pide solo deltas,
+percepción selectiva y manda planes/ECAP compactos que el puente
+valida en seco y aplica atómicamente al journal real
 (`douno-session`/`douno-core`). Sin IA dentro del producto: esto es la
 capa de conexión externa, determinista y verificable.
+
+**Parámetros ya aplican**: color/audio/motion/vfx/3d/exportación van
+por `Command::SetParam{domain,target,name,value}` →
+`Project.params` (clave `domain|target|name`, undo/redo exactos,
+rangos validados por el motor). Ya no abstienen.
 
 Solo `127.0.0.1`, mismos límites del puente (cabecera ≤16 KiB, cuerpo
 ≤256 KiB). Nada se borra sin confirmación explícita; nada se publica.
@@ -16,162 +21,181 @@ Solo `127.0.0.1`, mismos límites del puente (cabecera ≤16 KiB, cuerpo
 
 | Ruta | Qué hace |
 |---|---|
-| `GET /api/ai/catalog` | Catálogo semántico compacto versionado (`v:1`) |
-| `GET /api/ai/state` | Snapshot compacto del proyecto |
-| `GET /api/ai/state?since=REV&ab=SEQ` | Delta desde REV (o snapshot declarado si no se puede) |
+| `GET /api/ai/catalog` | Catálogo semántico compacto (`v:1`): ops + `ecap[]` + `dim22` + `q` |
+| `GET /api/ai/state[?since=REV&ab=SEQ]` | Snapshot compacto o delta (incluye `pm` params) |
 | `POST /api/ai/plan` | Plan compuesto: validar (`dry_run`) o aplicar atómico |
-| `GET /api/mcp/manifest` | Manifiesto MCP (tools + schemas) |
-| `POST /mcp` | JSON-RPC 2.0 mínimo: `initialize`, `ping`, `tools/list`, `tools/call` |
+| `POST /api/ai/ecap` | Familias ECAP `{c,a,base_rev?,dry_run?}` |
+| `GET /api/ai/perception?lv=0..6[&tgt=&at=]` | Percepción selectiva |
+| `GET /api/ai/exec?since=seq` | Registro de operaciones IA (delta) |
+| `GET /api/ai/budget` | Presupuesto tokens medido |
+| `GET /api/mcp/manifest` · `POST /mcp` | MCP JSON-RPC: `edit_catalog/edit_state/edit_plan/edit_apply/edit_ecap` |
 
 ## Catálogo (`GET /api/ai/catalog`)
 
-20 capacidades con código estable: `ed.trk+ ed.ins ed.rm ed.mv
-ed.trim ed.split ed.lock ed.ripple ed.roll ed.slip ed.slide` (aplican),
-`jr.undo jr.redo jr.snap` (journal, aplican) y `co.adj au.adj mo.adj
-vx.adj d3.adj ex.out` (**abstienen hoy**, marcadas `st:"abst"` con
-`why`, porque `douno-core::Command` no tiene comando de parámetro).
+33 ops con código estable, **todas `st:"aplica"`**: timeline
+`ed.trk+ ed.ins ed.rm ed.mv ed.trim ed.split ed.lock ed.ripple
+ed.roll ed.slip ed.slide ed.dup ed.mark ed.trans ed.speed ed.sel`,
+journal `jr.undo jr.redo jr.snap`, parámetros `co.adj au.adj mo.adj
+vx.adj d3.adj ex.out` y semánticas por departamento `fx.add fx.byp
+mo.kf mo.layer sub.cue au.bus vx.node d3.obj` (journaladas como
+SetParam tipado, undo exacto; inventario en
+`../OPERACIONES-AUDITORIA-FINAL.md`) con args
+`n:str,v:num|str|bool|[num]|null,tgt?:str` (`v:null` borra;
+`tgt` defecto `proyecto`, o `clip:N`/`track:N`/`bus:x`; rangos del
+motor por nombre, ver `cap.require`).
 
-Campos cortos por capacidad: `c` código · `d` dominio · `i` intención
-· `a` args `nombre:tipo[rango]unidad` (`?`=opcional; unidades
-`f`=frame@fps, `s`=muestra de audio, `t`=track id, `c`=clip id,
-`as`=asset id o índice en `as[]`) · `pre` precondiciones · `ef`
-efecto · `rv` reversible con undo · `tk` tokens estimados por op ·
-`st` `aplica|abst` · `why` motivo de abstención · `syn` sinónimos
-`[es, en]`. El propio catálogo trae la leyenda (`f`, `u`, `plan`,
-`state_f`) para que la IA no necesite este documento.
+Campos cortos por op: `c` código · `d` dominio · `i` intención · `a`
+args · `pre` precondiciones · `ef` efecto · `rv` reversible · `tk`
+tokens estimados · `st` · `syn` `[es,en]`. El catálogo trae su
+leyenda (`f`, `u`, `plan`, `state_f`, `ecap_f`, `perc`, `cap`, `q`).
 
-```json
-{"c":"ed.split","d":"ed","i":"cortar clip en frame","a":"t:u64,c:u64,at:u64f,nid?:u64",
- "pre":"at interior estricto (c.s,c.s+c.f); clip no bloqueado; nid libre",
- "ef":"clip partido en 2 en at","rv":1,"tk":14,"st":"aplica","syn":["cortar,dividir,partir","split,cut"]}
+### ECAP/ESL: familias como códigos compactos
+
+`ecap[]` = tuplas `[código,args,st:aplica|lee|abst,efecto]`:
+
+| Familia | Códigos |
+|---|---|
+| research | `research.note` aplica (registra hallazgo suministrado) · `research.query` **abst** (puente sin red; alt: note) |
+| ref | `ref.set/ref.get` perfil de referencia en `params ref|proyecto|n` (sin copiar contenido) |
+| intent | `intent.set{meta,prot?}` meta del video + protegidos · `intent.get` |
+| perception | `perception.get{lv,tgt?,at?}` niveles 0–6 |
+| sem | `sem.set{tgt,n,v}` etiqueta suministrada · `sem.get` (entidades solo si hay datos) |
+| plan | `plan.set{goal,steps?}` · `plan.get` |
+| cap | `cap.require{c}` límites + alternativas por capacidad |
+| mem | `mem.set{k:creativa\|audiovisual\|operativa,n,v}` · `mem.get{k?}` |
+| exec | `exec.log{since?}` operaciones IA + elementos usados, delta por seq |
+| eval | `eval.q{I,R,N,E,T,C\|dims,w?,store?}` Q(x) evaluable |
+| rev | `rev.delta{vars,allow_partial?}` dirección incremental |
+| budget | `budget.set{tk_max}` · `budget.get` bytes/~tk medidos |
+
+Mutaciones ECAP: exigen `base_rev` actual (409 si obsoleta),
+journalan params en **1 revisión** y también entran en planes
+atómicas con `ed.*`/param. Lecturas no necesitan `base_rev`.
+`dry_run:true` valida en seco sin efectos.
+
+Persistencia: meta, protegidos, 3 memorias, sem, ref, plan, budget y
+eval viven en `Project.params` (journal, sobreviven reinicio, undo
+exacto). El registro `exec` y los contadores `budget` son de esta
+ejecución del puente y así se declara; el journal es la verdad.
+
+### Intención viva + dirección incremental
+
+```bash
+curl -s -X POST http://127.0.0.1:47831/api/ai/ecap -d '{"c":"intent.set","base_rev":0,
+  "a":{"meta":"fiesta calida 60s vertical","prot":["color|clip:101|exposure"]}}'
+curl -s -X POST http://127.0.0.1:47831/api/ai/ecap -d '{"c":"rev.delta","base_rev":1,
+  "a":{"vars":{"audio|proyecto|gain_db":-6,"color|clip:101|contrast":1.2}}}'
 ```
 
-## Estado compacto y delta (`GET /api/ai/state`)
+`rev.delta` aplica **solo variables afectadas**: las que ya tienen
+ese valor no se journalan; las protegidas (`intent.prot`, por clave
+o nombre) no se tocan — si alguna bloquea, abstiene entero salvo
+`allow_partial:true` explícito. Respuesta con `ch` (delta `pm±/~`),
+`used{as,cl,tr,pm}` (elementos usados identificados) y `exec_seq`.
 
-Snapshot: `r` rev · `h` head[:8] · `u`/`rd` undo/redo · `pf`
-`[w,h,fps_num,fps_den]` · `sel:null` (**selección desconocida: el
-puente no la recibe de la shell y no la finge**) · `as` asset ids ·
-`tr` `[[tid,"v"|"a",[[cid,as_idx,s,f,ss,lk],…]],…]` · `abn` último
-seq de abstención. Ejemplo real (demo, rev 0): **295 B / ~74 tk**
-frente a 1545 B / ~387 tk del `/api/state` verboso (−80 %).
+### Evaluación Q(x) y 22 dimensiones
 
-Con `?since=REV` devuelve solo cambios si el snapshot de REV sigue
-retenido en memoria (últimas 128 revisiones de esta ejecución):
-`ch` con entradas `["tr+",tid,kind] ["tr-",tid] ["tr~",tid,kind]
-["c+",tid,clip] ["c-",tid,cid] ["c~",tid,clip] ["pf",…] ["as",…]`,
-más `ab` abstenciones recientes `[[seq,rev,kind],…]` (filtrables con
-`&ab=SEQ`). Delta real tras un split: **213 B / ~54 tk (−87 %)**;
-sin cambios: 153 B / ~39 tk.
+`Q(x)=wiI+wrR+wnN+weE+wtT-wcC`, I..C en 0..1, pesos por defecto
+`wi.25 wr.2 wn.15 we.2 wt.2 wc.2` (sobreescribibles con `w`).
+Alternativa: `dims` con las 22 dimensiones declaradas en el catálogo
+(`dim22` agrupadas I/R/N/E/T/C); se promedia por grupo y un grupo
+sin datos es error nombrado, nunca inventado. `store:1` journala
+`eval|proyecto|q`.
 
-Si REV no está retenida (anterior al arranque o expulsada), **se
-declara** (`delta:0, snap:1, why:…`) y va snapshot compacto completo:
-nunca un delta fingido. `since` futura → `409 since_futuro` + snapshot.
+### cap.require
 
-## Planes (`POST /api/ai/plan`)
+`{c:"co.adj"}` → `{st,i,a,pre,ef,rv,tk,lim,alt}`: límites reales
+(p. ej. exposure [-8,8], gain_db [-60,24], pan [-1,1], opacidad
+[0,1], temperatura [1000,20000]K, lufs [-40,0]) y alternativa
+accionable por capacidad, incluidas las ECAP y las abstenciones.
 
-```json
-{"goal":"cortar y bloquear","base_rev":0,"dry_run":true,
- "ops":[{"c":"ed.split","a":{"t":1,"c":101,"at":450}},
-        {"c":"ed.lock","a":{"t":1,"c":202,"lk":true}},
-        {"c":"co.adj","a":{"n":"exposure","v":0.3}}]}
-```
+## Percepción selectiva (lv 0–6)
 
-- `base_rev` obligatoria: si no es la rev actual → **409
-  `base_rev_obsoleta`** con delta/snapshot adjunto para replanear.
-- Máx. 64 ops. Args cortos del catálogo (también se aceptan alias
-  largos `track/clip/at_frame/…`). Ids automáticos (`ed.trk+`,
-  `ed.split` sin `nid`) se asignan y se devuelven en el plan
-  normalizado `n`.
-- **Validación secuencial en seco** sobre un clon del proyecto con
-  `douno_timeline::apply_batch` (las reglas exactas del motor, sin
-  duplicarlas): orden, conflictos y precondiciones por op en `res`
-  (`st: ok|abst|err`, `e` motivo). Una op que falla no entra a la
-  simulación; las siguientes se juzgan sin ella.
-- `dry_run:true` no aplica, no cambia la rev y ni siquiera registra
-  abstenciones: cero efectos.
-- **Atomicidad honesta, verificada en el motor**:
-  `Session::edit(commands[])` valida el lote sobre un clon y publica
-  **una** revisión; si algo falla no se publica nada. Por eso todas
-  las `ed.*` de un plan entran en 1 rev (`rev_delta:1`). En cambio
-  `jr.undo/redo/snap` son commits separados del motor: en un plan
-  deben ir **solos**; mezclarlos se rechaza por op en vez de fingir
-  una transacción que no existe.
-- Si alguna op abstiene o erra, **no se aplica parcial** (422, rev
-  intacta) salvo `allow_partial:true` explícito; entonces aplica solo
-  las `ok` y declara `partial:1, skipped:[índices]`.
-- `ed.rm` (destructiva) exige `confirm:true` en el plan o `a.cf:1`;
-  sin confirmación abstiene y no se borra nada.
-- Al aplicar (no en dry-run), las abstenciones quedan registradas
-  como nota del puente en memoria, igual que `/api/intent`
-  (visibles en `/api/state`, `persistente:false`).
-- Respuesta: `ok, dry, applied, base_rev, r, n` (normalizado),
-  `res`, `ch` (delta resultante), `m` (medición).
+Sobre el proyecto/assets **reales** del puente (music_map, clip
+maps, params). Lo que no hay va en `abs[]` nombrado; no se inventa.
+Filtros `tgt` (asset id o `clip:N`) y `at` (frame).
+
+| lv | Contenido |
+|---|---|
+| 0 | Metadatos: perfil, duración, assets `[id,has_audio,dur_s]`, música bpm/conf, conteos |
+| 1 | + estructura `tr` compacta y `cortes_f` reales |
+| 2 | + ritmo/escenas: beats→frames (tope 32), secciones, energía, `escenas_cand_f` |
+| 3 | + `frames_ref` referencias temporales `[clip,as_idx,[ini,mid,fin],src_ini]` (sin píxeles: declarado) |
+| 4 | + `sem.*` y candidatos de voz; entidades solo si hay datos, si no abstención nombrada |
+| 5 | + transcripción/subtítulos si existen en params (`subtitulos|*`, `*transcrip*`) y fragmentos |
+| 6 | + detalle: params, motion/brillo por asset, serie de energía (topes declarados) |
+
+En la demo (sin beats ni análisis): lv2 declara «sin beats…»,
+lv4 «sin entidades…», lv5 «sin transcripcion…».
+
+## Estado compacto, delta y planes
+
+Snapshot: `r` rev · `h` head[:8] · `u`/`rd` · `pf` · `sel:null`
+(no fingida) · `as` · `tr` · `pm` `[[domain|target|name,valor]]`
+si hay params · `abn`. Delta `?since=REV`: entradas `tr±/~ c±/~
+pf as pm+ pm~ pm-`; si REV no está retenida se declara y va
+snapshot; futura → 409.
+
+Plan `{goal?,base_rev,ops:[{c,a}],dry_run?,allow_partial?,confirm?}`:
+máx. 64 ops, `base_rev` obligatoria (409 + delta si obsoleta),
+validación secuencial en seco con `douno_timeline::apply_batch`
+(reglas exactas), atomicidad real en 1 revisión para
+`ed.*`+param+ECAP-mutación (`jr.*` solo), sin parcial silencioso,
+`ed.rm` exige confirm. Las lecturas ECAP en un plan dan error
+dirigiendo a `/api/ai/ecap`. Respuesta: `n` normalizado, `res`,
+`ch`, `used{as,cl,tr,pm}`, `exec_seq`, `m` medición.
 
 ## MCP (`POST /mcp`, `GET /api/mcp/manifest`)
 
-JSON-RPC 2.0 mínimo sin dependencias nuevas, mismo contrato:
-`initialize`, `ping`, `tools/list`, `tools/call` con tools
-`edit_catalog`, `edit_state` (`{since?,ab?}`), `edit_plan`
-(dry-run forzado) y `edit_apply`. El resultado va como un único
-`content` de texto JSON compacto (sin `structuredContent` duplicado:
-ahorra la mitad de tokens); abstención/rechazo → `isError:true` con
-motivo. Errores JSON-RPC: `-32700` parse, `-32601` método, `-32602`
-tool desconocida. Notificaciones (sin `id`) → 204 sin cuerpo.
-
-```bash
-curl -s -X POST http://127.0.0.1:47831/mcp -H 'Content-Type: application/json' -d '{
-  "jsonrpc":"2.0","id":1,"method":"tools/call",
-  "params":{"name":"edit_apply","arguments":{"base_rev":0,
-    "ops":[{"c":"ed.split","a":{"t":1,"c":101,"at":450}}]}}}'
-```
+JSON-RPC 2.0 mínimo: `initialize`, `ping`, `tools/list`,
+`tools/call` con `edit_catalog`, `edit_state`, `edit_plan`
+(dry-run forzado), `edit_apply` y `edit_ecap` (`{c,a,base_rev?}`).
+Resultado como un único `content` de texto JSON compacto;
+abstención/rechazo → `isError:true`. Errores `-32700/-32601/-32602`;
+notificaciones → 204.
 
 ## Medición de tokens (bytes/4 ≈ tokens, declarado aproximado)
 
-Toda respuesta IA trae `m:{b,tk,ref_b,ref_tk,save_pct}` donde `ref_*`
-es el `/api/state` verboso actual (`m.b` excluye `latency_ms` del
-transporte); los planes añaden `req_b/req_tk` (lo que mandó la IA) y
-`plan_tk` (suma de `tk` del catálogo). Medido en vivo con la sesión
-demo (rev 0, 2 pistas/3 clips):
+Toda respuesta IA trae `m:{b,tk,ref_b,ref_tk,save_pct}` contra el
+`/api/state` verboso; planes/ECAP añaden `req_b/req_tk` (y
+`plan_tk`). `budget.get` acumula bytes/~tk de petición y respuesta
+de la sesión IA y contrasta el límite `tk_max` si se fijó.
+Medido en vivo (demo rev 0–2, 2 pistas/3 clips):
 
-| Pieza | Bytes | ~Tokens | vs verboso |
-|---|---:|---:|---:|
-| `GET /api/state` verboso (referencia) | 1545 | 387 | — |
-| Catálogo completo (una vez por sesión) | 5961 | 1491 | inversión inicial |
-| Estado compacto | 295 | 74 | −80 % |
-| Delta sin cambios | 153 | 39 | −90 % |
-| Delta tras split+lock | 213 | 54 | −87 % |
-| Plan apply split+lock (petición IA) | 114 | 29 | — |
-| Plan apply split+lock (respuesta) | 498 | 125 | −67 % |
-| Manifiesto MCP | 1487 | 372 | — |
+| Pieza | Bytes | ~Tokens |
+|---|---:|---:|
+| `GET /api/state` verboso (referencia) | 1838 | 460 |
+| Catálogo completo (una vez: ops+ecap+dim22) | 8821 | 2206 |
+| Estado compacto | 314 | 79 |
+| Percepción lv0 / lv1 / lv2 / lv3 / lv4 / lv5 / lv6 | 303/398/711/912/1113/1283/1605 | 76/100/178/228/279/321/402 |
+| `intent.set` (meta+protegidos) | 393 | 99 |
+| Plan param co+au aplicado (respuesta) | 692 | 173 |
+| Delta tras params | 246 | 62 |
+| `eval.q` / `cap.require` / `exec.log` / `budget.get` | 304/665/517/287 | 76/167/130/72 |
+| Manifiesto MCP | 1853 | 464 |
 
-Lectura honesta: el catálogo cuesta ~1491 tk **una vez** (en la demo
-es más grande que el estado verboso, `save_pct` negativo y así se
-reporta); a partir de ahí cada turno cuesta decenas de tokens
-(delta + plan) en vez de cientos de estado verboso + prosa, y el
-ahorro crece con el tamaño del proyecto, porque el delta no crece
-con él. Cada op individual cuesta 8–22 tk según `tk` del catálogo.
+Lectura honesta: el catálogo es inversión inicial (~2.2k tk una
+vez); cada turno después cuesta decenas/cientos de tokens
+(delta + plan/ECAP + percepción del nivel justo).
 
 ## Fronteras
 
-- Param color/audio/motion/vfx/3d/exportación **abstiene declarado**
-  hasta que el motor tenga un `Command` tipado de parámetros en el
-  journal completo; el catálogo ya lo marca para que la IA no lo
-  intente a ciegas ni lo dé por hecho.
-- El historial de deltas y las notas de abstención viven en memoria
-  del puente: tras reiniciar, `since` antiguo devuelve snapshot
-  compacto declarado, no delta reconstruido.
-- Selección, cabezal y superficie no llegan al puente: `sel:null`.
-- `douno-timeline` entra como dependencia path directa (ya era
-  transitiva vía `douno-session`) solo para simular planes con las
-  reglas exactas del motor. Sin dependencias externas nuevas.
-- La shell HTML aún no usa esta capa; es para la IA conectada
-  (MCP/HTTP local). No se sube nada; el repo EdiT no se toca.
+- `research.query` abstiene: el puente no tiene red ni navegador.
+  La IA investiga fuera y registra con `research.note`.
+- Percepción sin datos abstiene nombrado (entidades, transcripción,
+  píxeles); `frames_ref` son referencias temporales.
+- Historial de deltas, registro `exec` y contadores `budget` viven
+  en memoria del puente; params/meta/memorias persisten en journal.
+- Selección/cabezal no llegan al puente: `sel:null`.
+- Sin dependencias externas nuevas; `douno-timeline` por path para
+  simular con las reglas exactas. No se sube nada.
 
 ## Tests
 
 ```bash
-cargo test --offline   # 13 tests (5 previos + 8 IA/MCP): catálogo
-                       # único/compacto, delta/since, dry-run sin rev,
-                       # compuesto 1 rev, 409 base_rev, abstención sin
-                       # parcial, rm sin confirm, MCP list+call
+cargo test --offline   # 17 tests: previos + param aplica/undo,
+                       # plan param atómico+used+delta, ECAP intención/
+                       # memorias/rev.delta protegidos/persistencia,
+                       # percepción 0-6 sin inventar, eval.q/dim22,
+                       # cap.require, budget, exec.log delta, MCP x5
 ```
