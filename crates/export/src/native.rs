@@ -401,7 +401,7 @@ fn mezclar_con(musica: &mut FuenteAudio, voces: &mut [Voz], total: usize, mezcla
 /// permite escribir en flujo sin materializar la salida ni
 /// reescribir tamaños al final.
 fn cabecera_wav(canales: u16, muestras: usize) -> Result<[u8; 44]> {
-    if !matches!(canales, 1 | 2) {
+    if !matches!(canales, 1 | 2 | 6) {
         return Err("unsupported channel count".into());
     }
     let count = muestras
@@ -1236,6 +1236,23 @@ pub struct OpcionesNativas {
     /// Pila de efectos de clip consumida de params (fx:/node:
     /// desenfoque, viñeta, nitidez…), en orden de pila.
     pub fx_clip: Vec<FxClipConsumo>,
+    /// Precomposiciones Motion nombradas + qué capa instancia cuál
+    /// (params motion|proyecto|precomp:<id> y layer:<id>:precomp):
+    /// la escena motion del render las lleva y `prepare` expande.
+    pub precomposiciones: std::collections::BTreeMap<String, motion::Scene>,
+    pub precomp_de: std::collections::BTreeMap<String, motion::PrecompRef>,
+    /// Grafo VFX nodal tipado journalado (vfx|proyecto|grafo) con
+    /// su nodo salida: se ejecuta por canal RGB lineal tras la
+    /// pila fx y antes de color/motion, entrada externa «imagen».
+    pub grafo_vfx: Option<(douno_nucleos::vfx_nodal::GrafoVfx, String)>,
+    /// Canales de audio de salida: 0/2 = estéreo histórico, 6 =
+    /// 5.1 (L R C LFE Ls Rs) por upmix declarado de la mezcla
+    /// estéreo final; otro valor abstiene antes de crear archivos.
+    pub canales_salida: u16,
+    /// PTS VFR por cuadro en muestras 48 kHz (export|proyecto|vfr):
+    /// la entrega comprimida muxa duraciones variables reales; el
+    /// máster Y4M sigue CFR declarado en el recibo.
+    pub pts_vfr: Option<Vec<u64>>,
 }
 
 /// Balance diagonal de color de un tramo de la secuencia.
@@ -1288,6 +1305,10 @@ pub struct InformeNativo {
     pub subtitulos_quemados: usize,
     /// Escenas 3D compuestas en la salida.
     pub escenas3d: usize,
+    /// Canales de audio escritos en el WAV (2 estéreo, 6 = 5.1).
+    pub canales_audio: u16,
+    /// Nodos del grafo VFX ejecutados por cuadro (0 = sin grafo).
+    pub nodos_vfx: usize,
     /// Informe del pipeline de color del último cuadro (trim/scopes/
     /// ΔE2000 en salida), si hay pipeline journalado.
     pub pipeline_color: Option<douno_linear_render::pipeline_color::InformePipeline>,
@@ -2817,6 +2838,9 @@ fn validar_vfx_motion(opciones: &OpcionesNativas, cuadros: u64) -> Result<Option
         }
     }
     if opciones.capas_motion.is_empty() {
+        if !opciones.precomp_de.is_empty() {
+            return Err("abstención de motor: precomp sin capa que la instancie (layer:<id>:precomp)".into());
+        }
         return Ok(None);
     }
     for capa in &opciones.capas_motion {
@@ -2833,6 +2857,9 @@ fn validar_vfx_motion(opciones: &OpcionesNativas, cuadros: u64) -> Result<Option
         layers: opciones.capas_motion.clone(),
         shutter: 0.0,
         temporal_samples: 1,
+        precomposiciones: opciones.precomposiciones.iter()
+            .map(|(id, s)| (id.clone(), Box::new(s.clone()))).collect(),
+        precomp_de: opciones.precomp_de.clone(),
             ..Default::default()
     };
     escena
@@ -2931,6 +2958,69 @@ fn aplicar_fx_clip(
     }
     let lineal: Vec<[f32; 3]> = pixeles.iter().map(|p| p.rgb).collect();
     lineal_a_yuv(&lineal, frame, w, h, croma);
+    Ok(())
+}
+
+/// Upmix estéreo -> 5.1 declarado (L R C LFE Ls Rs): L/R intactos,
+/// centro = suma mono -3 dB, surrounds = L/R -6 dB, LFE = suma
+/// mono -6 dB sin filtrar (declarado: no es mezcla 5.1 de buses,
+/// es la ley de entrega cuando el journal pide layout 5.1 sobre la
+/// mezcla estéreo final; la mezcla 5.1 de buses vive en el nativo).
+pub fn pcm_a_51(pcm: &Pcm) -> Pcm {
+    let canales = pcm.channels.max(1) as usize;
+    let mut data = Vec::with_capacity(pcm.frames() * 6);
+    for i in 0..pcm.frames() {
+        let l = f64::from(pcm.data[i * canales]) / 32768.0;
+        let r = if canales > 1 { f64::from(pcm.data[i * canales + 1]) / 32768.0 } else { l };
+        let mono = (l + r) / 2.0;
+        for v in [l, r, mono * 0.7071, mono * 0.5, l * 0.5, r * 0.5] {
+            data.push((v.clamp(-0.95, 0.95) * 32767.0).round() as i16);
+        }
+    }
+    Pcm { channels: 6, data }
+}
+
+/// Ejecuta el grafo VFX nodal tipado sobre el cuadro, canal a
+/// canal en RGB lineal (la entrada externa «imagen» es cada
+/// canal; la salida declarada debe ser imagen). Un error del
+/// grafo abstiene la entrega nombrando el nodo, sin cuadro a medias
+/// publicado (el render entero se retira por la ruta de error).
+fn aplicar_grafo_vfx(
+    frame: &mut [u8],
+    w: usize,
+    h: usize,
+    grafo: &douno_nucleos::vfx_nodal::GrafoVfx,
+    salida: &str,
+    croma: &mut Vec<f32>,
+) -> Result<()> {
+    use douno_nucleos::video::Plano;
+    use douno_nucleos::vfx_nodal::ValorVfx;
+    let mut pixels = yuv_a_lineal(frame, w, h);
+    for canal in 0..3 {
+        let plano = Plano {
+            ancho: w,
+            alto: h,
+            datos: pixels.iter().map(|p| p[canal]).collect(),
+        };
+        let resultados = grafo
+            .ejecutar(&[("imagen".to_string(), ValorVfx::Imagen(plano))])
+            .map_err(|e| format!("abstención de motor: grafo VFX: {e}"))?;
+        let Some((_, ValorVfx::Imagen(salida_plano))) =
+            resultados.iter().find(|(id, _)| id == salida)
+        else {
+            return Err(format!(
+                "abstención de motor: grafo VFX sin salida imagen «{salida}»"
+            )
+            .into());
+        };
+        if salida_plano.datos.len() != w * h {
+            return Err("abstención de motor: grafo VFX cambia la geometría del cuadro".into());
+        }
+        for (pixel, v) in pixels.iter_mut().zip(&salida_plano.datos) {
+            pixel[canal] = *v;
+        }
+    }
+    lineal_a_yuv(&pixels, frame, w, h, croma);
     Ok(())
 }
 
@@ -3692,6 +3782,42 @@ pub fn render_con(
     let titulos = validar_titulos(opciones, samples as u64, w, h)?;
     let escena_motion = validar_vfx_motion(opciones, end)?;
     validar_escenas3d(opciones, end)?;
+    if !matches!(opciones.canales_salida, 0 | 2 | 6) {
+        return Err(format!(
+            "abstención de motor: canales_salida {} sin ruta (2 estéreo o 6 = 5.1)",
+            opciones.canales_salida
+        ).into());
+    }
+    if let Some(pts) = &opciones.pts_vfr {
+        if pts.len() as u64 != end || pts.first() != Some(&0)
+            || !pts.windows(2).all(|w| w[1] > w[0])
+            || pts.last().is_some_and(|&u| u >= samples as u64)
+        {
+            return Err(format!(
+                "abstención de motor: VFR exige un PTS por cuadro ({end}), primero 0, \
+                 crecientes y dentro de la duración ({samples} muestras); recibidos {}",
+                pts.len()
+            ).into());
+        }
+    }
+    if let Some((grafo, salida)) = &opciones.grafo_vfx {
+        use douno_nucleos::vfx_nodal::{OperacionVfx, TipoPuerto};
+        grafo.validar().map_err(|e| format!("abstención de motor: grafo VFX: {e}"))?;
+        let nodo_salida = grafo.nodos.iter().find(|n| &n.id == salida)
+            .ok_or_else(|| format!("abstención de motor: grafo VFX sin salida «{salida}»"))?;
+        if nodo_salida.operacion.firma().1 != TipoPuerto::Imagen {
+            return Err(format!("abstención de motor: salida VFX «{salida}» no es imagen").into());
+        }
+        for nodo in &grafo.nodos {
+            if let OperacionVfx::Entrada { nombre, tipo } = &nodo.operacion {
+                if !(nombre == "imagen" && *tipo == TipoPuerto::Imagen) {
+                    return Err(format!(
+                        "abstención de motor: grafo VFX pide entrada {nombre}:{tipo:?} sin insumo real; solo «imagen»"
+                    ).into());
+                }
+            }
+        }
+    }
     validar_etapas_finales(opciones, end)?;
     let retimes = validar_retimes(p, opciones, &segments)?;
     let descripcion_retimes = aplicar_retime_audio(p, &retimes, &mut voces)?;
@@ -3712,7 +3838,9 @@ pub fn render_con(
     // histórico.
     let mut etapas_limpieza: Option<Vec<String>> = None;
     let audio_procesado: Option<(Pcm, Option<InformeLoudness>)> =
-        if opciones.limpieza.is_some() || opciones.loudness.is_some() {
+        if opciones.limpieza.is_some() || opciones.loudness.is_some()
+            || opciones.canales_salida == 6
+        {
             let base = if voces.is_empty() {
                 let pcm = if opciones.limpieza.is_some() {
                     musica.a_pcm_estereo(samples)?
@@ -3908,7 +4036,12 @@ pub fn render_con(
     // vídeo si el plan lo admitió (mismos bytes, archivos
     // independientes); si no, secuencial tras el bucle.
     let (audio_pcm, informe_loudness) = match audio_procesado {
-        Some((pcm, informe)) => (Some(pcm), informe),
+        // Upmix 5.1 tras mezcla/limpieza/loudness (ley declarada
+        // en pcm_a_51); el loudness se midió sobre el estéreo.
+        Some((pcm, informe)) => (
+            Some(if opciones.canales_salida == 6 { pcm_a_51(&pcm) } else { pcm }),
+            informe,
+        ),
         None => (None, None),
     };
     let mut estado_audio = Some((musica, voces, audio_pcm, a));
@@ -4285,6 +4418,9 @@ pub fn render_con(
                     &mut croma,
                 )?;
             }
+            if let Some((grafo, salida)) = &opciones.grafo_vfx {
+                aplicar_grafo_vfx(&mut dst, w, h, grafo, salida, &mut croma)?;
+            }
             if let Some((lut, _)) = &lut {
                 aplicar_lut(&mut dst, w, h, lut, &mut croma);
             }
@@ -4429,6 +4565,8 @@ pub fn render_con(
         retimes: descripcion_retimes,
         limpieza: etapas_limpieza,
         escenas3d: opciones.escenas3d.len(),
+        canales_audio: if opciones.canales_salida == 6 { 6 } else { 2 },
+        nodos_vfx: opciones.grafo_vfx.as_ref().map_or(0, |(g, _)| g.nodos.len()),
         pipeline_color: informe_pipeline,
         plugins_wasm: informes_wasm,
         capas_splats: informes_splats,

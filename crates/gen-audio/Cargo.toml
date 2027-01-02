@@ -8,3 +8,5 @@ description = "Quinto dominio creativo de EdiT: generacion musical, sintesis, Ed
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
+douno-core.workspace = true

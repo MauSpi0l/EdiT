@@ -30,7 +30,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 /// Rectángulo en píxeles (plantilla de tracking, máscara rectangular).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rect {
     pub x: usize,
     pub y: usize,
@@ -49,7 +50,8 @@ impl Rect {
 
 /// Tipo de puerto del grafo nodal. Conectar tipos distintos es error
 /// de validación nombrado, nunca conversión silenciosa.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TipoPuerto {
     Imagen,
     Mascara,
@@ -106,7 +108,8 @@ impl ValorVfx {
 }
 
 /// Operación de un nodo, con sus parámetros (la unidad reversible).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OperacionVfx {
     /// Entrada externa por nombre; el tipo se declara y se comprueba.
     Entrada { nombre: String, tipo: TipoPuerto },
@@ -240,7 +243,8 @@ impl OperacionVfx {
 
 /// Nodo del grafo: id único, operación y ids de nodos de entrada en
 /// el orden de la firma.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodoVfx {
     pub id: String,
     pub operacion: OperacionVfx,
@@ -375,7 +379,8 @@ impl std::error::Error for ErrorVfx {}
 
 /// Grafo nodal de VFX. Se valida completo (ids, aridad, tipos,
 /// parámetros, aciclicidad) antes de ejecutar nada.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GrafoVfx {
     pub nodos: Vec<NodoVfx>,
 }
@@ -495,6 +500,36 @@ impl GrafoVfx {
             salida.push((id.clone(), valor));
         }
         Ok(salida)
+    }
+
+    /// Forma journalable del grafo: `{"nodos":[...],"salida":"id"}`.
+    /// Es la unidad que viaja en params del journal (puente y nativo
+    /// SetParam) y se ejecuta en preview/export; sin salida imagen
+    /// declarada no hay grafo que componer.
+    pub fn a_json(&self, salida: &str) -> Result<serde_json::Value, String> {
+        self.validar().map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({"nodos": self.nodos, "salida": salida}))
+    }
+    /// Parsea y valida completo (tipos/ciclo/parámetros + salida
+    /// imagen existente): un grafo inválido nunca entra al journal
+    /// como si compusiera.
+    pub fn desde_json(v: &serde_json::Value) -> Result<(Self, String), String> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Forma { nodos: Vec<NodoVfx>, salida: String }
+        let forma: Forma = serde_json::from_value(v.clone())
+            .map_err(|e| format!("grafo VFX JSON inválido: {e}"))?;
+        if forma.nodos.is_empty() || forma.nodos.len() > 256 {
+            return Err("grafo VFX: nodos fuera de 1..=256".into());
+        }
+        let grafo = GrafoVfx { nodos: forma.nodos };
+        grafo.validar().map_err(|e| e.to_string())?;
+        let nodo = grafo.nodos.iter().find(|n| n.id == forma.salida)
+            .ok_or_else(|| format!("grafo VFX: salida «{}» no existe", forma.salida))?;
+        if nodo.operacion.firma().1 != TipoPuerto::Imagen {
+            return Err(format!("grafo VFX: la salida «{}» no es imagen", forma.salida));
+        }
+        Ok((grafo, forma.salida))
     }
 }
 
@@ -1561,5 +1596,35 @@ mod pruebas {
         assert!(lejos[12] < 0.2 && lejos[11] > 0.05, "lejos: {lejos:?}");
         // Profundidad sin medida (NaN): nítido, no desenfoque a ciegas.
         assert_eq!(dof(f32::NAN)[12], 1.0);
+    }
+
+    #[test]
+    fn grafo_json_ida_y_vuelta_journalable() {
+        // Forma journalada exacta de vfx|proyecto|grafo.
+        let json = serde_json::json!({
+            "nodos": [
+                {"id": "in", "operacion": {"op": "entrada", "nombre": "imagen", "tipo": "imagen"}, "entradas": []},
+                {"id": "g", "operacion": {"op": "ganancia", "ganancia": 0.5, "desplazamiento": 0.1}, "entradas": ["in"]}
+            ],
+            "salida": "g"
+        });
+        let (grafo, salida) = GrafoVfx::desde_json(&json).unwrap();
+        assert_eq!(salida, "g");
+        let vuelta = grafo.a_json(&salida).unwrap();
+        let (grafo2, salida2) = GrafoVfx::desde_json(&vuelta).unwrap();
+        assert_eq!(salida2, "g");
+        assert_eq!(grafo2.nodos.len(), 2);
+        // Ejecuta igual tras la ida y vuelta.
+        let plano = Plano { ancho: 2, alto: 1, datos: vec![0.4, 0.8] };
+        let r = grafo2.ejecutar(&[("imagen".into(), ValorVfx::Imagen(plano))]).unwrap();
+        let ValorVfx::Imagen(p) = &r.last().unwrap().1 else { panic!("imagen") };
+        assert!((p.datos[0] - 0.3).abs() < 1e-6 && (p.datos[1] - 0.5).abs() < 1e-6, "{:?}", p.datos);
+        // Salida no-imagen, nodo desconocido y campo extra rechazan.
+        let mala = serde_json::json!({"nodos": [
+            {"id": "c", "operacion": {"op": "constante", "valor": 1.0}, "entradas": []}
+        ], "salida": "c"});
+        assert!(GrafoVfx::desde_json(&mala).unwrap_err().contains("no es imagen"));
+        let extra = serde_json::json!({"nodos": [], "salida": "x", "sorpresa": 1});
+        assert!(GrafoVfx::desde_json(&extra).is_err());
     }
 }

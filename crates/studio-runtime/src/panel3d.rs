@@ -1338,6 +1338,54 @@ pub fn cli_render(
     }))
 }
 
+/// Exporta la pieza a glTF 2.0 (JSON con buffer embebido) con
+/// caller de superficie: escena preparada (expresiones horneadas),
+/// primitivas convertidas a malla con la teselación del render
+/// (declarado en el inventario) y el exportador de interop.
+/// La salida no se sobrescribe.
+pub fn exportar_pieza_gltf(
+    pieza: &PiezaEscena3d,
+    fps: f64,
+    salida: &std::path::Path,
+) -> Result<Value> {
+    if salida.exists() {
+        return Err(err("panel3d-gltf: la salida ya existe; elige otra ruta"));
+    }
+    let mut escena = escena_preparada(pieza)?;
+    let mut convertidas: Vec<String> = Vec::new();
+    for objeto in escena.objetos.iter_mut() {
+        if let Some(g) = &objeto.geometria {
+            if !matches!(g, scene3d::Geometria::Malla { .. }) {
+                convertidas.push(format!(
+                    "objeto «{}»: primitiva {} convertida a malla ({} triángulos, teselación del render)",
+                    objeto.id, g.nombre(), g.triangulos()
+                ));
+                objeto.geometria = Some(g.a_malla());
+            }
+        }
+    }
+    let (texto, mut inventario) = super::interop::exportar_gltf(&escena, fps)?;
+    inventario.transforma.extend(convertidas);
+    let inventario = inventario.firmar_publico()?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(salida)?;
+    use std::io::Write;
+    f.write_all(texto.as_bytes())?;
+    f.sync_all()?;
+    Ok(json!({
+        "salida": salida.display().to_string(),
+        "bytes": texto.len(),
+        "fps": fps,
+        "objetos": escena.objetos.len(),
+        "triangulos": escena.triangulos(),
+        "inventario": {
+            "conserva": inventario.conserva,
+            "transforma": inventario.transforma,
+            "abstiene": inventario.abstiene,
+            "digest": inventario.digest,
+        },
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1724,5 +1772,33 @@ mod tests {
             }),
             "{motivos:?}"
         );
+    }
+
+    #[test]
+    fn exportar_gltf_convierte_primitivas_y_no_sobrescribe() {
+        let dir = std::env::temp_dir().join(format!(
+            "edit-panel3d-gltf-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let salida = dir.join("pieza.gltf");
+        let informe = exportar_pieza_gltf(&pieza_demo(), 30.0, &salida).unwrap();
+        assert_eq!(informe["objetos"], 2);
+        assert!(informe["triangulos"].as_u64().unwrap() > 1000, "{informe}");
+        let transforma = informe["inventario"]["transforma"].to_string();
+        assert!(transforma.contains("convertida a malla"), "{transforma}");
+        assert!(!informe["inventario"]["digest"].as_str().unwrap().is_empty());
+        let texto = std::fs::read_to_string(&salida).unwrap();
+        let doc: Value = serde_json::from_str(&texto).unwrap();
+        assert_eq!(doc["asset"]["version"], "2.0");
+        assert!(doc["meshes"].as_array().is_some_and(|m| m.len() == 2), "meshes glTF");
+        // Segunda escritura sobre la misma salida: rechazo nombrado.
+        let err = exportar_pieza_gltf(&pieza_demo(), 30.0, &salida).unwrap_err();
+        assert!(err.to_string().contains("ya existe"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

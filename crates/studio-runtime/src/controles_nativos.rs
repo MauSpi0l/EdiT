@@ -373,7 +373,14 @@ impl ControlGenAudio {
                     texto: self.texto.clone(),
                     controles,
                     semilla: self.semilla,
-                    neuronal: false,
+                    neuronal: true,
+                    // La emoción del control viaja libre en el
+                    // perfil abierto (sin rechazar tipos de voz).
+                    perfil: Some(serde_json::json!({
+                        "catalogo_id": "luma-clara",
+                        "velocidad": self.velocidad,
+                        "emocion": self.emocion,
+                    })),
                 }
             }
             DominioSonido::Foley => {

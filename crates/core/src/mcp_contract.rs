@@ -17,15 +17,18 @@
 //! journal v2 `Edit` tipado): este módulo no ejecuta ni finge.
 
 /// Versión del contrato compartido. Sube cuando cambia el catálogo.
-pub const CONTRACT_V: u32 = 3;
+pub const CONTRACT_V: u32 = 4;
 /// Ops máximas por lote/plan en ambas superficies.
 pub const MAX_OPS: usize = 64;
 /// Presupuesto editorial: 2 h a 60 fps (Clock::MAX_SECONDS del nativo).
 pub const MAX_FRAME: i64 = 432_000;
 /// Ids de item/track en el journal v2 (`valid_id`).
 pub const MAX_ID_CHARS: usize = 128;
-/// Texto de parámetro (ParamValue::Text).
-pub const MAX_TEXT_CHARS: usize = 4096;
+/// Texto de parámetro (ParamValue::Text). 32768: los payloads JSON
+/// journalados de dominios (escena de precomposición Motion, grafo
+/// VFX nodal, modificadores 3D, cola de entrega) superan 4096 en
+/// uso real; el límite sigue acotando journal y tokens por param.
+pub const MAX_TEXT_CHARS: usize = 32768;
 /// Números por parámetro array (ParamValue::Nums).
 pub const MAX_NUMS: usize = 1024;
 /// Magnitud máxima de un número de parámetro genérico.
@@ -179,7 +182,7 @@ pub fn media_budget(enabled: bool, requested: Option<u64>) -> usize {
 pub const PARAM_DOMAINS: &[&str] = &[
     "color", "audio", "motion", "vfx", "3d", "export", "mezcla", "subtitulos", "meta", "intent",
     "memoria", "eval", "plan", "perception", "sem", "ref", "research", "cap", "budget", "rev",
-    "exec", "timeline", "proyecto",
+    "exec", "timeline", "proyecto", "voz",
 ];
 
 /// Rango numérico conocido por (dominio, nombre, mínimo, máximo,
@@ -210,7 +213,12 @@ pub const PARAM_SPECS: &[(&str, &str, f64, f64, &str)] = &[
     ("motion", "opacity", 0.0, 1.0, "alpha"),
     ("vfx", "opacidad", 0.0, 1.0, "alpha"),
     ("timeline", "speed", -16.0, 16.0, "x"),
+    ("timeline", "velocidad", -16.0, 16.0, "x"),
     ("meta", "rating", 0.0, 5.0, "stars"),
+    // Voz abierta: el rango es el útil tras acotar declarado en
+    // au.voice (pedir fuera no rechaza: se acota y se nombra).
+    ("voz", "velocidad", 0.5, 2.0, "x"),
+    ("voz", "semitonos", -12.0, 12.0, "st"),
 ];
 
 /// ¿Es `name` un parámetro numérico conocido en algún dominio?
@@ -316,8 +324,8 @@ const fn op(
 pub const OPS: &[OpSpec] = &[
     // Edición / timeline
     op("ed.trk+", "ed", Perm::Write, true, "aplica", "add_video_track|add_dialogue_track", ""),
-    op("ed.trk-", "ed", Perm::Confirm, true, "aplica", "-", "puente RemoveTrack con confirm y undo; nativo sin remove_track tipado: abstencion nombrada, insumo op Edit nueva"),
-    op("ed.rename", "ed", Perm::Write, true, "aplica", "-", "puente params timeline|track:t|name con consumidor en shell/estado; nativo sin nombre de pista en documento (set_param no lo pinta): abstencion nombrada"),
+    op("ed.trk-", "ed", Perm::Confirm, true, "aplica", "remove_track", "quitar pista con clips: puente RemoveTrack cf; nativo remove_track preview+commit (titulos propios con su clip, companero enlazado desenlazado declarado; bloqueados/storyline/conexiones abstienen); undo exacto"),
+    op("ed.rename", "ed", Perm::Write, true, "aplica", "rename_track", "nombre visible de pista: puente params timeline|track:t|name; nativo Track.name en documento (id estable), status/percepcion/OTIO lo pintan; name null retira"),
     op("ed.import", "ed", Perm::Write, true, "aplica", "-", "puente: probe real + AddAsset journalado deshacible en el puente local del operador; nativo: registro de media operador (ed.media), ningun path por RPC"),
     op("au.trk", "au", Perm::Write, true, "aplica", "set_mix", "puente params audio|track:t|gain_db/pan/mute/solo con consumidor mezcla; nativo strips de la mezcla canonica via set_mix"),
     op("ed.ins", "ed", Perm::Write, true, "aplica", "insert_media|insert_audio", "nativo exige asset ya registrado (source_sha256)"),
@@ -330,16 +338,16 @@ pub const OPS: &[OpSpec] = &[
     op("ed.roll", "ed", Perm::Write, true, "aplica", "roll_video", ""),
     op("ed.slip", "ed", Perm::Write, true, "aplica", "slip_video", ""),
     op("ed.slide", "ed", Perm::Write, true, "aplica", "slide_video", ""),
-    op("ed.dup", "ed", Perm::Write, true, "aplica", "-", "nativo: sin duplicar clip tipado (duplicate_sequence es otra cosa); insumo: op Edit nueva"),
+    op("ed.dup", "ed", Perm::Write, true, "aplica", "duplicate_video", "duplicar clip en destino libre: nativo copia dialogo enlazado a:{new_id}, titulos y efectos color/motion/roto re-ligados, copia desbloqueada; matte/projective abstienen nombrados"),
     op("ed.mark", "ed", Perm::Write, true, "aplica", "index_marker", ""),
     op("ed.trans", "ed", Perm::Write, true, "aplica", "set_transition", "puente journala params; nativo spec tipada dissolve/morph"),
     op("ed.speed", "ed", Perm::Write, true, "aplica", "-", "puente: v constante o ramp [[frame,rate]..] curva tau consumida en preview visor y export; nativo: sin retime tipado en Edit, retime_edit derivado constante"),
-    op("ed.sel", "ed", Perm::Write, true, "aplica", "-", "seleccion/playhead compartidos viven en params del puente; nativo no los journala"),
-    op("ed.lift", "ed", Perm::Confirm, true, "aplica", "-", "lift de rango multi-pista (deja hueco, parte clips en bordes); nativo: selection_action lift por clips, sin rango unico"),
-    op("ed.extract", "ed", Perm::Confirm, true, "aplica", "ripple_range", "extract de rango multi-pista (cierra hueco en pistas nombradas); nativo RippleRange equivalente"),
-    op("org.tag", "org", Perm::Write, true, "aplica", "-", "clasificacion de tomas: rating 0..5 y etiquetas por asset en params meta; nativo sin clasificacion tipada"),
-    op("org.save", "org", Perm::Write, true, "aplica", "-", "coleccion inteligente guardada como regla en params meta; se evalua en org.query, nunca lista congelada"),
-    op("org.query", "org", Perm::Read, false, "lee", "-", "biblioteca: filtra assets (audio/usado/duracion/rating/etiqueta/texto), duplicados por huella/ruta y relaciones asset->clips; lectura sin journal"),
+    op("ed.sel", "ed", Perm::Write, true, "aplica", "set_selection", "seleccion/playhead compartidos: mismas claves proyecto|selection/playhead journaladas en puente y nativo; nativo valida clip existente y playhead en secuencia, status/percepcion los leen"),
+    op("ed.lift", "ed", Perm::Confirm, true, "aplica", "lift_range", "lift de rango multipista deja hueco y parte clips en bordes solo en pistas nombradas: puente cf; nativo lift_range preview+commit, dialogo enlazado/titulos siguen al clip"),
+    op("ed.extract", "ed", Perm::Confirm, true, "aplica", "ripple_range", "extract de rango multipista cierra hueco solo en pistas nombradas: puente cf; nativo ripple_range preview+commit (duracion global/musica intactas)"),
+    op("org.tag", "org", Perm::Write, true, "aplica", "project_ecap", "clasificacion de tomas rating 0..5/etiquetas por asset en params meta; nativo project_ecap con asset=sha256 registrado (validado antes de journalar)"),
+    op("org.save", "org", Perm::Write, true, "aplica", "project_ecap", "coleccion inteligente como regla en params meta en ambas superficies; se reevalua en org.query, nunca lista congelada; regla null borra"),
+    op("org.query", "org", Perm::Read, false, "lee", "project_ecap", "biblioteca: filtra assets (audio/usado/duracion/rating/etiqueta/texto), duplicados y relaciones asset->clips; nativo usos [track_id,item_id] y duracion available_samples/48000 (null si no consta)"),
     op("ed.media", "ed", Perm::Operator, false, "-", "register_media|replace_with_derivative", "registro de media = operador local; ningun RPC lo concede"),
     // Journal
     op("jr.undo", "jr", Perm::Write, true, "aplica", "action:undo", "va solo en el lote"),
@@ -357,10 +365,11 @@ pub const OPS: &[OpSpec] = &[
     op("au.adj", "au", Perm::Write, true, "aplica", "set_mix", "puente params gain_db/pan/lufs con rango; nativo mezcla canonica del documento"),
     op("au.bus", "au", Perm::Write, true, "aplica", "set_mix", "buses dialogue/music/effects/master, grafo de inserts (restauracion/reverb/true_peak/ganancia/eq/compresor/puerta), sends y automatizacion, stereo|5.1 en nativo"),
     op("au.mix", "au", Perm::Write, true, "-", "set_mix", "puente: mezcla por params au.bus, no el objeto Mix"),
+    op("au.voice", "au", Perm::Write, true, "aplica", "project_ecap", "EdiT Voice/Kokoro abierto: catalogo 20 perfiles (project_catalog voces) o cualquier catalogo_id/mezcla/emocion/acento/extra sin rechazar tipos de voz; journala params voz|tgt|* (mezcla/velocidad/semitonos/emocion) con undo y con texto/out sintetiza WAV+recibo (Kokoro-82M Apache-2.0 si el modelo esta instalado; si no, fallback formantes declarado en el recibo, nunca otra voz en silencio)"),
     // Motion / títulos
     op("mo.adj", "mo", Perm::Write, true, "aplica", "set_motion", "puente params; nativo Motion tipado+source_sha256"),
     op("mo.kf", "mo", Perm::Write, true, "aplica", "set_motion", "keyframes por canal en nativo (channels/curves)"),
-    op("mo.layer", "mo", Perm::Write, true, "aplica", "create_title|set_title_style|set_title_text", "puente params layer:id texto JSON o campos tipo/color/opacidad/x/y/ancho/alto/texto -> capas_motion; nativo capas tipadas; escena Motion con padres (jerarquia) y repetidores por capa en el payload de escena"),
+    op("mo.layer", "mo", Perm::Write, true, "aplica", "create_title|set_title_style|set_title_text", "puente params layer:id texto JSON o campos tipo/color/opacidad/x/y/ancho/alto/texto -> capas_motion; nativo capas tipadas; escena Motion con padres (jerarquia), repetidores y precomposiciones (motion|proyecto|precomp:<id>=Scene JSON, layer:<id>:precomp/desplazamiento_tiempo/escala_tiempo) en preview/export; curvas Bezier por clave layer:<id>:kf:<prop>@<frame>=[v,x1,y1,x2,y2]"),
     op("mo.motion", "mo", Perm::Write, true, "-", "set_motion", "puente: motion por params mo.adj/mo.kf"),
     // VFX
     op("vx.adj", "vx", Perm::Write, true, "aplica", "set_roto_mask|set_raster_mask|set_contour_mask|set_temporal_mask|set_projective_placement", "mascaras/colocacion tipadas+source_sha256+evidencia en nativo"),
@@ -378,17 +387,17 @@ pub const OPS: &[OpSpec] = &[
     op("ed.assembly", "ed", Perm::Write, true, "-", "assembly|splice|splice_batch", "montaje/splice tipado atomico; puente ed.ins/ed.rm por clip"),
     op("ed.replace", "ed", Perm::Write, true, "-", "replace_video", "reemplazar fuente del clip tipado (asset registrado); puente ed.rm+ed.ins"),
     op("ed.candidatos", "ed", Perm::Write, true, "-", "set_candidatos_montaje|evento_rama_montaje", "candidatos/ramas de montaje en el documento; puente plan/memoria ECAP no equivalen"),
-    op("vx.node", "vx", Perm::Write, true, "aplica", "-", "puente params node:id tipo/cantidad/color/pluma o JSON -> efectos/fx_clip/grano; nativo grafo sin op Edit suelta; grafo VFX tipado con puertos imagen/mascara/escalar/trayectoria/profundidad/normal y nodos reluz/DOF"),
+    op("vx.node", "vx", Perm::Write, true, "aplica", "-", "puente params node:id tipo/cantidad/color/pluma o JSON -> efectos/fx_clip/grano; nativo grafo sin op Edit suelta; grafo VFX tipado journalado vfx|proyecto|grafo={nodos:[{id,operacion:{op,..},entradas}],salida} ejecutado por canal RGB lineal en preview/export; puertos imagen/mascara/escalar/trayectoria/profundidad/normal, solo entrada externa imagen se alimenta (profundidad/normal abstienen nombradas, no se inventan)"),
     op("vx.matte", "vx", Perm::Write, true, "-", "set_graphic_matte|set_temporal_mask|set_projective_placement", "puente: sin matte tipado con evidencia sha"),
     // 3D
     op("d3.adj", "d3", Perm::Write, true, "aplica", "set_scene_program", "puente params; nativo programa de escena tipado"),
-    op("d3.obj", "d3", Perm::Write, true, "aplica", "set_scene_program", "puente params obj:id primitiva/material/pos/escala o JSON -> escenas3d; nativo objetos en programa de escena; malla editable (subdividir/extruir cara/proporcional) como Geometria::Malla en escenas3d"),
+    op("d3.obj", "d3", Perm::Write, true, "aplica", "set_scene_program", "puente params obj:id primitiva/material/pos/escala o JSON -> escenas3d; nativo objetos en programa de escena; malla editable: seleccion {vertices,caras} validada + pila modificadores JSON [subdividir|extruir_cara|proporcional|bisel|espejo] no destructiva sobre la primitiva -> Geometria::Malla en preview/export; export glTF de pieza por CLI panel3d-gltf (primitivas convertidas declaradas en inventario, sin sobrescribir)"),
     op("d3.scene", "d3", Perm::Write, true, "-", "set_scene_program", "puente: escena por params d3.obj (primitivas agrupadas por rango, camara/luz por defecto declaradas)"),
     // Subtítulos / exportación
     op("sub.cue", "ex", Perm::Write, true, "aplica", "set_subtitle_cues", "cues del documento con undo y pista mov_text en nativo"),
-    op("ex.out", "ex", Perm::Write, false, "aplica", "-", "con out: entrega real consumiendo params con recibo/QC/sha256 en entregas/; con n/v journala preset/params"),
+    op("ex.out", "ex", Perm::Confirm, false, "aplica", "project_ecap", "con out: entrega real local en entregas/ sin sobrescribir ni publicar, recibo/QC/sha256 (puente consume params; nativo preset entrega_propia o MP4 render_program completo, draft abstiene nombrado); con cola:[{out,preset?,draft?}] o cola:true (journalada export|proyecto|cola) cola secuencial con manifiesto recuperable sha256; canales 2|5.1 (5.1 upmix declarado solo master_y4m_wav/png_wav, comprimido abstiene nombrado); vfr PTS muestras48k solo mp4/mov/mkv distribucion sin B-frames ni bitrate fijo; QC de senal re-decodificado en distribucion/webm (hdr/hevc abstencion declarada si el decoder no casa); con n/v journala preset/params; va solo, base_rev actual"),
     // Percepción y estado (lectura medida)
-    op("perception.get", "perc", Perm::Read, false, "lee", "project_perception", "lv0..6; pixeles/scopes/loudness/beats medidos o abstencion nombrada; lv3 imagenes PNG reales y lv5 fragmento frames+WAV como content blocks MCP acotados (media/media_bytes/frag_s)"),
+    op("perception.get", "perc", Perm::Read, false, "lee", "project_perception", "lv0..6; pixeles/scopes/loudness/beats medidos o abstencion nombrada; lv3 imagenes PNG reales y lv5 fragmento frames+WAV como content blocks MCP acotados (media/media_bytes/frag_s); cache de evidencias unica (douno_core::evidencia_cache) entre sesiones verificada sha256 en puente y nativo: puente ev=[sha,bytes,cache,r_ev] con have omite lo que el cliente ya tiene y ev_sha recupera verificado; nativo cache:hit|miss|corrupta re-medida"),
     op("project.status", "jr", Perm::Read, false, "lee", "project_status", "revision, tracks, items con source_sha256, lock, undo/redo"),
     op("project.catalog", "jr", Perm::Read, false, "lee", "project_catalog", "este catalogo unico + digest + rangos"),
     // ECAP: semantica compartida douno_core::ecap (puente edit_ecap,
@@ -397,9 +406,9 @@ pub const OPS: &[OpSpec] = &[
     op("research.note", "ecap", Perm::Write, true, "aplica", "project_ecap", "puente: registro estructurado titulo/texto/fuente/conf/decision en params+memoria operativa (EdiT sin red, nunca proc=medido) o legado n/v; nativo: legado n/v journalado (douno_core::ecap)"),
     op("research.query", "ecap", Perm::Read, false, "lee", "project_ecap", "consulta compacta sobre memoria del proyecto; puente ordena research/ref(AV Signature)/sem estructurados + legado + catalogo, nativo hits params + catalogo; lo externo se registra con research.note"),
     op("research.get", "ecap", Perm::Read, false, "lee", "-", "puente: registros research.* compactos o uno completo por id; nativo sin registros estructurados (research.query sobre params)"),
-    op("ref.profile", "ecap", Perm::Write, true, "aplica", "-", "puente: AV Signature medida desde asset registrado (ritmo/cortes/paleta/loudness/evidencias, rasgos adaptar/descartar) journalada troceada+memoria audiovisual, sin copiar contenido; nativo sin assets que medir (ref.get lee params)"),
-    op("ref.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "puente: decision adaptar/descartar/observar por rasgo de una firma (id+rasgo+decision) o legado n/v; nativo: legado n/v en params ref|proyecto|n"),
-    op("ref.get", "ecap", Perm::Read, false, "lee", "project_ecap", "puente: firmas AV compactas, una completa por id, + params ref legados; nativo: params ref|*"),
+    op("ref.profile", "ecap", Perm::Write, true, "aplica", "project_ecap", "AV Signature medida desde asset registrado en ambas superficies (ritmo/cortes/paleta/loudness/evidencias, rasgos adaptar/descartar) journalada troceada+memoria audiovisual, sin copiar contenido; sin material real abstiene nombrado"),
+    op("ref.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "decision adaptar/descartar/observar por rasgo de firma (id+rasgo+decision) o legado n/v, en puente y nativo"),
+    op("ref.get", "ecap", Perm::Read, false, "lee", "project_ecap", "firmas AV compactas, una completa por id, + params ref legados, en puente y nativo; puente con evidencia cacheada sha256 persistente (ev/have omite, ev_sha recupera verificado, misma cache unica de evidencias)"),
     op("intent.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "meta viva + campos + protegidos en params intent|proyecto|* en ambas; protegida abstiene en toda ruta"),
     op("intent.get", "ecap", Perm::Read, false, "lee", "project_ecap", "meta + protegidos y sus valores"),
     op("sem.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "puente: persona/evento/relacion narrativa/objeto/accion/lugar/escena suministrados con procedencia/confianza/decision/evidencia temporal, o legado tgt/n/v; nativo: legado tgt/n/v; nunca inventadas"),
@@ -413,7 +422,7 @@ pub const OPS: &[OpSpec] = &[
     op("eval.q", "ecap", Perm::Read, false, "lee", "project_ecap", "Q=wiI+wrR+wnN+weE+wtT-wcC, I..C o dims dim22 completos; store=1 journala eval|proyecto|q+q_detalle en ambas"),
     op("rev.delta", "ecap", Perm::Write, true, "aplica", "project_ecap", "direccion incremental: solo variables que cambian, protegidos abstienen sin allow_partial, sin cambio no journala; params color/audio/... en nativo no sustituyen el programa tipado de render"),
     op("budget.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "tk_max en params budget|proyecto|tk_max en ambas; puente: sobre el limite integral mutaciones/percepcion lv>=2 se bloquean, lecturas y budget.set nunca"),
-    op("budget.get", "ecap", Perm::Read, false, "lee", "project_ecap", "puente: libro integral token_ledger por fase (catalogo/estado/delta/percepcion texto+media/plan/ecap/herramienta/razonamiento/reporte), formulas declaradas y reporte compacto, persistido; nativo: tk_max journalado + contadores bytes/~tk de esta sesion MCP"),
+    op("budget.get", "ecap", Perm::Read, false, "lee", "project_ecap", "puente: libro integral token_ledger por fase (catalogo/estado/delta/percepcion texto+media/plan/ecap/herramienta/razonamiento/reporte), formulas declaradas, reporte compacto y stats ev_cache, persistido; medido y razonamiento declarado siempre separados (sin reporte = sin_reportar, total parcial); nativo: tk_max journalado + contadores bytes/~tk de esta sesion MCP"),
     op("budget.usage", "ecap", Perm::Write, false, "aplica", "-", "puente: usage declarado por el agente {input_tk?,output_tk?,razonamiento_tk?,fuente}; solo razonamiento suma al total integral, nunca inventado; nativo sin ledger de sesion IA"),
 ];
 
@@ -469,6 +478,9 @@ pub fn digest() -> String {
     eat(&format!(
         "media|{MAX_MEDIA_BYTES}|{MAX_FRAGMENT_FRAMES}|{MAX_FRAGMENT_S}|{MEDIA_FRAME_W}|{MEDIA_FRAGMENT_W}"
     ));
+    for voz in crate::voz_catalogo::CATALOGO_VOCES {
+        eat(&format!("voz|{}|{}|{}", voz.id, voz.mezcla, voz.velocidad_base));
+    }
     format!("{h:016x}")
 }
 
@@ -499,7 +511,14 @@ mod tests {
                      "sem.set", "plan.set", "budget.set", "budget.get", "exec.log"] {
             assert_eq!(op_spec(code).unwrap().nativo, "project_ecap", "{code} sin nativo");
         }
-        assert_eq!(op_spec("ex.out").unwrap().perm, Perm::Write);
+        assert_eq!(op_spec("ex.out").unwrap().perm, Perm::Confirm);
+        // Paridad nativa fase 2: lift/extract/dup/sel/trk-/rename/org/ref/ex ejecutan en nativo.
+        for (code, token) in [("ed.lift","lift_range"),("ed.extract","ripple_range"),
+            ("ed.dup","duplicate_video"),("ed.sel","set_selection"),("ed.trk-","remove_track"),
+            ("ed.rename","rename_track"),("org.tag","project_ecap"),("org.save","project_ecap"),
+            ("org.query","project_ecap"),("ex.out","project_ecap"),("ref.profile","project_ecap")] {
+            assert_eq!(op_spec(code).unwrap().nativo, token, "{code} sin ejecucion nativa");
+        }
         assert_eq!(op_spec("ed.media").unwrap().perm, Perm::Operator);
         assert_eq!(op_spec("ed.rm").unwrap().perm, Perm::Confirm);
     }

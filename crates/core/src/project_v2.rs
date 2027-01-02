@@ -50,6 +50,11 @@ pub struct Item {
 #[serde(deny_unknown_fields)]
 pub struct Track {
     pub id: String,
+    /// Nombre visible de la pista (`ed.rename` nativo): el `id` es la
+    /// identidad estable que referencian clips/mezcla/conexiones y
+    /// nunca cambia al renombrar. Ausente en journals previos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub role: Role,
     pub items: Vec<Item>,
 }
@@ -104,6 +109,11 @@ impl Sequence {
         for t in &self.tracks {
             if t.id.is_empty() || !tracks.insert(&t.id) {
                 return Err("duplicate track".into());
+            }
+            if t.name.as_ref().is_some_and(|n| {
+                n.trim().is_empty() || n.chars().count() > 128 || n.chars().any(char::is_control)
+            }) {
+                return Err("invalid track name".into());
             }
             let mut end = 0;
             for c in &t.items {

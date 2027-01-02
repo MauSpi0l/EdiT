@@ -764,6 +764,78 @@ aside.r{overflow-x:hidden}.sec{min-width:0}.prop{min-width:0}
  .tl-tools .right{display:none}.tl-fit{display:none}
  footer{gap:10px}nav button{font-size:11px}
 }
+
+/* ══ fase2 · organización / lift-extract / rampa / detach ════════════
+   Panel de organización (rating, etiquetas, colecciones inteligentes
+   evaluadas en vivo, sin-uso/duplicados), rango lift/extract con
+   confirmación en dos pasos, rampa de velocidad τ por clip y panel
+   desacoplado a otra ventana/monitor sincronizado (BroadcastChannel
+   + respaldo localStorage). Fullscreen por panel ya existía. */
+.orgstars{display:flex;gap:2px;align-items:center}
+.orgstars button{font-size:17px;line-height:1;color:var(--dim);padding:2px 3px}
+.orgstars button.on{color:var(--lime)}
+.orgstars button:hover{color:var(--txt)}
+.tagchips{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0}
+.tagchip{display:inline-flex;gap:5px;align-items:center;background:var(--g3);
+ border:1px solid var(--line2);border-radius:999px;padding:3px 5px 3px 9px;
+ color:var(--txt);font-size:11px;font-weight:650}
+.tagchip button{color:var(--dim);padding:0 3px}.tagchip button:hover{color:var(--coral)}
+.tagadd{display:flex;gap:5px}.tagadd input{flex:1;min-width:0;background:var(--g2);
+ border:1px solid var(--line);border-radius:3px;color:var(--txt);padding:6px 8px;outline:none}
+.tagadd input:focus{border-color:var(--blue)}
+.orgbadge{font:700 9.5px var(--f-m);color:var(--lime);letter-spacing:.04em}
+.orgrow{display:flex;gap:7px;align-items:center;width:100%;text-align:left;
+ padding:6px 7px;border-radius:3px;border:1px solid transparent;color:var(--mut)}
+.orgrow:hover{background:var(--g2);color:var(--txt)}
+.orgrow.on{background:#1b1d3d;border-color:var(--blue);color:var(--paper)}
+.orgrow .nm{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:650}
+.orgrow .cnt{font:700 10px var(--f-m);color:var(--dim)}
+.orgrow .del{color:var(--dim);padding:2px}.orgrow .del:hover{color:var(--coral)}
+.rangegrid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0}
+.rangegrid .btn{padding:8px 6px}
+.rangegrid .btn.arm{background:var(--coral);border-color:var(--coral);color:#14100e;font-weight:800}
+canvas.rampgraph{width:100%;height:104px;background:var(--g0);border:1px solid var(--line);
+ border-radius:3px;cursor:crosshair;touch-action:none}
+.ramppoints{display:grid;gap:4px;margin-top:6px}
+.ramppoint{display:grid;grid-template-columns:26px 1fr 1fr 24px;gap:4px;align-items:center;
+ color:var(--dim);font:10px var(--f-m)}
+.ramppoint input{width:100%;min-width:0;background:var(--g2);border:1px solid var(--line);
+ border-radius:2px;color:var(--txt);font-family:var(--f-m);font-size:11px;padding:4px 5px;outline:none}
+.ramppoint input:focus{border-color:var(--blue)}
+.ramppoint button{color:var(--dim)}.ramppoint button:hover{color:var(--coral)}
+.speedpresets{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0}
+.speedpresets button{background:var(--g2);border:1px solid var(--line);border-radius:3px;
+ color:var(--mut);font:700 11px var(--f-m);padding:5px 8px}
+.speedpresets button:hover{color:var(--txt);background:var(--g3)}
+.speedpresets button.on{background:var(--paper);color:#111;border-color:var(--paper)}
+.clip .cspeed{position:absolute;left:5px;bottom:3px;z-index:2;font:700 9.5px var(--f-m);
+ color:#111;background:var(--lime);padding:0 4px;border-radius:2px;pointer-events:none}
+.tl-tools button.rangbtn{font-weight:750;color:var(--mut);padding:0 7px}
+.tl-tools button.rangbtn.arm{background:var(--coral);color:#14100e}
+#detachBar{display:none;align-items:center;gap:10px;padding:6px 12px;
+ background:var(--paper);color:#111;font-size:12px;font-weight:650}
+#detachBar .sp{flex:1}
+#detachBar button{font-weight:800;color:var(--blue-d)}
+body.detach #detachBar{display:flex}
+body.detach header,body.detach footer{display:none}
+body.detach-left .syncbar,body.detach-right .syncbar,body.detach-viewer .syncbar,
+body.detach-timeline .syncbar{display:none}
+body.detach-left main{grid-template-columns:1fr 0 0}
+body.detach-left .stage,body.detach-left aside.r,body.detach-left .grip,
+body.detach-left .timeline{display:none}
+body.detach-right main{grid-template-columns:0 0 1fr}
+body.detach-right .stage,body.detach-right aside.l,body.detach-right .grip,
+body.detach-right .timeline{display:none}
+body.detach-viewer main{grid-template-columns:0 1fr 0}
+body.detach-viewer aside.l,body.detach-viewer aside.r,body.detach-viewer .grip,
+body.detach-viewer .timeline,body.detach-viewer .transport{display:none}
+body.detach-timeline main{display:none}
+body.detach-timeline .timeline{flex:1;height:auto!important;min-height:0}
+body.detach aside.l,body.detach aside.r{overflow:auto}
+#fotoLabel{display:none;position:fixed;left:12px;bottom:12px;z-index:99;
+ background:#000d;border:1px solid var(--lime);color:var(--lime);
+ font:700 11px var(--f-m);padding:6px 10px;border-radius:3px;pointer-events:none}
+#fotoLabel.on{display:block}
 </style></head>
 <body>
 <header>
@@ -783,6 +855,10 @@ aside.r{overflow-x:hidden}.sec{min-width:0}.prop{min-width:0}
     <button class="export" data-act="ir-exportar">Exportar</button>
   </div>
 </header>
+<div id="detachBar"><span id="detachBarTxt">Panel desacoplado</span><span class="sp"></span>
+  <button id="detachFull" title="Pantalla completa en este monitor">Pantalla completa</button>
+  <button id="detachClose" title="Cerrar esta ventana y volver a la principal">Volver</button></div>
+<div id="fotoLabel" aria-hidden="true"></div>
 <main id="main">
   <aside class="l" id="left" aria-label="Panel de proyecto"></aside>
   <div class="grip" id="gripL" title="Arrastrar para redimensionar"></div>
@@ -816,7 +892,7 @@ aside.r{overflow-x:hidden}.sec{min-width:0}.prop{min-width:0}
   <span id="footEngine" class="eng-local">● modo local</span>
   <button id="footJournal" title="Ver historial">journal · rev 0</button>
   <span id="footLog" class="hideS">listo</span>
-  <span id="footLayout" class="hideS"></span><button class="diagBtn" id="footDiag" title="Diagnóstico e IA/MCP (Ctrl+J)">Diagnóstico · IA</button><span style="margin-left:auto" class="hideS">Shell HTML v6 · proyecto/visor reales · ECAP · contrato unificado HTML=MCP=Rust</span>
+  <span id="footLayout" class="hideS"></span><button class="diagBtn" id="footDiag" title="Diagnóstico e IA/MCP (Ctrl+J)">Diagnóstico · IA</button><span style="margin-left:auto" class="hideS">Shell HTML fase2 · organización/lift-extract/rampa/detach · proyecto/visor reales · ECAP</span>
 </footer>
 <div id="toasts" aria-live="polite"></div>
 <script>
@@ -866,14 +942,24 @@ let S={
    cola:[],progreso:-1,preset:"MP4 máster"},
  tracks:[
   {id:"V2",n:"B-Roll",kind:"g",mute:false,lock:false,h:38,clips:[{id:"c1",n:"Rocas",s:8,d:26}]},
-  {id:"V1",n:"Principal",kind:"v",mute:false,lock:false,h:46,clips:[{id:"c2",n:"Desierto",s:2,d:34},{id:"c3",n:"Persona",s:38,d:28},{id:"c4",n:"Cactus",s:68,d:30}]},
+  {id:"V1",n:"Principal",kind:"v",mute:false,lock:false,h:46,clips:[{id:"c2",n:"Desierto",s:2,d:34,ramp:[[0,0.5],[0.5,1.5],[1,1]]},{id:"c3",n:"Persona",s:38,d:28},{id:"c4",n:"Cactus",s:68,d:30}]},
   {id:"T1",n:"Títulos",kind:"t",mute:false,lock:false,h:32,clips:[{id:"c5",n:"Fiesta de KAREN",s:14,d:22}]},
   {id:"A1",n:"Diálogo",kind:"a",mute:false,lock:false,h:42,clips:[{id:"c6",n:"Diálogo",s:2,d:96}]},
   {id:"A2",n:"Música",kind:"m",mute:false,lock:false,h:42,clips:[{id:"c7",n:"Viva la Vida",s:2,d:60},{id:"c8",n:"Viva la Vida 2",s:64,d:34}]}
  ],
  snap:true, linked:true, tlZoom:100, closedSec:{},
  libView:"grid", uiScale:1, scopeDock:true, ovTC:false, ovHist:false, kfOn:{},
- layoutPreset:"Contextual",dockUser:{},aiPlan:null
+ layoutPreset:"Contextual",dockUser:{},aiPlan:null,
+ /* fase2 · organización: rating/etiquetas por medio y colecciones
+    inteligentes como REGLA evaluada en vivo (org.tag/org.save del
+    contrato; nunca lista congelada). Vive en S: undo exacto. */
+ org:{rating:{"Desierto.mp4":5,"Persona.mp4":4,"Rocas.mp4":4},
+   tags:{"Desierto.mp4":["buena","apertura"],"Persona.mp4":["fiesta"]},
+   colecciones:[
+     {nombre:"Mejores",regla:{rating_min:4,tag:"buena"}},
+     {nombre:"Sin uso",regla:{usado:false}}],
+   activa:""},
+ rangeScope:"todas" /* lift/extract: todas | pista (seleccionada) */
 };
 const MEDIA=[["Desierto.mp4","00:42","4K","#77613c","Video","3840×2160 · 29.97 · HEVC · AAC",42,11],
 ["Persona.mp4","00:18","4K","#8a6a44","Video","3840×2160 · 29.97 · HEVC · AAC",18,23],
@@ -901,17 +987,18 @@ function commit(kind,label){
   $("#footLog").textContent=(label||kind)+" → journal rev "+rev+" → preview";
   syncUndoBtns();
   bridgeSend(undoStack[undoStack.length-1]);
+  detachBroadcast();
 }
 function intent(kind,label){beginEdit();commit(kind,label)}
 function restore(st){const playing=S.playing;S=clone(st);S.playing=playing;renderAll()}
 function undo(){const e=undoStack.pop();if(!e){toast("Nada que deshacer");return}
   redoStack.push(e);rev++;restore(e.before);
   $("#footJournal").textContent="journal · rev "+rev;$("#footLog").textContent="deshecho: "+e.label;syncUndoBtns();toast("Deshecho · "+e.label);
-  bridgeSend({rev,kind:"undo",label:"Deshacer: "+e.label,ws,space,after:snapState(),motorApplied:!!e._motorApplied})}
+  detachBroadcast();bridgeSend({rev,kind:"undo",label:"Deshacer: "+e.label,ws,space,after:snapState(),motorApplied:!!e._motorApplied})}
 function redo(){const e=redoStack.pop();if(!e){toast("Nada que rehacer");return}
   undoStack.push(e);rev++;restore(e.after);
   $("#footJournal").textContent="journal · rev "+rev;$("#footLog").textContent="rehecho: "+e.label;syncUndoBtns();toast("Rehecho · "+e.label);
-  bridgeSend({rev,kind:"redo",label:"Rehacer: "+e.label,ws,space,after:snapState(),motorApplied:!!e._motorApplied})}
+  detachBroadcast();bridgeSend({rev,kind:"redo",label:"Rehacer: "+e.label,ws,space,after:snapState(),motorApplied:!!e._motorApplied})}
 function syncUndoBtns(){$("#btnUndo").disabled=!undoStack.length;$("#btnRedo").disabled=!redoStack.length;
   $("#btnUndo").title=undoStack.length?"Deshacer: "+undoStack[undoStack.length-1].label+" (Ctrl+Z)":"Deshacer (Ctrl+Z)";
   $("#btnRedo").title=redoStack.length?"Rehacer: "+redoStack[redoStack.length-1].label+" (Ctrl+Mayús+Z)":"Rehacer (Ctrl+Mayús+Z)"}
@@ -1035,6 +1122,10 @@ function syncbarHTML(){
    <span>Playhead <b class="num">${fmtTC(S.t)}</b>${playheadInSel()?" · dentro de la selección":" · fuera de la selección"}</span>
    <button data-act="ir-seleccion" title="Mover el playhead a la selección">ir a selección</button>
    <button data-act="seleccionar-en-playhead" title="Seleccionar el clip bajo el playhead">seleccionar en playhead</button>
+   <span class="sep"></span>
+   <button data-act="detach-visor" title="Desacoplar el visor a otra ventana (arrástrala a otro monitor; sincronizada)">desacoplar visor</button>
+   <button data-act="detach-timeline" title="Desacoplar la timeline a otra ventana sincronizada">timeline ⧉</button>
+   <button data-act="pantallas" title="Multimonitor: detectar pantallas y colocar el visor en otra (Window Management si el navegador lo permite)">pantallas</button>
    <span class="right hideS">${space.toUpperCase()} · ${WS.find(w=>w[0]===ws)[1]} · journal rev ${rev}</span>`;
 }
 function scopeRailHTML(){
@@ -1209,9 +1300,89 @@ function rememberDock(){
 }
 
 /* ── Panel izquierdo por workspace ── */
+/* ── Organización (org.tag / org.save / org.query) ──────────────────
+   Rating 0–5 y etiquetas por medio; colección inteligente = regla
+   {rating_min, tag, texto, usado, tipo} reevaluada en cada render,
+   nunca lista congelada. Duplicados por nombre normalizado+duración;
+   sin uso = medio sin clip homónimo en la timeline. */
+const orgRating=n=>(S.org&&S.org.rating[n])||0;
+const orgTags=n=>(S.org&&S.org.tags[n])||[];
+function mediaUsado(m){
+  const base=m[0].replace(/\.(mp4|mov|jpg|wav|png)$/i,"").toLowerCase();
+  return S.tracks.some(t=>t.clips.some(c=>
+    c.n.replace(/ copia$| 2$/,"").toLowerCase()===base));
+}
+function orgMatch(m,regla){
+  if(!regla)return true;
+  if(regla.rating_min&&orgRating(m[0])<regla.rating_min)return false;
+  if(regla.tag&&!orgTags(m[0]).includes(regla.tag))return false;
+  if(regla.tipo&&m[4]!==regla.tipo)return false;
+  if(typeof regla.usado==="boolean"&&mediaUsado(m)!==regla.usado)return false;
+  if(regla.texto&&!(m[0]+" "+m[5]).toLowerCase().includes(regla.texto.toLowerCase()))return false;
+  return true;
+}
+function orgColeccionActiva(){
+  return (S.org.colecciones||[]).find(c=>c.nombre===S.org.activa)||null;
+}
+function orgDuplicados(){
+  const seen={},dups=[];
+  MEDIA.forEach(m=>{const k=m[0].toLowerCase().replace(/(_|-)?(copia|copy|final|v\d+)(?=\.)/,"")+"|"+m[6];
+    if(seen[k])dups.push([seen[k],m[0]]);else seen[k]=m[0]});
+  return dups;
+}
+function orgBadge(m){
+  const r=orgRating(m[0]),tg=orgTags(m[0]);
+  if(!r&&!tg.length)return "";
+  return `<span class="orgbadge">${r?"★".repeat(r):""}${tg.length?" "+tg.map(esc).join(" · "):""}</span>`;
+}
+function orgPanelHTML(){
+  const sel=S.sel.media,r=orgRating(sel),tg=orgTags(sel);
+  const sinUso=MEDIA.filter(m=>!mediaUsado(m));
+  const dups=orgDuplicados();
+  const todasTags=[...new Set(Object.values(S.org.tags).flat())].sort();
+  return `<h2>Organizar · ${esc(sel)}</h2>
+  <div class="sec"><h2>Clasificar toma · org.tag</h2>
+   <div class="orgstars" role="group" aria-label="Rating de ${esc(sel)}">
+    ${[1,2,3,4,5].map(n=>`<button data-rating="${n}" class="${n<=r?"on":""}"
+      aria-pressed="${n===r}" title="Rating ${n} de 5 (clic en el mismo lo borra)">★</button>`).join("")}
+    <span class="log">${r?r+" / 5":"sin rating"}</span></div>
+   <div class="tagchips">${tg.length?tg.map(t=>`<span class="tagchip">${esc(t)}
+     <button data-deltag="${esc(t)}" title="Quitar etiqueta ${esc(t)}" aria-label="Quitar ${esc(t)}">✕</button></span>`).join("")
+     :'<span class="log">Sin etiquetas todavía.</span>'}</div>
+   <div class="tagadd"><input id="tagInput" placeholder="Nueva etiqueta…" aria-label="Nueva etiqueta">
+    <button class="btn" data-act="org-tag-add">Añadir</button></div>
+   ${todasTags.length?`<div class="tagchips">${todasTags.filter(t=>!tg.includes(t)).map(t=>
+     `<button class="chip" data-addtag="${esc(t)}" title="Etiquetar ${esc(sel)} como ${esc(t)}">+ ${esc(t)}</button>`).join("")}</div>`:""}
+   <div class="log">Rating y etiquetas viajan al journal (undo exacto);
+   con puente son <b>org.tag</b> sobre el asset real.</div></div>
+  <div class="sec"><h2>Colecciones inteligentes · org.save</h2>
+   <button class="orgrow ${!S.org.activa?"on":""}" data-coleccion="">
+    <span class="nm">Toda la biblioteca</span><span class="cnt">${MEDIA.length}</span></button>
+   ${S.org.colecciones.map(c=>{const n=MEDIA.filter(m=>orgMatch(m,c.regla)).length;
+     return `<div class="orgrow ${S.org.activa===c.nombre?"on":""}" role="button" tabindex="0"
+       data-coleccion="${esc(c.nombre)}" title="Regla: ${esc(JSON.stringify(c.regla))} · se reevalúa en vivo">
+       <span class="nm">${esc(c.nombre)}</span><span class="cnt">${n}</span>
+       <button class="del" data-delcoleccion="${esc(c.nombre)}" title="Borrar colección ${esc(c.nombre)}">✕</button></div>`}).join("")}
+   <div class="tagadd" style="margin-top:6px">
+    <input id="colInput" placeholder="Nombre (regla: rating ≥4 + búsqueda actual)" aria-label="Nombre de la colección">
+    <button class="btn" data-act="org-save">Guardar regla</button></div>
+   <div class="log">Se guarda la <b>regla</b>, no la lista: si clasificas
+   otra toma, la colección la recoge sola (org.query la reevalúa).</div></div>
+  <div class="sec"><h2>Biblioteca · org.query</h2>
+   <div class="mrow"><span>Medios / usados / sin uso</span>
+    <b>${MEDIA.length} / ${MEDIA.length-sinUso.length} / ${sinUso.length}</b></div>
+   <div class="mrow"><span>Duplicados (nombre+duración)</span><b>${dups.length}</b></div>
+   ${sinUso.length?`<div class="log">Sin uso: ${sinUso.map(m=>esc(m[0])).join(" · ")}</div>`:""}
+   ${dups.length?`<div class="log">Duplicados: ${dups.map(d=>esc(d[0])+" ≈ "+esc(d[1])).join(" · ")}</div>`
+     :'<div class="log">Sin duplicados detectados por nombre+duración.</div>'}
+   <div class="btnrow"><button class="btn" data-act="org-solo-sin-uso">Ver sin uso</button>
+   <button class="btn" data-act="org-limpiar">Ver todo</button></div></div>`;
+}
 function mediaList(){
+  const col=orgColeccionActiva();
   let list=MEDIA.filter(m=>(S.filter==="Todo"||m[4]===S.filter)&&
-    (m[0]+" "+m[5]+" "+m[4]).toLowerCase().includes(S.query.toLowerCase()));
+    (!col||orgMatch(m,col.regla))&&
+    (m[0]+" "+m[5]+" "+m[4]+" "+orgTags(m[0]).join(" ")).toLowerCase().includes(S.query.toLowerCase()));
   if(S.sort==="Nombre")list.sort((a,b)=>a[0].localeCompare(b[0]));
   if(S.sort==="Tipo")list.sort((a,b)=>a[4].localeCompare(b[4]));
   if(!list.length)return `<div class="log">Sin resultados para «${esc(S.query)}».<br><button class="ghost" data-act="limpiar-busqueda">Limpiar búsqueda</button></div>`;
@@ -1221,7 +1392,7 @@ function mediaList(){
     title="${esc(m[0])} · ${esc(m[5])}">
     <canvas class="mthumb" data-thumb="${m[7]}" width="128" height="72"></canvas>
     <span class="mm"><span class="nm">${m[0]}</span>
-    <span class="sub2">${m[2]} · ${m[1]} · ${esc(m[5])}</span></span>
+    <span class="sub2">${m[2]} · ${m[1]} · ${esc(m[5])}</span>${orgBadge(m)}</span>
     <span class="lic">${ic(ico(m),16)}</span></button>`).join("");
   return `<div class="libgrid">`+list.map(m=>`<button class="thumb ${S.sel.media===m[0]?"sel":""}"
     data-media="${m[0]}" data-seed="${m[7]}" data-dur="${m[6]}" aria-pressed="${S.sel.media===m[0]}"
@@ -1231,7 +1402,7 @@ function mediaList(){
     <span class="hovermeta"><span class="htc">00:00</span><span>${m[4]}</span></span>
     <span class="scrubbar"></span>
     <span class="meta"><span class="nm">${m[0]}</span>
-    <span class="sub2">${esc(m[5])}</span></span></button>`).join("")+`</div>`;
+    <span class="sub2">${esc(m[5])}</span>${orgBadge(m)}</span></button>`).join("")+`</div>`;
 }
 function leftHTML(){
   const search=`<div class="search">${ic("search",16)}
@@ -1292,8 +1463,11 @@ function leftHTML(){
       :`<div class="log">Cola vacía. Elige un preset y añádelo, o entrega todo de una vez.</div>`)+
     `<div class="sec"><h2>Historial</h2><div class="log">Última entrega: MP4 máster<br>QC <b>correcto</b> · −14.0 LUFS</div></div>`;
   /* montaje / edición / color */
-  return `<div class="tabs" role="tablist">${["Medios","Proyecto","Efectos"].map(t=>
-    `<button data-tab="${t}" class="${S.leftTab===t?"on":""}" role="tab" aria-selected="${S.leftTab===t}">${t}</button>`).join("")}</div>
+  const tabs=`<div class="tabs" role="tablist">${["Medios","Proyecto","Efectos","Organizar"].map(t=>
+    `<button data-tab="${t}" class="${S.leftTab===t?"on":""}" role="tab" aria-selected="${S.leftTab===t}">${t}</button>`).join("")}</div>`;
+  if(S.leftTab==="Organizar")return tabs+orgPanelHTML()+
+    `<h2>${S.org.activa?"Colección · "+esc(S.org.activa):"Medios"}</h2>`+mediaList();
+  return tabs+`
   ${search}
   <div class="chips">${["Todo","Video","Foto","Audio"].map(f=>`<button class="chip ${S.filter===f?"on":""}" data-filter="${f}">${f}</button>`).join("")}
     <button class="chip" data-act="ordenar" title="Ordenar" style="display:inline-flex;gap:5px;align-items:center">${ic("sort",16)}${S.sort}</button></div>
@@ -1421,6 +1595,79 @@ function kfRow(){
      style="left:${t/DUR*100}%" title="Keyframe ${t}s · Alt+clic elimina" aria-label="Keyframe ${t} segundos"></button>`).join("")+`</div>
    <div class="btnrow"><button class="btn" data-act="kf-add">Añadir keyframe en cabezal</button>
    <button class="btn" data-act="kf-del" ${S.motion.kf.length?"":"disabled"}>Eliminar</button></div>`;
+}
+/* ── Rango lift/extract + velocidad/rampa τ (ed.lift/ed.extract/ed.speed)
+   Lift quita [entrada,salida) dejando hueco; extract lo quita cerrando
+   el hueco en el alcance. Ambos parten clips en los bordes, respetan
+   pistas bloqueadas, exigen confirmación en dos pasos (permiso
+   Confirm del contrato) y journalan con undo exacto.
+   Rampa: claves [x 0..1 local, rate −8..8] (0 = congelar, negativo =
+   reversa); τ integra dt/rate y declara la duración resultante. */
+let armRange=null; /* {op:"lift"|"extract", hasta:ms} confirmación */
+function rangoSeg(){return[Math.min(S.inP,S.outP),Math.max(S.inP,S.outP)]}
+function clipSpeedLabel(c){
+  if(c.ramp&&c.ramp.length)return "τ "+c.ramp.map(p=>p[1]+"×").join("→");
+  if(c.speed&&c.speed!==1)return c.speed+"×";
+  return "";
+}
+function rampTau(c){
+  const dur=c.d/100*DUR;
+  if(!c.ramp||!c.ramp.length)return{dur:dur/Math.abs(c.speed||1),nota:(c.speed||1)<0?"reversa":""};
+  if(c.ramp.some(p=>p[1]<=0))return{dur:null,nota:"congelar/reversa en la rampa: τ sin duración simple"};
+  let t=0;const N=200;
+  for(let i=0;i<N;i++){const x=(i+.5)/N;
+    let rate=c.ramp[c.ramp.length-1][1];
+    for(let j=1;j<c.ramp.length;j++){if(x<=c.ramp[j][0]){
+      const [x0,r0]=c.ramp[j-1],[x1,r1]=c.ramp[j];
+      rate=r0+(r1-r0)*((x-x0)/Math.max(1e-6,x1-x0));break}}
+    t+=dur/N/Math.max(.01,rate)}
+  return{dur:t,nota:""};
+}
+function rangoVelocidadHTML(clip){
+  const [a,b]=rangoSeg(),dur=b-a;
+  const arm=op=>armRange&&armRange.op===op&&Date.now()<armRange.hasta;
+  const c=clip||{n:"—",d:0};
+  const tau=clip?rampTau(clip):{dur:null,nota:""};
+  const ramp=clip&&clip.ramp?clip.ramp:[];
+  return sec("rango-vel","Rango · velocidad / rampa τ",
+   `<div class="log">Rango <b>${fmtTC(a)} → ${fmtTC(b)}</b> (${dur.toFixed(1)} s, marcas I/O) ·
+     alcance <b>${S.rangeScope==="pista"?"pista del clip":"todas las desbloqueadas"}</b></div>
+    <div class="rangegrid">
+     <button class="btn ${arm("lift")?"arm":""}" data-act="lift" title="Lift: quita el rango dejando hueco (;). Dos pulsaciones: la segunda confirma.">${arm("lift")?"Confirmar lift":"Lift · deja hueco"}</button>
+     <button class="btn ${arm("extract")?"arm":""}" data-act="extract" title="Extract: quita el rango cerrando el hueco ('). Dos pulsaciones: la segunda confirma.">${arm("extract")?"Confirmar extract":"Extract · cierra"}</button>
+    </div>
+    <div class="prop"><label>Alcance</label><div class="miniseg" style="flex:1" role="group" aria-label="Alcance del rango">
+      <button data-rangescope="todas" class="${S.rangeScope==="todas"?"on":""}" aria-pressed="${S.rangeScope==="todas"}">Todas</button>
+      <button data-rangescope="pista" class="${S.rangeScope==="pista"?"on":""}" aria-pressed="${S.rangeScope==="pista"}">Solo pista</button>
+    </div></div>
+    <div class="log">Parte clips en los bordes y respeta bloqueos.
+     Undo exacto; con puente es <b>ed.lift / ed.extract</b> con confirmación.</div>
+    <h2 style="margin-top:10px">Velocidad de ${esc(c.n)}</h2>
+    <div class="speedpresets" role="group" aria-label="Velocidad constante del clip">
+     ${[["-1","−100% reversa"],["0.25","25%"],["0.5","50%"],["1","100%"],["1.5","150%"],["2","200%"],["4","400%"]]
+       .map(([v,l])=>`<button data-clipspeed="${v}" class="${clip&&!clip.ramp&&(clip.speed||1)==+v?"on":""}"
+         aria-pressed="${!!clip&&!clip.ramp&&(clip.speed||1)==+v}">${l}</button>`).join("")}
+    </div>
+    <canvas class="rampgraph" id="rampGraph" aria-label="Rampa de velocidad: arrastra las claves (horizontal = posición en el clip, vertical = rate)"></canvas>
+    <div class="log">${ramp.length
+      ?"Rampa τ activa: "+ramp.map(p=>Math.round(p[0]*100)+"%→"+p[1]+"×").join(" · ")
+      :"Sin rampa: velocidad constante "+((clip&&clip.speed)||1)+"×. Aplica una preset o añade claves."}
+     ${tau.dur!==null?"<br>Duración resultante <b>"+tau.dur.toFixed(1)+" s</b> (τ = ∫dt/rate)."
+       :"<br>"+esc(tau.nota)}</div>
+    ${ramp.length?`<div class="ramppoints">${ramp.map((p,i)=>
+      `<div class="ramppoint"><span>P${i+1}</span>
+       <input data-ramp="${i}" data-axis="0" value="${Math.round(p[0]*100)}" aria-label="Clave ${i+1} posición %" title="Posición en el clip (%)">
+       <input data-ramp="${i}" data-axis="1" value="${p[1]}" aria-label="Clave ${i+1} rate" title="Rate (×, 0 congela, negativo reversa)">
+       <button data-delramp="${i}" title="Quitar clave ${i+1}" aria-label="Quitar clave ${i+1}">✕</button></div>`).join("")}</div>`:""}
+    <div class="btnrow">
+     <button class="btn" data-act="rampa-lenta-rapida">Lenta → rápida</button>
+     <button class="btn" data-act="rampa-rapida-lenta">Rápida → lenta</button>
+     <button class="btn" data-act="rampa-congelar">Congelar centro</button>
+     <button class="btn" data-act="rampa-add">+ Clave</button>
+     <button class="btn" data-act="rampa-quitar" ${ramp.length?"":"disabled"}>Sin rampa</button>
+    </div>
+    <div class="log">Arrastra las claves en la gráfica o escribe posición/rate.
+     Con puente es <b>ed.speed</b> con ramp [[frame,rate]…] consumida en visor y export.</div>`);
 }
 function rightHTML(){
   if(ws==="color")return stationBar("Color","corrección del clip seleccionado")+`<h2>Corrección · ${esc(S.sel.media)}</h2>
@@ -1599,6 +1846,7 @@ function rightHTML(){
   return `<h2>${ws==="montaje"?"Origen":"Clip seleccionado"}</h2>
   <div class="bigtitle">${esc(clip?clip.n:S.sel.media)}</div>
   <div class="log">${esc(S.sel.media)} · entrada <b>${S.inP}s</b> · salida <b>${S.outP}s</b></div>
+  ${rangoVelocidadHTML(clip)}
   ${sec("transformar","Transformar",
     prop("Escala","transform.escala",10,300,1,"%",0,true)+
     prop("Posición X","transform.x",-500,500,1,"px",0,true)+
@@ -1606,8 +1854,7 @@ function rightHTML(){
     prop("Rotación","transform.rot",-180,180,.5,"°",1,true)+
     prop("Opacidad","transform.opacidad",0,100,1,"%",0,true)+
     prop("Recorte","transform.recorte",0,40,1,"%"))}
-  ${sec("ritmo","Ritmo y velocidad",
-    prop("Velocidad","transform.velocidad",10,400,5,"%")+
+  ${sec("ritmo","Ritmo",
     prop("Estabilizar","transform.estabilizar",0,100,1,"%")+
     `<div class="suggest"><button data-act="cortar-beat"><b>${ic("music",16)}</b>Cortar al beat<span class="sub">139.7 BPM</span></button>
      <button data-act="ajustar-ritmo"><b>${ic("gauge",16)}</b>Ajustar escenas al ritmo</button></div>`)}
@@ -1637,6 +1884,8 @@ function tlToolsHTML(){
   <button data-act="ir-motion" title="Texto / Motion">${ic("text",16)}</button>
   <button data-act="duplicar-clip" title="Duplicar clip (Ctrl+D)">${ic("copy",16)}</button>
   <button data-act="borrar-clip" title="Eliminar clip (Supr)">${ic("trash",16)}</button><span class="sep"></span>
+  <button data-act="lift" class="rangbtn ${armRange&&armRange.op==="lift"?"arm":""}" title="Lift del rango I/O: quita dejando hueco (;) · dos pulsaciones confirman">${armRange&&armRange.op==="lift"?"¿Lift?":"Lift"}</button>
+  <button data-act="extract" class="rangbtn ${armRange&&armRange.op==="extract"?"arm":""}" title="Extract del rango I/O: quita cerrando el hueco (') · dos pulsaciones confirman">${armRange&&armRange.op==="extract"?"¿Extract?":"Extract"}</button><span class="sep"></span>
   <button data-act="iman" class="${S.snap?"on":""}" title="Imán" aria-pressed="${S.snap}">${ic("magnet",16)}</button>
   <button data-act="enlazar" class="${S.linked?"on":""}" title="Enlazar audio/video" aria-pressed="${S.linked}">${ic("link",16)}</button>
   <button data-act="marca-in" title="Entrada (I)">${ic("markerIn",16)}</button>
@@ -1670,6 +1919,7 @@ function tracksHTML(){
         title="${esc(c.n)} · ${cd.toFixed(1)}s${S.sel.clip===c.id?" · SELECCIÓN":""}${atPh?" · playhead encima":""} · arrastra para mover · bordes para recortar">
         <canvas class="clipmedia" data-clipmedia="${c.id}" data-kind="${t.kind}" data-seed="${[...c.n].reduce((a,ch)=>a+ch.charCodeAt(0),0)}"></canvas>
         <span class="hd l" data-hd="l"></span><span class="cn">${esc(c.n)}</span>
+        ${clipSpeedLabel(c)?`<span class="cspeed">${esc(clipSpeedLabel(c))}</span>`:""}
         <span class="cdur">${cd.toFixed(1)}s</span><span class="hd r" data-hd="r"></span></div>`}).join("")}
     </div>
     <div class="track-resize" data-trackresize="${t.id}" title="Arrastrar: altura de pista ${t.id}"></div>
@@ -1683,7 +1933,7 @@ function syncPlayhead(){
   const i=$("#tlInfo");if(i)i.textContent=fmtTC(S.t)+" / 00:01:00:00 · "+S.tracks.length+" pistas";
   const kf=$("#kfrow .ph");if(kf)kf.style.left=(S.t/DUR*100)+"%";
   const ov=document.querySelector("[data-ovtc]");if(ov)ov.textContent=fmtTC(S.t);
-  positionPhLine();scheduleRealFrame();
+  positionPhLine();scheduleRealFrame();detachBroadcast();
 }
 function positionPhLine(){
   const line=$("#phLine"),ruler=$("#ruler"),tl=$("#timeline"),tracks=$("#tracks");
@@ -1698,7 +1948,13 @@ function positionPhLine(){
 }
 /* ── Render ── */
 function renderAll(){
-  document.body.className=space==="douno"?"douno":"";
+  document.body.className=(space==="douno"?"douno":"")+
+    (DETACH?" detach detach-"+DETACH:"");
+  const db=$("#detachBarTxt");
+  if(db&&DETACH)db.textContent=(DETACH_NOMBRES[DETACH]||DETACH)+
+    " desacoplado · sincronizado con la ventana principal · arrástralo a otro monitor";
+  const fl2=$("#fotoLabel"),foto=Q.get("foto");
+  if(fl2){fl2.className=foto?"on":"";fl2.textContent=foto||""}
   document.documentElement.style.setProperty("--uiscale",S.uiScale);
   $("#nav").innerHTML=WS.map(w=>`<button data-ws="${w[0]}" class="${w[0]===ws?"on":""}"
     aria-current="${w[0]===ws}">${w[1]}</button>`).join("")+'<div id="ink"></div>';
@@ -1721,7 +1977,7 @@ function renderAll(){
   bindDynamic();applyPreview();syncPlayhead();syncUndoBtns();
   requestAnimationFrame(()=>{flipInk();segPill();drawGraphWires();drawNodeThumbs();drawBigScopes();drawCurve("curveColor",S.grade.curva,"#8B91F5");
     drawCurve("curveMotion",S.motion.curva,"#D9CBFA");drawScope();drawMeters();
-    drawThumbs();drawClipMedia();drawBigScopes();drawEQ();positionPhLine();applyRealFrame(true)});
+    drawThumbs();drawClipMedia();drawBigScopes();drawEQ();drawRamp();positionPhLine();applyRealFrame(true)});
 }
 function go(w){if(w===ws)return;ws=w;renderAll();intent("workspace","Workspace "+WS.find(x=>x[0]===w)[1])}
 function setSpace(sp){if(sp===space)return;space=sp;renderAll();intent("espacio","Espacio "+sp.toUpperCase())}
@@ -1926,6 +2182,164 @@ function duplicateClip(){const f=selectedTrackClip();if(!f)return;
   beginEdit();const c=clone(f.c);c.id="c"+(++clipSeq);c.n=f.c.n+" copia";
   c.s=clamp(f.c.s+f.c.d,0,100-c.d);f.t.clips.push(c);S.sel.clip=c.id;
   commit("duplicar-clip","Duplicar "+f.c.n);renderAll()}
+/* Lift/extract del rango I/O. Confirmación en dos pasos (primera
+   pulsación arma 4 s y lo declara; segunda ejecuta). Parte en los
+   bordes: la parte derecha conserva nombre/velocidad/rampa con id
+   nuevo; extract desplaza −duración solo el alcance elegido. */
+function liftExtract(op){
+  const [a,b]=rangoSeg(),dur=b-a;
+  if(dur<.1){toast("Rango I/O vacío: marca entrada (I) y salida (O)");return}
+  if(!armRange||armRange.op!==op||Date.now()>=armRange.hasta){
+    armRange={op,hasta:Date.now()+4000};renderAll();
+    toast((op==="lift"?"Lift":"Extract")+" de "+dur.toFixed(1)+" s ("+
+      (S.rangeScope==="pista"?"solo pista del clip":"todas las desbloqueadas")+
+      "): pulsa otra vez para confirmar · undo exacto");
+    setTimeout(()=>{if(armRange&&Date.now()>=armRange.hasta){armRange=null;renderAll()}},4100);
+    return;
+  }
+  armRange=null;
+  const aPct=a/DUR*100,bPct=b/DUR*100,wPct=bPct-aPct;
+  const sel=selectedTrackClip();
+  const alcance=S.tracks.filter(t=>!t.lock&&
+    (S.rangeScope!=="pista"||(sel&&t.id===sel.t.id)));
+  if(!alcance.length){toast("Sin pistas en el alcance (¿bloqueadas?)");renderAll();return}
+  beginEdit();let tocados=0;
+  alcance.forEach(t=>{
+    const out=[];
+    t.clips.forEach(c=>{
+      const cs=c.s,ce=c.s+c.d;
+      if(ce<=aPct||cs>=bPct){ /* fuera: extract desplaza los de después */
+        const nc=clone(c);
+        if(op==="extract"&&cs>=bPct)nc.s=Math.max(0,cs-wPct);
+        out.push(nc);return;
+      }
+      tocados++;
+      if(cs<aPct){const izq=clone(c);izq.d=aPct-cs;out.push(izq)}
+      if(ce>bPct){const der=clone(c);der.id="c"+(++clipSeq);
+        der.s=op==="extract"?aPct:bPct;der.d=ce-bPct;out.push(der)}
+    });
+    t.clips=out.sort((x,y)=>x.s-y.s);
+  });
+  if(!S.tracks.some(t=>t.clips.some(c=>c.id===S.sel.clip)))
+    S.sel.clip=(S.tracks.flatMap(t=>t.clips)[0]||{}).id;
+  commit(op==="lift"?"ed.lift":"ed.extract",
+    (op==="lift"?"Lift":"Extract")+" rango "+fmtTC(a)+"→"+fmtTC(b)+
+    " · "+tocados+" clip(s) · "+(S.rangeScope==="pista"?"pista":"todas"));
+  renderAll();
+  toast((op==="lift"?"Lift hecho: hueco de ":"Extract hecho: cerrado ")+
+    dur.toFixed(1)+" s · Ctrl+Z para volver");
+}
+function setClipSpeed(v){
+  const f=selectedTrackClip();if(!f){toast("Selecciona un clip");return}
+  if(f.t.lock){toast("Pista bloqueada");return}
+  beginEdit();delete f.c.ramp;f.c.speed=v;
+  commit("ed.speed","Velocidad "+f.c.n+" = "+v+"×");renderAll();
+}
+function setClipRamp(ramp,label){
+  const f=selectedTrackClip();if(!f){toast("Selecciona un clip");return}
+  if(f.t.lock){toast("Pista bloqueada");return}
+  beginEdit();
+  if(ramp&&ramp.length){f.c.ramp=ramp.map(p=>[clamp(+p[0],0,1),clamp(+p[1],-8,8)])
+      .sort((x,y)=>x[0]-y[0]);delete f.c.speed}
+  else delete f.c.ramp;
+  commit("ed.speed",label+" · "+f.c.n);renderAll();
+}
+function drawRamp(){
+  const c=$("#rampGraph");if(!c)return;
+  const W=c.clientWidth||260,H=104,dpr=devicePixelRatio||1;
+  c.width=W*dpr;c.height=H*dpr;const x=c.getContext("2d");x.scale(dpr,dpr);
+  const f=selectedTrackClip(),clip=f?f.c:null;
+  const maxR=4,pad=10;
+  const X=u=>pad+u*(W-2*pad),Y=r=>H-pad-(clamp(r,-1,maxR)+1)/(maxR+1)*(H-2*pad);
+  x.strokeStyle="#23272c";
+  [0,1,2,4].forEach(r=>{x.beginPath();x.moveTo(pad,Y(r));x.lineTo(W-pad,Y(r));x.stroke();
+    x.fillStyle="#9aa198";x.font="9px monospace";x.fillText(r+"×",1,Y(r)-2)});
+  x.strokeStyle="#343a41";x.beginPath();x.moveTo(pad,Y(0));x.lineTo(W-pad,Y(0));x.stroke();
+  const pts=clip&&clip.ramp&&clip.ramp.length?clip.ramp:[[0,(clip&&clip.speed)||1],[1,(clip&&clip.speed)||1]];
+  x.strokeStyle=clip&&clip.ramp?"#CCFA68":"#8B91F5";x.lineWidth=2;x.beginPath();
+  pts.forEach((p,i)=>i?x.lineTo(X(p[0]),Y(p[1])):x.moveTo(X(p[0]),Y(p[1])));
+  x.stroke();
+  if(clip&&clip.ramp)pts.forEach(p=>{x.fillStyle="#F5F5ED";
+    x.beginPath();x.arc(X(p[0]),Y(p[1]),5,0,7);x.fill();
+    x.strokeStyle="#CCFA68";x.stroke()});
+  if(clip){const u=clamp((S.t-clip.s/100*DUR)/Math.max(.1,clip.d/100*DUR),0,1);
+    x.strokeStyle="#8B91F5";x.lineWidth=1.5;
+    x.beginPath();x.moveTo(X(u),pad);x.lineTo(X(u),H-pad);x.stroke()}
+}
+/* ── Detach / multimonitor web viable ───────────────────────────────
+   Desacoplar = otra ventana del mismo documento con ?detach=panel:
+   solo ese panel, sincronizada por BroadcastChannel y, de respaldo,
+   por evento storage de localStorage (file:// incluido donde el
+   navegador lo permite; si no, la ventana declara modo local).
+   Multimonitor: Window Management (getScreenDetails, con permiso)
+   coloca el visor en otra pantalla; sin API, fallback declarado:
+   arrastrar la ventana desacoplada + fullscreen por panel. */
+const DETACH=Q.get("detach")||"";
+const WIN_ID=Math.random().toString(36).slice(2);
+let detachChan=null,detachTimer=0,applyingRemote=false;
+try{detachChan=new BroadcastChannel("edit-shell-detach")}catch(_){detachChan=null}
+function detachPayload(){
+  return{from:WIN_ID,ws,space,rev,S:snapState()};
+}
+function detachBroadcast(){
+  if(applyingRemote||detachTimer)return;
+  detachTimer=setTimeout(()=>{
+    detachTimer=0;
+    const p=detachPayload();
+    try{if(detachChan)detachChan.postMessage(p)}catch(_){}
+    try{localStorage.setItem("edit-shell-detach-state",JSON.stringify(p))}catch(_){}
+  },150);
+}
+function detachApply(p){
+  if(!p||p.from===WIN_ID||!p.S)return;
+  applyingRemote=true;
+  const playing=S.playing;S=clone(p.S);S.playing=playing;
+  if(p.ws)ws=p.ws;if(p.space)space=p.space;
+  renderAll();applyingRemote=false;
+}
+if(detachChan)detachChan.onmessage=e=>{
+  if(e.data&&e.data.pedirEstado&&e.data.from!==WIN_ID){detachBroadcast();return}
+  detachApply(e.data)};
+addEventListener("storage",e=>{
+  if(e.key!=="edit-shell-detach-state"||!e.newValue)return;
+  try{detachApply(JSON.parse(e.newValue))}catch(_){}
+});
+const DETACH_NOMBRES={viewer:"Visor",left:"Panel de proyecto",right:"Inspector",timeline:"Timeline"};
+function detachPanel(panel,features){
+  const url=new URL(location.href);
+  url.searchParams.set("detach",panel);
+  url.searchParams.set("ws",ws);url.searchParams.set("space",space);
+  url.searchParams.delete("open");url.searchParams.delete("foto");
+  const w=window.open(url.toString(),"edit-detach-"+panel,
+    features||"width=960,height=640,menubar=no,toolbar=no");
+  if(!w){toast("El navegador bloqueó la ventana desacoplada: permite popups para EdiT");return null}
+  detachBroadcast();
+  toast(DETACH_NOMBRES[panel]+" desacoplado · sincronizado · arrástralo a otro monitor");
+  return w;
+}
+async function pantallasMultimonitor(){
+  const extendida=!!(window.screen&&screen.isExtended);
+  if(window.getScreenDetails){
+    try{
+      const det=await window.getScreenDetails();
+      const otras=det.screens.filter(s=>s!==det.currentScreen);
+      if(!otras.length){toast("Una sola pantalla detectada ("+det.screens.length+
+        "): desacopla un panel y muévelo cuando conectes otro monitor");return}
+      const s=otras[0];
+      detachPanel("viewer","width="+Math.min(1280,s.availWidth)+",height="+
+        Math.min(800,s.availHeight)+",left="+s.availLeft+",top="+s.availTop+
+        ",menubar=no,toolbar=no");
+      toast("Visor colocado en la otra pantalla · pantalla completa desde su barra");
+      return;
+    }catch(e){
+      toast("Permiso de pantallas denegado o no disponible: fallback manual declarado");
+    }
+  }
+  toast(extendida
+    ?"Multimonitor detectado sin Window Management: desacopla el visor y arrástralo a la otra pantalla"
+    :"Sin API de pantallas aquí: desacopla un panel, arrástralo a otro monitor y usa Pantalla completa");
+  detachPanel("viewer");
+}
 const ACTIONS={
  "importar":()=>{beginEdit();MEDIA.push(["Nuevo_"+(++clipSeq)+".mp4","00:15","4K","#4d5f73","Video","3840×2160 · 30 · HEVC",15,clipSeq]);
    commit("importar","Importar medio");renderAll();toast("Medio importado (demo) · journal rev "+rev)},
@@ -2040,6 +2454,41 @@ const ACTIONS={
  "motion-salir-precomp":()=>{beginEdit();S.motion.precomp="";
    commit("motion","Salir de la precomp");renderAll()},
  "ir-montaje":()=>go("montaje"),
+ "lift":()=>liftExtract("lift"),"extract":()=>liftExtract("extract"),
+ "rampa-lenta-rapida":()=>setClipRamp([[0,0.25],[0.5,1],[1,2.5]],"Rampa lenta→rápida"),
+ "rampa-rapida-lenta":()=>setClipRamp([[0,2.5],[0.5,1],[1,0.25]],"Rampa rápida→lenta"),
+ "rampa-congelar":()=>setClipRamp([[0,1],[0.45,0],[0.55,0],[1,1]],"Rampa congelar centro"),
+ "rampa-add":()=>{const f=selectedTrackClip();if(!f)return;
+   const r=f.c.ramp?clone(f.c.ramp):[[0,f.c.speed||1],[1,f.c.speed||1]];
+   r.push([0.5,1]);setClipRamp(r,"Añadir clave de rampa")},
+ "rampa-quitar":()=>setClipRamp(null,"Quitar rampa (constante)"),
+ "org-tag-add":()=>{const inp=$("#tagInput");const t=(inp?inp.value:"").trim().toLowerCase();
+   if(!t){toast("Escribe la etiqueta");return}
+   beginEdit();const tg=S.org.tags[S.sel.media]=S.org.tags[S.sel.media]||[];
+   if(!tg.includes(t))tg.push(t);
+   commit("org.tag","Etiquetar "+S.sel.media+" como "+t);renderAll()},
+ "org-save":()=>{const inp=$("#colInput");
+   const nombre=(inp?inp.value:"").trim();
+   if(!nombre){toast("Nombre para la colección inteligente");return}
+   beginEdit();
+   const regla={rating_min:4};
+   if(S.query.trim())regla.texto=S.query.trim();
+   const ex=S.org.colecciones.find(c=>c.nombre===nombre);
+   if(ex)ex.regla=regla;else S.org.colecciones.push({nombre,regla});
+   S.org.activa=nombre;
+   commit("org.save","Colección inteligente "+nombre+" "+JSON.stringify(regla));
+   renderAll();toast("Regla guardada: "+nombre+" se reevalúa en vivo")},
+ "org-solo-sin-uso":()=>{beginEdit();
+   if(!S.org.colecciones.some(c=>c.nombre==="Sin uso"))
+     S.org.colecciones.push({nombre:"Sin uso",regla:{usado:false}});
+   S.org.activa="Sin uso";commit("org.query","Ver medios sin uso");renderAll()},
+ "org-limpiar":()=>{beginEdit();S.org.activa="";S.query="";S.filter="Todo";
+   commit("org.query","Ver toda la biblioteca");renderAll()},
+ "detach-visor":()=>detachPanel("viewer"),
+ "detach-proyecto":()=>detachPanel("left"),
+ "detach-inspector":()=>detachPanel("right"),
+ "detach-timeline":()=>detachPanel("timeline"),
+ "pantallas":()=>pantallasMultimonitor(),
  "diagnostico":()=>openDiagnostics(),
  "ia":()=>openDiagnostics(true),
 };
@@ -2175,6 +2624,16 @@ const COMMANDS=[
  ["Motion: precomponer","motion",()=>{go("motion");ACTIONS["motion-precomp"]()},""],
  ["3D: vista Geometría","3d",()=>{go("tresd");beginEdit();S.tresd.vista="Geometría";commit("3d","Vista Geometría");renderAll()},""],
  ["Dock contextual","disposición",()=>applyLayout("Contextual"),""],
+ ["Lift del rango I/O (deja hueco)","edición",()=>liftExtract("lift"),";"],
+ ["Extract del rango I/O (cierra hueco)","edición",()=>liftExtract("extract"),"'"],
+ ["Rampa de velocidad lenta → rápida","edición",()=>ACTIONS["rampa-lenta-rapida"](),""],
+ ["Quitar rampa de velocidad","edición",()=>ACTIONS["rampa-quitar"](),""],
+ ["Organizar tomas (rating/etiquetas)","organización",()=>{S.leftTab="Organizar";renderAll()},""],
+ ["Colección inteligente: sin uso","organización",()=>{S.leftTab="Organizar";ACTIONS["org-solo-sin-uso"]()},""],
+ ["Desacoplar visor a otra ventana","disposición",()=>detachPanel("viewer"),""],
+ ["Desacoplar timeline a otra ventana","disposición",()=>detachPanel("timeline"),""],
+ ["Desacoplar inspector a otra ventana","disposición",()=>detachPanel("right"),""],
+ ["Multimonitor: visor en otra pantalla","disposición",()=>pantallasMultimonitor(),""],
  ["Ayuda y atajos Windows","ayuda",openHelp,"?"]];
 function openOverlay(html){
   closeMenu();const o=document.createElement("div");o.className="overlay";o.innerHTML=html;
@@ -2193,7 +2652,10 @@ const SYNONYMS={
  "timeline":"línea tiempo pistas clips playhead cabezal","vfx":"nodos grafo máscara tracking rotoscopia",
  "3d":"modelado geometría malla splatting morphing cámara","motion":"capas animación texto precomp",
  "diagnóstico":"backend motor puente latencia revisión ia mcp tokens",
- "ia":"mcp agente catálogo plan intención tokens conectar","ayuda":"atajos teclado windows"};
+ "ia":"mcp agente catálogo plan intención tokens conectar","ayuda":"atajos teclado windows",
+ "lift":"quitar rango hueco levantar","extract":"quitar rango cerrar ripple delete",
+ "rampa":"velocidad retime cámara lenta reversa tau","organizar":"rating estrellas etiquetas clasificar colección smart bin duplicados sin uso",
+ "desacoplar":"detach ventana monitor multimonitor pantalla flotante"};
 function commandScore(c,q){
   const hay=normQ(c[0]+" "+c[1]+" "+(SYNONYMS[normQ(c[0]).split(" ")[0]]||"")+" "+
     Object.entries(SYNONYMS).filter(([k])=>normQ(c[0]).includes(normQ(k))).map(([,v])=>v).join(" "));
@@ -2392,6 +2854,17 @@ function openHelp(){
    <tr><td>Arrastrar borde de pista</td><td>Altura de pista</td><td></td></tr>
    </table>
    <div class="btnrow"><button class="btn" id="keymapReset">Restablecer atajos de fábrica</button></div>
+   <h2>Organización, rango y rampa</h2><p>Pestaña <b>Organizar</b>: rating ★, etiquetas y
+   colecciones inteligentes como regla reevaluada en vivo, con sin-uso y duplicados.
+   <b>Lift</b> (;) quita el rango I/O dejando hueco y <b>Extract</b> (') lo cierra;
+   ambos parten en los bordes, respetan bloqueos y confirman en dos pulsaciones.
+   La <b>rampa τ</b> del clip se arrastra en la gráfica o se escribe por clave
+   (0 congela, negativo reversa) y declara su duración resultante.</p>
+   <h2>Desacoplar y multimonitor</h2><p>Visor, proyecto, inspector y timeline se
+   desacoplan a otra ventana sincronizada (menú de disposición o barra de
+   sincronización): arrástrala a otro monitor y usa Pantalla completa en su barra.
+   Con Window Management, «pantallas» coloca el visor en la otra pantalla solo;
+   sin esa API, el fallback manual se declara, no se finge.</p>
    <h2>Disposición y escala</h2><p>Dock contextual por workspace y presets LUMA / DOUNO / Color / Audio / Motion / VFX / 3D y escala de
    interfaz 90–125% en el botón de disposición; se guardan en este navegador
    (localStorage) y se restauran al abrir.</p>
@@ -2738,6 +3211,71 @@ function bindDynamic(){
         if(v.requestFullscreen)v.requestFullscreen().catch(()=>{})}},
       {label:"Ir a Color",fn:()=>go("color")},{label:"Exportar…",fn:()=>go("exportacion")}])};
 
+  /* organización: rating, etiquetas, colecciones inteligentes */
+  $$("[data-rating]").forEach(b=>b.onclick=()=>{beginEdit();
+    const n=+b.dataset.rating,cur=orgRating(S.sel.media);
+    if(n===cur)delete S.org.rating[S.sel.media];else S.org.rating[S.sel.media]=n;
+    commit("org.tag","Rating "+S.sel.media+" = "+(n===cur?"sin rating":n+"/5"));renderAll()});
+  $$("[data-addtag]").forEach(b=>b.onclick=()=>{beginEdit();
+    const tg=S.org.tags[S.sel.media]=S.org.tags[S.sel.media]||[];
+    if(!tg.includes(b.dataset.addtag))tg.push(b.dataset.addtag);
+    commit("org.tag","Etiquetar "+S.sel.media+" como "+b.dataset.addtag);renderAll()});
+  $$("[data-deltag]").forEach(b=>b.onclick=()=>{beginEdit();
+    S.org.tags[S.sel.media]=(S.org.tags[S.sel.media]||[]).filter(t=>t!==b.dataset.deltag);
+    commit("org.tag","Quitar etiqueta "+b.dataset.deltag+" de "+S.sel.media);renderAll()});
+  $$("[data-coleccion]").forEach(el=>{
+    const activar=()=>{beginEdit();S.org.activa=el.dataset.coleccion;
+      commit("org.query",S.org.activa?"Colección "+S.org.activa:"Toda la biblioteca");renderAll()};
+    el.onclick=e=>{if(e.target.closest("[data-delcoleccion]"))return;activar()};
+    el.onkeydown=e=>{if(e.key==="Enter")activar()}});
+  $$("[data-delcoleccion]").forEach(b=>b.onclick=e=>{e.stopPropagation();beginEdit();
+    S.org.colecciones=S.org.colecciones.filter(c=>c.nombre!==b.dataset.delcoleccion);
+    if(S.org.activa===b.dataset.delcoleccion)S.org.activa="";
+    commit("org.save","Borrar colección "+b.dataset.delcoleccion);renderAll()});
+  const tagInput=$("#tagInput");
+  if(tagInput)tagInput.onkeydown=e=>{if(e.key==="Enter")ACTIONS["org-tag-add"]()};
+  const colInput=$("#colInput");
+  if(colInput)colInput.onkeydown=e=>{if(e.key==="Enter")ACTIONS["org-save"]()};
+  /* rango + velocidad/rampa */
+  $$("[data-rangescope]").forEach(b=>b.onclick=()=>{beginEdit();
+    S.rangeScope=b.dataset.rangescope;armRange=null;
+    commit("rango","Alcance lift/extract: "+S.rangeScope);renderAll()});
+  $$("[data-clipspeed]").forEach(b=>b.onclick=()=>setClipSpeed(+b.dataset.clipspeed));
+  $$("[data-ramp]").forEach(inp=>inp.onchange=()=>{
+    const f=selectedTrackClip();if(!f||!f.c.ramp)return;
+    const r=clone(f.c.ramp),i=+inp.dataset.ramp,axis=+inp.dataset.axis;
+    r[i][axis]=axis===0?clamp((parseFloat(inp.value)||0)/100,0,1)
+                       :clamp(parseFloat(inp.value)||0,-8,8);
+    setClipRamp(r,"Clave rampa P"+(i+1))});
+  $$("[data-delramp]").forEach(b=>b.onclick=()=>{
+    const f=selectedTrackClip();if(!f||!f.c.ramp)return;
+    const r=clone(f.c.ramp);r.splice(+b.dataset.delramp,1);
+    setClipRamp(r.length?r:null,"Quitar clave de rampa")});
+  const rampC=$("#rampGraph");
+  if(rampC){
+    let drag=-1;
+    const pos=e=>{const r=rampC.getBoundingClientRect(),pad=10;
+      return{x:clamp((e.clientX-r.left-pad)/(r.width-2*pad),0,1),
+             rate:clamp(((r.height-pad-(e.clientY-r.top))/(r.height-2*pad))*5-1,-1,4)}};
+    rampC.onpointerdown=e=>{
+      const f=selectedTrackClip();if(!f)return;
+      if(!f.c.ramp){setClipRamp([[0,f.c.speed||1],[0.5,1],[1,f.c.speed||1]],
+        "Crear rampa");return}
+      beginEdit();const p=pos(e);
+      drag=f.c.ramp.reduce((bi,pt,i)=>
+        Math.hypot(pt[0]-p.x,(pt[1]-p.rate)/4)<Math.hypot(f.c.ramp[bi][0]-p.x,(f.c.ramp[bi][1]-p.rate)/4)?i:bi,0);
+      try{rampC.setPointerCapture(e.pointerId)}catch(_){}};
+    rampC.onpointermove=e=>{if(drag<0)return;
+      const f=selectedTrackClip();if(!f||!f.c.ramp)return;
+      const p=pos(e);
+      if(drag>0&&drag<f.c.ramp.length-1)f.c.ramp[drag][0]=+p.x.toFixed(3);
+      f.c.ramp[drag][1]=+p.rate.toFixed(2);drawRamp()};
+    rampC.onpointerup=()=>{if(drag>=0){drag=-1;
+      const f=selectedTrackClip();
+      commit("ed.speed","Rampa τ de "+(f?f.c.n:"clip"));renderAll()}};
+    rampC.ondblclick=()=>setClipRamp(null,"Quitar rampa (doble clic)");
+  }
+
   /* pistas y clips */
   $$("[data-trackeye]").forEach(b=>b.onclick=()=>{beginEdit();
     const t=S.tracks.find(x=>x.id===b.dataset.trackeye);t.mute=!t.mute;
@@ -2770,6 +3308,9 @@ function bindDynamic(){
       openMenu({left:e.clientX,top:e.clientY,bottom:e.clientY},[
         {h:"Clip"},{label:"Cortar al cabezal",k:"C",fn:cutAtPlayhead},
         {label:"Duplicar",k:"Ctrl+D",fn:duplicateClip},
+        {label:"Lift del rango I/O",k:";",fn:()=>liftExtract("lift")},
+        {label:"Extract del rango I/O",k:"'",fn:()=>liftExtract("extract")},
+        {label:"Rampa lenta → rápida",fn:()=>ACTIONS["rampa-lenta-rapida"]()},
         {label:"Ajustar al contenido",fn:()=>ACTIONS["ajustar-contenido"]()},
         {sep:true},{label:"Eliminar",k:"Supr",fn:deleteClip}])};
     el.onkeydown=e=>{if(e.key==="Enter"){beginEdit();S.sel.clip=el.dataset.clip;
@@ -2895,6 +3436,8 @@ const KEYMAP_DEF={
   "cortar":["c","Cortar al cabezal"],
   "marca-in":["i","Marca de entrada"],
   "marca-out":["o","Marca de salida"],
+  "lift":[";","Lift del rango I/O (deja hueco)"],
+  "extract":["'","Extract del rango I/O (cierra hueco)"],
   "eliminar":["delete","Eliminar clip"],
   "ayuda":["?","Ayuda y atajos"]};
 let keymap={};
@@ -2942,6 +3485,7 @@ const ACCIONES_TECLA={
   "duplicar":()=>duplicateClip(),
   "reproducir":()=>togglePlay(),"cortar":()=>cutAtPlayhead(),
   "marca-in":()=>ACTIONS["marca-in"](),"marca-out":()=>ACTIONS["marca-out"](),
+  "lift":()=>liftExtract("lift"),"extract":()=>liftExtract("extract"),
   "eliminar":()=>deleteClip(),"ayuda":()=>openHelp()};
 
 /* ── Pantalla completa por panel + layouts de usuario ─────────
@@ -3023,7 +3567,7 @@ addEventListener("resize",()=>{clearTimeout(resizeT);resizeT=setTimeout(()=>{
   flipInk();segPill();drawGraphWires();
   drawCurve("curveColor",S.grade.curva,"#8B91F5");
   drawCurve("curveMotion",S.motion.curva,"#D9CBFA");drawScope();drawMeters();
-  drawClipMedia();drawBigScopes();drawEQ();positionPhLine()},90)});
+  drawClipMedia();drawBigScopes();drawEQ();drawRamp();positionPhLine()},90)});
 
 /* ── Delegación global: reset de sliders + numérico directo + paneo ── */
 document.addEventListener("dblclick",e=>{
@@ -3117,6 +3661,12 @@ $("#btnLayout").onclick=e=>openMenu(e.currentTarget,[
   {label:"Panel de proyecto",fn:()=>panelFullscreen("#left","proyecto")},
   {label:"Inspector",fn:()=>panelFullscreen("#right","inspector")},
   {label:"Timeline",fn:()=>panelFullscreen("#timeline","timeline")},
+  {sep:true},{h:"Desacoplar a otra ventana / monitor"},
+  {label:"Visor ⧉",fn:()=>detachPanel("viewer")},
+  {label:"Panel de proyecto ⧉",fn:()=>detachPanel("left")},
+  {label:"Inspector ⧉",fn:()=>detachPanel("right")},
+  {label:"Timeline ⧉",fn:()=>detachPanel("timeline")},
+  {label:"Visor en otra pantalla (multimonitor)",fn:()=>pantallasMultimonitor()},
   {sep:true},{h:"Escala de interfaz"},
   ...[.9,1,1.1,1.25].map(v=>({label:Math.round(v*100)+"%",checked:S.uiScale===v,
     fn:()=>setUiScale(v)})),
@@ -3255,7 +3805,7 @@ async function bridgeSend(entry){
       const res=await fetch("/api/intent",{method:"POST",
         headers:{"Content-Type":"application/json"},
         body:JSON.stringify({rev:e.rev??rev,kind:e.kind,label:e.label,op:bridgeOp(e)||undefined,
-          ctx:bridgeCtx(),confirm:/eliminar|borrar/i.test(e.label||""),
+          ctx:bridgeCtx(),confirm:/eliminar|borrar|lift|extract/i.test((e.kind||"")+" "+(e.label||"")),
           ws:e.ws||ws,space:e.space||space,ts:Date.now()})});
       BRIDGE.ms=performance.now()-t0;
       if(!res.ok)throw new Error("HTTP "+res.status);
@@ -3275,9 +3825,25 @@ async function bridgeSend(entry){
   BRIDGE.busy=false;
 }
 
+/* barra del panel desacoplado: fullscreen en su monitor / volver */
+const detachFullBtn=$("#detachFull"),detachCloseBtn=$("#detachClose");
+if(detachFullBtn)detachFullBtn.onclick=()=>{
+  if(document.fullscreenElement)document.exitFullscreen();
+  else document.documentElement.requestFullscreen()
+    .catch(()=>toast("Pantalla completa no disponible aquí"))};
+if(detachCloseBtn)detachCloseBtn.onclick=()=>window.close();
 restoreLayout();
+if(Q.get("open")==="organizar")S.leftTab="Organizar";
 renderAll();
 bridgeFooter();
+if(DETACH){
+  document.title="EdiT · "+(DETACH_NOMBRES[DETACH]||DETACH)+" desacoplado";
+  /* pedir el estado vivo a la ventana principal (si no responde,
+     esta ventana arranca con el estado demo y lo declara la barra) */
+  try{if(detachChan)detachChan.postMessage({from:WIN_ID,pedirEstado:true})}catch(_){}
+  try{const raw=localStorage.getItem("edit-shell-detach-state");
+    if(raw)detachApply(JSON.parse(raw))}catch(_){}
+}
 if(BRIDGE.http){bridgeSend({rev:0,kind:"hello",label:"Shell conectada"});cargarProyectoReal()}
 const openParam=Q.get("open");
 if(openParam==="ayuda")openHelp();

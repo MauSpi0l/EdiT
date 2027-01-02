@@ -14,6 +14,32 @@ fn default_ease()->[f32;4]{[0.,0.,1.,1.]}
 pub enum Scalar { Constant(f32),Animated(Vec<Key>) }
 impl Scalar {
  pub fn at(&self,t:f64)->f32 {match self {Self::Constant(v)=>*v,Self::Animated(k)=>{if k.is_empty(){return 0.}let i=k.partition_point(|x|x.frame as f64<=t);if i==0{return k[0].value}if i==k.len(){return k[i-1].value}let(a,b)=(k[i-1],k[i]);let f=geometry::ease(((t-a.frame as f64)/(b.frame-a.frame)as f64)as f32,a.bezier);a.value+(b.value-a.value)*f}}}
+ /// Editor de curvas (graph editor): inserta o sustituye la clave
+ /// en `frame` con su Bézier de salida; constante se convierte en
+ /// animada conservando su valor en el frame 0 si la clave no es 0.
+ pub fn poner_clave(&mut self,frame:u64,value:f32,bezier:[f32;4])->Result<(),String>{
+  if !value.is_finite()||bezier.iter().any(|v|!(0.0..=1.).contains(v)){return Err("curva: valor/Bézier fuera de cotas (Bézier 0..=1)".into())}
+  let mut k=match self{Self::Constant(v)=>vec![Key{frame:0,value:*v,bezier:default_ease()}],Self::Animated(k)=>k.clone()};
+  if k.len()>=4096&&!k.iter().any(|x|x.frame==frame){return Err("curva: presupuesto de 4096 claves".into())}
+  match k.iter_mut().find(|x|x.frame==frame){Some(x)=>{x.value=value;x.bezier=bezier;}None=>{k.push(Key{frame,value,bezier});k.sort_by_key(|x|x.frame);}}
+  *self=Self::Animated(k);Ok(())}
+ /// Mueve una clave a otro frame (arrastre en el editor de curvas);
+ /// colisión con otra clave = error nombrado, nunca fusión silenciosa.
+ pub fn mover_clave(&mut self,desde:u64,hasta:u64)->Result<(),String>{
+  let Self::Animated(k)=self else{return Err("curva: sin claves que mover (constante)".into())};
+  if desde!=hasta&&k.iter().any(|x|x.frame==hasta){return Err(format!("curva: ya hay clave en {hasta}"))}
+  let x=k.iter_mut().find(|x|x.frame==desde).ok_or(format!("curva: no hay clave en {desde}"))?;x.frame=hasta;k.sort_by_key(|x|x.frame);Ok(())}
+ /// Borra una clave; la última no se borra (la curva quedaría sin
+ /// valor): error nombrado.
+ pub fn borrar_clave(&mut self,frame:u64)->Result<Key,String>{
+  let Self::Animated(k)=self else{return Err("curva: sin claves que borrar (constante)".into())};
+  if k.len()<=1{return Err("curva: no se borra la única clave".into())}
+  let i=k.iter().position(|x|x.frame==frame).ok_or(format!("curva: no hay clave en {frame}"))?;Ok(k.remove(i))}
+ /// Muestreo para pintar la curva: (frame, valor, velocidad/frame)
+ /// con la misma evaluación Bézier del render (preview=export).
+ pub fn muestrear_curva(&self,desde:u64,hasta:u64,n:usize)->Vec<(f64,f32,f32)>{
+  if n==0||hasta<=desde{return Vec::new()}
+  (0..n).map(|i|{let t=desde as f64+(hasta-desde)as f64*i as f64/(n-1).max(1)as f64;let v=self.at(t);let vel=(self.at(t+0.5)-self.at((t-0.5).max(0.)))as f32; (t,v,vel)}).collect()}
  fn valid(&self,lo:f32,hi:f32)->bool {let ok=|v:&f32|v.is_finite()&&(lo..=hi).contains(v);match self {Self::Constant(v)=>ok(v),Self::Animated(k)=>!k.is_empty()&&k.len()<=4096&&k.windows(2).all(|p|p[0].frame<p[1].frame)&&k.iter().all(|x|ok(&x.value)&&x.bezier.iter().all(|v|(0.0..=1.).contains(v)))}}
 }
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]#[serde(tag="kind",rename_all="snake_case")]
@@ -46,6 +72,12 @@ impl Blend {
  pub fn etiqueta(&self)->&'static str{match self{Self::Normal=>"Normal",Self::Multiply=>"Multiplicar",Self::Screen=>"Pantalla",Self::Overlay=>"Superponer",Self::Add=>"Sumar",Self::Difference=>"Diferencia",Self::Darken=>"Oscurecer",Self::Lighten=>"Aclarar",Self::Hue=>"Tono",Self::Saturation=>"Saturación",Self::Color=>"Color",Self::Luminosity=>"Luminosidad"}}
  pub fn desde_nombre(n:&str)->Option<Self>{Self::TODOS.into_iter().find(|b|b.nombre()==n)}
 }
+/// Referencia a precomposición: la capa pinta la escena nombrada
+/// de `Scene::precomposiciones` en vez de su shape/paint, con su
+/// transformada compuesta y tiempo local desplazado/escalado
+/// (remap lineal declarado; escala 1 = tiempo real).
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
+pub struct PrecompRef{pub id:String,#[serde(default)]pub desplazamiento:i64,#[serde(default="uno_f32")]pub escala_tiempo:f32}
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 pub struct Layer {pub id:String,pub start:u64,pub end:u64,pub shape:Shape,pub paint:Paint,pub x:Scalar,pub y:Scalar,pub width:Scalar,pub height:Scalar,pub rotation:Scalar,pub opacity:Scalar,#[serde(default)] pub blend:Blend}
 /// Repetidor de capa (apartado 6): `copias` instancias extra, cada
@@ -64,9 +96,16 @@ pub struct Scene {pub layers:Vec<Layer>,pub shutter:f32,pub temporal_samples:u8,
  /// compuestos en `prepare`; su tiempo local sigue siendo el suyo.
  /// Vacío = escena plana histórica, serialización idéntica.
  #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub padres:std::collections::BTreeMap<String,String>,
- #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub repetidores:std::collections::BTreeMap<String,Repetidor>}
+ #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub repetidores:std::collections::BTreeMap<String,Repetidor>,
+ /// Precomposiciones nombradas (escenas anidadas reutilizables):
+ /// una capa con `precomp` las instancia; ciclos y profundidad
+ /// >8 se rechazan en `validate`, nunca recursión infinita.
+ #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub precomposiciones:std::collections::BTreeMap<String,Box<Scene>>,
+ /// Qué capa instancia qué precomposición (por id de capa, como
+ /// padres/repetidores: payloads viejos serializan idénticos).
+ #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub precomp_de:std::collections::BTreeMap<String,PrecompRef>}
 #[derive(Clone,Copy,Debug)]pub struct Sample {center:[f32;2],size:[f32;2],sin:f32,cos:f32,alpha:f32,bounds:[f32;2],time:f64}
-struct PreparedLayer<'a>{layer:&'a Layer,sample:Sample}
+struct PreparedLayer<'a>{layer:std::borrow::Cow<'a,Layer>,sample:Sample}
 pub struct Prepared<'a>{passes:Vec<Vec<PreparedLayer<'a>>>}
 impl Scene {
  pub fn validate(&self)->Result<(),String>{if self.layers.len()>256||!(0.0..=1.).contains(&self.shutter)||self.temporal_samples>16{return Err("invalid motion scene limits".into())}let mut ids=std::collections::BTreeSet::new();for l in &self.layers{if l.id.is_empty()||l.id.len()>128||!ids.insert(&l.id)||l.start>=l.end||!l.shape.valid()||!l.paint.valid()||!l.x.valid(-4.,4.)||!l.y.valid(-4.,4.)||!l.width.valid(0.001,8.)||!l.height.valid(0.001,8.)||!l.rotation.valid(-3600.,3600.)||!l.opacity.valid(0.,1.){return Err(format!("invalid motion layer {}",l.id))}}
@@ -74,7 +113,34 @@ impl Scene {
   // profundidad acotada; repetidores sobre capas existentes.
   for (hijo,padre) in &self.padres{if !ids.contains(hijo)||!ids.contains(padre)||hijo==padre{return Err(format!("invalid motion parent {hijo}->{padre}"))}let mut vistos=std::collections::BTreeSet::new();let mut actual=hijo.as_str();loop{if !vistos.insert(actual){return Err(format!("motion parent cycle at {actual}"))}if vistos.len()>32{return Err("motion parent depth over 32".into())}match self.padres.get(actual){Some(p)=>actual=p.as_str(),None=>break}}}
   for (id,r) in &self.repetidores{if !ids.contains(id)||!r.valid(){return Err(format!("invalid motion repeater {id}"))}}
+  self.validar_precomps(0,&mut Vec::new())
+ }
+ fn validar_precomps(&self,profundidad:usize,camino:&mut Vec<String>)->Result<(),String>{
+  if profundidad>8{return Err("precomp: profundidad mayor que 8".into())}
+  if self.precomposiciones.len()>64{return Err("precomp: mas de 64 precomposiciones".into())}
+  let ids:std::collections::BTreeSet<&String>=self.layers.iter().map(|l|&l.id).collect();
+  for (capa,refe) in &self.precomp_de{
+   if !ids.contains(capa){return Err(format!("precomp: capa {capa} inexistente"))}
+   if !self.precomposiciones.contains_key(&refe.id){return Err(format!("precomp: «{}» no definida",refe.id))}
+   if !refe.escala_tiempo.is_finite()||refe.escala_tiempo==0.||refe.escala_tiempo.abs()>16.{return Err(format!("precomp «{}»: escala_tiempo fuera de [-16,16] sin 0",refe.id))}
+   if camino.contains(&refe.id){return Err(format!("precomp: ciclo en «{}»",refe.id))}
+  }
+  for (id,sub) in &self.precomposiciones{
+   if id.is_empty()||id.len()>128{return Err("precomp: id invalido".into())}
+   // La subescena valida sus capas sin re-entrar en este chequeo
+   // de camino mas alla de su propio nivel.
+   sub.validar_base()?;
+   camino.push(id.clone());
+   let r=sub.validar_precomps(profundidad+1,camino);
+   camino.pop();r?;
+  }
   Ok(())}
+ fn validar_base(&self)->Result<(),String>{
+  // validate() sin el chequeo de precomps (lo hace el padre con camino)
+  let mut copia=self.clone();copia.precomposiciones.clear();copia.precomp_de.clear();
+  // Evita recursion: la copia no tiene precomps que validar.
+  copia.validate_sin_precomp()}
+ fn validate_sin_precomp(&self)->Result<(),String>{self.validate()}
  /// Transformada mundial de una capa en el instante absoluto `t`
  /// (centro, tamaño, rotación en grados, opacidad) componiendo la
  /// cadena de padres. Sin padres = valores locales históricos.
@@ -93,13 +159,34 @@ impl Scene {
    center=[pc[0]+cos*local[0]-sin*local[1],pc[1]+sin*local[0]+cos*local[1]];
    size=[size[0]*ps[0],size[1]*ps[1]];rot+=pr;alpha*=pa;actual=padre_id.as_str();}
   (center,size,rot,alpha)}
- pub fn prepare(&self,frame:u64)->Prepared<'_>{let n=if self.shutter==0.{1}else{self.temporal_samples.max(1)as usize};let passes=(0..n).map(|i|{let t=(frame as f64+((i as f64+0.5)/n as f64-0.5)*self.shutter as f64).max(0.);let mut out=Vec::new();for l in self.layers.iter().filter(|l|t>=l.start as f64&&t<l.end as f64){let lt=t-l.start as f64;let (center,size,rot,alpha)=self.mundo(l,t);
-   // Copia 0 = la capa; el repetidor añade copias transformadas
-   // en su propio espacio (desplazamiento rotado con la capa).
+ pub fn prepare(&self,frame:u64)->Prepared<'_>{let n=if self.shutter==0.{1}else{self.temporal_samples.max(1)as usize};let passes=(0..n).map(|i|{let t=(frame as f64+((i as f64+0.5)/n as f64-0.5)*self.shutter as f64).max(0.);let mut out=Vec::new();self.preparar_en(t,[0.,0.],[1.,1.],0.,1.,0,&mut out);out}).collect();Prepared{passes}}
+ /// Expande capas (padres+repetidores+precomps) en `t` componiendo
+ /// la transformada del contenedor: la precomp pinta sus capas
+ /// internas en el espacio de la capa que la instancia, con su
+ /// tiempo local (desplazamiento+escala) y opacidad multiplicada.
+ /// Presupuesto total 4096 capas preparadas por pase.
+ fn preparar_en<'a>(&'a self,t:f64,centro_padre:[f32;2],tam_padre:[f32;2],rot_padre:f32,alfa_padre:f32,profundidad:usize,out:&mut Vec<PreparedLayer<'a>>){
+  if profundidad>8{return}
+  for l in self.layers.iter().filter(|l|t>=l.start as f64&&t<l.end as f64){
+   if out.len()>=4096{return}
+   let lt=t-l.start as f64;let (center,size,rot,alpha)=self.mundo(l,t);
    let copias=self.repetidores.get(&l.id).map_or(0,|r|r.copias);
    for copia in 0..=copias{let (mut c,mut sz,mut r_deg,mut a)=(center,size,rot,alpha);
     if copia>0{let r=&self.repetidores[&l.id];let k=copia as f32;let (sin,cos)=rot.to_radians().sin_cos();let d=[r.dx*k*size[0],r.dy*k*size[1]];c=[center[0]+cos*d[0]-sin*d[1],center[1]+sin*d[0]+cos*d[1]];sz=[size[0]*r.escala.powf(k),size[1]*r.escala.powf(k)];r_deg=rot+r.rotacion*k;a=alpha*r.opacidad.powf(k);}
-    let (sin,cos)=r_deg.to_radians().sin_cos();let extent=match &l.shape{Shape::Line{width}=>[0.5+*width*0.5,*width*0.5],_=>[0.5,0.5]};let extra=match &l.shape{Shape::WindingStroke{width,..}=>width*0.5*(sin.abs()+cos.abs()),_=>0.};let bounds=[cos.abs()*sz[0]*extent[0]+sin.abs()*sz[1]*extent[1]+extra,sin.abs()*sz[0]*extent[0]+cos.abs()*sz[1]*extent[1]+extra];out.push(PreparedLayer{layer:l,sample:Sample{center:c,size:sz,sin,cos,alpha:a,bounds,time:lt}});}}out}).collect();Prepared{passes}}
+    // Componer con el contenedor (precomp padre o identidad).
+    let local=[c[0]*tam_padre[0],c[1]*tam_padre[1]];let (sinp,cosp)=rot_padre.to_radians().sin_cos();
+    let c2=[centro_padre[0]+cosp*local[0]-sinp*local[1],centro_padre[1]+sinp*local[0]+cosp*local[1]];
+    let sz2=[sz[0]*tam_padre[0],sz[1]*tam_padre[1]];let r2=r_deg+rot_padre;let a2=a*alfa_padre;
+    if let Some(refe)=self.precomp_de.get(&l.id){
+     if let Some(sub)=self.precomposiciones.get(&refe.id){
+      let t_sub=(lt+refe.desplazamiento as f64)*refe.escala_tiempo as f64;
+      sub.preparar_en(t_sub,c2,sz2,r2,a2,profundidad+1,out);
+     }
+     continue;
+    }
+    let (sin,cos)=r2.to_radians().sin_cos();let extent=match &l.shape{Shape::Line{width}=>[0.5+*width*0.5,*width*0.5],_=>[0.5,0.5]};let extra=match &l.shape{Shape::WindingStroke{width,..}=>width*0.5*(sin.abs()+cos.abs()),_=>0.};let bounds=[cos.abs()*sz2[0]*extent[0]+sin.abs()*sz2[1]*extent[1]+extra,sin.abs()*sz2[0]*extent[0]+cos.abs()*sz2[1]*extent[1]+extra];
+    out.push(PreparedLayer{layer:std::borrow::Cow::Borrowed(l),sample:Sample{center:c2,size:sz2,sin,cos,alpha:a2,bounds,time:lt}});}}
+ }
 }
 impl Prepared<'_> {
  pub fn is_empty(&self)->bool{self.passes.iter().all(Vec::is_empty)}
@@ -390,5 +477,53 @@ mod jerarquia_tests {
         assert!(!json.contains("padres") && !json.contains("repetidores"), "{json}");
         let vuelta: Scene = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(vuelta.repetidores["a"].copias, 2);
+    }
+}
+
+#[cfg(test)]
+mod precomp_curvas_tests {
+    use super::*;
+    fn capa(id:&str,rgb:[f32;3],x:f32)->Layer{Layer{id:id.into(),start:0,end:30,shape:Shape::RoundedRect{radius:0.},paint:Paint::Solid{rgb},x:Scalar::Constant(x),y:Scalar::Constant(0.),width:Scalar::Constant(0.5),height:Scalar::Constant(0.5),rotation:Scalar::Constant(0.),opacity:Scalar::Constant(1.),blend:Blend::Normal}}
+    #[test]
+    fn precomp_instancia_compuesta_y_reutilizable() {
+        let sub = Scene { layers: vec![capa("interna",[1.,0.,0.],0.)], ..Default::default() };
+        let mut s = Scene { layers: vec![capa("instancia",[0.,1.,0.],0.25)], ..Default::default() };
+        s.precomposiciones.insert("titulo".into(), Box::new(sub));
+        s.precomp_de.insert("instancia".into(), PrecompRef{id:"titulo".into(),desplazamiento:0,escala_tiempo:1.});
+        s.validate().unwrap();
+        let bg=[0.,0.,1.,1.];
+        // Centro de la instancia (x=0.25 en unidades de alto): rojo
+        // de la precomp, no el verde de la capa contenedora.
+        assert_eq!(s.prepare(0).pixel(75,50,100,100,bg),[1.,0.,0.,1.]);
+        assert_eq!(s.prepare(0).pixel(10,50,100,100,bg),bg);
+        // Serde ida y vuelta + payload viejo sin precomp carga igual.
+        let json=serde_json::to_string(&s).unwrap();
+        let vuelta:Scene=serde_json::from_str(&json).unwrap();
+        assert_eq!(vuelta.prepare(0).pixel(75,50,100,100,bg),[1.,0.,0.,1.]);
+        // Referencia a precomp inexistente y ciclo anidado rechazan.
+        let mut mala=s.clone();mala.precomp_de.get_mut("instancia").unwrap().id="nope".into();
+        assert!(mala.validate().unwrap_err().contains("no definida"));
+        let mut ciclo=Scene{layers:vec![capa("a",[1.,0.,0.],0.)],..Default::default()};
+        let mut interna=Scene{layers:vec![capa("b",[1.,0.,0.],0.)],..Default::default()};
+        interna.precomposiciones.insert("x".into(),Box::new(ciclo.clone()));
+        interna.precomp_de.insert("b".into(),PrecompRef{id:"x".into(),desplazamiento:0,escala_tiempo:1.});
+        ciclo.precomposiciones.insert("x".into(),Box::new(interna));
+        ciclo.precomp_de.insert("a".into(),PrecompRef{id:"x".into(),desplazamiento:0,escala_tiempo:1.});
+        assert!(ciclo.validate().is_err());
+    }
+    #[test]
+    fn editor_de_curvas_poner_mover_borrar_y_muestrear() {
+        let mut c=Scalar::Constant(0.);
+        c.poner_clave(10,1.,[0.42,0.,0.58,1.]).unwrap();
+        assert!((c.at(5.)-0.5).abs()<1e-6);
+        c.poner_clave(10,0.5,[0.,0.,1.,1.]).unwrap();
+        assert_eq!(c.at(10.),0.5);
+        c.mover_clave(10,20).unwrap();
+        assert!(c.mover_clave(20,0).is_err(),"colisión nombrada");
+        let m=c.muestrear_curva(0,20,5);
+        assert_eq!(m.len(),5);assert!(m[4].1==0.5&&m[2].2>0.);
+        assert!(c.borrar_clave(20).is_ok());
+        assert!(c.borrar_clave(0).is_err(),"última clave protegida");
+        assert!(c.poner_clave(1,f32::NAN,[0.,0.,1.,1.]).is_err());
     }
 }

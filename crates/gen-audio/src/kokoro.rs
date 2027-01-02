@@ -1,0 +1,649 @@
+//! Backend Kokoro de EdiT Voice (`au.voice` / `edit_voice`).
+//!
+//! Kokoro-82M int8 (pesos Apache-2.0, ~116 MB) NO viaja en el
+//! repo ni se sube: se instala aparte y este backend lo localiza
+//! (`EDIT_KOKORO_DIR` / `EDIT_VOICE_DIR`, o `assets/kokoro`,
+//! `modelo/kokoro`, `kokoro/modelo` junto al ejecutable o al
+//! directorio de trabajo). La inferencia corre el script propio
+//! `tools/kokoro/sintetizar.py` (kokoro-onnx MIT) con el Python
+//! de `EDIT_KOKORO_PYTHON` o `python3`.
+//!
+//! Contrato abierto: cualquier perfil de
+//! [`douno_core::voz_catalogo::PerfilVozAbierto`] se sintetiza;
+//! ningún tipo de voz se rechaza. Si el modelo/script/Python no
+//! están, o la inferencia falla, o una voz de la mezcla no existe
+//! en el modelo, el resultado es el fallback por formantes de
+//! EdiT Voice DECLARADO en el recibo (`backend:
+//! "fallback_formantes"`, motivo nombrado) — nunca otra voz en
+//! silencio ni un éxito fingido de Kokoro.
+//!
+//! Semitonos: desplazamiento de tono sin cambiar duración
+//! (remuestreo + WSOLA propio) sobre la salida Kokoro; en el
+//! fallback, F0 multiplicada por 2^(st/12). Emoción: texto libre
+//! mapeado por palabras clave a ritmo/tono/energía declarados;
+//! emoción desconocida se conserva y suena neutra, no se rechaza.
+
+use crate::voz::{ControlesVoz, Emocion, prosodia, render_formante};
+use crate::{SR, normalizar_pico, rms};
+use douno_core::voz_catalogo::PerfilVozAbierto;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Recibo de síntesis: qué sonó de verdad, con qué perfil y qué
+/// ajustes/fallback hubo. Es lo que devuelven puente y nativo.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ReciboVoz {
+    /// "kokoro" | "fallback_formantes".
+    pub backend: &'static str,
+    pub licencia_pesos: &'static str,
+    /// Motivo del fallback; `None` si sonó Kokoro.
+    pub motivo_fallback: Option<String>,
+    pub perfil: serde_json::Value,
+    pub ajustes: Vec<String>,
+    pub archivo: Option<String>,
+    pub sr: u32,
+    pub muestras: u64,
+    pub duracion_s: f64,
+    pub rms: f32,
+    pub pico: f32,
+    /// Huella FNV-1a del PCM16 entregado (identidad, no seguridad).
+    pub huella_pcm16: String,
+    pub declaracion: String,
+}
+
+/// Dónde está el modelo Kokoro instalado, si está.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModeloKokoro {
+    pub dir: PathBuf,
+    pub onnx: PathBuf,
+    pub voces: PathBuf,
+    pub script: PathBuf,
+    pub python: String,
+}
+
+fn buscar_en(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let entradas = std::fs::read_dir(dir).ok()?;
+    let (mut onnx, mut voces) = (None, None);
+    for e in entradas.flatten() {
+        let ruta = e.path();
+        let nombre = ruta.file_name()?.to_string_lossy().to_lowercase();
+        if nombre.ends_with(".onnx") {
+            onnx = Some(ruta);
+        } else if nombre.starts_with("voices") && nombre.ends_with(".bin") {
+            voces = Some(ruta);
+        }
+    }
+    Some((onnx?, voces?))
+}
+
+fn candidatos_script() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(s) = std::env::var("EDIT_KOKORO_SCRIPT") {
+        out.push(PathBuf::from(s));
+    }
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        bases.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            bases.push(dir.to_path_buf());
+        }
+    }
+    for base in bases {
+        let mut actual: Option<&Path> = Some(&base);
+        for _ in 0..6 {
+            let Some(dir) = actual else { break };
+            out.push(dir.join("tools/kokoro/sintetizar.py"));
+            actual = dir.parent();
+        }
+    }
+    out
+}
+
+/// Localiza modelo + script sin ejecutar nada. `Err(motivo)`
+/// nombra exactamente qué falta (para el recibo de fallback).
+pub fn localizar_modelo() -> Result<ModeloKokoro, String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for var in ["EDIT_KOKORO_DIR", "EDIT_VOICE_DIR"] {
+        if let Ok(d) = std::env::var(var) {
+            if !d.trim().is_empty() {
+                dirs.push(PathBuf::from(d));
+            }
+        }
+    }
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        bases.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            bases.push(dir.to_path_buf());
+        }
+    }
+    for base in &bases {
+        let mut actual: Option<&Path> = Some(base);
+        for _ in 0..6 {
+            let Some(dir) = actual else { break };
+            for rel in ["assets/kokoro", "modelo/kokoro", "kokoro/modelo", "kokoro"] {
+                dirs.push(dir.join(rel));
+            }
+            actual = dir.parent();
+        }
+    }
+    let mut modelo: Option<(PathBuf, PathBuf, PathBuf)> = None;
+    for dir in &dirs {
+        if let Some((onnx, voces)) = buscar_en(dir) {
+            modelo = Some((dir.clone(), onnx, voces));
+            break;
+        }
+    }
+    let Some((dir, onnx, voces)) = modelo else {
+        return Err(
+            "modelo Kokoro no instalado (buscado en EDIT_KOKORO_DIR/EDIT_VOICE_DIR y assets/kokoro|modelo/kokoro|kokoro/modelo: faltan *.onnx + voices*.bin, ~116MB Apache-2.0 que no viajan en el repo)"
+                .into(),
+        );
+    };
+    let script = candidatos_script()
+        .into_iter()
+        .find(|s| s.is_file())
+        .ok_or_else(|| {
+            "script tools/kokoro/sintetizar.py no localizado (EDIT_KOKORO_SCRIPT para apuntarlo)"
+                .to_string()
+        })?;
+    let python = std::env::var("EDIT_KOKORO_PYTHON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "python3".into());
+    Ok(ModeloKokoro {
+        dir,
+        onnx,
+        voces,
+        script,
+        python,
+    })
+}
+
+/// Disponibilidad declarada sin sintetizar (dry-run / catálogo).
+pub fn disponibilidad() -> serde_json::Value {
+    match localizar_modelo() {
+        Ok(m) => serde_json::json!({
+            "backend": "kokoro",
+            "modelo_dir": m.dir.display().to_string(),
+            "licencia_pesos": "Apache-2.0",
+        }),
+        Err(motivo) => serde_json::json!({
+            "backend": "fallback_formantes",
+            "motivo_fallback": motivo,
+            "licencia_pesos": "Apache-2.0 (modelo no instalado)",
+        }),
+    }
+}
+
+/// Emoción libre -> (mult. velocidad, semitonos extra, ganancia,
+/// emoción formante). Palabras clave ES/EN; desconocida = neutra
+/// declarada por el llamador si quiere (aquí solo mapea).
+pub fn ajuste_emocion(emocion: &str) -> (f64, f64, f32, Emocion) {
+    let e = emocion.to_lowercase();
+    let tiene = |claves: &[&str]| claves.iter().any(|c| e.contains(c));
+    if tiene(&["íntim", "intim", "susurr", "whisper", "suave", "asmr"]) {
+        (0.92, -1.0, 0.8, Emocion::Intima)
+    } else if tiene(&["cinemat", "cine", "tráiler", "trailer", "épic", "epic", "terror", "suspenso", "oscura", "intensa"]) {
+        (0.92, -1.5, 1.0, Emocion::Cinematografica)
+    } else if tiene(&["enérg", "energ", "alegre", "dinám", "dinam", "fiesta", "publicit", "promo", "anuncio"]) {
+        (1.06, 1.0, 1.05, Emocion::Energica)
+    } else if tiene(&["cálid", "calid", "amable", "cercana", "natural", "fresca", "confiable", "serena", "reflexiva", "formal", "autoridad"]) {
+        (0.98, 0.0, 0.95, Emocion::Neutra)
+    } else {
+        (1.0, 0.0, 1.0, Emocion::Neutra)
+    }
+}
+
+/// Desplaza el tono `semitonos` sin cambiar la duración:
+/// remuestreo (cambia tono y duración) + WSOLA de vuelta a la
+/// duración original. Determinista, sin dependencias.
+pub fn desplazar_tono(muestras: &[f32], semitonos: f64) -> Vec<f32> {
+    if muestras.len() < 2048 || semitonos.abs() < 0.01 {
+        return muestras.to_vec();
+    }
+    let factor = 2f64.powf(semitonos / 12.0);
+    // Remuestreo lineal: leer a paso `factor` sube el tono y
+    // acorta (factor>1) o alarga (factor<1) la señal.
+    let n_rem = ((muestras.len() as f64) / factor).max(1.0) as usize;
+    let mut rem = vec![0.0f32; n_rem];
+    for (i, s) in rem.iter_mut().enumerate() {
+        let pos = i as f64 * factor;
+        let j = pos.floor() as usize;
+        let frac = (pos - j as f64) as f32;
+        let a = muestras.get(j).copied().unwrap_or(0.0);
+        let b = muestras.get(j + 1).copied().unwrap_or(a);
+        *s = a + (b - a) * frac;
+    }
+    // WSOLA: estirar/comprimir `rem` hasta la duración original.
+    let objetivo = muestras.len();
+    let ventana = 1024usize;
+    let salto_salida = ventana / 2;
+    if rem.len() < ventana || objetivo < ventana {
+        let mut out = rem;
+        out.resize(objetivo, 0.0);
+        return out;
+    }
+    let razon = objetivo as f64 / rem.len() as f64; // >1 estira
+    let salto_entrada = (salto_salida as f64 / razon).max(1.0);
+    let mut out = vec![0.0f32; objetivo + ventana];
+    let mut peso = vec![0.0f32; objetivo + ventana];
+    let mut pos_salida = 0usize;
+    let mut pos_entrada = 0.0f64;
+    while pos_salida + ventana <= out.len() && (pos_entrada as usize) + ventana <= rem.len() {
+        // Alineación por correlación en ±ventana/4 (WSOLA).
+        let centro = pos_entrada as usize;
+        let mut mejor = centro;
+        if pos_salida > 0 {
+            let mut mejor_corr = f32::MIN;
+            let desde = centro.saturating_sub(ventana / 4);
+            let hasta = (centro + ventana / 4).min(rem.len().saturating_sub(ventana));
+            let solape = ventana - salto_salida;
+            let mut cand = desde;
+            while cand <= hasta {
+                let mut corr = 0.0f32;
+                let mut i = 0;
+                while i < solape {
+                    corr += out[pos_salida + i] * rem[cand + i];
+                    i += 8; // submuestreo: suficiente para alinear
+                }
+                if corr > mejor_corr {
+                    mejor_corr = corr;
+                    mejor = cand;
+                }
+                cand += 16;
+            }
+        }
+        for i in 0..ventana {
+            let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / ventana as f32).cos();
+            out[pos_salida + i] += rem[mejor + i] * w;
+            peso[pos_salida + i] += w;
+        }
+        pos_salida += salto_salida;
+        pos_entrada += salto_entrada;
+        if pos_salida >= objetivo {
+            break;
+        }
+    }
+    let mut resultado: Vec<f32> = out[..objetivo]
+        .iter()
+        .zip(&peso[..objetivo])
+        .map(|(s, w)| if *w > 1e-6 { s / w } else { *s })
+        .collect();
+    // Cola sin cubrir (razones extremas): repetir el último tramo
+    // con fundido en vez de silencio seco, declarado por diseño.
+    let cubierto = pos_salida.min(objetivo);
+    if cubierto < objetivo && cubierto > 0 {
+        for i in cubierto..objetivo {
+            let origen = cubierto - 1 - (i - cubierto) % cubierto.max(1);
+            let fundido = 1.0 - (i - cubierto) as f32 / (objetivo - cubierto).max(1) as f32;
+            resultado[i] = resultado[origen] * fundido;
+        }
+    }
+    resultado
+}
+
+fn huella_pcm16(muestras: &[f32]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for v in muestras {
+        let s = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        for b in s.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("fnv1a64:{h:016x}")
+}
+
+/// WAV PCM16 estéreo 48 kHz (contrato de ingesta del journal).
+pub fn wav_estereo_48k(muestras: &[f32]) -> Vec<u8> {
+    let datos_len = (muestras.len() * 4) as u32;
+    let mut out = Vec::with_capacity(44 + datos_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + datos_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // estéreo
+    out.extend_from_slice(&SR.to_le_bytes());
+    out.extend_from_slice(&(SR * 4).to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&datos_len.to_le_bytes());
+    for v in muestras {
+        let s = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&s.to_le_bytes());
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+/// Lee un WAV PCM16 (mono o estéreo) -> (mono f32, sr).
+fn leer_wav_pcm16(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("salida Kokoro no es WAV RIFF".into());
+    }
+    let (mut canales, mut sr, mut datos): (u16, u32, Option<&[u8]>) = (1, 24_000, None);
+    let mut i = 12usize;
+    while i + 8 <= bytes.len() {
+        let id = &bytes[i..i + 4];
+        let len = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap()) as usize;
+        let cuerpo = bytes.get(i + 8..(i + 8 + len).min(bytes.len())).unwrap_or(&[]);
+        match id {
+            b"fmt " if cuerpo.len() >= 16 => {
+                canales = u16::from_le_bytes(cuerpo[2..4].try_into().unwrap()).max(1);
+                sr = u32::from_le_bytes(cuerpo[4..8].try_into().unwrap());
+            }
+            b"data" => datos = Some(cuerpo),
+            _ => {}
+        }
+        i += 8 + len + (len % 2);
+    }
+    let datos = datos.ok_or("WAV Kokoro sin chunk data")?;
+    let mut mono = Vec::with_capacity(datos.len() / 2 / canales as usize);
+    for frame in datos.chunks_exact(2 * canales as usize) {
+        let mut suma = 0.0f32;
+        for c in 0..canales as usize {
+            suma += i16::from_le_bytes(frame[c * 2..c * 2 + 2].try_into().unwrap()) as f32
+                / 32767.0;
+        }
+        mono.push(suma / canales as f32);
+    }
+    if mono.is_empty() || sr == 0 {
+        return Err("WAV Kokoro vacío".into());
+    }
+    Ok((mono, sr))
+}
+
+fn remuestrear(muestras: &[f32], sr_origen: u32, sr_destino: u32) -> Vec<f32> {
+    if sr_origen == sr_destino {
+        return muestras.to_vec();
+    }
+    let n = ((muestras.len() as u64 * u64::from(sr_destino)) / u64::from(sr_origen)).max(1) as usize;
+    let paso = f64::from(sr_origen) / f64::from(sr_destino);
+    (0..n)
+        .map(|i| {
+            let pos = i as f64 * paso;
+            let j = pos.floor() as usize;
+            let frac = (pos - j as f64) as f32;
+            let a = muestras.get(j).copied().unwrap_or(0.0);
+            let b = muestras.get(j + 1).copied().unwrap_or(a);
+            a + (b - a) * frac
+        })
+        .collect()
+}
+
+/// Fallback declarado: vista previa por formantes con la F0 del
+/// perfil, su velocidad, emoción mapeada y semitonos en la F0.
+/// Temporización/sincronización reales; no es la voz Kokoro.
+fn sintetizar_fallback(perfil: &PerfilVozAbierto, texto: &str, semilla: u64) -> Vec<f32> {
+    let (mult_vel, st_extra, ganancia, emocion) = ajuste_emocion(&perfil.emocion);
+    let controles = ControlesVoz {
+        velocidad: (perfil.velocidad * mult_vel).clamp(0.5, 2.0) as f32,
+        emocion,
+        f0_base: (perfil.f0_base
+            * 2f64.powf((perfil.semitonos + st_extra) / 12.0))
+        .clamp(60.0, 400.0) as f32,
+        ..Default::default()
+    };
+    let segmentos = prosodia(texto, &controles);
+    let mut muestras = render_formante(&segmentos, semilla);
+    for m in &mut muestras {
+        *m *= ganancia;
+    }
+    // Normalización por RMS con techo: el resonador de formantes
+    // puede dar un pico aislado enorme según F0 y la normalización
+    // por pico aplastaría el resto a casi silencio.
+    let nivel = rms(&muestras);
+    if nivel > 1e-9 {
+        let g = 0.12 / nivel;
+        for m in &mut muestras {
+            *m = (*m * g).clamp(-0.89, 0.89);
+        }
+    }
+    muestras
+}
+
+fn sintetizar_kokoro(
+    modelo: &ModeloKokoro,
+    perfil: &PerfilVozAbierto,
+    texto: &str,
+) -> Result<(Vec<f32>, Vec<String>), String> {
+    let (mult_vel, st_extra, ganancia, _) = ajuste_emocion(&perfil.emocion);
+    let velocidad = (perfil.velocidad * mult_vel).clamp(0.5, 2.0);
+    let temporal = std::env::temp_dir().join(format!(
+        "edit-kokoro-{}-{}.wav",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let salida = Command::new(&modelo.python)
+        .arg(&modelo.script)
+        .arg("--texto")
+        .arg(texto)
+        .arg("--mezcla")
+        .arg(perfil.mezcla_spec())
+        .arg("--velocidad")
+        .arg(format!("{velocidad:.4}"))
+        .arg("--idioma")
+        .arg(&perfil.idioma)
+        .arg("--modelo-dir")
+        .arg(&modelo.dir)
+        .arg("--salida")
+        .arg(&temporal)
+        .output()
+        .map_err(|e| format!("no se pudo ejecutar {} {}: {e}", modelo.python, modelo.script.display()))?;
+    let stdout = String::from_utf8_lossy(&salida.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&salida.stderr).to_string();
+    if !salida.status.success() {
+        let _ = std::fs::remove_file(&temporal);
+        return Err(format!(
+            "inferencia Kokoro falló ({}): {}",
+            salida.status,
+            stderr.trim().chars().take(400).collect::<String>()
+        ));
+    }
+    let bytes = std::fs::read(&temporal)
+        .map_err(|e| format!("Kokoro no dejó WAV legible: {e}"))?;
+    let _ = std::fs::remove_file(&temporal);
+    let (mono, sr) = leer_wav_pcm16(&bytes)?;
+    let mut muestras = remuestrear(&mono, sr, SR);
+    let mut ajustes = Vec::new();
+    // El script declara voces de la mezcla ausentes en el modelo
+    // y sustituciones de idioma: se propagan al recibo.
+    if let Ok(recibo) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+        for clave in ["voces_no_disponibles", "ajustes"] {
+            if let Some(xs) = recibo.get(clave).and_then(|v| v.as_array()) {
+                for x in xs {
+                    if let Some(t) = x.as_str() {
+                        ajustes.push(format!("kokoro: {t}"));
+                    }
+                }
+            }
+        }
+    }
+    let st_total = perfil.semitonos + st_extra;
+    if st_total.abs() >= 0.01 {
+        muestras = desplazar_tono(&muestras, st_total);
+        ajustes.push(format!(
+            "tono desplazado {st_total:+.2} semitonos sin cambiar duración (remuestreo+WSOLA)"
+        ));
+    }
+    for m in &mut muestras {
+        *m *= ganancia;
+    }
+    normalizar_pico(&mut muestras, 0.89);
+    Ok((muestras, ajustes))
+}
+
+/// Sintetiza `texto` con el perfil abierto. Nunca rechaza por
+/// tipo de voz: Kokoro si el modelo está, fallback formantes
+/// declarado si no. Devuelve muestras mono 48 kHz + recibo.
+pub fn sintetizar(
+    perfil: &PerfilVozAbierto,
+    texto: &str,
+    semilla: u64,
+) -> (Vec<f32>, ReciboVoz) {
+    let texto = if texto.trim().is_empty() {
+        "Hola."
+    } else {
+        texto
+    };
+    let mut ajustes = perfil.ajustes.clone();
+    let (muestras, backend, motivo) = match localizar_modelo() {
+        Ok(modelo) => match sintetizar_kokoro(&modelo, perfil, texto) {
+            Ok((muestras, ajustes_kokoro)) => {
+                ajustes.extend(ajustes_kokoro);
+                (muestras, "kokoro", None)
+            }
+            Err(motivo) => (
+                sintetizar_fallback(perfil, texto, semilla),
+                "fallback_formantes",
+                Some(motivo),
+            ),
+        },
+        Err(motivo) => (
+            sintetizar_fallback(perfil, texto, semilla),
+            "fallback_formantes",
+            Some(motivo),
+        ),
+    };
+    let pico = muestras.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let declaracion = if backend == "kokoro" {
+        format!(
+            "voz Kokoro-82M int8 (pesos Apache-2.0) con mezcla {} a velocidad {} y {} semitonos; emoción {:?} mapeada a ritmo/tono/energía declarados",
+            perfil.mezcla_spec(),
+            perfil.velocidad,
+            perfil.semitonos,
+            perfil.emocion
+        )
+    } else {
+        "fallback declarado por formantes de EdiT Voice: temporización y referencia de sincronización con F0/velocidad/emoción del perfil; NO es la voz Kokoro pedida (instala el modelo Apache-2.0 ~116MB en EDIT_KOKORO_DIR para que suene)".into()
+    };
+    let recibo = ReciboVoz {
+        backend,
+        licencia_pesos: "Apache-2.0",
+        motivo_fallback: motivo,
+        perfil: perfil.a_json(),
+        ajustes,
+        archivo: None,
+        sr: SR,
+        muestras: muestras.len() as u64,
+        duracion_s: muestras.len() as f64 / f64::from(SR),
+        rms: rms(&muestras),
+        pico,
+        huella_pcm16: huella_pcm16(&muestras),
+        declaracion,
+    };
+    (muestras, recibo)
+}
+
+/// Sintetiza y escribe el WAV (sin sobrescribir) + devuelve el
+/// recibo con `archivo`. Error solo por E/S del destino.
+pub fn sintetizar_a_wav(
+    perfil: &PerfilVozAbierto,
+    texto: &str,
+    semilla: u64,
+    destino: &Path,
+) -> Result<ReciboVoz, String> {
+    let (muestras, mut recibo) = sintetizar(perfil, texto, semilla);
+    if muestras.is_empty() || muestras.iter().any(|v| !v.is_finite()) {
+        return Err("la síntesis de voz produjo audio vacío o no finito".into());
+    }
+    if let Some(padre) = destino.parent() {
+        if !padre.as_os_str().is_empty() {
+            std::fs::create_dir_all(padre)
+                .map_err(|e| format!("no se crea {}: {e}", padre.display()))?;
+        }
+    }
+    // Publicación sin sobrescribir: enlace duro desde temporal.
+    let temporal = destino.with_extension(format!("tmp-{}.wav", std::process::id()));
+    std::fs::write(&temporal, wav_estereo_48k(&muestras))
+        .map_err(|e| format!("no se escribe {}: {e}", temporal.display()))?;
+    let enlace = std::fs::hard_link(&temporal, destino);
+    let _ = std::fs::remove_file(&temporal);
+    enlace.map_err(|e| format!("no se crea {} (¿ya existe?): {e}", destino.display()))?;
+    recibo.archivo = Some(destino.display().to_string());
+    Ok(recibo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn perfil(v: serde_json::Value) -> PerfilVozAbierto {
+        PerfilVozAbierto::desde_json(&v)
+    }
+
+    #[test]
+    fn fallback_declarado_sin_modelo_y_voz_abierta() {
+        // Sin depender del entorno: si hubiera modelo instalado,
+        // backend kokoro también es válido; lo que se exige es
+        // recibo honesto y audio real para una voz inventada.
+        let p = perfil(json!({
+            "catalogo_id": "voz-que-no-existe",
+            "mezcla": {"inventada": 2, "ef_dora": 1},
+            "emocion": "melancolía cósmica",
+            "velocidad": 1.1, "semitonos": 3
+        }));
+        let (muestras, recibo) = sintetizar(&p, "Hola, esta es mi voz abierta.", 7);
+        assert!(muestras.len() > SR as usize / 2);
+        assert!(rms(&muestras) > 0.001);
+        assert_eq!(recibo.perfil["catalogo_id"], json!("voz-que-no-existe"));
+        if recibo.backend == "fallback_formantes" {
+            assert!(recibo.motivo_fallback.is_some());
+            assert!(recibo.declaracion.contains("NO es la voz Kokoro"));
+        } else {
+            assert_eq!(recibo.backend, "kokoro");
+            assert!(recibo.motivo_fallback.is_none());
+        }
+    }
+
+    #[test]
+    fn semitonos_conservan_duracion_y_mueven_tono() {
+        // Seno 200 Hz: +12 st debe sonar ~400 Hz con igual duración.
+        let muestras: Vec<f32> = (0..SR as usize)
+            .map(|i| (std::f32::consts::TAU * 200.0 * i as f32 / SR as f32).sin() * 0.5)
+            .collect();
+        let subida = desplazar_tono(&muestras, 12.0);
+        assert_eq!(subida.len(), muestras.len());
+        let cruces = |x: &[f32]| {
+            x.windows(2)
+                .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
+                .count()
+        };
+        let (a, b) = (cruces(&muestras), cruces(&subida));
+        assert!(b > a * 3 / 2, "cruces {a} -> {b} (esperado ~2x)");
+        let bajada = desplazar_tono(&muestras, -12.0);
+        assert_eq!(bajada.len(), muestras.len());
+        assert!(cruces(&bajada) < a, "cruces {a} -> {}", cruces(&bajada));
+    }
+
+    #[test]
+    fn emocion_libre_mapea_y_desconocida_es_neutra() {
+        assert_eq!(ajuste_emocion("susurro íntimo").3, Emocion::Intima);
+        assert_eq!(ajuste_emocion("tráiler cinematográfico").3, Emocion::Cinematografica);
+        assert_eq!(ajuste_emocion("alegre y enérgica").3, Emocion::Energica);
+        let (vel, st, _, em) = ajuste_emocion("emoción inventada xyz");
+        assert_eq!((vel, st, em), (1.0, 0.0, Emocion::Neutra));
+    }
+
+    #[test]
+    fn wav_y_lectura_roundtrip() {
+        let muestras: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+        let bytes = wav_estereo_48k(&muestras);
+        let (mono, sr) = leer_wav_pcm16(&bytes).unwrap();
+        assert_eq!(sr, SR);
+        assert_eq!(mono.len(), muestras.len());
+        assert!((mono[100] - muestras[100]).abs() < 0.001);
+    }
+}

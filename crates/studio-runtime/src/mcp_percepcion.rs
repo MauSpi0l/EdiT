@@ -311,6 +311,48 @@ pub fn percepcion(journal: &Path, lv: u8, tgt: Option<&str>, at: Option<u64>, op
         return Err(format!("lv fuera de 0..={}", mc::MAX_PERCEPTION_LV).into());
     }
     let view = commands::view(journal)?;
+    // Caché de evidencias entre sesiones: clave por huella del
+    // documento + metadatos de assets en disco + lv/tgt/at/media
+    // + contrato. Hit verificado se sirve sin re-medir (revisión
+    // y undo/redo se refrescan); corrupta se nombra y se re-mide.
+    let (cache, clave_cache, cache_estado) = {
+        let mut partes: Vec<String> = vec![
+            view.status.document_sha256.clone(),
+            format!("lv={lv} tgt={} at={at:?} media={} bytes={:?} frag={:?}",
+                tgt.unwrap_or(""), opts.enabled, opts.bytes, opts.frag_s),
+            format!("contrato={}:{}", mc::CONTRACT_V, mc::digest()),
+        ];
+        for (id, asset) in &view.document.sequence.assets {
+            let meta = std::fs::metadata(&asset.path).ok();
+            let (len, mtime) = match &meta {
+                Some(m) => (m.len(), m.modified().ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos()).unwrap_or(0)),
+                None => (0, 0),
+            };
+            partes.push(format!("{id}:{}:{len}:{mtime}", asset.path));
+        }
+        let refs: Vec<&str> = partes.iter().map(String::as_str).collect();
+        let clave = douno_core::evidencia_cache::clave(&refs);
+        let dir = journal.parent().filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.join("evidencias"))
+            .unwrap_or_else(|| PathBuf::from("evidencias"));
+        let cache = douno_core::evidencia_cache::CacheEvidencias::nueva(dir);
+        let estado = match cache.obtener(&clave) {
+            douno_core::evidencia_cache::ResultadoCache::Hit(mut payload) => {
+                payload["revision"] = json!(view.status.revision);
+                payload["undo"] = json!(view.status.undo_depth);
+                payload["redo"] = json!(view.status.redo_depth);
+                payload["cache"] = json!("hit");
+                return Ok(payload);
+            }
+            douno_core::evidencia_cache::ResultadoCache::Miss => "miss".to_string(),
+            douno_core::evidencia_cache::ResultadoCache::Corrupta(m) => {
+                format!("corrupta: {m} (re-medida)")
+            }
+        };
+        (cache, clave, estado)
+    };
     let doc = &view.document;
     let seq = &doc.sequence;
     let fps = f64::from(seq.profile.fps.num) / f64::from(seq.profile.fps.den.max(1));
@@ -326,6 +368,23 @@ pub fn percepcion(journal: &Path, lv: u8, tgt: Option<&str>, at: Option<u64>, op
         "n_items": seq.tracks.iter().map(|t| t.items.len()).sum::<usize>(),
         "assets_n": seq.assets.len(),
     });
+    // Seleccion/playhead/nombres journalados (ed.sel/ed.rename):
+    // el agente percibe lo mismo que status, sin releer params.
+    {
+        let params = crate::params_ecap::params(doc).unwrap_or_default();
+        v["selection"] = match params.get("proyecto|proyecto|selection") {
+            Some(douno_core::ParamValue::Text { v: x }) => json!(x),
+            _ => Value::Null,
+        };
+        v["playhead"] = match params.get("proyecto|proyecto|playhead") {
+            Some(douno_core::ParamValue::Num { v: x }) => json!(*x as i64),
+            _ => Value::Null,
+        };
+        let nombres: Vec<Value> = seq.tracks.iter()
+            .filter_map(|t| t.name.as_ref().map(|n| json!([t.id, n])))
+            .collect();
+        if !nombres.is_empty() { v["tr_nombres"] = json!(nombres); }
+    }
     if lv >= 1 {
         v["tr"] = json!(seq
             .tracks
@@ -580,6 +639,10 @@ pub fn percepcion(journal: &Path, lv: u8, tgt: Option<&str>, at: Option<u64>, op
     if serde_json::to_vec(&texto)?.len() > 131_072 {
         return Err("percepcion excede presupuesto compacto".into());
     }
+    v["cache"] = json!(cache_estado);
+    if let Err(e) = cache.guardar(&clave_cache, &v) {
+        v["cache"] = json!(format!("{cache_estado} (no guardada: {e})"));
+    }
     Ok(v)
 }
 
@@ -658,5 +721,39 @@ mod tests {
         assert!((s - 1.0).abs() < 0.001);
         let v = i16::from_le_bytes(wav[44..46].try_into().unwrap());
         assert!((v - 16383).abs() <= 1, "nivel 0.5 conservado: {v}");
+    }
+
+    #[test]
+    fn cache_evidencias_miss_hit_y_corrupta_entre_sesiones() {
+        let dir = TempDir::new().unwrap();
+        let journal = dir.0.join("proyecto.journal");
+        commands::create(&journal, "test").unwrap();
+        let opts = || MediaOpts { enabled: false, bytes: None, frag_s: None };
+        let primera = percepcion(&journal, 0, None, None, opts()).unwrap();
+        assert_eq!(primera["cache"], json!("miss"), "{primera}");
+        // Segunda llamada (otra «sesión»: la caché vive en disco
+        // junto al journal) sirve el hit verificado sin re-medir.
+        let segunda = percepcion(&journal, 0, None, None, opts()).unwrap();
+        assert_eq!(segunda["cache"], json!("hit"), "{segunda}");
+        assert_eq!(segunda["document_sha256"], primera["document_sha256"]);
+        assert_eq!(segunda["revision"], primera["revision"]);
+        // Otro nivel = otra clave = miss, no hit incorrecto.
+        let otro_lv = percepcion(&journal, 1, None, None, opts()).unwrap();
+        assert_eq!(otro_lv["cache"], json!("miss"), "{otro_lv}");
+        // Corrupta: se nombra, se re-mide y se sobrescribe.
+        let evidencias = dir.0.join("evidencias");
+        let entradas: Vec<_> = std::fs::read_dir(&evidencias).unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path())).collect();
+        assert_eq!(entradas.len(), 2, "una entrada por clave: {entradas:?}");
+        for entrada in &entradas {
+            std::fs::write(entrada, b"basura no json").unwrap();
+        }
+        let re_medida = percepcion(&journal, 0, None, None, opts()).unwrap();
+        assert!(
+            re_medida["cache"].as_str().unwrap().starts_with("corrupta:"),
+            "{re_medida}"
+        );
+        let tras = percepcion(&journal, 0, None, None, opts()).unwrap();
+        assert_eq!(tras["cache"], json!("hit"), "{tras}");
     }
 }

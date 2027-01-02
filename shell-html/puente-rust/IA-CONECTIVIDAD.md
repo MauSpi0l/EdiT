@@ -22,17 +22,17 @@ Solo `127.0.0.1`, mismos límites del puente (cabecera ≤16 KiB, cuerpo
 | Ruta | Qué hace |
 |---|---|
 | `GET /api/ai/catalog` | Catálogo semántico compacto (`v:1`): ops + `ecap[]` + `dim22` + `q` |
-| `GET /api/ai/state[?since=REV&ab=SEQ]` | Snapshot compacto o delta (incluye `pm` params) |
+| `GET /api/ai/state[?since=REV&ab=SEQ]` | Snapshot compacto o delta reversible verificado con `sh` (incluye `pm` params); sondear rev con `since=ultima_rev` |
 | `POST /api/ai/plan` | Plan compuesto: validar (`dry_run`) o aplicar atómico |
 | `POST /api/ai/ecap` | Familias ECAP `{c,a,base_rev?,dry_run?}` |
-| `GET /api/ai/perception?lv=0..6[&tgt=&at=]` | Percepción selectiva |
+| `GET /api/ai/perception?lv=0..6[&tgt=&at=&have=sha16,..&ev_sha=sha]` | Percepción selectiva + caché de evidencias sha256 |
 | `GET /api/ai/exec?since=seq` | Registro de operaciones IA (delta) |
 | `GET /api/ai/budget` | Presupuesto tokens medido |
 | `GET /api/mcp/manifest` · `POST /mcp` | MCP JSON-RPC: `edit_catalog/edit_state/edit_plan/edit_apply/edit_ecap` |
 
 ## Catálogo (`GET /api/ai/catalog`)
 
-41 ops con código estable, **todas `st:"aplica"`**: timeline
+42 ops con código estable, **todas `st:"aplica"`**: timeline
 `ed.trk+ ed.trk- ed.rename au.trk ed.import ed.ins ed.rm ed.mv
 ed.trim ed.split ed.lock ed.ripple ed.roll ed.slip ed.slide
 ed.dup ed.mark ed.trans ed.speed ed.lift ed.extract ed.sel`,
@@ -40,7 +40,7 @@ organización `org.tag org.save` (+ lectura ECAP `org.query`: biblioteca,
 colecciones inteligentes, duplicados y relaciones asset→clips),
 journal `jr.undo jr.redo jr.snap`, parámetros `co.adj au.adj mo.adj
 vx.adj d3.adj ex.out` y semánticas por departamento `fx.add fx.byp
-mo.kf mo.layer sub.cue au.bus vx.node d3.obj` (journaladas como
+mo.kf mo.layer sub.cue au.bus au.voice vx.node d3.obj` (journaladas como
 SetParam tipado, undo exacto; inventario en
 `../OPERACIONES-AUDITORIA-FINAL.md`) con args
 `n:str,v:num|str|bool|[num]|null,tgt?:str` (`v:null` borra;
@@ -61,6 +61,20 @@ resoluble (`mesh` sin primitiva, tipo desconocido, datamosh sin
 historial de fuente) abstiene nombrado en el recibo de consumo,
 nunca se inventa.
 
+**Voz abierta `au.voice`** (también `edit_voice` en la superficie
+y `project_ecap` nativo, misma semántica): catálogo de 20 perfiles
+EdiT medidos en `voces[]` del catálogo (LUMA/DOUNO/EdiT sobre
+Kokoro-82M Apache-2.0) o **cualquier** `catalogo_id`, `mezcla`
+`{voz:peso}`/spec, `velocidad`, `semitonos`, `emocion`/`acento`
+texto libre y campos extra — ningún tipo de voz se rechaza;
+velocidad/semitonos fuera de rango útil se acotan con ajuste
+declarado. Journala `voz|tgt|*` (mezcla por componente incluida,
+undo exacto) y con `texto`/`out` sintetiza tras el commit a
+`<sesion>/voces/*.wav` + `*.recibo.json`: Kokoro si el modelo
+(~116 MB, no viaja en el repo) está en `EDIT_KOKORO_DIR`, si no
+fallback por formantes **declarado** en el recibo. `dry_run`
+muestra perfil normalizado + backend sin sintetizar.
+
 Campos cortos por op: `c` código · `d` dominio · `i` intención · `a`
 args · `pre` precondiciones · `ef` efecto · `rv` reversible · `tk`
 tokens estimados · `st` · `syn` `[es,en]`. El catálogo trae su
@@ -75,7 +89,29 @@ reglas lock/undo/redo y `digest` que sirve el MCP nativo stdio en
 (puente = params journalados; nativo = `Edit` tipado con
 `source_sha256`) o su frontera nombrada. Ya no hay dos catálogos
 divergentes: si el digest difiere, es otra versión del contrato
-(contrato v2).
+(contrato v4).
+
+**Paridad nativa fase 2 (contrato v4)**: el MCP nativo ejecuta ya
+`ed.lift` (`lift_range`, hueco multipista), `ed.extract`
+(`ripple_range`, cierra), `ed.dup` (`duplicate_video` con diálogo
+enlazado/títulos/efectos re-ligados; matte/projective abstienen
+nombrados), `ed.sel` (`set_selection`, mismas claves
+`proyecto|selection/playhead`), `ed.trk-` (`remove_track`,
+compañero enlazado desenlazado declarado) y `ed.rename`
+(`rename_track`, `Track.name` en documento) por
+`project_preview -> project_commit` (confirm destructivo =
+preview+commit con operador que habilita ediciones), y por
+`project_ecap` los ricos `org.tag/org.save/org.query`
+(asset=sha256 registrado, params `meta|…`, colección=regla
+reevaluada, usos `[track_id,item_id]`), `ref.profile/ref.set/ref.get`
+(AV Signature medida desde asset registrado, firma troceada +
+memoria audiovisual, mismas claves que el puente) y `ex.out`
+(`n/v` journala `export|proyecto|n`; `out` entrega real local en
+`<journal>/entregas/` con `<out>.recibo.json`, preset
+`entrega_propia` o MP4 de programa completo `render_program`, sin
+sobrescribir ni publicar; `draft` abstiene nombrado en nativo).
+Sin material real registrado, org/ref abstienen nombrados; ninguna
+ruta RPC registra media (operador, `ed.media`).
 
 **ECAP en ambas superficies**: memoria/intención/evaluación ya no
 son solo del puente. La semántica vive en `douno_core::ecap` y la
@@ -116,9 +152,9 @@ nombrada en `abs[]` en ambas superficies.
 | Familia | Códigos |
 |---|---|
 | research | `research.note{titulo,texto,fuente,conf?,decision?}` registra investigación del agente (EdiT sin red; proc agente/usuario, nunca medido; texto ≤2000 sin copias) · `research.query{q,lim?}` consulta compacta ordenada sobre research/ref/sem/mem · `research.get{id?}` |
-| ref | `ref.profile{asset,nombre?,id?,decision?,rasgos?}` AV Signature medida desde material registrado (ritmo/cortes/paleta/loudness/evidencias temporales/rasgos adaptar-descartar, journal troceado + memoria audiovisual; sin copiar contenido) · `ref.set{id,rasgo,decision}` · `ref.get{id?}` compacto/completo |
+| ref | `ref.profile{asset,nombre?,id?,decision?,rasgos?}` AV Signature medida desde material registrado (ritmo/cortes/paleta/loudness/evidencias temporales/rasgos adaptar-descartar, journal troceado + memoria audiovisual; sin copiar contenido) · `ref.set{id,rasgo,decision}` · `ref.get{id?,have?,ev_sha?}` compacto/completo + evidencia cacheada sha256 |
 | intent | `intent.set{meta,prot?}` meta del video + protegidos · `intent.get` |
-| perception | `perception.get{lv,tgt?,at?,media?,media_bytes?,frag_s?}` niveles 0–6, media embebida lv3/5/6 |
+| perception | `perception.get{lv,tgt?,at?,media?,media_bytes?,frag_s?,have?,ev_sha?}` niveles 0–6, media embebida lv3/5/6, evidencia cacheada sha256 |
 | sem | `sem.set{kind:persona\|evento\|relacion\|objeto\|accion\|lugar\|escena,nombre,tgt?,conf?,decision?,de/rel/a,evidencia?}` con procedencia/confianza/evidencia temporal · `sem.get{id?,kind?,decision?,tgt?}` (entidades solo si hay datos; legado tgt/n/v sigue) |
 | plan | `plan.set{goal,steps?}` · `plan.get` |
 | cap | `cap.require{c}` límites + alternativas por capacidad |
@@ -138,8 +174,9 @@ eval viven en `Project.params` (journal, sobreviven reinicio, undo
 exacto). El registro `exec`, los contadores `budget`, el historial
 de deltas (últimas 64 revs), las abstenciones y el contexto de
 shell persisten en `<sesion>/puente-estado.json` (atómico; si se
-corrompe se declara y arranca vacío sin tocarlo); el journal es la
-verdad del proyecto.
+corrompe se declara y arranca vacío sin tocarlo); la caché de
+evidencias persiste en `<sesion>/evidencias/` y viaja con el
+proyecto al abrirlo; el journal es la verdad del proyecto.
 
 Consumidor de params + entrega real: los params color/audio/
 motion/vfx/export/subtítulos/timeline se consumen en preview,
@@ -212,9 +249,43 @@ lv4 «sin entidades…», lv5 «sin transcripcion…».
 
 Snapshot: `r` rev · `h` head[:8] · `u`/`rd` · `pf` · `sel:null`
 (no fingida) · `as` · `tr` · `pm` `[[domain|target|name,valor]]`
-si hay params · `abn`. Delta `?since=REV`: entradas `tr±/~ c±/~
-pf as pm+ pm~ pm-`; si REV no está retenida se declara y va
-snapshot; futura → 409.
+si hay params · `ctx` · `meta` · `abn` · `sh` (sha256[:16] del
+estado compacto canónico, sin campos de transporte). Delta
+`?since=REV&ab=SEQ`: cabecera `r/h/u/rd/abn/sh` + `ch` con
+entradas `[pf|as|ctx|meta|sel,valor]`, `tr+/tr-/tr~`, `c+/c-/c~`,
+`pm+/pm~/pm-` y órdenes `trord/cord/pmord` cuando la secuencia
+difiere. Es **completo, reversible e idempotente**: aplicar `ch`
+sobre el snapshot de REV reconstruye el estado actual exacto,
+verificado contra `sh` — el puente se autoverifica antes de
+enviarlo y el cliente (`scripts/ciclo_autonomo.py: aplicar_delta`)
+verifica al recibir; si no casa, snapshot declarado, nunca delta
+dudoso. `since=rev_actual` es el sondeo barato de revisión (delta
+vacío salvo ctx/meta/sel/abn sin revisión nueva); si REV no está
+retenida (historial persistido, últimas 64) se declara y va
+snapshot; futura → 409 + snapshot.
+
+**Caché de evidencias entre sesiones** (`perception.get`,
+`ref.get`): cada payload de evidencia se guarda direccionado por
+contenido en `<sesion>/evidencias/<sha256>.json` con índice
+persistido `indice.json` (clave = código+args+head del journal+
+stat de assets; desalojo a 128 entradas). La respuesta trae
+`ev=[sha,bytes,cache,r_ev]`: cache `0`=miss calculada y guardada,
+`1`=servida de caché sin recalcular, `2`=omitida porque el
+cliente declaró `have:[sha16]` (ya la tiene en su contexto: el
+payload no se reenvía), `3`=reparada (el guardado no verificaba
+su sha; se recalculó y se dice). `a.ev_sha=sha|sha16` recupera el
+payload verificado por hash en otra sesión; ausente/corrupto/
+ambiguo = abstención nombrada (404/409), nunca payload dudoso.
+Por HTTP: `GET /api/ai/perception?lv=2&have=sha16,..` /
+`?ev_sha=sha`. Frescura: si el journal (head) o el material en
+disco (bytes+mtime) cambian, la clave cambia y se recalcula; si
+el contenido recalculado es el mismo, `have` omite igual. La
+integridad del payload guardado la garantiza su sha256. Stats en
+`budget.get`: `ev_cache=[entradas,hits,hits_cliente,misses,
+bytes_omitidos,corruptas]`. Divergencia declarada: la caché es
+del puente; el MCP nativo no la tiene (contrato lo dice). El
+enforcement de presupuesto no se salta con caché: percepción
+lv>=2 sobre `tk_max` sigue bloqueada aunque fuera a omitirse.
 
 Plan `{goal?,base_rev,ops:[{c,a}],dry_run?,allow_partial?,confirm?}`:
 máx. 64 ops, `base_rev` obligatoria (409 + delta si obsoleta),

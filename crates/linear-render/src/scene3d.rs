@@ -755,6 +755,21 @@ impl Geometria {
             Self::Malla { indices, .. } => indices.len(),
         }
     }
+    /// Convierte cualquier primitiva a `Malla` con la misma
+    /// teselación que pinta el render (sin cambiar la superficie):
+    /// la puerta a selección/bisel/modificadores y a glTF.
+    pub fn a_malla(&self) -> Self {
+        if matches!(self, Self::Malla { .. }) {
+            return self.clone();
+        }
+        let m = generar(self);
+        Self::Malla {
+            posiciones: m.posiciones,
+            normales: m.normales,
+            uv: m.uv,
+            indices: m.indices,
+        }
+    }
     pub fn nombre(&self) -> &'static str {
         match self {
             Self::Cubo { .. } => "cubo",

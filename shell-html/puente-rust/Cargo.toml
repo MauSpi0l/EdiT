@@ -27,6 +27,8 @@ douno-media-io = { path = "../../crates/media-io" }
 douno-export = { path = "../../crates/export" }
 # Loudness BS.1770 + analisis de ritmo para percepcion medida de WAV reales.
 douno-audio-analysis = { path = "../../crates/audio-analysis" }
+# Backend Kokoro abierto de au.voice/edit_voice (fallback formantes declarado sin modelo).
+douno-gen-audio = { path = "../../crates/gen-audio" }
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.145"
 # sha256 de la media embebida en el manifiesto de percepcion.

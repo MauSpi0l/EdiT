@@ -202,6 +202,15 @@ pub struct QcEntrega {
     /// discontinuidades/desfase A/V) sobre el máster Y4M+WAV
     /// del que deriva el preset, con umbrales declarados.
     pub senal: crate::qc_senal::InformeQcSenal,
+    /// QC de señal sobre el archivo comprimido RE-DECODIFICADO
+    /// con el decoder propio (píxeles + audio del archivo final,
+    /// no del máster). `None` en máster/PNG/GIF/MP4-PCM, donde el
+    /// QC de señal ya es sobre lo producido o no hay compresión.
+    pub senal_redecodificada: Option<crate::qc_senal::InformeQcSenal>,
+    /// Canales de audio del archivo producido (2 o 6 = 5.1).
+    pub canales_audio: u16,
+    /// PTS VFR muxados (muestras 48 kHz) si la entrega fue VFR.
+    pub pts_vfr: Option<Vec<u64>>,
     /// Detalle del reparseo (pistas MP4, PNG contados, …).
     pub detalle: String,
 }
@@ -348,6 +357,39 @@ fn exportar_preset_interno(
             out.display()
         )
         .into());
+    }
+    // 5.1 solo donde el WAV sidecar lo lleva entero; en
+    // comprimidos/MP4-PCM/GIF los encoders medidos son mono/
+    // estéreo: abstención nombrada, nunca bajada a estéreo.
+    if opciones.canales_salida == 6
+        && !matches!(preset, PresetNativo::MasterY4mWav | PresetNativo::PngWav)
+    {
+        return Err(format!(
+            "abstención de motor: layout 5.1 no cabe en el preset {} (AAC/Opus/PCM medidos mono/estéreo); entrega master_y4m_wav o png_wav con WAV 5.1, o pide estéreo",
+            preset.nombre()
+        ).into());
+    }
+    if !matches!(opciones.canales_salida, 0 | 2 | 6) {
+        return Err(format!(
+            "abstención de motor: canales_salida {} sin ruta (2 o 6)",
+            opciones.canales_salida
+        ).into());
+    }
+    // VFR solo en distribución H.264 (crear_vfr); con bitrate fijo
+    // no hay ruta medida combinada: abstención nombrada.
+    if opciones.pts_vfr.is_some() {
+        if !matches!(preset, PresetNativo::Mp4Distribucion | PresetNativo::MovDistribucion | PresetNativo::MkvDistribucion) {
+            return Err(format!(
+                "abstención de motor: VFR no cabe en el preset {} (solo mp4/mov/mkv de distribución muxan duraciones variables); el máster Y4M es CFR declarado",
+                preset.nombre()
+            ).into());
+        }
+        if bitrate.is_some() {
+            return Err(
+                "abstención de motor: VFR con bitrate fijo no tiene ruta medida combinada; pide VFR sin bitrate o bitrate CFR"
+                    .into(),
+            );
+        }
     }
     let mut opciones = opciones.clone();
     if opciones.loudness.is_none() {
@@ -637,6 +679,47 @@ pub(crate) fn cuadro_sdr_a_hlg(
     (y, u, v)
 }
 
+/// QC de señal sobre el archivo comprimido ya producido,
+/// re-decodificado con el decoder propio cuadro a cuadro
+/// (YUV420 BT.709 limitado) + audio re-decodificado entrelazado.
+/// Es la medición de lo que se publica, distinta del máster.
+fn qc_senal_redecodificada(
+    out: &Path,
+    ancho: u32,
+    alto: u32,
+    fps_num: u32,
+    fps_den: u32,
+    audio_dec: &[Vec<f32>],
+) -> Result<crate::qc_senal::InformeQcSenal> {
+    let canales = audio_dec.len().max(1) as u16;
+    let mut analizador = crate::qc_senal::AnalizadorQcSenal::nuevo(
+        ancho as usize,
+        alto as usize,
+        fps_num,
+        fps_den,
+        canales,
+        crate::qc_senal::UmbralesQcSenal::default(),
+    );
+    douno_media_io::camara::decodificar_yuv420(out, &mut |_, _, w, h, frame| {
+        if (w, h) != (ancho as usize, alto as usize) {
+            return Err(format!(
+                "QC re-decodificado: geometría {w}x{h} ≠ {ancho}x{alto}"
+            ).into());
+        }
+        analizador.cuadro_yuv420(frame);
+        Ok(())
+    })?;
+    let muestras = audio_dec.first().map(|c| c.len()).unwrap_or(0);
+    let mut data = Vec::with_capacity(muestras * audio_dec.len());
+    for i in 0..muestras {
+        for canal in audio_dec {
+            data.push((canal[i].clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+    }
+    analizador.audio_pcm(&data);
+    Ok(analizador.cerrar())
+}
+
 fn entregar(
     p: &Project,
     out: &Path,
@@ -657,7 +740,7 @@ fn entregar(
         };
         let informe = render_con(p, &destino_render, draft, opciones)?;
         let wav_render = destino_render.with_extension("wav");
-        let pcm = native::read_wav48(&wav_render)?;
+        let pcm = native::read_wav48_canales(&wav_render)?;
         let muestras = pcm.data.len() / pcm.channels as usize;
         if muestras != informe.muestras {
             return Err(format!(
@@ -697,15 +780,17 @@ fn entregar(
             analizador.audio_pcm(&pcm.data);
             analizador.cerrar()
         };
-        let mut detalle = String::new();
+        let mut detalle: String;
+        let mut senal_redecodificada: Option<crate::qc_senal::InformeQcSenal> = None;
         match preset {
             PresetNativo::MasterY4mWav => {
                 creados.push(out.to_path_buf());
                 creados.push(wav_render.clone());
                 creados.extend(informe.sidecars_subtitulos.iter().cloned());
                 detalle = format!(
-                    "Y4M {ancho}×{alto} {} cuadros + WAV {} muestras reparseados",
-                    informe.cuadros, muestras
+                    "Y4M {ancho}×{alto} {} cuadros + WAV {} muestras {} canales reparseados{}",
+                    informe.cuadros, muestras, pcm.channels,
+                    if pcm.channels == 6 { " (5.1 L R C LFE Ls Rs, upmix declarado)" } else { "" }
                 );
             }
             PresetNativo::Mp4Pcm => {
@@ -775,18 +860,25 @@ fn entregar(
                 mover_sidecars(&informe, out, &mut creados)?;
             }
             PresetNativo::Mp4Distribucion | PresetNativo::MovDistribucion | PresetNativo::MkvDistribucion => {
-                let mut cod =
-                    douno_media_io::distribucion::CodificadorDistribucion::crear_con_bitrate(
+                let mut cod = match &opciones.pts_vfr {
+                    Some(_) => douno_media_io::distribucion::CodificadorDistribucion::crear_vfr(
+                        ancho, alto, fps_num, fps_den,
+                    )?,
+                    None => douno_media_io::distribucion::CodificadorDistribucion::crear_con_bitrate(
                         ancho,
                         alto,
                         fps_num,
                         fps_den,
                         bitrate.map(|b| (b.video_kbps, b.audio_kbps)),
-                    )?;
+                    )?,
+                };
                 let mut frame = Vec::new();
                 for i in 0..y4m.frame_count() {
                     y4m.read_ordinal(i, &mut frame)?;
-                    cod.cuadro(&frame)?;
+                    match &opciones.pts_vfr {
+                        Some(pts) => cod.cuadro_en(&frame, pts[i])?,
+                        None => cod.cuadro(&frame)?,
+                    }
                 }
                 let contenedor = match preset {
                     PresetNativo::MovDistribucion => {
@@ -870,13 +962,45 @@ fn entregar(
                     },
                     muestras_dec,
                 );
+                // QC de señal sobre lo re-decodificado (píxeles
+                // del archivo final), no solo sobre el máster.
+                senal_redecodificada = Some(qc_senal_redecodificada(
+                    out, ancho, alto, fps_num, fps_den, &audio_dec,
+                )?);
                 detalle = format!(
-                    "archivo único comprimido verificado: {ancho}×{alto}, {} cuadros decodificados, {muestras_dec} muestras de sonido, {:.0} kbps imagen + {:.0} kbps sonido, {} bytes",
+                    "archivo único comprimido verificado: {ancho}×{alto}, {} cuadros decodificados, {muestras_dec} muestras de sonido, {:.0} kbps imagen + {:.0} kbps sonido, {} bytes; QC de señal re-decodificado: {}",
                     informe.cuadros,
                     informe_cod.kbps_video,
                     informe_cod.kbps_audio,
-                    informe_cod.bytes
+                    informe_cod.bytes,
+                    senal_redecodificada.as_ref().unwrap().resumen()
                 );
+                if let Some(pts) = &opciones.pts_vfr {
+                    // Duraciones/PTS reparseados del contenedor
+                    // producido contra los pedidos (muestras 48k).
+                    let indice = douno_media_io::camara::indice_presentacion(out)
+                        .map_err(|e| format!("QC VFR: índice de presentación ilegible: {e}"))?;
+                    if indice.entradas.len() != pts.len() {
+                        return Err(format!(
+                            "QC VFR: {} entradas en el contenedor ≠ {} PTS pedidos",
+                            indice.entradas.len(), pts.len()
+                        ).into());
+                    }
+                    for (i, &pedido) in pts.iter().enumerate() {
+                        let leido = indice.muestra48k(i).unwrap_or(-1);
+                        // Tolerancia de 1 muestra por redondeo de
+                        // base del contenedor (MKV ns, MP4 ticks).
+                        if (leido - pedido as i64).abs() > 1 {
+                            return Err(format!(
+                                "QC VFR: PTS {i} reparseado {leido} ≠ pedido {pedido} muestras"
+                            ).into());
+                        }
+                    }
+                    detalle.push_str(&format!(
+                        "; VFR {} PTS muxados y reparseados exactos (sin B-frames, declarado)",
+                        pts.len()
+                    ));
+                }
                 if !opciones.subtitulos.is_empty() {
                     if preset == PresetNativo::MkvDistribucion {
                         detalle.push_str(&format!(
@@ -925,9 +1049,13 @@ fn entregar(
                         informe.cuadros
                     ).into());
                 }
+                senal_redecodificada = Some(qc_senal_redecodificada(
+                    out, ancho, alto, fps_num, fps_den, &audio_dec,
+                )?);
                 detalle = format!(
-                    "WebM verificado re-decodificando: {ancho}×{alto}, {} cuadros, {muestras_dec} muestras de sonido, {:.0} kbps imagen + {:.0} kbps sonido, {} bytes",
-                    informe.cuadros, informe_cod.kbps_video, informe_cod.kbps_audio, informe_cod.bytes
+                    "WebM verificado re-decodificando: {ancho}×{alto}, {} cuadros, {muestras_dec} muestras de sonido, {:.0} kbps imagen + {:.0} kbps sonido, {} bytes; QC de señal re-decodificado: {}",
+                    informe.cuadros, informe_cod.kbps_video, informe_cod.kbps_audio, informe_cod.bytes,
+                    senal_redecodificada.as_ref().unwrap().resumen()
                 );
                 if !opciones.subtitulos.is_empty() {
                     detalle.push_str(&format!(
@@ -955,6 +1083,29 @@ fn entregar(
                 }
                 detalle = douno_media_io::distribucion::verificar_hdr10(out, &informe_hdr)?;
                 detalle.push_str("; conversión SDR→HDR en luz lineal, blanco 203 cd/m² declarado");
+                match douno_media_io::distribucion::verificar(out) {
+                    Ok((_, cuadros_dec, audio_dec)) if cuadros_dec as u64 == informe.cuadros => {
+                        match qc_senal_redecodificada(out, ancho, alto, fps_num, fps_den, &audio_dec) {
+                            Ok(qc) => {
+                                detalle.push_str(&format!(
+                                    "; QC de señal re-decodificado (proyección BT.709 declarada): {}",
+                                    qc.resumen()
+                                ));
+                                senal_redecodificada = Some(qc);
+                            }
+                            Err(e) => detalle.push_str(&format!(
+                                "; QC de señal re-decodificado abstiene nombrado: {e}"
+                            )),
+                        }
+                    }
+                    Ok((_, cuadros_dec, _)) => detalle.push_str(&format!(
+                        "; QC de señal re-decodificado abstiene: {cuadros_dec} cuadros decodificados ≠ {}",
+                        informe.cuadros
+                    )),
+                    Err(e) => detalle.push_str(&format!(
+                        "; QC de señal re-decodificado abstiene nombrado: {e}"
+                    )),
+                }
                 if !opciones.subtitulos.is_empty() {
                     detalle.push_str(&format!(
                         "; subtítulos ({} cues) como archivo aparte",
@@ -1010,6 +1161,29 @@ fn entregar(
                     "; {:.0} kbps imagen + {:.0} kbps sonido, {} bytes",
                     informe_cod.kbps_video, informe_cod.kbps_audio, informe_cod.bytes
                 ));
+                match douno_media_io::distribucion::verificar(out) {
+                    Ok((_, cuadros_dec, audio_dec)) if cuadros_dec as u64 == informe.cuadros => {
+                        match qc_senal_redecodificada(out, ancho, alto, fps_num, fps_den, &audio_dec) {
+                            Ok(qc) => {
+                                detalle.push_str(&format!(
+                                    "; QC de señal re-decodificado: {}",
+                                    qc.resumen()
+                                ));
+                                senal_redecodificada = Some(qc);
+                            }
+                            Err(e) => detalle.push_str(&format!(
+                                "; QC de señal re-decodificado abstiene nombrado: {e}"
+                            )),
+                        }
+                    }
+                    Ok((_, cuadros_dec, _)) => detalle.push_str(&format!(
+                        "; QC de señal re-decodificado abstiene: {cuadros_dec} cuadros decodificados ≠ {}",
+                        informe.cuadros
+                    )),
+                    Err(e) => detalle.push_str(&format!(
+                        "; QC de señal re-decodificado abstiene nombrado: {e}"
+                    )),
+                }
                 if senal == SenalHevc::Hlg {
                     detalle.push_str(
                         "; conversión SDR→HLG en luz lineal, blanco 203 cd/m² sobre pico 1000 declarado, sin metadata PQ",
@@ -1156,6 +1330,9 @@ fn entregar(
                 fps_den,
                 medicion,
                 senal,
+                senal_redecodificada,
+                canales_audio: pcm.channels,
+                pts_vfr: opciones.pts_vfr.clone(),
                 detalle,
             },
             informe,

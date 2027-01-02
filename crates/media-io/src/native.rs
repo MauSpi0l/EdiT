@@ -1363,7 +1363,7 @@ pub fn read_wav(p: &Path) -> Result<Pcm> {
     })
 }
 pub fn write_wav(w: &mut impl Write, pcm: &Pcm, frames: usize) -> Result<()> {
-    if !matches!(pcm.channels, 1 | 2) {
+    if !matches!(pcm.channels, 1 | 2 | 6) {
         return Err("unsupported channel count".into());
     }
     let count = frames

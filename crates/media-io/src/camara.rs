@@ -1606,6 +1606,28 @@ pub fn contar_cuadros_decodificados(path: &Path) -> Result<usize> {
     decodificar(path, &mut |_, _| Ok(()))
 }
 
+/// Decodifica en flujo cada cuadro presentado como YUV420 BT.709
+/// limitado (la misma proyección del render), en orden de
+/// presentación y con su PTS en muestras 48 kHz: la base del QC de
+/// señal sobre el archivo comprimido ya producido, no sobre el
+/// máster. Memoria O(cuadro).
+pub fn decodificar_yuv420(
+    path: &Path,
+    sink: &mut dyn FnMut(usize, i64, usize, usize, &[u8]) -> Result<()>,
+) -> Result<usize> {
+    let indice = indice_presentacion(path)
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+    let mut lector = LectorCamara::abrir(path)?;
+    let (ancho, alto) = (lector.ancho, lector.alto);
+    let mut buf = Vec::new();
+    for i in 0..indice.entradas.len() {
+        let muestra = indice.muestra48k(i).unwrap_or(0).max(0) as u64;
+        lector.cuadro_en(muestra, &mut buf)?;
+        sink(i, muestra as i64, ancho, alto, &buf)?;
+    }
+    Ok(indice.entradas.len())
+}
+
 /// Geometría de planos del primer cuadro decodificado
 /// (ancho, alto, profundidad por plano): sonda de conformidad.
 /// El plano alfa, si el cuadro lo trae (ProRes 4444, FFV1 con

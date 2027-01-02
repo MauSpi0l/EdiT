@@ -52,6 +52,7 @@ pub mod aesthetic;
 pub mod spatial_evidence;
 pub mod region_rank;
 pub mod local_agent;
+pub mod ecap_nativo;
 pub mod mcp_percepcion;
 pub mod superficie_mcp;
 pub mod paridad;

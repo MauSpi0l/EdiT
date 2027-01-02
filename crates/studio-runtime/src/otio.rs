@@ -67,7 +67,7 @@ pub fn picture(v: &View) -> Result<Value> {
         if cursor < seq.frames {
             clips.push(gap(seq.frames - cursor, fps));
         }
-        tracks.push(json!({"OTIO_SCHEMA":"Track.1","name":t.id,"kind":"Video","children":clips,"source_range":null,"metadata":{},"effects":[],"markers":[]}));
+        tracks.push(json!({"OTIO_SCHEMA":"Track.1","name":t.name.as_deref().unwrap_or(&t.id),"kind":"Video","children":clips,"source_range":null,"metadata":{},"effects":[],"markers":[]}));
     }
     Ok(
         json!({"OTIO_SCHEMA":"Timeline.1","name":seq.id,"global_start_time":null,

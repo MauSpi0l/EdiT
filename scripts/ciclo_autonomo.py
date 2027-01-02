@@ -33,6 +33,7 @@ no entra en git. Solo stdlib.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -117,12 +118,152 @@ def sha256_de(ruta: Path) -> str:
     return h.hexdigest()
 
 
+# ------------------------------------------------- delta de estado
+# Espejo cliente del delta ?since=rev del puente: el agente guarda
+# el snapshot compacto una vez y despues solo pide el delta,
+# lo aplica localmente y verifica la reconstruccion contra sh
+# (sha256[:16] del estado canonico). Si sh no casa o el delta no
+# encaja, se pide snapshot completo y queda contado: nunca se
+# confia en una reconstruccion no verificada.
+
+_CLAVES_TRANSPORTE = ("m", "ab", "snap", "delta", "from", "why",
+                      "latency_ms", "ch")
+
+
+def estado_nucleo(resp: dict) -> dict:
+    """Snapshot compacto sin campos de transporte/medicion."""
+    return {k: copy.deepcopy(v) for k, v in resp.items()
+            if k not in _CLAVES_TRANSPORTE}
+
+
+def hash_estado(estado: dict) -> str:
+    limpio = {k: v for k, v in estado.items()
+              if k not in _CLAVES_TRANSPORTE and k != "sh"}
+    canon = json.dumps(limpio, sort_keys=True, separators=(",", ":"),
+                       ensure_ascii=False).encode()
+    return hashlib.sha256(canon).hexdigest()[:16]
+
+
+def aplicar_delta(base: dict, delta: dict) -> dict | None:
+    """Aplica ch[] sobre el snapshot base (idempotente, espejo de
+    aplicar_delta_compacto en el puente). None si no encaja."""
+    v = estado_nucleo(base)
+    meta_explicita = any(e[0] == "meta" for e in delta.get("ch", []))
+    for entrada in delta.get("ch", []):
+        tipo = entrada[0]
+        if tipo in ("pf", "as", "ctx", "meta", "sel"):
+            v[tipo] = copy.deepcopy(entrada[1])
+        elif tipo == "tr+":
+            if not any(t[0] == entrada[1] for t in v["tr"]):
+                v["tr"].append([entrada[1], entrada[2], []])
+        elif tipo == "tr-":
+            v["tr"] = [t for t in v["tr"] if t[0] != entrada[1]]
+        elif tipo == "tr~":
+            pista = next((t for t in v["tr"] if t[0] == entrada[1]), None)
+            if pista is None:
+                return None
+            pista[1] = entrada[2]
+        elif tipo in ("c+", "c~"):
+            pista = next((t for t in v["tr"] if t[0] == entrada[1]), None)
+            if pista is None:
+                return None
+            clip = copy.deepcopy(entrada[2])
+            for i, c in enumerate(pista[2]):
+                if c[0] == clip[0]:
+                    pista[2][i] = clip
+                    break
+            else:
+                pista[2].append(clip)
+        elif tipo == "c-":
+            pista = next((t for t in v["tr"] if t[0] == entrada[1]), None)
+            if pista is None:
+                return None
+            pista[2] = [c for c in pista[2] if c[0] != entrada[2]]
+        elif tipo in ("pm+", "pm~"):
+            pm = v.setdefault("pm", [])
+            for kv in pm:
+                if kv[0] == entrada[1]:
+                    kv[1] = copy.deepcopy(entrada[2])
+                    break
+            else:
+                pm.append([entrada[1], copy.deepcopy(entrada[2])])
+        elif tipo == "pm-":
+            if "pm" in v:
+                v["pm"] = [kv for kv in v["pm"] if kv[0] != entrada[1]]
+                if not v["pm"]:
+                    del v["pm"]  # el puente omite pm vacio
+        elif tipo == "trord":
+            orden = entrada[1]
+            if len(v["tr"]) != len(orden) or \
+                    {t[0] for t in v["tr"]} != set(orden):
+                return None
+            v["tr"].sort(key=lambda t: orden.index(t[0]))
+        elif tipo == "cord":
+            pista = next((t for t in v["tr"] if t[0] == entrada[1]), None)
+            orden = entrada[2]
+            if pista is None or len(pista[2]) != len(orden) or \
+                    {c[0] for c in pista[2]} != set(orden):
+                return None
+            pista[2].sort(key=lambda c: orden.index(c[0]))
+        elif tipo == "pmord":
+            orden = entrada[1]
+            if "pm" not in v:
+                if orden:
+                    return None
+            elif len(v["pm"]) != len(orden) or \
+                    {kv[0] for kv in v["pm"]} != set(orden):
+                return None
+            else:
+                v["pm"].sort(key=lambda kv: orden.index(kv[0]))
+        else:
+            return None
+    # Orden canonico de pm por clave salvo pmord explicito, y
+    # meta derivada de pm[intent|proyecto|meta] salvo explicita
+    # (espejo del puente: no viajan duplicadas en el delta).
+    if "pm" in v and not any(e[0] == "pmord"
+                             for e in delta.get("ch", [])):
+        v["pm"].sort(key=lambda kv: kv[0])
+    if not meta_explicita:
+        v["meta"] = next((kv[1] for kv in v.get("pm", [])
+                          if kv[0] == "intent|proyecto|meta"), None)
+    for campo in ("r", "h", "u", "rd", "abn"):
+        if campo in delta:
+            v[campo] = delta[campo]
+    v["sh"] = hash_estado(v)
+    return v
+
+
 # ------------------------------------------------------------ puente
 
 class Puente:
+    """Cliente agente del puente: estado por delta ?since=rev
+    verificado con sh, y evidencias por sha256 (have/ev_sha).
+
+    Sondear la revision ya no cuesta el estado completo: la
+    primera vez snapshot compacto, despues delta (vacio si nada
+    cambio) aplicado y verificado localmente."""
+
     def __init__(self, base: str):
         self.base = base
         self.llamadas = 0
+        self.estado: dict | None = None   # snapshot compacto local
+        self.abn = 0                      # ultimo seq abstencion
+        self.ev_por_clave: dict[str, str] = {}  # clave -> sha evidencia
+        self.sync = {"snapshots": 0, "deltas": 0, "deltas_vacios": 0,
+                     "sh_ok": 0, "sh_fallo": 0, "ev_omitidas": 0,
+                     "ev_bytes_omitidos": 0}
+        self.ultimo_req_b = 0
+        self.ultimo_resp_b = 0
+
+    def heredar(self, otro: "Puente"):
+        """Memoria del agente entre sesiones: estado compacto y
+        shas de evidencia ya en su contexto (have). El puente
+        nuevo valida todo: delta contra historial persistido y
+        have contra su cache sha256 persistente."""
+        self.estado = copy.deepcopy(otro.estado)
+        self.abn = otro.abn
+        self.ev_por_clave = dict(otro.ev_por_clave)
+        return self
 
     def _req(self, metodo: str, ruta: str, cuerpo=None, timeout=60):
         self.llamadas += 1
@@ -131,13 +272,23 @@ class Puente:
         if cuerpo is not None:
             datos = json.dumps(cuerpo).encode()
             cab["Content-Type"] = "application/json"
+        self.ultimo_req_b = len(datos or b"")
         req = urllib.request.Request(self.base + ruta, data=datos,
                                      headers=cab, method=metodo)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                return r.status, r.read()
+                raw = r.read()
         except urllib.error.HTTPError as e:
-            return e.code, e.read()
+            raw = e.read()
+            self.ultimo_resp_b = len(raw)
+            return e.code, raw
+        self.ultimo_resp_b = len(raw)
+        return r.status, raw
+
+    def tk_ultima(self) -> int:
+        """Tokens de la ultima llamada con la formula declarada
+        del ledger: ceil((req_b+resp_b)/4) para texto."""
+        return -(-(self.ultimo_req_b + self.ultimo_resp_b) // 4)
 
     def get(self, ruta: str):
         code, raw = self._req("GET", ruta)
@@ -147,16 +298,102 @@ class Puente:
         code, raw = self._req("POST", ruta, cuerpo, timeout)
         return code, json.loads(raw)
 
-    def rev(self) -> int:
+    def _snapshot(self) -> int:
         code, st = self.get("/api/ai/state")
         exigir(code == 200 and st.get("ok") == 1, f"state: {code} {st}")
+        self.estado = estado_nucleo(st)
+        self.abn = int(st.get("abn", 0))
+        self.sync["snapshots"] += 1
+        if hash_estado(self.estado) == st.get("sh"):
+            self.sync["sh_ok"] += 1
+        else:
+            self.sync["sh_fallo"] += 1
         return int(st["r"])
 
+    def rev(self) -> int:
+        """Revision actual sincronizando por delta ?since=rev."""
+        if self.estado is None:
+            return self._snapshot()
+        desde = int(self.estado["r"])
+        code, d = self.get(f"/api/ai/state?since={desde}&ab={self.abn}")
+        if code == 200 and d.get("delta") == 1:
+            reconstruido = aplicar_delta(self.estado, d)
+            if reconstruido is not None and \
+                    reconstruido["sh"] == d.get("sh"):
+                self.estado = reconstruido
+                self.abn = int(d.get("abn", self.abn))
+                self.sync["deltas"] += 1
+                self.sync["sh_ok"] += 1
+                if not d.get("ch"):
+                    self.sync["deltas_vacios"] += 1
+                return int(d["r"])
+            # Reconstruccion no verificada: snapshot, contado.
+            self.sync["sh_fallo"] += 1
+            return self._snapshot()
+        if d.get("snap") == 1:
+            # Delta no retenido / since futura: el puente declara
+            # snapshot compacto en vez de fingir delta.
+            self.estado = estado_nucleo(d)
+            self.abn = int(d.get("abn", self.abn))
+            self.sync["snapshots"] += 1
+            if hash_estado(self.estado) == d.get("sh"):
+                self.sync["sh_ok"] += 1
+            else:
+                self.sync["sh_fallo"] += 1
+            return int(d["r"])
+        exigir(False, f"state?since={desde}: {code} {d}")
+        return desde  # inalcanzable
+
+    @staticmethod
+    def _clave_ev(c: str, a: dict) -> str:
+        limpio = {k: v for k, v in a.items()
+                  if k not in ("have", "ev_sha")}
+        return c + " " + json.dumps(limpio, sort_keys=True)
+
+    def _observar_ev(self, clave: str, resp) -> None:
+        if isinstance(resp, dict) and isinstance(resp.get("ev"), list) \
+                and len(resp["ev"]) == 4:
+            sha, nbytes, cache, _r_ev = resp["ev"]
+            self.ev_por_clave[clave] = sha
+            if resp.get("omitido") == 1:
+                self.sync["ev_omitidas"] += 1
+                self.sync["ev_bytes_omitidos"] += int(nbytes)
+
     def ecap(self, c: str, a: dict, base_rev=None):
+        a = dict(a)
+        clave = self._clave_ev(c, a)
+        # Evidencia ya en contexto: have=sha16 y el puente omite
+        # el payload si la evidencia vigente es la misma (sha).
+        if c in ("ref.get", "perception.get") and "have" not in a \
+                and "ev_sha" not in a and clave in self.ev_por_clave:
+            a["have"] = [self.ev_por_clave[clave][:16]]
         cuerpo = {"c": c, "a": a}
         if base_rev is not None:
             cuerpo["base_rev"] = base_rev
-        return self.post("/api/ai/ecap", cuerpo)
+        code, resp = self.post("/api/ai/ecap", cuerpo)
+        self._observar_ev(clave, resp)
+        return code, resp
+
+    def percepcion(self, lv: int, tgt: str | None = None):
+        """GET /api/ai/perception con have de evidencia conocida."""
+        a = {"lv": lv}
+        if tgt:
+            a["tgt"] = tgt
+        clave = self._clave_ev("perception.get", a)
+        ruta = f"/api/ai/perception?lv={lv}"
+        if tgt:
+            ruta += f"&tgt={tgt}"
+        if clave in self.ev_por_clave:
+            ruta += f"&have={self.ev_por_clave[clave][:16]}"
+        code, resp = self.get(ruta)
+        self._observar_ev(clave, resp)
+        return code, resp
+
+    def resumen_sync(self) -> dict:
+        return {**self.sync,
+                "rev_local": None if self.estado is None
+                else int(self.estado["r"]),
+                "evidencias_conocidas": len(self.ev_por_clave)}
 
     def ecap_mut(self, c: str, a: dict):
         """Mutación ECAP sobre la revisión actual; exige aplicada."""
@@ -333,7 +570,7 @@ def correr_ciclo(puente: Puente, workdir: Path, q_min: float,
                     {"meta": "pieza sintetica 3s calida, corte en beat, "
                              "titulo sobrio, entrega master",
                      "audiencia": "revision interna", "prot": [protegida]})
-    code, perc0 = puente.get("/api/ai/perception?lv=2")
+    code, perc0 = puente.percepcion(2)
     exigir(code == 200, f"perception lv2: {code} {perc0}")
     fase("interpretar", {"protegida": protegida,
                          "percepcion_lv2_abs": perc0.get("abs", [])})
@@ -382,7 +619,7 @@ def correr_ciclo(puente: Puente, workdir: Path, q_min: float,
                        "used": aplicado.get("used")})
 
     # -- observar: percepción lv3 + frame PNG real del visor
-    code, perc = puente.get("/api/ai/perception?lv=3")
+    code, perc = puente.percepcion(3)
     exigir(code == 200, f"perception lv3: {code} {perc}")
     code, png = puente._req("GET", "/api/viewer?frame=50&w=320&h=180")
     exigir(code == 200 and png[:8] == b"\x89PNG\r\n\x1a\n",
@@ -488,6 +725,7 @@ def correr_ciclo(puente: Puente, workdir: Path, q_min: float,
                                   "calls")}})
     ev["ok"] = True
     ev["rev_final"] = puente.rev()
+    ev["sync"] = puente.resumen_sync()
     ev["llamadas_http"] = puente.llamadas
     return ev
 

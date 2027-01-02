@@ -35,6 +35,7 @@ fn range(a: i64, b: i64, rate: Rate) -> Result<TimeRange> {
 fn track(id: &str, role: Role) -> Track {
     Track {
         id: id.into(),
+        name: None,
         role,
         items: vec![],
     }

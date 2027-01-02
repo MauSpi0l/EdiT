@@ -13,7 +13,8 @@ use douno_core::{
     TrackKind,
 };
 use douno_export::{
-    aplicar_preview_rgb8, consumir_params, entregar_desde_params, render_con_params,
+    aplicar_preview_rgb8, consumir_params, entregar_cola_desde_params, entregar_desde_params,
+    render_con_params,
 };
 use douno_media_io::native::{self, Pcm, Y4m};
 
@@ -1028,7 +1029,7 @@ fn no_resoluble_abstiene_nombrado_sin_fingir() {
     assert!(consumo.opciones.fx_clip.is_empty());
     assert!(consumo.opciones.capas_motion.is_empty());
     let abstenciones = consumo.recibo.abstenciones.join("\n");
-    for esperado in ["mesh sin geometría", "desconocido: inventado", "precomp sin contenido", "datamosh exige"] {
+    for esperado in ["mesh sin geometría", "desconocido: inventado", "precomp sin referencia", "datamosh exige"] {
         assert!(abstenciones.contains(esperado), "falta {esperado}: {abstenciones}");
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -1056,5 +1057,311 @@ fn keyframes_transform_capa_mueven_pixeles() {
     assert_eq!(f0[36 * 128 + 108], 100, "der f0 intacto");
     assert!((i32::from(f59[36 * 128 + 108]) - 63).abs() <= 3, "der f59 {}", f59[36*128+108]);
     assert_eq!(f59[36 * 128 + 20], 100, "izq f59 intacto");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Fase 2 frente D: precomp Motion journalada (definición Scene
+/// JSON + instancia layer:precomp) pinta en preview y export, la
+/// referencia inexistente abstiene sin pintar la contenedora, y la
+/// curva Bézier journalada [valor,x1,y1,x2,y2] mueve distinto que
+/// el ease lineal en el mismo cuadro de preview.
+#[test]
+fn motion_precomp_y_curva_bezier_en_preview_y_export() {
+    let dir = tmpdir("precomp");
+    let escena = r#"{"layers":[{"id":"interna","start":0,"end":60,"shape":{"kind":"rounded_rect","radius":0},"paint":{"kind":"solid","rgb":[1,0,0]},"x":0,"y":0,"width":0.5,"height":0.5,"rotation":0,"opacity":1}]}"#;
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("motion|proyecto|precomp:titulo", txt(escena)),
+            ("motion|proyecto|layer:instancia:tipo", txt("precomp")),
+            ("motion|proyecto|layer:instancia:precomp", txt("titulo")),
+            ("motion|proyecto|layer:instancia:ancho", num(0.8)),
+            ("motion|proyecto|layer:instancia:alto", num(0.8)),
+        ]),
+    );
+    let consumo = consumir_params(&p);
+    assert!(consumo.recibo.abstenciones.is_empty(), "{:?}", consumo.recibo);
+    assert_eq!(consumo.opciones.precomposiciones.len(), 1);
+    assert_eq!(consumo.opciones.precomp_de.len(), 1);
+    // Preview RGB8 del perfil: centro rojo de la subescena.
+    let mut rgb = vec![100u8; 128 * 72 * 3];
+    aplicar_preview_rgb8(&p, &mut rgb, 0).unwrap();
+    let centro = (36 * 128 + 64) * 3;
+    assert!(rgb[centro] > 200 && rgb[centro + 1] < 60, "centro preview {:?}", &rgb[centro..centro + 3]);
+    assert_eq!(rgb[0], 100, "esquina intacta");
+    // Export Y4M: centro con luma de rojo, esquina gris base.
+    let out = dir.join("precomp.y4m");
+    render_con_params(&p, &out, false).unwrap();
+    let f = cuadro(&out, 0);
+    assert!((i32::from(f[36 * 128 + 64]) - 63).abs() <= 4, "centro export {}", f[36 * 128 + 64]);
+    assert_eq!(f[0], 100);
+    // Referencia inexistente: abstiene nombrada y no pinta sólido.
+    let p_mala = proyecto(
+        &dir,
+        params(&[
+            ("motion|proyecto|layer:instancia:tipo", txt("precomp")),
+            ("motion|proyecto|layer:instancia:precomp", txt("fantasma")),
+        ]),
+    );
+    let consumo = consumir_params(&p_mala);
+    assert!(consumo.opciones.precomp_de.is_empty());
+    assert!(
+        consumo.recibo.abstenciones.join("\n").contains("fantasma"),
+        "{:?}", consumo.recibo
+    );
+    let mut rgb = vec![100u8; 128 * 72 * 3];
+    aplicar_preview_rgb8(&p_mala, &mut rgb, 0).unwrap();
+    assert_eq!(&rgb[centro..centro + 3], &[100, 100, 100], "contenedora sin pintar");
+    // Curva Bézier vs lineal: misma placa, cuadro 30.
+    let placa = |kf0: ParamValue| {
+        proyecto(
+            &dir,
+            params(&[
+                ("motion|proyecto|layer:placa:tipo", txt("solido")),
+                ("motion|proyecto|layer:placa:color", ParamValue::Nums { v: vec![1.0, 0.0, 0.0] }),
+                ("motion|proyecto|layer:placa:ancho", num(0.3)),
+                ("motion|proyecto|layer:placa:alto", num(0.3)),
+                ("motion|proyecto|layer:placa:kf:x@0", kf0),
+                ("motion|proyecto|layer:placa:kf:x@59", num(0.6)),
+            ]),
+        )
+    };
+    let centro_en = |p: &Project| {
+        let mut rgb = vec![100u8; 128 * 72 * 3];
+        aplicar_preview_rgb8(p, &mut rgb, 30).unwrap();
+        rgb[centro]
+    };
+    let lineal = centro_en(&placa(num(-0.6)));
+    let bezier = centro_en(&placa(ParamValue::Nums {
+        v: vec![-0.6, 0.9, 0.0, 1.0, 0.0],
+    }));
+    assert!(lineal > 200, "lineal llega al centro en 30: {lineal}");
+    assert_eq!(bezier, 100, "Bézier ease-in aún no llega al centro en 30");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Grafo VFX nodal journalado: ganancia sobre la entrada imagen
+/// cambia preview y export; una entrada de profundidad sin insumo
+/// real abstiene nombrada y no se inventa.
+#[test]
+fn vfx_grafo_journalado_preview_export_y_abstencion() {
+    let dir = tmpdir("grafo");
+    let grafo = r#"{"nodos":[{"id":"in","operacion":{"op":"entrada","nombre":"imagen","tipo":"imagen"},"entradas":[]},{"id":"g","operacion":{"op":"ganancia","ganancia":0.25,"desplazamiento":0.0},"entradas":["in"]}],"salida":"g"}"#;
+    let p = proyecto(&dir, params(&[("vfx|proyecto|grafo", txt(grafo))]));
+    let consumo = consumir_params(&p);
+    assert!(consumo.recibo.abstenciones.is_empty(), "{:?}", consumo.recibo);
+    assert!(consumo.opciones.grafo_vfx.is_some());
+    let mut rgb = vec![200u8; 128 * 72 * 3];
+    let recibo = aplicar_preview_rgb8(&p, &mut rgb, 0).unwrap();
+    assert!(recibo.abstenciones.is_empty(), "{recibo:?}");
+    assert!(rgb[0] < 130, "ganancia 0.25 en lineal oscurece preview: {}", rgb[0]);
+    let out = dir.join("grafo.y4m");
+    let (informe, _) = render_con_params(&p, &out, false).unwrap();
+    assert_eq!(informe.nodos_vfx, 2);
+    let f = cuadro(&out, 0);
+    assert!(f[0] < 70, "export oscurecido por el grafo: {}", f[0]);
+    // Entrada profundidad: sin insumo real, abstención nombrada.
+    let grafo_z = r#"{"nodos":[{"id":"in","operacion":{"op":"entrada","nombre":"imagen","tipo":"imagen"},"entradas":[]},{"id":"z","operacion":{"op":"entrada","nombre":"profundidad","tipo":"profundidad"},"entradas":[]},{"id":"d","operacion":{"op":"desenfoque_profundidad","foco":0.5,"rango":0.5,"radio":2},"entradas":["in","z"]}],"salida":"d"}"#;
+    let p_z = proyecto(&dir, params(&[("vfx|proyecto|grafo", txt(grafo_z))]));
+    let consumo = consumir_params(&p_z);
+    assert!(consumo.opciones.grafo_vfx.is_none());
+    assert!(
+        consumo.recibo.abstenciones.join("\n").contains("sin insumo real"),
+        "{:?}", consumo.recibo
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 3D journalado: selección de vértice + bisel (con vértices
+/// vacíos = selección) convierte el cubo en malla real con más
+/// triángulos; selección fuera de rango y modificador inválido
+/// abstienen nombrados.
+#[test]
+fn objeto3d_seleccion_bisel_modificadores() {
+    let dir = tmpdir("obj3d");
+    let obj = r#"{"primitiva":"cubo","pos":[0,0,0],"escala":1.2,"seleccion":{"vertices":[0]},"modificadores":[{"tipo":"bisel","vertices":[],"fraccion":0.25}]}"#;
+    let p = proyecto(&dir, params(&[("3d|proyecto|obj:caja", txt(obj))]));
+    let consumo = consumir_params(&p);
+    assert!(consumo.recibo.abstenciones.is_empty(), "{:?}", consumo.recibo);
+    assert_eq!(consumo.opciones.escenas3d.len(), 1);
+    let objeto = &consumo.opciones.escenas3d[0].objetos[0];
+    let geometria = objeto.geometria.as_ref().unwrap();
+    assert!(
+        format!("{geometria:?}").starts_with("Malla"),
+        "objeto resultante es malla: {geometria:?}"
+    );
+    assert!(geometria.triangulos() > 12, "bisel añade triángulos: {}", geometria.triangulos());
+    let aplicados = consumo.recibo.aplicados.join("\n");
+    assert!(aplicados.contains("selección 1 vértice"), "{aplicados}");
+    assert!(aplicados.contains("modificadores [bisel]"), "{aplicados}");
+    // Selección fuera de rango: abstención nombrada, sin escena.
+    let obj_malo = r#"{"primitiva":"cubo","seleccion":{"vertices":[9999]},"modificadores":[{"tipo":"bisel","vertices":[],"fraccion":0.25}]}"#;
+    let p_malo = proyecto(&dir, params(&[("3d|proyecto|obj:caja", txt(obj_malo))]));
+    let consumo = consumir_params(&p_malo);
+    assert!(consumo.opciones.escenas3d.is_empty());
+    assert!(
+        consumo.recibo.abstenciones.join("\n").contains("fuera de rango"),
+        "{:?}", consumo.recibo
+    );
+    // Modificador inválido (fracción fuera de (0,0.5)): nombra posición/tipo.
+    let obj_inv = r#"{"primitiva":"cubo","modificadores":[{"tipo":"bisel","vertices":[0],"fraccion":0.9}]}"#;
+    let p_inv = proyecto(&dir, params(&[("3d|proyecto|obj:caja", txt(obj_inv))]));
+    let consumo = consumir_params(&p_inv);
+    assert!(consumo.opciones.escenas3d.is_empty());
+    assert!(
+        consumo.recibo.abstenciones.join("\n").contains("modificador 0 (bisel)"),
+        "{:?}", consumo.recibo
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Entrega 5.1 journalada: máster con WAV de 6 canales en orden
+/// L R C LFE Ls Rs con la ley de upmix declarada; el preset
+/// comprimido abstiene nombrado sin crear archivo ni bajar a
+/// estéreo en silencio.
+#[test]
+fn entrega_51_master_y_abstencion_comprimido() {
+    let dir = tmpdir("51");
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("export|proyecto|preset", txt("master_y4m_wav")),
+            ("export|proyecto|canales", txt("5.1")),
+            // Objetivo alcanzable con ganancia lineal (defecto -14
+            // abstiene nombrado con esta mezcla constante).
+            ("audio|proyecto|lufs", num(-30.0)),
+        ]),
+    );
+    let out = dir.join("master.y4m");
+    let (informe, recibo, recibo_path) =
+        entregar_desde_params(&p, &out, Some(true), None, 3).unwrap();
+    assert!(recibo.abstenciones.is_empty(), "{recibo:?}");
+    assert_eq!(informe.qc.canales_audio, 6);
+    assert_eq!(informe.informe.canales_audio, 6);
+    assert!(informe.qc.detalle.contains("5.1 L R C LFE Ls Rs"), "{}", informe.qc.detalle);
+    assert!(recibo_path.exists());
+    let wav = informe
+        .archivos
+        .iter()
+        .map(|a| a.path.clone())
+        .find(|p| p.extension().is_some_and(|e| e == "wav"))
+        .expect("WAV sidecar en archivos QC");
+    // Lector que conserva canales (read_wav baja a mono/estéreo).
+    let pcm = native::read_wav48_canales(&wav).unwrap();
+    assert_eq!(pcm.channels, 6);
+    assert_eq!(pcm.data.len(), 96_000 * 6);
+    // Ley de upmix: L=R (mezcla constante), C=mono*0.7071,
+    // LFE=mono*0.5, Ls=Rs=L*0.5.
+    let rms = |canal: usize| {
+        let valores: Vec<f64> = pcm.data.iter().skip(canal).step_by(6)
+            .map(|v| f64::from(*v)).collect();
+        (valores.iter().map(|v| v * v).sum::<f64>() / valores.len() as f64).sqrt()
+    };
+    let l = rms(0);
+    assert!(l > 0.0);
+    assert!((rms(1) / l - 1.0).abs() < 0.02, "R=L");
+    assert!((rms(2) / l - 0.7071).abs() < 0.02, "C=-3dB");
+    assert!((rms(3) / l - 0.5).abs() < 0.02, "LFE=0.5");
+    assert!((rms(4) / l - 0.5).abs() < 0.02, "Ls=-6dB");
+    assert!((rms(5) / l - 0.5).abs() < 0.02, "Rs=-6dB");
+    // Comprimido con 5.1: abstención antes de crear.
+    let p_mp4 = proyecto(
+        &dir,
+        params(&[
+            ("export|proyecto|preset", txt("mp4_distribucion")),
+            ("export|proyecto|canales", txt("5.1")),
+        ]),
+    );
+    let out_mp4 = dir.join("no.mp4");
+    let err = entregar_desde_params(&p_mp4, &out_mp4, Some(true), None, 3).unwrap_err();
+    assert!(err.to_string().contains("5.1"), "{err}");
+    assert!(!out_mp4.exists(), "sin archivo tras abstención 5.1");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Entrega VFR journalada en MP4/MOV/MKV de distribución: PTS
+/// irregulares muxados y reparseados, QC de señal sobre el
+/// comprimido re-decodificado presente con los 60 cuadros.
+#[test]
+fn entrega_vfr_y_qc_redecodificado() {
+    let dir = tmpdir("vfr");
+    let pts: Vec<u64> = (0..60u64).map(|i| i * 1600 + (i % 3) * 200).collect();
+    for (preset, nombre) in [
+        ("mp4_distribucion", "vfr.mp4"),
+        ("mov_distribucion", "vfr.mov"),
+        ("mkv_distribucion", "vfr.mkv"),
+    ] {
+        let p = proyecto(
+            &dir,
+            params(&[
+                ("export|proyecto|preset", txt(preset)),
+                ("audio|proyecto|lufs", num(-30.0)),
+                (
+                    "export|proyecto|vfr",
+                    ParamValue::Nums { v: pts.iter().map(|x| *x as f64).collect() },
+                ),
+            ]),
+        );
+        let out = dir.join(nombre);
+        let (informe, recibo, _) =
+            entregar_desde_params(&p, &out, Some(true), None, 5).unwrap();
+        assert!(recibo.abstenciones.is_empty(), "{preset}: {recibo:?}");
+        assert_eq!(informe.qc.pts_vfr.as_deref(), Some(pts.as_slice()), "{preset}");
+        let redec = informe
+            .qc
+            .senal_redecodificada
+            .as_ref()
+            .unwrap_or_else(|| panic!("{preset}: QC re-decodificado ausente: {}", informe.qc.detalle));
+        assert_eq!(redec.cuadros, 60, "{preset} cuadros re-decodificados");
+        assert!(out.exists() && std::fs::metadata(&out).unwrap().len() > 0);
+    }
+    // VFR en máster: abstención nombrada sin archivo.
+    let p_master = proyecto(
+        &dir,
+        params(&[
+            ("export|proyecto|preset", txt("master_y4m_wav")),
+            (
+                "export|proyecto|vfr",
+                ParamValue::Nums { v: pts.iter().map(|x| *x as f64).collect() },
+            ),
+        ]),
+    );
+    let out = dir.join("no-vfr.y4m");
+    let err = entregar_desde_params(&p_master, &out, Some(true), None, 5).unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("vfr"), "{err}");
+    assert!(!out.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Cola de entrega journalada con caller de superficie: dos
+/// trabajos reales con recibo/manifiesto y recuperación por
+/// sha256 en la segunda ejecución sin sobrescribir.
+#[test]
+fn cola_journalada_entrega_y_recupera() {
+    let dir = tmpdir("cola");
+    let cola = r#"[{"out":"uno.y4m","preset":"master_y4m_wav","draft":true},{"out":"dos.y4m","preset":"master_y4m_wav","draft":true}]"#;
+    let p = proyecto(
+        &dir,
+        params(&[
+            ("export|proyecto|cola", txt(cola)),
+            ("audio|proyecto|lufs", num(-30.0)),
+        ]),
+    );
+    let consumo = consumir_params(&p);
+    assert_eq!(consumo.cola.len(), 2, "{:?}", consumo.recibo);
+    let entregas = dir.join("entregas");
+    let (informe, recibo) = entregar_cola_desde_params(&p, &entregas, 7, None).unwrap();
+    assert!(recibo.abstenciones.is_empty(), "{recibo:?}");
+    assert_eq!(informe.hechos(), 2, "{:?}", informe.trabajos);
+    assert_eq!(informe.recuperados, 0);
+    assert!(informe.manifiesto.exists());
+    for nombre in ["uno.y4m", "dos.y4m"] {
+        assert!(entregas.join(nombre).exists(), "{nombre}");
+        assert!(entregas.join(format!("{nombre}.recibo.json")).exists(), "recibo {nombre}");
+    }
+    // Segunda ejecución: recupera por sha256, no sobrescribe.
+    let (informe2, _) = entregar_cola_desde_params(&p, &entregas, 7, None).unwrap();
+    assert_eq!(informe2.hechos(), 2);
+    assert_eq!(informe2.recuperados, 2, "{:?}", informe2.trabajos);
     std::fs::remove_dir_all(dir).unwrap();
 }

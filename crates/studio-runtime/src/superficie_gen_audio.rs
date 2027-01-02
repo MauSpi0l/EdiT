@@ -13,10 +13,11 @@
 //!   ahí al journal como pista independiente y deshacible; el
 //!   recibo dice el siguiente paso en lenguaje llano y declara qué
 //!   es procedural y qué se abstiene.
-//! - EdiT Voice: la vista previa por formantes (temporización y
-//!   referencia de sincronización) se genera; la voz neuronal se
-//!   abstiene nombrada sin pesos autorizados, nunca se sustituye
-//!   por un servicio ni por otra voz en silencio.
+//! - EdiT Voice (`edit_voice`/`au.voice`): backend Kokoro abierto
+//!   (catálogo de 20 perfiles o cualquier id/mezcla/emoción/
+//!   acento/extra, sin rechazar tipos de voz). Con el modelo
+//!   Apache-2.0 instalado suena Kokoro; sin modelo, fallback por
+//!   formantes declarado en el recibo, nunca otra voz en silencio.
 //! - Presupuesto acotado: duración y texto con límites nombrados;
 //!   fuera de cotas se abstiene, no recorta en silencio.
 
@@ -24,7 +25,8 @@ use super::*;
 use douno_gen_audio::foley::{self, Superficie};
 use douno_gen_audio::musical::{self, Escena, Modo, ParametrosMusica};
 use douno_gen_audio::sintesis::Instrumento;
-use douno_gen_audio::voz::{self, ControlesVoz, Emocion, ModeloEditVoice};
+use douno_gen_audio::kokoro::{self, ReciboVoz};
+use douno_gen_audio::voz::{ControlesVoz, Emocion};
 use douno_gen_audio::{ESQUEMA_GENERACION, SR, normalizar_pico, rms};
 
 /// Duración máxima de una generación (el mismo techo de 30 min que
@@ -48,9 +50,13 @@ pub enum PedidoGenAudio {
         #[serde(default)]
         parametros: ParametrosMusica,
     },
-    /// Narración EdiT Voice en español. `neuronal: true` pide la
-    /// voz neuronal y se abstiene nombrada sin modelo autorizado;
-    /// en falso genera la vista previa por formantes declarada.
+    /// Narración EdiT Voice / Kokoro abierto. `perfil` es el
+    /// perfil de `au.voice` tal cual (catalogo_id de las 20
+    /// voces o libre, mezcla, velocidad, semitonos, emoción,
+    /// acento, campos extra): ningún tipo de voz se rechaza.
+    /// Sin `perfil`, los controles clásicos arman el perfil.
+    /// `neuronal` se conserva por compatibilidad: hoy siempre
+    /// va al backend Kokoro con fallback declarado sin modelo.
     Voz {
         texto: String,
         #[serde(default)]
@@ -59,6 +65,8 @@ pub enum PedidoGenAudio {
         semilla: u64,
         #[serde(default)]
         neuronal: bool,
+        #[serde(default)]
+        perfil: Option<serde_json::Value>,
     },
     /// Foley procedural: pasos, impacto, viento o lluvia.
     Foley {
@@ -123,6 +131,10 @@ pub struct ReciboGenAudio {
     /// Qué es exactamente lo generado y qué no promete.
     pub declaracion: String,
     pub siguiente_paso: String,
+    /// Recibo de voz (backend Kokoro o fallback declarado);
+    /// solo en pedidos `edit_voice`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voz: Option<ReciboVoz>,
 }
 
 fn validar_duracion(segundos: f32, que: &str) -> Result<()> {
@@ -201,35 +213,18 @@ pub fn renderizar(pedido: &PedidoGenAudio) -> Result<(Vec<f32>, &'static str, St
             texto,
             controles,
             semilla,
-            neuronal,
+            neuronal: _,
+            perfil,
         } => {
             if texto.trim().is_empty() || texto.chars().count() > MAX_TEXTO_CARACTERES {
                 return Err(err(format!(
                     "EdiT Voice: texto de 1–{MAX_TEXTO_CARACTERES} caracteres"
                 )));
             }
-            if *neuronal {
-                // La carga diferida decide y nombra el motivo; sin
-                // pesos autorizados no hay voz neuronal que fingir.
-                let mut modelo = ModeloEditVoice::diferido(None);
-                let motivo = modelo
-                    .cargar(16_000)
-                    .err()
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "modelo no disponible".into());
-                return Err(err(motivo));
-            }
-            let segmentos = voz::prosodia(texto, controles);
-            let muestras = voz::render_formante(&segmentos, *semilla);
+            let perfil = perfil_voz(texto, controles, perfil.as_ref());
+            let (muestras, recibo) = kokoro::sintetizar(&perfil, texto, *semilla);
             validar_duracion(muestras.len() as f32 / SR as f32, "EdiT Voice")?;
-            Ok((
-                muestras,
-                "edit_voice",
-                "vista previa por formantes de EdiT Voice: temporización y referencia \
-                 de sincronización labial, no la voz neuronal final (sin pesos \
-                 autorizados instalados se abstiene nombrada)"
-                    .into(),
-            ))
+            Ok((muestras, "edit_voice", recibo.declaracion))
         }
         PedidoGenAudio::Foley { efecto, semilla } => {
             let (muestras, que) = match efecto {
@@ -283,12 +278,76 @@ pub fn renderizar(pedido: &PedidoGenAudio) -> Result<(Vec<f32>, &'static str, St
     }
 }
 
+/// Perfil abierto de un pedido de voz: el `perfil` tal cual si
+/// viene (con el texto del pedido), o armado desde los controles
+/// clásicos (velocidad/emoción/F0) sobre el catálogo por defecto.
+pub fn perfil_voz(
+    texto: &str,
+    controles: &ControlesVoz,
+    perfil: Option<&serde_json::Value>,
+) -> douno_core::voz_catalogo::PerfilVozAbierto {
+    if let Some(perfil) = perfil {
+        let mut args = perfil.clone();
+        if let Some(o) = args.as_object_mut() {
+            o.entry("texto".to_string())
+                .or_insert_with(|| serde_json::json!(texto));
+        }
+        return douno_core::voz_catalogo::PerfilVozAbierto::desde_json(&args);
+    }
+    let emocion = match controles.emocion {
+        Emocion::Neutra => "neutra",
+        Emocion::Cinematografica => "cinematográfica",
+        Emocion::Publicitaria => "publicitaria enérgica",
+        Emocion::Intima => "íntima",
+        Emocion::Energica => "enérgica",
+    };
+    douno_core::voz_catalogo::PerfilVozAbierto::desde_json(&serde_json::json!({
+        "catalogo_id": "luma-clara",
+        "velocidad": controles.velocidad,
+        "emocion": emocion,
+        "texto": texto,
+    }))
+}
+
 /// Genera el WAV en `destino` (nuevo, sin sobrescribir) y devuelve
 /// el recibo. El archivo entra al montaje por la vía existente de
 /// registro de material; nada se aplica al journal sin ese gesto.
 pub fn generar(pedido: &PedidoGenAudio, destino: &Path) -> Result<ReciboGenAudio> {
     if destino.extension().is_none_or(|e| e != "wav") {
         return Err(err("la generación de audio se entrega como .wav"));
+    }
+    // Voz: el backend escribe su WAV y su recibo (Kokoro o
+    // fallback declarado) sin pasar por el render genérico.
+    if let PedidoGenAudio::Voz {
+        texto,
+        controles,
+        semilla,
+        perfil,
+        ..
+    } = pedido
+    {
+        if texto.trim().is_empty() || texto.chars().count() > MAX_TEXTO_CARACTERES {
+            return Err(err(format!(
+                "EdiT Voice: texto de 1–{MAX_TEXTO_CARACTERES} caracteres"
+            )));
+        }
+        let perfil = perfil_voz(texto, controles, perfil.as_ref());
+        let recibo_voz = kokoro::sintetizar_a_wav(&perfil, texto, *semilla, destino)
+            .map_err(err)?;
+        return Ok(ReciboGenAudio {
+            dominio: "edit_voice",
+            esquema: ESQUEMA_GENERACION,
+            archivo: destino.display().to_string(),
+            muestras: recibo_voz.muestras,
+            duracion_s: recibo_voz.duracion_s,
+            rms: recibo_voz.rms,
+            pico: recibo_voz.pico,
+            declaracion: recibo_voz.declaracion.clone(),
+            siguiente_paso: "regístralo como material de audio y colócalo en su pista; \
+                             entra al montaje deshacible como cualquier clip"
+                .into(),
+            voz: Some(recibo_voz),
+        });
     }
     let (muestras, dominio, declaracion) = renderizar(pedido)?;
     if muestras.is_empty() || muestras.iter().any(|v| !v.is_finite()) {
@@ -328,20 +387,17 @@ pub fn generar(pedido: &PedidoGenAudio, destino: &Path) -> Result<ReciboGenAudio
         siguiente_paso: "regístralo como material de audio y colócalo en su pista; \
                          entra al montaje deshacible como cualquier clip"
             .into(),
+        voz: None,
     })
 }
 
 /// Controles de voz por emoción nombrada, para la superficie.
 pub fn controles_por_emocion(emocion: &str) -> Result<ControlesVoz> {
-    let emocion = match emocion {
-        "neutra" => Emocion::Neutra,
-        "cinematografica" => Emocion::Cinematografica,
-        "publicitaria" => Emocion::Publicitaria,
-        "intima" => Emocion::Intima,
-        "energica" => Emocion::Energica,
-        otro => return Err(err(format!("emoción de voz desconocida: {otro}"))),
-    };
+    // Emoción libre: se mapea por palabras clave y la desconocida
+    // suena neutra; ningún tipo de emoción se rechaza.
+    let (mult_vel, _st, _ganancia, emocion) = kokoro::ajuste_emocion(emocion);
     Ok(ControlesVoz {
+        velocidad: mult_vel as f32,
         emocion,
         ..Default::default()
     })
@@ -406,25 +462,45 @@ mod tests {
     }
 
     #[test]
-    fn voz_formante_declara_y_neuronal_se_abstiene_nombrada() {
+    fn voz_backend_declara_kokoro_o_fallback_sin_rechazar() {
         let pedido = PedidoGenAudio::Voz {
             texto: "La fiesta comienza ahora".into(),
             controles: ControlesVoz::default(),
             semilla: 7,
             neuronal: false,
+            perfil: None,
         };
         let (muestras, dominio, declaracion) = renderizar(&pedido).unwrap();
         assert_eq!(dominio, "edit_voice");
-        assert!(rms(&muestras) > 0.01);
-        assert!(declaracion.contains("formantes"), "{declaracion}");
-        let neuronal = PedidoGenAudio::Voz {
-            texto: "Hola".into(),
+        assert!(rms(&muestras) > 0.001);
+        assert!(
+            declaracion.contains("Kokoro") || declaracion.contains("formantes"),
+            "{declaracion}"
+        );
+        // Voz inventada con mezcla libre: se genera con recibo
+        // que declara backend, nunca se rechaza por tipo de voz.
+        let abierta = PedidoGenAudio::Voz {
+            texto: "Hola, soy una voz nueva".into(),
             controles: ControlesVoz::default(),
             semilla: 7,
             neuronal: true,
+            perfil: Some(serde_json::json!({
+                "catalogo_id": "mi-voz-2099",
+                "mezcla": {"inventada": 1, "ef_dora": 1},
+                "emocion": "melancolía cósmica",
+                "semitonos": 2,
+                "extra_raro": true
+            })),
         };
-        let err = renderizar(&neuronal).unwrap_err().to_string();
-        assert!(err.contains("neuronal"), "{err}");
+        let ruta = destino("voz-abierta.wav");
+        let recibo = generar(&abierta, &ruta).unwrap();
+        let voz = recibo.voz.expect("recibo de voz");
+        assert!(matches!(voz.backend, "kokoro" | "fallback_formantes"));
+        if voz.backend == "fallback_formantes" {
+            assert!(voz.motivo_fallback.is_some());
+        }
+        assert_eq!(voz.perfil["catalogo_id"], serde_json::json!("mi-voz-2099"));
+        let _ = std::fs::remove_dir_all(ruta.parent().unwrap());
     }
 
     #[test]

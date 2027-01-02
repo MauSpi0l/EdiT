@@ -19,6 +19,7 @@ douno-motion-graphics = { path = "../motion-graphics" }
 douno-linear-render = { path = "../linear-render" }
 douno-audio-analysis.workspace = true
 douno-estabilidad = { path = "../estabilidad" }
+douno-nucleos.workspace = true
 
 [dev-dependencies]
 douno-color = { path = "../color" }

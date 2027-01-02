@@ -49,6 +49,7 @@ pub const ECAP_MUT: &[&str] = &[
     "plan.set",
     "mem.set",
     "budget.set",
+    "au.voice",
     "rev.delta",
     "eval.q",
 ];
@@ -516,6 +517,22 @@ pub fn mutation_cmds(c: &str, a: &Value, sim: &Params) -> Result<Vec<Command>, (
                 err("eval.q sin store es lectura: POST /api/ai/ecap o project_ecap".into())
             }
         }
+        "au.voice" => {
+            // Voz abierta: cualquier catalogo_id/mezcla/emoción/
+            // acento/extra se journala; nada se rechaza por tipo
+            // de voz. La síntesis (texto/out) la ejecuta la
+            // superficie tras el journal con recibo; aquí solo
+            // params voz|tgt|* en 1 revisión con undo exacto.
+            let perfil = crate::voz_catalogo::PerfilVozAbierto::desde_json(a);
+            let mut cmds = Vec::new();
+            for (nombre, valor) in perfil.params_journal() {
+                cmds.push(
+                    set_param_cmd("voz", &perfil.tgt, &nombre, &valor)
+                        .map_err(|e| (false, e))?,
+                );
+            }
+            Ok(cmds)
+        }
         "rev.delta" => {
             let prot = protegidos(sim);
             let allow_partial = arg_bool(a, &["allow_partial"]).unwrap_or(false);
@@ -759,5 +776,25 @@ mod tests {
                 .contains("incompleto")
         );
         assert!(eval_q(&json!({"I":1,"R":0,"N":0,"E":0,"T":0,"C":0,"w":{"wi":2}})).is_err());
+    }
+
+    #[test]
+    fn au_voice_abierta_journala_perfil_completo() {
+        let mut p = Params::new();
+        aplicar(
+            &mut p,
+            "au.voice",
+            json!({"catalogo_id": "voz-inventada", "mezcla": {"x": 1, "ef_dora": 1},
+                   "velocidad": 99, "semitonos": 3, "emocion": "cósmica",
+                   "texto": "Hola", "extra_raro": [1, 2]}),
+        );
+        assert_eq!(texto_param(&p, "voz|proyecto|catalogo_id"), Some("voz-inventada"));
+        assert_eq!(p["voz|proyecto|velocidad"], ParamValue::Num { v: 2.0 });
+        assert_eq!(p["voz|proyecto|semitonos"], ParamValue::Num { v: 3.0 });
+        assert!(p.contains_key("voz|proyecto|mezcla:x"));
+        assert!(texto_param(&p, "voz|proyecto|perfil_json")
+            .unwrap()
+            .contains("extra_raro"));
+        assert!(ECAP_MUT.contains(&"au.voice"));
     }
 }

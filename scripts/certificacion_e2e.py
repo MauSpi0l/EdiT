@@ -25,6 +25,16 @@ nombrando la fase. Solo stdlib; reutiliza scripts/ciclo_autonomo.py.
 Uso:
   python3 scripts/certificacion_e2e.py [--workdir DIR] [--force]
       [--bridge-bin RUTA] [--skip-build] [--budget-tk 60000]
+      [--sin-reanudar]
+
+Fase 2 (delta + cache de evidencias): el cliente sondea la
+revision con delta ?since=rev verificado por sh en vez de estado
+completo, y las evidencias (ref.get/perception) viajan con
+ev=[sha,bytes,cache,r_ev] + have. Tras la corrida principal se
+reinicia el puente sobre el mismo proyecto (otra sesion) y un
+agente que hereda estado+shas reanuda: delta vacio + evidencias
+omitidas por have, medido aparte para no contaminar el total
+comparable de la corrida principal.
 """
 
 from __future__ import annotations
@@ -129,7 +139,7 @@ def correr(puente: ciclo.Puente, workdir: Path, budget_tk: int) -> dict:
                              "multiformato con QC",
                      "prot": [protegida]})
     puente.ecap_mut("budget.set", {"tk_max": budget_tk})
-    code, perc = puente.get("/api/ai/perception?lv=2")
+    code, perc = puente.percepcion(2)
     exigir(code == 200, f"perception lv2: {code} {perc}")
     fase("intencion", {"protegida": protegida, "tk_max": budget_tk,
                        "percepcion_abs": perc.get("abs", [])})
@@ -250,9 +260,81 @@ def correr(puente: ciclo.Puente, workdir: Path, budget_tk: int) -> dict:
     fase("registro", {"q": evq["q"], "exec_ops": len(registro),
                       "budget_claves": sorted(budget.keys())})
     ev["budget"] = budget
+    # Tokens medidos vs declarados, siempre separados: el total
+    # es lo medido por el ledger (formula declarada); el
+    # razonamiento del agente no se reporto en esta corrida y
+    # queda sin_reportar (total parcial), nunca inventado.
+    exigir(budget.get("medido_tk") == budget.get("total_tk"),
+           f"medido != total sin razonamiento reportado: {budget}")
+    exigir(budget.get("usage", {}).get("estado") == "sin_reportar",
+           f"razonamiento debia ser sin_reportar: {budget.get('usage')}")
+    ev["tokens"] = {
+        "medido_tk": budget["medido_tk"],
+        "razonamiento_declarado": "sin_reportar",
+        "total_tk": budget["total_tk"],
+        "total_parcial": budget.get("total_parcial"),
+        "fases": budget.get("fases"),
+        "compacto": budget.get("compacto"),
+        "ev_cache": budget.get("ev_cache"),
+    }
+    ev["sync"] = puente.resumen_sync()
     ev["llamadas_puente"] = puente.llamadas
     ev["duracion_s"] = round(time.monotonic() - t0, 2)
     return ev
+
+
+def reanudar(binario: Path, workdir: Path, anterior: ciclo.Puente) -> dict:
+    """Otra sesion: puente nuevo sobre el mismo proyecto; el
+    agente hereda estado compacto + shas de evidencia y reanuda
+    con delta ?since=rev + have (sin reenviar evidencias)."""
+    puerto = ciclo.puerto_libre()
+    proceso = ciclo.ProcesoPuente(binario, puerto, workdir / "proyecto",
+                                  workdir, workdir / "puente-reanudar.log")
+    puente = ciclo.Puente(f"http://127.0.0.1:{puerto}").heredar(anterior)
+    sonda: dict = {"llamadas": []}
+    try:
+        proceso.esperar(puente)
+
+        def medir(nombre, fn):
+            resultado = fn()
+            sonda["llamadas"].append({
+                "llamada": nombre, "req_b": puente.ultimo_req_b,
+                "resp_b": puente.ultimo_resp_b, "tk": puente.tk_ultima()})
+            return resultado
+
+        rev = medir("state?since=rev (delta)", puente.rev)
+        # La percepcion lv2 se midio en rev8 y el proyecto cambio
+        # despues: re-pedirla puede ser evidencia nueva (miss
+        # honesto, queda guardada); la segunda vez, con have del
+        # sha vigente, debe omitirse sin reenviar el payload.
+        code, perc = medir("perception lv2 have (puede ser nueva)",
+                           lambda: puente.percepcion(2))
+        exigir(code == 200 and perc.get("ev"),
+               f"percepcion reanudada sin ev: {code} {perc}")
+        sonda["percepcion_cache"] = perc["ev"][2]
+        code, perc = medir("perception lv2 have (omitida)",
+                           lambda: puente.percepcion(2))
+        exigir(code == 200 and perc.get("omitido") == 1,
+               f"percepcion reanudada no omitio por have: {code} {perc}")
+        code, firma = medir("ref.get have",
+                            lambda: puente.ecap("ref.get", {}))
+        exigir(code == 200 and firma.get("omitido") == 1,
+               f"ref.get reanudado no omitio por have: {code} {firma}")
+        code, budget = medir("budget.get",
+                             lambda: puente.get("/api/ai/budget"))
+        exigir(code == 200, f"budget reanudar: {code} {budget}")
+        sonda.update({
+            "rev": rev,
+            "sync": puente.resumen_sync(),
+            "ev_cache": budget.get("ev_cache"),
+            "tk_medido_cliente": sum(x["tk"] for x in sonda["llamadas"]),
+            "bytes_omitidos": puente.sync["ev_bytes_omitidos"],
+            "nota": "medido aparte: no entra en el total comparable "
+                    "de la corrida principal (budget ya capturado)",
+        })
+        return sonda
+    finally:
+        proceso.parar()
 
 
 def preparar_workdir(workdir: Path, force: bool) -> Path:
@@ -278,6 +360,8 @@ def main(argv=None) -> int:
     ap.add_argument("--bridge-bin")
     ap.add_argument("--skip-build", action="store_true")
     ap.add_argument("--budget-tk", type=int, default=60_000)
+    ap.add_argument("--sin-reanudar", action="store_true",
+                    help="omite la sonda de reanudacion entre sesiones")
     args = ap.parse_args(argv)
     try:
         workdir = preparar_workdir(Path(args.workdir), args.force)
@@ -302,6 +386,13 @@ def main(argv=None) -> int:
             evidencia = correr(puente, workdir, args.budget_tk)
         finally:
             proceso.parar()
+        if not args.sin_reanudar:
+            evidencia["reanudar_entre_sesiones"] = reanudar(
+                binario, workdir, puente)
+            r = evidencia["reanudar_entre_sesiones"]
+            print(f"[reanudar] rev={r['rev']} tk={r['tk_medido_cliente']} "
+                  f"bytes_omitidos={r['bytes_omitidos']} "
+                  f"sync={r['sync']}")
         ruta = workdir / "evidencia.json"
         ruta.write_text(json.dumps(evidencia, indent=1, ensure_ascii=False))
         print(f"[ok] certificación E2E completa; evidencia en {ruta}")

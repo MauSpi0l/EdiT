@@ -462,6 +462,13 @@ struct Puente {
     font_dir: Option<PathBuf>,
     /// Preview cacheado por geometría para servir frames reales.
     preview: Option<(douno_media_io::preview::Spec, douno_media_io::preview::Preview)>,
+    /// Caché de evidencias direccionada por contenido (sha256):
+    /// payloads de perception.get/ref.get en
+    /// `<sesion>/evidencias/<sha>.json` + índice persistido.
+    /// Entre sesiones: el agente declara `have:[sha16]` y el
+    /// payload que ya tiene no se reenvía; `ev_sha` lo recupera
+    /// verificado por hash. Ver IA-CONECTIVIDAD.md.
+    ev_cache: IndiceEvidencias,
     /// Error de persistencia del estado del puente, si lo hubo:
     /// se declara en health/state, nunca se traga en silencio.
     persistencia_error: Option<String>,
@@ -668,7 +675,7 @@ impl Puente {
                     "abstención declarada: remove_track destructivo exige confirm:true".into()));
             }
             Op::Export { out, preset, draft } => {
-                return match self.entregar(out, preset.as_deref(), *draft) {
+                return match self.entregar(out, preset.as_deref(), *draft, None) {
                     Ok(entrega) => {
                         let mut b = self.aplicado(&intent);
                         b["entrega"] = entrega;
@@ -1001,12 +1008,34 @@ impl Puente {
                     bytes: query_u64(raw_path, "media_bytes"),
                     frag_s: query_u64(raw_path, "frag_s"),
                 };
+                // Cache de evidencias tambien por HTTP: ?have=sha16,..
+                // omite el payload que el cliente ya tiene;
+                // ?ev_sha=sha lo recupera verificado entre sesiones.
+                let mut a_ev = json!({"lv": lv, "media": opts.enabled});
+                if let Some(t) = query_str(raw_path, "tgt") { a_ev["tgt"] = json!(t); }
+                if let Some(at) = query_u64(raw_path, "at") { a_ev["at"] = json!(at); }
+                if let Some(b) = opts.bytes { a_ev["media_bytes"] = json!(b); }
+                if let Some(f) = opts.frag_s { a_ev["frag_s"] = json!(f); }
+                if let Some(h) = query_str(raw_path, "have") {
+                    a_ev["have"] = json!(h.split(',').filter(|x| !x.is_empty())
+                        .collect::<Vec<_>>());
+                }
+                if let Some(e) = query_str(raw_path, "ev_sha") { a_ev["ev_sha"] = json!(e); }
+                if let Some((code, v)) = self.evidencia_buscar("perception.get", &a_ev) {
+                    let ref_b = self.ref_verboso();
+                    return json_resp(self, code, con_medicion(v, ref_b, json!({})));
+                }
                 let (code, v) = self.ai_perception(
                     lv,
                     query_str(raw_path, "tgt").as_deref(),
                     query_u64(raw_path, "at"),
                     opts,
                 );
+                let (code, mut v) = self.evidencia_guardar("perception.get", &a_ev, code, v);
+                if v.get("m").is_none() {
+                    let ref_b = self.ref_verboso();
+                    v = con_medicion(v, ref_b, json!({}));
+                }
                 json_resp(self, code, v)
             }
             ("GET", "/api/ai/exec") => {
@@ -1339,6 +1368,7 @@ impl Puente {
                 // su journal en disco queda intacto y reabrible.
                 self.session = session;
                 self.session_dir = dir;
+                self.cargar_cache_evidencias();
                 self.historial.clear();
                 self.abstenciones.clear();
                 self.preview = None;
@@ -1779,7 +1809,7 @@ const CATALOGO: &[(&str, &str, &str, &str, &str, &str, bool, u64, &str, [&str; 2
     ("mo.adj", "mo", "parametro motion (opacidad, posicion, keyframes...)", "n:str,v:num|str|bool|[num]|null,tgt?:str", "rango motor (cap.require); tgt def proyecto|clip:N|track:N|bus:x", "params[motion|tgt|n]=v; null borra", true, 14, "aplica", ["motion,opacidad,animacion", "motion,opacity,keyframe"]),
     ("vx.adj", "vx", "parametro VFX/efecto", "n:str,v:num|str|bool|[num]|null,tgt?:str", "rango motor (cap.require); tgt def proyecto|clip:N|track:N|bus:x", "params[vfx|tgt|n]=v; null borra", true, 14, "aplica", ["vfx,efecto,filtro", "vfx,effect,filter"]),
     ("d3.adj", "d3", "parametro 3D (transform, material, luz, camara...)", "n:str,v:num|str|bool|[num]|null,tgt?:str", "rango motor (cap.require); tgt def proyecto|clip:N|track:N|bus:x", "params[3d|tgt|n]=v; null borra", true, 14, "aplica", ["3d,camara,luz,material", "3d,camera,light,material"]),
-    ("ex.out", "ex", "exportar: param de entrega O entrega real con recibo/QC", "n:str,v:val | out:str,preset?:str,draft?:bool", "con out: va solo en el plan; salida en entregas/ sin sobrescribir", "params[export|proyecto|n]=v (undo) | render consumiendo params + recibo.json+QC (archivo, no journal)", true, 20, "aplica", ["exportar,entregar,render", "export,deliver,render"]),
+    ("ex.out", "ex", "exportar: param de entrega O entrega real con recibo/QC", "n:preset|canales(2|5.1)|vfr([pts48k])|cola([{out,preset?,draft?}])|...,v:val | out:str,preset?,draft? | cola:true|[{out,preset?,draft?}]", "con out/cola: va solo en el plan; entregas/ sin sobrescribir; 5.1 solo master/png WAV, VFR solo distribucion", "params[export|proyecto|n]=v (undo) | entrega/cola real consumiendo params + recibo.json+QC re-decodificado", true, 20, "aplica", ["exportar,entregar,render", "export,deliver,render"]),
     ("ed.dup", "ed", "duplicar clip en destino libre", "t:u64,c:u64,s:u64f,nid?:u64", "clip existe; destino sin solape; nid libre", "+1 clip copia (asset/fuente/duracion)", true, 14, "aplica", ["duplicar,copiar clip", "duplicate,copy clip"]),
     ("ed.mark", "ed", "marcador de timeline (null borra)", "id:str,at:u64f,txt?:str", "id no vacio", "params[timeline|proyecto|marker:id]=at; texto en marker:id:txt", true, 12, "aplica", ["marcador,marca", "marker"]),
     ("ed.trans", "ed", "transicion en corte del clip", "c:u64,k:str,f:u64f", "clip existe; f>0", "params[timeline|clip:c|transition]=k, transition_frames=f", true, 14, "aplica", ["transicion,disolucion", "transition,dissolve"]),
@@ -1792,11 +1822,12 @@ const CATALOGO: &[(&str, &str, &str, &str, &str, &str, bool, u64, &str, [&str; 2
     ("fx.add", "vx", "anadir efecto a la pila del clip (null quita)", "c:u64,fx:str,v?:num|bool|{json},cantidad?:0..1,color?,pluma?", "clip existe; fx keying/mascara/grano o pila desenfoque/vineta/nitidez/glitch...", "params[vfx|clip:c|fx:nombre]=v|true + fx:nombre:campo; consumidor efectos/fx_clip/grano", true, 14, "aplica", ["efecto,anadir efecto,pila", "effect,add effect,stack"]),
     ("fx.byp", "vx", "bypass/activar efecto de la pila", "c:u64,fx:str,on:bool", "efecto declarado con fx.add", "params[vfx|clip:c|fx:nombre:bypass]=!on", true, 12, "aplica", ["bypass,desactivar efecto", "bypass,disable effect"]),
     ("mo.kf", "mo", "keyframe de propiedad en frame (null borra)", "tgt:str,prop:str,at:u64f,v:val", "prop no vacia", "params[motion|tgt|kf:prop@at]=v", true, 14, "aplica", ["keyframe,clave,animar", "keyframe,animate"]),
-    ("mo.layer", "mo", "capa motion (null borra)", "id:str,k?:solido|elipse|linea|texto|humo|degradado,v?:val|{json},tipo?,color?,opacidad?,x?,y?,ancho?,alto?,texto?,inicio?,fin?,tgt?", "id no vacio", "params[motion|tgt|layer:id]=v|k + layer:id:campo; consumidor capas_motion", true, 12, "aplica", ["capa,precomposicion", "layer,precomp"]),
+    ("mo.layer", "mo", "capa motion (null borra)", "id:str,k?:solido|elipse|linea|texto|humo|degradado|precomp,v?:val|{json},tipo?,color?,opacidad?,x?,y?,ancho?,alto?,texto?,inicio?,fin?,precomp?,desplazamiento_tiempo?,escala_tiempo?,tgt? (precomp def: mo.adj n=precomp:<id>,v={Scene}; curvas: layer:id:kf:prop@f=[v,x1,y1,x2,y2])", "id no vacio; precomp definida o abst en recibo", "params[motion|tgt|layer:id]=v|k + campos; consumidor capas_motion+precomps en preview/render/export", true, 12, "aplica", ["capa,precomposicion", "layer,precomp"]),
     ("sub.cue", "ex", "cue de subtitulo (null borra)", "id:str,s:u64f,f:u64f,txt:str", "f>0; txt no vacio", "params[subtitulos|cue:id|start/frames/text]", true, 16, "aplica", ["subtitulo,cue,texto", "subtitle,caption,cue"]),
     ("au.bus", "au", "bus de mezcla: gain/pan/mute/solo", "bus:str,n:gain_db|pan|mute|solo,v:val", "rango motor", "params[mezcla|bus:bus|n]=v", true, 12, "aplica", ["bus,mezclador,mute,solo", "bus,mixer,mute,solo"]),
-    ("vx.node", "vx", "nodo VFX del grafo (null borra)", "id:str,k?:keying|luma|mascara|grano|pila,v?:val|{json},cantidad?:0..1,color?,pluma?,tgt?", "id no vacio; k o tipo/cantidad", "params[vfx|tgt|node:id]=k + node:id:campo; consumidor efectos/fx_clip/grano", true, 14, "aplica", ["nodo,grafo vfx", "node,vfx graph"]),
-    ("d3.obj", "d3", "objeto 3D de la escena (null borra)", "id:str,k?:cubo|esfera|cilindro|cono|toro|plano,v?:val|{json},primitiva?,material?,pos?:[x,y,z],escala?,color?,tgt?", "id no vacio; primitiva resoluble (mesh sin geometria abstiene)", "params[3d|tgt|obj:id]=k + obj:id:campo; consumidor escenas3d", true, 14, "aplica", ["objeto 3d,escena", "3d object,scene"]),
+    ("au.voice", "au", "voz EdiT/Kokoro abierta: catalogo 20 o cualquier id/mezcla/emocion", "catalogo_id?:str,mezcla?:{voz:peso}|spec,velocidad?:num,semitonos?:num,emocion?:str,acento?:str,idioma?:str,texto?:str,out?:str,tgt?:str,+extra libre", "ningun tipo de voz se rechaza; velocidad/semitonos se acotan declarados; con texto/out sintetiza tras journalar", "params[voz|tgt|*] journalados undo exacto + WAV/recibo en voces/ (Kokoro Apache-2.0 si modelo instalado; si no fallback formantes declarado)", true, 24, "aplica", ["voz,narracion,locucion,doblaje,texto a voz,kokoro", "voice,narration,tts,dubbing,kokoro"]),
+    ("vx.node", "vx", "nodo VFX del grafo (null borra)", "id:str,k?:keying|luma|mascara|grano|pila,v?:val|{json},cantidad?:0..1,color?,pluma?,tgt? (grafo nodal: vx.adj n=grafo,v={nodos:[{id,operacion:{op:entrada|ganancia|mezcla|desenfoque|desplazar|inpainting|...},entradas}],salida})", "id no vacio; grafo solo entrada imagen (profundidad/normal abstienen)", "params[vfx|tgt|node:id] + vfx|proyecto|grafo; consumidor efectos/fx_clip/grano + grafo tipado por canal RGB lineal", true, 14, "aplica", ["nodo,grafo vfx", "node,vfx graph"]),
+    ("d3.obj", "d3", "objeto 3D de la escena (null borra)", "id:str,k?:cubo|esfera|cilindro|cono|toro|plano,v?:val|{json},primitiva?,material?,pos?,escala?,color?,seleccion?:{vertices,caras}|[verts],modificadores?:[{tipo:subdividir|extruir_cara|proporcional|bisel|espejo,...}],tgt?", "id no vacio; seleccion/modificadores validados sobre malla convertida", "params[3d|tgt|obj:id] + campos; consumidor escenas3d con malla editada en preview/export", true, 14, "aplica", ["objeto 3d,escena", "3d object,scene"]),
 
 ];
 
@@ -1811,10 +1842,10 @@ const ECAP: &[(&str, &str, &str, &str)] = &[
     ("research.get", "id?:str", "lee", "registros research.* compactos o uno completo por id"),
     ("ref.profile", "asset:str,nombre?:str,id?:str,decision?:adaptar|descartar|observar,rasgos?:{clave:decision}", "aplica", "AV Signature medida desde asset registrado: ritmo/cortes/paleta/loudness/evidencias temporales/rasgos, journalada troceada+memoria audiovisual; sin copiar contenido"),
     ("ref.set", "id:str,rasgo:str|*,decision:adaptar|descartar|observar,conf? | legado n:str,v:val", "aplica", "decision por rasgo de una firma AV (reescribe su journal) o param ref legado"),
-    ("ref.get", "id?:str,compacto?:1", "lee", "firmas AV compactas, una completa por id, + params ref legados"),
+    ("ref.get", "id?:str,compacto?:1,have?:[sha16],ev_sha?:sha", "lee", "firmas AV compactas, una completa por id, + params ref legados; evidencia cacheada sha256 persistente (have omite, ev_sha recupera)"),
     ("intent.set", "meta:str,prot?:[clave]", "aplica", "meta del video + variables protegidas en params intent|proyecto|*"),
     ("intent.get", "", "lee", "meta viva + protegidos y sus valores"),
-    ("perception.get", "lv:0..6,tgt?:asset|clip:N,at?:u64f,media?:bool,media_bytes?:u64<=1048576,frag_s?:1..8", "lee", "percepcion selectiva + media real embebida lv3 imagenes PNG, lv5 fragmento frames+WAV, lv6 ambos (content blocks MCP); sin datos=abst nombrada"),
+    ("perception.get", "lv:0..6,tgt?:asset|clip:N,at?:u64f,media?:bool,media_bytes?:u64<=1048576,frag_s?:1..8,have?:[sha16],ev_sha?:sha", "lee", "percepcion selectiva + media real embebida lv3 imagenes PNG, lv5 fragmento frames+WAV, lv6 ambos (content blocks MCP); sin datos=abst nombrada; evidencia en cache unica sha256 entre sesiones (ev/have omite, ev_sha recupera; cache:hit|miss|corrupta)"),
     ("sem.set", "kind:persona|evento|relacion|objeto|accion|lugar|escena,nombre:str,tgt?:clip:N|asset:id|ref:id|proyecto,conf?,decision?,proc?,de/rel/a si relacion,evidencia?[{ini_f,fin_f}] | legado tgt,n,v", "aplica", "entidad/relacion narrativa suministrada con procedencia/confianza/decision/evidencia en params+memoria creativa; nunca inventada"),
     ("sem.get", "id?:str,kind?:str,decision?:str,tgt?:str", "lee", "registros sem.* compactos filtrables o uno completo + etiquetas legadas; sin datos abstiene nombrado"),
     ("plan.set", "goal:str,steps?:[str]", "aplica", "plan declarado en params plan|proyecto|goal/pasos"),
@@ -1872,9 +1903,11 @@ impl Puente {
             media_root: None,
             font_dir: None,
             preview: None,
+            ev_cache: IndiceEvidencias::default(),
             persistencia_error: None,
         };
         p.cargar_estado();
+        p.cargar_cache_evidencias();
         if p.ledger.proyecto == "proyecto" {
             p.ledger.proyecto = p.session.project().tone.clone();
         }
@@ -1989,6 +2022,79 @@ impl Puente {
         }
     }
 
+    /// Síntesis au.voice tras journalar el perfil: WAV + recibo
+    /// JSON en `<sesion>/voces/` (nombre base sin rutas, sin
+    /// sobrescribir: sufijo de revisión si ya existe). Sin texto
+    /// ni out solo declara el perfil journalado y el backend.
+    fn sintetizar_voz(&self, args: &Value, rev: u64) -> Result<Value, String> {
+        let perfil = douno_core::voz_catalogo::PerfilVozAbierto::desde_json(args);
+        let out = arg_str(args, &["out", "salida"]).map(|x| x.to_string());
+        if perfil.texto.is_none() && out.is_none() {
+            return Ok(json!({
+                "ok": 1, "sintetizado": 0, "rev": rev,
+                "perfil": perfil.a_json(),
+                "backend": douno_gen_audio::kokoro::disponibilidad(),
+                "nota": "perfil journalado en voz|tgt|*; aporta texto (y out opcional) para sintetizar WAV+recibo",
+            }));
+        }
+        let texto = perfil
+            .texto
+            .clone()
+            .unwrap_or_else(|| "Hola.".to_string());
+        let nombre_crudo = out.unwrap_or_else(|| {
+            format!(
+                "{}-r{rev}.wav",
+                perfil.catalogo_id.as_deref().unwrap_or("voz")
+            )
+        });
+        let nombre: String = nombre_crudo
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let nombre = if nombre.to_lowercase().ends_with(".wav") {
+            nombre
+        } else {
+            format!("{nombre}.wav")
+        };
+        let dir = self.session_dir.join("voces");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("no se pudo crear {}: {e}", dir.display()))?;
+        let mut destino = dir.join(&nombre);
+        if destino.exists() {
+            destino = dir.join(format!(
+                "{}-r{rev}.wav",
+                nombre.trim_end_matches(".wav")
+            ));
+        }
+        let semilla = arg_u64(args, &["semilla", "seed"]).unwrap_or(7);
+        let recibo = douno_gen_audio::kokoro::sintetizar_a_wav(
+            &perfil, &texto, semilla, &destino,
+        )?;
+        let recibo_json = serde_json::to_value(&recibo)
+            .map_err(|e| format!("recibo de voz no serializable: {e}"))?;
+        let recibo_path = destino.with_extension("recibo.json");
+        let _ = std::fs::write(
+            &recibo_path,
+            serde_json::to_string_pretty(&recibo_json).unwrap_or_default(),
+        );
+        Ok(json!({
+            "ok": 1, "sintetizado": 1, "rev": rev,
+            "archivo": destino.display().to_string(),
+            "recibo": recibo_path.display().to_string(),
+            "backend": recibo.backend,
+            "motivo_fallback": recibo.motivo_fallback,
+            "duracion_s": recibo.duracion_s,
+            "huella_pcm16": recibo.huella_pcm16,
+            "detalle": recibo_json,
+        }))
+    }
+
     /// Entrega real ex.out: renderiza el proyecto consumiendo
     /// params (douno_export::entregar_desde_params) en
     /// `<sesion>/entregas/<out>` — solo nombre base, sin rutas
@@ -1998,7 +2104,50 @@ impl Puente {
         out: &str,
         preset: Option<&str>,
         draft: Option<bool>,
+        cola: Option<&Value>,
     ) -> Result<Value, String> {
+        // Cola de entrega: ex.out {cola:[{out,preset?,draft?}]}
+        // o {cola:true} para la journalada (export|proyecto|cola).
+        // Se ejecuta en serie con ColaEntrega + manifiesto.
+        if let Some(cola) = cola {
+            let dir = self.session_dir.join("entregas");
+            let trabajos = match cola {
+                Value::Bool(true) => None,
+                Value::Array(lista) => {
+                    let mut trabajos = Vec::new();
+                    for t in lista {
+                        let salida = t.get("out").or_else(|| t.get("salida"))
+                            .and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                        let preset_t = match t.get("preset").and_then(|v| v.as_str()) {
+                            Some(nombre) => Some(
+                                douno_export::PresetNativo::desde_nombre(nombre)
+                                    .map_err(|e| e.to_string())?,
+                            ),
+                            None => None,
+                        };
+                        trabajos.push(douno_export::TrabajoColaParams {
+                            salida,
+                            preset: preset_t,
+                            draft: t.get("draft").and_then(|v| v.as_bool()),
+                        });
+                    }
+                    Some(trabajos)
+                }
+                _ => return Err("ex.out: cola debe ser true (journalada) o [{out,preset?,draft?}]".into()),
+            };
+            let rev = self.session.status().revision;
+            let (informe, recibo) = douno_export::entregar_cola_desde_params(
+                self.session.project(), &dir, rev, trabajos,
+            ).map_err(|e| format!("cola ex.out abstiene/falla: {e}"))?;
+            return Ok(json!({
+                "cola": informe.a_json(),
+                "hechos": informe.hechos(),
+                "recuperados": informe.recuperados,
+                "rev": rev,
+                "consumo": recibo.a_json(),
+                "nota": "cola secuencial con manifiesto recuperable; cancelación entre trabajos (la llamada síncrona no interrumpe un render en curso)",
+            }));
+        }
         let nombre = out.trim();
         if nombre.is_empty()
             || nombre.contains('/')
@@ -2051,6 +2200,10 @@ impl Puente {
                 "true_peak_dbtp": informe.qc.medicion.true_peak_dbtp,
                 "senal": informe.qc.senal.a_json(),
                 "senal_resumen": informe.qc.senal.resumen(),
+                "senal_redecodificada": informe.qc.senal_redecodificada.as_ref().map(|s| s.a_json()),
+                "senal_redecodificada_resumen": informe.qc.senal_redecodificada.as_ref().map(|s| s.resumen()),
+                "canales_audio": informe.qc.canales_audio,
+                "pts_vfr": informe.qc.pts_vfr,
                 "detalle": informe.qc.detalle,
             },
             "archivos": informe.archivos.iter().map(|a| json!({
@@ -2066,10 +2219,18 @@ impl Puente {
     /// ?since=rev también tras reiniciar el puente.
     fn registrar_estado(&mut self) {
         let rev = self.session.status().revision;
-        if self.historial.last().map(|(r, _)| *r) == Some(rev) {
-            return;
-        }
         let snap = self.estado_compacto();
+        if let Some((r, ultimo)) = self.historial.last_mut() {
+            if *r == rev {
+                // Mismo rev, contexto de shell nuevo: el snapshot
+                // retenido se actualiza para que el delta ?since=rev
+                // lleve el ctx/meta/sel vigentes, no los viejos.
+                if *ultimo != snap {
+                    *ultimo = snap;
+                }
+                return;
+            }
+        }
         self.historial.push((rev, snap));
         if self.historial.len() > MAX_HISTORIAL {
             let sobra = self.historial.len() - MAX_HISTORIAL;
@@ -2117,6 +2278,10 @@ impl Puente {
                 .map(|(k, val)| json!([k, param_json(val)]))
                 .collect::<Vec<_>>());
         }
+        // sh = sha256[:16] del estado compacto canonico (sin sh ni
+        // campos de transporte): el cliente que aplica un delta
+        // verifica su reconstruccion contra sh antes de confiar.
+        v["sh"] = json!(hash_estado(&v));
         v
     }
 
@@ -2158,9 +2323,12 @@ impl Puente {
             "plan": {"POST /api/ai/plan": "{goal?,base_rev,ops:[{c,a}],dry_run?,allow_partial?,confirm?,usage?:{input_tk?,output_tk?,razonamiento_tk?,fuente}}",
                      "atomic": "ed.*+param+ecap-mut en 1 rev via Session::edit; jr.* solo; abst/err no aplica parcial salvo allow_partial",
                      "rm": "ed.rm exige confirm:true o a.cf=1"},
-            "state_f": {"GET /api/ai/state?since=rev&ab=seq": "delta o snapshot compacto",
+            "state_f": {"GET /api/ai/state?since=rev&ab=seq": "delta o snapshot compacto; sondear rev con since=ultima_rev (delta vacio) en vez de snapshot",
                         "tr": "[[tid,v|a,[[cid,as_idx,s,f,ss,lk]]]]", "pm": "[[domain|target|name,valor]] si hay params",
-                        "sel": "null=desconocida, no fingida"},
+                        "sel": "null=desconocida, no fingida",
+                        "sh": "sha256[:16] del estado compacto canonico; verificar reconstruccion tras aplicar ch",
+                        "ch": "[[pf|as|ctx|meta|sel,v],[tr+,tid,kind],[tr-,tid],[tr~,tid,kind],[c+|c~,tid,clip],[c-,tid,cid],[pm+|pm~,clave,v],[pm-,clave],[trord,[tid]],[cord,tid,[cid]],[pmord,[clave]]] idempotente"},
+            "ev": "cache evidencias sha256 persistente (perception.get/ref.get): respuesta trae ev=[sha,bytes,cache,r_ev] cache 0=miss guardada 1=servida de cache 2=omitida por have del cliente 3=reparada; a.have=[sha16..] no reenvia lo que ya tienes, a.ev_sha=sha recupera payload verificado; indice+payloads en <sesion>/evidencias/", 
             "ecap_f": "[codigo,args,st:aplica|lee|abst,efecto]; POST /api/ai/ecap {c,a,base_rev?} o MCP edit_ecap; mutaciones exigen base_rev y tambien entran en plan",
             "ecap": ECAP.iter().map(|(c, a, st, ef)| json!([c, a, st, ef])).collect::<Vec<_>>(),
             "dim22": DIM22.iter().map(|(g, ds)| json!([g, ds])).collect::<Vec<_>>(),
@@ -2169,6 +2337,8 @@ impl Puente {
             "perc": "perception.get lv0 metadatos|1 estructura/cortes|2 ritmo/escenas/loudness medido de WAV real|3 imagenes PNG reales embebidas (visor/PPM)+pixeles medidos|4 entidades/sem|5 fragmento frames+WAV embebido+transcripcion|6 imagenes+fragmento+detalle; media/media_bytes/frag_s acotan; sin datos=abst nombrada en abs[]",
             "mcp": "POST /mcp tools/list|tools/call edit_catalog|edit_state|edit_plan|edit_apply|edit_ecap; GET /api/mcp/manifest",
             "contrato": contrato_compartido(),
+            "voces": douno_core::voz_catalogo::catalogo_json(),
+            "voz_backend": douno_gen_audio::kokoro::disponibilidad(),
             "ops": ops,
         });
         con_medicion(v, self.ref_verboso(), json!({}))
@@ -2200,10 +2370,20 @@ impl Puente {
             return (409, con_medicion(v, ref_b, json!({})));
         }
         if desde == rev {
+            // Delta vacio salvo ctx/meta/sel/abn que pudieron
+            // cambiar sin revision nueva: se difiere contra el
+            // snapshot retenido de este rev; sin snapshot se
+            // redeclaran ctx/meta/sel (idempotente, no fingido).
+            let ch = match self.historial.iter().find(|(r, _)| *r == desde) {
+                Some((_, viejo)) => diff_compacto(viejo, &cur),
+                None => json!([["ctx", cur["ctx"]], ["meta", cur["meta"]],
+                               ["sel", cur["sel"]]]),
+            };
             let v = json!({
                 "v": AI_V, "ok": 1, "r": rev, "from": desde, "delta": 1,
                 "h": cur["h"], "u": cur["u"], "rd": cur["rd"], "abn": cur["abn"],
-                "ch": [], "ab": self.abst_compactas(ab, Some(desde)),
+                "sh": cur["sh"], "ch": ch,
+                "ab": self.abst_compactas(ab, Some(desde)),
             });
             return (200, con_medicion(v, ref_b, json!({})));
         }
@@ -2212,10 +2392,28 @@ impl Puente {
                 let v = json!({
                     "v": AI_V, "ok": 1, "r": rev, "from": desde, "delta": 1,
                     "h": cur["h"], "u": cur["u"], "rd": cur["rd"], "abn": cur["abn"],
+                    "sh": cur["sh"],
                     "ch": diff_compacto(viejo, &cur),
                     "ab": self.abst_compactas(ab, Some(desde)),
                 });
-                (200, con_medicion(v, ref_b, json!({})))
+                // Autoverificacion: el delta solo sale si aplicar
+                // sobre el snapshot retenido reconstruye el estado
+                // actual exacto (sh). Si no, snapshot declarado.
+                let verifica = aplicar_delta_compacto(viejo, &v)
+                    .is_some_and(|reconstruido| reconstruido["sh"] == cur["sh"]);
+                if verifica {
+                    (200, con_medicion(v, ref_b, json!({})))
+                } else {
+                    let mut v = cur;
+                    v["snap"] = json!(1);
+                    v["delta"] = json!(0);
+                    v["from"] = json!(desde);
+                    v["why"] = json!(format!(
+                        "delta desde rev {desde} no reconstruye el estado (sh no casa): snapshot compacto, no delta dudoso"
+                    ));
+                    v["ab"] = json!(self.abst_compactas(ab, Some(desde)));
+                    (200, con_medicion(v, ref_b, json!({})))
+                }
             }
             None => {
                 let retenidas = match (self.historial.first(), self.historial.last()) {
@@ -2311,7 +2509,8 @@ impl Puente {
         let mut norm: Vec<Value> = vec![];
         let mut comandos: Vec<Command> = vec![];
         let mut journal: Option<&'static str> = None;
-        let mut entrega: Option<(String, Option<String>, Option<bool>)> = None;
+        let mut entrega: Option<(String, Option<String>, Option<bool>, Option<Value>)> = None;
+        let mut voz_args: Option<Value> = None;
         let mut plan_tk: u64 = 8;
         for (i, op) in ops_in.iter().enumerate() {
             let c = op.get("c").and_then(|x| x.as_str()).unwrap_or("");
@@ -2362,6 +2561,26 @@ impl Puente {
                         }
                     }
                 }
+                OpPlan::Voz { cmds, args } => {
+                    let mut prueba = sim.clone();
+                    match douno_timeline::apply_batch(&mut prueba, &cmds) {
+                        Ok(()) => {
+                            sim = prueba;
+                            let perfil = douno_core::voz_catalogo::PerfilVozAbierto::desde_json(&args);
+                            norm.push(json!({"c": c, "pm": usados(&cmds)["pm"],
+                                "perfil": perfil.a_json(),
+                                "backend": douno_gen_audio::kokoro::disponibilidad(),
+                                "sintetiza": perfil.texto.is_some() || args.get("out").is_some()}));
+                            comandos.extend(cmds);
+                            voz_args = Some(args);
+                            marca("ok", None);
+                        }
+                        Err(e) => {
+                            norm.push(json!({"c": c, "pm": usados(&cmds)["pm"]}));
+                            marca("err", Some(format!("motor: {e}")));
+                        }
+                    }
+                }
                 OpPlan::Journal(cual) => {
                     norm.push(json!({"c": c, "a": {}}));
                     if ops_in.len() > 1 {
@@ -2383,19 +2602,20 @@ impl Puente {
                         }
                     }
                 }
-                OpPlan::Entrega { out, preset, draft } => {
+                OpPlan::Entrega { out, preset, draft, cola } => {
                     // Recibo de consumo en seco: la IA ve qué
                     // params aplicarán y cuáles abstienen antes
                     // de renderizar (también en dry_run).
                     let consumo = douno_export::consumir_params(&sim);
-                    norm.push(json!({"c": c, "a": {"out": out, "preset": preset, "draft": draft},
-                                     "consumo": consumo.recibo.a_json()}));
+                    norm.push(json!({"c": c, "a": {"out": out, "preset": preset, "draft": draft, "cola": cola},
+                                     "consumo": consumo.recibo.a_json(),
+                                     "cola_journalada": consumo.cola.len()}));
                     if ops_in.len() > 1 {
                         marca("err", Some(
                             "ex.out con out es entrega separada: debe ir solo en el plan".into(),
                         ));
                     } else {
-                        entrega = Some((out, preset, draft));
+                        entrega = Some((out, preset, draft, cola));
                         marca("ok", None);
                     }
                 }
@@ -2458,8 +2678,8 @@ impl Puente {
             v["e"] = json!("plan no aplicado: ninguna op aplicable");
             return (422, con_medicion(v, ref_b, extra_m));
         }
-        if let Some((out, preset, draft)) = entrega {
-            return match self.entregar(&out, preset.as_deref(), draft) {
+        if let Some((out, preset, draft, cola)) = entrega {
+            return match self.entregar(&out, preset.as_deref(), draft, cola.as_ref()) {
                 Ok(entrega_json) => {
                     v["ok"] = json!(1);
                     v["applied"] = json!(1);
@@ -2509,6 +2729,16 @@ impl Puente {
                         .collect::<Vec<_>>());
                 }
                 v["ch"] = diff_compacto(&antes, &self.estado_compacto());
+                if let Some(args) = &voz_args {
+                    // Síntesis DESPUÉS del journal: el perfil ya es
+                    // verdad del proyecto (undo exacto); el WAV y
+                    // su recibo declaran Kokoro o fallback.
+                    match self.sintetizar_voz(args, nueva) {
+                        Ok(recibo) => v["voz"] = recibo,
+                        Err(e) => v["voz"] = json!({"ok": 0, "e": e,
+                            "nota": "perfil journalado; la sintesis no dejo WAV"}),
+                    }
+                }
                 let used = usados(&comandos_aplicados);
                 v["used"] = used.clone();
                 // Registro exec.* consultable por delta (seq).
@@ -2703,6 +2933,10 @@ impl Puente {
                 "total": douno_core::token_ledger::REGLA_TOTAL,
             },
             "compacto": l.reporte_compacto(),
+            "ev_cache": [self.ev_cache.entradas.len(), self.ev_cache.hits,
+                         self.ev_cache.hits_cliente, self.ev_cache.misses,
+                         self.ev_cache.bytes_omitidos, self.ev_cache.corruptas],
+            "ev_cache_f": "[entradas,hits_servidos,hits_cliente_omitidos,misses,bytes_omitidos,corruptas] cache evidencias sha256 persistente",
             "nota": "libro integral persistido en puente-estado.json (ledger), hasta la llamada anterior; esta respuesta cuenta como reporte; enforcement: sobre tk_max se bloquean mutaciones de plan/ecap y percepcion lv>=2, nunca lecturas ni budget.set",
         });
         if let Some(max) = limite {
@@ -2759,11 +2993,18 @@ impl Puente {
                 };
             }
             "ref.get" => {
+                if let Some((code, v)) = self.evidencia_buscar("ref.get", &a) {
+                    return salida(code, v);
+                }
                 let firmas = leer_firmas(&p);
                 if let Some(id) = arg_str(&a, &["id"]) {
                     return match firmas.iter().find(|f| f.id == id) {
-                        Some(f) => salida(200, json!({"v": AI_V, "ok": 1, "r": rev,
-                            "firma": serde_json::to_value(f).unwrap_or(Value::Null)})),
+                        Some(f) => {
+                            let (code, v) = self.evidencia_guardar("ref.get", &a, 200,
+                                json!({"v": AI_V, "ok": 1, "r": rev,
+                                    "firma": serde_json::to_value(f).unwrap_or(Value::Null)}));
+                            salida(code, v)
+                        }
                         None => salida(404, json!({"v": AI_V, "ok": 0, "r": rev,
                             "e": format!("sin firma AV {id} (ref.profile desde asset registrado)"),
                             "firmas": firmas.iter().map(|f| f.id.clone()).collect::<Vec<_>>()})),
@@ -2775,7 +3016,8 @@ impl Puente {
                 if firmas.is_empty() {
                     v["abs"] = json!(["sin AV Signature: registra material y ref.profile{asset} mide ritmo/cortes/paleta/loudness; no se inventa perfil"]);
                 }
-                return salida(200, v);
+                let (code, v) = self.evidencia_guardar("ref.get", &a, 200, v);
+                return salida(code, v);
             }
             "research.get" => {
                 let registros = leer_research(&p);
@@ -2968,7 +3210,11 @@ impl Puente {
                     return salida(400, json!({"v": AI_V, "ok": 0, "r": rev,
                         "e": "media_bytes/frag_s fuera de presupuesto del contrato"}));
                 }
-                let (code, mut v) = self.ai_perception(lv, tgt.as_deref(), arg_u64(&a, &["at"]), opts);
+                if let Some((code, v)) = self.evidencia_buscar("perception.get", &a) {
+                    return salida(code, v);
+                }
+                let (code, v) = self.ai_perception(lv, tgt.as_deref(), arg_u64(&a, &["at"]), opts);
+                let (code, mut v) = self.evidencia_guardar("perception.get", &a, code, v);
                 if let Some(o) = v.as_object_mut() {
                     o.remove("m");
                 }
@@ -3034,8 +3280,15 @@ impl Puente {
         if req.get("dry_run").and_then(|d| d.as_bool()).unwrap_or(false) {
             let mut sim = p.clone();
             return match douno_timeline::apply_batch(&mut sim, &cmds) {
-                Ok(()) => salida(200, json!({"v": AI_V, "ok": 1, "dry": 1, "applied": 0,
-                    "r": rev, "used": used})),
+                Ok(()) => {
+                let mut v = json!({"v": AI_V, "ok": 1, "dry": 1, "applied": 0,
+                    "r": rev, "used": used});
+                if c == "au.voice" {
+                    v["perfil"] = douno_core::voz_catalogo::PerfilVozAbierto::desde_json(&a).a_json();
+                    v["backend"] = douno_gen_audio::kokoro::disponibilidad();
+                }
+                salida(200, v)
+            }
                 Err(e) => salida(422, json!({"v": AI_V, "ok": 0, "dry": 1, "applied": 0,
                     "r": rev, "e": format!("motor: {e}")})),
             };
@@ -3058,6 +3311,13 @@ impl Puente {
                         if !f.abs.is_empty() {
                             v["abs"] = json!(f.abs);
                         }
+                    }
+                }
+                if c == "au.voice" {
+                    match self.sintetizar_voz(&a, nueva) {
+                        Ok(recibo) => v["voz"] = recibo,
+                        Err(e) => v["voz"] = json!({"ok": 0, "e": e,
+                            "nota": "perfil journalado; la sintesis no dejo WAV"}),
                     }
                 }
                 if c == "eval.q" {
@@ -3093,6 +3353,10 @@ impl Puente {
             let v = json!({"v": AI_V, "ok": 0, "r": rev, "e": "lv fuera de 0..6"});
             return (400, con_medicion(v, ref_b, json!({})));
         }
+        // Sin cache aqui dentro: la unica del puente es la capa de
+        // evidencias (ev/have/ev_sha sobre douno_core::
+        // evidencia_cache) que envuelve a perception.get en HTTP y
+        // ECAP; cachear tambien aqui duplicaba almacenamiento.
         let p = self.session.project();
         let fps = p.profile.fps.num as f64 / p.profile.fps.den.max(1) as f64;
         let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
@@ -3583,17 +3847,49 @@ fn mcp_tools() -> Value {
     ])
 }
 
+/// sha256[:16] del estado compacto canonico: el objeto sin `sh`
+/// ni campos de transporte (m/ab/snap/delta/from/why/latency_ms).
+/// serde_json serializa claves ordenadas; el cliente Python
+/// reproduce el canonico con json.dumps(sort_keys=True,
+/// separators=(",",":"), ensure_ascii=False).
+fn hash_estado(v: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut limpio = v.clone();
+    if let Some(o) = limpio.as_object_mut() {
+        for k in ["sh", "m", "ab", "snap", "delta", "from", "why", "latency_ms"] {
+            o.remove(k);
+        }
+    }
+    let bytes = serde_json::to_vec(&limpio).unwrap_or_default();
+    format!("{:x}", Sha256::digest(&bytes))[..16].to_string()
+}
+
 /// Diff entre dos snapshots compactos: entradas
+/// ["pf"|"as"|"ctx"|"meta"|"sel",valor]
 /// ["tr+",tid,kind] ["tr-",tid] ["tr~",tid,kind]
-/// ["c+",tid,clip] ["c-",tid,cid] ["c~",tid,clip] ["pf",pf] ["as",as]
+/// ["c+",tid,clip] ["c-",tid,cid] ["c~",tid,clip]
 /// ["pm+",clave,valor] ["pm~",clave,valor] ["pm-",clave]
+/// ["trord",[tid]] ["cord",tid,[cid]] ["pmord",[clave]]
+/// Completo y reversible: aplicar_delta_compacto(viejo, delta)
+/// reconstruye `nuevo` exacto (verificado contra sh), incluido
+/// orden de pistas/clips/params y ctx/meta/sel sin revision.
+/// Aplicar dos veces el mismo delta es idempotente.
 fn diff_compacto(viejo: &Value, nuevo: &Value) -> Value {
     let mut ch: Vec<Value> = vec![];
-    if viejo["pf"] != nuevo["pf"] {
-        ch.push(json!(["pf", nuevo["pf"]]));
+    for campo in ["pf", "as", "ctx", "sel"] {
+        if viejo[campo] != nuevo[campo] {
+            ch.push(json!([campo, nuevo[campo]]));
+        }
     }
-    if viejo["as"] != nuevo["as"] {
-        ch.push(json!(["as", nuevo["as"]]));
+    // meta se deriva de pm[intent|proyecto|meta] al aplicar: solo
+    // viaja explicita si difiere de lo derivado (no duplicar el
+    // texto de la meta en cada delta que la toca).
+    let meta_derivada = nuevo["pm"].as_array()
+        .and_then(|pm| pm.iter().find(|kv| kv[0] == json!("intent|proyecto|meta")))
+        .map(|kv| kv[1].clone())
+        .unwrap_or(Value::Null);
+    if nuevo["meta"] != meta_derivada {
+        ch.push(json!(["meta", nuevo["meta"]]));
     }
     let pistas = |v: &Value| -> Vec<(u64, String, Vec<Value>)> {
         v["tr"]
@@ -3667,9 +3963,544 @@ fn diff_compacto(viejo: &Value, nuevo: &Value) -> Value {
             ch.push(json!(["pm-", k]));
         }
     }
+    // Orden: altas/bajas no dicen donde queda cada pista/clip/param
+    // si ademas hubo reorden; se declara el orden final solo si la
+    // secuencia de ids/claves difiere de la vieja.
+    let orden_tr_v: Vec<u64> = viejas.iter().map(|(id, _, _)| *id).collect();
+    let orden_tr_n: Vec<u64> = nuevas.iter().map(|(id, _, _)| *id).collect();
+    if orden_tr_v != orden_tr_n {
+        ch.push(json!(["trord", orden_tr_n]));
+    }
+    for (tid, _, clips) in &nuevas {
+        if let Some((_, _, clips_v)) = viejas.iter().find(|(id, _, _)| id == tid) {
+            let ov: Vec<Value> = clips_v.iter().map(|c| c[0].clone()).collect();
+            let on: Vec<Value> = clips.iter().map(|c| c[0].clone()).collect();
+            if ov != on {
+                ch.push(json!(["cord", tid, on]));
+            }
+        }
+    }
+    // pm canonico = ordenado por clave (params es BTreeMap y
+    // aplicar ordena): pmord solo viaja si el orden nuevo NO es
+    // el canonico; mandar la lista entera de claves en cada
+    // mutacion costaba mas que el propio cambio.
+    let orden_pm_n: Vec<&String> = pm_n.iter().map(|(k, _)| k).collect();
+    let mut orden_canonico = orden_pm_n.clone();
+    orden_canonico.sort();
+    if orden_pm_n != orden_canonico {
+        ch.push(json!(["pmord", orden_pm_n]));
+    }
     json!(ch)
 }
 
+/// Aplica un delta ?since=rev sobre el snapshot compacto base y
+/// devuelve el estado reconstruido (con sh recalculado), o None
+/// si el delta no encaja con la base (pista/clip/orden ajenos):
+/// el cliente debe pedir snapshot, nunca adivinar. Idempotente:
+/// aplicar el mismo delta dos veces da el mismo estado.
+fn aplicar_delta_compacto(base: &Value, delta: &Value) -> Option<Value> {
+    let mut v = base.clone();
+    let obj = v.as_object_mut()?;
+    for k in ["m", "ab", "snap", "delta", "from", "why", "latency_ms", "ch"] {
+        obj.remove(k);
+    }
+    let ch = delta.get("ch")?.as_array()?;
+    let meta_explicita = ch.iter().any(|e| e[0] == json!("meta"));
+    for e in ch {
+        let e = e.as_array()?;
+        let tipo = e.first()?.as_str()?;
+        match tipo {
+            "pf" | "as" | "ctx" | "meta" | "sel" => {
+                v[tipo] = e.get(1)?.clone();
+            }
+            "tr+" => {
+                let (tid, kind) = (e.get(1)?.clone(), e.get(2)?.clone());
+                let tr = v.get_mut("tr")?.as_array_mut()?;
+                if !tr.iter().any(|t| t[0] == tid) {
+                    tr.push(json!([tid, kind, []]));
+                }
+            }
+            "tr-" => {
+                let tid = e.get(1)?;
+                v.get_mut("tr")?.as_array_mut()?.retain(|t| &t[0] != tid);
+            }
+            "tr~" => {
+                let (tid, kind) = (e.get(1)?, e.get(2)?.clone());
+                let tr = v.get_mut("tr")?.as_array_mut()?;
+                let pista = tr.iter_mut().find(|t| &t[0] == tid)?;
+                pista[1] = kind;
+            }
+            "c+" | "c~" => {
+                let (tid, clip) = (e.get(1)?, e.get(2)?.clone());
+                let tr = v.get_mut("tr")?.as_array_mut()?;
+                let pista = tr.iter_mut().find(|t| &t[0] == tid)?;
+                let clips = pista.get_mut(2)?.as_array_mut()?;
+                match clips.iter_mut().find(|c| c[0] == clip[0]) {
+                    Some(c) => *c = clip,
+                    None => clips.push(clip),
+                }
+            }
+            "c-" => {
+                let (tid, cid) = (e.get(1)?, e.get(2)?);
+                let tr = v.get_mut("tr")?.as_array_mut()?;
+                let pista = tr.iter_mut().find(|t| &t[0] == tid)?;
+                pista.get_mut(2)?.as_array_mut()?.retain(|c| &c[0] != cid);
+            }
+            "pm+" | "pm~" => {
+                let (clave, valor) = (e.get(1)?.clone(), e.get(2)?.clone());
+                if v.get("pm").is_none() {
+                    v["pm"] = json!([]);
+                }
+                let pm = v.get_mut("pm")?.as_array_mut()?;
+                match pm.iter_mut().find(|kv| kv[0] == clave) {
+                    Some(kv) => kv[1] = valor,
+                    None => pm.push(json!([clave, valor])),
+                }
+            }
+            "pm-" => {
+                let clave = e.get(1)?;
+                if let Some(pm) = v.get_mut("pm").and_then(|x| x.as_array_mut()) {
+                    pm.retain(|kv| &kv[0] != clave);
+                }
+                // estado_compacto omite pm vacio: la reconstruccion
+                // tambien, o el sh no casaria.
+                if v["pm"].as_array().is_some_and(|pm| pm.is_empty()) {
+                    v.as_object_mut()?.remove("pm");
+                }
+            }
+            "trord" => {
+                let orden = e.get(1)?.as_array()?;
+                let tr = v.get_mut("tr")?.as_array_mut()?;
+                if tr.len() != orden.len()
+                    || !orden.iter().all(|id| tr.iter().any(|t| &t[0] == id))
+                {
+                    return None;
+                }
+                tr.sort_by_key(|t| orden.iter().position(|id| id == &t[0]).unwrap_or(usize::MAX));
+            }
+            "cord" => {
+                let (tid, orden) = (e.get(1)?, e.get(2)?.as_array()?);
+                let tr = v.get_mut("tr")?.as_array_mut()?;
+                let pista = tr.iter_mut().find(|t| &t[0] == tid)?;
+                let clips = pista.get_mut(2)?.as_array_mut()?;
+                if clips.len() != orden.len()
+                    || !orden.iter().all(|id| clips.iter().any(|c| &c[0] == id))
+                {
+                    return None;
+                }
+                clips.sort_by_key(|c| orden.iter().position(|id| id == &c[0]).unwrap_or(usize::MAX));
+            }
+            "pmord" => {
+                let orden = e.get(1)?.as_array()?;
+                if let Some(pm) = v.get_mut("pm").and_then(|x| x.as_array_mut()) {
+                    if pm.len() != orden.len()
+                        || !orden.iter().all(|k| pm.iter().any(|kv| &kv[0] == k))
+                    {
+                        return None;
+                    }
+                    pm.sort_by_key(|kv| {
+                        orden.iter().position(|k| k == &kv[0]).unwrap_or(usize::MAX)
+                    });
+                } else if !orden.is_empty() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    // Orden canonico de pm (pmord explicito, si vino, ya mando
+    // durante el bucle; sin pmord el orden es por clave).
+    if !ch.iter().any(|e| e[0] == json!("pmord")) {
+        if let Some(pm) = v.get_mut("pm").and_then(|x| x.as_array_mut()) {
+            pm.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+        }
+    }
+    if !meta_explicita {
+        v["meta"] = v["pm"].as_array()
+            .and_then(|pm| pm.iter().find(|kv| kv[0] == json!("intent|proyecto|meta")))
+            .map(|kv| kv[1].clone())
+            .unwrap_or(Value::Null);
+    }
+    for campo in ["r", "h", "u", "rd", "abn"] {
+        if let Some(x) = delta.get(campo) {
+            v[campo] = x.clone();
+        }
+    }
+    v["sh"] = json!(hash_estado(&v));
+    Some(v)
+}
+
+
+
+// ------------------------------------------------- cache evidencias
+//
+// Evidencia = payload de perception.get / ref.get (lo que un
+// agente re-pide entre sesiones para reorientarse). Direccionada
+// por contenido: sha256 del payload canonico (sin r/m/c/latency;
+// r_ev declara la revision en que se midio). Persistente en
+// <sesion>/evidencias/{indice.json,<sha>.json}: sobrevive al
+// reinicio del puente y viaja con el proyecto al abrirlo.
+//
+// Protocolo (tokens): la respuesta trae ev=[sha,bytes,cache,r_ev]
+// con cache 0=miss (calculada y guardada), 1=servida de cache sin
+// recalcular, 2=omitida porque el cliente declaro have:[sha16]
+// (ya la tiene en su contexto: no se reenvia), 3=reparada (el
+// payload guardado no verificaba su sha; se recalculo y se dice).
+// a.ev_sha=sha|sha16 recupera el payload verificado por hash;
+// corrupto/ausente = abstencion nombrada, nunca payload dudoso.
+//
+// Clave de indice: sha256(codigo+args sin have/ev_sha+head del
+// journal+stat de assets [id,bytes,mtime]): si el proyecto o el
+// material en disco cambian, la clave cambia y se recalcula. La
+// verificacion sha256 protege la integridad del payload guardado;
+// la frescura la da la clave (head+stat), declarada en la doc.
+const MAX_EVIDENCIAS: usize = 128;
+
+#[derive(Default)]
+struct IndiceEvidencias {
+    /// [clave_indice, sha_payload, bytes, r_ev] en orden de uso.
+    entradas: Vec<(String, String, u64, u64)>,
+    hits: u64,
+    hits_cliente: u64,
+    misses: u64,
+    bytes_omitidos: u64,
+    corruptas: u64,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Prefijo sha valido declarado por el cliente (12..=64 hex).
+fn prefijo_sha_valido(t: &str) -> Option<String> {
+    let t = t.trim().to_ascii_lowercase();
+    if (12..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+impl Puente {
+    fn dir_evidencias(&self) -> PathBuf {
+        self.session_dir.join("evidencias")
+    }
+
+    /// Carga el indice de evidencias del proyecto/sesion actual.
+    /// Ausente = cache vacia; corrupto = se declara y arranca
+    /// vacia sin borrar payloads (direccionados por contenido).
+    fn cargar_cache_evidencias(&mut self) {
+        self.ev_cache = IndiceEvidencias::default();
+        let ruta = self.dir_evidencias().join("indice.json");
+        let bytes = match std::fs::read(&ruta) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.persistencia_error =
+                    Some(format!("no se pudo leer {}: {e}", ruta.display()));
+                return;
+            }
+        };
+        let v: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                self.persistencia_error = Some(format!(
+                    "{} corrupto ({e}); cache de evidencias arranca vacia, archivo intacto",
+                    ruta.display()
+                ));
+                return;
+            }
+        };
+        let num = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+        self.ev_cache.hits = num("hits");
+        self.ev_cache.hits_cliente = num("hits_cliente");
+        self.ev_cache.misses = num("misses");
+        self.ev_cache.bytes_omitidos = num("bytes_omitidos");
+        self.ev_cache.corruptas = num("corruptas");
+        self.ev_cache.entradas = v
+            .get("entradas")
+            .and_then(|x| x.as_array())
+            .map(|xs| {
+                xs.iter()
+                    .filter_map(|e| {
+                        let e = e.as_array()?;
+                        Some((
+                            e.first()?.as_str()?.to_string(),
+                            prefijo_sha_valido(e.get(1)?.as_str()?)
+                                .filter(|sha| sha.len() == 64)?,
+                            e.get(2)?.as_u64()?,
+                            e.get(3)?.as_u64()?,
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+
+    fn guardar_cache_evidencias(&mut self) {
+        let dir = self.dir_evidencias();
+        let v = json!({
+            "v": 1,
+            "entradas": self.ev_cache.entradas.iter()
+                .map(|(k, sha, b, r)| json!([k, sha, b, r])).collect::<Vec<_>>(),
+            "hits": self.ev_cache.hits,
+            "hits_cliente": self.ev_cache.hits_cliente,
+            "misses": self.ev_cache.misses,
+            "bytes_omitidos": self.ev_cache.bytes_omitidos,
+            "corruptas": self.ev_cache.corruptas,
+        });
+        let ruta = dir.join("indice.json");
+        let tmp = dir.join("indice.json.tmp");
+        let resultado = std::fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| serde_json::to_vec(&v).map_err(|e| e.to_string()))
+            .and_then(|bytes| {
+                std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, &ruta).map_err(|e| e.to_string())
+            });
+        if let Err(e) = resultado {
+            self.persistencia_error =
+                Some(format!("no se pudo persistir {}: {e}", ruta.display()));
+        }
+    }
+
+    /// have declarado por el cliente: a.have=[sha16..] (o string).
+    fn evidencia_have(a: &Value) -> Vec<String> {
+        match a.get("have") {
+            Some(Value::Array(xs)) => xs
+                .iter()
+                .filter_map(|x| x.as_str().and_then(prefijo_sha_valido))
+                .collect(),
+            Some(Value::String(t)) => t
+                .split(',')
+                .filter_map(prefijo_sha_valido)
+                .collect(),
+            _ => vec![],
+        }
+    }
+
+    fn clave_evidencia(&self, c: &str, a: &Value) -> String {
+        let mut args = a.clone();
+        if let Some(o) = args.as_object_mut() {
+            o.remove("have");
+            o.remove("ev_sha");
+        }
+        let assets: Vec<Value> = self
+            .session
+            .project()
+            .assets
+            .iter()
+            .map(|asset| {
+                let (bytes, mtime) = match std::fs::metadata(&asset.path) {
+                    Ok(m) => (
+                        m.len(),
+                        m.modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos().to_string())
+                            .unwrap_or_default(),
+                    ),
+                    Err(_) => (0, String::new()),
+                };
+                json!([asset.id, bytes, mtime])
+            })
+            .collect();
+        // La musica tambien determina la medicion (dominios la
+        // incluia en su clave): su stat entra en la clave unica.
+        let musica = {
+            let ruta = &self.session.project().music;
+            match std::fs::metadata(ruta) {
+                Ok(m) => format!("{}:{}:{:?}", ruta.display(), m.len(),
+                    m.modified().ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())),
+                Err(_) => format!("{}:0", ruta.display()),
+            }
+        };
+        let args_s = serde_json::to_string(&args).unwrap_or_default();
+        let head = self.session.status().head;
+        let assets_s = serde_json::to_string(&assets).unwrap_or_default();
+        let contrato = format!("{}:{}",
+            douno_core::mcp_contract::CONTRACT_V,
+            douno_core::mcp_contract::digest());
+        douno_core::evidencia_cache::clave(
+            &[c, &args_s, &head, &assets_s, &musica, &contrato])
+    }
+
+    /// Lee y verifica un payload guardado: None si ausente o si su
+    /// sha256 no casa con el nombre (corrupto, nunca se sirve).
+    fn evidencia_leer(&self, sha: &str) -> Option<Value> {
+        // Almacenamiento unico: douno_core::evidencia_cache (la
+        // misma que usa el nativo); el payload se guarda bajo su
+        // propio sha, asi ev_sha recupera verificado por huella.
+        let cache = douno_core::evidencia_cache::CacheEvidencias::nueva(
+            self.dir_evidencias());
+        match cache.obtener(sha) {
+            douno_core::evidencia_cache::ResultadoCache::Hit(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn evidencia_omitida(&self, sha: &str, bytes: u64, r_ev: u64) -> Value {
+        json!({"v": AI_V, "ok": 1, "r": self.session.status().revision,
+               "omitido": 1, "ev": [sha, bytes, 2, r_ev],
+               "nota": "evidencia ya en tu contexto (have): payload no reenviado; ev_sha lo recupera verificado"})
+    }
+
+    /// Busca en cache antes de calcular. Some = respuesta lista
+    /// (ev_sha recuperada/abstenida, hit servido, u omitida por
+    /// have); None = calcular y pasar por evidencia_guardar.
+    fn evidencia_buscar(&mut self, c: &str, a: &Value) -> Option<(u16, Value)> {
+        let rev = self.session.status().revision;
+        // Recuperacion explicita por sha (entre sesiones).
+        if let Some(pedido) = a.get("ev_sha").and_then(|x| x.as_str()) {
+            let Some(prefijo) = prefijo_sha_valido(pedido) else {
+                return Some((400, json!({"v": AI_V, "ok": 0, "r": rev,
+                    "e": "ev_sha debe ser sha256 hex (12..64 caracteres)"})));
+            };
+            let mut candidatos: Vec<String> = self
+                .ev_cache
+                .entradas
+                .iter()
+                .map(|(_, sha, _, _)| sha.clone())
+                .filter(|sha| sha.starts_with(&prefijo))
+                .collect();
+            candidatos.sort();
+            candidatos.dedup();
+            if candidatos.is_empty() && prefijo.len() == 64 {
+                candidatos.push(prefijo.clone());
+            }
+            return Some(match candidatos.as_slice() {
+                [sha] => match self.evidencia_leer(sha) {
+                    Some(mut payload) => {
+                        self.ev_cache.hits += 1;
+                        self.guardar_cache_evidencias();
+                        let bytes = serde_json::to_vec(&payload)
+                            .map(|b| b.len() as u64).unwrap_or(0);
+                        payload["r"] = json!(rev);
+                        payload["cache"] = json!("hit");
+                        payload["ev"] = json!([sha, bytes, 1, rev]);
+                        (200, payload)
+                    }
+                    None => {
+                        self.ev_cache.corruptas += 1;
+                        self.guardar_cache_evidencias();
+                        (404, json!({"v": AI_V, "ok": 0, "r": rev, "abst": 1,
+                            "e": format!("evidencia {prefijo} ausente o corrupta en cache (sha256 no verifica): vuelve a pedirla sin ev_sha y se recalcula")}))
+                    }
+                },
+                [] => (404, json!({"v": AI_V, "ok": 0, "r": rev, "abst": 1,
+                    "e": format!("sin evidencia cacheada con sha {prefijo}: pidela sin ev_sha y quedara guardada")})),
+                _ => (409, json!({"v": AI_V, "ok": 0, "r": rev,
+                    "e": format!("ev_sha {prefijo} ambiguo en cache: manda mas caracteres del sha")})),
+            });
+        }
+        let clave = self.clave_evidencia(c, a);
+        let pos = self.ev_cache.entradas.iter().position(|(k, _, _, _)| *k == clave)?;
+        let (_, sha, bytes, r_ev) = self.ev_cache.entradas[pos].clone();
+        // Uso reciente al final (desalojo por antiguedad de uso).
+        let entrada = self.ev_cache.entradas.remove(pos);
+        self.ev_cache.entradas.push(entrada);
+        if Self::evidencia_have(a).iter().any(|h| sha.starts_with(h.as_str())) {
+            self.ev_cache.hits_cliente += 1;
+            self.ev_cache.bytes_omitidos += bytes;
+            self.guardar_cache_evidencias();
+            return Some((200, self.evidencia_omitida(&sha, bytes, r_ev)));
+        }
+        match self.evidencia_leer(&sha) {
+            Some(mut payload) => {
+                self.ev_cache.hits += 1;
+                self.guardar_cache_evidencias();
+                payload["r"] = json!(rev);
+                payload["cache"] = json!("hit");
+                payload["ev"] = json!([sha, bytes, 1, r_ev]);
+                Some((200, payload))
+            }
+            None => {
+                // Payload guardado corrupto/ausente: se retira la
+                // entrada y se recalcula (evidencia_guardar marca
+                // cache=3 reparada); nunca se sirve lo dudoso.
+                self.ev_cache.corruptas += 1;
+                self.ev_cache.entradas.retain(|(k, _, _, _)| *k != clave);
+                self.guardar_cache_evidencias();
+                None
+            }
+        }
+    }
+
+    /// Guarda el payload recien calculado (solo 200) y lo devuelve
+    /// con ev; si el cliente ya lo tenia (have casa con el sha
+    /// calculado), se omite el reenvio igualmente.
+    fn evidencia_guardar(
+        &mut self,
+        c: &str,
+        a: &Value,
+        code: u16,
+        payload: Value,
+    ) -> (u16, Value) {
+        if code != 200 {
+            return (code, payload);
+        }
+        let rev = self.session.status().revision;
+        let mut canon = payload;
+        if let Some(o) = canon.as_object_mut() {
+            for k in ["m", "latency_ms", "c", "r", "ev", "omitido", "cache"] {
+                o.remove(k);
+            }
+        }
+        let bytes = serde_json::to_vec(&canon).unwrap_or_default();
+        let sha = sha256_hex(&bytes);
+        let clave = self.clave_evidencia(c, a);
+        let cache = douno_core::evidencia_cache::CacheEvidencias::nueva(
+            self.dir_evidencias());
+        let reparada = matches!(cache.obtener(&sha),
+            douno_core::evidencia_cache::ResultadoCache::Corrupta(_));
+        // Unica cache de almacenamiento (core, compartida con el
+        // nativo): payload bajo su propio sha, verificacion y poda
+        // por presupuesto alli; aqui solo indice clave->sha y stats.
+        let guardada = match cache.guardar(&sha, &canon) {
+            Ok(_) => true,
+            Err(e) => {
+                self.persistencia_error = Some(format!(
+                    "evidencia {sha} no guardada en cache: {e}"));
+                false
+            }
+        };
+        if guardada {
+            self.ev_cache.entradas.retain(|(k, _, _, _)| *k != clave);
+            self.ev_cache
+                .entradas
+                .push((clave, sha.clone(), bytes.len() as u64, rev));
+            while self.ev_cache.entradas.len() > MAX_EVIDENCIAS {
+                let (_, sha_vieja, _, _) = self.ev_cache.entradas.remove(0);
+                if !self.ev_cache.entradas.iter().any(|(_, s, _, _)| *s == sha_vieja) {
+                    cache.borrar(&sha_vieja);
+                }
+            }
+        }
+        self.ev_cache.misses += 1;
+        if guardada && Self::evidencia_have(a).iter()
+            .any(|h| sha.starts_with(h.as_str())) {
+            self.ev_cache.hits_cliente += 1;
+            self.ev_cache.bytes_omitidos += bytes.len() as u64;
+            self.guardar_cache_evidencias();
+            return (200, self.evidencia_omitida(&sha, bytes.len() as u64, rev));
+        }
+        self.guardar_cache_evidencias();
+        let mut v = canon;
+        v["r"] = json!(rev);
+        v["cache"] = json!(if !guardada {
+            "no guardada (ver persistencia_error)".to_string()
+        } else if reparada {
+            "corrupta: reparada (re-medida)".to_string()
+        } else {
+            "miss".to_string()
+        });
+        v["ev"] = json!([sha, bytes.len(), if reparada { 3 } else { 0 }, rev]);
+        (200, v)
+    }
+}
 
 // ------------------------------------------------------------ ECAP
 
@@ -3819,6 +4650,7 @@ fn contrato_compartido() -> Value {
         "color_programs": mc::COLOR_PROGRAMS.iter().map(|(d, r)| json!([d, r])).collect::<Vec<_>>(),
         "reglas": mc::JOURNAL_RULES.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
         "percepcion": mc::PERCEPTION_LEVELS.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+        "voces": douno_core::voz_catalogo::catalogo_json(),
     })
 }
 
@@ -4117,6 +4949,8 @@ fn cap_info(c: &str) -> Value {
         let (lim, alt) = match c {
             "co.adj" => ("exposure/ev [-8,8]; saturacion/contraste [0,4]; temperatura [1000,20000]K; resto num finito |v|<=1e9, text<=4096, nums<=1024",
                          "valor fuera de rango: acota al limite o divide en pasos; tgt clip:N para no tocar todo"),
+            "au.voice" => ("abierto: cualquier catalogo_id/mezcla/emocion/acento/extra; velocidad util [0.5,2] y semitonos [-12,12] se acotan con ajuste declarado en el recibo, nunca rechazo por tipo de voz; catalogo 20 en GET /api/ai/catalog voces[]",
+                         "sin modelo Kokoro instalado suena fallback formantes declarado (EDIT_KOKORO_DIR para instalar ~116MB Apache-2.0); dry_run muestra perfil+backend sin sintetizar"),
             "au.adj" => ("gain_db [-60,24]; pan [-1,1]; lufs [-40,0]; resto como co.adj",
                          "gain fuera: usa mezcla/bus o normaliza; tgt bus:x/track:N"),
             "mo.adj" => ("opacidad [0,1]; resto num finito; keyframes como nums[]",
@@ -4236,7 +5070,11 @@ enum OpPlan {
         out: String,
         preset: Option<String>,
         draft: Option<bool>,
+        cola: Option<Value>,
     },
+    /// au.voice: params journalados como Cmds + síntesis con
+    /// recibo tras el commit (nunca antes: atomicidad del plan).
+    Voz { cmds: Vec<Command>, args: Value },
     Abst(String),
     Err(String),
 }
@@ -4480,7 +5318,9 @@ fn importar_asset(path: &Path, id: Option<String>, sim: &Project) -> Result<Comm
 fn campos_tipados(a: &Value, nombres: &[&str]) -> Vec<(String, Value)> {
     let mut out: Vec<(String, Value)> = Vec::new();
     let mut push = |k: &str, v: &Value| {
-        let v = if v.is_object() {
+        let v = if v.is_object()
+            || v.as_array().is_some_and(|xs| xs.iter().any(|x| !x.is_number()))
+        {
             json!(v.to_string())
         } else {
             v.clone()
@@ -4504,9 +5344,9 @@ fn campos_tipados(a: &Value, nombres: &[&str]) -> Vec<(String, Value)> {
     out
 }
 
-const CAMPOS_LAYER: &[&str] = &["tipo", "color", "color2", "opacidad", "x", "y", "ancho", "alto", "texto", "inicio", "fin", "duracion", "rotacion", "blend", "radio", "grosor", "densidad", "angulo"];
+const CAMPOS_LAYER: &[&str] = &["tipo", "color", "color2", "opacidad", "x", "y", "ancho", "alto", "texto", "inicio", "fin", "duracion", "rotacion", "blend", "radio", "grosor", "densidad", "angulo", "precomp", "desplazamiento_tiempo", "escala_tiempo"];
 const CAMPOS_NODE: &[&str] = &["tipo", "cantidad", "color", "pluma", "x", "y", "ancho", "alto", "umbral", "suavidad", "invertir", "radio", "inicio", "fin", "duracion"];
-const CAMPOS_OBJ: &[&str] = &["primitiva", "material", "color", "pos", "escala", "rotacion", "inicio", "fin", "duracion", "opacidad", "radio", "alto", "tamano", "metalness", "roughness", "emisivo"];
+const CAMPOS_OBJ: &[&str] = &["primitiva", "material", "color", "pos", "escala", "rotacion", "inicio", "fin", "duracion", "opacidad", "radio", "alto", "tamano", "metalness", "roughness", "emisivo", "seleccion", "modificadores"];
 const CAMPOS_FX: &[&str] = &["cantidad", "color", "pluma", "x", "y", "ancho", "alto", "umbral", "suavidad", "invertir", "radio", "inicio", "fin", "duracion"];
 
 /// Operaciones semánticas que el catálogo IA/shell expone por
@@ -4954,10 +5794,11 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
         "jr.undo" => OpPlan::Journal("undo"),
         "jr.redo" => OpPlan::Journal("redo"),
         "jr.snap" => OpPlan::Journal("snapshot"),
-        "ex.out" if arg_str(a, &["out", "salida"]).is_some() => OpPlan::Entrega {
+        "ex.out" if arg_str(a, &["out", "salida"]).is_some() || arg(a, &["cola"]).is_some() => OpPlan::Entrega {
             out: arg_str(a, &["out", "salida"]).unwrap_or_default().to_string(),
             preset: arg_str(a, &["preset"]).map(str::to_string),
             draft: arg_bool(a, &["draft", "borrador"]),
+            cola: arg(a, &["cola"]).cloned(),
         },
         "co.adj" | "au.adj" | "mo.adj" | "vx.adj" | "d3.adj" | "ex.out" => {
             let domain = match c {
@@ -4984,7 +5825,14 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
             if let Err(e) = target_existe(sim, &tgt) {
                 return OpPlan::Err(e);
             }
-            match set_param_cmd(domain, &tgt, n, v) {
+            let v = if v.is_object()
+                || v.as_array().is_some_and(|xs| xs.iter().any(|x| !x.is_number()))
+            {
+                json!(v.to_string())
+            } else {
+                v.clone()
+            };
+            match set_param_cmd(domain, &tgt, n, &v) {
                 Ok(cmd) => OpPlan::Cmd(cmd),
                 Err(e) => OpPlan::Err(e),
             }
@@ -5006,6 +5854,11 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
                 Err(m) => OpPlan::Err(m),
             }
         }
+        "au.voice" => match ecap_mutation_cmds(c, a, sim) {
+            Ok(cmds) => OpPlan::Voz { cmds, args: a.clone() },
+            Err((true, m)) => OpPlan::Abst(m),
+            Err((false, m)) => OpPlan::Err(m),
+        },
         // Mutaciones ECAP: entran en el plan atómicas con ed.*/param.
         "research.note" | "ref.profile" | "ref.set" | "intent.set" | "sem.set" | "plan.set"
         | "mem.set" | "budget.set" | "rev.delta" => match ecap_mutation_cmds(c, a, sim) {
@@ -5647,12 +6500,12 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(cat["v"], json!(1));
         let ops = cat["ops"].as_array().unwrap();
-        assert_eq!(ops.len(), 41);
+        assert_eq!(ops.len(), 42); // +au.voice (Kokoro abierto)
         let mut codigos: Vec<&str> = ops.iter().map(|o| o["c"].as_str().unwrap()).collect();
         codigos.sort_unstable();
         codigos.dedup();
         assert_eq!(codigos.len(), ops.len(), "códigos únicos");
-        for esperado in ["ed.split", "ed.rm", "jr.undo", "co.adj", "ex.out", "ed.dup", "ed.mark", "ed.trans", "ed.speed", "ed.sel", "fx.add", "fx.byp", "mo.kf", "mo.layer", "sub.cue", "au.bus", "vx.node", "d3.obj", "ed.trk-", "ed.rename", "au.trk", "ed.import", "ed.lift", "ed.extract", "org.tag", "org.save"] {
+        for esperado in ["ed.split", "ed.rm", "jr.undo", "co.adj", "ex.out", "ed.dup", "ed.mark", "ed.trans", "ed.speed", "ed.sel", "fx.add", "fx.byp", "mo.kf", "mo.layer", "sub.cue", "au.bus", "vx.node", "d3.obj", "ed.trk-", "ed.rename", "au.trk", "ed.import", "ed.lift", "ed.extract", "org.tag", "org.save", "au.voice"] {
             assert!(codigos.contains(&esperado), "falta {esperado}");
         }
         for o in ops {
@@ -5730,6 +6583,152 @@ mod tests {
         assert!(d["why"].as_str().unwrap().contains("no delta fingido"), "{d}");
         assert!(d["tr"].is_array());
         drop(p);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn delta_compacto_reversible_completo_e_idempotente() {
+        // Viejo/nuevo a mano cubriendo TODAS las entradas del diff:
+        // pf/as/ctx/meta/sel, tr+/tr-/tr~, c+/c-/c~, pm+/pm~/pm-
+        // (hasta vaciar pm en el camino de vuelta), trord/cord/pmord.
+        let mut viejo = json!({"v":1,"ok":1,"r":3,"h":"aaaaaaaa","u":1,"rd":0,
+            "pf":[1920,1080,30,1],"sel":null,"as":["a1","a2"],
+            "tr":[[1,"v",[[101,0,0,90,0,0],[102,1,90,90,0,1]]],
+                  [2,"a",[[201,1,0,180,0,0]]],
+                  [3,"a",[]]],
+            "abn":2,"ctx":null,"meta":"antes",
+            "pm":[["color|proyecto|exposure",0.0],["intent|proyecto|meta","antes"]]});
+        viejo["sh"] = json!(hash_estado(&viejo));
+        let mut nuevo = json!({"v":1,"ok":1,"r":5,"h":"bbbbbbbb","u":2,"rd":1,
+            "pf":[1280,720,30,1],"sel":102,"as":["a2","a1","a3"],
+            "tr":[[2,"v",[[202,2,0,60,0,0],[201,1,60,120,0,0]]],
+                  [1,"v",[[102,1,90,45,10,0],[103,2,135,45,0,0]]],
+                  [4,"a",[[401,2,0,180,0,0]]]],
+            "abn":4,"ctx":{"ws":"color"},"meta":"despues",
+            "pm":[["intent|proyecto|meta","despues"],
+                  ["audio|proyecto|gain_db",-3.0]]});
+        nuevo["sh"] = json!(hash_estado(&nuevo));
+        let delta = json!({"r":5,"h":"bbbbbbbb","u":2,"rd":1,"abn":4,
+                           "sh":nuevo["sh"],"ch":diff_compacto(&viejo,&nuevo)});
+        let reconstruido = aplicar_delta_compacto(&viejo, &delta).unwrap();
+        assert_eq!(reconstruido, nuevo, "delta no reconstruye exacto: {delta}");
+        assert_eq!(reconstruido["sh"], delta["sh"]);
+        // Idempotente: aplicar otra vez no mueve nada.
+        assert_eq!(aplicar_delta_compacto(&reconstruido, &delta).unwrap(), nuevo);
+        // Camino de vuelta: pm se vacia y la clave desaparece.
+        let mut sin_pm = nuevo.clone();
+        sin_pm.as_object_mut().unwrap().remove("pm");
+        sin_pm["r"] = json!(6);
+        sin_pm["sh"] = json!(hash_estado(&sin_pm));
+        let delta2 = json!({"r":6,"h":sin_pm["h"],"u":2,"rd":1,"abn":4,
+                            "sh":sin_pm["sh"],"ch":diff_compacto(&nuevo,&sin_pm)});
+        let vuelta = aplicar_delta_compacto(&nuevo, &delta2).unwrap();
+        assert_eq!(vuelta, sin_pm);
+        assert!(vuelta.get("pm").is_none());
+        // Delta que no encaja con la base: None, no adivinanza.
+        let ajeno = json!({"r":9,"ch":[["c+",99,[1,0,0,1,0,0]]]});
+        assert!(aplicar_delta_compacto(&viejo, &ajeno).is_none());
+        let orden_ajeno = json!({"r":9,"ch":[["trord",[1,2,99]]]});
+        assert!(aplicar_delta_compacto(&viejo, &orden_ajeno).is_none());
+    }
+
+    #[test]
+    fn ia_delta_since_aplicable_verificado_con_sh() {
+        let (mut p, raiz) = puente_temp("ia-delta-sh");
+        let (_, st0) = get(&mut p, "/api/ai/state");
+        assert_eq!(st0["sh"].as_str().unwrap().len(), 16);
+        assert_eq!(st0["sh"], json!(hash_estado(&st0)));
+        post(&mut p, r#"{"kind":"edicion","label":"Cortar","op":{"type":"split","track":1,"id":101,"at_frame":450}}"#);
+        let (code, d) = get(&mut p, "/api/ai/state?since=0&ab=0");
+        assert_eq!(code, 200);
+        assert_eq!(d["delta"], json!(1));
+        let reconstruido = aplicar_delta_compacto(&st0, &d).unwrap();
+        let (_, st1) = get(&mut p, "/api/ai/state");
+        let mut esperado = st1.clone();
+        for k in ["m", "ab", "snap", "delta", "latency_ms"] {
+            esperado.as_object_mut().unwrap().remove(k);
+        }
+        assert_eq!(reconstruido, esperado);
+        assert_eq!(d["sh"], st1["sh"]);
+        // Sondeo sin cambio: delta vacio, mucho menor que snapshot.
+        let (_, vacio) = get(&mut p, "/api/ai/state?since=1");
+        assert_eq!(vacio["ch"].as_array().unwrap().len(), 0);
+        assert!(vacio["m"]["b"].as_u64().unwrap() < st1["m"]["b"].as_u64().unwrap(),
+            "delta vacio {vacio} no es menor que snapshot {st1}");
+        drop(p);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn cache_evidencias_sha256_persistente_entre_sesiones() {
+        let (mut p, raiz) = puente_temp("ev-cache");
+        let session_dir = p.session_dir.clone();
+        let shell = p.shell.clone();
+        // Primera vez: miss, payload + ev=[sha,bytes,0,r_ev].
+        let (code, r1) = post_ruta(&mut p, "/api/ai/ecap",
+            r#"{"c":"ref.get","a":{}}"#);
+        assert_eq!(code, 200, "{r1}");
+        let ev = r1["ev"].as_array().unwrap().clone();
+        let sha = ev[0].as_str().unwrap().to_string();
+        assert_eq!(sha.len(), 64);
+        assert_eq!(ev[2], json!(0), "primera vez miss: {r1}");
+        assert!(r1.get("firmas").is_some());
+        assert!(session_dir.join("evidencias").join(format!("{sha}.json")).is_file());
+        assert!(session_dir.join("evidencias/indice.json").is_file());
+        // El cliente declara have=sha16: no se reenvia el payload.
+        let cuerpo = format!(r#"{{"c":"ref.get","a":{{"have":["{}"]}}}}"#, &sha[..16]);
+        let (code, r2) = post_ruta(&mut p, "/api/ai/ecap", &cuerpo);
+        assert_eq!(code, 200, "{r2}");
+        assert_eq!(r2["omitido"], json!(1));
+        assert_eq!(r2["ev"][2], json!(2));
+        assert!(r2.get("firmas").is_none(), "have no reenvia: {r2}");
+        // Sin have: servida de cache sin recalcular (cache=1).
+        let (_, r3) = post_ruta(&mut p, "/api/ai/ecap", r#"{"c":"ref.get","a":{}}"#);
+        assert_eq!(r3["ev"][2], json!(1), "{r3}");
+        assert_eq!(r3["firmas"], r1["firmas"]);
+        // Percepcion por HTTP tambien cachea y omite con have.
+        let (_, perc1) = get(&mut p, "/api/ai/perception?lv=1");
+        let sha_perc = perc1["ev"][0].as_str().unwrap().to_string();
+        assert_eq!(perc1["ev"][2], json!(0), "{perc1}");
+        let (_, perc2) = get(&mut p,
+            &format!("/api/ai/perception?lv=1&have={}", &sha_perc[..16]));
+        assert_eq!(perc2["omitido"], json!(1), "{perc2}");
+        drop(p);
+        // Reinicio del puente (otra sesion): indice+payloads
+        // persisten; have sigue omitiendo y ev_sha recupera.
+        let session = abrir_o_crear(&session_dir).unwrap();
+        let mut p2 = Puente::nuevo(session, session_dir.clone(), shell, 0);
+        let (code, r4) = post_ruta(&mut p2, "/api/ai/ecap", &cuerpo);
+        assert_eq!(code, 200, "{r4}");
+        assert_eq!(r4["omitido"], json!(1), "have tras reinicio: {r4}");
+        let cuerpo_ev = format!(r#"{{"c":"ref.get","a":{{"ev_sha":"{sha}"}}}}"#);
+        let (code, r5) = post_ruta(&mut p2, "/api/ai/ecap", &cuerpo_ev);
+        assert_eq!(code, 200, "{r5}");
+        assert_eq!(r5["firmas"], r1["firmas"]);
+        assert_eq!(r5["ev"][2], json!(1));
+        // Stats en budget: hits/hits_cliente/misses contados.
+        let (_, b) = get(&mut p2, "/api/ai/budget");
+        let stats = b["ev_cache"].as_array().unwrap();
+        assert!(stats[0].as_u64().unwrap() >= 2, "entradas: {b}");
+        assert!(stats[2].as_u64().unwrap() >= 3, "hits_cliente: {b}");
+        assert!(stats[4].as_u64().unwrap() > 0, "bytes_omitidos: {b}");
+        // Corrupcion: el payload que no verifica su sha no se
+        // sirve; ev_sha abstiene nombrado y pedir sin ev_sha
+        // recalcula y repara (cache=3).
+        let ruta = session_dir.join("evidencias").join(format!("{sha}.json"));
+        std::fs::write(&ruta, b"{\"firmas\":\"falsas\"}").unwrap();
+        let (code, r6) = post_ruta(&mut p2, "/api/ai/ecap", &cuerpo_ev);
+        assert_eq!(code, 404, "{r6}");
+        assert!(r6["e"].as_str().unwrap().contains("corrupta"), "{r6}");
+        let (code, r7) = post_ruta(&mut p2, "/api/ai/ecap", r#"{"c":"ref.get","a":{}}"#);
+        assert_eq!(code, 200, "{r7}");
+        assert_eq!(r7["firmas"], r1["firmas"], "reparada recalculando: {r7}");
+        assert_eq!(r7["ev"][2], json!(3), "reparada declarada: {r7}");
+        // ev_sha desconocido: abstencion nombrada, no invento.
+        let (code, r8) = post_ruta(&mut p2, "/api/ai/ecap",
+            r#"{"c":"ref.get","a":{"ev_sha":"0000000000000000"}}"#);
+        assert_eq!(code, 404, "{r8}");
+        drop(p2);
         std::fs::remove_dir_all(raiz).unwrap();
     }
 
@@ -6750,103 +7749,110 @@ mod tests {
         std::fs::remove_dir_all(raiz).unwrap();
     }
 
-    #[test]
-    fn ex_out_entrega_real_con_recibo_y_consumo() {
-        // Sesión con material sintético real (no demo): Y4M+WAV.
-        let raiz = raiz_temp("ex-out");
-        let shell = raiz.join("index.html");
-        std::fs::write(&shell, "<!doctype html><title>shell</title>").unwrap();
-        let (w, h, frames) = (128usize, 72usize, 60usize);
-        let mut bytes = format!("YUV4MPEG2 W{w} H{h} F30:1 Ip A1:1 C420jpeg\n").into_bytes();
-        for _ in 0..frames {
-            bytes.extend(b"FRAME\n");
-            bytes.extend(vec![100u8; w * h]);
-            bytes.extend(vec![128u8; w * h / 4]);
-            bytes.extend(vec![128u8; w * h / 4]);
+    /// Puente con material sintético real (Y4M gris + WAV constante,
+    /// 128×72@30, 60 cuadros): base de ex.out/cola sin material externo.
+    fn puente_sintetico(nombre: &str) -> (Puente, PathBuf, PathBuf) {
+    // Sesión con material sintético real (no demo): Y4M+WAV.
+    let raiz = raiz_temp(nombre);
+    let shell = raiz.join("index.html");
+    std::fs::write(&shell, "<!doctype html><title>shell</title>").unwrap();
+    let (w, h, frames) = (128usize, 72usize, 60usize);
+    let mut bytes = format!("YUV4MPEG2 W{w} H{h} F30:1 Ip A1:1 C420jpeg\n").into_bytes();
+    for _ in 0..frames {
+        bytes.extend(b"FRAME\n");
+        bytes.extend(vec![100u8; w * h]);
+        bytes.extend(vec![128u8; w * h / 4]);
+        bytes.extend(vec![128u8; w * h / 4]);
+    }
+    let video = raiz.join("clip.y4m");
+    std::fs::write(&video, bytes).unwrap();
+    // WAV PCM16 estéreo 48k 2 s constante (cabecera canónica).
+    let wav = |path: &Path, valor: i16| {
+        let muestras = 96_000usize;
+        let datos = muestras * 4;
+        let mut b = Vec::new();
+        b.extend(b"RIFF");
+        b.extend(((36 + datos) as u32).to_le_bytes());
+        b.extend(b"WAVEfmt ");
+        b.extend(16u32.to_le_bytes());
+        b.extend(1u16.to_le_bytes());
+        b.extend(2u16.to_le_bytes());
+        b.extend(48_000u32.to_le_bytes());
+        b.extend(192_000u32.to_le_bytes());
+        b.extend(4u16.to_le_bytes());
+        b.extend(16u16.to_le_bytes());
+        b.extend(b"data");
+        b.extend((datos as u32).to_le_bytes());
+        for _ in 0..muestras * 2 {
+            b.extend(valor.to_le_bytes());
         }
-        let video = raiz.join("clip.y4m");
-        std::fs::write(&video, bytes).unwrap();
-        // WAV PCM16 estéreo 48k 2 s constante (cabecera canónica).
-        let wav = |path: &Path, valor: i16| {
-            let muestras = 96_000usize;
-            let datos = muestras * 4;
-            let mut b = Vec::new();
-            b.extend(b"RIFF");
-            b.extend(((36 + datos) as u32).to_le_bytes());
-            b.extend(b"WAVEfmt ");
-            b.extend(16u32.to_le_bytes());
-            b.extend(1u16.to_le_bytes());
-            b.extend(2u16.to_le_bytes());
-            b.extend(48_000u32.to_le_bytes());
-            b.extend(192_000u32.to_le_bytes());
-            b.extend(4u16.to_le_bytes());
-            b.extend(16u16.to_le_bytes());
-            b.extend(b"data");
-            b.extend((datos as u32).to_le_bytes());
-            for _ in 0..muestras * 2 {
-                b.extend(valor.to_le_bytes());
-            }
-            std::fs::write(path, b).unwrap();
-        };
-        let musica = raiz.join("musica.wav");
-        wav(&musica, 4000);
-        let mapa = |has_audio: bool| ClipMap {
+        std::fs::write(path, b).unwrap();
+    };
+    let musica = raiz.join("musica.wav");
+    wav(&musica, 4000);
+    let mapa = |has_audio: bool| ClipMap {
+        schema: SCHEMA,
+        hash: "sintetico".into(),
+        analyzer: "test ex.out".into(),
+        duration: 96_000,
+        motion: vec![],
+        scene_candidates: vec![],
+        voice_candidates: vec![],
+        has_audio,
+    };
+    let proyecto = Project {
+        schema: SCHEMA,
+        seed: 7,
+        tone: "test".into(),
+        profile: OutputProfile {
+            width: w as u32,
+            height: h as u32,
+            fps: Rational { num: 30, den: 1 },
+        },
+        music: musica,
+        music_map: MusicMap {
             schema: SCHEMA,
             hash: "sintetico".into(),
-            analyzer: "test ex.out".into(),
+            analyzer: "test".into(),
+            sample_rate: SR,
             duration: 96_000,
-            motion: vec![],
-            scene_candidates: vec![],
-            voice_candidates: vec![],
-            has_audio,
-        };
-        let proyecto = Project {
-            schema: SCHEMA,
-            seed: 7,
-            tone: "test".into(),
-            profile: OutputProfile {
-                width: w as u32,
-                height: h as u32,
-                fps: Rational { num: 30, den: 1 },
-            },
-            music: musica,
-            music_map: MusicMap {
-                schema: SCHEMA,
-                hash: "sintetico".into(),
-                analyzer: "test".into(),
-                sample_rate: SR,
-                duration: 96_000,
-                bpm: None,
-                confidence: 0.0,
-                meter_candidate: None,
-                beats: vec![],
-                energy: vec![],
-                sections: vec![],
-            },
-            assets: vec![Asset {
-                id: "video".into(),
-                path: video,
-                map: mapa(false),
+            bpm: None,
+            confidence: 0.0,
+            meter_candidate: None,
+            beats: vec![],
+            energy: vec![],
+            sections: vec![],
+        },
+        assets: vec![Asset {
+            id: "video".into(),
+            path: video,
+            map: mapa(false),
+        }],
+        tracks: vec![Track {
+            id: 1,
+            kind: TrackKind::Video,
+            clips: vec![Clip {
+                id: 101,
+                asset_id: "video".into(),
+                start_frame: 0,
+                frames: 60,
+                source_start: 0,
+                locked: false,
             }],
-            tracks: vec![Track {
-                id: 1,
-                kind: TrackKind::Video,
-                clips: vec![Clip {
-                    id: 101,
-                    asset_id: "video".into(),
-                    start_frame: 0,
-                    frames: 60,
-                    source_start: 0,
-                    locked: false,
-                }],
-            }],
-            commands: vec![],
-            notes: vec![],
-            params: Default::default(),
-        };
-        let session_dir = raiz.join("sesion");
-        let session = Session::create(&session_dir, proyecto).unwrap();
-        let mut p = Puente::nuevo(session, session_dir.clone(), shell, 0);
+        }],
+        commands: vec![],
+        notes: vec![],
+        params: Default::default(),
+    };
+    let session_dir = raiz.join("sesion");
+    let session = Session::create(&session_dir, proyecto).unwrap();
+        let p = Puente::nuevo(session, session_dir.clone(), shell, 0);
+        (p, raiz, session_dir)
+    }
+
+    #[test]
+    fn ex_out_entrega_real_con_recibo_y_consumo() {
+        let (mut p, raiz, session_dir) = puente_sintetico("ex-out");
         // Params que deben consumirse en la entrega.
         let (code, r) = post_ruta(
             &mut p,
@@ -6895,6 +7901,89 @@ mod tests {
             r#"{"base_rev":1,"ops":[{"c":"ex.out","a":{"out":"../fuera.y4m"}}]}"#,
         );
         assert_eq!(code, 422);
+        drop(p);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn ex_out_cola_journalada_y_explicita_con_recuperacion() {
+        let (mut p, raiz, session_dir) = puente_sintetico("ex-cola");
+        // Cola journalada como param (array de objetos -> texto JSON).
+        let (code, r) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":0,"ops":[{"c":"au.adj","a":{"n":"lufs","v":-30}},{"c":"ex.out","a":{"n":"cola","v":[{"out":"uno.y4m","preset":"master_y4m_wav","draft":true},{"out":"dos.y4m","preset":"master_y4m_wav","draft":true}]}}]}"#,
+        );
+        assert_eq!(code, 200, "{r}");
+        // Dry: la cola journalada se declara sin renderizar.
+        let (code, r) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":1,"dry_run":true,"ops":[{"c":"ex.out","a":{"cola":true}}]}"#,
+        );
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["n"][0]["cola_journalada"], json!(2), "{r}");
+        assert!(!session_dir.join("entregas/uno.y4m").exists());
+        // Ejecución real de la journalada.
+        let (code, r) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":1,"ops":[{"c":"ex.out","a":{"cola":true}}]}"#,
+        );
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["entrega"]["hechos"], json!(2), "{r}");
+        assert_eq!(r["entrega"]["recuperados"], json!(0), "{r}");
+        assert!(session_dir.join("entregas/uno.y4m").is_file());
+        assert!(session_dir.join("entregas/dos.y4m.recibo.json").is_file());
+        assert!(session_dir.join("entregas/cola-entrega.json").is_file());
+        // Repetir: manifiesto verificado por sha256, no re-renderiza.
+        let (code, r) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":1,"ops":[{"c":"ex.out","a":{"cola":true}}]}"#,
+        );
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["entrega"]["recuperados"], json!(2), "{r}");
+        // Cola explícita en la op, sin journalar.
+        let (code, r) = post_ruta(
+            &mut p,
+            "/api/ai/plan",
+            r#"{"base_rev":1,"ops":[{"c":"ex.out","a":{"cola":[{"out":"tres.y4m","preset":"master_y4m_wav","draft":true}]}}]}"#,
+        );
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["entrega"]["hechos"], json!(1), "{r}");
+        assert!(session_dir.join("entregas/tres.y4m").is_file());
+        drop(p);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn percepcion_cache_evidencias_miss_hit_corrupta() {
+        let (mut p, raiz) = puente_temp("perc-cache");
+        let (code, v) = get(&mut p, "/api/ai/perception?lv=0");
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["cache"], json!("miss"), "{v}");
+        let (code, v) = get(&mut p, "/api/ai/perception?lv=0");
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["cache"], json!("hit"), "{v}");
+        // Otro nivel: otra clave, miss (no hit incorrecto).
+        let (_, v) = get(&mut p, "/api/ai/perception?lv=1");
+        assert_eq!(v["cache"], json!("miss"), "{v}");
+        // Corromper la caché en disco: se nombra y se re-mide.
+        let evidencias = raiz.join("sesion/evidencias");
+        let entradas: Vec<_> = std::fs::read_dir(&evidencias).unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path())).collect();
+        assert_eq!(entradas.len(), 3, "indice + 2 payloads: {entradas:?}");
+        for entrada in &entradas {
+            std::fs::write(entrada, b"basura").unwrap();
+        }
+        let (_, v) = get(&mut p, "/api/ai/perception?lv=0");
+        assert!(
+            v["cache"].as_str().unwrap().starts_with("corrupta:"),
+            "{v}"
+        );
+        let (_, v) = get(&mut p, "/api/ai/perception?lv=0");
+        assert_eq!(v["cache"], json!("hit"), "{v}");
         drop(p);
         std::fs::remove_dir_all(raiz).unwrap();
     }
@@ -7209,6 +8298,58 @@ mod tests {
         assert_eq!(r["total"], json!(0), "ambos assets usados: {r}");
         let (code, _) = ecap(&mut p, r#"{"c":"org.query","a":{"coleccion":"no-existe"}}"#);
         assert_eq!(code, 404);
+        drop(p);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn au_voice_abierta_journala_sintetiza_recibo_y_undo() {
+        let (mut p, raiz) = puente_temp("au-voice");
+        // Catálogo: 20 voces + backend declarado.
+        let (code, cat) = get(&mut p, "/api/ai/catalog");
+        assert_eq!(code, 200);
+        assert_eq!(cat["voces"]["voces"].as_array().unwrap().len(), 20, "{cat}");
+        assert!(cat["ops"].as_array().unwrap().iter().any(|o| o["c"] == json!("au.voice")));
+        // Voz inventada, mezcla libre, emoción libre, extremos y
+        // extra: journala + WAV + recibo, sin rechazo por tipo.
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan",
+            r#"{"base_rev":0,"ops":[{"c":"au.voice","a":{
+                "catalogo_id":"mi-voz-2099",
+                "mezcla":{"inventada":2,"ef_dora":1},
+                "velocidad":9.5,"semitonos":-40,
+                "emocion":"melancolía cósmica","acento":"marciano",
+                "texto":"Hola, soy una voz abierta.","out":"mi-voz.wav",
+                "campo_raro":{"x":1}}}]}"#);
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["applied"], json!(1), "{r}");
+        assert_eq!(r["voz"]["sintetizado"], json!(1), "{r}");
+        assert!(matches!(r["voz"]["backend"].as_str(), Some("kokoro") | Some("fallback_formantes")), "{r}");
+        if r["voz"]["backend"] == json!("fallback_formantes") {
+            assert!(r["voz"]["motivo_fallback"].is_string(), "{r}");
+        }
+        let archivo = r["voz"]["archivo"].as_str().unwrap().to_string();
+        assert!(std::path::Path::new(&archivo).is_file());
+        assert!(std::path::Path::new(r["voz"]["recibo"].as_str().unwrap()).is_file());
+        let params = &p.session.project().params;
+        assert_eq!(params["voz|proyecto|catalogo_id"], ParamValue::Text { v: "mi-voz-2099".into() });
+        assert_eq!(params["voz|proyecto|velocidad"], ParamValue::Num { v: 2.0 });
+        assert_eq!(params["voz|proyecto|semitonos"], ParamValue::Num { v: -12.0 });
+        assert!(params.contains_key("voz|proyecto|mezcla:inventada"));
+        assert!(params["voz|proyecto|perfil_json"].clone() != ParamValue::Text { v: String::new() });
+        // Undo quita el perfil journalado exacto (el WAV queda
+        // como archivo con recibo, declarado: no se borra material).
+        let rev = p.session.status().revision;
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan",
+            &format!(r#"{{"base_rev":{rev},"ops":[{{"c":"jr.undo","a":{{}}}}]}}"#));
+        assert_eq!(code, 200, "{r}");
+        assert!(!p.session.project().params.keys().any(|k| k.starts_with("voz|")));
+        // Perfil de catálogo sin texto: journala y declara backend.
+        let rev = p.session.status().revision;
+        let (code, r) = ecap(&mut p, &format!(
+            r#"{{"c":"au.voice","base_rev":{rev},"a":{{"catalogo_id":"douno-cine","semitonos":2}}}}"#));
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["voz"]["sintetizado"], json!(0), "{r}");
+        assert_eq!(r["voz"]["perfil"]["mezcla_spec"], json!("em_santa:0.6000,am_onyx:0.4000"));
         drop(p);
         std::fs::remove_dir_all(raiz).unwrap();
     }

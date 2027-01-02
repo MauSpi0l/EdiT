@@ -140,6 +140,27 @@ pub enum Edit {
     PositionVideo { id:String, track:String, start_frame:i64, prefix:String },
     SetConnection { child:String, parent:Option<String>, offset:i64 },
     MoveVideoPolicy { id:String, track:String, start_frame:i64, policy:super::editorial_tools::Policy, sync:Vec<String>, prefix:String },
+    /// Lift de rango multipista (`ed.lift`): quita [start,end) en las
+    /// pistas nombradas dejando hueco; parte clips en los bordes
+    /// (derecha con id `{prefix}:v:{n}`), diálogo enlazado y títulos
+    /// del clip siguen al clip. Extract es `RippleRange` (cierra).
+    LiftRange { prefix:String, start:i64, end:i64, tracks:Vec<String> },
+    /// Duplicar clip (`ed.dup`) en destino libre: copia vídeo +
+    /// diálogo enlazado (`a:{new_id}`) + títulos propios y efectos
+    /// color/motion/roto/título re-ligados al nuevo id; la copia
+    /// nace desbloqueada. Matte/projective abstienen nombrados.
+    DuplicateVideo { id:String, new_id:String, track:String, start_frame:i64 },
+    /// Quitar pista con sus clips (`ed.trk-`): títulos propios se van
+    /// con su clip, el compañero enlazado superviviente se desenlaza
+    /// (declarado), bloqueados/storyline/conexiones abstienen.
+    RemoveTrack { track:String },
+    /// Renombrar pista (`ed.rename`): nombre visible en el documento
+    /// (`Track.name`), identidad `id` intacta; `None` lo retira.
+    RenameTrack { track:String, name:Option<String> },
+    /// Selección/playhead compartidos (`ed.sel`): params
+    /// `proyecto|proyecto|selection|playhead` journalados (misma
+    /// clave que el puente), leídos en status/percepción.
+    SetSelection { #[serde(default)] selection:Option<String>, #[serde(default)] clear_selection:bool, #[serde(default)] playhead:Option<i64> },
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -244,16 +265,26 @@ pub fn apply(document: &migration::Document, ops: &[Edit]) -> Result<migration::
     if ops.len() != 1 && ops.iter().any(|o| matches!(o, Edit::SetLocked { .. }|Edit::SetTrackLocked{..}|Edit::SetRotoMask{..}|Edit::SetRasterMask{..}|Edit::SetContourMask{..})) { return Err(err("Lock/unlock must be its own transaction")); }
     let splice_batch_transitions=matches!(ops.first(),Some(Edit::SpliceBatch{..}))
         && ops[1..].iter().all(|op|matches!(op,Edit::SetTransition{..}));
-    if ops.len()!=1 && !splice_batch_transitions && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SpliceBatch{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..}|Edit::ReplaceWithDerivative{..}|Edit::RippleRange{..}|Edit::CompactTrack{..}|Edit::MoveVideoPolicy{..}|Edit::ActivateSequence{..}|Edit::DuplicateSequence{..}|Edit::PermuteVideo{..}|Edit::StackVideo{..}|Edit::CameraCuts{..}|Edit::ChangeCamera{..}|Edit::SetPrimaryStoryline{..}|Edit::SetConnection{..}|Edit::PositionVideo{..}|Edit::ApplyPrimitivePlan{..})){return Err(err("Advanced trim must be its own transaction"))}
+    if ops.len()!=1 && !splice_batch_transitions && !super::editorial::parallel_cut(ops) && ops.iter().any(|op|matches!(op,Edit::Assembly{..}|Edit::Splice{..}|Edit::SpliceBatch{..}|Edit::SetSequenceRate{..}|Edit::SplitVideo{..}|Edit::SlipVideo{..}|Edit::RollVideo{..}|Edit::SlideVideo{..}|Edit::RippleVideo{..}|Edit::RippleStartVideo{..}|Edit::ReplaceVideo{..}|Edit::ReplaceWithDerivative{..}|Edit::RippleRange{..}|Edit::CompactTrack{..}|Edit::MoveVideoPolicy{..}|Edit::ActivateSequence{..}|Edit::DuplicateSequence{..}|Edit::PermuteVideo{..}|Edit::StackVideo{..}|Edit::CameraCuts{..}|Edit::ChangeCamera{..}|Edit::SetPrimaryStoryline{..}|Edit::SetConnection{..}|Edit::PositionVideo{..}|Edit::ApplyPrimitivePlan{..}|Edit::LiftRange{..}|Edit::DuplicateVideo{..}|Edit::RemoveTrack{..})){return Err(err("Advanced trim must be its own transaction"))}
     document.check_edit()?;
     // Protegidos ECAP en TODA ruta nativa (como el puente): un lote
     // que toca una variable protegida abstiene entero, sin revisión.
     // Cambiar la propia lista (intent|proyecto|protegidos) es la
     // única excepción, vía intent.set.
-    if ops.iter().any(|o| matches!(o, Edit::SetParam{..})) {
+    if ops.iter().any(|o| matches!(o, Edit::SetParam{..}|Edit::SetSelection{..})) {
         let params = super::params_ecap::params(document)?;
         for op in ops {
-            if let Edit::SetParam{domain,target,name,..} = op {
+            let claves: Vec<(&str,&str,&str)> = match op {
+                Edit::SetParam{domain,target,name,..} => vec![(domain,target,name)],
+                Edit::SetSelection{selection,clear_selection,playhead} => {
+                    let mut v = vec![];
+                    if selection.is_some() || *clear_selection { v.push(("proyecto","proyecto","selection")); }
+                    if playhead.is_some() { v.push(("proyecto","proyecto","playhead")); }
+                    v
+                }
+                _ => vec![],
+            };
+            for (domain,target,name) in claves {
                 if douno_core::ecap::toca_protegida(&params, domain, target, name) {
                     return Err(err(format!("abstención declarada: {domain}|{target}|{name} está protegida (intent.set prot)")));
                 }
@@ -364,6 +395,48 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::SpliceBatch{plans}=>splice::apply_splice_batch(d,plans)?,
             Edit::SetTrackLocked{track,locked}=>ranges::set_lock(d,track,*locked)?,
             Edit::RippleRange{prefix,start,end,tracks}=>ranges::ripple_range(d,prefix,*start,*end,tracks)?,
+            Edit::LiftRange{prefix,start,end,tracks}=>ranges::lift_range(d,prefix,*start,*end,tracks)?,
+            Edit::DuplicateVideo{id,new_id,track,start_frame}=>ranges::duplicate_video(d,id,new_id,track,*start_frame)?,
+            Edit::RemoveTrack{track}=>ranges::remove_track(d,track)?,
+            Edit::RenameTrack{track,name}=>{
+                let name = match name {
+                    Some(n) => {
+                        let n = n.trim().to_string();
+                        if n.is_empty() || n.chars().count() > 128 || n.chars().any(char::is_control) {
+                            return Err(err("rename_track: nombre 1..128 sin controles (null retira el nombre)"));
+                        }
+                        Some(n)
+                    }
+                    None => None,
+                };
+                let t = d.sequence.tracks.iter_mut().find(|t| &t.id == track)
+                    .ok_or_else(|| err(format!("rename_track: pista desconocida {track}")))?;
+                t.name = name;
+            }
+            Edit::SetSelection{selection,clear_selection,playhead}=>{
+                if selection.is_none() && !clear_selection && playhead.is_none() {
+                    return Err(err("set_selection necesita selection, clear_selection o playhead"));
+                }
+                if selection.is_some() && *clear_selection {
+                    return Err(err("set_selection: selection y clear_selection se excluyen"));
+                }
+                if let Some(id) = selection {
+                    if !d.sequence.tracks.iter().any(|t| t.items.iter().any(|i| &i.id == id)) {
+                        return Err(err(format!("set_selection: clip desconocido {id}")));
+                    }
+                    super::params_ecap::escribir(d, "proyecto", "proyecto", "selection",
+                        Some(&douno_core::ParamValue::Text{v:id.clone()}))?;
+                } else if *clear_selection {
+                    super::params_ecap::escribir(d, "proyecto", "proyecto", "selection", None)?;
+                }
+                if let Some(f) = playhead {
+                    if !(0..=d.sequence.frames).contains(f) {
+                        return Err(err(format!("set_selection: playhead {f} fuera de 0..={}", d.sequence.frames)));
+                    }
+                    super::params_ecap::escribir(d, "proyecto", "proyecto", "playhead",
+                        Some(&douno_core::ParamValue::Num{v:*f as f64}))?;
+                }
+            }
             Edit::CompactTrack{track}=>ranges::compact(d,track)?,
             Edit::CreateSubclip{id,asset,name,source_in,source_out}=>super::organization::create_subclip(d,id,asset,name,*source_in,*source_out)?,
             Edit::RemoveSubclip{id}=>super::organization::remove_subclip(d,id)?,
@@ -490,7 +563,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             }
             Edit::AddDialogueTrack { id } => {
                 if !valid_id(id)||d.sequence.tracks.len()>=64||d.sequence.tracks.iter().any(|t|t.id==*id){return Err(err("Invalid or duplicate audio track"))}
-                d.sequence.tracks.push(Track{id:id.clone(),role:Role::Dialogue,items:vec![]});
+                d.sequence.tracks.push(Track{id:id.clone(),name:None,role:Role::Dialogue,items:vec![]});
             }
             Edit::ReorderVideoTrack { id, position } => {
                 let slots:Vec<usize>=d.sequence.tracks.iter().enumerate().filter_map(|(i,t)|(t.role==Role::Video).then_some(i)).collect();
@@ -553,7 +626,7 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                 if !valid_id(id) || d.sequence.tracks.len() >= 64 || d.sequence.tracks.iter().any(|t| &t.id == id) { return Err(err("Invalid or duplicate track, or track budget exceeded")); }
                 // Append above existing video tracks (other roles retain their relative order).
                 let at = d.sequence.tracks.iter().rposition(|t| t.role == Role::Video).map_or(0, |i| i+1);
-                d.sequence.tracks.insert(at, Track { id: id.clone(), role: Role::Video, items: vec![] });
+                d.sequence.tracks.insert(at, Track { id: id.clone(), name: None, role: Role::Video, items: vec![] });
             }
             Edit::SetLocked { id, locked } => {
                 let ids = related(d,id)?;
@@ -621,7 +694,12 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
                     let mut added=Vec::new();
                     for item in &mut t.items {
                         if !ids.contains(&item.id){continue}
-                        if item.locked||(item.id!=*id&&!item.effects.is_empty()){return Err(err("Grupo bloqueado o con efectos vinculados incompatibles"))}
+                        // Titulo propio con solo title-style viaja con el
+                        // split (se queda o se re-posee); matte/otros
+                        // efectos vinculados siguen rechazando.
+                        let titulo_simple=matches!(&item.source,Source::Composition(_))
+                            &&item.effects.iter().all(|e|d.effects.get(e).is_some_and(|x|x.domain=="title_style_v1"));
+                        if item.locked||(item.id!=*id&&!item.effects.is_empty()&&!titulo_simple){return Err(err("Grupo bloqueado o con efectos vinculados incompatibles"))}
                         if let Source::Composition(c)=&item.source {
                             if item.timeline.start.ticks<*at_frame && item.timeline.end_exclusive.ticks>*at_frame{return Err(err("Split would cut an owned graphic"))}
                             if item.timeline.start.ticks>=*at_frame{reown.push(c.clone());}
@@ -1229,7 +1307,7 @@ fn create_title(d:&mut migration::Document,id:&str,owner:&str,text:&str,start:i6
  let comp=format!("title:{id}");let track=format!("graphic-track:{id}");if d.sequence.compositions.contains_key(&comp)||d.sequence.tracks.iter().any(|t|t.id==track){return Err(err("Duplicate title identity"))}
  let mut style=super::typography::kinetic::Style::default();style.font_sha256=Some(font_sha.to_ascii_lowercase());let op=Edit::SetTitleStyle{id:id.into(),style};let parameters=serde_json::to_value(&op)?;let digest=key(&parameters)?;let effect=format!("title-style:{id}");d.effects.insert(effect.clone(),migration::Effect{owner:id.into(),domain:"title_style_v1".into(),digest,parameters});
  d.sequence.compositions.insert(comp.clone(),douno_core::project_v2::Composition{text:text.into(),template:"center".into(),owner:owner.into()});
- d.sequence.tracks.push(Track{id:track,role:Role::Graphics,items:vec![douno_core::project_v2::Item{id:id.into(),source:Source::Composition(comp),timeline,source_range,linked_group:None,locked:false,effects:vec![effect]}]});Ok(())
+ d.sequence.tracks.push(Track{id:track,name:None,role:Role::Graphics,items:vec![douno_core::project_v2::Item{id:id.into(),source:Source::Composition(comp),timeline,source_range,linked_group:None,locked:false,effects:vec![effect]}]});Ok(())
 }
 fn move_title(d:&mut migration::Document,id:&str,start:i64,frames:i64)->Result<()>{
  let(t,i)=locate_graphic(d,id)?;let item=&d.sequence.tracks[t].items[i];let Source::Composition(comp)=&item.source else{return Err(err("Expected title"))};let owner=&d.sequence.compositions[comp].owner;let(rt,ri)=locate(d,owner)?;let v=&d.sequence.tracks[rt].items[ri];let(timeline,source_range)=title_range(d,start,frames)?;

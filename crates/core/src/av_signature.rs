@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 
 /// Versión del esquema de firma/registros AV Signature.
 pub const AV_SIG_V: u32 = 1;
-/// Caracteres por trozo de texto en params (límite motor: 4096).
+/// Caracteres por trozo de texto en params (troceo propio para
+/// consultas compactas; el límite del motor es mayor, ver
+/// `mcp_contract::MAX_TEXT_CHARS`).
 pub const TROZO_CHARS: usize = 3400;
 /// Topes por firma/registro: acotan tokens y journal.
 pub const MAX_EVIDENCIAS: usize = 128;

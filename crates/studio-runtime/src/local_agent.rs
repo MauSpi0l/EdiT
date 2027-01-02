@@ -109,8 +109,11 @@ fn tools()->Value{json!({"tools":[
  if args!=json!({}){return Err("Expected empty arguments".into())}
  let view=crate::commands::view(self.path()?)?;
  use douno_core::project_v2::Source;
- let tracks:Vec<_>=view.document.sequence.tracks.iter().map(|t|json!({"id":t.id,"role":t.role,"items":t.items.iter().map(|i|json!([i.id,i.timeline.start.ticks,i.timeline.end_exclusive.ticks,i.locked,match &i.source{Source::Media(sha)|Source::Loop(sha)=>json!(sha),Source::Composition(id)=>json!(format!("comp:{id}"))},i.source_range.start.ticks,i.effects.len()])).collect::<Vec<_>>()})).collect();
- let out=json!({"status":view.status,"frames":view.document.sequence.frames,"tracks":tracks,"item_columns":["id","start_frame","end_frame","locked","source_sha256","source_start","effects_n"],"writes_enabled":self.allow_edits,"contrato":douno_core::mcp_contract::digest(),"contrato_v":douno_core::mcp_contract::CONTRACT_V});
+ let tracks:Vec<_>=view.document.sequence.tracks.iter().map(|t|json!({"id":t.id,"name":t.name,"role":t.role,"items":t.items.iter().map(|i|json!([i.id,i.timeline.start.ticks,i.timeline.end_exclusive.ticks,i.locked,match &i.source{Source::Media(sha)|Source::Loop(sha)=>json!(sha),Source::Composition(id)=>json!(format!("comp:{id}"))},i.source_range.start.ticks,i.effects.len()])).collect::<Vec<_>>()})).collect();
+ let params=crate::params_ecap::params(&view.document).unwrap_or_default();
+ let selection=match params.get("proyecto|proyecto|selection"){Some(douno_core::ParamValue::Text{v})=>json!(v),_=>Value::Null};
+ let playhead=match params.get("proyecto|proyecto|playhead"){Some(douno_core::ParamValue::Num{v})=>json!(*v as i64),_=>Value::Null};
+ let out=json!({"status":view.status,"frames":view.document.sequence.frames,"selection":selection,"playhead":playhead,"tracks":tracks,"item_columns":["id","start_frame","end_frame","locked","source_sha256","source_start","effects_n"],"writes_enabled":self.allow_edits,"contrato":douno_core::mcp_contract::digest(),"contrato_v":douno_core::mcp_contract::CONTRACT_V});
  if serde_json::to_vec(&out)?.len()>131072{return Err("Project summary exceeds budget".into())}Ok(out)
  }
  fn preview(&mut self,args:Value)->Result<Value>{
@@ -244,6 +247,19 @@ fn tools()->Value{json!({"tools":[
     }
     _=>{}
    }
+   // ---- lecturas ricas nativas (documento v2): organizacion y firma AV
+   if c=="org.query"{
+    return match crate::ecap_nativo::org_query(a,&view.document,&params){
+     Ok(mut cuerpo)=>{cuerpo["ok"]=json!(1);salida(self,c,cuerpo)}
+     Err(e)=>salida(self,c,json!({"ok":0,"e":e})),
+    };
+   }
+   if c=="ref.get"{
+    return match crate::ecap_nativo::ref_get(a,&params){
+     Ok(mut cuerpo)=>{cuerpo["ok"]=json!(1);salida(self,c,cuerpo)}
+     Err(e)=>salida(self,c,json!({"ok":0,"e":e})),
+    };
+   }
    // ---- lecturas de params (semántica compartida)
    if let Some(lectura)=ecap::read(c,a,&params){
     return match lectura{
@@ -263,10 +279,29 @@ fn tools()->Value{json!({"tools":[
     };
    }
   }
-  // ---- mutaciones
-  if lista.iter().any(|(c,_)|!ecap::ECAP_MUT.contains(&c.as_str())){
+  // ---- ex.out con out: entrega real, va solo (como el puente);
+  // no journala revision, pero exige base_rev actual y operador
+  // con ediciones habilitadas (dry_run valida sin renderizar).
+  if !es_plan&&lista[0].0=="ex.out"&&ecap::arg_str(&lista[0].1,&["out","salida"]).is_some(){
+   let Some(base_rev)=req.base_rev else{
+    return salida(self,"ex.out",json!({"ok":0,"e":"base_rev requerido para ex.out (entrega de una revision exacta)"}));};
+   if base_rev!=rev{
+    return salida(self,"ex.out",json!({"ok":0,"e":"base_rev_obsoleta","base_rev":base_rev,
+     "hint":"project_status y replantea sobre r actual"}));
+   }
+   if !self.allow_edits&&!req.dry_run{
+    return Err("Local operator did not enable edits".into());
+   }
+   let v=crate::ecap_nativo::entregar_ex_out(self.path()?,&view.document,rev,
+    &view.status.document_sha256,&lista[0].1,req.dry_run);
+   return salida(self,"ex.out",v);
+  }
+  // ---- mutaciones (ECAP compartido + ricas nativas org/ref/ex n-v)
+  const MUT_NATIVO:&[&str]=&["org.tag","org.save","ref.profile","ex.out"];
+  let mutacion_ok=|c:&str|ecap::ECAP_MUT.contains(&c)||MUT_NATIVO.contains(&c);
+  if lista.iter().any(|(c,_)|!mutacion_ok(c.as_str())){
    let desconocida=lista.iter().map(|(c,_)|c.clone())
-    .find(|c|!ecap::ECAP_MUT.contains(&c.as_str())).unwrap();
+    .find(|c|!mutacion_ok(c.as_str())).unwrap();
    return salida(self,&desconocida,json!({"ok":0,
     "e":format!("codigo ECAP desconocido o de lectura en plan: {desconocida} (ver project_catalog)")}));
   }
@@ -283,8 +318,26 @@ fn tools()->Value{json!({"tools":[
   // params que dejan las anteriores (protegidos/rev.delta exactos).
   let mut sim=params.clone();
   let mut cmds:Vec<douno_core::Command>=vec![];
+  let mut firma_compacta:Option<Value>=None;
   for (c,a) in &lista{
-   match ecap::mutation_cmds(c,a,&sim){
+   let despacho=match c.as_str(){
+    "org.tag"|"org.save"=>crate::ecap_nativo::org_cmds(c,a,&view.document),
+    "ref.profile"=>match crate::ecap_nativo::medir_referencia(&view.document,a){
+     Ok(sig)=>{firma_compacta=Some(crate::ecap_nativo::firma_compacta(&sig));
+      crate::ecap_nativo::cmds_firma(&sig,&sim)}
+     Err(e)=>Err(e),
+    },
+    "ref.set"=>match crate::ecap_nativo::ref_set_cmds(a,&sim){
+     Some(cmds)=>cmds,
+     None=>ecap::mutation_cmds(c,a,&sim),
+    },
+    "ex.out"=>match crate::ecap_nativo::ex_out_param_cmds(a){
+     Some(cmds)=>cmds,
+     None=>Err((false,"ex.out en plan solo forma n/v; con out va solo".into())),
+    },
+    _=>ecap::mutation_cmds(c,a,&sim),
+   };
+   match despacho{
     Ok(nuevos)=>{
      for cmd in &nuevos{
       if let douno_core::Command::SetParam{domain,target,name,..}=cmd{
@@ -334,12 +387,61 @@ fn tools()->Value{json!({"tools":[
   check_edit(&request)?;
   if req.dry_run{
    let receipt=crate::commands::preview(self.path()?,&request)?;
-   return salida(self,&c0,json!({"ok":1,"dry":1,"applied":0,"used":{"pm":used},
-    "receipt":receipt}));
+   let mut v=json!({"ok":1,"dry":1,"applied":0,"used":{"pm":used},
+    "receipt":receipt});
+   if let Some(f)=&firma_compacta{v["firma"]=f.clone();}
+   if lista.len()==1&&lista[0].0=="au.voice"{
+    v["perfil"]=douno_core::voz_catalogo::PerfilVozAbierto::desde_json(&lista[0].1).a_json();
+    v["backend"]=douno_gen_audio::kokoro::disponibilidad();
+   }
+   return salida(self,&c0,v);
   }
   let receipt=crate::commands::commit(self.path()?,request)?;
   let mut v=json!({"ok":1,"applied":1,"r":receipt.revision,
    "rev_delta":receipt.revision-rev,"used":{"pm":used},"receipt":receipt});
+  if let Some(f)=&firma_compacta{v["firma"]=f.clone();}
+  if lista.len()==1&&lista[0].0=="au.voice"{
+   // Sintesis tras el journal (perfil voz|tgt|* ya es verdad del
+   // documento): WAV+recibo junto al journal, Kokoro o fallback
+   // declarado; sin texto/out solo declara perfil y backend.
+   let a=&lista[0].1;
+   let perfil=douno_core::voz_catalogo::PerfilVozAbierto::desde_json(a);
+   let out=ecap::arg_str(a,&["out","salida"]).map(|x|x.to_string());
+   if perfil.texto.is_none()&&out.is_none(){
+    v["voz"]=json!({"ok":1,"sintetizado":0,"perfil":perfil.a_json(),
+     "backend":douno_gen_audio::kokoro::disponibilidad(),
+     "nota":"perfil journalado en voz|tgt|*; aporta texto (y out opcional) para sintetizar WAV+recibo"});
+   }else{
+    let texto=perfil.texto.clone().unwrap_or_else(||"Hola.".into());
+    let nombre_crudo=out.unwrap_or_else(||format!("{}-r{}.wav",
+     perfil.catalogo_id.as_deref().unwrap_or("voz"),receipt.revision));
+    let nombre:String=nombre_crudo.chars().map(|c|
+     if c.is_alphanumeric()||matches!(c,'.'|'-'|'_'){c}else{'-'}).collect();
+    let nombre=if nombre.to_lowercase().ends_with(".wav"){nombre}else{format!("{nombre}.wav")};
+    let dir=self.path()?.parent().map(|p|p.join("voces"))
+     .unwrap_or_else(||std::path::PathBuf::from("voces"));
+    let mut destino=dir.join(&nombre);
+    if destino.exists(){destino=dir.join(format!("{}-r{}.wav",
+     nombre.trim_end_matches(".wav"),receipt.revision));}
+    let semilla=ecap::arg_u64(a,&["semilla","seed"]).unwrap_or(7);
+    match douno_gen_audio::kokoro::sintetizar_a_wav(&perfil,&texto,semilla,&destino){
+     Ok(recibo)=>{
+      let recibo_json=serde_json::to_value(&recibo).unwrap_or(Value::Null);
+      let recibo_path=destino.with_extension("recibo.json");
+      let _=std::fs::write(&recibo_path,
+       serde_json::to_string_pretty(&recibo_json).unwrap_or_default());
+      v["voz"]=json!({"ok":1,"sintetizado":1,
+       "archivo":destino.display().to_string(),
+       "recibo":recibo_path.display().to_string(),
+       "backend":recibo.backend,"motivo_fallback":recibo.motivo_fallback,
+       "duracion_s":recibo.duracion_s,"huella_pcm16":recibo.huella_pcm16,
+       "detalle":recibo_json});
+     }
+     Err(e)=>{v["voz"]=json!({"ok":0,"e":e,
+      "nota":"perfil journalado; la sintesis no dejo WAV"});}
+    }
+   }
+  }
   if lista.len()==1&&lista[0].0=="eval.q"{
    if let Ok((q,detalle))=ecap::eval_q(&lista[0].1){v["q"]=json!(q);v["detalle"]=detalle;}
   }
@@ -364,14 +466,16 @@ fn tools()->Value{json!({"tools":[
    "params":mc::PARAM_SPECS.iter().map(|(d,n,lo,hi,u)|json!([d,n,lo,hi,u])).collect::<Vec<_>>(),
    "color_programs":mc::COLOR_PROGRAMS.iter().map(|(d,r)|json!([d,r])).collect::<Vec<_>>(),
    "reglas":mc::JOURNAL_RULES.iter().map(|(k,v)|json!([k,v])).collect::<Vec<_>>(),
-   "percepcion":mc::PERCEPTION_LEVELS.iter().map(|(k,v)|json!([k,v])).collect::<Vec<_>>()})
+   "percepcion":mc::PERCEPTION_LEVELS.iter().map(|(k,v)|json!([k,v])).collect::<Vec<_>>(),
+   "voces":douno_core::voz_catalogo::catalogo_json(),
+   "voz_backend":douno_gen_audio::kokoro::disponibilidad()})
  }
  fn project_tools(scope:Option<&ProjectScope>)->Value{
  let mut out=tools();if let Some(s)=scope{let a=out["tools"].as_array_mut().unwrap();
  a.push(json!({"name":"project_catalog","description":"Catalogo unico MCP compartido con el puente ECAP: ops por departamento (ed/co/au/mo/vx/d3/ex), permiso, superficie ejecutable o abstencion nombrada, rangos, color sdr|hdr|hdr_advanced, reglas lock/undo/redo y digest del contrato.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
  a.push(json!({"name":"project_status","description":"Read bound journal revision and track items as compact rows [id,start,end,locked,source_sha256,source_start,effects_n], undo/redo depths and contract digest. No file paths accepted.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
  a.push(json!({"name":"project_perception","description":"Percepcion selectiva lv0..6 del journal ligado con media efectiva para agente multimodal: lv3/4 frames representativos como content blocks image PNG reales del proof compuesto, lv5 fragmento (secuencia de frames + audio WAV de la mezcla) como content blocks image+audio, lv6 ambos; presupuesto media_bytes (max 1048576, media:false apaga, frag_s 1..8) con manifiesto media{bytes,tokens_est,sha256} en el texto. Ademas estructura/cortes, loudness+beats medidos, entidades desde titulos/efectos reales, transcripcion solo desde cues existentes; sin insumo, abstencion nombrada en abs[].","inputSchema":{"type":"object","additionalProperties":false,"required":["lv"],"properties":{"lv":{"type":"integer","minimum":0,"maximum":6},"tgt":{"type":"string","maxLength":128},"at":{"type":"integer","minimum":0,"maximum":432000},"media":{"type":"boolean"},"media_bytes":{"type":"integer","minimum":0,"maximum":1048576},"frag_s":{"type":"integer","minimum":1,"maximum":8}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
- a.push(json!({"name":"project_ecap","description":"ECAP nativo, misma semantica que edit_ecap del puente (douno_core::ecap, contrato compartido): {c,a,base_rev?,dry_run?} o plan atomico {ops:[{c,a}],base_rev}. intent.set/get (meta+protegidos), mem.set/get (creativa|audiovisual|operativa), eval.q (Q dim22, store=1 journala), ref/sem/plan/research/budget/rev.delta/perception.get/cap.require/exec.log. Mutaciones journalan params en 1 revision con undo exacto; exigen base_rev actual y ediciones habilitadas por el operador; protegida/sin cambio = abstencion nombrada sin revision.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"c":{"type":"string","maxLength":64},"a":{"type":"object"},"ops":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["c"],"properties":{"c":{"type":"string","maxLength":64},"a":{"type":"object"}}}},"base_rev":{"type":"integer","minimum":0},"dry_run":{"type":"boolean"}}},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}));
+ a.push(json!({"name":"project_ecap","description":"ECAP nativo, misma semantica que edit_ecap del puente (douno_core::ecap, contrato compartido): {c,a,base_rev?,dry_run?} o plan atomico {ops:[{c,a}],base_rev}. intent.set/get (meta+protegidos), mem.set/get (creativa|audiovisual|operativa), eval.q (Q dim22, store=1 journala), au.voice (Kokoro abierto: catalogo 20 en project_catalog voces o cualquier id/mezcla/emocion/acento/extra sin rechazar tipos de voz; journala voz|tgt|* y con texto/out sintetiza WAV+recibo, fallback formantes declarado sin modelo), ref.profile/set/get rico medido desde asset registrado, org.tag/save/query (rating/tags/colecciones/duplicados, asset=sha256), ex.out (n/v journala export; out entrega real local en entregas/ con recibo, va solo, draft abstiene), sem/plan/research/budget/rev.delta/perception.get/cap.require/exec.log. Mutaciones journalan params en 1 revision con undo exacto; exigen base_rev actual y ediciones habilitadas por el operador; protegida/sin cambio = abstencion nombrada sin revision.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"c":{"type":"string","maxLength":64},"a":{"type":"object"},"ops":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["c"],"properties":{"c":{"type":"string","maxLength":64},"a":{"type":"object"}}}},"base_rev":{"type":"integer","minimum":0},"dry_run":{"type":"boolean"}}},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}));
  let id=json!({"type":"string","minLength":1,"maxLength":128});let frame=json!({"type":"integer","minimum":0,"maximum":432000});let delta=json!({"type":"integer","minimum":-432000,"maximum":432000});
  let sha=json!({"type":"string","pattern":"^[a-fA-F0-9]{64}$"});
  let typed=|desc:&str|json!({"type":["object","null"],"description":desc});
@@ -465,7 +569,14 @@ fn tools()->Value{json!({"tools":[
   op("set_primary_storyline",vec![("track",json!({"type":["string","null"],"maxLength":128}))]),
   op("position_video",vec![("id",id.clone()),("track",id.clone()),("start_frame",frame.clone()),("prefix",id.clone())]),
   op("set_connection",vec![("child",id.clone()),("parent",json!({"type":["string","null"],"maxLength":128})),("offset",delta.clone())]),
-  op("move_video_policy",vec![("id",id.clone()),("track",id.clone()),("start_frame",frame),("policy",json!({"type":"string","enum":["insert","overwrite","reject"]})),("sync",arr_id),("prefix",id)])];
+  op("move_video_policy",vec![("id",id.clone()),("track",id.clone()),("start_frame",frame.clone()),("policy",json!({"type":"string","enum":["insert","overwrite","reject"]})),("sync",arr_id.clone()),("prefix",id.clone())]),
+  // Paridad nativa fase 2 (ed.lift/dup/trk-/rename/sel): confirm
+  // destructivo = preview+commit con operador que habilita.
+  op("lift_range",vec![("prefix",id.clone()),("start",delta.clone()),("end",delta.clone()),("tracks",arr_id)]),
+  op("duplicate_video",vec![("id",id.clone()),("new_id",id.clone()),("track",id.clone()),("start_frame",frame.clone())]),
+  op("remove_track",vec![("track",id.clone())]),
+  op("rename_track",vec![("track",id.clone()),("name",json!({"type":["string","null"],"maxLength":128}))]),
+  op_opt("set_selection",vec![],vec![("selection",json!({"type":["string","null"],"maxLength":128})),("clear_selection",json!({"type":"boolean"})),("playhead",frame)])];
  a.push(json!({"name":"project_preview","description":"Validate native journal edit (1-64 ops: edicion/color/audio/motion/vfx/3d/subtitulos) or undo/redo alone at expected revision. No project mutation. Lock changes are their own transaction; advanced trims individual; media registration is operator-only.","inputSchema":{"type":"object","additionalProperties":false,"required":["expected_revision","request_id","change"],"properties":{"expected_revision":{"type":"integer","minimum":0},"request_id":json!({"type":"string","minLength":1,"maxLength":128}),"change":{"oneOf":[{"type":"object","additionalProperties":false,"required":["action","ops"],"properties":{"action":{"type":"string","const":"edit"},"ops":{"type":"array","minItems":1,"maxItems":64,"items":{"oneOf":ops}}}},{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"type":"string","enum":["undo","redo"]}}}]}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
  a.push(json!({"name":"project_color_preview","description":"Measure actual SDR before/after frames and Filmcraft scopes for one proposed grade. Read only, bound journal.","inputSchema":{"type":"object","additionalProperties":false,"required":["request","frame"],"properties":{"request":{"type":"object"},"frame":{"type":"integer","minimum":0,"maximum":432000}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
  if s.allow_edits{a.push(json!({"name":"project_commit","description":"Apply exactly the last previewed transaction to the bound journal. Local operator explicitly enabled edits at startup. Stale revision rejected by native journal.","inputSchema":{"type":"object","additionalProperties":false,"required":["preview_token"],"properties":{"preview_token":{"type":"string","minLength":64,"maxLength":64}}},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}}));}
@@ -743,6 +854,171 @@ mod ecap_paridad_tests{
   assert_eq!(r["ok"],json!(0),"{r}");
   let r=scope.ecap(json!({"ops":[{"c":"intent.get","a":{}}],"base_rev":1})).unwrap();
   assert_eq!(r["ok"],json!(0),"{r}");
+  drop(scope);
+  std::fs::remove_dir_all(&raiz).unwrap();
+ }
+
+ /// Journal nativo con un WAV sintético registrado por el operador
+ /// (sin material de Mau): base de org/ref/ex nativos.
+ fn journal_con_wav(nombre:&str)->(std::path::PathBuf,std::path::PathBuf,String){
+  let raiz=raiz(nombre);
+  let journal=raiz.join("nativo");
+  crate::commands::create(&journal,"test").unwrap();
+  // WAV PCM24 estéreo 48k (formato derivado que exige la ingesta),
+  // 2 s de seno 440 Hz a -12 dBFS aprox.
+  let wav=raiz.join("tono.wav");
+  let frames=96000usize;
+  let mut bytes:Vec<u8>=Vec::new();
+  let data_len=(frames*6) as u32;
+  bytes.extend_from_slice(b"RIFF");bytes.extend_from_slice(&(36+data_len).to_le_bytes());
+  bytes.extend_from_slice(b"WAVEfmt ");bytes.extend_from_slice(&16u32.to_le_bytes());
+  bytes.extend_from_slice(&1u16.to_le_bytes());bytes.extend_from_slice(&2u16.to_le_bytes());
+  bytes.extend_from_slice(&48000u32.to_le_bytes());bytes.extend_from_slice(&288000u32.to_le_bytes());
+  bytes.extend_from_slice(&6u16.to_le_bytes());bytes.extend_from_slice(&24u16.to_le_bytes());
+  bytes.extend_from_slice(b"data");bytes.extend_from_slice(&data_len.to_le_bytes());
+  for i in 0..frames{
+   let v=(0.25*(2.0*std::f64::consts::PI*440.0*i as f64/48000.0).sin()*8388607.0) as i32;
+   bytes.extend_from_slice(&v.to_le_bytes()[..3]);bytes.extend_from_slice(&v.to_le_bytes()[..3]);
+  }
+  std::fs::write(&wav,&bytes).unwrap();
+  let sha=crate::hash(&wav).unwrap();
+  let media=crate::media_ingestion::Record{assumed_709:false,
+   kind:crate::media_ingestion::Kind::Audio,
+   source_path:wav.to_string_lossy().into_owned(),source_sha256:sha.clone(),
+   media_path:wav.to_string_lossy().into_owned(),media_sha256:sha.clone(),
+   frames:60,has_audio:true};
+  crate::commands::commit(&journal,crate::commands::Request{expected_revision:0,
+   request_id:"registro-operador".into(),
+   change:crate::commands::Action::Edit{ops:vec![crate::commands::Edit::RegisterMedia{media}]}}).unwrap();
+  (raiz,journal,sha)
+ }
+
+ #[test]
+ fn org_nativo_tag_save_query_y_undo(){
+  let (raiz,journal,sha)=journal_con_wav("org");
+  let mut scope=ProjectScope::open(&journal,true).unwrap();
+  // Asset no registrado: abstención, sin revisión.
+  let r=scope.ecap(json!({"c":"org.tag","base_rev":1,"a":{"as":"0".repeat(64),"rating":5}})).unwrap();
+  assert_eq!(r["abst"],json!(1),"{r}");
+  assert_eq!(crate::commands::status(&journal).unwrap().revision,1);
+  // Rating+tag journalados en params meta (mismas claves puente).
+  let r=scope.ecap(json!({"c":"org.tag","base_rev":1,"a":{"as":sha,"rating":4.5,"tag":"buena"}})).unwrap();
+  assert_eq!(r["r"],json!(2),"{r}");
+  let params=crate::params_ecap::params(&crate::commands::view(&journal).unwrap().document).unwrap();
+  assert_eq!(params[&format!("meta|asset:{sha}|rating")],douno_core::ParamValue::Num{v:4.5});
+  assert_eq!(params[&format!("meta|asset:{sha}|tag:buena")],douno_core::ParamValue::Bool{v:true});
+  // Colección inteligente = regla; query la reevalúa.
+  let r=scope.ecap(json!({"c":"org.save","base_rev":2,"a":{"nombre":"buenas","regla":{"tag":"buena","rating_min":4}}})).unwrap();
+  assert_eq!(r["r"],json!(3),"{r}");
+  let r=scope.ecap(json!({"c":"org.query","a":{"coleccion":"buenas"}})).unwrap();
+  assert_eq!(r["total"],json!(1),"{r}");
+  assert_eq!(r["assets"][0]["id"],json!(sha));
+  assert_eq!(r["assets"][0]["dur_s"],json!(2.0));
+  assert_eq!(r["colecciones"],json!(["buenas"]));
+  // Reclasificar fuera: la colección lo expulsa sin tocar la regla.
+  let r=scope.ecap(json!({"c":"org.tag","base_rev":3,"a":{"as":sha,"rating":1}})).unwrap();
+  assert_eq!(r["r"],json!(4),"{r}");
+  let r=scope.ecap(json!({"c":"org.query","a":{"coleccion":"buenas"}})).unwrap();
+  assert_eq!(r["total"],json!(0),"{r}");
+  // Filtro directo audio+usado; colección inexistente error nombrado.
+  let r=scope.ecap(json!({"c":"org.query","a":{"audio":true,"usado":false}})).unwrap();
+  assert_eq!(r["total"],json!(1),"{r}");
+  let r=scope.ecap(json!({"c":"org.query","a":{"coleccion":"nope"}})).unwrap();
+  assert_eq!(r["ok"],json!(0),"{r}");
+  // Undo exacto del último tag: rating vuelve a 4.5.
+  let prev=scope.preview(json!({"expected_revision":4,"request_id":"undo-org",
+   "change":{"action":"undo"}})).unwrap();
+  let token=prev["preview_token"].as_str().unwrap().to_string();
+  scope.commit(json!({"preview_token":token})).unwrap();
+  let r=scope.ecap(json!({"c":"org.query","a":{"coleccion":"buenas"}})).unwrap();
+  assert_eq!(r["total"],json!(1),"{r}");
+  drop(scope);
+  std::fs::remove_dir_all(&raiz).unwrap();
+ }
+
+ #[test]
+ fn ref_nativo_profile_set_get_y_abstenciones(){
+  let (raiz,journal,sha)=journal_con_wav("ref");
+  let mut scope=ProjectScope::open(&journal,true).unwrap();
+  // Sin firma: ref.get abstiene nombrado en abs[].
+  let r=scope.ecap(json!({"c":"ref.get","a":{}})).unwrap();
+  assert_eq!(r["firmas"],json!([]),"{r}");
+  assert!(r["abs"][0].as_str().unwrap().contains("ref.profile"),"{r}");
+  // Asset no registrado: abstención sin revisión.
+  let r=scope.ecap(json!({"c":"ref.profile","base_rev":1,"a":{"asset":"0".repeat(64)}})).unwrap();
+  assert_eq!(r["abst"],json!(1),"{r}");
+  assert_eq!(crate::commands::status(&journal).unwrap().revision,1);
+  // Dry-run mide sin journalar.
+  let r=scope.ecap(json!({"c":"ref.profile","base_rev":1,"dry_run":true,
+   "a":{"asset":sha,"nombre":"tono-ref","decision":"adaptar"}})).unwrap();
+  assert_eq!(r["dry"],json!(1),"{r}");
+  assert_eq!(r["firma"]["id"],json!("ref-tono-ref"),"{r}");
+  assert!(r["firma"]["lufs"].as_f64().is_some(),"{r}");
+  assert_eq!(crate::commands::status(&journal).unwrap().revision,1);
+  // Aplicado: firma troceada + memoria audiovisual journaladas.
+  let r=scope.ecap(json!({"c":"ref.profile","base_rev":1,
+   "a":{"asset":sha,"nombre":"tono-ref","decision":"adaptar"}})).unwrap();
+  assert_eq!(r["r"],json!(2),"{r}");
+  let params=crate::params_ecap::params(&crate::commands::view(&journal).unwrap().document).unwrap();
+  assert!(params.contains_key("ref|ref-tono-ref|sig_n"));
+  assert!(params.contains_key("memoria|audiovisual|ref:ref-tono-ref"));
+  // ref.get compacto y completo; id desconocido error nombrado.
+  let r=scope.ecap(json!({"c":"ref.get","a":{}})).unwrap();
+  assert_eq!(r["firmas"][0]["id"],json!("ref-tono-ref"),"{r}");
+  let r=scope.ecap(json!({"c":"ref.get","a":{"id":"ref-tono-ref"}})).unwrap();
+  assert_eq!(r["firma"]["asset"],json!(sha),"{r}");
+  assert!(r["firma"]["loudness"]["integrado_lufs"].as_f64().is_some(),"{r}");
+  let r=scope.ecap(json!({"c":"ref.get","a":{"id":"nope"}})).unwrap();
+  assert_eq!(r["ok"],json!(0),"{r}");
+  // ref.set rico cambia decisión del rasgo loudness.
+  let r=scope.ecap(json!({"c":"ref.set","base_rev":2,
+   "a":{"id":"ref-tono-ref","rasgo":"loudness","decision":"descartar"}})).unwrap();
+  assert_eq!(r["r"],json!(3),"{r}");
+  let r=scope.ecap(json!({"c":"ref.get","a":{"id":"ref-tono-ref"}})).unwrap();
+  let rasgo=r["firma"]["rasgos"].as_array().unwrap().iter()
+   .find(|x|x["clave"]=="loudness").unwrap();
+  assert_eq!(rasgo["decision"],json!("descartar"),"{r}");
+  drop(scope);
+  std::fs::remove_dir_all(&raiz).unwrap();
+ }
+
+ #[test]
+ fn ex_out_nativo_params_dry_abstenciones_y_entrega(){
+  let (raiz,journal,_sha)=journal_con_wav("exout");
+  let mut scope=ProjectScope::open(&journal,true).unwrap();
+  // n/v journala param export (misma clave puente), undo exacto.
+  let r=scope.ecap(json!({"c":"ex.out","base_rev":1,"a":{"n":"preset","v":"mp4_distribucion"}})).unwrap();
+  assert_eq!(r["r"],json!(2),"{r}");
+  let params=crate::params_ecap::params(&crate::commands::view(&journal).unwrap().document).unwrap();
+  assert_eq!(params["export|proyecto|preset"],
+   douno_core::ParamValue::Text{v:"mp4_distribucion".into()});
+  // Ruta fuera de entregas/: rechazada, no crea nada.
+  let r=scope.ecap(json!({"c":"ex.out","base_rev":2,"a":{"out":"../fuera.mp4"}})).unwrap();
+  assert_eq!(r["ok"],json!(0),"{r}");
+  assert!(!raiz.join("fuera.mp4").exists());
+  // draft: abstención nombrada.
+  let r=scope.ecap(json!({"c":"ex.out","base_rev":2,"a":{"out":"x.mp4","draft":true}})).unwrap();
+  assert_eq!(r["abst"],json!(1),"{r}");
+  // base_rev obsoleta: no entrega.
+  let r=scope.ecap(json!({"c":"ex.out","base_rev":1,"a":{"out":"x.mp4"}})).unwrap();
+  assert_eq!(r["e"],json!("base_rev_obsoleta"),"{r}");
+  // Dry-run: ruta declarada sin archivos.
+  let r=scope.ecap(json!({"c":"ex.out","base_rev":2,"dry_run":true,"a":{"out":"prog.mp4"}})).unwrap();
+  assert_eq!(r["dry"],json!(1),"{r}");
+  assert_eq!(r["ruta"],json!("programa_completo_mp4"),"{r}");
+  assert!(!journal.join("entregas/prog.mp4").exists());
+  // Entrega real por preset sobre journal sin vídeo: abstención
+  // nombrada de entrega_propia, sin archivo ni recibo engañosos.
+  let r=scope.ecap(json!({"c":"ex.out","base_rev":2,"a":{"out":"master.y4m"}})).unwrap();
+  assert_eq!(r["abst"],json!(1),"{r}");
+  assert!(!journal.join("entregas/master.y4m").exists());
+  assert!(!journal.join("entregas/master.y4m.recibo.json").exists());
+  // Salida existente no se sobrescribe.
+  std::fs::create_dir_all(journal.join("entregas")).unwrap();
+  std::fs::write(journal.join("entregas/ya.mp4"),b"previo").unwrap();
+  let r=scope.ecap(json!({"c":"ex.out","base_rev":2,"a":{"out":"ya.mp4"}})).unwrap();
+  assert_eq!(r["abst"],json!(1),"{r}");
+  assert_eq!(std::fs::read(journal.join("entregas/ya.mp4")).unwrap(),b"previo");
   drop(scope);
   std::fs::remove_dir_all(&raiz).unwrap();
  }

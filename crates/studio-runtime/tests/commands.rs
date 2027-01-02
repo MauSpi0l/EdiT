@@ -936,7 +936,7 @@ fn editorial_tools_insert_sync_independent_dialogue(){
  let mut independent=doc.sequence.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).find(|i|i.timeline.start.ticks==0).unwrap().clone();
  independent.id="independent".into();independent.linked_group=None;independent.locked=false;independent.effects.clear();
  independent.timeline.start.ticks=150;independent.timeline.end_exclusive.ticks=160;independent.source_range.end_exclusive.ticks=independent.source_range.start.ticks+16000;
- doc.sequence.tracks.push(Track{id:"A-independent".into(),role:Role::Dialogue,items:vec![independent.clone()]});doc.sequence.tracks.push(Track{id:"V2".into(),role:Role::Video,items:vec![]});doc.sequence.validate().unwrap();
+ doc.sequence.tracks.push(Track{id:"A-independent".into(),name:None,role:Role::Dialogue,items:vec![independent.clone()]});doc.sequence.tracks.push(Track{id:"V2".into(),name:None,role:Role::Video,items:vec![]});doc.sequence.validate().unwrap();
  let plan=placement(&doc,"sync-put".into(),asset.clone(),"V2".into(),None,vec!["A-independent".into()],Policy::Insert,Resolved{source_in:0,source_out:8000,timeline_in:140,timeline_out:145}).unwrap();
  let Action::Edit{ops}=plan else{panic!()};let next=commands::apply(&doc,&ops).unwrap();let a=item(&next,"independent");assert_eq!(a.timeline.start.ticks,155);assert_eq!(a.source_range,independent.source_range);
  assert!(placement(&doc,"cross-put".into(),asset,"V2".into(),None,vec!["A-independent".into()],Policy::Insert,Resolved{source_in:0,source_out:8000,timeline_in:155,timeline_out:160}).is_err());
@@ -1427,4 +1427,132 @@ fn mastering_retime_and_sdr_layer_real_delivery() {
     let cycles=x[24000..72000].windows(2).filter(|p|p[0]<=0. && p[1]>0.).count();
     assert!((437..=443).contains(&cycles),"{cycles} Hz");
     assert_eq!(original,fs::read(src).unwrap());
+}
+
+/// Paridad nativa fase 2: lift/extract/dup/sel/trk-/rename como ops
+/// Edit journaladas con undo exacto, sobre el fixture demo del repo
+/// (sin material de Mau).
+#[test]
+fn paridad_nativa_lift_extract_dup_sel_rename_remove_track() {
+    let f = Fixture::new();
+    let doc = || commands::view(&f.journal()).unwrap().document;
+    let item = |d: &migration::Document, id: &str| {
+        d.sequence.tracks.iter().flat_map(|t| &t.items).find(|i| i.id == id).cloned()
+    };
+    let inicial = f.status();
+    // BLUE nace bloqueado: desbloquear para lift/extract.
+    f.request(0, "unlock-blue", Action::Edit { ops: vec![Edit::SetLocked { id: BLUE.into(), locked: false }] }).unwrap();
+    // ed.lift 100..200 en V1: hueco, posteriores NO se mueven.
+    f.request(1, "lift", Action::Edit { ops: vec![Edit::LiftRange {
+        prefix: "lift".into(), start: 100, end: 200, tracks: vec!["V1".into()],
+    }] }).unwrap();
+    let d = doc();
+    assert_eq!(item(&d, RED).unwrap().timeline.end_exclusive.ticks, 100);
+    assert!(item(&d, BLUE).is_none(), "interior del lift fuera");
+    let derecha = item(&d, "lift:v:1").expect("derecha de BLUE partida en 200");
+    assert_eq!((derecha.timeline.start.ticks, derecha.timeline.end_exclusive.ticks), (200, 240));
+    assert_eq!(item(&d, GREEN).unwrap().timeline.start.ticks, 240, "lift no desplaza");
+    assert_eq!(d.sequence.frames, 360);
+    f.request(2, "undo-lift", Action::Undo).unwrap();
+    assert_eq!(item(&doc(), BLUE).unwrap().timeline.start.ticks, 150);
+    // ed.extract 100..200 en V1 (ripple_range): cierra el hueco.
+    f.request(3, "extract", Action::Edit { ops: vec![Edit::RippleRange {
+        prefix: "ext".into(), start: 100, end: 200, tracks: vec!["V1".into()],
+    }] }).unwrap();
+    let d = doc();
+    assert_eq!(item(&d, "ext:v:1").unwrap().timeline.start.ticks, 100);
+    assert_eq!(item(&d, GREEN).unwrap().timeline.start.ticks, 140, "extract desplaza -100");
+    f.request(4, "undo-extract", Action::Undo).unwrap();
+    // ed.dup: copia de RED en V2 a la misma hora; diálogo/título
+    // copiados a pistas deterministas sin pisar los originales.
+    f.request(5, "v2", Action::Edit { ops: vec![Edit::AddVideoTrack { id: "V2".into() }] }).unwrap();
+    f.request(6, "dup", Action::Edit { ops: vec![Edit::DuplicateVideo {
+        id: RED.into(), new_id: "copia-rojo".into(), track: "V2".into(), start_frame: 0,
+    }] }).unwrap();
+    let d = doc();
+    let copia = item(&d, "copia-rojo").unwrap();
+    assert_eq!((copia.timeline.start.ticks, copia.timeline.end_exclusive.ticks), (0, 150));
+    assert!(!copia.locked);
+    let dialogo = item(&d, "a:copia-rojo").expect("diálogo enlazado copiado");
+    assert_eq!(dialogo.linked_group.as_deref(), Some("dup:copia-rojo"));
+    assert_eq!(copia.linked_group.as_deref(), Some("dup:copia-rojo"));
+    assert!(d.sequence.tracks.iter().any(|t| t.id == "A-dup:copia-rojo"));
+    assert!(item(&d, "copia-rojo:g:1").is_some(), "título propio copiado");
+    assert!(d.sequence.compositions.contains_key("copia-rojo:title:1"));
+    // Destino ocupado e id en uso rechazan sin publicar.
+    assert!(f.request(7, "dup-ocupado", Action::Edit { ops: vec![Edit::DuplicateVideo {
+        id: RED.into(), new_id: "otra".into(), track: "V2".into(), start_frame: 10,
+    }] }).is_err());
+    assert_eq!(f.status().revision, 7);
+    // ed.rename: nombre en documento, id estable; null lo retira.
+    f.request(7, "rename", Action::Edit { ops: vec![Edit::RenameTrack {
+        track: "V2".into(), name: Some("  Principal  ".into()),
+    }] }).unwrap();
+    let d = doc();
+    assert_eq!(d.sequence.tracks.iter().find(|t| t.id == "V2").unwrap().name.as_deref(), Some("Principal"));
+    // ed.sel: selección/playhead journalados en params proyecto|*.
+    f.request(8, "sel", Action::Edit { ops: vec![Edit::SetSelection {
+        selection: Some("copia-rojo".into()), clear_selection: false, playhead: Some(42),
+    }] }).unwrap();
+    let params = douno_studio::params_ecap::params(&doc()).unwrap();
+    assert_eq!(params["proyecto|proyecto|selection"],
+        douno_core::ParamValue::Text { v: "copia-rojo".into() });
+    assert_eq!(params["proyecto|proyecto|playhead"],
+        douno_core::ParamValue::Num { v: 42.0 });
+    assert!(f.request(9, "sel-mala", Action::Edit { ops: vec![Edit::SetSelection {
+        selection: Some("no-existe".into()), clear_selection: false, playhead: None,
+    }] }).is_err());
+    // ed.trk-: quitar V2 se lleva la copia y su título; el diálogo
+    // superviviente se desenlaza declarado, no se borra.
+    f.request(9, "trk-menos", Action::Edit { ops: vec![Edit::RemoveTrack { track: "V2".into() }] }).unwrap();
+    let d = doc();
+    assert!(!d.sequence.tracks.iter().any(|t| t.id == "V2"));
+    assert!(item(&d, "copia-rojo").is_none());
+    assert!(item(&d, "copia-rojo:g:1").is_none(), "título propio con su clip");
+    let dialogo = item(&d, "a:copia-rojo").expect("diálogo superviviente");
+    assert_eq!(dialogo.linked_group, None, "desenlazado declarado");
+    // Última pista de vídeo y pista desconocida abstienen.
+    assert!(f.request(10, "trk-v1", Action::Edit { ops: vec![Edit::RemoveTrack { track: "V1".into() }] }).is_err());
+    assert!(f.request(10, "trk-nope", Action::Edit { ops: vec![Edit::RemoveTrack { track: "nope".into() }] }).is_err());
+    assert_eq!(f.status().revision, 10);
+    // Undo en cadena hasta el inicio: documento exacto inicial
+    // salvo el desbloqueo de BLUE (rev 1), que también se deshace.
+    let mut rev = 10;
+    while rev > 0 {
+        // Las revisiones de undo también cuentan: se deshace por
+        // historial hasta agotar undo_depth.
+        if f.status().undo_depth == 0 { break; }
+        f.request(rev, &format!("undo-{rev}"), Action::Undo).unwrap();
+        rev += 1;
+    }
+    assert_eq!(f.status().document_sha256, inicial.document_sha256);
+}
+
+/// ex.out nativo real: MP4 de programa completo en entregas/ con
+/// recibo verificable, sin sobrescribir (fixture demo del repo).
+#[test]
+fn ex_out_nativo_entrega_real_con_recibo() {
+    let f = Fixture::new();
+    let view = commands::view(&f.journal()).unwrap();
+    let a = serde_json::json!({"out": "prog.mp4"});
+    let v = douno_studio::ecap_nativo::entregar_ex_out(
+        &f.journal(), &view.document, view.status.revision,
+        &view.status.document_sha256, &a, false);
+    assert_eq!(v["ok"], serde_json::json!(1), "{v}");
+    assert_eq!(v["ruta"], serde_json::json!("programa_completo_mp4"));
+    let salida = f.journal().join("entregas/prog.mp4");
+    let recibo = f.journal().join("entregas/prog.mp4.recibo.json");
+    assert!(salida.is_file() && recibo.is_file());
+    let recibo_v: serde_json::Value =
+        serde_json::from_slice(&fs::read(&recibo).unwrap()).unwrap();
+    assert_eq!(recibo_v["revision"], serde_json::json!(view.status.revision));
+    assert_eq!(recibo_v["archivos"][0]["sha256"],
+        serde_json::json!(douno_studio::hash(&salida).unwrap()));
+    // Segunda vez: abstención, archivo intacto.
+    let antes = fs::read(&salida).unwrap();
+    let v = douno_studio::ecap_nativo::entregar_ex_out(
+        &f.journal(), &view.document, view.status.revision,
+        &view.status.document_sha256, &a, false);
+    assert_eq!(v["abst"], serde_json::json!(1), "{v}");
+    assert_eq!(fs::read(&salida).unwrap(), antes);
 }

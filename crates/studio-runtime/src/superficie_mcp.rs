@@ -342,8 +342,8 @@ pub const HERRAMIENTAS: &[Herramienta] = &[
     },
     Herramienta {
         nombre: "project_ecap",
-        descripcion: "ECAP/ESL: intencion, memoria, referencia AV Signature, semantica, plan, evaluacion Q, presupuesto de tokens y delta incremental sobre el proyecto",
-        operacion_existente: "local_agent::ecap sobre douno_core::ecap (misma semantica que edit_ecap del puente)",
+        descripcion: "ECAP/ESL: intencion, memoria, referencia AV Signature medida (ref.profile), organizacion org.tag/save/query, entrega ex.out local con recibo, semantica, plan, evaluacion Q, presupuesto y delta incremental sobre el proyecto",
+        operacion_existente: "local_agent::ecap sobre douno_core::ecap + ecap_nativo (org/ref/ex ricos, misma semantica que edit_ecap del puente)",
         edita: true,
         requiere_journal: true,
         en_luma: true,

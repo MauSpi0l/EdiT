@@ -222,3 +222,62 @@ Fotos v4: `~/workspace/your_files/edit-shell-html-fotos-v4/`.
   El sandbox no tiene red: las fotos son `file://` con insignia demo
   honesta; la foto con frame real exige sandbox con acceso a
   127.0.0.1 o el navegador de Mau contra el puente.
+
+## fase2 · Organización / lift-extract / rampa / detach (2027-01-01)
+Frente B shell sobre la base de integración; solo `index.html`,
+este README y `tools/test-shell-fase2.mjs`. Sin subir, sin material.
+- **Panel de organización** (pestaña Organizar en Montaje/Edición/Color,
+  `?open=organizar`): rating ★ 0–5 y etiquetas por medio
+  (**org.tag**), colecciones inteligentes como **regla** reevaluada en
+  vivo (**org.save**, nunca lista congelada; semilla «Mejores» y
+  «Sin uso»), y **org.query** en superficie: medios/usados/sin-uso,
+  duplicados por nombre+duración y filtro por colección en la
+  biblioteca (badges ★/etiquetas en cuadrícula y lista). Todo vive en
+  el estado journalado: undo exacto.
+- **Lift / extract del rango I/O** (**ed.lift / ed.extract**): botones
+  en timeline e inspector, atajos reasignables `;` / `'`, menú
+  contextual de clip y paleta. Confirmación en dos pasos (permiso
+  Confirm del contrato: la primera pulsación arma y declara, la
+  segunda ejecuta), alcance todas-las-desbloqueadas o solo pista del
+  clip, partición de clips en los bordes (la parte derecha conserva
+  nombre/velocidad/rampa con id nuevo), bloqueos respetados, undo
+  exacto. Lift deja hueco; extract desplaza solo el alcance.
+- **Velocidad / rampa τ por clip** (**ed.speed**): presets constantes
+  −100% (reversa)…400%, gráfica de rampa con claves arrastrables y
+  entrada numérica posición%/rate (0 congela, negativo reversa,
+  presets lenta→rápida / rápida→lenta / congelar centro, añadir/quitar
+  clave, doble clic quita la rampa), badge τ en el clip y duración
+  resultante τ=∫dt/rate declarada (con congelar/reversa abstiene la
+  duración simple y lo dice). Semilla: Desierto 0.5×→1.5×→1×.
+- **Detach / fullscreen / multimonitor web viable**: visor, proyecto,
+  inspector y timeline se desacoplan a otra ventana del mismo
+  documento (`?detach=viewer|left|right|timeline`) con solo ese panel,
+  barra propia (pantalla completa en su monitor / volver) y
+  sincronización de estado+playhead por BroadcastChannel con respaldo
+  por evento `storage` de localStorage; al abrir pide el estado vivo a
+  la principal. Fullscreen por panel ya existía y se mantiene.
+  «Pantallas» usa Window Management (`getScreenDetails`, con permiso)
+  para colocar el visor en otra pantalla; sin API o sin permiso,
+  fallback manual declarado (arrastrar la ventana + fullscreen), nunca
+  fingido. Entradas en barra de sincronización, menú de disposición y
+  paleta Ctrl+K (70 comandos, sinónimos lift/extract/rampa/organizar/
+  desacoplar).
+- **Foto etiquetada**: `?foto=<texto>` pinta la etiqueta de evidencia
+  sobre la captura. Fotos headless (Chromium CDP, `file://` demo
+  declarado, sin material de Mau):
+  `~/workspace/your_files/edit-shell-html-fotos-fase2/`
+  (organización+rango/rampa+detach en DOUNO y timeline desacoplada).
+- **Tests**: `node tools/test-shell-fase2.mjs [foto.png]` — 33
+  comprobaciones en Chromium headless (organización+undo, lift/extract
+  con partición/hueco/cierre+undo exacto, rampa/τ/constante+undo,
+  detach=timeline solo-timeline, paleta y atajos), **0 errores de
+  consola** con las fuentes propias regeneradas
+  (`fonts/generar_fuentes_edit.py`; los binarios no se versionan).
+- Frontera honesta: en `file://` todo es journal local de la shell
+  demo; servida por el puente, estas acciones viajan como intención
+  con su código ESL (confirmación incluida en lift/extract) y la
+  aplicación al proyecto real sigue el contrato ya existente
+  (ed.lift/ed.extract/ed.speed/org.* en el puente/MCP) — la shell no
+  inventa ids del proyecto real. Multimonitor físico y Window
+  Management con permiso quedan para el navegador de Mau; aquí se
+  verificó el modo detach y el fallback declarado.

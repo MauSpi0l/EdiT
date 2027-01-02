@@ -43,9 +43,9 @@ superficie real; **parcial** = existe con frontera declarada;
 | Zero-copy real | parcial | adopción de búferes sin copia en CPU; DXGI/GPU zero-copy solo si la plataforma lo declara — sin certificación física Windows/GPU |
 | Estrategia por medición | conectado | planificador Roofline/Pareto con costos, telemetría y recibo de producción en la entrega |
 | Tokens: digest | conectado | digest del catálogo MCP (`mcp_contract::digest`), estado compacto |
-| Tokens: delta | conectado | `rev.delta`, estado `?since=rev`, exec `?since=seq` |
+| Tokens: delta | conectado | `rev.delta`, estado `?since=rev` completo/reversible/idempotente verificado con `sh` (sha256[:16] canónico; autoverificación del puente + verificación del cliente, snapshot declarado si no casa), exec `?since=seq`; el harness sondea rev por delta, no por estado completo |
 | Tokens: macroops/lotes | conectado | plan atómico multi-op en 1 revisión, dry-run, `allow_partial` declarado; sin macroops con nombre reutilizable (ruta: plan guardado en memoria operativa) |
-| Tokens: caché de evidencias | parcial | percepción selectiva lv0–6 con media acotada y memorias del proyecto; sin caché de evidencias direccionada por contenido entre sesiones |
+| Tokens: caché de evidencias | conectado **(nuevo)** | caché única `douno_core::evidencia_cache` entre sesiones (puente `<sesion>/evidencias`, nativo junto al journal), verificada por sha256 del payload, presupuesto 64 MiB con poda, corrupta nombrada y re-medida; puente: protocolo `ev=[sha,bytes,cache,r_ev]` para `perception.get`/`ref.get`, `have:[sha16]` omite lo que el cliente ya tiene, `ev_sha` recupera verificado, índice clave→sha persistido; nativo: `cache:hit\|miss\|corrupta` por huella de entrada (documento + metadatos de assets + lv/tgt/at/media + contrato); frontera: assets por ruta+longitud+mtime, no hash de contenido; payload >4 MiB no se guarda y se declara |
 | Tokens: presupuestos por fase | conectado | ledger por 11 fases (catálogo/estado/delta/percepción texto+media/plan/ecap/herramienta/razonamiento/reporte), `budget.set/get`, bloqueo sobre límite |
 | Tokens: reintentos | parcial | abstenciones nombradas y reintento de cola de entrega registrado; sin política de reintento del agente (es del agente, EdiT registra) |
 | Estimado/reportado/razonamiento | conectado | fórmulas declaradas (texto `ceil(bytes/4)`, imagen por tiles, audio por segundo); `budget.usage` solo suma razonamiento reportado por el agente, nunca inventado; sin reporte = `sin_reportar` |
@@ -55,17 +55,29 @@ superficie real; **parcial** = existe con frontera declarada;
 | Pieza | Estado | Evidencia / frontera |
 |---|---|---|
 | Formatos/codecs | conectado | 12 presets nativos: Y4M+WAV, MP4 máster PCM, PNG+WAV, MP4/MOV/MKV distribución, GIF, HDR10 PQ, WebM VP9+Opus, HEVC, HEVC10, HLG; «Entregar todo» 13 formatos |
-| VFR | parcial | proxy VFR y conform CFR declarado; entrega VFR nativa no (la secuencia es CFR por diseño) |
-| Multicanal | parcial | mezcla 5.1 en superficie/premix; entrega nativa estéreo (ruta: preset multicanal con QC por canal) |
+| VFR | parcial→conectado **(nuevo)** | entrega VFR nativa journalada (`export|proyecto|vfr` PTS en muestras 48 kHz) en MP4/MOV/MKV de distribución, sin B-frames, PTS reparseados del contenedor verificados (±1 muestra); máster Y4M sigue CFR, VFR+bitrate fijo abstiene nombrado |
+| Multicanal | parcial→conectado **(nuevo)** | entrega 5.1 journalada (`canales=5.1`) en `master_y4m_wav`/`png_wav`: WAV 6 canales L R C LFE Ls Rs por upmix declarado desde la mezcla estéreo final (C=mono·0.7071, LFE=mono·0.5 sin filtrar, surrounds −6 dB), loudness BS.1770 5.1 (LFE excluido, surrounds ×1.41); comprimidos/MP4-PCM/GIF abstienen nombrados, nunca bajan a estéreo en silencio; frontera: no es mezcla 5.1 por buses en la entrega desde params |
 | Metadatos de color | conectado | HDR10 ST 2086/MaxCLL medidos, BT.2020/PQ y HLG declarados con blanco de referencia |
 | Intercambio editorial | conectado | OTIO, EDL con pérdidas nombradas, AAF/XML en superficie, sidecars SRT/VTT/TTML y tx3g dentro del MP4 |
 | Secuencias | conectado | PNG+WAV con primero/último releyidos exactos |
 | Proxies de entrega | conectado | draft y resolución por params en `ex.out` |
 | Presets | conectado | preset por params o por extensión declarado en recibo; bitrate fijo con QC ±10% |
-| Cola multiformato | conectado **(nuevo)** | `cola_entrega`: secuencial, progreso, segundo plano, cancelación entre trabajos, reintentos registrados, manifiesto de recuperación verificado por sha256, corrupto nombrado sin sobrescribir |
+| Cola multiformato | conectado **(nuevo)** | `cola_entrega` con caller de superficie: `ex.out {cola:[{out,preset?,draft?}]}` o `{cola:true}` journalada (`export|proyecto|cola`), secuencial en `entregas/` con recibo por trabajo, manifiesto de recuperación verificado por sha256 (hechos/recuperados), cancelación entre trabajos declarada (la llamada síncrona no interrumpe un render en curso) |
 | Background | conectado **(nuevo)** | hilo con progreso compartido y bandera de cancelación |
-| QC negros/clipping/discontinuidades/sync/defectuosos | conectado **(nuevo)** | `qc_senal`: negros, congelados, clipping imagen/audio, silencio, DC, saltos de audio, desfase A/V, cortes como evento (no defecto); umbrales declarados en el informe; base declarada: máster Y4M+WAV del preset |
+| QC negros/clipping/discontinuidades/sync/defectuosos | conectado **(nuevo)** | `qc_senal`: negros, congelados, clipping imagen/audio, silencio, DC, saltos de audio, desfase A/V, cortes como evento (no defecto); umbrales declarados en el informe; base declarada: máster Y4M+WAV del preset; **(nuevo)** mismo analizador sobre el comprimido re-decodificado (`senal_redecodificada`) obligatorio en distribución MP4/MOV/MKV y WebM, intentado en HDR10/HEVC con abstención declarada en el detalle si el decoder propio no casa cuadros/geometría |
 | MCP entrega local | conectado | `ex.out` solo en `entregas/`, nombre base sin rutas, recibo JSON + QC (ahora con señal) + sha256; nada se publica |
+
+Dominios conectados en esta fase **(nuevo)**: Motion
+precomposiciones journaladas (`precomp:<id>` Scene JSON +
+instancia con desplazamiento/escala de tiempo, contenedora sin
+pintar si la referencia abstiene) y curvas Bézier por clave;
+grafo VFX nodal tipado journalado ejecutado por canal RGB
+lineal en preview/export (solo entrada `imagen` alimentada;
+profundidad/normal abstienen nombradas); 3D selección validada
++ pila de modificadores no destructiva (subdividir, extruir,
+proporcional, bisel, espejo) y export glTF de pieza por CLI
+`panel3d-gltf` con inventario firmado. Contrato MCP v4:
+texto de param hasta 32768 chars para esos payloads JSON.
 
 ## 15 · Certificación E2E
 
@@ -97,6 +109,30 @@ superficie real; **parcial** = existe con frontera declarada;
   con estado completo; ruta: delta `?since=rev` también
   para sondear revisión. Evidencia de la corrida fuera del
   repo (`evidencia.json` del workdir del harness).
+- **Fase 2 delta + caché de evidencias (2027-01-01, misma
+  corrida sintética, base `048eeb3`)**: antes reproducido en
+  ese HEAD 33.770 tk medidos (estado 23.567 en 25 sondeos ·
+  plan 6.687 · ecap 3.046 · percepción texto 470;
+  razonamiento declarado `sin_reportar`, total parcial).
+  Después, con sondeo por delta `?since=rev` verificado por
+  `sh` (1 snapshot + 24 deltas, 15 vacíos, 26/26 `sh` OK) y
+  caché de evidencias sha256: **12.732 tk medidos**
+  (estado 124 + delta 2.346 · plan 6.705 · ecap 3.067 ·
+  percepción texto 490; razonamiento `sin_reportar`),
+  −21.038 tk (−62,3 %; −62,4 % contra los 33.837 de la
+  corrida original). Estado+delta: 23.567 → 2.470 tk
+  (−89,5 %); el sobrecosto honesto de `sh`/`ev` en
+  plan/ecap/percepción suma +59 tk. Mismas 43 llamadas del
+  ledger, mismo escenario, Q=0,73, entrega Y4M+MP4 QC
+  limpio. Reanudación entre sesiones (puente reiniciado
+  sobre el mismo proyecto, agente heredando estado+shas,
+  medido aparte): delta vacío 51 tk, percepción lv2 nueva
+  499 tk (había cambiado desde rev8: miss honesto) y su
+  repetición omitida por `have` 74 tk, `ref.get` omitido
+  por `have` 97 tk, `budget.get` 436 tk; 2.184 bytes de
+  evidencia no reenviados, `ev_cache=[4 entradas, 0 hits
+  servidos, 2 hits cliente, 4 misses, 2184 B omitidos,
+  0 corruptas]`.
 
 ## Brechas con ruta (no bloqueos muertos)
 
@@ -106,12 +142,17 @@ superficie real; **parcial** = existe con frontera declarada;
    ejecutado en hardware.
 2. **Detach/multimonitor real**: ruta viewport egui secundario;
    hoy fullscreen por panel + dock.
-3. **Entrega multicanal y VFR nativa**: ruta preset con QC por
-   canal / timescale variable; hoy estéreo CFR declarado.
-4. **QC sobre el comprimido re-decodificado**: hoy señal sobre
-   el máster + reparseo/bitrate del contenedor; ruta: decode
-   propio del preset y mismo analizador.
-5. **Caché de evidencias entre sesiones y macroops con nombre**:
-   ruta memoria operativa + digest de contenido.
+3. **Entrega multicanal comprimida y mezcla 5.1 por buses**:
+   hoy 5.1 WAV (máster/PNG) por upmix declarado; AAC/Opus/HEVC
+   5.1 y buses 5.1 en entrega desde params abstienen nombrados.
+   Ruta: encoders multicanal medidos + mezcla de buses en el
+   consumidor. VFR queda en distribución H.264 sin B-frames.
+4. **QC re-decodificado HDR/HEVC garantizado**: distribución y
+   WebM ya lo exigen; HDR10/HEVC lo intentan y declaran
+   abstención si el decoder propio no casa. Ruta: decoder
+   10-bit/HDR certificado con corpus.
+5. **Macroops con nombre**: caché de evidencias entre sesiones
+   conectada (puente+nativo); falta plan guardado reutilizable
+   en memoria operativa.
 6. **NEON/Apple Silicon**: kernel y banco existen en x86; falta
    medición en hardware ARM.

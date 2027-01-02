@@ -112,3 +112,17 @@ from the public file-format structure (header, blocks, SDNA
 dictionary); no Blender (GPL) code, assets or libraries are
 incorporated, and no third-party editor code informed the
 implementation beyond general format facts.
+
+## EdiT Voice · Kokoro (au.voice / edit_voice)
+
+Optional, separately installed voice backend: Kokoro-82M int8
+weights (Apache-2.0, ~116 MB: `kokoro-v1.0.int8.onnx` +
+`voices-v1.0.bin`) run through the first-party script
+`tools/kokoro/sintetizar.py` using `kokoro-onnx` (MIT), `numpy`
+and `soundfile` from the user's own Python. No weights, voice
+samples or third-party code are bundled or uploaded in this
+repository; the 20 EdiT catalog profiles are first-party style
+mixes (weights over Kokoro style vectors) with first-party
+measurements. Without the model installed, synthesis falls back
+to the declared first-party formant preview. See
+`tools/kokoro/README.md`.

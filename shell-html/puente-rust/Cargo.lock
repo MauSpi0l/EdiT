@@ -357,6 +357,7 @@ version = "0.9.3"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -391,11 +392,21 @@ dependencies = [
  "douno-linear-render",
  "douno-media-io",
  "douno-motion-graphics",
+ "douno-nucleos",
  "douno-performance",
  "douno-timeline",
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "douno-gen-audio"
+version = "0.9.3"
+dependencies = [
+ "douno-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -491,6 +502,7 @@ dependencies = [
  "douno-audio-analysis",
  "douno-core",
  "douno-export",
+ "douno-gen-audio",
  "douno-media-io",
  "douno-session",
  "douno-timeline",

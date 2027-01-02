@@ -179,24 +179,37 @@ pub struct MedicionLoudness {
 /// escribe el sidecar WAV). Mono pesa como un canal BS.1770
 /// (10·log10(2) LU por debajo del mismo seno en estéreo dual).
 pub fn medir_loudness(pcm: &Pcm, muestras: usize) -> MedicionLoudness {
-    let canales = if pcm.channels == 1 { 1 } else { 2 };
-    let mut filtros = [[Biquad::default(); 2]; 2];
+    // 1/2 canales históricos; 6 = 5.1 BS.1770 (L R C peso 1,
+    // Ls/Rs peso 1.41, LFE excluido de la suma K). Otro conteo se
+    // mide como estéreo declarado por `canales` del informe.
+    let canales = match pcm.channels { 1 => 1, 6 => 6, _ => 2 };
+    let pesos: [f64; 6] = if canales == 6 {
+        [1.0, 1.0, 1.0, 0.0, 1.41, 1.41]
+    } else {
+        [1.0; 6]
+    };
+    let mut filtros = [[Biquad::default(); 2]; 6];
     let mut saltos: Vec<f64> = Vec::with_capacity(muestras / SALTO);
     let mut segmento = 0.0f64;
     let mut pico = PicoVerdadero::nuevo();
     let mut pico_muestra = 0.0f64;
     for i in 0..muestras {
-        let mut cuadro = [0.0f64; 2];
+        let mut cuadro = [0.0f64; 6];
         for (ch, valor) in cuadro.iter_mut().enumerate().take(canales) {
             let crudo = pcm.data.get(i * canales + ch).copied().unwrap_or(0);
             *valor = f64::from(crudo) / 32768.0;
         }
-        pico_muestra = pico_muestra.max(cuadro[0].abs()).max(cuadro[1].abs());
-        pico.paso(cuadro);
+        for v in cuadro.iter().take(canales) {
+            pico_muestra = pico_muestra.max(v.abs());
+        }
+        // True-peak interpolado sobre el par frontal; el pico de
+        // muestra de todos los canales acota el resto (declarado).
+        pico.paso([cuadro[0], cuadro[1]]);
         for (ch, &v) in cuadro.iter().enumerate().take(canales) {
+            if pesos[ch] == 0.0 { continue; }
             let y = filtros[ch][0].paso(v, SHELF);
             let y = filtros[ch][1].paso(y, RLB);
-            segmento += y * y;
+            segmento += pesos[ch] * y * y;
         }
         if (i + 1) % SALTO == 0 {
             saltos.push(segmento / SALTO as f64);
@@ -234,7 +247,7 @@ pub fn medir_loudness(pcm: &Pcm, muestras: usize) -> MedicionLoudness {
     };
     MedicionLoudness {
         integrada_lufs: integrada,
-        true_peak_dbtp: (pico.pico > 0.0).then(|| 20.0 * pico.pico.log10()),
+        true_peak_dbtp: (pico.pico.max(pico_muestra) > 0.0).then(|| 20.0 * pico.pico.max(pico_muestra).log10()),
         pico_muestra_dbfs: (pico_muestra > 0.0).then(|| 20.0 * pico_muestra.log10()),
         bloques_completos: bloques.len(),
         bloques_gate_absoluto: absolutos.len(),
@@ -404,6 +417,39 @@ mod tests {
         mono.data = mono.data.iter().step_by(2).copied().collect();
         let m = medir_loudness(&mono, 144_000);
         assert!((m.integrada_lufs.unwrap() + 23.01).abs() < 0.15, "{m:?}");
+    }
+
+    #[test]
+    fn loudness_51_pesos_bs1770_y_lfe_excluido() {
+        // 5.1 con el mismo seno 997 Hz amp 0.1 en L R C Ls Rs y
+        // silencio en LFE: suma K = (1+1+1+1.41+1.41)·(0.1²/2)
+        // frente a estéreo dual (1+1)·(0.1²/2): +10·log10(5.82/2).
+        let n = 144_000usize;
+        let mut data = Vec::with_capacity(n * 6);
+        for i in 0..n {
+            let v = 0.1 * (2.0 * std::f64::consts::PI * 997.0 * i as f64 / 48000.0).sin();
+            let s = (v * 32767.0).round() as i16;
+            data.extend([s, s, s, 0, s, s]);
+        }
+        let pcm = Pcm { channels: 6, data };
+        let m = medir_loudness(&pcm, n);
+        assert_eq!(m.canales, 6);
+        let esperado = -20.0 + 10.0 * (5.82f64 / 2.0).log10();
+        let got = m.integrada_lufs.unwrap();
+        assert!((got - esperado).abs() < 0.15, "5.1 {got} vs {esperado}");
+        // LFE a fondo de escala no mueve la integrada (excluido),
+        // pero sí el pico de muestra de todos los canales.
+        let mut data_lfe = Vec::with_capacity(n * 6);
+        for i in 0..n {
+            let v = 0.1 * (2.0 * std::f64::consts::PI * 997.0 * i as f64 / 48000.0).sin();
+            let s = (v * 32767.0).round() as i16;
+            let lfe = if i % 2 == 0 { 30000 } else { -30000 };
+            data_lfe.extend([s, s, s, lfe, s, s]);
+        }
+        let con_lfe = Pcm { channels: 6, data: data_lfe };
+        let m2 = medir_loudness(&con_lfe, n);
+        assert!((m2.integrada_lufs.unwrap() - got).abs() < 0.05, "LFE excluido de K");
+        assert!(m2.pico_muestra_dbfs.unwrap() > -1.0, "pico incluye LFE");
     }
 
     #[test]
