@@ -881,11 +881,16 @@ mod ecap_paridad_tests{
    bytes.extend_from_slice(&v.to_le_bytes()[..3]);bytes.extend_from_slice(&v.to_le_bytes()[..3]);
   }
   std::fs::write(&wav,&bytes).unwrap();
+  // La ingesta exige rutas canónicas, también en Windows (prefijo
+  // \\?\ de canonicalize). El fixture debe respetar el mismo contrato
+  // que prepare_with_color, sin relajar la verificación de identidad.
+  let wav=std::fs::canonicalize(&wav).unwrap();
+  let path=crate::strpath(&wav).unwrap();
   let sha=crate::hash(&wav).unwrap();
   let media=crate::media_ingestion::Record{assumed_709:false,
    kind:crate::media_ingestion::Kind::Audio,
-   source_path:wav.to_string_lossy().into_owned(),source_sha256:sha.clone(),
-   media_path:wav.to_string_lossy().into_owned(),media_sha256:sha.clone(),
+   source_path:path.clone(),source_sha256:sha.clone(),
+   media_path:path,media_sha256:sha.clone(),
    frames:60,has_audio:true};
   crate::commands::commit(&journal,crate::commands::Request{expected_revision:0,
    request_id:"registro-operador".into(),
