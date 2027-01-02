@@ -52,9 +52,11 @@ fn mutate(p: &mut Project, cmd: &Command) -> Result<()> {
     }
     if let Command::RemoveTrack { id } = cmd { let i=p.tracks.iter().position(|t|t.id==*id).ok_or("unknown track")?; if p.tracks[i].clips.iter().any(|c|c.locked) { return Err("track has locked clips".into()); } p.tracks.remove(i); return Ok(()); }
     if let Command::AddAsset { asset } = cmd { if asset.id.is_empty() || p.assets.iter().any(|a|a.id==asset.id) { return Err("duplicate or empty asset id".into()); } p.assets.push(asset.clone()); return Ok(()); }
+    if let Command::Lift{start_frame,frames,tracks}=cmd { return lift_extract(p,*start_frame,*frames,tracks,false); }
+    if let Command::Extract{start_frame,frames,tracks}=cmd { return lift_extract(p,*start_frame,*frames,tracks,true); }
     let tid = match cmd {
         Command::Insert{track,..}|Command::Remove{track,..}|Command::Move{track,..}|Command::Trim{track,..}|Command::Split{track,..}|Command::Lock{track,..}|Command::RippleTrim{track,..}|Command::Roll{track,..}|Command::Slip{track,..}|Command::Slide{track,..} => *track,
-        Command::AddTrack{..}|Command::SetParam{..}|Command::RegisterAsset{..}|Command::RemoveTrack{..}|Command::AddAsset{..} => unreachable!(),
+        Command::AddTrack{..}|Command::SetParam{..}|Command::RegisterAsset{..}|Command::RemoveTrack{..}|Command::AddAsset{..}|Command::Lift{..}|Command::Extract{..} => unreachable!(),
     };
     let profile = p.profile.clone();
     let t = p.tracks.iter_mut().find(|t| t.id == tid).ok_or("unknown track")?;
@@ -98,7 +100,61 @@ fn mutate(p: &mut Project, cmd: &Command) -> Result<()> {
             t.clips[r].frames=shift(t.clips[r].frames,inv)?;
             t.clips[r].source_start=shift(t.clips[r].source_start,sample_delta(&profile,*delta_frames)?)?;
         },
-        Command::AddTrack{..}|Command::SetParam{..}|Command::RegisterAsset{..}|Command::RemoveTrack{..}|Command::AddAsset{..} => unreachable!(),
+        Command::AddTrack{..}|Command::SetParam{..}|Command::RegisterAsset{..}|Command::RemoveTrack{..}|Command::AddAsset{..}|Command::Lift{..}|Command::Extract{..} => unreachable!(),
+    }
+    Ok(())
+}
+
+/// Lift (deja hueco) / Extract (cierra hueco) de un rango sobre las
+/// pistas nombradas — el alcance sync-lock es explícito, nunca se
+/// desplaza una pista no nombrada. Los clips que cruzan un borde se
+/// parten: la parte izquierda conserva id y la derecha recibe id
+/// nuevo determinista (max+1 en orden pista/clip), con
+/// `source_start` exacto por el perfil. Clip bloqueado tocado
+/// (dentro, partido o desplazado por extract) rechaza entero; el
+/// lote atómico deja el proyecto intacto.
+fn lift_extract(p:&mut Project,start:u64,frames:u64,tracks:&[u64],extract:bool)->Result<()>{
+    if frames==0 { return Err("lift/extract requiere frames>0".into()); }
+    let end=start.checked_add(frames).ok_or("lift/extract overflow")?;
+    if tracks.is_empty() { return Err("lift/extract requiere pistas nombradas (alcance sync-lock)".into()); }
+    let mut seen=BTreeSet::new();
+    for id in tracks {
+        if !seen.insert(*id) { return Err("lift/extract pista repetida".into()); }
+        if !p.tracks.iter().any(|t|t.id==*id) { return Err("lift/extract pista desconocida".into()); }
+    }
+    let profile=p.profile.clone();
+    let mut next_id=p.tracks.iter().flat_map(|t|&t.clips).map(|c|c.id).max().unwrap_or(0);
+    for track in p.tracks.iter_mut().filter(|t|seen.contains(&t.id)) {
+        let mut out:Vec<Clip>=Vec::with_capacity(track.clips.len());
+        for c in track.clips.drain(..) {
+            let c_end=c.start_frame.checked_add(c.frames).ok_or("overflow")?;
+            if c_end<=start {
+                out.push(c); continue;
+            }
+            if c.start_frame>=end {
+                if extract {
+                    guard(&c)?;
+                    let mut c=c; c.start_frame-=frames; out.push(c);
+                } else { out.push(c); }
+                continue;
+            }
+            // Solapa el rango: bloqueado rechaza, nunca se parte ni borra.
+            guard(&c)?;
+            if c.start_frame<start {
+                let mut left=c.clone(); left.frames=start-c.start_frame; out.push(left);
+            }
+            if c_end>end {
+                let offset=end-c.start_frame;
+                next_id=next_id.checked_add(1).ok_or("clip id overflow")?;
+                let mut right=c.clone();
+                right.id=next_id;
+                right.start_frame=if extract { start } else { end };
+                right.frames=c_end-end;
+                right.source_start=c.source_start.checked_add(profile.samples_at(offset)).ok_or("source overflow")?;
+                out.push(right);
+            }
+        }
+        track.clips=out;
     }
     Ok(())
 }
@@ -180,6 +236,44 @@ mod tests {
     #[test]fn roll(){let mut p=project();apply(&mut p,Command::Roll{track:1,left:1,right:2,delta_frames:5}).unwrap();let c=&p.tracks[0].clips;assert_eq!((c[0].frames,c[1].start_frame,c[1].frames,c[1].source_start),(35,35,25,SR+8000));}
     #[test]fn slip(){let mut p=project();apply(&mut p,Command::Slip{track:1,id:2,delta_frames:-5}).unwrap();let c=&p.tracks[0].clips[1];assert_eq!((c.start_frame,c.frames,c.source_start),(30,30,SR-8000));}
     #[test]fn slide(){let mut p=project();apply(&mut p,Command::Slide{track:1,left:1,id:2,right:3,delta_frames:5}).unwrap();let c=&p.tracks[0].clips;assert_eq!((c[0].frames,c[1].start_frame,c[1].frames,c[2].start_frame,c[2].frames),(35,35,30,65,25));}
+    #[test]fn lift_rango_parte_bordes_y_deja_hueco(){
+        let mut p=project();
+        // rango [15,45): parte clip1 (queda 0..15) y clip2 (derecha 45..60, id nuevo), clip3 intacto
+        apply(&mut p,Command::Lift{start_frame:15,frames:30,tracks:vec![1]}).unwrap();
+        let c=&p.tracks[0].clips;
+        assert_eq!(c.iter().map(|x|(x.id,x.start_frame,x.frames)).collect::<Vec<_>>(),vec![(1,0,15),(4,45,15),(3,60,30)]);
+        assert_eq!(c[1].source_start,SR+24000);
+    }
+    #[test]fn extract_cierra_hueco_solo_en_pistas_nombradas(){
+        let mut p=project();
+        apply_batch(&mut p,&[Command::AddTrack{id:2,kind:TrackKind::Audio},Command::Insert{track:2,clip:clip(9,0,90)}]).unwrap();
+        apply(&mut p,Command::Extract{start_frame:30,frames:30,tracks:vec![1]}).unwrap();
+        assert_eq!(p.tracks[0].clips.iter().map(|x|(x.id,x.start_frame,x.frames)).collect::<Vec<_>>(),vec![(1,0,30),(3,30,30)]);
+        // pista no nombrada no se desplaza ni se parte
+        assert_eq!(p.tracks[1].clips.iter().map(|x|(x.id,x.start_frame,x.frames)).collect::<Vec<_>>(),vec![(9,0,90)]);
+        // undo exacto por replay del journal (History)
+        let mut h=History::new(project());
+        h.edit(Command::Extract{start_frame:15,frames:30,tracks:vec![1]}).unwrap();
+        assert_eq!(h.project.tracks[0].clips.iter().map(|x|(x.start_frame,x.frames)).collect::<Vec<_>>(),vec![(0,15),(15,15),(30,30)]);
+        assert!(h.undo()); assert_eq!(h.project,project());
+        assert!(h.redo());
+    }
+    #[test]fn lift_extract_bloqueado_y_alcance_invalido_rechazan(){
+        let mut p=project();
+        apply(&mut p,Command::Lock{track:1,id:3,locked:true}).unwrap();
+        let antes=p.clone();
+        // extract desplazaría el bloqueado; lift dentro de el tambien
+        assert!(apply(&mut p,Command::Extract{start_frame:0,frames:30,tracks:vec![1]}).is_err());
+        assert!(apply(&mut p,Command::Lift{start_frame:60,frames:10,tracks:vec![1]}).is_err());
+        assert!(apply(&mut p,Command::Lift{start_frame:0,frames:0,tracks:vec![1]}).is_err());
+        assert!(apply(&mut p,Command::Extract{start_frame:0,frames:10,tracks:vec![]}).is_err());
+        assert!(apply(&mut p,Command::Extract{start_frame:0,frames:10,tracks:vec![99]}).is_err());
+        assert!(apply(&mut p,Command::Extract{start_frame:0,frames:10,tracks:vec![1,1]}).is_err());
+        assert_eq!(p,antes);
+        // lift que no toca al bloqueado si aplica
+        apply(&mut p,Command::Lift{start_frame:0,frames:30,tracks:vec![1]}).unwrap();
+        assert_eq!(p.tracks[0].clips.len(),2);
+    }
     #[test]fn atomic_lock(){let mut p=project();apply(&mut p,Command::Lock{track:1,id:3,locked:true}).unwrap();let before=p.clone();assert!(apply_batch(&mut p,&[Command::Slip{track:1,id:1,delta_frames:1},Command::RippleTrim{track:1,id:1,delta_frames:-5}]).is_err());assert_eq!(p,before);}
     #[test]fn top_layer_and_gap(){let mut p=project();p.tracks[0].clips=vec![clip(1,10,20)];apply_batch(&mut p,&[Command::AddTrack{id:2,kind:TrackKind::Video},Command::Insert{track:2,clip:clip(4,15,5)}]).unwrap();let s=video_schedule(&p).unwrap();assert_eq!(s.iter().map(|s|(s.start,s.frames,s.clip.as_ref().map(|c|c.id))).collect::<Vec<_>>(),vec![(0,10,None),(10,5,Some(1)),(15,5,Some(4)),(20,10,Some(1))]);assert_eq!(s[3].clip.as_ref().unwrap().source_start,SR+16000);}
 }

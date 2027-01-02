@@ -376,6 +376,11 @@ fn tools()->Value{json!({"tools":[
  let sha=json!({"type":"string","pattern":"^[a-fA-F0-9]{64}$"});
  let typed=|desc:&str|json!({"type":["object","null"],"description":desc});
  let op=|name:&str,fields:Vec<(&str,Value)>|{let mut props=serde_json::Map::new();props.insert("op".into(),json!({"const":name,"type":"string"}));let mut required=vec!["op"];for(k,v)in fields{props.insert(k.into(),v);required.push(k);}json!({"type":"object","additionalProperties":false,"required":required,"properties":props})};
+ let op_opt=|name:&str,fields:Vec<(&str,Value)>,optional:Vec<(&str,Value)>|{let mut props=serde_json::Map::new();props.insert("op".into(),json!({"const":name,"type":"string"}));let mut required=vec!["op"];for(k,v)in fields{props.insert(k.into(),v);required.push(k);}for(k,v)in optional{props.insert(k.into(),v);}json!({"type":"object","additionalProperties":false,"required":required,"properties":props})};
+ let arr_id=json!({"type":"array","maxItems":256,"items":{"type":"string","minLength":1,"maxLength":128}});
+ let arr_int=json!({"type":"array","maxItems":1024,"items":{"type":"integer","minimum":-432000,"maximum":432000}});
+ let pos=json!({"type":"integer","minimum":0,"maximum":4096});
+ let any=|desc:&str|json!({"description":desc});
  let grade=json!({"type":"object","required":["domain"],"properties":{"domain":{"enum":["sdr","hdr","hdr_advanced"]}},"description":"Typed native color program: sdr nodes<=32/output/lut_cube<=9^3; hdr exposure_milli_ev[-4000,4000]/keys/region; hdr_advanced +zone_milli_ev[3]x[-2000,2000]/saturation_ppm[0,2000000]. Runtime rejects unknown fields, invalid graph and out-of-range parameters."});
  let ops=vec![
   op("set_color_program",vec![("id",id.clone()),("source_sha256",sha.clone()),("program",grade)]),
@@ -387,7 +392,7 @@ fn tools()->Value{json!({"tools":[
   op("set_param",vec![("domain",id.clone()),("target",id.clone()),("name",id.clone()),("value",json!({"description":"param ECAP num|str|bool|[nums]; null borra; protegida abstiene"}))]),
   op("set_motion",vec![("id",id.clone()),("source_sha256",sha.clone()),("motion",typed("Motion tipado: zoom/x/y/rotation/opacity/exposure ppm-mdeg, channels con keyframes, stack fx"))]),
   op("set_roto_mask",vec![("id",id.clone()),("source_sha256",sha.clone()),("points_ppm",json!({"type":"array","minItems":3,"maxItems":64,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0,"maximum":1000000}}})),("feather_ppm",json!({"type":"integer","minimum":0,"maximum":250000}))]),
-  op("set_transition",vec![("a",id.clone()),("b",id.clone()),("spec",typed("spec dissolve tipada o null"))]),
+  op_opt("set_transition",vec![("a",id.clone()),("b",id.clone()),("spec",typed("spec dissolve tipada o null"))],vec![("morph",typed("morph tipado o null; opcional"))]),
   op("index_marker",vec![("frame",frame.clone()),("text",json!({"type":["string","null"],"maxLength":4096}))]),
   op("create_title",vec![("id",id.clone()),("owner",id.clone()),("text",json!({"type":"string","maxLength":4096})),("start_frame",frame.clone()),("frames",frame.clone()),("font_sha256",sha.clone())]),
   op("set_title_text",vec![("id",id.clone()),("text",json!({"type":"string","maxLength":4096})),("template",id.clone())]),
@@ -398,19 +403,90 @@ fn tools()->Value{json!({"tools":[
   op("remove_media",vec![("id",id.clone())]),op("remove_audio",vec![("id",id.clone())]),
   op("move_video",vec![("id",id.clone()),("track",id.clone()),("start_frame",frame.clone())]),
   op("trim_video",vec![("id",id.clone()),("start_frame",frame.clone()),("end_frame",frame.clone())]),
-  op("split_video",vec![("id",id.clone()),("at_frame",frame),("new_id",id.clone())]),
+  op("split_video",vec![("id",id.clone()),("at_frame",frame.clone()),("new_id",id.clone())]),
   op("slip_video",vec![("id",id.clone()),("delta_frames",delta.clone())]),
   op("roll_video",vec![("left",id.clone()),("right",id.clone()),("delta_frames",delta.clone())]),
   op("slide_video",vec![("id",id.clone()),("delta_frames",delta.clone())]),
-  op("ripple_video",vec![("id",id.clone()),("delta_frames",delta)]),
+  op("ripple_video",vec![("id",id.clone()),("delta_frames",delta.clone())]),
   op("set_locked",vec![("id",id.clone()),("locked",json!({"type":"boolean"}))]),
   op("set_track_locked",vec![("track",id.clone()),("locked",json!({"type":"boolean"}))]),
-  op("set_primitive_enabled",vec![("id",id),("enabled",json!({"type":"boolean"}))])];
+  op("set_primitive_enabled",vec![("id",id.clone()),("enabled",json!({"type":"boolean"}))]),
+  // Paridad agente=humano (apartado 11): toda op Edit que el
+  // journal ejecuta se declara aqui; solo register_media y
+  // replace_with_derivative quedan fuera (operador local,
+  // ed.media). Antes el runtime las aceptaba sin declararlas:
+  // capacidad real invisible para el agente.
+  op("define_role",vec![("id",id.clone()),("label",any("{name,color:[r,g,b] 0..255,parent:id|null,enabled:bool}"))]),
+  op("assign_role",vec![("id",id.clone()),("role",id.clone())]),
+  op("assembly",vec![("prefix",id.clone()),("cuts",arr_int.clone()),("remove",json!({"type":"array","maxItems":256,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer"}}}))]),
+  op("splice",vec![("plan",any("{id,asset:sha256,track,dialogue:id|null,at:frame,frames,source_start,sync:[track]|null}"))]),
+  op("splice_batch",vec![("plans",json!({"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","description":"plan splice; at estrictamente creciente"}}))]),
+  op_opt("set_sequence_rate",vec![("num",json!({"type":"integer","minimum":1,"maximum":100000})),("den",json!({"type":"integer","minimum":1,"maximum":100000}))],vec![("floor_boundaries",json!({"type":"boolean"}))]),
+  op("reorder_video_track",vec![("id",id.clone()),("position",pos.clone())]),
+  op("move_dialogue_track",vec![("video_id",id.clone()),("track",id.clone())]),
+  op("set_projective_placement",vec![("id",id.clone()),("source_sha256",sha.clone()),("source_start",delta.clone()),("reference_id",id.clone()),("reference_sha256",sha.clone()),("reference_start",delta.clone()),("track_id",json!({"type":"integer","minimum":0})),("evidence_sha256",sha.clone()),("quad",any("TemporalQuad tipado con evidencia"))]),
+  op("move_title",vec![("id",id.clone()),("start_frame",frame.clone()),("frames",frame.clone())]),
+  op("set_title_style",vec![("id",id.clone()),("style",any("Style tipado de tipografia cinetica"))]),
+  op("remove_title_style",vec![("id",id.clone())]),
+  op("set_graphic_matte",vec![("id",id.clone()),("reference_id",id.clone()),("source_sha256",sha.clone()),("source_start",delta.clone()),("first",json!({"type":"integer","minimum":0})),("evidence_sha256",sha.clone()),("mask",any("TemporalMask tipada")),("inside",json!({"type":"boolean"}))]),
+  op("remove_graphic_matte",vec![("id",id.clone())]),
+  op("set_temporal_mask",vec![("id",id.clone()),("source_sha256",sha.clone()),("source_start",delta.clone()),("track_id",json!({"type":"integer","minimum":0})),("association",id.clone()),("evidence_sha256",sha.clone()),("mask",any("TemporalMask tipada"))]),
+  op("set_camera_group",vec![("group",any("CameraGroup tipado"))]),
+  op("remove_camera_group",vec![("id",id.clone())]),
+  op("set_film_finish",vec![("finish",any("FilmFinish tipado"))]),
+  op("save_color_version",vec![("id",id.clone()),("name",json!({"type":"string"}))]),
+  op("activate_color_version",vec![("id",id.clone())]),
+  op("remove_color_version",vec![("id",id.clone())]),
+  op("set_candidatos_montaje",vec![("candidatos",any("candidatos medidos del montaje semantico (JSON del documento)"))]),
+  op("evento_rama_montaje",vec![("evento",any("evento RamaMontaje/HistorialTimeline (JSON del documento)"))]),
+  op("set_timeline_color",vec![("adjustment",any("Adjustment tipado de la pila de color de secuencia"))]),
+  op("remove_timeline_color",vec![("id",id.clone())]),
+  op("move_timeline_color",vec![("id",id.clone()),("position",pos.clone())]),
+  op("duplicate_timeline_color",vec![("id",id.clone()),("new_id",id.clone())]),
+  op("set_primitive",vec![("registro",any("{id,clase,item:id|null,source_sha256:sha|null,payload,motivos:[str],digest:sha256}; clase abierta sin whitelist (voz/gen-audio incluidos), el motor valida cada clase"))]),
+  op("apply_primitive_plan",vec![("registro",any("registro de primitiva aprobado; aplica cortes+LUT+mezcla atomico o abstiene"))]),
+  op("remove_primitive",vec![("id",id.clone())]),
+  op("move_primitive",vec![("id",id.clone()),("position",pos.clone())]),
+  op("duplicate_primitive",vec![("id",id.clone()),("new_id",id.clone())]),
+  op("set_contour_mask",vec![("id",id.clone()),("source_sha256",sha.clone()),("loops_ppm",json!({"type":"array","maxItems":64,"items":{"type":"array","maxItems":512,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0,"maximum":1000000}}}}))]),
+  op("set_raster_mask",vec![("id",id.clone()),("source_sha256",sha.clone()),("width",json!({"type":"integer","minimum":1,"maximum":8192})),("height",json!({"type":"integer","minimum":1,"maximum":8192})),("runs_hex",json!({"type":"string","maxLength":1048576}))]),
+  op("ripple_start_video",vec![("id",id.clone()),("delta_frames",delta.clone())]),
+  op("replace_video",vec![("id",id.clone()),("asset",sha.clone()),("source_start",json!({"type":"integer","minimum":0}))]),
+  op("ripple_range",vec![("prefix",id.clone()),("start",delta.clone()),("end",delta.clone()),("tracks",arr_id.clone())]),
+  op("compact_track",vec![("track",id.clone())]),
+  op("create_subclip",vec![("id",id.clone()),("asset",sha.clone()),("name",json!({"type":"string","minLength":1,"maxLength":256})),("source_in",delta.clone()),("source_out",delta.clone())]),
+  op("remove_subclip",vec![("id",id.clone())]),
+  op("duplicate_sequence",vec![("id",id.clone())]),
+  op("activate_sequence",vec![("id",id.clone())]),
+  op("permute_video",vec![("track",id.clone()),("ids",arr_id.clone()),("order",arr_id.clone())]),
+  op("stack_video",vec![("id",id.clone()),("new_track",id.clone())]),
+  op("camera_cuts",vec![("prefix",id.clone()),("start",delta.clone()),("end",delta.clone()),("angles",arr_id.clone()),("cuts",json!({"type":"array","maxItems":128,"items":{"type":"object","additionalProperties":false,"required":["frame","angle"],"properties":{"frame":{"type":"integer"},"angle":{"type":"integer","minimum":0,"maximum":63}}}}))]),
+  op("change_camera",vec![("id",id.clone()),("angle",id.clone())]),
+  op("set_primary_storyline",vec![("track",json!({"type":["string","null"],"maxLength":128}))]),
+  op("position_video",vec![("id",id.clone()),("track",id.clone()),("start_frame",frame.clone()),("prefix",id.clone())]),
+  op("set_connection",vec![("child",id.clone()),("parent",json!({"type":["string","null"],"maxLength":128})),("offset",delta.clone())]),
+  op("move_video_policy",vec![("id",id.clone()),("track",id.clone()),("start_frame",frame),("policy",json!({"type":"string","enum":["insert","overwrite","reject"]})),("sync",arr_id),("prefix",id)])];
  a.push(json!({"name":"project_preview","description":"Validate native journal edit (1-64 ops: edicion/color/audio/motion/vfx/3d/subtitulos) or undo/redo alone at expected revision. No project mutation. Lock changes are their own transaction; advanced trims individual; media registration is operator-only.","inputSchema":{"type":"object","additionalProperties":false,"required":["expected_revision","request_id","change"],"properties":{"expected_revision":{"type":"integer","minimum":0},"request_id":json!({"type":"string","minLength":1,"maxLength":128}),"change":{"oneOf":[{"type":"object","additionalProperties":false,"required":["action","ops"],"properties":{"action":{"type":"string","const":"edit"},"ops":{"type":"array","minItems":1,"maxItems":64,"items":{"oneOf":ops}}}},{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"type":"string","enum":["undo","redo"]}}}]}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
  a.push(json!({"name":"project_color_preview","description":"Measure actual SDR before/after frames and Filmcraft scopes for one proposed grade. Read only, bound journal.","inputSchema":{"type":"object","additionalProperties":false,"required":["request","frame"],"properties":{"request":{"type":"object"},"frame":{"type":"integer","minimum":0,"maximum":432000}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
  if s.allow_edits{a.push(json!({"name":"project_commit","description":"Apply exactly the last previewed transaction to the bound journal. Local operator explicitly enabled edits at startup. Stale revision rejected by native journal.","inputSchema":{"type":"object","additionalProperties":false,"required":["preview_token"],"properties":{"preview_token":{"type":"string","minLength":64,"maxLength":64}}},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}}));}
  }out
  }
+/// Nombres de ops Edit declaradas en el schema MCP nativo
+/// (project_preview/project_commit), leidos del schema servido:
+/// la matriz de paridad los contrasta con el enum Edit real.
+pub(crate) fn ops_schema_nombres()->Vec<String>{
+ let s=ProjectScope{journal:"unused".into(),allow_edits:true,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0};
+ let tools=project_tools(Some(&s));
+ let preview=tools["tools"].as_array().unwrap().iter().find(|t|t["name"]=="project_preview").unwrap();
+ preview["inputSchema"]["properties"]["change"]["oneOf"][0]["properties"]["ops"]["items"]["oneOf"].as_array().unwrap()
+  .iter().map(|o|o["properties"]["op"]["const"].as_str().unwrap().to_string()).collect()
+}
+/// Nombres de herramientas MCP nativas servidas con journal y
+/// ediciones habilitadas por el operador.
+pub(crate) fn herramientas_nombres()->Vec<String>{
+ let s=ProjectScope{journal:"unused".into(),allow_edits:true,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0};
+ project_tools(Some(&s))["tools"].as_array().unwrap().iter().map(|t|t["name"].as_str().unwrap().to_string()).collect()
+}
 fn rpc_error(id:Value,code:i32,message:&str)->Value{json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})}
 #[cfg(test)]fn handle(v:Value,state:&mut u8)->Option<Value>{handle_session(v,state,&mut SessionCache::default(),&mut None)}
 fn handle_session(v:Value,state:&mut u8,cache:&mut SessionCache,scope:&mut Option<ProjectScope>)->Option<Value>{

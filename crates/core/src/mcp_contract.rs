@@ -17,7 +17,7 @@
 //! journal v2 `Edit` tipado): este módulo no ejecuta ni finge.
 
 /// Versión del contrato compartido. Sube cuando cambia el catálogo.
-pub const CONTRACT_V: u32 = 2;
+pub const CONTRACT_V: u32 = 3;
 /// Ops máximas por lote/plan en ambas superficies.
 pub const MAX_OPS: usize = 64;
 /// Presupuesto editorial: 2 h a 60 fps (Clock::MAX_SECONDS del nativo).
@@ -210,6 +210,7 @@ pub const PARAM_SPECS: &[(&str, &str, f64, f64, &str)] = &[
     ("motion", "opacity", 0.0, 1.0, "alpha"),
     ("vfx", "opacidad", 0.0, 1.0, "alpha"),
     ("timeline", "speed", -16.0, 16.0, "x"),
+    ("meta", "rating", 0.0, 5.0, "stars"),
 ];
 
 /// ¿Es `name` un parámetro numérico conocido en algún dominio?
@@ -250,8 +251,8 @@ pub const JOURNAL_RULES: &[(&str, &str)] = &[
     ("lock", "clip/track bloqueado rechaza mutaciones y params; desbloquear es su propia transaccion (nativo) u op ed.lock (puente)"),
     ("undo_redo", "undo/redo van solos en el lote y restauran exacto; un lote nuevo tras undo descarta el redo"),
     ("atomic", "lote de 1..=64 ops atomico en 1 revision; abstencion/error no aplica parcial salvo allow_partial declarado (puente)"),
-    ("confirm", "quitar clip exige confirm:true (puente ed.rm); en nativo remove_media pasa por preview+commit del operador"),
-    ("operator", "registrar media nueva y publicar/borrar originales son del operador local, nunca de un argumento RPC"),
+    ("confirm", "quitar clip/pista exige confirm:true (puente ed.rm/ed.trk-); en nativo remove_* pasa por preview+commit y journal con undo exacto, nunca borra el original"),
+    ("operator", "publicar/borrar originales: solo Mau en persona, ningun RPC. Registrar media: nativo operador local (ed.media); puente ed.import importa path local con probe en el puente que el operador lanzo, journalado y deshacible"),
     ("revision", "toda mutacion exige la revision base actual (base_rev/expected_revision); obsoleta = rechazo con delta"),
 ];
 
@@ -315,6 +316,10 @@ const fn op(
 pub const OPS: &[OpSpec] = &[
     // Edición / timeline
     op("ed.trk+", "ed", Perm::Write, true, "aplica", "add_video_track|add_dialogue_track", ""),
+    op("ed.trk-", "ed", Perm::Confirm, true, "aplica", "-", "puente RemoveTrack con confirm y undo; nativo sin remove_track tipado: abstencion nombrada, insumo op Edit nueva"),
+    op("ed.rename", "ed", Perm::Write, true, "aplica", "-", "puente params timeline|track:t|name con consumidor en shell/estado; nativo sin nombre de pista en documento (set_param no lo pinta): abstencion nombrada"),
+    op("ed.import", "ed", Perm::Write, true, "aplica", "-", "puente: probe real + AddAsset journalado deshacible en el puente local del operador; nativo: registro de media operador (ed.media), ningun path por RPC"),
+    op("au.trk", "au", Perm::Write, true, "aplica", "set_mix", "puente params audio|track:t|gain_db/pan/mute/solo con consumidor mezcla; nativo strips de la mezcla canonica via set_mix"),
     op("ed.ins", "ed", Perm::Write, true, "aplica", "insert_media|insert_audio", "nativo exige asset ya registrado (source_sha256)"),
     op("ed.rm", "ed", Perm::Confirm, true, "aplica", "remove_media|remove_audio", "confirm obligatorio; nunca borra el original"),
     op("ed.mv", "ed", Perm::Write, true, "aplica", "move_video", ""),
@@ -328,8 +333,13 @@ pub const OPS: &[OpSpec] = &[
     op("ed.dup", "ed", Perm::Write, true, "aplica", "-", "nativo: sin duplicar clip tipado (duplicate_sequence es otra cosa); insumo: op Edit nueva"),
     op("ed.mark", "ed", Perm::Write, true, "aplica", "index_marker", ""),
     op("ed.trans", "ed", Perm::Write, true, "aplica", "set_transition", "puente journala params; nativo spec tipada dissolve/morph"),
-    op("ed.speed", "ed", Perm::Write, true, "aplica", "-", "nativo: sin retime tipado en Edit; insumo: comando retime con resampling declarado"),
+    op("ed.speed", "ed", Perm::Write, true, "aplica", "-", "puente: v constante o ramp [[frame,rate]..] curva tau consumida en preview visor y export; nativo: sin retime tipado en Edit, retime_edit derivado constante"),
     op("ed.sel", "ed", Perm::Write, true, "aplica", "-", "seleccion/playhead compartidos viven en params del puente; nativo no los journala"),
+    op("ed.lift", "ed", Perm::Confirm, true, "aplica", "-", "lift de rango multi-pista (deja hueco, parte clips en bordes); nativo: selection_action lift por clips, sin rango unico"),
+    op("ed.extract", "ed", Perm::Confirm, true, "aplica", "ripple_range", "extract de rango multi-pista (cierra hueco en pistas nombradas); nativo RippleRange equivalente"),
+    op("org.tag", "org", Perm::Write, true, "aplica", "-", "clasificacion de tomas: rating 0..5 y etiquetas por asset en params meta; nativo sin clasificacion tipada"),
+    op("org.save", "org", Perm::Write, true, "aplica", "-", "coleccion inteligente guardada como regla en params meta; se evalua en org.query, nunca lista congelada"),
+    op("org.query", "org", Perm::Read, false, "lee", "-", "biblioteca: filtra assets (audio/usado/duracion/rating/etiqueta/texto), duplicados por huella/ruta y relaciones asset->clips; lectura sin journal"),
     op("ed.media", "ed", Perm::Operator, false, "-", "register_media|replace_with_derivative", "registro de media = operador local; ningun RPC lo concede"),
     // Journal
     op("jr.undo", "jr", Perm::Write, true, "aplica", "action:undo", "va solo en el lote"),
@@ -340,26 +350,39 @@ pub const OPS: &[OpSpec] = &[
     op("co.program", "co", Perm::Write, true, "-", "set_color_program", "puente: sin programa tipado; usa co.adj params"),
     op("co.nodal", "co", Perm::Write, true, "-", "set_nodal_color", "puente: grafo nodal solo como params vx/co genericos"),
     op("co.pipeline", "co", Perm::Write, true, "-", "set_color_pipeline", "puente: sin pipeline tipado"),
-    op("co.film", "co", Perm::Write, true, "-", "set_film_finish|set_camera_group", "puente: sin film finish tipado"),
+    op("co.film", "co", Perm::Write, true, "-", "set_film_finish|set_camera_group|remove_camera_group", "puente: sin film finish tipado"),
+    op("co.version", "co", Perm::Write, true, "-", "save_color_version|activate_color_version|remove_color_version", "versiones de grade de la pila de capas: guardar foto, activar sustituye la pila en la misma transaccion; puente sin versiones"),
     op("co.preview", "co", Perm::Read, false, "-", "project_color_preview", "mide frames reales antes/despues+scopes; puente sin decodificador"),
     // Audio
     op("au.adj", "au", Perm::Write, true, "aplica", "set_mix", "puente params gain_db/pan/lufs con rango; nativo mezcla canonica del documento"),
-    op("au.bus", "au", Perm::Write, true, "aplica", "set_mix", "buses dialogue/music/effects/master, grafo de inserts, stereo|5.1 en nativo"),
+    op("au.bus", "au", Perm::Write, true, "aplica", "set_mix", "buses dialogue/music/effects/master, grafo de inserts (restauracion/reverb/true_peak/ganancia/eq/compresor/puerta), sends y automatizacion, stereo|5.1 en nativo"),
     op("au.mix", "au", Perm::Write, true, "-", "set_mix", "puente: mezcla por params au.bus, no el objeto Mix"),
     // Motion / títulos
     op("mo.adj", "mo", Perm::Write, true, "aplica", "set_motion", "puente params; nativo Motion tipado+source_sha256"),
     op("mo.kf", "mo", Perm::Write, true, "aplica", "set_motion", "keyframes por canal en nativo (channels/curves)"),
-    op("mo.layer", "mo", Perm::Write, true, "aplica", "create_title|set_title_style|set_title_text", "puente params layer:id texto JSON o campos tipo/color/opacidad/x/y/ancho/alto/texto -> capas_motion; nativo capas tipadas"),
+    op("mo.layer", "mo", Perm::Write, true, "aplica", "create_title|set_title_style|set_title_text", "puente params layer:id texto JSON o campos tipo/color/opacidad/x/y/ancho/alto/texto -> capas_motion; nativo capas tipadas; escena Motion con padres (jerarquia) y repetidores por capa en el payload de escena"),
     op("mo.motion", "mo", Perm::Write, true, "-", "set_motion", "puente: motion por params mo.adj/mo.kf"),
     // VFX
-    op("vx.adj", "vx", Perm::Write, true, "aplica", "set_roto_mask|set_raster_mask|set_contour_mask", "mascaras tipadas+source_sha256 en nativo"),
+    op("vx.adj", "vx", Perm::Write, true, "aplica", "set_roto_mask|set_raster_mask|set_contour_mask|set_temporal_mask|set_projective_placement", "mascaras/colocacion tipadas+source_sha256+evidencia en nativo"),
     op("fx.add", "vx", Perm::Write, true, "aplica", "-", "puente params fx:nombre cantidad/JSON/campos -> efectos keying/mascara, pila clip_fx o grano; nativo pila en Motion.stack via set_motion"),
     op("fx.byp", "vx", Perm::Write, true, "aplica", "set_primitive_enabled", "primitivas/efectos habilitados en nativo"),
-    op("vx.node", "vx", Perm::Write, true, "aplica", "-", "puente params node:id tipo/cantidad/color/pluma o JSON -> efectos/fx_clip/grano; nativo grafo sin op Edit suelta"),
+    op("fx.prim", "vx", Perm::Write, true, "-", "set_primitive|apply_primitive_plan|remove_primitive|move_primitive|duplicate_primitive", "registro tipado clase/item/source_sha256/payload/motivos/digest; clase abierta sin whitelist (voz/gen-audio incluidos), el motor valida cada clase; puente: clases via params fx/node/layer/obj"),
+    op("co.timeline", "co", Perm::Write, true, "-", "set_timeline_color|remove_timeline_color|move_timeline_color|duplicate_timeline_color", "pila de color de secuencia tipada; puente co.adj params"),
+    op("mo.title", "mo", Perm::Write, true, "-", "move_title|set_title_style|remove_title_style", "puente: titulo por params mo.layer, sin codigo mo.title; nativo titulo tipado mover/estilo"),
+    op("ed.org", "ed", Perm::Write, true, "-", "reorder_video_track|move_dialogue_track|permute_video|stack_video|position_video|set_connection|set_primary_storyline|compact_track|ripple_range|move_video_policy", "organizacion tipada del documento; puente sin equivalente (params no reordenan el documento)"),
+    op("ed.multicam", "ed", Perm::Write, true, "-", "camera_cuts|change_camera", "multicamara tipada; puente sin equivalente"),
+    op("ed.subclip", "ed", Perm::Write, true, "-", "create_subclip|remove_subclip", "subclips tipados; puente sin equivalente"),
+    op("ed.seq", "ed", Perm::Write, true, "-", "duplicate_sequence|activate_sequence", "secuencias tipadas; puente una sola secuencia sesion"),
+    op("ed.role", "ed", Perm::Write, true, "-", "define_role|assign_role", "roles/etiquetas tipados; puente params sem legados no equivalen"),
+    op("ed.rate", "ed", Perm::Write, true, "-", "set_sequence_rate", "ritmo de secuencia racional tipado; puente perfil de sesion fijo"),
+    op("ed.assembly", "ed", Perm::Write, true, "-", "assembly|splice|splice_batch", "montaje/splice tipado atomico; puente ed.ins/ed.rm por clip"),
+    op("ed.replace", "ed", Perm::Write, true, "-", "replace_video", "reemplazar fuente del clip tipado (asset registrado); puente ed.rm+ed.ins"),
+    op("ed.candidatos", "ed", Perm::Write, true, "-", "set_candidatos_montaje|evento_rama_montaje", "candidatos/ramas de montaje en el documento; puente plan/memoria ECAP no equivalen"),
+    op("vx.node", "vx", Perm::Write, true, "aplica", "-", "puente params node:id tipo/cantidad/color/pluma o JSON -> efectos/fx_clip/grano; nativo grafo sin op Edit suelta; grafo VFX tipado con puertos imagen/mascara/escalar/trayectoria/profundidad/normal y nodos reluz/DOF"),
     op("vx.matte", "vx", Perm::Write, true, "-", "set_graphic_matte|set_temporal_mask|set_projective_placement", "puente: sin matte tipado con evidencia sha"),
     // 3D
     op("d3.adj", "d3", Perm::Write, true, "aplica", "set_scene_program", "puente params; nativo programa de escena tipado"),
-    op("d3.obj", "d3", Perm::Write, true, "aplica", "set_scene_program", "puente params obj:id primitiva/material/pos/escala o JSON -> escenas3d; nativo objetos en programa de escena"),
+    op("d3.obj", "d3", Perm::Write, true, "aplica", "set_scene_program", "puente params obj:id primitiva/material/pos/escala o JSON -> escenas3d; nativo objetos en programa de escena; malla editable (subdividir/extruir cara/proporcional) como Geometria::Malla en escenas3d"),
     op("d3.scene", "d3", Perm::Write, true, "-", "set_scene_program", "puente: escena por params d3.obj (primitivas agrupadas por rango, camara/luz por defecto declaradas)"),
     // Subtítulos / exportación
     op("sub.cue", "ex", Perm::Write, true, "aplica", "set_subtitle_cues", "cues del documento con undo y pista mov_text en nativo"),
@@ -459,7 +482,7 @@ mod tests {
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), OPS.len(), "codigos duplicados");
-        for dept in ["ed", "co", "au", "mo", "vx", "d3", "ex", "jr", "perc", "ecap"] {
+        for dept in ["ed", "org", "co", "au", "mo", "vx", "d3", "ex", "jr", "perc", "ecap"] {
             assert!(OPS.iter().any(|o| o.dept == dept), "sin ops de {dept}");
         }
         // Audio/Motion/VFX/3D ejecutables en nativo, no solo params.

@@ -1557,7 +1557,15 @@ impl Puente {
             return (404, "application/json; charset=utf-8", serde_json::to_vec(&self.error(format!(
                 "abstención declarada: hueco sin clip de vídeo en el frame {frame} del proyecto; el visor no inventa imagen"))).unwrap_or_default());
         };
-        let sample = clip.source_start + p.profile.samples_at(frame - clip.start_frame);
+        // Preview=export: el visor consume la rampa tau journalada
+        // (speed/speed_ramp) con el mismo muestreo del motor.
+        let sample = match douno_export::consumidor::muestra_visor(&p, clip, frame - clip.start_frame) {
+            Ok(s) => s,
+            Err(e) => {
+                return (404, "application/json; charset=utf-8", serde_json::to_vec(&self.error(format!(
+                    "abstención declarada: {e}; el visor no inventa imagen"))).unwrap_or_default());
+            }
+        };
         let w = query_u64(raw_path, "w").unwrap_or(960) as u32;
         let h = query_u64(raw_path, "h").unwrap_or(540) as u32;
         match self.frame_png(&clip.asset_id.clone(), sample, w, h) {
@@ -1775,7 +1783,11 @@ const CATALOGO: &[(&str, &str, &str, &str, &str, &str, bool, u64, &str, [&str; 2
     ("ed.dup", "ed", "duplicar clip en destino libre", "t:u64,c:u64,s:u64f,nid?:u64", "clip existe; destino sin solape; nid libre", "+1 clip copia (asset/fuente/duracion)", true, 14, "aplica", ["duplicar,copiar clip", "duplicate,copy clip"]),
     ("ed.mark", "ed", "marcador de timeline (null borra)", "id:str,at:u64f,txt?:str", "id no vacio", "params[timeline|proyecto|marker:id]=at; texto en marker:id:txt", true, 12, "aplica", ["marcador,marca", "marker"]),
     ("ed.trans", "ed", "transicion en corte del clip", "c:u64,k:str,f:u64f", "clip existe; f>0", "params[timeline|clip:c|transition]=k, transition_frames=f", true, 14, "aplica", ["transicion,disolucion", "transition,dissolve"]),
-    ("ed.speed", "ed", "velocidad/retime del clip (1=normal,-1=reversa)", "c:u64,v:num!=0", "clip existe; |v| en (0,16]", "params[timeline|clip:c|speed]=v", true, 12, "aplica", ["velocidad,camara lenta,reversa", "speed,retime,reverse"]),
+    ("ed.speed", "ed", "velocidad/retime del clip: constante o rampa curva tau", "c:u64,v:num!=0 | c:u64,ramp:[[frame,rate]..]", "clip existe; |v|<=8; ramp 1..256 claves frame local creciente desde 0, rate -8..8 (0=freeze); v y ramp excluyentes", "params[timeline|clip:c|speed|speed_ramp]; consumidor tau en visor y export, audio WSOLA por media", true, 14, "aplica", ["velocidad,camara lenta,reversa,rampa velocidad", "speed,retime,reverse,speed ramp"]),
+    ("ed.lift", "ed", "lift de rango: quita [s,s+f) dejando hueco", "s:u64f,f:u64f>0,tr:[u64],cf:1", "pistas nombradas (alcance sync-lock); clips tocados no bloqueados; cf=confirm", "parte clips en bordes (derecha id nuevo), hueco en tr; undo exacto", true, 14, "aplica", ["lift,quitar rango hueco", "lift range"]),
+    ("ed.extract", "ed", "extract de rango: quita [s,s+f) cerrando hueco", "s:u64f,f:u64f>0,tr:[u64],cf:1", "pistas nombradas (alcance sync-lock); clips tocados/desplazados no bloqueados; cf=confirm", "parte en bordes y desplaza siguientes -f solo en tr; undo exacto", true, 14, "aplica", ["extract,quitar rango cerrar", "extract range,ripple delete"]),
+    ("org.tag", "org", "clasificar toma: rating/etiqueta de asset", "as:str,rating?:0..5|null,tag?:str,on?:bool", "asset existe; rating null borra; tag con on (def true)", "params[meta|asset:as|rating|tag:tag]; undo exacto", true, 12, "aplica", ["clasificar toma,rating,etiqueta", "rate take,tag asset"]),
+    ("org.save", "org", "coleccion inteligente: guarda regla, no lista", "nombre:str,regla:{audio?,usado?,min_s?,max_s?,rating_min?,tag?,texto?,duplicados?}|null", "nombre valido; regla valida; null borra", "params[meta|coleccion:nombre|regla]=JSON; org.query la reevalua", true, 14, "aplica", ["coleccion inteligente,smart bin", "smart collection,smart bin"]),
     ("ed.sel", "ed", "seleccion y playhead compartidos", "c?:u64,at?:u64f", "al menos uno", "params[proyecto|proyecto|selection/playhead]", true, 10, "aplica", ["seleccionar,playhead,cabezal", "select,playhead"]),
     ("fx.add", "vx", "anadir efecto a la pila del clip (null quita)", "c:u64,fx:str,v?:num|bool|{json},cantidad?:0..1,color?,pluma?", "clip existe; fx keying/mascara/grano o pila desenfoque/vineta/nitidez/glitch...", "params[vfx|clip:c|fx:nombre]=v|true + fx:nombre:campo; consumidor efectos/fx_clip/grano", true, 14, "aplica", ["efecto,anadir efecto,pila", "effect,add effect,stack"]),
     ("fx.byp", "vx", "bypass/activar efecto de la pila", "c:u64,fx:str,on:bool", "efecto declarado con fx.add", "params[vfx|clip:c|fx:nombre:bypass]=!on", true, 12, "aplica", ["bypass,desactivar efecto", "bypass,disable effect"]),
@@ -1815,7 +1827,9 @@ const ECAP: &[(&str, &str, &str, &str)] = &[
     ("rev.delta", "base_rev,vars:{dom|tgt|n:v}|[{d,tgt,n,v}],allow_partial?", "aplica", "direccion incremental: solo variables afectadas, respeta protegidos"),
     ("budget.set", "tk_max:num", "aplica", "limite integral de tokens en params budget|proyecto|tk_max; sobre el limite mutaciones y percepcion lv>=2 se bloquean (lecturas y budget.set nunca)"),
     ("budget.get", "", "lee", "libro integral por fase: catalogo/estado/delta/percepcion texto+media/plan/ecap/herramienta/razonamiento/reporte, formulas declaradas, total proyecto/sesion, resto y reporte compacto"),
-    ("budget.usage", "input_tk?,output_tk?,razonamiento_tk?,fuente:str", "lee", "usage declarado por el agente (su proveedor); solo razonamiento suma al total integral, nunca inventado; sin reporte=sin_reportar"),
+    ("org.query", "coleccion?:str | audio?,usado?,min_s?,max_s?,rating_min?,tag?,texto?,duplicados?,lim?:1..256", "lee", "biblioteca evaluada: assets filtrados con rating/tags/usos (relaciones asset->clips), grupos duplicados por huella/ruta y colecciones guardadas; sin journal"),
+    ("budget.usage", "input_tk?,output_tk?,razonamiento_tk?,fuente:str", "aplica", "usage declarado por el agente (su proveedor); solo razonamiento suma al total integral, nunca inventado; sin reporte=sin_reportar"),
+
 ];
 
 /// Parsea el campo `usage` declarado por el agente (su proveedor
@@ -2035,6 +2049,8 @@ impl Puente {
                 "alto": informe.qc.alto,
                 "loudness_lufs": informe.qc.medicion.integrada_lufs,
                 "true_peak_dbtp": informe.qc.medicion.true_peak_dbtp,
+                "senal": informe.qc.senal.a_json(),
+                "senal_resumen": informe.qc.senal.resumen(),
                 "detalle": informe.qc.detalle,
             },
             "archivos": informe.archivos.iter().map(|a| json!({
@@ -2888,6 +2904,47 @@ impl Puente {
         }
         // ---- lecturas de superficie (catálogo/medición/contadores)
         match c {
+            "org.query" => {
+                // Biblioteca/coleccion inteligente: regla guardada o
+                // filtro directo, evaluados sobre el proyecto actual.
+                let regla = if let Some(nombre) = arg_str(&a, &["coleccion", "collection", "nombre"]) {
+                    match douno_core::organizacion::regla_guardada(&p, nombre) {
+                        Ok(Some(r)) => r,
+                        Ok(None) => return salida(404, json!({"v": AI_V, "ok": 0, "r": rev,
+                            "e": format!("sin coleccion inteligente {nombre:?}; guardala con org.save"),
+                            "colecciones": douno_core::organizacion::colecciones(&p)})),
+                        Err(e) => return salida(400, json!({"v": AI_V, "ok": 0, "r": rev, "e": e.to_string()})),
+                    }
+                } else {
+                    let mut filtro = a.clone();
+                    if let Some(o) = filtro.as_object_mut() {
+                        o.remove("lim"); o.remove("limit");
+                    }
+                    match serde_json::from_value::<douno_core::organizacion::Regla>(filtro) {
+                        Ok(r) => r,
+                        Err(e) => return salida(400, json!({"v": AI_V, "ok": 0, "r": rev,
+                            "e": format!("filtro org.query invalido: {e}")})),
+                    }
+                };
+                let lim = arg_u64(&a, &["lim", "limit"]).unwrap_or(64).clamp(1, 256) as usize;
+                return match douno_core::organizacion::consultar(&p, &regla) {
+                    Ok(filas) => {
+                        let total = filas.len();
+                        salida(200, json!({"v": AI_V, "ok": 1, "r": rev,
+                            "regla": serde_json::to_value(&regla).unwrap_or(Value::Null),
+                            "total": total,
+                            "assets": filas.iter().take(lim).map(|f| json!({
+                                "id": f.id, "path": f.path, "audio": f.audio,
+                                "dur_s": (f.duracion_s * 1000.0).round() / 1000.0,
+                                "rating": f.rating, "tags": f.tags,
+                                "usos": f.usos, "duplicado": f.duplicado,
+                            })).collect::<Vec<_>>(),
+                            "duplicados": douno_core::organizacion::duplicados(&p),
+                            "colecciones": douno_core::organizacion::colecciones(&p)}))
+                    }
+                    Err(e) => salida(400, json!({"v": AI_V, "ok": 0, "r": rev, "e": e.to_string()})),
+                };
+            }
             "cap.require" => {
                 let Some(cod) = arg_str(&a, &["c", "cap", "codigo"]) else {
                     return salida(400, json!({"v": AI_V, "ok": 0, "r": rev, "e": "falta a.c (codigo)"}));
@@ -4153,6 +4210,9 @@ fn usados(cmds: &[Command]) -> Value {
                 push_u(&mut tracks, *id)
             }
             Command::AddAsset { asset } => push_s(&mut assets, asset.id.clone()),
+            Command::Lift { tracks: ts, .. } | Command::Extract { tracks: ts, .. } => {
+                for t in ts { push_u(&mut tracks, *t); }
+            }
             Command::SetParam { domain, target, name, .. } => {
                 push_s(&mut params, format!("{domain}|{target}|{name}"));
                 if let Some(n) = target.strip_prefix("clip:").and_then(|x| x.parse().ok()) {
@@ -4479,9 +4539,82 @@ fn op_semantica(c: &str, a: &Value, sim: &Project) -> Result<Vec<Command>, Strin
         "ed.speed" => {
             let id = arg_u64(a, &["c", "clip", "id"]).ok_or("falta c para ed.speed")?;
             if !clip_existe(id) { return Err(format!("clip {id} no existe")); }
-            let v = arg(a, &["v", "value", "speed"]).and_then(|x| x.as_f64()).ok_or("falta v para ed.speed")?;
-            if v == 0.0 || !v.is_finite() || v.abs() > 16.0 { return Err("speed fuera de (0,16] en valor absoluto".into()); }
-            Ok(vec![cmd("timeline", format!("clip:{id}"), "speed".into(), json!(v))?])
+            // Curva: ramp [[frame,rate]..] -> speed_ramp nums planos.
+            // Excluyente con v: si coexisten en params, el consumidor
+            // abstiene nombrando ambas; aqui se borra la otra clave
+            // en el mismo lote para que la intencion sea una sola.
+            if let Some(ramp) = arg(a, &["ramp", "curva"]) {
+                if ramp.is_null() {
+                    return Ok(vec![cmd("timeline", format!("clip:{id}"), "speed_ramp".into(), Value::Null)?]);
+                }
+                let pares = ramp.as_array().ok_or("ramp debe ser [[frame,rate]..]")?;
+                if pares.is_empty() || pares.len() > 256 {
+                    return Err("ramp requiere 1..256 claves".into());
+                }
+                let mut nums: Vec<f64> = Vec::with_capacity(pares.len() * 2);
+                for par in pares {
+                    let par = par.as_array().filter(|x| x.len() == 2)
+                        .ok_or("cada clave ramp es [frame,rate]")?;
+                    let (f, r) = (par[0].as_f64(), par[1].as_f64());
+                    match (f, r) {
+                        (Some(f), Some(r)) if f >= 0.0 && f.fract() == 0.0 && r.is_finite() && r.abs() <= 8.0 => {
+                            nums.push(f); nums.push(r);
+                        }
+                        _ => return Err("clave ramp invalida: frame entero >=0, rate -8..8".into()),
+                    }
+                }
+                if nums[0] != 0.0 { return Err("ramp: primera clave en frame 0".into()); }
+                if nums.chunks_exact(2).collect::<Vec<_>>().windows(2).any(|w| w[0][0] >= w[1][0]) {
+                    return Err("ramp: frames estrictamente crecientes".into());
+                }
+                return Ok(vec![
+                    cmd("timeline", format!("clip:{id}"), "speed".into(), Value::Null)?,
+                    cmd("timeline", format!("clip:{id}"), "speed_ramp".into(), json!(nums))?,
+                ]);
+            }
+            let v = arg(a, &["v", "value", "speed"]).cloned().ok_or("falta v o ramp para ed.speed")?;
+            if v.is_null() {
+                return Ok(vec![cmd("timeline", format!("clip:{id}"), "speed".into(), Value::Null)?]);
+            }
+            let v = v.as_f64().ok_or("v debe ser num")?;
+            if v == 0.0 || !v.is_finite() || v.abs() > 8.0 { return Err("speed fuera de [-8,8] sin 0 (rampa tau del motor)".into()); }
+            Ok(vec![
+                cmd("timeline", format!("clip:{id}"), "speed_ramp".into(), Value::Null)?,
+                cmd("timeline", format!("clip:{id}"), "speed".into(), json!(v))?,
+            ])
+        }
+        "org.tag" => {
+            let asset = txt(&["as", "asset", "id"]).ok_or("falta as para org.tag")?;
+            if !sim.assets.iter().any(|x| x.id == asset) {
+                return Err(format!("asset {asset} no existe"));
+            }
+            let mut v = Vec::new();
+            if let Some(r) = arg(a, &["rating", "estrellas"]) {
+                if !r.is_null() && r.as_f64().is_none_or(|x| !(0.0..=5.0).contains(&x)) {
+                    return Err("rating fuera de 0..5".into());
+                }
+                v.push(cmd("meta", format!("asset:{asset}"), "rating".into(), r.clone())?);
+            }
+            if let Some(tag) = txt(&["tag", "etiqueta"]) {
+                douno_core::organizacion::validar_tag(&tag).map_err(|e| e.to_string())?;
+                let on = arg_bool(a, &["on"]).unwrap_or(true);
+                v.push(cmd("meta", format!("asset:{asset}"), format!("tag:{tag}"), json!(on))?);
+            }
+            if v.is_empty() { return Err("org.tag requiere rating y/o tag".into()); }
+            Ok(v)
+        }
+        "org.save" => {
+            let nombre = txt(&["nombre", "name", "id"]).ok_or("falta nombre para org.save")?;
+            douno_core::organizacion::validar_nombre_coleccion(&nombre).map_err(|e| e.to_string())?;
+            let regla = arg(a, &["regla", "rule"]).cloned().ok_or("falta regla para org.save (null borra)")?;
+            if regla.is_null() {
+                return Ok(vec![cmd("meta", format!("coleccion:{nombre}"), "regla".into(), Value::Null)?]);
+            }
+            let r: douno_core::organizacion::Regla = serde_json::from_value(regla)
+                .map_err(|e| format!("regla invalida: {e}"))?;
+            r.validate().map_err(|e| e.to_string())?;
+            Ok(vec![cmd("meta", format!("coleccion:{nombre}"), "regla".into(),
+                json!(serde_json::to_string(&r).map_err(|e| e.to_string())?))?])
         }
         "ed.sel" => {
             let mut v = Vec::new();
@@ -4796,6 +4929,28 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
             }
             _ => falta("t/l/c/r/d"),
         },
+        "ed.lift" | "ed.extract" => {
+            let confirmado = confirm_global || arg_bool(a, &["cf", "confirm"]).unwrap_or(false);
+            if !confirmado {
+                return OpPlan::Abst(format!(
+                    "{c} destructiva: requiere confirm:true en el plan o a.cf=1; sin confirmacion no se quita nada"
+                ));
+            }
+            let (Some(start_frame), Some(frames)) = (
+                arg_u64(a, &["s", "start", "start_frame"]),
+                arg_u64(a, &["f", "frames"]).filter(|f| *f > 0),
+            ) else { return falta("s/f>0"); };
+            let tracks: Vec<u64> = match arg(a, &["tr", "tracks", "pistas"]) {
+                Some(Value::Array(xs)) => xs.iter().filter_map(|x| x.as_u64()).collect(),
+                _ => match t() { Some(x) => vec![x], None => return falta("tr:[pistas]") },
+            };
+            if tracks.is_empty() { return falta("tr:[pistas] no vacio"); }
+            if c == "ed.lift" {
+                OpPlan::Cmd(Command::Lift { start_frame, frames, tracks })
+            } else {
+                OpPlan::Cmd(Command::Extract { start_frame, frames, tracks })
+            }
+        }
         "jr.undo" => OpPlan::Journal("undo"),
         "jr.redo" => OpPlan::Journal("redo"),
         "jr.snap" => OpPlan::Journal("snapshot"),
@@ -4844,7 +4999,7 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
         }
         // Operaciones semanticas por departamento: journaladas como
         // SetParam tipado (undo exacto, lote atomico), nunca perdida.
-        "ed.mark" | "ed.trans" | "ed.speed" | "ed.sel" | "fx.add" | "fx.byp"
+        "ed.mark" | "ed.trans" | "ed.speed" | "ed.sel" | "org.tag" | "org.save" | "fx.add" | "fx.byp"
         | "mo.kf" | "mo.layer" | "sub.cue" | "au.bus" | "vx.node" | "d3.obj" => {
             match op_semantica(c, a, sim) {
                 Ok(cmds) => OpPlan::Cmds(cmds),
@@ -4868,7 +5023,7 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
                 OpPlan::Err("eval.q es lectura: POST /api/ai/ecap (o store=1 para journalar)".into())
             }
         }
-        "research.query" => OpPlan::Err("research.query es lectura ECAP: POST /api/ai/ecap {c,a} o MCP edit_ecap, no un plan".into()),
+        "research.query" | "org.query" => OpPlan::Err(format!("{c} es lectura ECAP: POST /api/ai/ecap {{c,a}} o MCP edit_ecap, no un plan")),
         // Lecturas ECAP no van en un plan de mutación.
         "ref.get" | "research.get" | "intent.get" | "perception.get" | "sem.get" | "plan.get"
         | "cap.require" | "mem.get" | "exec.log" | "budget.get" => OpPlan::Err(format!(
@@ -4925,6 +5080,12 @@ fn cmd_norm(c: &str, cmd: &Command) -> Value {
         Command::AddAsset { asset } => json!({
             "path": asset.path.display().to_string(), "id": asset.id,
             "dur": asset.map.duration, "has_audio": asset.map.has_audio,
+        }),
+        Command::Lift { start_frame, frames, tracks } => json!({
+            "s": start_frame, "f": frames, "tr": tracks, "cf": 1,
+        }),
+        Command::Extract { start_frame, frames, tracks } => json!({
+            "s": start_frame, "f": frames, "tr": tracks, "cf": 1,
         }),
     };
     json!({"c": c, "a": a})
@@ -5454,18 +5615,44 @@ mod tests {
     }
 
     #[test]
+    fn paridad_puente_contrato_unico() {
+        // Matriz de paridad (apartado 11): todo codigo ejecutable
+        // del puente esta en el contrato unico con puente=aplica|lee
+        // y viceversa (project.status/catalog se sirven como tools
+        // edit_state/edit_catalog, no como codigos de plan).
+        use std::collections::BTreeSet;
+        let ejecutables: BTreeSet<&str> = CATALOGO.iter().map(|o| o.0)
+            .chain(ECAP.iter().map(|o| o.0)).collect();
+        let contrato: BTreeSet<&str> = douno_core::mcp_contract::OPS.iter()
+            .filter(|o| o.puente != "-")
+            .map(|o| o.code)
+            .filter(|c| !c.starts_with("project."))
+            .collect();
+        assert_eq!(ejecutables, contrato,
+            "puente y contrato unico divergen sin declarar");
+        for o in CATALOGO {
+            let spec = douno_core::mcp_contract::op_spec(o.0).unwrap();
+            assert_eq!(spec.puente, o.8, "{} estado puente != contrato", o.0);
+        }
+        for o in ECAP {
+            let spec = douno_core::mcp_contract::op_spec(o.0).unwrap();
+            assert_eq!(spec.puente, o.2, "{} estado ECAP != contrato", o.0);
+        }
+    }
+
+    #[test]
     fn ia_catalogo_compacto_codigos_unicos_y_abstenciones_marcadas() {
         let (mut p, raiz) = puente_temp("ia-catalogo");
         let (code, cat) = get(&mut p, "/api/ai/catalog");
         assert_eq!(code, 200);
         assert_eq!(cat["v"], json!(1));
         let ops = cat["ops"].as_array().unwrap();
-        assert_eq!(ops.len(), 37);
+        assert_eq!(ops.len(), 41);
         let mut codigos: Vec<&str> = ops.iter().map(|o| o["c"].as_str().unwrap()).collect();
         codigos.sort_unstable();
         codigos.dedup();
         assert_eq!(codigos.len(), ops.len(), "códigos únicos");
-        for esperado in ["ed.split", "ed.rm", "jr.undo", "co.adj", "ex.out", "ed.dup", "ed.mark", "ed.trans", "ed.speed", "ed.sel", "fx.add", "fx.byp", "mo.kf", "mo.layer", "sub.cue", "au.bus", "vx.node", "d3.obj", "ed.trk-", "ed.rename", "au.trk", "ed.import"] {
+        for esperado in ["ed.split", "ed.rm", "jr.undo", "co.adj", "ex.out", "ed.dup", "ed.mark", "ed.trans", "ed.speed", "ed.sel", "fx.add", "fx.byp", "mo.kf", "mo.layer", "sub.cue", "au.bus", "vx.node", "d3.obj", "ed.trk-", "ed.rename", "au.trk", "ed.import", "ed.lift", "ed.extract", "org.tag", "org.save"] {
             assert!(codigos.contains(&esperado), "falta {esperado}");
         }
         for o in ops {
@@ -5485,7 +5672,7 @@ mod tests {
         // ECAP: familias completas como códigos compactos + dim22.
         let ecap = cat["ecap"].as_array().unwrap();
         let ecod: Vec<&str> = ecap.iter().map(|e| e[0].as_str().unwrap()).collect();
-        for fam in ["research.", "ref.", "intent.", "perception.", "sem.", "plan.",
+        for fam in ["research.", "ref.", "intent.", "perception.", "sem.", "plan.", "org.",
                     "cap.", "mem.", "exec.", "eval.", "rev.", "budget."] {
             assert!(ecod.iter().any(|c| c.starts_with(fam)), "falta familia {fam}");
         }
@@ -6950,6 +7137,79 @@ mod tests {
             r#"{"c":"budget.usage","a":{"razonamiento_tk":5}}"#);
         assert_eq!(code, 400, "{r}");
         drop(p2);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn lift_extract_rampa_curva_y_organizacion() {
+        let (mut p, raiz) = puente_temp("arq-edicion");
+        let plan = |p: &mut Puente, ops: &str| {
+            let rev = p.session.status().revision;
+            post_ruta(p, "/api/ai/plan",
+                &format!(r#"{{"base_rev":{rev},"confirm":true,"ops":[{ops}]}}"#))
+        };
+        // Sin confirm: abstencion, nada se quita.
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan",
+            r#"{"base_rev":0,"ops":[{"c":"ed.extract","a":{"s":450,"f":450,"tr":[1,2]}}]}"#);
+        assert_eq!(code, 422, "{r}");
+        assert_eq!(r["res"][0]["st"], json!("abst"), "{r}");
+        // Extract [450,900) en V+A: parte 101 y 201, 103 sube a 450.
+        let (code, r) = plan(&mut p, r#"{"c":"ed.extract","a":{"s":450,"f":450,"tr":[1,2]}}"#);
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["applied"], json!(1), "{r}");
+        let pr = p.session.project();
+        assert_eq!(
+            pr.tracks[0].clips.iter().map(|c| (c.id, c.start_frame, c.frames)).collect::<Vec<_>>(),
+            vec![(101, 0, 450), (103, 450, 600)]);
+        assert_eq!(
+            pr.tracks[1].clips.iter().map(|c| (c.start_frame, c.frames)).collect::<Vec<_>>(),
+            vec![(0, 450), (450, 600)]);
+        // Lift [0,450) solo en video: hueco, audio intacto.
+        let (code, r) = plan(&mut p, r#"{"c":"ed.lift","a":{"s":0,"f":450,"tr":[1]}}"#);
+        assert_eq!(code, 200, "{r}");
+        let pr = p.session.project();
+        assert_eq!(pr.tracks[0].clips.len(), 1);
+        assert_eq!(pr.tracks[0].clips[0].start_frame, 450);
+        assert_eq!(pr.tracks[1].clips.len(), 2);
+        // Undo x2 restaura exacto el demo.
+        for _ in 0..2 {
+            let rev = p.session.status().revision;
+            post_ruta(&mut p, "/api/ai/plan",
+                &format!(r#"{{"base_rev":{rev},"ops":[{{"c":"jr.undo","a":{{}}}}]}}"#));
+        }
+        let pr = p.session.project();
+        assert_eq!(pr.tracks[0].clips.len(), 2);
+        assert_eq!(pr.tracks[1].clips.len(), 1);
+        // Rampa curva: journala speed_ramp y borra speed constante.
+        let (code, r) = plan(&mut p,
+            r#"{"c":"ed.speed","a":{"c":101,"ramp":[[0,0.5],[450,2]]}}"#);
+        assert_eq!(code, 200, "{r}");
+        let pr = p.session.project();
+        assert!(pr.params.contains_key("timeline|clip:101|speed_ramp"), "{:?}", pr.params.keys().collect::<Vec<_>>());
+        assert!(!pr.params.contains_key("timeline|clip:101|speed"));
+        let consumo = douno_export::consumir_params(pr);
+        assert_eq!(consumo.opciones.retimes.len(), 1);
+        assert_eq!(consumo.opciones.retimes[0].ramp.keys.len(), 2);
+        // Rampa invalida (no empieza en 0): error nombrado.
+        let (code, r) = plan(&mut p,
+            r#"{"c":"ed.speed","a":{"c":101,"ramp":[[10,1]]}}"#);
+        assert_eq!(code, 422, "{r}");
+        // Organizacion: clasifica, guarda coleccion y consulta.
+        let (code, r) = plan(&mut p,
+            r#"{"c":"org.tag","a":{"as":"demo-video","rating":4.5,"tag":"buena"}},
+               {"c":"org.save","a":{"nombre":"mejores","regla":{"tag":"buena","rating_min":4}}}"#);
+        assert_eq!(code, 200, "{r}");
+        let (code, r) = ecap(&mut p, r#"{"c":"org.query","a":{"coleccion":"mejores"}}"#);
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["total"], json!(1), "{r}");
+        assert_eq!(r["assets"][0]["id"], json!("demo-video"));
+        assert_eq!(r["assets"][0]["usos"].as_array().unwrap().len(), 2, "relaciones: {r}");
+        let (code, r) = ecap(&mut p, r#"{"c":"org.query","a":{"usado":false}}"#);
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["total"], json!(0), "ambos assets usados: {r}");
+        let (code, _) = ecap(&mut p, r#"{"c":"org.query","a":{"coleccion":"no-existe"}}"#);
+        assert_eq!(code, 404);
+        drop(p);
         std::fs::remove_dir_all(raiz).unwrap();
     }
 }

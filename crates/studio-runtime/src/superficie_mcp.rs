@@ -326,7 +326,7 @@ pub const HERRAMIENTAS: &[Herramienta] = &[
         requiere_journal: true,
         en_luma: true,
         en_douno: true,
-        campos: &["lv", "tgt", "at"],
+        campos: &["lv", "tgt", "at", "media", "media_bytes", "frag_s"],
         obligatorios: &["lv"],
     },
     Herramienta {
@@ -338,6 +338,17 @@ pub const HERRAMIENTAS: &[Herramienta] = &[
         en_luma: true,
         en_douno: true,
         campos: &[],
+        obligatorios: &[],
+    },
+    Herramienta {
+        nombre: "project_ecap",
+        descripcion: "ECAP/ESL: intencion, memoria, referencia AV Signature, semantica, plan, evaluacion Q, presupuesto de tokens y delta incremental sobre el proyecto",
+        operacion_existente: "local_agent::ecap sobre douno_core::ecap (misma semantica que edit_ecap del puente)",
+        edita: true,
+        requiere_journal: true,
+        en_luma: true,
+        en_douno: true,
+        campos: &["c", "a", "ops", "base_rev", "dry_run"],
         obligatorios: &[],
     },
     Herramienta {
@@ -1047,7 +1058,7 @@ mod superficie_mcp_tests {
         assert!(edit["motivo"].as_str().unwrap().contains("project_commit"));
         // Toda herramienta del modelo existe en el transporte real:
         // nombres tomados de local_agent, sin inventar ninguna.
-        assert_eq!(HERRAMIENTAS.len(), 10);
+        assert_eq!(HERRAMIENTAS.len(), 11);
         assert!(
             HERRAMIENTAS
                 .iter()

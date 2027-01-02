@@ -363,6 +363,155 @@ impl AudioNode for BiquadNode {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// EQ / compresor / puerta como nodos de bus (apartado 5). Antes solo
+// vivían en la cadena `audio_dsp::Chain` de pista; como inserts del
+// grafo de buses no existían. Detector enlazado entre canales (el
+// máximo manda), estado serializable bit a bit como el resto.
+// ---------------------------------------------------------------------------
+
+/// EQ paramétrico: cadena de bandas peaking RBJ existentes.
+pub struct EqNode { bandas: Vec<BiquadNode>, canales: usize }
+impl EqNode {
+    pub fn new(bandas: &[(f64, f64, f64)], channels: usize, sample_rate: u32) -> Result<Self> {
+        if bandas.is_empty() || bandas.len() > 8 || channels == 0 {
+            return Err(err("EQ: 1..=8 bandas y canales > 0"));
+        }
+        let mut v = Vec::with_capacity(bandas.len());
+        for &(hz, q, db) in bandas { v.push(BiquadNode::peaking(hz, q, db, channels, sample_rate)?); }
+        Ok(Self { bandas: v, canales: channels })
+    }
+}
+impl AudioNode for EqNode {
+    fn name(&self) -> &'static str { "eq" }
+    fn channels(&self) -> usize { self.canales }
+    fn latency_samples(&self) -> usize { 0 }
+    fn tail_samples(&self) -> usize { self.bandas.iter().map(|b| b.tail_samples()).max().unwrap_or(0) }
+    fn process(&mut self, block: &mut [f32], ctx: &ProcessCtx) {
+        for b in &mut self.bandas { b.process(block, ctx); }
+    }
+    fn snapshot(&self) -> Vec<u64> { self.bandas.iter().flat_map(|b| b.snapshot()).collect() }
+    fn restore(&mut self, state: &[u64]) -> Result<()> {
+        let por = self.canales * 2;
+        if state.len() != por * self.bandas.len() { return Err(err("Invalid EQ snapshot")); }
+        for (b, trozo) in self.bandas.iter_mut().zip(state.chunks_exact(por)) { b.restore(trozo)?; }
+        Ok(())
+    }
+}
+
+fn coef_ms(ms: f64, sample_rate: u32) -> f64 {
+    if ms <= 0.0 { 0.0 } else { (-1.0 / (ms * 0.001 * sample_rate as f64)).exp() }
+}
+
+/// Compresor con detector de pico enlazado, rodilla suave y makeup.
+pub struct CompressorNode {
+    umbral_db: f64, ratio: f64, rodilla_db: f64, makeup: f64,
+    ataque: f64, liberacion: f64, canales: usize,
+    reduccion_db: f64, // estado: GR suavizada (<=0)
+}
+impl CompressorNode {
+    pub fn new(umbral_db: f64, ratio: f64, rodilla_db: f64, ataque_ms: f64,
+               liberacion_ms: f64, makeup_db: f64, channels: usize, sample_rate: u32) -> Result<Self> {
+        if !(-60.0..=0.0).contains(&umbral_db) || !(1.0..=20.0).contains(&ratio)
+            || !(0.0..=24.0).contains(&rodilla_db) || !(0.0..=500.0).contains(&ataque_ms)
+            || !(1.0..=2000.0).contains(&liberacion_ms) || !(-12.0..=24.0).contains(&makeup_db)
+            || channels == 0 {
+            return Err(err("Compresor: parámetros fuera de rango declarado"));
+        }
+        Ok(Self { umbral_db, ratio, rodilla_db, makeup: 10f64.powf(makeup_db / 20.),
+            ataque: coef_ms(ataque_ms, sample_rate), liberacion: coef_ms(liberacion_ms, sample_rate),
+            canales: channels, reduccion_db: 0.0 })
+    }
+    /// Reducción objetivo (dB, <=0) para un nivel de entrada en dBFS.
+    fn objetivo(&self, nivel_db: f64) -> f64 {
+        let sobre = nivel_db - self.umbral_db;
+        let pendiente = 1.0 / self.ratio - 1.0;
+        if self.rodilla_db > 0.0 && sobre.abs() < self.rodilla_db / 2.0 {
+            pendiente * (sobre + self.rodilla_db / 2.0).powi(2) / (2.0 * self.rodilla_db)
+        } else if sobre > 0.0 { pendiente * sobre } else { 0.0 }
+    }
+}
+impl AudioNode for CompressorNode {
+    fn name(&self) -> &'static str { "compresor" }
+    fn channels(&self) -> usize { self.canales }
+    fn latency_samples(&self) -> usize { 0 }
+    fn tail_samples(&self) -> usize { 0 }
+    fn process(&mut self, block: &mut [f32], ctx: &ProcessCtx) {
+        for frame in block.chunks_exact_mut(ctx.channels) {
+            let pico = frame.iter().map(|v| v.abs() as f64).fold(0.0, f64::max);
+            let nivel = 20.0 * pico.max(1e-12).log10();
+            let meta = self.objetivo(nivel);
+            // Ataque cuando la reducción crece, liberación cuando cede.
+            let c = if meta < self.reduccion_db { self.ataque } else { self.liberacion };
+            self.reduccion_db = meta + c * (self.reduccion_db - meta);
+            let g = (10f64.powf(self.reduccion_db / 20.) * self.makeup) as f32;
+            for v in frame.iter_mut() { *v *= g; }
+        }
+    }
+    fn snapshot(&self) -> Vec<u64> { vec![self.reduccion_db.to_bits()] }
+    fn restore(&mut self, state: &[u64]) -> Result<()> {
+        if state.len() != 1 { return Err(err("Invalid compressor snapshot")); }
+        let v = f64::from_bits(state[0]);
+        if !v.is_finite() || v > 0.0 { return Err(err("Non-finite compressor snapshot")); }
+        self.reduccion_db = v; Ok(())
+    }
+}
+
+/// Puerta de ruido con histéresis, hold y rango (atenuación máxima).
+pub struct GateNode {
+    abre_db: f64, cierra_db: f64, ataque: f64, liberacion: f64,
+    hold_muestras: usize, suelo: f64, canales: usize,
+    ganancia: f64, abierta: bool, hold_restante: usize,
+}
+impl GateNode {
+    pub fn new(umbral_db: f64, histeresis_db: f64, ataque_ms: f64, hold_ms: f64,
+               liberacion_ms: f64, rango_db: f64, channels: usize, sample_rate: u32) -> Result<Self> {
+        if !(-80.0..=0.0).contains(&umbral_db) || !(0.0..=12.0).contains(&histeresis_db)
+            || !(0.0..=100.0).contains(&ataque_ms) || !(0.0..=1000.0).contains(&hold_ms)
+            || !(1.0..=2000.0).contains(&liberacion_ms) || !(-80.0..=0.0).contains(&rango_db)
+            || channels == 0 {
+            return Err(err("Puerta: parámetros fuera de rango declarado"));
+        }
+        Ok(Self { abre_db: umbral_db, cierra_db: umbral_db - histeresis_db,
+            ataque: coef_ms(ataque_ms, sample_rate), liberacion: coef_ms(liberacion_ms, sample_rate),
+            hold_muestras: (hold_ms * 0.001 * sample_rate as f64) as usize,
+            suelo: 10f64.powf(rango_db / 20.), canales: channels,
+            ganancia: 10f64.powf(rango_db / 20.), abierta: false, hold_restante: 0 })
+    }
+}
+impl AudioNode for GateNode {
+    fn name(&self) -> &'static str { "puerta" }
+    fn channels(&self) -> usize { self.canales }
+    fn latency_samples(&self) -> usize { 0 }
+    fn tail_samples(&self) -> usize { 0 }
+    fn process(&mut self, block: &mut [f32], ctx: &ProcessCtx) {
+        for frame in block.chunks_exact_mut(ctx.channels) {
+            let pico = frame.iter().map(|v| v.abs() as f64).fold(0.0, f64::max);
+            let nivel = 20.0 * pico.max(1e-12).log10();
+            if nivel >= self.abre_db { self.abierta = true; self.hold_restante = self.hold_muestras; }
+            else if self.abierta {
+                if self.hold_restante > 0 { self.hold_restante -= 1; }
+                else if nivel < self.cierra_db { self.abierta = false; }
+            }
+            let (meta, c) = if self.abierta { (1.0, self.ataque) } else { (self.suelo, self.liberacion) };
+            self.ganancia = meta + c * (self.ganancia - meta);
+            let g = self.ganancia as f32;
+            for v in frame.iter_mut() { *v *= g; }
+        }
+    }
+    fn snapshot(&self) -> Vec<u64> {
+        vec![self.ganancia.to_bits(), self.abierta as u64, self.hold_restante as u64]
+    }
+    fn restore(&mut self, state: &[u64]) -> Result<()> {
+        if state.len() != 3 { return Err(err("Invalid gate snapshot")); }
+        let g = f64::from_bits(state[0]);
+        if !g.is_finite() || !(0.0..=1.0).contains(&g) { return Err(err("Non-finite gate snapshot")); }
+        self.ganancia = g; self.abierta = state[1] != 0;
+        self.hold_restante = state[2] as usize; Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Grafo de buses con PDC
 // ---------------------------------------------------------------------------

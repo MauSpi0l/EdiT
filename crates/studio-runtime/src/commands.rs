@@ -96,6 +96,11 @@ pub enum Edit {
     RemoveTimelineColor { id:String },
     MoveTimelineColor { id:String, position:usize },
     DuplicateTimelineColor { id:String, new_id:String },
+    /// Versiones de grade: guardar foto de la pila, activarla o
+    /// borrarla (journal, undo exacto).
+    SaveColorVersion { id:String, name:String },
+    ActivateColorVersion { id:String },
+    RemoveColorVersion { id:String },
     SetPrimitive { registro:super::primitivas::Registro },
     /// Aplica de verdad un plan aprobado de estilo/corrientes (cortes +
     /// LUT/grade + ganancia de mezcla) en una sola transacción; si no
@@ -428,6 +433,9 @@ fn mutate(d:&mut migration::Document,op:&Edit)->Result<()> {
             Edit::RemoveTimelineColor{id}=>super::timeline_color::remove(d,id)?,
             Edit::MoveTimelineColor{id,position}=>super::timeline_color::reorder(d,id,*position)?,
             Edit::DuplicateTimelineColor{id,new_id}=>super::timeline_color::duplicate(d,id,new_id)?,
+            Edit::SaveColorVersion{id,name}=>super::timeline_color::guardar_version(d,id,name)?,
+            Edit::ActivateColorVersion{id}=>super::timeline_color::activar_version(d,id)?,
+            Edit::RemoveColorVersion{id}=>super::timeline_color::borrar_version(d,id)?,
             Edit::SetPrimitive{registro}=>super::primitivas::set(d,registro)?,
             Edit::ApplyPrimitivePlan{registro}=>super::primitivas::aplicar_plan(d,registro)?,
             Edit::RemovePrimitive{id}=>super::primitivas::remove(d,id)?,

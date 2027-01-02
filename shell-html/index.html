@@ -1567,7 +1567,7 @@ function rightHTML(){
        <button class="btn" data-act="render-frame">Renderizar fotograma</button>`)}`;
   }
   if(ws==="exportacion"){
-    const presets=["MP4 máster","MP4 distribución","MOV ProRes","WebM","GIF","MP4 HDR10 PQ","Solo audio WAV"];
+    const presets=["MP4 máster","MP4 distribución","MOV distribución","WebM","GIF","MP4 HDR10 PQ","Solo audio WAV"];
     const p=S.exportar.progreso;
     return stationBar("Exportación","secuencia principal")+`<h2>Entrega</h2>
     <div class="suggest">${presets.map(pr=>`<button data-preset="${pr}" aria-pressed="${S.exportar.preset===pr}">
@@ -1580,11 +1580,13 @@ function rightHTML(){
       selectRow("Subtítulos","exportar.subs",["mov_text","Quemados","Sin subtítulos"]) +
       segRow("Canales","exportar.canales",["Estéreo","5.1"]))}
     ${sec("qc","Control de calidad",`<div class="qc">
-      <div class="row">Resolución y fps<span class="st ok">correcto</span></div>
-      <div class="row">LUFS −14.0 · True Peak −1.0<span class="st ok">correcto</span></div>
-      <div class="row">Subtítulos ${esc(S.exportar.subs)}<span class="st ok">correcto</span></div>
+      <div class="log">Objetivos de entrega; la medición real (resolución/fps,
+      LUFS/true-peak, negros/congelados/clipping/silencio/desfase A/V y
+      sha256) llega en el recibo QC de cada ex.out, no se anticipa aquí.</div>
+      <div class="row">LUFS −14.0 · True Peak −1.0<span class="st">objetivo</span></div>
+      <div class="row">Subtítulos ${esc(S.exportar.subs)}<span class="st">objetivo</span></div>
       <div class="row">HDR PQ<span class="st ${S.grade.hdr?"ok":"warn"}">${S.grade.hdr?"activo":"abstiene · sin HDR"}</span></div>
-      <div class="row">Fotogramas negros<span class="st ok">ninguno</span></div></div>`)}
+      </div>`)}
     ${p>=0?`<div class="progress" role="progressbar" aria-valuenow="${p}"><i style="width:${p}%"></i></div>
       <div class="log">Entregando ${esc(S.exportar.preset)}… <b>${p}%</b></div>
       <button class="btn danger" data-act="cancelar-entrega">Cancelar entrega</button>`
@@ -1997,8 +1999,9 @@ const ACTIONS={
  "cola-add":()=>{beginEdit();S.exportar.cola.push(S.exportar.preset);
    commit("cola","Añadir "+S.exportar.preset+" a la cola");renderAll()},
  "entregar":()=>startExport(1),"entregar-todo":()=>startExport(Math.max(1,S.exportar.cola.length)),
- "cancelar-entrega":()=>{clearInterval(exportTimer);beginEdit();S.exportar.progreso=-1;
-   commit("entrega","Cancelar entrega");renderAll();toast("Entrega cancelada · sin archivo parcial")},
+ "cancelar-entrega":()=>{exportCancelada=true;
+   commit("entrega","Cancelar entrega entre trabajos");renderAll();
+   toast("Cancelando entre trabajos · el render en curso termina y queda con su recibo")},
  "ir-seleccion":()=>{const c=selClipObj();if(!c)return;
    S.t=clamp(c.s/100*DUR+Math.min(.8,c.d/100*DUR/2),0,DUR);syncPlayhead();renderAll();
    toast("Playhead en la selección · "+c.n)},
@@ -2047,17 +2050,56 @@ function insertMedia(modo){
   t.clips.push(c);t.clips.sort((a,b)=>a.s-b.s);S.sel.clip=c.id;
   commit("montaje",modo+" "+S.sel.media);renderAll();toast(modo+" · "+S.sel.media);
 }
-function startExport(n){
-  beginEdit();S.exportar.progreso=0;commit("entrega","Entregar "+n+" preset(s)");renderAll();
-  clearInterval(exportTimer);
-  exportTimer=setInterval(()=>{S.exportar.progreso=Math.min(100,S.exportar.progreso+7);
-    const bar=$(".progress i"),log=$("#right .log b");
-    if(bar)bar.style.width=S.exportar.progreso+"%";
-    if(S.exportar.progreso>=100){clearInterval(exportTimer);
-      beginEdit();S.exportar.progreso=-1;S.exportar.cola=[];
-      commit("entrega","Entrega completa con QC");renderAll();toast("Entrega completa · QC correcto · −14.0 LUFS")}
-    else if(log)log.textContent=S.exportar.progreso+"%";
-  },160);
+/* Entrega real (apartado 14): cada preset de la cola es un
+   ex.out contra el puente (render + recibo/QC/sha256 en
+   entregas/), en secuencia; el progreso es trabajos terminados
+   de verdad, no un temporizador. Cancelar para entre trabajos
+   (el render en curso no se interrumpe, declarado). Sin puente
+   (file:// demo) no se finge entrega ni QC: abstención nombrada. */
+const PRESET_REAL={
+  "MP4 máster":["mp4_pcm","entrega-master.mp4"],
+  "MP4 distribución":["mp4_distribucion","entrega-distribucion.mp4"],
+  "MOV distribución":["mov_distribucion","entrega-distribucion.mov"],
+  "WebM":["webm_distribucion","entrega-distribucion.webm"],
+  "GIF":["gif_animado","entrega-animacion.gif"],
+  "MP4 HDR10 PQ":["mp4_hdr10","entrega-hdr10.mp4"]};
+let exportCancelada=false;
+async function startExport(n){
+  const trabajos=(S.exportar.cola.length?[...S.exportar.cola]:[S.exportar.preset]).slice(0,n);
+  if(!BRIDGE.http){
+    toast("Sin puente no hay entrega: modo local demo, nada se renderiza ni se finge QC");
+    return;
+  }
+  exportCancelada=false;
+  beginEdit();S.exportar.progreso=0;
+  commit("entrega","Entregar "+trabajos.length+" preset(s) vía ex.out");renderAll();
+  let hechos=0;const resumenes=[];
+  for(const nombre of trabajos){
+    if(exportCancelada){resumenes.push("cancelada entre trabajos");break}
+    const real=PRESET_REAL[nombre];
+    if(!real){resumenes.push(nombre+": abstiene, sin preset real en ex.out");hechos++;
+      S.exportar.progreso=Math.round(hechos/trabajos.length*100);renderAll();continue}
+    try{
+      const res=await fetch("/api/ai/plan",{method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({base_rev:BRIDGE.rev??0,
+          ops:[{c:"ex.out",a:{out:real[1],preset:real[0]}}]})});
+      const data=await res.json().catch(()=>({}));
+      const rv=typeof data.r==="number"?data.r:data.rev;
+      if(typeof rv==="number"){BRIDGE.rev=rv;bridgeFooter()}
+      const entrega=data.entrega||data.resultado||null;
+      if(res.ok&&data.ok){
+        const qc=entrega&&entrega.qc;
+        resumenes.push(nombre+" ✓"+(qc&&qc.senal_resumen?" · "+qc.senal_resumen:""));
+      }else{
+        resumenes.push(nombre+" ✗ "+(data.e||("HTTP "+res.status)));
+      }
+    }catch(e){resumenes.push(nombre+" ✗ puente sin respuesta: "+e.message)}
+    hechos++;S.exportar.progreso=Math.round(hechos/trabajos.length*100);renderAll();
+  }
+  beginEdit();S.exportar.progreso=-1;S.exportar.cola=[];
+  commit("entrega","Entrega: "+resumenes.join(" · "));renderAll();
+  toast(resumenes.join(" · "));
 }
 
 /* ── Menús acotados (nunca abarcan la pantalla) ── */
@@ -2202,6 +2244,9 @@ const AI_CATALOG_LOCAL=[
  ["ed.trim","recortar clip","aplica"],["ed.split","cortar clip en frame","aplica"],
  ["ed.lock","bloquear","aplica"],["ed.ripple","ripple trim","aplica"],
  ["ed.roll","roll","aplica"],["ed.slip","slip","aplica"],["ed.slide","slide","aplica"],
+ ["ed.lift","lift rango · confirm","aplica"],["ed.extract","extract rango · confirm","aplica"],
+ ["ed.speed","velocidad/rampa τ","aplica · journal"],["org.tag","clasificar toma","aplica · journal"],
+ ["org.save","colección inteligente","aplica · journal"],["org.query","biblioteca/duplicados","ecap · lee"],
  ["jr.undo","deshacer","aplica"],["jr.redo","rehacer","aplica"],["jr.snap","snapshot","aplica"],
  ["co.adj","parámetro de color","aplica · journal"],["au.adj","parámetro de audio","aplica · journal"],
  ["mo.adj","parámetro Motion","aplica · journal"],["vx.adj","parámetro VFX","aplica · journal"],
@@ -2331,23 +2376,22 @@ function openHelp(){
    y envía intenciones compuestas validadas en seco antes de aplicar una revisión reversible.
    Si algo no puede, abstención con motivo. Borrar/publicar exige confirmación.
    Whisper offline produce texto desde el audio. Detalle en Diagnóstico (Ctrl+J).</p>
-   <h2>Atajos · Windows</h2><table>
-   <tr><td>Espacio</td><td>Reproducir / pausar</td></tr>
-   <tr><td>← →</td><td>Fotograma atrás / adelante</td></tr>
-   <tr><td>J K L</td><td>Retroceder · pausar · avanzar</td></tr>
-   <tr><td>I / O</td><td>Entrada / salida</td></tr>
-   <tr><td>C</td><td>Cortar al cabezal</td></tr>
-   <tr><td>Ctrl+Z / Ctrl+Mayús+Z / Ctrl+Y</td><td>Deshacer / rehacer</td></tr>
-   <tr><td>Ctrl+D · Supr</td><td>Duplicar · eliminar clip</td></tr>
-   <tr><td>Alt+1…8</td><td>Workspaces</td></tr>
-   <tr><td>Ctrl+K</td><td>Comandos por categoría, sinónimo y contexto</td></tr>
-   <tr><td>Ctrl+J</td><td>Diagnóstico e IA/MCP</td></tr>
-   <tr><td>Inicio / Fin · Supr</td><td>Extremos de secuencia · eliminar</td></tr>
-   <tr><td>Doble clic en slider</td><td>Restablecer su valor de fábrica</td></tr>
-   <tr><td>Valor numérico</td><td>Edición directa · Enter aplica · Esc revierte</td></tr>
-   <tr><td>Arrastrar borde de pista</td><td>Altura de pista</td></tr>
-   <tr><td>Hover en biblioteca</td><td>Previsualización con scrub y metadatos</td></tr>
-   <tr><td>?</td><td>Esta ayuda</td></tr></table>
+   <h2>Atajos · Windows</h2>
+   <p>Reasignables: pulsa «Reasignar» y luego la tecla. Si ya es de
+   otra acción, se rechaza nombrándola. Se guardan en este navegador.</p>
+   <table>
+   ${Object.keys(KEYMAP_DEF).map(a=>`<tr><td>${esc(teclaDe(a))}</td>
+     <td>${esc(KEYMAP_DEF[a][1])}</td>
+     <td><button class="btn" data-reasignar="${a}">Reasignar</button></td></tr>`).join("")}
+   <tr><td>← →</td><td>Fotograma atrás / adelante (fijo)</td><td></td></tr>
+   <tr><td>J K L</td><td>Retroceder · pausar · avanzar (fijo)</td><td></td></tr>
+   <tr><td>Alt+1…8</td><td>Workspaces (fijo)</td><td></td></tr>
+   <tr><td>Inicio / Fin</td><td>Extremos de secuencia (fijo)</td><td></td></tr>
+   <tr><td>Doble clic en slider</td><td>Restablecer su valor de fábrica</td><td></td></tr>
+   <tr><td>Valor numérico</td><td>Edición directa · Enter aplica · Esc revierte</td><td></td></tr>
+   <tr><td>Arrastrar borde de pista</td><td>Altura de pista</td><td></td></tr>
+   </table>
+   <div class="btnrow"><button class="btn" id="keymapReset">Restablecer atajos de fábrica</button></div>
    <h2>Disposición y escala</h2><p>Dock contextual por workspace y presets LUMA / DOUNO / Color / Audio / Motion / VFX / 3D y escala de
    interfaz 90–125% en el botón de disposición; se guardan en este navegador
    (localStorage) y se restauran al abrir.</p>
@@ -2356,6 +2400,9 @@ function openHelp(){
    latencia. Abierta como file:// trabaja en modo local declarado, sin red.</p>
    <div class="btnrow" style="margin-top:20px"><button class="btn primary" onclick="this.closest('.overlay').remove()">Entendido</button></div>
   </div>`);
+  $$("[data-reasignar]").forEach(b=>b.onclick=()=>reasignarAtajo(b.dataset.reasignar,b));
+  const reset=$("#keymapReset");
+  if(reset)reset.onclick=()=>{keymap={};guardarKeymap();toast("Atajos de fábrica");$$(".overlay").forEach(o=>o.remove());openHelp()};
 }
 function openJournal(anchor){
   const items=[{h:"Historial · journal reversible"}];
@@ -2833,33 +2880,142 @@ dragGrip($("#gripR"),e=>document.documentElement.style.setProperty("--rw",clamp(
 dragGrip($("#gripT"),e=>document.documentElement.style.setProperty("--tlh",
   clamp(innerHeight-e.clientY-27,130,innerHeight*.55)+"px"));
 
+/* ── Atajos personalizables (apartado 10) ─────────────────────
+   Mapa acción→tecla persistido en este navegador; conflicto =
+   rechazo nombrado, nunca robo silencioso de otra acción.
+   Transporte J/K/L, flechas, Inicio/Fin y Alt+1…8 quedan fijos
+   y declarados en la ayuda. */
+const KEYMAP_DEF={
+  "paleta":["ctrl+k","Comandos (paleta)"],
+  "diagnostico":["ctrl+j","Diagnóstico e IA/MCP"],
+  "deshacer":["ctrl+z","Deshacer"],
+  "rehacer":["ctrl+shift+z","Rehacer"],
+  "duplicar":["ctrl+d","Duplicar clip"],
+  "reproducir":["espacio","Reproducir / pausar"],
+  "cortar":["c","Cortar al cabezal"],
+  "marca-in":["i","Marca de entrada"],
+  "marca-out":["o","Marca de salida"],
+  "eliminar":["delete","Eliminar clip"],
+  "ayuda":["?","Ayuda y atajos"]};
+let keymap={};
+try{keymap=JSON.parse(localStorage.getItem("edit-shell-keymap-v1")||"{}")}catch(_){keymap={}}
+function teclaDe(accion){return keymap[accion]||KEYMAP_DEF[accion][0]}
+function normalizarTecla(e){
+  if(["Control","Shift","Alt","Meta"].includes(e.key))return null;
+  let k=e.key===" "?"espacio":e.key.toLowerCase();
+  /* Mayús+letra sola es la letra (C corta igual que c, como
+     antes); shift solo distingue con ctrl/alt (ctrl+shift+z). */
+  const conMod=(e.ctrlKey||e.metaKey||e.altKey);
+  return ((e.ctrlKey||e.metaKey)?"ctrl+":"")+(e.altKey?"alt+":"")
+    +((e.shiftKey&&conMod&&k.length===1&&/[a-z]/.test(k))?"shift+":"")+k;
+}
+function guardarKeymap(){
+  try{localStorage.setItem("edit-shell-keymap-v1",JSON.stringify(keymap))}
+  catch(_){toast("Atajo aplicado solo en esta sesión (sin almacenamiento)")}
+}
+let capturandoAtajo=null;
+function reasignarAtajo(accion,btn){
+  capturandoAtajo=accion;
+  if(btn)btn.textContent="Pulsa la tecla… (Esc cancela)";
+  toast("Pulsa la nueva tecla para "+KEYMAP_DEF[accion][1]);
+}
+function aplicarCapturaAtajo(e){
+  const accion=capturandoAtajo;capturandoAtajo=null;
+  if(e.key==="Escape"){toast("Reasignación cancelada");$$(".overlay").forEach(o=>o.remove());openHelp();return}
+  const tecla=normalizarTecla(e);
+  if(!tecla){capturandoAtajo=accion;return}
+  const conflicto=Object.keys(KEYMAP_DEF).find(a=>a!==accion&&teclaDe(a)===tecla);
+  if(conflicto){
+    toast("Conflicto: "+tecla+" ya es «"+KEYMAP_DEF[conflicto][1]+"»; no se cambia nada");
+    $$(".overlay").forEach(o=>o.remove());openHelp();return;
+  }
+  keymap[accion]=tecla;guardarKeymap();
+  toast(KEYMAP_DEF[accion][1]+" → "+tecla);$$(".overlay").forEach(o=>o.remove());openHelp();
+}
+function accionDeTecla(e){
+  const tecla=normalizarTecla(e);if(!tecla)return null;
+  return Object.keys(KEYMAP_DEF).find(a=>teclaDe(a)===tecla)||null;
+}
+const ACCIONES_TECLA={
+  "paleta":()=>openPalette(),"diagnostico":()=>openDiagnostics(),
+  "deshacer":()=>undo(),"rehacer":()=>redo(),
+  "duplicar":()=>duplicateClip(),
+  "reproducir":()=>togglePlay(),"cortar":()=>cutAtPlayhead(),
+  "marca-in":()=>ACTIONS["marca-in"](),"marca-out":()=>ACTIONS["marca-out"](),
+  "eliminar":()=>deleteClip(),"ayuda":()=>openHelp()};
+
+/* ── Pantalla completa por panel + layouts de usuario ─────────
+   Fullscreen real del navegador sobre el panel elegido (visor,
+   proyecto, inspector o timeline); en multimonitor el sistema
+   lo coloca en la pantalla del panel. Layouts con nombre del
+   usuario junto a los presets, persistidos igual que ellos. */
+function panelFullscreen(sel,nombre){
+  const el=document.querySelector(sel);
+  if(!el){toast("Panel "+nombre+" no está en este workspace");return}
+  if(document.fullscreenElement)document.exitFullscreen();
+  else if(el.requestFullscreen)el.requestFullscreen()
+    .catch(()=>toast("Pantalla completa no disponible aquí"));
+  else toast("Pantalla completa no disponible aquí");
+}
+function layoutsUsuario(){
+  try{return JSON.parse(localStorage.getItem("edit-shell-layouts-usuario-v1")||"{}")}
+  catch(_){return{}}
+}
+function guardarLayoutUsuario(nombre){
+  const cs=getComputedStyle(document.documentElement);
+  const todos=layoutsUsuario();
+  todos[nombre]={space,ws,uiScale:S.uiScale,scopeDock:S.scopeDock,
+    lw:cs.getPropertyValue("--lw"),rw:cs.getPropertyValue("--rw"),
+    tlh:cs.getPropertyValue("--tlh"),
+    nol:$("#main").classList.contains("nol"),
+    nor:$("#main").classList.contains("nor")};
+  try{localStorage.setItem("edit-shell-layouts-usuario-v1",JSON.stringify(todos));
+    toast("Layout «"+nombre+"» guardado")}
+  catch(_){toast("Sin almacenamiento: el layout no se pudo guardar")}
+}
+function aplicarLayoutUsuario(nombre){
+  const L=layoutsUsuario()[nombre];if(!L)return;
+  beginEdit();S.layoutPreset="usuario:"+nombre;
+  if(L.space)space=L.space;
+  if(L.ws)ws=L.ws;
+  if(L.uiScale)S.uiScale=L.uiScale;
+  if(typeof L.scopeDock==="boolean")S.scopeDock=L.scopeDock;
+  ["lw","rw","tlh"].forEach(k=>{if(L[k])document.documentElement.style.setProperty("--"+k,L[k])});
+  $("#main").classList.toggle("nol",!!L.nol);
+  $("#main").classList.toggle("nor",!!L.nor);
+  commit("layout","Layout usuario "+nombre);renderAll();saveLayout();
+  toast("Layout «"+nombre+"» aplicado");
+}
+function borrarLayoutUsuario(nombre){
+  const todos=layoutsUsuario();delete todos[nombre];
+  try{localStorage.setItem("edit-shell-layouts-usuario-v1",JSON.stringify(todos))}catch(_){}
+  toast("Layout «"+nombre+"» borrado");
+}
+
 /* teclado */
 addEventListener("keydown",e=>{
+  if(capturandoAtajo){e.preventDefault();aplicarCapturaAtajo(e);return}
   const tag=e.target.tagName,typing=tag==="INPUT"||tag==="SELECT"||tag==="TEXTAREA";
-  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();openPalette();return}
-  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="j"){e.preventDefault();openDiagnostics();return}
-  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="z"){e.preventDefault();e.shiftKey?redo():undo();return}
-  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="y"){e.preventDefault();redo();return}
-  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="d"){e.preventDefault();duplicateClip();return}
+  if(normalizarTecla(e)==="ctrl+y"&&teclaDe("rehacer")!=="ctrl+y"){
+    e.preventDefault();redo();return}
+  const accion=accionDeTecla(e);
+  if(accion&&(!typing||teclaDe(accion).includes("ctrl+"))){
+    e.preventDefault();ACCIONES_TECLA[accion]();return;
+  }
   if(e.key==="Escape"){closeMenu();$$(".overlay").forEach(o=>o.remove());return}
   if(typing)return;
   if(e.altKey&&e.key>="1"&&e.key<="8"){e.preventDefault();go(WS[+e.key-1][0]);return}
   switch(e.key){
-    case " ":e.preventDefault();togglePlay();break;
     case "ArrowLeft":S.t=clamp(S.t-(e.shiftKey?1:1/30),0,DUR);syncPlayhead();break;
     case "ArrowRight":S.t=clamp(S.t+(e.shiftKey?1:1/30),0,DUR);syncPlayhead();break;
     case "Home":S.t=0;syncPlayhead();break;
     case "End":S.t=DUR;syncPlayhead();break;
-    case "i":case "I":ACTIONS["marca-in"]();break;
-    case "o":case "O":ACTIONS["marca-out"]();break;
-    case "c":case "C":cutAtPlayhead();break;
-    case "Delete":case "Backspace":deleteClip();break;
+    case "Backspace":deleteClip();break;
     case "j":case "J":S.speed=-1;if(!S.playing)togglePlay();break;
     case "k":case "K":if(S.playing)togglePlay();S.speed=1;break;
     case "l":case "L":S.speed=S.speed>=2?1:S.speed+0.5;if(!S.playing)togglePlay();
       toast("Velocidad "+S.speed+"×");break;
     case "g":case "G":S.guides=!S.guides;renderAll();break;
-    case "?":openHelp();break;
   }
 });
 let resizeT=0;
@@ -2948,6 +3104,19 @@ $("#btnLayout").onclick=e=>openMenu(e.currentTarget,[
   {h:"Dock contextual (se guarda por workspace)"},
   ...Object.keys(LAYOUTS).map(n=>({label:"Layout "+n,checked:S.layoutPreset===n,
     fn:()=>applyLayout(n)})),
+  {sep:true},{h:"Layouts tuyos"},
+  ...Object.keys(layoutsUsuario()).map(n=>({label:"Layout "+n,
+    checked:S.layoutPreset==="usuario:"+n,fn:()=>aplicarLayoutUsuario(n)})),
+  {label:"Guardar disposición con nombre…",fn:()=>{
+    const nombre=(prompt("Nombre del layout")||"").trim();
+    if(nombre)guardarLayoutUsuario(nombre)}},
+  ...Object.keys(layoutsUsuario()).map(n=>({label:"Borrar layout "+n,
+    fn:()=>borrarLayoutUsuario(n)})),
+  {sep:true},{h:"Pantalla completa por panel"},
+  {label:"Visor",fn:()=>panelFullscreen("#viewer","visor")},
+  {label:"Panel de proyecto",fn:()=>panelFullscreen("#left","proyecto")},
+  {label:"Inspector",fn:()=>panelFullscreen("#right","inspector")},
+  {label:"Timeline",fn:()=>panelFullscreen("#timeline","timeline")},
   {sep:true},{h:"Escala de interfaz"},
   ...[.9,1,1.1,1.25].map(v=>({label:Math.round(v*100)+"%",checked:S.uiScale===v,
     fn:()=>setUiScale(v)})),

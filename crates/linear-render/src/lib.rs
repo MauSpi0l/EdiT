@@ -13,6 +13,7 @@ mod bridge;
 mod flow_bridge;
 pub use flow_bridge::MotionGrid;
 pub mod scene_program;
+pub mod malla_edicion;
 pub mod auto_color;
 pub mod creative_color;
 pub mod look_file;

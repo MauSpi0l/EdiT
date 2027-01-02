@@ -55,6 +55,12 @@ pub enum TipoPuerto {
     Mascara,
     Escalar,
     Trayectoria,
+    /// Profundidad por píxel (distancia declarada por el llamador,
+    /// misma unidad en todo el plano; no es cobertura de máscara).
+    Profundidad,
+    /// Normal de superficie por píxel (vector unitario o cero =
+    /// sin superficie medida; nunca se inventa una normal).
+    Normal,
 }
 
 /// Punto de trayectoria de tracking con su confianza medida.
@@ -76,6 +82,8 @@ pub enum ValorVfx {
     Mascara(Plano),
     Escalar(f32),
     Trayectoria(Vec<PuntoTrack>),
+    Profundidad(Plano),
+    Normal { ancho: usize, alto: usize, datos: Vec<[f32; 3]> },
 }
 
 impl ValorVfx {
@@ -85,6 +93,8 @@ impl ValorVfx {
             Self::Mascara(_) => TipoPuerto::Mascara,
             Self::Escalar(_) => TipoPuerto::Escalar,
             Self::Trayectoria(_) => TipoPuerto::Trayectoria,
+            Self::Profundidad(_) => TipoPuerto::Profundidad,
+            Self::Normal { .. } => TipoPuerto::Normal,
         }
     }
     fn imagen(&self) -> &Plano {
@@ -130,6 +140,21 @@ pub enum OperacionVfx {
         radio_busqueda: usize,
         umbral_confianza: f32,
     },
+    /// Relighting lambertiano: entradas (imagen, normal). La imagen
+    /// es albedo por canal; salida = albedo·(ambiente + intensidad·
+    /// máx(0, n·luz)) en luz lineal. Normal cero = solo ambiente.
+    Reluz {
+        direccion: [f32; 3],
+        intensidad: f32,
+        ambiente: f32,
+    },
+    /// Profundidad de campo: entradas (imagen, profundidad). Mezcla
+    /// con la imagen desenfocada según |z−foco|/rango acotado.
+    DesenfoqueProfundidad {
+        foco: f32,
+        rango: f32,
+        radio: usize,
+    },
 }
 
 impl OperacionVfx {
@@ -146,6 +171,8 @@ impl OperacionVfx {
             Self::Mezcla { .. } => (vec![Imagen, Imagen], Imagen),
             Self::Inpainting { .. } => (vec![Imagen, Mascara], Imagen),
             Self::Tracking { .. } => (vec![Imagen, Imagen], Trayectoria),
+            Self::Reluz { .. } => (vec![Imagen, Normal], Imagen),
+            Self::DesenfoqueProfundidad { .. } => (vec![Imagen, Profundidad], Imagen),
         }
     }
 
@@ -192,6 +219,19 @@ impl OperacionVfx {
                 umbral_confianza, ..
             } if !umbral_confianza.is_finite() || !(0.0..=1.0).contains(umbral_confianza) => {
                 Err(invalido("umbral de confianza fuera de 0..=1"))
+            }
+            Self::Reluz { direccion, intensidad, ambiente }
+                if direccion.iter().any(|v| !v.is_finite())
+                    || direccion.iter().map(|v| v * v).sum::<f32>() <= 0.0
+                    || !intensidad.is_finite() || !(0.0..=8.0).contains(intensidad)
+                    || !ambiente.is_finite() || !(0.0..=2.0).contains(ambiente) =>
+            {
+                Err(invalido("reluz: dirección nula o intensidad/ambiente fuera de rango"))
+            }
+            Self::DesenfoqueProfundidad { foco, rango, radio }
+                if !foco.is_finite() || !rango.is_finite() || *rango <= 0.0 || *radio > 64 =>
+            {
+                Err(invalido("DOF: foco/rango/radio fuera de rango declarado"))
             }
             _ => Ok(()),
         }
@@ -594,6 +634,57 @@ fn ejecutar_nodo(
                 *umbral_confianza,
             )?;
             Ok(ValorVfx::Trayectoria(vec![punto]))
+        }
+        OperacionVfx::Reluz { direccion, intensidad, ambiente } => {
+            let imagen = entradas[0].imagen();
+            let ValorVfx::Normal { ancho, alto, datos } = entradas[1] else {
+                return Err(ErrorVfx::TipoIncorrecto {
+                    nodo: nodo.id.clone(), entrada: nodo.entradas[1].clone(),
+                    esperado: TipoPuerto::Normal, recibido: entradas[1].tipo(),
+                });
+            };
+            if (*ancho, *alto) != (imagen.ancho, imagen.alto) || datos.len() != imagen.datos.len() {
+                return Err(ErrorVfx::TamanoIncompatible {
+                    nodo: nodo.id.clone(),
+                    detalle: format!("normal {ancho}x{alto} contra imagen {}x{}",
+                                      imagen.ancho, imagen.alto),
+                });
+            }
+            let norma = direccion.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let luz = direccion.map(|v| v / norma);
+            let datos = imagen.datos.iter().zip(datos).map(|(albedo, n)| {
+                let nl = n.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let difusa = if nl > 1e-6 {
+                    (n[0] / nl * luz[0] + n[1] / nl * luz[1] + n[2] / nl * luz[2]).max(0.0)
+                } else { 0.0 };
+                albedo * (ambiente + intensidad * difusa)
+            }).collect();
+            Ok(ValorVfx::Imagen(Plano { ancho: imagen.ancho, alto: imagen.alto, datos }))
+        }
+        OperacionVfx::DesenfoqueProfundidad { foco, rango, radio } => {
+            let imagen = entradas[0].imagen();
+            let ValorVfx::Profundidad(profundidad) = entradas[1] else {
+                return Err(ErrorVfx::TipoIncorrecto {
+                    nodo: nodo.id.clone(), entrada: nodo.entradas[1].clone(),
+                    esperado: TipoPuerto::Profundidad, recibido: entradas[1].tipo(),
+                });
+            };
+            mismo_tamano(&nodo.id, imagen, profundidad)?;
+            if *radio == 0 {
+                return Ok(ValorVfx::Imagen(imagen.clone()));
+            }
+            let k = vec![1.0f32 / (2 * radio + 1) as f32; 2 * radio + 1];
+            let borrosa = convolucion_separable(imagen, &k, &k);
+            let datos = imagen.datos.iter().zip(&borrosa.datos).zip(&profundidad.datos)
+                .map(|((nitido, borroso), z)| {
+                    // Profundidad no finita = sin medida: se conserva
+                    // el píxel nítido, no se desenfoca a ciegas.
+                    let a = if z.is_finite() {
+                        ((z - foco).abs() / rango).clamp(0.0, 1.0)
+                    } else { 0.0 };
+                    nitido * (1.0 - a) + borroso * a
+                }).collect();
+            Ok(ValorVfx::Imagen(Plano { ancho: imagen.ancho, alto: imagen.alto, datos }))
         }
     }
 }
@@ -1416,5 +1507,59 @@ mod pruebas {
             }
             otro => panic!("salida inesperada: {otro:?}"),
         }
+    }
+
+    #[test]
+    fn reluz_y_dof_con_puertos_tipados() {
+        // Albedo 0.5; mitad izquierda normal hacia la luz (+z),
+        // mitad derecha normal opuesta: salida 0.5*(0.1+1)=0.55 y
+        // 0.5*0.1=0.05 exactos.
+        let imagen = Plano { ancho: 4, alto: 1, datos: vec![0.5; 4] };
+        let normales = ValorVfx::Normal { ancho: 4, alto: 1,
+            datos: vec![[0., 0., 1.], [0., 0., 1.], [0., 0., -1.], [0., 0., 0.]] };
+        let grafo = GrafoVfx { nodos: vec![
+            NodoVfx { id: "img".into(), entradas: vec![],
+                operacion: OperacionVfx::Entrada { nombre: "img".into(), tipo: TipoPuerto::Imagen } },
+            NodoVfx { id: "nrm".into(), entradas: vec![],
+                operacion: OperacionVfx::Entrada { nombre: "nrm".into(), tipo: TipoPuerto::Normal } },
+            NodoVfx { id: "luz".into(), entradas: vec!["img".into(), "nrm".into()],
+                operacion: OperacionVfx::Reluz { direccion: [0., 0., 2.],
+                    intensidad: 1.0, ambiente: 0.1 } },
+        ]};
+        let salida = grafo.ejecutar(&[("img".into(), ValorVfx::Imagen(imagen.clone())),
+                                      ("nrm".into(), normales)]).unwrap();
+        let ValorVfx::Imagen(p) = &salida.last().unwrap().1 else { panic!("imagen") };
+        assert!((p.datos[0] - 0.55).abs() < 1e-6 && (p.datos[2] - 0.05).abs() < 1e-6
+                && (p.datos[3] - 0.05).abs() < 1e-6, "{:?}", p.datos);
+        // Conectar una máscara donde va la normal: error de tipos.
+        let mut malo = grafo.clone();
+        malo.nodos[1].operacion = OperacionVfx::Entrada {
+            nombre: "nrm".into(), tipo: TipoPuerto::Mascara };
+        assert!(matches!(malo.validar(), Err(ErrorVfx::TipoIncorrecto { .. })));
+        // DOF: impulso en el centro; en foco queda nítido, lejos se
+        // reparte al desenfoque (pico menor, vecinos mayores).
+        let mut datos = vec![0.0f32; 25]; datos[12] = 1.0;
+        let impulso = Plano { ancho: 5, alto: 5, datos };
+        let dof = |z: f32| {
+            let g = GrafoVfx { nodos: vec![
+                NodoVfx { id: "img".into(), entradas: vec![],
+                    operacion: OperacionVfx::Entrada { nombre: "img".into(), tipo: TipoPuerto::Imagen } },
+                NodoVfx { id: "z".into(), entradas: vec![],
+                    operacion: OperacionVfx::Entrada { nombre: "z".into(), tipo: TipoPuerto::Profundidad } },
+                NodoVfx { id: "dof".into(), entradas: vec!["img".into(), "z".into()],
+                    operacion: OperacionVfx::DesenfoqueProfundidad {
+                        foco: 2.0, rango: 1.0, radio: 1 } },
+            ]};
+            let prof = Plano { ancho: 5, alto: 5, datos: vec![z; 25] };
+            let s = g.ejecutar(&[("img".into(), ValorVfx::Imagen(impulso.clone())),
+                                 ("z".into(), ValorVfx::Profundidad(prof))]).unwrap();
+            let ValorVfx::Imagen(p) = &s.last().unwrap().1 else { panic!("imagen") };
+            p.datos.clone()
+        };
+        assert_eq!(dof(2.0)[12], 1.0, "en foco: nítido exacto");
+        let lejos = dof(5.0);
+        assert!(lejos[12] < 0.2 && lejos[11] > 0.05, "lejos: {lejos:?}");
+        // Profundidad sin medida (NaN): nítido, no desenfoque a ciegas.
+        assert_eq!(dof(f32::NAN)[12], 1.0);
     }
 }

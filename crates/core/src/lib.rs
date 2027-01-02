@@ -175,11 +175,12 @@ pub fn param_key(domain:&str,target:&str,name:&str)->String{format!("{domain}|{t
 /// (`validate` rechaza asset desconocido) y el visor no tiene qué servir.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag="op",rename_all="snake_case")]
-pub enum Command { Insert{track:u64,clip:Clip}, Remove{track:u64,id:u64}, Move{track:u64,id:u64,start_frame:u64}, Trim{track:u64,id:u64,source_start:u64,frames:u64}, Split{track:u64,id:u64,at_frame:u64,new_id:u64}, Lock{track:u64,id:u64,locked:bool}, AddTrack{id:u64,kind:TrackKind}, RippleTrim{track:u64,id:u64,delta_frames:i64}, Roll{track:u64,left:u64,right:u64,delta_frames:i64}, Slip{track:u64,id:u64,delta_frames:i64}, Slide{track:u64,left:u64,id:u64,right:u64,delta_frames:i64}, SetParam{domain:String,target:String,name:String,value:Option<ParamValue>}, RegisterAsset{asset:Asset}, RemoveTrack{id:u64}, AddAsset{asset:Asset} }
+pub enum Command { Insert{track:u64,clip:Clip}, Remove{track:u64,id:u64}, Move{track:u64,id:u64,start_frame:u64}, Trim{track:u64,id:u64,source_start:u64,frames:u64}, Split{track:u64,id:u64,at_frame:u64,new_id:u64}, Lock{track:u64,id:u64,locked:bool}, AddTrack{id:u64,kind:TrackKind}, RippleTrim{track:u64,id:u64,delta_frames:i64}, Roll{track:u64,left:u64,right:u64,delta_frames:i64}, Slip{track:u64,id:u64,delta_frames:i64}, Slide{track:u64,left:u64,id:u64,right:u64,delta_frames:i64}, SetParam{domain:String,target:String,name:String,value:Option<ParamValue>}, RegisterAsset{asset:Asset}, RemoveTrack{id:u64}, AddAsset{asset:Asset}, Lift{start_frame:u64,frames:u64,tracks:Vec<u64>}, Extract{start_frame:u64,frames:u64,tracks:Vec<u64>} }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project { pub schema:u32,pub seed:u64,pub tone:String,pub profile:OutputProfile,pub music:PathBuf,pub music_map:MusicMap,pub assets:Vec<Asset>,pub tracks:Vec<Track>,pub commands:Vec<Command>,pub notes:Vec<String>,#[serde(default)] pub params:BTreeMap<String,ParamValue> }
 #[cfg(test)] mod tests { use super::*; #[test] fn time_roundtrip(){let p=OutputProfile{width:1920,height:1080,fps:Rational{num:30,den:1}}; assert_eq!(p.samples_at(900),1_440_000); assert_eq!(p.frame_at(1_440_000),900); } }
 
+pub mod organizacion;
 pub mod semantic;
 
 pub mod filmcraft_timecode;

@@ -1049,6 +1049,7 @@ impl DocumentoImagen {
             layers: capas,
             shutter: 0.0,
             temporal_samples: 0,
+            ..Default::default()
         }
     }
 

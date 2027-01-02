@@ -1106,7 +1106,7 @@ impl AnuncioProducto {
             opacidad_claves(&[(0, 0.), (8, 1.), (d - c3 - 1, 1.)]),
             Blend::Normal,
         )?);
-        let escena = Scene { layers: capas, shutter: 0., temporal_samples: 1 };
+        let escena = Scene { layers: capas, shutter: 0., temporal_samples: 1, ..Default::default() };
         escena.validate().map_err(|e| format!("Anuncio de producto: {e}"))?;
         Ok((escena, vec![c1, c2, c3]))
     }

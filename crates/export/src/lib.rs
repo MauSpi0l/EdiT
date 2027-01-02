@@ -2,7 +2,9 @@ pub mod consumidor;
 pub mod entrega_preset;
 pub mod entrega_unificada;
 pub mod formatos;
+pub mod cola_entrega;
 pub mod loudness;
+pub mod qc_senal;
 pub mod render_plan;
 mod native;
 use douno_core::*;
@@ -22,6 +24,10 @@ pub use entrega_unificada::{
     PlanEntregaUnificada, QcFormato, entregar_todo, plan_entrega_unificada,
 };
 pub use loudness::{InformeLoudness, MedicionLoudness, ObjetivoLoudness};
+pub use qc_senal::{AnalizadorQcSenal, HallazgoQc, InformeQcSenal, UmbralesQcSenal};
+pub use cola_entrega::{
+    ColaEntrega, EstadoTrabajo, InformeCola, ProgresoCola, TrabajoEntrega,
+};
 pub use consumidor::{
     ConsumoParams, ReciboConsumo, SalidaExport, aplicar_preview_rgb8, aplicar_salida_export,
     consumir_params, entregar_desde_params, render_con_params,

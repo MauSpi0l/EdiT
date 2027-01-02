@@ -1405,7 +1405,7 @@ impl MapaMotion {
             ));
         }
 
-        let escena = Scene { layers: capas, shutter: 0., temporal_samples: 1 };
+        let escena = Scene { layers: capas, shutter: 0., temporal_samples: 1, ..Default::default() };
         escena.validate().map_err(|e| format!("Anuncio de mapa: {e}"))?;
         let (lt, lf) = (luminancia(self.texto), luminancia(self.fondo));
         let contraste = (lt.max(lf) + 0.05) / (lt.min(lf) + 0.05);

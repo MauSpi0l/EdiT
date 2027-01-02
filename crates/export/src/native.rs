@@ -2833,6 +2833,7 @@ fn validar_vfx_motion(opciones: &OpcionesNativas, cuadros: u64) -> Result<Option
         layers: opciones.capas_motion.clone(),
         shutter: 0.0,
         temporal_samples: 1,
+            ..Default::default()
     };
     escena
         .validate()

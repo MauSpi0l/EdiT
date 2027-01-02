@@ -54,6 +54,7 @@ pub mod region_rank;
 pub mod local_agent;
 pub mod mcp_percepcion;
 pub mod superficie_mcp;
+pub mod paridad;
 pub mod preview;
 pub mod preview_upload;
 pub mod graphic_pick;

@@ -77,7 +77,7 @@ fn duplicate_entry(entries:&mut Vec<Adjustment>,id:&str,new_id:&str)->Result<()>
  entries.insert(i+1,copy);Ok(())
 }
 pub(crate) fn layers(d:&migration::Document)->Result<Vec<ColorLayer>>{let frames=d.sequence.frames.try_into()?;read(d)?.iter().map(|a|a.compile(frames)).collect()}
-pub(crate) fn changed(a:&migration::Document,b:&migration::Document)->bool{a.settings.get(SCENE_KEY)!=b.settings.get(SCENE_KEY)||a.settings.get(KEY)!=b.settings.get(KEY)||a.settings.get(FILM_KEY)!=b.settings.get(FILM_KEY)||a.settings.get(CAMERA_KEY)!=b.settings.get(CAMERA_KEY)||a.settings.get(NODAL_KEY)!=b.settings.get(NODAL_KEY)||a.settings.get(PIPELINE_KEY)!=b.settings.get(PIPELINE_KEY)}
+pub(crate) fn changed(a:&migration::Document,b:&migration::Document)->bool{a.settings.get(SCENE_KEY)!=b.settings.get(SCENE_KEY)||a.settings.get(KEY)!=b.settings.get(KEY)||a.settings.get(FILM_KEY)!=b.settings.get(FILM_KEY)||a.settings.get(CAMERA_KEY)!=b.settings.get(CAMERA_KEY)||a.settings.get(NODAL_KEY)!=b.settings.get(NODAL_KEY)||a.settings.get(PIPELINE_KEY)!=b.settings.get(PIPELINE_KEY)||a.settings.get(VERSIONES_KEY)!=b.settings.get(VERSIONES_KEY)}
 #[cfg(test)]mod tests{use super::*;
  #[test]fn bounded_non_destructive_layer(){let a=Adjustment{id:"grade:one".into(),name:"Exposure".into(),start:2,end:4,enabled:true,grade:VisualGrade{exposure_milli_ev:500,..Default::default()}};let l=a.compile(6).unwrap();assert!(l.active(1).is_none()&&l.active(2).is_some()&&l.active(3).is_some()&&l.active(4).is_none());assert!(a.compile(3).is_err());}
  #[test]fn reorder_and_duplicate_layers(){let mk=|id:&str,name:&str|Adjustment{id:id.into(),name:name.into(),start:0,end:4,enabled:true,grade:VisualGrade::default()};let mut v=vec![mk("grade:1","A"),mk("grade:2","B"),mk("grade:3","C")];
@@ -93,6 +93,69 @@ pub(crate) fn changed(a:&migration::Document,b:&migration::Document)->bool{a.set
   assert_eq!(layer.grade,a.grade);assert_eq!(layer.name,"Noche");
   let mut with_lut=back.clone();with_lut.lut_cube=Some("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n".into());
   assert!(adjustment_from_look(&with_lut,"grade:3",0,12,12).is_err());}
+}
+
+
+/// Versiones de grade (apartado 4): foto nombrada de la pila de
+/// capas de ajuste de la secuencia. Activar una versión sustituye la
+/// pila viva por la guardada en la misma transacción del journal
+/// (undo exacto restaura la anterior); guardar no toca la pila.
+const VERSIONES_KEY:&str="_edit_color_versions_v1";
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VersionGrade{pub id:String,pub name:String,pub capas:Vec<Adjustment>}
+pub(crate) fn versiones(d:&migration::Document)->Result<Vec<VersionGrade>>{
+ let v:Vec<VersionGrade>=match d.settings.get(VERSIONES_KEY){Some(x)=>serde_json::from_value(x.clone())?,None=>vec![]};
+ if v.len()>32{return Err(err("Color version budget: 32"))}
+ let frames:u64=d.sequence.frames.try_into()?;
+ let mut ids=std::collections::BTreeSet::new();
+ for ver in &v{
+  if ver.id.is_empty()||ver.id.len()>80||!ver.id.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_:".contains(&b))||ver.name.trim().is_empty()||ver.name.chars().count()>80||ver.name.chars().any(char::is_control)||!ids.insert(ver.id.as_str()){return Err(err("Invalid color version identity"))}
+  if ver.capas.len()>16{return Err(err("Color version layer budget: 16"))}
+  for a in &ver.capas{a.compile(frames)?;}
+ }
+ Ok(v)
+}
+fn write_versiones(d:&mut migration::Document,v:Vec<VersionGrade>)->Result<()>{
+ let s=d.settings.as_object_mut().ok_or("Invalid document settings")?;
+ if v.is_empty(){s.remove(VERSIONES_KEY);}else{s.insert(VERSIONES_KEY.into(),serde_json::to_value(v)?);}Ok(())
+}
+pub(crate) fn guardar_version(d:&mut migration::Document,id:&str,name:&str)->Result<()>{
+ let capas=read(d)?;
+ let mut v=versiones(d)?;
+ let nueva=VersionGrade{id:id.into(),name:name.into(),capas};
+ if let Some(i)=v.iter().position(|x|x.id==id){v[i]=nueva;}else{
+  if v.len()>=32{return Err(err("Color version budget: 32"))}v.push(nueva);}
+ write_versiones(d,v)?;versiones(d)?;Ok(())
+}
+pub(crate) fn activar_version(d:&mut migration::Document,id:&str)->Result<()>{
+ let v=versiones(d)?;
+ let ver=v.iter().find(|x|x.id==id).ok_or("Unknown color version")?;
+ write(d,ver.capas.clone())
+}
+pub(crate) fn borrar_version(d:&mut migration::Document,id:&str)->Result<()>{
+ let mut v=versiones(d)?;let n=v.len();v.retain(|x|x.id!=id);
+ if v.len()==n{return Err(err("Unknown color version"))}write_versiones(d,v)
+}
+#[cfg(test)]
+mod versiones_tests{
+ use super::*;
+ #[test]
+ fn guardar_activar_borrar_sobre_documento(){
+  let (mut d,_)=migration::new_sequence("test").unwrap();
+  // Sin capas: la versión guarda la pila vacía y activarla la deja vacía.
+  guardar_version(&mut d,"v1","Base").unwrap();
+  assert_eq!(versiones(&d).unwrap().len(),1);
+  assert!(activar_version(&mut d,"v1").is_ok());
+  assert!(activar_version(&mut d,"fantasma").is_err());
+  // Reguardar el mismo id sustituye, no duplica.
+  guardar_version(&mut d,"v1","Base 2").unwrap();
+  assert_eq!(versiones(&d).unwrap()[0].name,"Base 2");
+  borrar_version(&mut d,"v1").unwrap();
+  assert!(versiones(&d).unwrap().is_empty());
+  assert!(d.settings.get(VERSIONES_KEY).is_none(),"vacío = sin clave");
+  assert!(guardar_version(&mut d,"mal id!","X").is_err());
+ }
 }
 
 const FILM_KEY:&str="_edit_film_finish_v1";

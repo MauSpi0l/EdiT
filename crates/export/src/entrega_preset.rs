@@ -198,6 +198,10 @@ pub struct QcEntrega {
     pub fps_den: u32,
     /// Loudness/true-peak medidos sobre el audio final producido.
     pub medicion: MedicionLoudness,
+    /// QC de señal (negros/congelados/clipping/silencio/DC/
+    /// discontinuidades/desfase A/V) sobre el máster Y4M+WAV
+    /// del que deriva el preset, con umbrales declarados.
+    pub senal: crate::qc_senal::InformeQcSenal,
     /// Detalle del reparseo (pistas MP4, PNG contados, …).
     pub detalle: String,
 }
@@ -674,6 +678,25 @@ fn entregar(
             .into());
         }
         let (fps_num, fps_den) = (y4m.fps_num as u32, y4m.fps_den as u32);
+        // QC de señal en flujo sobre el máster producido: cada
+        // cuadro YUV420 y el PCM final, umbrales declarados.
+        let senal = {
+            let mut analizador = crate::qc_senal::AnalizadorQcSenal::nuevo(
+                ancho as usize,
+                alto as usize,
+                fps_num,
+                fps_den,
+                pcm.channels,
+                crate::qc_senal::UmbralesQcSenal::default(),
+            );
+            let mut frame = Vec::new();
+            for i in 0..y4m.frame_count() {
+                y4m.read_ordinal(i, &mut frame)?;
+                analizador.cuadro_yuv420(&frame);
+            }
+            analizador.audio_pcm(&pcm.data);
+            analizador.cerrar()
+        };
         let mut detalle = String::new();
         match preset {
             PresetNativo::MasterY4mWav => {
@@ -1132,6 +1155,7 @@ fn entregar(
                 fps_num,
                 fps_den,
                 medicion,
+                senal,
                 detalle,
             },
             informe,

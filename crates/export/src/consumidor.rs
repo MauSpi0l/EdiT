@@ -1712,6 +1712,68 @@ fn consumir_export(
     }
 }
 
+/// Rampa τ journalada de un clip desde params: `speed` constante o
+/// `speed_ramp` curva `Nums [frame,rate,frame,rate..]` (frame local
+/// al clip, primera clave en 0, rates -8..8 con freeze/reverse).
+/// Una sola semántica para export y para el visor del puente
+/// (preview=export): si ambas claves coexisten o la curva es
+/// inválida, error nombrado — nunca se elige una en silencio.
+/// `Ok(None)` = sin retime journalado.
+pub fn rampa_clip(p: &Project, clip_id: u64) -> std::result::Result<Option<Ramp>, String> {
+    let speed = p.params.get(&format!("timeline|clip:{clip_id}|speed"));
+    let velocidad = p.params.get(&format!("timeline|clip:{clip_id}|velocidad"));
+    if speed.is_some() && velocidad.is_some() {
+        return Err(format!(
+            "clip {clip_id}: speed y velocidad coexisten; borra una (no se elige en silencio)"
+        ));
+    }
+    let constante = speed.or(velocidad);
+    let curva = p.params.get(&format!("timeline|clip:{clip_id}|speed_ramp"));
+    match (constante, curva) {
+        (Some(_), Some(_)) => Err(format!(
+            "clip {clip_id}: speed y speed_ramp coexisten; borra una (no se elige en silencio)"
+        )),
+        (Some(v), None) => match num(v) {
+            Some(v) if v != 0.0 && v.abs() <= 8.0 => Ok(Some(Ramp {
+                keys: vec![RateKey { frame: 0, rate: v }],
+            })),
+            _ => Err(format!("clip {clip_id}: velocidad fuera de la rampa τ del motor (-8..8, sin 0)")),
+        },
+        (None, Some(v)) => {
+            let ParamValue::Nums { v } = v else {
+                return Err(format!("clip {clip_id}: speed_ramp debe ser nums [frame,rate..]"));
+            };
+            if v.len() < 2 || v.len() % 2 != 0 || v.len() > 512 {
+                return Err(format!(
+                    "clip {clip_id}: speed_ramp requiere pares [frame,rate] (1..256 claves)"
+                ));
+            }
+            let mut keys = Vec::with_capacity(v.len() / 2);
+            for par in v.chunks_exact(2) {
+                if !par[0].is_finite() || par[0] < 0.0 || par[0].fract() != 0.0 || par[0] > 432_000.0 {
+                    return Err(format!("clip {clip_id}: frame de speed_ramp invalido: {}", par[0]));
+                }
+                keys.push(RateKey { frame: par[0] as u64, rate: par[1] });
+            }
+            let ramp = Ramp { keys };
+            ramp.validate()
+                .map_err(|e| format!("clip {clip_id}: speed_ramp invalida: {e}"))?;
+            Ok(Some(ramp))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+/// Muestra fuente (48 kHz) que el visor/export deben mostrar en el
+/// frame local `local` del clip, consumiendo su rampa τ journalada.
+/// Es el mismo muestreo del motor (`retime::sample`); sin rampa,
+/// lineal exacto. Error nombrado si τ sale de la fuente.
+pub fn muestra_visor(p: &Project, clip: &douno_core::Clip, local: u64) -> std::result::Result<u64, String> {
+    let ramp = rampa_clip(p, clip.id)?;
+    douno_linear_render::retime::sample(&p.profile, clip, ramp.as_ref(), local)
+        .map_err(|e| format!("retime τ del clip {} fuera de fuente en frame local {local}: {e}", clip.id))
+}
+
 fn consumir_timeline(
     p: &Project,
     clave: &str,
@@ -1772,28 +1834,44 @@ fn consumir_timeline(
             e.1 = num(valor).filter(|v| *v > 0.0).map(|v| v as u64);
             e.2.push(clave.to_string());
         }
-        "speed" | "velocidad" => match num(valor) {
-            Some(v) if v != 0.0 && v.abs() <= 8.0 => match clip_de(p, id) {
-                Some((_, c)) => {
-                    opciones.retimes.push(RetimeNativo {
-                        inicio: c.start_frame,
-                        ramp: Ramp {
-                            keys: vec![RateKey { frame: 0, rate: v }],
-                        },
-                    });
-                    recibo.ok(
-                        clave,
-                        "retime τ del segmento (el render valida fuente/segmento)",
-                    );
+        "speed" | "velocidad" | "speed_ramp" => {
+            // Una sola entrada de retime por clip: si speed y
+            // speed_ramp coexisten, rampa_clip abstiene nombrando
+            // ambas; la segunda clave no duplica el retime.
+            match (clip_de(p, id), rampa_clip(p, id)) {
+                (None, _) => recibo.abst(clave, "el clip destino ya no existe"),
+                (Some(_), Err(e)) => recibo.abst(clave, &e),
+                (Some((_, c)), Ok(Some(ramp))) => {
+                    // El motor casa el retime por inicio de segmento:
+                    // misma rampa en el mismo inicio (segunda clave
+                    // del clip, o V+A enlazados) es una sola entrada;
+                    // rampa distinta en el mismo inicio abstiene
+                    // nombrada, nunca recibo ok sin aplicar.
+                    match opciones.retimes.iter().find(|r| r.inicio == c.start_frame) {
+                        None => {
+                            opciones.retimes.push(RetimeNativo { inicio: c.start_frame, ramp });
+                            recibo.ok(
+                                clave,
+                                "retime τ del segmento, constante o curva speed_ramp (el render valida fuente/segmento; audio WSOLA por velocidad media)",
+                            );
+                        }
+                        Some(prev)
+                            if prev.ramp.keys.len() == ramp.keys.len()
+                                && prev.ramp.keys.iter().zip(&ramp.keys).all(|(a, b)| {
+                                    a.frame == b.frame && a.rate.to_bits() == b.rate.to_bits()
+                                }) =>
+                        {
+                            recibo.ok(clave, "retime τ ya registrado para este inicio con la misma rampa");
+                        }
+                        Some(_) => recibo.abst(
+                            clave,
+                            "otro clip con el mismo inicio ya tiene retime τ distinto; el motor casa por inicio de segmento",
+                        ),
+                    }
                 }
-                None => recibo.abst(clave, "el clip destino ya no existe"),
-            },
-            Some(_) => recibo.abst(
-                clave,
-                "velocidad fuera de la rampa τ del motor (-8..8, sin 0)",
-            ),
-            None => recibo.abst(clave, "speed debe ser num"),
-        },
+                (Some(_), Ok(None)) => recibo.abst(clave, "sin rampa τ resoluble"),
+            }
+        }
         _ => recibo.abst(clave, "sin consumidor timeline de clip con ese nombre"),
     }
 }
@@ -2026,6 +2104,8 @@ pub fn entregar_desde_params(
             "fps": [qc.fps_num, qc.fps_den],
             "loudness_lufs": qc.medicion.integrada_lufs,
             "true_peak_dbtp": qc.medicion.true_peak_dbtp,
+            "senal": qc.senal.a_json(),
+            "senal_resumen": qc.senal.resumen(),
             "detalle": qc.detalle,
         },
         "archivos": informe.archivos.iter().map(|a| serde_json::json!({
@@ -2996,6 +3076,7 @@ fn resolver_capa(
             layers: capas.clone(),
             shutter: 0.0,
             temporal_samples: 1,
+            ..Default::default()
         }
         .validate()
         .map_err(|err| format!("capa JSON inválida para el motor motion: {err}"))?;
@@ -3125,6 +3206,7 @@ fn resolver_capa(
         layers: vec![capa.clone()],
         shutter: 0.0,
         temporal_samples: 1,
+            ..Default::default()
     }
     .validate()
     .map_err(|err| format!("capa inválida para el motor motion: {err}"))?;

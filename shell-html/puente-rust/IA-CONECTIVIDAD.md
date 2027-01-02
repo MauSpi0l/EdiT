@@ -32,10 +32,12 @@ Solo `127.0.0.1`, mismos límites del puente (cabecera ≤16 KiB, cuerpo
 
 ## Catálogo (`GET /api/ai/catalog`)
 
-37 ops con código estable, **todas `st:"aplica"`**: timeline
+41 ops con código estable, **todas `st:"aplica"`**: timeline
 `ed.trk+ ed.trk- ed.rename au.trk ed.import ed.ins ed.rm ed.mv
 ed.trim ed.split ed.lock ed.ripple ed.roll ed.slip ed.slide
-ed.dup ed.mark ed.trans ed.speed ed.sel`,
+ed.dup ed.mark ed.trans ed.speed ed.lift ed.extract ed.sel`,
+organización `org.tag org.save` (+ lectura ECAP `org.query`: biblioteca,
+colecciones inteligentes, duplicados y relaciones asset→clips),
 journal `jr.undo jr.redo jr.snap`, parámetros `co.adj au.adj mo.adj
 vx.adj d3.adj ex.out` y semánticas por departamento `fx.add fx.byp
 mo.kf mo.layer sub.cue au.bus vx.node d3.obj` (journaladas como

@@ -48,14 +48,58 @@ impl Blend {
 }
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 pub struct Layer {pub id:String,pub start:u64,pub end:u64,pub shape:Shape,pub paint:Paint,pub x:Scalar,pub y:Scalar,pub width:Scalar,pub height:Scalar,pub rotation:Scalar,pub opacity:Scalar,#[serde(default)] pub blend:Blend}
+/// Repetidor de capa (apartado 6): `copias` instancias extra, cada
+/// una desplazada/rotada/escalada respecto a la anterior y con la
+/// opacidad multiplicada por `opacidad` por paso. Se evalúa en
+/// `prepare`, así preview y export pintan las mismas copias.
+#[derive(Clone,Copy,Debug,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Repetidor{pub copias:u8,#[serde(default)]pub dx:f32,#[serde(default)]pub dy:f32,#[serde(default)]pub rotacion:f32,#[serde(default="uno_f32")]pub escala:f32,#[serde(default="uno_f32")]pub opacidad:f32}
+fn uno_f32()->f32{1.}
+impl Repetidor{fn valid(&self)->bool{(1..=64).contains(&self.copias)&&self.dx.is_finite()&&self.dx.abs()<=4.&&self.dy.is_finite()&&self.dy.abs()<=4.&&self.rotacion.is_finite()&&self.rotacion.abs()<=3600.&&(0.01..=4.).contains(&self.escala)&&(0.0..=1.).contains(&self.opacidad)}}
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]#[serde(default)]
-pub struct Scene {pub layers:Vec<Layer>,pub shutter:f32,pub temporal_samples:u8}
+pub struct Scene {pub layers:Vec<Layer>,pub shutter:f32,pub temporal_samples:u8,
+ /// Jerarquía padre/hijo por id de capa (apartado 6): el hijo hereda
+ /// posición, rotación, escala (ancho/alto) y opacidad del padre,
+ /// compuestos en `prepare`; su tiempo local sigue siendo el suyo.
+ /// Vacío = escena plana histórica, serialización idéntica.
+ #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub padres:std::collections::BTreeMap<String,String>,
+ #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]pub repetidores:std::collections::BTreeMap<String,Repetidor>}
 #[derive(Clone,Copy,Debug)]pub struct Sample {center:[f32;2],size:[f32;2],sin:f32,cos:f32,alpha:f32,bounds:[f32;2],time:f64}
 struct PreparedLayer<'a>{layer:&'a Layer,sample:Sample}
 pub struct Prepared<'a>{passes:Vec<Vec<PreparedLayer<'a>>>}
 impl Scene {
- pub fn validate(&self)->Result<(),String>{if self.layers.len()>256||!(0.0..=1.).contains(&self.shutter)||self.temporal_samples>16{return Err("invalid motion scene limits".into())}let mut ids=std::collections::BTreeSet::new();for l in &self.layers{if l.id.is_empty()||l.id.len()>128||!ids.insert(&l.id)||l.start>=l.end||!l.shape.valid()||!l.paint.valid()||!l.x.valid(-4.,4.)||!l.y.valid(-4.,4.)||!l.width.valid(0.001,8.)||!l.height.valid(0.001,8.)||!l.rotation.valid(-3600.,3600.)||!l.opacity.valid(0.,1.){return Err(format!("invalid motion layer {}",l.id))}}Ok(())}
- pub fn prepare(&self,frame:u64)->Prepared<'_>{let n=if self.shutter==0.{1}else{self.temporal_samples.max(1)as usize};let passes=(0..n).map(|i|{let t=(frame as f64+((i as f64+0.5)/n as f64-0.5)*self.shutter as f64).max(0.);self.layers.iter().filter(|l|t>=l.start as f64&&t<l.end as f64).map(|l|{let t=t-l.start as f64;let size=[l.width.at(t),l.height.at(t)];let (sin,cos)=l.rotation.at(t).to_radians().sin_cos();let extent=match &l.shape{Shape::Line{width}=>[0.5+*width*0.5,*width*0.5],_=>[0.5,0.5]};let extra=match &l.shape{Shape::WindingStroke{width,..}=>width*0.5*(sin.abs()+cos.abs()),_=>0.};let bounds=[cos.abs()*size[0]*extent[0]+sin.abs()*size[1]*extent[1]+extra,sin.abs()*size[0]*extent[0]+cos.abs()*size[1]*extent[1]+extra];PreparedLayer{layer:l,sample:Sample{center:[l.x.at(t),l.y.at(t)],size,sin,cos,alpha:l.opacity.at(t),bounds,time:t}}}).collect()}).collect();Prepared{passes}}
+ pub fn validate(&self)->Result<(),String>{if self.layers.len()>256||!(0.0..=1.).contains(&self.shutter)||self.temporal_samples>16{return Err("invalid motion scene limits".into())}let mut ids=std::collections::BTreeSet::new();for l in &self.layers{if l.id.is_empty()||l.id.len()>128||!ids.insert(&l.id)||l.start>=l.end||!l.shape.valid()||!l.paint.valid()||!l.x.valid(-4.,4.)||!l.y.valid(-4.,4.)||!l.width.valid(0.001,8.)||!l.height.valid(0.001,8.)||!l.rotation.valid(-3600.,3600.)||!l.opacity.valid(0.,1.){return Err(format!("invalid motion layer {}",l.id))}}
+  // Jerarquía: referencias existentes, sin auto-padre ni ciclos,
+  // profundidad acotada; repetidores sobre capas existentes.
+  for (hijo,padre) in &self.padres{if !ids.contains(hijo)||!ids.contains(padre)||hijo==padre{return Err(format!("invalid motion parent {hijo}->{padre}"))}let mut vistos=std::collections::BTreeSet::new();let mut actual=hijo.as_str();loop{if !vistos.insert(actual){return Err(format!("motion parent cycle at {actual}"))}if vistos.len()>32{return Err("motion parent depth over 32".into())}match self.padres.get(actual){Some(p)=>actual=p.as_str(),None=>break}}}
+  for (id,r) in &self.repetidores{if !ids.contains(id)||!r.valid(){return Err(format!("invalid motion repeater {id}"))}}
+  Ok(())}
+ /// Transformada mundial de una capa en el instante absoluto `t`
+ /// (centro, tamaño, rotación en grados, opacidad) componiendo la
+ /// cadena de padres. Sin padres = valores locales históricos.
+ fn mundo(&self,l:&Layer,t:f64)->([f32;2],[f32;2],f32,f32){
+  let lt=t-l.start as f64;
+  let (mut center,mut size,mut rot,mut alpha)=([l.x.at(lt),l.y.at(lt)],[l.width.at(lt),l.height.at(lt)],l.rotation.at(lt),l.opacity.at(lt));
+  let mut actual=l.id.as_str();let mut pasos=0;
+  while let Some(padre_id)=self.padres.get(actual){pasos+=1;if pasos>32{break}
+   let Some(p)=self.layers.iter().find(|c|&c.id==padre_id)else{break};
+   let pt=(t-p.start as f64).clamp(0.,(p.end-p.start)as f64);
+   let (pc,ps,pr,pa)=([p.x.at(pt),p.y.at(pt)],[p.width.at(pt),p.height.at(pt)],p.rotation.at(pt),p.opacity.at(pt));
+   // El desplazamiento del hijo vive en el espacio del padre:
+   // escala por su tamaño y rota con él (ancla en su centro).
+   let local=[center[0]*ps[0],center[1]*ps[1]];
+   let (sin,cos)=pr.to_radians().sin_cos();
+   center=[pc[0]+cos*local[0]-sin*local[1],pc[1]+sin*local[0]+cos*local[1]];
+   size=[size[0]*ps[0],size[1]*ps[1]];rot+=pr;alpha*=pa;actual=padre_id.as_str();}
+  (center,size,rot,alpha)}
+ pub fn prepare(&self,frame:u64)->Prepared<'_>{let n=if self.shutter==0.{1}else{self.temporal_samples.max(1)as usize};let passes=(0..n).map(|i|{let t=(frame as f64+((i as f64+0.5)/n as f64-0.5)*self.shutter as f64).max(0.);let mut out=Vec::new();for l in self.layers.iter().filter(|l|t>=l.start as f64&&t<l.end as f64){let lt=t-l.start as f64;let (center,size,rot,alpha)=self.mundo(l,t);
+   // Copia 0 = la capa; el repetidor añade copias transformadas
+   // en su propio espacio (desplazamiento rotado con la capa).
+   let copias=self.repetidores.get(&l.id).map_or(0,|r|r.copias);
+   for copia in 0..=copias{let (mut c,mut sz,mut r_deg,mut a)=(center,size,rot,alpha);
+    if copia>0{let r=&self.repetidores[&l.id];let k=copia as f32;let (sin,cos)=rot.to_radians().sin_cos();let d=[r.dx*k*size[0],r.dy*k*size[1]];c=[center[0]+cos*d[0]-sin*d[1],center[1]+sin*d[0]+cos*d[1]];sz=[size[0]*r.escala.powf(k),size[1]*r.escala.powf(k)];r_deg=rot+r.rotacion*k;a=alpha*r.opacidad.powf(k);}
+    let (sin,cos)=r_deg.to_radians().sin_cos();let extent=match &l.shape{Shape::Line{width}=>[0.5+*width*0.5,*width*0.5],_=>[0.5,0.5]};let extra=match &l.shape{Shape::WindingStroke{width,..}=>width*0.5*(sin.abs()+cos.abs()),_=>0.};let bounds=[cos.abs()*sz[0]*extent[0]+sin.abs()*sz[1]*extent[1]+extra,sin.abs()*sz[0]*extent[0]+cos.abs()*sz[1]*extent[1]+extra];out.push(PreparedLayer{layer:l,sample:Sample{center:c,size:sz,sin,cos,alpha:a,bounds,time:lt}});}}out}).collect();Prepared{passes}}
 }
 impl Prepared<'_> {
  pub fn is_empty(&self)->bool{self.passes.iter().all(Vec::is_empty)}
@@ -289,4 +333,62 @@ mod humo_tests{
   mala.layers[0].paint=Paint::Humo{rgb:[1.,1.,1.],densidad:2.,semilla:1};
   assert!(mala.validate().is_err());
  }
+}
+
+#[cfg(test)]
+mod jerarquia_tests {
+    use super::*;
+    fn capa(id: &str, x: f32, y: f32, w: f32, rot: f32, op: f32) -> Layer {
+        Layer { id: id.into(), start: 0, end: 30, shape: Shape::Ellipse,
+            paint: Paint::Solid { rgb: [1., 0., 0.] }, x: Scalar::Constant(x),
+            y: Scalar::Constant(y), width: Scalar::Constant(w),
+            height: Scalar::Constant(w), rotation: Scalar::Constant(rot),
+            opacity: Scalar::Constant(op), blend: Blend::Normal }
+    }
+    #[test]
+    fn hijo_hereda_padre_y_ciclo_rechaza() {
+        // Padre rotado 90° en (0.2,0) tamaño 0.5: el hijo en (0.4,0)
+        // local cae en (0.2, 0.4*0.5=0.2) mundial, tamaño 0.1*0.5.
+        let mut s = Scene { layers: vec![capa("padre", 0.2, 0., 0.5, 90., 0.5),
+                                         capa("hijo", 0.4, 0., 0.1, 0., 1.)],
+                            ..Default::default() };
+        s.padres.insert("hijo".into(), "padre".into());
+        s.validate().unwrap();
+        let (c, sz, rot, a) = s.mundo(&s.layers[1].clone(), 5.);
+        assert!((c[0] - 0.2).abs() < 1e-6 && (c[1] - 0.2).abs() < 1e-6, "{c:?}");
+        assert!((sz[0] - 0.05).abs() < 1e-6 && (rot - 90.).abs() < 1e-6 && (a - 0.5).abs() < 1e-6);
+        // Píxel real: el centro mundial del hijo pinta rojo atenuado.
+        let p = s.prepare(5);
+        let px = p.pixel(60, 70, 100, 100, [0., 0., 0., 1.]);
+        assert!(px[0] > 0.1, "hijo no pintó en su sitio mundial: {px:?}");
+        // Ciclo y referencia desconocida: rechazo nombrado.
+        s.padres.insert("padre".into(), "hijo".into());
+        assert!(s.validate().unwrap_err().contains("cycle"));
+        s.padres.clear();
+        s.padres.insert("hijo".into(), "fantasma".into());
+        assert!(s.validate().is_err());
+    }
+    #[test]
+    fn repetidor_copias_medidas_y_serde_compatible() {
+        let mut s = Scene { layers: vec![capa("a", -0.3, 0., 0.1, 0., 1.)],
+                            ..Default::default() };
+        s.repetidores.insert("a".into(), Repetidor { copias: 2, dx: 3., dy: 0.,
+            rotacion: 0., escala: 1., opacidad: 0.5 });
+        s.validate().unwrap();
+        let p = s.prepare(5);
+        // Tres copias en x=-0.3, 0.0, 0.3 (dx en unidades de capa).
+        let rojo = |x: usize| p.pixel(x, 50, 100, 100, [0., 0., 0., 1.])[0];
+        assert!(rojo(20) > 0.9 && rojo(50) > 0.4 && rojo(50) < 0.6
+                && rojo(80) > 0.2 && rojo(80) < 0.3, "{} {} {}", rojo(20), rojo(50), rojo(80));
+        assert!(rojo(35) < 0.01, "entre copias no pinta");
+        // Payload histórico sin campos nuevos carga y serializa igual.
+        let viejo: Scene = serde_json::from_str(
+            r#"{"layers":[],"shutter":0.0,"temporal_samples":1}"#).unwrap();
+        assert!(viejo.padres.is_empty() && viejo.repetidores.is_empty());
+        let plano = Scene { layers: vec![capa("a", 0., 0., 0.1, 0., 1.)], ..Default::default() };
+        let json = serde_json::to_string(&plano).unwrap();
+        assert!(!json.contains("padres") && !json.contains("repetidores"), "{json}");
+        let vuelta: Scene = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(vuelta.repetidores["a"].copias, 2);
+    }
 }

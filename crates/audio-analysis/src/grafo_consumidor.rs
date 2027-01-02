@@ -24,8 +24,8 @@
 use crate::cleanup::{Deesser, Dehum};
 use crate::loudness::ChannelLayout;
 use crate::realtime::{
-    AutomationCurve, AutomationPoint, BusGraph, BusGraphBuilder, BusId, CurveShape, GainNode,
-    SendTap,
+    AutomationCurve, AutomationPoint, BusGraph, BusGraphBuilder, BusId, CompressorNode,
+    CurveShape, EqNode, GainNode, GateNode, SendTap,
 };
 use crate::restauracion::RestauracionNode;
 use crate::reverb::{ReverbNode, ReverbParams};
@@ -94,6 +94,11 @@ impl PuntoAutomatizacion {
 
 /// Insert serializable sobre un bus nombrado. Los parámetros de cada
 /// nodo los valida su constructor existente; aquí no se recorta nada.
+/// Banda peaking del insert EQ (Hz, Q, dB).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BandaEq { pub hz: f64, pub q: f64, pub db: f64 }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "tipo", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InsertConfig {
@@ -140,7 +145,38 @@ pub enum InsertConfig {
         bus: String,
         puntos: Vec<PuntoAutomatizacion>,
     },
+    /// EQ paramétrico de bus (1..=8 bandas peaking RBJ).
+    Eq { bus: String, bandas: Vec<BandaEq> },
+    /// Compresor de bus con detector enlazado y rodilla suave.
+    Compresor {
+        bus: String,
+        #[serde(default = "umbral_defecto")] umbral_db: f64,
+        #[serde(default = "ratio_defecto")] ratio: f64,
+        #[serde(default = "rodilla_defecto")] rodilla_db: f64,
+        #[serde(default = "ataque_defecto")] ataque_ms: f64,
+        #[serde(default = "liberacion_defecto")] liberacion_ms: f64,
+        #[serde(default)] makeup_db: f64,
+    },
+    /// Puerta de ruido de bus con histéresis, hold y rango.
+    Puerta {
+        bus: String,
+        #[serde(default = "puerta_umbral_defecto")] umbral_db: f64,
+        #[serde(default = "histeresis_defecto")] histeresis_db: f64,
+        #[serde(default = "ataque_defecto")] ataque_ms: f64,
+        #[serde(default = "hold_defecto")] hold_ms: f64,
+        #[serde(default = "liberacion_defecto")] liberacion_ms: f64,
+        #[serde(default = "rango_defecto")] rango_db: f64,
+    },
 }
+fn umbral_defecto() -> f64 { -18.0 }
+fn ratio_defecto() -> f64 { 3.0 }
+fn rodilla_defecto() -> f64 { 6.0 }
+fn ataque_defecto() -> f64 { 5.0 }
+fn liberacion_defecto() -> f64 { 120.0 }
+fn puerta_umbral_defecto() -> f64 { -45.0 }
+fn histeresis_defecto() -> f64 { 3.0 }
+fn hold_defecto() -> f64 { 50.0 }
+fn rango_defecto() -> f64 { -60.0 }
 fn rt60_defecto() -> f64 {
     1.8
 }
@@ -172,7 +208,10 @@ impl InsertConfig {
             InsertConfig::Restauracion { bus, .. }
             | InsertConfig::Reverb { bus, .. }
             | InsertConfig::TruePeak { bus, .. }
-            | InsertConfig::Ganancia { bus, .. } => bus,
+            | InsertConfig::Ganancia { bus, .. }
+            | InsertConfig::Eq { bus, .. }
+            | InsertConfig::Compresor { bus, .. }
+            | InsertConfig::Puerta { bus, .. } => bus,
         }
     }
     pub fn nombre(&self) -> &'static str {
@@ -181,6 +220,9 @@ impl InsertConfig {
             InsertConfig::Reverb { .. } => "reverb",
             InsertConfig::TruePeak { .. } => "true_peak",
             InsertConfig::Ganancia { .. } => "ganancia",
+            InsertConfig::Eq { .. } => "eq",
+            InsertConfig::Compresor { .. } => "compresor",
+            InsertConfig::Puerta { .. } => "puerta",
         }
     }
 }
@@ -308,6 +350,11 @@ pub struct GrafoConsumidor {
 /// principales bus→máster (post-fader, ganancia 1; el layout debe
 /// coincidir con el máster o se rechaza nombrando: sin downmix
 /// silencioso), sends auxiliares e inserts en orden declarado.
+fn canales_bus(nombre: &str, buses: &[BusDeclarado<'_>], master_layout: ChannelLayout) -> usize {
+    buses.iter().find(|b| b.nombre == nombre)
+        .map_or(master_layout.channels(), |b| b.layout.channels())
+}
+
 pub fn construir(
     sample_rate: u32,
     max_block: usize,
@@ -452,6 +499,19 @@ pub fn construir(
             InsertConfig::Ganancia { puntos, .. } => {
                 Box::new(GainNode::new(PuntoAutomatizacion::curva(puntos)?))
             }
+            InsertConfig::Eq { bandas, .. } => Box::new(EqNode::new(
+                &bandas.iter().map(|b| (b.hz, b.q, b.db)).collect::<Vec<_>>(),
+                canales_bus(insert.bus(), buses, master_layout),
+                sample_rate,
+            )?),
+            InsertConfig::Compresor { umbral_db, ratio, rodilla_db, ataque_ms, liberacion_ms, makeup_db, .. } =>
+                Box::new(CompressorNode::new(*umbral_db, *ratio, *rodilla_db, *ataque_ms,
+                    *liberacion_ms, *makeup_db,
+                    canales_bus(insert.bus(), buses, master_layout), sample_rate)?),
+            InsertConfig::Puerta { umbral_db, histeresis_db, ataque_ms, hold_ms, liberacion_ms, rango_db, .. } =>
+                Box::new(GateNode::new(*umbral_db, *histeresis_db, *ataque_ms, *hold_ms,
+                    *liberacion_ms, *rango_db,
+                    canales_bus(insert.bus(), buses, master_layout), sample_rate)?),
         };
         builder.add_insert(bus, nodo)?;
         aplicados.push(format!("{}@{}", insert.nombre(), insert.bus()));
@@ -586,5 +646,67 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn inserts_eq_compresor_puerta_miden() {
+        // Senoidal estéreo a 1 kHz, amplitud 0.5 (-6 dBFS), 0,5 s.
+        let seno = |hz: f64, amp: f32, n: usize| -> Vec<f32> {
+            (0..n).flat_map(|i| {
+                let v = amp * (2.0 * std::f64::consts::PI * hz * i as f64 / 48_000.0).sin() as f32;
+                [v, v]
+            }).collect()
+        };
+        let rms = |x: &[f32]| (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>()
+            / x.len() as f64).sqrt();
+        let corre = |json: &str, entrada: &[f32]| -> Vec<f32> {
+            let config: GrafoConfig = serde_json::from_str(json).unwrap();
+            let mut g = construir(48_000, 512, &buses(), ChannelLayout::Stereo, 1.0, &config).unwrap();
+            let mut salida = Vec::new();
+            for (bloque, trozo) in entrada.chunks(1024).enumerate() {
+                let frames = trozo.len() / 2;
+                g.grafo.begin_block(frames).unwrap();
+                g.grafo.write_input(g.buses[0], trozo).unwrap();
+                g.grafo.write_input(g.buses[1], &vec![0.0; trozo.len()]).unwrap();
+                g.grafo.process(frames, (bloque * 512) as u64).unwrap();
+                salida.extend_from_slice(g.grafo.output());
+            }
+            salida
+        };
+        let entrada = seno(1000.0, 0.5, 24_000);
+        let base = rms(&entrada[12_000..]);
+        // EQ -12 dB en 1 kHz: la banda cae ~12 dB; a 100 Hz casi no.
+        let eq = corre(r#"{"inserts":[{"tipo":"eq","bus":"dialogue",
+            "bandas":[{"hz":1000.0,"q":1.0,"db":-12.0}]}]}"#, &entrada);
+        let caida = 20.0 * (rms(&eq[12_000..]) / base).log10();
+        assert!((-13.0..=-11.0).contains(&caida), "EQ 1kHz: {caida:.2} dB");
+        let grave = seno(100.0, 0.5, 24_000);
+        let eq_grave = corre(r#"{"inserts":[{"tipo":"eq","bus":"dialogue",
+            "bandas":[{"hz":1000.0,"q":1.0,"db":-12.0}]}]}"#, &grave);
+        let caida_grave = 20.0 * (rms(&eq_grave[12_000..]) / rms(&grave[12_000..])).log10();
+        assert!(caida_grave > -1.0, "EQ fuera de banda: {caida_grave:.2} dB");
+        // Compresor umbral -18, ratio 4: entrada -6 dBFS de pico ->
+        // salida ~ -18 + 12/4 = -15 dBFS de pico (sin makeup).
+        let comp = corre(r#"{"inserts":[{"tipo":"compresor","bus":"dialogue",
+            "umbral_db":-18.0,"ratio":4.0,"rodilla_db":0.0,"ataque_ms":1.0,
+            "liberacion_ms":50.0}]}"#, &entrada);
+        let pico = comp[12_000..].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let pico_db = 20.0 * (pico as f64).log10();
+        assert!((-17.0..=-13.0).contains(&pico_db), "comp pico {pico_db:.2} dBFS");
+        // Puerta umbral -20: señal a -6 pasa; señal a -40 se atenúa
+        // al rango -60 dB.
+        let puerta = r#"{"inserts":[{"tipo":"puerta","bus":"dialogue",
+            "umbral_db":-20.0,"rango_db":-60.0,"ataque_ms":1.0,"hold_ms":10.0,
+            "liberacion_ms":20.0}]}"#;
+        let abierta = corre(puerta, &entrada);
+        assert!(rms(&abierta[12_000..]) > 0.9 * base, "puerta abierta debe pasar");
+        let floja = seno(1000.0, 0.01, 24_000);
+        let cerrada = corre(puerta, &floja);
+        assert!(rms(&cerrada[12_000..]) < 0.01 * rms(&floja[12_000..]),
+            "puerta cerrada debe atenuar al rango");
+        // Parámetros fuera de rango: rechazo nombrado al construir.
+        let mala: GrafoConfig = serde_json::from_str(
+            r#"{"inserts":[{"tipo":"compresor","bus":"dialogue","ratio":99.0}]}"#).unwrap();
+        assert!(construir(48_000, 512, &buses(), ChannelLayout::Stereo, 1.0, &mala).is_err());
     }
 }
