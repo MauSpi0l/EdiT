@@ -10,9 +10,15 @@ impl Plan{
   if !(500..=2000).contains(&speed){return Err(err("Unsupported native playback rate"));}
   let output=clock.boundary(frames)?;
   if output==0||output>30*48000{return Err(err("Native temporal window exceeds 30 seconds"));}
-  let num=u128::from(frames)*48000*u128::from(clock.rate.den)*u128::from(speed);
-  let den=u128::from(clock.rate.num)*1000;
-  let consumed=u64::try_from(num.div_ceil(den))?;
+  // Constant-rate τ(t) in frame coordinates, converted to 48 kHz source
+  // samples with a single ceiling: ceil(τ(frames) * 48000 * den / num).
+  let tau=douno_core::tau::Tau::from_permille(douno_core::tau::TauUnit::Frames,
+      &[(0,speed as i32),(frames,speed as i32)])?;
+  let (whole,rem,den)=tau.phase_at(frames)?;
+  let phase_num=i128::from(whole)*i128::from(den)+i128::from(rem);
+  let num=phase_num*48000*i128::from(clock.rate.den);
+  let den=i128::from(den)*i128::from(clock.rate.num);
+  let consumed=u64::try_from((num+den-1)/den)?; // num,den > 0; i128::div_ceil unstable en 1.95
   if origin.checked_add(consumed).is_none_or(|n|n>source_end){return Err(err("Source coverage insufficient"));}
   Ok(Self{clock,frames,origin,speed,output,consumed})
  }

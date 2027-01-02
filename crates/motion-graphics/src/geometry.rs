@@ -27,6 +27,44 @@ pub fn segment(p:[f32;2], a:[f32;2], b:[f32;2]) -> f32 {
 }
 /// Premultiplied linear RGBA source-over.
 pub fn over(src:[f32;4], dst:[f32;4])->[f32;4] { std::array::from_fn(|i|src[i]+dst[i]*(1.-src[3])) }
+// Tono/saturación/color/luminosidad: misma matemática que el blend
+// del plano (linear-render layer_fx::blend, W3C HSL con lum
+// 0.3/0.59/0.11 y recorte de ClipColor vía set_lum). Copiada exacta
+// porque motion-graphics no puede depender de linear-render (la
+// dependencia va al revés); la paridad se mide en linear-render
+// contra Pixel::over.
+fn lum(c:[f32;3])->f32{0.3*c[0]+0.59*c[1]+0.11*c[2]}
+fn span(c:[f32;3])->(f32,f32){(c[0].min(c[1]).min(c[2]),c[0].max(c[1]).max(c[2]))}
+fn sat(c:[f32;3],s:[f32;3])->[f32;3]{let(a,b)=span(c);let(x,y)=span(s);if a==b{[0.;3]}else{c.map(|v|(v-a)*(y-x)/(b-a))}}
+fn set_lum(c:[f32;3],l:f32)->[f32;3]{let delta=l-lum(c);let c=c.map(|v|v+delta);let(a,b)=span(c);let mut scale=1f32;if a<0.&&a<l{scale=scale.min(l/(l-a))}if b>1.&&b>l{scale=scale.min((1.-l)/(b-l))}c.map(|v|l+(v-l)*scale)}
+/// W3C blend of premultiplied src over dst; Normal is exactly `over`.
+/// Same algebra as the clip compositor (linear-render Pixel::over).
+pub fn blend_over(mode:crate::Blend,src:[f32;4],dst:[f32;4])->[f32;4]{
+ if src[3]<=0.{return dst}
+ if mode==crate::Blend::Normal{return over(src,dst)}
+ let s:[f32;3]=std::array::from_fn(|i|src[i]/src[3]);
+ let d=if dst[3]>0.{std::array::from_fn(|i|dst[i]/dst[3])}else{[0.;3]};
+ let b:[f32;3]=match mode{
+  crate::Blend::Hue=>set_lum(sat(s,d),lum(d)),
+  crate::Blend::Saturation=>set_lum(sat(d,s),lum(d)),
+  crate::Blend::Color=>set_lum(s,lum(d)),
+  crate::Blend::Luminosity=>set_lum(d,lum(s)),
+  _=>std::array::from_fn(|i|{let(a,c)=(s[i],d[i]);match mode{
+   crate::Blend::Multiply=>a*c,
+   crate::Blend::Screen=>1.-(1.-a)*(1.-c),
+   crate::Blend::Overlay=>if c<=0.5{2.*a*c}else{1.-2.*(1.-a)*(1.-c)},
+   crate::Blend::Add=>(a+c).min(1.),
+   crate::Blend::Difference=>(a-c).abs(),
+   crate::Blend::Darken=>a.min(c),
+   crate::Blend::Lighten=>a.max(c),
+   _=>a,
+  }}),
+ };
+ let mut out=[0.;4];
+ for i in 0..3{out[i]=(1.-dst[3])*src[i]+(1.-src[3])*dst[i]+src[3]*dst[3]*b[i];}
+ out[3]=src[3]+dst[3]*(1.-src[3]);
+ out
+}
 #[cfg(test)] mod tests {
     use super::*;
     #[test] fn timing() { assert_eq!(ease(0.,[0.42,0.,0.58,1.]),0.);assert_eq!(ease(1.,[0.42,0.,0.58,1.]),1.);for i in 0..101 {let t=i as f32/100.;assert!((ease(t,[0.,0.,1.,1.])-t).abs()<1e-6);}}

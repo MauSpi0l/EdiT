@@ -1,0 +1,38 @@
+# Puente Rust local de la shell HTML de EdiT.
+# Crate propio, dentro del repo: depende por path de los
+# crates del motor del mismo árbol.
+
+[package]
+name = "edit-puente-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Puente HTTP local (solo std) entre la shell HTML de EdiT y douno-session/douno-core"
+
+[[bin]]
+name = "edit-puente"
+path = "src/main.rs"
+
+[dependencies]
+douno-core = { path = "../../crates/core" }
+douno-session = { path = "../../crates/session" }
+# Ya transitivo vía douno-session; directo solo para simular planes IA
+# en seco con las reglas exactas del motor (apply_batch sobre clon).
+douno-timeline = { path = "../../crates/timeline" }
+# Registro de medios reales (probe+hash) y frames del visor (Preview+PNG
+# propios): mismo motor que el escritorio, sin duplicar decodificadores.
+douno-media-io = { path = "../../crates/media-io" }
+# Consumidor real de params + entrega ex.out con recibo/QC.
+douno-export = { path = "../../crates/export" }
+# Loudness BS.1770 + analisis de ritmo para percepcion medida de WAV reales.
+douno-audio-analysis = { path = "../../crates/audio-analysis" }
+# Backend Kokoro abierto de au.voice/edit_voice (fallback formantes declarado sin modelo).
+douno-gen-audio = { path = "../../crates/gen-audio" }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.145"
+# sha256 de la media embebida en el manifiesto de percepcion.
+sha2 = "=0.10.9"
+
+# Workspace propio vacío: este crate no pertenece a ningún workspace padre.
+[workspace]

@@ -6,6 +6,10 @@ use douno_linear_render::dissolve::{Kind, Spec};
 use serde::Serialize;
 
 const MAX_HITS: usize = 4096;
+/// Review window budget: ten minutes of verified 48 kHz mix. Analysis
+/// itself is O(hits) with capped events/cuts; the bound that matters is
+/// the PCM buffer the caller declares (600 s stereo f32 = 230 MiB).
+pub const MAX_REVIEW_SECONDS: u64 = 600;
 const MAX_CUTS: usize = 64;
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
 pub struct Pulse {
@@ -200,7 +204,7 @@ pub fn analyze(hits:&[(u64,f64)], rate:Rational, start:u64, end:u64,
 }
 
 /// Existing verified 48 kHz mix, E31 FFT detector, revision checks and cache.
-/// Analysis is limited to the existing 30-second review window.
+/// Analysis window is budgeted at ten minutes (MAX_REVIEW_SECONDS).
 pub fn review(j:&std::path::Path, cache:&std::path::Path, start:u64,end:u64,
               mix:&crate::sequence_audio::Mix, protected:&[[u64;2]],options:Options,
               r:&Runner) -> Result<BoundProposal> {
@@ -214,18 +218,18 @@ pub(super) fn review_with_pcm(j:&std::path::Path, cache:&std::path::Path, start:
     let v=crate::commands::view(j)?;
     let rate=v.document.sequence.profile.fps;
     let (first,count)=crate::editorial::audio_range(&v.document,start,end)?;
-    if !(2048..=30*48000).contains(&count) {
-        return Err(err("Select 0.05 to 30 seconds"));
+    if !(2048..=MAX_REVIEW_SECONDS*48000).contains(&count) {
+        return Err(err("Select 0.05 to 600 seconds"));
     }
     let temp=crate::Temp::new(&std::env::temp_dir())?;
     let raw=temp.0.join("rhythm.raw");
     let report=crate::sequence_audio::render_cached(j,&raw,cache,first,count,mix,r,2048,
         &cache.with_extension("mix-blocks"),256)?;
     let digest=crate::hash(&raw)?;
-    if report["mix"]["output_sha256"].as_str()!=Some(digest.as_str()) {
+    if crate::sequence_audio::output_sha256(&report)!=Some(digest.as_str()) {
         return Err(err("Rhythm mix changed"));
     }
-    let pcm=crate::audio_intelligence::load_pcm(&raw,r)?;
+    let pcm=crate::audio_intelligence::load_pcm_budgeted(&raw,r,MAX_REVIEW_SECONDS*48000)?;
     if pcm.len() as u64 != count {return Err(err("Incomplete rhythm mix"));}
     let hits=super::hits(&pcm,rate,start,end,r)?;
     let mut guards=protected.to_vec();
@@ -343,5 +347,29 @@ mod tests {
         assert!(analyze(&[(10,1.),(10,2.)],rate(),0,20,&[],Options::default(),&r).is_err());
         r.cancel.store(true,std::sync::atomic::Ordering::Relaxed);
         assert!(analyze(&regular(),rate(),0,310,&[],Options::default(),&r).is_err());
+    }
+
+    #[test] fn ten_minute_analysis_invariants(){
+        // 10 minutes at 30 fps, one hit every half second (120 BPM).
+        let hits:Vec<_>=(1..1200).map(|i|(i*15,5.)).collect();
+        let a=analyze(&hits,rate(),0,18000,&[[9000,9300]],Options::default(),&Runner::default()).unwrap();
+        assert_eq!(a.events.len(),1199);
+        assert!(a.events.iter().all(|e|e.sample==e.frame*1600));
+        assert!(a.events.windows(2).all(|w|w[0].frame<w[1].frame&&w[0].sample<w[1].sample));
+        assert!(a.events.iter().filter_map(|e|e.pulse).all(|p|(p.bpm-120.).abs()<1e-6));
+        assert!(a.cuts.len()<=64);
+        assert!(a.cuts.windows(2).all(|w|w[0].frame<w[1].frame));
+        // Protected minute-five interval holds no cut or bridge footprint.
+        for c in &a.cuts{
+            assert!(c.frame<9000||c.frame>=9300);
+            if let Some(s)=c.transition{let(tail,head)=s.handles();
+                assert!(!overlaps(c.frame-head,c.frame+tail,&[[9000,9300]]));}
+        }
+        // Same hits truncated to the old 30 s window agree on the prefix:
+        // lifting the window does not rewrite earlier proposals.
+        let short:Vec<_>=hits.iter().copied().filter(|h|h.0<900).collect();
+        let b=analyze(&short,rate(),0,900,&[],Options::default(),&Runner::default()).unwrap();
+        assert_eq!(b.events.len(),59);
+        assert!(b.cuts.iter().all(|c|c.frame<900));
     }
 }

@@ -13,16 +13,22 @@ fn mark(ui:&mut egui::Ui,name:&str,m:&mut Option<i64>,default:i64){
  ui.horizontal(|ui|{let mut on=m.is_some();if ui.checkbox(&mut on,name).changed(){*m=on.then_some(default);}if let Some(n)=m{ui.add(egui::DragValue::new(n).range(0..=i64::MAX));}});
 }
 impl Tools {
- pub(super) fn cut_targets(&mut self,ui:&mut egui::Ui,v:&View)->Option<&BTreeSet<String>>{
+ /// Pistas objetivo del corte, sin pintar: la barra decide dónde
+ /// va el menú y el corte lee el estado en su grupo.
+ pub(super) fn cut_targets(&mut self)->Option<&BTreeSet<String>>{
   self.target_all=self.targets.is_none();
-  ui.menu_button("Pistas",|ui|{
+  self.targets.as_ref()
+ }
+ pub(super) fn cut_targets_menu(&mut self,ui:&mut egui::Ui,v:&View){
+  self.target_all=self.targets.is_none();
+  components::menu_texto(ui,"Pistas",28.,|ui|{
    if ui.checkbox(&mut self.target_all,"Todas las pistas de video").changed(){self.targets=if self.target_all{None}else{Some(v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video).map(|t|t.id.clone()).collect())};}
    if let Some(set)=&mut self.targets{
     set.retain(|id|v.document.sequence.tracks.iter().any(|t|t.role==Role::Video&&t.id==*id));
     for t in v.document.sequence.tracks.iter().filter(|t|t.role==Role::Video){let mut on=set.contains(&t.id);if ui.checkbox(&mut on,&t.id).changed(){if on{set.insert(t.id.clone());}else{set.remove(&t.id);}}}
    }
    ui.small("Corte conserva el enlace A/V. No omite grupos bloqueados.");
-  });self.targets.as_ref()
+  });
  }
  pub(super) fn place(&mut self,ui:&mut egui::Ui,v:&View,source:&str,offset:i64,length:i64,target:&str,at:i64,selected:Option<&str>)->Option<Action>{
   let mut result=None;
@@ -44,7 +50,7 @@ impl Tools {
    ui.horizontal_wrapped(|ui|{for(p,n)in [(Policy::Insert,"Insert"),(Policy::Overwrite,"Overwrite"),(Policy::Reject,"Sin colisión")]{ui.selectable_value(&mut self.policy,p,n);}});
    if self.policy==Policy::Insert{ui.small("Sync lock · pistas de video y diálogo adicionales");for t in seq.tracks.iter().filter(|t|matches!(t.role,Role::Video|Role::Dialogue)&&t.id!=target){let mut on=self.sync.contains(&t.id);if ui.checkbox(&mut on,&t.id).changed(){if on{self.sync.insert(t.id.clone());}else{self.sync.remove(&t.id);}}}ui.small("Los grupos A/V permanecen unidos; el audio independiente posterior se desplaza. Se bloquea si un audio independiente cruza el corte o si su compañero de video queda fuera del sync lock.");}
    if seq.assets.get(source).is_some_and(|a|a.audio){
-    egui::ComboBox::from_id_salt("place-dialogue").selected_text(self.with_dialogue.as_deref().unwrap_or("Solo imagen")).show_ui(ui,|ui|{ui.selectable_value(&mut self.with_dialogue,None,"Solo imagen");for t in seq.tracks.iter().filter(|t|t.role==Role::Dialogue){ui.selectable_value(&mut self.with_dialogue,Some(t.id.clone()),&t.id);}});
+    egui::ComboBox::from_id_salt("place-dialogue").selected_text(self.with_dialogue.as_deref().unwrap_or("Solo imagen")).show_ui(ui,|ui| components::menu_acotado(ui, |ui| {ui.selectable_value(&mut self.with_dialogue,None,"Solo imagen");for t in seq.tracks.iter().filter(|t|t.role==Role::Dialogue){ui.selectable_value(&mut self.with_dialogue,Some(t.id.clone()),&t.id);}}));
    }else{self.with_dialogue=None;}
    let resolved=engine::resolve(clock,available,at,marks);
    match &resolved{Ok(x)=>{ui.small(format!("Plan: origen {}–{} muestras → destino {}–{} cuadros",x.source_in,x.source_out,x.timeline_in,x.timeline_out));},Err(e)=>{ui.label(e.to_string());if let (Some(a),Some(b),Some(c),Some(d))=(marks.source_in,marks.source_out,marks.timeline_in,marks.timeline_out){if let Some(n)=b.checked_sub(a){if let Ok((p,q))=engine::fit_ratio(clock,n,c,d){ui.small(format!("Fit to Fill · {p}/{q}×"));}}}}}
@@ -113,7 +119,7 @@ impl Tools{
   let mut result=None;
   ui.collapsing("Herramientas de montaje avanzado",|ui|{
    let at=*frame as i64;
-   egui::ComboBox::from_id_salt("editorial-target").selected_text(&a.track).show_ui(ui,|ui|{for t in seq.tracks.iter().filter(|t|matches!(t.role,Role::Video|Role::Dialogue)){ui.selectable_value(&mut a.track,t.id.clone(),&t.id);}});
+   egui::ComboBox::from_id_salt("editorial-target").selected_text(&a.track).show_ui(ui,|ui| components::menu_acotado(ui, |ui| {for t in seq.tracks.iter().filter(|t|matches!(t.role,Role::Video|Role::Dialogue)){ui.selectable_value(&mut a.track,t.id.clone(),&t.id);}}));
    let locked=engine::track_locked(doc,&a.track);
    if ui.button(if locked{"Desbloquear pista"}else{"Bloquear pista"}).clicked(){result=Some(Action::Edit{ops:vec![Edit::SetTrackLocked{track:a.track.clone(),locked:!locked}]});}
    ui.small("Lock protege los cambios; sync lock controla el alcance del desplazamiento.");
@@ -127,7 +133,7 @@ impl Tools{
     if ui.button("Soltar borde").clicked(){a.edge=None;}
    });
    if let Some(e)=&a.edge{ui.small(format!("Borde seleccionado: {} · {} · {:?}",e.track,e.frame,e.kind));}
-   egui::ComboBox::from_id_salt("editorial-trim").selected_text(format!("{:?}",a.trim)).show_ui(ui,|ui|{for (kind,name) in [(TrimKind::In,"Trim In"),(TrimKind::Out,"Trim Out"),(TrimKind::RippleIn,"Ripple In"),(TrimKind::RippleOut,"Ripple Out"),(TrimKind::Roll,"Roll"),(TrimKind::Slip,"Slip"),(TrimKind::Slide,"Slide")]{ui.selectable_value(&mut a.trim,kind,name);}});
+   egui::ComboBox::from_id_salt("editorial-trim").selected_text(format!("{:?}",a.trim)).show_ui(ui,|ui| components::menu_acotado(ui, |ui| {for (kind,name) in [(TrimKind::In,"Trim In"),(TrimKind::Out,"Trim Out"),(TrimKind::RippleIn,"Ripple In"),(TrimKind::RippleOut,"Ripple Out"),(TrimKind::Roll,"Roll"),(TrimKind::Slip,"Slip"),(TrimKind::Slide,"Slide")]{ui.selectable_value(&mut a.trim,kind,name);}}));
    let item=if let Some(e)=&a.edge{seq.tracks.iter().find(|t|t.id==e.track&&t.role==Role::Video).and_then(|t|t.items.iter().find(|i|match a.trim{TrimKind::In|TrimKind::RippleIn=>i.timeline.start.ticks==e.frame,TrimKind::Out|TrimKind::RippleOut|TrimKind::Roll=>i.timeline.end_exclusive.ticks==e.frame,_=>i.timeline.start.ticks<=e.frame&&e.frame<i.timeline.end_exclusive.ticks}))}else{selected.and_then(|id|seq.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|i|i.id==id)).or_else(||engine::clip_at(doc,&a.track,*frame as i64))};
    if let Some(i)=item{ui.small(format!("Clip: {}",i.id));match engine::delta_limits(doc,&i.id,a.trim){Ok(l)=>{ui.small(format!("Δ geométrico {} a {} cuadros",l.min,l.max));},Err(e)=>{ui.small(e.to_string());}}}
    if a.numeric.is_empty(){a.numeric="+1".into();}
@@ -174,7 +180,7 @@ impl Tools{
    if let Some(id)=selected{
     ui.separator();ui.label("Mover clip seleccionado a pista");
     if !seq.tracks.iter().any(|t|t.role==Role::Video&&t.id==a.move_track){a.move_track=seq.tracks.iter().find(|t|t.role==Role::Video).map(|t|t.id.clone()).unwrap_or_default();}
-    egui::ComboBox::from_id_salt("move-track").selected_text(&a.move_track).show_ui(ui,|ui|{for t in seq.tracks.iter().filter(|t|t.role==Role::Video){ui.selectable_value(&mut a.move_track,t.id.clone(),&t.id);}});
+    egui::ComboBox::from_id_salt("move-track").selected_text(&a.move_track).show_ui(ui,|ui| components::menu_acotado(ui, |ui| {for t in seq.tracks.iter().filter(|t|t.role==Role::Video){ui.selectable_value(&mut a.move_track,t.id.clone(),&t.id);}}));
     if ui.button("Destino = cursor").clicked(){a.move_at=*frame as i64;}
     ui.add(egui::DragValue::new(&mut a.move_at).range(0..=seq.frames).prefix("Cuadro "));
     ui.horizontal_wrapped(|ui|{for(p,n)in [(Policy::Reject,"Reject"),(Policy::Overwrite,"Overwrite"),(Policy::Insert,"Insert")]{ui.selectable_value(&mut a.move_policy,p,n);}});

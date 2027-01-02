@@ -20,7 +20,36 @@ Example client configuration (adapt executable and journal paths; client-specifi
 6. The in-process FIFO memoization is capped at 128 entries and 1 MiB of serialized keys/results; this is not a process RSS limit. Cache is discarded when the server exits. It does not cache journal state, failures or mutations.
 
 ## Project control
-project_status exposes a compact timeline and revision; project_preview accepts the native commands::Request contract and runs the existing journal validation. In write mode only, project_commit consumes the last preview_token for the exact previewed request. The native journal handles revision, linked items, locks, immutable event receipts and atomic publication. Lock/unlock, undo and redo are intentionally excluded from MCP v1; the operator can perform them locally. No arbitrary paths are accepted in RPC calls. A preview token proves request identity, not human approval. Journal binding assumes trusted local filesystem access.
+project_status exposes a compact timeline and revision, item rows with
+source_sha256, lock state and undo/redo depths; project_preview accepts
+the native commands::Request contract (1-64 typed edit ops across
+editing/color/audio/motion/VFX/3D/subtitles, or undo/redo alone) and
+runs the existing journal validation. Lock/unlock is its own
+transaction; locked items reject mutations. In write mode only,
+project_commit consumes the last preview_token for the exact previewed
+request. The native journal handles revision, linked items, locks,
+immutable event receipts and atomic publication. Media registration
+and derivative replacement stay local-operator actions, never RPC. No
+arbitrary paths are accepted in RPC calls. A preview token proves
+request identity, not human approval. Journal binding assumes trusted
+local filesystem access.
+
+## Unified contract with the ECAP bridge
+project_catalog serves the single shared contract
+(douno_core::mcp_contract): the same operation catalog by department,
+permissions, parameter ranges, color programs (sdr|hdr|hdr_advanced),
+lock/undo/redo rules and digest that the HTML-shell ECAP bridge serves
+in GET /api/ai/catalog (contrato block). Each operation declares where
+it truly executes (bridge params vs native typed Edit) or abstains by
+name; the two MCP surfaces no longer declare divergent catalogs.
+
+project_perception {lv:0..6,tgt?,at?} is selective measured
+perception over the bound journal: structure/cuts, loudness (BS.1770)
+and beats measured from a rendered audio excerpt (max 30 s),
+representative frames with real pixels/scopes from the composed proof,
+entities only from real titles/effects, transcription only from
+existing document cues (Whisper/panel). Missing input is a named
+abstention in abs[], never invented data.
 
 ## Scope
 Executable pure operations: byte SHA-256, QT score, interpolation, visual comparison, editorial proposals, premultiplied source-over, CFR30 sample conversion, inverse geometry and segment distance. The descriptive mathematical registry includes additional operations not exposed to MCP. Rhythm analysis runs locally in Studio; no large audio payload over MCP. Proposals are not automatically translated into all project edits or effects. No physical GPU, third-party client, full MCP specification, real token reduction, VFR transport or cross-process cache certification is claimed. Byte metrics are not model tokens.

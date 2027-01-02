@@ -1,5 +1,7 @@
-//! E10. Seek directly in managed stereo PCM24 WAV at 48 kHz.
-//! Conversion uses exact signed integer scaling; no resampling or channel mixing.
+//! E10 + C4. Seek directly in managed PCM24 WAV at 48 kHz,
+//! 1-16 channels (multichannel preserved interleaved; the stereo
+//! downmix for the mix lives declared in `native::downmix_estereo`).
+//! Conversion uses exact signed integer scaling; no resampling.
 use douno_core::Result;
 use std::{
     fs::File,
@@ -12,14 +14,14 @@ fn u32le(b: &[u8]) -> u32 {
 fn u16le(b: &[u8]) -> u16 {
     u16::from_le_bytes([b[0], b[1]])
 }
-fn layout(f: &mut File) -> Result<(u64, u64)> {
+fn layout(f: &mut File) -> Result<(u64, u64, u16, u32)> {
     let mut h = [0; 12];
     f.read_exact(&mut h)?;
     let end = 8 + u64::from(u32le(&h[4..]));
     if &h[..4] != b"RIFF" || &h[8..] != b"WAVE" || end != f.metadata()?.len() {
         return Err("RIFF truncado o no compatible".into());
     }
-    let mut fmt = false;
+    let mut fmt: Option<(u16, u32)> = None;
     let mut data = None;
     let mut chunks = 0;
     while f.stream_position()? < end {
@@ -37,43 +39,50 @@ fn layout(f: &mut File) -> Result<(u64, u64)> {
         }
         match &hdr[..4] {
             b"fmt " => {
-                if fmt || n < 16 {
+                if fmt.is_some() || n < 16 {
                     return Err("Formato WAV inválido".into());
                 }
                 let mut b = [0; 40];
                 f.read_exact(&mut b[..n.min(40) as usize])?;
+                let canales = u16le(&b[2..]);
                 let extended = u16le(&b) == 65534
                     && n >= 40
                     && u16le(&b[16..]) == 22
                     && u16le(&b[18..]) == 24
-                    && matches!(u32le(&b[20..]), 0 | 3)
                     && b[24..] == [1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
                 if !(u16le(&b) == 1 || extended)
-                    || u16le(&b[2..]) != 2
+                    || !(1..=16).contains(&canales)
                     || u32le(&b[4..]) != 48000
-                    || u32le(&b[8..]) != 288000
-                    || u16le(&b[12..]) != 6
+                    || u32le(&b[8..]) != 48000 * u32::from(canales) * 3
+                    || u16le(&b[12..]) != canales * 3
                     || u16le(&b[14..]) != 24
                 {
-                    return Err("Se requiere PCM24 estéreo a 48 kHz".into());
+                    return Err("Se requiere PCM24 1-16 canales a 48 kHz".into());
                 }
-                fmt = true;
+                fmt = Some((canales, if extended { u32le(&b[20..]) } else { 0 }));
             }
             b"data" => {
-                if data.is_some() || n == 0 || n % 6 != 0 {
+                if data.is_some() || n == 0 {
                     return Err("Datos PCM desalineados".into());
                 }
-                data = Some((offset, n / 6));
+                data = Some((offset, n));
             }
             _ => {}
         }
         f.seek(SeekFrom::Start(next))?;
     }
-    if !fmt {
-        return Err("Falta formato WAV".into());
+    let (canales, mascara) = fmt.ok_or("Falta formato WAV")?;
+    let (base, bytes) = data.ok_or("Faltan muestras")?;
+    let stride = u64::from(canales) * 3;
+    if bytes % stride != 0 {
+        return Err("Datos PCM desalineados".into());
     }
-    data.ok_or_else(|| "Faltan muestras".into())
+    Ok((base, bytes / stride, canales, mascara))
 }
+/// Probe PCM24 sin decodificar: muestras por canal.
+pub fn info(path:&Path)->Result<u64>{let mut f=File::open(path)?;Ok(layout(&mut f)?.1)}
+/// Probe PCM24 completo: (muestras por canal, canales, máscara).
+pub fn info_canales(path:&Path)->Result<(u64,u16,u32)>{let mut f=File::open(path)?;let(_,frames,canales,mascara)=layout(&mut f)?;Ok((frames,canales,mascara))}
 pub fn decode(
     path: &Path,
     first: u64,
@@ -82,28 +91,29 @@ pub fn decode(
     cancel: impl Fn() -> bool,
 ) -> Result<()> {
     let mut f = File::open(path)?;
-    let (base, total) = layout(&mut f)?;
+    let (base, total, canales, _) = layout(&mut f)?;
     if count == 0 || first.checked_add(count).is_none_or(|end| end > total) {
         return Err("Intervalo PCM fuera de rango".into());
     }
-    f.seek(SeekFrom::Start(base + first * 6))?;
-    let mut input = [0u8; 4096 * 6];
-    let mut output = [0u8; 4096 * 8];
+    let stride = u64::from(canales) * 3;
+    f.seek(SeekFrom::Start(base + first * stride))?;
+    let mut input = vec![0u8; 4096 * stride as usize];
+    let mut output = vec![0u8; 4096 * usize::from(canales) * 4];
     let mut left = count;
     while left > 0 {
         if cancel() {
             return Err("Cancelado".into());
         }
         let n = left.min(4096) as usize;
-        f.read_exact(&mut input[..6 * n])?;
-        for (v, dst) in input[..6 * n]
+        f.read_exact(&mut input[..stride as usize * n])?;
+        for (v, dst) in input[..stride as usize * n]
             .chunks_exact(3)
             .zip(output.chunks_exact_mut(4))
         {
             let signed = i32::from_le_bytes([0, v[0], v[1], v[2]]) >> 8;
             dst.copy_from_slice(&(signed as f32 / 8388608.).to_le_bytes());
         }
-        out.write_all(&output[..8 * n])?;
+        out.write_all(&output[..usize::from(canales) * 4 * n])?;
         left -= n as u64;
     }
     Ok(())
@@ -117,7 +127,7 @@ impl PcmFormat{fn width(self)->usize{match self{Self::I16Le|Self::I16Be=>2,Self:
 /// Channel order and sample rate are unchanged. Float PCM is not silently clipped.
 pub fn unpack_interleaved(src:&[u8],dst:&mut[f32],channels:usize,format:PcmFormat)->Result<usize>{
  let w=format.width();
- if !(1..=32).contains(&channels)||src.len()%(w*channels)!=0||dst.len()!=src.len()/w{return Err("Invalid PCM layout".into());}
+ if !(1..=32).contains(&channels)||!src.len().is_multiple_of(w * channels)||dst.len()!=src.len()/w{return Err("Invalid PCM layout".into());}
  for (x,y) in src.chunks_exact(w).zip(dst.iter_mut()){
   use PcmFormat::*;
   *y=match format{
@@ -145,20 +155,50 @@ pub fn unpack_interleaved(src:&[u8],dst:&mut[f32],channels:usize,format:PcmForma
 /// Native managed PCM24 stereo loop, in absolute 48k sample coordinates.
 /// Reuses one file and bounded buffers across wrap points. No provider calls.
 pub fn decode_loop(path:&Path,first:u64,count:u64,out:&mut impl Write,cancel:impl Fn()->bool)->Result<()>{
- let mut f=File::open(path)?;let(base,total)=layout(&mut f)?;
+ let mut f=File::open(path)?;let(base,total,canales,_)=layout(&mut f)?;
  if count==0||count>7200*48000{return Err("Invalid PCM loop range".into());}
+ let stride=u64::from(canales)*3;
  let mut position=first%total;let mut remaining=count;
- let mut input=[0u8;4096*6];let mut output=[0u8;4096*8];
+ let mut input=vec![0u8;4096*stride as usize];let mut output=vec![0u8;4096*usize::from(canales)*4];
  while remaining>0{
   if cancel(){return Err("Cancelled".into());}
   let n=remaining.min(total-position).min(4096)as usize;
-  f.seek(SeekFrom::Start(base+position*6))?;
-  f.read_exact(&mut input[..6*n])?;
-  for (v,dst) in input[..6*n].chunks_exact(3).zip(output.chunks_exact_mut(4)){
+  f.seek(SeekFrom::Start(base+position*stride))?;
+  f.read_exact(&mut input[..stride as usize*n])?;
+  for (v,dst) in input[..stride as usize*n].chunks_exact(3).zip(output.chunks_exact_mut(4)){
    let signed=i32::from_le_bytes([0,v[0],v[1],v[2]])>>8;
    dst.copy_from_slice(&(signed as f32/8388608.).to_le_bytes());
   }
-  out.write_all(&output[..8*n])?;remaining-=n as u64;position=(position+n as u64)%total;
+  out.write_all(&output[..usize::from(canales)*4*n])?;remaining-=n as u64;position=(position+n as u64)%total;
+ }Ok(())
+}
+/// Escritor PCM24 multicanal exacto (C4): máscara WAVE declarada
+/// en fmt extensible si canales>2; sin saturación silenciosa.
+pub fn write_multicanal(w:&mut impl Write,samples:&[f32],canales:u16,mascara:u32)->Result<()>{
+ if !(1..=16).contains(&canales)||samples.is_empty()||!samples.len().is_multiple_of(usize::from(canales))||samples.iter().any(|&v|!v.is_finite()||!(-1.0..=1.0).contains(&v)){return Err("Invalid PCM24 output".into());}
+ let size=u32::try_from(samples.len().checked_mul(3).ok_or("PCM24 size overflow")?)?;
+ let extensible=canales>2;
+ let fmt_size=if extensible{40}else{16};
+ let riff=size.checked_add(20+fmt_size).ok_or("RIFF overflow")?;
+ w.write_all(b"RIFF")?;w.write_all(&riff.to_le_bytes())?;w.write_all(b"WAVEfmt ")?;
+ w.write_all(&fmt_size.to_le_bytes())?;
+ w.write_all(&(if extensible{65534u16}else{1}).to_le_bytes())?;
+ w.write_all(&canales.to_le_bytes())?;
+ w.write_all(&48000u32.to_le_bytes())?;
+ w.write_all(&(48000*u32::from(canales)*3).to_le_bytes())?;
+ w.write_all(&(canales*3).to_le_bytes())?;w.write_all(&24u16.to_le_bytes())?;
+ if extensible{
+  w.write_all(&22u16.to_le_bytes())?;w.write_all(&24u16.to_le_bytes())?;
+  w.write_all(&mascara.to_le_bytes())?;
+  w.write_all(&[1,0,0,0,0,0,16,0,128,0,0,170,0,56,155,113])?;
+ }
+ w.write_all(b"data")?;w.write_all(&size.to_le_bytes())?;
+ let mut buf=[0u8;4096*3];
+ for block in samples.chunks(4096){
+  for (&v,dst) in block.iter().zip(buf.chunks_exact_mut(3)){
+   let n=(f64::from(v)*8388608.).round().clamp(-8388608.,8388607.) as i32;
+   dst.copy_from_slice(&n.to_le_bytes()[..3]);
+  }w.write_all(&buf[..block.len()*3])?;
  }Ok(())
 }
 /// Admission check for the exact managed format. No decoding or provider call.
@@ -167,7 +207,7 @@ pub fn supports_loop(path:&Path)->bool{
 }
 /// Exact packed 24-bit stereo WAVE writer. No silent saturation or padding.
 pub fn write_stereo(w:&mut impl Write,samples:&[f32])->Result<()>{
- if samples.is_empty()||samples.len()%2!=0||samples.iter().any(|&v|!v.is_finite()||!(-1.0..=1.0).contains(&v)){return Err("Invalid PCM24 output".into());}
+ if samples.is_empty()||!samples.len().is_multiple_of(2)||samples.iter().any(|&v|!v.is_finite()||!(-1.0..=1.0).contains(&v)){return Err("Invalid PCM24 output".into());}
  let size=u32::try_from(samples.len().checked_mul(3).ok_or("PCM24 size overflow")?)?;
  let riff=size.checked_add(36).ok_or("RIFF overflow")?;
  w.write_all(b"RIFF")?;w.write_all(&riff.to_le_bytes())?;w.write_all(b"WAVEfmt ")?;

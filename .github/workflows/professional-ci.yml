@@ -10,7 +10,7 @@ on:
     branches: ['main','integration/**','development/**','feature/**','release/**']
     paths: ['.github/workflows/professional-ci.yml','docs/SPATIAL-R11.md','crates/**','Cargo.toml','Cargo.lock','demo/**','examples/**']
   pull_request:
-    branches: ['main','integration/**']
+    branches: ['main','integration/**','experimental/progressive-timing']
 permissions:
   contents: read
 concurrency:
@@ -23,7 +23,7 @@ jobs:
   domain:
     name: Locked domain / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -34,8 +34,8 @@ jobs:
           ref: ${{ inputs.source_ref || github.sha }}
       - name: Install verified toolchain
         run: |
-          rustup toolchain install 1.85.0 --profile minimal
-          rustup override set 1.85.0
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup override set 1.95.0
           rustc -Vv
           cargo -V
       - name: Prepare media tools (Linux)
@@ -58,7 +58,30 @@ jobs:
           ffprobe -version
           if ($LASTEXITCODE -ne 0) { throw 'FFprobe unavailable' }
       - name: Test all crates with existing lock
-        run: cargo test --workspace --locked
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked 2>&1 | tee test-domain.log
+      - name: Name the failing tests in the public annotation
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "### Failing tests (${{ matrix.os }})"
+            grep -E '^test .* \.\.\. FAILED$|^thread .* panicked at' test-domain.log | head -20 || true
+            grep -A 30 '^failures:$' test-domain.log | head -40 || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^test .* \.\.\. FAILED$' test-domain.log | head -20 | while IFS= read -r line; do
+            echo "::error title=Failing test (${{ matrix.os }})::$line"
+          done
+      - name: Upload domain test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-domain-${{ matrix.os }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: test-domain.log
   production-windows:
     name: Windows x64 production + native desktop
     runs-on: windows-latest
@@ -80,8 +103,8 @@ jobs:
           }
       - name: Toolchain and lock
         run: |
-          rustup toolchain install 1.85.0 --profile minimal
-          rustup override set 1.85.0
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup override set 1.95.0
           rustc -Vv
           cargo -V
       - name: Install media provider and resolve direct executable
@@ -188,6 +211,7 @@ jobs:
             LICENSE-MIT
             LICENSE-APACHE
             THIRD_PARTY.md
+            third_party/**
             docs/INSTALL-WINDOWS.md
             scripts/Install-Studio.ps1
             scripts/Launch-Studio.ps1
@@ -200,13 +224,13 @@ jobs:
         with:
           ref: ${{ inputs.source_ref || github.sha }}
       - run: |
-          rustup toolchain install 1.85.0 --profile minimal
-          rustup override set 1.85.0
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup override set 1.95.0
       - run: cargo check --locked -p douno -p douno-studio --features douno/gpu,douno/native-audio,douno-studio/gpu,douno-studio/native-audio,douno-studio/desktop
 
   color-studio-exact:
     name: Color Studio exact / ${{ matrix.os }}
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/integration/unified-certification-gate' || (github.event_name == 'pull_request' && (github.head_ref == 'integration/unified-certification-gate' || github.head_ref == 'feature/color-studio-c1' || github.head_ref == 'feature/color-studio-c4' || github.head_ref == 'feature/color-studio-c5' || github.head_ref == 'feature/color-studio-c6'))
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/integration/unified-certification-gate' || (github.event_name == 'pull_request' && (github.head_ref == 'integration/unified-certification-gate' || github.head_ref == 'feature/color-studio-c1' || github.head_ref == 'feature/color-studio-c4' || github.head_ref == 'feature/color-studio-c5' || github.head_ref == 'feature/color-studio-c6' || github.base_ref == 'experimental/progressive-timing'))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:
@@ -230,17 +254,17 @@ jobs:
         with:
           node-version: 22
       - run: node scripts/test-color-studio-c1.mjs
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib color_intelligence::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib color_calibration::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib spatial_color::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib creative_color::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib auto_color::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib pro_color::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib color_program::'
-      - run: 'cargo +1.85.0 test --locked -p douno-linear-render --lib filmcraft_scopes::'
-      - run: 'cargo +1.85.0 test --locked -p douno-studio --lib timeline_scopes::'
-      - run: 'cargo +1.85.0 test --locked -p douno-studio --lib timeline_color::'
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib color_intelligence::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib color_calibration::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib spatial_color::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib creative_color::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib auto_color::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib pro_color::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib color_program::'
+      - run: 'cargo +1.95.0 test --locked -p douno-linear-render --lib filmcraft_scopes::'
+      - run: 'cargo +1.95.0 test --locked -p douno-studio --lib timeline_scopes::'
+      - run: 'cargo +1.95.0 test --locked -p douno-studio --lib timeline_color::'
       - if: runner.os == 'Linux'
         run: bash scripts/prepare-ubuntu-media.sh
       - if: runner.os == 'Windows'
@@ -253,4 +277,4 @@ jobs:
           "DOUNO_FFMPEG=$($bin.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "DOUNO_FFPROBE=$(Join-Path $bin.DirectoryName 'ffprobe.exe')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Real color workflow through journal and export
-        run: cargo +1.85.0 test --locked -p douno-studio --test production color_studio_visual_roundtrip -- --ignored --nocapture
+        run: cargo +1.95.0 test --locked -p douno-studio --test production color_studio_visual_roundtrip -- --ignored --nocapture

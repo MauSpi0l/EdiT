@@ -74,7 +74,36 @@ fn sdr_choice(v:&Value,allow:bool)->Result<bool>{
  if missing&&!allow{return Err(err(format!("{COLOR_CHOICE}. Confirma Rec.709 solo si conoces el origen SDR.")))}
  Ok(missing)
 }
+
+/// Registro de vídeo con el motor propio, sin ffprobe/ffmpeg:
+/// material de cámara en la tabla medida (HEVC/H.264/ProRes…)
+/// inspeccionado y con muestra decodificada propia. `None` = fuera
+/// de ese perfil: manda la excepción declarada ffprobe de siempre.
+/// Los cuadros son los de la línea de tiempo a 30 fps sobre la
+/// duración presentada, la misma cuenta que la ruta ffprobe
+/// (span PTS × 30), para que un journal importado por una ruta
+/// verifique por la otra.
+fn video_record_nativo(path:&Path,allow:bool)->Option<Result<(u64,bool,bool)>>{
+ let info=douno_media_io::camara::inspeccionar(path).ok()?;
+ if info.codec_video.is_none()||info.hdr.is_some()||info.color_autoridad.matriz==9{return None}
+ let (w,h)=(info.ancho?,info.alto?);
+ if !(2..=7680).contains(&w)||!(2..=4320).contains(&h){return None}
+ let lector=douno_media_io::camara::LectorCamara::abrir(path).ok()?;
+ let presentada=lector.duracion_muestras.saturating_sub(lector.inicio_muestras);
+ let frames=presentada*30/48_000;
+ if !(1..=MAX_FRAMES).contains(&frames)||lector.cuadros==0{return None}
+ let assumed=info.color_autoridad.fuente.starts_with("inferido")||info.color_autoridad.primarias.is_none()||info.color_autoridad.transferencia.is_none();
+ if assumed&&!allow{return Some(Err(err(format!("{COLOR_CHOICE}. Confirma Rec.709 solo si conoces el origen SDR."))))}
+ if douno_media_io::camara::probar_muestra(path).is_err(){return None}
+ Some(Ok((frames,info.tiene_audio,assumed)))
+}
+/// ¿Este vídeo se importa entero con el motor propio? Lo usa la
+/// superficie para no exigir FFmpeg cuando no hace falta.
+pub fn importable_nativo(path:&Path)->bool{
+ douno_media_io::camara::inspeccionar(path).is_ok_and(|i|i.codec_video.is_some()&&i.hdr.is_none()&&i.color_autoridad.matriz!=9)
+}
 fn video_record(path:&Path,sha:&str,r:&Runner,allow:bool)->Result<(u64,bool,bool)>{
+ if let Some(nativo)=video_record_nativo(path,allow){return nativo}
  let info=r.probe(path,false)?;let streams=info["streams"].as_array().ok_or("Missing streams")?;
  let video=streams.iter().filter(|s|s["codec_type"]=="video").collect::<Vec<_>>();let audio=streams.iter().filter(|s|s["codec_type"]=="audio").collect::<Vec<_>>();
  if video.len()!=1||audio.len()>1||video[0]["disposition"]["attached_pic"]==1{return Err(err("Selecciona una sola pista de video y como máximo una de audio."))}
@@ -95,7 +124,7 @@ fn audio_record(path:&Path,r:&Runner)->Result<u64>{
 }
 fn verify_record(m:&Record,r:&Runner)->Result<()>{
  structural(m)?;if hash(Path::new(&m.source_path))?!=m.source_sha256{return Err(err("Original import provenance changed"))}let p=Path::new(&m.media_path);if fs::canonicalize(p)?!=p||!p.is_file()||hash(p)?!=m.media_sha256{return Err(err("Imported media identity changed"))}
- let proof=douno_media_io::format_router::inspect(p,&||r.check().is_err())?;if proof.source_sha256!=m.media_sha256||!proof.streams.iter().filter(|s|matches!(s.kind.as_str(),"video"|"audio")).all(|s|s.status=="decoded_sample"){return Err(err("Imported media sample failed"))}
+ if !(m.kind==Kind::Video&&importable_nativo(p)){let proof=douno_media_io::format_router::inspect(p,&||r.check().is_err())?;if proof.source_sha256!=m.media_sha256||!proof.streams.iter().filter(|s|matches!(s.kind.as_str(),"video"|"audio")).all(|s|s.status=="decoded_sample"){return Err(err("Imported media sample failed"))}}
  let (n,a,assumed)=match m.kind{Kind::Audio=>(audio_record(p,r)?,true,false),_=>video_record(p,&m.media_sha256,r,m.assumed_709)?};
  if n!=m.frames||a!=m.has_audio||assumed!=m.assumed_709{return Err(err("Imported media metadata mismatch"))}Ok(())
 }
@@ -136,8 +165,10 @@ pub(crate) fn prepare(j:&Path,input:&Path,kind:Kind,image_frames:u64,exact_sampl
 }
 pub(crate) fn prepare_with_color(j:&Path,input:&Path,kind:Kind,image_frames:u64,exact_samples:Option<u64>,r:&Runner,assume:bool)->Result<Record>{
  let input=fs::canonicalize(input)?;
- let proof=douno_media_io::format_router::inspect(&input,&||r.check().is_err())?;
- let sha=proof.source_sha256;let mut media=Record{assumed_709:false,kind:kind.clone(),source_path:strpath(&input)?,source_sha256:sha.clone(),media_path:strpath(&input)?,media_sha256:sha.clone(),frames:0,has_audio:false};
+ // Vídeo en la tabla medida propia: identidad por hash y muestra
+ // decodificada propia, sin preflight FFmpeg. El resto, la
+ // excepción declarada de siempre.
+ let sha=if kind==Kind::Video&&importable_nativo(&input){hash(&input)?}else{let proof=douno_media_io::format_router::inspect(&input,&||r.check().is_err())?;proof.source_sha256};let mut media=Record{assumed_709:false,kind:kind.clone(),source_path:strpath(&input)?,source_sha256:sha.clone(),media_path:strpath(&input)?,media_sha256:sha.clone(),frames:0,has_audio:false};
  if kind==Kind::Video{let(n,a,used)=video_record(&input,&sha,r,assume)?;media.assumed_709=used;media.frames=n;media.has_audio=a;}
  else{
   let info=r.probe(&input,false)?;let ss=info["streams"].as_array().ok_or("Missing streams")?;

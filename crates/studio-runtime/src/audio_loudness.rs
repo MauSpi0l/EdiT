@@ -1,6 +1,7 @@
 //! Stereo 48 kHz excerpt loudness, based on ITU-R BS.1770-5 Annex 1.
 //! Coefficients are published mathematical constants, not upstream code.
-//! Zero initial filter state at excerpt boundary. No true peak or compliance claim.
+//! Zero initial filter state at excerpt boundary. True peak uses the Annex 2
+//! four-phase interpolator; loudness range follows EBU Tech 3342. No compliance claim.
 #![forbid(unsafe_code)]
 use super::*;
 const HOP:usize=4800;const MAX:usize=30*48000;
@@ -16,26 +17,264 @@ fn gate(blocks:&[f64])->(Option<f64>,usize,usize,Option<f64>){
  let relative=lu(avg)-10.;let selected:Vec<_>=abs.iter().copied().filter(|v|lu(*v)>relative).collect();
  (mean(&selected).map(lu),abs.len(),selected.len(),Some(relative))
 }
-#[derive(Clone,Debug,Serialize)]
-pub struct Meter{pub integrated_lufs:Option<f64>,pub momentary_max_lufs:Option<f64>,pub short_term_max_lufs:Option<f64>,pub absolute_gate_blocks:usize,pub relative_gate_blocks:usize,pub complete_blocks:usize,pub relative_gate_lufs:Option<f64>,pub stereo_correlation:Option<f64>,pub mono_fold_loss_db:Option<f64>,pub left_dc:f64,pub right_dc:f64,pub left_rms_dbfs:Option<f64>,pub right_rms_dbfs:Option<f64>}
+/// EBU Tech 3342 loudness range from 100 ms hop energies: 3 s short-term
+/// loudness, absolute gate at -70 LUFS, relative gate 20 LU below the
+/// absolute-gated mean, then the 95th minus 10th percentile (linear
+/// interpolation between closest ranks).
+fn loudness_range(hops:&[f64])->Option<f64>{
+ let mut values:Vec<f64>=hops.windows(30).map(|w|w.iter().sum::<f64>()/30.).filter(|e|lu(*e)>-70.).collect();
+ if values.len()<2{return None}
+ let threshold=lu(mean(&values)?)-20.;
+ values.retain(|e|lu(*e)>threshold);
+ if values.len()<2{return None}
+ let mut loud:Vec<f64>=values.iter().map(|e|lu(*e)).collect();
+ loud.sort_by(f64::total_cmp);
+ let percentile=|q:f64|{let k=q*(loud.len()-1)as f64;let i=k.floor()as usize;let j=k.ceil()as usize;loud[i]+(loud[j]-loud[i])*(k-i as f64)};
+ Some(percentile(0.95)-percentile(0.10))
+}
+/// Deterministic linear normalization plan: the single rule lives in
+/// `douno_core::normalization` so delivery presets apply exactly the same
+/// gain decision as this meter. Kept under the historical name here.
+pub type Normalization = douno_core::normalization::NormalizationPlan;
+pub fn normalization_gain(integrated_lufs:f64,true_peak_dbtp:f64,target_lufs:f64,ceiling_dbtp:f64)->Option<Normalization>{
+ douno_core::normalization::normalization_gain(integrated_lufs,true_peak_dbtp,target_lufs,ceiling_dbtp)
+}
+#[derive(Clone,Debug,PartialEq,Serialize)]
+pub struct Meter{pub integrated_lufs:Option<f64>,pub momentary_max_lufs:Option<f64>,pub short_term_max_lufs:Option<f64>,pub absolute_gate_blocks:usize,pub relative_gate_blocks:usize,pub complete_blocks:usize,pub relative_gate_lufs:Option<f64>,pub stereo_correlation:Option<f64>,pub mono_fold_loss_db:Option<f64>,pub left_dc:f64,pub right_dc:f64,pub left_rms_dbfs:Option<f64>,pub right_rms_dbfs:Option<f64>,pub sample_peak_dbfs:Option<f64>,pub true_peak_dbtp:Option<f64>,pub loudness_range_lu:Option<f64>}
 fn power_db(e:f64)->Option<f64>{(e>1e-20).then(||10.*e.log10())}
 pub fn measure(x:&[[f32;2]],r:&Runner)->Result<Meter>{measure_scaled(x,1.,r)}
 pub(crate) fn measure_scaled(x:&[[f32;2]],gain:f64,r:&Runner)->Result<Meter>{
  if x.is_empty()||x.len()>MAX||!gain.is_finite()||!(0.0..=1.).contains(&gain){return Err(err("Invalid excerpt meter range/gain"))}
- let mut filters=[[Filter::default();2];2];let mut hops=Vec::with_capacity(x.len()/HOP);let mut segment=0.;let(mut l,mut rr,mut cross,mut dc_l,mut dc_r)=(0.,0.,0.,0.,0.);
+ let mut filters=[[Filter::default();2];2];let mut hops=Vec::with_capacity(x.len()/HOP);let mut segment=0.;let mut peak=InterPeak::new();let mut sample_peak=0f64;let(mut l,mut rr,mut cross,mut dc_l,mut dc_r)=(0.,0.,0.,0.,0.);
  for (i,p) in x.iter().enumerate(){
   if i%HOP==0{r.check()?}
   let a=p[0]as f64*gain;let b=p[1]as f64*gain;
   if p.iter().any(|v|!v.is_finite()||v.abs()>16.){return Err(err("Invalid meter sample"))}
-  l+=a*a;rr+=b*b;cross+=a*b;dc_l+=a;dc_r+=b;
+  l+=a*a;rr+=b*b;cross+=a*b;dc_l+=a;dc_r+=b;peak.step([a,b]);sample_peak=sample_peak.max(a.abs()).max(b.abs());
   for (ch,v) in [a,b].into_iter().enumerate(){let y=filters[ch][0].step(v,SHELF);let y=filters[ch][1].step(y,RLB);segment+=y*y;}
   if (i+1)%HOP==0{hops.push(segment/HOP as f64);segment=0.;}
  }
+ for _ in 0..12{peak.step([0.;2]);}
  let blocks:Vec<_>=hops.windows(4).map(|w|w.iter().sum::<f64>()/4.).collect();
  let short=hops.windows(30).map(|w|w.iter().sum::<f64>()/30.).max_by(f64::total_cmp).filter(|e|*e>1e-20).map(lu);
  let (integrated,abs,rel,threshold)=gate(&blocks);
  let n=x.len()as f64;
- Ok(Meter{integrated_lufs:integrated,momentary_max_lufs:blocks.iter().copied().max_by(f64::total_cmp).filter(|e|*e>1e-20).map(lu),short_term_max_lufs:short,absolute_gate_blocks:abs,relative_gate_blocks:rel,complete_blocks:blocks.len(),relative_gate_lufs:threshold,stereo_correlation:if l*rr>1e-20{Some((cross/(l*rr).sqrt()).clamp(-1.,1.))}else{None},mono_fold_loss_db:if l+rr>1e-20{Some(10.*((l+rr+2.*cross)/(2.*(l+rr))).clamp(1e-15,1.).log10())}else{None},left_dc:dc_l/n,right_dc:dc_r/n,left_rms_dbfs:power_db(l/n),right_rms_dbfs:power_db(rr/n)})
+ Ok(Meter{integrated_lufs:integrated,momentary_max_lufs:blocks.iter().copied().max_by(f64::total_cmp).filter(|e|*e>1e-20).map(lu),short_term_max_lufs:short,absolute_gate_blocks:abs,relative_gate_blocks:rel,complete_blocks:blocks.len(),relative_gate_lufs:threshold,stereo_correlation:if l*rr>1e-20{Some((cross/(l*rr).sqrt()).clamp(-1.,1.))}else{None},mono_fold_loss_db:if l+rr>1e-20{Some(10.*((l+rr+2.*cross)/(2.*(l+rr))).clamp(1e-15,1.).log10())}else{None},left_dc:dc_l/n,right_dc:dc_r/n,left_rms_dbfs:power_db(l/n),right_rms_dbfs:power_db(rr/n),sample_peak_dbfs:(sample_peak>0.).then(||20.*sample_peak.log10()),true_peak_dbtp:(peak.peak>0.).then(||20.*peak.peak.log10()),loudness_range_lu:loudness_range(&hops)})
+}
+/// Streaming BS.1770 meter for material beyond the 30 s excerpt bound.
+/// State is O(1) in duration: K-weighting filters, a 30-hop ring, the
+/// true-peak interpolator, running sums, and two fixed loudness
+/// histograms (0.01 LU bins from -70 to +30 LUFS) that stand in for the
+/// block list the excerpt meter keeps. Every field is bit-identical to
+/// `measure` for the same frames except the two-stage relative gate and
+/// loudness range, which read the histograms: the bin straddling the
+/// gate threshold contributes proportionally, bounding integrated
+/// loudness error below 0.02 LU and LRA error below 0.05 LU (both
+/// asserted against `measure` in tests). `relative_gate_blocks` is the
+/// rounded histogram estimate; all other counts are exact.
+pub struct StreamingMeter {
+    filters: [[Filter; 2]; 2],
+    segment: f64,
+    frames: u64,
+    hops: std::collections::VecDeque<f64>,
+    peak: InterPeak,
+    sample_peak: f64,
+    l: f64,
+    rr: f64,
+    cross: f64,
+    dc_l: f64,
+    dc_r: f64,
+    block_hist: Vec<(u64, f64)>,
+    short_hist: Vec<(u64, f64)>,
+    complete_blocks: usize,
+    momentary_max: f64,
+    short_max: f64,
+}
+const HIST_BINS: usize = 10000; // -70..+30 LUFS in 0.01 LU bins
+fn hist_add(hist: &mut [(u64, f64)], energy: f64) {
+    let loudness = lu(energy);
+    if loudness > -70. {
+        let at = (((loudness + 70.) * 100.).floor() as usize).min(HIST_BINS - 1);
+        hist[at].0 += 1;
+        hist[at].1 += energy;
+    }
+}
+impl Default for StreamingMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl StreamingMeter {
+    pub fn new() -> Self {
+        Self {
+            filters: [[Filter::default(); 2]; 2],
+            segment: 0.,
+            frames: 0,
+            hops: std::collections::VecDeque::with_capacity(30),
+            peak: InterPeak::new(),
+            sample_peak: 0.,
+            l: 0.,
+            rr: 0.,
+            cross: 0.,
+            dc_l: 0.,
+            dc_r: 0.,
+            block_hist: vec![(0, 0.); HIST_BINS],
+            short_hist: vec![(0, 0.); HIST_BINS],
+            complete_blocks: 0,
+            momentary_max: 0.,
+            short_max: 0.,
+        }
+    }
+    pub fn feed(&mut self, x: &[[f32; 2]]) -> Result<()> {
+        if x.iter().flatten().any(|v| !v.is_finite() || v.abs() > 16.) {
+            return Err(err("Invalid meter sample"));
+        }
+        for p in x {
+            let a = p[0] as f64;
+            let b = p[1] as f64;
+            self.l += a * a;
+            self.rr += b * b;
+            self.cross += a * b;
+            self.dc_l += a;
+            self.dc_r += b;
+            self.peak.step([a, b]);
+            self.sample_peak = self.sample_peak.max(a.abs()).max(b.abs());
+            for (ch, v) in [a, b].into_iter().enumerate() {
+                let y = self.filters[ch][0].step(v, SHELF);
+                let y = self.filters[ch][1].step(y, RLB);
+                self.segment += y * y;
+            }
+            self.frames += 1;
+            if self.frames % HOP as u64 == 0 {
+                if self.hops.len() == 30 {
+                    self.hops.pop_front();
+                }
+                self.hops.push_back(self.segment / HOP as f64);
+                self.segment = 0.;
+                let n = self.hops.len();
+                if n >= 4 {
+                    let block = self.hops.iter().skip(n - 4).sum::<f64>() / 4.;
+                    self.complete_blocks += 1;
+                    self.momentary_max = self.momentary_max.max(block);
+                    hist_add(&mut self.block_hist, block);
+                }
+                if n == 30 {
+                    let short = self.hops.iter().sum::<f64>() / 30.;
+                    self.short_max = self.short_max.max(short);
+                    hist_add(&mut self.short_hist, short);
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+    pub fn state_bytes(&self) -> usize {
+        (self.block_hist.capacity() + self.short_hist.capacity()) * 16
+            + self.hops.capacity() * 8
+            + std::mem::size_of::<Self>()
+    }
+    pub fn finish(mut self) -> Meter {
+        for _ in 0..12 {
+            self.peak.step([0.; 2]);
+        }
+        let gated = |hist: &[(u64, f64)], threshold: f64| {
+            let (mut count, mut energy) = (0f64, 0f64);
+            for (k, (c, e)) in hist.iter().enumerate() {
+                if *c == 0 {
+                    continue;
+                }
+                let hi = -70. + 0.01 * (k + 1) as f64;
+                let fraction = ((hi - threshold) / 0.01).clamp(0., 1.);
+                count += *c as f64 * fraction;
+                energy += e * fraction;
+            }
+            (count, energy)
+        };
+        let abs_blocks: u64 = self.block_hist.iter().map(|(c, _)| *c).sum();
+        let abs_energy: f64 = self.block_hist.iter().map(|(_, e)| *e).sum();
+        let (integrated, relative_blocks, relative_gate) = if abs_blocks == 0 {
+            (None, 0, None)
+        } else {
+            let relative = lu(abs_energy / abs_blocks as f64) - 10.;
+            let (count, energy) = gated(&self.block_hist, relative);
+            (
+                (count > 0.).then(|| lu(energy / count)),
+                count.round() as usize,
+                Some(relative),
+            )
+        };
+        let loudness_range = {
+            let count: u64 = self.short_hist.iter().map(|(c, _)| *c).sum();
+            let energy: f64 = self.short_hist.iter().map(|(_, e)| *e).sum();
+            if count < 2 {
+                None
+            } else {
+                let threshold = lu(energy / count as f64) - 20.;
+                let retained: Vec<(f64, f64)> = self
+                    .short_hist
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (c, _))| *c > 0)
+                    .map(|(k, (c, _))| {
+                        let lo = -70. + 0.01 * k as f64;
+                        let fraction = ((lo + 0.01 - threshold) / 0.01).clamp(0., 1.);
+                        (lo, *c as f64 * fraction)
+                    })
+                    .filter(|(_, c)| *c > 0.)
+                    .collect();
+                let total: f64 = retained.iter().map(|(_, c)| *c).sum();
+                if total < 2. {
+                    None
+                } else {
+                    let percentile = |q: f64| {
+                        let rank = q * (total - 1.);
+                        let mut acc = 0f64;
+                        for (lo, c) in &retained {
+                            if rank < acc + c {
+                                return lo + 0.01 * ((rank - acc) / c).clamp(0., 1.);
+                            }
+                            acc += c;
+                        }
+                        retained.last().map_or(0., |(lo, _)| lo + 0.01)
+                    };
+                    Some(percentile(0.95) - percentile(0.10))
+                }
+            }
+        };
+        let n = self.frames.max(1) as f64;
+        Meter {
+            integrated_lufs: integrated,
+            momentary_max_lufs: (self.momentary_max > 1e-20).then(|| lu(self.momentary_max)),
+            short_term_max_lufs: (self.short_max > 1e-20).then(|| lu(self.short_max)),
+            absolute_gate_blocks: abs_blocks as usize,
+            relative_gate_blocks: relative_blocks,
+            complete_blocks: self.complete_blocks,
+            relative_gate_lufs: relative_gate,
+            stereo_correlation: if self.l * self.rr > 1e-20 {
+                Some((self.cross / (self.l * self.rr).sqrt()).clamp(-1., 1.))
+            } else {
+                None
+            },
+            mono_fold_loss_db: if self.l + self.rr > 1e-20 {
+                Some(
+                    10. * ((self.l + self.rr + 2. * self.cross) / (2. * (self.l + self.rr)))
+                        .clamp(1e-15, 1.)
+                        .log10(),
+                )
+            } else {
+                None
+            },
+            left_dc: self.dc_l / n,
+            right_dc: self.dc_r / n,
+            left_rms_dbfs: power_db(self.l / n),
+            right_rms_dbfs: power_db(self.rr / n),
+            sample_peak_dbfs: (self.sample_peak > 0.).then(|| 20. * self.sample_peak.log10()),
+            true_peak_dbtp: (self.peak.peak > 0.).then(|| 20. * self.peak.peak.log10()),
+            loudness_range_lu: loudness_range,
+        }
+    }
 }
 #[cfg(test)]mod tests{
  use super::*;
@@ -50,7 +289,7 @@ pub(crate) fn measure_scaled(x:&[[f32;2]],gain:f64,r:&Runner)->Result<Meter>{
 #[derive(Clone,Debug)]
 pub struct ExcerptSummary{
  pub integrated_lufs:Option<f64>,pub momentary_max_lufs:Option<f64>,
- pub short_term_max_lufs:Option<f64>,pub estimated_true_peak_db:Option<f64>
+ pub short_term_max_lufs:Option<f64>,pub estimated_true_peak_db:Option<f64>,pub loudness_range_lu:Option<f64>
 }
 // ITU-R BS.1770-5 (11/2023), Annex 2, pp.18–19: published numerical
 // 48 coefficient, four-phase interpolator. Float64 needs no integer headroom shift.
@@ -89,7 +328,7 @@ pub(crate) fn measure_raw_stream(f:&mut impl Read,count:u64,r:&Runner)->Result<E
  for _ in 0..12{peak.step([0.;2]);}
  let blocks:Vec<_>=hops.windows(4).map(|w|w.iter().sum::<f64>()/4.).collect();
  let max_lu=|x:Option<f64>|x.filter(|e|*e>1e-20).map(lu);
- Ok(ExcerptSummary{integrated_lufs:gate(&blocks).0,momentary_max_lufs:max_lu(blocks.iter().copied().max_by(f64::total_cmp)),short_term_max_lufs:max_lu(hops.windows(30).map(|w|w.iter().sum::<f64>()/30.).max_by(f64::total_cmp)),estimated_true_peak_db:(peak.peak>0.).then(||20.*peak.peak.log10())})
+ Ok(ExcerptSummary{integrated_lufs:gate(&blocks).0,momentary_max_lufs:max_lu(blocks.iter().copied().max_by(f64::total_cmp)),short_term_max_lufs:max_lu(hops.windows(30).map(|w|w.iter().sum::<f64>()/30.).max_by(f64::total_cmp)),estimated_true_peak_db:(peak.peak>0.).then(||20.*peak.peak.log10()),loudness_range_lu:loudness_range(&hops)})
 }
 #[test]fn audio_meter_interpolated_peak_detects_intersample(){
  let mut p=InterPeak::new();for n in 0..2048{let x=0.9*(std::f64::consts::FRAC_PI_2*n as f64+std::f64::consts::FRAC_PI_4).sin();p.step([x,x]);}
@@ -216,3 +455,231 @@ impl LiveAnalyzer{
 
 #[test]fn audio_meter_live_loudness_tree_matches_reference(){let mut t=None;let mut values=vec![];for i in 0..72000{let e=10f64.powf(-6.+((i*7919)%72000)as f64/12000.);if lu(e)>-70.{values.push(e);t=Some(EnergyNode::insert(t,e));}if [100,1000,10000,71999].contains(&i){let a=EnergyNode::integrated(&t).unwrap();let b=gate(&values).0.unwrap();assert!((a-b).abs()<1e-9);assert!(EnergyNode::height(&t)<40);}}}
 #[test]fn audio_meter_live_loudness_packed_chunks(){let pcm=[0.1f32.to_le_bytes(),(-0.1f32).to_le_bytes()].concat().repeat(19200);let mut a=LiveAnalyzer::default();let rows=a.feed_bytes(0,&pcm).unwrap();assert_eq!(rows.len(),4);assert_eq!(rows[3].end_frame,19200);assert!(rows[3].momentary.is_some());assert!(a.feed_bytes(0,&pcm).is_err());}
+
+#[cfg(test)]
+mod known_value_tests {
+    use super::*;
+    fn tone(hz: f64, amp: f64, seconds: usize) -> Vec<[f32; 2]> {
+        (0..seconds * 48000)
+            .map(|i| {
+                let v = (amp * (2. * std::f64::consts::PI * hz * i as f64 / 48000.).sin()) as f32;
+                [v, v]
+            })
+            .collect()
+    }
+    // Independent expectations: K-weighting magnitude from the published
+    // BS.1770 coefficients evaluated in the frequency domain. A stereo sine
+    // of amplitude A reads -0.691 + 20*log10(A*|H(f)|) LUFS, and |H| is
+    // +0.691 dB at 997 Hz by construction of the -0.691 offset.
+    #[test]
+    fn loudness_known_frequency_response_and_channels() {
+        let r = Runner::default();
+        for (hz, expected) in [(50., -24.63), (100., -21.82), (997., -20.0), (10000., -16.65)] {
+            let m = measure(&tone(hz, 0.1, 3), &r).unwrap();
+            let got = m.integrated_lufs.unwrap();
+            assert!((got - expected).abs() < 0.12, "{hz} Hz: {got} vs {expected}");
+        }
+        // Steady tone: momentary and short-term maxima equal integrated.
+        let m = measure(&tone(997., 0.1, 5), &r).unwrap();
+        assert!((m.momentary_max_lufs.unwrap() - m.integrated_lufs.unwrap()).abs() < 0.1);
+        assert!((m.short_term_max_lufs.unwrap() - m.integrated_lufs.unwrap()).abs() < 0.1);
+        assert!(m.loudness_range_lu.unwrap() < 0.2, "steady tone LRA {:?}", m.loudness_range_lu);
+        // One silent channel costs exactly 10*log10(2) LU.
+        let left: Vec<[f32; 2]> = tone(997., 0.1, 3).into_iter().map(|p| [p[0], 0.]).collect();
+        let m = measure(&left, &r).unwrap();
+        assert!((m.integrated_lufs.unwrap() + 23.01).abs() < 0.12, "{:?}", m.integrated_lufs);
+        // -23 LUFS reference level (EBU R128 programme target).
+        let m = measure(&tone(997., 10f64.powf(-23. / 20.), 3), &r).unwrap();
+        assert!((m.integrated_lufs.unwrap() + 23.).abs() < 0.1);
+    }
+    #[test]
+    fn loudness_absolute_gate_dc_and_silence() {
+        let r = Runner::default();
+        // -80 LUFS is below the -70 LUFS absolute gate: no integrated value,
+        // but the peaks are still reported at their known level.
+        let m = measure(&tone(997., 1e-4, 2), &r).unwrap();
+        assert!(m.integrated_lufs.is_none());
+        assert!((m.true_peak_dbtp.unwrap() + 80.).abs() < 0.15);
+        assert!((m.sample_peak_dbfs.unwrap() + 80.).abs() < 0.15);
+        // Just above the gate it measures at its known level.
+        let m = measure(&tone(997., 10f64.powf(-69. / 20.), 2), &r).unwrap();
+        assert!((m.integrated_lufs.unwrap() + 69.).abs() < 0.2);
+        // DC is rejected by the RLB high-pass; DC offsets are reported raw.
+        // (A hard DC step is a genuine transient and does measure; ramp in.)
+        let dc: Vec<[f32; 2]> = (0..96000)
+            .map(|i| {
+                let g = (i as f64 / 24000.).min(1.) as f32;
+                [0.5 * g, -0.25 * g]
+            })
+            .collect();
+        let m = measure(&dc, &r).unwrap();
+        assert!(m.integrated_lufs.is_none_or(|v| v < -50.), "{:?}", m.integrated_lufs);
+        assert!((m.left_dc - 0.4375).abs() < 0.001 && (m.right_dc + 0.21875).abs() < 0.001);
+        let m = measure(&vec![[0.; 2]; 96000], &r).unwrap();
+        assert!(m.integrated_lufs.is_none() && m.true_peak_dbtp.is_none());
+        assert!(m.sample_peak_dbfs.is_none() && m.loudness_range_lu.is_none());
+    }
+    #[test]
+    fn loudness_relative_gate_and_range_known_values() {
+        let r = Runner::default();
+        // 3 s at -20 LUFS + 3 s at -50 LUFS: the -10 LU relative gate drops
+        // the quiet half, so integrated stays at the loud level instead of
+        // the ungated mean near -23 LUFS.
+        let mut x = tone(997., 0.1, 3);
+        x.extend(tone(997., 10f64.powf(-50. / 20.), 3));
+        let m = measure(&x, &r).unwrap();
+        assert!((m.integrated_lufs.unwrap() + 20.).abs() < 0.5, "{:?}", m.integrated_lufs);
+        assert!(m.relative_gate_blocks < m.absolute_gate_blocks);
+        // Two sustained levels 20 LU apart give LRA near 20 LU (EBU 3342
+        // 10th/95th percentiles of gated short-term loudness).
+        let mut x = tone(997., 0.1, 15);
+        x.extend(tone(997., 0.01, 15));
+        let m = measure(&x, &r).unwrap();
+        let lra = m.loudness_range_lu.unwrap();
+        assert!((lra - 20.).abs() < 1.5, "LRA {lra}");
+    }
+    #[test]
+    fn true_peak_intersample_sinc_impulse() {
+        let r = Runner::default();
+        // Band-limited impulse centred half a sample off-grid: true peak is
+        // exactly 1.0 (0 dBTP) while the largest sample is sinc(0.5)=0.6366
+        // (-3.92 dBFS). A sample-peak meter misses 3.92 dB here.
+        let mut x = vec![[0f32; 2]; 48000];
+        for n in -512i64..512 {
+            let t = n as f64 - 0.5;
+            let v = ((std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t)) as f32;
+            x[(24000 + n) as usize] = [v, v];
+        }
+        let m = measure(&x, &r).unwrap();
+        assert!((m.sample_peak_dbfs.unwrap() + 3.92).abs() < 0.05, "{:?}", m.sample_peak_dbfs);
+        let tp = m.true_peak_dbtp.unwrap();
+        assert!(tp > -1.0 && tp < 0.3, "true peak {tp} dBTP, expected near 0");
+        // On-grid impulse: sample peak and true peak coincide at 0 dB.
+        let mut x = vec![[0f32; 2]; 48000];
+        x[24000] = [1., -1.];
+        let m = measure(&x, &r).unwrap();
+        assert!(m.sample_peak_dbfs.unwrap().abs() < 1e-9);
+        assert!(m.true_peak_dbtp.unwrap().abs() < 0.05);
+    }
+    #[test]
+    fn normalization_plan_known_values() {
+        let p = normalization_gain(-20., -6., -16., -1.5).unwrap();
+        assert_eq!(p.gain_db, 4.);
+        assert_eq!(p.predicted_lufs, -16.);
+        assert_eq!(p.predicted_true_peak_dbtp, -2.);
+        assert!(!p.limited_by_true_peak);
+        let p = normalization_gain(-20., -0.5, -14., -1.5).unwrap();
+        assert_eq!(p.gain_db, -1.);
+        assert_eq!(p.predicted_lufs, -21.);
+        assert!(p.limited_by_true_peak);
+        // Attenuation to a quieter target is never peak-limited.
+        let p = normalization_gain(-10., -0.2, -23., -1.).unwrap();
+        assert_eq!(p.gain_db, -13.);
+        assert!(!p.limited_by_true_peak);
+        assert!(normalization_gain(f64::NAN, -1., -16., -1.5).is_none());
+        assert!(normalization_gain(-20., -1., 3., -1.5).is_none());
+        assert!(normalization_gain(-20., -1., -16., 0.5).is_none());
+    }
+    #[test]
+    fn normalization_applied_hits_target_and_ceiling() {
+        let r = Runner::default();
+        // Quiet tone: gain is loudness-bound, re-measurement lands on target.
+        let x = tone(997., 0.05, 3);
+        let before = measure(&x, &r).unwrap();
+        let plan = normalization_gain(
+            before.integrated_lufs.unwrap(),
+            before.true_peak_dbtp.unwrap(),
+            -16.,
+            -1.5,
+        )
+        .unwrap();
+        assert!(!plan.limited_by_true_peak);
+        let g = 10f64.powf(plan.gain_db / 20.) as f32;
+        let y: Vec<[f32; 2]> = x.iter().map(|p| [p[0] * g, p[1] * g]).collect();
+        let after = measure(&y, &r).unwrap();
+        assert!((after.integrated_lufs.unwrap() + 16.).abs() < 0.05);
+        assert!(after.true_peak_dbtp.unwrap() <= -1.5);
+        // High-crest signal (quiet tone + one near-full-scale impulse): the
+        // ceiling binds, the shortfall is predicted, and the applied result
+        // respects the ceiling instead of clipping toward the target.
+        let mut x = tone(997., 0.01, 3);
+        x[72000] = [0.9, 0.9];
+        let before = measure(&x, &r).unwrap();
+        let plan = normalization_gain(
+            before.integrated_lufs.unwrap(),
+            before.true_peak_dbtp.unwrap(),
+            -16.,
+            -1.5,
+        )
+        .unwrap();
+        assert!(plan.limited_by_true_peak, "{plan:?} before {before:?}");
+        assert!(plan.predicted_lufs < -30.);
+        let g = 10f64.powf(plan.gain_db / 20.) as f32;
+        let y: Vec<[f32; 2]> = x.iter().map(|p| [p[0] * g, p[1] * g]).collect();
+        let after = measure(&y, &r).unwrap();
+        assert!(after.true_peak_dbtp.unwrap() <= -1.45, "{:?}", after.true_peak_dbtp);
+        assert!((after.integrated_lufs.unwrap() - plan.predicted_lufs).abs() < 0.3);
+    }
+}
+
+#[cfg(test)]
+mod streaming_meter_tests {
+    use super::*;
+    fn programme() -> Vec<[f32; 2]> {
+        // 30 s: loud/quiet halves for gates and LRA, stereo-asymmetric.
+        let mut x = Vec::with_capacity(30 * 48000);
+        for i in 0..30 * 48000 {
+            let t = i as f64 / 48000.;
+            let amp = if i < 15 * 48000 { 0.1 } else { 0.01 };
+            let v = amp * (2. * std::f64::consts::PI * 997. * t).sin()
+                + 0.3 * amp * (2. * std::f64::consts::PI * 251. * t).sin();
+            x.push([v as f32, (v * 0.6) as f32]);
+        }
+        x
+    }
+    #[test]
+    fn streaming_meter_matches_excerpt_meter() {
+        let r = Runner::default();
+        let x = programme();
+        let exact = measure(&x, &r).unwrap();
+        for chunk in [4800usize, 4093, 48000] {
+            let mut meter = StreamingMeter::new();
+            for block in x.chunks(chunk) {
+                meter.feed(block).unwrap();
+            }
+            assert_eq!(meter.frames(), x.len() as u64);
+            let state = meter.state_bytes();
+            let got = meter.finish();
+            println!(
+                "stream meter chunk {chunk} integrated {:?} exact {:?}; LRA {:?} exact {:?}; state {state}",
+                got.integrated_lufs, exact.integrated_lufs, got.loudness_range_lu,
+                exact.loudness_range_lu
+            );
+            assert!((got.integrated_lufs.unwrap() - exact.integrated_lufs.unwrap()).abs() < 0.02);
+            assert!((got.loudness_range_lu.unwrap() - exact.loudness_range_lu.unwrap()).abs() < 0.05);
+            assert_eq!(got.true_peak_dbtp, exact.true_peak_dbtp);
+            assert_eq!(got.momentary_max_lufs, exact.momentary_max_lufs);
+            assert_eq!(got.short_term_max_lufs, exact.short_term_max_lufs);
+            assert_eq!(got.complete_blocks, exact.complete_blocks);
+            assert_eq!(got.absolute_gate_blocks, exact.absolute_gate_blocks);
+            assert!(got.relative_gate_blocks.abs_diff(exact.relative_gate_blocks) <= 2);
+            assert_eq!(got.stereo_correlation, exact.stereo_correlation);
+            assert_eq!(got.left_rms_dbfs, exact.left_rms_dbfs);
+            assert!(state < 400_000, "meter state {state}");
+        }
+        // Chunk partitioning is bit-identical.
+        let mut a = StreamingMeter::new();
+        a.feed(&x).unwrap();
+        let mut b = StreamingMeter::new();
+        for block in x.chunks(7) {
+            b.feed(block).unwrap();
+        }
+        assert_eq!(a.finish(), b.finish());
+        // Silence and invalid input.
+        let mut meter = StreamingMeter::new();
+        meter.feed(&vec![[0.; 2]; 48000]).unwrap();
+        let got = meter.finish();
+        assert!(got.integrated_lufs.is_none() && got.true_peak_dbtp.is_none());
+        assert!(StreamingMeter::new().feed(&[[f32::NAN, 0.]]).is_err());
+    }
+}

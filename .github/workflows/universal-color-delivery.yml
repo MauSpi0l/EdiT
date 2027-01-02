@@ -18,10 +18,10 @@ jobs:
     timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 test --locked -p douno-color -p douno-linear-render --lib
-      - run: cargo +1.85.0 test --locked -p douno-studio --lib
-      - run: cargo +1.85.0 build --locked -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 test --locked -p douno-color -p douno-linear-render --lib
+      - run: cargo +1.95.0 test --locked -p douno-studio --lib
+      - run: cargo +1.95.0 build --locked -p douno-studio
       - if: runner.os == 'Windows'
         name: Build private Chromium pipe launcher beside studio
         shell: pwsh
@@ -94,8 +94,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 test --locked -p douno-studio --lib hdr_async::tests -- --nocapture
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 test --locked -p douno-studio --lib hdr_async::tests -- --nocapture
       - run: node --check frontend/luma/studio/native-session/app.js
 
   physical-evidence-unit:

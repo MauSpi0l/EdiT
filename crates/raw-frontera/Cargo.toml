@@ -1,0 +1,27 @@
+[package]
+name = "douno-raw-frontera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# El código propio de este crate es MIT OR Apache-2.0 como el resto de
+# EdiT. La dependencia opcional `rawler` es LGPL-2.1 y vive solo tras
+# esta frontera: ningún tipo suyo sale del crate (ver
+# third_party/rawler/NOTICE.md y docs/RAW-FRONTERA.md).
+license.workspace = true
+description = "Frontera RAW de EdiT: reconocimiento y demosaic propios, decodificación foto vía rawler (LGPL-2.1) aislado, RAW de cine por SDK propietario instalado por el usuario"
+
+[features]
+default = ["rawler"]
+# Decodificador de contenedores RAW foto (CR2/CR3/NEF/ARW/RAF/RW2/DNG).
+# Sin esta feature el crate reconoce, demosaica planos ya decodificados
+# y se abstiene nombrando la frontera no compilada; nunca sustituye.
+rawler = ["dep:rawler"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# Pin exacto medido 2026-12-29: rawler 0.8.0, license = "LGPL-2.1"
+# en su Cargo.toml y texto completo en su LICENSE. Sin features
+# opcionales suyas (ni clap, ni inspector, ni rawdb/red).
+rawler = { version = "=0.8.0", default-features = false, optional = true }

@@ -3,13 +3,21 @@
 Base: PR #138 R3.1, e6e22ce4aa37967e55be8b69e3116bc563a50e4e. Candidato separado; no cambiar main ni promover sin validación. No hay dependencias nuevas ni servicios pagados.
 
 ## Uso
-Servir el directorio frontend/luma mediante un servidor estático local existente (no publicar ni subir medios). Abrir /rhythm-studio/index.html. Elegir audio y hasta 64 vídeos/fotos compatibles con el navegador, seleccionar densidad y transiciones, generar, reproducir y revisar cada segmento, guardar propuesta JSON. La salida no es un documento de montaje EdiT ni un render MP4. Los vídeos se reutilizan desde su comienzo; no hay selección de toma por contenido ni compensación de velocidad.
+**Retirado en paquete D (2026-12-31).** El laboratorio JS R0
+(`frontend/luma/rhythm-studio/`) no tenía consumidor: ningún
+`include_str!` de Rust, ningún paso de CI lo ejecutaba (luma-ci
+verifica studio/native-session/glass-suite, no rhythm), su salida
+no era documento EdiT ni render, y la capacidad real vive en Rust
+(R1 `rhythm_adaptive`, R2 `rhythm::director`, R3 controles nativos
+de abajo). Se retira el prototipo; esta sección queda como
+historia y el código sigue en el historial git.
 
 El estimador experimental usa bloques de 20 ms, energía y diferencias de muestras por canal, cambio positivo logarítmico y umbral local mediana/MAD. Los ataques candidatos NO constituyen un beat grid robusto ni una detección de compases; el tempo se aproxima por intervalos plausibles. Se proponen grupos de cuatro ataques, no frases musicales semánticas. Transiciones y duraciones se derivan del pulso y energía; el visor es una aproximación Canvas al tiempo del audio, no render determinista. No hay evidencia de GPU física ni reproducción sin pérdida. La decodificación Web Audio ocurre en memoria; se limita entrada a 100 MB y análisis a 10 minutos, pero falta limitar memoria antes de decodificar y mover análisis a worker.
 
 ## Pruebas
-Desde raíz: node --test frontend/luma/rhythm-studio/rhythm.test.mjs
-Prueba inicial ejecutada sobre funciones aisladas en JS: 15 impulsos a 120 BPM, 9 segmentos, silencio sin ataques; los casos adicionales del archivo requieren ejecución independiente. Falta prueba navegador y dispositivos físicos.
+Las del prototipo JS retirado (15 impulsos a 120 BPM, 9 segmentos,
+silencio sin ataques) ya no corren; las vigentes son las de Rust
+citadas en R1/R2.
 
 ## Ruta de integración (no duplicar E31–E40)
 - R1: adaptar el flujo espectral estéreo y reloj racional de los motores existentes de Studio al contrato de propuesta, detectar tempo variable con confianza, cuantización y anclas de usuario; implementar mapa de compás y sección cuando haya evidencia. Corpus anotado con sincopación, cambios de BPM, voz, ruido, silencio y distintos géneros.
@@ -76,7 +84,7 @@ Executed on a local FFmpeg installation with synthetic 160x96 30-fps video and a
 
 ## R4 · LUMA native workstation and result-first editing
 
-The Rust desktop is the product UI. Existing egui theme/shell/components, persisted six-workspace layouts and the single journal remain the authority. New `ui/luma.rs` joins the shell/component facade, catalog tiles and edit decision strip. No browser or HTML is required by these controls; the R0 HTML laboratory remains in the repository as a prototype, not a product dependency.
+The Rust desktop is the product UI. Existing egui theme/shell/components, persisted six-workspace layouts and the single journal remain the authority. New `ui/luma.rs` joins the shell/component facade, catalog tiles and edit decision strip. No browser or HTML is required by these controls; the R0 HTML laboratory was retired in paquete D (2026-12-31) after proving it had no consumer; it was never a product dependency.
 
 - After direct rhythm cutting or constant-speed replacement, Studio installs the committed View, switches to Edit/Program, moves the playhead to the edited range and requests actual timeline pixels. The revision/digest-bound strip asks Sí, conservar / No, deshacer. Keep becomes available when a Program picture has arrived; reject is available even if the render fails, provided the revision has not changed and no worker is busy. Undo uses the native journal; unrelated later revisions invalidate the strip rather than undoing the wrong operation. This is a real edit followed by review, not a speculative storyboard. The user can play or seek using the existing transport. The prompt is not persisted after restart.
 - Native catalogs: 30 transition kinds and 38 clip-effect kinds, taken directly from the existing compositor menus. No new effect implementation or third-party pack is claimed. Hover provides contextual text and a bounded 64x36 animated synthetic sample rendered through the same Rust pixel routines for eligible effects. Temporal/analysis-dependent effects explicitly require actual clips; they are not misrepresented by a synthetic animation. Reduced-motion preference freezes hover animation.

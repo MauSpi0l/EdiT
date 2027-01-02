@@ -10,8 +10,10 @@ pub(super) struct Panel {
     pub(super) version: u32,
 }
 
+/// Controles de diálogo en la fila única del mezclador (sin fila
+/// propia: los faders deben verse de inmediato debajo).
 fn dialogue(ui: &mut egui::Ui, d: &mut Dialogue) {
-    ui.horizontal_wrapped(|ui| {
+    {
         let active = d.hum != Mains::Off || d.quiet_db > 0.;
         if ui
             .selectable_label(active, "Limpiar voz")
@@ -31,7 +33,7 @@ fn dialogue(ui: &mut egui::Ui, d: &mut Dialogue) {
         {
             d.duck_db = if d.duck_db > 0. { 0. } else { 12. };
         }
-        ui.menu_button("Ajustes", |ui| {
+        ui.menu_button("Ajustes", |ui| components::menu_acotado(ui, |ui| {
             ui.set_min_width(212.);
             ui.strong("Diálogo");
             ui.horizontal(|ui| {
@@ -43,7 +45,6 @@ fn dialogue(ui: &mut egui::Ui, d: &mut Dialogue) {
                     ui.selectable_value(&mut d.hum, f, text);
                 }
             });
-            ui.small("Filtra la frecuencia de red y su segundo armónico.");
             ui.add(
                 egui::Slider::new(&mut d.quiet_db, 0.0..=24.)
                     .text("Pausas")
@@ -74,25 +75,27 @@ fn dialogue(ui: &mut egui::Ui, d: &mut Dialogue) {
             if ui.button("Restablecer diálogo").clicked() {
                 *d = Dialogue::default();
             }
-        });
-    });
+        }));
+    }
 }
 
 impl Panel {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, mix: &mut Mix) -> Option<MixAction> {
-        dialogue(ui, &mut mix.dsp.dialogue);
-        let mut on = mix.match_dialogue_lufs.is_some();
-        ui.horizontal_wrapped(|ui|{
+        // Una sola fila tranquila sobre los faders: voz, igualado
+        // LUFS/TP y versiones. Nada descriptivo entre el título del
+        // mezclador y los faders.
+        let mut action = None;
+        let target = self.target.get_or_insert(-16);
+        ui.horizontal_wrapped(|ui| {
+            dialogue(ui, &mut mix.dsp.dialogue);
+            ui.separator();
+            let mut on = mix.match_dialogue_lufs.is_some();
             if ui.checkbox(&mut on,"Igualar clips").on_hover_text("Ajusta cada toma del bus Diálogo antes de la mezcla. Excluye silencios y tomas menores de 400 ms.").changed(){
                 mix.match_dialogue_lufs=on.then_some(-23);
             }
             if let Some(t)=&mut mix.match_dialogue_lufs{
                 ui.add(egui::DragValue::new(t).range(-36..=-10).suffix(" LUFS"));
             }
-        });
-        let target = self.target.get_or_insert(-16);
-        let mut action = None;
-        ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Igualar máster")
                 .on_hover_text(
@@ -116,42 +119,18 @@ impl Panel {
                 mix.dsp.output_trim_db = 0.;
                 self.result = None;
             }
-        });
-        if self
-            .result
-            .as_ref()
-            .is_some_and(|(key, _, _)| studio::key(mix).ok().as_ref() != Some(key))
-        {
-            self.result = None;
-        }
-        if let Some((_, report, previous)) = &self.result {
-            ui.small(format!(
-                "{:.1} → {:.1} LUFS  ·  {:.1} dBTP est.",
-                report.before_lufs, report.after_lufs, report.peak_dbtp
-            ));
-            if report.limited {
-                ui.small(format!(
-                    "Meta {:.0} LUFS limitada por margen o dinámica.",
-                    report.target_lufs
-                ));
-            }
-            if ui.small_button("Deshacer igualado").clicked() {
-                mix.dsp.output_trim_db = *previous;
-                self.result = None;
-            }
-        }
-        ui.horizontal_wrapped(|ui| {
+            ui.separator();
             if ui
                 .small_button("Guardar mezcla")
                 .on_hover_text(
-                    "Al reabrir este montaje se recupera la última versión guardada, sin Solo.",
+                    "Journala la mezcla en el montaje (deshacer la revierte) y guarda una versión snapshot, sin Solo.",
                 )
                 .clicked()
             {
                 action = Some(MixAction::Version(None));
             }
             if self.version > 0 {
-                ui.menu_button(format!("Versiones · {}", self.version), |ui| {
+                ui.menu_button(format!("Versiones · {}", self.version), |ui| components::menu_acotado(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(154.)
                         .show(ui, |ui| {
@@ -162,9 +141,33 @@ impl Panel {
                                 }
                             }
                         });
-                });
+                }));
             }
         });
+        if self
+            .result
+            .as_ref()
+            .is_some_and(|(key, _, _)| studio::key(mix).ok().as_ref() != Some(key))
+        {
+            self.result = None;
+        }
+        if let Some((_, report, previous)) = &self.result {
+            let texto = format!(
+                "{:.1} → {:.1} LUFS · {:.1} dBTP{}",
+                report.before_lufs,
+                report.after_lufs,
+                report.peak_dbtp,
+                if report.limited { " · limitado por margen" } else { "" }
+            );
+            let previous = *previous;
+            ui.horizontal_wrapped(|ui| {
+                ui.small(texto);
+                if ui.small_button("Deshacer igualado").clicked() {
+                    mix.dsp.output_trim_db = previous;
+                    self.result = None;
+                }
+            });
+        }
         action
     }
 }
@@ -221,7 +224,8 @@ impl Workspace {
         };
         let revision = v.status.revision;
         let digest = v.status.document_sha256.clone();
-        let mut m = self.mix.clone();
+        let m = self.mix.clone();
+        let cues = self.cues_actuales();
         self.task(ctx, move |r| {
             r.check()?;
             if let Some(n) = version {
@@ -231,13 +235,20 @@ impl Workspace {
                 }
                 let (n, m) = studio::sequence_audio::restore_version(&j, &v, Some(n))?
                     .ok_or("No hay mezcla guardada")?;
-                Ok(Done::Restored(n, m))
+                // Restaurar una versión la journala: pasa a ser la
+                // mezcla del documento, reversible con deshacer.
+                studio::mezcla_cues::journalar(&j, &m, cues.as_ref())?;
+                Ok(Done::Restored(n, m, commands::view(&j)?))
             } else {
-                m.expected_revision = Some(revision);
-                m.expected_document_sha256 = Some(digest);
-                Ok(Done::SavedVersion(studio::sequence_audio::save_version(
-                    &j, &m,
-                )?))
+                // Primero el journal (la mezcla que manda), después
+                // el snapshot de versión atado a esa revisión.
+                let status = studio::mezcla_cues::journalar(&j, &m, cues.as_ref())?;
+                let mut m = m;
+                m.expected_revision = Some(status.revision);
+                m.expected_document_sha256 = Some(status.document_sha256);
+                let view = commands::view(&j)?;
+                let n = studio::sequence_audio::save_version(&j, &view, &m)?;
+                Ok(Done::SavedVersion(n, view))
             }
         });
     }
@@ -245,7 +256,7 @@ impl Workspace {
         self.mix = mix;
         self.mastering.result = None;
         self.mastering.version = self.mastering.version.max(n);
-        self.status = format!("Mezcla {n} recuperada");
+        self.status = format!("Mezcla {n} recuperada y journalada");
         self.mix_report = None;
     }
 }

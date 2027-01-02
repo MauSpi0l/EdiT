@@ -9,8 +9,19 @@ douno-core.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 serde.workspace = true
+# Frontera RAW (paquete 3): reconocimiento y demosaic propios;
+# rawler LGPL-2.1 aislado dentro de ese crate (third_party/rawler/).
+douno-raw-frontera = { path = "../raw-frontera" }
 
 memmap2 = "=0.9.12"
+# Metadatos Dolby Vision RPU (dovi_tool, MIT), pin exacto; avisos y
+# procedencia en third_party/dolby-vision/. Sin certificación Dolby.
+dolby_vision = { version = "=3.5.0", default-features = false }
+# Códecs/contenedores de cámara FilmCraft/craft-libs (MIT OR Apache-2.0),
+# pin exacto; conformidad medida 2026-12-28, avisos en third_party/filmcraft/.
+craft-media = { git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f", default-features = false, features = ["isobmff", "matroska", "mxf", "avi", "mpegts", "ogg"] }
+craft-video = { git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f", default-features = false, features = ["h264-decode", "h264-encode", "hevc-decode", "hevc-encode", "prores", "mpeg2-decode", "vp8-decode", "vp9-decode", "av1-decode", "dnx", "mjpeg", "ffv1", "dv-decode", "vp9-encode"] }
+craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f", default-features = false, features = ["decode-native", "aac-encode", "flac-decode", "opus-encode"] }
 
 [target.'cfg(windows)'.dependencies]
 same-file = "=1.0.6"

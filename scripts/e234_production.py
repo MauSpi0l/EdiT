@@ -10,7 +10,7 @@ def pct(samples,p):
 def run():
  meta=dict(commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),os=platform.platform(),cpu=platform.processor() or platform.machine(),logical_cores=psutil.cpu_count(),ram_bytes=psutil.virtual_memory().total,physical_present=False,hardware_gpu_certified=False)
  (out/"host.json").write_text(json.dumps(meta,indent=2))
- build=subprocess.run(["cargo","+1.85.0","test","--release","--locked","-p","douno-studio","--test","commands","--no-run","--message-format=json"],text=True,stdout=subprocess.PIPE,check=False)
+ build=subprocess.run(["cargo","+1.95.0","test","--release","--locked","-p","douno-studio","--test","commands","--no-run","--message-format=json"],text=True,stdout=subprocess.PIPE,check=False)
  (out/"build.jsonl").write_text(build.stdout,encoding="utf-8")
  if build.returncode:raise SystemExit(build.returncode)
  candidates=[j["executable"] for line in build.stdout.splitlines() if line.startswith("{") for j in [json.loads(line)] if j.get("reason")=="compiler-artifact" and j.get("target",{}).get("name")=="commands" and j.get("executable")]

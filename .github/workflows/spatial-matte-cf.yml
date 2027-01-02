@@ -16,10 +16,10 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install numpy==2.2.6 scipy==1.15.3 numba==0.61.2 'git+https://github.com/pymatting/pymatting.git@6d5c4a6bed0e5672abac0bad078e594423ffe4fd'
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 build --locked -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 build --locked -p douno-studio
       - run: python providers/spatial/matte_cf_compare.py target/debug/douno-studio matte-cf-report.json
-      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: cargo +1.95.0 build --locked --release -p douno-studio
       - run: python providers/spatial/matte_cf_compare.py target/release/douno-studio matte-cf-release-report.json
       - run: python providers/spatial/matte_large_bench.py target/release/douno-studio matte-large-report.json
       - uses: actions/upload-artifact@v4

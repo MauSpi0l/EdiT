@@ -16,9 +16,11 @@ fn actual_monitor_adaptive_craft(){
  let mut p=studio::plan(&Runner::default(),&[source],"","cine","",false).unwrap();p.profile="test".into();
  fs::write(&v1,serde_json::to_vec(&p).unwrap()).unwrap();migration::migrate(&v1,&v2).unwrap();
  let status=commands::init(&v2,&j).unwrap();
- std::env::remove_var("DOUNO_CRAFT_TIMELINE");
+ // TODO: Audit that the environment access only happens in single-threaded code.
+ unsafe { std::env::remove_var("DOUNO_CRAFT_TIMELINE") };
  let original=Session::new();let a=frame(&original,&j,0,&status.document_sha256,0,Mode::Fast);drop(original);
- std::env::set_var("DOUNO_CRAFT_TIMELINE","1");
+ // TODO: Audit that the environment access only happens in single-threaded code.
+ unsafe { std::env::set_var("DOUNO_CRAFT_TIMELINE","1") };
  let adaptive=Session::new();let b=frame(&adaptive,&j,0,&status.document_sha256,0,Mode::Fast);
  assert_eq!(b.backend,"craft_adaptive_preview","fixture must exercise new provider, not fallback");
  assert_eq!((a.width,a.height),(b.width,b.height));assert_eq!(a.rgb.len(),b.rgb.len());
@@ -32,5 +34,6 @@ fn actual_monitor_adaptive_craft(){
  let multi=frame(&adaptive,&j,1,&receipt.document_sha256,0,Mode::Fast);
  assert_eq!(multi.backend,"craft_adaptive_preview");assert_eq!(multi.decoder_opens,1,"two layers of same source must share decoder");assert_eq!(multi.rgb,b.rgb);
  println!("CRAFT_TIMELINE_MONITOR {}",serde_json::json!({"geometry":[b.width,b.height],"mae":mae,"baseline_ms":a.elapsed_ms,"craft_ms":b.elapsed_ms,"next_ms":c.elapsed_ms,"decoder_opens":c.decoder_opens,"proof_provider":proof.backend}));
- drop(adaptive);std::env::remove_var("DOUNO_CRAFT_TIMELINE");
+ // TODO: Audit that the environment access only happens in single-threaded code.
+ drop(adaptive);unsafe { std::env::remove_var("DOUNO_CRAFT_TIMELINE") };
 }

@@ -41,7 +41,11 @@ fn scale(c: &mut audio_graph::Clip, m: &Meter, target: f64, counts: &mut Counts)
     };
     // Limit at source. The user's envelope, faders and downstream processing
     // remain independent. A master measurement still has to check the sum.
-    let gain_db = (target - lu).min(-1.05 - peak);
+    let Some(plan) = audio_loudness::normalization_gain(lu, peak, target, -1.05) else {
+        counts.skipped += 1;
+        return;
+    };
+    let gain_db = plan.gain_db;
     let g = 10f64
         .powf(gain_db / 20.)
         .min(4. / c.gain_start.max(c.gain_end).max(1.));
@@ -116,6 +120,8 @@ mod tests {
             sample_rate: 48000,
             frames: 48000,
             master_gain: 1.,
+            grafo: Default::default(),
+            master_layout: None,
             buses: vec![],
             tracks: vec![
                 lane(

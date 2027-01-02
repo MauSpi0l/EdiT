@@ -19,6 +19,23 @@ fn scale_for(width: f32, frames: i64) -> f32 {
     (width.max(1.) / frames.max(1) as f32).clamp(MIN_ZOOM, MAX_ZOOM)
 }
 
+/// Alto del visor reclamando el cromo que la cabecera de texto ya
+/// no ocupa: la cabecera de una fila (28 px) sustituye a la reserva
+/// histórica de 72, y esos píxeles van a la imagen, no a una banda
+/// muerta bajo el visor. Nunca supera el alto que manda el aspecto
+/// (más sería solo negro) y se cuantiza a 8 px para que microcambios
+/// de panel no muevan el visor: protagonista y estable.
+pub(super) fn alto_visor(ancho: f32, alto_base: f32, aspecto: f32, reclamo: f32) -> f32 {
+    let aspecto = if aspecto.is_finite() && aspecto > 0.1 {
+        aspecto
+    } else {
+        16.0 / 9.0
+    };
+    let por_aspecto = ancho.max(80.0) / aspecto;
+    let alto = (alto_base + reclamo.max(0.0)).min(por_aspecto).max(120.0_f32.min(por_aspecto));
+    (alto / 8.0).floor() * 8.0
+}
+
 fn focus_range(v: &View, ids: &BTreeSet<String>) -> Option<(i64, i64)> {
     let items = v.document.sequence.tracks.iter().flat_map(|t| &t.items);
     items
@@ -37,6 +54,7 @@ impl Navigation {
         v: &View,
         ids: &BTreeSet<String>,
         frame: u64,
+        luma: bool,
     ) {
         let ctx = ui.ctx().clone();
         let key = |m, k| {
@@ -52,31 +70,36 @@ impl Navigation {
         if self.last_fit.replace(full) == Some(*zoom) {
             *zoom = full;
         }
-        let whole = ui
-            .button("Ajustar")
-            .on_hover_text("Mayús+Z · Ver toda la secuencia")
+        // Grupo zoom de la barra: iconos sin texto, atajos intactos.
+        use super::timeline::{boton_icono, IconoTimeline as Icono};
+        let whole = boton_icono(ui, true, false, "Ajustar", Icono::Ajustar, luma)
+            .on_hover_text("Ajustar · Mayús+Z · Ver toda la secuencia")
             .clicked()
             || key(M::SHIFT, K::Z)
             || *fit;
         *fit = false;
-        let selected = ui
-            .add_enabled(!ids.is_empty(), egui::Button::new("Selección"))
-            .on_hover_text("Z · Ampliar los clips seleccionados")
+        let selected = boton_icono(ui, !ids.is_empty(), false, "Selección", Icono::Seleccion, luma)
+            .on_hover_text("Selección · Z · Ampliar los clips seleccionados")
             .clicked()
             || key(M::NONE, K::Z);
         let old = *zoom;
-        if ui.small_button("−").on_hover_text("Alejar (−)").clicked() || key(M::NONE, K::Minus)
+        if boton_icono(ui, true, false, "Alejar", Icono::Menos, luma)
+            .on_hover_text("Alejar · −")
+            .clicked()
+            || key(M::NONE, K::Minus)
         {
             *zoom *= 0.5;
         }
-        ui.spacing_mut().slider_width = 70.;
+        ui.spacing_mut().slider_width = if luma { 72. } else { 56. };
         ui.add(
             egui::Slider::new(zoom, minimum..=MAX_ZOOM)
                 .logarithmic(true)
                 .show_value(false),
         )
         .on_hover_text("Zoom en el cabezal");
-        if ui.small_button("+").on_hover_text("Acercar (+)").clicked()
+        if boton_icono(ui, true, false, "Acercar", Icono::Mas, luma)
+            .on_hover_text("Acercar · +")
+            .clicked()
             || key(M::NONE, K::Plus)
             || key(M::NONE, K::Equals)
             || key(M::SHIFT, K::Plus)
@@ -190,7 +213,7 @@ pub fn ruler(p: &egui::Painter, r: Rect, x0: f32, scale: f32, fps: f64, end: i64
 
 pub fn linked(p: &egui::Painter, r: Rect) {
     let center = r.intersect(p.clip_rect()).left_center();
-    let stroke = Stroke::new(1.4, crate::desktop_ui::accent());
+    let stroke = Stroke::new(1.4, crate::desktop_ui::tokens::ACCENT_TEXT);
     for dy in [-2.5, 2.5] {
         p.rect_stroke(
             Rect::from_center_size(center + Vec2::new(6., dy), Vec2::new(5., 8.)),
@@ -214,7 +237,7 @@ pub fn clip_title(
         return;
     }
     let color = if highlight {
-        crate::desktop_ui::accent()
+        crate::desktop_ui::tokens::ACCENT_TEXT
     } else {
         Color32::WHITE
     };
@@ -313,6 +336,18 @@ mod tests {
         assert_eq!(nav.offset_for(1900, 3., 1100., true), None);
         let left = nav.offset_for(1901, 3., 1100., false).unwrap();
         assert!((0.0..1004.).contains(&(1901. * 3. - left)));
+    }
+    #[test]
+    fn visor_reclama_el_cromo_sin_superar_el_aspecto() {
+        // Limitado por alto: el reclamo va a la imagen.
+        assert_eq!(alto_visor(1600., 400., 16. / 9., 40.), 440.);
+        // Limitado por ancho/aspecto: más alto sería solo negro.
+        assert_eq!(alto_visor(800., 448., 16. / 9., 40.), 448.);
+        // Vertical: manda el alto disponible más el reclamo.
+        assert_eq!(alto_visor(800., 400., 9. / 16., 40.), 440.);
+        // Cuantizado a 8 px y con suelo útil.
+        assert_eq!(alto_visor(803., 401., 16. / 9., 40.) % 8.0, 0.0);
+        assert!(alto_visor(800., 40., 16. / 9., 0.) >= 120.0);
     }
     #[test]
     fn ruler_density_is_bounded_for_long_timelines() {

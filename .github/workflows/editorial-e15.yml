@@ -20,10 +20,10 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: 'cargo +1.85.0 test --locked -p douno-audio-analysis --lib dialogue::'
-      - run: 'cargo +1.85.0 test --locked -p douno-audio-analysis --lib acoustic::'
-      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: 'cargo +1.95.0 test --locked -p douno-audio-analysis --lib dialogue::'
+      - run: 'cargo +1.95.0 test --locked -p douno-audio-analysis --lib acoustic::'
+      - run: cargo +1.95.0 build --locked --release -p douno-studio
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'

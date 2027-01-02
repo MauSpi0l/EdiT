@@ -299,6 +299,64 @@ mod tests {
         assert_eq!(k([1., 0., 0.]).1, 0.);
         assert_eq!(k([0., 1., 0.]).1, 1.);
     }
+    #[test]
+    fn motion_blend_paridad_con_compositor_de_plano() {
+        // Paridad medida: el blend de Motion Graphics
+        // (douno_motion_graphics::geometry::blend_over) contra la
+        // referencia del plano (Pixel::over → layer_fx::blend), los
+        // 12 modos sobre rejilla de colores y alfas. Tolerancia
+        // declarada: 1e-6 por canal premultiplicado (la matemática
+        // es la misma; solo difiere el orden de la división straight).
+        use douno_motion_graphics::{geometry::blend_over, Blend as MotionBlend};
+        let pares = [
+            (MotionBlend::Normal, Blend::Normal),
+            (MotionBlend::Multiply, Blend::Multiply),
+            (MotionBlend::Screen, Blend::Screen),
+            (MotionBlend::Overlay, Blend::Overlay),
+            (MotionBlend::Add, Blend::Add),
+            (MotionBlend::Difference, Blend::Difference),
+            (MotionBlend::Darken, Blend::Darken),
+            (MotionBlend::Lighten, Blend::Lighten),
+            (MotionBlend::Hue, Blend::Hue),
+            (MotionBlend::Saturation, Blend::Saturation),
+            (MotionBlend::Color, Blend::Color),
+            (MotionBlend::Luminosity, Blend::Luminosity),
+        ];
+        assert_eq!(pares.len(), MotionBlend::TODOS.len());
+        let colores = [
+            [1., 0., 0.],
+            [0.25, 0.5, 0.75],
+            [0.8, 0.2, 0.3],
+            [0.2, 0.6, 0.3],
+            [0., 0., 0.],
+            [1., 1., 1.],
+            [0.5, 0.5, 0.5],
+            [0.05, 0.95, 0.45],
+        ];
+        let mut max = 0f32;
+        for (motion, plano) in pares {
+            for s in colores {
+                for d in colores {
+                    for (sa, da) in [(1., 1.), (0.5, 1.), (1., 0.5), (0.35, 0.65), (0.5, 0.)] {
+                        let src = [s[0] * sa, s[1] * sa, s[2] * sa, sa];
+                        let dst = [d[0] * da, d[1] * da, d[2] * da, da];
+                        let got = blend_over(motion, src, dst);
+                        let want = Pixel::from_straight(s, sa).over(Pixel::from_straight(d, da), plano);
+                        for i in 0..3 {
+                            max = max.max((got[i] - want.rgb[i]).abs());
+                            assert!(
+                                (got[i] - want.rgb[i]).abs() < 1e-6,
+                                "{motion:?} s={s:?}/{sa} d={d:?}/{da} canal {i}: {got:?} vs {:?}",
+                                want.rgb
+                            );
+                        }
+                        assert!((got[3] - want.a).abs() < 1e-6, "{motion:?} alfa");
+                    }
+                }
+            }
+        }
+        println!("paridad blend motion/plano: error máximo {max:.3e} (tolerancia 1e-6)");
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

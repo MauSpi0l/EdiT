@@ -47,3 +47,91 @@ The older historical dependency notes above are not a current resolved inventory
 ## Desktop file selection
 
 Windows builds with the desktop feature use windows-sys 0.59.0 (MIT OR Apache-2.0) for the system common dialogs and owner window. The version was already present in Cargo.lock. FFmpeg and ffprobe remain independently installed media providers. On other desktops the file chooser can use Zenity if installed. Drag and drop and path input work independently of Zenity.
+
+## After Effects .aep/.ffx reader (paquete 2)
+
+The native Rust RIFX reader in `crates/studio-runtime/src/aep.rs` was
+reimplemented from the format documentation of
+[py-aep](https://github.com/forticheprod/py-aep) (Fortiche Production),
+used as a living specification: its `docs/file_format.md` chunk tables
+(`head`, `idta`, `cdta`, `ldta`, `tdgp`/`tdbs`/`tdb4`, keyframe items,
+`sspc`/`parT`/`pard`, mask/shape paths, text COS documents) describe
+the binary layout this reader follows. No Python code was copied or
+translated line by line, and no py-aep code, samples or assets are
+included in this repository or linked at runtime. py-aep is licensed
+under the MIT License (Copyright (c) 2023 Fortiche production); the
+specification was consulted at commit `ce835f2`. The `.ffx` preset
+layout (`FaFX` form, `LIST:besc`, `tdsp` property paths with
+`sspc`/`tdbs` payloads) was verified against real preset files.
+
+## Paquete 3 — frontera RAW (2026-12-29)
+
+- **rawler 0.8.0** (decodificación de contenedores RAW foto
+  CR2/CR3/NEF/ARW/RAF/RW2/DNG), **LGPL-2.1**, pin exacto y
+  aislado en `crates/raw-frontera` (un solo archivo puente, ningún
+  tipo suyo fuera). Aviso, texto literal de la licencia, checksum
+  y vía de reenlace en `third_party/rawler/NOTICE.md`. El
+  reconocimiento, el demosaic Bayer/X-Trans, el QC y el inventario
+  son código propio MIT OR Apache-2.0.
+- **LibRaw no incorporado** (LGPL-2.1 o CDDL-1.0 a elegir, C++;
+  packs de demosaic GPL separados): no aporta sobre rawler en
+  estos formatos.
+- **SDK RAW de cine no copiados ni redistribuidos**: Blackmagic
+  RAW SDK (propietaria de Blackmagic Design), RED R3D SDK
+  (propietaria de RED Digital Cinema) y Canon Cinema RAW
+  Development SDK (propietaria de Canon Inc.). Los instala la
+  persona y EdiT solo los inventaría por huella; ver
+  `third_party/raw-video-sdk/NOTICE.md` y `docs/RAW-FRONTERA.md`.
+## Paquete 1 — Dolby Vision + .blend
+
+- `dolby_vision` 3.5.0 (dovi_tool, quietvoid), MIT verificada en el
+  árbol del crate; pin exacto, avisos y procedencia en
+  `third_party/dolby-vision/`. Transitivas: anyhow (MIT OR
+  Apache-2.0), bitvec (MIT), bitvec_helpers (MIT), crc (MIT OR
+  Apache-2.0), tinyvec (Zlib OR Apache-2.0 OR MIT). Manejo de
+  metadatos RPU sin certificación Dolby.
+- Parser `.blend` propio (SDNA) en
+  `crates/studio-runtime/src/interop/blend.rs`: sin código de
+  Blender, sin dependencia nueva.
+
+## Paquete 4 — HTML declarativo y video 3D (2026-12-29)
+
+HyperFrames (heygen-com/hyperframes, Apache-2.0 verificado, pin en
+`docs/UNIVERSAL-COLOR-PIPELINE-PLAN.md`) es solo referencia de
+lógica: ningún código suyo entró al árbol; parser HTML/CSS, layout,
+timeline y composición HDR son implementación propia en Rust.
+Atribución conservada en `third_party/hyperframes/NOTICE.md`.
+Sin dependencias nuevas.
+## Paquete 5 — morphing y formas (2026-12-29)
+
+No new dependencies. Morphing, procedural shapes, silhouette/photo
+modeling, signed shape templates and the `.blend` reader are
+first-party Rust (project MIT OR Apache-2.0) using only the already
+declared serde/serde_json/sha2. The `.blend` reader was written
+from the public file-format structure (header, blocks, SDNA
+dictionary); no Blender (GPL) code, assets or libraries are
+incorporated, and no third-party editor code informed the
+implementation beyond general format facts.
+
+## EdiT Voice · Kokoro (au.voice / edit_voice)
+
+Optional, separately installed voice backend: Kokoro-82M int8
+weights (Apache-2.0, ~116 MB: `kokoro-v1.0.int8.onnx` +
+`voices-v1.0.bin`) run through the first-party script
+`tools/kokoro/sintetizar.py` using `kokoro-onnx` (MIT), `numpy`
+and `soundfile` from the user's own Python. No weights, voice
+samples or third-party code are bundled or uploaded in this
+repository; the 26 EdiT catalog profiles are first-party style
+mixes (weights over Kokoro style vectors) with first-party
+measurements. Without the model installed, synthesis falls back
+to the declared first-party formant preview. The packaged
+manifest `tools/kokoro/manifiesto.json` (size + SHA-256 per
+file, mirrored in Rust) is verified by the backend before
+execution and by the installer before copying. Spanish
+phonemization is first-party Rust (`g2p_kokoro.rs`); espeak-ng
+(GPL-3.0) is **not bundled** and only acts, for non-Spanish
+languages, as a separately installed user tool declared in the
+synthesis receipt. No ONNX Rust crate is used (none in the
+offline registry; `ort` downloads binaries), so inference is a
+documented local-process bridge. See `tools/kokoro/README.md`
+and `docs/KOKORO-RUNTIME.md`.

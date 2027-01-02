@@ -6,7 +6,7 @@ pub const RATE:usize=8000;
 #[derive(Clone,Debug,Serialize,Deserialize)]pub struct Alignment{pub status:String,pub offset_samples:f64,pub drift_ppm:f64,pub residual_samples:f64,pub anchors:Vec<Anchor>}
 /// Search a two-second (or shorter) reference window against a bounded target interval. Mean-removed reference, FFT convolution, local target normalization.
 pub fn anchor(reference:&[f32],target:&[f32],reference_start:u64,target_start:u64)->Option<Anchor>{
- let m=reference.len();if m<RATE||m>2*RATE||target.len()<m||target.len()>62*RATE||reference.iter().chain(target).any(|v|!v.is_finite()||v.abs()>16.){return None}
+ let m=reference.len();if !(RATE..=2*RATE).contains(&m)||target.len()<m||target.len()>62*RATE||reference.iter().chain(target).any(|v|!v.is_finite()||v.abs()>16.){return None}
  let mean=reference.iter().map(|&x|x as f64).sum::<f64>()/m as f64;
  let power=reference.iter().map(|&x|(x as f64-mean).powi(2)).sum::<f64>();if power/(m as f64)<1e-8{return None}
  let n=(m+target.len()-1).next_power_of_two();let fft=Fft::new(n);let mut a=vec![(0.,0.);n];let mut b=vec![(0.,0.);n];for(i,&x)in reference.iter().rev().enumerate(){a[i].0=(x as f64-mean)as f32;}for(i,&x)in target.iter().enumerate(){b[i].0=x;}

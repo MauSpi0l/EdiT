@@ -22,7 +22,8 @@ fn read_style(s:&Shot)->Result<(Style,String)>{
     if fs::metadata(path)?.len()>4*MIB{return Err(err("Style exceeds 4 MiB"))}
     let bytes=fs::read(path)?;
     let mut st:Style=serde_json::from_slice(&bytes)?;
-    if st.render.provider!=linear::tiles::Provider::Cpu{return Err(err("Native Studio cache uses verified CPU route; GPU acceptance is separate"))}
+    // Auto es el defecto del programa (planificador medido, backend
+    // oculto); cpu/gpu explícitos en el estilo también se aceptan.
     if st.render.proxy_dir.is_some(){return Err(err("Studio export uses originals, not proxy paths"))}
     if st.retime.keys().any(|id|*id!=1)||(!st.retime.is_empty()&&s.dialogue){return Err(err("Studio retime is supported for clip 1 without retained dialogue; retime audio separately"))}
     if st.audio.enabled{return Err(err("Studio owns audio mixing; remove audio processing from native shot style"))}
@@ -36,7 +37,7 @@ fn read_style(s:&Shot)->Result<(Style,String)>{
 fn prepare_base(p:&Project,s:&Shot,w:u32,h:u32)->Result<(core::Project,Style)>{
     
     let id=s.sha256.clone();
-    let mut timeline=core::Project{schema:core::SCHEMA,seed:0,tone:p.tone.clone(),profile:core::OutputProfile{width:w,height:h,fps:core::Rational{num:30,den:1}},music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"studio-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:vec![core::Asset{id:id.clone(),path:PathBuf::from(&s.path),map:core::ClipMap{schema:core::SCHEMA,hash:id.clone(),analyzer:"studio-adapter".into(),duration:s.available*SPF,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:s.has_audio}}],tracks:vec![core::Track{id:1,kind:core::TrackKind::Video,clips:vec![core::Clip{id:1,asset_id:id,start_frame:0,frames:s.frames,source_start:s.start*SPF,locked:s.locked}]}],commands:vec![],notes:vec![]};
+    let mut timeline=core::Project{schema:core::SCHEMA,seed:0,tone:p.tone.clone(),profile:core::OutputProfile{width:w,height:h,fps:core::Rational{num:30,den:1}},music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"studio-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:vec![core::Asset{id:id.clone(),path:PathBuf::from(&s.path),map:core::ClipMap{schema:core::SCHEMA,hash:id.clone(),analyzer:"studio-adapter".into(),duration:s.available*SPF,motion:vec![],scene_candidates:vec![],voice_candidates:vec![],has_audio:s.has_audio}}],tracks:vec![core::Track{id:1,kind:core::TrackKind::Video,clips:vec![core::Clip{id:1,asset_id:id,start_frame:0,frames:s.frames,source_start:s.start*SPF,locked:s.locked}]}],commands:vec![],notes:vec![],params:Default::default()};
     let (mut style,_)=read_style(s)?;
     // User style overrides geometry; default cover is a dimensionless scale.
     if p.fit=="cover"&&!style.layers.contains_key(&1){
@@ -84,17 +85,20 @@ impl Drop for Encoder{fn drop(&mut self){if let Some(c)=&mut self.0{let _=c.kill
 /// Bounded RGB48 streaming. The original Engine owns source decoding and tile rendering.
 pub fn render_video(p:&Project,s:&Shot,w:u32,h:u32,dir:&Path,r:&Runner)->Result<()> {
     let (timeline,style)=prepare(p,s,w,h)?;
-    encode_timeline(&timeline,&style,p.assume_sdr,s.frames,dir,r)
+    encode_timeline(&timeline,&style,p.assume_sdr,s.frames,dir,r).map(|_|())
 }
 
 /// One persistent encoder and compositor, shared by the legacy and V2 routes.
-pub(crate) fn encode_timeline(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner)->Result<()> {encode_mode(timeline,style,assume_sdr,frames,dir,r,None)}
-pub(crate) fn encode_hdr_timeline(timeline:&core::Project,style:&Style,frames:u64,dir:&Path,r:&Runner,cfg:&linear::hdr_delivery::Settings)->Result<()>{encode_mode(timeline,style,false,frames,dir,r,Some(cfg))}
-fn encode_mode(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>)->Result<()> {
+pub(crate) fn encode_timeline(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner)->Result<Value> {encode_mode(timeline,style,assume_sdr,frames,dir,r,None)}
+pub(crate) fn encode_hdr_timeline(timeline:&core::Project,style:&Style,frames:u64,dir:&Path,r:&Runner,cfg:&linear::hdr_delivery::Settings)->Result<Value>{encode_mode(timeline,style,false,frames,dir,r,Some(cfg))}
+fn encode_mode(timeline:&core::Project,style:&Style,assume_sdr:bool,frames:u64,dir:&Path,r:&Runner,hdr:Option<&linear::hdr_delivery::Settings>)->Result<Value> {
     let mut engine=if let Some(cfg)=hdr{linear::Engine::new_hdr(timeline,style,linear::budget_default(),cfg)?}else{linear::Engine::new_tiled(timeline,style,None,linear::budget_default(),assume_sdr)?};
     if engine.end!=frames{return Err(err("Timeline and delivery duration differ"))}
     encode_rgb48(timeline,frames,dir,r,if hdr.is_some(){Some(linear::hdr_pipeline::DeliveryTarget::Pq)}else{None},|f,rgb|engine.frame_bytes(f,false,rgb,&||r.cancel.load(Ordering::Relaxed)))?;
-    engine.verify_sources()?;Ok(())
+    engine.verify_sources()?;
+    // Informe medido de las etapas finales (último cuadro): pipeline
+    // de color (trim/scopes/ΔE2000 en salida), plugins WASM y splats.
+    Ok(json!({"pipeline_color":engine.informe_pipeline(),"cuadros_pipeline":engine.cuadros_pipeline,"plugins_wasm":engine.informes_wasm(),"splats":engine.informes_splats(),"cuadros_capas":engine.cuadros_capas}))
 }
 /// Shared persistent encoder for legacy SDR, native PQ, and heterogeneous
 /// 10-bit delivery. Closure must supply exact RGB48 frame bytes.
@@ -114,7 +118,7 @@ pub(crate) fn encode_rgb48(timeline:&core::Project,frames:u64,dir:&Path,r:&Runne
     let mut child=Encoder(Some(cmd.spawn()?));let mut pipe=child.0.as_mut().unwrap().stdin.take().ok_or_else(||err("Encoder stdin unavailable"))?;
     let mut rgb=Vec::new();let bytes=w as usize*h as usize*6;
     for f in 0..frames{r.check()?;frame(f,&mut rgb)?;if rgb.len()!=bytes{return Err(err("Invalid encoder frame length"))}pipe.write_all(&rgb)?;}
-    drop(pipe);let status=loop{r.check()?;if let Some(s)=child.0.as_mut().unwrap().try_wait()?{break s}std::thread::sleep(Duration::from_millis(25));};child.0.take();
+    drop(pipe);let began=std::time::Instant::now();let status=loop{r.check()?;if let Some(s)=child.0.as_mut().unwrap().try_wait()?{break s}if began.elapsed()>r.timeout{return Err(err(format!("Native encoding timed out after {}s",r.timeout.as_secs())))}std::thread::sleep(Duration::from_millis(25));};child.0.take();
     if !status.success(){return Err(err(format!("Native encoding failed: {}",fs::read_to_string(log).unwrap_or_default())))}Ok(())
 }
 

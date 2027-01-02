@@ -2,45 +2,287 @@
 use super::*;
 use studio::editorial_tools as engine;
 
-pub(super) fn bar(
+/// Iconos monolineales de la barra de timeline: solo icono, con el
+/// nombre y el atajo en el tooltip y en la etiqueta accesible.
+/// Nada de quince botones con texto compitiendo con las pistas.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IconoTimeline {
+    Deshacer,
+    Rehacer,
+    Cortar,
+    Borrar,
+    CerrarHueco,
+    Recorte,
+    Anterior,
+    Siguiente,
+    Ajustar,
+    Seleccion,
+    Menos,
+    Mas,
+    Iman,
+    Marcas,
+    Bucle,
+    MasPista,
+}
+
+/// Botón de icono sin caja en reposo: el hover aclara el fondo, el
+/// estado activo (imán, bucle, recorte) se lee en acento con
+/// subrayado. LUMA respira (32 px), DOUNO es denso (28 px).
+pub(super) fn boton_icono(
+    ui: &mut egui::Ui,
+    habilitado: bool,
+    activo: bool,
+    etiqueta: &str,
+    icono: IconoTimeline,
+    luma: bool,
+) -> egui::Response {
+    use crate::desktop_ui::tokens;
+    let lado = if luma { 32.0 } else { 28.0 };
+    let (rect, respuesta) = ui.allocate_exact_size(
+        Vec2::splat(lado),
+        if habilitado && ui.is_enabled() {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    respuesta.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            habilitado && ui.is_enabled(),
+            activo,
+            etiqueta,
+        )
+    });
+    pintar_icono(ui, rect, habilitado && ui.is_enabled(), activo, respuesta.hovered(), icono);
+    if respuesta.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            3.0,
+            Stroke::new(2.0, tokens::ACCENT_TEXT),
+            egui::StrokeKind::Outside,
+        );
+    }
+    respuesta
+}
+
+/// Pinta un icono de la barra centrado en `rect`. También lo usan
+/// los menús de icono (Marcas, + Pista) sobre su botón sin marco.
+pub(super) fn pintar_icono(
+    ui: &egui::Ui,
+    rect: Rect,
+    habilitado: bool,
+    activo: bool,
+    hover: bool,
+    icono: IconoTimeline,
+) {
+    use crate::desktop_ui::tokens;
+    let p = ui.painter();
+    if habilitado && hover {
+        p.rect_filled(rect, 4.0, tokens::HOVER);
+    }
+    let tinta = if !habilitado {
+        tokens::DISABLED
+    } else if activo {
+        tokens::ACCENT_TEXT
+    } else {
+        tokens::MUTED
+    };
+    let trazo = Stroke::new(1.4, tinta);
+    let c = rect.center();
+    let linea = |x: f32, y: f32, u: f32, v: f32| {
+        p.line_segment([c + Vec2::new(x, y), c + Vec2::new(u, v)], trazo);
+    };
+    match icono {
+        IconoTimeline::Deshacer | IconoTimeline::Rehacer => {
+            let dir = if icono == IconoTimeline::Deshacer { -1.0 } else { 1.0 };
+            linea(5.0 * dir, 5.0, 5.0 * dir, -1.0);
+            linea(5.0 * dir, -1.0, -2.0 * dir, -1.0);
+            linea(-2.0 * dir, -1.0, -5.0 * dir, -4.0);
+            linea(-2.0 * dir, -1.0, -5.0 * dir, 2.0);
+        }
+        IconoTimeline::Cortar => {
+            // Tijera: dos hojas que se cruzan y dos anillos.
+            linea(-4.0, -6.0, 4.0, 3.0);
+            linea(4.0, -6.0, -4.0, 3.0);
+            p.circle_stroke(c + Vec2::new(-4.5, 5.5), 2.2, trazo);
+            p.circle_stroke(c + Vec2::new(4.5, 5.5), 2.2, trazo);
+        }
+        IconoTimeline::Borrar => {
+            linea(-5.0, -4.0, 5.0, -4.0);
+            linea(-3.5, -4.0, -2.5, 6.0);
+            linea(3.5, -4.0, 2.5, 6.0);
+            linea(-2.5, 6.0, 2.5, 6.0);
+            linea(-1.5, -4.0, -1.5, -6.5);
+            linea(1.5, -4.0, 1.5, -6.5);
+            linea(-1.5, -6.5, 1.5, -6.5);
+        }
+        IconoTimeline::CerrarHueco => {
+            // Dos clips y flechas que cierran el espacio entre ellos.
+            p.rect_stroke(
+                Rect::from_center_size(c + Vec2::new(-6.0, 0.0), Vec2::new(4.0, 11.0)),
+                1.0,
+                trazo,
+                egui::StrokeKind::Inside,
+            );
+            p.rect_stroke(
+                Rect::from_center_size(c + Vec2::new(6.0, 0.0), Vec2::new(4.0, 11.0)),
+                1.0,
+                trazo,
+                egui::StrokeKind::Inside,
+            );
+            linea(-3.0, 0.0, 0.0, 0.0);
+            linea(3.0, 0.0, 0.0, 0.0);
+            linea(-1.5, -2.0, 0.0, 0.0);
+            linea(1.5, -2.0, 0.0, 0.0);
+        }
+        IconoTimeline::Recorte => {
+            // Bordes de clip: dos corchetes que se arrastran.
+            linea(-6.0, -6.0, -6.0, 6.0);
+            linea(-6.0, -6.0, -2.0, -6.0);
+            linea(-6.0, 6.0, -2.0, 6.0);
+            linea(6.0, -6.0, 6.0, 6.0);
+            linea(6.0, -6.0, 2.0, -6.0);
+            linea(6.0, 6.0, 2.0, 6.0);
+        }
+        IconoTimeline::Anterior | IconoTimeline::Siguiente => {
+            let dir = if icono == IconoTimeline::Anterior { -1.0 } else { 1.0 };
+            linea(6.0 * dir, -6.0, 6.0 * dir, 6.0);
+            linea(-4.0 * dir, -6.0, 4.0 * dir, 0.0);
+            linea(-4.0 * dir, 6.0, 4.0 * dir, 0.0);
+        }
+        IconoTimeline::Ajustar => {
+            // Esquinas que abrazan toda la secuencia.
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                linea(6.0 * sx, 2.0 * sy, 6.0 * sx, 6.0 * sy);
+                linea(2.0 * sx, 6.0 * sy, 6.0 * sx, 6.0 * sy);
+            }
+        }
+        IconoTimeline::Seleccion => {
+            // Marco de selección con el clip dentro.
+            p.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(13.0, 10.0)),
+                1.0,
+                trazo,
+                egui::StrokeKind::Inside,
+            );
+            p.rect_filled(Rect::from_center_size(c, Vec2::new(5.0, 4.0)), 0.0, tinta);
+        }
+        IconoTimeline::Menos => linea(-5.0, 0.0, 5.0, 0.0),
+        IconoTimeline::Mas | IconoTimeline::MasPista => {
+            linea(-5.0, 0.0, 5.0, 0.0);
+            linea(0.0, -5.0, 0.0, 5.0);
+            if icono == IconoTimeline::MasPista {
+                linea(-7.0, 7.0, 7.0, 7.0);
+            }
+        }
+        IconoTimeline::Iman => {
+            // Herradura: dos patas y el arco que las une.
+            linea(-4.5, 6.0, -4.5, -1.0);
+            linea(4.5, 6.0, 4.5, -1.0);
+            let arco: Vec<Pos2> = (0..=12)
+                .map(|i| {
+                    let a = std::f32::consts::PI * i as f32 / 12.0;
+                    c + Vec2::new(-4.5 * a.cos(), -1.0 - 4.5 * a.sin())
+                })
+                .collect();
+            for par in arco.windows(2) {
+                p.line_segment([par[0], par[1]], trazo);
+            }
+            linea(-6.5, 6.0, -2.5, 6.0);
+            linea(2.5, 6.0, 6.5, 6.0);
+        }
+        IconoTimeline::Marcas => {
+            // Bandera de marca sobre su mástil.
+            linea(-4.0, -7.0, -4.0, 7.0);
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    c + Vec2::new(-4.0, -7.0),
+                    c + Vec2::new(6.0, -4.0),
+                    c + Vec2::new(-4.0, -1.0),
+                ],
+                tinta,
+                Stroke::NONE,
+            ));
+        }
+        IconoTimeline::Bucle => {
+            // Dos flechas que se persiguen en círculo.
+            for giro in [0.0_f32, std::f32::consts::PI] {
+                let arco: Vec<Pos2> = (0..=10)
+                    .map(|i| {
+                        let a = giro + 0.5 + (std::f32::consts::PI - 1.0) * i as f32 / 10.0;
+                        c + Vec2::new(5.5 * a.cos(), 5.5 * a.sin())
+                    })
+                    .collect();
+                for par in arco.windows(2) {
+                    p.line_segment([par[0], par[1]], trazo);
+                }
+                let fin = *arco.last().unwrap();
+                let a = giro + std::f32::consts::PI - 0.5;
+                let tangente = Vec2::new(-a.sin(), a.cos());
+                let normal = Vec2::new(a.cos(), a.sin());
+                p.line_segment([fin, fin - tangente * 3.5 + normal * 2.0], trazo);
+                p.line_segment([fin, fin - tangente * 3.5 - normal * 2.0], trazo);
+            }
+        }
+    }
+    if activo && habilitado {
+        p.line_segment(
+            [
+                Pos2::new(rect.left() + 6.0, rect.bottom() - 2.0),
+                Pos2::new(rect.right() - 6.0, rect.bottom() - 2.0),
+            ],
+            Stroke::new(2.0, tokens::ACCENT_TEXT),
+        );
+    }
+}
+
+/// Grupo historial de la barra: deshacer/rehacer. El resto de
+/// grupos (cortar/borrar/cerrar, anterior/siguiente, zoom,
+/// imán/marcas/bucle) se monta en la misma fila desde la superficie.
+pub(super) fn historial(
+    ui: &mut egui::Ui,
+    v: &View,
+    busy: bool,
+    luma: bool,
+    action: &mut Option<Action>,
+) {
+    if boton_icono(ui, !busy && v.status.undo_depth > 0, false, "Deshacer", IconoTimeline::Deshacer, luma)
+        .on_hover_text("Deshacer · Ctrl+Z")
+        .clicked()
+    {
+        *action = Some(Action::Undo);
+    }
+    if boton_icono(ui, !busy && v.status.redo_depth > 0, false, "Rehacer", IconoTimeline::Rehacer, luma)
+        .on_hover_text("Rehacer · Ctrl+Y · Ctrl+Mayús+Z")
+        .clicked()
+    {
+        *action = Some(Action::Redo);
+    }
+}
+
+/// Borrar la selección y cerrar el hueco del cursor: las dos
+/// acciones de edición que no dependen del objetivo de corte.
+pub(super) fn borrar_y_cerrar(
     ui: &mut egui::Ui,
     v: &View,
     tools: &mut tools::Tools,
     active: Option<&str>,
     frame: u64,
     busy: bool,
+    luma: bool,
     action: &mut Option<Action>,
     error: &mut Option<String>,
 ) {
     let ctx = ui.ctx().clone();
-    let key = |key: egui::Key| {
-        !ctx.wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key))
-    };
-    if ui
-        .add_enabled(
-            !busy && v.status.undo_depth > 0,
-            egui::Button::new("Deshacer"),
-        )
-        .clicked()
-    {
-        *action = Some(Action::Undo);
-    }
-    if ui
-        .add_enabled(
-            !busy && v.status.redo_depth > 0,
-            egui::Button::new("Rehacer"),
-        )
-        .clicked()
-    {
-        *action = Some(Action::Redo);
-    }
     let selection = tools.ids(active);
     let del = !busy && !selection.is_empty();
-    if ui
-        .add_enabled(del, egui::Button::new("Borrar"))
-        .on_hover_text("Supr · Incluye el audio vinculado")
-        .clicked()
-        || del && key(egui::Key::Delete)
+    let borrar = boton_icono(ui, del, false, "Borrar", IconoTimeline::Borrar, luma)
+        .on_hover_text("Borrar selección · Supr · Incluye el audio vinculado");
+    if borrar.clicked()
+        || del
+            && !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
     {
         match engine::selection_action(&v.document, &selection, None) {
             Ok(op) => *action = Some(op),
@@ -48,11 +290,11 @@ pub(super) fn bar(
         }
     }
     if selection.len() > 1 {
-        ui.small(format!("{} clips", selection.len()));
+        ui.small(format!("{}", selection.len()))
+            .on_hover_text(format!("{} clips seleccionados", selection.len()));
     }
-    if ui
-        .add_enabled(!busy, egui::Button::new("Cerrar hueco"))
-        .on_hover_text("Quita el espacio libre común en el cursor. Conserva la cama musical.")
+    if boton_icono(ui, !busy, false, "Cerrar hueco", IconoTimeline::CerrarHueco, luma)
+        .on_hover_text("Cerrar hueco · Quita el espacio libre común en el cursor. Conserva la cama musical.")
         .clicked()
     {
         let gap = engine::common_gaps(&v.document, true)
@@ -75,6 +317,7 @@ pub(super) fn drop_here(
     ui: &egui::Ui,
     v: &View,
     bin: &library::Library,
+    indice: &super::fluidez::Indice,
     track: &str,
     row: Rect,
     x0: f32,
@@ -87,19 +330,10 @@ pub(super) fn drop_here(
     if p.x < x0 || !row.intersect(ui.clip_rect()).contains(p) {
         return None;
     }
-    let seq = &v.document.sequence;
     let mut at = (((p.x - x0) / scale).round() as i64).clamp(0, studio::cut_room::end(v));
     if snap {
         let threshold = (8. / scale).ceil().clamp(1., 60.) as i64;
-        if let Some(edge) = seq
-            .tracks
-            .iter()
-            .flat_map(|t| &t.items)
-            .flat_map(|i| [i.timeline.start.ticks, i.timeline.end_exclusive.ticks])
-            .chain([0])
-            .filter(|&n| (at - n).abs() <= threshold)
-            .min_by_key(|&n| (at - n).abs())
-        {
+        if let Some(edge) = indice.borde_cercano(at, threshold, None) {
             at = edge;
         }
     }

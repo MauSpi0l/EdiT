@@ -10,10 +10,13 @@ pub fn transition_help(k:dissolve::Kind)->&'static str {
     match k {
         Dissolve=>"Mezcla gradualmente dos tomas. Útil para continuidad suave.",
         Wipe|Push|Slide=>"Desplaza o revela la toma siguiente mediante una dirección espacial.",
+        LumaWipe=>"Revela la toma siguiente ordenada por la luminancia de la saliente: primero las sombras (o las luces, espejado).",
+        Geodesic=>"Frente de revelado a velocidad propia constante desde el centro: acelera hacia los bordes (Corriente Geodésica).",
         Black=>"Pasa por negro para separar escenas.",
         Ink|Metaballs|Melt|Fog|Frost|Rain|Paper|Burn|Dust=>"Revela la siguiente toma con un patrón procedural. Ajusta diseño e intensidad.",
         Shatter|Drop|Hex|Strips=>"Divide la imagen en piezas y revela la toma siguiente.",
         Hole|Eclipse|Planet|Bokeh|Pane|Shock|Drum|Droste=>"Transformación óptica estilizada. Revisa el resultado sobre tus clips.",
+        Morphing=>"Transforma la forma saliente en la entrante con malla y zonas de cambio.",
         Slit|Echo|Ramp|Flow=>"Utiliza información temporal o análisis de movimiento. Requiere previsualización con medios reales.",
     }
 }
@@ -126,13 +129,13 @@ pub fn effect_library(ui:&mut Ui, enabled:bool,pinned:bool)->Option<clip_fx::Kin
 pub fn decision(ui:&mut Ui,label:&str,ready:bool,can_reject:bool)->(bool,bool){
     let mut keep=false;let mut reject=false;
     ui.horizontal_wrapped(|ui|{
-        ui.label(RichText::new(label).strong().color(crate::desktop_ui::tokens::ACCENT));
+        ui.label(RichText::new(label).strong().color(crate::desktop_ui::tokens::ACCENT_TEXT));
         keep=crate::desktop_components::action(ui,ready,"Sí, conservar",true).clicked();
         reject=ui.add_enabled(can_reject,egui::Button::new("No, deshacer")).clicked();
         if !ready{ui.colored_label(Color32::GRAY,"Mostrando el resultado…");}
     });(keep,reject)
 }
 #[test]fn catalogs_are_native(){
-    assert_eq!(dissolve::MENU.len(),30);assert_eq!(clip_fx::MENU.len(),38);
+    assert_eq!(dissolve::MENU.len(),33);assert_eq!(clip_fx::MENU.len(),38);
     assert!(clip_fx::MENU.iter().all(|(k,_)|Family::of(*k)!=Family::All));
 }

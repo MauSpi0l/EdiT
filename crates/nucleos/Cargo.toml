@@ -1,0 +1,13 @@
+[package]
+name = "douno-nucleos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Núcleos matemáticos compartidos de EdiT: video, audio, color/composición, inteligencia sin IA y sincronización, con caché por contenido y ejecución estilo Halide (tiling, fusión, work stealing, SIMD). Determinista, sin red, sin modelos."
+
+[dependencies]
+serde.workspace = true
+sha2.workspace = true
+serde_json.workspace = true
+douno-core.workspace = true

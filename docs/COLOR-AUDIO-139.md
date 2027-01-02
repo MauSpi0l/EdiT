@@ -23,7 +23,7 @@ El escritorio Rust usa el mismo proyecto, el mismo grafo PCM y la misma composic
 
 ## Verificación reproducible
 
-Con Rust 1.85, FFmpeg con libx264 y FFprobe disponibles, desde la raíz del proyecto
+Con Rust 1.95, FFmpeg con libx264 y FFprobe disponibles, desde la raíz del proyecto
 
 ```powershell
 cargo test --locked -p douno-studio --features desktop,native-audio,native-retime-audio --lib

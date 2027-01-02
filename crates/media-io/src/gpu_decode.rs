@@ -17,7 +17,7 @@ fn sample(path:&Path,w:u32,h:u32,n:usize,gpu:bool,cancel:&dyn Fn()->bool)->Resul
  if data.len()!=bytes{return Err("GPU admission sample length mismatch".into())}Ok((data,us))
 }
 fn compare(a:&[u8],b:&[u8])->Result<(u16,f64,bool)>{
- if a.is_empty()||a.len()!=b.len()||a.len()%8!=0{return Err("invalid paired RGBA64 sample".into())}
+ if a.is_empty()||a.len()!=b.len()||!a.len().is_multiple_of(8){return Err("invalid paired RGBA64 sample".into())}
  let(mut max,mut sum,mut opaque)=(0u16,0u64,true);
  for (a,b) in a.chunks_exact(8).zip(b.chunks_exact(8)){
   for c in 0..3{let i=c*2;let d=u16::from_le_bytes([a[i],a[i+1]]).abs_diff(u16::from_le_bytes([b[i],b[i+1]]));max=max.max(d);sum+=u64::from(d);}

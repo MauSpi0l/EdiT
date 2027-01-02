@@ -126,9 +126,9 @@ pub fn hdr_sei(codec:Codec,nal:&[u8])->Result<HdrSei>{
 fn avc_vui(b:&mut Bits<'_>)->Result<Vui>{
  let aspect_ratio=if b.read(1)?!=0{
   let id=b.read(8)?;
-  let a=match id{0=>None,255=>{let x=b.read(16)? as u16;let y=b.read(16)? as u16;if x==0||y==0{return Err("Invalid extended SAR".into());}Some((x,y))},
+  match id{0=>None,255=>{let x=b.read(16)? as u16;let y=b.read(16)? as u16;if x==0||y==0{return Err("Invalid extended SAR".into());}Some((x,y))},
   1..=16=>Some([(1,1),(12,11),(10,11),(16,11),(40,33),(24,11),(20,11),(32,11),(80,33),(18,11),(15,11),(64,33),(160,99),(4,3),(3,2),(2,1)][id as usize-1]),
-  _=>return Err("Reserved SAR".into())};a
+  _=>return Err("Reserved SAR".into())}
  }else{None};
  if b.read(1)?!=0{b.read(1)?;}
  let(mut full_range,mut color)=(None,None);
@@ -150,7 +150,7 @@ impl ParameterBank{
    }
   }
   if bank.pictures.is_empty()||bank.sequences.is_empty(){return Err("Missing parameter sets".into());}
-  for s in &bank.sequences{if let Some(v)=s.vps{if !bank.vps.iter().any(|x|x.0==v){return Err("Unresolved VPS".into());}}}
+  for s in &bank.sequences{if let Some(v)=s.vps&& !bank.vps.iter().any(|x|x.0==v){return Err("Unresolved VPS".into());}}
   for p in &bank.pictures{if !bank.sequences.iter().any(|s|s.id==p.sps){return Err("Unresolved SPS".into());}}
   Ok(bank)
  }
@@ -271,6 +271,6 @@ pub fn avc_idr_intra_header(nal:&[u8],s:&Sequence,p:&AvcPictureTools)->Result<Av
  let qp=26i32.checked_add(p.init_qp_minus26).and_then(|v|v.checked_add(b.se().ok()?)).ok_or("Invalid slice QP")?;
  let min_qp=-6*(s.luma_bits as i32-8);if !(min_qp..=51).contains(&qp){return Err("Slice QP outside depth".into());}
  let deblock_idc=if p.deblocking{let idc=bound(b.ue()?,2)?;if idc!=1{for _ in 0..2{if !(-6..=6).contains(&b.se()?){return Err("Invalid deblocking offset".into());}}}Some(idc)}else{None};
- if p.cabac{while b.position()%8!=0{if b.read(1)?!=1{return Err("Invalid CABAC alignment".into());}}}
+ if p.cabac{while !b.position().is_multiple_of(8){if b.read(1)?!=1{return Err("Invalid CABAC alignment".into());}}}
  Ok(AvcIntraHeader{identity,qp,deblock_idc,data_bit:b.position()})
 }

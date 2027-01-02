@@ -150,7 +150,7 @@ pub fn avc_deblock_normal(edge:[u16;6],bits:u8,alpha:u16,beta:u16,tc0:u16)->Resu
 impl Context{
  pub fn avc_init(m:i8,n:i8,qp:u8)->Result<Self>{
   if qp>51{return Err("Invalid CABAC QP".into());}
-  let pre=((i32::from(m)*i32::from(qp)>>4)+i32::from(n)).clamp(1,126);
+  let pre=(((i32::from(m)*i32::from(qp)) >> 4)+i32::from(n)).clamp(1,126);
   Ok(if pre<=63{Self{state:(63-pre)as u8,mps:false}}else{Self{state:(pre-64)as u8,mps:true}})
  }
  pub fn state(&self)->(u8,bool){(self.state,self.mps)}
@@ -182,7 +182,7 @@ impl Arithmetic<'_>{
   self.range-=lps;
   let bin=if self.offset>=self.range{
    self.offset-=self.range;self.range=lps;
-   let bin=!ctx.mps;if ctx.state==0{ctx.mps=!ctx.mps;}ctx.state=NEXT_LPS[ctx.state as usize];bin
+   let bin=!ctx.mps;if ctx.state==0{ctx.mps = !ctx.mps;}ctx.state=NEXT_LPS[ctx.state as usize];bin
   }else{ctx.state=if ctx.state==63{63}else{(ctx.state+1).min(62)};ctx.mps};
   while self.range<256{self.range<<=1;self.offset=(self.offset<<1)|self.next_bit()?;}
   Ok(bin)
@@ -437,7 +437,7 @@ pub fn hevc_inverse_dst4(coeff:[i32;16],bits:u8)->Result<[i32;16]>{
 /// Reconstruct a rectangular block directly in the destination plane.
 pub fn reconstruct_block(plane:&mut[u16],stride:usize,x:usize,y:usize,w:usize,h:usize,pred:&[u16],res:&[i32],bits:u8)->Result<()>{
  let max=peak(bits)?;
- if stride==0||plane.len()%stride!=0||w==0||h==0||w>64||h>64||x.checked_add(w).is_none_or(|z|z>stride)||y.checked_add(h).is_none_or(|z|z>plane.len()/stride)||pred.len()!=w*h||res.len()!=w*h||pred.iter().any(|&v|v>max){return Err("Invalid reconstruction block".into());}
+ if stride==0||!plane.len().is_multiple_of(stride)||w==0||h==0||w>64||h>64||x.checked_add(w).is_none_or(|z|z>stride)||y.checked_add(h).is_none_or(|z|z>plane.len()/stride)||pred.len()!=w*h||res.len()!=w*h||pred.iter().any(|&v|v>max){return Err("Invalid reconstruction block".into());}
  for j in 0..h{for i in 0..w{let k=j*w+i;plane[(y+j)*stride+x+i]=(i64::from(pred[k])+i64::from(res[k])).clamp(0,i64::from(max))as u16;}}
  Ok(())
 }

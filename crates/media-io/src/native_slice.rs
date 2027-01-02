@@ -15,7 +15,7 @@ pub fn decode_idr_pcm(nal:&[u8],s:&Sequence,p:&AvcPictureTools,macroblocks:u32)-
  let mut out=PcmSlice{first_mb:header.identity.first_mb,macroblocks,y:Vec::with_capacity(n*256),u:Vec::with_capacity(n*64),v:Vec::with_capacity(n*64)};
  for _ in 0..n{
   if b.ue()?!=25{return Err("Non-PCM macroblock not admitted".into());}
-  while b.position()%8!=0{if b.read(1)?!=0{return Err("Invalid I_PCM alignment".into());}}
+  while !b.position().is_multiple_of(8){if b.read(1)?!=0{return Err("Invalid I_PCM alignment".into());}}
   for _ in 0..256{out.y.push(b.read(s.luma_bits as u8)? as u16);}
   for _ in 0..64{out.u.push(b.read(s.chroma_bits as u8)? as u16);}
   for _ in 0..64{out.v.push(b.read(s.chroma_bits as u8)? as u16);}

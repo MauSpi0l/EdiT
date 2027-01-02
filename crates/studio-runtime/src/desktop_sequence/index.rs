@@ -130,10 +130,10 @@ impl Index {
  let mut changed=ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Buscar clip, rol o marcador")).changed();
  ui.horizontal_wrapped(|ui|{for (i,s) in ["Todo","Video","Gráficos","Audio","Marcas"].iter().enumerate(){changed|=ui.selectable_value(&mut self.kind,i,*s).changed();}});
  changed|=ui.checkbox(&mut self.group,"Agrupar por rol").changed();
- egui::ComboBox::from_id_salt("filter-role").selected_text(self.roles.labels.get(&self.filter).map_or("Todos los roles",|x|&x.name)).show_ui(ui,|ui|{
+ egui::ComboBox::from_id_salt("filter-role").selected_text(self.roles.labels.get(&self.filter).map_or("Todos los roles",|x|&x.name)).show_ui(ui,|ui| components::menu_acotado(ui, |ui| {
  changed|=ui.selectable_value(&mut self.filter,String::new(),"Todos los roles").changed();
  for k in self.roles.labels.keys(){changed|=ui.selectable_value(&mut self.filter,k.clone(),self.roles.path(k)).changed();}
- });
+ }));
  if changed{self.filter_rows()}
  let released=ui.input(|i|i.pointer.any_released());
  egui::ScrollArea::vertical().id_salt("index-rows").max_height(230.).show_rows(ui,23.,self.filtered.len(),|ui,range|{
@@ -176,7 +176,7 @@ impl Index {
                     .and_then(|k| self.roles.labels.get(k))
                     .map_or("WAV · mezcla completa", |r| &r.name),
             )
-            .show_ui(ui, |ui| {
+            .show_ui(ui, |ui| components::menu_acotado(ui, |ui| {
                 ui.selectable_value(stem, None, "WAV · mezcla completa");
                 for k in self.roles.labels.keys() {
                     if self
@@ -187,7 +187,7 @@ impl Index {
                         ui.selectable_value(stem, Some(k.clone()), self.roles.path(k));
                     }
                 }
-            });
+            }));
     }
 }
 

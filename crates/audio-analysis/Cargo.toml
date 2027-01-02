@@ -5,5 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 [dependencies]
+douno-nucleos.workspace = true
 douno-core.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

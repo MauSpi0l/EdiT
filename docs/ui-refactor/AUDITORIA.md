@@ -1,5 +1,8 @@
 # Auditoría de interfaz — Fase 0 (12-12-2026)
 
+> **Nota de obsolescencia (2026-12-28):** este documento describe la arquitectura dual Rust 1.85/1.95. Desde la migración a Rust 1.95.0 + edition 2024 hay un solo toolchain para todo el workspace; lo aquí descrito sobre convivencia/separación de toolchains ya no aplica. Se conserva como registro histórico. Ver docs/CORRIENTES.md.
+
+
 Estado: auditoría inicial; mapa de zonas pendiente de aprobación. Base propuesta: main, commit 090968bde932222987852e3dd9ef6d3fe6461b21. Rama aislada feat/ui-restyle. No se modifica código, dependencias, comportamiento ni otras ramas. Acento propuesto #F2B134, español como idioma existente. La referencia visual es un concepto, no captura del producto.
 
 ## Stack e inventario comprobado

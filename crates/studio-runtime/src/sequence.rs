@@ -17,6 +17,12 @@ struct Prepared {
     status: commands::Status,
     frames: u64,
     input_hash: String,
+    /// Mezcla/cues de escritorio journalados y pista aprobada, tal
+    /// como viven en el documento de esta revisión: el MP4 los
+    /// incluye (mezcla que manda, subtítulos como pista mov_text).
+    mezcla_journal: Option<sequence_audio::Mix>,
+    cues_journal: Option<super::mezcla_cues::Cues>,
+    pista: Option<super::primitivas::PistaGuardada>,
 }
 fn span(item: &Item) -> Result<(u64,u64)> {
     Ok((item.timeline.start.ticks.try_into()?,
@@ -56,6 +62,13 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
     let mut latest=0;
     let mut video_count=0;
     let roles=crate::roles::Roles::load(&doc)?;
+    let primitivas=super::primitivas::read(&doc)?;
+    // Con τ aplicado, el diálogo lo estira la mezcla journalada
+    // (WSOLA): la ruta legacy de shots no sabe hacerlo, así que el
+    // audio es standalone y el freeze_reverse del plan sí puede
+    // convivir con diálogo vinculado (su retime de audio existe).
+    let estiramiento=super::primitivas::estiramiento(&doc)?;
+    if estiramiento.is_some(){standalone_audio=true;}
     let mut geometry_cache=BTreeMap::new();
     for track in &seq.tracks {
         r.check()?;
@@ -121,6 +134,47 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
                         }
                         }
                     }
+                    // Primitivas journaladas del clip: se consumen aquí o se
+                    // rechazan; nunca se descartan en silencio.
+                    for r in primitivas.iter().filter(|r|r.enabled&&r.item.as_deref()==Some(i.id.as_str())){
+                        match r.clase.as_str(){
+                            "keying"=>{
+                                let l=style.layers.entry(next).or_default();
+                                if l.keyer.is_some()||l.chroma.is_some(){return Err(err("Keying duplicado o en conflicto con chroma"))}
+                                l.keyer=Some(serde_json::from_value(r.payload.clone())?);
+                            }
+                            "feather_mask"=>{
+                                let l=style.layers.entry(next).or_default();
+                                if l.feather_mask.is_some()||l.roto.is_some()||l.raster_mask.is_some()||l.contour_mask.is_some()||l.temporal_mask.is_some(){return Err(err("Máscara feather en conflicto con otra máscara del clip"))}
+                                l.feather_mask=Some(serde_json::from_value(r.payload.clone())?);
+                            }
+                            "tracked_mask"=>{
+                                let m:linear::tracked_mask::TrackedMask=serde_json::from_value(r.payload.clone())?;
+                                if !m.valid()||m.steps.len() as u64!=n{return Err(err("Máscara trackeada no cubre el clip frame a frame"))}
+                                let l=style.layers.entry(next).or_default();
+                                if l.tracked_mask.is_some()||l.feather_mask.is_some()||l.roto.is_some()||l.raster_mask.is_some()||l.contour_mask.is_some()||l.temporal_mask.is_some(){return Err(err("Máscara trackeada en conflicto con otra máscara del clip"))}
+                                l.tracked_mask=Some(m);
+                            }
+                            "stabilization"=>{
+                                #[derive(serde::Deserialize)]
+                                struct Estab{offsets:Vec<[i32;2]>,zoom_ppm:u32}
+                                let e:Estab=serde_json::from_value(r.payload.clone())?;
+                                let l=style.layers.entry(next).or_default();
+                                if l.stabilization.is_some(){return Err(err("Estabilización duplicada: motion y primitiva"))}
+                                l.stabilization=Some(linear::layer_fx::Stabilizer{start_sample:start,offsets:e.offsets,zoom_ppm:e.zoom_ppm});
+                            }
+                            "freeze_reverse"=>{
+                                if estiramiento.is_none()&&i.linked_group.is_some()&&seq.tracks.iter().filter(|t|t.role==Role::Dialogue).flat_map(|t|&t.items).any(|a|a.linked_group==i.linked_group){return Err(err("Freeze/reverse con diálogo vinculado requiere retime de audio; separa el diálogo primero"))}
+                                let ramp:linear::retime::Ramp=serde_json::from_value(r.payload.clone())?;
+                                ramp.validate()?;
+                                if style.retime.insert(next,ramp).is_some(){return Err(err("Retime duplicado"))}
+                            }
+                            // tracking: semilla+evidencia de análisis; la
+                            // máscara resultante entra como temporal_mask.
+                            // transition: ya consumida vía bridges.
+                            _=>{}
+                        }
+                    }
                     if !roles.enabled(&i.id,&track.role){let l=style.layers.entry(next).or_default();l.opacity=0.;l.opacity_keys.clear();}
                     clips.push(core::Clip{id:next,asset_id:id.clone(),start_frame:at,frames:n,source_start:start,locked:i.locked});
                     next+=1; video_count+=1; latest=latest.max(at+n);
@@ -165,11 +219,34 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
                     let title_style=commands::title_style(&doc,&i.id)?;if (if title_style.is_some(){!(3..=600).contains(&n)}else{n<read_frames(&s.title)})||s.title.chars().count()>80||s.title.chars().any(char::is_control)||!matches!(s.template.as_str(),"rise"|"slide"|"center") {return Err(err("Unsupported title interval or template"))}
                     let before=style.motion.layers.len();
                     typography::append_styled(&original,&s,w,h,&mut style.motion,title_style.as_ref())?;
+                    // Keyframes journalados del título, evaluados en
+                    // τ(t) del clip dueño (freeze congela, reverse
+                    // retrocede): sin título espacial se hornean en las
+                    // capas locales; con título espacial la transformada
+                    // animada entra en la malla (Animation), no se
+                    // hornea en capas que la extrusión muestrea una vez.
+                    let kf:Vec<_>=primitivas.iter().filter(|r|r.enabled&&r.clase=="title_keyframes"&&r.item.as_deref()==Some(i.id.as_str())).collect();
+                    if kf.len()>1{return Err(err("Keyframes de título duplicados"))}
+                    let mut kf_espacial=None;
+                    if let Some(r)=kf.first(){
+                        let keys:linear::title_keyframes::TitleKeyframes=serde_json::from_value(r.payload.clone())?;
+                        let (owner_at,_)=span(owner)?;
+                        let offset=at.checked_sub(owner_at).ok_or("Title starts before its owner clip")?;
+                        let ramp=primitivas.iter().find(|p|p.enabled&&p.clase=="freeze_reverse"&&p.item.as_deref()==Some(owner.id.as_str())).map(|p|serde_json::from_value::<linear::retime::Ramp>(p.payload.clone())).transpose()?;
+                        let tau0=ramp.as_ref().map_or(0.,|r|r.integral(offset as f64));
+                        let tau_of=|f:u64|ramp.as_ref().map_or(f as f64,|r|r.integral((offset+f) as f64)-tau0);
+                        if title_style.as_ref().is_some_and(|s|s.spatial.is_some()){
+                            if !keys.valid(Some(n)){return Err(err("Keyframes de título espacial fuera de duración"))}
+                            kf_espacial=Some((keys,(0..n).map(|f|(tau_of(f)*1000.).round() as i64).collect::<Vec<_>>()));
+                        }else{
+                            keys.apply_to_layers(&mut style.motion.layers[before..],n,tau_of)?;
+                        }
+                    }
                     for layer in &mut style.motion.layers[before..] {
                         if layer.end!=n {return Err(err("Title duration differs from its explicit range"))}
                         layer.start+=at; layer.end+=at;
                     }
-                    if let Some(cfg)=title_style.as_ref().filter(|s|s.spatial.is_some()){let t=linear::spatial_title::Title::from_layers(&style.motion.layers[before..],cfg.spatial.as_ref().unwrap(),cfg.rgb,cfg.opacity)?;style.spatial_titles.push(t);for layer in &mut style.motion.layers[before..]{layer.opacity=douno_motion_graphics::Scalar::Constant(0.);}}
+                    if let Some(cfg)=title_style.as_ref().filter(|s|s.spatial.is_some()){let mut t=linear::spatial_title::Title::from_layers(&style.motion.layers[before..],cfg.spatial.as_ref().unwrap(),cfg.rgb,cfg.opacity)?;if let Some((keys,tau_milli))=kf_espacial.take(){t=t.with_tau(keys,tau_milli)?;}style.spatial_titles.push(t);for layer in &mut style.motion.layers[before..]{layer.opacity=douno_motion_graphics::Scalar::Constant(0.);}}
                     groups.push(super::graphic_pick::Binding{id:i.id.clone(),layers:before..style.motion.layers.len(),spatial:title_style.as_ref().filter(|s|s.spatial.is_some()).map(|_|style.spatial_titles.len()-1)});
                     for fx_id in &i.effects{let fx=doc.effects.get(fx_id).ok_or("Missing graphic matte")?;if fx.domain=="title_style_v1"{continue}if fx.owner!=i.id||fx.domain!="graphic_matte_v1"||fx.digest!=key(&fx.parameters)?{return Err(err("Invalid graphic effect"))}let op:commands::Edit=serde_json::from_value(fx.parameters.clone())?;commands::graphic_matte_binding(&doc,&op)?;let commands::Edit::SetGraphicMatte{mask,inside,first,..}=op else{return Err(err("Invalid graphic matte operation"))};let dims=if let Some(v)=geometry_cache.get(asset){*v}else{let v=source_geometry(r,Path::new(&s.path),hdr.is_none()&&original.assume_sdr)?;geometry_cache.insert(asset.clone(),v);v};style.graphic_mattes.push(linear::graphic_matte::GraphicMatte{layers:style.motion.layers[before..].iter().map(|l|l.id.clone()).collect(),start:u64::try_from(owner.timeline.start.ticks)?.checked_add(first).ok_or("Graphic matte range overflow")?,mask,source_size:dims.map(|v|v as u32),cover:original.fit=="cover",inside});}
                 }
@@ -181,15 +258,44 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
     // The native look is a sequence-wide transform, not a per-shot transcode.
     let name=match original.look.as_str() {"neutral"=>None,"editorial"=>Some("editorial"),"vivid"=>Some("vivid"),"mono"=>Some("noir"),"warm"=>Some("golden"),_=>return Err(err("Unknown look"))};
     if let Some(name)=name {style.color_layers=linear::looks::catalog()?.into_iter().find(|p|p.id==name).ok_or_else(||err("Native look missing"))?.layers;}
+    // Panel VFX · Motion: sólidos, plantillas y expresiones journaladas
+    // se componen en la misma escena motion (preview = export).
+    style.motion.layers.extend(super::panel::capas_de_registros(&primitivas,frames)?);
+    // Escenas 3D journaladas: misma preparación preview/export.
+    style.escenas3d.extend(super::panel3d::escenas_de_registros(&primitivas,frames)?);
+    // Etapas finales de cuadro completo (mismo Engine en preview,
+    // proof y entrega SDR): pipeline de color journalado, plugins
+    // WASM journalados y splats con cámara interpolada por cuadro.
+    // En entrega HDR PQ el pipeline (trim→SDR) y el plugin (contrato
+    // RGB8 SDR) se abstienen nombrados: no se aplican ni se
+    // descartan en silencio sobre el máster PQ. Los splats en HDR
+    // conservan la escena horneada al ángulo inicial, declarado.
+    style.pipeline_color=super::timeline_color::pipeline_render(&doc)?;
+    style.plugins_wasm=super::plugin_wasm_journal::capas_de_registros(&primitivas,frames)?;
+    style.composiciones=super::comp_espacial::composiciones_de_registros(&primitivas,frames)?;
+    if hdr.is_some()&&(style.pipeline_color.is_some()||!style.plugins_wasm.is_empty()||!style.composiciones.is_empty()){
+        return Err(err("Pipeline de color/plugin WASM journalados son etapas finales SDR; la entrega HDR PQ se abstiene nombrándolo: entrega SDR o retira la etapa del montaje"));
+    }
+    if hdr.is_some(){
+        for r in primitivas.iter().filter(|r|r.enabled&&r.clase=="splats"){
+            let pieza:super::superficie_splats::PiezaSplats=serde_json::from_value(r.payload.clone())?;
+            style.escenas3d.push(super::superficie_splats::escena_de_pieza(&pieza)?);
+        }
+    }else{
+        style.capas_splats=super::superficie_splats::capas_de_registros(&primitivas,frames)?;
+    }
     let adjustment_layers=super::timeline_color::layers(&doc)?;if hdr.is_some()&&!adjustment_layers.is_empty(){return Err(err("Timeline adjustment layers currently require SDR"))}style.color_layers.extend(adjustment_layers);super::timeline_color::film(&doc)?.apply(&mut style)?;super::timeline_color::apply_cameras(&doc,&mut style)?;
     style.scene_program=match scene_override{Some(p)=>p,None=>super::timeline_color::scene(&doc)?};style.validate()?;if let Some(cfg)=hdr{linear::hdr_pipeline::check_style(cfg,&style)?;}
-    let timeline=core::Project{schema:core::SCHEMA,seed:0,tone:original.tone.clone(),profile:seq.profile.clone(),music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"sequence-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:assets.into_values().collect(),tracks,commands:vec![],notes:vec![]};
+    let timeline=core::Project{schema:core::SCHEMA,seed:0,tone:original.tone.clone(),profile:seq.profile.clone(),music:PathBuf::new(),music_map:core::MusicMap{schema:core::SCHEMA,hash:String::new(),analyzer:"sequence-adapter".into(),sample_rate:core::SR,duration:0,bpm:None,confidence:0.,meter_candidate:None,beats:vec![],energy:vec![],sections:vec![]},assets:assets.into_values().collect(),tracks,commands:vec![],notes:vec![],params:Default::default()};
     // Reject ambiguous audio start timestamps rather than quietly shifting dialogue.
     if !dialogue.is_empty() {
         let e=if let Some(cfg)=hdr{linear::Engine::new_hdr(&timeline,&style,linear::budget_default(),cfg)?}else{linear::Engine::new_tiled(&timeline,&style,None,linear::budget_default(),original.assume_sdr)?};
         for (_,s) in &dialogue {if e.audio_aligned(&s.sha256)!=Some(true){return Err(err("Dialogue source A/V origins differ or are unknown; conform or sync explicitly"))}}
     }
-    Ok(Prepared{groups,timeline,style,original,dialogue,dialogue_tracks,standalone_audio,status,frames,input_hash})
+    let mezcla_journal=super::mezcla_cues::mezcla(&doc)?;
+    let cues_journal=super::mezcla_cues::cues(&doc)?;
+    let pista=super::primitivas::pista_subtitulos(&doc)?;
+    Ok(Prepared{groups,timeline,style,original,dialogue,dialogue_tracks,standalone_audio,status,frames,input_hash,mezcla_journal,cues_journal,pista})
 }
 pub fn proof(journal:&Path,frame:u64,side:u32,out:&Path,r:&Runner)->Result<Value>{
     let p=prepare(journal,r)?;
@@ -233,6 +339,25 @@ pub fn render_program(
     render_mode(journal, out, cache, r, budget_mib, Some(expected), hdr,
         Some((&program, blocks, block_budget_mib)))
 }
+/// SRT + idioma + informe de subtítulos para el mux MP4, desde el
+/// journal de esta revisión. `None` si no hay cues ni pista.
+fn subtitulos_para_mp4(p:&Prepared)->Result<Option<(String,String,Value)>>{
+    if let Some(cues)=&p.cues_journal{
+        let (srt,muxados,excluidos,recortados,error)=super::mezcla_cues::srt_de_cues(cues,p.timeline.profile.fps,p.frames as i64)?;
+        if muxados==0{
+            return Ok(Some((String::new(),"und".into(),json!({"ruta":"pista_mov_text","origen":"cues_escritorio_journal","cues":0,"excluidos_fuera_de_secuencia":excluidos,"nota":"todos los cues caen fuera de la secuencia: sin pista en el MP4, declarado"}))));
+        }
+        let mut perdidas=vec!["texto plano y tiempos: el panel no guarda estilo por cue".to_string()];
+        if p.pista.is_some(){perdidas.push("la pista aprobada del documento no se muxea: esta ruta lleva una sola pista y mandan los cues de escritorio journalados".into());}
+        return Ok(Some((srt,"und".into(),json!({"ruta":"pista_mov_text","origen":"cues_escritorio_journal","cues":muxados,"excluidos_fuera_de_secuencia":excluidos,"recortados_al_fin":recortados,"error_max_muestras_48k":error,"precision_contenedor_ms":1,"perdidas_declaradas":perdidas}))));
+    }
+    if let Some(guardada)=&p.pista{
+        let (srt,perdidas,error)=super::primitivas::srt_de_pista_para_entrega(&guardada.pista)?;
+        let idioma=guardada.pista.idioma.as_deref().filter(|i|(2..=3).contains(&i.len())&&i.bytes().all(|b|b.is_ascii_alphabetic())).unwrap_or("und").to_string();
+        return Ok(Some((srt,idioma,json!({"ruta":"pista_mov_text","origen":"pista_aprobada_journal","registro":guardada.origen,"digest":guardada.digest,"cues":guardada.pista.cues.len(),"error_max_muestras_48k":error,"precision_contenedor_ms":1,"perdidas_declaradas":perdidas}))));
+    }
+    Ok(None)
+}
 fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expected:Option<(u64,String)>,hdr:Option<&linear::hdr_delivery::Settings>,native:Option<(&sequence_audio::Mix,&Path,u64)>)->Result<Value>{
     if out.exists()||out.extension().and_then(|v|v.to_str())!=Some("mp4")||!(64..=32768).contains(&budget_mib){return Err(err("New MP4 and valid cache budget required"))}
     let p=prepare_mode(journal,r,hdr)?;
@@ -240,6 +365,23 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     if expected.is_some_and(|(rev,hash)|rev!=p.status.revision||hash!=p.status.document_sha256){return Err(err("Journal changed; reload before delivery"))}
     let clock=timebase::Clock::new(p.timeline.profile.fps)?;let samples=clock.boundary(p.frames)?;
     let scratch=Temp::new(parent(out))?;let t=&scratch.0;
+    // La mezcla journalada manda en el MP4: si el documento trae
+    // mezcla de escritorio, la ruta nativa debe renderizar esa y no
+    // otra en silencio (el escritorio la journala antes de exportar;
+    // una mezcla explícita distinta se abstiene con motivo). La ruta
+    // legacy no sabe aplicarla: también se abstiene.
+    let mezcla_origen=match (&p.mezcla_journal,&native){
+        (Some(journal),Some((mix,_,_)))=>{
+            let sin_solo=|m:&sequence_audio::Mix|{let mut m=super::mezcla_cues::mezcla_canonica(m);for t in m.tracks.values_mut(){t.solo=false;}m};
+            if serde_json::to_value(sin_solo(journal))?!=serde_json::to_value(sin_solo(mix))?{
+                return Err(err("Abstención de export: la mezcla pedida difiere de la journalada en el documento; guarda la mezcla en el montaje (journal) o retira la journalada, no se exporta otra en silencio"));
+            }
+            "journal"
+        }
+        (Some(_),None)=>return Err(err("Abstención de export: el documento trae mezcla journalada y la ruta legacy no la aplica; usa la entrega con mezcla (sequence-render-mixed / Exportar MP4 del escritorio)")),
+        (None,Some(_))=>"explicita_sin_journal",
+        (None,None)=>"legacy_sin_mezcla_journalada",
+    };
     let mut native_report=None;
     if let Some((mix,blocks,budget))=native{
         let mut mix=mix.clone();
@@ -254,7 +396,7 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     let cache=fs::canonicalize(cache)?;
     let (w,h)=(p.timeline.profile.width,p.timeline.profile.height);
     // Keep a single compositor and encoder for the entire authored timeline.
-    if let Some(cfg)=hdr{connector::encode_hdr_timeline(&p.timeline,&p.style,p.frames,t,r,cfg)?;}else{connector::encode_timeline(&p.timeline,&p.style,p.original.assume_sdr,p.frames,t,r)?;}
+    let informe_etapas=if let Some(cfg)=hdr{connector::encode_hdr_timeline(&p.timeline,&p.style,p.frames,t,r,cfg)?;}else{connector::encode_timeline(&p.timeline,&p.style,p.original.assume_sdr,p.frames,t,r)?;};
     verify(r,&t.join("video.mp4"),p.frames,w,h)?;
     let mut hits=0usize;
     let mut norm=if let Some(rep)=&native_report{
@@ -278,17 +420,56 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     if pcm.metadata()?.len()!=samples*8{return Err(err("Dialogue timeline exceeds duration"))}
     drop(pcm);
     audio_mix::master(&p.original,p.frames,t,r)?};
-    if fs::metadata(t.join("master.raw"))?.len()!=samples*8{return Err(err("Master PCM length mismatch"))}
-    r.ff(ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac","2","-i","master.raw","-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a","192k","-movflags","+faststart","final.mp4"]),Some(t),false)?;
+    let audio_channels=native_report.as_ref().and_then(|rep|rep["channels"].as_u64()).unwrap_or(2);
+    if !matches!(audio_channels,2|6){return Err(err("Master PCM channel count unsupported"))}
+    if fs::metadata(t.join("master.raw"))?.len()!=samples*audio_channels*4{return Err(err("Master PCM length mismatch"))}
+    // Codificación AAC del PCM nativo: FFmpeg solo codifica/muxa, la
+    // mezcla ya viene del BusGraph (5.1(side) si el mix es 5.1).
+    // Subtítulos del journal como pista mov_text (ruta real de este
+    // mux: el vídeo va en copy, quemarlos exigiría recomponer; la
+    // pista lleva texto y tiempos, declarado en el informe). Los
+    // cues de escritorio mandan sobre la pista aprobada si conviven
+    // (una sola pista en esta ruta), también declarado.
+    let subtitulos=subtitulos_para_mp4(&p)?;
+    let (ac,layout,bitrate)=if audio_channels==6{("6","5.1(side)","384k")}else{("2","stereo","192k")};
+    let mut args=ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac",ac,"-channel_layout",layout,"-i","master.raw"]);
+    let con_pista=subtitulos.as_ref().is_some_and(|(srt,_,_)|!srt.is_empty());
+    if con_pista{
+        fs::write(t.join("subtitulos.srt"),&subtitulos.as_ref().unwrap().0)?;
+        args.extend(ss(&["-i","subtitulos.srt"]));
+    }
+    args.extend(ss(&["-map","0:v:0","-map","1:a:0"]));
+    if con_pista{
+        let idioma=&subtitulos.as_ref().unwrap().1;
+        args.extend(ss(&["-map","2:s:0","-c:s","mov_text","-metadata:s:s:0",&format!("language={idioma}")]));
+    }
+    args.extend(ss(&["-c:v","copy","-c:a","aac","-b:a",bitrate,"-movflags","+faststart","final.mp4"]));
+    r.ff(args,Some(t),false)?;
     let finalp=t.join("final.mp4");
     let info=verify(r,&finalp,p.frames,w,h)?;
+    let subtitulos_informe=match &subtitulos{
+        Some((_,_,informe)) if con_pista=>{
+            let stream=info["streams"].as_array().and_then(|a|a.iter().find(|s|s["codec_type"]=="subtitle"))
+                .ok_or("MP4 sin pista de subtítulos tras muxear mov_text")?;
+            if stream["codec_name"]!="mov_text"{return Err(err(format!("Pista de subtítulos no es mov_text: {stream}")))}
+            let mut informe=informe.clone();
+            informe["codec_verificado"]="mov_text".into();
+            informe
+        }
+        Some((_,_,informe))=>informe.clone(),
+        None=>json!({"ruta":"sin_subtitulos_en_journal","cues":0}),
+    };
     if hdr.is_some(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt2020"||v["color_space"]!="bt2020nc"||v["color_transfer"]!="smpte2084"||v["pix_fmt"]!="yuv420p10le"||v["color_range"]!="tv"{return Err(err(format!("HDR final tags invalid: {v}")))}}
     if hdr.is_none(){let v=stream(&info,"video")?;if v["color_primaries"]!="bt709"||v["color_space"]!="bt709"||v["color_transfer"]!="bt709"||v["color_range"]!="tv"{return Err(err(format!("SDR final tags invalid: {v}")))}}
     let period=f64::from(clock.rate.den)/f64::from(clock.rate.num);let dur=p.frames as f64*period;
     let video=stream(&info,"video")?;let (rn,rd)=video["avg_frame_rate"].as_str().and_then(|s|s.split_once('/')).ok_or("Missing encoded frame rate")?;if core::Rational::new(rn.parse()?,rd.parse()?)?.reduced()!=clock.rate{return Err(err("Encoded rate differs from sequence"))}
     let vd=num(&video["duration"]).ok_or_else(||err("Missing video duration"))?;
-    let ad=num(&stream(&info,"audio")?["duration"]).ok_or_else(||err("Missing audio duration"))?;
+    let audio_stream=stream(&info,"audio")?;
+    let ad=num(&audio_stream["duration"]).ok_or_else(||err("Missing audio duration"))?;
     if (vd-dur).abs()>period+0.002||(ad-dur).abs()>0.04{return Err(err("Audio/video duration mismatch"))}
+    if audio_stream["channels"].as_u64()!=Some(audio_channels)||audio_stream["sample_rate"]!="48000"{return Err(err(format!("Final audio channels/layout mismatch: {audio_stream}")))}
+    let audio_layout=audio_stream["channel_layout"].as_str().unwrap_or("").to_string();
+    if audio_channels==6&&!audio_layout.contains("5.1"){return Err(err(format!("Final 5.1 layout not verified: {audio_layout}")))}
     if norm["status"]=="applied" {
         let m=loud(r,&finalp)?;let l=num(&m["input_i"]);let tp=num(&m["input_tp"]);
         norm=json!({"status":if l.is_some_and(|x|(x+16.).abs()<=1.)&&tp.is_some_and(|x|x<=-1.3){"verified"}else{"outside_target"},"output_lufs":l,"output_dbtp":tp});
@@ -298,12 +479,12 @@ fn render_mode(journal:&Path,out:&Path,cache:&Path,r:&Runner,budget_mib:u64,expe
     let sha=hash(&finalp)?;
     let pcm_sha=hash(&t.join("master.raw"))?;
     if let Some(rep)=&native_report{
-        if rep["mix"]["output_sha256"].as_str()!=Some(pcm_sha.as_str()){return Err(err("Native PCM master hash mismatch"))}
+        if sequence_audio::output_sha256(&rep)!=Some(pcm_sha.as_str()){return Err(err("Native PCM master hash mismatch"))}
         let current=commands::status(journal)?;
         if current.revision!=p.status.revision||current.document_sha256!=p.status.document_sha256{return Err(err("Journal changed during native MP4 export"))}
     }
     r.check()?;fs::hard_link(finalp,out)?;
-    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"dialogue_tracks":p.dialogue_tracks,"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"legacy_master"},"native_mix":native_report,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr,"color_tags_verified":true,"color_tags":{"primaries":video["color_primaries"],"transfer":video["color_transfer"],"matrix":video["color_space"],"range":video["color_range"],"pixel_format":video["pix_fmt"]}}))
+    Ok(json!({"revision":p.status.revision,"document_sha256":p.status.document_sha256,"input_sha256":p.input_hash,"frames":p.frames,"fps":clock.rate,"samples_per_channel":samples,"video_tracks":p.timeline.tracks.len(),"dialogue_tracks":p.dialogue_tracks,"audio_cache_hits":hits,"sha256":sha,"master_pcm_sha256":pcm_sha,"normalization":norm,"audio_provider":if native_report.is_some(){"native_range_graph"}else{"native_bus_graph_premix"},"audio_channels":audio_channels,"audio_layout":audio_layout,"mezcla_origen":mezcla_origen,"subtitulos":subtitulos_informe,"native_mix":native_report,"etapas_finales":informe_etapas,"provider":if hdr.is_some(){"native_pq_sequence_cpu"}else{"native_sdr_sequence_cpu"},"hdr_settings":hdr,"color_tags_verified":true,"color_tags":{"primaries":video["color_primaries"],"transfer":video["color_transfer"],"matrix":video["color_space"],"range":video["color_range"],"pixel_format":video["pix_fmt"]}}))
 }
 
 /// Prepare exactly the revision requested by the monitor; never display a newer revision under an old label.
@@ -859,6 +1040,11 @@ fn color_preview_inner(j:&Path,request:&commands::Request,frame:u64,r:&Runner,im
    let n=super::timeline_color::layers(&doc)?.len();let keep=style.color_layers.len().checked_sub(n).ok_or("Color stack mismatch")?;
    style.color_layers.truncate(keep);style.color_layers.extend(super::timeline_color::layers(&proposed)?);
   },
+  commands::Edit::MoveTimelineColor{..}|commands::Edit::DuplicateTimelineColor{..}|commands::Edit::RemoveTimelineColor{..}=>{
+   inside=super::timeline_color::read(&doc)?.iter().chain(super::timeline_color::read(&proposed)?.iter()).any(|a|frame>=a.start&&frame<a.end);
+   let n=super::timeline_color::layers(&doc)?.len();let keep=style.color_layers.len().checked_sub(n).ok_or("Color stack mismatch")?;
+   style.color_layers.truncate(keep);style.color_layers.extend(super::timeline_color::layers(&proposed)?);
+  },
   commands::Edit::SetCameraGroup{..}|commands::Edit::RemoveCameraGroup{..}=>{inside=frame<p.frames;super::timeline_color::apply_cameras(&proposed,&mut style)?;},
   commands::Edit::SetFilmFinish{finish}=>{inside=frame<p.frames;finish.apply(&mut style)?;},
   _=>return Err(err("Expected clip or sequence color edit"))
@@ -893,7 +1079,8 @@ pub fn chromium_delivery(journal:&Path,q:&chromium_layers::Request,exe:&Path,cfg
  mix.expected_revision=Some(q.revision);mix.expected_document_sha256=Some(q.document_sha256.clone());
  let audio=sequence_audio::render(journal,&dir.join("master.raw"),cache,0,samples,&mix,r,2048)?;
  let pcm_sha=hash(&dir.join("master.raw"))?;
- if audio["input_sha256"]!=p.input_hash||audio["mix"]["output_sha256"]!=pcm_sha||fs::metadata(dir.join("master.raw"))?.len()!=samples*8{return Err(err("PCM source/length/hash mismatch"))}
+ let audio_channels=mix.channels() as u64;
+ if audio["input_sha256"]!=p.input_hash||sequence_audio::output_sha256(&audio)!=Some(pcm_sha.as_str())||fs::metadata(dir.join("master.raw"))?.len()!=samples*audio_channels*4{return Err(err("PCM source/length/hash mismatch"))}
  let mut windows=chromium_layers::DeliveryWindows::new(q,&doc,exe)?;
  let encoder_bytes=u64::from(q.width)*u64::from(q.height)*6;let budget=linear::budget_default().checked_sub(encoder_bytes).ok_or("Encoder buffer exceeds budget")?;
  let mut engine=linear::Engine::new_hdr(&p.timeline,&p.style,budget,cfg)?;
@@ -917,7 +1104,8 @@ pub fn chromium_delivery(journal:&Path,q:&chromium_layers::Request,exe:&Path,cfg
  })?;
  let encode_ms=render_timer.elapsed().as_millis();
  engine.verify_sources()?;windows.verify()?;
- r.ff(ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac","2","-i","master.raw","-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a","192k","-movflags","+faststart+write_colr","final.mp4"]),Some(dir),false)?;
+ let (ac,layout,bitrate)=if audio_channels==6{("6","5.1(side)","384k")}else{("2","stereo","192k")};
+ r.ff(ss(&["-i","video.mp4","-f","f32le","-ar","48000","-ac",ac,"-channel_layout",layout,"-i","master.raw","-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a",bitrate,"-movflags","+faststart+write_colr","final.mp4"]),Some(dir),false)?;
  let finalp=dir.join("final.mp4");let info=verify(r,&finalp,p.frames,q.width,q.height)?;
  let v=stream(&info,"video")?;let (prim,tr,mat)=target.tags();
  if v["codec_name"]!="hevc"||v["pix_fmt"]!="yuv420p10le"||v["color_primaries"]!=prim||v["color_transfer"]!=tr||v["color_space"]!=mat||v["color_range"]!="tv"{return Err(err(format!("Delivery signal tags failed: {v}")))}
@@ -926,7 +1114,7 @@ pub fn chromium_delivery(journal:&Path,q:&chromium_layers::Request,exe:&Path,cfg
  let duration=p.frames as f64*f64::from(clock.rate.den)/f64::from(clock.rate.num);
  let vd=num(&v["duration"]).ok_or("Missing video duration")?;let a=stream(&info,"audio")?;
  let ad=num(&a["duration"]).ok_or("Missing audio duration")?;
- if (vd-duration).abs()>0.002||(ad-duration).abs()>0.04||a["sample_rate"]!="48000"||a["channels"]!=2{return Err(err("Delivery A/V duration or format mismatch"))}
+ if (vd-duration).abs()>0.002||(ad-duration).abs()>0.04||a["sample_rate"]!="48000"||a["channels"].as_u64()!=Some(audio_channels)||(audio_channels==6&&!a["channel_layout"].as_str().unwrap_or("").contains("5.1")){return Err(err("Delivery A/V duration or format mismatch"))}
  let(end_doc,_,end)=commands::render_snapshot(journal)?;
  if end.revision!=q.revision||end.document_sha256!=q.document_sha256||end_doc.dependencies_sha256!=p.input_hash||fingerprint(&p.original)?!=p.input_hash{return Err(err("Delivery dependencies changed"))}
  r.check()?;let sha=hash(&finalp)?;
@@ -1044,8 +1232,28 @@ impl GraphicLease{
   let Source::Composition(c)=&item.source else{return Err(err("Expected title composition"))};let comp=d.sequence.compositions.get(c).ok_or("Missing title composition")?;
   let (at,n)=span(item)?;let mut shot=self.original.shots.first().ok_or("Missing source project")?.clone();shot.id=id.clone();shot.title=comp.text.clone();shot.template=comp.template.clone();shot.frames=n;
   let mut scene=douno_motion_graphics::Scene::default();if let Some((bytes,digest))=&self.font_bytes{typography::append_styled_verified(&shot,d.sequence.profile.width,d.sequence.profile.height,&mut scene,Some(style),bytes,digest)?;}else{typography::append_styled(&self.original,&shot,d.sequence.profile.width,d.sequence.profile.height,&mut scene,Some(style))?;}
+  // Keyframes journalados del título: el draft reconstruye las capas,
+  // así que reaplica la transformada (horneada o en la malla espacial)
+  // en τ(t) del clip dueño en vez de perderla en la vista previa.
+  let primitivas=super::primitivas::read(&d)?;
+  let mut kf_espacial=None;
+  if let Some(r)=primitivas.iter().find(|r|r.enabled&&r.clase=="title_keyframes"&&r.item.as_deref()==Some(id.as_str())){
+   let keys:linear::title_keyframes::TitleKeyframes=serde_json::from_value(r.payload.clone())?;
+   let owner=d.sequence.tracks.iter().filter(|t|t.role==Role::Video).flat_map(|t|&t.items).find(|v|v.id==comp.owner).ok_or("Missing title owner")?;
+   let (owner_at,_)=span(owner)?;
+   let offset=at.checked_sub(owner_at).ok_or("Title starts before its owner clip")?;
+   let ramp=primitivas.iter().find(|p|p.enabled&&p.clase=="freeze_reverse"&&p.item.as_deref()==Some(owner.id.as_str())).map(|p|serde_json::from_value::<linear::retime::Ramp>(p.payload.clone())).transpose()?;
+   let tau0=ramp.as_ref().map_or(0.,|r|r.integral(offset as f64));
+   let tau_of=|f:u64|ramp.as_ref().map_or(f as f64,|r|r.integral((offset+f) as f64)-tau0);
+   if style.spatial.is_some(){
+    if !keys.valid(Some(n)){return Err(err("Keyframes de título espacial fuera de duración"))}
+    kf_espacial=Some((keys,(0..n).map(|f|(tau_of(f)*1000.).round() as i64).collect::<Vec<_>>()));
+   }else{
+    keys.apply_to_layers(&mut scene.layers,n,tau_of)?;
+   }
+  }
   for l in &mut scene.layers{if l.end!=n{return Err(err("Invalid resident graphic interval"))}l.start+=at;l.end+=at;}
-  let title=if let Some(c)=&style.spatial{let t=linear::spatial_title::Title::from_layers(&scene.layers,c,style.rgb,style.opacity)?;for l in &mut scene.layers{l.opacity=douno_motion_graphics::Scalar::Constant(0.);}Some(t)}else{None};
+  let title=if let Some(c)=&style.spatial{let mut t=linear::spatial_title::Title::from_layers(&scene.layers,c,style.rgb,style.opacity)?;if let Some((keys,tau_milli))=kf_espacial.take(){t=t.with_tau(keys,tau_milli)?;}for l in &mut scene.layers{l.opacity=douno_motion_graphics::Scalar::Constant(0.);}Some(t)}else{None};
   let mut out=self.base.clone();let old_group=self.groups.iter().find(|g|g.id==*id).ok_or("Missing resident group")?;let old_ids:Vec<_>=self.base.motion.layers[old_group.layers.clone()].iter().map(|l|l.id.clone()).collect();
   for matte in &mut out.graphic_mattes{if matte.layers==old_ids{matte.layers=scene.layers.iter().map(|l|l.id.clone()).collect();}}
   out.motion.layers.clear();out.spatial_titles.clear();let mut groups=vec![];

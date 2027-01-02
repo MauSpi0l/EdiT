@@ -105,23 +105,23 @@ pub fn decode(raw:&[f32],w:usize,h:usize,r:f64,threshold:f64)->Result<Vec<Candid
 // FFI contract: caller owns non-overlapping, aligned buffers of specified
 // lengths for duration of call. No raw pointers retained. Status negative on
 // invalid inputs. Only trusted in-process callers, not a sandbox boundary.
-#[no_mangle]pub extern "C" fn edit_detector_abi()->u32{2}
-#[no_mangle]pub unsafe extern "C" fn edit_prepare_staged(rgb:*const u8,len:usize,w:usize,h:usize,out:*mut f32,n:usize)->i32{
+#[unsafe(no_mangle)]pub extern "C" fn edit_detector_abi()->u32{2}
+#[unsafe(no_mangle)]pub unsafe extern "C" fn edit_prepare_staged(rgb:*const u8,len:usize,w:usize,h:usize,out:*mut f32,n:usize)->i32{
  if !dims(w,h)||len!=w*h*3||n!=TENSOR||rgb.is_null()||out.is_null()||(out as usize)%4!=0{return -1}
  let a=unsafe{std::slice::from_raw_parts(rgb,len)};let b=unsafe{std::slice::from_raw_parts_mut(out,n)};
  if prepare_staged(a,w,h,b).is_ok(){0}else{-2}
 }
-#[no_mangle]pub unsafe extern "C" fn edit_pack(bgr:*const u8,len:usize,w:usize,h:usize,out:*mut f32,n:usize)->i32{
+#[unsafe(no_mangle)]pub unsafe extern "C" fn edit_pack(bgr:*const u8,len:usize,w:usize,h:usize,out:*mut f32,n:usize)->i32{
  if w==0||h==0||w>SIDE||h>SIDE||len!=w*h*3||n!=TENSOR||bgr.is_null()||out.is_null()||(out as usize)%4!=0{return -1}
  let a=unsafe{std::slice::from_raw_parts(bgr,len)};let b=unsafe{std::slice::from_raw_parts_mut(out,n)};
  if pack_bgr(a,w,h,b).is_ok(){0}else{-2}
 }
-#[no_mangle]pub unsafe extern "C" fn edit_prepare(rgb:*const u8,len:usize,w:usize,h:usize,out:*mut f32,n:usize)->i32{
+#[unsafe(no_mangle)]pub unsafe extern "C" fn edit_prepare(rgb:*const u8,len:usize,w:usize,h:usize,out:*mut f32,n:usize)->i32{
  if !dims(w,h)||len!=w*h*3||n!=TENSOR||rgb.is_null()||out.is_null()||(out as usize)%4!=0{return -1}
  let a=unsafe{std::slice::from_raw_parts(rgb,len)};let b=unsafe{std::slice::from_raw_parts_mut(out,n)};
  if prepare(a,w,h,b).is_ok(){0}else{-2}
 }
-#[no_mangle]pub unsafe extern "C" fn edit_decode(raw:*const f32,len:usize,w:usize,h:usize,r:f64,t:f64,out:*mut f64,n:usize)->i32{
+#[unsafe(no_mangle)]pub unsafe extern "C" fn edit_decode(raw:*const f32,len:usize,w:usize,h:usize,r:f64,t:f64,out:*mut f64,n:usize)->i32{
  if len!=HEAD||n!=OUT||raw.is_null()||out.is_null()||(raw as usize)%4!=0||(out as usize)%8!=0{return -1}
  let a=unsafe{std::slice::from_raw_parts(raw,len)};let b=unsafe{std::slice::from_raw_parts_mut(out,n)};
  match decode(a,w,h,r,t){Ok(q)=>{for(i,c)in q.iter().enumerate(){b[i*6..i*6+4].copy_from_slice(&c.bbox);b[i*6+4]=c.class_id as f64;b[i*6+5]=c.confidence}q.len()as i32},Err(_)=>-2}

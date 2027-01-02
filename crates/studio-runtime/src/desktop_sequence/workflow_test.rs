@@ -144,8 +144,6 @@ fn desktop_drop_retry_cut_undo_and_reopen() {
     assert_eq!(studio::cut_room::end(&v), 180);
     assert_eq!(editor.w.shown, Some(0), "{}", editor.w.status);
     assert!(editor.w.panel.desk.queue.is_empty());
-    editor.point("Reproducir");
-    editor.point("Cortar");
     editor.point("+ Al final");
     editor.w.room.silent = true;
     editor.key(Key::L, Modifiers::NONE);
@@ -341,7 +339,7 @@ fn desktop_source_drag_select_and_deliver() {
         commands::view(&j).unwrap().status.document_sha256,
         view.status.document_sha256
     );
-    e.click("Exportar");
+    e.click("Exportación");
     e.click("Fotograma PNG");
     e.assert_healthy();
     let png = PathBuf::from(&e.w.output).with_extension(format!(
@@ -705,7 +703,8 @@ fn desktop_starts_empty_and_creates_vertical_from_canvas() {
     e.size = Vec2::new(1280., 720.);
     e.draw(vec![]);
     e.point("Importar medios");
-    assert!(e.point("Exportar").x > 1100.);
+    // Nav de texto: Exportación es el último espacio, tras 3D.
+    assert!(e.point("Exportación").x > e.point("3D").x);
     assert!(e.w.view.is_none());
     e.click("Vertical");
     e.assert_healthy();
@@ -754,7 +753,7 @@ fn desktop_zoom_follows_seeks_and_preserves_the_mix_and_journal() {
     e.settle();
     e.key(Key::Z, Modifiers::NONE);
     assert!(e.w.zoom > fit && e.w.room.nav.offset > 0.);
-    e.click("Ajustar");
+    e.key(Key::Z, Modifiers::SHIFT);
     assert!((e.w.zoom - fit).abs() < 0.01);
     assert_eq!(e.w.room.nav.offset, 0.);
     assert_eq!(commands::view(&j).unwrap().status.revision, rev + 1);
@@ -774,7 +773,6 @@ fn desktop_suite_dual_focus_and_independent_io() {
     assert!(e.w.room.suite.dual_now);
     e.point("Origen");
     e.point("Programa");
-    e.point("Reproducir");
     e.w.room.source.frame = 4;
     e.key(Key::I, Modifiers::NONE);
     assert_eq!(e.w.room.bin.input, 4);
@@ -785,7 +783,6 @@ fn desktop_suite_dual_focus_and_independent_io() {
     e.key(Key::F6, Modifiers::NONE);
     assert_eq!(e.w.room.suite.focus, Focus::Picture);
     assert!(!e.w.room.suite.dual_now);
-    e.point("Reproducir");
     e.key(Key::ArrowRight, Modifiers::NONE);
     assert_eq!(e.w.frame, 1);
     e.key(Key::F7, Modifiers::NONE);
@@ -1076,7 +1073,32 @@ fn desktop_mastering_clean_duck_match_and_revert() {
         studio::audio_dsp::Mains::Hz60
     );
     drop(loaded);
-    assert_eq!(commands::status(&j).unwrap().revision, before.revision);
+    // Guardar/restaurar mezcla journala: dos guardados y una
+    // restauración son tres transacciones reversibles.
+    assert_eq!(commands::status(&j).unwrap().revision, before.revision + 3);
+    drop(e);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn desktop_grafo_guardar_reabrir_exportar() {
+    let (tmp, j, mut e) = short_project("grafo");
+    e.click("Conexiones");
+    e.click("Guardar conexiones");
+    e.assert_healthy();
+    let v = commands::view(&j).unwrap();
+    let registros = studio::primitivas::read(&v.document).unwrap();
+    let r = registros.iter().find(|r| r.clase == "grafo_creativo").unwrap();
+    assert_eq!(studio::conexiones::leer(r).unwrap(), studio::conexiones::grafo_canonico());
+    drop(e);
+    let mut e = Editor::start(&tmp, vec![j.clone()]);
+    e.settle();
+    e.click("Exportación");
+    e.click("Exportar MP4 SDR Rec.709");
+    e.assert_healthy();
+    let info = Runner::default().probe(std::path::Path::new(&e.w.output), true).unwrap();
+    assert_eq!(info["streams"][0]["nb_read_frames"], "30");
     drop(e);
     std::fs::remove_dir_all(tmp).unwrap();
 }

@@ -9,7 +9,7 @@ $repo = 'https://github.com/MauSpi0l/EdiT.git'
 $branch = 'development/0.8.6'
 git clone --branch $branch --single-branch $repo $dest; Check
 # Explicit allowlist. No user project files, media, caches or credentials.
-foreach ($item in @('Cargo.toml','LICENSE-APACHE','LICENSE-MIT','README.md','THIRD_PARTY.md','.gitignore','.github','crates','docs','examples','looks','scripts','studio','tones')) {
+foreach ($item in @('Cargo.toml','LICENSE-APACHE','LICENSE-MIT','README.md','THIRD_PARTY.md','third_party','.gitignore','.github','crates','docs','examples','looks','scripts','studio','tones')) {
   $source = Join-Path $src $item
   if (Test-Path $source) { Copy-Item -Path $source -Destination $dest -Recurse -Force }
 }

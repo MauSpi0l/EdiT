@@ -10,7 +10,7 @@ pub(crate) fn mib(o:&BTreeMap<String,String>,key:&str,default:u64)->Result<u64>{
 pub fn run(mode:&str,o:&BTreeMap<String,String>)->Result<bool>{
  match mode {
   "session-create"=>{let s=Session::create(Path::new(option(o,"--session")?),project(o)?)?;println!("{}",serde_json::to_string_pretty(&s.status())?);}
-  "session-edit"|"session-undo"|"session-redo"|"session-status"|"session-export"=>{let mut s=Session::open(Path::new(option(o,"--session")?))?;match mode{"session-edit"=>s.edit(commands(option(o,"--command")?)?)?,"session-undo"=>s.undo()?,"session-redo"=>s.redo()?,"session-export"=>super::write_new(Path::new(option(o,"--out")?),&serde_json::to_vec_pretty(s.project())?)?,_=>{}}println!("{}",serde_json::to_string_pretty(&s.status())?);}
+  "session-edit"|"session-undo"|"session-redo"|"session-status"|"session-export"|"session-snapshot"=>{let mut s=Session::open(Path::new(option(o,"--session")?))?;match mode{"session-edit"=>s.edit(commands(option(o,"--command")?)?)?,"session-undo"=>s.undo()?,"session-redo"=>s.redo()?,"session-snapshot"=>s.snapshot()?,"session-export"=>super::write_new(Path::new(option(o,"--out")?),&serde_json::to_vec_pretty(s.project())?)?,_=>{}}println!("{}",serde_json::to_string_pretty(&s.status())?);}
   "proxy"=>{let p=project(o)?;let spec=spec(&p,o)?;let root=Path::new(option(o,"--cache")?);let budget=mib(o,"--disk-mib",2048)?;for a in &p.assets{println!("{}",preview::build_proxy(root,a,spec,budget)?.display());}}
   "preview"=>{
    let p=project(o)?;let spec=spec(&p,o)?;let root=o.get("--proxy-dir").map(|v|PathBuf::from(v.as_str()));let mem=usize::try_from(mib(o,"--memory-mib",64)?)?;let mut engine=Preview::new(spec,root,mem)?;

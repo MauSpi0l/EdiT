@@ -59,6 +59,8 @@ impl Review {
         })
     }
 
+    /// Grupo imán/marcas/bucle de la barra: marcas es un icono que
+    /// abre su menú y bucle un icono con estado. Sin botones de texto.
     pub fn menu(
         &mut self,
         ui: &mut egui::Ui,
@@ -68,9 +70,16 @@ impl Review {
         fps: f64,
         io: [u64; 2],
         intent: &mut Option<Intent>,
+        luma: bool,
     ) {
         let marks = &index.markers;
-        ui.menu_button("Marcas", |ui| {
+        let lado = if luma { 32. } else { 28. };
+        let menu = egui::menu::menu_custom_button(
+            ui,
+            egui::Button::new("")
+                .frame(false)
+                .min_size(Vec2::splat(lado)),
+            |ui| components::menu_acotado(ui, |ui| {
             ui.set_width(256.);
             if self.target != Some((revision, frame)) {
                 self.target = Some((revision, frame));
@@ -168,13 +177,31 @@ impl Review {
                     ui.close_menu();
                 }
             });
+            }),
+        );
+        menu.response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Marcas")
         });
-        if ui
-            .selectable_label(self.looping, "Bucle")
-            .on_hover_text(
-                "B · Repetir entre entrada y salida en Programa. Espacio inicia o pausa.",
-            )
-            .clicked()
+        timeline::pintar_icono(
+            ui,
+            menu.response.rect,
+            ui.is_enabled(),
+            false,
+            menu.response.hovered(),
+            timeline::IconoTimeline::Marcas,
+        );
+        menu.response
+            .on_hover_text("Marcas · M añade marca · Mayús+M siguiente");
+        if timeline::boton_icono(
+            ui,
+            true,
+            self.looping,
+            "Bucle",
+            timeline::IconoTimeline::Bucle,
+            luma,
+        )
+        .on_hover_text("Bucle · B · Repetir entre entrada y salida en Programa. Espacio inicia o pausa.")
+        .clicked()
         {
             *intent = Some(Intent::Toggle);
         }

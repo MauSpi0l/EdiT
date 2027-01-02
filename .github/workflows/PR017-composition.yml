@@ -41,18 +41,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 test --locked -p douno-studio editorial_correlation::tests
-      - run: cargo +1.85.0 test --locked -p douno-audio-analysis editorial
-      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 test --locked -p douno-studio editorial_correlation::tests
+      - run: cargo +1.95.0 test --locked -p douno-audio-analysis editorial
+      - run: cargo +1.95.0 build --locked --release -p douno-studio
       - run: python -m pip install -r providers/spatial/requirements-opencv.txt
       - run: python providers/spatial/editorial_correlation_r3_smoke.py target/release/douno-studio av-review.json
       - name: Actual journal composition and projective export regression
         if: runner.os == 'Linux'
         run: |
           command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
-          cargo +1.85.0 test --locked -p douno-studio --test production timeline_tracking_mask_roundtrip -- --ignored --nocapture
-          cargo +1.85.0 test --locked -p douno-studio --test production timeline_projective_roundtrip -- --ignored --nocapture
+          cargo +1.95.0 test --locked -p douno-studio --test production timeline_tracking_mask_roundtrip -- --ignored --nocapture
+          cargo +1.95.0 test --locked -p douno-studio --test production timeline_projective_roundtrip -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -24,7 +24,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: rustup toolchain install 1.95.0 --profile minimal
       - if: runner.os == 'Linux'
         run: bash scripts/prepare-ubuntu-media.sh fonts-dejavu-core
       - if: runner.os == 'Windows'

@@ -1,10 +1,10 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["crates/*"]
 [workspace.package]
 version = "0.9.3"
-edition = "2021"
-rust-version = "1.85"
+edition = "2024"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 serde = { version = "=1.0.228", features = ["derive"] }
@@ -19,6 +19,10 @@ douno-motion-analysis = { path = "crates/motion-analysis" }
 douno-voice-detect = { path = "crates/voice-detect" }
 douno-rules = { path = "crates/rules" }
 douno-export = { path = "crates/export" }
+douno-corrientes = { path = "crates/corrientes" }
+douno-nucleos = { path = "crates/nucleos" }
+douno-gen-audio = { path = "crates/gen-audio" }
+douno-edit-analysis = { path = "crates/edit-analysis" }
 [profile.release]
 lto = "thin"
 codegen-units = 1

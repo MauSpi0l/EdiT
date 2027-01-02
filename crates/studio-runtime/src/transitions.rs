@@ -6,14 +6,73 @@ use super::{
     Result,
 };
 use douno_core::project_v2::{Item, Role, Source};
-use douno_linear_render::dissolve::{Bridge, Spec};
+use douno_linear_render::dissolve::{Bridge, Kind, Spec};
+use douno_linear_render::morphing::Morph;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 pub(crate) const KEY: &str = "_edit_bridges_v1";
-pub type Cuts = BTreeMap<String, (String, Spec)>;
+
+/// Corte aprobado: clip entrante, transición y, si es morphing,
+/// su malla completa. Los journals previos guardaban la tupla
+/// `[b, spec]`; se sigue leyendo igual y se escribe el objeto.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Corte {
+    pub b: String,
+    pub spec: Spec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub morph: Option<Box<Morph>>,
+}
+impl<'de> Deserialize<'de> for Corte {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Forma {
+            Tupla(String, Spec),
+            Objeto {
+                b: String,
+                spec: Spec,
+                #[serde(default)]
+                morph: Option<Box<Morph>>,
+            },
+        }
+        Ok(match Forma::deserialize(deserializer)? {
+            Forma::Tupla(b, spec) => Corte { b, spec, morph: None },
+            Forma::Objeto { b, spec, morph } => Corte { b, spec, morph },
+        })
+    }
+}
+pub type Cuts = BTreeMap<String, Corte>;
 pub fn cuts(d: &Document) -> Result<Cuts> {
     read(d, KEY)
 }
 pub(crate) fn set(d: &mut Document, a: &str, b: &str, spec: Option<Spec>) -> Result<()> {
+    set_morph(d, a, b, spec, None)
+}
+pub(crate) fn set_morph(
+    d: &mut Document,
+    a: &str,
+    b: &str,
+    spec: Option<Spec>,
+    morph: Option<Box<Morph>>,
+) -> Result<()> {
+    // Morphing sin malla o malla sin morphing: abstención al
+    // aprobar, nunca una disolución encubierta.
+    match (&spec, &morph) {
+        (Some(s), Some(m)) if s.kind == Kind::Morphing => m.validar()?,
+        (Some(s), None) if s.kind == Kind::Morphing => {
+            return Err(
+                "Morphing sin malla aprobada: coloca la correspondencia de puntos o elige otra transición"
+                    .into(),
+            );
+        }
+        (Some(_), Some(_)) => {
+            return Err("La malla de morphing solo entra con la transición Morphing".into());
+        }
+        _ => {}
+    }
     let mut m = cuts(d)?;
     let t = d
         .sequence
@@ -30,7 +89,14 @@ pub(crate) fn set(d: &mut Document, a: &str, b: &str, spec: Option<Spec>) -> Res
         return Err("Pista bloqueada".into());
     }
     if let Some(s) = spec {
-        m.insert(a.to_string(), (b.to_string(), s));
+        m.insert(
+            a.to_string(),
+            Corte {
+                b: b.to_string(),
+                spec: s,
+                morph,
+            },
+        );
     } else {
         m.remove(a);
     }
@@ -85,9 +151,21 @@ pub(crate) fn plan(d: &Document) -> Result<Plan> {
             let (a, b) = (&pair[0], &pair[1]);
             let aid = index;
             index += 1;
-            let Some((id, s)) = m.remove(&a.id) else {
+            let Some(corte) = m.remove(&a.id) else {
                 continue;
             };
+            let (id, s, morph) = (corte.b, corte.spec, corte.morph);
+            if s.kind == Kind::Morphing {
+                match &morph {
+                    Some(m) => m.validar()?,
+                    None => {
+                        return Err(
+                            "Morphing sin malla aprobada en el montaje; reaprueba el corte con su correspondencia"
+                                .into(),
+                        );
+                    }
+                }
+            }
             if b.id != id
                 || a.timeline.end_exclusive.ticks != b.timeline.start.ticks
                 || !s.valid()
@@ -121,6 +199,7 @@ pub(crate) fn plan(d: &Document) -> Result<Plan> {
                 b: aid + 1,
                 start,
                 spec: s,
+                morph,
             });
             for (item, entering) in [(a, false), (b, true)] {
                 let Some(group) = &item.linked_group else {

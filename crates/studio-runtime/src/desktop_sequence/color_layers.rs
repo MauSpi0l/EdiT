@@ -20,7 +20,7 @@ fn menu(ui: &mut egui::Ui, selected: Option<Style>) -> Option<(&'static str, Sty
         .find(|(_, s)| Some(*s) == selected)
         .map_or("Estilos", |s| s.0);
     let mut choice = None;
-    ui.menu_button(label, |ui| {
+    crate::desktop_components::menu_boton_acotado(ui, label, |ui| {
         ui.small("Estilo SDR");
         for (name, style) in STYLES {
             if ui.selectable_label(Some(style) == selected, name).clicked() {
@@ -182,7 +182,9 @@ impl Panel {
             range[1] - 1,
             self.saved.len()
         ));
-        for a in self.saved.iter().rev() {
+        // Displayed top-first = applied last; position is the stack index.
+        let count = self.saved.len();
+        for (position, a) in self.saved.iter().enumerate().rev() {
             ui.push_id(&a.id, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let mut enabled = a.enabled;
@@ -203,6 +205,39 @@ impl Panel {
                         self.selected = None;
                     }
                     ui.small(format!("{}–{}", a.start, a.end - 1));
+                    if ui
+                        .add_enabled(position + 1 < count, egui::Button::new("↑").small())
+                        .on_hover_text("Aplicar después (subir en la pila)")
+                        .clicked()
+                    {
+                        op = Some(Edit::MoveTimelineColor {
+                            id: a.id.clone(),
+                            position: position + 1,
+                        });
+                    }
+                    if ui
+                        .add_enabled(position > 0, egui::Button::new("↓").small())
+                        .on_hover_text("Aplicar antes (bajar en la pila)")
+                        .clicked()
+                    {
+                        op = Some(Edit::MoveTimelineColor {
+                            id: a.id.clone(),
+                            position: position - 1,
+                        });
+                    }
+                    if ui
+                        .add_enabled(count < 16, egui::Button::new("Duplicar").small())
+                        .clicked()
+                    {
+                        if let Some(n) =
+                            (1..=16).find(|n| !self.saved.iter().any(|x| x.id == format!("grade:{n}")))
+                        {
+                            op = Some(Edit::DuplicateTimelineColor {
+                                id: a.id.clone(),
+                                new_id: format!("grade:{n}"),
+                            });
+                        }
+                    }
                     if ui.small_button("Quitar").clicked() {
                         op = Some(Edit::RemoveTimelineColor { id: a.id.clone() });
                     }

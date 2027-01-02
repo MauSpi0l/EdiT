@@ -28,6 +28,7 @@ impl Audio{
  }
  pub fn stats(&self)->Value{json!({"requests":self.stats.requests,"window_hits":self.stats.window_hits,"window_renders":self.stats.window_renders,"render_us":self.stats.render_us,"last_batch_us":self.stats.last_batch_us,"last_video_us":self.stats.last_video_us,"last_audio_us":self.stats.last_audio_us,"resident_windows":self.windows.len(),"resident_pcm_bytes":self.windows.iter().map(|w|w.pcm.len()).sum::<usize>(),"window_frames":WINDOW,"max_windows":MAX_WINDOWS,"scheduler":self.plan,"preparation":self.metrics.report()})}
  fn ensure(&mut self,j:&Path,identity:&str,a:u64,z:u64,mix:&sequence_audio::Mix,plan:&av_scheduler::Plan,clock:timebase::Clock)->Result<()>{
+  if mix.es_51(){return Err(err("Monitor A/V es estéreo; con master_layout 5.1 exporta la mezcla 5.1 o monitoriza en estéreo, no se reinterpretan 6 canales"))}
   if let Some(i)=self.windows.iter().position(|w|w.start==a&&w.end==z&&w.identity==identity){let w=self.windows.remove(i).unwrap();self.windows.push_back(w);self.stats.window_hits=self.stats.window_hits.saturating_add(1);return Ok(())}
   let timer=Instant::now();
   if self.cache.is_none(){self.cache=Some(Temp::new(&env::temp_dir())?)}
@@ -35,7 +36,7 @@ impl Audio{
   let receipt=sequence_audio::render_cached(j,&raw,&root.join("sources"),clock.boundary(a)?,samples,mix,&Runner::default(),plan.audio_cache_mib,&root.join("blocks"),plan.block_cache_mib)?;
   if receipt["revision"].as_u64()!=mix.expected_revision||receipt["document_sha256"].as_str()!=mix.expected_document_sha256.as_deref()||fs::metadata(&raw)?.len()!=samples*8{return Err(err("A/V PCM identity or length mismatch"))}
   let pcm=fs::read(&raw)?;let sha=format!("{:x}",Sha256::digest(&pcm));
-  if pcm.len()!=samples as usize*8||receipt["mix"]["output_sha256"].as_str()!=Some(sha.as_str())||pcm.chunks_exact(4).any(|x|{let v=f32::from_le_bytes(x.try_into().unwrap());!v.is_finite()||v.abs()>1.}){return Err(err("A/V PCM failed integrity or amplitude check"))}
+  if pcm.len()!=samples as usize*8||sequence_audio::output_sha256(&receipt)!=Some(sha.as_str())||pcm.chunks_exact(4).any(|x|{let v=f32::from_le_bytes(x.try_into().unwrap());!v.is_finite()||v.abs()>1.}){return Err(err("A/V PCM failed integrity or amplitude check"))}
   while self.windows.len()>=MAX_WINDOWS{self.windows.pop_front();}
   self.windows.push_back(Window{start:a,end:z,identity:identity.into(),pcm});
   self.stats.window_renders=self.stats.window_renders.saturating_add(1);self.stats.render_us=self.stats.render_us.saturating_add(micros(timer));Ok(())

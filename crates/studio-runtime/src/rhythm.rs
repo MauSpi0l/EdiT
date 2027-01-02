@@ -26,6 +26,95 @@ pub struct Speech<'a> {
     pub vocabulary: &'a str,
     pub quick: bool,
 }
+
+/// Proveedor opcional de voz: artefacto aparte, nunca en el repo ni
+/// en el camino crítico. Base multilingüe (español) fijado por hash.
+pub fn proveedor_voz(quick: bool) -> (&'static str, &'static str, u64) {
+    if quick {
+        ("ggml-tiny.bin", "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21", 75)
+    } else {
+        ("ggml-base.bin", "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe", 142)
+    }
+}
+
+/// WAV float32 estéreo 48 kHz del editor -> WAV PCM16 mono 16 kHz
+/// (downmix y diezmado 3:1 con media móvil, acotado en memoria).
+pub fn convertir_voz_16k(entrada: &Path, salida: &Path) -> Result<()> {
+    use std::io::{Read as _, Write as _};
+    let mut f = std::io::BufReader::new(fs::File::open(entrada)?);
+    let mut cab = [0u8; 12];
+    f.read_exact(&mut cab)?;
+    if &cab[0..4] != b"RIFF" || &cab[8..12] != b"WAVE" {
+        return Err(err("Voz: la mezcla no es WAV del editor"));
+    }
+    let mut datos: Option<(u64, u64)> = None; // (desplazamiento, bytes)
+    let mut pos = 12u64;
+    let mut formato_ok = false;
+    loop {
+        let mut ch = [0u8; 8];
+        if f.read_exact(&mut ch).is_err() { break; }
+        let len = u32::from_le_bytes(ch[4..8].try_into().unwrap()) as u64;
+        pos += 8;
+        if &ch[0..4] == b"fmt " {
+            let mut fmt = vec![0u8; len as usize];
+            f.read_exact(&mut fmt)?;
+            formato_ok = len >= 16
+                && u16::from_le_bytes(fmt[0..2].try_into().unwrap()) == 3
+                && u16::from_le_bytes(fmt[2..4].try_into().unwrap()) == 2
+                && u32::from_le_bytes(fmt[4..8].try_into().unwrap()) == 48000;
+            pos += len + (len & 1);
+            if len & 1 == 1 { f.read_exact(&mut [0u8; 1])?; }
+        } else if &ch[0..4] == b"data" {
+            datos = Some((pos, len));
+            break;
+        } else {
+            use std::io::Seek as _;
+            f.seek(std::io::SeekFrom::Current((len + (len & 1)) as i64))?;
+            pos += len + (len & 1);
+        }
+    }
+    let (_, bytes) = datos.ok_or_else(|| err("Voz: WAV sin datos"))?;
+    if !formato_ok || bytes % 8 != 0 {
+        return Err(err("Voz: se esperaba mezcla float32 estéreo 48 kHz"));
+    }
+    let cuadros = bytes / 8;
+    let salida_cuadros = cuadros / 3;
+    let mut w = std::io::BufWriter::new(fs::File::create(salida)?);
+    let data_len = (salida_cuadros * 2) as u32;
+    w.write_all(b"RIFF")?;
+    w.write_all(&(36 + data_len).to_le_bytes())?;
+    w.write_all(b"WAVEfmt ")?;
+    w.write_all(&16u32.to_le_bytes())?;
+    w.write_all(&1u16.to_le_bytes())?;
+    w.write_all(&1u16.to_le_bytes())?;
+    w.write_all(&16000u32.to_le_bytes())?;
+    w.write_all(&32000u32.to_le_bytes())?;
+    w.write_all(&2u16.to_le_bytes())?;
+    w.write_all(&16u16.to_le_bytes())?;
+    w.write_all(b"data")?;
+    w.write_all(&data_len.to_le_bytes())?;
+    let mut bloque = vec![0u8; 8 * 3 * 1024];
+    let mut restantes = salida_cuadros;
+    while restantes > 0 {
+        let n = restantes.min(1024) as usize;
+        f.read_exact(&mut bloque[..n * 24])?;
+        for i in 0..n {
+            let mut suma = 0f32;
+            for k in 0..3 {
+                let o = (i * 3 + k) * 8;
+                let l = f32::from_le_bytes(bloque[o..o + 4].try_into().unwrap());
+                let r = f32::from_le_bytes(bloque[o + 4..o + 8].try_into().unwrap());
+                suma += (l + r) * 0.5;
+            }
+            let v = (suma / 3.0).clamp(-1.0, 1.0);
+            w.write_all(&((v * 32767.0) as i16).to_le_bytes())?;
+        }
+        restantes -= n as u64;
+    }
+    w.flush()?;
+    Ok(())
+}
+
 fn transcribe(
     dir: &Path,
     wav: &Path,
@@ -41,17 +130,7 @@ fn transcribe(
     if options.vocabulary.len() > 512 || options.vocabulary.chars().any(char::is_control) {
         return Err("Acorta el vocabulario a una línea breve".into());
     }
-    let (name, digest) = if options.quick {
-        (
-            "ggml-tiny.bin",
-            "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
-        )
-    } else {
-        (
-            "ggml-base.bin",
-            "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
-        )
-    };
+    let (name, digest, _mib) = proveedor_voz(options.quick);
     let model = dir.join(name);
     if !regular(&exe) || !regular(&model) || hash(&model)? != digest {
         return Err("Instala el paquete de voz local de Studio".into());
@@ -59,21 +138,9 @@ fn transcribe(
     if !matches!(lang, "es" | "en" | "auto") {
         return Err("Idioma inválido".into());
     }
-    r.ff(
-        ss(&[
-            "-i",
-            &strpath(wav)?,
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-c:a",
-            "pcm_s16le",
-            "voz.wav",
-        ]),
-        Some(temp),
-        false,
-    )?;
+    // Conversión propia: la mezcla del editor (float32 estéreo
+    // 48 kHz) pasa a mono PCM16 16 kHz sin FFmpeg en esta ruta.
+    convertir_voz_16k(wav, &temp.join("voz.wav"))?;
     r.run(
         &strpath(&exe)?,
         &ss(&[
@@ -122,10 +189,13 @@ pub fn review(
     lang: Option<Speech>,
     r: &Runner,
 ) -> Result<Review> {
+    if mix.es_51() {
+        return Err("Revisión de ritmo/voz es estéreo; con master_layout 5.1 analiza una mezcla estéreo".into());
+    }
     let v = commands::view(j)?;
     let fps = v.document.sequence.profile.fps;
     let (first, count) = editorial::audio_range(&v.document, start, end)?;
-    let limit = if lang.is_some() { 600 } else { 30 };
+    let limit = 600;
     if count > limit * 48000 || count < 2048 {
         return Err(format!("Selecciona entre 0.05 y {limit} segundos").into());
     }
@@ -149,10 +219,10 @@ pub fn review(
         let report = sequence_audio::render_cached(
             j, &raw, cache, first, count, mix, r, 2048, &blocks, 256,
         )?;
-        if report["mix"]["output_sha256"].as_str() != Some(hash(&raw)?.as_str()) {
+        if sequence_audio::output_sha256(&report) != Some(hash(&raw)?.as_str()) {
             return Err("La mezcla cambió".into());
         }
-        let samples = audio_intelligence::load_pcm(&raw, r)?;
+        let samples = audio_intelligence::load_pcm_budgeted(&raw, r, limit * 48000)?;
         Review::Hits(hits(&samples, fps, start, end, r)?)
     };
     r.check()?;
@@ -414,4 +484,42 @@ fn e33_split_roundtrip() {
         (14, 54, "más")
     );
     assert!(srt(&c, fps, -20, 100).is_err());
+}
+
+#[test]
+fn voz_16k_sin_ffmpeg_y_proveedor_base() {
+    assert_eq!(proveedor_voz(false).0, "ggml-base.bin");
+    assert_eq!(proveedor_voz(false).2, 142);
+    let dir = std::env::temp_dir().join(format!("edit-voz16k-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let entrada = dir.join("mezcla.wav");
+    let mut bytes = Vec::new();
+    let cuadros = 4800u32;
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(48 + cuadros * 8).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&3u16.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&48000u32.to_le_bytes());
+    bytes.extend_from_slice(&384000u32.to_le_bytes());
+    bytes.extend_from_slice(&8u16.to_le_bytes());
+    bytes.extend_from_slice(&32u16.to_le_bytes());
+    bytes.extend_from_slice(b"fact");
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&cuadros.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(cuadros * 8).to_le_bytes());
+    for _ in 0..cuadros {
+        bytes.extend_from_slice(&0.5f32.to_le_bytes());
+        bytes.extend_from_slice(&0.5f32.to_le_bytes());
+    }
+    fs::write(&entrada, bytes).unwrap();
+    let salida = dir.join("voz.wav");
+    convertir_voz_16k(&entrada, &salida).unwrap();
+    let out = fs::read(&salida).unwrap();
+    assert_eq!(out.len(), 44 + 1600 * 2);
+    assert_eq!(i16::from_le_bytes(out[44..46].try_into().unwrap()), 16383);
+    let _ = fs::remove_dir_all(&dir);
 }

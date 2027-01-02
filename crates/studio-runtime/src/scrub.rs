@@ -16,6 +16,9 @@ pub fn prepare(
     b: u64,
     r: &Runner,
 ) -> Result<Prepared> {
+    if m.es_51() {
+        return Err(err("Escucha al arrastrar es estéreo; con master_layout 5.1 exporta sequence-wav 5.1"));
+    }
     let v = commands::view(j)?;
     let clock = timebase::Clock::new(v.document.sequence.profile.fps)?;
     let (origin, n) = editorial::audio_range(&v.document, a, b)?;

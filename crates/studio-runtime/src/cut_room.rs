@@ -1,11 +1,10 @@
 //! Source references and first-cut commands shared by the desktop and CLI.
 use crate::{
-    assistant_edit,
+    Result, Runner, assistant_edit,
     commands::{self, Action, Edit, Request, View},
     editorial_tools::{self, Marks, Policy},
     media_ingestion::{self, Kind},
     timebase::Clock,
-    Result, Runner,
 };
 use douno_core::project_v2::Role;
 use std::path::{Path, PathBuf};
@@ -28,7 +27,17 @@ pub fn import(
     first_cut: bool,
     r: &Runner,
 ) -> Result<Imported> {
+    // Material de cámara en la tabla medida propia se importa sin
+    // FFmpeg; solo se exige cuando algún archivo lo necesita.
+    let todo_nativo = !files.is_empty()
+        && files.iter().all(|f| {
+            media_ingestion::kind_for(f) == Some(Kind::Video)
+                && media_ingestion::importable_nativo(f)
+        });
     for (key, name) in [("DOUNO_FFPROBE", "ffprobe"), ("DOUNO_FFMPEG", "ffmpeg")] {
+        if todo_nativo {
+            break;
+        }
         let program = std::env::var(key).unwrap_or_else(|_| name.to_string());
         if let Err(e) = r.run(&program, &["-version".to_string()], None) {
             r.check()?;

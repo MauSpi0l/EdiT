@@ -230,6 +230,7 @@ impl Workspace {
     }
     // Internal continuation must not apply the user-facing restart-at-end rule.
     fn start_transport(&mut self, ctx: &egui::Context, reverse: bool, range: ReviewRange) {
+        self.saltados = 0;
         self.panel.desk.playing = None;
         self.panel.desk.live = false;
         #[cfg(feature = "native-audio")]
@@ -305,14 +306,18 @@ impl Workspace {
         let audio_active = false;
         let frame = range.frame(p.start, delta, p.reverse, audio_active);
         let done = !range.looping && transport_done(p.reverse, frame, last, audio_active);
-        if !self.waiting {
-            if self.frame != frame || self.shown != Some(frame) && v.document.has_picture() {
-                self.frame = frame;
-                self.request(ctx);
-            }
-            if done {
-                self.room.player = None;
-            }
+        // El cursor sigue al reloj (audio/monotónico) aunque la
+        // decodificación tarde: nunca se congela tras un cuadro
+        // lento ni se encolan fotogramas viejos; se pide el actual
+        // y los saltados se cuentan y se declaran.
+        let decision = decidir_tick(frame, self.shown, self.waiting, done);
+        self.saltados = self.saltados.saturating_add(decision.saltados);
+        self.frame = decision.frame_ui;
+        if decision.pedir.is_some() && v.document.has_picture() {
+            self.request(ctx);
+        }
+        if decision.terminado {
+            self.room.player = None;
         }
         ctx.request_repaint_after(Duration::from_millis(10));
     }
@@ -323,52 +328,125 @@ impl Workspace {
         seek: &mut bool,
         cmd: &mut Option<Control>,
     ) {
-        let Some(v) = &self.view else { return };
+        // Transporte mínimo: timecode tabular a la izquierda, iconos
+        // centrados y duración a la derecha. Sin cajas en reposo.
+        // LUMA respira; DOUNO es denso. Siempre visible: sin proyecto
+        // se pinta la misma barra deshabilitada, para que el visor no
+        // cambie de sitio al abrir el primer montaje.
+        let luma = self.espacio == douno_session::busqueda::Espacio::Luma;
+        let Some(v) = &self.view else {
+            ui.add_enabled_ui(false, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = if luma { 8. } else { 4. };
+                    ui.set_min_height(shell::ALTO_TRANSPORTE - 8.);
+                    let ancho = ui.available_width();
+                    ui.label(
+                        RichText::new("--:--:--:--")
+                            .font(crate::desktop_ui::tabular(15.))
+                            .color(crate::desktop_ui::tokens::DISABLED),
+                    );
+                    ui.add_space((ancho * 0.5 - 168.).max(0.));
+                    let _ = frame_button(ui, false, luma);
+                    let _ = play_button(ui, false, luma);
+                    let _ = frame_button(ui, true, luma);
+                });
+            });
+            return;
+        };
         let seq = &v.document.sequence;
         let rate = seq.profile.fps.num as f64 / seq.profile.fps.den as f64;
         let total = seq.frames as u64;
         ui.add_enabled_ui(!busy && studio::cut_room::end(v) > 0, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x=5.;
-                let tc=ui.scope(|ui|{
-                    ui.visuals_mut().override_text_color=Some(crate::desktop_ui::accent());
-                    ui.add(egui::DragValue::new(&mut self.frame)
-                        .range(0..=total.saturating_sub(1))
-                        .speed(0.25).update_while_editing(false)
-                        .custom_formatter(|n,_| time(n as u64,rate))
-                        .custom_parser(|s| parse_frame(s,rate,total).map(|n| n as f64)))
-                        .on_hover_text("Arrastra para buscar o escribe HH:MM:SS:FF o un número de cuadro. Confirma con Intro.")
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = if luma { 8. } else { 4. };
+                ui.set_min_height(shell::ALTO_TRANSPORTE - 8.);
+                let ancho = ui.available_width();
+                let tc = ui.scope(|ui| {
+                    // Timecode tabular sin caja: cifras de ancho fijo
+                    // en azul legible, editable al arrastrar/escribir.
+                    ui.visuals_mut().override_text_color =
+                        Some(crate::desktop_ui::tokens::ACCENT_TEXT);
+                    let fondo = crate::desktop_ui::tokens::APP;
+                    let widgets = &mut ui.visuals_mut().widgets;
+                    for estado in [
+                        &mut widgets.inactive,
+                        &mut widgets.hovered,
+                        &mut widgets.active,
+                    ] {
+                        estado.bg_fill = fondo;
+                        estado.weak_bg_fill = fondo;
+                        estado.bg_stroke = Stroke::NONE;
+                    }
+                    ui.style_mut().text_styles.insert(
+                        egui::TextStyle::Button,
+                        crate::desktop_ui::tabular(15.),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.frame)
+                            .range(0..=total.saturating_sub(1))
+                            .speed(0.25)
+                            .update_while_editing(false)
+                            .custom_formatter(|n, _| time(n as u64, rate))
+                            .custom_parser(|s| parse_frame(s, rate, total).map(|n| n as f64)),
+                    )
+                    .on_hover_text(
+                        "Arrastra para buscar o escribe HH:MM:SS:FF o un número de cuadro. Confirma con Intro.",
+                    )
                 });
                 *seek |= tc.inner.changed();
-                ui.add_space((ui.available_width()*0.5-178.).max(0.));
-                if ui
-                    .button("−1")
-                    .on_hover_text("Fotograma anterior")
+                // Iconos centrados sobre el visor, no sobre el hueco
+                // que deja el timecode.
+                let grupo = if luma { 112. } else { 100. };
+                ui.add_space((ancho * 0.5 - grupo * 0.5 - 118.).max(0.));
+                if frame_button(ui, false, luma)
+                    .on_hover_text("Fotograma anterior · ←")
                     .clicked()
                 {
                     self.frame = self.frame.saturating_sub(1);
                     *seek = true;
                 }
-                if play_button(ui,self.room.player.is_some())
-                    .on_hover_text("Espacio · J atrás, K pausa, L adelante")
+                if play_button(ui, self.room.player.is_some(), luma)
+                    .on_hover_text("Reproducir / pausar · Espacio · J atrás, K pausa, L adelante")
                     .clicked()
                 {
                     *cmd = Some(Control::Toggle);
                 }
-                if ui
-                    .button("+1")
-                    .on_hover_text("Siguiente fotograma")
+                if frame_button(ui, true, luma)
+                    .on_hover_text("Siguiente fotograma · →")
                     .clicked()
                 {
                     self.frame = (self.frame + 1).min(total - 1);
                     *seek = true;
                 }
-                if ui.available_width()>121.{ui.small(time(total, rate));}
+                if ui.available_width() > 121. {
+                    ui.label(
+                        RichText::new(time(total, rate))
+                            .font(crate::desktop_ui::tabular(12.))
+                            .color(crate::desktop_ui::tokens::MUTED),
+                    );
+                }
+                if self.saltados > 0 {
+                    ui.small(format!("{} saltados", self.saltados)).on_hover_text(
+                        "La decodificación no siguió al reloj; el cursor no se congeló y no se encolaron cuadros viejos.",
+                    );
+                }
                 #[cfg(feature = "native-audio")]
-                if ui.checkbox(&mut self.room.silent, "Mudo").changed()
-                    && self.room.player.is_some()
                 {
-                    *cmd = Some(Control::Play);
+                    let mudo = components::pestana_texto(
+                        ui,
+                        self.room.silent,
+                        "Mudo",
+                        if luma { 32. } else { 28. },
+                        12.5,
+                        false,
+                    )
+                    .on_hover_text("Reproducir sin audio");
+                    if mudo.clicked() {
+                        self.room.silent = !self.room.silent;
+                        if self.room.player.is_some() {
+                            *cmd = Some(Control::Play);
+                        }
+                    }
                 }
                 #[cfg(not(feature = "native-audio"))]
                 ui.small("Sin audio");
@@ -377,28 +455,82 @@ impl Workspace {
     }
 }
 
-fn play_button(ui: &mut egui::Ui, playing: bool) -> egui::Response {
+/// Botón de fotograma anterior/siguiente: barra + triángulo, sin
+/// caja en reposo y sin depender de glifos de fuente.
+fn frame_button(ui: &mut egui::Ui, siguiente: bool, luma: bool) -> egui::Response {
+    let etiqueta = if siguiente {
+        "Siguiente fotograma"
+    } else {
+        "Fotograma anterior"
+    };
+    let lado = if luma { 32. } else { 28. };
+    let (r, res) = ui.allocate_exact_size(
+        egui::vec2(lado, lado),
+        if ui.is_enabled() {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), etiqueta));
+    let p = ui.painter();
+    if res.hovered() && ui.is_enabled() {
+        p.rect_filled(r, 4., crate::desktop_ui::tokens::HOVER);
+    }
+    let ink = if ui.is_enabled() {
+        crate::desktop_ui::tokens::MUTED
+    } else {
+        crate::desktop_ui::tokens::DISABLED
+    };
+    let c = r.center();
+    let dir = if siguiente { 1. } else { -1. };
+    p.line_segment(
+        [
+            c + Vec2::new(6. * dir, -6.),
+            c + Vec2::new(6. * dir, 6.),
+        ],
+        Stroke::new(2., ink),
+    );
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            c + Vec2::new(-5. * dir, -6.),
+            c + Vec2::new(-5. * dir, 6.),
+            c + Vec2::new(4. * dir, 0.),
+        ],
+        ink,
+        Stroke::NONE,
+    ));
+    res
+}
+
+/// Reproducir/pausar: solo el icono, en acento, sin texto ni caja.
+/// El nombre vive en el tooltip y en la etiqueta accesible.
+fn play_button(ui: &mut egui::Ui, playing: bool, luma: bool) -> egui::Response {
     let text = if playing { "Pausa" } else { "Reproducir" };
-    let (r, res) = ui.allocate_exact_size(egui::vec2(100., 24.), egui::Sense::click());
+    let lado = if luma { 36. } else { 32. };
+    let (r, res) = ui.allocate_exact_size(
+        egui::vec2(lado, lado),
+        if ui.is_enabled() {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
     res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), text));
     let p = ui.painter();
-    let ink = crate::desktop_ui::accent();
-    let center = egui::pos2(r.left() + 15., r.center().y);
-    p.rect(
-        r,
-        5.,
-        if res.hovered() {
-            crate::desktop_ui::tokens::ACCENT_SURFACE
-        } else {
-            crate::desktop_ui::tokens::FIELD
-        },
-        Stroke::new(1., crate::desktop_ui::tokens::ACCENT_BORDER),
-        egui::StrokeKind::Inside,
-    );
+    if res.hovered() && ui.is_enabled() {
+        p.rect_filled(r, 4., crate::desktop_ui::tokens::HOVER);
+    }
+    let ink = if ui.is_enabled() {
+        crate::desktop_ui::tokens::ACCENT_TEXT
+    } else {
+        crate::desktop_ui::tokens::DISABLED
+    };
+    let center = r.center();
     if playing {
-        for dx in [-3., 3.] {
+        for dx in [-3.5, 3.5] {
             p.rect_filled(
-                Rect::from_center_size(center + Vec2::new(dx, 0.), Vec2::new(3., 11.)),
+                Rect::from_center_size(center + Vec2::new(dx, 0.), Vec2::new(3.5, 13.)),
                 1.,
                 ink,
             );
@@ -406,26 +538,49 @@ fn play_button(ui: &mut egui::Ui, playing: bool) -> egui::Response {
     } else {
         p.add(egui::Shape::convex_polygon(
             vec![
-                center + egui::vec2(-4., -6.),
-                center + egui::vec2(6., 0.),
-                center + egui::vec2(-4., 6.),
+                center + egui::vec2(-5., -7.),
+                center + egui::vec2(7., 0.),
+                center + egui::vec2(-5., 7.),
             ],
             ink,
             Stroke::NONE,
         ));
     }
-    p.text(
-        r.center() + Vec2::new(9., 0.),
-        egui::Align2::CENTER_CENTER,
-        text,
-        egui::FontId::proportional(13.),
-        ink,
-    );
     res
 }
 #[cfg(feature = "native-audio")]
 fn continuation(end_exclusive: u64, total: u64) -> Option<u64> {
     (end_exclusive < total).then_some(end_exclusive)
+}
+
+/// Decisión pura de un tick de transporte: el cursor de la
+/// interfaz siempre es el del reloj; solo se pide fotograma si no
+/// hay uno en vuelo y el mostrado no es ya el actual.
+#[derive(Debug, PartialEq, Eq)]
+struct TickDecision {
+    frame_ui: u64,
+    pedir: Option<u64>,
+    saltados: u64,
+    terminado: bool,
+}
+
+fn decidir_tick(
+    frame_reloj: u64,
+    mostrado: Option<u64>,
+    esperando: bool,
+    fin_reloj: bool,
+) -> TickDecision {
+    let pedir = (!esperando && mostrado != Some(frame_reloj)).then_some(frame_reloj);
+    let saltados = match (pedir, mostrado) {
+        (Some(actual), Some(previo)) => actual.abs_diff(previo).saturating_sub(1),
+        _ => 0,
+    };
+    TickDecision {
+        frame_ui: frame_reloj,
+        pedir,
+        saltados,
+        terminado: fin_reloj && !esperando,
+    }
 }
 
 fn transport_done(reverse: bool, frame: u64, last: u64, audio_active: bool) -> bool {
@@ -475,6 +630,28 @@ mod boundary_tests {
         assert_eq!(r.resume(931), Some(30));
         assert_eq!(ReviewRange::new(931, 30, 931, false).resume(931), None);
     }
+    #[test]
+    fn tick_no_congela_cursor_tras_decodificacion_lenta() {
+        // Esperando el cuadro 10, el reloj va por el 14: el cursor
+        // avanza a 14 y no se pide nada encolado.
+        let d = decidir_tick(14, Some(9), true, false);
+        assert_eq!(d.frame_ui, 14);
+        assert_eq!(d.pedir, None);
+        // Al liberarse se pide el actual (15) y se cuentan los
+        // saltados 10..14 con denominador.
+        let d = decidir_tick(15, Some(9), false, false);
+        assert_eq!(d.pedir, Some(15));
+        assert_eq!(d.saltados, 5);
+        // Sin salto en reproducción fluida ni en reversa.
+        assert_eq!(decidir_tick(10, Some(9), false, false).saltados, 0);
+        assert_eq!(decidir_tick(8, Some(9), false, false).saltados, 0);
+        assert_eq!(decidir_tick(5, Some(9), false, false).saltados, 3);
+        // Ya mostrado: no se repide. Fin solo sin vuelo.
+        assert_eq!(decidir_tick(9, Some(9), false, false).pedir, None);
+        assert!(!decidir_tick(99, Some(9), true, true).terminado);
+        assert!(decidir_tick(99, Some(9), false, true).terminado);
+    }
+
     #[test]
     fn last_picture_does_not_cancel_active_audio() {
         assert!(!transport_done(false, 900, 900, true));

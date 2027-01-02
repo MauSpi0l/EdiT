@@ -20,11 +20,11 @@ jobs:
           python-version: '3.11'
       - run: python -m pip install -r providers/spatial/requirements-opencv.txt onnxruntime==1.22.1
       - run: python -m py_compile providers/tracking/*.py
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: rustc +1.85.0 --edition=2021 --test crates/linear-render/src/detector_native.rs -o detector-tests && ./detector-tests
-      - run: rustc +1.85.0 --edition=2021 --crate-type=cdylib -C opt-level=3 crates/linear-render/src/detector_native.rs -o libedit_detector.so
-      - run: cargo +1.85.0 test --locked -p douno-linear-render multi_tracking::tests
-      - run: cargo +1.85.0 build --locked --release -p douno-studio
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: rustc +1.95.0 --edition=2021 --test crates/linear-render/src/detector_native.rs -o detector-tests && ./detector-tests
+      - run: rustc +1.95.0 --edition=2021 --crate-type=cdylib -C opt-level=3 crates/linear-render/src/detector_native.rs -o libedit_detector.so
+      - run: cargo +1.95.0 test --locked -p douno-linear-render multi_tracking::tests
+      - run: cargo +1.95.0 build --locked --release -p douno-studio
       - name: Link optional native runtime
         run: |
           mkdir -p ort-sdk
@@ -34,7 +34,7 @@ jobs:
           ln -s "$ORT/libonnxruntime.so.1.22.1" ort-sdk/libonnxruntime.so.1
           cc -std=c11 -O2 -Iort-sdk -c providers/tracking/native_ort/ort_bridge.c -o ort-sdk/ort_bridge.o
           ar rcs ort-sdk/libedit_ort_bridge.a ort-sdk/ort_bridge.o
-          RUSTFLAGS="-L native=$PWD/ort-sdk" cargo +1.85.0 build --locked --release -p douno-linear-render --features native-ort --bin edit-native-detector
+          RUSTFLAGS="-L native=$PWD/ort-sdk" cargo +1.95.0 build --locked --release -p douno-linear-render --features native-ort --bin edit-native-detector
           echo "LD_LIBRARY_PATH=$PWD/ort-sdk:$ORT" >> "$GITHUB_ENV"
       - name: Compare native host with certified T04
         run: |
@@ -59,10 +59,10 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: rustc +1.85.0 --edition=2021 --test crates/linear-render/src/detector_native.rs -o detector-tests.exe
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: rustc +1.95.0 --edition=2021 --test crates/linear-render/src/detector_native.rs -o detector-tests.exe
       - run: .\detector-tests.exe
-      - run: cargo +1.85.0 check --locked -p douno-studio
+      - run: cargo +1.95.0 check --locked -p douno-studio
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Link Windows native host
         shell: pwsh
@@ -76,7 +76,7 @@ jobs:
           lib.exe /nologo /OUT:edit_ort_bridge.lib ort_bridge.obj
           if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
           $env:RUSTFLAGS="-L native=$PWD -L native=$sdk/lib"
-          cargo +1.85.0 build --locked --release -p douno-linear-render --features native-ort --bin edit-native-detector
+          cargo +1.95.0 build --locked --release -p douno-linear-render --features native-ort --bin edit-native-detector
           if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
           Copy-Item "$sdk/lib/onnxruntime.dll" target/release/
           & target/release/edit-native-detector.exe

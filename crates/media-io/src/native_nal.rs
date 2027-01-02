@@ -36,9 +36,9 @@ impl<'a> Bits<'a>{
  }
  pub fn position(&self)->usize{self.pos}
  pub fn remaining(&self)->usize{self.data.len().saturating_mul(8).saturating_sub(self.pos)}
- pub fn trailing_bits(&mut self)->Result<()>{if self.read(1)?!=1{return Err("Missing RBSP stop bit".into());}while self.pos%8!=0{if self.read(1)?!=0{return Err("Invalid RBSP alignment".into());}}if self.remaining()!=0{return Err("Unexpected RBSP data".into());}Ok(())}
+ pub fn trailing_bits(&mut self)->Result<()>{if self.read(1)?!=1{return Err("Missing RBSP stop bit".into());}while !self.pos.is_multiple_of(8){if self.read(1)?!=0{return Err("Invalid RBSP alignment".into());}}if self.remaining()!=0{return Err("Unexpected RBSP data".into());}Ok(())}
  pub fn ue(&mut self)->Result<u32>{let mut z=0;while self.read(1)?==0{z+=1;if z>31{return Err("Exp-Golomb overflow".into());}}Ok(((1u32<<z)-1)+self.read(z)?)}
- pub fn se(&mut self)->Result<i32>{let n=self.ue()?;let m=i32::try_from((u64::from(n)+1)/2)?;Ok(if n%2==0{-m}else{m})}
+ pub fn se(&mut self)->Result<i32>{let n=self.ue()?;let m=i32::try_from(u64::from(n).div_ceil(2))?;Ok(if n%2==0{-m}else{m})}
 }
 /// Initial AVC SPS syntax fields only. Do not infer unsupported profiles or dimensions.
 pub fn avc_sps_identity(x:&[u8])->Result<(u8,u8,u32)>{

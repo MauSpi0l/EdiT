@@ -83,7 +83,9 @@ pub fn match_loudness(
     } else {
         CEILING
     };
-    let delta = (target - before.loudness).min(ceiling - before.peak);
+    let delta = audio_loudness::normalization_gain(before.loudness, before.peak, target, ceiling)
+        .ok_or("Meta o techo de pico fuera de rango")?
+        .gain_db;
     let trim_db = (mix.dsp.output_trim_db + delta).clamp(-48., 24.);
     mix.dsp.output_trim_db = trim_db;
     let after = measure(journal, cache, &file, count, &mix, r)?;

@@ -73,22 +73,22 @@ pub fn export(v: &commands::View, path: &Path) -> Result<()> {
             }
             let dissolve = |i: usize| {
                 cuts.get(&t.items[i].id)
-                    .filter(|(_, spec)| spec.kind == Kind::Dissolve && spec.duration <= 999)
+                    .filter(|corte| corte.spec.kind == Kind::Dissolve && corte.spec.duration <= 999)
             };
             let mut op = "C    ".to_string();
             let mut pre = 0;
             if j > 0 {
-                if let Some((_, spec)) = dissolve(j - 1) {
-                    pre = spec.handles().1;
+                if let Some(corte) = dissolve(j - 1) {
+                    pre = corte.spec.handles().1;
                     let (old, tc, at) = prev.take().ok_or("Falta evento saliente")?;
                     text += &format!("{:03}  {old} V     C        {tc} {tc} {at} {at}\r\n", j + 1);
-                    op = format!("D {:03}", spec.duration);
+                    op = format!("D {:03}", corte.spec.duration);
                 }
             }
             if cuts.contains_key(&item.id) && dissolve(j).is_none() {
                 warnings.push(format!("{} · transición convertida a corte", item.id));
             }
-            let tail = dissolve(j).map_or(0, |(_, spec)| spec.handles().1);
+            let tail = dissolve(j).map_or(0, |corte| corte.spec.handles().1);
             let a = rate.tc(src.checked_sub(pre).ok_or("Falta margen de entrada")?)?;
             let b = rate.tc(src + end - start - tail)?;
             let c = rate.tc(start - pre)?;

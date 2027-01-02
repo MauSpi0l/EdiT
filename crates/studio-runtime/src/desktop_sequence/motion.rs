@@ -1,17 +1,26 @@
 use super::*;
 use douno_linear_render::layer_fx::progress;
 use studio::timeline_effects::{Blend, Interpolation as E, Lens, Matte, Motion, Param, Point};
-fn graph(ui: &mut egui::Ui, e: E) {
+/// Lienzo de curvas: valor y velocidad se reparten `alto` (el alto
+/// del dock junto al visor), no dos tiras fijas de 48 px. La curva
+/// es la superficie protagonista de Motion; las etiquetas van
+/// dentro del propio lienzo, sin filas de texto encima.
+pub(super) fn graph(ui: &mut egui::Ui, e: E, alto: f32) {
+    let alto = alto.clamp(96., 420.);
     for speed in [false, true] {
-        ui.small(if speed {
-            "Velocidad relativa"
-        } else {
-            "Progreso del valor"
-        });
-        let (r, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.), egui::Sense::hover());
+        let (r, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width().max(80.), alto / 2.),
+            egui::Sense::hover(),
+        );
         let p = ui.painter_at(r);
-        p.rect_filled(r, 3., Color32::from_gray(21));
+        p.rect_filled(r, 3., crate::desktop_ui::tokens::GRAFITO_3);
+        p.text(
+            r.left_top() + Vec2::new(6., 4.),
+            egui::Align2::LEFT_TOP,
+            if speed { "Velocidad" } else { "Valor" },
+            egui::FontId::proportional(10.),
+            crate::desktop_ui::tokens::MUTED,
+        );
         let values: Vec<_> = (0..=96)
             .map(|i| {
                 let t = i as f32 / 96.;
@@ -27,18 +36,18 @@ fn graph(ui: &mut egui::Ui, e: E) {
         let lo = values.iter().copied().fold(0., f32::min);
         let hi = values.iter().copied().fold(1., f32::max);
         let y = |v: f32| r.bottom() - 3. - (v - lo) / (hi - lo) * (r.height() - 6.);
-        p.hline(r.x_range(), y(0.), Stroke::new(1., Color32::DARK_GRAY));
+        p.hline(r.x_range(), y(0.), Stroke::new(1., crate::desktop_ui::tokens::GRAFITO_BORDE));
         p.add(egui::Shape::line(
             values
                 .iter()
                 .enumerate()
                 .map(|(i, v)| egui::pos2(r.left() + r.width() * i as f32 / 96., y(*v)))
                 .collect(),
-            Stroke::new(1.6, IRIS),
+            Stroke::new(1.6, crate::desktop_ui::tokens::IRIS),
         ));
     }
 }
-fn easing(ui: &mut egui::Ui, e: &mut E) {
+pub(super) fn easing(ui: &mut egui::Ui, e: &mut E, alto_lienzo: f32) {
     ui.horizontal_wrapped(|ui| {
         for (name, preset) in [
             ("Lineal", E::Linear),
@@ -69,9 +78,387 @@ fn easing(ui: &mut egui::Ui, e: &mut E) {
             });
         }
     }
-    graph(ui, *e);
+    graph(ui, *e, alto_lienzo);
 }
-pub fn show(ui: &mut egui::Ui, m: &mut Motion, at: Option<u64>, n: u64, source: u64) {
+/// Sección del panel experto: catálogo vivo y accionable. Cada
+/// operación trae su botón «Usar»: al pulsarlo se abre su
+/// formulario tipado (inicio, duración, texto, color, opción o
+/// archivo, en lenguaje de editor) y «Aplicar» entra al journal
+/// como edición deshacible con motivos, o se abstiene nombrando el
+/// insumo que falta (`studio::catalogo_aplicar`). Ningún JSON llega
+/// a la persona; la clase solo se nombra en el detalle técnico de
+/// DOUNO. En Luma se ve lo esencial; DOUNO revela parámetros,
+/// abstenciones y detalle técnico sin perder el formulario abierto.
+fn panel_experto(
+    ui: &mut egui::Ui,
+    ctx_catalogo: &studio::catalogo_aplicar::ContextoCatalogo,
+    douno: bool,
+) -> Option<studio::commands::Action> {
+    use crate::desktop_ui::tokens;
+    use studio::catalogo_aplicar::{
+        CampoFormulario, FormularioCatalogo, ResultadoCatalogo, ViaCatalogo,
+    };
+    let mut aplicar = None;
+    ui.collapsing("Todo lo que puedes hacer", |ui| {
+        ui.small(tokens::MARCA);
+        let ops = studio::superficie_importar::catalogo_accionable();
+        let form_id = ui.id().with("catalogo-formulario");
+        let mensaje_id = ui.id().with("catalogo-mensaje");
+        let mut formulario = ui
+            .ctx()
+            .data(|d| d.get_temp::<FormularioCatalogo>(form_id));
+        let mensaje = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(mensaje_id))
+            .unwrap_or_default();
+        for op in &ops {
+            let activa = formulario
+                .as_ref()
+                .is_some_and(|f| f.clase == op.clase);
+            ui.horizontal_wrapped(|ui| {
+                let nombre = if activa {
+                    egui::RichText::new(op.nombre.clone()).color(tokens::IRIS).strong()
+                } else {
+                    egui::RichText::new(op.nombre.clone()).color(tokens::IRIS)
+                };
+                ui.label(nombre);
+                if ui
+                    .selectable_label(activa, if activa { "Abierta" } else { "Usar" })
+                    .clicked()
+                    && !activa
+                {
+                    formulario = Some(studio::catalogo_aplicar::formulario_para(
+                        &op.clase,
+                        ctx_catalogo,
+                    ));
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(mensaje_id, String::new());
+                    });
+                }
+            });
+            if douno {
+                ui.small(&op.parametros);
+                ui.colored_label(tokens::MUTED, format!("se abstiene si: {}", op.abstencion));
+            }
+            if activa {
+                let mut cerrar = false;
+                if let Some(f) = &mut formulario {
+                    ui.indent(op.clase.clone(), |ui| {
+                        for campo in studio::catalogo_aplicar::campos_de(&op.clase) {
+                            match campo {
+                                CampoFormulario::Inicio => {
+                                    ui.add(
+                                        egui::DragValue::new(&mut f.inicio)
+                                            .range(0..=ctx_catalogo.frames_secuencia.max(1))
+                                            .prefix("Entra en el cuadro "),
+                                    );
+                                }
+                                CampoFormulario::Duracion => {
+                                    ui.add(
+                                        egui::DragValue::new(&mut f.duracion)
+                                            .range(1..=3600)
+                                            .prefix("Duración (cuadros) "),
+                                    );
+                                }
+                                CampoFormulario::Texto(etiqueta) => {
+                                    ui.label(*etiqueta);
+                                    ui.text_edit_singleline(&mut f.texto);
+                                }
+                                CampoFormulario::TextoLargo(etiqueta) => {
+                                    ui.label(*etiqueta);
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut f.texto_largo)
+                                            .desired_rows(4),
+                                    );
+                                }
+                                CampoFormulario::Valor(etiqueta) => {
+                                    ui.add(
+                                        egui::DragValue::new(&mut f.valor)
+                                            .speed(0.5)
+                                            .prefix(format!("{etiqueta} ")),
+                                    );
+                                }
+                                CampoFormulario::Color => {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Color");
+                                        ui.color_edit_button_srgb(&mut f.color);
+                                    });
+                                }
+                                CampoFormulario::Opcion(etiqueta, opciones) => {
+                                    ui.label(*etiqueta);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for opcion in *opciones {
+                                            let etiqueta_opcion =
+                                                if op.clase == "entrega_nativa" {
+                                                    studio::entrega_gui::nombre_preset(opcion)
+                                                } else {
+                                                    opcion.to_string()
+                                                };
+                                            ui.selectable_value(
+                                                &mut f.opcion,
+                                                opcion.to_string(),
+                                                etiqueta_opcion,
+                                            );
+                                        }
+                                    });
+                                }
+                                CampoFormulario::Ruta(etiqueta) => {
+                                    ui.label(*etiqueta);
+                                    ui.text_edit_singleline(&mut f.ruta);
+                                }
+                                CampoFormulario::Interruptor(etiqueta) => {
+                                    ui.checkbox(&mut f.interruptor, *etiqueta);
+                                }
+                            }
+                        }
+                        match studio::catalogo_aplicar::via_de(&op.clase) {
+                            Some(ViaCatalogo::AbstieneNombrada) => {
+                                if let Some(motivo) =
+                                    studio::catalogo_aplicar::motivo_abstencion(&op.clase)
+                                {
+                                    ui.colored_label(tokens::WARNING, motivo);
+                                }
+                            }
+                            _ => {
+                                ui.small("Se previsualiza con sus motivos y se puede deshacer exacta.");
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Aplicar").clicked() {
+                                match studio::catalogo_aplicar::aplicar_formulario(
+                                    f,
+                                    ctx_catalogo,
+                                ) {
+                                    ResultadoCatalogo::Aplicar(action) => {
+                                        aplicar = Some(action);
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(
+                                                mensaje_id,
+                                                format!(
+                                                    "«{}» aplicada al montaje; deshacer la retira exacta.",
+                                                    op.nombre
+                                                ),
+                                            );
+                                        });
+                                    }
+                                    ResultadoCatalogo::Abstencion { motivo, .. } => {
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(
+                                                mensaje_id,
+                                                format!("No se aplicó: {motivo}"),
+                                            );
+                                        });
+                                    }
+                                }
+                            }
+                            if ui.small_button("Cerrar").clicked() {
+                                cerrar = true;
+                            }
+                        });
+                    });
+                }
+                if cerrar {
+                    formulario = None;
+                }
+            }
+        }
+        if !mensaje.is_empty() {
+            ui.colored_label(tokens::IRIS, &mensaje);
+        }
+        if douno {
+            ui.collapsing("Detalle técnico avanzado", |ui| {
+                for op in &ops {
+                    ui.small(format!(
+                        "{} · {}",
+                        op.clase,
+                        if op.en_journal {
+                            "en el journal, con deshacer exacto"
+                        } else {
+                            "superficie del editor"
+                        }
+                    ));
+                }
+            });
+        }
+        ui.small("Cada operación se previsualiza con sus motivos, sin aprobación bloqueante, y se puede deshacer exacta.");
+        // El formulario abierto sobrevive al conmutar Luma/DOUNO y
+        // a cambiar de pestaña: vive en la sesión de la GUI.
+        ui.ctx().data_mut(|d| match &formulario {
+            Some(f) => {
+                d.insert_temp(form_id, f.clone());
+            }
+            None => {
+                d.remove_temp::<FormularioCatalogo>(form_id);
+            }
+        });
+    });
+    aplicar
+}
+
+/// Cómo se procesa el material, en el inspector: opciones en
+/// lenguaje de editor, medición visible por material y abstención
+/// de la opción vigente. Nombres canónicos, filas por operación y
+/// digest viven en el detalle técnico desplegable (backend atrás).
+/// Cambiar emite la op journalada (motivos + digest; undo exacto).
+/// Filas y medición se cachean por solicitud + identidad del
+/// material (ruta, tamaño, mtime): decidir y medir leen el material
+/// y no deben correr en cada frame de la GUI.
+fn selector_motor(
+    ui: &mut egui::Ui,
+    estado: &studio::panel_motor::EstadoMotor,
+    materiales: &[(String, std::path::PathBuf)],
+) -> Option<studio::commands::Edit> {
+    use crate::desktop_ui::tokens;
+    let mut op = None;
+    let etiqueta_de = |nombre: &str| -> String {
+        douno_media_io::motor::Motor::TODOS
+            .iter()
+            .find(|m| m.nombre() == nombre)
+            .map(|m| m.etiqueta_editor().to_string())
+            .unwrap_or_else(|| "Automático".into())
+    };
+    let titulo = format!(
+        "Cómo se procesa tu material · {}",
+        etiqueta_de(estado.solicitud.nombre())
+    );
+    ui.collapsing(titulo, |ui| {
+        ui.small(tokens::MARCA);
+        ui.horizontal_wrapped(|ui| {
+            for nombre in studio::panel_motor::OPCIONES {
+                let seleccionada = nombre == estado.solicitud.nombre();
+                let texto = etiqueta_de(nombre);
+                let etiqueta = if seleccionada {
+                    egui::RichText::new(texto).color(tokens::IRIS).strong()
+                } else {
+                    egui::RichText::new(texto)
+                };
+                if ui.selectable_label(seleccionada, etiqueta).clicked() && !seleccionada {
+                    match studio::panel_motor::op_motor(nombre) {
+                        Ok(edit) => op = Some(edit),
+                        Err(e) => {
+                            ui.colored_label(tokens::WARNING, e.to_string());
+                        }
+                    }
+                }
+            }
+        });
+        let (desc, abst) = studio::panel_motor::descripcion(estado.solicitud.nombre());
+        ui.small(desc);
+        ui.colored_label(tokens::MUTED, format!("se abstiene: {abst}"));
+        // Filas y medición, cacheadas por identidad del material.
+        let clave = {
+            let mut clave = estado.solicitud.nombre().to_string();
+            for (_, ruta) in materiales {
+                let meta = std::fs::metadata(ruta).ok();
+                clave.push_str(&format!(
+                    "|{}:{}:{}",
+                    ruta.display(),
+                    meta.as_ref().map_or(0, |m| m.len()),
+                    meta.and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs())
+                ));
+            }
+            clave
+        };
+        type Cache = (
+            String,
+            Vec<studio::panel_motor::FilaMotor>,
+            Vec<serde_json::Value>,
+        );
+        let cache_id = ui.id().with("selector-motor-filas");
+        let cache = ui.ctx().data(|d| d.get_temp::<Cache>(cache_id));
+        let (filas, medicion) = match cache {
+            Some((k, filas, medicion)) if k == clave => (filas, medicion),
+            _ => {
+                let filas = studio::panel_motor::filas(estado.solicitud, materiales);
+                let medicion = studio::panel_motor::medicion(materiales);
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(cache_id, (clave, filas.clone(), medicion.clone()))
+                });
+                (filas, medicion)
+            }
+        };
+        // Medición visible: qué es cada material, en lenguaje de editor.
+        if materiales.is_empty() {
+            ui.small("Sin material en la secuencia: al importar verás aquí su medición; la entrega ya se decide abajo.");
+        }
+        for m in &medicion {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    tokens::IRIS,
+                    m["material"].as_str().unwrap_or_default(),
+                );
+                ui.small(m["resumen"].as_str().unwrap_or_default());
+            });
+        }
+        let excepciones = filas.iter().filter(|f| f.excepcion).count();
+        if excepciones > 0 {
+            ui.colored_label(
+                tokens::WARNING,
+                format!(
+                    "{excepciones} operación(es) pasan por compatibilidad, declaradas en el detalle técnico"
+                ),
+            );
+        }
+        ui.small("Nada cambia de manos en silencio: pedir una vía concreta o trabaja esa vía o se abstiene con motivo, y el cambio se puede deshacer.");
+        ui.collapsing("Detalle técnico avanzado", |ui| {
+            ui.small(format!(
+                "solicitud {} · {}",
+                estado.solicitud.nombre(),
+                if estado.journalado {
+                    "registrada"
+                } else {
+                    "automática por defecto, sin registro"
+                }
+            ));
+            if let Some(digest) = &estado.digest {
+                ui.small(format!(
+                    "digest {}…",
+                    &digest[..12.min(digest.len())]
+                ));
+            }
+            for fila in &filas {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(format!("{} · {}", fila.material, fila.operacion));
+                    match &fila.motor {
+                        Some(motor) if fila.excepcion => {
+                            ui.colored_label(
+                                tokens::WARNING,
+                                format!("→ {motor} (excepción declarada)"),
+                            );
+                        }
+                        Some(motor) => {
+                            ui.colored_label(tokens::IRIS, format!("→ {motor}"));
+                        }
+                        None => {
+                            ui.colored_label(tokens::WARNING, "→ se abstiene");
+                        }
+                    }
+                });
+                ui.colored_label(tokens::MUTED, &fila.motivo);
+            }
+        });
+    });
+    op
+}
+pub fn show(
+    ui: &mut egui::Ui,
+    m: &mut Motion,
+    at: Option<u64>,
+    n: u64,
+    source: u64,
+    motor: &studio::panel_motor::EstadoMotor,
+    materiales: &[(String, std::path::PathBuf)],
+    ctx_catalogo: &studio::catalogo_aplicar::ContextoCatalogo,
+    douno: bool,
+) -> Option<studio::commands::Action> {
+    let op_motor = selector_motor(ui, motor, materiales)
+        .map(|edit| studio::commands::Action::Edit { ops: vec![edit] });
+    // «Usar» abre el formulario de la operación y «Aplicar» entra
+    // al journal (o se abstiene nombrando lo que falta).
+    let op_catalogo = panel_experto(ui, ctx_catalogo, douno);
+    let op = op_catalogo.or(op_motor);
     masks(ui, m, at);
     stack(ui, m);
     ui.collapsing("Ancla · PiP · Ken Burns", |ui| {
@@ -219,7 +606,9 @@ pub fn show(ui: &mut egui::Ui, m: &mut Motion, at: Option<u64>, n: u64, source: 
                     return;
                 }
                 if let Some(k) = c.points.iter_mut().find(|k| pos(k) == t) {
-                    ui.collapsing("Interpolación de salida", |ui| easing(ui, &mut k.ease));
+                    // En el inspector las curvas van acotadas; el
+                    // lienzo protagonista vive junto al visor.
+                    ui.collapsing("Interpolación de salida", |ui| easing(ui, &mut k.ease, 160.));
                 }
             });
         }
@@ -300,6 +689,7 @@ pub fn show(ui: &mut egui::Ui, m: &mut Motion, at: Option<u64>, n: u64, source: 
             ui.add(egui::Slider::new(&mut l.vignette, -1000..=1000).text("Viñeta ‰"));
         }
     });
+    op
 }
 fn masks(ui: &mut egui::Ui, m: &mut Motion, at: Option<u64>) {
     use studio::timeline_effects::{Combine, PathDraft};

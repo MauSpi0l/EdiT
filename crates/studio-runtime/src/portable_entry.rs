@@ -21,7 +21,8 @@ pub(super) fn configure() {
     ] {
         if std::env::var_os(key).is_none_or(|v| v.is_empty()) {
             if let Some(path) = provider(&exe, file) {
-                std::env::set_var(key, path);
+                // SAFETY: configure() runs in main before eframe or any worker threads start.
+                unsafe { std::env::set_var(key, path) };
             }
         }
     }
