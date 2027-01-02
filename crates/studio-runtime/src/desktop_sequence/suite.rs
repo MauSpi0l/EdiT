@@ -46,6 +46,24 @@ impl Layout {
     fn preset(page: Page) -> Self {
         Self::preset_workspace(espacio_de_pagina(page))
     }
+    /// Vista responsiva de la distribución guardada para este
+    /// tamaño de ventana: no muta lo guardado; al crecer la
+    /// ventana, biblioteca/inspector/doble visor vuelven solos.
+    pub fn responsivo(mut self, espacio: shell::EspacioTrabajo, tamano: egui::Vec2) -> Self {
+        let d = espacio.disposicion_responsiva(tamano.x, tamano.y);
+        if shell::ModoResponsivo::de_tamano(tamano.x, tamano.y)
+            != shell::ModoResponsivo::Completo
+        {
+            self.library = self.library && d.biblioteca;
+            self.inspector = self.inspector && d.inspector;
+            self.pair = self.pair && d.doble_visor;
+            self.top = self.top.min(d.superior.max(0.52));
+            if espacio != shell::EspacioTrabajo::Audio {
+                self.row = self.row.min(d.fila_pistas.max(1));
+            }
+        }
+        self
+    }
     fn valid(&self) -> bool {
         (0.02..=0.5).contains(&self.left)
             && (0.02..=0.5).contains(&self.right)

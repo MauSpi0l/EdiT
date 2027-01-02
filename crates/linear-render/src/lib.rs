@@ -36,6 +36,7 @@ pub mod raster_mask;
 pub mod graphic_matte;
 pub mod spatial_title;
 pub mod scene3d;
+pub mod espacial_fase4;
 pub mod video3d;
 pub mod retime;
 pub mod adaptive_master;
@@ -139,7 +140,7 @@ fn resident_extra(w:usize,h:usize)->u64{
  let tiles=(w as u64).div_ceil(GRAPHIC_TILE as u64)*(h as u64).div_ceil(GRAPHIC_TILE as u64);
  n*12+GRAPHIC_TILE as u64*GRAPHIC_TILE as u64*16+tiles*320
 }
-pub struct Engine<'a>{has_fx:bool,pair:bridge::Workspace,graphic_resident:Option<GraphicResident>,graphic_stats:GraphicsStats,graphic_extra:u64,hardware_admission:Vec<douno_media_io::gpu_decode::Admission>,hardware_layers:u64,hardware_in_frame:bool,craft:Option<craft_timeline::Pool>,craft_frames:u64,p:&'a Project,style:Style,sources:BTreeMap<String,Source>,decoders:BTreeMap<u64,Decoder>,canvas:Option<Canvas>,backend:gpu::Backend,tile_size:Option<usize>,proxy_side:Option<u32>,proxies:BTreeMap<u64,proxy::Reader>,proxy_reads:u64,bt:Vec<f32>,srgb:Vec<f32>,hdr:Option<hdr_delivery::Settings>,hdr_sdr:Vec<f32>,hdr_pq:Vec<f32>,hdr_hlg:Vec<f32>,hdr_workspace:Option<tiles::HdrWorkspace>,lut:Option<Lut3d>,default_layer:Layer,tracks:Vec<Vec<&'a Clip>>,cache:frame_cache::Cache,cache_frame:Vec<u8>,pub opens:u64,pub budget:u64,pub peak:u64,pub width:u32,pub height:u32,pub end:u64,estado_pipeline:douno_color::reduccion_ruido::EstadoTemporal,validacion_pipeline:Option<pipeline_color::ValidacionPipeline>,ultimo_informe_pipeline:Option<pipeline_color::InformePipeline>,ultimo_cuadro_pipeline:Option<u64>,pub cuadros_pipeline:u64,plugins_compilados:Vec<douno_estabilidad::wasm_plugin::PluginWasm>,ultimos_informes_wasm:Vec<capas_secuencia::InformeCapaWasm>,ultimos_informes_splats:Vec<capas_secuencia::InformeCapaSplats>,pub cuadros_capas:u64}
+pub struct Engine<'a>{has_fx:bool,pair:bridge::Workspace,graphic_resident:Option<GraphicResident>,graphic_stats:GraphicsStats,graphic_extra:u64,hardware_admission:Vec<douno_media_io::gpu_decode::Admission>,hardware_layers:u64,hardware_in_frame:bool,craft:Option<craft_timeline::Pool>,craft_frames:u64,p:&'a Project,style:Style,sources:BTreeMap<String,Source>,decoders:BTreeMap<u64,Decoder>,canvas:Option<Canvas>,backend:gpu::Backend,tile_size:Option<usize>,proxy_side:Option<u32>,proxies:BTreeMap<u64,proxy::Reader>,proxy_reads:u64,bt:Vec<f32>,srgb:Vec<f32>,hdr:Option<hdr_delivery::Settings>,hdr_sdr:Vec<f32>,hdr_pq:Vec<f32>,hdr_hlg:Vec<f32>,hdr_workspace:Option<tiles::HdrWorkspace>,lut:Option<Lut3d>,default_layer:Layer,tracks:Vec<Vec<&'a Clip>>,cache:frame_cache::Cache,cache_frame:Vec<u8>,pub opens:u64,pub budget:u64,pub peak:u64,pub width:u32,pub height:u32,pub end:u64,estado_pipeline:douno_color::reduccion_ruido::EstadoTemporal,validacion_pipeline:Option<pipeline_color::ValidacionPipeline>,ultimo_informe_pipeline:Option<pipeline_color::InformePipeline>,ultimo_cuadro_pipeline:Option<u64>,pub cuadros_pipeline:u64,plugins_compilados:Vec<douno_estabilidad::wasm_plugin::PluginWasm>,ultimos_informes_wasm:Vec<capas_secuencia::InformeCapaWasm>,ultimos_informes_splats:Vec<capas_secuencia::InformeCapaSplats>,ultimos_informes_espaciales:Vec<espacial_fase4::InformeEspacial>,pub cuadros_capas:u64}
 impl<'a> Engine<'a>{
  pub fn new(p:&'a Project,style:&Style,preview:Option<u32>,budget:u64,assume:bool)->Result<Self>{Self::new_mode(p,style,preview,budget,assume,false,None)}
  pub fn new_tiled(p:&'a Project,style:&Style,preview:Option<u32>,budget:u64,assume:bool)->Result<Self>{Self::new_mode(p,style,preview,budget,assume,true,None)}
@@ -175,7 +176,7 @@ impl<'a> Engine<'a>{
   let hdr_workspace=if hdr.is_some(){Some(tiles::HdrWorkspace::new(width as usize,height as usize,tile+2*tiles::halo(style),backend.enabled())?)}else{None};
   let(hdr_sdr,hdr_pq)=hdr.as_ref().map(hdr_pipeline::tables).unwrap_or_default();let hdr_hlg=if sources.values().any(|s|s.hdr_signal==Some(hdr_pipeline::Signal::Hlg2020)){hdr_pipeline::hlg_table()}else{vec![]};
   let mut stored=style.clone();if let Some(cfg)=&hdr{for clips in &tracks{for clip in clips{if let Some(camera)=&sources[&clip.asset_id].camera_log{let scale=(cfg.white_nits/10000.)as f32;stored.layers.entry(clip.id).or_default().camera_matrix=Some(camera.matrix.map(|r|r.map(|v|v*scale)));}}}}
-   Ok(Self{has_fx,pair:Default::default(),graphic_resident:None,graphic_stats:GraphicsStats::default(),graphic_extra:scene_extra(width as usize,height as usize,tiled.then_some(tile),style),hardware_admission:Vec::new(),hardware_layers:0,hardware_in_frame:false,craft:None,craft_frames:0,p,style:stored,hdr,hdr_sdr,hdr_pq,hdr_hlg,hdr_workspace,sources,decoders:BTreeMap::new(),canvas:if tiled{None}else{Some(Canvas::new(width as usize,height as usize)?)},backend,tile_size:tiled.then_some(tile),proxy_side:preview.filter(|_|style.render.proxy_dir.is_some()),proxies:BTreeMap::new(),proxy_reads:0,bt:compositor::transfer_table(Transfer::Bt709),srgb:compositor::transfer_table(Transfer::Srgb),lut,default_layer:Layer::default(),tracks,cache:frame_cache::Cache::new(cache_budget as usize),cache_frame:Vec::new(),opens:0,budget,peak,width,height,end,estado_pipeline:Default::default(),validacion_pipeline:None,ultimo_informe_pipeline:None,ultimo_cuadro_pipeline:None,cuadros_pipeline:0,plugins_compilados:style.plugins_wasm.iter().map(|c|c.cargar()).collect::<Result<Vec<_>>>()?,ultimos_informes_wasm:vec![],ultimos_informes_splats:vec![],cuadros_capas:0})
+   Ok(Self{has_fx,pair:Default::default(),graphic_resident:None,graphic_stats:GraphicsStats::default(),graphic_extra:scene_extra(width as usize,height as usize,tiled.then_some(tile),style),hardware_admission:Vec::new(),hardware_layers:0,hardware_in_frame:false,craft:None,craft_frames:0,p,style:stored,hdr,hdr_sdr,hdr_pq,hdr_hlg,hdr_workspace,sources,decoders:BTreeMap::new(),canvas:if tiled{None}else{Some(Canvas::new(width as usize,height as usize)?)},backend,tile_size:tiled.then_some(tile),proxy_side:preview.filter(|_|style.render.proxy_dir.is_some()),proxies:BTreeMap::new(),proxy_reads:0,bt:compositor::transfer_table(Transfer::Bt709),srgb:compositor::transfer_table(Transfer::Srgb),lut,default_layer:Layer::default(),tracks,cache:frame_cache::Cache::new(cache_budget as usize),cache_frame:Vec::new(),opens:0,budget,peak,width,height,end,estado_pipeline:Default::default(),validacion_pipeline:None,ultimo_informe_pipeline:None,ultimo_cuadro_pipeline:None,cuadros_pipeline:0,plugins_compilados:style.plugins_wasm.iter().map(|c|c.cargar()).collect::<Result<Vec<_>>>()?,ultimos_informes_wasm:vec![],ultimos_informes_splats:vec![],ultimos_informes_espaciales:vec![],cuadros_capas:0})
  }
  /// Only the graphic overlay is replaceable; all video/color/decoder state stays resident.
  pub fn replace_graphics(&mut self,motion:douno_motion_graphics::Scene,mattes:Vec<graphic_matte::GraphicMatte>,titles:Vec<spatial_title::Title>)->Result<()>{
@@ -295,12 +296,20 @@ impl<'a> Engine<'a>{
   if let Some(r)=&mut self.graphic_resident{r.frame=resident_frame;}
   self.etapas_finales(f)?;
   Ok(self.canvas.as_ref().ok_or("Canvas missing")?)}
- /// Etapas finales de cuadro completo en orden declarado: splats
+ /// Etapas finales de cuadro completo en orden declarado: composiciones espaciales fase4 → splats
  /// con cámara del cuadro → plugin WASM aislado → pipeline de
  /// color. Mismo camino en preview/proof/entrega SDR.
  pub(crate) fn etapas_finales(&mut self,f:u64)->Result<()>{
   if !self.style.needs_full_frame(){return Ok(())}
   let (w,h)=(self.width as usize,self.height as usize);
+  self.ultimos_informes_espaciales.clear();
+  for comp in &self.style.composiciones{
+   if comp.activa(f){
+    let canvas=self.canvas.as_mut().ok_or("Canvas missing")?;
+    let informe=comp.aplicar(f,&mut canvas.pixels,w,h)?;
+    self.ultimos_informes_espaciales.push(informe);
+   }
+  }
   self.ultimos_informes_splats.clear();
   for capa in &self.style.capas_splats{
    if capa.activa(f){
@@ -317,7 +326,7 @@ impl<'a> Engine<'a>{
     self.ultimos_informes_wasm.push(informe);
    }
   }
-  if !self.ultimos_informes_splats.is_empty()||!self.ultimos_informes_wasm.is_empty(){self.cuadros_capas+=1;}
+  if !self.ultimos_informes_espaciales.is_empty()||!self.ultimos_informes_splats.is_empty()||!self.ultimos_informes_wasm.is_empty(){self.cuadros_capas+=1;}
   if let Some(pipeline)=&self.style.pipeline_color{
    if self.validacion_pipeline.is_none(){self.validacion_pipeline=Some(pipeline.validacion()?);}
    let secuencial=self.ultimo_cuadro_pipeline==Some(f.wrapping_sub(1))||(self.ultimo_cuadro_pipeline.is_none()&&f==0);
@@ -337,6 +346,7 @@ impl<'a> Engine<'a>{
  pub fn informe_pipeline(&self)->Option<&pipeline_color::InformePipeline>{self.ultimo_informe_pipeline.as_ref()}
  pub fn informes_wasm(&self)->&[capas_secuencia::InformeCapaWasm]{&self.ultimos_informes_wasm}
  pub fn informes_splats(&self)->&[capas_secuencia::InformeCapaSplats]{&self.ultimos_informes_splats}
+ pub fn informes_espaciales(&self)->&[espacial_fase4::InformeEspacial]{&self.ultimos_informes_espaciales}
  pub fn frame_bytes(&mut self,f:u64,display:bool,out:&mut Vec<u8>,cancel:&dyn Fn()->bool)->Result<()>{self.frame_bytes_inner(f,display,false,false,&[],None,None,out,cancel)}
  /// Absolute linear Rec2020 float32, RGB interleaved little endian, no tone mapping.
  /// Band anchor = number of native video tracks below the band, including gaps.

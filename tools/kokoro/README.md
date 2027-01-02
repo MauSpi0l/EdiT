@@ -33,10 +33,19 @@ Dependencias Python del puente: `kokoro-onnx` (MIT),
 
 ## G2P: español propio, sin espeak-ng
 
-En español fonemiza el G2P propio de EdiT en Rust
-(`crates/gen-audio/src/g2p_kokoro.rs`: seseo latinoamericano,
-yeísmo, β/ð/ɣ, acento léxico, números a palabras; θ/ʎ si el
-perfil pide acento peninsular) y el puente recibe `--fonemas`:
+En español mexicano es-MX (no peninsular) fonemiza el G2P
+propio de EdiT en Rust (`crates/gen-audio/src/g2p_kokoro.rs`:
+seseo, yeísmo, ɛ->e, t dental sin tʰ, tj diptongo, β/ð/ɣ,
+acento léxico, números a palabras; θ/ʎ solo si el perfil pide
+acento peninsular). R/rr mexicana pesada y poderosa por
+defecto (`peso_rr=2` -> rɾ en Rosa/perro/corre/tierra, la ɾ
+simple de pero/caro intacta; abierto 0=ɾ, 1=r, 3=rɾɾ),
+modismos mexas con prosodia propia (qué onda/órale/ándale/no
+manches/qué chido/va que va/tantito/ahorita, defecto sí) y
+emociones centradas (16 modos sobre cualquier voz: estilo
+<=0.10, velocidad/tono/pausas suaves, silencios dramáticos;
+intensidad abierta escala). El puente recibe `--fonemas` más
+`--pausa-frase/--pausa-clausula/--peso-rr` declarados:
 **espeak-ng (GPL) no se carga ni se empaqueta**. Para otros
 idiomas espeak-ng actúa como herramienta separada del usuario,
 declarada en el recibo (`g2p: espeak-ng-separado`).
@@ -58,17 +67,21 @@ recibo (`backend: "fallback_formantes"`, motivo nombrado), con
 la F0/velocidad/emoción/semitonos del perfil. Nunca suena otra
 voz en silencio ni se finge Kokoro.
 
-## Voz abierta y graves/agudas naturales
+## Voz abierta mexicana: catálogo 57, R/rr pesada, modismos, emociones centradas
 
-Catálogo de 26 perfiles EdiT medidos (LUMA/DOUNO/EdiT, ver
-`project_catalog` → `voces`), incluidas graves naturales
-(DOUNO Profundo/Grave, LUMA Grave) y agudas naturales (LUMA
-Aguda/Cristal, DOUNO Agudo): la mezcla de vectores pone el
-timbre grave/agudo y los semitonos base (±1..3, sin artefacto
-de octava) el registro, con F0 medido en la frase de muestra.
-Es un punto de partida: se acepta cualquier `catalogo_id`
-(también inventado), cualquier mezcla de las 54 voces Kokoro o
-nombres libres con pesos, emoción y acento en texto libre,
-velocidad/semitonos (acotados con ajuste declarado) y campos
-extra, que se conservan en el perfil journalado (`voz|tgt|*`,
-undo exacto). Ningún tipo de voz se rechaza.
+Catálogo de 57 perfiles EdiT medidos (LUMA/DOUNO/EdiT, ver
+`project_catalog` → `voces`): 20 originales, graves/agudas
+naturales (de semitonos base y medidas por mezcla: DOUNO
+Ónix/Trueno/Roble, LUMA Alba/Sol/Perla/Violeta/Cielo…), 16 de
+la fase de emociones (Luna/Miel/Alicia/Lirio/París/Asha/Nila/
+Xiao/Yi, Adán/Eric/Daniel/Fábula/Omega/Psi/Paulista) y las
+frescas mexicanas LUMA Citlali (175.8 Hz)/Xóchitl (169.0),
+DOUNO Rodrigo (131.9)/Cuauhtémoc (118.2), con F0 medido en la
+frase de muestra de cada tanda. Es un punto de partida: se
+acepta cualquier `catalogo_id` (también inventado), cualquier
+mezcla de las 54 voces Kokoro o nombres libres con pesos,
+emoción centrada o libre, intensidad, peso_rr, modismos_mex,
+pausas, acento en texto libre, velocidad/semitonos (acotados
+con ajuste declarado) y campos extra, que se conservan en el
+perfil journalado (`voz|tgt|*`, undo exacto). Ningún tipo de
+voz se rechaza.

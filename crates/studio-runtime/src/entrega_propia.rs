@@ -428,6 +428,9 @@ pub fn entregar(journal: &Path, preset_id: Option<&str>, salida: &Path) -> Resul
         "document_sha256": status.document_sha256,
         "subtitulos_cues": subtitulos_cues,
     });
+    if let Some(recibo) = &opciones.recibo_params {
+        salida_json["consumo_params"] = recibo.a_json();
+    }
     if let (Some(destino), Some(origen)) = (salida_json.as_object_mut(), resultado.as_object()) {
         for (k, v) in origen {
             destino.insert(k.clone(), v.clone());

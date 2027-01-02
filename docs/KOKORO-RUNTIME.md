@@ -35,25 +35,31 @@ verifica y lo que falta, sin humo.
   debe incluir `tools/kokoro/` en el bundle para que esa copia
   exista (workflow fuera de este frente; sin él, `-KokoroRoot`
   falla nombrado en vez de instalar a medias).
-- **G2P español propio** (`crates/gen-audio/src/g2p_kokoro.rs`):
-  texto → fonemas IPA del vocabulario Kokoro con seseo
-  latinoamericano, yeísmo, aproximantes β/ð/ɣ, vibrantes ɾ/r,
-  diptongos j/w, acento léxico ˈ y números a palabras; θ/ʎ si
-  el perfil pide acento peninsular. El puente recibe
-  `--fonemas` y **espeak-ng (GPL) no se carga** (stubs que
-  fallan nombrado si algo intenta fonemizar). Otros idiomas:
-  espeak-ng como herramienta separada del usuario, declarada en
-  el recibo (`g2p: espeak-ng-separado`), nunca empaquetada.
+- **G2P español mexicano propio** (`crates/gen-audio/src/g2p_kokoro.rs`):
+  texto → fonemas IPA del vocabulario Kokoro es-MX (no
+  peninsular): seseo, yeísmo, ɛ->e, t dental sin tʰ, tj
+  diptongo, aproximantes β/ð/ɣ, diptongos j/w, acento léxico ˈ
+  y números a palabras; θ/ʎ solo si el perfil pide acento
+  peninsular. R/rr pesada y poderosa por defecto
+  (`peso_rr=2` -> rɾ; la r sola dura igual que ɾ en Kokoro,
+  medido en el catálogo externo, rɾ suma ~54 ms/vibrante; la ɾ
+  de pero/caro no se toca; abierto 0/1/3+), modismos mexas
+  con prosodia propia y capa `corregir_mx` sobre fonemas. El
+  puente recibe `--fonemas` + pausas/peso declarados y
+  **espeak-ng (GPL) no se carga**. Otros idiomas: espeak-ng
+  como herramienta separada declarada, nunca empaquetada.
   Límites honestos del G2P: nombres extranjeros y excepciones
   (México, whisky) se aproximan por regla; no hay acento
   secundario ˌ ni asimilaciones finas de espeak.
-- **Catálogo 26**: las 20 originales más graves naturales
-  (DOUNO Profundo/Grave, LUMA Grave) y agudas naturales (LUMA
-  Aguda/Cristal, DOUNO Agudo). La mezcla de vectores pone el
-  timbre y `semitonos_base` (±1..3) el registro, sin desplazar
-  una octava; F0 medido con el pipeline real en la frase de
-  muestra. MCP abierto igual: cualquier id/mezcla/emoción/
-  acento/semitonos sin rechazar ningún tipo de voz.
+- **Catálogo 57 + emociones centradas**: 20 originales +
+  graves/agudas naturales (semitonos base y por mezcla) + 16
+  de la fase de emociones + frescas mexicanas Citlali/Xóchitl/
+  Rodrigo/Cuauhtémoc, F0 medido por tanda. 16 modos centrados
+  independientes de la voz (estilo <=0.10, vel 0.94–1.06, tono
+  <=±0.6 st salvo miedo/asombro +1.0, pausas moderadas,
+  silencios dramática/suspenso; intensidad abierta). MCP
+  abierto igual: cualquier id/mezcla/emoción/acento/peso_rr/
+  modismos/pausas sin rechazar ningún tipo de voz.
 - **Recibo**: `backend`, `g2p`, `modelo` (dir, archivos,
   verificado), ajustes (incl. fonemas usados), motivo de
   fallback. Degradación siempre declarada, nunca silenciosa.

@@ -2,6 +2,7 @@ pub mod av_signature;
 pub mod evidencia_cache;
 pub mod descriptor;
 pub mod ecap;
+pub mod esl_fase4;
 pub mod mcp_contract;
 pub mod token_ledger;
 pub mod voz_catalogo;

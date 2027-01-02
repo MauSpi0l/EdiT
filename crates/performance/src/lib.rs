@@ -153,3 +153,8 @@ pub mod fisico;
 /// sensor físico + Roofline/Pareto/SIMD medido + ColaTransversal
 /// (color/VFX/audio/render) para preview y export.
 pub mod produccion;
+
+/// Compilador audiovisual fase 4: lazy + CSE + fusión de kernels +
+/// teselas/SIMD + Roofline/selección de motor + memo caché por
+/// contenido con invalidación granular sobre el IR unificado.
+pub mod compilador;

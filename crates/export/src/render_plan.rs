@@ -261,12 +261,13 @@ pub fn grafo_desde_opciones(p: &Project, opciones: &OpcionesNativas) -> Result<G
     if opciones.pipeline_color.is_some()
         || !opciones.plugins_wasm.is_empty()
         || !opciones.capas_splats.is_empty()
+        || !opciones.composiciones.is_empty()
     {
         let nodo = opaca(
             "etapas_finales".into(),
             huella_texto(&format!(
-                "{:?}:{:?}:{:?}",
-                opciones.pipeline_color, opciones.plugins_wasm, opciones.capas_splats
+                "{:?}:{:?}:{:?}:{:?}",
+                opciones.pipeline_color, opciones.plugins_wasm, opciones.capas_splats, opciones.composiciones
             )),
             actual,
         );
@@ -282,6 +283,51 @@ pub fn grafo_desde_opciones(p: &Project, opciones: &OpcionesNativas) -> Result<G
             actual,
         );
         actual = empujar(&mut nodos, nodo);
+    }
+    if let Some(motor) = &opciones.motor_solicitado {
+        // engine.select entra en la identidad: cambiar de motor es
+        // otra entrega, nunca sustitución silenciosa.
+        let nodo = opaca(
+            format!("motor_{motor}"),
+            huella_texto(motor),
+            actual,
+        );
+        actual = empujar(&mut nodos, nodo);
+    }
+    if let Some(digest) = &opciones.ir_digest {
+        // Sistema IR creativo consumido: su digest entra en la
+        // identidad (cambiar un enlace/puerto es otra entrega).
+        let nodo = opaca("ir_creativa".into(), huella_texto(digest), actual);
+        actual = empujar(&mut nodos, nodo);
+    }
+    if let Some(canal) = &opciones.canal_paralelo {
+        // Canal paralelo como estructura, no como etapa opaca: dos
+        // ramas desde el mismo nodo (lineal y no lineal) mezcladas
+        // con el peso complementario declarado.
+        let rama_lineal = empujar(
+            &mut nodos,
+            opaca(
+                "canal_lineal".into(),
+                huella_texto(&format!("{:?}", canal.lineal)),
+                actual,
+            ),
+        );
+        let rama_no_lineal = empujar(
+            &mut nodos,
+            opaca(
+                "canal_no_lineal".into(),
+                huella_texto(&format!("{:?}", canal.no_lineal)),
+                actual,
+            ),
+        );
+        actual = empujar(
+            &mut nodos,
+            NodoUnificado::nuevo(
+                format!("canal_paralelo_{:?}", canal.punto),
+                OpCanonica::Mezcla { peso: canal.peso_lineal },
+                vec![rama_lineal, rama_no_lineal],
+            ),
+        );
     }
     actual = empujar(
         &mut nodos,
@@ -634,4 +680,32 @@ mod tests {
         assert!(recibo_paridad(&otro, &g, &[0], &sources).is_err());
         assert!(recibo_paridad(&plan, &g, &[], &sources).is_err());
     }
+}
+
+/// Compila el grafo de la entrega con el compilador audiovisual
+/// fase 4 (lazy+CSE+fusión+teselas/SIMD+Roofline/selección de
+/// motor): el informe viaja en el recibo de entrega/preview y es
+/// la misma identidad que `grafo_hash` (hash semántico coincide).
+pub fn compilar_entrega(
+    p: &Project,
+    opciones: &OpcionesNativas,
+    gpu_disponible: bool,
+) -> Result<douno_performance::compilador::InformeCompilacion> {
+    let grafo = grafo_desde_opciones(p, opciones)?;
+    let mut entrada = douno_performance::compilador::EntradaCompilador::produccion(
+        p.profile.width,
+        p.profile.height,
+    );
+    entrada.gpu_disponible = gpu_disponible
+        || opciones.motor_solicitado.as_deref() == Some("gpu");
+    let compilado = douno_performance::compilador::compilar(
+        &grafo,
+        &[],
+        &entrada,
+        &douno_performance::planificador::Costos::default(),
+    )
+    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+        format!("abstención de motor: compilador de entrega: {e}").into()
+    })?;
+    Ok(compilado.informe)
 }

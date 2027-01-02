@@ -272,7 +272,8 @@ fn prepare_snapshot(doc:migration::Document,original:Project,status:commands::St
     // conservan la escena horneada al ángulo inicial, declarado.
     style.pipeline_color=super::timeline_color::pipeline_render(&doc)?;
     style.plugins_wasm=super::plugin_wasm_journal::capas_de_registros(&primitivas,frames)?;
-    if hdr.is_some()&&(style.pipeline_color.is_some()||!style.plugins_wasm.is_empty()){
+    style.composiciones=super::comp_espacial::composiciones_de_registros(&primitivas,frames)?;
+    if hdr.is_some()&&(style.pipeline_color.is_some()||!style.plugins_wasm.is_empty()||!style.composiciones.is_empty()){
         return Err(err("Pipeline de color/plugin WASM journalados son etapas finales SDR; la entrega HDR PQ se abstiene nombrándolo: entrega SDR o retira la etapa del montaje"));
     }
     if hdr.is_some(){

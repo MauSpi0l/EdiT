@@ -237,6 +237,7 @@ impl DominioExperto {
                 "motion_anuncio",
                 "composicion_html",
                 "grafo_creativo",
+                "imagen_web",
             ],
             Self::Color => &["color_profesional", "cuentagotas"],
             Self::Audio => &["audio_cleanup", "subtitle_track"],

@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 /// Clases nuevas del panel; multi-instancia (varios sólidos/plantillas/
 /// expresiones conviven, a diferencia de las propuestas de secuencia
 /// únicas como corrientes o la pista de subtítulos).
-pub const CLASES_PANEL: [&str; 16] = [
+pub const CLASES_PANEL: [&str; 17] = [
     "solid",
     "humo_titulo",
     "motion_template",
@@ -56,6 +56,8 @@ pub const CLASES_PANEL: [&str; 16] = [
     "forma_rapida",
     // Paquete 2-3: grafo creativo conectado a parámetros reales.
     "grafo_creativo",
+    // Fase 4: pieza imagen↔código↔web sincronizada (multi-instancia).
+    "imagen_web",
 ];
 const MAX_DURACION: u64 = 3600; // 2 min a 30 fps por pieza del panel
 const MAX_CAPAS_PLANTILLA: usize = 64;
@@ -1260,6 +1262,8 @@ pub fn validar_payload(clase: &str, payload: &Value) -> Result<()> {
         }
         "forma_rapida" => super::morph_formas::validar_forma(payload),
         "grafo_creativo" => super::grafo_web3d::validar_payload(payload),
+        "imagen_web" => super::imagen_web::validar_payload(payload),
+        "comp_espacial" => super::comp_espacial::validar_payload(payload),
         "splats" => super::superficie_splats::validar_payload(payload),
         "plugin_wasm" => super::plugin_wasm_journal::validar_payload(payload),
         _ => Err(err(format!("Clase de panel desconocida: {clase}"))),
@@ -1581,6 +1585,11 @@ pub fn capas_de_registros(
                 let p: super::grafo_web3d::PiezaGrafo =
                     serde_json::from_value(r.payload.clone())?;
                 capas.extend(super::grafo_web3d::capas_de_pieza(&p, &r.id, frames)?);
+            }
+            "imagen_web" => {
+                let p: super::imagen_web::PiezaImagenWeb =
+                    serde_json::from_value(r.payload.clone())?;
+                capas.extend(super::imagen_web::capas_de_pieza(&p, &r.id, frames)?);
             }
             _ => {}
         }
@@ -1937,6 +1946,12 @@ pub fn motivos_de(clase: &str, payload: &Value) -> Vec<String> {
             .map_or(vec![], |p| super::plugin_wasm_journal::motivos_de(&p)),
         "grafo_creativo" => serde_json::from_value::<super::grafo_web3d::PiezaGrafo>(payload.clone())
             .map_or(vec![], |p| super::grafo_web3d::motivos_de(&p)),
+        "imagen_web" => serde_json::from_value::<super::imagen_web::PiezaImagenWeb>(payload.clone())
+            .map_or(vec![], |p| super::imagen_web::motivos_de(&p)),
+        "comp_espacial" => serde_json::from_value::<
+            douno_linear_render::espacial_fase4::ComposicionEspacial,
+        >(payload.clone())
+        .map_or(vec![], |p| super::comp_espacial::motivos_de(&p)),
         _ => vec![],
     }
 }
@@ -2311,7 +2326,7 @@ pub fn catalogo() -> Value {
             entrada("interop","Blender y After Effects sin perder elementos","importar/exportar desde el editor con inventario previo","Blender por OBJ con materiales o glTF; After Effects por archivo de claves y expresiones, LUT de color y plantilla firmada; antes de tocar el montaje ves qué se conserva, qué se transforma y qué no entra".into(),true,"formatos propietarios de proyecto no se abren: se dice y se ofrece la ruta abierta; texturas, skinning o expresiones sin equivalente quedan nombrados en el inventario, nunca perdidos en silencio"),
             entrada("intercambio_timeline","Intercambio de montaje (OTIO/EDL)","Controles · Montaje: importar EDL con informe de fidelidad","cortes hacia y desde otros editores: el EDL entra al montaje como una sola edición deshacible con su informe de fidelidad (disoluciones conservadas como transición; wipe, key y efectos quedan nombrados antes de aplicar) y el OTIO trae los cortes de imagen".into(),false,"reel sin material registrado, tasa distinta de la secuencia, velocidad implícita o pérdidas no aceptadas: se abstiene nombrándolo y no se aplica nada a medias"),
             entrada("gen_audio","Generar banda sonora, ambiente y Foley","Controles · Sonido: escenas, tempo, modo y semilla","quinto dominio creativo: banda sonora que se adapta a las escenas y reorganiza sus compases si cambia una duración, síntesis y Foley procedural (pasos, impacto, viento, lluvia) con semilla fija; el audio generado entra en su pista editable y deshacible, sin conexión".into(),false,"duración, escenas o parámetros fuera de cotas: se abstiene nombrándolo, nunca recorta en silencio"),
-            entrada("edit_voice","EdiT Voice: narración en español","Controles · Sonido: texto, emoción y velocidad","escribe el texto y elige emoción, ritmo y entonación: narración en español latinoamericano con prosodia y sincronización por muestra, en su pista editable y deshacible".into(),false,"Kokoro abierto (26 perfiles EdiT incl. graves/agudas naturales, o cualquier mezcla/emoción/acento, au.voice con historial): con el modelo Apache-2.0 ~116MB instalado suena Kokoro; sin modelo, respaldo por formantes declarado en el recibo, nunca otra voz en silencio"),
+            entrada("edit_voice","EdiT Voice: narración en español mexicano","Controles · Sonido: texto, voz, emoción centrada y R/rr","escribe el texto y elige voz (Citlali, Xóchitl, Rodrigo, Cuauhtémoc…), emoción centrada y peso de la R/rr pesada: narración mexicana con modismos mexas y sincronización por muestra, en su pista editable y deshacible".into(),false,"Kokoro abierto (57 perfiles EdiT mexicanos incl. graves/agudas naturales, o cualquier mezcla/emoción/acento, au.voice con historial): con el modelo Apache-2.0 ~116MB instalado suena Kokoro; sin modelo, respaldo por formantes declarado en el recibo, nunca otra voz en silencio"),
             entrada("motor","Cómo se procesa tu material","selector en el inspector","automático por defecto: trabaja el nuestro y la compatibilidad solo aparece donde aún no llegamos, declarada por material y operación".into(),false,"pedir una vía concreta que no cubre tu material se abstiene con el motivo; nunca se sustituye en silencio"),
             entrada("raw_frontera","RAW de cámara y cine","importar RAW / inspeccionar RAW","foto RAW de Canon, Nikon, Sony, Fujifilm y Panasonic (CR2/CR3, NEF, ARW, RAF, RW2 y DNG) decodificada en el editor con demosaic propio a RGB16 lineal, con inventario firmado y control de calidad; RAW de cine Blackmagic, RED y Canon se reconoce y se inventaría el SDK propietario que instales tú, sin copiarlo".into(),false,"cámara o modo nuevo no cubierto, patrón de sensor fuera del demosaic propio o RAW de cine sin tu SDK instalado: se abstiene nombrándolo y nunca usa la vista previa incrustada en silencio"),
             entrada("medicion","Medición del material y del cuadro","inspector: medición por material; scopes del cuadro compuesto","duración, tamaño, cuadros y canales de cada material; volumen y picos del sonido; histograma, forma de onda y vectorscopio del cuadro tal como se verá".into(),false,"material no localizado, solo cabecera legible o volumen bajo el suelo de medición: se dice qué no se midió"),
@@ -2320,6 +2335,8 @@ pub fn catalogo() -> Value {
             entrada("subtitle_track","Pista de subtítulos","primitivas-preview/commit",format!("subtítulos {subtitulos} con ida y vuelta exacta, cue a cue"),false,"lo no representable sin pérdida se rechaza nombrándolo"),
             entrada("web_relieve","Relieve 3D desde composición web","Controles · Relieve y 3D: composición, cuadro capturado y duración","captura un cuadro de tu composición declarativa y lo convierte en relieve editable con textura, en su tramo del montaje y deshacible; sin scripts ni recursos externos".into(),false,"cuadro o duración fuera de rango, o composición con valores fuera del rango SDR: se abstiene nombrándolo"),
             entrada("splats","Gaussian Splatting desde foto","Controles · Relieve y 3D: foto, detalle, órbita e inclinación","tu foto se convierte en splats gaussianos con profundidad estimada sin IA y se renderiza cuadro a cuadro con la cámara interpolada entre el encuadre inicial y el final que apruebas, ordenado por profundidad y componiendo igual en revisión y entrega; el dorso no se inventa".into(),false,"foto sin silueta medible, órbita fuera de cotas o más splats que el presupuesto: se abstiene nombrándolo y sugiere subir el detalle de rejilla"),
+        entrada("imagen_web","Imagen ↔ código ↔ web ↔ video ↔ 3D","panel-op imagen_web / MCP img.pieza","tu imagen se vuelve código y SVG editables sincronizados a tres bandas (conflictos tipados, nunca sobrescritura silenciosa), con residuo raster híbrido, horneado cuadro a cuadro con reloj racional en revisión y entrega y silueta extruida PBR".into(),false,"ids código/SVG que no casan, rango fuera de la secuencia o SVG que el motor web no honra: se abstiene nombrándolo"),
+        entrada("comp_espacial","Composición espacial 2.5D/3D","Controles · Relieve y 3D: escena, dirección semántica, ramas","escena 2.5D/3D con extrusión Bézier, procedural, booleanas, modificadores, PBR con sombras, volumétrica, DOF, motion blur, partículas, tracking, Gaussian y morphing, dirigida por intención con alternativas Q(x) y ramas creativas con memoria; mismo render en revisión y entrega".into(),false,"escena inválida, rango fuera de la secuencia o más de 8 composiciones: se abstiene nombrándolo"),
             entrada("planar_warp","Perspectiva plana nodal","vista nodal: nodo Perspectiva plana con inclinación, escala y giro","inclina el plano como si girara en el espacio con homografía exacta, enlazable al grafo creativo para que el sonido o el seguimiento muevan la perspectiva".into(),true,"inclinación, escala o giro fuera de cotas, o enlace con unidad que no casa: se abstiene nombrándolo"),
             entrada("plugin_wasm","Efecto plugin aislado","Controles · Efectos y vista nodal: archivo del efecto e interruptor","un efecto de terceros corre aislado sobre los píxeles del cuadro, sin acceso a tus archivos ni a la red, con presupuesto de cálculo acotado y resultado determinista; entra al montaje en su tramo, se compone igual en revisión y entrega y se deshace como cualquier efecto; si falla, el cuadro queda intacto".into(),false,"módulo con acceso al anfitrión, memoria o cálculo fuera de presupuesto, o fallo al ejecutar: se abstiene nombrándolo y no toca el cuadro"),
             entrada("entrega_nativa","Entrega profesional (fundido, títulos, subtítulos, volumen)","panel de entrega","fundido entre planos, títulos y subtítulos quemados en pantalla, volumen final medido, preset de entrega con control de calidad del archivo y Entregar todo: un solo gesto produce todos los formatos del perfil (máster, MP4 máster, imágenes, sonido solo y subtítulos), cada uno verificado; compone efectos, plantillas, velocidad, limpieza y subtítulos de la secuencia".into(),false,"si algo no se puede entregar tal cual (efecto aún no compuesto en la salida, subtítulo que se solapa o carácter no disponible, destino que no casa con el preset) se avisa nombrándolo antes de crear archivos y se sugiere la corrección; nunca se entrega otra cosa en silencio"),

@@ -37,15 +37,19 @@
 //!
 //! Semitonos: desplazamiento de tono sin cambiar duración
 //! (remuestreo + WSOLA propio) sobre la salida Kokoro; en el
-//! fallback, F0 multiplicada por 2^(st/12). Emoción: texto libre
-//! mapeado por palabras clave a ritmo/tono/energía declarados;
-//! emoción desconocida se conserva y suena neutra, no se rechaza.
+//! fallback, F0 multiplicada por 2^(st/12). Español mexicano
+//! es-MX por defecto: R/rr pesada y poderosa (`peso_rr=2` ->
+//! rɾ, abierto), modismos mexas con prosodia propia y emociones
+//! centradas (16 modos independientes de la voz: estilo hacia
+//! voz expresiva <=0.10, velocidad/tono/pausas suaves, silencios
+//! dramáticos; intensidad abierta escala). Emoción libre no
+//! listada se conserva y suena neutra declarada, no se rechaza.
 
-use crate::g2p_kokoro::texto_a_fonemas_es;
+use crate::g2p_kokoro::{moldear_fonemas, moldear_mexicano, texto_a_fonemas_es_peso};
 use crate::pipeline_voz::Sha256;
 use crate::voz::{ControlesVoz, Emocion, prosodia, render_formante};
 use crate::{SR, normalizar_pico, rms};
-use douno_core::voz_catalogo::PerfilVozAbierto;
+use douno_core::voz_catalogo::{ModoEmocion, PerfilVozAbierto, resolver_modo_emocion};
 use serde::Serialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -351,7 +355,8 @@ pub fn disponibilidad() -> serde_json::Value {
             "backend": "kokoro",
             "modelo_dir": m.dir.display().to_string(),
             "verificado_manifiesto": m.verificado_manifiesto,
-            "g2p_es": "edit-g2p-es propio (sin espeak-ng)",
+            "g2p_es": "edit-g2p-es propio mexicano es-MX (sin espeak-ng): R/rr pesada peso_rr=2 defecto, modismos mexas, emociones centradas",
+            "catalogo_voces": douno_core::voz_catalogo::CATALOGO_VOCES.len(),
             "licencia_pesos": "Apache-2.0",
         }),
         Err(motivo) => serde_json::json!({
@@ -362,40 +367,75 @@ pub fn disponibilidad() -> serde_json::Value {
     }
 }
 
-/// Emoción libre -> (mult. velocidad, semitonos extra, ganancia,
-/// emoción formante). Palabras clave ES/EN; desconocida = neutra
-/// declarada por el llamador si quiere (aquí solo mapea).
-pub fn ajuste_emocion(emocion: &str) -> (f64, f64, f32, Emocion) {
-    let e = emocion.to_lowercase();
-    let tiene = |claves: &[&str]| claves.iter().any(|c| e.contains(c));
-    if tiene(&["íntim", "intim", "susurr", "whisper", "suave", "asmr"]) {
-        (0.92, -1.0, 0.8, Emocion::Intima)
-    } else if tiene(&[
-        "cinemat", "cine", "tráiler", "trailer", "épic", "epic", "terror", "suspenso", "oscura",
-        "intensa",
-    ]) {
-        (0.92, -1.5, 1.0, Emocion::Cinematografica)
-    } else if tiene(&[
-        "enérg", "energ", "alegre", "dinám", "dinam", "fiesta", "publicit", "promo", "anuncio",
-    ]) {
-        (1.06, 1.0, 1.05, Emocion::Energica)
-    } else if tiene(&[
-        "cálid",
-        "calid",
-        "amable",
-        "cercana",
-        "natural",
-        "fresca",
-        "confiable",
-        "serena",
-        "reflexiva",
-        "formal",
-        "autoridad",
-    ]) {
-        (0.98, 0.0, 0.95, Emocion::Neutra)
-    } else {
-        (1.0, 0.0, 1.0, Emocion::Neutra)
+/// Modo centrado que suena para un perfil: el resuelto al
+/// pedir la emoción (neutra si no se pidió o no se conoce).
+pub fn modo_de_perfil(perfil: &PerfilVozAbierto) -> &'static ModoEmocion {
+    resolver_modo_emocion(&perfil.modo_emocion).1
+}
+
+/// Ajuste centrado del modo con la intensidad del perfil:
+/// (mult. velocidad, semitonos extra, pausa frase s, pausa
+/// cláusula s, alfa de estilo hacia la voz expresiva).
+/// Pausas explícitas del perfil ganan a las del modo.
+pub fn ajuste_modo(perfil: &PerfilVozAbierto) -> (f64, f64, f64, f64, f64) {
+    let modo = modo_de_perfil(perfil);
+    let i = perfil.intensidad;
+    (
+        1.0 + (modo.velocidad - 1.0) * i,
+        modo.semitonos * i,
+        perfil
+            .pausa_frase_s
+            .unwrap_or_else(|| (0.25 + (modo.pausa_frase_s - 0.25) * i).max(0.0)),
+        perfil
+            .pausa_clausula_s
+            .unwrap_or_else(|| (0.10 + (modo.pausa_clausula_s - 0.10) * i).max(0.0)),
+        (modo.peso_estilo * i).clamp(-1.0, 1.0),
+    )
+}
+
+/// Mezcla final con el estilo del modo centrado: (1-alfa) de la
+/// mezcla pedida + alfa hacia la voz expresiva del modo
+/// (alfa <=0.10 a intensidad 1: la identidad manda).
+pub fn mezcla_con_estilo(perfil: &PerfilVozAbierto) -> String {
+    let modo = modo_de_perfil(perfil);
+    let alfa = ajuste_modo(perfil).4;
+    let Some(hacia) = modo.estilo_hacia else {
+        return perfil.mezcla_spec();
+    };
+    if alfa.abs() < 1e-9 {
+        return perfil.mezcla_spec();
     }
+    let mut partes: Vec<(String, f64)> = perfil
+        .mezcla
+        .iter()
+        .map(|(n, p)| (n.clone(), p * (1.0 - alfa)))
+        .collect();
+    if let Some(fila) = partes.iter_mut().find(|(n, _)| n == hacia) {
+        fila.1 += alfa;
+    } else {
+        partes.push((hacia.to_string(), alfa));
+    }
+    partes
+        .iter()
+        .map(|(n, p)| format!("{n}:{p:.4}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Emoción libre -> (mult. velocidad, semitonos extra, ganancia,
+/// emoción formante) del modo centrado resuelto. Desconocida =
+/// neutra (1.0, 0.0); ningún tipo de emoción se rechaza.
+pub fn ajuste_emocion(emocion: &str) -> (f64, f64, f32, Emocion) {
+    let (_, modo, _) = resolver_modo_emocion(emocion);
+    let formante = match modo.nombre {
+        "intima" | "ternura" => Emocion::Intima,
+        "dramatica" | "epica" | "suspenso" | "solemne" | "enojo" => {
+            Emocion::Cinematografica
+        }
+        "alegria" | "energia" | "asombro" => Emocion::Energica,
+        _ => Emocion::Neutra,
+    };
+    (modo.velocidad, modo.semitonos, 1.0, formante)
 }
 
 /// Desplaza el tono `semitonos` sin cambiar la duración:
@@ -584,7 +624,9 @@ fn remuestrear(muestras: &[f32], sr_origen: u32, sr_destino: u32) -> Vec<f32> {
 /// perfil, su velocidad, emoción mapeada y semitonos en la F0.
 /// Temporización/sincronización reales; no es la voz Kokoro.
 fn sintetizar_fallback(perfil: &PerfilVozAbierto, texto: &str, semilla: u64) -> Vec<f32> {
-    let (mult_vel, st_extra, ganancia, emocion) = ajuste_emocion(&perfil.emocion);
+    let (mult_vel, st_extra, _, _, _) = ajuste_modo(perfil);
+    let ganancia = 1.0f32;
+    let emocion = ajuste_emocion(&perfil.modo_emocion).3;
     let controles = ControlesVoz {
         velocidad: (perfil.velocidad * mult_vel).clamp(0.5, 2.0) as f32,
         emocion,
@@ -615,7 +657,8 @@ fn sintetizar_kokoro(
     perfil: &PerfilVozAbierto,
     texto: &str,
 ) -> Result<(Vec<f32>, Vec<String>, &'static str), String> {
-    let (mult_vel, st_extra, ganancia, _) = ajuste_emocion(&perfil.emocion);
+    let (mult_vel, st_extra, pausa_frase, pausa_clausula, alfa_estilo) = ajuste_modo(perfil);
+    let ganancia = 1.0f32;
     let velocidad = (perfil.velocidad * mult_vel).clamp(0.5, 2.0);
     let temporal = std::env::temp_dir().join(format!(
         "edit-kokoro-{}-{}.wav",
@@ -629,9 +672,20 @@ fn sintetizar_kokoro(
     // Otro idioma: el script fonemiza con espeak-ng separado y
     // lo declara; aquí también queda nombrado en el recibo.
     let es_espanol = perfil.idioma.to_lowercase().starts_with("es");
-    let peninsular = perfil.acento.to_lowercase().contains("peninsular")
-        || perfil.acento.to_lowercase().contains("españa");
-    let fonemas = es_espanol.then(|| texto_a_fonemas_es(texto, peninsular));
+    let peninsular = perfil.dialecto.contains("peninsular");
+    // Modismos mexas: prosodia propia antes de fonemizar.
+    let texto_prosodia = if es_espanol && perfil.modismos_mex && !peninsular {
+        moldear_mexicano(texto)
+    } else {
+        texto.to_string()
+    };
+    let modo = modo_de_perfil(perfil);
+    let fonemas = es_espanol.then(|| {
+        moldear_fonemas(
+            &texto_a_fonemas_es_peso(&texto_prosodia, peninsular, perfil.peso_rr),
+            modo.silencios && perfil.intensidad > 0.0,
+        )
+    });
     let g2p = if es_espanol {
         "edit-g2p-es"
     } else {
@@ -643,11 +697,17 @@ fn sintetizar_kokoro(
         .arg("--texto")
         .arg(texto)
         .arg("--mezcla")
-        .arg(perfil.mezcla_spec())
+        .arg(mezcla_con_estilo(perfil))
         .arg("--velocidad")
         .arg(format!("{velocidad:.4}"))
         .arg("--idioma")
         .arg(&perfil.idioma)
+        .arg("--pausa-frase")
+        .arg(format!("{pausa_frase:.3}"))
+        .arg("--pausa-clausula")
+        .arg(format!("{pausa_clausula:.3}"))
+        .arg("--peso-rr")
+        .arg(format!("{}", perfil.peso_rr))
         .arg("--modelo-dir")
         .arg(&modelo.dir)
         .arg("--salida")
@@ -716,13 +776,26 @@ fn sintetizar_kokoro(
     }
     if es_espanol {
         ajustes.push(format!(
-            "g2p propio edit-g2p-es{} sin espeak-ng; fonemas: {}",
+            "g2p propio edit-g2p-es{} sin espeak-ng; dialecto {}; peso_rr={} ({}); modismos_mex={}; texto_prosodia: {:?}; fonemas: {}",
             if peninsular {
                 " peninsular (θ/ʎ)"
             } else {
-                " seseo"
+                " mexicano (seseo/yeísmo/t dental/tj diptongo)"
             },
+            perfil.dialecto,
+            perfil.peso_rr,
+            crate::g2p_kokoro::destino_rr(perfil.peso_rr),
+            perfil.modismos_mex,
+            texto_prosodia,
             fonemas.as_deref().unwrap_or_default()
+        ));
+        ajustes.push(format!(
+            "emocion centrada: modo {} (pedida {:?}, intensidad {}, velocidad x{mult_vel:.3}, tono {st_extra:+.2} st, pausas frase {pausa_frase:.2}s/clausula {pausa_clausula:.2}s, estilo hacia {:?} alfa {alfa_estilo:.3}, silencios {})",
+            modo.nombre,
+            perfil.emocion,
+            perfil.intensidad,
+            modo.estilo_hacia,
+            modo.silencios
         ));
     } else {
         ajustes.push(format!(
@@ -767,6 +840,29 @@ pub fn sintetizar(perfil: &PerfilVozAbierto, texto: &str, semilla: u64) -> (Vec<
         texto
     };
     let mut ajustes = perfil.ajustes.clone();
+    // Texto con prosodia de modismos mexas (también en fallback:
+    // las pausas/énfasis se oyen en la referencia por formantes).
+    let es_espanol = perfil.idioma.to_lowercase().starts_with("es");
+    let texto_moldeado;
+    let texto = if es_espanol && perfil.modismos_mex && !perfil.dialecto.contains("peninsular") {
+        texto_moldeado = moldear_mexicano(texto);
+        if texto_moldeado != texto {
+            ajustes.push(format!(
+                "modismos mexas moldeados: {texto:?} -> {texto_moldeado:?}"
+            ));
+        }
+        texto_moldeado.as_str()
+    } else {
+        texto
+    };
+    ajustes.push(format!(
+        "dialecto {}; peso_rr={} (R/rr {}); modo_emocion={} intensidad={}",
+        perfil.dialecto,
+        perfil.peso_rr,
+        crate::g2p_kokoro::destino_rr(perfil.peso_rr),
+        perfil.modo_emocion,
+        perfil.intensidad
+    ));
     let (muestras, backend, motivo, g2p, modelo_json) = match localizar_modelo() {
         Ok(modelo) => {
             let modelo_json = modelo.a_json();
@@ -795,11 +891,17 @@ pub fn sintetizar(perfil: &PerfilVozAbierto, texto: &str, semilla: u64) -> (Vec<
     let pico = muestras.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let declaracion = if backend == "kokoro" {
         format!(
-            "voz Kokoro-82M int8 (pesos Apache-2.0) con mezcla {} a velocidad {} y {} semitonos; emoción {:?} mapeada a ritmo/tono/energía declarados",
-            perfil.mezcla_spec(),
+            "voz Kokoro-82M int8 (pesos Apache-2.0) {} con mezcla {} a velocidad {} y {} semitonos; R/rr pesada peso_rr={} ({}), modismos_mex={}, emoción centrada {:?} (modo {}, intensidad {}) declarados",
+            perfil.dialecto,
+            mezcla_con_estilo(perfil),
             perfil.velocidad,
             perfil.semitonos,
-            perfil.emocion
+            perfil.peso_rr,
+            crate::g2p_kokoro::destino_rr(perfil.peso_rr),
+            perfil.modismos_mex,
+            perfil.emocion,
+            perfil.modo_emocion,
+            perfil.intensidad
         )
     } else {
         "fallback declarado por formantes de EdiT Voice: temporización y referencia de sincronización con F0/velocidad/emoción del perfil; NO es la voz Kokoro pedida (instala el modelo Apache-2.0 ~116MB en EDIT_KOKORO_DIR para que suene)".into()
@@ -915,6 +1017,35 @@ mod tests {
     }
 
     #[test]
+    fn modo_centrado_estilo_y_pausas_sin_descentrar() {
+        let p = perfil(json!({
+            "catalogo_id": "luma-citlali", "emocion": "alegría"
+        }));
+        assert_eq!(p.peso_rr, 2.0);
+        assert!(p.modismos_mex);
+        let (mult, st, pf, pc, alfa) = ajuste_modo(&p);
+        assert!((mult - 1.04).abs() < 1e-9 && (st - 0.6).abs() < 1e-9);
+        assert!((pf - 0.20).abs() < 1e-9 && (pc - 0.08).abs() < 1e-9);
+        assert!((alfa - 0.10).abs() < 1e-9, "identidad manda: alfa {alfa}");
+        // Mezcla final: 0.9 de la pedida + 0.1 hacia af_heart.
+        let spec = mezcla_con_estilo(&p);
+        assert!(spec.contains("ef_dora:0.6750"), "{spec}");
+        assert!(spec.contains("af_heart:0.3250"), "{spec}");
+        // Sin emoción pedida: neutra, mezcla intacta.
+        let q = perfil(json!({"catalogo_id": "douno-cuauhtemoc"}));
+        assert_eq!(q.modo_emocion, "neutra");
+        assert_eq!(mezcla_con_estilo(&q), q.mezcla_spec());
+        // Pausa explícita gana al modo; intensidad escala.
+        let r = perfil(json!({
+            "emocion": "dramática", "intensidad": 2, "pausa_frase_s": 1.2
+        }));
+        let (_, _, pf, _, alfa) = ajuste_modo(&r);
+        assert_eq!(pf, 1.2);
+        assert!((alfa - 0.20).abs() < 1e-9);
+        assert!(modo_de_perfil(&r).silencios);
+    }
+
+    #[test]
     fn manifiesto_rust_y_json_empaquetado_coinciden() {
         let ruta = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/kokoro/manifiesto.json");
         let texto = std::fs::read_to_string(&ruta)
@@ -973,7 +1104,7 @@ mod tests {
     fn kokoro_real_g2p_propio_y_graves_agudas() {
         let modelo = localizar_modelo().expect("modelo Kokoro instalado");
         assert!(modelo.verificado_manifiesto, "sha256 del manifiesto");
-        let texto = "Hola. Esta es una voz clara y natural para contar tu historia con ritmo, color y emoción.";
+        let texto = "Qué onda, órale, qué chido quedó el video. Rosa corre tras el perro por la terraza, pero Ricardo ríe en la tierra. Ándale, ahorita lo revisamos tantito y va que va.";
         for id in [
             "luma-clara",
             "douno-profundo",
@@ -982,6 +1113,10 @@ mod tests {
             "luma-aguda",
             "luma-cristal",
             "douno-agudo",
+            "luma-citlali",
+            "luma-xochitl",
+            "douno-rodrigo",
+            "douno-cuauhtemoc",
         ] {
             let p = perfil(json!({"catalogo_id": id}));
             let (muestras, recibo) = sintetizar(&p, texto, 7);
@@ -991,6 +1126,17 @@ mod tests {
                 recibo.motivo_fallback
             );
             assert_eq!(recibo.g2p, "edit-g2p-es", "{id}");
+            assert_eq!(p.peso_rr, 2.0, "{id} R/rr pesada por defecto");
+            assert!(
+                recibo.ajustes.iter().any(|a| a.contains("rɾ")),
+                "{id} fonemas con rɾ pesada: {:?}",
+                recibo.ajustes
+            );
+            assert!(
+                recibo.ajustes.iter().any(|a| a.contains("¡qué onda!")),
+                "{id} modismos moldeados: {:?}",
+                recibo.ajustes
+            );
             assert_eq!(recibo.modelo["verificado_manifiesto"], json!(true));
             assert!(rms(&muestras) > 0.01, "{id} rms {}", rms(&muestras));
             println!(

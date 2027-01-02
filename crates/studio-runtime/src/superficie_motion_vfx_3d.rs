@@ -115,8 +115,8 @@ pub fn grupo_de(clase: &str) -> Option<GrupoVfx> {
         "humo_titulo" => GrupoVfx::LucesParticulas,
         "color_profesional" | "cuentagotas" | "estilo_animado" => GrupoVfx::Color,
         "plugin_wasm" => GrupoVfx::Wasm,
-        "scene3d" | "video_3d" | "splats" => GrupoVfx::TresD,
-        "grafo_creativo" => GrupoVfx::Conexiones,
+        "scene3d" | "video_3d" | "splats" | "comp_espacial" => GrupoVfx::TresD,
+        "grafo_creativo" | "imagen_web" => GrupoVfx::Conexiones,
         _ => return None,
     })
 }
@@ -150,6 +150,8 @@ pub fn nombre_clase(clase: &str) -> &'static str {
         "video_3d" => "Video 3D",
         "splats" => "Splats desde foto",
         "grafo_creativo" => "Grafo de conexiones",
+        "imagen_web" => "Imagen ↔ código ↔ web",
+        "comp_espacial" => "Composición espacial",
         _ => "Efecto",
     }
 }

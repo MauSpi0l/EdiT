@@ -63,10 +63,10 @@ pub struct ReciboConsumo {
 }
 
 impl ReciboConsumo {
-    fn ok(&mut self, clave: &str, detalle: &str) {
+    pub fn ok(&mut self, clave: &str, detalle: &str) {
         self.aplicados.push(format!("{clave} -> {detalle}"));
     }
-    fn abst(&mut self, clave: &str, motivo: &str) {
+    pub fn abst(&mut self, clave: &str, motivo: &str) {
         self.abstenciones.push(format!("{clave}: {motivo}"));
     }
     pub fn a_json(&self) -> serde_json::Value {
@@ -118,6 +118,18 @@ pub struct TrabajoColaParams {
     pub draft: Option<bool>,
 }
 
+/// Artefacto de `web.export` generado por el consumidor con el
+/// motor dueño (capas JSON / html / json): bytes + digest sha256.
+/// La entrega lo escribe junto a la salida (create_new); sin
+/// artefacto el recibo abstiene, nunca ok vacío.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArtefactoWeb {
+    pub id: String,
+    pub formato: String,
+    pub contenido: String,
+    pub digest: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConsumoParams {
     pub opciones: OpcionesNativas,
@@ -126,6 +138,7 @@ pub struct ConsumoParams {
     pub bitrate: Option<BitrateFijo>,
     pub salida: SalidaExport,
     pub cola: Vec<TrabajoColaParams>,
+    pub exportados_web: Vec<ArtefactoWeb>,
     pub recibo: ReciboConsumo,
 }
 
@@ -332,6 +345,7 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
                 &mut recibo,
             ),
             "3d" => consumir_3d(clave, tgt, nom, valor, &mut coleccion, &mut recibo),
+            "ir" => consumir_ir(p, clave, tgt, nom, valor, &mut opciones, &mut recibo),
             "export" => consumir_export(
                 p,
                 clave,
@@ -372,6 +386,73 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
                     );
                 }
             }
+            "img" if nom.starts_with("pieza:") => {
+                consumir_img_pieza(p, clave, nom, valor, &mut opciones, &mut coleccion, &mut recibo)
+            }
+            "img" => {
+                // img.trace/parts honestos: capas declaradas por el
+                // agente componen como motion; sin capas no hay
+                // trazado que declarar, y con asset el trazado
+                // medido exige decodificar en la superficie
+                // (pieza_desde_imagen), no se finge aquí.
+                let config = texto(valor)
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
+                let capas: Vec<String> = config
+                    .as_ref()
+                    .and_then(|j| j.get("capas"))
+                    .and_then(|v| v.as_array())
+                    .map(|xs| {
+                        xs.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let presentes = capas
+                    .iter()
+                    .filter(|id| {
+                        p.params
+                            .keys()
+                            .any(|k| k.starts_with(&format!("motion|layer:{id}|")))
+                    })
+                    .count();
+                let asset = config
+                    .as_ref()
+                    .and_then(|j| j.get("asset"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !asset.is_empty() {
+                    recibo.abst(clave, &format!(
+                        "img.trace con asset «{asset}»: trazado medido no ejecutado en el consumidor de params (exige decodificar el fotograma y pieza_desde_imagen en la superficie); config journalada, sin fingir fidelidad"));
+                }
+                if presentes > 0 {
+                    recibo.ok(clave, &format!(
+                        "capas declaradas por el agente ({presentes} en motion), sin trazado medido"));
+                } else if asset.is_empty() {
+                    recibo.abst(clave, "img.trace/parts sin capas declaradas ni trazado medido: solo config journalada, nada compone");
+                }
+            }
+            "cr" | "gx" => {
+                // Rama creativa / registro gx: el efecto son los
+                // params que el delta aplica (cr.merge) o las capas
+                // motion del grupo/bind; esto es el registro.
+                recibo.ok(clave, "registro fase4 journalado (cr/gx); el efecto compone por sus params/capas motion");
+            }
+            "engine" => {
+                if tgt == "proyecto" && nom == "select" {
+                    match texto(valor) {
+                        Some(m) if matches!(m, "auto" | "nativo" | "ffmpeg" | "craft" | "cpu" | "gpu") => {
+                            opciones.motor_solicitado = Some(m.to_string());
+                            recibo.ok(clave, &format!(
+                                "motor solicitado «{m}»: la ruta ejecutada de esta entrega es nativo-cpu; ffmpeg/craft/gpu abstienen nombrados en la puerta de render, sin fallback silencioso"));
+                        }
+                        _ => recibo.abst(clave, "engine select debe ser auto|nativo|ffmpeg|craft|cpu|gpu"),
+                    }
+                } else {
+                    recibo.abst(clave, "sin consumidor engine con ese nombre (proyecto|select)");
+                }
+            }
+            "web" => consumir_web(clave, tgt, nom, valor, &mut coleccion, &mut recibo),
+            "comp" => consumir_comp(clave, tgt, nom, valor, &mut coleccion, &mut recibo),
             "timeline" => consumir_timeline(
                 p,
                 clave,
@@ -543,7 +624,7 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
     }
     // Capas/nodos/fx/objetos acumulados -> opciones reales
     // (capas_motion/efectos/fx_clip/grano/escenas3d) con recibo.
-    resolver_coleccion(p, coleccion, &mut opciones, &mut recibo);
+    let exportados_web = resolver_coleccion(p, coleccion, &mut opciones, &mut recibo);
     opciones.opacidad.keyframes.sort_by_key(|k| k.0);
     opciones.opacidad.keyframes.dedup_by_key(|k| k.0);
 
@@ -577,7 +658,142 @@ pub fn consumir_params(p: &Project) -> ConsumoParams {
         bitrate,
         salida,
         cola,
+        exportados_web,
         recibo,
+    }
+}
+
+
+/// Fusión de autoridad (I-03): las opciones que produce el
+/// journal tipado (LUMA/DOUNO) y las que produce `consumir_params`
+/// (ECAP/MCP) son dos entradas a la MISMA `OpcionesNativas`, nunca
+/// dos renders. Capas/escenas se deduplican por id+digest (la
+/// misma pieza por journal y por param `ref_pieza` compone una
+/// sola vez); los slots únicos (grafo VFX, canal, IR, motor,
+/// grade…) solo se toman de params si el journal no fijó los
+/// suyos, y si ambos fijan distinto el recibo abstiene nombrado:
+/// nunca sustitución silenciosa.
+pub fn fusionar_opciones(
+    base: &mut OpcionesNativas,
+    extra: OpcionesNativas,
+    recibo: &mut ReciboConsumo,
+) {
+    fn huella<T: std::fmt::Debug>(v: &T) -> String {
+        format!("{v:?}")
+    }
+    fn extender<T: std::fmt::Debug>(
+        destino: &mut Vec<T>,
+        origen: Vec<T>,
+    ) {
+        let mut vistas: std::collections::BTreeSet<String> =
+            destino.iter().map(huella).collect();
+        for v in origen {
+            if vistas.insert(huella(&v)) {
+                destino.push(v);
+            }
+        }
+    }
+    // Capas motion: dedup id+digest; mismo id con otro contenido
+    // es conflicto nombrado (manda el journal, no se pisa).
+    for capa in extra.capas_motion {
+        match base.capas_motion.iter().find(|c| c.id == capa.id) {
+            Some(existente) if huella(existente) == huella(&capa) => {
+                recibo.ok(
+                    &format!("motion|layer:{}|fusion", capa.id),
+                    "misma capa por journal y por params (id+digest): compone una sola vez",
+                );
+            }
+            Some(_) => recibo.abst(
+                &format!("motion|layer:{}|fusion", capa.id),
+                "capa con el mismo id y distinto contenido en journal y params: manda el journal, la de params no sustituye en silencio",
+            ),
+            None => base.capas_motion.push(capa),
+        }
+    }
+    extender(&mut base.escenas3d, extra.escenas3d);
+    extender(&mut base.balances_tramo, extra.balances_tramo);
+    extender(&mut base.matrices_tramo, extra.matrices_tramo);
+    extender(&mut base.capas_color, extra.capas_color);
+    extender(&mut base.grafos_color, extra.grafos_color);
+    extender(&mut base.efectos, extra.efectos);
+    extender(&mut base.transiciones, extra.transiciones);
+    extender(&mut base.estabilizaciones, extra.estabilizaciones);
+    extender(&mut base.retimes, extra.retimes);
+    extender(&mut base.titulos, extra.titulos);
+    extender(&mut base.subtitulos, extra.subtitulos);
+    extender(&mut base.grano, extra.grano);
+    extender(&mut base.fx_clip, extra.fx_clip);
+    extender(&mut base.plugins_wasm, extra.plugins_wasm);
+    extender(&mut base.capas_splats, extra.capas_splats);
+    for (id, escena) in extra.precomposiciones {
+        match base.precomposiciones.get(&id) {
+            Some(existente) if huella(existente) == huella(&escena) => {}
+            Some(_) => recibo.abst(
+                &format!("motion|proyecto|precomp:{id}"),
+                "precomposición definida distinta en journal y params: manda el journal",
+            ),
+            None => {
+                base.precomposiciones.insert(id, escena);
+            }
+        }
+    }
+    for (id, refe) in extra.precomp_de {
+        base.precomp_de.entry(id).or_insert(refe);
+    }
+    macro_rules! slot {
+        ($campo:ident, $clave:expr) => {
+            match (&base.$campo, extra.$campo) {
+                (None, Some(v)) => base.$campo = Some(v),
+                (Some(a), Some(b)) if huella(a) != huella(&b) => recibo.abst(
+                    $clave,
+                    "fijado distinto en journal y params: manda el journal, params no sustituye en silencio",
+                ),
+                _ => {}
+            }
+        };
+    }
+    slot!(grade, "color|proyecto|grade|fusion");
+    slot!(lut_cube, "color|proyecto|lut|fusion");
+    slot!(loudness, "audio|proyecto|loudness|fusion");
+    slot!(limpieza, "audio|proyecto|limpieza|fusion");
+    slot!(pipeline_color, "color|proyecto|pipeline|fusion");
+    extender(&mut base.grafos_vfx, extra.grafos_vfx);
+    slot!(canal_paralelo, "ir|proyecto|canal|fusion");
+    slot!(ir_digest, "ir|proyecto|sistema|fusion");
+    slot!(motor_solicitado, "engine|proyecto|select|fusion");
+    slot!(pts_vfr, "export|proyecto|vfr|fusion");
+    slot!(pts_vfr_racional, "export|proyecto|vfr|fusion");
+    if huella(&base.mezcla) == huella(&MezclaConsumo::default())
+        && huella(&extra.mezcla) != huella(&MezclaConsumo::default())
+    {
+        base.mezcla = extra.mezcla;
+    } else if huella(&extra.mezcla) != huella(&MezclaConsumo::default())
+        && huella(&base.mezcla) != huella(&extra.mezcla)
+    {
+        recibo.abst(
+            "mezcla|proyecto|fusion",
+            "mezcla fijada distinta en journal y params: manda el journal",
+        );
+    }
+    if base.opacidad.es_defecto() && !extra.opacidad.es_defecto() {
+        base.opacidad = extra.opacidad;
+    } else if !extra.opacidad.es_defecto()
+        && huella(&base.opacidad) != huella(&extra.opacidad)
+    {
+        recibo.abst(
+            "motion|proyecto|opacidad|fusion",
+            "opacidad fijada distinta en journal y params: manda el journal",
+        );
+    }
+    if base.fundido_cruzado_cuadros == 0 {
+        base.fundido_cruzado_cuadros = extra.fundido_cruzado_cuadros;
+    }
+    base.subtitulos_quemados |= extra.subtitulos_quemados;
+    if base.canales_salida == 0 {
+        base.canales_salida = extra.canales_salida;
+    }
+    if base.formatos_subtitulos.is_empty() {
+        base.formatos_subtitulos = extra.formatos_subtitulos;
     }
 }
 
@@ -1502,6 +1718,559 @@ fn consumir_audio(
     }
 }
 
+
+/// Consumidor de la IR creativa unificada (`ir|proyecto|sistema`):
+/// el mismo sistema journalado que ve la superficie/MCP se ejecuta
+/// aquí, en orden topológico global, traduciendo cada nodo a las
+/// opciones que preview y export ya comparten — capas Motion
+/// (Motion/web/imagen→código), grafo VFX tipado, escenas 3D,
+/// series de señales horneadas en la opacidad de las capas que
+/// enlazan, y el canal paralelo lineal/no lineal fuera del grafo.
+/// Nada se ignora: cada nodo y cada enlace aparece aplicado o
+/// abstenido con motivo en el recibo.
+/// Pieza imagen↔código desde params (`img|proyecto|pieza:<id>`):
+/// inline compone sus capas con el motor dueño; `ref_pieza` solo
+/// se resuelve contra el journal (entrega nativa inyecta el
+/// payload verificado por digest antes de consumir): aquí, sin
+/// journal, abstiene nombrada en vez de fingir la pieza.
+fn consumir_img_pieza(
+    p: &Project,
+    clave: &str,
+    nom: &str,
+    valor: &ParamValue,
+    opciones: &mut OpcionesNativas,
+    coleccion: &mut ColeccionParams,
+    recibo: &mut ReciboConsumo,
+) {
+    use douno_edit_analysis::imagen_codigo::DocumentoImagen;
+    let id = nom.strip_prefix("pieza:").unwrap_or("");
+    let Some(texto_pieza) = texto(valor) else {
+        recibo.abst(clave, "img.pieza debe ser texto (código, JSON de pieza o ref_pieza)");
+        return;
+    };
+    if let Ok(j) = serde_json::from_str::<serde_json::Value>(texto_pieza) {
+        if let Some(r) = j.get("ref_pieza").and_then(|v| v.as_str()) {
+            recibo.abst(
+                clave,
+                &format!("img.pieza «{id}» es ref_pieza al registro journal «{r}»: se resuelve en la entrega nativa contra el journal (digest verificado); en esta ruta sin journal no se finge"),
+            );
+            return;
+        }
+    }
+    // Pieza con SVG y rango: entra como composición web y se
+    // hornea cuadro a cuadro con reloj racional (resolver_web).
+    if let Ok(j) = serde_json::from_str::<serde_json::Value>(texto_pieza) {
+        if let (Some(start), Some(end), Some(svg)) = (
+            j.get("start").and_then(|v| v.as_u64()),
+            j.get("end").and_then(|v| v.as_u64()),
+            j.get("svg").and_then(|v| v.as_str()),
+        ) {
+            if end <= start || end - start > 4096 {
+                recibo.abst(clave, "img.pieza: rango fuera de 1..=4096 cuadros");
+                return;
+            }
+            if j.get("residuo_codigo").is_some_and(|v| !v.is_null()) {
+                recibo.ok(clave, "img.pieza: residuo raster declarado; en capas motion viaja el vector (residuo se compone en render_video)");
+            }
+            let e = coleccion.web.entry(format!("pieza:{id}")).or_default();
+            e.clave = clave.to_string();
+            e.fuente = Some(svg.to_string());
+            e.rango = Some((start, end));
+            e.sync = Some((
+                j.get("fps_num").and_then(|v| v.as_u64()).unwrap_or(30),
+                j.get("fps_den").and_then(|v| v.as_u64()).unwrap_or(1),
+                0,
+            ));
+            return;
+        }
+    }
+    // JSON de pieza {codigo,svg,residuo_codigo,start,end} o código.
+    let (codigo, inicio, fin, residuo) =
+        match serde_json::from_str::<serde_json::Value>(texto_pieza) {
+            Ok(j) if j.get("codigo").is_some() => (
+                j["codigo"].as_str().unwrap_or("").to_string(),
+                j.get("start").and_then(|v| v.as_u64()).unwrap_or(0),
+                j.get("end").and_then(|v| v.as_u64()),
+                j.get("residuo_codigo")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            ),
+            _ => (texto_pieza.to_string(), 0, None, None),
+        };
+    let doc = match DocumentoImagen::desde_codigo(&codigo)
+        .and_then(|d| d.validar().map(|()| d))
+    {
+        Ok(d) => d,
+        Err(e) => {
+            recibo.abst(clave, &format!("img.pieza «{id}»: {e}"));
+            return;
+        }
+    };
+    let duracion = duracion_proyecto(p).max(1);
+    let fin = fin.filter(|f| *f > inicio).unwrap_or(duracion);
+    let escena = doc.a_escena(fin - inicio, None);
+    let n = escena.layers.len();
+    for mut capa in escena.layers {
+        capa.id = format!("img:{id}:{}", capa.id);
+        capa.start += inicio;
+        capa.end += inicio;
+        opciones.capas_motion.push(capa);
+    }
+    recibo.ok(
+        clave,
+        &format!("img.pieza «{id}»: {n} capa(s) imagen-código en [{inicio},{fin})"),
+    );
+    if residuo.is_some() {
+        recibo.abst(
+            clave,
+            &format!("img.pieza «{id}»: residuo raster híbrido no compuesto en capas (viaja el vector); el residuo exige etapa raster sobre lienzo, no se pierde en silencio"),
+        );
+    }
+}
+
+fn consumir_ir(
+    p: &Project,
+    clave: &str,
+    tgt: &str,
+    nom: &str,
+    valor: &ParamValue,
+    opciones: &mut OpcionesNativas,
+    recibo: &mut ReciboConsumo,
+) {
+    use douno_nucleos::ir_creativa::{
+        CargaSenales, OpCreativa, SistemaCreativo,
+    };
+    if tgt != "proyecto" || nom != "sistema" {
+        recibo.abst(clave, "IR creativa: solo ir|proyecto|sistema tiene consumidor");
+        return;
+    }
+    let Some(texto_ir) = texto(valor) else {
+        recibo.abst(clave, "IR creativa: sistema debe ser texto JSON");
+        return;
+    };
+    let sistema = match SistemaCreativo::desde_json(texto_ir) {
+        Ok(s) => s,
+        Err(e) => {
+            recibo.abst(clave, &format!("IR creativa rechazada: {e}"));
+            return;
+        }
+    };
+    let olas = match sistema.planificar(64) {
+        Ok(o) => o,
+        Err(e) => {
+            recibo.abst(clave, &format!("IR creativa sin plan: {e}"));
+            return;
+        }
+    };
+    let orden = sistema.orden_topologico().unwrap_or_default();
+    let duracion = duracion_proyecto(p).max(1);
+    // Series escalares por salida (grafo,nodo,puerto), en orden
+    // topológico: señales producen, ajustes transforman.
+    let mut series: BTreeMap<(String, String, String), Vec<f32>> = BTreeMap::new();
+    // Qué alimenta cada entrada: (grafo,nodo,puerto) -> salida.
+    let mut fuente_de: BTreeMap<(String, String, String), (String, String, String)> =
+        BTreeMap::new();
+    for g in &sistema.grafos {
+        for c in &g.conexiones {
+            fuente_de.insert(
+                (g.id.clone(), c.hacia_nodo.clone(), c.hacia_puerto.clone()),
+                (g.id.clone(), c.desde_nodo.clone(), c.desde_puerto.clone()),
+            );
+        }
+    }
+    for e in &sistema.enlaces {
+        fuente_de.insert(
+            (e.hacia_grafo.clone(), e.hacia_nodo.clone(), e.hacia_puerto.clone()),
+            (e.desde_grafo.clone(), e.desde_nodo.clone(), e.desde_puerto.clone()),
+        );
+    }
+    // Evaluación demandada (I-05): solo ancestros de las salidas
+    // declaradas de cada grafo y de los nodos Salida. Un nodo no
+    // alcanzado por la salida no se ejecuta (lazy real) y el
+    // recibo lo nombra; el grafo manda, no la lista de nodos.
+    let demandados: std::collections::BTreeSet<(String, String)> = {
+        let mut demanda: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        let mut pila: Vec<(String, String)> = Vec::new();
+        for g in &sistema.grafos {
+            pila.push((g.id.clone(), g.salida.0.clone()));
+            for n in &g.nodos {
+                if n.op == OpCreativa::Salida {
+                    pila.push((g.id.clone(), n.id.clone()));
+                }
+            }
+        }
+        while let Some(actual) = pila.pop() {
+            if !demanda.insert(actual.clone()) {
+                continue;
+            }
+            for ((hg, hn, _), (dg, dn, _)) in &fuente_de {
+                if *hg == actual.0 && *hn == actual.1 {
+                    pila.push((dg.clone(), dn.clone()));
+                }
+            }
+        }
+        demanda
+    };
+    // Puertos sin productor/consumidor real en esta ruta: enlace
+    // que los usa abstiene nombrado (no tipado decorativo).
+    for e in &sistema.enlaces {
+        if matches!(
+            e.desde_puerto.as_str(),
+            "mascara" | "trayectoria" | "profundidad" | "normal" | "geometria"
+        ) || matches!(
+            e.hacia_puerto.as_str(),
+            "mascara" | "trayectoria" | "profundidad" | "normal" | "geometria"
+        ) {
+            recibo.abst(
+                clave,
+                &format!(
+                    "enlace {}.{}.{} -> {}.{}.{}: puerto sin productor/consumidor real en el consumidor (mascara/trayectoria/profundidad/normal/geometria); no se finge el valor",
+                    e.desde_grafo, e.desde_nodo, e.desde_puerto,
+                    e.hacia_grafo, e.hacia_nodo, e.hacia_puerto
+                ),
+            );
+        }
+    }
+    let serie_opacidad = |series: &BTreeMap<(String, String, String), Vec<f32>>,
+                          grafo: &str,
+                          nodo: &str|
+     -> Option<Vec<f32>> {
+        let fuente = fuente_de.get(&(
+            grafo.to_string(),
+            nodo.to_string(),
+            "opacidad".to_string(),
+        ))?;
+        series.get(fuente).cloned()
+    };
+    // Capas producidas por nodo, pendientes de componer.
+    let mut capas_por_nodo: BTreeMap<(String, String), Vec<motion::Layer>> = BTreeMap::new();
+    let mut capas_consumidas: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    let mut aplicados = 0usize;
+    for (gid, nid) in &orden {
+        let Some(grafo) = sistema.grafo(gid) else { continue };
+        let Some(nodo) = grafo.nodo(nid) else { continue };
+        let etiqueta = format!("{clave} [{gid}.{nid}]");
+        if !demandados.contains(&(gid.clone(), nid.clone())) {
+            recibo.abst(
+                &etiqueta,
+                "no demandado por la salida declarada del grafo: no se ejecuta (evaluación lazy)",
+            );
+            continue;
+        }
+        match nodo.op {
+            OpCreativa::Fuente | OpCreativa::Salida => {
+                recibo.ok(&etiqueta, "cuadro de la timeline / salida del sistema");
+                aplicados += 1;
+            }
+            OpCreativa::GrafoSenales => {
+                let carga: std::result::Result<CargaSenales, String> =
+                    serde_json::from_str(&nodo.carga).map_err(|e| e.to_string());
+                match carga.and_then(|c| {
+                    let g = c
+                        .grafo
+                        .validar_evaluable()
+                        .map_err(|e| e.to_string())?;
+                    let serie = g
+                        .evaluar_serie(&c.pistas, 0, c.duracion_frames as usize, c.fps.0, c.fps.1)
+                        .map_err(|e| e.to_string())?;
+                    Ok((c, serie))
+                }) {
+                    Ok((carga, serie)) => {
+                        for puerto in &nodo.salidas {
+                            let valores: Vec<f32> = serie
+                                .iter()
+                                .map(|ev| ev.valor(&puerto.nombre).unwrap_or(0.0) as f32)
+                                .collect();
+                            series.insert(
+                                (gid.clone(), nid.clone(), puerto.nombre.clone()),
+                                valores,
+                            );
+                        }
+                        recibo.ok(
+                            &etiqueta,
+                            &format!(
+                                "señales evaluadas en {} fotogramas a {}/{} fps sobre el reloj racional",
+                                carga.duracion_frames, carga.fps.0, carga.fps.1
+                            ),
+                        );
+                        aplicados += 1;
+                    }
+                    Err(e) => recibo.abst(&etiqueta, &format!("señales no evaluables: {e}")),
+                }
+            }
+            OpCreativa::AjusteEscalar { ganancia, desplazamiento } => {
+                let fuente = fuente_de.get(&(gid.clone(), nid.clone(), "valor".into()));
+                match fuente.and_then(|f| series.get(f)) {
+                    Some(entrada) => {
+                        let (lo, hi) = nodo
+                            .salida("valor")
+                            .and_then(|p| p.rango)
+                            .unwrap_or((f64::MIN, f64::MAX));
+                        let salida: Vec<f32> = entrada
+                            .iter()
+                            .map(|v| {
+                                ((*v as f64) * ganancia + desplazamiento).clamp(lo, hi) as f32
+                            })
+                            .collect();
+                        series.insert((gid.clone(), nid.clone(), "valor".into()), salida);
+                        recibo.ok(&etiqueta, "ajuste escalar aplicado a la serie enlazada");
+                        aplicados += 1;
+                    }
+                    None => recibo.abst(
+                        &etiqueta,
+                        "ajuste escalar sin serie de entrada (la fuente no produce escalar)",
+                    ),
+                }
+            }
+            OpCreativa::EscenaMotion => {
+                let resultado = serde_json::from_str::<motion::Scene>(&nodo.carga)
+                    .map_err(|e| format!("Scene JSON inválida: {e}"))
+                    .and_then(|e| e.validate().map(|()| e).map_err(|e| e.to_string()));
+                match resultado {
+                    Ok(escena) => {
+                        for (id, pre) in &escena.precomposiciones {
+                            if opciones.precomposiciones.contains_key(id) {
+                                recibo.abst(
+                                    &etiqueta,
+                                    &format!("precomposición «{id}» ya definida fuera de la IR; no se sustituye"),
+                                );
+                            } else {
+                                opciones
+                                    .precomposiciones
+                                    .insert(id.clone(), (**pre).clone());
+                            }
+                        }
+                        for (id, r) in &escena.precomp_de {
+                            opciones.precomp_de.entry(id.clone()).or_insert_with(|| r.clone());
+                        }
+                        let n = escena.layers.len();
+                        capas_por_nodo.insert((gid.clone(), nid.clone()), escena.layers);
+                        recibo.ok(&etiqueta, &format!("escena Motion: {n} capa(s) a composición"));
+                        aplicados += 1;
+                    }
+                    Err(e) => recibo.abst(&etiqueta, &e),
+                }
+            }
+            OpCreativa::DocumentoWeb => {
+                match douno_estabilidad::web_capas::web_a_capas_rango(
+                    &nodo.carga,
+                    0,
+                    duracion,
+                    p.profile.fps.num,
+                    p.profile.fps.den,
+                    0,
+                ) {
+                    Ok((capas, abstenciones)) => {
+                        for a in abstenciones {
+                            recibo.abst(&etiqueta, &format!("web: {a}"));
+                        }
+                        let n = capas.len();
+                        capas_por_nodo.insert((gid.clone(), nid.clone()), capas);
+                        recibo.ok(
+                            &etiqueta,
+                            &format!("documento web (IR DOM/SVG propia): {n} capa(s) a composición"),
+                        );
+                        aplicados += 1;
+                    }
+                    Err(e) => recibo.abst(&etiqueta, &format!("documento web: {e}")),
+                }
+            }
+            OpCreativa::DocumentoImagen => {
+                use douno_edit_analysis::imagen_codigo::DocumentoImagen;
+                let resultado = DocumentoImagen::desde_codigo(&nodo.carga)
+                    .and_then(|d| d.validar().map(|()| d));
+                match resultado {
+                    Ok(doc) => {
+                        let escena = doc.a_escena(duracion, None);
+                        let n = escena.layers.len();
+                        capas_por_nodo.insert((gid.clone(), nid.clone()), escena.layers);
+                        recibo.ok(
+                            &etiqueta,
+                            &format!("imagen→código: {n} capa(s) editables a composición"),
+                        );
+                        aplicados += 1;
+                    }
+                    Err(e) => recibo.abst(&etiqueta, &format!("imagen→código: {e}")),
+                }
+            }
+            OpCreativa::GrafoVfx => {
+                // Grafos VFX cooperativos encadenados en orden
+                // topológico; la serie de opacidad enlazada mezcla
+                // salida/entrada por fotograma.
+                let resultado = serde_json::from_str::<serde_json::Value>(&nodo.carga)
+                    .map_err(|e| e.to_string())
+                    .and_then(|j| douno_nucleos::vfx_nodal::GrafoVfx::desde_json(&j));
+                match resultado {
+                    Ok((grafo, salida)) => {
+                        let n = grafo.nodos.len();
+                        let serie = serie_opacidad(&series, gid, nid);
+                        let modulado = serie.is_some();
+                        opciones.grafos_vfx.push((grafo, salida, serie));
+                        recibo.ok(
+                            &etiqueta,
+                            &format!(
+                                "grafo VFX tipado de {n} nodo(s) encadenado por canal RGB lineal{}",
+                                if modulado { ", opacidad modulada por la serie enlazada" } else { "" }
+                            ),
+                        );
+                        aplicados += 1;
+                    }
+                    Err(e) => recibo.abst(&etiqueta, &format!("grafo VFX: {e}")),
+                }
+            }
+            OpCreativa::Escena3d => {
+                let resultado = serde_json::from_str::<Escena>(&nodo.carga)
+                    .map_err(|e| format!("Escena3D JSON inválida: {e}"))
+                    .and_then(|e| e.validar().map(|()| e).map_err(|e| e.to_string()));
+                match resultado {
+                    Ok(mut escena) => {
+                        if escena.end == 0 {
+                            escena.end = duracion;
+                        }
+                        let n = escena.objetos.len();
+                        let serie = serie_opacidad(&series, gid, nid);
+                        let modulada = serie.is_some();
+                        if let Some(serie) = serie {
+                            escena.opacidad_serie = serie;
+                        }
+                        opciones.escenas3d.push(escena);
+                        recibo.ok(
+                            &etiqueta,
+                            &format!(
+                                "escena 3D: {n} objeto(s) a composición lineal{}",
+                                if modulada { ", alfa global modulado por la serie enlazada" } else { "" }
+                            ),
+                        );
+                        aplicados += 1;
+                    }
+                    Err(e) => recibo.abst(&etiqueta, &e),
+                }
+            }
+            OpCreativa::Componer { opacidad } => {
+                // Base distinta del cuadro (Fuente) = composición
+                // imagen-sobre-imagen que este consumidor no
+                // ejecuta: abstiene nombrada, no ignora la base.
+                if let Some((bg, bn, _)) =
+                    fuente_de.get(&(gid.clone(), nid.clone(), "base".into()))
+                {
+                    let es_fuente = sistema
+                        .grafo(bg)
+                        .and_then(|g| g.nodo(bn))
+                        .is_some_and(|n| n.op == OpCreativa::Fuente);
+                    if !es_fuente {
+                        recibo.abst(
+                            &etiqueta,
+                            &format!(
+                                "componer sobre base {bg}.{bn} distinta del cuadro: composición imagen-sobre-imagen sin consumidor en esta ruta; las capas no se componen sobre otra base fingiendo el cuadro"
+                            ),
+                        );
+                        continue;
+                    }
+                }
+                let fuente = fuente_de.get(&(gid.clone(), nid.clone(), "capas".into()));
+                match fuente {
+                    Some((fg, fnodo, _)) => {
+                        let clave_capas = (fg.clone(), fnodo.clone());
+                        match capas_por_nodo.remove(&clave_capas) {
+                            Some(mut capas) => {
+                                capas_consumidas.insert(clave_capas);
+                                let serie = serie_opacidad(&series, gid, nid);
+                                for capa in &mut capas {
+                                    modular_opacidad(capa, opacidad, serie.as_deref());
+                                }
+                                let n = capas.len();
+                                opciones.capas_motion.extend(capas);
+                                recibo.ok(
+                                    &etiqueta,
+                                    &format!("componer: {n} capa(s) sobre la base con opacidad {opacidad}"),
+                                );
+                                aplicados += 1;
+                            }
+                            None => recibo.abst(
+                                &etiqueta,
+                                "componer sin capas producidas (el nodo fuente abstuvo o ya se compuso)",
+                            ),
+                        }
+                    }
+                    None => recibo.abst(&etiqueta, "componer sin enlace de capas"),
+                }
+            }
+        }
+    }
+    // Capas no compuestas por un nodo Componer: entran directas en
+    // el orden del sistema (declarado en el recibo), con su
+    // opacidad enlazada si la hay.
+    for ((gid, nid), mut capas) in capas_por_nodo {
+        if capas_consumidas.contains(&(gid.clone(), nid.clone())) {
+            continue;
+        }
+        let serie = serie_opacidad(&series, &gid, &nid);
+        for capa in &mut capas {
+            modular_opacidad(capa, 1.0, serie.as_deref());
+        }
+        let n = capas.len();
+        opciones.capas_motion.extend(capas);
+        recibo.ok(
+            &format!("{clave} [{gid}.{nid}]"),
+            &format!("{n} capa(s) directas a composición (sin nodo componer){}", if serie.is_some() { ", opacidad modulada por la serie enlazada" } else { "" }),
+        );
+    }
+    if let Some(canal) = &sistema.canal {
+        opciones.canal_paralelo = Some(canal.clone());
+        recibo.ok(
+            clave,
+            &format!(
+                "canal paralelo lineal/no lineal (peso lineal {}, {:?}) fuera del grafo, en luz lineal",
+                canal.peso_lineal, canal.punto
+            ),
+        );
+    }
+    opciones.ir_digest = Some(sistema.digest_sha256());
+    recibo.ok(
+        clave,
+        &format!(
+            "IR creativa: {} grafo(s) cooperativos, {aplicados} nodo(s) aplicados, {} ola(s) planificadas, digest {}",
+            sistema.grafos.len(),
+            olas.len(),
+            &sistema.digest_sha256()[..16]
+        ),
+    );
+}
+
+/// Modula la opacidad de una capa: factor constante y, si hay
+/// serie enlazada, claves horneadas fotograma a fotograma (la
+/// misma horneada que preview y export leen: paridad).
+fn modular_opacidad(capa: &mut motion::Layer, factor: f32, serie: Option<&[f32]>) {
+    let Some(serie) = serie.filter(|s| !s.is_empty()) else {
+        if factor != 1.0 {
+            capa.opacity = match &capa.opacity {
+                motion::Scalar::Constant(v) => motion::Scalar::Constant((v * factor).clamp(0.0, 1.0)),
+                motion::Scalar::Animated(k) => motion::Scalar::Animated(
+                    k.iter()
+                        .map(|c| motion::Key { value: (c.value * factor).clamp(0.0, 1.0), ..*c })
+                        .collect(),
+                ),
+            };
+        }
+        return;
+    };
+    let base = capa.opacity.clone();
+    // Claves Motion relativas a capa.start; la serie se muestrea
+    // en fotograma absoluto (antes: desplazamiento de start).
+    let fin = capa.end.min(serie.len() as u64).max(capa.start + 1);
+    let claves: Vec<motion::Key> = (capa.start..fin)
+        .map(|f| motion::Key {
+            frame: f - capa.start,
+            value: (base.at((f - capa.start) as f64) * factor * serie[f as usize])
+                .clamp(0.0, 1.0),
+            bezier: [0.0, 0.0, 1.0, 1.0],
+        })
+        .collect();
+    capa.opacity = motion::Scalar::Animated(claves);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn consumir_motion_vfx(
     p: &Project,
@@ -1530,11 +2299,22 @@ fn consumir_motion_vfx(
             return;
         }
     }
+    // Grupo gráfico gx.group: motion|proyecto|grupo:<id> JSON.
+    if dom == "motion" && tgt == "proyecto" {
+        if let Some(id) = nom.strip_prefix("grupo:").filter(|i| !i.is_empty()) {
+            let opacidad = json_de(valor)
+                .and_then(|j| j.get("opacidad").and_then(|v| v.as_f64()))
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f32;
+            coleccion.grupos.insert(id.to_string(), (clave.to_string(), opacidad));
+            return;
+        }
+    }
     // Grafo VFX nodal tipado journalado: vfx|proyecto|grafo =
     // {"nodos":[{id,operacion:{op:...},entradas:[...]}],"salida":id}.
     // Solo entrada externa «imagen» (el cuadro) tiene insumo real en
     // preview/export; profundidad/normal/trayectoria abstienen.
-    if dom == "vfx" && tgt == "proyecto" && nom == "grafo" {
+    if dom == "vfx" && tgt == "proyecto" && (nom == "grafo" || nom.starts_with("grafo:")) {
         use douno_nucleos::vfx_nodal::{GrafoVfx, OperacionVfx, TipoPuerto};
         let resultado = json_de(valor)
             .ok_or_else(|| "grafo VFX debe ser texto JSON {nodos,salida}".to_string())
@@ -1543,7 +2323,10 @@ fn consumir_motion_vfx(
             Ok((grafo, salida)) => {
                 let sin_insumo: Vec<String> = grafo.nodos.iter().filter_map(|n| match &n.operacion {
                     OperacionVfx::Entrada { nombre, tipo }
-                        if !(nombre == "imagen" && *tipo == TipoPuerto::Imagen) =>
+                        if !((nombre == "imagen" && *tipo == TipoPuerto::Imagen)
+                            || (nombre == "normal_derivada" && *tipo == TipoPuerto::Normal)
+                            || (nombre == "profundidad_derivada"
+                                && *tipo == TipoPuerto::Profundidad)) =>
                     {
                         Some(format!("{nombre}:{tipo:?}"))
                     }
@@ -1551,12 +2334,12 @@ fn consumir_motion_vfx(
                 }).collect();
                 if !sin_insumo.is_empty() {
                     recibo.abst(clave, &format!(
-                        "grafo VFX pide entradas sin insumo real en el cuadro: {};                          solo «imagen» se alimenta (profundidad/normal no se inventan)",
+                        "grafo VFX pide entradas sin insumo real en el cuadro: {};                          se alimentan imagen + normal_derivada/profundidad_derivada (derivadas de luma, aproximadas declaradas)",
                         sin_insumo.join(", ")
                     ));
                 } else {
                     let n = grafo.nodos.len();
-                    opciones.grafo_vfx = Some((grafo, salida.clone()));
+                    opciones.grafos_vfx.push((grafo, salida.clone(), None));
                     recibo.ok(clave, &format!(
                         "grafo VFX nodal tipado de {n} nodo(s), salida «{salida}»,                          ejecutado por canal RGB lineal en preview/render/export"
                     ));
@@ -2251,6 +3034,73 @@ pub fn aplicar_salida_export(p: &Project, consumo: &ConsumoParams) -> (Project, 
 /// que el export compondría (una sola semántica). Devuelve el
 /// recibo de consumo para que la superficie declare qué se ve y
 /// qué abstiene. `frame` es el cuadro de timeline (keyframes).
+
+/// Entradas derivadas del grafo VFX (vx.relight/vx.occlude):
+/// normal desde el gradiente de luma y profundidad = 1-luma
+/// normalizada. Aproximadas y declaradas en el recibo: no son
+/// medida de superficie ni de distancia, nunca se fingen.
+/// Derivadas solo si el grafo pide normal/profundidad derivada:
+/// cero coste Sobel cuando no se piden (I-10).
+pub(crate) fn entradas_derivadas_si_pide(
+    grafo: &douno_nucleos::vfx_nodal::GrafoVfx,
+    lineal: &[[f32; 3]],
+    w: usize,
+    h: usize,
+) -> Vec<(String, douno_nucleos::vfx_nodal::ValorVfx)> {
+    use douno_nucleos::vfx_nodal::OperacionVfx;
+    let pide = grafo.nodos.iter().any(|n| {
+        matches!(&n.operacion, OperacionVfx::Entrada { nombre, .. }
+            if nombre == "normal_derivada" || nombre == "profundidad_derivada")
+    });
+    if pide {
+        entradas_grafo_derivadas(lineal, w, h)
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn entradas_grafo_derivadas(
+    lineal: &[[f32; 3]],
+    w: usize,
+    h: usize,
+) -> Vec<(String, douno_nucleos::vfx_nodal::ValorVfx)> {
+    use douno_nucleos::video::Plano;
+    use douno_nucleos::vfx_nodal::ValorVfx;
+    let luma: Vec<f32> = lineal
+        .iter()
+        .map(|px| 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2])
+        .collect();
+    let en = |x: usize, y: usize| luma[y.min(h - 1) * w + x.min(w - 1)];
+    let mut normales = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            // Sobel 3x3 (menos ruido que diferencia central):
+            // sigue siendo derivada de luma, no normal medida.
+            let dx = (en(x + 1, y.saturating_sub(1)) + 2.0 * en(x + 1, y) + en(x + 1, y + 1))
+                - (en(x.saturating_sub(1), y.saturating_sub(1))
+                    + 2.0 * en(x.saturating_sub(1), y)
+                    + en(x.saturating_sub(1), y + 1));
+            let dy = (en(x.saturating_sub(1), y + 1) + 2.0 * en(x, y + 1) + en(x + 1, y + 1))
+                - (en(x.saturating_sub(1), y.saturating_sub(1))
+                    + 2.0 * en(x, y.saturating_sub(1))
+                    + en(x + 1, y.saturating_sub(1)));
+            let n = [-dx * 2.0, -dy * 2.0, 1.0f32];
+            let norma = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+            normales.push([n[0] / norma, n[1] / norma, n[2] / norma]);
+        }
+    }
+    let (min, max) = luma.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), v| {
+        (a.min(*v), b.max(*v))
+    });
+    let rango = (max - min).max(1e-6);
+    let profundidad: Vec<f32> = luma.iter().map(|v| 1.0 - (v - min) / rango).collect();
+    vec![
+        ("normal_derivada".to_string(), ValorVfx::Normal { ancho: w, alto: h, datos: normales }),
+        ("profundidad_derivada".to_string(),
+         ValorVfx::Profundidad(Plano { ancho: w, alto: h, datos: profundidad })),
+    ]
+}
+
 pub fn aplicar_preview_rgb8(p: &Project, rgb: &mut [u8], frame: u64) -> Result<ReciboConsumo> {
     let consumo = consumir_params(p);
     if let Some(grade) = &consumo.opciones.grade {
@@ -2276,9 +3126,15 @@ pub fn aplicar_preview_rgb8(p: &Project, rgb: &mut [u8], frame: u64) -> Result<R
     // cuadro no es del perfil y hay algo que componer, abstención
     // nombrada en vez de preview parcial silencioso.
     let opciones = &consumo.opciones;
-    let hay_composicion = opciones.grafo_vfx.is_some()
+    // I-04: las etapas finales (splats/WASM/pipeline) también
+    // componen en preview, en el mismo orden que export.
+    let hay_composicion = !opciones.grafos_vfx.is_empty()
+        || opciones.canal_paralelo.is_some()
         || !opciones.capas_motion.is_empty()
-        || opciones.escenas3d.iter().any(|e| e.start <= frame && frame < e.end);
+        || opciones.escenas3d.iter().any(|e| e.start <= frame && frame < e.end)
+        || opciones.pipeline_color.is_some()
+        || opciones.plugins_wasm.iter().any(|c| c.activa(frame))
+        || opciones.capas_splats.iter().any(|c| c.activa(frame));
     if hay_composicion {
         let (w, h) = (p.profile.width as usize, p.profile.height as usize);
         if w == 0 || h == 0 || rgb.len() != w * h * 3 {
@@ -2292,22 +3148,36 @@ pub fn aplicar_preview_rgb8(p: &Project, rgb: &mut [u8], frame: u64) -> Result<R
                        srgb_a_lineal(f32::from(px[1]) / 255.0),
                        srgb_a_lineal(f32::from(px[2]) / 255.0)])
             .collect();
-        if let Some((grafo, salida)) = &opciones.grafo_vfx {
+        for (grafo, salida, serie) in &opciones.grafos_vfx {
             use douno_nucleos::video::Plano;
             use douno_nucleos::vfx_nodal::ValorVfx;
+            let opacidad = serie
+                .as_ref()
+                .and_then(|s| s.get(frame as usize).copied())
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+            let originales = lineal.clone();
+            let derivadas = entradas_derivadas_si_pide(grafo, &originales, w, h);
             for canal in 0..3 {
                 let plano = Plano { ancho: w, alto: h,
-                    datos: lineal.iter().map(|px| px[canal]).collect() };
-                let resultados = grafo.ejecutar(&[("imagen".to_string(), ValorVfx::Imagen(plano))])
+                    datos: originales.iter().map(|px| px[canal]).collect() };
+                let mut entradas = vec![("imagen".to_string(), ValorVfx::Imagen(plano))];
+                entradas.extend(derivadas.iter().cloned());
+                let resultados = grafo.ejecutar(&entradas)
                     .map_err(|e| format!("preview: grafo VFX: {e}"))?;
                 let Some((_, ValorVfx::Imagen(salida_plano))) =
                     resultados.iter().find(|(id, _)| id == salida)
                 else {
                     return Err(format!("preview: grafo VFX sin salida imagen «{salida}»").into());
                 };
-                for (px, v) in lineal.iter_mut().zip(&salida_plano.datos) {
-                    px[canal] = *v;
+                for (i, (px, v)) in lineal.iter_mut().zip(&salida_plano.datos).enumerate() {
+                    px[canal] = originales[i][canal] * (1.0 - opacidad) + *v * opacidad;
                 }
+            }
+        }
+        if let Some(canal) = &opciones.canal_paralelo {
+            if canal.punto == douno_nucleos::ir_creativa::PuntoCanal::AntesComposicion {
+                canal.aplicar_sobre(&mut lineal);
             }
         }
         if !opciones.capas_motion.is_empty() {
@@ -2332,12 +3202,55 @@ pub fn aplicar_preview_rgb8(p: &Project, rgb: &mut [u8], frame: u64) -> Result<R
         }
         for escena in opciones.escenas3d.iter().filter(|e| e.start <= frame && frame < e.end) {
             let (render, _, _) = escena.render(frame, w, h, &|| false)?;
+            let factor = escena
+                .opacidad_serie
+                .get(frame as usize)
+                .copied()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
             for (px, s) in lineal.iter_mut().zip(&render) {
-                if s.a > 0.0 {
+                let a = s.a * factor;
+                if a > 0.0 {
                     for i in 0..3 {
-                        px[i] = s.rgb[i] + px[i] * (1.0 - s.a);
+                        px[i] = s.rgb[i] * factor + px[i] * (1.0 - a);
                     }
                 }
+            }
+        }
+        // Etapas finales lineales únicas (splats→WASM→pipeline),
+        // antes del canal Tras: orden idéntico al export.
+        {
+            let plugins: Vec<_> = opciones
+                .plugins_wasm
+                .iter()
+                .map(|c| c.cargar())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| format!("preview: plugin WASM: {e}"))?;
+            let mut estado = douno_color::reduccion_ruido::EstadoTemporal::new();
+            let mut validacion = None;
+            let mut informe = None;
+            let mut informes_wasm = Vec::new();
+            let mut informes_splats = Vec::new();
+            let mut informes_espaciales = Vec::new();
+            crate::native::aplicar_etapas_finales_lineal(
+                &mut lineal,
+                w,
+                h,
+                frame,
+                opciones,
+                &plugins,
+                &mut estado,
+                &mut validacion,
+                &mut informe,
+                &mut informes_wasm,
+                &mut informes_splats,
+                &mut informes_espaciales,
+            )
+            .map_err(|e| format!("preview: etapas finales: {e}"))?;
+        }
+        if let Some(canal) = &opciones.canal_paralelo {
+            if canal.punto == douno_nucleos::ir_creativa::PuntoCanal::TrasComposicion {
+                canal.aplicar_sobre(&mut lineal);
             }
         }
         for (px, destino) in lineal.iter().zip(rgb.chunks_exact_mut(3)) {
@@ -2428,6 +3341,30 @@ pub fn entregar_desde_params_con_control(
         )
         .into());
     }
+    // Artefactos web.export junto a la salida, create_new: si ya
+    // existen se abstiene antes de renderizar (nada se sobrescribe).
+    let mut artefactos_escritos: Vec<serde_json::Value> = Vec::new();
+    for art in &consumo.exportados_web {
+        let ext = match art.formato.as_str() {
+            "html" => "html",
+            _ => "json",
+        };
+        let path = out.with_extension(format!("web-{}.{ext}", art.id));
+        if path.exists() {
+            return Err(format!(
+                "el artefacto web {} ya existe; elige otra salida (nada se sobrescribe)",
+                path.display()
+            )
+            .into());
+        }
+        artefactos_escritos.push(serde_json::json!({
+            "id": art.id,
+            "formato": art.formato,
+            "path": path.display().to_string(),
+            "bytes": art.contenido.len(),
+            "sha256": art.digest,
+        }));
+    }
     let (proyecto, mut opciones) = aplicar_salida_export(p, &consumo);
     opciones.control = control;
     let informe = if let Some(bitrate) = consumo.bitrate {
@@ -2435,6 +3372,20 @@ pub fn entregar_desde_params_con_control(
     } else {
         exportar_preset_nativo_con_revision(revision, &proyecto, out, draft, &opciones, preset)?
     };
+    for art in &consumo.exportados_web {
+        let ext = match art.formato.as_str() {
+            "html" => "html",
+            _ => "json",
+        };
+        let path = out.with_extension(format!("web-{}.{ext}", art.id));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        use std::io::Write;
+        f.write_all(art.contenido.as_bytes())?;
+        f.sync_all()?;
+    }
     let qc = &informe.qc;
     let documento = serde_json::json!({
         "entrega": {
@@ -2446,6 +3397,11 @@ pub fn entregar_desde_params_con_control(
             "salida_pedida": consumo.salida.descripcion(),
         },
         "consumo_params": recibo.a_json(),
+        "artefactos_web": artefactos_escritos,
+        "motor": {
+            "solicitado": opciones.motor_solicitado,
+            "ruta_ejecutada": "nativo-cpu",
+        },
         "qc": {
             "cuadros": qc.cuadros,
             "muestras": qc.muestras,
@@ -2479,6 +3435,8 @@ pub fn entregar_desde_params_con_control(
             "escenas3d": informe.informe.escenas3d,
             "canales_audio": informe.informe.canales_audio,
             "nodos_vfx": informe.informe.nodos_vfx,
+            "canal_paralelo_ir": informe.informe.canal_paralelo,
+            "ir_digest": informe.informe.ir_digest,
             "retimes": informe.informe.retimes,
             "sidecars_subtitulos": informe.informe.sidecars_subtitulos.iter()
                 .map(|s| s.display().to_string()).collect::<Vec<_>>(),
@@ -2584,7 +3542,7 @@ const CAMPOS_CAPA: &[&str] = &[
     "width", "alto", "height", "texto", "text", "inicio", "start", "fin", "end", "duracion",
     "frames", "rotacion", "rotation", "blend", "fusion", "radio", "radius", "grosor",
     "densidad", "angulo", "angle", "cantidad", "precomp", "desplazamiento_tiempo",
-    "escala_tiempo",
+    "escala_tiempo", "grupo",
 ];
 const CAMPOS_EFECTO: &[&str] = &[
     "tipo", "kind", "type", "cantidad", "amount", "valor", "value", "color", "pluma",
@@ -2597,7 +3555,7 @@ const CAMPOS_OBJETO: &[&str] = &[
     "position", "escala", "scale", "rotacion", "rotation", "inicio", "start", "fin", "end",
     "duracion", "frames", "opacidad", "opacity", "radio", "radius", "alto", "height",
     "tamano", "size", "metalness", "metalico", "roughness", "rugosidad", "emisivo",
-    "emissive", "seleccion", "selection", "modificadores", "modifiers",
+    "emissive", "seleccion", "selection", "modificadores", "modifiers", "profundidad", "depth",
 ];
 
 /// Minúsculas sin acentos, `-`/espacio -> `_`: los nombres de
@@ -2861,11 +3819,199 @@ fn abst_errores(recibo: &mut ReciboConsumo, errores: &[(String, String)]) {
 
 #[derive(Default)]
 struct ColeccionParams {
+    /// Grupos gx.group: id -> (clave, opacidad del grupo).
+    grupos: BTreeMap<String, (String, f32)>,
+    /// Composiciones web: id -> (clave, fuente, rango, sync, export).
+    web: BTreeMap<String, WebParcial>,
     precomps: BTreeMap<String, (String, std::result::Result<motion::Scene, String>)>,
     capas: BTreeMap<String, CapaParcial>,
     nodos: BTreeMap<String, EfectoParcial>,
     fxs: BTreeMap<String, EfectoParcial>,
     objetos: BTreeMap<String, ObjetoParcial>,
+    /// Composiciones espaciales fase4: id -> parcial.
+    comp: BTreeMap<String, CompParcial>,
+}
+
+#[derive(Default)]
+struct CompParcial {
+    escena: Option<(String, String)>,
+    intent: Option<(String, String)>,
+    rama: Option<(String, String)>,
+}
+
+/// Params `comp|proyecto|escena:<id>` (JSON ComposicionEspacial),
+/// `intent:<id>` (dirección semántica) y `rama:<id>` (delta de
+/// memoria): se acumulan y se resuelven al final con el motor
+/// espacial real; lo inválido abstiene nombrado en el recibo.
+fn consumir_comp(
+    clave: &str,
+    tgt: &str,
+    nom: &str,
+    valor: &ParamValue,
+    coleccion: &mut ColeccionParams,
+    recibo: &mut ReciboConsumo,
+) {
+    if tgt != "proyecto" {
+        recibo.abst(clave, "comp solo admite destino proyecto");
+        return;
+    }
+    let Some(t) = texto(valor) else {
+        recibo.abst(clave, "comp: valor debe ser texto JSON");
+        return;
+    };
+    let (campo, id) = match nom.split_once(':') {
+        Some((c, i)) if matches!(c, "escena" | "intent" | "direccion" | "rama") && !i.is_empty() => (c, i),
+        _ => {
+            recibo.abst(clave, "comp: nombre escena:<id>|intent:<id>|rama:<id>");
+            return;
+        }
+    };
+    let e = coleccion.comp.entry(id.to_string()).or_default();
+    let slot = match campo {
+        "escena" => &mut e.escena,
+        "intent" | "direccion" => &mut e.intent,
+        _ => &mut e.rama,
+    };
+    *slot = Some((clave.to_string(), t.to_string()));
+}
+
+fn resolver_comp(
+    coleccion: &BTreeMap<String, CompParcial>,
+    opciones: &mut OpcionesNativas,
+    recibo: &mut ReciboConsumo,
+) {
+    use douno_linear_render::espacial_fase4::{ComposicionEspacial, Intent, Mood};
+    for (id, e) in coleccion {
+        let Some((clave, json)) = &e.escena else {
+            for slot in [&e.intent, &e.rama].into_iter().flatten() {
+                recibo.abst(
+                    &slot.0,
+                    &format!("comp «{id}» sin escena: primero comp.escena"),
+                );
+            }
+            continue;
+        };
+        if let Some(r) = serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .and_then(|j| j.get("ref_pieza").and_then(|v| v.as_str()).map(str::to_string))
+        {
+            recibo.abst(clave, &format!("comp.escena «{id}» es ref_pieza al registro journal «{r}»: se resuelve en la entrega nativa contra el journal (digest verificado); en esta ruta sin journal no se finge"));
+            continue;
+        }
+        // Registro de conexión {capas,objetos}: las capas/objetos
+        // ya entraron como params motion/3d que componen; esto es
+        // la identidad del gesto, no una ComposicionEspacial.
+        if let Ok(j) = serde_json::from_str::<serde_json::Value>(json) {
+            if j.get("capas").is_some() || j.get("objetos").is_some() {
+                recibo.ok(clave, &format!("comp.escena «{id}» registro de capas/objetos: compone por sus params motion/3d"));
+                for slot in [&e.intent, &e.rama].into_iter().flatten() {
+                    recibo.ok(&slot.0, "registro comp (dirección/rama) journalado; compone por su grafo/params");
+                }
+                continue;
+            }
+        }
+        let mut comp: ComposicionEspacial = match serde_json::from_str(json) {
+            Ok(c) => c,
+            Err(err) => {
+                recibo.abst(clave, &format!("comp.escena «{id}» JSON inválido: {err}"));
+                continue;
+            }
+        };
+        if let Err(err) = comp.validate() {
+            recibo.abst(clave, &format!("comp.escena «{id}» inválida: {err}"));
+            continue;
+        }
+        if opciones.composiciones.len() >= 8 {
+            recibo.abst(clave, "presupuesto de composiciones espaciales: 8");
+            continue;
+        }
+        if let Some((clave_i, json_i)) = &e.intent {
+            let v: serde_json::Value = serde_json::from_str(json_i).unwrap_or_default();
+            if v.get("direccion").is_some() || v.get("intencion").is_some() {
+                recibo.ok(clave_i, "comp.direccion registro (luz/intención) journalado; la reluz compone por su grafo VFX");
+            } else {
+            let mood = v
+                .get("mood")
+                .and_then(|m| m.as_str())
+                .and_then(Mood::from_id)
+                .unwrap_or(Mood::Cine);
+            let intent = Intent {
+                objetivo: v.get("objetivo").and_then(|x| x.as_str()).unwrap_or("").into(),
+                sujeto: v.get("sujeto").and_then(|x| x.as_str()).unwrap_or("").into(),
+                mood,
+                energia: v.get("energia").and_then(|x| x.as_f64()).unwrap_or(0.5) as f32,
+                profundidad: v.get("profundidad").and_then(|x| x.as_f64()).unwrap_or(0.5) as f32,
+                duracion_frames: v
+                    .get("duracion_frames")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(90),
+                protegidos: v
+                    .get("protegidos")
+                    .and_then(|x| x.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            match comp.dirigir(intent) {
+                Ok(planes) => recibo.ok(
+                    clave_i,
+                    &format!(
+                        "dirección semántica aplicada: {} alternativas Q(x), mejor «{}» Q={:.3}",
+                        planes.len(),
+                        planes.first().map(|p| p.nombre.as_str()).unwrap_or("-"),
+                        planes.first().map(|p| p.q_total()).unwrap_or(0.)
+                    ),
+                ),
+                Err(err) => recibo.abst(clave_i, &format!("comp.direccion «{id}»: {err}")),
+            }
+            }
+        }
+        if let Some((clave_r, json_r)) = &e.rama {
+            let v: serde_json::Value = serde_json::from_str(json_r).unwrap_or_default();
+            let nombre = v.get("rama").and_then(|x| x.as_str()).unwrap_or("rama");
+            let ops: Vec<String> = v
+                .get("ops")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ops.is_empty() {
+                recibo.ok(clave_r, "comp.rama registro journalado (desde/nota/hash); sin ops no muta la escena");
+            } else {
+                match comp.ramificar(nombre, ops) {
+                    Ok(rid) => recibo.ok(
+                        clave_r,
+                        &format!("rama creativa «{nombre}» id {rid} en memoria verificable"),
+                    ),
+                    Err(err) => recibo.abst(clave_r, &format!("comp.rama «{id}»: {err}")),
+                }
+            }
+        }
+        recibo.ok(
+            clave,
+            &format!(
+                "composición espacial «{}» {}..{} opacidad {:.2} como etapa final (mismo render preview/export)",
+                comp.nombre, comp.inicio, comp.fin, comp.opacidad
+            ),
+        );
+        opciones.composiciones.push(comp);
+    }
+}
+
+#[derive(Default)]
+struct WebParcial {
+    clave: String,
+    fuente: Option<String>,
+    rango: Option<(u64, u64)>,
+    sync: Option<(u64, u64, i64)>,
+    claves_extra: Vec<String>,
+    export: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -2900,6 +4046,9 @@ struct CapaParcial {
     capa_json: Option<motion::Layer>,
     capas_json: Vec<motion::Layer>,
     desactivada: bool,
+    grupo: Option<String>,
+    /// Enlaces gx.link/mo.bind: (prop, expresion, clave).
+    binds: Vec<(String, String, String)>,
 }
 
 #[derive(Default)]
@@ -2952,6 +4101,7 @@ struct ObjetoParcial {
     fin: Option<u64>,
     duracion: Option<u64>,
     desactivado: bool,
+    profundidad: Option<f64>,
     seleccion: Option<douno_linear_render::malla_edicion::SeleccionMalla>,
     modificadores: Vec<douno_linear_render::malla_edicion::Modificador>,
 }
@@ -2966,6 +4116,20 @@ impl ColeccionParams {
                 });
                 e.claves.push(clave.to_string());
                 e.aplicar_campo(clave, &format!("kf:{kf}"), valor);
+                return;
+            }
+        }
+        // layer:<id>:bind:<prop>: enlace gx.link/mo.bind.
+        if let Some((base, prop)) = nom.split_once(":bind:") {
+            if let Some(id) = base.strip_prefix("layer:").filter(|i| !i.is_empty()) {
+                let e = self.capas.entry(format!("{tgt}\u{1}{id}")).or_insert_with(|| CapaParcial {
+                    tgt: tgt.to_string(), id: id.to_string(), ..Default::default()
+                });
+                e.claves.push(clave.to_string());
+                match texto(valor) {
+                    Some(expr) => e.binds.push((prop.to_string(), expr.to_string(), clave.to_string())),
+                    None => e.error(clave, "bind debe ser texto layer:<origen>.<prop>".into()),
+                }
                 return;
             }
         }
@@ -3070,6 +4234,174 @@ fn consumir_3d(
              cámara/luz se fijan en la escena del panel 3D)",
         );
     }
+}
+
+
+/// Params web fase4: compilado/rango/sync/export por id. La fuente
+/// se parsea al resolver (web_ir propio, sin navegador).
+fn consumir_web(
+    clave: &str,
+    tgt: &str,
+    nom: &str,
+    valor: &ParamValue,
+    coleccion: &mut ColeccionParams,
+    recibo: &mut ReciboConsumo,
+) {
+    if tgt != "proyecto" {
+        recibo.abst(clave, "web solo en proyecto (compilado/rango/sync/export:<id>)");
+        return;
+    }
+    let Some((tipo, id)) = nom.split_once(':') else {
+        recibo.abst(clave, "web exige compilado|rango|sync|export:<id>");
+        return;
+    };
+    let e = coleccion.web.entry(id.to_string()).or_default();
+    match tipo {
+        "compilado" => {
+            e.clave = clave.to_string();
+            e.fuente = texto(valor).map(str::to_string);
+            if e.fuente.is_none() {
+                recibo.abst(clave, "web compilado debe ser fuente HTML/SVG en texto");
+            }
+        }
+        "rango" => {
+            e.claves_extra.push(clave.to_string());
+            if let Some(j) = json_de(valor) {
+                let ini = j.get("inicio").and_then(|v| v.as_u64()).unwrap_or(0);
+                let fin = j.get("fin").and_then(|v| v.as_u64()).unwrap_or(0);
+                e.rango = Some((ini, fin));
+            }
+        }
+        "sync" => {
+            e.claves_extra.push(clave.to_string());
+            if let Some(j) = json_de(valor) {
+                e.sync = Some((
+                    j.get("fps_num").and_then(|v| v.as_u64()).unwrap_or(24),
+                    j.get("fps_den").and_then(|v| v.as_u64()).unwrap_or(1),
+                    j.get("offset").and_then(|v| v.as_i64()).unwrap_or(0),
+                ));
+            }
+        }
+        "export" => {
+            e.export = Some((
+                clave.to_string(),
+                texto(valor).unwrap_or("capas").to_string(),
+            ));
+        }
+        _ => recibo.abst(clave, "web exige compilado|rango|sync|export:<id>"),
+    }
+}
+
+/// Composición web -> capas motion en su rango, horneada cuadro
+/// a cuadro (claves x/y/ancho/alto/opacidad por fotograma con el
+/// reloj racional; no solo el fotograma inicial)
+/// fotograma inicial con el reloj sync (o el del perfil), vía la
+/// conversión compartida `estabilidad::web_capas` (la misma de
+/// studio; no se duplica). Abstenciones de parseo/conversión van
+/// contadas en el recibo, no se pierden.
+fn resolver_web(
+    p: &Project,
+    web: &BTreeMap<String, WebParcial>,
+    opciones: &mut OpcionesNativas,
+    recibo: &mut ReciboConsumo,
+) -> Vec<ArtefactoWeb> {
+    let mut exportados = Vec::new();
+    for (id, e) in web {
+        let Some(fuente) = &e.fuente else {
+            for c in &e.claves_extra {
+                recibo.abst(c, &format!("web «{id}» sin fuente compilada (web.compile primero)"));
+            }
+            if let Some((clave_export, _)) = &e.export {
+                recibo.abst(
+                    clave_export,
+                    &format!("web.export «{id}» sin fuente compilada: sin artefacto, no se declara exportado"),
+                );
+            }
+            continue;
+        };
+        let (inicio, fin) = e.rango.unwrap_or((0, duracion_proyecto(p).max(1)));
+        let (fps_num, fps_den, offset) = e.sync.unwrap_or((
+            u64::from(p.profile.fps.num),
+            u64::from(p.profile.fps.den),
+            0,
+        ));
+        match douno_estabilidad::web_capas::web_a_capas_rango(
+            fuente,
+            inicio,
+            fin,
+            fps_num.max(1) as u32,
+            fps_den.max(1) as u32,
+            offset,
+        ) {
+            Ok((capas, abstenciones)) => {
+                let puestas = capas.len();
+                let mut capas_puestas = Vec::new();
+                for mut capa in capas {
+                    capa.id = format!("web:{id}:{}", capa.id);
+                    capas_puestas.push(capa.clone());
+                    opciones.capas_motion.push(capa);
+                }
+                let detalle = format!(
+                    "web «{id}» compilada sin navegador: {puestas} capa(s) motion en [{inicio},{fin}), reloj {fps_num}/{fps_den} offset {offset}, {} abstención(es) de parseo/conversión declaradas",
+                    abstenciones.len());
+                recibo.ok(&e.clave, &detalle);
+                for c in &e.claves_extra {
+                    recibo.ok(c, &detalle);
+                }
+                // web.export: artefacto real con el motor dueño.
+                if let Some((clave_export, formato)) = &e.export {
+                    let contenido = match formato.as_str() {
+                        "capas" => serde_json::to_string(&capas_puestas).ok(),
+                        "json" => serde_json::to_string(&serde_json::json!({
+                            "id": id,
+                            "rango": [inicio, fin],
+                            "capas": capas_puestas,
+                            "abstenciones": abstenciones,
+                        }))
+                        .ok(),
+                        "html" => douno_estabilidad::web_ir::parsear_documento(fuente)
+                            .map(|doc| doc.a_html())
+                            .ok(),
+                        _ => None,
+                    };
+                    match contenido {
+                        Some(contenido) => {
+                            use sha2::{Digest, Sha256};
+                            let digest = format!("{:x}", Sha256::digest(contenido.as_bytes()));
+                            recibo.ok(
+                                clave_export,
+                                &format!(
+                                    "web.export «{id}» formato {formato}: artefacto generado ({} bytes, sha256 {}…); la entrega lo escribe junto a la salida",
+                                    contenido.len(),
+                                    &digest[..12]
+                                ),
+                            );
+                            exportados.push(ArtefactoWeb {
+                                id: id.clone(),
+                                formato: formato.clone(),
+                                contenido,
+                                digest,
+                            });
+                        }
+                        None => recibo.abst(
+                            clave_export,
+                            &format!("web.export «{id}» formato {formato}: sin artefacto generable; no se declara exportado"),
+                        ),
+                    }
+                }
+            }
+            Err(motivo) => {
+                recibo.abst(&e.clave, &format!("web «{id}»: {motivo}"));
+                if let Some((clave_export, _)) = &e.export {
+                    recibo.abst(
+                        clave_export,
+                        &format!("web.export «{id}» sin artefacto: {motivo}"),
+                    );
+                }
+            }
+        }
+    }
+    exportados
 }
 
 fn cuadro_de(v: &ParamValue) -> Option<u64> {
@@ -3221,6 +4553,10 @@ impl CapaParcial {
                 .filter(|v| *v != 0.0 && v.abs() <= 16.0) {
                 Some(v) => self.escala_tiempo = Some(v as f32),
                 None => self.error(clave, "escala_tiempo fuera de [-16,16] sin 0".into()),
+            },
+            "grupo" => match texto(valor) {
+                Some(t) => self.grupo = Some(t.to_string()),
+                None => self.error(clave, "layer grupo debe ser texto".into()),
             },
             "blend" | "fusion" => match texto(valor) {
                 Some(t) => self.blend = Some(norm_nombre(t)),
@@ -3510,6 +4846,10 @@ impl ObjetoParcial {
                     Err(e) => self.error(clave, e),
                 }
             }
+            "profundidad" | "depth" => match f64_de(valor).filter(|v| v.is_finite()) {
+                Some(v) => self.profundidad = Some(v),
+                None => self.error(clave, "obj profundidad debe ser num finito".into()),
+            },
             "inicio" | "start" => match cuadro_de(valor) {
                 Some(v) => self.inicio = Some(v),
                 None => self.error(clave, "obj inicio debe ser cuadro >=0".into()),
@@ -4164,7 +5504,13 @@ fn resolver_objeto(
         geometria: Some(geometria),
         material,
         transform: Transform {
-            pos: e.pos.unwrap_or([0.0; 3]),
+            pos: {
+                let mut pos = e.pos.unwrap_or([0.0; 3]);
+                if let Some(z) = e.profundidad {
+                    pos[2] = z;
+                }
+                pos
+            },
             rot_deg: e.rotacion.unwrap_or([0.0; 3]),
             scale: escala,
         },
@@ -4191,7 +5537,7 @@ fn resolver_coleccion(
     coleccion: ColeccionParams,
     opciones: &mut OpcionesNativas,
     recibo: &mut ReciboConsumo,
-) {
+) -> Vec<ArtefactoWeb> {
     // Precomposiciones definidas (Scene JSON validada): entran en
     // opciones aunque ninguna capa las instancie todavía (declarado).
     for (id, (clave, resultado)) in &coleccion.precomps {
@@ -4270,6 +5616,261 @@ fn resolver_coleccion(
             Err(motivo) => abst_claves(recibo, &e.claves, &motivo),
         }
     }
+    // Grupos gx.group + enlaces gx.link/mo.bind sobre capas ya
+    // compuestas (I-09): la opacidad del grupo multiplica también
+    // claves animadas; bind clona el Scalar completo (constante o
+    // animado) y la expresión se hornea con el motor de
+    // expresiones existente. Ciclos de bind abstienen nombrados.
+    for (id, (clave, opacidad)) in &coleccion.grupos {
+        let miembros: Vec<String> = coleccion.capas.values()
+            .filter(|e| e.grupo.as_deref() == Some(id.as_str()))
+            .map(|e| e.id.clone()).collect();
+        if miembros.is_empty() {
+            recibo.abst(clave, &format!("grupo «{id}» sin capas miembro journaladas"));
+        } else {
+            for capa in opciones.capas_motion.iter_mut() {
+                if miembros.contains(&capa.id) {
+                    capa.opacity = match &capa.opacity {
+                        motion::Scalar::Constant(v) => {
+                            motion::Scalar::Constant((v * opacidad).clamp(0.0, 1.0))
+                        }
+                        motion::Scalar::Animated(k) => motion::Scalar::Animated(
+                            k.iter()
+                                .map(|c| motion::Key {
+                                    value: (c.value * opacidad).clamp(0.0, 1.0),
+                                    ..*c
+                                })
+                                .collect(),
+                        ),
+                    };
+                }
+            }
+            recibo.ok(clave, &format!(
+                "grupo «{id}»: opacidad {opacidad} aplicada a {} capa(s) (constante y animada)", miembros.len()));
+        }
+    }
+    {
+        // (destino, prop, expr, clave)
+        let binds: Vec<(String, String, String, String)> = coleccion
+            .capas
+            .values()
+            .flat_map(|e| {
+                e.binds
+                    .iter()
+                    .map(|(prop, expr, clave)| {
+                        (e.id.clone(), prop.clone(), expr.clone(), clave.clone())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let escalar_de = |capas: &[motion::Layer], id: &str, prop: &str| -> Option<motion::Scalar> {
+            capas.iter().find(|c| c.id == id).and_then(|c| {
+                Some(match prop {
+                    "x" => c.x.clone(),
+                    "y" => c.y.clone(),
+                    "ancho" => c.width.clone(),
+                    "alto" => c.height.clone(),
+                    "opacidad" => c.opacity.clone(),
+                    "rotacion" => c.rotation.clone(),
+                    _ => return None,
+                })
+            })
+        };
+        let origen_simple = |expr: &str| -> Option<(String, String)> {
+            let resto = expr.strip_prefix("layer:")?;
+            let (id, prop) = resto.rsplit_once('.')?;
+            if matches!(prop, "x" | "y" | "ancho" | "alto" | "opacidad" | "rotacion")
+                && !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+            {
+                Some((id.to_string(), prop.to_string()))
+            } else {
+                None
+            }
+        };
+        // Detección de ciclos entre binds simples (a->b->a).
+        let mut en_ciclo: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for i in 0..binds.len() {
+            let mut camino: Vec<usize> = vec![i];
+            let mut actual = i;
+            loop {
+                let Some((src, sprop)) = origen_simple(&binds[actual].2) else { break };
+                let Some(siguiente) = binds
+                    .iter()
+                    .position(|b| b.0 == src && b.1 == sprop)
+                else {
+                    break;
+                };
+                if camino.contains(&siguiente) {
+                    for j in &camino {
+                        en_ciclo.insert(*j);
+                    }
+                    break;
+                }
+                camino.push(siguiente);
+                actual = siguiente;
+                if camino.len() > binds.len() + 1 {
+                    break;
+                }
+            }
+        }
+        // Orden topológico simple: un bind se resuelve cuando su
+        // origen ya no tiene bind pendiente (o es expresión).
+        let mut pendientes: Vec<usize> = (0..binds.len()).collect();
+        let mut resueltos: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for _ in 0..=binds.len() {
+            let mut progreso = false;
+            for &i in &pendientes.clone() {
+                if resueltos.contains(&i) {
+                    continue;
+                }
+                let (destino, prop, expr, clave) = &binds[i];
+                if en_ciclo.contains(&i) {
+                    recibo.abst(
+                        clave,
+                        &format!("bind {prop} = {expr}: ciclo de enlaces detectado; no se resuelve en orden de iteración"),
+                    );
+                    resueltos.insert(i);
+                    progreso = true;
+                    continue;
+                }
+                if let Some((src, sprop)) = origen_simple(expr) {
+                    let origen_pendiente = binds.iter().enumerate().any(|(j, b)| {
+                        j != i && !resueltos.contains(&j) && b.0 == src && b.1 == sprop
+                    });
+                    if origen_pendiente {
+                        continue;
+                    }
+                    match escalar_de(&opciones.capas_motion, &src, &sprop) {
+                        Some(escalar) => {
+                            let animado = matches!(escalar, motion::Scalar::Animated(_));
+                            for capa in opciones
+                                .capas_motion
+                                .iter_mut()
+                                .filter(|c| &c.id == destino)
+                            {
+                                let slot = match prop.as_str() {
+                                    "x" => &mut capa.x,
+                                    "y" => &mut capa.y,
+                                    "ancho" => &mut capa.width,
+                                    "alto" => &mut capa.height,
+                                    "opacidad" => &mut capa.opacity,
+                                    "rotacion" => &mut capa.rotation,
+                                    _ => continue,
+                                };
+                                *slot = escalar.clone();
+                            }
+                            recibo.ok(
+                                clave,
+                                &format!(
+                                    "bind {prop} = {expr} resuelto al componer (escalar {} clonado)",
+                                    if animado { "animado" } else { "constante" }
+                                ),
+                            );
+                        }
+                        None => recibo.abst(
+                            clave,
+                            &format!("bind {prop} = {expr}: origen ausente en las capas compuestas"),
+                        ),
+                    }
+                    resueltos.insert(i);
+                    progreso = true;
+                } else {
+                    // Expresión: motor existente, horneada por
+                    // fotograma del rango de la capa destino.
+                    // Referencias layer:<id>.<prop> -> <id>.<prop>.
+                    let expr_motor = expr.replace("layer:", "");
+                    let rango = opciones
+                        .capas_motion
+                        .iter()
+                        .find(|c| &c.id == destino)
+                        .map(|c| (c.start, c.end));
+                    let resultado = rango.and_then(|(inicio, fin)| {
+                        let mut grafo = motion::expresiones::GrafoPropiedades::nuevo();
+                        for capa in &opciones.capas_motion {
+                            for (nombre, escalar) in [
+                                ("x", &capa.x),
+                                ("y", &capa.y),
+                                ("ancho", &capa.width),
+                                ("alto", &capa.height),
+                                ("opacidad", &capa.opacity),
+                                ("rotacion", &capa.rotation),
+                            ] {
+                                let _ = grafo.insertar(
+                                    &format!("{}.{nombre}", capa.id),
+                                    escalar.clone(),
+                                    None,
+                                );
+                            }
+                        }
+                        let nombre_destino = format!("{destino}.{prop}");
+                        // Sustituir la base del destino por la expresión.
+                        let mut grafo2 = motion::expresiones::GrafoPropiedades::nuevo();
+                        for capa in &opciones.capas_motion {
+                            for (nombre, escalar) in [
+                                ("x", &capa.x),
+                                ("y", &capa.y),
+                                ("ancho", &capa.width),
+                                ("alto", &capa.height),
+                                ("opacidad", &capa.opacity),
+                                ("rotacion", &capa.rotation),
+                            ] {
+                                let clave_prop = format!("{}.{nombre}", capa.id);
+                                let expr_prop = if clave_prop == nombre_destino {
+                                    Some(expr_motor.as_str())
+                                } else {
+                                    None
+                                };
+                                grafo2
+                                    .insertar(&clave_prop, escalar.clone(), expr_prop)
+                                    .ok()?;
+                            }
+                        }
+                        let _ = grafo;
+                        grafo2.hornear(&nombre_destino, 0, fin.saturating_sub(inicio).max(1)).ok()
+                    });
+                    match resultado {
+                        Some(escalar) => {
+                            for capa in opciones
+                                .capas_motion
+                                .iter_mut()
+                                .filter(|c| &c.id == destino)
+                            {
+                                let slot = match prop.as_str() {
+                                    "x" => &mut capa.x,
+                                    "y" => &mut capa.y,
+                                    "ancho" => &mut capa.width,
+                                    "alto" => &mut capa.height,
+                                    "opacidad" => &mut capa.opacity,
+                                    "rotacion" => &mut capa.rotation,
+                                    _ => continue,
+                                };
+                                *slot = escalar.clone();
+                            }
+                            recibo.ok(
+                                clave,
+                                &format!("bind {prop} = {expr} horneado con el motor de expresiones"),
+                            );
+                        }
+                        None => recibo.abst(
+                            clave,
+                            &format!("bind {prop} = {expr}: expresión no evaluable (referencia/ciclo/sintaxis) o capa destino ausente"),
+                        ),
+                    }
+                    resueltos.insert(i);
+                    progreso = true;
+                }
+            }
+            pendientes.retain(|i| !resueltos.contains(i));
+            if pendientes.is_empty() || !progreso {
+                break;
+            }
+        }
+    }
+    // Composiciones web compiladas -> capas motion reales.
+    let exportados_web = resolver_web(p, &coleccion.web, opciones, recibo);
+    // Composiciones espaciales fase4 -> etapa final del motor.
+    resolver_comp(&coleccion.comp, opciones, recibo);
     // Nodos VFX y pila fx (bypass/desactivado = declarado, no compone).
     for (_, e) in coleccion.nodos.iter().chain(coleccion.fxs.iter()) {
         abst_errores(recibo, &e.errores);
@@ -4353,6 +5954,7 @@ fn resolver_coleccion(
             muestras: 1,
             res_sombra: 0,
             opacidad: 1.0,
+            opacidad_serie: Vec::new(),
         };
         match escena.validar() {
             Ok(()) => {
@@ -4371,5 +5973,134 @@ fn resolver_coleccion(
                 }
             }
         }
+    }
+    exportados_web
+}
+
+#[cfg(test)]
+mod tests_fusion {
+    use super::*;
+
+    fn proyecto_params(params: &[(&str, ParamValue)]) -> Project {
+        Project {
+            schema: douno_core::SCHEMA,
+            seed: 0,
+            tone: String::new(),
+            profile: douno_core::OutputProfile {
+                width: 128,
+                height: 72,
+                fps: douno_core::Rational::FPS_30,
+            },
+            music: std::path::PathBuf::new(),
+            music_map: douno_core::MusicMap {
+                schema: douno_core::SCHEMA,
+                hash: String::new(),
+                analyzer: "test".into(),
+                sample_rate: douno_core::SR,
+                duration: 0,
+                bpm: None,
+                confidence: 0.0,
+                meter_candidate: None,
+                beats: vec![],
+                energy: vec![],
+                sections: vec![],
+            },
+            assets: vec![],
+            tracks: vec![],
+            commands: vec![],
+            notes: vec![],
+            params: params
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn fusion_params_en_opciones_journal_sin_duplicar() {
+        // I-03: web.compile por params aparece en las opciones de
+        // la entrega nativa (base journal) tras fusionar.
+        let p = proyecto_params(&[
+            (
+                "web|proyecto|compilado:intro",
+                ParamValue::Text {
+                    v: "<svg width=\"128\" height=\"72\"><rect x=\"10\" y=\"10\" width=\"40\" height=\"20\" fill=\"#ff0000\"/></svg>".into(),
+                },
+            ),
+            (
+                "web|proyecto|rango:intro",
+                ParamValue::Text {
+                    v: "{\"inicio\":0,\"fin\":60}".into(),
+                },
+            ),
+        ]);
+        let consumo = consumir_params(&p);
+        assert!(!consumo.opciones.capas_motion.is_empty(), "web produce capas");
+        let mut base = OpcionesNativas::default();
+        let mut recibo = consumo.recibo.clone();
+        fusionar_opciones(&mut base, consumo.opciones.clone(), &mut recibo);
+        let n = base.capas_motion.len();
+        assert!(n > 0);
+        // Misma pieza otra vez (journal + param): no duplica.
+        fusionar_opciones(&mut base, consumo.opciones, &mut recibo);
+        assert_eq!(base.capas_motion.len(), n, "dedup id+digest");
+        // Conflicto de slot único: manda el journal, abstiene.
+        let mut extra = OpcionesNativas::default();
+        extra.motor_solicitado = Some("gpu".into());
+        base.motor_solicitado = Some("cpu".into());
+        let antes = recibo.abstenciones.len();
+        fusionar_opciones(&mut base, extra, &mut recibo);
+        assert_eq!(base.motor_solicitado.as_deref(), Some("cpu"));
+        assert!(recibo.abstenciones.len() > antes, "conflicto nombrado");
+    }
+
+    #[test]
+    fn recibos_honestos_web_export_img_engine() {
+        // web.export genera artefacto real con digest.
+        let p = proyecto_params(&[
+            (
+                "web|proyecto|compilado:intro",
+                ParamValue::Text {
+                    v: "<svg width=\"128\" height=\"72\"><rect x=\"10\" y=\"10\" width=\"40\" height=\"20\" fill=\"#ff0000\"/></svg>".into(),
+                },
+            ),
+            (
+                "web|proyecto|export:intro",
+                ParamValue::Text { v: "capas".into() },
+            ),
+            (
+                "img|proyecto|trace:logo",
+                ParamValue::Text {
+                    v: "{\"capas\":[]}".into(),
+                },
+            ),
+            (
+                "engine|proyecto|select",
+                ParamValue::Text { v: "gpu".into() },
+            ),
+        ]);
+        let consumo = consumir_params(&p);
+        assert_eq!(consumo.exportados_web.len(), 1, "artefacto web real");
+        let art = &consumo.exportados_web[0];
+        assert_eq!(art.digest.len(), 64);
+        assert!(!art.contenido.is_empty());
+        assert!(
+            consumo
+                .recibo
+                .abstenciones
+                .iter()
+                .any(|a| a.contains("img|proyecto|trace:logo")),
+            "img sin capas abstiene: {:?}",
+            consumo.recibo.abstenciones
+        );
+        assert!(
+            consumo
+                .recibo
+                .aplicados
+                .iter()
+                .any(|a| a.contains("ruta ejecutada") && a.contains("nativo-cpu")),
+            "engine declara ruta ejecutada: {:?}",
+            consumo.recibo.aplicados
+        );
     }
 }

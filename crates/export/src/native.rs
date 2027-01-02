@@ -1478,6 +1478,10 @@ pub struct OpcionesNativas {
     /// Capas de splats con cámara interpolada por cuadro (sin
     /// hornear a un ángulo), ordenadas por profundidad.
     pub capas_splats: Vec<douno_linear_render::capas_secuencia::CapaSplats>,
+    /// Composiciones espaciales fase 4 (2.5D/3D PBR, volumétrica,
+    /// dirección semántica, ramas/memoria): etapa final tras
+    /// escenas 3D, mismo `render_frame` que preview.
+    pub composiciones: Vec<douno_linear_render::espacial_fase4::ComposicionEspacial>,
     /// Mezcla consumida de params (gain/pan/mute/solo master,
     /// música, voces, por clip/track). Defecto = mezcla histórica
     /// byte a byte.
@@ -1497,7 +1501,26 @@ pub struct OpcionesNativas {
     /// Grafo VFX nodal tipado journalado (vfx|proyecto|grafo) con
     /// su nodo salida: se ejecuta por canal RGB lineal tras la
     /// pila fx y antes de color/motion, entrada externa «imagen».
-    pub grafo_vfx: Option<(douno_nucleos::vfx_nodal::GrafoVfx, String)>,
+    /// Grafos VFX encadenados en orden (principal, relight,
+    /// occlude, nodos IR): cada uno con su salida y serie de
+    /// opacidad por fotograma absoluto si un enlace escalar IR lo
+    /// modula (mezcla salida/entrada por ese factor).
+    pub grafos_vfx: Vec<(
+        douno_nucleos::vfx_nodal::GrafoVfx,
+        String,
+        Option<Vec<f32>>,
+    )>,
+    /// Canal paralelo lineal/no lineal complementario de la IR
+    /// creativa (`ir|proyecto|sistema`): se aplica en luz lineal en
+    /// su punto declarado, fuera del grafo. La misma opción consume
+    /// preview (`aplicar_preview_rgb8`), paridad por construcción.
+    pub canal_paralelo: Option<douno_nucleos::ir_creativa::CanalParalelo>,
+    /// Digest del sistema IR creativo consumido (identidad en el
+    /// RenderPlan; `None` = sin sistema journalado).
+    pub ir_digest: Option<String>,
+    /// Motor solicitado journalado (engine.select): identidad del
+    /// plan + recibo; la ruta que no cubra abstiene sin fallback.
+    pub motor_solicitado: Option<String>,
     /// Canales de audio de salida: 0/2 = estéreo histórico, 6 =
     /// 5.1 (L R C LFE Ls Rs) por upmix declarado de la mezcla
     /// estéreo final; otro valor abstiene antes de crear archivos.
@@ -1513,6 +1536,11 @@ pub struct OpcionesNativas {
     /// Control de cancelación/progreso de la cola (None =
     /// entrega directa histórica).
     pub control: Option<ControlEntrega>,
+    /// Recibo de consumo de params ECAP fusionados en esta
+    /// entrega (I-03): qué aplicó/abstuvo la autoridad params al
+    /// unirse a la del journal. Viaja al informe de entrega
+    /// nativa igual que en el puente; None = sin params.
+    pub recibo_params: Option<crate::consumidor::ReciboConsumo>,
 }
 
 /// Balance diagonal de color de un tramo de la secuencia.
@@ -1572,6 +1600,10 @@ pub struct InformeNativo {
     pub mezcla51: Option<String>,
     /// Nodos del grafo VFX ejecutados por cuadro (0 = sin grafo).
     pub nodos_vfx: usize,
+    /// Canal paralelo IR aplicado por cuadro (false = sin canal).
+    pub canal_paralelo: bool,
+    /// Digest del sistema IR creativo consumido, si lo hubo.
+    pub ir_digest: Option<String>,
     /// Informe del pipeline de color del último cuadro (trim/scopes/
     /// ΔE2000 en salida), si hay pipeline journalado.
     pub pipeline_color: Option<douno_linear_render::pipeline_color::InformePipeline>,
@@ -1579,6 +1611,8 @@ pub struct InformeNativo {
     pub plugins_wasm: Vec<douno_linear_render::capas_secuencia::InformeCapaWasm>,
     /// Informes de capas de splats del último cuadro aplicado.
     pub capas_splats: Vec<douno_linear_render::capas_secuencia::InformeCapaSplats>,
+    /// Informes de composiciones espaciales del último cuadro.
+    pub composiciones: Vec<douno_linear_render::espacial_fase4::InformeEspacial>,
     /// Perfil de imagen escrito en la salida (nombre canónico).
     pub perfil_salida: &'static str,
     /// Recibo del planificador transversal que admitió esta
@@ -3255,19 +3289,26 @@ fn aplicar_grafo_vfx(
     h: usize,
     grafo: &douno_nucleos::vfx_nodal::GrafoVfx,
     salida: &str,
+    opacidad: f32,
     croma: &mut Vec<f32>,
 ) -> Result<()> {
     use douno_nucleos::video::Plano;
     use douno_nucleos::vfx_nodal::ValorVfx;
-    let mut pixels = yuv_a_lineal(frame, w, h);
+    let originales = yuv_a_lineal(frame, w, h);
+    let mut pixels = originales.clone();
+    // Derivadas (Sobel/profundidad) una sola vez por cuadro y
+    // solo si el grafo las pide (antes: 3x por cuadro, siempre).
+    let derivadas = crate::consumidor::entradas_derivadas_si_pide(grafo, &originales, w, h);
     for canal in 0..3 {
         let plano = Plano {
             ancho: w,
             alto: h,
-            datos: pixels.iter().map(|p| p[canal]).collect(),
+            datos: originales.iter().map(|p| p[canal]).collect(),
         };
+        let mut entradas = vec![("imagen".to_string(), ValorVfx::Imagen(plano))];
+        entradas.extend(derivadas.iter().cloned());
         let resultados = grafo
-            .ejecutar(&[("imagen".to_string(), ValorVfx::Imagen(plano))])
+            .ejecutar(&entradas)
             .map_err(|e| format!("abstención de motor: grafo VFX: {e}"))?;
         let Some((_, ValorVfx::Imagen(salida_plano))) =
             resultados.iter().find(|(id, _)| id == salida)
@@ -3280,12 +3321,27 @@ fn aplicar_grafo_vfx(
         if salida_plano.datos.len() != w * h {
             return Err("abstención de motor: grafo VFX cambia la geometría del cuadro".into());
         }
-        for (pixel, v) in pixels.iter_mut().zip(&salida_plano.datos) {
-            pixel[canal] = *v;
+        for (i, (pixel, v)) in pixels.iter_mut().zip(&salida_plano.datos).enumerate() {
+            pixel[canal] = originales[i][canal] * (1.0 - opacidad) + *v * opacidad;
         }
     }
     lineal_a_yuv(&pixels, frame, w, h, croma);
     Ok(())
+}
+
+/// Canal paralelo lineal/no lineal de la IR creativa sobre el
+/// cuadro YUV, en luz lineal con la misma conversión que VFX/motion
+/// (preview aplica el mismo canal sobre su lineal: paridad).
+fn aplicar_canal_paralelo(
+    frame: &mut [u8],
+    w: usize,
+    h: usize,
+    canal: &douno_nucleos::ir_creativa::CanalParalelo,
+    croma: &mut Vec<f32>,
+) {
+    let mut pixels = yuv_a_lineal(frame, w, h);
+    canal.aplicar_sobre(&mut pixels);
+    lineal_a_yuv(&pixels, frame, w, h, croma);
 }
 
 /// Compone las capas motion activas en `t` con su blend, en luz
@@ -3341,8 +3397,17 @@ fn validar_etapas_finales(opciones: &OpcionesNativas, cuadros: u64) -> Result<()
     if let Some(p) = &opciones.pipeline_color {
         p.validate().map_err(|e| format!("abstención de motor: pipeline de color: {e}"))?;
     }
-    if opciones.plugins_wasm.len() > 8 || opciones.capas_splats.len() > 8 {
-        return Err("abstención de motor: presupuesto de plugins WASM/capas de splats: 8".into());
+    if opciones.plugins_wasm.len() > 8 || opciones.capas_splats.len() > 8 || opciones.composiciones.len() > 8 {
+        return Err("abstención de motor: presupuesto de plugins WASM/capas de splats/composiciones: 8".into());
+    }
+    for comp in &opciones.composiciones {
+        comp.validate().map_err(|e| format!("abstención de motor: {e}"))?;
+        if comp.fin > cuadros {
+            return Err(format!(
+                "abstención de motor: composición «{}» fuera de la línea de tiempo ({} > {cuadros})",
+                comp.nombre, comp.fin
+            ).into());
+        }
     }
     for capa in &opciones.plugins_wasm {
         capa.validate().map_err(|e| format!("abstención de motor: {e}"))?;
@@ -3378,15 +3443,62 @@ fn aplicar_etapas_finales(
     informe_pipeline: &mut Option<douno_linear_render::pipeline_color::InformePipeline>,
     informes_wasm: &mut Vec<douno_linear_render::capas_secuencia::InformeCapaWasm>,
     informes_splats: &mut Vec<douno_linear_render::capas_secuencia::InformeCapaSplats>,
+    informes_espaciales: &mut Vec<douno_linear_render::espacial_fase4::InformeEspacial>,
     croma: &mut Vec<f32>,
 ) -> Result<()> {
-    let splats_activos: Vec<_> = opciones.capas_splats.iter().filter(|c| c.activa(t)).collect();
-    let wasm_activos: Vec<_> = opciones.plugins_wasm.iter().zip(plugins).filter(|(c, _)| c.activa(t)).collect();
-    if splats_activos.is_empty() && wasm_activos.is_empty() && opciones.pipeline_color.is_none() {
+    // Sin etapas activas el cuadro YUV no se toca: la ida y
+    // vuelta YUV→lineal→YUV no es identidad y rompería la
+    // paridad sin-opciones byte a byte.
+    let hay_etapas = opciones.composiciones.iter().any(|c| c.activa(t))
+        || opciones.capas_splats.iter().any(|c| c.activa(t))
+        || opciones
+            .plugins_wasm
+            .iter()
+            .zip(plugins)
+            .any(|(c, _)| c.activa(t))
+        || opciones.pipeline_color.is_some();
+    if !hay_etapas {
+        informes_espaciales.clear();
+        informes_splats.clear();
+        informes_wasm.clear();
         return Ok(());
     }
-    let mut pixeles: Vec<compositor::Pixel> = yuv_a_lineal(frame, w, h)
-        .into_iter().map(|rgb| compositor::Pixel { rgb, a: 1.0 }).collect();
+    let mut lineal = yuv_a_lineal(frame, w, h);
+    aplicar_etapas_finales_lineal(
+        &mut lineal, w, h, t, opciones, plugins, estado_pipeline,
+        validacion_pipeline, informe_pipeline, informes_wasm, informes_splats,
+        informes_espaciales,
+    )?;
+    lineal_a_yuv(&lineal, frame, w, h, croma);
+    Ok(())
+}
+
+/// Etapas finales sobre lienzo lineal (I-04): la MISMA función
+/// para export (desde YUV) y preview RGB8 (desde su lineal), en
+/// el orden único composición espacial → splats → WASM →
+/// pipeline de color. Sin etapas activas el lienzo no se toca.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn aplicar_etapas_finales_lineal(
+    lineal: &mut [[f32; 3]], w: usize, h: usize, t: u64,
+    opciones: &OpcionesNativas,
+    plugins: &[douno_estabilidad::wasm_plugin::PluginWasm],
+    estado_pipeline: &mut douno_color::reduccion_ruido::EstadoTemporal,
+    validacion_pipeline: &mut Option<douno_linear_render::pipeline_color::ValidacionPipeline>,
+    informe_pipeline: &mut Option<douno_linear_render::pipeline_color::InformePipeline>,
+    informes_wasm: &mut Vec<douno_linear_render::capas_secuencia::InformeCapaWasm>,
+    informes_splats: &mut Vec<douno_linear_render::capas_secuencia::InformeCapaSplats>,
+    informes_espaciales: &mut Vec<douno_linear_render::espacial_fase4::InformeEspacial>,
+) -> Result<()> {
+    let comp_activas: Vec<_> = opciones.composiciones.iter().filter(|c| c.activa(t)).collect();
+    let splats_activos: Vec<_> = opciones.capas_splats.iter().filter(|c| c.activa(t)).collect();
+    let wasm_activos: Vec<_> = opciones.plugins_wasm.iter().zip(plugins).filter(|(c, _)| c.activa(t)).collect();
+    if comp_activas.is_empty() && splats_activos.is_empty() && wasm_activos.is_empty() && opciones.pipeline_color.is_none() {
+        return Ok(());
+    }
+    let mut pixeles: Vec<compositor::Pixel> = lineal.iter()
+        .map(|rgb| compositor::Pixel { rgb: *rgb, a: 1.0 }).collect();
+    informes_espaciales.clear();
+    for comp in comp_activas { informes_espaciales.push(comp.aplicar(t, &mut pixeles, w, h)?); }
     informes_splats.clear();
     for capa in splats_activos { informes_splats.push(capa.aplicar(t, &mut pixeles, w, h)?); }
     informes_wasm.clear();
@@ -3396,8 +3508,9 @@ fn aplicar_etapas_finales(
         *informe_pipeline = Some(pipeline.ejecutar_sobre_lienzo(
             &mut pixeles, w, estado_pipeline, validacion_pipeline.as_ref())?);
     }
-    let lineal: Vec<[f32; 3]> = pixeles.iter().map(|p| p.rgb).collect();
-    lineal_a_yuv(&lineal, frame, w, h, croma);
+    for (destino, p) in lineal.iter_mut().zip(&pixeles) {
+        *destino = p.rgb;
+    }
     Ok(())
 }
 
@@ -3422,11 +3535,19 @@ fn aplicar_escenas3d(
     let mut pixels = yuv_a_lineal(frame, w, h);
     for escena in activas {
         let (render, _, _) = escena.render(t, w, h, &|| false)?;
+        // Serie de opacidad IR: alfa global por fotograma absoluto.
+        let factor = escena
+            .opacidad_serie
+            .get(t as usize)
+            .copied()
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
         for (pixel, s) in pixels.iter_mut().zip(&render) {
-            if s.a > 0.0 {
+            let a = s.a * factor;
+            if a > 0.0 {
                 // Pixel premultiplicado: source-over exacto.
                 for i in 0..3 {
-                    pixel[i] = s.rgb[i] + pixel[i] * (1.0 - s.a);
+                    pixel[i] = s.rgb[i] * factor + pixel[i] * (1.0 - a);
                 }
             }
         }
@@ -3995,6 +4116,18 @@ fn render_con_interno(
     // (24/25/30/50/60 y NTSC 23.976/29.97/59.94), no solo el
     // subconjunto compatible legacy 24/30/60. El tope de duración
     // de esta entrega lo sigue poniendo `samples` abajo (1800 s).
+    // Puerta engine.select (I-12): esta ruta ejecuta nativo-cpu;
+    // pedir ffmpeg/craft/gpu abstiene nombrado antes de crear
+    // archivos, nunca entrega por otra ruta en silencio.
+    match opciones.motor_solicitado.as_deref() {
+        None | Some("auto" | "nativo" | "cpu") => {}
+        Some(m) => {
+            return Err(format!(
+                "abstención de motor: engine.select «{m}» no tiene enrutado real en la ruta nativa (ruta ejecutada: nativo-cpu); elige auto|nativo|cpu o la ruta {m} con su propio recibo"
+            )
+            .into());
+        }
+    }
     douno_timeline::validate_native(p)?;
     let segments = douno_timeline::video_schedule_native(p)?;
     let last = segments.last().ok_or("empty timeline")?;
@@ -4094,7 +4227,7 @@ fn render_con_interno(
             ).into());
         }
     }
-    if let Some((grafo, salida)) = &opciones.grafo_vfx {
+    for (grafo, salida, _) in &opciones.grafos_vfx {
         use douno_nucleos::vfx_nodal::{OperacionVfx, TipoPuerto};
         grafo.validar().map_err(|e| format!("abstención de motor: grafo VFX: {e}"))?;
         let nodo_salida = grafo.nodos.iter().find(|n| &n.id == salida)
@@ -4104,9 +4237,12 @@ fn render_con_interno(
         }
         for nodo in &grafo.nodos {
             if let OperacionVfx::Entrada { nombre, tipo } = &nodo.operacion {
-                if !(nombre == "imagen" && *tipo == TipoPuerto::Imagen) {
+                let alimentada = (nombre == "imagen" && *tipo == TipoPuerto::Imagen)
+                    || (nombre == "normal_derivada" && *tipo == TipoPuerto::Normal)
+                    || (nombre == "profundidad_derivada" && *tipo == TipoPuerto::Profundidad);
+                if !alimentada {
                     return Err(format!(
-                        "abstención de motor: grafo VFX pide entrada {nombre}:{tipo:?} sin insumo real; solo «imagen»"
+                        "abstención de motor: grafo VFX pide entrada {nombre}:{tipo:?} sin insumo real; se alimentan imagen + normal_derivada/profundidad_derivada"
                     ).into());
                 }
             }
@@ -4387,6 +4523,7 @@ fn render_con_interno(
     let mut informe_pipeline = None;
     let mut informes_wasm = Vec::new();
     let mut informes_splats = Vec::new();
+    let mut informes_espaciales = Vec::new();
     let resultado_video = (|| -> Result<()> {
     for (si, seg) in segments.iter().enumerate() {
         for i in 0..seg.frames {
@@ -4731,8 +4868,13 @@ fn render_con_interno(
                     &mut croma,
                 )?;
             }
-            if let Some((grafo, salida)) = &opciones.grafo_vfx {
-                aplicar_grafo_vfx(&mut dst, w, h, grafo, salida, &mut croma)?;
+            for (grafo, salida, serie) in &opciones.grafos_vfx {
+                let opacidad = serie
+                    .as_ref()
+                    .and_then(|s| s.get(t as usize).copied())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0);
+                aplicar_grafo_vfx(&mut dst, w, h, grafo, salida, opacidad, &mut croma)?;
             }
             if let Some((lut, _)) = &lut {
                 aplicar_lut(&mut dst, w, h, lut, &mut croma);
@@ -4770,6 +4912,11 @@ fn render_con_interno(
                     descripcion_color = Some(descripcion);
                 }
             }
+            if let Some(canal) = &opciones.canal_paralelo {
+                if canal.punto == douno_nucleos::ir_creativa::PuntoCanal::AntesComposicion {
+                    aplicar_canal_paralelo(&mut dst, w, h, canal, &mut croma);
+                }
+            }
             if let Some(escena) = &escena_motion {
                 aplicar_motion(&mut dst, w, h, t, escena, &mut croma);
             }
@@ -4778,7 +4925,12 @@ fn render_con_interno(
             }
             aplicar_etapas_finales(&mut dst, w, h, t, opciones, &plugins_compilados,
                 &mut estado_pipeline, &mut validacion_pipeline, &mut informe_pipeline,
-                &mut informes_wasm, &mut informes_splats, &mut croma)?;
+                &mut informes_wasm, &mut informes_splats, &mut informes_espaciales, &mut croma)?;
+            if let Some(canal) = &opciones.canal_paralelo {
+                if canal.punto == douno_nucleos::ir_creativa::PuntoCanal::TrasComposicion {
+                    aplicar_canal_paralelo(&mut dst, w, h, canal, &mut croma);
+                }
+            }
             // Opacidad motion y grano VFX consumidos de params,
             // tras color/motion/3D y antes de títulos (el título
             // no se atenúa con la opacidad del clip).
@@ -4887,10 +5039,13 @@ fn render_con_interno(
                 "upmix 5.1 declarado de la mezcla estéreo final (sin colocación de buses pedida)".into()
             })
         } else { None },
-        nodos_vfx: opciones.grafo_vfx.as_ref().map_or(0, |(g, _)| g.nodos.len()),
+        nodos_vfx: opciones.grafos_vfx.iter().map(|(g, _, _)| g.nodos.len()).sum(),
+        canal_paralelo: opciones.canal_paralelo.is_some(),
+        ir_digest: opciones.ir_digest.clone(),
         pipeline_color: informe_pipeline,
         plugins_wasm: informes_wasm,
         capas_splats: informes_splats,
+        composiciones: informes_espaciales,
         subtitulos_quemados: if opciones.subtitulos_quemados {
             opciones.subtitulos.len()
         } else {
@@ -4935,6 +5090,17 @@ mod tests {
                 inclinacion_grados: [0.0, 10.0],
                 distancia: [2.2, 1.8],
             }],
+            composiciones: vec![{
+                use douno_linear_render::espacial_fase4::*;
+                let mut escena = Scene::default();
+                escena.objects.push(Object::new("cubo", prim_box([1.4, 1.4, 1.4])));
+                escena.lights.push(Light::Directional {
+                    dir: V3::new(-0.5, -1.0, -0.4), color: [1.0, 0.95, 0.9],
+                    intensity: 2.2, shadow: true,
+                });
+                ComposicionEspacial { nombre: "espacial".into(), inicio: 0, fin: 60,
+                    opacidad: 0.85, escena, intent: None, memoria: None }
+            }],
             ..Default::default()
         };
         validar_etapas_finales(&opciones, 60).unwrap();
@@ -4944,10 +5110,13 @@ mod tests {
         let mut informe_pipeline = None;
         let mut informes_wasm = Vec::new();
         let mut informes_splats = Vec::new();
+        let mut informes_espaciales = Vec::new();
         let mut croma = Vec::new();
         aplicar_etapas_finales(&mut frame, w, h, 30, &opciones, &plugins, &mut estado,
             &mut validacion, &mut informe_pipeline, &mut informes_wasm,
-            &mut informes_splats, &mut croma).unwrap();
+            &mut informes_splats, &mut informes_espaciales, &mut croma).unwrap();
+        assert_eq!(informes_espaciales.len(), 1);
+        assert!(informes_espaciales[0].triangulos > 0 && informes_espaciales[0].hash != 0);
         assert_ne!(frame, original);
         assert!(informe_pipeline.unwrap().trim.is_some());
         assert_eq!(informes_wasm.len(), 1);

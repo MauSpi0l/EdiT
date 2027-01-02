@@ -837,6 +837,11 @@ pub struct Escena {
     /// Opacidad global de la pieza (fade de capa), 0..1.
     #[serde(default = "uno_f32")]
     pub opacidad: f32,
+    /// Serie de opacidad por fotograma absoluto (enlace escalar
+    /// IR): alfa global = opacidad * serie[t] al componer.
+    /// Vacía = sin modulación.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opacidad_serie: Vec<f32>,
 }
 impl Default for Escena {
     fn default() -> Self {
@@ -850,6 +855,7 @@ impl Default for Escena {
             muestras: 1,
             res_sombra: res_sombra_defecto(),
             opacidad: 1.,
+            opacidad_serie: vec![],
         }
     }
 }

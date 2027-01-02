@@ -1820,7 +1820,10 @@ impl Workspace {
 
   }}; }
   let espacio_trabajo=self.room.workspace;
-  let layout=self.room.suite.visible_workspace(espacio_trabajo);
+  // Responsivo: la vista se adapta al tamano sin tocar la
+  // distribucion guardada de cada espacio (shell::ModoResponsivo).
+  let layout=self.room.suite.visible_workspace(espacio_trabajo)
+   .responsivo(espacio_trabajo,ctx.screen_rect().size());
   // Inspector solo selección en Motion/VFX/3D: sin clip, gráfico,
   // nodo u objeto seleccionado no ocupa pantalla; el visor y el
   // lienzo se quedan ese ancho.

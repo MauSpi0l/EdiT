@@ -14,8 +14,11 @@
 //!   recibo dice el siguiente paso en lenguaje llano y declara qué
 //!   es procedural y qué se abstiene.
 //! - EdiT Voice (`edit_voice`/`au.voice`): backend Kokoro abierto
-//!   (catálogo de 26 perfiles o cualquier id/mezcla/emoción/
-//!   acento/extra, sin rechazar tipos de voz). Con el modelo
+//!   (catálogo de 57 perfiles mexicanos —frescas Citlali/Xóchitl/
+//!   Rodrigo/Cuauhtémoc incluidas— o cualquier id/mezcla/emoción/
+//!   acento/extra, sin rechazar tipos de voz; R/rr pesada
+//!   `peso_rr=2` por defecto, modismos mexas y emociones
+//!   centradas). Con el modelo
 //!   Apache-2.0 instalado suena Kokoro; sin modelo, fallback por
 //!   formantes declarado en el recibo, nunca otra voz en silencio.
 //! - Presupuesto acotado: duración y texto con límites nombrados;
@@ -51,8 +54,9 @@ pub enum PedidoGenAudio {
         parametros: ParametrosMusica,
     },
     /// Narración EdiT Voice / Kokoro abierto. `perfil` es el
-    /// perfil de `au.voice` tal cual (catalogo_id de las 26
-    /// voces o libre, mezcla, velocidad, semitonos, emoción,
+    /// perfil de `au.voice` tal cual (catalogo_id de las 57
+    /// voces o libre, mezcla, velocidad, semitonos, emoción
+    /// centrada/intensidad, peso_rr, modismos_mex, pausas,
     /// acento, campos extra): ningún tipo de voz se rechaza.
     /// Sin `perfil`, los controles clásicos arman el perfil.
     /// `neuronal` se conserva por compatibilidad: hoy siempre

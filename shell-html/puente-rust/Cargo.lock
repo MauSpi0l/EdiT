@@ -372,10 +372,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "douno-edit-analysis"
+version = "0.9.3"
+dependencies = [
+ "douno-motion-graphics",
+ "serde",
+]
+
+[[package]]
 name = "douno-estabilidad"
 version = "0.9.3"
 dependencies = [
  "douno-core",
+ "douno-motion-graphics",
  "serde",
  "serde_json",
 ]
@@ -388,6 +397,7 @@ dependencies = [
  "douno-color",
  "douno-core",
  "douno-corrientes",
+ "douno-edit-analysis",
  "douno-estabilidad",
  "douno-linear-render",
  "douno-media-io",

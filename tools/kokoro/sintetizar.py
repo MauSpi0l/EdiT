@@ -13,6 +13,12 @@ fonemas (is_phonemes). Sin --fonemas (otros idiomas) espeak-ng
 actúa como herramienta separada, declarada en el recibo (g2p);
 EdiT no lo empaqueta.
 
+Español mexicano es-MX: los fonemas llegan del G2P propio en
+Rust con R/rr pesada y poderosa (`--peso-rr`, defecto 2 = rɾ),
+modismos mexas moldeados y emoción centrada ya aplicada a
+velocidad/mezcla/pausas (`--pausa-frase`/`--pausa-clausula`);
+este puente los declara en el recibo y pasa las pausas a Kokoro.
+
 Voz abierta: cualquier mezcla nombre:peso; una voz que no existe
 en el modelo no rechaza la síntesis — se declara en
 `voces_no_disponibles` del recibo y se usa el resto de la mezcla
@@ -159,6 +165,12 @@ def main():
     ap.add_argument("--velocidad", type=float, default=1.0)
     ap.add_argument("--idioma", default="es")
     ap.add_argument("--modelo-dir", default=None)
+    ap.add_argument("--pausa-frase", type=float, default=0.25,
+                    help="pausa entre frases s (emoción centrada)")
+    ap.add_argument("--pausa-clausula", type=float, default=0.10,
+                    help="pausa entre cláusulas s (emoción centrada)")
+    ap.add_argument("--peso-rr", type=float, default=2.0,
+                    help="peso R/rr mexicana ya aplicado en los fonemas (2=rɾ pesada defecto); se declara")
     ap.add_argument("--fonemas", default=None,
                     help="fonemas IPA del G2P propio de EdiT (sin espeak-ng)")
     ap.add_argument("--salida", required=True)
@@ -171,16 +183,22 @@ def main():
     t0 = time.time()
     if a.fonemas:
         audio, sr = k.create(a.fonemas, voice=vec, speed=velocidad,
-                             lang=a.idioma, is_phonemes=True)
+                             lang=a.idioma, is_phonemes=True,
+                             sentence_pause=max(a.pausa_frase, 0.0),
+                             clause_pause=max(a.pausa_clausula, 0.0))
         idioma_usado = a.idioma
     else:
         ajustes.append("g2p espeak-ng como herramienta separada (GPL, no empaquetada por EdiT)")
         try:
-            audio, sr = k.create(a.texto, voice=vec, speed=velocidad, lang=a.idioma)
+            audio, sr = k.create(a.texto, voice=vec, speed=velocidad, lang=a.idioma,
+                                 sentence_pause=max(a.pausa_frase, 0.0),
+                                 clause_pause=max(a.pausa_clausula, 0.0))
             idioma_usado = a.idioma
         except Exception as e:  # idioma/acentos libres: cae a es declarado
             ajustes.append(f"idioma {a.idioma!r} no soportado por Kokoro ({e}): usado 'es'")
-            audio, sr = k.create(a.texto, voice=vec, speed=velocidad, lang="es")
+            audio, sr = k.create(a.texto, voice=vec, speed=velocidad, lang="es",
+                                 sentence_pause=max(a.pausa_frase, 0.0),
+                                 clause_pause=max(a.pausa_clausula, 0.0))
             idioma_usado = "es"
     dt = time.time() - t0
     sf.write(a.salida, audio, sr, subtype="PCM_16")
@@ -194,6 +212,10 @@ def main():
         "voces_no_disponibles": no_disponibles,
         "ajustes": ajustes,
         "velocidad": velocidad,
+        "peso_rr": a.peso_rr,
+        "pausa_frase_s": a.pausa_frase,
+        "pausa_clausula_s": a.pausa_clausula,
+        "dialecto": "es-MX (mexicana, no española)" if a.idioma.startswith("es") else a.idioma,
         "idioma": idioma_usado,
         "sr": sr,
         "duracion_s": round(len(audio) / sr, 3),

@@ -254,6 +254,47 @@ pub fn regla_guardada(p: &Project, nombre: &str) -> Result<Option<Regla>> {
     }
 }
 
+/// Subclip de organización: tramo fuente nombrado de un asset,
+/// journalado en `meta|subclip:<id>|asset|nombre|inicio|fin`
+/// (frames de fuente). Lo crea `ed.subclip` del puente; el nativo
+/// tiene subclips tipados del documento y esta misma lectura de
+/// params para los journalados por params en ambas superficies.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Subclip {
+    pub id: String,
+    pub asset: String,
+    pub nombre: String,
+    pub inicio: u64,
+    pub fin: u64,
+}
+
+/// Subclips journalados en params (completos y con fin>inicio).
+pub fn subclips_params(params: &BTreeMap<String, ParamValue>) -> Vec<Subclip> {
+    let mut por_id: BTreeMap<String, (Option<String>, Option<String>, Option<u64>, Option<u64>)> =
+        BTreeMap::new();
+    for (k, v) in params {
+        let Some(resto) = k.strip_prefix("meta|subclip:") else { continue };
+        let Some((id, campo)) = resto.split_once('|') else { continue };
+        let e = por_id.entry(id.to_string()).or_default();
+        match (campo, v) {
+            ("asset", ParamValue::Text { v }) => e.0 = Some(v.clone()),
+            ("nombre", ParamValue::Text { v }) => e.1 = Some(v.clone()),
+            ("inicio", ParamValue::Num { v }) if *v >= 0.0 => e.2 = Some(*v as u64),
+            ("fin", ParamValue::Num { v }) if *v >= 0.0 => e.3 = Some(*v as u64),
+            _ => {}
+        }
+    }
+    por_id
+        .into_iter()
+        .filter_map(|(id, (asset, nombre, inicio, fin))| match (asset, nombre, inicio, fin) {
+            (Some(asset), Some(nombre), Some(inicio), Some(fin)) if fin > inicio => {
+                Some(Subclip { id, asset, nombre, inicio, fin })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Nombres de colecciones inteligentes guardadas.
 pub fn colecciones(p: &Project) -> Vec<String> {
     p.params

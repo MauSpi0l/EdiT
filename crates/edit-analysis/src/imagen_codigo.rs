@@ -1735,3 +1735,1632 @@ mod tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Fase 4: fidelidad completa (SSIM/ΔE2000), layout/tipografía, OCR
+// opcional por plantilla, híbrido vector+raster residual y SVG/HTML
+// editable con mapeo estable ida y vuelta.
+// ---------------------------------------------------------------------------
+
+/// Fidelidad completa: la base PSNR/ΔE76 existente más SSIM por
+/// ventanas y ΔE CIEDE2000 (la métrica perceptual estándar de color).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FidelidadCompleta {
+    pub base: Fidelidad,
+    /// SSIM medio por ventanas 8×8 sobre luma BT.709, -1..=1.
+    pub ssim: f64,
+    pub delta_e2000_medio: f64,
+    pub delta_e2000_p95: f64,
+}
+
+/// ΔE CIEDE2000 entre dos colores Lab (D65). Implementación directa
+/// de la fórmula CIE 142-2001, sin dependencias.
+pub fn delta_e2000_lab(l1: [f64; 3], l2: [f64; 3]) -> f64 {
+    let (l_1, a_1, b_1) = (l1[0], l1[1], l1[2]);
+    let (l_2, a_2, b_2) = (l2[0], l2[1], l2[2]);
+    let c1 = (a_1 * a_1 + b_1 * b_1).sqrt();
+    let c2 = (a_2 * a_2 + b_2 * b_2).sqrt();
+    let c_media = (c1 + c2) / 2.0;
+    let g = 0.5 * (1.0 - (c_media.powi(7) / (c_media.powi(7) + 25f64.powi(7))).sqrt());
+    let a1p = a_1 * (1.0 + g);
+    let a2p = a_2 * (1.0 + g);
+    let c1p = (a1p * a1p + b_1 * b_1).sqrt();
+    let c2p = (a2p * a2p + b_2 * b_2).sqrt();
+    let h = |ap: f64, b: f64| -> f64 {
+        if ap == 0.0 && b == 0.0 {
+            0.0
+        } else {
+            let ang = b.atan2(ap).to_degrees();
+            if ang < 0.0 { ang + 360.0 } else { ang }
+        }
+    };
+    let h1p = h(a1p, b_1);
+    let h2p = h(a2p, b_2);
+    let dlp = l_2 - l_1;
+    let dcp = c2p - c1p;
+    let dhp = if c1p * c2p == 0.0 {
+        0.0
+    } else {
+        let mut d = h2p - h1p;
+        if d > 180.0 {
+            d -= 360.0;
+        } else if d < -180.0 {
+            d += 360.0;
+        }
+        d
+    };
+    let dhp2 = 2.0 * (c1p * c2p).sqrt() * (dhp.to_radians() / 2.0).sin();
+    let lp_media = (l_1 + l_2) / 2.0;
+    let cp_media = (c1p + c2p) / 2.0;
+    let hp_media = if c1p * c2p == 0.0 {
+        h1p + h2p
+    } else if (h1p - h2p).abs() <= 180.0 {
+        (h1p + h2p) / 2.0
+    } else if h1p + h2p < 360.0 {
+        (h1p + h2p + 360.0) / 2.0
+    } else {
+        (h1p + h2p - 360.0) / 2.0
+    };
+    let t = 1.0 - 0.17 * (hp_media - 30.0).to_radians().cos()
+        + 0.24 * (2.0 * hp_media).to_radians().cos()
+        + 0.32 * (3.0 * hp_media + 6.0).to_radians().cos()
+        - 0.20 * (4.0 * hp_media - 63.0).to_radians().cos();
+    let d_theta = 30.0 * (-(((hp_media - 275.0) / 25.0).powi(2))).exp();
+    let rc = 2.0 * (cp_media.powi(7) / (cp_media.powi(7) + 25f64.powi(7))).sqrt();
+    let sl = 1.0 + 0.015 * (lp_media - 50.0).powi(2) / (20.0 + (lp_media - 50.0).powi(2)).sqrt();
+    let sc = 1.0 + 0.045 * cp_media;
+    let sh = 1.0 + 0.015 * cp_media * t;
+    let rt = -(2.0 * d_theta).to_radians().sin() * rc;
+    let (tl, tc, th) = (dlp / sl, dcp / sc, dhp2 / sh);
+    (tl * tl + tc * tc + th * th + rt * tc * th).max(0.0).sqrt()
+}
+
+fn luma709(c: [u8; 3]) -> f64 {
+    0.2126 * c[0] as f64 + 0.7152 * c[1] as f64 + 0.0722 * c[2] as f64
+}
+
+/// SSIM medio por ventanas no solapadas de 8×8 sobre luma. Ventanas
+/// parciales del borde entran con su tamaño real.
+pub fn ssim_ventanas_rgb(original: &[u8], render: &[u8], ancho: usize, alto: usize) -> f64 {
+    if ancho == 0
+        || alto == 0
+        || original.len() < ancho * alto * 3
+        || render.len() < ancho * alto * 3
+    {
+        return 0.0;
+    }
+    let (c1, c2) = ((0.01f64 * 255.0).powi(2), (0.03f64 * 255.0).powi(2));
+    let (mut suma, mut ventanas) = (0f64, 0usize);
+    let mut y0 = 0;
+    while y0 < alto {
+        let mut x0 = 0;
+        while x0 < ancho {
+            let (xw, yh) = ((ancho - x0).min(8), (alto - y0).min(8));
+            let n = (xw * yh) as f64;
+            let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0f64, 0f64, 0f64, 0f64, 0f64);
+            for y in y0..y0 + yh {
+                for x in x0..x0 + xw {
+                    let i = (y * ancho + x) * 3;
+                    let a = luma709([original[i], original[i + 1], original[i + 2]]);
+                    let b = luma709([render[i], render[i + 1], render[i + 2]]);
+                    sa += a;
+                    sb += b;
+                    saa += a * a;
+                    sbb += b * b;
+                    sab += a * b;
+                }
+            }
+            let (ma, mb) = (sa / n, sb / n);
+            let va = (saa / n - ma * ma).max(0.0);
+            let vb = (sbb / n - mb * mb).max(0.0);
+            let cov = sab / n - ma * mb;
+            suma += ((2.0 * ma * mb + c1) * (2.0 * cov + c2))
+                / ((ma * ma + mb * mb + c1) * (va + vb + c2));
+            ventanas += 1;
+            x0 += 8;
+        }
+        y0 += 8;
+    }
+    if ventanas == 0 {
+        0.0
+    } else {
+        suma / ventanas as f64
+    }
+}
+
+/// Fidelidad completa de un render contra el original RGB8.
+pub fn medir_fidelidad_completa(
+    original: &[u8],
+    render: &[u8],
+    ancho: usize,
+    alto: usize,
+) -> FidelidadCompleta {
+    let base = medir_fidelidad(original, render);
+    let n = (ancho * alto).min(original.len() / 3).min(render.len() / 3);
+    let mut des: Vec<f64> = Vec::with_capacity(n);
+    for p in 0..n {
+        let a = [original[p * 3], original[p * 3 + 1], original[p * 3 + 2]];
+        let b = [render[p * 3], render[p * 3 + 1], render[p * 3 + 2]];
+        des.push(delta_e2000_lab(lab(a), lab(b)));
+    }
+    let (medio, p95) = if des.is_empty() {
+        (f64::INFINITY, f64::INFINITY)
+    } else {
+        let medio = des.iter().sum::<f64>() / des.len() as f64;
+        des.sort_by(|a, b| a.total_cmp(b));
+        (
+            medio,
+            des[((des.len() as f64 * 0.95) as usize).min(des.len() - 1)],
+        )
+    };
+    FidelidadCompleta {
+        base,
+        ssim: ssim_ventanas_rgb(original, render, ancho, alto),
+        delta_e2000_medio: medio,
+        delta_e2000_p95: p95,
+    }
+}
+
+// ------------------------------------------------------------- layout
+
+/// Rol de un bloque del layout, por señal geométrica (no semántica).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RolBloque {
+    Fondo,
+    Forma,
+    Texto,
+}
+
+/// Bloque del layout: capa con su caja y rol medido.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BloqueLayout {
+    pub capa: String,
+    pub bbox_px: [usize; 4],
+    pub rol: RolBloque,
+}
+
+/// Línea de texto candidata: glifos (capas pequeñas alineadas) en
+/// orden de lectura, con palabras separadas por hueco medido.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LineaTexto {
+    pub bbox_px: [usize; 4],
+    /// Cajas de glifo [x,y,ancho,alto] en orden de lectura.
+    pub glifos: Vec<[usize; 4]>,
+    /// Nombres de capa de cada glifo (mapeo estable a la capa).
+    pub capas: Vec<String>,
+    /// Rangos [inicio, fin) de glifos por palabra.
+    pub palabras: Vec<[usize; 2]>,
+    pub altura_px: f64,
+    pub color_rgb: [u8; 3],
+}
+
+/// Tipografía estimada por señal: tamaño desde la altura de línea,
+/// peso desde la densidad de tinta del glifo, tracking desde huecos.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TipografiaEstimada {
+    /// Tamaño de fuente estimado en px (altura de caja alta × 1.25).
+    pub tamano_px: f64,
+    /// "ligero" | "regular" | "negrita" por densidad de tinta.
+    pub peso: String,
+    /// Hueco medio entre glifos en fracciones de la altura.
+    pub tracking: f64,
+    pub lineas: usize,
+}
+
+/// Análisis de layout del documento: márgenes, columnas/filas de
+/// alineación, rejilla, bloques y líneas de texto con tipografía.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnalisisLayout {
+    /// [izquierdo, superior, derecho, inferior] en px.
+    pub margenes_px: [usize; 4],
+    /// Bordes izquierdos alineados (≥2 bloques), px ordenados.
+    pub columnas_x: Vec<usize>,
+    /// Bordes superiores alineados (≥2 bloques), px ordenados.
+    pub filas_y: Vec<usize>,
+    /// Paso de rejilla estimado en px (mediana de diferencias), 0 si
+    /// no hay rejilla medible.
+    pub rejilla_px: f64,
+    /// "izquierda" | "centro" | "derecha" por simetría de márgenes.
+    pub alineacion: String,
+    pub bloques: Vec<BloqueLayout>,
+    pub lineas_texto: Vec<LineaTexto>,
+    pub tipografia: Option<TipografiaEstimada>,
+}
+
+fn mediana(valores: &mut [f64]) -> f64 {
+    if valores.is_empty() {
+        return 0.0;
+    }
+    valores.sort_by(|a, b| a.total_cmp(b));
+    valores[valores.len() / 2]
+}
+
+fn agrupar_alineados(valores: &[usize], tolerancia: usize) -> Vec<usize> {
+    let mut ordenados: Vec<usize> = valores.to_vec();
+    ordenados.sort_unstable();
+    let mut grupos: Vec<Vec<usize>> = Vec::new();
+    for v in ordenados {
+        match grupos.last_mut() {
+            Some(g) if v.abs_diff(g[0]) <= tolerancia => g.push(v),
+            _ => grupos.push(vec![v]),
+        }
+    }
+    grupos
+        .into_iter()
+        .filter(|g| g.len() >= 2)
+        .map(|g| g[g.len() / 2])
+        .collect()
+}
+
+/// Detecta líneas de texto: capas pequeñas (alto ≤ 60% del lienzo)
+/// agrupadas en banda por centro vertical; dentro de la banda los
+/// fragmentos de un mismo glifo (trazos diagonales que la conexión
+/// 4-vecinos separa) se fusionan por solape/cercanía en x. ≥3 glifos
+/// de altura parecida a la banda. Lo que no cumple no se declara texto.
+fn detectar_lineas(doc: &DocumentoImagen) -> Vec<LineaTexto> {
+    let candidatos: Vec<&CapaImagen> = doc
+        .capas
+        .iter()
+        .filter(|c| {
+            c.nombre != "fondo"
+                && c.bbox_px[3] >= 4
+                && (c.bbox_px[3] as f64) <= 0.6 * doc.alto as f64
+                && (c.bbox_px[2] as f64) <= 3.0 * c.bbox_px[3] as f64 + 8.0
+                && c.bbox_px[2] >= 2
+                && (c.bbox_px[2] as f64) <= 0.4 * doc.ancho as f64
+        })
+        .collect();
+    let mut usados = vec![false; candidatos.len()];
+    let mut lineas = Vec::new();
+    for i in 0..candidatos.len() {
+        if usados[i] {
+            continue;
+        }
+        let semilla = candidatos[i];
+        let cy = semilla.bbox_px[1] as f64 + semilla.bbox_px[3] as f64 / 2.0;
+        let h = semilla.bbox_px[3] as f64;
+        // Banda: fragmentos cuyo centro vertical cae en la banda de la
+        // semilla extendida (los fragmentos son más bajos que el glifo).
+        let mut banda: Vec<usize> = Vec::new();
+        for (j, c) in candidatos.iter().enumerate() {
+            if usados[j] {
+                continue;
+            }
+            let cyc = c.bbox_px[1] as f64 + c.bbox_px[3] as f64 / 2.0;
+            if (cyc - cy).abs() <= 0.75 * h.max(c.bbox_px[3] as f64) {
+                banda.push(j);
+            }
+        }
+        if banda.len() < 3 {
+            usados[i] = true;
+            continue;
+        }
+        for &j in &banda {
+            usados[j] = true;
+        }
+        banda.sort_by_key(|&j| candidatos[j].bbox_px[0]);
+        let y0 = banda
+            .iter()
+            .map(|&j| candidatos[j].bbox_px[1])
+            .min()
+            .unwrap_or(0);
+        let y1 = banda
+            .iter()
+            .map(|&j| candidatos[j].bbox_px[1] + candidatos[j].bbox_px[3])
+            .max()
+            .unwrap_or(0);
+        let altura_banda = (y1 - y0) as f64;
+        // Fusiona fragmentos del mismo glifo: hueco en x menor que
+        // 0.18×altura de banda (el hueco entre glifos es mayor).
+        let umbral_hueco = (0.05 * altura_banda).max(1.0);
+        let mut glifos: Vec<[usize; 4]> = Vec::new();
+        let mut capas: Vec<String> = Vec::new();
+        for &j in &banda {
+            let b = candidatos[j].bbox_px;
+            capas.push(candidatos[j].nombre.clone());
+            match glifos.last_mut() {
+                Some(g) if (b[0] as f64) - ((g[0] + g[2]) as f64) <= umbral_hueco => {
+                    let x1 = (g[0] + g[2]).max(b[0] + b[2]);
+                    let gy1 = (g[1] + g[3]).max(b[1] + b[3]);
+                    g[0] = g[0].min(b[0]);
+                    g[1] = g[1].min(b[1]);
+                    g[2] = x1 - g[0];
+                    g[3] = gy1 - g[1];
+                }
+                _ => glifos.push(b),
+            }
+        }
+        // Glifos válidos: altura comparable a la banda y no demasiado
+        // anchos; si la banda era ruido geométrico, no hay línea.
+        let validos = glifos
+            .iter()
+            .filter(|g| g[3] as f64 >= 0.55 * altura_banda && (g[2] as f64) <= 2.5 * g[3] as f64)
+            .count();
+        if glifos.len() < 3 || validos < 3 || validos * 2 < glifos.len() {
+            continue;
+        }
+        let altura = mediana(&mut glifos.iter().map(|g| g[3] as f64).collect::<Vec<_>>());
+        let mut palabras = Vec::new();
+        let mut inicio = 0usize;
+        for k in 1..glifos.len() {
+            let hueco = glifos[k][0].saturating_sub(glifos[k - 1][0] + glifos[k - 1][2]);
+            if hueco as f64 > 0.6 * altura {
+                palabras.push([inicio, k]);
+                inicio = k;
+            }
+        }
+        palabras.push([inicio, glifos.len()]);
+        let mut colores: Vec<([u8; 3], usize)> = Vec::new();
+        for &j in &banda {
+            let color = candidatos[j].color_rgb;
+            match colores.iter_mut().find(|(c, _)| *c == color) {
+                Some(e) => e.1 += candidatos[j].area_px,
+                None => colores.push((color, candidatos[j].area_px)),
+            }
+        }
+        colores.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let x0 = glifos.iter().map(|g| g[0]).min().unwrap_or(0);
+        let x1 = glifos.iter().map(|g| g[0] + g[2]).max().unwrap_or(0);
+        lineas.push(LineaTexto {
+            bbox_px: [x0, y0, x1 - x0, y1 - y0],
+            glifos,
+            capas,
+            palabras,
+            altura_px: altura,
+            color_rgb: colores.first().map(|c| c.0).unwrap_or([0, 0, 0]),
+        });
+    }
+    lineas.sort_by_key(|l| (l.bbox_px[1], l.bbox_px[0]));
+    lineas
+}
+
+/// Análisis de layout completo del documento editable.
+pub fn analizar_layout(doc: &DocumentoImagen) -> AnalisisLayout {
+    let lineas = detectar_lineas(doc);
+    let capas_texto: BTreeSet<&str> = lineas
+        .iter()
+        .flat_map(|l| l.capas.iter().map(|s| s.as_str()))
+        .collect();
+    let bloques: Vec<BloqueLayout> = doc
+        .capas
+        .iter()
+        .map(|c| BloqueLayout {
+            capa: c.nombre.clone(),
+            bbox_px: c.bbox_px,
+            rol: if c.nombre == "fondo" {
+                RolBloque::Fondo
+            } else if capas_texto.contains(c.nombre.as_str()) {
+                RolBloque::Texto
+            } else {
+                RolBloque::Forma
+            },
+        })
+        .collect();
+    // Contenido = capas que no son fondo ni masa de fondo segmentada
+    // (caja ≥95% del lienzo en ambas dimensiones).
+    let contenido: Vec<&CapaImagen> = doc
+        .capas
+        .iter()
+        .filter(|c| {
+            c.nombre != "fondo"
+                && !(c.bbox_px[2] as f64 >= 0.95 * doc.ancho as f64
+                    && c.bbox_px[3] as f64 >= 0.95 * doc.alto as f64)
+        })
+        .collect();
+    let margenes = if contenido.is_empty() {
+        [0, 0, 0, 0]
+    } else {
+        [
+            contenido.iter().map(|c| c.bbox_px[0]).min().unwrap_or(0),
+            contenido.iter().map(|c| c.bbox_px[1]).min().unwrap_or(0),
+            doc.ancho
+                - contenido
+                    .iter()
+                    .map(|c| c.bbox_px[0] + c.bbox_px[2])
+                    .max()
+                    .unwrap_or(doc.ancho),
+            doc.alto
+                - contenido
+                    .iter()
+                    .map(|c| c.bbox_px[1] + c.bbox_px[3])
+                    .max()
+                    .unwrap_or(doc.alto),
+        ]
+    };
+    let columnas_x = agrupar_alineados(
+        &contenido.iter().map(|c| c.bbox_px[0]).collect::<Vec<_>>(),
+        4,
+    );
+    let filas_y = agrupar_alineados(
+        &contenido.iter().map(|c| c.bbox_px[1]).collect::<Vec<_>>(),
+        4,
+    );
+    let mut pasos: Vec<f64> = columnas_x
+        .windows(2)
+        .chain(filas_y.windows(2))
+        .map(|p| (p[1] - p[0]) as f64)
+        .filter(|p| *p > 0.0)
+        .collect();
+    let rejilla_px = mediana(&mut pasos);
+    let alineacion = {
+        let (izq, der) = (margenes[0] as i64, margenes[2] as i64);
+        if (izq - der).abs() <= 4 {
+            "centro"
+        } else if izq < der {
+            "izquierda"
+        } else {
+            "derecha"
+        }
+        .to_string()
+    };
+    let tipografia = if lineas.is_empty() {
+        None
+    } else {
+        let altura = mediana(&mut lineas.iter().map(|l| l.altura_px).collect::<Vec<_>>());
+        // Densidad de tinta: área de capa / área de caja del glifo.
+        let mut densidades: Vec<f64> = Vec::new();
+        let mut huecos: Vec<f64> = Vec::new();
+        for linea in &lineas {
+            let area_tinta: usize = linea
+                .capas
+                .iter()
+                .filter_map(|nombre| doc.capas.iter().find(|c| &c.nombre == nombre))
+                .map(|c| c.area_px)
+                .sum();
+            let area_cajas: usize = linea.glifos.iter().map(|g| g[2] * g[3]).sum();
+            if area_cajas > 0 {
+                densidades.push(area_tinta as f64 / area_cajas as f64);
+            }
+            for par in linea.glifos.windows(2) {
+                huecos
+                    .push(par[1][0].saturating_sub(par[0][0] + par[0][2]) as f64 / linea.altura_px);
+            }
+        }
+        let densidad = mediana(&mut densidades);
+        Some(TipografiaEstimada {
+            tamano_px: cuantiza(altura * 1.25),
+            peso: if densidad < 0.32 {
+                "ligero".into()
+            } else if densidad < 0.55 {
+                "regular".into()
+            } else {
+                "negrita".into()
+            },
+            tracking: cuantiza(mediana(&mut huecos)),
+            lineas: lineas.len(),
+        })
+    };
+    AnalisisLayout {
+        margenes_px: margenes,
+        columnas_x,
+        filas_y,
+        rejilla_px,
+        alineacion,
+        bloques,
+        lineas_texto: lineas,
+        tipografia,
+    }
+}
+
+// ----------------------------------------------------------------- OCR
+
+/// Texto reconocido de una línea, con confianza por glifo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextoReconocido {
+    pub texto: String,
+    /// Confianza media 0..=1 (1 = plantilla exacta).
+    pub confianza: f64,
+    pub confianzas_glifo: Vec<f64>,
+}
+
+/// OCR opcional: la detección de líneas es propia y siempre corre;
+/// el reconocimiento se enchufa. Sin motor, abstención nombrada.
+pub trait ReconocedorTexto {
+    fn reconocer(
+        &self,
+        linea: &LineaTexto,
+        rgb: &[u8],
+        ancho: usize,
+        alto: usize,
+        color_fondo: [u8; 3],
+    ) -> Result<TextoReconocido, String>;
+}
+
+/// Sin OCR: declara la abstención, nunca inventa texto.
+pub struct SinOcr;
+impl ReconocedorTexto for SinOcr {
+    fn reconocer(
+        &self,
+        _linea: &LineaTexto,
+        _rgb: &[u8],
+        _ancho: usize,
+        _alto: usize,
+        _color_fondo: [u8; 3],
+    ) -> Result<TextoReconocido, String> {
+        Err("OCR_NO_CONFIGURADO: líneas detectadas, reconocimiento no enchufado".into())
+    }
+}
+
+/// Fuente plantilla 5×7 propia (mayúsculas, dígitos y signos de
+/// título). Es la referencia del OCR por plantilla y del render de
+/// texto de prueba: misma tabla, ida y vuelta medible.
+pub const GLIFOS_PLANTILLA: &[(char, [&str; 7])] = &[
+    (
+        'A',
+        [
+            ".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#",
+        ],
+    ),
+    (
+        'B',
+        [
+            "####.", "#...#", "#...#", "####.", "#...#", "#...#", "####.",
+        ],
+    ),
+    (
+        'C',
+        [
+            ".####", "#....", "#....", "#....", "#....", "#....", ".####",
+        ],
+    ),
+    (
+        'D',
+        [
+            "###..", "#..#.", "#...#", "#...#", "#...#", "#..#.", "###..",
+        ],
+    ),
+    (
+        'E',
+        [
+            "#####", "#....", "#....", "####.", "#....", "#....", "#####",
+        ],
+    ),
+    (
+        'F',
+        [
+            "#####", "#....", "#....", "####.", "#....", "#....", "#....",
+        ],
+    ),
+    (
+        'G',
+        [
+            ".####", "#....", "#....", "#.###", "#...#", "#...#", ".###.",
+        ],
+    ),
+    (
+        'H',
+        [
+            "#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#",
+        ],
+    ),
+    (
+        'I',
+        [
+            ".###.", "..#..", "..#..", "..#..", "..#..", "..#..", ".###.",
+        ],
+    ),
+    (
+        'J',
+        [
+            "..###", "...#.", "...#.", "...#.", "...#.", "#..#.", ".##..",
+        ],
+    ),
+    (
+        'K',
+        [
+            "#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#",
+        ],
+    ),
+    (
+        'L',
+        [
+            "#....", "#....", "#....", "#....", "#....", "#....", "#####",
+        ],
+    ),
+    (
+        'M',
+        [
+            "#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#",
+        ],
+    ),
+    (
+        'N',
+        [
+            "#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#",
+        ],
+    ),
+    (
+        'O',
+        [
+            ".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###.",
+        ],
+    ),
+    (
+        'P',
+        [
+            "####.", "#...#", "#...#", "####.", "#....", "#....", "#....",
+        ],
+    ),
+    (
+        'Q',
+        [
+            ".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#",
+        ],
+    ),
+    (
+        'R',
+        [
+            "####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#",
+        ],
+    ),
+    (
+        'S',
+        [
+            ".####", "#....", "#....", ".###.", "....#", "....#", "####.",
+        ],
+    ),
+    (
+        'T',
+        [
+            "#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..",
+        ],
+    ),
+    (
+        'U',
+        [
+            "#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###.",
+        ],
+    ),
+    (
+        'V',
+        [
+            "#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#..",
+        ],
+    ),
+    (
+        'W',
+        [
+            "#...#", "#...#", "#...#", "#.#.#", "#.#.#", "##.##", "#...#",
+        ],
+    ),
+    (
+        'X',
+        [
+            "#...#", ".#.#.", "..#..", "..#..", "..#..", ".#.#.", "#...#",
+        ],
+    ),
+    (
+        'Y',
+        [
+            "#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#..",
+        ],
+    ),
+    (
+        'Z',
+        [
+            "#####", "....#", "...#.", "..#..", ".#...", "#....", "#####",
+        ],
+    ),
+    (
+        '0',
+        [
+            ".###.", "#..##", "#.#.#", "##..#", "#...#", "#...#", ".###.",
+        ],
+    ),
+    (
+        '1',
+        [
+            "..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###.",
+        ],
+    ),
+    (
+        '2',
+        [
+            ".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####",
+        ],
+    ),
+    (
+        '3',
+        [
+            "#####", "...#.", "..#..", "...#.", "....#", "#...#", ".###.",
+        ],
+    ),
+    (
+        '4',
+        [
+            "...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#.",
+        ],
+    ),
+    (
+        '5',
+        [
+            "#####", "#....", "####.", "....#", "....#", "#...#", ".###.",
+        ],
+    ),
+    (
+        '6',
+        [
+            "..#..", ".#...", "#....", "####.", "#...#", "#...#", ".###.",
+        ],
+    ),
+    (
+        '7',
+        [
+            "#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#...",
+        ],
+    ),
+    (
+        '8',
+        [
+            ".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###.",
+        ],
+    ),
+    (
+        '9',
+        [
+            ".###.", "#...#", "#...#", ".####", "....#", "...#.", "..#..",
+        ],
+    ),
+    (
+        '-',
+        [
+            ".....", ".....", ".....", "#####", ".....", ".....", ".....",
+        ],
+    ),
+    (
+        '.',
+        [
+            ".....", ".....", ".....", ".....", ".....", ".##..", ".##..",
+        ],
+    ),
+    (
+        ':',
+        [
+            ".....", ".##..", ".##..", ".....", ".##..", ".##..", ".....",
+        ],
+    ),
+    (
+        '/',
+        [
+            "....#", "....#", "...#.", "..#..", ".#...", "#....", "#....",
+        ],
+    ),
+];
+
+fn glifo_plantilla(c: char) -> Option<&'static [&'static str; 7]> {
+    GLIFOS_PLANTILLA
+        .iter()
+        .find(|(g, _)| *g == c)
+        .map(|(_, filas)| filas)
+}
+
+/// Renderiza texto con la fuente plantilla (escala entera) sobre
+/// fondo: imagen sintética de título para probar detección+OCR.
+pub fn render_texto_plantilla(
+    texto: &str,
+    escala: usize,
+    color: [u8; 3],
+    fondo: [u8; 3],
+    margen: usize,
+) -> (usize, usize, Vec<u8>) {
+    let escala = escala.max(1);
+    let avance = 6 * escala;
+    let ancho = margen * 2 + texto.chars().count().max(1) * avance;
+    let alto = margen * 2 + 7 * escala;
+    let mut rgb = vec![0u8; ancho * alto * 3];
+    for p in 0..ancho * alto {
+        rgb[p * 3..p * 3 + 3].copy_from_slice(&fondo);
+    }
+    for (i, c) in texto.to_uppercase().chars().enumerate() {
+        let Some(filas) = glifo_plantilla(c) else {
+            continue;
+        };
+        let x0 = margen + i * avance;
+        for (fy, fila) in filas.iter().enumerate() {
+            for (fx, celda) in fila.chars().enumerate() {
+                if celda != '#' {
+                    continue;
+                }
+                for dy in 0..escala {
+                    for dx in 0..escala {
+                        let (x, y) = (x0 + fx * escala + dx, margen + fy * escala + dy);
+                        let p = (y * ancho + x) * 3;
+                        rgb[p..p + 3].copy_from_slice(&color);
+                    }
+                }
+            }
+        }
+    }
+    (ancho, alto, rgb)
+}
+
+/// OCR determinista por plantilla 5×7: normaliza cada glifo a la
+/// rejilla por mayoría de tinta y elige la plantilla de menor
+/// distancia de Hamming; confianza = 1 − distancia/35. Glifo bajo
+/// 0.55 de confianza se declara `?`, no se adivina.
+pub struct OcrPlantilla;
+
+impl ReconocedorTexto for OcrPlantilla {
+    fn reconocer(
+        &self,
+        linea: &LineaTexto,
+        rgb: &[u8],
+        ancho: usize,
+        alto: usize,
+        color_fondo: [u8; 3],
+    ) -> Result<TextoReconocido, String> {
+        if rgb.len() != ancho * alto * 3 {
+            return Err("OCR: rgb no casa con el lienzo".into());
+        }
+        let dist = |a: [u8; 3], b: [u8; 3]| -> i32 {
+            (0..3).map(|k| (a[k] as i32 - b[k] as i32).pow(2)).sum()
+        };
+        let mut texto = String::new();
+        let mut confianzas = Vec::new();
+        let mut siguiente_palabra = 1usize;
+        for (gi, glifo) in linea.glifos.iter().enumerate() {
+            if siguiente_palabra < linea.palabras.len()
+                && gi == linea.palabras[siguiente_palabra][0]
+            {
+                texto.push(' ');
+                siguiente_palabra += 1;
+            }
+            // Caja normalizada: alto de línea y ancho 5/7 del alto,
+            // centrada en el glifo (la caja de tinta estrecha de un
+            // "0" o una "I" no debe estirarse a la plantilla).
+            let alto_caja = linea.altura_px.max(glifo[3] as f64);
+            let ancho_caja = alto_caja * 5.0 / 7.0;
+            let cx = glifo[0] as f64 + glifo[2] as f64 / 2.0;
+            let cy = linea.bbox_px[1] as f64 + linea.bbox_px[3] as f64 / 2.0;
+            let (bx, by) = (cx - ancho_caja / 2.0, cy - alto_caja / 2.0);
+            // Rejilla 5×7 por mayoría de tinta en cada celda.
+            let mut rejilla = [[false; 5]; 7];
+            for fy in 0..7 {
+                for fx in 0..5 {
+                    let x0 = (bx + fx as f64 * ancho_caja / 5.0).round().max(0.0) as usize;
+                    let x1 = ((bx + (fx + 1) as f64 * ancho_caja / 5.0).round().max(0.0) as usize)
+                        .max(x0 + 1);
+                    let y0 = (by + fy as f64 * alto_caja / 7.0).round().max(0.0) as usize;
+                    let y1 = ((by + (fy + 1) as f64 * alto_caja / 7.0).round().max(0.0) as usize)
+                        .max(y0 + 1);
+                    let (mut tinta, mut total) = (0usize, 0usize);
+                    for y in y0..y1.min(alto) {
+                        for x in x0..x1.min(ancho) {
+                            let i = (y * ancho + x) * 3;
+                            let px = [rgb[i], rgb[i + 1], rgb[i + 2]];
+                            if dist(px, linea.color_rgb) < dist(px, color_fondo) {
+                                tinta += 1;
+                            }
+                            total += 1;
+                        }
+                    }
+                    rejilla[fy][fx] = total > 0 && tinta * 2 >= total;
+                }
+            }
+            let (mut mejor, mut mejor_dist) = ('?', usize::MAX);
+            for (c, filas) in GLIFOS_PLANTILLA {
+                let mut d = 0usize;
+                for fy in 0..7 {
+                    for (fx, celda) in filas[fy].chars().enumerate() {
+                        if (celda == '#') != rejilla[fy][fx] {
+                            d += 1;
+                        }
+                    }
+                }
+                if d < mejor_dist {
+                    mejor_dist = d;
+                    mejor = *c;
+                }
+            }
+            let confianza = 1.0 - mejor_dist as f64 / 35.0;
+            confianzas.push(cuantiza(confianza));
+            texto.push(if confianza >= 0.55 { mejor } else { '?' });
+        }
+        let media = if confianzas.is_empty() {
+            0.0
+        } else {
+            confianzas.iter().sum::<f64>() / confianzas.len() as f64
+        };
+        Ok(TextoReconocido {
+            texto,
+            confianza: cuantiza(media),
+            confianzas_glifo: confianzas,
+        })
+    }
+}
+
+// -------------------------------------------------------- híbrido raster
+
+/// Tesela raster residual: píxeles originales donde el vector pierde
+/// más que el umbral declarado. Editable (opacidad) y contable (bytes).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TeselaResiduo {
+    pub x: usize,
+    pub y: usize,
+    pub ancho: usize,
+    pub alto: usize,
+    /// RGB8 de la tesela, fila a fila.
+    pub rgb: Vec<u8>,
+    pub opacidad: f64,
+}
+
+/// Residuo raster del híbrido: vector editable + teselas originales
+/// solo donde la fidelidad vectorial no basta.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResiduoRaster {
+    pub tesela_px: usize,
+    /// Umbral ΔE76 medio por tesela que disparó la captura.
+    pub umbral_delta_e: f64,
+    pub teselas: Vec<TeselaResiduo>,
+}
+
+impl ResiduoRaster {
+    pub fn bytes(&self) -> usize {
+        self.teselas.iter().map(|t| t.rgb.len()).sum()
+    }
+
+    /// Compone el residuo sobre el render vectorial (mezcla por
+    /// opacidad de tesela). Sin teselas = render intacto.
+    pub fn componer(&self, render: &mut [u8], ancho: usize, alto: usize) {
+        for tesela in &self.teselas {
+            let op = tesela.opacidad.clamp(0.0, 1.0);
+            for ty in 0..tesela.alto {
+                for tx in 0..tesela.ancho {
+                    let (x, y) = (tesela.x + tx, tesela.y + ty);
+                    if x >= ancho || y >= alto {
+                        continue;
+                    }
+                    let dst = (y * ancho + x) * 3;
+                    let src = (ty * tesela.ancho + tx) * 3;
+                    if dst + 3 > render.len() || src + 3 > tesela.rgb.len() {
+                        continue;
+                    }
+                    for k in 0..3 {
+                        render[dst + k] = (render[dst + k] as f64 * (1.0 - op)
+                            + tesela.rgb[src + k] as f64 * op)
+                            .round() as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Código texto del residuo (RLE por color, hex): ida y vuelta
+    /// exacta, para viajar junto al código del documento.
+    pub fn a_codigo(&self) -> String {
+        let mut s = format!(
+            "residuo_raster v1 tesela={} umbral={:.6} teselas={}\n",
+            self.tesela_px,
+            self.umbral_delta_e,
+            self.teselas.len()
+        );
+        for t in &self.teselas {
+            let mut rle: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i + 3 <= t.rgb.len() {
+                let color = [t.rgb[i], t.rgb[i + 1], t.rgb[i + 2]];
+                let mut cuenta = 1usize;
+                while i + (cuenta + 1) * 3 <= t.rgb.len()
+                    && t.rgb[i + cuenta * 3..i + cuenta * 3 + 3] == color
+                {
+                    cuenta += 1;
+                }
+                rle.push(format!("{cuenta}:{}", hex_rgb(color)));
+                i += cuenta * 3;
+            }
+            s.push_str(&format!(
+                "tesela x={} y={} ancho={} alto={} opacidad={:.6} rle={}\n",
+                t.x,
+                t.y,
+                t.ancho,
+                t.alto,
+                t.opacidad,
+                rle.join(",")
+            ));
+        }
+        s
+    }
+
+    pub fn desde_codigo(texto: &str) -> Result<Self, String> {
+        let mut lineas = texto.lines();
+        let cabecera = lineas.next().ok_or("residuo vacio")?;
+        let campos: BTreeMap<&str, &str> = cabecera
+            .split_whitespace()
+            .filter_map(|t| t.split_once('='))
+            .collect();
+        if !cabecera.starts_with("residuo_raster v1") {
+            return Err("cabecera residuo_raster v1 ausente".into());
+        }
+        let tesela_px: usize = campos
+            .get("tesela")
+            .and_then(|v| v.parse().ok())
+            .ok_or("tesela invalida")?;
+        let umbral_delta_e: f64 = campos
+            .get("umbral")
+            .and_then(|v| v.parse().ok())
+            .ok_or("umbral invalido")?;
+        let mut teselas = Vec::new();
+        for linea in lineas {
+            if linea.trim().is_empty() {
+                continue;
+            }
+            let campos: BTreeMap<&str, &str> = linea
+                .split_whitespace()
+                .filter_map(|t| t.split_once('='))
+                .collect();
+            let num = |k: &str| -> Result<usize, String> {
+                campos
+                    .get(k)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| format!("{k} invalido"))
+            };
+            let (ancho, alto) = (num("ancho")?, num("alto")?);
+            let opacidad: f64 = campos
+                .get("opacidad")
+                .and_then(|v| v.parse().ok())
+                .ok_or("opacidad invalida")?;
+            let mut rgb = Vec::with_capacity(ancho * alto * 3);
+            for tramo in campos.get("rle").ok_or("rle ausente")?.split(',') {
+                let (cuenta, color) = tramo.split_once(':').ok_or("tramo rle invalido")?;
+                let cuenta: usize = cuenta.parse().map_err(|_| "cuenta rle invalida")?;
+                let color = desde_hex(color).ok_or("color rle invalido")?;
+                for _ in 0..cuenta {
+                    rgb.extend_from_slice(&color);
+                }
+            }
+            if rgb.len() != ancho * alto * 3 {
+                return Err("rle no casa con la tesela".into());
+            }
+            teselas.push(TeselaResiduo {
+                x: num("x")?,
+                y: num("y")?,
+                ancho,
+                alto,
+                rgb,
+                opacidad,
+            });
+        }
+        Ok(Self {
+            tesela_px,
+            umbral_delta_e,
+            teselas,
+        })
+    }
+}
+
+/// Captura el residuo: teselas cuyo ΔE76 medio render-vs-original
+/// supera el umbral guardan el píxel original.
+pub fn calcular_residuo(
+    original: &[u8],
+    render_vector: &[u8],
+    ancho: usize,
+    alto: usize,
+    tesela_px: usize,
+    umbral_delta_e: f64,
+) -> ResiduoRaster {
+    let tesela_px = tesela_px.clamp(4, 256);
+    let mut teselas = Vec::new();
+    let mut y0 = 0;
+    while y0 < alto {
+        let mut x0 = 0;
+        while x0 < ancho {
+            let (tw, th) = ((ancho - x0).min(tesela_px), (alto - y0).min(tesela_px));
+            let (mut suma, mut n) = (0f64, 0usize);
+            for y in y0..y0 + th {
+                for x in x0..x0 + tw {
+                    let i = (y * ancho + x) * 3;
+                    if i + 3 <= original.len() && i + 3 <= render_vector.len() {
+                        suma += delta_e(
+                            [original[i], original[i + 1], original[i + 2]],
+                            [render_vector[i], render_vector[i + 1], render_vector[i + 2]],
+                        );
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 && suma / n as f64 > umbral_delta_e {
+                let mut rgb = Vec::with_capacity(tw * th * 3);
+                for y in y0..y0 + th {
+                    let i = (y * ancho + x0) * 3;
+                    rgb.extend_from_slice(&original[i..i + tw * 3]);
+                }
+                teselas.push(TeselaResiduo {
+                    x: x0,
+                    y: y0,
+                    ancho: tw,
+                    alto: th,
+                    rgb,
+                    opacidad: 1.0,
+                });
+            }
+            x0 += tesela_px;
+        }
+        y0 += tesela_px;
+    }
+    ResiduoRaster {
+        tesela_px,
+        umbral_delta_e,
+        teselas,
+    }
+}
+
+/// Documento híbrido: vector editable + residuo raster medido.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DocumentoHibrido {
+    pub documento: DocumentoImagen,
+    pub residuo: ResiduoRaster,
+}
+
+impl DocumentoHibrido {
+    pub fn render_cuadro(&self, duracion_frames: u64, frame: u64) -> Result<Vec<u8>, String> {
+        let mut render = self.documento.render_cuadro(duracion_frames, frame)?;
+        self.residuo
+            .componer(&mut render, self.documento.ancho, self.documento.alto);
+        Ok(render)
+    }
+}
+
+/// Cadena híbrida completa desde la imagen: vectoriza, mide, captura
+/// residuo donde el vector pierde y devuelve fidelidad antes/después.
+pub fn hibrido_desde_imagen(
+    imagen: RgbFrame<'_>,
+    config: ConfigImagen,
+    tesela_px: usize,
+    umbral_delta_e: f64,
+) -> Result<(DocumentoHibrido, FidelidadCompleta, FidelidadCompleta), String> {
+    let (w, h) = (imagen.width, imagen.height);
+    let original = imagen.rgb.to_vec();
+    let resultado = imagen_a_documento(imagen, config)
+        .payload
+        .ok_or("imagen no vectorizable con esta configuracion")?;
+    let render_vector = resultado.documento.render_cuadro(1, 0)?;
+    let antes = medir_fidelidad_completa(&original, &render_vector, w, h);
+    let residuo = calcular_residuo(&original, &render_vector, w, h, tesela_px, umbral_delta_e);
+    let hibrido = DocumentoHibrido {
+        documento: resultado.documento,
+        residuo,
+    };
+    let render_hibrido = hibrido.render_cuadro(1, 0)?;
+    let despues = medir_fidelidad_completa(&original, &render_hibrido, w, h);
+    Ok((hibrido, antes, despues))
+}
+
+// -------------------------------------------------- SVG/HTML editable
+
+fn escapar_xml(texto: &str) -> String {
+    texto
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+impl DocumentoImagen {
+    /// SVG editable con mapeo estable: cada capa es un `<path>` con
+    /// `id` = nombre de capa, relleno por variable CSS de paleta
+    /// (`var(--paleta-N)`) y metadatos `data-*` exactos para que
+    /// [`DocumentoImagen::desde_svg`] reconstruya el mismo documento
+    /// (mismo digest). La transformada editable viaja como
+    /// `transform` visible y como `data-dx/dy/escala/rotacion`.
+    pub fn a_svg(&self) -> String {
+        let mut s = String::new();
+        let fondo = self
+            .paleta
+            .first()
+            .map(|c| hex_rgb(c.rgb))
+            .unwrap_or_else(|| "#000000".into());
+        s.push_str(&format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\" duration=\"1000\" background=\"{}\" data-version=\"{}\">\n",
+            self.ancho, self.alto, self.ancho, self.alto, fondo, self.version
+        ));
+        let vars: Vec<String> = self
+            .paleta
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("--paleta-{i}:{};", hex_rgb(c.rgb)))
+            .collect();
+        let pesos: Vec<String> = self
+            .paleta
+            .iter()
+            .map(|c| format!("{:.6}", c.peso))
+            .collect();
+        s.push_str(&format!(
+            "<style>:root{{{}}}/*pesos-paleta:{}*/</style>\n",
+            vars.join(""),
+            pesos.join(",")
+        ));
+        for capa in &self.capas {
+            let t = &capa.transformacion;
+            let cx = capa.centroide[0] * self.ancho as f64;
+            let cy = capa.centroide[1] * self.alto as f64;
+            let d: Vec<String> = capa
+                .contorno
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    format!(
+                        "{} {:.3} {:.3}",
+                        if i == 0 { "M" } else { "L" },
+                        p[0] * self.ancho as f64,
+                        p[1] * self.alto as f64
+                    )
+                })
+                .collect();
+            let contorno: Vec<String> = capa
+                .contorno
+                .iter()
+                .map(|p| format!("{:.6},{:.6}", p[0], p[1]))
+                .collect();
+            let relleno = match self.paleta.iter().position(|c| c.rgb == capa.color_rgb) {
+                Some(i) => format!("var(--paleta-{i})"),
+                None => hex_rgb(capa.color_rgb),
+            };
+            s.push_str(&format!(
+                "<path id=\"{}\" d=\"{} Z\" fill=\"{}\" opacity=\"{:.6}\" transform=\"translate({:.3} {:.3}) rotate({:.6}) scale({:.6}) translate({:.3} {:.3})\" data-peso=\"{:.6}\" data-area=\"{}\" data-bbox=\"{},{},{},{}\" data-centroide=\"{:.6},{:.6}\" data-lazos=\"{}\" data-dx=\"{:.6}\" data-dy=\"{:.6}\" data-escala=\"{:.6}\" data-rotacion=\"{:.6}\" data-contorno=\"{}\"/>\n",
+                escapar_xml(&capa.nombre),
+                d.join(" "),
+                relleno,
+                t.opacidad,
+                cx + t.dx * self.ancho as f64,
+                cy + t.dy * self.alto as f64,
+                t.rotacion_grados,
+                t.escala,
+                -cx,
+                -cy,
+                capa.peso,
+                capa.area_px,
+                capa.bbox_px[0],
+                capa.bbox_px[1],
+                capa.bbox_px[2],
+                capa.bbox_px[3],
+                capa.centroide[0],
+                capa.centroide[1],
+                capa.lazos_interiores,
+                t.dx,
+                t.dy,
+                t.escala,
+                t.rotacion_grados,
+                contorno.join(";")
+            ));
+        }
+        s.push_str("</svg>\n");
+        s
+    }
+
+    /// HTML editable: el mismo SVG dentro de una página con las
+    /// variables de paleta en `:root` (editar la variable recolorea
+    /// todas las capas que la usan).
+    pub fn a_html(&self) -> String {
+        format!(
+            "<!DOCTYPE html>\n<html lang=\"es\"><head><meta charset=\"utf-8\"><title>EdiT imagen-codigo</title><style>body{{margin:0;background:#111}}svg{{display:block;width:100%;height:auto}}</style></head><body>\n{}</body></html>\n",
+            self.a_svg()
+        )
+    }
+
+    /// Inversa de [`DocumentoImagen::a_svg`] (y del SVG dentro de
+    /// [`DocumentoImagen::a_html`]): mismo documento, mismo digest.
+    /// Editar `fill`/`opacity`/`data-dx`… en el SVG se refleja aquí;
+    /// el `d` visible sin `data-contorno` también se lee (px→lienzo).
+    pub fn desde_svg(fuente: &str) -> Result<Self, String> {
+        let inicio = fuente.find("<svg").ok_or("svg ausente")?;
+        let fuente = &fuente[inicio..];
+        let cabecera_fin = fuente.find('>').ok_or("svg sin cerrar cabecera")?;
+        let cabecera = &fuente[..cabecera_fin];
+        let attr = |texto: &str, nombre: &str| -> Option<String> {
+            // Con espacio delante: sin él, buscar `d="` casa dentro
+            // de `id="` y un SVG editado a mano (id antes que d, sin
+            // data-contorno) se leía con contorno vacío.
+            let patron = format!(" {nombre}=\"");
+            let pos = texto.find(&patron)? + patron.len();
+            let fin = texto[pos..].find('"')? + pos;
+            Some(texto[pos..fin].to_string())
+        };
+        let ancho: usize = attr(cabecera, "width")
+            .and_then(|v| v.parse().ok())
+            .ok_or("width ausente")?;
+        let alto: usize = attr(cabecera, "height")
+            .and_then(|v| v.parse().ok())
+            .ok_or("height ausente")?;
+        let version: u32 = attr(cabecera, "data-version")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        // Paleta desde :root{--paleta-N:#RRGGBB} y pesos del comentario.
+        let mut paleta: Vec<ColorPaleta> = Vec::new();
+        let mut resto = fuente;
+        while let Some(pos) = resto.find("--paleta-") {
+            resto = &resto[pos..];
+            let Some((_, tras)) = resto.split_once(':') else {
+                break;
+            };
+            let hex: String = tras.chars().take(7).collect();
+            if let Some(rgb) = desde_hex(&hex) {
+                paleta.push(ColorPaleta { rgb, peso: 0.0 });
+            }
+            resto = &resto[10.min(resto.len())..];
+        }
+        if let Some(pos) = fuente.find("pesos-paleta:") {
+            let tras = &fuente[pos + "pesos-paleta:".len()..];
+            if let Some(fin) = tras.find("*/") {
+                for (i, peso) in tras[..fin].split(',').enumerate() {
+                    if let (Some(entrada), Ok(peso)) = (paleta.get_mut(i), peso.parse::<f64>()) {
+                        entrada.peso = peso;
+                    }
+                }
+            }
+        }
+        let mut capas = Vec::new();
+        let mut resto = fuente;
+        while let Some(pos) = resto.find("<path") {
+            resto = &resto[pos..];
+            let fin = resto.find('>').ok_or("path sin cerrar")?;
+            let etiqueta = &resto[..fin];
+            resto = &resto[fin..];
+            let nombre = attr(etiqueta, "id").ok_or("path sin id (mapeo estable)")?;
+            let numero = |nombre_attr: &str, defecto: f64| -> f64 {
+                attr(etiqueta, nombre_attr)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(defecto)
+            };
+            let relleno = attr(etiqueta, "fill").unwrap_or_default();
+            let color_rgb = if let Some(var) = relleno
+                .strip_prefix("var(--paleta-")
+                .and_then(|v| v.strip_suffix(')'))
+            {
+                let indice: usize = var.parse().map_err(|_| "variable paleta invalida")?;
+                paleta
+                    .get(indice)
+                    .map(|c| c.rgb)
+                    .ok_or("variable paleta fuera de rango")?
+            } else {
+                desde_hex(&relleno).ok_or("fill no es color ni variable de paleta")?
+            };
+            let contorno: Vec<[f64; 2]> = match attr(etiqueta, "data-contorno") {
+                Some(texto) if !texto.is_empty() => texto
+                    .split(';')
+                    .map(|p| {
+                        let (x, y) = p.split_once(',').ok_or("contorno invalido")?;
+                        Ok([
+                            x.parse().map_err(|_| "contorno x invalido")?,
+                            y.parse().map_err(|_| "contorno y invalido")?,
+                        ])
+                    })
+                    .collect::<Result<_, String>>()?,
+                _ => {
+                    // Sin metadatos: leer el d visible (M/L en px).
+                    let d = attr(etiqueta, "d").ok_or("path sin d ni data-contorno")?;
+                    let nums: Vec<f64> = d
+                        .split(|c: char| c.is_alphabetic() || c == ',' || c.is_whitespace())
+                        .filter(|s| !s.is_empty())
+                        .filter_map(|s| s.parse().ok())
+                        .collect();
+                    nums.chunks_exact(2)
+                        .map(|par| {
+                            [
+                                cuantiza(par[0] / ancho as f64),
+                                cuantiza(par[1] / alto as f64),
+                            ]
+                        })
+                        .collect()
+                }
+            };
+            let bbox_txt: Vec<usize> = attr(etiqueta, "data-bbox")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|v| v.parse().ok())
+                .collect();
+            let centroide_txt: Vec<f64> = attr(etiqueta, "data-centroide")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|v| v.parse().ok())
+                .collect();
+            capas.push(CapaImagen {
+                nombre,
+                color_rgb,
+                peso: numero("data-peso", 0.0),
+                area_px: numero("data-area", 0.0) as usize,
+                bbox_px: if bbox_txt.len() == 4 {
+                    [bbox_txt[0], bbox_txt[1], bbox_txt[2], bbox_txt[3]]
+                } else {
+                    [0, 0, ancho, alto]
+                },
+                centroide: if centroide_txt.len() == 2 {
+                    [centroide_txt[0], centroide_txt[1]]
+                } else {
+                    [0.5, 0.5]
+                },
+                contorno,
+                lazos_interiores: numero("data-lazos", 0.0) as usize,
+                transformacion: Transformacion {
+                    dx: numero("data-dx", 0.0),
+                    dy: numero("data-dy", 0.0),
+                    escala: numero("data-escala", 1.0),
+                    rotacion_grados: numero("data-rotacion", 0.0),
+                    opacidad: numero("opacity", 1.0),
+                },
+            });
+        }
+        let documento = Self {
+            version,
+            ancho,
+            alto,
+            paleta,
+            capas,
+        };
+        documento.validar()?;
+        Ok(documento)
+    }
+}
+
+#[cfg(test)]
+mod tests_fase4 {
+    use super::*;
+
+    fn sintetica() -> (usize, usize, Vec<u8>) {
+        let (w, h) = (96usize, 72usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let color = if (x as i32 - 68).pow(2) + (y as i32 - 36).pow(2) <= 16 * 16 {
+                    [220, 40, 40]
+                } else if (10..42).contains(&x) && (14..54).contains(&y) {
+                    [30, 160, 90]
+                } else {
+                    [24, 32, 72]
+                };
+                rgb[(y * w + x) * 3..][..3].copy_from_slice(&color);
+            }
+        }
+        (w, h, rgb)
+    }
+
+    #[test]
+    fn fidelidad_completa_ssim_y_delta_e2000() {
+        // Par de referencia CIEDE2000 (Sharma): Lab(50,2.6772,-79.7751)
+        // vs Lab(50,0,-82.7485) = 2.0425.
+        let d = delta_e2000_lab([50.0, 2.6772, -79.7751], [50.0, 0.0, -82.7485]);
+        assert!((d - 2.0425).abs() < 0.001, "ΔE2000 {d}");
+        let (w, h, rgb) = sintetica();
+        let identica = medir_fidelidad_completa(&rgb, &rgb, w, h);
+        assert!((identica.ssim - 1.0).abs() < 1e-9, "{}", identica.ssim);
+        assert_eq!(identica.delta_e2000_medio, 0.0);
+        assert_eq!(identica.base.psnr_db, 99.0);
+        let mut ruido = rgb.clone();
+        for (i, v) in ruido.iter_mut().enumerate() {
+            *v = v.saturating_add(if i % 2 == 0 { 24 } else { 0 });
+        }
+        let degradada = medir_fidelidad_completa(&rgb, &ruido, w, h);
+        assert!(
+            degradada.ssim < 0.99 && degradada.ssim > 0.0,
+            "{}",
+            degradada.ssim
+        );
+        assert!(degradada.delta_e2000_medio > 1.0);
+        assert!(degradada.base.psnr_db < identica.base.psnr_db);
+    }
+
+    #[test]
+    fn svg_html_ida_y_vuelta_mismo_digest_y_edicion_visible() {
+        let (w, h, rgb) = sintetica();
+        let doc = imagen_a_documento(
+            RgbFrame {
+                width: w,
+                height: h,
+                rgb: &rgb,
+            },
+            ConfigImagen::default(),
+        )
+        .payload
+        .unwrap()
+        .documento;
+        let svg = doc.a_svg();
+        assert!(svg.contains("var(--paleta-"));
+        assert!(svg.contains("id=\"fondo\""));
+        let recuperado = DocumentoImagen::desde_svg(&svg).unwrap();
+        assert_eq!(recuperado, doc);
+        assert_eq!(recuperado.digest(), doc.digest());
+        let desde_html = DocumentoImagen::desde_svg(&doc.a_html()).unwrap();
+        assert_eq!(desde_html.digest(), doc.digest());
+        // Editar el SVG a mano (opacidad de una capa) se refleja.
+        let editado = svg.replacen("opacity=\"1.000000\"", "opacity=\"0.500000\"", 1);
+        let doc_editado = DocumentoImagen::desde_svg(&editado).unwrap();
+        assert_eq!(doc_editado.capas[0].transformacion.opacidad, 0.5);
+        assert_ne!(doc_editado.digest(), doc.digest());
+    }
+
+    #[test]
+    fn layout_tipografia_y_ocr_plantilla_extremo_a_extremo() {
+        let (w, h, rgb) = render_texto_plantilla("EDIT 2027", 3, [240, 240, 240], [16, 16, 24], 12);
+        let doc = imagen_a_documento(
+            RgbFrame {
+                width: w,
+                height: h,
+                rgb: &rgb,
+            },
+            ConfigImagen {
+                max_colores: 4,
+                area_minima_px: 8,
+                ..Default::default()
+            },
+        )
+        .payload
+        .unwrap()
+        .documento;
+        let layout = analizar_layout(&doc);
+        assert_eq!(layout.lineas_texto.len(), 1, "{:?}", layout.lineas_texto);
+        let linea = &layout.lineas_texto[0];
+        assert_eq!(linea.glifos.len(), 8, "{linea:?}");
+        assert_eq!(linea.palabras.len(), 2);
+        let tipo = layout.tipografia.expect("tipografia");
+        assert!(tipo.tamano_px > 20.0, "{tipo:?}");
+        assert_eq!(tipo.lineas, 1);
+        assert!(layout.margenes_px[0] >= 8);
+        let fondo = doc.paleta[0].rgb;
+        let texto = OcrPlantilla.reconocer(linea, &rgb, w, h, fondo).unwrap();
+        assert_eq!(
+            texto.texto, "EDIT 2027",
+            "confianzas {:?}",
+            texto.confianzas_glifo
+        );
+        assert!(texto.confianza > 0.9, "{}", texto.confianza);
+        // Sin OCR: abstención nombrada, no texto inventado.
+        assert!(
+            SinOcr
+                .reconocer(linea, &rgb, w, h, fondo)
+                .unwrap_err()
+                .contains("OCR_NO_CONFIGURADO")
+        );
+    }
+
+    #[test]
+    fn hibrido_residuo_mejora_fidelidad_y_codigo_exacto() {
+        // Gradiente: el vector por bandas pierde; el residuo lo rescata.
+        let (w, h) = (96usize, 64usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                rgb[i] = (x * 255 / w) as u8;
+                rgb[i + 1] = (y * 255 / h) as u8;
+                rgb[i + 2] = 128;
+            }
+        }
+        let (hibrido, antes, despues) = hibrido_desde_imagen(
+            RgbFrame {
+                width: w,
+                height: h,
+                rgb: &rgb,
+            },
+            ConfigImagen {
+                max_colores: 6,
+                ..Default::default()
+            },
+            16,
+            4.0,
+        )
+        .unwrap();
+        assert!(!hibrido.residuo.teselas.is_empty());
+        assert!(
+            despues.ssim > antes.ssim,
+            "{} -> {}",
+            antes.ssim,
+            despues.ssim
+        );
+        assert!(despues.delta_e2000_medio < antes.delta_e2000_medio);
+        assert!(despues.base.psnr_db > antes.base.psnr_db);
+        // Código del residuo ida y vuelta exacta.
+        let codigo = hibrido.residuo.a_codigo();
+        let recuperado = ResiduoRaster::desde_codigo(&codigo).unwrap();
+        assert_eq!(recuperado, hibrido.residuo);
+        assert_eq!(recuperado.a_codigo(), codigo);
+        // Opacidad 0 = vector puro (editable, reversible).
+        let mut apagado = hibrido.clone();
+        for t in &mut apagado.residuo.teselas {
+            t.opacidad = 0.0;
+        }
+        assert_eq!(
+            apagado.render_cuadro(1, 0).unwrap(),
+            hibrido.documento.render_cuadro(1, 0).unwrap()
+        );
+    }
+}

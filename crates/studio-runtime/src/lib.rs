@@ -30,6 +30,8 @@ pub mod ingenieria_compositiva;
 pub mod panel3d;
 pub mod morph_formas;
 pub mod grafo_web3d;
+pub mod imagen_web;
+pub mod comp_espacial;
 pub mod panel_motor;
 pub mod raw_editor;
 pub mod cuentagotas;

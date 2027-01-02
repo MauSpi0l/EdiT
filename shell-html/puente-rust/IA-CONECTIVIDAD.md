@@ -62,13 +62,19 @@ historial de fuente) abstiene nombrado en el recibo de consumo,
 nunca se inventa.
 
 **Voz abierta `au.voice`** (también `edit_voice` en la superficie
-y `project_ecap` nativo, misma semántica): catálogo de 26 perfiles (incl. graves/agudas naturales)
-EdiT medidos en `voces[]` del catálogo (LUMA/DOUNO/EdiT sobre
-Kokoro-82M Apache-2.0) o **cualquier** `catalogo_id`, `mezcla`
-`{voz:peso}`/spec, `velocidad`, `semitonos`, `emocion`/`acento`
-texto libre y campos extra — ningún tipo de voz se rechaza;
-velocidad/semitonos fuera de rango útil se acotan con ajuste
-declarado. Journala `voz|tgt|*` (mezcla por componente incluida,
+y `project_ecap` nativo, misma semántica): catálogo de 57 perfiles
+mexicanos (frescas LUMA Citlali/Xóchitl, DOUNO Rodrigo/Cuauhtémoc;
+graves/agudas naturales) EdiT medidos en `voces[]` del catálogo
+(LUMA/DOUNO/EdiT sobre Kokoro-82M Apache-2.0) o **cualquier**
+`catalogo_id`, `mezcla` `{voz:peso}`/spec, `velocidad`,
+`semitonos`, `emocion` (16 modos centrados o texto libre)/
+`intensidad`, `peso_rr` (defecto 2 = R/rr mexicana pesada y
+poderosa rɾ; 0 simple, 1 r, 3 rɾɾ), `modismos_mex` (defecto sí:
+qué onda/órale/ándale/ahorita/tantito con prosodia propia),
+`pausas`, `acento` texto libre y campos extra — ningún tipo de
+voz se rechaza; velocidad/semitonos/peso_rr fuera de rango útil
+se acotan con ajuste declarado. Dialecto es-MX (mexicana, no
+española) salvo acento peninsular pedido. Journala `voz|tgt|*` (mezcla por componente incluida,
 undo exacto) y con `texto`/`out` sintetiza tras el commit a
 `<sesion>/voces/*.wav` + `*.recibo.json`: Kokoro si el modelo
 (~116 MB, no viaja en el repo) está en `EDIT_KOKORO_DIR`, si no

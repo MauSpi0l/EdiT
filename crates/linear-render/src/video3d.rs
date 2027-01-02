@@ -617,6 +617,7 @@ impl Video3d {
             muestras: 2,
             res_sombra: 1024,
             opacidad: 1.,
+            opacidad_serie: Vec::new(),
         };
         escena.validar().map_err(|e| e.to_string())?;
         let claves_totales = escena.camara.claves.len()

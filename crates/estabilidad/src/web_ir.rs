@@ -286,6 +286,10 @@ pub enum AtributoAnimable {
     TraslacionY,
     Escala,
     Rotacion,
+    /// Contenido de texto (expresiones {{ }} y JS; no animable SMIL).
+    Texto,
+    /// Tamaño de fuente del texto.
+    Tamano,
 }
 
 impl AtributoAnimable {
@@ -303,6 +307,8 @@ impl AtributoAnimable {
             "translatey" | "traslaciony" => Self::TraslacionY,
             "scale" | "escala" => Self::Escala,
             "rotate" | "rotacion" => Self::Rotacion,
+            "texto" | "text" => Self::Texto,
+            "font-size" | "tamano" => Self::Tamano,
             _ => return None,
         })
     }
@@ -442,6 +448,8 @@ pub struct NodoIr {
     pub grosor_trazo: f32,
     pub hijos: Vec<NodoIr>,
     pub animaciones: Vec<AnimacionIr>,
+    /// Expresiones {{ }} enlazadas a atributos/texto (fase 4).
+    pub expresiones: Vec<ExpresionIr>,
 }
 
 impl NodoIr {
@@ -456,6 +464,7 @@ impl NodoIr {
             grosor_trazo: 1.0,
             hijos: Vec::new(),
             animaciones: Vec::new(),
+            expresiones: Vec::new(),
         }
     }
 
@@ -473,12 +482,27 @@ impl NodoIr {
         self.hijos.iter_mut().find_map(|h| h.buscar_mut(id))
     }
 
-    /// Aplica las animaciones que mandan en `t_ms` sobre una copia.
-    fn evaluado_en(&self, t_ms: u64) -> NodoIr {
+    /// Aplica animaciones y expresiones que mandan en el instante
+    /// sobre una copia. Expresión que falla en evaluación conserva el
+    /// valor base (la sintaxis ya se validó al parsear).
+    fn evaluado_en(&self, t_ms: u64, documento: &DocumentoIr, reloj: RelojRacional) -> NodoIr {
         let mut nodo = self.clone();
         for anim in &self.animaciones {
             if let Some(valor) = anim.valor_en(t_ms) {
                 nodo.aplicar_valor(anim.atributo, valor);
+            }
+        }
+        for expr in &self.expresiones {
+            if expr.atributo == AtributoAnimable::Texto {
+                if let Ok(texto) = sustituir_expresiones(&expr.fuente, documento, reloj) {
+                    if let FormaIr::Texto { contenido, .. } = &mut nodo.forma {
+                        *contenido = texto;
+                    }
+                }
+            } else if let Ok(valor) = evaluar_expresion(&expr.fuente, documento, reloj) {
+                if let Some(numero) = valor.a_numero() {
+                    nodo.aplicar_valor(expr.atributo, numero as f32);
+                }
             }
         }
         nodo
@@ -496,6 +520,12 @@ impl NodoIr {
             AtributoAnimable::Rotacion => {
                 self.transformada = TransformadaIr::rotacion(valor).componer(&self.transformada);
             }
+            AtributoAnimable::Tamano => {
+                if let FormaIr::Texto { tamano, .. } = &mut self.forma {
+                    *tamano = valor;
+                }
+            }
+            AtributoAnimable::Texto => {}
             _ => match &mut self.forma {
                 FormaIr::Rect {
                     x, y, ancho, alto, ..
@@ -599,6 +629,10 @@ pub struct DocumentoIr {
     pub nodos: Vec<NodoIr>,
     /// Omisiones declaradas durante el parseo (nunca pérdida silenciosa).
     pub abstenciones: Vec<AbstencionWeb>,
+    /// Variables CSS `:root { --nombre: valor }` (sin el `--`).
+    pub variables: Vec<(String, String)>,
+    /// Scripts JS aislados `<script type="text/edit-js">`.
+    pub scripts: Vec<String>,
 }
 
 impl DocumentoIr {
@@ -613,8 +647,17 @@ impl DocumentoIr {
     /// Evalúa la escena en `t_ms` a primitivas planas.
     pub fn evaluar(&self, t_ms: u64) -> FotogramaIr {
         let mut primitivas = Vec::new();
+        let reloj = RelojRacional::desde_ms(t_ms);
         for nodo in &self.nodos {
-            evaluar_nodo(nodo, t_ms, TransformadaIr::IDENTIDAD, 1.0, &mut primitivas);
+            evaluar_nodo(
+                nodo,
+                t_ms,
+                self,
+                reloj,
+                TransformadaIr::IDENTIDAD,
+                1.0,
+                &mut primitivas,
+            );
         }
         FotogramaIr {
             tiempo_ms: t_ms,
@@ -650,6 +693,18 @@ impl DocumentoIr {
         mezcla(&self.alto.to_bits().to_le_bytes());
         mezcla(&self.duracion_ms.to_le_bytes());
         digest_color(&mut mezcla, self.fondo);
+        for (nombre, valor) in &self.variables {
+            mezcla(b"var:");
+            mezcla(nombre.as_bytes());
+            mezcla(&[0xff]);
+            mezcla(valor.as_bytes());
+            mezcla(&[0xfe]);
+        }
+        for script in &self.scripts {
+            mezcla(b"script:");
+            mezcla(script.trim().as_bytes());
+            mezcla(&[0xfe]);
+        }
         for nodo in &self.nodos {
             digest_nodo(&mut mezcla, nodo);
         }
@@ -792,6 +847,12 @@ fn digest_nodo(mezcla: &mut impl FnMut(&[u8]), nodo: &NodoIr) {
             .as_bytes(),
         );
     }
+    for expr in &nodo.expresiones {
+        mezcla(b"expr:");
+        mezcla(format!("{:?}", expr.atributo).as_bytes());
+        mezcla(expr.fuente.trim().as_bytes());
+        mezcla(&[0xfe]);
+    }
     mezcla(&[0xfe]);
     for hijo in &nodo.hijos {
         digest_nodo(mezcla, hijo);
@@ -802,11 +863,13 @@ fn digest_nodo(mezcla: &mut impl FnMut(&[u8]), nodo: &NodoIr) {
 fn evaluar_nodo(
     nodo: &NodoIr,
     t_ms: u64,
+    documento: &DocumentoIr,
+    reloj: RelojRacional,
     padre: TransformadaIr,
     opacidad_padre: f32,
     salida: &mut Vec<PrimitivaIr>,
 ) {
-    let evaluado = nodo.evaluado_en(t_ms);
+    let evaluado = nodo.evaluado_en(t_ms, documento, reloj);
     let mundo = padre.componer(&evaluado.transformada);
     let opacidad = (opacidad_padre * evaluado.opacidad).clamp(0.0, 1.0);
     let grosor = evaluado.grosor_trazo * mundo.escala_media();
@@ -915,7 +978,7 @@ fn evaluar_nodo(
         }
     }
     for hijo in &nodo.hijos {
-        evaluar_nodo(hijo, t_ms, mundo, opacidad, salida);
+        evaluar_nodo(hijo, t_ms, documento, reloj, mundo, opacidad, salida);
     }
 }
 
@@ -954,6 +1017,15 @@ pub enum OperacionWeb {
     RestaurarNodo {
         id: String,
         nodo: NodoIr,
+    },
+    /// Fija/borra una variable CSS (None = borrar).
+    FijarVariable {
+        nombre: String,
+        valor: Option<String>,
+    },
+    CambiarTexto {
+        id: String,
+        contenido: String,
     },
 }
 
@@ -1095,6 +1167,56 @@ impl EditorWeb {
                     nodo: anterior,
                 })
             }
+            OperacionWeb::FijarVariable { nombre, valor } => {
+                let nombre = nombre.strip_prefix("--").unwrap_or(nombre).to_string();
+                let anterior = self
+                    .documento
+                    .variables
+                    .iter()
+                    .find(|(n, _)| n == &nombre)
+                    .map(|(_, v)| v.clone());
+                match valor {
+                    Some(v) => match self
+                        .documento
+                        .variables
+                        .iter_mut()
+                        .find(|(n, _)| n == &nombre)
+                    {
+                        Some(e) => e.1 = v.clone(),
+                        None => self.documento.variables.push((nombre.clone(), v.clone())),
+                    },
+                    None => self.documento.variables.retain(|(n, _)| n != &nombre),
+                }
+                Ok(OperacionWeb::FijarVariable {
+                    nombre,
+                    valor: anterior,
+                })
+            }
+            OperacionWeb::CambiarTexto { id, contenido } => {
+                let nodo = self
+                    .documento
+                    .buscar_mut(id)
+                    .ok_or_else(|| Self::no_existe(id))?;
+                let anterior = nodo.clone();
+                match &mut nodo.forma {
+                    FormaIr::Texto {
+                        contenido: actual, ..
+                    } => {
+                        *actual = contenido.clone();
+                    }
+                    _ => {
+                        return Err(abst(
+                            "NODO_NO_ES_TEXTO",
+                            format!("nodo {id} no es texto"),
+                            0,
+                        ));
+                    }
+                }
+                Ok(OperacionWeb::RestaurarNodo {
+                    id: id.clone(),
+                    nodo: anterior,
+                })
+            }
         }
     }
 
@@ -1136,7 +1258,7 @@ impl EditorWeb {
 // Parser declarativo DOM/SVG
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct NodoCrudo {
     etiqueta: String,
     atributos: Vec<(String, String)>,
@@ -1280,6 +1402,42 @@ impl<'a> Parser<'a> {
                 String::new()
             };
             atributos.push((nombre_attr, decodificar_entidades(&valor)));
+        }
+        // Elementos vacíos HTML: sin cierre.
+        if matches!(
+            etiqueta.as_str(),
+            "meta" | "link" | "br" | "hr" | "img" | "input"
+        ) {
+            return Ok(NodoCrudo {
+                etiqueta,
+                atributos,
+                hijos: Vec::new(),
+                texto: String::new(),
+                posicion,
+            });
+        }
+        // script/style: contenido crudo hasta su cierre (el JS/CSS
+        // puede traer '<' que no es etiqueta).
+        if etiqueta == "script" || etiqueta == "style" {
+            let cierre = format!("</{etiqueta}");
+            let resto_lower = self.resto().to_ascii_lowercase();
+            let fin = resto_lower.find(&cierre).ok_or_else(|| {
+                self.error("SINTAXIS", format!("<{etiqueta}> sin etiqueta de cierre"))
+            })?;
+            let texto = self.resto()[..fin].to_string();
+            self.pos += fin + cierre.len();
+            self.saltar_espacios();
+            if !self.resto().starts_with('>') {
+                return Err(self.error("SINTAXIS", "cierre mal formado"));
+            }
+            self.pos += 1;
+            return Ok(NodoCrudo {
+                etiqueta,
+                atributos,
+                hijos: Vec::new(),
+                texto,
+                posicion,
+            });
         }
         // Contenido: texto e hijos hasta la etiqueta de cierre.
         let mut hijos = Vec::new();
@@ -1608,6 +1766,9 @@ type Paradas = Vec<(f32, Declaraciones)>;
 struct EstilosCss {
     keyframes: HashMap<String, Paradas>,
     clases: HashMap<String, Declaraciones>,
+    /// Reglas por elemento (`body { ... }`, `svg { ... }`).
+    elementos: HashMap<String, Declaraciones>,
+    variables: Vec<(String, String)>,
 }
 
 fn parsear_declaraciones(texto: &str) -> Vec<(String, String)> {
@@ -1621,6 +1782,19 @@ fn parsear_declaraciones(texto: &str) -> Vec<(String, String)> {
 }
 
 fn parsear_css(texto: &str, posicion: usize) -> Result<EstilosCss, AbstencionWeb> {
+    // Comentarios CSS fuera antes de parsear reglas.
+    let mut sin_comentarios = String::with_capacity(texto.len());
+    let mut resto_comentarios = texto;
+    while let Some(inicio) = resto_comentarios.find("/*") {
+        sin_comentarios.push_str(&resto_comentarios[..inicio]);
+        let tras = &resto_comentarios[inicio + 2..];
+        match tras.find("*/") {
+            Some(fin) => resto_comentarios = &tras[fin + 2..],
+            None => return Err(abst("CSS_INVALIDO", "comentario /* sin cerrar", posicion)),
+        }
+    }
+    sin_comentarios.push_str(resto_comentarios);
+    let texto = sin_comentarios.as_str();
     let limpio = texto.to_ascii_lowercase();
     if limpio.contains("url(") || limpio.contains("@import") {
         return Err(abst(
@@ -1695,6 +1869,23 @@ fn parsear_css(texto: &str, posicion: usize) -> Result<EstilosCss, AbstencionWeb
             paradas.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
             estilos.keyframes.insert(nombre, paradas);
             resto = tras[fin + 1..].trim_start();
+        } else if resto.starts_with(":root") {
+            let apertura = resto
+                .find('{')
+                .ok_or_else(|| abst("CSS_INVALIDO", ":root sin '{'", posicion))?;
+            let cierre = resto[apertura..]
+                .find('}')
+                .ok_or_else(|| abst("CSS_INVALIDO", ":root sin '}'", posicion))?
+                + apertura;
+            for (clave, valor) in parsear_declaraciones(&resto[apertura + 1..cierre]) {
+                if let Some(nombre) = clave.strip_prefix("--") {
+                    match estilos.variables.iter_mut().find(|(n, _)| n == nombre) {
+                        Some(e) => e.1 = valor,
+                        None => estilos.variables.push((nombre.to_string(), valor)),
+                    }
+                }
+            }
+            resto = resto[cierre + 1..].trim_start();
         } else if resto.starts_with('.') {
             let apertura = resto
                 .find('{')
@@ -1707,11 +1898,34 @@ fn parsear_css(texto: &str, posicion: usize) -> Result<EstilosCss, AbstencionWeb
             let declaraciones = parsear_declaraciones(&resto[apertura + 1..cierre]);
             estilos.clases.insert(selector, declaraciones);
             resto = resto[cierre + 1..].trim_start();
+        } else if resto.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let apertura = resto
+                .find('{')
+                .ok_or_else(|| abst("CSS_INVALIDO", "regla de elemento sin '{'", posicion))?;
+            let selector = resto[..apertura].trim().to_ascii_lowercase();
+            if selector.is_empty()
+                || !selector
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return Err(abst(
+                    "CSS_NO_SOPORTADO",
+                    format!("selector CSS {selector:?} fuera del subconjunto"),
+                    posicion,
+                ));
+            }
+            let cierre = resto[apertura..]
+                .find('}')
+                .ok_or_else(|| abst("CSS_INVALIDO", "regla de elemento sin '}'", posicion))?
+                + apertura;
+            let declaraciones = parsear_declaraciones(&resto[apertura + 1..cierre]);
+            estilos.elementos.insert(selector, declaraciones);
+            resto = resto[cierre + 1..].trim_start();
         } else {
             return Err(abst(
                 "CSS_NO_SOPORTADO",
                 format!(
-                    "regla CSS fuera del subconjunto (@keyframes/.clase): {:.40}…",
+                    "regla CSS fuera del subconjunto (@keyframes/.clase/:root/elemento): {:.40}…",
                     resto
                 ),
                 posicion,
@@ -1728,6 +1942,9 @@ struct Contexto {
     abstenciones: Vec<AbstencionWeb>,
     contador_ids: u32,
     ids_vistos: Vec<String>,
+    /// Componentes/plantillas por id (<template>/<defs>).
+    componentes: HashMap<String, NodoCrudo>,
+    profundidad_componente: usize,
 }
 
 impl Contexto {
@@ -1851,15 +2068,46 @@ const ATRIBUTOS_CONOCIDOS: &[&str] = &[
     "repeatcount",
     "fill-rule",
     "text-anchor",
+    "display",
+    "flex-direction",
+    "gap",
+    "padding",
+    "justify-content",
+    "align-items",
+    "grid-template-columns",
+    "fill-opacity",
+    "stroke-opacity",
+    "type",
+    "de",
+    "href",
+    "xmlns",
+    "keytimes",
+    "easing",
+    "attributename",
+    "values",
+    "from",
+    "to",
+    "by",
+    "repeatcount",
 ];
 
 fn revisar_seguridad(crudo: &NodoCrudo) -> Result<(), AbstencionWeb> {
     if crudo.etiqueta == "script" {
-        return Err(abst(
-            "SCRIPT_NO_SOPORTADO",
-            "el motor web es declarativo: <script> no se ejecuta ni se ignora en silencio",
-            crudo.posicion,
-        ));
+        let tipo = crudo.atributo("type").unwrap_or("");
+        if !tipo.eq_ignore_ascii_case("text/edit-js") {
+            return Err(abst(
+                "SCRIPT_NO_SOPORTADO",
+                "solo <script type=\"text/edit-js\"> (JS aislado determinista); otro script no se ejecuta ni se ignora en silencio",
+                crudo.posicion,
+            ));
+        }
+        if crudo.atributo("src").is_some() {
+            return Err(abst(
+                "RECURSO_EXTERNO",
+                "script con src: el motor web no carga recursos externos",
+                crudo.posicion,
+            ));
+        }
     }
     for (nombre, valor) in &crudo.atributos {
         let n = nombre.to_ascii_lowercase();
@@ -1870,15 +2118,18 @@ fn revisar_seguridad(crudo: &NodoCrudo) -> Result<(), AbstencionWeb> {
                 crudo.posicion,
             ));
         }
-        if n == "href" || n == "src" || n == "xlink:href" {
+        if n == "src" || n == "xlink:href" || (n == "href" && !valor.trim_start().starts_with('#'))
+        {
             return Err(abst(
                 "RECURSO_EXTERNO",
-                format!("{n}={valor:?}: el motor web no carga recursos externos"),
+                format!(
+                    "{n}={valor:?}: solo referencias internas #id; el motor web no carga recursos externos"
+                ),
                 crudo.posicion,
             ));
         }
         let v = valor.to_ascii_lowercase();
-        if v.contains("url(") || v.contains("javascript:") {
+        if (v.contains("url(") && !v.contains("var(")) || v.contains("javascript:") {
             return Err(abst(
                 "RECURSO_EXTERNO",
                 format!("{n} con url(...)/javascript: fuera del subconjunto"),
@@ -1936,11 +2187,44 @@ fn animacion_desde_animate(
                 crudo.posicion,
             ));
         }
+        let tiempos: Option<Vec<f32>> = match crudo.atributo("keytimes") {
+            Some(kt) => {
+                let tiempos: Vec<f32> = kt
+                    .split(';')
+                    .map(|v| {
+                        v.trim().parse::<f32>().map_err(|_| {
+                            abst(
+                                "ANIMACION_INVALIDA",
+                                format!("keyTimes={kt:?}"),
+                                crudo.posicion,
+                            )
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                if tiempos.len() != valores.len() {
+                    return Err(abst(
+                        "ANIMACION_INVALIDA",
+                        "keyTimes y values deben casar en longitud",
+                        crudo.posicion,
+                    ));
+                }
+                Some(tiempos)
+            }
+            None => None,
+        };
         let n = valores.len();
         valores
             .into_iter()
             .enumerate()
-            .map(|(i, v)| (i as f32 / (n - 1) as f32, v))
+            .map(|(i, v)| {
+                (
+                    tiempos
+                        .as_ref()
+                        .map(|t| t[i])
+                        .unwrap_or(i as f32 / (n - 1) as f32),
+                    v,
+                )
+            })
             .collect()
     } else {
         let desde = crudo
@@ -2045,11 +2329,13 @@ fn animaciones_css(
         };
         for (clave, valor) in &declaraciones {
             if clave != "animation" {
-                ctx.abstenciones.push(abst(
-                    "CSS_PROPIEDAD_NO_SOPORTADA",
-                    format!(".{clase} {{ {clave}: … }} fuera del subconjunto"),
-                    crudo.posicion,
-                ));
+                if !ATRIBUTOS_CONOCIDOS.contains(&clave.as_str()) && !clave.starts_with("--") {
+                    ctx.abstenciones.push(abst(
+                        "CSS_PROPIEDAD_NO_SOPORTADA",
+                        format!(".{clase} {{ {clave}: … }} fuera del subconjunto"),
+                        crudo.posicion,
+                    ));
+                }
                 continue;
             }
             // animation: nombre duración [easing] [infinite|N] [delay]
@@ -2149,14 +2435,212 @@ fn animaciones_css(
     Ok(salida)
 }
 
+/// Instancia de componente: `<use href="#id">` o `<instancia de="id">`
+/// clona la plantilla con ids prefijados por la instancia (mapeo
+/// estable), sustituye `{{slot:nombre}}` por `data-nombre` y aplica
+/// x/y/fill/opacity de la instancia.
+fn convertir_instancia(
+    crudo: &NodoCrudo,
+    ctx: &mut Contexto,
+) -> Result<Option<NodoIr>, AbstencionWeb> {
+    let referencia = crudo
+        .atributo("href")
+        .and_then(|h| h.trim().strip_prefix('#'))
+        .or_else(|| crudo.atributo("de"))
+        .ok_or_else(|| {
+            abst(
+                "COMPONENTE_SIN_REFERENCIA",
+                "<use>/<instancia> sin href=\"#id\" ni de=\"id\"",
+                crudo.posicion,
+            )
+        })?
+        .trim()
+        .to_string();
+    let plantilla = ctx.componentes.get(&referencia).cloned().ok_or_else(|| {
+        abst(
+            "COMPONENTE_NO_DEFINIDO",
+            format!("componente {referencia:?} no definido en <template>/<defs>"),
+            crudo.posicion,
+        )
+    })?;
+    if ctx.profundidad_componente >= 8 {
+        return Err(abst(
+            "COMPONENTE_RECURSIVO",
+            format!("instancias anidadas > 8 en {referencia:?}"),
+            crudo.posicion,
+        ));
+    }
+    let id_instancia = match crudo.atributo("id") {
+        Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+        _ => {
+            ctx.contador_ids += 1;
+            format!("n{}", ctx.contador_ids)
+        }
+    };
+    // Slots: data-nombre="valor" sustituye {{slot:nombre}}.
+    let slots: Vec<(String, String)> = crudo
+        .atributos
+        .iter()
+        .filter_map(|(n, v)| {
+            n.to_ascii_lowercase()
+                .strip_prefix("data-")
+                .map(|nombre| (nombre.to_string(), v.clone()))
+        })
+        .collect();
+    fn preparar(nodo: &mut NodoCrudo, prefijo: &str, slots: &[(String, String)], es_raiz: bool) {
+        for (nombre, valor) in nodo.atributos.iter_mut() {
+            for (slot, reemplazo) in slots {
+                let patron = format!("{{{{slot:{slot}}}}}");
+                if valor.contains(&patron) {
+                    *valor = valor.replace(&patron, reemplazo);
+                }
+            }
+            if nombre.eq_ignore_ascii_case("id") && !es_raiz {
+                *valor = format!("{prefijo}/{valor}");
+            }
+        }
+        if es_raiz {
+            nodo.atributos
+                .retain(|(n, _)| !n.eq_ignore_ascii_case("id"));
+            nodo.atributos.push(("id".to_string(), prefijo.to_string()));
+        }
+        for (slot, reemplazo) in slots {
+            let patron = format!("{{{{slot:{slot}}}}}");
+            if nodo.texto.contains(&patron) {
+                nodo.texto = nodo.texto.replace(&patron, reemplazo);
+            }
+        }
+        for hijo in nodo.hijos.iter_mut() {
+            preparar(hijo, prefijo, slots, false);
+        }
+    }
+    let mut clon = plantilla;
+    if clon.etiqueta == "template" {
+        clon.etiqueta = "g".to_string();
+    }
+    preparar(&mut clon, &id_instancia, &slots, true);
+    ctx.profundidad_componente += 1;
+    let resultado = convertir_nodo(&clon, ctx);
+    ctx.profundidad_componente -= 1;
+    let Some(mut nodo) = resultado? else {
+        return Ok(None);
+    };
+    let attrs = presentacion(crudo);
+    let x = longitud_attr(&attrs, &["x"], ctx.ancho, 0.0, crudo)?;
+    let y = longitud_attr(&attrs, &["y"], ctx.alto, 0.0, crudo)?;
+    nodo.transformada = TransformadaIr::traslacion(x, y).componer(&nodo.transformada);
+    if let Some(color) = color_attr(&attrs, &["fill"], crudo)? {
+        nodo.relleno = color;
+    }
+    if buscar(&attrs, &["opacity"]).is_some() {
+        nodo.opacidad = longitud_attr(&attrs, &["opacity"], 1.0, 1.0, crudo)?.clamp(0.0, 1.0);
+    }
+    Ok(Some(nodo))
+}
+
 fn convertir_nodo(crudo: &NodoCrudo, ctx: &mut Contexto) -> Result<Option<NodoIr>, AbstencionWeb> {
     let etiqueta = crudo.etiqueta.as_str();
-    if etiqueta == "style" || etiqueta == "animate" || etiqueta == "animatetransform" {
+    if matches!(
+        etiqueta,
+        "style"
+            | "script"
+            | "defs"
+            | "template"
+            | "animate"
+            | "animatetransform"
+            | "head"
+            | "title"
+            | "meta"
+            | "link"
+    ) {
         return Ok(None);
     }
-    let attrs = presentacion(crudo);
+    if etiqueta == "use" || etiqueta == "instancia" {
+        return convertir_instancia(crudo, ctx);
+    }
+    // Variables CSS y expresiones {{ }} se resuelven/extraen antes de
+    // leer atributos: var(--x) sustituye, {{ expr }} enlaza y deja el
+    // valor base evaluado en t=0.
+    let mut expresiones: Vec<ExpresionIr> = Vec::new();
+    let mut attrs: Vec<(String, String)> = Vec::new();
+    // Cascada: elemento < clase < atributo < style (presentacion ya
+    // trae atributo+style; elemento/clase solo rellenan huecos).
+    let mut presentacion_completa = presentacion(crudo);
+    let mut defectos: Vec<(String, String)> = Vec::new();
+    if let Some(declaraciones) = ctx.estilos.elementos.get(etiqueta) {
+        defectos.extend(declaraciones.iter().cloned());
+    }
+    if let Some(clases) = crudo.atributo("class") {
+        for clase in clases.split_whitespace() {
+            if let Some(declaraciones) = ctx.estilos.clases.get(clase) {
+                defectos.extend(
+                    declaraciones
+                        .iter()
+                        .filter(|(k, _)| k != "animation")
+                        .cloned(),
+                );
+            }
+        }
+    }
+    for (nombre, valor) in defectos {
+        if !presentacion_completa
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(&nombre))
+        {
+            presentacion_completa.push((nombre, valor));
+        }
+    }
+    for (nombre, valor) in presentacion_completa {
+        let valor = resolver_variables(&valor, &ctx.estilos.variables).map_err(|mut a| {
+            a.posicion = crudo.posicion;
+            a
+        })?;
+        let nombre_lower = nombre.to_ascii_lowercase();
+        let atributo_expr = if let Some(resto) = nombre_lower.strip_prefix("data-expr-") {
+            AtributoAnimable::desde_nombre(resto)
+        } else if valor.trim_start().starts_with("{{") {
+            AtributoAnimable::desde_nombre(&nombre_lower)
+        } else {
+            None
+        };
+        if let Some(atributo) = atributo_expr {
+            let fuente = valor
+                .trim()
+                .strip_prefix("{{")
+                .and_then(|v| v.strip_suffix("}}"))
+                .map(|v| v.trim().to_string())
+                .unwrap_or_else(|| valor.trim().to_string());
+            // Valida sintaxis y calcula el valor base en t=0.
+            let documento_base = DocumentoIr {
+                ancho: ctx.ancho,
+                alto: ctx.alto,
+                duracion_ms: 1000,
+                fondo: None,
+                nodos: Vec::new(),
+                abstenciones: Vec::new(),
+                variables: ctx.estilos.variables.clone(),
+                scripts: Vec::new(),
+            };
+            let base = evaluar_expresion(&fuente, &documento_base, RelojRacional::nuevo(0, 60, 1))
+                .map_err(|mut a| {
+                    a.posicion = crudo.posicion;
+                    a
+                })?;
+            expresiones.push(ExpresionIr { atributo, fuente });
+            if nombre_lower.starts_with("data-expr-") {
+                continue;
+            }
+            attrs.push((nombre, base.a_texto()));
+            continue;
+        }
+        attrs.push((nombre, valor));
+    }
     for (nombre, _) in &attrs {
-        if !ATRIBUTOS_CONOCIDOS.contains(&nombre.to_ascii_lowercase().as_str()) {
+        let nombre_lower = nombre.to_ascii_lowercase();
+        if nombre_lower.starts_with("data-") || nombre_lower.starts_with("--") {
+            continue;
+        }
+        if !ATRIBUTOS_CONOCIDOS.contains(&nombre_lower.as_str()) {
             ctx.abstenciones.push(abst(
                 "ATRIBUTO_NO_SOPORTADO",
                 format!("<{etiqueta} {nombre}=…> fuera del subconjunto, omitido"),
@@ -2166,7 +2650,7 @@ fn convertir_nodo(crudo: &NodoCrudo, ctx: &mut Contexto) -> Result<Option<NodoIr
     }
     let (ancho_lienzo, alto_lienzo) = (ctx.ancho, ctx.alto);
     let forma = match etiqueta {
-        "g" | "section" | "main" | "article" => FormaIr::Grupo,
+        "g" | "section" | "main" | "article" | "svg" | "scene" | "body" | "html" => FormaIr::Grupo,
         "div" => {
             let ancho = longitud_attr(&attrs, &["width", "ancho"], ancho_lienzo, 0.0, crudo)?;
             let alto = longitud_attr(&attrs, &["height", "alto"], alto_lienzo, 0.0, crudo)?;
@@ -2213,12 +2697,43 @@ fn convertir_nodo(crudo: &NodoCrudo, ctx: &mut Contexto) -> Result<Option<NodoIr
                 segmentos: parsear_ruta(d, crudo.posicion)?,
             }
         }
-        "text" | "span" | "p" | "h1" | "h2" | "h3" => FormaIr::Texto {
-            x: longitud_attr(&attrs, &["x", "left"], ancho_lienzo, 0.0, crudo)?,
-            y: longitud_attr(&attrs, &["y", "top"], alto_lienzo, 0.0, crudo)?,
-            contenido: crudo.texto.trim().to_string(),
-            tamano: longitud_attr(&attrs, &["font-size"], alto_lienzo, 16.0, crudo)?,
-        },
+        "text" | "span" | "p" | "h1" | "h2" | "h3" => {
+            let texto_crudo = crudo.texto.trim().to_string();
+            let contenido = if texto_crudo.contains("{{") {
+                let documento_base = DocumentoIr {
+                    ancho: ancho_lienzo,
+                    alto: alto_lienzo,
+                    duracion_ms: 1000,
+                    fondo: None,
+                    nodos: Vec::new(),
+                    abstenciones: Vec::new(),
+                    variables: ctx.estilos.variables.clone(),
+                    scripts: Vec::new(),
+                };
+                let base = sustituir_expresiones(
+                    &texto_crudo,
+                    &documento_base,
+                    RelojRacional::nuevo(0, 60, 1),
+                )
+                .map_err(|mut a| {
+                    a.posicion = crudo.posicion;
+                    a
+                })?;
+                expresiones.push(ExpresionIr {
+                    atributo: AtributoAnimable::Texto,
+                    fuente: texto_crudo,
+                });
+                base
+            } else {
+                texto_crudo
+            };
+            FormaIr::Texto {
+                x: longitud_attr(&attrs, &["x", "left"], ancho_lienzo, 0.0, crudo)?,
+                y: longitud_attr(&attrs, &["y", "top"], alto_lienzo, 0.0, crudo)?,
+                contenido,
+                tamano: longitud_attr(&attrs, &["font-size"], alto_lienzo, 16.0, crudo)?,
+            }
+        }
         otra => {
             ctx.abstenciones.push(abst(
                 "ELEMENTO_NO_SOPORTADO",
@@ -2251,6 +2766,33 @@ fn convertir_nodo(crudo: &NodoCrudo, ctx: &mut Contexto) -> Result<Option<NodoIr
     };
     nodo.trazo = color_attr(&attrs, &["stroke"], crudo)?.flatten();
     nodo.grosor_trazo = longitud_attr(&attrs, &["stroke-width"], 1.0, 1.0, crudo)?;
+    if let Some(op) = buscar(&attrs, &["fill-opacity"]) {
+        if let Some(color) = &mut nodo.relleno {
+            color.a = parsear_longitud(op, 1.0)
+                .ok_or_else(|| {
+                    abst(
+                        "ATRIBUTO_INVALIDO",
+                        format!("fill-opacity={op:?}"),
+                        crudo.posicion,
+                    )
+                })?
+                .clamp(0.0, 1.0);
+        }
+    }
+    if let Some(op) = buscar(&attrs, &["stroke-opacity"]) {
+        if let Some(color) = &mut nodo.trazo {
+            color.a = parsear_longitud(op, 1.0)
+                .ok_or_else(|| {
+                    abst(
+                        "ATRIBUTO_INVALIDO",
+                        format!("stroke-opacity={op:?}"),
+                        crudo.posicion,
+                    )
+                })?
+                .clamp(0.0, 1.0);
+        }
+    }
+    nodo.expresiones = expresiones;
 
     nodo.animaciones = animaciones_css(crudo, ctx)?;
     for hijo in &crudo.hijos {
@@ -2313,6 +2855,7 @@ fn convertir_nodo(crudo: &NodoCrudo, ctx: &mut Contexto) -> Result<Option<NodoIr
             }
         }
     }
+    aplicar_layout(&mut nodo, &attrs, (ancho_lienzo, alto_lienzo));
     Ok(Some(nodo))
 }
 
@@ -2328,14 +2871,55 @@ impl NodoCrudo {
     }
 }
 
-fn recoger_estilos(crudo: &NodoCrudo, estilos: &mut EstilosCss) -> Result<(), AbstencionWeb> {
-    if crudo.etiqueta == "style" {
-        let parsed = parsear_css(&crudo.texto, crudo.posicion)?;
-        estilos.keyframes.extend(parsed.keyframes);
-        estilos.clases.extend(parsed.clases);
+/// Recoge estilos/variables, componentes (<template>/<defs>) y
+/// scripts aislados de todo el árbol antes de convertir nodos.
+fn recoger_recursos(
+    crudo: &NodoCrudo,
+    estilos: &mut EstilosCss,
+    componentes: &mut HashMap<String, NodoCrudo>,
+    scripts: &mut Vec<String>,
+) -> Result<(), AbstencionWeb> {
+    match crudo.etiqueta.as_str() {
+        "style" => {
+            let parsed = parsear_css(&crudo.texto, crudo.posicion)?;
+            estilos.keyframes.extend(parsed.keyframes);
+            estilos.clases.extend(parsed.clases);
+            estilos.elementos.extend(parsed.elementos);
+            for (nombre, valor) in parsed.variables {
+                match estilos.variables.iter_mut().find(|(n, _)| n == &nombre) {
+                    Some(e) => e.1 = valor,
+                    None => estilos.variables.push((nombre, valor)),
+                }
+            }
+            return Ok(());
+        }
+        "script" => {
+            // La seguridad ya exigió type=text/edit-js.
+            validar_script(crudo.texto.trim()).map_err(|mut a| {
+                a.posicion = crudo.posicion;
+                a
+            })?;
+            scripts.push(crudo.texto.trim().to_string());
+            return Ok(());
+        }
+        "template" => {
+            if let Some(id) = crudo.atributo("id") {
+                componentes.insert(id.trim().to_string(), crudo.clone());
+            }
+            return Ok(());
+        }
+        "defs" => {
+            for hijo in &crudo.hijos {
+                if let Some(id) = hijo.atributo("id") {
+                    componentes.insert(id.trim().to_string(), hijo.clone());
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
     }
     for hijo in &crudo.hijos {
-        recoger_estilos(hijo, estilos)?;
+        recoger_recursos(hijo, estilos, componentes, scripts)?;
     }
     Ok(())
 }
@@ -2358,7 +2942,26 @@ pub fn parsear_documento(fuente: &str) -> Result<DocumentoIr, AbstencionWeb> {
     }
     revisar_seguridad(&raiz)?;
 
-    let attrs = presentacion(&raiz);
+    let mut estilos = EstilosCss::default();
+    let mut componentes: HashMap<String, NodoCrudo> = HashMap::new();
+    let mut scripts: Vec<String> = Vec::new();
+    recoger_recursos(&raiz, &mut estilos, &mut componentes, &mut scripts)?;
+    // Variables declaradas en el style de la raíz (--nombre: valor).
+    for (nombre, valor) in presentacion(&raiz) {
+        if let Some(nombre) = nombre.to_ascii_lowercase().strip_prefix("--") {
+            match estilos.variables.iter_mut().find(|(n, _)| n == nombre) {
+                Some(e) => e.1 = valor,
+                None => estilos.variables.push((nombre.to_string(), valor)),
+            }
+        }
+    }
+    let attrs: Vec<(String, String)> = presentacion(&raiz)
+        .into_iter()
+        .map(|(n, v)| {
+            let v = resolver_variables(&v, &estilos.variables).unwrap_or(v);
+            (n, v)
+        })
+        .collect();
     let (mut ancho, mut alto) = (640.0f32, 360.0f32);
     if let Some(viewbox) = buscar(&attrs, &["viewbox"]) {
         let nums: Vec<f32> = viewbox
@@ -2392,8 +2995,7 @@ pub fn parsear_documento(fuente: &str) -> Result<DocumentoIr, AbstencionWeb> {
     };
     let fondo = color_attr(&attrs, &["background", "background-color", "fill"], &raiz)?.flatten();
 
-    let mut estilos = EstilosCss::default();
-    recoger_estilos(&raiz, &mut estilos)?;
+    let variables = estilos.variables.clone();
     let mut ctx = Contexto {
         ancho,
         alto,
@@ -2401,6 +3003,8 @@ pub fn parsear_documento(fuente: &str) -> Result<DocumentoIr, AbstencionWeb> {
         abstenciones: Vec::new(),
         contador_ids: 0,
         ids_vistos: Vec::new(),
+        componentes,
+        profundidad_componente: 0,
     };
     let mut nodos = Vec::new();
     // La raíz escena/svg es el lienzo; un div raíz también es nodo visible.
@@ -2420,6 +3024,8 @@ pub fn parsear_documento(fuente: &str) -> Result<DocumentoIr, AbstencionWeb> {
         fondo,
         nodos,
         abstenciones: ctx.abstenciones,
+        variables,
+        scripts,
     })
 }
 
@@ -2599,7 +3205,7 @@ mod pruebas {
         let doc = parsear_documento(
             r##"<scene width="100" height="100">
               <marquee>hola</marquee>
-              <rect id="r" width="10" height="10" data-invento="3"/>
+              <rect id="r" width="10" height="10" invento="3" data-nota="metadato soportado"/>
             </scene>"##,
         )
         .unwrap();
@@ -2688,6 +3294,2154 @@ mod pruebas {
             FormaIr::Rect { x, y, ancho, .. } => {
                 assert_eq!((*x, *y, *ancho), (50.0, 10.0, 100.0));
             }
+            otra => panic!("{otra:?}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fase 4: variables CSS, componentes/plantillas, layout flex/grid,
+// expresiones {{ }}, JS aislado determinista con reloj racional y
+// serializador SVG/HTML canónico (bidireccional, mapeo estable).
+// ---------------------------------------------------------------------------
+
+/// Expresión enlazada a un atributo: `x="{{ 10 + t * 40 }}"` o texto
+/// `{{ variable("titulo") }}`. Se evalúa en cada fotograma con el
+/// reloj racional; la fuente viaja en el documento y en el SVG.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExpresionIr {
+    pub atributo: AtributoAnimable,
+    pub fuente: String,
+}
+
+/// Reloj racional exacto: fotograma y tasa fps_num/fps_den. El tiempo
+/// en segundos es frame·fps_den/fps_num sin deriva flotante de reloj
+/// de pared; `t_ms_exacto` lo fija la evaluación por milisegundos.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RelojRacional {
+    pub frame: u64,
+    pub fps_num: u64,
+    pub fps_den: u64,
+    pub t_ms_exacto: Option<u64>,
+}
+
+impl RelojRacional {
+    pub fn nuevo(frame: u64, fps_num: u64, fps_den: u64) -> Self {
+        Self {
+            frame,
+            fps_num: fps_num.max(1),
+            fps_den: fps_den.max(1),
+            t_ms_exacto: None,
+        }
+    }
+
+    pub fn desde_ms(t_ms: u64) -> Self {
+        Self {
+            frame: t_ms * 60 / 1000,
+            fps_num: 60,
+            fps_den: 1,
+            t_ms_exacto: Some(t_ms),
+        }
+    }
+
+    /// Segundos como fracción reducida (num, den) exacta.
+    pub fn segundos_racional(&self) -> (u64, u64) {
+        if let Some(ms) = self.t_ms_exacto {
+            let g = mcd(ms, 1000);
+            return (ms / g, 1000 / g);
+        }
+        let num = self.frame.saturating_mul(self.fps_den);
+        let g = mcd(num, self.fps_num);
+        (num / g, self.fps_num / g)
+    }
+
+    pub fn segundos(&self) -> f64 {
+        let (num, den) = self.segundos_racional();
+        num as f64 / den as f64
+    }
+
+    pub fn t_ms(&self) -> u64 {
+        self.t_ms_exacto.unwrap_or_else(|| {
+            (self.frame as u128 * 1000 * self.fps_den as u128 / self.fps_num as u128) as u64
+        })
+    }
+}
+
+fn mcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// Valor del motor de expresiones/JS aislado.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ValorJs {
+    Numero(f64),
+    Texto(String),
+    Bool(bool),
+    Nulo,
+    /// Manejador de nodo por id estable: `nodo("titulo").x = 40`.
+    Nodo(String),
+}
+
+impl ValorJs {
+    pub fn a_numero(&self) -> Option<f64> {
+        match self {
+            ValorJs::Numero(n) => Some(*n),
+            ValorJs::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+            ValorJs::Texto(t) => t.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn a_texto(&self) -> String {
+        match self {
+            ValorJs::Numero(n) => {
+                if n.fract() == 0.0 && n.abs() < 1e15 {
+                    format!("{}", *n as i64)
+                } else {
+                    format!("{n}")
+                }
+            }
+            ValorJs::Texto(t) => t.clone(),
+            ValorJs::Bool(b) => b.to_string(),
+            ValorJs::Nulo => String::new(),
+            ValorJs::Nodo(id) => id.clone(),
+        }
+    }
+
+    fn verdad(&self) -> bool {
+        match self {
+            ValorJs::Bool(b) => *b,
+            ValorJs::Numero(n) => *n != 0.0 && !n.is_nan(),
+            ValorJs::Texto(t) => !t.is_empty(),
+            ValorJs::Nulo => false,
+            ValorJs::Nodo(_) => true,
+        }
+    }
+}
+
+/// Resuelve `var(--nombre)` y `var(--nombre, reserva)` contra las
+/// variables del documento, recursivo con guarda de ciclos. Variable
+/// sin definir y sin reserva: abstención nombrada, no vacío silencioso.
+pub fn resolver_variables(
+    valor: &str,
+    variables: &[(String, String)],
+) -> Result<String, AbstencionWeb> {
+    fn resolver(
+        valor: &str,
+        variables: &[(String, String)],
+        profundidad: usize,
+    ) -> Result<String, AbstencionWeb> {
+        if profundidad > 16 {
+            return Err(abst(
+                "VARIABLE_CICLICA",
+                format!("var(...) cíclica o demasiado profunda en {valor:?}"),
+                0,
+            ));
+        }
+        let mut salida = String::new();
+        let mut resto = valor;
+        while let Some(pos) = resto.find("var(") {
+            salida.push_str(&resto[..pos]);
+            let tras = &resto[pos + 4..];
+            // Cierre con paréntesis balanceados (la reserva puede traer var()).
+            let mut nivel = 1i32;
+            let mut fin = None;
+            for (i, c) in tras.char_indices() {
+                match c {
+                    '(' => nivel += 1,
+                    ')' => {
+                        nivel -= 1;
+                        if nivel == 0 {
+                            fin = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let fin = fin.ok_or_else(|| abst("VARIABLE_INVALIDA", "var( sin cerrar", 0))?;
+            let dentro = &tras[..fin];
+            let (nombre, reserva) = match dentro.split_once(',') {
+                Some((n, r)) => (n.trim(), Some(r.trim())),
+                None => (dentro.trim(), None),
+            };
+            let nombre = nombre.strip_prefix("--").unwrap_or(nombre);
+            match variables.iter().find(|(n, _)| n == nombre) {
+                Some((_, v)) => salida.push_str(&resolver(v, variables, profundidad + 1)?),
+                None => match reserva {
+                    Some(r) => salida.push_str(&resolver(r, variables, profundidad + 1)?),
+                    None => {
+                        return Err(abst(
+                            "VARIABLE_NO_DEFINIDA",
+                            format!("--{nombre} no está definida y no trae reserva"),
+                            0,
+                        ));
+                    }
+                },
+            }
+            resto = &tras[fin + 1..];
+        }
+        salida.push_str(resto);
+        Ok(salida)
+    }
+    resolver(valor, variables, 0)
+}
+
+// ------------------------------------------------- expresiones y JS
+// Un solo parser/evaluador para {{ expresiones }} y para el JS
+// aislado <script type="text/edit-js">: subconjunto determinista sin
+// red, sin DOM libre, sin Date/random, con presupuesto de pasos y
+// reloj racional. Lo fuera del subconjunto abstiene nombrado.
+
+#[derive(Clone, Debug, PartialEq)]
+enum TokJs {
+    Num(f64),
+    Str(String),
+    Ident(String),
+    Punct(&'static str),
+}
+
+fn tokenizar_js(fuente: &str) -> Result<Vec<TokJs>, AbstencionWeb> {
+    let chars: Vec<char> = fuente.chars().collect();
+    let mut toks = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            let mut cerrado = false;
+            i += 2;
+            while i + 1 < chars.len() {
+                if chars[i] == '*' && chars[i + 1] == '/' {
+                    i += 2;
+                    cerrado = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !cerrado {
+                return Err(abst("JS_SINTAXIS", "comentario /* sin cerrar", 0));
+            }
+            continue;
+        }
+        if c.is_ascii_digit() || (c == '.' && chars.get(i + 1).is_some_and(|d| d.is_ascii_digit()))
+        {
+            let inicio = i;
+            let mut punto = false;
+            while i < chars.len() {
+                let d = chars[i];
+                if d.is_ascii_digit() {
+                    i += 1;
+                } else if d == '.' && !punto {
+                    punto = true;
+                    i += 1;
+                } else if (d == 'e' || d == 'E')
+                    && chars
+                        .get(i + 1)
+                        .is_some_and(|s| s.is_ascii_digit() || *s == '-' || *s == '+')
+                {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            let texto: String = chars[inicio..i].iter().collect();
+            let n: f64 = texto
+                .parse()
+                .map_err(|_| abst("JS_SINTAXIS", format!("número {texto:?}"), 0))?;
+            toks.push(TokJs::Num(n));
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            let comilla = c;
+            i += 1;
+            let mut texto = String::new();
+            let mut cerrado = false;
+            while i < chars.len() {
+                let d = chars[i];
+                if d == '\\' && i + 1 < chars.len() {
+                    texto.push(match chars[i + 1] {
+                        'n' => '\n',
+                        't' => '\t',
+                        otro => otro,
+                    });
+                    i += 2;
+                } else if d == comilla {
+                    i += 1;
+                    cerrado = true;
+                    break;
+                } else {
+                    texto.push(d);
+                    i += 1;
+                }
+            }
+            if !cerrado {
+                return Err(abst("JS_SINTAXIS", "cadena sin cerrar", 0));
+            }
+            toks.push(TokJs::Str(texto));
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' || c == '$' {
+            let inicio = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            {
+                i += 1;
+            }
+            toks.push(TokJs::Ident(chars[inicio..i].iter().collect()));
+            continue;
+        }
+        let resto: String = chars[i..].iter().take(3).collect();
+        let multi = [
+            "===", "!==", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "++", "--",
+        ]
+        .iter()
+        .find(|op| resto.starts_with(**op));
+        if let Some(op) = multi {
+            toks.push(TokJs::Punct(op));
+            i += op.len();
+            continue;
+        }
+        let simple = match c {
+            '+' => "+",
+            '-' => "-",
+            '*' => "*",
+            '/' => "/",
+            '%' => "%",
+            '(' => "(",
+            ')' => ")",
+            '{' => "{",
+            '}' => "}",
+            ';' => ";",
+            ',' => ",",
+            '.' => ".",
+            '=' => "=",
+            '<' => "<",
+            '>' => ">",
+            '!' => "!",
+            '?' => "?",
+            ':' => ":",
+            _ => {
+                return Err(abst(
+                    "JS_SINTAXIS",
+                    format!("carácter {c:?} fuera del subconjunto JS aislado"),
+                    0,
+                ));
+            }
+        };
+        toks.push(TokJs::Punct(simple));
+        i += 1;
+    }
+    Ok(toks)
+}
+
+#[derive(Clone, Debug)]
+enum ExprJs {
+    Num(f64),
+    Str(String),
+    Bool(bool),
+    Nulo,
+    Ident(String),
+    Llamada(Box<ExprJs>, Vec<ExprJs>),
+    Miembro(Box<ExprJs>, String),
+    Binario(&'static str, Box<ExprJs>, Box<ExprJs>),
+    Unario(&'static str, Box<ExprJs>),
+    Ternario(Box<ExprJs>, Box<ExprJs>, Box<ExprJs>),
+    Asignacion(Box<ExprJs>, &'static str, Box<ExprJs>),
+}
+
+#[derive(Clone, Debug)]
+enum SentJs {
+    Decl(String, Option<ExprJs>),
+    Expr(ExprJs),
+    Si(ExprJs, Vec<SentJs>, Vec<SentJs>),
+    Para(Box<SentJs>, Option<ExprJs>, Option<ExprJs>, Vec<SentJs>),
+    Mientras(ExprJs, Vec<SentJs>),
+    Funcion(String, Vec<String>, Vec<SentJs>),
+    Retorno(Option<ExprJs>),
+    Bloque(Vec<SentJs>),
+    Romper,
+    Continuar,
+}
+
+struct ParserJs {
+    toks: Vec<TokJs>,
+    pos: usize,
+}
+
+impl ParserJs {
+    fn ver(&self) -> Option<&TokJs> {
+        self.toks.get(self.pos)
+    }
+
+    fn es_punct(&self, p: &str) -> bool {
+        matches!(self.ver(), Some(TokJs::Punct(q)) if *q == p)
+    }
+
+    fn comer_punct(&mut self, p: &str) -> bool {
+        if self.es_punct(p) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn esperar_punct(&mut self, p: &str) -> Result<(), AbstencionWeb> {
+        if self.comer_punct(p) {
+            Ok(())
+        } else {
+            Err(abst(
+                "JS_SINTAXIS",
+                format!("se esperaba {p:?}, vino {:?}", self.ver()),
+                0,
+            ))
+        }
+    }
+
+    fn es_ident(&self, nombre: &str) -> bool {
+        matches!(self.ver(), Some(TokJs::Ident(n)) if n == nombre)
+    }
+
+    fn comer_ident(&mut self, nombre: &str) -> bool {
+        if self.es_ident(nombre) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn nombre(&mut self) -> Result<String, AbstencionWeb> {
+        match self.ver().cloned() {
+            Some(TokJs::Ident(n)) => {
+                self.pos += 1;
+                Ok(n)
+            }
+            otro => Err(abst(
+                "JS_SINTAXIS",
+                format!("se esperaba un nombre, vino {otro:?}"),
+                0,
+            )),
+        }
+    }
+
+    fn programa(&mut self) -> Result<Vec<SentJs>, AbstencionWeb> {
+        let mut salida = Vec::new();
+        while self.ver().is_some() {
+            if self.comer_punct(";") {
+                continue;
+            }
+            salida.push(self.sentencia()?);
+        }
+        Ok(salida)
+    }
+
+    fn bloque(&mut self) -> Result<Vec<SentJs>, AbstencionWeb> {
+        self.esperar_punct("{")?;
+        let mut salida = Vec::new();
+        while !self.es_punct("}") {
+            if self.ver().is_none() {
+                return Err(abst("JS_SINTAXIS", "bloque { sin cerrar", 0));
+            }
+            if self.comer_punct(";") {
+                continue;
+            }
+            salida.push(self.sentencia()?);
+        }
+        self.esperar_punct("}")?;
+        Ok(salida)
+    }
+
+    fn cuerpo(&mut self) -> Result<Vec<SentJs>, AbstencionWeb> {
+        if self.es_punct("{") {
+            self.bloque()
+        } else {
+            Ok(vec![self.sentencia()?])
+        }
+    }
+
+    fn sentencia(&mut self) -> Result<SentJs, AbstencionWeb> {
+        if self.comer_ident("let") || self.comer_ident("const") || self.comer_ident("var") {
+            let nombre = self.nombre()?;
+            let valor = if self.comer_punct("=") {
+                Some(self.expresion()?)
+            } else {
+                None
+            };
+            self.comer_punct(";");
+            return Ok(SentJs::Decl(nombre, valor));
+        }
+        if self.comer_ident("if") {
+            self.esperar_punct("(")?;
+            let cond = self.expresion()?;
+            self.esperar_punct(")")?;
+            let entonces = self.cuerpo()?;
+            let si_no = if self.comer_ident("else") {
+                self.cuerpo()?
+            } else {
+                Vec::new()
+            };
+            return Ok(SentJs::Si(cond, entonces, si_no));
+        }
+        if self.comer_ident("for") {
+            self.esperar_punct("(")?;
+            let inicio = if self.es_punct(";") {
+                self.pos += 1;
+                SentJs::Bloque(Vec::new())
+            } else if self.es_ident("let") || self.es_ident("const") || self.es_ident("var") {
+                self.pos += 1;
+                let nombre = self.nombre()?;
+                let valor = if self.comer_punct("=") {
+                    Some(self.expresion()?)
+                } else {
+                    None
+                };
+                self.esperar_punct(";")?;
+                SentJs::Decl(nombre, valor)
+            } else {
+                let e = self.expresion()?;
+                self.esperar_punct(";")?;
+                SentJs::Expr(e)
+            };
+            let cond = if self.es_punct(";") {
+                None
+            } else {
+                Some(self.expresion()?)
+            };
+            self.esperar_punct(";")?;
+            let paso = if self.es_punct(")") {
+                None
+            } else {
+                Some(self.expresion()?)
+            };
+            self.esperar_punct(")")?;
+            let cuerpo = self.cuerpo()?;
+            return Ok(SentJs::Para(Box::new(inicio), cond, paso, cuerpo));
+        }
+        if self.comer_ident("while") {
+            self.esperar_punct("(")?;
+            let cond = self.expresion()?;
+            self.esperar_punct(")")?;
+            return Ok(SentJs::Mientras(cond, self.cuerpo()?));
+        }
+        if self.comer_ident("function") {
+            let nombre = self.nombre()?;
+            self.esperar_punct("(")?;
+            let mut params = Vec::new();
+            if !self.es_punct(")") {
+                loop {
+                    params.push(self.nombre()?);
+                    if !self.comer_punct(",") {
+                        break;
+                    }
+                }
+            }
+            self.esperar_punct(")")?;
+            let cuerpo = self.bloque()?;
+            return Ok(SentJs::Funcion(nombre, params, cuerpo));
+        }
+        if self.comer_ident("return") {
+            let valor = if self.es_punct(";") || self.es_punct("}") || self.ver().is_none() {
+                None
+            } else {
+                Some(self.expresion()?)
+            };
+            self.comer_punct(";");
+            return Ok(SentJs::Retorno(valor));
+        }
+        if self.comer_ident("break") {
+            self.comer_punct(";");
+            return Ok(SentJs::Romper);
+        }
+        if self.comer_ident("continue") {
+            self.comer_punct(";");
+            return Ok(SentJs::Continuar);
+        }
+        if self.es_punct("{") {
+            return Ok(SentJs::Bloque(self.bloque()?));
+        }
+        let e = self.expresion()?;
+        self.comer_punct(";");
+        Ok(SentJs::Expr(e))
+    }
+
+    fn expresion(&mut self) -> Result<ExprJs, AbstencionWeb> {
+        self.asignacion()
+    }
+
+    fn asignacion(&mut self) -> Result<ExprJs, AbstencionWeb> {
+        let izquierda = self.ternario()?;
+        for op in ["=", "+=", "-=", "*=", "/="] {
+            if self.es_punct(op) {
+                self.pos += 1;
+                let valor = self.asignacion()?;
+                return Ok(ExprJs::Asignacion(
+                    Box::new(izquierda),
+                    match op {
+                        "=" => "=",
+                        "+=" => "+=",
+                        "-=" => "-=",
+                        "*=" => "*=",
+                        _ => "/=",
+                    },
+                    Box::new(valor),
+                ));
+            }
+        }
+        Ok(izquierda)
+    }
+
+    fn ternario(&mut self) -> Result<ExprJs, AbstencionWeb> {
+        let cond = self.binario(0)?;
+        if self.comer_punct("?") {
+            let a = self.expresion()?;
+            self.esperar_punct(":")?;
+            let b = self.expresion()?;
+            return Ok(ExprJs::Ternario(Box::new(cond), Box::new(a), Box::new(b)));
+        }
+        Ok(cond)
+    }
+
+    fn binario(&mut self, nivel: usize) -> Result<ExprJs, AbstencionWeb> {
+        const NIVELES: &[&[&str]] = &[
+            &["||"],
+            &["&&"],
+            &["==", "!=", "===", "!=="],
+            &["<", ">", "<=", ">="],
+            &["+", "-"],
+            &["*", "/", "%"],
+        ];
+        if nivel >= NIVELES.len() {
+            return self.unario();
+        }
+        let mut izquierda = self.binario(nivel + 1)?;
+        loop {
+            let op = NIVELES[nivel].iter().find(|op| self.es_punct(op)).copied();
+            match op {
+                Some(op) => {
+                    self.pos += 1;
+                    let derecha = self.binario(nivel + 1)?;
+                    izquierda = ExprJs::Binario(op, Box::new(izquierda), Box::new(derecha));
+                }
+                None => return Ok(izquierda),
+            }
+        }
+    }
+
+    fn unario(&mut self) -> Result<ExprJs, AbstencionWeb> {
+        for op in ["-", "!", "+"] {
+            if self.es_punct(op) {
+                self.pos += 1;
+                let e = self.unario()?;
+                return Ok(ExprJs::Unario(op, Box::new(e)));
+            }
+        }
+        self.postfijo()
+    }
+
+    fn postfijo(&mut self) -> Result<ExprJs, AbstencionWeb> {
+        let mut e = self.primario()?;
+        loop {
+            if self.comer_punct(".") {
+                let nombre = self.nombre()?;
+                e = ExprJs::Miembro(Box::new(e), nombre);
+            } else if self.es_punct("(") {
+                self.pos += 1;
+                let mut args = Vec::new();
+                if !self.es_punct(")") {
+                    loop {
+                        args.push(self.expresion()?);
+                        if !self.comer_punct(",") {
+                            break;
+                        }
+                    }
+                }
+                self.esperar_punct(")")?;
+                e = ExprJs::Llamada(Box::new(e), args);
+            } else if self.es_punct("++") || self.es_punct("--") {
+                let op = if self.es_punct("++") { "+=" } else { "-=" };
+                self.pos += 1;
+                e = ExprJs::Asignacion(Box::new(e), op, Box::new(ExprJs::Num(1.0)));
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    fn primario(&mut self) -> Result<ExprJs, AbstencionWeb> {
+        match self.ver().cloned() {
+            Some(TokJs::Num(n)) => {
+                self.pos += 1;
+                Ok(ExprJs::Num(n))
+            }
+            Some(TokJs::Str(s)) => {
+                self.pos += 1;
+                Ok(ExprJs::Str(s))
+            }
+            Some(TokJs::Ident(nombre)) => {
+                self.pos += 1;
+                Ok(match nombre.as_str() {
+                    "true" => ExprJs::Bool(true),
+                    "false" => ExprJs::Bool(false),
+                    "null" | "undefined" => ExprJs::Nulo,
+                    _ => ExprJs::Ident(nombre),
+                })
+            }
+            Some(TokJs::Punct("(")) => {
+                self.pos += 1;
+                let e = self.expresion()?;
+                self.esperar_punct(")")?;
+                Ok(e)
+            }
+            otro => Err(abst(
+                "JS_SINTAXIS",
+                format!("expresión inesperada: {otro:?}"),
+                0,
+            )),
+        }
+    }
+}
+
+enum FlujoJs {
+    Normal,
+    Retorno(ValorJs),
+    Romper,
+    Continuar,
+}
+
+/// Presupuesto de pasos del JS aislado por fotograma (determinista).
+pub const PRESUPUESTO_PASOS_JS: u64 = 200_000;
+
+struct InterpreteJs<'a> {
+    documento: &'a mut DocumentoIr,
+    reloj: RelojRacional,
+    ambitos: Vec<HashMap<String, ValorJs>>,
+    funciones: HashMap<String, (Vec<String>, Vec<SentJs>)>,
+    pasos: u64,
+    profundidad: usize,
+}
+
+impl<'a> InterpreteJs<'a> {
+    fn paso(&mut self) -> Result<(), AbstencionWeb> {
+        self.pasos += 1;
+        if self.pasos > PRESUPUESTO_PASOS_JS {
+            return Err(abst(
+                "JS_PRESUPUESTO",
+                format!("JS aislado superó {PRESUPUESTO_PASOS_JS} pasos en un fotograma"),
+                0,
+            ));
+        }
+        Ok(())
+    }
+
+    fn buscar_var(&self, nombre: &str) -> Option<ValorJs> {
+        self.ambitos
+            .iter()
+            .rev()
+            .find_map(|a| a.get(nombre).cloned())
+    }
+
+    fn fijar_var(&mut self, nombre: &str, valor: ValorJs) {
+        for ambito in self.ambitos.iter_mut().rev() {
+            if ambito.contains_key(nombre) {
+                ambito.insert(nombre.to_string(), valor);
+                return;
+            }
+        }
+        if let Some(ambito) = self.ambitos.last_mut() {
+            ambito.insert(nombre.to_string(), valor);
+        }
+    }
+
+    fn global(&self, nombre: &str) -> Option<ValorJs> {
+        let (num, den) = self.reloj.segundos_racional();
+        Some(ValorJs::Numero(match nombre {
+            "t" | "tiempo" => self.reloj.segundos(),
+            "tiempo_num" => num as f64,
+            "tiempo_den" => den as f64,
+            "frame" | "fotograma" => self.reloj.frame as f64,
+            "fps_num" => self.reloj.fps_num as f64,
+            "fps_den" => self.reloj.fps_den as f64,
+            "duracion" => self.documento.duracion_ms as f64 / 1000.0,
+            "ancho" => self.documento.ancho as f64,
+            "alto" => self.documento.alto as f64,
+            "PI" => std::f64::consts::PI,
+            _ => return None,
+        }))
+    }
+
+    fn ejecutar(&mut self, sentencias: &[SentJs]) -> Result<FlujoJs, AbstencionWeb> {
+        for sentencia in sentencias {
+            match self.sentencia(sentencia)? {
+                FlujoJs::Normal => {}
+                flujo => return Ok(flujo),
+            }
+        }
+        Ok(FlujoJs::Normal)
+    }
+
+    fn sentencia(&mut self, sentencia: &SentJs) -> Result<FlujoJs, AbstencionWeb> {
+        self.paso()?;
+        match sentencia {
+            SentJs::Decl(nombre, valor) => {
+                let valor = match valor {
+                    Some(e) => self.evaluar(e)?,
+                    None => ValorJs::Nulo,
+                };
+                if let Some(ambito) = self.ambitos.last_mut() {
+                    ambito.insert(nombre.clone(), valor);
+                }
+                Ok(FlujoJs::Normal)
+            }
+            SentJs::Expr(e) => {
+                self.evaluar(e)?;
+                Ok(FlujoJs::Normal)
+            }
+            SentJs::Si(cond, entonces, si_no) => {
+                if self.evaluar(cond)?.verdad() {
+                    self.ejecutar(entonces)
+                } else {
+                    self.ejecutar(si_no)
+                }
+            }
+            SentJs::Para(inicio, cond, paso, cuerpo) => {
+                self.sentencia(inicio)?;
+                loop {
+                    self.paso()?;
+                    if let Some(cond) = cond {
+                        if !self.evaluar(cond)?.verdad() {
+                            break;
+                        }
+                    }
+                    match self.ejecutar(cuerpo)? {
+                        FlujoJs::Romper => break,
+                        FlujoJs::Retorno(v) => return Ok(FlujoJs::Retorno(v)),
+                        _ => {}
+                    }
+                    if let Some(paso) = paso {
+                        self.evaluar(paso)?;
+                    }
+                }
+                Ok(FlujoJs::Normal)
+            }
+            SentJs::Mientras(cond, cuerpo) => {
+                while self.evaluar(cond)?.verdad() {
+                    self.paso()?;
+                    match self.ejecutar(cuerpo)? {
+                        FlujoJs::Romper => break,
+                        FlujoJs::Retorno(v) => return Ok(FlujoJs::Retorno(v)),
+                        _ => {}
+                    }
+                }
+                Ok(FlujoJs::Normal)
+            }
+            SentJs::Funcion(nombre, params, cuerpo) => {
+                self.funciones
+                    .insert(nombre.clone(), (params.clone(), cuerpo.clone()));
+                Ok(FlujoJs::Normal)
+            }
+            SentJs::Retorno(valor) => Ok(FlujoJs::Retorno(match valor {
+                Some(e) => self.evaluar(e)?,
+                None => ValorJs::Nulo,
+            })),
+            SentJs::Bloque(sentencias) => {
+                self.ambitos.push(HashMap::new());
+                let resultado = self.ejecutar(sentencias);
+                self.ambitos.pop();
+                resultado
+            }
+            SentJs::Romper => Ok(FlujoJs::Romper),
+            SentJs::Continuar => Ok(FlujoJs::Continuar),
+        }
+    }
+
+    fn numero(&mut self, e: &ExprJs) -> Result<f64, AbstencionWeb> {
+        let valor = self.evaluar(e)?;
+        valor.a_numero().ok_or_else(|| {
+            abst(
+                "JS_TIPO",
+                format!("se esperaba número, vino {}", valor.a_texto()),
+                0,
+            )
+        })
+    }
+
+    fn evaluar(&mut self, expr: &ExprJs) -> Result<ValorJs, AbstencionWeb> {
+        self.paso()?;
+        match expr {
+            ExprJs::Num(n) => Ok(ValorJs::Numero(*n)),
+            ExprJs::Str(s) => Ok(ValorJs::Texto(s.clone())),
+            ExprJs::Bool(b) => Ok(ValorJs::Bool(*b)),
+            ExprJs::Nulo => Ok(ValorJs::Nulo),
+            ExprJs::Ident(nombre) => {
+                if let Some(v) = self.buscar_var(nombre) {
+                    return Ok(v);
+                }
+                if let Some(v) = self.global(nombre) {
+                    return Ok(v);
+                }
+                // Variable CSS numérica accesible por nombre.
+                if let Some((_, v)) = self.documento.variables.iter().find(|(n, _)| n == nombre) {
+                    let v = v.clone();
+                    return Ok(match v.trim().parse::<f64>() {
+                        Ok(n) => ValorJs::Numero(n),
+                        Err(_) => ValorJs::Texto(v),
+                    });
+                }
+                Err(abst(
+                    "JS_NO_DEFINIDO",
+                    format!("{nombre} no está definido en el JS aislado"),
+                    0,
+                ))
+            }
+            ExprJs::Unario(op, e) => {
+                let v = self.evaluar(e)?;
+                Ok(match *op {
+                    "-" => ValorJs::Numero(-v.a_numero().unwrap_or(0.0)),
+                    "!" => ValorJs::Bool(!v.verdad()),
+                    _ => ValorJs::Numero(v.a_numero().unwrap_or(0.0)),
+                })
+            }
+            ExprJs::Ternario(cond, a, b) => {
+                if self.evaluar(cond)?.verdad() {
+                    self.evaluar(a)
+                } else {
+                    self.evaluar(b)
+                }
+            }
+            ExprJs::Binario(op, a, b) => {
+                if *op == "&&" {
+                    let va = self.evaluar(a)?;
+                    return if va.verdad() { self.evaluar(b) } else { Ok(va) };
+                }
+                if *op == "||" {
+                    let va = self.evaluar(a)?;
+                    return if va.verdad() { Ok(va) } else { self.evaluar(b) };
+                }
+                let va = self.evaluar(a)?;
+                let vb = self.evaluar(b)?;
+                Ok(match *op {
+                    "+" => {
+                        if matches!(va, ValorJs::Texto(_)) || matches!(vb, ValorJs::Texto(_)) {
+                            ValorJs::Texto(format!("{}{}", va.a_texto(), vb.a_texto()))
+                        } else {
+                            ValorJs::Numero(
+                                va.a_numero().unwrap_or(0.0) + vb.a_numero().unwrap_or(0.0),
+                            )
+                        }
+                    }
+                    "-" => {
+                        ValorJs::Numero(va.a_numero().unwrap_or(0.0) - vb.a_numero().unwrap_or(0.0))
+                    }
+                    "*" => {
+                        ValorJs::Numero(va.a_numero().unwrap_or(0.0) * vb.a_numero().unwrap_or(0.0))
+                    }
+                    "/" => {
+                        ValorJs::Numero(va.a_numero().unwrap_or(0.0) / vb.a_numero().unwrap_or(0.0))
+                    }
+                    "%" => {
+                        ValorJs::Numero(va.a_numero().unwrap_or(0.0) % vb.a_numero().unwrap_or(0.0))
+                    }
+                    "==" | "===" => ValorJs::Bool(va == vb || va.a_texto() == vb.a_texto()),
+                    "!=" | "!==" => ValorJs::Bool(!(va == vb || va.a_texto() == vb.a_texto())),
+                    "<" => {
+                        ValorJs::Bool(va.a_numero().unwrap_or(0.0) < vb.a_numero().unwrap_or(0.0))
+                    }
+                    ">" => {
+                        ValorJs::Bool(va.a_numero().unwrap_or(0.0) > vb.a_numero().unwrap_or(0.0))
+                    }
+                    "<=" => {
+                        ValorJs::Bool(va.a_numero().unwrap_or(0.0) <= vb.a_numero().unwrap_or(0.0))
+                    }
+                    ">=" => {
+                        ValorJs::Bool(va.a_numero().unwrap_or(0.0) >= vb.a_numero().unwrap_or(0.0))
+                    }
+                    _ => ValorJs::Nulo,
+                })
+            }
+            ExprJs::Miembro(base, propiedad) => {
+                if let ExprJs::Ident(nombre) = base.as_ref() {
+                    if nombre == "Math" {
+                        return Err(abst(
+                            "JS_NO_SOPORTADO",
+                            format!("Math.{propiedad} se usa como función"),
+                            0,
+                        ));
+                    }
+                }
+                let valor = self.evaluar(base)?;
+                self.leer_propiedad(&valor, propiedad)
+            }
+            ExprJs::Llamada(funcion, args) => self.llamar(funcion, args),
+            ExprJs::Asignacion(destino, op, valor) => {
+                let nuevo = if *op == "=" {
+                    self.evaluar(valor)?
+                } else {
+                    let actual = self.evaluar(destino)?;
+                    let delta = self.evaluar(valor)?;
+                    let (a, b) = (
+                        actual.a_numero().unwrap_or(0.0),
+                        delta.a_numero().unwrap_or(0.0),
+                    );
+                    ValorJs::Numero(match *op {
+                        "+=" => a + b,
+                        "-=" => a - b,
+                        "*=" => a * b,
+                        _ => a / b,
+                    })
+                };
+                match destino.as_ref() {
+                    ExprJs::Ident(nombre) => {
+                        self.fijar_var(nombre, nuevo.clone());
+                        Ok(nuevo)
+                    }
+                    ExprJs::Miembro(base, propiedad) => {
+                        let manejador = self.evaluar(base)?;
+                        self.escribir_propiedad(&manejador, propiedad, &nuevo)?;
+                        Ok(nuevo)
+                    }
+                    _ => Err(abst("JS_SINTAXIS", "destino de asignación inválido", 0)),
+                }
+            }
+        }
+    }
+
+    fn leer_propiedad(&self, valor: &ValorJs, propiedad: &str) -> Result<ValorJs, AbstencionWeb> {
+        match valor {
+            ValorJs::Texto(t) if propiedad == "length" => {
+                Ok(ValorJs::Numero(t.chars().count() as f64))
+            }
+            ValorJs::Nodo(id) => {
+                let nodo = self
+                    .documento
+                    .buscar(id)
+                    .ok_or_else(|| abst("NODO_NO_EXISTE", format!("no hay nodo con id {id}"), 0))?;
+                let numero = |v: f32| ValorJs::Numero(v as f64);
+                Ok(match propiedad {
+                    "id" => ValorJs::Texto(nodo.id.clone()),
+                    "opacidad" | "opacity" => numero(nodo.opacidad),
+                    "traslacionX" => numero(nodo.transformada.e),
+                    "traslacionY" => numero(nodo.transformada.f),
+                    "texto" | "textContent" => match &nodo.forma {
+                        FormaIr::Texto { contenido, .. } => ValorJs::Texto(contenido.clone()),
+                        _ => ValorJs::Texto(String::new()),
+                    },
+                    "x" => numero(match &nodo.forma {
+                        FormaIr::Rect { x, .. } | FormaIr::Texto { x, .. } => *x,
+                        FormaIr::Circulo { cx, .. } | FormaIr::Elipse { cx, .. } => *cx,
+                        _ => nodo.transformada.e,
+                    }),
+                    "y" => numero(match &nodo.forma {
+                        FormaIr::Rect { y, .. } | FormaIr::Texto { y, .. } => *y,
+                        FormaIr::Circulo { cy, .. } | FormaIr::Elipse { cy, .. } => *cy,
+                        _ => nodo.transformada.f,
+                    }),
+                    "ancho" | "width" => numero(match &nodo.forma {
+                        FormaIr::Rect { ancho, .. } => *ancho,
+                        FormaIr::Circulo { r, .. } => r * 2.0,
+                        FormaIr::Elipse { rx, .. } => rx * 2.0,
+                        _ => 0.0,
+                    }),
+                    "alto" | "height" => numero(match &nodo.forma {
+                        FormaIr::Rect { alto, .. } => *alto,
+                        FormaIr::Circulo { r, .. } => r * 2.0,
+                        FormaIr::Elipse { ry, .. } => ry * 2.0,
+                        _ => 0.0,
+                    }),
+                    "r" => numero(match &nodo.forma {
+                        FormaIr::Circulo { r, .. } => *r,
+                        _ => 0.0,
+                    }),
+                    otro => {
+                        return Err(abst(
+                            "JS_PROPIEDAD_NO_SOPORTADA",
+                            format!("nodo.{otro} fuera del subconjunto"),
+                            0,
+                        ));
+                    }
+                })
+            }
+            _ => Err(abst(
+                "JS_TIPO",
+                format!("propiedad {propiedad} sobre {}", valor.a_texto()),
+                0,
+            )),
+        }
+    }
+
+    fn escribir_propiedad(
+        &mut self,
+        valor: &ValorJs,
+        propiedad: &str,
+        nuevo: &ValorJs,
+    ) -> Result<(), AbstencionWeb> {
+        let ValorJs::Nodo(id) = valor else {
+            return Err(abst(
+                "JS_TIPO",
+                format!("asignación a .{propiedad} sin nodo"),
+                0,
+            ));
+        };
+        let id = id.clone();
+        if propiedad == "texto" || propiedad == "textContent" {
+            let nodo = self
+                .documento
+                .buscar_mut(&id)
+                .ok_or_else(|| abst("NODO_NO_EXISTE", format!("no hay nodo con id {id}"), 0))?;
+            if let FormaIr::Texto { contenido, .. } = &mut nodo.forma {
+                *contenido = nuevo.a_texto();
+                return Ok(());
+            }
+            return Err(abst("JS_TIPO", format!("nodo {id} no es texto"), 0));
+        }
+        if propiedad == "relleno" || propiedad == "fill" {
+            let color = parsear_color(&nuevo.a_texto()).ok_or_else(|| {
+                abst(
+                    "COLOR_INVALIDO",
+                    format!("relleno {:?}", nuevo.a_texto()),
+                    0,
+                )
+            })?;
+            let nodo = self
+                .documento
+                .buscar_mut(&id)
+                .ok_or_else(|| abst("NODO_NO_EXISTE", format!("no hay nodo con id {id}"), 0))?;
+            nodo.relleno = color;
+            return Ok(());
+        }
+        let atributo = AtributoAnimable::desde_nombre(propiedad).ok_or_else(|| {
+            abst(
+                "JS_PROPIEDAD_NO_SOPORTADA",
+                format!("nodo.{propiedad} fuera del subconjunto"),
+                0,
+            )
+        })?;
+        let numero = nuevo
+            .a_numero()
+            .ok_or_else(|| abst("JS_TIPO", format!("nodo.{propiedad} necesita número"), 0))?
+            as f32;
+        let nodo = self
+            .documento
+            .buscar_mut(&id)
+            .ok_or_else(|| abst("NODO_NO_EXISTE", format!("no hay nodo con id {id}"), 0))?;
+        nodo.aplicar_valor(atributo, numero);
+        Ok(())
+    }
+
+    fn llamar(&mut self, funcion: &ExprJs, args: &[ExprJs]) -> Result<ValorJs, AbstencionWeb> {
+        // Math.*
+        if let ExprJs::Miembro(base, propiedad) = funcion {
+            if let ExprJs::Ident(nombre) = base.as_ref() {
+                if nombre == "Math" {
+                    if propiedad == "random" {
+                        return Err(abst(
+                            "JS_NO_DETERMINISTA",
+                            "Math.random no existe en el JS aislado determinista",
+                            0,
+                        ));
+                    }
+                    let valores: Vec<f64> = args
+                        .iter()
+                        .map(|a| self.numero(a))
+                        .collect::<Result<_, _>>()?;
+                    let v = valores.first().copied().unwrap_or(0.0);
+                    let resultado = match propiedad.as_str() {
+                        "min" => valores.iter().copied().fold(f64::INFINITY, f64::min),
+                        "max" => valores.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                        "abs" => v.abs(),
+                        "sin" => v.sin(),
+                        "cos" => v.cos(),
+                        "tan" => v.tan(),
+                        "sqrt" => v.sqrt(),
+                        "floor" => v.floor(),
+                        "ceil" => v.ceil(),
+                        "round" => v.round(),
+                        "pow" => v.powf(valores.get(1).copied().unwrap_or(1.0)),
+                        "clamp" => v.clamp(
+                            valores.get(1).copied().unwrap_or(0.0),
+                            valores.get(2).copied().unwrap_or(1.0),
+                        ),
+                        otro => {
+                            return Err(abst(
+                                "JS_NO_SOPORTADO",
+                                format!("Math.{otro} fuera del subconjunto"),
+                                0,
+                            ));
+                        }
+                    };
+                    return Ok(ValorJs::Numero(resultado));
+                }
+            }
+        }
+        let ExprJs::Ident(nombre) = funcion else {
+            return Err(abst("JS_NO_SOPORTADO", "llamada no nombrada", 0));
+        };
+        match nombre.as_str() {
+            "nodo" => {
+                let id = self
+                    .evaluar(
+                        args.first()
+                            .ok_or_else(|| abst("JS_SINTAXIS", "nodo(id) necesita el id", 0))?,
+                    )?
+                    .a_texto();
+                if self.documento.buscar(&id).is_none() {
+                    return Err(abst(
+                        "NODO_NO_EXISTE",
+                        format!("no hay nodo con id {id}"),
+                        0,
+                    ));
+                }
+                Ok(ValorJs::Nodo(id))
+            }
+            "variable" => {
+                let nombre = self
+                    .evaluar(
+                        args.first()
+                            .ok_or_else(|| abst("JS_SINTAXIS", "variable(nombre)", 0))?,
+                    )?
+                    .a_texto();
+                let nombre = nombre.strip_prefix("--").unwrap_or(&nombre).to_string();
+                match self.documento.variables.iter().find(|(n, _)| n == &nombre) {
+                    Some((_, v)) => {
+                        let v = v.clone();
+                        Ok(match v.trim().parse::<f64>() {
+                            Ok(n) => ValorJs::Numero(n),
+                            Err(_) => ValorJs::Texto(v),
+                        })
+                    }
+                    None => Err(abst(
+                        "VARIABLE_NO_DEFINIDA",
+                        format!("--{nombre} no está definida"),
+                        0,
+                    )),
+                }
+            }
+            "fijarVariable" => {
+                if args.len() < 2 {
+                    return Err(abst("JS_SINTAXIS", "fijarVariable(nombre, valor)", 0));
+                }
+                let nombre = self.evaluar(&args[0])?.a_texto();
+                let nombre = nombre.strip_prefix("--").unwrap_or(&nombre).to_string();
+                let valor = self.evaluar(&args[1])?.a_texto();
+                match self
+                    .documento
+                    .variables
+                    .iter_mut()
+                    .find(|(n, _)| n == &nombre)
+                {
+                    Some(e) => e.1 = valor,
+                    None => self.documento.variables.push((nombre, valor)),
+                }
+                Ok(ValorJs::Nulo)
+            }
+            "min" | "max" | "clamp" | "abs" | "sin" | "cos" | "sqrt" | "floor" | "round" => {
+                let valores: Vec<f64> = args
+                    .iter()
+                    .map(|a| self.numero(a))
+                    .collect::<Result<_, _>>()?;
+                let v = valores.first().copied().unwrap_or(0.0);
+                Ok(ValorJs::Numero(match nombre.as_str() {
+                    "min" => valores.iter().copied().fold(f64::INFINITY, f64::min),
+                    "max" => valores.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    "clamp" => v.clamp(
+                        valores.get(1).copied().unwrap_or(0.0),
+                        valores.get(2).copied().unwrap_or(1.0),
+                    ),
+                    "abs" => v.abs(),
+                    "sin" => v.sin(),
+                    "cos" => v.cos(),
+                    "sqrt" => v.sqrt(),
+                    "floor" => v.floor(),
+                    _ => v.round(),
+                }))
+            }
+            "Date" | "fetch" | "eval" | "require" | "import" => Err(abst(
+                "JS_NO_DETERMINISTA",
+                format!("{nombre} no existe en el JS aislado (sin red ni reloj de pared)"),
+                0,
+            )),
+            _ => {
+                let Some((params, cuerpo)) = self.funciones.get(nombre).cloned() else {
+                    return Err(abst(
+                        "JS_NO_DEFINIDO",
+                        format!("función {nombre} no definida"),
+                        0,
+                    ));
+                };
+                if self.profundidad >= 64 {
+                    return Err(abst("JS_RECURSION", "recursión JS > 64", 0));
+                }
+                let mut ambito = HashMap::new();
+                for (i, param) in params.iter().enumerate() {
+                    let valor = match args.get(i) {
+                        Some(a) => self.evaluar(a)?,
+                        None => ValorJs::Nulo,
+                    };
+                    ambito.insert(param.clone(), valor);
+                }
+                self.ambitos.push(ambito);
+                self.profundidad += 1;
+                let resultado = self.ejecutar(&cuerpo);
+                self.profundidad -= 1;
+                self.ambitos.pop();
+                match resultado? {
+                    FlujoJs::Retorno(v) => Ok(v),
+                    _ => Ok(ValorJs::Nulo),
+                }
+            }
+        }
+    }
+}
+
+fn parsear_programa_js(fuente: &str) -> Result<Vec<SentJs>, AbstencionWeb> {
+    let mut parser = ParserJs {
+        toks: tokenizar_js(fuente)?,
+        pos: 0,
+    };
+    parser.programa()
+}
+
+/// Valida la sintaxis de un script aislado sin ejecutarlo.
+pub fn validar_script(fuente: &str) -> Result<(), AbstencionWeb> {
+    parsear_programa_js(fuente).map(|_| ())
+}
+
+/// Evalúa una expresión `{{ ... }}` con variables y reloj racional.
+pub fn evaluar_expresion(
+    fuente: &str,
+    documento: &DocumentoIr,
+    reloj: RelojRacional,
+) -> Result<ValorJs, AbstencionWeb> {
+    let mut parser = ParserJs {
+        toks: tokenizar_js(fuente)?,
+        pos: 0,
+    };
+    let expr = parser.expresion()?;
+    if parser.ver().is_some() {
+        return Err(abst(
+            "EXPRESION_INVALIDA",
+            format!("sobra texto en la expresión {fuente:?}"),
+            0,
+        ));
+    }
+    let mut clon = documento.clone();
+    let mut interprete = InterpreteJs {
+        documento: &mut clon,
+        reloj,
+        ambitos: vec![HashMap::new()],
+        funciones: HashMap::new(),
+        pasos: 0,
+        profundidad: 0,
+    };
+    interprete.evaluar(&expr)
+}
+
+/// Sustituye todos los `{{ expr }}` de un texto por su valor.
+pub fn sustituir_expresiones(
+    texto: &str,
+    documento: &DocumentoIr,
+    reloj: RelojRacional,
+) -> Result<String, AbstencionWeb> {
+    let mut salida = String::new();
+    let mut resto = texto;
+    while let Some(pos) = resto.find("{{") {
+        salida.push_str(&resto[..pos]);
+        let tras = &resto[pos + 2..];
+        let fin = tras
+            .find("}}")
+            .ok_or_else(|| abst("EXPRESION_INVALIDA", "{{ sin cerrar", 0))?;
+        let valor = evaluar_expresion(tras[..fin].trim(), documento, reloj)?;
+        salida.push_str(&valor.a_texto());
+        resto = &tras[fin + 2..];
+    }
+    salida.push_str(resto);
+    Ok(salida)
+}
+
+impl DocumentoIr {
+    /// Ejecuta los scripts aislados sobre una copia del documento en
+    /// el fotograma racional dado y devuelve el documento mutado.
+    /// Determinista: mismo documento y fotograma, mismo resultado.
+    pub fn ejecutar_scripts(
+        &self,
+        frame: u64,
+        fps_num: u64,
+        fps_den: u64,
+    ) -> Result<DocumentoIr, AbstencionWeb> {
+        let mut documento = self.clone();
+        if documento.scripts.is_empty() {
+            return Ok(documento);
+        }
+        let reloj = RelojRacional::nuevo(frame, fps_num, fps_den);
+        for fuente in self.scripts.clone() {
+            let programa = parsear_programa_js(&fuente)?;
+            let mut interprete = InterpreteJs {
+                documento: &mut documento,
+                reloj,
+                ambitos: vec![HashMap::new()],
+                funciones: HashMap::new(),
+                pasos: 0,
+                profundidad: 0,
+            };
+            interprete.ejecutar(&programa)?;
+        }
+        Ok(documento)
+    }
+
+    /// Evalúa el fotograma racional completo: scripts aislados +
+    /// expresiones + animaciones, en ese orden, sobre el reloj exacto.
+    pub fn evaluar_racional(
+        &self,
+        frame: u64,
+        fps_num: u64,
+        fps_den: u64,
+    ) -> Result<FotogramaIr, AbstencionWeb> {
+        let documento = self.ejecutar_scripts(frame, fps_num, fps_den)?;
+        let reloj = RelojRacional::nuevo(frame, fps_num, fps_den);
+        let mut primitivas = Vec::new();
+        for nodo in &documento.nodos {
+            evaluar_nodo(
+                nodo,
+                reloj.t_ms(),
+                &documento,
+                reloj,
+                TransformadaIr::IDENTIDAD,
+                1.0,
+                &mut primitivas,
+            );
+        }
+        Ok(FotogramaIr {
+            tiempo_ms: reloj.t_ms(),
+            ancho: documento.ancho,
+            alto: documento.alto,
+            fondo: documento.fondo,
+            primitivas,
+        })
+    }
+
+    /// Variable CSS del documento por nombre (sin `--`).
+    pub fn variable(&self, nombre: &str) -> Option<&str> {
+        let nombre = nombre.strip_prefix("--").unwrap_or(nombre);
+        self.variables
+            .iter()
+            .find(|(n, _)| n == nombre)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+// ------------------------------------------------------------- layout
+
+/// Caja local de un nodo [min_x, min_y, ancho, alto] con su
+/// transformada de traslación incluida (aproximación de layout).
+fn caja_nodo(nodo: &NodoIr) -> [f32; 4] {
+    let base = match &nodo.forma {
+        FormaIr::Grupo => {
+            if nodo.hijos.is_empty() {
+                [0.0, 0.0, 0.0, 0.0]
+            } else {
+                let mut caja = caja_nodo(&nodo.hijos[0]);
+                for hijo in &nodo.hijos[1..] {
+                    let c = caja_nodo(hijo);
+                    let x1 = (caja[0] + caja[2]).max(c[0] + c[2]);
+                    let y1 = (caja[1] + caja[3]).max(c[1] + c[3]);
+                    caja[0] = caja[0].min(c[0]);
+                    caja[1] = caja[1].min(c[1]);
+                    caja[2] = x1 - caja[0];
+                    caja[3] = y1 - caja[1];
+                }
+                caja
+            }
+        }
+        FormaIr::Rect {
+            x, y, ancho, alto, ..
+        } => [*x, *y, *ancho, *alto],
+        FormaIr::Circulo { cx, cy, r } => [cx - r, cy - r, r * 2.0, r * 2.0],
+        FormaIr::Elipse { cx, cy, rx, ry } => [cx - rx, cy - ry, rx * 2.0, ry * 2.0],
+        FormaIr::Linea { x1, y1, x2, y2 } => {
+            [x1.min(*x2), y1.min(*y2), (x2 - x1).abs(), (y2 - y1).abs()]
+        }
+        FormaIr::Ruta { segmentos } => {
+            let (mut min, mut max) = ([f32::MAX; 2], [f32::MIN; 2]);
+            let mut visita = |p: [f32; 2]| {
+                min[0] = min[0].min(p[0]);
+                min[1] = min[1].min(p[1]);
+                max[0] = max[0].max(p[0]);
+                max[1] = max[1].max(p[1]);
+            };
+            for seg in segmentos {
+                match seg {
+                    SegmentoRuta::Mover(p) | SegmentoRuta::Linea(p) => visita(*p),
+                    SegmentoRuta::Cubica {
+                        control1,
+                        control2,
+                        fin,
+                    } => {
+                        visita(*control1);
+                        visita(*control2);
+                        visita(*fin);
+                    }
+                    SegmentoRuta::Cuadratica { control, fin } => {
+                        visita(*control);
+                        visita(*fin);
+                    }
+                    SegmentoRuta::Cerrar => {}
+                }
+            }
+            if min[0] == f32::MAX {
+                [0.0, 0.0, 0.0, 0.0]
+            } else {
+                [min[0], min[1], max[0] - min[0], max[1] - min[1]]
+            }
+        }
+        FormaIr::Texto {
+            x,
+            y,
+            contenido,
+            tamano,
+        } => [
+            *x,
+            y - tamano,
+            contenido.chars().count() as f32 * tamano * 0.6,
+            *tamano,
+        ],
+    };
+    [
+        base[0] + nodo.transformada.e,
+        base[1] + nodo.transformada.f,
+        base[2],
+        base[3],
+    ]
+}
+
+/// Layout flex/grid determinista sobre los hijos ya convertidos:
+/// `display:flex` (row/column, gap, padding, justify-content,
+/// align-items) y `display:grid` (grid-template-columns con
+/// `repeat(n, 1fr)` o lista px/fr, gap, padding). Mueve cada hijo
+/// ajustando su traslación; el resto de la transformada se conserva.
+fn aplicar_layout(nodo: &mut NodoIr, attrs: &[(String, String)], lienzo: (f32, f32)) {
+    let Some(display) = buscar(attrs, &["display"]).map(|d| d.trim().to_ascii_lowercase()) else {
+        return;
+    };
+    if nodo.hijos.is_empty() {
+        return;
+    }
+    let longitud = |nombre: &str, base: f32| -> f32 {
+        buscar(attrs, &[nombre])
+            .and_then(|v| parsear_longitud(v, base))
+            .unwrap_or(0.0)
+    };
+    let gap = longitud("gap", lienzo.0);
+    let padding = longitud("padding", lienzo.0);
+    let (ancho_cont, alto_cont) = match &nodo.forma {
+        FormaIr::Rect { ancho, alto, .. } if *ancho > 0.0 && *alto > 0.0 => (*ancho, *alto),
+        _ => lienzo,
+    };
+    let origen = match &nodo.forma {
+        FormaIr::Rect { x, y, .. } => [*x, *y],
+        _ => [0.0, 0.0],
+    };
+    let cajas: Vec<[f32; 4]> = nodo.hijos.iter().map(caja_nodo).collect();
+    let mut destinos: Vec<[f32; 2]> = vec![[0.0, 0.0]; nodo.hijos.len()];
+    if display == "flex" {
+        let columna = buscar(attrs, &["flex-direction"])
+            .map(|d| d.trim().eq_ignore_ascii_case("column"))
+            .unwrap_or(false);
+        let justify = buscar(attrs, &["justify-content"])
+            .unwrap_or("flex-start")
+            .trim()
+            .to_ascii_lowercase();
+        let align = buscar(attrs, &["align-items"])
+            .unwrap_or("flex-start")
+            .trim()
+            .to_ascii_lowercase();
+        let principal = |c: &[f32; 4]| if columna { c[3] } else { c[2] };
+        let cruzado = |c: &[f32; 4]| if columna { c[2] } else { c[3] };
+        let total: f32 =
+            cajas.iter().map(principal).sum::<f32>() + gap * (cajas.len().saturating_sub(1)) as f32;
+        let disponible = (if columna { alto_cont } else { ancho_cont }) - padding * 2.0;
+        let (mut cursor, paso_extra) = match justify.as_str() {
+            "center" => (padding + (disponible - total) / 2.0, 0.0),
+            "flex-end" | "end" => (padding + disponible - total, 0.0),
+            "space-between" if cajas.len() > 1 => {
+                (padding, (disponible - total) / (cajas.len() - 1) as f32)
+            }
+            "space-around" if !cajas.is_empty() => {
+                let extra = (disponible - total) / cajas.len() as f32;
+                (padding + extra / 2.0, extra)
+            }
+            _ => (padding, 0.0),
+        };
+        let cruzado_cont = (if columna { ancho_cont } else { alto_cont }) - padding * 2.0;
+        for (i, caja) in cajas.iter().enumerate() {
+            let desplazamiento_cruzado = match align.as_str() {
+                "center" => padding + (cruzado_cont - cruzado(caja)) / 2.0,
+                "flex-end" | "end" => padding + cruzado_cont - cruzado(caja),
+                _ => padding,
+            };
+            destinos[i] = if columna {
+                [origen[0] + desplazamiento_cruzado, origen[1] + cursor]
+            } else {
+                [origen[0] + cursor, origen[1] + desplazamiento_cruzado]
+            };
+            cursor += principal(caja) + gap + paso_extra;
+        }
+    } else if display == "grid" {
+        let plantilla = buscar(attrs, &["grid-template-columns"]).unwrap_or("1fr");
+        let columnas: Vec<f32> = {
+            let t = plantilla.trim();
+            if let Some(resto) = t.strip_prefix("repeat(").and_then(|r| r.strip_suffix(')')) {
+                let n: usize = resto
+                    .split(',')
+                    .next()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(1);
+                vec![1.0; n.max(1)]
+            } else {
+                t.split_whitespace()
+                    .map(|parte| {
+                        if let Some(fr) = parte.strip_suffix("fr") {
+                            fr.parse::<f32>().unwrap_or(1.0)
+                        } else {
+                            parsear_longitud(parte, ancho_cont).unwrap_or(0.0)
+                        }
+                    })
+                    .collect()
+            }
+        };
+        let n_col = columnas.len().max(1);
+        let suma_fr: f32 = columnas.iter().sum();
+        let disponible = ancho_cont - padding * 2.0 - gap * (n_col - 1) as f32;
+        let anchos_col: Vec<f32> = columnas
+            .iter()
+            .map(|c| {
+                if suma_fr > 0.0 && *c <= 12.0 {
+                    disponible * c / suma_fr
+                } else {
+                    *c
+                }
+            })
+            .collect();
+        let mut y = origen[1] + padding;
+        let mut i = 0usize;
+        while i < cajas.len() {
+            let fin_fila = (i + n_col).min(cajas.len());
+            let alto_fila = cajas[i..fin_fila]
+                .iter()
+                .map(|c| c[3])
+                .fold(0.0f32, f32::max);
+            let mut x = origen[0] + padding;
+            for (j, caja) in cajas[i..fin_fila].iter().enumerate() {
+                destinos[i + j] = [x, y];
+                let _ = caja;
+                x += anchos_col[j] + gap;
+            }
+            y += alto_fila + gap;
+            i = fin_fila;
+        }
+    } else {
+        return;
+    }
+    for (hijo, (caja, destino)) in nodo.hijos.iter_mut().zip(cajas.iter().zip(destinos.iter())) {
+        hijo.transformada.e += destino[0] - caja[0];
+        hijo.transformada.f += destino[1] - caja[1];
+    }
+}
+
+// --------------------------------------------------------- serializador
+
+fn escapar_xml_web(texto: &str) -> String {
+    texto
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn color_hex(color: ColorIr) -> String {
+    let canal = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        canal(color.r),
+        canal(color.g),
+        canal(color.b)
+    )
+}
+
+fn nombre_atributo(atributo: AtributoAnimable) -> &'static str {
+    match atributo {
+        AtributoAnimable::X => "x",
+        AtributoAnimable::Y => "y",
+        AtributoAnimable::Ancho => "width",
+        AtributoAnimable::Alto => "height",
+        AtributoAnimable::Cx => "cx",
+        AtributoAnimable::Cy => "cy",
+        AtributoAnimable::R => "r",
+        AtributoAnimable::Opacidad => "opacity",
+        AtributoAnimable::TraslacionX => "translatex",
+        AtributoAnimable::TraslacionY => "translatey",
+        AtributoAnimable::Escala => "scale",
+        AtributoAnimable::Rotacion => "rotate",
+        AtributoAnimable::Texto => "texto",
+        AtributoAnimable::Tamano => "font-size",
+    }
+}
+
+fn nombre_easing(easing: EasingIr) -> &'static str {
+    match easing {
+        EasingIr::Lineal => "linear",
+        EasingIr::EaseIn => "ease-in",
+        EasingIr::EaseOut => "ease-out",
+        EasingIr::EaseInOut => "ease-in-out",
+        EasingIr::Discreto => "discrete",
+    }
+}
+
+fn serializar_nodo(nodo: &NodoIr, nivel: usize, salida: &mut String) {
+    let sangria = "  ".repeat(nivel);
+    let (etiqueta, attrs_forma, texto) = match &nodo.forma {
+        FormaIr::Grupo => ("g".to_string(), String::new(), None),
+        FormaIr::Rect {
+            x,
+            y,
+            ancho,
+            alto,
+            radio,
+        } => (
+            "rect".to_string(),
+            format!(" x=\"{x}\" y=\"{y}\" width=\"{ancho}\" height=\"{alto}\" rx=\"{radio}\""),
+            None,
+        ),
+        FormaIr::Circulo { cx, cy, r } => (
+            "circle".to_string(),
+            format!(" cx=\"{cx}\" cy=\"{cy}\" r=\"{r}\""),
+            None,
+        ),
+        FormaIr::Elipse { cx, cy, rx, ry } => (
+            "ellipse".to_string(),
+            format!(" cx=\"{cx}\" cy=\"{cy}\" rx=\"{rx}\" ry=\"{ry}\""),
+            None,
+        ),
+        FormaIr::Linea { x1, y1, x2, y2 } => (
+            "line".to_string(),
+            format!(" x1=\"{x1}\" y1=\"{y1}\" x2=\"{x2}\" y2=\"{y2}\""),
+            None,
+        ),
+        FormaIr::Ruta { segmentos } => {
+            let mut d = String::new();
+            for seg in segmentos {
+                match seg {
+                    SegmentoRuta::Mover(p) => d.push_str(&format!("M {} {} ", p[0], p[1])),
+                    SegmentoRuta::Linea(p) => d.push_str(&format!("L {} {} ", p[0], p[1])),
+                    SegmentoRuta::Cubica {
+                        control1,
+                        control2,
+                        fin,
+                    } => d.push_str(&format!(
+                        "C {} {} {} {} {} {} ",
+                        control1[0], control1[1], control2[0], control2[1], fin[0], fin[1]
+                    )),
+                    SegmentoRuta::Cuadratica { control, fin } => d.push_str(&format!(
+                        "Q {} {} {} {} ",
+                        control[0], control[1], fin[0], fin[1]
+                    )),
+                    SegmentoRuta::Cerrar => d.push_str("Z "),
+                }
+            }
+            ("path".to_string(), format!(" d=\"{}\"", d.trim_end()), None)
+        }
+        FormaIr::Texto {
+            x,
+            y,
+            contenido,
+            tamano,
+        } => (
+            "text".to_string(),
+            format!(" x=\"{x}\" y=\"{y}\" font-size=\"{tamano}\""),
+            Some(contenido.clone()),
+        ),
+    };
+    let mut attrs = format!(" id=\"{}\"{}", escapar_xml_web(&nodo.id), attrs_forma);
+    // Expresiones: vuelven como {{ }} en su atributo (o data-expr-*).
+    for expr in &nodo.expresiones {
+        match expr.atributo {
+            AtributoAnimable::Texto => {}
+            AtributoAnimable::TraslacionX
+            | AtributoAnimable::TraslacionY
+            | AtributoAnimable::Escala
+            | AtributoAnimable::Rotacion => {
+                attrs.push_str(&format!(
+                    " data-expr-{}=\"{{{{ {} }}}}\"",
+                    nombre_atributo(expr.atributo),
+                    escapar_xml_web(&expr.fuente)
+                ));
+            }
+            atributo => {
+                // Sustituye el valor base del atributo por la expresión.
+                let nombre = nombre_atributo(atributo);
+                let patron = format!(" {nombre}=\"");
+                if let Some(pos) = attrs.find(&patron) {
+                    if let Some(fin) = attrs[pos + patron.len()..].find('"') {
+                        let nuevo = format!(
+                            "{}{{{{{} }}}}{}",
+                            &attrs[..pos + patron.len()],
+                            escapar_xml_web(&expr.fuente),
+                            &attrs[pos + patron.len() + fin..]
+                        );
+                        attrs = nuevo;
+                        continue;
+                    }
+                }
+                attrs.push_str(&format!(
+                    " {nombre}=\"{{{{ {} }}}}\"",
+                    escapar_xml_web(&expr.fuente)
+                ));
+            }
+        }
+    }
+    match nodo.relleno {
+        Some(color) => {
+            attrs.push_str(&format!(" fill=\"{}\"", color_hex(color)));
+            if color.a < 1.0 {
+                attrs.push_str(&format!(" fill-opacity=\"{}\"", color.a));
+            }
+        }
+        None => {
+            if !matches!(nodo.forma, FormaIr::Grupo) {
+                attrs.push_str(" fill=\"none\"");
+            }
+        }
+    }
+    if let Some(color) = nodo.trazo {
+        attrs.push_str(&format!(" stroke=\"{}\"", color_hex(color)));
+        if color.a < 1.0 {
+            attrs.push_str(&format!(" stroke-opacity=\"{}\"", color.a));
+        }
+        attrs.push_str(&format!(" stroke-width=\"{}\"", nodo.grosor_trazo));
+    } else if nodo.grosor_trazo != 1.0 {
+        attrs.push_str(&format!(" stroke-width=\"{}\"", nodo.grosor_trazo));
+    }
+    if nodo.opacidad != 1.0
+        && !nodo
+            .expresiones
+            .iter()
+            .any(|e| e.atributo == AtributoAnimable::Opacidad)
+    {
+        attrs.push_str(&format!(" opacity=\"{}\"", nodo.opacidad));
+    }
+    let t = &nodo.transformada;
+    if *t != TransformadaIr::IDENTIDAD {
+        attrs.push_str(&format!(
+            " transform=\"matrix({} {} {} {} {} {})\"",
+            t.a, t.b, t.c, t.d, t.e, t.f
+        ));
+    }
+    let texto_final = match (
+        &texto,
+        nodo.expresiones
+            .iter()
+            .find(|e| e.atributo == AtributoAnimable::Texto),
+    ) {
+        (_, Some(expr)) => Some(if expr.fuente.contains("{{") {
+            expr.fuente.clone()
+        } else {
+            format!("{{{{ {} }}}}", expr.fuente)
+        }),
+        (Some(t), None) => Some(t.clone()),
+        _ => None,
+    };
+    if nodo.hijos.is_empty() && nodo.animaciones.is_empty() && texto_final.is_none() {
+        salida.push_str(&format!("{sangria}<{etiqueta}{attrs}/>\n"));
+        return;
+    }
+    salida.push_str(&format!("{sangria}<{etiqueta}{attrs}>"));
+    if let Some(texto) = &texto_final {
+        salida.push_str(&escapar_xml_web(texto));
+    }
+    if !nodo.hijos.is_empty() || !nodo.animaciones.is_empty() {
+        salida.push('\n');
+        for anim in &nodo.animaciones {
+            let valores: Vec<String> = anim.claves.iter().map(|c| format!("{}", c.1)).collect();
+            let tiempos: Vec<String> = anim.claves.iter().map(|c| format!("{}", c.0)).collect();
+            let repeticion = match anim.repeticion {
+                RepeticionIr::Infinita => "indefinite".to_string(),
+                RepeticionIr::Veces(n) => n.to_string(),
+            };
+            salida.push_str(&format!(
+                "{}<animate attributeName=\"{}\" values=\"{}\" keyTimes=\"{}\" dur=\"{}ms\" begin=\"{}ms\" repeatCount=\"{}\" easing=\"{}\" fill=\"{}\"/>\n",
+                "  ".repeat(nivel + 1),
+                nombre_atributo(anim.atributo),
+                valores.join(";"),
+                tiempos.join(";"),
+                anim.duracion_ms,
+                anim.inicio_ms,
+                repeticion,
+                nombre_easing(anim.easing),
+                if anim.relleno_final { "freeze" } else { "remove" }
+            ));
+        }
+        for hijo in &nodo.hijos {
+            serializar_nodo(hijo, nivel + 1, salida);
+        }
+        salida.push_str(&sangria);
+    }
+    salida.push_str(&format!("</{etiqueta}>\n"));
+}
+
+impl DocumentoIr {
+    /// SVG canónico editable del documento: ids estables, variables
+    /// en `:root`, animaciones `<animate>`, expresiones `{{ }}` y
+    /// scripts aislados. `parsear_documento(doc.a_svg())` reproduce
+    /// el mismo digest (colores cuantizados a 8 bits al serializar).
+    pub fn a_svg(&self) -> String {
+        let mut s = String::new();
+        let fondo = self
+            .fondo
+            .map(|c| format!(" background=\"{}\"", color_hex(c)))
+            .unwrap_or_default();
+        s.push_str(&format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\" duration=\"{}ms\"{}>\n",
+            self.ancho, self.alto, self.ancho, self.alto, self.duracion_ms, fondo
+        ));
+        if !self.variables.is_empty() {
+            let vars: Vec<String> = self
+                .variables
+                .iter()
+                .map(|(n, v)| format!("--{n}:{v};"))
+                .collect();
+            s.push_str(&format!("<style>:root{{{}}}</style>\n", vars.join("")));
+        }
+        for nodo in &self.nodos {
+            serializar_nodo(nodo, 1, &mut s);
+        }
+        for script in &self.scripts {
+            s.push_str(&format!(
+                "<script type=\"text/edit-js\">{}</script>\n",
+                script.trim()
+            ));
+        }
+        s.push_str("</svg>\n");
+        s
+    }
+
+    /// HTML editable: el SVG canónico dentro de una página.
+    pub fn a_html(&self) -> String {
+        format!(
+            "<!DOCTYPE html>\n<html lang=\"es\"><head><meta charset=\"utf-8\"><title>EdiT web</title><style>body{{margin:0;background:#111}}svg{{display:block;width:100%;height:auto}}</style></head><body>\n{}</body></html>\n",
+            self.a_svg()
+        )
+    }
+}
+
+#[cfg(test)]
+mod pruebas_fase4 {
+    use super::*;
+
+    const DOC: &str = r##"<svg width="640" height="360" duration="2000ms" background="#101018">
+      <style>:root{--acento:#ffcc00;--margen:24;--titulo:EDIT}</style>
+      <defs>
+        <g id="tarjeta"><rect id="fondo" x="0" y="0" width="120" height="60" rx="8" fill="var(--acento)"/><text id="etiqueta" x="10" y="35" font-size="20" fill="#111111">{{slot:texto}}</text></g>
+      </defs>
+      <rect id="barra" x="{{ margen + t * 40 }}" y="10" width="80" height="12" fill="var(--acento)"/>
+      <text id="titulo" x="24" y="60" font-size="32" fill="#ffffff">{{ titulo }} {{ frame }}</text>
+      <use id="tarjeta1" href="#tarjeta" x="24" y="100" data-texto="Hola"/>
+      <use id="tarjeta2" href="#tarjeta" x="200" y="100" data-texto="Mundo" opacity="0.5"/>
+      <circle id="punto" cx="320" cy="180" r="10" fill="#00ccff">
+        <animate attributeName="cx" values="320;420;320" keyTimes="0;0.25;1" dur="2s" repeatCount="indefinite" easing="ease-in-out"/>
+      </circle>
+      <script type="text/edit-js">
+        let n = nodo("barra");
+        n.y = 10 + Math.sin(t * 3.141592653589793) * 5;
+        if (frame > 30) { nodo("titulo").opacidad = 0.8; }
+        fijarVariable("margen", 24 + frame);
+      </script>
+    </svg>"##;
+
+    #[test]
+    fn variables_componentes_expresiones_y_js_racional() {
+        let doc = parsear_documento(DOC).unwrap();
+        assert_eq!(doc.variable("acento"), Some("#ffcc00"));
+        assert_eq!(doc.variable("--margen"), Some("24"));
+        // Componentes instanciados con ids estables prefijados y slots.
+        assert!(doc.buscar("tarjeta1").is_some());
+        assert!(doc.buscar("tarjeta1/etiqueta").is_some());
+        assert!(doc.buscar("tarjeta2/fondo").is_some());
+        match &doc.buscar("tarjeta1/etiqueta").unwrap().forma {
+            FormaIr::Texto { contenido, .. } => assert_eq!(contenido, "Hola"),
+            otra => panic!("{otra:?}"),
+        }
+        assert_eq!(doc.buscar("tarjeta2").unwrap().opacidad, 0.5);
+        // Expresión en x evaluada por fotograma racional: t=0.5s a 60fps.
+        let cuadro = doc.evaluar_racional(30, 60, 1).unwrap();
+        let barra = cuadro
+            .primitivas
+            .iter()
+            .find(|p| matches!(p, PrimitivaIr::Poligono { id, .. } if id == "barra"))
+            .unwrap();
+        match barra {
+            PrimitivaIr::Poligono { puntos, .. } => {
+                // Scripts antes que expresiones: JS fija margen=24+30=54,
+                // x = 54 + 0.5*40 = 74; y por JS: 10+sin(pi/2)*5=15.
+                assert!((puntos[0][0] - 74.0).abs() < 0.01, "{puntos:?}");
+                assert!((puntos[0][1] - 15.0).abs() < 0.01, "{puntos:?}");
+            }
+            _ => unreachable!(),
+        }
+        let titulo = cuadro
+            .primitivas
+            .iter()
+            .find(|p| matches!(p, PrimitivaIr::Texto { id, .. } if id == "titulo"))
+            .unwrap();
+        match titulo {
+            PrimitivaIr::Texto { contenido, .. } => assert_eq!(contenido, "EDIT 30"),
+            _ => unreachable!(),
+        }
+        // Determinista y reloj racional exacto 30000/1001.
+        let a = doc.evaluar_racional(1001, 30000, 1001).unwrap();
+        let b = doc.evaluar_racional(1001, 30000, 1001).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.tiempo_ms, 33400);
+        let reloj = RelojRacional::nuevo(1001, 30000, 1001);
+        let (num, den) = reloj.segundos_racional();
+        assert_eq!(num * 30000, den * 1001 * 1001);
+        // JS muta variables en la copia, no en el original.
+        let mutado = doc.ejecutar_scripts(10, 60, 1).unwrap();
+        assert_eq!(mutado.variable("margen"), Some("34"));
+        assert_eq!(doc.variable("margen"), Some("24"));
+    }
+
+    #[test]
+    fn svg_ida_y_vuelta_mismo_digest_y_editor_variables() {
+        let doc = parsear_documento(DOC).unwrap();
+        let svg = doc.a_svg();
+        let recuperado = parsear_documento(&svg).unwrap();
+        assert_eq!(
+            recuperado.digest_hex(),
+            doc.digest_hex(),
+            "svg:\n{svg}\nabstenciones: {:?}",
+            recuperado.abstenciones
+        );
+        let desde_html = parsear_documento(&doc.a_html()).unwrap();
+        // El HTML envuelve en html/body: el svg interior parsea igual
+        // si se extrae; aquí basta que no aborte y conserve nodos.
+        assert!(desde_html.buscar("barra").is_some() || desde_html.nodos.len() >= 1);
+        // Editor: variable y texto con undo exacto.
+        let mut editor = EditorWeb::nuevo(doc.clone());
+        let d0 = editor.documento.digest_hex();
+        editor
+            .aplicar(OperacionWeb::FijarVariable {
+                nombre: "acento".into(),
+                valor: Some("#00ff00".into()),
+            })
+            .unwrap();
+        assert_ne!(editor.documento.digest_hex(), d0);
+        assert!(editor.deshacer());
+        assert_eq!(editor.documento.digest_hex(), d0);
+        assert!(editor.rehacer());
+        assert_eq!(editor.documento.variable("acento"), Some("#00ff00"));
+    }
+
+    #[test]
+    fn layout_flex_y_grid() {
+        let doc = parsear_documento(
+            r##"<svg width="400" height="200">
+              <g id="fila" style="display:flex;gap:10;padding:20;justify-content:space-between;align-items:center">
+                <rect id="a" x="0" y="0" width="50" height="40" fill="red"/>
+                <rect id="b" x="0" y="0" width="50" height="80" fill="blue"/>
+                <rect id="c" x="0" y="0" width="50" height="40" fill="lime"/>
+              </g>
+              <g id="rejilla" style="display:grid;grid-template-columns:repeat(2, 1fr);gap:10;padding:10">
+                <rect id="d" x="0" y="0" width="30" height="30" fill="red"/>
+                <rect id="e" x="0" y="0" width="30" height="30" fill="blue"/>
+                <rect id="f" x="0" y="0" width="30" height="30" fill="lime"/>
+              </g>
+            </svg>"##,
+        )
+        .unwrap();
+        let cuadro = doc.evaluar(0);
+        let pos = |id: &str| match cuadro
+            .primitivas
+            .iter()
+            .find(|p| matches!(p, PrimitivaIr::Poligono { id: i, .. } if i == id))
+            .unwrap()
+        {
+            PrimitivaIr::Poligono { puntos, .. } => puntos[0],
+            _ => unreachable!(),
+        };
+        // Flex: padding 20, space-between en 400 -> a en 20, c en 330;
+        // align center en 200 -> a y=(200-40)/2=80, b y=60.
+        assert_eq!(pos("a"), [20.0, 80.0]);
+        assert_eq!(pos("c")[0], 330.0);
+        assert_eq!(pos("b")[1], 60.0);
+        // Grid 2 col: d en (10,10), e en x=10+185+10=205, f segunda fila y=50.
+        assert_eq!(pos("d"), [10.0, 10.0]);
+        assert_eq!(pos("e")[0], 205.0);
+        assert_eq!(pos("f"), [10.0, 50.0]);
+    }
+
+    #[test]
+    fn js_aislado_rechaza_no_determinista_y_presupuesto() {
+        for (fuente, codigo) in [
+            (
+                r#"<svg width="10" height="10"><script type="text/edit-js">let x = Math.random();</script></svg>"#,
+                "JS_NO_DETERMINISTA",
+            ),
+            (
+                r#"<svg width="10" height="10"><script>let x = 1;</script></svg>"#,
+                "SCRIPT_NO_SOPORTADO",
+            ),
+            (
+                r#"<svg width="10" height="10"><rect id="r" width="1" height="1" fill="var(--nope)"/></svg>"#,
+                "VARIABLE_NO_DEFINIDA",
+            ),
+            (
+                r##"<svg width="10" height="10"><use href="#fantasma"/></svg>"##,
+                "COMPONENTE_NO_DEFINIDO",
+            ),
+        ] {
+            // Math.random solo falla al ejecutar; el resto al parsear.
+            match parsear_documento(fuente) {
+                Ok(doc) => {
+                    let err = doc.evaluar_racional(0, 60, 1).unwrap_err();
+                    assert_eq!(err.codigo, codigo, "{fuente}");
+                }
+                Err(err) => assert_eq!(err.codigo, codigo, "{fuente}"),
+            }
+        }
+        let doc = parsear_documento(
+            r#"<svg width="10" height="10"><script type="text/edit-js">while (true) { let x = 1; }</script></svg>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            doc.evaluar_racional(0, 60, 1).unwrap_err().codigo,
+            "JS_PRESUPUESTO"
+        );
+        // Funciones y bucles del subconjunto.
+        let doc = parsear_documento(
+            r##"<svg width="100" height="100"><rect id="r" x="0" y="0" width="10" height="10" fill="red"/>
+            <script type="text/edit-js">
+              function suma(n) { let s = 0; for (let i = 1; i <= n; i++) { s += i; } return s; }
+              nodo("r").x = suma(4);
+            </script></svg>"##,
+        )
+        .unwrap();
+        let mutado = doc.ejecutar_scripts(0, 60, 1).unwrap();
+        match &mutado.buscar("r").unwrap().forma {
+            FormaIr::Rect { x, .. } => assert_eq!(*x, 10.0),
             otra => panic!("{otra:?}"),
         }
     }

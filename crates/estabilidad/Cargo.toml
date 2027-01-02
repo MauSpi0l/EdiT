@@ -14,3 +14,4 @@ path = "src/main.rs"
 douno-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+douno-motion-graphics = { path = "../motion-graphics" }

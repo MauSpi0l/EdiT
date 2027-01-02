@@ -29,9 +29,9 @@ pub use cola_entrega::{
     ColaEntrega, EstadoTrabajo, InformeCola, ProgresoCola, TrabajoEntrega,
 };
 pub use consumidor::{
-    ConsumoParams, ReciboConsumo, SalidaExport, TrabajoColaParams, aplicar_preview_rgb8,
+    ArtefactoWeb, ConsumoParams, ReciboConsumo, SalidaExport, TrabajoColaParams, aplicar_preview_rgb8,
     aplicar_salida_export,
-    consumir_params, cuadro_preview_en_muestra, cuadro_vfr_en_muestra,
+    consumir_params, cuadro_preview_en_muestra, cuadro_vfr_en_muestra, fusionar_opciones,
     entregar_cola_desde_params, entregar_cola_desde_params_con_control,
     entregar_desde_params, entregar_desde_params_con_control, render_con_params,
 };

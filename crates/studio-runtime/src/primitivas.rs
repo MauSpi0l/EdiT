@@ -47,7 +47,7 @@ pub const CLASES_CLIP: [&str; 6] = [
 /// Clases atadas a un item gráfico (título/composición), sin fuente de
 /// medio: el item es la identidad y su duración acota los keyframes.
 pub const CLASES_GRAFICO: [&str; 1] = ["title_keyframes"];
-pub const CLASES_SECUENCIA: [&str; 26] = [
+pub const CLASES_SECUENCIA: [&str; 27] = [
     "audio_cleanup",
     "transition",
     "style_reference",
@@ -101,6 +101,20 @@ pub const CLASES_SECUENCIA: [&str; 26] = [
     // Efecto plugin WASM aislado (ver `plugin_wasm_journal`):
     // multi-instancia; journalado y ejecutado en entrega.
     "plugin_wasm",
+    // Pieza imagen↔código↔web (ver `imagen_web`): multi-instancia;
+    // su consumidor de capas ya existía en `panel::capas_de_registros`
+    // pero la clase no estaba en el journal, así que `op_pieza`
+    // producía un registro que `validar` rechazaba como desconocido.
+    "imagen_web",
+    // NOTA conexión total (2027-01-02): no hay clase `comp_espacial`
+    // en 9d4fe3d (ni tipo payload ni consumidor; venía sucia en la
+    // rama fase4). No se inventa una clase fantasma: la composición
+    // espacial entra hoy por ECAP `comp.escena`/`comp.direccion`/
+    // `comp.rama` sobre params motion/3d/vfx que el consumidor ya
+    // compone. Si la clase llega, se añade aquí con su payload,
+    // su brazo en `validar_payload`, fila de catálogo y vía en
+    // `catalogo_aplicar` en el mismo gesto (los tests de contrato
+    // lo exigen).
 ];
 
 /// Ámbito de una clase del journal, derivado de las enumeraciones
@@ -1206,7 +1220,7 @@ fn validar_payload(r: &Registro, frames: Option<u64>) -> Result<()> {
             let p: PistaSubtitulos = serde_json::from_value(r.payload.clone())?;
             validar_pista(&p)?;
         }
-        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "forma_rapida" | "splats" | "plugin_wasm" => {
+        "solid" | "humo_titulo" | "motion_template" | "expression" | "scene3d" | "cuentagotas" | "estilo_animado" | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio" | "composicion_html" | "video_3d" | "forma_rapida" | "splats" | "plugin_wasm" | "imagen_web" => {
             crate::panel::validar_payload(&r.clase, &r.payload)?;
         }
         "motor" => {
@@ -2553,6 +2567,7 @@ fn opciones_nativas_interna(
         pipeline_color: crate::timeline_color::pipeline_render(d)?,
         plugins_wasm: crate::plugin_wasm_journal::capas_de_registros(&registros, cuadros)?,
         capas_splats: crate::superficie_splats::capas_de_registros(&registros, cuadros)?,
+        composiciones: crate::comp_espacial::composiciones_de_registros(&registros, cuadros)?,
         ..Default::default()
     };
     let mut loudness_limpieza: Option<ObjetivoLoudness> = None;
@@ -3103,6 +3118,101 @@ fn opciones_nativas_interna(
                 }
                 opciones.capas_motion.extend(escena.layers);
             }
+        }
+    }
+    // I-03 puente central de autoridad: los params ECAP
+    // journalados (project_ecap/MCP) se consumen con el mismo
+    // consumidor del puente y se fusionan en estas opciones: lo
+    // que el agente haga por ECAP aparece en la entrega del
+    // programa y en el preview de secuencia, no solo si entrega
+    // el puente HTML. `ref_pieza` se resuelve contra los
+    // registros journal (imagen_web/comp_espacial) verificando el
+    // digest aprobado; digest que no casa = abstención nombrada.
+    {
+        let params_ecap = crate::params_ecap::params(d)?;
+        if !params_ecap.is_empty() {
+            let mut params = params_ecap;
+            let mut recibo_ref = douno_export::ReciboConsumo::default();
+            for (clave, valor) in params.iter_mut() {
+                let clase = if clave.starts_with("img|proyecto|pieza:") {
+                    Some("imagen_web")
+                } else if clave.starts_with("comp|proyecto|escena:") {
+                    Some("comp_espacial")
+                } else {
+                    None
+                };
+                let Some(clase) = clase else { continue };
+                let douno_core::ParamValue::Text { v } = valor else {
+                    continue;
+                };
+                let Ok(j) = serde_json::from_str::<serde_json::Value>(v) else {
+                    continue;
+                };
+                let Some(ref_id) = j.get("ref_pieza").and_then(|x| x.as_str()) else {
+                    continue;
+                };
+                let digest_ref = j.get("digest").and_then(|x| x.as_str()).unwrap_or("");
+                match registros
+                    .iter()
+                    .find(|r| r.clase == clase && r.id == ref_id && r.enabled)
+                {
+                    Some(r) if r.digest.eq_ignore_ascii_case(digest_ref) => {
+                        *v = r.payload.to_string();
+                        recibo_ref.ok(
+                            clave,
+                            &format!(
+                                "ref_pieza resuelta contra el registro journal {clase} «{ref_id}» (digest aprobado verificado)"
+                            ),
+                        );
+                    }
+                    Some(r) => recibo_ref.abst(
+                        clave,
+                        &format!(
+                            "ref_pieza «{ref_id}»: digest no casa con el registro {clase} ({}…); no se aplica otra pieza en silencio",
+                            &r.digest[..12.min(r.digest.len())]
+                        ),
+                    ),
+                    None => recibo_ref.abst(
+                        clave,
+                        &format!(
+                            "ref_pieza «{ref_id}»: sin registro {clase} habilitado en el journal"
+                        ),
+                    ),
+                }
+            }
+            // Proyecto core mínimo con el perfil de la secuencia:
+            // consumir_params solo lee profile/params/tracks.
+            let proyecto = douno_core::Project {
+                schema: douno_core::SCHEMA,
+                seed: 0,
+                tone: original.map(|o| o.tone.clone()).unwrap_or_default(),
+                profile: d.sequence.profile.clone(),
+                music: std::path::PathBuf::new(),
+                music_map: douno_core::MusicMap {
+                    schema: douno_core::SCHEMA,
+                    hash: String::new(),
+                    analyzer: "params-ecap".into(),
+                    sample_rate: douno_core::SR,
+                    duration: 0,
+                    bpm: None,
+                    confidence: 0.0,
+                    meter_candidate: None,
+                    beats: vec![],
+                    energy: vec![],
+                    sections: vec![],
+                },
+                assets: vec![],
+                tracks: vec![],
+                commands: vec![],
+                notes: vec![],
+                params,
+            };
+            let consumo = douno_export::consumir_params(&proyecto);
+            let mut recibo = consumo.recibo;
+            recibo.aplicados.extend(recibo_ref.aplicados);
+            recibo.abstenciones.extend(recibo_ref.abstenciones);
+            douno_export::fusionar_opciones(&mut opciones, consumo.opciones, &mut recibo);
+            opciones.recibo_params = Some(recibo);
         }
     }
     match (opciones.loudness, loudness_limpieza) {

@@ -101,9 +101,24 @@ fn tools()->Value{json!({"tools":[
 ]})}
 
  // Scope is selected by the local operator at startup, never by RPC arguments.
- struct ProjectScope{journal:std::path::PathBuf,allow_edits:bool,pending:Option<(String,crate::commands::Request)>,ecap_calls:u64,ecap_req_b:u64,ecap_resp_b:u64}
+ struct ProjectScope{journal:std::path::PathBuf,allow_edits:bool,pending:Option<(String,crate::commands::Request)>,ecap_calls:u64,ecap_req_b:u64,ecap_resp_b:u64,ledger:douno_core::token_ledger::TokenLedger}
  impl ProjectScope{
- fn open(path:&std::path::Path,allow_edits:bool)->Result<Self>{let journal=std::fs::canonicalize(path)?;crate::commands::status(&journal)?;Ok(Self{journal,allow_edits,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0})}
+ fn open(path:&std::path::Path,allow_edits:bool)->Result<Self>{let journal=std::fs::canonicalize(path)?;crate::commands::status(&journal)?;
+ // Libro integral de tokens nativo (paridad con el puente):
+ // persistido junto al journal, sobrevive a la sesion MCP.
+ let ledger=std::fs::read(journal.join("token-ledger.json")).ok()
+  .and_then(|b|serde_json::from_slice::<douno_core::token_ledger::TokenLedger>(&b).ok())
+  .unwrap_or_else(||douno_core::token_ledger::TokenLedger::nuevo("proyecto","sesion-nativa"));
+ Ok(Self{journal,allow_edits,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0,ledger})}
+ fn guardar_ledger(&self){
+  // Escritura atomica tmp+rename; si falla, el libro de sesion
+  // sigue en memoria y budget.get lo declara en su nota.
+  let destino=self.journal.join("token-ledger.json");
+  let tmp=self.journal.join("token-ledger.json.tmp");
+  if let Ok(b)=serde_json::to_vec(&self.ledger){
+   if std::fs::write(&tmp,&b).is_ok(){let _=std::fs::rename(&tmp,&destino);}
+  }
+ }
  fn path(&self)->Result<&std::path::Path>{if std::fs::canonicalize(&self.journal)?!=self.journal{return Err("Journal scope changed".into())}Ok(&self.journal)}
  fn status(&self,args:Value)->Result<Value>{
  if args!=json!({}){return Err("Expected empty arguments".into())}
@@ -172,8 +187,15 @@ fn tools()->Value{json!({"tools":[
   };
   let salida=|scope:&mut Self,c:&str,v:Value|->Result<Value>{
    let v=envolver(c,v);
+   let resp_b=serde_json::to_vec(&v)?.len() as u64;
    scope.ecap_calls+=1;scope.ecap_req_b+=req_b;
-   scope.ecap_resp_b+=serde_json::to_vec(&v)?.len() as u64;
+   scope.ecap_resp_b+=resp_b;
+   // Libro integral por fase, misma clasificacion que el puente.
+   use douno_core::token_ledger::Fase;
+   let fase=match c{"perception.get"=>Fase::PercepcionTexto,
+    "budget.get"|"budget.usage"=>Fase::Reporte,_=>Fase::Ecap};
+   scope.ledger.registrar_texto(fase,c,req_b,resp_b);
+   scope.guardar_ledger();
    Ok(v)
   };
   // ---- plan atómico de mutaciones ECAP (1 revisión, como el puente)
@@ -232,18 +254,54 @@ fn tools()->Value{json!({"tools":[
     "budget.get"=>{
      let limite=match params.get("budget|proyecto|tk_max"){
       Some(douno_core::ParamValue::Num{v})=>Some(*v as u64),_=>None};
-     let tk=|b:u64|b/4;
-     let total_tk=tk(self.ecap_req_b+self.ecap_resp_b);
+     let l=&self.ledger;
+     use douno_core::token_ledger::Fase;
+     let fases:Vec<Value>=Fase::TODAS.iter()
+      .map(|f|(*f,l.totales(*f))).filter(|(_,t)|t.calls>0)
+      .map(|(f,t)|json!([f.clave(),t.calls,t.req_b,t.resp_b,t.bytes(),t.tk_texto,t.tk_media,t.tk()]))
+      .collect();
      let mut v=json!({"ok":1,"calls":self.ecap_calls,
-      "req_b":self.ecap_req_b,"req_tk":tk(self.ecap_req_b),
-      "resp_b":self.ecap_resp_b,"resp_tk":tk(self.ecap_resp_b),
-      "tk_max":limite,"total_tk":total_tk,
-      "nota":"~tk=bytes/4 aprox; contadores de esta sesion MCP project_ecap (puente: persistidos de sesion IA); tk_max journalado en params"});
+      "req_b":self.ecap_req_b,"req_tk":self.ecap_req_b/4,
+      "resp_b":self.ecap_resp_b,"resp_tk":self.ecap_resp_b/4,
+      "tk_max":limite,"total_tk":l.tk_total(),
+      "proyecto":l.proyecto,"sesion":l.sesion,
+      "medido_tk":l.tk_medido(),"razonamiento_tk":l.usage_razonamiento_tk,
+      "total_parcial":if l.total_parcial(){1}else{0},
+      "usage":{"reportes":l.usage_reportes,"input_tk":l.usage_input_tk,
+       "output_tk":l.usage_output_tk,"razonamiento_tk":l.usage_razonamiento_tk,
+       "estado":if l.usage_reportes==0{"sin_reportar"}else{"reportado"}},
+      "fases_f":"[fase,calls,req_b,resp_b,bytes,tk_texto,tk_media,tk]",
+      "fases":fases,
+      "formulas":{"texto":douno_core::token_ledger::FORMULA_TEXTO,
+       "imagen":douno_core::token_ledger::FORMULA_IMAGEN,
+       "audio":douno_core::token_ledger::FORMULA_AUDIO,
+       "total":douno_core::token_ledger::REGLA_TOTAL},
+      "compacto":l.reporte_compacto(),
+      "nota":"libro integral nativo persistido en token-ledger.json junto al journal, hasta la llamada anterior; esta respuesta cuenta como reporte; tk_max journalado en params; medido y razonamiento declarado siempre separados (sin reporte = sin_reportar, total parcial)"});
      if let Some(max)=limite{
-      v["resto_tk"]=json!(max.saturating_sub(total_tk));
-      v["sobre_limite"]=json!(if total_tk>max{1}else{0});
+      v["resto_tk"]=json!(max.saturating_sub(l.tk_total()));
+      v["sobre_limite"]=json!(if l.tk_total()>max{1}else{0});
      }
      return salida(self,c,v);
+    }
+    "budget.usage"=>{
+     // Usage declarado por el agente (su proveedor); solo el
+     // razonamiento suma al integral, nunca inventado.
+     let u=a.get("usage").unwrap_or(a);
+     let num=|ks:&[&str]|ks.iter().find_map(|k|u.get(*k)).and_then(|x|x.as_u64());
+     let usage=douno_core::token_ledger::UsageReportado{
+      input_tk:num(&["input_tk","input"]),output_tk:num(&["output_tk","output"]),
+      razonamiento_tk:num(&["razonamiento_tk","reasoning_tk","razonamiento"]),
+      fuente:u.get("fuente").or_else(||u.get("source"))
+       .and_then(|x|x.as_str()).unwrap_or("").to_string()};
+     return match self.ledger.registrar_usage("budget.usage",usage){
+      Ok(_)=>{self.guardar_ledger();
+       salida(self,c,json!({"ok":1,"registrado":1,
+        "compacto":self.ledger.reporte_compacto(),
+        "total_tk":self.ledger.tk_total(),
+        "nota":"solo razonamiento suma al integral; input/output se guardan para contrastar"}))},
+      Err(e)=>salida(self,c,json!({"ok":0,"e":e})),
+     };
     }
     _=>{}
    }
@@ -303,7 +361,7 @@ fn tools()->Value{json!({"tools":[
   }
   // ---- mutaciones (ECAP compartido + ricas nativas org/ref/ex n-v)
   const MUT_NATIVO:&[&str]=&["org.tag","org.save","ref.profile","ex.out"];
-  let mutacion_ok=|c:&str|ecap::ECAP_MUT.contains(&c)||MUT_NATIVO.contains(&c);
+  let mutacion_ok=|c:&str|ecap::es_mutacion_ecap(c)||MUT_NATIVO.contains(&c);
   if lista.iter().any(|(c,_)|!mutacion_ok(c.as_str())){
    let desconocida=lista.iter().map(|(c,_)|c.clone())
     .find(|c|!mutacion_ok(c.as_str())).unwrap();
@@ -480,7 +538,7 @@ fn tools()->Value{json!({"tools":[
  a.push(json!({"name":"project_catalog","description":"Catalogo unico MCP compartido con el puente ECAP: ops por departamento (ed/co/au/mo/vx/d3/ex), permiso, superficie ejecutable o abstencion nombrada, rangos, color sdr|hdr|hdr_advanced, reglas lock/undo/redo y digest del contrato.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
  a.push(json!({"name":"project_status","description":"Read bound journal revision and track items as compact rows [id,start,end,locked,source_sha256,source_start,effects_n], undo/redo depths and contract digest. No file paths accepted.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
  a.push(json!({"name":"project_perception","description":"Percepcion selectiva lv0..6 del journal ligado con media efectiva para agente multimodal: lv3/4 frames representativos como content blocks image PNG reales del proof compuesto, lv5 fragmento (secuencia de frames + audio WAV de la mezcla) como content blocks image+audio, lv6 ambos; presupuesto media_bytes (max 1048576, media:false apaga, frag_s 1..8) con manifiesto media{bytes,tokens_est,sha256} en el texto. Ademas estructura/cortes, loudness+beats medidos, entidades desde titulos/efectos reales, transcripcion solo desde cues existentes; sin insumo, abstencion nombrada en abs[].","inputSchema":{"type":"object","additionalProperties":false,"required":["lv"],"properties":{"lv":{"type":"integer","minimum":0,"maximum":6},"tgt":{"type":"string","maxLength":128},"at":{"type":"integer","minimum":0,"maximum":432000},"media":{"type":"boolean"},"media_bytes":{"type":"integer","minimum":0,"maximum":1048576},"frag_s":{"type":"integer","minimum":1,"maximum":8}}},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}));
- a.push(json!({"name":"project_ecap","description":"ECAP nativo, misma semantica que edit_ecap del puente (douno_core::ecap, contrato compartido): {c,a,base_rev?,dry_run?} o plan atomico {ops:[{c,a}],base_rev}. intent.set/get (meta+protegidos), mem.set/get (creativa|audiovisual|operativa), eval.q (Q dim22, store=1 journala), au.voice (Kokoro abierto: catalogo 20 en project_catalog voces o cualquier id/mezcla/emocion/acento/extra sin rechazar tipos de voz; journala voz|tgt|* y con texto/out sintetiza WAV+recibo, fallback formantes declarado sin modelo), ref.profile/set/get rico medido desde asset registrado, org.tag/save/query (rating/tags/colecciones/duplicados, asset=sha256), ex.out (n/v journala export; out entrega real local en entregas/ con recibo, va solo, draft abstiene), sem/plan/research/budget/rev.delta/perception.get/cap.require/exec.log. Mutaciones journalan params en 1 revision con undo exacto; exigen base_rev actual y ediciones habilitadas por el operador; protegida/sin cambio = abstencion nombrada sin revision.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"c":{"type":"string","maxLength":64},"a":{"type":"object"},"ops":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["c"],"properties":{"c":{"type":"string","maxLength":64},"a":{"type":"object"}}}},"base_rev":{"type":"integer","minimum":0},"dry_run":{"type":"boolean"}}},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}));
+ a.push(json!({"name":"project_ecap","description":"ECAP nativo, misma semantica que edit_ecap del puente (douno_core::ecap, contrato compartido): {c,a,base_rev?,dry_run?} o plan atomico {ops:[{c,a}],base_rev}. intent.set/get (meta+protegidos), mem.set/get (creativa|audiovisual|operativa), eval.q (Q dim22, store=1 journala), au.voice (Kokoro abierto mexicano es-MX: catalogo 57 en project_catalog voces o cualquier id/mezcla/emocion/acento/extra sin rechazar tipos de voz; peso_rr=2 defecto R/rr pesada, modismos_mex, emocion centrada/intensidad; journala voz|tgt|* y con texto/out sintetiza WAV+recibo, fallback formantes declarado sin modelo), ref.profile/set/get rico medido desde asset registrado, org.tag/save/query (rating/tags/colecciones/duplicados, asset=sha256), ex.out (n/v journala export; out entrega real local en entregas/ con recibo, va solo, draft abstiene), sem/plan/research/budget/rev.delta/perception.get/cap.require/exec.log. Mutaciones journalan params en 1 revision con undo exacto; exigen base_rev actual y ediciones habilitadas por el operador; protegida/sin cambio = abstencion nombrada sin revision.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"c":{"type":"string","maxLength":64},"a":{"type":"object"},"ops":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["c"],"properties":{"c":{"type":"string","maxLength":64},"a":{"type":"object"}}}},"base_rev":{"type":"integer","minimum":0},"dry_run":{"type":"boolean"}}},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}));
  let id=json!({"type":"string","minLength":1,"maxLength":128});let frame=json!({"type":"integer","minimum":0,"maximum":432000});let delta=json!({"type":"integer","minimum":-432000,"maximum":432000});
  let sha=json!({"type":"string","pattern":"^[a-fA-F0-9]{64}$"});
  let typed=|desc:&str|json!({"type":["object","null"],"description":desc});
@@ -591,7 +649,7 @@ fn tools()->Value{json!({"tools":[
 /// (project_preview/project_commit), leidos del schema servido:
 /// la matriz de paridad los contrasta con el enum Edit real.
 pub(crate) fn ops_schema_nombres()->Vec<String>{
- let s=ProjectScope{journal:"unused".into(),allow_edits:true,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0};
+ let s=ProjectScope{journal:"unused".into(),allow_edits:true,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0,ledger:douno_core::token_ledger::TokenLedger::nuevo("test","test")};
  let tools=project_tools(Some(&s));
  let preview=tools["tools"].as_array().unwrap().iter().find(|t|t["name"]=="project_preview").unwrap();
  preview["inputSchema"]["properties"]["change"]["oneOf"][0]["properties"]["ops"]["items"]["oneOf"].as_array().unwrap()
@@ -600,7 +658,7 @@ pub(crate) fn ops_schema_nombres()->Vec<String>{
 /// Nombres de herramientas MCP nativas servidas con journal y
 /// ediciones habilitadas por el operador.
 pub(crate) fn herramientas_nombres()->Vec<String>{
- let s=ProjectScope{journal:"unused".into(),allow_edits:true,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0};
+ let s=ProjectScope{journal:"unused".into(),allow_edits:true,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0,ledger:douno_core::token_ledger::TokenLedger::nuevo("test","test")};
  project_tools(Some(&s))["tools"].as_array().unwrap().iter().map(|t|t["name"].as_str().unwrap().to_string()).collect()
 }
 fn rpc_error(id:Value,code:i32,message:&str)->Value{json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})}
@@ -669,13 +727,13 @@ fn serve_inner(mut scope:Option<ProjectScope>)->Result<()>{
 }
 
 #[cfg(test)]mod scope_tests{use super::*;
-#[test]fn no_implicit_write_tools(){let s=ProjectScope{journal:"unused".into(),allow_edits:false,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0};assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),10);assert_eq!(project_tools(None)["tools"].as_array().unwrap().len(),4);let mut s=s;assert!(s.commit(json!({"preview_token":"x"})).is_err());s.allow_edits=true;assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),11);assert!(s.commit(json!({"preview_token":"x"})).is_err());}
+#[test]fn no_implicit_write_tools(){let s=ProjectScope{journal:"unused".into(),allow_edits:false,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0,ledger:douno_core::token_ledger::TokenLedger::nuevo("test","test")};assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),10);assert_eq!(project_tools(None)["tools"].as_array().unwrap().len(),4);let mut s=s;assert!(s.commit(json!({"preview_token":"x"})).is_err());s.allow_edits=true;assert_eq!(project_tools(Some(&s))["tools"].as_array().unwrap().len(),11);assert!(s.commit(json!({"preview_token":"x"})).is_err());}
 #[test]fn lock_changes_allowed_unified_contract(){let r:crate::commands::Request=serde_json::from_value(json!({"expected_revision":0,"request_id":"r","change":{"action":"edit","ops":[{"op":"set_locked","id":"x","locked":false}]}})).unwrap();assert!(check_edit(&r).is_ok());}
 #[test]fn catalogo_compartido_y_schema_departamentos(){
  let cat=contract_catalog();assert_eq!(cat["digest"],json!(douno_core::mcp_contract::digest()));
  let codigos:Vec<&str>=cat["ops"].as_array().unwrap().iter().map(|o|o[0].as_str().unwrap()).collect();
  for c in ["au.mix","mo.motion","vx.matte","d3.scene","co.program","perception.get","ed.media"]{assert!(codigos.contains(&c),"falta {c}");}
- let scope=ProjectScope{journal:"unused".into(),allow_edits:true,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0};
+ let scope=ProjectScope{journal:"unused".into(),allow_edits:true,pending:None,ecap_calls:0,ecap_req_b:0,ecap_resp_b:0,ledger:douno_core::token_ledger::TokenLedger::nuevo("test","test")};
  let tools=project_tools(Some(&scope));let texto=tools.to_string();
  for esperado in ["project_catalog","project_perception","set_mix","set_subtitle_cues","set_motion","set_scene_program","set_nodal_color","hdr_advanced","source_sha256","undo","432000"]{assert!(texto.contains(esperado),"schema sin {esperado}");}
  assert!(!texto.contains("54000"),"rango de frame divergente");
@@ -988,6 +1046,69 @@ mod ecap_paridad_tests{
   let rasgo=r["firma"]["rasgos"].as_array().unwrap().iter()
    .find(|x|x["clave"]=="loudness").unwrap();
   assert_eq!(rasgo["decision"],json!("descartar"),"{r}");
+  drop(scope);
+  std::fs::remove_dir_all(&raiz).unwrap();
+ }
+
+ /// Certificación fase5: MCP nativo -> journal -> preview/commit
+ /// -> percepción -> export, con research/sem estructurados,
+ /// ledger integral persistente y budget.usage (antes solo puente).
+ #[test]
+ fn fase5_certificacion_mcp_journal_preview_export(){
+  let (raiz,journal,sha)=journal_con_wav("fase5-cert");
+  let mut scope=ProjectScope::open(&journal,true).unwrap();
+  // Organización + research/sem estructurados journalados.
+  let r=scope.ecap(json!({"c":"org.tag","base_rev":1,"a":{"as":sha,"rating":5,"tag":"buena"}})).unwrap();
+  assert_eq!(r["r"],json!(2),"{r}");
+  let r=scope.ecap(json!({"c":"research.note","base_rev":2,"a":{
+   "titulo":"Ritmo fiesta","texto":"cortes en beat","fuente":"referencia usuario",
+   "conf":0.8,"decision":"adaptar","evidencia":[[0,90]]}})).unwrap();
+  assert_eq!(r["r"],json!(3),"{r}");
+  let r=scope.ecap(json!({"c":"research.get","a":{}})).unwrap();
+  assert_eq!(r["research"][0][0],json!("ritmo-fiesta"),"{r}");
+  let r=scope.ecap(json!({"c":"sem.set","base_rev":3,"a":{
+   "kind":"persona","nombre":"Karen","tgt":"proyecto","conf":0.9}})).unwrap();
+  assert_eq!(r["r"],json!(4),"{r}");
+  let r=scope.ecap(json!({"c":"sem.get","a":{"kind":"persona"}})).unwrap();
+  assert_eq!(r["sem"][0][2],json!("Karen"),"{r}");
+  // Voz abierta journalada (ningún tipo rechazado).
+  let r=scope.ecap(json!({"c":"au.voice","base_rev":4,"a":{
+   "catalogo_id":"douno-cine","emocion":"cinematografica","velocidad":0.95}})).unwrap();
+  assert_eq!(r["r"],json!(5),"{r}");
+  // Preview -> commit de una op de edición tipada + undo exacto.
+  let prev=scope.preview(json!({"expected_revision":5,"request_id":"fase5-rol",
+   "change":{"action":"edit","ops":[{"op":"define_role","id":"principal",
+    "label":{"name":"Principal","color":[200,40,40],"parent":null,"enabled":true}}]}})).unwrap();
+  let token=prev["preview_token"].as_str().unwrap().to_string();
+  let r=scope.commit(json!({"preview_token":token})).unwrap();
+  assert_eq!(r["receipt"]["revision"],json!(6),"{r}");
+  // Percepción lv0 medida sobre el journal real.
+  let r=scope.ecap(json!({"c":"perception.get","a":{"lv":0}})).unwrap();
+  assert_eq!(r["ok"],json!(1),"{r}");
+  // budget.usage + libro integral por fases.
+  let r=scope.ecap(json!({"c":"budget.usage","a":{
+   "input_tk":1000,"output_tk":200,"razonamiento_tk":300,"fuente":"proveedor-test"}})).unwrap();
+  assert_eq!(r["ok"],json!(1),"{r}");
+  let r=scope.ecap(json!({"c":"budget.get","a":{}})).unwrap();
+  assert_eq!(r["usage"]["estado"],json!("reportado"),"{r}");
+  assert_eq!(r["razonamiento_tk"],json!(300),"{r}");
+  assert_eq!(r["total_parcial"],json!(0),"{r}");
+  assert!(r["fases"].as_array().unwrap().iter()
+   .any(|f|f[0]==json!("ecap")),"{r}");
+  assert!(r["total_tk"].as_u64().unwrap()>300,"{r}");
+  let total=r["total_tk"].as_u64().unwrap();
+  // Export: dry-run declara ruta sin archivos; entrega sin vídeo
+  // abstiene nombrada (nunca éxito fingido).
+  let r=scope.ecap(json!({"c":"ex.out","base_rev":6,"dry_run":true,"a":{"out":"prog.mp4"}})).unwrap();
+  assert_eq!(r["dry"],json!(1),"{r}");
+  assert!(!journal.join("entregas/prog.mp4").exists());
+  // El ledger sobrevive a reabrir la sesión MCP.
+  drop(scope);
+  assert!(journal.join("token-ledger.json").exists());
+  let mut scope=ProjectScope::open(&journal,true).unwrap();
+  let r=scope.ecap(json!({"c":"budget.get","a":{}})).unwrap();
+  assert!(r["total_tk"].as_u64().unwrap()>=total,"{r}");
+  assert_eq!(r["usage"]["reportes"],json!(1),"{r}");
   drop(scope);
   std::fs::remove_dir_all(&raiz).unwrap();
  }

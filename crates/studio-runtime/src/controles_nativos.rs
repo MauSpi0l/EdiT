@@ -222,10 +222,17 @@ pub struct ControlGenAudio {
     pub tempo_bpm: f32,
     pub modo: String,
     pub semilla: u64,
-    // Voz.
+    // Voz (catálogo abierto: cualquier id, sin rechazar tipos).
     pub texto: String,
+    /// Voz del catálogo mexicano (57) o id libre: no se rechaza.
+    pub voz_id: String,
     pub emocion: String,
     pub velocidad: f32,
+    pub semitonos: f32,
+    /// Peso de R/rr mexicana pesada (defecto 2 = rɾ).
+    pub peso_rr: f64,
+    /// Modismos mexas con prosodia propia (defecto sí).
+    pub modismos_mex: bool,
     // Foley.
     pub efecto: String,
     pub superficie: String,
@@ -243,8 +250,12 @@ impl Default for ControlGenAudio {
             modo: "menor".into(),
             semilla: 1,
             texto: String::new(),
+            voz_id: "luma-citlali".into(),
             emocion: "neutra".into(),
             velocidad: 1.0,
+            semitonos: 0.0,
+            peso_rr: 2.0,
+            modismos_mex: true,
             efecto: "pasos".into(),
             superficie: "grava".into(),
             cantidad: 8,
@@ -288,25 +299,63 @@ impl ControlGenAudio {
                 "texto",
                 "Texto de la narración",
                 TipoCampo::TextoLargo,
-                "Lo que dice EdiT Voice, en español",
+                "Lo que dice EdiT Voice, en español mexicano",
+            ),
+            campo(
+                "voz_id",
+                "Voz (catálogo mexicano)",
+                TipoCampo::Texto,
+                "57 voces: luma-citlali, luma-xochitl, douno-rodrigo, douno-cuauhtemoc, luma-clara… o cualquier id libre, sin rechazos",
             ),
             campo(
                 "emocion",
-                "Emoción de la voz",
+                "Emoción de la voz (centrada)",
                 TipoCampo::Selector(&[
                     "neutra",
-                    "cinematografica",
-                    "publicitaria",
+                    "alegria",
+                    "tristeza",
+                    "confianza",
+                    "congruencia",
+                    "dramatica",
+                    "epica",
+                    "suspenso",
+                    "ternura",
                     "intima",
-                    "energica",
+                    "energia",
+                    "enojo",
+                    "miedo",
+                    "asombro",
+                    "calma",
+                    "solemne",
                 ]),
-                "Prosodia de la narración",
+                "Modo centrado: la identidad de la voz manda, no depende de una voz general",
+            ),
+            campo_experto(
+                "peso_rr",
+                "Peso de la R/rr mexicana",
+                TipoCampo::Deslizador { min: 0.0, max: 4.0 },
+                "2 = rɾ pesada y poderosa (perro/corre se siente); 0 simple, 1 r, 3 muy pesada",
+            ),
+            campo(
+                "modismos_mex",
+                "Modismos mexas",
+                TipoCampo::Interruptor,
+                "Qué onda, órale, ándale, ahorita, tantito… con prosodia fresca propia",
             ),
             campo_experto(
                 "velocidad",
                 "Velocidad de la voz",
                 TipoCampo::Deslizador { min: 0.5, max: 2.0 },
                 "1 es natural",
+            ),
+            campo_experto(
+                "semitonos",
+                "Semitonos de la voz",
+                TipoCampo::Deslizador {
+                    min: -12.0,
+                    max: 12.0,
+                },
+                "0 es el tono propio de la voz elegida",
             ),
             campo(
                 "efecto",
@@ -368,7 +417,13 @@ impl ControlGenAudio {
                 if !self.velocidad.is_finite() || !(0.5..=2.0).contains(&self.velocidad) {
                     return Err(err("EdiT Voice: velocidad fuera de 0,5–2"));
                 }
+                if !self.semitonos.is_finite() || !(-12.0..=12.0).contains(&self.semitonos) {
+                    return Err(err("EdiT Voice: semitonos fuera de -12–12"));
+                }
                 controles.velocidad = self.velocidad;
+                if !self.peso_rr.is_finite() || !(0.0..=8.0).contains(&self.peso_rr) {
+                    return Err(err("EdiT Voice: peso_rr fuera de 0–8"));
+                }
                 PedidoGenAudio::Voz {
                     texto: self.texto.clone(),
                     controles,
@@ -377,9 +432,16 @@ impl ControlGenAudio {
                     // La emoción del control viaja libre en el
                     // perfil abierto (sin rechazar tipos de voz).
                     perfil: Some(serde_json::json!({
-                        "catalogo_id": "luma-clara",
+                        "catalogo_id": if self.voz_id.trim().is_empty() {
+                            "luma-citlali"
+                        } else {
+                            self.voz_id.trim()
+                        },
                         "velocidad": self.velocidad,
+                        "semitonos": self.semitonos,
                         "emocion": self.emocion,
+                        "peso_rr": self.peso_rr,
+                        "modismos_mex": self.modismos_mex,
                     })),
                 }
             }
@@ -1009,13 +1071,28 @@ mod tests {
         assert_eq!(dominio, "banda_sonora");
         let voz = ControlGenAudio {
             dominio: DominioSonido::Voz,
-            texto: "La fiesta comienza".into(),
+            texto: "Qué onda, Rosa corre tras el perro".into(),
             ..Default::default()
         };
-        assert!(matches!(
-            voz.pedido().unwrap(),
-            superficie_gen_audio::PedidoGenAudio::Voz { .. }
-        ));
+        // Superficie Audio mexicana por defecto: voz fresca
+        // Citlali, R/rr pesada peso_rr=2 y modismos mexas.
+        assert_eq!(voz.voz_id, "luma-citlali");
+        assert_eq!(voz.peso_rr, 2.0);
+        assert!(voz.modismos_mex);
+        match voz.pedido().unwrap() {
+            superficie_gen_audio::PedidoGenAudio::Voz { perfil, .. } => {
+                let perfil = perfil.expect("perfil abierto");
+                assert_eq!(perfil["catalogo_id"], serde_json::json!("luma-citlali"));
+                assert_eq!(perfil["peso_rr"], serde_json::json!(2.0));
+                assert_eq!(perfil["modismos_mex"], serde_json::json!(true));
+            }
+            otro => panic!("pedido de voz: {otro:?}"),
+        }
+        // Campos de voz en el control, sin jerga de backend.
+        let ids: Vec<&str> = ControlGenAudio::campos().iter().map(|c| c.id).collect();
+        for id in ["voz_id", "emocion", "peso_rr", "modismos_mex"] {
+            assert!(ids.contains(&id), "campo {id} fuera del control");
+        }
         let foley = ControlGenAudio {
             dominio: DominioSonido::Foley,
             ..Default::default()

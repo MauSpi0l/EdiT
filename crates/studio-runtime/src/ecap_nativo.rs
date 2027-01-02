@@ -326,6 +326,7 @@ pub fn org_query(
         "total": total, "assets": filas,
         "usos_cols": ["track_id", "item_id"],
         "duplicados": grupos, "colecciones": colecciones_de(params),
+        "subclips": douno_core::organizacion::subclips_params(params),
     }))
 }
 

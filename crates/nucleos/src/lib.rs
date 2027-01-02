@@ -48,6 +48,10 @@
 //! analítica encadenada y evaluación determinista; su catálogo
 //! declara el espacio Luma/DOUNO de cada acoplamiento.
 //!
+//! IR creativa unificada: [`ir_creativa`] grafos cooperativos por
+//! dominio con puertos tipados, canal paralelo lineal/no lineal
+//! complementario fuera del grafo y diario reversible.
+//!
 //! VFX nodal tipado, tracking por correlación con consenso de
 //! flujo e inpainting difusivo reversible: [`vfx_nodal`].
 //! Foto→geometría y Gaussian Splatting: [`foto3d`] silueta/profundidad
@@ -86,6 +90,7 @@ pub mod geometria;
 pub mod grafo_creativo;
 pub mod grafo_opt;
 pub mod inteligencia;
+pub mod ir_creativa;
 pub mod metricas;
 pub mod movimiento;
 pub mod particulas_pbr;

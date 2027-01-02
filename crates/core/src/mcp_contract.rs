@@ -17,7 +17,7 @@
 //! journal v2 `Edit` tipado): este módulo no ejecuta ni finge.
 
 /// Versión del contrato compartido. Sube cuando cambia el catálogo.
-pub const CONTRACT_V: u32 = 4;
+pub const CONTRACT_V: u32 = 5;
 /// Ops máximas por lote/plan en ambas superficies.
 pub const MAX_OPS: usize = 64;
 /// Presupuesto editorial: 2 h a 60 fps (Clock::MAX_SECONDS del nativo).
@@ -182,7 +182,7 @@ pub fn media_budget(enabled: bool, requested: Option<u64>) -> usize {
 pub const PARAM_DOMAINS: &[&str] = &[
     "color", "audio", "motion", "vfx", "3d", "export", "mezcla", "subtitulos", "meta", "intent",
     "memoria", "eval", "plan", "perception", "sem", "ref", "research", "cap", "budget", "rev",
-    "exec", "timeline", "proyecto", "voz",
+    "exec", "timeline", "proyecto", "voz", "ir", "img", "web", "gx", "cr", "engine", "comp",
 ];
 
 /// Rango numérico conocido por (dominio, nombre, mínimo, máximo,
@@ -365,7 +365,7 @@ pub const OPS: &[OpSpec] = &[
     op("au.adj", "au", Perm::Write, true, "aplica", "set_mix", "puente params gain_db/pan/lufs con rango; nativo mezcla canonica del documento"),
     op("au.bus", "au", Perm::Write, true, "aplica", "set_mix", "buses dialogue/music/effects/master, grafo de inserts (restauracion/reverb/true_peak/ganancia/eq/compresor/puerta), sends y automatizacion, stereo|5.1 en nativo"),
     op("au.mix", "au", Perm::Write, true, "-", "set_mix", "puente: mezcla por params au.bus, no el objeto Mix"),
-    op("au.voice", "au", Perm::Write, true, "aplica", "project_ecap", "EdiT Voice/Kokoro abierto: catalogo 26 perfiles (incl. graves/agudas naturales) (project_catalog voces) o cualquier catalogo_id/mezcla/emocion/acento/extra sin rechazar tipos de voz; journala params voz|tgt|* (mezcla/velocidad/semitonos/emocion) con undo y con texto/out sintetiza WAV+recibo (Kokoro-82M Apache-2.0 si el modelo esta instalado; si no, fallback formantes declarado en el recibo, nunca otra voz en silencio)"),
+    op("au.voice", "au", Perm::Write, true, "aplica", "project_ecap", "EdiT Voice/Kokoro abierto mexicano es-MX: catalogo 57 perfiles (frescas Citlali/Xochitl/Rodrigo/Cuauhtemoc, graves/agudas naturales) (project_catalog voces) o cualquier catalogo_id/mezcla/emocion/acento/extra sin rechazar tipos de voz; peso_rr=2 defecto (R/rr pesada poderosa rɾ, abierto), modismos_mex, emocion centrada/intensidad/pausas; journala params voz|tgt|* (mezcla/velocidad/semitonos/emocion/modo/peso_rr/modismos/dialecto) con undo y con texto/out sintetiza WAV+recibo (Kokoro-82M Apache-2.0 si el modelo esta instalado; si no, fallback formantes declarado en el recibo, nunca otra voz en silencio)"),
     // Motion / títulos
     op("mo.adj", "mo", Perm::Write, true, "aplica", "set_motion", "puente params; nativo Motion tipado+source_sha256"),
     op("mo.kf", "mo", Perm::Write, true, "aplica", "set_motion", "keyframes por canal en nativo (channels/curves)"),
@@ -377,7 +377,7 @@ pub const OPS: &[OpSpec] = &[
     op("fx.byp", "vx", Perm::Write, true, "aplica", "set_primitive_enabled", "primitivas/efectos habilitados en nativo"),
     op("fx.prim", "vx", Perm::Write, true, "-", "set_primitive|apply_primitive_plan|remove_primitive|move_primitive|duplicate_primitive", "registro tipado clase/item/source_sha256/payload/motivos/digest; clase abierta sin whitelist (voz/gen-audio incluidos), el motor valida cada clase; puente: clases via params fx/node/layer/obj"),
     op("co.timeline", "co", Perm::Write, true, "-", "set_timeline_color|remove_timeline_color|move_timeline_color|duplicate_timeline_color", "pila de color de secuencia tipada; puente co.adj params"),
-    op("mo.title", "mo", Perm::Write, true, "-", "move_title|set_title_style|remove_title_style", "puente: titulo por params mo.layer, sin codigo mo.title; nativo titulo tipado mover/estilo"),
+    op("mo.title", "mo", Perm::Write, true, "-", "move_title|delete_title|set_title_style|remove_title_style", "puente: titulo por params mo.layer, sin codigo mo.title; nativo titulo tipado mover/borrar/estilo"),
     op("ed.org", "ed", Perm::Write, true, "-", "reorder_video_track|move_dialogue_track|permute_video|stack_video|position_video|set_connection|set_primary_storyline|compact_track|ripple_range|move_video_policy", "organizacion tipada del documento; puente sin equivalente (params no reordenan el documento)"),
     op("ed.multicam", "ed", Perm::Write, true, "-", "camera_cuts|change_camera", "multicamara tipada; puente sin equivalente"),
     op("ed.subclip", "ed", Perm::Write, true, "-", "create_subclip|remove_subclip", "subclips tipados; puente sin equivalente"),
@@ -388,7 +388,7 @@ pub const OPS: &[OpSpec] = &[
     op("ed.replace", "ed", Perm::Write, true, "-", "replace_video", "reemplazar fuente del clip tipado (asset registrado); puente ed.rm+ed.ins"),
     op("ed.candidatos", "ed", Perm::Write, true, "-", "set_candidatos_montaje|evento_rama_montaje", "candidatos/ramas de montaje en el documento; puente plan/memoria ECAP no equivalen"),
     op("vx.node", "vx", Perm::Write, true, "aplica", "-", "puente params node:id tipo/cantidad/color/pluma o JSON -> efectos/fx_clip/grano; nativo grafo sin op Edit suelta; grafo VFX tipado journalado vfx|proyecto|grafo={nodos:[{id,operacion:{op,..},entradas}],salida} ejecutado por canal RGB lineal en preview/export; puertos imagen/mascara/escalar/trayectoria/profundidad/normal, solo entrada externa imagen se alimenta (profundidad/normal abstienen nombradas, no se inventan)"),
-    op("vx.matte", "vx", Perm::Write, true, "-", "set_graphic_matte|set_temporal_mask|set_projective_placement", "puente: sin matte tipado con evidencia sha"),
+    op("vx.matte", "vx", Perm::Write, true, "-", "set_graphic_matte|remove_graphic_matte|set_temporal_mask|set_projective_placement", "puente: sin matte tipado con evidencia sha"),
     // 3D
     op("d3.adj", "d3", Perm::Write, true, "aplica", "set_scene_program", "puente params; nativo programa de escena tipado"),
     op("d3.obj", "d3", Perm::Write, true, "aplica", "set_scene_program", "puente params obj:id primitiva/material/pos/escala o JSON -> escenas3d; nativo objetos en programa de escena; malla editable: seleccion {vertices,caras} validada + pila modificadores JSON [subdividir|extruir_cara|proporcional|bisel|espejo] no destructiva sobre la primitiva -> Geometria::Malla en preview/export; export glTF de pieza por CLI panel3d-gltf (primitivas convertidas declaradas en inventario, sin sobrescribir)"),
@@ -403,16 +403,16 @@ pub const OPS: &[OpSpec] = &[
     // ECAP: semantica compartida douno_core::ecap (puente edit_ecap,
     // nativo project_ecap); formas ricas b2 solo en el puente, que
     // tiene proyecto/assets para medir (ref.profile/research.get).
-    op("research.note", "ecap", Perm::Write, true, "aplica", "project_ecap", "puente: registro estructurado titulo/texto/fuente/conf/decision en params+memoria operativa (EdiT sin red, nunca proc=medido) o legado n/v; nativo: legado n/v journalado (douno_core::ecap)"),
+    op("research.note", "ecap", Perm::Write, true, "aplica", "project_ecap", "registro estructurado titulo/texto/fuente/conf/decision/evidencia en research|nota:<id>|rec+memoria operativa en ambas superficies (douno_core::ecap, EdiT sin red, nunca proc=medido) o legado n/v"),
     op("research.query", "ecap", Perm::Read, false, "lee", "project_ecap", "consulta compacta sobre memoria del proyecto; puente ordena research/ref(AV Signature)/sem estructurados + legado + catalogo, nativo hits params + catalogo; lo externo se registra con research.note"),
-    op("research.get", "ecap", Perm::Read, false, "lee", "-", "puente: registros research.* compactos o uno completo por id; nativo sin registros estructurados (research.query sobre params)"),
+    op("research.get", "ecap", Perm::Read, false, "lee", "project_ecap", "registros research.* compactos o uno completo por id en ambas superficies (douno_core::ecap); sin registros abstiene nombrado"),
     op("ref.profile", "ecap", Perm::Write, true, "aplica", "project_ecap", "AV Signature medida desde asset registrado en ambas superficies (ritmo/cortes/paleta/loudness/evidencias, rasgos adaptar/descartar) journalada troceada+memoria audiovisual, sin copiar contenido; sin material real abstiene nombrado"),
     op("ref.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "decision adaptar/descartar/observar por rasgo de firma (id+rasgo+decision) o legado n/v, en puente y nativo"),
     op("ref.get", "ecap", Perm::Read, false, "lee", "project_ecap", "firmas AV compactas, una completa por id, + params ref legados, en puente y nativo; puente con evidencia cacheada sha256 persistente (ev/have omite, ev_sha recupera verificado, misma cache unica de evidencias)"),
     op("intent.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "meta viva + campos + protegidos en params intent|proyecto|* en ambas; protegida abstiene en toda ruta"),
     op("intent.get", "ecap", Perm::Read, false, "lee", "project_ecap", "meta + protegidos y sus valores"),
-    op("sem.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "puente: persona/evento/relacion narrativa/objeto/accion/lugar/escena suministrados con procedencia/confianza/decision/evidencia temporal, o legado tgt/n/v; nativo: legado tgt/n/v; nunca inventadas"),
-    op("sem.get", "ecap", Perm::Read, false, "lee", "project_ecap", "puente: registros sem.* compactos filtrables (kind/decision/tgt) o uno completo por id + etiquetas legadas; nativo: params sem|*"),
+    op("sem.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "persona/evento/relacion narrativa/objeto/accion/lugar/escena suministrados con procedencia/confianza/decision/evidencia temporal en sem|ent:<id>|rec+memoria creativa en ambas superficies (puente valida ademas que tgt clip/asset exista; nativo valida tgt ref: contra firma), o legado tgt/n/v; nunca inventadas"),
+    op("sem.get", "ecap", Perm::Read, false, "lee", "project_ecap", "registros sem.* compactos filtrables (kind/decision/tgt) o uno completo por id + etiquetas legadas en ambas superficies"),
     op("plan.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "goal+pasos en params plan|proyecto|*"),
     op("plan.get", "ecap", Perm::Read, false, "lee", "project_ecap", ""),
     op("cap.require", "ecap", Perm::Read, false, "lee", "project_catalog", "limites desde este contrato en ambas"),
@@ -422,8 +422,39 @@ pub const OPS: &[OpSpec] = &[
     op("eval.q", "ecap", Perm::Read, false, "lee", "project_ecap", "Q=wiI+wrR+wnN+weE+wtT-wcC, I..C o dims dim22 completos; store=1 journala eval|proyecto|q+q_detalle en ambas"),
     op("rev.delta", "ecap", Perm::Write, true, "aplica", "project_ecap", "direccion incremental: solo variables que cambian, protegidos abstienen sin allow_partial, sin cambio no journala; params color/audio/... en nativo no sustituyen el programa tipado de render"),
     op("budget.set", "ecap", Perm::Write, true, "aplica", "project_ecap", "tk_max en params budget|proyecto|tk_max en ambas; puente: sobre el limite integral mutaciones/percepcion lv>=2 se bloquean, lecturas y budget.set nunca"),
-    op("budget.get", "ecap", Perm::Read, false, "lee", "project_ecap", "puente: libro integral token_ledger por fase (catalogo/estado/delta/percepcion texto+media/plan/ecap/herramienta/razonamiento/reporte), formulas declaradas, reporte compacto y stats ev_cache, persistido; medido y razonamiento declarado siempre separados (sin reporte = sin_reportar, total parcial); nativo: tk_max journalado + contadores bytes/~tk de esta sesion MCP"),
-    op("budget.usage", "ecap", Perm::Write, false, "aplica", "-", "puente: usage declarado por el agente {input_tk?,output_tk?,razonamiento_tk?,fuente}; solo razonamiento suma al total integral, nunca inventado; nativo sin ledger de sesion IA"),
+    op("budget.get", "ecap", Perm::Read, false, "lee", "project_ecap", "puente: libro integral token_ledger por fase (catalogo/estado/delta/percepcion texto+media/plan/ecap/herramienta/razonamiento/reporte), formulas declaradas, reporte compacto y stats ev_cache, persistido; medido y razonamiento declarado siempre separados (sin reporte = sin_reportar, total parcial); nativo: mismo libro integral persistido en token-ledger.json junto al journal (fases ecap/percepcion/reporte de project_ecap) + tk_max journalado"),
+
+    // Fase 4: imagen/web/graficos/3D/Motion/VFX/ramas/motor/macros.
+    // Autoridad comun douno_core::esl_fase4 -> SetParam journalado en
+    // puente y nativo (project_ecap); consumidor preview/export con
+    // recibo (capas motion, grafo VFX, objetos 3D, motor, ramas).
+    op("img.trace", "img", Perm::Write, true, "aplica", "project_ecap", "imagen->capas declaradas por el agente (config img|tgt|trace:id + capas motion que componen); sin capas el recibo abstiene y con asset el trazado medido exige pieza_desde_imagen en la superficie: nunca se declara trazado medido sin medir"),
+    op("img.parts", "img", Perm::Write, true, "aplica", "project_ecap", "imagen en partes editables: registro img|tgt|parts:id + cada parte como capa motion independiente (mover/animar por separado)"),
+    op("img.pieza", "img", Perm::Write, true, "aplica", "project_ecap", "pieza imagen-codigo-web en img|proyecto|pieza:id, tres formas: payload inline <=32768 o ref_pieza+digest al registro journal imagen_web; JSON PiezaImagenWeb {start,end,svg}; o codigo/svg+inicio/fin/capas (con svg tambien web compilado+rango). Con svg el consumidor la hornea cuadro a cuadro como capas motion con reloj racional, con codigo compone sus capas, ref sin journal abstiene nombrada; null borra"),
+    op("comp.escena", "comp", Perm::Write, true, "aplica", "project_ecap", "escena de composicion espacial en comp|proyecto|escena:id, tres formas: payload inline o ref_pieza+digest al registro comp_espacial (motor espacial real como etapa final identica preview/export; ref sin journal abstiene nombrada); JSON ComposicionEspacial en composicion; o capas motion/objetos 3d declarados en 1 revision con grupo y registro. Sin insumo abstiene nombrando lo que falta; null borra"),
+    op("comp.direccion", "comp", Perm::Write, true, "aplica", "project_ecap", "direccion de la escena comp.escena:id: intencion/peso (registro direccion:id), objetivo/mood/energia (direccion semantica Q(x) en intent:id) o direccion de luz [x,y,z]+intensidad/ambiente (registro + grafo VFX reluz aproximado declarado); sin escena previa abstiene nombrada"),
+    op("comp.rama", "comp", Perm::Write, true, "aplica", "project_ecap", "rama de composicion: memoria de escena (escena/desde/nota en rama:id), rama espacial con ops sobre la escena, o rama desde escena/principal con foto de identidad del estado (conteo+hash, duplicada se rechaza); la rama de proyecto con delta es cr.*"),
+    op("web.compile", "web", Perm::Write, true, "aplica", "project_ecap", "HTML/SVG declarativo -> IR web propia sin navegador (web|proyecto|compilado:id + rango); el consumidor parsea con web_ir y compone primitivas como capas motion, abstenciones del parseo nombradas"),
+    op("web.export", "web", Perm::Write, true, "aplica", "project_ecap", "exporta la composicion web compilada como capas|html|json: artefacto real generado por el consumidor (bytes+sha256 en el recibo) y escrito junto a la salida en la entrega; sin web.compile previa abstiene, nunca ok sin artefacto"),
+    op("web.sync", "web", Perm::Write, true, "aplica", "project_ecap", "reloj racional de la composicion web (fps_num/fps_den + offset en cuadros, web|proyecto|sync:id): mismo fotograma en preview y export"),
+    op("gx.link", "gx", Perm::Write, true, "aplica", "project_ecap", "enlaza propiedad de una capa a otra (motion|layer:b|bind:prop=layer:a.prop); el consumidor resuelve el enlace al componer"),
+    op("gx.swap", "gx", Perm::Write, true, "aplica", "project_ecap", "intercambia posiciones x/y journaladas de dos capas en 1 revision; sin posiciones journaladas abstiene nombrando la capa"),
+    op("gx.group", "gx", Perm::Write, true, "aplica", "project_ecap", "grupo grafico: motion|proyecto|grupo:id {capas,opacidad} + marca grupo en cada capa; opacidad del grupo multiplica al componer"),
+    op("d3.depth", "d3", Perm::Write, true, "aplica", "project_ecap", "profundidad z del objeto (3d|obj:id|profundidad) aplicada sobre su pos en la escena del consumidor"),
+    op("d3.extrude", "d3", Perm::Write, true, "aplica", "project_ecap", "extruye una cara anadiendo extruir_cara a la pila de modificadores no destructiva del objeto (sin pisar la pila existente)"),
+    op("d3.material", "d3", Perm::Write, true, "aplica", "project_ecap", "material del objeto: nombre/color/metalness/roughness/opacidad/emisivo en 3d|obj:id|campo, consumido por la escena 3D"),
+    op("mo.bind", "mo", Perm::Write, true, "aplica", "project_ecap", "vincula propiedad Motion a otra capa o expresion (motion|layer:id|bind:prop); el consumidor resuelve layer:origen.prop al componer"),
+    op("vx.relight", "vx", Perm::Write, true, "aplica", "project_ecap", "reluz lambertiana: grafo VFX tipado con normal derivada del cuadro (gradiente de luma, aproximada y declarada en el recibo, no medida)"),
+    op("vx.occlude", "vx", Perm::Write, true, "aplica", "project_ecap", "oclusion/profundidad de campo: grafo VFX con profundidad derivada de luma (aproximada declarada) y desenfoque por |z-foco|"),
+    op("cr.branch", "cr", Perm::Write, true, "aplica", "project_ecap", "rama creativa con foto de identidad del estado (conteo+hash de params al ramificar) en cr|proyecto|rama:id; duplicada se rechaza"),
+    op("cr.compare", "cr", Perm::Read, false, "lee", "project_ecap", "compara dos ramas (origen, estado, hash al ramificar); rama ausente abstiene nombrada"),
+    op("cr.merge", "cr", Perm::Write, true, "aplica", "project_ecap", "fusiona el delta rama-base (base troceada al ramificar, cr.set escribe en la rama) sobre principal: claves tocadas en ambos = conflicto tipado sin pisar (fusion_parcial); inexistente o ya fusionada abstiene"),
+    op("engine.select", "engine", Perm::Write, true, "aplica", "project_ecap", "seleccion de motor auto|nativo|ffmpeg|craft|cpu|gpu (engine|proyecto|select): la ruta ejecutada de la entrega nativa es nativo-cpu y el recibo la declara; ffmpeg/craft/gpu abstienen nombrados en la puerta de render, sin fallback silencioso"),
+    op("macro.define", "ecap", Perm::Write, true, "aplica", "project_ecap", "macrooperacion nombrada: ops ESL/ECAP journalables guardadas en el proyecto (plan|macro:id|ops), sin anidar macros"),
+    op("macro.run", "ecap", Perm::Write, true, "aplica", "project_ecap", "expande la macro contra params simulados paso a paso y journala todo en 1 revision atomica (tope 64 comandos); invocar cuesta ~decenas de tokens frente a expandir a mano"),
+    op("macro.list", "ecap", Perm::Read, false, "lee", "project_ecap", "macros del proyecto con ops y tokens estimados invocar vs expandido (bytes/4 declarado)"),
+    op("ir.sistema", "ir", Perm::Write, true, "aplica", "project_ecap", "IR creativa unificada: params ir|proyecto|sistema=JSON SistemaCreativo (grafos cooperativos por dominio imagen_codigo/web/motion/vfx/escena3d/senales con puertos tipados unidad/rango, enlaces entre grafos, canal paralelo lineal/no lineal complementario fuera del grafo); consumidor comun preview/export (capas Motion/web/imagen, grafo VFX, escenas 3D, series de senales horneadas en opacidad, canal en luz lineal) con recibo por nodo; sistema invalido abstiene nombrado sin aplicar parcial del sistema; null borra; undo journal"),
+    op("budget.usage", "ecap", Perm::Write, false, "aplica", "project_ecap", "usage declarado por el agente {input_tk?,output_tk?,razonamiento_tk?,fuente} en ambas superficies; solo razonamiento suma al total integral, nunca inventado; sin reporte = sin_reportar"),
 ];
 
 /// Busca una operación por código estable.
@@ -494,7 +525,7 @@ mod tests {
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), OPS.len(), "codigos duplicados");
-        for dept in ["ed", "org", "co", "au", "mo", "vx", "d3", "ex", "jr", "perc", "ecap"] {
+        for dept in ["ed", "org", "co", "au", "mo", "vx", "d3", "ex", "jr", "perc", "ecap", "img", "web", "gx", "cr", "engine", "ir", "comp"] {
             assert!(OPS.iter().any(|o| o.dept == dept), "sin ops de {dept}");
         }
         // Audio/Motion/VFX/3D ejecutables en nativo, no solo params.

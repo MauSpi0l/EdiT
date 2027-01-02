@@ -19,6 +19,7 @@ pub mod curvas;
 pub mod diario;
 pub mod equivalencia;
 pub mod eventos;
+pub mod fase6;
 pub mod fuzz;
 pub mod metricas;
 pub mod modelo;
@@ -31,6 +32,7 @@ pub mod timeline_semantico;
 pub mod ui;
 pub mod ux_abstraccion;
 pub mod wasm_plugin;
+pub mod web_capas;
 pub mod web_ir;
 
 use std::fmt;

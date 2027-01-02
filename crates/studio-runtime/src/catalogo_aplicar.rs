@@ -101,7 +101,7 @@ pub fn via_de(clase: &str) -> Option<ViaCatalogo> {
         | "color_profesional" | "plantilla_escena" | "motion_mapa" | "motion_anuncio"
         | "composicion_html" | "video_3d" | "scene3d" | "forma_rapida" | "grafo_creativo"
         | "subtitle_track" | "audio_cleanup" | "motor" | "entrega_nativa" | "web_relieve"
-        | "plugin_wasm" => AplicaJournal,
+        | "plugin_wasm" | "imagen_web" | "comp_espacial" => AplicaJournal,
         // Viables con el archivo que la clase consume.
         "splats" | "raw_frontera" | "interop" | "intercambio_timeline" => AplicaConArchivo,
         // El formulario no basta: falta evidencia, vecindad, muestra
@@ -207,7 +207,7 @@ pub fn motivo_abstencion(clase: &str) -> Option<&'static str> {
             "la banda sonora y el Foley se generan en Controles · Sonido y entran como archivo en su pista editable; no es una operación del journal que este formulario pueda firmar"
         }
         "edit_voice" => {
-            "EdiT Voice/Kokoro se genera en Controles · Sonido (texto, perfil del catálogo de 26 o mezcla libre, emoción y velocidad) y por au.voice journalado; desde este formulario no se firma el WAV"
+            "EdiT Voice/Kokoro mexicano se genera en Controles · Sonido (texto, voz del catálogo de 57 —Citlali/Xóchitl/Rodrigo/Cuauhtémoc— o mezcla libre, emoción centrada, peso de R/rr y modismos mexas) y por au.voice journalado; desde este formulario no se firma el WAV"
         }
         "medicion" => {
             "la medición se lee en el inspector y en Color · Señal sobre tu material real; no hay nada que aplicar"
@@ -328,6 +328,8 @@ pub fn campos_de(clase: &str) -> &'static [CampoFormulario] {
             Duracion,
             Ruta("Archivo del efecto (vacío = ejemplo incluido)"),
         ],
+        "imagen_web" => &[Inicio, Duracion, TextoLargo("SVG editable (capas con id: fondo, acento…; vacío = plantilla)")],
+        "comp_espacial" => &[Inicio, Duracion, Texto("Objetivo de la composición")],
         "splats" => &[Inicio, Duracion, Ruta("Foto PPM (P6)")],
         "raw_frontera" => &[Ruta("Foto RAW (CR2/CR3, NEF, ARW, RAF, RW2, DNG)")],
         "interop" => &[Inicio, Duracion, Ruta("Modelo OBJ, glTF o .blend")],
@@ -396,6 +398,9 @@ pub fn formulario_para(clase: &str, ctx: &ContextoCatalogo) -> FormularioCatalog
             f.texto_largo =
                 "1\n00:00:01,000 --> 00:00:03,000\nHola\n\n2\n00:00:03,500 --> 00:00:05,000\nEsto es EdiT\n"
                     .into();
+        }
+        "imagen_web" => {
+            f.texto_largo = imagen_web::PLANTILLA_SVG.into();
         }
         "motor" => f.opcion = "auto".into(),
         "entrega_nativa" => f.opcion = "mp4_distribucion".into(),
@@ -900,6 +905,96 @@ fn construir(f: &FormularioCatalogo, ctx: &ContextoCatalogo) -> Result<commands:
             };
             edit(control.operacion(&id)?)
         }
+        "imagen_web" => {
+            let (inicio, fin) = rango(f, ctx)?;
+            let fps_num = if ctx.fps_num == 0 { 30 } else { ctx.fps_num };
+            let fps_den = if ctx.fps_den == 0 { 1 } else { ctx.fps_den };
+            if f.texto_largo.trim().is_empty() {
+                // Plantilla: imagen sintética propia vectorizada y
+                // sincronizada código↔SVG (misma ruta que una foto).
+                let (w, h) = (160usize, 90usize);
+                let mut rgb = vec![0u8; w * h * 3];
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = (y * w + x) * 3;
+                        let caja = (50..110).contains(&x) && (25..65).contains(&y);
+                        rgb[i..i + 3].copy_from_slice(if caja {
+                            &[228, 87, 46]
+                        } else {
+                            &[16, 16, 24]
+                        });
+                    }
+                }
+                let (pieza, _informe) = imagen_web::pieza_desde_imagen(
+                    &rgb,
+                    w,
+                    h,
+                    douno_edit_analysis::imagen_codigo::ConfigImagen::default(),
+                    16,
+                    4.0,
+                    inicio,
+                    fin,
+                    fps_num,
+                    fps_den,
+                    &douno_edit_analysis::imagen_codigo::SinOcr,
+                )?;
+                edit(imagen_web::op_pieza(&id, &pieza)?)
+            } else {
+                let svg = f.texto_largo.clone();
+                let doc =
+                    douno_edit_analysis::imagen_codigo::DocumentoImagen::desde_svg(&svg)
+                        .map_err(err)?;
+                edit(imagen_web::op_pieza(
+                    &id,
+                    &imagen_web::PiezaImagenWeb {
+                        start: inicio,
+                        end: fin,
+                        fps_num,
+                        fps_den,
+                        codigo: doc.a_codigo(),
+                        svg,
+                        residuo_codigo: None,
+                    },
+                )?)
+            }
+        }
+        "comp_espacial" => {
+            let (inicio, fin) = rango(f, ctx)?;
+            use douno_linear_render::espacial_fase4::*;
+            let mut escena = Scene::default();
+            escena.objects.push(Object::new("cubo", prim_box([1.4, 1.4, 1.4])));
+            escena.lights.push(Light::Directional {
+                dir: V3::new(-0.5, -1.0, -0.4),
+                color: [1.0, 0.95, 0.9],
+                intensity: 2.2,
+                shadow: true,
+            });
+            let mut comp = ComposicionEspacial {
+                nombre: id.clone(),
+                inicio,
+                fin,
+                opacidad: 1.0,
+                escena,
+                intent: None,
+                memoria: None,
+            };
+            let objetivo = if f.texto.trim().is_empty() {
+                "producto flotando".to_string()
+            } else {
+                f.texto.clone()
+            };
+            comp.dirigir(Intent {
+                objetivo,
+                sujeto: "cubo".into(),
+                mood: Mood::Producto,
+                energia: 0.6,
+                profundidad: 0.8,
+                duracion_frames: fin - inicio,
+                protegidos: vec![],
+            })
+            .map_err(|e| err(e.to_string()))?;
+            edit(comp_espacial::op_comp(&id, &comp)?)
+        }
         "splats" => {
             if f.ruta.trim().is_empty() {
                 return Err(err(
@@ -1051,7 +1146,7 @@ mod tests {
     #[test]
     fn clasificacion_cubre_todo_el_catalogo() {
         let catalogo = superficie_importar::catalogo_accionable();
-        assert_eq!(catalogo.len(), 50, "filas del catálogo vivo");
+        assert_eq!(catalogo.len(), 52, "filas del catálogo vivo");
         let (mut aplica, mut con_archivo, mut abstiene) = (0, 0, 0);
         for op in &catalogo {
             match via_de(&op.clase) {
@@ -1067,7 +1162,7 @@ mod tests {
             }
             assert!(!campos_de(&op.clase).is_empty() || op.clase == "audio_cleanup");
         }
-        assert_eq!((aplica, con_archivo, abstiene), (20, 4, 26));
+        assert_eq!((aplica, con_archivo, abstiene), (22, 4, 26));
         assert!(via_de("clase-inventada").is_none());
     }
 
@@ -1097,6 +1192,8 @@ mod tests {
             ("entrega_nativa", "entrega_nativa"),
             ("web_relieve", "scene3d"),
             ("plugin_wasm", "plugin_wasm"),
+            ("imagen_web", "imagen_web"),
+            ("comp_espacial", "comp_espacial"),
         ];
         for (clase, clase_journal) in esperada {
             let f = formulario_para(clase, &ctx());

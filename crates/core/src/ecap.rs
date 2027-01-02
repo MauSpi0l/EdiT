@@ -40,8 +40,9 @@ pub const INTENT_CAMPOS: &[&str] = &[
     "tipo",
 ];
 
-/// Mutaciones ECAP: journalan params en 1 revisión atómica.
-pub const ECAP_MUT: &[&str] = &[
+/// Mutaciones ECAP base (familias research/ref/intent/sem/plan/
+/// mem/budget/voz/rev/eval): journalan params en 1 revisión.
+const ECAP_MUT_BASE: &[&str] = &[
     "research.note",
     "ref.set",
     "intent.set",
@@ -53,6 +54,39 @@ pub const ECAP_MUT: &[&str] = &[
     "rev.delta",
     "eval.q",
 ];
+
+/// Mutaciones ECAP: journalan params en 1 revisión atómica.
+/// Derivada de `ECAP_MUT_BASE` + `esl_fase4::FASE4_MUT` en tiempo
+/// de compilación: una mutación fase 4 nueva entra sola en la
+/// puerta ECAP (puente, MCP nativo y `macro.define`, que valida
+/// contra esta lista) sin tocar una segunda lista a mano.
+pub const ECAP_MUT: &[&str] = &{
+    const N: usize = ECAP_MUT_BASE.len() + crate::esl_fase4::FASE4_MUT.len();
+    let mut lista = [""; N];
+    let mut i = 0;
+    while i < ECAP_MUT_BASE.len() {
+        lista[i] = ECAP_MUT_BASE[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < crate::esl_fase4::FASE4_MUT.len() {
+        lista[ECAP_MUT_BASE.len() + j] = crate::esl_fase4::FASE4_MUT[j];
+        j += 1;
+    }
+    lista
+};
+/// ¿Es `c` una mutación ECAP/ESL journalable en 1 revisión?
+/// Catálogo único derivado (base ∪ fase 4): puente, nativo y
+/// macros preguntan aquí.
+pub fn es_mutacion_ecap(c: &str) -> bool {
+    ECAP_MUT.contains(&c)
+}
+
+/// Todas las mutaciones del catálogo único, sin duplicados.
+pub fn mutaciones_ecap() -> Vec<&'static str> {
+    ECAP_MUT.to_vec()
+}
+
 
 /// Lecturas ECAP sobre params (sin base_rev, no journalan).
 /// `perception.get`, `cap.require`, `exec.log` y `budget.get`
@@ -66,6 +100,9 @@ pub const ECAP_READ: &[&str] = &[
     "mem.get",
     "eval.q",
     "research.query",
+    "research.get",
+    "cr.compare",
+    "macro.list",
 ];
 
 /// 22 dimensiones de evaluación ECAP agrupadas en I/R/N/E/T/C.
@@ -312,6 +349,320 @@ pub fn research_hits(params: &Params, q: &str) -> Vec<Value> {
     hits
 }
 
+// ------------------------------------------- registros estructurados
+// research/sem ricos: antes solo el puente los construía y el
+// nativo quedaba en legado n/v (research.get sin nativo). La forma
+// journalada es la misma en ambas superficies:
+// research|nota:<id>|rec y sem|ent:<id>|rec (JSON del registro
+// validado de av_signature) + resumen en la memoria del proyecto.
+
+fn slug_registro(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.chars().count() >= 48 {
+            break;
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() { "registro".into() } else { out }
+}
+
+fn evidencias_desde(a: &Value) -> Result<Vec<crate::av_signature::Evidencia>, String> {
+    use crate::av_signature::Evidencia;
+    let mut out = Vec::new();
+    if let Some(xs) = a.get("evidencia").or_else(|| a.get("ev")).and_then(|v| v.as_array()) {
+        if xs.len() > 32 {
+            return Err("evidencia: max 32 tramos por registro".into());
+        }
+        for x in xs {
+            let (ini, fin) = match x {
+                Value::Array(par) if par.len() >= 2 => (
+                    par[0].as_u64().ok_or("evidencia [ini_f,fin_f] numerica")?,
+                    par[1].as_u64().ok_or("evidencia [ini_f,fin_f] numerica")?,
+                ),
+                Value::Object(_) => (
+                    arg_u64(x, &["ini_f", "ini", "start"]).ok_or("evidencia sin ini_f")?,
+                    arg_u64(x, &["fin_f", "fin", "end"]).ok_or("evidencia sin fin_f")?,
+                ),
+                _ => return Err("evidencia: [{ini_f,fin_f}] o [[ini,fin]]".into()),
+            };
+            out.push(Evidencia {
+                ini_f: ini,
+                fin_f: fin,
+                fuente: arg_str(x, &["fuente", "src"]).unwrap_or("").to_string(),
+                nota: arg_str(x, &["nota", "note"]).unwrap_or("").to_string(),
+            });
+        }
+    } else if let (Some(ini), Some(fin)) =
+        (arg_u64(a, &["ini_f", "ini"]), arg_u64(a, &["fin_f", "fin"]))
+    {
+        out.push(Evidencia {
+            ini_f: ini,
+            fin_f: fin,
+            fuente: arg_str(a, &["fuente_evidencia"]).unwrap_or("").to_string(),
+            nota: String::new(),
+        });
+    }
+    for e in &out {
+        e.validar()?;
+    }
+    Ok(out)
+}
+
+fn decision_desde(a: &Value) -> Result<crate::av_signature::Decision, String> {
+    match arg_str(a, &["decision", "dec"]) {
+        Some(s) => crate::av_signature::Decision::desde(s)
+            .ok_or_else(|| format!("decision invalida: {s} (adaptar|descartar|observar)")),
+        None => Ok(crate::av_signature::Decision::Observar),
+    }
+}
+
+fn proc_desde(
+    a: &Value,
+    defecto: crate::av_signature::Procedencia,
+) -> Result<crate::av_signature::Procedencia, String> {
+    match arg_str(a, &["proc", "procedencia", "origen"]) {
+        Some(s) => crate::av_signature::Procedencia::desde(s)
+            .ok_or_else(|| format!("procedencia invalida: {s} (medido|agente|usuario)")),
+        None => Ok(defecto),
+    }
+}
+
+fn conf_desde(a: &Value, defecto: f64) -> Result<f64, String> {
+    match arg(a, &["conf", "confianza"]).and_then(|v| v.as_f64()) {
+        Some(c) if (0.0..=1.0).contains(&c) => Ok(c),
+        Some(_) => Err("conf fuera de 0..1".into()),
+        None => Ok(defecto),
+    }
+}
+
+/// Registros estructurados journalados en params (válidos, por id).
+pub fn registros<T: serde::de::DeserializeOwned>(
+    params: &Params,
+    dominio: &str,
+    prefijo_target: &str,
+) -> Vec<T> {
+    let mut out = Vec::new();
+    for (k, v) in params {
+        let mut partes = k.splitn(3, '|');
+        let (Some(d), Some(t), Some(n)) = (partes.next(), partes.next(), partes.next()) else {
+            continue;
+        };
+        if d != dominio || !t.starts_with(prefijo_target) || n != "rec" {
+            continue;
+        }
+        if let ParamValue::Text { v } = v
+            && let Ok(rec) = serde_json::from_str::<T>(v)
+        {
+            out.push(rec);
+        }
+    }
+    out
+}
+
+pub fn research_registros(params: &Params) -> Vec<crate::av_signature::ResearchRecord> {
+    let mut v: Vec<crate::av_signature::ResearchRecord> =
+        registros(params, "research", "nota:");
+    v.retain(|r| r.validar().is_ok());
+    v.sort_by(|a, b| a.id.cmp(&b.id));
+    v
+}
+
+pub fn sem_registros(params: &Params) -> Vec<crate::av_signature::SemRecord> {
+    let mut v: Vec<crate::av_signature::SemRecord> = registros(params, "sem", "ent:");
+    v.retain(|r| r.validar().is_ok());
+    v.sort_by(|a, b| a.id.cmp(&b.id));
+    v
+}
+
+fn r3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+pub fn research_compacto(rec: &crate::av_signature::ResearchRecord) -> Value {
+    json!([rec.id, rec.titulo, r3(rec.conf), rec.decision.as_str(), rec.proc.as_str(), rec.fuente])
+}
+
+pub fn sem_compacto(rec: &crate::av_signature::SemRecord) -> Value {
+    json!([
+        rec.id, rec.tipo.as_str(), rec.nombre, rec.tgt, r3(rec.conf),
+        rec.decision.as_str(), rec.proc.as_str(),
+        rec.evidencia.iter().take(4).map(|e| json!([e.ini_f, e.fin_f])).collect::<Vec<_>>()
+    ])
+}
+
+/// research.note estructurado -> comandos (misma forma que el
+/// puente: rec + resumen en memoria operativa). `None` si los args
+/// son la forma legada n/v.
+pub fn research_cmds(
+    a: &Value,
+    sim: &Params,
+) -> Option<Result<Vec<Command>, (bool, String)>> {
+    use crate::av_signature::{AV_SIG_V, Procedencia, ResearchRecord};
+    if !["titulo", "title", "fuente", "source", "id", "conf", "decision"]
+        .iter()
+        .any(|k| a.get(k).is_some())
+    {
+        return None;
+    }
+    let rec = (|| -> Result<ResearchRecord, String> {
+        let titulo = arg_str(a, &["titulo", "title", "n"])
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("research estructurado necesita titulo")?
+            .to_string();
+        let texto = arg_str(a, &["texto", "v", "resumen", "hallazgo"])
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("research estructurado necesita texto (resumen del agente)")?
+            .to_string();
+        let fuente = arg_str(a, &["fuente", "source", "url", "cita"])
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("research necesita fuente declarada por el agente (EdiT sin red: no la verifica)")?
+            .to_string();
+        let existentes = research_registros(sim);
+        let id = match arg_str(a, &["id"]) {
+            Some(i) => i.to_string(),
+            None => {
+                let base = slug_registro(&titulo);
+                if existentes.iter().any(|r| r.id == base) {
+                    format!("{base}-{}", existentes.len() + 1)
+                } else {
+                    base
+                }
+            }
+        };
+        let rec = ResearchRecord {
+            v: AV_SIG_V,
+            id,
+            titulo,
+            texto,
+            fuente,
+            proc: proc_desde(a, Procedencia::Agente)?,
+            conf: conf_desde(a, 0.5)?,
+            decision: decision_desde(a)?,
+            tgt: arg(a, &["tgt", "target"]).map(param_target).unwrap_or_default(),
+            evidencia: evidencias_desde(a)?,
+            fecha: arg_str(a, &["fecha", "date"]).unwrap_or("").to_string(),
+        };
+        rec.validar()?;
+        Ok(rec)
+    })();
+    Some(match rec {
+        Err(e) => Err((false, e)),
+        Ok(rec) => {
+            let texto = match serde_json::to_string(&rec) {
+                Ok(t) => t,
+                Err(e) => return Some(Err((false, e.to_string()))),
+            };
+            if texto.chars().count() > 3900 {
+                return Some(Err((
+                    false,
+                    "research registro excede 3900 chars: acota texto/evidencia".into(),
+                )));
+            }
+            let cmds = (|| -> Result<Vec<Command>, String> {
+                Ok(vec![
+                    set_param_cmd("research", &format!("nota:{}", rec.id), "rec", &json!(texto))?,
+                    set_param_cmd(
+                        "memoria",
+                        "operativa",
+                        &format!("research:{}", rec.id),
+                        &json!(rec.resumen()),
+                    )?,
+                ])
+            })();
+            cmds.map_err(|e| (false, e))
+        }
+    })
+}
+
+/// sem.set estructurado -> comandos (rec + resumen en memoria
+/// creativa). El destino clip:/asset: lo valida la superficie que
+/// conoce el documento (puente); aquí tgt ref: exige firma en
+/// params y el resto se journala declarado, nunca inventado.
+pub fn sem_cmds(a: &Value, sim: &Params) -> Option<Result<Vec<Command>, (bool, String)>> {
+    use crate::av_signature::{AV_SIG_V, Procedencia, SemRecord, TipoSem};
+    if !["kind", "tipo", "id", "nombre"].iter().any(|k| a.get(k).is_some()) {
+        return None;
+    }
+    let rec = (|| -> Result<SemRecord, String> {
+        let tipo_txt = arg_str(a, &["kind", "tipo", "type"]).unwrap_or("escena");
+        let tipo = TipoSem::desde(tipo_txt).ok_or_else(|| {
+            format!("kind sem invalido: {tipo_txt} (persona|evento|relacion|objeto|accion|lugar|escena)")
+        })?;
+        let nombre = arg_str(a, &["nombre", "name", "n", "v"])
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("sem estructurado necesita nombre")?
+            .to_string();
+        let tgt = arg(a, &["tgt", "target"])
+            .map(param_target)
+            .unwrap_or_else(|| "proyecto".into());
+        if let Some(id) = tgt.strip_prefix("ref:")
+            && !params_tiene_firma(sim, id)
+        {
+            return Err(format!(
+                "tgt ref:{id} sin firma AV en el proyecto (ref.profile primero)"
+            ));
+        }
+        let id = match arg_str(a, &["id"]) {
+            Some(i) => i.to_string(),
+            None => format!("{}-{}", tipo.as_str(), slug_registro(&nombre)),
+        };
+        let rec = SemRecord {
+            v: AV_SIG_V,
+            id,
+            tipo,
+            nombre,
+            tgt,
+            proc: proc_desde(a, Procedencia::Agente)?,
+            conf: conf_desde(a, 0.5)?,
+            decision: decision_desde(a)?,
+            de: arg_str(a, &["de", "from"]).map(|s| s.to_string()),
+            a: arg_str(a, &["a", "to", "hacia"]).map(|s| s.to_string()),
+            rel: arg_str(a, &["rel", "relacion"]).map(|s| s.to_string()),
+            evidencia: evidencias_desde(a)?,
+            nota: arg_str(a, &["nota", "note"]).unwrap_or("").to_string(),
+        };
+        rec.validar()?;
+        Ok(rec)
+    })();
+    Some(match rec {
+        Err(e) => Err((false, e)),
+        Ok(rec) => {
+            let texto = match serde_json::to_string(&rec) {
+                Ok(t) => t,
+                Err(e) => return Some(Err((false, e.to_string()))),
+            };
+            if texto.chars().count() > 3900 {
+                return Some(Err((
+                    false,
+                    "sem registro excede 3900 chars: acota nota/evidencia".into(),
+                )));
+            }
+            let cmds = (|| -> Result<Vec<Command>, String> {
+                Ok(vec![
+                    set_param_cmd("sem", &format!("ent:{}", rec.id), "rec", &json!(texto))?,
+                    set_param_cmd(
+                        "memoria",
+                        "creativa",
+                        &format!("sem:{}", rec.id),
+                        &json!(rec.resumen()),
+                    )?,
+                ])
+            })();
+            cmds.map_err(|e| (false, e))
+        }
+    })
+}
+
+fn params_tiene_firma(params: &Params, id: &str) -> bool {
+    params.contains_key(&format!("ref|{id}|sig_n"))
+}
+
 /// Lectura ECAP sobre params -> cuerpo compacto (sin envoltorio de
 /// superficie: cada una añade v/ok/r/c y su medición). `None` si
 /// `c` no es lectura de params (mutación o de superficie).
@@ -319,6 +670,9 @@ pub fn research_hits(params: &Params, q: &str) -> Vec<Value> {
 /// cada superficie desde su catálogo (puente CATALOGO / nativo
 /// mcp_contract), única divergencia declarada de esta lectura.
 pub fn read(c: &str, a: &Value, params: &Params) -> Option<Result<Value, String>> {
+    if crate::esl_fase4::FASE4_READ.contains(&c) {
+        return crate::esl_fase4::read(c, a, params);
+    }
     let cuerpo = match c {
         "intent.get" => {
             let prot = protegidos(params);
@@ -332,18 +686,70 @@ pub fn read(c: &str, a: &Value, params: &Params) -> Option<Result<Value, String>
         }
         "ref.get" => json!({"ref": params_prefijo(params, "ref|", 64)}),
         "sem.get" => {
-            let prefijo = match arg_str(a, &["tgt", "target"]) {
-                Some(t) => format!("sem|{t}|"),
-                None => "sem|".to_string(),
-            };
-            let sem = params_prefijo(params, &prefijo, 64);
-            let mut v = json!({"sem": sem});
-            if sem.is_empty() {
-                v["abs"] = json!([
-                    "sin datos semanticos/entidades en el proyecto (sem.* vacio); no se inventan: aporta con sem.set"
-                ]);
+            // Rico en ambas superficies: registros ent:* compactos
+            // filtrables o uno completo por id + legado sem|*.
+            let registros = sem_registros(params);
+            if let Some(id) = arg_str(a, &["id"]) {
+                match registros.iter().find(|r| r.id == id) {
+                    Some(rec) => json!({"sem": serde_json::to_value(rec).unwrap_or(Value::Null)}),
+                    None => json!({"sem": Value::Null, "abs": [
+                        format!("sin registro sem {id} en el proyecto; no se inventa: aporta con sem.set")]}),
+                }
+            } else {
+                let kind = arg_str(a, &["kind", "tipo"]);
+                let decision = arg_str(a, &["decision", "dec"]);
+                let tgt = arg_str(a, &["tgt", "target"]);
+                let filtrados: Vec<Value> = registros
+                    .iter()
+                    .filter(|r| kind.is_none_or(|k| r.tipo.as_str() == k))
+                    .filter(|r| decision.is_none_or(|d| r.decision.as_str() == d))
+                    .filter(|r| tgt.is_none_or(|t| r.tgt == t))
+                    .map(sem_compacto)
+                    .collect();
+                let prefijo = match tgt {
+                    Some(t) => format!("sem|{t}|"),
+                    None => "sem|".to_string(),
+                };
+                let legado: Vec<Value> = params_prefijo(params, &prefijo, 64)
+                    .into_iter()
+                    .filter(|fila| {
+                        !fila[0].as_str().is_some_and(|k| {
+                            k.starts_with("sem|ent:") && k.ends_with("|rec")
+                        })
+                    })
+                    .collect();
+                let mut v = json!({
+                    "sem_cols": ["id", "kind", "nombre", "tgt", "conf", "decision", "proc", "evidencia"],
+                    "sem": filtrados, "legado": legado});
+                if registros.is_empty() && legado.is_empty() {
+                    v["abs"] = json!([
+                        "sin datos semanticos/entidades en el proyecto (sem.* vacio); no se inventan: aporta con sem.set"
+                    ]);
+                }
+                v
             }
-            v
+        }
+        "research.get" => {
+            let registros = research_registros(params);
+            if let Some(id) = arg_str(a, &["id"]) {
+                match registros.iter().find(|r| r.id == id) {
+                    Some(rec) => {
+                        json!({"research": serde_json::to_value(rec).unwrap_or(Value::Null)})
+                    }
+                    None => json!({"research": Value::Null, "abs": [
+                        format!("sin registro research {id} en el proyecto; no se inventa: aporta con research.note")]}),
+                }
+            } else {
+                let mut v = json!({
+                    "research_cols": ["id", "titulo", "conf", "decision", "proc", "fuente"],
+                    "research": registros.iter().map(research_compacto).collect::<Vec<_>>()});
+                if registros.is_empty() {
+                    v["abs"] = json!([
+                        "sin investigacion registrada en el proyecto; EdiT sin red: aporta con research.note (titulo/texto/fuente)"
+                    ]);
+                }
+                v
+            }
         }
         "plan.get" => json!({"plan": params_prefijo(params, "plan|", 16)}),
         "mem.get" => {
@@ -398,15 +804,20 @@ pub fn mutation_cmds(c: &str, a: &Value, sim: &Params) -> Result<Vec<Command>, (
             .map(|cmd| vec![cmd])
             .map_err(|e| (false, e))
     };
+    if crate::esl_fase4::FASE4_MUT.contains(&c) {
+        return crate::esl_fase4::mutation_cmds(c, a, sim);
+    }
     match c {
-        "research.note" => match (n(), v()) {
-            (Some(n), Some(v)) => uno("research", &tgt("proyecto"), &n, &v),
-            _ => falta("n/v"),
+        "research.note" => match research_cmds(a, sim) {
+            Some(cmds) => cmds,
+            None => match (n(), v()) {
+                (Some(n), Some(v)) => uno("research", &tgt("proyecto"), &n, &v),
+                _ => falta("titulo/texto/fuente o legado n/v"),
+            },
         },
-        "research.query" => Err((
+        "research.query" | "research.get" => Err((
             false,
-            "research.query es lectura: POST /api/ai/ecap {c,a} o MCP edit_ecap/project_ecap"
-                .into(),
+            format!("{c} es lectura: POST /api/ai/ecap {{c,a}} o MCP edit_ecap/project_ecap"),
         )),
         "ref.set" => match (n(), v()) {
             (Some(n), Some(v)) => uno("ref", "proyecto", &n, &v),
@@ -456,9 +867,12 @@ pub fn mutation_cmds(c: &str, a: &Value, sim: &Params) -> Result<Vec<Command>, (
             }
             Ok(cmds)
         }
-        "sem.set" => match (n(), v()) {
-            (Some(n), Some(v)) => uno("sem", &tgt("proyecto"), &n, &v),
-            _ => falta("tgt/n/v"),
+        "sem.set" => match sem_cmds(a, sim) {
+            Some(cmds) => cmds,
+            None => match (n(), v()) {
+                (Some(n), Some(v)) => uno("sem", &tgt("proyecto"), &n, &v),
+                _ => falta("kind/nombre o legado tgt/n/v"),
+            },
         },
         "plan.set" => {
             let Some(goal) = arg_str(a, &["goal", "meta"]) else {
@@ -796,5 +1210,103 @@ mod tests {
             .unwrap()
             .contains("extra_raro"));
         assert!(ECAP_MUT.contains(&"au.voice"));
+        // Mexicana por defecto: Citlali + R/rr pesada peso_rr=2
+        // + modismos, journalados con el perfil.
+        let mut q = Params::new();
+        aplicar(
+            &mut q,
+            "au.voice",
+            json!({"catalogo_id": "luma-citlali", "emocion": "alegría",
+                   "texto": "Qué onda, Rosa corre tras el perro"}),
+        );
+        assert_eq!(texto_param(&q, "voz|proyecto|catalogo_id"), Some("luma-citlali"));
+        assert_eq!(q["voz|proyecto|peso_rr"], ParamValue::Num { v: 2.0 });
+        assert_eq!(texto_param(&q, "voz|proyecto|modo_emocion"), Some("alegria"));
+        assert!(texto_param(&q, "voz|proyecto|dialecto")
+            .unwrap()
+            .contains("es-MX"));
+    }
+
+    #[test]
+    fn research_sem_estructurados_en_ambas_superficies() {
+        let mut p = Params::new();
+        // Sin registros: abstención nombrada, nunca inventado.
+        let v = read("research.get", &json!({}), &p).unwrap().unwrap();
+        assert!(v["abs"][0].as_str().unwrap().contains("research.note"));
+        aplicar(
+            &mut p,
+            "research.note",
+            json!({"titulo": "Ritmo fiesta", "texto": "cortes en beat",
+                   "fuente": "referencia del usuario", "conf": 0.8,
+                   "decision": "adaptar", "evidencia": [[0, 90]]}),
+        );
+        assert!(p.contains_key("research|nota:ritmo-fiesta|rec"));
+        assert!(p.contains_key("memoria|operativa|research:ritmo-fiesta"));
+        let v = read("research.get", &json!({}), &p).unwrap().unwrap();
+        assert_eq!(v["research"][0][0], json!("ritmo-fiesta"));
+        assert_eq!(v["research"][0][3], json!("adaptar"));
+        let v = read("research.get", &json!({"id": "ritmo-fiesta"}), &p)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["research"]["fuente"], json!("referencia del usuario"));
+        assert_eq!(v["research"]["evidencia"][0]["fin_f"], json!(90));
+        // proc=medido se rechaza: EdiT sin red no verifica fuentes.
+        assert!(mutation_cmds(
+            "research.note",
+            &json!({"titulo": "x", "texto": "y", "fuente": "z", "proc": "medido"}),
+            &p
+        )
+        .is_err());
+        // Sem estructurado + relación + filtros.
+        aplicar(
+            &mut p,
+            "sem.set",
+            json!({"kind": "persona", "nombre": "Karen", "tgt": "proyecto",
+                   "conf": 0.9, "evidencia": [{"ini_f": 10, "fin_f": 40}]}),
+        );
+        aplicar(
+            &mut p,
+            "sem.set",
+            json!({"kind": "relacion", "nombre": "saluda", "de": "persona-karen",
+                   "rel": "saluda", "a": "familia"}),
+        );
+        let v = read("sem.get", &json!({"kind": "persona"}), &p).unwrap().unwrap();
+        assert_eq!(v["sem"].as_array().unwrap().len(), 1);
+        assert_eq!(v["sem"][0][2], json!("Karen"));
+        let v = read("sem.get", &json!({"id": "relacion-saluda"}), &p)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["sem"]["rel"], json!("saluda"));
+        // tgt ref: sin firma abstiene/error nombrado, no huérfano.
+        assert!(mutation_cmds(
+            "sem.set",
+            &json!({"kind": "escena", "nombre": "x", "tgt": "ref:nope"}),
+            &p
+        )
+        .is_err());
+        // Legado n/v sigue vivo.
+        aplicar(&mut p, "research.note", json!({"n": "fuente", "v": "nota"}));
+        assert!(p.contains_key("research|proyecto|fuente"));
+        assert!(ECAP_READ.contains(&"research.get"));
+    }
+
+    #[test]
+    fn puerta_toda_fase4_mut_esta_en_ecap_mut() {
+        // Conexión total: ninguna mutación fase 4 queda fuera de la
+        // puerta ECAP (y por tanto de puente/MCP/macro.define).
+        for codigo in crate::esl_fase4::FASE4_MUT {
+            assert!(
+                ECAP_MUT.contains(codigo),
+                "{codigo} en FASE4_MUT pero fuera de ECAP_MUT"
+            );
+        }
+        for codigo in ["img.pieza", "comp.escena", "comp.direccion", "comp.rama"] {
+            assert!(ECAP_MUT.contains(&codigo), "{codigo} fuera de ECAP_MUT");
+        }
+        // Sin duplicados entre base y fase 4.
+        let mut unicos: Vec<&str> = ECAP_MUT.to_vec();
+        unicos.sort_unstable();
+        unicos.dedup();
+        assert_eq!(unicos.len(), ECAP_MUT.len(), "ECAP_MUT con duplicados");
     }
 }

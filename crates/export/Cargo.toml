@@ -20,6 +20,7 @@ douno-linear-render = { path = "../linear-render" }
 douno-audio-analysis.workspace = true
 douno-estabilidad = { path = "../estabilidad" }
 douno-nucleos.workspace = true
+douno-edit-analysis.workspace = true
 
 [dev-dependencies]
 douno-color = { path = "../color" }

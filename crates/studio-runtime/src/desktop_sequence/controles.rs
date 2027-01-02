@@ -221,6 +221,26 @@ impl Panel {
             DominioSonido::Voz => {
                 ui.label("Texto de la narración");
                 ui.text_edit_multiline(&mut self.sonido.texto);
+                // Catálogo completo de voces (graves/agudas
+                // naturales incluidas); id libre también vale:
+                // ningún tipo de voz se rechaza.
+                ui.label("Voz");
+                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                    for voz in douno_core::voz_catalogo::CATALOGO_VOCES {
+                        let etiqueta = format!("{} · {} · {}", voz.nombre, voz.tonalidad, voz.uso);
+                        if ui
+                            .selectable_label(self.sonido.voz_id == voz.id, etiqueta)
+                            .clicked()
+                        {
+                            self.sonido.voz_id = voz.id.into();
+                            self.sonido.velocidad = voz.velocidad_base as f32;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Id de voz (libre)");
+                    ui.text_edit_singleline(&mut self.sonido.voz_id);
+                });
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Emoción");
                     for emocion in [
@@ -239,7 +259,10 @@ impl Panel {
                     }
                 });
                 ui.add(egui::Slider::new(&mut self.sonido.velocidad, 0.5..=2.0).text("Velocidad"));
-                ui.small("Vista previa por formantes declarada; la voz neuronal se abstiene sin pesos autorizados.");
+                ui.add(egui::Slider::new(&mut self.sonido.semitonos, -12.0..=12.0).text("Semitonos"));
+                ui.add(egui::Slider::new(&mut self.sonido.peso_rr, 0.0..=4.0).text("Peso R/rr mexicana"));
+                ui.checkbox(&mut self.sonido.modismos_mex, "Modismos mexas");
+                ui.small("Kokoro local si el modelo está instalado; si no, vista previa por formantes declarada en el recibo, nunca otra voz en silencio.");
             }
             DominioSonido::Foley => {
                 ui.horizontal_wrapped(|ui| {

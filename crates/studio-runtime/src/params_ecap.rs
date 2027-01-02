@@ -12,11 +12,15 @@
 //! Q dim22, rev.delta) es `douno_core::ecap`, la misma del puente:
 //! mismo plan -> mismos params -> misma revisión.
 //!
-//! Frontera declarada: un param `color|…`/`audio|…` journalado aquí
-//! es memoria/intención del proyecto; el render nativo sigue
-//! consumiendo el programa tipado (`set_color_program`, `set_mix`),
-//! no estos params como hace el consumidor del puente. El catálogo
-//! compartido lo dice en `rev.delta`.
+//! Autoridad común (I-03): la entrega nativa
+//! (`primitivas::opciones_nativas_interna`) consume estos params
+//! con el mismo `consumir_params` del puente y los fusiona en
+//! `OpcionesNativas` (dedup id+digest, conflictos abstienen
+//! nombrados, recibo en `opciones.recibo_params`): lo que el
+//! agente journala por `project_ecap` compone en LUMA/DOUNO igual
+//! que en el puente. Los params de memoria/intención (intent,
+//! memoria, eval…) siguen sin tocar el cuadro y el recibo los
+//! cuenta como otros_params.
 use super::{Result, err, migration};
 use douno_core::ParamValue;
 use douno_core::ecap::Params;

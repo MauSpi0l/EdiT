@@ -1859,9 +1859,20 @@ const CATALOGO: &[(&str, &str, &str, &str, &str, &str, bool, u64, &str, [&str; 2
     ("mo.layer", "mo", "capa motion (null borra)", "id:str,k?:solido|elipse|linea|texto|humo|degradado|precomp,v?:val|{json},tipo?,color?,opacidad?,x?,y?,ancho?,alto?,texto?,inicio?,fin?,precomp?,desplazamiento_tiempo?,escala_tiempo?,tgt? (precomp def: mo.adj n=precomp:<id>,v={Scene}; curvas: layer:id:kf:prop@f=[v,x1,y1,x2,y2])", "id no vacio; precomp definida o abst en recibo", "params[motion|tgt|layer:id]=v|k + campos; consumidor capas_motion+precomps en preview/render/export", true, 12, "aplica", ["capa,precomposicion", "layer,precomp"]),
     ("sub.cue", "ex", "cue de subtitulo (null borra)", "id:str,s:u64f,f:u64f,txt:str", "f>0; txt no vacio", "params[subtitulos|cue:id|start/frames/text]", true, 16, "aplica", ["subtitulo,cue,texto", "subtitle,caption,cue"]),
     ("au.bus", "au", "bus de mezcla: gain/pan/mute/solo", "bus:str,n:gain_db|pan|mute|solo,v:val", "rango motor", "params[mezcla|bus:bus|n]=v", true, 12, "aplica", ["bus,mezclador,mute,solo", "bus,mixer,mute,solo"]),
-    ("au.voice", "au", "voz EdiT/Kokoro abierta: catalogo 20 o cualquier id/mezcla/emocion", "catalogo_id?:str,mezcla?:{voz:peso}|spec,velocidad?:num,semitonos?:num,emocion?:str,acento?:str,idioma?:str,texto?:str,out?:str,tgt?:str,+extra libre", "ningun tipo de voz se rechaza; velocidad/semitonos se acotan declarados; con texto/out sintetiza tras journalar", "params[voz|tgt|*] journalados undo exacto + WAV/recibo en voces/ (Kokoro Apache-2.0 si modelo instalado; si no fallback formantes declarado)", true, 24, "aplica", ["voz,narracion,locucion,doblaje,texto a voz,kokoro", "voice,narration,tts,dubbing,kokoro"]),
+    ("au.voice", "au", "voz EdiT/Kokoro abierta mexicana es-MX: catalogo 57 o cualquier id/mezcla/emocion", "catalogo_id?:str,mezcla?:{voz:peso}|spec,velocidad?:num,semitonos?:num,emocion?:str,intensidad?:num,peso_rr?:num,modismos_mex?:bool,pausas?:{frase,clausula},acento?:str,idioma?:str,texto?:str,out?:str,tgt?:str,+extra libre", "ningun tipo de voz se rechaza; peso_rr=2 defecto (R/rr pesada rɾ), modismos mexas y emocion centrada; velocidad/semitonos/peso_rr se acotan declarados; con texto/out sintetiza tras journalar", "params[voz|tgt|*] journalados undo exacto + WAV/recibo en voces/ (Kokoro Apache-2.0 si modelo instalado; si no fallback formantes declarado)", true, 24, "aplica", ["voz,narracion,locucion,doblaje,texto a voz,kokoro", "voice,narration,tts,dubbing,kokoro"]),
     ("vx.node", "vx", "nodo VFX del grafo (null borra)", "id:str,k?:keying|luma|mascara|grano|pila,v?:val|{json},cantidad?:0..1,color?,pluma?,tgt? (grafo nodal: vx.adj n=grafo,v={nodos:[{id,operacion:{op:entrada|ganancia|mezcla|desenfoque|desplazar|inpainting|...},entradas}],salida})", "id no vacio; grafo solo entrada imagen (profundidad/normal abstienen)", "params[vfx|tgt|node:id] + vfx|proyecto|grafo; consumidor efectos/fx_clip/grano + grafo tipado por canal RGB lineal", true, 14, "aplica", ["nodo,grafo vfx", "node,vfx graph"]),
+    ("ir.sistema", "ir", "IR creativa unificada (grafos cooperativos + canal paralelo)", "v:{sistema}|str|null (grafos por dominio imagen_codigo/web/motion/vfx/escena3d/senales, puertos tipados, enlaces, canal lineal/no lineal)", "sistema valido tipado/aciclico o abst en recibo del consumidor; <=32768 chars", "params[ir|proyecto|sistema]=v; consumidor comun preview/export por nodo + canal en luz lineal; null borra", true, 16, "aplica", ["ir creativa,grafo cooperativo,canal paralelo", "creative ir,cooperative graph,parallel channel"]),
     ("d3.obj", "d3", "objeto 3D de la escena (null borra)", "id:str,k?:cubo|esfera|cilindro|cono|toro|plano,v?:val|{json},primitiva?,material?,pos?,escala?,color?,seleccion?:{vertices,caras}|[verts],modificadores?:[{tipo:subdividir|extruir_cara|proporcional|bisel|espejo,...}],tgt?", "id no vacio; seleccion/modificadores validados sobre malla convertida", "params[3d|tgt|obj:id] + campos; consumidor escenas3d con malla editada en preview/export", true, 14, "aplica", ["objeto 3d,escena", "3d object,scene"]),
+    ("co.version", "co", "version de grade: guardar/activar/borrar foto del color de secuencia", "accion:guardar|activar|borrar,id:str", "id valido; activar exige version guardada", "params[color|proyecto|version:id]=JSON foto; activar restaura la foto en 1 lote (undo exacto), consumidor color de secuencia", true, 14, "aplica", ["version grade,guardar color", "grade version,save look"]),
+    ("co.timeline", "co", "pila de color de secuencia (lote tipado)", "vars:{n:v} | n:str,v:val", "nombres de color validos (sin version:)", "params[color|proyecto|n]=v en lote; consumidor color global preview/export", true, 14, "aplica", ["color secuencia,pila color", "timeline color,adjustment"]),
+    ("au.mix", "au", "mezcla completa: buses y pistas en lote tipado", "buses?:{bus:{gain_db?,pan?,mute?,solo?}},pistas?:{t:{gain_db?,pan?,mute?,solo?}}", "al menos un bus/pista; campos de mezcla validos", "params[mezcla|bus:b|n]+params[audio|track:t|n]; consumidor mezcla preview/export", true, 16, "aplica", ["mezcla completa,mixer", "mix,mixer"]),
+    ("mo.motion", "mo", "motion del clip en lote tipado", "c:u64,vars:{n:v} | c:u64,n:str,v:val", "clip existe", "params[motion|clip:c|n]=v; consumidor motion preview/export", true, 14, "aplica", ["motion clip,transform", "clip motion,transform"]),
+    ("mo.title", "mo", "titulo tipado (capa de texto; null borra)", "id:str,texto:str,x?,y?,ancho?,alto?,color?,opacidad?,inicio?,fin?,v?:null", "id y texto no vacios", "params[motion|proyecto|layer:id]=texto + campos; consumidor capas_motion en preview/export", true, 14, "aplica", ["titulo,texto pantalla", "title,lower third"]),
+    ("fx.prim", "vx", "primitiva/clase de efecto abierta en el clip (null quita)", "c:u64,clase:str,v?:val,cantidad?,color?,pluma?", "clip existe; clase sin whitelist, el consumidor valida/abstiene nombrado", "params[vfx|clip:c|fx:clase]=v + campos; consumidor efectos/fx_clip", true, 14, "aplica", ["primitiva efecto,clase", "primitive,effect class"]),
+    ("vx.matte", "vx", "matte/mascara tipada (null borra)", "id:str,c?:u64,cantidad?,pluma?,x?,y?,ancho?,alto?,invertir?,v?:null", "id no vacio; clip existe si c", "params[vfx|tgt|node:id]=mascara + campos; consumidor efectos/mascara preview/export", true, 14, "aplica", ["matte,mascara", "matte,mask"]),
+    ("d3.scene", "d3", "escena 3D: objetos en lote tipado (camara/luz por defecto declaradas)", "objetos:[{id,k,campos?}]", "1..64 objetos con id/k validos", "params[3d|proyecto|obj:id]=k + campos; consumidor escenas3d preview/export", true, 18, "aplica", ["escena 3d,objetos", "3d scene,objects"]),
+    ("ed.replace", "ed", "reemplazar fuente del clip conservando sitio/duracion", "t:u64,c:u64,as:str,ss?:u64s", "clip no bloqueado; asset existe", "clip con asset nuevo en el mismo start/frames (lote atomico, undo exacto)", true, 14, "aplica", ["reemplazar clip,fuente", "replace clip,source"]),
+    ("ed.subclip", "ed", "subclip de organizacion: tramo fuente nombrado (null borra)", "id:str,as:str,nombre:str,s:u64f,f:u64f | id:str,v:null", "asset existe; f>s", "params[meta|subclip:id|asset/nombre/inicio/fin]; org.query lo lista", true, 14, "aplica", ["subclip,tramo", "subclip,subclip bin"]),
 
 ];
 
@@ -1894,6 +1905,32 @@ const ECAP: &[(&str, &str, &str, &str)] = &[
     ("budget.get", "", "lee", "libro integral por fase: catalogo/estado/delta/percepcion texto+media/plan/ecap/herramienta/razonamiento/reporte, formulas declaradas, total proyecto/sesion, resto y reporte compacto"),
     ("org.query", "coleccion?:str | audio?,usado?,min_s?,max_s?,rating_min?,tag?,texto?,duplicados?,lim?:1..256", "lee", "biblioteca evaluada: assets filtrados con rating/tags/usos (relaciones asset->clips), grupos duplicados por huella/ruta y colecciones guardadas; sin journal"),
     ("budget.usage", "input_tk?,output_tk?,razonamiento_tk?,fuente:str", "aplica", "usage declarado por el agente (su proveedor); solo razonamiento suma al total integral, nunca inventado; sin reporte=sin_reportar"),
+    ("img.trace", "id:str,tgt?,umbral?:0..1,colores?:2..64,capas?:[{id,tipo,color,x,y,ancho,alto,opacidad}]", "aplica", "capas declaradas por el agente que componen como motion; sin capas abstiene, sin trazado medido fingido"),
+    ("img.parts", "id:str,partes:[{id,tipo,color,x,y,ancho,alto}]", "aplica", "imagen en partes editables, cada parte capa motion independiente"),
+    ("img.pieza", "id:str,pieza|payload|v:inline<=32768|null | ref_pieza:str,digest:sha256 | codigo?|svg?,inicio?,fin?,fps_num?,fps_den?,capas?", "aplica", "pieza imagen-codigo-web journalada (img|proyecto|pieza:id); con svg compone horneada cuadro a cuadro como capas motion"),
+    ("comp.escena", "id:str,escena|payload|v:inline<=32768|null | ref_pieza:str,digest:sha256 | composicion:JSON | capas?:[{id,tipo,color,x,y,ancho,alto}],objetos?:[{id,primitiva,pos,escala,rotacion,profundidad}],opacidad?", "aplica", "escena de composicion espacial: motor espacial etapa final preview/export, o capas motion/objetos 3d en 1 revision con grupo y registro comp"),
+    ("comp.direccion", "id:str,intencion?,peso?:0..1 | objetivo?,mood?,energia?,profundidad? | direccion?:[x,y,z],intensidad?,ambiente?", "aplica", "direccion de la escena comp.escena:id (intencion, semantica Q(x) o luz+reluz); sin escena abstiene"),
+    ("comp.rama", "id:str,escena?,desde?,nota? | rama?,ops?", "aplica", "rama/memoria de escena espacial con hash del estado al ramificar"),
+    ("web.compile", "id:str,fuente:str,inicio?:f,fin?:f", "aplica", "HTML/SVG->IR web propia sin navegador; compone como capas motion"),
+    ("web.export", "id:str,formato?:capas|html|json", "aplica", "artefacto real capas|html|json con bytes+sha256, escrito junto a la salida; sin compilar abstiene"),
+    ("web.sync", "id:str,fps_num,fps_den,offset?:f", "aplica", "reloj racional web: mismo fotograma preview/export"),
+    ("gx.link", "a:str,b:str,prop:x|y|ancho|alto|opacidad|rotacion", "aplica", "enlaza propiedad de capa b a la de a al componer"),
+    ("gx.swap", "a:str,b:str", "aplica", "intercambia posiciones journaladas de dos capas"),
+    ("gx.group", "id:str,capas:[id],opacidad?:0..1", "aplica", "grupo grafico con opacidad aplicada a sus capas"),
+    ("d3.depth", "obj:str,profundidad:num", "aplica", "profundidad z del objeto 3D en la escena"),
+    ("d3.extrude", "obj:str,cara?:int,distancia:num", "aplica", "extruye cara en la pila de modificadores no destructiva"),
+    ("d3.material", "obj:str,material?,color?,metalness?,roughness?,opacidad?,emisivo?", "aplica", "material del objeto 3D consumido por la escena"),
+    ("mo.bind", "layer:str,prop:str,de:str", "aplica", "vincula propiedad Motion a otra capa/expresion"),
+    ("vx.relight", "direccion?:[x,y,z],intensidad?,ambiente?", "aplica", "reluz con normal derivada de luma (aproximada declarada)"),
+    ("vx.occlude", "foco?:0..1,rango?,radio?", "aplica", "oclusion/profundidad derivada de luma (aproximada declarada)"),
+    ("cr.branch", "id:str,desde?,nota?", "aplica", "rama creativa con hash del estado al ramificar"),
+    ("cr.compare", "a:str,b:str", "lee", "compara dos ramas creativas"),
+    ("cr.set", "id:str,clave:dom|tgt|n,v:val|null", "aplica", "escribe un param en la rama cr (delta contra la base; cr.merge lo aplica o nombra conflicto)"),
+    ("cr.merge", "id:str,en?", "aplica", "fusiona el delta rama-base; conflicto tipado sin pisar"),
+    ("engine.select", "motor:auto|nativo|ffmpeg|craft|cpu|gpu", "aplica", "ruta ejecutada nativo-cpu declarada; ffmpeg/craft/gpu abstienen nombrados"),
+    ("macro.define", "id:str,ops:[{c,a}]", "aplica", "macrooperacion nombrada en el proyecto, sin anidar"),
+    ("macro.run", "id:str", "aplica", "expande la macro en 1 revision atomica"),
+    ("macro.list", "", "lee", "macros con tokens estimados invocar vs expandido"),
 
 ];
 
@@ -3288,7 +3325,8 @@ impl Puente {
                         Ok(Some(r)) => r,
                         Ok(None) => return salida(404, json!({"v": AI_V, "ok": 0, "r": rev,
                             "e": format!("sin coleccion inteligente {nombre:?}; guardala con org.save"),
-                            "colecciones": douno_core::organizacion::colecciones(&p)})),
+                            "colecciones": douno_core::organizacion::colecciones(&p),
+                            "subclips": douno_core::organizacion::subclips_params(&p.params)})),
                         Err(e) => return salida(400, json!({"v": AI_V, "ok": 0, "r": rev, "e": e.to_string()})),
                     }
                 } else {
@@ -3316,7 +3354,8 @@ impl Puente {
                                 "usos": f.usos, "duplicado": f.duplicado,
                             })).collect::<Vec<_>>(),
                             "duplicados": douno_core::organizacion::duplicados(&p),
-                            "colecciones": douno_core::organizacion::colecciones(&p)}))
+                            "colecciones": douno_core::organizacion::colecciones(&p),
+                            "subclips": douno_core::organizacion::subclips_params(&p.params)}))
                     }
                     Err(e) => salida(400, json!({"v": AI_V, "ok": 0, "r": rev, "e": e.to_string()})),
                 };
@@ -3371,7 +3410,7 @@ impl Puente {
             _ => {}
         }
         // ---- mutaciones (params journalados)
-        if !douno_core::ecap::ECAP_MUT.contains(&c) && c != "ref.profile" {
+        if !douno_core::ecap::es_mutacion_ecap(&c) && c != "ref.profile" {
             return salida(400, json!({"v": AI_V, "ok": 0, "r": rev,
                 "e": format!("codigo ECAP desconocido: {c} (ver catalogo ecap[])")}));
         }
@@ -5083,7 +5122,7 @@ fn cap_info(c: &str) -> Value {
         let (lim, alt) = match c {
             "co.adj" => ("exposure/ev [-8,8]; saturacion/contraste [0,4]; temperatura [1000,20000]K; resto num finito |v|<=1e9, text<=4096, nums<=1024",
                          "valor fuera de rango: acota al limite o divide en pasos; tgt clip:N para no tocar todo"),
-            "au.voice" => ("abierto: cualquier catalogo_id/mezcla/emocion/acento/extra; velocidad util [0.5,2] y semitonos [-12,12] se acotan con ajuste declarado en el recibo, nunca rechazo por tipo de voz; catalogo 20 en GET /api/ai/catalog voces[]",
+            "au.voice" => ("abierto mexicano es-MX: cualquier catalogo_id/mezcla/emocion/acento/extra; peso_rr=2 defecto (R/rr pesada poderosa), modismos_mex y emocion centrada/intensidad/pausas; velocidad util [0.5,2], semitonos [-12,12] y peso_rr [0,8] se acotan con ajuste declarado en el recibo, nunca rechazo por tipo de voz; catalogo 57 en GET /api/ai/catalog voces[]",
                          "sin modelo Kokoro instalado suena fallback formantes declarado (EDIT_KOKORO_DIR para instalar ~116MB Apache-2.0); dry_run muestra perfil+backend sin sintetizar"),
             "au.adj" => ("gain_db [-60,24]; pan [-1,1]; lufs [-40,0]; resto como co.adj",
                          "gain fuera: usa mezcla/bus o normaliza; tgt bus:x/track:N"),
@@ -5707,6 +5746,231 @@ fn op_semantica(c: &str, a: &Value, sim: &Project) -> Result<Vec<Command>, Strin
             let v = arg(a, &["v", "value"]).cloned().ok_or("falta v para au.bus")?;
             Ok(vec![cmd("mezcla", format!("bus:{bus}"), n, v)?])
         }
+
+        // ---- Fase5: equivalentes tipados del puente (antes solo
+        // params genericos o sin equivalente). Cada uno journala
+        // los params que el consumidor de preview/export ya lee,
+        // con recibo aplicados/abstenidos; nada se finge.
+        "co.version" => {
+            let accion = txt(&["accion", "action", "op"]).ok_or("falta accion para co.version")?;
+            let id = txt(&["id", "nombre", "name"]).ok_or("falta id para co.version")?;
+            if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                return Err("co.version id invalido (a-z0-9-_)".into());
+            }
+            let clave_version = format!("color|proyecto|version:{id}");
+            match accion.as_str() {
+                "guardar" | "save" => {
+                    // Foto del color de secuencia actual (sin fotos).
+                    let foto: serde_json::Map<String, Value> = sim.params.iter()
+                        .filter(|(k, _)| k.starts_with("color|proyecto|")
+                            && !k.starts_with("color|proyecto|version:"))
+                        .map(|(k, v)| (k["color|proyecto|".len()..].to_string(), param_json(v)))
+                        .collect();
+                    Ok(vec![cmd("color", "proyecto".into(), format!("version:{id}"),
+                        json!(Value::Object(foto).to_string()))?])
+                }
+                "activar" | "activate" => {
+                    let Some(ParamValue::Text { v }) = sim.params.get(&clave_version) else {
+                        return Err(format!("co.version: sin version {id} guardada"));
+                    };
+                    let foto: serde_json::Map<String, Value> = serde_json::from_str(v)
+                        .map_err(|e| format!("co.version {id} ilegible: {e}"))?;
+                    let mut out = Vec::new();
+                    // Fuera lo que la foto no trae (salvo versiones).
+                    for k in sim.params.keys() {
+                        if let Some(n) = k.strip_prefix("color|proyecto|")
+                            && !n.starts_with("version:") && !foto.contains_key(n)
+                        {
+                            out.push(cmd("color", "proyecto".into(), n.to_string(), Value::Null)?);
+                        }
+                    }
+                    for (n, v) in foto {
+                        out.push(cmd("color", "proyecto".into(), n, v)?);
+                    }
+                    if out.is_empty() {
+                        return Err(format!("co.version {id}: la foto ya es el color actual"));
+                    }
+                    Ok(out)
+                }
+                "borrar" | "remove" | "delete" => {
+                    if !sim.params.contains_key(&clave_version) {
+                        return Err(format!("co.version: sin version {id} guardada"));
+                    }
+                    Ok(vec![cmd("color", "proyecto".into(), format!("version:{id}"), Value::Null)?])
+                }
+                otro => Err(format!("co.version accion invalida: {otro} (guardar|activar|borrar)")),
+            }
+        }
+        "co.timeline" | "mo.motion" => {
+            let (dom, tgt) = if c == "co.timeline" {
+                ("color", "proyecto".to_string())
+            } else {
+                let id = arg_u64(a, &["c", "clip", "id"]).ok_or("falta c para mo.motion")?;
+                if !clip_existe(id) { return Err(format!("clip {id} no existe")); }
+                ("motion", format!("clip:{id}"))
+            };
+            let mut pares: Vec<(String, Value)> = Vec::new();
+            if let Some(vars) = arg(a, &["vars", "params"]).and_then(|v| v.as_object()) {
+                for (n, v) in vars { pares.push((n.clone(), v.clone())); }
+            } else if let (Some(n), Some(v)) = (txt(&["n", "name"]), arg(a, &["v", "value"]).cloned()) {
+                pares.push((n, v));
+            }
+            if pares.is_empty() || pares.len() > 64 {
+                return Err(format!("{c} requiere vars{{n:v}} o n/v (1..64)"));
+            }
+            let mut out = Vec::new();
+            for (n, v) in pares {
+                if n.is_empty() || n.contains('|') || n.starts_with("version:") {
+                    return Err(format!("{c} nombre invalido: {n}"));
+                }
+                let v = if v.is_object() { json!(v.to_string()) } else { v };
+                out.push(cmd(dom, tgt.clone(), n, v)?);
+            }
+            Ok(out)
+        }
+        "au.mix" => {
+            let mut out = Vec::new();
+            let campos = ["gain_db", "pan", "mute", "solo"];
+            if let Some(buses) = arg(a, &["buses"]).and_then(|v| v.as_object()) {
+                for (bus, vals) in buses {
+                    if bus.is_empty() || bus.contains('|') {
+                        return Err(format!("au.mix bus invalido: {bus}"));
+                    }
+                    let vals = vals.as_object().ok_or("au.mix buses{bus:{campo:v}}")?;
+                    for (n, v) in vals {
+                        if !campos.contains(&n.as_str()) {
+                            return Err(format!("au.mix campo invalido: {n} (gain_db|pan|mute|solo)"));
+                        }
+                        out.push(cmd("mezcla", format!("bus:{bus}"), n.clone(), v.clone())?);
+                    }
+                }
+            }
+            if let Some(pistas) = arg(a, &["pistas", "tracks"]).and_then(|v| v.as_object()) {
+                for (t, vals) in pistas {
+                    let track: u64 = t.parse().map_err(|_| format!("au.mix pista invalida: {t}"))?;
+                    if !sim.tracks.iter().any(|x| x.id == track) {
+                        return Err(format!("pista {track} no existe"));
+                    }
+                    let vals = vals.as_object().ok_or("au.mix pistas{t:{campo:v}}")?;
+                    for (n, v) in vals {
+                        if !campos.contains(&n.as_str()) {
+                            return Err(format!("au.mix campo invalido: {n} (gain_db|pan|mute|solo)"));
+                        }
+                        out.push(cmd("audio", format!("track:{track}"), n.clone(), v.clone())?);
+                    }
+                }
+            }
+            if out.is_empty() || out.len() > 128 {
+                return Err("au.mix requiere buses y/o pistas (1..128 campos)".into());
+            }
+            Ok(out)
+        }
+        "mo.title" => {
+            let id = txt(&["id"]).ok_or("falta id para mo.title")?;
+            if matches!(arg(a, &["v", "value"]), Some(Value::Null)) {
+                let mut out = vec![cmd("motion", "proyecto".into(), format!("layer:{id}"), Value::Null)?];
+                for campo in CAMPOS_LAYER {
+                    out.push(cmd("motion", "proyecto".into(), format!("layer:{id}:{campo}"), Value::Null)?);
+                }
+                return Ok(out);
+            }
+            let texto = txt(&["texto", "text", "txt"]).ok_or("falta texto para mo.title")?;
+            let mut out = vec![cmd("motion", "proyecto".into(), format!("layer:{id}"), json!("texto"))?,
+                cmd("motion", "proyecto".into(), format!("layer:{id}:texto"), json!(texto))?];
+            for (campo, valor) in campos_tipados(a, CAMPOS_LAYER) {
+                if campo != "texto" && campo != "tipo" {
+                    out.push(cmd("motion", "proyecto".into(), format!("layer:{id}:{campo}"), valor)?);
+                }
+            }
+            Ok(out)
+        }
+        "fx.prim" => {
+            let id = arg_u64(a, &["c", "clip", "id"]).ok_or("falta c para fx.prim")?;
+            if !clip_existe(id) { return Err(format!("clip {id} no existe")); }
+            let clase = txt(&["clase", "class", "fx", "name"]).ok_or("falta clase para fx.prim")?;
+            if clase.contains('|') || clase.contains(':') {
+                return Err("fx.prim clase invalida".into());
+            }
+            let v = arg(a, &["v", "value"]).cloned().unwrap_or(json!(true));
+            if v.is_null() {
+                let mut out = vec![cmd("vfx", format!("clip:{id}"), format!("fx:{clase}"), Value::Null)?,
+                    cmd("vfx", format!("clip:{id}"), format!("fx:{clase}:bypass"), Value::Null)?];
+                for campo in CAMPOS_FX {
+                    out.push(cmd("vfx", format!("clip:{id}"), format!("fx:{clase}:{campo}"), Value::Null)?);
+                }
+                return Ok(out);
+            }
+            let v = if v.is_object() { json!(v.to_string()) } else { v };
+            let mut out = vec![cmd("vfx", format!("clip:{id}"), format!("fx:{clase}"), v)?];
+            for (campo, valor) in campos_tipados(a, CAMPOS_FX) {
+                out.push(cmd("vfx", format!("clip:{id}"), format!("fx:{clase}:{campo}"), valor)?);
+            }
+            Ok(out)
+        }
+        "vx.matte" => {
+            let id = txt(&["id"]).ok_or("falta id para vx.matte")?;
+            let tgt = if let Some(clip) = arg_u64(a, &["c", "clip"]) {
+                if !clip_existe(clip) { return Err(format!("clip {clip} no existe")); }
+                format!("clip:{clip}")
+            } else { "proyecto".to_string() };
+            if matches!(arg(a, &["v", "value"]), Some(Value::Null)) {
+                let mut out = vec![cmd("vfx", tgt.clone(), format!("node:{id}"), Value::Null)?];
+                for campo in CAMPOS_NODE {
+                    out.push(cmd("vfx", tgt.clone(), format!("node:{id}:{campo}"), Value::Null)?);
+                }
+                return Ok(out);
+            }
+            let mut out = vec![cmd("vfx", tgt.clone(), format!("node:{id}"), json!("mascara"))?];
+            for (campo, valor) in campos_tipados(a, CAMPOS_NODE) {
+                if campo != "tipo" {
+                    out.push(cmd("vfx", tgt.clone(), format!("node:{id}:{campo}"), valor)?);
+                }
+            }
+            Ok(out)
+        }
+        "d3.scene" => {
+            let objetos = arg(a, &["objetos", "objects"]).and_then(|v| v.as_array())
+                .ok_or("d3.scene requiere objetos:[{id,k,campos?}]")?;
+            if objetos.is_empty() || objetos.len() > 64 {
+                return Err("d3.scene objetos 1..64".into());
+            }
+            let mut out = Vec::new();
+            for o in objetos {
+                let id = arg_str(o, &["id"]).filter(|x| !x.trim().is_empty())
+                    .ok_or("d3.scene objeto sin id")?;
+                let k = arg_str(o, &["k", "kind", "primitiva"]).filter(|x| !x.trim().is_empty())
+                    .ok_or("d3.scene objeto sin k (primitiva)")?;
+                out.push(cmd("3d", "proyecto".into(), format!("obj:{id}"), json!(k))?);
+                for (campo, valor) in campos_tipados(o, CAMPOS_OBJ) {
+                    if campo != "primitiva" {
+                        out.push(cmd("3d", "proyecto".into(), format!("obj:{id}:{campo}"), valor)?);
+                    }
+                }
+            }
+            Ok(out)
+        }
+        "ed.subclip" => {
+            let id = txt(&["id"]).ok_or("falta id para ed.subclip")?;
+            if matches!(arg(a, &["v", "value"]), Some(Value::Null)) {
+                return Ok(["asset", "nombre", "inicio", "fin"].iter()
+                    .map(|campo| cmd("meta", format!("subclip:{id}"), campo.to_string(), Value::Null))
+                    .collect::<Result<Vec<_>, _>>()?);
+            }
+            let asset = txt(&["as", "asset"]).ok_or("falta as para ed.subclip")?;
+            if !sim.assets.iter().any(|x| x.id == asset) {
+                return Err(format!("asset {asset} no existe"));
+            }
+            let nombre = txt(&["nombre", "name"]).unwrap_or_else(|| id.clone());
+            let ini = arg_u64(a, &["s", "inicio", "start"]).ok_or("falta s para ed.subclip")?;
+            let fin = arg_u64(a, &["f", "fin", "end"]).filter(|f| *f > ini)
+                .ok_or("ed.subclip requiere f>s (frames de fuente)")?;
+            Ok(vec![
+                cmd("meta", format!("subclip:{id}"), "asset".into(), json!(asset))?,
+                cmd("meta", format!("subclip:{id}"), "nombre".into(), json!(nombre))?,
+                cmd("meta", format!("subclip:{id}"), "inicio".into(), json!(ini))?,
+                cmd("meta", format!("subclip:{id}"), "fin".into(), json!(fin))?,
+            ])
+        }
         _ => Err(format!("codigo semantico desconocido: {c}")),
     }
 }
@@ -5979,10 +6243,43 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
             let nid = arg_u64(a, &["nid", "new_id"]).unwrap_or_else(|| sim.tracks.iter().flat_map(|x| x.clips.iter().map(|y| y.id)).max().unwrap_or(0) + 1);
             OpPlan::Cmd(Command::Insert { track, clip: Clip { id: nid, asset_id: orig.asset_id.clone(), start_frame: s, frames: orig.frames, source_start: orig.source_start, locked: false } })
         }
+        "ed.replace" => {
+            let (Some(track), Some(id)) = (t(), clip()) else { return falta("t/c"); };
+            let Some(orig) = sim.tracks.iter().find(|x| x.id == track)
+                .and_then(|x| x.clips.iter().find(|y| y.id == id)) else {
+                return OpPlan::Err(format!("clip {id} no existe en pista {track}"));
+            };
+            if orig.locked {
+                return OpPlan::Abst(format!("clip {id} bloqueado: ed.replace abstiene"));
+            }
+            let asset_id = match arg(a, &["as", "asset", "asset_id"]) {
+                Some(Value::String(x)) => x.clone(),
+                Some(Value::Number(n)) => match n.as_u64().and_then(|i| sim.assets.get(i as usize)) {
+                    Some(asset) => asset.id.clone(),
+                    None => return OpPlan::Err("as indice fuera de as[]".into()),
+                },
+                _ => return falta("as"),
+            };
+            if !sim.assets.iter().any(|x| x.id == asset_id) {
+                return OpPlan::Err(format!("asset {asset_id} no existe"));
+            }
+            // Lote atomico quitar+insertar mismo id/sitio/duracion:
+            // undo exacto del journal, original intacto.
+            OpPlan::Cmds(vec![
+                Command::Remove { track, id },
+                Command::Insert { track, clip: Clip {
+                    id, asset_id, start_frame: orig.start_frame, frames: orig.frames,
+                    source_start: arg_u64(a, &["ss", "source_start"]).unwrap_or(orig.source_start),
+                    locked: false,
+                } },
+            ])
+        }
         // Operaciones semanticas por departamento: journaladas como
         // SetParam tipado (undo exacto, lote atomico), nunca perdida.
         "ed.mark" | "ed.trans" | "ed.speed" | "ed.sel" | "org.tag" | "org.save" | "fx.add" | "fx.byp"
-        | "mo.kf" | "mo.layer" | "sub.cue" | "au.bus" | "vx.node" | "d3.obj" => {
+        | "mo.kf" | "mo.layer" | "sub.cue" | "au.bus" | "vx.node" | "d3.obj"
+        | "co.version" | "co.timeline" | "au.mix" | "mo.motion" | "mo.title" | "fx.prim"
+        | "vx.matte" | "d3.scene" | "ed.subclip" => {
             match op_semantica(c, a, sim) {
                 Ok(cmds) => OpPlan::Cmds(cmds),
                 Err(m) => OpPlan::Err(m),
@@ -5995,7 +6292,12 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
         },
         // Mutaciones ECAP: entran en el plan atómicas con ed.*/param.
         "research.note" | "ref.profile" | "ref.set" | "intent.set" | "sem.set" | "plan.set"
-        | "mem.set" | "budget.set" | "rev.delta" => match ecap_mutation_cmds(c, a, sim) {
+        | "mem.set" | "budget.set" | "rev.delta"
+        | "img.trace" | "img.parts" | "img.pieza" | "comp.escena" | "comp.direccion" | "comp.rama"
+        | "web.compile" | "web.export" | "web.sync" | "ir.sistema"
+        | "gx.link" | "gx.swap" | "gx.group" | "d3.depth" | "d3.extrude" | "d3.material"
+        | "mo.bind" | "vx.relight" | "vx.occlude" | "cr.branch" | "cr.set" | "cr.merge"
+        | "engine.select" | "macro.define" | "macro.run" | "img.pieza" | "comp.escena" | "comp.direccion" | "comp.rama" => match ecap_mutation_cmds(c, a, sim) {
             Ok(cmds) => OpPlan::Cmds(cmds),
             Err((true, m)) => OpPlan::Abst(m),
             Err((false, m)) => OpPlan::Err(m),
@@ -6013,7 +6315,7 @@ fn construir_op(c: &str, a: &Value, sim: &Project, confirm_global: bool) -> OpPl
         "research.query" | "org.query" => OpPlan::Err(format!("{c} es lectura ECAP: POST /api/ai/ecap {{c,a}} o MCP edit_ecap, no un plan")),
         // Lecturas ECAP no van en un plan de mutación.
         "ref.get" | "research.get" | "intent.get" | "perception.get" | "sem.get" | "plan.get"
-        | "cap.require" | "mem.get" | "exec.log" | "budget.get" => OpPlan::Err(format!(
+        | "cap.require" | "mem.get" | "exec.log" | "budget.get" | "cr.compare" | "macro.list" => OpPlan::Err(format!(
             "{c} es lectura ECAP: POST /api/ai/ecap {{c,a}} o MCP edit_ecap, no un plan"
         )),
         "" => OpPlan::Err("op sin c (codigo); ver GET /api/ai/catalog".into()),
@@ -6634,14 +6936,30 @@ mod tests {
         use std::collections::BTreeSet;
         let ejecutables: BTreeSet<&str> = CATALOGO.iter().map(|o| o.0)
             .chain(ECAP.iter().map(|o| o.0)).collect();
+        // Fase5: ops tipadas ya ejecutables en el puente cuyo
+        // contrato (mcp_contract.rs) actualiza la integracion
+        // central sobre fase4 (docs/FASE5-INTEGRACION.md). La
+        // excepcion es exacta: si el contrato ya las declara
+        // aplica, este test obliga a retirarla.
+        const PENDIENTES_CONTRATO_FASE5: &[&str] = &[
+            "co.version", "co.timeline", "au.mix", "mo.motion", "mo.title",
+            "fx.prim", "vx.matte", "d3.scene", "ed.replace", "ed.subclip",
+        ];
+        for codigo in PENDIENTES_CONTRATO_FASE5 {
+            assert!(ejecutables.contains(codigo), "{codigo} pendiente sin ejecutar");
+            assert_eq!(douno_core::mcp_contract::op_spec(codigo).unwrap().puente, "-",
+                "{codigo} ya esta en el contrato: retira la excepcion fase5");
+        }
         let contrato: BTreeSet<&str> = douno_core::mcp_contract::OPS.iter()
             .filter(|o| o.puente != "-")
             .map(|o| o.code)
             .filter(|c| !c.starts_with("project."))
+            .chain(PENDIENTES_CONTRATO_FASE5.iter().copied())
             .collect();
         assert_eq!(ejecutables, contrato,
             "puente y contrato unico divergen sin declarar");
         for o in CATALOGO {
+            if PENDIENTES_CONTRATO_FASE5.contains(&o.0) { continue; }
             let spec = douno_core::mcp_contract::op_spec(o.0).unwrap();
             assert_eq!(spec.puente, o.8, "{} estado puente != contrato", o.0);
         }
@@ -6658,12 +6976,12 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(cat["v"], json!(1));
         let ops = cat["ops"].as_array().unwrap();
-        assert_eq!(ops.len(), 42); // +au.voice (Kokoro abierto)
+        assert_eq!(ops.len(), 43); // +ir.sistema (IR creativa fase4)
         let mut codigos: Vec<&str> = ops.iter().map(|o| o["c"].as_str().unwrap()).collect();
         codigos.sort_unstable();
         codigos.dedup();
         assert_eq!(codigos.len(), ops.len(), "códigos únicos");
-        for esperado in ["ed.split", "ed.rm", "jr.undo", "co.adj", "ex.out", "ed.dup", "ed.mark", "ed.trans", "ed.speed", "ed.sel", "fx.add", "fx.byp", "mo.kf", "mo.layer", "sub.cue", "au.bus", "vx.node", "d3.obj", "ed.trk-", "ed.rename", "au.trk", "ed.import", "ed.lift", "ed.extract", "org.tag", "org.save", "au.voice"] {
+        for esperado in ["ed.split", "ed.rm", "jr.undo", "co.adj", "ex.out", "ed.dup", "ed.mark", "ed.trans", "ed.speed", "ed.sel", "fx.add", "fx.byp", "mo.kf", "mo.layer", "sub.cue", "au.bus", "vx.node", "d3.obj", "ed.trk-", "ed.rename", "au.trk", "ed.import", "ed.lift", "ed.extract", "org.tag", "org.save", "au.voice", "ir.sistema"] {
             assert!(codigos.contains(&esperado), "falta {esperado}");
         }
         for o in ops {
@@ -7547,6 +7865,61 @@ mod tests {
         drop(p);
         std::fs::remove_dir_all(raiz).unwrap();
     }
+    #[test]
+    fn fase5_ops_tipadas_puente_journal_undo() {
+        let (mut p, raiz) = puente_temp("fase5-tipadas");
+        let asset = p.session.project().assets[0].id.clone();
+        // Lote con las 10 ops tipadas nuevas en 1 revisión.
+        let cuerpo = format!(r#"{{"base_rev":0,"ops":[
+          {{"c":"co.timeline","a":{{"vars":{{"exposicion":0.5,"saturacion":1.2}}}}}},
+          {{"c":"co.version","a":{{"accion":"guardar","id":"calida"}}}},
+          {{"c":"au.mix","a":{{"buses":{{"dialogo":{{"gain_db":-3,"pan":0.1}}}},"pistas":{{"1":{{"mute":false}}}}}}}},
+          {{"c":"mo.motion","a":{{"c":101,"vars":{{"opacidad":0.9}}}}}},
+          {{"c":"mo.title","a":{{"id":"t1","texto":"Fiesta","x":0.1,"y":0.8}}}},
+          {{"c":"fx.prim","a":{{"c":101,"clase":"grano","cantidad":0.3}}}},
+          {{"c":"vx.matte","a":{{"id":"m1","c":101,"cantidad":0.5,"pluma":0.1}}}},
+          {{"c":"d3.scene","a":{{"objetos":[{{"id":"esfera","k":"esfera"}},{{"id":"cubo","k":"cubo","escala":2}}]}}}},
+          {{"c":"ed.subclip","a":{{"id":"sub1","as":"{asset}","nombre":"entrada","s":0,"f":90}}}},
+          {{"c":"ed.replace","a":{{"t":1,"c":101,"as":"{asset}","ss":0}}}}
+        ]}}"#);
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan", &cuerpo);
+        assert_eq!(code, 200, "{r}");
+        let params = &p.session.project().params;
+        for clave in [
+            "color|proyecto|exposicion", "color|proyecto|version:calida",
+            "mezcla|bus:dialogo|gain_db", "audio|track:1|mute",
+            "motion|clip:101|opacidad", "motion|proyecto|layer:t1:texto",
+            "vfx|clip:101|fx:grano", "vfx|clip:101|node:m1",
+            "3d|proyecto|obj:esfera", "3d|proyecto|obj:cubo:escala",
+            "meta|subclip:sub1|fin",
+        ] {
+            assert!(params.contains_key(clave), "falta {clave}");
+        }
+        // org.query lista el subclip.
+        let (code, r) = ecap(&mut p, r#"{"c":"org.query","a":{}}"#);
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["subclips"][0]["id"], json!("sub1"), "{r}");
+        // Cambiar color y activar la versión restaura la foto.
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan",
+            r#"{"base_rev":1,"ops":[{"c":"co.timeline","a":{"vars":{"exposicion":-1,"contraste":2}}}]}"#);
+        assert_eq!(code, 200, "{r}");
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan",
+            r#"{"base_rev":2,"ops":[{"c":"co.version","a":{"accion":"activar","id":"calida"}}]}"#);
+        assert_eq!(code, 200, "{r}");
+        let params = &p.session.project().params;
+        assert_eq!(params["color|proyecto|exposicion"], ParamValue::Num { v: 0.5 });
+        assert!(!params.contains_key("color|proyecto|contraste"),
+            "activar retira lo que la foto no trae");
+        // Undo exacto de la activación.
+        let (code, r) = post_ruta(&mut p, "/api/ai/plan",
+            r#"{"base_rev":3,"ops":[{"c":"jr.undo","a":{}}]}"#);
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(p.session.project().params["color|proyecto|exposicion"],
+            ParamValue::Num { v: -1.0 });
+        drop(p);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
     #[test]
     fn operaciones_semanticas_departamentos_journal_y_undo() {
         let (mut p, raiz) = puente_temp("ops-semanticas");
@@ -8463,10 +8836,13 @@ mod tests {
     #[test]
     fn au_voice_abierta_journala_sintetiza_recibo_y_undo() {
         let (mut p, raiz) = puente_temp("au-voice");
-        // Catálogo: 20 voces + backend declarado.
+        // Catálogo: 57 voces mexicanas + backend declarado.
         let (code, cat) = get(&mut p, "/api/ai/catalog");
         assert_eq!(code, 200);
-        assert_eq!(cat["voces"]["voces"].as_array().unwrap().len(), 20, "{cat}");
+        assert_eq!(cat["voces"]["voces"].as_array().unwrap().len(), 57, "{cat}");
+        assert_eq!(cat["voces"]["peso_rr_defecto"], json!(2.0), "{cat}");
+        assert!(cat["voces"]["voces"].as_array().unwrap().iter().any(|v| v[0] == json!("luma-citlali")), "{cat}");
+        assert_eq!(cat["voces"]["emociones_centradas"].as_array().unwrap().len(), 16, "{cat}");
         assert!(cat["ops"].as_array().unwrap().iter().any(|o| o["c"] == json!("au.voice")));
         // Voz inventada, mezcla libre, emoción libre, extremos y
         // extra: journala + WAV + recibo, sin rechazo por tipo.
@@ -8508,6 +8884,8 @@ mod tests {
         assert_eq!(code, 200, "{r}");
         assert_eq!(r["voz"]["sintetizado"], json!(0), "{r}");
         assert_eq!(r["voz"]["perfil"]["mezcla_spec"], json!("em_santa:0.6000,am_onyx:0.4000"));
+        assert_eq!(r["voz"]["perfil"]["peso_rr"], json!(2.0), "{r}");
+        assert_eq!(r["voz"]["perfil"]["modismos_mex"], json!(true), "{r}");
         drop(p);
         std::fs::remove_dir_all(raiz).unwrap();
     }

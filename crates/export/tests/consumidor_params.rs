@@ -1150,7 +1150,7 @@ fn vfx_grafo_journalado_preview_export_y_abstencion() {
     let p = proyecto(&dir, params(&[("vfx|proyecto|grafo", txt(grafo))]));
     let consumo = consumir_params(&p);
     assert!(consumo.recibo.abstenciones.is_empty(), "{:?}", consumo.recibo);
-    assert!(consumo.opciones.grafo_vfx.is_some());
+    assert!(!consumo.opciones.grafos_vfx.is_empty());
     let mut rgb = vec![200u8; 128 * 72 * 3];
     let recibo = aplicar_preview_rgb8(&p, &mut rgb, 0).unwrap();
     assert!(recibo.abstenciones.is_empty(), "{recibo:?}");
@@ -1164,7 +1164,7 @@ fn vfx_grafo_journalado_preview_export_y_abstencion() {
     let grafo_z = r#"{"nodos":[{"id":"in","operacion":{"op":"entrada","nombre":"imagen","tipo":"imagen"},"entradas":[]},{"id":"z","operacion":{"op":"entrada","nombre":"profundidad","tipo":"profundidad"},"entradas":[]},{"id":"d","operacion":{"op":"desenfoque_profundidad","foco":0.5,"rango":0.5,"radio":2},"entradas":["in","z"]}],"salida":"d"}"#;
     let p_z = proyecto(&dir, params(&[("vfx|proyecto|grafo", txt(grafo_z))]));
     let consumo = consumir_params(&p_z);
-    assert!(consumo.opciones.grafo_vfx.is_none());
+    assert!(consumo.opciones.grafos_vfx.is_empty());
     assert!(
         consumo.recibo.abstenciones.join("\n").contains("sin insumo real"),
         "{:?}", consumo.recibo
@@ -1364,5 +1364,55 @@ fn cola_journalada_entrega_y_recupera() {
     let (informe2, _) = entregar_cola_desde_params(&p, &entregas, 7, None).unwrap();
     assert_eq!(informe2.hechos(), 2);
     assert_eq!(informe2.recuperados, 2, "{:?}", informe2.trabajos);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fase4_esl_a_consumidor_preview_y_recibo() {
+    // Autoridad común: los params salen de douno_core::ecap (la
+    // misma semántica puente/nativo), no escritos a mano.
+    let mut mapa: BTreeMap<String, ParamValue> = BTreeMap::new();
+    fn aplicar(mapa: &mut BTreeMap<String, ParamValue>, c: &str, a: serde_json::Value) {
+        let cmds = douno_core::ecap::mutation_cmds(c, &a, mapa).unwrap();
+        for cmd in &cmds {
+            douno_core::ecap::aplicar_param(mapa, cmd).unwrap();
+        }
+    }
+    aplicar(&mut mapa, "img.trace", serde_json::json!({"id": "logo", "capas": [
+        {"id": "logo1", "tipo": "rect", "color": [1.0, 0.0, 0.0], "x": 0.0, "y": 0.0,
+         "ancho": 0.8, "alto": 0.8, "opacidad": 1.0}]}));
+    aplicar(&mut mapa, "web.compile", serde_json::json!({"id": "intro", "inicio": 0, "fin": 60,
+        "fuente": "<svg width=\"128\" height=\"72\"><rect x=\"0\" y=\"0\" width=\"64\" height=\"36\" fill=\"#00ff00\"/></svg>"}));
+    aplicar(&mut mapa, "web.sync", serde_json::json!({"id": "intro", "fps_num": 30, "fps_den": 1}));
+    aplicar(&mut mapa, "gx.group", serde_json::json!({"id": "g1", "capas": ["logo1"], "opacidad": 0.5}));
+    aplicar(&mut mapa, "d3.depth", serde_json::json!({"obj": "pieza", "profundidad": -2.0}));
+    aplicar(&mut mapa, "d3.material", serde_json::json!({"obj": "pieza", "material": "metal", "roughness": 0.3}));
+    // Objeto base para que profundidad/material tengan escena.
+    mapa.insert("3d|obj:pieza|primitiva".into(), txt("cubo"));
+    aplicar(&mut mapa, "vx.relight", serde_json::json!({"direccion": [0.5, 0.5, 1.0], "intensidad": 0.6, "ambiente": 0.7}));
+    aplicar(&mut mapa, "engine.select", serde_json::json!({"motor": "cpu"}));
+    aplicar(&mut mapa, "cr.branch", serde_json::json!({"id": "calida"}));
+
+    let dir = tmpdir("fase4");
+    let p = proyecto(&dir, mapa);
+    let consumo = consumir_params(&p);
+    assert_eq!(consumo.opciones.motor_solicitado.as_deref(), Some("cpu"));
+    assert!(!consumo.opciones.grafos_vfx.is_empty(), "relight -> grafo VFX");
+    assert!(consumo.opciones.capas_motion.iter().any(|c| c.id == "logo1"),
+        "img.trace capa: {:?}", consumo.recibo);
+    assert!(consumo.opciones.capas_motion.iter().any(|c| c.id.starts_with("web:intro")),
+        "web.compile capas: {:?}", consumo.recibo);
+    assert!(!consumo.opciones.escenas3d.is_empty(), "d3 objeto en escena");
+    let logo = consumo.opciones.capas_motion.iter().find(|c| c.id == "logo1").unwrap();
+    assert!(matches!(logo.opacity, douno_motion_graphics::Scalar::Constant(v) if (v - 0.5).abs() < 1e-6),
+        "opacidad de grupo aplicada: {:?}", logo.opacity);
+    // Preview compone grafo derivado + capas: píxeles cambian.
+    let mut rgb = vec![128u8; 128 * 72 * 3];
+    let antes = rgb.clone();
+    aplicar_preview_rgb8(&p, &mut rgb, 0).unwrap();
+    assert_ne!(rgb, antes, "preview fase4 compone de verdad");
+    // Compilador sobre el grafo de entrega: identidad + motores.
+    let informe = douno_export::render_plan::compilar_entrega(&p, &consumo.opciones, false).unwrap();
+    assert!(informe.kernels >= 2 && !informe.motores.is_empty(), "{informe:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
