@@ -211,6 +211,11 @@ pub struct QcEntrega {
     pub canales_audio: u16,
     /// PTS VFR muxados (muestras 48 kHz) si la entrega fue VFR.
     pub pts_vfr: Option<Vec<u64>>,
+    /// Pico por canal dBFS del audio final (re-decodificado en
+    /// comprimidos): medidores 5.1/estéreo del recibo.
+    pub niveles_canales_db: Vec<f64>,
+    /// Cómo se hizo el 5.1 (mezcla de buses/upmix) si aplica.
+    pub mezcla51: Option<String>,
     /// Detalle del reparseo (pistas MP4, PNG contados, …).
     pub detalle: String,
 }
@@ -362,10 +367,10 @@ fn exportar_preset_interno(
     // comprimidos/MP4-PCM/GIF los encoders medidos son mono/
     // estéreo: abstención nombrada, nunca bajada a estéreo.
     if opciones.canales_salida == 6
-        && !matches!(preset, PresetNativo::MasterY4mWav | PresetNativo::PngWav)
+        && !matches!(preset, PresetNativo::MasterY4mWav | PresetNativo::PngWav | PresetNativo::Mp4Pcm)
     {
         return Err(format!(
-            "abstención de motor: layout 5.1 no cabe en el preset {} (AAC/Opus/PCM medidos mono/estéreo); entrega master_y4m_wav o png_wav con WAV 5.1, o pide estéreo",
+            "abstención de motor: layout 5.1 no cabe en el preset {} (AAC/Opus medidos mono/estéreo); entrega master_y4m_wav, png_wav o mp4_pcm (PCM 5.1 con layout chan) con 5.1, o pide estéreo",
             preset.nombre()
         ).into());
     }
@@ -378,9 +383,9 @@ fn exportar_preset_interno(
     // VFR solo en distribución H.264 (crear_vfr); con bitrate fijo
     // no hay ruta medida combinada: abstención nombrada.
     if opciones.pts_vfr.is_some() {
-        if !matches!(preset, PresetNativo::Mp4Distribucion | PresetNativo::MovDistribucion | PresetNativo::MkvDistribucion) {
+        if !matches!(preset, PresetNativo::Mp4Distribucion | PresetNativo::MovDistribucion | PresetNativo::MkvDistribucion | PresetNativo::MasterY4mWav) {
             return Err(format!(
-                "abstención de motor: VFR no cabe en el preset {} (solo mp4/mov/mkv de distribución muxan duraciones variables); el máster Y4M es CFR declarado",
+                "abstención de motor: VFR no cabe en el preset {} (mp4/mov/mkv de distribución muxan duraciones variables; master_y4m_wav lleva sidecar .vfr.json racional exacto); el resto es CFR declarado",
                 preset.nombre()
             ).into());
         }
@@ -720,6 +725,12 @@ fn qc_senal_redecodificada(
     Ok(analizador.cerrar())
 }
 
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 { let r = a % b; a = b; b = r; }
+    a.max(1)
+}
+fn json_pair(n: u64, d: u64) -> serde_json::Value { serde_json::json!([n, d]) }
+
 fn entregar(
     p: &Project,
     out: &Path,
@@ -731,7 +742,14 @@ fn entregar(
     plan: RenderPlan,
 ) -> Result<InformeEntregaNativa> {
     // Archivos finales creados, para retirarlos si el QC no casa.
-    let mut creados: Vec<PathBuf> = Vec::new();
+    // La salida (y sidecars del máster) se registran antes de
+    // crear nada: un fallo/cancelación a mitad los retira todos
+    // (la existencia previa ya abstuvo en el llamador).
+    // Solo `out`: su existencia previa ya abstuvo; los sidecars
+    // del máster los limpia el propio render si los creó él, y
+    // el .vfr.json se registra al crearlo (nunca se borra un
+    // archivo preexistente).
+    let mut creados: Vec<PathBuf> = vec![out.to_path_buf()];
     let intento = (|| -> Result<InformeEntregaNativa> {
         let destino_render = if preset == PresetNativo::MasterY4mWav {
             out.to_path_buf()
@@ -780,18 +798,54 @@ fn entregar(
             analizador.audio_pcm(&pcm.data);
             analizador.cerrar()
         };
+        let mut niveles_canales_db = crate::native::niveles_canales_db(&pcm);
         let mut detalle: String;
         let mut senal_redecodificada: Option<crate::qc_senal::InformeQcSenal> = None;
         match preset {
             PresetNativo::MasterY4mWav => {
-                creados.push(out.to_path_buf());
                 creados.push(wav_render.clone());
                 creados.extend(informe.sidecars_subtitulos.iter().cloned());
                 detalle = format!(
                     "Y4M {ancho}×{alto} {} cuadros + WAV {} muestras {} canales reparseados{}",
                     informe.cuadros, muestras, pcm.channels,
-                    if pcm.channels == 6 { " (5.1 L R C LFE Ls Rs, upmix declarado)" } else { "" }
+                    informe.mezcla51.as_deref().map(|m| format!(" ({m})")).unwrap_or_default()
                 );
+                if let Some(pts) = &opciones.pts_vfr {
+                    // VFR en máster: Y4M no lleva timestamps; el
+                    // sidecar racional exacto sí, y el QC lo
+                    // reparsea contra lo pedido (sin resampleo).
+                    let racional: Vec<(u64, u64)> = opciones.pts_vfr_racional.clone()
+                        .unwrap_or_else(|| pts.iter().map(|&x| {
+                            let g = gcd(x, 48_000); (x / g, 48_000 / g)
+                        }).collect());
+                    let doc = serde_json::json!({
+                        "version": 1, "base": "segundos racionales exactos por cuadro",
+                        "cuadros": pts.len(), "muestras_total": muestras,
+                        "pts_muestras48k": pts,
+                        "pts_racional": racional.iter().map(|(n, d)| json_pair(*n, *d)).collect::<Vec<_>>(),
+                        "duraciones_muestras48k": pts.windows(2).map(|w| w[1] - w[0])
+                            .chain([muestras as u64 - pts.last().copied().unwrap_or(0)])
+                            .collect::<Vec<_>>(),
+                    });
+                    let sidecar = out.with_extension("vfr.json");
+                    creados.push(sidecar.clone());
+                    let mut f = std::fs::OpenOptions::new().write(true).create_new(true)
+                        .open(&sidecar)?;
+                    use std::io::Write;
+                    f.write_all(serde_json::to_string_pretty(&doc)?.as_bytes())?;
+                    f.flush()?;
+                    let leido: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&sidecar)?)?;
+                    let pts_leidos: Vec<u64> = leido["pts_muestras48k"].as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
+                        .unwrap_or_default();
+                    if pts_leidos != *pts {
+                        return Err("QC VFR: sidecar .vfr.json reparseado no casa con los PTS pedidos".into());
+                    }
+                    detalle.push_str(&format!(
+                        "; VFR {} PTS racionales exactos en sidecar .vfr.json reparseado (Y4M sin timestamps, declarado)",
+                        pts.len()));
+                }
             }
             PresetNativo::Mp4Pcm => {
                 // Con cues en la secuencia, la pista de subtítulos
@@ -820,6 +874,9 @@ fn entregar(
                 creados.push(out.to_path_buf());
                 let mut frame = Vec::new();
                 for i in 0..y4m.frame_count() {
+                    if let Some(c) = &opciones.control {
+                        c.verificar()?; c.fijar_etapa("codificando"); c.avanzar(i as u64);
+                    }
                     y4m.read_ordinal(i, &mut frame)?;
                     let rgb = yuv420_a_rgb(&frame, ancho as usize, alto as usize)?;
                     mux.escribir_cuadro_rgb(&rgb)?;
@@ -874,6 +931,9 @@ fn entregar(
                 };
                 let mut frame = Vec::new();
                 for i in 0..y4m.frame_count() {
+                    if let Some(c) = &opciones.control {
+                        c.verificar()?; c.fijar_etapa("codificando"); c.avanzar(i as u64);
+                    }
                     y4m.read_ordinal(i, &mut frame)?;
                     match &opciones.pts_vfr {
                         Some(pts) => cod.cuadro_en(&frame, pts[i])?,
@@ -955,6 +1015,9 @@ fn entregar(
                         data_dec.push((canal[i].clamp(-1.0, 1.0) * 32767.0) as i16);
                     }
                 }
+                niveles_canales_db = crate::native::niveles_canales_db(&native::Pcm {
+                    channels: pcm.channels, data: data_dec.clone(),
+                });
                 medicion = medir_loudness(
                     &native::Pcm {
                         channels: pcm.channels,
@@ -1026,6 +1089,9 @@ fn entregar(
                 )?;
                 let mut frame = Vec::new();
                 for i in 0..y4m.frame_count() {
+                    if let Some(c) = &opciones.control {
+                        c.verificar()?; c.fijar_etapa("codificando"); c.avanzar(i as u64);
+                    }
                     y4m.read_ordinal(i, &mut frame)?;
                     cod.cuadro(&frame)?;
                 }
@@ -1071,6 +1137,9 @@ fn entregar(
                 )?;
                 let mut frame = Vec::new();
                 for i in 0..y4m.frame_count() {
+                    if let Some(c) = &opciones.control {
+                        c.verificar()?; c.fijar_etapa("codificando"); c.avanzar(i as u64);
+                    }
                     y4m.read_ordinal(i, &mut frame)?;
                     let (y, u, v, cll, fall) = cuadro_sdr_a_hdr10(&frame, ancho as usize, alto as usize);
                     cod.declarar_luminancia(cll, fall);
@@ -1126,6 +1195,9 @@ fn entregar(
                 )?;
                 let mut frame = Vec::new();
                 for i in 0..y4m.frame_count() {
+                    if let Some(c) = &opciones.control {
+                        c.verificar()?; c.fijar_etapa("codificando"); c.avanzar(i as u64);
+                    }
                     y4m.read_ordinal(i, &mut frame)?;
                     if senal == SenalHevc::Hlg {
                         let (y, u, v) =
@@ -1212,6 +1284,9 @@ fn entregar(
                 let mut cuadros_rgb = Vec::with_capacity(y4m.frame_count());
                 let mut frame = Vec::new();
                 for i in 0..y4m.frame_count() {
+                    if let Some(c) = &opciones.control {
+                        c.verificar()?; c.fijar_etapa("codificando"); c.avanzar(i as u64);
+                    }
                     y4m.read_ordinal(i, &mut frame)?;
                     cuadros_rgb.push(yuv420_a_rgb(&frame, ancho as usize, alto as usize)?);
                 }
@@ -1265,6 +1340,9 @@ fn entregar(
                 creados.push(out.to_path_buf());
                 let mut frame = Vec::new();
                 for i in 0..y4m.frame_count() {
+                    if let Some(c) = &opciones.control {
+                        c.verificar()?; c.fijar_etapa("codificando"); c.avanzar(i as u64);
+                    }
                     y4m.read_ordinal(i, &mut frame)?;
                     let rgb = yuv420_a_rgb(&frame, ancho as usize, alto as usize)?;
                     let png = out.join(format!("cuadro_{i:06}.png"));
@@ -1312,9 +1390,10 @@ fn entregar(
                 );
             }
         }
+        let mut vistos = std::collections::BTreeSet::new();
         let archivos = creados
             .iter()
-            .filter(|path| path.is_file())
+            .filter(|path| path.is_file() && vistos.insert((*path).clone()))
             .map(|path| sha256_archivo(path))
             .collect::<Result<Vec<_>>>()?;
         Ok(InformeEntregaNativa {
@@ -1333,6 +1412,8 @@ fn entregar(
                 senal_redecodificada,
                 canales_audio: pcm.channels,
                 pts_vfr: opciones.pts_vfr.clone(),
+                niveles_canales_db,
+                mezcla51: informe.mezcla51.clone(),
                 detalle,
             },
             informe,

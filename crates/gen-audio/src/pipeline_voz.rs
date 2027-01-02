@@ -36,6 +36,81 @@ use serde::{Deserialize, Serialize};
 /// verificar el audio ingerido contra `audio_sha256` del
 /// manifiesto. Verificado contra vectores conocidos en tests.
 pub fn sha256_hex(datos: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.actualizar(datos);
+    h.finalizar_hex()
+}
+
+/// SHA-256 incremental propio: verificar archivos grandes
+/// (modelo Kokoro ~92 MB) sin cargarlos enteros en memoria.
+pub struct Sha256 {
+    h: [u32; 8],
+    bloque: [u8; 64],
+    en_bloque: usize,
+    total: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            bloque: [0; 64],
+            en_bloque: 0,
+            total: 0,
+        }
+    }
+
+    pub fn actualizar(&mut self, mut datos: &[u8]) {
+        self.total = self.total.wrapping_add(datos.len() as u64);
+        if self.en_bloque > 0 {
+            let falta = 64 - self.en_bloque;
+            let toma = falta.min(datos.len());
+            self.bloque[self.en_bloque..self.en_bloque + toma].copy_from_slice(&datos[..toma]);
+            self.en_bloque += toma;
+            datos = &datos[toma..];
+            if self.en_bloque == 64 {
+                let bloque = self.bloque;
+                comprimir_sha256(&mut self.h, &bloque);
+                self.en_bloque = 0;
+            }
+        }
+        while datos.len() >= 64 {
+            let (bloque, resto) = datos.split_at(64);
+            comprimir_sha256(&mut self.h, bloque);
+            datos = resto;
+        }
+        if !datos.is_empty() {
+            self.bloque[..datos.len()].copy_from_slice(datos);
+            self.en_bloque = datos.len();
+        }
+    }
+
+    pub fn finalizar_hex(mut self) -> String {
+        let bits = self.total.wrapping_mul(8);
+        self.actualizar(&[0x80]);
+        while self.en_bloque != 56 {
+            self.actualizar(&[0]);
+        }
+        // Longitud sin contar el relleno: actualizar() sumó a total,
+        // pero bits ya quedó fijado antes del relleno.
+        let len = bits.to_be_bytes();
+        // Evita que actualizar vuelva a tocar en_bloque tras cerrar:
+        // en_bloque==56 y entran 8 bytes exactos -> un bloque final.
+        self.actualizar(&len);
+        self.h.iter().map(|v| format!("{v:08x}")).collect()
+    }
+}
+
+fn comprimir_sha256(h: &mut [u32; 8], bloque: &[u8]) {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -48,57 +123,43 @@ pub fn sha256_hex(datos: &[u8]) -> String {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bits = (datos.len() as u64) * 8;
-    let mut msg = datos.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes(bloque[i * 4..i * 4 + 4].try_into().unwrap());
     }
-    msg.extend_from_slice(&bits.to_be_bytes());
-    for bloque in msg.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(bloque[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (i, v) in [a, b, c, d, e, f, g, hh].iter().enumerate() {
-            h[i] = h[i].wrapping_add(*v);
-        }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
     }
-    h.iter().map(|v| format!("{v:08x}")).collect()
+    let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+        (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    for (i, v) in [a, b, c, d, e, f, g, hh].iter().enumerate() {
+        h[i] = h[i].wrapping_add(*v);
+    }
 }
 
 // ------------------------------------------------------------ ingesta

@@ -1,20 +1,54 @@
 # EdiT Voice · backend Kokoro (au.voice / edit_voice)
 
 Kokoro-82M int8, pesos **Apache-2.0**, ~116 MB
-(`kokoro-v1.0.int8.onnx` + `voices-v1.0.bin`). Los pesos **no
-viajan en el repo** ni se suben: se instalan aparte.
+(`kokoro-v1.0.int8.onnx` 92.361.271 B + `voices-v1.0.bin`
+28.214.398 B). Los pesos **no viajan en el repo** ni se suben:
+son un componente opcional instalable aparte, con manifiesto
+verificable en `manifiesto.json` (tamaño + SHA-256 por archivo,
+espejo de `MANIFIESTO_KOKORO` en Rust).
 
 ## Instalar el modelo
 
-Deja los dos archivos en una de estas rutas (en este orden):
+Deja los dos archivos en una de estas rutas (en este orden de
+descubrimiento del backend):
 
 1. `$EDIT_KOKORO_DIR` / `$EDIT_VOICE_DIR`
-2. `assets/kokoro/`, `modelo/kokoro/` o `kokoro/modelo/` junto al
-   ejecutable o al directorio de trabajo
+2. `assets/kokoro/` junto al ejecutable o al directorio de trabajo
+   (es donde lo deja `scripts/Install-Studio.ps1 -KokoroRoot …`,
+   verificando el manifiesto antes de copiar)
+3. Datos de usuario sin admin: `%LOCALAPPDATA%\BY-MAUCHRYS\kokoro`,
+   `~/Library/Application Support/EdiT/kokoro`,
+   `$XDG_DATA_HOME/edit/kokoro` o `~/.local/share/edit/kokoro`
 
-Dependencias Python del script: `kokoro-onnx` (MIT), `soundfile`,
-`numpy`. Python a usar: `$EDIT_KOKORO_PYTHON` o `python3`.
-Script alternativo: `$EDIT_KOKORO_SCRIPT`.
+Antes de ejecutar, el backend verifica tamaño y SHA-256 en
+streaming: un archivo del manifiesto que no coincide **no se
+ejecuta** (fallback declarado con motivo); un `.onnx` fuera del
+manifiesto se usa solo declarándolo no verificado en el recibo.
+
+Dependencias Python del puente: `kokoro-onnx` (MIT),
+`onnxruntime`, `soundfile`, `numpy`. Python a usar:
+`$EDIT_KOKORO_PYTHON` o `python3`. Script alternativo:
+`$EDIT_KOKORO_SCRIPT`. Timeout del puente:
+`$EDIT_KOKORO_TIMEOUT_S` (def. 120 s).
+
+## G2P: español propio, sin espeak-ng
+
+En español fonemiza el G2P propio de EdiT en Rust
+(`crates/gen-audio/src/g2p_kokoro.rs`: seseo latinoamericano,
+yeísmo, β/ð/ɣ, acento léxico, números a palabras; θ/ʎ si el
+perfil pide acento peninsular) y el puente recibe `--fonemas`:
+**espeak-ng (GPL) no se carga ni se empaqueta**. Para otros
+idiomas espeak-ng actúa como herramienta separada del usuario,
+declarada en el recibo (`g2p: espeak-ng-separado`).
+
+## Inferencia: puente de proceso, brecha nombrada
+
+No hay crate ONNX en el árbol offline (ort/tract no están en el
+registro local y ort descarga binarios al compilar), así que la
+inferencia corre como proceso local documentado
+(`sintetizar.py`, kokoro-onnx MIT + onnxruntime) con recibo
+JSON, timeout y degradación declarada. El runtime ONNX nativo
+en Rust es la brecha abierta: ver `docs/KOKORO-RUNTIME.md`.
 
 ## Sin modelo
 
@@ -24,12 +58,17 @@ recibo (`backend: "fallback_formantes"`, motivo nombrado), con
 la F0/velocidad/emoción/semitonos del perfil. Nunca suena otra
 voz en silencio ni se finge Kokoro.
 
-## Voz abierta
+## Voz abierta y graves/agudas naturales
 
-Catálogo de 20 perfiles EdiT medidos (LUMA/DOUNO/EdiT, ver
-`project_catalog` → `voces`) como punto de partida. Se acepta
-cualquier `catalogo_id` (también inventado), cualquier mezcla
-de las 54 voces Kokoro o nombres libres con pesos, emoción y
-acento en texto libre, velocidad/semitonos (acotados con ajuste
-declarado) y campos extra, que se conservan en el perfil
-journalado (`voz|tgt|*`, undo exacto).
+Catálogo de 26 perfiles EdiT medidos (LUMA/DOUNO/EdiT, ver
+`project_catalog` → `voces`), incluidas graves naturales
+(DOUNO Profundo/Grave, LUMA Grave) y agudas naturales (LUMA
+Aguda/Cristal, DOUNO Agudo): la mezcla de vectores pone el
+timbre grave/agudo y los semitonos base (±1..3, sin artefacto
+de octava) el registro, con F0 medido en la frase de muestra.
+Es un punto de partida: se acepta cualquier `catalogo_id`
+(también inventado), cualquier mezcla de las 54 voces Kokoro o
+nombres libres con pesos, emoción y acento en texto libre,
+velocidad/semitonos (acotados con ajuste declarado) y campos
+extra, que se conservan en el perfil journalado (`voz|tgt|*`,
+undo exacto). Ningún tipo de voz se rechaza.

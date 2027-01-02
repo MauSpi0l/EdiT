@@ -121,8 +121,17 @@ weights (Apache-2.0, ~116 MB: `kokoro-v1.0.int8.onnx` +
 `tools/kokoro/sintetizar.py` using `kokoro-onnx` (MIT), `numpy`
 and `soundfile` from the user's own Python. No weights, voice
 samples or third-party code are bundled or uploaded in this
-repository; the 20 EdiT catalog profiles are first-party style
+repository; the 26 EdiT catalog profiles are first-party style
 mixes (weights over Kokoro style vectors) with first-party
 measurements. Without the model installed, synthesis falls back
-to the declared first-party formant preview. See
-`tools/kokoro/README.md`.
+to the declared first-party formant preview. The packaged
+manifest `tools/kokoro/manifiesto.json` (size + SHA-256 per
+file, mirrored in Rust) is verified by the backend before
+execution and by the installer before copying. Spanish
+phonemization is first-party Rust (`g2p_kokoro.rs`); espeak-ng
+(GPL-3.0) is **not bundled** and only acts, for non-Spanish
+languages, as a separately installed user tool declared in the
+synthesis receipt. No ONNX Rust crate is used (none in the
+offline registry; `ort` downloads binaries), so inference is a
+documented local-process bridge. See `tools/kokoro/README.md`
+and `docs/KOKORO-RUNTIME.md`.

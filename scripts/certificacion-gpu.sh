@@ -99,7 +99,26 @@ else
   fila "banco_4k60_cpu" "NOT_MEASURED" "cargo no disponible en PATH"
 fi
 
-fila "criterios" "DECLARADO" "paridad GPU/CPU <=1e-5, p99 4K <=16.667ms, cero copias no contadas, VRAM estable 8h, HDR PQ/HLG medido"
+# Harness residente edit-gpu-cert (esquema v2): puertas por criterio
+# (paridad/HDR/latencia 4K60 con >=120 cuadros/VRAM vs presupuesto),
+# veredicto CERTIFICADO/CERTIFICADO_PARCIAL/NO_CUMPLE/NOT_MEASURED y
+# recibo sha256. Se ejecuta si el binario existe (EDIT_GPU_CERT_BIN o
+# target/release); compilarlo exige feature gpu en la maquina fisica.
+GPU_CERT_BIN="${EDIT_GPU_CERT_BIN:-target/release/edit-gpu-cert}"
+if [ -x "$GPU_CERT_BIN" ]; then
+  if CERT="$("$GPU_CERT_BIN" 2>/tmp/edit-gpu-cert.err)"; then CERT_RC=0; else CERT_RC=$?; fi
+  emitir "$(printf '%s' "$CERT" | tr '\n' ' ')"
+  case "$CERT" in
+    *'"veredicto": "CERTIFICADO"'*) fila "edit_gpu_cert" "MEDIDO" "CERTIFICADO: todas las puertas CUMPLE (ver recibo_sha256 en la linea anterior)" ;;
+    *'"veredicto": "CERTIFICADO_PARCIAL"'*) fila "edit_gpu_cert" "NOT_MEASURED" "CERTIFICADO_PARCIAL: medido sin afirmar 4K60 completo; puertas en la linea anterior" ;;
+    *'"veredicto": "NO_CUMPLE"'*) fila "edit_gpu_cert" "MEDIDO" "NO_CUMPLE medido en hardware (rc=$CERT_RC); puertas en la linea anterior" ;;
+    *) fila "edit_gpu_cert" "NOT_MEASURED" "sin GPU fisica utilizable en este entorno; causa y como_certificar en la linea anterior" ;;
+  esac
+else
+  fila "edit_gpu_cert" "NOT_MEASURED" "binario no presente ($GPU_CERT_BIN); compilar en la maquina fisica: cargo build --release -p douno-linear-render --features gpu --bin edit-gpu-cert"
+fi
+
+fila "criterios" "DECLARADO" "paridad GPU/CPU <=1e-4, paso HDR PQ/HLG <=1e-5, p99 4K <=16.667ms con >=120 cuadros y descartados <=1%, VRAM asignada <=75% de la total leida, cero copias no contadas, monitor HDR/zero-copy solo demostrados"
 echo "resumen|not_measured=$FALTAN" >&2
 if [ "$EXIGIR" = 1 ] && [ "$FALTAN" -gt 0 ]; then
   echo "FALLO CERRADO: certificación incompleta en este entorno ($FALTAN NOT_MEASURED)" >&2

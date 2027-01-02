@@ -1275,3 +1275,117 @@ pub fn entregar_ex_out(
             "e": format!("entrega creada pero recibo no escrito ({}): {e}", recibo_path.display())}),
     }
 }
+
+/// `ex.out{cola:[{out,preset?,draft?}]}` nativo: cola secuencial
+/// multiformato sobre la misma entrega real de un trabajo, con
+/// manifiesto recuperable `entregas/cola-entrega.json`: trabajo
+/// hecho y verificado por sha256 se salta al reanudar, salida
+/// corrupta se nombra y nunca se sobrescribe. Progreso por
+/// trabajo en el resultado (la llamada MCP es síncrona; la
+/// cancelación intra-trabajo con progreso en cuadros vive en la
+/// cola del puente/shell). Dry-run valida la lista sin crear.
+pub fn entregar_ex_out_cola(
+    journal: &Path,
+    doc: &migration::Document,
+    revision: u64,
+    document_sha256: &str,
+    a: &Value,
+    dry_run: bool,
+) -> Value {
+    let Some(lista) = a.get("cola").and_then(|v| v.as_array()) else {
+        return json!({"ok": 0, "applied": 0,
+            "e": "ex.out cola debe ser [{out,preset?,draft?}] de 1..32 trabajos"});
+    };
+    if lista.is_empty() || lista.len() > 32 {
+        return json!({"ok": 0, "applied": 0,
+            "e": "ex.out cola debe ser [{out,preset?,draft?}] de 1..32 trabajos"});
+    }
+    let mut vistos = BTreeSet::new();
+    for t in lista {
+        let out = t.get("out").or_else(|| t.get("salida"))
+            .and_then(|v| v.as_str()).unwrap_or_default();
+        if out.is_empty() || out.contains(['/', '\\']) || !vistos.insert(out.to_string()) {
+            return json!({"ok": 0, "applied": 0,
+                "e": format!("ex.out cola: salida {out:?} debe ser nombre base único dentro de entregas/")});
+        }
+    }
+    if dry_run {
+        return json!({"ok": 1, "dry": 1, "applied": 0, "publicado": false,
+            "cola": lista.len(), "r": revision,
+            "nota": "dry_run: lista válida; QC y manifiesto solo tras entrega real"});
+    }
+    let dir = journal.join("entregas");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return json!({"ok": 0, "applied": 0, "e": format!("entregas/: {e}")});
+    }
+    let manifiesto_path = dir.join("cola-entrega.json");
+    // Hechos previos verificables del manifiesto anterior.
+    let previos: BTreeMap<String, Value> = std::fs::read(&manifiesto_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|doc| doc["trabajos"].as_array().cloned())
+        .map(|trabajos| trabajos.iter()
+            .filter(|t| t["estado"] == "hecho")
+            .filter_map(|t| Some((t["id"].as_str()?.to_string(), t.clone())))
+            .collect())
+        .unwrap_or_default();
+    let mut resultados: Vec<Value> = Vec::new();
+    let mut recuperados = 0usize;
+    let persistir = |resultados: &[Value]| {
+        let doc = json!({"version": 1, "revision": revision,
+            "document_sha256": document_sha256, "trabajos": resultados});
+        let tmp = manifiesto_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, serde_json::to_string_pretty(&doc).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&tmp, &manifiesto_path);
+        }
+    };
+    for (i, t) in lista.iter().enumerate() {
+        let out = t.get("out").or_else(|| t.get("salida"))
+            .and_then(|v| v.as_str()).unwrap_or_default();
+        let id = format!("cola-{i}-{out}");
+        // Recuperación: hecho anterior con sha256 verificado.
+        if let Some(previo) = previos.get(&id) {
+            let archivos = previo["archivos"].as_array().cloned().unwrap_or_default();
+            let verificado = !archivos.is_empty() && archivos.iter().all(|a| {
+                let path = dir.join(a["path"].as_str().unwrap_or_default()
+                    .strip_prefix("entregas/").unwrap_or_default());
+                super::hash(&path).is_ok_and(|h| h == a["sha256"].as_str().unwrap_or_default())
+            });
+            if verificado {
+                recuperados += 1;
+                let mut r = previo.clone();
+                r["recuperado"] = json!(true);
+                resultados.push(r);
+                persistir(&resultados);
+                continue;
+            }
+            if dir.join(out).exists() {
+                resultados.push(json!({"id": id, "estado": "fallido",
+                    "motivo": format!("recuperación: entregas/{out} existe pero su sha256 no casa con el manifiesto; no se sobrescribe")}));
+                persistir(&resultados);
+                continue;
+            }
+        }
+        let v = entregar_ex_out(journal, doc, revision, document_sha256, t, false);
+        if v["ok"] == 1 {
+            resultados.push(json!({"id": id, "estado": "hecho",
+                "destino": v["destino"], "recibo": v["recibo"],
+                "archivos": v["archivos"], "recuperado": false}));
+        } else if v["abst"] == 1 {
+            resultados.push(json!({"id": id, "estado": "abstencion",
+                "motivos_abstencion": v["motivos_abstencion"]}));
+        } else {
+            resultados.push(json!({"id": id, "estado": "fallido",
+                "motivo": v["e"].as_str().unwrap_or("fallo sin motivo")}));
+        }
+        persistir(&resultados);
+    }
+    let hechos = resultados.iter().filter(|t| t["estado"] == "hecho").count();
+    json!({"ok": 1, "applied": hechos, "publicado": hechos > 0,
+        "publicacion_externa": false,
+        "cola": {"trabajos": resultados, "hechos": hechos,
+                 "recuperados": recuperados,
+                 "manifiesto": "entregas/cola-entrega.json"},
+        "r": revision, "document_sha256": document_sha256,
+        "nota": "cola secuencial nativa con manifiesto recuperable sha256; nunca se publica"})
+}

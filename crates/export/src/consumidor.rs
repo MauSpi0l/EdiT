@@ -28,7 +28,7 @@ use crate::entrega_preset::{
 };
 use crate::loudness::ObjetivoLoudness;
 use crate::native::{
-    AjusteMezcla, BalanceTramo, CueNativo, EfectoNativo, FxClipConsumo, GranoConsumo,
+    AjusteMezcla, BalanceTramo, ControlEntrega, CueNativo, EfectoNativo, FxClipConsumo, GranoConsumo,
     LimpiezaNativa, MatrizTramo,
     MezclaConsumo, OpacidadConsumo, OpcionesNativas, RetimeNativo, TransicionNativa,
 };
@@ -1448,6 +1448,27 @@ fn consumir_audio(
             }
             None => recibo.abst(clave, "pan debe ser num en [-1,1]"),
         },
+        "surround" | "trasero" | "frente_atras" => match num(valor).filter(|v| (-1.0..=1.0).contains(v)) {
+            Some(v) => {
+                ajuste.surround = v;
+                recibo.ok(clave, &format!("colocación 5.1 frente(-1)/atrás(+1){detalle_bus}; en layout 5.1 manda mezcla de buses real, en estéreo no toca muestras"));
+            }
+            None => recibo.abst(clave, "surround debe ser num en [-1,1] (-1 frente, +1 atrás)"),
+        },
+        "centro" | "center" => match num(valor).filter(|v| (0.0..=1.0).contains(v)) {
+            Some(v) => {
+                ajuste.centro = v;
+                recibo.ok(clave, &format!("ganancia al canal central 5.1 desde suma mono{detalle_bus}"));
+            }
+            None => recibo.abst(clave, "centro debe ser num en [0,1]"),
+        },
+        "lfe" | "sub" | "subgrave" => match num(valor).filter(|v| (0.0..=1.0).contains(v)) {
+            Some(v) => {
+                ajuste.lfe = v;
+                recibo.ok(clave, &format!("ganancia al LFE 5.1 desde suma mono sin filtrar{detalle_bus}"));
+            }
+            None => recibo.abst(clave, "lfe debe ser num en [0,1]"),
+        },
         "mute" => match booleano(valor) {
             Some(b) => {
                 ajuste.mute = b;
@@ -1476,7 +1497,7 @@ fn consumir_audio(
         _ => recibo.abst(
             clave,
             "sin consumidor de mezcla con ese nombre \
-             (gain_db/pan/mute/solo/bus/alcance/limpieza/lufs)",
+             (gain_db/pan/surround/centro/lfe/mute/solo/bus/alcance/limpieza/lufs)",
         ),
     }
 }
@@ -1645,6 +1666,66 @@ fn consumir_motion_vfx(
     let _ = MezclaConsumo::default();
 }
 
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 { let r = a % b; a = b; b = r; }
+    a.max(1)
+}
+
+/// Parsea PTS VFR racionales en segundos: JSON `[[num,den],...]`,
+/// `["num/den",...]`, `[muestras48k,...]` o lista de texto
+/// `0,1/24,1/12`. `None` si la forma no casa.
+fn parse_vfr_racional(v: &str) -> Option<Vec<(u64, u64)>> {
+    let t = v.trim();
+    if let Ok(j) = serde_json::from_str::<serde_json::Value>(t) {
+        let lista = j.as_array()?;
+        let mut salida = Vec::with_capacity(lista.len());
+        for item in lista {
+            match item {
+                serde_json::Value::Number(n) => salida.push((n.as_u64()?, 48_000)),
+                serde_json::Value::String(txt) => salida.push(parse_racional_txt(txt)?),
+                serde_json::Value::Array(par) if par.len() == 2 => {
+                    salida.push((par[0].as_u64()?, par[1].as_u64()?));
+                }
+                _ => return None,
+            }
+        }
+        return Some(salida);
+    }
+    t.split(',').map(|x| parse_racional_txt(x.trim())).collect()
+}
+
+fn parse_racional_txt(t: &str) -> Option<(u64, u64)> {
+    match t.split_once('/') {
+        Some((n, d)) => Some((n.trim().parse().ok()?, d.trim().parse().ok()?)),
+        None => Some((t.parse().ok()?, 1)),
+    }
+}
+
+/// Cuadro que se presenta en la muestra 48 kHz `muestra` según
+/// los PTS VFR: el último PTS ≤ muestra (preview = export, el
+/// mismo mapeo que muxa la entrega). `None` antes del primero.
+pub fn cuadro_vfr_en_muestra(pts: &[u64], muestra: u64) -> Option<usize> {
+    match pts.binary_search(&muestra) {
+        Ok(i) => Some(i),
+        Err(0) => None,
+        Err(i) => Some(i - 1),
+    }
+}
+
+/// Cuadro de preview en un instante (muestras 48 kHz) con la
+/// semántica de la entrega: VFR journalado manda su mapeo
+/// exacto; sin VFR, la cadencia racional del perfil. Preview y
+/// export presentan el mismo cuadro en el mismo instante.
+pub fn cuadro_preview_en_muestra(p: &Project, muestra: u64) -> u64 {
+    let consumo = consumir_params(p);
+    if let Some(pts) = &consumo.opciones.pts_vfr {
+        return cuadro_vfr_en_muestra(pts, muestra).unwrap_or(0) as u64;
+    }
+    let fps = p.profile.fps;
+    (u128::from(muestra) * u128::from(fps.num.max(1))
+        / (48_000u128 * u128::from(fps.den.max(1)))) as u64
+}
+
 #[allow(clippy::too_many_arguments)]
 fn consumir_export(
     p: &Project,
@@ -1790,7 +1871,7 @@ fn consumir_export(
             match canales {
                 Some(6) => {
                     opciones.canales_salida = 6;
-                    recibo.ok(clave, "layout 5.1 (L R C LFE Ls Rs) por upmix declarado de la mezcla estéreo final en presets con WAV sidecar; comprimidos mono/estéreo abstienen nombrados");
+                    recibo.ok(clave, "layout 5.1 (L R C LFE Ls Rs): con surround/centro/lfe de fuentes/buses es mezcla de buses real, sin colocación upmix declarado; master_y4m_wav/png_wav/mp4_pcm lo llevan entero, comprimidos AAC/Opus abstienen nombrados");
                 }
                 Some(_) => {
                     opciones.canales_salida = 2;
@@ -1800,24 +1881,47 @@ fn consumir_export(
             }
         }
         "vfr" | "pts_vfr" => {
-            let pts: Option<Vec<u64>> = match valor {
+            // PTS racionales exactos: nums = muestras 48 kHz;
+            // texto JSON [[num,den],...] o ["num/den",...] en
+            // segundos, o lista "0,1/24,1/12". La conversión a
+            // muestras debe ser exacta: si un racional no cae
+            // en la rejilla 48 kHz se abstiene nombrando el
+            // índice, nunca se resamplea en silencio.
+            let racional: Option<Vec<(u64, u64)>> = match valor {
                 ParamValue::Nums { v } => v.iter().map(|x| {
                     (x.is_finite() && *x >= 0.0 && x.fract() == 0.0 && *x <= 4.8e10)
-                        .then_some(*x as u64)
+                        .then_some((*x as u64, 48_000u64))
                 }).collect(),
-                ParamValue::Text { v } => serde_json::from_str::<Vec<u64>>(v.trim()).ok(),
+                ParamValue::Text { v } => parse_vfr_racional(v),
                 _ => None,
             };
-            match pts {
-                Some(pts) if pts.len() >= 2 && pts.len() <= 1_000_000 && pts[0] == 0
-                    && pts.windows(2).all(|w| w[1] > w[0]) => {
+            let convertido = racional.and_then(|lista| {
+                let mut pts = Vec::with_capacity(lista.len());
+                let mut reducidos = Vec::with_capacity(lista.len());
+                for (i, (num, den)) in lista.iter().enumerate() {
+                    if *den == 0 || num.checked_mul(48_000).is_none_or(|n| n % den != 0) {
+                        return Some(Err(format!(
+                            "vfr: PTS {i} = {num}/{den} s no cae exacto en muestras 48 kHz; no se resamplea en silencio (ajusta el racional o la base)"
+                        )));
+                    }
+                    pts.push(num * 48_000 / den);
+                    let g = gcd_u64(*num, *den);
+                    reducidos.push((num / g, den / g));
+                }
+                Some(Ok((pts, reducidos)))
+            });
+            match convertido {
+                Some(Ok((pts, reducidos))) if pts.len() >= 2 && pts.len() <= 1_000_000
+                    && pts[0] == 0 && pts.windows(2).all(|w| w[1] > w[0]) => {
                     let n = pts.len();
                     opciones.pts_vfr = Some(pts);
+                    opciones.pts_vfr_racional = Some(reducidos);
                     recibo.ok(clave, &format!(
-                        "VFR: {n} PTS en muestras 48 kHz; la entrega comprimida muxa duraciones variables reales (sin B-frames, declarado) y el QC re-decodifica"
+                        "VFR: {n} PTS racionales exactos (muestras 48 kHz sin resampleo); distribución muxa duraciones variables (sin B-frames) y máster lleva sidecar .vfr.json; QC re-decodifica/reparsea y preview usa el mismo mapeo"
                     ));
                 }
-                _ => recibo.abst(clave, "vfr debe ser nums/JSON de PTS en muestras 48 kHz, primero 0 y estrictamente crecientes, uno por cuadro"),
+                Some(Err(motivo)) => recibo.abst(clave, &motivo),
+                _ => recibo.abst(clave, "vfr debe ser nums (muestras 48 kHz), JSON [[num,den]]/[\"num/den\"] en segundos o lista \"0,1/24,...\", primero 0 y estrictamente crecientes, uno por cuadro"),
             }
         }
         "cola" => {
@@ -2276,6 +2380,19 @@ pub fn entregar_desde_params(
     preset_override: Option<PresetNativo>,
     revision: u64,
 ) -> Result<(InformeEntregaNativa, ReciboConsumo, PathBuf)> {
+    entregar_desde_params_con_control(p, out, draft_override, preset_override, revision, None)
+}
+
+/// Como `entregar_desde_params` con control de la cola:
+/// cancelación segura entre cuadros y progreso real.
+pub fn entregar_desde_params_con_control(
+    p: &Project,
+    out: &Path,
+    draft_override: Option<bool>,
+    preset_override: Option<PresetNativo>,
+    revision: u64,
+    control: Option<ControlEntrega>,
+) -> Result<(InformeEntregaNativa, ReciboConsumo, PathBuf)> {
     let consumo = consumir_params(p);
     let mut recibo = consumo.recibo.clone();
     let preset = match preset_override.or(consumo.preset) {
@@ -2311,7 +2428,8 @@ pub fn entregar_desde_params(
         )
         .into());
     }
-    let (proyecto, opciones) = aplicar_salida_export(p, &consumo);
+    let (proyecto, mut opciones) = aplicar_salida_export(p, &consumo);
+    opciones.control = control;
     let informe = if let Some(bitrate) = consumo.bitrate {
         exportar_preset_nativo_con_bitrate(&proyecto, out, draft, &opciones, preset, Some(bitrate))?
     } else {
@@ -2342,7 +2460,10 @@ pub fn entregar_desde_params(
             "senal_redecodificada": qc.senal_redecodificada.as_ref().map(|s| s.a_json()),
             "senal_redecodificada_resumen": qc.senal_redecodificada.as_ref().map(|s| s.resumen()),
             "canales_audio": qc.canales_audio,
+            "niveles_canales_db": qc.niveles_canales_db,
+            "mezcla51": qc.mezcla51,
             "pts_vfr": qc.pts_vfr,
+            "pts_vfr_racional": opciones.pts_vfr_racional,
             "detalle": qc.detalle,
         },
         "archivos": informe.archivos.iter().map(|a| serde_json::json!({
@@ -2378,13 +2499,31 @@ pub fn entregar_desde_params(
 /// explícita de la llamada `ex.out` — en serie con `ColaEntrega`
 /// dentro de `dir_entregas`, manifiesto recuperable
 /// `cola-entrega.json`, sin sobrescribir salidas ni recibos.
-/// Cancelación entre trabajos declarada: la llamada síncrona no
-/// interrumpe un render en curso.
+/// Cancelación segura también dentro de un trabajo (entre
+/// cuadros) vía la variante con control; la síncrona no cancela.
 pub fn entregar_cola_desde_params(
     p: &Project,
     dir_entregas: &Path,
     revision: u64,
     trabajos_override: Option<Vec<TrabajoColaParams>>,
+) -> Result<(crate::cola_entrega::InformeCola, ReciboConsumo)> {
+    let cancelar = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let progreso = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::cola_entrega::ProgresoCola::default()));
+    entregar_cola_desde_params_con_control(
+        p, dir_entregas, revision, trabajos_override, cancelar, progreso)
+}
+
+/// Cola con caller de superficie vivo: bandera de cancelación
+/// (también intra-trabajo, entre cuadros) y progreso compartido
+/// en cuadros que la UI/MCP sondea mientras la cola corre.
+pub fn entregar_cola_desde_params_con_control(
+    p: &Project,
+    dir_entregas: &Path,
+    revision: u64,
+    trabajos_override: Option<Vec<TrabajoColaParams>>,
+    cancelar: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progreso: std::sync::Arc<std::sync::Mutex<crate::cola_entrega::ProgresoCola>>,
 ) -> Result<(crate::cola_entrega::InformeCola, ReciboConsumo)> {
     let consumo = consumir_params(p);
     let lista = trabajos_override.unwrap_or_else(|| consumo.cola.clone());
@@ -2428,8 +2567,7 @@ pub fn entregar_cola_desde_params(
         trabajos,
         dir_entregas.join("cola-entrega.json"),
     );
-    let cancelar = std::sync::atomic::AtomicBool::new(false);
-    let informe = cola.ejecutar(p, revision, &cancelar, &mut |_| {})?;
+    let informe = cola.ejecutar_compartido(p, revision, cancelar, progreso)?;
     Ok((informe, consumo.recibo))
 }
 

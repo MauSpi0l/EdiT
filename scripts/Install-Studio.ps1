@@ -16,6 +16,7 @@ param(
  [string]$Ffmpeg,
  [string]$Ffprobe,
  [string]$SpeechRoot,
+ [string]$KokoroRoot,
  [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedSpeechSha256,
  [switch]$RequireSignature
 )
@@ -106,6 +107,28 @@ try {
    if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $checks[$name]) { throw "Invalid speech package file $name" }
   }
   Copy-Item -LiteralPath (Regular (Join-Path $SpeechRoot 'LICENSE-ggml')) -Destination $speech
+ }
+ if ($KokoroRoot) {
+  # Optional Kokoro voice component (Apache-2.0 weights, ~116MB):
+  # copied only after size+SHA-256 match tools/kokoro/manifiesto.json.
+  # espeak-ng (GPL) is never bundled; Spanish uses EdiT's own G2P.
+  $kokoro = Join-Path $stage 'assets\kokoro'
+  [IO.Directory]::CreateDirectory($kokoro) | Out-Null
+  $kokoroChecks = @{
+   'kokoro-v1.0.int8.onnx' = @('92361271','6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb')
+   'voices-v1.0.bin' = @('28214398','bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d')
+  }
+  foreach ($name in $kokoroChecks.Keys) {
+   $copy = Join-Path $kokoro $name
+   Copy-Item -LiteralPath (Regular (Join-Path $KokoroRoot $name)) -Destination $copy
+   if ((Get-Item -LiteralPath $copy).Length -ne [long]$kokoroChecks[$name][0]) { throw "Invalid Kokoro package file $name (size)" }
+   if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $kokoroChecks[$name][1]) { throw "Invalid Kokoro package file $name (sha256)" }
+  }
+  $kokoroTools = Join-Path $stage 'tools\kokoro'
+  [IO.Directory]::CreateDirectory($kokoroTools) | Out-Null
+  foreach ($name in @('sintetizar.py','manifiesto.json','README.md')) {
+   Copy-Item -LiteralPath (Regular (Join-Path $bundle "tools\kokoro\$name")) -Destination (Join-Path $kokoroTools $name)
+  }
  }
  [ordered]@{presenter_sha256=$ExpectedPresenterSha256.ToUpperInvariant();source_commit=$ExpectedCommit.ToLowerInvariant();executable_sha256=$ExpectedExecutableSha256.ToUpperInvariant();ffmpeg=$ff;ffprobe=$fp;ffmpeg_opcional=$true} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage 'INSTALL-CONFIG.json') -Encoding UTF8
  [IO.Directory]::Move($stage,$dest)

@@ -33,6 +33,48 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Control compartido de una entrega en curso: cancelación
+/// segura (se consulta entre cuadros/bloques de audio, nunca a
+/// mitad de cuadro) y progreso real en cuadros. Lo crea la cola
+/// por trabajo y lo comparten la superficie (progreso/cancelar)
+/// y el motor; sin control, el render es el histórico.
+#[derive(Debug, Clone, Default)]
+pub struct ControlEntrega {
+    cancelar: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cuadros: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    total: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    etapa: std::sync::Arc<std::sync::Mutex<String>>,
+}
+/// Prefijo del error de cancelación: la cola lo distingue de un
+/// fallo (trabajo cancelado, parcial retirado, reanudable).
+pub const ENTREGA_CANCELADA: &str = "entrega cancelada por el operador";
+impl ControlEntrega {
+    pub fn nuevo() -> Self { Self::default() }
+    /// Comparte una bandera externa (la de la cola/superficie).
+    pub fn con_bandera(cancelar: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { cancelar, ..Self::default() }
+    }
+    pub fn bandera(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> { self.cancelar.clone() }
+    pub fn cancelar(&self) { self.cancelar.store(true, std::sync::atomic::Ordering::SeqCst); }
+    pub fn cancelado(&self) -> bool { self.cancelar.load(std::sync::atomic::Ordering::SeqCst) }
+    pub fn fijar_total(&self, total: u64) { self.total.store(total, std::sync::atomic::Ordering::SeqCst); }
+    pub fn avanzar(&self, cuadros: u64) { self.cuadros.store(cuadros, std::sync::atomic::Ordering::SeqCst); }
+    pub fn fijar_etapa(&self, etapa: &str) {
+        if let Ok(mut e) = self.etapa.lock() { *e = etapa.to_string(); }
+    }
+    /// (cuadros hechos, cuadros total, etapa) medidos del motor.
+    pub fn progreso(&self) -> (u64, u64, String) {
+        (self.cuadros.load(std::sync::atomic::Ordering::SeqCst),
+         self.total.load(std::sync::atomic::Ordering::SeqCst),
+         self.etapa.lock().map(|e| e.clone()).unwrap_or_default())
+    }
+    pub fn verificar(&self) -> Result<()> {
+        if self.cancelado() {
+            Err(format!("{ENTREGA_CANCELADA}: parcial retirado, trabajo reanudable desde el manifiesto").into())
+        } else { Ok(()) }
+    }
+}
+
 fn fit(sw: usize, sh: usize, dw: usize, dh: usize) -> (usize, usize) {
     if sw * dh > sh * dw {
         (dw, (sh * dw / sw).max(2) & !1)
@@ -102,6 +144,11 @@ struct Voz {
     /// mute/solo incluidos: 0 = inaudible) y paneo -1..1.
     ganancia: f64,
     pan: f64,
+    /// Colocación 5.1 resuelta: surround -1 frente..+1 atrás,
+    /// centro/lfe ganancias 0..1 sobre la suma mono.
+    surround: f64,
+    centro: f64,
+    lfe: f64,
 }
 
 /// Fuente de audio de la mezcla: WAV 48 kHz en flujo con memoria
@@ -272,6 +319,8 @@ struct Mezclador {
     activas: Vec<usize>,
     /// Muestra absoluta siguiente a procesar.
     posicion: usize,
+    /// Cancelación entre bloques de audio (cola de entrega).
+    control: Option<ControlEntrega>,
 }
 
 impl Mezclador {
@@ -292,6 +341,7 @@ impl Mezclador {
             siguiente: 0,
             activas: Vec::new(),
             posicion: 0,
+            control: None,
         }
     }
 
@@ -309,6 +359,7 @@ impl Mezclador {
         const UMBRAL: f64 = 0.025;
         const RATIO: f64 = 8.0;
         const TECHO: f64 = 0.95;
+        if let Some(c) = &self.control { c.verificar()?; }
         salida.reserve(muestras * 2);
         for _ in 0..muestras {
             let i = self.posicion;
@@ -381,6 +432,149 @@ impl Mezclador {
         }
         Ok(())
     }
+}
+
+/// Coloca una fuente estéreo en 5.1 (L R C LFE Ls Rs): pan
+/// balance por par, surround potencia constante frente/atrás,
+/// centro/LFE desde la suma mono con su ganancia.
+fn colocar_51(dst: &mut [f64; 6], l: f64, r: f64, ganancia: f64, pan: f64,
+              surround: f64, centro: f64, lfe: f64) {
+    let (pl, pr) = balance_pan(pan);
+    let theta = (surround.clamp(-1.0, 1.0) + 1.0) / 2.0 * std::f64::consts::FRAC_PI_2;
+    let (frente, atras) = (theta.cos(), theta.sin());
+    let mono = (l + r) / 2.0;
+    dst[0] += l * ganancia * pl * frente;
+    dst[1] += r * ganancia * pr * frente;
+    dst[2] += mono * ganancia * centro;
+    dst[3] += mono * ganancia * lfe;
+    dst[4] += l * ganancia * pl * atras;
+    dst[5] += r * ganancia * pr * atras;
+}
+
+impl Mezclador {
+    /// Mezcla 5.1 de buses real: cada voz y la música se colocan
+    /// con su surround/centro/lfe compuestos (clip/track/bus),
+    /// ducking guiado por las voces, buses de mezcla completa y
+    /// master como rotación frente/atrás + aportes centro/lfe,
+    /// limitador de techo sobre los 6 canales. No es upmix.
+    fn procesar_51(
+        &mut self,
+        musica: &mut FuenteAudio,
+        voces: &mut [Voz],
+        muestras: usize,
+        salida: &mut Vec<i16>,
+    ) -> Result<()> {
+        const GANANCIA_MUSICA: f64 = 0.9;
+        const UMBRAL: f64 = 0.025;
+        const RATIO: f64 = 8.0;
+        const TECHO: f64 = 0.95;
+        if let Some(c) = &self.control { c.verificar()?; }
+        salida.reserve(muestras * 6);
+        let (m_surround, m_centro, m_lfe) = self.mezcla.musica_51();
+        let (g_surround, g_centro, g_lfe) = self.mezcla.global_51();
+        for _ in 0..muestras {
+            let i = self.posicion;
+            while self.siguiente < self.orden.len() && voces[self.orden[self.siguiente]].inicio <= i {
+                let indice = self.orden[self.siguiente];
+                let posicion = self.activas.partition_point(|&activa| activa < indice);
+                self.activas.insert(posicion, indice);
+                self.siguiente += 1;
+            }
+            self.activas.retain(|&indice| i < voces[indice].inicio + voces[indice].duracion);
+            let mut bus = [0.0f64; 6];
+            for &indice in &self.activas {
+                let voz = &mut voces[indice];
+                let (l, r) = voz.audio.estereo_en(voz.fuente + (i - voz.inicio))?;
+                colocar_51(&mut bus, l, r, voz.ganancia, voz.pan,
+                           voz.surround, voz.centro, voz.lfe);
+            }
+            let nivel = bus.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let objetivo = if nivel > UMBRAL {
+                (UMBRAL + (nivel - UMBRAL) / RATIO) / nivel
+            } else { 1.0 };
+            let c = if objetivo < self.ganancia_duck { self.ataque } else { self.release };
+            self.ganancia_duck = objetivo + (self.ganancia_duck - objetivo) * c;
+            let (ml, mr) = musica.estereo_en(i)?;
+            let g = GANANCIA_MUSICA * self.ganancia_duck * self.mezcla.ganancia_musica();
+            colocar_51(&mut bus, ml, mr, g, self.mezcla.pan_musica(),
+                       m_surround, m_centro, m_lfe);
+            // Buses de mezcla completa + master: gain/pan por par
+            // y rotación frente/atrás global (potencia constante).
+            let (gc, pc) = self.mezcla.ajuste_mezcla_completa();
+            let gm = self.mezcla.ganancia_master();
+            let (cl, cr) = balance_pan(pc);
+            let (ql, qr) = balance_pan(self.mezcla.master.pan);
+            let mono_frente = (bus[0] + bus[1]) / 2.0;
+            bus[2] += mono_frente * g_centro;
+            bus[3] += mono_frente * g_lfe;
+            let theta = (g_surround + 1.0) / 2.0 * std::f64::consts::FRAC_PI_2;
+            let (cos, sin) = (theta.cos(), theta.sin());
+            for (frente_i, atras_i, factor) in [(0usize, 4usize, cl * ql), (1, 5, cr * qr)] {
+                let (f, a) = (bus[frente_i], bus[atras_i]);
+                bus[frente_i] = (f * cos - a * sin) * gc * gm * factor;
+                bus[atras_i] = (f * sin + a * cos) * gc * gm * factor;
+            }
+            bus[2] *= gc * gm;
+            bus[3] *= gc * gm;
+            let pico = bus.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let objetivo_limite = if pico > TECHO { TECHO / pico } else { 1.0 };
+            self.ganancia_limite = if objetivo_limite < self.ganancia_limite {
+                objetivo_limite
+            } else {
+                objetivo_limite + (self.ganancia_limite - objetivo_limite) * self.release_limitador
+            };
+            for v in bus {
+                salida.push((v * self.ganancia_limite * 32767.0).round()
+                    .clamp(-32768.0, 32767.0) as i16);
+            }
+            self.posicion += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Mezcla 5.1 de buses materializada (loudness/QC la miden).
+fn mezclar_51_con(musica: &mut FuenteAudio, voces: &mut [Voz], total: usize,
+                  mezcla: &MezclaConsumo, control: Option<&ControlEntrega>) -> Result<Pcm> {
+    let mut mezclador = Mezclador::con_mezcla(voces, mezcla);
+    mezclador.control = control.cloned();
+    let mut data = Vec::with_capacity(total * 6);
+    let mut restantes = total;
+    while restantes > 0 {
+        let n = restantes.min(BLOQUE_MEZCLA);
+        mezclador.procesar_51(musica, voces, n, &mut data)?;
+        restantes -= n;
+    }
+    Ok(Pcm { channels: 6, data })
+}
+
+/// Monitor 5.1 -> estéreo (downmix Lo/Ro ITU-R BS.775):
+/// L' = L + 0,707·C + 0,707·Ls, R' = R + 0,707·C + 0,707·Rs;
+/// LFE fuera del monitor (declarado). Para escuchar/mediar la
+/// mezcla 5.1 en salida estéreo sin tocar la entrega.
+pub fn monitor_51_a_estereo(pcm: &Pcm) -> Pcm {
+    if pcm.channels != 6 { return Pcm { channels: pcm.channels, data: pcm.data.clone() }; }
+    let mut data = Vec::with_capacity(pcm.frames() * 2);
+    for i in 0..pcm.frames() {
+        let c: Vec<f64> = (0..6).map(|k| f64::from(pcm.data[i * 6 + k]) / 32768.0).collect();
+        for v in [c[0] + 0.7071 * c[2] + 0.7071 * c[4],
+                  c[1] + 0.7071 * c[2] + 0.7071 * c[5]] {
+            data.push((v.clamp(-0.95, 0.95) * 32767.0).round() as i16);
+        }
+    }
+    Pcm { channels: 2, data }
+}
+
+/// Pico por canal en dBFS (suelo -120 declarado para silencio):
+/// medidores del monitor 5.1/estéreo para superficie y recibo.
+pub fn niveles_canales_db(pcm: &Pcm) -> Vec<f64> {
+    let canales = pcm.channels.max(1) as usize;
+    (0..canales).map(|k| {
+        let pico = (0..pcm.frames())
+            .map(|i| f64::from(pcm.data[i * canales + k]).abs() / 32768.0)
+            .fold(0.0f64, f64::max);
+        if pico > 0.0 { (20.0 * pico.log10()).max(-120.0) } else { -120.0 }
+    }).collect()
 }
 
 /// Mezcla entera en RAM: referencia para pruebas y base de la
@@ -642,6 +836,7 @@ fn voces_del_proyecto(p: &Project, mezcla: &MezclaConsumo) -> Result<Vec<Voz>> {
                 FuenteAudio::Compartido(embebidos[&asset.path].clone())
             };
             let (ganancia, pan) = mezcla.ajuste_voz(clip.id, track.id);
+            let (surround, centro, lfe) = mezcla.ajuste_voz_51(clip.id, track.id);
             voces.push(Voz {
                 inicio_cuadro: clip.start_frame,
                 inicio: usize::try_from(p.profile.samples_at(clip.start_frame))?,
@@ -650,6 +845,9 @@ fn voces_del_proyecto(p: &Project, mezcla: &MezclaConsumo) -> Result<Vec<Voz>> {
                 audio,
                 ganancia,
                 pan,
+                surround,
+                centro,
+                lfe,
             });
         }
     }
@@ -882,16 +1080,36 @@ impl LimpiezaNativa {
 /// (audio/mezcla gain_db/pan/mute/solo por proyecto/clip/track/bus).
 /// Ley de paneo balance: pan 0 = identidad exacta, pan -1 silencia
 /// el derecho y viceversa (declarado, sin -3 dB oculto).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AjusteMezcla {
     pub gain_db: f64,
     pub pan: f64,
     pub mute: bool,
     pub solo: bool,
+    /// Colocación 5.1: -1 frente (defecto) .. +1 atrás, ley de
+    /// potencia constante frente/traseros. Solo toca muestras
+    /// en layout 5.1 con mezcla de buses; en estéreo no cambia
+    /// nada (declarado en el recibo del consumidor).
+    pub surround: f64,
+    /// Ganancia 0..1 al canal central desde la suma mono.
+    pub centro: f64,
+    /// Ganancia 0..1 al LFE desde la suma mono (sin filtrar,
+    /// declarado: el corte de graves es del sistema de escucha).
+    pub lfe: f64,
+}
+impl Default for AjusteMezcla {
+    fn default() -> Self {
+        Self { gain_db: 0.0, pan: 0.0, mute: false, solo: false,
+               surround: -1.0, centro: 0.0, lfe: 0.0 }
+    }
 }
 impl AjusteMezcla {
     pub fn es_defecto(&self) -> bool {
         self.gain_db == 0.0 && self.pan == 0.0 && !self.mute && !self.solo
+    }
+    /// ¿Pide colocación 5.1 distinta del frente pelado?
+    pub fn tiene_51(&self) -> bool {
+        self.surround > -1.0 || self.centro > 0.0 || self.lfe > 0.0
     }
     fn ganancia(&self) -> f64 {
         if self.mute { 0.0 } else { 10f64.powf(self.gain_db / 20.0) }
@@ -1046,6 +1264,41 @@ impl MezclaConsumo {
         let (cl, cr) = balance_pan(pc);
         let (ql, qr) = balance_pan(self.master.pan);
         (g, (pl * cl * ql, pr * cr * qr))
+    }
+    /// ¿Alguna fuente/bus pide colocación 5.1? Entonces la
+    /// entrega 5.1 es mezcla de buses real, no upmix.
+    pub fn tiene_51(&self) -> bool {
+        self.master.tiene_51() || self.musica.tiene_51() || self.voces.tiene_51()
+            || self.por_clip.values().any(|a| a.tiene_51())
+            || self.por_track.values().any(|a| a.tiene_51())
+            || self.buses.iter().any(|(n, a)| a.tiene_51() && self.bus_activo(n))
+    }
+    /// Composición 5.1 de una cadena: surround suma offsets
+    /// desde el frente acotado a atrás; centro/lfe manda el
+    /// mayor (no se apilan ganancias de canal).
+    fn componer_51(cadena: &[AjusteMezcla]) -> (f64, f64, f64) {
+        let offset: f64 = cadena.iter().map(|a| a.surround + 1.0).sum();
+        ((-1.0 + offset).clamp(-1.0, 1.0),
+         cadena.iter().map(|a| a.centro).fold(0.0, f64::max),
+         cadena.iter().map(|a| a.lfe).fold(0.0, f64::max))
+    }
+    pub(crate) fn ajuste_voz_51(&self, clip: u64, track: u64) -> (f64, f64, f64) {
+        let c = self.por_clip.get(&clip).copied().unwrap_or_default();
+        let t = self.por_track.get(&track).copied().unwrap_or_default();
+        let ruta = self.ruta_clip.get(&clip).or_else(|| self.ruta_track.get(&track));
+        let bus = self.bus_extra_voz(ruta.map(String::as_str));
+        Self::componer_51(&[self.voces, bus, t, c])
+    }
+    pub(crate) fn musica_51(&self) -> (f64, f64, f64) {
+        Self::componer_51(&[self.musica, self.bus_extra_musica()])
+    }
+    /// Colocación global (buses de mezcla completa + master):
+    /// rotación frente/traseros y aportes centro/lfe sobre la suma.
+    pub(crate) fn global_51(&self) -> (f64, f64, f64) {
+        let mut cadena: Vec<AjusteMezcla> = self.buses_mezcla_completa.iter()
+            .map(|n| self.buses.get(n).copied().unwrap_or_default()).collect();
+        cadena.push(self.master);
+        Self::componer_51(&cadena)
     }
     /// (ganancia lineal, pan) de la voz de un clip: compone
     /// bus voces x bus enrutado (clip manda sobre pista) x track
@@ -1253,6 +1506,13 @@ pub struct OpcionesNativas {
     /// la entrega comprimida muxa duraciones variables reales; el
     /// máster Y4M sigue CFR declarado en el recibo.
     pub pts_vfr: Option<Vec<u64>>,
+    /// Los mismos PTS VFR como racionales reducidos (segundos
+    /// num/den exactos, sin resampleo silencioso): viajan al
+    /// sidecar del máster y al recibo QC.
+    pub pts_vfr_racional: Option<Vec<(u64, u64)>>,
+    /// Control de cancelación/progreso de la cola (None =
+    /// entrega directa histórica).
+    pub control: Option<ControlEntrega>,
 }
 
 /// Balance diagonal de color de un tramo de la secuencia.
@@ -1307,6 +1567,9 @@ pub struct InformeNativo {
     pub escenas3d: usize,
     /// Canales de audio escritos en el WAV (2 estéreo, 6 = 5.1).
     pub canales_audio: u16,
+    /// Cómo se hizo el 5.1: mezcla de buses real o upmix
+    /// declarado (`None` en estéreo).
+    pub mezcla51: Option<String>,
     /// Nodos del grafo VFX ejecutados por cuadro (0 = sin grafo).
     pub nodos_vfx: usize,
     /// Informe del pipeline de color del último cuadro (trim/scopes/
@@ -2964,8 +3227,9 @@ fn aplicar_fx_clip(
 /// Upmix estéreo -> 5.1 declarado (L R C LFE Ls Rs): L/R intactos,
 /// centro = suma mono -3 dB, surrounds = L/R -6 dB, LFE = suma
 /// mono -6 dB sin filtrar (declarado: no es mezcla 5.1 de buses,
-/// es la ley de entrega cuando el journal pide layout 5.1 sobre la
-/// mezcla estéreo final; la mezcla 5.1 de buses vive en el nativo).
+/// es la ley de entrega cuando el journal pide layout 5.1 sin
+/// colocación surround/centro/lfe; con colocación manda
+/// `Mezclador::procesar_51`, mezcla de buses real).
 pub fn pcm_a_51(pcm: &Pcm) -> Pcm {
     let canales = pcm.channels.max(1) as usize;
     let mut data = Vec::with_capacity(pcm.frames() * 6);
@@ -3696,7 +3960,32 @@ pub fn render(p: &Project, out: &Path, draft: bool) -> Result<()> {
 /// (grade/LUT) y sidecars de subtítulos, sin invocar FFmpeg. Todo
 /// se valida antes de crear archivos: una abstención no deja
 /// salida parcial.
+/// Render nativo con limpieza segura: si algo falla o la cola
+/// cancela tras crear archivos, se retiran solo los creados por
+/// esta llamada (salida, WAV y sidecars que no existían antes);
+/// nunca se borra un archivo preexistente ni queda parcial
+/// engañoso que bloquee reanudar.
 pub fn render_con(
+    p: &Project,
+    out: &Path,
+    draft: bool,
+    opciones: &OpcionesNativas,
+) -> Result<InformeNativo> {
+    let candidatos: Vec<PathBuf> = ["wav", "srt", "vtt", "ttml"]
+        .iter().map(|e| out.with_extension(e)).chain([out.to_path_buf()]).collect();
+    let preexistentes: Vec<bool> = candidatos.iter().map(|c| c.exists()).collect();
+    let resultado = render_con_interno(p, out, draft, opciones);
+    if resultado.is_err() {
+        for (path, antes) in candidatos.iter().zip(&preexistentes) {
+            if !antes && path.is_file() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    resultado
+}
+
+fn render_con_interno(
     p: &Project,
     out: &Path,
     draft: bool,
@@ -3710,6 +3999,11 @@ pub fn render_con(
     let segments = douno_timeline::video_schedule_native(p)?;
     let last = segments.last().ok_or("empty timeline")?;
     let end = last.start + last.frames;
+    if let Some(c) = &opciones.control {
+        c.fijar_total(end);
+        c.fijar_etapa("render");
+        c.verificar()?;
+    }
     let mut readers = BTreeMap::new();
     for s in &segments {
         if let Some(c) = &s.clip
@@ -3837,11 +4131,24 @@ pub fn render_con(
     // parcial); sin opciones, el audio en flujo es byte a byte el
     // histórico.
     let mut etapas_limpieza: Option<Vec<String>> = None;
+    // 5.1 de buses real si alguna fuente/bus coloca; si no,
+    // upmix declarado histórico. Limpieza (cadena estéreo) con
+    // mezcla 5.1 real abstiene nombrada: no se baja a estéreo.
+    let mezcla51_real = opciones.canales_salida == 6 && opciones.mezcla.tiene_51();
+    if mezcla51_real && opciones.limpieza.is_some() {
+        return Err(
+            "abstención de motor: limpieza de mezcla final es cadena estéreo y no representa la mezcla 5.1 de buses; entrega 5.1 sin limpieza o estéreo con limpieza"
+                .into(),
+        );
+    }
     let audio_procesado: Option<(Pcm, Option<InformeLoudness>)> =
         if opciones.limpieza.is_some() || opciones.loudness.is_some()
             || opciones.canales_salida == 6
         {
-            let base = if voces.is_empty() {
+            let base = if mezcla51_real {
+                mezclar_51_con(&mut musica, &mut voces, samples, &opciones.mezcla,
+                               opciones.control.as_ref())?
+            } else if voces.is_empty() {
                 let pcm = if opciones.limpieza.is_some() {
                     musica.a_pcm_estereo(samples)?
                 } else {
@@ -4039,7 +4346,9 @@ pub fn render_con(
         // Upmix 5.1 tras mezcla/limpieza/loudness (ley declarada
         // en pcm_a_51); el loudness se midió sobre el estéreo.
         Some((pcm, informe)) => (
-            Some(if opciones.canales_salida == 6 { pcm_a_51(&pcm) } else { pcm }),
+            Some(if opciones.canales_salida == 6 && !mezcla51_real {
+                pcm_a_51(&pcm)
+            } else { pcm }),
             informe,
         ),
         None => (None, None),
@@ -4082,6 +4391,10 @@ pub fn render_con(
     for (si, seg) in segments.iter().enumerate() {
         for i in 0..seg.frames {
             let t = seg.start + i;
+            if let Some(c) = &opciones.control {
+                c.verificar()?;
+                c.avanzar(t);
+            }
             if admision_cuadros_activa {
                 let generacion = t + 2;
                 for e in &etapas[1..] {
@@ -4501,6 +4814,7 @@ pub fn render_con(
         }
     }
     f.flush()?;
+    if let Some(c) = &opciones.control { c.avanzar(end); c.fijar_etapa("audio"); }
     Ok(())
     })();
     if let Some(hilo) = hilo_audio {
@@ -4566,6 +4880,13 @@ pub fn render_con(
         limpieza: etapas_limpieza,
         escenas3d: opciones.escenas3d.len(),
         canales_audio: if opciones.canales_salida == 6 { 6 } else { 2 },
+        mezcla51: if opciones.canales_salida == 6 {
+            Some(if mezcla51_real {
+                "mezcla 5.1 de buses real (surround/centro/lfe por fuente y bus, monitor Lo/Ro disponible)".into()
+            } else {
+                "upmix 5.1 declarado de la mezcla estéreo final (sin colocación de buses pedida)".into()
+            })
+        } else { None },
         nodos_vfx: opciones.grafo_vfx.as_ref().map_or(0, |(g, _)| g.nodos.len()),
         pipeline_color: informe_pipeline,
         plugins_wasm: informes_wasm,
@@ -4695,6 +5016,7 @@ mod tests {
             audio: constante(1, 16384, 48_000).into(),
             ganancia: 1.0,
             pan: 0.0,
+        surround: -1.0, centro: 0.0, lfe: 0.0,
         };
         let mezcla = mezclar(&mut musica, &mut [voz], total).unwrap();
         let antes = rms(&mezcla, 12_000, 23_000);
@@ -4724,6 +5046,7 @@ mod tests {
             audio: constante(2, 32767, total).into(),
             ganancia: 1.0,
             pan: 0.0,
+        surround: -1.0, centro: 0.0, lfe: 0.0,
         };
         let mezcla = mezclar(&mut musica, &mut [voz], total).unwrap();
         let pico = mezcla.data.iter().map(|v| v.unsigned_abs()).max().unwrap();
@@ -4750,6 +5073,7 @@ mod tests {
             audio: constante(1, 16384, total).into(),
             ganancia: 1.0,
             pan: 0.0,
+        surround: -1.0, centro: 0.0, lfe: 0.0,
         }];
         let mut muchas: Vec<Voz> = (0..64)
             .map(|i| Voz {
@@ -4760,6 +5084,7 @@ mod tests {
                 audio: constante(1, 16384, total / 64).into(),
                 ganancia: 1.0,
                 pan: 0.0,
+            surround: -1.0, centro: 0.0, lfe: 0.0,
             })
             .collect();
         let mut medir = |voces: &mut [Voz]| {
@@ -4802,6 +5127,7 @@ mod tests {
             audio: constante(1, 16384, 1000).into(), // fuente más corta que la duración
             ganancia: 1.0,
             pan: 0.0,
+        surround: -1.0, centro: 0.0, lfe: 0.0,
         };
         let mezcla = mezclar(&mut musica, &mut [voz], total).unwrap();
         assert!(mezcla.data[..2000].iter().all(|&v| v == 0));
@@ -4845,6 +5171,7 @@ mod tests {
                 audio: senal(8_000, 2, 26_000, 11).into(),
                 ganancia: 1.0,
                 pan: 0.0,
+            surround: -1.0, centro: 0.0, lfe: 0.0,
             },
             Voz {
                 inicio_cuadro: 0,
@@ -4854,6 +5181,7 @@ mod tests {
                 audio: senal(12_000, 1, 26_000, 13).into(),
                 ganancia: 1.0,
                 pan: 0.0,
+            surround: -1.0, centro: 0.0, lfe: 0.0,
             },
             Voz {
                 inicio_cuadro: 0,
@@ -4863,6 +5191,7 @@ mod tests {
                 audio: senal(2_000, 1, 30_000, 17).into(),
                 ganancia: 1.0,
                 pan: 0.0,
+            surround: -1.0, centro: 0.0, lfe: 0.0,
             },
             Voz {
                 inicio_cuadro: 0,
@@ -4872,6 +5201,7 @@ mod tests {
                 audio: senal(2_000, 2, 26_000, 19).into(),
                 ganancia: 1.0,
                 pan: 0.0,
+            surround: -1.0, centro: 0.0, lfe: 0.0,
             },
         ];
         let referencia = mezclar(&mut musica, &mut voces, total).unwrap();

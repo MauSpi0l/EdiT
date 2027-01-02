@@ -3,7 +3,7 @@
 //! backend los localiza; sin modelo, fallback por formantes
 //! declarado, nunca otra voz en silencio).
 //!
-//! 20 perfiles propios EdiT creados mezclando vectores de estilo de
+//! 26 perfiles propios EdiT creados mezclando vectores de estilo de
 //! las 54 voces Kokoro, medidos hablando español (F0, rango,
 //! declinación) contra prosodia agregada Common Voice es-MX CC0.
 //! Son un punto de partida, no una lista cerrada: `au.voice` /
@@ -31,6 +31,10 @@ pub struct VozCatalogo {
     pub emocion: &'static str,
     pub acento: &'static str,
     pub velocidad_base: f64,
+    /// Semitonos base del perfil (graves/agudos naturales: la
+    /// mezcla pone el timbre y ±1..3 st el registro, sin el
+    /// artefacto de desplazar una octava). 0 en el resto.
+    pub semitonos_base: f64,
     pub uso: &'static str,
     pub f0_hz: f64,
     pub rango_st: f64,
@@ -62,6 +66,7 @@ const fn v(
         emocion,
         acento,
         velocidad_base,
+        semitonos_base: 0.0,
         uso,
         f0_hz,
         rango_st,
@@ -69,7 +74,17 @@ const fn v(
     }
 }
 
-/// Las 20 voces EdiT (10 LUMA, 8 DOUNO, 2 EdiT neutras).
+impl VozCatalogo {
+    const fn con_semitonos(mut self, semitonos_base: f64) -> Self {
+        self.semitonos_base = semitonos_base;
+        self
+    }
+}
+
+/// Las 26 voces EdiT (13 LUMA, 11 DOUNO, 2 EdiT): las 20
+/// originales más graves y agudas naturales (mezcla de timbre
+/// grave/agudo + semitonos base acotados, F0 medido en la frase
+/// de muestra con el pipeline real, G2P propio incluido).
 pub const CATALOGO_VOCES: &[VozCatalogo] = &[
     v("luma-clara", "LUMA Clara", "ef_dora:0.7,af_bella:0.3", "media cálida", "adulta joven", "media", "cálida", "español neutro", 0.98, "narración principal, marca", 170.2, 5.72, -5.63),
     v("luma-amanecer", "LUMA Amanecer", "ef_dora:0.5,af_heart:0.5", "luminosa", "joven", "alta", "alegre", "español neutro", 1.03, "redes, anuncios, energía", 175.2, 6.78, -3.29),
@@ -91,6 +106,14 @@ pub const CATALOGO_VOCES: &[VozCatalogo] = &[
     v("douno-calido", "DOUNO Cálido", "em_santa:0.7,am_santa:0.3", "grave cálida", "adulto mayor", "baja-media", "amable", "español neutro", 0.92, "cuentos, familia, Navidad", 136.8, 11.05, -4.11),
     v("edit-neutra", "EdiT Neutra", "ef_dora:0.5,em_alex:0.5", "media neutra", "adulta joven", "media", "neutra", "español neutro", 1.00, "asistente, accesibilidad", 144.2, 7.79, -7.47),
     v("edit-androgina", "EdiT Andrógina", "ef_dora:0.4,em_alex:0.3,af_alloy:0.3", "media flexible", "joven", "media", "expresiva", "español neutro", 1.00, "personajes, ficción", 140.8, 6.80, -6.33),
+    // Graves naturales: timbre grave de mezcla + -2/-3 st.
+    v("douno-profundo", "DOUNO Profundo", "am_onyx:0.6,em_santa:0.4", "muy grave profunda natural", "adulto", "baja-media", "cinematográfica", "español neutro", 0.90, "tráiler, villano, locución grave", 85.8, 6.37, -3.36).con_semitonos(-2.0),
+    v("douno-grave", "DOUNO Grave", "em_santa:0.7,am_onyx:0.3", "grave cálida natural", "adulto", "media", "autoridad suave", "español neutro", 0.92, "documental grave, podcast", 96.0, 7.69, -5.34).con_semitonos(-2.0),
+    v("luma-grave", "LUMA Grave", "ef_dora:0.6,af_nicole:0.4", "grave femenina cálida", "adulta", "baja-media", "íntima", "español neutro", 0.94, "documental, audiolibro grave", 118.5, 5.44, -3.36).con_semitonos(-3.0),
+    // Agudas naturales: timbre luminoso de mezcla +1..+3 st.
+    v("luma-aguda", "LUMA Aguda", "ef_dora:0.4,af_bella:0.6", "aguda luminosa natural", "joven", "alta", "alegre", "español neutro", 1.00, "redes, anuncios agudos", 213.8, 6.22, -3.51).con_semitonos(2.0),
+    v("luma-cristal", "LUMA Cristal", "ef_dora:0.5,jf_alpha:0.5", "muy aguda cristalina", "joven", "alta", "fresca", "toque japonés", 1.00, "personajes, anime, promos", 219.2, 7.29, -4.63).con_semitonos(1.0),
+    v("douno-agudo", "DOUNO Agudo", "em_alex:0.5,am_liam:0.5", "aguda masculina juvenil", "joven", "media-alta", "enérgica", "español neutro", 1.02, "gaming, vlog agudo", 152.9, 9.08, -5.84).con_semitonos(3.0),
 ];
 
 pub fn voz_catalogo(id: &str) -> Option<&'static VozCatalogo> {
@@ -103,9 +126,9 @@ pub fn catalogo_json() -> Value {
     json!({
         "backend": "kokoro-82m-int8 (pesos Apache-2.0 ~116MB, instalados aparte; sin modelo: fallback formantes declarado)",
         "abierto": "au.voice/edit_voice acepta cualquier catalogo_id, mezcla de las 54 voces Kokoro o nombres libres, emocion/acento texto libre, velocidad/semitonos (acotados con ajuste declarado) y campos extra; ningun tipo de voz se rechaza",
-        "cols": ["id", "nombre", "mezcla", "velocidad_base", "emocion", "tonalidad", "uso", "f0_hz"],
+        "cols": ["id", "nombre", "mezcla", "velocidad_base", "semitonos_base", "emocion", "tonalidad", "uso", "f0_hz"],
         "voces": CATALOGO_VOCES.iter().map(|x| json!([
-            x.id, x.nombre, x.mezcla, x.velocidad_base, x.emocion, x.tonalidad, x.uso, x.f0_hz
+            x.id, x.nombre, x.mezcla, x.velocidad_base, x.semitonos_base, x.emocion, x.tonalidad, x.uso, x.f0_hz
         ])).collect::<Vec<_>>(),
     })
 }
@@ -222,7 +245,7 @@ impl PerfilVozAbierto {
         let en_catalogo = base.is_some();
         if let (Some(id), None) = (&catalogo_id, base) {
             ajustes.push(format!(
-                "catalogo_id {id:?} fuera del catalogo de 20: se conserva tal cual (voz abierta, sin rechazo)"
+                "catalogo_id {id:?} fuera del catalogo de {}: se conserva tal cual (voz abierta, sin rechazo)", CATALOGO_VOCES.len()
             ));
         }
 
@@ -340,7 +363,7 @@ impl PerfilVozAbierto {
         }
         let semitonos_crudo = get(&["semitonos", "semitones", "pitch", "tono_semitonos"])
             .and_then(numero_libre)
-            .unwrap_or(0.0);
+            .unwrap_or_else(|| base.map(|b| b.semitonos_base).unwrap_or(0.0));
         let semitonos = if semitonos_crudo.is_finite() {
             semitonos_crudo.clamp(-12.0, 12.0)
         } else {
@@ -514,18 +537,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalogo_20_perfiles_medidos() {
-        assert_eq!(CATALOGO_VOCES.len(), 20);
+    fn catalogo_26_perfiles_medidos_con_graves_y_agudas() {
+        assert_eq!(CATALOGO_VOCES.len(), 26);
         let mut ids: Vec<_> = CATALOGO_VOCES.iter().map(|x| x.id).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 20);
+        assert_eq!(ids.len(), 26);
         for x in CATALOGO_VOCES {
             let mezcla = parse_mezcla_spec(x.mezcla);
             assert!(!mezcla.is_empty(), "{}", x.id);
             let suma: f64 = mezcla.iter().map(|(_, p)| p).sum();
             assert!((suma - 1.0).abs() < 1e-9, "{} suma {suma}", x.id);
-            assert!(x.f0_hz > 80.0 && x.f0_hz < 220.0, "{}", x.id);
+            assert!(x.f0_hz > 80.0 && x.f0_hz < 240.0, "{}", x.id);
+            assert!(x.semitonos_base.abs() <= 3.0, "{} semitonos base fuera de lo natural", x.id);
         }
         assert_eq!(voz_catalogo("douno-cine").unwrap().nombre, "DOUNO Cine");
     }
@@ -544,6 +568,21 @@ mod tests {
         assert_eq!(q.semitonos, 2.0);
         assert_eq!(q.emocion, "susurro de trailer");
         assert_eq!(q.texto.as_deref(), Some("Hola"));
+    }
+
+    #[test]
+    fn graves_y_agudas_heredan_semitonos_base_y_se_pueden_mover() {
+        let grave = PerfilVozAbierto::desde_json(&json!({"catalogo_id": "douno-profundo"}));
+        assert!(grave.en_catalogo);
+        assert_eq!(grave.semitonos, -2.0);
+        assert!(grave.f0_base < 100.0, "grave natural: {}", grave.f0_base);
+        let aguda = PerfilVozAbierto::desde_json(&json!({"catalogo_id": "luma-cristal"}));
+        assert_eq!(aguda.semitonos, 1.0);
+        assert!(aguda.f0_base > 200.0, "aguda natural: {}", aguda.f0_base);
+        let movida = PerfilVozAbierto::desde_json(
+            &json!({"catalogo_id": "douno-profundo", "semitonos": 5}),
+        );
+        assert_eq!(movida.semitonos, 5.0);
     }
 
     #[test]

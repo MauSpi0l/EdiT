@@ -329,10 +329,10 @@ impl MuxerMp4 {
             .into());
         }
         if let Some(a) = audio
-            && (!matches!(a.canales, 1 | 2) || a.sample_rate == 0)
+            && (!matches!(a.canales, 1 | 2 | 6) || a.sample_rate == 0)
         {
             return Err(format!(
-                "abstención de motor: audio MP4 {} canales a {} Hz fuera de perfil (PCM16 mono/estéreo)",
+                "abstención de motor: audio MP4 {} canales a {} Hz fuera de perfil (PCM16 mono/estéreo/5.1)",
                 a.canales, a.sample_rate
             )
             .into());
@@ -742,6 +742,16 @@ impl MuxerMp4 {
         entrada.extend_from_slice(&u16be(0));
         entrada.extend_from_slice(&u16be(0));
         entrada.extend_from_slice(&u32be(a.sample_rate << 16));
+        if a.canales == 6 {
+            // `chan` QuickTime: layout por bitmap L|R|C|LFE|Ls|Rs
+            // (orden WAVE 5.1 del PCM entrelazado), sin descripciones.
+            let mut chan = Vec::new();
+            chan.extend_from_slice(&u32be(0)); // version/flags
+            chan.extend_from_slice(&u32be(0)); // tag: manda el bitmap
+            chan.extend_from_slice(&u32be(1 | 2 | 4 | 8 | 16 | 32));
+            chan.extend_from_slice(&u32be(0)); // descripciones
+            entrada.extend_from_slice(&caja(b"chan", &chan));
+        }
         let mut stsd_cuerpo = Vec::new();
         stsd_cuerpo.extend_from_slice(&u32be(1));
         stsd_cuerpo.extend_from_slice(&caja(b"sowt", &entrada));

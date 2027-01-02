@@ -1,6 +1,8 @@
 //! Harness de certificación GPU: ver `certificacion_gpu`.
 //! Uso: edit-gpu-cert [--ancho N] [--alto N] [--cuadros N]
-//!      [--banda N]   (por defecto 3840x2160, 30 cuadros)
+//!      [--banda N] [--calentamiento N]
+//!      (por defecto 3840x2160, 180 cuadros medidos + 10 de
+//!      calentamiento; certificar 4K60 exige >=120 medidos)
 //! Imprime el informe JSON. Exit 0 si el informe se produjo
 //! (incluido NOT_MEASURED con causa); 2 si NO_CUMPLE medido.
 use douno_linear_render::certificacion_gpu::{OpcionesCert, ejecutar};
@@ -22,8 +24,11 @@ fn main() {
             "--alto" => opciones.alto = valor(),
             "--cuadros" => opciones.cuadros = valor(),
             "--banda" => opciones.banda_filas = valor(),
+            "--calentamiento" => opciones.calentamiento = valor(),
             "--help" | "-h" => {
-                println!("edit-gpu-cert [--ancho N] [--alto N] [--cuadros N] [--banda N]");
+                println!(
+                    "edit-gpu-cert [--ancho N] [--alto N] [--cuadros N] [--banda N] [--calentamiento N]"
+                );
                 return;
             }
             otro => {

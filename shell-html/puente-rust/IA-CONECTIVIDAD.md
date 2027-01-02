@@ -62,7 +62,7 @@ historial de fuente) abstiene nombrado en el recibo de consumo,
 nunca se inventa.
 
 **Voz abierta `au.voice`** (también `edit_voice` en la superficie
-y `project_ecap` nativo, misma semántica): catálogo de 20 perfiles
+y `project_ecap` nativo, misma semántica): catálogo de 26 perfiles (incl. graves/agudas naturales)
 EdiT medidos en `voces[]` del catálogo (LUMA/DOUNO/EdiT sobre
 Kokoro-82M Apache-2.0) o **cualquier** `catalogo_id`, `mezcla`
 `{voz:peso}`/spec, `velocidad`, `semitonos`, `emocion`/`acento`

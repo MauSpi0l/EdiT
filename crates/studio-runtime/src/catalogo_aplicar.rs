@@ -207,7 +207,7 @@ pub fn motivo_abstencion(clase: &str) -> Option<&'static str> {
             "la banda sonora y el Foley se generan en Controles · Sonido y entran como archivo en su pista editable; no es una operación del journal que este formulario pueda firmar"
         }
         "edit_voice" => {
-            "EdiT Voice/Kokoro se genera en Controles · Sonido (texto, perfil del catálogo de 20 o mezcla libre, emoción y velocidad) y por au.voice journalado; desde este formulario no se firma el WAV"
+            "EdiT Voice/Kokoro se genera en Controles · Sonido (texto, perfil del catálogo de 26 o mezcla libre, emoción y velocidad) y por au.voice journalado; desde este formulario no se firma el WAV"
         }
         "medicion" => {
             "la medición se lee en el inspector y en Color · Señal sobre tu material real; no hay nada que aplicar"

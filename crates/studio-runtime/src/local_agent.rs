@@ -282,7 +282,7 @@ fn tools()->Value{json!({"tools":[
   // ---- ex.out con out: entrega real, va solo (como el puente);
   // no journala revision, pero exige base_rev actual y operador
   // con ediciones habilitadas (dry_run valida sin renderizar).
-  if !es_plan&&lista[0].0=="ex.out"&&ecap::arg_str(&lista[0].1,&["out","salida"]).is_some(){
+  if !es_plan&&lista[0].0=="ex.out"&&(ecap::arg_str(&lista[0].1,&["out","salida"]).is_some()||lista[0].1.get("cola").is_some()){
    let Some(base_rev)=req.base_rev else{
     return salida(self,"ex.out",json!({"ok":0,"e":"base_rev requerido para ex.out (entrega de una revision exacta)"}));};
    if base_rev!=rev{
@@ -292,8 +292,13 @@ fn tools()->Value{json!({"tools":[
    if !self.allow_edits&&!req.dry_run{
     return Err("Local operator did not enable edits".into());
    }
-   let v=crate::ecap_nativo::entregar_ex_out(self.path()?,&view.document,rev,
-    &view.status.document_sha256,&lista[0].1,req.dry_run);
+   let v=if lista[0].1.get("cola").is_some(){
+    crate::ecap_nativo::entregar_ex_out_cola(self.path()?,&view.document,rev,
+     &view.status.document_sha256,&lista[0].1,req.dry_run)
+   }else{
+    crate::ecap_nativo::entregar_ex_out(self.path()?,&view.document,rev,
+     &view.status.document_sha256,&lista[0].1,req.dry_run)
+   };
    return salida(self,"ex.out",v);
   }
   // ---- mutaciones (ECAP compartido + ricas nativas org/ref/ex n-v)

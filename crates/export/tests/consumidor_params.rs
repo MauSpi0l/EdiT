@@ -1238,7 +1238,7 @@ fn entrega_51_master_y_abstencion_comprimido() {
     assert!(recibo.abstenciones.is_empty(), "{recibo:?}");
     assert_eq!(informe.qc.canales_audio, 6);
     assert_eq!(informe.informe.canales_audio, 6);
-    assert!(informe.qc.detalle.contains("5.1 L R C LFE Ls Rs"), "{}", informe.qc.detalle);
+    assert!(informe.qc.detalle.contains("upmix 5.1 declarado"), "{}", informe.qc.detalle);
     assert!(recibo_path.exists());
     let wav = informe
         .archivos
@@ -1315,21 +1315,22 @@ fn entrega_vfr_y_qc_redecodificado() {
         assert_eq!(redec.cuadros, 60, "{preset} cuadros re-decodificados");
         assert!(out.exists() && std::fs::metadata(&out).unwrap().len() > 0);
     }
-    // VFR en máster: abstención nombrada sin archivo.
+    // VFR en máster (fase3): entrega con sidecar racional exacto.
     let p_master = proyecto(
         &dir,
         params(&[
             ("export|proyecto|preset", txt("master_y4m_wav")),
+            ("audio|proyecto|lufs", num(-30.0)),
             (
                 "export|proyecto|vfr",
                 ParamValue::Nums { v: pts.iter().map(|x| *x as f64).collect() },
             ),
         ]),
     );
-    let out = dir.join("no-vfr.y4m");
-    let err = entregar_desde_params(&p_master, &out, Some(true), None, 5).unwrap_err();
-    assert!(err.to_string().to_lowercase().contains("vfr"), "{err}");
-    assert!(!out.exists());
+    let out = dir.join("master-vfr.y4m");
+    let (informe, _, _) = entregar_desde_params(&p_master, &out, Some(true), None, 5).unwrap();
+    assert_eq!(informe.qc.pts_vfr.as_deref(), Some(pts.as_slice()));
+    assert!(out.with_extension("vfr.json").exists(), "sidecar VFR del máster");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

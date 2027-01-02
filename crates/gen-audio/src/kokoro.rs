@@ -1,12 +1,30 @@
 //! Backend Kokoro de EdiT Voice (`au.voice` / `edit_voice`).
 //!
 //! Kokoro-82M int8 (pesos Apache-2.0, ~116 MB) NO viaja en el
-//! repo ni se sube: se instala aparte y este backend lo localiza
-//! (`EDIT_KOKORO_DIR` / `EDIT_VOICE_DIR`, o `assets/kokoro`,
-//! `modelo/kokoro`, `kokoro/modelo` junto al ejecutable o al
-//! directorio de trabajo). La inferencia corre el script propio
-//! `tools/kokoro/sintetizar.py` (kokoro-onnx MIT) con el Python
-//! de `EDIT_KOKORO_PYTHON` o `python3`.
+//! repo ni se sube: se instala aparte (manifiesto verificable en
+//! `tools/kokoro/manifiesto.json`, espejo de [`MANIFIESTO_KOKORO`])
+//! y este backend lo localiza, en orden: `EDIT_KOKORO_DIR` /
+//! `EDIT_VOICE_DIR`, `assets/kokoro` junto al ejecutable o al
+//! directorio de trabajo, y datos de usuario (`%LOCALAPPDATA%\
+//! BY-MAUCHRYS\kokoro`, `~/Library/Application Support/EdiT/
+//! kokoro`, `$XDG_DATA_HOME/edit/kokoro` o `~/.local/share/edit/
+//! kokoro`). Archivos del manifiesto se verifican por tamaño y
+//! SHA-256 en streaming; si no coinciden, fallback declarado con
+//! motivo (nunca se ejecuta un modelo corrupto en silencio) y un
+//! `.onnx` fuera del manifiesto se usa solo declarándolo no
+//! verificado en el recibo.
+//!
+//! Inferencia: puente de proceso local documentado — script
+//! propio `tools/kokoro/sintetizar.py` (kokoro-onnx MIT +
+//! onnxruntime) con el Python de `EDIT_KOKORO_PYTHON` o
+//! `python3`, timeout `EDIT_KOKORO_TIMEOUT_S` (def. 120 s) y
+//! recibo JSON. No hay crate ONNX en el árbol offline (ort/tract
+//! no están en el registro local y ort descarga binarios), así
+//! que el runtime nativo Rust queda como brecha nombrada en
+//! `docs/KOKORO-RUNTIME.md`, no fingido. En español los fonemas
+//! los produce el G2P propio [`crate::g2p_kokoro`] y espeak-ng
+//! (GPL) no se carga; otros idiomas lo usan como herramienta
+//! separada declarada en el recibo, nunca empaquetada.
 //!
 //! Contrato abierto: cualquier perfil de
 //! [`douno_core::voz_catalogo::PerfilVozAbierto`] se sintetiza;
@@ -23,12 +41,16 @@
 //! mapeado por palabras clave a ritmo/tono/energía declarados;
 //! emoción desconocida se conserva y suena neutra, no se rechaza.
 
+use crate::g2p_kokoro::texto_a_fonemas_es;
+use crate::pipeline_voz::Sha256;
 use crate::voz::{ControlesVoz, Emocion, prosodia, render_formante};
 use crate::{SR, normalizar_pico, rms};
 use douno_core::voz_catalogo::PerfilVozAbierto;
 use serde::Serialize;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Recibo de síntesis: qué sonó de verdad, con qué perfil y qué
 /// ajustes/fallback hubo. Es lo que devuelven puente y nativo.
@@ -49,7 +71,141 @@ pub struct ReciboVoz {
     pub pico: f32,
     /// Huella FNV-1a del PCM16 entregado (identidad, no seguridad).
     pub huella_pcm16: String,
+    /// Quién fonemizó: "edit-g2p-es" (propio, sin espeak) |
+    /// "espeak-ng-separado" | "formantes" (fallback).
+    pub g2p: &'static str,
+    /// Identidad verificada del modelo usado (o motivo de
+    /// fallback): dir, archivos, tamaños y SHA-256 del manifiesto.
+    pub modelo: serde_json::Value,
     pub declaracion: String,
+}
+
+/// Manifiesto empaquetado del modelo Kokoro que el instalador
+/// copia y este backend verifica. Medido sobre los archivos
+/// reales instalados 2027-01-01; espejo en
+/// `tools/kokoro/manifiesto.json` (test de consistencia).
+pub const MANIFIESTO_KOKORO: &[(&str, u64, &str)] = &[
+    (
+        "kokoro-v1.0.int8.onnx",
+        92_361_271,
+        "6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb",
+    ),
+    (
+        "voices-v1.0.bin",
+        28_214_398,
+        "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d",
+    ),
+];
+
+/// SHA-256 de un archivo en streaming (sin cargarlo entero).
+pub fn sha256_archivo(ruta: &Path) -> Result<String, String> {
+    let mut archivo =
+        std::fs::File::open(ruta).map_err(|e| format!("no se abre {}: {e}", ruta.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = archivo
+            .read(&mut buf)
+            .map_err(|e| format!("no se lee {}: {e}", ruta.display()))?;
+        if n == 0 {
+            break;
+        }
+        h.actualizar(&buf[..n]);
+    }
+    Ok(h.finalizar_hex())
+}
+
+/// Verifica un archivo contra el manifiesto si su nombre está en
+/// él. `Ok(Some(true))` verificado, `Ok(None)` fuera del
+/// manifiesto (se declara no verificado), `Err(motivo)` nombre
+/// del manifiesto con tamaño/hash distinto: no se ejecuta.
+/// Caché de verificación por (ruta, tamaño, mtime): hashear
+/// ~120 MB en cada `localizar_modelo`/`disponibilidad` dominaría
+/// la latencia; si el archivo cambia, cambia la clave.
+type CacheVerificacion =
+    std::sync::Mutex<std::collections::HashMap<(PathBuf, u64, i64), Result<Option<bool>, String>>>;
+
+fn cache_verificacion() -> &'static CacheVerificacion {
+    static CACHE: std::sync::OnceLock<CacheVerificacion> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn verificar_contra_manifiesto(ruta: &Path) -> Result<Option<bool>, String> {
+    let clave = std::fs::metadata(ruta).ok().map(|m| {
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        (ruta.to_path_buf(), m.len(), mtime)
+    });
+    if let Some(previo) = clave
+        .as_ref()
+        .and_then(|c| cache_verificacion().lock().unwrap().get(c).cloned())
+    {
+        return previo;
+    }
+    let resultado = verificar_sin_cache(ruta);
+    if let Some(clave) = clave {
+        cache_verificacion()
+            .lock()
+            .unwrap()
+            .insert(clave, resultado.clone());
+    }
+    resultado
+}
+
+fn verificar_sin_cache(ruta: &Path) -> Result<Option<bool>, String> {
+    let nombre = ruta
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let Some((_, bytes, sha)) = MANIFIESTO_KOKORO.iter().find(|(n, _, _)| *n == nombre) else {
+        return Ok(None);
+    };
+    let meta = std::fs::metadata(ruta).map_err(|e| format!("no se lee {}: {e}", ruta.display()))?;
+    if meta.len() != *bytes {
+        return Err(format!(
+            "{nombre} mide {} bytes y el manifiesto declara {bytes}: modelo corrupto o de otra versión, no se ejecuta",
+            meta.len()
+        ));
+    }
+    let real = sha256_archivo(ruta)?;
+    if real != *sha {
+        return Err(format!(
+            "{nombre} sha256 {real} != manifiesto {sha}: no se ejecuta un modelo que no coincide"
+        ));
+    }
+    Ok(Some(true))
+}
+
+/// Directorios de datos de usuario donde el instalador puede
+/// dejar el modelo (sin admin), por plataforma.
+pub fn dirs_datos_usuario() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        out.push(PathBuf::from(local).join("BY-MAUCHRYS").join("kokoro"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        out.push(PathBuf::from(xdg).join("edit").join("kokoro"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        out.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("EdiT")
+                .join("kokoro"),
+        );
+        out.push(
+            home.join(".local")
+                .join("share")
+                .join("edit")
+                .join("kokoro"),
+        );
+    }
+    out
 }
 
 /// Dónde está el modelo Kokoro instalado, si está.
@@ -60,6 +216,22 @@ pub struct ModeloKokoro {
     pub voces: PathBuf,
     pub script: PathBuf,
     pub python: String,
+    /// true si onnx+voces coinciden con el manifiesto (tamaño y
+    /// SHA-256); false = fuera del manifiesto, declarado.
+    pub verificado_manifiesto: bool,
+}
+
+impl ModeloKokoro {
+    pub fn a_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "dir": self.dir.display().to_string(),
+            "onnx": self.onnx.file_name().map(|n| n.to_string_lossy().to_string()),
+            "voces": self.voces.file_name().map(|n| n.to_string_lossy().to_string()),
+            "verificado_manifiesto": self.verificado_manifiesto,
+            "licencia_pesos": "Apache-2.0",
+            "puente": "proceso local tools/kokoro/sintetizar.py (kokoro-onnx MIT + onnxruntime), sin crate ONNX en el arbol offline",
+        })
+    }
 }
 
 fn buscar_en(dir: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -132,6 +304,7 @@ pub fn localizar_modelo() -> Result<ModeloKokoro, String> {
             actual = dir.parent();
         }
     }
+    dirs.extend(dirs_datos_usuario());
     let mut modelo: Option<(PathBuf, PathBuf, PathBuf)> = None;
     for dir in &dirs {
         if let Some((onnx, voces)) = buscar_en(dir) {
@@ -141,7 +314,7 @@ pub fn localizar_modelo() -> Result<ModeloKokoro, String> {
     }
     let Some((dir, onnx, voces)) = modelo else {
         return Err(
-            "modelo Kokoro no instalado (buscado en EDIT_KOKORO_DIR/EDIT_VOICE_DIR y assets/kokoro|modelo/kokoro|kokoro/modelo: faltan *.onnx + voices*.bin, ~116MB Apache-2.0 que no viajan en el repo)"
+            "modelo Kokoro no instalado (buscado en EDIT_KOKORO_DIR/EDIT_VOICE_DIR, assets/kokoro junto al ejecutable y datos de usuario BY-MAUCHRYS/kokoro|edit/kokoro: faltan kokoro-v1.0.int8.onnx + voices-v1.0.bin, ~116MB Apache-2.0 que no viajan en el repo; manifiesto en tools/kokoro/manifiesto.json)"
                 .into(),
         );
     };
@@ -156,12 +329,18 @@ pub fn localizar_modelo() -> Result<ModeloKokoro, String> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "python3".into());
+    // Verificación del manifiesto: nombre conocido con hash
+    // distinto no se ejecuta (fallback declarado con motivo);
+    // nombre fuera del manifiesto se usa declarándolo.
+    let v_onnx = verificar_contra_manifiesto(&onnx)?;
+    let v_voces = verificar_contra_manifiesto(&voces)?;
     Ok(ModeloKokoro {
         dir,
         onnx,
         voces,
         script,
         python,
+        verificado_manifiesto: v_onnx == Some(true) && v_voces == Some(true),
     })
 }
 
@@ -171,6 +350,8 @@ pub fn disponibilidad() -> serde_json::Value {
         Ok(m) => serde_json::json!({
             "backend": "kokoro",
             "modelo_dir": m.dir.display().to_string(),
+            "verificado_manifiesto": m.verificado_manifiesto,
+            "g2p_es": "edit-g2p-es propio (sin espeak-ng)",
             "licencia_pesos": "Apache-2.0",
         }),
         Err(motivo) => serde_json::json!({
@@ -189,11 +370,28 @@ pub fn ajuste_emocion(emocion: &str) -> (f64, f64, f32, Emocion) {
     let tiene = |claves: &[&str]| claves.iter().any(|c| e.contains(c));
     if tiene(&["íntim", "intim", "susurr", "whisper", "suave", "asmr"]) {
         (0.92, -1.0, 0.8, Emocion::Intima)
-    } else if tiene(&["cinemat", "cine", "tráiler", "trailer", "épic", "epic", "terror", "suspenso", "oscura", "intensa"]) {
+    } else if tiene(&[
+        "cinemat", "cine", "tráiler", "trailer", "épic", "epic", "terror", "suspenso", "oscura",
+        "intensa",
+    ]) {
         (0.92, -1.5, 1.0, Emocion::Cinematografica)
-    } else if tiene(&["enérg", "energ", "alegre", "dinám", "dinam", "fiesta", "publicit", "promo", "anuncio"]) {
+    } else if tiene(&[
+        "enérg", "energ", "alegre", "dinám", "dinam", "fiesta", "publicit", "promo", "anuncio",
+    ]) {
         (1.06, 1.0, 1.05, Emocion::Energica)
-    } else if tiene(&["cálid", "calid", "amable", "cercana", "natural", "fresca", "confiable", "serena", "reflexiva", "formal", "autoridad"]) {
+    } else if tiene(&[
+        "cálid",
+        "calid",
+        "amable",
+        "cercana",
+        "natural",
+        "fresca",
+        "confiable",
+        "serena",
+        "reflexiva",
+        "formal",
+        "autoridad",
+    ]) {
         (0.98, 0.0, 0.95, Emocion::Neutra)
     } else {
         (1.0, 0.0, 1.0, Emocion::Neutra)
@@ -334,7 +532,9 @@ fn leer_wav_pcm16(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
     while i + 8 <= bytes.len() {
         let id = &bytes[i..i + 4];
         let len = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap()) as usize;
-        let cuerpo = bytes.get(i + 8..(i + 8 + len).min(bytes.len())).unwrap_or(&[]);
+        let cuerpo = bytes
+            .get(i + 8..(i + 8 + len).min(bytes.len()))
+            .unwrap_or(&[]);
         match id {
             b"fmt " if cuerpo.len() >= 16 => {
                 canales = u16::from_le_bytes(cuerpo[2..4].try_into().unwrap()).max(1);
@@ -350,8 +550,8 @@ fn leer_wav_pcm16(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
     for frame in datos.chunks_exact(2 * canales as usize) {
         let mut suma = 0.0f32;
         for c in 0..canales as usize {
-            suma += i16::from_le_bytes(frame[c * 2..c * 2 + 2].try_into().unwrap()) as f32
-                / 32767.0;
+            suma +=
+                i16::from_le_bytes(frame[c * 2..c * 2 + 2].try_into().unwrap()) as f32 / 32767.0;
         }
         mono.push(suma / canales as f32);
     }
@@ -365,7 +565,8 @@ fn remuestrear(muestras: &[f32], sr_origen: u32, sr_destino: u32) -> Vec<f32> {
     if sr_origen == sr_destino {
         return muestras.to_vec();
     }
-    let n = ((muestras.len() as u64 * u64::from(sr_destino)) / u64::from(sr_origen)).max(1) as usize;
+    let n =
+        ((muestras.len() as u64 * u64::from(sr_destino)) / u64::from(sr_origen)).max(1) as usize;
     let paso = f64::from(sr_origen) / f64::from(sr_destino);
     (0..n)
         .map(|i| {
@@ -387,9 +588,8 @@ fn sintetizar_fallback(perfil: &PerfilVozAbierto, texto: &str, semilla: u64) -> 
     let controles = ControlesVoz {
         velocidad: (perfil.velocidad * mult_vel).clamp(0.5, 2.0) as f32,
         emocion,
-        f0_base: (perfil.f0_base
-            * 2f64.powf((perfil.semitonos + st_extra) / 12.0))
-        .clamp(60.0, 400.0) as f32,
+        f0_base: (perfil.f0_base * 2f64.powf((perfil.semitonos + st_extra) / 12.0))
+            .clamp(60.0, 400.0) as f32,
         ..Default::default()
     };
     let segmentos = prosodia(texto, &controles);
@@ -414,7 +614,7 @@ fn sintetizar_kokoro(
     modelo: &ModeloKokoro,
     perfil: &PerfilVozAbierto,
     texto: &str,
-) -> Result<(Vec<f32>, Vec<String>), String> {
+) -> Result<(Vec<f32>, Vec<String>, &'static str), String> {
     let (mult_vel, st_extra, ganancia, _) = ajuste_emocion(&perfil.emocion);
     let velocidad = (perfil.velocidad * mult_vel).clamp(0.5, 2.0);
     let temporal = std::env::temp_dir().join(format!(
@@ -425,7 +625,20 @@ fn sintetizar_kokoro(
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    let salida = Command::new(&modelo.python)
+    // Español: fonemas del G2P propio, espeak-ng no se carga.
+    // Otro idioma: el script fonemiza con espeak-ng separado y
+    // lo declara; aquí también queda nombrado en el recibo.
+    let es_espanol = perfil.idioma.to_lowercase().starts_with("es");
+    let peninsular = perfil.acento.to_lowercase().contains("peninsular")
+        || perfil.acento.to_lowercase().contains("españa");
+    let fonemas = es_espanol.then(|| texto_a_fonemas_es(texto, peninsular));
+    let g2p = if es_espanol {
+        "edit-g2p-es"
+    } else {
+        "espeak-ng-separado"
+    };
+    let mut comando = Command::new(&modelo.python);
+    comando
         .arg(&modelo.script)
         .arg("--texto")
         .arg(texto)
@@ -439,8 +652,47 @@ fn sintetizar_kokoro(
         .arg(&modelo.dir)
         .arg("--salida")
         .arg(&temporal)
-        .output()
-        .map_err(|e| format!("no se pudo ejecutar {} {}: {e}", modelo.python, modelo.script.display()))?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(f) = &fonemas {
+        comando.arg("--fonemas").arg(f);
+    }
+    let mut hijo = comando.spawn().map_err(|e| {
+        format!(
+            "no se pudo ejecutar {} {}: {e}",
+            modelo.python,
+            modelo.script.display()
+        )
+    })?;
+    // Timeout declarado: un puente colgado no cuelga el editor;
+    // al vencer se mata el proceso y el fallback lo nombra.
+    let timeout_s: u64 = std::env::var("EDIT_KOKORO_TIMEOUT_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(120);
+    let inicio = Instant::now();
+    let salida = loop {
+        match hijo.try_wait() {
+            Ok(Some(_)) => {
+                break hijo
+                    .wait_with_output()
+                    .map_err(|e| format!("puente Kokoro sin salida legible: {e}"))?;
+            }
+            Ok(None) => {
+                if inicio.elapsed() > Duration::from_secs(timeout_s) {
+                    let _ = hijo.kill();
+                    let _ = hijo.wait();
+                    let _ = std::fs::remove_file(&temporal);
+                    return Err(format!(
+                        "puente Kokoro excedió el timeout de {timeout_s}s (EDIT_KOKORO_TIMEOUT_S) y fue detenido"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("puente Kokoro ilegible: {e}")),
+        }
+    };
     let stdout = String::from_utf8_lossy(&salida.stdout).to_string();
     let stderr = String::from_utf8_lossy(&salida.stderr).to_string();
     if !salida.status.success() {
@@ -451,12 +703,33 @@ fn sintetizar_kokoro(
             stderr.trim().chars().take(400).collect::<String>()
         ));
     }
-    let bytes = std::fs::read(&temporal)
-        .map_err(|e| format!("Kokoro no dejó WAV legible: {e}"))?;
+    let bytes = std::fs::read(&temporal).map_err(|e| format!("Kokoro no dejó WAV legible: {e}"))?;
     let _ = std::fs::remove_file(&temporal);
     let (mono, sr) = leer_wav_pcm16(&bytes)?;
     let mut muestras = remuestrear(&mono, sr, SR);
     let mut ajustes = Vec::new();
+    if !modelo.verificado_manifiesto {
+        ajustes.push(
+            "modelo fuera del manifiesto empaquetado: usado sin verificar sha256 (declarado)"
+                .into(),
+        );
+    }
+    if es_espanol {
+        ajustes.push(format!(
+            "g2p propio edit-g2p-es{} sin espeak-ng; fonemas: {}",
+            if peninsular {
+                " peninsular (θ/ʎ)"
+            } else {
+                " seseo"
+            },
+            fonemas.as_deref().unwrap_or_default()
+        ));
+    } else {
+        ajustes.push(format!(
+            "idioma {:?}: fonemizado con espeak-ng como herramienta separada (GPL, no empaquetada por EdiT)",
+            perfil.idioma
+        ));
+    }
     // El script declara voces de la mezcla ausentes en el modelo
     // y sustituciones de idioma: se propagan al recibo.
     if let Ok(recibo) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
@@ -481,39 +754,42 @@ fn sintetizar_kokoro(
         *m *= ganancia;
     }
     normalizar_pico(&mut muestras, 0.89);
-    Ok((muestras, ajustes))
+    Ok((muestras, ajustes, g2p))
 }
 
 /// Sintetiza `texto` con el perfil abierto. Nunca rechaza por
 /// tipo de voz: Kokoro si el modelo está, fallback formantes
 /// declarado si no. Devuelve muestras mono 48 kHz + recibo.
-pub fn sintetizar(
-    perfil: &PerfilVozAbierto,
-    texto: &str,
-    semilla: u64,
-) -> (Vec<f32>, ReciboVoz) {
+pub fn sintetizar(perfil: &PerfilVozAbierto, texto: &str, semilla: u64) -> (Vec<f32>, ReciboVoz) {
     let texto = if texto.trim().is_empty() {
         "Hola."
     } else {
         texto
     };
     let mut ajustes = perfil.ajustes.clone();
-    let (muestras, backend, motivo) = match localizar_modelo() {
-        Ok(modelo) => match sintetizar_kokoro(&modelo, perfil, texto) {
-            Ok((muestras, ajustes_kokoro)) => {
-                ajustes.extend(ajustes_kokoro);
-                (muestras, "kokoro", None)
+    let (muestras, backend, motivo, g2p, modelo_json) = match localizar_modelo() {
+        Ok(modelo) => {
+            let modelo_json = modelo.a_json();
+            match sintetizar_kokoro(&modelo, perfil, texto) {
+                Ok((muestras, ajustes_kokoro, g2p)) => {
+                    ajustes.extend(ajustes_kokoro);
+                    (muestras, "kokoro", None, g2p, modelo_json)
+                }
+                Err(motivo) => (
+                    sintetizar_fallback(perfil, texto, semilla),
+                    "fallback_formantes",
+                    Some(motivo),
+                    "formantes",
+                    modelo_json,
+                ),
             }
-            Err(motivo) => (
-                sintetizar_fallback(perfil, texto, semilla),
-                "fallback_formantes",
-                Some(motivo),
-            ),
-        },
+        }
         Err(motivo) => (
             sintetizar_fallback(perfil, texto, semilla),
             "fallback_formantes",
-            Some(motivo),
+            Some(motivo.clone()),
+            "formantes",
+            serde_json::json!({"instalado": false, "motivo": motivo}),
         ),
     };
     let pico = muestras.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -541,6 +817,8 @@ pub fn sintetizar(
         rms: rms(&muestras),
         pico,
         huella_pcm16: huella_pcm16(&muestras),
+        g2p,
+        modelo: modelo_json,
         declaracion,
     };
     (muestras, recibo)
@@ -616,11 +894,7 @@ mod tests {
             .collect();
         let subida = desplazar_tono(&muestras, 12.0);
         assert_eq!(subida.len(), muestras.len());
-        let cruces = |x: &[f32]| {
-            x.windows(2)
-                .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
-                .count()
-        };
+        let cruces = |x: &[f32]| x.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
         let (a, b) = (cruces(&muestras), cruces(&subida));
         assert!(b > a * 3 / 2, "cruces {a} -> {b} (esperado ~2x)");
         let bajada = desplazar_tono(&muestras, -12.0);
@@ -631,10 +905,106 @@ mod tests {
     #[test]
     fn emocion_libre_mapea_y_desconocida_es_neutra() {
         assert_eq!(ajuste_emocion("susurro íntimo").3, Emocion::Intima);
-        assert_eq!(ajuste_emocion("tráiler cinematográfico").3, Emocion::Cinematografica);
+        assert_eq!(
+            ajuste_emocion("tráiler cinematográfico").3,
+            Emocion::Cinematografica
+        );
         assert_eq!(ajuste_emocion("alegre y enérgica").3, Emocion::Energica);
         let (vel, st, _, em) = ajuste_emocion("emoción inventada xyz");
         assert_eq!((vel, st, em), (1.0, 0.0, Emocion::Neutra));
+    }
+
+    #[test]
+    fn manifiesto_rust_y_json_empaquetado_coinciden() {
+        let ruta = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/kokoro/manifiesto.json");
+        let texto = std::fs::read_to_string(&ruta)
+            .unwrap_or_else(|e| panic!("manifiesto {}: {e}", ruta.display()));
+        let json: serde_json::Value = serde_json::from_str(&texto).unwrap();
+        let archivos = json["archivos"].as_array().unwrap();
+        assert_eq!(archivos.len(), MANIFIESTO_KOKORO.len());
+        for (nombre, bytes, sha) in MANIFIESTO_KOKORO {
+            let fila = archivos
+                .iter()
+                .find(|a| a["nombre"] == json!(*nombre))
+                .unwrap_or_else(|| panic!("{nombre} fuera del manifiesto.json"));
+            assert_eq!(fila["bytes"].as_u64(), Some(*bytes), "{nombre}");
+            assert_eq!(fila["sha256"].as_str(), Some(*sha), "{nombre}");
+        }
+        assert!(
+            json["licencia_puente"]
+                .as_str()
+                .unwrap()
+                .contains("espeak-ng GPL NO se empaqueta")
+        );
+    }
+
+    #[test]
+    fn verificar_manifiesto_rechaza_corrupto_y_declara_ajeno() {
+        let dir = std::env::temp_dir().join(format!("edit-kokoro-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Nombre del manifiesto con contenido falso: no se ejecuta.
+        let falso = dir.join("kokoro-v1.0.int8.onnx");
+        std::fs::write(&falso, b"no soy el modelo").unwrap();
+        let err = verificar_contra_manifiesto(&falso).unwrap_err();
+        assert!(err.contains("no se ejecuta"), "{err}");
+        // Nombre ajeno: fuera del manifiesto, declarado (None).
+        let ajeno = dir.join("otro-modelo.onnx");
+        std::fs::write(&ajeno, b"x").unwrap();
+        assert_eq!(verificar_contra_manifiesto(&ajeno).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirs_datos_usuario_cubren_plataformas() {
+        // Sin depender del entorno del CI: al menos una ruta de
+        // datos de usuario termina en kokoro si hay HOME/LOCALAPPDATA.
+        let dirs = dirs_datos_usuario();
+        if std::env::var_os("HOME").is_some() || std::env::var_os("LOCALAPPDATA").is_some() {
+            assert!(dirs.iter().any(|d| d.ends_with("kokoro")), "{dirs:?}");
+        }
+    }
+
+    /// Real, con modelo instalado: EDIT_KOKORO_DIR + EDIT_KOKORO_PYTHON
+    /// apuntando al venv. Genera muestras comparativas graves/
+    /// agudas en EDIT_VOZ_MUESTRAS_DIR si se declara.
+    /// `cargo test -p douno-gen-audio kokoro_real -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requiere modelo Kokoro instalado (EDIT_KOKORO_DIR)"]
+    fn kokoro_real_g2p_propio_y_graves_agudas() {
+        let modelo = localizar_modelo().expect("modelo Kokoro instalado");
+        assert!(modelo.verificado_manifiesto, "sha256 del manifiesto");
+        let texto = "Hola. Esta es una voz clara y natural para contar tu historia con ritmo, color y emoción.";
+        for id in [
+            "luma-clara",
+            "douno-profundo",
+            "douno-grave",
+            "luma-grave",
+            "luma-aguda",
+            "luma-cristal",
+            "douno-agudo",
+        ] {
+            let p = perfil(json!({"catalogo_id": id}));
+            let (muestras, recibo) = sintetizar(&p, texto, 7);
+            assert_eq!(
+                recibo.backend, "kokoro",
+                "{id}: {:?}",
+                recibo.motivo_fallback
+            );
+            assert_eq!(recibo.g2p, "edit-g2p-es", "{id}");
+            assert_eq!(recibo.modelo["verificado_manifiesto"], json!(true));
+            assert!(rms(&muestras) > 0.01, "{id} rms {}", rms(&muestras));
+            println!(
+                "{id}: dur {:.2}s rms {:.4} semitonos {} ajustes {:?}",
+                recibo.duracion_s, recibo.rms, p.semitonos, recibo.ajustes
+            );
+            if let Ok(dir) = std::env::var("EDIT_VOZ_MUESTRAS_DIR") {
+                let destino = Path::new(&dir).join(format!("{id}.wav"));
+                if destino.exists() {
+                    std::fs::remove_file(&destino).unwrap();
+                }
+                sintetizar_a_wav(&p, texto, 7, &destino).unwrap();
+            }
+        }
     }
 
     #[test]

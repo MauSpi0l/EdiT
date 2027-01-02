@@ -22,6 +22,7 @@
 
 pub mod corpus;
 pub mod foley;
+pub mod g2p_kokoro;
 pub mod grafo;
 pub mod kokoro;
 pub mod musical;

@@ -31,10 +31,13 @@ pub use cola_entrega::{
 pub use consumidor::{
     ConsumoParams, ReciboConsumo, SalidaExport, TrabajoColaParams, aplicar_preview_rgb8,
     aplicar_salida_export,
-    consumir_params, entregar_cola_desde_params, entregar_desde_params, render_con_params,
+    consumir_params, cuadro_preview_en_muestra, cuadro_vfr_en_muestra,
+    entregar_cola_desde_params, entregar_cola_desde_params_con_control,
+    entregar_desde_params, entregar_desde_params_con_control, render_con_params,
 };
 pub use native::{
-    AjusteMezcla, BalanceTramo, CueNativo, EfectoNativo, EstabilizacionNativa, FormatoSubtitulos,
+    AjusteMezcla, BalanceTramo, ControlEntrega, CueNativo, EfectoNativo, ENTREGA_CANCELADA,
+    EstabilizacionNativa, FormatoSubtitulos, monitor_51_a_estereo, niveles_canales_db,
     FxClipConsumo, GranoConsumo, InformeNativo, LimpiezaNativa, MatrizTramo, MezclaConsumo,
     OpcionesNativas,
     OpacidadConsumo, RetimeNativo, TituloNativo, TransicionNativa, escribir_subtitulos,

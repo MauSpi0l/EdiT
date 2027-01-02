@@ -32,6 +32,12 @@
 //!   plan/cap/mem/exec/eval/rev/budget), `GET /api/ai/perception?lv=0..6`,
 //!   `GET /api/ai/exec?since=seq`, `GET /api/ai/budget`,
 //!   `GET /api/mcp/manifest`, `POST /mcp` (tools/list + tools/call).
+//! - Cola de entrega viva: `POST /api/export/cola`
+//!   `{cola:[{out,preset?,draft?}]|true}` la arranca en hilo
+//!   sobre snapshot de la revisión actual, `GET
+//!   /api/export/cola` sondea progreso real en cuadros y
+//!   resultado, `POST /api/export/cola/cancelar` cancela seguro
+//!   también dentro del trabajo en curso (parcial retirado).
 //!   Percepción lv3/4 entrega frames PNG reales embebidos, lv5
 //!   fragmento (secuencia de frames + WAV) y lv6 ambos, como
 //!   content blocks MCP image/audio acotados por presupuesto
@@ -427,6 +433,15 @@ fn target_existe(p: &Project, target: &str) -> Result<(), String> {
 
 // -------------------------------------------------------------- puente
 
+/// Cola de entrega corriendo en hilo sobre snapshot del
+/// proyecto: progreso compartido en cuadros + cancelación.
+struct ColaViva {
+    cancelar: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progreso: std::sync::Arc<std::sync::Mutex<douno_export::ProgresoCola>>,
+    resultado: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
+    rev: u64,
+}
+
 struct Puente {
     session: Session,
     session_dir: PathBuf,
@@ -472,6 +487,8 @@ struct Puente {
     /// Error de persistencia del estado del puente, si lo hubo:
     /// se declara en health/state, nunca se traga en silencio.
     persistencia_error: Option<String>,
+    /// Cola de entrega viva (una a la vez; snapshot por revisión).
+    cola_viva: Option<ColaViva>,
 }
 
 impl Puente {
@@ -1060,6 +1077,23 @@ impl Puente {
                     }
                 };
                 let (code, v) = self.ai_plan(&req, None, body.len(), "plan");
+                json_resp(self, code, v)
+            }
+            ("POST", "/api/export/cola") => {
+                let req: Value = match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => return json_resp(self, 400,
+                        self.error(format!("cola JSON inválido ({{cola:[{{out,preset?,draft?}}]|true}}): {e}"))),
+                };
+                let (code, v) = self.cola_arrancar(&req);
+                json_resp(self, code, v)
+            }
+            ("GET", "/api/export/cola") => {
+                let (code, v) = self.cola_estado();
+                json_resp(self, code, v)
+            }
+            ("POST", "/api/export/cola/cancelar") => {
+                let (code, v) = self.cola_cancelar();
                 json_resp(self, code, v)
             }
             ("GET", "/api/mcp/manifest") => {
@@ -1905,6 +1939,7 @@ impl Puente {
             preview: None,
             ev_cache: IndiceEvidencias::default(),
             persistencia_error: None,
+            cola_viva: None,
         };
         p.cargar_estado();
         p.cargar_cache_evidencias();
@@ -2095,6 +2130,105 @@ impl Puente {
         }))
     }
 
+    /// Arranca la cola de entrega en hilo sobre un snapshot del
+    /// proyecto en la revisión actual (editar después no cambia
+    /// lo que se entrega; el recibo lleva esa revisión). Una
+    /// cola a la vez: otra en curso abstiene nombrada.
+    fn cola_arrancar(&mut self, req: &Value) -> (u16, Value) {
+        if let Some(viva) = &self.cola_viva {
+            let terminada = viva.resultado.lock().map(|r| r.is_some()).unwrap_or(false);
+            if !terminada {
+                return (409, self.error(
+                    "ya hay una cola de entrega en curso; sondea GET /api/export/cola o cancélala".into()));
+            }
+        }
+        let cola = req.get("cola").cloned().unwrap_or(Value::Bool(true));
+        let trabajos = match &cola {
+            Value::Bool(true) => None,
+            Value::Array(lista) => {
+                let mut trabajos = Vec::new();
+                for t in lista {
+                    let salida = t.get("out").or_else(|| t.get("salida"))
+                        .and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                    let preset_t = match t.get("preset").and_then(|v| v.as_str()) {
+                        Some(nombre) => match douno_export::PresetNativo::desde_nombre(nombre) {
+                            Ok(p) => Some(p),
+                            Err(e) => return (400, self.error(e.to_string())),
+                        },
+                        None => None,
+                    };
+                    trabajos.push(douno_export::TrabajoColaParams {
+                        salida,
+                        preset: preset_t,
+                        draft: t.get("draft").and_then(|v| v.as_bool()),
+                    });
+                }
+                Some(trabajos)
+            }
+            _ => return (400, self.error(
+                "cola debe ser true (journalada) o [{out,preset?,draft?}]".into())),
+        };
+        let rev = self.session.status().revision;
+        let proyecto = self.session.project().clone();
+        let dir = self.session_dir.join("entregas");
+        let cancelar = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progreso = std::sync::Arc::new(std::sync::Mutex::new(
+            douno_export::ProgresoCola::default()));
+        let resultado = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (c, pr, res) = (cancelar.clone(), progreso.clone(), resultado.clone());
+        std::thread::spawn(move || {
+            let valor = match douno_export::entregar_cola_desde_params_con_control(
+                &proyecto, &dir, rev, trabajos, c, pr,
+            ) {
+                Ok((informe, recibo)) => json!({
+                    "ok": true, "cola": informe.a_json(),
+                    "hechos": informe.hechos(),
+                    "recuperados": informe.recuperados,
+                    "cancelada": informe.cancelada, "rev": rev,
+                    "consumo": recibo.a_json(),
+                }),
+                Err(e) => json!({"ok": false, "error": format!("cola abstiene/falla: {e}"), "rev": rev}),
+            };
+            if let Ok(mut guard) = res.lock() { *guard = Some(valor); }
+        });
+        self.cola_viva = Some(ColaViva { cancelar, progreso, resultado, rev });
+        let mut b = self.base();
+        b["cola"] = json!({"arrancada": true, "rev": rev,
+            "nota": "snapshot de la revisión actual; sondea GET /api/export/cola, cancela con POST /api/export/cola/cancelar"});
+        (202, b)
+    }
+
+    fn cola_estado(&self) -> (u16, Value) {
+        let mut b = self.base();
+        match &self.cola_viva {
+            None => { b["cola"] = json!({"activa": false}); }
+            Some(viva) => {
+                let progreso = viva.progreso.lock()
+                    .map(|p| p.a_json()).unwrap_or(Value::Null);
+                let resultado = viva.resultado.lock()
+                    .map(|r| r.clone()).unwrap_or(None);
+                b["cola"] = json!({
+                    "activa": resultado.is_none(), "rev": viva.rev,
+                    "progreso": progreso, "resultado": resultado,
+                });
+            }
+        }
+        (200, b)
+    }
+
+    fn cola_cancelar(&mut self) -> (u16, Value) {
+        let mut b = self.base();
+        match &self.cola_viva {
+            None => { b["cola"] = json!({"activa": false, "nota": "sin cola en curso"}); }
+            Some(viva) => {
+                viva.cancelar.store(true, std::sync::atomic::Ordering::SeqCst);
+                b["cola"] = json!({"cancelando": true, "rev": viva.rev,
+                    "nota": "cancelación segura entre cuadros: el parcial se retira y el manifiesto deja la cola reanudable"});
+            }
+        }
+        (200, b)
+    }
+
     /// Entrega real ex.out: renderiza el proyecto consumiendo
     /// params (douno_export::entregar_desde_params) en
     /// `<sesion>/entregas/<out>` — solo nombre base, sin rutas
@@ -2145,7 +2279,7 @@ impl Puente {
                 "recuperados": informe.recuperados,
                 "rev": rev,
                 "consumo": recibo.a_json(),
-                "nota": "cola secuencial con manifiesto recuperable; cancelación entre trabajos (la llamada síncrona no interrumpe un render en curso)",
+                "nota": "cola secuencial con manifiesto recuperable; para progreso en cuadros y cancelación intra-trabajo usa POST /api/export/cola",
             }));
         }
         let nombre = out.trim();
@@ -6234,6 +6368,30 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn cola_viva_estado_cancelar_y_preset_invalido() {
+        let (mut p, raiz) = puente_temp("cola-viva");
+        // Sin cola: estado y cancelar declaran inactiva.
+        let (code, _, body) = p.handle("GET", "/api/export/cola", b"");
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["cola"]["activa"], false, "{v}");
+        let (code, _, body) = p.handle("POST", "/api/export/cola/cancelar", b"{}");
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["cola"]["activa"], false, "{v}");
+        // Preset desconocido: abstiene antes de arrancar hilo.
+        let (code, _, body) = p.handle("POST", "/api/export/cola",
+            br#"{"cola":[{"out":"x.mp4","preset":"no_existe"}]}"#);
+        assert_eq!(code, 400, "{}", String::from_utf8_lossy(&body));
+        let (code, _, body) = p.handle("GET", "/api/export/cola", b"");
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["cola"]["activa"], false, "{v}");
+        drop(p);
+        let _ = std::fs::remove_dir_all(raiz);
     }
 
     fn puente_temp(nombre: &str) -> (Puente, PathBuf) {

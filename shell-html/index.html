@@ -2414,8 +2414,9 @@ const ACTIONS={
    commit("cola","Añadir "+S.exportar.preset+" a la cola");renderAll()},
  "entregar":()=>startExport(1),"entregar-todo":()=>startExport(Math.max(1,S.exportar.cola.length)),
  "cancelar-entrega":()=>{exportCancelada=true;
-   commit("entrega","Cancelar entrega entre trabajos");renderAll();
-   toast("Cancelando entre trabajos · el render en curso termina y queda con su recibo")},
+   commit("entrega","Cancelar cola de entrega");renderAll();
+   if(BRIDGE.http)fetch("/api/export/cola/cancelar",{method:"POST"}).catch(()=>{});
+   toast("Cancelando entre cuadros · el parcial se retira y la cola queda reanudable")},
  "ir-seleccion":()=>{const c=selClipObj();if(!c)return;
    S.t=clamp(c.s/100*DUR+Math.min(.8,c.d/100*DUR/2),0,DUR);syncPlayhead();renderAll();
    toast("Playhead en la selección · "+c.n)},
@@ -2499,12 +2500,14 @@ function insertMedia(modo){
   t.clips.push(c);t.clips.sort((a,b)=>a.s-b.s);S.sel.clip=c.id;
   commit("montaje",modo+" "+S.sel.media);renderAll();toast(modo+" · "+S.sel.media);
 }
-/* Entrega real (apartado 14): cada preset de la cola es un
-   ex.out contra el puente (render + recibo/QC/sha256 en
-   entregas/), en secuencia; el progreso es trabajos terminados
-   de verdad, no un temporizador. Cancelar para entre trabajos
-   (el render en curso no se interrumpe, declarado). Sin puente
-   (file:// demo) no se finge entrega ni QC: abstención nombrada. */
+/* Entrega real (apartado 14): la cola entera va en UNA llamada
+   a la cola viva del puente (POST /api/export/cola): trabajos
+   secuenciales multiformato con manifiesto recuperable sha256,
+   progreso real en cuadros sondeado y cancelación segura entre
+   cuadros del trabajo en curso (parcial retirado). Los canales
+   elegidos (Estéreo/5.1) se journalan antes vía ex.out n/v para
+   que el snapshot de la cola los consuma. Sin puente (file://
+   demo) no se finge entrega ni QC: abstención nombrada. */
 const PRESET_REAL={
   "MP4 máster":["mp4_pcm","entrega-master.mp4"],
   "MP4 distribución":["mp4_distribucion","entrega-distribucion.mp4"],
@@ -2514,37 +2517,62 @@ const PRESET_REAL={
   "MP4 HDR10 PQ":["mp4_hdr10","entrega-hdr10.mp4"]};
 let exportCancelada=false;
 async function startExport(n){
-  const trabajos=(S.exportar.cola.length?[...S.exportar.cola]:[S.exportar.preset]).slice(0,n);
+  const nombres=(S.exportar.cola.length?[...S.exportar.cola]:[S.exportar.preset]).slice(0,n);
   if(!BRIDGE.http){
     toast("Sin puente no hay entrega: modo local demo, nada se renderiza ni se finge QC");
     return;
   }
+  const trabajos=[];const resumenes=[];
+  for(const nombre of nombres){
+    const real=PRESET_REAL[nombre];
+    if(!real){resumenes.push(nombre+": abstiene, sin preset real en ex.out");continue}
+    trabajos.push({out:real[1],preset:real[0],_nombre:nombre});
+  }
+  if(!trabajos.length){toast(resumenes.join(" · "));return}
   exportCancelada=false;
   beginEdit();S.exportar.progreso=0;
-  commit("entrega","Entregar "+trabajos.length+" preset(s) vía ex.out");renderAll();
-  let hechos=0;const resumenes=[];
-  for(const nombre of trabajos){
-    if(exportCancelada){resumenes.push("cancelada entre trabajos");break}
-    const real=PRESET_REAL[nombre];
-    if(!real){resumenes.push(nombre+": abstiene, sin preset real en ex.out");hechos++;
-      S.exportar.progreso=Math.round(hechos/trabajos.length*100);renderAll();continue}
-    try{
-      const res=await fetch("/api/ai/plan",{method:"POST",
-        headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({base_rev:BRIDGE.rev??0,
-          ops:[{c:"ex.out",a:{out:real[1],preset:real[0]}}]})});
+  commit("entrega","Entregar "+trabajos.length+" preset(s) en cola ("+S.exportar.canales+")");renderAll();
+  try{
+    /* Canales journalados (undo exacto) antes del snapshot. */
+    const plan=await fetch("/api/ai/plan",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({base_rev:BRIDGE.rev??0,
+        ops:[{c:"ex.out",a:{n:"canales",v:S.exportar.canales==="5.1"?"5.1":"estereo"}}]})});
+    const planData=await plan.json().catch(()=>({}));
+    if(typeof planData.r==="number"){BRIDGE.rev=planData.r;bridgeFooter()}
+    const arranque=await fetch("/api/export/cola",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({cola:trabajos.map(({out,preset})=>({out,preset}))})});
+    const arranqueData=await arranque.json().catch(()=>({}));
+    if(!arranque.ok||!arranqueData.ok)throw new Error(arranqueData.error||("HTTP "+arranque.status));
+    /* Sondeo del progreso real en cuadros hasta el resultado. */
+    for(;;){
+      await new Promise(r=>setTimeout(r,300));
+      const res=await fetch("/api/export/cola");
       const data=await res.json().catch(()=>({}));
-      const rv=typeof data.r==="number"?data.r:data.rev;
-      if(typeof rv==="number"){BRIDGE.rev=rv;bridgeFooter()}
-      const entrega=data.entrega||data.resultado||null;
-      if(res.ok&&data.ok){
-        const qc=entrega&&entrega.qc;
-        resumenes.push(nombre+" ✓"+(qc&&qc.senal_resumen?" · "+qc.senal_resumen:""));
-      }else{
-        resumenes.push(nombre+" ✗ "+(data.e||("HTTP "+res.status)));
+      const cola=data.cola||{};
+      const pr=cola.progreso||{};
+      if(typeof pr.porcentaje==="number"){
+        S.exportar.progreso=Math.round(pr.porcentaje);renderAll();
       }
-    }catch(e){resumenes.push(nombre+" ✗ puente sin respuesta: "+e.message)}
-    hechos++;S.exportar.progreso=Math.round(hechos/trabajos.length*100);renderAll();
+      if(!cola.activa){
+        const resultado=cola.resultado||{};
+        if(resultado.ok&&resultado.cola){
+          for(const t of resultado.cola.trabajos||[]){
+            resumenes.push(t.id+" "+t.estado+
+              (t.senal_resumen?" · "+t.senal_resumen:"")+
+              (t.motivo?" · "+t.motivo:""));
+          }
+          if(resultado.cancelada)resumenes.push("cola cancelada · reanudable desde el manifiesto");
+          if(resultado.recuperados)resumenes.push(resultado.recuperados+" recuperado(s) por sha256 sin re-render");
+        }else{
+          resumenes.push("cola ✗ "+(resultado.error||"sin resultado del puente"));
+        }
+        break;
+      }
+    }
+  }catch(e){
+    resumenes.push("cola ✗ "+e.message);
   }
   beginEdit();S.exportar.progreso=-1;S.exportar.cola=[];
   commit("entrega","Entrega: "+resumenes.join(" · "));renderAll();
